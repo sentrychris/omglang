@@ -117,6 +117,20 @@
 #endif
 #include <dlfcn.h>        /* dlopen / dlsym / dlclose for FFI */
 #endif
+#ifdef OMG_COROUTINES
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <ucontext.h>     /* for processors that omg_switch() is not written for */
+#endif
+#ifndef __has_feature
+#define __has_feature(WHAT) 0
+#endif
+#if defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)
+#define OMG_ASAN 1
+#include <sanitizer/common_interface_defs.h>
+#include <sanitizer/asan_interface.h>
+#endif
+#endif
 
 typedef enum {
     OMG_INT,
@@ -492,7 +506,15 @@ typedef struct OmgFrame {
 } OmgFrame;
 
 #define OMG_MAX_FRAMES 1024
+#ifdef OMG_COROUTINES
+/* Each coroutine has frames of its own, few at first. */
+static OmgFrame omg_first_frames[OMG_MAX_FRAMES];
+static OmgFrame *omg_frame_stack = omg_first_frames;
+static int omg_frame_max = OMG_MAX_FRAMES;
+#else
 static OmgFrame omg_frame_stack[OMG_MAX_FRAMES];
+#define omg_frame_max OMG_MAX_FRAMES
+#endif
 static int omg_frame_top = 0;
 /* Calls deeper than OMG_MAX_FRAMES are counted here instead of being
  * recorded, so each pop still pairs with its own push and the recorded
@@ -500,8 +522,22 @@ static int omg_frame_top = 0;
  * and they only say how many there are. */
 static int omg_frame_dropped = 0;
 
+#ifdef OMG_COROUTINES
+__attribute__((cold, noinline)) static void omg_frames_more(void) {
+    if (omg_frame_max == OMG_MAX_FRAMES) return;
+    int more = omg_frame_max * 4;
+    OmgFrame *frames = (OmgFrame *)realloc(omg_frame_stack, (size_t)more * sizeof *frames);
+    if (!frames) { fprintf(stderr, "out of memory\n"); exit(1); }
+    omg_frame_stack = frames;
+    omg_frame_max = more;
+}
+#endif
+
 static inline void omg_frame_push(const char *name, uint32_t fi, uint32_t ln) {
-    if (__builtin_expect(omg_frame_top < OMG_MAX_FRAMES, 1)) {
+#ifdef OMG_COROUTINES
+    if (__builtin_expect(omg_frame_top == omg_frame_max, 0)) omg_frames_more();
+#endif
+    if (__builtin_expect(omg_frame_top < omg_frame_max, 1)) {
         OmgFrame *f = &omg_frame_stack[omg_frame_top++];
         f->name = name;
         f->call_file_idx = fi;
@@ -588,6 +624,7 @@ static struct {
     OmgFrame at[OMG_TRAIL_MAX];     /* the place, and the proc that it is in */
 } omg_trail;
 static int omg_again = 0;           /* is this error one that is raised again? */
+#define OMG_AGAIN_HERE 2            /* and is where that happens a place to show as well? */
 
 static const char *omg_frame_name(int frames) {
     return frames > 0 ? omg_frame_stack[frames - 1].name : "<top-level>";
@@ -603,13 +640,12 @@ static void omg_trail_note(const OmgStr *full, int depth) {
         omg_trail.at[n] = omg_frame_stack[i];
         omg_trail.at[n++].name = omg_frame_name(i);
     }
-    if (omg_again) {
-        for (i = 0; i < kept && n < OMG_TRAIL_MAX; i++) omg_trail.at[n++] = old[i];
-    } else {
+    if (omg_again != 1) {
         omg_trail.at[n].call_file_idx = omg_current_file_idx;
         omg_trail.at[n].call_line = omg_current_line;
         omg_trail.at[n++].name = omg_frame_name(omg_frame_top);
     }
+    for (i = 0; i < kept && n < OMG_TRAIL_MAX; i++) omg_trail.at[n++] = old[i];
     omg_trail.n = n;
     omg_trail.of = full;
 }
@@ -618,8 +654,10 @@ static void omg_trail_note(const OmgStr *full, int depth) {
  * innermost, and says how many there are between them. As in the other runtimes. */
 #define OMG_TRACE_ENDS 20
 
+#define OMG_TRACEBACK_HEAD "Traceback (most recent call last):\n"
+
 static void omg_emit_traceback(const char *fullmsg) {
-    omg_err_text("Traceback (most recent call last):\n");
+    omg_err_text(OMG_TRACEBACK_HEAD);
     /* Top-level entry: where main called the outermost frame from. */
     if (omg_frame_top > 0) {
         const OmgFrame *first = &omg_frame_stack[0];
@@ -629,7 +667,7 @@ static void omg_emit_traceback(const char *fullmsg) {
      * frame's function; name it accordingly. */
     /* The calls that were too deep to be recorded are the innermost. */
     int tail = omg_frame_top;
-    if (omg_frame_dropped == 0) tail -= OMG_TRACE_ENDS - (omg_again ? 0 : 1);
+    if (omg_frame_dropped == 0) tail -= OMG_TRACE_ENDS - (omg_again == 1 ? 0 : 1);
     for (int i = 1; i < omg_frame_top; i++) {
         const OmgFrame *f = &omg_frame_stack[i];
         if (i < OMG_TRACE_ENDS || i >= tail) {
@@ -643,23 +681,23 @@ static void omg_emit_traceback(const char *fullmsg) {
     }
     /* Error site: pc -> omg_current_*, function is whichever frame
      * we're currently inside (or top-level for zero-frame errors). */
-    if (omg_again) {
-        for (int i = 0; i < omg_trail.n; i++) {
-            const OmgFrame *f = &omg_trail.at[i];
-            omg_trace_line(f->call_file_idx, f->call_line, f->name);
-        }
-    } else {
+    if (omg_again != 1) {
         omg_trace_line(omg_current_file_idx, omg_current_line, omg_frame_name(omg_frame_top));
+    }
+    for (int i = 0; omg_again && i < omg_trail.n; i++) {
+        const OmgFrame *f = &omg_trail.at[i];
+        omg_trace_line(f->call_file_idx, f->call_line, f->name);
     }
     omg_err_line(fullmsg, strlen(fullmsg));
 }
 
 /* === Exception handling ===================================================
- * try/except is implemented with setjmp/longjmp: each SETUP_EXCEPT
- * heap-allocates an OmgBlock, captures the current operand-stack depth,
- * setjmp's into the block's jmp_buf, and pushes the block onto a global
- * block stack. RAISE / runtime panics longjmp to the most recent block.
- * POP_BLOCK pops on clean exit.
+ * try/except is implemented with setjmp/longjmp. A proc with a `try` calls
+ * setjmp once, at its start. Each SETUP_EXCEPT puts an OmgBlock on the block
+ * stack, with the number of the `try` in its proc and the current depth of
+ * the operand stack; POP_BLOCK takes it away on clean exit. RAISE and runtime
+ * panics take the most recent block and longjmp to its proc, where a switch
+ * over the number goes on to the handler.
  *
  * longjmp leaves the C frames in between as they are, and with them what
  * their variables and temporaries own. So in a program with a `try` a proc
@@ -701,41 +739,59 @@ static Value *omg_args = NULL;          /* the arguments of the last call by val
 #define OMG_ROW_END() (omg_rows = omg_row - OMG_ROW_HEAD)
 
 typedef struct OmgBlock {
+    jmp_buf *jb;           /* of the proc with the `try` */
+    int number;            /* of the `try` in its proc, from 1 on */
     int saved_sp;
     Value *saved_rows;     /* omg_rows at try-entry */
     Value *row;            /* omg_row of the proc with the `try`, or NULL */
     int saved_frame_top;   /* depth of omg_frame_stack at try-entry */
     int saved_frame_dropped; /* omg_frame_dropped at try-entry */
-    jmp_buf jb;
+#ifdef OMG_COROUTINES
+    int saved_held;        /* omg_co_held at try-entry */
+#endif
 } OmgBlock;
 
-static OmgBlock **omg_block_stack = NULL;   /* as long as it has to be */
+#ifdef OMG_COROUTINES
+/* Is there a call of C or of the runtime below what runs now, on the same stack?
+ * Then nobody can stand still here: it would go on when others have ended. */
+static int omg_co_held = 0;
+#endif
+
+static OmgBlock *omg_block_stack = NULL;    /* as long as it has to be */
 static int omg_block_max = 0;
 static int omg_block_top = 0;
 
 /* Heap-allocated string carrying the panic's "Display" form. The except
- * handler reads this off the stack — it's pushed there by the SETUP_EXCEPT
- * trampoline immediately after longjmp returns. */
+ * handler reads this off the stack — it's pushed there at the start of the
+ * proc, immediately after longjmp returns. */
 static Value omg_pending_error;
+static int omg_caught;                 /* the `number` of its block */
+static int omg_caught_sp;              /* and its `saved_sp` */
 
-static void omg_block_push(OmgBlock *b) {
+static void omg_block_open(jmp_buf *jb, int number, int sp, Value *row) {
     if (omg_block_top == omg_block_max) {
         int more = omg_block_max ? omg_block_max * 2 : 64;
-        OmgBlock **blocks = (OmgBlock **)realloc(omg_block_stack, (size_t)more * sizeof *blocks);
+        OmgBlock *blocks = (OmgBlock *)realloc(omg_block_stack, (size_t)more * sizeof *blocks);
         if (!blocks) { fprintf(stderr, "out of memory\n"); exit(1); }
         omg_block_stack = blocks;
         omg_block_max = more;
     }
-    b->saved_frame_dropped = omg_frame_dropped;
+    OmgBlock *b = &omg_block_stack[omg_block_top++];
+    b->jb = jb;
+    b->number = number;
+    b->saved_sp = sp;
     b->saved_rows = omg_rows;
-    omg_block_stack[omg_block_top++] = b;
+    b->row = row;
+    b->saved_frame_top = omg_frame_top;
+    b->saved_frame_dropped = omg_frame_dropped;
+#ifdef OMG_COROUTINES
+    b->saved_held = omg_co_held;
+#endif
 }
 
-/* POP_BLOCK / handler-exit path pops the topmost block and returns the
- * pointer so the caller can free it. */
-static OmgBlock *omg_block_take(void) {
-    if (omg_block_top > 0) return omg_block_stack[--omg_block_top];
-    return NULL;
+/* POP_BLOCK: the `try` ended without an error. */
+static void omg_block_close(void) {
+    omg_block_top--;
 }
 
 /* Build "<prefix>: <msg>" as an OmgStr on the heap. */
@@ -760,7 +816,7 @@ static void omg_give_back(OmgBlock *b);
 OMG_NORETURN static void omg_throw(OmgStr *full) {
     if (omg_block_top > 0) {
         omg_pending_error = omg_str_from_obj(full);
-        OmgBlock *b = omg_block_stack[--omg_block_top];
+        OmgBlock *b = &omg_block_stack[--omg_block_top];
         omg_trail_note(full, b->saved_frame_top);
         omg_give_back(b);
         omg_again = 0;
@@ -771,7 +827,12 @@ OMG_NORETURN static void omg_throw(OmgStr *full) {
             omg_frame_top = b->saved_frame_top;
         }
         omg_frame_dropped = b->saved_frame_dropped;
-        longjmp(b->jb, 1);
+#ifdef OMG_COROUTINES
+        omg_co_held = b->saved_held;
+#endif
+        omg_caught = b->number;
+        omg_caught_sp = b->saved_sp;
+        longjmp(*b->jb, 1);
     }
     /* Uncaught — emit a traceback if we have any source map info to
      * work with, otherwise fall back to the bare "Kind: msg" line so
@@ -874,8 +935,9 @@ OMG_NORETURN static void omg_stack_overflow(int file, int line) {
  * needs some of both. Only what is used is ever there. `most` is the length
  * of the longest row; procs without a check of their own call each other
  * less deep than 24 of those. */
+static size_t omg_rows_spare = 0;       /* what lies behind omg_rows_end */
 static void omg_rows_start(int most) {
-    size_t spare = ((size_t)most + OMG_ROW_HEAD) * 24;
+    size_t spare = omg_rows_spare = ((size_t)most + OMG_ROW_HEAD) * 24;
     size_t n = (size_t)64 * 1024 * 1024 / sizeof(Value);
     while (!(omg_rows = (Value *)malloc((n + spare) * sizeof(Value)))) {
         if (n < 4096) { fprintf(stderr, "out of memory\n"); exit(1); }
@@ -884,9 +946,18 @@ static void omg_rows_start(int most) {
     omg_rows_end = omg_rows + n;
 }
 
+#if defined(OMG_COROUTINES) && defined(_WIN32)
+static int omg_rows_more(void);
+static OMG_COLD void omg_rows_over(int file, int line) {
+    if (!omg_rows_more()) omg_stack_overflow(file, line);
+}
+#else
+#define omg_rows_over omg_stack_overflow
+#endif
+
 #define OMG_ROW_CHECK(file, line) \
     do { \
-        if (__builtin_expect(omg_rows > omg_rows_end, 0)) omg_stack_overflow(file, line); \
+        if (__builtin_expect(omg_rows > omg_rows_end, 0)) omg_rows_over(file, line); \
     } while (0)
 
 #define OMG_STACK_CHECK(file, line) \
@@ -983,10 +1054,10 @@ static inline void omg_assign(Value *slot, Value v) {
     omg_dec(old);
 }
 
-/* An error goes to the `try` b: give back what the procs own that end, and
- * what the one with the `try` was working with since. */
-OMG_NOINLINE static void omg_give_back(OmgBlock *b) {
-    Value *row = b->saved_rows, *end = omg_rows;
+/* Give back what the procs own whose rows lie from `row` to `end`. An error that
+ * goes to the `try` b does that for all that end, and gives back what the proc with
+ * the `try` was working with since. */
+OMG_NOINLINE static void omg_rows_drop(Value *row, Value *end) {
     while (row < end) {
         row += OMG_ROW_HEAD;
         OmgRow head = ((OmgRow *)row)[-1];
@@ -1004,13 +1075,134 @@ OMG_NOINLINE static void omg_give_back(OmgBlock *b) {
         }
         row += temps;
     }
+}
+
+static void omg_give_back(OmgBlock *b) {
+    omg_rows_drop(b->saved_rows, omg_rows);
     omg_rows = b->saved_rows;
     if (b->row) {
         OmgRow *head = (OmgRow *)b->row - 1;
-        row = b->row + head->vars;
+        Value *row = b->row + head->vars;
         for (uint64_t i = (uint64_t)b->saved_sp; i < head->held; i++) omg_dec(row[i]);
     }
 }
+
+#ifdef OMG_COROUTINES
+/* === Several stacks =======================================================
+ * A coroutine is a proc that can stand still, so it has a C stack of its own, rows,
+ * frames and blocks (runtime/x64/coroutines.omg says more; the names are the same).
+ * Only a program that calls co_make() has any of this.
+ *
+ * omg_go() leaves one stack and goes on with another. It is written for the usual
+ * processors; Windows has fibers for it, and other systems have ucontext. */
+typedef struct OmgSpot {        /* where somebody left a stack */
+#if defined(_WIN32)
+    LPVOID fiber;
+#elif defined(OMG_UCONTEXT) || !(defined(__aarch64__) || defined(__x86_64__) && !defined(__ILP32__))
+#undef OMG_UCONTEXT
+#define OMG_UCONTEXT 1
+    ucontext_t at;
+#else
+    void *sp;
+#endif
+#ifdef OMG_ASAN
+    void *shadow;
+    const void *low;
+    size_t size;
+#endif
+} OmgSpot;
+
+#ifdef OMG_ASAN
+static OmgSpot *omg_left;       /* the one that was left last */
+#define OMG_ARRIVED(SPOT) __sanitizer_finish_switch_fiber((SPOT) ? ((OmgSpot *)(SPOT))->shadow : NULL, &omg_left->low, &omg_left->size)
+#else
+#define OMG_ARRIVED(SPOT) ((void)0)
+#endif
+
+#if !defined(_WIN32) && !defined(OMG_UCONTEXT)
+extern void omg_switch(void **from, void *to) __asm__("omg_switch");
+#ifdef __APPLE__
+#define OMG_ASM_HEAD "\t.text\n\t.private_extern omg_switch\n\t.globl omg_switch\n\t.p2align 4\nomg_switch:\n"
+#define OMG_ASM_TAIL ""
+#else
+#define OMG_ASM_HEAD "\t.pushsection .text\n\t.globl omg_switch\n\t.hidden omg_switch\n\t.p2align 4\nomg_switch:\n"
+#define OMG_ASM_TAIL "\t.popsection\n"
+#endif
+/* What a C function may expect to find unchanged goes to the stack. */
+#ifdef __x86_64__
+#define OMG_SWITCH_WORDS 8      /* the last is as if somebody had called */
+#define OMG_SWITCH_AT 6         /* where it goes on */
+__asm__(OMG_ASM_HEAD
+    "\tpushq %rbp\n\tpushq %rbx\n\tpushq %r12\n\tpushq %r13\n\tpushq %r14\n\tpushq %r15\n"
+    "\tmovq %rsp, (%rdi)\n"
+    "\tmovq %rsi, %rsp\n"
+    "\tpopq %r15\n\tpopq %r14\n\tpopq %r13\n\tpopq %r12\n\tpopq %rbx\n\tpopq %rbp\n"
+    "\tret\n" OMG_ASM_TAIL);
+#else
+#define OMG_SWITCH_WORDS 20
+#define OMG_SWITCH_AT 11        /* x30 */
+__asm__(OMG_ASM_HEAD
+    "\tsub sp, sp, #160\n"
+    "\tstp x19, x20, [sp]\n\tstp x21, x22, [sp, #16]\n\tstp x23, x24, [sp, #32]\n"
+    "\tstp x25, x26, [sp, #48]\n\tstp x27, x28, [sp, #64]\n\tstp x29, x30, [sp, #80]\n"
+    "\tstp d8, d9, [sp, #96]\n\tstp d10, d11, [sp, #112]\n"
+    "\tstp d12, d13, [sp, #128]\n\tstp d14, d15, [sp, #144]\n"
+    "\tmov x9, sp\n\tstr x9, [x0]\n"
+    "\tmov sp, x1\n"
+    "\tldp x19, x20, [sp]\n\tldp x21, x22, [sp, #16]\n\tldp x23, x24, [sp, #32]\n"
+    "\tldp x25, x26, [sp, #48]\n\tldp x27, x28, [sp, #64]\n\tldp x29, x30, [sp, #80]\n"
+    "\tldp d8, d9, [sp, #96]\n\tldp d10, d11, [sp, #112]\n"
+    "\tldp d12, d13, [sp, #128]\n\tldp d14, d15, [sp, #144]\n"
+    "\tadd sp, sp, #160\n"
+    "\tret\n" OMG_ASM_TAIL);
+#endif
+#endif
+
+/* Leave here, and go on with `to`. Comes back when somebody goes on with `from`; when
+ * nobody will, `last` says so. */
+OMG_NOINLINE static void omg_go(OmgSpot *from, OmgSpot *to, int last) {
+    (void)last;
+#ifdef OMG_ASAN
+    omg_left = from;
+    __sanitizer_start_switch_fiber(last ? NULL : &from->shadow, to->low, to->size);
+#endif
+#if defined(_WIN32)
+    from->fiber = GetCurrentFiber();
+    SwitchToFiber(to->fiber);
+#elif defined(OMG_UCONTEXT)
+    swapcontext(&from->at, &to->at);
+#else
+    omg_switch(&from->sp, to->sp);
+#endif
+    OMG_ARRIVED(from);
+}
+
+/* Libraries expect a large stack, so C runs on the first one of the program, which has room
+ * where the program left it. Whoever waits there in omg_co_to() makes the call. Nothing can
+ * stand still on top of it (omg_co_held), so what lies there goes away in the right order. */
+static OmgSpot *omg_first = NULL;       /* who left the first stack last. NULL: we are there */
+static uintptr_t omg_first_limit = 0;   /* omg_stack_limit there */
+static struct { void (*call)(void *); void *with; OmgSpot *back; } omg_wanted;
+
+static void omg_on_first(void (*call)(void *), void *with) {
+    if (!omg_first) { call(with); return; }
+    OmgSpot here, *first = omg_first;
+    uintptr_t limit = omg_stack_limit;
+    omg_wanted.call = call;
+    omg_wanted.with = with;
+    omg_wanted.back = &here;
+    omg_first = NULL;
+    omg_stack_limit = omg_first_limit;
+    omg_go(&here, first, 0);
+    omg_stack_limit = limit;
+    omg_first = first;
+}
+
+static void omg_captured_free(OmgClosure *c);
+#else
+#define omg_on_first(CALL, WITH) CALL(WITH)
+#define omg_captured_free(C) free((C)->captured)
+#endif
 
 /* Truthiness rules mirror OMG: 0, 0.0, "", false, None, [], {} are
  * falsy. NaN is truthy (matches Python). Closures, non-empty
@@ -2098,13 +2290,27 @@ static unsigned omg_chances = 0;
 #define OMG_MAY_SEARCH() do { if (omg_cycles_due) omg_collect(); } while (0)
 #endif
 
-static OmgList *omg_list_alloc(int cap) {
+/* The room for n items or bytes. A list counts them with an int here, and more than that is
+ * more than there is: machine code goes on beyond it. */
+static int omg_room(int64_t n) {
+    if (n > INT32_MAX) { fprintf(stderr, "out of memory\n"); exit(1); }
+    return n < 0 ? 0 : (int)n;
+}
+
+/* Twice as much, or as much as there can be. */
+static int omg_room_more(int cap, int least) {
+    if (cap == INT32_MAX) omg_room((int64_t)cap + 1);
+    return cap < least ? least : cap > INT32_MAX / 2 ? INT32_MAX : cap * 2;
+}
+
+static OmgList *omg_list_alloc(int64_t room) {
+    int cap = omg_room(room);
     OmgList *l = (OmgList *)malloc(sizeof(OmgList));
     if (!l) { fprintf(stderr, "out of memory\n"); exit(1); }
     l->rc = 1;
     l->at = omg_node_add(l, OMG_NODE_LIST);
     l->len = 0;
-    l->cap = cap < 0 ? 0 : cap;
+    l->cap = cap;
     omg_block(0, (size_t)l->cap * sizeof(Value));
     l->items = l->cap > 0 ? (Value *)malloc(l->cap * sizeof(Value)) : NULL;
     if (l->cap > 0 && !l->items) { fprintf(stderr, "out of memory\n"); exit(1); }
@@ -2115,7 +2321,7 @@ static int omg_list_len(OmgList *l) { return l ? l->len : 0; }
 
 static void omg_list_push(OmgList *l, Value v) {
     if (l->len == l->cap) {
-        int newcap = l->cap < 4 ? 4 : l->cap * 2;
+        int newcap = omg_room_more(l->cap, 4);
         Value *items = (Value *)realloc(l->items, newcap * sizeof(Value));
         if (!items) { fprintf(stderr, "out of memory\n"); exit(1); }
         omg_block((size_t)l->cap * sizeof(Value), (size_t)newcap * sizeof(Value));
@@ -2160,7 +2366,7 @@ static Value omg_list_repeat(Value item, Value count) {
                    "list_repeat() count must be non-negative, got %lld",
                    (long long)count.v.i);
     }
-    int n = (int)count.v.i;
+    int n = omg_room(count.v.i);
     Value v;
     v.tag = OMG_LIST;
     v.v.l = omg_list_alloc(n);
@@ -2301,7 +2507,7 @@ static void omg_list_set_index(OmgList *l, int64_t idx, Value v) {
 static Value omg_list_concat(OmgList *a, OmgList *b) {
     Value v;
     v.tag = OMG_LIST;
-    v.v.l = omg_list_alloc(a->len + b->len);
+    v.v.l = omg_list_alloc((int64_t)a->len + b->len);
     /* The result list takes its own references to each element; both
      * source lists keep theirs (a + b never mutates either operand). */
     for (int i = 0; i < a->len; i++) {
@@ -2338,12 +2544,13 @@ typedef struct OmgBytes {
     unsigned char *data;
 } OmgBytes;
 
-static OmgBytes *omg_bytes_alloc(int cap) {
+static OmgBytes *omg_bytes_alloc(int64_t room) {
+    int cap = omg_room(room);
     OmgBytes *b = (OmgBytes *)malloc(sizeof(OmgBytes));
     if (!b) { fprintf(stderr, "out of memory\n"); exit(1); }
     b->rc = 1;
     b->len = 0;
-    b->cap = cap < 0 ? 0 : cap;
+    b->cap = cap;
     omg_block(0, (size_t)b->cap);
     b->data = b->cap > 0 ? (unsigned char *)malloc((size_t)b->cap) : NULL;
     if (b->cap > 0 && !b->data) { fprintf(stderr, "out of memory\n"); exit(1); }
@@ -2406,7 +2613,7 @@ static void omg_bytes_fixed(OmgBytes *b) {
 static Value omg_bytes_from(const void *p, size_t n) {
     Value v;
     v.tag = OMG_BYTES;
-    v.v.y = omg_bytes_alloc((int)n);
+    v.v.y = omg_bytes_alloc((int64_t)n);
     if (n > 0) memcpy(v.v.y->data, p, n);
     v.v.y->len = (int)n;
     return v;
@@ -2425,6 +2632,36 @@ static Value omg_builtin_error_trail_back(Value text, Value places) {
     omg_trail.n = places.v.y->len / (int)sizeof(OmgFrame);
     omg_trail.of = text.v.s;
     return omg_bool(0);
+}
+
+/* traceback(): what an uncaught error would have shown of the one that was
+ * caught last, from the proc with the `try` on, and without its text. "" when
+ * there was none. It is written where that is, and taken out of there. */
+static Value omg_builtin_traceback(void) {
+    size_t before = omg_err.len;
+    if (omg_trail.n > 0) omg_err_text(OMG_TRACEBACK_HEAD);
+    for (int i = 0; i < omg_trail.n; i++) {
+        const OmgFrame *f = &omg_trail.at[i];
+        omg_trace_line(f->call_file_idx, f->call_line, f->name);
+    }
+    char *buf;
+    size_t n = omg_err.len - before;
+    OmgStr *s = omg_str_alloc_raw(n, OMG_STR_CHARS_UNSET, &buf);
+    if (n > 0) memcpy(buf, omg_err.p + before, n);
+    omg_err.len = before;
+    return omg_str_from_obj(s);
+}
+
+/* The error that an `except` without kinds has got. One that tells a task or a generator to
+ * end is not for it, and goes on. */
+static Value omg_builtin_error_taken(Value text) {
+    if (text.v.s->len >= 15 && memcmp(text.v.s->data, "CancelledError", 14) == 0
+            && (text.v.s->data[14] == ':' || text.v.s->data[14] == '.')) {
+        omg_trail.of = text.v.s;
+        omg_raise(6, text);
+    }
+    omg_inc(text);
+    return text;
 }
 
 /* The value as something a byte list can hold, or an error. */
@@ -2446,7 +2683,7 @@ static unsigned char omg_byte_check(Value v) {
 static void omg_bytes_push(OmgBytes *b, unsigned char c) {
     omg_bytes_fixed(b);
     if (b->len == b->cap) {
-        int newcap = b->cap < 16 ? 16 : b->cap * 2;
+        int newcap = omg_room_more(b->cap, 16);
         unsigned char *data = (unsigned char *)realloc(b->data, (size_t)newcap);
         if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
         omg_block((size_t)b->cap, (size_t)newcap);
@@ -2494,7 +2731,7 @@ static Value omg_mixed_concat(Value a, Value b) {
 static Value omg_bytes_concat(OmgBytes *a, OmgBytes *b) {
     Value v;
     v.tag = OMG_BYTES;
-    v.v.y = omg_bytes_alloc(a->len + b->len);
+    v.v.y = omg_bytes_alloc((int64_t)a->len + b->len);
     if (a->len > 0) memcpy(v.v.y->data, a->data, (size_t)a->len);
     if (b->len > 0) memcpy(v.v.y->data + a->len, b->data, (size_t)b->len);
     v.v.y->len = a->len + b->len;
@@ -2514,7 +2751,7 @@ static Value omg_builtin_bytes_repeat(Value item, Value count) {
     unsigned char c = omg_byte_check(item);
     Value v;
     v.tag = OMG_BYTES;
-    v.v.y = omg_bytes_alloc((int)count.v.i);
+    v.v.y = omg_bytes_alloc(count.v.i);
     if (count.v.i > 0) memset(v.v.y->data, c, (size_t)count.v.i);
     v.v.y->len = (int)count.v.i;
     return v;
@@ -2837,7 +3074,7 @@ OMG_NOINLINE static void omg_free_object(Value v) {
     } else {
         OmgClosure *c = v.v.c;
         for (int i = 0; i < c->cap_count; i++) omg_dec(c->captured[i]);
-        free(c->captured);
+        omg_captured_free(c);
         omg_node_gone(c->at);
         free(c);
     }
@@ -2990,7 +3227,7 @@ OMG_NOINLINE static void omg_collect(void) {
                 break;
             }
             default:
-                free(((OmgClosure *)p)->captured);
+                omg_captured_free((OmgClosure *)p);
                 break;
         }
         free(p);
@@ -4320,8 +4557,8 @@ static void omg_str_extend(OmgStr *a, Value b) {
 static void omg_list_extend(OmgList *a, OmgList *b) {
     int n = b->len;
     if (a->cap - a->len < n) {
-        int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap;
-        if (cap < a->len + n) cap = a->len + n;
+        int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap, need = omg_room((int64_t)a->len + n);
+        if (cap < need) cap = need;
         Value *items = (Value *)realloc(a->items, (size_t)cap * sizeof(Value));
         if (!items) { fprintf(stderr, "out of memory\n"); exit(1); }
         omg_block((size_t)a->cap * sizeof(Value), (size_t)cap * sizeof(Value));
@@ -4338,8 +4575,8 @@ static void omg_list_extend(OmgList *a, OmgList *b) {
 static void omg_bytes_extend(OmgBytes *a, OmgBytes *b) {
     int n = b->len;
     if (a->cap - a->len < n) {
-        int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap;
-        if (cap < a->len + n) cap = a->len + n;
+        int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap, need = omg_room((int64_t)a->len + n);
+        if (cap < need) cap = need;
         unsigned char *data = (unsigned char *)realloc(a->data, (size_t)cap);
         if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
         omg_block((size_t)a->cap, (size_t)cap);
@@ -5352,7 +5589,7 @@ static Value omg_pk_make(Value v, const OmgList *known) {
     out.tag = OMG_BYTES;
     out.v.y = omg_bytes_alloc(0);
     out.v.y->data = b.p;
-    out.v.y->len = (int)b.len;
+    out.v.y->len = omg_room((int64_t)b.len);
     out.v.y->cap = b.cap > INT32_MAX ? INT32_MAX : (int)b.cap;
     omg_block(0, (size_t)out.v.y->cap);
     return out;
@@ -5410,7 +5647,7 @@ static Value omg_pk_get(OmgUnpack *u, int depth) {
         case 7:
             n = omg_pk_get_len(u);
             out.tag = OMG_BYTES;
-            out.v.y = omg_bytes_alloc((int)n);
+            out.v.y = omg_bytes_alloc((int64_t)n);
             if (n) memcpy(out.v.y->data, u->p, n);
             out.v.y->len = (int)n;
             u->p += n;
@@ -7805,21 +8042,29 @@ static void omg_sock_prepare(omg_sock_t fd) {
  * (listen/bind) or active (connect). Caller owns the returned addrinfo
  * and must freeaddrinfo it. Returns NULL on lookup failure (callers
  * panic with the gai_strerror string). */
+typedef struct { const char *host, *port; struct addrinfo hints, *res; int rc; } OmgAsk;
+static void omg_ask_name(void *with) {
+    OmgAsk *ask = (OmgAsk *)with;
+    ask->rc = getaddrinfo(ask->host, ask->port, &ask->hints, &ask->res);
+}
+
 static struct addrinfo *omg_resolve_addr(const char *host, int port, int passive) {
     omg_sock_init();
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = passive ? AI_PASSIVE : 0;
+    OmgAsk ask;
+    memset(&ask, 0, sizeof(ask));
+    ask.hints.ai_family = AF_UNSPEC;
+    ask.hints.ai_socktype = SOCK_STREAM;
+    ask.hints.ai_flags = passive ? AI_PASSIVE : 0;
     char port_str[8];
     snprintf(port_str, sizeof(port_str), "%d", port);
     /* No name is every address of this machine for a listener, and nobody
      * to connect to. */
     if (!*host) host = passive ? "0.0.0.0" : NULL;
-    int rc = host ? getaddrinfo(host, port_str, &hints, &res) : EAI_NONAME;
-    if (rc != 0) return NULL;
-    return res;
+    if (!host) return NULL;
+    ask.host = host;
+    ask.port = port_str;
+    omg_on_first(omg_ask_name, &ask);
+    return ask.rc == 0 ? ask.res : NULL;
 }
 
 /* The next address in such a list from p on, IPv4 or any other. The IPv4
@@ -10941,6 +11186,15 @@ static void omg_ffi_free_tmps(char *tmps[6]) {
     }
 }
 
+static void omg_load(void *with) {
+    void **name_and_lib = (void **)with;
+#ifdef _WIN32
+    name_and_lib[1] = (void *)LoadLibraryW((const wchar_t *)name_and_lib[0]);
+#else
+    name_and_lib[1] = dlopen((const char *)name_and_lib[0], RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
 static Value omg_builtin_ffi_open(Value path) {
     if (path.tag != OMG_STR) {
         omg_panic("TypeError", "ffi_open() expects (path: str)");
@@ -10951,7 +11205,9 @@ static Value omg_builtin_ffi_open(Value path) {
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(path.v.s->data);
     if (!w) omg_panic("ValueError", "ffi_open: invalid UTF-8 path");
-    HMODULE h = LoadLibraryW(w);
+    void *load[2] = {w, NULL};
+    omg_on_first(omg_load, load);
+    HMODULE h = (HMODULE)load[1];
     DWORD err = h ? 0 : GetLastError();
     free(w);
     if (!h) {
@@ -10960,7 +11216,9 @@ static Value omg_builtin_ffi_open(Value path) {
     }
     return omg_int((int64_t)(uintptr_t)h);
 #else
-    void *h = dlopen(path.v.s->data, RTLD_NOW | RTLD_LOCAL);
+    void *load[2] = {(void *)path.v.s->data, NULL};
+    omg_on_first(omg_load, load);
+    void *h = load[1];
     if (!h) {
         const char *e = dlerror();
         omg_panicf("ValueError", "ffi_open: cannot load '%s': %s",
@@ -11176,6 +11434,53 @@ OMG_NORETURN static void omg_ffi_rethrow_full(Value full) {
     omg_panic("RuntimeError", "callback error");
 }
 
+/* What a call of C takes and gives: the arguments in the order of the call, and those
+ * for the two kinds of registers. */
+typedef struct {
+    uintptr_t fn;
+    int ret_ty;
+    int win_fmask;              /* Windows: which of the first four are floats */
+    int64_t a[6], gp[6];
+    double f[6], fp[6];
+    int64_t raw;
+    double f64;
+    float f32;
+} OmgFfiCall;
+
+static void omg_ffi_go(void *with) {
+    OmgFfiCall *c = (OmgFfiCall *)with;
+    uintptr_t fn_addr = c->fn;
+#if defined(_WIN32) && defined(__x86_64__)
+    const int64_t *a = c->a;
+    const double *f = c->f;
+    int win_fmask = c->win_fmask;
+    if (c->ret_ty == OMG_FFI_F64) {
+        OMG_FFI_WIN_SWITCH(double, c->f64)
+    } else if (c->ret_ty == OMG_FFI_F32) {
+        OMG_FFI_WIN_SWITCH(float, c->f32)
+    } else {
+        OMG_FFI_WIN_SWITCH(int64_t, c->raw)
+    }
+#elif defined(__x86_64__) || defined(__aarch64__)
+    const int64_t *gp = c->gp;
+    const double *fp = c->fp;
+    if (c->ret_ty == OMG_FFI_F64) {
+        c->f64 = ((OmgFfiSysVF64Fn)fn_addr)(gp[0], gp[1], gp[2], gp[3], gp[4], gp[5],
+                                            fp[0], fp[1], fp[2], fp[3], fp[4], fp[5]);
+    } else if (c->ret_ty == OMG_FFI_F32) {
+        c->f32 = ((OmgFfiSysVF32Fn)fn_addr)(gp[0], gp[1], gp[2], gp[3], gp[4], gp[5],
+                                            fp[0], fp[1], fp[2], fp[3], fp[4], fp[5]);
+    } else {
+        c->raw = ((OmgFfiSysVIntFn)fn_addr)(gp[0], gp[1], gp[2], gp[3], gp[4], gp[5],
+                                            fp[0], fp[1], fp[2], fp[3], fp[4], fp[5]);
+    }
+#else
+    const int64_t *a = c->a;
+    c->raw = ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))fn_addr)(
+        a[0], a[1], a[2], a[3], a[4], a[5]);
+#endif
+}
+
 static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
     if (fn_ptr.tag != OMG_INT || sig.tag != OMG_STR || args.tag != OMG_LIST) {
         omg_panic("TypeError", "ffi_call() expects (fn_ptr: int, sig: str, args: list)");
@@ -11227,11 +11532,11 @@ static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
         omg_panicf("ValueError", "ffi_call: expected %d argument(s), got %d", n_sig, al->len);
     }
 
-    int64_t a[6] = {0, 0, 0, 0, 0, 0};
-    double f[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    int64_t gp_args[6] = {0, 0, 0, 0, 0, 0};
-    double fp_args[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    int gp_n = 0, fp_n = 0, win_fmask = 0;
+    OmgFfiCall c;
+    memset(&c, 0, sizeof(c));
+    c.fn = (uintptr_t)fn_ptr.v.i;
+    c.ret_ty = ret_ty;
+    int gp_n = 0, fp_n = 0;
     char *tmp_strs[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
 
     for (int i = 0; i < n_sig; i++) {
@@ -11244,10 +11549,10 @@ static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
             else { omg_ffi_free_tmps(tmp_strs); omg_panic("TypeError", "ffi_call: expected float or int for f64 argument"); }
             int64_t bits = 0;
             memcpy(&bits, &dv, sizeof(bits));
-            a[i] = bits;
-            f[i] = dv;
-            fp_args[fp_n++] = dv;
-            if (i < 4) win_fmask |= (1 << i);
+            c.a[i] = bits;
+            c.f[i] = dv;
+            c.fp[fp_n++] = dv;
+            if (i < 4) c.win_fmask |= (1 << i);
         } else if (aty == OMG_FFI_F32) {
             float fv = 0.0f;
             if (av.tag == OMG_FLOAT) fv = (float)av.v.f;
@@ -11258,18 +11563,18 @@ static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
             uint64_t u = (uint64_t)fb;
             double dslot = 0.0;
             memcpy(&dslot, &u, sizeof(dslot));
-            a[i] = (int64_t)u;
-            f[i] = dslot;
-            fp_args[fp_n++] = dslot;
-            if (i < 4) win_fmask |= (1 << i);
+            c.a[i] = (int64_t)u;
+            c.f[i] = dslot;
+            c.fp[fp_n++] = dslot;
+            if (i < 4) c.win_fmask |= (1 << i);
         } else if (aty == OMG_FFI_PTR) {
             int64_t pv = 0;
             if (av.tag == OMG_INT) pv = av.v.i;
             else if (av.tag == OMG_NONE) pv = 0;
             else if (av.tag == OMG_BYTES) pv = (int64_t)(uintptr_t)av.v.y->data;
             else { omg_ffi_free_tmps(tmp_strs); omg_panic("TypeError", "ffi_call: expected int, none, or byte list for ptr argument"); }
-            a[i] = pv;
-            gp_args[gp_n++] = pv;
+            c.a[i] = pv;
+            c.gp[gp_n++] = pv;
         } else if (aty == OMG_FFI_STR) {
             int64_t sv = 0;
             if (av.tag == OMG_NONE) {
@@ -11293,8 +11598,8 @@ static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
                 omg_ffi_free_tmps(tmp_strs);
                 omg_panic("TypeError", "ffi_call: expected str or none for str argument");
             }
-            a[i] = sv;
-            gp_args[gp_n++] = sv;
+            c.a[i] = sv;
+            c.gp[gp_n++] = sv;
         } else {
             if (av.tag != OMG_INT) {
                 omg_ffi_free_tmps(tmp_strs);
@@ -11307,15 +11612,17 @@ static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
             else if (aty == OMG_FFI_U16) iv = (int64_t)(uint16_t)(iv & 0xFFFF);
             else if (aty == OMG_FFI_I32) iv = (int64_t)(int32_t)(iv & 0xFFFFFFFFULL);
             else if (aty == OMG_FFI_U32) iv = (int64_t)(uint32_t)(iv & 0xFFFFFFFFULL);
-            a[i] = iv;
-            gp_args[gp_n++] = iv;
+            c.a[i] = iv;
+            c.gp[gp_n++] = iv;
         }
     }
 
-    uintptr_t fn_addr = (uintptr_t)fn_ptr.v.i;
-    int64_t raw_ret = 0;
-    double f64_ret = 0.0;
-    float f32_ret = 0.0f;
+#if !defined(__x86_64__) && !defined(__aarch64__)
+    if (fp_n > 0 || ret_ty == OMG_FFI_F32 || ret_ty == OMG_FFI_F64) {
+        omg_ffi_free_tmps(tmp_strs);
+        omg_panic("ValueError", "ffi_call: floating-point FFI is not supported on this architecture");
+    }
+#endif
 
     int prev_cb_has_err = omg_ffi_cb_has_err;
     Value prev_cb_err = omg_ffi_cb_err;
@@ -11323,42 +11630,7 @@ static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
     omg_ffi_cb_err = omg_unset();
     omg_ffi_call_depth++;
 
-#if defined(_WIN32) && defined(__x86_64__)
-    (void)gp_args; (void)fp_args; (void)gp_n; (void)fp_n;
-    if (ret_ty == OMG_FFI_F64) {
-        OMG_FFI_WIN_SWITCH(double, f64_ret)
-    } else if (ret_ty == OMG_FFI_F32) {
-        OMG_FFI_WIN_SWITCH(float, f32_ret)
-    } else {
-        OMG_FFI_WIN_SWITCH(int64_t, raw_ret)
-    }
-#elif defined(__x86_64__) || defined(__aarch64__)
-    (void)a; (void)f; (void)win_fmask; (void)gp_n; (void)fp_n;
-    if (ret_ty == OMG_FFI_F64) {
-        f64_ret = ((OmgFfiSysVF64Fn)fn_addr)(
-            gp_args[0], gp_args[1], gp_args[2], gp_args[3], gp_args[4], gp_args[5],
-            fp_args[0], fp_args[1], fp_args[2], fp_args[3], fp_args[4], fp_args[5]);
-    } else if (ret_ty == OMG_FFI_F32) {
-        f32_ret = ((OmgFfiSysVF32Fn)fn_addr)(
-            gp_args[0], gp_args[1], gp_args[2], gp_args[3], gp_args[4], gp_args[5],
-            fp_args[0], fp_args[1], fp_args[2], fp_args[3], fp_args[4], fp_args[5]);
-    } else {
-        raw_ret = ((OmgFfiSysVIntFn)fn_addr)(
-            gp_args[0], gp_args[1], gp_args[2], gp_args[3], gp_args[4], gp_args[5],
-            fp_args[0], fp_args[1], fp_args[2], fp_args[3], fp_args[4], fp_args[5]);
-    }
-#else
-    (void)f; (void)win_fmask; (void)gp_args; (void)fp_args; (void)gp_n;
-    if (fp_n > 0 || ret_ty == OMG_FFI_F32 || ret_ty == OMG_FFI_F64) {
-        omg_ffi_call_depth--;
-        omg_ffi_cb_has_err = prev_cb_has_err;
-        omg_ffi_cb_err = prev_cb_err;
-        omg_ffi_free_tmps(tmp_strs);
-        omg_panic("ValueError", "ffi_call: floating-point FFI is not supported on this architecture");
-    }
-    raw_ret = ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))fn_addr)(
-        a[0], a[1], a[2], a[3], a[4], a[5]);
-#endif
+    omg_on_first(omg_ffi_go, &c);
 
     omg_ffi_call_depth--;
     int cb_err_flag = omg_ffi_cb_has_err;
@@ -11371,21 +11643,21 @@ static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
     }
 
     if (ret_ty == OMG_FFI_STR) {
-        Value out = (raw_ret == 0) ? omg_none() : omg_str((const char *)(uintptr_t)raw_ret);
+        Value out = (c.raw == 0) ? omg_none() : omg_str((const char *)(uintptr_t)c.raw);
         omg_ffi_free_tmps(tmp_strs);
         return out;
     }
     omg_ffi_free_tmps(tmp_strs);
     if (ret_ty == OMG_FFI_VOID) return omg_none();
-    if (ret_ty == OMG_FFI_F64)  return omg_float(f64_ret);
-    if (ret_ty == OMG_FFI_F32)  return omg_float((double)f32_ret);
-    if (ret_ty == OMG_FFI_I8)   return omg_int((int64_t)(int8_t)(raw_ret & 0xFF));
-    if (ret_ty == OMG_FFI_U8)   return omg_int((int64_t)(uint8_t)(raw_ret & 0xFF));
-    if (ret_ty == OMG_FFI_I16)  return omg_int((int64_t)(int16_t)(raw_ret & 0xFFFF));
-    if (ret_ty == OMG_FFI_U16)  return omg_int((int64_t)(uint16_t)(raw_ret & 0xFFFF));
-    if (ret_ty == OMG_FFI_I32)  return omg_int((int64_t)(int32_t)(raw_ret & 0xFFFFFFFFULL));
-    if (ret_ty == OMG_FFI_U32)  return omg_int((int64_t)(uint32_t)(raw_ret & 0xFFFFFFFFULL));
-    return omg_int(raw_ret);
+    if (ret_ty == OMG_FFI_F64)  return omg_float(c.f64);
+    if (ret_ty == OMG_FFI_F32)  return omg_float((double)c.f32);
+    if (ret_ty == OMG_FFI_I8)   return omg_int((int64_t)(int8_t)(c.raw & 0xFF));
+    if (ret_ty == OMG_FFI_U8)   return omg_int((int64_t)(uint8_t)(c.raw & 0xFF));
+    if (ret_ty == OMG_FFI_I16)  return omg_int((int64_t)(int16_t)(c.raw & 0xFFFF));
+    if (ret_ty == OMG_FFI_U16)  return omg_int((int64_t)(uint16_t)(c.raw & 0xFFFF));
+    if (ret_ty == OMG_FFI_I32)  return omg_int((int64_t)(int32_t)(c.raw & 0xFFFFFFFFULL));
+    if (ret_ty == OMG_FFI_U32)  return omg_int((int64_t)(uint32_t)(c.raw & 0xFFFFFFFFULL));
+    return omg_int(c.raw);
 }
 
 /* === Native C FFI callbacks (pure ISO C static trampoline pools) ========== */
@@ -11395,6 +11667,9 @@ static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
 
 enum {
     OMG_CB_POOL_GP = 0,
+#if !defined(_WIN32)
+    OMG_CB_POOL_FP,          /* gives a number with a fraction */
+#endif
     OMG_CB_POOL_F64_0,
     OMG_CB_POOL_F32_0,
     OMG_CB_POOL_F64_GP,
@@ -11436,8 +11711,10 @@ typedef struct {
 } OmgFfiCbCallArgs;
 
 static OmgFfiCbSlot omg_ffi_cb_table[OMG_FFI_CB_MAX];
+#if defined(_WIN32)
 /* Maps (pool_kind, pool_idx) -> (slot_idx + 1), 0 means unused. */
 static uint8_t omg_ffi_fp_pool_slot[OMG_CB_POOL_COUNT][OMG_FFI_FP_POOL_MAX];
+#endif
 
 static OMG_NOINLINE void omg_ffi_cb_exec_inner(
     int slot_idx, Value fn_keep, uint8_t ret_kind, uint8_t argc,
@@ -11594,12 +11871,18 @@ static void omg_ffi_cb_invoke(
     memcpy(arg_kinds, slot->arg_kinds, 6);
     omg_inc(fn_keep);
 
-    OmgBlock cb_block;
-    cb_block.saved_sp = 0;
-    cb_block.row = NULL;
-    cb_block.saved_frame_top = omg_frame_top;
-    omg_block_push(&cb_block);
-    if (setjmp(cb_block.jb) != 0) {
+    /* Nobody can stand still on top of a call of C. */
+#ifdef OMG_COROUTINES
+    int held = omg_co_held;
+    omg_co_held = 1;
+#define OMG_CO_LET() (omg_co_held = held)
+#else
+#define OMG_CO_LET() ((void)0)
+#endif
+    jmp_buf cb_jb;
+    omg_block_open(&cb_jb, 0, 0, NULL);
+    if (setjmp(cb_jb) != 0) {
+        OMG_CO_LET();
         omg_dec(fn_keep);
         if (omg_ffi_call_depth > 0) {
             if (!omg_ffi_cb_has_err) {
@@ -11613,10 +11896,62 @@ static void omg_ffi_cb_invoke(
     }
     omg_ffi_cb_exec_inner(slot_idx, fn_keep, ret_kind, argc, arg_kinds,
                           in_args, out_gp, out_f64, out_f32);
-    (void)omg_block_take();
+    omg_block_close();
+    OMG_CO_LET();
     omg_dec(fn_keep);
 }
 
+#if !defined(_WIN32)
+/* On x86-64 and 64-bit ARM (and RISC-V) the first six arguments that are whole numbers or
+ * addresses come in registers of their own, and so do the first six with a fraction,
+ * whatever order they stand in. So two kinds of trampoline take every signature: one
+ * that gives a whole number, and one that gives a fraction. */
+static void omg_ffi_cb_from_registers(
+    int slot_idx, const int64_t gp[6], const double fp[6], int64_t *out_gp, double *out_fp
+) {
+    const OmgFfiCbSlot *slot = &omg_ffi_cb_table[slot_idx];
+    uint8_t ret_kind = slot->ret_kind;
+    OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca));
+    int g = 0, f = 0;
+    for (int i = 0; i < (int)slot->argc; i++) {
+        if (slot->arg_kinds[i] == OMG_FFI_F64) {
+            ca.f64[i] = fp[f++];
+        } else if (slot->arg_kinds[i] == OMG_FFI_F32) {
+            uint64_t whole; uint32_t low;             /* the lower half of its register */
+            memcpy(&whole, &fp[f++], 8);
+            low = (uint32_t)whole;
+            memcpy(&ca.f32[i], &low, 4);
+        } else {
+            ca.gp[i] = gp[g++];
+        }
+    }
+    float rf = 0.0f;
+    omg_ffi_cb_invoke(slot_idx, &ca, out_gp, out_fp, &rf);
+    if (ret_kind == OMG_FFI_F32) {
+        uint32_t low; uint64_t whole;
+        memcpy(&low, &rf, 4);
+        whole = 0xFFFFFFFF00000000ULL | low;          /* RISC-V wants the ones */
+        memcpy(out_fp, &whole, 8);
+    }
+}
+
+#define OMG_CB_TAKES \
+    int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, \
+    double d0, double d1, double d2, double d3, double d4, double d5
+#define OMG_DEF_CB_GP(N) \
+    static int64_t omg_ffi_cb_gp_##N(OMG_CB_TAKES) { \
+        int64_t gp[6] = {a0, a1, a2, a3, a4, a5}; double fp[6] = {d0, d1, d2, d3, d4, d5}; \
+        int64_t rg = 0; double rd = 0.0; \
+        omg_ffi_cb_from_registers((N), gp, fp, &rg, &rd); \
+        return rg; \
+    } \
+    static double omg_ffi_cb_fp_##N(OMG_CB_TAKES) { \
+        int64_t gp[6] = {a0, a1, a2, a3, a4, a5}; double fp[6] = {d0, d1, d2, d3, d4, d5}; \
+        int64_t rg = 0; double rd = 0.0; \
+        omg_ffi_cb_from_registers((N), gp, fp, &rg, &rd); \
+        return rd; \
+    }
+#else
 /* 64 universal GP/ptr/str/void C trampolines. */
 #define OMG_DEF_CB_GP(N) \
     static int64_t omg_ffi_cb_gp_##N(int64_t a0, int64_t a1, int64_t a2, \
@@ -11628,10 +11963,7 @@ static void omg_ffi_cb_invoke(
         omg_ffi_cb_invoke((N), &ca, &rg, &rd, &rf); \
         return rg; \
     }
-
-#define OMG_DEF_CB_GP_8(B) \
-    OMG_DEF_CB_GP(B##0) OMG_DEF_CB_GP(B##1) OMG_DEF_CB_GP(B##2) OMG_DEF_CB_GP(B##3) \
-    OMG_DEF_CB_GP(B##4) OMG_DEF_CB_GP(B##5) OMG_DEF_CB_GP(B##6) OMG_DEF_CB_GP(B##7)
+#endif
 
 OMG_DEF_CB_GP(0)  OMG_DEF_CB_GP(1)  OMG_DEF_CB_GP(2)  OMG_DEF_CB_GP(3)
 OMG_DEF_CB_GP(4)  OMG_DEF_CB_GP(5)  OMG_DEF_CB_GP(6)  OMG_DEF_CB_GP(7)
@@ -11649,10 +11981,12 @@ OMG_DEF_CB_GP(48) OMG_DEF_CB_GP(49) OMG_DEF_CB_GP(50) OMG_DEF_CB_GP(51)
 OMG_DEF_CB_GP(52) OMG_DEF_CB_GP(53) OMG_DEF_CB_GP(54) OMG_DEF_CB_GP(55)
 OMG_DEF_CB_GP(56) OMG_DEF_CB_GP(57) OMG_DEF_CB_GP(58) OMG_DEF_CB_GP(59)
 OMG_DEF_CB_GP(60) OMG_DEF_CB_GP(61) OMG_DEF_CB_GP(62) OMG_DEF_CB_GP(63)
-#undef OMG_DEF_CB_GP_8
 #undef OMG_DEF_CB_GP
 
-/* Dedicated pure-ISO-C floating-point callback trampoline pools (8 slots each). */
+#if defined(_WIN32)
+/* Windows passes an argument in the register of its place, and which of the two that is
+ * depends on its kind: so there is a trampoline for each signature that is wanted often.
+ * Dedicated pure-ISO-C floating-point callback trampoline pools (8 slots each). */
 #define OMG_CB_8(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
 
 #define OMG_DEF_F64_0(I) \
@@ -11859,6 +12193,8 @@ OMG_CB_8(OMG_DEF_F64_GP_F64_F32)
         default: return 0; \
     }
 
+#endif
+
 static uintptr_t omg_ffi_cb_get_tramp(int pool, int idx) {
     if (pool == OMG_CB_POOL_GP) {
         switch (idx) {
@@ -11897,6 +12233,21 @@ static uintptr_t omg_ffi_cb_get_tramp(int pool, int idx) {
             default: return 0;
         }
     }
+#if !defined(_WIN32)
+#define OMG_CB_FP_8(A, B, C, D, E, F, G, H) \
+        (uintptr_t)&omg_ffi_cb_fp_##A, (uintptr_t)&omg_ffi_cb_fp_##B, (uintptr_t)&omg_ffi_cb_fp_##C, \
+        (uintptr_t)&omg_ffi_cb_fp_##D, (uintptr_t)&omg_ffi_cb_fp_##E, (uintptr_t)&omg_ffi_cb_fp_##F, \
+        (uintptr_t)&omg_ffi_cb_fp_##G, (uintptr_t)&omg_ffi_cb_fp_##H
+    static const uintptr_t fractions[OMG_FFI_CB_MAX] = {
+        OMG_CB_FP_8(0, 1, 2, 3, 4, 5, 6, 7), OMG_CB_FP_8(8, 9, 10, 11, 12, 13, 14, 15),
+        OMG_CB_FP_8(16, 17, 18, 19, 20, 21, 22, 23), OMG_CB_FP_8(24, 25, 26, 27, 28, 29, 30, 31),
+        OMG_CB_FP_8(32, 33, 34, 35, 36, 37, 38, 39), OMG_CB_FP_8(40, 41, 42, 43, 44, 45, 46, 47),
+        OMG_CB_FP_8(48, 49, 50, 51, 52, 53, 54, 55), OMG_CB_FP_8(56, 57, 58, 59, 60, 61, 62, 63)
+    };
+#undef OMG_CB_FP_8
+    return fractions[idx];
+}
+#else
     switch (pool) {
         case OMG_CB_POOL_F64_0:           OMG_CB_PICK8(omg_cb_f64_0_, idx)
         case OMG_CB_POOL_F32_0:           OMG_CB_PICK8(omg_cb_f32_0_, idx)
@@ -11921,12 +12272,17 @@ static uintptr_t omg_ffi_cb_get_tramp(int pool, int idx) {
     }
 }
 #undef OMG_CB_PICK8
+#endif
 
 static int omg_ffi_is_fp_ty(int t) {
     return t == OMG_FFI_F32 || t == OMG_FFI_F64;
 }
 
 static int omg_ffi_cb_select_pool(int ret_ty, int argc, const int arg_tys[6]) {
+#if !defined(_WIN32)
+    (void)argc; (void)arg_tys;
+    return omg_ffi_is_fp_ty(ret_ty) ? OMG_CB_POOL_FP : OMG_CB_POOL_GP;
+#else
     int any_fp = omg_ffi_is_fp_ty(ret_ty);
     for (int i = 0; i < argc; i++) {
         if (omg_ffi_is_fp_ty(arg_tys[i])) any_fp = 1;
@@ -11968,6 +12324,7 @@ static int omg_ffi_cb_select_pool(int ret_ty, int argc, const int arg_tys[6]) {
     if (argc == 1 && arg_tys[0] == OMG_FFI_F32) return OMG_CB_POOL_GP_F32;
     if (argc == 2 && arg_tys[0] == OMG_FFI_F32 && arg_tys[1] == OMG_FFI_F32) return OMG_CB_POOL_GP_F32_F32;
     return -1;
+#endif
 }
 
 static Value omg_builtin_ffi_callback(Value sig, Value fn) {
@@ -12045,6 +12402,7 @@ static Value omg_builtin_ffi_callback(Value sig, Value fn) {
     }
 
     int pool_idx = slot_idx;
+#if defined(_WIN32)
     if (pool != OMG_CB_POOL_GP) {
         pool_idx = -1;
         for (int i = 0; i < OMG_FFI_FP_POOL_MAX; i++) {
@@ -12057,6 +12415,7 @@ static Value omg_builtin_ffi_callback(Value sig, Value fn) {
             omg_panic("ValueError", "ffi_callback: floating-point callback pool is full");
         }
     }
+#endif
 
     uintptr_t tramp = omg_ffi_cb_get_tramp(pool, pool_idx);
     if (tramp == 0) {
@@ -12074,9 +12433,11 @@ static Value omg_builtin_ffi_callback(Value sig, Value fn) {
     slot->pool_idx = (uint8_t)pool_idx;
     slot->tramp_addr = tramp;
     slot->ret_str_buf = NULL;
+#if defined(_WIN32)
     if (pool != OMG_CB_POOL_GP) {
         omg_ffi_fp_pool_slot[pool][pool_idx] = (uint8_t)(slot_idx + 1);
     }
+#endif
     return omg_int((int64_t)tramp);
 }
 
@@ -12093,9 +12454,11 @@ static Value omg_builtin_ffi_callback_free(Value ptr) {
         if (slot->used && slot->tramp_addr == target) {
             Value saved_fn = slot->fn;
             char *saved_str = slot->ret_str_buf;
+#if defined(_WIN32)
             if (slot->pool_kind != OMG_CB_POOL_GP) {
                 omg_ffi_fp_pool_slot[slot->pool_kind][slot->pool_idx] = 0;
             }
+#endif
             slot->used = 0;
             slot->fn = omg_none();
             slot->tramp_addr = 0;
@@ -12108,6 +12471,529 @@ static Value omg_builtin_ffi_callback_free(Value ptr) {
     omg_panic("ValueError", "ffi_callback_free: invalid or already freed callback pointer");
     return omg_none();
 }
+
+/* === Coroutines ===========================================================
+ * As in runtime/x64/coroutines.omg, where they are explained. As a value a coroutine
+ * is a closure whose code is omg_co_called(), and what it has captured are the first
+ * three values of its OmgCo. */
+#ifdef OMG_COROUTINES
+enum { OMG_CO_NEW, OMG_CO_RESTS, OMG_CO_RUNS, OMG_CO_ENDED, OMG_CO_FAILED };
+enum { OMG_CO_WORK, OMG_CO_OWNER, OMG_CO_VALUE, OMG_CO_HOLDS };
+
+typedef struct OmgCo {
+    Value holds[OMG_CO_HOLDS];  /* its proc, its owner, and the value that goes in or out */
+    OmgSpot spot;
+    struct OmgCo *back;         /* who ran it */
+    struct OmgCo *inner;        /* of a task that waits: the coroutine in it that does */
+    struct OmgCo *outer;        /* of a task that runs: the one around it */
+    struct OmgCo *next;         /* of those to give back */
+    OmgClosure *shell;          /* the closure, which counts nothing here */
+    OmgStr *fail;               /* an error to be raised where it stands */
+    Value trail;                /* where the error came from that ended it, a byte list */
+    char *low;                  /* its rows and its stack */
+    int state;
+    int left;                   /* it stood still, and will never go on */
+    int is_task;
+    /* The variables of the runtime that belong to a stack, while another one runs. */
+    Value *rows, *rows_end;
+    OmgBlock *blocks;
+    int block_top, block_max;
+    OmgFrame *frames;
+    int frame_top, frame_max, frame_dropped;
+    int held;
+    int ffi_depth, ffi_has_err;
+    Value ffi_err;
+    uintptr_t limit;
+} OmgCo;
+
+static OmgCo omg_co_main;               /* the program itself */
+static OmgCo *omg_co_now = NULL;        /* the one that runs; NULL before the first co_make() */
+static OmgCo *omg_co_task = NULL;       /* the task that runs */
+
+/* --- stacks ---
+ * Each is a piece of addresses that has memory where it was used: the rows, which grow
+ * upwards, and behind them the stack, which grows down. Free ones are kept; the first word
+ * has the next. On Windows the stack is that of a fiber, which goes on with the next
+ * coroutine when it has ended one. */
+#define OMG_CO_STACK ((size_t)1 << 20)
+#define OMG_CO_STACK_KEPT ((size_t)1 << 18)     /* at its end, for functions that do not look */
+#define OMG_CO_WARM ((size_t)1 << 15)
+static char *omg_stacks = NULL;
+
+static size_t omg_co_rows(void) {
+    return (OMG_CO_STACK / 2 + omg_rows_spare * sizeof(Value) + 65535) & ~(size_t)65535;
+}
+
+#ifdef _WIN32
+#define OMG_CO_ROWS_READY ((size_t)1 << 15)     /* besides what lies behind omg_rows_end */
+#define OMG_CO_HEAD 32
+
+static void omg_co_begin(void);
+static VOID WINAPI omg_co_fiber(LPVOID of) {
+    (void)of;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery((LPCVOID)&mbi, &mbi, sizeof(mbi))) {
+        omg_co_now->limit = omg_stack_limit = (uintptr_t)mbi.AllocationBase + OMG_CO_STACK_KEPT;
+    }
+    for (;;) omg_co_begin();
+}
+
+/* More memory for the rows of the coroutine that runs. */
+static int omg_rows_more(void) {
+    if (!omg_co_now || omg_co_now == &omg_co_main) return 0;
+    char *from = (char *)(omg_rows_end + omg_rows_spare);
+    if (from >= omg_co_now->low + omg_co_rows()) return 0;
+    if (!VirtualAlloc(from, OMG_CO_ROWS_READY, MEM_COMMIT, PAGE_READWRITE)) return 0;
+    omg_rows_end += OMG_CO_ROWS_READY / sizeof(Value);
+    return 1;
+}
+
+/* The block has a word for the next free one, one for its fiber and one for where its
+ * rows end so far, and then the rows. */
+static void omg_stack_new(OmgCo *c) {
+    char *low = omg_stacks;
+    if (low) {
+        omg_stacks = ((char **)low)[0];
+    } else {
+        size_t ready = (omg_rows_spare * sizeof(Value) + 4095) / 4096 * 4096 + OMG_CO_ROWS_READY;
+        low = (char *)VirtualAlloc(NULL, omg_co_rows(), MEM_RESERVE, PAGE_READWRITE);
+        LPVOID fiber = CreateFiberEx(0, OMG_CO_STACK, FIBER_FLAG_FLOAT_SWITCH, omg_co_fiber, NULL);
+        if (!low || !fiber || !VirtualAlloc(low, ready, MEM_COMMIT, PAGE_READWRITE)) {
+            fprintf(stderr, "out of memory\n");
+            exit(1);
+        }
+        ((LPVOID *)low)[1] = fiber;
+        ((Value **)low)[2] = (Value *)(low + ready) - omg_rows_spare;
+        ((uintptr_t *)low)[3] = 0;
+    }
+    c->low = low;
+    c->rows = (Value *)(low + OMG_CO_HEAD);
+    c->rows_end = ((Value **)low)[2];
+    c->spot.fiber = ((LPVOID *)low)[1];
+    c->limit = ((uintptr_t *)low)[3];
+}
+
+static void omg_stack_free(OmgCo *c) {
+    char *low = c->low;
+    if (c->left) {
+        DeleteFiber(((LPVOID *)low)[1]);
+        VirtualFree(low, 0, MEM_RELEASE);
+        return;
+    }
+    ((Value **)low)[2] = c->rows_end;
+    ((uintptr_t *)low)[3] = c->limit;
+    ((char **)low)[0] = omg_stacks;
+    omg_stacks = low;
+}
+#else
+#define OMG_CO_HEAD 16
+
+static void omg_co_begin(void);
+
+static void omg_stack_new(OmgCo *c) {
+    size_t rows = omg_co_rows(), size = rows + OMG_CO_STACK;
+    if (!omg_stacks) {
+        size_t n = 8;
+        int flags = MAP_PRIVATE | MAP_ANON;
+#ifdef MAP_NORESERVE
+        flags |= MAP_NORESERVE;
+#endif
+        char *p = (char *)mmap(NULL, size * n, PROT_READ | PROT_WRITE, flags, -1, 0);
+        if (p == (char *)MAP_FAILED) { fprintf(stderr, "out of memory\n"); exit(1); }
+#ifdef MADV_NOHUGEPAGE
+        madvise(p, size * n, MADV_NOHUGEPAGE);  /* the first word would cost 2 MiB */
+#endif
+        while (n-- > 0) {
+            *(char **)(p + n * size) = omg_stacks;
+            omg_stacks = p + n * size;
+        }
+    }
+    char *low = omg_stacks, *top = low + size;
+    omg_stacks = *(char **)low;
+    c->low = low;
+    c->rows = (Value *)(low + OMG_CO_HEAD);
+    c->rows_end = (Value *)(low + rows) - omg_rows_spare;
+    c->limit = (uintptr_t)(low + rows + OMG_CO_STACK_KEPT);
+#ifdef OMG_ASAN
+    ASAN_UNPOISON_MEMORY_REGION(low, size);
+    c->spot.low = low + rows;
+    c->spot.size = OMG_CO_STACK;
+#endif
+#ifdef OMG_UCONTEXT
+    getcontext(&c->spot.at);
+    c->spot.at.uc_stack.ss_sp = low + rows;
+    c->spot.at.uc_stack.ss_size = OMG_CO_STACK;
+    c->spot.at.uc_link = NULL;
+    (void)top;
+    makecontext(&c->spot.at, omg_co_begin, 0);
+#else
+    /* What omg_switch() takes from it: nothing in the registers, and omg_co_begin(). */
+    void **sp = (void **)top - OMG_SWITCH_WORDS;
+    memset(sp, 0, OMG_SWITCH_WORDS * sizeof(void *));
+    sp[OMG_SWITCH_AT] = (void *)omg_co_begin;
+    c->spot.sp = sp;
+#endif
+}
+
+/* When much of it was used, that memory goes back. Some words tell: those that nobody
+ * wrote are 0. */
+static void omg_stack_free(OmgCo *c) {
+    char *low = c->low;
+#ifdef __linux__
+    size_t rows = omg_co_rows();
+    uint64_t used = 0, *at = (uint64_t *)(low + rows + OMG_CO_STACK - OMG_CO_WARM);
+#ifdef OMG_ASAN
+    ASAN_UNPOISON_MEMORY_REGION(low, rows + OMG_CO_STACK);
+#endif
+    for (int i = 1; i <= 256; i++) used |= at[-i];
+    if (used) madvise(low + rows, OMG_CO_STACK - OMG_CO_WARM, MADV_DONTNEED);
+    at = (uint64_t *)(low + OMG_CO_WARM);
+    used = 0;
+    for (int i = 0; i < 256; i++) used |= at[i];
+    if (used) madvise(low + OMG_CO_WARM, rows - OMG_CO_WARM, MADV_DONTNEED);
+#endif
+    *(char **)low = omg_stacks;
+    omg_stacks = low;
+}
+#endif
+
+/* --- going over --- */
+
+/* Go on with `to`. Comes back when somebody goes on with the one that runs now. */
+OMG_NOINLINE static void omg_co_to(OmgCo *to, int last) {
+    OmgCo *from = omg_co_now;
+    int on_first = omg_first == NULL;
+    if (on_first) omg_first = &from->spot;
+#define OMG_CO_EACH(DO) \
+    DO(rows, omg_rows) DO(rows_end, omg_rows_end) DO(blocks, omg_block_stack) DO(block_top, omg_block_top) \
+    DO(block_max, omg_block_max) DO(frames, omg_frame_stack) DO(frame_top, omg_frame_top) \
+    DO(frame_max, omg_frame_max) DO(frame_dropped, omg_frame_dropped) DO(held, omg_co_held) \
+    DO(ffi_depth, omg_ffi_call_depth) DO(ffi_has_err, omg_ffi_cb_has_err) DO(ffi_err, omg_ffi_cb_err) \
+    DO(limit, omg_stack_limit)
+#define OMG_CO_KEEP(FIELD, VAR) from->FIELD = VAR;
+#define OMG_CO_TAKE(FIELD, VAR) VAR = to->FIELD;
+    OMG_CO_EACH(OMG_CO_KEEP)
+    OMG_CO_EACH(OMG_CO_TAKE)
+    omg_co_now = to;
+    omg_go(&from->spot, &to->spot, last);
+    if (!on_first) return;
+    /* A call that is to run here (omg_on_first), before anybody goes on with us? */
+    while (omg_wanted.call) {
+        void (*call)(void *) = omg_wanted.call;
+        OmgSpot *back = omg_wanted.back;
+        omg_wanted.call = NULL;
+        call(omg_wanted.with);
+        omg_go(&from->spot, back, 0);
+    }
+    omg_first = NULL;
+}
+
+/* Its proc has ended, or will never go on: what the runtime had for its stack. */
+static void omg_co_over(OmgBlock *blocks, OmgFrame *frames) {
+    free(blocks);
+    free(frames);
+}
+
+/* The proc of a coroutine, with what it needs in a row, as in omg_ffi_cb_exec_inner(). */
+OMG_NOINLINE static Value omg_co_call(Value work) {
+    Value n = omg_none();
+    Value *const omg_row = OMG_ROW_NEW();
+    omg_row[0] = work;
+    omg_row[1] = n;
+    OMG_ROW(2, 0, 0);
+    omg_row[1] = omg_unwrap_callable(work);
+    if (omg_row[1].tag != OMG_CLOSURE) omg_panic("TypeError", "a coroutine is made of a proc");
+    OmgClosure *c = omg_row[1].v.c;
+    omg_args = &n;
+    omg_frame_push(c->name, omg_current_file_idx, omg_current_line);
+    Value v = c->fn(c->captured, c->cap_count, 0,
+                    n, n, n, n, n, n OMG_MORE_NONE);
+    omg_frame_pop();
+    OMG_ROW_END();
+    omg_dec(omg_row[1]);
+    omg_dec(omg_row[0]);
+    return v;
+}
+
+/* The first thing on a new stack. */
+static void omg_co_begin(void) {
+    OMG_ARRIVED(NULL);
+    OmgCo *c = omg_co_now;
+    /* The proc is given back when it has ended, and not only with the coroutine. */
+    Value work = c->holds[OMG_CO_WORK];
+    c->holds[OMG_CO_WORK] = omg_none();
+    if (c->fail) {
+        /* It is told to end before it has begun. */
+        Value text = omg_str_from_obj(c->fail);
+        c->fail = NULL;
+        c->state = OMG_CO_FAILED;
+        omg_assign(&c->holds[OMG_CO_VALUE], text);
+        omg_dec(work);
+    } else {
+        jmp_buf end;
+        omg_block_open(&end, 0, 0, NULL);
+        omg_block_stack[0].saved_frame_top = 1;     /* a traceback has the calls in here only */
+        if (setjmp(end) != 0) {
+            c->state = OMG_CO_FAILED;
+            c->trail = omg_builtin_error_trail();
+            omg_assign(&c->holds[OMG_CO_VALUE], omg_pending_error);
+        } else {
+            Value v = omg_co_call(work);
+            omg_block_close();
+            c->state = OMG_CO_ENDED;
+            omg_assign(&c->holds[OMG_CO_VALUE], v);
+        }
+    }
+    omg_co_over(omg_block_stack, omg_frame_stack);
+    omg_block_stack = NULL;
+    omg_block_top = omg_block_max = 0;
+    omg_frame_stack = NULL;
+    omg_frame_top = omg_frame_max = omg_frame_dropped = 0;
+    if (c->is_task) omg_co_task = c->outer;
+    omg_co_to(c->back, 1);      /* comes back for the next one, on Windows only */
+}
+
+/* --- the builtins --- */
+
+static Value omg_co_called(Value *captured, int cap_count, int argc,
+                           Value a0, Value a1, Value a2, Value a3, Value a4, Value a5 OMG_MORE_PARAMS) {
+    (void)captured; (void)cap_count;
+    omg_drop_args(argc);
+    omg_frame_pop();
+    omg_panic("TypeError", "a coroutine is not called: co_run() goes on with it");
+}
+
+static Value omg_co_make(Value work, Value owner, int is_task) {
+    int right = work.tag == OMG_CLOSURE && work.v.c->nparams == work.v.c->optional;
+    if (work.tag == OMG_DICT) {
+        Value callee = omg_unwrap_callable(work);
+        right = callee.tag == OMG_CLOSURE && callee.v.c->nparams == callee.v.c->optional;
+        omg_dec(callee);
+    }
+    if (!right) omg_panic("TypeError", "co_make() expects a proc that takes no arguments");
+    if (!omg_co_now) {
+#ifdef _WIN32
+        if (!ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH)) omg_panic("RuntimeError", "no fibers here");
+#endif
+        omg_first_limit = omg_stack_limit;
+        omg_co_main.state = OMG_CO_RUNS;
+        omg_co_now = &omg_co_main;
+    }
+    OMG_MAY_SEARCH();
+    OmgCo *c = (OmgCo *)calloc(1, sizeof(OmgCo));
+    if (!c) { fprintf(stderr, "out of memory\n"); exit(1); }
+    omg_inc(work);
+    omg_inc(owner);
+    c->holds[OMG_CO_WORK] = work;
+    c->holds[OMG_CO_OWNER] = owner;
+    c->holds[OMG_CO_VALUE] = omg_none();
+    c->trail = omg_none();
+    c->ffi_err = omg_unset();
+    c->is_task = is_task;
+    Value v = omg_closure(omg_co_called, "", 1, c->holds, OMG_CO_HOLDS);
+    c->shell = v.v.c;
+    return v;
+}
+
+static Value omg_builtin_co_make_1(Value work) { return omg_co_make(work, omg_none(), 0); }
+static Value omg_builtin_co_make_2(Value work, Value owner) { return omg_co_make(work, owner, 1); }
+
+static OmgCo *omg_co_of(Value v, const char *what) {
+    if (v.tag != OMG_CLOSURE || v.v.c->fn != omg_co_called) {
+        omg_panicf("TypeError", "%s() expects what co_make() gives", what);
+    }
+    return (OmgCo *)v.v.c->captured;
+}
+
+/* Go on with it, with a value for the co_rest() at which it stands or an error to be
+ * raised there; both are given away. True when it stands still once more, false when it
+ * has ended. */
+static Value omg_co_run(OmgCo *c, Value value, OmgStr *fail) {
+    if (c->state >= OMG_CO_RUNS) {
+        omg_dec(value);
+        if (fail) omg_dec(omg_str_from_obj(fail));
+        if (c->state == OMG_CO_RUNS) omg_panic("RuntimeError", "this coroutine runs already");
+        omg_panic("ValueError", "this coroutine has ended");
+    }
+    if (c->state == OMG_CO_NEW) {
+        omg_stack_new(c);
+        c->frame_max = 16;
+        c->frames = (OmgFrame *)malloc((size_t)c->frame_max * sizeof(OmgFrame));
+        if (!c->frames) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    Value shell;
+    shell.tag = OMG_CLOSURE;
+    shell.v.c = c->shell;
+    omg_inc(shell);             /* it can lose all who hold it meanwhile */
+    omg_assign(&c->holds[OMG_CO_VALUE], value);
+    c->fail = fail;
+    c->state = OMG_CO_RUNS;
+    c->back = omg_co_now;
+    OmgCo *to = c;
+    if (c->is_task) {
+        c->outer = omg_co_task;
+        omg_co_task = c;
+        if (c->inner) {
+            to = c->inner;
+            c->inner = NULL;
+        }
+    }
+    omg_co_to(to, 0);
+    int more = c->state == OMG_CO_RESTS;
+    if (!more) omg_stack_free(c);
+    omg_dec(shell);
+    return omg_bool(more);
+}
+
+static Value omg_builtin_co_run_1(Value c) { return omg_co_run(omg_co_of(c, "co_run"), omg_none(), NULL); }
+static Value omg_builtin_co_run_2(Value of, Value value) {
+    OmgCo *c = omg_co_of(of, "co_run");
+    omg_inc(value);
+    return omg_co_run(c, value, NULL);
+}
+
+static Value omg_builtin_co_fail(Value of, Value text) {
+    OmgCo *c = omg_co_of(of, "co_fail");
+    if (text.tag != OMG_STR) omg_panic("TypeError", "co_fail() expects the text of an error");
+    omg_inc(text);
+    return omg_co_run(c, omg_none(), text.v.s);
+}
+
+static Value omg_builtin_co_value(Value of) {
+    OmgCo *c = omg_co_of(of, "co_value");
+    Value v = c->holds[OMG_CO_VALUE];
+    if (c->state == OMG_CO_RUNS) omg_panic("RuntimeError", "this coroutine runs, and has no value yet");
+    omg_inc(v);
+    if (c->state == OMG_CO_FAILED) {
+        if (c->trail.tag == OMG_BYTES) {
+            omg_builtin_error_trail_back(v, c->trail);
+            omg_again = OMG_AGAIN_HERE;
+        }
+        omg_throw(v.v.s);
+    }
+    return v;
+}
+
+/* After standing still: the error that is to be raised here, or the value that co_run()
+ * was given. Whoever waited takes over its count. */
+static Value omg_co_back(OmgCo *c) {
+    OmgStr *text = c->fail;
+    if (text) {
+        c->fail = NULL;
+        omg_throw(text);
+    }
+    Value v = c->holds[OMG_CO_VALUE];
+    c->holds[OMG_CO_VALUE] = omg_none();
+    return v;
+}
+
+#define OMG_CO_HELD_TEXT "nobody can wait in a proc that C or the runtime has called"
+
+static Value omg_builtin_co_rest(Value value) {
+    OmgCo *c = omg_co_now;
+    if (!c || c == &omg_co_main || c->is_task) omg_panic("RuntimeError", "co_rest() outside of a coroutine");
+    if (omg_co_held) omg_panic("RuntimeError", OMG_CO_HELD_TEXT);
+    omg_inc(value);
+    omg_assign(&c->holds[OMG_CO_VALUE], value);
+    c->state = OMG_CO_RESTS;
+    omg_co_to(c->back, 0);
+    return omg_co_back(c);
+}
+
+/* Can the task that runs be left standing here? */
+static void omg_co_check(void) {
+    int held = omg_co_held;
+    for (OmgCo *c = omg_co_now; !held && c != omg_co_task;) {
+        c = c->back;
+        held = c->held;
+    }
+    if (held) omg_panic("RuntimeError", OMG_CO_HELD_TEXT);
+}
+
+/* The task stands still. `until` is for whoever runs it. */
+static OmgCo *omg_co_pause(Value until) {
+    OmgCo *c = omg_co_task;
+    omg_assign(&c->holds[OMG_CO_VALUE], until);
+    c->state = OMG_CO_RESTS;
+    c->inner = omg_co_now;
+    omg_co_task = c->outer;
+    omg_co_to(c->back, 0);
+    return c;
+}
+
+static Value omg_builtin_co_wait(Value until) {
+    if (!omg_co_task) omg_panic("RuntimeError", "co_wait() outside of a task");
+    omg_co_check();
+    omg_inc(until);
+    return omg_co_back(omg_co_pause(until));
+}
+
+/* --- nobody holds it any more --- */
+
+/* Give back what the stack of one that stands still holds. */
+static void omg_co_let_go(OmgCo *c) {
+    omg_rows_drop((Value *)(c->low + OMG_CO_HEAD), c->rows);
+    omg_co_over(c->blocks, c->frames);
+    c->left = 1;
+    omg_stack_free(c);
+}
+
+/* What was on its stack can hold others, and those others again. So they are taken one
+ * after the other, however many there are. */
+static void omg_co_gone(OmgCo *c) {
+    static int giving = 0;
+    static OmgCo *waiting = NULL;
+    if (giving) {
+        c->next = waiting;
+        waiting = c;
+        return;
+    }
+    giving = 1;
+    for (;;) {
+        if (c->state == OMG_CO_RESTS) {
+            /* The task and the coroutines that it was running when it stood still. */
+            for (OmgCo *at = c->inner ? c->inner : c; at != c;) {
+                OmgCo *next = at->back;
+                Value shell;
+                shell.tag = OMG_CLOSURE;
+                shell.v.c = at->shell;
+                omg_co_let_go(at);
+                at->state = OMG_CO_ENDED;
+                omg_dec(shell);         /* omg_co_run() had counted it */
+                at = next;
+            }
+            omg_co_let_go(c);
+        }
+        omg_dec(c->trail);
+        free(c);
+        c = waiting;
+        if (!c) break;
+        waiting = c->next;
+    }
+    giving = 0;
+}
+
+/* What a closure has captured, when the closure goes. */
+static void omg_captured_free(OmgClosure *c) {
+    if (c->fn == omg_co_called) omg_co_gone((OmgCo *)c->captured);
+    else free(c->captured);
+}
+
+#else
+/* A program that has no co_make() can still ask call_builtin() for them. */
+static Value omg_builtin_co_make_1(Value work) {
+    (void)work;
+    omg_panic("RuntimeError", "co_make() is only there in a program that calls it by its name");
+}
+static Value omg_builtin_co_make_2(Value work, Value owner) { (void)owner; return omg_builtin_co_make_1(work); }
+static Value omg_co_none(const char *what) { omg_panicf("TypeError", "%s() expects what co_make() gives", what); }
+static Value omg_builtin_co_run_1(Value c) { (void)c; return omg_co_none("co_run"); }
+static Value omg_builtin_co_run_2(Value c, Value v) { (void)c; (void)v; return omg_co_none("co_run"); }
+static Value omg_builtin_co_fail(Value c, Value t) { (void)c; (void)t; return omg_co_none("co_fail"); }
+static Value omg_builtin_co_value(Value c) { (void)c; return omg_co_none("co_value"); }
+static Value omg_builtin_co_rest(Value v) { (void)v; omg_panic("RuntimeError", "co_rest() outside of a coroutine"); }
+static Value omg_builtin_co_wait(Value v) { (void)v; omg_panic("RuntimeError", "co_wait() outside of a task"); }
+#endif
 
 /* === Reflective dispatch ================================================== */
 
@@ -12128,6 +13014,11 @@ static Value omg_call_builtin(Value name, Value args) {
 
     if (argc == 1) {
         if (strcmp(n, "bytes_shared") == 0) return omg_builtin_bytes_shared(a[0]);
+        if (strcmp(n, "co_make") == 0) return omg_builtin_co_make_1(a[0]);
+        if (strcmp(n, "co_run") == 0) return omg_builtin_co_run_1(a[0]);
+        if (strcmp(n, "co_value") == 0) return omg_builtin_co_value(a[0]);
+        if (strcmp(n, "co_rest") == 0) return omg_builtin_co_rest(a[0]);
+        if (strcmp(n, "co_wait") == 0) return omg_builtin_co_wait(a[0]);
         if (strcmp(n, "shared_make") == 0) return omg_builtin_shared_make(a[0]);
         if (strcmp(n, "shared_open") == 0) return omg_builtin_shared_open(a[0]);
         if (strcmp(n, "shared_remove") == 0) return omg_builtin_shared_remove(a[0]);
@@ -12227,6 +13118,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "fork") == 0)              return omg_builtin_fork();
         if (strcmp(n, "tcp_pair") == 0)          return omg_builtin_tcp_pair();
         if (strcmp(n, "interrupted") == 0)       return omg_builtin_interrupted();
+        if (strcmp(n, "traceback") == 0)         return omg_builtin_traceback();
     }
     if (argc == 1) {
         if (strcmp(n, "print") == 0)           return omg_builtin_print(a[0]);
@@ -12295,6 +13187,9 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "clipboard_set") == 0) return omg_builtin_clipboard_set(a[0], a[1]);
         if (strcmp(n, "ffi_sym") == 0)       return omg_builtin_ffi_sym(a[0], a[1]);
         if (strcmp(n, "ffi_callback") == 0)  return omg_builtin_ffi_callback(a[0], a[1]);
+        if (strcmp(n, "co_make") == 0) return omg_builtin_co_make_2(a[0], a[1]);
+        if (strcmp(n, "co_run") == 0) return omg_builtin_co_run_2(a[0], a[1]);
+        if (strcmp(n, "co_fail") == 0) return omg_builtin_co_fail(a[0], a[1]);
     }
     if (argc == 3) {
         if (strcmp(n, "pty_resize") == 0) return omg_builtin_pty_resize(a[0], a[1], a[2]);
