@@ -32,7 +32,11 @@ nobody reminds and no server is asked. Invitations are sent when the [mail progr
 
 - Nothing in the window waits for a server: it reads what is on the disk, and `omg-agenda` tells it when that is
   different.
-- Everything can be undone, also after a server has changed the same event in the meantime: its change stays.
+- Everything can be undone, also after a server has changed the same event in the meantime: its change stays. Answers to
+  invitations can be undone too, but a mail that has gone is not called back.
+- What others change while a dialog is open is put together with what was typed. When something cannot be saved, the dialog
+  stays with all that is in it, and offers another calendar if its own is gone.
+- "This one and all later ones" invites new guests only to the new series.
 - Every view tells a screen reader what is on the day that is chosen, and everything works with the keys alone.
 - The month in [the desktop's bar](../../desktop/README.md) asks `omg-agenda --glance`, not this program.
 
