@@ -184,6 +184,7 @@ the journal is never used: nothing, and if it was not ejected: nothing
 the journal is damaged: nothing, and if it was not ejected: This disk was not ejected on the Mac, and its journal cannot be used. The latest changes are missing here.
 what was there before: not supported: this disk has the HFS that Macs used before 1998
 with an HFS+ in it: true
+a link that nobody had written yet: link, 0 bytes
 after a crash: nothing
 when nobody knew of the newest changes: true
 or only of the first: true
