@@ -147,9 +147,14 @@ with() {
 case "$(uname -s)" in
     Linux)
         with apt-get apt
-        with docker dnf
-        # Its image is for x86-64 alone.
-        [ "$(uname -m)" != x86_64 ] || with docker makepkg
+        if docker info >/dev/null 2>&1; then
+            with docker dnf
+            # Its image is for x86-64 alone.
+            [ "$(uname -m)" != x86_64 ] || with docker makepkg
+        else
+            echo "== dnf, makepkg"
+            echo "  (skipped: no Docker runs here)"
+        fi
         with /home/linuxbrew/.linuxbrew/bin/brew brew ;;
     Darwin) with brew brew ;;
     *)
