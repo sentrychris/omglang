@@ -12,7 +12,7 @@ through pipes. Its parts run beside each other, about a quarter of a minute.
 | `problems_test.omg` | Every problem with its place, the texts of the messages, repairs, settings, kinds of values, and files that cannot be read |
 | `protocol_test.omg` | Messages in pieces, wrong ones, cancelled ones, what a position counts, editors that can do less, files that change on the disk, and every way to end |
 | `random_test.omg` | What nobody would think of, see below |
-| `words_test.omg` | `tools/lsp/words.omg`: is every builtin and keyword of the compiler in it, with all its parameters; does every example run and print what it says; does the grammar of VS Code colour the same names |
+| `words_test.omg` | `src/words.omg`: is every builtin and keyword of the compiler in it, with all its parameters; does every example run and print what it says; does the grammar of VS Code colour the same names |
 | `corpus_test.omg` | Every program of the repository: no errors in any, and no warnings outside of `tests/` |
 | `neovim.sh`, `neovim.lua` | Not part of the suite: the server in a real Neovim, with the configuration from `tools/lsp/README.md` |
 

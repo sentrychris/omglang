@@ -27,7 +27,7 @@ cannot wait for a pipe, so the server has a thread of its own, sleeps on a count
 gets its bytes from the main thread. 190 lines of TypeScript do that, `vscode/server/src/host.ts`.
 All waiting in the server is in one file for it, `pipes.omg`.
 
-**What is said about the language is written in OMG**, by hand, in `tools/lsp/words.omg`. The suite `lsp`
+**What is said about the language is written in OMG**, by hand, in `src/words.omg`. The suite `lsp`
 runs every example in it.
 
 **The debugger is not in the extension.** `omg-debug` knows how a program looks from the inside, so it

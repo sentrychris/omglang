@@ -157,7 +157,7 @@ completion works in the middle of a line that is not finished.
 | `semantic.omg` | Colours by meaning |
 | `render.omg` | What is shown about something, as Markdown |
 | `format.omg` | The formatter, also behind `tools/dev/omg-fmt.omg` |
-| `words.omg` | What is said about builtins, keywords and operators, written by hand |
+| `tables.omg` | What is said about builtins, keywords and operators: the tables of [`src/words.omg`](../../src/words.omg), which is written by hand and which `omg --doc` shows as well |
 
 From the compiler it takes the tables of keywords, builtins and types, how an
 import is resolved, and the hints of `src/diagnostics.omg`. The lexer and the
@@ -165,7 +165,7 @@ parser are its own, since those of the compiler have no places in a line and sto
 first error; the tests hold both to the same first error on thousands of broken
 files.
 
-A new builtin goes into `words.omg`, with an example. The suite runs that, and compares
+A new builtin goes into `src/words.omg`, with an example. The suite runs that, and compares
 what it prints with what stands behind `# →`; an example that needs a network, a terminal or
 the like says `runs: false`. New syntax needs `lexer.omg` and `tree.omg`, and
 usually `analysis.omg`. The suite notices when any of it was forgotten.
