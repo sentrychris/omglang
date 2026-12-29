@@ -844,15 +844,25 @@ $(br_page --page-only --size 2176x1436 --zoom 2 tests/browser/pages/js/events.ht
         "$(tr -d '\r' < tests/browser/want/js-intl-duration.txt)" "$(br_page tests/browser/pages/js/intl-duration.html)"
     assert_eq "scripts write numbers, prices, lists and names in many languages, and find the form of a word, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-intl-numbers.txt)" "$(br_page tests/browser/pages/js/intl-numbers.html)"
+    assert_eq "scripts write dates in 408 languages and 16 calendars, one alone and two as one text, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-intl-dates.txt)" "$(TZ=UTC br_page tests/browser/pages/js/intl-dates.html)"
     # what is right in one place can be wrong in another: the answers of several, one after the other
-    br_dates=""
-    for br_zone in UTC America/New_York Europe/London Asia/Kolkata Australia/Lord_Howe America/Sao_Paulo; do
-        br_dates="$br_dates== $br_zone
-$(TZ=$br_zone br_page tests/browser/pages/js/dates-clock.html)
+    br_zones() {
+        local page="$1" zone all=""
+        shift
+        for zone in "$@"; do
+            all="$all== $zone
+$(TZ=$zone br_page "$page")
 "
-    done
+        done
+        printf '%s' "$all"
+    }
     assert_eq "Date in six time zones: hours that are left out or there twice, and texts that are read as dates, as in Chromium" \
-        "$(tr -d '\r' < tests/browser/want/js-dates-clock.txt)" "${br_dates%?}"
+        "$(tr -d '\r' < tests/browser/want/js-dates-clock.txt)" \
+        "$(br_zones tests/browser/pages/js/dates-clock.html UTC America/New_York Europe/London Asia/Kolkata Australia/Lord_Howe America/Sao_Paulo)"
+    assert_eq "toLocaleString() of a Date and its sisters in six time zones, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-dates-text.txt)" \
+        "$(br_zones tests/browser/pages/js/dates-text.html UTC America/New_York Europe/Paris Asia/Kolkata Australia/Lord_Howe America/Sao_Paulo)"
     assert_eq "innerText of 157 small pages and 795 made up at random, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-inner.txt)" "$(br_page tests/browser/pages/js/inner.html)"
     assert_eq "URL, links and location, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-addresses.txt)" \
