@@ -329,7 +329,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/pipe.omg`](kernel/pipe.omg) | Pipes |
 | [`tools/os/kernel/fifo.omg`](kernel/fifo.omg) | Pipes that have a name in a directory (`mkfifo`), and `mknod` |
 | [`tools/os/kernel/notify.omg`](kernel/notify.omg) | Telling programs what happens to files (inotify) |
-| [`tools/os/kernel/pty.omg`](kernel/pty.omg) | Pseudo-terminals: echo, line editing, Ctrl+C, Ctrl+Z and Ctrl+D between a terminal emulator and the programs in it |
+| [`tools/os/kernel/pty.omg`](kernel/pty.omg) | Pseudo-terminals: echo, line editing, Ctrl+C, Ctrl+Z, Ctrl+D, Ctrl+S and Ctrl+Q between a terminal emulator and the programs in it |
+| [`tools/os/kernel/termios.omg`](kernel/termios.omg) | How a terminal is set, in the three forms that programs ask for it: `termio`, `termios` and `termios2`, which the C library of 2025 uses |
 | [`tools/os/kernel/dev.omg`](kernel/dev.omg) | The names in `/dev`, and the simple devices |
 | [`tools/os/kernel/rawio.omg`](kernel/rawio.omg) | Registers of devices for programs that look after hardware: `/dev/port`, `/dev/mem` and the configuration of PCI devices |
 | [`tools/os/kernel/acpidev.omg`](kernel/acpidev.omg) | `/dev/acpi`: buttons, events and the lock of the firmware, for the program that runs the procs in its tables |
