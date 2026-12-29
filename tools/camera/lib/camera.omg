@@ -1,0 +1,336 @@
+;;;omg
+# tools/camera/lib/camera.omg: a webcam on USB, for a program in OMG
+#
+#     for c in camera.all() { emit c.name }
+#     alloc cam := camera.Camera(camera.all()[0], {
+#         ready: proc() { cam.start(640, 480, 30) },
+#         picture: proc(p) { ... pixels.read(p.kind, p.data, p.from, p.width, p.height) ... },
+#         trouble: proc(why) { ... },       # there are no pictures (any more); it can be started again
+#         lost: proc(why) { ... },          # it cannot be used at all, or was unplugged
+#     })
+#
+# Nothing here waits. As with link.omg, whoever has several things to wait for asks `wants()`
+# for [handles to read, handles to write, ms or -1] and gives what tcp_poll says to `turn(r, w)`.
+#
+# Whoever is slow gets the newest picture and misses others: p.number counts all.
+#
+# When its pictures stop in the middle, because of a bad cable for example, it is started
+# again a few times before anybody hears of trouble.
+
+import "../../usb/lib/devices.omg" as devices
+import "../../usb/lib/link.omg" as link
+import "uvc.omg" as uvc
+import "std/bytes" as bytes
+import "std/str" as str
+
+alloc TALK := ["omg-usb-talk"]
+alloc PATIENCE := 5000                  # ms until the first picture, and between two
+alloc TRIES := 3                        # so often it is started again by itself when its pictures stop,
+alloc WELL := 10_000                    # and as often once more when they have come for so many ms
+
+# The webcams that there are: {name, device}.
+proc all() { return of(devices.all()) }
+proc of(list) {
+    alloc out := []
+    for d in list {
+        if length([i for i in d.interfaces if i.cls == uvc.VIDEO and i.subclass == uvc.STREAMING]) == 0 { continue }
+        append(out, {name: name_of(d), device: d})
+    }
+    return out
+}
+proc name_of(d) {
+    alloc model := str.trim(d.model)
+    if model != "" { return model }
+    return d.maker != "" ? f"Camera ({str.trim(d.maker)})" : "Camera"
+}
+
+class Camera {
+    # `found` is one of all(). With `talk` in it, that program speaks with the device.
+    proc init(found, on) {
+        alloc talk := has_key(found, "talk") ? found.talk : TALK
+        self.on := on
+        self.over := false
+        self.configuration := found.device.configuration
+        self.camera := none
+        self.stream := none
+        self.size := none                   # what is being sent, or was asked for
+        self.rate := 0.0
+        self.less := none
+        self.busy := false                  # it has room on the bus, and may be sending
+        self.filming := false               # link.film has not ended yet
+        self.ending := []                   # who waits until all that is over
+        self.serial := 0                    # what an older start() still gets to know is of no use
+        self.until := 0                     # there has to be a picture by then; 0 is never
+        self.once_more := none
+        self.tries := 0
+        self.since := 0                     # when its pictures began to come, 0 as long as there is none
+        self.before := 0                    # pictures of the starts before this one
+        self.number := 0
+        self.knobs := []
+        self.link := link.Link(talk, found.device.path, {begun: proc(said) { return self._begun(said) }, lost: proc(code) { return self._lost(link.why(code)) }})
+    }
+
+    proc _begun(said) {
+        alloc found := uvc.cameras(said, self.configuration)
+        if length(found) == 0 { return self._lost("it has no pictures that OMG OS can read") }
+        # Many notebooks have a second one that sees infrared, in grey only.
+        self.camera := found[0]
+        for c in found { if self.stream == none and length([s for s in c.streams[0].sizes if s.kind != "grey"]) > 0 {
+            self.camera := c
+            self.stream := c.streams[0]
+        } }
+        if self.stream == none { self.stream := self.camera.streams[0] }
+        self.size := none
+        return self.link.claim(self.camera.control, proc(code, b) {
+            if code == link.BUSY { return self._lost(link.why(code)) }
+            return self.link.claim(self.stream.interface, proc(code, b) { return code < 0 ? self._lost(link.why(code)) : self.on.ready() })
+        })
+    }
+
+    proc _lost(why) {
+        if self.over { return none }
+        self.end()
+        return self.on.lost(why)
+    }
+
+    # The sizes it has: {width, height, rate}, the largest first.
+    proc sizes() { return self.stream == none ? [] : uvc.choices(self.stream) }
+
+    # --- pictures ---
+
+    # Send pictures of about this size from now on, about `rate` of them in a second.
+    proc start(width, height, rate) {
+        self.tries := 0
+        self.before := 0
+        self.number := 0
+        self.once_more := proc() { return self._start(width, height, rate, none) }
+        return self.once_more()
+    }
+    proc _start(width, height, rate, room) {
+        self.serial += 1
+        alloc mine := self.serial
+        alloc choice := uvc.best(self.stream, width, height, rate, room)
+        if choice == none { return self._trouble(mine, "there is no room for its pictures on the bus; something else at the same socket may take it") }
+        alloc [size, time] := choice
+        # What takes clearly less, when there is no room for this.
+        self.less := proc() { return self._start(width, height, rate, uvc.load(size, time) * 0.7) }
+        return self._quiet(proc() {
+            if self.serial != mine { return none }
+            self.size := size
+            return self._ask(mine, size, uvc.wish(self.camera.version, size, time))
+        })
+    }
+
+    proc stop() {
+        self.serial += 1
+        return self._quiet(proc() { return none })
+    }
+
+    # End what it is sending, and then go on.
+    proc _quiet(then) {
+        self.until := 0
+        if self.over { return none }
+        if not self.busy { return then() }
+        append(self.ending, then)
+        if length(self.ending) > 1 { return none }
+        return self.filming ? self.link.film_off(proc(code, b) { return none }) : self._give_back()
+    }
+    # Setting 0 takes nothing of the bus. With a bulk endpoint there is only that one.
+    proc _give_back() {
+        proc done(code, b) {
+            alloc all := self.ending
+            self.ending := []
+            self.busy := false
+            for then in all { then() }
+            return none
+        }
+        return self.stream.bulk != none ? self.link.go_on(self.stream.address, done) : self.link.setting(self.stream.interface, 0, done)
+    }
+
+    proc _trouble(mine, why) {
+        if mine != self.serial { return none }
+        self.serial += 1
+        return self._quiet(proc() { return self.on.trouble(why) })
+    }
+
+    # Its pictures have stopped.
+    proc _stopped(mine, why) {
+        if mine != self.serial { return none }
+        if self.since > 0 and clock_ms() - self.since > WELL { self.tries := 0 }
+        if self.since == 0 or self.tries >= TRIES { return self._trouble(mine, why) }
+        self.tries += 1
+        self.before := self.number
+        return self.once_more()
+    }
+
+    # The camera and we agree on what it sends: it is asked for something, says what it makes
+    # of that, and is told to do so.
+    proc _ask(mine, size, wish) {
+        alloc to := self.stream.interface
+        self.link.control(0x21, uvc.SET, uvc.PROBE << 8, to, 0, wish, proc(code, b) {
+            if mine != self.serial { return none }
+            if code < 0 and length(wish) > 26 { return self._ask(mine, size, wish[:26]) }       # an older one after all
+            if code < 0 { return self._trouble(mine, f"the camera does not want to send this size: {link.why(code)}") }
+            self.link.control(0xA1, uvc.GET, uvc.PROBE << 8, to, length(wish), none, proc(code, b) {
+                if mine != self.serial { return none }
+                alloc said := code >= 26 ? b[:code] : wish
+                alloc got := uvc.granted(said, size)
+                self.link.control(0x21, uvc.SET, uvc.COMMIT << 8, to, 0, said, proc(code, b) {
+                    if mine != self.serial { return none }
+                    if code < 0 { return self._trouble(mine, f"the camera does not begin: {link.why(code)}") }
+                    # It may have chosen something else than was asked for.
+                    for s in self.stream.sizes { if s.format == got.format and s.frame == got.frame { self.size := s } }
+                    self.rate := got.time > 0 ? uvc.rate_of(got.time) : 0.0
+                    if self.stream.bulk != none { return self._listen(mine, uvc.listening_bulk(self.stream, got.payload, got.most, self.size.kind != "jpeg")) }
+                    return self._reserve(mine, got, uvc.settings_for(self.stream, got.payload))
+                })
+            })
+        })
+        return none
+    }
+
+    # Have room on the bus for it.
+    proc _reserve(mine, got, settings) {
+        alloc s := settings[0]
+        self.busy := true
+        return self.link.setting(self.stream.interface, s.number, proc(code, b) {
+            if mine != self.serial { return none }
+            if code < 0 and length(settings) > 1 { return self._reserve(mine, got, settings[1:]) }
+            if code == link.GONE { return none }
+            if code < 0 { return self.less() }
+            return self._listen(mine, uvc.listening(s, got.most, self.size.kind != "jpeg"))
+        })
+    }
+
+    proc _listen(mine, how) {
+        self.busy := true
+        self.filming := true
+        self.until := clock_ms() + PATIENCE
+        self.since := 0
+        alloc size := self.size
+        return self.link.film(self.stream.address, how, proc(code, b) {
+            if code < 0 {
+                self.filming := false
+                if length(self.ending) > 0 { return self._give_back() }
+            }
+            if mine != self.serial { return none }
+            if code < 0 {
+                if code == -22 { return self._trouble(mine, "this USB controller cannot carry its pictures") }
+                return self._stopped(mine, f"the pictures have stopped: {link.why(code)}")
+            }
+            if length(b) <= 8 { return none }
+            alloc now := clock_ms()
+            self.until := now + PATIENCE
+            if self.since == 0 { self.since := now }
+            self.number := self.before + bytes.read_u32_le(b, 0)
+            return self.on.picture({
+                number: self.number, ms: bytes.read_u32_le(b, 4), data: b, from: 8,
+                kind: size.kind, width: size.width, height: size.height,
+            })
+        })
+    }
+
+    # --- what can be set ---
+
+    # Ask what can be set; then `self.knobs` is a list of {name, least, most, step, usual, now}.
+    proc look(then) {
+        self.knobs := []
+        alloc all := []
+        for k in uvc.KNOBS { for u in self.camera.units { if u.kind == k[1] and (u.can >> k[5]) & 1 == 1 { append(all, [k, u.number]) } } }
+        return self._look(all, 0, then)
+    }
+    proc _look(all, i, then) {
+        if self.over { return none }
+        if i == length(all) { return then() }
+        alloc [k, unit] := all[i]
+        alloc knob := {name: k[0], least: 0, most: 1, step: 1, usual: 0, now: 0, about: k, unit: unit}
+        proc next() { return self._look(all, i + 1, then) }
+        proc ask(what, field, go) {
+            return self.link.control(0xA1, what, k[2] << 8, unit << 8 | self.camera.control, k[3], none, proc(code, b) {
+                if code == k[3] { knob[field] := value(b, k[3], k[4]) }
+                return go(code == k[3])
+            })
+        }
+        return ask(uvc.GET, "now", proc(ok) {
+            if not ok { return next() }
+            return ask(uvc.LEAST, "least", proc(ok) {
+                return ask(uvc.MOST, "most", proc(ok) {
+                    return ask(uvc.STEP, "step", proc(ok) {
+                        return ask(uvc.USUAL, "usual", proc(ok) {
+                            if str.ends_with(k[0], "-auto") {
+                                # Exposure by itself is a choice of 1, 2, 4 and 8, where only 1 is by hand.
+                                if k[0] == "exposure-auto" {
+                                    knob.on := knob.usual > 1 ? knob.usual : 8
+                                    knob.off := 1
+                                } else {
+                                    knob.on := 1
+                                    knob.off := 0
+                                }
+                                knob.now := knob.now == knob.off ? 0 : 1
+                                knob.usual := knob.usual == knob.off ? 0 : 1
+                                knob.least := 0
+                                knob.most := 1
+                                knob.step := 1
+                            }
+                            if knob.step < 1 { knob.step := 1 }
+                            if knob.most > knob.least { append(self.knobs, knob) }
+                            return next()
+                        })
+                    })
+                })
+            })
+        })
+    }
+
+    proc knob(name) {
+        for k in self.knobs { if k.name == name { return k } }
+        return none
+    }
+    # `then(ok)` when it is done.
+    proc set(name, v, then) {
+        alloc knob := self.knob(name)
+        if knob == none { return then(false) }
+        v := v < knob.least ? knob.least : v > knob.most ? knob.most : v
+        v := knob.least + (v - knob.least + knob.step // 2) // knob.step * knob.step
+        if v > knob.most { v := knob.most }
+        alloc sent := has_key(knob, "on") ? (v == 1 ? knob.on : knob.off) : v
+        alloc b := to_bytes([sent >> (8 * i) & 255 for i in 0..knob.about[3]])
+        return self.link.control(0x21, uvc.SET, knob.about[2] << 8, knob.unit << 8 | self.camera.control, 0, b, proc(code, r) {
+            if code >= 0 { knob.now := v }
+            return then(code >= 0)
+        })
+    }
+
+    # --- waiting ---
+
+    proc wants() {
+        if self.over { return [[], [], -1] }
+        alloc [r, w, ms] := self.link.wants()
+        if self.until > 0 {
+            alloc left := self.until - clock_ms()
+            ms := left < 0 ? 0 : left
+        }
+        return [r, w, ms]
+    }
+    proc turn(r, w) {
+        if self.over { return none }
+        self.link.turn(r, w)
+        if self.until > 0 and clock_ms() >= self.until { return self._stopped(self.serial, "the camera sends no pictures") }
+        return none
+    }
+
+    # Give it back.
+    proc end() {
+        if self.over { return none }
+        self.over := true
+        self.until := 0
+        self.serial += 1
+        return self.link.end()
+    }
+}
+
+proc value(b, n, signed) {
+    alloc v := 0
+    for i in 0..n { v := v | (b[i] << (8 * i)) }
+    return signed and v >> (8 * n - 1) == 1 ? v - (1 << (8 * n)) : v
+}
