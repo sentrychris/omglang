@@ -208,15 +208,16 @@ proc row_ready(temps: Int, how: String): String {
 #
 # Every text of the program is in one table, omg_lits, and a list or dict
 # that is made of constants and variables of the top level alone is a piece of
-# another, omg_parts, that omg_build_parts() goes through. As instructions of
-# their own, the tables of a few modules were most of omg_main().
+# another, omg_parts, that omg_build_parts() goes through. So are the classes and
+# procs that the top level makes. As instructions of their own, those of a few
+# modules were most of omg_main(), and the time for one proc grows faster than it does.
 
 alloc lits := []            # C for each text
 alloc lit_places := {}      # text -> place there
 alloc parts := []           # C for what puts one thing on the stack of omg_build_parts, or makes a list or dict of some
 alloc places := []          # the variables they take
 alloc place_of := {}        # name -> place there
-alloc proc_parts := []      # C for the procs that omg_make_procs() stores
+alloc proc_parts := []      # C for the procs that they make
 alloc not_static := {}      # variables of the top level that are local to omg_main()
 
 # With fewer instructions than this, the C compiler does as well with each.
@@ -244,17 +245,34 @@ proc c_lit(text: String): String {
     return "OMG_LIT(" + lit_place(text) + ")"
 }
 
+# The variables that the top level has given a value on each way to what comes behind it
+# -> the instruction that does so first. None loses its value again.
+proc set_on_each_way(code: [List], hi: Int): {Int} {
+    alloc set := {}
+    alloc over := 0             # some way goes from further up to here, and past what is before it
+    for pc in 0..hi {
+        alloc op := code[pc][0]
+        alloc arg := code[pc][1]
+        for t in be.goes_to(code[pc]) { over := max(over, t) }
+        if (op == "STORE_LOCAL" or op == "MAKE_FUNC") and pc >= over and has_key(set, arg) == false {
+            set[arg] := pc
+        }
+    }
+    return set
+}
+
 # Where such a list or dict begins -> [its last instruction, how much of a stack it needs].
 # The variables that it can have are the `ready` ones, which are set wherever they are read,
 # but for those with the name of a variable of the proc; `info` is false for the top level.
-proc constant_runs(code: [List], lo: Int, hi: Int, targets: {Bool}, info: Dict | Bool, ready: {Bool}): {List} {
+# `set` has those that are from an instruction on.
+proc constant_runs(code: [List], lo: Int, hi: Int, targets: {Bool}, info: Dict | Bool, ready: {Bool}, set: {Int}): {List} {
     alloc runs := {}
     alloc stack := []       # the constants on top: [first instruction, need]
     for pc in lo..hi {
         alloc op := code[pc][0]
         alloc arg := code[pc][1]
         if has_key(targets, pc) { stack := [] }
-        if op == "PUSH_INT" or op == "PUSH_STR" or op == "PUSH_BOOL" or op == "PUSH_NONE" or op == "PUSH_FLOAT_BITS" or op == "LOAD" and has_key(ready, arg) and has_key(not_static, arg) == false and (info == false or is_global_ref(arg, info)) {
+        if op == "PUSH_INT" or op == "PUSH_STR" or op == "PUSH_BOOL" or op == "PUSH_NONE" or op == "PUSH_FLOAT_BITS" or op == "LOAD" and (has_key(ready, arg) or has_key(set, arg) and set[arg] < pc) and has_key(not_static, arg) == false and (info == false or is_global_ref(arg, info)) {
             append(stack, [pc, 1])
         } elif op == "BUILD_LIST" or op == "BUILD_DICT" {
             alloc n := op == "BUILD_LIST" ? arg : 2 * arg
@@ -282,6 +300,70 @@ proc constant_runs(code: [List], lo: Int, hi: Int, targets: {Bool}, info: Dict |
     return runs
 }
 
+# The same for what the top level does one after the other, from an empty stack to an empty
+# stack, where nothing can go wrong: it makes procs and classes and stores constants. These
+# are put into `runs` with true as a third item. `depths` is of the stack before each.
+proc setup_runs(runs: {List}, code: [List], hi: Int, targets: {Bool}, depths: [Int], ready: {Bool}, set: {Int}, fixed: Dict, func_info: {Dict}) {
+    alloc classes := class_names(code, hi)
+    proc in_place(name: String): Bool { return has_key(not_static, name) == false and has_key(fixed, name) == false }
+    alloc pc := 0
+    loop pc < hi {
+        alloc lo := pc
+        alloc done := lo            # up to here all is off the stack again
+        alloc stack := []           # the instructions that brought what is there
+        alloc need := 1
+        loop depths[lo] == 0 and pc < hi and (pc == lo or has_key(targets, pc) == false) {
+            alloc op := code[pc][0]
+            alloc arg := code[pc][1]
+            alloc n := length(stack)
+            if op == "PUSH_INT" or op == "PUSH_STR" or op == "PUSH_BOOL" or op == "PUSH_NONE" or op == "PUSH_FLOAT_BITS" or op == "LOAD" and (has_key(ready, arg) or has_key(set, arg) and set[arg] < pc) and in_place(arg) {
+                append(stack, code[pc])
+            } elif op == "BUILD_LIST" and n >= arg {
+                list_truncate(stack, n - arg)
+                append(stack, code[pc])
+            } elif op == "BUILD_DICT" and n >= 2 * arg {
+                alloc good := true
+                for k in 0..arg {
+                    alloc key := stack[n - 2 * arg + 2 * k]
+                    if key[0] != "PUSH_INT" and key[0] != "PUSH_STR" or key[1] == "__class__" { good := false }
+                }
+                if good == false { break }
+                list_truncate(stack, n - 2 * arg)
+                append(stack, code[pc])
+            } elif op == "MAKE_FUNC" and length(func_info[arg]["captured_list"]) == 0 and in_place(arg) {
+                # nothing is on the stack for it
+            } elif op == "STORE_LOCAL" and n > 0 and arg != "current_dir" and in_place(arg) and kinds.only_store(arg) == pc {
+                list_truncate(stack, n - 1)
+            } elif op == "STORE_ATTR" and n > 1 and stack[n - 2][0] == "LOAD" and has_key(classes, stack[n - 2][1]) {
+                list_truncate(stack, n - 2)
+            } elif op != "NOP" {
+                break
+            }
+            need := max(need, length(stack))
+            pc := pc + 1
+            if length(stack) == 0 { done := pc }
+        }
+        if done - lo >= PARTS_LEAST { runs[lo] := [done - 1, need, true] }
+        pc := max(done, lo + 1)
+    }
+}
+
+# The variables that hold a class or a dict of its methods or fields while it is made.
+proc class_names(code: [List], hi: Int): {Bool} {
+    alloc names := {}
+    for pc in 2..hi {
+        if code[pc][0] == "STORE_ATTR" and code[pc][1] == "__omg_class__" and code[pc - 2][0] == "LOAD" { names[code[pc - 2][1]] := true }
+        if code[pc][0] == "STORE_LOCAL" and is_class_part(code[pc][1]) { names[code[pc][1]] := true }
+    }
+    return names
+}
+
+proc is_class_part(name: String): Bool {
+    alloc bare := be.strip_mod_prefix(name)
+    alloc start := (bare == false ? name : bare)[:9]
+    return start == "__cls_ms_" or start == "__cls_fs_"
+}
+
 # The most that is on the stack outside of them.
 proc depth_beside(runs: {List}, depths: [Int], lo: Int): Int {
     alloc most := 0
@@ -307,37 +389,21 @@ proc emit_parts(code: [List], lo: Int, last: Int, need: Int, ctx: Dict): String 
         elif op == "PUSH_FLOAT_BITS" { append(parts, "{OMG_PART_FLOAT, " + c_int_lit(arg) + "}") }
         elif op == "BUILD_LIST" { append(parts, "{OMG_PART_LIST, " + arg + "}") }
         elif op == "BUILD_DICT" { append(parts, "{OMG_PART_DICT, " + arg + "}") }
-        elif op == "LOAD" {
+        elif op == "LOAD" or op == "STORE_LOCAL" {
             if has_key(place_of, arg) == false {
                 place_of[arg] := length(places)
                 append(places, "(void *)&" + be.var_name(arg))
             }
             alloc ty := glob_ty[arg]
-            append(parts, "{" + (ty == TY_INT ? "OMG_PART_INT_AT" : ty == TY_BOOL ? "OMG_PART_BOOL_AT" : ty == TY_FLOAT ? "OMG_PART_FLOAT_AT" : "OMG_PART_VALUE_AT") + ", " + place_of[arg] + "}")
+            alloc kind := ty == TY_INT ? "INT" : ty == TY_BOOL ? "BOOL" : ty == TY_FLOAT ? "FLOAT" : "VALUE"
+            append(parts, "{OMG_PART_" + (op == "LOAD" ? kind + "_AT, " : "SET_" + kind + ", ") + place_of[arg] + "}")
+        } elif op == "STORE_ATTR" { append(parts, "{OMG_PART_FIELD, " + lit_place(arg) + "}") }
+        elif op == "MAKE_FUNC" {
+            append(parts, "{OMG_PART_PROC, " + length(proc_parts) + "}")
+            append(proc_parts, "    {&" + be.var_name(arg) + ", " + c_fn_name(ctx["func_index"][arg]) + ", \"" + c_escape(display_name_for(arg)) + "\", " + length(ctx["func_info"][arg]["params"]) + ", " + length(be.shorter_versions(arg, ctx["funcs"])) + "},\n")
         }
     }
-    return f"omg_build_parts(omg_parts + {from}, {length(parts) - from}, {need}, omg_lits, omg_part_places)"
-}
-
-# The procs from here on that the top level stores one after the other: how many
-# instructions that are, and the C for all of them. [0, ""] if they are too few.
-proc emit_procs(code: [List], lo: Int, hi: Int, targets: {Bool}, ctx: Dict): List {
-    alloc got := []
-    alloc pc := lo
-    loop pc < hi and (pc == lo or has_key(targets, pc) == false) {
-        if code[pc][0] == "MAKE_FUNC" {
-            alloc name := code[pc][1]
-            if length(ctx["func_info"][name]["captured_list"]) > 0 or has_key(not_static, name) { break }
-            append(got, "    {&" + be.var_name(name) + ", " + c_fn_name(ctx["func_index"][name]) + ", \"" + c_escape(display_name_for(name)) + "\", " + length(ctx["func_info"][name]["params"]) + ", " + length(be.shorter_versions(name, ctx["funcs"])) + "},\n")
-        } elif code[pc][0] != "NOP" {
-            break
-        }
-        pc := pc + 1
-    }
-    if length(got) < 3 { return [0, ""] }
-    alloc from := length(proc_parts)
-    for one in got { append(proc_parts, one) }
-    return [pc - lo, f"    omg_make_procs(omg_proc_parts + {from}, {length(got)});\n"]
+    return f"omg_build_parts(omg_parts + {from}, {length(parts) - from}, {need}, omg_lits, omg_part_places, omg_proc_parts)"
 }
 
 # What all this is in C. It goes before the procs.
@@ -350,7 +416,7 @@ proc tables_text(): String {
         for k, part in parts { be.buf_add(out, (k % 6 == 0 ? "    " : " ") + part + (k % 6 == 5 or k == length(parts) - 1 ? ",\n" : ",")) }
         be.buf_add(out, "};\n")
     }
-    if length(proc_parts) > 0 { be.buf_add(out, "static const OmgProcPart omg_proc_parts[] = {\n" + list_join(proc_parts, "") + "};\n") }
+    if length(proc_parts) > 0 { be.buf_add(out, "static const OmgProcPart omg_proc_parts[] = {\n" + list_join(proc_parts, "") + "};\n") } else { be.buf_add(out, "#define omg_proc_parts NULL\n") }
     be.buf_add(out, "\n")
     return be.buf_join(out)
 }
@@ -1049,7 +1115,7 @@ proc analyze_program(code: [List], funcs: {List}, func_info: {Dict}, globals: {B
         fn_targets[fname] := tgts
         alloc hd := length(info["captured_list"]) == 0 and info["self_name"] == false
         has_direct[fname] := hd
-        fn_runs[fname] := constant_runs(code, bs, be_end, tgts, info, glob_always_init)
+        fn_runs[fname] := constant_runs(code, bs, be_end, tgts, info, glob_always_init, {})
         can_opt[fname] := dres[0] and depth_beside(fn_runs[fname], dres[1], bs) <= MAX_SCALAR_DEPTH
 
         alloc uf := true
@@ -1080,18 +1146,24 @@ proc analyze_program(code: [List], funcs: {List}, func_info: {Dict}, globals: {B
     alloc main_dres := compute_depths(code, 0, main_end, funcs)
     alloc main_depths := main_dres[1]
     alloc main_targets := be.collect_jump_targets(code, 0, main_end)
-    # What only the top level works with is local to omg_main(), see generate(). The
-    # variables of modules are not if they are in one of these lists or dicts: most are in the
-    # one with all names of the module, and nowhere else.
+    # What only the top level works with is local to omg_main(), see generate(). Classes and
+    # the variables of modules are not if omg_build_parts() works with them: most are
+    # in the dict with all names of the module, and nowhere else.
     alloc shared := be.shared_globals(code, funcs, func_info)
+    alloc classes := class_names(code, main_end)
     for g in main_has_try ? [] : dict_keys(globals) {
-        if has_key(shared, g) == false and has_key(fixed, g) == false and be.strip_mod_prefix(g) == false { not_static[g] := true }
+        if has_key(shared, g) == false and has_key(fixed, g) == false and be.strip_mod_prefix(g) == false and has_key(classes, g) == false { not_static[g] := true }
     }
-    alloc main_runs := constant_runs(code, 0, main_end, main_targets, false, glob_always_init)
+    alloc main_set := set_on_each_way(code, main_end)
+    alloc main_runs := constant_runs(code, 0, main_end, main_targets, false, glob_always_init, main_set)
+    if main_dres[0] { setup_runs(main_runs, code, main_end, main_targets, main_depths, glob_always_init, main_set, fixed, func_info) }
     alloc main_max_depth := depth_beside(main_runs, main_depths, 0)
     alloc main_use_fast := main_dres[0] and main_max_depth <= MAX_SCALAR_DEPTH
     for first in main_runs {
-        for pc in int(first)..main_runs[first][0] { if code[pc][0] == "LOAD" { shared[code[pc][1]] := true } }
+        for pc in int(first)..main_runs[first][0] + 1 {
+            alloc op := code[pc][0]
+            if op == "LOAD" or op == "STORE_LOCAL" or op == "MAKE_FUNC" { shared[code[pc][1]] := true }
+        }
     }
 
     # --- 2. Which procs call which ---
@@ -1168,6 +1240,7 @@ proc analyze_program(code: [List], funcs: {List}, func_info: {Dict}, globals: {B
         main_depths: main_depths,
         main_max_depth: main_max_depth,
         main_runs: main_runs,
+        main_set: main_set,
         shared: shared,
         main_targets: main_targets,
         main_use_fast: main_use_fast,
@@ -2115,17 +2188,9 @@ proc emit_body_classic(code: [List], body_start: Int, body_end: Int, ctx: Dict):
             last_line := -1
         }
         if has_key(runs, i) {
-            be.buf_add(out, "    stack[sp++] = " + emit_parts(code, i, runs[i][0], runs[i][1], ctx) + ";\n")
+            be.buf_add(out, (length(runs[i]) > 2 ? "    " : "    stack[sp++] = ") + emit_parts(code, i, runs[i][0], runs[i][1], ctx) + ";\n")
             i := runs[i][0] + 1
             continue
-        }
-        if code[i][0] == "MAKE_FUNC" and ctx["in_function"] == false {
-            alloc some := emit_procs(code, i, body_end, targets, ctx)
-            if some[0] > 0 {
-                be.buf_add(out, some[1])
-                i := i + some[0]
-                continue
-            }
         }
         alloc file := 0
         alloc line := 0
@@ -2362,6 +2427,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
 
     alloc depths := analysis["main_depths"]
     alloc runs := analysis["main_runs"]
+    alloc main_set := analysis["main_set"]
     alloc max_d := analysis["main_max_depth"]
     alloc targets := analysis["main_targets"]
     alloc join_ty := analysis["main_join_ty"]
@@ -2490,6 +2556,11 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
         alloc arg := instr[1]
         prev_falls := true
 
+        if has_key(runs, pc) and length(runs[pc]) > 2 {
+            be.buf_add(out, "    " + emit_parts(code, pc, runs[pc][0], runs[pc][1], ctx) + ";\n")
+            pc := runs[pc][0] + 1
+            continue
+        }
         if has_key(runs, pc) {
             used_sv[d] := true
             be.buf_add(out, f"    sv{d} = " + emit_parts(code, pc, runs[pc][0], runs[pc][1], ctx) + ";\n")
@@ -2499,14 +2570,6 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
             st_has_const[d] := false
             pc := runs[pc][0] + 1
             continue
-        }
-        if op == "MAKE_FUNC" and in_fn == false and d == 0 {
-            alloc some := emit_procs(code, pc, hi, targets, ctx)
-            if some[0] > 0 {
-                be.buf_add(out, some[1])
-                pc := pc + some[0]
-                continue
-            }
         }
 
         if op == "PUSH_INT" {
@@ -2603,6 +2666,8 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
                         always_set := true
                         is_imm := has_key(global_immutable, nm)
                         if has_key(fixed, nm) { st_len[d] := fixed[nm] }
+                    } elif in_fn == false and has_key(main_set, nm) and main_set[nm] < pc {
+                        always_set := true
                     }
                 }
                 if always_set and vty == TY_INT {
