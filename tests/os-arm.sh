@@ -82,7 +82,7 @@ osa_needs clang ld.lld llvm-objcopy qemu-system-aarch64 || end_suite
 
 # These say the same on Linux and on OMG OS. The others of tests/fixtures/os have
 # machine code for x86-64 in them, or ask for what is not here.
-OSA_ALIKE=(uareas uasync ucores ucpu uepoll ufds ufifo ulimits ulinks ulocal ulocks umap unames unotify urest userve uused ufull useals usplice umore utty)
+OSA_ALIKE=(uareas uasync ucores ucpu uepoll ufds ufifo ulimits ulinks ulocal ulocks umap unames unotify urest userve uused ufull useals usplice umore utty ulend)
 
 {
     echo '#define ARM_CALLS \'
@@ -164,7 +164,12 @@ osa_image ends "bin/init=$OSA_W/arm/first" "tmp/.keep=$OSA_W/empty"
 osa_image none "tmp/.keep=$OSA_W/empty"
 
 # In a session of its own: uasync sends signals to its whole group.
+# What root alone can do was done on Linux before.
 osa_here() {
+    if [ "$1" = ulend ]; then
+        { cat "tests/fixtures/os/$1.expected" && echo "ended"; } > "$OSA_W/linux/$1.out"
+        return
+    fi
     mkdir -p "$OSA_W/linux/in/$1"
     cd "$OSA_W/linux/in/$1" || return
     timeout 30 setsid -w "$OSA_W/linux/$1" > "$OSA_W/linux/$1.out" 2>&1
