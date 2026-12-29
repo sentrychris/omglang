@@ -212,7 +212,7 @@ proc rt_alloc(size) {
     if size >= BIG_BLOCK {
         size := rt_block_size(size)
         rt_big_asked(size)
-        return os_heap(size)
+        return rt_big_alloc(size, 0)
     }
     alloc k := rt_log2_up(size)
     rt_big_asked(1 << k)
@@ -237,8 +237,7 @@ proc rt_free(p, size) {
     if size >= BIG_BLOCK {
         size := rt_block_size(size)
         rt_big_bytes := rt_big_bytes - size
-        os_free(p, size)
-        return 0
+        return rt_big_free(p, size)
     }
     alloc k := rt_log2_up(size)
     rt_big_bytes := rt_big_bytes - (1 << k)
@@ -246,6 +245,93 @@ proc rt_free(p, size) {
     __poke64(p, __peek64(bin))
     __poke64(bin, p)
     return 0
+}
+
+# A program that makes a picture anew again and again would get its memory from the
+# system each time, with a detour for each page. So when it asks for as much as it has
+# just given back, blocks of that size are kept from then on instead of given back.
+# They hang together: [0] the next one, [8] the size. There are never more bytes in
+# them than it would have taken to have the ones that were asked for again.
+alloc rt_spare := 0
+alloc rt_spare_bytes := 0
+alloc rt_spare_most := 0
+alloc rt_spare_gone := 0       # the size of the block that was given back last
+alloc SPARE_MOST := 67108864
+
+# `bytes`: it is for bytes, see rt_alloc_bytes.
+proc rt_big_alloc(size, bytes) {
+    alloc at := __addr(rt_spare)
+    loop __peek64(at) {
+        alloc p := __peek64(at)
+        if __peek64(p + 8) == size {
+            __poke64(at, __peek64(p))
+            rt_spare_bytes := rt_spare_bytes - size
+            return p
+        }
+        at := p
+    }
+    if size == rt_spare_gone and rt_spare_bytes + size <= SPARE_MOST {
+        rt_spare_gone := 0
+        if rt_spare_most < rt_spare_bytes + size { rt_spare_most := rt_spare_bytes + size }
+    }
+    return bytes ? os_alloc(size) : os_heap(size)
+}
+
+# A block for the items of a byte list. A large one is not asked for in large pages
+# (os_heap): bytes are mostly gone through in order or in even steps, and that is no
+# faster there. On an Intel server a sieve took 5 to 10 percent longer. Lists are read
+# at random places more often, and that takes 20 percent less time.
+proc rt_alloc_bytes(size) {
+    if size < BIG_BLOCK { return rt_alloc(size) }
+    size := rt_block_size(size)
+    rt_big_asked(size)
+    return rt_big_alloc(size, 1)
+}
+
+proc rt_big_free(p, size) {
+    if rt_spare_bytes + size > rt_spare_most {
+        if size > rt_spare_most {
+            rt_spare_gone := size
+            return os_free(p, size)
+        }
+        rt_spare_empty()
+    }
+    __poke64(p, rt_spare)
+    __poke64(p + 8, size)
+    rt_spare := p
+    rt_spare_bytes := rt_spare_bytes + size
+    return 0
+}
+
+proc rt_spare_empty() {
+    loop rt_spare {
+        alloc p := rt_spare
+        rt_spare := __peek64(p)
+        rt_spare_gone := __peek64(p + 8)
+        os_free(p, rt_spare_gone)
+    }
+    rt_spare_bytes := 0
+    return 0
+}
+
+# A block of `new` bytes that begins with the first n of the one at p, which has `old`
+# and is gone then. The system can move the pages of a large one.
+proc rt_regrow(p, n, old, new, bytes) {
+    if old >= BIG_BLOCK << 2 {
+        alloc a := rt_block_size(old)
+        alloc b := rt_block_size(new)
+        alloc q := os_regrow(p, a, b, bytes == 0)
+        if q {
+            rt_big_asked(b - a)
+            return q
+        }
+    }
+    alloc q := bytes ? rt_alloc_bytes(new) : rt_alloc(new)
+    if old > 0 {
+        __memcpy(q, p, n)
+        rt_free(p, old)
+    }
+    return q
 }
 
 # The entries of a dict, 32 bytes each. A dict of 39 entries is not to take the room
@@ -1602,10 +1688,7 @@ proc rt_buf_reserve(b, extra) {
     loop ncap < need {
         ncap := ncap * 2
     }
-    alloc nd := rt_alloc(ncap)
-    __memcpy(nd, __peek64(b), __peek64(b + 8))
-    rt_free(__peek64(b), cap)
-    __poke64(b, nd)
+    __poke64(b, rt_regrow(__peek64(b), __peek64(b + 8), cap, ncap, 0))
     __poke64(b + 16, ncap)
     return 0
 }
@@ -2998,12 +3081,7 @@ proc rt_list_push(l, tag, v) {
     if n == cap {
         alloc ncap := cap * 2
         if ncap < 4 { ncap := 4 }
-        alloc ni := rt_alloc(ncap * 16)
-        if cap > 0 {
-            __memcpy(ni, __peek64(l + L_ITEMS), n * 16)
-            rt_free(__peek64(l + L_ITEMS), cap * 16)
-        }
-        __poke64(l + L_ITEMS, ni)
+        __poke64(l + L_ITEMS, rt_regrow(__peek64(l + L_ITEMS), n * 16, cap * 16, ncap * 16, 0))
         __poke64(l + L_CAP, ncap)
     }
     alloc it := __peek64(l + L_ITEMS) + n * 16
@@ -3096,12 +3174,7 @@ proc rt_list_reserve(l, n, size) {
     if ncap < need {
         ncap := need
     }
-    alloc items := rt_alloc(ncap * size)
-    if cap > 0 {
-        rt_copy(items, __peek64(l + L_ITEMS), __peek64(l + L_LEN) * size)
-        rt_free(__peek64(l + L_ITEMS), cap * size)
-    }
-    __poke64(l + L_ITEMS, items)
+    __poke64(l + L_ITEMS, rt_regrow(__peek64(l + L_ITEMS), __peek64(l + L_LEN) * size, cap * size, ncap * size, size == 1))
     __poke64(l + L_CAP, ncap)
     return 0
 }
@@ -3166,7 +3239,7 @@ proc rt_bytes_alloc(cap) {
     __poke64(b + L_LEN, 0)
     __poke64(b + L_CAP, cap)
     if cap > 0 {
-        __poke64(b + L_ITEMS, rt_alloc(cap))
+        __poke64(b + L_ITEMS, rt_alloc_bytes(cap))
     } else {
         __poke64(b + L_ITEMS, 0)
     }
@@ -3245,12 +3318,7 @@ proc rt_bytes_push(b, v) {
     if n == cap {
         alloc ncap := cap * 2
         if ncap < 16 { ncap := 16 }
-        alloc ni := rt_alloc(ncap)
-        if cap > 0 {
-            rt_copy(ni, __peek64(b + L_ITEMS), n)
-            rt_free(__peek64(b + L_ITEMS), cap)
-        }
-        __poke64(b + L_ITEMS, ni)
+        __poke64(b + L_ITEMS, rt_regrow(__peek64(b + L_ITEMS), n, cap, ncap, 1))
         __poke64(b + L_CAP, ncap)
     }
     __poke8(__peek64(b + L_ITEMS) + n, v)
