@@ -1,0 +1,280 @@
+;;;omg
+
+# The Language Server Protocol itself: how messages come and go, what is refused,
+# which characters a position counts, and what the server and an editor agree on.
+
+import "std/json" as json
+import "std/list" as lists
+import "../../tools/lsp/rpc.omg" as rpc
+import "client.omg" as client
+import "features_test.omg" as features
+
+proc run(t, program: String, dir: String) {
+    messages(t, program, dir)
+    refusals(t, program, dir)
+    characters(t, program, dir)
+    agreements(t, program, dir)
+    disk(t, program, dir)
+    ends(t, program, dir)
+}
+
+# So many bytes as they are.
+proc put(server, text: String) { rpc.write_all(server.start.stdin, string_bytes(text)) }
+proc framed(text: String): String { return f"Content-Length: {length(string_bytes(text))}\r\n\r\n{text}" }
+proc request(id: Int, method: String, params): String { return json.stringify({jsonrpc: "2.0", id: id, method: method, params: params}) }
+# The code of an error, or none if the answer is none.
+proc code(answer): Int? { return type_of(answer) == 6 and has_key(answer, "code") ? answer.code : none }
+
+proc messages(t, program: String, dir: String) {
+    alloc server := client.Client(program, dir)
+    t.eq(code(server.ask("textDocument/hover", {})), -32002, "a request before `initialize`")
+    server.tell("textDocument/didOpen", {textDocument: {uri: server.uri("early.omg"), version: 1, text: "emit 1\n"}})
+    alloc hello := server.begin({})
+    t.eq([hello.serverInfo.name, hello.capabilities.positionEncoding], ["omg-lsp", "utf-16"], "the server says who it is")
+    for name in ["hover", "completion", "signatureHelp", "definition", "references", "rename", "documentSymbol", "documentFormatting", "semanticTokens",
+                 "codeAction", "foldingRange", "documentHighlight", "workspaceSymbol", "documentLink", "documentRangeFormatting"] {
+        t.check(has_key(hello.capabilities, name + "Provider"), "it can do " + name)
+    }
+    t.eq(server.about("early.omg", "documentSymbol", {}), [], "a file opened before that is not open")
+    t.eq(code(server.ask("initialize", {})), -32600, "`initialize` twice")
+
+    # Requests without a place in the row of the client: their answers go under these numbers.
+    server.next := 1000
+    alloc whole := framed(request(1, "workspace/symbol", {query: "nowhere"}))
+    put(server, whole + framed(request(2, "workspace/symbol", {query: "nowhere"})) + framed(request(3, "shutdow", none)))
+    t.eq([server.hear(1), server.hear(2), code(server.hear(3))], [[], [], -32601], "three messages at once")
+    for i, part in [whole[:7], whole[7:20], whole[20:23], whole[23:60], whole[60:]] {
+        put(server, part)
+        t.eq(server.listen(20), i == 4, "a message in pieces")
+    }
+    t.eq(server.hear(1), [], "a message in pieces")
+    alloc text := request(4, "workspace/symbol", {query: "nowhere"})
+    for head in [f"content-length:{length(text)}\n\n", f"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {length(text)}  \r\n\r\n",
+                 f"\r\n\r\nnonsense\r\nCONTENT-LENGTH: {length(text)}\r\n\r\n", f"Content-Length: many\r\nContent-Length: {length(text)}\r\n\r\n"] {
+        put(server, head + text)
+        t.eq(server.hear(4), [], json.stringify(head))
+    }
+
+    for [text, want] in [
+        ["{\"jsonrpc\":", -32700], ["", -32700], ["\"text\"", -32600], ["[]", -32600], ["{}", -32600], ["{\"method\":7}", -32600], ["null", -32700]
+    ] {
+        put(server, framed(text))
+        t.eq(code(server.hear_none()), want, json.stringify(text))
+    }
+    # An id can be a text, and an answer to a question that nobody asked means nothing.
+    put(server, framed("{\"id\":\"é\\\"1\",\"method\":\"workspace/symbol\",\"params\":{\"query\":\"nowhere\"}}"))
+    t.eq(server.hear("é\"1"), [], "an id that is a text")
+    put(server, framed("{\"id\":77,\"result\":null}") + framed("{\"id\":78,\"error\":{\"code\":1,\"message\":\"\"}}"))
+
+    # What is cancelled before its turn is refused, and only that.
+    put(server, framed(request(5, "workspace/symbol", {query: "a"})) + framed(request(6, "workspace/symbol", {query: "nowhere"})) +
+        framed("{\"method\":\"$/cancelRequest\",\"params\":{\"id\":6}}") + framed(request(7, "workspace/symbol", {query: "nowhere"})))
+    server.hear(5)
+    t.eq([code(server.hear(6)), server.hear(7)], [-32800, []], "a request that is cancelled")
+    server.tell("$/cancelRequest", {id: 7})
+    server.tell("$/cancelRequest", {})
+    server.tell("$/setTrace", {value: "off"})
+    server.tell("something/new", {})
+    t.eq(server.ask("workspace/symbol", {query: "nowhere"}), [], "what the server does not know is passed over")
+    t.eq(code(server.ask("something/new", {})), -32601, "but not a request")
+    t.eq(server.stop(), 0, "the end")
+    t.eq(server.complaints, "", "nothing to complain about")
+}
+
+proc refusals(t, program: String, dir: String) {
+    alloc server := client.Client(program, dir)
+    server.begin({})
+    alloc p := features.Page(server, "main.omg", features.MAIN)
+    for [method, params] in [
+        ["hover", {}], ["hover", {position: {line: "1", character: 0}}], ["hover", {position: [1, 2]}], ["completion", {position: {line: 1}}],
+        ["rename", {position: {line: 0, character: 0}}], ["codeAction", {}], ["rangeFormatting", {range: {start: {line: 0, character: 0}}}], ["semanticTokens/range", {range: none}]
+    ] { t.eq(code(server.about("main.omg", method, params)), -32602, f"{method} with {json.stringify(params)}") }
+    t.eq(code(server.ask("textDocument/hover", {textDocument: {uri: 5}, position: {line: 1, character: 1}})), -32602, "an address that is none")
+    t.eq(code(server.ask("textDocument/hover", none)), -32602, "no parameters")
+    # Places that are not in the text are the nearest ones that are.
+    for [line, character] in [[-1, 5], [9999, 0], [4, 9999], [4, -3], [1 << 40, 1 << 40]] {
+        t.eq(code(server.about("main.omg", "hover", {position: {line: line, character: character}})), none, f"the place {line}:{character}")
+    }
+    t.eq(server.about("missing.omg", "hover", {position: {line: 0, character: 0}}), none, "a file that is not there")
+    t.eq(server.about("missing.omg", "references", {position: {line: 0, character: 0}}), [], "a file that is not there")
+    t.eq(server.ask("textDocument/hover", {textDocument: {uri: "untitled:Untitled-1"}, position: {line: 0, character: 0}}), none, "a text without a file")
+    # One without a file can be open all the same.
+    server.tell("textDocument/didOpen", {textDocument: {uri: "untitled:Untitled-1", version: 1, text: "alloc name := 1\nemit nmae\n"}})
+    t.check(server.wait_for("untitled:Untitled-1", proc(ps) { return length(ps) > 0 and ps[0].message == "'nmae' is not defined in this file. Did you mean 'name'?" }), "a new text has problems, too")
+    t.eq(server.complaints, "", "nothing to complain about so far")
+
+    # Notifications have no answer: the server writes down what was wrong with them.
+    server.tell("textDocument/didOpen", {})
+    server.tell("textDocument/didChange", {textDocument: {uri: server.uri("main.omg"), version: 2}, contentChanges: [{range: 5, text: "x"}]})
+    server.tell("textDocument/didChange", {textDocument: {uri: server.uri("main.omg"), version: 2}})
+    server.tell("textDocument/didChange", {textDocument: {uri: server.uri("never.omg"), version: 2}, contentChanges: []})
+    server.tell("textDocument/didClose", {textDocument: {uri: server.uri("never.omg")}})
+    server.tell("textDocument/didSave", none)
+    t.check(str_find(p.on("length").hover(), "length(x)") >= 0, "mistakes in notifications change nothing")
+    server.listen(100)
+    t.check(str_find(server.complaints, "didOpen") >= 0, "and are written down")
+    t.eq(server.stop(), 0, "the end")
+}
+
+# What a position counts: UTF-16, or what editor and server agree on.
+proc characters(t, program: String, dir: String) {
+    alloc text := ";;;omg\nalloc s := \"é😀\" alloc name := s\nemit name\n"
+    for [offered, want, column] in [
+        [none, "utf-16", 23], [["utf-32"], "utf-32", 22], [["utf-8", "utf-16"], "utf-8", 26], [["utf-7"], "utf-16", 23], [[], "utf-16", 23], ["utf-8", "utf-16", 23]
+    ] {
+        alloc server := client.Client(program, dir)
+        t.eq(server.begin({capabilities: {general: {positionEncodings: offered}}}).capabilities.positionEncoding, want, f"of {json.stringify(offered)}")
+        server.open("signs.omg", text)
+        proc marks(): List { return [[h.range.start.line, h.range.start.character, h.range.end.character] for h in server.about("signs.omg", "documentHighlight", {position: {line: 2, character: 6}})] }
+        t.eq(marks(), [[1, column, column + 4], [2, 5, 9]], "places in " + want)
+        # Another letter behind the emoji, and one in its place.
+        server.change("signs.omg", 2, [{range: {start: {line: 1, character: column - 8}, end: {line: 1, character: column - 8}}, text: "ü"}])
+        alloc more := want == "utf-8" ? 2 : 1
+        t.eq(marks(), [[1, column + more, column + more + 4], [2, 5, 9]], "a change in " + want)
+        server.change("signs.omg", 3, [{range: {start: {line: 1, character: 12}, end: {line: 1, character: column + more - 8}}, text: "x"}])
+        t.eq(marks(), [[1, 21, 25], [2, 5, 9]], "and another one")
+        t.eq(server.stop(), 0, "the end")
+        t.eq(server.complaints, "", "nothing to complain about")
+    }
+
+    alloc server := client.Client(program, dir)
+    server.begin({})
+    # A character in \u, half of one (which an editor can have), and all in one line.
+    alloc uri := json.stringify(server.uri("half.omg"))
+    put(server, framed(f"{{\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{uri},\"version\":1,\"text\":\"alloc a := \\\"\\ud83d\\ude00 \\ud83d\\\"\\r\\nemit a\\n\"}}}}}}"))
+    t.eq(server.about("half.omg", "documentHighlight", {position: {line: 1, character: 5}}),
+         [{range: {start: {line: 0, character: 6}, end: {line: 0, character: 7}}, kind: 3}, {range: {start: {line: 1, character: 5}, end: {line: 1, character: 6}}, kind: 2}], "half a character")
+    # In the middle of a pair means in front of it.
+    server.change("half.omg", 2, [{text: "emit \"😀\"\n"}])
+    server.change("half.omg", 3, [{range: {start: {line: 0, character: 7}, end: {line: 0, character: 8}}, text: "a"}])
+    t.eq(server.about("half.omg", "hover", {position: {line: 0, character: 7}}), none, "it goes on")
+    t.eq(server.stop(), 0, "the end")
+    t.eq(server.complaints, "", "nothing to complain about")
+}
+
+# What an editor cannot do is not sent to it, and what it asks for is.
+proc agreements(t, program: String, dir: String) {
+    alloc server := client.Client(program, dir)
+    server.begin({capabilities: {textDocument: {hover: {contentFormat: ["plaintext"]}, documentSymbol: {hierarchicalDocumentSymbolSupport: false}, publishDiagnostics: {}},
+                                 workspace: {configuration: true, didChangeConfiguration: {dynamicRegistration: true}, didChangeWatchedFiles: {dynamicRegistration: true}}}})
+    server.open("plain.omg", ";;;omg\nclass A {\n    proc one() { return 1 }\n}\nproc f() {\n    alloc spare := 1\n    return nope\n}\nemit [A, f]\n")
+    server.wait_asked(2)
+    t.eq([a.method for a in server.asked], ["client/registerCapability", "workspace/configuration"], "it asks for what the editor offers")
+    t.eq([r.method for r in server.asked[0].params.registrations], ["workspace/didChangeConfiguration", "workspace/didChangeWatchedFiles"], "changes of settings and files")
+    alloc hover := server.about("plain.omg", "hover", {position: {line: 8, character: 9}})
+    t.eq([hover.contents.kind, str_find(hover.contents.value, "```")], ["plaintext", -1], "hover as plain text")
+    alloc outline := server.about("plain.omg", "documentSymbol", {})
+    t.eq([[s.name, has_key(s, "containerName") ? s.containerName : none] for s in outline], [["A", none], ["one", "A"], ["f", none]], "an outline without levels")
+    server.quiet(400)
+    alloc uri := server.uri("plain.omg")
+    t.eq(server.versions[uri], none, "problems without a version")
+    t.eq(lists_of(server.problems[uri]), ["undefined-name", "unused"], "problems before the settings come")
+    t.check(not has_key(server.problems[uri][0], "tags") and not has_key(server.problems[uri][0], "relatedInformation"), "without tags and other places")
+    server.wire.answer("register", none)
+    server.wire.answer("settings", [{diagnostics: {unused: false}}])
+    t.check(server.wait_for(uri, proc(ps) { return lists_of(ps) == ["undefined-name"] }), "the settings that the editor has")
+    # Others tell that something has changed and want to be asked.
+    server.tell("workspace/didChangeConfiguration", {settings: none})
+    server.wait_asked(3)
+    server.wire.answer("settings", [none])
+    t.check(server.wait_for(uri, proc(ps) { return lists_of(ps) == ["undefined-name", "unused"] }), "and when they are gone")
+    t.eq(server.stop(), 0, "the end")
+    t.eq(server.complaints, "", "nothing to complain about")
+
+    server := client.Client(program, dir)
+    server.begin({initializationOptions: {diagnostics: {undefinedNames: false}}})
+    server.open("plain.omg", "emit nope\nalloc a := := 1\n")
+    t.check(server.wait_for(uri, proc(ps) { return lists_of(ps) == ["syntax"] and server.versions[uri] == 1 }), "settings from the start, and the version")
+    server.change("plain.omg", 2, [{text: "emit nope\n"}])
+    t.check(server.wait_for(uri, proc(ps) { return ps == [] and server.versions[uri] == 2 }), "and the next one")
+    t.eq(server.stop(), 0, "the end")
+}
+proc lists_of(problems: [Dict]): [String] {
+    alloc out := []
+    for code in ["syntax", "undefined-name", "unused"] { if code in [p.code for p in problems] { append(out, code) } }
+    return out
+}
+
+# Files on the disk, in the project and beside it.
+proc disk(t, program: String, dir: String) {
+    alloc root := dir + "/disk"
+    make_dir(root + "/inside")
+    make_dir(root + "/beside")
+    alloc uses := ";;;omg\nimport \"part.omg\" as part\nemit part.first()\n"
+    features.write_text(root + "/inside/uses.omg", uses)
+    features.write_text(root + "/inside/part.omg", ";;;omg\nproc first() { return 1 }\n")
+    features.write_text(root + "/beside/other.omg", ";;;omg\nimport \"../inside/part.omg\" as part\nemit part.first()\nproc not_ours() { return 1 }\n")
+    alloc server := client.Client(program, root + "/inside")
+    server.begin({})
+    alloc page := features.Page(server, "uses.omg", uses)
+    alloc uri := server.uri("uses.omg")
+    proc says(want: [String]): Bool { return server.wait_for(uri, proc(ps) { return [p.code for p in ps] == want }) }
+    t.eq(lists.sort(page.on("first").uses()), ["part.omg:1", "uses.omg:2"], "files outside of the project are not looked at")
+    t.eq(server.ask("workspace/symbol", {query: "not_ours"}), [], "nor their names")
+    # Another program has changed a file.
+    features.write_text(root + "/inside/part.omg", ";;;omg\nproc second() { return 1 }\n")
+    server.tell("workspace/didChangeWatchedFiles", {changes: [{uri: server.uri("part.omg"), type: 2}]})
+    t.check(says(["unknown-member"]), "a file that has changed on the disk")
+    # The text in the editor counts, not the disk, until it is closed.
+    server.open("part.omg", ";;;omg\nproc first() { return 1 }\n")
+    t.check(says([]), "a text that is not saved")
+    server.tell("workspace/didChangeWatchedFiles", {changes: [{uri: server.uri("part.omg"), type: 2}]})
+    server.quiet(400)
+    t.check(says([]), "the disk does not matter while it is open")
+    server.close("part.omg")
+    t.check(says(["unknown-member"]), "and after closing it the disk counts")
+    file_remove(root + "/inside/part.omg")
+    server.tell("workspace/didChangeWatchedFiles", {changes: [{uri: server.uri("part.omg"), type: 3}]})
+    t.check(says(["import-not-found"]), "a file that is gone")
+    features.write_text(root + "/inside/part.omg", ";;;omg\nproc first() { return 1 }\n")
+    server.tell("textDocument/didSave", {textDocument: {uri: server.uri("part.omg")}})
+    server.tell("workspace/didChangeWatchedFiles", {changes: [{uri: server.uri("part.omg"), type: 1}]})
+    t.check(says([]), "a file that is there again")
+    # The project gets another folder, and loses it again.
+    alloc other := {uri: rpc.uri_of(root + "/beside"), name: "beside"}
+    server.tell("workspace/didChangeWorkspaceFolders", {event: {added: [other], removed: []}})
+    t.eq(lists.sort(page.on("first").uses()), ["other.omg:2", "part.omg:1", "uses.omg:2"], "another folder")
+    server.tell("workspace/didChangeWorkspaceFolders", {event: {added: [], removed: [other]}})
+    t.eq(lists.sort(page.on("first").uses()), ["part.omg:1", "uses.omg:2"], "and without it")
+    t.eq(server.stop(), 0, "the end")
+    t.eq(server.complaints, "", "nothing to complain about")
+}
+
+proc ends(t, program: String, dir: String) {
+    alloc server := client.Client(program, dir)
+    server.begin({})
+    server.ask("shutdown", none)
+    t.eq(code(server.ask("workspace/symbol", {query: ""})), -32600, "a request after `shutdown`")
+    server.tell("exit", none)
+    t.eq(server.ended(5000), 0, "`exit` after it")
+    server.hang_up()
+
+    server := client.Client(program, dir)
+    server.begin({})
+    server.tell("exit", none)
+    t.eq(server.ended(5000), 1, "`exit` without it")
+    server.hang_up()
+
+    for begun in [false, true] {
+        server := client.Client(program, dir)
+        if begun {
+            server.begin({})
+            server.open("main.omg", features.MAIN)
+            server.quiet(700)               # by now the second process is there, too
+        }
+        tcp_close(server.start.stdin)
+        t.eq(server.ended(5000), 1, "nobody writes to it any more")
+        tcp_close(server.start.stdout)
+        tcp_close(server.start.stderr)
+    }
+
+    # Nobody reads what it says.
+    server := client.Client(program, dir)
+    server.begin({})
+    tcp_close(server.start.stdout)
+    server.open("main.omg", features.MAIN + "emit nope\n")
+    server.wire.open := false
+    t.check(process_wait(server.start.process, 5000) != none, "nobody reads from it any more")
+    try { tcp_close(server.start.stdin) } except e { }
+    tcp_close(server.start.stderr)
+}
