@@ -1,0 +1,120 @@
+;;;omg
+
+# std/fetch against tests/fetch/liar.py, for tests/fetch.sh: answers that are cut, slow, without
+# an end or not true, and connections that end when nobody expects it.
+#
+#     lies http://127.0.0.1:PORT
+
+import "../../std/fetch.omg" as fetch
+import "../../std/bytes.omg" as bytes
+
+alloc base := args[1]
+alloc ok := "HTTP/1.1 200 OK\r\n"
+
+proc say(answer, how := "", options := {}) {
+    return fetch.get(base + "/say?" + how, {headers: {"X-Answer": bytes.base64_encode(string_bytes(answer))}, timeout_ms: 5000, **options})
+}
+proc kind_of(run) {
+    try { return run() } except e { return e[:str_find(e, ":")] }
+}
+# The same, and that it took between so many milliseconds.
+proc timed(run, least, most) {
+    alloc from := clock_ms()
+    alloc got := kind_of(run)
+    alloc ms := clock_ms() - from
+    return ms >= least and ms <= most ? got : f"{got} after {ms} ms"
+}
+
+emit "-- cut at every byte, and in pieces of every size"
+alloc packed := [120, 156, 203, 72, 205, 201, 201, 87, 200, 64, 39, 1, 104, 3, 8, 177]
+proc with_bytes(text, more) { return string_bytes(text) + to_bytes(more) }
+for [name, whole] in [
+    ["length", with_bytes(ok + "Content-Length: 11\r\n\r\nhello again", [])],
+    ["chunks", with_bytes("HTTP/1.1 100 Go on\r\n\r\n" + ok + "Transfer-Encoding: chunked\r\n\r\n5;a=b\r\nhello\r\n6\r\n again\r\n0\r\nA: b\r\n\r\n", [])],
+    ["packed", with_bytes(ok + "Content-Encoding: deflate\r\n\r\n", packed)]] {
+    alloc sent := bytes.base64_encode(whole)
+    alloc want := name == "packed" ? "hello hello hello hello" : "hello again"
+    alloc wrong := 0
+    alloc kinds := {}
+    for i in 0..length(whole) {
+        alloc e := kind_of(proc() { return fetch.get(base + "/say", {headers: {"X-Answer": bytes.base64_encode(whole[:i])}}).text() })
+        kinds[e] := true
+        if e != "NetError" and e != "HttpError" { wrong += 1 }
+        if i == 0 { continue }
+        if fetch.get(f"{base}/say?step={i}", {headers: {"X-Answer": sent}}).text() != want { wrong += 1 }
+    }
+    emit [name, dict_keys(kinds), wrong]
+}
+
+emit "-- without an end"
+for what in ["heads", "interim", "line", "marks", "trailers"] { emit [what, timed(proc() { return fetch.get(base + "/for-ever/" + what).status }, 0, 10_000)] }
+for what in ["chunks", "zeros", "bomb"] { emit [what, timed(proc() { return fetch.get(base + "/for-ever/" + what, {most: 100_000}).status }, 0, 10_000)] }
+alloc r := fetch.open("GET", base + "/for-ever/bomb")
+alloc size := 0
+loop size < 3_000_000 { size += length(r.read()) }
+r.close()
+emit size < 10_000_000
+
+emit "-- time"
+emit timed(proc() { return fetch.get(base + "/silent", {timeout_ms: 200}).status }, 190, 10_000)
+emit timed(proc() { return fetch.get(base + "/silent", {within_ms: 200}).status }, 190, 10_000)
+emit timed(proc() { return fetch.get(base + "/half", {timeout_ms: 200}).status }, 190, 10_000)
+emit timed(proc() { return fetch.get(base + "/drip", {timeout_ms: 1000, within_ms: 400}).status }, 390, 10_000)
+r := fetch.open("GET", base + "/half", {timeout_ms: 200})
+emit [bytes_to_string(r.read()), kind_of(proc() { return r.read() }), kind_of(proc() { return r.read() })]
+r.close()
+
+emit "-- an answer before all of the body is sent"
+emit timed(proc() { return fetch.post(base + "/early", {body: bytes_repeat(65, 50_000_000)}).status }, 0, 10_000)
+emit timed(proc() { return fetch.post(base + "/early", {body: proc() { return bytes_repeat(65, 100_000) }}).status }, 0, 10_000)
+
+emit "-- connections"
+# Which connection it was, counted from the first one in here, and which request on it.
+alloc c := fetch.Client()
+alloc first := int(c.get(base + "/who").text()[:-2]) - 1
+proc who(c, more := "", method := "GET", options := {}) {
+    return kind_of(proc() {
+        alloc text := c.request(method, base + "/who" + more, options).text()
+        if text == "" { return "nothing" }
+        alloc blank := str_find(text, " ")
+        return f"{int(text[:blank]) - first} {text[blank + 1:]}"
+    })
+}
+emit [who(c), who(c, "", "POST", {body: "abc"}), who(c, "", "HEAD"), who(c)]
+# The server ended it without a word: nothing has gone wrong yet, and any method can go on.
+emit [who(c, "?then=close"), sleep_ms(50), who(c, "?then=close", "POST"), sleep_ms(50), who(c, "", "POST")]
+# It ends it when the next request comes. Only what may be asked twice is asked again.
+emit [who(c, "?then=drop"), who(c), who(c, "?then=drop"), who(c, "", "PUT", {body: "x"}), who(c, "?then=drop"), who(c, "", "POST", {body: "x"}), who(c)]
+alloc pieces := ["x", ""]
+emit [who(c, "?then=drop"), who(c, "", "PUT", {body: proc() { return list_pop(pieces, 0) }}), who(c)]
+# On a new connection nothing is tried again.
+emit [kind_of(proc() { return say("") }), who(c)]
+# An answer that was not read, and one that has more behind it than it said.
+r := c.open("GET", base + "/who")
+r.close()
+emit who(c)
+c.get(base + "/say?end=keep", {headers: {"X-Answer": bytes.base64_encode(string_bytes(ok + "Content-Length: 1\r\n\r\nabHTTP/1.1 200 OK\r\n\r\n"))}})
+emit who(c)
+# Not kept for longer than the server wants.
+emit [who(c, "?keep=1"), who(c, "?keep=2"), who(c, "?keep=2"), sleep_ms(1100), who(c)]
+# Ten at a time are possible, and six of them are kept.
+proc ten() {
+    alloc all := [c.open("GET", base + "/who") for i in 0..10]
+    alloc on := [int(r.text()[:-2]) - first for r in all]
+    return on
+}
+c.close()
+alloc one := ten()
+alloc two := ten()
+emit [length([1 for n in two if n in one]), length([1 for n in two if not (n in one)])]
+c.close()
+emit who(c)
+# A copy of the program has connections of its own, and leaves those of the first one alone.
+alloc last := who(c)
+if fork() == 0 {
+    alloc mine := who(c)
+    emit [mine != last, who(c)[-1:]]
+    exit(0)
+}
+sleep_ms(300)
+emit [who(c)[:-1] == last[:-1], who(c)[-1:]]
