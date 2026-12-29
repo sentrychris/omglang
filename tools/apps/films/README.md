@@ -134,7 +134,7 @@ that costs nothing.
 ## What is not there
 
 - Films in VP9 with more colour than half as much each way (its profiles 1 and 3).
-- VP8, VP9 and H.265 on more than one processor, and AV1 in 1920x1080 at full speed on fewer than three or
+- VP8 and H.265 on more than one processor, and AV1 in 1920x1080 at full speed on fewer than three or
   four: see [how fast they are](../../../docs/10-video.md#how-fast-it-is).
 - DTS, which some films from discs have for sound; the upper half of HE-AAC.
 - Subtitles that are pictures from television (DVB, in `.ts` files); the movements and shapes
