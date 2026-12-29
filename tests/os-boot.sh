@@ -4537,6 +4537,7 @@ osb_part() { "osb_part_$1"; }
 OSB_PARTS="${OS_BOOT:-main programs spawn storm maps threads turns calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles pci phones usbprint braille panic broken}"
 # OS_BOOT_PART=1/2: only what the first of two computers does.
 [ -z "${OS_BOOT_PART:-}" ] || OSB_PARTS=$(part_of "$OS_BOOT_PART" os-boot/ $OSB_PARTS)
+OSB_PARTS=$(longest_first os-boot/ $OSB_PARTS)
 OSB_ALONE=" turns "                      # one after the other, when the others are done
 OSB_BESIDE=""
 for osb_p in $OSB_PARTS; do case "$OSB_ALONE" in *" $osb_p "*) ;; *) OSB_BESIDE="$OSB_BESIDE $osb_p" ;; esac; done

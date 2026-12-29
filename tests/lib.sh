@@ -49,6 +49,9 @@ if [ -n "$OMG_WINDOWS" ] && command -v cygpath >/dev/null 2>&1; then
     TMPDIR_TEST=$(cygpath -m "$TMPDIR_TEST")
     case "$OMG_NATIVE" in /*) OMG_NATIVE=$(cygpath -m "$OMG_NATIVE") ;; esac
 fi
+
+# A folder as PATH needs it: "D:/a/b" would be cut at its colon by the shell on Windows.
+in_path() { if [ -n "$OMG_WINDOWS" ] && command -v cygpath >/dev/null 2>&1; then cygpath -u "$1"; else echo "$1"; fi; }
 # The files are omg.exe on Windows. (bin/omg exists there
 # too: it is the Linux binary, which is checked in beside omg.exe.)
 if [ -n "$OMG_WINDOWS" ]; then
@@ -505,28 +508,36 @@ show_times() {
     printf '%s' "$2" | sort -rn | head -n 15 | sed 's/^/  /'
 }
 
-# part_of <k>/<n> <prefix> <name>...: which of the names the k-th of n computers does, a
-# line for each, in their order. Each name goes to exactly one of them. Those that take
-# longest, by tests/seconds.txt, are given out first, each to whoever has the least to
-# do. One that is not in there counts as ten seconds. <prefix> can stand before the names
-# there.
-part_of() {
-    local part="$1" prefix="$2"
-    shift 2
-    printf '%s\n' "$@" | awk -v part="${part%/*}" -v of="${part#*/}" -v prefix="$prefix" '
+# seconds_of <prefix> <name>...: "seconds name" for each, by tests/seconds.txt, those that
+# take longest first. One that is not in there counts as ten seconds. <prefix> can stand
+# before the names there, and so can the system for what takes another time on it: windows/
+# or macos/.
+seconds_of() {
+    local prefix="$1" system="none/"
+    shift
+    case "$(uname -s)" in Darwin) system="macos/" ;; MINGW* | MSYS* | CYGWIN*) system="windows/" ;; esac
+    printf '%s\n' "$@" | awk -v prefix="$prefix" -v system_="$system" '
         FILENAME != "-" { if ($0 !~ /^#/ && NF >= 2) takes[$2] = $1; next }
-        { name[++n] = $0; cost[n] = (prefix $0 in takes) ? takes[prefix $0] : ($0 in takes) ? takes[$0] : 10 }
-        END {
-            for (left = n; left > 0; left--) {
-                best = 0
-                for (i = 1; i <= n; i++) if (!(i in who) && (!best || cost[i] > cost[best])) best = i
-                to = 1
-                for (k = 2; k <= of; k++) if (sum[k] + 0 < sum[to] + 0) to = k
-                who[best] = to
-                sum[to] += cost[best]
-            }
-            for (i = 1; i <= n; i++) if (who[i] == part) print name[i]
-        }' "$TESTS_DIR/seconds.txt" -
+        NF { print ((prefix $0 in takes) ? takes[prefix $0] : (system_ $0 in takes) ? takes[system_ $0] : ($0 in takes) ? takes[$0] : 10), $0 }
+    ' "$TESTS_DIR/seconds.txt" - | sort -s -k 1,1nr
+}
+
+# longest_first <prefix> <name>...: the names. What takes long does not start last then.
+longest_first() { seconds_of "$@" | cut -d ' ' -f 2; }
+
+# part_of <k>/<n> <prefix> <name>...: which of the names the k-th of n computers does, a
+# line for each, the longest first. Each name goes to exactly one of them: to whoever has
+# the least to do when its turn comes.
+part_of() {
+    local part="$1"
+    shift
+    seconds_of "$@" | awk -v part="${part%/*}" -v of="${part#*/}" '
+        {
+            to = 1
+            for (k = 2; k <= of; k++) if (sum[k] + 0 < sum[to] + 0) to = k
+            sum[to] += $1
+            if (to == part) print $2
+        }'
 }
 
 # keep_logs <directory> <name>: with OMG_TEST_LOGS=<where>, copy the logs that
