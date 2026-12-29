@@ -451,6 +451,29 @@ proc rt_keep_lent(tag, v) {
 # there, the object that was first in line before it. The low four bits of
 # each address, 0 in every address from rt_alloc, are the object's tag.
 alloc rt_dying := 0
+# A closure with so many parameters is a coroutine (coroutines.omg), and this is the
+# proc that gives one back. It is 0 until there is one, so other programs have none of it.
+alloc STANDING := -2
+alloc rt_co_drop := 0
+
+# Some calls cannot be left standing by a coroutine: those of C, and of a proc of the
+# program that the runtime itself calls and that must come back before anybody else
+# runs. This is the last of them under way on this stack, or 0. Whoever makes one does
+#
+#     alloc before := rt_co_held
+#     rt_co_held := __addr(before)
+#     ... the call ...
+#     rt_co_held := before
+#
+# so they are linked through their variables, and an error that goes past some of them
+# takes these off. It never goes past C (HELD_BY_C).
+alloc rt_co_held := 0
+alloc HELD_BY_C := 1
+
+proc rt_held_until(sp) {
+    loop rt_co_held != 0 and (rt_co_held & HELD_BY_C) == 0 and rt_co_held < sp { rt_co_held := __peek64(rt_co_held) }
+    return 0
+}
 alloc rt_destroying := 0
 
 proc rt_destroy(tag, v) {
@@ -536,6 +559,7 @@ proc rt_take_apart(tag, v) {
         return 0
     }
     if tag == T_CLOSURE {
+        if __peek64(v + C_NPARAMS) == STANDING { __icall1(rt_co_drop, v) }
         alloc n := __peek32(v + C_NCAPS)
         alloc i := 0
         loop i < n {
@@ -924,6 +948,7 @@ proc rt_node_empty(tag, v) {
         rt_node_let_go(__peek64(v + 16), __peek64(v + 8))
         return rt_bins + BIN_CELL
     }
+    if __peek64(v + C_NPARAMS) == STANDING { __icall1(rt_co_drop, v) }
     if rt_whole == 0 {
         alloc at := v + C_CAPS
         alloc end := at + __peek32(v + C_NCAPS) * 8
@@ -2015,7 +2040,7 @@ proc rt_throw(kind, msg) {
 
 # The same with a text that has its kind in front.
 proc rt_throw_whole(full) {
-    alloc known := rt_again != 0 and full == rt_trail_of
+    alloc known := full == rt_trail_of ? rt_again : 0
     rt_again := 0
     rt_print_depth := 0
     if rt_try_top > 0 {
@@ -2025,7 +2050,13 @@ proc rt_throw_whole(full) {
         alloc target_bp := __peek64(e + 16)
         alloc handler := __peek64(e)
         rt_trail_note(__rbp(), target_bp, full, known)
+        rt_passing := 0
+        if __peek64(full + S_DATA) == __peek64(PASSING + S_DATA) and __peek64(full + S_BYTES) >= 15 {
+            alloc behind := __peek8(full + S_DATA + 14)
+            if __memcmp(full + S_DATA, PASSING + S_DATA, 14) == 0 and (behind == 58 or behind == 46) { rt_passing := full }
+        }
         rt_unwind_frames(__rbp(), target_bp, sp)
+        if rt_co_held { rt_held_until(sp) }
         __unwind(sp, target_bp, handler, T_STR, full)
     }
     rt_out_flush()
@@ -2275,6 +2306,19 @@ alloc rt_trail := 0
 alloc rt_trail_n := 0
 alloc rt_trail_of := 0
 alloc rt_again := 0            # is the next error one that is raised again?
+alloc AGAIN_HERE := 2          # and is where that happens a place to show as well?
+
+# The error that was raised last, if it tells a task or a generator to end, else 0. An
+# `except` without kinds looks here first (mg_error_taken), and lets such a one pass.
+alloc rt_passing := 0
+alloc PASSING := "CancelledError:"        # or with a part, "CancelledError.Kind:"
+
+proc rt_pass_on() {
+    alloc text := rt_passing
+    rt_inc(T_STR, text)
+    rt_again := 1
+    return rt_throw_whole(text)
+}
 
 proc rt_trail_note(bp, target_bp, full, known) {
     if rt_trail == 0 { rt_trail := rt_alloc(TRAIL_MAX * 8) }
@@ -2285,7 +2329,7 @@ proc rt_trail_note(bp, target_bp, full, known) {
         alloc off := __peek64(p + 8) - 1 - rt_code_at
         if __ult(off, code_end) {
             # Of one that comes again the first place is where that happens.
-            if known {
+            if known == 1 {
                 known := 0
             } else {
                 __poke64(rt_trail + n * 8, off)
@@ -2528,7 +2572,7 @@ proc rt_traceback(bp, known) {
         p := __peek64(p)
     }
     # Outermost first. The one that is raised again is in the trail.
-    alloc last := known ? 1 : 0
+    alloc last := known == 1 ? 1 : 0
     alloc more := depth - last - 2 * TRACE_ENDS
     alloc i := depth
     loop i > last {
