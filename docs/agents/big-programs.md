@@ -525,7 +525,11 @@ The desktop speaks 19 languages ([its README](../../tools/lang/README.md),
   script moves it. Whatever has to do with time is tested that way, not by
   waiting.
 - It runs as root, so it opens no file of a user: `tools/lib/theirs.omg`.
-- Docs: its [`README.md`](../../tools/cron/README.md).
+- The window for it is `tools/apps/planned/`: it changes single lines of the same
+  crontab and leaves the rest of the file as it is. `tests/run.sh planned` runs it
+  against the real service with a clock that is moved.
+- Docs: its [`README.md`](../../tools/cron/README.md), and that of
+  [the window](../../tools/apps/planned/README.md).
 
 ## The editor vi: `tools/vi/`
 

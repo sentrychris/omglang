@@ -62,11 +62,15 @@ console disk. It does not exercise account creation.
   hunts for those that forget to draw themselves anew.
 - Slow work in a window runs in a second copy of the program (`--work`, or a
   helper) that writes lines into a pipe. The window never waits for a file on
-  a far disk.
+  a far disk. `win.hear(handle, fn)` calls `fn` when there is something to read,
+  so that nothing has to look again and again.
+- What the kernel says about changes in folders (inotify) comes to ordinary OMG
+  through [`omg-watch`](../../tools/apps/files/README.md), a small raw-mode program
+  that the file manager starts. Without it the file manager looks by itself.
 - Times: `time_ms()` can jump back. Every timeout has to cope with it.
 - [Crash notices](../../tools/desktop/shell/crashes.omg) start with the
   reports already in `/var/log/crash` marked as seen. The shell checks
-  the directory once a second. Ordinary OMG has no inotify call, so it
+  the directory once a second, without `omg-watch`, so it
   reads the names when the directory changes and every ten seconds in
   case two changes had the same time. The [service](../../tools/crash/README.md)
   renames a finished report to `.txt`. Check both the user in the name
@@ -99,6 +103,10 @@ console disk. It does not exercise account creation.
   through the window's one `Asker`, so that the password is asked for once. Its test
   is `tests/settings/computer_test.omg`: the same requests, done in a directory. Never
   start `omg-settings --talk` as root on the computer that you develop on.
+- Two programs that change the same crontab: the service takes a table only if the one
+  that it replaces is still the one that was read (`was`), and says `changed` if not.
+  The window [Planned tasks](../../tools/apps/planned/README.md) then reads it again
+  and does its change there; `crontab -e` does not ask for that yet.
 - The kernel's own console belongs to root and asks nobody, so it takes no keys
   while `/bin/init` runs.
 
@@ -134,8 +142,12 @@ console disk. It does not exercise account creation.
 - In the zip test, create the time marker by redirection. `touch` writes
   the clock time, which can be ahead of the timestamp Linux assigns a
   directory created a moment later. Keep checking all six times.
-- `file_close` raises an error when the last bytes did not arrive. `mv`, `cp`,
-  `install`, `tar` and `zip` were not looked through for that yet.
+- `file_close` raises an error when the last bytes did not arrive (a full disk, a
+  quota, a folder of another computer). The commands say so and end with 1, and `mv`
+  keeps the original then. A new command has to do the same. What goes through
+  `put()` of `tools/unix/lib/cmd.omg` does already; `emit` cannot, as a program has no
+  way to close its standard output. `tests/folders/mounted.sh` has a disk that is full
+  only at the end.
 - Never start a suite with `&` from a script: what it starts then ignores
   Ctrl-C, and the tests of signals fail.
 - A new command, option or program needs its line in `tools/help/pages`; the
@@ -158,7 +170,6 @@ Most useful first. None of it is begun unless it says so.
    their own. Until then the settings that ask for them are ignored
    ([what else git lacks](../../tools/git/README.md)).
 2. **`git daemon` and `git shell`**, and a quarantine for what is pushed.
-3. A window for tasks at set times; `lex`, `yacc` and `m4`; more than one
-   window and colours in `vi`; notes and signing in PDF documents.
-4. The file manager could follow changes with inotify. The last step of an
-   archive, and counting in Disk space, still happen in the window.
+3. `lex`, `yacc` and `m4`; more than one window and colours in `vi`; notes and
+   signing in PDF documents.
+4. What waits by the time of day (G55).
