@@ -1,0 +1,523 @@
+;;;omg
+
+# tools/debugger/express.omg
+#
+# Expressions about a program that is held: what somebody writes to see
+# something, the condition of a breakpoint, a new value for a variable. The
+# grammar is that of the language (tools/lsp/tree.omg reads it), and what is
+# worked out here is worked out by the language itself.
+#
+# Numbers, texts, `none`, `true` and `false` are fetched at once and are
+# ordinary values here. A list, a dict, an object or a proc stays where it is
+# and is a Far; only what is asked for of it is fetched.
+
+import "std/str" as str
+import "../lsp/document.omg" as document
+import "../lsp/tree.omg" as tree
+import "values.omg" as values
+
+alloc MOST := 100000             # so many parts are fetched for one expression
+
+class Far {
+    proc init(value, place) {
+        self.value := value      # [payload, tag]
+        self.place := place
+    }
+}
+# A file that is imported, and a proc by its name.
+class Module { proc init(file) { self.file := file } }
+class Code { proc init(routine) { self.routine := routine } }
+
+proc wrong(what: String) { raise("ValueError", what) }
+
+# --- from the program and back ---
+
+proc fetched(s, v: List, place: Int) {
+    alloc tag := v[1]
+    if tag == values.INT { return v[0] }
+    if tag == values.FLOAT { return bits_to_float(v[0]) }
+    if tag == values.BOOL { return v[0] & 0xFF != 0 }
+    if tag == values.NONE { return none }
+    if tag == values.UNSET { wrong("it is not set yet") }
+    if tag == values.STR {
+        alloc text := s.reading.text(v[0], 64 * 1048576)
+        return text
+    }
+    return Far(v, place)
+}
+
+# The two words for a value that needs no memory of its own, or none.
+proc plain_words(x) {
+    alloc kind := type_of(x)
+    if kind == 2 { return [x, values.INT] }
+    if kind == 3 { return [float_bits("" + x), values.FLOAT] }
+    if kind == 1 { return [x ? 1 : 0, values.BOOL] }
+    if x == none { return [0, values.NONE] }
+    if is_far(x) { return x.value }
+    return none
+}
+
+proc is_far(x): Bool { return type_of(x) == 6 and x is Far }
+proc is_own(x): Bool { return type_of(x) == 6 and (x is Far or x is Module or x is Code) }
+
+# All of a list or a dict here, so that something can be done with it.
+proc near(s, x) {
+    alloc left := [MOST]
+    return near_in(s, x, left, 0)
+}
+proc near_in(s, x, left: List, depth: Int) {
+    if type_of(x) == 5 { return is_plain_list(x) ? x : [near_in(s, y, left, depth + 1) for y in x] }
+    if not is_far(x) { return x }
+    alloc r := s.reading
+    alloc tag := x.value[1]
+    if tag == values.CLOSURE { return x }
+    alloc n := r.many(x.value)
+    left[0] := left[0] - n
+    if left[0] < 0 or depth > 50 { wrong(f"there is too much in it: more than {MOST} values") }
+    alloc parts := r.parts(x.value, 0, n)
+    if tag == values.BYTES { return to_bytes([p.value[0] for p in parts]) }
+    if tag == values.LIST { return [p.value[1] == values.UNSET ? none : near_in(s, fetched(s, p.value, p.place), left, depth + 1) for p in parts] }
+    alloc out := {}
+    for p in parts { out[p.name] := near_in(s, fetched(s, p.value, p.place), left, depth + 1) }
+    return out
+}
+proc is_plain_list(x): Bool {
+    for y in x { if type_of(y) >= 5 { return false } }
+    return true
+}
+
+# In one line, as a person sees it.
+proc shown(s, x, most: Int): String {
+    alloc kind := type_of(x)
+    if kind == 4 { return length(x) <= most ? values.quoted(x) : values.quoted(x[:most]) + "..." }
+    if x == none { return "none" }
+    if kind == 6 {
+        if x is Far { return s.reading.short(x.value, most) }
+        if x is Module { return f"<module {s.tables.files[x.file]}>" }
+        if x is Code { return f"<proc {x.routine.name}>" }
+        alloc out := []
+        for k, v in x { append(out, (values.is_name(k) ? k : values.quoted(k)) + ": " + shown(s, v, most)) }
+        return cut("{" + values.joined(out) + "}", most)
+    }
+    if kind == 5 { return cut("[" + values.joined([shown(s, y, most) for y in (length(x) > most ? x[:most] : x)]) + "]", most) }
+    return "" + x
+}
+proc cut(text: String, most: Int): String { return length(text) <= most ? text : text[:most] + "..." }
+
+# --- reading what somebody wrote ---
+
+alloc read_before := {}
+
+# What is in `text`: ["expr", from, to, expression], or a statement that stores something.
+proc read(text: String): List {
+    if has_key(read_before, text) { return read_before[text] }
+    if str.trim(text) == "" { wrong("there is nothing to work out") }
+    alloc b := string_bytes(text)
+    alloc value := tree.expression_in(b, 0, 0, length(b))
+    alloc node := value == none ? stored_in(text) : ["expr", 0, length(b), value]
+    if length(read_before) > 500 { read_before := {} }
+    read_before[text] := node
+    return node
+}
+proc stored_in(text: String): List {
+    alloc found := []
+    for chunk in document.Document(string_bytes(text)).chunks { if length(chunk.errors) == 0 { for x in chunk.statements { append(found, x) } } }
+    if length(found) == 1 and found[0][0] in ["assign", "attr_assign", "index_assign"] { return found[0] }
+    # What is wrong with it, as the compiler would say it.
+    for chunk in document.Document(string_bytes("emit " + text)).chunks { if length(chunk.errors) > 0 { wrong(chunk.errors[0].what) } }
+    wrong("this is no expression")
+}
+
+# Whether the condition `text` holds there.
+proc holds(s, frame, text: String): Bool { return Place(s, frame).is_true(evaluate(s, frame, text)) }
+
+proc evaluate(s, frame, text: String) {
+    alloc node := read(text)
+    alloc at := Place(s, frame)
+    if node[0] == "expr" { return at.value(node[3]) }
+    if node[0] == "assign" { return at.store(["id", 0, 0, node[3][3], none], node[4], node[5]) }
+    if node[0] == "attr_assign" { return at.store(["dot", 0, 0, node[3], node[4]], node[5], node[6]) }
+    if node[0] == "index_assign" { return at.store(["index", 0, 0, node[3], node[4]], node[5], node[6]) }
+    wrong("only an expression, or something := a value")
+}
+
+# Where an expression is worked out: a frame of the program, or none, and the names that the
+# expression has made itself.
+class Place {
+    proc init(s, frame) {
+        self.s := s
+        self.frame := frame
+        self.names := {}
+    }
+
+    # What this name stands for there: [variable's value, place], or none.
+    proc variable(name: String) {
+        alloc s := self.s
+        if self.frame != none {
+            alloc found := none
+            for [n, value, place] in s.locals(self.frame) { if n == name and (found == none or value[1] != values.UNSET) { found := [value, place] } }
+            if found != none { return found }
+        }
+        for file in self.files() { for [n, value, place] in s.globals(file) { if n == name { return [value, place] } } }
+        return none
+    }
+    proc files(): List { return self.frame == none or self.frame.file < 0 ? [0] : [self.frame.file] }
+
+    proc name(name: String) {
+        if has_key(self.names, name) { return self.names[name] }
+        alloc v := self.variable(name)
+        if v != none {
+            if v[0][1] == values.UNSET { wrong(f"{name} is not set yet") }
+            return fetched(self.s, v[0], v[1])
+        }
+        for file in self.files() {
+            alloc other := self.s.imported(file, name)
+            if other >= 0 { return Module(other) }
+            alloc p := self.s.proc_of(file, name)
+            if p != none { return Code(p) }
+        }
+        wrong(f"there is no {name} here")
+    }
+
+    proc value(node: List) {
+        alloc what := node[0]
+        if what == "num" { return node[3] ? float(node[4]) : number(node[4]) }
+        if what == "str" or what == "bool" { return node[3] }
+        if what == "none" { return none }
+        if what == "id" { return self.name(node[3]) }
+        if what == "self" { return self.name("self") }
+        if what == "dot" { return self.member(self.value(node[3]), node[4][3]) }
+        if what == "index" { return self.item(self.value(node[3]), self.value(node[4])) }
+        if what == "bin" { return self.both(node[3], node[4], node[5]) }
+        if what == "unary" {
+            alloc x := self.value(node[4])
+            if node[3] == "not" { return not self.is_true(x) }
+            if node[3] == "neg" { return -x }
+            return node[3] == "bnot" ? ~x : x
+        }
+        if what == "ternary" { return self.value(self.is_true(self.value(node[3])) ? node[4] : node[5]) }
+        if what == "coalesce" {
+            alloc x := none
+            try { x := self.value(node[3]) } except _: KeyError { }
+            return x == none ? self.value(node[4]) : x
+        }
+        if what == "list" {
+            alloc out := []
+            for x in node[3] {
+                if x[0] == "spread" { for y in self.items(self.value(x[3])) { append(out, y) } } else { append(out, self.value(x)) }
+            }
+            return out
+        }
+        if what == "dict" {
+            alloc out := {}
+            for x in node[3] {
+                if x[0] == "spread" { for k, v in near(self.s, self.value(x[3])) { out[k] := v } } else { out[x[3][3]] := self.value(x[5]) }
+            }
+            return out
+        }
+        if what == "fstr" {
+            alloc out := ""
+            for x in node[3] { out += x[0] == "str" ? x[3] : self.text(self.value(x)) }
+            return out
+        }
+        if what == "slice" {
+            alloc xs := near(self.s, self.value(node[3]))
+            alloc from := node[4] == none ? none : self.value(node[4])
+            alloc to := node[5] == none ? none : self.value(node[5])
+            if node[6] != none {
+                alloc by := self.value(node[6])
+                return xs[from:to:by]
+            }
+            return from == none ? (to == none ? xs[:] : xs[:to]) : (to == none ? xs[from:] : xs[from:to])
+        }
+        if what == "range" {
+            alloc from := self.value(node[3])
+            alloc to := self.value(node[4]) + (node[5] ? 1 : 0)
+            if to - from > MOST { wrong("that is a very long list") }
+            return [i for i in from..to]
+        }
+        if what == "list_comp" { return self.for_each(node) }
+        if what == "call" { return self.call(node) }
+        wrong("a debugger cannot work out this kind of expression")
+    }
+
+    proc is_true(x): Bool {
+        if is_far(x) and x.value[1] != values.CLOSURE { return self.s.reading.many(x.value) > 0 or self.s.reading.class_of(x.value) != "" }
+        return is_own(x) or (x ? true : false)
+    }
+    # As `emit` prints it.
+    proc text(x): String {
+        x := near(self.s, x)
+        return is_own(x) ? shown(self.s, x, 1000) : "" + x
+    }
+    proc items(x): List {
+        if type_of(x) == 5 { return x }
+        if is_far(x) {
+            alloc r := self.s.reading
+            alloc n := r.many(x.value)
+            if n > MOST { wrong("there is too much in it") }
+            if x.value[1] == values.DICT { return [p.name for p in r.parts(x.value, 0, n)] }
+            return [fetched(self.s, p.value, p.place) for p in r.parts(x.value, 0, n)]
+        }
+        if type_of(x) == 6 and not is_own(x) { return dict_keys(x) }
+        if type_of(x) == 4 { return [c for c in x] }
+        wrong("this is nothing to go through")
+    }
+
+    proc for_each(node: List): List {
+        alloc [_, _, _, item, first, second, xs, condition] := node
+        if first[0] != "name" or second != none and second[0] != "name" { wrong("only one or two names after `for` here") }
+        alloc from := self.value(xs)
+        alloc out := []
+        alloc before := self.names
+        alloc keyed := type_of(from) == 6 and not is_far(from) or is_far(from) and from.value[1] == values.DICT
+        for i, x in self.items(from) {
+            self.names := {**before}
+            if second != none {
+                self.names[first[3]] := keyed ? x : i
+                self.names[second[3]] := keyed ? self.item(from, x) : x
+            } else { self.names[first[3]] := x }
+            if condition == none or self.is_true(self.value(condition)) { append(out, self.value(item)) }
+        }
+        self.names := before
+        return out
+    }
+
+    proc both(op: String, a: List, b: List) {
+        if op == "and" {
+            alloc x := self.value(a)
+            return self.is_true(x) ? self.value(b) : x
+        }
+        if op == "or" {
+            alloc x := self.value(a)
+            return self.is_true(x) ? x : self.value(b)
+        }
+        alloc x := self.value(a)
+        alloc y := self.value(b)
+        if op == "is" or op == "is_not" { return self.is_a(x, y) == (op == "is") }
+        if op == "in" or op == "not_in" { return self.has(y, x) == (op == "in") }
+        if (op == "eq" or op == "ne") and is_far(x) and is_far(y) and x.value == y.value { return op == "eq" }
+        x := near(self.s, x)
+        y := near(self.s, y)
+        if op == "eq" { return x == y }
+        if op == "ne" { return x != y }
+        if op == "lt" { return x < y }
+        if op == "le" { return x <= y }
+        if op == "gt" { return x > y }
+        if op == "ge" { return x >= y }
+        if op == "add" { return x + y }
+        if op == "sub" { return x - y }
+        if op == "mul" { return x * y }
+        if op == "div" { return x / y }
+        if op == "floor_div" { return x // y }
+        if op == "mod" { return x % y }
+        if op == "pow" { return x ** y }
+        if op == "band" { return x & y }
+        if op == "bor" { return x | y }
+        if op == "bxor" { return x ^ y }
+        if op == "shl" { return x << y }
+        return x >> y
+    }
+
+    # Is `x` an object of this class, or of one that extends it?
+    proc is_a(x, cls): Bool {
+        if not is_far(cls) or not self.s.reading.is_class(cls.value) { wrong("what is right of `is` has to be a class") }
+        if not is_far(x) { return false }
+        alloc now := self.s.reading.class_value(x.value)
+        loop now != none and now[1] == values.DICT {
+            if now[0] == cls.value[0] { return true }
+            alloc above := self.s.reading.under(now, "__parent__")
+            now := above == none ? none : above.value
+        }
+        return false
+    }
+    proc has(xs, x): Bool {
+        if is_far(xs) and xs.value[1] == values.DICT { return type_of(x) == 4 and self.s.reading.under(xs.value, x) != none }
+        return near(self.s, x) in near(self.s, xs)
+    }
+
+    proc member(x, name: String) {
+        if type_of(x) == 6 and x is Module {
+            for [n, value, place] in self.s.globals(x.file) { if n == name { return fetched(self.s, value, place) } }
+            alloc p := self.s.proc_of(x.file, name)
+            if p == none { wrong(f"this file has no {name}") }
+            return Code(p)
+        }
+        if is_far(x) {
+            if x.value[1] != values.DICT { wrong(f"{self.s.reading.kind(x.value)} has no .{name}") }
+            alloc part := self.s.reading.member(x.value, name)
+            if part == none { raise("KeyError", f"there is no {name} in it") }
+            return fetched(self.s, part.value, part.place)
+        }
+        if type_of(x) == 6 and not is_own(x) { return x[name] }
+        wrong(f"{shown(self.s, x, 40)} has no .{name}")
+    }
+    proc item(x, i) {
+        if not is_far(x) {
+            if is_own(x) { wrong("there is nothing in it") }
+            return x[i]
+        }
+        alloc r := self.s.reading
+        if x.value[1] == values.DICT { return self.member(x, "" + i) }
+        if type_of(i) != 2 { raise("TypeError", "the place in a list is an Int") }
+        alloc n := r.many(x.value)
+        if x.value[1] == values.CLOSURE { wrong("a proc has no items") }
+        if i < 0 { i += n }
+        if i < 0 or i >= n { raise("IndexError", f"there are only {n} items in it") }
+        alloc part := r.parts(x.value, i, 1)[0]
+        return fetched(self.s, part.value, part.place)
+    }
+
+    proc call(node: List) {
+        alloc args := []
+        alloc called := node[3]
+        # A builtin, unless the program has something else with its name.
+        if called[0] == "id" and has_key(BUILTINS, called[3]) and not has_key(self.names, called[3]) {
+            for a in node[4] { append(args, self.value(a)) }
+            alloc name := called[3]
+            if length(args) == 0 { wrong(f"{name}() wants something between the brackets") }
+            alloc x := args[0]
+            if is_far(x) and x.value[1] != values.CLOSURE {
+                if name == "length" { return self.s.reading.many(x.value) }
+                if name == "type_of" { return x.value[1] == values.DICT ? 6 : 5 }
+                if name == "has_key" { return self.s.reading.member(x.value, args[1]) != none }
+                if name == "dict_keys" and x.value[1] == values.DICT { return self.items(x) }
+            }
+            return builtin(name, [near(self.s, a) for a in args])
+        }
+        return self.s.call_here(self, called, node[4])
+    }
+
+    # Puts a value into a variable, a part of a list or a key that is there. Returns it.
+    proc store(to: List, from: List, op) {
+        alloc value := op == none ? self.value(from) : self.both(op, to, from)
+        alloc place := 0
+        if to[0] == "id" {
+            alloc v := self.variable(to[3])
+            if v == none { wrong(f"there is no variable {to[3]} here") }
+            if v[1] == 0 { wrong(f"{to[3]} is not set yet") }
+            place := v[1]
+        } else {
+            alloc x := self.value(to[3])
+            if type_of(x) == 6 and x is Module { place := self.global_place(x, to[4][3]) } else {
+                if not is_far(x) { wrong("only something in the program can get a new value") }
+                alloc r := self.s.reading
+                if to[0] == "dot" {
+                    alloc part := r.under(x.value, to[4][3])
+                    if part == none { wrong(f"there is no {to[4][3]} in it") }
+                    place := part.place
+                } else {
+                    alloc i := self.value(to[4])
+                    if x.value[1] == values.BYTES { wrong("bytes cannot be changed here") }
+                    if x.value[1] == values.DICT {
+                        alloc part := r.under(x.value, "" + i)
+                        if part == none { wrong(f"there is no {i} in it") }
+                        place := part.place
+                    } else {
+                        alloc n := r.many(x.value)
+                        if type_of(i) != 2 or i >= n or i < -n { raise("IndexError", f"there are only {n} items in it") }
+                        place := r.parts(x.value, i < 0 ? i + n : i, 1)[0].place
+                    }
+                }
+            }
+        }
+        self.s.put(place, value)
+        return value
+    }
+    proc global_place(m, name: String): Int {
+        for [n, _, place] in self.s.globals(m.file) { if n == name and place != 0 { return place } }
+        wrong(f"this file has no variable {name}")
+    }
+}
+
+# What the word before `place` can become: [where it begins, names].
+proc offers(s, frame, text: String, place: Int): List {
+    alloc from := place
+    loop from > 0 and (str.is_alnum(text[from - 1]) or text[from - 1] == "_") { from -= 1 }
+    alloc typed := text[from:place]
+    alloc before := str.trim(text[:from])
+    alloc names := {}
+    try {
+        if str.ends_with(before, ".") {
+            alloc start := length(before) - 1
+            loop start > 0 and (str.is_alnum(before[start - 1]) or before[start - 1] in ["_", ".", "[", "]", "\""]) { start -= 1 }
+            for name in members(s, evaluate(s, frame, before[start:length(before) - 1])) { names[name] := true }
+        } else {
+            for [name, value, _] in s.locals(frame) { if value[1] != values.UNSET { names[name] := true } }
+            for [name, value, _] in s.globals(frame.file) { names[name] := true }
+            for name in dict_keys(BUILTINS) { names[name] := true }
+        }
+    } except _ { }
+    return [from, [name for name in dict_keys(names) if str.starts_with(name, typed)]]
+}
+
+# The names that can stand behind `x.`
+proc members(s, x): List {
+    if type_of(x) == 6 and x is Module {
+        return [v[0] for v in s.globals(x.file)] + [p.name for p in s.tables.procs if p.file == x.file and values.is_name(p.name)]
+    }
+    if not is_far(x) { return type_of(x) == 6 and not is_own(x) ? dict_keys(x) : [] }
+    if x.value[1] != values.DICT { return [] }
+    alloc r := s.reading
+    alloc out := [p.name for p in r.parts(x.value, 0, 10000) if values.is_name(p.name)]
+    alloc now := r.class_value(x.value)
+    loop now != none and now[1] == values.DICT {
+        alloc methods := r.under(now, "__methods__")
+        if methods != none { for p in r.parts(methods.value, 0, 10000) { append(out, p.name) } }
+        alloc above := r.under(now, "__parent__")
+        now := above == none ? none : above.value
+    }
+    return out
+}
+
+proc number(text: String): Int {
+    alloc t := list_join([c for c in text if c != "_"], "")
+    alloc head := t[:2]
+    if head == "0x" or head == "0X" or head == "0b" or head == "0B" or head == "0o" or head == "0O" {
+        alloc base := head[1] == "x" or head[1] == "X" ? 16 : (head[1] == "b" or head[1] == "B" ? 2 : 8)
+        alloc out := 0
+        for c in t[2:] {
+            alloc n := ascii(c)
+            out := out * base + (n >= 97 ? n - 87 : (n >= 65 ? n - 55 : n - 48))
+        }
+        return out
+    }
+    return int(t)
+}
+
+alloc BUILTINS := freeze({length: 1, type_of: 1, has_key: 1, dict_keys: 1, chr: 1, ascii: 1, str_find: 1, string_bytes: 1, bytes_to_string: 1, int: 1,
+    float: 1, hex: 1, binary: 1, float_bits: 1, bits_to_float: 1, abs: 1, floor: 1, ceil: 1, round: 1, sqrt: 1, log: 1, sin: 1, cos: 1, tan: 1,
+    pow: 1, list_join: 1, to_bytes: 1})
+
+proc builtin(name: String, a: List) {
+    alloc n := length(a)
+    match name {
+        case "length" { return length(a[0]) }
+        case "type_of" { return type_of(a[0]) }
+        case "has_key" { return has_key(a[0], a[1]) }
+        case "dict_keys" { return dict_keys(a[0]) }
+        case "chr" { return chr(a[0]) }
+        case "ascii" { return ascii(a[0]) }
+        case "str_find" { return n > 2 ? str_find(a[0], a[1], a[2]) : str_find(a[0], a[1]) }
+        case "string_bytes" { return string_bytes(a[0]) }
+        case "bytes_to_string" { return bytes_to_string(a[0]) }
+        case "int" { return int(a[0]) }
+        case "float" { return float(a[0]) }
+        case "hex" { return hex(a[0]) }
+        case "binary" { return n > 1 ? binary(a[0], a[1]) : binary(a[0]) }
+        case "float_bits" { return float_bits(a[0]) }
+        case "bits_to_float" { return bits_to_float(a[0]) }
+        case "abs" { return abs(a[0]) }
+        case "floor" { return floor(a[0]) }
+        case "ceil" { return ceil(a[0]) }
+        case "round" { return round(a[0]) }
+        case "sqrt" { return sqrt(a[0]) }
+        case "log" { return log(a[0]) }
+        case "sin" { return sin(a[0]) }
+        case "cos" { return cos(a[0]) }
+        case "tan" { return tan(a[0]) }
+        case "pow" { return pow(a[0], a[1]) }
+        case "list_join" { return list_join(a[0], a[1]) }
+        else { return to_bytes(a[0]) }
+    }
+}
