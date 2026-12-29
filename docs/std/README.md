@@ -10,7 +10,7 @@ import "std/str" as str
 import "std/list" as list
 
 emit str.wrap("The quick brown fox jumps over the lazy dog.", 20)[0]    # The quick brown fox
-emit list.sort(["pear", "apple", "fig"])                                # ["apple", "fig", "pear"]
+emit list.sort(["pear", "apple", "fig"])                                # [apple, fig, pear]
 ```
 
 What needs no import, the builtins such as `length`, `append` or `read_file`, is in

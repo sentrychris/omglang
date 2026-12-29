@@ -91,6 +91,8 @@ programs that are run or built, but not as JavaScript or through C.
 | [`Widget`](#widget) | What every widget is. |
 | [`Drawing`](#drawing) | Room to draw in, `w` wide and `h` high: `draw` is given its place in the window, x, y, w and h, and paints there with `ui.canvas`. |
 | [`canvas`](#canvas) | What draws: `fill(x, y, w, h, color)`, `frame(x, y, w, h, thick, color)`, `polygon(points, color)`, `gradient(...)` and more. |
+| [`write`](#write) | Write a line of text while drawing, with its upper left corner at x and y, and give the x behind its end. |
+| [`text_size`](#text_size) | How wide and how high a line of text is: `[w, h]`. |
 | [`color`](#color) | The colours of the theme by their names: `window`, `text`, `muted`, `line`, `accent`. |
 | [`px`](#px) | How many pixels `n` is on this screen. |
 | [`apply`](#apply) | Make everything larger or smaller (1 is the usual size) and choose the colours: "light", "dark", "strong-light" or "strong-dark". |
@@ -301,8 +303,9 @@ moves it.
 ui.Button(text: String, fn: Proc? := none)
 ```
 
-A button. With `primary` it is the one in colour, which Enter pushes too; with `danger`
-it is red. `icon` is the name of a picture on it, `flat` leaves its edge away.
+A button. `fn` is called without a value when it is pushed. With `primary` it is the one
+in colour, which Enter pushes too; with `danger` it is red. `icon` is the name of a
+picture on it, `flat` leaves its edge away.
 
 ## Toggle
 
@@ -600,6 +603,28 @@ ui.canvas
 
 What draws: `fill(x, y, w, h, color)`, `frame(x, y, w, h, thick, color)`,
 `polygon(points, color)`, `gradient(...)` and more. Colours are numbers such as 0xd9302c.
+
+## write
+
+```omg
+ui.write(text: String, x: Int, y: Int, kind: String := "body", color: Int? := none): Int
+```
+
+Write a line of text while drawing, with its upper left corner at x and y, and give the
+x behind its end. `kind` is one of the kinds of text of the theme: "body", "strong",
+"small", "heading", "title" or "code".
+
+```omg
+ui.write("Monday", x, y, "small", ui.color.muted)
+```
+
+## text_size
+
+```omg
+ui.text_size(text: String, kind: String := "body"): [Int]
+```
+
+How wide and how high a line of text is: `[w, h]`.
 
 ## color
 
