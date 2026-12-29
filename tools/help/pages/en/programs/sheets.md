@@ -75,6 +75,25 @@ cells it offers the texts that are in the column already.
 "Keep rows and columns in sight" in the menu "View" holds what is above and beside the cell that you
 are in, so that the names of the columns stay when you go down.
 
+## Looks that depend on values
+
+Cells can get a colour from what is in them: red for all that is below zero, or green for the ten
+largest. Select the cells and choose "New..." under "Looks that depend on values" in the menu
+"Format". There you say when it holds and what the cells look like then. When a value changes, its
+colour does too. The same menu also has these:
+
+- "Colours from the smallest to the largest": small values get one colour, large ones another, and
+  the rest what lies between
+- "Bars as long as the value": a bar in each cell
+- "Small pictures": an arrow, a light or a flag that says how large the value is
+
+With a formula it can depend on another cell. For the cells `A2` to `D9`, `=$C2>100` colours a
+whole row when its cell in the column `C` is more than 100. The formula is the one for the first
+cell, and the others use the cells beside them, as when it is copied.
+
+"All on this sheet..." lists them, to change or remove them. When two of them hold for a cell, the
+upper one counts first; "Move up" and "Move down" change their order.
+
 ## Printing
 
 "Page..." in the menu "File" has the paper, what stands above and below each page, and rows that come
@@ -106,6 +125,5 @@ there again the next time you open the spreadsheet. Save it then if you want to 
 
 ## What it cannot do yet
 
-It draws no charts, shows no pictures, and has no pivot tables. Colours that depend on the value of a
-cell and rules for what may be typed are not shown. Tables from before 2007 (`.xls`) and those with a
-password cannot be opened.
+It draws no charts, shows no pictures, and has no pivot tables. Rules for what may be typed are not
+known. Tables from before 2007 (`.xls`) and those with a password cannot be opened.
