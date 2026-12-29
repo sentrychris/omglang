@@ -41,6 +41,9 @@ larger changes are listed; the pull requests have the rest.
 - D2. Two fingers on a touchpad also scroll to the sides, and so does a wheel
   with Shift. The settings have a page for the touchpad: tapping, direction,
   speed, and whether it is ignored while somebody types, for each user.
+- D3. Disks behind Intel's VMD are found; RAID volumes are left alone. Devices
+  behind hubs of USB 3 work at USB 3's speed. Both were tried with imitated ones
+  only.
 - G54. OMG Films plays AV1 on several processors, two and a half to three times
   as fast on four, and leaves out pictures that no other one needs when it falls
   behind.
