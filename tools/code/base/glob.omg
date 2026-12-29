@@ -1,0 +1,219 @@
+;;;omg
+
+# tools/code/base/glob.omg
+#
+# The patterns for paths of `files.exclude`, `search.exclude`, `files.associations` and the like, as VS Code reads them:
+#
+#     alloc is_source := glob.matcher("**/*.{ts,js}", {})
+#     is_source("lib/a.ts")                                    # true
+#     alloc hidden := glob.among(wb.settings.get("files.exclude"), {})
+#     hidden("lib/.git", none)                                 # a dict of patterns: is one of them true for it?
+#
+# `*` is anything without a "/", `?` one character that is none, `**` any number of folders, `{a,b}` one or the other, `[a-z]` one of
+# these and `[!a]` none of these. A pattern stands for the whole path, so "*.ts" is not for "lib/a.ts", and there is no way to take the
+# meaning of a sign away. In paths `\` counts as `/`.
+#
+# options: ignore_case
+
+import "std/regex" as regex
+import "std/str" as str
+
+alloc NEVER := "[^\\u{0}-\\u{10FFFF}]"
+alloc ANY := "[\\u{0}-\\u{10FFFF}]"
+alloc SLASH := "[/\\\\]"
+alloc OTHER := "[^/\\\\]"
+
+# Cut a pattern at each `sign` that is not in brackets. Those do not count how deep they are.
+proc cut(pattern: String, sign: String): [String] {
+    alloc out := []
+    alloc in_braces := false
+    alloc in_brackets := false
+    alloc part := []
+    for c in pattern {
+        if c == sign and not in_braces and not in_brackets {
+            append(out, list_join(part, ""))
+            part := []
+            continue
+        }
+        if c == "{" { in_braces := true } elif c == "}" { in_braces := false } elif c == "[" { in_brackets := true } elif c == "]" { in_brackets := false }
+        append(part, c)
+    }
+    if length(part) > 0 { append(out, list_join(part, "")) }
+    return out
+}
+
+proc quoted(c: String): String { return str.is_alnum(c) ? c : "\\u{" + hex(ascii(c)) + "}" }
+
+# What is between [ and ], as a list of characters. "!" and "^" at the beginning mean all others.
+proc set_of(chars: [String]): String {
+    alloc others := length(chars) > 0 and (chars[0] == "!" or chars[0] == "^")
+    if others { chars := chars[1:] }
+    alloc out := []
+    alloc i := 0
+    loop i < length(chars) {
+        alloc last := chars[i]
+        if i + 2 < length(chars) and chars[i + 1] == "-" {
+            last := chars[i + 2]
+            if ascii(last) < ascii(chars[i]) { raise("ValueError", "a range that ends before it begins") }
+            append(out, quoted(chars[i]) + "-" + quoted(last))
+            i += 3
+        } else {
+            append(out, quoted(chars[i]))
+            i += 1
+        }
+    }
+    if length(out) == 0 { return others ? ANY : NEVER }
+    return (others ? "[^" : "[") + list_join(out, "") + "]"
+}
+
+# A pattern as a regular expression.
+proc written(pattern: String): String {
+    if pattern == "" { return "" }
+    alloc parts := cut(pattern, "/")
+    alloc all := true
+    for p in parts { if p != "**" { all := false } }
+    if all { return ANY + "*" }
+    alloc out := []
+    alloc n := length(parts)
+    for i, p in parts {
+        if p == "**" {
+            if i > 0 and parts[i - 1] == "**" { continue }
+            append(out, f"(?:{SLASH}|{OTHER}+{SLASH}" + (i == n - 1 ? f"|{SLASH}{OTHER}+" : "") + ")*")
+            continue
+        }
+        alloc in_braces := false
+        alloc in_brackets := false
+        alloc inner := []
+        for c in p {
+            if in_braces and c != "}" {
+                append(inner, c)
+                continue
+            }
+            if in_brackets and (c != "]" or length(inner) == 0) {
+                if c != "/" { append(inner, c) }
+                continue
+            }
+            if c == "{" { in_braces := true } elif c == "[" { in_brackets := true } elif c == "}" {
+                append(out, "(?:" + list_join([written(way) for way in cut(list_join(inner, ""), ",")], "|") + ")")
+                in_braces := false
+                inner := []
+            } elif c == "]" {
+                append(out, set_of(inner))
+                in_brackets := false
+                inner := []
+            } elif c == "?" { append(out, OTHER) } elif c == "*" { append(out, OTHER + "*") } else { append(out, quoted(c)) }
+        }
+        if i < n - 1 and (parts[i + 1] != "**" or i + 2 < n) { append(out, SLASH) }
+    }
+    return list_join(out, "")
+}
+
+# Letters, digits, "_", "." and "-" only: a name that stands for itself.
+proc is_name(s: String): Bool {
+    if s == "" { return false }
+    for b in string_bytes(s) {
+        if not (b >= 97 and b <= 122 or b >= 65 and b <= 90 or b >= 45 and b <= 57 and b != 47 or b == 95) { return false }
+    }
+    return true
+}
+proc ends(s: String, end: String): Bool { return length(s) >= length(end) and s[length(s) - length(end):] == end }
+proc trimmed(s: String): String { return ends(s, "/") ? s[:length(s) - 1] : s }
+
+# {kind: "end" | "name" | "tail" | "whole" | "any" | "never", text} where no regular expression is needed, or {kind: "regex", regex}.
+# Most patterns are of the first two kinds.
+proc read(pattern: String, ignore_case: Bool): Dict {
+    pattern := str.trim(pattern)
+    if pattern == "" { return {kind: "never"} }
+    if pattern[:4] == "**/*" and pattern[4:5] == "." and is_name(pattern[5:]) { return {kind: "end", text: pattern[4:]} }
+    if pattern[:3] == "**/" and is_name(trimmed(pattern[3:])) { return {kind: "name", text: trimmed(pattern[3:])} }
+    alloc rest := trimmed(pattern[:3] == "**/" ? pattern[3:] : pattern)
+    alloc plain := true
+    for p in str.split(rest, "/") { if not is_name(p) { plain := false } }
+    if plain { return {kind: pattern[:3] == "**/" ? "tail" : "whole", text: rest} }
+    try { return {kind: "regex", regex: regex.compile("^" + written(pattern) + "$", {ignore_case: ignore_case})} } except { }
+    return {kind: "never"}
+}
+
+proc name_of(p: String): String {
+    alloc b := string_bytes(p)
+    alloc i := length(b)
+    loop i > 0 and b[i - 1] != 47 and b[i - 1] != 92 { i -= 1 }
+    return i == 0 ? p : bytes_to_string(b[i:])
+}
+proc holds(m: Dict, p: String, name: String): Bool {
+    match m.kind {
+        case "name" { return name == m.text }
+        case "end" { return ends(p, m.text) }
+        case "tail" { return p == m.text or ends(p, "/" + m.text) }
+        case "whole" { return p == m.text }
+        case "regex" { return regex.is_match(m.regex, p) }
+    }
+    return false
+}
+
+alloc known := {}
+# What tells whether a path fits: a proc that takes one. pattern: a String, or {base, pattern} for paths below a folder.
+proc matcher(pattern: String | Dict, options: Dict): Proc {
+    alloc small := options.ignore_case ?? false
+    if type_of(pattern) == 6 {
+        alloc base := pattern.base
+        if small { base := str.lower(base) }
+        loop length(base) > 1 and ends(base, "/") { base := base[:length(base) - 1] }
+        alloc inner := matcher(pattern.pattern, options)
+        return proc(p) {
+            alloc q := small ? str.lower(p) : p
+            if base != "/" and q[:length(base)] != base { return false }
+            alloc rest := p[length(base):]
+            if base != "/" and rest != "" and rest[0] != "/" and rest[0] != "\\" { return false }
+            return inner(str.trim_prefix(rest, "/"))
+        }
+    }
+    alloc key := (small ? "i" : "c") + pattern
+    if has_key(known, key) { return known[key] }
+    alloc m := read(small ? str.lower(pattern) : pattern, small)
+    alloc fn := proc(p) {
+        if small { p := str.lower(p) }
+        return holds(m, p, m.kind == "name" ? name_of(p) : "")
+    }
+    known[key] := fn
+    return fn
+}
+proc match_one(pattern: String | Dict, p: String): Bool {
+    alloc fn := matcher(pattern, {})
+    return fn(p)
+}
+
+# What tells whether one of many patterns fits: fn(path, beside). what: a list of patterns, or a dict as in the settings, {pattern: true}, where false switches one off
+# and {when: "$(basename).ts"} asks for a file of that name in the same folder. beside: a proc that says whether there is one, or none.
+proc among(what: List | Dict, options: Dict): Proc {
+    alloc small := options.ignore_case ?? false
+    alloc names := {}
+    alloc others := []
+    alloc asking := []
+    for pattern in what {
+        alloc value := type_of(what) == 6 ? what[pattern] : true
+        if value == false or value == none { continue }
+        alloc m := type_of(pattern) == 6 ? {kind: "fn", fn: matcher(pattern, options)} : read(small ? str.lower(pattern) : pattern, small)
+        if type_of(value) == 6 and type_of(value.when ?? none) == 4 { append(asking, [m, value.when]) } elif m.kind == "name" { names[m.text] := true } elif m.kind != "never" { append(others, m) }
+    }
+    return proc(p, beside) {
+        alloc q := small ? str.lower(p) : p
+        alloc name := name_of(q)
+        if has_key(names, name) { return true }
+        for m2 in others {
+            if m2.kind == "fn" {
+                alloc fn := m2.fn
+                if fn(p) { return true }
+            } elif holds(m2, q, name) { return true }
+        }
+        if beside == none { return false }
+        for [m3, when] in asking {
+            if holds(m3, q, name) {
+                alloc own := p[str.last_index_of(p, "/") + 1:]
+                alloc at := str.last_index_of(own, ".")
+                if beside(str.replace(when, "$(basename)", at > 0 ? own[:at] : own, 1)) { return true }
+            }
+        }
+        return false
+    }
+}
