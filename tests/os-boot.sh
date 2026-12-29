@@ -4192,7 +4192,9 @@ osb_part_cryptupdate() {
     osb_build=$({
         osb_system one 1800000000 ticks --add "$OSB_U/disk=bin/omg-disk" "${osb_asks[@]}"
         osb_system bare 1800000050 ticks
-        osb_system new 1800000100 ticks --add "$OSB_U/install=bin/omg-install" "${osb_asks[@]}"
+        "$OMG_NATIVE" --build tools/os/check/fsck.omg "$OSB_U/fsck"
+        "$OMG_NATIVE" --build --raw tools/unix/raw/mount.omg "$OSB_U/mount"
+        osb_system new 1800000100 ticks --add "$OSB_U/install=bin/omg-install" --add "$OSB_U/fsck=bin/fsck" --add "$OSB_U/mount=bin/mount" "${osb_asks[@]}"
         "$osb_d/locked" install "$OSB_U/one.img" "$d" "first word"
         "$osb_d/locked" put "$d" "first word" "$OSB_U/bare.update" bare.update
         "$osb_d/locked" put "$d" "first word" "$OSB_U/new.update" new.update
@@ -4223,6 +4225,8 @@ osb_part_cryptupdate() {
         osb_type "second words"
         osb_comes "the new one does, and the new system stays" '^\[OMG-OS\] The new system works'
         osb_wait 'init: update: done$' 2
+        osb_type "fsck"
+        osb_seen "its files are checked while it runs" '^\[TERM\] Everything is whole: '
         osb_stop
 
         # Whatever it starts from is gone.
@@ -4248,8 +4252,27 @@ osb_part_cryptupdate() {
         if grep -q 'typed.txt\|Saved' "$OSB_LOG"; then printf 'no\t'; else printf 'ok\t'; fi
         echo "while init runs, the kernel's terminal takes no commands"
         osb_stop
+
+        # Its files are damaged. They are looked at from outside, and repaired from inside.
+        "$osb_d/locked" hurt "$d" "second words"
+        osb_build=$(printf 'second words\n' | "$OSB_U/fsck" "$d" 2>&1)
+        case $osb_build in
+            *"is encrypted."*"This is wrong as well:"*"To repair it: "*) printf 'ok\t' ;;
+            *) printf 'no\t' ;;
+        esac
+        echo "damage is found from outside too, with the password: ${osb_build##*$'\n'}"
+        osb_start crypt-hurt - -m 256M -M q35 -cpu max -fw_cfg "name=opt/omgos/cmdline,string=console=serial terminal=root" $(osb_sata "$d")
+        osb_password 1 "second words"
+        osb_wait 'init: work: started'
+        osb_type "fsck -y"
+        osb_seen "the files of the running system are repaired" '^\[TERM\] The disk is repaired: '
+        osb_password 2 "second words"
+        osb_comes "and it starts again" 'init: update: done$'
+        osb_type "fsck"
+        osb_seen "with files that are whole" '^\[TERM\] Everything is whole: '
+        osb_stop
     } > "$res"
-    osb_report crypt-update 14
+    osb_report crypt-update 19
     assert_contains "nothing is wrong with its files" "0 problems" "$("$osb_d/locked" check "$d" "second words" 2>&1)"
     assert_eq "and what is in front of them is there twice again" "LUKS SKUL" \
         "$(dd if="$d" bs=512 skip=198656 count=1 status=none | head -c 4) $(dd if="$d" bs=512 skip=198688 count=1 status=none | head -c 4)"
