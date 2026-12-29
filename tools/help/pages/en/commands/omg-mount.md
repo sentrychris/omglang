@@ -16,7 +16,7 @@ It reads NTFS, ext4, ext3, ext2, btrfs, XFS, FAT and exFAT, also on LVM and on d
 or LUKS have encrypted. For those it asks for the password or the recovery key, each time.
 In the desktop, [Files](../programs/files.md) does all this with sticks and disks by itself.
 
-- `--write`: files can be changed, on a disk with NTFS that is not encrypted. If its files are there
+- `--write`: files can be changed, on a disk with NTFS, also inside of BitLocker. If its files are there
   already, to be read, they change over, as soon as no program uses them
 - `--look`: only say what is on it, as JSON
 - `--list`: only show what is in a directory there
