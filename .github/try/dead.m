@@ -47,6 +47,7 @@ int main(void) { @autoreleasepool {
         printf(" ´ and Enter\n"); press(14, 0x80000); press(36, 0); look(300);
         printf(" ´ and an arrow, a\n"); press(14, 0x80000); press(123, 0); press(0, 0); look(300);
         printf(" - - ' \"\n"); press(27, 0); press(27, 0); press(39, 0); press(39, 0x20000); look(300);
+        printf(" forgotten, then a\n"); press(14, 0x80000); look(200); [[view inputContext] discardMarkedText]; [view setString:@""]; press(0, 0); look(200);
         [view setString:@""]; [view unmarkText];
     }
     return 0;
