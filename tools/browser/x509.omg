@@ -2,24 +2,72 @@
 
 # tools/browser/x509.omg
 #
-# Certificates (RFC 5280): reading them, checking one certificate's
-# signature with another's key, and deciding whether a server's chain
-# of certificates leads to an authority this browser trusts and is
-# good for the name that was asked for.
+# Certificates, for the browser and its relatives: the work is done in the
+# library (std/tls/x509.omg reads them, std/tls/chains.omg decides
+# whether a server's chain of certificates leads to an authority that is
+# trusted). Here are the one list of authorities that the whole program
+# has, the reasons in the language of the person, and the names that
+# other programs in tools/ know. Where the library says none, these say
+# false.
 #
-# The trusted authorities are Mozilla's list, in roots.omg; more can
-# be added from a PEM file.
+# The trusted authorities are Mozilla's list, in std/tls/roots.omg; more
+# can be added from a PEM file.
 #
 # Whether an authority has taken a certificate back since is the work of
 # revoked.omg. Certificate policies are not checked.
 
-import "util.omg" as u
-import "../lib/utf8.omg" as utf8
 import "../lang/say.omg" as say
-import "sha.omg" as sha
-import "pk.omg" as pk
+import "../../std/tls/der.omg" as der
+import "../../std/tls/pem.omg" as pem
+import "../../std/tls/x509.omg" as library
+import "../../std/tls/chains.omg" as chains
 import "roots.omg" as roots
-import "names.omg" as names
+
+# --- reasons ----------------------------------------------------------------------------
+
+# What the library says when something is wrong. Here they are for
+# tools/lang, which collects what there is to translate.
+# say these
+alloc SENTENCES := [
+    "its certificate is for {1}, not for {2}",
+    "its certificate ({1}) is not valid before {2}",
+    "its certificate ({1}) ran out on {2}",
+    "its certificate is not one for web servers",
+    "its certificate does not let its key sign, which TLS needs",
+    "its certificate has a kind of key this computer does not know",
+    "its certificate sets a condition this computer does not know",
+    "its certificate is signed in a way this computer does not accept",
+    "its certificate was issued by {1}, which this computer does not know",
+    "its certificate ({1}) was revoked by {2}",
+    "its certificate ({1}) was revoked by {2} on {3}",
+    "its certificate promises proof that it was not revoked, and the server sent none",
+    "a certificate in its chain ({1}) is not allowed to sign others",
+    "a certificate in its chain ({1}) sets a condition this computer does not know",
+    "its issuer ({1}) may not vouch for a server of that name",
+    "its chain of certificates is longer than its issuer allows",
+    "there are too many names in its chain of certificates",
+    "there are too many ways through its chain of certificates",
+    "the server sent no certificate",
+    "the server's certificate cannot be read"
+]
+
+# A reason of the library ([sentence, part, ...]) in the language of the
+# person: "" for none. Of many names the first is shown.
+proc reason(why) {
+    if why == none { return "" }
+    alloc parts := []
+    for part in why[1:] {
+        alloc kind := type_of(part)
+        append(parts, kind == 2 ? day_text(part) : (kind == 5 ? part[0] : part))
+    }
+    return length(parts) == 0 ? say.of(why[0]) : say.fill(why[0], parts)
+}
+
+# A day in words, for messages: "5 November 2026".
+proc day_text(secs) {
+    alloc [year, month, day] := der.day_of(secs)
+    return say.date({day: day, month: month, year: year}, "long")
+}
 
 # --- DER, the way certificates are written --------------------------------------------
 
@@ -27,1099 +75,93 @@ import "names.omg" as names
 # where it starts], or false when it runs past `limit` or its length
 # is not written the one way DER allows, the shortest.
 proc tlv(b, pos, limit) {
-    if pos + 2 > limit {
-        return false
-    }
-    alloc tag := b[pos]
-    alloc len := b[pos + 1]
-    alloc p := pos + 2
-    if len >= 0x80 {
-        alloc nb := len & 0x7F
-        if nb == 0 or nb > 4 or p + nb > limit {
-            return false
-        }
-        len := 0
-        alloc shortest := 0x80
-        if nb > 1 {
-            shortest := 1 << (8 * (nb - 1))
-        }
-        loop nb > 0 {
-            len := (len << 8) | b[p]
-            p += 1
-            nb -= 1
-        }
-        if len < shortest {
-            return false
-        }
-    }
-    if p + len > limit {
-        return false
-    }
-    return [tag, p, p + len, pos]
+    alloc t := der.tlv(b, pos, limit)
+    return t == none ? false : t
 }
 
 # The elements between `from` and `to`, one after another.
-proc elements(b, from, to) {
-    alloc out := []
-    alloc p := from
-    loop p < to {
-        alloc t := tlv(b, p, to)
-        if t == false {
-            raise("broken DER")
-        }
-        append(out, t)
-        p := t[2]
-    }
-    return out
-}
+proc elements(b, from, to) { return der.elements(b, from, to) }
 
 # The bytes of a whole number above or equal to zero, highest first.
-# DER writes it in as few bytes as will do, with a zero in front when
-# the number would look negative without.
-proc whole(b, t) {
-    alloc from := t[1]
-    alloc n := t[2] - from
-    if t[0] != 0x02 or n < 1 or b[from] >= 0x80 or (n > 1 and b[from] == 0 and b[from + 1] < 0x80) {
-        raise("broken DER")
-    }
-    return b[from:t[2]]
-}
+proc whole(b, t) { return der.whole(b, t) }
 
 # An object identifier in the usual dotted form.
-proc oid(b, from, to) {
-    if to <= from {
-        return ""
-    }
-    alloc parts := [f"{b[from] // 40}.{b[from] % 40}"]
-    alloc v := 0
-    alloc p := from + 1
-    loop p < to {
-        v := (v << 7) | (b[p] & 0x7F)
-        if b[p] < 0x80 {
-            append(parts, f"{v}")
-            v := 0
-        }
-        p += 1
-    }
-    return list_join(parts, ".")
-}
-
-proc digits(b, at, count) {
-    alloc v := 0
-    alloc i := 0
-    loop i < count {
-        v := v * 10 + (b[at + i] - 48)
-        i += 1
-    }
-    return v
-}
+proc oid(b, from, to) { return der.oid(b, from, to) }
 
 # Seconds since 1970 of a date in a certificate.
-proc time_of(b, t) {
-    alloc p := t[1]
-    alloc year := 0
-    if t[0] == 0x17 {
-        year := digits(b, p, 2)
-        if year >= 50 {
-            year += 1900
-        } else {
-            year += 2000
-        }
-        p += 2
-    } else {
-        year := digits(b, p, 4)
-        p += 4
-    }
-    alloc month := digits(b, p, 2)
-    alloc day := digits(b, p + 2, 2)
-    alloc secs := digits(b, p + 4, 2) * 3600 + digits(b, p + 6, 2) * 60 + digits(b, p + 8, 2)
-    if month <= 2 {
-        year -= 1
-        month += 9
-    } else {
-        month -= 3
-    }
-    alloc era := year // 400
-    alloc yoe := year - era * 400
-    alloc doy := (153 * month + 2) // 5 + day - 1
-    alloc doe := yoe * 365 + yoe // 4 - yoe // 100 + doy
-    return (era * 146097 + doe - 719468) * 86400 + secs
-}
-
-# A day in words, for messages: "5 November 2026".
-proc day_text(secs) {
-    alloc z := secs // 86400 + 719468
-    alloc era := z // 146097
-    alloc doe := z - era * 146097
-    alloc yoe := (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
-    alloc doy := doe - (365 * yoe + yoe // 4 - yoe // 100)
-    alloc mp := (5 * doy + 2) // 153
-    alloc day := doy - (153 * mp + 2) // 5 + 1
-    alloc month := mp + 3
-    alloc year := yoe + era * 400
-    if month > 12 {
-        month -= 12
-        year += 1
-    }
-    return say.date({day: day, month: month, year: year}, "long")
-}
+proc time_of(b, t) { return der.time_of(b, t) }
 
 # --- one certificate ------------------------------------------------------------------
 
-# The name a signature method's identifier stands for: [kind, hash],
-# kind "rsa", "pss" or "ecdsa"; false for the ones not accepted
-# (among them everything on MD5 and SHA-1).
-proc sig_method(id) {
-    if id == "1.2.840.113549.1.1.11" {
-        return ["rsa", "sha256"]
-    }
-    if id == "1.2.840.113549.1.1.12" {
-        return ["rsa", "sha384"]
-    }
-    if id == "1.2.840.113549.1.1.13" {
-        return ["rsa", "sha512"]
-    }
-    if id == "1.2.840.10045.4.3.2" {
-        return ["ecdsa", "sha256"]
-    }
-    if id == "1.2.840.10045.4.3.3" {
-        return ["ecdsa", "sha384"]
-    }
-    if id == "1.2.840.10045.4.3.4" {
-        return ["ecdsa", "sha512"]
-    }
-    if id == "1.2.840.113549.1.1.10" {
-        return ["pss", ""]
-    }
-    return false
+proc hash_name(id) { return library.hash_name(id) }
+proc method_at(b, t) { return library.method_at(b, t) }
+proc web_names(b, from, to) { return library.web_names(b, from, to) }
+
+# A certificate from its DER bytes, as a dict (std/tls/x509.omg says what
+# is in it), or false when the bytes are not one.
+proc parse(b) {
+    alloc c := library.parse(b)
+    return c == none ? false : c
 }
 
-proc hash_name(id) {
-    if id == "2.16.840.1.101.3.4.2.1" {
-        return "sha256"
-    }
-    if id == "2.16.840.1.101.3.4.2.2" {
-        return "sha384"
-    }
-    if id == "2.16.840.1.101.3.4.2.3" {
-        return "sha512"
-    }
-    return ""
-}
+proc ecdsa_numbers(sig) { return library.ecdsa_numbers(sig) }
+proc verify(c, kind, alg, msg, sig) { return library.verify(c, kind, alg, msg, sig) }
+proc signed_by(c, by) { return library.signed_by(c, by) }
+proc short_key(c) { return library.short_key(c) }
+proc name_matches(pattern, host) { return library.name_matches(pattern, host) }
+proc directory_within(name, top) { return library.directory_within(name, top) }
 
-# [kind, hash] of the signature method (an "algorithm identifier") in
-# element t, both "" for one that is not accepted.
-proc method_at(b, t) {
-    alloc parts := elements(b, t[1], t[2])
-    alloc method := sig_method(oid(b, parts[0][1], parts[0][2]))
-    if method == false {
-        return ["", ""]
-    }
-    if method[0] == "pss" and length(parts) > 1 {
-        # the hash is the first of the parameters: [0] { algorithm }
-        alloc ps := elements(b, parts[1][1], parts[1][2])
-        if length(ps) > 0 and ps[0][0] == 0xA0 {
-            alloc ha := elements(b, ps[0][1], ps[0][2])
-            alloc hid := elements(b, ha[0][1], ha[0][2])
-            method[1] := hash_name(oid(b, hid[0][1], hid[0][2]))
-        }
-    }
-    return method
-}
-
-# The most readable part of a name: its common name, or failing that
-# its organisation.
-proc name_text(b, from, to) {
-    alloc best := ""
-    for set in elements(b, from, to) {
-        for pair in elements(b, set[1], set[2]) {
-            alloc kv := elements(b, pair[1], pair[2])
-            if length(kv) >= 2 {
-                alloc id := oid(b, kv[0][1], kv[0][2])
-                if id == "2.5.4.3" or (id == "2.5.4.10" and best == "") {
-                    try {
-                        best := bytes_to_string(b[kv[1][1]:kv[1][2]])
-                    } except e {
-                        best := ""
-                    }
-                }
-            }
-        }
-    }
-    return best
-}
-
-# The names an authority may vouch for: {allowed, forbidden}, each a
-# list of [the kind of name, the top of the tree of names it stands for],
-# and how many bytes it took to say so.
-proc name_limits(der, from, to) {
-    alloc out := {allowed: [], forbidden: [], size: to - from}
-    alloc nc := tlv(der, from, to)
-    for part in elements(der, nc[1], nc[2]) {
-        if part[0] != 0xA0 and part[0] != 0xA1 {
-            raise("broken DER")
-        }
-        alloc trees := elements(der, part[1], part[2])
-        if length(trees) == 0 {
-            # must not pass for no limit
-            raise("a limit that says nothing")
-        }
-        for tree in trees {
-            alloc t := elements(der, tree[1], tree[2])
-            # there may be a smallest depth, which has to be 0, and no
-            # largest one
-            if length(t) > 2 or (length(t) == 2 and der[t[1][3]:t[1][2]] != to_bytes([0x80, 1, 0])) {
-                raise("broken DER")
-            }
-            alloc top := [t[0][0], der[t[0][1]:t[0][2]]]
-            if top[0] == 0x82 {
-                top[1] := u.lower(bytes_to_string(top[1]))
-            } elif top[0] == 0x87 and length(top[1]) != 8 and length(top[1]) != 32 {
-                raise("broken DER")
-            }
-            append(part[0] == 0xA0 ? out.allowed : out.forbidden, top)
-        }
-    }
-    if out.allowed == [] and out.forbidden == [] {
-        raise("a limit that says nothing")
-    }
-    return out
-}
-
-# The http: addresses in the names (of a list of revoked certificates)
-# between `from` and `to`.
-proc web_names(der, from, to) {
-    alloc out := []
-    for nm in elements(der, from, to) {
-        if nm[0] == 0x86 {
-            alloc text := bytes_to_string(der[nm[1]:nm[2]])
-            if u.starts_with(u.lower(text), "http://") {
-                append(out, text)
-            }
-        }
-    }
-    return out
-}
-
-# Where the lists are that a certificate would stand on once it was
-# revoked: [addresses, whether that is all it says]. Left out are lists
-# kept by somebody else than its issuer, and lists for only some of the
-# reasons there may be; no public authority has such.
-proc list_addresses(der, from, to) {
-    alloc out := []
-    alloc all := true
-    alloc points := tlv(der, from, to)
-    for point in elements(der, points[1], points[2]) {
-        alloc parts := elements(der, point[1], point[2])
-        alloc names := []
-        if length(parts) == 1 and parts[0][0] == 0xA0 {
-            alloc name := tlv(der, parts[0][1], parts[0][2])
-            if name[0] == 0xA0 {
-                names := web_names(der, name[1], name[2])
-            }
-        }
-        for name in names {
-            append(out, name)
-        }
-        all := all and length(names) > 0
-    }
-    return [out, all]
-}
-
-# Extensions about the policies a certificate was issued under. This
-# browser asks for none, so there is nothing in them to check.
-alloc POLICIES := ["2.5.29.32", "2.5.29.33", "2.5.29.36", "2.5.29.54"]
-
-proc parse_inner(der) {
-    alloc n := length(der)
-    alloc top := tlv(der, 0, n)
-    if top == false or top[0] != 0x30 {
-        return false
-    }
-    alloc parts := elements(der, top[1], top[2])
-    if length(parts) != 3 or parts[0][0] != 0x30 or parts[2][0] != 0x03 {
-        return false
-    }
-    alloc tbs := parts[0]
-    alloc c := {
-        der: der, tbs: der[tbs[3]:tbs[2]], sig: der[parts[2][1] + 1:parts[2][2]],
-        sig_kind: "", sig_hash: "", issuer: false, subject: false, issuer_text: "", subject_text: "",
-        not_before: 0, not_after: 0, key_alg: "", curve: "", key: false, rsa_n: false, rsa_e: false,
-        old: false, basic: false, ca: false, path_len: -1, names: [], ips: [], dirs: [], others: [], usage: -1, eku: false,
-        limits: false, unknown: false, serial: false, lists: [], must_staple: false
-    }
-    alloc method := method_at(der, parts[1])
-    c.sig_kind := method[0]
-    c.sig_hash := method[1]
-    alloc f := elements(der, tbs[1], tbs[2])
-    alloc i := 0
-    # versions 1 and 2 are from before there were extensions
-    c.old := true
-    if f[0][0] == 0xA0 {
-        i := 1
-        alloc version := tlv(der, f[0][1], f[0][2])
-        c.old := digits_be(der, version[1], version[2]) != 2
-    }
-    # serial, signature method, issuer, validity, subject, key
-    if der[f[i + 1][3]:f[i + 1][2]] != der[parts[1][3]:parts[1][2]] {
-        raise("the part that is signed names another method")
-    }
-    c.serial := der[f[i][1]:f[i][2]]
-    alloc issuer := f[i + 2]
-    alloc dates := elements(der, f[i + 3][1], f[i + 3][2])
-    alloc subject := f[i + 4]
-    alloc spki := elements(der, f[i + 5][1], f[i + 5][2])
-    c.issuer := der[issuer[3]:issuer[2]]
-    c.subject := der[subject[3]:subject[2]]
-    c.issuer_text := name_text(der, issuer[1], issuer[2])
-    c.subject_text := name_text(der, subject[1], subject[2])
-    c.not_before := time_of(der, dates[0])
-    c.not_after := time_of(der, dates[1])
-    alloc kalg := elements(der, spki[0][1], spki[0][2])
-    c.key_alg := oid(der, kalg[0][1], kalg[0][2])
-    c.key := der[spki[1][1] + 1:spki[1][2]]
-    if c.key_alg == "1.2.840.113549.1.1.1" or c.key_alg == "1.2.840.113549.1.1.10" {
-        alloc kt := tlv(c.key, 0, length(c.key))
-        alloc ne := elements(c.key, kt[1], kt[2])
-        c.rsa_n := whole(c.key, ne[0])
-        c.rsa_e := whole(c.key, ne[1])
-        c.key_alg := "rsa"
-    } elif c.key_alg == "1.2.840.10045.2.1" {
-        c.key_alg := "ec"
-        if length(kalg) > 1 {
-            alloc cid := oid(der, kalg[1][1], kalg[1][2])
-            if cid == "1.2.840.10045.3.1.7" {
-                c.curve := "p256"
-            } elif cid == "1.3.132.0.34" {
-                c.curve := "p384"
-            } elif cid == "1.3.132.0.35" {
-                c.curve := "p521"
-            }
-        }
-    }
-    i += 6
-    loop i < length(f) {
-        if f[i][0] == 0xA3 {
-            if c.old {
-                raise("extensions, and a version without them")
-            }
-            alloc seq := tlv(der, f[i][1], f[i][2])
-            alloc seen := {}
-            for ext in elements(der, seq[1], seq[2]) {
-                alloc e := elements(der, ext[1], ext[2])
-                alloc id := oid(der, e[0][1], e[0][2])
-                if has_key(seen, id) {
-                    raise("the same extension twice")
-                }
-                seen[id] := true
-                alloc v := e[length(e) - 1]
-                alloc critical := length(e) > 2 and der[e[1][1]] != 0
-                if id == "2.5.29.19" {
-                    c.basic := true
-                    alloc bc := tlv(der, v[1], v[2])
-                    for item in elements(der, bc[1], bc[2]) {
-                        if item[0] == 1 {
-                            c.ca := der[item[1]] != 0
-                        } elif item[0] == 2 {
-                            c.path_len := digits_be(der, item[1], item[2])
-                        }
-                    }
-                } elif id == "2.5.29.15" {
-                    c.usage := 0
-                    alloc ku := tlv(der, v[1], v[2])
-                    if ku[2] - ku[1] >= 2 {
-                        c.usage := der[ku[1] + 1]
-                    }
-                } elif id == "2.5.29.17" {
-                    alloc san := tlv(der, v[1], v[2])
-                    for nm in elements(der, san[1], san[2]) {
-                        if nm[0] == 0x82 {
-                            append(c.names, u.lower(bytes_to_string(der[nm[1]:nm[2]])))
-                        } elif nm[0] == 0x87 {
-                            append(c.ips, der[nm[1]:nm[2]])
-                        } elif nm[0] == 0xA4 {
-                            append(c.dirs, der[nm[1]:nm[2]])
-                        } elif not (nm[0] in c.others) {
-                            append(c.others, nm[0])
-                        }
-                    }
-                } elif id == "2.5.29.37" {
-                    alloc eku := tlv(der, v[1], v[2])
-                    alloc ids := []
-                    for item2 in elements(der, eku[1], eku[2]) {
-                        append(ids, oid(der, item2[1], item2[2]))
-                    }
-                    c.eku := ids
-                } elif id == "2.5.29.30" {
-                    c.limits := name_limits(der, v[1], v[2])
-                } elif id == "2.5.29.31" {
-                    alloc lists := list_addresses(der, v[1], v[2])
-                    c.lists := lists[0]
-                    if critical and not lists[1] {
-                        c.unknown := true
-                    }
-                } elif id == "1.3.6.1.5.5.7.1.24" {
-                    # what a server with this certificate has to do in TLS:
-                    # 5 is to send along proof that it was not revoked
-                    alloc features := tlv(der, v[1], v[2])
-                    for feature in elements(der, features[1], features[2]) {
-                        if digits_be(der, feature[1], feature[2]) == 5 {
-                            c.must_staple := true
-                        } elif critical {
-                            c.unknown := true
-                        }
-                    }
-                } elif critical and not (id in POLICIES) {
-                    # marked critical: who does not know it must refuse the
-                    # certificate
-                    c.unknown := true
-                }
-            }
-        }
-        i += 1
-    }
-    return c
-}
-
-proc digits_be(b, from, to) {
-    alloc v := 0
-    alloc p := from
-    loop p < to and p < from + 4 {
-        v := (v << 8) | b[p]
-        p += 1
-    }
-    return v
-}
-
-# A certificate from its DER bytes, as a dict (see parse_inner), or
-# false when the bytes are not one.
-proc parse(der) {
-    alloc c := false
-    try {
-        c := parse_inner(der)
-    } except e {
-        return false
-    }
-    return c
-}
-
-# The two numbers of an ECDSA signature: a sequence of just those, and
-# nothing after it. The same numbers written in any other way than DER's
-# are not a signature.
-proc ecdsa_numbers(sig) {
-    alloc top := tlv(sig, 0, length(sig))
-    if top == false or top[0] != 0x30 or top[2] != length(sig) {
-        raise("broken DER")
-    }
-    alloc rs := elements(sig, top[1], top[2])
-    if length(rs) != 2 {
-        raise("broken DER")
-    }
-    return [whole(sig, rs[0]), whole(sig, rs[1])]
-}
-
-# Whether `sig` is the signature of `msg` by the key in certificate
-# c. kind is "rsa" (PKCS #1 v1.5), "pss" or "ecdsa"; alg the hash.
-proc verify(c, kind, alg, msg, sig) {
-    if alg != "sha256" and alg != "sha384" and alg != "sha512" {
-        return false
-    }
-    alloc ok := false
-    try {
-        if kind == "ecdsa" {
-            if c.key_alg != "ec" or c.curve == "" {
-                return false
-            }
-            alloc rs := ecdsa_numbers(sig)
-            ok := pk.ecdsa_verify(c.curve, c.key, sha.hash(alg, msg), rs[0], rs[1])
-        } elif c.key_alg != "rsa" {
-            return false
-        } elif kind == "rsa" {
-            ok := pk.rsa_verify(c.rsa_n, c.rsa_e, alg, msg, sig)
-        } elif kind == "pss" {
-            ok := pk.rsa_pss_verify(c.rsa_n, c.rsa_e, alg, msg, sig)
-        }
-    } except e {
-        return false
-    }
-    return ok
-}
-
-# Whether certificate c was signed by the key of certificate `by`.
-proc signed_by(c, by) {
-    if c.sig_kind == "" {
-        return false
-    }
-    return verify(by, c.sig_kind, c.sig_hash, c.tbs, c.sig)
+# The four bytes of "1.2.3.4", or false when host is not an address.
+proc ipv4(host) {
+    alloc ip := library.ipv4(host)
+    return ip == none ? false : ip
 }
 
 # --- base64 and PEM ---------------------------------------------------------------------
 
-alloc B64 := []
-
-# The bytes that base64 text (given as bytes) stands for; whatever
-# is not base64 is skipped.
-proc unbase64(b) {
-    if length(B64) == 0 {
-        B64 := list_repeat(-1, 256)
-        alloc abc := string_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
-        alloc k := 0
-        loop k < 64 {
-            B64[abc[k]] := k
-            k += 1
-        }
-    }
-    alloc out := bytes_repeat(0, length(b) * 3 // 4 + 3)
-    alloc n := 0
-    alloc acc := 0
-    alloc have := 0
-    for c in b {
-        alloc v := B64[c]
-        if v >= 0 {
-            acc := ((acc << 6) | v) & 0xFFFFFF
-            have += 6
-            if have >= 8 {
-                have -= 8
-                out[n] := (acc >> have) & 0xFF
-                n += 1
-            }
-        }
-    }
-    return out[:n]
-}
+proc unbase64(b) { return pem.unbase64(b) }
 
 # The certificates in a PEM file, each as DER bytes.
-proc pem_certs(bytes) {
-    alloc out := []
-    alloc begin := string_bytes("-----BEGIN CERTIFICATE-----")
-    alloc stop := string_bytes("-----END CERTIFICATE-----")
-    alloc p := 0
-    loop true {
-        alloc a := u.find_bytes(bytes, begin, p)
-        if a < 0 {
-            break
-        }
-        alloc z := u.find_bytes(bytes, stop, a)
-        if z < 0 {
-            break
-        }
-        append(out, unbase64(bytes[a + length(begin):z]))
-        p := z + length(stop)
-    }
-    return out
-}
+proc pem_certs(bytes) { return pem.all(bytes_to_string(bytes), "CERTIFICATE") }
 
 # --- the trusted authorities ------------------------------------------------------------
 
-# subject -> the authorities with that subject, each [DER, parsed or
-# false]; filled on first use
-alloc anchors := {}
-alloc anchors_ready := false
-alloc extra := []
+alloc checker := none
 
-proc subject_key(name) {
-    return "" + sha.sha256(name)[:12]
-}
-
-proc add_anchor(der) {
-    alloc c := parse(der)
-    if c == false {
-        return false
+proc authorities() {
+    if checker == none {
+        alloc book := chains.Authorities()
+        book.add_text(roots.all())
+        checker := chains.Checker(book)
     }
-    alloc key := subject_key(c.subject)
-    if not has_key(anchors, key) {
-        anchors[key] := []
-    }
-    append(anchors[key], c)
-    return true
-}
-
-proc load_anchors() {
-    if anchors_ready {
-        return true
-    }
-    anchors_ready := true
-    for text in roots.all() {
-        add_anchor(unbase64(string_bytes(text)))
-    }
-    for der in extra {
-        add_anchor(der)
-    }
-    return true
+    return checker
 }
 
 # Trust the authorities in this PEM text as well: how many it held.
 proc add_pem(bytes) {
     alloc ders := pem_certs(bytes)
-    for der in ders {
-        add_der(der)
-    }
+    for one in ders { add_der(one) }
     return length(ders)
 }
 
 # The same for one authority, in DER.
-proc add_der(der) {
-    if anchors_ready {
-        add_anchor(der)
-    } else {
-        append(extra, der)
-    }
+proc add_der(b) {
+    authorities().book.add(b)
     return true
 }
 
 # --- is this chain good? ----------------------------------------------------------------
 
-# Whether the certificate's name pattern covers the host. A "*"
-# stands for exactly one label, and only the first. "*.co.uk" stands for
-# nothing: the names below "co.uk" belong to thousands of others.
-proc name_matches(pattern, host) {
-    if pattern == host {
-        return true
-    }
-    if u.starts_with(pattern, "*.") {
-        alloc dot := u.find(host, ".")
-        if dot > 0 and host[dot:] == pattern[1:] and u.contains(pattern[2:], ".") {
-            return names.suffix(pattern[2:], false) != pattern[2:]
-        }
-    }
-    return false
-}
-
-# The four bytes of "1.2.3.4", or false when host is not an address.
-proc ipv4(host) {
-    alloc parts := u.split(host, ".")
-    if length(parts) != 4 {
-        return false
-    }
-    alloc out := bytes_repeat(0, 4)
-    alloc i := 0
-    loop i < 4 {
-        alloc v := u.to_int(parts[i], -1)
-        if v < 0 or v > 255 or parts[i] != f"{v}" {
-            return false
-        }
-        out[i] := v
-        i += 1
-    }
-    return out
-}
-
-proc covers(c, host) {
-    host := u.lower(host)
-    if u.ends_with(host, ".") {
-        host := host[:length(host) - 1]
-    }
-    alloc ip := ipv4(host)
-    if ip != false {
-        for a in c.ips {
-            if a == ip {
-                return true
-            }
-        }
-        return false
-    }
-    for nm in c.names {
-        if name_matches(nm, host) {
-            return true
-        }
-    }
-    return false
-}
-
-proc dates_problem(c, now) {
-    if now < c.not_before {
-        return say.fill("its certificate ({1}) is not valid before {2}", [c.subject_text, day_text(c.not_before)])
-    }
-    if now > c.not_after {
-        return say.fill("its certificate ({1}) ran out on {2}", [c.subject_text, day_text(c.not_after)])
-    }
-    return ""
-}
-
-# Whether the certificate may be used for web servers, or for the
-# certificates of such.
-proc for_servers(c) {
-    if c.eku == false {
-        return true
-    }
-    for id in c.eku {
-        if id == "1.3.6.1.5.5.7.3.1" or id == "2.5.29.37.0" {
-            return true
-        }
-    }
-    return false
-}
-
-# Whether the certificate has an RSA key of less than 2048 bits, which
-# no public authority has signed since 2014. 1024 bits are within reach
-# of whoever has the money.
-proc short_key(c) {
-    return c.key_alg == "rsa" and (length(c.rsa_n) < 256 or (length(c.rsa_n) == 256 and c.rsa_n[0] < 0x80))
-}
-
-# --- limits to certain names
-
-# Whether text is written the way names of servers are, perhaps with a
-# star in front. What is not could mean different things to different
-# readers.
-proc is_dns_name(text) {
-    if u.starts_with(text, "*.") {
-        text := text[2:]
-    }
-    for label in u.split(text, ".") {
-        if label == "" {
-            return false
-        }
-        for ch in label {
-            if not ((ch >= "a" and ch <= "z") or (ch >= "0" and ch <= "9") or ch == "-" or ch == "_") {
-                return false
-            }
-        }
-    }
-    return true
-}
-
-# Whether the name of a server lies in the tree of names under `top`:
-# "b.org" holds itself and "a.b.org", ".b.org" only the second.
-proc dns_within(name, top) {
-    if top == "" or name == top {
-        return true
-    }
-    if u.starts_with(top, ".") {
-        return u.ends_with(name, top)
-    }
-    return u.ends_with(name, "." + top)
-}
-
-# Whether an address lies in a network, given as address and mask.
-proc ip_within(ip, net) {
-    alloc n := length(ip)
-    if length(net) != 2 * n {
-        return false
-    }
-    alloc i := 0
-    loop i < n {
-        if (ip[i] & net[n + i]) != (net[i] & net[n + i]) {
-            return false
-        }
-        i += 1
-    }
-    return true
-}
-
-# One value in a name, so that it can be compared: how it is stored,
-# capitals and extra spaces make no difference. An error for what is not
-# text, so that nothing passes for different that is only written so.
-proc plain_value(b, t) {
-    alloc kind := t[0]
-    alloc text := ""
-    if kind == 0x0C or kind == 0x12 or kind == 0x13 or kind == 0x16 or kind == 0x1A {
-        # UTF-8, digits, and three kinds of ASCII
-        text := bytes_to_string(b[t[1]:t[2]])
-    } else {
-        # one byte for a character (T.61, read as Latin-1), two or four
-        alloc wide := 0
-        if kind == 0x14 {
-            wide := 1
-        } elif kind == 0x1E {
-            wide := 2
-        } elif kind == 0x1C {
-            wide := 4
-        } else {
-            raise("not a text")
-        }
-        alloc cps := []
-        alloc p := t[1]
-        loop p + wide <= t[2] {
-            append(cps, digits_be(b, p, p + wide))
-            p += wide
-        }
-        text := utf8.encode(cps)
-    }
-    return u.join(u.words(u.lower(text)), " ")
-}
-
-# Whether the name (of a person or an organisation, in DER) begins
-# with all the parts of `top`.
-proc directory_within(name, top) {
-    alloc nt := tlv(name, 0, length(name))
-    alloc tt := tlv(top, 0, length(top))
-    alloc ns := elements(name, nt[1], nt[2])
-    alloc ts := elements(top, tt[1], tt[2])
-    if length(ns) < length(ts) {
-        return false
-    }
-    alloc i := 0
-    loop i < length(ts) {
-        alloc a := elements(name, ns[i][1], ns[i][2])
-        alloc b := elements(top, ts[i][1], ts[i][2])
-        if length(a) != length(b) {
-            return false
-        }
-        alloc j := 0
-        loop j < length(a) {
-            alloc av := elements(name, a[j][1], a[j][2])
-            alloc bv := elements(top, b[j][1], b[j][2])
-            if name[av[0][1]:av[0][2]] != top[bv[0][1]:bv[0][2]] or plain_value(name, av[1]) != plain_value(top, bv[1]) {
-                return false
-            }
-            j += 1
-        }
-        i += 1
-    }
-    return true
-}
-
-proc within(kind, name, top) {
-    if kind == 0x82 {
-        return dns_within(name, top)
-    }
-    if kind == 0x87 {
-        return ip_within(name, top)
-    }
-    return directory_within(name, top)
-}
-
-# Whether the pattern "*.b.org" also stands for the one name `top`,
-# as it does for "a.b.org" and does not for "a.a.b.org".
-proc star_covers(pattern, top) {
-    if not u.starts_with(pattern, "*.") or not u.ends_with(top, pattern[1:]) {
-        return false
-    }
-    alloc label := top[:length(top) - length(pattern) + 1]
-    return label != "" and not u.contains(label, ".")
-}
-
-# How many more bytes may be read to compare names with limits, for one
-# chain. Both are the server's to send, 256 KB of them, before it has
-# proved anything, and every name is compared with every limit. This is
-# less than a second of work. A real server has some hundred names, and
-# few issuers have any limits.
-alloc MOST_COMPARED := 5_000_000
-alloc compare_left := 0
-
-# Whether `limits` let a certificate have this name. Kinds of names
-# that `limits` do not speak of are free.
-proc name_allowed(limits, kind, name) {
-    # each comparison costs as much as some 50 bytes even for short names
-    alloc count := length(limits.forbidden) + length(limits.allowed)
-    alloc cost := limits.size + count * (length(name) + 50)
-    if cost > compare_left {
-        compare_left := 0
-        return false
-    }
-    compare_left -= cost
-    for no in limits.forbidden {
-        if no[0] == kind and (within(kind, name, no[1]) or (kind == 0x82 and star_covers(name, no[1]))) {
-            return false
-        }
-    }
-    alloc spoken := false
-    for yes in limits.allowed {
-        if yes[0] == kind {
-            if within(kind, name, yes[1]) {
-                return true
-            }
-            spoken := true
-        }
-    }
-    return not spoken
-}
-
-# Whether an authority with these limits may vouch for certificate c.
-proc names_allowed(limits, c) {
-    for nm in c.names {
-        if not is_dns_name(nm) or not name_allowed(limits, 0x82, nm) {
-            return false
-        }
-    }
-    for ip in c.ips {
-        if not name_allowed(limits, 0x87, ip) {
-            return false
-        }
-    }
-    for d in c.dirs {
-        if not name_allowed(limits, 0xA4, d) {
-            return false
-        }
-    }
-    # an empty name is a sequence of nothing, two bytes
-    if length(c.subject) > 2 and not name_allowed(limits, 0xA4, c.subject) {
-        return false
-    }
-    # mail addresses and the like: not understood, so not believed when
-    # there is a limit and a name that it could be about
-    for l in limits.allowed + limits.forbidden {
-        if l[0] in c.others {
-            return false
-        }
-    }
-    return true
-}
-
-# The same, and no when the names cannot be read.
-proc sure_names_allowed(limits, c) {
-    alloc ok := false
-    try {
-        ok := names_allowed(limits, c)
-    } except e {
-        return false
-    }
-    return ok
-}
-
-# --- the way up
-
-# Whether certificate c says that its holder may sign others. One on
-# the list may also be older than the ways of saying so: openssl still
-# makes such authorities when it is not told otherwise.
-proc may_sign(c, on_list) {
-    if c.usage >= 0 and (c.usage & 4) == 0 {
-        return false
-    }
-    if c.ca {
-        return true
-    }
-    return on_list and not c.basic and (c.old or c.usage >= 0) and c.subject == c.issuer
-}
-
-# Why the holder of certificate c may not vouch for the certificates
-# in `path`, the server's own first, each signed by the next; or ""
-# when all is well.
-proc signer_problem(c, path, on_list, now) {
-    if not may_sign(c, on_list) or not for_servers(c) {
-        return say.fill("a certificate in its chain ({1}) is not allowed to sign others", [c.subject_text])
-    }
-    if short_key(c) {
-        return f"a certificate in its chain ({c.subject_text}) has a key too short to be safe"
-    }
-    alloc below := 0
-    alloc i := 0
-    loop i < length(path) {
-        # an authority's certificate for its own next key does not count
-        if i == 0 or path[i].subject != path[i].issuer {
-            if i > 0 {
-                below += 1
-            }
-            if c.limits != false and not sure_names_allowed(c.limits, path[i]) {
-                if compare_left == 0 {
-                    return say.of("there are too many names in its chain of certificates")
-                }
-                return say.fill("its issuer ({1}) may not vouch for a server of that name", [c.subject_text])
-            }
-        }
-        i += 1
-    }
-    if c.path_len >= 0 and c.path_len < below {
-        return say.of("its chain of certificates is longer than its issuer allows")
-    }
-    if c.unknown {
-        return say.fill("a certificate in its chain ({1}) sets a condition this computer does not know", [c.subject_text])
-    }
-    return dates_problem(c, now)
-}
-
-alloc why := ""
-
-# When the first certificate of the chain climb() found runs out, and
-# that chain: the server's own certificate first, the authority last.
-alloc good_until := 0
-alloc good_chain := []
-
-# Certificates of issuers that turned out to be revoked (revoked.omg), by
-# their hash, each with what to tell the user. Another way up, past
-# another certificate for the same issuer, may still be good.
-alloc refused := {}
-
-proc refuse(c, reason) {
-    refused["" + sha.sha256(c.der)] := reason
-    good := {}
+# Do not use this issuer's certificate any more, and why (revoked.omg).
+proc refuse(c, why) {
+    authorities().refuse(c, type_of(why) == 5 ? why : [why])
     return true
 }
 
 proc refuse_none() {
-    refused := {}
+    authorities().refuse_none()
     return true
 }
-
-# How many more signatures climb() may check. Certificates that all
-# have one name and one key can each stand above any other, so that
-# seven of them, two or three kilobytes, already make thousands of
-# chains to try. A real server's need fewer than ten.
-alloc MOST_CHECKS := 50
-alloc checks_left := 0
-
-proc signed_within_reason(c, by) {
-    if checks_left == 0 {
-        return false
-    }
-    checks_left -= 1
-    return signed_by(c, by)
-}
-
-# Climb from the last certificate in `path` towards a trusted
-# authority, through the certificates the server sent. The path starts
-# with the server's own. true when an authority is reached; otherwise
-# `why` says what stood in the way.
-proc climb(path, certs, used, now) {
-    alloc c := path[length(path) - 1]
-    if length(c.issuer) <= 2 {
-        # an empty name: who that is, nobody can say
-        why := f"a certificate in its chain ({c.subject_text}) does not say who issued it"
-        return false
-    }
-    alloc key := subject_key(c.issuer)
-    if has_key(anchors, key) {
-        for a in anchors[key] {
-            if a.subject == c.issuer and signed_within_reason(c, a) {
-                alloc problem := signer_problem(a, path, true, now)
-                if problem == "" {
-                    good_until := a.not_after
-                    good_chain := path + [a]
-                    return true
-                }
-                why := problem
-            }
-        }
-    }
-    if length(path) > 8 {
-        return false
-    }
-    alloc i := 1
-    loop i < length(certs) {
-        alloc up := certs[i]
-        if not used[i] and up != false and up.subject == c.issuer {
-            alloc trouble := "a signature in its chain of certificates is wrong"
-            if signed_within_reason(c, up) {
-                trouble := signer_problem(up, path, false, now)
-                if trouble == "" and length(refused) > 0 {
-                    alloc hash := "" + sha.sha256(up.der)
-                    if has_key(refused, hash) {
-                        trouble := refused[hash]
-                    }
-                }
-            }
-            if trouble != "" {
-                why := trouble
-            } else {
-                used[i] := true
-                if climb(path + [up], certs, used, now) {
-                    if up.not_after < good_until {
-                        good_until := up.not_after
-                    }
-                    return true
-                }
-                used[i] := false
-            }
-        }
-        i += 1
-    }
-    return false
-}
-
-# Chains that were found good, each [until when, the chain], so that a
-# second connection to the same server need not do the sums again.
-alloc good := {}
 
 # Is the chain of certificates `ders` (the server's own first) good
 # for `host` at time `now` (seconds since 1970)? Returns [problem,
@@ -1128,83 +170,10 @@ alloc good := {}
 # chain is there when all is well: the parsed certificates from the
 # server's own up to the trusted authority.
 proc check(ders, host, now) {
-    if length(ders) == 0 {
-        return [say.of("the server sent no certificate"), false]
-    }
-    alloc leaf := parse(ders[0])
-    if leaf == false {
-        return [say.of("the server's certificate cannot be read"), false]
-    }
-    if not covers(leaf, host) {
-        alloc shown := leaf.subject_text
-        if length(leaf.names) > 0 {
-            shown := leaf.names[0]
-        }
-        return [say.fill("its certificate is for {1}, not for {2}", [shown, host]), leaf]
-    }
-    alloc late := dates_problem(leaf, now)
-    if late != "" {
-        return [late, leaf]
-    }
-    if not for_servers(leaf) {
-        return [say.of("its certificate is not one for web servers"), leaf]
-    }
-    if leaf.usage >= 0 and (leaf.usage & 0x80) == 0 {
-        return [say.of("its certificate does not let its key sign, which TLS needs"), leaf]
-    }
-    if leaf.key_alg == "ec" ? leaf.curve == "" : leaf.key_alg != "rsa" {
-        return [say.of("its certificate has a kind of key this computer does not know"), leaf]
-    }
-    if short_key(leaf) {
-        return ["its certificate has a key too short to be safe", leaf]
-    }
-    if leaf.unknown {
-        return [say.of("its certificate sets a condition this computer does not know"), leaf]
-    }
-    alloc all := to_bytes([])
-    for d in ders {
-        all += sha.sha256(d)
-    }
-    alloc memo := "" + sha.sha256(all)
-    if has_key(good, memo) and now <= good[memo][0] {
-        return ["", leaf, good[memo][1]]
-    }
-    load_anchors()
-    alloc certs := [leaf]
-    alloc used := [true]
-    alloc i := 1
-    loop i < length(ders) {
-        append(certs, parse(ders[i]))
-        append(used, false)
-        i += 1
-    }
-    why := ""
-    checks_left := MOST_CHECKS
-    compare_left := MOST_COMPARED
-    # a certificate that is itself on the list needs no issuer
-    alloc key := subject_key(leaf.subject)
-    alloc trusted := false
-    if has_key(anchors, key) {
-        for a in anchors[key] {
-            if a.der == leaf.der {
-                trusted := true
-                good_until := leaf.not_after
-                good_chain := [leaf]
-            }
-        }
-    }
-    if not trusted and not climb([leaf], certs, used, now) {
-        if checks_left == 0 {
-            why := say.of("there are too many ways through its chain of certificates")
-        }
-        if why == "" {
-            why := say.fill("its certificate was issued by {1}, which this computer does not know", [leaf.issuer_text])
-            if leaf.sig_kind == "" {
-                why := say.of("its certificate is signed in a way this computer does not accept")
-            }
-        }
-        return [why, leaf]
-    }
-    good[memo] := [good_until, good_chain]
-    return ["", leaf, good_chain]
+    alloc [why, own, chain] := authorities().check(ders, host, now)
+    if why == none { return ["", own, chain] }
+    if own == none { return [reason(why), false] }
+    # with no names of servers in it, it is called by the name of its owner
+    if type_of(why[1:] == [] ? "" : why[1]) == 5 and length(own.names) == 0 { why := [why[0], own.subject_text, why[2]] }
+    return [reason(why), own]
 }
