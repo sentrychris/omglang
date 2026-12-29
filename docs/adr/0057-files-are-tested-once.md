@@ -29,6 +29,12 @@ that it tested. The run on `main` looks for the tree of its own commit
 pull request did without macOS and ARM, those are tested now. If there is no such mark, or GitHub
 does not answer, everything is tested.
 
+**What had no machine is started again.** GitHub cancels a job that got no machine for a quarter of an
+hour. That happened to 30 of the last 188 jobs for macOS, and each time the pull request stood
+still until somebody had seen it. When everything else in the run has passed, `scripts/ci-again.sh`
+starts such jobs again, three times at most. For the same reason macOS gets no more machines than it
+needs: with three, two runs in five would miss one.
+
 The rule for merging stays: read by somebody, on top of `main`, and green on that version.
 
 ## Why not something else
@@ -57,3 +63,5 @@ The rule for merging stays: read by somebody, on top of `main`, and green on tha
   about three minutes for one machine.
 - When a suite gets much longer, change its line in `tests/seconds.txt`. A wrong number makes one
   machine finish later than the others, and nothing else.
+- `.github/workflows/again.yml` runs what is on `main`, with the right to start jobs again. It never
+  runs anything from a pull request.

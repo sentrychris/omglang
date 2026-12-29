@@ -71,7 +71,8 @@ that comes out in QEMU.
   about half of them were real mistakes. [What only GitHub's machines
   show](../tests/README.md#what-only-githubs-machines-show) lists the reasons.
 - **Machines with macOS are scarce.** A job that was "not acquired by
-  Runner" never ran: start it again. To see most of what it would find,
+  Runner" never ran. When all others have passed it is started again by itself, up to
+  three times; after that, start it by hand. To see most of what it would find,
   build with `scripts/build.sh --target c` and clang on Linux, on three
   processors (`taskset`), and run `tests/run.sh macos`.
 - **The extension's check sees more than the compiler.** The CI job "VS
