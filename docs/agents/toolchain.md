@@ -249,7 +249,8 @@ lines that run, against the lines that were never read here.
 `omg --check` also names the lines that use something with a comment
 `# Outdated since 0.4.0: use list.min(xs).` above it ([ADR 83](../adr/0083-what-stays.md#how-outdated-things-are-marked)).
 The compiler notes every `module.name` while it checks (`cc_members_used`), so shadowed names are
-no trouble; this file reads the comments and picks those that are marked.
+no trouble; this file reads the comments and picks those that are marked. The language server
+reads the same comments with `marks()`, and finds the uses itself.
 
 ## The bytecode (`.omgb`)
 
