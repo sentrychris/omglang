@@ -27,7 +27,7 @@ sus archivos están en `/media`. Antes de sacarla, haga clic allí en su nombre 
 derecho y elija «Expulsar»: un mensaje dice cuándo está todo escrito.
 
 Las memorias y tarjetas tienen FAT32 o exFAT, que se leen y se escriben. Los archivos de Windows
-(NTFS) y Linux (ext4, btrfs) solo se pueden leer. Los de Windows se pueden cambiar después de elegir
+(NTFS) y Linux (ext4, btrfs, XFS) solo se pueden leer. Los de Windows se pueden cambiar después de elegir
 «Permitir cambios...» en el mismo menú que «Expulsar». Si una memoria está cifrada, el escritorio
 pide su contraseña.
 
