@@ -22,7 +22,11 @@
 #     attention    says that it was changed
 #     gone         is pulled out in the middle
 #     mixed        all of these
-#     dead         right at first, and after forty commands it never reacts again
+#     dead         right at first, and in the middle of a large file it never reacts again
+#     uasp         does everything right, and takes several commands at a time (UASP) as well
+#     uaspdead     the same, but UASP does not react any more after 24 commands. The older way
+#                  still works
+#     uaspnever    the same, and it does not react to UASP at all
 #
 # and a number after it, as in "mixed:7", is where its accidents begin.
 
@@ -43,6 +47,9 @@ alloc CONFIG_IS := 8
 alloc SET_OTHER := 9
 alloc GET_OTHER := 10
 alloc OTHER_IS := 11
+alloc ALLOC_STREAMS := 18
+alloc FREE_STREAMS := 19
+alloc STREAMS_ARE := 20
 alloc CONTROL := 100
 alloc BULK := 101
 
@@ -53,6 +60,18 @@ alloc BROKEN := [2, 3, 5, 6]
 
 alloc DEVICE := [18, 1, 0, 2, 0, 0, 0, 64, 0x34, 0x12, 0x78, 0x56, 0, 1, 1, 2, 3, 1]
 alloc CONFIG := [9, 2, 32, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 2, 8, 6, 0x50, 0, 7, 5, 0x81, 2, 0, 2, 0, 7, 5, 0x02, 2, 0, 2, 0]
+
+# The two of a disk for USB 3 that has UASP: setting 1 of its interface.
+alloc DEVICE_3 := [18, 1, 0, 3, 0, 0, 0, 9, 0x34, 0x12, 0x78, 0x56, 0, 1, 1, 2, 3, 1]
+alloc CONFIG_3 := [9, 2, 121, 0, 1, 1, 0, 0x80, 50,
+    9, 4, 0, 0, 2, 8, 6, 0x50, 0,
+    7, 5, 0x81, 2, 0, 4, 0, 6, 0x30, 3, 0, 0, 0,
+    7, 5, 0x02, 2, 0, 4, 0, 6, 0x30, 3, 0, 0, 0,
+    9, 4, 0, 1, 4, 8, 6, 0x62, 0,
+    7, 5, 0x03, 2, 0, 4, 0, 6, 0x30, 0, 0, 0, 0, 4, 0x24, 1, 0,
+    7, 5, 0x84, 2, 0, 4, 0, 6, 0x30, 0, 4, 0, 0, 4, 0x24, 2, 0,
+    7, 5, 0x85, 2, 0, 4, 0, 6, 0x30, 3, 4, 0, 0, 4, 0x24, 3, 0,
+    7, 5, 0x06, 2, 0, 4, 0, 6, 0x30, 3, 4, 0, 0, 4, 0x24, 4, 0]
 
 alloc seed := 1
 
@@ -87,6 +106,7 @@ alloc how := "honest"
 alloc image := none
 alloc long_ids := false     # after the greeting, packets have numbers of 64 bits
 alloc commands := 0
+alloc long_reads := 0           # of 64 sectors or more, which only the contents of files take
 
 alloc tag := 0              # the command it is in: its number, what it has to say yet,
 alloc answer := none        # how much is still asked for, and how it ends
@@ -94,6 +114,8 @@ alloc want := 0
 alloc inward := false
 alloc failed := 0
 alloc phase := "command"
+alloc setting := 0          # 1 when the computer has chosen UASP
+alloc waiting := {}         # transfers of UASP that wait: endpoint and stream
 alloc sense := [0, 0]       # why the last one failed
 
 proc lies(what, one_in) { return (how == what or how == "mixed") and pick(one_in) == 0 }
@@ -130,25 +152,36 @@ proc take(n) {
     return out
 }
 
-proc plug_in() {
+proc has_uasp() { return how in ["uasp", "uaspdead", "uaspnever"] }
+
+# What QEMU has to know about the endpoints and the interface in this setting.
+proc tell_setting() {
     alloc kinds := bytes_repeat(255, 32)
     alloc sizes := bytes_repeat(0, 64)
-    for [at, kind, size] in [[0, 0, 64], [16, 0, 64], [2, 2, 512], [17, 2, 512]] {
+    alloc streams := bytes_repeat(0, 128)
+    alloc ends := [[2, 2, 512], [17, 2, 512]]
+    if has_uasp() { ends := setting == 0 ? [[2, 2, 1024], [17, 2, 1024]] : [[3, 2, 1024], [20, 2, 1024], [21, 2, 1024], [6, 2, 1024]] }
+    for [at, kind, size] in [[0, 0, 64], [16, 0, 64]] + ends {
         kinds[at] := kind
         bytes_copy(little(size, 2), 0, sizes, at * 2, 2)
+        if setting == 1 and at in [20, 21, 6] { bytes_copy(little(16, 4), 0, streams, at * 4, 4) }
     }
-    send(ENDPOINTS, 0, kinds + bytes_repeat(0, 64) + sizes)
+    send(ENDPOINTS, 0, kinds + bytes_repeat(0, 64) + sizes + (has_uasp() ? streams : to_bytes([])))
     alloc faces := bytes_repeat(0, 4 * 32)
     faces[32] := 8
     faces[64] := 6
-    faces[96] := 0x50
-    send(INTERFACES, 0, little(1, 4) + faces)
-    send(CONNECT, 0, to_bytes([2, 0, 0, 0]) + little(0x1234, 2) + little(0x5678, 2) + little(0x100, 2))
-    return none
+    faces[96] := setting == 0 ? 0x50 : 0x62
+    return send(INTERFACES, 0, little(1, 4) + faces)
+}
+
+proc plug_in() {
+    tell_setting()
+    return send(CONNECT, 0, to_bytes([has_uasp() ? 3 : 2, 0, 0, 0]) + little(0x1234, 2) + little(0x5678, 2) + little(0x100, 2))
 }
 
 proc about(value) {
     alloc what := value >> 8
+    if has_uasp() and (what == 1 or what == 2) { return to_bytes(what == 1 ? DEVICE_3 : CONFIG_3) }
     if what == 1 { return to_bytes(DEVICE) }
     if what == 2 {
         alloc c := to_bytes(CONFIG)
@@ -189,13 +222,9 @@ proc on_control(id, b) {
     return send(CONTROL, id, b[:3] + to_bytes([status]) + b[4:8] + little(moved, 2) + (kind >= 0x80 ? body : to_bytes([])))
 }
 
-# A command of the disk. What it has to say is in `answer`, and why it fails in `sense`.
-proc on_command(w) {
-    tag := from_little(w, 4, 4)
-    want := from_little(w, 8, 4)
-    inward := w[12] >= 128
+# A command of the disk. Returns what it has to say. Why it fails is in `sense`.
+proc run(c) {
     commands += 1
-    alloc c := w[15:]
     alloc blocks := length(image) // 512
     alloc fault := none
     alloc data := to_bytes([])
@@ -212,6 +241,7 @@ proc on_command(w) {
     } elif c[0] == 0x28 {
         alloc at := from_big(c, 2, 4) * 512
         alloc n := from_big(c, 7, 2) * 512
+        if n >= 64 * 512 { long_reads += 1 }
         data := bytes_repeat(0xA5, n)
         if at < length(image) { bytes_copy(image, at, data, 0, at + n > length(image) ? length(image) - at : n) }
     } elif not (c[0] in [0x00, 0x2A, 0x35]) { fault := [5, 0x20] }
@@ -222,21 +252,61 @@ proc on_command(w) {
         failed := 1
         data := to_bytes([])
     }
-    answer := data[:want]
+    return data
+}
+
+proc on_command(w) {
+    tag := from_little(w, 4, 4)
+    want := from_little(w, 8, 4)
+    inward := w[12] >= 128
+    answer := run(w[15:])[:want]
     phase := want > 0 ? "data" : "end"
     return none
+}
+
+# The end of a transfer.
+proc over(id, b, status, moved, body) {
+    return send(BULK, id, b[:1] + to_bytes([status]) + little(moved & 0xFFFF, 2) + b[4:8] + little(moved >> 16, 2) + body)
+}
+
+# UASP: a transfer for the commands (endpoint 3), or one that waits until the command with the
+# number of its stream comes: for the answer (0x84), data from the disk (0x85) or to it (6).
+proc on_stream(id, b) {
+    if how == "uaspdead" and commands >= 24 or how == "uaspnever" { return none }
+    if b[0] != 3 {
+        waiting[f"{b[0]} {from_little(b, 4, 4)}"] := [id, b]
+        return none
+    }
+    alloc message := b[10:]
+    over(id, b, OK, length(message), to_bytes([]))
+    alloc number := from_big(message, 2, 2)
+    alloc c := message[16:]
+    alloc body := run(c)
+    if c[0] == 0x12 { body := body[:from_big(c, 3, 2)] }
+    if c[0] == 0x2A {
+        alloc [data_id, data] := waiting[f"6 {number}"]
+        over(data_id, data, OK, length(data) - 10, to_bytes([]))
+    } elif length(body) > 0 {
+        alloc [data_id, data] := waiting[f"133 {number}"]
+        over(data_id, data, OK, length(body), body)
+    }
+    alloc [last_id, last] := waiting[f"132 {number}"]
+    alloc says := to_bytes([3, 0]) + big(number, 2) + to_bytes([0, 0, failed * 2, 0, 0, 0, 0, 0, 0, 0, 0, failed * 18])
+    if failed > 0 {
+        says := says + to_bytes([0x70, 0, sense[0], 0, 0, 0, 0, 10, 0, 0, 0, 0, sense[1], 0, 0, 0, 0, 0])
+        sense := [0, 0]
+    }
+    return over(last_id, last, OK, length(says), says)
 }
 
 proc on_bulk(id, b) {
     alloc n := from_little(b, 2, 2) | (from_little(b, 8, 2) << 16)
     alloc data := b[10:]
-    if how == "dead" and commands > 40 { return none }
+    if how == "dead" and long_reads > 5 { return none }
     if lies("silent", 60) { return none }
     if lies("gone", 40) { panic(GONE) }
 
-    proc reply(status, moved, body) {
-        return send(BULK, id, b[:1] + to_bytes([status]) + little(moved & 0xFFFF, 2) + b[4:8] + little(moved >> 16, 2) + body)
-    }
+    proc reply(status, moved, body) { return over(id, b, status, moved, body) }
     alloc none_of_it := to_bytes([])
     if lies("stall", 25) { return reply(REFUSED, 0, none_of_it) }
     if lies("errors", 25) { return reply(one_of(BROKEN), 0, none_of_it) }
@@ -266,10 +336,12 @@ proc on_bulk(id, b) {
 }
 
 proc serve() {
-    send(HELLO, 0, string_bytes("liar") + bytes_repeat(0, 60) + little(0x72, 4))
+    send(HELLO, 0, string_bytes("liar") + bytes_repeat(0, 60) + little(has_uasp() ? 0x73 : 0x72, 4))
     long_ids := false
     phase := "command"
+    setting := 0
     commands := 0
+    long_reads := 0
     loop true {
         alloc head := take(long_ids ? 16 : 12)
         long_ids := true
@@ -277,12 +349,25 @@ proc serve() {
         alloc id := from_little(head, 8, length(head) - 8)
         alloc b := take(n)
         if kind == HELLO { plug_in() }
-        elif kind == RESET { phase := "command" }
+        elif kind == RESET {
+            phase := "command"
+            setting := 0
+            if has_uasp() { tell_setting() }
+        }
         elif kind == SET_CONFIG { send(CONFIG_IS, id, to_bytes([OK, b[0]])) }
         elif kind == GET_CONFIG { send(CONFIG_IS, id, to_bytes([OK, 1])) }
-        elif kind == SET_OTHER { send(OTHER_IS, id, to_bytes([OK, b[0], b[1]])) }
+        elif kind == SET_OTHER {
+            if has_uasp() {
+                setting := b[1]
+                emit f"{how}: setting {setting}"
+                tell_setting()
+            }
+            send(OTHER_IS, id, to_bytes([OK, b[0], b[1]]))
+        } elif kind == ALLOC_STREAMS { send(STREAMS_ARE, id, b + to_bytes([OK])) }
+        elif kind == FREE_STREAMS { send(STREAMS_ARE, id, b + to_bytes([0, 0, 0, 0, OK])) }
         elif kind == GET_OTHER { send(OTHER_IS, id, to_bytes([OK, b[0], 0])) }
         elif kind == CONTROL { on_control(id, b) }
+        elif kind == BULK and setting == 1 { on_stream(id, b) }
         elif kind == BULK { on_bulk(id, b) }
     }
 }
@@ -299,7 +384,7 @@ file_close(f)
 for i, what in args[4:] {
     alloc parts := str.split(what, ":")
     how := parts[0]
-    if not (how in LIES or how in ["honest", "mixed", "dead"]) { panic(f"what is '{how}'?") }
+    if not (how in LIES or how in ["honest", "mixed", "dead", "uasp", "uaspdead", "uaspnever"]) { panic(f"what is '{how}'?") }
     seed := length(parts) > 1 ? int(parts[1]) : 1
     # QEMU needs a moment to see that the one before is gone.
     alloc tries := 100
