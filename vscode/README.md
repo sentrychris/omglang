@@ -108,6 +108,12 @@ workspace (the layout of the OMG repository) and then on your `PATH`; set
 | **OMG: Open REPL** | |
 | **OMG: Restart Language Server** | |
 
+What `omg` says when a program does not compile, or ends with an error, is
+among the problems too, at its line and column. A task of your own gets that
+with `"problemMatcher": ["$omg", "$omg-traceback"]`. `$omg-traceback-built` is
+for programs that were built, which show no source, and `$omg-check` for
+`omg --check`.
+
 ### Debugging
 
 Click beside a line number, or press F9, and start with **F5** (or **OMG:
