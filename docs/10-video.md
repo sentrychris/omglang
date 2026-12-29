@@ -175,8 +175,8 @@ program: `emit` goes to the terminal it was started from.
 **Where it works.** In a program run by `omg` or built with
 `omg --build` for Linux or Windows. Built through C
 (`--target c`) or as JavaScript, the window builtins are there and raise
-a `ValueError` that says so, which a program can catch. `window_open`
-raises a `ValueError` too when there is nowhere to show a window (on
+`SystemError.Unsupported`, which a program can catch. `window_open`
+raises a `SystemError` too when there is nowhere to show a window (on
 Linux: `DISPLAY` is not set, or no X server answers there).
 
 ## How the window gets on the screen
@@ -280,9 +280,9 @@ device the system has chosen. There is no recording and no volume
 control (scale the samples).
 
 **Where it works.** As the window: in a program run by `omg` or built
-with `omg --build` for Linux or Windows, and as a `ValueError` that
-says so when built through C or as JavaScript. `audio_open` raises a
-`ValueError` too when there is nothing to play on: on Linux when no
+with `omg --build` for Linux or Windows, and as `SystemError.Unsupported`
+when built through C or as JavaScript. `audio_open` raises a
+`SystemError` too when there is nothing to play on: on Linux when no
 sound server answers, on Windows when there is no sound device.
 
 ## How the sound gets to the loudspeakers
