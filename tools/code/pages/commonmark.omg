@@ -1,0 +1,1240 @@
+;;;omg
+
+# tools/code/pages/commonmark.omg
+#
+# Markdown as the CommonMark standard has it (https://spec.commonmark.org), with tables and ~~struck out~~ words as on GitHub, and addresses that are
+# links without any signs around them. markdown.omg shows what comes out of it.
+#
+#     alloc doc := commonmark.parse("# Hello\n\nSome *text*")
+#     commonmark.write(doc, sink)
+#
+# The result is a tree of dicts with `kind` and `kids`; blocks also have `line` and `end`, their first and last line, from 0 on.
+#   blocks: document, quote, list {ordered, start, tight}, item, head {level}, text, code {info, text}, html {text}, rule,
+#           table {align: ["", "left", "center", "right", ...]} with row and cell
+#   in a line: words {text}, soft and hard (ends of lines), code {text}, em, strong, del, link {to, title}, image {to, title}, tag {text} (HTML)
+#
+# It works in two steps, as the standard describes: first lines are put into blocks, with a list of those that are open, then the text in each block
+# is read. Texts are lists of code points.
+
+import "../../browser/classes.omg" as classes
+import "../../browser/entities.omg" as entities
+import "../../lib/utf8.omg" as utf8
+
+alloc NEWLINE := 10
+alloc SCHEMES := ["http", "https", "ftp"]
+alloc BLOCK_TAGS := {name: true for name in [
+    "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center", "col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt",
+    "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "iframe", "legend",
+    "li", "link", "main", "menu", "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search", "section", "summary", "table", "tbody", "td",
+    "tfoot", "th", "thead", "title", "tr", "track", "ul"]}
+
+proc is_blank(c): Bool { return c == 32 or c == 9 }
+proc is_space(c): Bool { return c == 32 or c == 9 or c == 10 or c == 13 or c == 12 or c == 11 }
+proc is_letter(c): Bool { return c >= 97 and c <= 122 or c >= 65 and c <= 90 }
+proc is_digit(c): Bool { return c >= 48 and c <= 57 }
+proc is_sign(c): Bool { return c >= 33 and c <= 47 or c >= 58 and c <= 64 or c >= 91 and c <= 96 or c >= 123 and c <= 126 }
+alloc sets := {}
+proc of_kind(name) {
+    if not has_key(sets, name) { sets[name] := classes.of_kind(name) }
+    return sets[name]
+}
+proc is_punctuation(c): Bool { return is_sign(c) or c > 126 and (classes.has(of_kind("P"), c) or classes.has(of_kind("S"), c)) }
+proc is_white(c): Bool { return is_space(c) or c > 126 and classes.has(of_kind("Zs"), c) }
+
+proc trimmed(l: List): List {
+    alloc from := 0
+    alloc to := length(l)
+    loop from < to and is_space(l[from]) { from += 1 }
+    loop to > from and is_space(l[to - 1]) { to -= 1 }
+    return l[from:to]
+}
+proc find(l: List, what: List, from: Int): Int {
+    alloc n := length(what)
+    for i in from..=length(l) - n { if l[i] == what[0] and l[i:i + n] == what { return i } }
+    return -1
+}
+proc text_of(l: List): String { return utf8.encode(l) }
+
+# --- blocks ---------------------------------------------------------------------------------
+
+class Blocks {
+    alloc no := 0
+    proc init() {
+        self.root := {kind: "document", kids: [], line: 0, end: 0}
+        self.open := [self.root]       # each one is in the one before it
+        self.links := {}               # what is behind "[name]: address"
+    }
+    proc top() { return self.open[-1] }
+
+    # --- in a line ---
+
+    proc look() {
+        alloc l := self.l
+        alloc i := self.at
+        alloc col := self.col
+        loop i < self.n {
+            if l[i] == 32 { col += 1 } elif l[i] == 9 { col += 4 - col % 4 } else { break }
+            i += 1
+        }
+        self.blank := i >= self.n
+        self.next := i
+        self.next_col := col
+        self.indent := col - self.col
+        return none
+    }
+    # Go on by so many characters, or by columns: a tab may be used up in part.
+    proc advance(count: Int, columns: Bool) {
+        loop count > 0 and self.at < self.n {
+            if self.l[self.at] == 9 {
+                alloc wide := 4 - self.col % 4
+                if columns {
+                    self.half := wide > count
+                    alloc by := wide < count ? wide : count
+                    self.col += by
+                    if not self.half { self.at += 1 }
+                    count -= by
+                } else {
+                    self.half := false
+                    self.col += wide
+                    self.at += 1
+                    count -= 1
+                }
+            } else {
+                self.half := false
+                self.at += 1
+                self.col += 1
+                count -= 1
+            }
+        }
+        return none
+    }
+    proc to_next() {
+        self.at := self.next
+        self.col := self.next_col
+        self.half := false
+        return none
+    }
+    proc to_end() {
+        self.at := self.n
+        return none
+    }
+    proc peek(i: Int) { return i < self.n ? self.l[i] : -1 }
+
+    # --- the list of open blocks ---
+
+    proc close_to(n: Int, last: Int) {
+        loop length(self.open) > n { self.finish(list_pop(self.open), last) }
+        return none
+    }
+    proc close_others() {
+        self.close_to(self.same, self.no - 1)
+        self.all_same := true
+        return none
+    }
+    proc start(kind: String, more: Dict): Dict {
+        loop not can_have(self.top().kind, kind) { self.finish(list_pop(self.open), self.no - 1) }
+        alloc b := {kind: kind, kids: [], line: self.no, end: self.no, **more}
+        append(self.top().kids, b)
+        append(self.open, b)
+        self.same := length(self.open)
+        return b
+    }
+    proc add_line() {
+        alloc b := self.top()
+        if self.half {
+            # what is left of a tab
+            self.at += 1
+            append(b.lines, [*list_repeat(32, 4 - self.col % 4), *self.l[self.at:]])
+        } else { append(b.lines, self.l[self.at:]) }
+        return none
+    }
+
+    # --- a line ---
+
+    proc take(l: List) {
+        self.l := l
+        self.n := length(l)
+        self.at := 0
+        self.col := 0
+        self.half := false
+        alloc i := 1
+        loop i < length(self.open) {
+            self.look()
+            alloc r := self.goes_on(self.open[i])
+            if r == 2 { return none }
+            if r == 1 { break }
+            i += 1
+        }
+        self.same := i
+        self.all_same := i == length(self.open)
+        alloc tip := self.top()
+        alloc b := self.open[i - 1]
+        alloc leaf := b.kind == "code" or b.kind == "html"
+        loop not leaf {
+            self.look()
+            alloc r2 := self.begins(self.open[self.same - 1])
+            if r2 == 0 {
+                self.to_next()
+                break
+            }
+            if r2 == 2 { leaf := true }
+        }
+        if not self.all_same and not self.blank and tip.kind == "text" {
+            # a paragraph goes on, though what it is in was not named again
+            self.add_line()
+            return none
+        }
+        self.close_others()
+        b := self.top()
+        if b.kind == "text" or b.kind == "code" or b.kind == "html" or b.kind == "table" {
+            if b.kind == "table" and self.at >= self.n { return none }
+            self.add_line()
+            if b.kind == "html" and b.sort < 6 and ends_html(b.sort, self.l[self.at:]) { self.close_to(length(self.open) - 1, self.no) }
+        } elif self.at < self.n and not self.blank {
+            self.start("text", {lines: []})
+            self.to_next()
+            self.add_line()
+        }
+        return none
+    }
+    # Does an open block have this line, too? 0 yes, 1 no, 2 the line was its end.
+    proc goes_on(b: Dict): Int {
+        alloc kind := b.kind
+        if kind == "quote" {
+            if self.indent >= 4 or self.peek(self.next) != 62 { return 1 }
+            self.to_next()
+            self.advance(1, false)
+            if is_blank(self.peek(self.at)) { self.advance(1, true) }
+            return 0
+        }
+        if kind == "item" {
+            if self.blank {
+                if length(b.kids) == 0 { return 1 }
+                self.to_next()
+                return 0
+            }
+            if self.indent < b.marker + b.padding { return 1 }
+            self.advance(b.marker + b.padding, true)
+            return 0
+        }
+        if kind == "head" or kind == "rule" { return 1 }
+        if kind == "text" or kind == "table" { return self.blank ? 1 : 0 }
+        if kind == "html" { return self.blank and b.sort >= 6 ? 1 : 0 }
+        if kind == "code" {
+            if b.fence == 0 {
+                if self.indent >= 4 { self.advance(4, true) } elif self.blank { self.to_next() } else { return 1 }
+                return 0
+            }
+            if self.indent <= 3 and self.peek(self.next) == b.fence {
+                alloc i := self.next
+                loop self.peek(i) == b.fence { i += 1 }
+                alloc long := i - self.next
+                loop is_blank(self.peek(i)) { i += 1 }
+                if long >= b.long and i >= self.n {
+                    alloc k := length(self.open)
+                    loop self.open[k - 1].kind != "code" { k -= 1 }
+                    self.close_to(k - 1, self.no)
+                    return 2
+                }
+            }
+            alloc left := b.offset
+            loop left > 0 and is_blank(self.peek(self.at)) {
+                self.advance(1, true)
+                left -= 1
+            }
+        }
+        return 0
+    }
+    # Does a block begin here? 0 no, 1 one with others in it, 2 one with text only.
+    proc begins(b: Dict): Int {
+        alloc c := self.peek(self.next)
+        if self.indent < 4 {
+            if c == 62 {
+                self.to_next()
+                self.advance(1, false)
+                if is_blank(self.peek(self.at)) { self.advance(1, true) }
+                self.close_others()
+                self.start("quote", {})
+                return 1
+            }
+            if c == 35 and self.heading() { return 2 }
+            if (c == 96 or c == 126) and self.fence(c) { return 2 }
+            if c == 60 {
+                alloc sort := html_sort(self.l, self.next)
+                if sort > 0 and (sort < 7 or b.kind != "text" and not (not self.all_same and not self.blank and self.top().kind == "text")) {
+                    self.close_others()
+                    self.start("html", {sort: sort, lines: []})
+                    return 2
+                }
+            }
+            if b.kind == "text" and self.all_same and (c == 124 or c == 45 and not is_blank(self.peek(self.next + 1)) or c == 58) and self.table(b) { return 2 }
+            if b.kind == "text" and (c == 61 or c == 45) and self.underlined(b, c) { return 2 }
+            if (c == 42 or c == 45 or c == 95) and self.is_rule(c) {
+                self.close_others()
+                self.start("rule", {})
+                self.to_end()
+                return 2
+            }
+        }
+        if (self.indent < 4 or b.kind == "list") and self.item(b) { return 1 }
+        if self.indent >= 4 and self.top().kind != "text" and not self.blank {
+            self.advance(4, true)
+            self.close_others()
+            self.start("code", {fence: 0, long: 0, offset: 0, lines: []})
+            return 2
+        }
+        return 0
+    }
+    proc heading(): Bool {
+        alloc i := self.next
+        loop self.peek(i) == 35 { i += 1 }
+        alloc level := i - self.next
+        if level > 6 or i < self.n and not is_blank(self.l[i]) { return false }
+        self.close_others()
+        # signs at the end do not count
+        alloc rest := trimmed(self.l[i:])
+        alloc end := length(rest)
+        loop end > 0 and rest[end - 1] == 35 { end -= 1 }
+        if end == 0 { rest := [] } elif end < length(rest) and is_blank(rest[end - 1]) { rest := trimmed(rest[:end]) }
+        self.start("head", {level: level, lines: [rest]})
+        self.to_end()
+        return true
+    }
+    proc fence(c: Int): Bool {
+        alloc i := self.next
+        loop self.peek(i) == c { i += 1 }
+        alloc long := i - self.next
+        if long < 3 or c == 96 and find(self.l, [96], i) >= 0 { return false }
+        self.close_others()
+        self.start("code", {fence: c, long: long, offset: self.indent, lines: []})
+        self.to_next()
+        self.advance(long, false)
+        return true
+    }
+    proc underlined(b: Dict, c: Int): Bool {
+        alloc i := self.next
+        loop self.peek(i) == c { i += 1 }
+        loop is_blank(self.peek(i)) { i += 1 }
+        if i < self.n { return false }
+        self.close_others()
+        self.take_links(b)
+        if length(b.lines) == 0 { return false }
+        b.kind := "head"
+        b.level := c == 61 ? 1 : 2
+        self.to_end()
+        return true
+    }
+    proc is_rule(c: Int): Bool {
+        alloc many := 0
+        for i in self.next..self.n { if self.l[i] == c { many += 1 } elif not is_blank(self.l[i]) { return false } }
+        return many >= 3
+    }
+    proc item(b: Dict): Bool {
+        if self.indent >= 4 { return false }
+        alloc c := self.peek(self.next)
+        alloc i := self.next
+        alloc how := {ordered: false, sign: c, start: 1}
+        if c == 42 or c == 43 or c == 45 { i += 1 } elif is_digit(c) {
+            alloc number := 0
+            loop is_digit(self.peek(i)) and i - self.next < 10 {
+                number := number * 10 + self.l[i] - 48
+                i += 1
+            }
+            if i - self.next > 9 or self.peek(i) != 46 and self.peek(i) != 41 or b.kind == "text" and number != 1 { return false }
+            how := {ordered: true, sign: self.l[i], start: number}
+            i += 1
+        } else { return false }
+        if i < self.n and not is_blank(self.l[i]) { return false }
+        if b.kind == "text" and length(trimmed(self.l[i:])) == 0 { return false }
+        alloc long := i - self.next
+        alloc marker := self.indent
+        self.to_next()
+        self.advance(long, true)
+        alloc [col, at] := [self.col, self.at]
+        self.advance(1, true)
+        loop self.col - col < 5 and is_blank(self.peek(self.at)) { self.advance(1, true) }
+        alloc gap := self.col - col
+        alloc padding := long + gap
+        if gap >= 5 or gap < 1 or self.at >= self.n {
+            padding := long + 1
+            self.col := col
+            self.at := at
+            self.half := false
+            if is_blank(self.peek(at)) { self.advance(1, true) }
+        }
+        self.close_others()
+        alloc top := self.top()
+        if top.kind != "list" or top.ordered != how.ordered or top.sign != how.sign { self.start("list", {**how, tight: true}) }
+        self.start("item", {marker: marker, padding: padding})
+        return true
+    }
+    # "| --- | :-: |" below a line with as many cells: that line is the head of a table.
+    proc table(b: Dict): Bool {
+        alloc align := []
+        alloc line := trimmed(self.l[self.next:])
+        alloc has_line := find(line, [124], 0) >= 0
+        for cell in cells_of(line) {
+            alloc t := trimmed(cell)
+            if length(t) == 0 { return false }
+            alloc left := t[0] == 58
+            alloc right := t[-1] == 58
+            alloc dashes := t[left ? 1 : 0:length(t) - (right ? 1 : 0)]
+            if length(dashes) == 0 { return false }
+            for d in dashes { if d != 45 { return false } }
+            append(align, left and right ? "center" : (left ? "left" : (right ? "right" : "")))
+        }
+        alloc head := b.lines[-1]
+        if not has_line and find(head, [124], 0) < 0 or length(cells_of(trimmed(head))) != length(align) { return false }
+        list_pop(b.lines)
+        # what is above it stays a paragraph
+        self.close_to(length(self.open) - 1, self.no - 2)
+        alloc t := self.start("table", {align: align, lines: [head]})
+        t.line := self.no - 1
+        self.to_end()
+        return true
+    }
+
+    # --- the end of a block ---
+
+    proc finish(b: Dict, last: Int) {
+        alloc kind := b.kind
+        b.end := last
+        if kind == "text" {
+            self.take_links(b)
+            if length(b.lines) == 0 { b.kind := "none" }
+        } elif kind == "code" {
+            if b.fence != 0 {
+                b.info := unescaped(trimmed(b.lines[0]))
+                b.lines := b.lines[1:]
+            } else {
+                b.info := ""
+                loop length(b.lines) > 0 and length(trimmed(b.lines[-1])) == 0 { list_pop(b.lines) }
+                b.end := b.line + length(b.lines) - 1
+            }
+        } elif kind == "html" { loop length(b.lines) > 0 and length(trimmed(b.lines[-1])) == 0 { list_pop(b.lines) } } elif kind == "item" {
+            b.kids := [k for k in b.kids if k.kind != "none"]
+            b.end := length(b.kids) > 0 ? b.kids[-1].end : b.line
+        } elif kind == "list" {
+            b.end := b.kids[-1].end
+            for i, it in b.kids {
+                if i + 1 < length(b.kids) and it.end != b.kids[i + 1].line - 1 { b.tight := false }
+                for k, inner in it.kids { if k + 1 < length(it.kids) and inner.end != it.kids[k + 1].line - 1 { b.tight := false } }
+            }
+        } elif kind == "quote" or kind == "document" { b.kids := [k for k in b.kids if k.kind != "none"] }
+        return none
+    }
+    # "[name]: address "title"" at the beginning of a paragraph is no text.
+    proc take_links(b: Dict) {
+        loop length(b.lines) > 0 and length(b.lines[0]) > 0 and trimmed(b.lines[0])[:1] == [91] {
+            alloc all := joined(b.lines)
+            alloc used := link_at(all, self.links)
+            if used == 0 { break }
+            alloc rest := all[used:]
+            alloc gone := 0
+            for i in 0..used { if all[i] == NEWLINE { gone += 1 } }
+            b.lines := length(rest) == 0 ? [] : b.lines[gone:]
+        }
+        return none
+    }
+}
+
+proc can_have(outer: String, inner: String): Bool {
+    if outer == "list" { return inner == "item" }
+    return (outer == "document" or outer == "quote" or outer == "item") and inner != "item"
+}
+proc joined(lines: List): List {
+    alloc out := []
+    for i, l in lines {
+        if i > 0 { append(out, NEWLINE) }
+        for c in l { append(out, c) }
+    }
+    return out
+}
+# "| a | b \| c |" -> [" a ", " b | c "]
+proc cells_of(line: List): List {
+    alloc out := []
+    alloc cell := []
+    alloc i := 0
+    alloc n := length(line)
+    if n > 0 and line[0] == 124 { i := 1 }
+    loop i < n {
+        if line[i] == 92 and i + 1 < n and line[i + 1] == 124 {
+            append(cell, 124)
+            i += 1
+        } elif line[i] == 124 {
+            append(out, cell)
+            cell := []
+        } else { append(cell, line[i]) }
+        i += 1
+    }
+    if n == 0 or line[n - 1] != 124 or n > 1 and line[n - 2] == 92 { append(out, cell) }
+    return out
+}
+
+# Which of the seven sorts of HTML begins here, 0 for none.
+proc html_sort(l: List, at: Int): Int {
+    alloc n := length(l)
+    alloc i := at + 1
+    if i >= n { return 0 }
+    if l[i:i + 3] == [33, 45, 45] { return 2 }
+    if l[i] == 63 { return 3 }
+    if l[i] == 33 { return i + 1 < n and is_letter(l[i + 1]) ? 4 : (l[i:i + 8] == [33, 91, 67, 68, 65, 84, 65, 91] ? 5 : 0) }
+    alloc closes := l[i] == 47
+    if closes { i += 1 }
+    alloc k := i
+    loop k < n and (is_letter(l[k]) or k > i and is_digit(l[k])) { k += 1 }
+    if k == i { return 0 }
+    alloc name := small(l[i:k])
+    alloc c := k < n ? l[k] : 32
+    if not closes and name in ["script", "pre", "textarea", "style"] and (is_space(c) or c == 62) { return 1 }
+    if has_key(BLOCK_TAGS, name) and (is_space(c) or c == 62 or c == 47 and k + 1 < n and l[k + 1] == 62) { return 6 }
+    alloc end := tag_at(l, at)
+    if end > 0 and length(trimmed(l[end:])) == 0 and l[at + 1] != 33 { return 7 }
+    return 0
+}
+proc small(l: List): String { return text_of([c >= 65 and c <= 90 ? c + 32 : c for c in l]) }
+proc ends_html(sort: Int, l: List): Bool {
+    if sort == 1 {
+        for i, c in l { if c == 60 and i + 1 < length(l) and l[i + 1] == 47 {
+            for name in ["script", "pre", "textarea", "style"] { if small(l[i + 2:i + 3 + length(name)]) == name + ">" { return true } }
+        } }
+        return false
+    }
+    return find(l, sort == 2 ? [45, 45, 62] : (sort == 3 ? [63, 62] : (sort == 4 ? [62] : [93, 93, 62])), 0) >= 0
+}
+
+# --- pieces of a line ---------------------------------------------------------------------------
+
+# Where the HTML tag ends that begins at `at`, 0 when there is none.
+proc tag_at(l: List, at: Int): Int {
+    alloc n := length(l)
+    alloc i := at + 1
+    if i >= n { return 0 }
+    proc after(what, from) {
+        alloc k := find(l, what, from)
+        return k < 0 ? 0 : k + length(what)
+    }
+    if l[i] == 33 {
+        if l[i:i + 3] == [33, 45, 45] {
+            if l[i + 3:i + 4] == [62] { return i + 4 }
+            if l[i + 3:i + 5] == [45, 62] { return i + 5 }
+            return after([45, 45, 62], i + 3)
+        }
+        if l[i:i + 8] == [33, 91, 67, 68, 65, 84, 65, 91] { return after([93, 93, 62], i + 8) }
+        return i + 1 < n and is_letter(l[i + 1]) ? after([62], i) : 0
+    }
+    if l[i] == 63 { return after([63, 62], i + 1) }
+    alloc closes := l[i] == 47
+    if closes { i += 1 }
+    if i >= n or not is_letter(l[i]) { return 0 }
+    loop i < n and (is_letter(l[i]) or is_digit(l[i]) or l[i] == 45) { i += 1 }
+    proc over(k) {
+        loop k < n and is_space(l[k]) { k += 1 }
+        return k
+    }
+    if closes {
+        i := over(i)
+        return i < n and l[i] == 62 ? i + 1 : 0
+    }
+    loop true {
+        alloc k := over(i)
+        if k == i or k >= n or not (is_letter(l[k]) or l[k] == 95 or l[k] == 58) {
+            i := k
+            break
+        }
+        loop k < n and (is_letter(l[k]) or is_digit(l[k]) or l[k] in [95, 58, 46, 45]) { k += 1 }
+        i := k
+        k := over(k)
+        if k < n and l[k] == 61 {
+            k := over(k + 1)
+            if k >= n { return 0 }
+            if l[k] == 34 or l[k] == 39 {
+                alloc end := find(l, [l[k]], k + 1)
+                if end < 0 { return 0 }
+                i := end + 1
+            } else {
+                alloc from := k
+                loop k < n and not is_space(l[k]) and l[k] not in [34, 39, 61, 60, 62, 96] { k += 1 }
+                if k == from { return 0 }
+                i := k
+            }
+        }
+    }
+    if i < n and l[i] == 47 { i += 1 }
+    return i < n and l[i] == 62 ? i + 1 : 0
+}
+
+# "&amp;" and "&#38;" at `at`: [code points, where it ends], or none.
+proc entity_at(l: List, at: Int): List? {
+    alloc n := length(l)
+    alloc i := at + 1
+    if i < n and l[i] == 35 {
+        alloc number := 0
+        i += 1
+        alloc sixteen := i < n and (l[i] == 120 or l[i] == 88)
+        if sixteen { i += 1 }
+        alloc from := i
+        loop i < n and i - from < 8 {
+            alloc c := l[i]
+            alloc v := is_digit(c) ? c - 48 : (sixteen and c >= 97 and c <= 102 ? c - 87 : (sixteen and c >= 65 and c <= 70 ? c - 55 : -1))
+            if v < 0 { break }
+            number := number * (sixteen ? 16 : 10) + v
+            i += 1
+        }
+        if i == from or i - from > (sixteen ? 6 : 7) or i >= n or l[i] != 59 { return none }
+        if number == 0 or number > 0x10FFFF or number >= 0xD800 and number < 0xE000 { number := 0xFFFD }
+        return [[number], i + 1]
+    }
+    alloc from2 := i
+    loop i < n and (is_letter(l[i]) or is_digit(l[i])) { i += 1 }
+    if i == from2 or i >= n or l[i] != 59 { return none }
+    alloc found := entities.lookup(text_of(l[from2:i]), true)
+    return found == false ? none : [found, i + 1]
+}
+# Without "\" before signs, and with what "&amp;" stands for.
+proc unescaped(l: List): String {
+    alloc out := []
+    alloc i := 0
+    loop i < length(l) {
+        if l[i] == 92 and i + 1 < length(l) and is_sign(l[i + 1]) {
+            append(out, l[i + 1])
+            i += 2
+            continue
+        }
+        if l[i] == 38 {
+            alloc e := entity_at(l, i)
+            if e != none {
+                for c in e[0] { append(out, c) }
+                i := e[1]
+                continue
+            }
+        }
+        append(out, l[i])
+        i += 1
+    }
+    return text_of(out)
+}
+# How names of links are compared.
+proc label(l: List): String {
+    alloc out := []
+    for c in trimmed(l) {
+        if is_space(c) {
+            if out[-1] != 32 { append(out, 32) }
+        } else { for k in classes.in_capitals(classes.in_small([c])) { append(out, k) } }
+    }
+    return text_of(out)
+}
+
+# Reads "[label]" at `at`: where it ends, 0 for none.
+proc label_end(l: List, at: Int): Int {
+    alloc i := at + 1
+    loop i < length(l) and i - at <= 1000 {
+        if l[i] == 93 { return i + 1 }
+        if l[i] == 91 { return 0 }
+        i += l[i] == 92 ? 2 : 1
+    }
+    return 0
+}
+# An address at `at`: [address, where it ends], or none.
+proc address_at(l: List, at: Int): List? {
+    alloc n := length(l)
+    alloc i := at
+    if i < n and l[i] == 60 {
+        i += 1
+        loop i < n and l[i] != 62 {
+            if l[i] == NEWLINE or l[i] == 60 { return none }
+            i += l[i] == 92 ? 2 : 1
+        }
+        return i >= n ? none : [unescaped(l[at + 1:i]), i + 1]
+    }
+    alloc deep := 0
+    loop i < n {
+        alloc c := l[i]
+        if c == 92 and i + 1 < n and is_sign(l[i + 1]) {
+            i += 2
+            continue
+        }
+        if c == 40 {
+            deep += 1
+            if deep > 32 { return none }
+        } elif c == 41 {
+            if deep == 0 { break }
+            deep -= 1
+        } elif c <= 32 or c == 127 { break }
+        i += 1
+    }
+    if i == at and not (i < n and l[i] == 41) or deep != 0 { return none }
+    return [unescaped(l[at:i]), i]
+}
+proc title_at(l: List, at: Int): List? {
+    alloc n := length(l)
+    if at >= n or l[at] not in [34, 39, 40] { return none }
+    alloc close := l[at] == 40 ? 41 : l[at]
+    alloc i := at + 1
+    loop i < n and l[i] != close {
+        if l[i] == 40 and close == 41 { return none }
+        i += l[i] == 92 and i + 1 < n and is_sign(l[i + 1]) ? 2 : 1
+    }
+    return i >= n ? none : [unescaped(l[at + 1:i]), i + 1]
+}
+# Blanks with at most one end of a line.
+proc over_blanks(l: List, at: Int): Int {
+    alloc ends := 0
+    loop at < length(l) and (is_blank(l[at]) or l[at] == NEWLINE and ends == 0) {
+        if l[at] == NEWLINE { ends += 1 }
+        at += 1
+    }
+    return at
+}
+# A definition at the beginning of a text goes into `links`. Returns how long it is, 0 for none.
+proc link_at(l: List, links: Dict): Int {
+    alloc start := over_blanks(l, 0)
+    if start >= length(l) or l[start] != 91 { return 0 }
+    alloc end := label_end(l, start)
+    if end == 0 or end >= length(l) or l[end] != 58 { return 0 }
+    alloc name := label(l[start + 1:end - 1])
+    alloc address := address_at(l, over_blanks(l, end + 1))
+    if address == none or address[1] == over_blanks(l, end + 1) { return 0 }
+    proc line_end(i) {
+        loop i < length(l) and is_blank(l[i]) { i += 1 }
+        return i >= length(l) ? i : (l[i] == NEWLINE ? i + 1 : -1)
+    }
+    alloc before := address[1]
+    alloc at := over_blanks(l, before)
+    alloc title := at > before ? title_at(l, at) : none
+    alloc stop := title == none ? -1 : line_end(title[1])
+    if stop < 0 {
+        title := none
+        stop := line_end(before)
+    }
+    if stop < 0 or name == "" { return 0 }
+    if not has_key(links, name) { links[name] := {to: address[0], title: title == none ? "" : title[0]} }
+    return stop
+}
+
+# --- what is in a line ----------------------------------------------------------------------------
+
+# Pieces are numbers; what they are and which is beside them stands in lists, so that they can be put into each other cheaply.
+class Pieces {
+    # addresses: are they links where they stand in the text?
+    proc init(l: List, links: Dict, addresses: Bool) {
+        self.addresses := addresses
+        self.l := l
+        self.links := links
+        self.kinds := ["root"]
+        self.data := [none]
+        self.next := [-1]
+        self.before := [-1]
+        self.first := [-1]
+        self.last := [-1]
+        self.marks := []               # runs of * _ and ~~ that may begin or end something: {c, n, long, piece, opens, closes}, none for one that is done
+        self.brackets := []            # "[" and "![" that may begin a link: {piece, at, image, on, marks}
+        self.words := []               # characters that make a piece of their own when something else comes
+    }
+    proc make(kind: String, data): Int {
+        append(self.kinds, kind)
+        append(self.data, data)
+        append(self.next, -1)
+        append(self.before, -1)
+        append(self.first, -1)
+        append(self.last, -1)
+        return length(self.kinds) - 1
+    }
+    proc put(owner: Int, p: Int) {
+        alloc last := self.last[owner]
+        self.before[p] := last
+        self.next[p] := -1
+        if last >= 0 { self.next[last] := p } else { self.first[owner] := p }
+        self.last[owner] := p
+        return none
+    }
+    proc flush() {
+        if length(self.words) == 0 { return none }
+        self.put(0, self.make("words", self.words))
+        self.words := []
+        return none
+    }
+    proc add(kind: String, data): Int {
+        self.flush()
+        alloc p := self.make(kind, data)
+        self.put(0, p)
+        return p
+    }
+    # Pieces from..to, beside each other at the top, go into a new one that takes their place.
+    proc wrap(kind: String, data, from: Int, to: Int): Int {
+        alloc p := self.make(kind, data)
+        alloc [left, right] := [self.before[from], self.next[to]]
+        self.first[p] := from
+        self.last[p] := to
+        self.before[from] := -1
+        self.next[to] := -1
+        self.before[p] := left
+        self.next[p] := right
+        if left >= 0 { self.next[left] := p } else { self.first[0] := p }
+        if right >= 0 { self.before[right] := p } else { self.last[0] := p }
+        return p
+    }
+    proc remove(p: Int) {
+        alloc [left, right] := [self.before[p], self.next[p]]
+        if left >= 0 { self.next[left] := right } else { self.first[0] := right }
+        if right >= 0 { self.before[right] := left } else { self.last[0] := left }
+        return none
+    }
+
+    proc put_after(p: Int, new: Int) {
+        alloc right := self.next[p]
+        self.before[new] := p
+        self.next[new] := right
+        self.next[p] := new
+        if right >= 0 { self.before[right] := new } else { self.last[0] := new }
+        return none
+    }
+
+    proc read(): List {
+        alloc l := self.l
+        alloc n := length(l)
+        alloc i := 0
+        loop i < n {
+            alloc c := l[i]
+            if c > 96 and c != 126 or c >= 48 and c <= 57 or c >= 65 and c <= 90 or c == 32 {
+                append(self.words, c)
+                i += 1
+                continue
+            }
+            alloc to := i
+            if c == NEWLINE {
+                alloc blanks := 0
+                loop length(self.words) > 0 and self.words[-1] == 32 {
+                    list_pop(self.words)
+                    blanks += 1
+                }
+                self.add(blanks >= 2 ? "hard" : "soft", none)
+                to := i + 1
+                loop to < n and is_blank(l[to]) { to += 1 }
+            } elif c == 92 {
+                if i + 1 < n and l[i + 1] == NEWLINE {
+                    self.add("hard", none)
+                    to := i + 2
+                    loop to < n and is_blank(l[to]) { to += 1 }
+                } elif i + 1 < n and is_sign(l[i + 1]) {
+                    append(self.words, l[i + 1])
+                    to := i + 2
+                }
+            } elif c == 96 { to := self.code(i) } elif c == 42 or c == 95 or c == 126 { to := self.mark(i, c) } elif c == 91 {
+                append(self.brackets, {piece: self.add("words", [91]), at: i + 1, image: false, on: true, marks: length(self.marks)})
+                to := i + 1
+            } elif c == 33 {
+                if i + 1 < n and l[i + 1] == 91 {
+                    append(self.brackets, {piece: self.add("words", [33, 91]), at: i + 2, image: true, on: true, marks: length(self.marks)})
+                    to := i + 2
+                }
+            } elif c == 58 { to := self.address(i) } elif c == 93 { to := self.close(i) } elif c == 60 { to := self.angle(i) } elif c == 38 {
+                alloc e := entity_at(l, i)
+                if e != none {
+                    for k in e[0] { append(self.words, k) }
+                    to := e[1]
+                }
+            }
+            if to == i {
+                append(self.words, c)
+                to := i + 1
+            }
+            i := to
+        }
+        self.flush()
+        self.pair(0)
+        return self.tree(0)
+    }
+    proc code(at: Int): Int {
+        alloc l := self.l
+        alloc from := at
+        loop from < length(l) and l[from] == 96 { from += 1 }
+        alloc long := from - at
+        alloc i := from
+        loop i < length(l) {
+            if l[i] != 96 {
+                i += 1
+                continue
+            }
+            alloc k := i
+            loop k < length(l) and l[k] == 96 { k += 1 }
+            if k - i == long {
+                alloc text := [c == NEWLINE ? 32 : c for c in l[from:i]]
+                if length(text) > 1 and text[0] == 32 and text[-1] == 32 and length(trimmed(text)) > 0 { text := text[1:length(text) - 1] }
+                self.add("code", text)
+                return i + long
+            }
+            i := k
+        }
+        for k2 in 0..long { append(self.words, 96) }
+        return from
+    }
+    proc angle(at: Int): Int {
+        alloc l := self.l
+        alloc n := length(l)
+        # an address
+        alloc i := at + 1
+        loop i < n and l[i] > 32 and l[i] != 60 and l[i] != 62 { i += 1 }
+        if i < n and l[i] == 62 and i > at + 1 {
+            alloc inner := l[at + 1:i]
+            alloc colon := find(inner, [58], 0)
+            alloc fits := colon >= 2 and colon <= 32 and is_letter(inner[0])
+            if fits { for c in inner[:colon] { if not (is_letter(c) or is_digit(c) or c in [43, 45, 46]) { fits := false } } }
+            if fits or is_mail(inner) {
+                alloc p := self.add("link", {to: (fits ? "" : "mailto:") + text_of(inner), title: ""})
+                self.put(p, self.make("words", inner))
+                return i + 1
+            }
+        }
+        alloc end := tag_at(l, at)
+        if end == 0 { return at }
+        self.add("tag", l[at:end])
+        return end
+    }
+    # https://example.org: at the ":" the first word of it was read already
+    proc address(at: Int): Int {
+        alloc l := self.l
+        if not self.addresses or l[at + 1:at + 3] != [47, 47] { return at }
+        alloc n := length(self.words)
+        alloc from := n
+        loop from > 0 and is_letter(self.words[from - 1]) { from -= 1 }
+        if small(self.words[from:]) not in SCHEMES or from > 0 and is_digit(self.words[from - 1]) { return at }
+        alloc end := address_end(l, at + 3)
+        loop end > at and l[end - 1] == 42 { end -= 1 }
+        if end <= at + 3 { return at }
+        alloc text := [*self.words[from:], *l[at:end]]
+        self.words := self.words[:from]
+        alloc p := self.add("link", {to: text_of(text), title: "", auto: true})
+        self.put(p, self.make("words", text))
+        return end
+    }
+    proc mark(at: Int, c: Int): Int {
+        alloc l := self.l
+        alloc to := at
+        loop to < length(l) and l[to] == c { to += 1 }
+        alloc many := to - at
+        if c == 126 and many < 2 { return at }
+        alloc left := at == 0 ? 10 : l[at - 1]
+        alloc right := to >= length(l) ? 10 : l[to]
+        alloc [white_right, sign_right, white_left, sign_left] := [is_white(right), is_punctuation(right), is_white(left), is_punctuation(left)]
+        alloc begins := not white_right and (not sign_right or white_left or sign_left)
+        alloc ends := not white_left and (not sign_left or white_right or sign_right)
+        alloc opens := c == 95 ? begins and (not ends or sign_left) : begins
+        alloc closes := c == 95 ? ends and (not begins or sign_right) : ends
+        if c == 126 {
+            # one that is left over stands outside, on both sides
+            alloc odd := many % 2 == 1 ? self.add("words", [126]) : -1
+            for k in 0..many // 2 {
+                alloc p := self.add("words", [126, 126])
+                append(self.marks, {c: c, n: 2, long: 0, piece: p, opens: opens, closes: closes, odd: odd, more: k + 1 < many // 2})
+            }
+            return to
+        }
+        alloc p2 := self.add("words", l[at:to])
+        if opens or closes { append(self.marks, {c: c, n: many, long: many, piece: p2, opens: opens, closes: closes}) }
+        return to
+    }
+    # All that is between two runs of signs that belong together goes into one piece; for the marks from number `from` on, which are gone after it.
+    proc pair(from: Int) {
+        alloc bottom := {}             # for each sort of end: below which mark there is no beginning for it
+        alloc at := from
+        loop at < length(self.marks) {
+            alloc e := self.marks[at]
+            if e == none or not e.closes or e.n == 0 {
+                at += 1
+                continue
+            }
+            alloc sort := f"{e.c} {e.opens} {e.long % 3}"
+            alloc least := bottom[sort] ?? from
+            alloc k := at - 1
+            loop k >= least {
+                alloc o := self.marks[k]
+                if o != none and o.n > 0 and o.c == e.c and o.opens and not ((e.opens or o.closes) and e.long % 3 != 0 and (o.long + e.long) % 3 == 0) { break }
+                k -= 1
+            }
+            if k < least {
+                bottom[sort] := at
+                if not e.opens { self.marks[at] := none }
+                at += 1
+                continue
+            }
+            alloc b := self.marks[k]
+            alloc use := e.c == 126 or b.n >= 2 and e.n >= 2 ? 2 : 1
+            b.n -= use
+            e.n -= use
+            self.data[b.piece] := list_repeat(b.c, b.n)
+            self.data[e.piece] := list_repeat(e.c, e.n)
+            if e.c == 126 and e.odd >= 0 {
+                self.remove(e.odd)
+                self.put_after(e.piece, e.odd)
+                if e.more { self.marks[at + 1].odd := e.odd }
+            }
+            alloc [first, last] := [self.next[b.piece], self.before[e.piece]]
+            alloc kind := e.c == 126 ? "del" : (use == 2 ? "strong" : "em")
+            if first != e.piece { self.wrap(kind, none, first, last) }
+            for m in k + 1..at { self.marks[m] := none }
+            if b.n == 0 {
+                self.remove(b.piece)
+                self.marks[k] := none
+            }
+            if e.n == 0 {
+                self.remove(e.piece)
+                self.marks[at] := none
+                at += 1
+            }
+        }
+        self.marks := self.marks[:from]
+        return none
+    }
+    # "]" ends a link, a picture, or nothing.
+    proc close(at: Int): Int {
+        if length(self.brackets) == 0 { return at }
+        alloc l := self.l
+        alloc b := list_pop(self.brackets)
+        if not b.on { return at }
+        alloc found := none
+        alloc end := at + 1
+        if end < length(l) and l[end] == 40 {
+            # (address "title")
+            alloc i := over_blanks(l, end + 1)
+            alloc address := address_at(l, i)
+            if address != none {
+                alloc k := over_blanks(l, address[1])
+                alloc title := k > address[1] ? title_at(l, k) : none
+                if title != none { k := over_blanks(l, title[1]) }
+                if k < length(l) and l[k] == 41 {
+                    found := {to: address[0], title: title == none ? "" : title[0]}
+                    end := k + 1
+                }
+            }
+        }
+        if found == none {
+            # [text][name], [name][] or [name]
+            alloc stop := end < length(l) and l[end] == 91 ? label_end(l, end) : 0
+            alloc name := stop > end + 2 ? l[end + 1:stop - 1] : l[b.at:at]
+            if (stop > end + 2 or label_end(l, b.at - 1) == at + 1) and has_key(self.links, label(name)) {
+                found := self.links[label(name)]
+                if stop > 0 { end := stop }
+            }
+        }
+        if found == none { return at }
+        self.flush()
+        self.pair(b.marks)
+        alloc [first, last] := [self.next[b.piece], self.last[0]]
+        if first < 0 {
+            alloc p := self.make(b.image ? "image" : "link", found)
+            self.put(0, p)
+        } else { self.wrap(b.image ? "image" : "link", found, first, last) }
+        self.remove(b.piece)
+        # no link in a link
+        if not b.image { for o in self.brackets { if not o.image { o.on := false } } }
+        return end
+    }
+    proc tree(owner: Int): List {
+        alloc out := []
+        alloc p := self.first[owner]
+        loop p >= 0 {
+            alloc kind := self.kinds[p]
+            if kind == "words" {
+                if length(self.data[p]) > 0 {
+                    if length(out) > 0 and out[-1].kind == "words" { out[-1].text := [*out[-1].text, *self.data[p]] } else { append(out, {kind: "words", text: self.data[p]}) }
+                }
+            } elif kind == "code" or kind == "tag" { append(out, {kind: kind, text: self.data[p]}) } elif kind == "soft" or kind == "hard" { append(out, {kind: kind}) } else {
+                alloc d := {kind: kind, kids: self.tree(p)}
+                # an address in the text of a link is no link of its own
+                if kind == "link" { d.kids := without_links(d.kids) }
+                if self.data[p] != none {
+                    d.to := self.data[p].to
+                    d.title := self.data[p].title
+                }
+                append(out, d)
+            }
+            p := self.next[p]
+        }
+        return out
+    }
+}
+proc without_links(kids: List): List {
+    alloc out := []
+    for k in kids {
+        if k.kind == "link" { out := [*out, *k.kids] } else {
+            if has_key(k, "kids") { k.kids := without_links(k.kids) }
+            append(out, k)
+        }
+    }
+    return out
+}
+proc is_mail(l: List): Bool {
+    alloc at := find(l, [64], 0)
+    if at <= 0 or at == length(l) - 1 { return false }
+    for c in l[:at] { if not (is_letter(c) or is_digit(c) or c in [46, 33, 35, 36, 37, 38, 39, 42, 43, 47, 61, 63, 94, 95, 96, 123, 124, 125, 126, 45]) { return false } }
+    alloc long := 0
+    alloc last := 46
+    for c2 in l[at + 1:] {
+        if c2 == 46 {
+            if last == 46 or last == 45 { return false }
+            long := 0
+        } elif is_letter(c2) or is_digit(c2) or c2 == 45 and last != 46 { long += 1 } else { return false }
+        if long > 63 { return false }
+        last := c2
+    }
+    return last != 46 and last != 45
+}
+
+# Mail addresses that stand in a text without any signs: ada@example.org.
+proc with_mails(kids: List): List {
+    alloc out := []
+    for k in kids {
+        if k.kind == "link" or k.kind == "image" {
+            append(out, k)
+            continue
+        }
+        if k.kind != "words" {
+            if has_key(k, "kids") { k.kids := with_mails(k.kids) }
+            append(out, k)
+            continue
+        }
+        alloc l := k.text
+        alloc from := 0
+        alloc i := 0
+        loop i < length(l) {
+            alloc start := i
+            alloc end := 0
+            alloc before := ""
+            if l[i] == 64 {
+                loop start > from and (is_letter(l[start - 1]) or is_digit(l[start - 1]) or l[start - 1] in [46, 95, 45, 43]) { start -= 1 }
+                loop start < i and l[start] in [46, 45, 43] { start += 1 }
+                end := i + 1
+                loop end < length(l) and (is_letter(l[end]) or is_digit(l[end]) or l[end] == 46 or l[end] == 45) { end += 1 }
+                loop end > i and (l[end - 1] == 46 or l[end - 1] == 45) { end -= 1 }
+                if find(l[i:end], [46], 0) < 0 or not is_mail(l[start:end]) { end := 0 } elif start - from >= 7 and small(l[start - 7:start]) == "mailto:" { start -= 7 } else { before := "mailto:" }
+            }
+            if end == 0 {
+                i += 1
+                continue
+            }
+            if start > from { append(out, {kind: "words", text: l[from:start]}) }
+            append(out, {kind: "link", to: before + text_of(l[start:end]), title: "", kids: [{kind: "words", text: l[start:end]}]})
+            from := end
+            i := end
+        }
+        if from == 0 { append(out, k) } elif from < length(l) { append(out, {kind: "words", text: l[from:]}) }
+    }
+    return out
+}
+# Where an address ends whose name of a machine begins at `at`. Signs at its end belong to the text around it.
+proc address_end(l: List, at: Int): Int {
+    alloc n := length(l)
+    proc letter(c) { return is_letter(c) or is_digit(c) or c > 126 and not is_white(c) and not is_punctuation(c) }
+    alloc i := at
+    loop i < n and (letter(l[i]) or l[i] in [45, 46, 95, 64] or l[i] == 58 and i + 1 < n and is_digit(l[i + 1]) or l[i] == 37) { i += 1 }
+    loop i > at and l[i - 1] in [45, 46, 95, 64] { i -= 1 }
+    if i == at or i >= n or l[i] not in [47, 63, 35] { return i }
+    proc ends(k) { return k >= n or is_white(l[k]) }
+    # what is between a and b, from i on: where it ends, or 0
+    proc between(from, close) {
+        alloc k := from + 1
+        loop k < n and not is_white(l[k]) and l[k] != close { k += 1 }
+        return k < n and l[k] == close and k > from + (close == 34 or close == 39 ? 1 : 0) ? k + 1 : 0
+    }
+    alloc first := i
+    loop i < n and not is_white(l[i]) and l[i] not in [60, 62, 0xFF5C] {
+        alloc c := l[i]
+        if c == 40 or c == 91 or c == 123 or c == 34 {
+            alloc k := between(i, {"40": 41, "91": 93, "123": 125, "34": 34}[f"{c}"])
+            if k == 0 { break }
+            i := k
+        } elif c == 41 or c == 93 or c == 125 { break } elif c == 39 {
+            if i + 1 >= n or not (letter(l[i + 1]) or l[i + 1] == 45) { break }
+            i += 1
+        } elif c in [46, 33, 63] and i > first or c == 44 or c == 59 {
+            alloc k2 := i
+            loop k2 < n and l[k2] == c { k2 += 1 }
+            if ends(k2) or k2 - i > 1 and c != 46 and c != 33 { break }
+            i := k2
+        } else { i += 1 }
+    }
+    return i
+}
+
+# --- all of it --------------------------------------------------------------------------------------
+
+proc lines_of(text: String): List {
+    alloc out := []
+    alloc line := []
+    alloc last := 0
+    for c in utf8.cps(text) {
+        if c == 10 and last == 13 {
+            last := c
+            continue
+        }
+        last := c
+        if c == 10 or c == 13 {
+            append(out, line)
+            line := []
+        } else { append(line, c == 0 ? 0xFFFD : c) }
+    }
+    if length(line) > 0 { append(out, line) }
+    return out
+}
+# how: {addresses: true} makes links of addresses in the text. head: skip what is between two lines "---" at the very beginning.
+proc parse(text: String, how: Dict := {}): Dict {
+    alloc b := Blocks()
+    alloc lines := lines_of(text)
+    alloc from := (how.front ?? false) ? front_matter(lines) : 0
+    for i in from..length(lines) {
+        b.no := i
+        b.take(lines[i])
+    }
+    b.close_to(0, length(lines) - 1)
+    alloc links := (how.addresses ?? false)
+    proc read(l) {
+        alloc kids := Pieces(l, b.links, links).read()
+        return links ? with_mails(kids) : kids
+    }
+    proc walk(x) {
+        if x.kind == "text" or x.kind == "head" {
+            # blanks at the beginning of a line and at the end of the text do not count
+            alloc all := []
+            for i, l in x.lines {
+                if i > 0 { append(all, NEWLINE) }
+                alloc k := 0
+                loop k < length(l) and is_blank(l[k]) { k += 1 }
+                for c in l[k:] { append(all, c) }
+            }
+            x.kids := read(trimmed(all))
+            dict_delete(x, "lines")
+        } elif x.kind == "code" or x.kind == "html" {
+            x.text := text_of(joined(x.lines))
+            if x.kind == "code" and length(x.lines) > 0 { x.text := x.text + "\n" }
+            dict_delete(x, "lines")
+        } elif x.kind == "table" {
+            alloc rows := []
+            for i, l2 in x.lines {
+                alloc cells := cells_of(trimmed(l2))
+                append(rows, {kind: "row", line: x.line + (i == 0 ? 0 : i + 1), end: x.line + (i == 0 ? 0 : i + 1),
+                    kids: [{kind: "cell", align: a, kids: k3 < length(cells) ? read(trimmed(cells[k3])) : []} for k3, a in x.align]})
+            }
+            x.kids := rows
+            dict_delete(x, "lines")
+        } else { for k2 in x.kids { walk(k2) } }
+        return none
+    }
+    walk(b.root)
+    return b.root
+}
+# How many lines at the beginning are no text: between "---" and "---".
+proc front_matter(lines: List): Int {
+    if length(lines) == 0 or lines[0] != [45, 45, 45] { return 0 }
+    for i in 1..length(lines) { if trimmed(lines[i]) == [45, 45, 45] { return i + 1 } }
+    return 0
+}
+
+# The words alone, as for the text of a picture.
+proc plain(kids: List): String {
+    alloc out := []
+    for k in kids {
+        if k.kind == "words" or k.kind == "code" { append(out, text_of(k.text)) } elif k.kind == "soft" or k.kind == "hard" { append(out, "\n") } elif has_key(k, "kids") { append(out, plain(k.kids)) }
+    }
+    return list_join(out, "")
+}
