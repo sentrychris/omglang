@@ -21,7 +21,7 @@ look() {
     echo "On the screen:"
     tail -c 1500 $said
     # What the window that this is about has said (also in tests/sticks and tests/installer)
-    for more in /tmp/said-ada-locked /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents /tmp/said-films /tmp/said-software /tmp/said-settings /tmp/said-planned; do
+    for more in /tmp/said-ada-locked /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents /tmp/said-films /tmp/said-software /tmp/said-settings /tmp/said-planned /tmp/said-mail; do
         [ -e $more ] && echo "$more:" && tail -c 1500 $more
     done
     tail -n 5 /var/log/desktop.log
@@ -58,6 +58,12 @@ if [ -n "$again" ]; then
     printf '\120' | dd of=/dev/port bs=1 seek=767 conv=notrunc 2> /dev/null
     until_said 'button "Battery" = 80%'
     say battery
+    # The password of her mails opened with her own, so nobody is asked for it.
+    mails() { ada /bin/env XDG_RUNTIME_DIR=/run/user/1000 mail "$@" < /dev/null 2>&1; }
+    echo "Written in a terminal" | ada /bin/env XDG_RUNTIME_DIR=/run/user/1000 mail -s "after the restart" ada@example.org > /check/mails 2>&1
+    until mails -F | grep -q "after the restart"; do sleep 1; done
+    mails | sed 's/  */ /g; s/[0-9][0-9]:[0-9][0-9]/TIME/' >> /check/mails
+    say mails
     # Who sits at the computer may join a wireless network. It is there again after a rest.
     until_said 'button "Wi-Fi"'
     echo "a good password" | ada /bin/omg-wifi join Home > /check/wifi 2>&1
@@ -463,6 +469,28 @@ until grep -q 'slider "Place in the film" = 0:03' /tmp/said-films 2> /dev/null &
 say "playback ended"
 wait $film
 say "film closed"
+
+# Mails, from a server on the computer outside. She has the password kept, and writes to
+# herself.
+window=/tmp/said-mail
+ada /bin/sh -c 'mkdir -p /home/ada/.config/omg && cp /check/mail.toml /home/ada/.config/omg/mail.toml'
+ada /bin/env XDG_RUNTIME_DIR=/run/user/1000 OMG_OUTLINE=/tmp/said /bin/omg-mail &
+until_window 'dialog "Password"'
+until_window 'checkbox "Keep the password" \[checked\]'
+until_said 'button "\(Mail\|Inbox\).*\[pressed\]'
+say "mail password"
+until_window 'dialog "Is this the right server?"'
+say "mail server"
+until_window 'status "Up to date"'
+until_said 'button "Inbox.*\[pressed\]'
+say inbox
+until_window 'row "hello"'
+say "mail there"
+while ps -e -o args= | grep -q '^/bin/omg-mail$'; do sleep 0.2; done
+cp /home/ada/.config/omg/mail.toml /check/mail.after
+grep -r -l letterbox /home/ada > /check/mail.plain 2> /dev/null
+ls -l /home/ada/.local/share/omg/keys.json > /check/keys
+say "mail closed"
 
 # Pictures in memory that a program and the window server share, on a server of its own
 # (tests/desktop/shared.omg)
