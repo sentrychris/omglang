@@ -6,6 +6,7 @@
 import "std/crypto" as crypto
 import "engine.omg" as engine
 import "groups.omg" as groups
+import "tickets.omg" as tickets
 import "words.omg" as words
 
 alloc _NOTHING := to_bytes([])
@@ -24,6 +25,8 @@ alloc _NEW_START := 0x00FF              # "I know how to start over safely", as 
 #   rules       when visitors have to show a certificate: rules.check_client(ders) gives it as a
 #               Leaf (trust.omg) or raises
 #   versions    [13, 12] or one of them
+#   tickets     a Tickets (tickets.omg) if clients may come back quicker. Not for visitors with
+#               certificates: who they are would have to be in the ticket
 class Server extends engine.Engine {
     proc init(options: Dict) {
         self._start("client", "")
@@ -33,6 +36,8 @@ class Server extends engine.Engine {
         self._versions := has_key(options, "versions") ? options.versions : [13, 12]
         self.tell := has_key(options, "tell") ? options.tell : none
         self._script := words.Script()
+        self._tickets := self._rules == none and has_key(options, "tickets") ? options.tickets : none
+        self._wants_ticket := false
         self._state := "hello"
         self._ders := []
         self._leaf := none
@@ -41,7 +46,7 @@ class Server extends engine.Engine {
     }
 
     proc _forget() {
-        for name in ["_script", "_rules", "_identities", "_me", "_leaf", "_ders", "_secrets", "_first_hello", "_ours"] { self[name] := none }
+        for name in ["_script", "_rules", "_identities", "_me", "_leaf", "_ders", "_secrets", "_first_hello", "_ours", "_tickets"] { self[name] := none }
         return none
     }
 
@@ -52,8 +57,7 @@ class Server extends engine.Engine {
         match self._state {
             case "hello" {
                 if kind != 1 { self._wrong(kind, "its hello") }
-                self._script.add(raw)
-                self._client_hello(words.Reader(body))
+                self._client_hello(words.Reader(body), raw)
             }
             case "certificate" {
                 if kind != 11 { self._wrong(kind, "its certificate") }
@@ -75,7 +79,9 @@ class Server extends engine.Engine {
             case "finished" {
                 if kind != 20 { self._wrong(kind, "the end of the handshake") }
                 if not crypto.constant_time_eq(body, words.finished(self._suite.hash, self._secrets.client, self._script.sum())) { self._fail(51, _CHANGED, []) }
+                self._script.add(raw)
                 self._new_read_keys(words.traffic(self._suite, self._rd_secret))
+                if self._wants_ticket { self._give_ticket() }
                 self._done()
             }
             # TLS 1.2
@@ -108,7 +114,7 @@ class Server extends engine.Engine {
         return self._forget()
     }
 
-    proc _client_hello(r) {
+    proc _client_hello(r, raw: Bytes) {
         alloc legacy := r.n16()
         alloc random := r.take(32)
         alloc session := r.vec8()
@@ -132,15 +138,16 @@ class Server extends engine.Engine {
             alloc before := self._first_hello
             if version != 13 or before.random != random or before.session != session or before.suites != suites { self._broken(47, "another hello than before") }
         } else {
-            self.info := {version: version == 13 ? "TLS 1.3" : "TLS 1.2", cipher: "", protocol: none, certificate: none, host: self._host(ext)}
+            self.info := {version: version == 13 ? "TLS 1.3" : "TLS 1.2", cipher: "", protocol: none, certificate: none, resumed: false, host: self._host(ext)}
         }
         alloc schemes := has_key(ext, "13") ? words.Reader(ext["13"]).numbers16() : []
         alloc offered := has_key(ext, "10") ? words.Reader(ext["10"]).numbers16() : version == 12 ? [23] : []
         self._staple := has_key(ext, "5") and length(ext["5"]) > 0 and ext["5"][0] == 1
         if version == 13 {
             for name in ["13", "10", "51"] { if not has_key(ext, name) { self._broken(109, "extension " + name) } }
-            return self._hello13(random, session, suites, ext, schemes, offered)
+            return self._hello13(random, session, suites, ext, schemes, offered, raw)
         }
+        self._script.add(raw)
         return self._hello12(random, suites, ext, schemes, offered)
     }
 
@@ -198,7 +205,7 @@ class Server extends engine.Engine {
 
     # --- TLS 1.3 -------------------------------------------------------------------------------------
 
-    proc _hello13(random: Bytes, session: Bytes, suites: [Int], ext: Dict, schemes: [Int], offered: [Int]) {
+    proc _hello13(random: Bytes, session: Bytes, suites: [Int], ext: Dict, schemes: [Int], offered: [Int], raw: Bytes) {
         self.version := 13
         alloc id := 0
         for one in words.ORDER { if id == 0 and one in suites and words.suite(one).version == 13 { id := one } }
@@ -217,6 +224,9 @@ class Server extends engine.Engine {
         }
         alloc group := 0
         for one in groups.ORDER { if group == 0 and has_key(shares, "" + one) { group := one } }
+        # It counts what was said before this hello, and part of it.
+        alloc before := self._came_back(ext, raw)
+        self._script.add(raw)
         if self._retried {
             if length(shares) != 1 or group != self._group { self._broken(47, "another key than it was asked for") }
         } elif group == 0 {
@@ -225,34 +235,88 @@ class Server extends engine.Engine {
             return self._ask_again(random, session, suites, id, group)
         }
         self._script.choose(self._suite.hash)
-        if not self._choose(schemes, offered, []) { self._nothing_common() }
+        if before == none and not self._choose(schemes, offered, []) { self._nothing_common() }
         self.info.protocol := self._protocol(ext)
         alloc answer := groups.answer(group, shares["" + group])
         if answer == none { self._broken(47, "a key that cannot be one") }
-        self._server_hello(random_bytes(32), session, id, words.extension(43, to_bytes([3, 4])) + words.extension(51, words.u16(group) + words.vec16(answer[0])))
+        self._server_hello(random_bytes(32), session, id, words.extension(43, to_bytes([3, 4])) + words.extension(51, words.u16(group) + words.vec16(answer[0])) + (before == none ? _NOTHING : words.extension(41, words.u16(before[0]))))
         if length(session) > 0 and not self._retried { self._change() }
         alloc hash := self._suite.hash
-        self._secrets := words.handshake_secrets(hash, answer[1], none, self._script.sum())
+        self._secrets := words.handshake_secrets(hash, answer[1], before == none ? none : before[1], self._script.sum())
         self._new_read_keys(words.traffic(self._suite, self._secrets.client))
         self._new_write_keys(words.traffic(self._suite, self._secrets.server))
         alloc more := self.info.host != "" ? words.extension(0, _NOTHING) : _NOTHING
         if self.info.protocol != none { more := more + words.extension(16, words.vec16(words.vec8(string_bytes(self.info.protocol)))) }
         self._say(8, words.vec16(more))
         if self._rules != none { self._say(13, to_bytes([0]) + words.vec16(words.extension(13, words.vec16(words.numbers16(words.SCHEMES))))) }
-        alloc me := self._me
-        alloc list_of := []
-        for i, der in me.chain {
-            alloc about := i == 0 and self._staple and me.staple != none ? words.extension(5, to_bytes([1]) + words.vec24(me.staple)) : _NOTHING
-            append(list_of, words.vec24(der) + words.vec16(about))
-        }
-        self._say(11, to_bytes([0]) + words.vec24(words.joined(list_of)))
-        self._say(15, words.u16(self._scheme) + words.vec16(me.sign(self._scheme, words.to_sign("server", self._script.sum()))))
+        if before == none { self._show_certificate() } else { self.info.resumed := true }
         self._say(20, words.finished(hash, self._secrets.server, self._script.sum()))
         alloc data := words.data_secrets(hash, self._secrets.main, self._script.sum())
         self._wr_secret := data.server
         self._rd_secret := data.client
         self._new_write_keys(words.traffic(self._suite, data.server))
         self._state := self._rules == none ? "finished" : "certificate"
+        return none
+    }
+
+    proc _show_certificate() {
+        alloc me := self._me
+        alloc all := []
+        for i, der in me.chain {
+            alloc about := i == 0 and self._staple and me.staple != none ? words.extension(5, to_bytes([1]) + words.vec24(me.staple)) : _NOTHING
+            append(all, words.vec24(der) + words.vec16(about))
+        }
+        self._say(11, to_bytes([0]) + words.vec24(words.joined(all)))
+        self._say(15, words.u16(self._scheme) + words.vec16(me.sign(self._scheme, words.to_sign("server", self._script.sum()))))
+        return none
+    }
+
+    # A client that has a ticket: [the number of the one that we take, its secret], or none.
+    proc _came_back(ext: Dict, raw: Bytes): List? {
+        if has_key(ext, "45") { self._wants_ticket := self._tickets != none and 1 in words.Reader(ext["45"]).vec8() }
+        if not has_key(ext, "41") { return none }
+        if not has_key(ext, "45") { self._broken(109, "extension 45") }
+        alloc last := ""
+        for id in ext { last := id }
+        if last != "41" { self._broken(47, "a ticket that is not the last extension") }
+        alloc r := words.Reader(ext["41"])
+        alloc list := words.Reader(r.vec16())
+        # What is signed goes until here.
+        alloc cut := length(raw) - r.left()
+        alloc proofs := words.Reader(r.vec16())
+        r.end_here()
+        alloc [shown, binders] := [[], []]
+        loop not list.over() {
+            append(shown, list.vec16())
+            list.take(4)            # how old it says that the ticket is: only for early data
+        }
+        loop not proofs.over() { append(binders, proofs.vec8()) }
+        if length(shown) == 0 or length(shown) != length(binders) { self._broken(47, "tickets without a proof") }
+        if not self._wants_ticket { return none }
+        alloc hash := self._suite.hash
+        for i, ticket in shown {
+            # One or two are what clients send.
+            if i == 4 { break }
+            alloc state := self._tickets.open(ticket)
+            if state == none { continue }
+            alloc t := words.Reader(state)
+            # A ticket is good for the name it was given for, and with the same hash.
+            if bytes_to_string(t.vec8()) != hash or bytes_to_string(t.vec8()) != self.info.host { continue }
+            alloc secret := t.vec8()
+            if not crypto.constant_time_eq(binders[i], words.binder(hash, secret, self._script.sum_with(hash, raw[:cut]))) { self._fail(51, _CHANGED, []) }
+            return [i, secret]
+        }
+        return none
+    }
+
+    proc _give_ticket() {
+        alloc hash := self._suite.hash
+        alloc nonce := random_bytes(8)
+        alloc secret := words.next_secret(hash, self._secrets.main, self._script.sum(), nonce)
+        alloc ticket := self._tickets.seal(words.vec8(string_bytes(hash)) + words.vec8(string_bytes(self.info.host)) + words.vec8(secret))
+        alloc life := tickets.LIFE_MS // 1000
+        self._say(4, words.u16(life >> 16) + words.u16(life & 0xFFFF) + random_bytes(4) + words.vec8(nonce) + words.vec16(ticket) + to_bytes([0, 0]))
+        self._flush()
         return none
     }
 
