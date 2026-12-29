@@ -158,6 +158,8 @@ bad_program "duplicate static field"     'class A { static alloc x := 1\nstatic 
 bad_program "duplicate class member"     'class A { alloc x := 1\nproc x() {} }\n' "Duplicate member 'x'"
 bad_program "duplicate top-level class"  'class A {}\nclass A {}\n'             "already declared"
 bad_program "duplicate top-level proc"   'proc f() { return 1 }\nproc f() { return 2 }\n' "already declared"
+bad_program "a proc in both branches"    'if 1 in [1] { proc f() { return 1 } } else { proc f() { return 2 } }\n' "already declared"
+bad_program "a proc again in a block"    'proc f() { return 1 }\nfor i in 0..2 { proc f() { return 2 } }\n' "already declared"
 bad_program "invalid stmt in class body" 'class A { emit 1 }\n'                 "Only 'alloc', 'proc', and 'static' declarations are allowed in a class body"
 bad_program "bad static in class body"   'class A { static emit 1 }\n'          "Expected 'alloc' or 'proc' after 'static' in class body"
 bad_program "a type that is not there"   'proc f(x: ) { return x }\n'          "Expected a type"
@@ -248,6 +250,12 @@ shown "a name the compiler finds later" 'alloc count := 1\nproc f(a) { return a 
       |       ^^^^^
   1:7 | alloc count := 1
       |       ^^^^^ it is declared here first"
+shown "a proc in both branches" 'proc f(a: {Int}): {Int} { alloc sep := 1 return a }\nif f({}) == {} {\n    proc sep() { return 1 }\n} else { proc sep() { return sep() } }\n' \
+"SyntaxError: 'sep' is already declared at the top level on line 4 in FILE
+  4:15 | } else { proc sep() { return sep() } }
+       |               ^^^
+  3:10 |     proc sep() { return 1 }
+       |          ^^^ it is declared here first"
 shown "words of other languages" 'while true {\n    emit 1\n}\nfunction f(x) {\n}\nretrun 5\n' \
 "SyntaxError: Unexpected token 'true' on line 1 in FILE
   1:7 | while true {
