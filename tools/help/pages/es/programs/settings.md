@@ -1,4 +1,4 @@
-<!-- Translated from English page a9a9cec5. -->
+<!-- Translated from English page f7c98521. -->
 
 # Configuración
 
@@ -19,6 +19,7 @@ red y las personas.
   micrófono, cuál es y qué programas están escuchando
 - **Red**: cómo está conectado el equipo, y las redes inalámbricas; la dirección viene del
   router, o la escribe usted
+- **Bluetooth**: qué teclados y ratones sin cable conoce este equipo, y otros que están cerca
 - **Cortafuegos**: quién puede llamar a este equipo, y a quién se ha rechazado últimamente. «Dejar entrar…» hace
   una regla de uno de ellos
 - **Acceso remoto**: si otros pueden iniciar sesión aquí con [ssh](../commands/ssh.md), quién, desde dónde y con qué
