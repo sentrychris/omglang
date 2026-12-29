@@ -328,6 +328,374 @@ function omg__omg_digest(what, state, data, from, count) {
     return null;
 }
 
+// ---- Ciphers -----------------------------------------------------------
+//
+// _omg_cipher(what, context, data, from, count), for std/crypto: `count` bytes of `data` are
+// enciphered, deciphered, sealed or opened in place. src/runtime/x64/ciphers.omg says what
+// `what` is and what the first 32 bytes of the context are; 256 means nothing here. What
+// else belongs to a key is an object that the byte list has with it.
+//
+// AES is worked out with steps of logic, for two blocks at once, whose bits with the same number
+// lie in one word: a table would have to be looked into at places that depend on the key. The order
+// of the bits is that of BearSSL's aes_ct (Thomas Pornin), the steps for the table are those of
+// Boyar and Peralta (2009). Where Node.js has AES of its own, long pieces go there.
+const _OMG_AES_CTX = 1992;
+
+// The table of AES without the xor with 0x63 at its end: that is in the keys.
+function _omg_aes_table(q) {
+    const x0 = q[7], x1 = q[6], x2 = q[5], x3 = q[4], x4 = q[3], x5 = q[2], x6 = q[1], x7 = q[0];
+    const y14 = x3 ^ x5, y13 = x0 ^ x6, y9 = x0 ^ x3, y8 = x0 ^ x5, t0 = x1 ^ x2, y1 = t0 ^ x7, y4 = y1 ^ x3;
+    const y12 = y13 ^ y14, y2 = y1 ^ x0, y5 = y1 ^ x6, y3 = y5 ^ y8, t1 = x4 ^ y12, y15 = t1 ^ x5;
+    const y20 = t1 ^ x1, y6 = y15 ^ x7, y10 = y15 ^ t0, y11 = y20 ^ y9, y7 = x7 ^ y11, y17 = y10 ^ y11;
+    const y19 = y10 ^ y8, y16 = t0 ^ y11, y21 = y13 ^ y16, y18 = x0 ^ y16, t2 = y12 & y15;
+    const t4 = (y3 & y6) ^ t2, t6 = (y4 & x7) ^ t2, t7 = y13 & y16, t9 = (y5 & y1) ^ t7;
+    const t11 = (y2 & y7) ^ t7, t12 = y9 & y11, t14 = (y14 & y17) ^ t12, t16 = (y8 & y10) ^ t12;
+    const t21 = (t4 ^ t14) ^ y20, t22 = (t6 ^ t16) ^ y19, t23 = (t9 ^ t14) ^ y21, t24 = (t11 ^ t16) ^ y18;
+    const t25 = t21 ^ t22, t26 = t21 & t23, t27 = t24 ^ t26, t29 = (t25 & t27) ^ t22, t30 = t23 ^ t24;
+    const t31 = t22 ^ t26, t33 = (t31 & t30) ^ t24, t34 = t23 ^ t33, t35 = t27 ^ t33, t36 = t24 & t35;
+    const t37 = t36 ^ t34, t38 = t27 ^ t36, t40 = t25 ^ (t29 & t38), t41 = t40 ^ t37, t42 = t29 ^ t33;
+    const t43 = t29 ^ t40, t44 = t33 ^ t37, t45 = t42 ^ t41, z0 = t44 & y15, z1 = t37 & y6, z2 = t33 & x7;
+    const z3 = t43 & y16, z4 = t40 & y1, z5 = t29 & y7, z6 = t42 & y11, z7 = t45 & y17, z8 = t41 & y10;
+    const z9 = t44 & y12, z10 = t37 & y3, z11 = t33 & y4, z12 = t43 & y13, z13 = t40 & y5, z14 = t29 & y2;
+    const z15 = t42 & y9, z16 = t45 & y14, z17 = t41 & y8, t46 = z15 ^ z16, t47 = z10 ^ z11, t48 = z5 ^ z13;
+    const t49 = z9 ^ z10, t50 = z2 ^ z12, t51 = z2 ^ z5, t52 = z7 ^ z8, t53 = z0 ^ z3, t54 = z6 ^ z7;
+    const t55 = z16 ^ z17, t56 = z12 ^ t48, t57 = t50 ^ t53, t58 = z4 ^ t46, t59 = z3 ^ t54, t60 = t46 ^ t57;
+    const t61 = z14 ^ t57, t62 = t52 ^ t58, t63 = t49 ^ t58, t64 = z4 ^ t59, t65 = t61 ^ t62, t66 = z1 ^ t63;
+    const s0 = t59 ^ t63, s6 = t56 ^ t62, s7 = t48 ^ t60, t67 = t64 ^ t65, s3 = t53 ^ t66, s4 = t51 ^ t66;
+    const s5 = t47 ^ t65, s1 = t64 ^ s3, s2 = t55 ^ t67;
+    q[0] = s7; q[1] = s6; q[2] = s5; q[3] = s4; q[4] = s3; q[5] = s2; q[6] = s1; q[7] = s0;
+}
+
+function _omg_aes_straight(q) {
+    const [a, b, c, d, e, f, g, h] = q;
+    q[0] = h ^ f ^ c; q[1] = a ^ g ^ d; q[2] = b ^ h ^ e; q[3] = c ^ a ^ f;
+    q[4] = d ^ b ^ g; q[5] = e ^ c ^ h; q[6] = f ^ d ^ a; q[7] = g ^ e ^ b;
+}
+
+function _omg_aes_shift(q, back) {
+    for (let i = 0; i < 8; i++) {
+        const x = q[i];
+        q[i] = back
+            ? x & 0xFF | (x & 0x3F00) << 2 | (x & 0xC000) >>> 6 | (x & 0xF0000) << 4 | (x & 0xF00000) >>> 4 | (x & 0x3000000) << 6 | (x & 0xFC000000) >>> 2
+            : x & 0xFF | (x & 0xFC00) >>> 2 | (x & 0x300) << 6 | (x & 0xF0000) << 4 | (x & 0xF00000) >>> 4 | (x & 0xC0000000) >>> 6 | (x & 0x3F000000) << 2;
+    }
+}
+
+function _omg_aes_mix(q) {
+    const [a, b, c, d, e, f, g, h] = q;
+    const an = a >>> 8 | a << 24, bn = b >>> 8 | b << 24, cn = c >>> 8 | c << 24, dn = d >>> 8 | d << 24;
+    const en = e >>> 8 | e << 24, fn = f >>> 8 | f << 24, gn = g >>> 8 | g << 24, hn = h >>> 8 | h << 24;
+    const at = a ^ an, bt = b ^ bn, ct = c ^ cn, dt = d ^ dn, et = e ^ en, ft = f ^ fn, gt = g ^ gn, ht = h ^ hn;
+    q[0] = ht ^ an ^ (at >>> 16 | at << 16);
+    q[1] = at ^ ht ^ bn ^ (bt >>> 16 | bt << 16);
+    q[2] = bt ^ cn ^ (ct >>> 16 | ct << 16);
+    q[3] = ct ^ ht ^ dn ^ (dt >>> 16 | dt << 16);
+    q[4] = dt ^ ht ^ en ^ (et >>> 16 | et << 16);
+    q[5] = et ^ fn ^ (ft >>> 16 | ft << 16);
+    q[6] = ft ^ gn ^ (gt >>> 16 | gt << 16);
+    q[7] = gt ^ hn ^ (ht >>> 16 | ht << 16);
+}
+
+// The same backwards is the same forwards after this.
+function _omg_aes_unmix(q) {
+    const d = q.map((v) => v ^ (v >>> 16 | v << 16));
+    q[0] ^= d[6]; q[1] ^= d[6] ^ d[7]; q[2] ^= d[0] ^ d[7]; q[3] ^= d[1] ^ d[6];
+    q[4] ^= d[2] ^ d[6] ^ d[7]; q[5] ^= d[3] ^ d[7]; q[6] ^= d[4]; q[7] ^= d[5];
+}
+
+// Eight words of two blocks <-> eight with a bit of each of their bytes.
+function _omg_aes_places(q) {
+    for (let step = 1, mask = 0x55555555; step < 8; step <<= 1, mask = step === 2 ? 0x33333333 : 0x0F0F0F0F) {
+        for (let i = 0; i < 8; i++) {
+            if (i & step) continue;
+            const t = (q[i] >>> step ^ q[i + step]) & mask;
+            q[i + step] ^= t;
+            q[i] ^= t << step;
+        }
+    }
+}
+
+// The blocks of the words w: 0 2 4 6 are the first, 1 3 5 7 the second.
+function _omg_aes_two(keys, rounds, q, back) {
+    let k = back ? 8 * rounds : 0;
+    const way = back ? -8 : 8;
+    _omg_aes_places(q);
+    for (let i = 0; i < 8; i++) q[i] ^= keys[k + i];
+    for (let r = 1; r <= rounds; r++) {
+        k += way;
+        _omg_aes_shift(q, back);
+        if (back) { _omg_aes_straight(q); _omg_aes_table(q); _omg_aes_straight(q); } else _omg_aes_table(q);
+        if (!back && r < rounds) _omg_aes_mix(q);
+        for (let i = 0; i < 8; i++) q[i] ^= keys[k + i];
+        if (back && r < rounds) { _omg_aes_unmix(q); _omg_aes_mix(q); }
+    }
+    _omg_aes_places(q);
+}
+
+// `w` has whole blocks as words, the lowest byte first; an odd one is done with an empty one.
+function _omg_aes_words(c, w, n, back) {
+    const q = c.work;
+    for (let i = 0; i < n; i += 2) {
+        for (let k = 0; k < 4; k++) {
+            q[2 * k] = w[4 * i + k];
+            q[2 * k + 1] = i + 1 < n ? w[4 * i + 4 + k] : 0;
+        }
+        _omg_aes_two(c.keys, c.rounds, q, back);
+        for (let k = 0; k < 4; k++) {
+            w[4 * i + k] = q[2 * k];
+            if (i + 1 < n) w[4 * i + 4 + k] = q[2 * k + 1];
+        }
+    }
+    q.fill(0);
+}
+
+function _omg_words_in(b, p, n) {
+    const w = new Int32Array(n);
+    for (let i = 0; i < n; i++, p += 4) w[i] = b[p] | b[p + 1] << 8 | b[p + 2] << 16 | b[p + 3] << 24;
+    return w;
+}
+function _omg_words_out(w, b, p, n) {
+    for (let i = 0; i < n; i++, p += 4) {
+        const v = w[i];
+        b[p] = v; b[p + 1] = v >> 8; b[p + 2] = v >> 16; b[p + 3] = v >> 24;
+    }
+}
+
+function _omg_aes_blocks(c, b, p, n, back) {
+    const w = _omg_words_in(b, p, 4 * n);
+    _omg_aes_words(c, w, n, back);
+    _omg_words_out(w, b, p, 4 * n);
+}
+
+function _omg_aes_word(w) {
+    const q = new Int32Array(8);
+    q[0] = w;
+    _omg_aes_places(q);
+    _omg_aes_table(q);
+    _omg_aes_places(q);
+    return q[0] ^ 0x63636363;
+}
+
+function _omg_aes_key(state, b, p, count) {
+    const words = count / 4, rounds = words + 6, keys = new Int32Array(8 * (rounds + 1));
+    const w = new Int32Array(4 * (rounds + 1));
+    w.set(_omg_words_in(b, p, words));
+    for (let i = words, more = 1; i < w.length; i++) {
+        let v = w[i - 1];
+        if (i % words === 0) {
+            v = _omg_aes_word(v >>> 8 | v << 24) ^ more;
+            more = more << 1 ^ (more >> 7) * 0x11B;
+        } else if (words === 8 && i % words === 4) v = _omg_aes_word(v);
+        w[i] = w[i - words] ^ v;
+    }
+    for (let r = 0; r <= rounds; r++) {
+        const q = new Int32Array(8);
+        for (let k = 0; k < 4; k++) q[2 * k] = q[2 * k + 1] = w[4 * r + k];
+        _omg_aes_places(q);
+        for (let i = 0; i < 8; i++) keys[8 * r + i] = r > 0 && 0x63 >> i & 1 ? ~q[i] : q[i];
+    }
+    state.a.fill(0, 0, state.n);
+    const c = { rounds, keys, work: new Int32Array(8), hash: null, extra: null, key: b.slice(p, p + count) };
+    // The key of GCM's hash is 16 zeros, enciphered.
+    const h = new Uint8Array(16);
+    _omg_aes_blocks(c, h, 0, 1, false);
+    c.hash = _omg_ghash_parts(_omg_be32(h, 12), _omg_be32(h, 8), _omg_be32(h, 4), _omg_be32(h, 0), new Int32Array(18));
+    state.cipher = c;
+}
+
+function _omg_be32(b, p) { return b[p] << 24 | b[p + 1] << 16 | b[p + 2] << 8 | b[p + 3]; }
+function _omg_put_be32(b, p, v) { b[p] = v >> 24; b[p + 1] = v >> 16; b[p + 2] = v >> 8; b[p + 3] = v; }
+function _omg_xor_bytes(to, p, from, q, n) { for (let i = 0; i < n; i++) to[p + i] ^= from[q + i]; }
+
+// The enciphered count over the bytes. All 128 bits count.
+function _omg_aes_count(c, s, b, p, count) {
+    const at = [0, 4, 8, 12].map((i) => _omg_be32(s, i));
+    for (; count > 0; count -= 512, p += 512) {
+        const some = Math.min(count, 512), n = some + 15 >> 4, w = new Int32Array(4 * n);
+        for (let i = 0; i < n; i++) {
+            for (let k = 0; k < 4; k++) {
+                const v = at[k];
+                w[4 * i + k] = v >>> 24 | v >>> 8 & 0xFF00 | v << 8 & 0xFF0000 | v << 24;
+            }
+            for (let k = 3; k >= 0; k--) {
+                at[k] = at[k] + 1 | 0;
+                if (at[k] !== 0) break;
+            }
+        }
+        _omg_aes_words(c, w, n, false);
+        const whole = some >> 2;
+        for (let i = 0, q = p; i < whole; i++, q += 4) {
+            const v = w[i];
+            b[q] ^= v; b[q + 1] ^= v >> 8; b[q + 2] ^= v >> 16; b[q + 3] ^= v >> 24;
+        }
+        for (let i = 4 * whole; i < some; i++) b[p + i] ^= w[i >> 2] >> 8 * (i & 3);
+    }
+    for (let k = 0; k < 4; k++) _omg_put_be32(s, 4 * k, at[k]);
+}
+
+function _omg_aes_chain(c, s, b, p, n, write) {
+    for (; n > 0; n--, p += 16) {
+        _omg_xor_bytes(s, 16, b, p, 16);
+        _omg_aes_blocks(c, s, 16, 1, false);
+        if (write) b.set(s.subarray(16, 32), p);
+    }
+}
+
+function _omg_aes_unchain(c, s, b, p, n) {
+    for (; n > 0; n -= 32, p += 512) {
+        const some = 16 * Math.min(n, 32), kept = b.slice(p, p + some);
+        _omg_aes_blocks(c, b, p, some / 16, true);
+        _omg_xor_bytes(b, p, s, 16, 16);
+        _omg_xor_bytes(b, p + 16, kept, 0, some - 16);
+        s.set(kept.subarray(some - 16), 16);
+    }
+}
+
+function _omg_aes_xts(c, s, b, p, n, back) {
+    const t = _omg_words_in(s, 0, 4);
+    for (; n > 0; n -= 32, p += 512) {
+        const some = 4 * Math.min(n, 32), w = _omg_words_in(b, p, some), tweaks = new Int32Array(some);
+        for (let i = 0; i < some; i += 4) {
+            tweaks.set(t, i);
+            const over = t[3] >> 31;
+            t[3] = t[3] << 1 | t[2] >>> 31;
+            t[2] = t[2] << 1 | t[1] >>> 31;
+            t[1] = t[1] << 1 | t[0] >>> 31;
+            t[0] = t[0] << 1 ^ over & 0x87;
+        }
+        for (let i = 0; i < some; i++) w[i] ^= tweaks[i];
+        _omg_aes_words(c, w, some / 4, back);
+        for (let i = 0; i < some; i++) w[i] ^= tweaks[i];
+        _omg_words_out(w, b, p, some);
+    }
+    _omg_words_out(t, s, 0, 4);
+}
+
+// The lower half of a product without carries. In each part of the numbers only every fourth bit is
+// used, so no carry gets to the next one that counts. The upper half is the lower one of both
+// turned round. (As in BearSSL's ghash_ctmul32.)
+function _omg_product_low(a, b) {
+    const a0 = a & 0x11111111, a1 = a & 0x22222222, a2 = a & 0x44444444, a3 = a & 0x88888888;
+    const b0 = b & 0x11111111, b1 = b & 0x22222222, b2 = b & 0x44444444, b3 = b & 0x88888888;
+    return (Math.imul(a0, b0) ^ Math.imul(a1, b3) ^ Math.imul(a2, b2) ^ Math.imul(a3, b1)) & 0x11111111 |
+        (Math.imul(a0, b1) ^ Math.imul(a1, b0) ^ Math.imul(a2, b3) ^ Math.imul(a3, b2)) & 0x22222222 |
+        (Math.imul(a0, b2) ^ Math.imul(a1, b1) ^ Math.imul(a2, b0) ^ Math.imul(a3, b3)) & 0x44444444 |
+        (Math.imul(a0, b3) ^ Math.imul(a1, b2) ^ Math.imul(a2, b1) ^ Math.imul(a3, b0)) & 0x88888888;
+}
+function _omg_bits_back(v) {
+    v = (v & 0x55555555) << 1 | v >>> 1 & 0x55555555;
+    v = (v & 0x33333333) << 2 | v >>> 2 & 0x33333333;
+    v = (v & 0x0F0F0F0F) << 4 | v >>> 4 & 0x0F0F0F0F;
+    return v >>> 24 | v >>> 8 & 0xFF00 | v << 8 & 0xFF0000 | v << 24;
+}
+
+// The nine sums of four words (the lowest first) that Karatsuba's way multiplies, and the same turned round.
+function _omg_ghash_parts(a, b, c, d, out) {
+    for (let i = 0; i < 18; i += 9) {
+        out[i] = a; out[i + 1] = b; out[i + 2] = a ^ b;
+        out[i + 3] = c; out[i + 4] = d; out[i + 5] = c ^ d;
+        out[i + 6] = a ^ c; out[i + 7] = b ^ d; out[i + 8] = a ^ b ^ c ^ d;
+        a = _omg_bits_back(a); b = _omg_bits_back(b); c = _omg_bits_back(c); d = _omg_bits_back(d);
+    }
+    return out;
+}
+
+// GCM's hash: the bytes go into the sum, with zeros behind them up to a whole block.
+function _omg_ghash(c, s, b, p, count) {
+    let y3 = _omg_be32(s, 16), y2 = _omg_be32(s, 20), y1 = _omg_be32(s, 24), y0 = _omg_be32(s, 28);
+    const h = c.hash, y = new Int32Array(18), low = new Int32Array(9), high = new Int32Array(9), z = new Int32Array(8);
+    for (; count > 0; count -= 16, p += 16) {
+        if (count < 16) {
+            const last = new Uint8Array(16);
+            last.set(b.subarray(p, p + count));
+            b = last;
+            p = 0;
+        }
+        _omg_ghash_parts(y0 ^ _omg_be32(b, p + 12), y1 ^ _omg_be32(b, p + 8), y2 ^ _omg_be32(b, p + 4), y3 ^ _omg_be32(b, p), y);
+        for (let i = 0; i < 9; i++) {
+            low[i] = _omg_product_low(y[i], h[i]);
+            high[i] = _omg_bits_back(_omg_product_low(y[i + 9], h[i + 9])) >>> 1;
+        }
+        // Four words from each three of them: those of the lower half, the upper one, and both in the middle.
+        for (let i = 0; i < 9; i += 3) {
+            low[i + 2] ^= low[i] ^ low[i + 1] ^ high[i];
+            high[i + 2] ^= high[i] ^ high[i + 1] ^ low[i + 1];
+        }
+        z[0] = low[0]; z[1] = low[2]; z[2] = high[2]; z[3] = high[1];
+        z[4] = low[3]; z[5] = low[5]; z[6] = high[5]; z[7] = high[4];
+        const m0 = low[6] ^ z[0] ^ z[4], m1 = low[8] ^ z[1] ^ z[5], m2 = high[8] ^ z[2] ^ z[6], m3 = high[7] ^ z[3] ^ z[7];
+        z[2] ^= m0; z[3] ^= m1; z[4] ^= m2; z[5] ^= m3;
+        for (let i = 7; i > 0; i--) z[i] = z[i] << 1 | z[i - 1] >>> 31;
+        z[0] <<= 1;
+        for (let i = 0; i < 4; i++) {
+            const v = z[i];
+            z[i + 4] ^= v ^ v >>> 1 ^ v >>> 2 ^ v >>> 7;
+            z[i + 3] ^= v << 31 ^ v << 30 ^ v << 25;
+        }
+        y0 = z[4]; y1 = z[5]; y2 = z[6]; y3 = z[7];
+    }
+    _omg_put_be32(s, 16, y3); _omg_put_be32(s, 20, y2); _omg_put_be32(s, 24, y1); _omg_put_be32(s, 28, y0);
+}
+
+function _omg_gcm_tag(c, s, count) {
+    const work = new Uint8Array(16);
+    _omg_put_be32(work, 0, Math.floor(c.extra / 0x20000000));
+    _omg_put_be32(work, 4, c.extra << 3);
+    _omg_put_be32(work, 8, Math.floor(count / 0x20000000));
+    _omg_put_be32(work, 12, count << 3);
+    _omg_ghash(c, s, work, 0, 16);
+    _omg_put_be32(s, 12, 1);
+    work.set(s.subarray(0, 16));
+    _omg_aes_blocks(c, work, 0, 1, false);
+    _omg_xor_bytes(s, 16, work, 0, 16);
+}
+
+function omg__omg_cipher(what, state, data, from, count) {
+    if (!omg_is_int(what) || !(state instanceof OmgBytes) || !(data instanceof OmgBytes) || !omg_is_int(from) || !omg_is_int(count)) {
+        omg_panic('TypeError', '_omg_cipher() expects (int, byte list, byte list, int, int)');
+    }
+    const op = Number(what) & 255, c = state.cipher, n = data.n;
+    let fits = state.n === _OMG_AES_CTX && from >= 0 && count >= 0 && from <= n && count <= n - Number(from);
+    if (fits) {
+        if (op === 1) fits = count == 16 || count == 24 || count == 32;
+        else if (!c) fits = false;
+        else if (op === 11 || op === 12) fits = n - Number(from) - Number(count) >= 16;
+        else if (op !== 4 && op !== 10) fits = (Number(count) & 15) === 0 && op >= 2 && op <= 9;
+    }
+    if (!fits) omg_panic('ValueError', '_omg_cipher(): this does not fit together');
+    const s = state.a, b = data.a, p = Number(from), size = Number(count);
+    switch (op) {
+        case 1: _omg_aes_key(state, b, p, size); break;
+        case 2: case 3: _omg_aes_blocks(c, b, p, size / 16, op === 3); break;
+        case 4: _omg_aes_count(c, s, b, p, size); break;
+        case 5: case 7: _omg_aes_chain(c, s, b, p, size / 16, op === 5); break;
+        case 6: _omg_aes_unchain(c, s, b, p, size / 16); break;
+        case 8: case 9: _omg_aes_xts(c, s, b, p, size / 16, op === 9); break;
+        case 10:
+            s.fill(0, 16, 32);
+            c.extra = size;
+            _omg_ghash(c, s, b, p, size);
+            break;
+        case 11:
+            _omg_put_be32(s, 12, 2);
+            _omg_aes_count(c, s, b, p, size);
+            _omg_ghash(c, s, b, p, size);
+            _omg_gcm_tag(c, s, size);
+            b.set(s.subarray(16, 32), p + size);
+            break;
+        default: {
+            let differs = 0;
+            _omg_ghash(c, s, b, p, size);
+            _omg_gcm_tag(c, s, size);
+            for (let i = 0; i < 16; i++) differs |= b[p + size + i] ^ s[16 + i];
+            if (differs) return 0;
+            _omg_put_be32(s, 12, 2);
+            _omg_aes_count(c, s, b, p, size);
+        }
+    }
+    return 1;
+}
+
 // bytes_find(b, what), bytes_find(b, what, from): where a byte, some bytes or a text
 // stand first, or -1. As in the other runtimes: the first byte is looked for, and
 // when that has been in vain too often, one byte after the other.
@@ -3066,6 +3434,7 @@ const _omg_builtins = {
     to_bytes: omg_to_bytes,
     bytes_copy: omg_bytes_copy,
     _omg_digest: omg__omg_digest,
+    _omg_cipher: omg__omg_cipher,
     append: omg_append,
     list_pop: omg_list_pop,
     list_truncate: omg_list_truncate,
