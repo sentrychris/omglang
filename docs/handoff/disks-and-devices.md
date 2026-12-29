@@ -95,8 +95,10 @@ weeks, after an update, or when the battery runs empty while it writes.
   later have switched on: only tried with
   [an imitation](../../tools/os/README.md#disks-behind-intels-vmd). The log says `Intel VMD at` and
   how many devices are behind it. If a computer stops there, `disks=off` gets past it.
-- No driver at all: volumes of a RAID, USB 3 hubs at their full
-  speed, UASP, sound over HDMI, sound over USB on EHCI, OHCI and UHCI.
+- Hubs of USB 3: their fast half has only been tried with
+  [an imitation](../../tools/os/README.md#hubs-of-usb-3). What does not work there goes on at the
+  speed of USB 2, and the log says so.
+- No driver at all: volumes of a RAID, UASP, sound over HDMI, sound over USB on EHCI, OHCI and UHCI.
 
 ## Rules that are easy to break
 
@@ -215,7 +217,7 @@ out of memory does not use up those retries.
    were tried with imitated touchpads only: ask how they do on the first laptop.
 3. Sound over USB on the older controllers (transfers that keep time: `eh_open` and the others
    refuse kind 1), and interrupts for them instead of asking a hundred times a second.
-4. USB 3 hubs, updates from the network. A real VMD: the first laptop has one, switched off in
+4. Updates from the network. A real VMD: the first laptop has one, switched off in
    its settings. A [stick for a try](../../tools/os/stick/README.md) writes nothing to the disks, so it
    can say what the driver finds there with VMD switched on.
 5. Scanners that want a password, copying (scan, then print), old printers that need a driver.

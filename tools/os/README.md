@@ -686,6 +686,22 @@ What does not work on the older three yet: sound, and any device that has to hav
 
 **Nobody has tried them in a real computer.** QEMU has all three, and OMG OS starts there from a stick on EHCI. It has no hub that translates. That part was only tried with [a program](../../tests/os/usb_old.omg) that imitates such a hub and the three controllers, loses packets, refuses, stops transfers in the middle and pulls devices out, and says so when a byte is lost, comes twice or is waited for in vain.
 
+#### Hubs of USB 3
+
+A hub for USB 3 is two hubs in one case. Its half for USB 2 has the keyboards and mice, the other one the sticks, disks and network adapters that are fast. Both work, also with hubs behind hubs, and `lsusb` lists them as two. When a device and the fast half do not get along, not even after the strongest reset, the kernel switches that port off, and the device goes on at the speed of USB 2. The port comes back when the hub is plugged in again.
+
+**Nobody has tried it with a real hub.** QEMU has only one of USB 1.1. [`hub3.c`](../../tests/fixtures/os/hub3.c) imitates the fast half, with links that are slow, need the strongest reset or never come up, and Linux 6.8 works with it as OMG OS does. It has to be built into QEMU, so no test runs with it by itself. In the source of QEMU 8.2:
+
+```sh
+cp tests/fixtures/os/hub3.c QEMU/hw/usb/
+echo "system_ss.add(files('hub3.c'))" >> QEMU/hw/usb/meson.build
+# after ./configure --target-list=x86_64-softmmu and ninja:
+qemu-system-x86_64 -M q35 ... -device qemu-xhci,id=x,p2=4,p3=4 -device usb-hub3,bus=x.0,port=1 \
+    -drive if=none,id=d,format=raw,file=stick.img -device usb-storage,bus=x.0,port=1.2,drive=d
+```
+
+What runs with every change is [`tests/os/usb_hub.omg`](../../tests/os/usb_hub.omg), where devices come and go between any two requests to a hub of either kind.
+
 #### USB Devices for Programs
 
 For a USB device that the kernel has no driver for, a program can be the driver. That is how printers, cameras and phones are used on Linux too, and here it works the same way, so programs made for Linux with `libusb` or `libudev` find what they know:

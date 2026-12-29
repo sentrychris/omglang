@@ -1,0 +1,374 @@
+# Hubs of USB 2 and USB 3 (tools/os/kernel/usb.omg) as a Linux program: the kernel looks after a
+# hub that this file imitates, down to the bits of its ports.
+#
+#   usb_hub ROUNDS SEED
+#
+# tests/os.sh puts the kernel's procs for hubs in front. Between any two of their requests, and
+# while they sleep, somebody may plug a device in or pull one out. With USB 3 there are ports
+# whose link does not come up by itself or after the usual reset, and devices whose link never
+# does, or tries for ever. A link takes its time, also after a reset is done. Now and then a
+# request fails.
+#
+# What is checked: that the hub is only asked what its kind knows; that it is told how deep it
+# is before it is used; and that some time after the last change every device that works is
+# there once, at its port and with its speed, and nothing else is.
+
+alloc PORTS_MOST       := 15
+alloc PLUG_NONE        := 0
+alloc PLUG_GOOD        := 1
+alloc PLUG_STUCK       := 2                 # USB 3: needs the stronger reset
+alloc PLUG_DEAD        := 3                 # has no link, or does not answer
+
+alloc PORT_POWERED     := 0x0100            # USB 2, and
+alloc PORT_POWERED_3   := 0x0200
+
+alloc Port := __layout({
+    plug: 8, speed: 8,                      # what is there
+    state: 8, changes: 8,
+    link: 8,                                # USB 3
+    until: 8,                               # when it goes on to the next one, or 0
+    busy: 8,                                # until when it is being reset, and how
+    how: 8,
+    born: 8,                                # which one it is
+    flaps: 8,                               # it does not work, and goes and comes with each reset
+    cycles: 8,                              # USB 3: its link comes to no end
+    left: 8,                                # when the one before was pulled out
+    resets: 8,                              # that this one has seen
+    flapped: 8                              # there was one of those two since the last that worked
+})
+
+alloc ports            := Port(0)
+alloc port_count       := 0
+alloc fast             := 0
+alloc depth            := 0
+alloc told_depth       := 0                 # one more than the hub was told
+alloc powered          := 0                 # bits
+alloc now              := 0
+alloc pit_ticks        := 0
+alloc calm             := 0                 # nobody touches the plugs any more
+alloc births           := 0
+alloc attached         := 0                 # for each port: the number of the device there
+alloc refused          := 0
+alloc resets           := 0
+alloc hub              := 0
+alloc failing          := 0                 # one of so many requests fails
+
+proc interrupt() { return 0 }
+proc usb_input_new(dev) { return 0 }
+proc usb_input_context(dev, n) { return heap + (1 << 19) }
+proc usb_input_give(dev, kind, which) {
+    alloc ctx := heap + (1 << 19)
+    if (__peek32(ctx) & 1 << 26) == 0 or __peek32(ctx + 4) >> 24 != port_count { wrong("the controller is told something else about the hub") }
+    if (fast != 0 and __peek32(ctx + 8) != 0) or (fast == 0 and __peek32(ctx + 8) != 2 << 16) { wrong("the time that the hub needs to think is wrong") }
+    return 1
+}
+
+proc usb_refuse(hc, root, text) {
+    refused += 1
+    return USB_REFUSED
+}
+
+# === The Hub ================================================================
+
+proc change(p, bit) {
+    p := Port(p)
+    p.changes := p.changes | bit
+    return 0
+}
+
+# What a port makes of what is plugged in.
+proc meet(p, how) {
+    p := Port(p)
+    p.state := p.state & ~3
+    if fast == 0 {
+        if p.plug != PLUG_NONE { p.state := p.state | 1 | (how != 0 ? 2 : 0) }
+        return 0
+    }
+    if p.link == 4 { return 0 }
+    p.link := 5
+    p.until := 0
+    p.how := how
+    if p.plug == PLUG_NONE { return 0 }
+    if pick(2) == 0 {                       # at once
+        p.link := 7
+        return trained(p)
+    }
+    p.until := now + 1 + pick(150_000)
+    return 0
+}
+
+# USB 3: the link goes on from where it is: 5 looks for somebody, 7 is on its way.
+proc trained(p) {
+    p := Port(p)
+    p.until := 0
+    if p.link == 5 {
+        p.link := 7
+        p.until := now + 1 + pick(360_000)
+    } elif p.link != 7 {                    # one that comes to no end begins again
+        p.link := 5
+        p.until := now + 1 + pick(150_000)
+    } elif p.plug == PLUG_GOOD or p.how == HUB_WARM_RESET and p.plug == PLUG_STUCK {
+        p.link := 0
+        p.state := p.state | 3
+        if p.how == 0 or pick(2) == 0 { change(p, 1) }
+    } else {
+        p.link := pick(2) == 0 ? 6 : 10
+        change(p, 0x40)
+        if p.cycles != 0 { p.until := now + 1 + pick(600_000) }
+    }
+    return 0
+}
+
+proc plug(p) {
+    p := Port(p)
+    alloc was := p.state & 1
+    if p.plug != PLUG_NONE {
+        p.plug := PLUG_NONE
+        p.speed := 0
+        p.left := now
+    } elif fast != 0 and p.left != 0 and now - p.left < 300_000 {
+        return 0                            # nobody is that quick, and the hub would not tell
+    } else {
+        p.plug := 1 + pick(fast != 0 ? 3 : 2)
+        if fast == 0 and p.plug == PLUG_STUCK { p.plug := PLUG_DEAD }
+        p.speed := fast != 0 ? 4 : 1 + pick(3)
+        p.flaps := p.plug == PLUG_DEAD and pick(4) == 0
+        p.cycles := fast != 0 and p.plug == PLUG_DEAD and p.flaps == 0 and pick(3) == 0
+        p.flapped := p.flapped | p.flaps | p.cycles
+        p.resets := 0
+        births += 1
+        p.born := births
+    }
+    if fast != 0 and p.link == 4 { return 0 }
+    if (p.state & (fast != 0 ? PORT_POWERED_3 : PORT_POWERED)) == 0 { return 0 }
+    if fast != 0 and p.busy != 0 { return 0 }   # that is seen when the reset is over
+    meet(p, 0)
+    if fast == 0 or was != 0 { change(p, 1) }
+    return 0
+}
+
+proc step(us) {
+    now += us
+    pit_ticks := __udiv(now, 10_000)
+    alloc i := 0
+    loop i < port_count {
+        alloc p := ports[i]
+        if p.busy != 0 and now >= p.busy {
+            p.busy := 0
+            p.state := p.state & ~0x10
+            alloc how := p.how
+            meet(p, how)
+            change(p, p.flaps | (how == HUB_WARM_RESET ? (pick(2) == 0 ? 0x20 : 0x30) : 0x10))
+        } elif p.busy == 0 and p.until != 0 and now >= p.until {
+            trained(p)
+        }
+        i += 1
+    }
+    if calm == 0 and pick(60) == 0 { plug(ports[pick(port_count)]) }
+    return 0
+}
+
+proc usb_sleep(ticks) {
+    alloc i := 0
+    loop i < ticks {
+        step(10_000)
+        i += 1
+    }
+    return 0
+}
+
+proc usb_control(dev, to, request, value, index, length, buf) {
+    step(100)
+    if dev != hub { return wrong("another device is asked") }
+    if calm == 0 and failing != 0 and pick(failing) == 0 { return -1 }
+    alloc n := index & 0xFF
+    if to == 0x20 and request == 12 {
+        if fast == 0 { wrong("a hub of USB 2 is told how deep it is") }
+        told_depth := value + 1
+        return 0
+    }
+    if to == 0xA0 and request == 6 {
+        if value != (fast != 0 ? 0x2A00 : 0x2900) { wrong("the hub is asked for what the other kind has") }
+        __memset(buf, 0, length)
+        __poke8(buf + 2, port_count)
+        __poke16(buf + 3, 2 << 5)
+        __poke8(buf + 5, 10)
+        return fast != 0 ? 12 : 9
+    }
+    if fast != 0 and told_depth != depth + 1 { wrong("a port is used before the hub knows how deep it is") }
+    if n < 1 or n > port_count { return wrong("a port that is not there") }
+    alloc p := ports[n - 1]
+    alloc power := fast != 0 ? PORT_POWERED_3 : PORT_POWERED
+    if to == 0xA3 and request == 0 {
+        alloc speed := fast != 0 or (p.state & 1) == 0 ? 0 : p.speed == USB_LOW ? 0x200 : p.speed == USB_HIGH ? 0x400 : 0
+        __poke32(buf, p.state | speed | (fast != 0 ? p.link << 5 : 0) | p.changes << 16)
+        return 4
+    }
+    if to == 0x23 and request == 1 {
+        alloc bit := value >= 16 and value <= 20 ? value - 16 : value == 29 ? 5 : value == 25 ? 6 : value == 26 ? 7 : -1
+        if bit < 0 or (fast == 0 and bit > 4) or (fast != 0 and (bit == 1 or bit == 2)) { return wrong("a change that this hub does not know") }
+        p.changes := p.changes & ~(1 << bit)
+        return 0
+    }
+    if to != 0x23 or request != 3 { return wrong("a request that no hub knows") }
+    if value == HUB_POWER {
+        if (p.state & power) == 0 {
+            p.state := power
+            p.link := 5
+            meet(p, 0)
+            if fast == 0 and p.plug != PLUG_NONE { change(p, 1) }
+        }
+        return 0
+    }
+    if (p.state & power) == 0 { wrong("a port without power is used") }
+    if value == HUB_RESET or (fast != 0 and value == HUB_WARM_RESET) {
+        resets += 1
+        p.resets += 1
+        if p.resets > 3 * (USB_FAILS_MOST + 1) and failing == 0 { wrong("a device is reset for ever") }
+        if failing == 0 and p.until != 0 and p.how != 0 and (p.plug == PLUG_GOOD or p.plug == PLUG_STUCK) {
+            wrong("a link does not get its time after a reset")
+        }
+        if fast != 0 and p.link == 4 { wrong("a port is reset that is switched off") }
+        p.state := p.state & ~3 | 0x10
+        p.busy := now + 10_000 + pick(60_000)
+        p.until := 0
+        p.how := value
+        return 0
+    }
+    if fast != 0 and value == HUB_LINK and index >> 8 == 4 {
+        if (p.plug == PLUG_GOOD or p.plug == PLUG_STUCK) and (p.changes & 1) == 0 and failing == 0 and p.flapped == 0 {
+            wrong("a port is switched off, and its device works")
+        }
+        p.link := 4
+        p.until := 0
+        p.state := p.state & ~3
+        return 0
+    }
+    return wrong("something is done with a port that this hub does not know")
+}
+
+# === Devices ================================================================
+
+# The address of a device is made of its port and its number.
+proc usb_attach(hc, root, parent, port, speed, tries) {
+    step(20_000)
+    alloc p := ports[port - 1]
+    if parent != hub { wrong("a device is on another hub") }
+    if (p.state & 3) != 3 or p.plug == PLUG_DEAD { return 0 }
+    if speed != p.speed { wrong("a device has another speed") }
+    if __peek64(attached + port * 8) != 0 { wrong("a port has two devices") }
+    __poke64(attached + port * 8, p.born)
+    p.flapped := 0
+    return 0x10000 + port
+}
+
+proc usb_detach(dev) {
+    if dev == 0 or dev == USB_REFUSED { return 0 }
+    alloc at := attached + (dev - 0x10000) * 8
+    if __peek64(at) == 0 { wrong("a device is taken away twice") }
+    step(1000)
+    return __poke64(at, 0)
+}
+
+proc look() {
+    alloc n := 1
+    loop n <= port_count {
+        usb_hub_port(hub, n)
+        n += 1
+    }
+    return usb_sleep(25)
+}
+
+# === Rounds =================================================================
+
+proc round() {
+    fresh_memory()
+    irqs_off := 0
+    fast := pick(2)
+    depth := pick(5)
+    port_count := 1 + pick(8)
+    told_depth := 0
+    calm := 1
+    failing := pick(3) == 0 ? 20 + pick(200) : 0
+    __memset(ports, 0, PORTS_MOST * __sizeof(Port))
+    __memset(attached, 0, 128)
+    __memset(heap + (1 << 19), 0, 64)
+    hub := kcalloc(UD_SIZE)
+    alloc hc := kcalloc(4096)
+    __poke64(hc + HC_BUF, heap + (1 << 19) + 4096)
+    __poke64(hub + UD_HC, hc)
+    __poke64(hub + UD_SPEED, fast != 0 ? 4 + pick(2) : USB_HIGH)
+    __poke64(hub + UD_DEPTH, depth)
+    alloc i := 0
+    loop i < port_count {
+        if pick(2) == 0 { plug(ports[i]) }
+        i += 1
+    }
+    if usb_hub_start(hub) == 0 { return wrong("the hub does not start") }
+    calm := 0
+    i := pick(12)
+    loop i > 0 {
+        look()
+        i -= 1
+    }
+    calm := 1
+    i := 40                                 # one that seems to go and come is tried five times
+    loop i > 0 {
+        look()
+        i -= 1
+    }
+    alloc n := 1
+    loop n <= port_count {
+        alloc p := ports[n - 1]
+        alloc has := __peek64(attached + n * 8)
+        alloc kept := __peek64(__peek64(hub + UD_PORT_DEV) + n * 8)
+        alloc works := (p.plug == PLUG_GOOD or p.plug == PLUG_STUCK) and (fast == 0 or p.link != 4)
+        # After such a one the kernel may take a new device for the same that goes and comes. And
+        # when requests fail three times in a row, it gives up.
+        if (p.flapped != 0 or (failing != 0 and kept == USB_REFUSED)) and works != 0 and has == 0 {
+            n += 1
+            continue
+        }
+        if has != (works != 0 ? p.born : 0) { wrong(has == 0 ? "a device is missing" : works != 0 ? "a device was there before" : "a device is not there any more") }
+        if (has != 0) != (kept != 0 and kept != USB_REFUSED) { wrong("the hub's list says something else") }
+        if fast != 0 and p.plug == PLUG_DEAD and p.link != 4 { wrong("a port without a link is still on") }
+        if p.changes != 0 { wrong("a change was not seen") }
+        n += 1
+    }
+    alloc before := resets
+    look()
+    if resets != before { wrong("a device that does not work is tried for ever") }
+    return 0
+}
+
+proc main(stack) {
+    alloc rounds := number(__peek64(stack + 16))
+    seed := number(__peek64(stack + 24))
+    heap := room(1 << 20, 3)
+    ports := Port(room(PAGE_SIZE, 3))
+    attached := room(PAGE_SIZE, 3)
+    alloc n := 0
+    loop n < rounds and faults < 20 {
+        alloc from := seed
+        alloc was := faults
+        round()
+        if faults != was {
+            put("round ")
+            put_int(n)
+            put(" seed ")
+            put_int(from)
+            put(fast != 0 ? " USB 3\n" : " USB 2\n")
+        }
+        n += 1
+    }
+    put("devices ")
+    put_int(births)
+    put(" refused ")
+    put_int(refused)
+    put("\nrounds ")
+    put_int(n)
+    put(" faults ")
+    put_int(faults)
+    put("\n")
+    return faults > 0
+}
