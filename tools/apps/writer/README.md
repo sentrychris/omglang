@@ -17,8 +17,11 @@ What it does for its users is in its [help page](../../help/pages/en/programs/wr
 
 - **What cannot be kept is said before anything is saved.** The readers count what they do not
   understand (`lost`), a line over the page says so at once, and Save asks first and lists it. Nothing
-  is taken from the file on the disk until then. Whoever teaches a reader to skip something new
-  has to count it.
+  is taken from the file on the disk until then. An element that a reader has never heard of is
+  counted as something that this program does not know, and so is a part of the file that nobody has
+  read. The few that are left out without a word stand in lists (`OF_LETTERS`, `OF_PARAGRAPHS`,
+  `OF_CONTROLS`, `PARTS`): hints for checking spelling, for web pages and for the typography of East
+  Asia, the paper tray, and what follows from something else.
 - **Macros are never run.** They are not even read, only counted, and no file that is written here
   has any. Nothing is fetched from the network, and links open only after a question.
 - **A document may come from anybody.** Every number in a file has a range, every depth an end, and a
