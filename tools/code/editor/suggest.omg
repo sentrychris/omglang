@@ -1,0 +1,823 @@
+;;;omg
+
+# tools/code/editor/suggest.omg
+#
+# Suggestions while somebody writes, as VS Code has them: when they are asked for, by themselves or with Ctrl+Space; whom; which of them fit
+# (lang/ranking.omg); what happens with them when the caret moves; and what is written when one is taken. How they look: suggest_widget.omg.
+#
+# Who knows suggestions registers with wb.languages.provide("completion", ...). Each editor has one Suggest in its field `suggest`.
+#
+#     e.suggest.trigger({auto: false})                 ask now
+#     e.suggest.cancel()
+
+import "../base/event.omg" as event
+import "../lang/near.omg" as near
+import "../lang/ranking.omg" as ranking
+import "../lang/words_near.omg" as near_words
+import "../text/model.omg" as models
+import "suggest_widget.omg" as widgets
+import "std/str" as str
+
+alloc SHOWS := {
+    "method": "showMethods", "function": "showFunctions", "constructor": "showConstructors", "field": "showFields", "variable": "showVariables", "class": "showClasses", "struct": "showStructs",
+    "interface": "showInterfaces", "module": "showModules", "property": "showProperties", "event": "showEvents", "operator": "showOperators", "unit": "showUnits", "value": "showValues", "constant": "showConstants",
+    "enum": "showEnums", "enum-member": "showEnumMembers", "keyword": "showKeywords", "text": "showWords", "color": "showColors", "file": "showFiles", "reference": "showReferences", "custom-color": "showColors",
+    "folder": "showFolders", "type-parameter": "showTypeParameters", "snippet": "showSnippets", "user": "showUsers", "issue": "showIssues"
+}
+alloc TRIGGER := "editor.action.triggerSuggest"
+alloc ids := [0]
+
+class Suggest {
+    alloc now := none                  # {auto, shy, kind: "invoke" | "character" | "partial", letter, refilter}, while suggestions are asked for or shown
+    alloc about := none                # the line when they were asked for: see context()
+    alloc ranking := none              # which fit, when they have come
+    alloc entries := []                # all of them
+    alloc stops := []                  # what is still being asked
+    alloc ask_no := 0
+    alloc quick := 0                   # the timer until they come by themselves
+    alloc typing := false
+    alloc erased := false
+    alloc stale := false
+    alloc before := none               # the main selection before the last change
+    alloc version := -1
+    alloc suffix := 0                  # how many bytes of the line stood behind the caret when they were asked for
+    alloc others := none               # tabCompletion: what else could have been taken: {items, at, undo}
+    alloc after := none                # fn(items) for who waits for the next answer
+    alloc frozen := false
+    proc init(wb, e) {
+        self.wb := wb
+        self.e := e
+        self.on_show := event.Event()          # after the list has come, changed or gone
+        self.widget := widgets.Widget(wb, e)
+        self.widget.resolve := proc(entry, fn) { return self.resolve(entry, fn) }
+        self.widget.on_take.on(proc(it) {
+            self.accept(it.entry, {})
+            wb.focus_on(e)
+        })
+        self.widget.on_mark.on(proc(it) { self.marked(it.entry) })
+        self.widget.on_open.on(proc(w) { self.tell() })
+        self.widget.on_focus.on(proc(yes) {
+            alloc k := wb.win.focused
+            if not yes and (k == none or k.id != e.id) { self.cancel() }
+        })
+        self.before := e.selections[0]
+        self.stop_model := none
+        e.on_cursor.on(proc(ev) { self.cursor(ev) })
+        e.on_model.on(proc(ed) { self.other_model() })
+        e.on_options.on(proc(ed) { self.tell() })
+        e.on_type.on(proc(text) { self.typed(text) })
+        e.on_will_type.on(proc(text) { self.will_type(text) })
+        e.on_blur.on(proc(ed) {
+            alloc k := wb.win.focused
+            if k == none or k.id != self.widget.details.id { self.cancel() }
+        })
+        wb.languages.on_change.on(proc(kind) {
+            if kind != "completion" { return none }
+            self.tell_provider()
+            if self.now != none { if self.has_providers() { self.trigger({auto: self.now.auto, again: true}) } else { self.cancel() } }
+        })
+        self.other_model()
+    }
+    proc options(name: String) { return self.e.options[name] }
+    proc has_providers(): Bool { return self.e.model != none and self.wb.languages.has("completion", self.e.model) }
+
+    # --- what conditions can ask ---
+
+    proc tell_provider() {
+        self.e.context.editorHasCompletionItemProvider := self.has_providers()
+        return none
+    }
+    proc tell() {
+        alloc c := self.e.context
+        alloc w := self.widget
+        alloc set := {
+            suggestWidgetVisible: w.now != "",
+            suggestWidgetHasFocusedSuggestion: w.marked != none,
+            suggestWidgetMultipleSuggestions: length(w.rows.items) > 1,
+            suggestWidgetDetailsVisible: w.details.shown,
+            acceptSuggestionOnEnter: self.options("acceptSuggestionOnEnter") != "off",
+            suggestionInsertMode: self.options("suggest.insertMode")
+        }
+        alloc other := false
+        for k, v in set { if not has_key(c, k) or c[k] != v { c[k] := v  other := true } }
+        if w.now == "details" { w.details.context := {**c, editorTextFocus: false, suggestWidgetDetailsFocused: true} }
+        if other { self.wb.context.on_change.fire("suggest") }
+        self.on_show.fire(self)
+        return none
+    }
+    proc marked(entry) {
+        alloc it := entry.item
+        alloc c := self.e.context
+        alloc makes := true
+        if self.options("acceptSuggestionOnEnter") == "smart" and self.now != none and self.now.auto { makes := self.changes_text(entry) }
+        c.suggestionMakesTextEdit := makes
+        c.suggestionHasInsertAndReplaceRange := entry.till != entry.to
+        c.suggestionCanResolve := not entry.resolved or widgets.has_more(entry)
+        c.suggestWidgetHasFocusedSuggestion := true
+        self.wb.context.on_change.fire("suggest")
+        return none
+    }
+    # Would it write anything that is not there already?
+    proc changes_text(entry): Bool {
+        alloc it := entry.item
+        if it.snippet ?? false or has_key(it, "edits") { return true }
+        alloc [l, c] := self.e.caret()
+        return entry.from > c or bytes_to_string(self.e.model.line(l)[entry.from:c]) != it.insert
+    }
+
+    # --- when ---
+
+    proc other_model() {
+        self.cancel()
+        if self.stop_model != none { self.stop_model() }
+        self.stop_model := none
+        alloc m := self.e.model
+        self.before := self.e.selections[0]
+        self.others := none
+        self.e.context.hasOtherSuggestions := false
+        if m != none {
+            self.version := m.version
+            alloc bag := event.Bag()
+            bag.add(m.on_change.on(proc(c) {
+                # one letter or a selection gone, right before the caret: Backspace
+                self.erased := false
+                if length(c.changes) > 0 and not c.undoing and not c.redoing {
+                    alloc one := c.changes[length(c.changes) - 1]
+                    alloc r := one.range
+                    alloc p := self.before
+                    self.erased := one.end == [r[0], r[1]] and (r[2] == p[2] and r[3] == p[3] or r[2] == p[0] and r[3] == p[1])
+                }
+            }))
+            bag.add(m.on_state.on(proc(what) { if what == "language" { self.tell_provider()  self.cancel() } }))
+            self.stop_model := proc() { bag.empty() }
+        }
+        self.tell_provider()
+        self.tell()
+        return none
+    }
+    # What a line looks like at the caret: {line, column, text: up to the caret, word: [from, to]}
+    proc context(): Dict {
+        alloc m := self.e.model
+        alloc [l, c] := self.e.caret()
+        return {line: l, column: c, text: m.line(l)[:c], word: near.word_until(self.wb, m, [l, c])}
+    }
+    # At the end of a word, or behind its first letter, and it is no number.
+    proc on_word(): Bool {
+        alloc m := self.e.model
+        alloc p := self.e.caret()
+        alloc w := near.word_at(self.wb, m, p)
+        if w == none { return false }
+        alloc b := m.line(p[0])
+        if w[1] != p[1] {
+            alloc one := w[0] + 1
+            loop one < w[1] and b[one] & 0xC0 == 0x80 { one += 1 }
+            if one != p[1] { return false }
+        }
+        return not near.is_number(b[w[0]:w[1]])
+    }
+    proc cursor(ev) {
+        alloc e := self.e
+        if e.model == none { return none }
+        if ev.reason == "model" {
+            # the text was changed, and the caret went with it. If more comes, it comes at once.
+            if self.now != none and not self.stale {
+                self.stale := true
+                self.wb.win.after(0, proc() {
+                    if self.stale and self.now != none { self.follow() }
+                    self.stale := false
+                })
+            }
+            return none
+        }
+        self.stale := false
+        alloc s := e.selections[0]
+        alloc was := self.before
+        self.before := s
+        alloc changed := e.model.version != self.version
+        self.version := e.model.version
+        alloc kind := changed ? (self.typing ? "typed" : (self.erased and ev.reason != "mouse" ? "erased" : "")) : (ev.reason == "keyboard" ? "moved" : "")
+        self.at_end()
+        if self.others != none and not self.others.busy and (changed or kind != "") { self.forget_others() }
+        if (s[0] != s[2] or s[1] != s[3]) or kind == "" { return self.cancel() }
+        if self.now == none {
+            if kind != "moved" {
+                alloc a := e.ordered(was)
+                alloc p := [s[2], s[3]]
+                if not models.before(p, [a[2], a[3]]) or not models.before(p, [a[0], a[1]]) { self.start_quick() }
+            }
+        } else { self.follow() }
+        return none
+    }
+    # "tabCompletion": is the caret at the end of a word?
+    proc at_end() {
+        if self.options("tabCompletion") == "off" { return none }
+        alloc s := self.e.selections[0]
+        alloc w := s[0] == s[2] and s[1] == s[3] ? near.word_at(self.wb, self.e.model, [s[2], s[3]]) : none
+        self.e.context.atEndOfWord := w != none and w[1] == s[3]
+        return none
+    }
+    # What "quickSuggestions" says for the place of the caret: "on", "inline", "off", "offWhenInlineCompletions".
+    proc quick_setting(): String {
+        alloc q := self.options("quickSuggestions")
+        if type_of(q) == 1 { return q ? "on" : "off" }
+        if type_of(q) == 4 { return q }
+        alloc kind := near.kind_before(self.e.model, self.e.caret())
+        alloc v := q[kind == "comment" ? "comments" : (kind == "string" ? "strings" : "other")] ?? "off"
+        return type_of(v) == 1 ? (v ? "on" : "off") : v
+    }
+    proc start_quick() {
+        alloc q := self.options("quickSuggestions")
+        if q == false or q == "off" or type_of(q) == 6 and all_off(q) { return none }
+        if self.options("suggest.snippetsPreventQuickSuggestions") and (self.e.context.inSnippetMode ?? false) { return none }
+        self.cancel()
+        alloc e := self.e
+        self.quick := self.wb.win.after(self.options("quickSuggestionsDelay"), proc() {
+            self.quick := 0
+            if self.now != none or e.model == none or not e.focused() or not self.on_word() { return none }
+            alloc v := self.quick_setting()
+            if v == "off" or v == "inline" { return none }
+            if e.context.inlineSuggestionVisible ?? false { return none }
+            if not self.has_providers() { return none }
+            if v == "offWhenInlineCompletions" and self.options("inlineSuggest.enabled") and self.wb.languages.has("inline", e.model) and has_key(e, "ghost") {
+                # grey text goes first: the list only comes when there is none
+                alloc [version, at] := [e.model.version, e.caret()]
+                return e.ghost.when_known(750, proc(shown) { if not shown and self.now == none and e.model.version == version and e.caret() == at and e.focused() { self.trigger({auto: true}) } })
+            }
+            self.trigger({auto: true})
+        })
+        return none
+    }
+    # What was typed is there: letters like "." ask by themselves.
+    proc typed(text: String) {
+        self.typing := false
+        alloc e := self.e
+        if text == "" or not self.options("suggestOnTriggerCharacters") or not e.writes() { return none }
+        if e.context.inlineSuggestionVisible ?? false and self.options("inlineSuggest.suppressSuggestions") { return none }
+        if self.on_word() { return none }
+        alloc last := text[-1]
+        alloc who := {}
+        for p in self.wb.languages.of("completion", e.model) {
+            alloc t := p.triggers ?? []
+            if type_of(t) != 5 { t := t(e.model) }
+            if last in t { who[p.number + ""] := true }
+        }
+        if length(who) == 0 { return none }
+        # what others have given stays
+        alloc keep := []
+        if self.ranking != none { for x in self.entries { if not has_key(who, x.provider.number + "") { append(keep, x) } } }
+        return self.trigger({auto: true, kind: "character", letter: last, again: self.ranking != none, only: who, keep: keep})
+    }
+    proc will_type(text: String) {
+        if not self.e.writes() { return none }
+        self.typing := true
+        if text == "" or self.now == none or self.frozen or not self.options("acceptSuggestionOnCommitCharacter") { return none }
+        alloc it := self.widget.chosen()
+        if it == none { return none }
+        alloc commit := it.entry.item.commit ?? none
+        if commit == none and has_key(it.entry.provider, "commits") { commit := it.entry.provider.commits(self.e.model) }
+        if type_of(commit) != 5 { return none }
+        for c in commit {
+            if c != "" and c[0] == text[-1] {
+                self.typing := false
+                self.accept(it.entry, {no_stop: true})
+                self.typing := true
+                return none
+            }
+        }
+        return none
+    }
+
+    # --- asking ---
+
+    proc cancel() { return self.end(false) }
+    proc end(again: Bool) {
+        if self.quick != 0 { self.wb.win.cancel(self.quick) }
+        self.quick := 0
+        self.after := none
+        if self.now == none { return none }
+        self.ask_no += 1
+        for s in self.stops { s() }
+        self.stops := []
+        self.now := none
+        self.ranking := none
+        self.entries := []
+        self.about := none
+        self.frozen := false
+        if not again {
+            self.widget.hide()
+            self.tell()
+        }
+        return none
+    }
+    # how: {auto, shy (nothing is shown), kind, letter, again: the list stays until the new one is there, only: {number of a provider: true}, keep: entries, all: no kinds are left out}
+    proc trigger(how: Dict) {
+        alloc e := self.e
+        if e.model == none { return none }
+        alloc after := self.after
+        self.end(how.again ?? false)
+        self.after := after
+        self.now := {auto: how.auto ?? false, shy: how.shy ?? false, kind: how.kind ?? "invoke", letter: how.letter ?? "", refilter: false}
+        self.about := self.context()
+        alloc p := e.caret()
+        self.suffix := e.model.line_length(p[0]) - p[1]
+        if not self.now.shy { self.widget.trigger(self.now.auto, 50) }
+        self.tell()
+        self.ask_no += 1
+        alloc no := self.ask_no
+        alloc model := e.model
+        alloc w := near.word_at(self.wb, model, p)
+        alloc word := w == none ? [p[1], p[1]] : w
+        alloc keep := how.keep ?? []
+        alloc only := how.only ?? {}
+        alloc kept := {}
+        for x in keep { kept[x.provider.number + ""] := true }
+        alloc found := []
+        alloc shows := (how.all ?? false) ? {} : self.hidden_kinds()
+        alloc deprecated := self.options("suggest.showDeprecated")
+        proc take(provider, answer): Bool {
+            if answer == none { return false }
+            alloc any := false
+            alloc partial := answer.partial ?? false
+            for item in answer.items {
+                if has_key(shows, item.kind ?? "property") or not deprecated and (item.deprecated ?? false) { continue }
+                alloc x := ranking.entry(item, provider, p, word, partial)
+                if x == none { continue }
+                ids[0] += 1
+                x.id := ids[0]
+                append(found, x)
+                any := true
+            }
+            return any
+        }
+        alloc ask := {at: p, trigger: self.now.letter, kind: self.now.kind}
+        # those that are asked whatever others know, then group after group until one knows something
+        alloc groups := self.wb.languages.groups("completion", model)
+        alloc always := []
+        for g in groups { for q in g { if q.always ?? false { append(always, q) } } }
+        groups := [[q2 for q2 in g2 if not (q2.always ?? false)] for g2 in groups]
+        if length(always) > 0 { groups := [always, *groups] }
+        alloc first_counts := length(always) == 0
+        proc next(k) {
+            if no != self.ask_no { return none }
+            if k >= length(groups) { return self.come(found, keep, no) }
+            alloc open := 1
+            alloc any := false
+            alloc answers := list_repeat(none, length(groups[k]))
+            proc one_less() {
+                open -= 1
+                if open > 0 or no != self.ask_no { return none }
+                for i, a in answers { if a != none { any := take(groups[k][i], a) or any } }
+                if any and (k > 0 or first_counts) { return self.come(found, keep, no) }
+                return next(k + 1)
+            }
+            for i, provider in groups[k] {
+                alloc number := provider.number + ""
+                if has_key(kept, number) {
+                    for x2 in keep { if x2.provider.number == provider.number { append(found, x2) } }
+                    any := true
+                    continue
+                }
+                if length(only) > 0 and not has_key(only, number) { continue }
+                open += 1
+                alloc told := false
+                alloc ask_it := provider.ask
+                alloc stop := ask_it(model, ask, proc(answer) {
+                    if told { return none }
+                    told := true
+                    answers[i] := answer
+                    return one_less()
+                })
+                if stop != none and not told { append(self.stops, stop) }
+            }
+            return one_less()
+        }
+        return next(0)
+    }
+    proc hidden_kinds(): Dict {
+        alloc out := {}
+        for kind, name in SHOWS { if self.options("suggest." + name) == false { out[kind] := true } }
+        if self.options("snippetSuggestions") == "none" { out["snippet"] := true }
+        return out
+    }
+    # All have answered.
+    proc come(found: List, keep: List, no: Int) {
+        if no != self.ask_no or self.now == none { return none }
+        self.stops := []
+        alloc shift := self.options("snippetSuggestions")
+        self.entries := ranking.in_order(found, shift)
+        for i, x in self.entries { x.index := i }
+        self.ranking := ranking.Ranking(self.entries, self.about.column, {graceful: self.options("suggest.filterGraceful"), word_start: self.options("suggest.matchOnWordStartOnly"), snippets: shift})
+        self.rest := self.now
+        return self.new_context(self.context())
+    }
+    # The caret is elsewhere, or the text is another one.
+    proc follow() {
+        if self.now == none { return none }
+        self.now := {**self.now, refilter: true}
+        return self.new_context(self.context())
+    }
+    proc new_context(ctx: Dict) {
+        alloc was := self.about
+        if was == none { return none }
+        if ctx.line != was.line { return self.cancel() }
+        alloc [a, b] := [near.blanks(ctx.text), near.blanks(was.text)]
+        if a != b or ctx.text[:a] != was.text[:b] { return self.cancel() }
+        alloc on := ctx.word[1] > ctx.word[0]
+        if ctx.column < was.column {
+            if on { return self.trigger({auto: self.now.auto, again: true}) }
+            return self.cancel()
+        }
+        if self.ranking == none { return none }
+        if on and ctx.word[0] > was.word[0] {
+            # a new word: ask again, with what is there already
+            if self.on_word() { self.trigger({auto: self.now.auto, again: true, keep: self.entries}) }
+            return none
+        }
+        if ctx.column > was.column and on {
+            alloc partial := {}
+            for x in self.entries { if x.partial { partial[x.provider.number + ""] := true } }
+            if length(partial) > 0 {
+                return self.trigger({auto: self.now.auto, kind: "partial", again: true, only: partial, keep: [x2 for x2 in self.entries if not has_key(partial, x2.provider.number + "")]})
+            }
+        }
+        alloc r := self.ranking
+        alloc old := [r.line, r.caret]
+        r.look(ctx.text, ctx.column)
+        self.frozen := false
+        if length(r.items) == 0 {
+            if self.on_word() and was.word[1] < ctx.word[0] { return self.trigger({auto: self.now.auto, again: true}) }
+            if self.now.auto { return self.cancel() }
+            # asked for by hand: what there was stays, and is dim
+            if old[0] != none { r.look(old[0], old[1]) }
+            self.frozen := length(r.items) > 0
+            if self.frozen and not on { return self.cancel() }
+        }
+        return self.show()
+    }
+    proc show() {
+        alloc items := self.ranking.items
+        if self.after != none {
+            alloc fn := self.after
+            self.after := none
+            fn(items)
+            return none
+        }
+        if self.now.shy { return none }
+        alloc m := self.e.model
+        alloc p := self.e.caret()
+        alloc b := m.line(p[0])
+        alloc w := near.word_until(self.wb, m, p)
+        alloc at := memory_of(self.wb).choose(self.options("suggestSelection"), m.language, bytes_to_string(b[:p[1]]), bytes_to_string(b[w[0]:p[1]]), items)
+        alloc unmarked := false
+        if self.now.auto {
+            alloc mode := self.options("suggest.selectionMode")
+            unmarked := mode == "never" or mode == "whenTriggerCharacter" and self.now.kind != "character" or mode == "whenQuickSuggestion" and self.now.kind == "character" and not self.now.refilter
+        }
+        self.widget.show_items(items, at, {frozen: self.frozen, auto: self.now.auto, unmarked: unmarked})
+        self.tell()
+        return none
+    }
+    # What a provider only says when an item is looked at. fn() when it is known.
+    proc resolve(entry, fn: Proc) {
+        if entry.resolved { return fn() }
+        if entry.asking != none {
+            append(entry.asking, fn)
+            return none
+        }
+        entry.asking := [fn]
+        alloc told := false
+        proc done(item) {
+            if told { return none }
+            told := true
+            if type_of(item) == 6 { for k, v in item { if k in ["detail", "docs", "edits", "command"] or not has_key(entry.item, k) { entry.item[k] := v } } }
+            entry.resolved := true
+            alloc list := entry.asking
+            entry.asking := none
+            for f in list { f() }
+            return none
+        }
+        alloc p := entry.provider
+        if has_key(p, "can_resolve") and not p.can_resolve(self.e.model) { return done(none) }
+        alloc ask := p.resolve
+        return ask(self.e.model, entry.item, done)
+    }
+
+    # --- taking one ---
+
+    # how: {no_stop: Undo does not stop behind it, joined: nor before it, other: the other one of inserting and replacing, keep: Tab can go on to the next one}
+    proc accept(entry, how: Dict) {
+        alloc e := self.e
+        alloc m := e.model
+        if m == none or not e.writes() { return self.cancel() }
+        alloc it := entry.item
+        alloc items := self.ranking == none ? [] : self.ranking.items[:]
+        if not (how.joined ?? false) { m.stop() }
+        alloc p := e.caret()
+        alloc replace := (self.options("suggest.insertMode") == "replace") != (how.other ?? false)
+        alloc asked := entry.at[1]
+        alloc before := p[1] - entry.from
+        alloc after := (replace ? entry.till : entry.to) - asked + m.line_length(p[0]) - p[1] - self.suffix      # a bracket that has closed itself goes, too
+        after := most(0, after)
+        alloc w := near.word_until(self.wb, m, p)
+        memory_of(self.wb).note(m.language, bytes_to_string(m.line(p[0])[w[0]:p[1]]), it)
+        save_memory(self.wb)
+        alloc version := m.state
+        if self.others != none { self.others.busy := true }
+        self.end(false)
+        if has_key(it, "edits") { self.extra(it.edits, p, asked) } elif not entry.resolved { self.extra_later(entry) }
+        self.put(it, before, after)
+        if not (how.no_stop ?? false) { m.stop() }
+        e.reveal_caret()
+        alloc command := it.command ?? none
+        if command != none {
+            alloc id := command.command ?? command.id ?? ""
+            alloc args := command.args ?? none
+            if id == "_languages.run" and type_of(args) == 6 and args.command == TRIGGER { id := TRIGGER }
+            if id == TRIGGER { self.trigger({auto: true, again: true}) } elif id != "" { self.wb.commands.run(id, args) }
+        }
+        if how.keep ?? false { self.keep_others(entry, items, how, version) } elif self.others != none { self.forget_others() }
+        return none
+    }
+    # Edits elsewhere in the text, like the line that imports what was taken.
+    proc extra(edits: List, p: [Int], asked: Int) {
+        alloc by := p[1] - asked
+        alloc list := []
+        for d in edits {
+            alloc r := d.range
+            if by != 0 and r[0] == p[0] and r[1] > asked { r := [r[0], r[1] + by, r[2], r[3] + (r[2] == r[0] ? by : 0)] }
+            append(list, {range: self.e.model.valid_range(r), text: d.text})
+        }
+        alloc e := self.e
+        e.keep_place(proc() { e.edit(list, none, true) })
+        return none
+    }
+    # Those edits are not known yet: ask, and make them when nothing was changed above them in the meantime.
+    proc extra_later(entry) {
+        alloc e := self.e
+        alloc m := e.model
+        alloc first := none
+        alloc stop := m.on_change.on(proc(c) {
+            for one in c.changes { if first == none or models.before([one.range[2], one.range[3]], first) { first := [one.range[2], one.range[3]] } }
+        })
+        return self.resolve(entry, proc() {
+            stop()
+            alloc edits := entry.item.edits ?? none
+            if edits == none or e.model == none or e.model.uri != m.uri or m.closed ?? false { return none }
+            for d in edits { if first != none and models.before(first, [d.range[0], d.range[1]]) { return none } }
+            e.keep_place(proc() { e.edit([{range: m.valid_range(d2.range), text: d2.text} for d2 in edits], none, true) })
+            m.stop()
+        })
+    }
+    # Writes it at each caret: `before` bytes in front of it and `after` behind it go, where the others have the same there.
+    proc put(it: Dict, before: Int, after: Int) {
+        alloc e := self.e
+        alloc m := e.model
+        if it.snippet ?? false and self.wb.commands.has("editor.action.insertSnippet") {
+            alloc [l, c] := e.caret()
+            return self.wb.commands.run("editor.action.insertSnippet", {snippet: it.insert, before: before, after: after, keep_blanks: it.keep_blanks ?? false, stop: false, editor: e})
+        }
+        alloc text := it.insert
+        alloc caret := none
+        if it.snippet ?? false { [text, caret] := plain_snippet(text) }
+        alloc list := []
+        alloc main := none
+        for i, s in e.selections {
+            alloc r := e.ordered(s)
+            alloc b := m.line(r[2])
+            alloc from := r[1] - before
+            alloc to := r[3] + after
+            alloc fits := r[0] == r[2] and from >= 0 and to <= length(b)
+            if i == 0 {
+                from := most(0, from)
+                to := to > length(b) ? length(b) : to
+                main := [bytes_to_string(m.line(r[0])[from:r[1]]), bytes_to_string(b[r[3]:to])]
+                r := [r[0], from, r[2], to]
+            } elif fits and before + after > 0 and bytes_to_string(b[from:r[1]]) == main[0] and bytes_to_string(b[r[3]:to]) == main[1] { r := [r[0], from, r[2], to] }
+            append(list, {range: r, text: it.keep_blanks ?? false or str_find(text, "\n") < 0 ? text : indented(m, r[0], text, r[1])})
+        }
+        alloc order := lists_by_place(list)
+        alloc places := m.edit([list[k] for k in order], {before: e.selections, join: true})
+        alloc after_ := list_repeat(none, length(list))
+        for j, k2 in order {
+            alloc q := places[j]
+            after_[k2] := [q[2], q[3], q[2], q[3]]
+            if caret != none {
+                alloc part := str.split(list[k2].text[:caret], "\n")
+                alloc col := length(string_bytes(part[-1])) + (length(part) == 1 ? q[1] : 0)
+                after_[k2] := [q[0] + length(part) - 1, col, q[0] + length(part) - 1, col]
+            }
+        }
+        e.set_selections(after_, "command")
+        m.set_after(e.selections)
+        return none
+    }
+
+    # --- Tab ("tabCompletion") ---
+
+    # Take the best one at once. When there is none, do what the key does otherwise.
+    proc accept_best(other: String) {
+        alloc at := self.e.caret()
+        proc fallback() {
+            if self.e.caret() == at { self.wb.commands.run(other, none) }
+            return none
+        }
+        self.after := proc(items) {
+            if length(items) == 0 {
+                self.cancel()
+                return fallback()
+            }
+            alloc p := self.e.caret()
+            alloc b := self.e.model.line(p[0])
+            alloc w := near.word_until(self.wb, self.e.model, p)
+            alloc k := memory_of(self.wb).choose(self.options("suggestSelection"), self.e.model.language, bytes_to_string(b[:p[1]]), bytes_to_string(b[w[0]:p[1]]), items)
+            if not self.changes_text(items[k]) {
+                self.cancel()
+                return fallback()
+            }
+            self.e.model.stop()
+            return self.accept(items[k], {joined: true, no_stop: true, keep: true})
+        }
+        return self.trigger({auto: false, shy: true})
+    }
+    proc keep_others(entry, items, how, version) {
+        alloc at := 0
+        for i, x in items { if x.id == entry.id { at := i } }
+        self.others := {items: items, at: at, how: how, version: version, busy: false, suffix: self.suffix}
+        if length(items) < 2 { return self.forget_others() }
+        self.e.context.hasOtherSuggestions := true
+        return none
+    }
+    proc forget_others() {
+        self.others := none
+        self.e.context.hasOtherSuggestions := false
+        return none
+    }
+    proc go_other(by: Int) {
+        alloc o := self.others
+        if o == none { return none }
+        alloc n := length(o.items)
+        alloc k := o.at
+        loop true {
+            k := (k + by + n) % n
+            if k == o.at { return none }
+            alloc it := o.items[k].item
+            if has_key(it, "edits") or it.insert != o.items[o.at].item.insert { break }
+        }
+        o.busy := true
+        alloc m := self.e.model
+        loop m.can_undo() and m.state != o.version { self.e.undo() }
+        self.suffix := o.suffix
+        self.ranking := {items: o.items}
+        return self.accept(o.items[k], {**o.how, joined: true, no_stop: true, keep: true})
+    }
+}
+proc most(a, b) { return a > b ? a : b }
+proc all_off(q: Dict): Bool {
+    for _, v in q { if v != "off" and v != false { return false } }
+    return true
+}
+proc lists_by_place(list: List): [Int] {
+    alloc order := [i for i in 0..length(list)]
+    for i in 1..length(order) {
+        alloc k := i
+        loop k > 0 and models.before([list[order[k]].range[0], list[order[k]].range[1]], [list[order[k - 1]].range[0], list[order[k - 1]].range[1]]) {
+            alloc one := order[k]
+            order[k] := order[k - 1]
+            order[k - 1] := one
+            k -= 1
+        }
+    }
+    return order
+}
+# The lines after the first one begin as the line does that it is put into.
+proc indented(m, line: Int, text: String, col: Int): String {
+    alloc b := m.line(line)
+    alloc n := near.blanks(b)
+    if n > col { n := col }
+    return n == 0 ? text : str.replace(text, "\n", "\n" + bytes_to_string(b[:n]))
+}
+# A snippet without its places to fill in, until somebody knows them: the text, and where the caret goes (letters).
+proc plain_snippet(s: String): List {
+    alloc out := ""
+    alloc caret := none
+    alloc i := 0
+    alloc deep := 0
+    loop i < length(s) {
+        alloc c := s[i]
+        if c == "\\" and i + 1 < length(s) {
+            out += s[i + 1]
+            i += 2
+            continue
+        }
+        if c == "}" and deep > 0 {
+            deep -= 1
+            i += 1
+            continue
+        }
+        if c == "$" {
+            alloc j := i + 1
+            alloc open := s[j:j + 1] == "{"
+            if open { j += 1 }
+            alloc name := ""
+            loop j < length(s) and str_find("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", s[j]) >= 0 { name += s[j]  j += 1 }
+            if name != "" {
+                if caret == none or name == "0" and caret == none { caret := length(out) }
+                if open {
+                    if s[j:j + 1] == ":" { deep += 1  i := j + 1  continue }
+                    if s[j:j + 1] == "|" {
+                        alloc end := str_find(s, "|}", j + 1)
+                        if end > 0 {
+                            out += str.split(s[j + 1:end], ",")[0]
+                            i := end + 2
+                            continue
+                        }
+                    }
+                    i := j + (s[j:j + 1] == "}" ? 1 : 0)
+                } else { i := j }
+                continue
+            }
+        }
+        out += c
+        i += 1
+    }
+    return [out, caret]
+}
+
+# --- what was taken before ----------------------------------------------------------------
+
+proc place_of_memory(wb) { return wb.settings.get("editor.suggest.shareSuggestSelections") ? wb.storage : wb.storage.of_folder }
+proc memory_of(wb) {
+    alloc key := wb.settings.get("editor.suggest.shareSuggestSelections") ? "all" : "folder"
+    alloc known := wb.suggest_memory   # one for all editors of the window
+    if not has_key(known, key) { known[key] := ranking.Memory(place_of_memory(wb).get("suggest.memory", none)) }
+    return known[key]
+}
+proc save_memory(wb) {
+    place_of_memory(wb).set("suggest.memory", memory_of(wb).kept())
+    return none
+}
+
+# --- commands -----------------------------------------------------------------------------
+
+alloc last := [none]                   # the one whose list was there last
+# The one that a command is for: whose list is open, else that of the editor in use.
+proc current(wb) {
+    if last[0] != none and last[0].now != none and last[0].e.win != none { return last[0] }
+    alloc e := wb.editor()
+    return e == none or not has_key(e, "suggest") ? none : e.suggest
+}
+proc attach(wb, e) {
+    e.suggest := Suggest(wb, e)
+    e.suggest.on_show.on(proc(s) { if s.now != none { last[0] := s } })
+    return none
+}
+proc start(wb) {
+    wb.suggest_memory := {}
+    near_words.start(wb)
+    wb.on_editor.on(proc(e) { attach(wb, e) })
+    proc add(id, title, fn) {
+        wb.commands.add(id, {title: title, run: proc(args) {
+            alloc s := current(wb)
+            return s == none ? none : fn(s, args)
+        }})
+    }
+    add(TRIGGER, "Trigger Suggest", proc(s, args) {
+        alloc auto := type_of(args) == 6 and (args.auto ?? false) == true
+        s.trigger({auto: auto})
+        s.e.reveal_caret()
+        return s.wb.focus_on(s.e)
+    })
+    proc choose(s, how) {
+        alloc it := s.widget.chosen()
+        if it == none { return s.cancel() }
+        s.accept(it.entry, how)
+        return s.wb.focus_on(s.e)
+    }
+    add("acceptSelectedSuggestion", "", proc(s, args) { return choose(s, {}) })
+    add("acceptAlternativeSelectedSuggestion", "", proc(s, args) { return choose(s, {other: true}) })
+    add("hideSuggestWidget", "", proc(s, args) { return s.cancel() })
+    add("selectNextSuggestion", "", proc(s, args) { return s.widget.go(1) })
+    add("selectPrevSuggestion", "", proc(s, args) { return s.widget.go(-1) })
+    add("selectNextPageSuggestion", "", proc(s, args) { return s.widget.go_page(1) })
+    add("selectPrevPageSuggestion", "", proc(s, args) { return s.widget.go_page(-1) })
+    add("selectLastSuggestion", "", proc(s, args) { return s.widget.go_end(1) })
+    add("selectFirstSuggestion", "", proc(s, args) { return s.widget.go_end(-1) })
+    add("focusSuggestion", "", proc(s, args) { return s.widget.mark(0) })
+    add("focusAndAcceptSuggestion", "", proc(s, args) {
+        s.widget.mark(0)
+        return choose(s, {})
+    })
+    add("toggleSuggestionDetails", "", proc(s, args) { return s.widget.toggle_details(false) })
+    add("toggleExplainMode", "", proc(s, args) { return s.widget.toggle_explain() })
+    add("toggleSuggestionFocus", "", proc(s, args) { return s.widget.toggle_focus() })
+    add("suggestWidgetCopy", "", proc(s, args) {
+        alloc text := s.widget.details.text.selected()
+        if text != "" { s.wb.win.copy(text) }
+        return none
+    })
+    add("editor.action.resetSuggestSize", "Reset Suggest Widget Size", proc(s, args) { return s.widget.save_size(none) })
+    add("insertBestCompletion", "", proc(s, args) { return s.accept_best(type_of(args) == 6 ? args.fallback ?? "tab" : "tab") })
+    add("insertNextSuggestion", "", proc(s, args) { return s.go_other(1) })
+    add("insertPrevSuggestion", "", proc(s, args) { return s.go_other(-1) })
+    return none
+}

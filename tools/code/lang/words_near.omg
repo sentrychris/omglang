@@ -1,0 +1,167 @@
+;;;omg
+
+# tools/code/lang/words_near.omg
+#
+# Suggestions that need no language server: the words of the text and of others that are open ("editor.wordBasedSuggestions"), asked only when nobody
+# knows more, and the files of the folder where a path is written in quotes ("./", "../", "/", "~/").
+#
+# The words of a chunk of a text (text/buffer.omg) are kept with it: a chunk never changes, so after a key only one of them is read again.
+
+import "std/path" as path
+import "../../browser/js/matcher.omg" as matcher
+import "../text/words.omg" as words
+import "near.omg" as near
+
+alloc MOST := 10000                    # words, as in VS Code
+alloc SLICE := 4                       # ms at a time
+
+# The words in b, once each, as {word: true}. rule: a pattern for matcher, or none for the usual words.
+proc words_of(b: Bytes, rule): Dict {
+    alloc out := {}
+    if rule != none {
+        alloc text := bytes_to_string(b)
+        alloc at := 0
+        loop at < length(text) {
+            alloc hit := false
+            try { hit := matcher.search(rule, text, at, false) } except { break }
+            if hit == false { break }
+            if hit[1] > hit[0] { out[text[hit[0]:hit[1]]] := true }
+            at := hit[1] > at ? hit[1] : at + 1
+        }
+        return out
+    }
+    alloc low := words.separators_of_names()
+    alloc n := length(b)
+    alloc i := 0
+    loop i < n {
+        alloc c := b[i]
+        # numbers with a point are one word: all others are read here, fast
+        if c >= 48 and c <= 57 or c == 45 or c == 46 {
+            alloc r := words.usual(b[i:i + 40 < n ? i + 40 : n], 0)
+            if r != none and r[0] == 0 and r[1] < 40 {
+                i += r[1]
+                continue
+            }
+        }
+        if low[c] != 0 or c >= 0xC2 and words.wide_blank(b, i) > 0 {
+            i += 1
+            continue
+        }
+        alloc e := i + 1
+        loop e < n and low[b[e]] == 0 and (b[e] < 0xC2 or words.wide_blank(b, e) == 0) { e += 1 }
+        if not (c >= 48 and c <= 57) or not near.is_number(b[i:e]) { out[bytes_to_string(b[i:e])] := true }
+        i := e
+    }
+    return out
+}
+# The words of several texts, fn({word: true}) when they are known. Returns a proc that stops it.
+proc gather(wb, models: List, fn: Proc): Proc {
+    alloc todo := []
+    alloc out := {}
+    for m in models {
+        alloc source := wb.languages.config(m.language).wordPattern ?? ""
+        alloc rule := none
+        alloc key := type_of(source) == 6 ? source.pattern : source
+        if key != "" { try { rule := matcher.compile(key, type_of(source) == 6 ? source.flags ?? "" : "") } except { key := "" } }
+        for c in m.buffer.chunks { append(todo, [c, key, rule]) }
+    }
+    alloc k := 0
+    alloc over := false
+    alloc timer := 0
+    proc step() {
+        alloc end := clock_ms() + SLICE
+        loop k < length(todo) and length(out) <= MOST {
+            alloc [c, key, rule] := todo[k]
+            alloc known := has_key(c, "words") and c.words[0] == key
+            if not known { c.words := [key, words_of(c.b, rule)] }
+            for w, _ in c.words[1] { out[w] := true }
+            k += 1
+            if not known and clock_ms() >= end { break }
+        }
+        if k >= length(todo) or length(out) > MOST { return fn(out) }
+        timer := wb.win.after(0, step)
+        return none
+    }
+    step()
+    return proc() {
+        if timer != 0 { wb.win.cancel(timer) }
+        over := true
+    }
+}
+
+proc start_words(wb) {
+    wb.languages.provide("completion", "*", {
+        name: "Words",
+        applies: proc(model) {
+            alloc how := wb.settings.get_for("editor.wordBasedSuggestions", model.language)
+            return how != "off" and how != false and not (how == "offWithInlineSuggestions" and wb.languages.has("inline", model))
+        },
+        ask: proc(model, how, give) {
+            alloc set := wb.settings.get_for("editor.wordBasedSuggestions", model.language)
+            alloc list := [model]
+            if set != "currentDocument" { for m in wb.files.all() { if m.uri != model.uri and (set == "allDocuments" or m.language == model.language) and m.buffer.size < 5000000 { append(list, m) } } }
+            alloc w := near.word_at(wb, model, how.at)
+            alloc [l, c] := how.at
+            alloc own := w == none ? "" : bytes_to_string(model.line(l)[w[0]:w[1]])
+            alloc range := [l, w == none ? c : w[0], l, c]
+            alloc replace := [l, range[1], l, w == none ? c : w[1]]
+            return gather(wb, list, proc(found) {
+                give({items: [{label: t, kind: "text", insert: t, range: range, replace: replace} for t, _ in found if t != own], partial: false})
+            })
+        }
+    })
+    return none
+}
+
+# --- paths ---------------------------------------------------------------------------------
+
+# The path that is written between the last quote and the caret, or none.
+proc path_before(b: Bytes, c: Int): String? {
+    alloc i := c
+    loop i > 0 {
+        alloc ch := b[i - 1]
+        if ch == 34 or ch == 39 or ch == 96 or ch == 40 { break }
+        if ch < 33 and ch != 32 or ch == 60 or ch == 62 or ch == 124 { return none }
+        i -= 1
+    }
+    if i == 0 { return none }
+    alloc s := bytes_to_string(b[i:c])
+    return s[:2] == "./" or s[:3] == "../" or s[:1] == "/" and s[:2] != "//" or s[:2] == "~/" ? s : none
+}
+proc start_paths(wb) {
+    wb.settings.define("omg.pathSuggestions.enabled", {type: "boolean", default: true, description: "Suggest files and folders where a path is written in quotes and no language server knows better: after \"./\", \"../\", \"/\" and \"~/\"."})
+    wb.languages.provide("completion", "*", {
+        name: "Paths",
+        triggers: ["/"],
+        applies: proc(model) { return wb.settings.get_for("omg.pathSuggestions.enabled", model.language) and (model.path ?? "") != "" },
+        ask: proc(model, how, give) {
+            alloc [l, c] := how.at
+            alloc written := path_before(model.line(l), c)
+            if written == none { return give(none) }
+            alloc cut := length(written)
+            loop written[cut - 1] != "/" { cut -= 1 }
+            alloc dir := written[:cut]
+            alloc home := env_get("HOME") ?? env_get("USERPROFILE") ?? "/"
+            dir := dir[:1] == "~" ? home + dir[1:] : (dir[:1] == "/" ? dir : path.join(path.dirname(model.path), dir))
+            alloc from := c - length(string_bytes(written[cut:]))
+            alloc items := []
+            try {
+                for name in read_dir(dir) {
+                    if name == "." or name == ".." { continue }
+                    alloc full := path.join(dir, name)
+                    if full == model.path { continue }
+                    alloc folder := is_dir(full)
+                    append(items, {label: name, kind: folder ? "folder" : "file", insert: name, range: [l, from, l, c], sort: (folder ? "0" : "1") + name, commit: folder ? ["/"] : []})
+                    if length(items) >= 5000 { break }
+                }
+            } except { }
+            give(length(items) == 0 ? none : {items: items, partial: false})
+        }
+    })
+    return none
+}
+proc start(wb) {
+    start_words(wb)
+    start_paths(wb)
+    return none
+}

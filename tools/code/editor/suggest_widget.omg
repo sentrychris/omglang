@@ -1,0 +1,859 @@
+;;;omg
+
+# tools/code/editor/suggest_widget.omg
+#
+# What suggest.omg shows: the list of suggestions below the caret (or above it when there is more room), and beside it what is known about the one
+# that is marked. Sizes, distances and behaviour are those of VS Code.
+#
+#     alloc w := widget.Widget(wb, editor)
+#     w.trigger(auto, 50)                              "Loading..." after 50 ms, when somebody has asked for it
+#     w.show_items(items, at, {frozen, auto, unmarked})
+#     w.hide()
+#     w.on_take {entry, index}       w.on_mark {entry, index}
+#
+# Its size stays when it is changed at its edges, for all editors and the next time.
+
+import "../../draw/canvas.omg" as canvas
+import "../../draw/font.omg" as letters
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/scroll.omg" as scroll
+import "../../ui/theme.omg" as theme
+import "../base/event.omg" as event
+import "../lang/kinds.omg" as kinds
+import "../lang/prose.omg" as prose
+import "../work/look.omg" as look
+import "../work/tool.omg" as tool
+import "std/str" as str
+
+alloc WIDE := 430
+alloc ROWS := 12
+alloc LEAST := 220
+alloc SIDE := 14                       # what stays free at the sides of the window
+alloc ENDS := 22                       # and above and below
+alloc EDGE := 4                        # where the pointer takes hold of an edge
+alloc KEY := "suggestWidget.size"
+
+proc most_of(a, b) { return a > b ? a : b }
+proc least_of(a, b) { return a < b ? a : b }
+proc one_line(s: String): String {
+    alloc at := str_find(s, "\n")
+    return at < 0 ? s : str.replace(str.replace(s, "\r", ""), "\n", " ")
+}
+# Is there more to say about it than the list does?
+proc has_more(e: Dict): Bool {
+    alloc docs := e.item.docs ?? none
+    if type_of(docs) == 6 { docs := docs.markdown ?? "" }
+    return docs != none and docs != "" or (e.item.detail ?? "") != "" and e.item.detail != e.item.label
+}
+proc is_object(it: Dict): Bool { return has_key(it, "label_detail") or has_key(it, "description") }
+
+# --- the rows ---------------------------------------------------------------------------
+
+class Rows extends scroll.Rolling {
+    alloc role := "listbox"
+    alloc name := "Suggest"
+    alloc hovers := true
+    alloc items := []
+    alloc at := -1
+    alloc under := -1                  # the row below the pointer
+    alloc on_more := false             # and whether it is on the arrow at its end
+    proc init(box) {
+        super.init()
+        self.box := box
+        self.step := 57
+    }
+    proc full_h() { return length(self.items) * self.box.row_h() }
+    proc view(): [Int] { return [self.x, self.y, self.w, self.h] }
+    proc arrange() {
+        self.bar.shown := self.full_h() > self.h
+        if self.bar.shown { self.bar.put(self.x + self.w - theme.px(scroll.BAR), self.y, theme.px(scroll.BAR), self.h) }
+        self.roll_to(self.top)
+        return none
+    }
+    proc row_at(y: Int): Int {
+        if y < self.y or y >= self.y + self.h { return -1 }
+        alloc k := (y - self.y + self.top) // self.box.row_h()
+        return k < length(self.items) ? k : -1
+    }
+    proc over_more(k: Int, x: Int): Bool { return k == self.at and k >= 0 and has_more(self.items[k]) and x >= self.x + self.w - theme.px(28) and x < self.x + self.w - theme.px(8) }
+    proc moved(x, y) {
+        alloc k := self.row_at(y)
+        alloc m := self.over_more(k, x)
+        if k != self.under or m != self.on_more {
+            self.under := k
+            self.on_more := m
+            self.damage()
+        }
+        return none
+    }
+    proc leave() {
+        self.under := -1
+        self.on_more := false
+        return self.damage()
+    }
+    proc press(x: Int, y: Int, button: Int, clicks: Int, held: Int): Bool {
+        alloc k := self.row_at(y)
+        if button != 1 or k < 0 { return true }
+        if self.over_more(k, x) { self.box.toggle_details(false) } else {
+            self.box.mark(k)
+            self.box.take_it(k)
+        }
+        return true
+    }
+    # Row k, `rest` pixels below the top of what is seen when it was not to be seen before.
+    proc reveal_row(k: Int, rest: Int) {
+        alloc h := self.box.row_h()
+        if k * h >= self.top and (k + 1) * h <= self.top + self.h { return none }
+        return self.roll_to(rest >= 0 ? k * h - rest : (k * h < self.top ? k * h : (k + 1) * h - self.h))
+    }
+    proc states(): List { return [] }
+    proc value(): String { return self.at >= 0 and self.at < length(self.items) ? self.said(self.items[self.at]) : "" }
+    proc said(e): String {
+        alloc it := e.item
+        alloc more := is_object(it) ? (it.label_detail ?? "") + ((it.description ?? "") == "" ? "" : ", " + it.description) : ""
+        return f"{it.label}{more}, {kinds.title(it.kind)}"
+    }
+    proc parts(): List {
+        alloc out := []
+        alloc h := self.box.row_h()
+        if h <= 0 { return out }
+        for k in self.top // h..least_of(length(self.items), (self.top + self.h + h - 1) // h) {
+            append(out, {id: self.id * 1000 + k, role: "option", name: self.items[k].item.label, value: self.items[k].item.kind, states: k == self.at ? ["selected"] : [], rect: [self.x, self.y + k * h - self.top, self.w, h], kids: []})
+        }
+        return out
+    }
+    proc paint() {
+        alloc c := look.c
+        alloc h := self.box.row_h()
+        alloc clip := canvas.get_clip()
+        alloc first := most_of(0, (clip[1] - self.y + self.top) // h)
+        for k in first..length(self.items) {
+            alloc y := self.y + k * h - self.top
+            if y >= clip[3] or y >= self.y + self.h { break }
+            self.paint_row(k, y, h, c)
+        }
+        return none
+    }
+    proc paint_row(k: Int, y: Int, h: Int, c) {
+        alloc e := self.items[k]
+        alloc it := e.item
+        alloc o := self.box.editor.options
+        alloc here := k == self.at
+        alloc frozen := self.box.now == "frozen"
+        if here { canvas.fill(self.x, y, self.w, h, c["editorSuggestWidget.selectedBackground"]) } elif k == self.under { canvas.fill(self.x, y, self.w, h, c["list.hoverBackground"]) }
+        if here and look.now.type[:2] == "hc" { canvas.frame(self.x, y, self.w, h, theme.px(1), c["contrastActiveBorder"]) }
+        alloc fade := (it.deprecated ?? false) ? 0.66 : 1.0
+        if frozen { fade := fade * 0.8 }
+        alloc ink := look.faded(c[here ? "editorSuggestWidget.selectedForeground" : "editorSuggestWidget.foreground"], fade)
+        alloc bright := look.faded(c[here ? "editorSuggestWidget.focusHighlightForeground" : "editorSuggestWidget.highlightForeground"], fade)
+        alloc x := self.x + theme.px(2)
+        alloc s := theme.px(16)
+        if o["suggest.showIcons"] {
+            alloc swatch := it.kind == "color" ? color_of(it) : none
+            if swatch != none {
+                canvas.fill(x + theme.px(3), y + (h - theme.px(11)) // 2, theme.px(11), theme.px(11), swatch)
+                canvas.frame(x + theme.px(3), y + (h - theme.px(11)) // 2, theme.px(11), theme.px(11), theme.px(1), look.faded(ink, 0.5))
+            } else {
+                alloc icon := self.box.icon_of(it)
+                if type_of(icon) == 7 { icon(x, y + (h - s) // 2, s) } else {
+                    alloc color := c[icon[1]] ?? 0
+                    if here and color == 0 { color := c["editorSuggestWidget.selectedIconForeground"] }
+                    look.sign(icon[0], x, y + (h - s) // 2, s, color == 0 ? ink : color)
+                }
+            }
+            x += s + theme.px(4)
+        } else { x += theme.px(4) }
+        alloc right := self.x + self.w - theme.px(10)
+        alloc more := has_more(e)
+        if here and more {
+            alloc open := self.box.details_on()
+            right -= theme.px(18)
+            if self.on_more { canvas.round_rect(right - theme.px(1), y + (h - theme.px(18)) // 2, theme.px(18), theme.px(18), theme.px(4), 0, c["toolbar.hoverBackground"]) }
+            look.sign(open ? "chevron-left" : "chevron-right", right, y + (h - s) // 2, s, ink)
+            right -= theme.px(4)
+        }
+        # the words at the right end
+        alloc f := self.box.font(false)
+        alloc small := self.box.small_font()
+        alloc base := y + (h - f.asc - f.desc) // 2 + f.asc
+        alloc label := utf8.cps(it.label)
+        alloc object := is_object(it)
+        alloc told := object ? it.description ?? "" : (here and not self.box.details_on() ? it.detail ?? "" : "")
+        alloc room := right - x
+        alloc label_w := letters.measure(f, label, 0, length(label))
+        if told != "" and o["suggest.showInlineDetails"] {
+            alloc cps := utf8.cps(one_line(told))
+            if length(cps) > 200 { cps := cps[:200] }
+            alloc w := letters.measure(small, cps, 0, length(cps))
+            alloc place := most_of(0, least_of(w, room - label_w - theme.px(12)))
+            if place > theme.px(16) {
+                alloc shown := w <= place ? cps : cut(small, cps, place)
+                alloc sw := letters.measure(small, shown, 0, length(shown))
+                canvas.text(small, shown, 0, length(shown), right - sw, y + (h - small.asc - small.desc) // 2 + small.asc, look.faded(ink, 0.7))
+                room -= sw + theme.px(8)
+            }
+        }
+        if label_w > room { label := cut(f, label, room) }
+        # the letters that were found in it stand out
+        alloc bold := self.box.font(true)
+        alloc lit := {}
+        for [a, b] in e.marks { for k2 in a..b { lit[k2] := true } }
+        alloc x0 := x
+        alloc i := 0
+        loop i < length(label) {
+            alloc on := has_key(lit, i)
+            alloc j := i + 1
+            loop j < length(label) and has_key(lit, j) == on { j += 1 }
+            alloc font := on ? bold : f
+            canvas.text(font, label, i, j, x, base, on ? bright : ink)
+            x += letters.measure(font, label, i, j)
+            i := j
+        }
+        if it.deprecated ?? false { canvas.fill(x0, base - f.asc // 3, x - x0, theme.px(1), ink) }
+        if object and (it.label_detail ?? "") != "" {
+            alloc d := utf8.cps(one_line(it.label_detail))
+            alloc left := x0 + room - x
+            if letters.measure(f, d, 0, length(d)) > left { d := cut(f, d, left) }
+            canvas.text(f, d, 0, length(d), x, base, look.faded(ink, 0.6))
+        }
+        return none
+    }
+}
+proc cut(f, cps: [Int], w: Int): [Int] {
+    alloc dots := letters.advance(f, 0x2026)
+    alloc n := 0
+    alloc sum := dots
+    if sum > w { return [] }
+    loop n < length(cps) {
+        sum += letters.advance(f, cps[n])
+        if sum > w { break }
+        n += 1
+    }
+    return [*cps[:n], 0x2026]
+}
+# "#ff0000" in the name, the detail or the text of a colour, as VS Code looks for it.
+proc color_of(it: Dict): Int? {
+    alloc docs := it.docs ?? none
+    if type_of(docs) == 6 { docs := docs.markdown ?? "" }
+    for s in [it.label, it.detail ?? "", docs ?? ""] {
+        if type_of(s) != 4 { continue }
+        alloc at := str_find(s, "#")
+        if at >= 0 {
+            alloc n := at + 1
+            loop n < length(s) and str_find("0123456789abcdefABCDEF", s[n]) >= 0 { n += 1 }
+            if n - at in [4, 7, 9] { return look.read_color(s[at:n]) }
+        }
+        alloc r := str_find(s, "rgb")
+        if r >= 0 {
+            alloc nums := []
+            alloc num := ""
+            for ch in s[r:] {
+                if ch >= "0" and ch <= "9" or ch == "." { num += ch } else {
+                    if num != "" { append(nums, num)  num := "" }
+                    if ch == ")" { break }
+                }
+            }
+            if length(nums) >= 3 {
+                alloc out := 0xFF
+                for v in nums[:3] { out := out << 8 | least_of(255, int(str.split(v, ".")[0] == "" ? "0" : str.split(v, ".")[0])) }
+                return out
+            }
+        }
+    }
+    return none
+}
+
+# --- what is known about one ------------------------------------------------------------
+
+class Details extends core.Widget {
+    alloc role := "document"
+    alloc name := "Details of the Suggestion"
+    alloc focusable := true
+    alloc clips := true
+    alloc size := none                 # [w, h] when somebody has changed it
+    alloc below := true
+    alloc grab := none
+    proc init(box) {
+        super.init()
+        self.box := box
+        self.context := {suggestWidgetDetailsFocused: true}      # and what the editor has: see suggest.omg
+        self.text := prose.Prose(box.wb, {ink: "editorSuggestWidget.foreground"})
+        self.roll := scroll.Scroll(self.text)
+        self.close := tool.Tool({icon: "close", tip: "Close", run: proc() { box.toggle_details(false) }})
+        self.kids := [self.roll, self.close]
+        self.shown := false
+    }
+    proc set(e, loading: Bool, explain: Bool) {
+        self.text.size := self.box.font_size()
+        self.text.line_h := self.box.line_times()
+        self.text.mono := none
+        if loading {
+            self.text.set([{plain: "Loading..."}])
+        } elif explain {
+            alloc it := e.item
+            alloc said := f"score: {e.points}\nprefix: {e.word == "" ? "(no prefix)" : e.word}\nword: {(it.filter ?? "") != "" ? it.filter + " (filterText)" : it.label}\n"
+            said += f"distance: {e.distance} (localityBonus-setting)\nindex: {e.index}, based on {(it.sort ?? "") != "" ? "sortText: \"" + it.sort + "\"" : "label"}\ncommit_chars: {list_join([c for c in it.commit ?? []], "")}"
+            self.text.set([{plain: "Provider: " + (e.provider.name ?? "unknown")}, {code: said}])
+        } else {
+            alloc list := []
+            if (e.item.detail ?? "") != "" { append(list, {code: e.item.detail, language: ""}) }
+            alloc docs := e.item.docs ?? none
+            if docs != none {
+                if type_of(docs) == 6 { docs := docs.markdown ?? "" }
+                if docs != "" { append(list, {markdown: docs}) }
+            }
+            self.text.set(list)
+        }
+        self.roll.top := 0
+        self.changed()
+        return none
+    }
+    proc empty(): Bool { return self.text.empty() }
+    proc label(): String { return self.text.text }
+    # How large it would like to be, at most `most` wide.
+    proc natural(most: Int): [Int] {
+        alloc w := least_of(most, self.size != none ? self.size[0] : theme.px(330))
+        alloc h := self.text.heights(w - theme.px(8 + 26))[1] + theme.px(10)
+        return [w, self.size != none ? self.size[1] : h]
+    }
+    proc arrange() {
+        alloc p := theme.px(1)
+        self.close.shown := true
+        alloc s := theme.px(22)
+        self.close.put(self.x + self.w - s - theme.px(3), self.y + theme.px(2), s, s)
+        self.roll.put(self.x + theme.px(8), self.y + theme.px(4), self.w - theme.px(8) - theme.px(12), self.h - theme.px(8))
+        return none
+    }
+    proc roll_by(n: Int) { return self.roll.roll_to(self.roll.top + n) }
+    proc wheel(turn, x, y) {
+        self.roll_by(0 - turn * theme.px(48))
+        return true
+    }
+    proc key(name, held) {
+        if held == core.CTRL and name == "c" {
+            alloc s := self.text.selected()
+            if s != "" { self.win.copy(s) }
+            return true
+        }
+        if held == core.CTRL and name == "a" {
+            self.text.select_all()
+            return true
+        }
+        if held != 0 { return false }
+        if name == "home" { self.roll.roll_to(0)  return true }
+        if name == "end" { self.roll.roll_to(self.text.h)  return true }
+        # who types means the editor
+        alloc e := self.box.editor
+        self.box.wb.focus_on(e)
+        return e.key(name, held)
+    }
+    proc blur() { return self.box.left_details() }
+    # the edges that can be moved: the one at the side away from the list, and the lower one (the upper one when the list is above)
+    proc edge_at(x, y): String {
+        alloc e := theme.px(EDGE)
+        alloc side := self.box.details_side == "left" ? x < self.x + e : x >= self.x + self.w - e
+        alloc end := self.below ? y >= self.y + self.h - e : y < self.y + e
+        return (side ? "w" : "") + (end ? "h" : "")
+    }
+    proc pointer(x, y) {
+        alloc e := self.grab != none ? self.grab[0] : self.edge_at(x, y)
+        return e == "" ? "arrow" : (e == "h" ? "size-v" : "size-h")
+    }
+    proc press(x: Int, y: Int, button: Int, clicks: Int, held: Int): Bool {
+        alloc e := self.edge_at(x, y)
+        if e != "" and button == 1 { self.grab := [e, x, y, self.w, self.h] }
+        return true
+    }
+    proc drag(x: Int, y: Int) {
+        if self.grab == none { return none }
+        alloc [e, x0, y0, w, h] := self.grab
+        if e[:1] == "w" { w += self.box.details_side == "left" ? x0 - x : x - x0 }
+        if e[-1:] == "h" { h += self.below ? y - y0 : y0 - y }
+        self.size := [most_of(theme.px(LEAST), w), most_of(self.box.row_h() * 2, h)]
+        self.box.place()
+        return none
+    }
+    proc release(x, y, button) {
+        self.grab := none
+        return none
+    }
+    proc paint() {
+        alloc c := look.c
+        canvas.over(core.shadow(self.w, self.h, theme.px(3)), self.x, self.y + theme.px(2), c["widget.shadow"])
+        canvas.round_rect(self.x, self.y, self.w, self.h, theme.px(3), 0, c["editorSuggestWidget.background"])
+        return none
+    }
+    proc paint_after() { return canvas.round_rect(self.x, self.y, self.w, self.h, theme.px(3), theme.px(1), look.c[self.focused() ? "focusBorder" : "editorSuggestWidget.border"]) }
+}
+
+# --- both -------------------------------------------------------------------------------
+
+class Widget extends core.Widget {
+    alloc role := "group"
+    alloc name := "Suggestions"
+    alloc clips := true
+    alloc now := ""                    # "", "loading", "empty", "open", "frozen", "details" (these have the keyboard)
+    alloc auto := false
+    alloc message := ""
+    alloc above := false
+    alloc at_place := [0, 0]
+    alloc explain := false
+    alloc marked := none               # the entry whose details were asked for
+    alloc timers := none
+    alloc grab := none
+    alloc wanted := none               # the size while an edge is held
+    alloc details_side := "right"
+    proc init(wb, editor) {
+        super.init()
+        self.wb := wb
+        self.editor := editor
+        self.on_take := event.Event()
+        self.on_mark := event.Event()
+        self.on_open := event.Event()          # after it is there, or gone
+        self.on_focus := event.Event()         # true: the details have the keyboard, false: no longer
+        self.rows := Rows(self)
+        self.details := Details(self)
+        self.timers := {}
+        self.kids := [self.rows]
+        self.status := [none, none]
+        self.shown := false
+        self.added := false
+    }
+
+    # --- sizes ---
+
+    proc font_size(): Float | Int { return self.editor.options.suggestFontSize > 0 ? self.editor.options.suggestFontSize : self.editor.options.fontSize }
+    proc row_h(): Int {
+        alloc v := self.editor.options.suggestLineHeight
+        return v > 0 ? theme.px(v < 8 ? 8 : (v > 1000 ? 1000 : v)) : self.editor.row_h()
+    }
+    proc line_times() { return self.row_h() / theme.now.scale / self.font_size() }
+    proc font(bold: Bool): Dict {
+        alloc f := self.editor.fonts[0]
+        alloc px := self.font_size() * theme.now.scale
+        return letters.sized(self.editor.fonts[bold ? 2 : 0].face, px, bold and self.editor.fonts[2].bold, false)
+    }
+    proc small_font(): Dict { return letters.sized(self.editor.fonts[0].face, self.font_size() * theme.now.scale * 0.85, false, false) }
+    proc status_h(): Int { return self.editor.options["suggest.showStatusBar"] and self.now != "loading" and self.now != "empty" ? self.row_h() : 0 }
+    proc icon_of(it: Dict) {
+        if (it.kind == "file" or it.kind == "folder") and has_key(self.wb, "icons") and self.wb.icons != none {
+            alloc docs := it.docs ?? ""
+            alloc fn := self.wb.icons.of((it.detail ?? "") != "" ? it.detail : it.label, {dir: it.kind == "folder", open: false})
+            if fn != none { return fn }
+        }
+        return kinds.sign(it.kind)
+    }
+
+    # --- states ---
+
+    proc is_open(): Bool { return self.now in ["open", "frozen", "details"] }
+    proc details_on(): Bool { return self.wb.storage.get("suggestWidget.details", false) }
+    proc trigger(auto: Bool, delay: Int) {
+        if self.now != "" { return none }
+        self.at_place := self.editor.caret()
+        self.auto := auto
+        self.stop("loading")
+        if not auto {
+            self.timers["loading"] := self.win_of().after(delay, proc() {
+                self.timers["loading"] := none
+                self.set_now("loading")
+            })
+        }
+        return none
+    }
+    proc win_of() { return self.wb.win }
+    proc stop(what: String) {
+        if (self.timers[what] ?? none) != none { self.wb.win.cancel(self.timers[what]) }
+        self.timers[what] := none
+        return none
+    }
+    proc set_now(now: String) {
+        if now == "loading" or now == "empty" {
+            self.message := now == "loading" ? "Loading..." : "No suggestions."
+            self.marked := none
+            self.rows.items := []
+            self.rows.at := -1
+            self.rows.shown := false
+        } else { self.rows.shown := now != "" }
+        alloc was := self.now
+        self.now := now
+        if now == "" {
+            self.rows.items := []
+            self.rows.at := -1
+            self.marked := none
+            self.explain := false
+            self.wanted := none
+            self.stop("loading")
+            self.stop("details")
+        }
+        if now != "" and not self.added {
+            self.added := true
+            self.editor.overlays.add(self, proc(e) { return self.now == "" ? none : self.spot() }, {outside: true})
+            self.editor.overlays.add(self.details, proc(e) { return self.details_spot() }, {outside: true})
+        }
+        if now == "" and self.added {
+            self.added := false
+            self.details.shown := false
+            self.editor.overlays.remove(self.details)
+            self.editor.overlays.remove(self)
+        }
+        self.place()
+        if (was == "") != (now == "") or was != now { self.on_open.fire(self) }
+        return none
+    }
+    proc place() {
+        if self.added {
+            self.editor.overlays.place()
+            self.damage()
+        }
+        return none
+    }
+    # items: entries in order. at: which one is marked, how: {frozen, auto, unmarked}
+    proc show_items(items: List, at: Int, how: Dict) {
+        self.at_place := self.editor.caret()
+        self.stop("loading")
+        if (how.frozen ?? false) and self.now != "empty" and self.now != "" { return self.set_now("frozen") }
+        if length(items) == 0 {
+            self.set_now(how.auto ? "" : "empty")
+            return none
+        }
+        self.auto := how.auto
+        alloc before := self.marked
+        self.marked := none
+        alloc new := self.now == "" or self.now == "loading" or self.now == "empty"
+        self.rows.items := items
+        self.rows.at := -1
+        self.rows.under := -1
+        if new { self.rows.top := 0 }
+        self.set_now((how.frozen ?? false) ? "frozen" : "open")
+        alloc k := how.unmarked ? -1 : at
+        self.rows.roll_to(0)
+        if at > 0 { self.rows.reveal_row(at, self.row_h() // 3) }
+        self.set_mark(k)
+        return none
+    }
+    proc hide() {
+        self.stop("loading")
+        if self.now != "" {
+            # never smaller than a few rows the next time
+            alloc size := self.wb.storage.get(KEY, none)
+            if size != none and size[1] < ceil(self.row_h() / theme.now.scale * 4.3) { self.wb.storage.set(KEY, [size[0], ceil(self.row_h() / theme.now.scale * 4.3)]) }
+            alloc had := self.details.focused()
+            self.set_now("")
+            if had { self.wb.focus_on(self.editor) }
+        }
+        return none
+    }
+    # The entry that is marked, with its place, or none.
+    proc chosen() {
+        if not self.is_open() or self.rows.at < 0 or self.rows.at >= length(self.rows.items) { return none }
+        return {entry: self.rows.items[self.rows.at], index: self.rows.at}
+    }
+    proc take_it(k: Int) {
+        if k >= 0 and k < length(self.rows.items) { self.on_take.fire({entry: self.rows.items[k], index: k}) }
+        return none
+    }
+    proc mark(k: Int) {
+        if self.now == "details" {
+            self.set_now("open")
+            self.wb.focus_on(self.editor)
+        }
+        return self.set_mark(k)
+    }
+    proc set_mark(k: Int) {
+        self.rows.at := k
+        self.rows.damage()
+        self.stop("details")
+        if k < 0 or k >= length(self.rows.items) {
+            self.marked := none
+            self.details.shown := false
+            self.on_open.fire(self)
+            return none
+        }
+        alloc e := self.rows.items[k]
+        self.rows.reveal_row(k, -1)
+        self.marked := e
+        self.on_mark.fire({entry: e, index: k})
+        # what is known already is there at once, the rest when it comes
+        if e.resolved { self.fill(false) } else {
+            self.timers["details"] := self.wb.win.after(250, proc() {
+                self.timers["details"] := none
+                if self.marked == none or self.marked.id != e.id { return none }
+                self.fill(true)
+            })
+            self.resolve(e, proc() {
+                if self.marked == none or self.marked.id != e.id or self.now == "" { return none }
+                self.stop("details")
+                self.fill(false)
+            })
+        }
+        return none
+    }
+    alloc resolve := none              # proc(entry, fn): see suggest.omg
+    proc fill(loading: Bool) {
+        self.rows.damage()
+        if not self.details_on() or self.marked == none {
+            self.details.shown := false
+            self.on_open.fire(self)
+            return none
+        }
+        self.details.set(self.marked, loading, self.explain)
+        self.on_open.fire(self)
+        return self.place()
+    }
+
+    # --- moving ---
+
+    proc go(by: Int) {
+        alloc n := length(self.rows.items)
+        if n == 0 { return none }
+        alloc k := self.rows.at
+        return self.mark(k < 0 ? (by > 0 ? 0 : n - 1) : ((k + by) % n + n) % n)
+    }
+    # A page as lists have it: to the last row that is seen, and from there on by a page.
+    proc go_page(way: Int) {
+        if self.now == "details" { return self.details.roll_by(way * theme.px(80)) }
+        alloc n := length(self.rows.items)
+        if n == 0 { return none }
+        alloc h := self.row_h()
+        alloc first := (self.rows.top + h - 1) // h
+        alloc last := most_of(first, least_of(n - 1, (self.rows.top + self.rows.h) // h - 1))
+        alloc page := most_of(1, self.rows.h // h)
+        if way > 0 { return self.mark(self.rows.at < last ? last : least_of(n - 1, self.rows.at + page - 1)) }
+        return self.mark(self.rows.at > first ? first : most_of(0, self.rows.at - page + 1))
+    }
+    proc go_end(way: Int) {
+        if self.now == "details" { return self.details.roll.roll_to(way > 0 ? self.details.text.h : 0) }
+        return length(self.rows.items) == 0 ? none : self.mark(way > 0 ? length(self.rows.items) - 1 : 0)
+    }
+    proc toggle_details(focused: Bool) {
+        if not self.is_open() { return none }
+        if self.details_on() {
+            self.wb.storage.set("suggestWidget.details", false)
+            alloc had := self.details.focused()
+            self.details.shown := false
+            if self.now == "details" { self.set_now("open") }
+            if had { self.wb.focus_on(self.editor) }
+            self.place()
+            self.on_open.fire(self)
+        } elif self.marked != none and (has_more(self.marked) or self.explain or not self.marked.resolved) {
+            self.wb.storage.set("suggestWidget.details", true)
+            self.fill(not self.marked.resolved)
+        }
+        self.rows.damage()
+        return none
+    }
+    proc toggle_explain() {
+        if self.marked == none { return none }
+        self.explain := not self.explain
+        if self.details_on() { self.fill(false) } else { self.toggle_details(false) }
+        return none
+    }
+    alloc leaving := false
+    proc toggle_focus() {
+        if self.now == "details" {
+            self.set_now("open")
+            self.wb.focus_on(self.editor)
+        } elif self.now == "open" {
+            if not self.details_on() { self.toggle_details(true) }
+            if self.details.shown {
+                self.leaving := true
+                self.set_now("details")
+                self.wb.focus_on(self.details)
+                self.leaving := false
+            }
+        }
+        return none
+    }
+    # The details have lost the keyboard: to the editor, or elsewhere, and then all of it goes.
+    proc left_details() {
+        if self.now == "details" { self.now := "open" }
+        self.on_focus.fire(false)
+        return self.damage()
+    }
+
+    # --- places ---
+
+    # [x, y, w, h] of the list
+    proc spot(): [Int] {
+        alloc e := self.editor
+        alloc win := self.wb.win
+        alloc r := self.row_h()
+        alloc edge := theme.px(1)
+        alloc place := e.spot_of(self.at_place)
+        alloc ends := theme.px(ENDS)
+        alloc side := theme.px(SIDE)
+        alloc below := win.h - (place[1] + place[3]) - ends
+        alloc over := place[1] - ends
+        alloc [w, h] := [0, 0]
+        if self.now == "loading" or self.now == "empty" {
+            h := r + edge * 2
+            w := theme.px(WIDE) // 2
+            self.above := below < h - ends and over > h
+        } else {
+            alloc size := self.wanted ?? self.wb.storage.get(KEY, none)
+            alloc bar := self.status_h()
+            alloc full := bar + length(self.rows.items) * r + edge * 2
+            w := least_of(size == none ? theme.px(WIDE) : theme.px(size[0]), win.w - edge * 2 - side * 2)
+            h := size == none ? bar + ROWS * r + edge * 2 : theme.px(size[1])
+            alloc room_below := least_of(below, full)
+            alloc room_above := least_of(over, full)
+            h := least_of(most_of(h, r + bar), least_of(most_of(room_below, room_above) + edge * 2, full))
+            self.above := h > room_below and room_above > room_below or self.force_above and over > theme.px(150)
+            h := least_of(h, most_of(r + bar, self.above ? room_above : room_below))
+        }
+        alloc x := place[0]
+        if x + w + side > win.w { x := most_of(0, win.w - w - side) }
+        return [x, self.above ? place[1] - h : place[1] + place[3], w, h]
+    }
+    alloc force_above := false
+    # Beside the list where there is room: at the right, at the left, else below it (above it when the list is above the caret).
+    proc details_spot() {
+        if not self.is_open() or self.marked == none or not self.details_on() or self.details.empty() { return none }
+        alloc win := self.wb.win
+        alloc edge := theme.px(1)
+        alloc side := theme.px(SIDE)
+        alloc ends := theme.px(ENDS)
+        alloc [x, y, w, h] := [self.x, self.y, self.w, self.h]
+        alloc want := self.details.natural(win.w)
+        alloc top := not self.above
+        alloc tops := {
+            right: [win.w - (x + w + side), win.h - y - ends, y + h - ends],
+            left: [x - side, win.h - y - ends, y + h - ends],
+            under: [w, top ? win.h - y - h - ends : y - ends, top ? win.h - y - h - ends : y - ends]
+        }
+        alloc where := "under"
+        if tops.right[0] >= want[0] { where := "right" } elif tops.left[0] >= want[0] { where := "left" } elif tops.under[1] < want[1] {
+            # nowhere enough: where the least is missing
+            alloc miss := [["right", tops.right[0] - want[0]], ["left", tops.left[0] - want[0]], ["under", tops.under[1] - want[1]]]
+            for m in miss { if m[1] > (where == "right" ? miss[0][1] : (where == "left" ? miss[1][1] : miss[2][1])) { where := m[0] } }
+        }
+        self.details_side := where
+        alloc t := tops[where]
+        alloc dw := where == "under" ? w : least_of(want[0], most_of(theme.px(LEAST), t[0]))
+        if where == "under" or dw != want[0] { want := [dw, self.details.size != none ? want[1] : self.details.text.heights(dw - theme.px(34))[1] + theme.px(10)] }
+        alloc dh := least_of(want[1], most_of(t[1], t[2]))
+        if where == "under" { return top ? [x, y + h - edge, dw, least_of(dh, t[1])] : [x, y - least_of(dh, t[1]) + edge, dw, least_of(dh, t[1])] }
+        alloc at_top := top ? dh <= t[1] : dh > t[2]
+        self.details.below := at_top
+        alloc dx := where == "right" ? x + w - edge : x - dw + edge
+        return [dx, at_top ? y : y + h - dh, dw, dh]
+    }
+    proc arrange() {
+        alloc e := theme.px(1)
+        alloc bar := self.status_h()
+        self.rows.put(self.x + e, self.y + e, self.w - e * 2, self.h - e * 2 - bar)
+        return none
+    }
+
+    # --- the pointer ---
+
+    proc edge_at(x, y): String {
+        if not self.is_open() { return "" }
+        alloc e := theme.px(EDGE)
+        return (x >= self.x + self.w - e ? "w" : "") + ((self.above ? y < self.y + e : y >= self.y + self.h - e) ? "h" : "")
+    }
+    proc pointer(x, y) {
+        alloc e := self.grab != none ? self.grab[0] : self.edge_at(x, y)
+        return e == "" ? "arrow" : (e == "h" ? "size-v" : "size-h")
+    }
+    proc press(x: Int, y: Int, button: Int, clicks: Int, held: Int): Bool {
+        alloc e := self.edge_at(x, y)
+        if e == "" or button != 1 { return true }
+        if clicks == 2 {
+            # as wide as the longest name
+            alloc sizes := lists_longest(self.rows.items, self.font(false))
+            self.save_size([e[:1] == "w" ? sizes // floor(theme.now.scale * 1) + 60 : self.w // theme.now.scale, e[-1:] == "h" ? ROWS * self.row_h() / theme.now.scale : self.h / theme.now.scale])
+            return true
+        }
+        self.grab := [e, x, y, self.w, self.h]
+        return true
+    }
+    proc drag(x: Int, y: Int) {
+        if self.grab == none { return none }
+        alloc [e, x0, y0, w, h] := self.grab
+        if e[:1] == "w" { w += x - x0 }
+        if e[-1:] == "h" { h += self.above ? y0 - y : y - y0 }
+        self.wanted := [most_of(LEAST, floor(w / theme.now.scale)), floor(most_of(self.row_h() + self.status_h(), h) / theme.now.scale)]
+        return self.place()
+    }
+    proc release(x: Int, y: Int, button: Int) {
+        if self.grab == none { return none }
+        alloc [e, x0, y0, w, h] := self.grab
+        self.grab := none
+        if self.wanted == none { return none }
+        alloc was := self.wb.storage.get(KEY, none)
+        alloc new := self.wanted
+        self.wanted := none
+        # a little nudge at one side does not fix the other
+        if e == "w" or abs(new[1] * theme.now.scale - h) < self.row_h() / 2 { new := [new[0], was == none ? floor((ROWS * self.row_h() + 2) / theme.now.scale) : was[1]] }
+        if e == "h" { new := [was == none ? WIDE : was[0], new[1]] }
+        return self.save_size(new)
+    }
+    proc save_size(size) {
+        self.wb.storage.set(KEY, size == none ? none : [floor(size[0]), floor(size[1])])
+        return self.place()
+    }
+    proc wheel(turn, x, y) { return true }
+
+    # --- drawing ---
+
+    proc label(): String { return self.now == "loading" or self.now == "empty" ? self.message : self.name }
+    proc paint() {
+        alloc c := look.c
+        canvas.over(core.shadow(self.w, self.h, theme.px(3)), self.x, self.y + theme.px(2), c["widget.shadow"])
+        canvas.round_rect(self.x, self.y, self.w, self.h, theme.px(3), 0, c["editorSuggestWidget.background"])
+        if self.now == "loading" or self.now == "empty" {
+            alloc f := letters.own("ui", self.font_size() * theme.now.scale, false, false)
+            alloc cps := utf8.cps(self.message)
+            canvas.text(f, cps, 0, length(cps), self.x + theme.px(22), self.y + (self.h - f.asc - f.desc) // 2 + f.asc, c["editorSuggestWidget.foreground"])
+        }
+        return none
+    }
+    proc paint_after() {
+        alloc c := look.c
+        alloc bar := self.status_h()
+        if bar > 0 {
+            alloc y := self.y + self.h - bar - theme.px(1)
+            canvas.fill(self.x, y, self.w, theme.px(1), c["editorSuggestWidget.border"])
+            alloc f := self.small_font()
+            alloc ink := c["editorSuggestWidgetStatus.foreground"]
+            alloc base := y + (bar - f.asc - f.desc) // 2 + f.asc
+            alloc x := self.x + theme.px(4)
+            for t in self.status_texts() {
+                alloc cps := utf8.cps(t)
+                canvas.text(f, cps, 0, length(cps), x, base, ink)
+                x += letters.measure(f, cps, 0, length(cps)) + theme.px(12)
+            }
+            alloc more := self.more_text()
+            if more != "" {
+                alloc cps2 := utf8.cps(more)
+                canvas.text(f, cps2, 0, length(cps2), self.x + self.w - theme.px(8) - letters.measure(f, cps2, 0, length(cps2)), base, ink)
+            }
+        }
+        canvas.round_rect(self.x, self.y, self.w, self.h, theme.px(3), theme.px(1), c["editorSuggestWidget.border"])
+        return none
+    }
+    # "Insert (Enter)", "Replace (Shift+Enter)", as the menu suggestWidgetStatusBar of VS Code has them
+    proc status_texts(): [String] {
+        if self.marked == none { return [] }
+        alloc replace := self.editor.options["suggest.insertMode"] == "replace"
+        alloc out := [with_key(self.wb, replace ? "Replace" : "Insert", "acceptSelectedSuggestion")]
+        if self.marked.till != self.marked.to { append(out, with_key(self.wb, replace ? "Insert" : "Replace", "acceptAlternativeSelectedSuggestion")) }
+        return out
+    }
+    proc more_text(): String {
+        if self.marked == none or not has_more(self.marked) { return "" }
+        return with_key(self.wb, self.details_on() ? "Show Less" : "Show More", "toggleSuggestionDetails")
+    }
+}
+proc with_key(wb, title: String, id: String): String {
+    alloc k := wb.keys.label(id)
+    return k == "" ? title : f"{title} ({k})"
+}
+proc lists_longest(items: List, f): Int {
+    alloc best := 0
+    for e in items { alloc cps := utf8.cps(e.item.label)  best := most_of(best, letters.measure(f, cps, 0, length(cps))) }
+    return best
+}
