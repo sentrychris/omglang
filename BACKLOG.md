@@ -39,7 +39,7 @@ What is being done in each lane, and what to take if nobody has it:
 | L | L37, then L46 | One thread at a time, so nothing until those are in |
 | K | K52, then K58; disks of Linux (K40) | The same |
 | D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
-| G | G54, G59, G60 | G51: what the PDF documents still lack |
+| G | G54, G60 | G51: what the PDF documents still lack |
 | I | | I9 needs a person: no update can be published without a key |
 | T | T24: a page inside a page, which many logins and all payments use | T30: a page with 50 pictures waits for each |
 
@@ -104,7 +104,6 @@ server, types and clicks, and compares pictures.
 | G51 | S | open | **PDF documents**: notes of one's own, sums and formats that a form works out without scripts, signing |
 | G53 | M | taken | **Texts that are English only**: errors of TLS, the browser's dialogs for passwords and files. The Game Boy app, "First try", the notice about full memory, what is wrong with a Wi-Fi network, the password of an encrypted disk, faults while installing, and what printers and scanners answer are done, and the suite `lang` finds new ones ([languages](docs/handoff/languages-and-accessibility.md)) |
 | G54 | M | taken | **Films**: AV1 films made at random; AVIF photos; VP9 with 10 bits; the upper half of HE-AAC; chapters; subtitles that are pictures ([media](docs/handoff/media.md)) |
-| G59 | M | open | **Films larger than HD.** On four processors a film of 3840x2160 shows 16 pictures of 24 in a second, and one of 1920x1080 25 of 60 on a screen of 3840x2160 ([measured](docs/engineering/2026-12-29-pictures-to-the-screen.md)). Decoding the first takes all four for 31 a second, with nothing left for the window. For the second the window and its server need 20 ms each for a picture. Decoded pictures could lie in shared memory from the start |
 | G60 | L | taken | **A mail program**: reading and writing mail over IMAP and SMTP, with TLS, kept apart as the browser's pages are |
 | G27 | S | mostly finished | **`lex`, `yacc` and `m4`**, if somebody misses them |
 

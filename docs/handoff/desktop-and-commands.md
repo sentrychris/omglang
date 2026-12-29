@@ -57,6 +57,11 @@ console disk. It does not exercise account creation.
   (`tools/ui/xwindow.omg`, [ADR 47](../adr/0047-pictures-in-shared-memory.md)). Call
   `host.ready()` before you draw into it in a new place, or the server may take
   a half drawn one. Do not keep `pic.px` in a variable over a `host.draw`.
+- A window that covers all of the screen goes there from its own picture
+  (`newest()` in `tools/desktop/server/windows.omg`), and that can be the memory
+  of its program (`lend()`). So `screen.pixels()` may be behind: call
+  `windows.catch_up()` before you read it, and `windows.own(win)` before you write
+  into `win.px`.
 - `benchmarks/desktop/run.sh` counts the whole pictures that reach the screen
   in a second, and with `FILM=...` those of a film. Run it before and after a
   change to that way.
