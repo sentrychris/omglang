@@ -1,0 +1,138 @@
+# tools/os/kernel/memfile.omg
+#
+# Files that never had a name (raw-mode x86-64): memfd_create. Such a file is only in memory,
+# and programs hand it to each other to share what is in it. It can be sealed: then nobody can
+# make it shorter, longer or change it any more, and who has got it can rely on that.
+
+alloc MFD_CLOEXEC      := 1
+alloc MFD_SEALING      := 2
+alloc MFD_NO_PROGRAM   := 8
+alloc MFD_PROGRAM      := 16
+
+alloc SEAL_SEALS       := 1               # there will be no more seals
+alloc SEAL_SHRINK      := 2
+alloc SEAL_GROW        := 4
+alloc SEAL_WRITE       := 8
+alloc SEAL_FUTURE      := 16              # nobody new may write. Who shows it in memory may
+alloc SEAL_PROGRAM     := 32              # whether it can be run stays as it is
+alloc SEAL_ALL         := 63
+alloc SEAL_CONTENTS    := SEAL_WRITE | SEAL_FUTURE
+
+# What it is called is only for looking at.
+proc sys_memfd_create(p, uname, flags) {
+    if (flags & (-1 ^ (MFD_CLOEXEC | MFD_SEALING | MFD_NO_PROGRAM | MFD_PROGRAM))) != 0 or (flags & (MFD_NO_PROGRAM | MFD_PROGRAM)) == (MFD_NO_PROGRAM | MFD_PROGRAM) {
+        return 0 - EINVAL
+    }
+    alloc name := __peek64(p + P_BUF)
+    alloc begin := cstr_copy_omg(name, "/memfd:", PATH_MAX)
+    alloc n := copy_cstr_from_user(__peek64(p + P_AS), name + begin, uname, 250)
+    if n < 0 {
+        if n == -2 { return 0 - EINVAL }
+        return 0 - EFAULT
+    }
+    alloc how := O_RDWR
+    if (flags & MFD_CLOEXEC) != 0 { how := how | O_CLOEXEC }
+    alloc mode := MODE_FILE | 0x1FF
+    alloc seals := (flags & MFD_SEALING) != 0 ? 0 : SEAL_SEALS
+    if (flags & MFD_NO_PROGRAM) != 0 {
+        mode := MODE_FILE | 0x1B6
+        seals := SEAL_PROGRAM
+    }
+    fs_enter()
+    alloc r := map_memory(0, name)
+    if r > 0 {
+        __poke64(r + OF_MODE, mode | (user_owner(p) << 16))
+        __poke64(r + OF_SEALS, seals)
+        __poke64(r + OF_WHEN, time_now())
+        alloc fd := fd_open(p, FD_DISK, how, r)
+        if fd < 0 { of_put(r) }
+        r := fd
+    }
+    fs_leave()
+    return r
+}
+
+# === Seals ==================================================================
+
+# Whether nobody may write to this file, up to the place `end`. Called with the lock of the
+# filesystem.
+proc seals_forbid(f, end) {
+    alloc seals := __peek64(f + OF_SEALS)
+    return (seals & SEAL_CONTENTS) != 0 or ((seals & SEAL_GROW) != 0 and end > __peek64(f + OF_LEN))
+}
+
+# fcntl(F_ADD_SEALS) and fcntl(F_GET_SEALS). Other files on a filesystem in memory have the
+# seal that there are no others, and those on a disk have none at all.
+proc sys_seals(d, adding, more) {
+    if __peek64(d + FD_KIND) != FD_DISK {
+        return (adding and (__peek64(d + FD_FLAGS) & O_ACCMODE) == O_RDONLY) ? 0 - EPERM : 0 - EINVAL
+    }
+    alloc f := __peek64(d + FD_FILE)
+    more := more & 0xFFFFFFFF
+    if adding {
+        if (__peek64(d + FD_FLAGS) & O_ACCMODE) == O_RDONLY { return 0 - EPERM }
+        if (more & (-1 ^ SEAL_ALL)) != 0 { return 0 - EINVAL }
+    }
+    fs_enter()
+    alloc r := 0
+    alloc has := __peek64(f + OF_SEALS)
+    if __peek64(f + OF_MODE) == 0 {
+        r := __peek64(__peek64(f + OF_VOL) + V_STORE) == 0 ? 0 - EINVAL : SEAL_SEALS
+        if adding and r > 0 { r := 0 - EPERM }
+    } elif adding == 0 {
+        r := has
+    } elif (has & SEAL_SEALS) != 0 {
+        r := 0 - EPERM
+    } elif (more & SEAL_WRITE) != 0 and (has & SEAL_WRITE) == 0 and __peek64(f + OF_MAY) != 0 {
+        r := 0 - EBUSY                          # some program can write to it without asking
+    } else {
+        # A program that stays one must not become another one.
+        if (more & SEAL_PROGRAM) != 0 and (__peek64(f + OF_MODE) & 0x49) != 0 { more := more | SEAL_SHRINK | SEAL_GROW | SEAL_CONTENTS }
+        __poke64(f + OF_SEALS, has | more)
+    }
+    fs_leave()
+    return r
+}
+
+# === Its Mode and Owner =====================================================
+
+# Whether the program may do this with a file that has no entry.
+proc memfile_may(p, f, want) {
+    alloc made := __peek64(f + OF_MODE)
+    return user_may(p, __lsr(made, 16), made & 0xFFFF, want)
+}
+
+# fchmod and fchown for such a file. Returns 0 or an error.
+proc memfile_chmod(p, f, mode) {
+    fs_enter()
+    alloc made := __peek64(f + OF_MODE)
+    alloc r := 0
+    if files_uid(p) != owner_uid(__lsr(made, 16)) and user_can(p, CAP_FOWNER) == 0 {
+        r := 0 - EPERM
+    } elif (mode & (MODE_SETUID | MODE_SETGID)) != 0 or ((__peek64(f + OF_SEALS) & SEAL_PROGRAM) != 0 and ((mode ^ made) & 0x49) != 0) {
+        r := 0 - EPERM
+    } else {
+        __poke64(f + OF_MODE, (made & (-1 ^ 0xFFF)) | (mode & 0xFFF))
+    }
+    fs_leave()
+    return r
+}
+
+proc memfile_chown(p, f, uid, gid) {
+    if id_is_bad(uid) or id_is_bad(gid) {
+        return 0 - EINVAL
+    }
+    fs_enter()
+    alloc made := __peek64(f + OF_MODE)
+    alloc was := __lsr(made, 16)
+    if uid == ID_SAME { uid := owner_uid(was) }
+    if gid == ID_SAME { gid := owner_gid(was) }
+    alloc r := 0
+    if user_can(p, CAP_CHOWN) == 0 and (files_uid(p) != owner_uid(was) or uid != owner_uid(was) or (gid != owner_gid(was) and user_in_group(p, gid) == 0)) {
+        r := 0 - EPERM
+    } else {
+        __poke64(f + OF_MODE, (made & 0xFFFF) | (owner_pack(uid, gid) << 16))
+    }
+    fs_leave()
+    return r
+}
