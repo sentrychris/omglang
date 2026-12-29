@@ -58,8 +58,21 @@ answer of 3 MB that unpacked to 3 GB took more than 5 GB of the browser's own pr
 - Each kind of message that a page can send was sent 1,500 times with texts of 1 MB (by `liar.omg`), and the browser stayed below 60 MB.
 - `--memory MB` takes the computer for one with so much, which makes such tests short.
 - `history.go(-3)` went back one place only, and of two calls in a row one was lost. Both are as in Chromium now (`pages/js/history.html`).
-- Not there: a limit on Windows (a job object could be one) and macOS. What an element costs is still high: the HTML standard
-  needs 4.2 GB for 16 MB of text.
+- Not there: a limit on Windows (a job object could be one) and macOS.
+
+**What a page needs** (2026-12-29, T41, half done). Where it goes was measured by reading `/proc/self/statm` after each step of
+`reflow_inner()` in a copy without `confine.now()`. The boxes are the most: a box is a dict with 34 fields and more after layout.
+
+- `reflow_inner()` lets go of the old boxes first (`paint.drop()`, `chosen.forget()`). Whatever keeps boxes from one layout to the
+  next has to be emptied there, or a page is in memory twice again.
+- The words of a block (`box.items`) are kept for the boxes that came last (`ITEMS_MOST`); the others make them again if they are asked.
+- The letters of a text are a byte list when all are below 256 (`letters_of()`).
+- HTML standard 4.3 GB before, 2.4 now; ECMA-262 2.6 and 1.5; a long page of Wikipedia 307 MB and 220. Checked with pictures of three real
+  pages and nine of the tests, which are the same as before, and with the whole suite.
+- Next: a box takes 2.7 KB, and 1.6 with the runtime of the language thread's branch `language-2`, whose dicts are smaller. Dicts that share
+  their keys would halve that again (a change in `src/`).
+- Seen, not repaired: with its scripts on, the HTML standard is laid out again and again, 15 s each time, at least five times in 100 s. It was so
+  before this change, too.
 
 **Pages in frames** (2026-12-29, [53](../adr/0053-a-page-in-a-frame-is-a-page-of-its-own.md)). Each has a process of its own; `family.omg`,
 `hands.omg` and `wires.omg` are the browser's side, `framed.omg`, `others.omg` and `posts.omg` the page's.
