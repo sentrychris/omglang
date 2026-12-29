@@ -1,0 +1,110 @@
+;;;omg
+
+# tools/desktop/server/shared.omg
+#
+# Pictures in memory that a program and the server both see: MIT-SHM, an
+# extension of X11. The program writes its picture there and says in a few
+# bytes where it is, so nothing of it goes through the connection.
+#
+#   QueryVersion  which version: 1.1, without pictures that are kept there
+#   Attach        the server is to use this segment; from then on it has a
+#                 number like a window
+#   Detach        and now no longer
+#   PutImage      show a rectangle of it in a window. When the server has
+#                 taken it, the program hears of it if it wants to, and may
+#                 write there again
+#
+# The segments are those of System V (shared_open). They cannot be cut
+# short, so nobody can pull memory away from under the server. It only opens
+# those of programs that run as the same user as itself: otherwise a program
+# could name a segment of somebody else and have its content shown to it.
+
+import "wire.omg" as w
+import "peers.omg" as peers
+import "windows.omg" as windows
+
+alloc NAME := "MIT-SHM"
+alloc OP := 130                      # the first byte of its requests
+alloc DONE := 65                     # the event that says that a picture was taken
+alloc BAD_SEGMENT := 128             # the error for a segment that is not there
+alloc SEGMENTS_MAX := 64             # for one program
+
+alloc LEAST := [4, 16, 8, 40]        # bytes of each request
+
+proc fail(p, what, code, value) {
+    alloc b := w.error(p.seq, code, value, OP)
+    w.put16(b, 8, what)
+    peers.send(p, b)
+    return none
+}
+
+# One request: `size` bytes from byte `at` of b.
+proc handle(p, b, at, size) {
+    alloc what := b[at + 1]
+    if what >= length(LEAST) { return fail(p, what, w.BAD_IMPLEMENTATION, 0) }
+    if size < LEAST[what] { return fail(p, what, w.BAD_LENGTH, 0) }
+    if what == 0 {
+        alloc r := w.reply(p.seq, 0, 0)
+        w.put16(r, 8, 1)
+        w.put16(r, 10, 1)
+        if p.who != none {
+            w.put16(r, 12, p.who.uid & 65535)
+            w.put16(r, 14, p.who.gid & 65535)
+        }
+        r[16] := 2                       # pixels one after the other, as in PutImage
+        return peers.send(p, r)
+    }
+    if what == 1 { return attach(p, w.u32(b, at + 4), w.u32(b, at + 8)) }
+    if what == 2 {
+        alloc key := f"{w.u32(b, at + 4)}"
+        if not has_key(p.segments, key) { return fail(p, 2, BAD_SEGMENT, w.u32(b, at + 4)) }
+        dict_delete(p.segments, key)
+        return none
+    }
+    return put(p, b, at)
+}
+
+proc attach(p, id, number) {
+    if (id & -0x200000) != p.base or has_key(p.segments, f"{id}") { return fail(p, 1, w.BAD_ID, id) }
+    if length(p.segments) >= SEGMENTS_MAX { return fail(p, 1, w.BAD_ALLOC, 0) }
+    if p.who == none or p.who.uid != user_ids().uid { return fail(p, 1, w.BAD_ACCESS, number) }
+    try {
+        p.segments[f"{id}"] := shared_open(number)
+    } except e {
+        return fail(p, 1, w.BAD_ACCESS, number)
+    }
+    return none
+}
+
+proc put(p, b, at) {
+    alloc id := w.u32(b, at + 4)
+    alloc win := windows.find(id)
+    if win == false or win.peer == false or win.peer.fd != p.fd { return fail(p, 3, w.BAD_DRAWABLE, id) }
+    alloc segment := w.u32(b, at + 32)
+    if not has_key(p.segments, f"{segment}") { return fail(p, 3, BAD_SEGMENT, segment) }
+    alloc some := p.segments[f"{segment}"]
+    if b[at + 28] != 24 or b[at + 29] != 2 { return fail(p, 3, w.BAD_MATCH, 0) }
+    # the whole picture that lies there, and the part of it that is to be shown
+    alloc wide := w.u16(b, at + 12)
+    alloc high := w.u16(b, at + 14)
+    alloc left := w.u16(b, at + 16)
+    alloc top := w.u16(b, at + 18)
+    alloc pw := w.u16(b, at + 20)
+    alloc ph := w.u16(b, at + 22)
+    alloc from := w.u32(b, at + 36)
+    if from + wide * high * 4 > length(some) { return fail(p, 3, w.BAD_ACCESS, from) }
+    if left + pw > wide or top + ph > high { return fail(p, 3, w.BAD_VALUE, left + pw > wide ? pw : ph) }
+    if pw > 0 and ph > 0 {
+        windows.put_part(win, some, from + (top * wide + left) * 4, wide, pw, ph, w.s16(b, at + 24), w.s16(b, at + 26))
+    }
+    if b[at + 30] != 0 {
+        alloc e := w.event(p.seq, DONE, 0)
+        w.put32(e, 4, id)
+        w.put16(e, 8, 3)
+        e[10] := OP
+        w.put32(e, 12, segment)
+        w.put32(e, 16, from)
+        peers.send(p, e)
+    }
+    return none
+}

@@ -79,6 +79,8 @@ mkdir "$OSS_W/songs" "$OSS_W/silence"
 "$OMG_NATIVE" --build tools/unix/sleep.omg "$OSS_W/sleep" > /dev/null
 "$OMG_NATIVE" --build tests/os-system/as.omg "$OSS_W/as" > /dev/null
 "$OMG_NATIVE" --build tests/desktop/hang.omg "$OSS_W/hang" > /dev/null
+"$OMG_NATIVE" --build tests/desktop/shared.omg "$OSS_W/shared" > /dev/null
+sed 's|SHARED|/tmp/shared.sh|' tests/desktop/shared.script > "$OSS_W/shared.script"
 # A printer beside the machine, at a port that is free: 10.0.2.2 is this computer.
 "$OMG_NATIVE" --build tests/print/printer.omg "$OSS_W/printer" > /dev/null
 "$OMG_NATIVE" --build tests/print/raster.omg "$OSS_W/raster" > /dev/null
@@ -104,7 +106,7 @@ echo "servers = [\"10.0.2.2:$(sed -n 's/^port //p' "$OSS_W/server.out")\"]" > "$
 "$OMG_NATIVE" --build tests/fixtures/os/usb_wifi.omg "$OSS_W/usb_wifi" > /dev/null
 "$OMG_NATIVE" --build tests/wifi/point.omg "$OSS_W/wifi-point" > /dev/null
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$OSS_W/time.toml=etc/time.toml" \
-    --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add "$OSS_W/eat=check/eat" --add tests/pdf/files/paper.pdf=check/paper.pdf --add "$OSS_W/form.pdf=check/form.pdf" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
+    --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add "$OSS_W/shared=check/shared" --add "$OSS_W/shared.script=check/shared.script" --add "$OSS_W/eat=check/eat" --add tests/pdf/files/paper.pdf=check/paper.pdf --add "$OSS_W/form.pdf=check/form.pdf" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
     --add tests/crash/stopped=check/stopped \
     "$OSS_W/os" 2>&1)
@@ -352,6 +354,7 @@ oss_keys f
 assert_eq "on all of the screen" "" "$(oss_pixel 5 600 c8c8c8)"
 oss_keys q
 oss_check "film closed" "and closed"
+oss_check "pictures shared" "programs and the window server share memory"
 oss_check "end it" "all of that is done"
 oss_now=$(date +%s)
 oss_keys ctrl-alt-backspace
@@ -380,6 +383,7 @@ oss_file() {
 }
 
 assert_contains "nothing is wrong with the disk" "0 problems" "$(oss_image check "$OSS_W/os.img" 2>&1)"
+assert_eq "what they show in it, and what the server refuses, is as on Linux" "$(cat tests/desktop/shared.expected)" "$(oss_file check/shared.said)"
 assert_eq "man knows the commands" "ls  Shows what is in a folder." "$(oss_file check/man)"
 assert_contains "and what is typed on the way there is no command" "No such file" "$(oss_file check/typed)"
 assert_eq "the file from the editor" "$(printf 'written Here\nfirst')" "$(oss_file home/ada/note.txt)"

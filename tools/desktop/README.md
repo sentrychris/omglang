@@ -517,7 +517,9 @@ Tests: `tests/run.sh desktop-shell`.
   noticed, and touchpads and touch screens that say where the finger is,
   not how it moved, do nothing.
 - Other people's X11 programs do not run on it: there are no windows
-  inside windows, no drawing by the server, no fonts and no extensions.
+  inside windows, no drawing by the server and no fonts. The only extension
+  is MIT-SHM, for pictures in memory that both see
+  ([ADR 46](../../docs/adr/0046-pictures-in-shared-memory.md)).
 - Only programs with windows of the [toolkit](../ui/README.md) say that
   they answer. One that opens its window with `window_open` is noticed
   when it was told to close and then sends nothing at all for five

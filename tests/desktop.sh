@@ -49,7 +49,7 @@ dt_build() {
 # dt_run <script>: run it on a server of its own, which picks a display
 # that is free. Everything it printed goes to <script>.out.
 dt_run() {
-    sed -e "s|ECHO|$DT/echo|" -e "s|LOGS|$DT|" -e "s|PROTOCOL|$DT/protocol.sh|" -e "s|INNER|$DT/inner.sh|" -e "s|FILM|$DT/film.sh|" -e "s|HANG|$DT/hang|" -e "s|HOLDS|$DT/holds.sh|" -e "s|WAKE|$(command -v touch)|" \
+    sed -e "s|ECHO|$DT/echo|" -e "s|LOGS|$DT|" -e "s|PROTOCOL|$DT/protocol.sh|" -e "s|INNER|$DT/inner.sh|" -e "s|FILM|$DT/film.sh|" -e "s|HANG|$DT/hang|" -e "s|HOLDS|$DT/holds.sh|" -e "s|SHARED|$DT/shared.sh|" -e "s|WAKE|$(command -v touch)|" \
         "tests/desktop/$1.script" > "$DT/$1.script"
     "${@:2}" --script "$DT/$1.script" 2>&1 | grep --line-buffered -v '^DISPLAY=' > "$DT/$1.out"
 }
@@ -129,6 +129,13 @@ else
         "$(cat tests/desktop/protocol.expected)" "$(cat "$DT/protocol.said")"
     assert_eq "the protocol: what the server says" \
         "$(sort tests/desktop/protocol-server.expected)" "$(sort "$DT/protocol.out")"
+
+    dt_build shared tests/desktop/shared.omg
+    printf '#!/bin/sh\nexec env -u OMG_SCALE -u OMG_THEME "%s" > "%s" 2>&1\n' "$DT/shared" "$DT/shared.sh.said" > "$DT/shared.sh"
+    chmod +x "$DT/shared.sh"
+    dt_run shared "$DT/server"
+    assert_eq "pictures in memory that a program and the server share" \
+        "$(cat tests/desktop/shared.expected)" "$(cat "$DT/shared.sh.said" "$DT/shared.out")"
 
     dt_build film tests/desktop/film.omg
     printf '#!/bin/sh\nexec "%s" "%s" > "%s" 2>&1\n' "$DT/film" "$DT/film-over" "$DT/film.said" > "$DT/film.sh"
