@@ -1,4 +1,4 @@
-<!-- Translated from English page f7b4ce4e. -->
+<!-- Translated from English page 7a98ea17. -->
 
 # プログラムを書く
 
@@ -52,6 +52,8 @@
 - `omg`だけなら、一行ずつ試すことができます
 - `omg --profile hello.omg`は、どこに時間がかかっているかを示します
 - `omg --test tests`はテストを実行します。[omg](../commands/omg.md)を見てください
+
+いくつものファイルからなるプログラムには、[OMG Code](../programs/code.md)があります。書いている間に間違いを知らせ、プログラムを一行ずつ動かして調べることができます。
 
 ## デスクトップのプログラム
 
