@@ -160,6 +160,7 @@ omg foo.omg [args...]
 # Build an executable (for this system, or name another)
 omg --build foo.omg [out_name]
 omg --build foo.omg [out_name] --target windows-x64     # or linux-x64, linux-arm64, macos-arm64
+omg --build --many list out     # several programs in one file (below)
 
 # Just compile to bytecode (skip execution)
 omg --compile foo.omg foo.omgb
@@ -175,6 +176,36 @@ omg --disasm foo.omg
 # Rebuild the native toolchain (after you've changed compiler.omg etc.)
 scripts/build.sh
 ```
+
+### Several programs in one file
+
+Every executable has all that its program imports in it. Ten programs that share a
+large library have it ten times. `omg --build --many LIST OUT` builds them
+into one file that has it once. The list has the name of a program and its source on each
+line, by its path from where the list is:
+
+```
+# what the desktop has
+calculator  apps/calculator.omg
+files       apps/files/files.omg
+```
+
+The file is the program whose name it was started with, so each gets a link:
+
+```
+omg --build --many programs.list desktop
+ln -s desktop calculator
+./calculator 1 + 1
+./desktop calculator 1 + 1      # without a link: the name comes first
+```
+
+`args[0]` is that name, and everything else is as in an executable of its own. Only
+the files that the program imports run at its start, each after those
+that it imports itself, and once. Two things differ. An `import` in a block or a proc is carried out before
+the statement at the top level that it is in, whether the program gets to it or not. And
+two files that do not import each other may run in another order than when the program is
+built by itself. Both matter only for files that do something when they are
+imported, other than giving names to values. `--target` and `--debug` work as always.
 
 ## Linux on ARM
 
