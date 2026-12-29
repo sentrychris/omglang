@@ -1,4 +1,4 @@
-<!-- Translated from English page b5eb81be. -->
+<!-- Translated from English page db183d46. -->
 
 # Quand quelque chose ne va pas
 
@@ -56,6 +56,13 @@ La page « Réseau » des paramètres dit ce que l’ordinateur sait. Dans le te
 Est-il coupé ? La barre a un signe avec un haut-parleur, et dedans un curseur pour chaque
 programme. Si le signe manque, aucune carte son n’a été trouvée, ou le service s’est arrêté :
 `service log sound` dit pourquoi, et `admin service restart sound` le relance.
+
+## Les autres ne m’entendent pas
+
+Cliquez sur « Essayer le micro » à la page « Son » des paramètres, et parlez : la barre à côté doit
+bouger. Si elle bouge à peine, déplacez vers la droite le curseur au-dessus. S’il y a plusieurs micros,
+choisissez le bon. Certains casques ont leur propre interrupteur. Tant qu’un programme écoute, un micro
+rouge se trouve dans la barre au bord de l’écran, et un clic dessus dit lequel c’est.
 
 ## Les mauvaises lettres
 

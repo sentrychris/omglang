@@ -1,4 +1,4 @@
-<!-- Translated from English page 6239503d. -->
+<!-- Translated from English page 1004319d. -->
 
 # Camera
 
@@ -21,7 +21,7 @@ De foto staat in de map Afbeeldingen, en ‘Tonen’ opent haar.
   Europa en het grootste deel van Azië, 60 Hz in Noord-Amerika
 
 De camera staat aan zolang dit venster open is, en uit zodra u het sluit. Er wordt geen beeld bewaard dat
-u niet hebt gemaakt.
+u niet hebt gemaakt. Zolang een programma een camera gebruikt, staat er een rode camera in de balk.
 
 ## Als er geen beeld is
 
