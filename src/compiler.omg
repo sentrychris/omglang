@@ -7529,6 +7529,145 @@ proc compile_import(path: String, alias: String, line: Int) {
     }
 }
 
+proc cc_tree_of(resolved: String): [List] {
+    if has_key(cc_many_trees, resolved) {
+        alloc known := cc_many_trees[resolved]
+        dict_delete(cc_many_trees, resolved)
+        return known
+    }
+    alloc src := read_file(resolved)
+    if src == false {
+        panic("ModuleImportError: cannot read '" + resolved + "'")
+    }
+    return parse_program(resolved, tokenize(src, resolved))
+}
+
+# === Several programs in one ===============================================
+#
+# `omg --build --many`. They are modules of a small program, CC_MANY_START, that
+# looks at the name it was started with. All that they import is there once. The code
+# of a file at its top level is for the programs that import it, directly or
+# through others, and must not run for another one: it stands behind a test of a
+# variable that says whether the file belongs to the chosen program. Files that belong
+# to the same programs are a group and share that variable, so neighbours share a test.
+#
+# A file comes after all that it imports, as always. That is why an import
+# inside a block, too, is loaded before the statement at the top level that has it.
+
+alloc cc_many := false                 # is that what is being compiled?
+alloc cc_many_trees := {}              # file -> what was parsed and not yet compiled
+alloc cc_many_users := {}              # file -> the numbers of the programs that import it
+alloc cc_many_group := {}              # file -> the number of its group
+alloc cc_many_now := -1                # the group whose test we are behind
+alloc cc_many_jump := 0                # and where that is
+
+alloc CC_MANY_START := "
+proc __omg_choose(names) {
+    proc number(path) {
+        alloc at := length(path)
+        loop at > 0 and path[at - 1] != \"/\" and path[at - 1] != \"\\\\\" { at := at - 1 }
+        alloc name := path[at:]
+        alloc n := length(name)
+        if has_key(names, name) == false and n > 4 and (name[n - 4:] == \".exe\" or name[n - 4:] == \".EXE\") { name := name[:n - 4] }
+        return has_key(names, name) ? names[name] : -1
+    }
+    alloc one := number(args[0])
+    if one < 0 and length(args) > 1 {
+        one := number(args[1])
+        if one >= 0 { list_pop(args, 0) }
+    }
+    if one >= 0 { return one }
+    alloc all := \"\"
+    for name in names { all := all + (all == \"\" ? \"\" : \", \") + name }
+    exit_with_error(args[0] + \": this file has several programs. Start it by the name of one, or with that name as the first argument: \" + all)
+}
+"
+
+# From here on the code belongs to this group.
+proc cc_many_begin(group: Int) {
+    if cc_many_now == group { return false }
+    cc_many_end()
+    cc_emit(["LOAD", "__omg_many_" + group])
+    cc_many_jump := cc_placeholder("JUMP_IF_FALSE")
+    cc_many_now := group
+}
+
+proc cc_many_end() {
+    if cc_many_now >= 0 { cc_patch(cc_many_jump, length(cc_code)) }
+    cc_many_now := -1
+}
+
+# Note that program `which` has the file, and all that this imports.
+proc cc_many_find(file: String, which: Int) {
+    if has_key(cc_many_users, file) == false {
+        cc_many_trees[file] := cc_tree_of(file)
+        cc_many_users[file] := []
+    }
+    alloc users := cc_many_users[file]
+    if length(users) > 0 and users[length(users) - 1] == which { return false }
+    append(users, which)
+    cc_many_follow(cc_many_trees[file], file, which)
+}
+
+proc cc_many_follow(node, file: String, which: Int) {
+    if type_of(node) != 5 or length(node) == 0 { return false }
+    if node[0] == "import" and length(node) == 4 and type_of(node[1]) == 4 {
+        cc_current_file := file
+        alloc resolved := cc_resolve_import_path(node[1], file)
+        # What is wrong with it is said when it is compiled.
+        if file_exists(resolved) and is_dir(resolved) == false { cc_many_find(resolved, which) }
+        return false
+    }
+    alloc i := 0
+    loop i < length(node) {
+        cc_many_follow(node[i], file, which)
+        i := i + 1
+    }
+}
+
+# Compile `programs`, [[name, file], ...], as one. `list` is the file that names
+# them. The result is that of compile_file_parts.
+proc compile_many(programs: [[String]], list: String): [List] {
+    cc_record_asts := false
+    cc_parsed_units := []
+    cc_many := true
+    cc_many_trees := {}
+    cc_many_users := {}
+    cc_many_group := {}
+    cc_many_now := -1
+    alloc files := []
+    alloc names := []
+    for i, program in programs {
+        alloc file := cc_absolute_normalised(program[1])
+        append(files, file)
+        append(names, cc_quoted(program[0]) + ": " + i)
+        cc_many_find(file, i)
+    }
+    alloc groups := {}
+    alloc text := CC_MANY_START + "alloc __omg_one := __omg_choose({" + list_join(names, ", ") + "})\n"
+    for file, users in cc_many_users {
+        alloc key := list_join(["" + i for i in users], ", ")
+        if has_key(groups, key) == false {
+            groups[key] := length(groups)
+            text := text + "alloc __omg_many_" + groups[key] + " := __omg_one in [" + key + "]\n"
+        }
+        cc_many_group[file] := groups[key]
+    }
+    alloc ast := parse_program(list, tokenize(text, list))
+    cc_many_files := files
+    alloc compiled := compile_program_node(ast, list)
+    cc_many := false
+    return [compiled[0], sort_funcs(compiled[1]), compiled[2], compiled[3]]
+}
+
+alloc cc_many_files := []              # the programs that follow the start
+
+proc cc_quoted(text: String): String {
+    alloc out := ""
+    for c in text { out := out + (c == "\"" or c == "\\" ? "\\" : "") + c }
+    return "\"" + out + "\""
+}
+
 # Read a module and compile its code where we are, which is the top level.
 proc cc_load_module(path: String, resolved: String, line: Int) {
     cc_module_counter := cc_module_counter + 1
@@ -7536,12 +7675,7 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
     if file_exists(resolved) == false or is_dir(resolved) {
         cc_no_module(path, resolved, line)
     }
-    alloc src := read_file(resolved)
-    if src == false {
-        panic("ModuleImportError: cannot read '" + resolved + "'")
-    }
-    alloc tokens := tokenize(src, resolved)
-    alloc ast := parse_program(resolved, tokens)
+    alloc ast := cc_tree_of(resolved)
     if cc_record_asts {
         append(cc_parsed_units, [resolved, ast])
     }
@@ -7633,7 +7767,11 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
     cc_collect_file_types(ast)
     i := 0
     loop i < n {
-        if cc_block_imports {
+        if cc_many {
+            # Others may want what is imported here, and not this file.
+            cc_load_for_procs(ast[i], true)
+            cc_many_begin(cc_many_group[resolved])
+        } elif cc_block_imports {
             cc_load_for_procs(ast[i], false)
         }
         compile_stmt(ast[i])
@@ -9837,6 +9975,12 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
         compile_stmt(ast[i])
         i := i + 1
     }
+    if cc_many {
+        for path in cc_many_files {
+            if cc_find_loaded(path) == false { cc_load_module(path, path, 0) }
+        }
+        cc_many_end()
+    }
     cc_emit_simple("HALT")
     if cc_need_slice_step_helper {
         cc_emit_slice_step_helper()
@@ -10475,6 +10619,8 @@ proc compile_reset() {
     parse_loops := 0
     cc_block_depth := 0
     cc_block_imports := false
+    cc_many := false
+    cc_many_trees := {}
     cc_typed_files := {}
     cc_waiting := []
     cc_code := []
