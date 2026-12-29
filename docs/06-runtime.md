@@ -687,17 +687,46 @@ enclosing proc that declares it before the nested proc is defined.
 `native-c.omg` and `native-js.omg` both import that one module, so the
 C and JavaScript output always agree on what a name refers to.
 
-### Caveats
+### What an error gives back
 
-- **C stack frames leak through longjmp.** The x86-64 runtime walks the
-  unwound managed frames (`rt_unwind_frames`) and gives back all they
-  hold. Here the variables of a proc and what its expression is working
-  with are the C compiler's, in registers as often as not, and when a
-  panic passes through they do not get `omg_dec`'d. That is some 60 to 500
-  bytes for each error that is caught, more when there are many procs in
-  between.
-- **Operand stack is restored** to `saved_sp`. Anything on top is discarded
-  without dec — it leaks. Same trade-off.
+`longjmp` leaves the C functions between the error and the `try` as they are,
+and what their variables own with them. The x86-64 runtime walks its frames
+(`rt_unwind_frames`) and gives back all they hold. C has no way to do that,
+the variables may be in registers. So in a program that has a `try` or an
+`ffi_callback`, each proc that can end in an error keeps what it owns in a
+**row** as well: `OMG_ROW` in `omg_rt.h`, on a second stack (`omg_rows`) beside
+the one of C.
+
+```c
+static Value omg_d3(Value v_names, int64_t v_i) {
+    Value *const omg_row = OMG_ROW_NEW();  /* 0 names */
+    omg_row[0] = v_names;
+    Value sv0, sv1;
+    OMG_ROW(1, 2, 0);              // one variable, two values of expressions
+    sv0 = omg_str_lit("a text ", 7);
+    sv1 = v_names; omg_inc(sv1);
+    omg_row[1] = sv0;
+    omg_row[2] = sv1;
+    OMG_HOLD(3LL);                 // both are there now: bits 0 and 1
+    ... omg_index(sv1, omg_int(v_i)) ...
+    OMG_ROW_END();
+```
+
+- `omg_throw` calls `omg_give_back`, which goes through the rows above the
+  `try` and does `omg_dec` for the variables and for what `OMG_HOLD` names.
+- A row belongs to its proc. A call takes over its arguments, so the caller
+  says before it that it no longer holds them. Who raises an error between
+  the two gives them back: `omg_drop_args` when their number is wrong.
+- A builtin borrows its arguments and must not `omg_dec` them before it raises.
+  What it has made itself by then nobody else knows: it has to free that before
+  the error.
+- Procs without a `try` of their own work with C variables and only write to
+  the row. A `longjmp` would not leave those of a proc with a `try` as they were,
+  so its variables are in the row alone.
+- The rows lie one after the other and not in the C stack: no variable has its
+  address taken, and `return f(x)` stays a jump.
+- What is a plain number in C needs no place in a row, a proc without values and
+  a program without `try` no row at all.
 
 ## Checked integer arithmetic and comparisons
 
