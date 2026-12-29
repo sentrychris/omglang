@@ -56,6 +56,7 @@ the     2
 | `isinstance(x, A)` | `x is A` |
 | `sys.argv`, `sys.exit(1)` | `args`, `exit(1)` |
 | `'text'`, `"""text"""` | `"text"`, which may go over several lines |
+| `yield x`, `next(g)`, `next(g, None)` | `yield x`, `g.next()`; there is no `yield from`: `for x in other { yield x }` |
 | `with open(p) as f:` | `read_file(p)`, `files.save(p, text)`; else `defer file_close(f)` |
 | `traceback.format_exc()` | `traceback()` |
 | `def test_x(): assert f(1) == 2` | `proc test_x() { test.eq(f(1), 2) }` of `std/test` |
