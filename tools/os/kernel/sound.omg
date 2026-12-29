@@ -16,13 +16,17 @@
 # rest is still played, and the next program that opens the file waits for that.
 # When a card is pulled out, writing to its file fails (ENODEV), as on Linux.
 #
+# Who opens the file only for reading hears what the microphone does, in the same formats,
+# at most 48,000 frames a second. Again one program has that at a time, whoever plays
+# meanwhile. A read waits until it has all that it asked for. There is room for 680 ms;
+# what is older and has not been fetched is lost.
+#
 # Which cards there are stands in /proc/asound/cards, and how far one of them is in
 # /proc/asound/card0/pcm0p/sub0/status, as on Linux, for programs that cannot ask
-# with ioctl.
+# with ioctl. With pcm0c in place of pcm0p it is that of the microphone.
 #
 # HD Audio (hda.omg) and USB (usb_sound.omg) play for programs. The Sound Blaster 16
-# gives the kernel's own notes at 11,025 Hz and is not worth more. There is no
-# recording and no mixer.
+# gives the kernel's own notes at 11,025 Hz and is not worth more. There is no mixer.
 
 alloc DSP_U8           := 0x08            # AFMT_U8
 alloc DSP_S16          := 0x10            # AFMT_S16_LE
@@ -40,7 +44,8 @@ proc dsp_defaults(c) {
     return dsp_forget(c)
 }
 
-# What comes next does not go on from what was before.
+# What comes next does not go on from what was before. For a microphone SC_AT says how much
+# of the next frame is there, in 48,000ths, and the other two add it up (dsp_hear).
 proc dsp_forget(c) {
     __poke64(c + SC_AT, 0)
     __poke64(c + SC_LEFT, 0)
@@ -48,13 +53,12 @@ proc dsp_forget(c) {
     return 0
 }
 
-# Open the file of card number n.
+# Open the file of card number n. For reading only, it is that of its microphone.
 proc dsp_open(p, n, flags) {
-    if (flags & O_ACCMODE) == O_RDONLY {
-        return 0 - ENODEV                       # nothing can be recorded
-    }
+    alloc hears := (flags & O_ACCMODE) == O_RDONLY
     alloc save := hal_irq_save()
     alloc c := snd_nth(n)
+    if c != 0 { c := hears ? __peek64(c + SC_EAR) : (__peek64(c + SC_MUTE) == 0 ? c : 0) }
     alloc taken := 0
     if c != 0 {
         taken := __peek64(c + SC_OPEN)
@@ -67,14 +71,16 @@ proc dsp_open(p, n, flags) {
     if taken != 0 {
         return 0 - EBUSY
     }
-    if dsp_drain(p, c) != 0 {                   # the end of the program before
+    if hears == 0 and dsp_drain(p, c) != 0 {    # the end of the program before
         dsp_close(c)
         return CALL_AGAIN
     }
     if __peek64(c + SC_PAGE) == 0 { __poke64(c + SC_PAGE, kmalloc(PAGE_SIZE)) }
+    if __peek64(c + SC_RING) == 0 { __poke64(c + SC_RING, dma_alloc(EAR_RING)) }
     alloc fd := 0 - ENOMEM
-    if __peek64(c + SC_PAGE) != 0 {
+    if __peek64(c + SC_PAGE) != 0 and __peek64(c + SC_RING) != 0 {
         fd := 0 - ENODEV
+        __poke64(c + SC_LOST, 0)
         if pcm_start(c) != 0 {
             dsp_defaults(c)
             __poke64(c + SC_WRITTEN, 0)
@@ -88,11 +94,15 @@ proc dsp_open(p, n, flags) {
     return fd
 }
 
-proc dsp_close(c) { return snd_closed(c) }
+proc dsp_close(c) {
+    if __peek64(c + SC_HEARS) != 0 { pcm_stop(c) }      # nobody listens any more
+    return snd_closed(c)
+}
 
 # Wait until all has been heard, or a signal comes.
 proc dsp_drain(p, c) {
     alloc r := 0
+    if __peek64(c + SC_HEARS) != 0 { return 0 }
     alloc save := hal_irq_save()
     loop r == 0 and pcm_waiting(c) > 0 {
         if called_away(p) {
@@ -234,17 +244,110 @@ proc dsp_write(p, d, ubuf, n) {
     return done
 }
 
-# In the bits of poll. A card that is gone says so with the next write.
+# === Listening ==============================================================
+
+# Put what the microphone has heard at `to`, at most `room` bytes, which is whole frames as
+# the program wants them. Returns how many bytes it made.
+#
+# For a lower rate each frame is what was heard on average as long as it lasts. That loses
+# a little of the highest notes, and keeps those out that would come back as others.
+proc dsp_hear(c, to, room) {
+    if __peek64(c + SC_RATE) == PCM_RATE and __peek64(c + SC_FORMAT) == DSP_S16 and __peek64(c + SC_CHANNELS) == 2 {
+        return ear_take(c, to, room)
+    }
+    alloc frame := dsp_frame(c)
+    alloc rate := __peek64(c + SC_RATE)
+    alloc page := __peek64(c + SC_PAGE)
+    alloc at := __peek64(c + SC_AT)
+    alloc left := __peek64(c + SC_LEFT)
+    alloc right := __peek64(c + SC_RIGHT)
+    # So many frames make no more than there is room for.
+    alloc most := __udiv((__udiv(room, frame) + 1) * PCM_RATE - 1 - at, rate)
+    alloc n := ear_take(c, page, min2(most * PCM_FRAME, PAGE_SIZE))
+    alloc made := 0
+    alloc i := 0
+    loop i < n {
+        alloc l := pcm_signed16(page + i)
+        alloc r := pcm_signed16(page + i + 2)
+        alloc rest := at + rate - PCM_RATE      # what of it belongs to the next frame
+        if rest < 0 {
+            left += l * rate
+            right += r * rate
+            at += rate
+        } else {
+            dsp_heard(c, to + made, (left + l * (rate - rest)) // PCM_RATE, (right + r * (rate - rest)) // PCM_RATE)
+            made += frame
+            left := l * rest
+            right := r * rest
+            at := rest
+        }
+        i += PCM_FRAME
+    }
+    __poke64(c + SC_AT, at)
+    __poke64(c + SC_LEFT, left)
+    __poke64(c + SC_RIGHT, right)
+    return made
+}
+
+# One frame for the program. One channel is the left one, not both together: in some
+# notebooks the right one is the left one upside down, and nothing would be left.
+proc dsp_heard(c, to, left, right) {
+    alloc both := __peek64(c + SC_CHANNELS) == 2
+    if __peek64(c + SC_FORMAT) == DSP_U8 {
+        __poke8(to, (left >> 8) + 128)
+        if both { __poke8(to + 1, (right >> 8) + 128) }
+        return 0
+    }
+    __poke16(to, left & 0xFFFF)
+    if both { __poke16(to + 2, right & 0xFFFF) }
+    return 0
+}
+
+proc dsp_read(p, d, ubuf, n) {
+    alloc c := __peek64(d + FD_FILE)
+    alloc buf := __peek64(p + P_BUF)
+    alloc done := 0
+    if __peek64(c + SC_HEARS) == 0 or n < dsp_frame(c) { return 0 - EINVAL }
+    loop 1 {
+        dsp_enter(c)
+        alloc frame := dsp_frame(c)             # another one can have changed it meanwhile
+        alloc part := min2(n - done, PAGE_SIZE)
+        part -= part % frame
+        alloc got := part > 0 ? dsp_hear(c, buf, part) : 0
+        __poke64(c + SC_WRITTEN, __peek64(c + SC_WRITTEN) + __udiv(got, frame))
+        dsp_leave(c)
+        if got > 0 and copy_to_user(__peek64(p + P_AS), ubuf + done, buf, got) == 0 {
+            return done > 0 ? done : 0 - EFAULT
+        }
+        done += got
+        if part == 0 or done == n { return done }
+        if got == 0 {
+            if __peek64(c + SC_GONE) != 0 { return done > 0 ? done : 0 - ENODEV }
+            if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 { return done > 0 ? done : 0 - EAGAIN }
+            alloc save := hal_irq_save()
+            if __peek64(c + SC_HAVE) == 0 and __peek64(c + SC_GONE) == 0 and called_away(p) == 0 { sched_wait(CHAN_SOUND, 10) }
+            hal_irq_restore(save)
+        }
+        if called_away(p) { return cut_short(done) }
+    }
+    return done
+}
+
+# === Requests ===============================================================
+
+# In the bits of poll. A card that is gone says so with the next write or read.
 proc dsp_poll(d) {
     alloc c := __peek64(d + FD_FILE)
+    if __peek64(c + SC_HEARS) != 0 {
+        if __peek64(c + SC_GONE) != 0 { return POLL_IN | POLL_ERROR }
+        return __peek64(c + SC_HAVE) >= DSP_PIECE ? POLL_IN : 0
+    }
     if __peek64(c + SC_GONE) != 0 {
         return POLL_OUT | POLL_ERROR
     }
     if pcm_room(c) >= DSP_PIECE { return POLL_OUT }
     return 0
 }
-
-# === Requests ===============================================================
 
 proc dsp_answer(p, uarg, words) {
     if copy_to_user(__peek64(p + P_AS), uarg, __peek64(p + P_BUF), words * 4) == 0 {
@@ -256,6 +359,7 @@ proc dsp_answer(p, uarg, words) {
 proc dsp_ioctl(p, d, request, uarg) {
     alloc c := __peek64(d + FD_FILE)
     alloc buf := __peek64(p + P_BUF)
+    alloc hears := __peek64(c + SC_HEARS)
     if __peek64(c + SC_GONE) != 0 { return 0 - ENODEV }
     if request == 0x5000 {                      # RESET: forget what is not played yet
         dsp_enter(c)
@@ -284,7 +388,7 @@ proc dsp_ioctl(p, d, request, uarg) {
         alloc v := (__peek32(buf) << 32) >> 32  # an int
         dsp_enter(c)
         if request == 0xC0045002 {
-            if v > 0 { __poke64(c + SC_RATE, min2(max2(v, DSP_SLOWEST), DSP_FASTEST)) }
+            if v > 0 { __poke64(c + SC_RATE, min2(max2(v, DSP_SLOWEST), hears != 0 ? PCM_RATE : DSP_FASTEST)) }
             v := __peek64(c + SC_RATE)
         } elif request == 0xC0045003 {
             __poke64(c + SC_CHANNELS, 1 + (v != 0))
@@ -311,6 +415,14 @@ proc dsp_ioctl(p, d, request, uarg) {
         __poke32(buf, 1)
     } elif request == 0x80044D76 {              # the version of all this
         __poke32(buf, 0x030802)
+    } elif hears != 0 and request == 0x8010500D {       # GETISPACE
+        words := 4
+        __poke32(buf, __udiv(__peek64(c + SC_HAVE), DSP_PIECE))
+        __poke32(buf + 4, __udiv(EAR_RING, DSP_PIECE))
+        __poke32(buf + 8, max2(dsp_theirs(c, DSP_PIECE), dsp_frame(c)))
+        __poke32(buf + 12, dsp_theirs(c, __peek64(c + SC_HAVE)))
+    } elif hears != 0 {                         # the others are about playing
+        return 0 - EINVAL
     } elif request == 0x80045017 {              # GETODELAY
         __poke32(buf, dsp_theirs(c, pcm_waiting(c)))
     } elif request == 0x8010500C {              # GETOSPACE
@@ -355,6 +467,7 @@ proc procfs_cards(t) {
             if __peek64(c + SC_KIND) == SND_USB { text_say(t, "]: USB-Audio - ") } else { text_say(t, "]: HDA-Intel - ") }
             text_cstr(t, c + SC_NAME)
             text_say(t, "\n                      ")
+            if __peek64(c + SC_MUTE) != 0 { text_say(t, "only a microphone, ") } elif __peek64(c + SC_EAR) != 0 { text_say(t, "with a microphone, ") }
             if __peek64(c + SC_KIND) == SND_USB {
                 ua_about(t, c)
             } else {
@@ -377,16 +490,19 @@ proc procfs_cards(t) {
     return text_say(t, "--- no soundcards ---\n")
 }
 
-# /proc/asound/card0/pcm0p/sub0/status, in frames of the card. `name` is what stands behind
-# "/proc/asound/card".
+# /proc/asound/card0/pcm0p/sub0/status, in frames of the card, and pcm0c for its microphone.
+# `name` is what stands behind "/proc/asound/card".
 proc procfs_playing(t, name) {
     alloc save := hal_irq_save()
     alloc c := snd_nth(__peek8(name) - 48)
-    if c == 0 or cstr_eq_omg(name + 1, "/pcm0p/sub0/status") == 0 {
+    alloc hears := cstr_eq_omg(name + 1, "/pcm0c/sub0/status")
+    if c != 0 and hears != 0 { c := __peek64(c + SC_EAR) } elif c != 0 and __peek64(c + SC_MUTE) != 0 { c := 0 }
+    if c == 0 or (hears == 0 and cstr_eq_omg(name + 1, "/pcm0p/sub0/status") == 0) {
         hal_irq_restore(save)
         return 0 - ENOENT
     }
     alloc owner := __peek64(c + SC_OPEN) != 0 ? __peek64(c + SC_OWNER) : -1
+    if hears != 0 { return procfs_listening(t, c, owner, save) }
     alloc waiting := __udiv(pcm_waiting(c), PCM_FRAME)
     alloc room := __udiv(pcm_room(c), PCM_FRAME)
     alloc written := __peek64(c + SC_WRITTEN)
@@ -408,5 +524,29 @@ proc procfs_playing(t, name) {
     text_dec(t, written - waiting)
     text_say(t, "\nappl_ptr    : ")
     text_dec(t, written)
+    return text_char(t, 10)
+}
+
+# The same of a microphone, whose record is `c`. What has been read is counted in frames of the
+# program. Interrupts are off, and `save` says how they were.
+proc procfs_listening(t, c, owner, save) {
+    alloc have := __udiv(__peek64(c + SC_HAVE), PCM_FRAME)
+    alloc fetched := __peek64(c + SC_WRITTEN)
+    alloc lost := __peek64(c + SC_LOST)
+    alloc now := pit_ticks
+    hal_irq_restore(save)
+    if owner < 0 {
+        return text_say(t, "closed\n")
+    }
+    text_say(t, "state: RUNNING\nowner_pid   : ")
+    text_dec(t, owner)
+    text_say(t, "\ntstamp      : ")
+    text_hundredths(t, now)
+    text_say(t, "\navail       : ")
+    text_dec(t, have)
+    text_say(t, "\n-----\nappl_ptr    : ")
+    text_dec(t, fetched)
+    text_say(t, "\nlost        : ")
+    text_dec(t, lost)
     return text_char(t, 10)
 }
