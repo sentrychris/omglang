@@ -34,6 +34,20 @@ What is missing, in this order:
 
 ## What came last, and how far it was checked
 
+**Pages in frames** (2026-12-29, [53](../adr/0053-a-page-in-a-frame-is-a-page-of-its-own.md)). Each has a process of its own; `family.omg`,
+`hands.omg` and `wires.omg` are the browser's side, `framed.omg`, `others.omg` and `posts.omg` the page's.
+
+- Compared with Chromium: what two or three pages say to each other, the order in which frames load, who may lead whom elsewhere, sandboxes
+  and rules (`pages/js/frames-*.html`), how frames look under and above other things (`shown/framed.html`), and a user with mouse, wheel and
+  keys in frames within frames (`frames.script`, written by `frames.js`).
+- Pages that lie, with frames in them and in a frame: four in `pages/js/lies/`. 60,000 messages between pages were spoiled at random, and the one that got them went on.
+  That found four mistakes, all repaired: lists without end, holes in arrays, dates out of range, and a download from a frame that was shut in.
+- 7,500 frames that came and went left 2 MB in the page around them and nothing in the browser. Pages without frames take as long as before.
+- Under Wine the four pages of `frames-*` that print and the picture of `framed.html` come out as in Chromium.
+- Not tried: a real payment or login with frames (it needs accounts), frames in a window on Windows or a Mac.
+- Differences that are left on purpose: what the mouse does over a frame while a button is held reaches Chromium's page one step later, and
+  there keys do not scroll a frame that is out of sight.
+
 **Pages without rights** (2026-12-29). `browser.omg` was cut in two: what holds the user's things stayed
 there, all that reads what strangers write went to `page.omg`, which runs in a process of its own.
 
@@ -84,6 +98,8 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 - The Tab key (`reach.omg`) goes through `node.kids`, not through what shadow
   trees show, and radio buttons that belong to a form by `form="..."` count as strangers.
 - The marks of "find" do not move with a box that is scrolled afterwards.
+- What scripts no longer reach is freed when 100,000 new objects are there, and an element counts as one of them although it takes
+  about 4 KB with its style. A script that made 300,000 `<div>` and threw them away had 540 MB at its highest.
 - No password for a proxy (407). `showModal()` does not lie above everything.
   No `document.evaluate`, `elementsFromPoint`, `XMLSerializer`, `DOMMatrix`.
 - Letters are a whole number of pixels wide and not kerned; fonts that write pictures for
@@ -143,8 +159,8 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 
 ## What comes next
 
-1. Frames ([T24](../../BACKLOG.md)), since many logins and all payment pages use them. Each is one more process of
-`pages.omg`, and `page` in `browser.omg` becomes the page with the keyboard among several. 2. A review of `guard.omg`,
+1. Scripts that reach into frames of their own site ([T38](../../BACKLOG.md)): editors and old
+logins write into an empty frame. 2. A review of `guard.omg`,
 `site.omg`, `net.omg`, `tls.omg`, `cookies.omg` by somebody who did not write them. 3. `Intl` with time zones. 4. Several
 requests at once: a page with 50 pictures waits for each. 5. Rights for a page on Windows: a token without any
 and a job object, which `process_start` cannot give yet. 6. Text in SVG, text in columns, animations.
