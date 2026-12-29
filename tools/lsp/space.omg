@@ -1,0 +1,441 @@
+;;;omg
+
+# tools/lsp/space.omg
+#
+# The files that the server knows: those that are open in the editor, with the
+# text as it is there, and from the disk whatever they import. A file on the
+# disk is read when somebody asks for it, and again when it has changed.
+#
+# Files go by their path, with `/` between its parts. A text that is no file
+# yet (untitled:Untitled-1) goes by its whole address, and can import nothing
+# but what is in `std/`.
+#
+# Nothing else is read: not a file that is neither open nor imported nor below
+# one of the folders that the editor has open (the roots).
+
+import "std/path" as path
+import "../../src/compiler.omg" as cc
+import "../lib/own.omg" as own
+import "../lib/utf8.omg" as utf8
+import "analysis.omg" as analysis
+import "infer.omg" as infer
+import "lexer.omg" as lexer
+import "rpc.omg" as rpc
+
+alloc LOOK_AGAIN := 750         # ms until a file on the disk is looked at again
+alloc MOST_FILES := 5000        # so many below the roots are searched
+alloc MOST_BYTES := 8000000     # a file that is larger was not written by anybody
+# Of the text of files that are not open. Their trees take fifty times as much.
+alloc KEPT_BYTES := 4000000
+alloc SKIPPED := freeze({"node_modules": true, "target": true, "out": true, "dist": true})
+
+proc is_on_disk(name: String): Bool { return path.is_abs(name) }
+
+proc ends_with(text: String, with: String): Bool {
+    return length(text) >= length(with) and text[length(text) - length(with):] == with
+}
+proc with_omg(name: String): String { return ends_with(name, ".omg") ? name : name + ".omg" }
+
+# The bytes of a file as text that everything else can rely on: no mark at its
+# start, and nothing in it that is no UTF-8.
+proc clean(b: Bytes): Bytes {
+    if length(b) >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF { b := to_bytes(b[3:]) }
+    for c in b { if c >= 0x80 { return string_bytes(utf8.clean(b)) } }
+    return b
+}
+
+class Entry {
+    alloc mtime := 0
+    alloc size := 0
+    alloc checked := 0          # when the disk was asked last
+    alloc used := 0
+    proc init(file, is_open) {
+        self.file := file
+        self.is_open := is_open
+    }
+}
+
+class Space {
+    proc init() {
+        self.entries := {}
+        self.uris := {}             # how the editor spells the address of a file that is open
+        self.roots := []
+        self.paths := {}            # where an import leads: [path, when that was found out]
+        self.links := {}            # what a file imports: [as it is written, mtime, size, when]
+        self.units := {}            # the files of a folder, for raw mode
+        self.unit_names := {}       # and which name in them means what
+        self.listed := none         # [the files below the roots, when]
+        self.now := clock_ms()
+        self.age := 0               # changes with every change of any file
+        self.infer := infer.Inference(self)
+        # Where the standard library is when no folder above has it.
+        self.homes := []
+        for program in [executable_path(), own.beside("omg")] {
+            if program != false and program != "" {
+                alloc folder := path.dirname(path.normalize(program))
+                append(self.homes, folder)
+                append(self.homes, path.dirname(folder))
+            }
+        }
+        append(self.homes, path.normalize(current_dir))
+    }
+
+    # Before each request: what is on the disk may be looked at once more.
+    proc begin() { self.now := clock_ms() }
+
+    # Called now and then while something looks through many files. The server
+    # puts a proc here that sees whether anybody still wants to know, and raises an
+    # error if not.
+    alloc pause := none
+    proc breathe() {
+        self.tidy()
+        if self.pause != none {
+            alloc pause := self.pause
+            pause()
+        }
+    }
+
+    # Something has changed, so what follows from it has to be thought through again.
+    proc touched() {
+        self.infer.forget()
+        self.unit_names := {}
+        self.age += 1
+    }
+
+    proc uri_of(name: String): String { return has_key(self.uris, name) ? self.uris[name] : rpc.uri_of(name) }
+
+    # The folders that the editor has open.
+    proc set_roots(roots: [String]) {
+        self.roots := [r for r in roots if is_on_disk(r)]
+        self.invalidate([])
+    }
+
+    # --- files ---
+
+    proc open(name: String, b: Bytes) {
+        alloc entry := Entry(analysis.File(name, clean(b)), true)
+        self.entries[name] := entry
+        self.paths := {}
+        self.touched()
+        return entry.file
+    }
+    proc change(name: String, from: Int, to: Int, new: Bytes) {
+        self.entries[name].file.replace(from, to, new)
+        self.touched()
+    }
+    # From now on it is again what is on the disk.
+    proc close(name: String) {
+        if has_key(self.entries, name) { dict_delete(self.entries, name) }
+        self.paths := {}
+        self.touched()
+    }
+    proc is_open(name: String): Bool { return has_key(self.entries, name) and self.entries[name].is_open }
+    proc opened(): [String] { return [name for name in self.entries if self.entries[name].is_open] }
+
+    # Files on the disk have come, gone or changed.
+    proc invalidate(names: [String]) {
+        for name in names { if has_key(self.entries, name) and not self.entries[name].is_open { dict_delete(self.entries, name) } }
+        self.paths := {}
+        self.links := {}
+        self.units := {}
+        self.listed := none
+        self.touched()
+    }
+
+    # The file of that name, or none.
+    proc get(name: String) {
+        alloc entry := has_key(self.entries, name) ? self.entries[name] : none
+        if entry != none {
+            entry.used := self.now
+            if entry.is_open or self.now - entry.checked < LOOK_AGAIN { return entry.file }
+        }
+        if not is_on_disk(name) { return none }
+        alloc info := info_of(name)
+        if info == none or info.kind != "file" or info.size > MOST_BYTES {
+            if entry != none {
+                dict_delete(self.entries, name)
+                self.touched()
+            }
+            return none
+        }
+        if entry == none or entry.mtime != info.mtime or entry.size != info.size {
+            alloc b := read(name)
+            if b == none { return none }
+            alloc fresh := Entry(analysis.File(name, clean(b)), false)
+            fresh.used := self.now
+            fresh.mtime := info.mtime
+            fresh.size := info.size
+            self.entries[name] := fresh
+            # Nothing can follow from a file that nobody has seen yet.
+            if entry != none { self.touched() }
+            entry := fresh
+        }
+        entry.checked := self.now
+        return entry.file
+    }
+
+    # Drop what has not been used for longest, if there is too much of it.
+    proc tidy() {
+        alloc held := [[e.used, name] for name, e in self.entries if not e.is_open]
+        alloc total := 0
+        for [_, name] in held { total += self.entries[name].size }
+        if total <= KEPT_BYTES { return none }
+        alloc limit := KEPT_BYTES // 2
+        loop total > limit {
+            alloc oldest := -1
+            for i, one in held { if one != none and (oldest < 0 or one[0] < held[oldest][0]) { oldest := i } }
+            alloc name := held[oldest][1]
+            total -= self.entries[name].size
+            dict_delete(self.entries, name)
+            held[oldest] := none
+        }
+        self.touched()
+    }
+
+    # --- imports ---
+
+    proc is_file(name: String): Bool { return self.is_open(name) or file_exists(name) and not is_dir(name) }
+
+    # The folders that may hold `std/`, for a file in `from`: beside it, below the
+    # roots, in the folders above, and where omg itself is. A repository of
+    # OMG has it in bin/ too.
+    proc homes_for(from: String): [String] {
+        alloc out := [from]
+        for root in self.roots {
+            append(out, root)
+            append(out, path.join(root, "bin"))
+        }
+        alloc at := from
+        for _ in 0..16 {
+            append(out, at)
+            append(out, path.join(at, "bin"))
+            alloc above := path.dirname(at)
+            if above == at { break }
+            at := above
+        }
+        for home in self.homes {
+            append(out, home)
+            append(out, path.join(home, "bin"))
+        }
+        alloc seen := {}
+        alloc each := []
+        for one in out {
+            if not has_key(seen, one) {
+                seen[one] := true
+                append(each, one)
+            }
+        }
+        return each
+    }
+    # The folders `std` that there are, the first one to be searched first.
+    proc std_dirs(name: String): [String] {
+        alloc from := is_on_disk(name) ? path.dirname(name) : self.homes[-1]
+        return [d for d in [path.join(h, "std") for h in self.homes_for(from)] if is_dir(d)]
+    }
+
+    # Where `import "raw"` leads, from the file `name` that says it, or none
+    # if nobody can tell. There need not be a file (cc_resolve_import_path).
+    proc import_path(name: String, raw: String): String? {
+        alloc std := cc.cc_is_std_import(raw)
+        if not is_on_disk(name) and not std { return none }
+        alloc from := is_on_disk(name) ? path.dirname(name) : self.homes[-1]
+        alloc key := from + "\n" + raw
+        if has_key(self.paths, key) and self.now - self.paths[key][1] < LOOK_AGAIN { return self.paths[key][0] }
+        alloc out := path.join(from, raw)
+        if std {
+            alloc wanted := with_omg(raw)
+            out := path.join(from, wanted)
+            for home in self.homes_for(from) {
+                alloc one := path.join(home, wanted)
+                if self.is_file(one) {
+                    out := one
+                    break
+                }
+            }
+        } elif cc.cc_is_package_import(raw) and not self.is_file(out) {
+            alloc folder := self.packages_of(name)
+            if folder != "" { out := path.join(folder, cc.cc_package_file(raw)) }
+        }
+        self.paths[key] := [out, self.now]
+        return out
+    }
+
+    # The folder with the packages that a file can import, or "".
+    proc packages_of(name: String): String { return is_on_disk(name) ? cc.cc_packages_of(name) : "" }
+
+    # The file behind an import (a Sym of analysis.omg), or none.
+    proc module_of(sym) {
+        if sym.kind != "import" or sym.path == none { return none }
+        alloc to := self.import_path(sym.chunk.file.path, sym.path)
+        return to == none ? none : self.get(to)
+    }
+
+    # What a file imports, as it is written there. This needs no tree: there
+    # can be a hundred files behind an import, of which nobody asks for more.
+    proc imports_of(name: String): [String] {
+        if self.is_open(name) { return self.entries[name].file.imports() }
+        alloc known := has_key(self.links, name) ? self.links[name] : none
+        if known != none and self.now - known[3] < LOOK_AGAIN { return known[0] }
+        if not is_on_disk(name) { return [] }
+        alloc info := info_of(name)
+        if info == none or info.kind != "file" or info.size > MOST_BYTES { return [] }
+        if known == none or known[1] != info.mtime or known[2] != info.size {
+            known := [imports_in(self.text(name) ?? ""), info.mtime, info.size, 0]
+            self.links[name] := known
+        }
+        known[3] := self.now
+        return known[0]
+    }
+    # Does the file `from` get to the file `goal` by following imports? `known`
+    # is a dict that keeps the answers. What stands in a comment can look like an
+    # import, so a yes may be wrong, unless `surely`: then the files are parsed.
+    proc leads_to(from: String, goal: String, known: Dict, surely: Bool := false): Bool {
+        if from == goal { return true }
+        if has_key(known, from) { return known[from] }
+        known[from] := false
+        alloc file := surely ? self.get(from) : none
+        for raw in (file != none ? file.imports() : self.imports_of(from)) {
+            alloc to := self.import_path(from, raw)
+            if to != none and self.leads_to(to, goal, known, surely) {
+                known[from] := true
+                break
+            }
+        }
+        return known[from]
+    }
+
+    # --- raw mode ---
+
+    # The runtime for x86-64 is several files that are compiled as one, with no
+    # imports between them: a name that one uses may be in the file beside it.
+    proc unit_lookup(file, name: String) {
+        if not file.raw or not is_on_disk(file.path) { return none }
+        alloc folder := path.dirname(file.path)
+        if not has_key(self.units, folder) {
+            self.units[folder] := [path.join(folder, n) for n in entries_of(folder) if ends_with(n, ".omg")]
+        }
+        alloc key := folder + "\n" + name
+        if not has_key(self.unit_names, key) {
+            self.unit_names[key] := none
+            for other in self.units[folder] {
+                # Most files do not declare it, and need not be parsed.
+                alloc text := other != file.path ? self.text(other) : none
+                alloc f := text != none and (has_word(text, "\nproc " + name) or has_word(text, "\nalloc " + name)) ? self.get(other) : none
+                if f != none and has_key(f.globals, name) {
+                    self.unit_names[key] := f.globals[name].sym
+                    break
+                }
+            }
+        }
+        return self.unit_names[key]
+    }
+
+    # --- all that is below the roots ---
+
+    # The paths of all OMG files there.
+    proc files(): [String] {
+        if self.listed == none or self.now - self.listed[1] > 5000 {
+            alloc out := []
+            for root in self.roots { list_files(root, 0, out) }
+            self.listed := [out, self.now]
+        }
+        return self.listed[0]
+    }
+
+    # The names of the files that have `word` in their text and get, over
+    # whatever detours, at the file `goal`: only those can mean something in it.
+    proc files_with(word: String, goal: String): [String] {
+        alloc names := {}
+        for name in self.entries { names[name] := true }
+        for name in self.files() { names[name] := true }
+        alloc beside := is_on_disk(goal) ? path.dirname(goal) : ""
+        alloc raw := self.get(goal)
+        raw := raw != none and raw.raw
+        alloc known := {}
+        alloc out := []
+        for name in names {
+            alloc text := self.text(name)
+            if text == none or str_find(text, word) < 0 { continue }
+            if raw and is_on_disk(name) and path.dirname(name) == beside or self.leads_to(name, goal, known) { append(out, name) }
+        }
+        return out
+    }
+    proc text(name: String): String? {
+        if has_key(self.entries, name) {
+            alloc file := self.get(name)
+            return file == none ? none : bytes_to_string(file.doc.b)
+        }
+        try { return read_file(name) } except e { }
+        return none
+    }
+}
+
+# What stands behind each `import` in a text. It is not read as a program, so
+# there can be some that are none: only comments with `#` are left out.
+proc imports_in(text: String): [String] {
+    alloc out := []
+    alloc at := str_find(text, "import")
+    loop at >= 0 {
+        alloc from := at + 6
+        loop from < length(text) and (text[from] == " " or text[from] == "\t") { from += 1 }
+        if from < length(text) and text[from] == "\"" and not in_comment(text, at) {
+            alloc to := str_find(text, "\"", from + 1)
+            if to > 0 and to - from < 1000 and str_find(text[from:to], "\n") < 0 { append(out, text[from + 1:to]) }
+        }
+        at := str_find(text, "import", from)
+    }
+    return out
+}
+
+proc in_comment(text: String, at: Int): Bool {
+    loop at > 0 and text[at - 1] != "\n" {
+        at -= 1
+        if text[at] == "#" { return true }
+    }
+    return false
+}
+
+# Is it there, and not as the start of a longer word?
+proc has_word(text: String, word: String): Bool {
+    alloc at := str_find(text, word)
+    loop at >= 0 {
+        alloc end := at + length(word)
+        if end >= length(text) or not lexer.is_alnum(ascii(text[end])) { return true }
+        at := str_find(text, word, end)
+    }
+    return false
+}
+
+# What is at a path, or none, also where somebody typed a name that no file can have.
+proc info_of(name: String): Dict? {
+    try { return file_info(name) } except e { }
+    return none
+}
+proc read(name: String): Bytes? {
+    try {
+        alloc h := file_open(name, "rb")
+        try { return to_bytes(file_read(h)) } finally { file_close(h) }
+    } except e { }
+    return none
+}
+
+# The names in a folder, in order, or none of them if it cannot be read.
+proc entries_of(folder: String): [String] {
+    try { return read_dir(folder) } except e { }
+    return []
+}
+proc list_files(folder: String, depth: Int, out: [String]) {
+    if depth > 12 { return none }
+    for name in entries_of(folder) {
+        if length(out) >= MOST_FILES { return none }
+        if name[:1] == "." { continue }
+        alloc whole := folder == "/" ? "/" + name : folder + "/" + name
+        if ends_with(name, ".omg") and not is_dir(whole) {
+            append(out, whole)
+        } elif not has_key(SKIPPED, name) and str_find(name, ".") < 0 or is_dir(whole) and not has_key(SKIPPED, name) {
+            # A link can lead back up.
+            alloc info := file_info(whole, false)
+            if info != none and info.kind == "dir" { list_files(whole, depth + 1, out) }
+        }
+    }
+}

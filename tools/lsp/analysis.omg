@@ -1,0 +1,1315 @@
+;;;omg
+
+# tools/lsp/analysis.omg
+#
+# What each name of a file means.
+#
+#     alloc f := analysis.File(path, string_bytes(text))
+#     f.replace(from, to, bytes)      # the text has changed
+#     f.finish()                      # all of it is known now
+#     f.globals["count"].sym          # what the file declares
+#
+# The walk follows `compile_stmt` and `compile_expr` in src/compiler.omg,
+# because the rules for names are the compiler's: two levels (file and proc),
+# no scopes of blocks, a closure sees only what the proc around it had
+# declared above, and a call of the name of a builtin is the builtin. What the
+# compiler refuses is reported as an error in its own words; what compiles and
+# will fail when it runs is a warning.
+#
+# A chunk (tree.omg) is walked on its own. All that it knows of the others is
+# what it asks about their names: is there one, what is it, does it stand
+# above? The questions are kept with their answers (`asked`). After a change
+# only the chunks have to be walked again that would get another answer to one
+# of theirs. A name of the file is a target ["global", name] and not the
+# symbol, so that the chunks which use it do not hold on to a tree that is
+# gone.
+
+import "../../src/compiler.omg" as cc
+import "document.omg" as document
+import "lexer.omg" as lexer
+import "tree.omg" as tree
+import "words.omg" as words
+
+# --- what is found ---
+
+# A name that is declared: a proc, var, param, import, loopvar, except, class,
+# method or field. All places count from the start of its chunk.
+alloc numbers := [0]            # symbols are told apart by a number: `==` would compare all that is in them
+
+class Sym {
+    alloc owner := none         # the proc or class it belongs to
+    alloc params := none        # of a proc or method
+    alloc typ := none           # the type that is written behind it
+    alloc value := none         # what it is declared with
+    alloc iter := none          # what a loop variable walks over
+    alloc which := -1           # with two of them: is it the first (0) or the second (1)?
+    alloc path := none          # of an import
+    alloc refs := []            # [from, to, is it written?, is it a declaration?]
+    alloc reads := 0
+    alloc writes := 0
+    alloc fields := none        # what is stored with `name.key := value`
+    alloc static_ := false
+    alloc members := none       # of a class
+    alloc exported := false
+    alloc doc := false          # the comment that is written for it, once anybody has asked
+    # From infer.omg: how deep it is being looked at (0: it is not), and what
+    # does it give back?
+    alloc busy := 0
+    alloc gives := none
+
+    proc init(name, kind, chunk, node, span, whole) {
+        numbers[0] += 1
+        self.id := numbers[0]
+        self.name := name
+        self.kind := kind
+        self.chunk := chunk
+        self.node := node
+        self.start := span[1]
+        self.end := span[2]
+        self.from := whole[1]   # the whole declaration
+        self.to := whole[2]
+        self.global := false
+    }
+}
+
+# A key that is stored somewhere: in a dict, or in an object.
+class Field {
+    proc init(name, span, value, chunk) {
+        self.name := name
+        self.start := span[1]
+        self.end := span[2]
+        self.value := value
+        self.chunk := chunk
+    }
+}
+
+# What a class has. A dict each, by name.
+class Members {
+    alloc statics := {}
+    alloc declared := {}        # fields with an `alloc` in the class
+    alloc fields := {}          # these, and those that methods store in self
+    alloc methods := {}
+    proc init(sym, node, chunk) {
+        self.sym := sym
+        self.node := node
+        self.chunk := chunk
+    }
+}
+
+# The inside of a proc, a method or a proc without a name.
+class Inside {
+    alloc locals := {}
+    proc init(sym, node, parent) {
+        self.sym := sym
+        self.node := node
+        self.parent := parent
+    }
+}
+
+# What the walk through a chunk has found.
+class Found {
+    alloc targets := []         # [from, to, target, is it called?, a declaration?, written?], in the order of the text
+    alloc problems := []
+    alloc asked := {}
+    alloc uses := {}            # names of the file: {refs, reads, writes}
+    alloc fields := {}          # and what is stored in them: name -> {key: Field}
+    alloc procs := []
+    alloc lists := []           # comprehensions: [node, {name: Sym}]
+    alloc classes := []
+    alloc calls := []           # the ones whose arguments nobody has counted
+    alloc imports := []         # statements
+    alloc raised := []          # the kinds of errors in raise("Kind", ...)
+    alloc age := 0              # of the file, when somebody last saw that this is right
+    alloc ends := none          # [the number of a statement behind which nothing runs, what it is]
+    alloc across := none        # what other files say about it (workspace.omg)
+    alloc inks := none          # its semantic tokens (semantic.omg)
+}
+
+# What a chunk declares for the file, which can be told without the others.
+class Tops {
+    alloc syms := {}            # the first of each name
+    alloc declared := {}        # names that get a value where they stand
+    alloc allocated := {}       # those with `alloc` or `class`
+    alloc classes := {}
+    alloc procs := []           # the statements that are not in a block
+    alloc direct := {}          # what is not in a block, for who imports the file
+}
+
+# What the file knows of one of its names.
+class Global {
+    alloc declared := -1        # the first chunk where it gets a value
+    alloc allocated := -1
+    alloc is_class := false
+    alloc proc_at := -1         # the first chunk that has a proc of that name outside of blocks
+    alloc proc_node := none
+    alloc exported := none
+    proc init(sym, at) {
+        self.sym := sym
+        self.at := at           # the chunk that declares it first
+    }
+}
+
+# --- which names there are ---
+
+alloc KIND_NUMBERS := freeze({"proc": 1, "var": 2, "import": 3, "loopvar": 4, "except": 5, "class": 6})
+alloc IDENTIFIER_STARTS := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+
+proc is_identifier(text: String): Bool {
+    if text == "" or str_find("0123456789", text[0]) >= 0 { return false }
+    for c in string_bytes(text) { if not lexer.is_alnum(c) { return false } }
+    return true
+}
+proc begins(text: String, with: String): Bool { return text[:length(with)] == with }
+
+# Raise helpers that the sources of the toolchain use: _omg_vm_..._error_handle
+proc is_internal_raiser(name: String): Bool {
+    return begins(name, "_omg_vm_") and name[-13:] == "_error_handle" and length(name) > 21
+}
+# The text about a reserved name of raw mode: [signature, summary], or none.
+proc raw_op(name: String): List? {
+    if has_key(words.RAW_OPS, name) { return words.RAW_OPS[name] }
+    for [start, most, first, text] in [["__icall", 6, "addr", "Calls the proc at an address with "], ["__wincall", 12, "fn", "Calls a Windows system function (from `__import`) with "]] {
+        if begins(name, start) {
+            alloc digits := name[length(start):]
+            if digits == "" or length(digits) > 2 or digits[0] == "0" and digits != "0" { return none }
+            for c in digits { if c < "0" or c > "9" { return none } }
+            alloc n := int(digits)
+            if n > most { return none }
+            alloc params := list_join([first, *[f"a{i}" for i in 1..=n]], ", ")
+            return [f"{name}({params})", f"{text}{n} argument{n == 1 ? "" : "s"}."]
+        }
+    }
+    return none
+}
+
+# What a name is that nobody has declared.
+proc free(name: String): List {
+    if has_key(words.RAISERS, name) or is_internal_raiser(name) { return ["raiser", name] }
+    if has_key(words.BUILTINS, name) { return ["builtin", name] }
+    if has_key(words.RESERVED, name) { return ["reserved", name] }
+    if begins(name, "__") { return ["raw", name] }
+    return ["unresolved", name]
+}
+
+# How many arguments a proc takes: [at least, at most].
+proc arity(params: List?): [Int] {
+    alloc least := 0
+    for p in params ?? [] { if p[5] == none { least += 1 } }
+    return [least, length(params ?? [])]
+}
+proc takes(want: [Int], got: Int): Bool { return want[0] <= got and got <= want[1] }
+# "2 arguments", "1 to 3 arguments"
+proc arity_text(want: [Int]): String {
+    alloc range := want[0] == want[1] ? "" + want[1] : f"{want[0]} to {want[1]}"
+    return f"{range} argument{range == "1" ? "" : "s"}"
+}
+
+# All names in a pattern `[a, [b, _]]`, as nodes.
+proc pattern_names(pattern: List): [List] {
+    alloc out := []
+    for item in pattern[3] {
+        if item[0] == "pattern" { for one in pattern_names(item) { append(out, one) } }
+        elif item[3] != "_" { append(out, item) }
+    }
+    return out
+}
+proc target_names(target: List?): [List] {
+    if target == none { return [] }
+    return target[0] == "pattern" ? pattern_names(target) : [target]
+}
+
+# --- the walk ---
+
+# Where the walk is. There is only ever one.
+alloc file := none
+alloc chunk := none
+alloc number := 0               # of the chunk
+alloc raw := false
+alloc found := none
+alloc tops := none
+alloc declared_here := {}       # names of the file that have got a value in this chunk
+alloc allocated_here := {}
+alloc globals := {}
+
+# The names of a proc. `declared` grows in the order in which the compiler
+# sees them, `all` has every one that the body declares, wherever it is.
+class Scope {
+    alloc declared := {}
+    alloc all := {}
+    alloc loops := 0
+    # While default values are read: the parameters, of which one can use
+    # only those before it.
+    alloc waiting := none
+    proc init(info) { self.info := info }
+}
+alloc scopes := []              # of the procs around, the innermost last
+alloc loops := 0                # outside of all procs
+alloc lists := []               # comprehensions around: [names, how many scopes there were]
+alloc nested := []              # procs around that are in others: [name, symbol, how many scopes]
+alloc allow_self := false
+alloc allow_super := false
+alloc has_parent := false
+alloc members := none           # of the class around
+
+proc problem(severity: String, code: String, what: List | String, start: Int, end: Int): Dict {
+    alloc p := {severity: severity, code: code, what: what, start: start, end: end}
+    append(found.problems, p)
+    return p
+}
+proc mark(start: Int, end: Int, target: List, call: Bool, decl: Bool, write: Bool) {
+    append(found.targets, [start, end, target, call, decl, write])
+}
+
+# The answers to a question about a name of the file, as one number.
+proc answer(g, at: Int): Int {
+    if g == none { return 0 }
+    alloc out := KIND_NUMBERS[g.sym.kind]
+    if g.declared >= 0 and g.declared < at { out += 8 }
+    if g.allocated >= 0 and g.allocated < at { out += 16 }
+    if g.is_class { out += 32 }
+    if g.at < at { out += 64 } elif g.at == at { out += 128 }
+    if g.proc_at >= 0 {
+        alloc want := arity(tree.params_of(g.proc_node))
+        out += 256 + (want[0] << 9) + (want[1] << 20)
+        if g.proc_at < at { out += 1 << 31 }
+    }
+    return out
+}
+
+# What the file knows of a name, or none.
+proc global(name: String) {
+    alloc g := has_key(globals, name) ? globals[name] : none
+    if not has_key(found.asked, name) { found.asked[name] := answer(g, number) }
+    return g
+}
+# Has it got its value above?
+proc is_declared(g): Bool { return g != none and (g.declared >= 0 and g.declared < number or has_key(declared_here, g.sym.name)) }
+proc is_allocated(g): Bool { return g != none and (g.allocated >= 0 and g.allocated < number or has_key(allocated_here, g.sym.name)) }
+
+proc uses(name: String) {
+    if not has_key(found.uses, name) { found.uses[name] := {refs: [], reads: 0, writes: 0} }
+    return found.uses[name]
+}
+
+# --- declarations ---
+
+# Make a symbol for every name that a body declares at its own level: allocs,
+# procs, imports, loop variables and what an `except` calls the error, but
+# nothing in a proc inside of it. `into` is for the names of the file.
+proc predeclare(statements: List, all: Dict, owner, direct: Bool, into) {
+    for s in statements {
+        alloc tag := s[0]
+        if tag == "decl" {
+            alloc sym := declare_in(all, owner, s[3], "var", s, direct, into)
+            sym.value := sym.value ?? s[4]
+            sym.typ := sym.typ ?? s[3][4]
+        } elif tag == "destr_decl" {
+            for name in pattern_names(s[3]) { declare_in(all, owner, name, "var", s, direct, into) }
+            bind_values(s[3], s[4], all)
+        } elif tag == "func" {
+            alloc sym := declare_in(all, owner, s[3], "proc", s, direct, into)
+            if sym.from == s[1] { sym.params := s[4] }
+            if into != none and direct { append(into.procs, s) }
+        } elif tag == "class" {
+            declare_in(all, owner, s[3], "class", s, direct, into)
+            if into != none { into.classes[s[3][3]] := true }
+        } elif tag == "import" {
+            alloc sym := declare_in(all, owner, s[5], "import", s, false, into)
+            if sym.from == s[1] { sym.path := s[3] }
+        } elif tag == "if" {
+            predeclare(s[4][3], all, owner, false, into)
+            alloc other := s[5]
+            loop other != none {
+                if other[0] == "block" {
+                    predeclare(other[3], all, owner, false, into)
+                    break
+                }
+                predeclare(other[4][3], all, owner, false, into)
+                other := other[5]
+            }
+        } elif tag == "for" {
+            for i in 0..2 {
+                alloc target := s[3 + i]
+                if target != none {
+                    for name in target_names(target) {
+                        alloc sym := declare_in(all, owner, name, "loopvar", s, false, into)
+                        if target[0] == "name" and sym.from == s[1] and sym.start == name[1] {
+                            sym.iter := s[5]
+                            if s[4] != none { sym.which := i }
+                        }
+                    }
+                }
+            }
+            predeclare(s[6][3], all, owner, false, into)
+        } elif tag == "loop" {
+            predeclare(s[4][3], all, owner, false, into)
+        } elif tag == "match" {
+            for arm in s[4] { predeclare(arm[4][3], all, owner, false, into) }
+            if s[5] != none { predeclare(s[5][3], all, owner, false, into) }
+        } elif tag == "try" {
+            predeclare(s[3][3], all, owner, false, into)
+            for h in s[4] {
+                if h[3] != none { declare_in(all, owner, h[3], "except", s, false, into) }
+                predeclare(h[5][3], all, owner, false, into)
+            }
+            if s[5] != none { predeclare(s[5][3], all, owner, false, into) }
+        }
+    }
+}
+
+proc declare_in(all: Dict, owner, name: List, kind: String, node: List, direct: Bool, into) {
+    alloc text := name[3]
+    alloc sym := none
+    if has_key(all, text) {
+        sym := all[text]
+    } else {
+        sym := Sym(text, kind, chunk, node, name, node)
+        sym.owner := owner == none ? none : owner.sym
+        all[text] := sym
+        if into != none { sym.global := true } elif kind != "loopvar" and kind != "except" { append(local, sym) }
+    }
+    if into != none {
+        if kind != "proc" { into.declared[text] := true }
+        if kind == "var" or kind == "class" { into.allocated[text] := true }
+        if direct and not has_key(into.direct, text) {
+            if sym.start != name[1] {
+                sym := Sym(text, kind, chunk, node, name, node)
+                sym.global := true
+                if kind == "proc" { sym.params := node[4] }
+            }
+            sym.exported := true
+            into.direct[text] := sym
+        }
+    }
+    return all[text]
+}
+alloc local := []               # symbols of procs, some of which nobody may read
+
+# `alloc [a, b] := [1, 2]` says what each of them is.
+proc bind_values(pattern: List, value: List, all: Dict) {
+    if value[0] != "list" or length(value[3]) != length(pattern[3]) { return none }
+    for item in value[3] { if item[0] == "spread" { return none } }
+    for i, item in pattern[3] {
+        if item[0] == "pattern" {
+            bind_values(item, value[3][i], all)
+        } elif item[3] != "_" {
+            alloc sym := all[item[3]]
+            sym.value := sym.value ?? value[3][i]
+        }
+    }
+}
+
+# A default value is worked out for each call that needs it. It sees the
+# parameters before its own and what is outside of the proc, but nothing of
+# the body.
+proc parameters(node: List, info, scope) {
+    alloc params := tree.params_of(node)
+    alloc head := none
+    for p in params {
+        if p[5] != none {
+            if head == none {
+                head := Scope(info)
+                head.waiting := {}
+                for q in params { head.waiting[q[3]] := true }
+                for q in params {
+                    if q[1] == p[1] { break }
+                    head.declared[q[3]] := scope.declared[q[3]]
+                    head.all[q[3]] := scope.declared[q[3]]
+                }
+            }
+            append(scopes, head)
+            expression(p[5])
+            list_pop(scopes)
+        }
+        alloc sym := Sym(p[3], "param", chunk, node, p, p)
+        sym.owner := info.sym
+        sym.typ := p[4]
+        append(sym.refs, [p[1], p[2], true, true])
+        mark(p[1], p[2], ["sym", sym], false, true, true)
+        scope.declared[p[3]] := sym
+        scope.all[p[3]] := sym
+        if head != none {
+            head.declared[p[3]] := sym
+            head.all[p[3]] := sym
+        }
+    }
+}
+
+# `alloc`, `for`, `except`, `import` and `class` bind a name in the body that
+# they stand in.
+proc declare(name: List) {
+    alloc text := name[3]
+    if length(scopes) == 0 {
+        alloc g := global(text)
+        if g == none { return none }
+        declared_here[text] := true
+        alloc u := uses(text)
+        append(u.refs, [name[1], name[2], true, true])
+        if g.at != number or g.sym.start != name[1] { u.writes += 1 }
+        return mark(name[1], name[2], ["global", text], false, true, true)
+    }
+    alloc scope := scopes[-1]
+    if not has_key(scope.all, text) { return none }
+    alloc sym := scope.all[text]
+    scope.declared[text] := sym
+    append(sym.refs, [name[1], name[2], true, true])
+    if sym.start != name[1] { sym.writes += 1 }
+    mark(name[1], name[2], ["sym", sym], false, true, true)
+}
+
+# --- names ---
+
+# A variable of a comprehension around, unless a proc in between has one of
+# that name.
+proc list_variable(name: String) {
+    alloc i := length(lists) - 1
+    loop i >= 0 {
+        alloc [names, depth] := lists[i]
+        if has_key(names, name) {
+            for d in depth..length(scopes) { if has_key(scopes[d].declared, name) { return none } }
+            return names[name]
+        }
+        i -= 1
+    }
+    return none
+}
+
+# What a name means where the walk is (`cc_resolve_load`).
+proc resolve(name: List, is_call: Bool): List {
+    alloc text := name[3]
+    if length(lists) > 0 {
+        alloc sym := list_variable(text)
+        if sym != none { return ["sym", sym] }
+    }
+    alloc depth := length(scopes)
+    alloc i := depth - 1
+    loop i >= 0 {
+        alloc scope := scopes[i]
+        if has_key(scope.declared, text) { return ["sym", scope.declared[text]] }
+        if scope.waiting != none and has_key(scope.waiting, text) {
+            problem("error", "default-value", f"SyntaxError: a default value cannot use '{text}', which gets its own value later", name[1], name[2])
+            return ["raw", text]
+        }
+        i -= 1
+    }
+    alloc g := global(text)
+    # `cc_check_not_declared_later`: a proc inside another uses a name that the
+    # one around it declares further down.
+    if g == none and depth > 1 and not has_key(words.RESERVED, text) {
+        for k in 0..depth - 1 {
+            if has_key(scopes[k].all, text) {
+                alloc later := scopes[k].all[text]
+                alloc p := problem("error", "captured-before-declared", f"SyntaxError: '{text}' is used in a nested proc before the enclosing proc declares it. Move its `alloc` above the nested proc.", name[1], name[2])
+                p.related := [[later, f"'{text}' is declared here."]]
+                return ["sym", later]
+            }
+        }
+    }
+    if g != none {
+        if depth == 0 and not is_call and g.sym.kind != "proc" and not is_declared(g) {
+            problem("warning", "used-before-alloc", [f"'{text}' is used before its `alloc` on line ", ["global", text], " has run."], name[1], name[2])
+        }
+        return ["global", text]
+    }
+    if depth > 0 and has_key(scopes[-1].all, text) {
+        alloc own := scopes[-1].all[text]
+        problem("warning", "used-before-alloc", [f"'{text}' is used before its `alloc` on line ", own, ". At this point the name does not exist yet."], name[1], name[2])
+        return ["sym", own]
+    }
+    return free(text)
+}
+
+proc note(span: List, target: List, call: Bool, write: Bool) {
+    mark(span[1], span[2], target, call, false, write)
+    alloc u := target[0] == "sym" ? target[1] : (target[0] == "global" ? uses(target[1]) : none)
+    if u != none {
+        append(u.refs, [span[1], span[2], write, false])
+        if write { u.writes += 1 } else { u.reads += 1 }
+    }
+}
+proc is_symbol(target: List): Bool { return target[0] == "sym" or target[0] == "global" }
+
+proc undeclared_store(name: List, target: List, change: Bool) {
+    if raw or target[0] == "reserved" or target[0] == "raw" { return none }
+    alloc text := name[3]
+    alloc what := change ? f"'{text}' is not defined. Declare it with `alloc {text} := ...` first." :
+        f"'{text}' has not been declared. Write `alloc {text} := ...` to create it."
+    if target[0] == "builtin" or target[0] == "raiser" { what := f"'{text}' is a builtin, not a variable. Declare your own with `alloc`." }
+    alloc p := problem("warning", "undeclared-assignment", what, name[1], name[2])
+    if target[0] == "unresolved" and not change { p.fix := "declare" }
+}
+
+# The value of an expression that stands alone is thrown away.
+proc no_effect(e: List) {
+    if e[0] == "call" or e[0] == "super_call" { return none }
+    if e[0] == "id" and has_key(words.FOREIGN, e[3]) and (e[4] == none or e[4][0] == "unresolved") {
+        found.problems := [p for p in found.problems if p.code != "undefined-name" or p.start != e[1]]
+        return problem("warning", "foreign-keyword", f"`{e[3]}` is not an OMG keyword. {words.FOREIGN[e[3]]}", e[1], e[2])
+    }
+    problem("warning", "no-effect", "This statement does nothing: the value is worked out and thrown away. Did you mean `emit`, a call, or `:=`?", e[1], e[2])
+}
+
+# `self.name := value`, `name.key := value`: from now on it has that key.
+proc record_field(obj: List, name: String, span: List, value: List) {
+    if obj[0] == "self" {
+        if allow_self and members != none and not has_key(members.methods, name) and not has_key(members.fields, name) {
+            members.fields[name] := Field(name, span, value, chunk)
+        }
+        return none
+    }
+    if obj[0] != "id" or obj[4] == none { return none }
+    alloc target := obj[4]
+    alloc fields := none
+    if target[0] == "sym" {
+        if target[1].kind != "var" { return none }
+        if target[1].fields == none { target[1].fields := {} }
+        fields := target[1].fields
+    } elif target[0] == "global" {
+        if not has_key(found.fields, target[1]) { found.fields[target[1]] := {} }
+        fields := found.fields[target[1]]
+    } else {
+        return none
+    }
+    if not has_key(fields, name) { fields[name] := Field(name, span, value, chunk) }
+}
+
+# --- statements ---
+
+proc block(statements: List) {
+    alloc dead := -1
+    alloc last := length(statements) - 1
+    for i, s in statements {
+        statement(s)
+        if dead < 0 and i < last and ends_flow(s) { dead := i }
+    }
+    if dead >= 0 {
+        problem("hint", "unreachable", f"Unreachable code: nothing after `{ender(statements[dead])}` runs.", statements[dead + 1][1], statements[last][2])
+    }
+}
+proc ends_flow(s: List): Bool {
+    if s[0] == "return" or s[0] == "break" or s[0] == "continue" { return true }
+    if s[0] != "expr" or s[3][0] != "call" or s[3][3][0] != "id" { return false }
+    alloc target := s[3][3][4]
+    return target != none and (target[0] == "raiser" or target[0] == "builtin" and (target[1] == "exit" or target[1] == "exit_with_error"))
+}
+proc ender(s: List): String { return s[0] == "expr" ? s[3][3][3] + "(...)" : s[0] }
+
+proc already_declared(name: List, how: String) {
+    alloc p := problem("error", "duplicate-alloc", f"SyntaxError: '{name[3]}' is already declared at the top level{how}", name[1], name[2])
+    p.related := [[["global", name[3]], "First declared here."]]
+    if how != "" { p.fix := "assign" }
+}
+# A second `alloc` of a name of the file is refused.
+proc allocate(name: List, how: String) {
+    if length(scopes) > 0 { return none }
+    if is_allocated(global(name[3])) { already_declared(name, how) }
+    allocated_here[name[3]] := true
+}
+
+proc assign(name: List, change: Bool, reads: Bool) {
+    alloc target := resolve(name, false)
+    note(name, target, false, true)
+    if not is_symbol(target) { return undeclared_store(name, target, change) }
+    if reads {
+        alloc u := target[0] == "sym" ? target[1] : uses(target[1])
+        u.reads += 1
+    }
+}
+
+proc loop_body(body: List) {
+    if length(scopes) == 0 {
+        loops += 1
+        block(body[3])
+        loops -= 1
+    } else {
+        scopes[-1].loops += 1
+        block(body[3])
+        scopes[-1].loops -= 1
+    }
+}
+
+alloc DROP := ". Drop the `alloc` to assign to it."
+
+proc statement(s: List) {
+    alloc tag := s[0]
+    if tag == "expr" {
+        expression(s[3])
+        no_effect(s[3])
+    } elif tag == "assign" {
+        expression(s[4])
+        # `x += 1` reads x before it writes it back.
+        assign(s[3], s[5] != none, s[5] != none)
+    } elif tag == "decl" {
+        allocate(s[3], DROP)
+        expression(s[4])
+        declare(s[3])
+        written_type(s[3][4])
+    } elif tag == "if" {
+        expression(s[3])
+        block(s[4][3])
+        if s[5] != none { if s[5][0] == "block" { block(s[5][3]) } else { statement(s[5]) } }
+    } elif tag == "return" {
+        if length(scopes) == 0 {
+            problem("error", "return-outside-proc", "SyntaxError: 'return' outside of a proc. To stop the program, use `exit(0)`.", s[1], s[1] + 6)
+        }
+        expression(s[3])
+    } elif tag == "attr_assign" {
+        expression(s[3])
+        # In the order of the text, for who looks for a place.
+        mark(s[4][1], s[4][2], ["member", s[3], s[4][3]], false, false, true)
+        expression(s[5])
+        if s[6] == none { record_field(s[3], s[4][3], s[4], s[5]) }
+    } elif tag == "index_assign" {
+        expression(s[3])
+        expression(s[4])
+        expression(s[5])
+        if s[6] == none and s[4][0] == "str" and is_identifier(s[4][3]) {
+            record_field(s[3], s[4][3], ["name", s[4][1] + 1, s[4][2] - 1], s[5])
+        }
+    } elif tag == "for" {
+        expression(s[5])
+        for name in target_names(s[3]) { declare(name) }
+        for name in target_names(s[4]) { declare(name) }
+        loop_body(s[6])
+    } elif tag == "loop" {
+        expression(s[3])
+        loop_body(s[4])
+    } elif tag == "func" {
+        func(s)
+    } elif tag == "class" {
+        class_statement(s)
+    } elif tag == "emit" or tag == "facts" {
+        expression(s[3])
+    } elif tag == "import" {
+        declare(s[5])
+        append(found.imports, s)
+    } elif tag == "break" or tag == "continue" {
+        if (length(scopes) == 0 ? loops : scopes[-1].loops) == 0 {
+            problem("error", tag + "-outside-loop", f"SyntaxError: '{tag}' outside of loop", s[1], s[2])
+        }
+    } elif tag == "match" {
+        expression(s[3])
+        for arm in s[4] {
+            for p in arm[3] { expression(p) }
+            block(arm[4][3])
+        }
+        if s[5] != none { block(s[5][3]) }
+    } elif tag == "try" {
+        block(s[3][3])
+        for h in s[4] {
+            if h[3] != none { declare(h[3]) }
+            block(h[5][3])
+        }
+        if s[5] != none { block(s[5][3]) }
+    } elif tag == "destr_decl" {
+        alloc names := pattern_names(s[3])
+        for name in names { allocate(name, DROP) }
+        expression(s[4])
+        for name in names { declare(name) }
+    } elif tag == "destr_assign" {
+        expression(s[4])
+        for name in pattern_names(s[3]) { assign(name, true, false) }
+    }
+}
+
+# --- procs and classes ---
+
+proc func(s: List) {
+    alloc name := s[3]
+    alloc text := name[3]
+    alloc inside := length(scopes) > 0
+    alloc g := inside ? none : global(text)
+    # `known` is what the name means here, `own` the symbol of this statement
+    # if it is the one that declares it.
+    alloc known := none
+    alloc own := none
+    if inside {
+        known := has_key(scopes[-1].all, text) ? scopes[-1].all[text] : none
+        if known != none and known.from == s[1] { own := known }
+        if known != none { append(known.refs, [name[1], name[2], true, true]) }
+    } else {
+        known := g == none ? none : g.sym
+        if has_key(tops.syms, text) and tops.syms[text].from == s[1] { own := tops.syms[text] }
+        if g != none { append(uses(text).refs, [name[1], name[2], true, true]) }
+    }
+    alloc first := inside ? own != none : g != none and g.at == number and own != none
+    if known != none {
+        mark(name[1], name[2], inside ? ["sym", known] : ["global", text], false, true, true)
+        # The compiler refuses a second proc of a name outside of blocks.
+        alloc second := false
+        if not inside {
+            for one in tops.procs { if one[1] == s[1] { second := g.proc_at < number or g.proc_node[1] != s[1] } }
+        }
+        if second {
+            alloc p := problem("error", "duplicate-alloc", f"SyntaxError: '{text}' is already declared at the top level", name[1], name[2])
+            p.related := [[["first_proc", text], "First declared here."]]
+        } elif not first {
+            alloc how := known.kind == "proc" ? ". The later definition replaces the earlier one." : " as a variable."
+            alloc p := problem("warning", "redefined", f"'{text}' is already defined in this {inside ? "proc" : "file"}{how}", name[1], name[2])
+            p.related := [[inside ? known : ["global", text], "First defined here."]]
+        }
+    }
+    if not raw and has_key(words.RAISERS, text) {
+        problem("warning", "shadows-builtin", f"A call to {text}(...) always raises an error and never runs this proc. Pick another name.", name[1], name[2])
+    }
+    alloc sym := own
+    if sym == none {
+        # A second one of that name has a body too, for a symbol that nobody else sees.
+        sym := Sym(text, "proc", chunk, s, name, s)
+        sym.global := not inside
+        sym.params := s[4]
+        sym.reads := 1
+    }
+    if inside {
+        # Before the body, so that the proc can call itself.
+        if known != none { scopes[-1].declared[text] := known }
+        append(nested, [text, sym, length(scopes)])
+    }
+    s[8] := body(s, sym)
+    if inside { list_pop(nested) }
+}
+
+# The inside of a proc, a method or a proc without a name.
+proc body(node: List, sym) {
+    alloc info := Inside(sym, node, length(scopes) > 0 ? scopes[-1].info : none)
+    append(found.procs, info)
+    alloc scope := Scope(info)
+    parameters(node, info, scope)
+    alloc statements := tree.body_of(node)[3]
+    predeclare(statements, scope.all, info, false, none)
+    info.locals := scope.all
+    append(scopes, scope)
+    for p in tree.params_of(node) { written_type(p[4]) }
+    written_type(tree.result_of(node))
+    block(statements)
+    list_pop(scopes)
+    return info
+}
+
+proc member_symbol(m: List, owner) {
+    alloc name := m[3]
+    alloc sym := Sym(name[3], m[0], chunk, m, name, m)
+    sym.owner := owner
+    sym.static_ := m[-1]
+    if m[0] == "field" { sym.value := m[4] } else { sym.params := m[4] }
+    append(sym.refs, [name[1], name[2], true, true])
+    sym.reads := 1
+    mark(name[1], name[2], ["sym", sym], false, true, true)
+    return sym
+}
+
+proc class_statement(s: List) {
+    alloc name := s[3]
+    allocate(name, "")
+    if s[4] != none { expression(s[4]) }
+    # Before its members, which may use it.
+    declare(name)
+    alloc sym := none
+    if length(scopes) == 0 {
+        if has_key(tops.syms, name[3]) and tops.syms[name[3]].from == s[1] { sym := tops.syms[name[3]] }
+        if sym == none and has_key(tops.direct, name[3]) and tops.direct[name[3]].from == s[1] { sym := tops.direct[name[3]] }
+    } elif has_key(scopes[-1].all, name[3]) and scopes[-1].all[name[3]].from == s[1] {
+        sym := scopes[-1].all[name[3]]
+    }
+    if sym == none {
+        sym := Sym(name[3], "class", chunk, s, name, s)
+        sym.global := length(scopes) == 0
+        sym.reads := 1
+    }
+    alloc info := Members(sym, s, chunk)
+    sym.members := info
+    s[7] := info
+    append(found.classes, info)
+    for m in s[5] {
+        alloc one := member_symbol(m, sym)
+        alloc text := m[3][3]
+        if m[-1] {
+            info.statics[text] := one
+        } elif m[0] == "method" {
+            info.methods[text] := one
+        } else {
+            info.declared[text] := one
+            info.fields[text] := Field(text, m[3], m[4], chunk)
+        }
+    }
+    alloc around := [allow_self, allow_super, has_parent, members]
+    members := info
+    # In the order of the compiler: static methods, fields of an object,
+    # methods, static fields.
+    for turn in 0..4 {
+        allow_self := turn == 1 or turn == 2
+        allow_super := turn == 2
+        has_parent := turn == 2 and s[4] != none
+        for m in s[5] {
+            if m[0] == "method" {
+                if turn == (m[-1] ? 0 : 2) { m[8] := body(m, m[-1] ? info.statics[m[3][3]] : info.methods[m[3][3]]) }
+            } elif turn == (m[-1] ? 3 : 1) {
+                expression(m[4])
+            }
+        }
+    }
+    [allow_self, allow_super, has_parent, members] := around
+}
+
+# --- types ---
+
+# A class in a type is a name like any other.
+proc written_type(t: List?) {
+    if t == none { return none }
+    for part in t[3] {
+        written_type(part[5])
+        alloc cls := part[4]
+        if cls != none {
+            if cls[0] == "id" and has_key(words.OTHER_TYPES, cls[3]) and not is_name_of_any(cls[3]) {
+                problem("error", "unknown-type", f"SyntaxError: There is no type '{cls[3]}'. It is called '{words.OTHER_TYPES[cls[3]]}'", cls[1], cls[2])
+            } else {
+                expression(cls)
+            }
+        }
+    }
+}
+proc is_name_of_any(name: String): Bool {
+    for s in scopes { if has_key(s.all, name) { return true } }
+    return global(name) != none
+}
+
+# --- expressions ---
+
+proc each(items: List) { for e in items { expression(e) } }
+
+proc expression(e: List) {
+    alloc tag := e[0]
+    if tag == "id" {
+        alloc target := resolve(e, false)
+        e[4] := target
+        note(e, target, false, false)
+        if raw or is_symbol(target) { return none }
+        if target[0] == "builtin" or target[0] == "raiser" {
+            problem("warning", "builtin-as-value", f"'{e[3]}' is a builtin and can only be called. To pass it around, wrap it in a proc.", e[1], e[2])
+        } elif target[0] == "unresolved" {
+            undefined(e, f"'{e[3]}' is not defined in this file.", false)
+        }
+    } elif tag == "str" or tag == "num" {
+        return none
+    } elif tag == "call" {
+        call(e)
+    } elif tag == "dot" {
+        expression(e[3])
+        mark(e[4][1], e[4][2], ["member", e[3], e[4][3]], false, false, false)
+    } elif tag == "bin" {
+        expression(e[4])
+        expression(e[5])
+    } elif tag == "index" or tag == "coalesce" or tag == "range" {
+        expression(e[3])
+        expression(e[4])
+    } elif tag == "self" {
+        if allow_self { e[3] := members } else {
+            problem("error", "self-outside-method", "SyntaxError: 'self' can only be used inside an instance method", e[1], e[2])
+        }
+    } elif tag == "unary" {
+        expression(e[4])
+    } elif tag == "list" or tag == "fstr" {
+        each(e[3])
+    } elif tag == "slice" or tag == "ternary" {
+        for i in 3..length(e) { if e[i] != none { expression(e[i]) } }
+    } elif tag == "dict" {
+        for p in e[3] {
+            if p[0] == "spread" {
+                expression(p[3])
+            } else {
+                mark(p[3][1], p[3][2], ["key", e, p[3][3]], false, true, false)
+                expression(p[5])
+            }
+        }
+    } elif tag == "anon_func" {
+        alloc sym := Sym("<anonymous>", "proc", chunk, e, ["", e[1], e[6]], e)
+        sym.owner := length(scopes) > 0 ? scopes[-1].info.sym : none
+        sym.params := e[3]
+        sym.reads := 1
+        e[7] := body(e, sym)
+    } elif tag == "list_comp" {
+        comprehension(e, e[4], e[5], e[6], e[7], [e[3]])
+    } elif tag == "dict_comp" {
+        comprehension(e, e[5], e[6], e[7], e[8], [e[3], e[4]])
+    } elif tag == "spread" {
+        expression(e[3])
+    } elif tag == "super_call" {
+        if not allow_super {
+            problem("error", "super-outside-method", "SyntaxError: 'super' can only be used inside an instance method", e[1], e[1] + 5)
+        } elif not has_parent {
+            problem("error", "super-without-parent", "SyntaxError: 'super' can only be used in a class that extends a parent class", e[1], e[1] + 5)
+        } else {
+            e[7] := members
+            mark(e[3][1], e[3][2], ["super_member", members, e[3][3]], true, false, false)
+        }
+        each(e[4])
+    }
+}
+
+proc comprehension(e: List, first: List, second: List?, list: List, cond: List?, rest: List) {
+    expression(list)
+    alloc names := {}
+    for i, target in [first, second] {
+        for name in target_names(target) {
+            alloc sym := Sym(name[3], "loopvar", chunk, e, name, e)
+            sym.owner := length(scopes) > 0 ? scopes[-1].info.sym : none
+            if target[0] == "name" {
+                sym.iter := list
+                if second != none { sym.which := i }
+            }
+            append(sym.refs, [name[1], name[2], true, true])
+            mark(name[1], name[2], ["sym", sym], false, true, true)
+            names[name[3]] := sym
+        }
+    }
+    append(found.lists, [e, names, list])
+    append(lists, [names, length(scopes)])
+    if cond != none { expression(cond) }
+    each(rest)
+    list_pop(lists)
+}
+
+proc undefined(name: List, what: String, is_call: Bool) {
+    alloc p := problem("warning", "undefined-name", what, name[1], name[2])
+    # The names in reach are asked for a similar one when this is shown.
+    p.near := [name[3], is_call, [s.all for s in scopes]]
+}
+
+proc call(e: List) {
+    alloc callee := e[3]
+    if callee[0] != "id" {
+        expression(callee)
+        if callee[0] == "dot" { found.targets[-1][3] := true }
+        each(e[4])
+        append(found.calls, e)
+        return none
+    }
+    alloc name := callee[3]
+    # In the order of the compiler: what raises an error, then builtins, if
+    # the program has no proc or class of that name, then variables, then the
+    # procs of the file.
+    if has_key(words.RAISERS, name) or is_internal_raiser(name) {
+        callee[4] := ["raiser", name]
+        note(callee, callee[4], true, false)
+        e[7] := true
+        if has_key(words.RAISERS, name) { check_raise(e, name, words.RAISERS[name].most) }
+        return each(e[4])
+    }
+    if not raw and has_key(words.BUILTINS, name) and not has_own_proc(name) {
+        callee[4] := ["builtin", name]
+        note(callee, callee[4], true, false)
+        e[7] := true
+        if not cc.cc_builtin_takes(name, length(e[4])) {
+            alloc doc := words.BUILTINS[name]
+            alloc want := doc.least == doc.most ? "" + doc.most : f"{doc.least} or {doc.most}"
+            problem("warning", "builtin-arity", f"{list_join(doc.signatures, " / ")} takes {want} argument{want == "1" ? "" : "s"}, got {length(e[4])}. This raises a TypeError when it runs.", callee[1], e[6])
+        }
+        return each(e[4])
+    }
+    alloc target := resolve(callee, true)
+    callee[4] := target
+    note(callee, target, true, false)
+    if is_symbol(target) {
+        alloc g := target[0] == "global" ? global(name) : none
+        if is_value(name, g) {
+            # Of all the calls through a value the compiler counts only those
+            # with which a proc inside another calls itself.
+            alloc around := enclosing(name)
+            if around != none {
+                e[7] := true
+                if around.params != none { check_arity(e, name, arity(around.params)) }
+            }
+        } elif g != none {
+            if g.sym.kind == "proc" {
+                if g.proc_at >= 0 {
+                    e[7] := true
+                    check_arity(e, name, arity(g.proc_node[4]))
+                }
+            } elif not raw {
+                e[7] := true
+                problem("warning", "call-before-alloc", [f"'{name}' is a variable declared further down (line ", ["global", name],
+                    "). A call written above the `alloc` looks for a proc of that name and fails with an UndefinedIdentError. Move the `alloc` above this code."], callee[1], callee[2])
+            }
+        }
+    } elif target[0] == "unresolved" and not raw {
+        e[7] := true
+        undefined(callee, f"No proc or variable named '{name}' in this file.", true)
+    }
+    if not e[7] { append(found.calls, e) }
+    each(e[4])
+}
+
+proc check_raise(e: List, name: String, most: Int) {
+    alloc args := e[4]
+    if length(args) > most {
+        problem("warning", "builtin-arity", f"{name}() takes {most == 1 ? "one message" : "a kind and a message"}. This raises a TypeError when it runs.", args[most][1], args[-1][2])
+    }
+    if name != "raise" or length(args) < 2 or args[0][0] != "str" { return none }
+    if is_identifier(args[0][3]) { append(found.raised, args[0][3]) } else {
+        problem("error", "syntax", "The kind of an error is a name such as 'ValueError'", args[0][1], args[0][2])
+    }
+}
+proc check_arity(e: List, name: String, want: [Int]) {
+    if takes(want, length(e[4])) { return none }
+    problem("error", "arity", f"SyntaxError: function '{name}' expects {arity_text(want)}, got {length(e[4])}", e[3][1], e[6])
+}
+
+# `cc_is_value_binding`: has it got a value above, or is it a class of the file?
+proc is_value(name: String, g): Bool {
+    if list_variable(name) != none { return true }
+    for s in scopes { if has_key(s.declared, name) { return true } }
+    return g != none and (is_declared(g) or g.is_class)
+}
+# `cc_calls_builtin`: is there a proc or class of this name in reach, wherever it stands?
+proc has_own_proc(name: String): Bool {
+    for s in scopes { if has_key(s.all, name) and s.all[name].kind in ["proc", "class"] { return true } }
+    alloc g := global(name)
+    return g != none and g.sym.kind in ["proc", "class"]
+}
+# A proc around that has this name and is in another one, unless something hides it.
+proc enclosing(name: String) {
+    alloc i := length(nested) - 1
+    loop i >= 0 {
+        alloc [text, sym, depth] := nested[i]
+        if text == name {
+            for d in depth..length(scopes) { if has_key(scopes[d].declared, name) { return none } }
+            return sym
+        }
+        i -= 1
+    }
+    return none
+}
+
+# --- the whole ---
+
+# In the order of the text. The walk goes to a value before the name that it
+# is for, and otherwise in that order, so there are few pieces to merge.
+proc in_order(items: List): List {
+    alloc runs := []
+    alloc from := 0
+    for i in 1..=length(items) {
+        if i == length(items) or items[i][0] < items[i - 1][0] {
+            append(runs, items[from:i])
+            from := i
+        }
+    }
+    loop length(runs) > 1 {
+        alloc next := []
+        alloc i := 0
+        loop i + 1 < length(runs) {
+            append(next, merged(runs[i], runs[i + 1]))
+            i += 2
+        }
+        if i < length(runs) { append(next, runs[i]) }
+        runs := next
+    }
+    return length(runs) > 0 ? runs[0] : []
+}
+proc merged(a: List, b: List): List {
+    alloc out := []
+    alloc i := 0
+    alloc j := 0
+    loop i < length(a) and j < length(b) {
+        if b[j][0] < a[i][0] {
+            append(out, b[j])
+            j += 1
+        } else {
+            append(out, a[i])
+            i += 1
+        }
+    }
+    loop i < length(a) {
+        append(out, a[i])
+        i += 1
+    }
+    loop j < length(b) {
+        append(out, b[j])
+        j += 1
+    }
+    return out
+}
+
+# What `c` declares, for the file `f`.
+proc tops_of(f, c) {
+    chunk := c
+    alloc out := Tops()
+    predeclare(c.statements, out.syms, none, true, out)
+    return out
+}
+
+proc walk(f, c, at: Int) {
+    file := f
+    chunk := c
+    number := at
+    raw := f.raw
+    globals := f.globals
+    tops := c.tops
+    found := Found()
+    declared_here := {}
+    allocated_here := {}
+    scopes := []
+    loops := 0
+    lists := []
+    nested := []
+    local := []
+    allow_self := false
+    allow_super := false
+    has_parent := false
+    members := none
+    for i, s in c.statements {
+        statement(s)
+        if found.ends == none and ends_flow(s) { found.ends := [i, ender(s)] }
+    }
+    for sym in local {
+        if sym.reads == 0 and sym.name[0] != "_" {
+            if sym.kind == "var" {
+                problem("hint", "unused", f"'{sym.name}' is declared but never read.", sym.start, sym.end)
+            } elif sym.kind == "proc" {
+                problem("hint", "unused", f"The nested proc '{sym.name}' is never used.", sym.start, sym.end)
+            } elif sym.kind == "import" {
+                alloc p := problem("hint", "unused", f"The import '{sym.name}' is never used.", sym.from, sym.to)
+                p.fix := "remove"
+            }
+        }
+    }
+    found.targets := in_order(found.targets)
+    c.found := found
+    # They would keep a tree that is gone.
+    found := none
+    chunk := none
+    tops := none
+    local := []
+    globals := {}
+    file := none
+}
+
+class File {
+    alloc globals := {}
+    alloc raw := false
+    alloc complete := false     # has every chunk been walked?
+    alloc age := 0              # changes with each change of the text
+    alloc reads := {}           # how often each name of the file is read
+    alloc writes := {}
+    alloc stores := {}          # what is known of names that something is stored in
+
+    proc init(path, b) {
+        self.path := path           # or the whole address, of a text that is no file
+        self.doc := document.Document(b)
+        self.names()
+    }
+
+    proc replace(from: Int, to: Int, new: Bytes) {
+        self.doc.replace(from, to, new)
+        self.names()
+    }
+
+    # What the file declares, from what its chunks do.
+    proc names() {
+        self.age += 1
+        self.complete := false
+        self.stores := {}
+        alloc globals := {}
+        alloc is_raw := false
+        for i, c in self.doc.chunks {
+            for place in c.raws {
+                alloc to := c.start + place
+                loop lexer.is_alnum(self.doc.b[to]) { to += 1 }
+                if raw_op(self.doc.text_of(c.start + place, to)) != none { is_raw := true }
+            }
+            if c.tops == none {
+                c.tops := tops_of(self, c)
+                c.file := self
+            }
+            alloc t := c.tops
+            for name in t.syms {
+                if not has_key(globals, name) { globals[name] := Global(t.syms[name], i) }
+                alloc g := globals[name]
+                if g.declared < 0 and has_key(t.declared, name) { g.declared := i }
+                if g.allocated < 0 and has_key(t.allocated, name) { g.allocated := i }
+                if has_key(t.classes, name) { g.is_class := true }
+                if g.exported == none and has_key(t.direct, name) { g.exported := t.direct[name] }
+            }
+            for s in t.procs {
+                alloc g := globals[s[3][3]]
+                if g.proc_at < 0 {
+                    g.proc_at := i
+                    g.proc_node := s
+                }
+            }
+        }
+        self.globals := globals
+        if is_raw != self.raw {
+            self.raw := is_raw
+            for c in self.doc.chunks { c.found := none }
+        }
+        for i, c in self.doc.chunks { c.number := i }
+    }
+
+    # Would the names of the file mean something else to this chunk now?
+    proc is_stale(c): Bool {
+        if c.found == none { return true }
+        alloc globals := self.globals
+        alloc asked := c.found.asked
+        for name in asked {
+            if asked[name] != answer(has_key(globals, name) ? globals[name] : none, c.number) { return true }
+        }
+        return false
+    }
+
+    # What the walk through one chunk has found.
+    proc found(c) {
+        if self.complete or c.found != none and c.found.age == self.age { return c.found }
+        if self.is_stale(c) { walk(self, c, c.number) }
+        c.found.age := self.age
+        return c.found
+    }
+
+    # Walk through all that has not been walked yet.
+    proc finish() {
+        if self.complete { return none }
+        alloc reads := {}
+        alloc writes := {}
+        for c in self.doc.chunks {
+            alloc uses := self.found(c).uses
+            for name in uses {
+                alloc u := uses[name]
+                if u.reads > 0 { reads[name] := (has_key(reads, name) ? reads[name] : 0) + u.reads }
+                if u.writes > 0 { writes[name] := (has_key(writes, name) ? writes[name] : 0) + u.writes }
+            }
+        }
+        self.reads := reads
+        self.writes := writes
+        self.complete := true
+    }
+
+    # What the file imports, wherever that stands, as it is written.
+    proc imports(): [String] {
+        alloc out := []
+        for c in self.doc.chunks { for raw in c.imports { append(out, raw) } }
+        return out
+    }
+
+    # What is stored in a name of the file behind its declaration:
+    # {writes: how often, fields: {key: Field}}
+    proc stored(name: String): Dict {
+        if has_key(self.stores, name) { return self.stores[name] }
+        alloc out := {writes: 0, fields: {}}
+        self.stores[name] := out
+        for c in self.doc.chunks {
+            if has_key(c.stored, name) or has_key(c.tops.declared, name) {
+                alloc found := self.found(c)
+                if has_key(found.uses, name) { out.writes += found.uses[name].writes }
+                if has_key(found.fields, name) {
+                    alloc fields := found.fields[name]
+                    for key in fields { if not has_key(out.fields, key) { out.fields[key] := fields[key] } }
+                }
+            }
+        }
+        return out
+    }
+
+    proc is_read(name: String): Bool {
+        self.finish()
+        return has_key(self.reads, name)
+    }
+}

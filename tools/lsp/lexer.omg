@@ -1,0 +1,747 @@
+;;;omg
+
+# tools/lsp/lexer.omg
+#
+# Text into tokens, as `tokenize` in src/compiler.omg does it, with the same
+# errors in the same words. What an editor needs and a compiler does not:
+# every token knows where it starts and ends, comments are kept, an error
+# does not stop the reading, and only as much is read as is asked for.
+#
+#     lexer.begin(bytes, from, from, length(bytes))
+#     alloc [kinds, words, starts, ends] := lexer.tokens()
+#     lexer.more()                       # they have grown
+#
+# The tokens are in four lists side by side and not in one of lists. There
+# are a hundred thousand of them in a large file, and all are gone again as
+# soon as the tree is there.
+#
+# All places that come out of here are bytes, the text being a byte list in
+# UTF-8, and count from a base: a statement that is moved by a change above
+# it has the same places in it as before.
+
+import "../../src/compiler.omg" as cc
+
+alloc KEYWORDS := freeze({
+    "if": "IF", "elif": "ELIF", "else": "ELSE", "loop": "LOOP", "break": "BREAK",
+    "for": "FOR", "in": "IN", "continue": "CONTINUE", "not": "NOT", "emit": "EMIT",
+    "import": "IMPORT", "as": "AS", "facts": "FACTS", "proc": "FUNC",
+    "return": "RETURN", "and": "AND", "or": "OR", "alloc": "ALLOC", "try": "TRY",
+    "except": "EXCEPT", "finally": "FINALLY", "match": "MATCH", "case": "CASE",
+    "class": "CLASS", "extends": "EXTENDS", "super": "SUPER", "self": "SELF",
+    "static": "STATIC", "is": "IS",
+    "true": "TRUE", "false": "FALSE", "none": "NONE"
+})
+
+# What stands for itself: the longest that fits is taken.
+alloc SIGNS := freeze({
+    "{": "LBRACE", "}": "RBRACE", "(": "LPAREN", ")": "RPAREN",
+    "[": "LBRACK", "]": "RBRACK", ",": "COMMA", ".": "DOT", ":": "COLON", "?": "QUESTION",
+    "+": "PLUS", "-": "MINUS", "*": "STAR", "/": "SLASH", "%": "PERCENT",
+    "&": "AMP", "|": "PIPE", "^": "CARET", "~": "TILDE", "<": "LT", ">": "GT",
+    ":=": "ASSIGN", "==": "EQ", "!=": "NE", "<=": "LE", ">=": "GE",
+    "<<": "SHL", ">>": "SHR", "//": "DSLASH", "..": "DOTDOT",
+    "**": "STARSTAR", "|>": "PIPE_GT", "??": "QQ",
+    "+=": "PLUS_ASSIGN", "-=": "MINUS_ASSIGN", "*=": "STAR_ASSIGN",
+    "/=": "SLASH_ASSIGN", "%=": "PERCENT_ASSIGN", "&=": "AMP_ASSIGN",
+    "|=": "PIPE_ASSIGN", "^=": "CARET_ASSIGN",
+    "//=": "DSLASH_ASSIGN", "<<=": "SHL_ASSIGN", ">>=": "SHR_ASSIGN", "..=": "DOTDOTEQ"
+})
+
+# Behind one of these a `(` calls something. Anywhere else it holds an expression.
+alloc CALLED := cc.CC_CALLED
+# What cannot stand directly between such parentheses: then the `)` has been forgotten.
+alloc NOT_IN_PARENS := cc.CC_NOT_IN_PARENS
+alloc OPENED_BY := freeze({RPAREN: "LPAREN", RBRACK: "LBRACK", RBRACE: "LBRACE"})
+
+# No statement starts with these. Any other token at the left margin starts
+# one, as far as anybody can tell from its place: it is where the reading
+# goes on after a mistake (`next_statement` in src/diagnostics.omg).
+alloc NOT_A_START := freeze({
+    NL: true, BROKEN: true, LBRACE: true, RBRACE: true, RPAREN: true, RBRACK: true, COMMA: true,
+    ELSE: true, ELIF: true, EXCEPT: true, FINALLY: true, CASE: true, EOF: true
+})
+
+# --- what is being read ---
+
+alloc b: Bytes := bytes_repeat(0, 0)
+alloc at := 0                   # up to here it has been read
+alloc end := 0                  # the end of what there is to read
+alloc base := 0                 # where the places are counted from
+# A string or a comment that starts here ends with its line, whatever
+# follows: its end has been forgotten. -1 if there is none.
+alloc cut := -1
+alloc kinds := []
+alloc words := []               # of a name or a keyword, "" for all others
+alloc starts := []
+alloc ends := []
+alloc comments := []            # [from, to, is it a block?]
+alloc errors := []
+alloc warnings := []
+alloc raws := []                # places where a name with `__` in front is called, as in raw mode
+alloc parts := {}               # what is in an f-string, by the place where it starts
+# The number of the first token at the left margin that can start a
+# statement, after the first token of all, or -1.
+alloc margin := -1
+# How far anybody has looked. What comes after it can change without
+# changing anything here.
+alloc seen := 0
+
+# The brackets that are open: [kind, does it hold an expression?, how many
+# line ends were to be dropped before it].
+alloc open := []
+alloc within := false           # directly between parentheses that hold an expression?
+alloc drops := []               # the numbers of the line ends there
+
+# Everything above, to go on with it later: an expression in an f-string is
+# read while the text around it is.
+proc state(): List {
+    return [b, at, end, kinds, words, starts, ends, comments, errors, warnings, parts, margin, seen, open, within, drops, base, cut, raws]
+}
+proc restore(s: List) {
+    b := s[0]
+    at := s[1]
+    end := s[2]
+    kinds := s[3]
+    words := s[4]
+    starts := s[5]
+    ends := s[6]
+    comments := s[7]
+    errors := s[8]
+    warnings := s[9]
+    parts := s[10]
+    margin := s[11]
+    seen := s[12]
+    open := s[13]
+    within := s[14]
+    drops := s[15]
+    base := s[16]
+    cut := s[17]
+    raws := s[18]
+}
+
+# Read `text` from `from` up to `to`, and count places from `zero`.
+proc begin(text: Bytes, zero: Int, from: Int, to: Int) {
+    b := text
+    base := zero
+    cut := -1
+    at := from
+    end := to
+    kinds := []
+    words := []
+    starts := []
+    ends := []
+    comments := []
+    errors := []
+    warnings := []
+    raws := []
+    parts := {}
+    margin := -1
+    seen := from
+    open := []
+    within := false
+    drops := []
+}
+
+# The lists of the tokens, which grow while more is read. (An importer has
+# the ones that were there when it imported this.)
+proc tokens(): List { return [kinds, words, starts, ends] }
+proc margin_now(): Int { return margin }
+proc cut_at(place: Int) { cut := place + base }
+proc findings(): Dict { return {comments: comments, errors: errors, warnings: warnings, raws: raws, seen: seen} }
+proc part_of(start: Int): List { return parts["" + start] }
+proc parts_now(): Dict { return parts }
+
+# `mark` is the place whose line the compiler names, where that is not `from`.
+proc wrong(what: String, hint: String?, from: Int, to: Int, mark: Int?) {
+    append(errors, {what: what, hint: hint, start: from - base, end: to - base, mark: (mark ?? from) - base})
+}
+
+# --- letters ---
+
+proc is_digit(c: Int): Bool { return c >= 48 and c <= 57 }
+proc is_alpha(c: Int): Bool { return c >= 97 and c <= 122 or c >= 65 and c <= 90 or c == 95 }
+proc is_alnum(c: Int): Bool { return c >= 97 and c <= 122 or c >= 65 and c <= 90 or c == 95 or c >= 48 and c <= 57 }
+proc hex_value(c: Int): Int {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    return -1
+}
+proc text_of(from: Int, to: Int): String { return bytes_to_string(b[from:to]) }
+# The same for places that count from the base.
+proc said(from: Int, to: Int): String { return bytes_to_string(b[from + base:to + base]) }
+
+# Is there nothing but blanks between these places?
+proc is_blank(from: Int, to: Int): Bool { return is_blank_in(b, from, to) }
+proc is_blank_in(text: Bytes, from: Int, to: Int): Bool {
+    for i in from..to { if text[i] != 32 and text[i] != 9 and text[i] != 13 and text[i] != 10 { return false } }
+    return true
+}
+
+proc character_hint(c: Int): String? {
+    if c == 33 { return "OMG has no `!`. Write `not x`, or `!=` to compare." }
+    if c == 39 { return "Strings use double quotes: \"like this\"." }
+    if c == 59 { return "Statements are not ended with `;`. Just start the next one." }
+    if c == 61 { return "Use `:=` to assign and `==` to compare." }
+    return none
+}
+
+# --- strings ---
+
+alloc BAD_U := "Write `\\uNNNN` (4 hex digits) or `\\u{H...}` (1 to 6 hex digits, a character of Unicode)."
+
+# Behind the escape that starts at `i` with a backslash, where one more
+# character follows. What is wrong with it is noted.
+proc skip_escape(i: Int): Int {
+    alloc c := b[i + 1]
+    if c == 120 {
+        if i + 3 < end and hex_value(b[i + 2]) >= 0 and hex_value(b[i + 3]) >= 0 { return i + 4 }
+        wrong("Invalid \\x escape sequence", "Write two hex digits after `\\x`, as in `\\x41`.", i, i + 2, none)
+        return i + 2
+    }
+    if c != 117 { return i + 2 }
+    if i + 2 < end and b[i + 2] == 123 {
+        alloc k := i + 3
+        alloc value := 0
+        loop k < end and hex_value(b[k]) >= 0 and k < i + 9 {
+            value := value * 16 + hex_value(b[k])
+            k += 1
+        }
+        alloc closed := k < end and b[k] == 125
+        if closed and k > i + 3 and value <= 0x10ffff and (value < 0xd800 or value > 0xdfff) { return k + 1 }
+        if closed { k += 1 }
+        wrong("Invalid \\u escape sequence", BAD_U, i, k, none)
+        return k
+    }
+    if i + 5 < end {
+        alloc value := 0
+        alloc fine := true
+        for k in i + 2..i + 6 {
+            if hex_value(b[k]) < 0 { fine := false } else { value := value * 16 + hex_value(b[k]) }
+        }
+        if fine {
+            if value >= 0xd800 and value <= 0xdfff {
+                wrong("Invalid \\u escape sequence", "UTF-16 surrogates (`\\uD800` to `\\uDFFF`) are no characters.", i, i + 6, none)
+            }
+            return i + 6
+        }
+    }
+    wrong("Invalid \\u escape sequence", BAD_U, i, i + 2, none)
+    return i + 2
+}
+
+alloc ESCAPES := freeze({"110": "\n", "116": "\t", "114": "\r", "92": "\\", "34": "\"", "48": "\0", "39": "'"})
+
+# What the text between two places of a string stands for. In an f-string
+# `{{` and `}}` stand for one brace. Escapes that are wrong stand for nothing.
+proc decoded(start: Int, stop: Int, braces: Bool): String {
+    alloc from := start + base
+    alloc to := stop + base
+    alloc i := from
+    alloc plain := true
+    loop i < to and plain {
+        alloc c := b[i]
+        if c == 92 or braces and (c == 123 or c == 125) { plain := false }
+        i += 1
+    }
+    if plain { return text_of(from, to) }
+    alloc out := []
+    alloc run := from
+    i := from
+    loop i < to {
+        alloc c := b[i]
+        if c == 92 and i + 1 < to {
+            append(out, text_of(run, i))
+            alloc d := b[i + 1]
+            alloc key := "" + d
+            if d == 120 and i + 3 < to and hex_value(b[i + 2]) >= 0 and hex_value(b[i + 3]) >= 0 {
+                append(out, chr(hex_value(b[i + 2]) * 16 + hex_value(b[i + 3])))
+                i += 4
+            } elif d == 120 {
+                i += 2
+            } elif d == 117 {
+                alloc wide := i + 2 < to and b[i + 2] == 123
+                alloc k := wide ? i + 3 : i + 2
+                alloc last := wide ? i + 9 : i + 6
+                alloc value := 0
+                alloc first := k
+                loop k < to and k < last and hex_value(b[k]) >= 0 {
+                    value := value * 16 + hex_value(b[k])
+                    k += 1
+                }
+                alloc fine := (wide ? k > first and k < to and b[k] == 125 : k == last) and value <= 0x10ffff and (value < 0xd800 or value > 0xdfff)
+                if fine { append(out, chr(value)) }
+                if wide { i := k < to and b[k] == 125 ? k + 1 : k } else { i := k == last ? k : i + 2 }
+            } elif has_key(ESCAPES, key) {
+                append(out, ESCAPES[key])
+                i += 2
+            } else {
+                # Unknown ones keep their backslash.
+                run := i
+                i += 1
+                loop i < to and b[i] >= 128 and b[i] < 192 { i += 1 }
+                i += 1
+                loop i < to and b[i] >= 128 and b[i] < 192 { i += 1 }
+                append(out, text_of(run, i))
+            }
+            run := i
+        } elif braces and (c == 123 or c == 125) {
+            # One of two, or one alone, which is an error of its own.
+            append(out, text_of(run, i))
+            if i + 1 < to and b[i + 1] == c {
+                append(out, c == 123 ? "{" : "}")
+                i += 1
+            }
+            i += 1
+            run := i
+        } else {
+            i += 1
+        }
+    }
+    append(out, text_of(run, to))
+    return list_join(out, "")
+}
+
+# Behind a string in the expression of an f-string.
+proc skip_inner_string(from: Int, formatted: Bool): Int {
+    alloc i := formatted ? from + 2 : from + 1
+    loop i < end {
+        alloc c := b[i]
+        if c == 34 { return i + 1 }
+        if c == 92 and i + 1 < end {
+            i += 2
+        } elif formatted and (c == 123 or c == 125) and i + 1 < end and b[i + 1] == c {
+            i += 2
+        } elif formatted and c == 123 {
+            alloc close := skip_expression(i + 1)[0]
+            if close < 0 { return end }
+            i := close + 1
+        } else {
+            i += 1
+        }
+    }
+    return i
+}
+
+# From behind the `{` of a value in an f-string: [the place of its `}` or -1
+# if there is none, the place of the `:` where its format starts or -1].
+proc skip_expression(from: Int): [Int] {
+    alloc format := -1
+    alloc asked := 0             # the `?` that still wait for their `:`
+    alloc braces := 0
+    alloc parens := 0
+    alloc brackets := 0
+    alloc i := from
+    loop i < end {
+        alloc c := b[i]
+        if c == 35 {
+            loop i < end and b[i] != 10 { i += 1 }
+        } elif c == 47 and i + 1 < end and b[i + 1] == 42 {
+            i += 2
+            loop i + 1 < end and (b[i] != 42 or b[i + 1] != 47) { i += 1 }
+            i := i + 1 < end ? i + 2 : end
+        } elif c == 102 and i + 1 < end and b[i + 1] == 34 and not is_alnum(b[i - 1]) {
+            i := skip_inner_string(i, true)
+        } elif c == 34 {
+            i := skip_inner_string(i, false)
+        } elif c == 125 and braces == 0 and parens == 0 and brackets == 0 {
+            return [i, format]
+        } elif c == 63 and i + 1 < end and b[i + 1] == 63 {
+            i += 2
+        } else {
+            if c == 123 { braces += 1 }
+            elif c == 125 { if braces > 0 { braces -= 1 } }
+            elif c == 40 { parens += 1 }
+            elif c == 41 { if parens > 0 { parens -= 1 } }
+            elif c == 91 { brackets += 1 }
+            elif c == 93 { if brackets > 0 { brackets -= 1 } }
+            elif (c == 63 or c == 58) and braces + parens + brackets == 0 {
+                if c == 63 { asked += 1 }
+                elif asked > 0 { asked -= 1 }
+                elif format < 0 { format := i }
+            }
+            i += 1
+        }
+    }
+    return [-1, -1]
+}
+
+# A number in a format, from `i` on: [behind it, what it is]. `{width}` is
+# an expression that goes into `inside`.
+proc format_number(i: Int, to: Int, inside: List): List {
+    if i < to and b[i] == 123 {
+        alloc [close, format] := skip_expression(i + 1)
+        if close < 0 or close >= to or format >= 0 or is_blank(i + 1, close) { return [i, "bad"] }
+        append(inside, ["expr", i + 1 - base, close - base])
+        return [close + 1, "expr"]
+    }
+    alloc k := i
+    loop k < to and is_digit(b[k]) { k += 1 }
+    return [k, k == i ? "none" : (k - i > 5 ? "bad" : "number")]
+}
+
+# What stands behind the `:` of `{value:format}`, as `read_format` in
+# src/compiler.omg reads it.
+proc read_format(from: Int, to: Int, inside: List) {
+    alloc i := from
+    # A character to fill with, if a side follows.
+    alloc k := from + 1
+    loop k < to and b[k] >= 128 and b[k] < 192 { k += 1 }
+    if k < to and (b[k] == 60 or b[k] == 62 or b[k] == 94) { i := k }
+    alloc side := i < to and (b[i] == 60 or b[i] == 62 or b[i] == 94)
+    if side { i += 1 }
+    if i < to and b[i] == 43 { i += 1 }
+    alloc zero := i < to and b[i] == 48
+    if zero { i += 1 }
+    alloc [behind, width] := format_number(i, to, inside)
+    i := behind
+    alloc group := i < to and b[i] == 44
+    if group { i += 1 }
+    alloc digits := "none"
+    if i < to and b[i] == 46 and width != "bad" {
+        [i, digits] := format_number(i + 1, to, inside)
+        if digits == "none" { digits := "bad" }
+    }
+    alloc base := i < to and (b[i] == 120 or b[i] == 88 or b[i] == 98 or b[i] == 111)
+    if base or i < to and b[i] == 102 { i += 1 }
+    alloc last := to > from ? to : from + 1
+    if width == "bad" or digits == "bad" or i != to or from == to {
+        wrong("Unknown format in f-string", "A format is `[fill]<`, `>` or `^`, then `+`, `0`, the width, `,`, `.digits` and `x`, `X`, `b`, `o` or `f`, each only if it is wanted.", from, last, to)
+    } elif zero and (side or group) or base and (group or digits != "none") {
+        wrong("The parts of this format do not go together", "`0` puts zeros in front of a number up to its width, so it takes no side and no `,`. `x`, `X`, `b` and `o` take neither `,` nor digits.", from, last, to)
+    }
+}
+
+# --- the tokens one by one ---
+
+proc push(kind: String, word: String, from: Int, to: Int) {
+    append(kinds, kind)
+    append(words, word)
+    append(starts, from - base)
+    append(ends, to - base)
+    at := to
+}
+
+proc line_end(from: Int): Int {
+    alloc i := from
+    loop i < end and b[i] != 10 { i += 1 }
+    return i > from and b[i - 1] == 13 ? i - 1 : i
+}
+
+proc read_string(from: Int) {
+    if from == cut { return push("STR", "", from, line_end(from)) }
+    alloc i := from + 1
+    loop i < end and b[i] != 34 {
+        if b[i] == 92 and i + 1 < end { i := skip_escape(i) } else { i += 1 }
+    }
+    if i >= end {
+        wrong("Unterminated string starting", "The string that starts here is never closed.", from, from + 1, none)
+        return push("STR", "", from, end)
+    }
+    push("STR", "", from, i + 1)
+}
+
+proc read_formatted(from: Int) {
+    if from == cut {
+        parts["" + (from - base)] := []
+        return push("FSTR", "", from, line_end(from))
+    }
+    alloc inside := []           # ["lit", from, to] and ["expr", from, to]
+    alloc i := from + 2
+    alloc run := i
+    alloc halted := false
+    loop i < end and b[i] != 34 {
+        alloc c := b[i]
+        if c == 92 and i + 1 < end {
+            i := skip_escape(i)
+        } elif (c == 123 or c == 125) and i + 1 < end and b[i + 1] == c {
+            i += 2
+        } elif c == 125 {
+            wrong("Single '}' in f-string", "Write `}}` for a literal `}` inside an f-string.", i, i + 1, none)
+            i += 1
+        } elif c == 123 {
+            if i > run { append(inside, ["lit", run - base, i - base]) }
+            alloc [close, format] := skip_expression(i + 1)
+            if close < 0 {
+                halted := true
+                wrong("Unterminated expression in f-string", "Close the `{` expression with `}`.", i, i + 1, none)
+                append(inside, ["expr", i + 1 - base, end - base])
+                i := end
+                run := end
+                break
+            }
+            alloc behind := format < 0 ? close : format
+            if is_blank(i + 1, behind) {
+                wrong("Empty expression in f-string", "Put an expression inside `{...}`, or write `{{}}` for literal braces.", i, behind + 1, none)
+            }
+            append(inside, ["expr", i + 1 - base, behind - base])
+            if format >= 0 { read_format(format + 1, close, inside) }
+            i := close + 1
+            run := i
+        } else {
+            i += 1
+        }
+    }
+    if i > run { append(inside, ["lit", run - base, i - base]) }
+    if i >= end {
+        if not halted { wrong("Unterminated string starting", "The f-string that starts here is never closed.", from, from + 2, none) }
+        i := end - 1
+    }
+    parts["" + (from - base)] := inside
+    push("FSTR", "", from, i + 1)
+}
+
+# `12abc` is the number 12 and the name `abc`, which nobody means.
+proc note_glued(from: Int, to: Int) {
+    if to >= end or not is_alpha(b[to]) { return none }
+    alloc i := to
+    loop i < end and is_alnum(b[i]) { i += 1 }
+    alloc number := text_of(from, to)
+    alloc word := text_of(to, i)
+    if has_key(KEYWORDS, word) { return none }
+    append(warnings, {
+        what: f"'{number}{word}' is read as the number {number} followed by the name '{word}'",
+        hint: "Put a space or an operator between them.", start: from - base, end: i - base, mark: from - base
+    })
+}
+
+# Behind digits of this base; `_` may stand between two of them.
+proc skip_digits(from: Int, base: Int): Int {
+    alloc i := from
+    loop i < end {
+        alloc v := hex_value(b[i])
+        if v >= 0 and v < base { i += 1 }
+        elif b[i] == 95 and i > from and i + 1 < end and hex_value(b[i + 1]) >= 0 and hex_value(b[i + 1]) < base { i += 1 }
+        else { break }
+    }
+    return i
+}
+
+# The digits between two places without `_` and without zeros in front.
+proc digits_of(from: Int, to: Int): String {
+    alloc out := [c for c in b[from:to] if c != 95]
+    alloc zeros := 0
+    loop zeros < length(out) and out[zeros] == 48 { zeros += 1 }
+    return bytes_to_string(out[zeros:])
+}
+
+alloc BASES := freeze({
+    "98": [2, "binary", 63, "Write the bits after `0b`, as in `0b1010`.", "An integer holds 64 bits with a sign, so at most 63 binary digits."],
+    "111": [8, "octal", 21, "Write octal digits (0-7) after `0o`, as in `0o755`.", "An integer holds 64 bits with a sign, so at most 21 octal digits."],
+    "120": [16, "hex", 16, "Write hex digits after `0x`, as in `0xff`.", "An integer holds 64 bits with a sign, so the largest hex literal is 0x7fffffffffffffff."]
+})
+
+proc read_number(from: Int) {
+    alloc letter := from + 1 < end and b[from] == 48 ? "" + (b[from + 1] | 32) : ""
+    if has_key(BASES, letter) {
+        alloc [base, name, most, empty_hint, large_hint] := BASES[letter]
+        alloc i := skip_digits(from + 2, base)
+        alloc digits := digits_of(from + 2, i)
+        if i == from + 2 {
+            wrong(f"Empty {name} literal", empty_hint, from, i, none)
+        } elif length(digits) > most or base == 16 and length(digits) == 16 and hex_value(ascii(digits[0])) >= 8 {
+            wrong(f"Invalid {name} literal", large_hint, from, i, none)
+        }
+        push("NUM", "", from, i)
+        return note_glued(from, i)
+    }
+    alloc i := skip_digits(from, 10)
+    alloc point := i + 1 < end and b[i] == 46 and is_digit(b[i + 1])
+    if not point and (i >= end or b[i] | 32 != 101) {
+        alloc digits := digits_of(from, i)
+        if length(digits) > 19 or length(digits) == 19 and digits > "9223372036854775807" {
+            wrong("Invalid integer literal '" + bytes_to_string([c for c in b[from:i] if c != 95]) + "'", "The largest integer is 9223372036854775807.", from, i, none)
+        }
+        push("NUM", "", from, i)
+        return note_glued(from, i)
+    }
+    if point { i := skip_digits(i + 1, 10) }
+    alloc fine := true
+    if i < end and b[i] | 32 == 101 {
+        i += 1
+        if i < end and (b[i] == 43 or b[i] == 45) { i += 1 }
+        alloc first := i
+        i := skip_digits(i, 10)
+        if i == first {
+            fine := false
+            wrong("Float exponent has no digits in '" + text_of(from, i) + "'", "A number directly followed by `e` is read as a float with an exponent, as in `1e3`.", from, i, none)
+        }
+    }
+    push("FNUM", "", from, i)
+    if fine { note_glued(from, i) }
+}
+
+proc read_sign(from: Int) {
+    alloc most := end - from < 3 ? end - from : 3
+    loop most > 0 {
+        # `<` and the like are never the first byte of a longer character.
+        if b[from] < 128 and b[from + most - 1] < 128 and (most < 3 or b[from + 1] < 128) {
+            alloc sign := text_of(from, from + most)
+            if has_key(SIGNS, sign) { return push(SIGNS[sign], "", from, from + most) }
+        }
+        most -= 1
+    }
+    alloc i := from + 1
+    loop i < end and b[i] >= 128 and b[i] < 192 { i += 1 }
+    wrong("Unexpected character '" + text_of(from, i) + "'", character_hint(b[from]), from, i, none)
+    push("BROKEN", "", from, i)
+}
+
+# --- line ends that do not count ---
+
+# Inside of parentheses that hold an expression a line end means nothing, as
+# `join_lines` in src/compiler.omg has it. Where a `)` is missing they stay,
+# so that the error is in the line where it belongs. That is only known at
+# the `)`, or at a word that cannot stand in there.
+proc bracket(kind: String, before: String) {
+    if kind == "LPAREN" or kind == "LBRACK" or kind == "LBRACE" {
+        within := kind == "LPAREN" and not has_key(CALLED, before)
+        append(open, [kind, within, length(drops)])
+    } elif has_key(OPENED_BY, kind) {
+        loop length(open) > 0 {
+            alloc last := list_pop(open)
+            if last[0] == OPENED_BY[kind] { break }
+            if last[1] { list_truncate(drops, last[2]) }
+        }
+        within := length(open) > 0 and open[-1][1]
+    } elif within and has_key(NOT_IN_PARENS, kind) {
+        list_truncate(drops, open[-1][2])
+        open[-1][1] := false
+        within := false
+    }
+}
+
+# Is it still open whether some line ends count?
+proc undecided(): Bool {
+    if length(drops) == 0 { return false }
+    for o in open { if o[1] { return true } }
+    return false
+}
+
+proc drop_lines() {
+    alloc next := 0
+    alloc out := drops[0]
+    for i in drops[0]..length(kinds) {
+        if next < length(drops) and drops[next] == i {
+            next += 1
+            if margin > out { margin -= 1 }
+        } else {
+            kinds[out] := kinds[i]
+            words[out] := words[i]
+            starts[out] := starts[i]
+            ends[out] := ends[i]
+            out += 1
+        }
+    }
+    list_truncate(kinds, out)
+    list_truncate(words, out)
+    list_truncate(starts, out)
+    list_truncate(ends, out)
+    drops := []
+}
+
+# Read on, at least until a token that stands at the left margin and can
+# start a statement. That one is read too. At the end of the text there is
+# an EOF, and nothing more comes after it.
+proc more() {
+    if length(kinds) > 0 and kinds[-1] == "EOF" { return none }
+    alloc text: Bytes := b
+    alloc i: Int := at
+    alloc to: Int := end
+    alloc kind := length(kinds) > 0 ? kinds[-1] : ""
+    alloc before := kind
+    alloc done := false
+    loop not done {
+        # What is no token.
+        loop i < to and (text[i] == 32 or text[i] == 9 or text[i] == 13) { i += 1 }
+        if i >= to {
+            push("EOF", "", to, to)
+            seen := to + 1
+            for o in open {
+                if o[1] {
+                    list_truncate(drops, o[2])
+                    break
+                }
+            }
+            open := []
+            break
+        }
+        alloc c := text[i]
+        if c == 35 {
+            alloc from := i
+            loop i < to and text[i] != 10 { i += 1 }
+            append(comments, [from - base, i - base, false])
+        } elif c == 47 and i + 1 < to and text[i + 1] == 42 {
+            alloc from := i
+            i += 2
+            loop i + 1 < to and (text[i] != 42 or text[i + 1] != 47) { i += 1 }
+            if from == cut {
+                i := line_end(from)
+            } elif i + 1 < to {
+                i += 2
+            } else {
+                i := to
+                wrong("Unterminated block comment starting", "Close it with `*/`.", from, from + 2, none)
+            }
+            append(comments, [from - base, i - base, true])
+        } elif c == 10 {
+            i += 1
+            # Several line ends are as good as one.
+            if before != "NL" and before != "" {
+                if within { append(drops, length(kinds)) }
+                push("NL", "", i - 1, i)
+                kind := "NL"
+                before := kind
+            }
+        } else {
+            alloc from := i
+            if c >= 97 and c <= 122 or c >= 65 and c <= 90 or c == 95 {
+                if c == 102 and i + 1 < to and text[i + 1] == 34 {
+                    read_formatted(i)
+                    kind := "FSTR"
+                } else {
+                    i += 1
+                    loop i < to and (text[i] >= 97 and text[i] <= 122 or text[i] == 95 or text[i] >= 65 and text[i] <= 90 or text[i] >= 48 and text[i] <= 57) { i += 1 }
+                    alloc word := bytes_to_string(text[from:i])
+                    kind := has_key(KEYWORDS, word) ? KEYWORDS[word] : "ID"
+                    push(kind, word, from, i)
+                }
+            } elif c == 34 {
+                read_string(i)
+                kind := "STR"
+            } elif c >= 48 and c <= 57 {
+                read_number(i)
+                kind := kinds[-1]
+            } else {
+                read_sign(i)
+                kind := kinds[-1]
+            }
+            i := at
+            # A bracket, or a word that cannot stand between some.
+            if within or kind == "LPAREN" or kind == "LBRACK" or kind == "LBRACE" or kind == "RPAREN" or kind == "RBRACK" or kind == "RBRACE" {
+                bracket(kind, before)
+                if kind == "LPAREN" and before == "ID" and words[-2][:2] == "__" { append(raws, starts[-2]) }
+            }
+            if length(kinds) > 1 and (from == 0 or text[from - 1] == 10) and not has_key(NOT_A_START, kind) {
+                if margin < 0 { margin := length(kinds) - 1 }
+                done := not undecided()
+            }
+            before := kind
+        }
+    }
+    if i > at { at := i }
+    # Behind a name one byte more has been looked at, behind a sign two.
+    if at + 2 > seen { seen := at + 2 }
+    if length(drops) > 0 { drop_lines() }
+}
+
+# Where the text begins after its header, which is optional and stands in
+# the first line that is not empty: [from, to, where the code begins].
+proc header(text: Bytes): [Int]? {
+    alloc i := 0
+    loop i < length(text) and (text[i] == 32 or text[i] == 9 or text[i] == 13 or text[i] == 10) { i += 1 }
+    if i + 6 > length(text) or bytes_to_string(text[i:i + 6]) != ";;;omg" { return none }
+    alloc from := i
+    loop i < length(text) and text[i] != 10 { i += 1 }
+    return [from, i, i < length(text) ? i + 1 : i]
+}

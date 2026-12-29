@@ -1,0 +1,705 @@
+;;;omg
+
+# tools/lsp/features.omg
+#
+# What an editor asks about one place while somebody writes: what is this
+# (hover), what could come here (completion), and what does this call want
+# (signature help).
+#
+# Somebody who writes stands in code that is not finished, so all this goes by
+# the tokens around the place (place.omg), and takes from the trees only what
+# the names mean.
+
+import "std/path" as path
+import "std/str" as str
+import "analysis.omg" as analysis
+import "lexer.omg" as lexer
+import "place.omg" as place
+import "render.omg" as render
+import "semantic.omg" as semantic
+import "space.omg" as space
+import "tree.omg" as tree
+import "words.omg" as words
+
+# --- hover ---
+
+# [Markdown, from, to] (bytes of the file), or none.
+proc hover(files, file, at: Int): List? {
+    alloc here := place.Place(file, at)
+    alloc zero := here.zero
+    alloc infer := files.infer
+    if here.in_header() { return [words.HEADER, file.doc.header[0], file.doc.header[1]] }
+    if here.in_comment() { return none }
+    alloc hit := here.name()
+    if hit != none {
+        alloc text := render.meaning(infer, infer.meaning(here.chunk, hit[2]), file)
+        if text != none { return [text, zero + hit[0], zero + hit[1]] }
+        if hit[2][0] != "unresolved" and hit[2][0] != "member" { return none }
+    }
+    if here.in_text { return hover_import(infer, here) }
+    alloc t := here.tokens
+    alloc i := t.on(here.at)
+    if i < 0 { i := t.on(here.at - 1) }
+    if i < 0 { return none }
+    alloc kind := t.kinds[i]
+    alloc text := none
+    if kind == "STR" { return hover_import(infer, here) }
+    if kind == "ID" {
+        # In code of which there is no tree a name is all there is to go by.
+        if i > 0 and t.kinds[i - 1] == "DOT" {
+            alloc names := here.chain(i)
+            if names != none { text := render.meaning(infer, here.follow(infer, names)[0], file) }
+        } else {
+            text := render.meaning(infer, infer.meaning(here.chunk, here.lookup(t.words[i])), file)
+        }
+    } elif has_key(words.KEYWORDS, t.words[i]) {
+        text := render.keyword(t.words[i])
+    } elif kind == "NUM" {
+        alloc said := here.said(t.starts[i], t.ends[i])
+        alloc value := number_of(said)
+        if value != none { text := render.number(said, value) }
+    } elif has_key(words.OPERATORS, kind) {
+        text := render.operator(words.OPERATORS[kind])
+    }
+    return text == none ? none : [text, zero + t.starts[i], zero + t.ends[i]]
+}
+# The path of an import says what its alias does.
+# What a whole number in a text is worth: 12, 1_000, 0xFF, 0o17, 0b101. None for
+# others, and for one that is too large.
+alloc BASES := freeze({"0x": 16, "0o": 8, "0b": 2})
+proc number_of(text: String): Int? {
+    alloc start := str.to_lower(text[:2])
+    alloc base := has_key(BASES, start) ? BASES[start] : 10
+    alloc out := 0
+    try {
+        for c in string_bytes(base == 10 ? text : text[2:]) {
+            if c == 95 { continue }
+            alloc digit := lexer.hex_value(c)
+            if digit < 0 or digit >= base { return none }
+            out := out * base + digit
+        }
+    } except e { return none }
+    return out
+}
+
+proc hover_import(infer, here): List? {
+    for s in here.file.found(here.chunk).imports {
+        if here.at >= s[4][1] and here.at <= s[4][2] {
+            alloc m := infer.meaning(here.chunk, here.lookup(s[5][3]))
+            alloc text := render.meaning(infer, m, here.file)
+            return text == none ? none : [text, here.zero + s[4][1], here.zero + s[4][2]]
+        }
+    }
+    return none
+}
+
+# --- completion ---
+
+# The kinds of items, as the protocol numbers them.
+alloc METHOD := 2
+alloc FUNCTION := 3
+alloc FIELD := 5
+alloc VARIABLE := 6
+alloc CLASS := 7
+alloc MODULE := 9
+alloc KEYWORD := 14
+alloc FILE := 17
+alloc FOLDER := 19
+alloc MEMBER := 20
+alloc CONSTANT := 21
+
+alloc AT_STATEMENT := ["alloc", "proc", "class", "if", "match", "loop", "for", "try", "import", "emit", "facts", "return", "break", "continue"]
+alloc IN_EXPRESSION := ["true", "false", "none", "not", "and", "or", "in", "is", "proc"]
+alloc DECLARING := freeze({ALLOC: true, FUNC: true, CLASS: true, FOR: true, EXCEPT: true, AS: true})
+
+# An item is a dict: label, kind, detail, sort, `about` (what its text is made
+# from when somebody looks at it) and for a path `edit` ([from, to, text]).
+proc item(label: String, kind: Int, detail: String?, sort: String, about): Dict {
+    return {label: label, kind: kind, detail: detail, sort: sort + label, about: about}
+}
+proc word_items(names: [String]): [Dict] {
+    return [item(w, KEYWORD, words.KEYWORDS[w].syntax, "0", ["keyword", w]) for w in names]
+}
+
+proc kind_of(sym): Int {
+    if sym.kind == "proc" { return FUNCTION }
+    if sym.kind == "class" { return CLASS }
+    if sym.kind == "method" { return METHOD }
+    if sym.kind == "field" { return FIELD }
+    if sym.kind == "import" { return MODULE }
+    return sym.kind != "param" and semantic.is_constant(sym.name) ? CONSTANT : VARIABLE
+}
+proc symbol_item(sym, sort: String): Dict {
+    alloc kind := sym.kind
+    alloc detail := sym.global ? "global variable" : "local variable"
+    if kind == "proc" or kind == "method" { detail := render.signature(sym) }
+    elif kind == "class" { detail := "class " + sym.name }
+    elif kind == "field" { detail := sym.static_ ? "static field" : "field" }
+    elif kind == "import" { detail := f"import \"{sym.path ?? ""}\"" }
+    elif kind == "param" { detail := "parameter" }
+    elif kind == "loopvar" { detail := "loop variable" }
+    elif kind == "except" { detail := "caught error" }
+    return item(sym.name, kind_of(sym), detail, sort, ["sym", sym])
+}
+
+# What can stand behind the dot of something that holds `v`.
+proc member_items(infer, v: Dict?): [Dict] {
+    if v == none { return [] }
+    alloc out := []
+    if v.k == "module" {
+        alloc globals := v.file.globals
+        for name in globals {
+            alloc sym := globals[name].exported
+            if sym != none { append(out, symbol_item(sym, name[0] == "_" ? "9" : (sym.kind == "proc" or sym.kind == "class" ? "0" : "1"))) }
+        }
+    } elif v.k == "dict" {
+        for name in v.fields {
+            alloc held := infer.value_of_field(v.fields[name], 0)
+            alloc is_proc := held != none and held.k == "proc"
+            append(out, item(name, is_proc ? METHOD : FIELD, is_proc ? render.signature(held.sym) : "dict entry", "0", ["field", v.fields[name], v.frozen]))
+        }
+    } elif v.k == "class" {
+        alloc statics := infer.statics(v.members)
+        for name in statics { append(out, symbol_item(statics[name], statics[name].kind == "method" ? "0" : "1")) }
+    } elif v.k == "instance" {
+        alloc [methods, declared, others] := infer.of_instance(v.members)
+        for name in methods { if name != "init" { append(out, symbol_item(methods[name], "0")) } }
+        for name in declared { append(out, symbol_item(declared[name], "1")) }
+        for name in others { append(out, item(name, FIELD, "field of " + v.members.sym.name, "1", ["field", others[name], false])) }
+    }
+    return out
+}
+
+proc completion(files, file, at: Int): [Dict] {
+    alloc here := place.Place(file, at)
+    if here.in_comment() or here.in_header() and at > file.doc.header[0] { return [] }
+    alloc t := here.tokens
+    alloc kinds := t.kinds
+    alloc infer := files.infer
+    if here.in_text {
+        alloc i := t.before(here.at)
+        return i > 0 and kinds[i] == "STR" and kinds[i - 1] == "IMPORT" ? path_items(files, here, t.starts[i], t.ends[i]) : []
+    }
+    # The last whole token to the left of what is being written.
+    alloc i := t.before(here.at)
+    if i >= 0 and t.words[i] != "" and here.at <= t.ends[i] { i -= 1 }
+    alloc kind := i >= 0 ? kinds[i] : ""
+    alloc before := i >= 1 ? kinds[i - 1] : ""
+
+    if kind == "DOT" {
+        if before == "SUPER" {
+            alloc own := here.self_class()
+            alloc parent := own != none and own[1] ? infer.parent(own[0], 0) : none
+            if parent == none { return [] }
+            alloc methods := infer.of_instance(parent)[0]
+            return [symbol_item(methods[name], "0") for name in methods]
+        }
+        if before != "ID" and before != "SELF" { return value_items(files, here, i) }
+        alloc names := here.chain(i - 1)
+        if names == none { return value_items(files, here, i) }
+        alloc known := member_items(infer, here.follow(infer, names)[1])
+        return length(known) > 0 ? known : value_items(files, here, i)
+    }
+    if kind == "NUM" and t.ends[i] == here.at { return [] }
+    if kind == "STATIC" { return word_items(["alloc", "proc"]) }
+    if has_key(DECLARING, kind) or kind == "IMPORT" { return [] }
+    if in_error_kinds(t, i) { return [item(name, MEMBER, "kind of error", "", none) for name in kinds_of_errors(file)] }
+    if kind == "STR" and before == "IMPORT" { return word_items(["as"]) }
+    if kind == "ID" and before == "CLASS" { return word_items(["extends"]) }
+    if behind_target(t, i) { return word_items(["in"]) }
+    if kind == "COMMA" and behind_target(t, i - 1) { return [] }
+    if in_parameters(t, i) or in_pattern(t, i) { return [] }
+
+    alloc at_statement := not here.in_expression and (i < 0 or kind == "NL" or kind == "LBRACE" or kind == "RBRACE")
+    if at_statement and in_body_of(t, i, "CLASS") { return word_items(["alloc", "proc", "static"]) }
+    if at_statement and in_body_of(t, i, "MATCH") { return word_items(["case", "else"]) }
+    if kind == "COLON" or kind == "QUESTION" or kind == "LBRACK" or kind == "PIPE" {
+        # A type can only stand behind a name of a parameter, an `alloc` or a head.
+        if in_type(t, i) { return type_items(here) }
+    }
+
+    alloc out := []
+    alloc own := here.self_class()
+    for w in [*(at_statement ? AT_STATEMENT : IN_EXPRESSION), *(at_statement ? after_block(here, i) : []), *(own == none ? [] : (own[1] ? ["self", "super"] : ["self"]))] {
+        append(out, item(w, KEYWORD, words.KEYWORDS[w].syntax, "4", ["keyword", w]))
+    }
+    alloc seen := {}
+    alloc visible := here.visible()
+    for name in visible {
+        alloc sym := visible[name]
+        # The name that is being declared right here is not there yet.
+        if sym.chunk.start == here.zero and here.at >= sym.start and here.at <= sym.end { continue }
+        seen[name] := true
+        append(out, symbol_item(sym, sym.global ? "1" : "0"))
+    }
+    # The variables of a comprehension that has no tree yet.
+    for name in list_names(t, i) {
+        if not has_key(seen, name) {
+            seen[name] := true
+            append(out, item(name, VARIABLE, "comprehension variable", "0", none))
+        }
+    }
+    if file.raw {
+        for name in words.RAW_OPS { append(out, item(name, FUNCTION, words.RAW_OPS[name][0], "3", ["raw", name])) }
+    } else {
+        for docs in [words.BUILTINS, words.RAISERS] {
+            for name in docs { append(out, item(name, FUNCTION, list_join(docs[name].signatures, "  |  "), has_key(seen, name) ? "5" : "2", ["builtin", name])) }
+        }
+    }
+    for name in words.RESERVED {
+        if not has_key(seen, name) { append(out, item(name, CONSTANT, "built-in global · " + words.RESERVED[name].type, "2", ["reserved", name])) }
+    }
+    return out
+}
+
+# What makes the text of an item, or none if it has none.
+proc about(infer, what: List?, from): String? {
+    if what == none { return none }
+    if what[0] == "sym" { return render.symbol(infer, what[1], from) }
+    if what[0] == "field" { return render.field(infer, what[1], what[2]) }
+    if what[0] == "keyword" { return render.keyword(what[1]) }
+    if what[0] == "builtin" { return render.builtin(has_key(words.BUILTINS, what[1]) ? words.BUILTINS[what[1]] : words.RAISERS[what[1]]) }
+    if what[0] == "raw" { return render.raw_op(words.RAW_OPS[what[1]]) }
+    return what[0] == "reserved" ? render.reserved(what[1]) : none
+}
+
+# --- behind a dot that follows more than names ---
+
+# What `make().` or `dogs[0].` holds: the expression that ends before token `i`
+# is read on its own, because its statement has no tree yet.
+proc value_items(files, here, i: Int): [Dict] {
+    alloc t := here.tokens
+    alloc kinds := t.kinds
+    alloc j := i - 1
+    loop j >= 0 {
+        # Back over one `(...)`, `[...]` or name, and over the dot before a name.
+        if kinds[j] == "RPAREN" or kinds[j] == "RBRACK" {
+            j := opening(t, j)
+            if j <= 0 { break }
+            if kinds[j] == "LPAREN" and not (kinds[j - 1] in ["ID", "RPAREN", "RBRACK"]) { break }
+            if kinds[j] == "LBRACK" and not (kinds[j - 1] in ["ID", "RPAREN", "RBRACK", "STR"]) { break }
+            j -= 1
+            continue
+        }
+        if not (kinds[j] in ["ID", "SELF", "SUPER", "STR", "FSTR"]) or j == 0 or kinds[j - 1] != "DOT" { break }
+        j -= 2
+    }
+    if j < 0 or j >= i { return [] }
+    alloc zero := here.zero
+    alloc e := tree.expression_in(here.text, zero, zero + t.starts[j], zero + t.ends[i - 1])
+    if e == none { return [] }
+    give_meaning(here, e)
+    return member_items(files.infer, files.infer.value(here.chunk, e, 0))
+}
+# The number of the bracket that the one with number `j` closes, or -1.
+proc opening(t, j: Int): Int {
+    alloc depth := 0
+    loop j >= 0 {
+        alloc kind := t.kinds[j]
+        if kind == "RPAREN" or kind == "RBRACK" or kind == "RBRACE" { depth += 1 }
+        if kind == "LPAREN" or kind == "LBRACK" or kind == "LBRACE" {
+            depth -= 1
+            if depth == 0 { return j }
+        }
+        j -= 1
+    }
+    return -1
+}
+# Say what the names in a tree mean, which nobody has walked through.
+proc give_meaning(here, node) {
+    if type_of(node) != 5 or length(node) == 0 { return none }
+    if node[0] == "id" {
+        node[4] := here.lookup(node[3])
+    } elif node[0] == "self" or node[0] == "super_call" {
+        alloc own := here.self_class()
+        if own != none { node[node[0] == "self" ? 3 : 7] := own[0] }
+    }
+    if type_of(node[0]) == 4 { for i in 3..length(node) { give_meaning(here, node[i]) } } else { for one in node { give_meaning(here, one) } }
+}
+
+# --- where the place is ---
+
+# Does token `i` end the first or the second target of a `for` (`for x`, `for i, [a, b]`)?
+proc behind_target(t, i: Int): Bool {
+    alloc before := before_target(t, i)
+    if before < 0 { return false }
+    if t.kinds[before] == "COMMA" { before := before_target(t, before - 1) }
+    return before >= 0 and t.kinds[before] == "FOR"
+}
+proc before_target(t, i: Int): Int {
+    if i < 0 { return -1 }
+    if t.kinds[i] == "ID" { return i - 1 }
+    return t.kinds[i] == "RBRACK" ? opening(t, i) - 1 : -1
+}
+
+# In `proc name(a, b` new names are made up.
+proc in_parameters(t, i: Int): Bool {
+    alloc j := i
+    loop j >= 0 and t.kinds[j] in ["ID", "COMMA", "NL"] { j -= 1 }
+    return is_parameter_list(t, j)
+}
+proc is_parameter_list(t, j: Int): Bool {
+    if j < 1 or t.kinds[j] != "LPAREN" { return false }
+    return t.kinds[j - 1] == "FUNC" or j >= 2 and t.kinds[j - 1] == "ID" and t.kinds[j - 2] == "FUNC"
+}
+# And in `alloc [a, [b,` and `for [a,` too.
+proc in_pattern(t, i: Int): Bool {
+    alloc j := i
+    alloc open := 0
+    loop j >= 0 {
+        alloc kind := t.kinds[j]
+        if kind == "RBRACK" { open -= 1 }
+        elif kind == "LBRACK" {
+            open += 1
+            if open > 0 and j > 0 and (t.kinds[j - 1] == "ALLOC" or t.kinds[j - 1] == "FOR") { return true }
+        } elif kind != "ID" and kind != "COMMA" and kind != "NL" { return false }
+        j -= 1
+    }
+    return false
+}
+
+# Behind the colon or a `|` of `except e: Kind | Kind`.
+proc in_error_kinds(t, i: Int): Bool {
+    loop i >= 1 and t.kinds[i] == "PIPE" and t.kinds[i - 1] == "ID" { i -= 2 }
+    return i >= 2 and t.kinds[i] == "COLON" and t.kinds[i - 1] == "ID" and t.kinds[i - 2] == "EXCEPT"
+}
+# The kinds that this file raises itself, and those of the language.
+proc kinds_of_errors(file): [String] {
+    alloc own := {}
+    for chunk in file.doc.chunks {
+        for name in file.found(chunk).raised { if not (name in tree.ERROR_KINDS) { own[name] := true } }
+    }
+    return [*sorted(dict_keys(own)), *[name for name in tree.ERROR_KINDS]]
+}
+proc sorted(names: [String]): [String] {
+    alloc out := []
+    for name in names {
+        alloc i := 0
+        loop i < length(out) and out[i] < name { i += 1 }
+        out := [*out[:i], name, *out[i:]]
+    }
+    return out
+}
+
+# A type is written behind `alloc name:`, `(name:` and `proc name(...):`.
+proc in_type(t, i: Int): Bool {
+    alloc kinds := t.kinds
+    loop i >= 0 and kinds[i] in ["ID", "DOT", "PIPE", "QUESTION", "LBRACK", "RBRACK", "NONE"] { i -= 1 }
+    if i < 2 or kinds[i] != "COLON" { return false }
+    if kinds[i - 1] == "RPAREN" { return is_parameter_list(t, opening(t, i - 1)) }
+    if kinds[i - 1] != "ID" { return false }
+    if kinds[i - 2] == "ALLOC" { return true }
+    alloc depth := 0
+    alloc j := i - 2
+    loop j >= 0 {
+        if kinds[j] == "RPAREN" or kinds[j] == "RBRACK" or kinds[j] == "RBRACE" { depth += 1 }
+        if kinds[j] == "LPAREN" or kinds[j] == "LBRACK" or kinds[j] == "LBRACE" {
+            if depth == 0 { return (kinds[i - 2] == "LPAREN" or kinds[i - 2] == "COMMA") and is_parameter_list(t, j) }
+            depth -= 1
+        }
+        j -= 1
+    }
+    return false
+}
+proc type_items(here): [Dict] {
+    alloc out := [item(name, CLASS, "type", "0", none) for name in tree.TYPE_KINDS]
+    alloc visible := here.visible()
+    for name in visible {
+        if visible[name].kind in ["class", "import"] { append(out, symbol_item(visible[name], "1")) }
+    }
+    return out
+}
+
+# The first token of the head of the block that opens with token `open`.
+proc head_of(t, open: Int): Int {
+    alloc j := open - 1
+    alloc depth := 0
+    loop j >= 0 {
+        alloc kind := t.kinds[j]
+        if kind == "RPAREN" or kind == "RBRACK" { depth += 1 }
+        elif kind == "LPAREN" or kind == "LBRACK" {
+            if depth == 0 { return j + 1 }
+            depth -= 1
+        } elif depth == 0 and (kind == "NL" or kind == "LBRACE" or kind == "RBRACE") { break }
+        j -= 1
+    }
+    return j + 1
+}
+# Is token `i` directly in the braces of a `class` or a `match`?
+proc in_body_of(t, i: Int, what: String): Bool {
+    alloc depth := 0
+    loop i >= 0 {
+        if t.kinds[i] == "RBRACE" { depth += 1 }
+        if t.kinds[i] == "LBRACE" {
+            if depth == 0 { return t.kinds[head_of(t, i)] == what }
+            depth -= 1
+        }
+        i -= 1
+    }
+    return false
+}
+# What can go on after the block that ends before token `i`: `else` after an `if`.
+proc after_block(here, i: Int): [String] {
+    alloc t := here.tokens
+    loop i >= 0 and t.kinds[i] == "NL" { i -= 1 }
+    if i < 0 { return after_chunk(here) }
+    if t.kinds[i] != "RBRACE" { return [] }
+    alloc open := opening(t, i)
+    if open < 1 { return [] }
+    alloc head := head_of(t, open)
+    alloc kind := t.kinds[head]
+    if kind == "ELSE" and t.kinds[head + 1] == "IF" { kind := "IF" }
+    if kind == "IF" or kind == "ELIF" { return ["elif", "else"] }
+    return kind == "TRY" or kind == "EXCEPT" ? ["except", "finally"] : []
+}
+
+# The same when the block has ended with the chunk before this one.
+proc after_chunk(here): [String] {
+    alloc chunk := here.chunk
+    if chunk.number == 0 { return [] }
+    alloc statements := chunk.file.doc.chunks[chunk.number - 1].statements
+    if length(statements) == 0 { return [] }
+    alloc last := statements[-1]
+    if last[0] == "try" and last[5] == none { return ["except", "finally"] }
+    if last[0] != "if" { return [] }
+    loop last[5] != none and last[5][0] == "if" { last := last[5] }
+    return last[5] == none ? ["elif", "else"] : []
+}
+
+# The variables of the comprehensions around token `i`, from the tokens alone:
+# `[x.| for x in xs` has no tree before its end is written.
+proc list_names(t, i: Int): [String] {
+    alloc out := []
+    alloc kinds := t.kinds
+    alloc depth := 0
+    alloc open := i
+    loop open >= 0 {
+        alloc kind := kinds[open]
+        if kind == "RBRACK" or kind == "RBRACE" { depth += 1 }
+        if kind == "LBRACK" or kind == "LBRACE" {
+            if depth == 0 {
+                # The first `for` in it, and the `if` behind that.
+                alloc inner := 0
+                alloc at_for := -1
+                alloc at_if := -1
+                for j in open + 1..length(kinds) {
+                    alloc k := kinds[j]
+                    if k == "LPAREN" or k == "LBRACK" or k == "LBRACE" { inner += 1 }
+                    elif k == "RPAREN" or k == "RBRACK" or k == "RBRACE" {
+                        if inner == 0 { break }
+                        inner -= 1
+                    } elif inner == 0 and k == "FOR" and at_for < 0 { at_for := j }
+                    elif inner == 0 and k == "IF" and at_for >= 0 and at_if < 0 { at_if := j }
+                    elif inner == 0 and k == "NL" and kind == "LBRACE" { break }
+                }
+                if at_for >= 0 and (i < at_for or at_if >= 0 and i >= at_if) {
+                    alloc names := []
+                    alloc j := at_for + 1
+                    loop j < length(kinds) and kinds[j] in ["ID", "COMMA", "LBRACK", "RBRACK", "NL"] {
+                        if kinds[j] == "ID" and t.words[j] != "_" { append(names, t.words[j]) }
+                        j += 1
+                    }
+                    if j < length(kinds) and kinds[j] == "IN" { for name in names { append(out, name) } }
+                }
+            } else {
+                depth -= 1
+            }
+        }
+        open -= 1
+    }
+    return out
+}
+
+# --- the path of an import ---
+
+proc path_items(files, here, start: Int, end: Int): [Dict] {
+    alloc name := here.file.path
+    if not space.is_on_disk(name) { return [] }
+    alloc typed := here.said(start + 1, here.at)
+    alloc slash := str.last_index_of(typed, "/")
+    alloc folder := typed[:slash + 1]
+    # What is between the last `/` and the closing quote, or the place itself
+    # if the string is still open, gives way.
+    alloc from := here.at - length(string_bytes(typed[slash + 1:]))
+    alloc closed := end - start >= 2 and here.byte(end - 1) == 34
+    alloc to := closed and str_find(here.said(here.at, end - 1), "\n") < 0 ? end - 1 : here.at
+    alloc out := []
+    proc add(label: String, kind: Int, detail: String?, sort: String) {
+        alloc one := item(label, kind, detail, sort, none)
+        one.edit := [here.zero + from, here.zero + to, label]
+        append(out, one)
+    }
+    if typed[:4] == "std/" {
+        alloc seen := {}
+        for home in files.std_dirs(name) {
+            alloc inside := path.join(home, folder[4:])
+            for one in space.entries_of(inside) {
+                if one[:1] != "." and space.ends_with(one, ".omg") and not has_key(seen, one) and not is_dir(path.join(inside, one)) {
+                    seen[one] := true
+                    add(one[:-4], MODULE, folder + one, "0")
+                }
+            }
+        }
+        return out
+    }
+    alloc packages := files.packages_of(name)
+    if typed[:9] == "packages/" and packages != "" {
+        alloc inside := path.join(packages, folder[9:])
+        for one in space.entries_of(inside) {
+            if one[:1] == "." { continue }
+            if is_dir(path.join(inside, one)) {
+                # The name of a package alone means the file of that name in it.
+                add(one, MODULE, "package", "0")
+                add(one + "/", FOLDER, none, "1")
+            } elif space.ends_with(one, ".omg") {
+                add(one[:-4], MODULE, folder + one, "0")
+            }
+        }
+        return out
+    }
+    alloc inside := path.normalize(path.join(path.dirname(name), folder == "" ? "." : folder))
+    for one in space.entries_of(inside) {
+        alloc whole := path.join(inside, one)
+        if one[:1] == "." or whole == name { continue }
+        if is_dir(whole) {
+            if one != "node_modules" { add(one + "/", FOLDER, none, "1") }
+        } elif space.ends_with(one, ".omg") {
+            add(one, FILE, none, "0")
+        }
+    }
+    if folder == "" {
+        alloc labels := [one.label for one in out]
+        if not ("std/" in labels) and length(files.std_dirs(name)) > 0 { add("std/", FOLDER, "OMG standard library", "1") }
+        if not ("packages/" in labels) and packages != "" and is_dir(packages) { add("packages/", FOLDER, "the packages of this project", "1") }
+    }
+    if str.replace_all(folder, "../", "") == "" { add("../", FOLDER, none, "2") }
+    return out
+}
+
+# --- signature help ---
+
+alloc STARTERS := freeze({
+    ALLOC: true, EMIT: true, FACTS: true, IMPORT: true, IF: true, ELIF: true, ELSE: true, MATCH: true, CASE: true, LOOP: true, FOR: true,
+    BREAK: true, CONTINUE: true, FUNC: true, CLASS: true, EXTENDS: true, STATIC: true, RETURN: true, TRY: true, EXCEPT: true, FINALLY: true,
+    ASSIGN: true, PLUS_ASSIGN: true, MINUS_ASSIGN: true, STAR_ASSIGN: true, SLASH_ASSIGN: true, DSLASH_ASSIGN: true,
+    PERCENT_ASSIGN: true, AMP_ASSIGN: true, PIPE_ASSIGN: true, CARET_ASSIGN: true, SHL_ASSIGN: true, SHR_ASSIGN: true, EOF: true
+})
+
+# The call around the place: [the number of its `(`, how many commas there are
+# before the place], or none.
+proc call_around(t, at: Int): [Int]? {
+    alloc depth := 0
+    alloc commas := 0
+    alloc j := t.before(at)
+    loop j >= 0 {
+        alloc kind := t.kinds[j]
+        if t.ends[j] > at and kind != "STR" and kind != "FSTR" {
+            j -= 1
+            continue
+        }
+        if kind == "RPAREN" or kind == "RBRACK" or kind == "RBRACE" {
+            depth += 1
+        } elif kind == "LBRACK" or kind == "LBRACE" {
+            if depth == 0 { commas := 0 } else { depth -= 1 }
+        } elif kind == "LPAREN" {
+            if depth == 0 { return [j, commas] }
+            depth -= 1
+        } elif depth == 0 {
+            if kind == "COMMA" { commas += 1 } elif has_key(STARTERS, kind) { return none }
+        }
+        j -= 1
+    }
+    return none
+}
+
+# [signatures, the one that fits, the number of the parameter], or none. A
+# signature is {label, doc, params: [[from, to, doc]]}; its places are
+# characters of the label.
+proc signature_help(files, file, at: Int): List? {
+    alloc here := place.Place(file, at)
+    if here.in_comment() { return none }
+    alloc t := here.tokens
+    alloc hit := here.in_text and here.in_expression ? none : call_around(t, here.at)
+    if hit == none {
+        # In an f-string that is itself what a call gets.
+        t := here.all
+        hit := call_around(t, here.at)
+        here.tokens := t
+    }
+    if hit == none { return none }
+    alloc [open, active] := hit
+    alloc i := open - 1
+    if i < 0 or t.kinds[i] != "ID" or i >= 1 and t.kinds[i - 1] == "FUNC" { return none }
+    alloc names := here.chain(i)
+    alloc infer := files.infer
+    if names == none { return none }
+    alloc name := names[-1]
+    if length(names) == 1 {
+        # In the order of the compiler: a builtin that is called is the builtin.
+        alloc doc := file.raw ? analysis.raw_op(name) : none
+        if doc != none { return one_signature(name, params_in(doc[0]), doc[1], proc(p) { return none }, active) }
+        if not file.raw and here.lookup(name)[0] in ["builtin", "raiser"] {
+            alloc about := has_key(words.BUILTINS, name) ? words.BUILTINS[name] : (has_key(words.RAISERS, name) ? words.RAISERS[name] : none)
+            if about != none { return builtin_help(about, active) }
+        }
+    }
+    alloc v := here.follow(infer, names)[1]
+    if v == none { return none }
+    alloc sym := none
+    alloc doc := none
+    if v.k == "class" {
+        alloc [method, certain] := infer.constructor(v.members, 0)
+        if method == none and not certain { return none }
+        name := v.members.sym.name
+        sym := method
+        # Mostly the class says what it is for, and `init` has no words of its own.
+        doc := method == none ? none : render.without_params(render.doc_of(method))
+        if doc == none or doc == "" { doc := render.doc_of(v.members.sym) }
+        if method == none { return one_signature(name, [], doc, proc(p) { return none }, active) }
+    } elif v.k == "proc" {
+        sym := v.sym
+    } elif v.k == "instance" {
+        sym := infer.method(v.members, "__call__", 0)
+    }
+    if sym == none { return none }
+    if v.k != "class" { doc := render.without_params(render.doc_of(sym)) }
+    alloc params := [render.param_label(sym.chunk, p) for p in tree.params_of(sym.node)]
+    return one_signature(name, params, doc, proc(p) { return render.doc_of_param(sym, p) }, active)
+}
+proc params_in(signature: String): [String] {
+    alloc inside := str.trim(signature[str_find(signature, "(") + 1:-1])
+    return inside == "" ? [] : [str.trim(p) for p in str.split(inside, ",")]
+}
+proc signature_of(name: String, params: [String], doc: String?, about): Dict {
+    alloc label := name + "("
+    alloc places := []
+    for i, p in params {
+        if i > 0 { label += ", " }
+        alloc from := length(label)
+        label += p
+        alloc end := 0
+        loop end < length(p) and p[end] != ":" and p[end] != " " { end += 1 }
+        append(places, [from, length(label), about(p[:end])])
+    }
+    return {label: label + ")", doc: doc, params: places}
+}
+proc parameter(active: Int, count: Int): Int { return active < count ? active : (count > 0 ? count - 1 : 0) }
+proc one_signature(name: String, params: [String], doc: String?, about, active: Int): List {
+    return [[signature_of(name, params, doc, about)], 0, parameter(active, length(params))]
+}
+proc builtin_help(doc: Dict, active: Int): List {
+    alloc all := []
+    alloc chosen := -1
+    alloc summary := doc.summary + (doc.returns == none ? "" : "\n\n**Returns** " + render.lower_first(doc.returns))
+    proc about(name) {
+        for [p, text] in doc.params { if p == name { return text } }
+        return none
+    }
+    for i, signature in doc.signatures {
+        alloc params := params_in(signature)
+        append(all, signature_of(doc.name, params, summary, about))
+        if chosen < 0 and (active < length(params) or active == 0) { chosen := i }
+    }
+    if chosen < 0 { chosen := length(all) - 1 }
+    return [all, chosen, parameter(active, length(all[chosen].params))]
+}

@@ -1,0 +1,571 @@
+;;;omg
+
+# tools/lsp/infer.omg
+#
+# What an expression holds, as far as that can be told from the text: that
+# `m` is a module, that `make_stack()` gives back a dict with `push` and `pop`,
+# that `self.dog` is a Dog. It never guesses. When it cannot tell, the answer
+# is none.
+#
+# A value is a dict {k: ...} with
+#
+#     proc      sym                     class     members (of analysis.omg)
+#     module    file                    instance  members
+#     dict      fields, frozen, open    type      type ("int", "string", ...)
+#
+# and what a name stands for is one with
+#
+#     sym       sym                     field     field, frozen
+#     builtin   doc                     reserved  name, doc
+#     raiser    name, doc               raw       name, doc
+#     missing   container, name: the container has no such key
+#
+# Expressions belong to a chunk, which knows its file. `space` gives the
+# modules: module_of(sym) and unit_lookup(file, name) of workspace.omg.
+
+import "analysis.omg" as analysis
+import "tree.omg" as tree
+import "words.omg" as words
+
+alloc DEEPEST := 10
+alloc MOST_LEVELS := 60         # names that are looked at because of each other
+alloc MOST_WORK := 300
+alloc WHOLE := 1 << 30
+
+# The types that say something about a value.
+alloc KINDS := freeze({None: "none", Bool: "bool", Int: "int", Float: "float", String: "string", List: "list", Bytes: "list", Dict: "dict"})
+
+alloc YES_NO := ["and", "or", "eq", "ne", "lt", "le", "gt", "ge", "in", "not_in", "is", "is_not"]
+alloc BITS := ["band", "bor", "bxor", "shl", "shr"]
+
+proc typed(type: String): Dict { return {k: "type", type: type} }
+proc is_type(v: Dict?, type: String): Bool { return v != none and v.k == "type" and v.type == type }
+
+proc same_shape(a: Dict, b: Dict): Bool {
+    if a.k != b.k { return false }
+    if a.k == "type" { return a.type == b.type }
+    if a.k == "proc" { return a.sym.id == b.sym.id }
+    if a.k == "module" { return a.file.path == b.file.path }
+    if a.k == "class" or a.k == "instance" { return a.members.sym.id == b.members.sym.id }
+    return true
+}
+
+# What a `return` of these statements gives.
+proc returns(statements: List, out: List) {
+    for s in statements {
+        alloc tag := s[0]
+        if tag == "return" {
+            append(out, s[3])
+        } elif tag == "if" {
+            returns(s[4][3], out)
+            alloc other := s[5]
+            loop other != none {
+                if other[0] == "block" {
+                    returns(other[3], out)
+                    break
+                }
+                returns(other[4][3], out)
+                other := other[5]
+            }
+        } elif tag == "for" {
+            returns(s[6][3], out)
+        } elif tag == "loop" {
+            returns(s[4][3], out)
+        } elif tag == "match" {
+            for arm in s[4] { returns(arm[4][3], out) }
+            if s[5] != none { returns(s[5][3], out) }
+        } elif tag == "try" {
+            returns(s[3][3], out)
+            for h in s[4] { returns(h[5][3], out) }
+            if s[5] != none { returns(s[5][3], out) }
+        }
+    }
+}
+
+# A short name for a value: "int", "module", "class Dog", "Dog".
+proc describe(v: Dict?): String? {
+    if v == none { return none }
+    if v.k == "type" { return v.type }
+    if v.k == "dict" { return v.frozen ? "frozen dict" : "dict" }
+    if v.k == "class" { return "class " + v.members.sym.name }
+    if v.k == "instance" { return v.members.sym.name }
+    return v.k
+}
+
+# One for each state of the world: what it remembers is wrong after a change.
+class Inference {
+    proc init(space) {
+        self.space := space
+        self.known := []            # procs whose results are kept in them
+        self.level := 0             # how many names are being looked at, each because of the one before
+        self.cut := WHOLE           # the lowest level of those that were met again meanwhile
+        self.work := 0              # how many results that took
+    }
+    # Trees that are gone must not live on in what is remembered.
+    proc forget() {
+        for sym in self.known { sym.gives := none }
+        self.known := []
+    }
+
+    # --- names ---
+
+    # What the target of a name (analysis.omg) stands for.
+    proc meaning(chunk, target: List): Dict? {
+        alloc what := target[0]
+        if what == "sym" { return {k: "sym", sym: target[1]} }
+        alloc name := target[1]
+        if what == "global" {
+            alloc globals := chunk.file.globals
+            return has_key(globals, name) ? {k: "sym", sym: globals[name].sym} : none
+        }
+        if what == "builtin" { return {k: "builtin", doc: words.BUILTINS[name]} }
+        if what == "raiser" { return {k: "raiser", name: name, doc: has_key(words.RAISERS, name) ? words.RAISERS[name] : none} }
+        if what == "reserved" { return {k: "reserved", name: name, doc: words.RESERVED[name]} }
+        if what == "raw" { return {k: "raw", name: name, doc: analysis.raw_op(name)} }
+        if what == "unresolved" {
+            alloc unit := self.space.unit_lookup(chunk.file, name)
+            return unit == none ? none : {k: "sym", sym: unit}
+        }
+        if what == "key" {
+            for p in target[1][3] {
+                if p[0] == "pair" and p[3][3] == target[2] {
+                    return {k: "field", field: analysis.Field(target[2], p[3], p[5], chunk), frozen: false}
+                }
+            }
+            return none
+        }
+        if what == "member" { return self.member(self.value(chunk, target[1], 0), target[2]) }
+        if what == "super_member" { return self.super_member(target[1], target[2], 0) }
+        return none
+    }
+
+    # --- classes ---
+
+    # What a class symbol has. It is known once its chunk has been walked.
+    proc members_of(sym) {
+        if sym.members == none { sym.chunk.file.found(sym.chunk) }
+        return sym.members
+    }
+    proc parent(members, depth: Int) {
+        if depth > DEEPEST or members.node[4] == none { return none }
+        alloc v := self.value(members.chunk, members.node[4], depth + 1)
+        return v != none and v.k == "class" ? v.members : none
+    }
+    # A class and those that it extends, each once.
+    proc line_of(members, depth: Int): List {
+        alloc out := []
+        alloc ids := []
+        loop members != none and not (members.sym.id in ids) {
+            append(out, members)
+            append(ids, members.sym.id)
+            members := self.parent(members, depth)
+            depth += 1
+        }
+        return out
+    }
+    # Does it extend something that could not be found out?
+    proc has_unknown_parent(line: List): Bool {
+        alloc last := line[-1]
+        return last.node[4] != none and self.parent(last, 0) == none
+    }
+    proc super_member(members, name: String, depth: Int): Dict? {
+        for one in self.line_of(members, depth)[1:] {
+            if has_key(one.methods, name) { return {k: "sym", sym: one.methods[name]} }
+        }
+        return none
+    }
+    proc method(members, name: String, depth: Int) {
+        for one in self.line_of(members, depth) { if has_key(one.methods, name) { return one.methods[name] } }
+        return none
+    }
+    # The parameters that a class takes: [the method init or none, is that certain?]
+    proc constructor(members, depth: Int): List {
+        alloc line := self.line_of(members, depth)
+        for one in line { if has_key(one.methods, "init") { return [one.methods["init"], true] } }
+        return [none, not self.has_unknown_parent(line)]
+    }
+    # All that a class has: {name: Sym}
+    proc statics(members): Dict {
+        alloc out := {}
+        for one in self.line_of(members, 0) { for name in one.statics { if not has_key(out, name) { out[name] := one.statics[name] } } }
+        return out
+    }
+    # All that an object has: [methods, fields with an `alloc`, other fields].
+    # Symbols, symbols and Fields.
+    proc of_instance(members): List {
+        alloc methods := {}
+        alloc declared := {}
+        alloc others := {}
+        for one in self.line_of(members, 0) {
+            for name in one.methods { if not has_key(methods, name) { methods[name] := one.methods[name] } }
+            for name in one.declared {
+                if not has_key(declared, name) and not has_key(methods, name) { declared[name] := one.declared[name] }
+            }
+            for name in one.fields {
+                if not has_key(declared, name) and not has_key(methods, name) and not has_key(others, name) { others[name] := one.fields[name] }
+            }
+        }
+        return [methods, declared, others]
+    }
+
+    # `container.name`
+    proc member(container: Dict?, name: String): Dict? {
+        if container == none { return none }
+        if container.k == "module" {
+            alloc globals := container.file.globals
+            if has_key(globals, name) and globals[name].exported != none { return {k: "sym", sym: globals[name].exported} }
+            return {k: "missing", container: container, name: name}
+        }
+        if container.k == "dict" {
+            if has_key(container.fields, name) { return {k: "field", field: container.fields[name], frozen: container.frozen} }
+            return container.open ? none : {k: "missing", container: container, name: name}
+        }
+        if container.k == "class" {
+            if name[:2] == "__" { return none }
+            alloc line := self.line_of(container.members, 0)
+            for one in line { if has_key(one.statics, name) { return {k: "sym", sym: one.statics[name]} } }
+            return self.has_unknown_parent(line) ? none : {k: "missing", container: container, name: name}
+        }
+        if container.k == "instance" {
+            for one in self.line_of(container.members, 0) {
+                if name != "init" and has_key(one.methods, name) { return {k: "sym", sym: one.methods[name]} }
+                if has_key(one.declared, name) { return {k: "sym", sym: one.declared[name]} }
+                if has_key(one.fields, name) { return {k: "field", field: one.fields[name], frozen: false} }
+            }
+        }
+        return none
+    }
+
+    # --- values ---
+
+    proc value_of(meaning: Dict?): Dict? {
+        if meaning == none { return none }
+        if meaning.k == "sym" { return self.value_of_sym(meaning.sym, 0) }
+        if meaning.k == "field" { return self.value_of_field(meaning.field, 0) }
+        if meaning.k == "reserved" { return typed(meaning.doc.type) }
+        return none
+    }
+    proc value_of_field(field, depth: Int): Dict? {
+        return field.value == none ? none : self.value(field.chunk, field.value, depth)
+    }
+
+    proc value_of_sym(sym, depth: Int): Dict? {
+        if depth > DEEPEST { return none }
+        if sym.busy > 0 { return self.met(sym) }
+        alloc kind := sym.kind
+        if kind == "proc" or kind == "method" { return {k: "proc", sym: sym} }
+        if kind == "class" {
+            alloc members := self.members_of(sym)
+            return members == none ? none : {k: "class", members: members}
+        }
+        if kind == "import" {
+            alloc file := self.space.module_of(sym)
+            return file == none ? none : {k: "module", file: file}
+        }
+        if kind == "except" { return typed("string") }
+        if kind == "param" { return self.value_of_type(sym.chunk, sym.typ, depth + 1) }
+        self.level += 1
+        sym.busy := self.level
+        alloc out := none
+        try {
+            if kind == "field" {
+                out := sym.value == none ? none : self.value(sym.chunk, sym.value, depth + 1)
+            } elif kind == "loopvar" {
+                out := self.value_of_item(sym, depth)
+            } else {
+                out := self.value_of_variable(sym, depth)
+            }
+        } finally {
+            sym.busy := 0
+            self.level -= 1
+        }
+        return out
+    }
+    # A name that is being looked at already: nothing more comes from it, but
+    # whoever asked for it on the way knows only half.
+    proc met(sym) {
+        if sym.busy < self.cut { self.cut := sym.busy }
+        return none
+    }
+
+    proc value_of_variable(sym, depth: Int): Dict? {
+        alloc v := sym.value == none ? none : self.value(sym.chunk, sym.value, depth + 1)
+        alloc writes := sym.writes
+        alloc fields := sym.fields
+        if sym.global {
+            alloc stored := sym.chunk.file.stored(sym.name)
+            writes := stored.writes
+            fields := stored.fields
+        }
+        if fields != none and length(fields) > 0 {
+            if v == none {
+                v := {k: "dict", fields: fields, frozen: false, open: true}
+            } elif v.k == "dict" {
+                v := {k: "dict", fields: {**v.fields, **fields, **v.fields}, frozen: v.frozen, open: v.open}
+            }
+        }
+        # One that is assigned again may hold anything.
+        if v != none and (v.k == "type" or v.k == "proc") and writes > 0 { v := none }
+        return v ?? self.value_of_type(sym.chunk, sym.typ, depth + 1)
+    }
+
+    proc value_of_item(sym, depth: Int): Dict? {
+        alloc iter := sym.iter
+        if iter == none { return none }
+        alloc chunk := sym.chunk
+        if sym.which != 0 {
+            alloc typ := self.type_written(chunk, iter)
+            if typ != none and length(typ[1][3]) == 1 {
+                alloc part := typ[1][3][0]
+                if part[5] != none and part[3] == (sym.which == 1 ? "Dict" : "List") { return self.value_of_type(typ[0], part[5], depth + 1) }
+            }
+        }
+        alloc over := self.value(chunk, iter, depth + 1)
+        if sym.which == 0 {
+            if over != none and over.k == "dict" { return typed("string") }
+            if is_type(over, "list") or is_type(over, "string") { return typed("int") }
+            return none
+        }
+        if sym.which < 0 and over != none and over.k == "dict" { return typed("string") }
+        if is_type(over, "string") { return typed("string") }
+        if iter[0] == "range" { return typed("int") }
+        if iter[0] == "list" and length(iter[3]) > 0 {
+            for item in iter[3] { if item[0] == "spread" { return none } }
+            alloc first := self.value(chunk, iter[3][0], depth + 1)
+            if first == none or first.k != "type" and first.k != "instance" { return none }
+            for item in iter[3][1:] {
+                alloc v := self.value(chunk, item, depth + 1)
+                if v == none or not same_shape(first, v) { return none }
+            }
+            return first
+        }
+        return none
+    }
+
+    # What a written type says: the kind, or the class whose members it has.
+    proc value_of_type(chunk, t: List?, depth: Int): Dict? {
+        if t == none { return none }
+        alloc several := length(t[3]) > 1
+        alloc parts := several ? [p for p in t[3] if p[3] != "None"] : t[3]
+        if length(parts) != 1 { return none }
+        alloc [_, _, _, kind, cls, _, optional] := parts[0]
+        if cls != none {
+            alloc v := self.value(chunk, cls, depth + 1)
+            return v != none and v.k == "class" ? {k: "instance", members: v.members} : none
+        }
+        if optional or several or kind == none or not has_key(KINDS, kind) { return none }
+        return typed(KINDS[kind])
+    }
+
+    # The type that is written for what a name holds or a call gives: [chunk, type].
+    proc type_written(chunk, e: List): List? {
+        if e[0] == "id" {
+            alloc sym := self.symbol(chunk, e)
+            return sym != none and sym.typ != none ? [sym.chunk, sym.typ] : none
+        }
+        if e[0] != "call" { return none }
+        alloc callee := self.value(chunk, e[3], 1)
+        if callee == none or callee.k != "proc" { return none }
+        alloc result := tree.result_of(callee.sym.node)
+        return result == none ? none : [callee.sym.chunk, result]
+    }
+
+    # The target of an id. It is there once its chunk has been walked.
+    proc target(chunk, e: List): List? {
+        if e[4] == none { chunk.file.found(chunk) }
+        return e[4]
+    }
+    proc symbol(chunk, e: List) {
+        alloc t := self.target(chunk, e)
+        if t == none { return none }
+        if t[0] == "sym" { return t[1] }
+        alloc globals := chunk.file.globals
+        return t[0] == "global" and has_key(globals, t[1]) ? globals[t[1]].sym : none
+    }
+
+    proc value(chunk, e: List, depth: Int): Dict? {
+        if depth > DEEPEST { return none }
+        alloc tag := e[0]
+        if tag == "id" {
+            alloc sym := self.symbol(chunk, e)
+            if sym != none { return self.value_of_sym(sym, depth + 1) }
+            alloc t := e[4]
+            if t == none { return none }
+            if t[0] == "reserved" { return typed(words.RESERVED[t[1]].type) }
+            if t[0] == "unresolved" {
+                alloc unit := self.space.unit_lookup(chunk.file, t[1])
+                return unit == none ? none : self.value_of_sym(unit, depth + 1)
+            }
+            return none
+        }
+        if tag == "num" { return typed(e[3] ? "float" : "int") }
+        if tag == "str" or tag == "fstr" { return typed("string") }
+        if tag == "bool" { return typed("bool") }
+        if tag == "none" { return typed("none") }
+        if tag == "list" or tag == "list_comp" or tag == "range" { return typed("list") }
+        if tag == "dict_comp" { return typed("dict") }
+        if tag == "spread" { return self.value(chunk, e[3], depth + 1) }
+        if tag == "anon_func" {
+            if e[7] == none { chunk.file.found(chunk) }
+            return e[7] == none ? none : {k: "proc", sym: e[7].sym}
+        }
+        if tag == "self" {
+            if e[3] == none { chunk.file.found(chunk) }
+            return e[3] == none ? none : {k: "instance", members: e[3]}
+        }
+        if tag == "dot" or tag == "index" and e[4][0] == "str" {
+            alloc what := self.member(self.value(chunk, e[3], depth + 1), e[4][3])
+            if what == none { return none }
+            if what.k == "sym" { return self.value_of_sym(what.sym, depth + 1) }
+            return what.k == "field" ? self.value_of_field(what.field, depth + 1) : none
+        }
+        if tag == "index" {
+            if is_type(self.value(chunk, e[3], depth + 1), "string") { return typed("string") }
+            alloc typ := self.type_written(chunk, e[3])
+            return typ != none and length(typ[1][3]) == 1 ? self.value_of_type(typ[0], typ[1][3][0][5], depth + 1) : none
+        }
+        if tag == "slice" {
+            alloc v := self.value(chunk, e[3], depth + 1)
+            return is_type(v, "string") or is_type(v, "list") ? v : none
+        }
+        if tag == "call" { return self.call(chunk, e, depth) }
+        if tag == "dict" { return self.dict(chunk, e, depth) }
+        if tag == "bin" { return self.computed(chunk, e[3], e[4], e[5], depth) }
+        if tag == "unary" {
+            if e[3] == "not" { return typed("bool") }
+            if e[3] == "bnot" { return typed("int") }
+            alloc v := self.value(chunk, e[4], depth + 1)
+            return is_type(v, "int") or is_type(v, "float") ? v : none
+        }
+        if tag == "ternary" {
+            alloc a := self.value(chunk, e[4], depth + 1)
+            alloc b := self.value(chunk, e[5], depth + 1)
+            return a != none and b != none and a.k != "dict" and same_shape(a, b) ? a : none
+        }
+        if tag == "coalesce" {
+            alloc a := self.value(chunk, e[3], depth + 1)
+            return a != none and not is_type(a, "none") ? a : self.value(chunk, e[4], depth + 1)
+        }
+        if tag == "super_call" {
+            if e[7] == none { chunk.file.found(chunk) }
+            alloc what := e[7] == none ? none : self.super_member(e[7], e[3][3], depth + 1)
+            return what == none ? none : self.result(what.sym, depth + 1)
+        }
+        return none
+    }
+
+    proc call(chunk, e: List, depth: Int): Dict? {
+        alloc callee := e[3]
+        if callee[0] == "id" {
+            alloc t := self.target(chunk, callee)
+            if t != none and t[0] == "builtin" {
+                alloc type := words.BUILTINS[t[1]].type
+                if length(e[4]) == 1 and (t[1] == "freeze" or t[1] == "abs") {
+                    alloc v := self.value(chunk, e[4][0], depth + 1)
+                    if t[1] == "abs" { return is_type(v, "int") or is_type(v, "float") ? v : none }
+                    return v != none and v.k == "dict" ? {**v, frozen: true} : typed("frozen dict")
+                }
+                return type == none or type in ["any", "never", "none", "number"] ? none : typed(type)
+            }
+        }
+        alloc v := self.value(chunk, callee, depth + 1)
+        if v == none { return none }
+        if v.k == "proc" { return self.result(v.sym, depth + 1) }
+        if v.k == "class" { return {k: "instance", members: v.members} }
+        if v.k == "instance" {
+            alloc method := self.method(v.members, "__call__", depth + 1)
+            if method != none { return self.result(method, depth + 1) }
+        }
+        return none
+    }
+
+    proc dict(chunk, e: List, depth: Int): Dict {
+        alloc fields := {}
+        alloc open := false
+        for p in e[3] {
+            if p[0] == "spread" {
+                alloc v := self.value(chunk, p[3], depth + 1)
+                if v != none and v.k == "dict" {
+                    for name in v.fields { fields[name] := v.fields[name] }
+                    if v.open { open := true }
+                } else {
+                    open := true
+                }
+            } else {
+                fields[p[3][3]] := analysis.Field(p[3][3], p[3], p[5], chunk)
+            }
+        }
+        return {k: "dict", fields: fields, frozen: false, open: open}
+    }
+
+    proc computed(chunk, op: String, left: List, right: List, depth: Int): Dict? {
+        if op in YES_NO { return typed("bool") }
+        if op == "div" { return typed("float") }
+        if op in BITS { return typed("int") }
+        alloc a := self.value(chunk, left, depth + 1)
+        alloc b := self.value(chunk, right, depth + 1)
+        if op == "add" {
+            if is_type(a, "string") or is_type(b, "string") { return typed("string") }
+            if is_type(a, "list") and is_type(b, "list") { return typed("list") }
+        }
+        alloc whole := is_type(a, "int") and is_type(b, "int")
+        if whole { return typed(op == "pow" and right[0] == "unary" and right[3] == "neg" ? "float" : "int") }
+        alloc numbers := (is_type(a, "int") or is_type(a, "float")) and (is_type(b, "int") or is_type(b, "float"))
+        return numbers ? typed("float") : none
+    }
+
+    # What a proc or method gives back, if every `return` that says anything agrees.
+    proc result(sym, depth: Int): Dict? {
+        if sym.gives != none { return sym.gives[0] }
+        if depth > DEEPEST or not (sym.node[0] in ["func", "anon_func", "method"]) { return none }
+        if sym.busy > 0 { return self.met(sym) }
+        if self.level >= MOST_LEVELS {
+            self.cut := 0
+            return none
+        }
+        # What it gives must not depend on who asks first. So it is worked out
+        # from the start, however deep the question is, and kept only if
+        # nothing above it was met on the way.
+        alloc before := self.cut
+        if self.level == 0 {
+            self.work := 0
+            before := WHOLE
+        }
+        self.work += 1
+        self.cut := WHOLE
+        self.level += 1
+        alloc level := self.level
+        sym.busy := level
+        alloc out := none
+        depth := 0
+        try {
+            alloc all := []
+            returns(tree.body_of(sym.node)[3], all)
+            alloc agreed := true
+            for e in all {
+                alloc v := self.value(sym.chunk, e, depth + 1)
+                if v == none {
+                    agreed := false
+                } elif out == none {
+                    out := v
+                } elif not same_shape(out, v) {
+                    agreed := false
+                }
+            }
+            # A proc that sometimes returns something without a name is still
+            # worth describing when the rest is an object.
+            if not agreed and out != none and out.k == "type" { out := none }
+            # A dict that is returned says more than `Dict` does.
+            if out == none or out.k != "dict" { out := self.value_of_type(sym.chunk, tree.result_of(sym.node), depth + 1) ?? out }
+        } finally {
+            sym.busy := 0
+            self.level -= 1
+        }
+        if self.cut >= level or level == 1 or self.work > MOST_WORK {
+            sym.gives := [out]
+            append(self.known, sym)
+            self.cut := before
+        } elif before < self.cut { self.cut := before }
+        return out
+    }
+}
