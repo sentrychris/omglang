@@ -1264,7 +1264,7 @@ after `z`, it does not know.
 | `matcher.omg` | 1,110 | The program for one, and the machine that runs it. |
 | `lib_regexp.omg` | 790 | `RegExp`, and what `match`, `replace` and `split` do with one. |
 | `collate.omg` | 210 | Which of two names comes first: `localeCompare()`. |
-| `lib_coll.omg`, `lib_typed.omg` | 1,970 | `Map`, `Set` and the weak ones, `Date`; `ArrayBuffer`, typed arrays, `DataView`, `TextEncoder`. |
+| `lib_coll.omg`, `dates.omg`, `lib_typed.omg` | 1,970 | `Map`, `Set` and the weak ones, `Date`; texts that are read as dates; `ArrayBuffer`, typed arrays, `DataView`, `TextEncoder`. |
 | `lib_iter.omg` | 320 | What every iterator can do: `map`, `filter`, `take` and so on. |
 | `lib_new.omg` | 560 | What came since 2023, such as `toSorted()`, `Object.groupBy()` and sets that are compared, and what is there for old pages. |
 | `lib_promise.omg` | 870 | Promises, `async`, timers and the queue of small tasks. |
@@ -1883,8 +1883,8 @@ Chromium's answer beside them.
 - **In JavaScript**: no `BigInt`, no `Intl`, no resizable or shared
   `ArrayBuffer`. An array has no holes, a string counts characters and not UTF-16
   units (so `.` in a regular expression without the flag `u` is a whole emoji),
-  and dates are in UTC. A proxy of a function traps calls and
-  `new` only. `eval` runs its text at the top level and does not see
+  and dates are in UTC. One item of an array cannot be made read-only, only the whole
+  array. `eval` runs its text at the top level and does not see
   the variables of the function that calls it. An error is known by its line, not by its column.
   Setting `arguments[0]` does not change the parameter. Many programs that
   the standard calls wrong are run all the same.
