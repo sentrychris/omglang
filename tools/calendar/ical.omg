@@ -1,0 +1,301 @@
+;;;omg
+
+# tools/calendar/ical.omg: files with events (.ics, iCalendar, RFC 5545)
+#
+#     alloc cals := ical.read(bytes)              # [{name: "VCALENDAR", props, kids}]
+#     for c in cals[0].kids { ... }               # VEVENT, VTIMEZONE, VTODO ...
+#     ical.words(c, "SUMMARY", "")                # a text
+#     ical.at(c, "DTSTART", zones)                # a time, see below
+#     ical.write(cal)                             # the text again
+#
+# What a program does not understand stays as it is and is written again: other programs and
+# servers put things there that somebody misses otherwise.
+#
+# A time is {wall, zone, day}: seconds on a clock (see repeat.omg), which clock ("" for the one of
+# wherever somebody is), and whether only the day counts.
+
+import "lines.omg" as lines
+import "zone.omg" as zone
+import "std/str" as str
+import "std/time" as time
+
+alloc DAY := 86400
+alloc DEEP := 20
+
+proc component(name) { return {name: name, props: [], kids: []} }
+
+# All that begins with BEGIN at the top. Of a file that is cut off there is what came.
+proc read(data) { return tree(lines.read(data)) }
+proc tree(all) {
+    alloc top := component("")
+    alloc open := [top]
+    for l in all {
+        if l.name == "BEGIN" {
+            alloc c := component(str.to_upper(str.trim(l.value)))
+            if length(open) <= DEEP { append(open[length(open) - 1].kids, c) }
+            append(open, c)
+        } elif l.name == "END" {
+            alloc name := str.to_upper(str.trim(l.value))
+            # an END that is missing, or one too many
+            alloc at := length(open) - 1
+            loop at > 0 and open[at].name != name { at -= 1 }
+            if at > 0 { list_truncate(open, at) }
+        } elif length(open) > 1 {
+            append(open[length(open) - 1].props, l)
+        }
+    }
+    return top.kids
+}
+
+proc write(c) {
+    alloc all := []
+    put(all, c)
+    return lines.write(all)
+}
+proc put(all, c) {
+    append(all, lines.line("BEGIN", c.name))
+    for l in c.props { append(all, l) }
+    for k in c.kids { put(all, k) }
+    append(all, lines.line("END", c.name))
+    return none
+}
+
+proc copy(c) { return {name: c.name, props: [{**l, params: {**l.params}} for l in c.props], kids: [copy(k) for k in c.kids]} }
+
+# === What is in one =========================================================
+
+proc first(c, name) {
+    for l in c.props { if l.name == name { return l } }
+    return none
+}
+proc all(c, name) { return [l for l in c.props if l.name == name] }
+proc has(c, name) { return first(c, name) != none }
+proc value(c, name, usual) {
+    alloc l := first(c, name)
+    return l == none ? usual : str.trim(l.value)
+}
+# One line in place of all with this name, or none of them for `l` none.
+proc set(c, name, l) {
+    alloc out := []
+    alloc done := l == none
+    for old in c.props {
+        if old.name != name { append(out, old) }
+        elif not done {
+            append(out, l)
+            done := true
+        }
+    }
+    if not done { append(out, l) }
+    c.props := out
+    return c
+}
+proc drop(c, name) { return set(c, name, none) }
+proc set_words(c, name, text) { return set(c, name, text == "" ? none : lines.line(name, text_out(text))) }
+
+# Text, with \n, \, and \; as what they mean.
+proc text_in(s) {
+    if not str.contains(s, "\\") { return s }
+    alloc parts := str.split(s, "\\")
+    alloc out := [parts[0]]
+    alloc i := 1
+    loop i < length(parts) {
+        alloc p := parts[i]
+        if p == "" {
+            # "\\" itself, or a last one that stands alone
+            append(out, "\\")
+            if i + 1 < length(parts) { append(out, parts[i + 1]) }
+            i += 2
+            continue
+        }
+        append(out, p[0] == "n" or p[0] == "N" ? "\n" + p[1:] : p[0] in ",;:\"" ? p : "\\" + p)
+        i += 1
+    }
+    return list_join(out, "")
+}
+proc text_out(s) {
+    for [c, by] in [["\\", "\\\\"], [";", "\\;"], [",", "\\,"], ["\r\n", "\\n"], ["\n", "\\n"], ["\r", "\\n"]] {
+        if str.contains(s, c) { s := str.replace_all(s, c, by) }
+    }
+    return s
+}
+proc words(c, name, usual) {
+    alloc l := first(c, name)
+    return l == none ? usual : text_in(l.value)
+}
+# The texts of a line that has several with commas between them, such as CATEGORIES.
+proc list_in(s) { return pieces(s, ",") }
+proc pieces(s, by) {
+    alloc out := []
+    alloc now := []
+    alloc parts := str.split(s, by)
+    for i, p in parts {
+        append(now, p)
+        # an odd number of \ in front of it: it belongs to the text
+        alloc n := 0
+        loop n < length(p) and p[length(p) - 1 - n] == "\\" { n += 1 }
+        if n % 2 == 0 or i == length(parts) - 1 {
+            append(out, text_in(list_join(now, by)))
+            now := []
+        }
+    }
+    return out
+}
+
+# === Times ==================================================================
+
+proc time_at(wall, zone, day) { return {wall: wall, zone: zone, day: day} }
+
+# The zones that a calendar describes: name -> id of zone.omg.
+proc zones_of(cal) {
+    alloc out := {}
+    for c in cal.kids {
+        if c.name != "VTIMEZONE" { continue }
+        alloc name := value(c, "TZID", "")
+        if name != "" { out[name] := zone.known(name, c) }
+    }
+    return out
+}
+
+# What a value says, or none when it is no time. `l` is the line that it is in.
+proc time_in(text, l, zones) {
+    alloc t := str.to_upper(str.trim(text))
+    alloc wall := zone.stamp(t)
+    if wall == none { return none }
+    if length(t) == 8 { return time_at(wall, "", true) }
+    if str.ends_with(t, "Z") { return time_at(wall, "UTC", false) }
+    alloc name := lines.param(l, "TZID", "")
+    return time_at(wall, name == "" ? "" : has_key(zones, name) and zones[name] != "" ? zones[name] : zone.known(name, none), false)
+}
+proc at(c, name, zones) {
+    alloc l := first(c, name)
+    return l == none ? none : time_in(l.value, l, zones)
+}
+# All times of the lines with this name: EXDATE and RDATE. A period is given as [time, end].
+proc times(c, name, zones) {
+    alloc out := []
+    for l in c.props {
+        if l.name != name { continue }
+        for text in str.split(l.value, ",") {
+            alloc slash := str_find(text, "/")
+            alloc from := time_in(slash < 0 ? text : text[:slash], l, zones)
+            if from == none { continue }
+            if slash < 0 { append(out, [from, none]) continue }
+            alloc rest := text[slash + 1:]
+            alloc long := duration(rest)
+            append(out, [from, long != none ? later(from, long) : time_in(rest, l, zones)])
+        }
+    }
+    return out
+}
+
+proc moment(t) { return zone.moment(t.wall, t.zone) }
+
+proc written(t) {
+    alloc s := zone.written(t.wall)
+    return t.day ? s[:8] : t.zone == "UTC" ? s + "Z" : s
+}
+# The line for a time. Its zone has to be described in the calendar as well: see add_zones().
+proc time_line(name, t) {
+    if t.day { return lines.with(name, {VALUE: ["DATE"]}, written(t)) }
+    if t.zone == "" or t.zone == "UTC" { return lines.line(name, written(t)) }
+    # a fixed offset has no name that others know
+    if t.zone[0] == "+" or t.zone[0] == "-" { return lines.line(name, written(time_at(moment(t) // 1000, "UTC", false))) }
+    return lines.with(name, {TZID: [zone.title(t.zone)]}, written(t))
+}
+proc utc(ms) { return written(time_at(ms // 1000, "UTC", false)) }
+
+# Puts a description of each zone into the calendar that is used and not described yet, and
+# takes away those that nobody uses.
+proc add_zones(cal) {
+    alloc used := {}
+    alloc first := none
+    proc look(c) {
+        for l in c.props {
+            alloc name := lines.param(l, "TZID", "")
+            if name == "" or l.name == "TZID" { continue }
+            alloc w := zone.stamp(str.trim(l.value))
+            if not has_key(used, name) or w != none and w < used[name] { used[name] := w ?? 0 }
+        }
+        for k in c.kids { if c.name != "VTIMEZONE" { look(k) } }
+    }
+    for c in cal.kids { if c.name != "VTIMEZONE" { look(c) } }
+    alloc zones := []
+    alloc there := {}
+    for c in cal.kids {
+        if c.name == "VTIMEZONE" and has_key(used, value(c, "TZID", "")) and not has_key(there, value(c, "TZID", "")) {
+            append(zones, c)
+            there[value(c, "TZID", "")] := true
+        }
+    }
+    for name, w in used {
+        alloc id := zone.known(name, none)
+        if not has_key(there, name) and id != "" {
+            alloc v := zone.described(id, w * 1000)
+            append(zones, {**v, props: [lines.line("TZID", name)]})
+        }
+    }
+    cal.kids := [*zones, *[c for c in cal.kids if c.name != "VTIMEZONE"]]
+    return cal
+}
+
+# "-PT1H30M", "P2D", "P1W" as {days, seconds}: days are days on the calendar, however long.
+proc duration(text) {
+    alloc t := str.to_upper(str.trim(text))
+    alloc sign := 1
+    if t[:1] == "-" or t[:1] == "+" {
+        if t[0] == "-" { sign := -1 }
+        t := t[1:]
+    }
+    if t[:1] != "P" or length(t) < 3 { return none }
+    alloc days := 0
+    alloc seconds := 0
+    alloc clock := false
+    alloc digits := ""
+    for c in t[1:] {
+        if c >= "0" and c <= "9" {
+            digits := digits + c
+            if length(digits) > 9 { return none }
+            continue
+        }
+        if c == "T" and digits == "" and not clock {
+            clock := true
+            continue
+        }
+        if digits == "" { return none }
+        alloc n := int(digits)
+        digits := ""
+        match c {
+            case "W" { days += n * 7 }
+            case "D" { days += n }
+            case "H" { seconds += n * 3600 }
+            case "M" { seconds += n * 60 }
+            case "S" { seconds += n }
+            else { return none }
+        }
+    }
+    return digits != "" ? none : {days: sign * days, seconds: sign * seconds}
+}
+proc duration_out(d) {
+    if d.days == 0 and d.seconds == 0 { return "PT0S" }
+    alloc back := d.days < 0 or d.seconds < 0
+    alloc days := abs(d.days)
+    alloc s := abs(d.seconds)
+    alloc out := back ? "-P" : "P"
+    if days > 0 and days % 7 == 0 and s == 0 { return f"{out}{days // 7}W" }
+    if days > 0 { out := out + f"{days}D" }
+    if s > 0 {
+        out := out + "T"
+        if s >= 3600 { out := out + f"{s // 3600}H" }
+        if s // 60 % 60 > 0 { out := out + f"{s // 60 % 60}M" }
+        if s % 60 > 0 { out := out + f"{s % 60}S" }
+    }
+    return out
+}
+# A time so much later: the days on the calendar, the seconds exactly so long, and `clock`, if
+# there is one, as many seconds on the clock.
+proc later(t, d) {
+    alloc w := t.wall + d.days * DAY + (has_key(d, "clock") ? d.clock : 0)
+    if d.seconds == 0 { return {**t, wall: w} }
+    if t.day { return {**t, wall: w + d.seconds // DAY * DAY} }
+    return {**t, wall: zone.wall(zone.moment(w, t.zone) + d.seconds * 1000, t.zone)}
+}
