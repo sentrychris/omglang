@@ -1442,6 +1442,19 @@ function _omg_stays_error(d) {
     omg_panic('TypeError', 'a ' + name + ' stays a ' + name + ', because its fields have types');
 }
 
+// Does the class c ask all of its fields that `old` asks? One that extends it does. One that got its
+// `__parent__` by hand has types of its own, or none.
+function _omg_types_cover(c, old) {
+    const types = old.__omg_gives, its = c.get('__types__');
+    if (types === its) return true;
+    for (const [name, tests] of types) {
+        const more = its instanceof Map ? its.get(name) : undefined;
+        if (!Array.isArray(tests)) continue;
+        if (!Array.isArray(more) || !tests.every((one, k) => more[k] !== undefined && one[0] === more[k][0] && one[2] === more[k][2])) return false;
+    }
+    return true;
+}
+
 // What d has that does not fit the types of its class c: [the text of the type, the value], or null.
 function _omg_types_bad(d, c) {
     const types = c.get('__types__');
@@ -1504,7 +1517,7 @@ function _omg_guard(d, name, v) {
         _omg_may_go(d, name);
     } else if (tests !== undefined) {
         const c = d.get(name);
-        if (c instanceof Map && c.__omg_gives !== undefined && !_omg_is_below(v, c)) _omg_stays_error(d);
+        if (c instanceof Map && c.__omg_gives !== undefined && !(_omg_is_below(v, c) && _omg_types_cover(v, c))) _omg_stays_error(d);
     }
     if (name === '__class__' && v instanceof Map && v.__omg_gives !== undefined) {
         // What d has must fit before it is an object of this class.
