@@ -414,6 +414,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `flex.omg`, `grid.omg`, `tables.omg` | 3,190 | Flex boxes, grids and tables. |
 | `align.omg`, `tracks.omg` | 620 | How room is shared out; columns, rows and lines of a grid. |
 | `columns.omg` | 650 | Text in columns: how high they are, and where what stands in them is cut. |
+| `initials.omg` | 170 | `::first-letter`: which signs belong to it, and a box for them. |
 | `rolls.omg` | 510 | Boxes that scroll: how much there is in them, how far each is moved, what sticks. |
 | `controls.omg` | 360 | How buttons, fields, menus, sliders and bars look, and how large they are. |
 | `menus.omg` | 200 | Which lines a menu has, and which of them are chosen. |
@@ -809,7 +810,7 @@ family, `:root`, `:scope`, `:empty`, `:not()`, `:is()`, `:where()`,
 (with `content`: texts, pictures, `attr()`, counters, quotation marks)
 and `::marker`, `::placeholder`, `::file-selector-button` (both with their
 older names, `::-webkit-input-placeholder` and `::-webkit-file-upload-button`),
-`::selection` (its two colours) and `::backdrop`. `selector()` in `@supports` and `CSS.supports()` in a
+`::selection` (its two colours), `::first-letter` and `::backdrop`; `::first-line` changes nothing. `selector()` in `@supports` and `CSS.supports()` in a
 script say what this browser knows. `:visited` is understood and never
 true, so that no page finds out where you have been. A selector that the
 standard calls wrong takes its whole rule with it, as it should: `a:foo, b`

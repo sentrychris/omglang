@@ -636,6 +636,12 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-subgrid-words.txt)" "$(br_page tests/browser/pages/js/subgrid-words.html)"
     assert_eq "styles of ::placeholder, ::file-selector-button and ::selection" \
         "$(tr -d '\r' < tests/browser/want/js-field-parts.txt)" "$(br_page tests/browser/pages/js/field-parts.html)"
+    assert_eq "::first-letter has a box of its own" \
+        "$(tr -d '\r' < tests/browser/want/js-first-letters.txt)" "$(br_page tests/browser/pages/js/first-letters.html)"
+    assert_eq "which signs belong to the first letter" \
+        "$(tr -d '\r' < tests/browser/want/js-first-signs.txt)" "$(br_page tests/browser/pages/js/first-signs.html)"
+    assert_eq "a first letter in a box of its own is still part of its text" \
+        "$(tr -d '\r' < tests/browser/want/js-first-chosen.txt)" "$(br_page tests/browser/pages/js/first-chosen.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
