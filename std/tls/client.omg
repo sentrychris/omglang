@@ -1,0 +1,420 @@
+;;;omg
+
+# std/tls/client.omg: the handshake as the one who begins it, TLS 1.3 (RFC 8446) and 1.2 (RFC 5246
+# with the modern additions). See engine.omg.
+
+import "std/crypto" as crypto
+import "engine.omg" as engine
+import "groups.omg" as groups
+import "words.omg" as words
+
+alloc _NOTHING := to_bytes([])
+alloc _RETRY := to_bytes([0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C])
+alloc _OLD := "the server only offers an old version of TLS or ciphers that are no longer safe"
+alloc _CHANGED := "someone on the way has changed the first messages"
+
+# Is this the address of a computer and not a name? Those are not sent as a name.
+proc is_address(host: String): Bool {
+    if ":" in host { return true }
+    alloc last := 0
+    for i, c in string_bytes(host) { if c == 46 and i < length(host) - 1 { last := i + 1 } }
+    alloc rest := string_bytes(host)[last:]
+    if length(rest) > 0 and rest[length(rest) - 1] == 46 { list_pop(rest) }
+    for c in rest { if c < 48 or c > 57 { return false } }
+    return true
+}
+
+# The answer of the authority in the message or extension that brings it, or none when it is of an
+# unknown kind.
+proc status_of(data: Bytes): Bytes? {
+    alloc r := words.Reader(data)
+    if r.n8() != 1 { return none }
+    return r.vec24()
+}
+
+# What a client begins with. `rules` decides who is trusted: rules.check(ders, host, staple) gives the
+# server's certificate as a Leaf (trust.omg) or raises, and then rules.why says why. When what it
+# gives has a proc `proven`, that is called once the server has shown that the certificate is its own.
+#
+#   protocols   what to talk about (ALPN), the best first
+#   identity    who we are, for servers that ask (identity.omg)
+#   sessions    where tickets are kept, to come back quicker (sessions.omg)
+class Client extends engine.Engine {
+    proc init(host: String, rules, options: Dict := {}) {
+        self._start("server", host == "" ? "" : host + ": ")
+        self._first := 1
+        # Chains of certificates can be long.
+        self._most_message := 0x40000
+        self.host := host
+        self._rules := rules
+        self._protocols := has_key(options, "protocols") ? options.protocols : []
+        self._identity := has_key(options, "identity") ? options.identity : none
+        self.tell := has_key(options, "tell") ? options.tell : none
+        self._versions := has_key(options, "versions") ? options.versions : [13, 12]
+        self._script := words.Script()
+        self._random := random_bytes(32)
+        self._session := random_bytes(32)
+        self._state := "hello"
+        self._cookie := none
+        self._wants := none             # what the server wants from us: [context, schemes]
+        self._ders := []
+        self._staple := none
+        self._leaf := none
+        self._scheme := 0
+        self._keys := {}                # our halves, by the number of their group
+        self._hello(13 in self._versions ? [groups.HYBRID, groups.X25519] : [])
+    }
+
+    proc _forget() {
+        for name in ["_script", "_rules", "_identity", "_keys", "_leaf", "_wants", "_ders", "_staple", "_cookie", "_secrets"] { self[name] := none }
+        return none
+    }
+
+    proc _half(group: Int): Dict {
+        alloc name := "" + group
+        if not has_key(self._keys, name) {
+            self._keys[name] := groups.offer(group, group == groups.HYBRID ? self._half(groups.X25519) : none)
+        }
+        return self._keys[name]
+    }
+
+    proc _hello(shares: [Int]) {
+        alloc ext := to_bytes([])
+        if self.host != "" and not is_address(self.host) {
+            alloc name := string_bytes(self.host)
+            if name[length(name) - 1] == 46 { list_pop(name) }
+            ext := ext + words.extension(0, words.vec16(to_bytes([0]) + words.vec16(name)))
+        }
+        # please send what your authority says about your certificate (OCSP)
+        ext := ext + words.extension(5, to_bytes([1, 0, 0, 0, 0]))
+        alloc new := 13 in self._versions
+        ext := ext + words.extension(10, words.vec16(words.numbers16(new ? groups.ORDER : groups.ORDER[1:])))
+        ext := ext + words.extension(11, to_bytes([1, 0]))
+        ext := ext + words.extension(13, words.vec16(words.numbers16(words.SCHEMES)))
+        if length(self._protocols) > 0 {
+            ext := ext + words.extension(16, words.vec16(words.joined([words.vec8(string_bytes(p)) for p in self._protocols])))
+        }
+        ext := ext + words.extension(23, _NOTHING)
+        if new { ext := ext + words.extension(43, words.vec8(words.numbers16([0x0300 + v - 9 for v in self._versions]))) }
+        if new { ext := ext + words.extension(51, words.vec16(words.joined([words.u16(group) + words.vec16(self._half(group).public) for group in shares]))) }
+        ext := ext + words.extension(0xFF01, to_bytes([0]))
+        if self._cookie != none { ext := ext + words.extension(44, self._cookie) }
+        self._say(1, to_bytes([3, 3]) + self._random + words.vec8(self._session) + words.vec16(words.numbers16([id for id in words.ORDER if words.suite(id).version in self._versions])) + to_bytes([1, 0]) + words.vec16(ext))
+        self._shares := shares
+        return none
+    }
+
+    # The next message, in the order in which they have to come.
+    proc _now(kind: Int, body: Bytes, raw: Bytes) {
+        match self._state {
+            case "hello" {
+                if kind != 2 { self._wrong(kind, "its hello") }
+                return self._server_hello(words.Reader(body), raw)
+            }
+            case "extensions" {
+                if kind != 8 { self._wrong(kind, "the encrypted extensions") }
+                self._script.add(raw)
+                alloc r := words.Reader(body)
+                alloc ext := words.extensions(r.vec16())
+                r.end_here()
+                for id in ext { if not (id in ["0", "10", "16"]) { self._broken(110, f"extension {id}, which was not asked for") } }
+                self._protocol(ext)
+                self._state := "certificate"
+            }
+            case "certificate" {
+                if kind == 13 and self._wants == none { return self._certificate_request(body, raw) }
+                if kind != 11 { self._fail(10, "the server sent no certificate", []) }
+                self._script.add(raw)
+                self._certificates(body)
+                self._state := "proof"
+            }
+            case "proof" {
+                if kind != 15 { self._wrong(kind, "the proof of the certificate") }
+                alloc r := words.Reader(body)
+                alloc scheme := r.n16()
+                alloc signature := r.vec16()
+                r.end_here()
+                self._believe(scheme, words.to_sign("server", self._script.sum()), signature)
+                self._script.add(raw)
+                self._state := "finished"
+            }
+            case "finished" {
+                if kind != 20 { self._wrong(kind, "the end of the handshake") }
+                self._finished(body, raw)
+            }
+            # TLS 1.2
+            case "certificate12" {
+                if kind != 11 { self._wrong(kind, "the certificate") }
+                self._script.add(raw)
+                alloc r := words.Reader(body)
+                alloc list := words.Reader(r.vec24())
+                r.end_here()
+                loop not list.over() { append(self._ders, list.vec24()) }
+                self._state := "key12"
+            }
+            case "key12" {
+                self._script.add(raw)
+                if kind == 22 and self._staple == none and self._stapled {
+                    self._stapled := false
+                    self._staple := status_of(body)
+                    return none
+                }
+                if kind != 12 { self._wrong(kind, "its key") }
+                self._key12(body)
+                self._state := "done12"
+            }
+            case "done12" {
+                self._script.add(raw)
+                if kind == 13 and self._wants == none {
+                    alloc r := words.Reader(body)
+                    r.vec8()
+                    self._wants := [_NOTHING, r.numbers16()]
+                    return none
+                }
+                if kind != 14 or length(body) != 0 { self._wrong(kind, "the end of its hello") }
+                self._answer12()
+                self._state := "finished12"
+            }
+            case "finished12" {
+                # a ticket for coming back, which was not asked for
+                if kind == 4 and self._rd == none and not self._ticket12 {
+                    self._ticket12 := true
+                    self._script.add(raw)
+                    return none
+                }
+                if kind != 20 or self._rd == none { self._broken(10, "no proper end of the handshake") }
+                if not crypto.constant_time_eq(body, words.prf(self._suite.hash, self._secrets, "server finished", self._script.sum(), 12)) { self._fail(51, _CHANGED, []) }
+                self._done()
+            }
+            else { self._wrong(kind, "nothing") }
+        }
+        return none
+    }
+
+    proc _wrong(kind: Int, what: String) { self._broken(10, f"message {kind} instead of {what}") }
+
+    proc _server_hello(r, raw: Bytes) {
+        alloc legacy := r.n16()
+        alloc random := r.take(32)
+        alloc session := r.vec8()
+        alloc id := r.n16()
+        alloc packed := r.n8()
+        alloc ext := r.over() ? {} : words.extensions(r.vec16())
+        r.end_here()
+        alloc version := legacy == 0x0303 ? 12 : 0
+        if has_key(ext, "43") { version := ext["43"] == [3, 4] ? 13 : 0 }
+        alloc suite := words.suite(id)
+        if not (version in self._versions) { version := 0 }
+        if version == 0 or suite == none { self._fail(version == 0 ? 70 : 47, _OLD, []) }
+        if suite.version != version { self._broken(47, "a cipher of another version") }
+        if packed != 0 { self._broken(47, "messages that are packed") }
+        alloc retry := random == _RETRY
+        if version == 13 {
+            if session != self._session { self._broken(47, "an answer to somebody else") }
+            for name in ext { if not (name in (retry ? ["43", "51", "44"] : ["43", "51"])) { self._broken(110, f"extension {name}, which was not asked for") } }
+            if self._suite != none and self._suite.name != suite.name { self._broken(47, "another cipher than it said before") }
+        } else {
+            if retry or self._retried { self._broken(47, "another version than it said before") }
+            for name in ext { if not (name in ["0", "5", "11", "16", "23", "65281"]) { self._broken(110, f"extension {name}, which was not asked for") } }
+            if has_key(ext, "65281") and ext["65281"] != [0] { self._broken(40, "a connection that is not new") }
+            if random[24:31] == string_bytes("DOWNGRD") and random[31] < 2 { self._fail(47, "someone on the way tried to force an older version of TLS", []) }
+        }
+        self._suite := suite
+        if retry { return self._again(ext, raw) }
+        self.version := version
+        self.info := {version: version == 13 ? "TLS 1.3" : "TLS 1.2", cipher: suite.name, protocol: none, certificate: none}
+        self._script.choose(suite.hash)
+        self._script.add(raw)
+        if version == 13 { return self._keys13(ext) }
+        self._server_random := random
+        self._ems := has_key(ext, "23")
+        self._stapled := has_key(ext, "5")
+        self._ticket12 := false
+        self._protocol(ext)
+        self._state := "certificate12"
+        return none
+    }
+
+    # The server wants our half for another group: say hello again.
+    proc _again(ext: Dict, raw: Bytes) {
+        if self._retried { self._broken(10, "it asks twice for another key") }
+        self._retried := true
+        alloc shares := self._shares
+        if has_key(ext, "51") {
+            alloc r := words.Reader(ext["51"])
+            alloc group := r.n16()
+            r.end_here()
+            if not (group in groups.ORDER) or group in self._shares { self._broken(47, "it asks for a key that was not offered") }
+            shares := [group]
+        } elif not has_key(ext, "44") { self._broken(47, "it asks for the same again") }
+        if has_key(ext, "44") {
+            self._cookie := ext["44"]
+            alloc r := words.Reader(self._cookie)
+            r.vec16()
+            r.end_here()
+        }
+        self._new_read_keys(none)
+        self._script.begin_again(self._suite.hash)
+        self._script.add(raw)
+        self._change()
+        self._hello(shares)
+        return none
+    }
+
+    proc _keys13(ext: Dict) {
+        if not has_key(ext, "51") { self._broken(109, "no key") }
+        alloc r := words.Reader(ext["51"])
+        alloc group := r.n16()
+        alloc theirs := r.vec16()
+        r.end_here()
+        if not (group in self._shares) { self._broken(47, "a key for a group that was not offered") }
+        alloc shared := groups.agree(self._half(group), theirs)
+        if shared == none { self._broken(47, "a key that cannot be one") }
+        self._secrets := words.handshake_secrets(self._suite.hash, shared, none, self._script.sum())
+        # The dummy that old boxes on the way expect. After it all of ours is sealed.
+        if not self._retried { self._change() }
+        self._new_write_keys(words.traffic(self._suite, self._secrets.client))
+        self._new_read_keys(words.traffic(self._suite, self._secrets.server))
+        self._keys := {}
+        self._state := "extensions"
+        return none
+    }
+
+    # What the server has chosen to talk about.
+    proc _protocol(ext: Dict) {
+        if not has_key(ext, "16") { return none }
+        alloc r := words.Reader(ext["16"])
+        alloc list := words.Reader(r.vec16())
+        r.end_here()
+        alloc name := list.vec8()
+        list.end_here()
+        for p in self._protocols { if string_bytes(p) == name { self.info.protocol := p } }
+        if self.info.protocol == none { self._broken(47, "a protocol that was not offered") }
+        return none
+    }
+
+    proc _certificate_request(body: Bytes, raw: Bytes) {
+        self._script.add(raw)
+        alloc r := words.Reader(body)
+        alloc context := r.vec8()
+        alloc ext := words.extensions(r.vec16())
+        r.end_here()
+        if not has_key(ext, "13") { self._broken(109, "it does not say how to sign") }
+        self._wants := [context, words.Reader(ext["13"]).numbers16()]
+        return none
+    }
+
+    proc _certificates(body: Bytes) {
+        alloc r := words.Reader(body)
+        if length(r.vec8()) != 0 { self._broken(47, "certificates that nobody asked for") }
+        alloc list := words.Reader(r.vec24())
+        r.end_here()
+        loop not list.over() {
+            append(self._ders, list.vec24())
+            alloc ext := words.extensions(list.vec16())
+            for id in ext { if id != "5" { self._broken(110, f"extension {id}, which was not asked for") } }
+            if has_key(ext, "5") and length(self._ders) == 1 { self._staple := status_of(ext["5"]) }
+        }
+        return none
+    }
+
+    # Is this the certificate of the server we want, and is it the server's own? `signed` is what it has
+    # signed for that.
+    proc _believe(scheme: Int, signed: Bytes, signature: Bytes) {
+        if length(self._ders) == 0 { self._fail(50, "the server sent no certificate", []) }
+        alloc rules := self._rules
+        alloc leaf := none
+        try { leaf := rules.check(self._ders, self.host, self._staple) } except e: NetError.Tls { self._no_trust(rules, e) }
+        self._prove(leaf, scheme, signed, signature)
+        if has_key(leaf, "proven") { try { leaf.proven() } except e: NetError.Tls { self._no_trust(rules, e) } }
+        self.info.certificate := self._ders[0]
+        self._kind := leaf.kind
+        return none
+    }
+
+    # The scheme for a server that wants to know who we are, or 0 when we have nothing for it.
+    proc _our_scheme(): Int {
+        if self._identity == none { return 0 }
+        for scheme in self._identity.schemes { if scheme in self._wants[1] and not (self.version == 13 and words.is_old_rsa(scheme)) { return scheme } }
+        return 0
+    }
+
+    proc _finished(body: Bytes, raw: Bytes) {
+        alloc hash := self._suite.hash
+        alloc s := self._secrets
+        if not crypto.constant_time_eq(body, words.finished(hash, s.server, self._script.sum())) { self._fail(51, _CHANGED, []) }
+        self._script.add(raw)
+        alloc data := words.data_secrets(hash, s.main, self._script.sum())
+        if self._wants != none {
+            alloc scheme := self._our_scheme()
+            alloc list := scheme == 0 ? _NOTHING : words.joined([words.vec24(der) + to_bytes([0, 0]) for der in self._identity.chain])
+            self._say(11, words.vec8(self._wants[0]) + words.vec24(list))
+            if scheme != 0 {
+                alloc signed := words.to_sign("client", self._script.sum())
+                self._say(15, words.u16(scheme) + words.vec16(self._identity.sign(scheme, signed)))
+            }
+        }
+        self._say(20, words.finished(hash, s.client, self._script.sum()))
+        self._wr_secret := data.client
+        self._rd_secret := data.server
+        self._new_write_keys(words.traffic(self._suite, data.client))
+        self._new_read_keys(words.traffic(self._suite, data.server))
+        return self._done()
+    }
+
+    proc _done() {
+        self.ready := true
+        self._vain := 0
+        return self._forget()
+    }
+
+    # --- TLS 1.2 -------------------------------------------------------------------------------------
+
+    proc _key12(body: Bytes) {
+        alloc r := words.Reader(body)
+        if r.n8() != 3 { self._broken(47, "a curve that was not offered") }
+        alloc group := r.n16()
+        if group == groups.HYBRID or not (group in groups.ORDER) { self._broken(47, "a curve that was not offered") }
+        alloc theirs := r.vec8()
+        alloc params := body[:r.at]
+        alloc scheme := r.n16()
+        alloc signature := r.vec16()
+        r.end_here()
+        self._believe(scheme, self._random + self._server_random + params, signature)
+        if words.family(self._kind) != self._suite.by { self._broken(47, "a certificate that does not go with its cipher") }
+        self._half12 := [group, theirs]
+        return none
+    }
+
+    proc _answer12() {
+        alloc hash := self._suite.hash
+        alloc scheme := 0
+        if self._wants != none {
+            scheme := self._our_scheme()
+            self._say(11, words.vec24(scheme == 0 ? _NOTHING : words.joined([words.vec24(der) for der in self._identity.chain])))
+        }
+        alloc [group, theirs] := self._half12
+        alloc ours := self._half(group)
+        alloc shared := groups.agree(ours, theirs)
+        if shared == none { self._broken(47, "a key that cannot be one") }
+        self._say(16, words.vec8(ours.public))
+        alloc main := self._ems ? words.prf(hash, shared, "extended master secret", self._script.sum(), 48) :
+            words.prf(hash, shared, "master secret", self._random + self._server_random, 48)
+        if scheme != 0 { self._say(15, words.u16(scheme) + words.vec16(self._identity.sign(scheme, self._script.all()))) }
+        alloc keys := words.keys12(self._suite, main, self._random, self._server_random)
+        self._secrets := main
+        self._change()
+        self._new_write_keys(keys.client)
+        self._rd_next := keys.server
+        self._say(20, words.prf(hash, main, "client finished", self._script.sum(), 12))
+        self._flush()
+        return none
+    }
+
+    # Nothing of the handshake may come sealed with the old keys, or in the clear, behind the change.
+    proc _changed() {
+        if self._state != "finished12" { self._broken(10, "a change of cipher at the wrong time") }
+        return none
+    }
+}

@@ -1,0 +1,270 @@
+;;;omg
+
+# std/tls/words.omg: the numbers that TLS has for ciphers, groups and signatures, how its
+# messages are put together and taken apart, and the keys that are made on the way.
+
+import "std/crypto" as crypto
+import "aead.omg" as aead
+
+# --- putting bytes together --------------------------------------------------------------
+
+proc u16(v: Int): Bytes { return to_bytes([(v >> 8) & 0xFF, v & 0xFF]) }
+proc u24(v: Int): Bytes { return to_bytes([(v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF]) }
+
+# Bytes with their number in front, in one, two or three bytes.
+proc vec8(b: Bytes): Bytes { return to_bytes([length(b)]) + b }
+proc vec16(b: Bytes): Bytes { return u16(length(b)) + b }
+proc vec24(b: Bytes): Bytes { return u24(length(b)) + b }
+
+proc extension(id: Int, data: Bytes): Bytes { return u16(id) + vec16(data) }
+
+proc numbers16(all: [Int]): Bytes {
+    alloc out := to_bytes([])
+    for v in all { out := out + u16(v) }
+    return out
+}
+
+proc joined(parts: List): Bytes {
+    if length(parts) == 1 { return parts[0] }
+    alloc size := 0
+    for b in parts { size += length(b) }
+    alloc out := bytes_repeat(0, size)
+    alloc at := 0
+    for b in parts {
+        bytes_copy(b, 0, out, at, length(b))
+        at += length(b)
+    }
+    return out
+}
+
+# --- and taking them apart ---------------------------------------------------------------
+
+# A message that is read from front to back. Where it is too short a TlsShort is raised,
+# which the engine takes for what it is: a message that breaks the rules.
+class Reader {
+    proc init(b: Bytes) {
+        self.b := b
+        self.at := 0
+        self.end := length(b)
+    }
+    proc over(): Bool { return self.at >= self.end }
+    proc left(): Int { return self.end - self.at }
+    proc take(n: Int): Bytes {
+        alloc from := self.at
+        if from + n > self.end { raise("TlsShort", "a message that is cut short") }
+        self.at := from + n
+        return self.b[from:from + n]
+    }
+    proc n8(): Int {
+        alloc at := self.at
+        if at + 1 > self.end { raise("TlsShort", "a message that is cut short") }
+        self.at := at + 1
+        return self.b[at]
+    }
+    proc n16(): Int { return self.n8() << 8 | self.n8() }
+    proc n24(): Int { return self.n8() << 16 | self.n8() << 8 | self.n8() }
+    proc vec8(): Bytes { return self.take(self.n8()) }
+    proc vec16(): Bytes { return self.take(self.n16()) }
+    proc vec24(): Bytes { return self.take(self.n24()) }
+    # A row of numbers with its length in front.
+    proc numbers16(): [Int] {
+        alloc r := Reader(self.vec16())
+        alloc out := []
+        loop not r.over() { append(out, r.n16()) }
+        return out
+    }
+    # Nothing may follow.
+    proc end_here() { if self.at != self.end { raise("TlsShort", "a message with something behind its end") } }
+}
+
+# The extensions of a message, {number: bytes}. The same one twice is against the rules.
+proc extensions(b: Bytes): Dict {
+    alloc r := Reader(b)
+    alloc out := {}
+    loop not r.over() {
+        alloc id := "" + r.n16()
+        alloc data := r.vec16()
+        if has_key(out, id) { raise("TlsShort", "the same extension twice") }
+        out[id] := data
+    }
+    return out
+}
+
+# --- ciphers -----------------------------------------------------------------------------
+
+# A suite: its name, the cipher, the bytes of its key, the hash, the version it belongs to,
+# and in TLS 1.2 the kind of certificate that goes with it.
+alloc _CHACHA := "ChaCha20-Poly1305"
+alloc SUITES := {
+    "4867": {name: _CHACHA, cipher: "chacha", key: 32, hash: "sha256", version: 13, by: ""},
+    "4865": {name: "AES-128-GCM", cipher: "aes", key: 16, hash: "sha256", version: 13, by: ""},
+    "4866": {name: "AES-256-GCM", cipher: "aes", key: 32, hash: "sha384", version: 13, by: ""},
+    "52393": {name: _CHACHA, cipher: "chacha", key: 32, hash: "sha256", version: 12, by: "ecdsa"},
+    "52392": {name: _CHACHA, cipher: "chacha", key: 32, hash: "sha256", version: 12, by: "rsa"},
+    "49195": {name: "AES-128-GCM", cipher: "aes", key: 16, hash: "sha256", version: 12, by: "ecdsa"},
+    "49199": {name: "AES-128-GCM", cipher: "aes", key: 16, hash: "sha256", version: 12, by: "rsa"},
+    "49196": {name: "AES-256-GCM", cipher: "aes", key: 32, hash: "sha384", version: 12, by: "ecdsa"},
+    "49200": {name: "AES-256-GCM", cipher: "aes", key: 32, hash: "sha384", version: 12, by: "rsa"}
+}
+# In the order in which we like them. ChaCha20 comes first: what it does in memory does not
+# depend on the key, and it is the faster one here.
+alloc ORDER := [0x1303, 0x1301, 0x1302, 0xCCA9, 0xCCA8, 0xC02B, 0xC02F, 0xC02C, 0xC030]
+
+proc suite(id: Int): Dict? {
+    alloc name := "" + id
+    return has_key(SUITES, name) ? SUITES[name] : none
+}
+
+# --- signatures --------------------------------------------------------------------------
+
+# ECDSA, Ed25519, RSA-PSS, and RSA as it was before (PKCS #1), which TLS 1.3 only has for
+# what authorities have signed.
+alloc SCHEMES := [0x0403, 0x0503, 0x0603, 0x0807, 0x0804, 0x0805, 0x0806, 0x0809, 0x080A, 0x080B, 0x0401, 0x0501, 0x0601]
+
+proc is_old_rsa(scheme: Int): Bool { return (scheme & 0xFF) == 1 and scheme < 0x0700 }
+
+# May a key of this kind sign with this scheme? In TLS 1.3 a curve goes with its hash.
+proc fits(kind: String, scheme: Int, version: Int): Bool {
+    if not (scheme in SCHEMES) { return false }
+    if kind == "rsa" { return scheme >= 0x0804 and scheme <= 0x080B and scheme != 0x0807 or version == 12 and is_old_rsa(scheme) }
+    if kind == "ed25519" { return scheme == 0x0807 }
+    if version == 12 { return scheme in [0x0403, 0x0503, 0x0603] }
+    return kind == "p256" and scheme == 0x0403 or kind == "p384" and scheme == 0x0503 or kind == "p521" and scheme == 0x0603
+}
+
+# Which suites of TLS 1.2 go with a kind of key, and with a scheme.
+proc family(kind: String): String { return kind == "rsa" ? "rsa" : "ecdsa" }
+proc family_of(scheme: Int): String { return scheme in [0x0403, 0x0503, 0x0603, 0x0807] ? "ecdsa" : "rsa" }
+
+# --- keys --------------------------------------------------------------------------------
+
+alloc _NOTHING := to_bytes([])
+
+# The names of TLS 1.3 for what a secret is made into (RFC 8446, 7.1). All that is asked for
+# is at most as long as the hash, so that one round of HKDF is enough.
+proc expand_label(hash: String, secret: Bytes, label: String, context: Bytes, count: Int): Bytes {
+    return _expand(crypto.Digest(hash, {key: secret}), label, context, count)
+}
+
+proc _expand(keyed, label: String, context: Bytes, count: Int): Bytes {
+    alloc name := string_bytes("tls13 " + label)
+    keyed.add(u16(count) + vec8(name) + vec8(context) + to_bytes([1]))
+    alloc all := keyed.end()
+    return count == length(all) ? all : all[:count]
+}
+
+# The keys of one direction: {c, iv, seq}.
+proc traffic(suite: Dict, secret: Bytes): Dict {
+    alloc keyed := crypto.Digest(suite.hash, {key: secret})
+    alloc iv := _expand(keyed.copy(), "iv", _NOTHING, 12)
+    return keys(suite, _expand(keyed, "key", _NOTHING, suite.key), iv)
+}
+
+proc keys(suite: Dict, key: Bytes, iv: Bytes): Dict { return {c: aead.new(suite.cipher, key), iv: iv, seq: 0} }
+
+# The secrets of TLS 1.3 while the handshake goes on: {client, server, main}. `shared` is what both
+# have agreed on, `before` what they had already from a connection before, `sum` the hash of both hellos.
+proc handshake_secrets(hash: String, shared: Bytes, before: Bytes?, sum: Bytes): Dict {
+    alloc size := length(sum)
+    alloc zeros := bytes_repeat(0, size)
+    alloc empty := crypto.hash(hash, _NOTHING)
+    alloc early := crypto.hkdf_extract(hash, zeros, before ?? zeros)
+    alloc secret := crypto.hkdf_extract(hash, expand_label(hash, early, "derived", empty, size), shared)
+    return {client: expand_label(hash, secret, "c hs traffic", sum, size), server: expand_label(hash, secret, "s hs traffic", sum, size),
+        main: crypto.hkdf_extract(hash, expand_label(hash, secret, "derived", empty, size), zeros)}
+}
+
+# And those after it. `sum` goes until the server's last message.
+proc data_secrets(hash: String, main: Bytes, sum: Bytes): Dict {
+    alloc size := length(sum)
+    return {client: expand_label(hash, main, "c ap traffic", sum, size), server: expand_label(hash, main, "s ap traffic", sum, size)}
+}
+
+# What is signed to show that a certificate is one's own; `who` is "server" or "client".
+proc to_sign(who: String, sum: Bytes): Bytes {
+    return bytes_repeat(32, 64) + string_bytes("TLS 1.3, " + who + " CertificateVerify") + to_bytes([0]) + sum
+}
+
+# The keys of TLS 1.2 for both directions: {client, server}.
+proc keys12(suite: Dict, main: Bytes, client_random: Bytes, server_random: Bytes): Dict {
+    alloc fixed := suite.cipher == "chacha" ? 12 : 4
+    alloc n: Int := suite.key
+    alloc block := prf(suite.hash, main, "key expansion", server_random + client_random, 2 * n + 2 * fixed)
+    return {client: keys(suite, block[:n], block[2 * n:2 * n + fixed]), server: keys(suite, block[n:2 * n], block[2 * n + fixed:])}
+}
+
+proc finished(hash: String, secret: Bytes, script: Bytes): Bytes {
+    alloc key := expand_label(hash, secret, "finished", _NOTHING, length(script))
+    return crypto.hmac(hash, key, script)
+}
+
+# The pseudo-random function of TLS 1.2.
+proc prf(hash: String, secret: Bytes, label: String, seed: Bytes, count: Int): Bytes {
+    seed := string_bytes(label) + seed
+    alloc begin := crypto.Digest(hash, {key: secret})
+    alloc out := to_bytes([])
+    alloc a := seed
+    loop length(out) < count {
+        alloc d := begin.copy()
+        d.add(a)
+        a := d.end()
+        d := begin.copy()
+        d.add(a)
+        d.add(seed)
+        out := out + d.end()
+    }
+    return out[:count]
+}
+
+# The 12 bytes that no two records of one key share: the fixed ones with the number of the
+# record mixed into them.
+proc nonce(iv: Bytes, seq: Int): Bytes {
+    alloc n := iv[:12]
+    alloc i := 0
+    loop i < 8 {
+        n[11 - i] := n[11 - i] ^ ((seq >> (i * 8)) & 0xFF)
+        i += 1
+    }
+    return n
+}
+
+proc put64(b: Bytes, at: Int, v: Int) {
+    alloc i := 0
+    loop i < 8 {
+        b[at + 7 - i] := (v >> (i * 8)) & 0xFF
+        i += 1
+    }
+    return true
+}
+
+# --- the messages until now --------------------------------------------------------------
+
+# What both sides have said. Its hash goes into the keys and the signatures; which one it
+# is comes out only with the answer to the first message.
+class Script {
+    proc init() {
+        self.parts := []
+        self.digest := none
+        self.hash := ""
+    }
+    proc add(raw: Bytes) {
+        append(self.parts, raw)
+        if self.digest != none { self.digest.add(raw) }
+    }
+    proc choose(hash: String) {
+        if self.digest != none { return none }
+        self.hash := hash
+        self.digest := crypto.Digest(hash)
+        for raw in self.parts { self.digest.add(raw) }
+        return none
+    }
+    # After a server has asked for another key, the hash of the first message stands for it.
+    proc begin_again(hash: String) {
+        alloc h := crypto.hash(hash, self.parts[0])
+        self.parts[0] := to_bytes([254, 0, 0, length(h)]) + h
+        return none
+    }
+    proc sum(): Bytes { return self.digest.end() }
+    proc all(): Bytes { return joined(self.parts) }
+}
+
