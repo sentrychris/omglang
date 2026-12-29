@@ -6,13 +6,15 @@
 #   mail 1734                             read this one
 #   mail -s "Backup is done" ada@example.org < report.txt
 #   mail -s "The photos" -a cat.jpg -a dog.jpg ada@example.org bob@example.org
+#   mail -E -s "The plan" ada@example.org < plan.txt      encrypted and signed
 #   mail -w "tea charles"                 those in which both words are
 #   mail -F                               look for new ones first
 #   mail -l                               the folders
 #
 # It works on the same mails as the window (omg-mail) and with the same accounts, which are set
-# up there. What is sent waits in the outbox until there is a line, and the postman sends it.
+# up there, and with the same keys. What is sent waits in the outbox until there is a line, and the postman sends it.
 
+import "../apps/documents/signatures.omg" as signatures
 import "../apps/files/kinds.omg" as kinds
 import "../desktop/settings.omg" as settings
 import "../unix/lib/cmd.omg" as cmd
@@ -21,16 +23,20 @@ import "lib/accounts.omg" as accounts
 import "lib/message.omg" as message
 import "lib/outbox.omg" as outbox
 import "lib/post.omg" as post
+import "lib/sealed.omg" as sealed
+import "lib/seals.omg" as seals
 import "lib/seek.omg" as seek
 import "lib/store.omg" as store
+import "lib/vault.omg" as vault
 import "lib/write.omg" as write
 import "reading.omg" as reading
+import "verdict.omg" as verdict
 import "words.omg" as words
 import "std/path" as path
 import "std/str" as str
 
 alloc USAGE := "[-A ACCOUNT] [-f FOLDER] [-n COUNT] [-w WORDS] [-Flu] [NUMBER...]
-       mail -s SUBJECT [-A ACCOUNT] [-c COPY] [-b HIDDEN] [-a FILE]... ADDRESS..."
+       mail -s SUBJECT [-A ACCOUNT] [-c COPY] [-b HIDDEN] [-a FILE]... [-ESP] ADDRESS..."
 
 # What a mail says must not do anything to the terminal, or look like something else.
 proc clean(text) {
@@ -91,6 +97,53 @@ proc people(word) {
     return out
 }
 
+# --- signed and encrypted mails ------------------------------------------------------------------
+
+proc keeper() { return vault.Keeper(signatures.folder(), proc() { return time_ms() // 1000 }) }      # time of day: keys have an end
+
+# What the keeper says to `what`, with the password of the user's key when it needs that. `locked` says of
+# an answer which key that is, or none. `hint`: what else could be done.
+proc work(k, what, b, locked, hint) {
+    loop true {
+        alloc [a, back] := k.work(what, b)
+        alloc key := locked(a)
+        if key == none { return [a, back] }
+        if not cmd.is_terminal(0) { cmd.fail("the password of your key is not in the keyring: omg-mail can keep it there" + hint) }
+        for i in 0..3 {
+            alloc said := secret.ask(f"Password of your key for {one_line(key.mails == [] ? key.name : key.mails[0])}: ")
+            if said == none { cmd.fail("without the password it stays locked") }
+            alloc why := k.work({"do": "unlock", print: key.print, password: said, keeps: false}, to_bytes([]))[0]
+            if not has_key(why, "why") { break }
+            if i == 2 { cmd.fail(one_line(why.why)) }
+            cmd.warn(one_line(why.why))
+        }
+    }
+}
+
+# How it is to be sent: see outbox.put_sealed(). none: as it is.
+proc how(o, a, k, to) {
+    if o.P > 0 { return none }
+    alloc all := k.work({"do": "own"}, to_bytes([]))[0]
+    if has_key(all, "why") { cmd.fail(all.why) }
+    alloc mine := [x for x in all.own if seals.is_his(x, a.address)]
+    alloc way := none
+    if o.E > 0 or a.locks {
+        alloc can := {}
+        for x in k.work({"do": "can", addresses: to}, to_bytes([]))[0].can { can[x.address] := x }
+        way := outbox.way(mine, can, [str.to_lower(x) for x in to], "pgp")
+        if o.E > 0 and way == none { cmd.fail(f"you have no key for {a.address}: omg-mail can make one") }
+        if way != none and way.missing != [] {
+            if o.E > 0 { cmd.fail(f"there is no key of {list_join(way.missing, ", ")}, so nothing was sent") }
+            way := none
+        }
+    }
+    alloc s := none
+    if o.S > 0 or a.sign or way != none { s := seals.signer(all.own, a.address, way == none ? "" : way.how) }
+    if o.S > 0 and s == none { cmd.fail(f"you have no key for {a.address} that can sign: omg-mail can make one") }
+    if way == none and s == none { return none }
+    return {how: way == none ? s.how : way.how, sign: s == none ? "" : s.print, locks: way != none}
+}
+
 proc send(o, a) {
     alloc m := {to: [], subject: o.s ?? "", text: "", files: []}
     for w in o.rest { m.to := m.to + people(w) }
@@ -106,15 +159,28 @@ proc send(o, a) {
     if cmd.is_terminal(0) { cmd.to_stderr("Write the mail, and end it with Ctrl+D on a line of its own:\n") }
     m.text := message.plain(cmd.all_of("-"))
     alloc box := store.Box(a.id)
-    alloc name := ""
-    try { name := outbox.put(box, a, m, []) } except e { cmd.fail(cmd.why(e)) }
+    alloc sealing := none
+    alloc k := none
+    if o.E > 0 or o.S > 0 or seals.are_there(signatures.folder()) {
+        k := keeper()
+        sealing := how(o, a, k, outbox.whom(m, ["to", "cc", "bcc"]))
+    }
+    try {
+        if sealing == none { outbox.put(box, a, m, []) } else {
+            outbox.put_sealed(box, a, m, [], sealing, proc(what, b, fn) {
+                alloc [said, back] := work(k, what, b, proc(x) { return has_key(x, "why") and x.why == "locked" ? x.key : none }, o.E > 0 or o.S > 0 ? "" : ", and with -P it is not signed")
+                return fn(said, back)
+            }, proc(why, answer) { if why != "" { raise(why) } })
+        }
+    } except e { cmd.fail(seals.why(e)) }
+    if k != none { k.close() }
     box.close()
     outbox.call(a, args).close()
     return none
 }
 
 proc main() {
-    alloc o := cmd.options("s:c:b:a:A:f:n:w:Flu", {words: "w", subject: "s", copy: "c", hidden: "b", attach: "a", account: "A", folder: "f", number: "n", fetch: "F", folders: "l", unread: "u"})
+    alloc o := cmd.options("s:c:b:a:A:f:n:w:FluESP", {encrypt: "E", sign: "S", plain: "P", words: "w", subject: "s", copy: "c", hidden: "b", attach: "a", account: "A", folder: "f", number: "n", fetch: "F", folders: "l", unread: "u"})
     alloc a := account(o.A)
     alloc writes := o.s != none
     for w in o.rest { if str.contains(w, "@") { writes := true } }
@@ -192,8 +258,20 @@ proc show(a, box, p, uid) {
         b := box.mail(p, uid)
         if b == none { cmd.fail(f"the mail {uid} could not be fetched: {st.why}") }
     }
+    alloc found := none
+    if sealed.looks(message.read(b)) != "" {
+        alloc f := box.folder(p)
+        alloc k := keeper()
+        # keys of people are not taken from spam
+        alloc [said, back] := work(k, {"do": "open", meets: f == none or not f.use in ["junk", "trash"]}, b, proc(x) { return has_key(x, "found") and x.found.why == "locked" ? x.found.key : none }, "")
+        k.close()
+        if has_key(said, "why") { cmd.fail(one_line(said.why)) }
+        found := said.found
+        b := back
+    }
     alloc m := message.read(b)
     alloc c := message.content(m)
+    if found != none and found.opened and found.locked { sealed.without_twice(c) }
     for name in ["From", "To", "Cc"] {
         alloc list := message.people(m, name)
         if list != [] { cmd.line(f"{name}: {one_line(list_join([words.long(x) for x in list], ", "))}") }
@@ -202,6 +280,11 @@ proc show(a, box, p, uid) {
     if when != none { cmd.line(f"Date: {words.at_length(when, settings.read(settings.file()).clock)}") }
     cmd.line(f"Subject: {one_line(message.said(m, "Subject"))}")
     for f in c.files { cmd.line(f"File: {one_line(message.name_of(f))} ({words.size(length(message.bytes(f)))})") }
+    if found != none {
+        alloc writers := message.people(m, "From")
+        alloc says := verdict.headline(found, writers == [] ? "" : writers[0].address)
+        if says != [] { cmd.line(f"Security: {one_line(says[1])}") }
+    }
     cmd.line("")
     cmd.line(clean(reading.in_words(c)))
     # read is read, also for the window and the server
