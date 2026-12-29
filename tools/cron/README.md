@@ -5,7 +5,8 @@ the computer: `/bin/crond`. People tell it what with the commands `crontab`,
 `at` and `batch` ([`tools/unix`](../unix/README.md)). How they are used is in
 the help: [Doing things at set times](../help/pages/en/guides/times.md),
 [crontab](../help/pages/en/commands/crontab.md),
-[at](../help/pages/en/commands/at.md).
+[at](../help/pages/en/commands/at.md). The window for all of it is
+[Planned tasks](../apps/planned/README.md).
 
 | | |
 | --- | --- |
@@ -14,7 +15,7 @@ the help: [Doing things at set times](../help/pages/en/guides/times.md),
 | [`moment.omg`](moment.omg) | reads the times of `at`: "4pm friday", "now + 20 minutes" |
 | [`runs.omg`](runs.omg) | what is being done now, and the log |
 | [`store.omg`](store.omg) | the files in `/var/spool/cron` |
-| [`ask.omg`](ask.omg) | how the commands talk to the service |
+| [`ask.omg`](ask.omg) | how the commands talk to the service; the window has [`link.omg`](../apps/planned/link.omg) |
 
 ## How it works
 

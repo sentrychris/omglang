@@ -209,6 +209,6 @@ batch now; echo "code $?"
 section "while it runs"
 echo "exec 2> /dev/null; trap 'echo told to end; exit 5' TERM; echo begun > $D/begun; while :; do sleep 0.05; done" | at -t 203503110905
 at_time "2035-03-11 09:05:00"; until_true 10 [ -e "$D/begun" ]; atq
-knock "$OMG_CRON"
+knock "$OMG_CRON" | sed "s|$D|DIR|g"
 stop; news 1; [ -e "$OMG_CRON" ] || echo "no socket any more"
 atq; echo "code $?"
