@@ -29,7 +29,7 @@ import "host.omg" as host
 import "known.omg" as known_of
 
 # From the service.
-alloc BEGIN := 1        # [devices, our name, our class, whether we rest, whether Caps Lock is on]
+alloc BEGIN := 1        # [our name, our class, whether we rest, whether Caps Lock is on]
 alloc EVENT := 2        # an event of the adapter
 alloc DATA := 3         # data from it, or for it
 alloc LOOK := 4         # [yes]
@@ -44,6 +44,7 @@ alloc LIGHTS := 12      # [caps]
 alloc KEY := 13         # [id, what it has in place of the key from now on]
 alloc PLAY := 14        # sound for headphones: the 17 letters of its address, and what stream.omg wants
 alloc LOUD := 15        # [id, volume]
+alloc KNOWN := 16       # [a device that we know], for each of them before BEGIN
 # From the other one.
 alloc READY := 32       # [why it could not give up its rights, or ""]
 alloc COMMAND := 33     # a command for the adapter
@@ -67,10 +68,10 @@ alloc WAYS := ["show", "compare", "type", "pin"]
 alloc STATES := ["away", "joins", "here"]
 alloc WORDS := 200                      # letters in a reason
 alloc NAME := 248                       # and in a name
-alloc SHAPE := 65536                    # bytes in what is to be remembered about a device
 alloc PLAYED := 1 << 16                 # bytes that wait there, and then sound is left out,
 alloc LATEST := 5000                    # ms that headphones can be late
 alloc HEARD := 1 << 20                  # bytes that wait for the other program, and then something is wrong
+alloc KEYS := 512                       # that go down or up at once: all of them, when a keyboard goes away
 alloc NEWS := 200                       # times that it can have something new about devices that are known. A device may get
                                         # another name or shape now and then, but each time goes to the disk
 
@@ -101,6 +102,8 @@ class Front {
         self.wanted := none             # whom a person wants to get to know,
         self.given := false             # and whether that has brought a device already
         self.news := 0
+        self.off := false               # they have thought better of it
+        self.got := none                # the device that came of it
         self.about := none
         self.over := false
     }
@@ -109,13 +112,12 @@ class Front {
 
     # `devices` as keep() has them.
     proc begin(devices, name, class_of_us, rests, caps) {
-        alloc all := []
         for d in devices {
             alloc hidden := self._hide(d.id, d.key)
             self._knows(d, hidden)
-            append(all, {**d, key: hidden})
+            self.talk.tell(KNOWN, [{**d, key: hidden}])
         }
-        return self.talk.tell(BEGIN, [all, name, class_of_us, rests, caps])
+        return self.talk.tell(BEGIN, [name, class_of_us, rests, caps])
     }
     # A key that came to nothing goes when there is the next one, but not that with which the device is known.
     proc _hide(id, key) {
@@ -133,9 +135,17 @@ class Front {
     proc pair(id) {
         self.wanted := id
         self.given := false
+        self.off := false
+        self.got := none
         return self.talk.tell(PAIR, [id])
     }
-    proc stop_pairing() { return self.wanted == none ? none : self.talk.tell(STOP, []) }
+    # From now on nothing is remembered, whatever the other one says and whenever it hears of this.
+    proc stop_pairing() {
+        if self.wanted == none { return none }
+        if not self.given { self.off := true }
+        self.given := true
+        return self.talk.tell(STOP, [])
+    }
     proc answer(what) { return self.talk.tell(ANSWER, [what]) }
     proc connect(id) { return self.talk.tell(CONNECT, [id]) }
     proc leave(id) { return self.talk.tell(LEAVE, [id]) }
@@ -197,7 +207,7 @@ class Front {
             case KEEP { return self._device(m[0]) }
             case CHANGED { return [_id(m[0]), halves.one_of(m[1], STATES), halves.number(m[2], -1, 100), halves.text(m[3], WORDS)] }
             case ACTED {
-                alloc keys := [[halves.number(k[0], 1, 255), halves.yes(k[1])] for k in halves.items(m[1], 64)]
+                alloc keys := [[halves.number(k[0], 1, 255), halves.yes(k[1])] for k in halves.items(m[1], KEYS)]
                 alloc [dx, dy, wheel, side] := [halves.number(m[i], -32767, 32767) for i in 2..6]
                 return [_id(m[0]), {keys: keys, dx: dx, dy: dy, wheel: wheel, side: side, buttons: halves.number(m[6], 0, 7)}]
             }
@@ -210,7 +220,7 @@ class Front {
     proc _device(d) {
         alloc out := {
             id: _id(d.id), kind: halves.one_of(d.kind, KINDS), name: halves.text(d.name, NAME), what: halves.one_of(d.what, SORTS), sure: halves.yes(d.sure),
-            shape: halves.binary(d.shape, 0, SHAPE), key: halves.binary(d.key, 16, 16),
+            shape: halves.binary(d.shape, 0, host.SHAPE), key: halves.binary(d.key, 16, 16),
         }
         if out.kind != "classic" {
             out.ediv := halves.number(d.ediv, 0, 65535)
@@ -237,7 +247,7 @@ class Front {
             case PAIRED {
                 if m[0] != self.wanted { return none }
                 self.wanted := none
-                return self.on.paired(m[0], m[1], m[2])
+                return self.off ? self.on.paired(m[0], "it was called off", "off") : self.on.paired(m[0], m[1], m[2])
             }
             case KEEP { return self._keep(m) }
             case CHANGED { return has_key(self.known, m[0]) ? self.on.changed(m[0], {state: m[1], battery: m[2], why: m[3]}) : none }
@@ -275,6 +285,7 @@ class Front {
         }
         if old != none { dict_delete(self.keys, old.hidden) }
         self.given := true
+        self.got := d
         self._knows(d, hidden)
         return self.on.keep(d)
     }
@@ -308,6 +319,7 @@ class Worker {
         self.talk := talk
         self.jobs := jobs_of.Jobs()
         self.host := none
+        self.known := []
         talk.tell(READY, [trouble[:WORDS]])
     }
     proc wait() { return self.jobs.wait() }
@@ -322,10 +334,11 @@ class Worker {
         match kind {
             case BEGIN {
                 self.host := host.Host(self, self, self.jobs)
-                self.host.rests := m[3]
-                self.host.lights := [m[4], false]
-                return self.host.begin([{**d, shape: length(d.shape) == 0 ? none : bytes_to_value(d.shape)} for d in m[0]], m[1], m[2])
+                self.host.rests := m[2]
+                self.host.lights := [m[3], false]
+                return self.host.begin(self.known, m[0], m[1])
             }
+            case KNOWN { return append(self.known, {**m[0], shape: length(m[0].shape) == 0 ? none : bytes_to_value(m[0].shape)}) }
             case LOOK { return h.look(m[0]) }
             case PAIR { return h.pair(m[0]) }
             case STOP { return h.stop_pairing() }
