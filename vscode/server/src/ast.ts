@@ -237,7 +237,7 @@ export interface ClassStmt extends StmtBase {
 export interface ReturnStmt extends StmtBase { type: 'return'; expr: Expr; implicit?: boolean }
 /** `except name: Kind | Kind { ... }`. Without kinds it takes every error. */
 export interface ExceptClause { name: Name | null; kinds: Name[]; body: Block }
-export interface TryStmt extends StmtBase { type: 'try'; body: Block; handlers: ExceptClause[]; finallyBody: Block | null }
+export interface TryStmt extends StmtBase { type: 'try'; body: Block; handlers: ExceptClause[]; finallyBody: Block | null; deferred?: boolean }
 
 export function isBlock(n: IfStmt | Block): n is Block {
     return (n as Block).stmts !== undefined;

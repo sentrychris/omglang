@@ -311,7 +311,7 @@ test('diagnostics: mistakes the compiler leaves for run time', () => {
     assert.deepEqual(problems(';;;omg\nproc f(a) {\n    return a\n}\nf := proc(a, b) { return a + b }\nemit f(1, 2)\n'), []);
     assert.deepEqual(problems(';;;omg\nalloc x := 1\nalloc x := 2\nemit x\n'), ['3 duplicate-alloc 1']);
     assert.deepEqual(problems(';;;omg\nreturn 1\n'), ['2 return-outside-proc 1']);
-    assert.deepEqual(problems(';;;omg\nbreak\n'), ['2 break-outside-loop 1']);
+    assert.deepEqual(problems(';;;omg\nbreak\n'), ['2 syntax 1']);
     assert.deepEqual(problems(';;;omg\ncount := 1\n'), ['2 undeclared-assignment 2']);
     assert.deepEqual(problems(';;;omg\nalloc total := 1\nemit totl\n'), ['3 undefined-name 2']);
     assert.deepEqual(problems(';;;omg\nemit length(1, 2)\n'), ['2 builtin-arity 2']);
@@ -643,7 +643,7 @@ test('wave 4: anonymous proc expressions', () => {
     // `break` inside anonymous proc does not see outer loop.
     assert.deepEqual(
         problems(';;;omg\nloop true {\n    alloc f := proc() {\n        break\n    }\n    emit f\n}\n'),
-        ['4 break-outside-loop 1']
+        ['4 syntax 1']
     );
 
     // Completion inside anonymous proc sees params and outer locals, not inside param list.
@@ -1423,4 +1423,23 @@ test('types: what is wrong is said as the compiler says it', () => {
     assert.match(first('class A { alloc x: Int := 1 }'), /fields of a class cannot have types/);
     assert.match(first('proc f(x := 1, y) { }'), /'y' needs a default value too/);
     assert.match(first('alloc x: Hat := none'), /'Hat' is not defined/);
+});
+
+test('defer: what the compiler takes and refuses', () => {
+    const says = (text: string): string[] => {
+        const a = new FileAnalysis('file:///defer.omg', ';;;omg\n' + text);
+        const all = [...a.syntaxErrors, ...a.diagnostics.filter((d) => d.severity === 'error')];
+        return all.map((e) => e.message.replace(/^SyntaxError: /, ''));
+    };
+    assert.deepEqual(says('proc f(x) {\n    alloc h := x\n    defer emit h\n    loop x > 0 {\n        defer { for i in 0..2 { break } }\n        x -= 1\n    }\n    return h\n}\ndefer f(1)\nemit f(2)\n'), []);
+    assert.deepEqual(says('alloc defer := [1]\nemit defer\ndefer[0] := 2\ndefer := 3\n'), []);
+    const nothing = "Nothing follows this 'defer' in its block, so it would run at once";
+    assert.deepEqual(says('proc f(x) { if x { defer emit 1 }\nemit 2 }\n'), [nothing]);
+    assert.deepEqual(says('emit 1\ndefer emit 2\n\n# end\n'), [nothing]);
+    assert.deepEqual(says('proc f() { defer { return 1 }\nemit 2 }\n'), ["'return' cannot lead out of a 'defer'"]);
+    assert.deepEqual(says('loop true { defer { if true { break } }\nemit 2 }\n'), ["'break' cannot lead out of a 'defer'"]);
+    assert.deepEqual(says('for i in 0..2 { defer { continue }\nemit 2 }\n'), ["'continue' cannot lead out of a 'defer'"]);
+    assert.deepEqual(says('defer alloc x := 1\nemit 2\n'), ["'alloc' cannot be deferred"]);
+    assert.deepEqual(says('defer defer emit 1\nemit 2\n'), ["'defer' cannot be deferred"]);
+    assert.deepEqual(says('proc f() { defer emit 1\n'), ["Unexpected token '<eof>'"]);
 });

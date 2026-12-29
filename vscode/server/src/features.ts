@@ -160,7 +160,7 @@ function chainBeforeTokens(toks: Token[], i: number): string[] | undefined {
 
 // ---- Completion -------------------------------------------------------------
 
-const STATEMENT_KEYWORDS = ['alloc', 'proc', 'class', 'if', 'match', 'loop', 'for', 'try', 'import', 'emit', 'facts', 'return', 'break', 'continue'];
+const STATEMENT_KEYWORDS = ['alloc', 'proc', 'class', 'if', 'match', 'loop', 'for', 'try', 'import', 'emit', 'facts', 'return', 'break', 'continue', 'defer'];
 const EXPRESSION_KEYWORDS = ['true', 'false', 'none', 'not', 'and', 'or', 'in', 'is', 'proc'];
 const DECLARING: ReadonlySet<string> = new Set(['ALLOC', 'FUNC', 'CLASS', 'FOR', 'EXCEPT', 'AS']);
 
