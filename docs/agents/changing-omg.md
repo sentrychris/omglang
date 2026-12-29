@@ -187,6 +187,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `regression` | specific old bugs |
 | `kept` | programs of released versions print what they printed, but for those listed with a reason ([ADR 83](../adr/0083-what-stays.md)) |
 | `spec` | the rules of the language in `docs/spec`, every example in four ways, and the grammar against the parser |
+| `long` | a server under load does not grow, and a program gets over it when files, disk or memory run out |
 | `cycles`, `memory` | the runtime of machine code: values that hold each other are freed, nothing is used after it was freed, nothing is left at the end |
 | `tools` | the programs in `tools/`, interpreted and built |
 | `http` | the HTTP server library against real requests |
