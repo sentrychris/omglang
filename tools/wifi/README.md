@@ -64,14 +64,14 @@ Other programs talk to the service on the socket `/run/wifi`, with a line of JSO
 - A network that was joined with a password is never joined without one, and one that was only seen with WPA3 not with less. Anybody can call their access point "Home".
 - With WPA3, and with WPA2 where the access point can do that, the frames that throw somebody out of a network are protected too (802.11w).
 - A network without a password is what it says: whoever is near can hear what programs do not encrypt themselves.
-- What comes through the air is taken apart by a program with checked memory. A mistake there ends the service, which starts again, and not the computer. The service runs as root, because it has to open the device and make a network card. It could give up more than it does.
+- What comes through the air is taken apart by a program with checked memory. It is a program of its own (`omg-wifi --station`), which runs as the user `wifi`, has five pipes open and [has given up all other rights](../../docs/adr/0050-what-strangers-send-has-no-rights.md). The service, which runs as root because it has to open the device, make a network card and keep the passwords, looks at everything that this program says before it does something with it. A mistake there ends that program, and the service begins again. It knows the password of the network that the computer is in, and no others.
 - A card inside the computer reads and writes the memory by itself, where the service tells it to. The service only tells it about the piece that the kernel has set aside for the two, but nothing holds the card to that: a card, or a program in it, that is broken or bad can reach all of the memory, as on every system that does not use the computer's IOMMU.
 
 ## How it works
 
 ```
-access point ))) adapter -USB- omg-usb-talk - omg-wifi - omg-tap - kernel: eth0, TCP/IP
-access point ))) card -PCI- omg-wifi - omg-tap - kernel: eth0, TCP/IP
+access point ))) adapter -USB- omg-usb-talk - omg-wifi - omg-wifi --station - omg-tap - kernel: eth0, TCP/IP
+access point ))) card -PCI- omg-wifi - omg-wifi --station - omg-tap - kernel: eth0, TCP/IP
 ```
 
 The way to a card is `/dev/bus/pci` ([`tools/lib/pci.omg`](../lib/pci.omg)): its registers, a piece of memory that both can reach, and a wait until it interrupts. When the service ends, however it ends, the kernel takes the card off the memory.
@@ -90,6 +90,7 @@ The way to a card is `/dev/bus/pci` ([`tools/lib/pci.omg`](../lib/pci.omg)): its
 | [`lib/ccmp.omg`](lib/ccmp.omg), [`lib/tkip.omg`](lib/tkip.omg) | The cipher, and the old one, only to open frames for everybody |
 | [`lib/heaps.omg`](lib/heaps.omg) | 802.11n: puts frames that come many at a time in order |
 | [`lib/rates.omg`](lib/rates.omg) | How fast to send, when the radio does not know it better |
+| [`lib/apart.omg`](lib/apart.omg) | The station as a program without rights: its two halves, and what they say to each other |
 | [`lib/adapter.omg`](lib/adapter.omg) | An adapter from the device to the network card, and which chips there are |
 | [`lib/mt7601.omg`](lib/mt7601.omg) | The MediaTek MT7601U. How it is switched on follows the driver `mtw` of OpenBSD |
 | [`lib/intel.omg`](lib/intel.omg) | Intel's cards. What they are told and when follows the drivers `iwx` of OpenBSD and `iwlwifi` of Linux, the parts under a BSD licence |

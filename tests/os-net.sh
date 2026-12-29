@@ -1195,6 +1195,8 @@ Connected with Home: channel 11, -45 dBm, WPA2 and WPA3. It sends at some Mbit/s
     "$(osn_said "$OSN_W/wifi.log" 's/^\[TERM\] \(omg-wifi: .*\|Connected.*\|[0-9] sent, [0-9]* answered\).*/\1/p' | sed 's/sends at [0-9]* /sends at some /')"
 assert_eq "as much as it can send in both directions at once does not stop it for good" "and after that 10 of 10 come back" \
     "$(osn_said "$OSN_W/wifi.log" 's/^\[TERM\] \(and after that .*\)/\1/p')"
+assert_eq "what reads the frames of strangers runs as a user of its own and has given up its rights" "Uid: 104
+Seccomp: 2" "$(osn_said "$OSN_W/wifi.log" 's/^\[TERM\] \(Uid:\|Seccomp:\)[[:space:]]*\([0-9]*\).*/\1 \2/p')"
 assert_eq "the access point hears of one that joins it, with new keys after a while" "has another password
 is in
 has new keys

@@ -98,3 +98,8 @@ ciphers stay in the program.
 How strongly such a card may send, so close to a person, only the maker of the computer knows,
 and has written it into the tables of the firmware. The service of the battery, `omg-power`,
 reads those tables already, so `omg-wifi` asks it and does not read them itself.
+
+## Later: two programs
+
+Since 29 December 2026 what reads the frames of strangers is a program of its own that has no
+rights: [decision 50](0050-what-strangers-send-has-no-rights.md).
