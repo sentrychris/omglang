@@ -91,7 +91,11 @@ weeks, after an update, or when the battery runs empty while it writes.
 - Touchpads on I2C other than the one above: only tried with
   [imitated ones](../../tools/touchpad/README.md#trying-it).
   `LOGS\TOUCHPAD.TXT` in the report has the description and the first messages of a real one.
-- No driver at all: disks behind Intel RST/VMD or RAID, USB 3 hubs at their full
+- Disks behind Intel's VMD, which many laptops with an Intel processor of the 11th generation or
+  later have switched on: only tried with
+  [an imitation](../../tools/os/README.md#disks-behind-intels-vmd). The log says `Intel VMD at` and
+  how many devices are behind it. If a computer stops there, `disks=off` gets past it.
+- No driver at all: volumes of a RAID, USB 3 hubs at their full
   speed, UASP, sound over HDMI, sound over USB on EHCI, OHCI and UHCI.
 
 ## Rules that are easy to break
@@ -211,7 +215,9 @@ out of memory does not use up those retries.
    were tried with imitated touchpads only: ask how they do on the first laptop.
 3. Sound over USB on the older controllers (transfers that keep time: `eh_open` and the others
    refuse kind 1), and interrupts for them instead of asking a hundred times a second.
-4. USB 3 hubs, Intel VMD, updates from the network.
+4. USB 3 hubs, updates from the network. A real VMD: the first laptop has one, switched off in
+   its settings. A [stick for a try](../../tools/os/stick/README.md) writes nothing to the disks, so it
+   can say what the driver finds there with VMD switched on.
 5. Scanners that want a password, copying (scan, then print), old printers that need a driver.
 6. Left out on purpose: writing to NTFS and to disks of Linux, shrinking partitions of others,
    installing beside another system on an MBR disk.

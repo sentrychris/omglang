@@ -767,6 +767,35 @@ else
         "rounds 3000 faults 0" "$old_out"
 fi
 
+# === Disks behind Intel's VMD ===============================================
+section "OMG-OS: what is behind a VMD"
+
+# A VMD is imitated, and behind it bridges and devices as the firmware may have left them.
+{
+    cat tests/raw/lib.omg tests/os/usb_around.omg
+    {
+        grep -h '^alloc \(PCI_\|pci_\|MSI\)' tools/os/kernel/hw_ext.omg tools/os/kernel/msi.omg tools/os/kernel/pci_files.omg
+        sed -nE '/^proc (pci_record|pci_entry_ptr)\(/,/^}/p' tools/os/kernel/hw_ext.omg
+        sed '/^proc pci_write32(/,/^}/d; /^# === DMA Memory/,$d' tools/os/kernel/pci.omg
+        sed -nE '/^proc (pci_capability|msi_aim)\(/,/^}/p' tools/os/kernel/msi.omg
+        sed -n '/^proc klog_digit(/,/^}/p' tools/os/kernel/klog.omg
+        sed '/^# A line for each: where it starts/,$d' tools/os/kernel/pcilist.omg
+        sed -nE '/^proc (pci_name|fmt_low)\(/,/^}/p' tools/os/kernel/pcilist.omg
+        cat tools/os/kernel/vmd.omg
+    } | sed 's/__peek32(/get32(/g; s/__poke32(/set32(/g'
+    cat tests/os/vmd.omg
+} > "$OS_W/vmd.omg"
+vmd_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/vmd.omg" "$OS_W/vmd" 2>&1)
+if [ "$(file_magic "$OS_W/vmd")" != 7f454c46 ]; then
+    fail "tests/os/vmd.omg builds" "$vmd_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/vmd.omg builds (not run here)"
+else
+    vmd_out=$("$OS_W/vmd" 3000 1 2>&1)
+    assert_contains "every device behind it is found once, has its place and its own interrupt" \
+        "rounds 3000 faults 0" "$vmd_out"
+fi
+
 # === Filters ================================================================
 section "OMG-OS: filters of sockets"
 
