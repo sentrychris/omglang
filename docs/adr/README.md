@@ -66,6 +66,7 @@ replaced it.
 | [60](0060-pages-of-documents.md) | Pages of PDF documents: written anew when they change, never when somebody has signed; the time comes from a service that the user names | accepted; built |
 | [61](0061-passwords-that-programs-keep.md) | Passwords that programs keep: in an encrypted file that opens with the login | accepted; built |
 | [62](0062-mails-are-read-from-the-disk.md) | Mails are read from the disk, and one process for each account talks to the server | accepted; built, tried with made-up servers, Dovecot and Postfix only |
+| [67](0067-signed-and-encrypted-mails.md) | Signed and encrypted mails: the first key from an address counts, and one process has the secrets | accepted; built, compared with GnuPG and openssl only |
 | [69](0069-the-high-tones-of-he-aac-are-left-out-of-builds.md) | The high tones of HE-AAC are in the repository and in no build by default | accepted by the coordinator, the owner has not decided; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
