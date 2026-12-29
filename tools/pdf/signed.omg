@@ -1,0 +1,542 @@
+;;;omg
+
+# tools/pdf/signed.omg
+#
+# The signatures in a document (ISO 32000, 12.8): who has signed it, whether the signature is
+# right, and what was done to the document after it.
+#
+#     for s in signed.of(d, password, known) { ... }
+#
+# Each of them is a dict:
+#     field     the name of its field, `page` and `box` where it is to be seen, or -1 and none
+#     state     "right"; "wrong": it is not for this document, or not by this key; "unknown":
+#               made in a way that nobody knows here, which `why` says
+#     only_time it says when the document was there, and not who agrees with it
+#     who       {name, organisation, mail, country} from the certificate, `by` the same of who has
+#               given it out, `print` its fingerprint, `der` all of it
+#     says      {name, reason, place}: what the signer has written there
+#     time      [year, month, day, hour, minute, second, minutes ahead of Greenwich or none], or none
+#     clock     who confirms that time, "" when it is only what the signer's own clock said. `sure`: is
+#               that one among `known`, or does one of those vouch for it?
+#     fits      was the certificate valid then? `people`: is it one for people who sign?
+#     weak      is the way it is made one that is no longer safe?
+#     trust     "known": its certificate is among `known`, "led": one of those that vouch for it, which
+#               is in `over`; "": nobody here knows whether the name is right
+#     whole     does it hold for all of the document? If not, `end` is how much of it, and `after`
+#               what was changed behind that: any of "filled", "notes", "signed", "other"; none
+#               when there was no time to find it out
+#     allows    what its author allows after it (12.8.2.2): 1 nothing, 2 filling in and signing,
+#               3 notes as well; 0 when it says nothing. `broken` when more than that was done.
+#
+# `known` are certificates, as bytes. Whether a certificate was taken back since is not checked:
+# that would need the network, and tell others who reads what.
+
+import "../browser/ciphers.omg" as ciphers
+import "../lib/asn1.omg" as asn1
+import "../lib/cms.omg" as cms
+import "../browser/pairs.omg" as pairs
+import "../browser/x509.omg" as x509
+import "../lib/clock.omg" as clock
+import "about.omg" as about
+import "document.omg" as document
+import "file.omg" as files
+import "looks.omg" as looks
+import "objects.omg" as objects
+import "words.omg" as words
+
+alloc MOST := 200                  # signatures that are looked at
+alloc LARGE := 4_000_000           # letters of one
+alloc LONG := 4000                 # milliseconds for finding out what was changed: a document may be
+                                   # large, and may have a hundred signatures
+
+proc of(d, password, known) {
+    alloc out := []
+    alloc start := clock_ms()
+    for f in fields(d) {
+        if length(out) >= MOST { break }
+        alloc s := {
+            field: f.name, page: -1, box: none, state: "unknown", why: "", who: none, by: none, print: "", der: none, says: {name: "", reason: "", place: ""},
+            only_time: d.file.at(f.v, "SubFilter") == "ETSI.RFC3161", time: none, clock: "", sure: false, fits: true, people: true, weak: false, trust: "", over: "", whole: false, end: 0, after: [], allows: 0, broken: false
+        }
+        try { _place(d, f, s) } except e { }
+        try { _read(d, f, s, known) } except e { s.why := "it is damaged" }
+        if s.state != "wrong" and not s.whole and s.end > 0 { s.after := clock_ms() - start < LONG ? after(d, password, s.end) : none }
+        alloc done := s.after ?? []
+        s.broken := s.allows == 1 and length(done) > 0 or s.allows == 2 and ("notes" in done or "other" in done) or s.allows == 3 and "other" in done
+        append(out, s)
+    }
+    return out
+}
+
+# All fields for signatures that have one: [{name, a: the field, v: the signature, held: its number}].
+proc fields(d) {
+    alloc file := d.file
+    alloc out := []
+    alloc list := file.at(looks.form_of(file), "Fields")
+    alloc todo := type_of(list) == 5 ? [[x, 0] for x in list] : []
+    alloc seen := {}
+    alloc steps := 0
+    loop length(todo) > 0 and steps < 200_000 {
+        steps += 1
+        alloc [x, deep] := list_pop(todo, 0)
+        if type_of(x) == 6 and x is objects.Ref {
+            if has_key(seen, x.num) { continue }
+            seen[x.num] := true
+        }
+        alloc a := none
+        try { a := file.get(x) } except e { }
+        if type_of(a) != 6 or deep > 20 { continue }
+        alloc v := file.at(a, "V")
+        if looks.given(file, a, "FT") == "Sig" and type_of(v) == 6 and v is not objects.Text and v is not objects.Stream {
+            append(out, {name: looks.full_name(file, a), a: a, v: v, held: a.V is objects.Ref ? a.V.num : x is objects.Ref ? x.num : -1})
+            continue
+        }
+        alloc kids := file.at(a, "Kids")
+        if type_of(kids) == 5 { for k in kids { append(todo, [k, deep + 1]) } }
+    }
+    return out
+}
+proc _place(d, f, s) {
+    alloc a := f.a
+    if d.file.at(a, "Subtype") != "Widget" {
+        alloc kids := d.file.at(a, "Kids")
+        a := type_of(kids) == 5 and length(kids) > 0 ? d.file.get(kids[0]) : a
+    }
+    alloc r := d.rect(d.file.at(a, "Rect"))
+    if r == none or r[2] - r[0] < 1 or r[3] - r[1] < 1 { return none }
+    if a.P is objects.Ref and has_key(d.numbers, a.P.num) {
+        s.page := d.numbers[a.P.num]
+        s.box := r
+    }
+    return none
+}
+
+# [what is signed, the signature]: only where the numbers leave out exactly the signature, and nothing
+# else. Else somebody could hide in that hole what was never signed.
+proc _parts(file, f, s) {
+    alloc r := file.at(f.v, "ByteRange")
+    if type_of(r) != 5 or length(r) != 4 { raise("numbers") }
+    alloc [a, n, c, m] := [file.get(x) for x in r]
+    for x in [a, n, c, m] { if type_of(x) != 2 or x < 0 { raise("numbers") } }
+    alloc b := file.b
+    if a != 0 or c <= n + 1 or c + m > file.size or b[n] != 60 or b[c - 1] != 62 or c - n > LARGE { raise("numbers") }
+    alloc digits := []
+    for i in n + 1..c - 1 {
+        alloc v := b[i]
+        alloc x := v >= 48 and v <= 57 ? v - 48 : v >= 65 and v <= 70 ? v - 55 : v >= 97 and v <= 102 ? v - 87 : -1
+        if x < 0 {
+            if objects.KIND[v] == 1 { continue }
+            raise("numbers")
+        }
+        append(digits, x)
+    }
+    if length(digits) % 2 == 1 { append(digits, 0) }
+    alloc sig := bytes_repeat(0, length(digits) // 2)
+    for i in 0..length(sig) { sig[i] := digits[i * 2] << 4 | digits[i * 2 + 1] }
+    # and it is the hole of this signature, not of another one
+    if f.held < 0 or f.held >= length(file.kind) or file.kind[f.held] != files.PLACE { raise("numbers") }
+    alloc from := file.begin_of(f.held)
+    if from < 0 or from > n or files.find(b, string_bytes("endobj"), from, c) >= 0 { raise("numbers") }
+    alloc said := file.at(f.v, "Contents")
+    if file.lock == none and (said is not objects.Text or said.b != sig) { raise("numbers") }
+    s.end := c + m
+    s.whole := true
+    for i in s.end..file.size { if objects.KIND[b[i]] != 1 { s.whole := false  break } }
+    return [b[:n] + b[c:s.end], sig]
+}
+
+proc _read(d, f, s, known) {
+    alloc file := d.file
+    alloc v := f.v
+    s.says := {name: words.of(file.at(v, "Name")), reason: words.of(file.at(v, "Reason")), place: words.of(file.at(v, "Location"))}
+    s.time := about.moment(words.of(file.at(v, "M")))
+    s.allows := looks.promised(file, v)
+    alloc parts := none
+    try { parts := _parts(file, f, s) } except e {
+        s.state := "wrong"
+        return none
+    }
+    alloc message := cms.of_bytes(parts[0])
+    alloc kind := file.at(v, "SubFilter")
+    alloc ders := []
+    alloc c := none
+    match kind {
+        case "adbe.pkcs7.detached", "ETSI.CAdES.detached", "adbe.pkcs7.sha1" {
+            alloc p := cms.read(parts[1])
+            if length(p.signers) != 1 { raise("signers") }
+            alloc one := p.signers[0]
+            ders := p.certs
+            c := cms.cert_of(one, ders)
+            if kind == "adbe.pkcs7.sha1" {
+                # the sum of the document is what is signed
+                if p.content != message.hash("sha1") {
+                    s.state := "wrong"
+                    s.why := "other"
+                } else { _judge(s, cms.problem(one, c, p.kind, cms.of_bytes(p.content))) }
+                s.weak := true
+            } else {
+                _judge(s, p.content == none ? cms.problem(one, c, p.kind, message) : "wrong")
+                s.weak := cms.is_weak(one, c)
+            }
+            alloc own := cms.attribute(one.attrs, cms.TIME)
+            if s.time == none and own != none {
+                alloc b := one.attrs[cms.TIME][0]
+                s.time := [*asn1.moment(b, asn1.first(b)), 0]
+            }
+            alloc stamp := cms.stamp(one)
+            if stamp != none {
+                _clock(s, stamp, known)
+            }
+        }
+        case "ETSI.RFC3161" {
+            # only that the document was there at that time
+            alloc stamp := cms.stamp_in(parts[1], message)
+            if stamp == none { s.state := "wrong" } else {
+                s.state := "right"
+                _clock(s, stamp, known)
+                c := stamp.cert
+                ders := stamp.certs
+            }
+        }
+        case "adbe.x509.rsa_sha1" {
+            alloc list := file.at(v, "Cert")
+            for x in type_of(list) == 5 ? list : [list] {
+                alloc t := file.get(x)
+                if t is objects.Text { append(ders, t.b) }
+            }
+            c := length(ders) > 0 ? x509.parse(ders[0]) : false
+            s.weak := true
+            if c == false { c := none } elif c.key_alg == "rsa" {
+                alloc sig := asn1.octets(parts[1], asn1.first(parts[1]))
+                _judge(s, pairs.old_check({n: _short(c.rsa_n), e: _short(c.rsa_e)}, "sha1", message.bytes(), sig) ? "" : "wrong")
+            }
+        }
+        else { s.why := "kind" }
+    }
+    if c == none { return none }
+    s.who := cms.person(c)
+    s.by := cms.issuer(c)
+    s.print := cms.fingerprint(c.der)
+    s.der := c.der
+    s.people := kind == "ETSI.RFC3161" or cms.is_for_people(c)
+    alloc at := s.time == none ? time_ms() // 1000 : _seconds(s.time)
+    s.fits := cms.is_valid(c, at)
+    if c.der in known { s.trust := "known" } else {
+        alloc up := cms.leads(c, ders, known, at)
+        if up != none {
+            s.trust := "led"
+            s.over := _called(cms.person(up.to))
+        }
+    }
+    return none
+}
+proc _clock(s, stamp, known) {
+    s.time := [*stamp.time, 0]
+    s.clock := _called(cms.person(stamp.cert))
+    s.sure := cms.leads(stamp.cert, stamp.certs, known, _seconds(s.time)) != none
+    return none
+}
+proc _judge(s, problem) {
+    s.state := problem == "" ? "right" : problem == "unknown" ? "unknown" : "wrong"
+    if problem == "unknown" { s.why := "kind" } elif problem != "" { s.why := problem }
+    return none
+}
+proc _short(b) {
+    alloc i := 0
+    loop i < length(b) - 1 and b[i] == 0 { i += 1 }
+    return b[i:]
+}
+proc _called(who) { return who.name != "" ? who.name : who.organisation }
+proc _seconds(t) { return (clock.days_of(t[0], t[1], t[2]) * 24 + t[3]) * 3600 + t[4] * 60 + t[5] - (t[6] ?? 0) * 60 }
+
+# --- what was changed after it ----------------------------------------------------------------------
+
+# Of a document of which the first `end` bytes were signed: those of "filled", "notes", "signed" and
+# "other" that hold. "other" is for everything that is none of the first three, and for when it is not
+# to be found out. [] when what stands there changes nothing.
+#
+# The numbers of the objects are compared: each that leads to other bytes than before is looked at.
+# What it is, is taken from the document that was signed, never from the one after it.
+proc after(d, password, end) {
+    try {
+        alloc old := document.open(d.file.b[:end])
+        if old.locked { old.unlock(password) }
+        alloc now := files.open(d.file.b)
+        if now.locked { now.unlock(password) }
+        if old.locked or now.locked { return ["other"] }
+        alloc out := After(old, now).all()
+        return old.file.repaired or now.repaired ? ["other"] : out
+    } except e { return ["other"] }
+}
+
+# What may be another one in an object, by what it is.
+alloc FREE_IN := {
+    root: ["AcroForm", "DSS", "Perms", "Extensions", "Metadata", "Version", "Type"],
+    form: ["Fields", "SigFlags", "DR", "DA", "NeedAppearances", "XFA"],
+    field: ["V", "AS", "AP", "I", "RV", "M", "MK", "DA", "Ff", "F", "Lock", "SV", "Kids", "Parent", "P", "StructParent"],
+    page: ["Annots", "Tabs", "StructParents"],
+}
+# Where the way from a page to what is seen on it does not lead.
+alloc BESIDE := ["Annots", "Parent", "B", "P", "StructParent", "StructParents", "Popup"]
+
+class After {
+    proc init(old, now) {
+        self.old := old
+        self.a := old.file
+        self.b := now
+        self.found := {}
+        self.roles := {}               # what the objects are that were there before
+        self.fixed := {}               # those that pages are made of
+        self.missing := {}             # those that something speaks of and that were not there
+    }
+    proc all() {
+        alloc a := self.a
+        alloc b := self.b
+        alloc root := a.trailer.Root
+        if root is not objects.Ref or b.trailer.Root is not objects.Ref or root.num != b.trailer.Root.num { return ["other"] }
+        for k in ["Encrypt"] { if not self.same(self.of(a.trailer, k), self.of(b.trailer, k), 0) { return ["other"] } }
+        self.name_all()
+        alloc others := []
+        for num in 0..length(b.kind) {
+            alloc was := num < length(a.kind) ? a.kind[num] : files.FREE
+            if was != files.FREE and not self.is_kept(num) or was == files.FREE and b.kind[num] != files.FREE { append(others, [num, was == files.FREE]) }
+        }
+        if length(others) == 0 { return [] }
+        self.follow()
+        for [num, new] in others {
+            if new {
+                # something that was there spoke of it all the time
+                if has_key(self.missing, num) { self.note("other") }
+            } else { self.look_at(num) }
+        }
+        return [k for k in ["filled", "notes", "signed", "other"] if has_key(self.found, k)]
+    }
+    # Does the last table lead to the same bytes as the one before?
+    proc is_kept(num) {
+        alloc a := self.a
+        alloc b := self.b
+        if num >= length(a.kind) or a.kind[num] != b.kind[num] or a.where[num] != b.where[num] or a.gen[num] != b.gen[num] { return false }
+        # in a stream of objects: that has to be the same one
+        return a.kind[num] != files.PACKED or a.where[num] == num or self.is_kept(a.where[num])
+    }
+    proc of(d, key) { return has_key(d, key) ? d[key] : none }
+    proc note(k) {
+        self.found[k] := true
+        return none
+    }
+
+    # --- what is what ---
+
+    proc role(v, name) {
+        if type_of(v) == 6 and v is objects.Ref and not has_key(self.roles, v.num) { self.roles[v.num] := name }
+        return none
+    }
+    proc name_all() {
+        alloc a := self.a
+        alloc root := self.old.root
+        self.role(a.trailer.Root, "root")
+        self.role(self.of(a.trailer, "Info"), "free")
+        for k in ["Metadata", "DSS", "Extensions", "Perms"] { self.role(self.of(root, k), "free") }
+        alloc form := a.at(root, "AcroForm")
+        if type_of(form) == 6 {
+            self.role(root.AcroForm, "form")
+            self.role(self.of(form, "Fields"), "free")
+            self.role(self.of(form, "DR"), "store")
+            alloc res := a.at(form, "DR")
+            if type_of(res) == 6 { for _, v in res { self.role(v, "store") } }
+        }
+        for p in self.old.pages { if p.ref >= 0 { self.role(objects.Ref(p.ref, 0), "page") } }
+        for [v, x] in _all_fields(a) { self.name_field(v, x) }
+        for p in self.old.pages {
+            self.role(self.of(p.d, "Annots"), "list")
+            alloc list := a.at(p.d, "Annots")
+            for v in type_of(list) == 5 ? list : [] {
+                alloc x := a.get(v)
+                if type_of(x) != 6 { continue }
+                if a.at(x, "Subtype") == "Widget" { self.name_field(v, x) } else {
+                    self.role(v, "note")
+                    self.role(self.of(x, "Popup"), "note")
+                    self.name_looks(x, "note")
+                }
+            }
+        }
+        return none
+    }
+    # What was signed already stays as it is. A place for a signature that is still empty may get one.
+    proc name_field(v, x) {
+        alloc sig := looks.given(self.a, x, "FT") == "Sig"
+        alloc done := sig and looks.given(self.a, x, "V") != none
+        self.role(v, done ? "signature" : sig ? "place" : "field")
+        self.role(self.of(x, "V"), done ? "signature" : "value")
+        return self.name_looks(x, done ? "signature" : sig ? "look of a place" : "look")
+    }
+    proc name_looks(x, name) {
+        self.role(self.of(x, "AP"), name)
+        alloc ap := self.a.at(x, "AP")
+        if type_of(ap) != 6 { return none }
+        for _, v in ap {
+            self.role(v, name)
+            alloc inner := self.a.get(v)
+            if type_of(inner) == 6 and inner is not objects.Stream { for _, w in inner { self.role(w, name) } }
+        }
+        return none
+    }
+    # What belongs to a page may be called a note or the look of a field as well, by somebody who wants
+    # to change it unseen. So all that pages lead to is gone through, and all that is spoken of.
+    proc follow() {
+        alloc todo := []
+        for p in self.old.pages {
+            for k, v in p.d { if not k in BESIDE { append(todo, v) } }
+            for _, v in p.resources { append(todo, v) }
+        }
+        alloc steps := 0
+        loop length(todo) > 0 {
+            alloc v := list_pop(todo)
+            if v is objects.Ref {
+                if has_key(self.fixed, v.num) or has_key(self.roles, v.num) and self.roles[v.num] in ["page", "root"] { continue }
+                self.fixed[v.num] := true
+                v := self.a.object(v.num)
+            }
+            self.inside(v, todo, true)
+        }
+        for num in 0..length(self.a.kind) {
+            if self.a.kind[num] == files.FREE { continue }
+            append(todo, self.a.object(num))
+            loop length(todo) > 0 {
+                alloc v := list_pop(todo)
+                if v is objects.Ref {
+                    if v.num >= length(self.a.kind) or self.a.kind[v.num] == files.FREE { self.missing[v.num] := true }
+                } else { self.inside(v, todo, false) }
+            }
+        }
+        return none
+    }
+    proc inside(v, todo, seen) {
+        if v is objects.Stream { v := v.d }
+        if type_of(v) == 5 { for x in v { if type_of(x) in [5, 6] { append(todo, x) } } } elif type_of(v) == 6 and v is not objects.Text and v is not objects.Ref {
+            for k, x in v { if type_of(x) in [5, 6] and not (seen and k in BESIDE) { append(todo, x) } }
+        }
+        return none
+    }
+
+    # --- what was done to it ---
+
+    proc look_at(num) {
+        alloc a := self.a.object(num)
+        alloc b := num < length(self.b.kind) and self.b.kind[num] != files.FREE ? self.b.object(num) : none
+        # many programs write what they have not changed once more
+        if self.same(a, b, 0) { return none }
+        alloc role := has_key(self.fixed, num) ? "" : self.role_of(num)
+        match role {
+            case "free" { return none }
+            case "value", "look" { return self.note("filled") }
+            case "look of a place" { return self.note("signed") }
+            case "note" { return self.note("notes") }
+            case "list" { return self.lists(a, b) }
+            case "store" { return self.only_more(a, b) }
+        }
+        # a table, or a stream of objects: those in it are looked at by themselves
+        if a is objects.Stream and self.a.at(a.d, "Type") in ["XRef", "ObjStm"] and not has_key(self.fixed, num) { return none }
+        if not role in ["root", "form", "field", "place", "page"] or not _is_dict(a) or not _is_dict(b) { return self.note("other") }
+        for k in {**a, **b} {
+            alloc x := self.of(a, k)
+            alloc y := self.of(b, k)
+            if self.same(x, y, 0) { continue }
+            if not k in FREE_IN[role == "place" ? "field" : role] { self.note("other") } elif role == "page" {
+                if k == "Annots" { self.lists(self.a.get(x), self.b.get(y)) }
+            } elif role == "root" { if k == "AcroForm" { self.forms(self.a.get(x), self.b.get(y)) } } elif role == "form" { self.form_key(k, x, y) } elif role == "place" { self.note("signed") } else {
+                self.note("filled")
+            }
+        }
+        return none
+    }
+    proc role_of(num) { return has_key(self.roles, num) ? self.roles[num] : "" }
+    proc forms(a, b) {
+        if a == none { a := {} }
+        if not _is_dict(a) or not _is_dict(b) { return self.note("other") }
+        for k in {**a, **b} {
+            alloc x := self.of(a, k)
+            alloc y := self.of(b, k)
+            if self.same(x, y, 0) { continue }
+            if k in FREE_IN.form { self.form_key(k, x, y) } else { self.note("other") }
+        }
+        return none
+    }
+    proc form_key(k, x, y) {
+        if k == "DR" { return self.only_more(self.a.get(x), self.b.get(y)) }
+        return k == "XFA" ? self.note("filled") : none
+    }
+    # Fonts for the fields may be added. Those that are there may be used by pages as well.
+    proc only_more(a, b) {
+        if a == none { return none }
+        if not _is_dict(a) or not _is_dict(b) { return self.note("other") }
+        for k, x in a {
+            if not has_key(b, k) { return self.note("other") }
+            alloc y := b[k]
+            if self.same(x, y, 0) { continue }
+            alloc p := self.a.get(x)
+            alloc q := self.b.get(y)
+            if not _is_dict(p) or not _is_dict(q) { return self.note("other") }
+            for j, v in p { if not has_key(q, j) or not self.same(v, q[j], 0) { return self.note("other") } }
+        }
+        return none
+    }
+    # What lies on a page: signatures, fields and notes that came or went.
+    proc lists(a, b) {
+        a := type_of(a) == 5 ? a : []
+        b := type_of(b) == 5 ? b : []
+        for [list, other, file, new] in [[a, b, self.a, false], [b, a, self.b, true]] {
+            alloc there := {}
+            for v in other { if v is objects.Ref { there[v.num] := true } }
+            for v in list {
+                if v is objects.Ref and has_key(there, v.num) { continue }
+                alloc x := file.get(v)
+                if type_of(x) != 6 { continue }
+                if v is not objects.Ref and length([1 for w in other if w is not objects.Ref and self.same(v, w, 0)]) > 0 { continue }
+                if file.at(x, "Subtype") != "Widget" { self.note("notes") } elif new and looks.given(file, x, "FT") == "Sig" { self.note("signed") } else { self.note("other") }
+            }
+        }
+        return none
+    }
+    # The same, without looking behind a Ref: what is there is looked at by itself.
+    proc same(a, b, depth) {
+        if depth > 50 { return false }
+        if type_of(a) in [2, 3] and type_of(b) in [2, 3] { return a == b }
+        if type_of(a) != type_of(b) { return false }
+        if type_of(a) == 5 {
+            if length(a) != length(b) { return false }
+            for i, x in a { if not self.same(x, b[i], depth + 1) { return false } }
+            return true
+        }
+        if type_of(a) != 6 { return a == b }
+        if a is objects.Ref or b is objects.Ref { return a is objects.Ref and b is objects.Ref and a.num == b.num }
+        if a is objects.Text or b is objects.Text { return a is objects.Text and b is objects.Text and a.b == b.b }
+        if a is objects.Stream or b is objects.Stream {
+            return a is objects.Stream and b is objects.Stream and self.same(a.d, b.d, depth + 1) and self.a.raw(a) == self.b.raw(b)
+        }
+        if length(a) != length(b) { return false }
+        for k, x in a { if not has_key(b, k) or not self.same(x, b[k], depth + 1) { return false } }
+        return true
+    }
+}
+proc _is_dict(v) { return type_of(v) == 6 and v is not objects.Stream and v is not objects.Text and v is not objects.Ref }
+# All fields and their places: [[Ref, the field]].
+proc _all_fields(file) {
+    alloc out := []
+    alloc list := file.at(looks.form_of(file), "Fields")
+    alloc todo := type_of(list) == 5 ? [[x, 0] for x in list] : []
+    alloc seen := {}
+    loop length(todo) > 0 and length(out) < 200_000 {
+        alloc [x, deep] := list_pop(todo)
+        if x is objects.Ref {
+            if has_key(seen, x.num) { continue }
+            seen[x.num] := true
+        }
+        alloc a := file.get(x)
+        if type_of(a) != 6 or deep > 20 { continue }
+        append(out, [x, a])
+        alloc kids := file.at(a, "Kids")
+        if type_of(kids) == 5 { for k in kids { append(todo, [k, deep + 1]) } }
+    }
+    return out
+}

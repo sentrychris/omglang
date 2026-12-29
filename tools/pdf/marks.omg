@@ -1,0 +1,635 @@
+;;;omg
+
+# tools/pdf/marks.omg
+#
+# Notes that readers put on a page (ISO 32000, 12.5.6): text that is highlighted,
+# underlined or struck out, small sheets with a text, words and lines written on the page.
+# Reads those of everybody, and writes, changes and removes them.
+#
+#     alloc m := marks.of(d)
+#     for n in m.list { ... }                       # see Mark
+#     alloc n := m.add(0, {kind: "highlight", quads: [[...]], color: 0xFFE14D, says: "", by: "Ada"})
+#     m.add(0, {kind: "note", at: [100, 700], color: 0xFFE14D, says: "Who says so?", by: "Ada"})
+#     m.add(0, {kind: "text", at: [100, 700], turn: 0, size: 12.0, color: 0, says: "Paid", by: "Ada"})
+#     m.add(0, {kind: "ink", lines: [[x, y, x, y, ...]], wide: 2.0, color: 0xD02020, says: "", by: "Ada"})
+#     m.change(n, {says: "..."})                    # or {color: ...}, {move: [dx, dy]}, {line: [x, y, ...]}
+#     m.remove(n)
+#     m.undo()                                      # and m.redo()
+#
+# Places are in the numbers of the page: points from the lower left, as Page.matrix() takes
+# them. All that change something return the marks that look different now.
+#
+# Every mark brings its look with it, so that all programs show the same. changes.omg
+# takes the changes together with those of a form, and writes the document.
+
+import "embed.omg" as embed
+import "functions.omg" as functions
+import "looks.omg" as looks
+import "notes.omg" as notes
+import "objects.omg" as objects
+import "words.omg" as words
+import "write.omg" as write
+import "../lib/clock.omg" as clock
+
+alloc KINDS := {
+    Highlight: "highlight", Underline: "underline", Squiggly: "wave", StrikeOut: "strike",
+    Text: "note", FreeText: "text", Ink: "ink",
+    Square: "other", Circle: "other", Line: "other", Polygon: "other", PolyLine: "other", Caret: "other", Stamp: "other", FileAttachment: "other"
+}
+alloc OVER_TEXT := ["highlight", "underline", "wave", "strike"]
+alloc SHEET := 20.0                # how large the sign of a note is
+alloc PAD := 2.0                   # between a text and the edge of its box
+alloc EDGE := 6.0                  # and between that and the edge of the page
+alloc MOST := 100_000              # of all pages
+alloc POINTS := 100_000            # numbers of one line that is drawn
+
+# What it says when notes cannot be written.
+alloc CLOSED := "The author of this document does not allow notes to be written in it."
+
+class Mark {
+    proc init(a, v, page, kind) {
+        self.a := a                # its dictionary
+        self.v := v                # what stands for it in the list of the page
+        self.num := type_of(v) == 6 and v is objects.Ref ? v.num : -1
+        self.page := page          # counted from 0
+        self.kind := kind          # "highlight", "underline", "wave", "strike", "note", "text", "ink" or "other"
+        self.id := 0
+        self.to := -1              # the one that it answers
+        self.gone := false
+        self.look := none          # the drawing that was made here
+        self.made := false         # it was not in the file
+    }
+}
+
+proc of(d) { return Marks(d) }
+
+class Marks {
+    proc init(d) {
+        self.d := d
+        self.file := d.file
+        self.list := []
+        self.steps := []           # what was done: {id, was, now}, see kept()
+        self.undone := []
+        self.serial := 0
+        self.closed := not write.can(d.file) or d.file.lock != none and not d.file.lock.allows().note or looks.allowed(d.file) in [1, 2]
+        self.e := embed.Embedder(proc(v) { return d.file.add(v) })
+        self.now := proc() { return time_ms() }
+        self.areas := []           # [page, box] of all that looks different; for whoever empties it
+        for i in 0..length(d.pages) {
+            try { self.gather(i) } except e { }
+        }
+        alloc of_num := {}
+        for m in self.list { if m.num >= 0 { of_num[m.num] := m.id } }
+        for m in self.list {
+            alloc to := has_key(m.a, "IRT") ? m.a.IRT : none
+            if type_of(to) == 6 and to is objects.Ref and has_key(of_num, to.num) and of_num[to.num] != m.id { m.to := of_num[to.num] }
+        }
+    }
+    proc gather(n) {
+        alloc file := self.file
+        alloc page := self.d.pages[n]
+        if not has_key(page.d, "Annots") { return none }
+        alloc list := file.at(page.d, "Annots")
+        if type_of(list) != 5 { return none }
+        for v in list {
+            if length(self.list) >= MOST { return none }
+            try {
+                alloc a := file.get(v)
+                if type_of(a) != 6 or a is objects.Stream { continue }
+                alloc kind := file.at(a, "Subtype")
+                alloc bits := file.at(a, "F")
+                if type_of(kind) != 4 or not has_key(KINDS, kind) or type_of(bits) == 2 and (bits & 2) != 0 { continue }
+                self.take(Mark(a, v, n, KINDS[kind]))
+            } except e { }
+        }
+        return none
+    }
+    proc take(m) {
+        m.id := length(self.list)
+        append(self.list, m)
+        return m
+    }
+
+    # --- what one is ---
+
+    # Its box, [x0, y0, x1, y1].
+    proc box(m) {
+        alloc r := self.d.rect(self.file.at(m.a, "Rect"))
+        if r != none { return r }
+        alloc at := functions.numbers(self.file, self.file.at(m.a, "Rect"))
+        return at != none and length(at) >= 4 ? [at[0] + 0.0, at[1] + 0.0, at[0] + SHEET, at[1] + SHEET] : none
+    }
+    # The box in which it is seen: see notes.upright().
+    proc seen(m) {
+        alloc r := self.box(m)
+        alloc by := r == none ? none : notes.upright(self.file, m.a, r, self.d.pages[m.page].turn)
+        return by == none ? r : notes.moved_box(by, r)
+    }
+    # The parts of the page that it covers.
+    proc boxes(m) {
+        alloc file := self.file
+        alloc out := []
+        if m.kind in OVER_TEXT {
+            for q in self.quads(m) {
+                alloc [x0, x1] := functions.ends([q[0], q[2], q[4], q[6]])
+                alloc [y0, y1] := functions.ends([q[1], q[3], q[5], q[7]])
+                append(out, [x0, y0, x1, y1])
+            }
+        }
+        if m.kind == "ink" {
+            # eight points at a time: what lies beside the line does not belong to it
+            for l in self.lines(m) {
+                alloc i := 0
+                loop i < length(l) {
+                    alloc part := l[i:i + 18]
+                    alloc [x0, x1] := functions.ends([part[k] for k in 0..length(part) if k % 2 == 0])
+                    alloc [y0, y1] := functions.ends([part[k] for k in 0..length(part) if k % 2 == 1])
+                    append(out, [x0 - 3, y0 - 3, x1 + 3, y1 + 3])
+                    i += 16
+                }
+            }
+        }
+        if length(out) > 0 { return out }
+        alloc b := self.seen(m)
+        return b == none ? [] : [b]
+    }
+    proc quads(m) {
+        alloc q := functions.numbers(self.file, self.file.at(m.a, "QuadPoints"))
+        if q == none or length(q) < 8 {
+            alloc r := self.box(m)
+            return r == none ? [] : [[r[0], r[3], r[2], r[3], r[0], r[1], r[2], r[1]]]
+        }
+        return [q[i * 8:i * 8 + 8] for i in 0..length(q) // 8]
+    }
+    proc lines(m) {
+        alloc out := []
+        alloc list := self.file.at(m.a, "InkList")
+        for l in type_of(list) == 5 ? list : [] {
+            alloc p := functions.numbers(self.file, l)
+            if p != none and length(p) >= 2 { append(out, p[:length(p) // 2 * 2]) }
+        }
+        return out
+    }
+    # Its text, with its lines.
+    proc says(m) {
+        alloc v := self.file.at(m.a, "Contents")
+        return type_of(v) == 6 and v is objects.Text ? _string(looks.clean(words.points(v.b), true)) : ""
+    }
+    proc by(m) { return words.of(self.file.at(m.a, "T")) }
+    # When it was changed last, as the document has it: about.moment() reads that.
+    proc time(m) { return words.of(self.file.at(m.a, "M") ?? self.file.at(m.a, "CreationDate")) }
+    # As 0xRRGGBB, or none.
+    proc color(m) {
+        alloc c := functions.numbers(self.file, self.file.at(m.a, "C"))
+        if m.kind == "text" {
+            for [op, b] in looks.manner(self.file, m.a).ops {
+                if op in ["g", "rg"] { c := [x for x in _numbers(b)] }
+            }
+        }
+        if c == none or not length(c) in [1, 3] { return none }
+        if length(c) == 1 { c := [c[0], c[0], c[0]] }
+        alloc out := 0
+        for x in c { out := (out << 8) | round(functions.clamp(x + 0.0, 0.0, 1.0) * 255) }
+        return out
+    }
+    # What may be done with it: `write` is to change its text, `paint` its colour.
+    proc may(m) {
+        alloc bits := self.file.at(m.a, "F")
+        if type_of(bits) != 2 { bits := 0 }
+        # 64: it is only to be read; 128: it stays where it is; 512: its text stays
+        alloc free := not self.closed and (bits & (64 | 128)) == 0
+        return {
+            write: not self.closed and (bits & (64 | 512)) == 0, remove: free, paint: free and m.kind != "other" and self.box(m) != none,
+            move: free and not m.kind in OVER_TEXT and m.to < 0 and has_key(m.a, "Rect") and self.box(m) != none
+        }
+    }
+
+    # --- changing them ---
+
+    # What holds the list of the notes of a page: [its number, what is written there], or
+    # none when that cannot be written.
+    proc holder(n) {
+        alloc page := self.d.pages[n]
+        alloc v := has_key(page.d, "Annots") ? page.d.Annots : none
+        alloc list := self.file.get(v)
+        if type_of(list) != 5 {
+            if page.ref < 0 { return none }
+            page.d.Annots := []
+            return [page.ref, page.d, page.d.Annots]
+        }
+        if v is objects.Ref { return [v.num, list, list] }
+        return page.ref < 0 ? none : [page.ref, page.d, list]
+    }
+
+    # How these marks and the list of their page are now, to come back to.
+    proc kept(marks, n) {
+        alloc h := self.holder(n)
+        return {page: n, list: h[2][:], marks: [[m, {**m.a}, m.gone, m.look] for m in marks]}
+    }
+    proc go_to(k) {
+        alloc file := self.file
+        alloc h := self.holder(k.page)
+        alloc other := h[2] != k.list
+        self.told([x[0] for x in k.marks])
+        _refill(h[2], k.list)
+        alloc out := []
+        for [m, a, gone, look] in k.marks {
+            for key in dict_keys(m.a) { dict_delete(m.a, key) }
+            for key, v in a { m.a[key] := v }
+            m.gone := gone
+            if m.look != none and (look == none or look.num != m.look.num) { file.revert(m.look.num) }
+            m.look := look
+            if look != none { file.change(look.num, look) }
+            append(out, m)
+        }
+        return self.done(h, out, other)
+    }
+    # Do something with these marks, so that it can be taken back.
+    proc step(marks, n, fn) {
+        alloc was := self.kept(marks, n)
+        self.told(marks)
+        fn()
+        self.serial += 1
+        append(self.steps, {id: self.serial, was: was, now: self.kept(marks, n)})
+        self.undone := []
+        return self.done(self.holder(n), marks, self.steps[length(self.steps) - 1].now.list != was.list)
+    }
+    # What has to be written anew. `other`: the list of the page is not as it was.
+    proc done(h, marks, other) {
+        alloc n := marks[0].page
+        for m in marks {
+            if m.num < 0 { other := true } elif m.gone { self.file.revert(m.num) } else { self.file.change(m.num, m.a) }
+        }
+        if other { self.file.change(h[0], h[1]) }
+        self.told(marks)
+        self.e.settle(self.d)
+        alloc pages := {}
+        pages[n] := true
+        self.d.forget_text(pages)
+        return marks
+    }
+    proc told(marks) {
+        for m in marks {
+            alloc b := m.gone ? none : self.seen(m)
+            if b != none and not [m.page, b] in self.areas { append(self.areas, [m.page, b]) }
+        }
+        return none
+    }
+    proc undo() {
+        if length(self.steps) == 0 { return [] }
+        alloc s := list_pop(self.steps)
+        append(self.undone, s)
+        return self.go_to(s.was)
+    }
+    proc redo() {
+        if length(self.undone) == 0 { return [] }
+        alloc s := list_pop(self.undone)
+        append(self.steps, s)
+        return self.go_to(s.now)
+    }
+
+    # A new one. None when it cannot be written, or nothing would be seen of it.
+    proc add(n, what) {
+        if self.closed or n < 0 or n >= length(self.d.pages) or self.holder(n) == none { return none }
+        alloc kinds := {highlight: "Highlight", underline: "Underline", strike: "StrikeOut", note: "Text", text: "FreeText", ink: "Ink"}
+        alloc file := self.file
+        alloc page := self.d.pages[n]
+        alloc now := self.stamp()
+        alloc a := {
+            Type: "Annot", Subtype: kinds[what.kind], Rect: [0, 0, 1, 1], F: 4, P: objects.Ref(page.ref, 0), M: now, CreationDate: now,
+            NM: objects.Text(string_bytes(list_join([_two(c) for c in random_bytes(16)], ""))), C: _rgb(what.color)
+        }
+        if page.ref < 0 { dict_delete(a, "P") }
+        if what.by != "" { a.T := _text(what.by, false) }
+        a.Contents := _text(what.says, true)
+        match what.kind {
+            case "highlight", "underline", "strike" {
+                alloc q := []
+                for one in what.quads { for v in one { append(q, v + 0.0) } }
+                if length(q) < 8 { return none }
+                a.QuadPoints := _fine(q)
+            }
+            case "note" {
+                a.Name := "Comment"
+                # As the rules want it for this kind: it is not turned with the page, and does not
+                # grow when the page is shown larger. Its place is that of the upper left corner.
+                a.F := 28
+                alloc b := page.box
+                alloc h := SHEET / 2
+                alloc x := functions.clamp(what.at[0], b[0] + h, b[2] - h) + (page.turn in [180, 270] ? h : 0.0 - h)
+                alloc y := functions.clamp(what.at[1], b[1] + h, b[3] - h) + (page.turn in [90, 180] ? 0.0 - h : h)
+                a.Rect := _fine([x, y - SHEET, x + SHEET, y])
+            }
+            case "text" {
+                if length(looks.clean([ascii(c) for c in what.says], true)) == 0 { return none }
+                a.DA := _manner(what.size, what.color)
+                dict_delete(a, "C")
+                a.Rect := [what.at[0] + 0.0, what.at[1] + 0.0, what.at[0] + 1.0, what.at[1] + 1.0]
+            }
+            case "ink" {
+                a.InkList := [_fine(l[:POINTS]) for l in what.lines if length(l) >= 2]
+                if length(a.InkList) == 0 { return none }
+                a.BS := {W: what.wide, S: "S"}
+            }
+        }
+        alloc ref := file.add(a)
+        alloc m := Mark(a, ref, n, what.kind)
+        m.made := true
+        m.gone := true
+        self.take(m)
+        self.step([m], n, proc() {
+            m.gone := false
+            append(self.holder(n)[2], ref)
+            if what.kind == "text" { self.lay(m, what.at, what.turn) } else { self.draw(m) }
+        })
+        return m
+    }
+
+    # Returns [] when that is not allowed or changes nothing.
+    proc change(m, what) {
+        alloc may := self.may(m)
+        if m.gone { return [] }
+        alloc a := m.a
+        if has_key(what, "says") {
+            if not may.write or what.says == self.says(m) { return [] }
+            # words on the page without any words are none
+            if m.kind == "text" and length(looks.clean([ascii(c) for c in what.says], true)) == 0 { return self.remove(m) }
+        } elif has_key(what, "color") {
+            if not may.paint or what.color == self.color(m) { return [] }
+        } elif has_key(what, "move") {
+            if not may.move or what.move[0] == 0 and what.move[1] == 0 { return [] }
+        } elif m.kind != "ink" or not may.move { return [] }
+        return self.step([m], m.page, proc() {
+            if has_key(what, "says") {
+                a.Contents := _text(what.says, true)
+                # the same with bold words and the like, which it no longer is
+                for k in ["RC", "DS"] { if has_key(a, k) { dict_delete(a, k) } }
+                if m.kind == "text" { self.lay(m, none, none) }
+            } elif has_key(what, "color") {
+                if m.kind == "text" {
+                    a.DA := _manner(self.size(m), what.color)
+                    for k in ["RC", "DS"] { if has_key(a, k) { dict_delete(a, k) } }
+                    self.lay(m, none, none)
+                } else {
+                    a.C := _rgb(what.color)
+                    self.draw(m)
+                }
+            } elif has_key(what, "move") { self.move(m, what.move[0] + 0.0, what.move[1] + 0.0) } else {
+                a.InkList := [*self.lines(m), _fine(what.line[:POINTS])]
+                self.draw(m)
+            }
+            a.M := self.stamp()
+        })
+    }
+    # With those that answer it.
+    proc remove(m) {
+        if m.gone or not self.may(m).remove { return [] }
+        alloc list := [m]
+        for x in list { for o in self.list { if o.to == x.id and o.page == m.page and not o.gone and not o in list { append(list, o) } } }
+        return self.step(list, m.page, proc() {
+            alloc h := self.holder(m.page)[2]
+            for x in list {
+                x.gone := true
+                _drop(h, x.v)
+                if has_key(x.a, "Popup") { _drop(h, x.a.Popup) }
+            }
+        })
+    }
+    # Of letters, in points.
+    proc size(m) {
+        alloc size := looks.manner(self.file, m.a).size
+        return size > 0 ? size : looks.USUAL
+    }
+
+    # It stays on the page.
+    proc move(m, dx, dy) {
+        alloc a := m.a
+        alloc r := self.box(m)
+        alloc p := self.d.pages[m.page].box
+        alloc s := self.seen(m)
+        dx := functions.clamp(dx, _least(p[0] - s[0], 0.0), _most(p[2] - s[2], 0.0))
+        dy := functions.clamp(dy, _least(p[1] - s[1], 0.0), _most(p[3] - s[3], 0.0))
+        a.Rect := _fine([r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy])
+        proc moved(p) { return _fine([v + (i % 2 == 0 ? dx : dy) for i, v in p]) }
+        if m.kind == "ink" { a.InkList := [moved(l) for l in self.lines(m)] }
+        for key in ["L", "Vertices", "CL"] {
+            alloc p := functions.numbers(self.file, self.file.at(a, key))
+            if p != none { a[key] := moved(p) }
+        }
+        return none
+    }
+
+    proc stamp() {
+        alloc t := clock.local(self.now())
+        alloc m := abs(t.offset) // 60
+        alloc ahead := t.offset == 0 ? "Z" : f"{t.offset < 0 ? "-" : "+"}{m // 60:02}'{m % 60:02}'"
+        return objects.Text(string_bytes(f"D:{t.year:04}{t.month:02}{t.day:02}{t.hour:02}{t.minute:02}{t.second:02}{ahead}"))
+    }
+
+    # --- how they look ---
+
+    proc shown(m, box, own, out, resources) {
+        alloc d := {Type: "XObject", Subtype: "Form", BBox: box, Resources: resources}
+        if own != none { d.Matrix := own }
+        alloc st := objects.Stream(d, 0, 0)
+        st.b := out
+        # one of its own for each change: undo() goes back to the one before
+        if m.look != none { self.file.revert(m.look.num) }
+        self.file.add(st)
+        m.look := st
+        m.a.AP := {N: objects.Ref(st.num, 0)}
+        if has_key(m.a, "AS") { dict_delete(m.a, "AS") }
+        return none
+    }
+
+    # Everything but words on the page.
+    proc draw(m) {
+        alloc a := m.a
+        alloc out := to_bytes([])
+        alloc res := {}
+        alloc c := functions.numbers(self.file, self.file.at(a, "C")) ?? [0.0]
+        alloc solid := self.file.at(a, "CA")
+        if type_of(solid) in [2, 3] and solid < 1 or m.kind == "highlight" {
+            alloc g := {Type: "ExtGState"}
+            if type_of(solid) in [2, 3] {
+                g.ca := solid
+                g.CA := solid
+            }
+            if m.kind == "highlight" { g.BM := "Multiply" }
+            res.ExtGState := {G0: g}
+            write.put(out, "/G0 gs\n")
+        }
+        alloc r := self.box(m)
+        match m.kind {
+            case "highlight" {
+                write.put(out, _ink(c, true))
+                for q in self.quads(m) { write.put(out, f"{_at(q[0], q[1])} m {_at(q[2], q[3])} l {_at(q[6], q[7])} l {_at(q[4], q[5])} l h f\n") }
+            }
+            case "underline", "strike", "wave" {
+                write.put(out, _ink(c, false))
+                for q in self.quads(m) {
+                    alloc ux := q[0] - q[4]
+                    alloc uy := q[1] - q[5]
+                    alloc high := sqrt(ux * ux + uy * uy)
+                    alloc up := m.kind == "strike" ? 0.38 : 0.08
+                    alloc x := q[4] + ux * up
+                    alloc y := q[5] + uy * up
+                    alloc dx := q[6] - q[4]
+                    alloc dy := q[7] - q[5]
+                    write.put(out, f"{write.number(_most(high / 13, 0.6))} w {_at(x, y)} m ")
+                    alloc n := m.kind == "wave" and high > 0 ? _least(floor(sqrt(dx * dx + dy * dy) / (high / 5)) + 1, 2000) : 1
+                    for i in 1..=n {
+                        alloc over := n > 1 and (i & 1) == 1 ? 0.1 : 0.0
+                        write.put(out, f"{_at(x + dx * i / n + ux * over, y + dy * i / n + uy * over)} l ")
+                    }
+                    write.put(out, "S\n")
+                }
+            }
+            case "note" { return self.shown(m, [0, 0, SHEET, SHEET], none, _sheet(c), {}) }
+            case "ink" {
+                alloc wide := self.wide(m)
+                alloc xs := []
+                alloc ys := []
+                write.put(out, _ink(c, false) + f"{write.number(wide)} w 1 J 1 j\n")
+                for l in self.lines(m) {
+                    for i, v in l { append(i % 2 == 0 ? xs : ys, v) }
+                    write.put(out, _bent(l))
+                }
+                alloc [x0, x1] := functions.ends(xs)
+                alloc [y0, y1] := functions.ends(ys)
+                # a bent line can reach a little further than its points
+                alloc by := wide / 2 + 1
+                for i in 2..length(xs) { by := _most(by, wide / 2 + 1 + _least((abs(xs[i] - xs[i - 2]) + abs(ys[i] - ys[i - 2])) / 12, 20.0)) }
+                r := _fine([x0 - by, y0 - by, x1 + by, y1 + by])
+                a.Rect := r
+            }
+        }
+        if m.kind in OVER_TEXT {
+            alloc all := []
+            for q in self.quads(m) { for v in q { append(all, v) } }
+            alloc [x0, x1] := functions.ends([all[i] for i in 0..length(all) if i % 2 == 0])
+            alloc [y0, y1] := functions.ends([all[i] for i in 0..length(all) if i % 2 == 1])
+            # lines at the edge of letters reach over it a little
+            r := _fine([x0 - 1, y0 - 1, x1 + 1, y1 + 1])
+            a.Rect := r
+        }
+        return self.shown(m, r, none, out, res)
+    }
+    proc wide(m) {
+        alloc v := self.file.at(self.file.at(m.a, "BS"), "W")
+        return type_of(v) in [2, 3] and v > 0 and v < 100 ? v + 0.0 : 1.0
+    }
+
+    # Words on the page: the box becomes as large as they are, and its corner at the top left,
+    # as it is read, stays at `at`, [x, y], or where it is. `turn` is how it lies on the page.
+    proc lay(m, at, turn) {
+        alloc file := self.file
+        alloc a := m.a
+        alloc p := self.d.pages[m.page].box
+        alloc old := self.box(m)
+        if turn == none {
+            alloc own := functions.numbers(file, file.at(file.at(file.at(a, "AP"), "N"), "Matrix"))
+            turn := own == none or length(own) < 6 ? 0 : own[1] > 0.5 ? 90 : own[0] < -0.5 ? 180 : own[1] < -0.5 ? 270 : 0
+        }
+        if at == none { at := turn == 0 ? [old[0], old[3]] : turn == 90 ? [old[0], old[1]] : turn == 180 ? [old[2], old[1]] : [old[2], old[3]] }
+        # so much room there is to the edge
+        alloc room := (turn == 0 ? p[2] - at[0] : turn == 90 ? p[3] - at[1] : turn == 180 ? at[0] - p[0] : at[1] - p[1]) - EDGE
+        alloc size := self.size(m)
+        alloc cps := looks.clean([ascii(c) for c in self.says(m)], true)
+        alloc set := looks.typed(file, a, cps, size, _most(room - PAD * 2, size * 4), self.e)
+        alloc [w, h] := _fine([set.wide + PAD * 2, set.high + PAD * 2])
+        alloc out := to_bytes([])
+        write.put(out, f"q 1 0 0 1 {write.number(PAD)} {write.number(PAD)} cm BT\n")
+        write.put_bytes(out, set.b)
+        write.put(out, "ET Q\n")
+        match turn {
+            case 0 { a.Rect := _fine([at[0], at[1] - h, at[0] + w, at[1]]) }
+            case 90 { a.Rect := _fine([at[0], at[1], at[0] + h, at[1] + w]) }
+            case 180 { a.Rect := _fine([at[0] - w, at[1], at[0], at[1] + h]) }
+            case 270 { a.Rect := _fine([at[0] - h, at[1] - w, at[0], at[1]]) }
+        }
+        for k in ["RD", "CL", "BE"] { if has_key(a, k) { dict_delete(a, k) } }
+        a.BS := {W: 0}
+        return self.shown(m, [0, 0, w, h], _upright(turn, w, h), out, length(set.fonts) > 0 ? {Font: set.fonts} : {})
+    }
+}
+
+# --- small things ------------------------------------------------------------------------
+
+# Places as a file can say them: what is drawn now is then what is drawn from the file.
+proc _fine(list) { return [round(v * 1000.0) / 1000.0 for v in list] }
+proc _least(a, b) { return a < b ? a : b }
+proc _most(a, b) { return a > b ? a : b }
+proc _string(cps) { return list_join([chr(c) for c in cps], "") }
+proc _text(s, many) { return objects.Text(words.bytes_of(looks.clean([ascii(c) for c in s], many))) }
+proc _two(c) { return c < 16 ? "0" + hex(c) : hex(c) }
+proc _rgb(c) { return [((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255] }
+proc _at(x, y) { return f"{write.number(x + 0.0)} {write.number(y + 0.0)}" }
+proc _ink(c, area) {
+    if not length(c) in [1, 3, 4] { c := [0.0] }
+    alloc op := length(c) == 1 ? "g" : length(c) == 3 ? "rg" : "k"
+    return f"{list_join([write.number(x + 0.0) for x in c], " ")} {area ? op : op == "g" ? "G" : op == "rg" ? "RG" : "K"}\n"
+}
+proc _manner(size, color) { return objects.Text(string_bytes(f"{list_join([write.number(x) for x in _rgb(color)], " ")} rg /Helv {write.number(size + 0.0)} Tf")) }
+# The numbers in front of an operator.
+proc _numbers(b) {
+    alloc s := objects.over(b, 0, length(b))
+    alloc out := []
+    loop length(out) < 5 {
+        alloc v := objects.next(s)
+        if not type_of(v) in [2, 3] { return out }
+        append(out, v)
+    }
+    return out
+}
+
+# The matrix with which a drawing stands upright on a page that is shown turned.
+proc _upright(turn, w, h) {
+    match turn {
+        case 90 { return [0, 1, -1, 0, h, 0] }
+        case 180 { return [-1, 0, 0, -1, w, h] }
+        case 270 { return [0, -1, 1, 0, 0, w] }
+    }
+    return none
+}
+
+proc _refill(list, from) {
+    loop length(list) > 0 { list_pop(list) }
+    for v in from { append(list, v) }
+    return none
+}
+proc _drop(list, v) {
+    for i, x in list {
+        if type_of(v) == 6 and v is objects.Ref ? type_of(x) == 6 and x is objects.Ref and x.num == v.num : x == v {
+            list_pop(list, i)
+            return none
+        }
+    }
+    return none
+}
+
+# A small sheet with a folded corner and lines on it.
+proc _sheet(c) {
+    alloc out := to_bytes([])
+    write.put(out, _ink(c, true) + "0.25 G 1 w 1 j 1 J\n")
+    write.put(out, "2.5 1.5 m 17.5 1.5 l 17.5 13.5 l 12.5 18.5 l 2.5 18.5 l h B\n")
+    write.put(out, "12.5 18.5 m 12.5 13.5 l 17.5 13.5 l S\n")
+    for [y, x] in [[14, 10], [10.5, 14.5], [7.5, 14.5], [4.5, 11]] { write.put(out, f"5.5 {write.number(y + 0.0)} m {write.number(x + 0.0)} {write.number(y + 0.0)} l S\n") }
+    return out
+}
+
+# A line through all of these points, without corners.
+proc _bent(l) {
+    alloc n := length(l) // 2
+    alloc out := [f"{_at(l[0], l[1])} m"]
+    if n == 1 { append(out, f"{_at(l[0], l[1])} l") }
+    if n == 2 { append(out, f"{_at(l[2], l[3])} l") }
+    for i in 0..(n > 2 ? n - 1 : 0) {
+        alloc a := i > 0 ? i - 1 : 0
+        alloc d := i + 2 < n ? i + 2 : n - 1
+        append(out, _at(l[i * 2] + (l[i * 2 + 2] - l[a * 2]) / 6, l[i * 2 + 1] + (l[i * 2 + 3] - l[a * 2 + 1]) / 6))
+        append(out, _at(l[i * 2 + 2] - (l[d * 2] - l[i * 2]) / 6, l[i * 2 + 3] - (l[d * 2 + 1] - l[i * 2 + 1]) / 6))
+        append(out, _at(l[i * 2 + 2], l[i * 2 + 3]) + " c")
+    }
+    return list_join(out, " ") + " S\n"
+}
