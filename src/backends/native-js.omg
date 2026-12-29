@@ -581,6 +581,57 @@ proc call_raw(b: Dict, stack: [List], name: String, n: Int, at: Int) {
     append(stack, [name + "(" + a[0] + ")", a[1], a[2], K_VALUE, a[3] + 1])
 }
 
+# === Procs that can stand still ============================================
+#
+# In a program with co_make() each proc in which that can happen is written twice, the
+# second time as a generator (see "Coroutines" in omg_rt.js). There a call of
+# another such proc goes through its generator, and a call of a value asks which it is.
+
+# The builtins during which a coroutine can stand still, and what a generator has for
+# them. True: it yields what this gives. The others are called like a value.
+alloc WAITING := freeze({
+    co_rest: ["omg_go_rest", true], co_wait: ["omg_go_wait", true],
+    co_run: ["omg_go_run", false], co_fail: ["omg_go_fail", false], call_builtin: ["omg_go_builtin", false]
+})
+
+# The procs in which that can happen.
+proc waiting_procs(code: [List], funcs: {List}, func_info: {Dict}): {Bool} {
+    alloc waits := {}
+    alloc callers := {}
+    for fname, info in func_info {
+        for i in info["body_start"]..info["body_end"] {
+            alloc op := code[i][0]
+            alloc arg := code[i][1]
+            if op == "CALL_VALUE" or op == "CALL_METHOD" or (op == "BUILTIN" and has_key(WAITING, arg[0])) {
+                waits[fname] := true
+            } elif (op == "CALL" or op == "TCALL") and has_key(funcs, arg) {
+                callers[arg] := (callers[arg] ?? []) + [fname]
+            }
+        }
+    }
+    alloc todo := dict_keys(waits)
+    loop length(todo) > 0 {
+        for fname in callers[list_pop(todo)] ?? [] {
+            if has_key(waits, fname) { continue }
+            waits[fname] := true
+            append(todo, fname)
+        }
+    }
+    return waits
+}
+
+# The expression that was just put on the stack, a call, as part of a generator: `gen` if
+# it always gives one, else it is asked.
+proc go_through(b: Dict, stack: [List], gen: Bool) {
+    alloc x := list_pop(stack)
+    append(stack, with_text(x, gen ? "(yield* " + x[X_TEXT] + ")" : "(omg_goes(" + x[X_TEXT] + ") ? yield* omg_gen : omg_gen)"))
+}
+
+# The name of the function for a call of a proc from here.
+proc js_called(b: Dict, fname: String): String {
+    return js_fn_name(b.ctx["func_index"][fname]) + (b.ctx["as_generator"] and has_key(b.ctx["waits"], fname) ? "g" : "")
+}
+
 # A function of the runtime, or a proc, with the `n` topmost expressions.
 proc call_of(b: Dict, stack: [List], name: Bool | String, n: Int, at: Int, kind: Int) {
     alloc a := arguments(b, take(b, stack, n), at)
@@ -881,6 +932,15 @@ proc make_value(b: Dict, stack: [List], i: Int): Bool {
         return true
     }
     if op == "BUILTIN" {
+        if b.ctx["as_generator"] and has_key(WAITING, arg[0]) {
+            call_of(b, stack, WAITING[arg[0]][0], arg[1], position(b, i), K_VALUE)
+            if WAITING[arg[0]][1] {
+                append(stack, with_text(stack[length(stack) - 1], "(yield " + list_pop(stack)[X_TEXT] + ")"))
+            } else {
+                go_through(b, stack, false)
+            }
+            return true
+        }
         call_of(b, stack, builtin_js(arg[0], arg[1]), arg[1], position(b, i), arg[0] == "has_key" or arg[0] == "_omg_has" ? K_BOOL : K_VALUE)
         return true
     }
@@ -897,7 +957,13 @@ proc make_value(b: Dict, stack: [List], i: Int): Bool {
         return true
     }
     if op == "CALL" and has_key(b.ctx["funcs"], arg) {
-        call_of(b, stack, js_fn_name(b.ctx["func_index"][arg]), length(b.ctx["funcs"][arg][0]), position(b, i), K_VALUE)
+        call_of(b, stack, js_called(b, arg), length(b.ctx["funcs"][arg][0]), position(b, i), K_VALUE)
+        if b.ctx["as_generator"] and has_key(b.ctx["waits"], arg) { go_through(b, stack, true) }
+        return true
+    }
+    if op == "CALL_VALUE" and b.ctx["as_generator"] {
+        call_of(b, stack, arg <= 2 ? "omg_go" + arg : "omg_go", arg + 1, position(b, i), K_VALUE)
+        go_through(b, stack, false)
         return true
     }
     if op == "CALL_VALUE" {
@@ -913,6 +979,11 @@ proc make_value(b: Dict, stack: [List], i: Int): Bool {
         alloc parts := take(b, stack, arg[1])
         append(stack, constant("\"" + js_escape(arg[0]) + "\""))
         for p in parts { append(stack, p) }
+        if b.ctx["as_generator"] {
+            call_of(b, stack, arg[1] <= 1 ? "omg_go_method" + arg[1] : "omg_go_method", arg[1] + 2, position(b, i), K_VALUE)
+            go_through(b, stack, false)
+            return true
+        }
         call_of(b, stack, arg[1] <= 3 ? "omg_method" + arg[1] : "omg_method", arg[1] + 2, position(b, i), K_VALUE)
         return true
     }
@@ -1574,9 +1645,11 @@ proc write_tail_call(b: Dict, i: Int, fname: String) {
         put_line(b, "continue again;")
         return none
     }
+    alloc name := js_called(b, fname)
+    if b.ctx["as_generator"] and has_key(b.ctx["waits"], fname) { name := "yield* " + name }
     if n == 0 {
         put_line(b, "omg_leave(null);")
-        put_line(b, "return " + js_fn_name(b.ctx["func_index"][fname]) + "();")
+        put_line(b, "return " + name + "();")
         return none
     }
     alloc a := arguments(b, parts, 0)
@@ -1589,7 +1662,7 @@ proc write_tail_call(b: Dict, i: Int, fname: String) {
         last := b.stack[n - 1][X_TEXT]
         before := a[0][0:length(a[0]) - length(last)]
     }
-    put_settled(b, a[1], a[2], "return " + js_fn_name(b.ctx["func_index"][fname]) + "(" + before + "omg_leave(" + last + "));")
+    put_settled(b, a[1], a[2], "return " + name + "(" + before + "omg_leave(" + last + "));")
 }
 
 proc spill_parts(b: Dict, parts: [List]) {
@@ -1785,7 +1858,7 @@ proc emit_function(out: Dict, name: String, ctx: Dict) {
     alloc args := []
     if takes_itself(info) { append(args, "_f") }
     for p in params { append(args, js_var(p)) }
-    be.buf_add(out, "function " + js_fn_name(ctx["func_index"][name]) + "(" + list_join(args, ", ") + ") {\n")
+    be.buf_add(out, (ctx["as_generator"] ? "function* " : "function ") + js_called(b, name) + "(" + list_join(args, ", ") + ") {\n")
     be.buf_add(out, "    omg_enter(\"" + js_escape(be.display_name(name)) + "\");\n")
     if b.catches { be.buf_add(out, "    const _depth = omg_depth;\n") }
     alloc pads := [""]
@@ -1834,6 +1907,17 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
     kinds.start(code, funcs, func_info, top_end, be.collect_jump_targets(code, 0, length(code)))
     code := kinds.shorter(top_end, src_lines, true, MOST_CASES)
 
+    # Without co_make() the program and the runtime are as if there were no coroutines.
+    alloc waits := {}
+    alloc at := str_find(runtime_js, "\n// === Coroutines ===")
+    if [i for i in code if i[0] == "BUILTIN" and i[1][0] == "co_make"] {
+        waits := waiting_procs(code, funcs, func_info)
+        alloc frames := str_find(runtime_js, "const omg_frame_stack ")
+        if frames >= 0 { runtime_js := runtime_js[:frames] + "let" + runtime_js[frames + length("const"):] }
+    } elif at >= 0 {
+        runtime_js := runtime_js[:at]
+    }
+
     alloc out := be.buf_new()
     be.buf_add(out, "// Generated by src/backends/native-js.omg from " + source_path + "\n")
     be.buf_add(out, "// Do not edit by hand.\n\n")
@@ -1856,6 +1940,8 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
         places: {},                 # the positions that the program names and their numbers
         floats: {},                 # the Floats in the program and their names
         raw: {},                    # see is_raw_variable
+        waits: waits,               # the procs that are written twice, and
+        as_generator: false,        # is it the second time?
         current_func: "",
         current_captured_set: {},
         current_boxed_set: {}
@@ -1874,6 +1960,13 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
 
     alloc names := dict_keys(funcs)
     for name in names { emit_function(out, name, ctx) }
+    ctx["as_generator"] := true
+    for name in dict_keys(waits) {
+        emit_function(out, name, ctx)
+        alloc js := js_fn_name(func_index[name])
+        be.buf_add(out, js + ".waits = " + js + "g;\n\n")
+    }
+    ctx["as_generator"] := false
 
     # The versions of a proc that take less than all arguments: see
     # omg_call_shorter.
