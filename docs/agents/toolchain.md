@@ -482,6 +482,12 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   for ARM through qemu-aarch64 and gdb-multiarch, for Windows in Wine with
   gdb-mingw-w64. On ARM the stack is x20
   and the way back begins in x30: `arm_state()`.
+  `omg --build --steps` is that and `steps_wanted(true)`, for debuggers that
+  stop at lines: no fast version of any proc (`mg_opt`) and nothing taken from
+  `kinds.omg`, so every variable has its slot, with its tag, `T_UNSET` at
+  first. Rows of the line table where no statement begins (code for rare
+  cases behind a proc, a `return` that goes on after a `finally`) are marked
+  as such (`mg_asides`).
   gdb's picture of a value is in `value_types()`: a change to the
   objects' layout (`core.omg`) has to go there and into
   `scripts/gdb-omg.py`.

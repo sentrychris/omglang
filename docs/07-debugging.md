@@ -173,6 +173,11 @@ a C program. A method is `break 'Dog.speak'`. The rest of what to know:
   gdb for Windows on programs in Wine, not on Windows itself.
 - `step` at `a + b` goes to the next line and not into the runtime, whose
   procs have names and no lines.
+- `omg --build --steps` is `--debug` for going from line to line: every
+  variable is in its place at every line, and says `(not set)` as long as it
+  has no value. For that the code keeps nothing in registers and is about 1.1
+  to 1.7 times as slow. With `--debug` alone it is the code that would run
+  without, so a variable can have an old value or none in it there.
 - For macOS there is no debug information yet, and `--target c` has
   its own way: [below](#inspecting-generated-c).
 
