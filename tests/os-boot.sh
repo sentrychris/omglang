@@ -3930,7 +3930,7 @@ assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
 # has nothing to play on.
 local mic
 for mic in headset recorder meeting; do
-    sed "$([ $mic = recorder ] && echo '/^to play meanwhile/s/fine/-19/')" tests/fixtures/os/uhear.expected > "$OSB_W/hears-$mic.want"
+    sed "$([ $mic = recorder ] && echo '/^to play meanwhile/s/fine/-19/; /^plays/s/0/-19/')" tests/fixtures/os/uhear.expected > "$OSB_W/hears-$mic.want"
     (osb_hear "hears-$mic" $mic -device qemu-xhci,id=usb \
         -chardev "socket,id=card,path=$OSB_W/hears-$mic.sock,server=on,wait=off" -device usb-redir,chardev=card,bus=usb.0) &
 done
