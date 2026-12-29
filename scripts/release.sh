@@ -213,12 +213,15 @@ echo "== C source, for other systems"
 dir=$(folder c)
 cp "$WORK/omg.c" "$dir/omg.c"
 readme "$dir" "Here it is one C file, for other systems with a C compiler.
-Compile it once, which takes a few minutes, and put \`bin\` on your PATH:
+Compile it once, and put \`bin\` on your PATH:
 
 \`\`\`sh
 cc -O3 -w omg.c -o bin/omg -lm          # add -ldl if the linker asks for dlopen
 export PATH=\"\$PWD/bin:\$PATH\"
 \`\`\`
+
+That takes about a quarter of an hour. With \`-O1\` it is done in a third of the time, and
+\`omg\` is then about a tenth slower.
 
 \`omg --build\` uses the C compiler too on these systems."
 pack_tar "omg-$VERSION-c"
