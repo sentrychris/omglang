@@ -128,6 +128,25 @@ assert_eq "an operator in front, in parentheses" "3" \
     + 2)
 quit')"
 
+# What an error leaves behind is not there in the next line.
+printf ';;;omg\ntype T := Int | String\n' > "$TMPDIR_TEST/kinds_of_mine.omg"
+assert_eq "a type of an imported file, in a later line" "1" \
+    "$(run_repl "import \"$TMPDIR_TEST/kinds_of_mine.omg\" as n
+alloc x: n.T := 1
+emit x
+quit")"
+assert_eq "a type that was made of itself can be made anew" "3" \
+    "$(run_repl 'type P := P
+type P := Int
+alloc x: P := 3
+emit x
+quit' | tail -n 1)"
+assert_contains "columns behind an error in an f-string" "line 1, column 3, in" \
+    "$(run_repl 'alloc xs := [1, 2]
+emit f"{1 $ 2}"
+xs[7]
+quit')"
+
 # Brackets and quotes in a comment open nothing.
 assert_eq "a comment opens nothing" "1
 2
