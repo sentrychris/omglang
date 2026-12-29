@@ -591,12 +591,11 @@ function omg_error_taken(text) {
 // An error that nothing caught: a traceback, then `Kind: message`.
 function omg_uncaught(e) {
     e = _omg_error_of(e);
-    if (e.message === 'out of memory' && typeof process !== 'undefined') {
-        process.stderr.write(e.message + '\n');
-        process.exit(1);
-    }
-    if (!(e instanceof OmgError)) throw e;
-    const trace = omg_format_traceback(e.kind + ': ' + e.omgMessage, e.trail);
+    if (!(e instanceof OmgError) && e.message !== 'out of memory') throw e;
+    const ask = e instanceof OmgError ? null : omg_ask_where;
+    omg_ask_where = null;
+    const trace = ask !== null ? omg_call0(ask)
+        : omg_format_traceback(e instanceof OmgError ? e.kind + ': ' + e.omgMessage : e.message, e.trail);
     if (typeof process !== 'undefined') {
         process.stderr.write(trace + '\n');
         process.exit(1);
@@ -1371,6 +1370,14 @@ function omg_bind(d, m) {
     bound.self = d;
     bound.method = m;
     return bound;
+}
+
+// at_no_memory(f): when there is no memory left, the program ends with the text that f()
+// gives. Only for the interpreter: it knows where the program is that it runs.
+let omg_ask_where = null;
+function omg_at_no_memory(f) {
+    omg_ask_where = f;
+    return null;
 }
 
 // method_self(p): the object of a method that was taken from one, or
@@ -2917,6 +2924,7 @@ const _omg_builtins = {
     ffi_callback_free: omg_ffi_callback_free,
     fork: omg_fork,
     method_self: omg_method_self,
+    at_no_memory: omg_at_no_memory,
 };
 
 // === Real-time terminal I/O (Node) =======================================
@@ -3699,7 +3707,11 @@ function omg_co_step(c, value, error, held) {
     } catch (e) {
         const known = _omg_error_of(e);
         c.state = OMG_CO_FAILED;
-        if (!(known instanceof OmgError)) throw e;
+        if (!(known instanceof OmgError)) {
+            // It ends the program, and says where that was: here, and in c.
+            known.trail = [[place, depth > 0 ? frames[depth - 1].name : '<top-level>']].concat(omg_trail_of(known, 1));
+            throw known;
+        }
         c.trail = omg_trail_of(known, 1);
         c.value = known.kind + ': ' + known.omgMessage;
     } finally {
