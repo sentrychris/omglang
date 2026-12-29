@@ -3868,6 +3868,7 @@ assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "
 # Sound through USB. QEMU has a loudspeaker with 48,000 Hz and 16-bit stereo, on a machine
 # that has no other card.
 osb_part_usbsound() {
+local pid
 section "OMG-OS: sound through USB"
 for osb_i in 1 2 3; do
     osb_start usbdsp "$OSB_W/spawn.img" -snapshot -M q35 -device qemu-xhci "${osb_full[@]}" \
@@ -3898,7 +3899,7 @@ if ! "$OSB_QEMU" -device help 2>/dev/null | grep -q '"usb-redir"'; then
     fi
     return
 fi
-local cards=(headset adapter desk odd studio mono old high stubborn third maze torn) pid
+local cards=(headset adapter desk odd studio mono old high stubborn third maze torn)
 "$OMG_NATIVE" --build tests/fixtures/os/usb_card.omg "$OSB_W/usb_card" >/dev/null 2>&1
 "$OMG_NATIVE" --build tests/fixtures/os/uplug.omg "$OSB_W/uplug" >/dev/null 2>&1
 osb_build=$("$OSB_W/build_os" --add "$OSB_W/uplug=bin/uplug" "$OSB_W/uplug-os" 2>&1)
@@ -3947,12 +3948,13 @@ done
 # one, and pulled out when it has heard two of them.
 local prog
 osb_add=()
-for prog in tools/desktop/sound/soundd tools/desktop/sound/volume tests/sound/pattern tests/fixtures/os/uhops tests/fixtures/os/ukeys; do
+for prog in tools/desktop/sound/soundd tools/desktop/sound/volume tools/desktop/sound/record tests/sound/pattern \
+    tests/fixtures/os/uhops tests/fixtures/os/umic tests/fixtures/os/ukeys; do
     "$OMG_NATIVE" --build "$prog.omg" "$OSB_W/$(basename "$prog")" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$(basename "$prog")=bin/$(basename "$prog")")
 done
 osb_build=$("$OSB_W/build_os" --size 28 "${osb_add[@]}" "$OSB_W/uhops-os" 2>&1)
-assert_contains "the disk with the sound server builds" "15 files" "$osb_build"
+assert_contains "the disk with the sound server builds" "17 files" "$osb_build"
 for osb_i in 1 2 3; do
     rm -f "$OSB_W/card.sock"
     osb_start usbhops "$OSB_W/uhops-os.img" -snapshot "${osb_hda[@]}" -device qemu-xhci,id=usb \
@@ -3976,6 +3978,28 @@ assert_eq "sound moves to a headset that is plugged in, and back, and the progra
     "$(cat tests/fixtures/os/uhops.expected)" "$(tr -d '\r' < "$OSB_LOG" | sed -n '/^\[TERM\] \(uhops: \|soundd: playing\|low: \|[* ] [a-z]\)/s/^\[TERM\] //p')"
 assert_eq "the headset heard two seconds, and the built-in card the rest" "yes, low yes, high yes" \
     "$([ "${osb_heard:-0}" -gt 96000 ] && echo yes), $osb_said"
+
+# Two programs record through the sound server from the microphone of a headset, while
+# another one plays on it.
+for osb_i in 1 2 3; do
+    rm -f "$OSB_W/card.sock"
+    osb_start usbmic "$OSB_W/uhops-os.img" -snapshot "${osb_hda[@]}" -device qemu-xhci,id=usb \
+        -device hda-output,audiodev=snd0 -audiodev none,id=snd0 \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+        -chardev "socket,id=card,path=$OSB_W/card.sock,server=on,wait=off" -device usb-redir,chardev=card,bus=usb.0
+    osb_wait '^\[OMG-OS\] Console ready'
+    timeout $((OSB_TIMEOUT * 2)) "$OSB_W/usb_card" "$OSB_W/card.sock" 1 headset > /dev/null 2>&1 &
+    pid=$!
+    osb_type "umic"
+    osb_wait '^\[TERM\] umic: done$'
+    osb_stop
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    osb_said=$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] umic: //p')
+    [ "$osb_said" = "$(cat tests/fixtures/os/umic.expected)" ] && break
+done
+assert_eq "programs record through the sound server, without a gap, while others play" \
+    "$(cat tests/fixtures/os/umic.expected)" "$osb_said"
 
 # The keys of a headset, and those of a keyboard that not every one has.
 for osb_i in 1 2 3; do
