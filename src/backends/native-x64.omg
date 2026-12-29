@@ -1902,7 +1902,7 @@ proc rw_setup(parsed: List): Bool {
                     is_const := true
                 }
                 if x_window and nm == "OS_WINDOW" { rw_consts[nm] := 1 }
-                if x_arm and is_const and has_key(arm.LINUX, nm) { rw_consts[nm] := arm.LINUX[nm] }
+                if x_arm and is_const and arm.constant(nm, gen_os == "windows") != none { rw_consts[nm] := arm.constant(nm, gen_os == "windows") }
                 if gen_os == "macos" and is_const and macho.constant(nm, x_arm) != none { rw_consts[nm] := macho.constant(nm, x_arm) }
             }
             if is_const == false and has_key(rw_globals, nm) == false {
@@ -3199,6 +3199,13 @@ proc rw_poke(size: Int) {
 
 proc rw_wincall(nargs: Int) {
     rw_flush()
+    if x_arm {
+        arm.call_windows(nargs)
+        x_alu_ri(ALU_ADD, RSP, 8 * (nargs + 1))
+        rw_sp := rw_sp - (nargs + 1)
+        rw_push([RK_REG, RAX, 0])
+        return none
+    }
     # Machine stack: [rsp] = last argument ... [rsp + 8*nargs] = the function.
     x_push(R12)
     x_mov_rr(R12, RSP)
@@ -3237,9 +3244,10 @@ proc rw_ffi_call() {
     x_push(R12)
     x_push(R13)
     alloc xm := 6
-    if gen_os != "windows" {
-        # The managed code keeps Floats in these (mg_copy_facts), and C
-        # leaves them alone on Windows only.
+    alloc saves := x_arm or gen_os != "windows"
+    if saves {
+        # The managed code keeps Floats in these (mg_copy_facts), and C leaves all
+        # of them alone on Windows only, and only there on x86-64.
         x_lea(RSP, RSP, -80)
         loop xm < 16 {
             x_movsd_mx(RSP, 8 * (xm - 6), xm)
@@ -3248,7 +3256,7 @@ proc rw_ffi_call() {
     }
     x_mov_rr(R12, RSP)
     x_mov_rr(R13, RCX)
-    if gen_os == "windows" {
+    if saves == false {
         x_alu_ri(ALU_SUB, RSP, 48)
         x_alu_ri(ALU_AND, RSP, -16)
         x_load(RDX, RAX, 32)
@@ -3292,7 +3300,7 @@ proc rw_ffi_call() {
     x_movq_rx(RAX, 0)
     x_patch_short(done0)
     x_mov_rr(RSP, R12)
-    if gen_os != "windows" {
+    if saves {
         xm := 6
         loop xm < 16 {
             x_movsd_xm(xm, RSP, 8 * (xm - 6))
@@ -3437,7 +3445,8 @@ proc rw_intrinsic_arm(name: String): Bool {
         rw_push([RK_REG, RAX, 0])
     } elif name == "__sync_code" {
         rw_take_fixed([RDI, RSI])
-        arm.piece("sync")
+        # Windows does it itself: os_make_code().
+        if gen_os != "windows" { arm.piece("sync") }
         rw_push([RK_CONST, 0])
     } elif name == "__mfence" or name == "__pause" {
         rw_flush()
@@ -12340,6 +12349,7 @@ proc debug_sections(code_addr: Int, bss_addr: Int): {[Int]} {
         name: debug_source,
         dir: debug_dir,
         arm: x_arm,
+        apple: gen_os == "macos",
         code: code_addr,
         size: code_len,
         files: gen_raw ? rw_files : mg_files,
@@ -12621,6 +12631,7 @@ proc pe_section(out: [Int], name: String, vsize: Int, rva: Int, raw_size: Int, r
 }
 
 proc pe_image(entry_label: Int): [Int] {
+    if x_arm { arm.finish() }
     alloc code_len := length(x_code)
     alloc data_rva := PE_TEXT_RVA + pe_align(code_len, 4096)
     alloc imports := pe_import_tables(data_rva)
@@ -12650,7 +12661,7 @@ proc pe_image(entry_label: Int): [Int] {
     img_u32(out, 64)
     # "PE", then the file header.
     img_u32(out, 17744)
-    img_u16(out, 34404)             # machine: x86-64
+    img_u16(out, x_arm ? 43620 : 34404)     # machine: ARM64 or x86-64
     img_u16(out, 3 + length(more))  # sections
     img_u32(out, 0)                 # no time stamp: the same input gives the same file
     img_u32(out, x_debug ? symbols_at : 0)
@@ -13249,6 +13260,16 @@ proc gen_profile_stubs() {
         x_ret()
         return none
     }
+    if x_arm and gen_os == "windows" {
+        # As below: a thread, whose number for the proc is the first that C gives.
+        x_bind(back)
+        arm.thread_begins(x_mem_fix)
+        x_push(RDI)
+        x_call(rw_need("os_profile_tick"))
+        x_alu_ri(ALU_ADD, RSP, 8)
+        arm.thread_ends()
+        return none
+    }
     if x_arm {
         arm.signal_begins(x_mem_fix)
         x_push(RSI)                     # the siginfo
@@ -13322,7 +13343,7 @@ proc gen_ffi_cb_stubs() {
     x_bind(dispatch)
     append(gen_symtab, x_here())
     append(gen_symtab, "ffi_cb_dispatch")
-    if gen_os == "windows" {
+    if gen_os == "windows" and x_arm == false {
         # Windows x64 ABI: args in RCX, RDX, R8, R9 / XMM0..XMM3 and [orig_rsp+40], [orig_rsp+48].
         # Callee-saved: RBX, RBP, RDI, RSI, R12..R15 and full 128-bit XMM6..XMM15.
         x_push(RBX)
@@ -13390,7 +13411,7 @@ proc gen_ffi_cb_stubs() {
         x_pop(RBX)
         x_ret()
     } elif x_arm {
-        arm.callback_begins(x_mem_fix)
+        arm.callback_begins(x_mem_fix, gen_os != "windows")
         x_mov_rr(R13, RSP)
         x_mov_ri(RBP, 0)                 # terminate frame-pointer walks at C boundary
         x_alu_ri(ALU_SUB, RSP, 8)
@@ -13780,7 +13801,7 @@ proc mg_find_own(globals: {Bool}, fixed: {Int}, main_end: Int): [String] {
 
 # `target` is one of the MACHINES of omg.omg, or "" for a program without a system.
 proc gen_reset(target: String) {
-    x_arm := target == "linux-arm64" or target == "macos-arm64"
+    x_arm := target[-6:] == "-arm64"
     x_reset()
     gen_strs := {}
     gen_f64s := {}
@@ -13817,6 +13838,11 @@ proc gen_program(program: List, argv: [String]): Int {
     x_bind(entry)
     if x_arm {
         if x_host_bss == 0 { arm.start(x_mem_fix) } else { arm.globals(x_mem_fix) }
+        # On x86-64 Windows leaves so much to the first proc, above where it returns to, and
+        # os_profile_over() looks there.
+        if gen_os == "windows" and x_host_bss == 0 {
+            for i in 0..5 { x_push_i(0) }
+        }
     }
     if gen_os == "macos" and x_host_bss == 0 {
         # The loader calls it like the main() of a C program: see mac_init().
@@ -13829,7 +13855,7 @@ proc gen_program(program: List, argv: [String]): Int {
         x_call(gen_fork_label)
     }
     x_store(BSS, rw_global("rt_entry_rsp"), RSP)
-    if x_arm { arm.apart() }
+    if x_arm and gen_os != "windows" { arm.apart() }
     if x_host_bss != 0 {
         x_call(places)
     }
@@ -13909,7 +13935,7 @@ proc generate_with(program: List, runtime: List, target: String, source_path: St
         # Copies of a program begin as programs: see os_fork in windows.omg.
         append(gen_symtab, x_here())
         append(gen_symtab, "fork_back")
-        x_bind(gen_fork_label)
+        x_begin(gen_fork_label)
         if gen_forks { x_call(rw_need("os_fork_back")) }
         x_ret()
         rw_emit_pending()
@@ -13983,7 +14009,7 @@ proc generate_hosted(program: List, host: List, argv: [String], target: String):
 }
 
 proc hosted_code_size(): Int {
-    return pe_align(length(x_code), x_arm ? arm.LINUX["NATIVE_PAGE"] : 4096)
+    return pe_align(length(x_code), x_arm ? arm.constant("NATIVE_PAGE", gen_os == "windows") : 4096)
 }
 
 # [code, data, offset of the first instruction], for the address `at`:

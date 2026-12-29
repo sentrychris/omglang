@@ -206,9 +206,9 @@ Rules:
   their declaration.) `f := other` gives the name another value, like that
   of any variable: every call of `f` in the file means what the name holds
   then, so `f := memo(f)` works for a proc that calls itself.
-- `:=` and compound assignment (`+=`, etc.) to a name that was never
-  declared raise UndefinedIdentError when they run. For `a[i] += v` and
-  `a.k += v`, the base object and index are evaluated once.
+- A name that nothing declares, read, called or given a value with `:=` or
+  `+=`, is an UndefinedIdentError before the program begins, also in a line
+  that never runs and in a type. For `a[i] += v` and `a.k += v`, the base object and index are evaluated once.
 - Destructuring (`alloc [a, [b, _]] := expr`, `[a, b] := expr`,
   `for [a, b] in pairs`, `for i, [a, b] in pairs`, and inside list/dict
   comprehensions) evaluates the right-hand side once, requires a list or
@@ -247,10 +247,10 @@ Rules:
   SyntaxError at compile time. Through a value (a closure, a module
   member) it is a TypeError at run time, and so is a call to a builtin
   with a wrong number of arguments.
-- A call to a name that is never defined compiles, and raises
-  UndefinedIdentError only when reached. Run `omg --check file.omg`
-  to check for undefined names and static-module missing exports or
-  wrong arities without running the program.
+- `module.name` where the module has no such name is an
+  UndefinedIdentError before the program begins, too. `str.newer ?? older`
+  asks whether it has. A wrong number of arguments for a proc of a module
+  is found by `omg --check file.omg`, or while the program runs.
 
 ## Expressions and precedence
 
@@ -423,9 +423,12 @@ Bool against an Int and raises TypeError.
   `alloc i := i` makes a copy of it.
 - Procs can be passed around as values (`alloc f := add`,
   `[add, sub]`, `{run: run}`). A string that names a proc is not one:
-  `alloc g := "add"  g(1, 2)` is a TypeError. Builtins cannot be used as
-  values (`alloc f := length` raises UndefinedIdentError); wrap one in
-  a proc.
+  `alloc g := "add"  g(1, 2)` is a TypeError.
+- The name of a builtin, and `panic` and `raise`, is a value too where it
+  means nothing else: `list.map(words, length)`. It is a proc that takes
+  what the builtin takes, and the same one everywhere (`length == length`
+  is `true`). As a statement of its own (`raise`, `exit`) it is an
+  UndefinedIdentError before the program begins, because it would do nothing.
 - Anonymous inline procs work in any expression position:
   `alloc double := proc(x) { return x * 2 }`, or passed directly as a
   callback. They capture enclosing locals by reference under the same
@@ -661,8 +664,9 @@ emit shapes.area(3)
   top-level statement that has the proc or the loop.
 - A first import in an `if` or a `try` at the top level runs the module
   only when it is reached, and an import further down does not run it
-  then: of its names only the procs are there. Import what several places
-  need at the top.
+  then: of its names only the procs are there, and when it declares
+  anything else that import is an UndefinedIdentError. Import what
+  several places need at the top.
 - The two branches of an `if` cannot import two files under one name, which
   would declare it twice. Import both, and choose one:
   `alloc sys := WINDOWS ? a : b`.

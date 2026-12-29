@@ -68,7 +68,7 @@ Kinds that you meet often:
 | `KeyError` | A dict has no such key |
 | `IndexError` | A list or a text has no such place |
 | `FileError` | The system cannot do it with this file: `FileError.NotFound` when there is none |
-| `UndefinedIdentError` | A name that nothing has: often a misspelt one |
+| `UndefinedIdentError` | A name that has no value yet. One that is misspelt is found before the program begins |
 
 `finally` is for what has to be done in any case, whether it went well or not:
 

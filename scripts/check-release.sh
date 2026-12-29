@@ -63,11 +63,14 @@ case "$(uname -sm)" in
     "Linux aarch64") KIND=linux-arm64 ;;
     "Darwin arm64") KIND=macos-arm64 ;;
     "Darwin x86_64") KIND=macos-x64 ;;
-    MINGW*x86_64|MSYS*x86_64) KIND=windows-x64 EXE=.exe ;;
+    MINGW*|MSYS*)
+        KIND=windows-x64 EXE=.exe
+        case "${PROCESSOR_IDENTIFIER:-}" in ARM*) KIND=windows-arm64 ;; esac
+        ;;
 esac
 [ "${1:-}" != --c ] || KIND=c
 case "$KIND" in
-    windows-x64) unpack_zip "$DIST"/omg-*-windows-x64.zip ;;
+    windows-*) unpack_zip "$DIST"/omg-*-"$KIND".zip ;;
     *) tar -xzf "$DIST"/omg-*-"$KIND".tar.gz ;;
 esac || { echo "  FAIL  the archive for this system cannot be unpacked"; exit 1; }
 FOLDER=$(ls)
@@ -106,6 +109,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 if [ "$KIND" != c ]; then
     if omg --build hello.omg other --target windows-x64 >other.log 2>&1 &&
+        omg --build hello.omg other-win-arm --target windows-arm64 >>other.log 2>&1 &&
         omg --build hello.omg other-arm --target linux-arm64 >>other.log 2>&1 &&
         omg --build hello.omg other-mac --target macos-arm64 >>other.log 2>&1 &&
         omg --build hello.omg other-mac-x64 --target macos-x64 >>other.log 2>&1 &&
@@ -115,6 +119,17 @@ if [ "$KIND" != c ]; then
         bad "it builds for Windows, Linux and macOS" "$(cat other.log)"
     fi
 fi
+# A window that is drawn once, for which no screen is needed.
+cat > window.omg <<'OMG'
+;;;omg
+import "std/ui" as ui
+alloc win := ui.Window("Release")
+win.show(ui.set(ui.Column([ui.Label("It works"), ui.Button("Good")]), {pad: 16}))
+win.tick()
+ui.save_picture(win, "window.png")
+emit f"{win.w > 100} {win.h > 40} {file_exists("window.png")}"
+OMG
+same "a program with a window, and the fonts for it" "true true true" "$(OMG_SCALE=1 omg window.omg 2>&1 | tr -d '\r')"
 if omg examples/hello_world.omg >example.log 2>&1; then ok "examples/hello_world.omg runs"; else bad "examples/hello_world.omg runs" "$(cat example.log)"; fi
 
 # The rest is the same on every system, so it is enough where the tools

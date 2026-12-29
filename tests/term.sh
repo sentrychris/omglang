@@ -28,7 +28,7 @@ else
 fi
 term_omg="$OMG_NATIVE"
 term_what="what it understands and sends, its window, real programs and a random user"
-if [ "$(omg_default_target)" = windows-x64 ]; then
+if [ -n "$OMG_WINDOWS" ]; then
     term_omg=""
     term_what="what it understands and sends, its window and a random user"
     echo "  (real programs skipped: Windows has no pseudo-terminals for OMG programs)"

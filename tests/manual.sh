@@ -18,6 +18,13 @@ manual_doc() { "$OMG_NATIVE" tools/doc/omg-doc.omg "$@" 2>&1; }
 manual_std=$(ls std/*.omg)
 # std/ffi needs machine code or C.
 manual_others=$(printf '%s\n' $manual_std | grep -vxF std/ffi.omg)
+# Its examples start the commands of Unix, and JavaScript starts no programs.
+manual_js=$(printf '%s\n' $manual_others | grep -vxF std/process.omg)
+manual_here="$manual_std"
+if [ -n "$OMG_WINDOWS" ]; then
+    manual_here=$(printf '%s\n' $manual_std | grep -vxF std/process.omg)
+    manual_others="$manual_js"
+fi
 # Their commands are for a shell of Unix.
 manual_pages="$(ls docs/guide/*.md) README.md docs/01-quickstart.md docs/03-language-tour.md docs/04-pipeline.md
     docs/07-debugging.md docs/12-raw-mode.md docs/13-packages.md docs/built-in-functions.md
@@ -28,7 +35,7 @@ manual_check() {
 }
 
 pages_are_made() { manual_doc --is-made docs/std --contents tools/doc/std.toml $manual_std; }
-examples_native() { manual_doc --test $manual_std; }
+examples_native() { manual_doc --test $manual_here; }
 examples_vm() { manual_doc --with "$OMG_NATIVE --vm" --test $manual_others; }
 pages_native() { manual_doc --test $manual_pages; }
 pages_vm() { manual_doc --with "$OMG_NATIVE --vm" --test $manual_pages; }
@@ -46,8 +53,8 @@ builtins_are_told() {
 examples_js() {
     local file name code=0
     mkdir -p "$MANUAL_W/js"
-    manual_doc --programs "$MANUAL_W/js" $manual_others > /dev/null || return 1
-    for file in $manual_others; do
+    manual_doc --programs "$MANUAL_W/js" $manual_js > /dev/null || return 1
+    for file in $manual_js; do
         name=$(basename "$file" .omg)
         mkdir -p "$MANUAL_W/js/$name"
         "$OMG_NATIVE" --emit-js "$MANUAL_W/js/${name}_examples.omg" "$MANUAL_W/js/$name.js" || { code=1; continue; }
@@ -55,6 +62,36 @@ examples_js() {
     done
     return $code
 }
+
+# The programs in examples/ that somebody could use, with what they print in
+# tests/fixtures/examples.expected. useful NAME COMMAND...: run all with this omg.
+useful() {
+    local work="$MANUAL_W/$1"
+    shift
+    mkdir -p "$work/files/deep"
+    printf 'the same' > "$work/files/a.txt"
+    printf 'the same' > "$work/files/deep/b.txt"
+    printf 'the sama' > "$work/files/c.txt"
+    printf 'water,el agua / agua\n' > "$work/words.csv"
+    {
+        "$@" examples/access_log.omg examples/data/access_log.txt --most 3
+        "$@" examples/access_log.omg - --day 2026-12-28 --most 1 < examples/data/access_log.txt
+        "$@" examples/access_log.omg nothing.txt
+        "$@" examples/duplicates.omg "$work/files"
+        "$@" examples/duplicates.omg "$work/files" --names "c*"
+        "$@" examples/site.omg examples/data/site "$work/site" --name Bread
+        cat "$work/site/index.html" "$work/site/loaf.html" "$work/site/trouble.html"
+        printf 'wine\nAGUA\n' | "$@" examples/flashcards.omg "$work/words.csv"
+        printf 'agua\n' | "$@" examples/flashcards.omg "$work/words.csv"
+        "$@" examples/flashcards.omg "$work/words.csv" < /dev/null
+        printf '{"Read": ["2026-12-28", "2026-12-27", "2026-12-25"], "Rest": []}' > "$work/habits.json"
+        "$@" examples/habits.omg --file "$work/habits.json" --today 2026-12-29 --picture "$work/habits.png"
+        od -An -c -j1 -N3 "$work/habits.png"
+    } 2>&1 | tr -d '\r' | sed "s|$work|WORK|g" > "$work/out"
+    diff tests/fixtures/examples.expected "$work/out"
+}
+useful_native() { useful useful-native "$OMG_NATIVE"; }
+useful_vm() { useful useful-vm "$OMG_NATIVE" --vm; }
 
 manual_says() {
     case "$1" in
@@ -65,9 +102,11 @@ manual_says() {
         examples_js) echo "the examples in std/, as JavaScript" ;;
         pages_native) echo "the programs in the guide and the manual do what the pages say" ;;
         pages_vm) echo "the programs in the guide and the manual, on the interpreter" ;;
+        useful_native) echo "the useful programs in examples/ do what they are for" ;;
+        useful_vm) echo "the useful programs in examples/, on the interpreter" ;;
     esac
 }
-manual_checks="builtins_are_told pages_are_made examples_native examples_vm"
+manual_checks="builtins_are_told pages_are_made examples_native examples_vm useful_native useful_vm"
 if command -v node > /dev/null 2>&1; then manual_checks="$manual_checks examples_js"; fi
 if [ -z "$OMG_WINDOWS" ]; then manual_checks="$manual_checks pages_native pages_vm"; fi
 

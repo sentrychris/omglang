@@ -69,8 +69,8 @@ omg --build hello.omg hello   # make an executable, of about 40 KB, that needs n
 omg --help                    # the rest: format, test, measure, JavaScript, C, ...
 ```
 
-`--target windows-x64`, `linux-x64`, `linux-arm64`, `macos-arm64` or `macos-x64` builds for another system
-than your own, from any of them.
+`--target windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`, `macos-arm64` or `macos-x64` builds for
+another system than your own, from any of them.
 
 ## What it is like
 
@@ -119,7 +119,7 @@ Programs to read, to run and to take apart:
 
 | | |
 | --- | --- |
-| [`examples/`](examples) | Small ones: [a maze](examples/maze_solver.omg), [prime numbers](examples/prime_sieve.omg), [classes](examples/oop_shapes.omg), [a spinning donut](examples/donut.omg), and [games for the terminal](examples/games/README.md) |
+| [`examples/`](examples) | To read and to change: [a report of a web server's log](examples/access_log.omg), [a web site out of Markdown](examples/site.omg), [a window](examples/habits.omg), [a maze](examples/maze_solver.omg), [prime numbers](examples/prime_sieve.omg), [classes](examples/oop_shapes.omg), [a spinning donut](examples/donut.omg), and [games for the terminal](examples/games/README.md) |
 | [`tools/unix/`](tools/README.md) | About 120 commands such as `grep`, `sort` and `find` |
 | [`tools/lib/http.omg`](docs/09-http-server.md) | A web server |
 | [`tools/db/`](tools/db/README.md) | A small SQL database |

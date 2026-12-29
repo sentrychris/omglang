@@ -180,44 +180,46 @@ Numbers, choices and words that nobody can foresee. [More](random.md)
 
 Searching texts for a pattern. [More](regex.md)
 
-- [`regex.compile(pattern: String): Dict`](regex.md#compile): Read a pattern once, for one that is used many times.
+- [`regex.compile(pattern: String, options: Dict := {}): Dict`](regex.md#compile): Read a pattern once, for one that is used many times.
 - [`regex.is_match(pattern: String | Dict, text: String): Bool`](regex.md#is_match): Is there a place in the text where the pattern fits?
-- [`regex.find(pattern: String | Dict, text: String): Dict?`](regex.md#find): The first place where the pattern fits, as `{start, end, text}`, or none.
+- [`regex.find(pattern: String | Dict, text: String, from: Int := 0): Dict?`](regex.md#find): The first place where the pattern fits, or none:
+- [`regex.whole(pattern: String | Dict, text: String): Dict?`](regex.md#whole): The match if the pattern fits the whole text, from its beginning to its end, or none.
 - [`regex.find_all(pattern: String | Dict, text: String): [Dict]`](regex.md#find_all): All places where the pattern fits, one behind the other.
-- [`regex.replace(pattern: String | Dict, text: String, repl: String): String`](regex.md#replace): The text with `repl` in the first place where the pattern fits.
-- [`regex.replace_all(pattern: String | Dict, text: String, repl: String): String`](regex.md#replace_all): The text with `repl` in every place where the pattern fits.
-- [`regex.split(pattern: String | Dict, text: String): [String]`](regex.md#split): The parts of the text between the places where the pattern fits.
+- [`regex.replace(pattern: String | Dict, text: String, by: String | Proc | Dict): String`](regex.md#replace): The text with `by` in the first place where the pattern fits.
+- [`regex.replace_all(pattern: String | Dict, text: String, by: String | Proc | Dict): String`](regex.md#replace_all): The text with `by` in every place where the pattern fits.
+- [`regex.split(pattern: String | Dict, text: String, most: Int := -1): [String]`](regex.md#split): The parts of the text between the places where the pattern fits.
+- [`regex.escape(text: String): String`](regex.md#escape): A pattern that fits this text and nothing else: with a `\` before every sign that means something.
 
 ## std/bytes
 
-Binary encoding, endianness, and byte-list toolkit. [More](bytes.md)
+Bytes as text (hex, Base64), and numbers in files and packets. [More](bytes.md)
 
-- [`bytes.to_hex(b: List | String): String`](bytes.md#to_hex): Encode a byte list (or UTF-8 string) into a lowercase hexadecimal string.
-- [`bytes.from_hex(s: String): List`](bytes.md#from_hex): Decode a hexadecimal string (uppercase or lowercase) into a byte list.
-- [`bytes.base64_encode(b: List | String): String`](bytes.md#base64_encode): Encode a byte list (or UTF-8 string) using RFC 4648 standard Base64 with '=' padding.
-- [`bytes.base64_decode(s: String): List`](bytes.md#base64_decode): Decode an RFC 4648 standard Base64 string into a byte list.
-- [`bytes.read_u16_le(b: List, off: Int): Int`](bytes.md#read_u16_le): Read an unsigned 16-bit little-endian integer from `b` at byte offset `off`.
-- [`bytes.read_u16_be(b: List, off: Int): Int`](bytes.md#read_u16_be): Read an unsigned 16-bit big-endian integer from `b` at byte offset `off`.
-- [`bytes.read_u32_le(b: List, off: Int): Int`](bytes.md#read_u32_le): Read an unsigned 32-bit little-endian integer from `b` at byte offset `off`.
-- [`bytes.read_u32_be(b: List, off: Int): Int`](bytes.md#read_u32_be): Read an unsigned 32-bit big-endian integer from `b` at byte offset `off`.
-- [`bytes.read_u64_le(b: List, off: Int): Int`](bytes.md#read_u64_le): Read a 64-bit little-endian integer from `b` at byte offset `off`.
-- [`bytes.read_u64_be(b: List, off: Int): Int`](bytes.md#read_u64_be): Read a 64-bit big-endian integer from `b` at byte offset `off`.
-- [`bytes.write_u16_le(b: List, off: Int, v: Int)`](bytes.md#write_u16_le): Write the low 16 bits of integer `v` into `b` at `off` in little-endian order.
-- [`bytes.write_u16_be(b: List, off: Int, v: Int)`](bytes.md#write_u16_be): Write the low 16 bits of integer `v` into `b` at `off` in big-endian order.
-- [`bytes.write_u32_le(b: List, off: Int, v: Int)`](bytes.md#write_u32_le): Write the low 32 bits of integer `v` into `b` at `off` in little-endian order.
-- [`bytes.write_u32_be(b: List, off: Int, v: Int)`](bytes.md#write_u32_be): Write the low 32 bits of integer `v` into `b` at `off` in big-endian order.
-- [`bytes.write_u64_le(b: List, off: Int, v: Int)`](bytes.md#write_u64_le): Write all 64 bits of integer `v` into `b` at `off` in little-endian order.
-- [`bytes.write_u64_be(b: List, off: Int, v: Int)`](bytes.md#write_u64_be): Write all 64 bits of integer `v` into `b` at `off` in big-endian order.
-- [`bytes.u16_le(v: Int): List`](bytes.md#u16_le): Pack integer `v` into a new 2-byte little-endian byte list.
-- [`bytes.u16_be(v: Int): List`](bytes.md#u16_be): Pack integer `v` into a new 2-byte big-endian byte list.
-- [`bytes.u32_le(v: Int): List`](bytes.md#u32_le): Pack integer `v` into a new 4-byte little-endian byte list.
-- [`bytes.u32_be(v: Int): List`](bytes.md#u32_be): Pack integer `v` into a new 4-byte big-endian byte list.
-- [`bytes.u64_le(v: Int): List`](bytes.md#u64_le): Pack integer `v` into a new 8-byte little-endian byte list.
-- [`bytes.u64_be(v: Int): List`](bytes.md#u64_be): Pack integer `v` into a new 8-byte big-endian byte list.
-- [`bytes.equal(a: List | String, b: List | String): Bool`](bytes.md#equal): Return true if byte lists (or strings) `a` and `b` have identical length and bytes.
-- [`bytes.concat(chunks: List): List`](bytes.md#concat): Concatenate a list of byte lists (or strings) into a single byte list using `bytes_copy`.
-- [`bytes.find(haystack: List | String, needle: List | String, start: Int): Int`](bytes.md#find): Find the first byte index >= `start` of `needle` inside `haystack`, or -1 if not found.
-- [`bytes.xor(a: List | String, b: List | String): List`](bytes.md#xor): XOR every byte of `a` with repeating key `b` and return a new byte list.
+- [`bytes.to_hex(b: List | String): String`](bytes.md#to_hex): Bytes as hexadecimal digits, two for each.
+- [`bytes.from_hex(s: String): List`](bytes.md#from_hex): The bytes that hexadecimal digits stand for, large or small ones.
+- [`bytes.base64_encode(b: List | String): String`](bytes.md#base64_encode): Bytes in Base64 (RFC 4648), with `=` at the end where it is needed: letters and digits that pass where only text may, four for three bytes.
+- [`bytes.base64_decode(s: String): List`](bytes.md#base64_decode): The bytes that a text in Base64 stands for.
+- [`bytes.read_u16_le(b: List, off: Int): Int`](bytes.md#read_u16_le): The number in the 2 bytes from `off` on, lowest first.
+- [`bytes.read_u16_be(b: List, off: Int): Int`](bytes.md#read_u16_be): The number in the 2 bytes from `off` on, highest first.
+- [`bytes.read_u32_le(b: List, off: Int): Int`](bytes.md#read_u32_le): The number in the 4 bytes from `off` on, lowest first.
+- [`bytes.read_u32_be(b: List, off: Int): Int`](bytes.md#read_u32_be): The number in the 4 bytes from `off` on, highest first.
+- [`bytes.read_u64_le(b: List, off: Int): Int`](bytes.md#read_u64_le): The number in the 8 bytes from `off` on, lowest first.
+- [`bytes.read_u64_be(b: List, off: Int): Int`](bytes.md#read_u64_be): The number in the 8 bytes from `off` on, highest first, as `read_u64_le` has it.
+- [`bytes.write_u16_le(b: List, off: Int, v: Int)`](bytes.md#write_u16_le): Put the lowest 16 bits of `v` into the 2 bytes of `b` from `off` on, lowest first.
+- [`bytes.write_u16_be(b: List, off: Int, v: Int)`](bytes.md#write_u16_be): Put the lowest 16 bits of `v` into the 2 bytes of `b` from `off` on, highest first.
+- [`bytes.write_u32_le(b: List, off: Int, v: Int)`](bytes.md#write_u32_le): Put the lowest 32 bits of `v` into the 4 bytes of `b` from `off` on, lowest first.
+- [`bytes.write_u32_be(b: List, off: Int, v: Int)`](bytes.md#write_u32_be): Put the lowest 32 bits of `v` into the 4 bytes of `b` from `off` on, highest first.
+- [`bytes.write_u64_le(b: List, off: Int, v: Int)`](bytes.md#write_u64_le): Put `v` into the 8 bytes of `b` from `off` on, lowest first.
+- [`bytes.write_u64_be(b: List, off: Int, v: Int)`](bytes.md#write_u64_be): Put `v` into the 8 bytes of `b` from `off` on, highest first.
+- [`bytes.u16_le(v: Int): List`](bytes.md#u16_le): The lowest 16 bits of `v` as 2 new bytes, lowest first.
+- [`bytes.u16_be(v: Int): List`](bytes.md#u16_be): The lowest 16 bits of `v` as 2 new bytes, highest first.
+- [`bytes.u32_le(v: Int): List`](bytes.md#u32_le): The lowest 32 bits of `v` as 4 new bytes, lowest first.
+- [`bytes.u32_be(v: Int): List`](bytes.md#u32_be): The lowest 32 bits of `v` as 4 new bytes, highest first.
+- [`bytes.u64_le(v: Int): List`](bytes.md#u64_le): `v` as 8 new bytes, lowest first.
+- [`bytes.u64_be(v: Int): List`](bytes.md#u64_be): `v` as 8 new bytes, highest first.
+- [`bytes.equal(a: List | String, b: List | String): Bool`](bytes.md#equal): Are they the same bytes?
+- [`bytes.concat(chunks: List): List`](bytes.md#concat): All of these bytes and texts, one behind the other.
+- [`bytes.find(haystack: List | String, needle: List | String, start: Int): Int`](bytes.md#find): Where `needle` begins in `haystack`, from `start` on: an index, or -1.
+- [`bytes.xor(a: List | String, b: List | String): List`](bytes.md#xor): Each byte of `a` with one of `b` in turn, by exclusive or: doing it twice gives `a` again.
 
 ## std/files
 
@@ -347,29 +349,29 @@ The rules of the world's time zones, for `std/time`. [More](zones.md)
 
 ## std/json
 
-RFC 8259 JSON parser, serializer, and pretty-printer. [More](json.md)
+Reading and writing JSON (RFC 8259). [More](json.md)
 
-- [`json.parse(text: String)`](json.md#parse): Parse an RFC 8259 JSON string into OMG values: objects -> dict, arrays -> list, strings -> string, integers -> int, fractional/exponential numbers -> float, booleans -> bool, null -> none.
-- [`json.stringify(val): String`](json.md#stringify): Serialize an OMG value into a compact canonical JSON string.
-- [`json.pretty(val, indent_spaces: Int): String`](json.md#pretty): Serialize an OMG value into a multi-line indented JSON string using `indent_spaces` spaces per nesting level (must be a non-negative int).
+- [`json.parse(text: String)`](json.md#parse): The value that a text in JSON stands for.
+- [`json.stringify(val): String`](json.md#stringify): A value as JSON on one line, without blanks: to send, or for a file with one value on each line.
+- [`json.pretty(val, indent_spaces: Int): String`](json.md#pretty): A value as JSON that people like to read: each thing on a line of its own, `indent_spaces` further in for each level.
 
 ## std/csv
 
-RFC 4180 CSV / TSV parser and serializer. [More](csv.md)
+Tables as text, as spreadsheets save and open them (CSV, RFC 4180). [More](csv.md)
 
-- [`csv.parse_with_delim(text: String, delim: String): [[String]]`](csv.md#parse_with_delim): Parse delimited text (`delim` is a single-character string such as "," or "\t") according to RFC 4180 rules, returning a list of rows (each a list of strings).
-- [`csv.parse(text: String): [[String]]`](csv.md#parse): Parse RFC 4180 comma-separated CSV text into a list of rows (each a list of strings).
-- [`csv.parse_dicts_with_delim(text: String, delim: String): [{String}]`](csv.md#parse_dicts_with_delim): Parse delimited text using the first row as column headers, returning a list of dicts.
-- [`csv.parse_dicts(text: String): [{String}]`](csv.md#parse_dicts): Parse comma-separated CSV text using the first row as header keys, returning a list of dicts.
-- [`csv.stringify_with_delim(rows: [List], delim: String): String`](csv.md#stringify_with_delim): Serialize a list of rows (list of lists) into RFC 4180 delimited text using `delim`.
-- [`csv.stringify(rows: [List]): String`](csv.md#stringify): Serialize a list of rows (list of lists) into comma-separated RFC 4180 CSV text.
+- [`csv.parse_with_delim(text: String, delim: String): [[String]]`](csv.md#parse_with_delim): The rows of a table with `delim`, one character, between the fields.
+- [`csv.parse(text: String): [[String]]`](csv.md#parse): The rows of a table, each a list of texts.
+- [`csv.parse_dicts_with_delim(text: String, delim: String): [{String}]`](csv.md#parse_dicts_with_delim): As `parse_dicts`, with `delim` between the fields.
+- [`csv.parse_dicts(text: String): [{String}]`](csv.md#parse_dicts): A table whose first row has the names of the columns: a dict for each of the other rows.
+- [`csv.stringify_with_delim(rows: [List], delim: String): String`](csv.md#stringify_with_delim): As `stringify`, with `delim` between the fields.
+- [`csv.stringify(rows: [List]): String`](csv.md#stringify): Rows as text, without a line end behind the last one.
 
 ## std/toml
 
-Pure-OMG TOML configuration parser and serializer. [More](toml.md)
+Settings that people write by hand (TOML 1.0). [More](toml.md)
 
-- [`toml.parse(text: String): Dict`](toml.md#parse): Parse a TOML document string into a nested OMG dict.
-- [`toml.stringify(tbl): String`](toml.md#stringify): Serialize an OMG dict into clean, valid TOML text with top-level scalars first followed by `[section]` tables and `[[array]]` tables.
+- [`toml.parse(text: String): Dict`](toml.md#parse): The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`.
+- [`toml.stringify(tbl): String`](toml.md#stringify): A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list.
 
 ## std/url
 
@@ -385,15 +387,15 @@ Addresses of the web, taken apart and put together. [More](url.md)
 
 ## std/crypto
 
-Cryptographic hashing, HMAC, CRC-32, FNV-1a, and constant-time equality. [More](crypto.md)
+Checksums, and proof that a message is from somebody who knows a secret. [More](crypto.md)
 
-- [`crypto.sha256(data: List | String): List`](crypto.md#sha256): Compute the FIPS 180-4 SHA-256 digest of `data` (string or byte list) and return it as a 32-byte `OmgBytes` byte list.
-- [`crypto.sha256_hex(data: List | String): String`](crypto.md#sha256_hex): Compute the SHA-256 digest of `data` (string or byte list) and return it as a 64-character lowercase hexadecimal string.
-- [`crypto.hmac_sha256(key: List | String, data: List | String): List`](crypto.md#hmac_sha256): Compute the RFC 2104 HMAC-SHA256 authentication tag for `key` and `data` (each a string or byte list), returning a 32-byte `OmgBytes` byte list.
-- [`crypto.hmac_sha256_hex(key: List | String, data: List | String): String`](crypto.md#hmac_sha256_hex): Compute the HMAC-SHA256 authentication tag and return it as a 64-character lowercase hexadecimal string.
-- [`crypto.crc32(data: List | String): Int`](crypto.md#crc32): Compute the IEEE 802.3 CRC-32 checksum of `data` (string or byte list), returning an unsigned 32-bit integer in 0..4294967295.
-- [`crypto.fnv1a_64(data: List | String): Int`](crypto.md#fnv1a_64): Compute the 64-bit FNV-1a hash of `data` (string or byte list).
-- [`crypto.constant_time_eq(a: List | String, b: List | String): Bool`](crypto.md#constant_time_eq): Compare two byte lists or strings in constant time (no early exit on mismatch).
+- [`crypto.sha256(data: List | String): List`](crypto.md#sha256): The SHA-256 (FIPS 180-4) of a text or of bytes: 32 bytes.
+- [`crypto.sha256_hex(data: List | String): String`](crypto.md#sha256_hex): The same as 64 hexadecimal digits, as `sha256sum` writes it.
+- [`crypto.hmac_sha256(key: List | String, data: List | String): List`](crypto.md#hmac_sha256): The HMAC-SHA256 (RFC 2104) of `data`: 32 bytes that only somebody can make who knows `key`, which is a secret of 32 bytes by chance.
+- [`crypto.hmac_sha256_hex(key: List | String, data: List | String): String`](crypto.md#hmac_sha256_hex): The same as 64 hexadecimal digits.
+- [`crypto.crc32(data: List | String): Int`](crypto.md#crc32): The CRC-32 of zip, gzip and PNG: a number from 0 to 4294967295.
+- [`crypto.fnv1a_64(data: List | String): Int`](crypto.md#fnv1a_64): FNV-1a with 64 bits, a quick number to sort things into groups by.
+- [`crypto.constant_time_eq(a: List | String, b: List | String): Bool`](crypto.md#constant_time_eq): Are they the same bytes?
 
 ## std/ui
 
@@ -464,8 +466,8 @@ Programs with windows: buttons, texts, lists, tables, menus and dialogs. [More](
 Spread work over the processors of the machine. [More](workers.md)
 
 - [`workers.count(): Int`](workers.md#count): How many processors this program may use.
-- [`workers.map(work: Proc | Dict, items: List): List`](workers.md#map)
-- [`workers.map_with(work: Proc | Dict, items: List, options: Dict): List`](workers.md#map_with)
+- [`workers.map(work: Proc | Dict, items: List): List`](workers.md#map): What `work` makes of each item, in their order.
+- [`workers.map_with(work: Proc | Dict, items: List, options: Dict): List`](workers.md#map_with): The same with options: `workers`, how many copies, at most one for each item, and `classes`, those of the objects in the results.
 
 ## std/ffi
 

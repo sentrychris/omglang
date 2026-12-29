@@ -20,6 +20,7 @@ only when the maintainer has said so for this version.
 | `omg-VERSION-macos-arm64.tar.gz` | macOS on Apple's processors: the same |
 | `omg-VERSION-macos-x64.tar.gz` | macOS on Intel's processors: the same |
 | `omg-VERSION-windows-x64.zip` | Windows x86-64: the same with `bin/omg.exe` |
+| `omg-VERSION-windows-arm64.zip` | the same for Windows on 64-bit ARM |
 | `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile |
 | `omglang_VERSION_{amd64,arm64}.deb` | Debian, Ubuntu and what is made from them: the archive for Linux as a package |
 | `omglang-VERSION.{x86_64,aarch64}.rpm` | Fedora, openSUSE and the like: the same |
@@ -33,6 +34,10 @@ only when the maintainer has said so for this version.
 `VERSION` is the one in `src/omg.omg`, which `omg --version` prints. The
 extension has its own, in `vscode/package.json`, because it changes at
 its own pace.
+
+In the repository `std/ui` finds the files that it is made of in `tools/`. In a release they lie
+in `bin/tools/`, picked out by `scripts/imports.omg`, with those fonts of `tools/draw/fonts` that
+windows are written in. So `bin/std/ui.omg` is in a release and not in the `bin/` of the repository.
 
 The script builds a clean export of the last commit in a fixed folder,
 so the same commit gives the same bytes on any Linux x86-64 machine with

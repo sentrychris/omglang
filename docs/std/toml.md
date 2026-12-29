@@ -2,12 +2,29 @@
 
 # std/toml
 
-Pure-OMG TOML configuration parser and serializer.
+Settings that people write by hand (TOML 1.0).
 
-Self-contained, zero-dependency TOML 1.0 parser and serializer operating on
-UTF-8 byte buffers for linear-time scanning.
+```omg
+import "std/toml" as toml
 
-Parsing supports:
+alloc text := "title = \"My site\"\n\n[server]\nport = 8_080\nnames = [\"a\", \"b\"]\n"
+alloc settings := toml.parse(text)
+settings.server.port                       # 8080
+settings.server.names                      # ["a", "b"]
+```
+
+Such a file looks like this:
+
+```toml
+title = "My site"
+
+[server]
+port = 8_080            # what stands behind # is for people
+names = ["a", "b"]
+```
+
+It may contain:
+
   - Comments (`# ...`) and blank lines
   - Bare keys (`A-Za-z0-9_-`), basic/literal quoted keys, and dotted keys
   - Table headers (`[section]`, `[a.b.c]`) and arrays of tables (`[[items]]`)
@@ -23,8 +40,8 @@ does, with line information.
 
 | | |
 | --- | --- |
-| [`parse`](#parse) | Parse a TOML document string into a nested OMG dict. |
-| [`stringify`](#stringify) | Serialize an OMG dict into clean, valid TOML text with top-level scalars first followed by `[section]` tables and `[[array]]` tables. |
+| [`parse`](#parse) | The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`. |
+| [`stringify`](#stringify) | A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list. |
 
 ## parse
 
@@ -32,9 +49,14 @@ does, with line information.
 toml.parse(text: String): Dict
 ```
 
-Parse a TOML document string into a nested OMG dict.
-Raises `ValueError` on syntax errors, duplicate keys/tables, invalid escapes,
-invalid numbers, or nesting exceeding 128 levels.
+The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for
+`[[name]]`. What is wrong is a `ValueError` with the number of the line, and so is a name
+that is there twice.
+
+```omg
+toml.parse("a = 1\n[b.c]\nd = 2.5\n")      # {a: 1, b: {c: {d: 2.5}}}
+toml.parse("a = \n")                       # ValueError
+```
 
 ## stringify
 
@@ -42,8 +64,11 @@ invalid numbers, or nesting exceeding 128 levels.
 toml.stringify(tbl): String
 ```
 
-Serialize an OMG dict into clean, valid TOML text with top-level scalars
-first followed by `[section]` tables and `[[array]]` tables.
-Produces lossless roundtrip text: `parse(stringify(tbl)) == tbl`.
-Raises `ValueError` if `tbl` is not a dict or contains unsupported values
-(`none`, procs, or nesting > 128).
+A dict as TOML, that `parse` makes the same dict of: first what is simple, then a
+`[section]` for each dict in it and `[[name]]` for each dict of a list. TOML has no word for
+`none`, which is a `ValueError`.
+
+```omg
+toml.stringify({title: "My site", server: {port: 8080}})
+    # "title = \"My site\"\n\n[server]\nport = 8080\n"
+```

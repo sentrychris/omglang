@@ -32,7 +32,7 @@ debug_run() {
 
 section "Debug information (omg --build --debug)"
 
-assert_contains "--debug says which systems it is for" "only linux-x64, linux-arm64, macos-arm64, macos-x64 and windows-x64 are supported" \
+assert_contains "--debug says which systems it is for" "only linux-x64, linux-arm64, macos-arm64, macos-x64, windows-x64 and windows-arm64 are supported" \
     "$("$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/program" --target c 2>&1)"
 
 debug_lldb() { LC_ALL=C.UTF-8 debug_run lldb --no-use-colors -b -O "command script import scripts/lldb_omg.py" "$@" | sed -E 's/0x[0-9a-f]+/@/g'; }
@@ -67,7 +67,7 @@ if command -v lldb >/dev/null 2>&1; then
     for target in macos-arm64 macos-x64; do
         "$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/$target" --target "$target" >/dev/null 2>"$DEBUG_W/log" ||
             fail "a program for $target builds with --debug" "$(cat "$DEBUG_W/log")"
-        out=$(debug_lldb -o "breakpoint set -n add" -o "image lookup -v -n Dog.speak" -o "image lookup -n rt_add" "$DEBUG_W/$target")
+        out=$(debug_lldb -o "breakpoint set -s $target -n add" -o "image lookup -v -n Dog.speak" -o "image lookup -n rt_add" "$DEBUG_W/$target")
         assert_contains "lldb finds the lines of a program for $target" "add + " "$(grep "at program.omg:18," <<< "$out")"
         assert_contains "its variables ($target)" 'name = "text", type = "value"' "$out"
         assert_contains "and the names of its procs and the runtime's ($target)" "rt_add" "$(grep "omg:Dog.speak\|Summary: .*rt_add" <<< "$out" | tr -d '\n')"

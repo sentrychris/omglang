@@ -6,6 +6,7 @@
 #   omg-VERSION-macos-arm64.tar.gz    omg for macOS on Apple's processors
 #   omg-VERSION-macos-x64.tar.gz      omg for macOS on Intel's processors
 #   omg-VERSION-windows-x64.zip       omg.exe for Windows on x86-64
+#   omg-VERSION-windows-arm64.zip     omg.exe for Windows on 64-bit ARM
 #   omg-VERSION-c.tar.gz              omg as one C file, for anything else
 #                                     with a compiler
 #   omglang_VERSION_amd64.deb         omg as a package for Debian and Ubuntu,
@@ -89,11 +90,23 @@ echo "== omg $VERSION, from $(git -C "$DIST" rev-parse --short HEAD)"
 scripts/build.sh
 bin/omg --emit-c src/omg.omg "$WORK/omg.c"
 bin/omg --build src/omg.omg "$WORK/omg-arm64" --target linux-arm64
+bin/omg --build src/omg.omg "$WORK/omg-arm64.exe" --target windows-arm64
 # Its name is part of its signature.
 for kind in macos-arm64 macos-x64; do
     mkdir "$WORK/$kind"
     bin/omg --build src/omg.omg "$WORK/$kind/omg" --target "$kind"
 done
+
+# std/ui is made of many files, which lie in tools/ beside std/ as in the
+# repository, with fonts for the text of windows. For letters that these
+# do not have, a program takes the fonts of its system.
+mkdir -p "$WORK/ui/std" "$WORK/ui/tools/draw/fonts"
+cp std/ui.omg "$WORK/ui/std/"
+bin/omg scripts/imports.omg std/ui.omg | grep '^tools/' | while read -r file; do
+    mkdir -p "$WORK/ui/$(dirname "$file")"
+    cp "$file" "$WORK/ui/$file"
+done
+cp tools/draw/fonts/{Inter,LiberationSans,LiberationMono}-*.ttf tools/draw/fonts/{Inter,Liberation}-LICENSE.txt "$WORK/ui/tools/draw/fonts/"
 
 # What every archive of omg holds beside omg itself: it reads these from
 # the folder it is in.
@@ -102,6 +115,7 @@ folder() {
     local dir="$WORK/$1"
     mkdir -p "$dir/bin"
     cp -R bin/std bin/x64 bin/omg_rt.h bin/raw_rt.h bin/omg_rt.js "$dir/bin/"
+    cp -R "$WORK/ui/." "$dir/bin/"
     cp -R examples "$dir/"
     cp LICENSE CHANGELOG.md "$dir/"
     echo "$dir"
@@ -178,15 +192,21 @@ xattr -d com.apple.quarantine bin/omg
 \`\`\`"
 done
 
-echo "== Windows x86-64"
-dir=$(folder "omg-$VERSION-windows-x64")
-cp bin/omg.exe "$dir/bin/omg.exe"
-readme "$dir" "Nothing has to be installed. Put \`bin\` on your PATH, in PowerShell:
+# windows KIND OMG: the archive for this kind of Windows.
+windows() {
+    local dir
+    dir=$(folder "omg-$VERSION-$1")
+    cp "$2" "$dir/bin/omg.exe"
+    readme "$dir" "Nothing has to be installed. Put \`bin\` on your PATH, in PowerShell:
 
 \`\`\`powershell
 \$env:Path = \"\$PWD\\bin;\$env:Path\"
 \`\`\`"
-pack_zip "omg-$VERSION-windows-x64"
+    pack_zip "omg-$VERSION-$1"
+}
+echo "== Windows"
+windows windows-x64 bin/omg.exe
+windows windows-arm64 "$WORK/omg-arm64.exe"
 
 echo "== C source, for other systems"
 dir=$(folder "omg-$VERSION-c")

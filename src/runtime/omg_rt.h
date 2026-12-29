@@ -8052,7 +8052,8 @@ static void omg_sock_prepare(omg_sock_t fd) {
 }
 
 static int omg_no_answer = 0;      /* The last name was not found because no server said anything about it. */
-static int omg_no_lookup = 0;      /* ... or because this program has no file, no memory left to ask: errno. */
+static int omg_no_lookup = 0;      /* ... or because this program has no file, no memory left to ask, or no right to: errno. */
+static int omg_confined = 0;       /* After process_confine(). */
 
 /* Resolve "host:port" via getaddrinfo, suitable for either AI_PASSIVE
  * (listen/bind) or active (connect). Caller owns the returned addrinfo
@@ -8075,6 +8076,8 @@ static struct addrinfo *omg_resolve_addr(const char *host, int port, int passive
     omg_no_answer = rc == EAI_AGAIN;
     /* glibc says "no such name" when it cannot open its files. */
     omg_no_lookup = rc != 0 && (errno == EMFILE || errno == ENFILE || errno == ENOMEM) ? errno : 0;
+    /* A C library says of a program that may not ask what comes to its mind. */
+    if (rc != 0 && omg_confined) omg_no_lookup = EPERM;
     if (rc != 0) return NULL;
     return res;
 }
@@ -8129,6 +8132,15 @@ static int omg_unix_addr(Value host, OmgUnixAddr *sa, const char *what) {
 #define OMG_UNIX_LEN ((socklen_t)sizeof(struct sockaddr_un))
 #define OMG_ADDR_IN_USE() (errno == EADDRINUSE)
 #define OMG_REFUSED()     (errno == ECONNREFUSED)
+#endif
+
+#ifdef _WIN32
+static int omg_win_there(const char *path) {
+    wchar_t *w = omg_os_wide(path);
+    int there = w && GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES;
+    free(w);
+    return there;
+}
 #endif
 
 /* A socket's file stays when its server ends. When nobody answers there,
@@ -8221,6 +8233,15 @@ static Value omg_unix_listen(const OmgUnixAddr *sa, const char *host) {
         else errno = EADDRINUSE;
 #endif
     }
+#ifdef _WIN32
+    if (r != 0) {
+        /* Without the folder it is a "network that is down". */
+        char folder[sizeof(sa->path) + 4];
+        int e = WSAGetLastError();
+        snprintf(folder, sizeof(folder), "%s/..", sa->path);
+        WSASetLastError(omg_win_there(folder) ? e : ERROR_PATH_NOT_FOUND);
+    }
+#endif
     if (r == 0) r = listen(fd, 511);
 #ifndef _WIN32
     int e = errno;
@@ -8241,6 +8262,10 @@ static Value omg_unix_connect(const OmgUnixAddr *sa, const char *host) {
     if (connect(fd, (const struct sockaddr *)sa, OMG_UNIX_LEN) != 0) {
         int why = OMG_SOCK_ERROR();
         omg_sock_close(fd);
+#ifdef _WIN32
+        /* It says "refused" when there is no such file. */
+        if (!omg_win_there(sa->path)) why = ERROR_FILE_NOT_FOUND;
+#endif
         omg_fail_sock("NetError", why, "tcp_connect: cannot connect to '%s'", host);
     }
     omg_sock_prepare(fd);
@@ -10485,8 +10510,10 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
                                                 opt->group ? CREATE_NEW_PROCESS_GROUP : 0, NULL, wdir, &si, &pi);
         if (!started) {
             err->code = (long)GetLastError();
-            err->what = err->code == ERROR_DIRECTORY ? "cannot enter" : "cannot start";
-            err->name = err->code == ERROR_DIRECTORY ? dir : l->items[0].v.s->data;
+            /* ERROR_DIRECTORY, or what a name gives that cannot be one */
+            int there = !wdir || (err->code != ERROR_DIRECTORY && GetFileAttributesW(wdir) != INVALID_FILE_ATTRIBUTES);
+            err->what = there ? "cannot start" : "cannot enter";
+            err->name = there ? l->items[0].v.s->data : dir;
             ok = 0;
         } else {
             CloseHandle(pi.hThread);
@@ -11114,6 +11141,7 @@ static Value omg_builtin_process_confine(void) {
 #else
     if (why) omg_fail("ProcessError", why, "process_confine");
 #endif
+    omg_confined = 1;
     return omg_none();
 }
 

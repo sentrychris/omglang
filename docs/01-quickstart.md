@@ -180,7 +180,7 @@ emit {msg: "hello", sha256: digest[:16]} |> json.pretty(2)
 # Evaluate an inline snippet
 omg -e 'emit [x ** 2 for x in 1..=5]'
 
-# Static-check without running (undefined names, static-module exports/arity)
+# Check without running (fields, kinds of values, numbers of arguments)
 omg --check foo.omg
 
 # Format source files (add --check to verify without modifying)
@@ -195,7 +195,7 @@ omg foo.omg [args...]
 
 # Build an executable (for this system, or name another)
 omg --build foo.omg [out_name]
-omg --build foo.omg [out_name] --target windows-x64     # or linux-x64, linux-arm64, macos-arm64, macos-x64
+omg --build foo.omg [out_name] --target windows-x64     # or windows-arm64, linux-x64, linux-arm64, macos-arm64, macos-x64
 omg --build --many list out     # several programs in one file (below)
 
 # Just compile to bytecode (skip execution)
@@ -259,6 +259,16 @@ There it goes to `bin/omg`, and does all that it does on x86-64:
 `scripts/build.sh` rebuilds it, with nothing else installed. The kernel may
 have pages of 4, 16 or 64 KB.
 
+## Windows on ARM
+
+A laptop with a Snapdragon processor, or Windows in a virtual machine on a Mac: `omg.exe` for x86-64 runs
+there, because Windows translates it. One for the processor itself starts sooner and is faster. The line at the
+top of this page installs that one, `omg-VERSION-windows-arm64.zip` of a release has it, and any `omg` makes it:
+
+```sh
+bin/omg --build src/omg.omg omg-arm64.exe --target windows-arm64
+```
+
 ## macOS
 
 On a Mac it is the same: take `omg-VERSION-macos-arm64.tar.gz` of a release for one of
@@ -285,8 +295,8 @@ xattr -d com.apple.quarantine bin/omg
 
 ## Other systems
 
-The machine-code back end covers Linux and macOS on x86-64 and 64-bit ARM, and
-Windows on x86-64. Anywhere else `omg` is built through C, and `--build`
+The machine-code back end covers Linux, macOS and Windows on x86-64 and 64-bit
+ARM. Anywhere else `omg` is built through C, and `--build`
 there goes through the C compiler too. You need a first `omg` to start
 from, and there are two ways to get one.
 

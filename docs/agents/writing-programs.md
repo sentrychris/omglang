@@ -88,7 +88,7 @@ import "std/str" as str
 
 alloc words := "  alpha, beta, gamma  " |> str.trim |> str.split(", ")
 emit words |> list.reverse |> json.stringify   # ["gamma","beta","alpha"]
-emit list.sort_on(words, proc(w) { return length(w) })   # [beta, alpha, gamma]
+emit list.sort_on(words, length)   # [beta, alpha, gamma]
 ```
 
 A proc passed as an argument (named, or an inline `proc(w) { ... }`) is called like any
@@ -267,8 +267,8 @@ value.
 
 ## Checking a program on every back end
 
-Start with `bin/omg --check` to catch undefined names and static-module
-export or arity mismatches before running. Behaviour should be
+Start with `bin/omg --check` to catch wrong fields, kinds of values and
+numbers of arguments before running. Behaviour should be
 identical everywhere (exceptions in [known-issues.md](known-issues.md)).
 This is what the repository's own tests do:
 

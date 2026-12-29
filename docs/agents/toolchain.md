@@ -41,7 +41,7 @@ starts another program (`cc`).
 | `--disasm` | `disasm`, `disasm_op_name` |
 
 `default_target()` asks `call_builtin("platform", [])`, which only a
-program of machine code answers (`linux-x64`, `linux-arm64`, `windows-x64`); elsewhere the
+program of machine code answers (`linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`); elsewhere the
 default is `c`. `read_runtime(name)` looks for runtime files beside
 the executable (`bin/x64/`, `bin/omg_rt.h`, `bin/raw_rt.h`, `bin/omg_rt.js`), then in
 `<dir>/runtime/` (when `omg.omg` itself runs from source). The version
@@ -151,19 +151,24 @@ State lives in `cc_*` globals; `compile_reset` clears them.
     `HALT` and function entry points), pure literal `PUSH_*` + `POP`
     elimination, fall-through `JUMP` removal, and exact PC/line-table
     remapping.
-- **What was meant** (`say_what_was_meant`): names that nothing in the
-  finished program defines get what was probably meant behind them, in the
-  operand of `LOAD`, `STORE` and `CALL`: `totl (did you mean 'total'?)`.
-  Every runtime prints that operand when it gets there, so the words need
-  nothing at run time and cost nothing where no name is wrong. Such an
-  operand is no longer an identifier: a back end that makes a variable of
-  it goes through `var_name` in `src/backends/backend.omg`. It looks at
-  names that are alike, at what other languages call it (`CC_OTHER_NAMES`,
-  `CC_OTHER_PROCS`), at `self.`, at the standard library and at the
-  variables of other procs. When a name might be defined after all, it
-  says nothing. Keys, fields and methods are looked up when the error
-  happens: `rt_near_key` and `rt_buf_way` in `core.omg`, and `vm_say_which`
-  in the VM.
+- **Names that nothing declares** (`cc_check_declared`, `cc_check_member`,
+  `cc_check_type`, `cc_check_left_out` for what is never compiled): noted in
+  `cc_unknown` where code for them would be made. At the end
+  `cc_refuse_unknown` ends the compile, and `unknown_names()` gives all of
+  them with what was probably meant: names that are alike, what other
+  languages call it (`CC_OTHER_NAMES`, `CC_OTHER_PROCS`), `self.`, the
+  standard library, the variables of other procs. A new kind of node that
+  reads a name has to call these, and so has `chk_expr`. For raw mode
+  `leave_names_open()` turns it off, and so does a call of something that
+  begins with `__` and is not declared, as only raw mode has it
+  ([decision 95](../adr/0095-a-name-that-nothing-declares.md)).
+- **The name of a builtin as a value** (`cc_builtin_value`): read where it
+  means nothing else, it is a proc `__mod_999999__length` that calls the
+  builtin. `cc_make_builtin_values` makes one for each name that was read,
+  from text, and begins the program with a `MAKE_FUNC` for it
+  ([decision 98](../adr/0098-the-name-of-a-builtin-is-a-value.md)).
+  Keys, fields and methods are looked up when the error happens:
+  `rt_near_key` and `rt_buf_way` in `core.omg`, and `vm_say_which` in the VM.
 - **Writer** `encode_instr`, `write_bytecode` (writes into a byte-list
   `wb_buf` and uses `O(F log F)` merge sort and dict-backed tables,
   making compiling `src/omg.omg` ~11x faster than the earlier quadratic
@@ -175,11 +180,10 @@ State lives in `cc_*` globals; `compile_reset` clears them.
 Compile-time checks the language relies on: duplicate top-level
 `alloc`, arity of direct calls to top-level procs
 (`cc_check_direct_call_arity`), a nested proc using an enclosing local
-declared later (`cc_check_not_declared_later`), `return` outside a
-proc. Opt-in `omg --check` (`check_file` / `chk_unit`) additionally
-reports undefined identifiers/functions and static-module missing
-exports or wrong argument counts across the entry file and every
-imported module without changing normal runtime semantics.
+declared later (`cc_check_declared`), a name that nothing declares,
+`return` outside a proc. `omg --check` (`check_file` / `chk_unit`) reports
+such names too, in every file at once, and wrong argument counts for
+procs of modules.
 
 ### `src/types.omg`: which kinds of value can there be?
 
@@ -471,7 +475,7 @@ only if that text is somewhere in the program as a whole. See
 ### Machine code: `src/backends/native-x64.omg`
 
 Entry point `generate(program, runtime, target, source_path)` → list of
-bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
+bytes, for one of the targets with machine code (`MACHINES` in omg.omg).
 
 - `x_*`: the instruction encoder. `pp_*`: a pre-pass (stack depths in
   `pp_depths`, and/or/not patterns, jump threading). `rw_*`: raw mode,
