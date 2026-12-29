@@ -469,8 +469,10 @@ function omg_trace_line(at, name) {
 const OMG_TRACE_ENDS = 20;
 
 // `trail`: where an error that is raised again came from (see omg_trail_of).
+const OMG_TRACEBACK_HEAD = 'Traceback (most recent call last):\n';
+
 function omg_format_traceback(fullmsg, trail) {
-    let out = 'Traceback (most recent call last):\n';
+    let out = OMG_TRACEBACK_HEAD;
     if (omg_depth > 0) {
         const first = omg_frame_stack[0];
         out += omg_trace_line(first.place, '<top-level>');
@@ -509,10 +511,13 @@ function omg_panic(kind, msg) { throw new OmgError(kind, msg); }
 
 // The error that the program sees for something thrown. Every call of a
 // proc is one in JavaScript, so calls without an end stop in the engine's
-// RangeError.
+// RangeError, or Firefox's InternalError. A RangeError about anything else is a
+// list or a text that is longer than the engine can have: there is no memory for it,
+// and as everywhere no `except` takes that.
 function _omg_error_of(e) {
-    if (e instanceof RangeError) return new OmgError('RuntimeError', 'maximum recursion depth exceeded');
-    return e;
+    if (!(e instanceof RangeError) && e?.name !== 'InternalError') return e;
+    if (/call stack|recursion/i.test(e.message)) return new OmgError('RuntimeError', 'maximum recursion depth exceeded');
+    return new Error('out of memory');
 }
 
 // Where the error that was caught last came from: [place, proc] from the
@@ -553,9 +558,27 @@ function omg_error_trail_back(text, places) {
     return false;
 }
 
+// traceback(): what an uncaught error would have shown of the one that was caught
+// last, from the proc with the `try` on, and without its text. '' when there was none.
+function omg_traceback() {
+    if (omg_trail.length === 0) return '';
+    return OMG_TRACEBACK_HEAD + omg_trail.map(at => omg_trace_line(at[0], at[1])).join('');
+}
+
+// The error that a catch without kinds has got. One that tells a task or a generator to
+// end is not for it, and goes on.
+function omg_error_taken(text) {
+    if (/^CancelledError[:.]/.test(text)) omg_raise_again(text);
+    return text;
+}
+
 // An error that nothing caught: a traceback, then `Kind: message`.
 function omg_uncaught(e) {
     e = _omg_error_of(e);
+    if (e.message === 'out of memory' && typeof process !== 'undefined') {
+        process.stderr.write(e.message + '\n');
+        process.exit(1);
+    }
     if (!(e instanceof OmgError)) throw e;
     const trace = omg_format_traceback(e.kind + ': ' + e.omgMessage, e.trail);
     if (typeof process !== 'undefined') {
@@ -645,13 +668,19 @@ function omg_to_string(v, seen) {
         return out;
     }
     if (v instanceof Map) {
+        // An object is `P {x: 1}`, and a class `<class P>`.
+        const of = v.get('__class__');
+        const name = of instanceof Map ? of.get('__name__') : undefined;
+        const named = typeof name === 'string';
+        const before = named ? name + ' ' : '';
+        if (!named && v.has('__omg_class__') && typeof v.get('__name__') === 'string') return '<class ' + v.get('__name__') + '>';
         if (seen === undefined) seen = new Set();
-        if (seen.has(v)) return '{...}';
+        if (seen.has(v)) return before + '{...}';
         seen.add(v);
         const parts = [];
-        for (const [k, val] of v) parts.push(k + ': ' + omg_to_string(val, seen));
+        for (const [k, val] of v) if (!named || k !== '__class__') parts.push(k + ': ' + omg_to_string(val, seen));
         seen.delete(v);
-        return '{' + parts.join(', ') + '}';
+        return before + '{' + parts.join(', ') + '}';
     }
     if (v instanceof OmgBytes) return '[' + v.a.subarray(0, v.n).join(', ') + ']';
     if (v instanceof OmgProc) return '<proc>';
@@ -671,6 +700,7 @@ function omg_print(v) {
         omg_panic('TypeError', 'print() expects a string (emit writes any value)');
     }
     _omg_print_raw(v);
+    return null;
 }
 
 // Writing to a pipe in node returns before the pipe has taken everything,
@@ -687,7 +717,7 @@ if (typeof process !== 'undefined') {
         process.stdout.on('error', (e) => {
             if (process.exitCode || !['ENOSPC', 'EDQUOT', 'EFBIG'].includes(e && e.code)) return;
             process.exitCode = 1;
-            process.stderr.write('ValueError: cannot write the output: ' + e.message + '\n');
+            process.stderr.write('FileError.Full: cannot write the output: ' + e.message + '\n');
         });
     }
 }
@@ -1063,23 +1093,33 @@ const _OMG_SURE = 9.2e18;
 function omg_low(a) {
     return typeof a === 'number' ? a | 0 : Number(BigInt.asIntN(32, _omg_big_operand(a, '&')));
 }
-function omg_low_add(a, b) {
+// `taken` is the place of the operator that takes the bits: what is no Int is wrong there.
+function _omg_low_of(r, taken) {
+    if (typeof r === 'number') return r | 0;
+    const before = omg_place;
+    omg_place = taken;
+    const low = omg_low(r);
+    omg_place = before;
+    return low;
+}
+function omg_low_add(a, b, taken) {
     if (typeof a === 'number' && typeof b === 'number') return (a | 0) + (b | 0) | 0;
-    return omg_low(omg_add(a, b));
+    return _omg_low_of(omg_add(a, b), taken);
 }
-function omg_low_sub(a, b) {
+function omg_low_sub(a, b, taken) {
     if (typeof a === 'number' && typeof b === 'number') return (a | 0) - (b | 0) | 0;
-    return omg_low(omg_sub(a, b));
+    return _omg_low_of(omg_sub(a, b), taken);
 }
-function omg_low_mul(a, b) {
+function omg_low_mul(a, b, taken) {
     if (typeof a === 'number' && typeof b === 'number') {
         const r = a * b;
         if (r < _OMG_SURE && r > -_OMG_SURE) return Math.imul(a, b);
     }
-    return omg_low(omg_mul(a, b));
+    return _omg_low_of(omg_mul(a, b), taken);
 }
-// The error of the addition is at `place`.
-function omg_low_mul_add(a, b, c, place) {
+// a * b + X: the place of the addition is `place`. The order is that of the arguments of
+// omg_low_mul with one more behind it.
+function omg_low_mul_add(a, b, place, c, taken) {
     if (typeof a === 'number' && typeof b === 'number' && typeof c === 'number') {
         const r = a * b;
         if (r < _OMG_SURE && r > -_OMG_SURE) return Math.imul(a, b) + (c | 0) | 0;
@@ -1088,18 +1128,18 @@ function omg_low_mul_add(a, b, c, place) {
     omg_place = place;
     const sum = omg_add(r, c);
     omg_place = before;
-    return omg_low(sum);
+    return _omg_low_of(sum, taken);
 }
-function omg_low_shl(a, b) {
+function omg_low_shl(a, b, taken) {
     if (typeof a === 'number' && b >= 0 && b < 32 && typeof b === 'number') return a << b;
-    return omg_low(omg_shl(a, b));
+    return _omg_low_of(omg_shl(a, b), taken);
 }
-function omg_low_shr(a, b) {
+function omg_low_shr(a, b, taken) {
     if (typeof a === 'number' && b >= 0 && b < 32 && typeof b === 'number') {
         if ((a | 0) === a) return a >> b;
         if ((a >>> 0) === a) return a >>> b | 0;
     }
-    return omg_low(omg_shr(a, b));
+    return _omg_low_of(omg_shr(a, b), taken);
 }
 
 // === Indexing / slicing ====================================================
@@ -1712,8 +1752,58 @@ if (typeof require !== 'undefined') {
 
 function _need_fs(name) {
     if (!_omg_fs) {
-        omg_panic('TypeError', name + '() requires file I/O (node-only)');
+        omg_panic('FileError.Unsupported', name + '() requires file I/O (node-only)');
     }
+}
+
+// What the system refuses is an error of a group (FileError, NetError,
+// ProcessError or SystemError), and of the part of it that the system's code
+// means: the same words as in the other runtimes (ADR 93).
+const _omg_parts = {
+    ENOENT: 'NotFound', ESRCH: 'NotFound', ENXIO: 'NotFound', ENODEV: 'NotFound', ENOTFOUND: 'NotFound',
+    EEXIST: 'Exists',
+    EACCES: 'Denied', EPERM: 'Denied', EROFS: 'Denied',
+    EISDIR: 'WrongKind', ENOTDIR: 'WrongKind', ELOOP: 'WrongKind', ENOTTY: 'WrongKind', ENOEXEC: 'WrongKind',
+    ENOTEMPTY: 'NotEmpty',
+    ENOSPC: 'Full', EDQUOT: 'Full', EFBIG: 'Full',
+    EBUSY: 'Busy', ETXTBSY: 'Busy', EADDRINUSE: 'Busy',
+    EXDEV: 'OtherDisk',
+    EMFILE: 'Limit', ENFILE: 'Limit', ENOMEM: 'Limit', EAGAIN: 'Limit', ENOBUFS: 'Limit',
+    ECONNREFUSED: 'Refused',
+    EPIPE: 'Closed', ECONNRESET: 'Closed', ECONNABORTED: 'Closed', ENOTCONN: 'Closed', ESHUTDOWN: 'Closed',
+    ENETUNREACH: 'Unreachable', EHOSTUNREACH: 'Unreachable', ENETDOWN: 'Unreachable', EHOSTDOWN: 'Unreachable', EADDRNOTAVAIL: 'Unreachable',
+    ETIMEDOUT: 'Timeout',
+    EIO: 'Damaged',
+    ENOSYS: 'Unsupported', ENOTSUP: 'Unsupported', EOPNOTSUPP: 'Unsupported', EAFNOSUPPORT: 'Unsupported',
+};
+
+function _omg_is_there(path) {
+    try { _omg_fs.lstatSync(path); return true; } catch (_e) { return false; }
+}
+
+// `e` is what Node threw: "ENOENT: no such file or directory, open '/x'".
+function _omg_refused(group, what, e) {
+    if (e instanceof OmgError) throw e;
+    // A path with a zero byte in it, which no file can have.
+    if (group === 'FileError' && e && e.code === 'ERR_INVALID_ARG_VALUE') e = _omg_no('ENOENT', 'no such file or directory');
+    // For a name below a file ("notes.txt/one") Linux and macOS say that the
+    // file is no folder. Nothing has such a name.
+    const below = e && e.code === 'ENOTDIR' && e.path !== undefined &&
+        !(_omg_is_there(e.path) && (e.dest === undefined || _omg_is_there(e.dest)));
+    const code = (e && e.code) || '', known = Object.prototype.hasOwnProperty.call(_omg_parts, code);
+    let said = (e && e.message) || code || 'error';
+    if (code && said.startsWith(code + ': ')) said = said.slice(code.length + 2).split(', ')[0];
+    else if (code && said.endsWith(' ' + code)) said = code;        // "spawnSync /x ENOENT"
+    // Node's numbers are the system's below 0, but its own on Windows.
+    if (e && e.errno < 0 && e.errno > -4000) said += ' (os error ' + -e.errno + ')';
+    omg_panic(known ? group + '.' + (below ? 'NotFound' : _omg_parts[code]) : group, what + ': ' + said);
+}
+
+// An error as Node would have it, for what is noticed here.
+function _omg_no(code, text) {
+    const e = new Error(text);
+    e.code = code;
+    return e;
 }
 
 // (A page has no `process`.)
@@ -1743,8 +1833,8 @@ function _omg_look(p, options) {
 }
 
 // For calls that would follow a link: an error if there is one.
-function _omg_no_link(p) {
-    if (p.held && _omg_fs.lstatSync(p.at).isSymbolicLink()) throw new Error('it is a link');
+function _omg_no_link(p, code = 'ELOOP') {
+    if (p.held && _omg_fs.lstatSync(p.at).isSymbolicLink()) throw _omg_no(code, 'it is a link');
     return p.at;
 }
 
@@ -1757,7 +1847,7 @@ function omg_open_dir(path) {
     const p = _omg_path_arg(path, 'open_dir() expects a path');
     const h = { path: p.at, folder: '', made: undefined };
     try {
-        if (!_omg_look(p).isDirectory()) throw new Error('not a directory');
+        if (!_omg_look(p).isDirectory()) throw _omg_no('ENOTDIR', 'it is not a directory');
         const c = _omg_fs.constants;
         if (_omg_platform === 'linux' && _omg_fs.existsSync('/proc/self/fd')) {
             const O_PATH = 0o10000000;
@@ -1766,7 +1856,7 @@ function omg_open_dir(path) {
         } else {
             h.folder = _omg_fs.realpathSync(p.at);
         }
-    } catch (e) { omg_panic('ValueError', "cannot open the folder '" + p.at + "': " + ((e && e.message) || 'error')); }
+    } catch (e) { _omg_refused('FileError', "cannot open the folder '" + p.at + "'", e); }
     const fd = _omg_next_fd++;
     _omg_handles.set(fd, h);
     return fd;
@@ -1787,8 +1877,7 @@ function omg_read_file(path) {
     } catch (e) {
         // A missing or unreadable file raises, as it does on the Rust VM
         // and in the C runtime; this used to return `false`.
-        throw new OmgError('ModuleImportError',
-            "failed to read '" + path + "': " + ((e && e.code) || 'error'));
+        _omg_refused('FileError', "failed to read '" + path + "'", e);
     }
 }
 
@@ -1810,7 +1899,7 @@ function omg_read_dir(path) {
     try {
         return _omg_fs.readdirSync(_omg_no_link(p)).sort(_omg_str_cmp).filter(n => n !== '.' && n !== '..');
     } catch (e) {
-        omg_panic('ValueError', "cannot read the directory '" + p.at + "': " + ((e && e.message) || 'error'));
+        _omg_refused('FileError', "cannot read directory '" + p.at + "'", e);
     }
 }
 
@@ -1818,20 +1907,23 @@ function omg_make_dir(path) {
     _need_fs('make_dir');
     const p = _omg_path_arg(path, 'make_dir() expects a path');
     if (p.held) {
+        let why;
         try { _omg_fs.mkdirSync(p.at); }
-        catch (_e) { /* the same */ }
-        if (!omg_is_dir(path)) omg_panic('ValueError', "cannot make the directory '" + path[1] + "'");
+        catch (e) { why = e; }                      // it may be there already
+        if (!omg_is_dir(path)) _omg_refused('FileError', "cannot create directory '" + path[1] + "'", why);
         return true;
     }
-    if (_omg_names_nothing(path)) omg_panic('ValueError', 'make_dir(): invalid path');
+    if (_omg_names_nothing(path)) _omg_refused('FileError', 'cannot create directory', _omg_no('ENOENT', 'no such file or directory'));
     // Not with { recursive: true }: that never ends where nothing can be
     // made, such as in /proc.
     for (let at = 1; at <= path.length; at++) {
         if (at < path.length && path[at] !== '/' && path[at] !== _omg_separator) continue;
-        try { _omg_fs.mkdirSync(path.slice(0, at)); }
-        catch (_e) { /* it may be there already, which is seen at the end */ }
+        const part = path.slice(0, at);
+        try { _omg_fs.mkdirSync(part); }
+        catch (e) {                                 // it may be there already
+            if (!omg_is_dir(part)) _omg_refused('FileError', "cannot create directory '" + path + "'", e);
+        }
     }
-    if (!omg_is_dir(path)) omg_panic('ValueError', "cannot make the directory '" + path + "'");
     return true;
 }
 
@@ -1840,8 +1932,8 @@ function omg_chmod(path, mode) {
     _need_fs('chmod');
     if (!omg_is_int(mode)) omg_panic('TypeError', 'chmod() expects (path, int)');
     const p = _omg_path_arg(path, 'chmod() expects (path, int)');
-    try { _omg_fs.chmodSync(_omg_no_link(p), Number(mode)); }
-    catch (e) { omg_panic('ValueError', "cannot chmod '" + p.at + "': " + e.message); }
+    try { _omg_fs.chmodSync(_omg_no_link(p, 'ENOTSUP'), Number(mode)); }
+    catch (e) { _omg_refused('FileError', "cannot chmod '" + p.at + "'", e); }
     return true;
 }
 
@@ -1860,12 +1952,16 @@ function _omg_remove(path, what, argc, remove) {
         omg_panic('TypeError', what + '() expects 1 argument');
     }
     const p = _omg_path_arg(path, what + '() expects a path'), at = p.at;
-    if (_omg_names_nothing(at)) omg_panic('ValueError', what + '(): invalid path');
+    if (_omg_names_nothing(at)) _omg_refused('FileError', 'cannot remove', _omg_no('ENOENT', 'no such file or directory'));
     if (typeof _omg_fs === 'undefined' || !_omg_fs || typeof _omg_fs.unlinkSync !== 'function') {
-        omg_panic('ValueError', what + '() requires file I/O (node-only)');
+        omg_panic('FileError.Unsupported', what + '() requires file I/O (node-only)');
     }
     try { remove(_omg_fs, p); }
-    catch (e) { omg_panic('ValueError', "cannot remove '" + at + "': " + ((e && e.message) || 'error')); }
+    catch (e) {
+        // Linux says that it is a folder, the others only that it may not be.
+        if (e.code === 'EPERM' && what === 'file_remove' && omg_is_dir(path)) e = _omg_no('EISDIR', 'it is a directory');
+        _omg_refused('FileError', "cannot remove '" + at + "'", e);
+    }
     return null;
 }
 
@@ -1876,13 +1972,13 @@ function omg_file_rename(old_path, new_path) {
     old_path = _omg_path_arg(old_path, 'file_rename() expects (old_path, new_path)').at;
     new_path = _omg_path_arg(new_path, 'file_rename() expects (old_path, new_path)').at;
     if (_omg_names_nothing(old_path) || _omg_names_nothing(new_path)) {
-        omg_panic('ValueError', 'file_rename(): invalid path');
+        _omg_refused('FileError', 'cannot rename', _omg_no('ENOENT', 'no such file or directory'));
     }
     if (typeof _omg_fs === 'undefined' || !_omg_fs || typeof _omg_fs.renameSync !== 'function') {
-        omg_panic('ValueError', 'file_rename() requires file I/O (node-only)');
+        omg_panic('FileError.Unsupported', 'file_rename() requires file I/O (node-only)');
     }
     try { _omg_fs.renameSync(old_path, new_path); }
-    catch (e) { omg_panic('ValueError', "cannot rename '" + old_path + "': " + ((e && e.message) || 'error')); }
+    catch (e) { _omg_refused('FileError', "cannot rename '" + old_path + "'", e); }
     return null;
 }
 
@@ -1906,7 +2002,7 @@ function omg_file_open(path, mode, allowed) {
     const binary = mode.includes('b');
     const given = /^\/dev\/fd\/([0-9]{1,6})$/.exec(path);
     const own = given ? Number(given[1]) : ['/dev/stdin', '/dev/stdout', '/dev/stderr'].indexOf(path);
-    if (own >= 0 && mode.startsWith('x')) omg_panic('ValueError', "cannot open '" + path + "': it is there");
+    if (own >= 0 && mode.startsWith('x')) _omg_refused('FileError', "cannot open '" + path + "'", _omg_no('EEXIST', 'it is there already'));
     if (own >= 0 && ['r', 'rb', 'w', 'wb', 'a', 'ab', 'rb+', 'wb+'].includes(mode)) {
         return _omg_own_stream(own, path, mode, binary);
     }
@@ -1924,17 +2020,17 @@ function omg_file_open(path, mode, allowed) {
             // It has no O_NOFOLLOW, and would make the file that a link
             // leads to.
             const there = _omg_fs.lstatSync(path, { throwIfNoEntry: false });
-            if (there && mode.startsWith('x')) throw new Error('it is there');
-            if (there && p.held && there.isSymbolicLink()) throw new Error('it is a link');
+            if (there && mode.startsWith('x')) throw _omg_no('EEXIST', 'it is there already');
+            if (there && p.held && there.isSymbolicLink()) throw _omg_no('ELOOP', 'it is a link');
         }
         made = _omg_fs.openSync(path, how | (p.held ? c.O_NOFOLLOW | 0 : 0), perms);
         st = _omg_fs.fstatSync(made);
         if (st.isDirectory()) {
             _omg_fs.closeSync(made);
-            throw new Error('it is a directory');
+            throw _omg_no('EISDIR', 'it is a directory');
         }
     } catch (e) {
-        omg_panic('ValueError', "cannot open '" + path + "': " + ((e && e.message) || 'error'));
+        _omg_refused('FileError', "cannot open '" + path + "'", e);
     }
     // Node cannot say where a file stands, so the handle has its place in
     // `pos`. A pipe or a device has none that could be given to it.
@@ -1954,9 +2050,11 @@ function _omg_is_open(fd) {
 // its stdin stands; what is written goes out at once, after what `emit`
 // wrote.
 function _omg_own_stream(own, path, mode, binary) {
-    if (own < 3 ? (own === 0) !== mode.startsWith('r') : !_omg_is_open(own)) {
-        omg_panic('ValueError', "cannot open '" + path + "': " +
-            (own < 3 ? 'it goes the other way' : 'Bad file descriptor (os error 9)'));
+    if (!_omg_is_open(own)) {
+        _omg_refused('FileError', "cannot open '" + path + "'", _omg_no('ENOENT', 'nobody gave a stream with that number'));
+    }
+    if (own < 3 && (own === 0) !== mode.startsWith('r')) {
+        _omg_refused('FileError', "cannot open '" + path + "'", _omg_no('EBADF', 'it was not opened for that'));
     }
     const h = { path, mode, binary, buf: Buffer.alloc(0), pos: 0, own };
     if (mode.startsWith('r')) {
@@ -1975,20 +2073,31 @@ function _omg_file_of(handle, name) {
     return h;
 }
 
+// The same for what only a file does that was opened for it. The systems
+// would refuse it too, each with an error of its own.
+function _omg_opened_to(handle, name, write) {
+    const h = _omg_file_of(handle, name);
+    if (!h.mode.includes('+') && h.mode.startsWith('r') === write) {
+        omg_panic('ValueError', name + '(): the file is open to ' + (write ? 'read' : 'write'));
+    }
+    return h;
+}
+
 // file_read(handle) reads everything that remains; file_read(handle,
 // max) at most max bytes, fewer only when the file ends first.
 function omg_file_read(handle, max) {
-    const h = _omg_file_of(handle, 'file_read');
+    if (!omg_is_int(handle)) omg_panic('TypeError', 'file_read() expects a file handle');
     if (max !== undefined) {
         if (!omg_is_int(max)) omg_panic('TypeError', 'file_read() expects (handle: int, max_bytes: int)');
         if (max < 0) omg_panic('ValueError', 'file_read: max_bytes must be non-negative');
     }
+    const h = _omg_opened_to(handle, 'file_read', false);
     const most = max === undefined ? Infinity : Number(max);
     let got;
     if (h.own === undefined) {
         got = _omg_file_bytes(h, most);
     } else {
-        if (!h.mode.startsWith('r')) omg_panic('ValueError', 'file_read: the file was not opened to read');
+        if (!h.mode.startsWith('r')) _omg_refused('FileError', 'file_read', _omg_no('EBADF', 'it was not opened for that'));
         const end = Math.min(h.buf.length, h.pos + most);
         got = h.buf.subarray(h.pos, end);
         h.pos = Math.max(h.pos, end);
@@ -2008,7 +2117,7 @@ function _omg_file_bytes(h, most) {
         catch (e) {
             if (e && e.code === 'EOF') break;           // the end of a pipe on Windows
             if (total > 0) break;                       // the next call tells of it
-            omg_panic('ValueError', 'file_read: ' + ((e && e.code) || 'error'));
+            _omg_refused('FileError', 'file_read', e);
         }
         if (n === 0) break;
         parts.push(n === part.length ? part : part.subarray(0, n));
@@ -2025,7 +2134,7 @@ function _omg_stat(path, what) {
     _need_fs(what);
     const p = _omg_path_arg(path, what + '() expects a path');
     try { return _omg_look(p); }
-    catch (e) { omg_panic('ValueError', "cannot stat '" + p.at + "': " + ((e && e.code) || 'error')); }
+    catch (e) { _omg_refused('FileError', "cannot stat '" + p.at + "'", e); }
 }
 
 function omg_file_size(path) {
@@ -2049,7 +2158,7 @@ function omg_file_info(path, follow) {
     try { st = follow ? _omg_fs.statSync(path, exact) : _omg_fs.lstatSync(path, exact); }
     catch (e) {
         if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return null;
-        omg_panic('ValueError', "cannot stat '" + path + "': " + ((e && e.code) || 'error'));
+        _omg_refused('FileError', "cannot stat '" + path + "'", e);
     }
     const out = new Map();
     out.set('kind', st.isFile() ? 'file' : st.isDirectory() ? 'dir' : st.isSymbolicLink() ? 'link' : 'other');
@@ -2076,7 +2185,10 @@ function omg_link_target(path) {
     _need_fs('link_target');
     path = _omg_path_arg(path, 'link_target() expects a path string').at;
     try { return _omg_fs.readlinkSync(path); }
-    catch (e) { omg_panic('ValueError', "cannot read the link '" + path + "': " + ((e && e.code) || 'error')); }
+    catch (e) {
+        if (e.code === 'EINVAL' || e.code === 'UNKNOWN') omg_panic('FileError.WrongKind', "cannot read the link '" + path + "': it is no link");
+        _omg_refused('FileError', "cannot read the link '" + path + "'", e);
+    }
 }
 
 // make_link(target, path): a symbolic link at `path` that leads to
@@ -2087,7 +2199,7 @@ function omg_make_link(target, path) {
     path = _omg_path_arg(path, 'make_link() expects (target: str, path: str)').at;
     if (_omg_names_nothing(target)) omg_panic('ValueError', 'make_link: a link has to lead somewhere');
     try { _omg_fs.symlinkSync(target, path); }
-    catch (e) { omg_panic('ValueError', "cannot make the link '" + path + "': " + ((e && e.code) || 'error')); }
+    catch (e) { _omg_refused('FileError', "cannot make the link '" + path + "'", e); }
     return null;
 }
 
@@ -2102,7 +2214,7 @@ function omg_file_set_mtime(path, ms) {
         omg_panic('ValueError', 'file_set_mtime: that is no time for a file');
     }
     try { _omg_set_times(p.at, p.held, null, ms); }
-    catch (e) { omg_panic('ValueError', "cannot set the time of '" + p.at + "': " + ((e && e.code) || 'error')); }
+    catch (e) { _omg_refused('FileError', "cannot set the time of '" + p.at + "'", e); }
     return null;
 }
 
@@ -2133,7 +2245,7 @@ function omg_file_set_times(path, read, written, follow) {
     }
     const p = _omg_path_arg(path, expects);
     try { _omg_set_times(p.at, p.held || !follow, read, written); }
-    catch (e) { omg_panic('ValueError', "cannot set the times of '" + p.at + "': " + ((e && e.code) || 'error')); }
+    catch (e) { _omg_refused('FileError', "cannot set the times of '" + p.at + "'", e); }
     return null;
 }
 
@@ -2144,7 +2256,7 @@ function omg_make_hard_link(old, path) {
     const from = _omg_path_arg(old, expects).at;
     const to = _omg_path_arg(path, expects).at;
     try { _omg_fs.linkSync(from, to); }
-    catch (e) { omg_panic('ValueError', "make_hard_link: cannot make '" + to + "': " + ((e && e.code) || 'error')); }
+    catch (e) { _omg_refused('FileError', "make_hard_link: cannot make '" + to + "'", e); }
     return null;
 }
 
@@ -2153,7 +2265,7 @@ function omg_make_fifo(path, allowed) {
     _need_fs('make_fifo');
     if (!omg_is_int(allowed)) omg_panic('TypeError', 'make_fifo() expects (path: str, permissions: int)');
     _omg_path_arg(path, 'make_fifo() expects (path: str, permissions: int)');
-    omg_panic('RuntimeError', 'make_fifo is not supported in the JS runtime');
+    omg_panic('FileError.Unsupported', 'make_fifo is not supported in the JS runtime');
 }
 
 // terminal_size(n): [rows, columns] of the terminal that stream n of the
@@ -2161,7 +2273,7 @@ function omg_make_fifo(path, allowed) {
 // is something else. Node has no other terminals.
 function omg_terminal_size(n) {
     if (typeof n === 'string' || Array.isArray(n) || (omg_is_int(n) && n > 65536)) {
-        omg_panic('RuntimeError', 'terminal_size of another terminal is not supported in the JS runtime');
+        omg_panic('SystemError.Unsupported', 'terminal_size of another terminal is not supported in the JS runtime');
     }
     if (!omg_is_int(n)) omg_panic('TypeError', 'terminal_size() expects 0, 1 or 2');
     if (n < 0 || n > 2) omg_panic('ValueError', 'terminal_size() expects 0, 1 or 2');
@@ -2181,10 +2293,10 @@ function omg_terminal_size(n) {
 function omg_disk_space(path) {
     _need_fs('disk_space');
     const p = _omg_path_arg(path, 'disk_space() expects a path string');
-    if (!_omg_fs.statfsSync) omg_panic('RuntimeError', 'disk_space needs Node 18.15 or later');
+    if (!_omg_fs.statfsSync) omg_panic('FileError.Unsupported', 'disk_space needs Node 18.15 or later');
     let at;
     try { at = _omg_fs.statfsSync(_omg_no_link(p), { bigint: true }); }
-    catch (e) { omg_panic('ValueError', "cannot tell the space at '" + p.at + "': " + ((e && e.message) || 'error')); }
+    catch (e) { _omg_refused('FileError', "cannot tell the space at '" + p.at + "'", e); }
     const unit = at.frsize || at.bsize;
     const out = new Map();
     out.set('total', omg_int_of(at.blocks * unit));
@@ -2200,7 +2312,7 @@ function omg_disk_space(path) {
 // groups it is in, as the system looks at them when it opens something.
 function omg_user_ids() {
     if (typeof process === 'undefined' || !process.geteuid) {
-        omg_panic('ValueError', 'user_ids: users have no numbers here');
+        omg_panic('SystemError.Unsupported', 'user_ids: users have no numbers here');
     }
     const out = new Map();
     out.set('uid', process.geteuid());
@@ -2221,9 +2333,9 @@ function omg_file_set_owner(path, uid, gid) {
     if (uid < -1 || gid < -1 || uid >= 0xFFFFFFFF || gid >= 0xFFFFFFFF) {
         omg_panic('ValueError', 'file_set_owner: there is no such user or group');
     }
-    if (_omg_on_windows) omg_panic('ValueError', 'file_set_owner: not on Windows');
+    if (_omg_on_windows) omg_panic('FileError.Unsupported', 'file_set_owner: not on Windows');
     try { _omg_fs.lchownSync(path, Number(uid), Number(gid)); }
-    catch (e) { omg_panic('ValueError', "cannot set the owner of '" + path + "': " + ((e && e.code) || 'error')); }
+    catch (e) { _omg_refused('FileError', "cannot set the owner of '" + path + "'", e); }
     return null;
 }
 
@@ -2242,7 +2354,7 @@ function omg_umask(mask) {
 }
 
 function omg_file_write(handle, data) {
-    const h = _omg_file_of(handle, 'file_write');
+    const h = _omg_opened_to(handle, 'file_write', true);
     let chunk;
     if (h.binary) {
         if (data instanceof OmgBytes) {
@@ -2264,7 +2376,7 @@ function omg_file_write(handle, data) {
         _omg_put_bytes(h, chunk);
         return chunk.length;
     }
-    if (h.mode.startsWith('r')) omg_panic('ValueError', 'file_write: the file was not opened to write');
+    if (h.mode.startsWith('r')) _omg_refused('FileError', 'file_write', _omg_no('EBADF', 'it was not opened for that'));
     if (h.own > 2) _omg_fs.writeSync(h.own, chunk);
     else (h.own === 1 ? process.stdout : process.stderr).write(chunk);
     h.pos += chunk.length;
@@ -2283,7 +2395,7 @@ function _omg_put_bytes(h, chunk) {
             h.pos += n;
         }
         if (adds && h.placed && at > 0) h.pos = _omg_fs.fstatSync(h.made).size;
-    } catch (e) { omg_panic('ValueError', 'file_write: ' + ((e && e.code) || 'error')); }
+    } catch (e) { _omg_refused('FileError', 'file_write', e); }
 }
 
 // file_sync(handle): wait until the disk has what was written to a file, or
@@ -2302,12 +2414,12 @@ function omg_file_sync(handle) {
             try { _omg_fs.fsyncSync(fd); }
             finally { _omg_fs.closeSync(fd); }
         }
-    } catch (e) { omg_panic('ValueError', 'file_sync: ' + ((e && e.code) || 'error')); }
+    } catch (e) { _omg_refused('FileError', 'file_sync', e); }
     return null;
 }
 
 function omg_disk_sync() {
-    omg_panic('RuntimeError', 'disk_sync is not supported in the JS runtime');
+    omg_panic('FileError.Unsupported', 'disk_sync is not supported in the JS runtime');
 }
 
 // What was opened to append may only append on Windows. So the file is opened once more
@@ -2333,12 +2445,12 @@ function omg_file_truncate(handle, size) {
     if (!omg_is_int(handle) || !omg_is_int(size)) {
         omg_panic('TypeError', 'file_truncate() expects (handle: int, size: int)');
     }
-    const h = _omg_file_of(handle, 'file_truncate');
     if (size < 0) omg_panic('ValueError', 'file_truncate: a file has no negative length');
+    const h = _omg_opened_to(handle, 'file_truncate', true);
     try { _omg_fs.ftruncateSync(h.own !== undefined ? h.own : h.made, Number(size)); }
     catch (e) {
         if (_omg_on_windows && h.mode.startsWith('a') && _omg_truncate_named(h, Number(size))) return null;
-        omg_panic('ValueError', 'file_truncate: ' + ((e && e.code) || 'error'));
+        _omg_refused('FileError', 'file_truncate', e);
     }
     return null;
 }
@@ -2348,7 +2460,7 @@ function omg_file_close(handle) {
     _omg_handles.delete(Number(handle));
     if (h.made !== undefined) {
         try { _omg_fs.closeSync(h.made); }
-        catch (e) { if (e.code !== 'EBADF' && e.code !== 'EINTR') omg_panic('ValueError', 'file_close: ' + (e.code || 'error')); }
+        catch (e) { if (e.code !== 'EBADF' && e.code !== 'EINTR') _omg_refused('FileError', 'file_close', e); }
     }
     return null;
 }
@@ -2358,14 +2470,14 @@ function omg_file_seek(handle, offset) {
     if (!omg_is_int(offset)) omg_panic('TypeError', 'file_seek() expects (handle: int, offset: int)');
     const off = Number(offset);
     if (off < 0) omg_panic('ValueError', 'file_seek() expects a non-negative offset');
-    if (h.moves === false) omg_panic('ValueError', 'file_seek: ESPIPE');
+    if (h.moves === false) _omg_refused('FileError', 'file_seek', _omg_no('ESPIPE', 'a pipe has no place to go to'));
     h.pos = off;
     return off;
 }
 
 function omg_file_tell(handle) {
     const h = _omg_file_of(handle, 'file_tell');
-    if (h.moves === false) omg_panic('ValueError', 'file_tell: ESPIPE');
+    if (h.moves === false) _omg_refused('FileError', 'file_tell', _omg_no('ESPIPE', 'a pipe has no place to go to'));
     return h.pos;
 }
 
@@ -2409,7 +2521,7 @@ function omg_stdin_read_bytes() {
 
 function omg_subprocess(argv) {
     if (typeof require === 'undefined') {
-        omg_panic('TypeError', 'subprocess() requires node');
+        omg_panic('ProcessError.Unsupported', 'subprocess() requires node');
     }
     const { spawnSync } = require('child_process');
     if (!Array.isArray(argv) || argv.some(a => typeof a !== 'string')) {
@@ -2422,7 +2534,7 @@ function omg_subprocess(argv) {
     const cmd = argv[0];
     const args = argv.slice(1);
     const r = spawnSync(cmd, args, { stdio: 'inherit' });
-    if (r.error) omg_panic('ValueError', 'subprocess: ' + r.error.message);
+    if (r.error) _omg_refused('ProcessError', "subprocess: cannot exec '" + cmd + "'", r.error);
     return r.status === null ? 128 + (r.signal === 'SIGINT' ? 2 : 1) : r.status;
 }
 
@@ -2571,6 +2683,7 @@ const _omg_builtins = {
     terminal_group: omg_terminal_group,
     getpid: omg_getpid,
     executable_path: omg_executable_path,
+    traceback: omg_traceback,
     env_get: omg_env_get,
     tcp_listen: omg_tcp_listen,
     tcp_accept: omg_tcp_accept,
@@ -2602,6 +2715,7 @@ const _omg_builtins = {
     clipboard_set: omg_clipboard_set,
     random_bytes: omg_random_bytes,
     type_of: omg_type_of,
+    same: omg_same,
     audio_open: omg_audio_open,
     audio_write: omg_audio_write,
     audio_played: omg_audio_played,
@@ -2645,7 +2759,7 @@ function omg_time_ms() {
 function omg_time_set(ms) {
     if (!omg_is_int(ms)) omg_panic('TypeError', 'time_set() expects milliseconds since 1970');
     if (ms < 0 || ms > 253402300799999) omg_panic('ValueError', 'time_set: the time is from 1970 to the end of 9999');
-    omg_panic('RuntimeError', 'time_set is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'time_set is not supported in the JS runtime');
 }
 
 // clock_ms(): milliseconds on a clock that nobody sets, from a moment that
@@ -2664,7 +2778,7 @@ function omg_clock_us() {
 }
 
 function omg_clock_adjust(_changes) {
-    omg_panic('RuntimeError', 'clock_adjust is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'clock_adjust is not supported in the JS runtime');
 }
 
 function omg_sleep_ms(n) {
@@ -2678,7 +2792,7 @@ function omg_sleep_ms(n) {
 
 function omg_stdin_set_raw(on) {
     if (typeof require === 'undefined') {
-        omg_panic('RuntimeError', 'stdin_set_raw is only available under Node');
+        omg_panic('SystemError.Unsupported', 'stdin_set_raw is only available under Node');
     }
     if (typeof on !== 'boolean') omg_panic('TypeError', 'stdin_set_raw() expects a bool');
     if (process.stdin.setRawMode) process.stdin.setRawMode(on);
@@ -2687,7 +2801,7 @@ function omg_stdin_set_raw(on) {
 
 function omg_stdin_read_key() {
     if (typeof require === 'undefined') {
-        omg_panic('RuntimeError', 'stdin_read_key is only available under Node');
+        omg_panic('SystemError.Unsupported', 'stdin_read_key is only available under Node');
     }
     // Synchronous one-byte read via fs.readSync — readSync returns 0
     // on EOF or no data (when fd is in non-blocking-ish mode after
@@ -2711,26 +2825,26 @@ function omg_stdin_read_key() {
 // that a program which mentions them still translates; calling one is
 // an error the program can catch.
 function omg_process_start(_argv, _options) {
-    omg_panic('RuntimeError', 'process_start is not supported in the JS runtime');
+    omg_panic('ProcessError.Unsupported', 'process_start is not supported in the JS runtime');
 }
 function omg_shared_make(_count) {
-    omg_panic('RuntimeError', 'shared_make is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'shared_make is not supported in the JS runtime');
 }
 
 function omg_shared_open(_id) {
-    omg_panic('RuntimeError', 'shared_open is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'shared_open is not supported in the JS runtime');
 }
 
 function omg_shared_remove(_id) {
-    omg_panic('RuntimeError', 'shared_remove is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'shared_remove is not supported in the JS runtime');
 }
 
 function omg_process_confine() {
-    omg_panic('RuntimeError', 'process_confine is not supported in the JS runtime');
+    omg_panic('ProcessError.Unsupported', 'process_confine is not supported in the JS runtime');
 }
 
 function omg_process_exec(_argv, _options) {
-    omg_panic('RuntimeError', 'process_exec is not supported in the JS runtime');
+    omg_panic('ProcessError.Unsupported', 'process_exec is not supported in the JS runtime');
 }
 
 // process_nice(pid): how much a process gives way to others. Node knows
@@ -2739,30 +2853,30 @@ function omg_process_nice(pid, nice) {
     if (!omg_is_int(pid) || (nice !== undefined && !omg_is_int(nice))) {
         omg_panic('TypeError', 'process_nice() expects (pid: int, nice: int)');
     }
-    if (typeof require === 'undefined') omg_panic('RuntimeError', 'process_nice is only available under Node');
-    if (pid > 2147483647 || pid < -2147483647 || pid === -1) omg_panic('ValueError', 'process_nice: there is no such process');
-    if (pid < 0) omg_panic('RuntimeError', 'process_nice of a process group is not supported in the JS runtime');
+    if (typeof require === 'undefined') omg_panic('ProcessError.Unsupported', 'process_nice is only available under Node');
+    if (pid > 2147483647 || pid < -2147483647 || pid === -1) omg_panic('ProcessError.NotFound', 'process_nice: there is no such process');
+    if (pid < 0) omg_panic('ProcessError.Unsupported', 'process_nice of a process group is not supported in the JS runtime');
     try {
         const os = require('os');
         const before = os.getPriority(Number(pid));
         if (nice !== undefined) os.setPriority(Number(pid), nice > 19 ? 19 : nice < -20 ? -20 : nice);
         return before;
-    } catch (e) { omg_panic('ValueError', 'process_nice: ' + ((e && e.info && e.info.code) || (e && e.code) || 'error')); }
+    } catch (e) { _omg_refused('ProcessError', 'process_nice', (e && e.info) || e); }
 }
 function omg_process_limit(_name, _now, _most) {
-    omg_panic('RuntimeError', 'process_limit is not supported in the JS runtime');
+    omg_panic('ProcessError.Unsupported', 'process_limit is not supported in the JS runtime');
 }
 function omg_process_wait(_p, _timeout) {
-    omg_panic('RuntimeError', 'process_wait is not supported in the JS runtime');
+    omg_panic('ProcessError.Unsupported', 'process_wait is not supported in the JS runtime');
 }
 function omg_process_stop(_p, _force) {
-    omg_panic('RuntimeError', 'process_stop is not supported in the JS runtime');
+    omg_panic('ProcessError.Unsupported', 'process_stop is not supported in the JS runtime');
 }
 function omg_process_event(p, timeout) {
     if (!omg_is_int(p) || !omg_is_int(timeout)) {
         omg_panic('TypeError', 'process_event() expects (process: int, timeout_ms: int)');
     }
-    omg_panic('RuntimeError', 'process_event is not supported in the JS runtime');
+    omg_panic('ProcessError.Unsupported', 'process_event is not supported in the JS runtime');
 }
 
 // The signal of that name, without SIG in front, or of that number as a
@@ -2780,7 +2894,7 @@ function _omg_send_signal(pid, sig, what) {
     try { process.kill(Number(pid), sig); }
     catch (e) {
         if (e && e.code === 'ESRCH') return false;
-        omg_panic('ValueError', what + ': ' + ((e && e.code) || 'error'));
+        _omg_refused('ProcessError', what, e);
     }
     return true;
 }
@@ -2789,7 +2903,7 @@ function _omg_send_signal(pid, sig, what) {
 // `force` end it. Returns whether there was one.
 function omg_process_kill(pid, force) {
     if (!omg_is_int(pid)) omg_panic('TypeError', 'process_kill() expects (pid: int, force: bool)');
-    if (typeof process === 'undefined' || !process.kill) omg_panic('RuntimeError', 'process_kill is not supported here');
+    if (typeof process === 'undefined' || !process.kill) omg_panic('ProcessError.Unsupported', 'process_kill is not supported here');
     return _omg_send_signal(pid, omg_truthy(force) ? 9 : 15, 'process_kill');
 }
 
@@ -2798,7 +2912,7 @@ function omg_process_signal(pid, name) {
     if (!omg_is_int(pid) || typeof name !== 'string') {
         omg_panic('TypeError', 'process_signal() expects (pid: int, signal: str)');
     }
-    if (typeof process === 'undefined' || !process.kill) omg_panic('RuntimeError', 'process_signal is not supported here');
+    if (typeof process === 'undefined' || !process.kill) omg_panic('ProcessError.Unsupported', 'process_signal is not supported here');
     return _omg_send_signal(pid, _omg_signal_number(name, 'process_signal'), 'process_signal');
 }
 
@@ -2816,7 +2930,7 @@ function omg_signal_action(name, how) {
         omg_panic('ValueError', 'signal_action: how is "default", "ignore" or "count"');
     }
     if (how !== undefined && how !== 'default') {
-        omg_panic('RuntimeError', 'signal_action can change nothing in the JS runtime');
+        omg_panic('ProcessError.Unsupported', 'signal_action can change nothing in the JS runtime');
     }
     return 'default';
 }
@@ -2833,68 +2947,68 @@ function omg_terminal_group(group) {
     return null;
 }
 function omg_tcp_listen(_host, _port) {
-    omg_panic('RuntimeError', 'tcp_listen is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'tcp_listen is not supported in the JS runtime');
 }
 function omg_tcp_accept(_h) {
-    omg_panic('RuntimeError', 'tcp_accept is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'tcp_accept is not supported in the JS runtime');
 }
 function omg_tcp_pair() {
-    omg_panic('RuntimeError', 'tcp_pair is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'tcp_pair is not supported in the JS runtime');
 }
 function omg_tcp_connect(_host, _port, _ms) {
-    omg_panic('RuntimeError', 'tcp_connect is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'tcp_connect is not supported in the JS runtime');
 }
 function omg_tcp_read(_h, _max) {
-    omg_panic('RuntimeError', 'tcp_read is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'tcp_read is not supported in the JS runtime');
 }
 function omg_tcp_write(_h, _data, _offset) {
-    omg_panic('RuntimeError', 'tcp_write is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'tcp_write is not supported in the JS runtime');
 }
 function omg_tcp_close(_h) {
-    omg_panic('RuntimeError', 'tcp_close is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'tcp_close is not supported in the JS runtime');
 }
 function omg_tcp_nonblocking(_h, _on) {
-    omg_panic('RuntimeError', 'tcp_nonblocking is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'tcp_nonblocking is not supported in the JS runtime');
 }
 function omg_tcp_peer_user(_h) {
-    omg_panic('RuntimeError', 'tcp_peer_user is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'tcp_peer_user is not supported in the JS runtime');
 }
 function omg_tcp_peer(_h) {
-    omg_panic('RuntimeError', 'tcp_peer is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'tcp_peer is not supported in the JS runtime');
 }
 function omg_tcp_local(_h) {
-    omg_panic('RuntimeError', 'tcp_local is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'tcp_local is not supported in the JS runtime');
 }
 function omg_udp_open(_host, _port) {
-    omg_panic('RuntimeError', 'udp_open is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'udp_open is not supported in the JS runtime');
 }
 function omg_udp_send(_h, _data, _host, _port) {
-    omg_panic('RuntimeError', 'udp_send is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'udp_send is not supported in the JS runtime');
 }
 function omg_udp_recv(_h, _ms) {
-    omg_panic('RuntimeError', 'udp_recv is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'udp_recv is not supported in the JS runtime');
 }
 function omg_udp_set(_h, _changes) {
-    omg_panic('RuntimeError', 'udp_set is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'udp_set is not supported in the JS runtime');
 }
 function omg_udp_error(_h) {
-    omg_panic('RuntimeError', 'udp_error is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'udp_error is not supported in the JS runtime');
 }
 function omg_terminal_settings(which, changes) {
     if (!omg_is_int(which)) _omg_path_arg(which, 'terminal_settings() expects 0, 1, 2, a terminal or the path of one');
     if (changes !== undefined && !omg_is_dict(changes)) {
         omg_panic('TypeError', 'terminal_settings() expects (which, changes: dict)');
     }
-    omg_panic('RuntimeError', 'terminal_settings is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'terminal_settings is not supported in the JS runtime');
 }
 function omg_tcp_finish(_h) {
-    omg_panic('RuntimeError', 'tcp_finish is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'tcp_finish is not supported in the JS runtime');
 }
 function omg_dns_lookup(_name) {
-    omg_panic('RuntimeError', 'dns_lookup is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'dns_lookup is not supported in the JS runtime');
 }
 function omg_tcp_poll(_reads, _writes, _timeout) {
-    omg_panic('RuntimeError', 'tcp_poll is not supported in the JS runtime');
+    omg_panic('NetError.Unsupported', 'tcp_poll is not supported in the JS runtime');
 }
 
 // interrupted(): a JS program is never told of Ctrl-C while it runs
@@ -2907,28 +3021,28 @@ function omg_interrupted() {
 // A window is opened by OMG's own native runtime; a program run as
 // JavaScript has none, and the calls raise.
 function omg_window_open(_title, _w, _h) {
-    omg_panic('ValueError', 'window_open is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'window_open is not supported in the JS runtime');
 }
 function omg_window_draw(_win, _pixels, _w) {
-    omg_panic('ValueError', 'window_draw is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'window_draw is not supported in the JS runtime');
 }
 function omg_window_poll(_win) {
-    omg_panic('ValueError', 'window_poll is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'window_poll is not supported in the JS runtime');
 }
 function omg_window_close(_win) {
-    omg_panic('ValueError', 'window_close is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'window_close is not supported in the JS runtime');
 }
 function omg_window_title(_win, _title) {
-    omg_panic('ValueError', 'window_title is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'window_title is not supported in the JS runtime');
 }
 function omg_window_cursor(_win, _shape) {
-    omg_panic('ValueError', 'window_cursor is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'window_cursor is not supported in the JS runtime');
 }
 function omg_clipboard_get(_win) {
-    omg_panic('ValueError', 'clipboard_get is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'clipboard_get is not supported in the JS runtime');
 }
 function omg_clipboard_set(_win, _text) {
-    omg_panic('ValueError', 'clipboard_set is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'clipboard_set is not supported in the JS runtime');
 }
 
 // type_of(v): what kind of value v is: 0 none, 1 bool, 2 int,
@@ -2944,6 +3058,29 @@ function omg_type_of(v) {
     if (Array.isArray(v) || v instanceof OmgBytes) return 5;
     if (v instanceof Map) return 6;
     return 7;
+}
+
+// Are a and b one and the same list, dict or proc, and not only equal? What
+// nobody can change is the same when it is of the same kind and equal.
+function omg_same(a, b) {
+    const kind = omg_type_of(a);
+    if (kind !== omg_type_of(b)) return false;
+    if (kind < 5) return omg_values_equal(a, b);
+    // A method of an object is a new value each time that it is read.
+    return a === b || (kind === 7 && a.method !== null && a.method === b.method && a.self === b.self);
+}
+
+// Is there an object among the operands? A program asks before an operator when it
+// has a class with a method for that. For the bits see CC_OBJECT in compiler.omg.
+function omg_has_object(how, top, second, third) {
+    return ((how & 1) !== 0 && _omg_is_asked(how, top)) || ((how & 2) !== 0 && _omg_is_asked(how, second)) ||
+        ((how & 4) !== 0 && _omg_is_asked(how, third)) ||
+        ((how & 32) !== 0 && typeof second === 'string' && (Array.isArray(top) || top instanceof Map)) ||
+        ((how & 64) !== 0 && typeof top === 'string' && (Array.isArray(second) || second instanceof Map));
+}
+function _omg_is_asked(how, v) {
+    if ((how & 16) !== 0) return Array.isArray(v) || v instanceof Map;
+    return v instanceof Map && v.has('__class__');
 }
 
 // A type that is written in the program: v has to be of one of the kinds,
@@ -2964,7 +3101,7 @@ function omg_random_bytes(n) {
     const buf = new Uint8Array(Number(n));
     const c = globalThis.crypto;
     if (!c || typeof c.getRandomValues !== 'function') {
-        omg_panic('ValueError', 'random_bytes: the system gave no random bytes');
+        omg_panic('SystemError', 'random_bytes: the system gave no random bytes');
     }
     // one call fills at most 65536 bytes
     for (let at = 0; at < buf.length; at += 65536) {
@@ -2975,70 +3112,70 @@ function omg_random_bytes(n) {
 
 // Sound, the same.
 function omg_audio_open(_rate, _channels) {
-    omg_panic('ValueError', 'audio_open is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'audio_open is not supported in the JS runtime');
 }
 function omg_audio_write(_audio, _samples, _from) {
-    omg_panic('ValueError', 'audio_write is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'audio_write is not supported in the JS runtime');
 }
 function omg_audio_played(_audio) {
-    omg_panic('ValueError', 'audio_played is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'audio_played is not supported in the JS runtime');
 }
 function omg_audio_pause(_audio, _on) {
-    omg_panic('ValueError', 'audio_pause is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'audio_pause is not supported in the JS runtime');
 }
 function omg_audio_close(_audio) {
-    omg_panic('ValueError', 'audio_close is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'audio_close is not supported in the JS runtime');
 }
 
 // Native C FFI: not supported in JavaScript.
 function omg_ffi_open(_path) {
-    omg_panic('ValueError', 'ffi_open is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'ffi_open is not supported in the JS runtime');
 }
 function omg_ffi_sym(_lib, _name) {
-    omg_panic('ValueError', 'ffi_sym is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'ffi_sym is not supported in the JS runtime');
 }
 function omg_ffi_call(_fn, _sig, _args) {
-    omg_panic('ValueError', 'ffi_call is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'ffi_call is not supported in the JS runtime');
 }
 function omg_ffi_close(_lib) {
-    omg_panic('ValueError', 'ffi_close is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'ffi_close is not supported in the JS runtime');
 }
 function omg_ffi_alloc(_size) {
-    omg_panic('ValueError', 'ffi_alloc is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'ffi_alloc is not supported in the JS runtime');
 }
 function omg_ffi_free(_ptr) {
-    omg_panic('ValueError', 'ffi_free is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'ffi_free is not supported in the JS runtime');
 }
 function omg_ffi_read(_ptr, _kind, _offset) {
-    omg_panic('ValueError', 'ffi_read is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'ffi_read is not supported in the JS runtime');
 }
 function omg_ffi_write(_ptr, _kind, _offset, _val) {
-    omg_panic('ValueError', 'ffi_write is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'ffi_write is not supported in the JS runtime');
 }
 function omg_ffi_callback(_sig, _fn) {
-    omg_panic('ValueError', 'ffi_callback is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'ffi_callback is not supported in the JS runtime');
 }
 function omg_fork() {
-    omg_panic('RuntimeError', 'fork is not supported in the JS runtime');
+    omg_panic('ProcessError.Unsupported', 'fork is not supported in the JS runtime');
 }
 function omg_ffi_callback_free(_ptr) {
-    omg_panic('ValueError', 'ffi_callback_free is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'ffi_callback_free is not supported in the JS runtime');
 }
 
 function omg_pty_spawn(_argv) {
-    omg_panic('RuntimeError', 'pty_spawn is not supported in the JS runtime');
+    omg_panic('ProcessError.Unsupported', 'pty_spawn is not supported in the JS runtime');
 }
 function omg_pty_read(_fd) {
-    omg_panic('RuntimeError', 'pty_read is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'pty_read is not supported in the JS runtime');
 }
 function omg_pty_write(_fd, _s) {
-    omg_panic('RuntimeError', 'pty_write is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'pty_write is not supported in the JS runtime');
 }
 function omg_pty_close(_fd) {
-    omg_panic('RuntimeError', 'pty_close is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'pty_close is not supported in the JS runtime');
 }
 function omg_pty_resize(_fd, _r, _c) {
-    omg_panic('RuntimeError', 'pty_resize is not supported in the JS runtime');
+    omg_panic('SystemError.Unsupported', 'pty_resize is not supported in the JS runtime');
 }
 
 function omg_call_builtin(name, args) {
@@ -3058,7 +3195,7 @@ function omg_call_builtin(name, args) {
 _omg_builtins.call_builtin = omg_call_builtin;
 // How many of them may be left out, where that is any.
 const _omg_builtins_spare = new Map([
-    ['binary', 1], ['bytes_to_value', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
+    ['binary', 1], ['bytes_to_value', 1], ['co_make', 1], ['co_run', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
     ['file_set_times', 1], ['list_pop', 1], ['process_limit', 2], ['process_nice', 1],
     ['signal_action', 1], ['str_find', 1], ['tcp_connect', 1], ['tcp_write', 1],
     ['terminal_group', 1], ['terminal_settings', 1], ['umask', 1], ['value_to_bytes', 1]
@@ -3190,3 +3327,276 @@ let current_dir = (typeof process !== 'undefined') ? process.cwd() : '/';
 let v_args = args;
 let v_module_file = module_file;
 let v_current_dir = current_dir;
+
+// === Coroutines ===========================================================
+//
+// native-js.omg leaves this out, to the end of the file, for a program without
+// co_make(). In one with it omg_frame_stack is a variable (`let`).
+//
+// Procs that can stand still, as in runtime/x64/coroutines.omg, where the builtins are
+// explained. In JavaScript only a generator can stand still, and only in its own body. So
+// each proc in which that can happen is there twice: as ever, and as a generator, which the
+// function of the first has in `waits`. Procs that run in a coroutine are generators, and
+// go through the ones they call with `yield*`.
+//
+// Such a generator yields OMG_RESTS for co_rest() and OMG_WAITS for co_wait(); the
+// value is in the OmgCo.
+
+const OMG_RESTS = 0;
+const OMG_WAITS = 1;
+
+const OMG_CO_NEW = 0;
+const OMG_CO_RESTS = 1;
+const OMG_CO_RUNS = 2;
+const OMG_CO_ENDED = 3;
+const OMG_CO_FAILED = 4;
+
+class OmgCo extends OmgProc {
+    constructor(work, owner) {
+        super(null, null, '', -2, 0);
+        this.work = work;
+        this.owner = owner;         // undefined: it is no task
+        this.gen = null;
+        this.state = OMG_CO_NEW;
+        this.value = null;          // what it hands out; the text of the error that ended it
+        this.trail = null;          // where that came from
+        this.back = null;           // who ran it, null for the program itself
+        this.held = false;          // was that a proc that cannot stand still?
+        // Where it is, while others run.
+        this.frames = [];
+        this.depth = 0;
+        this.place = 0;
+    }
+}
+
+let omg_co_now = null;              // the one that runs, null for the program itself
+let omg_co_task = null;             // the task that runs
+
+// Calls of procs that are not known by name, in a generator. They go as far as the plain
+// ones do, or give a generator to go through: `omg_goes(omg_go1(f, a)) ? yield* omg_gen : omg_gen`.
+let omg_gen = null;
+let omg_is_gen = false;
+function omg_goes(x) {
+    omg_gen = x;
+    return omg_is_gen;
+}
+function omg_go(f, ...args) {
+    f = omg_callable(f);
+    let fn = f.fn;
+    let itself = f.cells !== null;
+    if (f.method !== null) args.unshift(f.self);
+    if (f.count !== args.length) {
+        const missing = f.count - args.length;
+        if (missing < 1 || !fn.shorter || missing > fn.shorter.length) omg_arity_error(f, args.length);
+        itself = fn.shorter.itself;
+        fn = fn.shorter[missing - 1];
+    }
+    if (itself) args.unshift(f.method === null ? f : f.method);
+    const out = fn.waits ? fn.waits(...args) : fn(...args);
+    omg_is_gen = fn.waits !== undefined;
+    return out;
+}
+function omg_go0(f) {
+    if (!(f instanceof OmgProc) || f.method !== null || f.count !== 0) return omg_go(f);
+    const fn = f.fn.waits || f.fn;
+    const out = f.cells === null ? fn() : fn(f);
+    omg_is_gen = fn !== f.fn;
+    return out;
+}
+function omg_go1(f, a) {
+    if (!(f instanceof OmgProc) || f.method !== null || f.count !== 1) return omg_go(f, a);
+    const fn = f.fn.waits || f.fn;
+    const out = f.cells === null ? fn(a) : fn(f, a);
+    omg_is_gen = fn !== f.fn;
+    return out;
+}
+function omg_go2(f, a, b) {
+    if (!(f instanceof OmgProc) || f.method !== null || f.count !== 2) return omg_go(f, a, b);
+    const fn = f.fn.waits || f.fn;
+    const out = f.cells === null ? fn(a, b) : fn(f, a, b);
+    omg_is_gen = fn !== f.fn;
+    return out;
+}
+function omg_go_method(base, name, ...args) {
+    const m = omg_find_method(base, name);
+    return m !== null ? omg_go(m, base, ...args) : omg_go(omg_attr(base, name), ...args);
+}
+function omg_go_method0(base, name) {
+    const m = omg_find_method(base, name);
+    return m !== null ? omg_go1(m, base) : omg_go0(omg_attr(base, name));
+}
+function omg_go_method1(base, name, a) {
+    const m = omg_find_method(base, name);
+    return m !== null ? omg_go2(m, base, a) : omg_go1(omg_attr(base, name), a);
+}
+
+// co_make(proc) and co_make(proc, owner)
+function omg_co_make(work, owner) {
+    const f = work instanceof Map || work instanceof OmgProc ? omg_callable(work) : null;
+    const given = f !== null && f.method !== null ? 1 : 0;
+    if (f === null || given > f.count || given < f.count - (f.fn.shorter ? f.fn.shorter.length : 0)) {
+        omg_panic('TypeError', 'co_make() expects a proc that takes no arguments');
+    }
+    return new OmgCo(work, owner);
+}
+
+function* omg_co_begin(work) { return omg_goes(omg_go0(work)) ? yield* omg_gen : omg_gen; }
+
+// Goes on with c, up to where something in it yields or it ends: OMG_RESTS, OMG_WAITS
+// or -1 when it has ended.
+function omg_co_step(c, value, error, held) {
+    const place = omg_place, depth = omg_depth, frames = omg_frame_stack;
+    const now = omg_co_now, task = omg_co_task;
+    c.back = now;
+    c.held = held;
+    omg_frame_stack = c.frames;
+    omg_depth = c.depth;
+    if (c.depth > 0) omg_place = c.place;
+    omg_co_now = c;
+    if (c.owner !== undefined) omg_co_task = c;
+    try {
+        const r = error === null ? c.gen.next(value) : c.gen.throw(error);
+        if (!r.done) return r.value;
+        c.state = OMG_CO_ENDED;
+        c.value = r.value;
+    } catch (e) {
+        const known = _omg_error_of(e);
+        c.state = OMG_CO_FAILED;
+        if (!(known instanceof OmgError)) throw e;
+        c.trail = omg_trail_of(known, 1);
+        c.value = known.kind + ': ' + known.omgMessage;
+    } finally {
+        c.depth = omg_depth;
+        c.place = omg_place;
+        omg_frame_stack = frames;
+        omg_depth = depth;
+        omg_place = place;
+        omg_co_now = now;
+        omg_co_task = task;
+    }
+    c.gen = c.work = null;
+    c.frames = [];
+    return -1;
+}
+
+function omg_co_of(c, what) {
+    if (!(c instanceof OmgCo)) omg_panic('TypeError', what + '() expects what co_make() gives');
+    return c;
+}
+
+// The first step: what co_run() gives, or OMG_WAITS.
+function omg_co_start(c, value, error, held) {
+    if (c.state === OMG_CO_RUNS) omg_panic('RuntimeError', 'this coroutine runs already');
+    if (c.state > OMG_CO_RUNS) omg_panic('ValueError', 'this coroutine has ended');
+    if (c.state === OMG_CO_NEW) {
+        if (error !== null) {
+            // It is told to end before it has begun.
+            c.state = OMG_CO_FAILED;
+            c.value = error.kind + ': ' + error.omgMessage;
+            c.work = null;
+            return false;
+        }
+        c.gen = omg_co_begin(c.work);
+        value = undefined;
+    }
+    c.state = OMG_CO_RUNS;
+    c.value = null;
+    return omg_co_stood(c, omg_co_step(c, value, error, held));
+}
+
+function omg_co_stood(c, how) {
+    if (how < 0) return false;
+    if (how === OMG_WAITS && c.owner === undefined) return OMG_WAITS;
+    c.state = OMG_CO_RESTS;
+    return true;
+}
+
+// Something in c waits for the task that runs it, so this task stands still as well.
+function* omg_co_through(c) {
+    let how = OMG_WAITS;
+    while (how === OMG_WAITS) {
+        let value = null, error = null;
+        try { value = yield OMG_WAITS; } catch (e) { error = e; }
+        how = omg_co_stood(c, omg_co_step(c, value, error, false));
+    }
+    return how;
+}
+
+function omg_co_failing(text) {
+    if (typeof text !== 'string') omg_panic('TypeError', 'co_fail() expects the text of an error');
+    return omg_whole_error(text);
+}
+function omg_co_run(c, value = null) { return omg_co_start(omg_co_of(c, 'co_run'), value, null, omg_co_now !== null); }
+function omg_co_fail(c, text) { return omg_co_start(omg_co_of(c, 'co_fail'), null, omg_co_failing(text), omg_co_now !== null); }
+
+// The same two in a generator, for omg_goes().
+function omg_co_going(c, how) {
+    omg_is_gen = how === OMG_WAITS;
+    return omg_is_gen ? omg_co_through(c) : how;
+}
+function omg_go_run(c, value = null) { return omg_co_going(c, omg_co_start(omg_co_of(c, 'co_run'), value, null, false)); }
+function omg_go_fail(c, text) { return omg_co_going(c, omg_co_start(omg_co_of(c, 'co_fail'), null, omg_co_failing(text), false)); }
+
+function omg_co_value(c) {
+    omg_co_of(c, 'co_value');
+    if (c.state === OMG_CO_RUNS) omg_panic('RuntimeError', 'this coroutine runs, and has no value yet');
+    if (c.state !== OMG_CO_FAILED) return c.value;
+    const e = omg_whole_error(c.value);
+    if (c.trail !== null) {
+        e.trail = [[omg_place, omg_frame_name(omg_depth)], ...c.trail];
+        omg_trail_text = c.value;
+    }
+    throw e;
+}
+
+const OMG_HELD_TEXT = 'nobody can wait in a proc that C or the runtime has called';
+
+// In a proc that is no generator nobody can stand still.
+function omg_co_rest(_value) {
+    omg_panic('RuntimeError', omg_co_now === null || omg_co_now.owner !== undefined ? 'co_rest() outside of a coroutine' : OMG_HELD_TEXT);
+}
+function omg_co_wait(_what) {
+    omg_panic('RuntimeError', omg_co_task === null ? 'co_wait() outside of a task' : OMG_HELD_TEXT);
+}
+
+// In one that is: `yield omg_go_rest(value)`.
+function omg_go_rest(value) {
+    if (omg_co_now.owner !== undefined) omg_panic('RuntimeError', 'co_rest() outside of a coroutine');
+    omg_co_now.value = value;
+    return OMG_RESTS;
+}
+function omg_go_wait(what) {
+    if (omg_co_task === null) omg_panic('RuntimeError', 'co_wait() outside of a task');
+    for (let c = omg_co_now; c !== omg_co_task; c = c.back) {
+        if (c.held) omg_panic('RuntimeError', OMG_HELD_TEXT);
+    }
+    omg_co_task.value = what;
+    return OMG_WAITS;
+}
+
+function* omg_co_yield(what) { return yield what; }
+function omg_go_builtin(name, args) {
+    let out;
+    if (name === 'co_run' || name === 'co_fail') {
+        const go = name === 'co_run' ? omg_go_run : omg_go_fail;
+        if (!Array.isArray(args) || args.length > 2 || args.length < (name === 'co_run' ? 1 : 2)) return omg_call_builtin(name, args);
+        return go(...args);
+    }
+    if ((name === 'co_rest' || name === 'co_wait') && Array.isArray(args) && args.length === 1) {
+        out = omg_co_yield(name === 'co_rest' ? omg_go_rest(args[0]) : omg_go_wait(args[0]));
+        omg_is_gen = true;
+        return out;
+    }
+    out = omg_call_builtin(name, args);
+    omg_is_gen = false;
+    return out;
+}
+
+Object.assign(_omg_builtins, {
+    co_make: omg_co_make,
+    co_run: omg_co_run,
+    co_fail: omg_co_fail,
+    co_value: omg_co_value,
+    co_rest: omg_co_rest,
+    co_wait: omg_co_wait,
+});

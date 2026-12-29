@@ -87,7 +87,9 @@ quote or `#`. An unknown format is a SyntaxError; a value that does not fit
 (`f"{"a":x}"`) a TypeError, and a negative width a ValueError.
 
 How values print with `emit`: strings without quotes, also inside
-lists (`[1, a, [2], {k: v}]`); none as nothing; floats with the fewest
+lists (`[1, a, [2], {k: v}]`); none as nothing; an object as its class and
+fields (`P {x: 1}`) or what its `__str__` gives, a class as `<class P>`, a proc
+as `<proc>`; floats with the fewest
 digits that read back as the same number, in plain decimal from `0.0001`
 up to `1e+17` (`2.0`, `0.1`, `0.30000000000000004`), outside of that with
 an exponent (`1e-05`, `1e+20`), and `nan`, `inf`, `-inf`.
@@ -218,8 +220,8 @@ Rules:
 - `try` may have `except` blocks, `finally`, or both (`try`/`except`/
   `finally`). `except err: Kind | Kind` takes errors of these kinds only
   (there is no `except Kind`: a kind comes behind a name and a colon, and
-  `_` is a name). The first that fits runs. One without kinds takes all, so
-  it has to be the last. An error that none of them takes goes on, and is not
+  `_` is a name). The first that fits runs. One without kinds takes all but
+  `CancelledError`, so it has to be the last. An error that none of them takes goes on, and is not
   changed by that. A `finally` block always executes whether the `try` or
   `except` exits normally, raises an uncaught error (which is re-raised
   preserving its exact error kind), or transfers control via `return`,
@@ -643,11 +645,75 @@ Rules and semantics:
   directly callable (`triple(14)`, `14 |> triple`, passing `triple` as a
   callback). `__call__` participates in inheritance and `super.__call__`.
   Cycles deeper than 16 `"__call__"` hops raise `TypeError`.
+- **Operators (`__add__` and others)**: a class can say what operators do
+  with its objects, see [below](#operators-of-a-class).
 - **Instance checks (`is` / `is not`)**: `obj is Cls` returns `true` iff
   `obj` is an instance of `Cls` or any subclass of `Cls`, and `false`
   for primitives, plain dicts, or classes themselves (`Dog is Animal` is
   `false`). The right-hand operand must be a class (`TypeError`
   otherwise). `obj is not Cls` is the logical negation of `obj is Cls`.
+
+### Operators of a class
+
+A class with a method of one of these names decides what the operator does
+with its objects ([ADR 80](../adr/0080-operators-for-classes.md)):
+
+| Methods | For |
+| ------- | --- |
+| `__add__(other)` `__sub__` `__mul__` `__truediv__` `__floordiv__` `__mod__` `__pow__` | `+` `-` `*` `/` `//` `%` `**` (and `pow`) |
+| `__and__(other)` `__or__` `__xor__` `__lshift__` `__rshift__` | `&` `\|` `^` `<<` `>>` |
+| `__radd__(other)`, and an `r` in front of each of the others | the same when only the object on the right has a method; `other` is what stands on the left |
+| `__neg__()` `__invert__()` | `-a` `~a` |
+| `__eq__(other)`: a Bool | `==` `!=`, `match`, `x in list`, and objects in lists and dicts that are compared |
+| `__cmp__(other)`: a number below, at or above 0, or `none` | `<` `<=` `>` `>=`; without an `__eq__` also `==` for two objects of related classes |
+| `__str__()`: a String | `emit`, f-strings, `+` with a String, `raise`, keys of dicts, and objects in lists and dicts that become a text |
+| `__len__()`: an Int | `length(a)` |
+| `__getitem__(key)` `__setitem__(key, value)` | `a[key]` and `a[key] := value` |
+| `__contains__(x)`: a Bool | `x in a` |
+| `__iter__()`: something that `for` goes through | `for`, comprehensions, `[*a]`, and `x in a` if there is no `__contains__` |
+
+```omg
+class Money {
+    proc init(cents) { self.cents := cents }
+    proc __add__(other) { return Money(self.cents + other.cents) }
+    proc __mul__(times) { return Money(self.cents * times) }
+    proc __rmul__(times) { return self * times }
+    proc __cmp__(other) { return self.cents - other.cents }
+    proc __str__() { return f"{self.cents / 100:.2} EUR" }
+}
+emit 3 * Money(250) + Money(1)          # 7.51 EUR
+emit [Money(5) < Money(7), Money(5) == Money(5)]    # [true, true]
+```
+
+- Only the class is asked (and those it extends), not a field with such a name.
+- The operands are worked out from left to right first. Then the object on the
+  left is asked, and if its class has no method, the one on the right: with
+  the `r` method for arithmetic, with the same method the other way round for `==`
+  and the orderings. For `x in list` and lists that are compared, the item of the
+  list is on the left; for `match` the value that is matched is.
+- A String on either side of `+` always makes a text: `__str__` is asked, not
+  `__add__`.
+- An object is equal to itself without being asked, alone and inside lists.
+  `a == none` is `false` for every object, and nobody is asked either.
+- `==` asks `__cmp__` only about an object of the same class, or of one above or below it; all else
+  is unequal without asking. So `money == "x"` is `false` and no error. A number class that is to be equal
+  to an Int needs an `__eq__`.
+- `none` or NaN from `__cmp__` means that the two have no order: `<`, `<=`, `>`,
+  `>=` and `==` are all `false`.
+- What a method gives has to be of the kind in the table (TypeError), and
+  `__len__` not negative (ValueError). An error in a method is an error of
+  the line with the operator.
+- `a += b` is `a := a + b`. `f"{a:>10}"` pads the text of an object; digits
+  (`:.2`) and signs are for numbers. Slices (`a[1:2]`), destructuring, truth
+  (`if a`) and `list_join` (it takes Strings) do not ask.
+- `a[key] ?? other` is `other` when `__getitem__` raises a KeyError or an
+  IndexError, or gives `none`. It is asked once.
+- `a.name` is a field or a method, always. `a["name"]` too, unless the class has
+  `__getitem__`.
+- `omg --check` follows these methods like calls: it knows what `a + b` gives.
+- Other methods whose names begin and end with `__` are SyntaxErrors (the
+  message names the nearest one that exists), except `__call__`, and so is a
+  wrong number of parameters.
 
 ## Modules
 
@@ -735,8 +801,17 @@ These pages are made from the comments in `std/`
   the block has caught other errors in between.
   Elsewhere, also in a proc that is written in the block, it is a
   RuntimeError without a text.
-- `try`/`except e` catches everything, `except e: KeyError` errors of that
-  kind. `e` is a string: `"Kind: message"`. To look at the kind some other
+- `traceback()` in an `except` block gives where the error came from: "Traceback
+  (most recent call last):" and a line `  File "...", line N, column N, in NAME` for each
+  call, from the proc with the `try` on, joined by line ends, without the text of the
+  error. Where `omg FILE` runs the program, the line of the source and a mark stand below
+  each, as in what an uncaught error prints. Other errors caught in the block do not
+  change it. Elsewhere, also in a proc that the block calls, it is about the error that was
+  caught last, and "" if there was none.
+- `try`/`except e` catches everything but a `CancelledError`, `except e: KeyError`
+  errors of that kind. A `CancelledError` tells what runs to end, so it goes on through
+  every `except` that does not name it (`finally` runs). Raise other kinds for
+  errors of your own. `e` is a string: `"Kind: message"`. To look at the kind some other
   way compare the front, `e[0:9] == "KeyError:"`. Never compare the message.
 - `omg --check` says when an `except` is for a kind that nothing in the
   program raises and that is nearly one that is (`KeyEror`).
@@ -840,6 +915,7 @@ name of one of its procs.
 | `binary(n)` / `binary(n, w)` | binary digits; with `w`, the low `w` two's-complement bits, zero padded |
 | `float_bits(s)` / `bits_to_float(i)` | a float literal's IEEE bits as an Int, and back |
 | `type_of(v)` | 0 none, 1 bool, 2 int, 3 float, 4 string, 5 list or byte list, 6 dict, 7 proc |
+| `same(a, b)` | are they one and the same list, dict, object or proc? `==` compares what is in them. Texts, numbers, Bools and `none` are the same when they are of one kind and equal. Asks no `__eq__` |
 
 ### Numbers
 
@@ -1001,6 +1077,9 @@ file_close(home)
 | `interrupted()` | count of Ctrl-C / SIGTERM since the first call (which takes them over) |
 | `random_bytes(n)` | `n` unpredictable bytes from the system, as a byte list |
 | `call_builtin(name, args)` | call a builtin by name with a list of up to 5 arguments |
+
+The builtins `co_make`, `co_run`, `co_fail`, `co_value`, `co_rest` and `co_wait` are for the standard
+library only ([decision 76](../adr/0076-tasks.md)): they may change with any version.
 
 #### Signals and job control
 

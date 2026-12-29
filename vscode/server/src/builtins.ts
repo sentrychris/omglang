@@ -8,7 +8,7 @@
 
 export type ValueType =
     | 'int' | 'float' | 'number' | 'string' | 'bool' | 'list' | 'dict'
-    | 'frozen dict' | 'none' | 'any' | 'never';
+    | 'frozen dict' | 'proc' | 'none' | 'any' | 'never';
 
 export interface ParamDoc {
     name: string;
@@ -44,6 +44,8 @@ export interface BuiltinDoc {
 function b(doc: BuiltinDoc): BuiltinDoc {
     return doc;
 }
+
+const NOT_PROMISED = 'For the standard library only: it may change with any version.';
 
 export const BUILTINS: readonly BuiltinDoc[] = [
     // --- Strings and characters ------------------------------------------
@@ -1731,6 +1733,105 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['process_start', 'process_event', 'signal_action']
     }),
     b({
+        name: 'co_make',
+        category: 'Coroutines',
+        signatures: ['co_make(work)', 'co_make(work, owner)'],
+        params: [
+            { name: 'work', doc: 'A proc without parameters.' },
+            { name: 'owner', doc: 'With one it is a task: co_wait() inside stands still for whoever runs the task.' }
+        ],
+        minArgs: 1, maxArgs: 2,
+        summary: 'Makes a coroutine: a proc that can stand still in the middle and go on later.',
+        details: NOT_PROMISED,
+        returns: 'The coroutine, which has not begun yet.',
+        returnType: 'proc',
+        raises: ['TypeError: `work` is no proc or has parameters.'],
+        example: 'alloc c := co_make(proc() { co_rest(1) return 2 })\nemit co_run(c)   # → true\nemit co_value(c) # → 1',
+        see: ['co_run', 'co_value']
+    }),
+    b({
+        name: 'co_run',
+        category: 'Coroutines',
+        signatures: ['co_run(c)', 'co_run(c, value)'],
+        params: [
+            { name: 'c', doc: 'What co_make() gave.' },
+            { name: 'value', doc: 'What co_rest() or co_wait() gives in there, none without it.' }
+        ],
+        minArgs: 1, maxArgs: 2,
+        summary: 'Lets a coroutine go on until it stands still or has ended.',
+        details: NOT_PROMISED,
+        returns: 'true when it stands still, false when it has ended.',
+        returnType: 'bool',
+        raises: ['ValueError: it has ended already. RuntimeError: it runs.'],
+        example: 'alloc c := co_make(proc() { return 2 })\nemit co_run(c)   # → false\nemit co_value(c) # → 2',
+        see: ['co_make', 'co_fail']
+    }),
+    b({
+        name: 'co_fail',
+        category: 'Coroutines',
+        signatures: ['co_fail(c, text)'],
+        params: [
+            { name: 'c', doc: 'What co_make() gave.' },
+            { name: 'text', doc: 'The error, such as `"CancelledError: enough"`.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Lets a coroutine go on with an error that is raised where it stands.',
+        details: NOT_PROMISED,
+        returns: 'true when it stands still again, false when it has ended.',
+        returnType: 'bool',
+        raises: ['ValueError: it has ended already. RuntimeError: it runs.'],
+        example: 'alloc c := co_make(proc() { try { co_rest(1) } finally { emit "tidied up" } })\nco_run(c)\nemit co_fail(c, "OwnError: stop") # → false',
+        see: ['co_run']
+    }),
+    b({
+        name: 'co_value',
+        category: 'Coroutines',
+        signatures: ['co_value(c)'],
+        params: [
+            { name: 'c', doc: 'What co_make() gave.' }
+        ],
+        minArgs: 1, maxArgs: 1,
+        summary: 'What a coroutine handed out when it stood still, or what its proc returned.',
+        details: NOT_PROMISED,
+        returns: 'That value.',
+        returnType: 'any',
+        raises: ['The error that ended it, each time. RuntimeError: it runs.'],
+        example: 'alloc c := co_make(proc() { co_rest("half") return "whole" })\nco_run(c)\nemit co_value(c) # → half',
+        see: ['co_run', 'co_rest']
+    }),
+    b({
+        name: 'co_rest',
+        category: 'Coroutines',
+        signatures: ['co_rest(value)'],
+        params: [
+            { name: 'value', doc: 'What co_value() gives meanwhile.' }
+        ],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Stands still, for whoever runs this coroutine.',
+        details: NOT_PROMISED,
+        returns: 'The value of the next co_run().',
+        returnType: 'any',
+        raises: ['RuntimeError: not in a coroutine, or in a proc that C or the runtime has called.'],
+        example: 'alloc c := co_make(proc() { emit co_rest(1) })\nco_run(c)\nco_run(c, "again") # → again',
+        see: ['co_run']
+    }),
+    b({
+        name: 'co_wait',
+        category: 'Coroutines',
+        signatures: ['co_wait(value)'],
+        params: [
+            { name: 'value', doc: 'What co_value() of the task gives meanwhile.' }
+        ],
+        minArgs: 1, maxArgs: 1,
+        summary: 'The task stands still, with all coroutines that it runs.',
+        details: NOT_PROMISED,
+        returns: 'The value of the next co_run() of the task.',
+        returnType: 'any',
+        raises: ['RuntimeError: not in a task, or in a proc that C or the runtime has called.'],
+        example: 'alloc t := co_make(proc() { emit co_wait(1) }, "owner")\nco_run(t)\nco_run(t, "again") # → again',
+        see: ['co_make', 'co_rest']
+    }),
+    b({
         name: 'fork',
         category: 'Time and process',
         signatures: ['fork()'],
@@ -2599,6 +2700,19 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['length']
     }),
     b({
+        name: 'same',
+        category: 'Reflection',
+        signatures: ['same(a, b)'],
+        params: [{ name: 'a', doc: 'Any value.' }, { name: 'b', doc: 'Any value.' }],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Are these one and the same list, dict, object or proc?',
+        details: '`==` compares what is in two lists or dicts; this asks whether they are one, so that a change of one is seen in the other. Strings, numbers, bools and `none` have no place of their own: they are the same when they are of one kind and equal. The class of an object is not asked for its `__eq__`.',
+        returns: '`true` or `false`.',
+        returnType: 'bool',
+        example: 'alloc a := [1]\nalloc b := a\nemit same(a, b)               # → true\nemit same(a, [1])             # → false\nemit a == [1]                 # → true',
+        see: ['type_of']
+    }),
+    b({
         name: 'call_builtin',
         category: 'Reflection',
         signatures: ['call_builtin(name, args)'],
@@ -2613,6 +2727,19 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'any',
         raises: ['TypeError: there is no builtin of that name.'],
         example: 'emit call_builtin("length", ["abc"])    # → 3'
+    }),
+    b({
+        name: 'traceback',
+        category: 'Errors',
+        signatures: ['traceback()'],
+        params: [],
+        minArgs: 0, maxArgs: 0,
+        summary: 'Where the error came from that an `except` block has caught.',
+        details: 'What would have been printed if nothing had caught it, without its last line: `Traceback (most recent call last):` and a line for each call, from the proc with the `try` on. The text of the error is what `except` gives.\n\nOutside an `except` block it is about the error that was caught last, and empty if there was none.',
+        returns: 'The lines as one string.',
+        returnType: 'string',
+        example: 'try {\n    emit 1 / 0\n} except err {\n    emit traceback()\n    emit err\n}',
+        see: ['raise']
     })
 ];
 
@@ -2645,7 +2772,7 @@ export const RAISERS: readonly BuiltinDoc[] = [
         returns: 'Does not return.',
         returnType: 'never',
         example: 'proc port(text) {\n    alloc n := int(text)\n    if n > 65535 { raise("ValueError", "no such port: " + n) }\n    return n\n}\n\ntry {\n    emit port("70000")\n} except err: ValueError {\n    emit err                  # → ValueError: no such port: 70000\n}',
-        see: ['panic']
+        see: ['panic', 'traceback']
     })
 ];
 
@@ -2768,6 +2895,7 @@ export const RAW_OPS: readonly RawOpDoc[] = [
     raw('__rsp()', 'The stack pointer.'),
     raw('__rbp()', 'The frame pointer.'),
     raw('__unwind(rsp, rbp, target, a, b)', 'Resets the stack and frame pointers and jumps to `target`: how a raised error reaches its handler.'),
+    raw('__switch(save, sp, start)', 'Goes over to another stack: `save` gets where this one stands, `sp` is what was saved there, or the top of a new stack on which the proc at `start` is called.'),
     raw('__sym(name)', 'The address of a named proc or data item. Takes a string literal.'),
     raw('__brk()', 'A breakpoint instruction (`int3`).'),
     raw('__import(name)', 'A Windows system function, named as `"kernel32.dll!WriteFile"`. Windows only.')

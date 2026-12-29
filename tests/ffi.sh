@@ -1222,6 +1222,46 @@ ffi_assert_native_paths "numbers in use in a loop survive a callback from C" \
     "true
 [337, 4826, 23079, 36941, 96432449]"
 
+# Whole numbers and fractions in any order, all that a signature can have.
+cat > "$TMPDIR_TEST/ffi_cb_mixed.omg" <<'EOF'
+;;;omg
+proc through(sig, f, args) {
+    alloc cb := ffi_callback(sig, f)
+    alloc given := ffi_call(cb, sig, args)
+    ffi_callback_free(cb)
+    return given
+}
+emit through("f64:i32,f32,str,f64,u8,f32", proc(a, b, c, d, e, f) { emit [a, b, c, d, e, f] return b * d }, [-7, 0.5, "seven", 1e100, 255, -2.25])
+emit through("f32:f64,ptr,f32", proc(a, b, c) { emit [a, b, c] return a + b + c }, [0.25, 4096, 1.5])
+emit through("str:f32,f32,f32,f32,f32,f64", proc(a, b, c, d, e, f) { return f"{a} {b} {c} {d} {e} {f}" }, [1, 2.5, 3, 4.5, 5, 6.125])
+emit through("i8:f64,i64,f64,i64,f64,i64", proc(a, b, c, d, e, f) { emit [a, b, c, d, e, f] return -128 }, [1.5, 9000000000000000000, 2.5, -1, 3.5, 0])
+through("void:f32,i16", proc(a, b) { emit [a, b] }, [-0.125, -32768])
+# All that there can be at once.
+proc adds(n) { return ffi_callback("f64:f64", proc(x) { return x + n }) }
+alloc many := [adds(n) for n in 0..64]
+alloc sum := 0.0
+for cb in many { sum += ffi_call(cb, "f64:f64", [0.5]) }
+emit sum
+for cb in many { ffi_callback_free(cb) }
+EOF
+
+# Windows passes a fraction in the register of its place, and what goes through C
+# has procs there for the usual signatures only (docs/agents/known-issues.md).
+ffi_cc_kept="$FFI_CC"
+[ -z "$OMG_WINDOWS" ] || FFI_CC=""
+ffi_assert_native_paths "whole numbers and fractions in any order in a callback, 64 of them at once" \
+    "$TMPDIR_TEST/ffi_cb_mixed.omg" \
+    "[-7, 0.5, seven, 1e+100, 255, -2.25]
+5e+99
+[0.25, 4096, 1.5]
+4097.75
+1.0 2.5 3.0 4.5 5.0 6.125
+[1.5, 9000000000000000000, 2.5, -1, 3.5, 0]
+-128
+[-0.125, -32768]
+2048.0"
+FFI_CC="$ffi_cc_kept"
+
 section "FFI: real C qsort() with OMG capturing closure comparator"
 
 cat > "$TMPDIR_TEST/ffi_cb_qsort.omg" <<'EOF'
@@ -1347,6 +1387,13 @@ OMG_EXPORT void omg_cb_void_loop(void (*fn)(int32_t), int32_t n) {
 
 OMG_EXPORT int32_t omg_cb_reenter(int32_t (*fn)(int32_t), int32_t depth) {
     return fn(depth);
+}
+
+/* Takes a megabyte of stack for each n. */
+OMG_EXPORT int32_t omg_deep(int32_t n) {
+    volatile char room[1 << 20];
+    for (int32_t i = 0; i < (1 << 20); i += 1024) room[i] = (char)n;
+    return n == 0 ? 0 : omg_deep(n - 1) + (room[1024] == (char)n);
 }
 
 OMG_EXPORT int32_t omg_cb_throw(int32_t (*fn)(int32_t), int32_t x) {
@@ -1534,6 +1581,87 @@ RuntimeError
 ZeroDivisionError
 Own.KindWithANameThatIsLongerThanSixtyThreeLettersBecauseThatWasOnceTheMost: text: 1
 118" "$FFI_CBLIB_PATH"
+
+        # A coroutine has a stack of a megabyte. C gets the large one of the program,
+        # in callbacks too, and nobody can stand still on top of it.
+        cat > "$TMPDIR_TEST/ffi_coroutines.omg" <<'EOF'
+;;;omg
+alloc lib := ffi_open(args[1])
+alloc deep := ffi_sym(lib, "omg_deep")
+alloc call := ffi_sym(lib, "omg_cb_call1")
+proc deeper(n) { return ffi_call(deep, "i32:i32", [n]) }
+proc back(work) { return ffi_callback("i32:i32", work) }
+proc through_c(fn, x) { return ffi_call(call, "i32:ptr,i32", [fn, x]) }
+proc all_of(work) {
+    alloc c := co_make(work)
+    alloc out := []
+    loop co_run(c) { append(out, co_value(c)) }
+    append(out, co_value(c))
+    return out
+}
+emit deeper(6)
+emit all_of(proc() { co_rest(deeper(6)) return deeper(7) })
+
+alloc more := back(proc(x) { return x + deeper(3) })
+emit all_of(proc() { co_rest(through_c(more, 5)) return "end" })
+
+# In the callback a coroutine that calls C again, once from another one and once from the program.
+alloc sums := back(proc(x) {
+    alloc inner := co_make(proc() { co_rest(deeper(x)) co_rest(through_c(more, 1)) })
+    alloc n := 0
+    loop co_run(inner) { n += co_value(inner) }
+    return n
+})
+emit all_of(proc() { return through_c(sums, 5) })
+emit through_c(sums, 5)
+
+# One that was begun in a callback goes on after C has come back.
+alloc kept := none
+alloc keeps := back(proc(x) {
+    kept := co_make(proc() { co_rest(deeper(2)) co_rest(deeper(4)) })
+    co_run(kept)
+    return co_value(kept)
+})
+emit all_of(proc() { return through_c(keeps, 5) })
+co_run(kept)
+emit co_value(kept)
+
+# Nobody can stand still in there, and after the error all goes on.
+alloc rests := back(proc(x) { co_rest(1) return x })
+try { all_of(proc() { return through_c(rests, 5) }) } except err { emit err[0:12] }
+alloc waits := back(proc(x) {
+    alloc inner := co_make(proc() { co_wait(1) })
+    co_run(inner)
+    return co_value(inner)
+})
+alloc task := co_make(proc() {
+    try { through_c(waits, 5) } except err { emit err[0:12] }
+    emit co_wait(5)
+    return "fine"
+}, "owner")
+emit [co_run(task), co_value(task)]
+emit [co_run(task, "went on"), co_value(task)]
+EOF
+        # ("run" interprets where there is no machine code)
+        for ffi_way in run "$(omg_default_target)" c; do
+            ffi_co() { "$OMG_NATIVE" "$TMPDIR_TEST/ffi_coroutines.omg" "$FFI_CBLIB_PATH"; }
+            if [ "$ffi_way" != run ]; then
+                "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_coroutines.omg" "$TMPDIR_TEST/ffi_coroutines_$ffi_way" --target "$ffi_way" >/dev/null 2>&1
+                ffi_co() { "$TMPDIR_TEST/ffi_coroutines_$ffi_way" "$FFI_CBLIB_PATH"; }
+            fi
+            assert_eq "C that takes seven megabytes of stack, called by coroutines ($ffi_way)" "6
+[6, 7]
+[8, end]
+[9]
+9
+[2]
+4
+RuntimeError
+RuntimeError
+[true, 5]
+went on
+[false, fine]" "$(ffi_co 2>&1 | tr -d '\r')"
+        done
     fi
 else
     echo "  skip  compiled C callback library tests (no C compiler found)"

@@ -99,7 +99,8 @@ omg --build foo.omg foo   # Build a standalone executable
 | `omg -e 'emit 2 ** 10'` | Evaluate an inline snippet          | runs           | quick one-liners       |
 | `omg --check foo.omg` | Static-check names, module calls and kinds of values (no run) | diagnostics | catch typos and wrong types before running |
 | `omg --fmt [--check] foo.omg` | Format source files (`--check` exits 1 on diff) | formatted `.omg` | keep code tidy / CI |
-| `omg --test [path...]` | Discover and run `*_test.omg` files  | pass/fail summary | run test suites     |
+| `omg --test [path...]` | Run the procs `test_*` of `*_test.omg` files | pass/fail summary | run tests |
+| `omg --cover foo.omg` | The same, and say which statements never ran | report on stderr | find what no test looks at |
 | `omg foo.omg`  | Compile + run in-process (no temp files)      | runs   | dev loop               |
 | `omg --compile foo.omg foo.omgb` | Save bytecode             | `.omgb` file   | distribute portable bc |
 | `omg --build foo.omg foo`        | Full AOT                  | native executable | ship a binary       |
@@ -157,7 +158,8 @@ Without `--target` you get a program for the system you are on.
 MinGW-w64 on Windows). It is how OMG reaches systems the machine-code
 back end does not cover, and a second opinion on it where it does.
 `CC` names another compiler and `CFLAGS` more options for it, behind the
-`-O3` it always gets: `CC=clang CFLAGS="-O1 -g" omg --build calc.omg calc --target c`.
+`-O3` it always gets: `CC=clang CFLAGS="-O1 -g" omg --build calc.omg calc --target c`. With
+`-O0` procs that call each other at their end without limit run out of stack.
 
 ## Standard library imports
 
@@ -187,8 +189,10 @@ omg --check foo.omg
 omg --fmt foo.omg
 omg --fmt --check foo.omg
 
-# Discover and run *_test.omg test suites
+# Run the tests: each proc in a *_test.omg file whose name begins with test_
 omg --test [path...]
+omg --test --only share [path...]    # those with "share" in their names
+omg --test --cover [path...]         # and say which statements no test ran
 
 # Run without building
 omg foo.omg [args...]

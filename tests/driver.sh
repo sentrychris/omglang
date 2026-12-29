@@ -468,7 +468,7 @@ square(7) = 49" \
         printf '#!/bin/sh\necho "$@" > "%s"\nexec "%s" "$@"\n' "$TMPDIR_TEST/cc-args" "$(omg_c_compiler)" > "$TMPDIR_TEST/my-cc"
         chmod +x "$TMPDIR_TEST/my-cc"
         CC="$TMPDIR_TEST/my-cc -DONE" CFLAGS=" -O0  -DTWO=2" "$OMG_NATIVE" --build "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-mycc" --target c >/dev/null 2>&1
-        assert_contains "CC and CFLAGS choose the compiler and its options" "-DONE -O3 -w -O0 -DTWO=2 /" "$(cat "$TMPDIR_TEST/cc-args" 2>/dev/null)"
+        assert_contains "CC and CFLAGS choose the compiler and its options" "-DONE -O3 -foptimize-sibling-calls -w -O0 -DTWO=2 /" "$(cat "$TMPDIR_TEST/cc-args" 2>/dev/null)"
         assert_contains "a CC that is not there is named" "no \`no-such-cc\` on PATH" \
             "$(CC=no-such-cc "$OMG_NATIVE" --build "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-nocc" --target c 2>&1)"
     fi
@@ -1148,6 +1148,140 @@ assert_eq "--test exits 1 when a test fails" "1" "$test_fail_rc"
 assert_contains "--test marks passing test PASS" "PASS" "$test_fail_out"
 assert_contains "--test marks failing test FAIL" "FAIL" "$test_fail_out"
 assert_contains "--test prints mixed summary" "3 test(s): 2 passed, 1 failed" "$test_fail_out"
+
+# Procs whose names begin with test_ are tests, if nothing else in the file names them.
+mkdir -p "$TMPDIR_TEST/test_procs"
+cat > "$TMPDIR_TEST/test_procs/shop.omg" <<'EOF'
+;;;omg
+proc price(name) { return {tea: 3, cake: 5}[name] }
+EOF
+cat > "$TMPDIR_TEST/test_procs/shop_test.omg" <<'EOF'
+;;;omg
+import "std/test" as test
+import "shop.omg" as shop
+proc test_tea() { test.eq(shop.price("tea"), 3) }
+proc test_cake() { test.eq(shop.price("cake"), 4) }
+proc test_none() { shop.price("milk") }
+proc test_away() { test.skip("not today") }
+proc test_facts() { facts shop.price("tea") == 3 }
+proc helper() { raise("nobody calls this") }
+EOF
+printf ';;;omg\nproc test_itself() { emit "once" }\ntest_itself()\n' > "$TMPDIR_TEST/test_procs/own_test.omg"
+test_procs() {
+    (cd "$TMPDIR_TEST/test_procs" && "$OMG_NATIVE" "$@" 2>&1; echo "exit code $?") |
+        tr -d '\r' | sed -E -e 's/[0-9]+ ms/N ms/' -e 's/File ".*[\/\\]/File "/'
+}
+assert_eq "--test runs the procs whose names begin with test_" "once
+  PASS  own_test.omg (N ms)
+  FAIL  test_cake: expected 4, got 5
+          File \"shop_test.omg\", line 5, column 25, in test_cake
+            proc test_cake() { test.eq(shop.price(\"cake\"), 4) }
+                                    ^^
+  FAIL  test_none: KeyError: Key 'milk' not found
+          File \"shop_test.omg\", line 6, column 25, in test_none
+            proc test_none() { shop.price(\"milk\") }
+                                    ^^^^^
+          File \"shop.omg\", line 2, column 44, in price
+            proc price(name) { return {tea: 3, cake: 5}[name] }
+                                                       ^
+  SKIP  test_away: not today
+  FAIL  shop_test.omg (5 tests, N ms)
+---
+6 test(s): 3 passed, 2 failed, 1 skipped (N ms)
+exit code 1" "$(test_procs --test)"
+assert_eq "--test --only, with those that pass" "  ok    test_tea (N ms)
+  PASS  shop_test.omg (1 test, N ms)
+---
+1 test(s): 1 passed, 0 failed (N ms)
+exit code 0" "$(test_procs --test --only tea --all .)"
+assert_contains "--test on the interpreter" "5 test(s): 2 passed, 2 failed, 1 skipped" "$(test_procs --vm --test shop_test.omg)"
+printf ';;;omg\nimport "std/test" as test\nproc test_x() { test.eq(1, 1 }\n' > "$TMPDIR_TEST/test_procs/broken_test.omg"
+assert_contains "--test on a file that is not written correctly" "FAIL  broken_test.omg (" "$(test_procs --test broken_test.omg)"
+
+# === omg --cover =========================================================
+section "Driver: omg --cover"
+
+mkdir -p "$TMPDIR_TEST/cover/parts" "$TMPDIR_TEST/cover/packages/other"
+cat > "$TMPDIR_TEST/cover/parts/area.omg" <<'EOF'
+;;;omg
+proc area(shape, factor := 1) {
+    if shape.kind == "circle" { return 3 * shape.r * shape.r }
+    if shape.kind == "square" {
+        defer emit "square"
+        return shape.side * shape.side * factor
+    }
+    try {
+        raise("ValueError", "no shape: " + shape.kind)
+    } except e: KeyError {
+        emit "never"
+    }
+}
+class Counter {
+    proc init() { self.n := 0 }
+    proc more() {
+        self.n += 1
+
+        return self
+    }
+}
+if false { emit "is not compiled" }
+EOF
+printf ';;;omg\nproc other() { return 1 }\nemit other()\n' > "$TMPDIR_TEST/cover/packages/other/other.omg"
+cat > "$TMPDIR_TEST/cover/main.omg" <<'EOF'
+;;;omg
+import "parts/area.omg" as a
+import "packages/other/other.omg" as other
+import "std/str" as str
+emit str.upper("a") + a.area({kind: "square", side: 3})
+if length(args) > 1 { exit(int(args[1])) }
+a.area({kind: "line"})
+emit "not reached"
+EOF
+cat > "$TMPDIR_TEST/cover/area_test.omg" <<'EOF'
+;;;omg
+import "parts/area.omg" as a
+import "std/test" as test
+proc test_square() { test.eq(a.area({kind: "square", side: 3}), 9) }
+proc test_line() { test.raises(proc() { a.area({kind: "line"}) }, "ValueError") }
+EOF
+printf ';;;omg\nimport "parts/area.omg" as a\nemit a.Counter().more().n\n' > "$TMPDIR_TEST/cover/more_test.omg"
+cover_here() {
+    (cd "$TMPDIR_TEST/cover" && "$OMG_NATIVE" "$@" 2>&1; echo "exit code $?") | tr -d '\r' | sed -E 's/[0-9]+ ms/N ms/'
+}
+cover_expected='1
+square
+A9
+  ran  statements  file
+  60%         3/5  main.omg
+                   never ran: 7-8
+  41%        5/12  parts/area.omg
+                   never ran: 3:33, 8-19
+  47%        8/17  all 2 files'
+assert_eq "--cover says which statements never ran" "$cover_expected
+exit code 5" "$(cover_here --cover main.omg 5)"
+assert_eq "--cover on the interpreter" "$cover_expected
+exit code 0" "$(cover_here --vm --cover main.omg 0)"
+cover_out=$(cover_here --cover main.omg)
+assert_contains "--cover of a program that an error ends" "ValueError: no shape: line" "$cover_out"
+assert_contains "and what ran until then" "  58%        7/12  parts/area.omg" "$cover_out"
+assert_eq "--test --cover adds up what all tests ran" "square
+  PASS  area_test.omg (2 tests, N ms)
+1
+  PASS  more_test.omg (N ms)
+---
+3 test(s): 3 passed, 0 failed (N ms)
+
+  ran  statements  file
+  83%       10/12  parts/area.omg
+                   never ran: 3:33, 11
+omg --cover: 83 percent ran, and 90 were asked for
+exit code 1" "$(cover_here --test --cover --at-least 90 --lcov lines.info)"
+assert_eq "--lcov writes the lines for other programs" "DA:3,0 DA:4,1 DA:5,1 DA:6,1 DA:8,1 DA:9,1 DA:11,0 DA:15,1 DA:17,1 DA:19,1 DA:22,1 LF:11 LH:9 end_of_record" \
+    "$(tr -d '\r' < "$TMPDIR_TEST/cover/lines.info" | grep -v '^SF:.*area.omg$' | tr '\n' ' ' | sed 's/ $//')"
+assert_contains "--cover --std tells of the library too" "/std/str.omg" "$(cover_here --cover --std main.omg 0 | tr '\\' '/')"
+assert_eq "--cover of a program that does not compile has no report" "1 exit code 1" \
+    "$(printf ';;;omg\nemit (1\n' > "$TMPDIR_TEST/cover/broken.omg"; cover_here --cover broken.omg | grep -c SyntaxError) $(cover_here --cover broken.omg | tail -n 1)"
+assert_contains "--cover needs a program" "usage: omg --cover" "$(cover_here --cover --at-least)"
 
 assert_exit_code "--test on missing path → exit 1" 1 \
     "$OMG_NATIVE" --test "$TMPDIR_TEST/no_such_test_dir"

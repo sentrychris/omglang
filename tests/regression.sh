@@ -505,6 +505,19 @@ assert_eq "with every back end" "$(echo $SEVERAL | wc -w | tr -d ' ') programs, 
     "$(cd "$REPO_ROOT" && "$OMG_NATIVE" --build tests/regression/several_programs.omg "$TMPDIR_TEST/several_programs" > /dev/null &&
         "$TMPDIR_TEST/several_programs" $SEVERAL 2>&1 | tail -5 | tr -d '\r')"
 
+# === Only a program that makes coroutines carries them ====================
+section "Regression: a program without coroutines has nothing of them"
+printf ';;;omg\nproc twice(work, x) { return work(work(x)) }\nemit twice(proc(x) { return x + 1 }, 1)\n' > "$TMPDIR_TEST/without.omg"
+printf ';;;omg\nalloc c := co_make(proc() { co_rest(3) })\nco_run(c)\nemit co_value(c)\n' > "$TMPDIR_TEST/with.omg"
+for co_name in without with; do
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/$co_name.omg" "$TMPDIR_TEST/$co_name.js" > /dev/null
+    "$OMG_NATIVE" --emit-c "$TMPDIR_TEST/$co_name.omg" "$TMPDIR_TEST/$co_name.c" > /dev/null
+done
+assert_eq "the plain JavaScript has no generators" "0 of 1" \
+    "$(grep -c 'function\*\|omg_co_\|class OmgCo' "$TMPDIR_TEST/without.js") of $(grep -c 'class OmgCo' "$TMPDIR_TEST/with.js")"
+assert_eq "the plain C does not ask for stacks" "0 of 1" \
+    "$(grep -c '^#define OMG_COROUTINES' "$TMPDIR_TEST/without.c") of $(grep -c '^#define OMG_COROUTINES' "$TMPDIR_TEST/with.c")"
+
 # === Every operator with every kind of value ==============================
 # About 50,000 lines. Nothing says what they should be, only that each way
 # of running the program prints the same ones.
@@ -661,3 +674,57 @@ sum_pid=$!
 while kill -0 $sum_pid 2>/dev/null && [ $((SECONDS - sum_from)) -lt 30 ]; do sleep 0.2; done
 kill $sum_pid 2>/dev/null
 assert_stdout "a sum of 45,000 terms is compiled soon" "45000" "$OMG_NATIVE" --vm "$TMPDIR_TEST/long_sum.omgb"
+
+# More items than any memory has room for: sizes went round in 32 or 64 bits, and the
+# program had an empty list, wrote where nothing was, or never came back. In JavaScript
+# it was told that it had called too deeply, and could go on.
+section "Regression: how long compiling takes goes with the length of a program"
+# Each of these took time by the square of its length once: a list of so many items 60 s, the texts
+# of a `match` 100 s, the keys of a dict 20 s and the constants 40 s. Together they take 3 s now.
+awk 'BEGIN {
+    printf "alloc items := [0"
+    for (i = 1; i < 200000; i++) printf ", %d", i
+    printf "]\nalloc fields := {k0: 0"
+    for (i = 1; i < 60000; i++) printf ", k%d: %d", i, i
+    print "}\nproc number(word) {\n    match word {"
+    for (i = 0; i < 40000; i++) printf "        case \"w%d\" { return %d }\n", i, i
+    print "    }\n    return -1\n}"
+    for (i = 0; i < 20000; i++) printf "alloc v%d := 1 << %d\n", i, i % 50
+    print "emit [items[199999], fields.k59999, number(\"w39999\"), number(\"no\"), v19949]"
+}' > "$TMPDIR_TEST/long.omg"
+assert_eq "a long list, a long dict and a long match" "[199999, 59999, 39999, -1, 562949953421312]" \
+    "$(within 40 "$OMG_NATIVE" "$TMPDIR_TEST/long.omg" 2>&1 | head -c 300)"
+within 40 "$OMG_NATIVE" --emit-c "$TMPDIR_TEST/long.omg" "$TMPDIR_TEST/long.c" > /dev/null 2>&1
+assert_eq "as C" 0 "$?"
+within 40 "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/long.omg" "$TMPDIR_TEST/long.js" > /dev/null 2>&1
+assert_eq "as JavaScript" 0 "$?"
+rm -f "$TMPDIR_TEST"/long.*
+
+section "Regression: more items than there is room for"
+no_room() {
+    local what=$1 out rc
+    shift
+    out=$(within 60 "$@" 2>&1)
+    rc=$?
+    assert_eq "$what" "out of memory, 1" "$out, $rc"
+}
+at=0
+for items in 'list_repeat(1, 1 << 50)' 'list_repeat(1, 1 << 60)' 'bytes_repeat(1, 1 << 50)' 'bytes_repeat(1, (1 << 62) + 5)'; do
+    at=$((at + 1))
+    cat > "$TMPDIR_TEST/no_room$at.omg" <<EOF
+;;;omg
+try { emit length($items) } except e { emit e }
+emit "on"
+EOF
+    no_room "$items on the VM" "$OMG_NATIVE" --vm "$TMPDIR_TEST/no_room$at.omg"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/no_room$at.omg" "$TMPDIR_TEST/no_room$at" >/dev/null 2>&1
+    no_room "... in a build" "$TMPDIR_TEST/no_room$at"
+    if [ -n "$(omg_c_compiler)" ]; then
+        "$OMG_NATIVE" --build "$TMPDIR_TEST/no_room$at.omg" "$TMPDIR_TEST/no_room_c$at" --target c >/dev/null 2>&1
+        no_room "... through C" "$TMPDIR_TEST/no_room_c$at"
+    fi
+    if command -v node >/dev/null 2>&1; then
+        "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/no_room$at.omg" "$TMPDIR_TEST/no_room$at.js" >/dev/null
+        no_room "... as JavaScript" node "$TMPDIR_TEST/no_room$at.js"
+    fi
+done

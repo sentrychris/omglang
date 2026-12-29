@@ -85,6 +85,9 @@ bad_program "for missing second ident"  'for k, in [1] {}\n'           "Expected
 bad_program "nested proc reads a later local" \
     'proc outer() {\n  proc get() {\n    return late\n  }\n  alloc late := 1\n  return get()\n}\n' \
     "'late' is used in a nested proc before the enclosing proc declares it on line 4"
+bad_program "nested proc reads a later local with the name of a builtin" \
+    'proc outer() {\n  proc get() {\n    return hex\n  }\n  alloc hex := 1\n  return get()\n}\n' \
+    "'hex' is used in a nested proc before the enclosing proc declares it on line 4"
 bad_program "nested proc calls a later sibling" \
     'proc outer() {\n  proc a() {\n    return b()\n  }\n  proc b() {\n    return 1\n  }\n  return a()\n}\n' \
     "'b' is used in a nested proc before the enclosing proc declares it on line 4"
@@ -144,6 +147,16 @@ bad_program "raise with a number for a part" 'raise("A.1", "x")\n'      "The kin
 bad_program "raise with a word of the language for a part" 'raise("Door.in", "x")\n' "The kind of an error is a name such as 'ValueError'"
 bad_program "raise with an empty kind"   'raise("", "x")\n'             "The kind of an error is a name such as 'ValueError'"
 bad_program "lone finally"               'finally { emit 1 }\n'           "Unexpected token"
+# Methods for operators
+bad_program "a method for no operator"    'class C {\nproc __radd_(o) { return 1 }\nproc __foo__() { return 1 }\n}\n' "There is no operator for a method '__foo__' (such names are for operators) on line 4"
+bad_program "a misspelt operator"         'class C { proc __subb__(o) { return 1 } }\n' "There is no operator for a method '__subb__' (did you mean '__sub__'?) on line 2"
+bad_program "a constructor as in Python"  'class C { proc __init__(o) { self.o := o } }\n' "(the method that makes an object is called 'init')"
+bad_program "an ordering as in Python"    'class C { proc __lt__(o) { return true } }\n' "ask '__cmp__')"
+bad_program "an operator without its other side" 'class C { proc __add__() { return 1 } }\n' "'__add__' has to take one argument on line 2"
+bad_program "a sign with a parameter"     'class C { proc __neg__(o) { return 1 } }\n' "'__neg__' has to take no arguments on line 2"
+bad_program "a store with one parameter"  'class C { proc __setitem__(k) { return 1 } }\n' "'__setitem__' has to take two arguments on line 2"
+bad_program "a static operator"           'class C { static proc __add__(a, b) { return 1 } }\n' "'__add__' cannot be static on line 2"
+
 # defer
 bad_program "defer at the end of a block" 'proc f(x) { if x { defer emit 1 }\nemit 2 }\n' "Nothing follows this 'defer' in its block, so it would run at once on line 2"
 bad_program "defer at the end of a file"  'emit 1\ndefer emit 2\n\n# end\n'   "Nothing follows this 'defer' in its block, so it would run at once on line 3"
@@ -269,6 +282,14 @@ SyntaxError: Expected identifier after 'alloc' on line 8 in FILE
 SyntaxError: Empty hex literal on line 10 in FILE
   10:6 | emit 0x
        |      ^"
+shown "what is right behind an error, defer too" \
+'defer { x ) }\ndefer { emit 1 }\ndefer emit 2\nalloc y := ]\nemit 3\n' \
+"SyntaxError: Unexpected token ')' on line 1 in FILE
+  1:11 | defer { x ) }
+       |           ^
+SyntaxError: Unexpected token ']' on line 4 in FILE
+  4:12 | alloc y := ]
+       |            ^"
 shown "the bracket that is not closed" \
 'proc f(x) {\n    if x {\n        emit x\n}\nproc g() {\n    return 1\n}\n' \
 "SyntaxError: Unexpected token '<eof>' on line 8 in FILE
@@ -408,6 +429,21 @@ assert_eq "an error in --eval" "  1:10 | emit 1 + )" \
 assert_eq "an error in the REPL" "  hint: ':=' gives a variable a value, '==' compares" \
     "$(printf 'x = 1\n' | "$OMG_NATIVE" 2>&1 | tr -d '\r' | grep hint)"
 
+section "Syntax: a byte order mark"
+
+# Some editors on Windows put one in front of every text.
+marked="$TMPDIR_TEST/marked.omg"
+printf '\357\273\277;;;omg\nemit "one"\n' > "$marked"
+assert_stdout "in front of the first line" "one" "$OMG_NATIVE" "$marked"
+assert_stdout "on the interpreter" "one" "$OMG_NATIVE" --vm "$marked"
+"$OMG_NATIVE" --fmt "$marked" > /dev/null 2>&1
+assert_stdout "after omg --fmt" "one" "$OMG_NATIVE" "$marked"
+printf '\357\273\277emit "one" 2\n' > "$marked"
+assert_eq "columns are counted without it" "  1:12" "$("$OMG_NATIVE" "$marked" 2>&1 | sed -n '2s/ |.*//p')"
+printf 'emit "\357\273\277" == "\\u{FEFF}"\nemit 1 \357\273\277\n' > "$marked"
+assert_eq "anywhere else it is a character like others" "SyntaxError: Unexpected character" \
+    "$("$OMG_NATIVE" "$marked" 2>&1 | head -1 | cut -c1-33)"
+
 section "Syntax: hints for people who know another language"
 
 # In tests/fixtures/hints.txt what they write, and below it what they are told: behind
@@ -415,10 +451,16 @@ section "Syntax: hints for people who know another language"
 while IFS= read -r written && IFS= read -r told; do
     printf ';;;omg\n%b\n' "$written" > "$TMPDIR_TEST/hint.omg"
     said=$("$OMG_NATIVE" "$TMPDIR_TEST/hint.omg" 2>&1 | tr -d '\r' |
-        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-z]* (\(.*\)) on line .*$/    \1/p' | head -n 1)
+        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-zA-Z]* (\(.*\)) on line .*$/    \1/p' | head -n 1)
     printf '%s\n%s\n' "$written" "$said"
 done < tests/fixtures/hints.txt > "$TMPDIR_TEST/hints.txt"
 assert_eq "each says how it is written here" "" "$(diff tests/fixtures/hints.txt "$TMPDIR_TEST/hints.txt")"
+
+# What they say of the library is there.
+hints_std=$(sed -n '/^alloc CC_IN_STD := /,/^})/p' src/compiler.omg | grep -o '"[a-z]*\.[a-z_]*"' | tr -d '"' | sort -u)
+assert_eq "the library has what the hints say" "" "$(for one in ${hints_std:-none.at_all}; do
+    grep -q "^proc ${one#*.}(" "std/${one%%.*}.omg" || echo "$one"
+done)"
 
 section "Names that nothing declares"
 
@@ -469,6 +511,13 @@ UndefinedIdentError: gone_e on line 3 in FILE
 UndefinedIdentError: gone_f on line 4 in FILE
   4:16 | emit false and gone_f
        |                ^^^^^^"
+names "of a module, in what is never compiled" 'import "std/math" as math\nif false { emit math.gone_a }\nproc f() { if false { return math.gone_b(1) } }\nif false { emit [math.gone for math in []] }\n' \
+"UndefinedIdentError: math.gone_a on line 2 in FILE
+  2:22 | if false { emit math.gone_a }
+       |                      ^^^^^^
+UndefinedIdentError: math.gone_b on line 3 in FILE
+  3:35 | proc f() { if false { return math.gone_b(1) } }
+       |                                   ^^^^^^"
 names "in types, also those that nothing tests" 'proc f(x: Strng, y: [Lst]): {Dct} { return {} }\ntype Many := [Itm]\nproc g() { for n: Nmb in [] { } }\n' \
 "UndefinedIdentError: Strng on line 1 in FILE
   1:11 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
@@ -487,7 +536,7 @@ UndefinedIdentError: Nmb on line 3 in FILE
        |                   ^^^"
 printf ';;;omg\nalloc limit := 4\nproc over(x) { return x > limt }\n' > "$TMPDIR_TEST/names_module.omg"
 names "of a module, and in one" 'import "std/str.omg" as str\nimport "names_module.omg" as m\nemit str.uper("a")\nemit m.ovr + m.other\nemit str.newer ?? 5\n' \
-"UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in $(cd "$TMPDIR_TEST" && pwd)/names_module.omg
+"UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in $TMPDIR_TEST/names_module.omg
   3:27 | proc over(x) { return x > limt }
        |                           ^^^^
 UndefinedIdentError: str.uper (did you mean 'str.upper'?) on line 3 in FILE

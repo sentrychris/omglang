@@ -17,11 +17,14 @@ and so behaves like the x86-64 column. Two things differ:
 | --------- | -- | ------ | - | ---------- |
 | `module_file` | path | path | path | `""` (use `args[0]`) |
 | Recursion depth | 1,048,576 calls | one to two million small frames | about 800,000 small frames | engine's limit (about 7,000 in Node) |
+| Items of a list or byte list | what memory holds | what memory holds | 2,147,483,647 | 4,294,967,295 in a list |
 | Tail calls (`return f(...)`) | top-level and static-import procs outside `try` | yes | top-level and static-import procs outside `try` | only a proc that calls itself |
 | Sockets, pty | yes | yes | yes | no (raise) |
 | Window, sound | yes (when `omg` is x64-built) | yes | no (raise) | no (raise) |
-| Native C FFI (`ffi_*`) | full on Windows and macOS and where omg was built through C; on Linux `ffi_open` and `ffi_sym` raise | full; on Linux with the C library of the system | full (all 10 builtins on Windows, Linux, macOS; `-ldl` on POSIX) | no (raise) |
+| Native C FFI (`ffi_*`) | full on Windows and macOS and where omg was built through C; on Linux `ffi_open` and `ffi_sym` raise | full; on Linux with the C library of the system | full (all 10 builtins on Windows, Linux, macOS; `-ldl` on POSIX), except that on Windows `ffi_callback` with fractions knows only the usual signatures, and 8 at once of each | no (raise) |
 
+More items than there is room for end a program with "out of memory" and
+exit code 1, which cannot be caught.
 Deep recursion fails cleanly everywhere with a catchable RuntimeError,
 and so does comparing two values that contain themselves.
 The text after the error kind differs between back ends; tests compare

@@ -465,6 +465,68 @@ Key properties:
   base expression). Any class defining `proc __call__(...)` produces
   directly callable instances.
 
+### Operators for your own classes
+
+A class can say what `+`, `==`, `<`, `a[k]`, `for` and so on do with its
+objects, with methods that have the names of Python's:
+
+```omg
+class Money {
+    proc init(cents) { self.cents := cents }
+    proc __add__(other) { return Money(self.cents + other.cents) }
+    proc __mul__(times) { return Money(self.cents * times) }
+    proc __rmul__(times) { return self * times }       # for 3 * money
+    proc __cmp__(other) { return self.cents - other.cents }
+    proc __str__() { return f"{self.cents / 100:.2} EUR" }
+}
+
+alloc lunch := Money(1250)
+emit 2 * lunch + Money(99)             # 25.99 EUR
+emit f"{lunch} each, {[lunch, lunch]}" # 12.50 EUR each, [12.50 EUR, 12.50 EUR]
+emit lunch > Money(1000)               # true
+emit lunch == Money(1250)              # true
+```
+
+| Methods | For |
+| ------- | --- |
+| `__add__(other)` `__sub__` `__mul__` `__truediv__` `__floordiv__` `__mod__` `__pow__` | `+` `-` `*` `/` `//` `%` `**` (and `pow`) |
+| `__and__(other)` `__or__` `__xor__` `__lshift__` `__rshift__` | `&` `\|` `^` `<<` `>>` |
+| `__radd__(other)`, and an `r` in front of each of the others | the same when only the object on the right has a method; `other` is what stands on the left |
+| `__neg__()` `__invert__()` | `-a` `~a` |
+| `__eq__(other)`: a Bool | `==` `!=`, `match`, `x in list`, and objects in lists and dicts that are compared |
+| `__cmp__(other)`: a number below, at or above 0, or `none` | `<` `<=` `>` `>=`; without an `__eq__` also `==` for two objects of related classes |
+| `__str__()`: a String | `emit`, f-strings, `+` with a String, `raise`, keys of dicts, and objects in lists and dicts that become a text |
+| `__len__()`: an Int | `length(a)` |
+| `__getitem__(key)` `__setitem__(key, value)` | `a[key]` and `a[key] := value` |
+| `__contains__(x)`: a Bool | `x in a` |
+| `__iter__()`: something that `for` goes through | `for`, comprehensions, `[*a]`, and `x in a` if there is no `__contains__` |
+
+The object on the left is asked first, then the one on the right. With a
+String on either side `+` always makes a text. `a == none` asks nobody: no
+object is `none`. A method whose name begins and ends with `__` and that is
+not in this table (nor `__call__`) is an error, so that a slip is found at once.
+
+`__iter__` gives a list, a dict or a text to go through, or another object that
+has an `__iter__`:
+
+```omg
+class Deck {
+    proc init() { self.cards := ["ace", "king", "queen"] }
+    proc __iter__() { return self.cards }
+    proc __len__() { return length(self.cards) }
+    proc __getitem__(i) { return self.cards[i] }
+}
+alloc deck := Deck()
+for card in deck { emit card }         # ace, king, queen
+emit [length(deck), deck[-1], "king" in deck]      # [3, queen, true]
+```
+
+The [decision record](adr/0080-operators-for-classes.md) says why it is this way,
+and what a class cannot change.
+
+Without a `__str__` an object is shown with its fields, `Money {cents: 1250}`,
+and a class as `<class Money>`.
+
 See [`examples/oop_shapes.omg`](../examples/oop_shapes.omg) for a full
 runnable walkthrough.
 
@@ -740,6 +802,11 @@ try {
 Each of them can also be `.Unsupported`: this system does not have it. What
 [each part means](agents/language.md#errors-of-the-system) is in the reference. A
 wrong argument, such as a file handle that is closed, stays a `ValueError`.
+
+One kind is not for an `except` without kinds: `CancelledError`, which tells
+work to end that others no longer wait for. It goes on through all blocks that do
+not name it, and `finally` runs on its way. Raise other kinds for errors of
+your own.
 
 **Uncaught** errors print a Python-style traceback to stderr — file,
 line, its text, and the chain of `proc` calls that led to the failure — before

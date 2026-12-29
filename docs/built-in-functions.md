@@ -144,6 +144,7 @@ name on the command line is in the list `args`, and [`std/cli`](std/cli.md) read
 | `panic(msg)` / `raise(msg)` | raise a `RuntimeError` with this text |
 | `raise(kind, msg)` | raise an error of another kind: `raise("ValueError", "too long")`. Any name will do, also one with parts: `"ConfigError.Missing"` |
 | `raise()` | in an `except` block: raise again what was caught |
+| `traceback()` | in an `except` block: where the error came from, the text that would have been printed if nothing had caught it, without its last line |
 | `exit_with_error(msg)` | write the text to the error output and end the program with exit code 1. Nothing catches that |
 
 ```omg
@@ -300,7 +301,7 @@ them.
 | `stdin_read_key()` | the next byte that a key has sent, or `false` if none was pressed. It does not wait |
 | `terminal_size(t)` | `[rows, columns]` of the terminal behind stdin (0), stdout (1) or stderr (2), or `none` when it is no terminal |
 | `terminal_settings(t)`, `terminal_settings(t, changes)` | how it treats keys and output, as the system has it (Unix) |
-| `pty_spawn(argv)`, `pty_read(p)`, `pty_write(p, text)`, `pty_resize(p, rows, columns)`, `pty_close(p)` | a program in a terminal of its own, as in a terminal window (not on Windows; [more](03-language-tour.md#starting-programs)) |
+| `pty_spawn(argv)`, `pty_read(p)`, `pty_write(p, text)`, `pty_resize(p, rows, columns)`, `pty_close(p)` | a program in a terminal of its own, as in a terminal window ([more](03-language-tour.md#starting-programs)) |
 
 `examples/games/` has games that use the first two.
 
@@ -374,8 +375,21 @@ JavaScript, and on Linux not on the interpreter (`omg --vm`): there it is a `Sys
 | | |
 | --- | --- |
 | `type_of(v)` | what kind of value `v` is, as an int: `0` none, `1` bool, `2` int, `3` float, `4` string, `5` list, `6` dict, `7` proc |
+| `same(a, b)` | are they one and the same list, dict, object or proc? `==` compares what is in them. Texts, numbers, Bools and `none` are the same when they are of one kind and equal |
 | `call_builtin(name, args)` | call a built-in function by its name |
 | `executable_path()` | the path of the `omg`, or of the built program, that is running; `false` in a browser |
+
+The rest are not for programs. The compiler and the standard library use them, and they may
+change with any version ([decision 76](adr/0076-tasks.md)):
+
+| | |
+| --- | --- |
+| `co_make(work)` | a coroutine: `work` on a stack of its own, not begun yet |
+| `co_run(co, value)` | begins it or lets it go on until it rests, and gives `true` while it is not over |
+| `co_fail(co, error)` | lets it go on with an error |
+| `co_value(co)` | what it gave when it rested or ended |
+| `co_rest(value)`, `co_wait(value)` | stand still until the next `co_run`, in a generator and in a task |
+| `error_taken(error, bare)` | stands at the start of every `except` that a program writes |
 
 Every program also has three names that it did not make:
 

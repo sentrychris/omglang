@@ -32,7 +32,7 @@ starts another program (`cc`).
 | `omg f.omgb` | `run_omgb` |
 | `omg -e` / `--eval` | `run_source_text(code, "<eval>", args)` |
 | `omg --fmt [--check]` | `fmt_files` → `fmt_source` (4-space brace/bracket/paren-aware formatter; `--check` exits 1 if any file differs) |
-| `omg --test [path...]` | `run_tests` → `test_collect_files` + `test_run_one` (discovers and runs `*_test.omg` files with timing & pass/fail summary) |
+| `omg --test [--only TEXT] [--all] [path...]` | `run_tests` → `test_collect_files` finds the `*_test.omg` files, `test_names` their procs `test_*`. A file that has some runs in a process of its own through `omg -e` and `test_program`, a few lines that call `run` of `std/test`; any other file runs as it is and counts as one test. `--cover`: [below](#srccoveromg-which-statements-ran) |
 | REPL | `run_repl`, `repl_compile_and_run` (globals persist: `compile_source_with_globals`) |
 | `--compile` | `compile_only` |
 | `--check` | `check_only` → `cc.check_file` (static undefined-name and static-module export/arity checks), then `flow.check_all` |
@@ -74,6 +74,14 @@ runtime's globals or allocate. `watch` in the first process adds up what
 arrives and prints `report`. Every proc has a frame, and so do the slow
 halves of the stubs in `gen_stubs`: a new stub that calls something needs
 one too, or the proc it was called from is missing from the stack.
+
+## `src/cover.omg`: which statements ran
+
+`omg --cover` starts itself again as `omg --covered BASE file...`, and `omg --test --cover` does with each test. That
+process calls `cc.cover_into(BASE.ran, std)` before it compiles. The parser notes the place of each statement it reads
+(`noted`), and `cc_cover`, called by `compile_stmt`, puts `if __omg_ran_left[N] { __omg_ran(N) }` in front of each of
+them, in bytecode; `cc_make_cover` makes the proc, which writes N to the file, and the list. The table of places goes to `BASE.points`. The first
+process adds both up (`add`) and prints `report`. See [decision 100](../adr/0100-which-statements-ran.md).
 
 ## `src/compiler.omg`: source to bytecode
 
@@ -240,7 +248,7 @@ lines that run, against the lines that were never read here.
 Defined three times, in `src/compiler.omg` (writer), `src/vm.omg`
 (numeric dispatch) and `src/bytecode.omg` (string-tagged reader for the
 back ends). `tests/driver.sh` checks the three opcode tables agree.
-`BC_VERSION` is 512 (0.2.0).
+`BC_VERSION` is 513 (0.2.1).
 
 Container, little-endian:
 
@@ -249,7 +257,7 @@ Container, little-endian:
 u32 file_count   { u32 len, utf8 path }...
 u32 func_count   { str name, u32 nparams, str param..., u32 address, u32 file_index }...   sorted by name
 u32 code_length  { u8 opcode, operands }...
-u32 map_length   { u32 file_index, u32 line }...      one per instruction
+u32 map_length   { u32 file_index, u32 place }...     one per instruction: the line, and from bit 21 on the column
 ```
 
 Strings are `u32 len + UTF-8` inline; there is no constant pool.
@@ -276,6 +284,7 @@ Strings are `u32 len + UTF-8` inline; there is no constant pool.
 | 45 | POP_BLOCK | | | 54 | PUSH_FLOAT | f64 bits |
 | 46 | RAISE | u8 kind | | 55 | FLOOR_DIV | |
 | 57 | EXPECT | str what, u32 kinds | | 56 | CALL_METHOD | str name, u32 argc |
+| 60 | HAS_OBJECT | u32 how | | | | |
 
 47 to 51 are unused. RAISE kinds: 0 generic (RuntimeError), 1 syntax,
 2 type, 3 undefined identifier, 4 value, 5 module import, 6 an error that
@@ -288,7 +297,10 @@ may raise its own again, and the copy of a `finally` block for an error, begins
 with BUILTIN `error_trail`, which gives these places as a value, and keeps it in
 a variable beside the text of the error. BUILTIN `error_trail_back` with both
 comes right before RAISE 6. What the value is only the runtime knows. Programs
-cannot call the two: they are not in `cc_builtins`.
+cannot call the two: they are not in `cc_builtins`. `traceback()` is a builtin that
+gives the same places as a text. In a handler the compiler puts `error_trail_back` in
+front of it, with what the handler kept, so it is about the handler's own error (the
+call is `_omg_traceback_of` in the syntax tree, a name that no program can write).
 
 Layout and conventions (see them with `bin/omg --disasm f.omg`):
 
@@ -316,6 +328,15 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   sees that the value fits. A type with a class in it is tested by a proc
   that the compiler adds, `__omg_expect`; procs the compiler adds have
   line 0, and tracebacks leave such lines out.
+- HAS_OBJECT looks at the values on top of the stack, leaves them there and
+  pushes a Bool: is there an object among them, or a list or dict that could
+  have one in it? `how` says which operands count and what is asked (`CC_OBJECT`
+  and the others in `compiler.omg`). It stands in front of operators, with a
+  JUMP_IF_FALSE and a CALL of a proc `__omg_op_add` and the like, which asks the
+  class for its method, and only when a class of the program has a method for that
+  operator (`cc_ask_objects`, ADR 80): the back ends know nothing of operators of
+  classes. `asks.omg` takes out the questions that are always answered with no
+  before a back end sees the program.
 - `omg --build --many` (ADR 72) is the compiler's: `compile_many()` in
   `compiler.omg` compiles a small start that looks at the name, and the
   programs behind it like imported files. The code of each file at the top level is
@@ -633,6 +654,16 @@ bytes, for one of the targets with machine code (`MACHINES` in omg.omg).
   code that changes the keys of a dict has to change the shape or end it
   (`SHAPE_NONE`), and what changes the methods of a class calls
   `rt_methods_changed`.
+- **Several fields of one variable are found together**
+  ([ADR 96](../adr/0096-fields-of-one-object-are-found-together.md)): every
+  dict has a shape, not only objects, and `mg_find_groups` looks for fields that
+  are read or set with nothing in between that could change the variable or
+  take a key away. The first one compares the shape with what the place has
+  noted (`mg_look_at`; `rt_fields_at` looks when it is a new one), the others take
+  their entry from there (`mg_to_field`). A field that is not there has the offset
+  -1 and goes the slow way. What a group may go across is in `MG_LOOKS`,
+  `MG_LOOKING`, `MG_CHANGING` and `MG_GROUP_CALM`: nothing that runs code of the
+  program.
 - **Values with a count that go into a list or a field** are stored after the
   body (`mg_store_counted`, `mg_set_counted`), without the runtime's help
   when the place is there: `mg_swap_in` puts the new one in and `.swap`, one
@@ -771,7 +802,9 @@ as C structs, with their sizes checked.
 
 `core.omg` (values, memory, strings, lists, dicts, errors), `float.omg`
 (parsing and printing floats, x87 maths), `builtins.omg` (every
-`bi_*` and `rt_bi_init`), and one system layer, `linux.omg` (with
+`bi_*` and `rt_bi_init`), `coroutines.omg` (procs with a stack of their
+own that can stand still, for generators and tasks; the other back ends
+and the VM have theirs, [as told here](../engineering/2026-12-29-tasks.md)), and one system layer, `linux.omg` (with
 `macos.omg` on macOS) or `windows.omg` (`os_*` procs). They are joined and compiled on every
 `--build` (about 0.1 s) in **raw mode**: one untagged 64-bit word per
 value, wrapping arithmetic, UPPER_CASE top-level Int `alloc` as
@@ -842,7 +875,10 @@ end:
   checked 64-bit integer arithmetic, exact int/float/NaN comparisons,
   full Unicode `chr`/`ascii`, and all 10 `ffi_*` builtins (zero-`libffi`
   ABI dispatch and pure-ISO-C 64-slot static callback trampoline pools
-  supporting Windows x64, System V AMD64, and AArch64,
+  supporting Windows x64, System V AMD64, and AArch64. Where whole numbers
+  and fractions come in registers of their own, two procs for each slot take
+  every signature; on Windows each signature with fractions needs procs of
+  its own, and only the usual ones have them,
   using `LoadLibraryW` on Windows and `dlopen`/`dlsym`/`dlclose` with
   `-ldl` passed by `run_c_compiler` in `src/omg.omg` on POSIX) match the
   other back ends (`tests/ffi.sh` tests C FFI and `std/ffi` across VM,
@@ -861,8 +897,8 @@ instructions into expressions and statements and the jumps into `if`,
 `while` and `try` (a tree); `print_nodes` writes that out. Between two
 statements nothing is left on the operand stack but literals and the
 variables `_0`, `_1`, ... of its places, which is also where values are
-when ways meet. `omg_line` is only set before something that can raise:
-an expression knows the line it needs (`X_FIRST`) and the one it leaves
+when ways meet. `omg_place` (the number of an entry in `omg_places`) is only set
+before something that can raise: an expression knows the place it needs (`X_FIRST`) and the one it leaves
 (`X_LAST`). A proc as a value is an `OmgProc` of the runtime with its
 cells; a proc called by its name is a plain call of its function. Runs
 under node and in browsers.

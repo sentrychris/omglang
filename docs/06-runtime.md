@@ -538,8 +538,8 @@ capture itself: its captures are collected before it exists, and a
 closure that owned a reference to itself would never be freed.
 
 Args are passed inline rather than as an array, so cc -O3 can sibling-call
-optimize tail calls. There are 32 of them (`OMG_MAX_ARITY`), and the ones a proc
-does not use are `none`. Most OMG procs use ≤9; for a program with more than 32
+optimize tail calls. There are six of them (`OMG_MAX_ARITY`), and the ones a proc
+does not use are `none`. For a program with more than six
 somewhere the C back end writes that many into every such function (`c_width` in
 `native-c.omg`).
 
@@ -549,13 +549,14 @@ somewhere the C back end writes that many into every such function (`c_width` in
 
 ```c
 typedef struct OmgBlock {
+    jmp_buf *jb;           // setjmp target of the proc with the `try`
+    int number;            // of the `try` in its proc
     int saved_sp;          // operand stack depth at SETUP_EXCEPT
     int saved_frame_top;   // call-frame depth at SETUP_EXCEPT
-    jmp_buf jb;            // setjmp target
+    ...                    // and what omg_give_back needs
 } OmgBlock;
 
-#define OMG_MAX_BLOCKS 256
-static OmgBlock *omg_block_stack[OMG_MAX_BLOCKS];
+static OmgBlock *omg_block_stack;   // grows when it has to
 static int omg_block_top = 0;
 
 static Value omg_pending_error;   // set by raise/panic, read by handler
@@ -585,26 +586,33 @@ from somewhere else. The JS back end does the same.
 
 ### How `try` becomes C
 
-For each `try { body } except err { handler }`, the transpiler emits:
+A proc with a `try` calls `setjmp` once, at its start:
 
 ```c
-{
-    OmgBlock *omg_b = malloc(sizeof(OmgBlock));
-    omg_b->saved_sp = sp;
-    omg_b->saved_frame_top = omg_frame_top;
-    omg_block_push(omg_b);
-    if (setjmp(omg_b->jb) != 0) {
-        // longjmp landed here; omg_panic restored omg_frame_top.
-        sp = omg_b->saved_sp;
-        free(omg_b);
-        stack[sp++] = omg_pending_error;
-        goto handler_label;
+jmp_buf omg_jb;
+if (setjmp(omg_jb) != 0) {
+    // longjmp landed here; omg_throw restored omg_frame_top.
+    sp = omg_caught_sp;
+    stack[sp++] = omg_pending_error;
+    switch (omg_caught) {
+        case 1: goto handler_label_1;
+        case 2: goto handler_label_2;
     }
 }
-// fall through: try body
-...
-omg_block_take(); free(...);   // POP_BLOCK on clean exit
 ```
+
+Each `try { body } except err { handler }` is then only a number on the
+block stack:
+
+```c
+omg_block_open(&omg_jb, 1, sp, omg_row);   // SETUP_EXCEPT
+// try body
+...
+omg_block_close();                         // POP_BLOCK on clean exit
+```
+
+With a `setjmp` for every `try`, gcc needed minutes for a proc with a
+hundred of them: its time grows much faster than their number.
 
 ### How `panic`/`raise` work
 
