@@ -26,6 +26,9 @@ comes from a seed.
 - **programs**: names, lines and statements change places, so that most texts can
   still be read. There must be an error among the problems if and only if the
   compiler refuses the program.
+- **unchanged**: not at random. The programs of `std/`, `examples/`, `benchmarks/`
+  and the tests of the language as they are: an error if and only if the compiler
+  refuses the program, and no warning in the first three.
 - **typing**: two servers. One gets the changes, the other one each text for the
   first time. Both must answer thirteen questions in the same way.
 - **nonsense**: messages with something wrong in them, and with wrong bytes.
