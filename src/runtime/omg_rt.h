@@ -3531,17 +3531,38 @@ static void omg_dict_set_val(OmgDict *d, Value key, Value v) {
 }
 
 /* A dict from n keys and values that follow each other. It takes the
- * values over and lets go of the keys. */
+ * values over and lets go of the keys. When one does not fit the types of the class
+ * that is among them, omg_refuse() throws all of it away. */
+static struct { Value dict; Value *rest, *end; } omg_in_work;
+
 OMG_NOINLINE static Value omg_dict_build(Value *kv, int n) {
     OMG_MAY_SEARCH();
     Value d;
     d.tag = OMG_DICT;
     d.v.d = omg_dict_alloc();
-    for (int i = 0; i < n; i++) {
-        omg_dict_set_val(d.v.d, kv[2 * i], kv[2 * i + 1]);
-        omg_dec(kv[2 * i]);
+    for (Value *end = kv + 2 * n; kv < end; kv += 2) {
+        if (d.v.d->types | (kv[1].tag == OMG_DICT && kv[1].v.d->types)) {
+            omg_in_work.dict = d;
+            omg_in_work.rest = kv;
+            omg_in_work.end = end;
+        }
+        omg_dict_set_val(d.v.d, kv[0], kv[1]);
+        omg_in_work.end = NULL;
+        omg_dec(kv[0]);
     }
     return d;
+}
+
+/* A value does not fit where it was to go, or a class wants to go. */
+OMG_NORETURN static void omg_refuse(const char *fmt, const char *a, const char *b) {
+    char text[512];
+    snprintf(text, sizeof(text), fmt, a, b);
+    if (omg_in_work.end) {
+        for (Value *v = omg_in_work.rest; v < omg_in_work.end; v++) omg_dec(*v);
+        omg_in_work.end = NULL;
+        omg_dec(omg_in_work.dict);
+    }
+    omg_panic("TypeError", text);
 }
 
 /* === Classes ===
@@ -3638,7 +3659,7 @@ static void omg_misfit_error(const char *what, Value v) {
         [OMG_LIST] = "List", [OMG_BYTES] = "List", [OMG_DICT] = "Dict", [OMG_CLOSURE] = "Proc"
     };
     const char *name = v.tag == OMG_DICT ? omg_class_name(v.v.d) : NULL;
-    omg_panicf("TypeError", "%s, not %s", what, name ? name : names[v.tag]);
+    omg_refuse("%s, not %s", what, name ? name : names[v.tag]);
 }
 
 /* What d has that does not fit the types of the class c: the text of the type, or NULL. */
@@ -3659,11 +3680,11 @@ static const char *omg_types_bad(OmgDict *d, OmgDict *c, Value *found) {
 /* Who has a Dog goes by the types of its fields. So it cannot become something else. */
 static void omg_stays_error(OmgDict *d) {
     const char *name = omg_class_name(d);
-    omg_panicf("TypeError", "a %s stays a %s, because its fields have types", name ? name : "Dict", name ? name : "Dict");
+    omg_refuse("a %s stays a %s, because its fields have types", name ? name : "Dict", name ? name : "Dict");
 }
 
 static void omg_types_stay(void) {
-    omg_panic("TypeError", "a class keeps the types of its fields");
+    omg_refuse("a class keeps the types of its fields", NULL, NULL);
 }
 
 /* While a value is made from its bytes, what does not fit is not an error yet. */
