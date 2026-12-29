@@ -608,6 +608,91 @@ assert_contains "--help mentions --build"   "--build"   "$help_out"
 assert_exit_code "--help exits 0" 0 "$OMG_NATIVE" --help
 assert_exit_code "-h exits 0"     0 "$OMG_NATIVE" -h
 
+# === Mode 5b: --doc =====================================================
+section "Driver: omg --doc"
+assert_eq "--doc: a proc of the library" 'list.take(xs: List, n: Int): List
+
+  The first `n` items, or all if there are fewer.
+
+      list.take([5, 6, 7, 8], 2)             # [5, 6]
+
+  import "std/list" as list' "$("$OMG_NATIVE" --doc list.take)"
+assert_eq "--doc: a builtin, a word and an operator" "abs(x)
+return value
+return
+??  Nullish coalescing" "$({ "$OMG_NATIVE" --doc abs | head -1; "$OMG_NATIVE" --doc return | head -2; "$OMG_NATIVE" --doc '??' | head -1; } | tr -d '\r')"
+cat > "$TMPDIR_TEST/doc_own.omg" <<'EOF'
+;;;omg
+
+# doc_own.omg: a module of somebody. With two sentences.
+
+# How large it is. In metres.
+proc size(of: String,
+          more: Int := 1   # not less
+          ): Int { return 1 }
+proc silent(x) { return x }
+# Nobody sees this one.
+proc _own() { return 1 }
+
+class Box extends Dict {
+    # A box for so many things.
+    proc init(many) { self.many := many }
+
+    # Is it full?
+    proc full() { return false }
+}
+EOF
+sed -i '/^class Box/s/ extends Dict//' "$TMPDIR_TEST/doc_own.omg"
+assert_eq "--doc: a file of one's own" 'import "doc_own.omg" as doc_own
+
+  A module of somebody. With two sentences.
+
+  size      How large it is.
+  silent    silent(x)
+  Box       A box for so many things.
+  Box.full  Is it full?
+
+omg --doc doc_own.omg size tells all about the first of them.
+doc_own.size(of: String, more: Int := 1): Int
+
+  How large it is. In metres.
+
+  import "doc_own.omg" as doc_own        # line 6
+doc_own.Box(many)
+
+  A box for so many things.
+
+  Box.full  Is it full?
+
+  import "doc_own.omg" as doc_own        # line 13' "$(cd "$TMPDIR_TEST" && { "$OMG_NATIVE" --doc doc_own.omg; "$OMG_NATIVE" --doc doc_own.omg size; "$OMG_NATIVE" --doc doc_own.omg Box; } | tr -d '\r')"
+assert_eq "--doc: one that is found by its last name" "random.shuffle(xs: List): List" "$("$OMG_NATIVE" --doc shuffle | head -1 | tr -d '\r')"
+assert_contains "--doc: a word that is in several names" "list.sort_by" "$("$OMG_NATIVE" --doc sort)"
+assert_contains "--doc: a word that is only in what is said" "crypto  Checksums, and proof" "$("$OMG_NATIVE" --doc checksum)"
+assert_eq "--doc: what there is not" "omg --doc: nothing here is called 'qwertz'; 'omg --doc' lists all there is
+omg --doc: nothing here is called 'substring' (a part is written x[2:5])
+omg --doc: json has no 'load' (it is written json.parse(read_file(path)))
+omg --doc: list has no 'tak' (did you mean 'list.take'?)
+omg --doc: there is no file 'nowhere.omg'
+1" "$(cd "$TMPDIR_TEST"; for one in qwertz substring json.load list.tak nowhere.omg; do "$OMG_NATIVE" --doc "$one" 2>&1 > /dev/null; rc=$?; done | tr -d '\r'; "$OMG_NATIVE" --doc qwertz > /dev/null 2>&1; echo $?)"
+assert_contains "omg doc says how it is written" "did you mean 'omg --doc'?" "$("$OMG_NATIVE" doc 2>&1)"
+# Everything in the library and in the language has something to say, and the list of all has all.
+assert_eq "--doc knows all of the library and the language" "" "$("$OMG_NATIVE" -e 'import "src/doc.omg" as doc
+import "src/compiler.omg" as cc
+alloc [_, all] := doc.about([])
+for name in cc.cc_builtins {
+    if not doc.about([name])[0] { emit name }
+    if " " + name + " " not in str_spaces(all) { emit "not in the list: " + name }
+}
+proc str_spaces(text) { return list_join([c == "\n" ? " " : c for c in text], "") + " " }
+for name in cc.CC_STD {
+    alloc [found, text] := doc.about([name])
+    if not found or "\n  " + name + "  " not in all { emit name }
+    for item in doc.read(cc.cc_resolve_import_path("std/" + name, "")).items {
+        alloc [there, what] := doc.about([name + "." + item.name])
+        if not there or length(what) < 20 { emit name + "." + item.name }
+    }
+}' 2>&1 | head -20)"
+
 # Unknown file extension is rejected with a clear message.
 unknown_out=$("$OMG_NATIVE" foo.txt 2>&1) && unknown_rc=0 || unknown_rc=$?
 assert_contains "unknown extension reports type"  "unknown file type" "$unknown_out"

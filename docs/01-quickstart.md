@@ -99,6 +99,7 @@ omg --build foo.omg foo   # Build a standalone executable
 | `omg -e 'emit 2 ** 10'` | Evaluate an inline snippet          | runs           | quick one-liners       |
 | `omg --check foo.omg` | Static-check names, module calls and kinds of values (no run) | diagnostics | catch typos and wrong types before running |
 | `omg --fmt [--check] foo.omg` | Format source files, or all in a folder; `-` formats stdin (`--check` exits 1 on diff) | formatted `.omg` | keep code tidy / CI |
+| `omg --doc list.sort_on` | Say what a builtin, a keyword, a module or a proc does | text | when you do not know a name or what it takes |
 | `omg --test [path...]` | Run the procs `test_*` of `*_test.omg` files | pass/fail summary | run tests |
 | `omg --cover foo.omg` | The same, and say which statements never ran | report on stderr | find what no test looks at |
 | `omg foo.omg`  | Compile + run in-process (no temp files)      | runs   | dev loop               |
@@ -189,6 +190,13 @@ omg --check foo.omg
 # Format source files (add --check to verify without modifying)
 omg --fmt foo.omg
 omg --fmt --check foo.omg
+
+# What does it do? Also `help NAME` in the interactive mode
+omg --doc length
+omg --doc list                       # what is in std/list
+omg --doc list.sort_on
+omg --doc shapes.omg area            # what the comment in a file of yours says
+omg --doc sort                       # everything whose name has "sort" in it
 
 # Run the tests: each proc in a *_test.omg file whose name begins with test_
 omg --test [path...]

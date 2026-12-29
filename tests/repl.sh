@@ -46,6 +46,10 @@ quit')"
 # `exit()` leaves as `exit` does.
 assert_contains "help says how to go on" "The guide is at https://" "$(run_repl 'help')"
 assert_eq "? and help() say the same" "$(run_repl 'help')" "$(run_repl '?')"
+assert_eq "help NAME, help(NAME) and ? NAME say what omg --doc says" "$(for i in 1 2 3; do "$OMG_NATIVE" --doc list.take; done | tr -d '\r' | grep .)" \
+    "$(run_repl 'help list.take
+help(list.take)
+? list.take')"
 assert_eq "a variable called help" "3" "$(run_repl 'alloc help := 3
 help
 exit()
