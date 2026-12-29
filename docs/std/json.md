@@ -2,20 +2,44 @@
 
 # std/json
 
-RFC 8259 JSON parser, serializer, and pretty-printer.
+Reading and writing JSON (RFC 8259).
 
-Zero-dependency pure OMG implementation operating directly on UTF-8 byte
-buffers for linear-time scanning and serialization, even on large Unicode
-documents.
+```omg
+import "std/json" as json
+import "std/files" as files
 
-Invalid JSON, excessive nesting and non-finite floats raise ValueError.
-A value of a type JSON cannot represent, such as a proc, raises TypeError.
+alloc ada := json.parse("{\"name\": \"Ada\", \"born\": 1815}")
+ada.name                                   # "Ada"
+ada.born + 36                              # 1851
+json.stringify({tags: [1, true, none]})    # "{\"tags\":[1,true,null]}"
+```
+
+A file with settings, or with what a program remembers:
+
+```omg
+files.save("notes.json", json.pretty({open: 2, titles: ["milk", "post"]}, 2))
+json.parse(read_file("notes.json")).titles # ["milk", "post"]
+```
+
+| JSON | OMG |
+| --- | --- |
+| object | dict, in the order of the text |
+| array | list |
+| string | string |
+| `12` | int |
+| `12.0`, `1e3` | float |
+| `true`, `false` | bool |
+| `null` | `none` |
+
+What is no JSON is a `ValueError` that says why. So is a number that JSON has no word for,
+such as infinity, and a text or a value with more than 128 lists and dicts inside each
+other. A proc or an object of a class is a `TypeError`.
 
 | | |
 | --- | --- |
-| [`parse`](#parse) | Parse an RFC 8259 JSON string into OMG values: objects -> dict, arrays -> list, strings -> string, integers -> int, fractional/exponential numbers -> float, booleans -> bool, null -> none. |
-| [`stringify`](#stringify) | Serialize an OMG value into a compact canonical JSON string. |
-| [`pretty`](#pretty) | Serialize an OMG value into a multi-line indented JSON string using `indent_spaces` spaces per nesting level (must be a non-negative int). |
+| [`parse`](#parse) | The value that a text in JSON stands for. |
+| [`stringify`](#stringify) | A value as JSON on one line, without blanks: to send, or for a file with one value on each line. |
+| [`pretty`](#pretty) | A value as JSON that people like to read: each thing on a line of its own, `indent_spaces` further in for each level. |
 
 ## parse
 
@@ -23,10 +47,13 @@ A value of a type JSON cannot represent, such as a proc, raises TypeError.
 json.parse(text: String)
 ```
 
-Parse an RFC 8259 JSON string into OMG values:
-objects -> dict, arrays -> list, strings -> string, integers -> int,
-fractional/exponential numbers -> float, booleans -> bool, null -> none.
-Raises ValueError on syntax errors or nesting > 128 levels.
+The value that a text in JSON stands for.
+
+```omg
+json.parse("[1, 2.0, null]")               # [1, 2.0, none]
+json.parse("\"caf\\u00e9\"")               # "café"
+json.parse("[1, 2")                        # ValueError
+```
 
 ## stringify
 
@@ -34,9 +61,13 @@ Raises ValueError on syntax errors or nesting > 128 levels.
 json.stringify(val): String
 ```
 
-Serialize an OMG value into a compact canonical JSON string.
-Supports none (null), bool, int, finite float, string, list/byte list, and dict.
-Raises ValueError on NaN/Infinity or depth > 128, and TypeError on procs.
+A value as JSON on one line, without blanks: to send, or for a file with one value on each
+line.
+
+```omg
+json.stringify([1, "two", {three: 3.0}])   # "[1,\"two\",{\"three\":3.0}]"
+json.stringify(json.parse)                 # TypeError
+```
 
 ## pretty
 
@@ -44,5 +75,9 @@ Raises ValueError on NaN/Infinity or depth > 128, and TypeError on procs.
 json.pretty(val, indent_spaces: Int): String
 ```
 
-Serialize an OMG value into a multi-line indented JSON string using
-`indent_spaces` spaces per nesting level (must be a non-negative int).
+A value as JSON that people like to read: each thing on a line of its own, `indent_spaces`
+further in for each level.
+
+```omg
+json.pretty({a: [1]}, 2)                   # "{\n  \"a\": [\n    1\n  ]\n}"
+```
