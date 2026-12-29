@@ -351,6 +351,8 @@ osn_wifi() {
     osn_wait "$run.log" '^\[NET\] address 192\.168\.7\.50'
     osn_type "ping 192.168.7.1"
     osn_wait "$run.log" '^\[TERM\] 4 sent, '
+    osn_type "flood 192.168.7.1 3"
+    osn_wait "$run.log" '^\[TERM\] and after that'
     echo renew >&7
     osn_wait "$run.point" 'has the new keys for everybody'
     osn_type "ping 192.168.7.1 3"
@@ -447,7 +449,7 @@ osn_build=$("$OSN_W/build_os" "${osn_browser[@]}" --add "$osn_ca" --add "$OSN_W/
 assert_contains "a disk image with programs builds" "OMG-OS Image Build Complete" "$osn_build"
 osn_build=$("$OSN_W/build_os" --add "$OSN_W/usock=bin/usock" --add "$OSN_W/fixed=etc/network" "$OSN_W/fixed-disk" 2>&1)
 assert_contains "and one with an address in /etc/network" "OMG-OS Image Build Complete" "$osn_build"
-for osn_p in tools/wifi/wifi.omg:omg-wifi tools/shell/shell.omg:sh tools/unix/mkdir.omg:mkdir tools/unix/sleep.omg:sleep tools/unix/grep.omg:grep tests/fixtures/os/usb_wifi.omg:usb_wifi tests/wifi/point.omg:wifi-point; do
+for osn_p in tools/wifi/wifi.omg:omg-wifi tools/shell/shell.omg:sh tools/unix/mkdir.omg:mkdir tools/unix/sleep.omg:sleep tools/unix/grep.omg:grep tests/os-net/flood.omg:flood tests/fixtures/os/usb_wifi.omg:usb_wifi tests/wifi/point.omg:wifi-point; do
     osn_build=$("$OMG_NATIVE" --build "${osn_p%:*}" "$OSN_W/${osn_p#*:}" 2>&1)
     assert_contains "${osn_p%:*} builds" "built:" "$osn_build"
 done
@@ -455,7 +457,7 @@ for osn_p in tools/wifi/raw/tap.omg:omg-tap tools/usb/raw/talk.omg:omg-usb-talk;
     osn_build=$("$OMG_NATIVE" --build --raw "${osn_p%:*}" "$OSN_W/${osn_p#*:}" 2>&1)
     assert_contains "${osn_p%:*} builds" "built:" "$osn_build"
 done
-osn_build=$("$OSN_W/build_os" --size 32 --add "$OSN_W/sh=bin/sh" --add "$OSN_W/mkdir=bin/mkdir" --add "$OSN_W/sleep=bin/sleep" --add "$OSN_W/grep=bin/grep" --add "$OSN_W/omg-wifi=bin/omg-wifi" --add "$OSN_W/omg-tap=bin/omg-tap" --add "$OSN_W/omg-usb-talk=bin/omg-usb-talk" \
+osn_build=$("$OSN_W/build_os" --size 32 --add "$OSN_W/sh=bin/sh" --add "$OSN_W/mkdir=bin/mkdir" --add "$OSN_W/sleep=bin/sleep" --add "$OSN_W/grep=bin/grep" --add "$OSN_W/omg-wifi=bin/omg-wifi" --add "$OSN_W/omg-tap=bin/omg-tap" --add "$OSN_W/omg-usb-talk=bin/omg-usb-talk" --add "$OSN_W/flood=bin/flood" \
     --add tools/wifi/firmware=usr/lib/firmware --add tests/os-net/wifi.sh=check/wifi.sh "$OSN_W/wifi-disk" 2>&1)
 assert_contains "and one for Wi-Fi" "OMG-OS Image Build Complete" "$osn_build"
 
@@ -1191,6 +1193,8 @@ Connected with Home.
 2 sent, 2 answered
 Connected with Home: channel 11, -45 dBm, WPA2 and WPA3. It sends at some Mbit/s." \
     "$(osn_said "$OSN_W/wifi.log" 's/^\[TERM\] \(omg-wifi: .*\|Connected.*\|[0-9] sent, [0-9]* answered\).*/\1/p' | sed 's/sends at [0-9]* /sends at some /')"
+assert_eq "as much as it can send in both directions at once does not stop it for good" "and after that 10 of 10 come back" \
+    "$(osn_said "$OSN_W/wifi.log" 's/^\[TERM\] \(and after that .*\)/\1/p')"
 assert_eq "the access point hears of one that joins it, with new keys after a while" "has another password
 is in
 has new keys
