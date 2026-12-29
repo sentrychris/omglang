@@ -69,8 +69,8 @@ Several processes, all of them this program:
   about 640x480 on it has help from a copy for each processor: for H.264 at most six, that
   [decode one picture each](../../../docs/10-video.md#on-several-processors), for AV1 at most twelve, that
   [build pieces of all pictures](../../../docs/10-video.md#av1-on-several-processors). It is told now and then
-  where the film is. When it is late it leaves out pictures that no other one
-  needs, and when it is a second and a half late it goes on at the next one that
+  where the film is. When its last pictures came out late it leaves out the next that no other one
+  needs, until it has caught up, and when it is a second and a half late it goes on at the next one that
   needs no others. A file that brings it down does not take the window with it:
   the sound goes on.
 - **The window** reads the file for itself, for the sound and the subtitles.

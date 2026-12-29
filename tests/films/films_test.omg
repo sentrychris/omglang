@@ -48,6 +48,8 @@ import "../music/made.omg" as made
 decode.clock[0] := proc() { return 0 }
 # how many processes decode, also when the films are small
 if env_get("OMG_FILMS_CREW") != none { decode.crew[0] := int(env_get("OMG_FILMS_CREW")) }
+# and from how many bytes on a picture goes through memory that both sides see
+if env_get("OMG_FILMS_LARGE") != none { decode.large[0] := int(env_get("OMG_FILMS_LARGE")) }
 if decode.serve(args) { exit(0) }
 
 # How often the sound of film.mkv is in a file of the sound server, from the first
@@ -709,12 +711,12 @@ proc new_film(path, language) {
 }
 
 # The process that decodes has a time of its own. Give it as much of that as it
-# needs for the next picture.
+# needs for the next picture, or for the few that a film begins with.
 proc wait_for(e) {
     # for somebody who looks for a place there is only one
     if e.pictures == none or e.looking and not e.waiting { return none }
     alloc until := time_ms() + 20000
-    loop length(e.pictures.ready) == 0 and not e.pictures.over and e.pictures.error == "" {
+    loop length(e.pictures.ready) < (e.filling >= 0 ? e.pictures.room - 1 : 1) and not e.pictures.over and e.pictures.error == "" {
         if time_ms() > until { raise("the next picture does not come") }
         if not e.pictures.step() { sleep_ms(1) }
     }
@@ -768,6 +770,85 @@ proc runs(e) {
         step := 5
     }
     return out
+}
+
+# A film of 400 pictures, 40 ms each, every other one needed by nobody, and a decoder that four
+# programs share: each does every fourth picture, so that one comes each `each` ms, or in twice
+# the time if it is one of `slow`. Gives how late each picture came out.
+class MadeFilm {
+    proc init() { self.i := 0 }
+    proc seek(ms) { return none }
+    proc next() {
+        self.i += 1
+        return self.i > 400 ? false : {at: (self.i - 1) * 40000, long: 40000, key: self.i == 1, skip: 0, data: self.i}
+    }
+}
+class MadeDecoder {
+    alloc gone := false
+    alloc deep := 8
+    proc init(each, slow) {
+        self.each := each
+        self.slow := slow
+        self.until := [0, 0, 0, 0]     # when each program is finished with what it has
+        self.given := 0
+        self.ms := 0                   # now
+    }
+    proc give(data) {
+        alloc who := self.given % 4
+        alloc from := self.until[who] > self.ms ? self.until[who] : self.ms
+        self.until[who] := from + 4 * self.each * (data in self.slow ? 2 : 1)
+        self.given += 1
+        return {y: bytes_repeat(0, 4), u: bytes_repeat(0, 1), v: bytes_repeat(0, 1), done: self.until[who]}
+    }
+    proc finish(pic) {
+        if pic.done > self.ms { self.ms := pic.done }
+        return ""
+    }
+    proc info() { return {width: 2, height: 2, coded_width: 2, crop_left: 0, crop_top: 0, pixel: [1, 1], colours: 1, full: false} }
+    proc droppable(data) { return data % 2 == 0 }
+    proc outgrown() { return false }
+    proc release(pic) { return none }
+    proc again() { return none }
+    proc close() { return none }
+}
+class Watched extends decode.Decoder {
+    alloc seen := []
+    proc write(b, n) {
+        if b[0] == to_bytes("P")[0] { append(self.seen, self.work.ms * 1000 - (decode.get64(b, 8) + 1000000)) }
+        return none
+    }
+}
+proc run_late(each, slow) {
+    alloc make := Watched
+    alloc d := make(FILMS + "film.mkv", 1, none, none)
+    d.work.close()
+    d.film := MadeFilm()
+    d.work := MadeDecoder(each, slow)
+    decode.clock[0] := proc() { return d.work.ms }
+    d.order(["seek", "1", "0", "0"])
+    # the film begins a second later, when some pictures wait already
+    d.order(["clock", "-1000000", "1"])
+    loop d.busy { d.step() }
+    decode.clock[0] := proc() { return 0 }
+    return [l // 1000 for l in d.seen]
+}
+# When pictures are late, others are left out in time, and no more than have to be.
+proc test_late() {
+    proc latest(list) {
+        alloc m := list[0]
+        for l in list { if l > m { m := l } }
+        return m
+    }
+    alloc seen := run_late(39, [])
+    same("a decoder that is quick enough leaves nothing out", length(seen), 400)
+    seen := run_late(48, [])
+    # it has a second at the beginning, and lacks 8 ms for each picture: 400 * 8 = 1000 + 46 * 48
+    holds(f"one that is a fifth too slow leaves out what it has to ({400 - length(seen)})", 400 - length(seen) >= 40 and 400 - length(seen) <= 52)
+    holds(f"... and is hardly late ({latest(seen[20:])} ms)", latest(seen[20:]) <= 160)
+    seen := run_late(36, [i for i in 100..125])
+    holds(f"some that take long: then it is late ({latest(seen)} ms) and leaves some out ({400 - length(seen)})", latest(seen) <= 320 and length(seen) >= 375)
+    holds(f"... but not afterwards ({latest(seen[length(seen) - 230:])} ms)", latest(seen[length(seen) - 230:]) <= 40)
+    return none
 }
 
 proc test_playing() {
@@ -1060,6 +1141,15 @@ proc test_texts() {
     e.close()
     return none
 }
+# Not every system has memory that several programs see.
+proc sees_all() {
+    try {
+        alloc made := shared_make(100000)
+        shared_remove(made[0])
+        return true
+    } except e { return false }
+}
+
 # A user who does things at random. Whatever they do, what is seen and heard is
 # what belongs to the moment.
 proc test_engine_random(steps, start) {
@@ -1067,6 +1157,7 @@ proc test_engine_random(steps, start) {
     alloc wrong := ""
     alloc e := new_film(FILMS + "film.mkv", "en")
     alloc done := []
+    alloc straight := 0                # how many pictures came through such memory
     for i in 0..steps {
         alloc what := random(12)
         alloc name := ["go on", "pause", "toggle", "seek", "look", "step on", "step back", "sound", "text", "time", "time", "speaker"][what]
@@ -1094,6 +1185,7 @@ proc test_engine_random(steps, start) {
         if e.waiting or e.looking or e.ended or e.one { continue }
         alloc at := e.now()
         alloc n := number(e.picture)
+        if e.picture.number >= 0 { straight += 1 }
         # a step takes 10 ms, and so late a picture may be
         if n * 40000 > at or at > n * 40000 + 50000 { wrong := f"picture {n} at {at}" }
         if e.out != none and e.playing {
@@ -1107,8 +1199,9 @@ proc test_engine_random(steps, start) {
         if e.text != none {
             alloc said := [c.text for c in e.cues()]
             alloc english := e.text.language == "en"
+            # an MP4 file shows one after the other
             alloc want := []
-            if at >= 500000 and at < (sys.leaf(e.path) == "film.mp4" and english ? 1000000 : 1200000) { append(want, english ? "Good morning" : "Guten Morgen") }
+            if at >= 500000 and at < (e.path[-4:] == ".mp4" and english ? 1000000 : 1200000) { append(want, english ? "Good morning" : "Guten Morgen") }
             if at >= 1000000 and at < 2000000 and english { append(want, "Hello") }
             if at >= 2400000 and at < 2800000 { append(want, english ? "The end" : "Ende") }
             if said != want { wrong := f"{said} at {at}" }
@@ -1120,6 +1213,7 @@ proc test_engine_random(steps, start) {
         }
     }
     e.close()
+    if env_get("OMG_FILMS_LARGE") != none and sees_all() { holds(f"... and {straight} pictures came through shared memory", straight > steps // 10) }
     same(f"{steps} things at random: pictures, sound and words stay together", wrong, "")
     return none
 }
@@ -1678,6 +1772,7 @@ if length(args) > 2 and args[2] == "--engine" {
     test_colours()
     test_bright_colours()
     test_words()
+    test_late()
     test_playing()
     test_trouble()
     test_sounds()
