@@ -8,22 +8,29 @@
 #   omg-VERSION-windows-x64.zip       omg.exe for Windows on x86-64
 #   omg-VERSION-c.tar.gz              omg as one C file, for anything else
 #                                     with a compiler
+#   omglang_VERSION_amd64.deb         omg as a package for Debian and Ubuntu,
+#   omglang_VERSION_arm64.deb         and for Fedora and what is like them
+#   omglang-VERSION.x86_64.rpm        (scripts/packages.sh)
+#   omglang-VERSION.aarch64.rpm
+#   install.sh, install.ps1           install omg with one line, from a release
 #   omg-os-VERSION.zip                OMG OS with its desktop and programs
 #   omg-os-kernel-VERSION.zip         the kernel and its console alone
 #   omg-language-support-VERSION.vsix the VS Code extension, which has a
 #                                     version of its own
 #   SHA256SUMS                        checksums of all of these
 #
-# and dist/notes.md, the version's part of CHANGELOG.md. Nothing is
-# published, tagged or uploaded: .github/workflows/release.yml does that,
-# for a tag, with what this script made. docs/agents/releasing.md has the
-# steps of a release.
+# and what is no file of the release: dist/notes.md, the version's part of
+# CHANGELOG.md, and dist/publish/, what winget, Homebrew, Scoop and Arch Linux
+# want to know of it. Nothing is published, tagged or uploaded:
+# .github/workflows/release.yml does that, for a tag, with what this script
+# made. docs/agents/releasing.md has the steps of a release.
 #
-# Usage: scripts/release.sh [--draft] [--no-extension]
+# Usage: scripts/release.sh [--draft] [--no-extension] [--no-os]
 #   --draft         the notes may come from "Unreleased", for a try before
 #                   the changelog has a heading for the version
 #   --no-extension  leave the VS Code extension out (it is the only part
 #                   that needs node, npm and the network)
+#   --no-os         leave OMG OS out, which takes most of the time
 #
 # VERSION is the one in src/omg.omg, which `omg --version` prints. It
 # runs on Linux x86-64, where omg can build for every system.
@@ -38,11 +45,13 @@ cd "$(dirname "$0")/.."
 
 DRAFT=
 EXTENSION=1
+OS=1
 for arg in "$@"; do
     case "$arg" in
         --draft) DRAFT=1 ;;
         --no-extension) EXTENSION= ;;
-        *) echo "usage: scripts/release.sh [--draft] [--no-extension]" >&2; exit 1 ;;
+        --no-os) OS= ;;
+        *) echo "usage: scripts/release.sh [--draft] [--no-extension] [--no-os]" >&2; exit 1 ;;
     esac
 done
 
@@ -50,7 +59,7 @@ if [ "$(uname -sm)" != "Linux x86_64" ]; then
     echo "scripts/release.sh runs on Linux x86-64, not on $(uname -sm)." >&2
     exit 1
 fi
-for tool in git tar gzip zip sha256sum ${EXTENSION:+npm}; do
+for tool in git tar gzip zip sha256sum dpkg-deb rpmbuild ${EXTENSION:+npm}; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "scripts/release.sh needs $tool." >&2
         exit 1
@@ -194,6 +203,10 @@ export PATH=\"\$PWD/bin:\$PATH\"
 \`omg --build\` uses the C compiler too on these systems."
 pack_tar "omg-$VERSION-c"
 
+echo "== Packages for Linux, and the installers"
+scripts/packages.sh linux "$DIST"
+cp scripts/install.sh scripts/install.ps1 "$DIST/"
+
 # os_folder NAME WHAT: a folder for an image of OMG OS, with what starts it.
 os_folder() {
     mkdir -p "$WORK/$1"
@@ -223,31 +236,34 @@ How well each part works: <$WEB/blob/v$VERSION/STATUS.md>.
 EOF
 }
 
-echo "== OMG OS"
-os_folder "omg-os-$VERSION" "The whole system: the kernel, the desktop, its programs and commands, and
+whole_os() {
+    echo "== OMG OS"
+    os_folder "omg-os-$VERSION" "The whole system: the kernel, the desktop, its programs and commands, and
 \`omg\` itself. When it starts for the first time it asks who will use it.
 
 \`LICENSE\` is for what was written for OMG. What comes from others is not under it but
 under its own licence, which lies beside it on the disk. \`licenses/\` here has three of them:
 those of MediaTek and Intel, whose files for Wi-Fi chips are in \`/usr/lib/firmware\`, and that of
 the makers of AV1, whose patents the film player may use."
-# They are on the disk too. They want to be with whatever is given away.
-mkdir "$WORK/omg-os-$VERSION/licenses"
-cp tools/video/AV1-PATENTS.txt tools/wifi/firmware/mt7601u-LICENSE.txt tools/wifi/firmware/iwlwifi-LICENSE.txt "$WORK/omg-os-$VERSION/licenses/"
-mkdir -p "$WORK/whole"
-bin/omg tools/os/build_system.omg "$WORK/whole/omgos" >/dev/null
-mv "$WORK/whole/omgos.vhd" "$WORK/omg-os-$VERSION/"
-rm -r "$WORK/whole"
-pack_zip "omg-os-$VERSION"
+    # They are on the disk too. They want to be with whatever is given away.
+    mkdir "$WORK/omg-os-$VERSION/licenses"
+    cp tools/video/AV1-PATENTS.txt tools/wifi/firmware/mt7601u-LICENSE.txt tools/wifi/firmware/iwlwifi-LICENSE.txt "$WORK/omg-os-$VERSION/licenses/"
+    mkdir -p "$WORK/whole"
+    bin/omg tools/os/build_system.omg "$WORK/whole/omgos" >/dev/null
+    mv "$WORK/whole/omgos.vhd" "$WORK/omg-os-$VERSION/"
+    rm -r "$WORK/whole"
+    pack_zip "omg-os-$VERSION"
 
-os_folder "omg-os-kernel-$VERSION" "The kernel alone, on a small disk. It shows its own console, which has
+    os_folder "omg-os-kernel-$VERSION" "The kernel alone, on a small disk. It shows its own console, which has
 commands for files, disks, programs and the network, and no desktop."
-# Built first and then run: the builder holds a compiler, and as machine
-# code it takes a second and not a minute.
-bin/omg --build tools/os/build_os.omg tools/os/build_os >/dev/null
-tools/os/build_os "$WORK/kernel"
-mv "$WORK/kernel.vhd" "$WORK/omg-os-kernel-$VERSION/omgos.vhd"
-pack_zip "omg-os-kernel-$VERSION"
+    # Built first and then run: the builder holds a compiler, and as machine
+    # code it takes a second and not a minute.
+    bin/omg --build tools/os/build_os.omg tools/os/build_os >/dev/null
+    tools/os/build_os "$WORK/kernel"
+    mv "$WORK/kernel.vhd" "$WORK/omg-os-kernel-$VERSION/omgos.vhd"
+    pack_zip "omg-os-kernel-$VERSION"
+}
+[ -z "$OS" ] || whole_os
 
 if [ -n "$EXTENSION" ]; then
     echo "== VS Code extension"
@@ -264,8 +280,9 @@ echo "== Checksums and notes"
     cd "$DIST"
     shopt -s nullglob
     LC_ALL=C
-    sha256sum -- *.tar.gz *.zip *.vsix > SHA256SUMS
+    sha256sum -- *.tar.gz *.zip *.vsix *.deb *.rpm install.sh install.ps1 > SHA256SUMS
 )
+scripts/packages.sh lists "$DIST"
 heading=$VERSION
 if [ -n "$DRAFT" ] && ! grep -Eq "^## ${VERSION//./\\.}( |\$)" CHANGELOG.md; then
     echo "note: CHANGELOG.md has no heading for $VERSION yet, so the notes come from Unreleased."

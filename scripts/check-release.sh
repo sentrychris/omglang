@@ -51,7 +51,7 @@ else
 fi
 for f in "$DIST"/*; do
     name=$(basename "$f")
-    case "$name" in SHA256SUMS|notes.md) continue ;; esac
+    case "$name" in SHA256SUMS|notes.md|publish) continue ;; esac
     grep -q "[ *]$name\$" "$DIST/SHA256SUMS" || bad "$name is not in SHA256SUMS"
 done
 
@@ -166,17 +166,21 @@ boots() {
 }
 
 qemu="${QEMU:-qemu-system-x86_64}"
-version=$(ls "$DIST"/omg-os-kernel-*.zip)
-version=${version##*/omg-os-kernel-}
-version=${version%.zip}
+if ls "$DIST"/omg-os-kernel-*.zip >/dev/null 2>&1; then
+    version=$(ls "$DIST"/omg-os-kernel-*.zip)
+    version=${version##*/omg-os-kernel-}
+    version=${version%.zip}
 
-echo "== OMG OS"
-boots "omg-os-$version" 512M '^init: desktop: up after' "it boots, its self-test passes, and the desktop comes up"
+    echo "== OMG OS"
+    boots "omg-os-$version" 512M '^init: desktop: up after' "it boots, its self-test passes, and the desktop comes up"
 
-same "the licences that have to go with it are there" "AV1-PATENTS.txt iwlwifi-LICENSE.txt mt7601u-LICENSE.txt" "$(ls "$WORK/omg-os-$version/licenses" 2>&1 | xargs)"
+    same "the licences that have to go with it are there" "AV1-PATENTS.txt iwlwifi-LICENSE.txt mt7601u-LICENSE.txt" "$(ls "$WORK/omg-os-$version/licenses" 2>&1 | xargs)"
 
-echo "== The kernel of OMG OS"
-boots "omg-os-kernel-$version" 128M '^\[SELFTEST\] RESULT PASS' "it boots, and its self-test passes"
+    echo "== The kernel of OMG OS"
+    boots "omg-os-kernel-$version" 128M '^\[SELFTEST\] RESULT PASS' "it boots, and its self-test passes"
+else
+    echo "== OMG OS: not in this release (release.sh --no-os)"
+fi
 
 echo
 if [ "$FAILED" = 0 ]; then
