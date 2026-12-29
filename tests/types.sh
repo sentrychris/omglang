@@ -40,7 +40,7 @@ types_check() {
 for types_file in src/omg.omg tools/browser/browser.omg std/*.omg examples/*.omg tests/*/*_test.omg \
     $(find tools -name '*.omg' -not -path 'tools/os/kernel/*' -exec grep -lE '^main\(' {} +); do
     case "$types_file" in tests/process/*) continue ;; esac
-    while [ "$(jobs -rp | wc -l)" -ge "${OMG_TEST_JOBS:-4}" ]; do wait -n; done
+    while [ "$(jobs -rp | wc -l)" -ge "${OMG_TEST_JOBS:-4}" ]; do wait_for_one; done
     types_check "$types_file" &
 done
 wait

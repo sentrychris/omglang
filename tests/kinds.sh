@@ -28,11 +28,11 @@ kinds_watch() {
 
 if "$OMG_NATIVE" --build tests/kinds/watch.omg "$KINDS_DIR/watch" >"$KINDS_DIR/build.log" 2>&1; then
     pass "the watcher builds"
-    # Four at a time. A call behind each instruction makes deep_values, which
-    # goes through millions of them, take minutes.
+    # Four at a time. A call behind each instruction makes deep_values and
+    # stdlib_long, which go through millions of them, take minutes.
     corpus_place "$KINDS_DIR/place"
     for kinds_file in tests/conformance/*.omg; do
-        [ "$(basename "$kinds_file")" != deep_values.omg ] || continue
+        case $(basename "$kinds_file") in deep_values.omg | stdlib_long.omg) continue ;; esac
         while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait_for_one; done
         kinds_watch "$kinds_file" &
     done

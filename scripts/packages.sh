@@ -23,7 +23,7 @@ set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 WEB=https://github.com/sentrychris/omglang
 # The programs in bin/ of an archive that people start.
-COMMANDS="omg"
+COMMANDS="omg omg-debug omg-lsp omg-pkg"
 WHAT="Programming language with a compiler that needs no other tools"
 # No line longer than 80 with the blank in front that some formats want.
 ABOUT="omg runs programs written in OMG, checks them, formats them, and builds

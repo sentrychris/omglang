@@ -399,7 +399,8 @@ math.stddev([2, 4, 4, 4, 5, 5, 7, 9])      # 2.0
 math.make_rng(seed: Int): Dict
 ```
 
-Numbers that look like chance and are the same each time for the same `seed`. This is
+Numbers that look like chance and are the same each time for the same `seed`. They are
+not for passwords and keys: who has seen some can work out the next. This is
 what `random.Source(seed)` of `std/random` is made with, which has more and is easier to
 use. It gives a dict with these procs:
 

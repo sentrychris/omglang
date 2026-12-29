@@ -61,11 +61,10 @@ lands in all four in one change, with a test that runs on all four.
    other procs of the program can run belongs in `RUNS_PROCS` of
    `backend.omg`, and never in `MG_LOOKING` of `native-x64.omg`. A `bi_*`
    proc may not store into its parameters: the caller gives them back.
-9. The editor: an entry in `vscode/server/src/builtins.ts` and the name
-   in the builtin list of `vscode/syntaxes/omg.tmLanguage.json`. CI's
-   *VS Code extension* job fails until both match `cc_builtins`. Then
-   `node tools/lsp/make_words.mjs` brings it to the language server in OMG;
-   the `lsp` suite fails until that is done.
+9. The editors: an entry in `tools/lsp/words.omg`, with an example that
+   runs, and the name in the builtin list of
+   `vscode/syntaxes/omg.tmLanguage.json`. The `lsp` suite fails until both
+   match `cc_builtins`, and until the example prints what it says.
 10. Docs: a line in [the built-in functions](../built-in-functions.md), the page that
    people read (the `manual` suite fails until it has the name), the exact rules in
    [language.md](language.md), and for one that calculates or changes values a rule in
@@ -73,6 +72,10 @@ lands in all four in one change, with a test that runs on all four.
 11. A test: a line in a `tests/conformance/*.omg` program and its
    `.expected` (or a new pair). Builtins that touch processes, files or
    sockets also get a check in `tests/builtins.sh`.
+12. One that waits for something, or that shows a program its connections,
+   signals or own path: a case in `done` and its name in `WATCHED` in
+   `tools/debugger/guest.omg`. Otherwise a program that waits there cannot
+   be stopped by the debugger with the interpreter.
 
 ### A new opcode
 
@@ -101,7 +104,7 @@ existing opcodes where possible. The syntax goes into
 [the grammar](../spec/grammar.md) and what it means into [the rules](../spec/README.md);
 the `spec` suite compares both with the toolchain. A node has the place of the token that an
 error in it would be about (`tok_place`, with a case in
-`tests/places/cases.omg`). Then the language server in OMG
+`tests/places/cases.omg`). Then the language server
 (`tools/lsp/tree.omg`, also `lexer.omg` or `analysis.omg`; the `lsp` suite
 compares it with the compiler), the editor grammar in
 `vscode/syntaxes/`, the docs ([language.md](language.md), `docs/03-language-tour.md`, and
@@ -180,6 +183,8 @@ minutes on four processors: suites run beside each other, except
 `conformance`, `parity`, `bench` and `rebuild`, which run after the rest
 because the first two use every processor themselves, `bench` measures,
 and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `tests/run.sh`.
+`tests/run.sh language` runs those for the language, `std/` and the toolchain, `tests/run.sh programs`
+the others. A suite for a new program also goes into the list `PROGRAMS` there.
 
 | Suite | Checks |
 | ----- | ------ |
@@ -205,7 +210,8 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `os-boot`, `os-net` | OMG-OS in an emulated machine, alone and on a network (needs `qemu-system-x86_64`) |
 | `ui` | the toolkit: widgets driven by events with no window, pictures of the gallery at two scales, a random user |
 | `edit` | the text editor: files, colours, finding, drafts, running programs, a random user, its window |
-| `lsp` | the language server: what an editor asks for, the protocol, problems compared with the compiler on broken files, random typing |
+| `lsp` | the language server: what an editor asks for, the protocol, problems compared with the compiler on broken files, random typing, the text about every builtin, no false alarm in any program of the repository |
+| `debugger` | `omg-debug` with both engines, machine code and the interpreter: written-down sessions, an editor, programs at random gone through line by line. Notices a change to the layout of values, the names of the runtime, or how `vm.omg` calls procs and handles errors |
 | `term` | the terminal: compared with tmux, keys, pictures, `nano.omg` in it, a random program and user, its window |
 | `settings` | the settings window: every page, the files it writes, the table of time zones |
 | `zones` | `std/time` where a computer's time zone comes from: `TZ`, damaged and made-up zone files, a computer with none; the names in the table against the system's |
@@ -222,7 +228,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `keep` | `tools/lib/keep.omg`: a store cut off, damaged, and shared by several programs at once |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
 | `macos` | machine code for macOS on Linux: the corpus, `tests/process` and `omg` itself in a stand-in for macOS (needs `gcc-aarch64-linux-gnu` and `qemu-user`); on a Mac the signature |
-| `scripts` | the rule for when a pull request can skip macOS; the runner's way of running tests side by side; the compile cache of the macOS job |
+| `scripts` | the rule for what a pull request is tested with; the runner's way of running tests side by side; the compile cache of the macOS job |
 | `docs` | links, headings and template tags in the Markdown pages |
 | `release` | the notes of a release, taken out of the changelog |
 | `conformance` | the corpus on the VM, x64, C and JS; x64-only strictness checks |
@@ -297,7 +303,7 @@ fixed ports (19876 to 19882): do not run two copies at once.
 | `binaries` | builds each `bin/` since `main` with the one before it, and compares the bytes |
 | `native` (ubuntu on x86-64 and ARM, macos, windows) | `check-bin.sh`; on macOS tries the `omg` that `cc` makes of `omg.c`; rebuilds with `build.sh` (and `build.ps1` on Windows); runs `tests/run.sh` |
 | `standalone-linux`, `standalone-windows` | `tests/standalone.sh` with every compiler removed from `PATH` |
-| `editor` | the VS Code extension's tests and package |
+| `editor` | the VS Code extension: the grammar, the suite `lsp` against the server in it, and the package |
 
 On macOS `cc` is `scripts/cc-cache/cc`: a C file that has been compiled
 before, with the same options, compiler and system, is not compiled
@@ -306,8 +312,27 @@ start from nothing. To see on Linux what a change does on a system without
 machine code, build `omg` with `scripts/build.sh --target c` (and do not
 commit it), with clang as `cc`, and run `tests/run.sh`.
 
+A pull request that touches only the language, `std/`, pages and their tests runs the suites for the language on every
+system, those for programs on Linux, and OMG OS. `main` runs the rest right after the merge
+([ADR 94](../adr/0094-the-language-is-tested-first.md)). So keep a change to the language and one to a program apart; the
+rules are in `scripts/ci-systems.sh`.
+
 No job installs Rust. `codeql.yml` scans the code, Rust included; leave
 it alone.
+
+### Trying a branch on Windows, ARM and macOS
+
+Before a pull request, with your commits on a branch on GitHub (`bin/` need not be built):
+
+```sh
+scripts/try.sh                       # the suites for the language, on Windows and ARM
+scripts/try.sh --on windows kinds    # one suite on one system: linux, windows, arm, intel-mac, mac
+scripts/try.sh --read                # how it is getting on, and what failed
+```
+
+All tries share a few machines, one after the other, because pull requests need them too, and there is one
+Mac of each kind. So name the suites that you need. `intel-mac` is easier to get, but omg goes through C
+on it; `mac` is for machine code on ARM.
 
 ## Testing Windows and other systems from Linux
 

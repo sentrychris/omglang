@@ -311,19 +311,21 @@ function omg_overflow(what) { omg_panic('ValueError', 'integer overflow in ' + w
 // A letter beyond U+FFFF takes two places in a text of JavaScript. This is
 // null for a text without any, whose places are its letters; otherwise a
 // list of its letters. A loop over a text asks once for each letter, so the
-// answer for the last two long texts is kept.
+// answer for the last two long texts is kept. Two equal texts can be two strings, which
+// are compared letter by letter: the one that was asked for last stays, as it comes again.
 const _OMG_SURROGATE_RE = /[\uD800-\uDFFF]/;
 const _omg_letters_of = [{ text: '', letters: null }, { text: '', letters: null }];
 
 function _omg_letters(s) {
     if (s.length < 32) return _OMG_SURROGATE_RE.test(s) ? Array.from(s) : null;
     let k = _omg_letters_of[0];
-    if (k.text === s) return k.letters;
-    k = _omg_letters_of[1];
-    if (k.text !== s) {
+    if (k.text === s) {
         k.text = s;
-        k.letters = _OMG_SURROGATE_RE.test(s) ? Array.from(s) : null;
+        return k.letters;
     }
+    k = _omg_letters_of[1];
+    if (k.text !== s) k.letters = _OMG_SURROGATE_RE.test(s) ? Array.from(s) : null;
+    k.text = s;
     _omg_letters_of[1] = _omg_letters_of[0];
     _omg_letters_of[0] = k;
     return k.letters;
@@ -1867,7 +1869,7 @@ function omg_string_bytes(s) {
     return omg_bytes_from(new TextEncoder().encode(s));
 }
 function omg_bytes_to_string(bs) {
-    if (bs instanceof OmgBytes) return new TextDecoder().decode(bs.a.subarray(0, bs.n));
+    if (bs instanceof OmgBytes) return new TextDecoder('utf-8', { ignoreBOM: true }).decode(bs.a.subarray(0, bs.n));
     if (!Array.isArray(bs)) omg_panic('TypeError', 'bytes_to_string() expects a list of bytes');
     const buf = new Uint8Array(bs.length);
     for (let i = 0; i < bs.length; i++) {
@@ -1875,7 +1877,7 @@ function omg_bytes_to_string(bs) {
         if (!omg_is_int(b) || b < 0 || b > 255) omg_panic('TypeError', 'bytes_to_string() expects a list of bytes (0-255)');
         buf[i] = Number(b);
     }
-    return new TextDecoder().decode(buf);
+    return new TextDecoder('utf-8', { ignoreBOM: true }).decode(buf);
 }
 
 function omg_float_bits(s) {
@@ -2164,11 +2166,27 @@ function _omg_windows_rename(was, path) {
     if (what === 'dir' && _omg_there(path) === 'other') throw _omg_no('ENOTDIR', 'not a directory');
     try { _omg_fs.renameSync(was, path); }
     catch (e) {
-        if (!what || !['EPERM', 'EACCES', 'EEXIST'].includes(e.code) || _omg_there(path) !== 'dir') throw e;
+        const there = _omg_there(path);
+        if (!what || !['EPERM', 'EACCES', 'EEXIST'].includes(e.code) || !there) throw e;
+        if (there !== 'dir') return _omg_windows_replace(was, path, e);
         if (what !== 'dir') throw _omg_no('EISDIR', 'is a directory');
         _omg_fs.rmdirSync(path);
         _omg_fs.renameSync(was, path);
     }
+}
+
+// Put a file where there is one that somebody has open, or that may not be
+// written. Windows can do that at once, but Node cannot ask for it: so the
+// old file gets another name first, and has it back when that was in vain.
+function _omg_windows_replace(was, path, why) {
+    const aside = path + '.' + process.pid + '-' + Date.now() + '.old';
+    try { _omg_fs.renameSync(path, aside); } catch (e) { throw why; }
+    try { _omg_fs.renameSync(was, path); }
+    catch (e) {
+        _omg_fs.renameSync(aside, path);
+        throw why;
+    }
+    _omg_fs.unlinkSync(aside);
 }
 
 function omg_file_rename(old_path, new_path) {
@@ -2229,7 +2247,12 @@ function omg_file_open(path, mode, allowed) {
             if (there && mode.startsWith('x')) throw _omg_no('EEXIST', 'it is there already');
             if (there && p.held && there.isSymbolicLink()) throw _omg_no('ELOOP', 'it is a link');
         }
-        made = _omg_fs.openSync(path, how | (p.held ? c.O_NOFOLLOW | 0 : 0), perms);
+        try { made = _omg_fs.openSync(path, how | (p.held ? c.O_NOFOLLOW | 0 : 0), perms); }
+        catch (e) {
+            // A hidden file of Windows cannot be made again, only be emptied.
+            if (!_omg_on_windows || e.code !== 'EPERM' || !(how & c.O_TRUNC) || _omg_there(path) !== 'other') throw e;
+            made = _omg_fs.openSync(path, how & ~c.O_CREAT);
+        }
         st = _omg_fs.fstatSync(made);
         if (st.isDirectory()) {
             _omg_fs.closeSync(made);
@@ -2629,21 +2652,19 @@ function omg_disk_sync() {
     omg_panic('FileError.Unsupported', 'disk_sync is not supported in the JS runtime');
 }
 
-// What was opened to append may only append on Windows. So the file is opened once more
-// by its name, if that still leads to the same one.
-function _omg_truncate_named(h, size) {
-    let other;
-    try {
-        other = _omg_fs.openSync(h.path, 'r+');
-        const a = _omg_fs.fstatSync(other, { bigint: true }), b = _omg_fs.fstatSync(h.made, { bigint: true });
-        if (a.ino !== b.ino || a.dev !== b.dev) return false;
-        _omg_fs.ftruncateSync(other, size);
-        return true;
-    } catch (e) {
-        return false;
-    } finally {
-        if (other !== undefined) _omg_fs.closeSync(other);
+// Windows lets a handle that was opened to append do that and nothing else.
+// The same file is opened once more there, to cut it.
+function _omg_cut(fd, size, h) {
+    if (!_omg_on_windows || h.own !== undefined || !h.mode.startsWith('a')) {
+        _omg_fs.ftruncateSync(fd, size);
+        return;
     }
+    const again = _omg_fs.openSync(h.path, 'r+');
+    try {
+        const [a, b] = [fd, again].map((f) => _omg_fs.fstatSync(f, { bigint: true }));
+        if (a.ino !== b.ino || a.dev !== b.dev) throw new Error('another file has its name now');
+        _omg_fs.ftruncateSync(again, size);
+    } finally { _omg_fs.closeSync(again); }
 }
 
 // file_truncate(handle, size): cut a file to that length, or make it that
@@ -2654,11 +2675,8 @@ function omg_file_truncate(handle, size) {
     }
     if (size < 0) omg_panic('ValueError', 'file_truncate: a file has no negative length');
     const h = _omg_opened_to(handle, 'file_truncate', true);
-    try { _omg_fs.ftruncateSync(h.own !== undefined ? h.own : h.made, Number(size)); }
-    catch (e) {
-        if (_omg_on_windows && h.mode.startsWith('a') && _omg_truncate_named(h, Number(size))) return null;
-        _omg_refused('FileError', 'file_truncate', e);
-    }
+    try { _omg_cut(h.own !== undefined ? h.own : h.made, Number(size), h); }
+    catch (e) { _omg_refused('FileError', 'file_truncate', e); }
     return null;
 }
 

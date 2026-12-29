@@ -562,8 +562,13 @@ assert_contains "without a name it says which there are" "first, second, third" 
 assert_exit_code "and that is an error" 1 "$MANY/all" fourth
 "$OMG_NATIVE" --build "$MANY/first.omg" "$MANY/one" >/dev/null 2>&1
 many_size() { wc -c < "$1" 2>/dev/null || wc -c < "$1.exe"; }
-many_sizes=$(($(many_size "$MANY/one") * 3 / 2 - $(many_size "$MANY/all")))
-[ $many_sizes -gt 0 ] && pass "what they share is in it once" || fail "what they share is in it once" "$many_sizes"
+# (Without that it would be three times as large as one of them. On ARM the parts of a file begin
+# at every 64 KB, so it can be such a step larger.)
+many_sizes=$(($(many_size "$MANY/one") * 2 - $(many_size "$MANY/all")))
+# (Through C a program holds only what it uses of the runtime, so one alone is much smaller.)
+if [ "$(omg_default_target)" != c ]; then
+    [ $many_sizes -gt 0 ] && pass "what they share is in it once" || fail "what they share is in it once" "$many_sizes"
+fi
 if [ -n "$(omg_c_compiler)" ]; then
     "$OMG_NATIVE" --build --many "$MANY/list" "$MANY/viac" --target c >/dev/null 2>&1
     assert_eq "the same through a C compiler" "$many_wanted" "$(many_sorted "$MANY/viac")"

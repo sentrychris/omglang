@@ -31,6 +31,7 @@ alloc ERROR_INVALID_PARAMETER := 87
 alloc ERROR_DIR_NOT_EMPTY := 145
 alloc ERROR_BROKEN_PIPE := 109
 alloc EEXIST := 80                   # ERROR_FILE_EXISTS
+alloc ERROR_SHARING_VIOLATION := 32
 alloc ERROR_HANDLE_DISK_FULL := 39
 alloc ERROR_DISK_FULL := 112
 alloc ERROR_WRITE_PROTECT := 19
@@ -861,11 +862,30 @@ proc os_tell(fd) {
 proc os_attrs(cpath) {
     alloc w := os_wide_path(cpath)
     alloc a := os_u32(__wincall1(__import("kernel32.dll!GetFileAttributesW"), w))
-    os_tmp_free(w)
     if a == 4294967295 {
-        return -1
+        a := -1
+        if os_last_error() == ERROR_SHARING_VIOLATION {
+            alloc data := os_tmp(592)
+            if os_attrs_data(w, data) != 0 { a := os_u32(__peek32(data)) }
+            os_tmp_free(data)
+        }
     }
+    os_tmp_free(w)
     return a
+}
+
+# A WIN32_FILE_ATTRIBUTE_DATA at `data`: the attributes, then when the file was
+# made (4), read (12) and written (20), and its size at 28 (high) and 32 (low).
+# There is room for a WIN32_FIND_DATAW, 592 bytes, which begins with the same:
+# of a file that the system keeps for itself, such as C:\pagefile.sys, only the
+# folder tells. Returns 0 when there is nothing, or it may not be known.
+proc os_attrs_data(w, data) {
+    if os_u32(__wincall3(__import("kernel32.dll!GetFileAttributesExW"), w, 0, data)) != 0 { return 1 }
+    if os_last_error() != ERROR_SHARING_VIOLATION { return 0 }
+    alloc f := __wincall2(__import("kernel32.dll!FindFirstFileW"), w, data)
+    if f == -1 { return 0 }
+    __wincall1(__import("kernel32.dll!FindClose"), f)
+    return 1
 }
 
 # Is there a folder with this name? A link to one is none.
@@ -892,12 +912,9 @@ proc os_place_why(path, code) {
 # minus the error code.
 proc os_stat(at, path, out) {
     alloc w := os_wide_path(path + S_DATA)
-    alloc data := os_tmp(40)
-    # GetFileExInfoStandard fills in a WIN32_FILE_ATTRIBUTE_DATA: the
-    # time of the last write at 20, the size at 28 (high) and 32 (low).
-    alloc ok := os_u32(__wincall3(__import("kernel32.dll!GetFileAttributesExW"), w, 0, data))
+    alloc data := os_tmp(592)
     alloc r := 0
-    if ok == 0 {
+    if os_attrs_data(w, data) == 0 {
         r := 0 - os_last_error()
     } else {
         __poke64(out, (os_u32(__peek32(data + 28)) << 32) | os_u32(__peek32(data + 32)))
@@ -1026,7 +1043,7 @@ proc os_info(at, path, follow, out) {
     }
     alloc r := 0
     alloc size := 28
-    if os_u32(__wincall3(__import("kernel32.dll!GetFileAttributesExW"), w, 0, data)) == 0 {
+    if os_attrs_data(w, data) == 0 {
         r := 0 - os_last_error()
     }
     alloc attrs := os_u32(__peek32(data))
@@ -2938,13 +2955,17 @@ proc os_fork_land(f) {
 
 # --- requests to stop ------------------------------------------------------------
 #
-# Ctrl-C, Ctrl-Break and the closing of the console arrive on a thread
-# the system starts for the purpose, as a call to a handler. The
-# handler is twenty bytes of machine code written here into a page of
-# its own: it adds one to a counter and says the request was dealt
-# with. Nothing else of the program runs on that thread.
+# Ctrl-C and Ctrl-Break, and that the console is closed, the user logs off
+# or Windows shuts down, arrive on a thread the system starts for the
+# purpose, as a call to a handler. The handler is a little machine code
+# written here into a page of its own: it adds one to a counter and says the
+# request was dealt with. Nothing else of the program runs on that thread.
+# After the last three Windows ends the program as soon as the handler is
+# back, so there it waits: the program has five seconds to end by itself.
 
-alloc os_ctrl := 0             # the counter's address, once asked for
+# The counter's address, once asked for. Behind it: how many of them were no
+# keys, and where Sleep is.
+alloc os_ctrl := 0
 
 proc os_interrupts() {
     if os_ctrl == 0 {
@@ -2955,26 +2976,42 @@ proc os_interrupts() {
         # PAGE_EXECUTE_READWRITE
         __wincall4(__import("kernel32.dll!VirtualProtect"), page, 4096, 64, os_scratch)
         __poke64(page + 64, 0)
+        __poke64(page + 72, 0)
+        __poke64(page + 80, __import("kernel32.dll!Sleep"))
         if OS_ARM64 {
-            __poke32(page, 0x10000209)     # adr x9, <the counter>
-            __poke32(page + 4, 0xC85FFD2A) # again: ldaxr x10, [x9]
-            __poke32(page + 8, 0x9100054A) # add x10, x10, #1
-            __poke32(page + 12, 0xC80BFD2A)    # stlxr w11, x10, [x9]
-            __poke32(page + 16, 0x35FFFFAB)    # cbnz w11, again
-            __poke32(page + 20, 0x52800020)    # mov w0, #1
-            __poke32(page + 24, 0xD65F03C0)    # ret
+            __poke32(page, 0x10000209)         # adr x9, <the counter>
+            __poke32(page + 4, 0x7100041F)     # cmp w0, #1
+            __poke32(page + 8, 0x54000089)     # b.ls again
+            __poke32(page + 12, 0xF940052A)    # ldr x10, [x9, #8]
+            __poke32(page + 16, 0x9100054A)    # add x10, x10, #1
+            __poke32(page + 20, 0xF900052A)    # str x10, [x9, #8]
+            __poke32(page + 24, 0xC85FFD2A)    # again: ldaxr x10, [x9]
+            __poke32(page + 28, 0x9100054A)    # add x10, x10, #1
+            __poke32(page + 32, 0xC80BFD2A)    # stlxr w11, x10, [x9]
+            __poke32(page + 36, 0x35FFFFAB)    # cbnz w11, again
+            __poke32(page + 40, 0x54000068)    # b.hi wait
+            __poke32(page + 44, 0x52800020)    # mov w0, #1
+            __poke32(page + 48, 0xD65F03C0)    # ret
+            __poke32(page + 52, 0xF940092A)    # wait: ldr x10, [x9, #16]
+            __poke32(page + 56, 0x12800000)    # mov w0, #-1
+            __poke32(page + 60, 0xD63F0140)    # blr x10
             os_new_code(page, 64)
         } else {
-            __poke8(page, 72)              # mov rax, <the counter>
-            __poke8(page + 1, 184)
+            __poke16(page, 0xB848)             # mov rax, <the counter>
             __poke64(page + 2, page + 64)
-            __poke8(page + 10, 240)        # lock inc qword [rax]
-            __poke8(page + 11, 72)
-            __poke8(page + 12, 255)
-            __poke8(page + 13, 0)
-            __poke8(page + 14, 184)        # mov eax, 1
-            __poke32(page + 15, 1)
-            __poke8(page + 19, 195)        # ret
+            __poke32(page + 10, 0x7701F983)    # cmp ecx, 1; ja wait
+            __poke8(page + 14, 10)
+            __poke32(page + 15, 0x00FF48F0)    # lock inc qword [rax]
+            __poke8(page + 19, 184)            # mov eax, 1
+            __poke32(page + 20, 1)
+            __poke8(page + 24, 195)            # ret
+            __poke32(page + 25, 0x40FF48F0)    # wait: lock inc qword [rax + 8]
+            __poke8(page + 29, 8)
+            __poke32(page + 30, 0x00FF48F0)    # lock inc qword [rax]
+            __poke32(page + 34, 0x28EC8348)    # sub rsp, 40
+            __poke8(page + 38, 185)            # mov ecx, -1
+            __poke32(page + 39, -1)
+            __poke32(page + 43, 0x1050FF)      # call [rax + 16]
         }
         __wincall2(__import("kernel32.dll!SetConsoleCtrlHandler"), page, 1)
         os_ctrl := page + 64
@@ -2984,9 +3021,10 @@ proc os_interrupts() {
 
 # Windows has no signals that a program could have treated otherwise. But
 # Ctrl-C is counted once interrupted() was called, and it has the name that
-# it has elsewhere.
+# it has elsewhere; so has the end of the console, of the user's work or of Windows.
 alloc os_sig_new := 0
-alloc os_ctrl_told := 0        # what the counter said at the last signals_seen()
+alloc os_ctrl_told := 0        # what the counters said at the last signals_seen()
+alloc os_ends_told := 0
 alloc os_start_ignore := 0
 alloc os_start_front := 0
 alloc os_start_self := 0
@@ -3004,9 +3042,20 @@ proc os_signal_action(sig, how) {
 }
 
 proc os_sig_collect() {
-    if os_ctrl != 0 and __peek64(os_ctrl) != os_ctrl_told {
-        os_ctrl_told := __peek64(os_ctrl)
-        os_sig_new := os_sig_new | 4       # INT
+    if os_ctrl != 0 {
+        # The handler counts an end here first, so a moment later than that
+        # there may seem to be one key less.
+        alloc keys := __peek64(os_ctrl)
+        alloc ends := __peek64(os_ctrl + 8)
+        keys := keys - ends
+        if keys > os_ctrl_told {
+            os_ctrl_told := keys
+            os_sig_new := os_sig_new | 4       # INT
+        }
+        if ends > os_ends_told {
+            os_ends_told := ends
+            os_sig_new := os_sig_new | 32768   # TERM
+        }
     }
     return 0
 }
@@ -5309,6 +5358,7 @@ alloc STACK_ABOVE := 16        # what a new one leaves free at its top
 alloc STACK_READY := 16384     # so much of a new one can be used at once
 alloc os_thread := 0
 alloc os_first_end := 0         # the first stack has another size
+alloc os_stack_near := 0
 
 proc os_stacks(size, n) {
     alloc p := os_room_next(size * n)
@@ -5342,9 +5392,12 @@ proc os_stack_first(main) {
 
 proc os_stack_used(low, size) { return low + size - STACK_READY }
 
+# We are still on the stack of `from`, and what puts a little more on it before we leave may be
+# the first to touch its guard. So that is done here, while Windows knows where it belongs.
 proc os_stack_is(to, from) {
     to := Co(to)
     from := Co(from)
+    os_stack_near := __peek8(__rsp() - 1024)
     from.used := __peek64(os_thread + 16)
     __poke64(os_thread + 5240, to.low)
     __poke64(os_thread + 16, to.used)

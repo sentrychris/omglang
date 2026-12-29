@@ -5353,11 +5353,26 @@ static char *omg_os_utf8(const wchar_t *w) {
     return s;
 }
 
+/* Attributes, times and size of what is at a path. Of a file that the system
+ * keeps for itself, such as C:/pagefile.sys, only the folder tells. 0 when
+ * there is nothing, or it may not be known. */
+static int omg_attrs_data(const wchar_t *w, WIN32_FILE_ATTRIBUTE_DATA *d) {
+    if (GetFileAttributesExW(w, GetFileExInfoStandard, d)) return 1;
+    WIN32_FIND_DATAW f;
+    HANDLE h = GetLastError() == ERROR_SHARING_VIOLATION ? FindFirstFileW(w, &f) : INVALID_HANDLE_VALUE;
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    FindClose(h);
+    memcpy(d, &f, sizeof *d);           /* it begins with the same */
+    return 1;
+}
+
 /* Attributes of `path`, or INVALID_FILE_ATTRIBUTES. */
 static DWORD omg_os_attrs(const char *path) {
     wchar_t *w = omg_os_wide_path(path);
     if (!w) return INVALID_FILE_ATTRIBUTES;
     DWORD a = GetFileAttributesW(w);
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (a == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_SHARING_VIOLATION && omg_attrs_data(w, &d)) a = d.dwFileAttributes;
     free(w);
     return a;
 }
@@ -5509,9 +5524,10 @@ static int omg_os_stat(int at, const char *path, int64_t *size, int64_t *mtime_m
     wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return -1; }
     WIN32_FILE_ATTRIBUTE_DATA d;
-    BOOL ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d);
+    int ok = omg_attrs_data(w, &d);
+    if (!ok) errno = omg_win_errno(GetLastError());
     free(w);
-    if (!ok) { errno = ENOENT; return -1; }
+    if (!ok) return -1;
     *size = (int64_t)(((uint64_t)d.nFileSizeHigh << 32) | (uint64_t)d.nFileSizeLow);
     *mtime_ms = omg_os_file_ms(d.ftLastWriteTime);
     return 0;
@@ -5599,7 +5615,7 @@ static int omg_os_info(int from, const char *path, int follow, OmgFileInfo *out)
     if (!w) { errno = EINVAL; return -1; }
     if (omg_os_info_quick(w, out)) { free(w); return 0; }
     WIN32_FILE_ATTRIBUTE_DATA d;
-    int ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d), link = 0;
+    int ok = omg_attrs_data(w, &d), link = 0;
     if (ok && (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
         if (follow) {
             BY_HANDLE_FILE_INFORMATION at;
@@ -5633,8 +5649,7 @@ static int omg_os_info(int from, const char *path, int follow, OmgFileInfo *out)
     DWORD e = GetLastError();
     if (!ok) {
         free(w);
-        errno = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_INVALID_NAME ||
-                e == ERROR_BAD_NETPATH || e == ERROR_BAD_NET_NAME ? ENOENT : EACCES;
+        errno = omg_win_errno(e);
         return -1;
     }
     omg_os_info_put(out, d.dwFileAttributes, link, (int64_t)(((uint64_t)d.nFileSizeHigh << 32) | (uint64_t)d.nFileSizeLow));
@@ -6880,14 +6895,21 @@ static int omg_signal_number(const OmgStr *s, const char *what) {
     return -1;
 }
 
-/* How often the program was asked to stop: Ctrl-C and SIGTERM. */
+/* How often the program was asked to stop: Ctrl-C and SIGTERM, and on Windows
+ * that the console is closed, the user logs off or it shuts down. */
 #ifdef _WIN32
 static volatile LONG omg_interrupt_count = 0;       /* counted on a thread of its own */
 static int omg_interrupt_armed = 0;
 
+static volatile LONG omg_end_count = 0;             /* those of them that were no keys */
+
+/* After Ctrl-C and Ctrl-Break the program goes on. When the console is closed,
+ * the user logs off or Windows shuts down, it is ended as soon as this is
+ * back, so there it waits: the program has five seconds to end by itself. */
 static BOOL WINAPI omg_on_ctrl(DWORD kind) {
-    (void)kind;
+    if (kind > CTRL_BREAK_EVENT) InterlockedIncrement(&omg_end_count);
     InterlockedIncrement(&omg_interrupt_count);
+    if (kind > CTRL_BREAK_EVENT) Sleep(INFINITE);
     return TRUE;
 }
 #else
@@ -7043,10 +7065,11 @@ static Value omg_builtin_signal_action2(Value name, Value how) {
 static Value omg_builtin_signals_seen(void) {
     Value out = omg_list_new();
 #ifdef _WIN32
-    static LONG told = 0;               /* Ctrl-C is the only one that is counted */
-    LONG count = omg_interrupt_count;
-    if (count != told) omg_list_push(out.v.l, omg_str("INT"));
-    told = count;
+    static LONG keys_told = 0, ends_told = 0;           /* Ctrl-C, and the end of the console */
+    LONG keys = omg_interrupt_count, ends = omg_end_count;
+    keys -= ends;                       /* for a moment there may seem to be one less */
+    if (keys > keys_told) { keys_told = keys; omg_list_push(out.v.l, omg_str("INT")); }
+    if (ends > ends_told) { ends_told = ends; omg_list_push(out.v.l, omg_str("TERM")); }
 #else
     omg_sig_collect();
     for (int sig = 1; sig < OMG_SIGNALS; sig++) {

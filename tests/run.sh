@@ -6,9 +6,12 @@
 # Usage:
 #   tests/run.sh                 Run every suite
 #   tests/run.sh builtins        Run a single suite (no .sh extension)
+#   tests/run.sh language        Those that test the language, std/ and the toolchain;
+#                                `programs` are the others: OMG OS, its desktop, tools/
 #   tests/run.sh --part 1/2      The first half of them, for the first of two
 #                                computers that share the work; also with names
 #   tests/run.sh --list          Say which suites that would be, and run none
+#   tests/run.sh --group conformance   Say whether a suite is one of language or programs
 #   OMG_TEST_JOBS=1 tests/run.sh One thing at a time (normally as many
 #                                as there are processors)
 #
@@ -67,6 +70,7 @@ BESIDE=(
     ui
     edit
     lsp
+    debugger
     term
     files
     settings
@@ -129,6 +133,7 @@ BESIDE=(
     os-arm
     os-system
     os-unix
+    os-develop
     os-install
     os-sticks
     os-stick
@@ -162,6 +167,19 @@ ALONE=(
 
 # tests/sanitize.sh runs only when it is asked for by name.
 
+# The suites that test programs written in OMG, by the word `programs`. All others are
+# `language`, also one that nobody has thought about here: those are run on every system
+# before the merge when a change is one to the language (scripts/ci-systems.sh).
+PROGRAMS=" archives audio backup braille browser calculator calendar camera crash cron desktop
+    desktop-shell documents drag draw edit files films folders foreign gameboy gb gba git h265
+    handheld-card handheld-saves heaac help init installer keep keys lang login mail monitor
+    music names os os-arm os-backup os-boot os-check os-install os-net os-processors os-self
+    os-ssh os-stick os-sticks os-system os-unix parts pdf pictures planned power print reader
+    scan settings shell software sound space speech ssh sticks term timed touchpad tryout
+    typing ui unix usb vi video wifi "
+# group_of <suite>: language or programs
+group_of() { case "$PROGRAMS" in *[[:space:]]"$1"[[:space:]]*) echo programs ;; *) echo language ;; esac; }
+
 # Allow filtering: `tests/run.sh builtins repl`.
 FILTER=()
 PART=""
@@ -169,6 +187,7 @@ LIST=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --list) LIST=1 ;;
+        --group) group_of "${2:-}"; exit 0 ;;
         --part)
             PART="${2:-}"
             [ $# -lt 2 ] || shift
@@ -182,6 +201,12 @@ while [ $# -gt 0 ]; do
             sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
             exit 0
             ;;
+        language|programs)
+            for suite in "${BESIDE[@]}" "${ALONE[@]}"; do
+                [ "$(group_of "$suite")" != "$1" ] || FILTER+=("$suite")
+            done
+            ;;
+        everything) FILTER+=("${BESIDE[@]}" "${ALONE[@]}") ;;
         *) FILTER+=("$1") ;;
     esac
     shift
@@ -231,6 +256,9 @@ require_native_toolchain
 FINISHED=""
 ended() {
     local code=$?
+    # A subshell that is killed right after it began still has this trap, and would take
+    # away the files of all the others. (bash 3.2 has no BASHPID.)
+    [ "${BASHPID:-$$}" = "$$" ] || return
     rm -rf "$TMPDIR_TEST"
     if [ -z "$FINISHED" ] && [ "$code" = 0 ]; then
         echo -e "${RED}A suite stopped before its end${NC}, $FAIL_COUNT of $TEST_COUNT tests had failed"
@@ -246,9 +274,18 @@ echo "  repo:    $REPO_ROOT"
 echo "  tempdir: $TMPDIR_TEST"
 [ -z "$PART" ] || echo "  part:    $PART"
 
+# These put hundreds of programs through the C compiler, which takes most of their time over the -O3
+# that people get. With -O0 it is a third of that. OMG_TEST_C=full keeps -O3: CI does so on
+# Linux with x86-64 and on macOS, and all other suites always do.
+QUICK_C=" conformance builtins ffi regression "
+run_suite() {
+    CHECK_AT=$SECONDS
+    if [ "${OMG_TEST_C:-}" != full ] && [[ "$QUICK_C" == *" $1 "* ]]; then local -x CFLAGS="${CFLAGS:--O0}"; fi
+    source "tests/$1.sh"
+}
+
 # What a suite prints is shown when it has finished, in the order above.
 # A suite on its own, or one of ALONE, prints as it goes.
-run_suite() { CHECK_AT=$SECONDS; source "tests/$1.sh"; }
 if [ ${#BESIDE[@]} -eq 1 ]; then
     run_suite "${BESIDE[0]}"
 elif [ ${#BESIDE[@]} -gt 1 ]; then

@@ -225,7 +225,7 @@ Bytes as text (hex, Base64), and numbers in files and packets. [More](bytes.md)
 
 Reading and writing files, and folders with everything in them. [More](files.md)
 
-- [`files.walk(dir: String): [String]`](files.md#walk): The path of everything below the folder `dir`, each folder before what is in it, by name.
+- [`files.walk(dir: String, leave_out: Bool := false): [String]`](files.md#walk): The path of everything below the folder `dir`, each folder before what is in it, by name.
 - [`files.remove_tree(path: String)`](files.md#remove_tree): Remove whatever is at `path`: a file, a link, or a folder with everything in it.
 - [`files.save(path: String, data: List | String)`](files.md#save): Write a whole file: a text, or a byte list.
 - [`files.add_to(path: String, data: List | String)`](files.md#add_to): Add a text or bytes to the end of a file.
@@ -274,7 +274,7 @@ Colours, tables and questions in a terminal. [More](term.md)
 
 - [`term.is_terminal(stream: Int := 1): Bool`](term.md#is_terminal): Is this stream a terminal, and not a file or a pipe?
 - [`term.size(): Dict`](term.md#size): How many rows and columns of text fit into the terminal: 24 and 80 where there is none.
-- [`term.colours(on: Bool? := none): Bool`](term.md#colours): Does `paint` give colours?
+- [`term.use_color(on: Bool? := none): Bool`](term.md#use_color): Does `paint` give colours?
 - [`term.paint(text: String, how: String): String`](term.md#paint): A text in a colour.
 - [`term.plain(text: String): String`](term.md#plain): A text without colours and other commands for the terminal.
 - [`term.width(text: String): Int`](term.md#width): How many columns a text takes in a terminal.

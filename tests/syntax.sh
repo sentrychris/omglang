@@ -91,6 +91,9 @@ bad_program "nested proc reads a later local with the name of a builtin" \
 bad_program "nested proc calls a later sibling" \
     'proc outer() {\n  proc a() {\n    return b()\n  }\n  proc b() {\n    return 1\n  }\n  return a()\n}\n' \
     "'b' is used in a nested proc before the enclosing proc declares it on line 4"
+bad_program "a later local with the name of a builtin" \
+    'proc outer() {\n  proc get() { return hex }\n  alloc hex := 3\n  return get()\n}\n' \
+    "'hex' is used in a nested proc before the enclosing proc declares it on line 3"
 bad_program "nested proc called with the wrong argument count" \
     'proc outer() {\n  proc f(a) {\n    return f(1, 2)\n  }\n  return f(1)\n}\n' \
     "function 'f' expects 1 argument, got 2"
@@ -528,6 +531,13 @@ UndefinedIdentError: gone_e on line 3 in FILE
 UndefinedIdentError: gone_f on line 4 in FILE
   4:16 | emit false and gone_f
        |                ^^^^^^"
+names "of a module, in what is never compiled" 'import "std/str" as str\nif false { emit str.gone_a }\nproc f() { return true ? 1 : str.gone_b(1) }\nemit str.gone_c ?? str.gone_d ?? 1\n' \
+"UndefinedIdentError: str.gone_a on line 2 in FILE
+  2:21 | if false { emit str.gone_a }
+       |                     ^^^^^^
+UndefinedIdentError: str.gone_b on line 3 in FILE
+  3:34 | proc f() { return true ? 1 : str.gone_b(1) }
+       |                                  ^^^^^^"
 names "beside a name that looks like one of raw mode" 'emit 1\n__typo(3)\nemit totel\n' \
 "UndefinedIdentError: __typo on line 2 in FILE
   2:1 | __typo(3)
@@ -572,8 +582,11 @@ UndefinedIdentError: G on line 4 in FILE
   4:46 | proc p() { class D { alloc e: [E]  alloc g: [G] }
        |                                              ^"
 printf ';;;omg\nalloc limit := 4\nproc over(x) { return x > limt }\n' > "$TMPDIR_TEST/names_module.omg"
+module="$TMPDIR_TEST/names_module.omg"
+# Windows may know the folder by a short name too (RUNNER~1); omg says the long one.
+if [ -n "$OMG_WINDOWS" ] && command -v cygpath >/dev/null 2>&1; then module=$(cygpath -ml "$module"); fi
 names "of a module, and in one" 'import "std/str.omg" as str\nimport "names_module.omg" as m\nemit str.uper("a")\nemit m.ovr + m.other\nemit str.newer ?? 5\n' \
-"UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in $TMPDIR_TEST/names_module.omg
+"UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in $module
   3:27 | proc over(x) { return x > limt }
        |                           ^^^^
 UndefinedIdentError: str.uper (did you mean 'str.upper'?) on line 3 in FILE

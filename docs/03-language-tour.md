@@ -1315,8 +1315,9 @@ Most programs only care that `args[1..]` are their user-supplied arguments;
 import "std/files" as files
 import "std/str" as str
 
-files.save("data.txt", "first\nsecond\n")
-emit str.split_lines(read_file("data.txt"))      # [first, second]
+alloc data := files.temp_dir() + "/data.txt"
+files.save(data, "first\nsecond\n")
+emit str.split_lines(read_file(data))            # [first, second]
 ```
 
 ### Sort

@@ -78,8 +78,7 @@ start_sound() {
 # stop_sound PID: end it the way a system does, and wait: its file is
 # complete then. Sets $code to the exit code.
 stop_sound() {
-    kill "$1" 2>/dev/null
-    wait "$1" 2>/dev/null
+    stop_program "$1"
     code=$?
 }
 # at NAME COMMAND...: run a program that plays to that server.
@@ -207,8 +206,7 @@ if command -v pactl >/dev/null 2>&1; then
 else
     echo "  (pactl checks skipped: PulseAudio's tools are not installed)"
 fi
-kill $p_low 2>/dev/null
-wait $p_low 2>/dev/null
+stop_program $p_low
 
 section "Sound: cards that come and go"
 
@@ -544,7 +542,6 @@ stop_sound $server
 [ ! -e "$WORK/folder/new/deep.sock" ] && pass "and takes the socket away at the end" \
     || fail "and takes the socket away at the end"
 
-kill $servers 2>/dev/null
-wait $servers 2>/dev/null
+stop_program $servers
 
 mixer_elsewhere

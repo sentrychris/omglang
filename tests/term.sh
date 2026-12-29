@@ -58,8 +58,7 @@ term_window() {
     assert_eq "the program opens a window with a shell in it, and closes it when that ends" \
         "24 80 xterm-256color, ended" \
         "$(cat "$TERM_W/shell.txt" 2>/dev/null)$(kill -0 $pid 2>/dev/null || printf ', ended')$(cat "$TERM_W/window.txt")"
-    kill $pid 2>/dev/null
-    wait $pid 2>/dev/null
+    stop_program $pid
 }
 # a shell that says where it is and leaves after a while
 printf '#!/bin/sh\nprintf "%%s %%s" "$(stty size)" "$TERM" > "%s/shell.txt"\nsleep 1.2\n' "$TERM_W" > "$TERM_W/shell"
