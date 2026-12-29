@@ -6,7 +6,8 @@
 # omg.lock what it got, and packages/ has the files.
 #
 # omg.lock is TOML, too, and belongs in the repository. An archive with
-# other bytes than it says is refused, whoever signed it.
+# other bytes than it says is refused, whoever signed it, and so is a
+# version that is no longer what it was when it was written down there.
 #
 # Every package in packages/ has a file .omg-package, with the hash of its
 # archive and of each of its files. So what this program put there can be
@@ -24,6 +25,8 @@ import "manifest.omg" as manifest
 import "signify.omg" as signify
 import "archive.omg" as archive
 import "source.omg" as source
+import "repos.omg" as repos
+import "reach.omg" as reach
 import "resolve.omg" as resolve
 
 alloc LOCK := "omg.lock"
@@ -64,9 +67,9 @@ proc read_lock(dir) {
     alloc out := {}
     for p in has_key(all, "package") ? all.package : [] {
         # the same rules as for the list of a source
-        if type_of(p) != 6 or not has_key(p, "source") or type_of(p.source) != 4 { panic(f"{file} is damaged; delete it, and omg-pkg fetch writes a new one") }
+        if type_of(p) != 6 or not has_key(p, "git") and (not has_key(p, "source") or type_of(p.source) != 4) { panic(f"{file} is damaged; delete it, and omg-pkg fetch writes a new one") }
         alloc x := source.entry(p, file)
-        x.source := p.source
+        x.source := x.git != "" ? x.git : p.source
         out[x.name] := x
     }
     return out
@@ -79,7 +82,14 @@ proc write_lock(dir, chosen) {
         alloc x := chosen[n]
         if x.source == none { continue }
         any := true
-        for line in ["[[package]]", f"name = \"{n}\"", f"version = \"{version.text(x.version)}\"", f"source = \"{x.source}\"", f"sha256 = \"{x.sha256}\"", f"size = {x.size}"] { append(out, line) }
+        for line in ["[[package]]", f"name = \"{n}\"", f"version = \"{version.text(x.version)}\""] { append(out, line) }
+        if x.git != "" {
+            for line in [f"git = {manifest.quoted(x.git)}", f"commit = \"{x.commit}\"", f"content = \"{x.content}\""] { append(out, line) }
+        } else {
+            for line in [f"source = \"{x.source}\"", f"sha256 = \"{x.sha256}\"", f"size = {x.size}"] { append(out, line) }
+        }
+        if x.author != "" { append(out, f"author = \"{x.author}\"") }
+        if x.reach != none { append(out, f"reach = [{str.join([f"\"{k}\"" for k in x.reach], ", ")}]") }
         if length(dict_keys(x.needs)) > 0 { append(out, f"needs = {source.needs_text(x.needs)}") }
         append(out, "")
     }
@@ -109,7 +119,7 @@ proc _locals(p) {
             alloc m := manifest.in_directory(dir)
             if m == none { panic(f"{t[1].where}: {n} should be in {dir}, where there is no {manifest.FILE}") }
             if m.name != n { panic(f"{t[1].where}: {n} should be in {dir}, but the package there is called {m.name}") }
-            out[n] := {name: n, version: m.version, needs: m.needs, omg: m.omg, path: dir, source: none}
+            out[n] := {name: n, version: m.version, needs: m.needs, omg: m.omg, path: dir, source: none, git: ""}
             append(todo, [dir, m])
         }
     }
@@ -146,7 +156,7 @@ proc choose(p, options) {
             lists[n] := source.list_of(placed(p.dir, p.manifest.sources[n]), options.offline).packages
         }
     }
-    return resolve.resolve(p.manifest.needs, lists, locals)
+    return resolve.resolve(p.manifest.needs, lists, locals, repos.looker(options.offline))
 }
 
 # --- the directory packages -----------------------------------------------------------------------
@@ -267,9 +277,13 @@ proc relative(from, to) {
 
 proc _packages(dir) { return f"{dir}/packages" }
 
+# What an archive is called in packages/ and in the cache.
+proc hash_of(x) { return x.git != "" ? x.content : x.sha256 }
+
 # Make packages/ what was chosen. `get(x)` gives the bytes of an archive.
-# Gives the names of what is new, and of what went.
-proc fill(p, chosen, get) {
+# Gives the names of what is new, and of what went. `look(x, opened)` sees
+# what comes in, and gives what is to be said about it.
+proc fill(p, chosen, get, look := none) {
     alloc dir := _packages(p.dir)
     alloc new := []
     alloc gone := []
@@ -292,10 +306,12 @@ proc fill(p, chosen, get) {
         alloc at := file_info(f"{dir}/{n}")
         if at != none and at.kind == "dir" {
             alloc mark := _marked(f"{dir}/{n}")
-            if mark != none and mark.hash == x.sha256 { continue }
+            if mark != none and mark.hash == hash_of(x) { continue }
         }
-        put(opened(x, get(x)), x.sha256, f"{dir}/{n}")
-        append(new, f"{n} {version.text(x.version)}")
+        alloc o := opened(x, get(x))
+        alloc more := look == none ? "" : look(x, o)
+        put(o, hash_of(x), f"{dir}/{n}")
+        append(new, f"{n} {version.text(x.version)}{more == "" ? "" : ": " + more}")
     }
     for n in read_dir(dir) {
         if n[0] == "." or has_key(chosen, n) { continue }
@@ -313,22 +329,85 @@ proc opened(x, b) {
     alloc o := archive.open(b, full)
     alloc m := o.manifest
     if m.name != x.name or m.version != x.version { panic(f"the archive of {full} holds {m.name} {version.text(m.version)}") }
-    alloc needs := {}
-    for n in dict_keys(m.needs) { needs[n] := m.needs[n].version }
-    if needs != x.needs { panic(f"the archive of {full} needs other packages than the list says") }
+    if repos.needs_of(m, x.git != "") != x.needs { panic(f"the archive of {full} needs other packages than the list says") }
+    if x.content != "" and o.content != x.content { panic(f"the archive of {full} holds other files than it should: their SHA-256 is {o.content} and not {x.content}") }
     return o
 }
 
+# --- what was there before ------------------------------------------------------------------------
+
+# A version stays what it is, for good. So one that is in omg.lock and is
+# now something else has been tampered with, or its author does what no
+# author should; and one that somebody else has signed than the one before
+# may be from somebody who has taken the name. `before` is what omg.lock said.
+proc compare(before, chosen, new_author) {
+    for n in dict_keys(chosen) {
+        alloc x := chosen[n]
+        if x.source == none or not has_key(before, n) or before[n].source != x.source { continue }
+        alloc old := before[n]
+        alloc full := f"{n} {version.text(x.version)}"
+        if old.version == x.version and not resolve.same(old, x) {
+            panic(f"{full} of {x.source} is not what it was when it was written into {LOCK}: {x.git == "" ? "" : f"it was the commit {old.commit[:12]} and is {x.commit[:12]} now. "}Somebody has changed what was published. Ask its author why; if that is all right, take {n} out of {LOCK}")
+        }
+        if old.author != "" and old.author != x.author and not new_author {
+            panic(f"{full} was {x.author == "" ? "signed by nobody" : "signed by somebody else"}, and {version.text(old.version)} by the owner of the key {old.author}. Somebody may have taken over the package. If you know that this is all right, say --new-author")
+        }
+    }
+    return true
+}
+
+# What the code in the opened archive `o` of the entry x can do, as a list
+# (reach.omg). Panics when it wants files that are not its own. `std` is the
+# standard library, whose modules it can use.
+proc reach_of(x, o, std) {
+    alloc files_ := {}
+    for f in o.files {
+        if str.ends_with(f[0], ".omg") { files_[f[0]] := bytes_to_string(f[1]) }
+    }
+    alloc found := reach.of_files(files_, [o.manifest.programs[p].file for p in dict_keys(o.manifest.programs) if o.manifest.programs[p].raw], std)
+    if length(found.faults) > 0 { panic(f"{x.name} {version.text(x.version)} is not taken: {found.faults[0]}") }
+    return found.reach
+}
+
+# What to say about code that is new here, or that can do more than what was
+# there before it: `old` with reach and version, or none.
+proc news(now, old) {
+    if now == none { return "" }
+    if old == none or old.reach == none { return length(now) == 0 ? "" : f"its code can {reach.words(now)}" }
+    if reach.ANYTHING in old.reach { return "" }
+    alloc more := [k for k in now if not k in old.reach]
+    return length(more) == 0 ? "" : f"its code CAN NOW {reach.words(more)}, which {version.text(old.version)} could not"
+}
+
+# Where the archive of a package comes from.
+proc _get(p, x, offline) {
+    if x.git != "" { return repos.archive_of(x, offline) }
+    alloc s := has_key(p.manifest.sources, x.source) ? placed(p.dir, p.manifest.sources[x.source]) : none
+    return source.archive_of(s, x, offline)
+}
+
 # Everything that `omg-pkg fetch` does. `options` as for choose, and omg,
-# the version of the toolchain.
+# the version of the toolchain, std, its standard library, and new_author,
+# whether somebody else may have signed a package than before.
 proc fetch(p, options) {
+    alloc before := read_lock(p.dir) ?? {}
     alloc chosen := choose(p, options)
+    compare(before, chosen, options.new_author)
     for n in dict_keys(chosen) { check_omg(f"{n} needs", chosen[n].omg, options.omg) }
     check_omg("this project needs", p.manifest.omg, options.omg)
-    alloc done := fill(p, chosen, proc(x) {
-        alloc s := has_key(p.manifest.sources, x.source) ? placed(p.dir, p.manifest.sources[x.source]) : none
-        return source.archive_of(s, x, options.offline)
+    alloc get := proc(x) { return _get(p, x, options.offline) }
+    alloc done := fill(p, chosen, get, proc(x, o) {
+        x.reach := reach_of(x, o, options.std)
+        return news(x.reach, has_key(before, x.name) ? before[x.name] : none)
     })
+    for n in dict_keys(chosen) {
+        # what was in packages/ already
+        alloc x := chosen[n]
+        if x.source == none or x.reach != none { continue }
+        alloc known := has_key(before, n) and resolve.same(before[n], x) ? before[n].reach : none
+        if known == none and not options.locked { known := reach_of(x, opened(x, get(x)), options.std) }
+        x.reach := known
+    }
     if not options.locked { write_lock(p.dir, chosen) }
     done.chosen := chosen
     return done
@@ -399,8 +478,7 @@ proc check(p, options) {
             continue
         }
         if x.source == none { continue }
-        alloc s := has_key(p.manifest.sources, x.source) ? placed(p.dir, p.manifest.sources[x.source]) : none
-        alloc o := opened(x, source.archive_of(s, x, options.offline))
+        alloc o := opened(x, _get(p, x, options.offline))
         alloc want := {}
         alloc texts := {}
         for f in o.files {

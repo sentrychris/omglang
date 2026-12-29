@@ -94,6 +94,8 @@ pkg w source new ../src2 home
 bad "a second source does not get the same key" "is there already"
 
 pkg w new colors
+good "a new package" "colors/ is there"
+same "whose tests pass" "$(run_in w/colors --test 2>&1 | tail -n 1 | cut -d'(' -f1-2)" "1 test(s): 1 passed, 0 failed "
 cat > "$PKG_W/w/colors/colors.omg" <<'X'
 ;;;omg
 proc red() { return "red" }
@@ -238,7 +240,7 @@ bad "it has to be a version that will do" "shapes needs colors 1.0, and the one 
 version_is w/colors 1.1.0
 pkg w/app remove colors
 good "back to that of the source" "+ colors 1.0.0"
-same "which stays where it is" "$(ls "$PKG_W/w/colors")" "$(printf 'colors.omg\nomg.toml')"
+same "which stays where it is" "$(ls "$PKG_W/w/colors" | LC_ALL=C sort)" "$(printf 'README.md\ncolors.omg\nomg.toml\ntests')"
 
 # --- over the web ----------------------------------------------------------
 
@@ -514,6 +516,14 @@ version_is w/app 0.2.0
 pkg w/app add colors --from web
 pkg w/app publish ../../src
 bad "nor published" "app cannot be built"
+
+# --- Git repositories --------------------------------------------------------
+
+if command -v git >/dev/null 2>&1; then
+    source "$REPO_ROOT/tests/pkg/git.sh"
+else
+    echo "  (Git repositories skipped: no git)"
+fi
 
 pkg w frobnicate
 [ "$rc" = 2 ] && [[ "$out" == *"there is no command frobnicate"* ]] && pass "a word that is no command" || fail "a word that is no command" "$out"
