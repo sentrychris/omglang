@@ -2439,6 +2439,9 @@ const _omg_builtins = {
     list_repeat: omg_list_repeat,
     bytes_repeat: omg_bytes_repeat,
     bytes_shared: omg_bytes_shared,
+    shared_make: omg_shared_make,
+    shared_open: omg_shared_open,
+    shared_remove: omg_shared_remove,
     to_bytes: omg_to_bytes,
     bytes_copy: omg_bytes_copy,
     append: omg_append,
@@ -2512,6 +2515,7 @@ const _omg_builtins = {
     subprocess: omg_subprocess,
     process_start: omg_process_start,
     process_exec: omg_process_exec,
+    process_confine: omg_process_confine,
     process_nice: omg_process_nice,
     process_limit: omg_process_limit,
     process_wait: omg_process_wait,
@@ -2666,6 +2670,22 @@ function omg_stdin_read_key() {
 function omg_process_start(_argv, _options) {
     omg_panic('RuntimeError', 'process_start is not supported in the JS runtime');
 }
+function omg_shared_make(_count) {
+    omg_panic('RuntimeError', 'shared_make is not supported in the JS runtime');
+}
+
+function omg_shared_open(_id) {
+    omg_panic('RuntimeError', 'shared_open is not supported in the JS runtime');
+}
+
+function omg_shared_remove(_id) {
+    omg_panic('RuntimeError', 'shared_remove is not supported in the JS runtime');
+}
+
+function omg_process_confine() {
+    omg_panic('RuntimeError', 'process_confine is not supported in the JS runtime');
+}
+
 function omg_process_exec(_argv, _options) {
     omg_panic('RuntimeError', 'process_exec is not supported in the JS runtime');
 }

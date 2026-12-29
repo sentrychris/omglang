@@ -93,8 +93,15 @@
 #include <fcntl.h>        /* fcntl */
 #include <sys/file.h>     /* flock */
 #include <sys/mman.h>     /* mmap for bytes_shared */
+#include <sys/ipc.h>
+#include <sys/shm.h>      /* shmget for shared_make */
 #ifdef __linux__
 #include <sys/timex.h>    /* adjtimex */
+#include <stddef.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>    /* process_confine */
 #endif
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -102,6 +109,7 @@
 #include <sys/resource.h> /* getrlimit / setrlimit for the stack guard */
 #ifdef __APPLE__
 #include <pthread.h>      /* pthread_get_stacksize_np, for the same */
+#include <sys/random.h>   /* getentropy */
 #include <sys/param.h>
 #include <sys/mount.h>    /* statfs */
 #else
@@ -2278,6 +2286,20 @@ static OmgBytes *omg_bytes_shared(int len) {
     b->cap = -size;
     return b;
 }
+/* Let go of them. */
+static void omg_unshare(OmgBytes *b) {
+#ifdef _WIN32
+    free(b->data);
+#else
+#ifndef __linux__
+    /* Unmapping a segment (shared_make) counts as letting go of it only on
+     * Linux. For any other memory shmdt says no and does nothing. */
+    if (shmdt(b->data) == 0) return;
+#endif
+    munmap(b->data, (size_t)-(int64_t)b->cap);
+#endif
+}
+
 static void omg_bytes_fixed(OmgBytes *b) {
     if (b->cap < 0) omg_panic("ValueError", "the length of shared bytes cannot change");
 }
@@ -2399,6 +2421,83 @@ static Value omg_builtin_bytes_shared(Value count) {
     v.tag = OMG_BYTES;
     v.v.y = omg_bytes_shared((int)count.v.i);
     return v;
+}
+
+/* shared_make(count): [number, bytes], where the bytes are as those of
+ * bytes_shared() and any other program of this user can have them too, with
+ * shared_open(number). shared_remove(number): nobody can open them any more.
+ * The memory goes when the last program that has it lets go of it. */
+#ifdef _WIN32
+#define OMG_NO_SEGMENTS(WHAT) omg_panicf("ValueError", WHAT ": (os error %d)", ERROR_NOT_SUPPORTED)
+#else
+static Value omg_segment(int id, size_t n, const char *what) {
+    void *p = shmat(id, NULL, 0);
+    if (p == (void *)-1) {
+        int why = errno;
+        if (strcmp(what, "shared_make") == 0) shmctl(id, IPC_RMID, NULL);
+        omg_panicf("ValueError", "%s: %s (os error %d)", what, strerror(why), why);
+    }
+    Value v;
+    v.tag = OMG_BYTES;
+    v.v.y = omg_bytes_alloc(0);
+    v.v.y->data = (unsigned char *)p;
+    v.v.y->len = (int)n;
+    v.v.y->cap = -((int)(n + 4095) & -4096);
+    return v;
+}
+/* The most that has a number of pages an int can hold. */
+#define OMG_SEGMENT_MOST (INT32_MAX - 4095)
+#endif
+
+static Value omg_builtin_shared_make(Value count) {
+    if (count.tag != OMG_INT) omg_panic("TypeError", "shared_make() expects an int");
+    if (count.v.i < 0) {
+        omg_panicf("ValueError", "shared_make() count must be non-negative, got %lld", (long long)count.v.i);
+    }
+#ifdef _WIN32
+    OMG_NO_SEGMENTS("shared_make");
+    return omg_none();
+#else
+    if (count.v.i > OMG_SEGMENT_MOST) omg_panicf("ValueError", "shared_make: %s (os error %d)", strerror(ENOMEM), ENOMEM);
+    int id = shmget(IPC_PRIVATE, (size_t)count.v.i, IPC_CREAT | 0600);
+    if (id < 0) omg_panicf("ValueError", "shared_make: %s (os error %d)", strerror(errno), errno);
+    Value bytes = omg_segment(id, (size_t)count.v.i, "shared_make");
+    Value out;
+    out.tag = OMG_LIST;
+    out.v.l = omg_list_alloc(2);
+    omg_list_push(out.v.l, omg_int(id));
+    omg_list_push(out.v.l, bytes);
+    return out;
+#endif
+}
+
+static Value omg_builtin_shared_open(Value id) {
+    if (id.tag != OMG_INT) omg_panic("TypeError", "shared_open() expects an int");
+#ifdef _WIN32
+    OMG_NO_SEGMENTS("shared_open");
+    return omg_none();
+#else
+    struct shmid_ds about;
+    int bad = id.v.i < 0 || id.v.i > INT32_MAX ? EINVAL : shmctl((int)id.v.i, IPC_STAT, &about) < 0 ? errno : 0;
+#ifdef __linux__
+    /* Linux still gives one that was removed (SHM_DEST) as long as somebody has it. */
+    if (bad == 0 && (about.shm_perm.mode & 01000)) bad = EINVAL;
+#endif
+    if (bad == 0 && about.shm_segsz > OMG_SEGMENT_MOST) bad = ENOMEM;
+    if (bad) omg_panicf("ValueError", "shared_open: %s (os error %d)", strerror(bad), bad);
+    return omg_segment((int)id.v.i, about.shm_segsz, "shared_open");
+#endif
+}
+
+static Value omg_builtin_shared_remove(Value id) {
+    if (id.tag != OMG_INT) omg_panic("TypeError", "shared_remove() expects an int");
+#ifdef _WIN32
+    OMG_NO_SEGMENTS("shared_remove");
+#else
+    int bad = id.v.i < 0 || id.v.i > INT32_MAX ? EINVAL : shmctl((int)id.v.i, IPC_RMID, NULL) < 0 ? errno : 0;
+    if (bad) omg_panicf("ValueError", "shared_remove: %s (os error %d)", strerror(bad), bad);
+#endif
+    return omg_none();
 }
 
 /* to_bytes(x): a new byte list holding the numbers of a list, the
@@ -2588,11 +2687,7 @@ OMG_NOINLINE static void omg_free_object(Value v) {
             omg_block((size_t)v.v.y->cap, 0);
             if (v.v.y->cap > 0) free(v.v.y->data);
         } else {
-#ifdef _WIN32
-            free(v.v.y->data);
-#else
-            munmap(v.v.y->data, (size_t)-v.v.y->cap);
-#endif
+            omg_unshare(v.v.y);
         }
         free(v.v.y);
         return;
@@ -8673,8 +8768,9 @@ static inline void omg_expect(Value v, int kinds, const char *what) {
 }
 
 /* random_bytes(n): n bytes nobody can guess, from the system, as a
- * byte list. /dev/urandom where there is one; on Windows the function
- * advapi32 has under the name SystemFunction036 (RtlGenRandom). */
+ * byte list. Linux and macOS have a call for it, which a program that has
+ * confined itself may still make; else /dev/urandom. On Windows it is the
+ * function advapi32 has under the name SystemFunction036 (RtlGenRandom). */
 #ifdef _WIN32
 BOOLEAN NTAPI SystemFunction036(PVOID buffer, ULONG length);
 #endif
@@ -8688,9 +8784,25 @@ static Value omg_builtin_random_bytes(Value n) {
 #ifdef _WIN32
     if (want > 0 && !SystemFunction036(buf, (ULONG)want)) ok = 0;
 #else
-    FILE *f = fopen("/dev/urandom", "rb");
-    if (!f || fread(buf, 1, want, f) != want) ok = 0;
-    if (f) fclose(f);
+    size_t got = 0;
+#if defined(__linux__) && defined(__NR_getrandom)
+    while (got < want) {
+        long r = syscall(__NR_getrandom, buf + got, want - got, 0);
+        if (r < 0 && errno != EINTR) break;
+        if (r > 0) got += (size_t)r;
+    }
+#elif defined(__APPLE__)
+    while (got < want) {
+        size_t piece = want - got > 256 ? 256 : want - got;
+        if (getentropy(buf + got, piece) != 0) break;
+        got += piece;
+    }
+#endif
+    if (got < want) {
+        FILE *f = fopen("/dev/urandom", "rb");
+        if (!f || fread(buf, 1, want, f) != want) ok = 0;
+        if (f) fclose(f);
+    }
 #endif
     if (!ok) {
         free(buf);
@@ -10189,6 +10301,105 @@ static Value omg_builtin_process_start(Value argv, Value options) {
 static Value omg_builtin_process_exec(Value argv, Value options) {
     omg_start_name = "process_exec";
     return omg_process_begin(argv, options, 1);
+}
+
+/* process_confine(): from now on this program can only use what it has open.
+ * Nothing takes that back, and it holds for all threads. src/runtime/x64/linux.omg
+ * has the same list. */
+#if defined(__linux__) && defined(__NR_seccomp) && defined(PR_SET_NO_NEW_PRIVS) && defined(SECCOMP_FILTER_FLAG_TSYNC)
+#if defined(__x86_64__) && !defined(__ILP32__)
+#define OMG_CONFINE_ARCH 0xC000003Eu
+#elif defined(__aarch64__) && defined(__LP64__) && !defined(__AARCH64EB__)
+#define OMG_CONFINE_ARCH 0xC00000B7u
+#elif defined(__riscv) && __riscv_xlen == 64
+#define OMG_CONFINE_ARCH 0xC00000F3u
+#endif
+#endif
+
+#ifdef OMG_CONFINE_ARCH
+#define OMG_YES BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+#define OMG_NO BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
+#define OMG_IS(N, YES, NO) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (N), (YES), (NO))
+#define OMG_LOAD(AT) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (AT))
+#define OMG_CALL(N) OMG_IS(N, 0, 1), OMG_YES
+/* The lower half of an argument, and the upper one. */
+#define OMG_ARG(I) (offsetof(struct seccomp_data, args) + 8 * (I))
+static int omg_confine(void) {
+    static struct sock_filter code[] = {
+        /* Numbers mean other calls for another kind of processor (int 0x80). */
+        OMG_LOAD(offsetof(struct seccomp_data, arch)), OMG_IS(OMG_CONFINE_ARCH, 1, 0), OMG_NO,
+        OMG_LOAD(offsetof(struct seccomp_data, nr)),
+        /* What is open */
+        OMG_CALL(__NR_read), OMG_CALL(__NR_write), OMG_CALL(__NR_pread64), OMG_CALL(__NR_pwrite64),
+        OMG_CALL(__NR_readv), OMG_CALL(__NR_writev), OMG_CALL(__NR_close), OMG_CALL(__NR_fstat),
+        OMG_CALL(__NR_lseek), OMG_CALL(__NR_fsync), OMG_CALL(__NR_ftruncate), OMG_CALL(__NR_ppoll),
+        OMG_CALL(__NR_recvfrom), OMG_CALL(__NR_shutdown),
+#ifdef __NR_poll
+        OMG_CALL(__NR_poll),
+#endif
+        /* Memory: mmap and mprotect are below */
+        OMG_CALL(__NR_munmap), OMG_CALL(__NR_brk), OMG_CALL(__NR_mremap), OMG_CALL(__NR_madvise),
+        /* Time and chance */
+        OMG_CALL(__NR_nanosleep), OMG_CALL(__NR_gettimeofday), OMG_CALL(__NR_clock_gettime),
+        OMG_CALL(__NR_clock_getres), OMG_CALL(__NR_clock_nanosleep), OMG_CALL(__NR_restart_syscall),
+        OMG_CALL(__NR_getrandom),
+        /* This program, and those that it started before */
+        OMG_CALL(__NR_rt_sigaction), OMG_CALL(__NR_rt_sigprocmask), OMG_CALL(__NR_rt_sigreturn),
+        OMG_CALL(__NR_rt_sigtimedwait), OMG_CALL(__NR_sigaltstack), OMG_CALL(__NR_sched_yield),
+        OMG_CALL(__NR_futex), OMG_CALL(__NR_getpid), OMG_CALL(__NR_gettid), OMG_CALL(__NR_umask),
+        OMG_CALL(__NR_getuid), OMG_CALL(__NR_getgid), OMG_CALL(__NR_geteuid), OMG_CALL(__NR_getegid),
+        OMG_CALL(__NR_getgroups), OMG_CALL(__NR_wait4), OMG_CALL(__NR_waitid), OMG_CALL(__NR_exit),
+        OMG_CALL(__NR_exit_group),
+        /* Memory, but none that can be run */
+        OMG_IS(__NR_mmap, 1, 0), OMG_IS(__NR_mprotect, 0, 4), OMG_LOAD(OMG_ARG(2)),
+        BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 1, 0), OMG_YES, OMG_NO,
+        /* fcntl only to wait or not to wait */
+        OMG_IS(__NR_fcntl, 0, 5), OMG_LOAD(OMG_ARG(1)), OMG_IS(F_GETFL, 1, 0), OMG_IS(F_SETFL, 0, 1), OMG_YES, OMG_NO,
+        /* sendto to whom the socket is connected with, not to an address */
+        OMG_IS(__NR_sendto, 0, 5), OMG_LOAD(OMG_ARG(4)), OMG_IS(0, 0, 3), OMG_LOAD(OMG_ARG(4) + 4), OMG_IS(0, 0, 1),
+        OMG_YES, OMG_NO
+    };
+    struct sock_fprog whole = { (unsigned short)(sizeof(code) / sizeof(code[0])), code };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return errno;
+    /* Nobody but root looks into it with a debugger, and it leaves no core file. */
+    int before = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    long r = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &whole);
+    if (r == 0) return 0;
+    int why = r < 0 ? errno : EINVAL;    /* or the number of a thread that cannot have it */
+    prctl(PR_SET_DUMPABLE, before, 0, 0, 0);
+    return why;
+}
+#elif defined(__APPLE__)
+/* From sandbox.h, which calls them old. It does not keep the program from making
+ * memory that can be run. */
+int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
+void sandbox_free_error(char *errorbuf);
+static int omg_confine(void) {
+    char *why = NULL;
+    if (sandbox_init("pure-computation", 1, &why) == 0) return 0;
+    if (why) sandbox_free_error(why);
+    return EPERM;
+}
+#elif defined(_WIN32)
+static int omg_confine(void) { return ERROR_NOT_SUPPORTED; }
+#else
+static int omg_confine(void) { return ENOSYS; }
+#endif
+
+static Value omg_builtin_process_confine(void) {
+    fflush(stdout);
+#ifndef _WIN32
+    /* It could not put the terminal back at its end. */
+    if (omg_raw_on) omg_panic("ValueError", "process_confine: the terminal is in raw mode");
+#endif
+    int why = omg_confine();
+#ifdef _WIN32
+    if (why) omg_panicf("ValueError", "process_confine: (os error %d)", why);
+#else
+    if (why) omg_panicf("ValueError", "process_confine: %s (os error %d)", strerror(why), why);
+#endif
+    return omg_none();
 }
 
 /* process_nice(pid): how much a process gives way to others, from -20 (not at
@@ -11707,6 +11918,9 @@ static Value omg_call_builtin(Value name, Value args) {
 
     if (argc == 1) {
         if (strcmp(n, "bytes_shared") == 0) return omg_builtin_bytes_shared(a[0]);
+        if (strcmp(n, "shared_make") == 0) return omg_builtin_shared_make(a[0]);
+        if (strcmp(n, "shared_open") == 0) return omg_builtin_shared_open(a[0]);
+        if (strcmp(n, "shared_remove") == 0) return omg_builtin_shared_remove(a[0]);
         if (strcmp(n, "length") == 0)          return omg_length(a[0]);
         if (strcmp(n, "chr") == 0)             return omg_chr(a[0]);
         if (strcmp(n, "ascii") == 0)           return omg_ascii(a[0]);
@@ -11784,6 +11998,7 @@ static Value omg_call_builtin(Value name, Value args) {
     }
     if (argc == 0) {
         if (strcmp(n, "disk_sync") == 0)       return omg_builtin_disk_sync();
+        if (strcmp(n, "process_confine") == 0) return omg_builtin_process_confine();
         if (strcmp(n, "getpid") == 0)            return omg_builtin_getpid();
         if (strcmp(n, "umask") == 0)             return omg_builtin_umask();
         if (strcmp(n, "signals_seen") == 0)      return omg_builtin_signals_seen();

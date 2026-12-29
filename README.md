@@ -1064,6 +1064,7 @@ Always available, no import needed.
 | `list_repeat(item, n)`         | a new list holding `item` `n` times                   |
 | `bytes_repeat(value, n)`       | a new byte list holding `value` (0–255) `n` times     |
 | `bytes_shared(n)`              | a byte list of `n` zeros that this program and the copies that `fork()` makes of it have together; its length cannot change |
+| `shared_make(n)`, `shared_open(number)`, `shared_remove(number)` | the same for programs that were started apart: `[number, bytes]`, the bytes of a number, and nobody else may open them (not on Windows) |
 | `to_bytes(x)`                  | a new byte list from a list of integers 0–255, from the UTF-8 bytes of a string, or a copy of a byte list |
 | `value_to_bytes(v)`            | any value as a byte list, to send or keep it; objects need `value_to_bytes(v, [Class, ...])` |
 | `bytes_to_value(b)`            | the value again; `bytes_to_value(b, [Class, ...])` with the same classes |
@@ -1161,6 +1162,7 @@ Always available, no import needed.
 | `process_exec(argv, options)`  | become another program, in the same process; returns only by an error |
 | `process_nice(pid[, nice])`    | how much a process gives way to others, -20 to 19; with `nice`, change it (not on Windows) |
 | `process_limit(name[, now, most])` | how much of something (`"open_files"`, `"memory"`, ...) this program may have: `[now, most]`; with both, change it (not on Windows) |
+| `process_confine()`            | from now on this program can only use what it has open (not on Windows) |
 | `process_wait(p, ms)`          | its exit code once it has ended, or `none` when `ms` have passed first |
 | `process_stop(p, force)`       | ask it to end, or with `true` end it                  |
 | `process_kill(pid, force)`     | the same for any process, by its number, or with `-g` for the process group `g`; `false` when there is none |

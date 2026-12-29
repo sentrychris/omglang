@@ -34,7 +34,9 @@ lands in all four in one change, with a test that runs on all four.
    Without that line the VM (`omg --vm f.omg`) cannot reach it. If it needs
    the system, add `os_*` procs to both `linux.omg` and `windows.omg`; a new system call in
    `linux.omg` also needs its number for ARM (`SYSCALLS` in `arm64.omg`) and a proc
-   in `macos.omg`.
+   in `macos.omg`. One that is needed for what `process_confine()` leaves a program
+   (open files, memory, clocks, ending) goes into its lists as well: `os_confine` in
+   `linux.omg` and `omg_confine` in `omg_rt.h`.
 3. `src/runtime/omg_rt.h`: the C function, **and** its entry in
    `omg_call_builtin`; then a case in `emit_builtin` in
    `src/backends/native-c.omg`.
