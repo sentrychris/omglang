@@ -24,9 +24,10 @@ Een usb-stick is er een ogenblik nadat hij is ingestoken: Bestanden laat hem lin
 zijn bestanden staan in `/media`. Voor u hem eruit trekt, klikt u daar met de rechterknop op
 zijn naam en kiest u „Uitwerpen”: een bericht zegt wanneer alles is geschreven.
 
-Sticks en geheugenkaarten hebben FAT32 of exFAT, en die worden gelezen en geschreven. Bestanden
-van Windows (NTFS) en Linux (ext4, btrfs) kunnen alleen worden gelezen. Als een stick
-versleuteld is, vraagt het bureaublad naar zijn wachtwoord.
+Sticks en geheugenkaarten hebben FAT32 of exFAT, en die worden gelezen en geschreven. Bestanden van
+Windows (NTFS) en Linux (ext4, btrfs) kunnen alleen worden gelezen. Die van Windows kunnen worden
+gewijzigd nadat u „Wijzigingen toestaan...” hebt gekozen in hetzelfde menu als „Uitwerpen”. Als een
+stick versleuteld is, vraagt het bureaublad naar zijn wachtwoord.
 
 [Usb-sticks](../programs/sticks.md) wist een stick en versleutelt hem.
 

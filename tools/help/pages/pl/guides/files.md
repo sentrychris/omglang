@@ -24,8 +24,9 @@ Pendrive pojawia się chwilę po włożeniu: Pliki pokazują go po lewej, a jego
 komunikat powie, kiedy wszystko jest zapisane.
 
 Pendrive’y i karty pamięci mają FAT32 lub exFAT, które system czyta i zapisuje. Pliki z Windows
-(NTFS) i Linuksa (ext4, btrfs) można tylko czytać. Jeśli pendrive jest zaszyfrowany, pulpit
-pyta o jego hasło.
+(NTFS) i Linuksa (ext4, btrfs) można tylko czytać. Pliki z Windows można zmieniać po wybraniu
+„Zezwól na zmiany...” w tym samym menu co „Wysuń”. Jeśli pendrive jest zaszyfrowany, pulpit pyta o
+jego hasło.
 
 [Pendrive’y](../programs/sticks.md) to program, który wymazuje pendrive i go szyfruje.
 
