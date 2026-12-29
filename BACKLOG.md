@@ -36,15 +36,15 @@ What is being done in each lane, and what to take if nobody has it:
 
 | Lane | Being done | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
-| L | L37, then L46 | One thread at a time, so nothing until those are in |
-| K | K52, then K58; disks of Linux (K40) | The same |
+| L | L37, then L46; L51, L52, L53 beside them | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
+| K | K58, then K52; disks of Macs (K64); holes that an attack finds (K65) | The same |
 | D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
-| G | G54, G60 | G61: what the PDF documents still lack |
+| G | G54, G60 to G64, G66 | |
 | I | | I9 needs a person: no update can be published without a key |
-| T | T24: a page inside a page, which many logins and all payments use | T30: a page with 50 pictures waits for each |
+| T | T24, T29, T30, T31, T36, T37 | |
 
-**Numbers.** New items take the next free one: L51, K63, D8, G62, I14, T36, P2.
-Those below them that are not in this list are given out. New decisions: 53, or
+**Numbers.** New items take the next free one: L54, K66, D8, G67, I14, T39, P3.
+Those below them that are not in this list are given out. New decisions: 66, or
 the next free one when the pull request goes in.
 
 ## What only a person can do
@@ -64,6 +64,9 @@ the next free one when the pull request goes in.
 | ---- | ---- | ----- | ------------------------- |
 | L37 | M | taken; `std/` is finished | **Types in the toolchain itself.** `src/` has few, `tools/lib` and `tools/ui`, which most programs import, none |
 | L46 | S | taken, after L37 | **Keep the original traceback through nested handlers.** If cleanup catches another error, `raise()` can point at the handler. Keep the frames of the outer error on all four back ends, even when the two errors have identical text. See the [reproducer](docs/handoff/language.md#nested-handlers). |
+| L51 | M | taken | **A debugger for OMG programs**: stops, steps, what calls what, and what is in the variables; for the terminal, and for editors |
+| L52 | M | taken | **Faster compiled programs**, each step measured with the programs in `benchmarks/` |
+| L53 | M | taken | **Mistakes in the compiler**: programs made at random have to do the same on the VM and in all three back ends |
 | L22 | S | open, put off | **Memory after a caught error, in C builds.** Machine code gives everything back. Through C the variables of the procs that were left stay in memory: 111 to 1,081 bytes for each error. A trial with `__attribute__((cleanup))`, `-fexceptions` and `_Unwind_ForcedUnwind` works with gcc and clang, not with MinGW. It costs 5 µs for an error instead of 0.16, and clang takes 160 s for `omg` instead of 130 |
 | L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. Not measured again since large tables became data |
 | L31 | S | open | **Dead keys in windows of the runtime.** On other X servers `´` and `e` make `e` in a program that uses `window_open`. Windows of the toolkit have them, and so does everything on the desktop of OMG |
@@ -74,11 +77,13 @@ the next free one when the pull request goes in.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| K58 | S | taken, after K52 | **Checking a disk from the running system.** The kernel says that a disk "should be checked", and only `image.omg check` on another computer can. A command for the disk with the system and for others, which says what is wrong, and `mend` for what can be repaired |
+| K58 | S | taken | **Checking a disk from the running system.** The kernel says that a disk "should be checked", and only `image.omg check` on another computer can. A command for the disk with the system and for others, which says what is wrong, and `mend` for what can be repaired |
 | K51 | S | open, after K52 | **Load, beside Linux, what is left**: fio and pgbench on OMG OS and on Linux in the same machine. stress-ng is done ([how](docs/handoff/kernel.md#how-to-test)) |
-| K52 | M | taken | **Calls that Linux has and OMG OS not**: about 35 small ones ([list](docs/handoff/kernel.md#what-comes-next-in-this-order)), extended attributes, `io_uring`, landlock, futexes with priority inheritance, seccomp filters that ask another program, times of reading. What programs have used, `/proc`, `/sys`, holes in files and the size of pipes are done |
+| K52 | M | taken | **Calls that Linux has and OMG OS not**: a few small ones ([list](docs/handoff/kernel.md#what-comes-next-in-this-order)), extended attributes, `io_uring`, landlock, futexes with priority inheritance, seccomp filters that ask another program, times of reading. What programs have used, `/proc`, `/sys`, holes in files and the size of pipes are done |
 | K48 | M | open | **Deep idle states, the processor's frequency, keys for the brightness**, so that a notebook lasts longer. Only worth it with a real one. [The first laptop](docs/handoff/disks-and-devices.md#the-first-laptop) lost 6% of its battery in 8 minutes in which it did next to nothing |
 | K40 | L | taken; reading (XFS came last), and writing to NTFS, are finished | **Disks of other systems**: those of Windows (NTFS, BitLocker) can be changed ([ADR 48](docs/adr/0048-writing-to-disks-of-windows.md)), tried with no disk of a person. Left: btrfs over several disks, APFS, writing to disks of Linux. Dropped: unlocking BitLocker with the chip in the computer, which gives the key only to the Windows that it was made for |
+| K64 | M | taken | **Disks of Macs**: reading APFS and HFS+ |
+| K65 | M | taken | **An attack on the running system**, as somebody with an account or a program without rights would try it. What it finds is repaired, with a test |
 
 ### Drivers
 
@@ -104,6 +109,10 @@ server, types and clicks, and compares pictures.
 | G61 | M | open | **PDF documents, what is left**: turning, moving, removing and joining pages; time stamps for signatures; keys on cards and sticks; what an author locks with a signature (FieldMDP) ([documents](docs/handoff/desktop-and-commands.md)) |
 | G54 | M | taken | **Films**: VP9 with 10 bits; the upper half of HE-AAC. Done: AV1 on several processors, AV1 films made at random, AVIF photos, chapters, subtitles that are pictures ([media](docs/handoff/media.md)) |
 | G60 | L | taken | **A mail program**: reading and writing mail over IMAP and SMTP, with TLS, kept apart as the browser's pages are |
+| G62 | L | taken | **A spreadsheet**: formulas, and CSV, `.xlsx` and `.ods` read and written |
+| G63 | L | taken | **A word processor**: styles, lists, tables, pictures and pages; `.docx` and `.odt` read and written |
+| G64 | L | taken | **A calendar and an address book**: events that repeat, reminders, iCalendar, vCard, CalDAV and CardDAV |
+| G66 | L | taken | **An editor for programs**: projects, completion, mistakes while one types, and the debugger (L51) in it |
 | G27 | S | mostly finished | **`lex`, `yacc` and `m4`**, if somebody misses them |
 
 ## Installing
@@ -114,7 +123,9 @@ Only I9 is open, and needs a person (above).
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| T29 | M | begun | **`Intl` for scripts**, half done on the branch `claude/project-thread-2auooj`, whose guide says what is missing ([browser](docs/handoff/browser.md)). Without it nodejs.org and archive.org stop |
+| T29 | M | taken | **`Intl` for scripts**, half done on the branch `claude/project-thread-2auooj`, whose guide says what is missing ([browser](docs/handoff/browser.md)). Without it nodejs.org and archive.org stop |
 | T24 | M | taken | **Frames**: a page inside a page, kept apart as ADR 17 asks. Many logins and all payments use them |
-| T30 | S | open | **Several requests at once.** A page with 50 pictures waits for each |
-| T31 | M | open | **What else pages ask for**: workers, canvas, animations, `BigInt`, HTTP/2 |
+| T30 | S | taken | **Several requests at once.** A page with 50 pictures waits for each |
+| T31 | M | taken | **What else pages ask for**: workers, animations, `BigInt`, HTTP/2 |
+| T36 | M | taken | **`<canvas>`** with its 2D context for scripts |
+| T37 | S | taken | **Shorter test runs on GitHub**, and no checks that fail by chance |
