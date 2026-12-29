@@ -4,6 +4,9 @@
 "$BR_W/browser" tests/browser/shown/framed.html --page-only --size 800x309 --screenshot "$BR_W/framed.png" >/dev/null 2>&1
 assert_eq "frames look as in Chromium: cut off, covered, see-through, larger and smaller" "21 parts, 0 differ" \
     "$(br alike "$BR_W/framed.png" tests/browser/shown/framed.png 133 103 1.5)"
+"$BR_W/browser" tests/browser/shown/written.html --page-only --size 800x309 --screenshot "$BR_W/written.png" >/dev/null 2>&1
+assert_eq "frames show what the page around them writes into them" "21 parts, 0 differ" \
+    "$(br alike "$BR_W/written.png" tests/browser/shown/written.png 133 103 1.5)"
 
 # `br_frames PAGE [OPTION]`. What several pages write has no order but for each of them. A line begins with the name of its page.
 br_frames() {

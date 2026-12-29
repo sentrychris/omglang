@@ -444,6 +444,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `posts.omg` | 760 | Values that a page sends, and copies of them: `structuredClone()`, `MessageChannel`, `BroadcastChannel`, `postMessage()`; the same as bytes for another page. |
 | `framed.omg` | 300 | `<iframe>` and `<frame>` in the page around them: what they load, how large they are, when they are told `load`. |
 | `others.omg` | 180 | The window of another page as a script sees it: `parent`, `top`, `frames[0]`, `contentWindow`. |
+| `hollow.omg` | 115 | The window and the document of a frame without an address, which belong to the page that made it. |
 | `happen.omg` | 600 | The kinds of events, what each of them carries, and how a script makes one. |
 | `subtle.omg` | 990 | `crypto.subtle`: the keys of scripts and what they may be used for. |
 | `around.omg` | 690 | What a window has around its document: `navigator`, `screen`, `performance`, `matchMedia()` and more. |
@@ -1955,8 +1956,10 @@ Chromium's answer beside them.
   time while the page waits. There are no `storage` events: a page finds
   what another window has put into `localStorage`, but is not told. Windows cannot
   reach each other (`opener`).
-- **In frames**: a script cannot reach into the document of a frame, not even of its own site or an empty one
-  (`contentDocument` is `null`, `frameElement` too); sites that write into an empty frame go without. "Back" does not undo what was
+- **In frames**: a script cannot reach into the document of a frame, not even of its own site
+  (`contentDocument` is `null`, `frameElement` too). Only a frame without an address has a document for the page around it, and
+  what is written there with `document.write()` is shown; what comes in by `appendChild()` or `innerHTML` is not, and
+  scripts that are put in that way do not run. "Back" does not undo what was
   followed inside of a frame. Ctrl+F, the list of headings and the caret of F7 are for the page around only.
   A frame that is turned shows upright, one that is enlarged is less sharp, and `filter` does not change it.
 - **AVIF pictures.** Animated GIFs and WebPs stand still. `sizes="auto"` counts

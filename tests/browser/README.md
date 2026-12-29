@@ -84,6 +84,7 @@ Where the expected answers come from:
 | `shown/moved.html` | 24 boxes that are moved, turned, scaled and slanted, some of them in newer colours | 12 by hand, 12 chosen from 1,200 made up at random; `moved.png` is from Chromium |
 | `shown/behind.html` | 72 boxes with backgrounds of several layers, gradients, shadows, every kind of border and outline, masks, filters and glass | 24 by hand, 48 chosen from 3,000 made up at random, so that nothing is left out; `behind.png` is from Chromium |
 | `shown/framed.html` | 21 parts with frames: cut off, under and above other things, see-through, larger and smaller, in boxes that scroll | by hand; `framed.png` is from Chromium |
+| `shown/written.html` | frames without an address, filled with `document.write()` by the page around them, and one that stays empty | by hand; `written.png` is from Chromium |
 | `shown/midway.html` | 35 boxes on their way from one look to another, each stopped at some time: opacity, transforms, colours, sizes, shadows, filters, shapes, backgrounds | by hand; `midway.png` is from Chromium |
 | `shown/large.html` | 21 boxes, shadows and pictures of up to 100,000 pixels, of which a corner is seen, and declarations that make no sense | by hand; `large.png` is from Chromium |
 | `shown/lines.html` | 28 parts with text that has lines under, over and through it: every style, how thick and how far away they are, the room they leave for letters | by hand; `lines.png` is from Chromium |
