@@ -22,6 +22,8 @@ calls the builtin.
 - **It is a proc in every way**: `type_of` says so, it is printed as `<proc>`, it takes the numbers of arguments that the
   builtin takes, and a wrong number or a wrong kind is the same error.
 - **What the program declares goes first**, as everywhere: a parameter `length` is that parameter.
+- **A statement that is only such a name stays an error** before the program begins: `except e { raise }` and
+  `exit` would do nothing and say nothing about it. What is told says how it is called.
 - `omg --check` knows what it takes and gives: `apply(chr, "a")` is reported where `apply` wants a `proc(String): Int`.
 - Calling a builtin by its name is as fast as before, and what does not read such a name has nothing in it for this. A
   program that does gets one small proc for each, made before its first line, so a call through the value costs one call
