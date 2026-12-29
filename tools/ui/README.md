@@ -167,7 +167,8 @@ each class.
 - `win.may_close := proc() { ... }` is asked when the user closes the
   window. It can say false, ask them something in a dialog, and close it
   later with `win.shut_by_user()`. `win.on_close` is called when it is
-  gone.
+  gone, also when nobody was asked: the desktop has crashed, or the
+  connection to it broke. What is not saved has to be kept there.
 - `win.help := "programs/files"` is the page that F1 opens in
   [the help](../apps/help/README.md). `win.run()` sets it to the one with
   the name of the program, so most programs need not. A window that is
