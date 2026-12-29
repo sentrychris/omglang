@@ -181,6 +181,30 @@ elif [ -n "$OMG_WINDOWS" ]; then
 else
     debug_looks debug_gdb "$DEBUG_W/program" "$DEBUG_W/raw"
 
+    # Built for a debugger that goes from line to line: every variable is there.
+    "$OMG_NATIVE" --build --steps tests/gdb/steps.omg "$DEBUG_W/steps" >/dev/null 2>"$DEBUG_W/log" ||
+        fail "a program builds with --steps" "$(cat "$DEBUG_W/log")"
+    out=$(debug_gdb tests/gdb/steps.gdb "$DEBUG_W/steps")
+    assert_contains "--steps: every variable has a value, or says that it has none yet" "sum = 0
+i = 1
+x = 6
+half = 3
+later = (not set)" "$out"
+    assert_contains "and so have those of the runtime" "= 0
+7	" "$out"
+    assert_contains "each statement once, also where the end of a proc runs through a finally" "7	        alloc half := x // 2
+8	        sum += half * i
+10	    alloc later := sum * 2
+11	    try {
+12	        if later > 3 { return later }
+14	        sum := 0
+sum = 11
+i = 2
+x = 8
+half = 4
+later = 22
+22" "$out"
+
     # Through C the variables have a letter before their name.
     if command -v cc >/dev/null; then
         out=$("$OMG_NATIVE" --emit-c --raw tests/gdb/raw.omg "$DEBUG_W/raw.c" 2>&1 &&
