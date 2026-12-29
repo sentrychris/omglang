@@ -1,0 +1,343 @@
+;;;omg
+
+# tools/git/signing.omg: signatures of commits and tags
+#
+# Other programs make and check them: gpg or gpgsm, or ssh-keygen for keys of ssh, as
+# gpg.format says. A commit has its signature among the lines above its message, and what is
+# signed is the commit without them. A tag has it below its message.
+#
+#     alloc key := signing.wanted(o.gpg_sign, "commit.gpgsign")      # none: nobody wants one
+#     signing.sign(bytes, key)                                       # a text, or none: said why
+#     signing.of_commit(id)                                          # {payload, text}
+#     signing.check(s, "commit")                                     # what it is worth
+#
+# The answer of check(): {mark: a letter as for %G?, key, signer, finger, primary, trust: a
+# place in TRUST, says: what the program has said to people, raw: to programs, good}.
+
+import "std/process" as process
+import "../lib/clock.omg" as clock
+import "../unix/lib/cmd.omg" as cmd
+import "commits.omg" as commits
+import "config.omg" as config
+import "ident.omg" as ident
+import "outer.omg" as outer
+import "say.omg" as say
+import "store.omg" as store
+
+# The kinds, and how their signatures begin.
+alloc KINDS := {
+    openpgp: {begins: ["-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE-----"], program: "gpg"},
+    x509: {begins: ["-----BEGIN SIGNED MESSAGE-----"], program: "gpgsm"},
+    ssh: {begins: ["-----BEGIN SSH SIGNATURE-----"], program: "ssh-keygen"}
+}
+# What the option of the command says about signing, for all commits that it makes: true, a
+# key, false for --no-gpg-sign, none when it says nothing.
+alloc st := {said: none}
+alloc TRUST := ["undefined", "never", "marginal", "fully", "ultimate"]
+
+proc place(list, word) {
+    for i, w in list { if w == word { return i } }
+    return -1
+}
+
+# The setting, one of several words.
+proc one_of(name, usual, words) {
+    alloc v := config.get(name, usual)
+    if place(words, v) < 0 { say.die(f"invalid value for '{name}': '{v}'") }
+    return v
+}
+proc kind() { return one_of("gpg.format", "openpgp", dict_keys(KINDS)) }
+
+proc program(kind) {
+    alloc own := config.path(f"gpg.{kind}.program", none)
+    if own == none and kind == "openpgp" { own := config.path("gpg.program", none) }
+    return own ?? KINDS[kind].program
+}
+
+# === signing ================================================================================
+
+# With which key: none for nobody wants it, "" for the usual one. `said` is what the option
+# has said (true, a key, false for --no-...), `setting` the one that counts without it.
+proc wanted(said, setting) {
+    if said == false { return none }
+    if said == none and (setting == none or not config.yes(setting, false)) { return none }
+    return said == none or said == true ? "" : said
+}
+
+proc usual_key(kind) {
+    alloc own := config.get("user.signingkey", none)
+    if own != none { return own }
+    if kind != "ssh" { return ident.person(ident.of("committer", none)) }
+    alloc line := config.get("gpg.ssh.defaultkeycommand", none)
+    if line == none { say.die("either user.signingkey or gpg.ssh.defaultKeyCommand needs to be configured") }
+    cmd.flush()
+    alloc r := process.run(["/bin/sh", "-c", line], {})
+    if r.code != 0 {
+        say.warning(f"gpg.ssh.defaultKeyCommand failed: {r.stderr} {r.stdout}")
+        return ""
+    }
+    alloc first := store.split(r.stdout, "\n")[0]
+    if is_key(first) { return first }
+    say.warning(f"gpg.ssh.defaultKeyCommand succeeded but returned no keys: {r.stderr} {r.stdout}")
+    return ""
+}
+
+# A key itself, and not the file with it?
+proc is_key(text) { return text[:5] == "key::" or text[:4] == "ssh-" }
+
+proc start(argv, input) {
+    cmd.flush()
+    try { return process.run(argv, {input: input}) } except e { return {code: -1, stdout: "", stderr: f"cannot run {argv[0]}: {cmd.why(e)}\n"} }
+}
+
+# The signature of these bytes, a text with a line feed at its end. When there is none it
+# has been said why.
+proc sign(b, key) {
+    alloc kind := kind()
+    if key == "" { key := usual_key(kind) }
+    if kind == "ssh" { return with_ssh(b, key) }
+    alloc r := start([program(kind), "--status-fd=2", "-bsau", key], b)
+    if r.code != 0 or str_find("\n" + r.stderr, "\n[GNUPG:] SIG_CREATED ") < 0 {
+        say.error(f"gpg failed to sign the data:\n{r.stderr == "" ? "(no gpg output)" : r.stderr}")
+        return none
+    }
+    return store.replaced(r.stdout, "\r\n", "\n")
+}
+
+proc with_ssh(b, key) {
+    if key == "" {
+        say.error("user.signingKey needs to be set for ssh signing")
+        return none
+    }
+    # What is signed goes through a file, and the signature lies beside it.
+    alloc dir := outer.folder("git-sign")
+    alloc agent := []
+    if is_key(key) {
+        put(dir + "/key", string_bytes((key[:5] == "key::" ? key[5:] : key) + "\n"))
+        key := dir + "/key"
+        agent := ["-U"]                              # the other half is with the agent
+    } else { key := config.spread(key) }
+    put(dir + "/text", b)
+    alloc r := start([program("ssh"), "-Y", "sign", "-n", "git", "-f", key, *agent, dir + "/text"], "")
+    if r.code != 0 {
+        say.error(r.stderr)
+        return none
+    }
+    try { return store.replaced(read_file(dir + "/text.sig"), "\r\n", "\n") } except e {
+        say.error(f"failed reading ssh signing data: {cmd.why(e)}")
+        return none
+    }
+}
+
+proc put(file, b) {
+    alloc h := file_open(file, "xb", 0o600)
+    try { file_write(h, b) } finally { file_close(h) }
+}
+
+# The lines for a commit that say it, to be written last above the message.
+proc line_of(text) {
+    if text[length(text) - 1:] == "\n" { text := text[:length(text) - 1] }
+    return "gpgsig " + store.replaced(text, "\n", "\n ")
+}
+
+# Writes a commit with a signature; `key` as wanted() says it. Without a signature there is
+# no commit.
+proc write_commit(key, tree, parents, author, committer, message, encoding, more) {
+    if key != none {
+        alloc text := sign(commits.content(tree, parents, author, committer, message, encoding, more), key)
+        if text == none { say.die("failed to write commit object") }
+        more := [*more, line_of(text)]
+    }
+    return commits.write(tree, parents, author, committer, message, encoding, more)
+}
+
+# The key for a commit of a command that goes by commit.gpgSign.
+proc key_now() { return wanted(st.said, "commit.gpgsign") }
+
+# === where they are =========================================================================
+
+# Where the signature begins in a text of a tag, or its length: it is the last thing there.
+proc cut(text) {
+    alloc at := length(text)
+    alloc from := 0
+    loop true {
+        for _, k in KINDS { for b in k.begins { if text[from:from + length(b)] == b { at := from } } }
+        alloc next := str_find(text, "\n", from)
+        if next < 0 { return at }
+        from := next + 1
+    }
+}
+
+proc without(text) { return text[:cut(text)] }
+
+# {payload: what was signed, text: the signature, when}, or none without one.
+proc of_commit(id) {
+    alloc b := store.read(id, "commit")
+    alloc n := length(b)
+    alloc keep := []
+    alloc sign := []
+    alloc p := 0
+    alloc inside := false
+    loop p < n and b[p] != 10 {
+        alloc end := p
+        loop end < n and b[end] != 10 { end += 1 }
+        if b[p] != 32 {
+            alloc word := bytes_to_string(b[p:p + 14])
+            inside := word[:7] == "gpgsig " or word == "gpgsig-sha256 "
+            if word[:7] == "gpgsig " { append(sign, b[p + 7:end + 1]) } elif not inside { append(keep, b[p:end + 1]) }
+        } elif inside { append(sign, b[p + 1:end + 1]) } else { append(keep, b[p:end + 1]) }
+        p := end + 1
+    }
+    if length(sign) == 0 { return none }
+    append(keep, b[p:])
+    return {payload: cmd.join(keep), text: bytes_to_string(cmd.join(sign)), when: ident.read(commits.read(id).committer)}
+}
+
+proc of_tag(id) { return in_tag(store.read(id, "tag")) }
+
+proc in_tag(b) {
+    alloc text := bytes_to_string(b)
+    alloc at := cut(text)
+    if at == length(text) { return none }
+    alloc tagger := none
+    for l in store.split(text[:at], "\n") {
+        if l == "" { break }
+        if l[:7] == "tagger " { tagger := ident.read(l[7:]) }
+    }
+    return {payload: string_bytes(text[:at]), text: text[at:], when: tagger}
+}
+
+# === checking ===============================================================================
+
+proc check(s) {
+    alloc c := {mark: "N", key: "", signer: "", finger: "", primary: "", trust: 0, says: "", raw: "", good: false}
+    if s == none { return c }
+    alloc least := place(TRUST, one_of("gpg.mintrustlevel", "undefined", TRUST))
+    alloc kind := none
+    for name, k in KINDS { for b in k.begins { if s.text[:length(b)] == b { kind := name } } }
+    if kind == none {
+        say.error("bad/incompatible signature")
+        return c
+    }
+    alloc fine := kind == "ssh" ? of_ssh(s, c) : of_gpg(s, c, kind)
+    c.good := fine and c.trust >= least
+    return c
+}
+
+# For `git merge --verify-signatures`: goes on only with a commit that has a good one.
+proc must(id, short, quiet) {
+    alloc c := check(of_commit(id))
+    if c.mark == "G" and (not c.good or not config.has("gpg.mintrustlevel") and c.trust < 2) { say.die(f"Commit {short} has an untrusted GPG signature, allegedly by {c.signer}.") }
+    if c.mark == "B" { say.die(f"Commit {short} has a bad GPG signature allegedly by {c.signer}.") }
+    if c.mark != "G" { say.die(f"Commit {short} does not have a GPG signature.") }
+    if not quiet { cmd.line(f"Commit {short} has a good GPG signature by {c.signer}") }
+}
+
+proc of_gpg(s, c, kind) {
+    alloc dir := outer.folder("git-check")
+    put(dir + "/sig", string_bytes(s.text))
+    alloc r := start([program(kind), *(kind == "openpgp" ? ["--keyid-format=long"] : []), "--status-fd=1", "--verify", dir + "/sig", "-"], s.payload)
+    c.says := r.stderr
+    c.raw := r.stdout
+    alloc seen := false
+    for line in store.split(r.stdout, "\n") {
+        if line[:9] != "[GNUPG:] " { continue }
+        alloc w := store.split(line[9:], " ")
+        alloc mark := place(["GOODSIG", "BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG"], w[0])
+        if mark >= 0 {
+            if seen {
+                # Two of them: somebody wants to have one taken for the other.
+                return unclear(c)
+            }
+            seen := true
+            c.mark := "GBEXYR"[mark]
+            c.key := w[1:2] == [] ? "" : w[1]
+            if mark != 2 { c.signer := list_join(w[2:], " ") }
+        } elif w[0] == "VALIDSIG" {
+            c.finger := w[1:2] == [] ? "" : w[1]
+            c.primary := length(w) > 10 ? w[10] : ""
+        } elif w[0][:6] == "TRUST_" {
+            alloc t := place(TRUST, config.small(w[0][6:]))
+            if t < 0 { return unclear(c) }
+            c.trust := t
+        }
+    }
+    return r.code == 0 and c.mark == "G"
+}
+
+# What the program says cannot be understood: then nothing of it counts.
+proc unclear(c) {
+    for f in ["key", "signer", "finger", "primary"] { c[f] := "" }
+    c.mark := "E"
+    return false
+}
+
+proc of_ssh(s, c) {
+    alloc allowed := config.path("gpg.ssh.allowedsignersfile", none)
+    if allowed == none {
+        say.error("gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification")
+        return false
+    }
+    alloc dir := outer.folder("git-check")
+    alloc file := dir + "/sig"
+    put(file, string_bytes(s.text))
+    # A key may count for some years only: it is asked for the day of the signature.
+    alloc then := []
+    if s.when != none {
+        alloc t := clock.local(s.when.sec * 1000)
+        then := [f"-Overify-time={t.year}{clock.two(t.month)}{clock.two(t.day)}{clock.two(t.hour)}{clock.two(t.minute)}{clock.two(t.second)}"]
+    }
+    alloc tool := program("ssh")
+    alloc who := start([tool, "-Y", "find-principals", "-f", allowed, "-s", file, *then], "")
+    alloc r := none
+    alloc fine := false
+    alloc names := [n for n in store.split(who.stdout, "\n") if n != ""]
+    if who.code != 0 or length(names) == 0 {
+        # nobody that is known here, but one can say whose it is
+        r := start([tool, "-Y", "check-novalidate", "-n", "git", "-s", file, *then], s.payload)
+    } else {
+        alloc gone := config.path("gpg.ssh.revocationfile", none)
+        if gone != none and not file_exists(gone) {
+            say.warning(f"ssh signing revocation file configured but not found: {gone}")
+            gone := none
+        }
+        for name in names {
+            r := start([tool, "-Y", "verify", "-n", "git", "-f", allowed, "-I", name, "-s", file, *then, *(gone == none ? [] : ["-r", gone])], s.payload)
+            fine := r.code == 0 and r.stdout[:4] == "Good"
+            if fine { break }
+        }
+    }
+    c.says := without_blanks(r.stdout) + who.stderr + without_blanks(r.stderr)
+    c.raw := c.says
+    # Good "git" signature for NAME with ED25519 key SHA256:...
+    alloc line := store.split(r.stdout, "\n")[0]
+    c.mark := "B"
+    c.trust := place(TRUST, "never")
+    alloc head := "Good \"git\" signature "
+    alloc at := str_find(line, " key ")
+    alloc next := at
+    loop next >= 0 {
+        at := next
+        next := str_find(line, " key ", at + 1)
+    }
+    if line[:length(head)] != head or at < 0 { return false }
+    c.mark := "G"
+    c.trust := place(TRUST, "undefined")
+    c.finger := line[at + 5:]
+    c.key := c.finger
+    alloc rest := line[length(head):at]
+    if rest[:4] == "for " {
+        # what stands before the last "with"
+        alloc end := length(rest)
+        loop end > 4 and rest[end:end + 6] != " with " { end -= 1 }
+        c.signer := rest[4:end]
+        c.trust := place(TRUST, "fully")
+    }
+    return fine
+}
+
+proc without_blanks(text) {
+    alloc out := ""
+    for l in store.split(text, "\n") { if l != "" { out += l + "\n" } }
+    return out
+}

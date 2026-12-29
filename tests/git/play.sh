@@ -1,7 +1,10 @@
 #!/bin/bash
 # Plays a script with the git that is given and prints all that it says.
 #
-#   tests/git/play.sh GIT SCRIPT FOLDER
+#   tests/git/play.sh GIT SCRIPT FOLDER [KEYS KEYGEN]
+#
+# KEYS is a folder with keys of ssh, which come into ~/.ssh, and KEYGEN the ssh-keygen
+# that signs with them.
 #
 # Each line of a script is one bash. The folder stays from line to line,
 # variables do not. The clock of the commits goes on by a minute with each line.
@@ -10,6 +13,11 @@ git=$1 script=$2 base=$3
 mkdir -p "$base/bin" "$base/home" "$base/w" || exit 1
 base=$(cd "$base" && pwd -P)
 ln -sf "$git" "$base/bin/git"
+if [ -n "${4:-}" ]; then
+    mkdir -p -m 700 "$base/home/.ssh"
+    cp -p "$4"/* "$base/home/.ssh"
+    ln -sf "$5" "$base/bin/ssh-keygen"
+fi
 printf '[user]\n\tname = Ada\n\temail = ada@example.org\n[init]\n\tdefaultBranch = main\n[protocol "file"]\n\tallow = always\n' > "$base/home/.gitconfig"
 
 # play <n> <line>
