@@ -53,8 +53,8 @@ SHORT = {v: k for k, v in NS.items()}
 
 
 class Collection:
-    def __init__(self, kind, name, color=""):
-        self.kind, self.name, self.color = kind, name, color
+    def __init__(self, kind, name, color="", sorts=("VEVENT", "VTODO")):
+        self.kind, self.name, self.color, self.sorts = kind, name, color, sorts
         self.items, self.history, self.made = {}, [], 0
 
     def put(self, name, data):
@@ -201,7 +201,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if "sync" not in WITHOUT:
                     have["D:sync-token"] = col.token()
             if calendar:
-                have["C:supported-calendar-component-set"] = '<C:comp name="VEVENT"/>'
+                have["C:supported-calendar-component-set"] = "".join(f'<C:comp name="{s}"/>' for s in col.sorts)
                 if col.color:
                     have["I:calendar-color"] = col.color + "ff"
         elif len(path) == 3 and col and path[2] in col.items:
@@ -328,6 +328,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.say(409)
             if self.where()[1] == "readonly":
                 return self.say(403)
+            # an event in a list of tasks, or a task in a calendar for events alone (RFC 4791, 5.3.2.1)
+            if col.kind == "calendar" and not any(b"BEGIN:" + s.encode() in data for s in col.sorts):
+                return self.say(403)
             if not self.fits(col, name):
                 return self.say(412)
             new = name not in col.items
@@ -382,11 +385,14 @@ os.makedirs(folder, exist_ok=True)
 with open(os.path.join(folder, "pw"), "w") as f:
     f.write(PASSWORD)
 event = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:one\r\nDTSTAMP:20270101T000000Z\r\nDTSTART:20270101T100000Z\r\nSUMMARY:One\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
-ALL["cal"] = Collection("calendar", "Work", "#3584e4")
+ALL["cal"] = Collection("calendar", "Work", "#3584e4", ("VEVENT",))
 ALL["cal"].put("one.ics", event)
 ALL["cal"].put("two with blank.ics", event.replace(b"one", b"two").replace(b"One", b"Two"))
 ALL["readonly"] = Collection("calendar", "Holidays")
 ALL["readonly"].put("one.ics", event)
+ALL["todo"] = Collection("calendar", "To do", "", ("VTODO",))
+ALL["todo"].put("milk.ics", b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VTODO\r\nUID:milk\r\nDTSTAMP:20270101T000000Z\r\nSUMMARY:Milk\r\nEND:VTODO\r\nEND:VCALENDAR\r\n")
+ALL["notes"] = Collection("calendar", "Notes", "", ("VJOURNAL",))
 ALL["people"] = Collection("addressbook", "People")
 server = Server(("127.0.0.1", 0), Handler)
 if "--tls" in words:
