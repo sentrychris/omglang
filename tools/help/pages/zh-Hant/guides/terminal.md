@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c3a31ab. -->
+<!-- Translated from English page 98553190. -->
 
 # 終端機
 
@@ -19,13 +19,14 @@
 - [cp](../commands/cp.md)、[mv](../commands/mv.md)、[rm](../commands/rm.md): 複製、移動、刪除；這裡沒有垃圾桶
 - [mkdir](../commands/mkdir.md): 建立資料夾
 - [grep](../commands/grep.md): 含有某個詞的行
-- [nano](../commands/nano.md): 就在這裡修改文字
+- [nano](../commands/nano.md): 就在這裡修改文字；也有[vi](../commands/vi.md)
 - [man](../commands/man.md): 命令的頁面：`man cp`
 
 ## 少打字
 
 - `Tab`補全名稱，按兩次顯示所有可能
 - `Up`調出上一個命令，`Ctrl+R`尋找更早的命令
+- `!!`代表上一個命令：`admin !!`以管理員身分再次執行它
 - `*`代表任意字元：`ls *.jpg`
 - 可以把檔案從「檔案」程式拖到終端機裡
 

@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c3a31ab. -->
+<!-- Translated from English page 98553190. -->
 
 # 终端
 
@@ -19,13 +19,14 @@
 - [cp](../commands/cp.md)、[mv](../commands/mv.md)、[rm](../commands/rm.md): 复制、移动、删除；这里没有回收站
 - [mkdir](../commands/mkdir.md): 创建文件夹
 - [grep](../commands/grep.md): 含有某个词的行
-- [nano](../commands/nano.md): 就在这里修改文本
+- [nano](../commands/nano.md): 就在这里修改文本；也有[vi](../commands/vi.md)
 - [man](../commands/man.md): 命令的页面：`man cp`
 
 ## 少打字
 
 - `Tab`补全名称，按两次显示所有可能
 - `Up`调出上一条命令，`Ctrl+R`查找更早的命令
+- `!!`代表上一条命令：`admin !!`以管理员身份再次运行它
 - `*`代表任意字符：`ls *.jpg`
 - 可以把文件从“文件”程序拖到终端里
 

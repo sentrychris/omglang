@@ -1,4 +1,4 @@
-<!-- Translated from English page cd50ace4. -->
+<!-- Translated from English page b5eb81be. -->
 
 # Kiedy coś nie działa
 
@@ -23,6 +23,13 @@ podczas uruchamiania komputera. Jeśli nie uruchamia się żaden z dwóch, [dysk
 
 Opróżnij kosz i sprawdź w programie [Miejsce na dysku](../programs/space.md), co jest duże. Dopóki nic się nie mieści, programy nie mogą
 zapisywać.
+
+## Pamięć jest pełna
+
+Programy i to, co jest w nich otwarte, potrzebują pamięci. Gdy zostaje jej mało, mówi o tym komunikat i wymienia
+program, który ma jej najwięcej: zamknij go albo coś z tego, co jest w nim otwarte. Gdy nie ma jej wcale, system
+kończy program, który ma jej najwięcej, a komunikat mówi, który to był. [Monitor systemu](../programs/monitor.md)
+pokazuje, ile ma każdy z nich.
 
 ## Brak sieci
 

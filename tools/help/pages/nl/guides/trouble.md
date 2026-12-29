@@ -1,4 +1,4 @@
-<!-- Translated from English page cd50ace4. -->
+<!-- Translated from English page b5eb81be. -->
 
 # Als er iets misgaat
 
@@ -24,6 +24,13 @@ ingedrukt terwijl de computer start om zelf te kiezen. Start geen van beide, dan
 
 Leeg de prullenbak, en kijk met [Schijfruimte](../programs/space.md) wat er groot is. Zolang er niets meer op past, kunnen
 programma’s niet opslaan.
+
+## Het geheugen is vol
+
+Programma’s en wat erin openstaat hebben geheugen nodig. Als er weinig over is, zegt een melding dat en
+noemt ze het programma dat het meeste heeft: sluit het, of iets van wat erin openstaat. Als er helemaal
+niets meer is, beëindigt het systeem het programma dat het meeste heeft, en een melding zegt welk dat was.
+De [systeemmonitor](../programs/monitor.md) toont hoeveel elk programma heeft.
 
 ## Geen netwerk
 

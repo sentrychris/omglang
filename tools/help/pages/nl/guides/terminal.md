@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c3a31ab. -->
+<!-- Translated from English page 98553190. -->
 
 # De terminal
 
@@ -23,13 +23,14 @@ meer: `ls -l Pictures` toont de map Pictures met groottes en datums.
   verplaatst, verwijdert; hier is geen prullenbak
 - [mkdir](../commands/mkdir.md): maakt een map
 - [grep](../commands/grep.md): regels waar een woord in staat
-- [nano](../commands/nano.md): verandert een tekst, hier ter plekke
+- [nano](../commands/nano.md): verandert een tekst, hier ter plekke; [vi](../commands/vi.md) is er ook
 - [man](../commands/man.md): de pagina over een opdracht: `man cp`
 
 ## Minder typen
 
 - `Tab` maakt een naam af, en twee keer laat zien wat er mogelijk is
 - `Up` haalt de vorige opdracht terug, `Ctrl+R` zoekt een oudere
+- `!!` staat voor de laatste opdracht: `admin !!` voert die nog eens uit als beheerder
 - `*` staat voor willekeurige letters: `ls *.jpg`
 - Bestanden kunt u uit het programma Bestanden naar de terminal slepen
 

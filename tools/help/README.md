@@ -44,6 +44,9 @@ A translation has the same path below the folder of its language:
 
 - Headings, paragraphs, lists, examples and links are the same as in the English
   page and in the same order. `code` stays as it is, also the names of keys.
+- A list of keys is shown in two columns when each line is `` - `Key`: `` with the
+  colon of ASCII, also in Japanese. Several keys have a comma of the language or a
+  short word between them (`` - `Up`、`Down`: ``, `` - `1` bis `6`: ``).
 - What stands on the screen is called as it is called there: look it up in
   [`tools/lang/data/`](../lang/README.md).
 - Then `omg tools/help/translate.omg --mark pages/de/guides/keys.md` writes at the top

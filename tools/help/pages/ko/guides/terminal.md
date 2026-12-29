@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c3a31ab. -->
+<!-- Translated from English page 98553190. -->
 
 # 터미널
 
@@ -21,13 +21,14 @@
   여기에는 휴지통이 없습니다
 - [mkdir](../commands/mkdir.md): 폴더를 만듭니다
 - [grep](../commands/grep.md): 어떤 낱말이 들어 있는 줄
-- [nano](../commands/nano.md): 바로 여기에서 글을 고칩니다
+- [nano](../commands/nano.md): 바로 여기에서 글을 고칩니다. [vi](../commands/vi.md)도 있습니다
 - [man](../commands/man.md): 명령에 대한 페이지. `man cp`
 
 ## 덜 입력하기
 
 - `Tab`은 이름을 채워 주고, 두 번 누르면 가능한 것을 보여 줍니다
 - `Up`은 바로 앞의 명령을 불러오고, `Ctrl+R`은 더 오래된 것을 찾습니다
+- `!!`는 마지막 명령을 대신합니다. `admin !!`는 그 명령을 관리자로 다시 실행합니다
 - `*`는 아무 글자나 대신합니다. `ls *.jpg`
 - 파일 프로그램에서 터미널로 파일을 끌어 올 수 있습니다
 

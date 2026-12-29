@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c3a31ab. -->
+<!-- Translated from English page 98553190. -->
 
 # 端末
 
@@ -19,13 +19,14 @@
 - [cp](../commands/cp.md)、[mv](../commands/mv.md)、[rm](../commands/rm.md): コピーする、移す、消す。ここにはごみ箱がない
 - [mkdir](../commands/mkdir.md): フォルダーを作る
 - [grep](../commands/grep.md): ある言葉を含む行
-- [nano](../commands/nano.md): その場で文章を書き換える
+- [nano](../commands/nano.md): その場で文章を書き換える。[vi](../commands/vi.md)もあります
 - [man](../commands/man.md): コマンドのページ。`man cp`
 
 ## 入力を減らす
 
 - `Tab`は名前を補い、二回押すと候補を表示します
 - `Up`は前のコマンドを呼び戻し、`Ctrl+R`はもっと前のものを探します
+- `!!`は最後のコマンドを表します。`admin !!`はそれを管理者としてもう一度実行します
 - `*`はどんな文字の並びにも当てはまります。`ls *.jpg`
 - 「ファイル」から端末へファイルをドラッグできます
 

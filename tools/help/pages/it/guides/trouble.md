@@ -1,4 +1,4 @@
-<!-- Translated from English page cd50ace4. -->
+<!-- Translated from English page b5eb81be. -->
 
 # Quando qualcosa non va
 
@@ -25,6 +25,13 @@ ripara il disco](install.md).
 
 Svuoti il cestino, e guardi con [Spazio su disco](../programs/space.md) che cosa è grande. Finché non ci sta più nulla, i programmi
 non possono salvare.
+
+## La memoria è piena
+
+I programmi e ciò che hanno aperto occupano memoria. Quando ne resta poca, un messaggio lo dice e nomina
+il programma che ne ha di più: lo chiuda, o chiuda qualcosa di ciò che vi è aperto. Quando non ne resta
+affatto, il sistema termina il programma che ne ha di più, e un messaggio dice quale era. Il
+[monitor di sistema](../programs/monitor.md) mostra quanta ne ha ciascuno.
 
 ## Niente rete
 

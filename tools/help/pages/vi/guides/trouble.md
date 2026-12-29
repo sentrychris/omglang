@@ -1,4 +1,4 @@
-<!-- Translated from English page cd50ace4. -->
+<!-- Translated from English page b5eb81be. -->
 
 # Khi có gì đó không ổn
 
@@ -21,6 +21,13 @@ Hãy khởi động lại lần nữa: sau một lần thử không thành công
 ## Đĩa đã đầy
 
 Dọn sạch thùng rác, và xem bằng [Dung lượng đĩa](../programs/space.md) cái gì lớn. Khi không còn chỗ trống, các chương trình không lưu được.
+
+## Bộ nhớ đã đầy
+
+Các chương trình và những gì đang mở trong đó cần bộ nhớ. Khi còn ít, một thông báo cho biết điều đó và nêu tên chương trình
+chiếm nhiều nhất: hãy đóng nó, hoặc đóng bớt những gì đang mở trong đó. Khi không còn chút nào, hệ thống kết thúc chương trình
+chiếm nhiều nhất, và một thông báo cho biết đó là chương trình nào. [Giám sát hệ thống](../programs/monitor.md) cho thấy mỗi
+chương trình chiếm bao nhiêu.
 
 ## Không có mạng
 

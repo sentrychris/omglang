@@ -16,9 +16,22 @@ link leads before you click on it.
 - `F7`: a caret in the page, for selecting text with `Shift` and the arrows. `H` goes to the
   next heading
 - `Ctrl+A`, `Ctrl+C`, `Ctrl+V`: selects everything, copies, pastes
+- `Ctrl+N`: another window; a click on a link with `Ctrl` opens it in one
 - `Ctrl+Q`: leaves
 
 Pull the mouse over a text to select it. Two clicks take a word, three a paragraph.
+
+## Files, bookmarks and history
+
+- `Ctrl+S`: saves the page. What the browser cannot show is saved by itself, in your folder
+  for downloads
+- `Ctrl+J`: the files that you have saved
+- `Ctrl+D`: a bookmark for this page, like the star beside the address
+- `Ctrl+B`: your bookmarks
+- `Ctrl+H`: where you have been. One page can be forgotten there, or everything
+
+The browser remembers the pages of the last 90 days, and who has logged in somewhere
+stays logged in. A private window, `Ctrl+Shift+N`, keeps nothing of that when it closes.
 
 ## Before you type a password
 
@@ -26,6 +39,8 @@ The browser checks who a server is and speaks with it in secret, but nobody
 outside of the project has looked at how it does that. Do not log in with it where
 a stolen password would hurt you.
 
-Cookies are forgotten when it closes. Many pages can be read, and few look exactly
-as in other browsers: letters that pages bring along, pictures in SVG and WebP,
-and videos are missing. It cannot save files yet.
+## What is missing
+
+Many pages look as in other browsers, but not all. There are no tabs, and no videos
+or sound on pages. What a page shows from another page inside of a frame, such as a
+map, stays empty.

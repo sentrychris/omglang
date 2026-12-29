@@ -1,4 +1,4 @@
-<!-- Translated from English page cd50ace4. -->
+<!-- Translated from English page b5eb81be. -->
 
 # Quand quelque chose ne va pas
 
@@ -27,6 +27,13 @@ Si aucun des deux ne démarre, [une clé USB répare le disque](install.md).
 
 Videz la corbeille, et regardez avec [Espace disque](../programs/space.md) ce qui est gros. Tant
 qu’il n’y a plus de place, les programmes ne peuvent rien enregistrer.
+
+## La mémoire est pleine
+
+Les programmes et ce qu’ils ont d’ouvert ont besoin de mémoire. Quand il en reste peu, un message le dit
+et nomme le programme qui en a le plus : fermez-le, ou fermez une partie de ce qui y est ouvert. Quand il
+n’en reste plus du tout, le système arrête le programme qui en a le plus, et un message dit lequel c’était.
+Le [moniteur système](../programs/monitor.md) montre combien chacun en a.
 
 ## Pas de réseau
 

@@ -1,4 +1,4 @@
-<!-- Translated from English page cd50ace4. -->
+<!-- Translated from English page b5eb81be. -->
 
 # Cuando algo va mal
 
@@ -25,6 +25,13 @@ ninguno de los dos, [una memoria USB repara el disco](install.md).
 
 Vacíe la papelera, y mire con [Espacio en disco](../programs/space.md) qué es grande. Mientras no quepa nada,
 los programas no pueden guardar.
+
+## La memoria está llena
+
+Los programas y lo que tienen abierto necesitan memoria. Cuando queda poca, un mensaje lo dice y nombra
+el programa que más tiene: ciérrelo, o cierre algo de lo que hay abierto en él. Cuando no queda nada, el
+sistema termina el programa que más tiene, y un mensaje dice cuál era. El
+[monitor del sistema](../programs/monitor.md) muestra cuánta tiene cada uno.
 
 ## No hay red
 

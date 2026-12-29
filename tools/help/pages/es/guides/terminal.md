@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c3a31ab. -->
+<!-- Translated from English page 98553190. -->
 
 # El terminal
 
@@ -24,13 +24,14 @@ Esos son los nombres de sus archivos. Una orden es una palabra, y lo que va detr
   borra; aquí no hay papelera
 - [mkdir](../commands/mkdir.md): crea una carpeta
 - [grep](../commands/grep.md): las líneas que contienen una palabra
-- [nano](../commands/nano.md): cambia un texto, aquí mismo
+- [nano](../commands/nano.md): cambia un texto, aquí mismo; también está [vi](../commands/vi.md)
 - [man](../commands/man.md): la página de una orden: `man cp`
 
 ## Escribir menos
 
 - `Tab` completa un nombre, y dos veces muestra lo que es posible
 - `Up` trae la orden anterior, `Ctrl+R` busca una más antigua
+- `!!` vale por la última orden: `admin !!` la ejecuta otra vez como administrador
 - `*` vale por cualquier conjunto de letras: `ls *.jpg`
 - Se pueden arrastrar archivos desde el programa Archivos al terminal
 
