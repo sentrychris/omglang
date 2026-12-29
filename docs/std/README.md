@@ -33,7 +33,7 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/math`](math.md) | More to calculate with. |
 | [`std/random`](random.md) | Numbers, choices and words that nobody can foresee. |
 | [`std/regex`](regex.md) | Searching texts for a pattern. |
-| [`std/bytes`](bytes.md) | Binary encoding, endianness, and byte-list toolkit. |
+| [`std/bytes`](bytes.md) | Bytes as text (hex, Base64), and numbers in files and packets. |
 
 ## Files, programs and the terminal
 
@@ -57,11 +57,11 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 
 | Module | What it is for |
 | --- | --- |
-| [`std/json`](json.md) | RFC 8259 JSON parser, serializer, and pretty-printer. |
-| [`std/csv`](csv.md) | RFC 4180 CSV / TSV parser and serializer. |
-| [`std/toml`](toml.md) | Pure-OMG TOML configuration parser and serializer. |
+| [`std/json`](json.md) | Reading and writing JSON (RFC 8259). |
+| [`std/csv`](csv.md) | Tables as text, as spreadsheets save and open them (CSV, RFC 4180). |
+| [`std/toml`](toml.md) | Settings that people write by hand (TOML 1.0). |
 | [`std/url`](url.md) | Addresses of the web, taken apart and put together. |
-| [`std/crypto`](crypto.md) | Cryptographic hashing, HMAC, CRC-32, FNV-1a, and constant-time equality. |
+| [`std/crypto`](crypto.md) | Checksums, and proof that a message is from somebody who knows a secret. |
 
 ## Windows
 
