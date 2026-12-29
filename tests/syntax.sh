@@ -406,6 +406,23 @@ assert_eq "an error in --eval" "  1:10 | emit 1 + )" \
 assert_eq "an error in the REPL" "  hint: ':=' gives a variable a value, '==' compares" \
     "$(printf 'x = 1\n' | "$OMG_NATIVE" 2>&1 | tr -d '\r' | grep hint)"
 
+# Editors on Windows write U+FEFF at the beginning of a file, and PowerShell files in UTF-16.
+printf '\xef\xbb\xbf;;;omg\nproc f() { return 7 }\n' > "$TMPDIR_TEST/begin_module.omg"
+printf '\xef\xbb\xbfimport "begin_module.omg" as m\nemit m.f()\n' > "$TMPDIR_TEST/begin.omg"
+printf '\xef\xbb\xbfemit 1 +* 2\n' > "$TMPDIR_TEST/begin_wrong.omg"
+printf '\xef\xbb\xbfemit nam\n' > "$TMPDIR_TEST/begin_name.omg"
+printf '\xff\xfe;\0;\0;\0' > "$TMPDIR_TEST/begin_utf16.omg"
+assert_eq "a file that begins with U+FEFF, and one in UTF-16" "7
+7
+  1:9 | emit 1 +* 2
+      |         ^
+  1:6 | emit nam
+      |      ^^^
+  hint: this file is in UTF-16; save it as UTF-8" \
+    "$({ "$OMG_NATIVE" "$TMPDIR_TEST/begin.omg"; "$OMG_NATIVE" --vm "$TMPDIR_TEST/begin.omg"
+        for one in wrong name; do "$OMG_NATIVE" "$TMPDIR_TEST/begin_$one.omg" 2>&1 | sed -n 2,3p; done
+        "$OMG_NATIVE" "$TMPDIR_TEST/begin_utf16.omg" 2>&1 | sed -n '/hint/p'; } | LC_ALL=C tr -d '\r\357\273\277')"
+
 section "Syntax: hints for people who know another language"
 
 # In tests/fixtures/hints.txt what they write, and below it what they are told: behind
