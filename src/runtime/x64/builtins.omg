@@ -204,19 +204,128 @@ proc bi_bytes_to_string(t, v) {
 }
 
 # Does a character of the text of n bytes at p end at byte `end`, seen
-# from `at`, where one starts? In UTF-8 it does wherever a word was found.
+# from `at`, where one starts? In UTF-8 it does wherever a word was found. A few
+# bytes tell: one that goes on (10xxxxxx) belongs to the last three before it, or is
+# a character of its own.
 proc rt_ends_whole(p, n, at, end) {
     if end >= n or (__peek8(p + end) & 192) != 128 {
         return 1
     }
-    loop at < end {
-        at := at + rt_utf8_len(p + at, n - at)
+    alloc back := end - 1
+    loop back > at and back > end - 4 and (__peek8(p + back) & 192) == 128 {
+        back := back - 1
     }
-    return at == end
+    loop back < end {
+        back := back + rt_utf8_len(p + back, n - back)
+    }
+    return back == end
 }
 
 alloc ONES := 72340172838076673              # 1 in each of eight bytes
 
+# How many of the m bytes at a and b are the same before one is not, in steps of
+# eight; m if all are. There are eight or more.
+proc rt_same_bytes(a, b, m) {
+    alloc last := m - 8
+    alloc i := 0
+    loop i < last {
+        if __peek64(a + i) != __peek64(b + i) { return i }
+        i := i + 8
+    }
+    return __peek64(a + last) == __peek64(b + last) ? m : last
+}
+
+# Do characters of the text begin at byte `at` and end at `end`? One begins at `begins`.
+proc rt_is_word(p, n, begins, at, end) {
+    if (__peek8(p + at) & 192) == 128 and rt_ends_whole(p, n, begins, at) == 0 { return 0 }
+    return rt_ends_whole(p, n, at, end)
+}
+
+# The first place from `from` on where the m bytes at `what` stand in the n bytes at p, or -1.
+# m is not 0. `begins` is -1, or a place at which a character of a text begins, and then one has
+# to begin where the word does and one to end behind it.
+#
+# This is the two-way method (Crochemore and Perrin, 1991), which looks at no byte of
+# the text more than twice and needs no memory. The word is cut in two where no shorter
+# piece repeats on both sides. First the right part is compared from left to right: where a byte
+# is another one the word moves on behind it. Then the left part: where that is not the same
+# the word moves on by its period.
+proc rt_find_hard(p, n, from, what, m, begins) {
+    alloc cut := rt_last_suffix(what, m, 0)
+    alloc period := rt_period
+    alloc other := rt_last_suffix(what, m, 1)
+    if other > cut { cut := other } else { rt_period := period }
+    period := rt_period
+    alloc pos := from
+    alloc limit := n - m
+    # Does the whole word have that period? Then what was the same on the left of the next place
+    # is known: so many bytes.
+    alloc known := 0
+    alloc keeps := 1
+    alloc i := 0
+    loop i < cut {
+        if __peek8(what + i) != __peek8(what + i + period) {
+            keeps := 0
+            period := (cut > m - cut ? cut : m - cut) + 1
+            break
+        }
+        i := i + 1
+    }
+    loop pos <= limit {
+        i := cut > known ? cut : known
+        alloc at := p + pos
+        loop i < m and __peek8(what + i) == __peek8(at + i) { i := i + 1 }
+        if i < m {
+            pos := pos + i - cut + 1
+            known := 0
+            continue
+        }
+        i := cut
+        loop i > known and __peek8(what + i - 1) == __peek8(at + i - 1) { i := i - 1 }
+        if i <= known and (begins < 0 or rt_is_word(p, n, begins, pos, pos + m)) { return pos }
+        pos := pos + period
+        if keeps { known := m - period }
+    }
+    return -1
+}
+
+# Where the last suffix of the m bytes at p begins, in the order of an alphabet, or with
+# `turned` of the same one backwards. Its period is in rt_period.
+alloc rt_period := 0
+
+proc rt_last_suffix(p, m, turned) {
+    alloc best := 0
+    alloc at := 1
+    alloc k := 0
+    alloc period := 1
+    loop at + k < m {
+        alloc a := __peek8(p + at + k)
+        alloc b := __peek8(p + best + k)
+        if a == b {
+            k := k + 1
+            if k == period {
+                at := at + period
+                k := 0
+            }
+        } elif a < b and turned == 0 or a > b and turned != 0 {
+            at := at + k + 1
+            k := 0
+            period := at - best
+        } else {
+            best := at
+            at := best + 1
+            k := 0
+            period := 1
+        }
+    }
+    rt_period := period
+    return best
+}
+
+# Most places are passed over because the first bytes are others. Where many begin like
+# `sub` and go on like it for long, comparing would take the length of the one times that
+# of the other. As soon as it has cost more than going over the text twice, rt_find_hard
+# goes on.
 proc rt_str_find(s, sub, start) {
     rt_tag := T_INT
     alloc n := __peek64(s + S_CHARS)
@@ -229,42 +338,26 @@ proc rt_str_find(s, sub, start) {
     if start > n {
         return -1
     }
-    alloc sub_bytes := __peek64(sub + S_BYTES)
-    if sub_bytes == 0 {
+    alloc m := __peek64(sub + S_BYTES)
+    if m == 0 {
         return start
     }
-    alloc s_bytes := __peek64(s + S_BYTES)
-    alloc start_byte := rt_str_offset(s, start)
-    if sub_bytes > s_bytes - start_byte {
-        return -1
-    }
-    alloc s_data := s + S_DATA
-    alloc sub_data := sub + S_DATA
-    alloc first := __peek8(sub_data)
-    alloc limit := s_bytes - sub_bytes
-    alloc pos := start_byte
-    if (first & 192) == 128 and n != s_bytes {
-        # Not UTF-8. Such a byte may stand inside of a character too, so
-        # go by characters.
-        loop pos <= limit {
-            if __memcmp(s_data + pos, sub_data, sub_bytes) == 0 {
-                if rt_ends_whole(s_data, s_bytes, pos, pos + sub_bytes) {
-                    return start
-                }
-            }
-            pos := pos + rt_utf8_len(s_data + pos, s_bytes - pos)
-            start := start + 1
-        }
-        return -1
-    }
+    alloc bytes := __peek64(s + S_BYTES)
+    alloc from := rt_str_offset(s, start)
+    alloc p := s + S_DATA
+    alloc what := sub + S_DATA
+    alloc first := __peek8(what)
     alloc eight := first * ONES
-    alloc two := sub_bytes == 1 ? 0 : __peek16(sub_data)
+    alloc two := m == 1 ? 0 : __peek16(what)
+    alloc limit := bytes - m
+    alloc pos := from
+    alloc spent := -1000
     loop pos <= limit {
-        if pos + 8 <= s_bytes {
+        if pos + 8 <= bytes {
             # Eight at a time. A byte that is the first one makes a zero in
             # `other`, and taking 1 from a zero sets its highest bit; the lowest
             # of these bits is right, and the ones below it are counted.
-            alloc other := __peek64(s_data + pos) ^ eight
+            alloc other := __peek64(p + pos) ^ eight
             alloc found := (other - ONES) & (other ^ -1) & HIGH_BITS
             if found == 0 {
                 pos := pos + 8
@@ -272,24 +365,29 @@ proc rt_str_find(s, sub, start) {
             }
             pos := pos + __lsr((((found & (0 - found)) - 1) & ONES) * ONES, 56) - 1
             if pos > limit { return -1 }
-        } elif __peek8(s_data + pos) != first {
+        } elif __peek8(p + pos) != first {
             pos := pos + 1
             continue
         }
-        if sub_bytes == 1 or (__peek16(s_data + pos) == two and __memcmp(s_data + pos, sub_data, sub_bytes) == 0) {
-            if n == s_bytes {
-                return pos
-            }
-            if rt_ends_whole(s_data, s_bytes, pos, pos + sub_bytes) {
-                # What is there will probably be looked at next.
-                start := start + rt_utf8_count(s_data + start_byte, pos - start_byte)
-                rt_place_set(s, start, pos)
-                return start
+        if m == 1 or __peek16(p + pos) == two {
+            alloc same := m
+            if m >= 8 { same := rt_same_bytes(p + pos, what, m) } elif m > 2 and __memcmp(p + pos, what, m) != 0 { same := 0 }
+            if same == m and (n == bytes or rt_is_word(p, bytes, from, pos, pos + m)) { break }
+            spent := spent + same
+            if spent > (pos - from) * 2 {
+                pos := rt_find_hard(p, bytes, pos + 1, what, m, n == bytes ? -1 : from)
+                if pos < 0 { return -1 }
+                break
             }
         }
         pos := pos + 1
     }
-    return -1
+    if pos > limit { return -1 }
+    if n == bytes { return pos }
+    # What is there will probably be looked at next.
+    start := start + rt_utf8_count(p + from, pos - from)
+    rt_place_set(s, start, pos)
+    return start
 }
 
 proc bi_str_find_2(st, s, subt, sub) {
