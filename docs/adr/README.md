@@ -54,4 +54,5 @@ replaced it.
 | [45](0045-a-program-gives-up-its-rights.md) | A program gives up all its rights at once, or none | accepted; built, not on Windows |
 | [46](0046-programs-for-everybody.md) | Programs for everybody: fetched by a person, checked by root, built by a user that nobody is | accepted; built |
 | [47](0047-pictures-in-shared-memory.md) | Large pictures lie in memory that the program and the window server share | accepted; built |
+| [49](0049-pages-without-rights.md) | A page runs in a process without rights | accepted; built, on Windows without the lock |
 | [50](0050-what-strangers-send-has-no-rights.md) | What strangers send over Wi-Fi is read by a program without rights | accepted; built |

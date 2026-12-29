@@ -1,6 +1,6 @@
 # git
 
-git, written in OMG: 119 commands, which read and write the same repositories
+git, written in OMG: 121 commands, which read and write the same repositories
 as the git that everybody uses and print the same for the same questions. It
 is one program, `git`, in [`tools/unix`](../unix/README.md). How it is used is in
 the help: [git](../help/pages/en/commands/git.md), `git help -a` for all commands and
@@ -30,13 +30,14 @@ Nothing of git's source or tests is in this repository.
 | [`difference.omg`](difference.omg), [`patch.omg`](patch.omg), [`combined.omg`](combined.omg), [`merges.omg`](merges.omg), [`three.omg`](three.omg) | showing changes, those of merges too |
 | [`pretty.omg`](pretty.omg), [`graph.omg`](graph.omg), [`dates.omg`](dates.omg) | how a commit is printed |
 | [`merging.omg`](merging.omg), [`sequence.omg`](sequence.omg), [`steps.omg`](steps.omg) | merging; rebase and cherry-pick, which stop and go on |
+| [`quarantine.omg`](quarantine.omg) | where what is pushed waits until it may stay |
 | [`signing.omg`](signing.omg), [`titles.omg`](titles.omg) | signatures of commits and tags; what a merge says about itself |
 | [`talk.omg`](talk.omg), [`web.omg`](web.omg), [`serving.omg`](serving.omg), [`receiving.omg`](receiving.omg), [`sending.omg`](sending.omg), [`fetching.omg`](fetching.omg) | other computers: over ssh, http, https and folders; both sides |
 | [`importing.omg`](importing.omg), [`exporting.omg`](exporting.omg), [`mails.omg`](mails.omg), [`applying.omg`](applying.omg) | streams, mails and patches |
 
 ## How it was compared
 
-`tests/run.sh git` plays 67 scripts with about 730 lines and compares what
+`tests/run.sh git` plays 72 scripts with about 760 lines and compares what
 is printed and what is left behind with what git 2.43.0 did. `NAME.differs`
 beside a script is where ours says something else on purpose.
 
@@ -66,20 +67,51 @@ too old, a revoked one, two signatures at once. Three things are different:
 - `git log` goes on after a commit with a signature of a kind that nobody knows.
 - `fast-export` finds signatures of all three kinds in tags, not only those of `gpg`.
 
+## For others
+
+`git daemon` ([`daemon.omg`](commands/daemon.omg)) answers `git://`. One program
+listens and starts itself once more for each connection; that one reads what is
+wanted, looks whether it may be had, and starts `upload-pack`, `receive-pack` or
+`upload-archive`. `git shell` ([`shell.omg`](commands/shell.omg)) is a shell for
+people who may use git on a computer and nothing else.
+
+Started by the name `git-upload-pack`, `git-receive-pack`, `git-upload-archive` or
+`git-shell`, the program is that command. The git of another computer asks for these
+names through ssh, so OMG OS has links for them. Elsewhere:
+
+```sh
+for name in git-upload-pack git-receive-pack git-upload-archive git-shell; do ln -s git $name; done
+```
+
+What is pushed lies in `objects/tmp_objdir-...` until the hook `pre-receive` has said
+yes ([`quarantine.omg`](quarantine.omg)). When it says no, nothing of it stays. A hook
+sees both the new objects and the old ones, and cannot change branches meanwhile.
+
+Different from git 2.43 on purpose:
+
+- A connection that says nothing for 60 seconds is closed; there `--init-timeout` is
+  without end when it is not given.
+- When all places are taken, whoever has most connections that have not said yet what
+  they want loses one of them.
+- A folder in the list can end with `/`.
+- `--detach` says when it cannot listen, instead of ending in silence.
+- `--syslog` needs the program `logger`, which OMG OS does not have. There a service
+  prints to its own log.
+- `--user` is for what answers. What listens stays who it was.
+
 ## What is not there
 
 - **Signatures with an agent.** `user.signingKey = key::...` and
   `gpg.ssh.defaultKeyCommand` hand a key to `ssh-keygen -U`, which only
   OpenSSH's has: ours knows no agent.
-- **Commands:** `bugreport`, `commit-graph`, `daemon`, `diagnose`, `fetch-pack`,
+- **Commands:** `bugreport`, `commit-graph`, `diagnose`, `fetch-pack`,
   `filter-branch`, `fsmonitor`, `http-push`, `imap-send`, `instaweb`,
   `merge-index`, `merge-one-file`, `multi-pack-index`, `pack-redundant`,
-  `quiltimport`, `scalar`, `send-email`, `send-pack`, `shell`, `subtree`.
+  `quiltimport`, `scalar`, `send-email`, `send-pack`, `subtree`.
 - **Servers and the network:** protocol version 0 and 2 (1 is taken for 0),
   only the "smart" way over http, passwords only as Basic, no certificates of the
   client; the certificate of a server is always checked, whatever
-  `http.sslVerify` says. Fetching with `--filter` gets everything. A push that
-  is refused leaves its objects until the next `gc`. `http.extraHeader`,
+  `http.sslVerify` says. Fetching with `--filter` gets everything. `http.extraHeader`,
   `http.userAgent`, `http.followRedirects` and `credential.useHttpPath` do nothing.
 - **Files that only make it faster** are read past and never written: the
   commit graph, bitmaps, `.rev` files, indexes over several packs. The index
@@ -89,7 +121,7 @@ too old, a revoked one, two signatures at once. Three things are different:
 - `core.ignoreStat` does nothing; `info/grafts` is only read by `replace
   --convert-graft-file`; patterns for the names of functions are our own, so
   the text after `@@` can differ; no `-s subtree`; no `cat-file --use-mailmap`,
-  `grep -O`, `branch --recurse-submodules`, `clone --bundle-uri`.
+  `rev-parse --parseopt`, `grep -O`, `branch --recurse-submodules`, `clone --bundle-uri`.
 - An option that is not there is refused with exit code 129. Options that are
   only about speed are taken and do nothing.
 
