@@ -1,0 +1,303 @@
+;;;omg
+
+# tools/mail/lib/store.omg: the mails of an account as they are kept on this computer
+#
+#     alloc b := store.Box("9f31c2a7")              # the account's folder; made when it is not there
+#     for f in b.folders() { emit f.name, f.unseen }
+#     alloc l := b.list("INBOX")                    # a keep.Store: UID as text -> what is known of it
+#     emit b.mail("INBOX", 17)                      # the whole mail as bytes, or none
+#     b.ask({do: "mark", folder: "INBOX", uids: [17], flags: ["\\Seen"], on: true})
+#
+# In ~/.local/share/omg/mail/<account>/:
+#
+#     folders.*            keep.Store: path of a folder -> what is known of it
+#     todo.*               keep.Store: what the server still has to be told, in its order
+#     out/                 mails that are to be sent: NAME.eml and NAME.json
+#     f/<sum of the path>/list.*              keep.Store: its mails
+#     f/<sum of the path>/<UID // 1000>/<UID>.eml   those that were fetched
+#
+# Two programs work with it at the same time: the window (or a command), and the postman,
+# who is the only one that talks to servers. What the window changes, it changes here at once,
+# and writes down in `todo` what the server has to be told; the postman does that when there
+# is a line, and then changes here what the server says. All of it can be thrown away, but for
+# `todo` and `out`: the server has everything else.
+#
+# What is known of a mail: {f: flags, s: bytes, d: its moment in ms, w: from, t: to and cc, each
+# as [[name, address]], b: subject, i: its id, r: ids of those that it answers, a: are there files}
+
+import "message.omg" as message
+import "../../lib/keep.omg" as keep
+import "std/crypto" as crypto
+import "std/files" as files
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+
+proc place() {
+    alloc own := env_get("OMG_MAIL") ?? ""
+    if own != "" { return own }
+    alloc base := env_get("XDG_DATA_HOME") ?? ""
+    if base != "" { return path.join(base, "omg/mail") }
+    alloc home := env_get("HOME") ?? ""
+    return home == "" ? "" : path.join(home, ".local/share/omg/mail")
+}
+
+# Folders that only their owner can look into.
+proc make_all(dir) {
+    if dir == "" or dir == "/" or is_dir(dir) { return none }
+    make_all(path.dirname(dir))
+    try { keep.in_private(proc() { make_dir(dir) }) } except e { if not is_dir(dir) { raise(f"{dir} cannot be made: {e}") } }
+    return none
+}
+
+# A file that only its owner can read, whole or not at all.
+proc save(file, data) {
+    keep.in_private(proc() { files.save(file, data) })
+    return none
+}
+
+proc whole(file) {
+    alloc h := file_open(file, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
+
+proc cut(text, most) { return length(text) > most ? text[:most] : text }
+
+# What the list shows of a mail, from its header. `m` is what imap.omg gives.
+proc entry_of(m) {
+    alloc h := message.read(m.head)
+    alloc ids := []
+    for x in message.ids(message.header(h, "References")) { append(ids, x) }
+    for x in message.ids(message.header(h, "In-Reply-To")) { if not (x in ids) { append(ids, x) } }
+    if length(ids) > 12 { ids := [ids[0], *ids[-11:]] }
+    alloc own := message.ids(message.header(h, "Message-ID"))
+    alloc kind := message.with_params(message.header(h, "Content-Type"))
+    alloc whom := message.people(h, "To") + message.people(h, "Cc")
+    alloc when := message.moment(h)
+    alloc came := has_key(m, "came") ? m.came : none
+    # nobody has written a mail tomorrow
+    if when == none or came != none and when > came + 86_400_000 { when := came ?? 0 }
+    return {
+        f: m.flags, s: m.size, d: when, w: short_people(message.people(h, "From"), 3), t: short_people(whom, 30), b: cut(message.said(h, "Subject"), 500),
+        i: own == [] ? "" : own[0], r: ids, a: str.to_lower(kind[0]) == "multipart/mixed"
+    }
+}
+proc short_people(list, most) { return [[cut(p.name, 200), cut(p.address, 300)] for p in list[:most]] }
+
+class Box {
+    proc init(name) {
+        self.name := name
+        self.dir := path.join(place(), name)
+        make_all(path.join(self.dir, "out"))
+        make_all(path.join(self.dir, "f"))
+        self.about := keep.Store(self.dir, "folders")
+        self.todo := keep.Store(self.dir, "todo")
+        self.lists := {}
+        self.last := 0
+    }
+
+    # === folders =============================================================
+
+    # {path, name, use, may_open, sign, count, unseen, valid, changed, all}: `all` says whether
+    # everything that the server has is known.
+    proc folders() {
+        self.about.look()
+        return [self.about.get(p) for p in self.about.names()]
+    }
+    proc folder(p) { return self.about.get(p) }
+    proc note(p, what) {
+        self.about.look()
+        self.about.put(p, {**(self.about.get(p) ?? {}), **what})
+        self.about.save()
+    }
+    # The one that has this use ("trash"), or none.
+    proc used_as(use) {
+        for p in self.about.names() {
+            alloc f := self.about.get(p)
+            if f.use == use and f.may_open { return f }
+        }
+        return none
+    }
+    proc dir_of(p) { return path.join(self.dir, "f/" + crypto.sha256_hex(p)[:24]) }
+
+    # What the server has, as imap.folders() says it: new ones come, and gone ones go with
+    # all that was kept of them.
+    proc take_folders(list) {
+        alloc there := {}
+        for f in list {
+            there[f.path] := true
+            alloc was := self.about.get(f.path)
+            alloc now := {count: 0, unseen: 0, valid: 0, changed: none, all: false, next: 0, **(was ?? {}), **f}
+            if was != now { self.about.put(f.path, now) }
+        }
+        for p in self.about.names() {
+            if has_key(there, p) { continue }
+            self.about.drop(p)
+            self.forget(p)
+        }
+        self.about.save()
+    }
+
+    # Nothing is known any more of the mails in a folder.
+    proc forget(p) {
+        if has_key(self.lists, p) {
+            self.lists[p].close()
+            dict_delete(self.lists, p)
+        }
+        if is_dir(self.dir_of(p)) { files.remove_tree(self.dir_of(p)) }
+    }
+
+    # === mails ===============================================================
+
+    proc list(p) {
+        if not has_key(self.lists, p) {
+            make_all(self.dir_of(p))
+            self.lists[p] := keep.Store(self.dir_of(p), "list")
+        }
+        return self.lists[p]
+    }
+    proc file_of(p, uid) { return path.join(self.dir_of(p), f"{uid // 1000}/{uid}.eml") }
+    proc has(p, uid) { return file_exists(self.file_of(p, uid)) }
+    proc mail(p, uid) {
+        try { return whole(self.file_of(p, uid)) } except e { return none }
+    }
+    proc put(p, uid, b) {
+        alloc file := self.file_of(p, uid)
+        make_all(path.dirname(file))
+        save(file, b)
+    }
+    proc remove(p, uid) { try { file_remove(self.file_of(p, uid)) } except e { } }
+
+    # How many there are and how many nobody has read, from what is known here.
+    proc count(p) {
+        alloc l := self.list(p)
+        l.look()
+        alloc unseen := 0
+        alloc count := 0
+        for k in l.names() {
+            alloc f := l.get(k).f
+            if "\\Deleted" in f { continue }
+            count += 1
+            if not ("\\Seen" in f) { unseen += 1 }
+        }
+        self.note(p, {count: count, unseen: unseen})
+    }
+
+    # === what the server has to be told ======================================
+
+    # {do: "mark", folder, uids, flags, on}, {do: "move", folder, uids, to}, {do: "drop", folder,
+    # uids}, {do: "put", folder, file, flags}. It is done here at once.
+    proc ask(what) {
+        alloc now := time_ms()          # time of day: the order also counts after a new start
+        if now <= self.last { now := self.last + 1 }
+        self.last := now
+        self.todo.put(f"{now:016}-{list_join([f"{x:02x}" for x in random_bytes(3)], "")}", what)
+        self.todo.save()
+        if what["do"] == "put" { return none }
+        alloc l := self.list(what.folder)
+        l.look()
+        for uid in what.uids {
+            alloc e := l.get(f"{uid}")
+            if e == none { continue }
+            if what["do"] == "mark" { l.put(f"{uid}", {**e, f: with_flags(e.f, what.flags, what.on)}) } else { l.drop(f"{uid}") }
+        }
+        l.save()
+        self.count(what.folder)
+        return none
+    }
+    # [[name, what]] in the order in which it was asked.
+    proc open_tasks() {
+        self.todo.look()
+        alloc names := sorted(self.todo.names())
+        return [[n, self.todo.get(n)] for n in names]
+    }
+    proc done(name) {
+        self.todo.drop(name)
+        self.todo.save()
+    }
+
+    # === mails to be sent ====================================================
+
+    # `mail` is what is sent, `copy` what is kept (with the people of "Bcc"). `more` is written
+    # down with it: {then: [...]} is what ask() gets when it has gone out.
+    proc send(from, to, mail, copy, more) {
+        alloc name := list_join([f"{x:02x}" for x in random_bytes(8)], "")
+        alloc at := path.join(self.dir, "out/" + name)
+        save(at + ".eml", mail)
+        save(at + ".copy", copy)
+        # whoever sees this one has the other two
+        save(at + ".json", json.stringify({from: from, to: to, state: "waits", why: "", when: time_ms(), **more}))      # time of day: when it was sent
+        return name
+    }
+    # [{name, from, to, state, why, when}]: a state is "waits", "goes" (it is being handed over
+    # right now), "refused" (why says what the server said) or "unsure".
+    proc out() {
+        alloc list := []
+        for file in read_dir(path.join(self.dir, "out")) {
+            if not str.ends_with(file, ".json") and not str.ends_with(file, ".goes") { continue }
+            alloc o := self.out_one(file[:-5])
+            if o != none { append(list, o) }
+        }
+        return list_by(list, proc(o) { return o.when })
+    }
+    proc out_file(name, end) { return path.join(self.dir, f"out/{name}.{end}") }
+    proc out_one(name) {
+        for end in ["json", "goes"] {
+            try {
+                alloc o := {name: name, **json.parse(read_file(self.out_file(name, end)))}
+                if end == "goes" { o.state := "goes" }
+                return o
+            } except e { }
+        }
+        return none
+    }
+    proc out_mail(name, copy) { return whole(self.out_file(name, copy ? "copy" : "eml")) }
+    # Only one can have it: whoever gives the file its other name. False when it is gone.
+    proc out_claim(name) {
+        try { file_rename(self.out_file(name, "json"), self.out_file(name, "goes")) } except e { return false }
+        return true
+    }
+    # What became of one that was claimed.
+    proc out_state(name, state, why) {
+        alloc o := self.out_one(name)
+        if o == none { return none }
+        dict_delete(o, "name")
+        save(self.out_file(name, "goes"), json.stringify({**o, state: state, why: why}))
+        file_rename(self.out_file(name, "goes"), self.out_file(name, "json"))
+        return none
+    }
+    # It is sent, or nobody wants to send it any more. The copy can still be needed.
+    proc out_gone(name, copy) { for end in ["json", "goes", "eml", *(copy ? ["copy"] : [])] { try { file_remove(self.out_file(name, end)) } except e { } } }
+
+    proc close() {
+        self.about.close()
+        self.todo.close()
+        for p, l in self.lists { l.close() }
+        self.lists := {}
+    }
+}
+
+proc with_flags(has, flags, on) {
+    alloc out := [f for f in has if not (f in flags)]
+    return on ? out + flags : out
+}
+
+proc list_by(list, key) {
+    if length(list) < 2 { return list }
+    alloc a := list_by(list[:length(list) // 2], key)
+    alloc b := list_by(list[length(list) // 2:], key)
+    alloc out := []
+    alloc i := 0
+    alloc j := 0
+    loop i < length(a) or j < length(b) {
+        if j >= length(b) or i < length(a) and key(a[i]) <= key(b[j]) {
+            append(out, a[i])
+            i += 1
+        } else {
+            append(out, b[j])
+            j += 1
+        }
+    }
+    return out
+}
+proc sorted(list) { return list_by(list, proc(x) { return x }) }
