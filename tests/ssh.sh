@@ -246,6 +246,9 @@ ssh_begin small "LoginGraceTime 2" "MaxStartups 6"
 assert_eq "ten who say nothing from one address" "3 taken, and not for long" "$(within 60 "$W/helper" silent "$PORT" 10)"
 assert_eq "and then others get in again" "in" "$($T -p "$PORT" 127.0.0.1 'echo in' < /dev/null 2> /dev/null)"
 kill $SSH_PID
+# The work for a password grows with the square of its length. Who cannot read /etc/shadow
+# takes none, and ends the connection.
+assert_eq "a password of 25,000 letters keeps nobody busy" "soon" "$(within 60 "$W/helper" password "$HERE" 25000 | sed 's/.*, //')"
 assert_eq "150 who say broken things" "some got in" "$(within 300 "$W/helper" broken "$HERE" "$W/one" 1 150)"
 # On a busy computer some of them are still busy with the last words of those. While they are,
 # nobody else from this address gets in.
