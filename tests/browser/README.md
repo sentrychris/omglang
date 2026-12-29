@@ -152,6 +152,11 @@ Where the expected answers come from:
 | `login.script` | a user whom servers ask for a name and a password: wrong ones, right ones, none, another window, going elsewhere; what the server heard | by hand |
 | `pointing.script`, `pages/js/pointing.html` | the mouse over a menu that opens, buttons, a field, a slider that catches it. F8 asks for the events since the last report | Chromium on Linux, with the same steps. Chrome on Windows sends `contextmenu` after `auxclick` |
 | `trouble.script`, `pages/js/trouble.html` | a user who goes elsewhere, types and closes windows while files come, and pages that want more than they may have | by hand; each step is a mistake that a review has found |
+| `lies.sh`, `liar.omg`, `lying.script`, `pages/js/lies/` | what a page gets whose process no longer does what `page.omg` says: each page is a list of things to say to the browser. `noise.omg` says things that are no messages at all | by hand: it should get nothing |
+| `stepping.script`, `pages/js/stepping.html` | a user who goes back and forward between entries that a page has made itself, twice at once, and while the page is busy | by hand |
+| `magnified.script`, `pages/js/magnified.html` | a user who sees a part of the screen, and goes from link to link | by hand |
+| `pages/js/led.html` | pages that only lead to the next one, for ever | by hand: five times, as before |
+| `pages/js/saved.html`, `saved_files/` | a page as other browsers save it, with files whose names do not say what they are | by hand |
 | `bookmarks.sh`, `bookmarks.script`, `pages/bookmarks.html` | bookmarks, and a file with them as other browsers write it | by hand |
 
 The private keys of the certificates were thrown away: nothing here
