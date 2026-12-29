@@ -87,6 +87,11 @@ less than a tenth of a second, is lost.
 - **Without a card** it goes on as if it played, and `volume cards` says
   that there is none. It looks for one all the same.
 
+**Headphones on Bluetooth** are cards as well, as long as they are connected ([`far.omg`](far.omg)): the service
+[`omg-bluetooth`](../../bluetooth/README.md) has them, and takes the sound on its socket. They are late, often by more than
+a tenth of a second. The server knows by how much and tells programs what is heard now, so a film waits for them. Most have a volume of
+their own. Then that is the volume of the card, and turning it there moves the one here.
+
 To PulseAudio's programs each card is a sink, and the one that plays is
 the default: `pactl set-default-sink NAME` works.
 

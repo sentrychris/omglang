@@ -44,7 +44,7 @@ Ayarların “Ağ” sayfası bilgisayarın ne bildiğini söyler. Terminalde:
 - Bir sayfa adıyla açılmıyor ama başkaları açılıyor: olmayan sunucudur, ağınız değil.
 - Başkaları buradaki bir programa ulaşamıyor: ona bir kural gerekir, bakınız: [Ağ](network.md).
 
-## Bluetooth’lu bir klavye veya fare bağlanmıyor
+## Bluetooth’lu bir aygıt bağlanmıyor
 
 Bir ışık yanıp sönene kadar Bluetooth düğmesini veya açma düğmesini basılı tutun: başkaları onu
 ancak o zaman bulabilir. Sonra ayarların “Bluetooth” sayfasında “Aygıt ara” düğmesine basın. Aynı
@@ -52,6 +52,7 @@ sayfa, bilgisayarın bağdaştırıcısı çalışmıyorsa bunu ve nedenini de s
 başka bir bilgisayara bağlandıysa “Unut…” seçeneğini seçin ve onu yeniden bağlayın. Şifrelenmiş
 bir diskin parolası Bluetooth çalışmadan önce sorulur: bunun için bilgisayarın kendi klavyesi veya
 kablolu bir klavye gerekir.
+Bir telefona bağlı olan kulaklık çoğu zaman başka kimseye yanıt vermez: önce onu oradan ayırın.
 
 ## Ses yok
 

@@ -48,7 +48,7 @@ La pagina «Rete» delle impostazioni dice ciò che il computer sa. Nel terminal
 - Una pagina non si apre con il suo nome, ma altre sì: manca il server, non la sua rete.
 - Altri non raggiungono un programma di qui: gli serve una regola, veda [La rete](network.md).
 
-## Una tastiera o un mouse Bluetooth non si connette
+## Un dispositivo Bluetooth non si connette
 
 Tenga premuto il suo pulsante Bluetooth, o quello di accensione, finché una luce lampeggia: solo
 allora gli altri possono trovarlo. Poi prema «Cerca dispositivi» nella pagina «Bluetooth» delle
@@ -56,6 +56,7 @@ impostazioni. La stessa pagina dice se l’adattatore del computer non funziona,
 frattempo il dispositivo è stato con un altro computer, scelga «Dimentica…» e lo connetta da capo.
 La password di un disco cifrato viene chiesta prima che ci sia il Bluetooth: per quella serve la
 tastiera del computer, o una con il cavo.
+Le cuffie connesse a un telefono spesso non rispondono a nessun altro: prima le disconnetta lì.
 
 ## Nessun suono
 

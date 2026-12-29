@@ -1,6 +1,6 @@
 # omg-bluetooth
 
-Keyboards and mice on Bluetooth: which ones this computer knows, and getting to know others.
+Keyboards, mice and headphones on Bluetooth: which ones this computer knows, and getting to know others.
 
     omg-bluetooth
     omg-bluetooth look
@@ -32,8 +32,12 @@ Whoever sits at the computer may do all this, and root. The same is on the page 
 **Nothing of this has been tried with a real adapter yet.** It was tested with adapters and devices
 that programs imitate, among them Google's Bluetooth program Bumble.
 
-- Keyboards and mice, those with Bluetooth LE and older ones. No sound yet: headphones are found, but
-  cannot be used
+- Keyboards and mice, those with Bluetooth LE and older ones
+- Headphones and loudspeakers. They are a sound card, which [volume](volume.md) and the loudspeaker in the bar
+  list as soon as they are connected, and new ones play at once. Their volume is the one in the bar, and their
+  buttons for play, pause, next and previous are for the music player. Films wait for the sound, which
+  arrives a little later there. The microphone in a headset cannot be used yet, and neither can those
+  that know only "LE Audio"
 - Adapters on USB; those inside of notebooks are on USB as well. An adapter from Intel, such as that of the
   Wireless-AC 9461, 9462 and 9560, needs a file of its maker. The one for these three, `ibt-17-16-1.sfi`,
   comes with OMG OS, in `/usr/lib/firmware/intel`, with the licence of Intel beside it. For the
