@@ -1348,6 +1348,27 @@ workers.copies(proc(number) {
 })
 ```
 
+Such a server can become a newer version of itself while people use it. It listens with `workers.listen`, and says which signal
+means that, and how long a copy may take to finish what it has begun:
+
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/json" as json
+import "std/tasks" as tasks
+import "std/workers" as workers
+
+alloc settings := json.parse(read_file("settings.json"))
+alloc listener := workers.listen("127.0.0.1", 8080)
+workers.copies(proc(number) {
+    tasks.serve(listener, proc(connection) { tcp_write(connection, settings.greeting) })
+}, workers.count(), {renew: "HUP", leave_ms: 10000})
+```
+
+After `kill -HUP` with its number the program is started once more, from its file as it is then, and reads its settings again. It gets
+the listening socket, and only when its own copies are at work do the older ones leave. No connection is refused in between. When the new one
+cannot begin, the old one goes on and says why ([`std/workers`](std/workers.md)). Not on Windows.
+
 The copies send their results with `value_to_bytes(v)`, which makes a
 byte list of any value, and `bytes_to_value(b)`, which gives the value
 again. Both are there for programs too: to keep a value in a file, or to

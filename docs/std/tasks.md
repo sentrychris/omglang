@@ -209,6 +209,25 @@ such a request no longer ends the program by itself. A server that ends in order
 tasks.first([proc() { tasks.serve(listener, talk) }, tasks.until_interrupted])
 ```
 
+A server that reads its settings again at `kill -HUP`, in one more task, and hangs up on nobody:
+
+```omg
+signal_action("HUP", "count")
+tasks.group(proc(g) {
+    g.start(proc() { tasks.serve(listener, talk) })
+    g.start(proc() {
+        loop true {
+            sleep_ms(200)
+            if "HUP" in signals_seen() {
+                try { settings := json.parse(read_file("settings.json")) } except err { emit "the old settings stay: " + err }
+            }
+        }
+    })
+})
+```
+
+For a new version of the program itself, see `renew` in `std/workers`.
+
 ## map
 
 ```omg
