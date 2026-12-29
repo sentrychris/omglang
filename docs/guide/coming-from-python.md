@@ -55,6 +55,7 @@ the     2
 | `import json` | `import "std/json" as json` |
 | `class B(A):` and `self` in each method | `class B extends A { ... }`; `self` is there without being named |
 | `def __init__(self, x):` | `proc init(x) { ... }` |
+| `__str__`, `__add__`, `__lt__` | `__str__`, `__add__`, and [`__cmp__`](12-classes.md#objects-with---and-a-text-of-their-own) for all comparisons |
 | `isinstance(x, A)` | `x is A` |
 | `sys.argv`, `sys.exit(1)` | `args`, `exit(1)` |
 | `'text'`, `"""text"""` | `"text"`, which may go over several lines |
@@ -121,8 +122,8 @@ emit "ab" in ["ab", "cd"]       # true
 
 - `omg --build program.omg program` makes one file that runs without anything installed.
 - It is compiled to machine code: loops over numbers take a fraction of the time.
-- `omg --check` finds fields that are not there, wrong calls and wrong kinds of values in the
-  whole program, also without types.
+- `omg --check` finds fields that are not there and wrong kinds of values in the whole program, also
+  without types. Types that you do write are tested when the program runs, those of fields too.
 - One program is everything: `--fmt` is black, `--test` is pytest, `--profile` a profiler,
   [`omg-pkg`](../13-packages.md) is pip.
 
