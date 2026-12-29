@@ -20,5 +20,12 @@ git archive --format=tar vX.Y.Z tests/conformance | gzip -9n > tests/kept/X.Y.Z.
 echo '# Programs of X.Y.Z that do something else now, with the reason.' > tests/kept/X.Y.Z.txt
 ```
 
+Before a release, all programs of the last one can be checked with the new `omg`, not only those of the conformance suite. They are not run.
+What is refused, and was not before, needs its line in the changelog:
+
+```sh
+tests/kept/after-upgrade.sh v0.3.0 bin/omg 3
+```
+
 The programs stay in their archives, so that nothing else in the repository looks at old programs, and
 nobody repairs one.
