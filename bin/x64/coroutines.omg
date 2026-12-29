@@ -1,0 +1,697 @@
+
+# runtime/x64/coroutines.omg
+#
+# Procs that can stand still (coroutines). Raw mode, one of the files of the
+# runtime unit (see core.omg). Generators are made of them, and so are the tasks of
+# std/tasks.omg; decision 76 says why they are as they are.
+#
+# A coroutine is a proc with a stack of its own. co_run() goes over to that stack
+# and comes back when the proc there stands still or has ended. As a value it is a
+# closure (T_CLOSURE) whose C_NPARAMS is STANDING, with the address of its Co for the code.
+# It has three cells: the proc that it runs, its owner, and the value that it hands out or
+# is handed. So rt_collect() sees all that it holds but for what is on its stack.
+#
+# A coroutine with an owner is a task. co_rest() stands still for whoever ran this
+# coroutine; co_wait() for whoever ran the task, past all coroutines in between.
+#
+# rt_take_apart() and rt_node_empty() (core.omg) call rt_co_drop for one that nobody
+# holds any more. It is a variable, so that a program without coroutines has none of this.
+
+alloc CO_CAPS := 3
+
+alloc CO_NEW := 0
+alloc CO_RESTS := 1
+alloc CO_RUNS := 2
+alloc CO_ENDED := 3
+alloc CO_FAILED := 4
+
+alloc Co := __layout({
+    sp: 8,                     # its stack pointer, while it stands still
+    low: 8,                    # where its stack begins, 0 without one
+    limit: 8,                  # rt_stack_limit there
+    used: 8,                   # Windows: how far down the stack is in use
+    state: 8,
+    shell: 8,                  # the closure, which counts nothing here
+    back: "Co",                # who ran it
+    inner: "Co",               # of a task that waits: the coroutine in it that does
+    outer: "Co",               # of a task that runs: the one around it
+    is_task: 8,
+    cell: 8,                   # the one with the value
+    fail: 8,                   # an error (a text) to be raised where it stands
+    trail: 8,                  # where the error came from that ended it, a byte list
+    held: 8,                   # rt_co_held, rt_try_* and so on, while another one runs
+    try_base: 8,
+    try_top: 8,
+    try_max: 8,
+    ffi_depth: 8,
+    ffi_err: 8,
+    next: "Co",                # in the list of those to give back
+    waits: 8,                  # of a task that waits for files: its Waits and how many,
+    waits_n: 8,
+    names: 8,                  # and what it keeps meanwhile: os_names_aside()
+    names_n: 8,
+    # What is in use until its proc has ended: nothing on its stack says so.
+    work: 8,                   # the proc that co_make() got,
+    work_tag: 8,
+    code: 8,                   # and what rt_ffi_cb_resolve() makes of it: code, closure, object
+    closure: 8,
+    object: 8,
+    arg_tag: 8,
+    arg: 8,
+    result_tag: 8
+})
+alloc CO_SIZE := __sizeof(Co)
+
+alloc rt_co_now := Co(0)       # the one that runs. The program itself has one too,
+alloc rt_co_main := Co(0)      # this. Both are 0 before the first co_make()
+alloc rt_co_task := Co(0)      # the task that runs
+
+proc rt_co_put(c, tag, v) {
+    alloc cell := Co(c).cell
+    alloc old_tag := __peek64(cell + 16)
+    alloc old := __peek64(cell + 8)
+    __poke64(cell + 16, tag)
+    __poke64(cell + 8, v)
+    return rt_drop(old_tag, old)
+}
+
+# --- stacks -------------------------------------------------------------------
+#
+# Each is STACK_SIZE bytes of addresses, and has memory where it was used. They are cut
+# from larger blocks and kept for the next coroutine; the last word of a free one
+# has the next, and the word before it its Co.used.
+
+alloc STACK_SIZE := 1048576
+alloc STACK_KEPT := 65536      # at its end: for signals, and to show an error
+alloc STACKS_AT_ONCE := 8
+alloc rt_stacks := 0
+
+proc rt_stack_new() {
+    if rt_stacks == 0 {
+        alloc p := os_stacks(STACK_SIZE, STACKS_AT_ONCE)
+        alloc i := STACKS_AT_ONCE
+        loop i > 0 {
+            i := i - 1
+            rt_stack_keep(p + i * STACK_SIZE, os_stack_used(p + i * STACK_SIZE, STACK_SIZE))
+        }
+    }
+    alloc low := rt_stacks
+    rt_stacks := __peek64(low + STACK_SIZE - 8)
+    return low
+}
+
+proc rt_stack_keep(low, used) {
+    __poke64(low + STACK_SIZE - 16, used)
+    __poke64(low + STACK_SIZE - 8, rt_stacks)
+    rt_stacks := low
+    return 0
+}
+
+proc rt_stack_give(c) {
+    c := Co(c)
+    os_stack_free(c.low, STACK_SIZE)
+    rt_stack_keep(c.low, c.used)
+    c.low := 0
+    return 0
+}
+
+# --- C ------------------------------------------------------------------------
+#
+# Libraries expect a large stack. So C always runs on the first one of the program, which
+# has room below where the program left it. Nothing can stand still on top of a call of C
+# (rt_co_held), so what lies there always goes away in the right order.
+
+alloc rt_first_at := 0         # the word with the stack pointer of who left the first stack last;
+                               # 0: we are there
+alloc rt_c_stack := 0          # for __ffi_call: the stack to go to, or 0
+
+proc rt_c_call(fn, words, floats, kind) {
+    alloc first := rt_first_at
+    alloc limit := rt_stack_limit
+    if first != 0 {
+        rt_c_stack := __peek64(first)
+        rt_stack_limit := rt_co_main.limit
+        rt_first_at := 0
+        os_stack_is(rt_co_main, rt_co_now)
+    }
+    alloc before := rt_co_held
+    rt_co_held := __addr(before) | HELD_BY_C
+    alloc r := __ffi_call(fn, words, floats, kind)
+    rt_co_held := before
+    if first != 0 {
+        rt_first_at := first
+        rt_stack_limit := limit
+        os_stack_is(rt_co_now, rt_co_main)
+    }
+    return r
+}
+
+# --- going over ---------------------------------------------------------------
+
+# Go on with `to`. Comes back when somebody goes on with the one that runs now.
+proc rt_co_to(to, start) {
+    alloc from := Co(rt_co_now)
+    to := Co(to)
+    alloc on_first := rt_first_at == 0
+    if on_first { rt_first_at := from + Co.sp }
+    from.held := rt_co_held
+    from.try_base := rt_try_base
+    from.try_top := rt_try_top
+    from.try_max := rt_try_max
+    from.limit := rt_stack_limit
+    from.ffi_depth := rt_ffi_call_depth
+    from.ffi_err := rt_ffi_cb_err
+    rt_co_held := to.held
+    rt_try_base := to.try_base
+    rt_try_top := to.try_top
+    rt_try_max := to.try_max
+    rt_stack_limit := to.limit
+    rt_ffi_call_depth := to.ffi_depth
+    rt_ffi_cb_err := to.ffi_err
+    rt_co_now := to
+    os_stack_is(to, from)
+    __switch(from + Co.sp, to.sp, start)
+    if on_first { rt_first_at := 0 }
+    return 0
+}
+
+# The first thing on a new stack.
+proc rt_co_begin() {
+    alloc c := Co(rt_co_now)
+    # The proc is given back when it has ended, and not only with the coroutine.
+    alloc cell := __peek64(c.shell + C_CAPS)
+    c.work_tag := __peek64(cell + 16)
+    c.work := __peek64(cell + 8)
+    __poke64(cell + 16, T_NONE)
+    if c.fail != 0 {
+        # It is told to end before it has begun.
+        rt_co_put(c, T_STR, c.fail)
+        c.fail := 0
+        c.state := CO_FAILED
+    } else {
+        rt_co_put(c, T_NONE, 0)
+        rt_ffi_cb_resolve(c.work_tag, c.work, 0, c + Co.code)
+        rt_inc(T_CLOSURE, c.closure)
+        alloc n := c.object != 0
+        if n {
+            c.arg_tag := T_DICT
+            c.arg := c.object
+            rt_inc(T_DICT, c.arg)
+        }
+        alloc v := __ffi_cb_call_omg(c.code, c.closure, c + Co.arg_tag, c + Co.arg, n, c + Co.result_tag)
+        alloc t := c.result_tag
+        c.state := CO_ENDED
+        if t == -1 {
+            t := T_STR
+            c.state := CO_FAILED
+            c.trail := bi_error_trail()
+        }
+        rt_co_put(c, t, v)
+    }
+    rt_co_over(c)
+    if c.is_task { rt_co_task := c.outer }
+    rt_co_to(c.back, 0)
+    return 0                             # never
+}
+
+# Its proc has ended, or will never go on.
+proc rt_co_over(c) {
+    c := Co(c)
+    alloc closure := c.closure
+    c.closure := 0
+    if closure != 0 { rt_drop(T_CLOSURE, closure) }
+    alloc tag := c.work_tag
+    c.work_tag := T_NONE
+    rt_drop(tag, c.work)
+    if c == rt_co_now {
+        if rt_try_max > 0 { rt_free(rt_try_base, rt_try_max * 24) }
+        rt_try_base := 0
+        rt_try_top := 0
+        rt_try_max := 0
+    } elif c.try_max > 0 {
+        rt_free(c.try_base, c.try_max * 24)
+    }
+    return 0
+}
+
+# --- the builtins -------------------------------------------------------------
+#
+# Whoever calls one gives its arguments back afterwards, from where they lie on the
+# stack: a bi_* proc may not store into its parameters.
+
+proc rt_co_error(kind, text) { return rt_throw(kind, rt_str_concat(text, "")) }
+
+proc rt_co_make(wt, w, ot, o, is_task) {
+    alloc room := rt_alloc(24)
+    alloc bad := rt_ffi_cb_resolve(wt, w, 0, room)
+    rt_free(room, 24)
+    if bad { return rt_type_error("co_make() expects a proc that takes no arguments") }
+    if rt_co_main == 0 {
+        rt_co_main := Co(rt_alloc(CO_SIZE))
+        __memset(rt_co_main, 0, CO_SIZE)
+        rt_co_main.state := CO_RUNS
+        rt_co_main.limit := rt_stack_limit
+        os_stack_first(rt_co_main)
+        rt_co_now := rt_co_main
+        rt_co_drop := rt_co_gone
+        rt_co_poll := rt_co_polled
+        rt_co_await := rt_co_awaits
+        rt_co_fork := rt_co_forked
+    }
+    alloc c := Co(rt_alloc(CO_SIZE))
+    __memset(c, 0, CO_SIZE)
+    rt_inc(wt, w)
+    rt_inc(ot, o)
+    alloc shell := rt_closure_new(c, "", STANDING, CO_CAPS)
+    __poke64(shell + C_CAPS, rt_cell_make(wt, w))
+    __poke64(shell + C_CAPS + 8, rt_cell_make(ot, o))
+    c.cell := rt_cell_make(T_NONE, 0)
+    __poke64(shell + C_CAPS + 16, c.cell)
+    c.shell := shell
+    c.is_task := is_task
+    rt_tag := T_CLOSURE
+    return shell
+}
+
+proc bi_co_make_1(wt, w) { return rt_co_make(wt, w, T_NONE, 0, 0) }
+proc bi_co_make_2(wt, w, ot, o) { return rt_co_make(wt, w, ot, o, 1) }
+
+proc rt_co_of(t, v, what) {
+    if t != T_CLOSURE or __peek64(v + C_NPARAMS) != STANDING {
+        return rt_throw("TypeError", rt_str_concat(what, "() expects what co_make() gives"))
+    }
+    return __peek64(v + C_CODE)
+}
+
+# Go on with it, with a value for the co_rest() at which it stands or an error
+# to be raised there; both are given away. True when it stands still once more, false
+# when it has ended.
+proc rt_co_run(c, tag, v, fail) {
+    c := Co(c)
+    if c.state >= CO_RUNS {
+        rt_drop(tag, v)
+        if fail != 0 { rt_drop(T_STR, fail) }
+        if c.state == CO_RUNS { return rt_co_error("RuntimeError", "this coroutine runs already") }
+        return rt_value_error("this coroutine has ended")
+    }
+    alloc start := 0
+    if c.state == CO_NEW {
+        start := rt_co_begin
+        c.low := rt_stack_new()
+        c.sp := c.low + STACK_SIZE - STACK_ABOVE
+        c.used := __peek64(c.low + STACK_SIZE - 16)
+        c.limit := c.low + STACK_KEPT
+    }
+    alloc shell := c.shell
+    rt_inc(T_CLOSURE, shell)              # it can lose all who hold it meanwhile
+    rt_co_put(c, tag, v)
+    c.fail := fail
+    c.state := CO_RUNS
+    c.back := rt_co_now
+    alloc to := c
+    if c.is_task {
+        c.outer := rt_co_task
+        rt_co_task := c
+        if c.inner != 0 {
+            to := c.inner
+            c.inner := 0
+        }
+    }
+    rt_co_to(to, start)
+    alloc more := c.state == CO_RESTS
+    if more == 0 { rt_stack_give(c) }
+    rt_drop(T_CLOSURE, shell)
+    rt_tag := T_BOOL
+    if shell == rt_co_copied {
+        rt_co_copied := 0
+        rt_tag := T_INT
+    }
+    return more
+}
+
+proc bi_co_run_1(ct, c) { return rt_co_run(rt_co_of(ct, c, "co_run"), T_NONE, 0, 0) }
+proc bi_co_run_2(ct, of, t, v) {
+    alloc c := rt_co_of(ct, of, "co_run")
+    rt_inc(t, v)
+    return rt_co_run(c, t, v, 0)
+}
+
+proc bi_co_fail(ct, of, t, text) {
+    alloc c := rt_co_of(ct, of, "co_fail")
+    if t != T_STR { return rt_type_error("co_fail() expects the text of an error") }
+    rt_inc(t, text)
+    return rt_co_run(c, T_NONE, 0, text)
+}
+
+proc bi_co_value_1(ct, of) { return rt_co_value(ct, of, 0) }
+proc bi_co_value_2(ct, of, t, more) {
+    if t != T_STR { return rt_type_error("co_value() expects a string") }
+    return rt_co_value(ct, of, more)
+}
+
+proc rt_co_value(ct, of, more) {
+    alloc c := Co(rt_co_of(ct, of, "co_value"))
+    alloc v := __peek64(c.cell + 8)
+    if c.state == CO_FAILED {
+        if more == 0 { rt_inc(T_STR, v) } else { v := rt_str_concat(v, more) }
+        if c.trail != 0 {
+            bi_error_trail_back(T_STR, v, T_BYTES, c.trail)
+            rt_again := AGAIN_HERE
+        }
+        return rt_throw_whole(v)
+    }
+    if c.state == CO_RUNS { return rt_co_error("RuntimeError", "this coroutine runs, and has no value yet") }
+    alloc tag := __peek64(c.cell + 16)
+    rt_inc(tag, v)
+    rt_tag := tag
+    return v
+}
+
+# After standing still: the error that is to be raised here, or the value that
+# co_run() was given. Whoever waited takes over its count.
+proc rt_co_back(c) {
+    c := Co(c)
+    alloc text := c.fail
+    if text != 0 {
+        c.fail := 0
+        rt_throw_whole(text)
+    }
+    alloc v := __peek64(c.cell + 8)
+    rt_tag := __peek64(c.cell + 16)
+    __poke64(c.cell + 16, T_NONE)
+    return v
+}
+
+proc bi_co_rest(t, v) {
+    alloc c := Co(rt_co_now)
+    if c == rt_co_main or c.is_task { return rt_co_error("RuntimeError", "co_rest() outside of a coroutine") }
+    if rt_co_held { return rt_co_error("RuntimeError", HELD_TEXT) }
+    rt_inc(t, v)
+    rt_co_put(c, t, v)
+    c.state := CO_RESTS
+    rt_co_to(c.back, 0)
+    return rt_co_back(c)
+}
+
+alloc HELD_TEXT := "nobody can wait in a proc that C or the runtime has called"
+
+# Can the task that runs not be left standing here?
+proc rt_co_held_here() {
+    alloc c := Co(rt_co_now)
+    alloc held := rt_co_held
+    loop held == 0 and c != rt_co_task {
+        c := c.back
+        held := c.held
+    }
+    return held != 0
+}
+
+# The task stands still. `until` is for whoever runs it.
+proc rt_co_pause(tag, until) {
+    alloc c := Co(rt_co_task)
+    rt_co_put(c, tag, until)
+    c.state := CO_RESTS
+    c.inner := rt_co_now
+    rt_co_task := c.outer
+    rt_co_to(c.back, 0)
+    return c
+}
+
+proc bi_co_wait(t, until) {
+    if rt_co_task == 0 { return rt_co_error("RuntimeError", "co_wait() outside of a task") }
+    if rt_co_held_here() { return rt_co_error("RuntimeError", HELD_TEXT) }
+    rt_inc(t, until)
+    return rt_co_back(rt_co_pause(t, until))
+}
+
+# --- waiting for files -----------------------------------------------------------
+#
+# In a task the builtins that wait come here (rt_poll, rt_nap, rt_stand_by in builtins.omg). The
+# task has a Wait for each descriptor, and stands still until rt_co_can() takes them away
+# or it is told to go on for another reason. co_ready() asks the system about all of them.
+
+alloc Wait := __layout({
+    next: "Wait",              # of the same descriptor, or of all where the system
+    before: "Wait",            # is asked about all of them each time
+    fd: 8,
+    want: 8,                   # 1: to read, 2: to write
+    entry: 8,                  # what it was made from: an entry for os_poll
+    sock: 8,
+    got: 8,
+    task: "Co"
+})
+
+alloc rt_co_copied := 0        # after fork(), in the copy, the task that called it
+alloc rt_co_waiting := 0       # so many tasks wait for files
+alloc rt_co_list := 0          # the owners of those that can go on, a list, or 0
+
+# What os_poll() does, for the task that runs.
+proc rt_co_polled(p, n, ms) {
+    alloc c := Co(rt_co_task)
+    if c.fail != 0 { return 0 - E_STOPPED }
+    alloc r := n > 0 ? os_poll(p, n, 0) : 0
+    if r != 0 or ms == 0 { return r }
+    alloc until := ms < 0 ? -1 : os_clock_ms() + ms
+    loop true {
+        rt_co_awaits(p, n, until)
+        if c.fail != 0 { return 0 - E_STOPPED }
+        if n > 0 { r := os_poll(p, n, 0) }
+        if r != 0 or (until >= 0 and os_clock_ms() >= until) { return r }
+    }
+    return 0
+}
+
+# Stand still until one of these can be read or written, or until a moment (below 0: for ever).
+proc rt_co_awaits(p, n, until) {
+    alloc c := Co(rt_co_task)
+    if rt_co_held_here() {
+        c.fail := rt_str_concat("RuntimeError: ", HELD_TEXT)
+        return 0
+    }
+    if n > 0 {
+        c.waits := rt_alloc(n * __sizeof(Wait))
+        alloc i := 0
+        alloc waits := 1
+        loop i < n and waits {
+            alloc w := Wait(c.waits + i * __sizeof(Wait))
+            w.entry := os_poll_entry(p, i)
+            w.fd := os_poll_fd(p, i, n)
+            w.want := os_poll_want(p, i)
+            w.sock := os_poll_sock(p, i)
+            w.task := c
+            waits := os_watches() ? os_watch(w) : rt_watch(w)
+            i := i + waits
+        }
+        c.waits_n := i
+        rt_inc(T_CLOSURE, c.shell)               # who waits is in use
+        rt_co_waiting := rt_co_waiting + 1
+        if waits == 0 {
+            # The system cannot wait for this one: look again soon.
+            rt_co_waits_over(c, n)
+            until := os_clock_ms() + 5
+        }
+    }
+    os_names_aside(c)
+    rt_co_pause(T_INT, until)
+    os_names_back(c)
+    if c.waits != 0 { rt_co_waits_over(c, n) }
+    return 0
+}
+
+proc rt_co_waits_over(c, room) {
+    c := Co(c)
+    alloc i := 0
+    loop i < c.waits_n {
+        alloc w := c.waits + i * __sizeof(Wait)
+        if os_watches() { os_unwatch(w) } else { rt_unwatch(w) }
+        i := i + 1
+    }
+    rt_free(c.waits, room * __sizeof(Wait))
+    c.waits := 0
+    rt_co_waiting := rt_co_waiting - 1
+    rt_drop(T_CLOSURE, c.shell)
+    return 0
+}
+
+# It will not go on, so nobody has to look.
+proc rt_co_let_wait(c) { return rt_co_waits_over(c, Co(c).waits_n) }
+
+# Task c can go on.
+proc rt_co_can(c) {
+    c := Co(c)
+    if rt_co_list == 0 { rt_co_list := rt_list_new() }
+    alloc owner := __peek64(c.shell + C_CAPS + 8)
+    rt_inc(__peek64(owner + 16), __peek64(owner + 8))
+    rt_list_push(rt_co_list, __peek64(owner + 16), __peek64(owner + 8))
+    return rt_co_waits_over(c, c.waits_n)
+}
+
+# What this one waits for was closed. Its number can be that of another file soon.
+proc rt_co_closed(w) {
+    w := Wait(w)
+    os_poll_lost(w.entry)
+    return rt_co_can(w.task)
+}
+
+# Where the system has nothing better than os_poll(): all that wait are in one list, and it is
+# asked about all of them each time.
+alloc rt_watched := Wait(0)
+alloc rt_watched_last := Wait(0)
+alloc rt_watched_n := 0
+
+proc rt_watch(w) {
+    w := Wait(w)
+    w.next := 0
+    w.before := rt_watched_last
+    if rt_watched_last == 0 { rt_watched := w } else { rt_watched_last.next := w }
+    rt_watched_last := w
+    rt_watched_n := rt_watched_n + 1
+    return 1
+}
+
+proc rt_unwatch(w) {
+    w := Wait(w)
+    if w.before == 0 { rt_watched := w.next } else { w.before.next := w.next }
+    if w.next == 0 { rt_watched_last := w.before } else { w.next.before := w.before }
+    rt_watched_n := rt_watched_n - 1
+    return 0
+}
+
+proc rt_watched_all(ms) {
+    alloc n := rt_watched_n
+    alloc arr := rt_alloc(os_poll_size(n))
+    alloc w := rt_watched
+    alloc i := 0
+    loop i < n {
+        os_poll_set(arr, i, w.fd, w.want, w.sock)
+        w := w.next
+        i := i + 1
+    }
+    os_poll_wait(arr, n, ms)
+    w := rt_watched
+    i := 0
+    loop i < n {
+        w.got := os_poll_got(arr, i)
+        w := w.next
+        i := i + 1
+    }
+    rt_free(arr, os_poll_size(n))
+    w := rt_watched
+    loop w != 0 {
+        alloc c := w.task
+        alloc got := w.got
+        w := w.next
+        if got != 0 {
+            # Those of one task stand together.
+            loop w != 0 and w.task == c { w := w.next }
+            rt_co_can(c)
+        }
+    }
+    return 0
+}
+
+# The same for closing: does anybody wait for this one?
+proc rt_watch_over(fd, sock) {
+    alloc w := rt_watched
+    loop w != 0 {
+        alloc c := w.task
+        alloc over := w.fd == fd and w.sock == sock
+        if over { os_poll_lost(w.entry) }
+        w := w.next
+        if over {
+            loop w != 0 and w.task == c {
+                if w.fd == fd and w.sock == sock { os_poll_lost(w.entry) }
+                w := w.next
+            }
+            rt_co_can(c)
+        }
+    }
+    return 0
+}
+
+# fork() was called in a task, and this is the copy. Nobody else goes on in it, and nobody waits for
+# them. The task stands still at once, and co_run() gives 1 instead of true, which tells whoever runs the tasks
+# before the copy does anything. (On top of a call of C it cannot; then that is so the next time that it stands
+# still, or 0 instead of false when it ends.)
+proc rt_co_forked() {
+    if os_watches() { os_known_forget() }
+    loop rt_watched != 0 { rt_co_let_wait(rt_watched.task) }
+    if rt_co_list != 0 { rt_drop(T_LIST, rt_co_list) }
+    rt_co_list := 0
+    if rt_co_task == 0 { return 0 }
+    rt_co_copied := rt_co_task.shell
+    if rt_co_held_here() { return 0 }
+    return rt_co_back(rt_co_pause(T_INT, 0))
+}
+
+# co_ready(ms): waits up to so many milliseconds (below 0: for ever) for what tasks wait
+# for, and gives the owners of those that can go on; none when nobody waits for anything
+# and that would be for ever.
+proc bi_co_ready(t, ms) {
+    if t != T_INT { return rt_type_error("co_ready() expects milliseconds") }
+    if rt_co_task != 0 { return rt_co_error("RuntimeError", "co_ready() in a task") }
+    if rt_co_waiting == 0 and rt_co_list == 0 {
+        if ms < 0 {
+            rt_tag := T_NONE
+            return 0
+        }
+        if ms > 0 {
+            rt_out_flush()
+            os_sleep_ms(ms)
+        }
+    } elif rt_co_waiting != 0 {
+        if rt_co_list != 0 { ms := 0 }
+        if ms != 0 { rt_out_flush() }
+        if os_watches() { os_watched(ms) } else { rt_watched_all(ms) }
+    }
+    alloc out := rt_co_list
+    rt_co_list := 0
+    if out == 0 { out := rt_list_new() }
+    rt_tag := T_LIST
+    return out
+}
+
+# --- nobody holds it any more ---------------------------------------------------
+
+alloc rt_co_giving := 0        # those that wait for that, plus 1
+
+# What was on its stack can hold others, and those others again. So they are taken one
+# after the other, however many there are.
+proc rt_co_gone(v) {
+    alloc c := Co(__peek64(v + C_CODE))
+    if rt_co_giving != 0 {
+        c.next := rt_co_giving
+        rt_co_giving := c
+        return 0
+    }
+    rt_co_giving := 1
+    loop true {
+        # The task and the coroutines that it was running when it stood still.
+        if c.state == CO_RESTS {
+            alloc at := Co(c.inner != 0 ? c.inner : c)
+            loop at != c {
+                alloc shell := at.shell
+                rt_co_let_go(at)
+                at.state := CO_ENDED
+                at := at.back
+                rt_drop(T_CLOSURE, shell)      # rt_co_run() had counted it
+            }
+            rt_co_let_go(c)
+        }
+        if c.low != 0 { rt_stack_give(c) }
+        if c.trail != 0 { rt_drop(T_BYTES, c.trail) }
+        rt_free(c, CO_SIZE)
+        if rt_co_giving == 1 { break }
+        c := Co(rt_co_giving)
+        rt_co_giving := c.next
+    }
+    rt_co_giving := 0
+    return 0
+}
+
+# Give back what the stack of one that stands still holds.
+proc rt_co_let_go(c) {
+    c := Co(c)
+    rt_unwind_frames(__peek64(c.sp + 8), 0, c.low + STACK_SIZE)
+    return rt_co_over(c)
+}
