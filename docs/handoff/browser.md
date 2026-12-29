@@ -150,6 +150,7 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 | `texts.js` | HTML with mistakes in it |
 | `keys.js` | what is chosen, and keys in fields |
 | `letters.js`, `charsets.js` | regular expressions; old encodings |
+| `node/run.sh programs 1 20` | scripts made up at random, beside Node and without a page (6,000 programs in 30 seconds): after a change of the engine. Also `calls`, `written`, `read` |
 
 - Use Liberation Mono at 10 or 20 pixels in pages made to be compared: other fonts have widths in fractions there.
 - When laying out or painting raises an error, `trip()` in `page.omg` shows a page that
