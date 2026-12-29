@@ -88,6 +88,15 @@ case $2 in
         echo "$7" > "$at/$3/$3:1.0/interface"
         mv "$at/$3" "$DIR/trouble/usb"
         ln -s "$3/$3:1.0" "$DIR/trouble/usb/$3:1.0" ;;
+    # a webcam is plugged in, and a program uses it, or no longer
+    camera)
+        at="$DIR/trouble/usb/$3"
+        mkdir -p "$at/$3:1.0"
+        echo "$4" > "$at/devnum"
+        echo 0e > "$at/$3:1.0/bInterfaceClass"
+        ln -s "$3/$3:1.0" "$DIR/trouble/usb/$3:1.0" ;;
+    films) ln -s ../../../../bus/usb/drivers/usbfs "$DIR/trouble/usb/$3/$3:1.0/driver" ;;
+    dark-again) rm "$DIR/trouble/usb/$3/$3:1.0/driver" ;;
     unplug) rm -r "$DIR/trouble/usb/$3:1.0" "$DIR/trouble/usb/$3" ;;
     files)
         printf '#!/bin/sh\necho "$1" > "%s/shows"\nexec "%s/other" Files 300 200 886644 "%s/shown"\n' "$DIR" "$BIN" "$DIR" > "$DIR/files"
@@ -169,6 +178,19 @@ p = "paint"' ;;
     tone) echo $$ > "$DIR/tone.pid"; exec "$BIN/tone" 60 ;;
     quiet) kill "$(cat "$DIR/tone.pid")" ;;
     silence) kill "$(cat "$DIR/pulse.pid")" ;;
+    # a program that records until it is told to stop, and the page of the settings
+    listen) cd "$DIR" && exec "$BIN/record" --quiet "$3.wav" ;;
+    page) OMG_OUTLINE="$DIR/page" exec "$BIN/settings" sound ;;
+    # microphones that hear the same all the time: "mics one", "mics two" or "mics none"
+    mics)
+        mkdir -p "$DIR/cards/dev" "$DIR/cards/proc/asound"
+        for n in "" 1; do
+            : >> "$DIR/cards/dev/dsp$n"
+            [ -e "$DIR/cards/dev/dsp$n.mic" ] || head -c 40000000 /dev/zero | tr '\0' @ > "$DIR/cards/dev/dsp$n.mic"
+        done
+        printf ' 0 [HDA            ]: HDA-Intel - HD Audio\n                      %s48000 Hz, 16 bits, 2 channels\n' "$([ "$3" = none ] || echo "with a microphone, ")" > "$DIR/cards/new"
+        [ "$3" != two ] || printf ' 1 [USB            ]: USB-Audio - Desk Microphone\n                      only a microphone, 48000 Hz, 16 bits, 1 channel\n' >> "$DIR/cards/new"
+        mv "$DIR/cards/new" "$DIR/cards/proc/asound/cards" ;;
     # which sound cards there are: "cards both", "cards one" or "cards none"
     cards)
         mkdir -p "$DIR/cards/dev" "$DIR/cards/proc/asound"

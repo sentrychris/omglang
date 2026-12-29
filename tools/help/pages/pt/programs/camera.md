@@ -1,4 +1,4 @@
-<!-- Translated from English page 6239503d. -->
+<!-- Translated from English page 1004319d. -->
 
 # Câmera
 
@@ -21,7 +21,7 @@ A foto fica na pasta Imagens, e “Mostrar” a abre.
   50 Hz na Europa e na maior parte da Ásia, 60 Hz na América do Norte e no Brasil
 
 A câmera fica ligada enquanto esta janela está aberta, e desligada assim que você a fecha. Não é guardada
-nenhuma imagem que você não tenha tirado.
+nenhuma imagem que você não tenha tirado. Enquanto algum programa usa uma câmera, há uma câmera vermelha na barra.
 
 ## Quando não há imagem
 

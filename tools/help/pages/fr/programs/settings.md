@@ -1,4 +1,4 @@
-<!-- Translated from English page 400ccea1. -->
+<!-- Translated from English page a9a9cec5. -->
 
 # Paramètres
 
@@ -15,7 +15,8 @@ et les personnes.
   vitesse du pointeur. Seulement pour un pavé qui dit où sont les doigts
 - **Date et heure**: qui règle l’horloge, des serveurs du réseau ou vous, 24 ou 12 heures, et votre
   lieu
-- **Son**: le volume, pour tout et pour chaque programme qui joue quelque chose
+- **Son**: le volume, pour tout et pour chaque programme qui joue quelque chose ; le volume du
+  micro, lequel c’est, et quels programmes écoutent
 - **Réseau**: comment l’ordinateur est relié, et les réseaux sans fil ; l’adresse vient du
   routeur, ou vous la tapez
 - **Pare-feu**: qui peut appeler cet ordinateur, et qui a été refusé dernièrement. « Laisser entrer… » fait
