@@ -102,6 +102,7 @@ BESIDE=(
     crash
     archives
     keep
+    kept
     parts
     keys
     lang
@@ -143,6 +144,8 @@ BESIDE=(
     scripts
     docs
     manual
+    spec
+    long
     release
     install
 )

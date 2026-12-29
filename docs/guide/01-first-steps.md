@@ -35,7 +35,7 @@ Type `omg`, and it waits for you. What you type is run at once, and you see what
 ```console
 $ printf '2 + 3 * 4\n"Hello, " + "world"\nround(9.99 * 3)\n' | omg
 OMG ...
-Type a line of a program to run it, or `exit` to leave.
+Type a line of a program to run it, `help` for more, or `exit` to leave.
 >>> 14
 >>> "Hello, world"
 >>> 30

@@ -561,6 +561,15 @@ OMG_EOF
     assert_eq "native-js: and the error comes after them" "RuntimeError: the end" "$(tail -n 1 "$TMPDIR_TEST/long_output.err")"
 fi
 
+# A program that never stops talking ends when nobody listens any more, as in `prog | head`.
+# Node has no signal for that and went on for ever. (The other ways: tests/process.sh.)
+if command -v node >/dev/null 2>&1; then
+    printf ';;;omg\nalloc n := 0\nloop true { emit "line number " + n n += 1 }\n' > "$TMPDIR_TEST/talks.omg"
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/talks.omg" "$TMPDIR_TEST/talks.js" >/dev/null
+    first=$({ within 60 node "$TMPDIR_TEST/talks.js" 2>/dev/null; [ $? -ne 124 ] && echo ended > "$TMPDIR_TEST/ended"; } | head -n 1 | tr -d '\r')
+    assert_eq "native-js: a program ends when nobody reads its output" "line number 0, ended" "$first, $(cat "$TMPDIR_TEST/ended" 2>/dev/null)"
+fi
+
 # x := x + [y] and s := s + t write at the end of a value that nobody
 # else holds. Copying it each time takes these loops over 20 seconds.
 cat > "$TMPDIR_TEST/grow.omg" <<'OMG_EOF'
@@ -675,9 +684,6 @@ while kill -0 $sum_pid 2>/dev/null && [ $((SECONDS - sum_from)) -lt 30 ]; do sle
 kill $sum_pid 2>/dev/null
 assert_stdout "a sum of 45,000 terms is compiled soon" "45000" "$OMG_NATIVE" --vm "$TMPDIR_TEST/long_sum.omgb"
 
-# More items than any memory has room for: sizes went round in 32 or 64 bits, and the
-# program had an empty list, wrote where nothing was, or never came back. In JavaScript
-# it was told that it had called too deeply, and could go on.
 section "Regression: how long compiling takes goes with the length of a program"
 # Each of these took time by the square of its length once: a list of so many items 60 s, the texts
 # of a `match` 100 s, the keys of a dict 20 s and the constants 40 s. Together they take 3 s now.
@@ -699,32 +705,3 @@ assert_eq "as C" 0 "$?"
 within 40 "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/long.omg" "$TMPDIR_TEST/long.js" > /dev/null 2>&1
 assert_eq "as JavaScript" 0 "$?"
 rm -f "$TMPDIR_TEST"/long.*
-
-section "Regression: more items than there is room for"
-no_room() {
-    local what=$1 out rc
-    shift
-    out=$(within 60 "$@" 2>&1)
-    rc=$?
-    assert_eq "$what" "out of memory, 1" "$out, $rc"
-}
-at=0
-for items in 'list_repeat(1, 1 << 50)' 'list_repeat(1, 1 << 60)' 'bytes_repeat(1, 1 << 50)' 'bytes_repeat(1, (1 << 62) + 5)'; do
-    at=$((at + 1))
-    cat > "$TMPDIR_TEST/no_room$at.omg" <<EOF
-;;;omg
-try { emit length($items) } except e { emit e }
-emit "on"
-EOF
-    no_room "$items on the VM" "$OMG_NATIVE" --vm "$TMPDIR_TEST/no_room$at.omg"
-    "$OMG_NATIVE" --build "$TMPDIR_TEST/no_room$at.omg" "$TMPDIR_TEST/no_room$at" >/dev/null 2>&1
-    no_room "... in a build" "$TMPDIR_TEST/no_room$at"
-    if [ -n "$(omg_c_compiler)" ]; then
-        "$OMG_NATIVE" --build "$TMPDIR_TEST/no_room$at.omg" "$TMPDIR_TEST/no_room_c$at" --target c >/dev/null 2>&1
-        no_room "... through C" "$TMPDIR_TEST/no_room_c$at"
-    fi
-    if command -v node >/dev/null 2>&1; then
-        "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/no_room$at.omg" "$TMPDIR_TEST/no_room$at.js" >/dev/null
-        no_room "... as JavaScript" node "$TMPDIR_TEST/no_room$at.js"
-    fi
-done

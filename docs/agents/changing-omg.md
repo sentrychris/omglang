@@ -67,8 +67,9 @@ lands in all four in one change, with a test that runs on all four.
    `node tools/lsp/make_words.mjs` brings it to the language server in OMG;
    the `lsp` suite fails until that is done.
 10. Docs: a line in [the built-in functions](../built-in-functions.md), the page that
-   people read (the `manual` suite fails until it has the name), and the exact rules in
-   [language.md](language.md).
+   people read (the `manual` suite fails until it has the name), the exact rules in
+   [language.md](language.md), and for one that calculates or changes values a rule in
+   [the specification](../spec/12-builtins.md).
 11. A test: a line in a `tests/conformance/*.omg` program and its
    `.expected` (or a new pair). Builtins that touch processes, files or
    sockets also get a check in `tests/builtins.sh`.
@@ -96,7 +97,9 @@ lands in all four in one change, with a test that runs on all four.
 ### New syntax
 
 `src/compiler.omg` only (lexer, parser, code generator), lowered to
-existing opcodes where possible. A node has the place of the token that an
+existing opcodes where possible. The syntax goes into
+[the grammar](../spec/grammar.md) and what it means into [the rules](../spec/README.md);
+the `spec` suite compares both with the toolchain. A node has the place of the token that an
 error in it would be about (`tok_place`, with a case in
 `tests/places/cases.omg`). Then the language server in OMG
 (`tools/lsp/tree.omg`, also `lexer.omg` or `analysis.omg`; the `lsp` suite
@@ -185,6 +188,9 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `repl` | the REPL |
 | `syntax` | bad programs give a SyntaxError, exit 1, no output file; what is shown of the source; line and column of each instruction |
 | `regression` | specific old bugs |
+| `kept` | programs of released versions print what they printed, but for those listed with a reason ([ADR 83](../adr/0083-what-stays.md)) |
+| `spec` | the rules of the language in `docs/spec`, every example in four ways, and the grammar against the parser |
+| `long` | a server under load does not grow, and a program gets over it when files, disk or memory run out |
 | `cycles`, `memory` | the runtime of machine code: values that hold each other are freed, nothing is used after it was freed, nothing is left at the end |
 | `tools` | the programs in `tools/`, interpreted and built |
 | `http` | the HTTP server library against real requests |

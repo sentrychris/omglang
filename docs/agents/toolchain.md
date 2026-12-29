@@ -676,11 +676,14 @@ bytes, for one of the targets with machine code (`MACHINES` in omg.omg).
   (`mg_div_const`, and `rw_div_magic` in raw mode).
 - **Keys of dicts are found by code written by hand** (`gen_lookup`): `.find`
   for the runtime (`__dict_find`), `.index` and `.has` for `a[b]` and
-  `has_key()` in programs. They leave the registers of variables alone, and
+  `has_key()` in programs, `.get` for `a[b] ?? c`, `.store` for `a[b] := c`
+  where the key is there. They leave the registers of variables alone, and
   what is rare they hand to the procs of `core.omg` that can do all of it
   (`rt_index`, `bi_has_key`): both have to agree on what a dict looks like. How
   wide the numbers in an index are is in two masks of the dict (`rt_index_put`), so
   that this code need not ask.
+- **`a[b] ?? c` with a key in a variable is one search** (`mg_get_or`), though the bytecode
+  asks first and takes then: `.get` says `TAG_ABSENT` where there is nothing.
 - **A dict that is written out**, `{"x": 1, "y": f()}`, is made in one step from a
   pattern that its place keeps after the first time (`rt_dict_made`): the room, the
   index, and the hashes of the keys are known then. It gets room for an eighth more
@@ -698,9 +701,12 @@ bytes, for one of the targets with machine code (`MACHINES` in omg.omg).
   `ffi_open` or `ffi_sym` in its bytecode (`uses_libraries`) becomes a
   dynamic one instead (`elf_dynamic`): the dynamic linker writes the
   addresses of `dlopen`, `dlsym`, `dlclose`, `dlerror` and `exit` into
-  `__sym("libraries")` before `_start`, and `os_ffi_*` call those. `omg
-  foo.omg` cannot run such a program in its own process, so
-  `run_with_libraries` builds it in memory and `native_exec` becomes it.
+  `__sym("libraries")` before `_start`, and `os_ffi_*` call those. omg
+  itself is static too, but has the same tables in its file, marked as unused.
+  For such a program (run, interpreted or profiled) and for the REPL
+  `start_with_libraries` marks them as used in a copy in memory, and `native_exec`
+  becomes that: omg once more, with the same arguments. `executable_path()` is
+  still the path of omg there.
   Windows: imports only the kernel32 and ws2_32 functions the program
   reaches (including `LoadLibraryW`, `GetProcAddress`, `FreeLibrary`,
   `HeapAlloc`, and `HeapFree` for full C FFI across all 10 builtins).

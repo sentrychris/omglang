@@ -250,8 +250,9 @@ Rules:
   member) it is a TypeError at run time, and so is a call to a builtin
   with a wrong number of arguments.
 - `module.name` where the module has no such name is an
-  UndefinedIdentError before the program begins, too. `str.newer ?? older`
-  asks whether it has. A wrong number of arguments for a proc of a module
+  UndefinedIdentError before the program begins, too, when the file imports
+  the module at its top level; for an `import` inside of a proc, when the
+  line is reached. `str.newer ?? older` asks whether it has. A wrong number of arguments for a proc of a module
   is found by `omg --check file.omg`, or while the program runs.
 
 ## Expressions and precedence
@@ -534,10 +535,45 @@ for key: String, value: Int in {a: 1} { emit key + value }
   that gets too few arguments through a variable. It says nothing when it does
   not know, and nothing about a proc that nothing calls.
 - The names in `alloc [a: Int, b] := ...`, in `for` and in a comprehension can have
-  types. The fields of a class cannot yet, the name in `except` and names in
+  types, and so can the [fields of a class](#fields-with-types). The name in `except` and names in
   `[a, b] := ...` (declared elsewhere) never. Raw mode has no types.
 - `return f(x)` stays a tail call only when the result of `f` is known to
   fit the type of the result.
+
+### Fields with types
+
+```omg
+class Dog {
+    alloc legs: Int := 4
+    alloc name: String                  # nothing there until it is stored
+    alloc owner: Person?                # a class further down
+    static alloc made: Int := 0
+    proc init(name) { self.name := name  Dog.made += 1 }
+}
+class Person { alloc dogs: [Dog] := [] }
+
+alloc rex := Dog("Rex")
+rex.owner := Person()
+```
+
+`rex.legs := "four"` raises `TypeError: Dog.legs must be Int, not String`.
+
+- **Every store is tested**, whoever makes it and however: in a method, from outside,
+  `rex[key] := v`, `rex.legs += 1`, `{**rex, legs: v}`, and giving a dict that class. What does not
+  fit is a TypeError, and the object stays as it was. `bytes_to_value` raises its ValueError.
+- With a type a field may go without a value. It is not there then until
+  something is stored: `has_key(rex, "name")` is false and reading it is a KeyError. It is no `none`.
+- A type holds for objects of classes that extend this one. One that writes a type for a field it
+  inherits adds to it: a value has to fit both. A method can take the
+  place of an inherited field only if that takes a `Proc`; else making the class is a TypeError.
+- The type may name the class itself and classes further down in the same block or at the top
+  level of the file. Such a class is looked up once, when the class with the field is made. Any other name
+  that is not there yet is an UndefinedIdentError at that moment.
+- An object whose class (or one above it) has types for fields **keeps its class**: `dict_delete(rex, "__class__")`
+  and `rex.__class__ := Other` are a TypeError, unless `Other` extends the class it has. For a plain dict with
+  the same fields write `{k: v for k, v in rex if k != "__class__"}`.
+- Fields that no class wrote down can be stored as ever, and `dict_delete(rex, "legs")` works.
+- A class with such types has `__types__` or `__static_types__`, which belong to the language: replacing them or taking them away is a TypeError.
 
 ## Classes and OOP
 
@@ -609,6 +645,7 @@ Rules and semantics:
   expr`) are evaluated fresh on each construction, in inheritance order
   (parent defaults before child defaults, and later defaults may read
   earlier `self.*` fields), before `init` runs.
+- **Types**: `alloc legs: Int := 4`, see [fields with types](#fields-with-types).
 - **A field and a method with one name**: in one class it is a syntax
   error. Between a class and one that extends it, the lower one decides:
   a `proc hook` takes the place of an inherited `alloc hook := none`,
@@ -934,8 +971,8 @@ name of one of its procs.
 | `list_pop(xs)` / `list_pop(xs, index)` | removes and returns the last item (O(1)) or item at `index` (negative counts from end) in place on a list or byte list; empty or out of range raises IndexError |
 | `list_truncate(xs, n)` | shortens a list or byte list in place to at most `n` items (no-op if `n >= length(xs)`); raises ValueError if `n < 0`; returns `none` |
 | `list_join(parts, sep)` | joins a plain list of strings with separator `sep` in linear time (NUL-safe; rejects byte lists or non-string items with TypeError) |
-| `list_repeat(v, n)` | new list of `n` copies of `v` |
-| `bytes_repeat(v, n)` | new byte list of `n` copies of `v` (0..255) |
+| `list_repeat(v, n)` | new list of `n` copies of `v`; SystemError.Limit when there is not so much memory |
+| `bytes_repeat(v, n)` | new byte list of `n` copies of `v` (0..255); SystemError.Limit when there is not so much memory |
 | `bytes_shared(n)` | byte list of `n` zeros in memory that this program and the copies that `fork()` makes of it afterwards have together: what one writes there, the others see. Its length cannot change (`append`, `list_pop` and `list_truncate` are a ValueError); slices, `+` and `b[:]` give ordinary byte lists. Where there is no `fork` (JavaScript, and through C on Windows) it is a byte list like others, with that one rule. **There is no lock, and nothing says in which order others see what was written.** So tell them, over a `tcp_pair()` or a pipe: what was written before the message is there once it has been read |
 | `shared_make(n)`, `shared_open(number)`, `shared_remove(number)` | the same between programs that were started apart. `shared_make` gives `[number, bytes]`; another program of the same user gets the bytes with the number, and the X server knows it too (MIT-SHM). `shared_remove` when all have opened it: nobody else can then, and the memory goes with the last one who has it. **What is never removed stays when all have ended.** The bytes are let go of when nothing refers to them any more (on the VM perhaps a few calls later). They are segments of System V; macOS takes 4 MB at once at most. Not on Windows and not in JavaScript (`Unsupported`) |
 | `to_bytes(x)` | new byte list from a list of 0..255, a string's UTF-8, or a byte list. `to_bytes([])` is an empty one |
@@ -1005,8 +1042,8 @@ FileError.Full from `file_write` or `file_close` (folders of other computers
 and devices take a file or refuse
 it at the end: whoever moves a file must not delete the old one when
 `file_close` raises; the handle is closed all the same), and from `emit` and `print`; a program that catches nothing ends
-with exit code 1. In JavaScript output `emit` does not raise it, but the
-program still ends with a message and exit code 1. Opening a directory,
+with exit code 1. An output that nobody reads any longer (`prog | head`) ends the
+program without a word: by the signal PIPE, on Windows with exit code 1. Opening a directory,
 and reading a file that was opened to write, are ValueErrors too.
 
 #### Names in an open folder
@@ -1199,14 +1236,14 @@ Platform notes:
   FFI including callbacks (`LoadLibraryW`/`dlopen` with `-ldl` on POSIX;
   zero-`libffi` dispatch and static trampoline pools for Windows x64,
   System V AMD64, and AArch64).
-- **Linux (`omg foo.omg` and `--build`)**: full C FFI with the
-  C library of the system, and no C compiler. A program with `ffi_open`
-  or `ffi_sym` in it (or in what it imports, such as `std/ffi`) is
+- **Linux (`omg foo.omg`, `--build`, `--vm`, `--profile`, the REPL)**: full
+  C FFI with the C library of the system, and no C compiler. A program with
+  `ffi_open` or `ffi_sym` in it (or in what it imports, such as `std/ffi`) is
   started by the system's dynamic linker, so it needs a C library
   (glibc or musl) where it runs; every other program stays static and
-  needs nothing. The VM (`omg --vm`, the REPL) and a system without a C
-  library raise SystemError.Unsupported in `ffi_open` and `ffi_sym`;
-  the other eight builtins work there too.
+  needs nothing. A system without a C library raises
+  SystemError.Unsupported in `ffi_open` and `ffi_sym`; the other eight
+  builtins work there too.
 - **macOS on ARM (`omg foo.omg`, `--build` and `--vm`)**: full C FFI. The C
   library is `/usr/lib/libSystem.B.dylib`.
 - **JavaScript (`--emit-js` / browser)**: all 10 `ffi_*` builtins raise

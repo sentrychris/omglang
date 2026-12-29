@@ -18,7 +18,8 @@ can come to be there later.
 
 A name that is read, called, given a value with `:=` or `+=`, or stands in a type, and that nothing declares anywhere it
 could be seen from, is an error when the program is compiled, whatever compiles it: `omg FILE`, `--build`, `--compile`,
-`--emit-c`, `--emit-js`, `--test`. So is `module.name` where the module has no such name. It is shown like a syntax
+`--emit-c`, `--emit-js`, `--test`. So is `module.name` where the module has no such name (an `import` inside of a proc
+says so when the line is reached). It is shown like a syntax
 error, with its line, a mark under the name and what was probably meant, and all of them in all files are shown at once.
 The program does not begin.
 

@@ -1636,7 +1636,6 @@ alloc gen_f64s := {}           # IEEE-754 bits -> data offset of the 8-byte doub
 alloc gen_syms := {}           # name -> [base, disp] or ["label", label]
 alloc gen_os := "linux"
 alloc gen_symtab := []         # code offset, name, ... for every proc emitted
-alloc gen_names := true        # do they go into the file? Not when it only runs once
 alloc gen_raw := false         # is the program itself in raw mode?
 alloc gen_lines := []          # debug information in raw mode: flat, code offset, file, line
 alloc gen_procs := []          # debug information: [name, code offset, variables, file, line]
@@ -4640,6 +4639,7 @@ alloc TAG_INT := 0
 alloc TAG_FLOAT := 1
 alloc TAG_BOOL := 2
 alloc TAG_NONE := 3
+alloc TAG_ABSENT := 7       # what .get says when there is nothing: no value has it
 alloc TAG_UNSET := 4
 alloc TAG_STR := 8
 alloc TAG_LIST := 9
@@ -4752,6 +4752,7 @@ alloc mg_undef := {}
 # use the same frame, and the fast one keeps every tag in memory true,
 # so changing over is a jump.
 alloc mg_opt := true           # make a fast version of every proc at all
+alloc mg_typed_fields := false # are there classes whose fields have types?
 alloc gen_steps := false       # is the program made for a debugger? (steps_wanted)
 alloc mg_fast := false         # the fast version is being generated
 alloc mg_two := false          # this proc gets both versions
@@ -7500,7 +7501,7 @@ proc mg_helper(name: String, ops: [List], extras: [List], rty: Int): Bool {
         }
         pushed := pushed + 8
     }
-    x_call(rw_need(name))
+    x_call(rw_need(name == "rt_store_index" ? ".store" : name))
     if (name in MG_NO_RAISE) == false {
         # Under the operands, and those themselves, but for rt_raise, which
         # has given back its own.
@@ -7544,7 +7545,7 @@ proc mg_helper(name: String, ops: [List], extras: [List], rty: Int): Bool {
 }
 
 # Runtime procs of two operands that have a front written by hand (gen_lookup).
-alloc MG_IN_REGS := {rt_index: ".index", bi_has_key: ".has", bi__omg_has: ".there"}
+alloc MG_IN_REGS := {rt_index: ".index", bi_has_key: ".has", bi__omg_has: ".there", rt_get_any: ".get"}
 
 # The same for one of those: it gets the first operand in RCX with its tag in RAX,
 # and the second in RDI and RDX. The result is in RAX:RDX.
@@ -8959,7 +8960,7 @@ proc mg_set_field(name: String, helper: String): Bool {
     mg_free_acc(2)
     alloc b := mg_vs[mg_vn - 2]
     alloc v := mg_vs[mg_vn - 1]
-    alloc site := mg_site(16)
+    alloc site := mg_site(32)
     alloc extras := [[1, name], [2, BSS, site]]
     if mg_dict_cand(b) == false {
         return mg_generic(helper, 2, extras, -1)
@@ -8993,7 +8994,16 @@ proc mg_set_field(name: String, helper: String): Bool {
         mg_tag_cmp(v, offs[2], 8)
         x_jcc(CC_AE, counts)
     }
-    mg_to_field(b, offs[1], name, site, slow, true)
+    if mg_typed_fields {
+        alloc typed := x_new_label()
+        alloc fits := x_new_label()
+        mg_load(RCX, mg_loc(b, offs[1]))
+        x_cmp32_mi(RCX, 48, 0)
+        x_jcc(CC_NE, typed)
+        x_bind(fits)
+        mg_defer(mg_vn, ["typed", typed, mg_at, b, mg_pin(v), offs, site, slow, fits])
+    }
+    mg_to_field(b, offs[1], name, site, slow, mg_typed_fields == false)
     x_alu_mi(ALU_CMP, RSI, 24, 8)
     x_jcc(CC_AE, counts)
     mg_put_value(v, offs[2], RSI, 16, RDI, false)
@@ -9008,10 +9018,46 @@ proc mg_set_field(name: String, helper: String): Bool {
     return false
 }
 
+# RCX has a dict with something in D_FROZEN. Go to `slow` unless it is an object with types
+# for its fields, and the value v one that fits by what is noted at the site (rt_types_note).
+proc mg_fits_field(b: List, v: List, offs: [Int], site: Int, slow: Int) {
+    x_cmp32_mi(RCX, 48, 8)
+    x_jcc(CC_NE, slow)
+    x_load32(RSI, RCX, 52)
+    x_load32(RDI, BSS, site + 16)
+    x_alu_rr(ALU_CMP, RSI, RDI)
+    x_jcc(CC_NE, slow)
+    x_load32(RSI, BSS, site + 20)
+    alloc tag := mg_const_tag(v)
+    if tag >= 0 {
+        x_test_ri(RSI, 1 << tag)
+    } else {
+        if v[0] == VK_ACC {
+            x_mov_rr(RCX, RDX)
+        } elif v[0] == VK_VAR {
+            x_load(RCX, v[1], v[2] + 8)
+        } else {
+            x_load(RCX, RSP, offs[2] + 8)
+        }
+        x_shr_cl(RSI)
+        mg_load(RCX, mg_loc(b, offs[1]))
+        x_test_ri(RSI, 1)
+    }
+    x_jcc(CC_E, slow)
+}
+
 # After the body: the same where the value or what was there has a count.
 proc mg_set_counted(d: List) {
     alloc offs := d[5]
-    mg_to_field(d[3], offs[1], d[6], d[7], d[8], true)
+    if mg_typed_fields {
+        alloc fits := x_new_label()
+        mg_load(RCX, mg_loc(d[3], offs[1]))
+        x_cmp32_mi(RCX, 48, 0)
+        x_jcc(CC_E, fits)
+        mg_fits_field(d[3], d[4], offs, d[7], d[8])
+        x_bind(fits)
+    }
+    mg_to_field(d[3], offs[1], d[6], d[7], d[8], mg_typed_fields == false)
     mg_swap_in(d[4], offs[2], RSI, 16, offs[0], d[9], d[3], offs[1], TAG_DICT)
 }
 
@@ -9725,6 +9771,18 @@ proc mg_compare_letter(cc: Int, jop: String, target: Int, e: List, off: Int, let
     return false
 }
 
+# The kinds of the two values on top say what their comparison gives.
+proc mg_compared_already(yes: Bool, jop: String, target: Int, nstk: Int): Bool {
+    if nstk > 0 { x_alu_ri(ALU_ADD, RSP, 16 * nstk) }
+    mg_forget(2)
+    if jop == "" {
+        mg_push([VK_BOOL, yes ? 1 : 0])
+    } elif yes == (jop == "JUMP_IF_TRUE") {
+        x_jmp(target)
+    }
+    return false
+}
+
 # Is the entry `e` none? That is in its tag.
 proc mg_compare_none(op: String, jop: String, target: Int, e: List, off: Int, nstk: Int): Bool {
     mg_tag_cmp(e, off, TAG_NONE)
@@ -9857,10 +9915,11 @@ proc mg_compare(op: String, jop: String, target: Int): Bool {
 
     if is_eq and l[0] != r[0] and (l[0] == VK_NONE or r[0] == VK_NONE) {
         alloc e := l[0] == VK_NONE ? r : l
-        alloc held := e[0] == VK_STK or e[0] == VK_ACC
-        if mg_ty(e) == TY_ANY and (held or e[0] == VK_VAR) or mg_ty(e) == TY_NOHEAP and held {
+        alloc ty := mg_ty(e)
+        if (ty == TY_ANY or ty == TY_NOHEAP) and (e[0] == VK_STK or e[0] == VK_ACC or e[0] == VK_VAR) {
             return mg_compare_none(op, jop, target, e, l[0] == VK_NONE ? offs[2] : offs[1], nstk)
         }
+        if ty == TY_INT or ty == TY_FLOAT or ty == TY_BOOL { return mg_compared_already(op == "NE", jop, target, nstk) }
     }
 
     # Float-Float comparisons when at least one side is statically TY_FLOAT.
@@ -11144,6 +11203,30 @@ proc mg_kind_test(i: Int, hi: Int, jl: {Int}): Int {
     return mg_code[i + 3][0] in ["JUMP_IF_FALSE", "JUMP_IF_TRUE"] ? 4 : 3
 }
 
+# `a[k] ?? b` asks whether there is something and then takes it. Is the question at `i`
+# followed by the jump and by an INDEX of the same two variables? Then both are one search.
+# (A constant key has better ways: mg_get_field.)
+proc mg_is_get(i: Int, lo: Int, hi: Int, jl: {Int}): Bool {
+    if i - 2 < lo or i + 4 >= hi or mg_code[i + 1][0] != "JUMP_IF_FALSE" or mg_code[i + 4][0] != "INDEX" { return false }
+    for k in 1..5 { if has_key(jl, i + k) { return false } }
+    for k in [2, 3] {
+        if mg_code[i + k][0] != "LOAD" or mg_code[i + k - 4][0] != "LOAD" or mg_code[i + k][1] != mg_code[i + k - 4][1] { return false }
+    }
+    return has_key(jl, i) == false and has_key(jl, i - 1) == false
+}
+
+# What the container has there, or on to the instruction `absent`.
+proc mg_get_or(absent: Int) {
+    mg_flush_canon(2)
+    mg_land()
+    mg_generic("rt_get_any", 2, [], TY_ANY)
+    x_alu_ri(ALU_CMP, RDX, TAG_ABSENT)
+    mg_forget(1)
+    x_jcc(CC_E, mg_to(absent))
+    mg_edge(absent)
+    mg_push_acc(TY_ANY)
+}
+
 # Is the kind of the value on top the one with the number `kind`? As
 # mg_compare, with `op` EQ or NE.
 proc mg_compare_kind(kind: Int, op: String, jop: String, jt: Int) {
@@ -11680,6 +11763,9 @@ proc mg_emit_deferred(): Bool {
             mg_store_counted(d)
         } elif kind == "cfield" {
             mg_set_counted(d)
+        } elif kind == "typed" {
+            mg_fits_field(d[3], d[4], d[5], d[6], d[7])
+            x_jmp(d[8])
         } elif kind == "join" {
             alloc how := d[5]
             mg_push_payload(d[3])
@@ -12037,6 +12123,11 @@ proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
                 if many == 4 { mg_jt := mg_code[i + 3][1] }
                 mg_compare_kind(mg_code[i + 1][1], mg_code[i + 2][0], many == 4 ? mg_code[i + 3][0] : "", many == 4 ? mg_jt : -1)
                 i := i + many
+                continue
+            }
+            if arg[0] == "_omg_has" and mg_is_get(i, lo, hi, jl) {
+                mg_get_or(mg_code[i + 1][1])
+                i := i + 5
                 continue
             }
             mg_builtin(arg[0], arg[1])
@@ -12506,9 +12597,16 @@ alloc ELF_BASE := 0
 # addresses into the five words of __sym("libraries") before the first
 # instruction runs; in every other program they stay 0. Nothing else is
 # taken from the C library, and all other programs stay static.
+alloc ELF_TABLES := [6, 3, 2]       # PT_PHDR, from which the linker learns where the program is, PT_INTERP and PT_DYNAMIC
 alloc ELF_LIBC := ["dlopen", "dlsym", "dlclose", "dlerror", "exit"]
 alloc elf_libraries := false       # is it such a program?
 alloc elf_linker := "/lib64/ld-linux-x86-64.so.2"
+
+# omg itself needs none of it, but a program that it interprets or profiles may.
+# So the same tables are in its file, marked as unused: Linux starts it alone,
+# without the linker. with_libraries() marks them as used.
+alloc elf_sleeping := false
+alloc ELF_LINKER_ROOM := 64
 
 # Does this program (parsed bytecode) load shared libraries?
 proc uses_libraries(program: List): Bool {
@@ -12532,6 +12630,7 @@ proc set_linker(path: String?) {
 proc elf_dynamic(at: Int, slots: Int): List {
     alloc out := string_bytes(elf_linker)
     append(out, 0)
+    if elf_sleeping { img_pad(out, ELF_LINKER_ROOM) }
     alloc names := to_bytes([0])
     # In a C library since 2021 the second is empty. In musl's both names
     # mean the linker itself, which is the whole library there.
@@ -12593,6 +12692,26 @@ proc elf_dynamic(at: Int, slots: Int): List {
     return [out, table_at, parts]
 }
 
+# The number of four bytes at `at`. No place in our files is further away.
+proc elf_number(image: [Int], at: Int): Int {
+    return image[at] | image[at + 1] << 8 | image[at + 2] << 16 | image[at + 3] << 24
+}
+
+# Of the file of omg itself, `image`, make one that the dynamic linker at the path
+# `linker` starts, so that ffi_open works in it. False if it is no such file.
+proc with_libraries(image: [Int], linker: String): Bool {
+    alloc path := string_bytes(linker)
+    if length(image) < 416 or image[0:4] != [127, 69, 76, 70] or image[56] != 6 or length(path) >= ELF_LINKER_ROOM { return false }
+    for i in 0..3 {
+        if image[64 + i * 56:68 + i * 56] != [0, 0, 0, 0] { return false }
+    }
+    alloc at := elf_number(image, 64 + 56 + 8)
+    if elf_number(image, 64 + 56 + 32) != ELF_LINKER_ROOM or at + ELF_LINKER_ROOM > length(image) { return false }
+    for i in 0..3 { image[64 + i * 56] := ELF_TABLES[i] }
+    for i in 0..ELF_LINKER_ROOM { image[at + i] := i < length(path) ? path[i] : 0 }
+    return true
+}
+
 # `kind` is 3 (ET_DYN) for a program that can be loaded anywhere, 2 (ET_EXEC)
 # for what has its place, a kernel.
 proc elf_header(entry: Int, segments: Int, kind: Int): [Int] {
@@ -12630,7 +12749,9 @@ proc elf_image(entry_label: Int): [Int] {
     alloc code_len := length(x_code)
     x_data_align(8)
     # The ELF header and the program headers, padded: see x_align.
-    alloc headers := elf_libraries ? 416 : 256
+    elf_sleeping := gen_raw == false and elf_libraries == false and gen_os == "linux" and gen_is_host()
+    alloc tabled := elf_libraries or elf_sleeping
+    alloc headers := tabled ? 416 : 256
     # Linux for ARM can have pages of 64 KB.
     alloc page := x_arm ? 65536 : 4096
     alloc data_off := pe_align(headers + code_len, page)
@@ -12638,19 +12759,18 @@ proc elf_image(entry_label: Int): [Int] {
     alloc data_addr := ELF_BASE + data_off
     alloc tables_at := length(x_data)
     alloc tables := false
-    if elf_libraries {
+    if tabled {
         tables := elf_dynamic(data_addr + tables_at, data_addr + gen_syms["libraries"][1])
         x_data := x_data + tables[0]
     }
     alloc data_len := length(x_data)
     x_link(code_addr, data_addr, data_addr + data_len)
-    alloc out := elf_header(code_addr + x_label_pos(entry_label), elf_libraries ? 6 : 3, 3)
-    if elf_libraries {
-        # PT_PHDR, from which the linker learns where the program is, then
-        # PT_INTERP and PT_DYNAMIC.
-        elf_segment(out, 6, 64, ELF_BASE + 64, 6 * 56, 8)
-        elf_segment(out, 3, data_off + tables_at, data_addr + tables_at, length(string_bytes(elf_linker)) + 1, 1)
-        elf_segment(out, 2, data_off + tables_at + tables[1], data_addr + tables_at + tables[1], length(tables[0]) - tables[1], 8)
+    alloc out := elf_header(code_addr + x_label_pos(entry_label), tabled ? 6 : 3, 3)
+    if tabled {
+        alloc room := elf_sleeping ? ELF_LINKER_ROOM : length(string_bytes(elf_linker)) + 1
+        elf_segment(out, elf_sleeping ? 0 : ELF_TABLES[0], 64, ELF_BASE + 64, 6 * 56, 8)
+        elf_segment(out, elf_sleeping ? 0 : ELF_TABLES[1], data_off + tables_at, data_addr + tables_at, room, 1)
+        elf_segment(out, elf_sleeping ? 0 : ELF_TABLES[2], data_off + tables_at + tables[1], data_addr + tables_at + tables[1], length(tables[0]) - tables[1], 8)
     }
     # Code.
     img_u32(out, 1)
@@ -12683,10 +12803,7 @@ proc elf_image(entry_label: Int): [Int] {
     out := out + x_code
     img_pad(out, data_off)
     out := out + x_data
-    if gen_names or x_debug {
-        return elf_with_sections(out, headers, code_addr, data_off, data_addr, elf_libraries ? [tables_at, tables[2]] : [data_len, []])
-    }
-    return out
+    return elf_with_sections(out, headers, code_addr, data_off, data_addr, elf_libraries ? [tables_at, tables[2]] : [data_len, []])
 }
 
 # --- Debug information ---
@@ -13416,11 +13533,12 @@ proc gen_drop_stubs_arm() {
 #
 # What is rare they leave to the runtime: keys that are neither texts nor numbers,
 # methods, keys that are missing, and containers that are none.
-alloc GEN_LOOKUPS := [".find", ".has", ".there", ".index", ".method", ".fields"]
-alloc GEN_RARE := {".has": "bi_has_key", ".there": "bi__omg_has", ".index": "rt_index_any"}
+alloc GEN_LOOKUPS := [".find", ".has", ".there", ".index", ".get", ".store", ".method", ".fields"]
+alloc GEN_RARE := {".has": "bi_has_key", ".there": "bi__omg_has", ".index": "rt_index_any", ".get": "rt_get_any"}
 alloc GEN_METHOD_WAYS := 512                       # METHOD_WAYS there, see rt_method_way()
 alloc GEN_HASH_NUMBER := 4611686018427387904       # HASH_NUMBER in runtime/x64/core.omg
 alloc GEN_SECOND := 2177342782468422677            # and rt_second_place()
+alloc GEN_UNDERSCORES := 24415                     # UNDERSCORES
 
 proc gen_lookup(name: String) {
     alloc label := rw_labels[name]
@@ -13440,6 +13558,7 @@ proc gen_lookup(name: String) {
         gen_leaf_ret()
         return
     }
+    if name == ".store" { return gen_store() }
     if name == ".method" { return gen_find_method() }
     if name == ".fields" { return gen_find_fields() }
     alloc no_dict := x_new_label()
@@ -13460,33 +13579,24 @@ proc gen_lookup(name: String) {
     gen_found(name)
     gen_find_on(find)
     x_bind(missing)
+    alloc none_there := name == ".get" ? [RDX, TAG_ABSENT] : [RAX, 0]
     if name != ".index" {
         alloc object := x_new_label()
         x_load(RAX, RCX, 48)
         x_shr_i(RAX, 62)
         x_alu_ri(ALU_CMP, RAX, 1)      # PLAIN in core.omg
         x_jcc(CC_NE, object)           # it may have a method of that name
-        x_mov_ri(RAX, 0)
+        x_mov_ri(none_there[0], none_there[1])
         gen_leaf_ret()
         x_bind(object)
     }
     x_mov_ri(RDX, TAG_STR)
     x_jmp(call)
 
-    # A number that has fewer than 57 bits: rt_number_hash().
     x_bind(no_text)
     x_test_rr(RDX, RDX)
     x_jcc(CC_NE, call)
-    x_mov_rr(RSI, RDI)
-    x_sar_i(RSI, 56)
-    x_alu_ri(ALU_ADD, RSI, 1)
-    x_alu_ri(ALU_CMP, RSI, 1)
-    x_jcc(CC_A, call)
-    x_mov_rr(RDX, RDI)
-    x_shl_i(RDX, 2)
-    x_shr_i(RDX, 2)
-    x_mov_ri(RSI, GEN_HASH_NUMBER)
-    x_alu_rr(ALU_OR, RDX, RSI)
+    gen_number_hash(call)
     find := gen_find(true, false, no_number)
     gen_found(name)
     gen_find_on(find)
@@ -13494,7 +13604,7 @@ proc gen_lookup(name: String) {
     if name == ".index" {
         x_mov_ri(RDX, TAG_INT)
     } else {
-        x_mov_ri(RAX, 0)
+        x_mov_ri(none_there[0], none_there[1])
         gen_leaf_ret()
     }
     if name == ".has" {
@@ -13525,7 +13635,7 @@ proc gen_lookup(name: String) {
         x_load_x(RAX, RAX, RSI, 3, 0)
         x_mov_ri(RDX, TAG_STR)
         gen_leaf_ret()
-    } elif name == ".there" {
+    } elif name != ".has" {
         x_jmp(any)
         x_bind(no_dict)
         x_alu_ri(ALU_CMP, RAX, TAG_LIST)
@@ -13534,8 +13644,13 @@ proc gen_lookup(name: String) {
         x_jcc(CC_NE, any)
         x_alu_rm(ALU_CMP, RDI, RCX, 8)
         x_jcc(CC_AE, any)
-        x_mov_ri(RAX, 1)
-        gen_leaf_ret()
+        if name == ".get" {
+            x_load(RSI, RCX, 24)
+            x_mov_rr(RAX, RDI)
+            x_shl_i(RAX, 4)
+            x_lea_x(RAX, RSI, RAX, 0, 16)
+        }
+        gen_found(name)
     }
     x_bind(any)
     if x_arm { gen_put_link() }
@@ -13545,7 +13660,7 @@ proc gen_lookup(name: String) {
     x_push(RDX)
     x_push(RDI)
     x_call(rw_need(GEN_RARE[name]))
-    if name == ".index" { x_load(RDX, BSS, rw_global("rt_tag")) }
+    if name == ".index" or name == ".get" { x_load(RDX, BSS, rw_global("rt_tag")) }
     x_leave()
     x_ret()
 
@@ -13567,6 +13682,64 @@ proc gen_lookup(name: String) {
     }
     x_mov_ri(RDX, TAG_STR)
     x_jmp(again)
+}
+
+# What rt_store_index() does with a dict that has the key, a text or a number: the new value
+# goes where the old one is, or rt_store_new() makes room for it. All else it hands on to there,
+# with its arguments, which are on the machine stack.
+proc gen_store() {
+    alloc any := x_new_label()
+    alloc number := x_new_label()
+    alloc args := x_arm ? 0 : 8
+    x_alu_mi(ALU_CMP, RSP, args + 40, TAG_DICT)
+    x_jcc(CC_NE, any)
+    x_load(RCX, RSP, args + 32)
+    x_load32(RAX, RCX, 48)
+    x_test_rr(RAX, RAX)
+    x_jcc(CC_NE, any)                       # it is frozen, or somebody has noted its methods
+    x_load(RDI, RSP, args + 16)
+    x_load(RDX, RSP, args + 24)
+    x_alu_ri(ALU_CMP, RDX, TAG_STR)
+    x_jcc(CC_NE, number)
+    x_load(RDX, RDI, 24)
+    x_test_rr(RDX, RDX)
+    x_jcc(CC_E, any)                        # nobody has asked for the hash yet
+    x_load16(RAX, RDI, 32)
+    x_alu_ri(ALU_CMP, RAX, GEN_UNDERSCORES)
+    x_jcc(CC_E, any)                        # perhaps "__class__"
+    alloc fresh := x_new_label()
+    alloc text_at := gen_find(false, true, fresh)
+    gen_store_there(args)
+    gen_find_on(text_at)
+    x_bind(fresh)
+    gen_pass_on("rt_store_new")
+
+    x_bind(number)
+    x_test_rr(RDX, RDX)
+    x_jcc(CC_NE, any)
+    gen_number_hash(any)
+    alloc number_at := gen_find(true, false, any)
+    gen_store_there(args)
+    gen_find_on(number_at)
+    x_bind(any)
+    gen_pass_on("rt_store_index")
+}
+
+# On to that proc of the runtime, which finds everything as if it had been called.
+proc gen_pass_on(name: String) {
+    if x_arm { arm.pass_on(rw_need(name)) } else { x_jmp(rw_need(name)) }
+}
+
+# The value for the entry that ends at RAX.
+proc gen_store_there(args: Int) {
+    x_lea(RDI, RAX, -16)
+    x_load(RAX, RSP, args)
+    x_load(RDX, RSP, args + 8)
+    x_alu_ri(ALU_CMP, RDX, 8)
+    alloc plain := x_jcc_short(CC_B)
+    x_inc_m(RAX, 0)
+    x_patch_short(plain)
+    x_jmp(mg_stub_swap)
 }
 
 # What rt_method_prep() does when rt_method_ways has the shape and the name.
@@ -13669,7 +13842,7 @@ proc gen_put_link() {
 
 # What they say about the entry before RAX.
 proc gen_found(name: String) {
-    if name != ".index" {
+    if name != ".index" and name != ".get" {
         x_mov_ri(RAX, 1)
         return gen_leaf_ret()
     }
@@ -13680,6 +13853,20 @@ proc gen_found(name: String) {
     x_inc_m(RAX, 0)
     x_patch_short(plain)
     gen_leaf_ret()
+}
+
+# RDX := the hash of the number in RDI, as rt_number_hash(). `longer`: it has more than 57 bits.
+proc gen_number_hash(longer: Int) {
+    x_mov_rr(RSI, RDI)
+    x_sar_i(RSI, 56)
+    x_alu_ri(ALU_ADD, RSI, 1)
+    x_alu_ri(ALU_CMP, RSI, 1)
+    x_jcc(CC_A, longer)
+    x_mov_rr(RDX, RDI)
+    x_shl_i(RDX, 2)
+    x_shr_i(RDX, 2)
+    x_mov_ri(RSI, GEN_HASH_NUMBER)
+    x_alu_rr(ALU_OR, RDX, RSI)
 }
 
 # RAX := the end of the entry with the hash RDX in the dict RCX, whose key is the
@@ -14258,6 +14445,7 @@ proc mg_setup(parsed: List): Int {
     mg_globals := {}
     mg_gsafe := {}
     mg_sites := {}
+    mg_typed_fields := has_key(mg_funcs, "__omg_field_types")
     mg_vs := list_repeat(0, 4096)
     mg_last_file := -1
     alloc globals := be.collect_globals(mg_code)
@@ -14462,14 +14650,7 @@ proc gen_program(program: List, argv: [String]): Int {
 # `program` and `runtime` are parsed bytecode; `target` is a system
 # and a processor: "linux-arm64". Returns the executable as a list of bytes.
 proc generate(program: List, runtime: List, target: String, source_path: String): String | [Int] | None {
-    return generate_with(program, runtime, target, source_path, [])
-}
-
-# The same with `argv`: what comes before the program's arguments, when that
-# is not the path of the executable.
-proc generate_with(program: List, runtime: List, target: String, source_path: String, argv: List): String | [Int] | None {
     gen_reset(target)
-    gen_names := length(argv) == 0
     debug_source := source_path
     elf_libraries := gen_os == "linux" and uses_libraries(program)
     rw_setup(runtime)
@@ -14477,7 +14658,7 @@ proc generate_with(program: List, runtime: List, target: String, source_path: St
         rw_labels[name] := x_new_label()
         rw_nparams[name] := 0
     }
-    alloc entry := gen_program(program, argv)
+    alloc entry := gen_program(program, [])
     rw_emit_init()
     rw_emit_pending()
     if gen_ffi_cb_tramp >= 0 {
@@ -14623,7 +14804,6 @@ proc hosted_map(at: Int, host: List): String {
 proc generate_raw(parsed, target) {
     gen_reset(target)
     gen_raw := true
-    gen_names := true
     debug_source := length(parsed[2]) > 0 ? parsed[2][0] : ""
     rw_setup(parsed)
     if has_key(rw_funcs, "main") == false or length(rw_funcs["main"][0]) > 1 {

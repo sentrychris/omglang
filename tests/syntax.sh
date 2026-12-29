@@ -207,7 +207,10 @@ bad_program "a type that is not there"   'proc f(x: ) { return x }\n'          "
 bad_program "a type for a result"        'proc f(x): { return x }\n'           "Expected a type"
 bad_program "a type from elsewhere"      'proc f(x: string) { return x }\n'     "It is called 'String'"
 bad_program "another one, for bytes"     'proc f(x: bytes) { return x }\n'      "It is called 'Bytes'"
-bad_program "a field with a type"        'class A { alloc n: Int := 1 }\n'      "The fields of a class cannot have types"
+bad_program "a field without its type"   'class A { alloc n: }\n'               "Expected a type"
+bad_program "a field with neither"       'class A { alloc n }\n'                "Expected ':='"
+bad_program "a field's type from elsewhere" 'class A { static alloc n: int }\n' "It is called 'Int'"
+bad_program "two fields with types"      'class A { alloc n: Int  alloc n: Int }\n' "Duplicate field 'n' in class 'A'"
 bad_program "a list type left open"      'alloc x: [Int := []\n'                "Expected"
 bad_program "a type with the name of a kind" 'type Int := String\n'               "'Int' is a kind of value already"
 bad_program "a type and a class"         'class A {}\ntype A := Int\n'           "'A' is already declared at the top level on line 3"
@@ -456,8 +459,22 @@ while IFS= read -r written && IFS= read -r told; do
 done < tests/fixtures/hints.txt > "$TMPDIR_TEST/hints.txt"
 assert_eq "each says how it is written here" "" "$(diff tests/fixtures/hints.txt "$TMPDIR_TEST/hints.txt")"
 
-# What they say of the library is there.
-hints_std=$(sed -n '/^alloc CC_IN_STD := /,/^})/p' src/compiler.omg | grep -o '"[a-z]*\.[a-z_]*"' | tr -d '"' | sort -u)
+# What other languages have as a method of a value: the interpreter says of each what machine code does.
+hints_vm='import "src/vm.omg" as vm
+for name, ways in {LIST: vm.VM_LIST_WAYS, TEXT: vm.VM_TEXT_WAYS, DICT: vm.VM_DICT_WAYS, NUMBER: vm.VM_NUMBER_WAYS} {
+    for method, how in ways { emit f"{name} {method}={how}" }
+}'
+hints_ways=$(for name in LIST TEXT DICT NUMBER; do
+    sed -n "s/^alloc ${name}_WAYS := \"\(.*\)\"\$/\1/p" src/runtime/x64/core.omg | tr ';' '\n' | sed -e '/^$/d' -e "s/^/$name /" -e 's/\\"/"/g'
+done)
+assert_eq "methods of other languages: the interpreter and machine code say the same" "$hints_ways" \
+    "$("$OMG_NATIVE" -e "$hints_vm" 2>&1 | tr -d '\r')"
+assert_contains "and they are said" "a List has no field or method 'forEach' (it is written for x in xs { ... })" \
+    "$("$OMG_NATIVE" -e '[1].forEach(length)' 2>&1)"
+
+# What all of these say of the library is there.
+hints_std=$({ sed -n '/^alloc CC_IN_STD := /,/^})/p' src/compiler.omg | grep -o '"[a-z]*\.[a-z_]*"' | tr -d '"'
+    printf '%s\n' "$hints_ways" | sed -n 's/^.*=\([a-z]*\.[a-z_]*\)(.*, from std\/[a-z]*$/\1/p'; } | sort -u)
 assert_eq "the library has what the hints say" "" "$(for one in ${hints_std:-none.at_all}; do
     grep -q "^proc ${one#*.}(" "std/${one%%.*}.omg" || echo "$one"
 done)"
@@ -511,6 +528,13 @@ UndefinedIdentError: gone_e on line 3 in FILE
 UndefinedIdentError: gone_f on line 4 in FILE
   4:16 | emit false and gone_f
        |                ^^^^^^"
+names "beside a name that looks like one of raw mode" 'emit 1\n__typo(3)\nemit totel\n' \
+"UndefinedIdentError: __typo on line 2 in FILE
+  2:1 | __typo(3)
+      | ^^^^^^
+UndefinedIdentError: totel on line 3 in FILE
+  3:6 | emit totel
+      |      ^^^^^"
 names "of a module, in what is never compiled" 'import "std/math" as math\nif false { emit math.gone_a }\nproc f() { if false { return math.gone_b(1) } }\nif false { emit [math.gone for math in []] }\n' \
 "UndefinedIdentError: math.gone_a on line 2 in FILE
   2:22 | if false { emit math.gone_a }
@@ -534,6 +558,19 @@ UndefinedIdentError: Itm on line 2 in FILE
 UndefinedIdentError: Nmb on line 3 in FILE
   3:19 | proc g() { for n: Nmb in [] { } }
        |                   ^^^"
+names "in the types of fields" 'class A { alloc b: B?  alloc c: Ct := 1 }\nclass B { alloc many: [Dg]\n static alloc made: proc(A): Fx }\nproc p() { class D { alloc e: [E]  alloc g: [G] }\n class E { } }\n' \
+"UndefinedIdentError: Ct on line 1 in FILE
+  1:33 | class A { alloc b: B?  alloc c: Ct := 1 }
+       |                                 ^^
+UndefinedIdentError: Dg on line 2 in FILE
+  2:24 | class B { alloc many: [Dg]
+       |                        ^^
+UndefinedIdentError: Fx on line 3 in FILE
+  3:30 |  static alloc made: proc(A): Fx }
+       |                              ^^
+UndefinedIdentError: G on line 4 in FILE
+  4:46 | proc p() { class D { alloc e: [E]  alloc g: [G] }
+       |                                              ^"
 printf ';;;omg\nalloc limit := 4\nproc over(x) { return x > limt }\n' > "$TMPDIR_TEST/names_module.omg"
 names "of a module, and in one" 'import "std/str.omg" as str\nimport "names_module.omg" as m\nemit str.uper("a")\nemit m.ovr + m.other\nemit str.newer ?? 5\n' \
 "UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in $TMPDIR_TEST/names_module.omg

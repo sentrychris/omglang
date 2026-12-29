@@ -42,6 +42,15 @@ assert_eq "multi-statement turn" "1
 emit 2
 quit')"
 
+# `help` and `?` as in other languages, unless a program has something of that name, and
+# `exit()` leaves as `exit` does.
+assert_contains "help says how to go on" "The guide is at https://" "$(run_repl 'help')"
+assert_eq "? and help() say the same" "$(run_repl 'help')" "$(run_repl '?')"
+assert_eq "a variable called help" "3" "$(run_repl 'alloc help := 3
+help
+exit()
+emit 5')"
+
 section "REPL: persistent state"
 
 # A binding from turn 1 is visible on turn 2.
@@ -203,6 +212,17 @@ TypeError: n must be Int, not String
 n := "a"
 n := 4
 emit n
+quit')"
+
+# A proc may use what a later line declares, but a line with only the name of a builtin does nothing.
+assert_eq "the name of a builtin alone, in a proc" "UndefinedIdentError: raise (it is called like a proc: 'raise(\"ValueError\", \"what went wrong\")', or 'raise()' for the same error once more) on line 1 in <repl>
+  1:39 | proc again() { try { f() } except e { raise } }
+       |                                       ^^^^^
+3" \
+    "$(run_repl 'proc again() { try { f() } except e { raise } }
+proc later() { return more() }
+proc more() { return 3 }
+emit later()
 quit')"
 
 # Compile errors don't kill the REPL either.

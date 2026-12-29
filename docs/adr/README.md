@@ -71,10 +71,11 @@ replaced it.
 | [71](0071-copies-on-windows.md) | Copies of a program on Windows: started anew, with the memory of the first | accepted; built, tested in Wine |
 | [72](0072-several-programs-in-one-file.md) | Several programs in one file, which looks at its name | accepted; built, tested |
 | [74](0074-a-manual-that-is-run.md) | A guide from the first line on, and a manual whose examples are run | accepted; built, two pages about the web wait for the library |
-| [75](0075-types-for-whole-programs.md) | Types for whole programs: names, procs, fields, interfaces, type parameters | accepted; names, procs, patterns and `for` are built |
+| [75](0075-types-for-whole-programs.md) | Types for whole programs: names, procs, fields, interfaces, type parameters | accepted; names, procs, patterns, `for` and fields are built |
 | [76](0076-tasks.md) | Many things at once: tasks that change places where they wait, and copies for more processors | accepted; coroutines are built, tasks are not |
 | [80](0080-operators-for-classes.md) | A class can say what operators do with its objects; the compiler asks, the runtimes do not | accepted; built, tested |
 | [82](0082-the-same-omg-on-every-system.md) | The same OMG on every system, and one line that installs it | accepted; built, tested; windows on macOS and Windows on ARM are open |
+| [83](0083-what-stays.md) | What stays from version to version, and how something goes away | accepted; what holds from 1.0 on is a proposal |
 | [85](0085-defer.md) | `defer` does something when the block ends, whichever way | accepted; built, tested |
 | [90](0090-a-place-is-a-line-and-a-column.md) | A place is a line and a column in one number, and each instruction has the place of what fails in it | accepted; built |
 | [93](0093-kinds-of-errors-have-parts.md) | A kind of error can have parts, and errors of the system say what they are | accepted; built, tested |
@@ -84,6 +85,7 @@ replaced it.
 | [98](0098-the-name-of-a-builtin-is-a-value.md) | The name of a builtin is a value, as that of a proc is | accepted; built |
 | [99](0099-tests-are-procs.md) | Tests are procs whose names begin with `test_` | accepted; built, tested |
 | [100](0100-which-statements-ran.md) | `omg --cover` counts statements, in the program itself | accepted; built, tested |
+| [103](0103-texts-in-lists-are-in-quotes.md) | Texts inside lists and dicts are shown in quotes, and `none` as a word | accepted; not built yet |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

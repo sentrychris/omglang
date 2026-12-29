@@ -603,6 +603,22 @@ assert_contains "unknown extension reports type"  "unknown file type" "$unknown_
 [ "$unknown_rc" != 0 ] && pass "unknown extension exits non-zero" || \
     fail "unknown extension should exit non-zero"
 
+# What somebody types who does not know the options yet.
+touch "$TMPDIR_TEST/hello.omg"
+meant_out=$(cd "$TMPDIR_TEST" && for word in hello hello. help version run --helo --bild -c -x .; do
+    "$OMG_NATIVE" "$word" 2>&1 && echo "exit code 0"
+done)
+assert_eq "omg hello, omg help, omg --helo: what was probably meant" "there is no file 'hello'; did you mean 'omg hello.omg'?
+there is no file 'hello.'; did you mean 'omg hello.omg'?
+there is no command 'help'; did you mean 'omg --help'?
+there is no command 'version'; did you mean 'omg --version'?
+there is no command 'run'; a program is run with 'omg <file.omg>'
+there is no option '--helo'; did you mean 'omg --help'?
+there is no option '--bild'; did you mean 'omg --build'?
+there is no option '-c'; did you mean 'omg -e'?
+there is no option '-x'; 'omg --help' lists them
+'.' is a folder, not a program" "$(tr -d '\r' <<< "$meant_out")"
+
 # === Files that are not there ==========================================
 section "Driver: a file that cannot be read or written"
 
@@ -968,6 +984,17 @@ line 12: nothing raises 'Dta': did you mean 'Data'?" \
     "$(printf '%s\n' "$chk_kinds_out" | sed 's/^File "[^"]*", //')"
 assert_exit_code "--check fails because of them" 1 \
     "$OMG_NATIVE" --check "$TMPDIR_TEST/chk-kinds.omg"
+# A kind that is worked out comes from somewhere in the program.
+cat > "$TMPDIR_TEST/chk-kinds2.omg" <<'EOF'
+;;;omg
+proc again(kind, why) { raise(kind + ".Lost", why) }
+try { again("NetEror", "x") } except e: NetEror.Lost { emit e }
+try { again("Data", "x") } except e: NetEror.Lost | ValueEror | TimeotError { emit e }
+EOF
+chk_kinds_out=$("$OMG_NATIVE" --check "$TMPDIR_TEST/chk-kinds2.omg" 2>&1 | tr -d '\r') && true
+assert_eq "--check names them too when a kind is worked out, but none that a text begins with" \
+    "line 4: nothing raises 'ValueEror': did you mean 'ValueError'?" \
+    "$(printf '%s\n' "$chk_kinds_out" | sed 's/^File "[^"]*", //')"
 
 # === omg -e / --eval =====================================================
 section "Driver: omg -e / --eval"
