@@ -114,8 +114,7 @@ hands on what another proc gives.
    missing key or a missing file, say so.
 2. Errors at run time name a line and no column. Fields of classes cannot have types
    ([ADR 13](../adr/0013-optional-types.md)).
-3. Workers on Windows (`std/workers` works one after the other there). Compression, TLS and HTTP are
-   in `tools/lib`, not in `std/`.
+3. Compression, TLS and HTTP are in `tools/lib`, not in `std/`.
 4. Speed: `rt_index` with a dict and a text, `length(self.x)`, `list_pop` and `has_key` in place,
    growing in place for variables that closures share and for fields. Kernels for ARM
    go through C.
