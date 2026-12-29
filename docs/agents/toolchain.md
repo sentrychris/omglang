@@ -309,6 +309,11 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   sees that the value fits. A type with a class in it is tested by a proc
   that the compiler adds, `__omg_expect`; procs the compiler adds have
   line 0, and tracebacks leave such lines out.
+- A program carries a table of its lines for tracebacks
+  (`gen_line_rows()` in `native-x64.omg`, read by `rt_trace_row()` in
+  `core.omg`): every 64th row in full, the others as what is different from
+  the row before, two bytes for most. The procs, names and files have
+  tables of their own, and debug information is written apart from it.
 - MAKE_FUNC binds a proc's name to a value where it is defined. A
   top-level proc can be *called* from the start of the program, because
   a CALL finds it in the function table; as a value (`f` without
