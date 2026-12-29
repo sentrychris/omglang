@@ -10,7 +10,8 @@
 # once. On a Linux desktop that is PipeWire or PulseAudio; on OMG OS it
 # is this program. It answers the part of PulseAudio's protocol that the
 # builtins use, and the part that lists programs and sets their volume,
-# so that PulseAudio's own `pactl` can be pointed at it too.
+# so that PulseAudio's own `pactl` can be pointed at it too. Programs also
+# get from it what the microphone hears.
 #
 # One process, one loop: sound first, then whatever the programs have to
 # say. No socket is ever waited for, so a program that stops half way
@@ -20,7 +21,9 @@
 #   mixer.omg     the sound
 #   out.omg       where it goes
 #   cards.omg     which sound card that is, and how loud
+#   mics.omg      the microphones
 #   volume.omg    a command to see and set volumes
+#   record.omg    a command that records
 #
 # More in README.md.
 
@@ -28,6 +31,7 @@ import "wire.omg" as w
 import "mixer.omg" as x
 import "out.omg" as out
 import "cards.omg" as cards
+import "mics.omg" as mics
 
 # What programs may take. All of them belong to one person, who can
 # open the socket; the limits are for programs that have gone wrong.
@@ -39,13 +43,16 @@ alloc MOST_PACKET := 16_777_216
 alloc MOST_UNREAD := 262_144   # bytes of answers that a program has not read
 alloc MOST_NAME := 200         # bytes of a name that are kept
 alloc MOST_DRAINS := 16
+alloc MOST_BEHIND := 196_608   # bytes of a recording that a program has not read
 
 alloc SINK := "omg"            # what an output that is no card is called in the protocol
 alloc QUIET_AFTER := 200       # milliseconds of silence, and the output rests
 
 # What events are about, and what happened (SUBSCRIBE, EVENT).
 alloc ABOUT_SINK := 0
+alloc ABOUT_SOURCE := 1
 alloc ABOUT_INPUT := 2
+alloc ABOUT_OUTPUT := 3        # a program that records
 alloc ABOUT_CLIENT := 5
 alloc ABOUT_SERVER := 7
 alloc IS_NEW := 0
@@ -57,7 +64,8 @@ alloc LONG_AGO := -(1 << 40)     # the clock is near 0 when the computer has jus
 alloc S := {
     clients: [], mixer: false, out: false, heard: 0, busy_at: LONG_AGO,
     next_client: 1, next_input: 1, streams: 0, talk: true,
-    on_cards: false, lead: 0, looked: LONG_AGO
+    on_cards: false, lead: 0, looked: LONG_AGO,
+    records: 0, shared: false
 }
 
 proc say(line) {
@@ -104,6 +112,19 @@ proc refuse(c, tag, why) {
     alloc b := w.command(w.ERROR, tag)
     w.put_u32(b, why)
     return send(c, b)
+}
+
+# A piece of a recording.
+proc send_sound(c, s, b) {
+    if c.gone or s.gone { return none }
+    if c.out_size + length(b) > MOST_BEHIND {
+        s.lost += length(b)
+        return none
+    }
+    append(c.out, w.sound_header(s.channel, length(b)))
+    append(c.out, b)
+    c.out_size += length(b) + 20
+    return none
 }
 
 proc tell_stream(c, command, s) {
@@ -173,6 +194,7 @@ proc play_on(c, now) {
 proc follow_cards(now) {
     if not S.on_cards { return none }
     S.looked := now
+    follow_mics(now)
     alloc news := cards.look(now)
     for c in news[0] { event(ABOUT_SINK, IS_NEW, c.id) }
     for c2 in news[1] { event(ABOUT_SINK, GONE, c2.id) }
@@ -191,6 +213,69 @@ proc follow_cards(now) {
 proc lost_card(now) {
     cards.lost(cards.st.now, now)
     return follow_cards(now)
+}
+
+# --- microphones
+
+proc follow_mics(now) {
+    alloc before := mics.st.now.id
+    alloc news := mics.look(now)
+    for m in news[0] { event(ABOUT_SOURCE, IS_NEW, m.id) }
+    for m2 in news[1] { event(ABOUT_SOURCE, GONE, m2.id) }
+    return changed_mic(before, now)
+}
+
+# Another one is listened to than the one with the number `before`.
+proc changed_mic(before, now) {
+    if mics.st.now.id == before { return none }
+    say(mics.st.now.number < 0 ? "soundd: there is no microphone" : f"soundd: the microphone is {mics.st.now.title}")
+    event(ABOUT_SERVER, CHANGED, w.NONE)
+    for c in S.clients {
+        for channel, s in c.records { event(ABOUT_OUTPUT, CHANGED, s.id) }
+    }
+    return none
+}
+
+# Who may listen to what is said beside the computer. The socket is open for all who may
+# play (--shared), and somebody who has logged in from elsewhere can be among them. So it
+# is for who sits at the computer, whom the login service knows, and for root.
+proc may_record(c) {
+    if not S.shared { return true }
+    alloc who := tcp_peer_user(c.h)
+    if who == none { return false }
+    return who.uid == 0 or file_exists(f"{cards.st.root}/run/login/{who.uid}")
+}
+
+# Hand on what the microphone has heard. It is on only while somebody wants that.
+proc hand_on(now) {
+    alloc wanted := false
+    if S.records > 0 {
+        for c in S.clients {
+            for channel, s in c.records { wanted := wanted or not s.held }
+        }
+    }
+    if not wanted {
+        if mics.is_on() { mics.off() }
+        return none
+    }
+    alloc before := mics.st.now.id
+    alloc got := mics.heard(now)
+    changed_mic(before, now)
+    if length(got[0]) == 0 { return none }
+    for c in S.clients {
+        for channel, s in c.records {
+            if s.held { continue }
+            for piece in mics.hear(s, got[0], got[1]) { send_sound(c, s, piece) }
+        }
+    }
+    return none
+}
+
+proc drop_record(c, s) {
+    dict_delete(c.records, f"{s.channel}")
+    s.gone := true
+    S.records -= 1
+    return event(ABOUT_OUTPUT, GONE, s.id)
 }
 
 # --- streams
@@ -257,6 +342,7 @@ proc make_sound() {
     alloc o := S.out
     alloc now := clock_ms()
     if S.on_cards and now - S.looked >= 1000 { follow_cards(now) }
+    hand_on(now)
     S.heard := heard(now)
     o := S.out
     if x.busy(m) {
@@ -285,8 +371,8 @@ proc time_left() {
     alloc m := S.mixer
     alloc o := S.out
     if not x.busy(m) and clock_ms() - S.busy_at >= QUIET_AFTER {
-        # Resting. Somebody may still wait to hear that all was heard.
-        return S.heard < o.written ? 10 : 1000
+        # Resting. Somebody may still wait to hear that all was heard, or record.
+        return S.heard < o.written or mics.is_on() ? 10 : 1000
     }
     alloc ahead := o.written - S.heard - o.lead
     alloc ms := ahead < 0 ? 0 : ahead * 1000 // o.rate + 1
@@ -422,6 +508,226 @@ proc create_stream(c, tag, r) {
     w.put_usec(b, S.out.lead * 1_000_000 // S.out.rate)
     send(c, b)
     return event(ABOUT_INPUT, IS_NEW, s.id)
+}
+
+# What a program would like for its recording, made into what it gets.
+proc create_record(c, tag, r) {
+    alloc format := w.get_format(r)
+    alloc places := w.get_places(r)
+    alloc id := w.get_u32(r)
+    alloc name := w.get_text(r)
+    w.get_u32(r)               # as much as may wait
+    alloc held := w.get_bool(r)
+    alloc step := w.get_u32(r)
+    alloc i := 0
+    loop i < 9 {
+        w.get_bool(r)          # how to treat other formats, and moving
+        i += 1
+    }
+    alloc props := w.get_props(r)
+    w.get_u32(r)               # only what one program plays
+    whole(r)
+    alloc channels := format[1]
+    alloc rate := format[2]
+    if length(places) != channels {
+        return refuse(c, tag, w.E_INVALID)
+    }
+    if format[0] != 3 or channels > 2 or rate < 4000 or rate > 192_000 {
+        return refuse(c, tag, w.E_NOT_SUPPORTED)
+    }
+    if source_of(id, name) == none or mics.st.now.number < 0 {
+        return refuse(c, tag, w.E_NO_ENTITY)
+    }
+    if not may_record(c) {
+        return refuse(c, tag, w.E_ACCESS)
+    }
+    if S.records >= MOST_STREAMS {
+        return refuse(c, tag, w.E_TOO_LARGE)
+    }
+    # From a hundredth of a second to half of one, in whole moments.
+    alloc frame := 2 * channels
+    alloc least := frame * (rate // 100)
+    step := step == w.NONE ? frame * (rate // 50) : step
+    step := step < least ? least : (step > least * 50 ? least * 50 : step)
+    step -= step % frame
+    alloc s := mics.listener(S.next_input, {rate: rate, channels: channels, step: step})
+    S.next_input += 1
+    S.records += 1
+    alloc channel := 0
+    loop has_key(c.records, f"{channel}") {
+        channel += 1
+    }
+    s.channel := channel
+    s.client := c.id
+    s.title := short(has_key(props, "media.name") ? props["media.name"] : false)
+    s.held := held
+    c.records[f"{channel}"] := s
+
+    alloc b := answer(tag)
+    w.put_u32(b, channel)
+    w.put_u32(b, s.id)
+    w.put_u32(b, MOST_BEHIND)
+    w.put_u32(b, step)
+    w.put_format(b, channels, rate)
+    w.put_places(b, channels)
+    w.put_u32(b, mics.st.now.id)
+    w.put_text(b, mics.st.now.name)
+    w.put_bool(b, false)       # it is not asleep
+    w.put_usec(b, 10_000)
+    send(c, b)
+    return event(ABOUT_OUTPUT, IS_NEW, s.id)
+}
+
+proc about_source(b, m) {
+    w.put_u32(b, m.id)
+    w.put_text(b, m.name)
+    w.put_text(b, m.title)
+    w.put_format(b, 2, mics.RATE)
+    w.put_places(b, 2)
+    w.put_u32(b, w.NONE)
+    w.put_volume(b, [m.volume, m.volume])
+    w.put_bool(b, m.muted)
+    w.put_u32(b, w.NONE)       # not what an output plays
+    w.put_no_text(b)
+    w.put_usec(b, 10_000)
+    w.put_text(b, "soundd.omg")
+    w.put_u32(b, 0)
+    w.put_props(b, {})
+    return w.put_usec(b, 10_000)
+}
+
+proc about_output(b, s, c) {
+    w.put_u32(b, s.id)
+    w.put_text(b, s.title)
+    w.put_u32(b, w.NONE)
+    w.put_u32(b, s.client)
+    w.put_u32(b, mics.st.now.id)
+    w.put_format(b, s.channels, s.rate)
+    w.put_places(b, s.channels)
+    w.put_usec(b, s.have // s.frame * 1_000_000 // s.rate)
+    w.put_usec(b, 10_000)
+    w.put_text(b, s.conv == false ? "copy" : "sinc")
+    w.put_text(b, "soundd.omg")
+    return w.put_props(b, {"application.name": c.name, "media.name": s.title})
+}
+
+# The recording with this number, and its program: [c, s], or false.
+proc find_output(id) {
+    for c in S.clients {
+        for channel, s in c.records {
+            if s.id == id { return [c, s] }
+        }
+    }
+    return false
+}
+
+# The microphone that a command names by number or name, or none.
+proc source_of(id, name) {
+    if name != false {
+        alloc text := bytes_to_string(name)
+        return text == "@DEFAULT_SOURCE@" or text == mics.st.now.name ? mics.st.now : mics.named(text)
+    }
+    return id == w.NONE or id == mics.st.now.id ? mics.st.now : mics.numbered(id)
+}
+
+# Commands about one of the program's own recordings.
+proc record_command(c, number, tag, r) {
+    alloc key := f"{w.get_u32(r)}"
+    alloc s := has_key(c.records, key) ? c.records[key] : false
+    alloc on := number == w.CORK_RECORD ? w.get_bool(r) : false
+    alloc time := number == w.RECORD_LATENCY ? w.get_time(r) : false
+    alloc name := number == w.NAME_RECORD ? w.get_text(r) : false
+    whole(r)
+    if s == false {
+        return refuse(c, tag, w.E_NO_ENTITY)
+    }
+    alloc b := answer(tag)
+    if number == w.RECORD_LATENCY {
+        w.put_usec(b, 0)
+        w.put_usec(b, 10_000 + s.have // s.frame * 1_000_000 // s.rate)
+        w.put_bool(b, not s.held)
+        w.put_time(b, time[0], time[1])
+        alloc now := time_ms()
+        w.put_time(b, now // 1000, now % 1000 * 1000)
+        w.put_s64(b, s.came - s.have)
+        w.put_s64(b, s.came - s.have)
+    } elif number == w.CORK_RECORD {
+        s.held := on
+        event(ABOUT_OUTPUT, CHANGED, s.id)
+    } elif number == w.NAME_RECORD {
+        s.title := short(name)
+        event(ABOUT_OUTPUT, CHANGED, s.id)
+    } elif number == w.FLUSH_RECORD {
+        s.came -= s.have
+        s.have := 0
+    } else {
+        drop_record(c, s)
+    }
+    return send(c, b)
+}
+
+# Commands that look at or change microphones, and who listens to them.
+proc source_command(c, number, tag, r) {
+    alloc b := answer(tag)
+    if number == w.SOURCE_LIST or number == w.OUTPUT_LIST {
+        whole(r)
+        if number == w.SOURCE_LIST {
+            for m in mics.present() { about_source(b, m) }
+        } else {
+            for other in S.clients {
+                for channel, s in other.records { about_output(b, s, other) }
+            }
+        }
+        return send(c, b)
+    }
+    if number == w.OUTPUT_INFO or number == w.KILL_OUTPUT {
+        alloc id := w.get_u32(r)
+        whole(r)
+        alloc found := find_output(id)
+        if found == false {
+            return refuse(c, tag, w.E_NO_ENTITY)
+        }
+        if number == w.OUTPUT_INFO {
+            about_output(b, found[1], found[0])
+        } else {
+            tell_stream(found[0], w.RECORD_KILLED, found[1])
+            drop_record(found[0], found[1])
+        }
+        return send(c, b)
+    }
+    alloc id := number in [w.SOURCE_INFO, w.SOURCE_VOLUME, w.SOURCE_MUTE] ? w.get_u32(r) : w.NONE
+    alloc name := w.get_text(r)
+    alloc volume := number == w.SOURCE_VOLUME ? w.get_volume(r) : false
+    alloc on := number == w.SOURCE_MUTE ? w.get_bool(r) : false
+    whole(r)
+    alloc m := source_of(id, name)
+    if m == none or (m.number < 0 and number != w.SOURCE_INFO) {
+        return refuse(c, tag, w.E_NO_ENTITY)
+    }
+    if number == w.SOURCE_INFO {
+        about_source(b, m)
+    } elif number == w.LOOKUP_SOURCE {
+        w.put_u32(b, m.id)
+    } elif number == w.DEFAULT_SOURCE {
+        # A person has chosen it. It comes first from now on.
+        alloc before := mics.st.now.id
+        alloc now := clock_ms()
+        mics.prefer(m)
+        m.tried := 0
+        mics.choose(now)
+        changed_mic(before, now)
+    } else {
+        if number == w.SOURCE_VOLUME {
+            alloc most := 0
+            for v in volume { most := v > most ? v : most }
+            m.volume := most > 4 * w.FULL ? 4 * w.FULL : most
+        } else {
+            m.muted := on
+        }
+        mics.changed()
+        event(ABOUT_SOURCE, CHANGED, m.id)
+    }
+    return send(c, b)
 }
 
 proc latency(c, tag, s, time) {
@@ -654,7 +960,7 @@ proc control_command(c, number, tag, r) {
     } elif number == w.SUBSCRIBE {
         c.mask := w.get_u32(r)
         whole(r)
-    } elif number in [w.SINK_LIST, w.CLIENT_LIST, w.INPUT_LIST, w.SERVER_INFO, w.SOURCE_LIST] {
+    } elif number in [w.SINK_LIST, w.CLIENT_LIST, w.INPUT_LIST, w.SERVER_INFO] {
         whole(r)
         if number == w.SINK_LIST {
             for sink in cards.present() {
@@ -677,7 +983,7 @@ proc control_command(c, number, tag, r) {
             w.put_text(b, "")
             w.put_format(b, 2, S.mixer.rate)
             w.put_text(b, cards.st.now.name)
-            w.put_text(b, "")
+            w.put_text(b, mics.st.now.number < 0 ? "" : mics.st.now.name)
             w.put_u32(b, 0)
         }
     } else {
@@ -729,6 +1035,15 @@ proc command(c, body) {
     if number in [w.DELETE_STREAM, w.DRAIN_STREAM, w.STREAM_LATENCY, w.CORK_STREAM, w.FLUSH_STREAM, w.TRIGGER_STREAM, w.PREBUF_STREAM, w.NAME_STREAM] {
         return stream_command(c, number, tag, r)
     }
+    if number == w.CREATE_RECORD {
+        return create_record(c, tag, r)
+    }
+    if number in [w.DELETE_RECORD, w.CORK_RECORD, w.FLUSH_RECORD, w.NAME_RECORD, w.RECORD_LATENCY] {
+        return record_command(c, number, tag, r)
+    }
+    if number in [w.SOURCE_LIST, w.SOURCE_INFO, w.LOOKUP_SOURCE, w.SOURCE_VOLUME, w.SOURCE_MUTE, w.DEFAULT_SOURCE, w.OUTPUT_LIST, w.OUTPUT_INFO, w.KILL_OUTPUT] {
+        return source_command(c, number, tag, r)
+    }
     return control_command(c, number, tag, r)
 }
 
@@ -736,7 +1051,7 @@ proc command(c, body) {
 
 proc new_client(h) {
     alloc c := {
-        id: S.next_client, h: h, name: to_bytes(""), known: false, mask: 0, streams: {},
+        id: S.next_client, h: h, name: to_bytes(""), known: false, mask: 0, streams: {}, records: {},
         tag: w.NONE,
         head: bytes_repeat(0, 20), have: 0,      # the header being read
         left: 0, body: false, to: false,         # what is left of its body, and
@@ -821,6 +1136,9 @@ proc drop_client(c) {
     c.gone := true
     for channel in dict_keys(c.streams) {
         drop_stream(c, c.streams[channel])
+    }
+    for channel in dict_keys(c.records) {
+        drop_record(c, c.records[channel])
     }
     alloc i := 0
     loop i < length(S.clients) {
@@ -984,6 +1302,7 @@ proc main() {
             S.talk := false
         } elif a == "--shared" {
             shared := true
+            S.shared := true
         } elif a == "--help" or a == "-h" {
             usage()
         } elif not (a in ["--socket", "--out", "--rate", "--lead", "--volume", "--state"]) {
@@ -1028,6 +1347,7 @@ proc main() {
         cards.st.start := [loud, loud]
         if S.on_cards {
             alloc trouble := state == "" ? none : cards.remember(state)
+            mics.remember()
             if trouble != none { say(f"soundd: {trouble}") }
             follow_cards(clock_ms())
         } else {
