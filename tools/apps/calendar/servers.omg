@@ -1,0 +1,363 @@
+;;;omg
+
+# tools/apps/calendar/servers.omg
+#
+# The accounts on servers, for the windows of the calendar and the contacts: which there are,
+# how they are doing, and all that has to be asked. The work is done by omg-agenda
+# (tools/calendar/service.omg), which goes on when the window is closed.
+#
+#     alloc v := servers.Servers(win, {call: service.call, agenda: "/bin/omg-agenda", changed: proc() { ... }})
+#     v.begin()
+#     v.changed()                    # something was changed here, and goes to the servers soon
+#     v.words()                      # "All is up to date, 10:20", for the line at the bottom
+#     v.trouble()                    # {text, button, fn} for what somebody has to do, or none
+#     v.manage()                     # the dialog with the accounts
+
+import "../../calendar/accounts.omg" as accounts
+import "../../calendar/dav.omg" as dav
+import "../../calendar/store.omg" as store
+import "../../calendar/sync.omg" as sync
+import "../../keys/ask.omg" as keys
+import "../../lang/errors.omg" as errors
+import "../../lang/say.omg" as say
+import "../../lib/clock.omg" as clock
+import "../../lib/talk.omg" as talk
+import "../../mail/asking.omg" as passwords
+import "../../print/lib/trust.omg" as known
+import "../../ui/ui.omg" as ui
+import "std/json" as json
+import "std/list" as lists
+import "std/str" as str
+
+# say this
+alloc AWAY := "The program that keeps calendars and contacts in step with servers, omg-agenda, does not run."
+# say this
+alloc NOTE := "This program is made for your own server or that of your provider. Its encryption was not checked by anybody outside of the OMG project yet."
+
+class Servers {
+    proc init(win, o) {
+        self.win := win
+        self.o := o
+        self.talk := none
+        self.works := false
+        self.state := {}
+        self.list := []                    # the accounts
+        self.shown := none                 # what is to be drawn anew in the dialog, while it is open
+        self.job := none                   # an attempt that is going on
+        self.asked := {}                   # accounts whose password was asked for, and not said
+    }
+    proc begin() {
+        self.read()
+        # nothing on a server: then nothing has to run for this window
+        self.connect(self.list != [] or lists.any(store.all("calendars"), proc(s) { return s.address() != "" }))
+        return none
+    }
+    proc read() {
+        try { self.list := accounts.all() } except e { self.list := [] }
+        return none
+    }
+    proc connect(start) {
+        if self.talk != none and self.talk.h != none { return true }
+        try { self.talk := start ? self.o.call(none) : none } except e { self.talk := none }
+        if self.talk == none { return false }
+        alloc h := self.talk.h
+        self.win.hear(h, proc() { return self.hear(h) })
+        return true
+    }
+    proc hear(h) {
+        if self.talk == none { return self.win.deaf(h) }
+        for m in self.talk.hear() ?? [] {
+            if type_of(m) != type_of({}) or not has_key(m, "state") { continue }
+            self.works := m.works
+            self.state := m.state
+            self.o.changed()
+            alloc fn := self.shown
+            if fn != none { fn() }
+        }
+        if self.talk.h == none {
+            self.win.deaf(h)
+            self.talk := none
+            self.works := false
+            self.win.after(3000, proc() { return self.connect(self.list != []) })
+        }
+        return none
+    }
+    proc tell(what) { return self.connect(true) and self.talk.say(what) }
+    # Something in a calendar with a server is another one now.
+    proc changed() { return self.talk != none and self.talk.say({"do": "changed"}) }
+    proc now() { return self.tell({"do": "now"}) }
+    proc end() {
+        if self.job != none { self.job.stop() }
+        if self.talk != none and self.talk.h != none { self.talk.close() }
+        self.talk := none
+        return none
+    }
+
+    # --- how they are doing ---
+
+    proc called(id) {
+        for a in self.list { if a.id == id { return a.name } }
+        if str.starts_with(id, "calendars/") {
+            alloc s := store.one("calendars", id[10:])
+            if s != none { return s.name }
+        }
+        return id
+    }
+    proc words() {
+        if self.state == {} { return self.works ? say.of("Asking the servers…") : "" }
+        for id, s in self.state { if s.kind != "" and s.kind != "DavLine" { return say.about(self.called(id), say.sentence(s.why)) } }
+        for id, s in self.state { if s.kind == "DavLine" { return say.about(self.called(id), say.of("the server cannot be reached. It is tried again.")) } }
+        if self.works { return say.of("Asking the servers…") }
+        alloc when := 0
+        for id, s in self.state { if when == 0 or s.when < when { when := s.when } }
+        return when == 0 ? "" : say.fill("The same as on the servers, {1}", [say.time(clock.local(when), self.o.hours())])
+    }
+    # What only a person can do: say a password, or that a certificate is right.
+    proc trouble() {
+        for a in self.list {
+            if not has_key(self.state, a.id) or has_key(self.asked, a.id) { continue }
+            alloc s := self.state[a.id]
+            if s.kind == "Password" or s.kind == "DavLogin" {
+                return {text: s.kind == "Password" ? say.fill("The password for {1} is missing.", [a.name]) : say.fill("The server does not take the password for {1}.", [a.name]), button: "Password…", fn: proc() { return self.ask_password(a) }}
+            }
+            if s.kind == "DavCertificate" and has_key(s, "strange") and s.strange != none {
+                return {text: say.about(a.name, say.sentence(s.why)), button: "Look at it…", fn: proc() { return self.ask_trust(s.strange, proc() { return self.tell({"do": "now", id: a.id}) }) }}
+            }
+        }
+        return none
+    }
+
+    # --- passwords and certificates ---
+
+    proc keep(a, password, keeps) {
+        if keeps { keys.put(accounts.key(a.id), password, say.fill("Calendar and contacts of {1}", [a.name])) } else { keys.drop(accounts.key(a.id)) }
+        if has_key(self.asked, a.id) { dict_delete(self.asked, a.id) }
+        return self.tell({"do": "password", id: a.id, password: password})
+    }
+    proc ask_password(a) {
+        alloc s := passwords.secret()
+        alloc why := has_key(self.state, a.id) and self.state[a.id].kind == "DavLogin" ? self.state[a.id].why : ""
+        alloc kids := [ui.paragraph(say.fill("The password of {1} for {2}:", [a.user, a.address])), s.field, s.all]
+        if why != "" { kids := [ui.set(ui.paragraph(say.sentence(why)), {color: "danger"}), *kids] }
+        ui.dialog(self.win, "Password", ui.set(ui.Column(kids), {gap: 10, width: 400}), [["Cancel", proc() {
+            self.asked[a.id] := true
+            self.o.changed()
+            return true
+        }, ""], ["Save", proc() {
+            if s.field.text() == "" {
+                s.field.set_bad("The password is missing")
+                return false
+            }
+            self.keep(a, s.field.text(), s.keeps.on)
+            return true
+        }, "primary"]], none)
+        return self.win.set_focus(s.field)
+    }
+    # `x` is dav.strange: a certificate that nobody known has signed, or another one than before.
+    proc ask_trust(x, fn) {
+        alloc says := x.before != none ?
+            say.fill("{1} shows another certificate than the one that you have said yes to. Somebody could be in between who reads your password and all that you send. Only go on when who runs the server has told you that it has a new one.", [x.host]) :
+            say.fill("{1} cannot show that it is the right server ({2}). That is so for servers that people run themselves. But somebody could also be in between who reads your password and all that you send.", [x.host, x.why])
+        alloc sum := ui.set(ui.Area("Sum of the certificate (SHA-256)", str.to_upper(x.sum), none), {readonly: true, kind: "code", wrap: true, rows_high: 3})
+        return ui.dialog(self.win, "Is this the right server?", ui.set(ui.Column([ui.paragraph(says), ui.paragraph("Compare this with what who runs the server has told you:"), sum]), {gap: 10, width: 460}), [
+            ["Stay away", none, "primary"], ["This is the right one", proc() {
+                known.change(proc(t) { t[known.name_of(x.host, x.port)] := {sha256: x.sum} })
+                fn()
+                return true
+            }, "danger"]
+        ], none)
+    }
+
+    # --- the dialog ---
+
+    proc manage() {
+        self.read()
+        alloc list := ui.set(ui.List("Accounts", [], none), {rows_high: 6, grow: 1, empty: say.of("There is no account yet")})
+        alloc told := ui.set(ui.paragraph(""), {widest: 460, role: "status", as_is: true, color: "muted"})
+        alloc one := proc() { return list.at >= 0 and list.at < length(self.list) ? self.list[list.at] : none }
+        alloc secret := ui.Button("Password…", proc() { alloc a := one() return a == none ? none : self.ask_password(a) })
+        alloc away := ui.Button("Remove…", proc() { alloc a := one() return a == none ? none : self.drop(a, proc() { return self.shown() }) })
+        alloc chosen := proc() {
+            alloc a := one()
+            for b in [secret, away] { b.enable(a != none) }
+            alloc text := a == none ? "" : self.told(a)
+            told.set_text(text)
+            told.show(text != "")
+            return none
+        }
+        alloc fill := proc() {
+            alloc at := list.at
+            list.set_items([{text: a.name, icon: "user", note: self.short(a)} for a in self.list])
+            list.set_at(at < 0 and self.list != [] ? 0 : at < length(self.list) ? at : length(self.list) - 1)
+            return chosen()
+        }
+        list.fn := proc(l) { return chosen() }
+        self.shown := fill
+        fill()
+        ui.dialog(self.win, "Accounts", ui.set(ui.Column([
+            ui.set(ui.paragraph("Calendars and address books on a server are the same on all your devices."), {color: "muted", widest: 460}), list, told,
+            ui.set(ui.Flow([ui.set(ui.Button("Add…", proc() { return self.add(fill) }), {icon: "plus"}), secret, away]), {gap: 8})
+        ]), {gap: 10, width: 460}), [["Close", none, "primary"]], none)
+        self.win.set_focus(list)
+        return none
+    }
+    proc short(a) {
+        if not has_key(self.state, a.id) { return "" }
+        alloc s := self.state[a.id]
+        return s.kind == "" ? say.of("good") : s.kind == "Password" or s.kind == "DavLogin" ? say.of("password missing") : s.kind == "DavLine" ? say.of("not reached") : say.of("trouble")
+    }
+    proc told(a) {
+        if not has_key(self.state, a.id) { return "" }
+        alloc s := self.state[a.id]
+        return s.kind != "" ? say.sentence(s.why) : say.fill("The same as on the server, {1}", [say.time(clock.local(s.when), self.o.hours())])
+    }
+
+    # The calendars go away here, and stay on the server.
+    proc drop(a, fn) {
+        return ui.confirm(self.win, "Remove this account?", say.fill("The calendars and address books of {1} stay on the server. On this computer they are deleted, also what was changed and has not come to the server yet.", [a.name]), "Remove", true, proc() {
+            try {
+                accounts.remove(a.id)
+                keys.drop(accounts.key(a.id))
+                for kind in ["calendars", "contacts"] { for s in store.all(kind) { if s.account == a.id { store.destroy(s) } } }
+            } except e { ui.message(self.win, "The account could not be removed", errors.sentence(e), "error") }
+            self.read()
+            self.tell({"do": "accounts"})
+            self.o.changed()
+            return fn()
+        })
+    }
+
+    # A second program that tries it, so that the window goes on. heard({kind, why, ...} or none).
+    proc attempt(what, heard) {
+        if self.o.agenda == "" { return heard(none) }
+        alloc p := process_start([self.o.agenda, "--try"], {stdin: "pipe", stdout: "pipe", stderr: "null", env: {OMG_LANGUAGE: say.now.code}})
+        alloc b := string_bytes(json.stringify(what) + "\n")
+        try {
+            alloc at := 0
+            loop at < length(b) { at += tcp_write(p.stdin, b, at) }
+        } except e { }
+        tcp_close(p.stdin)
+        alloc t := talk.Talk(p.stdout)
+        alloc h := t.h
+        alloc stop := proc() {
+            self.win.deaf(h)
+            self.job := none
+            try { process_kill(p.process) } except e { }
+            if t.h != none { t.close() }
+            try { process_wait(p.process, -1) } except e { }
+            return none
+        }
+        self.job := {stop: stop}
+        self.win.hear(h, proc() {
+            alloc said := t.hear()
+            if said == [] { return none }
+            stop()
+            return heard(said == none ? none : said[0])
+        })
+        return none
+    }
+
+    # Another account. The password is only sent when somebody pushes the button.
+    proc add(fn) {
+        # say: "Address"
+        alloc st := {layer: none}
+        alloc told := ui.set(ui.paragraph(""), {role: "status", as_is: true, widest: 460})
+        told.show(false)
+        alloc tell := proc(text, color) {
+            told.color := color
+            told.set_text(text)
+            return told.show(text != "")
+        }
+        alloc user := ui.set(ui.Field("User name", "", none), {hint: say.of("Only if it is not the address")})
+        alloc address := ui.set(ui.Field("Address", "", proc(f) {
+            f.set_bad("")
+            alloc special := dav.known(dav.domain_of(f.text()))
+            return tell(special == none ? "" : say.of(has_key(special, "cannot") ? special["cannot"] : special.hint), special != none and has_key(special, "cannot") ? "danger" : "muted")
+        }), {hint: "ada@example.org"})
+        alloc s := passwords.secret()
+        alloc go := proc() {
+            alloc a := {id: accounts.fresh_id(), address: str.trim(address.text()), user: str.trim(user.text()), without: []}
+            if a.address == "" or str.contains(a.address, " ") {
+                address.set_bad("An address, or the name of a server")
+                self.win.set_focus(address)
+                return none
+            }
+            if a.user == "" { a.user := a.address }
+            if s.field.text() == "" {
+                s.field.set_bad("The password is missing")
+                self.win.set_focus(s.field)
+                return none
+            }
+            if self.job != none { return none }
+            s.field.set_bad("")
+            a.name := str.contains(a.address, "@") or a.user == a.address ? a.address : f"{a.user}, {dav.domain_of(a.address)}"
+            tell(say.fill("Asking {1}…", [dav.domain_of(a.address)]), "muted")
+            return self.attempt({address: a.address, user: a.user, password: s.field.text()}, proc(r) {
+                if r == none { return tell(say.of(AWAY), "danger") }
+                if r.kind == "DavCertificate" and r.strange != none {
+                    tell(say.sentence(r.why), "danger")
+                    return self.ask_trust(r.strange, proc() { return self.win.after(0, st.go) })
+                }
+                if r.kind != "" { return tell(say.sentence(r.why), "danger") }
+                try { accounts.put(a) } except e { return tell(errors.sentence(e), "danger") }
+                self.read()
+                self.keep(a, s.field.text(), s.keeps.on)
+                self.tell({"do": "accounts"})
+                fn()
+                self.o.changed()
+                self.win.take_layer(st.layer)
+                return ui.message(self.win, "The account is there", say.fill("There are {1} and {2}. They appear in the windows as soon as they were fetched.", [
+                    say.many(length(r.calendars), "one calendar", "{n} calendars", []), say.many(length(r.contacts), "one address book", "{n} address books", [])
+                ]), "info")
+            })
+        }
+        st.go := go
+        st.layer := ui.dialog(self.win, "Add an account", ui.set(ui.Column([
+            ui.set(ui.paragraph("The address for mail that belongs to it, or the address of your own server, such as cloud.example.org."), {widest: 460}),
+            ui.form([address, s.field, user]), s.all, told, ui.set(ui.paragraph(NOTE), {kind: "small", color: "muted", widest: 460})
+        ]), {gap: 12, width: 460}), [["Cancel", proc() { if self.job != none { self.job.stop() } return true }, ""], ["Log in", proc() {
+            go()
+            return false
+        }, "primary"]], proc() { return self.job != none ? self.job.stop() : none })
+        self.win.set_focus(address)
+        return none
+    }
+
+    # A calendar that somebody has published at an address: it can only be read. fn(shelf)
+    proc subscribe(text, fn) {
+        alloc st := {layer: none}
+        alloc told := ui.set(ui.paragraph(""), {role: "status", as_is: true, widest: 420})
+        told.show(false)
+        alloc tell := proc(text, color) {
+            told.color := color
+            told.set_text(text)
+            return told.show(text != "")
+        }
+        alloc address := ui.set(ui.Field("Address", text, proc(f) { return f.set_bad("") }), {hint: "https://…/holidays.ics"})
+        st.layer := ui.dialog(self.win, "Subscribe to a calendar", ui.set(ui.Column([
+            ui.set(ui.paragraph("Holidays, matches or timetables that somebody has published. They can only be read here, and are fetched again each hour."), {color: "muted", widest: 420}), address, told
+        ]), {gap: 10, width: 420}), [["Cancel", proc() { if self.job != none { self.job.stop() } return true }, ""], ["Subscribe", proc() {
+            if self.job != none { return false }
+            alloc at := str.trim(address.text())
+            if not str.contains(at, ".") {
+                address.set_bad("An address on the web")
+                return false
+            }
+            at := sync.feed_address(at)
+            tell(say.fill("Asking {1}…", [dav.domain_of(at)]), "muted")
+            self.attempt({feed: at}, proc(r) {
+                if r == none { return tell(say.of(AWAY), "danger") }
+                if r.kind == "DavCertificate" and r.strange != none { return self.ask_trust(r.strange, proc() { return tell(say.of("Now it can be tried again."), "muted") }) }
+                if r.kind != "" { return tell(say.sentence(r.why), "danger") }
+                alloc name := str.trim(r.name)
+                alloc s := store.make("calendars", {name: name == "" ? dav.domain_of(at) : name[:80], address: at, readonly: true, quiet: true})
+                self.win.take_layer(st.layer)
+                self.now()
+                return fn(s)
+            })
+            return false
+        }, "primary"]], proc() { return self.job != none ? self.job.stop() : none })
+        self.win.set_focus(address)
+        return none
+    }
+}
