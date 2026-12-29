@@ -45,7 +45,9 @@ in: theme, size, clock, and what is printed on the keys, and the same help
 for eyes, ears and hands is on. That is kept in `/etc/login`. The
 [screen reader](../desktop/reader/README.md) can also be turned on here,
 with the logo key, Alt and S, before there is anybody; whoever logs in
-then has it on their desktop too.
+then has it on their desktop too. On an [encrypted disk](../os/crypt/README.md)
+the service also notes the language beside the passwords, with
+`omg-disk --language`, so that the computer asks for the password in it.
 
 A single person without a password does not see the login screen when
 the computer has just been switched on. On a system that was started

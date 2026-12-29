@@ -14,6 +14,8 @@ disk. For a change it asks for one that works first.
 - `--remove NUMBER`: this one does not count any more. The last one has to stay
 - `--keyboard NAME`: the keyboard that they are typed on when the computer starts,
   such as `de`
+- `--language CODE`: the language in which the computer asks for them then, such as `de`.
+  It is that of the login screen, and changes with it by itself
 
 **If all of them are forgotten, nobody can open the files again**, and nothing on the
 computer can help. A disk is encrypted when the system is

@@ -26,6 +26,9 @@ When the computer starts, a screen asks for the password. A computer without a s
 | `omg-disk --recovery` | One that is drawn at random, 32 letters, to be written down. Capitals, spaces and hyphens do not matter when it is typed |
 | `omg-disk --remove NUMBER` | One of them does not open the disk any more. The last one stays |
 | `omg-disk --keyboard NAME` | The keyboard that they are typed on when the computer starts, as in `de` |
+| `omg-disk --language CODE` | The language in which the computer asks for them then, as in `de` |
+
+It asks in the language of the login screen: the installer notes that beside the passwords, and the [login service](../../login/README.md) writes it there anew when it becomes another one. A program that runs before there are any files could not know it otherwise. What the kernel or the system says when something fails stays in English.
 
 In the settings a new password can have the name of whom it is for. That is written in front of the files, where everybody who has the disk can read it.
 
@@ -69,13 +72,14 @@ What is written in front of the files is there twice. With either copy the compu
 | `disk.omg` | `omg-disk` |
 | `talk.omg` | `omg-disk --talk`, for the settings: requests and answers as lines of JSON |
 | [`../unlock/`](../unlock/) | What asks when the computer starts: `unlock.omg`, `typing.omg` (keys become characters), `view.omg` (the screen). It is `/bin/init` of `unlock.img`, a filesystem of its own that the kernel takes into memory |
+| [`../unlock/said.omg`](../unlock/said.omg), `make_texts.omg`, `texts.omg` | What it says in other languages. There is no room for their fonts and for what joins and turns letters, so `make_texts.omg` puts every text in its place while the system is built, and only the outlines that it needs come along: 50 KB for each language. A new text on that screen belongs into `said.omg` too, or it stays in English |
 | [`../kernel/crypt.omg`](../kernel/crypt.omg) | `/dev/crypt`, the disks that it gives, and where `unlock.img` comes from |
 | [`../kernel/aes.omg`](../kernel/aes.omg) | AES-256-XTS in the kernel |
 | [`../../lib/`](../../lib/) | `argon2.omg`, `blake2b.omg` and `xts.omg` for programs |
 
-To look at the screen that asks without starting anything: `unlock --root DIR` on Linux, with a directory that has what it wants of `/dev`, `/proc` and `/sys`.
+To look at the screen that asks without starting anything: `unlock --root DIR` on Linux, with a directory that has what it wants of `/dev`, `/proc` and `/sys`, and in `/usr/share/unlock` what `make_texts.omg` writes. `tests/crypt/texts_test.omg DIR draw` makes a picture of it.
 
-`tests/run.sh os` checks the ciphers and the format, exchanges disks with `cryptsetup`, cuts the power at each step of a new password, reads headers with anything in them (`crypt_test strangers NUMBER SEED` for more of them), and lets each write of an encrypted installation fail. `tests/run.sh os-boot`, part `crypt`, starts encrypted disks from a BIOS and from UEFI, types wrong and right passwords, updates and repairs one, and pulls out an encrypted stick.
+`tests/run.sh os` checks the ciphers and the format, exchanges disks with `cryptsetup`, cuts the power at each step of a new password, reads headers with anything in them (`crypt_test strangers NUMBER SEED` for more of them), looks whether every language has everything that the screen can say, and lets each write of an encrypted installation fail. `tests/run.sh os-boot`, part `crypt`, starts encrypted disks from a BIOS and from UEFI, compares the screen with what it should be in German and Arabic, types wrong and right passwords, updates and repairs one, and pulls out an encrypted stick.
 
 ## Left out
 
