@@ -161,7 +161,7 @@ done
 on_usb phone:plain:spills
 for size in 3000 20000000; do
     head -c $size "$D/large" > "$D/moved"
-    is "the file manager keeps a file of $size bytes that did not arrive" "[the disk cannot be read or written here, not all of it could be copied, so it is still here too] $size" \
+    is "the file manager keeps a file of $size bytes that did not arrive" "[\"the disk cannot be read or written here\", \"not all of it could be copied, so it is still here too\"] $size" \
         "$("$BIN/files_test" --move "$D/moved" "$at/moved" 2>&1) $(stat -c %s "$D/moved")"
 done
 is "and nothing of it stays there" "" "$(ls -A "$at" | grep "moved\|part")"
