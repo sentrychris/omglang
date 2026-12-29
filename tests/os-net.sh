@@ -381,6 +381,55 @@ osn_wifi() {
 }
 osn_later osn_wifi
 
+# osn_bluetooth: a machine with an adapter for Bluetooth as in many notebooks, which a program imitates
+# (tests/fixtures/os/usb_bluetooth.omg), with a keyboard and a mouse near it. The adapter has to be given its program.
+# Then somebody types on that keyboard, pulls the adapter out and puts it in again.
+osn_bluetooth() {
+    local run="$OSN_W/bluetooth" qemu adapter="" n i
+    trap '' PIPE
+    mkfifo "$run.mon"
+    mkdir "$run.room"
+    printf '%s\n' "intel tools/bluetooth/firmware" "le C4:55:66:77:88:99 2 Small keyboard" "le C4:55:66:77:88:01 3 curve=0 wrong=mouse Mouse" > "$run.room/room"
+    touch "$run.room/do" "$run.room/heard"
+    "$OSN_QEMU" -m 256M -display none -snapshot -drive "format=raw,file=$OSN_W/bluetooth-disk.img" \
+        -serial "file:$run.log" -monitor stdio -nic none -device qemu-xhci,id=usb \
+        -chardev "socket,id=c1,server=on,wait=off,path=$run.1.sock" -chardev "socket,id=c2,server=on,wait=off,path=$run.2.sock" \
+        -device usb-redir,chardev=c1,id=adapter,bus=usb.0 \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial" < "$run.mon" > "$run.qemu" 2>&1 &
+    qemu=$!
+    exec 8> "$run.mon"
+    for n in 1 2; do
+        for i in $(seq 100); do [ -S "$run.$n.sock" ] && break; sleep 0.1; done
+        "$OSN_W/usb_bluetooth" "$run.$n.sock" "$run.room" > "$run.$n.usb" 2>&1 &
+        adapter="$adapter $!"
+    done
+    osn_wait "$run.log" '^\[OMG-OS\] Console ready'
+    osn_type "sh /check/bluetooth.sh"
+    osn_wait "$run.log" '^\[TERM\] Type [0-9]'
+    sleep 1
+    echo "1 person $(sed -n 's/^\[TERM\] Type \([0-9]*\) on.*/\1/p' "$run.log")" >> "$run.room/do"
+    osn_wait "$run.log" '^\[TERM\] Seccomp:'
+    echo "1 text ls /By_RADIO~" >> "$run.room/do"
+    osn_wait "$run.log" '^\[TERM\] .*no such'
+    echo "device_del adapter" >&8
+    osn_type "sleep 3"
+    osn_type "omg-bluetooth"
+    osn_wait "$run.log" '^\[TERM\] There is no adapter'
+    echo "device_add usb-redir,chardev=c2,id=other,bus=usb.0" >&8
+    osn_times 2 "$run.room/heard" '^1: works'
+    osn_times 2 "$run.room/heard" '^1: lights 0'
+    echo "1 text ls /check~" >> "$run.room/do"
+    osn_wait "$run.log" '^\[TERM\]   bluetooth.sh'
+    osn_type "omg-bluetooth"
+    osn_wait "$run.log" '^\[TERM\]   Small keyboard .*connected'
+    sleep 1
+    echo quit >&8 2>/dev/null
+    exec 8>&-
+    wait "$qemu"
+    kill $adapter 2>/dev/null
+}
+osn_later osn_bluetooth
+
 
 # A web server on this computer, which the machine sees as 10.0.2.2.
 osn_build=$("$OMG_NATIVE" --build tools/site/http_server.omg "$OSN_W/http_server" 2>&1)
@@ -449,7 +498,8 @@ osn_build=$("$OSN_W/build_os" "${osn_browser[@]}" --add "$osn_ca" --add "$OSN_W/
 assert_contains "a disk image with programs builds" "OMG-OS Image Build Complete" "$osn_build"
 osn_build=$("$OSN_W/build_os" --add "$OSN_W/usock=bin/usock" --add "$OSN_W/fixed=etc/network" "$OSN_W/fixed-disk" 2>&1)
 assert_contains "and one with an address in /etc/network" "OMG-OS Image Build Complete" "$osn_build"
-for osn_p in tools/wifi/wifi.omg:omg-wifi tools/shell/shell.omg:sh tools/unix/mkdir.omg:mkdir tools/unix/sleep.omg:sleep tools/unix/grep.omg:grep tests/os-net/flood.omg:flood tests/fixtures/os/usb_wifi.omg:usb_wifi tests/wifi/point.omg:wifi-point; do
+for osn_p in tools/wifi/wifi.omg:omg-wifi tools/shell/shell.omg:sh tools/unix/mkdir.omg:mkdir tools/unix/sleep.omg:sleep tools/unix/grep.omg:grep tests/os-net/flood.omg:flood tests/fixtures/os/usb_wifi.omg:usb_wifi tests/wifi/point.omg:wifi-point \
+    tools/bluetooth/bluetooth.omg:omg-bluetooth tests/fixtures/os/usb_bluetooth.omg:usb_bluetooth; do
     osn_build=$("$OMG_NATIVE" --build "${osn_p%:*}" "$OSN_W/${osn_p#*:}" 2>&1)
     assert_contains "${osn_p%:*} builds" "built:" "$osn_build"
 done
@@ -460,6 +510,9 @@ done
 osn_build=$("$OSN_W/build_os" --size 32 --add "$OSN_W/sh=bin/sh" --add "$OSN_W/mkdir=bin/mkdir" --add "$OSN_W/sleep=bin/sleep" --add "$OSN_W/grep=bin/grep" --add "$OSN_W/omg-wifi=bin/omg-wifi" --add "$OSN_W/omg-tap=bin/omg-tap" --add "$OSN_W/omg-usb-talk=bin/omg-usb-talk" --add "$OSN_W/flood=bin/flood" \
     --add tools/wifi/firmware=usr/lib/firmware --add tests/os-net/wifi.sh=check/wifi.sh "$OSN_W/wifi-disk" 2>&1)
 assert_contains "and one for Wi-Fi" "OMG-OS Image Build Complete" "$osn_build"
+osn_build=$("$OSN_W/build_os" --size 32 --add "$OSN_W/sh=bin/sh" --add "$OSN_W/mkdir=bin/mkdir" --add "$OSN_W/sleep=bin/sleep" --add "$OSN_W/grep=bin/grep" --add "$OSN_W/omg-bluetooth=bin/omg-bluetooth" --add "$OSN_W/omg-usb-talk=bin/omg-usb-talk" \
+    --add tools/bluetooth/firmware=usr/lib/firmware/intel --add tests/os-net/bluetooth.sh=check/bluetooth.sh "$OSN_W/bluetooth-disk" 2>&1)
+assert_contains "and one for Bluetooth" "OMG-OS Image Build Complete" "$osn_build"
 
 # osn_address: the machine for tests/os-net/peer_addr.omg, which says when it
 # is time to type something.
@@ -1205,6 +1258,35 @@ is in" "$(osn_said "$OSN_W/wifi.point" 's/.*\(has .*\|is in\)$/\1/p')"
 assert_eq "and the adapters find nothing wrong with their driver" "0 complaints
 0 complaints" "$(cat "$OSN_W"/wifi.*.usb | sed -n 's/.*\(complaint: .*\|[0-9][0-9]* complaints\)$/\1/p')"
 assert_eq "nor does anything panic" "" "$(grep '^\[FAULT\]\|^\[PANIC\]\|BUG:' "$OSN_W/wifi.log")"
+
+section "OMG-OS: a keyboard and a mouse on Bluetooth"
+assert_eq "the adapter gets the program of its maker, each time that it is plugged in" \
+    "adapter: 2729 parts, 675496 bytes, as in the file
+adapter: 2 settings, as in the file
+adapter: 2729 parts, 675496 bytes, as in the file
+adapter: 2 settings, as in the file" "$(grep '^adapter' "$OSN_W/bluetooth.room/heard")"
+assert_eq "both get to know the computer, one of them with a number" \
+    "Bluetooth is on, and this computer knows no device. To find some: omg-bluetooth look
+Looking for Mouse.
+Connected. From now on it comes by itself.
+Looking for Small keyboard.
+Type NUMBER on the device, and then Enter.
+Connected. From now on it comes by itself." \
+    "$(osn_said "$OSN_W/bluetooth.log" '/^\[TERM\] Bluetooth is on/,/^\[TERM\] Uid/p' | sed 's/^\[TERM\] //; s/Type [0-9]*/Type NUMBER/; /^Uid/d' | head -n 6)"
+assert_eq "what reads the messages of strangers runs as a user of its own and has given up its rights" "Uid: 105
+Seccomp: 2" "$(osn_said "$OSN_W/bluetooth.log" 's/^\[TERM\] \(Uid:\|Seccomp:\)[[:space:]]*\([0-9]*\).*/\1 \2/p')"
+assert_eq "what somebody types there arrives, with Shift" "/By_RADIO: There is no such file" \
+    "$(osn_said "$OSN_W/bluetooth.log" 's/^\[TERM\] \(\/By.*\)/\1/p')"
+assert_eq "also after the adapter was pulled out and put in again" \
+    "There is no adapter for Bluetooth.
+  Mouse           C4:55:66:77:88:01  keyboard    not here
+  Small keyboard  C4:55:66:77:88:99  keyboard    not here
+  bluetooth.sh
+Bluetooth is on.
+  Mouse           C4:55:66:77:88:01  keyboard    connected
+  Small keyboard  C4:55:66:77:88:99  keyboard    connected" \
+    "$(osn_said "$OSN_W/bluetooth.log" '/There is no adapter/,$s/^\[TERM\] \(There is no a.*\|  [MSb].*\|Bluetooth is on.\)/\1/p' | sed 's/, battery.*//; s/sh  *[0-9]* B/sh/')"
+assert_eq "and nothing panicked" "" "$(grep '^\[FAULT\]\|^\[PANIC\]\|BUG:' "$OSN_W/bluetooth.log")"
 
 section "OMG-OS: several network cards, and one that does not interrupt"
 osn_cards() { grep '^\[OMG-OS\] Network: \|^\[NET\] address fe80\|answered' "$OSN_W/$1.log" | tr -d '\r' | sed 's/^\[[^ ]* //; s/, fastest.*//; s/ irq=[0-9][0-9]*/ irq/'; }
