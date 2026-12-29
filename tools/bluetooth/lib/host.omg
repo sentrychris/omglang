@@ -59,6 +59,7 @@ import "stream.omg" as stream
 alloc LOOK_CLASSIC := 4                 # times 1.28 s, one after the other as long as somebody looks,
 alloc LOOK_LE := 4000                   # ms
 alloc KEPT := 100                       # devices in the list of those that are near
+alloc SHAPE := 8192                     # bytes in what is to be remembered about a device. A keyboard has less than 1000
 alloc FORGET := 30000                   # ms after which one is not near any more
 alloc CONNECTS := 12000                 # ms until a connection has to be there,
 alloc CANCELS := 2000                   # and that the adapter has to say that it does not try any more
@@ -416,7 +417,7 @@ class Host {
     proc pair(id) {
         if not self.works or self.rests { return self.on.paired(id, "the adapter is not ready", "refused") }
         if self.wanted != none { return self.on.paired(id, "it is getting to know another device", "refused") }
-        if not has_key(self.near, id) { return self.on.paired(id, "it is not near any more", "away") }
+        if not has_key(self.near, id) { return self.on.paired(id, "this device is not here any more", "away") }
         alloc d := self.near[id]
         alloc old := self._link(id)
         if old != none { old.close("") }
@@ -818,6 +819,7 @@ class Host {
 }
 
 alloc LOST_KEY := "it does not know this computer any more"
+alloc NO_NUMBER := "it was connected with a number before, and wants none now, so it may be another one. If it is the right one, forget it first"
 
 # --- a connection -------------------------------------------------------------------------------------
 
@@ -851,6 +853,10 @@ class Link {
         self.asks := ""                 # what the person is asked
         self.name := ""
         self.keys := none
+        self.updates := false           # LE: the adapter is just being told how often the two speak
+        self.shown := false             # classic: it has shown us that it has the key,
+        self.locked := false            # and the connection was encrypted before that
+        self.tells := false             # the adapter is just being told whether it may nap
     }
 
     proc begin(handle) {
@@ -885,9 +891,10 @@ class Link {
         self.proves := true
         return self.host.hci.ask(hci.AUTHENTICATE, bytes.u16_le(self.handle), proc(s, b) { return s == 0 ? none : self.is_authenticated(s) })
     }
-    # Whatever one device says must not matter to the others.
+    # Whatever one device says must not matter to the others. One that we have parted from says nothing any more: the
+    # command for that may have to wait behind others.
     proc _heard(number, b) {
-        if self.over { return none }
+        if self.over or self.why != none { return none }
         try { self.channels.heard(number, b) } except e {
             self.host.on.note(f"a mistake with what a device says: {e}")
             self.close("it says something that nobody understands")
@@ -928,6 +935,8 @@ class Link {
             if self.pairs { return self._failed(self.why ?? _why(status), status == hci.WRONG_KEY ? "number" : "refused") }
             return self._failed(status == hci.WRONG_KEY or status == hci.KEY_MISSING ? LOST_KEY : _why(status), "refused")
         }
+        self.shown := true
+        if self.locked { return self.is_encrypted(0, true) }
         return self.host.hci.ask(hci.ENCRYPT, bytes.u16_le(self.handle) + to_bytes([1]), proc(s, b) { return s == 0 ? none : self.is_encrypted(s, false) })
     }
     # The other one is at it as well: the adapter says so, or does not take the command for that reason.
@@ -983,8 +992,13 @@ class Link {
         self.channels.fixed(4, proc(b) { return self.encrypted or length(b) > 0 and att.asks(b[0]) ? self.table.heard(b) : none })
         self.channels.fixed(6, proc(b) { return self._smp(b) })
         self.channels.update := proc(least, most, latency, patience) {
-            if not _sane(least, most, latency, patience) { return false }
-            host.hci.ask(hci.LE_UPDATE, bytes.u16_le(self.handle) + bytes.u16_le(least) + bytes.u16_le(most) + bytes.u16_le(latency) + bytes.u16_le(patience) + bytes_repeat(0, 4))
+            # Anybody can ask for that, before they have shown who they are, and as often as they like.
+            if self.updates or not _sane(least, most, latency, patience) { return false }
+            self.updates := true
+            host.hci.ask(hci.LE_UPDATE, bytes.u16_le(self.handle) + bytes.u16_le(least) + bytes.u16_le(most) + bytes.u16_le(latency) + bytes.u16_le(patience) + bytes_repeat(0, 4), proc(s, b) {
+                self.updates := false
+                return none
+            })
             return true
         }
         if not self.pairs {
@@ -1023,6 +1037,12 @@ class Link {
             return self._failed(status == hci.WRONG_KEY or status == hci.KEY_MISSING ? LOST_KEY : (self.encrypted ? "it speaks without encryption" : _why(status)), "refused")
         }
         if self.encrypted { return none }
+        # Whoever calls can have us prove that we have the key and switch the encryption on. That says nothing about them, as
+        # long as they have not been asked (this is how "BIAS" goes). Bluetooth LE has the key in the encryption itself.
+        if self.kind == "classic" and not self.pairs and not self.shown {
+            self.locked := true
+            return self._prove()
+        }
         self.encrypted := true
         if self.kind != "classic" { return self.smp != none ? self.smp.encrypted() : self._trusted() }
         # Somebody in between can talk both into a key that is as short as one byte.
@@ -1053,10 +1073,7 @@ class Link {
     }
     proc _input(shape) {
         alloc on := {
-            ready: proc(shape) {
-                alloc keyboard := self.input == none ? false : self.input.reader.is_keyboard()
-                return self._ready(keyboard ? "keyboard" : "mouse", shape)
-            },
+            ready: proc(shape) { return self._ready(self._sort(), shape) },
             acted: proc(what) { return self.host.on.acted(self.id, what) },
             battery: proc(percent) {
                 alloc s := dict.get(self.host.states, self.id, none)
@@ -1068,7 +1085,14 @@ class Link {
         }
         self.input := self.kind == "classic" ? input.Classic(self.channels, shape, not self.incoming, on) : input.Le(self.table, shape, on)
         # With what we know already it was ready before we had it.
-        return shape != none and self.settled and self.kind != "classic" ? self._ready(self.input.reader.is_keyboard() ? "keyboard" : "mouse", shape) : none
+        return shape != none and self.settled and self.kind != "classic" ? self._ready(self._sort(), shape) : none
+    }
+    # Many a mouse has some keys as well, for what its buttons can do.
+    proc _sort() {
+        if self.input == none { return "mouse" }
+        alloc r := self.input.reader
+        alloc says := dict.get(self.host.near, self.id, {what: "other"}).what
+        return r.is_keyboard() and not (says == "mouse" and r.is_mouse()) ? "keyboard" : "mouse"
     }
     proc _sound(shape) {
         alloc host := self.host
@@ -1089,14 +1113,21 @@ class Link {
     # As long as something plays it must not nap, and nobody else gets much of the radio.
     proc _speaks(yes) {
         self.plays := yes
-        if self.over { return none }
-        self.host.hci.ask(hci.LINK_POLICY, bytes.u16_le(self.handle) + bytes.u16_le(yes ? 1 : 5))
+        # However often it changes its mind, there is one command on its way.
+        if self.over or self.tells { return none }
+        self.tells := true
+        self.host.hci.ask(hci.LINK_POLICY, bytes.u16_le(self.handle) + bytes.u16_le(yes ? 1 : 5), proc(s, b) {
+            self.tells := false
+            if s != 0 { self.host.hci.refused(hci.LINK_POLICY, s) }
+            return self.plays == yes ? none : self._speaks(self.plays)
+        })
         if yes and self.naps { self.host.hci.ask(hci.WAKE, bytes.u16_le(self.handle)) }
         return self.host._turn_radio()
     }
     proc _ready(what, shape) {
         if self.over or self.input == none and self.sound == none and shape != none { return none }
         alloc host := self.host
+        if shape != none and length(value_to_bytes(shape)) > SHAPE { return self._failed("it says something that nobody understands", "useless") }
         if self.pairs {
             alloc near := dict.get(host.near, self.id, {name: ""})
             alloc d := {id: self.id, kind: self.kind, name: near.name == "" ? self.name : near.name, what: what, shape: shape, sure: self.sure}
@@ -1116,6 +1147,8 @@ class Link {
                     } elif other != none { d.stays := "" }
                 }
             }
+            # Somebody in its place would say that they can neither show nor type a number.
+            if has_key(host.known, d.id) and host.known[d.id].sure and not d.sure { return self._failed(NO_NUMBER, "number") }
             alloc was := self.id
             self.pairs := false
             self.id := d.id
