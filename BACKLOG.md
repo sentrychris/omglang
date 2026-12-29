@@ -38,12 +38,12 @@ What is being done in each lane, and what to take if nobody has it:
 | ---- | ---------- | ---------------------------- |
 | L | L37, then L46; L51 to L56 beside them | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
 | K | K52, then K51; disks of Macs (K64); holes that an attack finds (K65) | K63: what is left of checking disks |
-| D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
+| D | Wi-Fi (K50), Bluetooth (D8) | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
 | G | G49, G54, G62, G63, G64, G66, G67 | G61 and G65: what PDF documents and mail still lack |
 | I | | I9 needs a person: no update can be published without a key |
 | T | T29, T30, T31, T38 | |
 
-**Numbers.** New items take the next free one: L57, K66, D8, G68, I14, T39, P3.
+**Numbers.** New items take the next free one: L57, K66, D9, G68, I14, T39, P3.
 Those below them that are not in this list are given out. New decisions: 67, or
 the next free one when the pull request goes in.
 
@@ -96,6 +96,7 @@ the next free one when the pull request goes in.
 | K50 | M | open; two kinds of chips are finished | **Wi-Fi, faster and with more chips.** Intel's cards do 802.11n and sleep between beacons on the battery, so far only with an imitated card: see how fast the real one is, and whether its battery lasts longer. Then 802.11n for the MT7601U (54 Mbit/s at most), RTL8188EU, AR9271 or MT7612U ([decision](docs/adr/0037-wifi-as-a-program.md)) |
 | D2 | S | the driver and its settings are finished | **Touchpads on I2C**, which most notebooks have ([guide](tools/touchpad/README.md)). One real one works, an ELAN1200. Each user has settings for it, and two fingers also scroll to the sides, which nobody has tried on a real one. Then: controllers of other makers, touch screens |
 | D3 | M | taken | **What is left of USB and VMD**: sound, microphones and webcams work on controllers from before xHCI too, tried with imitated devices. Recording works with imitated devices (HD Audio and USB, `record`, the sound server); it needs somebody with a real microphone. The settings have a page for microphones, and the bar a sign while somebody records or uses a camera. Disks behind Intel's VMD have a driver (`tools/os/kernel/vmd.omg`) that only an imitated one has tried: it needs a report from a real computer. Webcams on USB have a driver, a command and a window for photos ([guide](tools/camera/README.md)); it needs a real one, then recording films with sound. A window that records sound is missing |
+| D8 | L | taken | **Bluetooth**, the last part of the first laptop without a driver: a program of its own and no part of the kernel, like the one for Wi-Fi; first keyboards and mice, then headphones, with a page in the settings |
 | D7 | M | open | **Old printers and scanners that need a driver**: most that only scan and have only USB. Somebody needs one to try. And printers that want a password: a job waits when nobody is there to ask ([printing](tools/print/README.md#limits)) |
 
 ## Desktop
