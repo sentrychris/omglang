@@ -107,12 +107,26 @@ timeout 1200 "$OSS_W/server" 0 > "$OSS_W/server.out" 2>&1 &
 OSS_SERVER=$!
 until grep -q '^port ' "$OSS_W/server.out" || ! kill -0 "$OSS_SERVER" 2> /dev/null; do sleep 0.05; done
 echo "servers = [\"10.0.2.2:$(sed -n 's/^port //p' "$OSS_W/server.out")\"]" > "$OSS_W/time.toml"
+# A mail server beside the machine, for both of its starts
+mkdir "$OSS_W/post"
+if command -v python3 > /dev/null && command -v openssl > /dev/null; then
+    timeout 1200 python3 -I tests/mail/server.py "$OSS_W/post" --password letterbox > "$OSS_W/post/said" 2>&1 < /dev/null &
+    for ((oss_i = 0; oss_i < 200; oss_i++)); do [ -f "$OSS_W/post/ports" ] && break; sleep 0.1; done
+fi
+oss_mail() { sed -E "s/.*\"$1\": ([0-9]+).*/\1/" "$OSS_W/post/ports"; }
+if [ -f "$OSS_W/post/ports" ]; then
+    printf '[[account]]\nid = "one"\nname = "Ada"\naddress = "ada@example.org"\nuser = "ada"\nsent = "copy"\nahead = 30\n[account.imap]\nhost = "10.0.2.2"\nport = %s\nsecure = "tls"\n[account.smtp]\nhost = "10.0.2.2"\nport = %s\nsecure = "tls"\n' \
+        "$(oss_mail imaps)" "$(oss_mail smtps)" > "$OSS_W/mail.toml"
+else
+    fail "python3 and openssl are installed" "the mail server of this test needs them"
+    : > "$OSS_W/mail.toml"
+fi
 "$OMG_NATIVE" --build tests/fixtures/os/usb_wifi.omg "$OSS_W/usb_wifi" > /dev/null
 "$OMG_NATIVE" --build tests/wifi/point.omg "$OSS_W/wifi-point" > /dev/null
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$OSS_W/time.toml=etc/time.toml" \
     --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/typist=check/typist" --add "$OSS_W/hang=check/hang" --add "$OSS_W/shared=check/shared" --add "$OSS_W/shared.script=check/shared.script" --add "$OSS_W/eat=check/eat" --add tests/pdf/files/paper.pdf=check/paper.pdf --add "$OSS_W/form.pdf=check/form.pdf" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
-    --add tests/crash/stopped=check/stopped \
+    --add tests/crash/stopped=check/stopped --add "$OSS_W/mail.toml=check/mail.toml" \
     "$OSS_W/os" 2>&1)
 assert_eq "the disk is built" "0" "$?"
 [ -e "$OSS_W/os.img" ] || { echo "$oss_said" | tail -n 20; kill "$OSS_PRINTER"; end_suite; }
@@ -385,6 +399,17 @@ oss_keys f
 assert_eq "on all of the screen" "" "$(oss_pixel 5 600 c8c8c8)"
 oss_keys q
 oss_check "film closed" "and closed"
+oss_check "mail password" "the mail program asks for the password"
+oss_keys l e t t e r b o x ret
+oss_check "mail server" "and whether this is the right server"
+oss_keys tab tab ret
+oss_check inbox "then it shows her mails"
+oss_keys ctrl-n
+sleep 2
+oss_keys a d a shift-2 e x a m p l e dot o r g tab h e l l o tab t h e r e ctrl-ret
+oss_check "mail there" "what she writes to herself is sent, and comes at once"
+oss_keys alt-f4
+oss_check "mail closed" "the window closes"
 oss_check "pictures shared" "programs and the window server share memory"
 oss_check "end it" "all of that is done"
 oss_now=$(date +%s)
@@ -449,7 +474,7 @@ assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
 oss_reads=
 [ ${#oss_dots[@]} = 0 ] || oss_reads="ada:omg-reader "
 assert_eq "each program runs as who it should" \
-    "ada:edit ada:omg-desktop ${oss_reads}ada:omg-shell ${oss_reads:+ada:omg-usb-talk }ada:settings names:namesd printers:omg-usb-news printers:omg-usb-printer root:crond root:init root:namesd root:omg-login root:omg-power root:omg-wifi root:timed sound:soundd" \
+    "ada:edit ada:omg-desktop ada:omg-keys ${oss_reads}ada:omg-shell ${oss_reads:+ada:omg-usb-talk }ada:settings names:namesd printers:omg-usb-news printers:omg-usb-printer root:crond root:init root:namesd root:omg-login root:omg-power root:omg-wifi root:timed sound:soundd" \
     "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$\| sleep$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "the service for names runs, and all programs ask it" "Others on the network find this computer as bare.local.
 Name servers: 10.0.2.3
@@ -517,6 +542,7 @@ assert_eq "the server played the whole high pattern" "high: 96000 written, 96000
 assert_eq "both are heard, and then three songs" "low yes, high yes" "$("$OSS_W/pattern" most "$OSS_W/played.wav" 204000 96000)"
 assert_contains "the kernel's messages are in a file" "RESULT PASS" "$(oss_file var/log/kernel.log)"
 assert_eq "the film player had nothing to complain about" "" "$(oss_file check/film.out)"
+assert_eq "her password for mails is in no file that others could read, and in no plain one" "-rw------- ada" "$(oss_file check/keys | awk '{ print $1, $3 }')$(oss_file check/mail.plain)"
 assert_eq "no program of the desktop has failed" "" "$(oss_file var/log/desktop.log | grep -i 'traceback\|error\|started again')"
 
 section "OMG OS: the same disk again, from UEFI"
@@ -561,6 +587,7 @@ oss_check desktop "the desktop comes up there too"
 oss_keys volumedown volumedown
 oss_check softer "the volume keys of a USB keyboard change the volume"
 oss_check battery "the battery is in the bar"
+oss_check mails "her mails open with her own password: the command sends one and finds it"
 oss_check joined "she joins a wireless network, and the bar says so"
 oss_check settings "the page about logging in from others opens"
 oss_keys tab spc
