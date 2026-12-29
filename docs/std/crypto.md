@@ -2,24 +2,33 @@
 
 # std/crypto
 
-Cryptographic hashing, HMAC, CRC-32, FNV-1a, and constant-time equality.
+Checksums, and proof that a message is from somebody who knows a secret.
 
-Pure OMG zero-dependency implementations:
-  - SHA-256 (FIPS 180-4)
-  - HMAC-SHA256 (RFC 2104 / RFC 4231)
-  - CRC-32 (IEEE 802.3)
-  - FNV-1a 64-bit (split 32-bit multiply, overflow-free in signed 64-bit OMG ints)
-  - Constant-time byte comparison
+```omg
+import "std/crypto" as crypto
+
+crypto.sha256_hex("Ada")
+    # "99a563ab2f6e21e96998f9fddd2a2bab82b70ac019579502b8d7fc0032ff62bb"
+```
+
+| You want | Take |
+| --- | --- |
+| to know whether two files are the same, or whether a download is whole | `sha256_hex` of `files.read_bytes(path)` |
+| to be sure that a message comes from somebody with the same key | `hmac_sha256`, compared with `constant_time_eq` |
+| what zip, gzip and PNG use against mistakes on the way | `crc32`: no help against somebody who means harm |
+
+There is no encryption here. A password is not kept as its `sha256`: that is so fast that
+somebody who has the list tries all short ones.
 
 | | |
 | --- | --- |
-| [`sha256`](#sha256) | Compute the FIPS 180-4 SHA-256 digest of `data` (string or byte list) and return it as a 32-byte `OmgBytes` byte list. |
-| [`sha256_hex`](#sha256_hex) | Compute the SHA-256 digest of `data` (string or byte list) and return it as a 64-character lowercase hexadecimal string. |
-| [`hmac_sha256`](#hmac_sha256) | Compute the RFC 2104 HMAC-SHA256 authentication tag for `key` and `data` (each a string or byte list), returning a 32-byte `OmgBytes` byte list. |
-| [`hmac_sha256_hex`](#hmac_sha256_hex) | Compute the HMAC-SHA256 authentication tag and return it as a 64-character lowercase hexadecimal string. |
-| [`crc32`](#crc32) | Compute the IEEE 802.3 CRC-32 checksum of `data` (string or byte list), returning an unsigned 32-bit integer in 0..4294967295. |
-| [`fnv1a_64`](#fnv1a_64) | Compute the 64-bit FNV-1a hash of `data` (string or byte list). |
-| [`constant_time_eq`](#constant_time_eq) | Compare two byte lists or strings in constant time (no early exit on mismatch). |
+| [`sha256`](#sha256) | The SHA-256 (FIPS 180-4) of a text or of bytes: 32 bytes. |
+| [`sha256_hex`](#sha256_hex) | The same as 64 hexadecimal digits, as `sha256sum` writes it. |
+| [`hmac_sha256`](#hmac_sha256) | The HMAC-SHA256 (RFC 2104) of `data`: 32 bytes that only somebody can make who knows `key`, which is a secret of 32 bytes by chance. |
+| [`hmac_sha256_hex`](#hmac_sha256_hex) | The same as 64 hexadecimal digits. |
+| [`crc32`](#crc32) | The CRC-32 of zip, gzip and PNG: a number from 0 to 4294967295. |
+| [`fnv1a_64`](#fnv1a_64) | FNV-1a with 64 bits, a quick number to sort things into groups by. |
+| [`constant_time_eq`](#constant_time_eq) | Are they the same bytes? |
 
 ## sha256
 
@@ -27,8 +36,11 @@ Pure OMG zero-dependency implementations:
 crypto.sha256(data: List | String): List
 ```
 
-Compute the FIPS 180-4 SHA-256 digest of `data` (string or byte list)
-and return it as a 32-byte `OmgBytes` byte list.
+The SHA-256 (FIPS 180-4) of a text or of bytes: 32 bytes.
+
+```omg
+length(crypto.sha256("Ada"))               # 32
+```
 
 ## sha256_hex
 
@@ -36,8 +48,12 @@ and return it as a 32-byte `OmgBytes` byte list.
 crypto.sha256_hex(data: List | String): String
 ```
 
-Compute the SHA-256 digest of `data` (string or byte list) and return
-it as a 64-character lowercase hexadecimal string.
+The same as 64 hexadecimal digits, as `sha256sum` writes it.
+
+```omg
+crypto.sha256_hex("")
+    # "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+```
 
 ## hmac_sha256
 
@@ -45,8 +61,15 @@ it as a 64-character lowercase hexadecimal string.
 crypto.hmac_sha256(key: List | String, data: List | String): List
 ```
 
-Compute the RFC 2104 HMAC-SHA256 authentication tag for `key` and `data`
-(each a string or byte list), returning a 32-byte `OmgBytes` byte list.
+The HMAC-SHA256 (RFC 2104) of `data`: 32 bytes that only somebody can make who knows `key`,
+which is a secret of 32 bytes by chance.
+
+```omg
+alloc key := random_bytes(32)
+alloc sent := crypto.hmac_sha256(key, "pay 10 to Ada")
+crypto.constant_time_eq(sent, crypto.hmac_sha256(key, "pay 10 to Ada"))  # true
+crypto.constant_time_eq(sent, crypto.hmac_sha256(key, "pay 99 to Eve"))  # false
+```
 
 ## hmac_sha256_hex
 
@@ -54,8 +77,7 @@ Compute the RFC 2104 HMAC-SHA256 authentication tag for `key` and `data`
 crypto.hmac_sha256_hex(key: List | String, data: List | String): String
 ```
 
-Compute the HMAC-SHA256 authentication tag and return it as a 64-character
-lowercase hexadecimal string.
+The same as 64 hexadecimal digits.
 
 ## crc32
 
@@ -63,8 +85,11 @@ lowercase hexadecimal string.
 crypto.crc32(data: List | String): Int
 ```
 
-Compute the IEEE 802.3 CRC-32 checksum of `data` (string or byte list),
-returning an unsigned 32-bit integer in 0..4294967295.
+The CRC-32 of zip, gzip and PNG: a number from 0 to 4294967295.
+
+```omg
+hex(crypto.crc32("123456789"))             # "cbf43926"
+```
 
 ## fnv1a_64
 
@@ -72,9 +97,12 @@ returning an unsigned 32-bit integer in 0..4294967295.
 crypto.fnv1a_64(data: List | String): Int
 ```
 
-Compute the 64-bit FNV-1a hash of `data` (string or byte list).
-Uses split 32-bit multiplication so checked signed 64-bit arithmetic in OMG
-never overflows; returns the exact 64-bit two's-complement integer bit pattern.
+FNV-1a with 64 bits, a quick number to sort things into groups by. It is an int with a
+sign, so half of them are below 0.
+
+```omg
+crypto.fnv1a_64("a")                       # -5808556873153909620
+```
 
 ## constant_time_eq
 
@@ -82,5 +110,9 @@ never overflows; returns the exact 64-bit two's-complement integer bit pattern.
 crypto.constant_time_eq(a: List | String, b: List | String): Bool
 ```
 
-Compare two byte lists or strings in constant time (no early exit on mismatch).
-Returns true iff both inputs have identical length and byte contents.
+Are they the same bytes? It takes as long for a wrong first byte as for a wrong last one, so
+nobody learns a secret from the time.
+
+```omg
+crypto.constant_time_eq("Ada", "Eve")      # false
+```
