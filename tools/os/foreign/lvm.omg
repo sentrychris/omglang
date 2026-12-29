@@ -6,15 +6,18 @@
 # partition is a "physical volume", and "logical volumes" with names, like "root" and "home", are
 # made of pieces of it. Where these are is written in a text at the beginning.
 #
-#     alloc g := lvm.open(d)      # {name, volumes: [{name, disk, why}], notes}
+#     alloc g := lvm.open(d)      # {name, volumes: [{name, disk, why, plain}], notes}
 #
 # `disk` is a disk.Disk, or none, and then `why` says why it cannot be read. Only volumes that are
 # on this one partition and nowhere else are read, and no snapshots, thin pools, caches or RAID.
+# What is on one that is `plain` may be changed, and its disk can be written to if `d` can. What LVM
+# has written itself is never changed.
 #
 # From the sources of LVM2, lib/format_text and lib/label.
 
 import "../../lang/say.omg" as say
 import "disk.omg" as disk
+import "std/list" as lists
 
 alloc u32 := disk.u32
 alloc u64 := disk.u64
@@ -80,7 +83,7 @@ proc open(d) {
             continue
         }
         if text == "" { return {name: "", volumes: [], notes: [say.of("LVM has no volumes on this disk.")]} }
-        return _group(d, id, parse(text))
+        return _group(d, id, parse(text), places)
     }
     panic(wrong)
     return none
@@ -202,7 +205,46 @@ proc _has(v, name, kind) {
     return v[name]
 }
 
-proc _group(d, id, text) {
+# Whether somebody may write to volumes of a group: nobody has said no, no other computer uses the disk
+# at the same time, and there is nothing in the list that is not known here.
+proc _may_change(g) {
+    for word in _has(g, "status", LIST) { if not (word in ["RESIZEABLE", "READ", "WRITE"]) { return false } }
+    return "WRITE" in g.status and not ("system_id" in g and g["system_id"] != "") and (not ("lock_type" in g) or g["lock_type"] == "none")
+}
+
+# All pieces of all volumes, also of those that nobody sees.
+proc _segments(all) {
+    alloc out := []
+    for _, lv in all { if type_of(lv) == DICT { for _, s in lv { if type_of(s) == DICT { append(out, s) } } } }
+    return out
+}
+
+# And to this one.
+proc _is_plain(lv) {
+    for word in _has(lv, "status", LIST) { if not (word in ["READ", "WRITE", "VISIBLE", "FIXED_MINOR"]) { return false } }
+    return "WRITE" in lv.status
+}
+
+# Whether no two volumes, and nothing of LVM's own, are in the same place. Who only reads can take it as it comes.
+proc _is_clear(segments, me, first, extent, own) {
+    alloc places := [[0, 4 * SECTOR], *[[at, at + n] for [at, n] in own]]
+    for s in segments {
+        if not ("stripes" in s) { continue }
+        alloc [on, n] := [_has(s, "stripes", LIST), _has(s, "extent_count", INT)]
+        # In turn on so many disks.
+        if length(on) > 3 { n := (n + length(on) // 2 - 1) // (length(on) // 2) }
+        for i in 0..length(on) // 2 {
+            if on[2 * i] != me { continue }
+            if type_of(on[2 * i + 1]) != INT { return false }
+            append(places, [first + on[2 * i + 1] * extent, first + (on[2 * i + 1] + n) * extent])
+        }
+    }
+    places := lists.sort_by(places, proc(a, b) { return a[0] - b[0] })
+    for i in 1..length(places) { if places[i][0] < places[i - 1][1] { return false } }
+    return true
+}
+
+proc _group(d, id, text, own) {
     # The group is the only thing with something inside.
     alloc names := [k for k, v in text if type_of(v) == DICT]
     if length(names) != 1 { damaged(WHAT) }
@@ -221,12 +263,17 @@ proc _group(d, id, text) {
     if me == "" { damaged(WHAT) }
     alloc out := []
     if "logical_volumes" in g {
-        for name, lv in _has(g, "logical_volumes", DICT) {
+        alloc lvs := _has(g, "logical_volumes", DICT)
+        alloc segments := _segments(lvs)
+        alloc may := d.put != none and _may_change(g) and _is_clear(segments, me, first, extent, own)
+        # Snapshots of these would have to get what was there before.
+        alloc copied := {s["origin"]: true for s in segments if "origin" in s and type_of(s["origin"]) == STRING}
+        for name, lv in lvs {
             # Those that belong to others, and are no volumes for people.
             if not ("VISIBLE" in _has(lv, "status", LIST)) { continue }
             if name in [".", ".."] { damaged(WHAT) }
-            alloc one := {name: name, disk: none, why: ""}
-            try { one.disk := _volume(d, lv, me, first, extent) } except e { one.why := disk.reason(e) }
+            alloc one := {name: name, disk: none, why: "", plain: _is_plain(lv) and not (name in copied)}
+            try { one.disk := _volume(d, lv, me, first, extent, may and one.plain) } except e { one.why := disk.reason(e) }
             append(out, one)
         }
     }
@@ -242,7 +289,7 @@ proc _plain(id) {
 alloc MOST_PIECES := 100_000
 
 # A volume, as a disk of its own.
-proc _volume(d, lv, me, first, extent) {
+proc _volume(d, lv, me, first, extent, may) {
     alloc pieces := []                  # [from, to, where], in bytes, one behind the other
     alloc size := 0
     alloc count := _has(lv, "segment_count", INT)
@@ -262,13 +309,16 @@ proc _volume(d, lv, me, first, extent) {
         append(pieces, [size, size + n, where])
         size += n
     }
-    return disk.Disk(proc(at, n) {
-        alloc parts := []
+    alloc piece_at := proc(at) {
         alloc [low, high] := [0, length(pieces) - 1]
         loop low < high {
             alloc mid := (low + high + 1) // 2
             if pieces[mid][0] <= at { low := mid } else { high := mid - 1 }
         }
+        return low
+    }
+    alloc out := disk.Disk(proc(at, n) {
+        alloc [parts, low] := [[], piece_at(at)]
         loop n > 0 {
             alloc [from, to, where] := pieces[low]
             alloc more := to - at < n ? to - at : n
@@ -279,4 +329,20 @@ proc _volume(d, lv, me, first, extent) {
         }
         return disk.joined(parts)
     }, size)
+    if may {
+        out.put := proc(at, b) {
+            alloc [i, low] := [0, piece_at(at)]
+            loop i < length(b) {
+                alloc [from, to, where] := pieces[low]
+                alloc n := to - at < length(b) - i ? to - at : length(b) - i
+                d.write(where + at - from, n == length(b) ? b : b[i:i + n])
+                at += n
+                i += n
+                low += 1
+            }
+            return none
+        }
+        out.settle := d.settle
+    }
+    return out
 }

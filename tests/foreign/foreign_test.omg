@@ -691,6 +691,54 @@ proc keys(path, secret, times) {
     return none
 }
 
+# Which volumes of LVM can be changed, and whether what is written gets to where it is read.
+proc volumes_written() {
+    alloc b := bytes_repeat(0, 40_000)
+    alloc d := of_bytes(b)
+    alloc count := {syncs: 0}
+    d.put := proc(at, p) { return bytes_copy(p, 0, b, at, length(p)) }
+    d.settle := proc() {
+        count.syncs += 1
+        return none
+    }
+    alloc piece := proc(nr, from, n, on) { return f"segment{nr} {{ start_extent = {from} extent_count = {n} type = \"striped\" stripe_count = 1 stripes = [\"pv0\", {on}] }}\n" }
+    alloc group := proc(more, others) {
+        alloc text := "server { extent_size = 1 " + more + " physical_volumes { pv0 { id = \"1\" pe_start = 10 } } logical_volumes {" +
+            f"root {{ status = [\"READ\", \"WRITE\", \"VISIBLE\"] segment_count = 3 {piece(1, 0, 5, 20)} {piece(2, 5, 2, 0)} {piece(3, 7, 9, 30)} }} {others} }} }}"
+        return lvm._group(d, "1", lvm.parse(text), [[4096, 1024]])
+    }
+    alloc ordinary := "status = [\"RESIZEABLE\", \"READ\", \"WRITE\"]"
+    alloc other := proc(status, on) { return f"home {{ status = [\"READ\", \"VISIBLE\"{status}] segment_count = 1 {piece(1, 0, 4, on)} }}" }
+    for [name, more, others] in [
+        ["both", ordinary, other(", \"WRITE\"", 10)],
+        ["one without WRITE", ordinary, other("", 10)],
+        ["one that is being moved", ordinary, other(", \"WRITE\", \"PVMOVE\"", 10)],
+        ["one with a snapshot", ordinary, other(", \"WRITE\"", 10) + " snapshot0 { status = [\"READ\"] segment_count = 1 segment1 { type = \"snapshot\" origin = \"home\" cow_store = \"snap\" } }"],
+        ["one on top of the other", ordinary, other(", \"WRITE\"", 24)],
+        ["one on top of what is hidden", ordinary, other(", \"WRITE\"", 10) + f"hidden {{ status = [\"READ\"] segment_count = 1 segment1 {{ start_extent = 0 extent_count = 6 type = \"striped\" stripe_count = 2 stripes = [\"pv1\", 0, \"pv0\", 12] }} }}"],
+        ["a group to be read", "status = [\"READ\"]", other(", \"WRITE\"", 10)],
+        ["of several computers", ordinary + " lock_type = \"sanlock\"", other(", \"WRITE\"", 10)],
+        ["of another computer", ordinary + " system_id = \"it\"", other(", \"WRITE\"", 10)]
+    ] { emit f"{name}: {[v.name for v in group(more, others).volumes if v.disk.put != none]}" }
+
+    alloc root := group(ordinary, "").volumes[0].disk
+    alloc want := bytes_repeat(0, root.size)
+    for i in 0..500 {
+        alloc at := rnd(root.size)
+        alloc p := to_bytes([rnd(256) for _ in 0..rnd(root.size - at < 3000 ? root.size - at + 1 : 3000)])
+        root.write(at, p)
+        bytes_copy(p, 0, want, at, length(p))
+        at := rnd(root.size)
+        alloc n := rnd(root.size - at + 1)
+        if root.read(at, n) != want[at:at + n] { panic(f"after {i} times {n} bytes at {at} are wrong") }
+    }
+    root.sync()
+    alloc left := b[:]
+    for [at, n] in [[30, 5], [10, 2], [40, 9]] { bytes_copy(bytes_repeat(0, n * 512), 0, left, at * 512, n * 512) }
+    emit f"{root.size} bytes: {root.read(0, root.size) == want}, nothing beside them: {left == bytes_repeat(0, length(b))}, {count.syncs}"
+    return none
+}
+
 # What can be in the text of LVM besides volumes that lie in one place.
 proc volumes() {
     alloc one := proc(name, status, segment) {
@@ -707,11 +755,11 @@ proc volumes() {
         one("inner", "", "type = \"striped\" stripe_count = 1 stripes = [\"pv1\", 8]"),
         one("behind", ", \"VISIBLE\"", "type = \"striped\" stripe_count = 1 stripes = [\"pv1\", 9999]"), "} }"], "")
     alloc read := proc(at, n) { return bytes_repeat(at // 4_194_304, n) }
-    alloc g := lvm._group(disk.Disk(read, 100_000_000), list_join(list_repeat("2", 32), ""), lvm.parse(text))
+    alloc g := lvm._group(disk.Disk(read, 100_000_000), list_join(list_repeat("2", 32), ""), lvm.parse(text), [])
     for v in g.volumes { emit f"{g.name} {v.name}: {v.disk == none ? v.why : f"{v.disk.size} bytes, {v.disk.read(0, 1)} first"}" }
     # What is on them. The one with files, the one with a filesystem that nobody here knows.
     alloc show := proc(all) {
-        return opening._volumes({name: "server", notes: [], volumes: [{name: name, disk: of_bytes(b), why: ""} for [name, b] in all]}, "it", none, 0)
+        return opening._volumes({name: "server", notes: [], volumes: [{name: name, disk: of_bytes(b), why: "", plain: true} for [name, b] in all]}, "it", none, 0)
     }
     alloc e2 := file_read(file_open(args[2], "rb"))
     alloc fs := show([["home", e2], ["root", string_bytes("OMGFS03") + bytes_repeat(0, 200_000)], ["swap", bytes_repeat(0, 4086) + string_bytes("SWAPSPACE2") + bytes_repeat(1, 9000)], ["new", bytes_repeat(0, 200_000)]])
@@ -719,7 +767,7 @@ proc volumes() {
     # Some of NTFS have numbers that need more room than there is.
     alloc [low, high] := [(77 << 48) | 5, (0x7FFF << 48) | 5]
     alloc far := {root: low, size: 0, free: 0, notes: [], info: proc(nr) { return {nr: nr, mtime: 0} }, list: proc(nr) { return [["a", low, "file"], ["b", high, "file"], ["c", high, "file"]] }, look: proc(nr, name) { return high }}
-    fs := opening.Several("two", [["one", far], ["other", far]], [])
+    fs := opening.Several("two", [["one", far], ["other", far]], [], "")
     alloc top := fs.look(fs.root, "other")
     alloc seen := [child for [name, child, kind] in fs.list(top)]
     emit f"numbers: {[fs._in(nr)[1] == [low, high, high][i] and nr > 0 for i, nr in seen]}, {length({f"{nr}": 1 for nr in seen + [child for [name, child, kind] in fs.list(fs.look(fs.root, "one"))]})}, {fs.info(seen[1]).nr == seen[1]}"
@@ -901,4 +949,5 @@ if what == "sums" { sums(args[2], int(args[4])) }
 if what == "locked" { locked(args[2]) }
 if what == "keys" { keys(args[2], length(args) > 5 ? args[5] : none, int(args[4])) }
 if what == "volumes" { volumes() }
+if what == "volumes-written" { volumes_written() }
 if what == "typed" { typed(args[2], args[3:]) }
