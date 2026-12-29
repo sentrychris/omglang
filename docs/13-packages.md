@@ -141,10 +141,33 @@ leaves it. If the computer goes off in the middle of an upgrade, the next
 prefers one: `tools/apps/software`.
 
 A program that would come before another one with the same name in `PATH`
-is only installed with `--instead`. With `--prefix /opt`, `install`,
-`uninstall`, `upgrade` and `installed` work on `/opt/bin` and
-`/opt/share`, for everybody on the computer. On Windows the place is
-`%LOCALAPPDATA%\omg`.
+is only installed with `--instead`. With `--prefix DIR`, `install`,
+`uninstall`, `upgrade` and `installed` work on `DIR/bin` and `DIR/share`
+instead. On Windows the place is `%LOCALAPPDATA%\omg`.
+
+### For everybody on the computer
+
+```sh
+omg-pkg install --everybody shapes      # also uninstall, upgrade, installed
+omg-pkg source add --everybody school https://example.org/omg
+```
+
+That is `/opt/bin` and `/opt/share` on OMG OS, and `/usr/local` on other
+systems but Windows, which has no such place. On OMG OS those who may
+change the system can do it, and are asked for their password. Elsewhere
+only root can: `sudo omg-pkg install --everybody shapes`, which then looks
+into the sources of root and those that everybody knows, in
+`/etc/omg/packages.toml`.
+
+`omg-pkg` fetches the package as you, and only what has to be done as root
+is done as root: it checks the signature and the hashes again, and lets a
+user without any rights build the programs
+([ADR 46](adr/0046-programs-for-everybody.md)). So a package has to come
+from a source; a directory of yours will not do.
+
+Whoever may change the system can bring these programs up to date, also
+without knowing their source. Adding a source for everybody only means
+that everybody finds it there when they want to install something.
 
 ## Running a source
 
@@ -203,7 +226,7 @@ sha256sum packages/*.tar.gz                # and compare with packages.toml
 | ------------ | --- | ------ |
 | controls the connection or the web server | keep you from getting anything, or hold back a newer list; `omg-pkg source list` shows of when yours is | change a package or the list, or go back to a list that is older than the last one you saw |
 | runs another source that you know | offer a package of the same name; then you are asked which one you mean | slip it into a project that uses yours, or bring a new version of a program that came from yours |
-| wrote a package | run anything once you run the program or import the module | do anything while it is fetched, unpacked, built or installed |
+| wrote a package | run anything once you run the program or import the module | do anything while it is fetched, unpacked, built or installed, or get a file into a program that only root can read, when root installs it for everybody |
 | has the secret key | everything | change what is in your `omg.lock`: the hashes there are checked, too |
 
 What `omg` itself does with hostile source has been looked for with a

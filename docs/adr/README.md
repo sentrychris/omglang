@@ -51,6 +51,7 @@ replaced it.
 | [42](0042-errors-have-kinds.md) | Errors have kinds, and a program can have its own | accepted; built |
 | [43](0043-h265-is-left-out-of-builds.md) | H.265 is in the repository and in no build by default | accepted; built |
 | [44](0044-touchpads-as-a-program.md) | Touchpads on I2C belong to a program, which asks instead of waiting for interrupts | accepted; built, tried with one real one |
+| [46](0046-programs-for-everybody.md) | Programs for everybody: fetched by a person, checked by root, built by a user that nobody is | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

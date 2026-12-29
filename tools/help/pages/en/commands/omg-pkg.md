@@ -18,8 +18,10 @@ trust.
 - `--from NAME`: take it from this source, when more than one has it
 - `--key KEY`: the key that a source must have, or for `publish` and `withdraw` the file
   with the secret one
-- `--prefix DIR`: install into `DIR/bin` and `DIR/share`, and not into `~/.local`. With
-  `admin` and `/opt` it is for everybody
+- `--everybody`: `install`, `upgrade`, `uninstall`, `installed`, `source add` and `source
+  remove` for everybody who uses this computer. Those who may change the system can do
+  that, and are asked for their password
+- `--prefix DIR`: install into `DIR/bin` and `DIR/share`, and not into `~/.local`
 - `--instead`: install also when another program has the same command
 - `--offline`: use only what was fetched before
 - `--locked`: `fetch` takes exactly what `omg.lock` says
@@ -34,5 +36,6 @@ version of each was chosen. `fetch` puts them into the directory `packages`.
 
     omg-pkg source add school https://example.org/omg
     omg-pkg install clock
+    omg-pkg install --everybody clock
     omg-pkg upgrade
     omg-pkg new --program hello

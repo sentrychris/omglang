@@ -96,5 +96,5 @@ replaced, and changed ones are not deleted.
   withdrawn and is not chosen any more.
 - The secret key of a source is in a file without a password. Whoever
   wants one keeps it in `signify`, which can sign the list too.
-- Installing for everybody on OMG OS needs root, and will go through the
-  service of [ADR 10](0010-users-and-logging-in.md).
+- Installing for everybody on OMG OS needs root:
+  [ADR 46](0046-programs-for-everybody.md).

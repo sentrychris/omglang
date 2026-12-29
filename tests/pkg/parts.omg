@@ -10,6 +10,7 @@ import "../../std/test.omg" as test
 import "../../std/str.omg" as str
 import "../../std/bytes.omg" as raw
 import "../../std/files.omg" as files
+import "../../std/crypto.omg" as crypto
 import "../../tools/lib/ed25519.omg" as ed25519
 import "../../tools/lib/deflate.omg" as deflate
 import "../../tools/lib/inflate.omg" as inflate
@@ -23,6 +24,9 @@ import "../../tools/pkg/resolve.omg" as resolve
 import "../../tools/pkg/project.omg" as project
 import "../../tools/pkg/programs.omg" as programs
 import "../../tools/pkg/disk.omg" as disk
+import "../../tools/pkg/home.omg" as sources
+import "../../tools/pkg/publish.omg" as publish
+import "../../tools/pkg/everybody.omg" as everybody
 import "../../tools/desktop/shell/apps.omg" as apps
 
 alloc t := test.suite("pkg")
@@ -324,5 +328,98 @@ for bin in ["/home/ada/.local/bin", "/home/Ada L/bin", "/x/100%/bin", "/x/50% of
     alloc a := apps.parse(entry, "shapes.desktop", "en")
     t.eq(a == none ? none : apps.command(a, ["/tmp/a b"]), [f"{bin}/draw", "--new", "/tmp/a b"], f"the program in {bin}")
     t.eq(apps.plain(apps.keys_of(entry).TryExec), f"{bin}/draw", f"and whether it is in {bin}")
+}
+
+# --- for everybody ----------------------------------------------------------------------------
+
+# Two halves: ada fetches into a cache of hers, and root, whose places are
+# below a directory here, believes nothing of what is in it.
+alloc adas := f"{work}/adas"
+alloc omg := sources.find_omg()
+proc put(name, v, body) {
+    disk.directory(f"{work}/p/{name}")
+    disk.write(f"{work}/p/{name}/omg.toml", f"[package]\nname = \"{name}\"\nversion = \"{v}\"\n\n[programs]\n{name} = \"main.omg\"\n", none)
+    disk.write(f"{work}/p/{name}/main.omg", ";;;omg\n" + body + "\n", none)
+    return publish.publish(f"{work}/src", project.open(f"{work}/p/{name}"), "", omg, none)
+}
+proc as_ada(fn) {
+    disk.st.cache := adas
+    try { return fn() } finally { disk.st.cache := "" }
+}
+proc as_root(cache, s, v) {
+    everybody.begin()
+    try { return everybody.install(cache, s, "tick", v, proc(clashes) { return false }, proc(line) { return true }) } finally { disk.st.cache := "" }
+}
+proc files_of(dir) { return [f[length(dir) + 1:] for f in files.walk(dir) if not is_dir(f)] }
+
+if omg != "" and not disk.WINDOWS {
+    for d in ["adas", "src", "p", "root"] { files.remove_tree(f"{work}/{d}") }
+    everybody.st.root := f"{work}/root"
+    alloc all := everybody.place()
+    publish.create(f"{work}/src", "home")
+    put("tick", "1.0.0", "emit 1")
+    alloc src := as_ada(proc() { return sources.look_at("home", f"{work}/src", "", "/").source })
+    alloc usual := umask(0o077)
+    t.eq(as_ada(proc() { return everybody.fetch(src, "tick", "") }), [1, 0, 0], "fetched for everybody")
+    says(proc() { return as_root("", {**src, url: f"{work}/nowhere"}, "1.0.0") }, "there is no", "root by itself looks where the source is")
+    says(proc() { return as_root(f"{work}/nowhere", src, "1.0.0") }, "cannot be read", "and otherwise only into the cache")
+    t.eq(as_root(adas, src, "1.0.0").programs, ["tick"], "installed for everybody")
+    umask(usual)
+    t.eq([file_info(f).mode & 0o777 for f in [f"{all.bin}/tick", f"{all.share}/omg-pkg/tick.toml", all.bin, f"{all.share}/omg-pkg"]], [0o755, 0o644, 0o755, 0o755], "everybody can use it, whatever root keeps to itself")
+    t.eq(files_of(f"{work}/root/var/cache/omg/packages/build"), [], "and nothing is left of building it")
+    alloc r := programs.record(all, "tick")
+    t.eq([r.url, r.key], [src.url, src.key], "it is known where it came from")
+    t.eq(everybody.sources({}), {home: src}, "so it can be brought up to date by others")
+    t.eq(everybody.sources({mine: {**src, name: "mine"}}), {mine: {**src, name: "mine"}}, "a source that they know themselves counts once")
+    alloc fake := {name: "home", url: "/fake", key: signify.line({number: to_bytes([1, 2, 3, 4, 5, 6, 7, 8]), key: bytes_repeat(9, 32)})}
+    t.eq(dict_keys(everybody.sources({home: fake})), ["home", "home-2"], "and one with the same name is another one")
+
+    # what somebody has changed in ada's cache
+    put("tick", "1.1.0", "emit 2")
+    alloc old := files_of(f"{adas}/lists")[0]
+    alloc before := disk.bytes(f"{adas}/lists/{old}")
+    as_ada(proc() { return everybody.fetch(src, "tick", "") })
+    alloc x := as_ada(proc() { return source.known_list(src) }).packages.tick[1]
+    alloc packed_ := disk.bytes(source.cached(x.sha256, adas))
+    disk.write(source.cached(x.sha256, adas), packed_[:length(packed_) - 1], none)
+    says(proc() { return as_root(adas, src, "1.1.0") }, "was not fetched", "root looks at the hash of the package")
+    file_remove(source.cached(x.sha256, adas))
+    subprocess(["mkfifo", source.cached(x.sha256, adas)])
+    says(proc() { return as_root(adas, src, "1.1.0") }, "was not fetched", "and does not wait at a pipe")
+    disk.write(source.cached(x.sha256, adas), packed_, none)
+    alloc now := disk.bytes(f"{adas}/lists/{old}")
+    alloc changed := to_bytes(now)
+    changed[length(changed) - 3] := changed[length(changed) - 3] ^ 1
+    disk.write(f"{adas}/lists/{old}", changed, none)
+    says(proc() { return as_root(adas, src, "1.1.0") }, "somebody changed it", "at the signature of the list")
+    disk.write(f"{adas}/lists/{old}", now, none)
+    t.eq(as_root(adas, src, "1.1.0").version, [1, 1, 0], "the right ones will do")
+    disk.write(f"{adas}/lists/{old}", before, none)
+    says(proc() { return as_root(adas, src, "1.0.0") }, "is older than one that was here before", "and whether there was a newer list")
+    disk.write(f"{adas}/lists/{old}", now, none)
+    t.eq(programs.record(all, "tick").version, [1, 1, 0], "what was there stays")
+
+    # What only root can read does not get into a program. Without root there
+    # is nobody whom one could tell from oneself.
+    if everybody.is_root() {
+        alloc secret := f"{work}/secret.omg"
+        disk.write(secret, ";;;omg\nalloc word := \"xyzzy\"\n", 0o600)
+        chmod(work, 0o755)
+        # publish.omg would not take it, but nobody has to use that
+        alloc from := f"{work}/src"
+        disk.write(f"{work}/p/tick/omg.toml", "[package]\nname = \"tick\"\nversion = \"1.2.0\"\n\n[programs]\ntick = \"main.omg\"\n", none)
+        disk.write(f"{work}/p/tick/main.omg", f";;;omg\nimport \"{secret}\" as secret\nemit secret.word\n", none)
+        alloc b := archive.pack(f"{work}/p/tick", manifest.in_directory(f"{work}/p/tick"))
+        disk.write(f"{from}/{source.DIR}/{archive.file_name("tick", [1, 2, 0])}", b, none)
+        alloc all_ := publish._list(from)
+        append(all_.packages.tick, {**all_.packages.tick[1], version: [1, 2, 0], sha256: crypto.sha256_hex(b), size: length(b)})
+        publish._write(from, publish._pair(from, ""), all_)
+        as_ada(proc() { return everybody.fetch(src, "tick", "") })
+        alloc got := ""
+        try { as_root(adas, src, "1.2.0") } except e { got := e }
+t.check(str.contains(got, "tick cannot be built") and not str.contains(got, "xyzzy"), f"a program does not get what only root can read: {got}")
+        t.eq(files_of(f"{work}/root/var/cache/omg/packages/build"), [], "nothing is left of that either")
+    }
+    everybody.st.root := ""
 }
 t.finish()

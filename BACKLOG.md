@@ -116,7 +116,7 @@ server, types and clicks, and compares pictures.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| I11 | S | taken | **Programs for everybody.** Install with `omg-pkg --prefix /opt` through `admin` and from the Software window. Test package sources over HTTPS |
+| I13 | S | open | **Pictures in sources.** A source has the icon of each program, so that Software shows it before it is installed. Now all of them look the same until then |
 
 ## Tests and tooling
 

@@ -12,8 +12,8 @@
 #                                                hash of each of these files
 #
 # PREFIX is ~/.local, where Linux and OMG OS look for a person's own
-# programs. Packages are source, so they are built here. Nothing that is
-# in a package runs meanwhile.
+# programs, and /opt for everybody's (everybody.omg). Packages are source,
+# so they are built here. Nothing that is in a package runs meanwhile.
 #
 # Everything new is first put into share/omg-pkg/.new-NAME, and at the end
 # of that the file that says what it is. From there on the step can be cut
@@ -38,15 +38,21 @@ import "project.omg" as project
 alloc FORMAT := 1
 alloc RECORD := "record.toml"
 
-# Where things go: {bin, share}. `prefix` is "" for the person's own.
+# Where things go: {bin, share}, and `path`, where commands are looked for.
+# `prefix` is "" for the person's own.
 proc place(prefix) {
-    if prefix != "" { return {bin: f"{prefix}/bin", share: f"{prefix}/share"} }
+    alloc dirs := in_environment()
+    if prefix != "" { return {bin: f"{prefix}/bin", share: f"{prefix}/share", path: dirs} }
     if disk.WINDOWS {
         alloc base := (env_get("LOCALAPPDATA") ?? "") == "" ? f"{disk.home()}/.local" : str.replace_all(env_get("LOCALAPPDATA"), "\\", "/") + "/omg"
-        return {bin: f"{base}/bin", share: f"{base}/share"}
+        return {bin: f"{base}/bin", share: f"{base}/share", path: dirs}
     }
     alloc data := env_get("XDG_DATA_HOME") ?? ""
-    return {bin: f"{disk.home()}/.local/bin", share: data != "" ? data : f"{disk.home()}/.local/share"}
+    return {bin: f"{disk.home()}/.local/bin", share: data != "" ? data : f"{disk.home()}/.local/share", path: dirs}
+}
+
+proc in_environment() {
+    return [str.replace_all(dir, "\\", "/") for dir in str.split(env_get("PATH") ?? "", disk.WINDOWS ? ";" : ":") if dir != ""]
 }
 
 proc _records(to) { return f"{to.share}/omg-pkg" }
@@ -95,7 +101,7 @@ proc _write_record(file, r) {
 # The package `name` as it is installed, or none.
 proc record(to, name) {
     alloc file := f"{_records(to)}/{name}.toml"
-    return disk.is_file(file) ? _read_record(file) : none
+    return names.is_package(name) and disk.is_file(file) ? _read_record(file) : none
 }
 
 # All that is installed, by name.
@@ -132,14 +138,18 @@ proc _move(from, to) {
     # Another omg-pkg may have been faster, or this is another disk.
     if not file_exists(from) { return true }
     alloc aside := f"{path.dirname(to)}/.move{getpid()}"
-    disk.write(aside, disk.bytes(from), file_info(from).mode & 0o777)
-    if disk.WINDOWS and file_exists(to) {
-        # a program that runs cannot be replaced there, but renamed
-        alloc old := f"{to}.old"
-        if file_exists(old) { file_remove(old) }
-        file_rename(to, old)
+    try {
+        disk.write(aside, disk.bytes(from), file_info(from).mode & 0o777)
+        if disk.WINDOWS and file_exists(to) {
+            # a program that runs cannot be replaced there, but renamed
+            alloc old := f"{to}.old"
+            if file_exists(old) { file_remove(old) }
+            file_rename(to, old)
+        }
+        file_rename(aside, to)
+    } finally {
+        if file_exists(aside) { file_remove(aside) }
     }
-    file_rename(aside, to)
     file_remove(from)
     return true
 }
@@ -222,12 +232,37 @@ proc recover(to) {
 # --- installing -------------------------------------------------------------------------------------
 
 # Build the program from `file` in `dir`. Panics with what the compiler said.
-proc build(omg, dir, name, program, out) {
+# `how`: more for process.run.
+proc build(omg, dir, name, program, out, how) {
     alloc argv := program.raw ? [omg, "--build", "--raw", f"{dir}/{program.file}", out] : [omg, "--build", f"{dir}/{program.file}", out]
-    alloc r := process.run(argv, {})
+    alloc r := process.run(argv, how)
     if r.code != 0 or not disk.is_file(out) {
         panic(lang.fill("{1} cannot be built:", [name]) + "\n" + str.trim(r.stdout + r.stderr))
     }
+    return true
+}
+
+# The same for root, who does not let a compiler loose on what a stranger
+# wrote: a line `import "/home/ben/diary"` would put into the program, or into
+# what the compiler complains about, what only root can read. So the compiler
+# runs as a user that nobody is and nothing belongs to. The numbers are those
+# that systemd takes for users of a moment, too.
+proc build_apart(omg, dir, name, program, out) {
+    alloc nobody := 61184 + getpid() % 4336
+    alloc there := f"{dir}.out"
+    files.remove_tree(there)
+    disk.directory(there)
+    try {
+        chmod(there, 0o700)
+        file_set_owner(there, nobody, nobody)
+        build(omg, dir, name, program, f"{there}/{name}", {user: {uid: nobody, gid: nobody, groups: []}, dir: "/", env: {HOME: there, TMPDIR: there}})
+        # Nobody else changes what is in there from here on, and it is what
+        # they made, and not a link to something of somebody else's.
+        file_set_owner(there, 0, 0)
+        alloc at := file_info(f"{there}/{name}")
+        if at == none or at.kind != "file" or at.uid != nobody { panic(lang.fill("{1} cannot be built:", [name]) + " " + there) }
+        disk.write(out, disk.bytes(f"{there}/{name}"), 0o755)
+    } finally { files.remove_tree(there) }
     return true
 }
 
@@ -292,7 +327,8 @@ proc shared(m, list) {
 }
 
 # Install the package that lies in `dir` with everything it needs.
-# `from`: {source, url, key, sha256}, where it comes from, and `instead`, which
+# `from`: {source, url, key, sha256}, where it comes from, `apart`, whether
+# it is built like by `build_apart`, and `instead`, which
 # is given a list of what would no longer be found, because this has the
 # same name and comes first, and says whether that is all right. `say` is
 # called with what is being done. Gives {programs, kept}.
@@ -323,7 +359,7 @@ proc _install(to, dir, m, list, from, omg, say) {
         for p in r.programs {
             say(lang.fill("building {1}", [p]))
             alloc out := f"{new}/bin/{p}{ending}"
-            build(omg, dir, p, m.programs[p], out)
+            if from.apart { build_apart(omg, dir, p, m.programs[p], out) } else { build(omg, dir, p, m.programs[p], out, {}) }
             r.files[f"bin/{p}{ending}"] := _hash(out)
         }
         for f in share {
@@ -341,35 +377,43 @@ proc _install(to, dir, m, list, from, omg, say) {
     return {programs: r.programs, kept: _finish(to, new)}
 }
 
-# Install the entry x of the source s, whose list is `list`. `options`:
-# offline, instead, omg (the program), version (of it).
-proc install(to, s, list, x, options, say) {
+# The entry x of the source s, whose list is `list`, and those that it
+# needs, by name. `omg_version`: they have to be for this omg.
+proc with_needs(s, list, x, omg_version) {
     alloc needs := {}
     needs[x.name] := {version: x.version, from: s.name, path: ""}
     alloc lists := {}
     lists[s.name] := list.packages
     if x.withdrawn != "" { panic(lang.fill("{1} was withdrawn: {2}", [f"{x.name} {version.text(x.version)}", x.withdrawn])) }
     alloc chosen := resolve.resolve(needs, lists, {})
-    for n in dict_keys(chosen) { project.check_omg(f"{n} needs", chosen[n].omg, options.version) }
+    for n in dict_keys(chosen) { project.check_omg(f"{n} needs", chosen[n].omg, omg_version) }
+    return chosen
+}
+
+# Install the entry x of the source s, whose list is `list`. `options`:
+# offline, instead, apart, omg (the program), version (of it).
+proc install(to, s, list, x, options, say) {
+    alloc chosen := with_needs(s, list, x, options.version)
     # Always the same place: a program knows the names of its files, for
     # when it has to say where it failed.
     alloc work := f"{disk.directory(disk.cache())}/build/{x.name}-{version.text(x.version)}"
     files.remove_tree(work)
     try {
-        say(lang.fill("fetching {1}", [f"{x.name} {version.text(x.version)}"]))
+        alloc full := f"{x.name} {version.text(x.version)}"
+        say(source.st.fetched == "" ? lang.fill("fetching {1}", [full]) : lang.fill("checking {1}", [full]))
         alloc o := project.opened(x, source.archive_of(s, x, options.offline))
         disk.directory(work)
         archive.unpack(o, work)
         dict_delete(chosen, x.name)
         project.fill({dir: work}, chosen, proc(y) { return source.archive_of(s, y, options.offline) })
-        return _install(to, work, o.manifest, [f[0] for f in o.files], {source: s.name, url: s.url, key: s.key, sha256: x.sha256, instead: options.instead}, options.omg, say)
+        return _install(to, work, o.manifest, [f[0] for f in o.files], {source: s.name, url: s.url, key: s.key, sha256: x.sha256, instead: options.instead, apart: options.apart}, options.omg, say)
     } finally { files.remove_tree(work) }
 }
 
 # Install the package in the project p, whose packages are fetched.
 proc install_here(to, p, options, say) {
     alloc m := manifest.check_package(p.manifest)
-    return _install(to, p.dir, m, archive.members(p.dir, m), {source: "", url: p.dir, key: "", sha256: "", instead: options.instead}, options.omg, say)
+    return _install(to, p.dir, m, archive.members(p.dir, m), {source: "", url: p.dir, key: "", sha256: "", instead: options.instead, apart: false}, options.omg, say)
 }
 
 # Take a package away. Gives the files that stay because somebody changed them.
@@ -384,10 +428,9 @@ proc uninstall(to, name) {
 
 # Where another program called like this is found before ours, or "".
 proc hidden_by(to, name) {
-    for dir in str.split(env_get("PATH") ?? "", disk.WINDOWS ? ";" : ":") {
-        dir := str.replace_all(dir, "\\", "/")
+    for dir in to.path {
         if dir == to.bin { return "" }
-        if dir != "" and disk.is_file(f"{dir}/{name}{disk.WINDOWS ? ".exe" : ""}") { return f"{dir}/{name}" }
+        if disk.is_file(f"{dir}/{name}{disk.WINDOWS ? ".exe" : ""}") { return f"{dir}/{name}" }
     }
     return ""
 }
@@ -396,11 +439,10 @@ proc hidden_by(to, name) {
 # ours would come before it, or "".
 proc instead_of(to, name) {
     alloc after := false
-    for dir in str.split(env_get("PATH") ?? "", disk.WINDOWS ? ";" : ":") {
-        dir := str.replace_all(dir, "\\", "/")
+    for dir in to.path {
         if dir == to.bin {
             after := true
-        } elif after and dir != "" and disk.is_file(f"{dir}/{name}") {
+        } elif after and disk.is_file(f"{dir}/{name}") {
             return f"{dir}/{name}"
         }
     }
@@ -418,9 +460,4 @@ proc entry_like(to, f) {
     return ""
 }
 
-proc in_path(to) {
-    for dir in str.split(env_get("PATH") ?? "", disk.WINDOWS ? ";" : ":") {
-        if str.replace_all(dir, "\\", "/") == to.bin { return true }
-    }
-    return false
-}
+proc in_path(to) { return to.bin in to.path }

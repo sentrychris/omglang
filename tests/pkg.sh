@@ -30,7 +30,8 @@ if [ "$(omg_default_target)" = c ]; then
 else
     "$OMG_NATIVE" --build tools/pkg/pkg.omg "$PKG_W/bin/omg-pkg" > "$PKG_W/build.log" 2>&1
 fi
-out=$("$OMG_NATIVE" tests/pkg/parts.omg "$PKG_W/parts" 2>&1 | tr -d '\r')
+out=$(env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME HOME="$PKG_W/parts/home" LOCALAPPDATA="$PKG_W/parts/home" OMG="$OMG_NATIVE" \
+    "$OMG_NATIVE" tests/pkg/parts.omg "$PKG_W/parts" 2>&1 | tr -d '\r')
 case "$out" in
     *"PASS [pkg]"*) pass "$(printf '%s\n' "$out" | tail -n 1 | sed 's/^PASS \[pkg\]: /the modules: /')" ;;
     *) fail "the modules" "$(printf '%s\n' "$out" | tail -n 12)" ;;
@@ -489,9 +490,12 @@ pkg w/net install shapes
 bad "a program does not take the place of another one unasked" "--instead installs it"
 pkg w/net install shapes --instead
 good "but it does when somebody says so" "is installed"
-PATH="$(in_path "$PKG_W/usual"):$(in_path "$PKG_BIN"):$pkg_path"
+mkdir -p "$PKG_W/closed"
+chmod 0 "$PKG_W/closed"
+PATH="$(in_path "$PKG_W/closed"):$(in_path "$PKG_W/usual"):$(in_path "$PKG_BIN"):$pkg_path"
 pkg w/net install shapes
-good "it says when another one is found first" "which comes first in PATH"
+good "it says when another one is found first, and minds no directory that is closed to it" "which comes first in PATH"
+chmod 700 "$PKG_W/closed"
 # Nothing says where omg is: it is found in PATH, or beside omg-pkg.
 unset OMG
 PATH="$(in_path "$(dirname "$OMG_NATIVE")"):$pkg_path"
