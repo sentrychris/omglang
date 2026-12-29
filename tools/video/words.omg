@@ -23,10 +23,16 @@
 # Sizes and kinds of letters, movements, and shapes that are drawn with
 # subtitles are left out. Subtitles that are pictures are in drawn.omg.
 
+import "std/list" as lists
 import "../lib/charset.omg" as charset
 
 alloc ENDS := ["srt", "vtt", "ass", "ssa"]
 alloc MOST := 1 << 24                  # bytes of a file that are read
+# Nobody reads more than this, and a small file must not keep a player busy for hours.
+alloc MOST_LINES := 1_000_000
+alloc MOST_CUES := 100_000
+alloc MOST_LETTERS := 4000             # bytes of a cue
+alloc MOST_AT_ONCE := 200              # cues
 
 # Files from before UTF-8 were written in the set of the language.
 alloc OLD := {
@@ -48,18 +54,17 @@ alloc COLOURS := {
 class Cues {
     proc init() {
         self.list := []                # in the order in which they begin
+        self.known := {}               # what is in it
         self.longest := 0
     }
 
     # One that is there already is not added again.
     proc add(cue) {
-        if cue == false or cue.end <= cue.at or cue.text == "" { return none }
+        if cue == false or cue.end <= cue.at or cue.text == "" or length(self.list) >= MOST_CUES { return none }
+        alloc key := f"{cue.at} {cue.end} {cue.text}"
+        if has_key(self.known, key) { return none }
+        self.known[key] := true
         alloc i := self.behind(cue.at)
-        alloc k := i - 1
-        loop k >= 0 and self.list[k].at == cue.at {
-            if self.list[k].end == cue.end and self.list[k].text == cue.text { return none }
-            k -= 1
-        }
         if cue.end - cue.at > self.longest { self.longest := cue.end - cue.at }
         if i == length(self.list) {
             append(self.list, cue)
@@ -85,7 +90,7 @@ class Cues {
     proc at(us) {
         alloc out := []
         alloc i := self.behind(us) - 1
-        loop i >= 0 and self.list[i].at + self.longest > us {
+        loop i >= 0 and self.list[i].at + self.longest > us and length(out) < MOST_AT_ONCE {
             if self.list[i].end > us { append(out, self.list[i]) }
             i -= 1
         }
@@ -102,6 +107,14 @@ class Cues {
         }
         return first
     }
+}
+
+# All of a file. They are put in order first: to add each at its place takes long when
+# they stand in the wrong one.
+proc gathered(found) {
+    alloc cues := Cues()
+    for cue in lists.sort_by(found, proc(a, b) { return a.at - b.at }) { cues.add(cue) }
+    return cues
 }
 
 # --- small things ----------------------------------------------------------------------
@@ -193,7 +206,7 @@ proc lines(b) {
     alloc from := 0
     alloc n := length(b)
     alloc p := 0
-    loop p < n {
+    loop p < n and length(out) < MOST_LINES {
         if b[p] == 10 or b[p] == 13 {
             append(out, [from, p])
             if b[p] == 13 and p + 1 < n and b[p + 1] == 10 { p += 1 }
@@ -201,7 +214,7 @@ proc lines(b) {
         }
         p += 1
     }
-    if from < n { append(out, [from, n]) }
+    if from < n and p >= n { append(out, [from, n]) }
     return out
 }
 
@@ -213,10 +226,15 @@ class Pieces {
         self.parts := []
         self.look := look[:]           # bold, italic, underline, colour
         self.held := []                # bytes that wait
+        self.many := 0
+        self.full := false
     }
 
     proc put(c) {
-        append(self.held, c)
+        # it ends between two letters
+        self.many += 1
+        if self.many > MOST_LETTERS and c & 0xC0 != 0x80 { self.full := true }
+        if not self.full { append(self.held, c) }
         return none
     }
 
@@ -314,6 +332,7 @@ proc marked(b, web) {
     alloc before := []                 # colours to come back to
     alloc place := 2
     alloc silent := 0
+    alloc open := false                # does a { stand there that nothing closes?
     alloc p := 0
     alloc n := length(b)
     loop p < n {
@@ -336,8 +355,7 @@ proc marked(b, web) {
                 elif name == "font" {
                     if closes {
                         if length(before) > 0 {
-                            out.change(3, before[length(before) - 1])
-                            before := before[:length(before) - 1]
+                            out.change(3, list_pop(before))
                         }
                     } else {
                         append(before, out.look[3])
@@ -348,7 +366,7 @@ proc marked(b, web) {
                 p := end + 1
                 continue
             }
-        } elif c == 123 and p + 1 < n and b[p + 1] == 92 {
+        } elif c == 123 and p + 1 < n and b[p + 1] == 92 and not open {
             # marks of SubStation in a SubRip file
             alloc end := p
             loop end < n and b[end] != 125 { end += 1 }
@@ -357,6 +375,7 @@ proc marked(b, web) {
                 p := end + 1
                 continue
             }
+            open := true
         } elif c == 38 {
             alloc found := false
             for sign in SIGNS {
@@ -402,7 +421,7 @@ proc times(b, line) {
 }
 
 proc read_plain(b, web) {
-    alloc cues := Cues()
+    alloc found := []
     alloc all := lines(b)
     alloc i := 0
     loop i < length(all) {
@@ -421,6 +440,7 @@ proc read_plain(b, web) {
                     loop k < length(all) and is_empty(b, all[k]) { k += 1 }
                     if k >= length(all) or times(b, all[k]) != false { break }
                     if k + 1 < length(all) and is_number(b, all[k]) and times(b, all[k + 1]) != false { break }
+                    i := k
                 }
                 i += 1
             }
@@ -428,10 +448,10 @@ proc read_plain(b, web) {
         if i > from {
             alloc [pieces, place] := marked(b[all[from][0]:all[i - 1][1]], web)
             if web { place := setting(b, t[2], all[from - 1][1]) }
-            cues.add(pieces.cue(t[0], t[1], place, false))
+            append(found, pieces.cue(t[0], t[1], place, false))
         }
     }
-    return cues
+    return gathered(found)
 }
 
 proc is_number(b, line) {
@@ -549,9 +569,10 @@ class Styles {
         alloc place := style.place
         alloc spot := false
         alloc drawing := false
+        alloc open := false
         loop p < to {
             alloc c := b[p]
-            if c == 123 {
+            if c == 123 and not open {
                 alloc stop := p
                 loop stop < to and b[stop] != 125 { stop += 1 }
                 if stop < to {
@@ -607,6 +628,7 @@ class Styles {
                     p := stop + 1
                     continue
                 }
+                open := true
             } elif c == 92 and p + 1 < to and b[p + 1] in [78, 110, 104] {
                 if not drawing {
                     if b[p + 1] == 78 {
@@ -679,10 +701,13 @@ proc swapped(b, from, to) {
 }
 
 proc read_station(b) {
-    alloc cues := Cues()
+    alloc found := []
     alloc styles := Styles()
-    for line in lines(b) { cues.add(styles.line(b, line[0], line[1])) }
-    return cues
+    for line in lines(b) {
+        alloc cue := styles.line(b, line[0], line[1])
+        if cue != false { append(found, cue) }
+    }
+    return gathered(found)
 }
 
 # --- those of MP4 files -----------------------------------------------------------------------------
