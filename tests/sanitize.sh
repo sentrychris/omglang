@@ -110,7 +110,16 @@ conf_run() {
 conformance_backend sanitized "sanitized"
 
 section "Sanitizers: examples"
+source tests/fixtures/examples.sh
+# san_run FILE ARGS...: as `omg FILE ARGS...`.
+san_run() { "$(san_binary "$1")" "${@:2}"; }
+if useful "$SAN_DIR/useful" san_run > "$SAN_DIR/useful.log" 2>&1; then
+    pass "$USEFUL (sanitized)"
+else
+    fail "$USEFUL (sanitized)" "$(head -n 20 "$SAN_DIR/useful.log")"
+fi
 for f in "${SAN_EXAMPLES[@]}"; do
+    case " $USEFUL " in *" $(basename "$f" .omg) "*) continue ;; esac
     conf_run sanitized "$f"
     if [ "$CONF_RC" = 0 ] && "$OMG_NATIVE" "$f" 2>/dev/null | cmp -s - "$CONF_DIR/out"; then
         pass "$(basename "$f" .omg) (sanitized)"
