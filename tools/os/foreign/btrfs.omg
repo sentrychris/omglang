@@ -11,6 +11,10 @@
 # be in two places. All that is read is compared with a sum that is somewhere else, and
 # when it is wrong, the other place is read.
 #
+# It can be on several disks, d.others. Each has a number, and says in its first block which btrfs
+# it belongs to. Every chunk is on some of them, in one of the ways of RAID, and what is on a
+# disk that is not there is made from the others where that can be.
+#
 # There can be many trees of files, called subvolumes, and each is a directory somewhere in
 # another one. Fedora and openSUSE have what is "/" and what is "/home" there in two of them.
 # What is shown here is the one that has all others in it, even if somebody has told Linux to
@@ -32,6 +36,7 @@ import "../../lib/lzo.omg" as lzo
 import "../../lib/sha256.omg" as sha256
 import "../../lib/xxh64.omg" as xxh64
 import "../../lib/zstd.omg" as zstd
+import "parity.omg" as parity
 
 alloc u16 := disk.u16
 alloc u32 := disk.u32
@@ -71,7 +76,17 @@ alloc TOP := 256                        # the number of the topmost directory in
 alloc LAST := 0x7FFF_FFFF_FFFF_FFFF
 alloc SIGN := 1 << 63
 
-alloc STRIPED := 0x8 | 0x40 | 0x80 | 0x100       # RAID0, 10, 5, 6
+# How a chunk is on its disks: one piece after the other on each of them, that with everything twice,
+# and that with one or two pieces in each row from which a lost one can be made.
+alloc RAID0 := 0x8
+alloc RAID10 := 0x40
+alloc RAID5 := 0x80
+alloc RAID6 := 0x100
+alloc PIECE := 65536
+alloc MOST_DISKS := 1000
+# How often a chunk is there in the others: twice on one disk, and on two, three and four.
+alloc COPIES := [[0x20, 2], [0x10, 2], [0x200, 3], [0x400, 4], [RAID10, 2]]
+alloc DATA := 1
 alloc NO_SUMS := 1                      # a flag of a file
 
 # Which tree a file is in is above its number there.
@@ -118,6 +133,42 @@ proc _time(b, at) {
     return t * SECOND + (part < SECOND ? part : 0)
 }
 
+# The first block of a disk.
+proc _first_of(d) {
+    alloc sb := d.read(FIRST, FIRST_SIZE)
+    if sb[0x40:0x48] != string_bytes(MAGIC) { panic("this is no btrfs") }
+    alloc kind := u16(sb, 0xC4)
+    if kind >= length(SUM_SIZES) { panic("not supported: this btrfs has sums of a kind that is not known here") }
+    if sum_of(kind, sb, 0x20, FIRST_SIZE - 0x20) != sb[:SUM_SIZES[kind]] { damaged("its first block") }
+    return sb
+}
+
+# Which disk of which btrfs this is: {id, number, disks, made}, where `disks` is how many it has, and
+# `made` the number of its last change.
+proc which(d) {
+    alloc sb := _first_of(d)
+    return {id: list_join([hex(256 + n)[1:] for n in sb[0x20:0x30]], ""), number: u64(sb, 0xC9), disks: u64(sb, 0x88), made: u64(sb, 0x48)}
+}
+
+proc sum_of(kind, b, at, n) {
+    if kind == 0 {
+        alloc c := disk.crc32c(0xFFFF_FFFF, b, at, n) ^ 0xFFFF_FFFF
+        return to_bytes([c & 255, (c >> 8) & 255, (c >> 16) & 255, c >> 24])
+    }
+    if kind == 1 {
+        alloc s := xxh64.Sum()
+        s.add(b, at, at + n)
+        alloc [high, low] := s.whole()
+        return to_bytes([([low, high][i // 4] >> (8 * (i % 4))) & 255 for i in 0..8])
+    }
+    if kind == 2 {
+        alloc s := sha256.Sum()
+        s.add(b, at, at + n)
+        return s.end()
+    }
+    return blake2b.hash(b[at:at + n], 32)
+}
+
 class Btrfs {
     alloc root := TOP
     alloc kind := "btrfs"
@@ -131,12 +182,9 @@ class Btrfs {
         self.unpacked := disk.Memory(16)
         self.empty := []                # what is known about each of the empty directories
         self.empty_of := {}
-        alloc sb := d.read(FIRST, FIRST_SIZE)
-        if sb[0x40:0x48] != string_bytes(MAGIC) { panic("this is no btrfs") }
+        alloc sb := self._find_disks(d)
         self.sum_kind := u16(sb, 0xC4)
-        if self.sum_kind >= length(SUM_SIZES) { panic("not supported: this btrfs has sums of a kind that is not known here") }
         self.sum_size := SUM_SIZES[self.sum_kind]
-        if self._sum(sb, 0x20, FIRST_SIZE - 0x20) != sb[:self.sum_size] { damaged("its first block") }
         alloc has := u64(sb, 0xBC)
         if has & ~IN_KNOWN != 0 { panic(f"not supported: this btrfs has something new in it that is not known here (0x{hex(has & ~IN_KNOWN)})") }
         alloc flags := u64(sb, 0x38)
@@ -150,14 +198,17 @@ class Btrfs {
         if self.node < self.sector { damaged("the size of a node") }
         self.id := has & IN_OTHER_ID != 0 ? sb[0x23B:0x24B] : sb[0x20:0x30]
         self.label := text_of(sb[0x12B:0x22B])
-        self.size := u64(sb, 0x70)
+        alloc many := u64(sb, 0x88)
+        alloc here := length(self.disks)
+        if here < many {
+            append(self.notes, here == 1 ? say.fill("This is one of {1} disks of a btrfs. What is only on the others cannot be read.", [many]) :
+                say.fill("Only {1} of the {2} disks of this btrfs are here. What is only on the others cannot be read.", [here, many]))
+        }
+        self._find_chunks(sb)
+        # What there is room for, when everything is there several times.
+        self.size := u64(sb, 0x70) // self.often
         alloc used := u64(sb, 0x78)
         self.free := used > self.size ? 0 : self.size - used
-        self.device := u64(sb, 0xC9)
-        if u64(sb, 0xD1) > d.size { damaged("it is larger than the disk") }
-        alloc disks := u64(sb, 0x88)
-        if disks > 1 { append(self.notes, say.fill("This is one of {1} disks of a btrfs. What is only on the others cannot be read.", [disks])) }
-        self._find_chunks(sb)
         self.trees := {at: u64(sb, 0x50), level: sb[0xC6], made: u64(sb, 0x48), own: none}
         self.later := none              # what is in the log
         self.unread := none             # and why it cannot be used
@@ -176,9 +227,32 @@ class Btrfs {
 
     # --- where things are ---
 
+    # Those of the disks that belong to the same btrfs: {number: {d, id, old}}. The first block that was
+    # written last is the one to go by. A disk that was not there then is old, and what is on it
+    # can be from before that.
+    proc _find_disks(d) {
+        alloc all := [{d: d, sb: _first_of(d)}]
+        for other in d.others {
+            try { append(all, {d: other, sb: _first_of(other)}) } except e { }
+        }
+        alloc id := all[0].sb[0x20:0x30]
+        all := [{d: a.d, sb: a.sb, made: u64(a.sb, 0x48)} for a in all if a.sb[0x20:0x30] == id]
+        alloc last := all[0]
+        for a in all { if a.made > last.made { last := a } }
+        self.disks := {}
+        for a in all {
+            alloc nr := u64(a.sb, 0xC9)
+            if nr in self.disks and self.disks[nr].made >= a.made { continue }
+            if u64(a.sb, 0xD1) > a.d.size { damaged("it is larger than the disk") }
+            self.disks[nr] := {d: a.d, id: a.sb[0x10B:0x11B], made: a.made, old: a.made < last.made}
+        }
+        return last.sb
+    }
+
     # What Linux writes down in the first block is enough to read the tree of all of them.
     proc _find_chunks(sb) {
         self.chunks := []
+        self.often := 1
         alloc size := u32(sb, 0xA0)
         if size > 2048 { damaged("the list of its chunks") }
         alloc at := 0x32B
@@ -205,27 +279,41 @@ class Btrfs {
         self.chunks := found
     }
 
-    # {first, size, at: where it is on this disk, none or several times}
+    # {first, size, parts, data, copies, ways}. `parts` are {d, at, old}: where it is on its disks, and d is
+    # none for one that is not there. Each row of pieces has `data` with bytes, or 0 when all is
+    # on each of the disks. Then there are so many `ways` to get something from it.
     proc _chunk(first, b, at, size) {
         alloc long := u64(b, at)
         alloc type := u64(b, at + 24)
         alloc n := u16(b, at + 44)
-        if long == 0 or first > LAST - long or n == 0 or size != 48 + 32 * n { damaged("one of its chunks") }
-        alloc found := []
+        if long == 0 or first > LAST - long or n == 0 or n > MOST_DISKS or size != 48 + 32 * n { damaged("one of its chunks") }
+        alloc copies := 1
+        for [kind, many] in COPIES { if type & kind != 0 { copies := many } }
+        if type & DATA != 0 { self.often := copies }
+        alloc extra := type & RAID5 != 0 ? 1 : (type & RAID6 != 0 ? 2 : 0)
+        alloc [data, ways] := [0, n]
+        if type & (RAID0 | RAID10) != 0 { [data, ways] := [n // copies, copies] }
+        if extra > 0 { [data, ways] := [n - extra, extra == 1 ? 2 : 2 + n - extra] }
+        if type & (RAID0 | RAID10 | RAID5 | RAID6) == 0 ? n != copies : (data < 1 or (data + extra) * copies != n or u64(b, at + 16) != PIECE) { damaged("one of its chunks") }
+        alloc each := data == 0 ? long : (long + data - 1) // data
+        alloc parts := []
         for i in 0..n {
             alloc e := at + 48 + 32 * i
-            if u64(b, e) != self.device { continue }
+            alloc nr := u64(b, e)
             alloc there := u64(b, e + 8)
-            if type & STRIPED == 0 or n == 1 {
-                if there > self.d.size or long > self.d.size - there { damaged("one of its chunks lies behind the end of the disk") }
-                append(found, there)
-            }
+            alloc on := nr in self.disks ? self.disks[nr] : none
+            # Another disk had this number before.
+            if on != none and on.id != b[e + 16:e + 32] { on := none }
+            if on != none and (there > on.d.size or each > on.d.size - there) { damaged("one of its chunks lies behind the end of the disk") }
+            append(parts, {d: on == none ? none : on.d, at: there, old: on != none and on.old})
         }
-        return {first: first, size: long, at: found}
+        # The best first.
+        if data == 0 and n > 1 { parts := [p for p in parts if p.d != none and not p.old] + [p for p in parts if p.old] + [p for p in parts if p.d == none] }
+        return {first: first, size: long, parts: parts, data: data, copies: copies, extra: extra, ways: ways}
     }
 
-    # The places on the disk of n bytes that lie together.
-    proc _places(at, n) {
+    # The chunk that has n bytes that lie together.
+    proc _chunk_of(at, n) {
         alloc [low, high] := [0, length(self.chunks)]
         loop low < high {
             alloc mid := (low + high) // 2
@@ -234,28 +322,50 @@ class Btrfs {
         if low == 0 { damaged("something is nowhere on the disk") }
         alloc c := self.chunks[low - 1]
         if at - c.first >= c.size or n > c.size - (at - c.first) { damaged("something is nowhere on the disk") }
-        if length(c.at) == 0 { disk.unsupported(say.of("this is on another disk of this btrfs, or on several of them")) }
-        return [there + at - c.first for there in c.at]
+        return c
     }
 
-    proc _sum(b, at, n) {
-        if self.sum_kind == 0 {
-            alloc c := disk.crc32c(0xFFFF_FFFF, b, at, n) ^ 0xFFFF_FFFF
-            return to_bytes([c & 255, (c >> 8) & 255, (c >> 16) & 255, c >> 24])
+    # n bytes of it, in one of the ways to get them. When nobody knows their sum (`sure` is false), those on
+    # a disk that is old are none.
+    proc _get(c, at, n, way, sure) {
+        at -= c.first
+        if c.data == 0 { return self._from(c, way, at, n, sure) }
+        alloc out := []
+        loop n > 0 {
+            alloc some := PIECE - at % PIECE
+            if some > n { some := n }
+            alloc [row, column] := [at // PIECE // c.data, at // PIECE % c.data]
+            alloc there := row * PIECE + at % PIECE
+            append(out, c.extra > 0 ? self._row(c, row, column, there, some, way, sure) : self._from(c, column * c.copies + way, there, some, sure))
+            at += some
+            n -= some
         }
-        if self.sum_kind == 1 {
-            alloc s := xxh64.Sum()
-            s.add(b, at, at + n)
-            alloc [high, low] := s.whole()
-            return to_bytes([([low, high][i // 4] >> (8 * (i % 4))) & 255 for i in 0..8])
-        }
-        if self.sum_kind == 2 {
-            alloc s := sha256.Sum()
-            s.add(b, at, at + n)
-            return s.end()
-        }
-        return blake2b.hash(b[at:at + n], 32)
+        return disk.joined(out)
     }
+
+    proc _from(c, i, at, n, sure) {
+        alloc p := c.parts[i]
+        if p.d == none { disk.unsupported(say.of("this is on another disk of this btrfs, or on several of them")) }
+        if p.old and not sure { damaged("one of its disks is older than the others") }
+        return p.d.read(p.at + at, n)
+    }
+
+    # A piece of a row with others from which it can be made. The disks take turns: the first piece of
+    # row 1 is on the second one. Behind those with bytes are the one or two that are made from them.
+    #
+    # The ways are: as it is, from all others and the first of those, from all others and the second,
+    # and from both of those without one of the others.
+    proc _row(c, row, column, at, n, way, sure) {
+        alloc from := proc(k) { return self._from(c, (row + k) % length(c.parts), at, n, sure) }
+        if way == 0 { return from(column) }
+        alloc rest := [k for k in 0..c.data if k != column]
+        if way == 1 { return parity.added([*[from(k) for k in rest], from(c.data)]) }
+        if way == 2 { return parity.from_second([[k, from(k)] for k in rest], from(c.data + 1), column) }
+        alloc lost := rest[way - 3]
+        return parity.from_both([[k, from(k)] for k in rest if k != lost], from(c.data), from(c.data + 1), column, lost)
+    }
+
+    proc _sum(b, at, n) { return sum_of(self.sum_kind, b, at, n) }
 
     # --- trees: {at, level, made, own} ---
     #
@@ -267,10 +377,11 @@ class Btrfs {
         alloc known := self.nodes.get(at)
         if known == none {
             alloc why := none
-            for there in self._places(at, self.node) {
+            alloc c := self._chunk_of(at, self.node)
+            for way in 0..c.ways {
                 alloc b := none
-                try { b := self.d.read(there, self.node) } except e {
-                    why := disk.reason(e)
+                try { b := self._get(c, at, self.node, way, true) } except e {
+                    why := why ?? disk.reason(e)
                     continue
                 }
                 if self._sum(b, 0x20, self.node - 0x20) != b[:self.sum_size] or u64(b, 0x30) != at or u64(b, 0x50) != made { continue }
@@ -648,32 +759,56 @@ class Btrfs {
     proc _data(node, at, n) {
         alloc first := at // self.sector * self.sector
         alloc all := (at + n + self.sector - 1) // self.sector * self.sector - first
-        alloc places := self._places(first, all)
+        alloc c := self._chunk_of(first, all)
         alloc sums := node.flags & NO_SUMS == 0 ? self._sums(first, all) : none
-        alloc is_right := proc(b, at, i) { return sums == none or self._sum(b, at, self.sector) == sums[i * self.sum_size:(i + 1) * self.sum_size] }
         alloc b := none
-        try { b := self.d.read(places[0], all) } except e { }
-        # If all of it cannot be read at once, or a block of it is wrong: block by block, from
-        # wherever it is.
-        alloc one_by_one := b == none
-        if one_by_one { b := bytes_repeat(0, all) }
-        for i in 0..all // self.sector {
-            if not one_by_one and is_right(b, i * self.sector, i) { continue }
-            alloc why := none
-            alloc found := false
-            for there in places {
-                try {
-                    alloc again := self.d.read(there + i * self.sector, self.sector)
-                    if not is_right(again, 0, i) { continue }
-                    bytes_copy(again, 0, b, i * self.sector, self.sector)
-                    found := true
-                    break
-                } except e { why := why ?? e }
+        if c.data == 0 { b := self._good(node, c, first, all, sums, 0) } else {
+            # Each piece is on another disk, which may not be there.
+            alloc out := []
+            alloc to := first
+            loop to < first + all {
+                alloc some := PIECE - (to - c.first) % PIECE
+                if some > first + all - to { some := first + all - to }
+                append(out, self._good(node, c, to, some, sums, (to - first) // self.sector * self.sum_size))
+                to += some
             }
-            if not found and why != none { panic(disk.reason(why)) }
-            if not found { damaged(f"file {node.there}: its sum is wrong") }
+            b := disk.joined(out)
         }
         return all == n ? b : b[at - first:at - first + n]
+    }
+
+    # Whole blocks with the right sums, which begin at `skip` in `sums`: all at once, in one way after the
+    # other. If that is not enough, what is still missing is read block by block.
+    proc _good(node, c, at, n, sums, skip) {
+        alloc sure := sums != none
+        alloc many := n // self.sector
+        alloc is_right := proc(b, from, i) {
+            return not sure or self._sum(b, from * self.sector, self.sector) == sums[skip + i * self.sum_size:skip + (i + 1) * self.sum_size]
+        }
+        alloc [left, out, why] := [[i for i in 0..many], none, none]
+        for apart in [false, true] {
+            for way in 0..c.ways {
+                alloc done := {}
+                for [first, count] in apart ? [[i, 1] for i in left] : [[0, many]] {
+                    alloc b := none
+                    try { b := self._get(c, at + first * self.sector, count * self.sector, way, sure) } except e {
+                        why := why ?? e
+                        continue
+                    }
+                    alloc good := [i for i in left if i >= first and i < first + count and is_right(b, i - first, i)]
+                    if length(good) == many { return b }
+                    out := out ?? bytes_repeat(0, n)
+                    for i in good {
+                        bytes_copy(b, (i - first) * self.sector, out, i * self.sector, self.sector)
+                        done[i] := true
+                    }
+                }
+                left := [i for i in left if not (i in done)]
+                if length(left) == 0 { return out }
+            }
+        }
+        if why != none { panic(disk.reason(why)) }
+        damaged(f"file {node.there}: its sum is wrong")
     }
 
     # The sums of n bytes that lie together, one for each block.

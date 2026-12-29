@@ -25,6 +25,7 @@ $ ls /mnt/Users
 | Option | What it does |
 | ------ | ------------ |
 | `--owner UID:GID` | Everything belongs to this user, who may read all of it, and nobody else sees it. Without it the files belong to the same numbers as on the other system, or to root on a disk of Windows |
+| `--with DISK` | Another disk with more of the same files, for a btrfs on several disks. It can be there several times. Without it `omg-mount` looks for them itself, beside a disk of the computer among the others in the computer, and beside a stick among other sticks |
 | `--stay` | Does not go on in the background, and says what goes wrong |
 | `--key FILE` | Opens a disk with BitLocker with the file that Windows has made for that (`.BEK`) |
 | `--input` | Reads the password or the recovery key from the input, one line, without asking |
@@ -42,6 +43,7 @@ DISK can be a file with a partition in it. It runs on Linux too, with FUSE.
 | **ext4, ext3, ext2** | Blocks of 1 to 64 KiB, lists of blocks and extents, small files inside of their inodes, clusters of blocks (`bigalloc`), more than 2^32 blocks. Checksums are checked where the disk has them |
 | **A Linux that was not shut down** | What the journal says has to be done is done in memory. The disk stays as it is |
 | **btrfs** | All subvolumes and snapshots, as directories below the topmost one. (Fedora has `/` in `root` and `/home` in `home`, openSUSE and Ubuntu in `@` and `@home`.) Files packed with zlib, LZO or Zstandard, all four kinds of checksums, which are always checked. What is there twice is read from the other place when one is damaged or cannot be read. After a crash, what programs had saved since the last whole change is only in trees that Linux calls the log, and is put in its place in memory. If that log cannot be used, a note says what is missing |
+| **btrfs on several disks** | One after the other, RAID0, RAID1 with two, three and four copies, RAID10, RAID5 and RAID6, also mixed. As with Linux, one disk can be missing with RAID1, 10 and 5, and two with RAID6: what was on them is made from the others. Of one that was not there while the others were changed only that is taken whose checksum is right |
 | **XFS** | What Red Hat's Linux and its relatives take when they are installed. Both kinds that Linux still knows: with checksums (since 2014), which are always checked, and the older one without. Blocks of 512 bytes to 64 KiB, holes, shared pieces. What the log says has to be done after a crash is done in memory, as with ext4 |
 | **LVM** | Volumes that lie on this disk, in one or many pieces. If only one has files, they are shown, otherwise each is a directory. A note names those that it cannot read |
 | **NTFS** | Clusters of 512 bytes to 2 MiB, sectors of 512 to 4096, files in many pieces, compressed files, files with holes, several names of one file, symbolic links, junctions, and the links of Linux in Windows (WSL) |
@@ -56,7 +58,7 @@ A file whose contents it cannot get gives an error, never zeros or something wro
 | ---- | ----- |
 | A file that Windows or Linux has encrypted by itself | `EACCES`: it is encrypted |
 | Files that Windows keeps in the cloud, or that were moved to an archive; files of an XFS that are on its second disk ("realtime") | `ENOMEDIUM`: they are not here |
-| Files that Windows has packed for itself (`compact /exe`), that a server has deduplicated, or that some other program looks after; a directory with more than a million names; files of a btrfs that are on another disk of it | `EOPNOTSUPP` |
+| Files that Windows has packed for itself (`compact /exe`), that a server has deduplicated, or that some other program looks after; a directory with more than a million names; files of a btrfs that are on a disk of it that is not here | `EOPNOTSUPP` |
 | Damage, and a name in a directory of Windows that is older than the file it leads to | `EIO` |
 
 Absolute links on a disk of Windows lead to the same disk, wherever it is mounted, and those to other drives lead nowhere. Large and small letters are different in names, as they are on Linux. Attributes, streams beside the contents, and who may read what on a disk of Windows are not shown. set-user-ID bits are left out.
@@ -97,7 +99,8 @@ What cannot be done there: pipes, sockets and devices, changing the mode of a fi
 | [`mount.omg`](mount.omg) | The command |
 | [`serve.omg`](serve.omg) | Answers the kernel, in the protocol that Linux has for this: FUSE, version 7. The other side in OMG OS is [`kernel/fuse.omg`](../kernel/fuse.omg) |
 | [`ext4.omg`](ext4.omg), [`journal.omg`](journal.omg) | Reads ext4 and the older two, and their journal |
-| [`btrfs.omg`](btrfs.omg), [`btrfs_log.omg`](btrfs_log.omg) | Reads btrfs, and what is only in its log |
+| [`btrfs.omg`](btrfs.omg), [`btrfs_log.omg`](btrfs_log.omg), [`parity.omg`](parity.omg) | Reads btrfs, what is only in its log, and what was on a disk of a RAID5 or RAID6 that is gone |
+| [`others.omg`](others.omg) | Which disks of the computer may have the rest of a btrfs |
 | [`xfs.omg`](xfs.omg), [`xfs_log.omg`](xfs_log.omg) | Reads XFS, and what is only in its log |
 | [`ntfs.omg`](ntfs.omg), [`lznt1.omg`](lznt1.omg) | Reads NTFS, and what it compresses |
 | [`change.omg`](change.omg) | Answers the kernel for files that can be changed, and says when all has to be on the disk |
@@ -112,6 +115,8 @@ What cannot be done there: pipes, sockets and devices, changing the mode of a fi
 Why it is a program and not a part of the kernel is [decision 30](../../../docs/adr/0030-filesystems-as-programs.md).
 
 A disk can have been made to do harm. So the part of `omg-mount` that looks at what is on it has no rights. It is a process of its own that runs as nobody, and has the disk, open for reading, `/dev/fuse`, and two pipes. With `--write` it has the disk open for writing as well, and nothing else: OMG OS lets it write only inside of this volume. The part that runs as root opens the disk but reads nothing of it. `--look`, `--list` and `--get` do the same when root starts them.
+
+A btrfs on several disks says which one it is, and how many there are. Then the part that runs as root asks one more process without rights about each of the others, which has only that one, and starts the first again with all that belong to it. Anybody can write on a stick that it belongs to a disk of the computer. So a stick is never put together with one of those: the files on it would be shown to whoever has the stick. Whoever may name disks can do that with `--with`.
 
 What opens an encrypted disk goes from the terminal or the window through the part that runs as root to the one without rights, over a pipe. That one works out the key of the disk and has it in its memory until the disk is let go. It is written nowhere, and is in no argument, no log and nothing below `/proc`. Whoever guesses has to pay for each try what Windows or Linux wanted: about a second with BitLocker, and with LUKS as long as the disk says. Ubuntu wants 1 GiB of memory for each password. That takes about half a minute here, and 2 GiB.
 
@@ -131,7 +136,7 @@ Every error is a `panic` whose text begins with `damaged:`, `encrypted:`, `not s
 
 ## Tests
 
-`tests/run.sh foreign`. It reads eighteen small disks and compares every name, time, owner and content with what the real system says; reads them again after random changes, which may only give errors, and soon; asks nonsense; and mounts them in the real Linux where it can. BitLocker and LUKS are put around some of them by [`lock.omg`](../../../tests/foreign/lock.omg) and [`linux.omg`](../../../tests/foreign/linux.omg), and what stands in front of an encrypted disk, in LVM, in the trees of btrfs, and in the inodes, directories and log of XFS is changed at random as well, with checksums that are right for it. [`tests/foreign/make.sh`](../../../tests/foreign/make.sh) makes the disks. For more random changes: `OMG_FOREIGN_TIMES=20000 OMG_FOREIGN_SEED=7 tests/run.sh foreign`.
+`tests/run.sh foreign`. It reads eighteen small disks and four btrfs on several and compares every name, time, owner and content with what the real system says; reads them again after random changes, which may only give errors, and soon; asks nonsense; and mounts them in the real Linux where it can. BitLocker and LUKS are put around some of them by [`lock.omg`](../../../tests/foreign/lock.omg) and [`linux.omg`](../../../tests/foreign/linux.omg), and what stands in front of an encrypted disk, in LVM, in the trees of btrfs, and in the inodes, directories and log of XFS is changed at random as well, with checksums that are right for it. [`tests/foreign/make.sh`](../../../tests/foreign/make.sh) makes the disks. For more random changes: `OMG_FOREIGN_TIMES=20000 OMG_FOREIGN_SEED=7 tests/run.sh foreign`.
 
 The part `foreign` of `tests/os-boot.sh` does it on OMG OS: nine of the disks have to show the same files, and so do three that are encrypted. One more is on a stick that is pulled out. `tests/os-sticks.sh` has some in the whole system with its desktop: on sticks beside others, and with BitLocker on a stick and on a disk of the computer. [`ufuse.omg`](../../../tests/fixtures/os/ufuse.omg) is a small filesystem with nothing behind it. It has to print the same on Linux and on OMG OS, and then hangs, dies, gives wrong answers and gives random ones. More of those, on OMG OS: `ufuse mad SEED ROUNDS`.
 
@@ -149,7 +154,7 @@ By hand, beside the tests above. "The same" is every name, time and content.
 - **BitLocker**: 21 disks that Windows 10 and 11 have encrypted, from the tests of cryptsetup. Whoever published them has wiped the files, but says what has to come out: 19 of them give that, byte for byte, with every key, password and file that there is. Windows had not finished encrypting the other two, and they are refused. And a stick (To Go) of Windows 7 with files on it, from dfVFS. Written to: disks that Windows 11 (on ARM) and Windows Server 2025 have encrypted on GitHub, in each of the four ways that they know, 16 times 300 random changes on either. `chkdsk` found nothing wrong, and Windows had the same files.
 - **LUKS**: 9 kinds of disks that cryptsetup 2.7 has made, one of them with the settings that Ubuntu uses. LUKS1 and LVM from dfVFS.
 - **ext4, ext3, ext2**, written to: 64 disks of 16 kinds with 1000 random changes each, looked at by `e2fsck` 1.47 after every 50; 48 disks for which the power failed 50 to 60 times each; directories with 30,000 names and with 66,000 directories, a file in 3000 pieces and one with something 2 TB from its beginning. Linux 6.17 in a virtual machine read 30 of our disks, 20 of them after a power failure, changed them, and we changed them again: the same each time.
-- **btrfs**: 8 kinds of disks that Linux 6.18 and btrfs-progs 6.6 have made, with 1,248 names each: the same as with Linux. Two disks with everything on both (RAID1): each of them alone. 128 disks as a crash leaves them, in the middle of up to 1,200 random changes by programs that save now and then, with and without subvolumes, packed files and checksums: each has the files that Linux finds when it mounts it. 21 of them had nothing in the log.
+- **btrfs**: 8 kinds of disks that Linux 6.18 and btrfs-progs 6.6 have made, with 1,248 names each: the same as with Linux. 128 disks as a crash leaves them, in the middle of up to 1,200 random changes by programs that save now and then, with and without subvolumes, packed files and checksums: each has the files that Linux finds when it mounts it. 21 of them had nothing in the log. On several disks: 28 sets of two to six with RAID0, RAID1 (two and three copies), RAID10, RAID5 and RAID6, half of them after a crash. They were read 101 times, with all disks or without as many as can be missing, and had the same files as with Linux. So had one that `btrfs balance` and `btrfs replace` had moved from one disk to three, with several kinds of RAID at the same time, and two with a disk that had missed some changes.
 - **XFS**: 6 kinds with checksums, made by Linux 6.18 and xfsprogs 6.6, with blocks of 1 to 64 KiB and up to 5,421 files, and 4 without, made by Ubuntu's Linux 6.17 in a virtual machine: the same as with Linux. About 65 disks after a crash in the middle of random work, some with a log whose last part was not written, one that had gone round, shared pieces, holes that were made later and many attributes: each has the files that Linux finds after it has repaired the disk.
 
 None of these came from a computer that somebody works with.
@@ -159,6 +164,6 @@ None of these came from a computer that somebody works with.
 - Writing to btrfs and XFS, and to anything in a LUKS that the kernel does not know. Files can go the other way on a stick with exFAT.
 - BitLocker with a key that only the chip of the computer has (TPM), without a recovery key. The chip gives it only to the Windows that it was made for.
 - LUKS with other ciphers than AES, with a file for a key, or with its header on another disk. LVM with volumes on several disks, thin ones, snapshots and RAID.
-- btrfs with files spread over several disks (RAID0, 10, 5, 6).
+- btrfs on several disks when each is encrypted by itself in a way that the kernel does not know, or when it was grown from a disk that must not change ("seed"). To see that two sticks belong together, both have to be there before the first is opened; else that one shows what it has alone, until it is opened again.
 - XFS with its log or its files on a second disk. On one that was made with `mkfs.xfs -n version=ci` large and small letters are the same for Linux, but here names are only found as they are written.
 - APFS of Macs.
