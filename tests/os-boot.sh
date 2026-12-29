@@ -3261,7 +3261,7 @@ osb_off "and when it has ended, the power button is the kernel's again"
 # A notebook, as far as QEMU can be one: tests/power/qemu.asl.
 # Its processor has the instruction for sleeping deeply, and forgets the number for how deep.
 osb_start notebook "$OSB_W/notebook.img" -snapshot -M pc -cpu max -fw_cfg "name=opt/omgos/cmdline,string=console=serial idle=any" \
-    -serial null -serial null -acpitable file=tests/power/qemu.aml
+    -serial null -serial null -serial null -acpitable file=tests/power/qemu.aml
 osb_wait '^\[TERM\] press lid$' && osb_monitor "o /b 0x3ef 1" && osb_monitor "device_add e1000,id=lid,addr=4"
 # Long enough for the clocks to stand still.
 osb_wait '^\[OMG-OS\] At rest' && sleep 2
