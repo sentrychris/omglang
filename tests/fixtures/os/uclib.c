@@ -30,8 +30,28 @@ static int by_name(const void *a, const void *b) {
     return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
+/* The line of /proc/self/maps with this address: how many bytes from there on, and what
+ * may be done with them. */
+static long mapped(const void *at, char how[5]) {
+    char line[500];
+    unsigned long from, to;
+    long left = 0;
+    FILE *f = fopen("/proc/self/maps", "r");
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, "%lx-%lx %4s", &from, &to, how) == 3 && from <= (unsigned long)at && (unsigned long)at < to) {
+            left = to - (unsigned long)at;
+            break;
+        }
+    if (f) fclose(f);
+    return left;
+}
+
 /* Many blocks of many sizes, small ones and some that are maps of their own. */
 static void memory(void) {
+    static char zeros[100000];                  /* behind what the file has of the program */
+    char how[5] = "";
+    int there = mapped(zeros + 50000, how) >= 50000;
+    printf("zeros of the program: in its maps %d, %s\n", there, how);
     enum { N = 400 };
     static unsigned char *at[N];
     static size_t size[N];
