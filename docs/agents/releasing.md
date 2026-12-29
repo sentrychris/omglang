@@ -20,7 +20,7 @@ only when the maintainer has said so for this version.
 | `omg-VERSION-macos-arm64.tar.gz` | macOS on Apple's processors: the same |
 | `omg-VERSION-windows-x64.zip` | Windows x86-64: the same with `bin/omg.exe` |
 | `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile |
-| `omg-os-VERSION.zip` | OMG OS with its desktop and programs: `omgos.vhd` and the scripts that start it in QEMU and VirtualBox. 180 MB, and 640 unpacked |
+| `omg-os-VERSION.zip` | OMG OS with its desktop and programs: `omgos.vhd` and the scripts that start it in QEMU and VirtualBox. 180 MB, and 768 unpacked |
 | `omg-os-kernel-VERSION.zip` | The same with the kernel and its console alone |
 | `omg-language-support-N.vsix` | the VS Code extension |
 | `SHA256SUMS` | checksums of the files above |
