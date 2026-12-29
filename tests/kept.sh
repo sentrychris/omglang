@@ -75,4 +75,33 @@ for archive in tests/kept/*.tar.gz; do
     done
 done
 
+section "Names of the last version"
+said=$("$OMG_NATIVE" tests/kept/names.omg . tests/kept/names.txt tests/kept/names-changed.txt 2>&1)
+assert_eq "options, builtins, kinds of errors and std/ are there as they were (or say in tests/kept/names-changed.txt why not)" "" "$said"
+# And it would see it.
+cat > "$TMPDIR_TEST/names" << 'LIST'
+option --gone
+builtin append 2 3
+builtin gone 1
+std list.gone
+std list.chunk(xs: List, size: Int): [List]
+std math.PI
+std str.trim(s): String
+std str.lower(s: String, extra: Int): String
+std str.split(s: String, sep: String, most: Int := 2): [String]
+std str.contains(s: String): Bool
+std str.join(parts: List, sep: String): Int
+LIST
+printf '%s\n' 'builtin gone: it is' 'option --vm: it is not' 'a_program: not looked at' > "$TMPDIR_TEST/reasons"
+said=$("$OMG_NATIVE" tests/kept/names.omg . "$TMPDIR_TEST/names" "$TMPDIR_TEST/reasons" 2>&1)
+assert_eq "one that is gone or takes something else is seen" 'option --gone is gone
+builtin append takes 2 values, and took 2 3
+std list.gone is gone
+std str.trim `s` has to be String, and was anything
+std str.lower takes no `extra` any more
+std str.split `most` is -1 if it is left out, and was 2
+std str.contains needs a value for `sub`
+std str.join gives String, and gave Int
+option --vm has a reason, and is as it was' "$said"
+
 end_suite
