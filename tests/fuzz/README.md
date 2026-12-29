@@ -24,7 +24,12 @@ bin/omg --build tests/fuzz/fuzz.omg /tmp/fuzz
 # damaged programs, for ten minutes
 /tmp/fuzz syntax tests/conformance/*.omg std/*.omg tools/*/*.omg \
     --seed $RANDOM$RANDOM --count 1000000 --seconds 600
+# all of these kinds in turn for eight hours, and counted for each omg: before a release
+tests/fuzz/long.sh 480
 ```
+
+`long.sh` keeps count in `/tmp/omg-fuzz-long`, over as many runs as you like, and two of
+them can go on at once. One core does about 4,000 programs in an hour.
 
 Run it from the repository's root. `/tmp/fuzz` on its own lists the
 options. To use more cores, start it several times with different `--seed`
