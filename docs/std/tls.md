@@ -115,7 +115,7 @@ waiting(ms: Int := 0): Bool
 ```
 
 Whether `read` has an answer without waiting: something has come, or the end. With `ms` it
-waits so long for that, and can come back earlier.
+waits so long for that, and can come back earlier; below 0 it waits for ever.
 
 ## Connection.close
 
