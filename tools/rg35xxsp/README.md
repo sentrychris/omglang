@@ -97,8 +97,8 @@ handheld gives power there. Games from a stick show up in the list while the lis
 screen, marked USB: those at the top of the stick, in the folders there, and up to four
 folders deeper in `Roms`, `GB`, `GBC` and `GBA`. A game is read whole before it starts, so the
 stick can be pulled out while it runs, and saves always go to the card. Nothing is written to
-a stick. The small Linux takes FAT, exFAT, NTFS and ext4, OMG OS's own kernel FAT, exFAT and
-its own OMGFS. A keyboard works as the buttons do, with the keys in the [table](#controls) below.
+a stick. The small Linux knows FAT, exFAT, NTFS and ext4, OMG OS's own kernel FAT, exFAT and
+its own OMGFS; sticks with FAT32 were tried here. A keyboard works as the buttons do, with the keys in the [table](#controls) below.
 
 The first program looks once a second what there is (`bare_sticks` in `omg_bare_first.h`) and
 puts each stick into `/mnt/usb`. For the own kernel `tools/os/kernel/arm/usbport.omg` switches

@@ -6,6 +6,9 @@ kernel has of its own on ARM. This page has what those two do not say.
 
 ## State
 
+Work on the handheld ended on 2026-12-29 with the version of 19:00 UTC, which has everything on
+this page. The next step is to read its logs once somebody has played with it.
+
 - A card starts the handheld by itself, without Anbernic's system. It has two starts with the
   same program and the same games and saves: a small Linux (the normal one), and OMG OS's own
   kernel (SELECT held while switching on, or chosen on the page SYSTEM, which writes
@@ -18,11 +21,12 @@ kernel has of its own on ARM. This page has what those two do not say.
 - In the emulated handheld a save was whole at each of 1,247 moments at which the power was cut,
   the card was pulled out and put back in a game, and the own kernel was stopped in several
   ways: the small Linux came each time and wrote down why.
-- Tested in the emulated handheld and not yet seen on the real one: going back with L2,
-  settings that stay, brightness with MENU and the volume keys, colors of a Game Boy Color
-  for old games, mixing of what flickers, patches and cheats, and sleep: with the lid closed,
-  or when nobody presses a button for ten minutes. What sleeping costs is not known. The same
-  is true of games from a USB stick and of keyboards, with both systems.
+- The version of the morning of 29 December, with going back, settings that stay and mixing,
+  was played on the real one with the own kernel as the normal start: "very
+  smoothly", four starts without a crash in the logs.
+- Tested in the emulated handheld and not yet seen on the real one: patches and cheats, mixing
+  while the picture is copied, sleep with the lid closed or when nobody presses a button for
+  ten minutes, and games from a USB stick and keyboards. What sleeping costs is not known.
 
 ## Build the card, and update one
 
@@ -95,12 +99,13 @@ What is saved after that is on the card and whole.
 - The image for all card sizes (`omg-os-rg35xxsp.zip`); the tried card was made for its size.
 - The other memory and the other screen, any other H700 handheld, and HDMI.
 - Charging from empty to full: the log covers about a minute, 69 % and 36 to 44 degrees.
-- Hours of playing with the own kernel, which is why it is on trial and not the normal start.
-- What the list under "State" says of the version from 29 December.
+- Hours of playing in one go with the own kernel. On a new card it is not the normal start.
+- What the last line under "State" says.
 
 ## What is missing, in the order that seems best
 
-1. Read `start-NNN-program.txt` of the version from 29 December once it was on the real one.
+1. Read `start-NNN-program.txt` of the last version once it was on the real one (from start 034
+   on): lines with `asleep`, `awake`, `battery`, `stick`.
 2. See in the same log what sleeping costs: the battery before and after, and what the power
    chip measures after each step (as in Linux raw, nobody has said where its 0 is). If the own
    kernel uses more than Linux, stop the clocks of the card's controller while nobody uses it,
@@ -137,7 +142,7 @@ real one's memory, which is slower than an emulator's. See there in `start-NNN-p
 ## Debuggers, filters and core files on ARM
 
 `kernel/arm/debug.omg` has all of it, and `kernel/arm/copy.omg` the copying from and to programs.
-They are not in the version on the card.
+They are in the kernel on the card, where nothing uses them.
 
 - `tests/os-arm/trace.c`, `filters.c` and `cores.c` say what they find, and the `.expected` beside
   each is what Linux 7.3.5 for ARM said in the same machine of QEMU. `tests/os-arm/record.sh`
