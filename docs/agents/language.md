@@ -1197,7 +1197,7 @@ file_close(home)
 | `exit(code)`, `exit_with_error(msg)`, `getpid()` | |
 | `env_get(name)` | value of environment variable `name` as a string, or `none` if unset (or invalid name) |
 | `executable_path()` | path of the running native executable, `false` where there is none |
-| `interrupted()` | count of Ctrl-C / SIGTERM since the first call (which takes them over) |
+| `interrupted()` | count of Ctrl-C / SIGTERM since the first call (which takes them over). On Windows closing the console, logging off and shutting down count too, and the program has five seconds left |
 | `random_bytes(n)` | `n` unpredictable bytes from the system, as a byte list |
 | `call_builtin(name, args)` | call a builtin by name with a list of up to 5 arguments |
 
