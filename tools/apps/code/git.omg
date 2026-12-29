@@ -19,11 +19,18 @@ import "../../ui/edit.omg" as edit
 import "runner.omg" as runner
 
 # It must not ask anything in a terminal that nobody sees, and not open an
-# editor. LC_ALL: what it says to programs is in English.
-alloc QUIET := {GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_PAGER: "cat", LC_ALL: "C.UTF-8"}
-# A folder that came from somebody else may name a program there, and git
-# would start it as soon as the folder is open.
+# editor. LC_ALL: what it says to programs is in English. The names of files
+# are names and not patterns: [ab].omg is one file, not a.omg and b.omg.
+alloc QUIET := {GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_PAGER: "cat", GIT_LITERAL_PATHSPECS: "1", LC_ALL: "C.UTF-8"}
+
+# A folder that came from somebody else may name programs in its .git/config, and
+# git starts them when it only looks at files: as soon as the folder is open. So
+# what the editor asks by itself is asked without them (`ask`). What the user tells
+# git to do (`run`) is as it is in a terminal: with hooks and filters.
 alloc SAFE := ["-c", "core.fsmonitor=false"]
+alloc CAREFUL := ["--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"]
+# No other computer is asked for what this one lacks.
+alloc ALONE := {**QUIET, GIT_ALLOW_PROTOCOL: "none", GIT_NO_LAZY_FETCH: "1"}
 
 class Git {
     alloc there := false           # is this folder in a repository?
@@ -48,19 +55,44 @@ class Git {
         self.on_change := changed
     }
 
-    # Ask git something. One after another, in the order they came.
+    # Let git do something. One after another, in the order they came.
     proc run(argv, fn) { return self.run_with(argv, none, fn) }
     proc run_with(argv, input, fn) {
-        append(self.queue, {argv: argv, input: input, fn: fn})
+        append(self.queue, {argv: argv, input: input, fn: fn, careful: false})
+        return self.next()
+    }
+    # Ask it something, which starts no program that the folder names.
+    proc ask(argv, fn) { return self.ask_with(argv, none, fn) }
+    proc ask_with(argv, input, fn) {
+        append(self.queue, {argv: argv, input: input, fn: fn, careful: true})
         return self.next()
     }
     proc next() {
         if self.busy != none or length(self.queue) == 0 { return none }
         alloc q := self.queue[0]
         self.queue := self.queue[1:]
-        alloc o := {dir: self.top == "" ? self.folder : self.top, env: QUIET}
+        if q.careful == false { return self.start(q, [], QUIET) }
+        # Which filters the folder has is looked up each time: its settings may have changed.
+        alloc o := {dir: self.top == "" ? self.folder : self.top, env: ALONE}
+        proc go(r) {
+            alloc without := without_filters(r.text())
+            if without != none { return self.start(q, [*CAREFUL, *without], ALONE) }
+            # they have a name that cannot be switched off
+            self.busy := none
+            q.fn(runner.nothing("the settings of this folder start programs"))
+            return self.next()
+        }
+        self.busy := runner.Run(self.win, [self.program, *SAFE, "config", "--list", "--includes", "--name-only", "--show-scope"], o, proc(r) {
+            if r.code == 0 or r.code == none { return go(r) }
+            # an older git, which cannot say where a setting comes from: then all of them
+            self.busy := runner.Run(self.win, [self.program, *SAFE, "config", "--list", "--includes", "--name-only"], o, go)
+        })
+        return none
+    }
+    proc start(q, more, env) {
+        alloc o := {dir: self.top == "" ? self.folder : self.top, env: env}
         if q.input != none { o.input := q.input }
-        self.busy := runner.Run(self.win, [self.program, *SAFE, *q.argv], o, proc(r) {
+        self.busy := runner.Run(self.win, [self.program, *SAFE, *more, *q.argv], o, proc(r) {
             self.busy := none
             q.fn(r)
             self.next()
@@ -77,7 +109,7 @@ class Git {
     # How things stand. Several wishes at once are one.
     proc look() {
         for q in self.queue { if has_key(q, "looks") { return none } }
-        append(self.queue, {looks: true, argv: ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"], input: none, fn: proc(r) { self.take(r) }})
+        append(self.queue, {looks: true, careful: true, argv: ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--ignore-submodules=dirty"], input: none, fn: proc(r) { self.take(r) }})
         return self.next()
     }
     proc take(r) {
@@ -115,8 +147,34 @@ class Git {
     proc committed(p, fn) {
         alloc name := inside(self.top, p)
         if self.there == false or name == none or self.oid == "" { return fn(none) }
-        return self.run(["show", f"HEAD:{name}"], proc(r) { fn(r.code == 0 ? r.bytes() : none) })
+        return self.ask(["show", "--no-textconv", f"HEAD:{name}"], proc(r) { fn(r.code == 0 ? r.bytes() : none) })
     }
+}
+
+# What switches off the filters of files that a repository brings along, from what
+# `git config --list --name-only` says of it, with or without where each is from. Those of
+# the user and of the computer stay: git-lfs, for one. none: one of them cannot be.
+proc without_filters(text) {
+    alloc out := []
+    for l in str.split(text, "\n") {
+        alloc i := str_find(l, "\t")
+        if i >= 0 and l[:i] in ["system", "global", "command"] { continue }
+        alloc name := l[i + 1:]
+        if name[:7] != "filter." { continue }
+        alloc of := path_before(name)
+        if str.contains(of, "=") { return none }
+        for how in ["clean=", "smudge=", "process=", "required=false"] {
+            append(out, "-c")
+            append(out, of + "." + how)
+        }
+    }
+    return out
+}
+# "filter.a.b" of "filter.a.b.clean"
+proc path_before(name) {
+    alloc n := length(name)
+    loop n > 0 and name[n - 1] != "." { n -= 1 }
+    return name[:n - 1]
 }
 
 proc inside(top, p) {
