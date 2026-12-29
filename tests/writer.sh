@@ -1,10 +1,10 @@
 #!/bin/bash
 # The word processor, tools/apps/writer.
 #
-# Four programs in tests/writer do the testing, and none of them needs a window or another program:
-# model_test (changing a document), desk_test (a user at the text), files_test (.docx and .odt, pages beside
-# those of LibreOffice, damaged files) and window_test (keys, mouse, menus, dialogs). tests/writer/README.md
-# says more, also how to compare any documents with LibreOffice.
+# Five programs in tests/writer do the testing, and none of them needs a window or another program:
+# model_test (changing a document), desk_test (a user at the text), review_test (suggestions and comments),
+# files_test (.docx and .odt, pages beside those of LibreOffice, damaged files) and window_test (keys, mouse,
+# menus, dialogs). tests/writer/README.md says more, also how to compare any documents with LibreOffice.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -36,13 +36,14 @@ wr_test() {
 }
 wr_test model_test "changing a document, tables, numbers of lists, undo, and random changes"
 wr_test desk_test "keys and mouse in the text, the clipboard, a random user"
+wr_test review_test "suggestions and comments, in files and back, and users who suggest anything"
 wr_test files_test "files, pages beside LibreOffice's, what is lost, damaged files"
 wr_test window_test "menus, dialogs, saving, what a crash leaves, a random user, and from right to left"
 
 # Without a window: from one format to another, and to PDF.
 if build_for_test tools/apps/writer/convert.omg "$WR_W/convert" >/dev/null 2>&1; then
     wr_convert() { OMG_FONTS=tools/draw/fonts "$WR_W/convert" "$@" 2>&1 | tr -d '\r'; }
-    assert_eq "convert tells what a document loses" "lost {comments: 1}" "$(wr_convert tests/writer/files/lost.docx "$WR_W/lost.odt" | sed 's/{.*\(comments: 1\).*}/{\1}/')"
+    assert_eq "convert tells what a document loses" "lost {charts: 1}" "$(wr_convert tests/writer/files/lost.docx "$WR_W/lost.odt" | sed 's/{.*\(charts: 1\).*}/{\1}/')"
     wr_convert tests/writer/files/letter.odt "$WR_W/letter.pdf" >/dev/null
     assert_eq "convert makes a PDF" "%PDF-" "$(head -c 5 "$WR_W/letter.pdf")"
 else
