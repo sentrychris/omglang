@@ -8339,11 +8339,12 @@ static Value omg_builtin_file_rename(Value old_path, Value new_path) {
     free(wnew);
     free(wold);
     if (!ok) {
-        omg_fail_win("FileError", err, "cannot rename '%s'", full_old);
+        omg_fail_win("FileError", err, "cannot rename '%s' to '%s'", full_old, full_new);
     }
 #else
     if (renameat(old_at, full_old, new_at, full_new) != 0) {
-        omg_fail("FileError", omg_path_why(old_at, full_old, omg_path_why(new_at, full_new, errno)), "cannot rename '%s'", full_old);
+        omg_fail("FileError", omg_path_why(old_at, full_old, omg_path_why(new_at, full_new, errno)),
+                 "cannot rename '%s' to '%s'", full_old, full_new);
     }
 #endif
     return omg_none();
