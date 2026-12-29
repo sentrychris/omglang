@@ -25,9 +25,11 @@ import "../ui/ui.omg" as ui
 import "asking.omg" as asking
 import "lib/accounts.omg" as accounts
 import "lib/imap.omg" as imap
+import "lib/attempt.omg" as attempt
 import "lib/leads.omg" as leads
 import "lib/message.omg" as message
 import "lib/outbox.omg" as outbox
+import "lib/seek.omg" as seek
 import "lib/sight.omg" as sight
 import "lib/store.omg" as store
 import "list.omg" as list
@@ -53,7 +55,7 @@ class Desk {
         self.here := none            # the one that is open
         self.shown := none           # the mail on show: {id, path, uid}
         self.waits := none           # the one that is being fetched
-        self.found := none           # {words, uids}: what the server has found
+        self.found := none           # {words, uids, here, far, job}: what was found in the texts, see look_far()
         self.timers := {}
         self.asked := 0
         self.answers := {}           # number of a question to a postman -> proc
@@ -386,7 +388,7 @@ class Desk {
         }
         if self.here != none and x.id == self.here.id and x.path == self.here.path and x.out == self.here.out { return none }
         self.here := x
-        self.found := none
+        self.end_search()
         self.search.set_text("")
         self.below.set_text("")
         self.shown := none
@@ -417,16 +419,17 @@ class Desk {
             alloc l := self.box().list(self.here.path)
             l.look()
             alloc to := self.has_receivers()
-            alloc looks := str.to_lower(str.trim(self.search.text()))
+            alloc looks := seek.words(self.search.text())
+            alloc deep := self.found != none and self.found.words == looks ? self.found.uids : {}
             for k in l.names() {
                 alloc e := l.get(k)
                 if "\\Deleted" in e.f { continue }
                 alloc who := words.people(to ? e.t : e.w)
-                if looks != "" and not (str.contains(str.to_lower(who), looks) or str.contains(str.to_lower(e.b), looks) or self.found != none and self.found.words == looks and has_key(self.found.uids, k) or has_address(e, looks)) { continue }
+                if looks != [] and not has_key(deep, k) and not seek.are_in(looks, seek.in_short(e)) { continue }
                 append(rows, [who, e.b == "" ? say.of("No subject") : e.b, e.d ?? 0, int(k), e])
             }
         }
-        self.mails.empty := say.of(str.trim(self.search.text()) != "" ? "Nothing was found. Enter searches the texts of the mails on the server." : "There are no mails here")
+        self.mails.empty := say.of(str.trim(self.search.text()) != "" ? "Nothing was found. Enter also searches the texts of the mails." : "There are no mails here")
         self.mails.take(rows)
         return self.fit_buttons()
     }
@@ -451,21 +454,61 @@ class Desk {
         return none
     }
 
-    # Here at once in what everybody sees of a mail; Enter also asks the server for its texts.
-    proc look_for() { return self.fill_mails() }
+    # Here at once in what everybody sees of a mail. Enter also looks into the texts: of those that are on
+    # this computer, and the server into all of them.
+    proc look_for() {
+        if self.found != none and self.found.words != seek.words(self.search.text()) { self.end_search() }
+        return self.fill_mails()
+    }
     proc look_far() {
-        alloc looks := str.to_lower(str.trim(self.search.text()))
-        if looks == "" or self.here == none or self.here.out { return none }
+        alloc looks := seek.words(self.search.text())
+        if looks == [] or self.here == none or self.here.out { return none }
+        self.end_search()
+        alloc f := {words: looks, uids: {}, here: none, far: none, job: none}
+        self.found := f
         alloc place := self.here
-        self.below.set_text(say.of("The server is searching…"))
-        return self.ask(self.posts[place.id], {"do": "search", folder: place.path, words: str.trim(self.search.text())}, proc(m) {
-            if self.here == none or self.here.id != place.id or self.here.path != place.path { return none }
-            alloc uids := {}
-            for u in m.uids { uids[f"{u}"] := true }
-            self.found := {words: looks, uids: uids}
-            self.below.set_text(m.why != "" ? say.fill("The server could not search: {1}", [m.why]) : say.many(length(m.uids), "The server has found one mail", "The server has found {n} mails", []))
-            return self.fill_mails()
+        self.show_found()
+        f.job := attempt.ask(self.win, self.o.args, {"do": "seek", id: place.id, folder: place.path, words: looks}, proc(m) {
+            if self.found != f { return none }
+            if m == none or has_key(m, "looked") {
+                # it has said all
+                if f.here == none { f.here := m ?? {looked: 0, away: 0} }
+                if f.job != none { f.job.stop() }
+            }
+            return self.take_found(m != none and has_key(m, "uids") ? m.uids : [])
         })
+        return self.ask(self.posts[place.id], {"do": "search", folder: place.path, words: seek.typed_words(self.search.text())}, proc(m) {
+            if self.found != f { return none }
+            f.far := m.why
+            return self.take_found(m.uids)
+        })
+    }
+    proc take_found(uids) {
+        for u in uids { self.found.uids[f"{u}"] := true }
+        self.fill_mails()
+        return self.show_found()
+    }
+    proc show_found() {
+        alloc f := self.found
+        alloc n := length(self.mails.rows)
+        alloc says := say.many(n, "One mail was found", "{n} mails were found", [])
+        if f.here != none and f.far == none {
+            alloc state := self.posts[self.here.id].state.state
+            if state in ["online", "works"] {
+                # say: "{1}, and the server is still searching…"
+                return self.below.set_text(say.fill("{1}, and the server is still searching…", [says]))
+            }
+        }
+        if f.here == none { return self.below.set_text(say.of("Searching…")) }
+        # the server knows them all, so only without it something can be missing
+        if f.far == "" or f.here.away == 0 { return self.below.set_text(says) }
+        return self.below.set_text(say.together([say.ended(says), say.many(f.here.away, "One mail is only on the server, which cannot be asked now.", "{n} mails are only on the server, which cannot be asked now.", [])]))
+    }
+    proc end_search() {
+        if self.found == none { return none }
+        if self.found.job != none { self.found.job.stop() }
+        self.found := none
+        return self.below.set_text("")
     }
 
     # Somebody has chosen something in the list.
@@ -963,6 +1006,7 @@ class Desk {
     }
 
     proc end() {
+        self.end_search()
         for id, p in self.posts {
             self.hang_up(p, false)
             p.box.close()
@@ -977,8 +1021,3 @@ class Desk {
 
 # say: "The connections to your mail servers are encrypted, and nothing is sent when a server cannot show who it is. Mails are shown without running anything in them and without fetching anything from elsewhere. But this program and its encryption were made as part of OMG, and nobody outside of that project has checked them yet. Do not use it for what must stay secret at any price."
 alloc SAFETY := "The connections to your mail servers are encrypted, and nothing is sent when a server cannot show who it is. Mails are shown without running anything in them and without fetching anything from elsewhere. But this program and its encryption were made as part of OMG, and nobody outside of that project has checked them yet. Do not use it for what must stay secret at any price."
-
-proc has_address(e, looks) {
-    for p in [*e.w, *e.t] { if str.contains(str.to_lower(p[1]), looks) { return true } }
-    return false
-}
