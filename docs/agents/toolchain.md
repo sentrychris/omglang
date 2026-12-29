@@ -533,6 +533,14 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   code that changes the keys of a dict has to change the shape or end it
   (`SHAPE_NONE`), and what changes the methods of a class calls
   `rt_methods_changed`.
+- **Values with a count that go into a list or a field** are stored after the
+  body (`mg_store_counted`, `mg_set_counted`), without the runtime's help
+  when the place is there: `mg_swap_in` puts the new one in and `.swap`, one
+  of the four pieces of `gen_stubs`, gives back the old one.
+- **`type_of(x) == 3`** and the like is a test of the tag (`mg_compare_kind`),
+  and the fast version knows the kind of the variable afterwards. Where the
+  number itself is wanted it is computed from the tag (`mg_kind_of`). The JavaScript
+  engine of the browser asks this for both operands of nearly everything.
 - **Division by a constant** is a multiplication and a shift
   (`mg_div_const`, and `rw_div_magic` in raw mode).
 - `BUILTIN name` calls the runtime proc `bi_<name>` (or
