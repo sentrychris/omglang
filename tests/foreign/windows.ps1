@@ -107,11 +107,9 @@ foreach ($kind in @(@("4K", 64, 4096), @("512", 48, 512), @("64K", 200, 65536)))
     $check = chkdsk X: /f /x
     if ($LASTEXITCODE -ne 0) {
       Wrong "$name chkdsk $LASTEXITCODE" ($check | Where-Object { $_ -notmatch "Progress|Phase| processed\.|^ *$" })
-      if ($keep -ne "") {
-        Detach $disk
-        Copy-Item $disk "$keep\$($name -replace '[^a-zA-Z0-9]+', '-')-repaired.vhd"
-        Attach $disk
-      }
+      Detach $disk
+      & $program chkdsk $disk | Where-Object { $_ -notmatch "Phase| processed\.|^ *$" }
+      Attach $disk
     }
     foreach ($i in 1..50) { if (Test-Path X:\) { break }; Start-Sleep -Milliseconds 200 }
     $different = Compare-Object -CaseSensitive $ours (Tree | Sort-Object -CaseSensitive)
