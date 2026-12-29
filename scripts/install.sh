@@ -103,11 +103,17 @@ word() {
     esac
 }
 
+# Take the links away that lead to what this script has put somewhere.
+unlink_all() {
+    for link in "$BIN/omg" "$BIN"/omg-*; do
+        [ -L "$link" ] || continue
+        case "$(readlink "$link")" in "$ROOT"/*) rm "$link" ;; esac
+    done
+}
+
 uninstall() {
     [ -e "$ROOT/installed-by-script" ] || fail "there is nothing in $ROOT that this script has put there"
-    if [ -L "$BIN/omg" ]; then
-        case "$(readlink "$BIN/omg")" in "$ROOT"/*) rm "$BIN/omg" ;; esac
-    fi
+    unlink_all
     for old in "$ROOT"/omg-*; do
         [ ! -d "$old" ] || rm -r "$old"
     done
@@ -146,9 +152,6 @@ main() {
     kind=$(system)
     have tar || fail "this needs tar"
 
-    if [ -e "$BIN/omg" ] && [ ! -L "$BIN/omg" ]; then
-        fail "$BIN/omg is there and is no link. Take it away, or say OMG_BIN=another folder"
-    fi
     mkdir -p "$ROOT" "$BIN"
     : > "$ROOT/installed-by-script"
     work=$(mktemp -d "$ROOT/new.XXXXXX")
@@ -188,15 +191,32 @@ main() {
     fi
     says=$("$work/$folder/bin/omg" --version 2>&1) || fail "the omg of $name does not run here: $says"
 
+    # omg, and what else is in there to be started.
+    for tool in "$work/$folder/bin/omg" "$work/$folder"/bin/omg-*; do
+        name=${tool##*/}
+        if [ -x "$tool" ] && [ -e "$BIN/$name" ] && [ ! -L "$BIN/$name" ]; then
+            fail "$BIN/$name is there and is no link. Take it away, or say OMG_BIN=another folder"
+        fi
+    done
+
     # The new version stands beside the old one until the link has moved.
     if [ -d "$ROOT/$folder" ]; then
         mv "$ROOT/$folder" "$work/before"
     fi
     mv "$work/$folder" "$ROOT/$folder"
-    ln -s "$ROOT/$folder/bin/omg" "$work/omg"
-    mv -f "$work/omg" "$BIN/omg"
+    for tool in "$ROOT/$folder/bin/omg" "$ROOT/$folder"/bin/omg-*; do
+        [ -x "$tool" ] || continue
+        ln -s "$tool" "$work/link"
+        mv -f "$work/link" "$BIN/${tool##*/}"
+    done
     for old in "$ROOT"/omg-*; do
         [ "$old" = "$ROOT/$folder" ] || [ ! -d "$old" ] || rm -r "$old"
+    done
+    # One that this version does not have any more.
+    for link in "$BIN"/omg-*; do
+        if [ -L "$link" ] && [ ! -e "$link" ]; then
+            case "$(readlink "$link")" in "$ROOT"/*) rm "$link" ;; esac
+        fi
     done
 
     say "Installed: $says"

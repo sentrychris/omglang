@@ -27,6 +27,11 @@ in_release() {
     mkdir -p "$out" "$IN_W/$name/bin"
     cp -R "${OMG_NATIVE%/*}/std" "${OMG_NATIVE%/*}/x64" "${OMG_NATIVE%/*}/omg_rt.js" "$IN_W/$name/bin/"
     cp "$OMG_NATIVE" "$IN_W/$name/bin/omg$IN_EXE"
+    # The first of the two has another program beside it, which is gone in the second.
+    if [ "$1" = 9.1.0 ]; then
+        printf '#!/bin/sh\necho beside\n' > "$IN_W/$name/bin/omg-beside"
+        chmod +x "$IN_W/$name/bin/omg-beside"
+    fi
     mkdir "$IN_W/$name/examples"
     cp examples/hello_world.omg "$IN_W/$name/examples/"
     cp LICENSE "$IN_W/$name/"
@@ -59,7 +64,10 @@ in_unix() {
     assert_eq "$sh: and builds a program" "Hello, World!" \
         "$(in_new_shell 'cd "$HOME" && omg --build .omg/*/examples/hello_world.omg hello >/dev/null && ./hello && rm hello')"
 
+    assert_eq "$sh: what comes with omg can be started too" "beside" "$(in_new_shell omg-beside)"
+
     out=$(in_run --from "$IN_W/release-9.2.0")
+    assert_eq "$sh: which goes when a version has it no more" "omg" "$(ls "$home/.local/bin")"
     assert_eq "$sh: a newer version takes its place" "omg-9.2.0-$IN_KIND" "$(cd "$home/.omg" && ls -d omg-*)"
     assert_eq "$sh: the line for the PATH is there once" "1" "$(cat "$home/.bashrc" "$home/.bash_profile" | grep -c "installer of omg")"
     in_run --from "$IN_W/release-9.2.0" >/dev/null
@@ -196,7 +204,14 @@ emit json.parse(file_read(h))["version"]
 file_close(h)
 EOF_OMG
 assert_eq "the file for Scoop is JSON" "$in_version" "$(cd "$in_lists" && "$OMG_NATIVE" "$IN_W/version.omg" omglang.json 2>&1 | tr -d '\r')"
-bash -n "$in_lists/aur/PKGBUILD" && pass "PKGBUILD is a script" || fail "PKGBUILD is a script"
+# As makepkg does it: the archive lies beside the folder that was in it.
+in_out=$(
+    mkdir -p "$IN_W/arch/omg-$in_version-linux-x64/bin/std" "$IN_W/arch/omg-$in_version-linux-x64/examples"
+    cd "$IN_W/arch" && touch "omg-$in_version-linux-x64.tar.gz" && cd "omg-$in_version-linux-x64" &&
+        echo 'echo started' > bin/omg && chmod +x bin/omg && touch LICENSE CHANGELOG.md && cd .. &&
+        pkgdir="$IN_W/arch/made" && source "$in_lists/aur/PKGBUILD" && package && "$IN_W/arch/made/usr/bin/omg"
+)
+assert_eq "Arch Linux: the package has a command that starts" "started" "$in_out"
 if command -v ruby >/dev/null 2>&1; then
     assert_contains "the formula is Ruby" "Syntax OK" "$(ruby -c "$in_lists/omglang.rb" 2>&1)"
 fi

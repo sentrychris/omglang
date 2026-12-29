@@ -22,6 +22,8 @@
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 WEB=https://github.com/sentrychris/omglang
+# The programs in bin/ of an archive that people start.
+COMMANDS="omg"
 WHAT="Programming language with a compiler that needs no other tools"
 # No line longer than 80 with the blank in front that some formats want.
 ABOUT="omg runs programs written in OMG, checks them, formats them, and builds
@@ -65,19 +67,21 @@ linux() {
     # packages OURS DEB RPM: for the processor with these three names.
     packages() {
         local ours=$1 deb=$2 rpm=$3
-        local from="$work/$ours/omg-$version-linux-$ours" root="$work/$ours/root"
+        local command from="$work/$ours/omg-$version-linux-$ours" root="$work/$ours/root"
         mkdir -p "$work/$ours" "$root/usr/bin" "$root/usr/lib" "$root/usr/share/doc/omglang"
         tar -C "$work/$ours" -xzf "$DIST/omg-$version-linux-$ours.tar.gz"
+        command=$(cd "$from/bin" && find . -maxdepth 1 -type f -perm -100 | sed 's|^./||' | LC_ALL=C sort | xargs)
+        [ "$command" = "$COMMANDS" ] || fail "bin/ of omg-$version-linux-$ours.tar.gz has the programs $command. COMMANDS in scripts/packages.sh has to say the same"
         # The time of what is in it, so that the same archive gives the same package.
         when=$(stat -c %Y "$from/LICENSE")
         mv "$from/bin" "$root/usr/lib/omglang"
-        ln -s ../lib/omglang/omg "$root/usr/bin/omg"
+        for command in $COMMANDS; do ln -s "../lib/omglang/$command" "$root/usr/bin/$command"; done
         mv "$from/examples" "$root/usr/share/doc/omglang/"
         cp "$from/LICENSE" "$root/usr/share/doc/omglang/copyright"
         cp "$from/CHANGELOG.md" "$root/usr/share/doc/omglang/"
         find "$root" -type d -exec chmod 755 {} +
         find "$root" -type f -exec chmod 644 {} +
-        chmod 755 "$root/usr/lib/omglang/omg"
+        for command in $COMMANDS; do chmod 755 "$root/usr/lib/omglang/$command"; done
 
         size=$(du -sk --apparent-size "$root" | cut -f 1)
         mkdir "$root/DEBIAN"
@@ -120,7 +124,7 @@ $ABOUT
 %install
 cp -a "$root/." "%{buildroot}/"
 %files
-/usr/bin/omg
+$(printf '/usr/bin/%s\n' $COMMANDS)
 /usr/lib/omglang
 %doc /usr/share/doc/omglang
 EOF_SPEC
@@ -174,10 +178,9 @@ MinimumOSVersion: 10.0.17763.0
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
-- RelativeFilePath: $inside\\bin\\omg.exe
-  PortableCommandAlias: omg
+$(printf -- "- RelativeFilePath: ${inside//\\/}\\\\bin\\\\%s.exe\n  PortableCommandAlias: %s\n" $(for c in $COMMANDS; do echo "$c $c"; done))
 Commands:
-- omg
+$(printf -- '- %s\n' $COMMANDS)
 UpgradeBehavior: uninstallPrevious
 Installers:
 - Architecture: x64
@@ -258,7 +261,7 @@ done | sed 's/^    end$/&\n/' | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n\n  end/\n 
 
   def install
     libexec.install Dir["bin/*"]
-    bin.install_symlink libexec/"omg"
+$(printf '    bin.install_symlink libexec/"%s"\n' $COMMANDS)
     pkgshare.install "examples"
   end
 
@@ -294,10 +297,10 @@ sha256sums_x86_64=('$(sum linux-x64.tar.gz)')
 sha256sums_aarch64=('$(sum linux-arm64.tar.gz)')
 
 package() {
-  cd omg-$version-linux-*
+  cd omg-$version-linux-*/          # the folder: the archive lies beside it
   install -d "\$pkgdir/usr/bin" "\$pkgdir/usr/lib" "\$pkgdir/usr/share/doc/omglang"
   cp -r bin "\$pkgdir/usr/lib/omglang"
-  ln -s ../lib/omglang/omg "\$pkgdir/usr/bin/omg"
+$(for c in $COMMANDS; do echo "  ln -s ../lib/omglang/$c \"\$pkgdir/usr/bin/$c\""; done)
   cp -r examples CHANGELOG.md "\$pkgdir/usr/share/doc/omglang/"
   install -Dm644 LICENSE "\$pkgdir/usr/share/licenses/omglang-bin/LICENSE"
 }

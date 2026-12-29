@@ -1296,8 +1296,11 @@ proc mw_place(win, ev, out) {
     __memset(cell, 0, 16)
     mw_ask(ev, "locationInWindow", 0, 0, cell)
     alloc x := __f2i(__peek64(cell))
-    alloc y := __peek64(win + WIN_SYS_H) - __f2i(__peek64(cell + 8))
     if __flt(__peek64(cell), 0) { x := x - 1 }
+    # AppKit counts from the bottom, where 1 is the lowest line.
+    alloc up := __f2i(__peek64(cell + 8))
+    if __flt(__i2f(up), __peek64(cell + 8)) and up >= 0 { up := up + 1 }
+    alloc y := __peek64(win + WIN_SYS_H) - up
     __poke64(out, x)
     __poke64(out + 8, y)
     return x >= 0 and y >= 0 and x < __peek64(win + WIN_SYS_W) and y < __peek64(win + WIN_SYS_H)
@@ -1542,5 +1545,184 @@ proc mac_win_close(win) {
     mw_forget_surfaces(more)
     mw_send(mw_class("CATransaction"), "flush", 0, 0, 0, 0)
     mw_c(4, pool, 0, 0, 0)
+    return 0
+}
+
+# --- sound -----------------------------------------------------------------------
+#
+# An audio queue of AudioToolbox: buffers that the system plays one after the other.
+# It says which one it has done by calling something, on a thread of its own. That is
+# a function of C here that does nothing (getpid), in the form that Apple calls a
+# block; what is over, the clock of the queue tells. It counts moments since the
+# start, also those in which there was nothing to play.
+
+alloc MS_BUFFERS := 64
+alloc MS_TARGET_MS := 500      # how much sound waits in the queue
+
+alloc ms_queue := 0
+alloc ms_calls := 0            # the addresses of the functions, in the order of mac_snd_open
+alloc ms_buffers := 0          # for each: where it is, and the moment at which it is over
+alloc ms_time := 0             # an AudioTimeStamp, and what else needs an address
+alloc ms_rate := 0
+alloc ms_frame := 0            # bytes for one moment: 2 a channel
+alloc ms_most := 0             # how much goes into a buffer
+alloc ms_end := 0              # the moment at which all that was written is over
+alloc ms_written := 0          # moments of sound in all
+alloc ms_heard := 0
+alloc ms_paused := 0           # 1, and since when
+alloc ms_since := 0
+alloc ms_skipped := 0          # moments in which it was paused
+
+proc ms_c(which, a, b, c, d, e) {
+    return mac_int(__ccall(__peek64(ms_calls + which * 8), a, b, c, d, e, 0, 0))
+}
+
+# The clock of the queue.
+proc ms_clock() {
+    __memset(ms_time, 0, 64)
+    if ms_c(6, ms_queue, 0, ms_time, 0, 0) != 0 or (__peek32(ms_time + 56) & 1) == 0 { return ms_skipped }
+    alloc t := __f2i(__peek64(ms_time))
+    return t < ms_skipped ? ms_skipped : t
+}
+
+# The moment that is heard just now. It also works out how much of what was written
+# has been.
+proc ms_now() {
+    alloc now := ms_paused ? ms_since : ms_clock() - ms_skipped
+    alloc left := ms_end > now ? ms_end - now : 0
+    if ms_written - left > ms_heard { ms_heard := ms_written - left }
+    return now
+}
+
+# Open a stream. Returns 0, or a string that says what went wrong.
+proc mac_snd_open(rate, channels) {
+    if ms_calls == 0 {
+        mac_library(LIBC_DLOPEN, "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" + S_DATA, 2)
+        alloc calls := rt_alloc(80)
+        __poke64(calls, mw_function("AudioQueueNewOutputWithDispatchQueue"))
+        __poke64(calls + 8, mw_function("AudioQueueAllocateBuffer"))
+        __poke64(calls + 16, mw_function("AudioQueueEnqueueBuffer"))
+        __poke64(calls + 24, mw_function("AudioQueueStart"))
+        __poke64(calls + 32, mw_function("AudioQueuePause"))
+        __poke64(calls + 40, mw_function("AudioQueueDispose"))
+        __poke64(calls + 48, mw_function("AudioQueueGetCurrentTime"))
+        __poke64(calls + 56, mw_function("dispatch_get_global_queue"))
+        __poke64(calls + 64, mw_function("_NSConcreteGlobalBlock"))
+        __poke64(calls + 72, mw_function("getpid"))
+        alloc i := 0
+        loop i < 10 {
+            if __peek64(calls + i * 8) == 0 {
+                rt_free(calls, 80)
+                return "the libraries of macOS for sound are not there"
+            }
+            i := i + 1
+        }
+        ms_calls := calls
+        ms_buffers := rt_alloc(MS_BUFFERS * 16)
+        ms_time := rt_alloc(160)
+        # The block: whose it is, that it is global, what to call, and how large it is.
+        __memset(ms_time, 0, 160)
+        __poke64(ms_time + 64, __peek64(calls + 64))
+        __poke32(ms_time + 72, 0x10000000)
+        __poke64(ms_time + 80, __peek64(calls + 72))
+        __poke64(ms_time + 88, ms_time + 96)
+        __poke64(ms_time + 104, 32)
+    }
+    __memset(ms_buffers, 0, MS_BUFFERS * 16)
+    ms_rate := rate
+    ms_frame := channels * 2
+    ms_most := (rate // 8 + 1) * ms_frame
+    ms_end := 0
+    ms_written := 0
+    ms_heard := 0
+    ms_paused := 0
+    ms_skipped := 0
+    # An AudioStreamBasicDescription: "lpcm", whole numbers with a sign, packed.
+    alloc format := ms_time + 112
+    __poke64(format, __i2f(rate))
+    __poke32(format + 8, 0x6C70636D)
+    __poke32(format + 12, 12)
+    __poke32(format + 16, ms_frame)
+    __poke32(format + 20, 1)
+    __poke32(format + 24, ms_frame)
+    __poke32(format + 28, channels)
+    __poke32(format + 32, 16)
+    __poke32(format + 36, 0)
+    alloc queue := __ccall(__peek64(ms_calls + 56), 0, 0, 0, 0, 0, 0, 0)
+    if ms_c(0, ms_time, format, 0, queue, ms_time + 64) != 0 { return "macOS would not make a sound queue" }
+    ms_queue := __peek64(ms_time)
+    if ms_c(3, ms_queue, 0, 0, 0, 0) != 0 {
+        ms_c(5, ms_queue, 1, 0, 0, 0)
+        ms_queue := 0
+        return "there is nothing here that plays sound"
+    }
+    return 0
+}
+
+# How many bytes the stream will take now.
+proc mac_snd_room() {
+    alloc now := ms_now()
+    alloc free := 0
+    alloc i := 0
+    loop i < MS_BUFFERS {
+        if __peek64(ms_buffers + i * 16 + 8) <= now { free := free + ms_most }
+        i := i + 1
+    }
+    alloc waits := ms_end > now ? ms_end - now : 0
+    alloc room := (ms_rate * MS_TARGET_MS // 1000 - waits) * ms_frame
+    if room < 0 { return 0 }
+    return room < free ? room : free
+}
+
+proc mac_snd_write(p, n) {
+    alloc now := ms_now()
+    if ms_end < now { ms_end := now }                        # it had run dry
+    alloc i := 0
+    loop i < MS_BUFFERS and n > 0 {
+        alloc slot := ms_buffers + i * 16
+        i := i + 1
+        if __peek64(slot + 8) > now { continue }
+        if __peek64(slot) == 0 {
+            if ms_c(1, ms_queue, ms_most, ms_time, 0, 0) != 0 { return -1 }
+            __poke64(slot, __peek64(ms_time))
+        }
+        # An AudioQueueBuffer: how much fits, where, and how much is in it.
+        alloc buffer := __peek64(slot)
+        alloc part := n < ms_most ? n : ms_most
+        __memcpy(__peek64(buffer + 8), p, part)
+        __poke32(buffer + 16, part)
+        if ms_c(2, ms_queue, buffer, 0, 0, 0) != 0 { return -1 }
+        ms_end := ms_end + part // ms_frame
+        ms_written := ms_written + part // ms_frame
+        __poke64(slot + 8, ms_end)
+        p := p + part
+        n := n - part
+    }
+    return 0
+}
+
+proc mac_snd_played() {
+    ms_now()
+    return ms_heard
+}
+
+proc mac_snd_pause(on) {
+    if on == ms_paused { return 0 }
+    if on {
+        ms_since := ms_now()
+        ms_c(4, ms_queue, 0, 0, 0, 0)
+        ms_paused := 1
+        return 0
+    }
+    # Whether its clock has stood still meanwhile or not.
+    alloc went := ms_clock() - ms_skipped - ms_since
+    if went > 0 { ms_skipped := ms_skipped + went }
+    ms_paused := 0
+    return ms_c(3, ms_queue, 0, 0, 0, 0)
+}
+
+proc mac_snd_close() {
+    if ms_queue != 0 { ms_c(5, ms_queue, 1, 0, 0, 0) }
+    ms_queue := 0
     return 0
 }
