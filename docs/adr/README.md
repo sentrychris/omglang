@@ -60,6 +60,7 @@ replaced it.
 | [51](0051-signatures-in-documents.md) | Signatures in documents: the key stays in the window, and a name is believed only when the user says so | accepted; built |
 | [52](0052-writing-to-disks-of-linux.md) | Disks with ext4 can be changed, and its own journal keeps them whole | accepted; built, `e2fsck` and Linux find nothing wrong, no disk of a person tried |
 | [53](0053-a-page-in-a-frame-is-a-page-of-its-own.md) | A page in a frame is a page of its own, and the browser puts pictures, clicks and messages together | accepted; built |
+| [55](0055-a-word-processor.md) | A word processor: a document is a value, and what cannot be kept is said before it is lost | accepted; built, compared with LibreOffice only |
 | [57](0057-files-are-tested-once.md) | The same files are tested once, by several machines | accepted; built |
 | [58](0058-how-deeply-a-processor-sleeps.md) | How deeply a processor sleeps: a program says what there is, and the kernel chooses | accepted; built, on no real processor yet |
 | [59](0059-checking-a-disk-in-use.md) | The disk of a running system is checked from a state that is held, and repaired by a program | accepted; built, no disk tried that broke by itself |
