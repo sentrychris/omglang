@@ -2631,6 +2631,7 @@ const _omg_builtins = {
     clipboard_set: omg_clipboard_set,
     random_bytes: omg_random_bytes,
     type_of: omg_type_of,
+    same: omg_same,
     audio_open: omg_audio_open,
     audio_write: omg_audio_write,
     audio_played: omg_audio_played,
@@ -2973,6 +2974,29 @@ function omg_type_of(v) {
     if (Array.isArray(v) || v instanceof OmgBytes) return 5;
     if (v instanceof Map) return 6;
     return 7;
+}
+
+// Are a and b one and the same list, dict or proc, and not only equal? What
+// nobody can change is the same when it is of the same kind and equal.
+function omg_same(a, b) {
+    const kind = omg_type_of(a);
+    if (kind !== omg_type_of(b)) return false;
+    if (kind < 5) return omg_values_equal(a, b);
+    // A method of an object is a new value each time that it is read.
+    return a === b || (kind === 7 && a.method !== null && a.method === b.method && a.self === b.self);
+}
+
+// Is there an object among the operands? A program asks before an operator when it
+// has a class with a method for that. For the bits see CC_OBJECT in compiler.omg.
+function omg_has_object(how, top, second, third) {
+    return ((how & 1) !== 0 && _omg_is_asked(how, top)) || ((how & 2) !== 0 && _omg_is_asked(how, second)) ||
+        ((how & 4) !== 0 && _omg_is_asked(how, third)) ||
+        ((how & 32) !== 0 && typeof second === 'string' && (Array.isArray(top) || top instanceof Map)) ||
+        ((how & 64) !== 0 && typeof top === 'string' && (Array.isArray(second) || second instanceof Map));
+}
+function _omg_is_asked(how, v) {
+    if ((how & 16) !== 0) return Array.isArray(v) || v instanceof Map;
+    return v instanceof Map && v.has('__class__');
 }
 
 // A type that is written in the program: v has to be of one of the kinds,
