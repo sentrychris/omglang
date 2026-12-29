@@ -30,8 +30,10 @@ SAN_CC+=" -DOMG_SEARCH_EVERY=50"
 export OMG_NATIVE
 mkdir -p "$SAN_DIR"
 
-# C builds leak strings (L3 in BACKLOG.md), so looking for leaks is off
-# until that is mended.
+# What a variable of the top level holds when the program ends is not given
+# back, and the sanitizer calls it lost where the C compiler has left out the
+# variable. So looking for leaks is off; "Regression: ... are freed" has programs
+# that would grow.
 export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}"
 export UBSAN_OPTIONS="${UBSAN_OPTIONS:-print_stacktrace=1}"
 
