@@ -104,6 +104,27 @@ What is saved after that is on the card and whole.
 4. For ARM: USB; accesses that are ordered only where the kernel needs it; `clone3` and `rseq`,
    which x86-64 does not have either (C libraries do without).
 
+## What a picture costs
+
+The version that was played on the real one on 29 December took 8.7 to 9.7 ms for each picture in a
+game, the one before it 5.3 to 7.9; there are 16.7. Some of its pictures came late, which going
+back with L2 explains: it shows each for 33 ms, and the log counts 25 as late.
+
+To find out where the time goes without the handheld, the emulated one counts instructions
+(`-icount shift=0`), and its cores are asked some thousand times where they are (`info
+registers`), which the symbols of `omgos-own` and `kernel.elf` turn into procs. HYPER STAR
+ADVANCE, 600 pictures, in ms of work for each:
+
+| | |
+| --- | --- |
+| before going back and mixing were there | 3.8 |
+| with both | 5.2 |
+| mixing done in `omg_bare_mix.h` while the picture is copied | 4.1 |
+
+The rest of the difference is the state that is kept every six pictures: about 1.3 million
+instructions, most of them in `between` of `tools/gb/history.omg`. This says nothing about the
+real one's memory, which is slower than an emulator's. See there in `start-NNN-program.txt`.
+
 ## Debuggers, filters and core files on ARM
 
 `kernel/arm/debug.omg` has all of it, and `kernel/arm/copy.omg` the copying from and to programs.

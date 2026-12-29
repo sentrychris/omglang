@@ -141,7 +141,8 @@ While a game runs, `omgos_sp.omg` adds its state to a history every six pictures
 (`tools/gb/history.omg`, which keeps only what differs; 64 MB). L2 shows them in the other
 direction, three times as fast.
 **Mix Pictures** shows what flickers in every other picture as the slow screens of the
-consoles did (`tools/gb/blend.omg`).
+consoles did (`tools/gb/blend.omg`). On the card `omg_bare_mix.h` does that while it copies the
+picture, with the same result, dot by dot, and a fifth of the memory to go through.
 
 What is chosen in the menus, the volume, the brightness and the last game are in
 `save/omgos/settings.txt`, a name and a value in each line. The layer below the program
