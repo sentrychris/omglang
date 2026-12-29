@@ -136,8 +136,7 @@ that comes out in QEMU.
 | What | Branch | What to do with it |
 | ---- | ------ | ------------------ |
 | `Intl` for scripts in the browser, half done (T29) | `claude/project-thread-2auooj` | Go on with it: its guide says what is missing. nodejs.org and archive.org stop without it |
-| Pictures of windows as byte lists, the first step to windows without copying (G31) | `claude/project-thread-mxjy9a` | Two commits that touch every program that draws and no longer apply. Read them before you begin G31, then do it anew |
-| The workbench: scripts that the browser, films, commands, emulators and the kernel were compared with others by | the same, in [`tests/workbench/`](https://github.com/sentrychris/omglang/tree/claude/project-thread-mxjy9a/tests/workbench) | Not for `main`: made for one use on one machine. Its README says what each folder is for |
+| The workbench: scripts that the browser, films, commands, emulators and the kernel were compared with others by | `claude/project-thread-mxjy9a`, in [`tests/workbench/`](https://github.com/sentrychris/omglang/tree/claude/project-thread-mxjy9a/tests/workbench) | Not for `main`: made for one use on one machine. Its README says what each folder is for |
 | The same for the network, beside Linux | `claude/net-workbench-17982891247877`, in `tests/workbench/network/` | As above |
 
 The other branches named `claude/...` are what pull requests were made from,
