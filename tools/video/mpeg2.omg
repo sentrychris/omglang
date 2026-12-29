@@ -1,0 +1,1479 @@
+;;;omg
+
+# tools/video/mpeg2.omg
+#
+# Decodes films in MPEG-2 and MPEG-1: most of television, DVDs, and older camcorders.
+#
+#     import "mpeg2.omg" as mpeg2
+#     mpeg2.set_config(track.config)     # its sequence header and what follows it
+#     alloc pic := mpeg2.decode(packet)  # {y, u, v, fields, ...}, or false: nothing to be shown came of it
+#     mpeg2.fault()                      # what was wrong with it, "" if nothing
+#     mpeg2.release(pic)                 # its room can be used again
+#     mpeg2.reset()                      # forget everything, as before a jump
+#
+# A packet is what a film has for one frame, with its start codes (00 00 01 and a byte):
+# one picture, or two of which each is every other line of the frame (its fields).
+# Pictures come out in the order in which they are in the film; their packets say when
+# they are to be shown. `fields` says how: 0 all lines are of the same moment, 1 the
+# upper lines (0, 2, 4 ...) are the earlier ones, 2 the lower ones are.
+#
+# ITU-T H.262 describes the format (ISO/IEC 13818-2), and ISO/IEC 11172-2 the older one,
+# MPEG-1, which has no fields and a few numbers written in other ways. What is not
+# here: 4:2:2 and 4:4:4, which only studios use, and pictures in several layers, which
+# nobody uses.
+#
+# A picture is cut into slices, one or more for each row of blocks of 16x16 samples, and
+# nothing in a slice depends on the others. So if bits are wrong, only the rest of
+# their slice is lost: there the picture shows what the one before had.
+#
+# The names of the procs that do the work are found by tests/video/certain.omg: no other
+# decoder has them.
+
+import "std/str" as str
+import "streams.omg" as streams
+
+proc fail(what) { raise(f"mpeg2: {what}") }
+
+alloc LARGEST := 1 << 26       # samples that a picture may have
+
+# === Codes ====================================================================
+
+# The tables of codes (Annex B), each "bits=value". Those for the numbers of a block
+# are "bits=zeros before it,size", and a bit for the sign follows. Both kinds have the
+# long ones at the end in common.
+alloc ADDRESSES := "1=1 011=2 010=3 0011=4 0010=5 00011=6 00010=7 0000111=8 0000110=9 00001011=10 00001010=11 " +
+    "00001001=12 00001000=13 00000111=14 00000110=15 0000010111=16 0000010110=17 0000010101=18 0000010100=19 " +
+    "0000010011=20 0000010010=21 00000100011=22 00000100010=23 00000100001=24 00000100000=25 00000011111=26 " +
+    "00000011110=27 00000011101=28 00000011100=29 00000011011=30 00000011010=31 00000011001=32 00000011000=33 " +
+    "00000001000=34 00000001111=35"
+alloc PATTERNS := "111=60 1101=4 1100=8 1011=16 1010=32 10011=12 10010=48 10001=20 10000=40 01111=28 01110=44 01101=52 " +
+    "01100=56 01011=1 01010=61 01001=2 01000=62 001111=24 001110=36 001101=3 001100=63 0010111=5 0010110=9 " +
+    "0010101=17 0010100=33 0010011=6 0010010=10 0010001=18 0010000=34 00011111=7 00011110=11 00011101=19 " +
+    "00011100=35 00011011=13 00011010=49 00011001=21 00011000=41 00010111=14 00010110=50 00010101=22 00010100=42 " +
+    "00010011=15 00010010=51 00010001=23 00010000=43 00001111=25 00001110=37 00001101=26 00001100=38 00001011=29 " +
+    "00001010=45 00001001=53 00001000=57 00000111=30 00000110=46 00000101=54 00000100=58 000000111=31 " +
+    "000000110=47 000000101=55 000000100=59 000000011=27 000000010=39 000000001=0"
+# Of vectors; a bit for the sign follows, except after the first.
+alloc MOVES := "1=0 01=1 001=2 0001=3 000011=4 0000101=5 0000100=6 0000011=7 000001011=8 000001010=9 000001001=10 " +
+    "0000010001=11 0000010000=12 0000001111=13 0000001110=14 0000001101=15 0000001100=16"
+alloc LUMA_SIZES := "100=0 00=1 01=2 101=3 110=4 1110=5 11110=6 111110=7 1111110=8 11111110=9 111111110=10 111111111=11"
+alloc CHROMA_SIZES := "00=0 01=1 10=2 110=3 1110=4 11110=5 111110=6 1111110=7 11111110=8 111111110=9 1111111110=10 1111111111=11"
+
+alloc NUMBERS := "11=0,1 011=1,1 0100=0,2 0101=2,1 00101=0,3 00111=3,1 00110=4,1 000110=1,2 000111=5,1 000101=6,1 " +
+    "000100=7,1 0000110=0,4 0000100=2,2 0000111=8,1 0000101=9,1 00100110=0,5 00100001=0,6 00100101=1,3 00100100=3,2 " +
+    "00100111=10,1 00100011=11,1 00100010=12,1 00100000=13,1 0000001010=0,7 0000001100=1,4 0000001011=2,3 " +
+    "0000001111=4,2 0000001001=5,2 0000001110=14,1 0000001101=15,1 0000001000=16,1 000000011101=0,8 000000011000=0,9 " +
+    "000000010011=0,10 000000010000=0,11 000000011011=1,5 000000010100=2,4 0000000011010=0,12 0000000011001=0,13 " +
+    "0000000011000=0,14 0000000010111=0,15 "
+alloc INTRA_NUMBERS := "10=0,1 010=1,1 110=0,2 00101=2,1 0111=0,3 00111=3,1 000110=4,1 00110=1,2 000111=5,1 0000110=6,1 " +
+    "0000100=7,1 11100=0,4 0000111=2,2 0000101=8,1 1111000=9,1 11101=0,5 000101=0,6 1111001=1,3 00100110=3,2 " +
+    "1111010=10,1 00100001=11,1 00100101=12,1 00100100=13,1 000100=0,7 00100111=1,4 11111100=2,3 11111101=4,2 " +
+    "000000100=5,2 000000101=14,1 000000111=15,1 0000001101=16,1 1111011=0,8 1111100=0,9 00100011=0,10 00100010=0,11 " +
+    "00100000=1,5 0000001100=2,4 11111010=0,12 11111011=0,13 11111110=0,14 11111111=0,15 "
+alloc LONG_NUMBERS := "000000011100=3,3 000000010010=4,3 000000011110=6,2 000000010101=7,2 000000010001=8,2 000000011111=17,1 " +
+    "000000011010=18,1 000000011001=19,1 000000010111=20,1 000000010110=21,1 0000000010110=1,6 0000000010101=1,7 " +
+    "0000000010100=2,5 0000000010011=3,4 0000000010010=5,3 0000000010001=9,2 0000000010000=10,2 0000000011111=22,1 " +
+    "0000000011110=23,1 0000000011101=24,1 0000000011100=25,1 0000000011011=26,1 00000000011111=0,16 " +
+    "00000000011110=0,17 00000000011101=0,18 00000000011100=0,19 00000000011011=0,20 00000000011010=0,21 " +
+    "00000000011001=0,22 00000000011000=0,23 00000000010111=0,24 00000000010110=0,25 00000000010101=0,26 " +
+    "00000000010100=0,27 00000000010011=0,28 00000000010010=0,29 00000000010001=0,30 00000000010000=0,31 " +
+    "000000000011000=0,32 000000000010111=0,33 000000000010110=0,34 000000000010101=0,35 000000000010100=0,36 " +
+    "000000000010011=0,37 000000000010010=0,38 000000000010001=0,39 000000000010000=0,40 000000000011111=1,8 " +
+    "000000000011110=1,9 000000000011101=1,10 000000000011100=1,11 000000000011011=1,12 000000000011010=1,13 " +
+    "000000000011001=1,14 0000000000010011=1,15 0000000000010010=1,16 0000000000010001=1,17 0000000000010000=1,18 " +
+    "0000000000010100=6,3 0000000000011010=11,2 0000000000011001=12,2 0000000000011000=13,2 0000000000010111=14,2 " +
+    "0000000000010110=15,2 0000000000010101=16,2 0000000000011111=27,1 0000000000011110=28,1 0000000000011101=29,1 " +
+    "0000000000011100=30,1 0000000000011011=31,1"
+
+# What a block of 16x16 has, by the kind of the picture (1 I, 2 P, 3 B): 1 a new scale,
+# 2 it is moved from the picture before, 4 from the one after, 8 the difference to
+# that, 16 it stands alone.
+alloc KINDS := ["1=16 01=17",
+    "1=10 01=8 001=2 00011=16 00010=11 00001=9 000001=17",
+    "10=6 11=14 010=4 011=12 0010=2 0011=10 00011=16 00010=15 000011=11 000010=13 000001=17"]
+
+alloc ZIGZAG := [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+]
+# The other order, for fields: more down than across.
+alloc UPRIGHT := [
+    0, 8, 16, 24, 1, 9, 2, 10, 17, 25, 32, 40, 48, 56, 57, 49,
+    41, 33, 26, 18, 3, 11, 4, 12, 19, 27, 34, 42, 50, 58, 35, 43,
+    51, 59, 20, 28, 5, 13, 6, 14, 21, 29, 36, 44, 52, 60, 37, 45,
+    53, 61, 22, 30, 7, 15, 23, 31, 38, 46, 54, 62, 39, 47, 55, 63
+]
+alloc INTRA_WEIGHTS := [
+    8, 16, 19, 22, 26, 27, 29, 34, 16, 16, 22, 24, 27, 29, 34, 37,
+    19, 22, 26, 27, 29, 34, 34, 38, 22, 22, 26, 27, 29, 34, 37, 40,
+    22, 26, 27, 29, 32, 35, 40, 48, 26, 27, 29, 32, 35, 40, 48, 58,
+    26, 27, 29, 34, 38, 46, 56, 69, 27, 29, 35, 38, 46, 56, 69, 83
+]
+# The other way to count the scale of a block's numbers.
+alloc SCALES := [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22,
+    24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 104, 112
+]
+
+# A list in which the next `bits` bits are the place of value << 5 | how many bits it has.
+proc m2_table(text, bits) {
+    alloc out := list_repeat(0, 1 << bits)
+    for entry in str.split(text, " ") {
+        alloc [code, value] := str.split(entry, "=")
+        alloc n := length(code)
+        alloc at := 0
+        for c in code { at := at << 1 | (c == "1" ? 1 : 0) }
+        alloc said := int(value) << 5 | n
+        for i in at << bits - n..at + 1 << bits - n { out[i] := said }
+    }
+    return out
+}
+
+# For the numbers of a block two lists: the first is for the next 9 bits, the second, if there is
+# 0 in that one, for the 11 after six zeros. What they have is
+#     twice the number, and 1 or -1 more in what does not stand alone << 11 | zeros before it << 5 | bits
+# with the sign in it already. Without a number: 1 << 5 is the end, 2 << 5 a number written in full.
+proc m2_numbers(text, more, end, short, long) {
+    for entry in str.split(text + LONG_NUMBERS, " ") {
+        alloc [code, value] := str.split(entry, "=")
+        alloc [zeros, size] := str.split(value, ",")
+        alloc twice := 2 * int(size) + more
+        m2_put(short, long, code + "0", twice << 11 | int(zeros) << 5)
+        m2_put(short, long, code + "1", 0 - twice << 11 | int(zeros) << 5)
+    }
+    m2_put(short, long, end, 1 << 5)
+    return m2_put(short, long, "000001", 2 << 5)
+}
+proc m2_put(short, long, code, said) {
+    alloc n := length(code)
+    alloc at := 0
+    for c in code { at := at << 1 | (c == "1" ? 1 : 0) }
+    if n <= 9 {
+        for i in at << 9 - n..at + 1 << 9 - n { short[i] := int(said) | n }
+    } else {
+        for i in at << 17 - n..at + 1 << 17 - n { long[i] := int(said) | n }
+    }
+    return none
+}
+
+alloc m2_addresses := [0]
+alloc m2_patterns := [0]
+alloc m2_moves := [0]
+alloc m2_luma_sizes := [0]
+alloc m2_chroma_sizes := [0]
+alloc m2_kinds := [0]          # 64 for each kind of picture
+alloc m2_short := list_repeat(0, 512)          # of blocks that are the difference to another place
+alloc m2_long := list_repeat(0, 2048)
+alloc m2_short_intra := list_repeat(0, 512)    # of those that stand alone, in the way that MPEG-1 has too
+alloc m2_long_intra := list_repeat(0, 2048)
+alloc m2_short_other := list_repeat(0, 512)    # and in the other one
+alloc m2_long_other := list_repeat(0, 2048)
+alloc m2_ready := false
+
+proc m2_make_ready() {
+    if m2_ready { return none }
+    m2_ready := true
+    m2_addresses := m2_table(ADDRESSES, 11)
+    m2_patterns := m2_table(PATTERNS, 9)
+    m2_moves := m2_table(MOVES, 10)
+    m2_luma_sizes := m2_table(LUMA_SIZES, 9)
+    m2_chroma_sizes := m2_table(CHROMA_SIZES, 10)
+    m2_kinds := m2_table(KINDS[0], 6) + m2_table(KINDS[1], 6) + m2_table(KINDS[2], 6)
+    m2_numbers(NUMBERS, 1, "10", m2_short, m2_long)
+    m2_numbers(NUMBERS, 0, "10", m2_short_intra, m2_long_intra)
+    return m2_numbers(INTRA_NUMBERS, 0, "0110", m2_short_other, m2_long_other)
+}
+
+# === What the film and the picture say ========================================
+
+alloc m2_width := 0
+alloc m2_height := 0
+alloc m2_across := 0           # blocks of 16x16 in a row
+alloc m2_down := 0             # and rows of them, always an even number if there are fields
+alloc m2_stride := 0           # of luma
+alloc m2_old := true           # MPEG-1
+alloc m2_whole := true         # no picture has fields
+alloc m2_shape := 1            # of the pixels, as the film says it
+alloc m2_colours := 2
+alloc m2_curve := 2
+alloc m2_primaries := 2
+alloc m2_weights := INTRA_WEIGHTS + list_repeat(16, 64)        # by place: for what stands alone, and for the rest
+
+alloc m2_kind := 0             # 1 I, 2 P, 3 B
+alloc m2_part := 0             # 0 a frame, 1 its upper lines, 2 its lower ones
+alloc m2_second := false       # this is the other field of a frame
+alloc m2_top_first := false
+alloc m2_no_choice := true     # nothing in the frame is by fields
+alloc m2_vectors_too := false  # blocks that stand alone have a vector too, in case that something is lost
+alloc m2_other_scales := false
+alloc m2_other_codes := false
+alloc m2_precision := 0        # bits more than 8 for the means of blocks
+alloc m2_repeat := false
+alloc m2_one_moment := true    # both fields are of the same moment
+alloc m2_reach := [1, 1, 1, 1] # how far vectors go: before across, before down, after across, after down
+alloc m2_full := [0, 0]        # MPEG-1: 1 if vectors count whole samples, before and after
+alloc m2_scan := ZIGZAG
+alloc m2_places := list_repeat(0, 64)          # what the order of the numbers says to put_number: see there
+alloc m2_by_order := list_repeat(16, 128)      # the weights in that order
+
+alloc m2_wrong := ""
+
+# --- pictures: the planes are in lists of their own, so that the compiler knows what they are ---
+
+alloc m2_ys := [bytes_repeat(0, 1)]
+alloc m2_us := [bytes_repeat(0, 1)]
+alloc m2_vs := [bytes_repeat(0, 1)]
+alloc m2_pictures := []        # what has been given away, for each of those
+alloc m2_now := 0              # which one is being made
+alloc m2_before := -1          # the two that others are built from
+alloc m2_after := -1
+alloc m2_there := bytes_repeat(0, 1)           # 1 for each block of 16x16 of the field or frame that has come
+
+proc went_wrong(what) {
+    if m2_wrong == "" { m2_wrong := what }
+    return none
+}
+proc fault() {
+    alloc said := m2_wrong
+    m2_wrong := ""
+    return said
+}
+
+proc clear_pictures() {
+    m2_ys := [bytes_repeat(0, 1)]
+    m2_us := [bytes_repeat(0, 1)]
+    m2_vs := [bytes_repeat(0, 1)]
+    m2_pictures := []
+    m2_before := -1
+    m2_after := -1
+    return none
+}
+
+# Room for a picture that nobody uses. Everything in it is black until something comes.
+proc room() {
+    alloc size := m2_stride * m2_down * 16
+    alloc at := -1
+    for i in 0..length(m2_pictures) {
+        if m2_pictures[i].hold == 0 and i != m2_before and i != m2_after {
+            at := i
+            break
+        }
+    }
+    if at < 0 {
+        at := length(m2_pictures)
+        append(m2_pictures, {hold: 0})
+        if at == 0 {
+            m2_ys := [bytes_repeat(16, size)]
+            m2_us := [bytes_repeat(128, size >> 2)]
+            m2_vs := [bytes_repeat(128, size >> 2)]
+        } else {
+            append(m2_ys, bytes_repeat(16, size))
+            append(m2_us, bytes_repeat(128, size >> 2))
+            append(m2_vs, bytes_repeat(128, size >> 2))
+        }
+    }
+    m2_pictures[at] := {y: m2_ys[at], u: m2_us[at], v: m2_vs[at], hold: 1, fields: 0, kind: 0}
+    return at
+}
+proc release(pic) {
+    pic.hold := 0
+    return none
+}
+
+# === Bits =====================================================================
+
+alloc m2_b := bytes_repeat(0, 4096)            # the packet, and zeros after it
+alloc m2_n := 0
+alloc m2_at := 0                               # in bits
+
+# The next 32 bits, of which at least 25 are right.
+proc m2_look() {
+    alloc b := m2_b
+    alloc p := m2_at >> 3
+    return (b[p] << 24 | b[p + 1] << 16 | b[p + 2] << 8 | b[p + 3]) << (m2_at & 7) & 0xFFFFFFFF
+}
+# So many of them, 25 at most.
+proc m2_take(n) {
+    alloc v := m2_look() >> 32 - n
+    m2_at := m2_at + int(n)
+    return v
+}
+
+# The place of the next 00 00 01 from i on, n if there is none.
+proc m2_start(b, i, n) {
+    alloc p := i + 2
+    loop p < n {
+        alloc v := b[p]
+        if v > 1 { p += 3 } elif v == 0 { p += 1 } else {
+            if b[p - 1] == 0 and b[p - 2] == 0 { return p - 2 }
+            p += 3
+        }
+    }
+    return n
+}
+
+# === From numbers to samples ==================================================
+#
+# A block of 8x8 is the sum of 64 patterns, waves across times waves down, and the film has how
+# much of each there is. First all columns are worked out and then all rows. Two columns are
+# done at once, in the upper and the lower half of a number: both are linear, and so what is
+# too small in the lower half and borrowed from the upper one comes back when enough is added
+# to make both positive.
+#
+# WAVE1 to WAVE7 are half the cosines of 1 to 7 sixteenths of half a turn, times 65536 and the
+# square root of 2, which makes the fourth a whole number, so that a mean alone comes out exactly.
+
+alloc WAVE1 := 45451
+alloc WAVE2 := 42813
+alloc WAVE3 := 38531
+alloc WAVE4 := 32768
+alloc WAVE5 := 25746
+alloc WAVE6 := 17734
+alloc WAVE7 := 9041
+alloc TWICE := 0x0000000100000001              # the same for both halves
+alloc UP := (1 << 30) + (1 << 7)               # so that they are positive, and rounded
+alloc UP2 := UP * TWICE
+alloc HALVES := 0x00FFFFFF00FFFFFF
+alloc BIAS := 1 << 22                          # what is left of it then
+alloc UP3 := (16384 << 25) + (1 << 24)         # the same for the rows, which end with 16 bits each
+
+alloc m2_c := list_repeat(0, 32)               # the numbers of a block, two in each: columns 2k and 2k + 1
+alloc m2_t := list_repeat(0, 32)               # and after the columns
+# What a 1 in the last of the 64 is after the columns: see `odd` in m2_numbers_of.
+alloc m2_last := [WAVE7 + 128 >> 8, 128 - WAVE5 >> 8, WAVE3 + 128 >> 8, 128 - WAVE1 >> 8,
+    WAVE1 + 128 >> 8, 128 - WAVE3 >> 8, WAVE5 + 128 >> 8, 128 - WAVE7 >> 8]
+
+# Two columns without anything.
+proc m2_columns_none(k) {
+    alloc t := m2_t
+    alloc none_of_it := BIAS * TWICE
+    t[k] := none_of_it
+    t[k + 4] := none_of_it
+    t[k + 8] := none_of_it
+    t[k + 12] := none_of_it
+    t[k + 16] := none_of_it
+    t[k + 20] := none_of_it
+    t[k + 24] := none_of_it
+    t[k + 28] := none_of_it
+    return none
+}
+
+# Two columns of which only the upper four numbers are there. Zeros stay behind.
+proc m2_columns_short(k) {
+    alloc c := m2_c
+    alloc t := m2_t
+    alloc a := c[k] * WAVE4 + UP2
+    alloc b := c[k + 4]
+    alloc d := c[k + 8]
+    alloc e := c[k + 12]
+    c[k] := 0
+    c[k + 4] := 0
+    c[k + 8] := 0
+    c[k + 12] := 0
+    alloc f := d * WAVE2
+    alloc g := d * WAVE6
+    alloc s0 := a + f
+    alloc s1 := a + g
+    alloc s2 := a - g
+    alloc s3 := a - f
+    alloc o0 := b * WAVE1 + e * WAVE3
+    alloc o1 := b * WAVE3 - e * WAVE7
+    alloc o2 := b * WAVE5 - e * WAVE1
+    alloc o3 := b * WAVE7 - e * WAVE5
+    t[k] := s0 + o0 >> 8 & HALVES
+    t[k + 4] := s1 + o1 >> 8 & HALVES
+    t[k + 8] := s2 + o2 >> 8 & HALVES
+    t[k + 12] := s3 + o3 >> 8 & HALVES
+    t[k + 16] := s3 - o3 >> 8 & HALVES
+    t[k + 20] := s2 - o2 >> 8 & HALVES
+    t[k + 24] := s1 - o1 >> 8 & HALVES
+    t[k + 28] := s0 - o0 >> 8 & HALVES
+    return none
+}
+
+proc m2_columns_long(k) {
+    alloc c := m2_c
+    alloc t := m2_t
+    alloc a0 := c[k] * WAVE4 + UP2
+    alloc a1 := c[k + 4]
+    alloc a2 := c[k + 8]
+    alloc a3 := c[k + 12]
+    alloc a4 := c[k + 16] * WAVE4
+    alloc a5 := c[k + 20]
+    alloc a6 := c[k + 24]
+    alloc a7 := c[k + 28]
+    c[k] := 0
+    c[k + 4] := 0
+    c[k + 8] := 0
+    c[k + 12] := 0
+    c[k + 16] := 0
+    c[k + 20] := 0
+    c[k + 24] := 0
+    c[k + 28] := 0
+    alloc f := a2 * WAVE2 + a6 * WAVE6
+    alloc g := a2 * WAVE6 - a6 * WAVE2
+    alloc s0 := a0 + a4 + f
+    alloc s1 := a0 - a4 + g
+    alloc s2 := a0 - a4 - g
+    alloc s3 := a0 + a4 - f
+    alloc o0 := a1 * WAVE1 + a3 * WAVE3 + a5 * WAVE5 + a7 * WAVE7
+    alloc o1 := a1 * WAVE3 - a3 * WAVE7 - a5 * WAVE1 - a7 * WAVE5
+    alloc o2 := a1 * WAVE5 - a3 * WAVE1 + a5 * WAVE7 + a7 * WAVE3
+    alloc o3 := a1 * WAVE7 - a3 * WAVE5 + a5 * WAVE3 - a7 * WAVE1
+    t[k] := s0 + o0 >> 8 & HALVES
+    t[k + 4] := s1 + o1 >> 8 & HALVES
+    t[k + 8] := s2 + o2 >> 8 & HALVES
+    t[k + 12] := s3 + o3 >> 8 & HALVES
+    t[k + 16] := s3 - o3 >> 8 & HALVES
+    t[k + 20] := s2 - o2 >> 8 & HALVES
+    t[k + 24] := s1 - o1 >> 8 & HALVES
+    t[k + 28] := s0 - o0 >> 8 & HALVES
+    return none
+}
+
+# The eight rows, added to what is in the plane (`add` 1) or put in its place (0). `long`: the
+# right half of the numbers is not empty. `last` 1: there is a 1 more in the last of all.
+proc m2_rows(d, to, step, add, long, last) {
+    alloc t := m2_t
+    alloc z := m2_last
+    alloc o := to
+    alloc y := 0
+    loop y < 8 {
+        alloc p := t[y * 4]
+        alloc q := t[y * 4 + 1]
+        alloc a := ((p & 0xFFFFFFFF) - BIAS) * WAVE4 + UP3
+        alloc b := (p >> 32) - BIAS
+        alloc c := (q & 0xFFFFFFFF) - BIAS
+        alloc e := (q >> 32) - BIAS
+        alloc h := last == 0 ? 0 : z[y]
+        alloc f := c * WAVE2
+        alloc g := c * WAVE6
+        alloc s0 := a
+        alloc s1 := a
+        alloc o0 := b * WAVE1 + e * WAVE3
+        alloc o1 := b * WAVE3 - e * WAVE7
+        alloc o2 := b * WAVE5 - e * WAVE1
+        alloc o3 := b * WAVE7 - e * WAVE5
+        if long {
+            alloc r := t[y * 4 + 2]
+            alloc s := t[y * 4 + 3]
+            alloc i := ((r & 0xFFFFFFFF) - BIAS) * WAVE4
+            alloc j := (r >> 32) - BIAS
+            alloc k := (s & 0xFFFFFFFF) - BIAS
+            h := (s >> 32) - BIAS
+            f += k * WAVE6
+            g -= k * WAVE2
+            s0 += i
+            s1 -= i
+            o0 += j * WAVE5
+            o1 -= j * WAVE1
+            o2 += j * WAVE7
+            o3 += j * WAVE3
+        }
+        o0 += h * WAVE7
+        o1 -= h * WAVE5
+        o2 += h * WAVE3
+        o3 -= h * WAVE1
+        alloc s2 := s1 - g
+        alloc s3 := s0 - f
+        s0 += f
+        s1 += g
+        alloc even := s0 + o0 >> 25 | (s2 + o2 >> 25) << 16 | (s3 - o3 >> 25) << 32 | (s1 - o1 >> 25) << 48
+        alloc odd := s1 + o1 >> 25 | (s3 + o3 >> 25) << 16 | (s2 - o2 >> 25) << 32 | (s0 - o0 >> 25) << 48
+        if add == 1 {
+            alloc v := d[o] | d[o + 1] << 8 | d[o + 2] << 16 | d[o + 3] << 24 | d[o + 4] << 32 | d[o + 5] << 40 | d[o + 6] << 48 | d[o + 7] << 56
+            even += v & 0x00FF00FF00FF00FF
+            odd += v >> 8 & 0x00FF00FF00FF00FF
+        }
+        # each has 16384 more than it should. Seldom is one below 0 or above 255.
+        if ((even | odd) & 0x3F003F003F003F00 | (even & odd ^ 0x4000400040004000) & 0x4000400040004000) != 0 {
+            alloc over := (even & 0x3FFF3FFF3FFF3FFF) + 0x3F003F003F003F00 >> 14 & 0x0001000100010001
+            even := (even & 0x00FF00FF00FF00FF | over * 255) & (even >> 14 & 0x0001000100010001) * 255
+            over := (odd & 0x3FFF3FFF3FFF3FFF) + 0x3F003F003F003F00 >> 14 & 0x0001000100010001
+            odd := (odd & 0x00FF00FF00FF00FF | over * 255) & (odd >> 14 & 0x0001000100010001) * 255
+        }
+        alloc w := even & 0x00FF00FF00FF00FF | (odd & 0x00FF00FF00FF00FF) << 8
+        d[o] := w & 255
+        d[o + 1] := w >> 8 & 255
+        d[o + 2] := w >> 16 & 255
+        d[o + 3] := w >> 24 & 255
+        d[o + 4] := w >> 32 & 255
+        d[o + 5] := w >> 40 & 255
+        d[o + 6] := w >> 48 & 255
+        d[o + 7] := w >> 56 & 255
+        o += step
+        y += 1
+    }
+    return none
+}
+
+# All 64 samples are the same.
+proc m2_flat(d, to, step, add, value) {
+    alloc o := to
+    alloc y := 0
+    if add == 0 {
+        alloc one := value < 0 ? 0 : value > 255 ? 255 : value
+        alloc w := one * 0x0001000100010001
+        w := w | w << 8
+        loop y < 8 {
+            d[o] := w & 255
+            d[o + 1] := w >> 8 & 255
+            d[o + 2] := w >> 16 & 255
+            d[o + 3] := w >> 24 & 255
+            d[o + 4] := w >> 32 & 255
+            d[o + 5] := w >> 40 & 255
+            d[o + 6] := w >> 48 & 255
+            d[o + 7] := w >> 56 & 255
+            o += step
+            y += 1
+        }
+        return none
+    }
+    alloc more := (value + 16384) * 0x0001000100010001
+    loop y < 8 {
+        alloc v := d[o] | d[o + 1] << 8 | d[o + 2] << 16 | d[o + 3] << 24 | d[o + 4] << 32 | d[o + 5] << 40 | d[o + 6] << 48 | d[o + 7] << 56
+        alloc even := (v & 0x00FF00FF00FF00FF) + more
+        alloc odd := (v >> 8 & 0x00FF00FF00FF00FF) + more
+        if ((even | odd) & 0x3F003F003F003F00 | (even & odd ^ 0x4000400040004000) & 0x4000400040004000) != 0 {
+            alloc over := (even & 0x3FFF3FFF3FFF3FFF) + 0x3F003F003F003F00 >> 14 & 0x0001000100010001
+            even := (even & 0x00FF00FF00FF00FF | over * 255) & (even >> 14 & 0x0001000100010001) * 255
+            over := (odd & 0x3FFF3FFF3FFF3FFF) + 0x3F003F003F003F00 >> 14 & 0x0001000100010001
+            odd := (odd & 0x00FF00FF00FF00FF | over * 255) & (odd >> 14 & 0x0001000100010001) * 255
+        }
+        alloc w := even & 0x00FF00FF00FF00FF | (odd & 0x00FF00FF00FF00FF) << 8
+        d[o] := w & 255
+        d[o + 1] := w >> 8 & 255
+        d[o + 2] := w >> 16 & 255
+        d[o + 3] := w >> 24 & 255
+        d[o + 4] := w >> 32 & 255
+        d[o + 5] := w >> 40 & 255
+        d[o + 6] := w >> 48 & 255
+        d[o + 7] := w >> 56 & 255
+        o += step
+        y += 1
+    }
+    return none
+}
+
+# === The numbers of a block ===================================================
+
+# Read them into m2_c, each times its weight and the scale. `one`: the block stands alone, and its
+# mean has been read (`mean`). Gives what m2_places says of all places that have one, put together
+# with `|`, and bit 12 if the sum of all is even: then 1 has to be added to the last one or taken
+# away (7.4.4), so that no error can grow for ever.
+proc m2_numbers_of(short, long, one, mean, scale) {
+    alloc b := m2_b
+    alloc c := m2_c
+    alloc places := m2_places
+    alloc weights := m2_by_order
+    alloc old := m2_old
+    alloc at := m2_at
+    alloc more := one ? 0 : 64
+    alloc i := one ? 1 : 0
+    alloc sum := mean
+    alloc seen := 0
+    c[0] := mean
+    if not one {
+        # The first number of all: "1" is no end here, but the size 1
+        alloc p := at >> 3
+        alloc v := (b[p] << 24 | b[p + 1] << 16 | b[p + 2] << 8 | b[p + 3]) << (at & 7)
+        if v >> 31 & 1 == 1 {
+            alloc x := 3 * weights[64] * scale >> 5
+            if x > 2047 { x := 2047 }
+            if old and x & 1 == 0 and x > 0 { x -= 1 }
+            if v >> 30 & 1 == 1 { x := 0 - x }
+            c[0] := x
+            sum := x
+            i := 1
+            at += 2
+        }
+    }
+    loop true {
+        alloc p := at >> 3
+        alloc v := (b[p] << 24 | b[p + 1] << 16 | b[p + 2] << 8 | b[p + 3]) << (at & 7) & 0xFFFFFFFF
+        alloc e := short[v >> 23]
+        if e == 0 {
+            if v < 0x04000000 { e := long[v >> 15] }
+            if e == 0 { raise("mpeg2: a code that does not exist") }
+        }
+        at += e & 31
+        alloc twice := e >> 11
+        if twice == 0 {
+            if e >> 5 == 1 { break }
+            # in full: six bits for the zeros before it, twelve for the number
+            i += v >> 20 & 63
+            if old {
+                at += 14
+                twice := (v >> 12 & 255 ^ 128) - 128
+                if twice == 0 or twice == -128 {
+                    # eight more: this one only said what sign it has
+                    p := at >> 3
+                    alloc rest := (b[p] << 8 | b[p + 1]) >> 8 - (at & 7) & 255
+                    at += 8
+                    twice := twice == 0 ? rest : rest - 256
+                }
+            } else {
+                at += 18
+                twice := (v >> 8 & 4095 ^ 2048) - 2048
+            }
+            twice := twice * 2
+            if not one { twice += twice < 0 ? -1 : twice > 0 ? 1 : 0 }
+        } else { i += e >> 5 & 63 }
+        if i > 63 { raise("mpeg2: too many numbers for a block") }
+        alloc place := places[i]
+        alloc x := twice * weights[more + i] * scale
+        x := x + (x >> 63 & 31) >> 5
+        if old and x & 1 == 0 and x != 0 { x += x < 0 ? 1 : -1 }
+        if x > 2047 { x := 2047 }
+        if x < -2048 { x := -2048 }
+        sum := sum ^ x
+        seen := seen | place
+        c[place & 31] += x << (place >> 12)
+        i += 1
+    }
+    m2_at := at
+    return old ? seen & 0xFFF : seen & 0xFFF | (sum & 1 ^ 1) << 12
+}
+
+# m2_places says for each number in its order: which one of m2_c it belongs to (bits 0 to 4: row * 4 +
+# column // 2), bit 5 if the row is one of the lower four, bit 6 if the column is one of the right
+# four, bits 8 to 11 which pair of columns, and how far it is moved there (from bit 12 on: 0 or 32).
+# The first of all, the mean, has 0.
+proc m2_order(scan) {
+    for i in 0..64 {
+        alloc row := scan[i] >> 3
+        alloc column := scan[i] & 7
+        m2_places[i] := scan[i] == 0 ? 0 : row * 4 + (column >> 1) | (row >> 2) << 5 | (column >> 2) << 6 | 1 << 8 + (column >> 1) | (column & 1) << 17
+        m2_by_order[i] := int(m2_weights[scan[i]])
+        m2_by_order[64 + i] := int(m2_weights[64 + scan[i]])
+    }
+    return none
+}
+
+# What the numbers in m2_c are as samples. `seen` is what m2_numbers_of said.
+proc m2_turn(d, to, step, add, seen) {
+    alloc last := seen >> 12
+    if seen & 0xFFF == 0 {
+        # only the mean, or nothing: whole eighths are exact
+        alloc mean := m2_c[0]
+        if last == 0 or mean & 7 != 4 {
+            m2_c[0] := 0
+            return m2_flat(d, to, step, add, mean + 4 >> 3)
+        }
+    }
+    if seen & 0x60 == 0 {
+        m2_columns_short(0)
+        if seen & 0x200 != 0 { m2_columns_short(1) } else { m2_columns_none(1) }
+        return m2_rows(d, to, step, add, false, last)
+    }
+    if last == 1 { m2_c[31] := m2_c[31] + (m2_c[31] + 0x80000000 >> 32 & 1 == 0 ? 1 << 32 : -1 << 32) }
+    if seen & 0x20 == 0 {
+        m2_columns_short(0)
+        m2_columns_short(1)
+        m2_columns_short(2)
+        if last == 0 { m2_columns_short(3) } else { m2_columns_long(3) }
+    } else {
+        m2_columns_long(0)
+        if seen & 0x200 != 0 { m2_columns_long(1) } else { m2_columns_none(1) }
+        if seen & 0x400 != 0 { m2_columns_long(2) } else { m2_columns_none(2) }
+        if seen & 0x800 != 0 or last == 1 { m2_columns_long(3) } else { m2_columns_none(3) }
+    }
+    return m2_rows(d, to, step, add, true, 0)
+}
+
+# === From another picture =====================================================
+#
+# Vectors count halves of a sample. What lies between two samples is their mean, or that of four.
+
+alloc m2_edge := bytes_repeat(0, 24 * 17)      # a block that reaches outside of the picture
+
+proc m2_outside(s, from, st, x, y, w, h, pw, ph) {
+    alloc e := m2_edge
+    alloc j := 0
+    loop j < h {
+        alloc yy := y + j
+        if yy < 0 { yy := 0 }
+        if yy >= ph { yy := ph - 1 }
+        alloc row := from + yy * st
+        alloc i := 0
+        loop i < w {
+            alloc xx := x + i
+            if xx < 0 { xx := 0 }
+            if xx >= pw { xx := pw - 1 }
+            e[j * 24 + i] := s[row + xx]
+            i += 1
+        }
+        j += 1
+    }
+    return none
+}
+
+# Bring w x h samples from s to d. `half`: 1 between two that are side by side, 2 between two of which
+# one is below the other, 3 both. `both`: the mean of that and what is there already.
+# Of eight samples at once the mean is a / 2 + b / 2, and 1 if one of them is odd. The highest bit is
+# turned round so that the sum is a number that fits.
+proc m2_bring(s, so, ss, half, d, to, ds, w, h, both) {
+    alloc top := 1 << 63
+    alloc k := 0
+    loop k < w {
+        alloc i := so + k
+        alloc o := to + k
+        alloc n := h
+        if half == 0 and not both {
+            loop n > 0 {
+                alloc v := s[i] | s[i + 1] << 8 | s[i + 2] << 16 | s[i + 3] << 24 | s[i + 4] << 32 | s[i + 5] << 40 | s[i + 6] << 48 | s[i + 7] << 56
+                d[o] := v & 255
+                d[o + 1] := v >> 8 & 255
+                d[o + 2] := v >> 16 & 255
+                d[o + 3] := v >> 24 & 255
+                d[o + 4] := v >> 32 & 255
+                d[o + 5] := v >> 40 & 255
+                d[o + 6] := v >> 48 & 255
+                d[o + 7] := v >> 56 & 255
+                i += ss
+                o += ds
+                n -= 1
+            }
+            k += 8
+            continue
+        }
+        alloc a := s[i] | s[i + 1] << 8 | s[i + 2] << 16 | s[i + 3] << 24 | s[i + 4] << 32 | s[i + 5] << 40 | s[i + 6] << 48 | s[i + 7] << 56
+        alloc ea := 0
+        alloc oa := 0
+        if half == 3 {
+            alloc c := s[i + 1] | s[i + 2] << 8 | s[i + 3] << 16 | s[i + 4] << 24 | s[i + 5] << 32 | s[i + 6] << 40 | s[i + 7] << 48 | s[i + 8] << 56
+            ea := (a & 0x00FF00FF00FF00FF) + (c & 0x00FF00FF00FF00FF)
+            oa := (a >> 8 & 0x00FF00FF00FF00FF) + (c >> 8 & 0x00FF00FF00FF00FF)
+        }
+        loop n > 0 {
+            alloc v := a
+            if half == 0 {
+                i += ss
+                if n > 1 { a := s[i] | s[i + 1] << 8 | s[i + 2] << 16 | s[i + 3] << 24 | s[i + 4] << 32 | s[i + 5] << 40 | s[i + 6] << 48 | s[i + 7] << 56 }
+            } elif half == 1 {
+                alloc c := s[i + 1] | s[i + 2] << 8 | s[i + 3] << 16 | s[i + 4] << 24 | s[i + 5] << 32 | s[i + 6] << 40 | s[i + 7] << 48 | s[i + 8] << 56
+                v := (a >> 1 & 0x7F7F7F7F7F7F7F7F | top) + (c >> 1 & 0x7F7F7F7F7F7F7F7F) + ((a | c) & 0x0101010101010101) ^ top
+                i += ss
+                if n > 1 { a := s[i] | s[i + 1] << 8 | s[i + 2] << 16 | s[i + 3] << 24 | s[i + 4] << 32 | s[i + 5] << 40 | s[i + 6] << 48 | s[i + 7] << 56 }
+            } elif half == 2 {
+                i += ss
+                a := s[i] | s[i + 1] << 8 | s[i + 2] << 16 | s[i + 3] << 24 | s[i + 4] << 32 | s[i + 5] << 40 | s[i + 6] << 48 | s[i + 7] << 56
+                v := (a >> 1 & 0x7F7F7F7F7F7F7F7F | top) + (v >> 1 & 0x7F7F7F7F7F7F7F7F) + ((a | v) & 0x0101010101010101) ^ top
+            } else {
+                i += ss
+                a := s[i] | s[i + 1] << 8 | s[i + 2] << 16 | s[i + 3] << 24 | s[i + 4] << 32 | s[i + 5] << 40 | s[i + 6] << 48 | s[i + 7] << 56
+                alloc c := s[i + 1] | s[i + 2] << 8 | s[i + 3] << 16 | s[i + 4] << 24 | s[i + 5] << 32 | s[i + 6] << 40 | s[i + 7] << 48 | s[i + 8] << 56
+                alloc eb := (a & 0x00FF00FF00FF00FF) + (c & 0x00FF00FF00FF00FF)
+                alloc ob := (a >> 8 & 0x00FF00FF00FF00FF) + (c >> 8 & 0x00FF00FF00FF00FF)
+                v := ea + eb + 0x0002000200020002 >> 2 & 0x00FF00FF00FF00FF | (oa + ob + 0x0002000200020002 >> 2 & 0x00FF00FF00FF00FF) << 8
+                ea := eb
+                oa := ob
+            }
+            if both {
+                alloc u := d[o] | d[o + 1] << 8 | d[o + 2] << 16 | d[o + 3] << 24 | d[o + 4] << 32 | d[o + 5] << 40 | d[o + 6] << 48 | d[o + 7] << 56
+                v := (u >> 1 & 0x7F7F7F7F7F7F7F7F | top) + (v >> 1 & 0x7F7F7F7F7F7F7F7F) + ((u | v) & 0x0101010101010101) ^ top
+            }
+            d[o] := v & 255
+            d[o + 1] := v >> 8 & 255
+            d[o + 2] := v >> 16 & 255
+            d[o + 3] := v >> 24 & 255
+            d[o + 4] := v >> 32 & 255
+            d[o + 5] := v >> 40 & 255
+            d[o + 6] := v >> 48 & 255
+            d[o + 7] := v >> 56 & 255
+            o += ds
+            n -= 1
+        }
+        k += 8
+    }
+    return none
+}
+
+# One plane of that: the block at (x, y) of w x h samples, moved by (mx, my) halves. (0, 0) is at `from`
+# in s, which has pw x ph samples, and at `to` in d; lines are `st` apart in both.
+proc m2_plane(s, from, d, to, st, pw, ph, x, y, w, h, mx, my, both) {
+    alloc sx := x + (mx >> 1)
+    alloc sy := y + (my >> 1)
+    alloc half := mx & 1 | (my & 1) << 1
+    if sx < 0 or sy < 0 or sx + w + (mx & 1) > pw or sy + h + (my & 1) > ph {
+        m2_outside(s, from, st, sx, sy, w + 1, h + 1, pw, ph)
+        return m2_bring(m2_edge, 0, 24, half, d, to + y * st + x, st, w, h, both)
+    }
+    return m2_bring(s, from + sy * st + sx, st, half, d, to + y * st + x, st, w, h, both)
+}
+
+# Move 16 x h samples of luma, and the chroma of them, to (x, y) of the picture that is being made. With
+# `step` 2 only every other line counts, in the picture they come from (number `which`, from line `first`
+# on) and in the one they go to (from `line` on).
+proc m2_move(which, first, line, step, x, y, h, mx, my, both) {
+    alloc st := m2_stride
+    alloc ph := (m2_down * 16) // step
+    m2_plane(m2_ys[which], first * st, m2_ys[m2_now], line * st, st * step, st, ph, x, y, 16, h, mx, my, both)
+    # half of it, towards 0
+    alloc cx := mx + (mx >> 63 & 1) >> 1
+    alloc cy := my + (my >> 63 & 1) >> 1
+    alloc ct := st >> 1
+    alloc cw := st >> 1
+    ph := ph >> 1
+    m2_plane(m2_us[which], first * ct, m2_us[m2_now], line * ct, ct * step, cw, ph, x >> 1, y >> 1, 8, h >> 1, cx, cy, both)
+    m2_plane(m2_vs[which], first * ct, m2_vs[m2_now], line * ct, ct * step, cw, ph, x >> 1, y >> 1, 8, h >> 1, cx, cy, both)
+    return none
+}
+
+# === Vectors ==================================================================
+
+# The last ones, from which the next ones are said: r * 4 + s * 2 + t, with r the first or the second of a
+# block, s before or after, t across or down (7.6.3).
+alloc m2_last_moves := list_repeat(0, 8)
+alloc m2_extra := [0, 0]       # what a block has besides that is made of both fields (7.6.3.6)
+
+proc m2_no_moves() {
+    alloc l := m2_last_moves
+    l[0] := 0
+    l[1] := 0
+    l[2] := 0
+    l[3] := 0
+    l[4] := 0
+    l[5] := 0
+    l[6] := 0
+    l[7] := 0
+    return none
+}
+
+# One half of a vector. `halved`: it counts lines of a field, but the last ones count those of a frame.
+proc m2_half_vector(at, reach, halved) {
+    alloc v := m2_look()
+    alloc e := m2_moves[v >> 22]
+    if e == 0 { raise("mpeg2: a vector that does not exist") }
+    alloc bits := e & 31
+    alloc delta := e >> 5
+    if delta != 0 {
+        alloc minus := v >> 31 - bits & 1
+        bits += 1
+        if reach > 1 {
+            alloc more := reach - 1
+            delta := (delta - 1 << more) + (v >> 32 - bits - more & (1 << more) - 1) + 1
+            bits += more
+        }
+        if minus == 1 { delta := 0 - delta }
+    }
+    m2_at := m2_at + bits
+    alloc now := (halved ? m2_last_moves[at] >> 1 : m2_last_moves[at]) + delta
+    alloc most := 16 << reach - 1
+    if now < 0 - most { now += 2 * most }
+    if now >= most { now -= 2 * most }
+    m2_last_moves[at] := halved ? now * 2 : now
+    return now
+}
+
+alloc m2_x := 0                # the vector that was read last
+alloc m2_y := 0
+
+proc m2_vector(r, s, halved, extra) {
+    alloc at := r * 4 + s * 2
+    alloc full := m2_full[s]
+    m2_x := m2_half_vector(at, m2_reach[s * 2], false) << full
+    if extra { m2_extra[0] := m2_small() }
+    m2_y := m2_half_vector(at + 1, m2_reach[s * 2 + 1], halved) << full
+    if extra { m2_extra[1] := m2_small() }
+    return none
+}
+# -1, 0 or 1
+proc m2_small() {
+    if m2_take(1) == 0 { return 0 }
+    return m2_take(1) == 0 ? 1 : -1
+}
+
+# Which picture is the field `parity` of the one before or after (s) in? For the second field of a frame that
+# others may be built from, the last field is the first one of this frame.
+proc m2_from(s, parity) {
+    if s == 1 { return m2_after }
+    if m2_second and m2_kind != 3 and parity != m2_part - 1 { return m2_now }
+    return m2_before
+}
+
+# Read the vectors of a block, one direction (s) or the other, and move what they say. `way` is the kind of
+# it, 2 for all as one, 1 by fields, 3 from both fields; in a field 1 is all as one, 2 upper and lower half.
+proc m2_direction(s, way, x, y, both) {
+    if m2_part == 0 {
+        if way == 2 {
+            m2_vector(0, s, false, false)
+            m2_last_moves[4 + s * 2] := m2_last_moves[s * 2]
+            m2_last_moves[5 + s * 2] := m2_last_moves[1 + s * 2]
+            return m2_move(m2_from(s, 0), 0, 0, 1, x, y, 16, m2_x, m2_y, both)
+        }
+        if way == 1 {
+            for r in 0..2 {
+                alloc parity := m2_take(1)
+                m2_vector(r, s, true, false)
+                m2_move(m2_from(s, 0), parity, r, 2, x, y >> 1, 8, m2_x, m2_y, both)
+            }
+            return none
+        }
+        m2_vector(0, s, true, true)
+        m2_last_moves[4 + s * 2] := m2_last_moves[s * 2]
+        m2_last_moves[5 + s * 2] := m2_last_moves[1 + s * 2]
+        alloc vx := m2_x
+        alloc vy := m2_y
+        for r in 0..2 {
+            m2_move(m2_from(s, 0), r, r, 2, x, y >> 1, 8, vx, vy, false)
+            # the other field was one field ago, or three
+            alloc far := (r == 0) == m2_top_first ? 1 : 3
+            alloc ox := vx * far
+            alloc oy := vy * far
+            ox := (ox + (ox > 0 ? 1 : 0) >> 1) + m2_extra[0]
+            oy := (oy + (oy > 0 ? 1 : 0) >> 1) + m2_extra[1] + (r == 0 ? -1 : 1)
+            m2_move(m2_from(s, 0), 1 - r, r, 2, x, y >> 1, 8, ox, oy, true)
+        }
+        return none
+    }
+    alloc own := m2_part - 1
+    if way == 1 {
+        alloc parity := m2_take(1)
+        m2_vector(0, s, false, false)
+        m2_last_moves[4 + s * 2] := m2_last_moves[s * 2]
+        m2_last_moves[5 + s * 2] := m2_last_moves[1 + s * 2]
+        return m2_move(m2_from(s, parity), parity, own, 2, x, y, 16, m2_x, m2_y, both)
+    }
+    if way == 2 {
+        for r in 0..2 {
+            alloc parity := m2_take(1)
+            m2_vector(r, s, false, false)
+            m2_move(m2_from(s, parity), parity, own, 2, x, y + 8 * r, 8, m2_x, m2_y, both)
+        }
+        return none
+    }
+    m2_vector(0, s, false, true)
+    m2_last_moves[4 + s * 2] := m2_last_moves[s * 2]
+    m2_last_moves[5 + s * 2] := m2_last_moves[1 + s * 2]
+    m2_move(m2_from(s, own), own, own, 2, x, y, 16, m2_x, m2_y, false)
+    alloc ox := (m2_x + (m2_x > 0 ? 1 : 0) >> 1) + m2_extra[0]
+    alloc oy := (m2_y + (m2_y > 0 ? 1 : 0) >> 1) + m2_extra[1] + (own == 0 ? -1 : 1)
+    return m2_move(m2_from(s, 1 - own), 1 - own, own, 2, x, y, 16, ox, oy, true)
+}
+
+# The same as in the picture before, at the same place.
+proc m2_stay(x, y) {
+    if m2_part == 0 { return m2_move(m2_from(0, 0), 0, 0, 1, x, y, 16, 0, 0, false) }
+    alloc own := m2_part - 1
+    return m2_move(m2_from(0, own), own, own, 2, x, y, 16, 0, 0, false)
+}
+
+# A block that the film leaves out is moved like the last one.
+proc m2_left_out(what, x, y) {
+    if m2_kind == 2 {
+        m2_no_moves()
+        return m2_stay(x, y)
+    }
+    if m2_kind == 1 or what & 6 == 0 { raise("mpeg2: a block is missing") }
+    alloc step := m2_part == 0 ? 1 : 2
+    alloc own := m2_part == 0 ? 0 : m2_part - 1
+    for s in 0..2 {
+        if what & 2 << s != 0 {
+            alloc full := m2_full[s]
+            m2_move(m2_from(s, own), own, own, step, x, y, 16, m2_last_moves[s * 2] << full, m2_last_moves[1 + s * 2] << full, s == 1 and what & 2 != 0)
+        }
+    }
+    return none
+}
+
+# === Slices ===================================================================
+
+alloc m2_means := [0, 0, 0]    # the last ones of Y, U and V
+
+# A block that stands alone: its mean is said as the difference to the last one.
+proc m2_alone(d, to, step, plane, scale) {
+    alloc v := m2_look()
+    alloc e := plane == 0 ? m2_luma_sizes[v >> 23] : m2_chroma_sizes[v >> 22]
+    alloc bits := e & 31
+    alloc size := e >> 5
+    if size > 0 {
+        alloc rest := v >> 32 - bits - size & (1 << size) - 1
+        if rest >> size - 1 == 0 { rest := rest + 1 - (1 << size) }
+        m2_means[plane] := m2_means[plane] + rest
+    }
+    m2_at := m2_at + bits + size
+    alloc mean := m2_means[plane] << 3 - m2_precision
+    if mean < 0 or mean > 2047 { raise("mpeg2: a mean that cannot be") }
+    alloc seen := m2_other_codes ? m2_numbers_of(m2_short_other, m2_long_other, true, mean, scale) : m2_numbers_of(m2_short_intra, m2_long_intra, true, mean, scale)
+    return m2_turn(d, to, step, 0, seen)
+}
+
+# The slice that begins at m2_at, of row `row`.
+proc m2_slice(row) {
+    alloc rows := m2_part == 0 ? m2_down : m2_down >> 1
+    alloc across := m2_across
+    alloc last := across * rows
+    alloc step := m2_part == 0 ? 1 : 2
+    alloc line := m2_part == 2 ? 1 : 0
+    alloc st := m2_stride
+    alloc ct := st >> 1
+    alloc ys := m2_ys[m2_now]
+    alloc us := m2_us[m2_now]
+    alloc vs := m2_vs[m2_now]
+    alloc end := m2_n * 8
+    alloc scale := m2_scale(m2_take(5))
+    loop m2_take(1) == 1 { m2_at := m2_at + 8 }
+    m2_no_moves()
+    alloc middle := 128 << m2_precision
+    m2_means[0] := middle
+    m2_means[1] := middle
+    m2_means[2] := middle
+    alloc at := row * across - 1
+    alloc begun := false
+    alloc what := 0
+    loop true {
+        alloc v := m2_look()
+        if v < 512 {
+            if not begun { raise("mpeg2: an empty slice") }
+            return none
+        }
+        if m2_at > end { raise("mpeg2: a slice without an end") }
+        # how many blocks further
+        alloc go := 0
+        alloc e := m2_addresses[v >> 21]
+        loop e >> 5 > 33 {
+            m2_at := m2_at + 11
+            if e >> 5 == 34 { go += 33 } elif not m2_old { raise("mpeg2: a code that does not exist") }
+            if go > last { raise("mpeg2: outside of the picture") }
+            e := m2_addresses[m2_look() >> 21]
+        }
+        if e == 0 { raise("mpeg2: a code that does not exist") }
+        m2_at := m2_at + (e & 31)
+        go += e >> 5
+        if at + go >= last { raise("mpeg2: outside of the picture") }
+        if begun and go > 1 {
+            m2_means[0] := middle
+            m2_means[1] := middle
+            m2_means[2] := middle
+            loop go > 1 {
+                at += 1
+                m2_left_out(what, at % across * 16, at // across * 16)
+                m2_there[at] := 1
+                go -= 1
+            }
+        }
+        at += go
+        begun := true
+        alloc x := at % across * 16
+        alloc y := at // across * 16
+
+        v := m2_look()
+        e := m2_kinds[(m2_kind - 1) * 64 + (v >> 26)]
+        if e == 0 { raise("mpeg2: a block of no kind") }
+        m2_at := m2_at + (e & 31)
+        what := e >> 5
+        alloc way := m2_part == 0 ? 2 : 1
+        if what & 6 != 0 and not (m2_part == 0 and m2_no_choice) {
+            way := m2_take(2)
+            if way == 0 { raise("mpeg2: moved in no way") }
+        }
+        alloc by_fields := m2_part == 0 and not m2_no_choice and what & 24 != 0 and m2_take(1) == 1
+        if what & 1 == 1 { scale := m2_scale(m2_take(5)) }
+
+        # where its blocks are: four of luma, of which the lower two are the other lines if it is by fields
+        alloc yo := (line + y * step) * st + x
+        alloc co := (line + (y >> 1) * step) * ct + (x >> 1)
+        alloc jump := by_fields ? 2 * st : step * st
+        alloc lower := by_fields ? st : 8 * step * st
+        alloc jump2 := step * ct
+        if what & 16 != 0 {
+            if m2_vectors_too {
+                if m2_part != 0 { m2_at := m2_at + 1 }         # which field
+                m2_vector(0, 0, false, false)
+                m2_last_moves[4] := m2_last_moves[0]
+                m2_last_moves[5] := m2_last_moves[1]
+                m2_at := m2_at + 1
+            } else { m2_no_moves() }
+            m2_alone(ys, yo, jump, 0, scale)
+            m2_alone(ys, yo + 8, jump, 0, scale)
+            m2_alone(ys, yo + lower, jump, 0, scale)
+            m2_alone(ys, yo + lower + 8, jump, 0, scale)
+            m2_alone(us, co, jump2, 1, scale)
+            m2_alone(vs, co, jump2, 2, scale)
+            m2_there[at] := 1
+            continue
+        }
+        m2_means[0] := middle
+        m2_means[1] := middle
+        m2_means[2] := middle
+        if what & 6 == 0 {
+            m2_no_moves()
+            m2_stay(x, y)
+        } else {
+            if what & 2 != 0 { m2_direction(0, way, x, y, false) }
+            if what & 4 != 0 {
+                if way == 3 { raise("mpeg2: moved in no way") }
+                m2_direction(1, way, x, y, what & 2 != 0)
+            }
+        }
+        if what & 8 != 0 {
+            e := m2_patterns[m2_look() >> 23]
+            if e >> 5 == 0 { raise("mpeg2: a code that does not exist") }
+            m2_at := m2_at + (e & 31)
+            alloc pattern := e >> 5
+            if pattern & 32 != 0 { m2_turn(ys, yo, jump, 1, m2_numbers_of(m2_short, m2_long, false, 0, scale)) }
+            if pattern & 16 != 0 { m2_turn(ys, yo + 8, jump, 1, m2_numbers_of(m2_short, m2_long, false, 0, scale)) }
+            if pattern & 8 != 0 { m2_turn(ys, yo + lower, jump, 1, m2_numbers_of(m2_short, m2_long, false, 0, scale)) }
+            if pattern & 4 != 0 { m2_turn(ys, yo + lower + 8, jump, 1, m2_numbers_of(m2_short, m2_long, false, 0, scale)) }
+            if pattern & 2 != 0 { m2_turn(us, co, jump2, 1, m2_numbers_of(m2_short, m2_long, false, 0, scale)) }
+            if pattern & 1 != 0 { m2_turn(vs, co, jump2, 1, m2_numbers_of(m2_short, m2_long, false, 0, scale)) }
+        }
+        m2_there[at] := 1
+    }
+}
+
+proc m2_scale(code) {
+    if code == 0 { raise("mpeg2: a scale of 0") }
+    return m2_other_scales ? SCALES[code] : 2 * code
+}
+
+# === Heads ====================================================================
+
+# 64 weights, in their order in the film.
+proc read_weights(from) {
+    for i in 0..64 {
+        alloc w := m2_take(8)
+        if w == 0 { fail("a weight of 0") }
+        m2_weights[from + ZIGZAG[i]] := w
+    }
+    return none
+}
+
+# The size in blocks changes: all pictures go.
+proc sized() {
+    alloc across := m2_width + 15 >> 4
+    alloc down := m2_whole ? m2_height + 15 >> 4 : (m2_height + 31 >> 5) * 2
+    if across == m2_across and down == m2_down { return none }
+    m2_across := across
+    m2_down := down
+    m2_stride := across * 16
+    m2_there := bytes_repeat(0, across * down)
+    m2_making := false
+    return clear_pictures()
+}
+
+proc plain_weights() {
+    for i in 0..64 {
+        m2_weights[i] := int(INTRA_WEIGHTS[i])
+        m2_weights[64 + i] := 16
+    }
+    return none
+}
+
+# What stands before pictures: m2_at is behind the byte of the start code.
+proc read_sequence() {
+    alloc w := m2_take(12)
+    alloc h := m2_take(12)
+    if w == 0 or h == 0 { fail("a picture without a size") }
+    m2_width := int(w)
+    m2_height := int(h)
+    m2_shape := m2_take(4)
+    m2_at := m2_at + 4 + 18 + 1 + 10 + 1
+    plain_weights()
+    if m2_take(1) == 1 { read_weights(0) }
+    if m2_take(1) == 1 { read_weights(64) }
+    # MPEG-1, until an extension follows
+    m2_old := true
+    m2_whole := true
+    return none
+}
+
+proc read_extension() {
+    alloc kind := m2_take(4)
+    if kind == 1 and m2_width > 0 {
+        m2_at := m2_at + 8
+        m2_old := false
+        m2_whole := m2_take(1) == 1
+        if m2_take(2) != 1 { fail("only films with 4:2:0 colours can be read") }
+        m2_width := m2_width & 4095 | m2_take(2) << 12
+        m2_height := m2_height & 4095 | m2_take(2) << 12
+    } elif kind == 2 {
+        m2_at := m2_at + 3
+        if m2_take(1) == 1 {
+            m2_primaries := m2_take(8)
+            m2_curve := m2_take(8)
+            m2_colours := m2_take(8)
+        }
+    } elif kind == 3 {
+        if m2_take(1) == 1 { read_weights(0) }
+        if m2_take(1) == 1 { read_weights(64) }
+    } elif kind == 5 or kind == 9 or kind == 10 {
+        fail("films in several layers cannot be read")
+    } elif kind == 8 {
+        for i in 0..4 { m2_reach[i] := int(m2_take(4)) }
+        m2_precision := int(m2_take(2))
+        m2_part := m2_take(2)
+        if m2_part == 0 { fail("a picture that is neither a frame nor a field") }
+        m2_part := m2_part == 3 ? 0 : m2_part
+        m2_top_first := m2_take(1) == 1
+        m2_no_choice := m2_take(1) == 1
+        m2_vectors_too := m2_take(1) == 1
+        m2_other_scales := m2_take(1) == 1
+        m2_other_codes := m2_take(1) == 1
+        m2_scan := m2_take(1) == 1 ? UPRIGHT : ZIGZAG
+        m2_repeat := m2_take(1) == 1
+        m2_at := m2_at + 1
+        m2_one_moment := m2_take(1) == 1
+    }
+    return none
+}
+
+proc read_picture() {
+    m2_at := m2_at + 10
+    m2_kind := int(m2_take(3))
+    m2_at := m2_at + 16
+    if m2_kind < 1 or m2_kind > 3 { fail("a picture of a kind that nobody uses") }
+    # in MPEG-1 this is all; what an extension says takes its place
+    if m2_kind > 1 {
+        m2_full[0] := int(m2_take(1))
+        m2_reach[0] := int(m2_take(3))
+        m2_reach[1] := int(m2_reach[0])
+    }
+    if m2_kind == 3 {
+        m2_full[1] := int(m2_take(1))
+        m2_reach[2] := int(m2_take(3))
+        m2_reach[3] := int(m2_reach[2])
+    }
+    m2_precision := 0
+    m2_part := 0
+    m2_no_choice := true
+    m2_vectors_too := false
+    m2_other_scales := false
+    m2_other_codes := false
+    m2_scan := ZIGZAG
+    m2_one_moment := true
+    m2_top_first := true
+    return none
+}
+
+# === Pictures =================================================================
+
+alloc m2_making := false       # is there a picture that is not finished?
+alloc m2_had := 0              # which field of it came first, 0 if all of it came
+alloc m2_alone_field := false  # the other one has not come
+
+# The heads of a picture have been read: it begins.
+proc begin_picture() {
+    if m2_width * m2_height > LARGEST { fail("the picture is too large") }
+    sized()
+    if m2_old { m2_whole := true } else {
+        m2_full[0] := 0
+        m2_full[1] := 0
+    }
+    for i in 0..(m2_kind == 3 ? 4 : m2_kind == 2 ? 2 : 0) {
+        if m2_reach[i] < 1 or m2_reach[i] > 9 { fail("vectors that go nowhere") }
+    }
+    if m2_whole and m2_part != 0 { fail("a field in a film without fields") }
+    m2_second := m2_making and m2_had != 0 and m2_part != 0 and m2_part != m2_had
+    if not m2_second {
+        # two frames in a packet: only the last one can be shown
+        if m2_making {
+            finish_picture()
+            m2_pictures[m2_now].hold := 0
+        }
+        m2_now := room()
+        m2_making := true
+        m2_had := m2_part
+        m2_alone_field := m2_part != 0
+        if m2_kind != 3 {
+            # the last one that others are built from is now the one before
+            m2_before := m2_after
+        }
+        alloc pic := m2_pictures[m2_now]
+        pic.kind := m2_kind
+        pic.fields := m2_part != 0 ? m2_part : m2_one_moment ? 0 : m2_top_first ? 1 : 2
+    }
+    if m2_second { m2_alone_field := false }
+    # one that needs others which are not there. The second field of the first frame may do with the first one.
+    if m2_kind != 1 and m2_before < 0 {
+        if m2_kind == 3 or not m2_second { went_wrong("mpeg2: the picture before is missing") }
+        m2_before := m2_grey()
+    }
+    if m2_kind == 3 and m2_after < 0 {
+        went_wrong("mpeg2: the picture after is missing")
+        m2_after := m2_before
+    }
+    m2_order(m2_scan)
+    alloc there := m2_there
+    for i in 0..length(there) { there[i] := 0 }
+    return none
+}
+
+# A picture in the place of one that is missing.
+proc m2_grey() {
+    alloc at := room()
+    alloc size := m2_stride * m2_down * 16
+    m2_ys[at] := bytes_repeat(128, size)
+    m2_us[at] := bytes_repeat(128, size >> 2)
+    m2_vs[at] := bytes_repeat(128, size >> 2)
+    m2_pictures[at] := {y: m2_ys[at], u: m2_us[at], v: m2_vs[at], hold: 0, fields: 0, kind: 0}
+    return at
+}
+
+# All slices of a field or a frame have been read. What did not come is taken from the picture before.
+proc end_field() {
+    alloc many := m2_part == 0 ? m2_across * m2_down : m2_across * m2_down >> 1
+    alloc missing := 0
+    for i in 0..many {
+        if m2_there[i] == 0 {
+            missing += 1
+            if m2_before >= 0 { m2_stay(i % m2_across * 16, i // m2_across * 16) } else { m2_blank(i % m2_across * 16, i // m2_across * 16) }
+        }
+    }
+    if missing > 0 { went_wrong(f"mpeg2: {missing} blocks are missing") }
+    return none
+}
+proc m2_blank(x, y) {
+    alloc step := m2_part == 0 ? 1 : 2
+    alloc line := m2_part == 2 ? 1 : 0
+    alloc st := m2_stride * step
+    alloc o := (line * m2_stride) + y * st + x
+    m2_flat(m2_ys[m2_now], o, st, 0, 128)
+    m2_flat(m2_ys[m2_now], o + 8, st, 0, 128)
+    m2_flat(m2_ys[m2_now], o + 8 * st, st, 0, 128)
+    m2_flat(m2_ys[m2_now], o + 8 * st + 8, st, 0, 128)
+    alloc ct := st >> 1
+    alloc p := line * (m2_stride >> 1) + (y >> 1) * ct + (x >> 1)
+    m2_flat(m2_us[m2_now], p, ct, 0, 128)
+    return m2_flat(m2_vs[m2_now], p, ct, 0, 128)
+}
+
+# Both fields are there, or no other will come.
+proc finish_picture() {
+    m2_making := false
+    if m2_pictures[m2_now].kind != 3 { m2_after := m2_now }
+    if m2_alone_field {
+        went_wrong("mpeg2: a field without the other")
+        alloc from := m2_had - 1
+        for line in 0..m2_down * 8 {
+            alloc at := 2 * line * m2_stride
+            bytes_copy(m2_ys[m2_now], at + from * m2_stride, m2_ys[m2_now], at + (1 - from) * m2_stride, m2_stride)
+            if line & 1 == 0 {
+                at := line * (m2_stride >> 1)
+                alloc long := m2_stride >> 1
+                bytes_copy(m2_us[m2_now], at + from * long, m2_us[m2_now], at + (1 - from) * long, long)
+                bytes_copy(m2_vs[m2_now], at + from * long, m2_vs[m2_now], at + (1 - from) * long, long)
+            }
+        }
+    }
+    return none
+}
+
+# === For those who use it =====================================================
+
+proc load(data) {
+    alloc n := length(data)
+    if length(m2_b) < n + 64 { m2_b := bytes_repeat(0, 2 * n + 64) }
+    bytes_copy(data, 0, m2_b, 0, n)
+    for i in 0..64 { m2_b[n + i] := 0 }
+    m2_n := n
+    return n
+}
+
+proc set_config(config) {
+    m2_make_ready()
+    alloc n := load(config)
+    alloc p := m2_start(m2_b, 0, n)
+    loop p < n {
+        m2_at := (p + 4) * 8
+        if m2_b[p + 3] == 0xB3 { read_sequence() } elif m2_b[p + 3] == 0xB5 { read_extension() }
+        p := m2_start(m2_b, p + 3, n)
+    }
+    return none
+}
+
+proc reset() {
+    clear_pictures()
+    m2_making := false
+    m2_had := 0
+    m2_wrong := ""
+    m2_width := 0
+    m2_height := 0
+    m2_old := true
+    m2_whole := true
+    m2_colours := 2
+    m2_curve := 2
+    m2_primaries := 2
+    return plain_weights()
+}
+
+proc decode(data) {
+    m2_make_ready()
+    alloc n := load(data)
+    alloc b := m2_b
+    if m2_making {
+        # the last packet ended with an error, and nobody got this picture
+        m2_pictures[m2_now].hold := 0
+        m2_making := false
+    }
+    alloc begun := false       # have slices of this field come?
+    alloc headed := false      # has the head of a picture come, of which no slice has been read?
+    alloc p := m2_start(b, 0, n)
+    loop p < n {
+        alloc kind := b[p + 3]
+        m2_at := (p + 4) * 8
+        if kind > 0 and kind < 0xB0 {
+            if headed {
+                begin_picture()
+                headed := false
+                begun := true
+            }
+            if begun {
+                alloc row := kind - 1
+                if m2_height > 2800 { row += m2_take(3) << 7 }
+                try {
+                    if row >= (m2_part == 0 ? m2_down : m2_down >> 1) { raise("mpeg2: outside of the picture") }
+                    m2_slice(row)
+                } except e {
+                    went_wrong(f"{e}")
+                    m2_clean()
+                }
+            }
+        } else {
+            if begun and (kind == 0 or kind == 0xB3 or kind == 0xB8) {
+                end_field()
+                begun := false
+            }
+            if kind == 0 {
+                headed := false
+                if m2_width == 0 { fail("a picture, but nobody said how large it is") }
+                read_picture()
+                headed := true
+            } elif kind == 0xB3 { read_sequence() } elif kind == 0xB5 and not begun { read_extension() }
+        }
+        p := m2_start(b, p + 3, n)
+    }
+    if begun { end_field() }
+    if not m2_making { return false }
+    finish_picture()
+    return m2_pictures[m2_now]
+}
+
+# After an error something may be left of a block.
+proc m2_clean() {
+    for i in 0..32 { m2_c[i] := 0 }
+    return none
+}
+
+# Is this a picture that no other is built from? Its first head says it, or that of its first field.
+proc droppable(data) {
+    for i in 0..length(data) - 5 {
+        if data[i] == 0 and data[i + 1] == 0 and data[i + 2] == 1 and data[i + 3] == 0 { return data[i + 5] >> 3 & 7 == 3 }
+    }
+    return false
+}
+
+proc info() {
+    if m2_width == 0 { fail("nobody said yet how large the pictures are") }
+    return {
+        width: m2_width, height: m2_height,
+        coded_width: (m2_width + 15 >> 4) * 16,
+        crop_left: 0, crop_top: 0,
+        pixel: m2_old ? streams.old_shape_of(m2_shape) : streams.shape_of(m2_shape, m2_width, m2_height),
+        colours: m2_colours, curve: m2_curve, primaries: m2_primaries,
+        full: false
+    }
+}
