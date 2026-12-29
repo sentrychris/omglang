@@ -170,7 +170,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `tools/bluetooth/` | Keyboards and mice on Bluetooth, as a program: the adapter, HCI, pairing, HID |
 | `tools/wifi/` | Wireless networks, as a program: the adapter, 802.11, WPA2 and WPA3 |
 | `tools/` | Other large programs in OMG: HTTP server, SQL database, video player, readers for music files (`tools/audio`), web browser with its own JavaScript engine and TLS, the `nano` editor |
-| `docs/` | The human manual, numbered `01` to `12`; `docs/adr/` decisions, `docs/engineering/` dated notes |
+| `docs/` | The human manual, numbered `01` to `12`; `docs/spec/` the rules of the language, `docs/adr/` decisions, `docs/engineering/` dated notes |
 | `benchmarks/` | Two runners, 14 programs and a set of micro-benchmarks, and results worth keeping |
 | `ROADMAP.md`, `BACKLOG.md`, `STATUS.md`, `ARCHITECTURE.md`, `CHANGELOG.md` | The [engineering records](docs/adr/0001-engineering-records.md) |
 | `rust/` | Frozen Rust runtime. Do not touch |
@@ -199,7 +199,8 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
   `bin: rebuild with <what>`.
 - Main's history is linear. Rebase, do not merge.
 - Behaviour changes need a test, normally a case in
-  `tests/conformance/` that runs on every back end.
+  `tests/conformance/` that runs on every back end. A change to the
+  language changes its rule in `docs/spec/`, with the example, too.
 - When you change something these pages describe, update the page in
   the same change.
 - **Agent Dashboard activity logging:** Follow
