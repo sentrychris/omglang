@@ -13,6 +13,8 @@
 #     v.set_text(page, text, links)
 #     v.set_fields(list)                   # what can be filled in, as read.omg tells it
 #     v.filled(m)                          # these say something else now
+#     v.set_notes(list)                    # what readers have written on it
+#     v.set_tool("ink", 0xD02020, 2.0)     # what the next press on a page makes
 
 import "../../draw/canvas.omg" as canvas
 import "../../lang/say.omg" as say
@@ -23,6 +25,7 @@ import "../../ui/lists.omg" as lists
 import "../../ui/scroll.omg" as scroll
 import "../../ui/theme.omg" as theme
 import "fields.omg" as fields
+import "notes.omg" as notes
 
 # The sizes that zooming goes through, 1 being that of the paper.
 alloc STEPS := [0.1, 0.15, 0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0]
@@ -127,6 +130,11 @@ class Paper extends scroll.Rolling {
     alloc on_over := none          # proc(to or none), a link under the pointer
     alloc on_text := none          # proc(page): its text is needed
     alloc on_fill := none          # proc(serial, field, value) -> false for "no": see fill()
+    alloc on_note := none          # proc(serial, what) -> false for "no": see send()
+    alloc on_open := none          # proc(note): somebody wants to read it
+    alloc on_sheet := none         # proc(page, x, y): a new sheet is to be put there
+    alloc on_sign := none          # proc(where): a signature, see sign.omg
+    alloc on_tool := none          # proc(): it is another one now, or another note is chosen
 
     proc init() {
         super.init()
@@ -158,14 +166,44 @@ class Paper extends scroll.Rolling {
         self.spent := []           # those that were, until the page is drawn anew
         self.now := -1             # the last field that had the keyboard
         self.serial := 0
-        self.pending := []         # [serial, page] of what was filled in and is not answered yet
+        self.pending := []         # [serial, page, id, value] of what was filled in and is not answered yet; id is -1 for notes
         self.passing := none       # the button went down on this one
+        self.notes := {}           # id: a note, as read.omg tells it
+        self.notes_on := {}        # page: those on it
+        self.picked := -1          # the one that is chosen
+        self.grabbed := none       # {note, x, y, by: how far it is dragged, in pixels}
+        self.touched := none       # marked text on which the button went down
+        self.tool := ""            # "note", "text", "ink" or "sign"
+        self.beside := none        # the end of the text that was marked when it was chosen
+        self.pen_color := 0            # that it writes in,
+        self.pen_wide := 2.0           # and how wide its line is, in points
+        self.stroke := none        # {page, line, color, wide, serial}: what is being drawn,
+        self.strokes := []         # and what the page does not show yet
+        self.drawing := none       # {page, id}: the note that the next line belongs to
+    }
+
+    # What a note says, or the text that it marks: "" while that is not known.
+    proc said(n) { return n.says == "" and has_key(self.quotes, n.id) ? self.quotes[n.id] : n.says }
+    proc is_unread(n) { return n.kind in notes.OVER_TEXT and n.says == "" and not has_key(self.quotes, n.id) }
+    # The text of a page is here: what do the notes on it mark?
+    proc learn(page) {
+        alloc t := self.text_of(page)
+        if t == none or not has_key(self.notes_on, page) { return false }
+        alloc new := false
+        for n in self.notes_on[page] {
+            if self.is_unread(n) {
+                self.quotes[n.id] := t.inside(n.boxes)
+                new := true
+            }
+        }
+        return new
     }
 
     # --- the document ---
 
     proc set_document(sizes) {
         self.set_fields([])
+        self.set_notes([])
         self.sizes := sizes
         self.pics := {}
         self.bytes := 0
@@ -607,7 +645,8 @@ class Paper extends scroll.Rolling {
     }
     # What the pictures of a page show in this box, in points, is no longer right.
     proc renew(page, box) {
-        alloc now := {pair[0]: pair[1] for pair in self.pieces(page, none)}
+        # without a place for pages none of them is one of now
+        alloc now := page < length(self.places) ? {pair[0]: pair[1] for pair in self.pieces(page, none)} : {}
         alloc p := self.turned(page, box[0], box[1])
         alloc q := self.turned(page, box[2], box[3])
         # the edge of a field may lie half outside of it
@@ -795,10 +834,11 @@ class Paper extends scroll.Rolling {
     proc go_into(f) {
         if self.pen != none and self.pen.field.id == f.id { return self.win.set_focus(self.pen) }
         self.settle()
+        self.pick(-1)
         for g in self.spent { if g.field.id == f.id { self.remove(g) } }
         self.spent := [g for g in self.spent if g.field.id != f.id]
         alloc k := fields.over(f)
-        self.now := f.id
+        if not has_key(f, "note") { self.now := f.id }
         self.pen := k
         self.kids := [*self.spent, k, self.bar, self.bar_x]
         k.attach(self.win, self)
@@ -814,7 +854,7 @@ class Paper extends scroll.Rolling {
         self.pen := none
         self.passing := none
         alloc v := k.given()
-        if v != none { self.fill(k.field, v) }
+        if v != none { if has_key(k.field, "note") { self.write(k.field, v) } else { self.fill(k.field, v) } }
         k.spent := true
         k.focusable := false
         if k is fields.Mark or not self.is_due(k.field.page) { self.remove(k) } else { append(self.spent, k) }
@@ -842,8 +882,9 @@ class Paper extends scroll.Rolling {
     proc fill(f, value) {
         self.serial += 1
         if self.on_fill == none or self.on_fill(self.serial, f, value) == false { return false }
-        append(self.pending, [self.serial, f.page])
+        append(self.pending, [self.serial, f.page, f.id, value])
         f.value := value
+        if f.kind == "text" { f.said := "" }
         if f.kind == "choice" { f.said := type_of(value) == 4 ? value : length(value) > 0 ? f.options[value[0]] : "" }
         if f.kind == "choice" and type_of(value) == 4 { f.value := [] }
         return true
@@ -853,6 +894,7 @@ class Paper extends scroll.Rolling {
 
     # The answer: these say something else now. Returns the pages that they are on.
     proc filled(m) {
+        alloc asked := [p for p in self.pending if p[0] == m.serial]
         self.pending := [p for p in self.pending if p[0] != m.serial]
         alloc pages := []
         for [id, value, said] in m.fields {
@@ -863,17 +905,33 @@ class Paper extends scroll.Rolling {
             self.renew(f.page, f.box)
             if self.pen != none and self.pen.field.id == id { self.pen.renew() }
         }
+        for [page, list] in m.notes {
+            self.take_notes(page, list)
+            if not page in pages { append(pages, page) }
+        }
+        for [page, box] in m.areas { self.renew(page, box) }
+        for s in self.strokes { if s.serial == m.serial { s.told := true } }
         # what is written on them is to be read anew
         for i in pages { if has_key(self.texts, i) { dict_delete(self.texts, i) } }
         self.sweep()
         self.damage()
         if self.on_need != none { self.on_need() }
+        # Something that does not belong there: it is still to be seen, for whoever has gone nowhere else.
+        if m.wrong != none and length(asked) > 0 and self.pen == none and self.tool == "" and self.win.focused != none and self.win.focused.id == self.id {
+            alloc typed := asked[0][3]
+            self.go_into(self.fields[asked[0][2]])
+            if self.pen != none { self.pen.refused(typed) }
+        }
         return pages
     }
     # Bring one into sight without going to it.
     proc show_field(id) {
         alloc f := self.fields[id]
-        alloc b := self.placed(f.page, f.box)
+        return self.show_area(f.page, f.box)
+    }
+    proc show_area(page, box) {
+        if page >= length(self.places) { return none }
+        alloc b := self.placed(page, box)
         alloc r := self.win.turned_rect([b[0], b[1], b[2] - b[0], b[3] - b[1]])
         return self.reveal(r[0], r[1], r[0] + r[2], r[1] + r[3])
     }
@@ -886,6 +944,7 @@ class Paper extends scroll.Rolling {
     }
     # Widgets that nobody needs any more: the page shows what they said.
     proc sweep() {
+        if length(self.strokes) > 0 { self.strokes := [s for s in self.strokes if not s.told or self.is_due(s.page)] }
         if length(self.spent) == 0 { return none }
         alloc rest := []
         for k in self.spent { if self.is_due(k.field.page) { append(rest, k) } else { self.remove(k) } }
@@ -902,7 +961,7 @@ class Paper extends scroll.Rolling {
             alloc w := core.most_of(b[2] - b[0], lw)
             alloc h := core.most_of(b[3] - b[1], lh)
             # too small to write in: it grows downwards, and to both sides if there is room
-            alloc r := self.win.turned_rect([w == b[2] - b[0] ? b[0] : core.most_of(self.sight()[0], (b[0] + b[2] - w) // 2), b[1] + (b[3] - b[1] - h) // 2, w, h])
+            alloc r := self.win.turned_rect(has_key(k.field, "note") ? [b[0], b[1], w, h] : [w == b[2] - b[0] ? b[0] : core.most_of(self.sight()[0], (b[0] + b[2] - w) // 2), b[1] + (b[3] - b[1] - h) // 2, w, h])
             if r != [k.x, k.y, k.w, k.h] { k.put(r[0], r[1], r[2], r[3]) }
         }
         return none
@@ -931,6 +990,256 @@ class Paper extends scroll.Rolling {
         i += by
         loop i >= 0 and i < n and not self.fields[i].open { i += by }
         return i < 0 or i >= n ? none : self.fields[i]
+    }
+
+    # --- notes ---
+
+    proc set_notes(list) {
+        self.notes := {}
+        self.notes_on := {}
+        self.quotes := {}
+        self.picked := -1
+        self.grabbed := none
+        self.touched := none
+        self.stroke := none
+        self.strokes := []
+        self.drawing := none
+        for n in list {
+            self.notes[n.id] := n
+            if not has_key(self.notes_on, n.page) { self.notes_on[n.page] := [] }
+            append(self.notes_on[n.page], n)
+        }
+        self.damage()
+        return none
+    }
+    # These are all that are on the page now.
+    proc take_notes(page, list) {
+        for n in has_key(self.notes_on, page) ? self.notes_on[page] : [] { dict_delete(self.notes, n.id) }
+        for n in list { self.notes[n.id] := n }
+        self.notes_on[page] := list
+        self.learn(page)
+        if self.picked >= 0 and not has_key(self.notes, self.picked) { self.pick(-1) }
+        if self.drawing != none and self.drawing.page == page and self.drawing.id < 0 {
+            for n in list { if n.kind == "ink" and n.id > self.drawing.id { self.drawing.id := n.id } }
+        }
+        if self.drawing != none and self.drawing.id >= 0 and not has_key(self.notes, self.drawing.id) { self.drawing := none }
+        return none
+    }
+    proc all_notes() {
+        alloc out := []
+        for i in 0..length(self.sizes) { if has_key(self.notes_on, i) { for n in self.notes_on[i] { append(out, n) } } }
+        return out
+    }
+    # The uppermost of those at a place, or none.
+    proc note_at(x, y) {
+        alloc u := self.under(x, y)
+        if u == none or not has_key(self.notes_on, u[0]) { return none }
+        alloc found := none
+        for n in self.notes_on[u[0]] {
+            # an answer belongs to what it answers
+            if n.to >= 0 { continue }
+            for b in n.boxes { if u[1] >= b[0] and u[1] <= b[2] and u[2] >= b[1] and u[2] <= b[3] { found := n } }
+        }
+        return found
+    }
+    proc picked_note() { return self.picked >= 0 and has_key(self.notes, self.picked) ? self.notes[self.picked] : none }
+    proc pick(id) {
+        if id == self.picked { return none }
+        self.picked := id
+        self.damage()
+        return self.on_tool == none ? none : self.on_tool()
+    }
+    # Bring one into sight, and choose it.
+    proc show_note(id) {
+        alloc n := self.notes[id]
+        self.pick(id)
+        return n.box == none ? self.go_page(n.page) : self.show_area(n.page, n.box)
+    }
+
+    # Ask for a change: {do: "note", page, kind, ...}, {do: "change", id, ...} or {do: "remove", id}.
+    # False when it was not allowed.
+    proc send(what) {
+        self.serial += 1
+        what.serial := self.serial
+        alloc page := has_key(what, "page") ? what.page : self.notes[what.id].page
+        if self.on_note == none or self.on_note(self.serial, what) == false { return false }
+        append(self.pending, [self.serial, page, -1, none])
+        return true
+    }
+    # What is selected, on one page after the other, or else the words that were found last: is
+    # there anything to mark?
+    proc can_mark() { return self.span() != none or self.hit != none and has_key(self.hits, self.hit[0]) }
+    # Returns false when the text of a page is not there yet.
+    proc mark_text(kind, color, by) {
+        alloc todo := []
+        alloc s := self.span()
+        if s != none {
+            for i in s[0]..=s[2] {
+                alloc r := self.selected(i)
+                if r == none { return false }
+                append(todo, [i, r])
+            }
+        } elif self.can_mark() {
+            if self.text_of(self.hit[0]) == none { return false }
+            todo := [[self.hit[0], self.hits[self.hit[0]][self.hit[1]]]]
+        }
+        for [i, r] in todo {
+            alloc quads := self.text_of(i).boxes(r[0], r[1])
+            if length(quads) > 0 and not self.send({do: "note", page: i, kind: kind, quads: quads, color: color, says: "", by: by}) { return true }
+        }
+        self.forget()
+        return true
+    }
+
+    proc set_tool(tool, color, wide) {
+        if tool != "" { self.settle() }
+        self.pen_color := color
+        self.pen_wide := wide
+        self.stroke := none
+        self.drawing := none
+        if tool == self.tool { return none }
+        self.tool := tool
+        self.beside := self.end_of_marked()
+        self.pick(-1)
+        self.forget()
+        if self.win != none { self.win.pointer_again(true) }
+        return self.on_tool == none ? none : self.on_tool()
+    }
+    # A press with a tool in the hand.
+    proc use_tool(x, y) {
+        if not self.on_page(x, y) { return none }
+        alloc [i, px, py] := self.under(x, y)
+        return self.use_at(i, px, py)
+    }
+    # Behind the text that is selected or was found: [page, x, y], or none.
+    proc end_of_marked() {
+        alloc s := self.span()
+        alloc page := s != none ? s[2] : self.hit != none ? self.hit[0] : -1
+        alloc t := page < 0 ? none : self.text_of(page)
+        if t == none { return none }
+        alloc r := s != none ? self.selected(page) : has_key(self.hits, page) ? self.hits[page][self.hit[1]] : [0, 0]
+        alloc list := t.boxes(r[0], r[1])
+        if length(list) == 0 { return none }
+        alloc q := list[length(list) - 1]
+        # so far behind it that the sign of a note does not hide the last letter
+        return [page, (q[2] + q[4]) / 2 + (q[2] < q[0] ? -12 : 12), (q[3] + q[5]) / 2]
+    }
+    # The same without a mouse: beside the text that was marked, or in the middle of what is seen.
+    proc use_here() {
+        alloc [x, y, w, h] := self.sight()
+        alloc at := self.beside
+        if at == none or not self.on_view(at) {
+            at := self.under(x + w / 2, y + h / 2)
+            alloc s := self.sizes[at[0]]
+            at := [at[0], core.least_of(core.most_of(at[1], 0.0), s[0] + 0.0), core.least_of(core.most_of(at[2], 0.0), s[1] + 0.0)]
+        }
+        return self.use_at(at[0], at[1], at[2])
+    }
+    proc on_view(at) {
+        alloc b := self.placed(at[0], [at[1], at[2], at[1], at[2]])
+        alloc [x, y, w, h] := self.sight()
+        return b[0] >= x and b[1] >= y and b[0] < x + w and b[1] < y + h
+    }
+    proc use_at(i, px, py) {
+        match self.tool {
+            case "note" {
+                self.set_tool("", 0, 2.0)
+                return self.on_sheet(i, px, py)
+            }
+            case "sign" {
+                self.set_tool("", 0, 2.0)
+                return self.on_sign({page: i, x: px, y: py})
+            }
+            case "text" {
+                # what the user is writing in is finished by a press beside it
+                alloc busy := self.pen != none
+                self.settle()
+                if busy { return none }
+                return self.go_into(notes.blank(self, i, px, py, self.pen_color))
+            }
+            case "ink" {
+                if self.drawing != none and self.drawing.page != i { self.drawing := none }
+                self.stroke := {page: i, line: [px, py], color: self.pen_color, wide: self.pen_wide, serial: -1, told: false}
+                self.damage()
+            }
+        }
+        return none
+    }
+    proc draw_to(x, y) {
+        alloc s := self.stroke
+        alloc c := self.corner(s.page)
+        alloc size := self.sizes[s.page]
+        alloc p := self.turned_back(s.page, (x - c[0]) / self.scale, (y - c[1]) / self.scale)
+        p := [p[0] < 0 ? 0.0 : p[0] > size[0] ? size[0] : p[0], p[1] < 0 ? 0.0 : p[1] > size[1] ? size[1] : p[1]]
+        alloc n := length(s.line)
+        # half a millimetre: the hand is not more exact than that
+        if abs(p[0] - s.line[n - 2]) + abs(p[1] - s.line[n - 1]) < core.most_of(1.0, 1.5 / self.scale) or n > 50000 { return none }
+        append(s.line, p[0])
+        append(s.line, p[1])
+        self.damage()
+        return none
+    }
+    # Lines that are drawn one after the other on a page are one drawing.
+    proc end_stroke() {
+        alloc s := self.stroke
+        self.stroke := none
+        self.damage()
+        alloc more := self.drawing != none and self.drawing.id >= 0
+        alloc fine := self.send(more ? {do: "change", id: self.drawing.id, line: s.line} : {do: "note", page: s.page, kind: "ink", line: s.line, wide: s.wide, color: s.color, says: ""})
+        if not fine { return none }
+        s.serial := self.serial
+        append(self.strokes, s)
+        # until its number is known the next one is a drawing of its own
+        if self.drawing == none { self.drawing := {page: s.page, id: -1} }
+        return none
+    }
+    # Words that were written on the page.
+    proc write(f, value) {
+        if f.note >= 0 { return self.send({do: "change", id: f.note, says: value}) }
+        return self.send({do: "note", page: f.page, kind: "text", at: [f.box[0], f.box[1]], turn: self.turn, size: f.size, color: f.color, says: value})
+    }
+    proc change_note(id, what) {
+        what.do := "change"
+        what.id := id
+        return self.send(what)
+    }
+    # What is written on the page is changed there, the text of all others in a dialog.
+    proc open_note(n) {
+        if n.kind == "text" and n.may.write { return self.go_into(notes.words(self, n)) }
+        return self.on_open == none ? none : self.on_open(n)
+    }
+    proc remove_note(id) {
+        if not self.notes[id].may.remove { return false }
+        return self.send({do: "remove", id: id})
+    }
+    # So many points along the axes of what is seen, as points of the page.
+    proc along(dx, dy) {
+        match self.turn {
+            case 90 { return [dy, 0.0 - dx] }
+            case 180 { return [0.0 - dx, 0.0 - dy] }
+            case 270 { return [0.0 - dy, dx] }
+        }
+        return [dx, dy]
+    }
+
+    proc paint_notes(i) {
+        for s in self.stroke == none ? self.strokes : [*self.strokes, self.stroke] {
+            if s.page != i { continue }
+            alloc c := self.corner(i)
+            alloc at := []
+            for k in 0..length(s.line) // 2 {
+                alloc p := self.turned(i, s.line[k * 2], s.line[k * 2 + 1])
+                append(at, c[0] + p[0] * self.scale)
+                append(at, c[1] + p[1] * self.scale)
+            }
+            notes.line(at, s.wide * self.scale, 0xFF000000 | s.color)
+        }
+        alloc n := self.picked_note()
+        if n == none or n.page != i or n.box == none { return none }
+        alloc b := self.placed(i, n.box)
+        alloc by := self.grabbed != none and self.grabbed.note.id == n.id ? self.grabbed.by : [0, 0]
+        alloc t := theme.px(2)
+        return canvas.frame(b[0] - t * 2 + by[0], b[1] - t * 2 + by[1], b[2] - b[0] + t * 4, b[3] - b[1] + t * 4, t, theme.color.accent)
     }
 
     # --- drawing ---
@@ -996,12 +1305,12 @@ class Paper extends scroll.Rolling {
         }
         if has_key(self.fields_on, i) and not self.alone { self.paint_fields(i) }
         if has_key(self.texts, i) and not self.alone { self.paint_marks(i) }
-        return none
+        return self.alone ? none : self.paint_notes(i)
     }
     # Where something can be filled in.
     proc paint_fields(i) {
         for f in self.fields_on[i] {
-            if not f.open { continue }
+            if not f.open and not (f.kind == "sign" and f.empty) { continue }
             alloc b := self.placed(i, f.box)
             mark(b[0], b[1], b[2], b[3], 0xDFEAFF)
             if theme.now.strong { canvas.frame(b[0], b[1], b[2] - b[0], b[3] - b[1], theme.px(1), 0xFF0000C0) }
@@ -1113,11 +1422,33 @@ class Paper extends scroll.Rolling {
         }
         if button != 1 { return false }
         self.passing := none
+        self.grabbed := none
+        self.touched := none
+        if self.tool != "" {
+            self.use_tool(x, y)
+            return true
+        }
         alloc f := self.field_at(x, y)
+        if f != none and f.kind == "sign" and f.empty {
+            self.on_sign({id: f.id})
+            return true
+        }
         if f != none and f.open {
             self.go_into(f)
             self.passing := self.pen
             if self.pen != none { self.pen.press(self.win.turned(x), y, button, clicks, held) }
+            return true
+        }
+        alloc n := (held & core.SHIFT) == 0 ? self.note_at(x, y) : none
+        if n == none { self.pick(-1) } elif n.kind in notes.OVER_TEXT {
+            # it can be chosen with a click, and its text be selected all the same
+            self.touched := n
+            if n.id != self.picked { self.pick(-1) }
+        } else {
+            self.settle()
+            self.forget()
+            self.grabbed := {note: n, x: x, y: y, by: [0, 0], again: n.id == self.picked}
+            self.pick(n.id)
             return true
         }
         self.link := clicks == 1 ? self.link_at(x, y) : none
@@ -1173,6 +1504,15 @@ class Paper extends scroll.Rolling {
         if self.alone { return none }
         if self.passing != none { return self.passing.drag(x, y) }
         x := self.real_x(x)
+        if self.stroke != none { return self.draw_to(x, y) }
+        if self.grabbed != none {
+            alloc g := self.grabbed
+            if g.note.may.move and (g.by != [0, 0] or abs(x - g.x) + abs(y - g.y) > theme.px(4)) {
+                g.by := [x - g.x, y - g.y]
+                self.damage()
+            }
+            return none
+        }
         if self.grip != none {
             alloc g := self.grip
             self.grip := [x, y]
@@ -1207,6 +1547,22 @@ class Paper extends scroll.Rolling {
 
     proc release(x, y, button) {
         self.grip := none
+        if self.stroke != none { return self.end_stroke() }
+        if self.grabbed != none {
+            alloc g := self.grabbed
+            self.grabbed := none
+            self.damage()
+            if g.by != [0, 0] { return self.change_note(g.note.id, {move: self.along(g.by[0] / self.scale, g.by[1] / self.scale)}) }
+            return g.again or g.note.kind == "note" ? self.open_note(g.note) : none
+        }
+        if self.touched != none {
+            alloc n := self.touched
+            self.touched := none
+            if self.span() == none and self.link == none and has_key(self.notes, n.id) {
+                if self.picked == n.id { return self.open_note(n) }
+                self.pick(n.id)
+            }
+        }
         if self.passing != none {
             alloc k := self.passing
             self.passing := none
@@ -1217,19 +1573,35 @@ class Paper extends scroll.Rolling {
         if button == 1 and l != none and self.span() == none and self.on_link != none { self.on_link(l.to) }
         return none
     }
+    # The menu is about the note that is clicked, or with the keyboard about the one that is chosen.
+    proc menu_at(x, y) {
+        alloc n := self.alone or length(self.places) == 0 ? none : self.note_at(self.real_x(x), y)
+        self.pick(n == none ? -1 : n.id)
+        return self.menu
+    }
+    proc menu_spot() {
+        alloc n := self.alone ? none : self.picked_note()
+        if n == none or n.box == none { return super.menu_spot() }
+        alloc b := self.placed(n.page, n.box)
+        return [self.win.turned(b[0] + theme.px(8)), core.least_of(b[3], self.y + self.h - theme.px(8))]
+    }
     proc pointer(x, y) {
         if self.alone or length(self.places) == 0 { return "arrow" }
         x := self.real_x(x)
-        if self.grip != none { return "move" }
+        if self.grip != none or self.grabbed != none and self.grabbed.by != [0, 0] { return "move" }
+        if self.tool != "" { return self.on_page(x, y) ? self.tool == "text" ? "text" : "hand" : "arrow" }
         if self.link_at(x, y) != none { return "hand" }
         alloc f := self.field_at(x, y)
-        if f != none and f.open { return f.kind == "text" ? "text" : "hand" }
+        if f != none and (f.open or f.kind == "sign" and f.empty) { return f.kind == "text" ? "text" : "hand" }
+        alloc n := self.note_at(x, y)
+        if n != none and not n.kind in notes.OVER_TEXT { return "hand" }
         return self.over_text(x, y) ? "text" : "arrow"
     }
     proc moved(x, y) {
         alloc l := self.alone ? none : self.link_at(self.real_x(x), y)
         alloc f := self.alone or l != none ? none : self.field_at(self.real_x(x), y)
-        if self.on_over != none { self.on_over(l != none ? l.to : f != none ? {field: f} : none) }
+        alloc n := self.alone or l != none or f != none ? none : self.note_at(self.real_x(x), y)
+        if self.on_over != none { self.on_over(l != none ? l.to : f != none ? {field: f} : n != none ? {note: n} : none) }
         return none
     }
     proc leave() {
@@ -1250,6 +1622,26 @@ class Paper extends scroll.Rolling {
         if self.alone {
             if name in ["right", "down", "pagedown", "space", "enter"] { self.page_by(1)  return true }
             if name in ["left", "up", "pageup", "backspace"] { self.page_by(-1)  return true }
+        }
+        if name == "enter" and held == 0 and self.tool in ["note", "text", "sign"] {
+            self.use_here()
+            return true
+        }
+        alloc n := self.alone ? none : self.picked_note()
+        if n != none {
+            if name == "delete" and held == 0 {
+                self.remove_note(n.id)
+                return true
+            }
+            if name == "enter" and held == 0 {
+                self.open_note(n)
+                return true
+            }
+            if held == core.SHIFT and name in ["left", "right", "up", "down"] and n.may.move {
+                alloc far := self.win.mirrored ? -3.0 : 3.0
+                self.change_note(n.id, {move: self.along(name == "left" ? 0.0 - far : name == "right" ? far : 0.0, name == "up" ? -3.0 : name == "down" ? 3.0 : 0.0)})
+                return true
+            }
         }
         # from right to left these two come exchanged: see Window.give_key()
         alloc on := theme.px(self.win.mirrored ? -60 : 60)
@@ -1286,8 +1678,16 @@ class Paper extends scroll.Rolling {
                 alloc p := self.placed(i, f.box)
                 if p[3] <= v[1] or p[1] >= v[1] + v[3] { continue }
                 alloc states := f.kind in ["tick", "one"] and f.value ? ["checked"] : []
-                if not f.open { append(states, "disabled") }
+                if not f.open and not (f.kind == "sign" and f.empty) { append(states, "disabled") }
                 append(out, {role: fields.role(f), name: f.label, value: fields.value(f), states: states, rect: self.win.turned_rect([p[0], p[1], p[2] - p[0], p[3] - p[1]]), kids: []})
+            }
+        }
+        for i in a..b {
+            for n in has_key(self.notes_on, i) ? self.notes_on[i] : [] {
+                if n.box == none { continue }
+                alloc p := self.placed(i, n.box)
+                if p[3] <= v[1] or p[1] >= v[1] + v[3] { continue }
+                append(out, {role: "note", name: notes.name(n), value: self.said(n), states: n.id == self.picked ? ["selected"] : [], rect: self.win.turned_rect([p[0], p[1], p[2] - p[0], p[3] - p[1]]), kids: []})
             }
         }
         return out
