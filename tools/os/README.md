@@ -390,6 +390,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/linux.omg`](kernel/linux.omg) | System calls that programs of other compilers make (`brk`, `clone`, `openat`, `writev`, ...) |
 | [`tools/os/kernel/linux_rest.omg`](kernel/linux_rest.omg) | Linux calls that programs seldom make, or that have little to do here: `statx`, `close_range`, wishes about memory and processor time |
 | [`tools/os/kernel/attrs.omg`](kernel/attrs.omg) | The calls for extended attributes (`setxattr` and what belongs to it), and who may read, write and see which of them |
+| [`tools/os/kernel/named.omg`](kernel/named.omg) | Files by something else than a path of their own: descriptors that only name one (`O_PATH`), numbers that stay a file's (`name_to_handle_at`), one more name for an open file |
 | [`tools/os/kernel/linux_more.omg`](kernel/linux_more.omg) | More of those: starting a program that is open already (`execveat`), `reboot`, the kernel's log by `syslog`, an open file of another program (`pidfd_getfd`), whether two programs share something (`kcmp`), and `ioprio_set`, which is kept and has no effect |
 | [`tools/os/kernel/copying.omg`](kernel/copying.omg) | From one open file to another in one call: `sendfile`, `copy_file_range` |
 | [`tools/os/kernel/splice.omg`](kernel/splice.omg) | The same through a pipe, without the bytes ever being in the program: `splice`, `tee`, `vmsplice` |
