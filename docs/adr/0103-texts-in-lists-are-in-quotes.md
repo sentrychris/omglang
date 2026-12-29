@@ -1,6 +1,6 @@
 # 103. Texts inside lists and dicts are shown in quotes
 
-2026-12-29. Accepted; not built yet.
+2026-12-29. Accepted; built.
 
 ## Context
 

@@ -372,15 +372,15 @@ proc count_below(xs, limit) {
 }
 emit count_below([1, nil, 9, true, 2], 5)
 OMG
-strict_expected="[6, 5, fits]
-[9223372036854775807, 3, ValueError]
-[-9223372036854775808, 1, ValueError]
-[3298534883328, 4, fits]
-[3458764513820540928, 6, ValueError]
-[-3458764513820540928, 6, ValueError]
-[-6, -9223372036854775808, 9223372036854775806, ValueError]
+strict_expected="[6, 5, \"fits\"]
+[9223372036854775807, 3, \"ValueError\"]
+[-9223372036854775808, 1, \"ValueError\"]
+[3298534883328, 4, \"fits\"]
+[3458764513820540928, 6, \"ValueError\"]
+[-3458764513820540928, 6, \"ValueError\"]
+[-6, -9223372036854775808, 9223372036854775806, \"ValueError\"]
 [18, 2]
-[11, TypeError, TypeError, 3.5]
+[11, \"TypeError\", \"TypeError\", 3.5]
 202"
 assert_stdout "strict arithmetic (interpreter)" "$strict_expected" \
     "$OMG_NATIVE" --vm "$CONF_DIR/strict.omg"

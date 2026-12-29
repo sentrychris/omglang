@@ -88,9 +88,17 @@ Use `alloc` once per name per scope. Re-declaring inside a loop body is fine
 emit "hello"        # hello   ← and ends the line
 emit 42 + 8         # 50
 emit [1, 2, 3]      # [1, 2, 3]
+emit ["1", 1, none] # ["1", 1, none]
 ```
 
 `emit` is a statement, not a function. It always takes one expression.
+
+A text on its own is shown as it is, and `none` as nothing. Inside a list, a
+dict or an object both are shown as they are written in a program: a text in
+quotes, with `\n` for the end of a line, and `none`. A key of a dict has quotes
+only when it is no word, `{name: "Ada", "two words": 2}`. The same goes for `+`
+and f-strings, which make the same text of a list. To show texts to people,
+put them together: `list_join(names, ", ")`.
 
 ## Long expressions
 
@@ -533,7 +541,7 @@ class Deck {
 }
 alloc deck := Deck()
 for card in deck { emit card }         # ace, king, queen
-emit [length(deck), deck[-1], "king" in deck]      # [3, queen, true]
+emit [length(deck), deck[-1], "king" in deck]      # [3, "queen", true]
 ```
 
 The [decision record](adr/0080-operators-for-classes.md) says why it is this way,
@@ -674,7 +682,7 @@ emit d.name                # Ada
 emit d["age"]              # 36
 d.email := "ada@example.com"
 emit dict_delete(d, "age") # true   ← it was there
-emit dict_keys(d)          # [name, email]
+emit dict_keys(d)          # ["name", "email"]
 for k, v in d {
     emit f"{k}: {v}"
 }
@@ -687,7 +695,8 @@ alloc squares := {f"n{i}": i * i for i in 1..=3}    # {n1: 1, n2: 4, n3: 9}
 alloc doubled := {k: v * 2 for k, v in {a: 1, b: 2} if v > 1}
 ```
 
-`d.x` and `d["x"]` are interchangeable; the key is always a string.
+`d.x` and `d["x"]` are interchangeable; the key is always a string. In braces a
+key needs quotes only when it is no word: `{if: 1, "two words": 2}`.
 `dict_delete(d, k)` removes a key in place and returns `true` if it was
 present or `false` if absent (`FrozenWriteError` on a frozen dict).
 
@@ -1158,7 +1167,7 @@ process_signal(p.pid, "CONT")
 emit process_event(p.process, -1).what          # continued
 process_signal(p.pid, "HUP")
 alloc e := process_event(p.process, -1)
-emit [e.what, e.signal, e.code]                 # [killed, HUP, 129]
+emit [e.what, e.signal, e.code]                 # ["killed", "HUP", 129]
 ```
 
 `process_event(process, timeout_ms)` waits as `process_wait` does, but
@@ -1177,7 +1186,7 @@ and those that come from a fault:
 signal_action("HUP", "ignore")                  # returns what it was
 signal_action("WINCH", "count")
 process_signal(getpid(), "WINCH")
-emit signals_seen()                             # [WINCH]
+emit signals_seen()                             # ["WINCH"]
 signal_action("WINCH", "default")
 ```
 
@@ -1318,7 +1327,7 @@ import "std/str" as str
 
 alloc data := files.temp_dir() + "/data.txt"
 files.save(data, "first\nsecond\n")
-emit str.split_lines(read_file(data))            # [first, second]
+emit str.split_lines(read_file(data))            # ["first", "second"]
 ```
 
 ### Sort
@@ -1328,7 +1337,7 @@ import "std/list" as list
 
 emit list.sort([3, 1, 2])                        # [1, 2, 3]
 alloc people := [{name: "Linus", age: 21}, {name: "Ada", age: 36}]
-emit [p.name for p in list.sort_on(people, proc(p) { return p.name })]   # [Ada, Linus]
+emit [p.name for p in list.sort_on(people, proc(p) { return p.name })]   # ["Ada", "Linus"]
 ```
 
 ### Map & comprehensions (`std/list` also provides `map`, `filter`, `sort`)

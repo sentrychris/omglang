@@ -15,15 +15,20 @@ emit "bread" in shopping        # true
 
 append(shopping, "tea")
 shopping[1] := "rolls"
-emit shopping                   # [milk, rolls, apples, tea]
+emit shopping                   # ["milk", "rolls", "apples", "tea"]
 ```
 
 As with texts, the first place is 0 and `-1` is the last one, and `shopping[1:3]` is a new
 list with the places 1 and 2. A place that there is not is an error.
 
-`emit` shows the texts in a list without quotes. In [the `omg` that waits for
-you](01-first-steps.md#try-something) they have them, so there `"1"` and `1` can be told
-apart.
+Inside a list `emit` shows a text in quotes, as it is written in a program, so that `"1"` and
+`1` can be told apart. For somebody who reads the output, put the texts together with something
+between them:
+
+```omg
+;;;omg
+emit list_join(["milk", "rolls", "tea"], ", ")   # milk, rolls, tea
+```
 
 What else there is to do with lists is in [`std/list`](../std/list.md):
 
@@ -51,7 +56,7 @@ Do the same with each item, or keep some of them, in one line:
 ;;;omg
 alloc prices := [4.0, 12.5, 30.0]
 emit [p * 1.19 for p in prices if p > 10]       # [14.875, 35.699999999999996]
-emit [f"{p:.2}" for p in prices]                # [4.00, 12.50, 30.00]
+emit [f"{p:.2}" for p in prices]                # ["4.00", "12.50", "30.00"]
 emit [n * n for n in 1..=5]                     # [1, 4, 9, 16, 25]
 ```
 
@@ -68,7 +73,7 @@ emit stock["sour cherries"]             # 40
 
 stock.plums := 7
 stock.apples -= 2
-emit stock                              # {apples: 10, pears: 0, sour cherries: 40, plums: 7}
+emit stock                              # {apples: 10, pears: 0, "sour cherries": 40, plums: 7}
 emit "plums" in stock                   # true
 emit length(stock)                      # 4
 ```
@@ -99,7 +104,7 @@ for fruit, count in stock {
     if count == 0 { emit f"There are no {fruit}." }
 }
 dict_delete(stock, "pears")
-emit dict_keys(stock)                   # [apples, plums]
+emit dict_keys(stock)                   # ["apples", "plums"]
 ```
 
 ## Counting words
