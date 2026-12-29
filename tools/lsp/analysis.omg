@@ -254,6 +254,7 @@ class Scope {
 alloc scopes := []              # of the procs around, the innermost last
 alloc never := 0                # blocks around that never run
 alloc put_off := 0              # `defer` around: what is declared further down has its value by then
+alloc in_head := false          # among the types in the head of a proc?
 alloc lists := []               # comprehensions around: [names, how many scopes there were]
 alloc nested := []              # procs around that are in others: [name, symbol, how many scopes]
 alloc allow_self := false
@@ -424,7 +425,8 @@ proc has_type(name: List, into) {
     alloc text := tree.type_text(name[4])
     if not has_key(typed, name[3]) {
         typed[name[3]] := [text, name]
-    } elif into == none and typed[name[3]][0] != text {
+    } elif found != none and into == none and typed[name[3]][0] != text {
+        # gives() asks too, before the walk, when nobody listens
         other_kind(name, text, typed[name[3]])
     }
 }
@@ -591,10 +593,8 @@ proc resolve(name: List, is_call: Bool): List {
     if g == none and depth > 1 and not has_key(words.RESERVED, text) and not is_left_out(text) {
         for k in 0..depth - 1 {
             if has_key(scopes[k].all, text) {
-                alloc later := scopes[k].all[text]
-                alloc p := problem("error", "captured-before-declared", f"SyntaxError: '{text}' is used in a nested proc before the enclosing proc declares it. Move its `alloc` above the nested proc.", name[1], name[2])
-                p.related := [[later, f"'{text}' is declared here."]]
-                return ["sym", later]
+                captured_early(name, scopes[k].all[text])
+                return ["sym", scopes[k].all[text]]
             }
         }
     }
@@ -613,12 +613,18 @@ proc resolve(name: List, is_call: Bool): List {
         alloc own := scopes[-1].all[text]
         if raw and is_call { return free(text) }
         if may_wait and has_key(ahead, text) { return ["sym", own] }
-        if put_off == 0 { problem("warning", "used-before-alloc", [f"'{text}' is used before its `alloc` on line ", own, ". At this point the name does not exist yet."], name[1], name[2]) }
+        # About a type in the head of a proc type_in_head() has said more.
+        if put_off == 0 and not in_head { problem("warning", "used-before-alloc", [f"'{text}' is used before its `alloc` on line ", own, ". At this point the name does not exist yet."], name[1], name[2]) }
         return ["sym", own]
     }
     alloc free_name := free(text)
     # Those of raw mode are only called.
     return free_name[0] == "raw" and not is_call ? ["unresolved", text] : free_name
+}
+
+proc captured_early(name: List, later) {
+    alloc p := problem("error", "captured-before-declared", f"SyntaxError: '{name[3]}' is used in a nested proc before the enclosing proc declares it. Move its `alloc` above the nested proc.", name[1], name[2])
+    p.related := [[later, f"'{name[3]}' is declared here."]]
 }
 
 proc note(span: List, target: List, call: Bool, write: Bool) {
@@ -634,17 +640,18 @@ proc is_symbol(target: List): Bool { return target[0] == "sym" or target[0] == "
 proc undeclared_store(name: List, target: List, change: Bool) {
     if raw or target[0] == "reserved" or target[0] == "raw" { return none }
     alloc text := name[3]
+    if is_left_out(text) { return without_value(name, "undeclared-assignment") }
     alloc what := change ? f"'{text}' is not defined. Declare it with `alloc {text} := ...` first." :
     f"'{text}' has not been declared. Write `alloc {text} := ...` to create it."
     if target[0] == "builtin" or target[0] == "raiser" { what := f"'{text}' is a builtin, not a variable. Declare your own with `alloc`." }
-    alloc p := problem(is_left_out(text) ? "warning" : "error", "undeclared-assignment", what, name[1], name[2])
+    alloc p := problem("error", "undeclared-assignment", what, name[1], name[2])
     if target[0] == "unresolved" and not change { p.fix := "declare" }
 }
 
 # The value of an expression that stands alone is thrown away.
 proc no_effect(e: List) {
     if e[0] == "call" or e[0] == "super_call" { return none }
-    if e[0] == "id" and has_key(words.FOREIGN, e[3]) and (e[4] == none or e[4][0] == "unresolved") {
+    if e[0] == "id" and has_key(words.FOREIGN, e[3]) and (e[4] == none or e[4][0] == "unresolved") and not is_left_out(e[3]) {
         found.problems := [p for p in found.problems if p.code != "undefined-name" or p.start != e[1]]
         return problem("error", "foreign-keyword", f"`{e[3]}` is not an OMG keyword. {words.FOREIGN[e[3]]}", e[1], e[2])
     }
@@ -726,6 +733,20 @@ proc assign(name: List, change: Bool, reads: Bool) {
         alloc u := target[0] == "sym" ? target[1] : uses(target[1])
         u.reads += 1
     }
+    # What is stored is tested here, where the classes of the type can be hidden.
+    if length(scopes) > 0 { type_in_reach((target[0] == "sym" ? target[1] : global(target[1]).sym).typ, name) }
+}
+proc type_in_reach(t: List?, name: List) {
+    for part in t == none ? [] : t[3] {
+        if part[3] == "( )" { type_in_reach(part[5], name) }
+        if part[4] == none or part[4][0] != "id" { continue }
+        alloc g := global(part[4][3])
+        if g != none and g.sym.kind == "type" { hidden_class(hidden_in(g.sym.typ, [part[4][3]]), name) }
+    }
+}
+proc hidden_class(name: String?, at: List) {
+    if name == none { return none }
+    problem("error", "hidden-class", f"SyntaxError: '{name}' is a variable here, and this type needs what is called so at the top level", at[1], at[2])
 }
 
 alloc DROP := ". Drop the `alloc` to assign to it."
@@ -885,13 +906,19 @@ proc body(node: List, sym) {
     for p in tree.params_of(node) { if p[4] != none { typed[p[3]] := [tree.type_text(p[4]), p] } }
     predeclare(statements, scope.all, info, false, none)
     info.locals := scope.all
+    if not raw { for t in [*[p[4] for p in tree.params_of(node)], tree.result_of(node)] { type_in_head(t, scope.all) } }
     append(scopes, scope)
+    in_head := true
     for p in tree.params_of(node) { written_type(p[4]) }
-    written_type(tree.result_of(node))
+    in_head := false
     alloc outside := put_off
     put_off := 0
     block(statements)
     put_off := outside
+    # What is returned is tested behind the body, with all that has been declared there.
+    in_head := true
+    written_type(tree.result_of(node))
+    in_head := false
     list_pop(scopes)
     return info
 }
@@ -915,7 +942,8 @@ proc member_symbol(m: List, owner) {
 
 proc class_statement(s: List) {
     alloc name := s[3]
-    if length(scopes) == 0 { allocate(name, "") } else { is_typed(name, "a class") }
+    if never == 0 { is_typed(name, "a class") }
+    allocate(name, "")
     if length(scopes) == 0 and file.typed and has_key(tree.TYPE_KINDS, name[3]) {
         problem("error", "other-type", f"SyntaxError: '{name[3]}' cannot be a class in a file with types, where it is a kind of value", name[1], name[2])
     }
@@ -1021,7 +1049,8 @@ proc hidden_in(t: List, seen: [String]): String? {
         } elif g != none and g.sym.kind == "type" and part[4][0] == "id" {
             if not (name in seen) { found := hidden_in(g.sym.typ, [*seen, name]) }
         } elif name != "" {
-            for s in scopes { if has_key(s.all, name) { found := name } }
+            for s in scopes { if has_key(s.declared, name) { found := name } }
+            if length(scopes) > 0 and has_key(scopes[-1].all, name) { found := name }
         }
         if found != none { return found }
     }
@@ -1044,18 +1073,50 @@ proc written_type(t: List?, inside := false) {
             if g != none and g.sym.kind == "type" {
                 cls[4] := ["global", cls[3]]
                 note(cls, cls[4], false, false)
-                alloc hidden := inside or length(scopes) == 0 ? none : hidden_in(g.sym.typ, [cls[3]])
-                if hidden != none {
-                    problem("error", "hidden-class", f"SyntaxError: '{hidden}' is a variable here, and this type needs what is called so at the top level", cls[1], cls[2])
-                }
+                if not inside and length(scopes) > 0 { hidden_class(hidden_in(g.sym.typ, [cls[3]]), cls) }
             } elif cls[0] == "id" and has_key(words.OTHER_TYPES, cls[3]) and not is_value_here(cls[3]) {
                 problem("error", "unknown-type", f"SyntaxError: There is no type '{cls[3]}'. It is called '{words.OTHER_TYPES[cls[3]]}'", cls[1], cls[2])
+            } elif in_head and inside and cls[0] == "id" and is_later_around(cls[3]) {
+                cls[4] := ["sym", scopes[-2].all[cls[3]]]
+                note(cls, cls[4], false, false)
             } else {
                 expression(cls)
+                if not raw and cls[0] == "id" and cls[4][0] in ["builtin", "raiser"] { undefined(cls, f"'{cls[3]}' is a builtin, and no type.", false) }
                 if cls[0] == "dot" { found.in_types["" + cls[4][1]] := true }
             }
         }
     }
+}
+# `cc_check_types`: the types in the head of a proc are looked for outside of it, so what only
+# the proc itself declares is not there. `inner` is that. All other names written_type() sees.
+proc type_in_head(t: List?, inner: Dict) {
+    if t == none { return none }
+    for part in t[3] {
+        type_in_head(part[5], inner)
+        if part[7] != none {
+            for [_, taken] in part[7][0] { type_in_head(taken, inner) }
+            type_in_head(part[7][1], inner)
+        }
+        alloc name := part[4]
+        loop name != none and name[0] == "dot" { name := name[3] }
+        if name == none or name[0] != "id" or not has_key(inner, name[3]) { continue }
+        alloc text := name[3]
+        if list_variable(text) != none or global(text) != none or is_left_out(text) { continue }
+        if length([true for s in scopes if has_key(s.declared, text)]) > 0 { continue }
+        alloc later := [s.all[text] for s in scopes[:-1] if has_key(s.all, text)]
+        if length(later) > 0 {
+            captured_early(name, later[0])
+        } elif length(scopes) == 0 or not has_key(scopes[-1].all, text) {
+            undefined(name, f"'{text}' is not defined outside of this proc, where its types are looked for.", false)
+        }
+    }
+}
+# Does only the proc around this one declare the name, further down? In the head of a proc that
+# is enough for a type that is not tested while the program runs.
+proc is_later_around(name: String): Bool {
+    if length(scopes) < 2 or not has_key(scopes[-2].all, name) or global(name) != none { return false }
+    if length([true for s in scopes if has_key(s.declared, name)]) > 0 { return false }
+    return length([true for s in scopes[:-2] if has_key(s.all, name)]) == 0
 }
 proc is_value_here(name: String): Bool {
     for s in scopes { if has_key(s.declared, name) { return true } }
@@ -1165,10 +1226,13 @@ proc comprehension(e: List, first: List, second: List?, list: List, cond: List?,
     list_pop(lists)
 }
 
+# What only a block declares that never runs. In such a block it is no fault either.
+proc without_value(name: List, code: String) {
+    if never > 0 { return none }
+    problem("warning", code, f"'{name[3]}' is declared only where nothing ever runs, so it has no value. This raises an UndefinedIdentError.", name[1], name[2])
+}
 proc undefined(name: List, what: String, is_call: Bool) {
-    if is_left_out(name[3]) {
-        return problem("warning", "undefined-name", f"'{name[3]}' is declared only where nothing ever runs, so it has no value. This raises an UndefinedIdentError.", name[1], name[2])
-    }
+    if is_left_out(name[3]) { return without_value(name, "undefined-name") }
     alloc p := problem("error", "undefined-name", what, name[1], name[2])
     # The names in reach are asked for a similar one when this is shown.
     p.near := [name[3], is_call, [s.all for s in scopes]]
