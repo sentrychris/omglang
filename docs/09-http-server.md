@@ -337,6 +337,10 @@ alloc app := http.server({
 })
 ```
 
+**Nobody outside of the project has reviewed this TLS**: what that means stands at the top of
+[std/tls](std/tls.md). A proxy such as nginx or Caddy in front can do HTTPS as well, and then the
+server stays on `127.0.0.1`.
+
 `req.secure` is true then, and `req.tls` says which version and cipher it is. Who comes to this port
 with plain HTTP gets a 400 that says so. A server that also wants to send people from
 port 80 to 443 is a second one, whose only route is a redirect.

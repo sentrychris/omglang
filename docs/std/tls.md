@@ -4,6 +4,11 @@
 
 Connections that nobody on the way can read or change (TLS 1.3 and 1.2).
 
+**Nobody outside of the project has reviewed this TLS or the cryptography in it.** They are
+written in OMG and compared with OpenSSL, Go and collections of test vectors, which finds
+mistakes and proves nothing. Where a break would be very costly, put a proxy with
+a reviewed TLS (nginx, HAProxy, Caddy) in front of a server.
+
 ```omg
 import "std/tls" as tls
 
