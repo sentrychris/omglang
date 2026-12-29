@@ -84,6 +84,10 @@ if [ "$KIND" = c ]; then
     # Without -O1, which takes minutes: this looks whether it works, not how fast.
     # shellcheck disable=SC2086
     if out=$(cc -O0 -w omg-debug.c -o bin/omg-debug -lm $LIBS 2>&1); then ok "omg-debug.c compiles"; else bad "omg-debug.c compiles" "$out"; fi
+    # There is one that omg runs, and this one, which takes its place.
+    case "$(bin/omg-pkg --help 2>&1)" in *"packages for projects"*) ok "omg-pkg runs as it is" ;; *) bad "omg-pkg runs as it is" "$(bin/omg-pkg --help 2>&1)" ;; esac
+    # shellcheck disable=SC2086
+    if out=$(cc -O0 -w omg-pkg.c -o bin/omg-pkg -lm $LIBS 2>&1); then ok "omg-pkg.c compiles"; else bad "omg-pkg.c compiles" "$out"; fi
 fi
 PATH="$PWD/bin:$PATH"
 same "omg --version" "omg $VERSION" "$(omg --version 2>&1 | tr -d '\r')"
