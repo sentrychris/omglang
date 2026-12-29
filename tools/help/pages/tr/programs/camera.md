@@ -1,4 +1,4 @@
-<!-- Translated from English page 6239503d. -->
+<!-- Translated from English page 1004319d. -->
 
 # Kamera
 
@@ -21,7 +21,7 @@ Fotoğraf Resimler klasöründedir ve “Göster” onu açar.
   Avrupa'da ve Asya'nın çoğunda 50 Hz, Kuzey Amerika'da 60 Hz
 
 Bu pencere açık olduğu sürece kamera açıktır, kapattığınız anda kapanır. Çekmediğiniz hiçbir görüntü
-saklanmaz.
+saklanmaz. Herhangi bir program kamera kullandığı sürece çubukta kırmızı bir kamera bulunur.
 
 ## Görüntü yoksa
 

@@ -64,6 +64,13 @@ Is it muted? The bar has a sign with a loudspeaker, and in it a slider for each
 program. If there is no sign, no sound card was found, or the service has ended:
 `service log sound` says why, and `admin service restart sound` starts it again.
 
+## Others do not hear me
+
+Push "Try the microphone" on the page "Sound" of the settings, and speak: the bar beside it has to
+move. If it hardly does, move the slider above it to the right. If there are several microphones,
+choose the right one. Some headsets have a switch of their own. As long as a program is listening, a
+red microphone is in the bar at the edge of the screen, and a click on it says which one.
+
 ## Wrong letters
 
 Choose your keyboard on the page "Keyboard" of the settings. On keyboards with

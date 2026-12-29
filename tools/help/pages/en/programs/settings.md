@@ -12,7 +12,8 @@ network and the people.
   goes. Only for one that tells where the fingers are
 - **Date and time**: who sets the clock, servers on the network or you, 24 or 12 hours, and
   your place
-- **Sound**: how loud, for everything and for each program that plays
+- **Sound**: how loud, for everything and for each program that plays; how loud the microphone is, which
+  one it is, and which programs are listening
 - **Network**: how the computer is connected, and the wireless networks; the address comes
   from the router, or you type it
 - **Firewall**: who may call this computer, and who was turned away lately. "Let in…" makes a

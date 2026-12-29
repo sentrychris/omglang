@@ -1,4 +1,4 @@
-<!-- Translated from English page b5eb81be. -->
+<!-- Translated from English page db183d46. -->
 
 # Cuando algo va mal
 
@@ -52,6 +52,13 @@ La página «Red» de la configuración dice lo que el ordenador sabe. En el ter
 ¿Está silenciado? La barra tiene un signo con un altavoz, y en él un control para cada programa. Si no está
 el signo, no se encontró ninguna tarjeta de sonido, o el servicio ha terminado: `service log sound` dice por
 qué, y `admin service restart sound` lo inicia de nuevo.
+
+## Los demás no me oyen
+
+Pulse «Probar el micrófono» en la página «Sonido» de la configuración y hable: la barra de al lado tiene
+que moverse. Si apenas lo hace, mueva a la derecha el control de encima. Si hay varios micrófonos, elija
+el correcto. Algunos auriculares tienen su propio interruptor. Mientras un programa esté escuchando, hay
+un micrófono rojo en la barra del borde de la pantalla, y un clic en él dice cuál es.
 
 ## Letras equivocadas
 

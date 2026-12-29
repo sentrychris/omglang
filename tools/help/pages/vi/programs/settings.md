@@ -1,4 +1,4 @@
-<!-- Translated from English page 400ccea1. -->
+<!-- Translated from English page a9a9cec5. -->
 
 # Cài đặt
 
@@ -13,7 +13,8 @@ dùng.
 - **Bàn di chuột**: chạm nhanh có phải là bấm không, hai ngón tay cuộn theo hướng nào, và con trỏ
   đi nhanh đến đâu. Chỉ dành cho loại báo được vị trí các ngón tay
 - **Ngày và giờ**: ai chỉnh đồng hồ, các máy chủ trên mạng hay bạn, 24 hay 12 giờ, và nơi bạn ở
-- **Âm thanh**: độ lớn, cho mọi thứ và cho từng chương trình phát tiếng
+- **Âm thanh**: độ lớn, cho mọi thứ và cho từng chương trình phát tiếng; độ lớn của micrô,
+  là micrô nào, và chương trình nào đang nghe
 - **Mạng**: máy tính được nối mạng ra sao, và các mạng không dây; địa chỉ đến từ bộ định tuyến,
   hoặc bạn tự gõ
 - **Tường lửa**: ai được kết nối đến máy tính này, và gần đây ai đã bị từ chối. “Cho vào…” tạo quy tắc từ một
