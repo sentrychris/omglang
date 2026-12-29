@@ -144,6 +144,16 @@ const writing = {
         await w.go('shop.omg');
         await w.command('OMG: Run File');
         await w.see('.terminal-wrapper.active .xterm-rows', /together 29 \[\]/);
+    },
+    async 'run, and an error among the problems'(w) {
+        await w.go('errors.omg');
+        await w.command('OMG: Run File');
+        await w.see('.terminal-wrapper.active .xterm-rows', /IndexError/);
+        await w.command('View: Focus Problems');
+        const place = await w.see('.markers-panel .monaco-list-row', /IndexError.*\[Ln \d+, Col \d+\]/);
+        assert.match(place, /\[Ln 4, Col 18\]/);
+        await w.page.locator('.markers-panel .monaco-list-row', { hasText: 'IndexError' }).first().dblclick();
+        await w.at('errors.omg', 4, 18);
     }
 };
 

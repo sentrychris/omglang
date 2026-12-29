@@ -19,6 +19,14 @@
   - **Format Document** gives what `omg-fmt` gives. Lines that were aligned by
     hand under an open bracket get the usual indentation.
 - **Build Native Executable** offers Linux on ARM and macOS.
+- An error that ends a program run with **Run File** is among the problems, at
+  its line and column. So are all the syntax errors that `omg` finds, not only
+  the first. For tasks of your own there are the problem matchers `$omg`,
+  `$omg-traceback`, `$omg-traceback-built` (a program that was built shows no
+  source) and `$omg-check` (`omg --check`).
+- Colours and snippets for `defer` and `type NAME := ...`, and colours for types
+  of procs (`proc(Int): Bool`), in brackets, in patterns, loops and
+  comprehensions.
 
 ## 0.4.0
 

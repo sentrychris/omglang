@@ -55,8 +55,8 @@ only runs after a compile has failed. It tokenizes again with
 `keep_places(true)`, calls `parse_stmt` from one statement to the next,
 and catches what they raise; the compiler itself has no `try`. The first
 line of each error is the compiler's message word for word: the editor's
-problem matcher and the `lsp` suite read it. If explaining
-fails, the plain message is printed; `OMG_DEBUG_DIAGNOSTICS=1` shows why.
+problem matchers (`vscode/test/problems.test.ts`) and the `lsp` suite
+read it. If explaining fails, the plain message is printed; `OMG_DEBUG_DIAGNOSTICS=1` shows why.
 
 An error of the lexer goes through `lex_error(msg, at, line, file)` and
 one of the parser through `syntax_error(msg, i)`, which keep the place.
