@@ -230,8 +230,11 @@ out of memory does not use up those retries.
 - `is_whole` of `rescue.omg` and the strict check in `omgfs.omg` have to agree. The random test
   asserts it for every disk. If you change the format, change both.
 
-Not done (K63): the installer's repair could do it by itself, and the desktop could say that a disk
-should be checked. The kernel says so only in its messages.
+The desktop says that a disk should be checked (`shell/damage.omg`, from `/proc/fs/omgfs`). Damage in
+the blocks that say what is free counts as "check", although nothing can be written then: only
+`V_READONLY` with `RO_BROKEN` or `RO_LEFT` is "refuses".
+
+Not done (K63): the installer's repair could do it by itself.
 
 ## Traps in tests
 
