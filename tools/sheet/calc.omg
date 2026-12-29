@@ -546,8 +546,8 @@ proc store_many(f, m) {
     if f[9] == 2 and (m[1] != f[7] or m[2] != f[8]) {
         # it needs other cells than before: they are given to it when the pass is over
         append(grid.now.book.spills, [f, m])
-        if f[7] * f[8] > 1 or m[1] * m[2] == 0 { return none }
-        return store(f[0], f[1], f[2], length(m[3]) == 0 ? v.CALC : (m[3][0] ?? 0.0))
+        if f[7] * f[8] > 1 or m[1] * m[2] == 0 or grid.value(f[0], f[1], f[2]) == v.SPILL { return none }
+        return store(f[0], f[1], f[2], m[3][0] ?? 0.0)
     }
     for r in 0..f[7] {
         for c in 0..f[8] {
@@ -563,7 +563,7 @@ proc store_many(f, m) {
 
 # Is there anything for this formula to do?
 proc has_work(f) {
-    if f[11] or (f[3][2] & 1) != 0 { return true }
+    if f[11] or (f[3][2] & 1) != 0 or f[9] != 0 and (f[3][2] & 16) != 0 { return true }
     for t in f[3][1] {
         alloc a := none
         if t[0] == 5 and type_of(t[1]) == 2 {
@@ -677,52 +677,77 @@ proc finish(book, f) {
 }
 
 # This one, and before it all that it needs.
+#
+# Those that wait for each other lie on a stack. One gets there because it stands in the
+# formula below it, or because that one has really asked for it (`sure`): of IF(A1>5,B1,C1) only
+# one side is needed. When somebody asks for one that waits itself, there may be a circle. If all
+# on the way have really asked for the next one there is, and else they are all worked out
+# again without looking first at what stands in them.
+alloc ASK := [1 << 40, 0, 0, true]
 proc settle(book, first) {
     alloc stack := none
+    alloc sure := none
     alloc f := first
     loop true {
         if f[4] != pass {
             f[5] := true
             saw := false
             alloc g := waits_for(f)
-            if g != none {
-                if stack == none { stack := [f] }
-                append(stack, g)
-                f := g
-                continue
-            }
-            if f[9] != 3 and has_work(f) {
+            alloc asked := false
+            if g == none and f[9] != 3 and (saw or has_work(f)) {
                 careful := saw
                 try {
                     attempt(f)
                 } except e: Need {
                     g := wanted[0]
+                    asked := true
                 }
                 careful := false
-                if g != none {
-                    if stack == none { stack := [f] }
-                    if g[5] {
-                        # in a circle, from there to here
-                        alloc k := length(stack) - 1
-                        loop stack[k][13] != g[13] { k -= 1 }
-                        loop length(stack) > k {
-                            alloc h := list_pop(stack)
-                            for r in 0..h[7] { for c in 0..h[8] { store(h[0], h[1] + r, h[2] + c, v.CIRCULAR) } }
-                            finish(book, h)
-                        }
-                        if length(stack) == 0 { return none }
-                        f := stack[length(stack) - 1]
-                        continue
-                    }
+            }
+            if g != none {
+                if stack == none {
+                    stack := [f]
+                    sure := [true]
+                }
+                if not g[5] {
                     append(stack, g)
+                    append(sure, asked)
                     f := g
                     continue
                 }
+                alloc k := length(stack) - 1
+                alloc real := true
+                loop stack[k][13] != g[13] {
+                    if not sure[k] { real := false }
+                    k -= 1
+                }
+                if real {
+                    # a circle, from there to here
+                    loop length(stack) > k {
+                        alloc h := list_pop(stack)
+                        list_pop(sure)
+                        for r in 0..h[7] { for c in 0..h[8] { store(h[0], h[1] + r, h[2] + c, v.CIRCULAR) } }
+                        finish(book, h)
+                    }
+                    if length(stack) == 0 { return none }
+                    f := stack[length(stack) - 1]
+                    continue
+                }
+                loop length(stack) > k + 1 {
+                    alloc h := list_pop(stack)
+                    list_pop(sure)
+                    h[5] := false
+                    h[6] := ASK
+                }
+                f := g
+                f[6] := ASK
+                continue
             }
             finish(book, f)
         }
         if stack == none or length(stack) <= 1 { return none }
         list_pop(stack)
+        list_pop(sure)
         f := stack[length(stack) - 1]
     }
 }
@@ -742,6 +767,9 @@ proc start(book) {
         book.chain := [*book.chain, *book.fresh]
         book.fresh := []
     }
+    # what was in their way may be gone
+    for f2 in book.blocked { f2[11] := true }
+    book.blocked := []
     book.pass += 1
     book.stale := false
     pass := book.pass
@@ -798,7 +826,9 @@ proc step(book, ms := 0) {
 proc part_done(book) { return book.run == none or length(book.chain) == 0 ? 1.0 : 1.0 * book.run.at / length(book.chain) }
 
 # Formulas that need other cells than they had get them now. True if the pass has to
-# be followed by another one.
+# be followed by another one. Where two want the same cell the one further up has it, or
+# further to the left, whichever came first; so the result does not depend on what
+# somebody did in which order.
 alloc rounds := 0
 proc give_room(book) {
     if length(book.spills) == 0 {
@@ -810,38 +840,50 @@ proc give_room(book) {
     rounds += 1
     alloc step := book.step
     book.step := none                  # nobody has to undo that: it comes again by itself
+    alloc changed := false
+    pass := book.pass + 1
     for [f, m] in list {
         if not book.is_alive(f) { continue }
         alloc high := m[1]
         alloc wide := m[2]
-        alloc free := high * wide > 0 and rounds < 20 and f[1] + high <= v.ROWS and f[2] + wide <= v.COLUMNS
+        alloc free := high * wide > 0 and rounds < 50 and f[1] + high <= v.ROWS and f[2] + wide <= v.COLUMNS
+        alloc later := []
         if free {
             for r in f[1]..f[1] + high {
                 for c in f[2]..f[2] + wide {
                     alloc piece := grid.piece_at(f[0], r, c)
                     if piece == none { continue }
                     alloc g := piece[1] == none ? none : piece[1][r & 127]
-                    if g != none ? g[13] != f[13] : piece[0][r & 127] != none { free := false }
+                    if g != none and g[9] == 2 and g[13] != f[13] and (g[1] != r or g[2] != c) and (g[1] > f[1] or g[1] == f[1] and g[2] > f[2]) {
+                        append(later, g)
+                    } elif g != none ? g[13] != f[13] : piece[0][r & 127] != none {
+                        free := false
+                    }
                 }
             }
         }
+        alloc wrong := high * wide == 0 ? v.CALC : v.SPILL
+        if not free {
+            if high * wide > 0 { append(book.blocked, f) }
+            if f[7] * f[8] == 1 and grid.value(f[0], f[1], f[2]) == wrong { continue }
+        }
+        changed := true
+        if free { for g2 in later { book.shrink(g2) } }
         book.drop(f)
         f[7] := free ? high : 1
         f[8] := free ? wide : 1
         book.place(f, none)
         f[4] := book.pass
         f[11] := false
-        if free {
-            pass := book.pass + 1
-            store_many(f, m)
-        } else {
-            pass := book.pass + 1
-            store(f[0], f[1], f[2], high * wide == 0 ? v.CALC : v.SPILL)
-        }
-        pass := book.pass
+        if free { store_many(f, m) } else { store(f[0], f[1], f[2], wrong) }
     }
+    pass := book.pass
     book.removed := false
     book.step := step
+    if not changed {
+        rounds := 0
+        return false
+    }
     start(book)
     return true
 }
