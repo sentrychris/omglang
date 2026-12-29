@@ -27,6 +27,14 @@ say() { printf '%s\n' "$*"; }
 fail() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# A folder with all of its path, because links lead there.
+whole() {
+    case "$1" in
+        /*) printf '%s\n' "${1%/}" ;;
+        *) printf '%s\n' "$PWD/${1%/}" ;;
+    esac
+}
+
 # fetch FROM NAME TO: one file of a release, from a folder or an address.
 fetch() {
     case "$1" in
@@ -76,11 +84,17 @@ archive() {
     sed -n "s/^[0-9a-f]\{64\} [ *]\(omg-[0-9][^/]*-$1\.tar\.gz\)\$/\1/p" "$2"
 }
 
-# The file that the login shell reads each time it starts, and the line for it.
+# The file that the login shell reads each time it starts, all that can be it, and the line for it.
 shell_file() {
     case "${SHELL:-}" in
         */zsh) echo "${ZDOTDIR:-$HOME}/.zshrc" ;;
-        */bash) if [ "$(uname -s)" = Darwin ]; then echo "$HOME/.bash_profile"; else echo "$HOME/.bashrc"; fi ;;
+        */bash)
+            [ "$(uname -s)" = Darwin ] || { echo "$HOME/.bashrc"; return; }
+            # bash reads the first of these that is there, and no other.
+            for name in .bash_profile .bash_login .profile; do
+                [ ! -f "$HOME/$name" ] || { echo "$HOME/$name"; return; }
+            done
+            echo "$HOME/.bash_profile" ;;
         */fish) echo "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/omg.fish" ;;
         *) echo "$HOME/.profile" ;;
     esac
@@ -88,9 +102,15 @@ shell_file() {
 
 MARK="# added by the installer of omg"
 
+all_shell_files() {
+    printf '%s\n' "${ZDOTDIR:-$HOME}/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile" \
+        "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/omg.fish"
+}
+
 path_line() {
     case "$1" in
-        *.fish) printf 'fish_add_path "%s" %s\n' "$BIN" "$MARK" ;;
+        # Not fish_add_path: that keeps the folder in a variable of its own for good.
+        *.fish) printf 'contains "%s" $PATH; or set -gx PATH "%s" $PATH %s\n' "$BIN" "$BIN" "$MARK" ;;
         *) printf 'export PATH="%s:$PATH" %s\n' "$BIN" "$MARK" ;;
     esac
 }
@@ -111,27 +131,36 @@ unlink_all() {
     done
 }
 
+# At the end, however it comes: the same version as before is back if the new one is not there.
+clean() {
+    if [ -d "$work/before" ] && [ ! -e "$ROOT/$folder" ]; then mv "$work/before" "$ROOT/$folder"; fi
+    rm -rf "$work"
+}
+
 uninstall() {
     [ -e "$ROOT/installed-by-script" ] || fail "there is nothing in $ROOT that this script has put there"
     unlink_all
-    for old in "$ROOT"/omg-*; do
+    for old in "$ROOT"/omg-[0-9]*; do
         [ ! -d "$old" ] || rm -r "$old"
     done
     rm "$ROOT/installed-by-script"
     rmdir "$ROOT" 2>/dev/null || say "Left $ROOT, which holds other files."
-    file=$(shell_file)
-    if [ -f "$file" ] && grep -qF "$MARK" "$file"; then
-        # Written into the file and not put in its place: it may be a link.
-        rest=$(grep -vF "$MARK" "$file" || true)
-        if [ -n "$rest" ]; then printf '%s\n' "$rest" > "$file"; else rm "$file"; fi
-        say "Took the line for the PATH out of $file."
-    fi
+    # Whoever installed it may have had another shell then.
+    all_shell_files | while IFS= read -r file; do
+        if [ -f "$file" ] && LC_ALL=C grep -qF "$MARK" "$file"; then
+            # Written into the file and not put in its place: it may be a link. Bytes and no
+            # letters, because a file can have some that are no UTF-8.
+            rest=$(LC_ALL=C sed "/$MARK\$/d" "$file")
+            if [ -n "$rest" ]; then printf '%s\n' "$rest" > "$file"; else rm "$file"; fi
+            say "Took the line for the PATH out of $file."
+        fi
+    done
     say "omg is gone."
 }
 
 main() {
-    ROOT=${OMG_HOME:-$HOME/.omg}
-    BIN=${OMG_BIN:-$HOME/.local/bin}
+    ROOT=$(whole "${OMG_HOME:-$HOME/.omg}")
+    BIN=$(whole "${OMG_BIN:-$HOME/.local/bin}")
     version='' from='' path=1 remove=''
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -152,10 +181,13 @@ main() {
     kind=$(system)
     have tar || fail "this needs tar"
 
+    if [ -d "$ROOT" ] && [ ! -e "$ROOT/installed-by-script" ] && [ -n "$(ls -A "$ROOT")" ]; then
+        fail "$ROOT is there and holds files that this script has not put there. Say OMG_HOME=another folder"
+    fi
     mkdir -p "$ROOT" "$BIN"
-    : > "$ROOT/installed-by-script"
+    [ -e "$ROOT/installed-by-script" ] || : > "$ROOT/installed-by-script"
     work=$(mktemp -d "$ROOT/new.XXXXXX")
-    trap 'rm -rf "$work"' EXIT
+    trap clean EXIT
     trap 'exit 1' HUP INT TERM
 
     # SHA256SUMS names the files, and with them the version.
@@ -194,9 +226,11 @@ main() {
     # omg, and what else is in there to be started.
     for tool in "$work/$folder/bin/omg" "$work/$folder"/bin/omg-*; do
         name=${tool##*/}
-        if [ -x "$tool" ] && [ -e "$BIN/$name" ] && [ ! -L "$BIN/$name" ]; then
-            fail "$BIN/$name is there and is no link. Take it away, or say OMG_BIN=another folder"
-        fi
+        [ -x "$tool" ] || continue
+        if [ -L "$BIN/$name" ]; then
+            case "$(readlink "$BIN/$name")" in "$ROOT"/*) continue ;; esac
+        elif [ ! -e "$BIN/$name" ]; then continue; fi
+        fail "$BIN/$name is there and is not from here. Take it away, or say OMG_BIN=another folder"
     done
 
     # The new version stands beside the old one until the link has moved.
@@ -209,7 +243,7 @@ main() {
         ln -s "$tool" "$work/link"
         mv -f "$work/link" "$BIN/${tool##*/}"
     done
-    for old in "$ROOT"/omg-*; do
+    for old in "$ROOT"/omg-[0-9]*; do
         [ "$old" = "$ROOT/$folder" ] || [ ! -d "$old" ] || rm -r "$old"
     done
     # One that this version does not have any more.
@@ -228,7 +262,7 @@ main() {
             file=$(shell_file)
             if [ -z "$path" ]; then
                 say "$BIN is not on your PATH."
-            elif [ -f "$file" ] && grep -qF "$MARK" "$file"; then
+            elif [ -f "$file" ] && LC_ALL=C grep -qF "$MARK" "$file"; then
                 say "Open a new terminal to have omg on the PATH."
             else
                 mkdir -p "$(dirname "$file")"
