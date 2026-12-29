@@ -497,7 +497,7 @@ if [ -n "$(omg_c_compiler)" ]; then log_together c; fi
 
 # === Several programs, one process ========================================
 section "Regression: a program is compiled the same after another one"
-SEVERAL="tests/raw/memory.omg tests/conformance/indexing.omg tests/conformance/values.omg $(cd "$REPO_ROOT" && ls tests/conformance/*.omg | awk 'NR % 7 == 0') tests/raw/layouts.omg"
+SEVERAL="tests/raw/memory.omg tests/conformance/indexing.omg tests/conformance/sure_kinds.omg tests/conformance/typed_parents.omg tests/conformance/typed_fields.omg tests/conformance/values.omg $(cd "$REPO_ROOT" && ls tests/conformance/*.omg | awk 'NR % 7 == 0') tests/raw/layouts.omg"
 # (built first: on macOS `omg` interprets a program as large as this one, which takes
 # 13 minutes instead of seconds)
 # shellcheck disable=SC2086
