@@ -85,6 +85,7 @@ alloc OP_PUSH_FLOAT     := 54
 alloc OP_FLOOR_DIV      := 55
 alloc OP_CALL_METHOD    := 56
 alloc OP_EXPECT         := 57
+alloc OP_HAS_OBJECT     := 60
 
 # Error kinds for the RAISE instruction's payload byte.
 alloc EK_GENERIC        := 0
@@ -3376,7 +3377,7 @@ alloc cc_builtins := [
     "file_remove", "file_rename", "env_get", "interrupted",
     "window_open", "window_draw", "window_poll", "window_close",
     "window_title", "window_cursor", "clipboard_get", "clipboard_set", "random_bytes",
-    "type_of",
+    "type_of", "same",
     "audio_open", "audio_write", "audio_played", "audio_pause", "audio_close",
     "fork",
     "ffi_open", "ffi_sym", "ffi_call", "ffi_close",
@@ -3471,7 +3472,7 @@ proc cc_make_builtin_values(top_scope: {Bool}): [List] {
         for n in counts {
             alloc params := list_join(["abcde"[i] for i in 0..n], ", ")
             alloc called := n == counts[-1] ? full : full + "$" + n
-            cc_emit_text_helper("proc " + full + "(" + params + ") { return " + name + "(" + params + ") }", called)
+            cc_emit_text_helper("proc " + full + "(" + params + ") { return " + name + "(" + params + ") }", called, true)
         }
         append(out, ["MAKE_FUNC", full])
     }
@@ -3496,7 +3497,7 @@ alloc cc_builtin_counts := freeze({
     "ffi_sym": [2], "file_open": [2, 3], "file_rename": [2],
     "file_seek": [2], "file_write": [2], "has_key": [2],
     "list_join": [2], "list_repeat": [2], "list_truncate": [2],
-    "pow": [2], "process_start": [2], "process_stop": [2],
+    "pow": [2], "same": [2], "process_start": [2], "process_stop": [2],
     "process_kill": [2], "process_signal": [2], "process_wait": [2], "process_event": [2], "pty_write": [2],
     "file_set_mtime": [2], "make_link": [2], "tcp_listen": [2], "tcp_nonblocking": [2], "udp_open": [2], "udp_recv": [2], "udp_set": [2],
     "tcp_read": [2], "window_cursor": [2], "window_title": [2],
@@ -3531,7 +3532,7 @@ proc compile_builtin_call(name: String, args: [List]): Bool {
         i := i + 1
     }
     if fits {
-        cc_emit(["BUILTIN", [name, n]])
+        cc_emit(["BUILTIN", cc_asks and has_key(CC_ASKING_BUILTINS, name) ? [name, n, CC_ASKING_BUILTINS[name]] : [name, n]])
     } else {
         cc_emit(["BUILD_LIST", n])
         cc_emit(["BUILTIN", ["call_builtin", 2]])
@@ -3574,7 +3575,7 @@ proc compile_raise(name: String, kind: Int, args: [List]): Bool {
             cc_emit_simple("ADD")
         }
         compile_expr(args[1])
-        cc_emit_simple("ADD")
+        cc_emit(["ADD", "text"])
         cc_emit(["RAISE", EK_NAMED])
         return false
     }
@@ -4264,6 +4265,8 @@ alloc cc_result_name := ""
 
 alloc cc_need_expect_helper := false
 alloc cc_need_format_helper := false
+alloc cc_asks := true          # can what is compiled now meet an object with operators of its own?
+alloc cc_operators := {}       # the methods for operators that classes of the program have
 alloc CC_NONE_NODE := ["none", 0]
 
 # Add {name: type} to `acc` for what `node` declares with a type, in the
@@ -4771,7 +4774,7 @@ alloc CC_FORMAT_HELPER := "proc __omg_format(v, width, digits, fill, side, plus,
     if digits != none and not number and kind != 4 {
         _omg_vm_type_error_handle(\"a format with digits takes a number or a String\")
     }
-    alloc text := \"\" + v
+    alloc text := f\"{v}\"
     alloc sign := \"\"
     if kind == 4 {
         if digits != none and length(text) > digits { text := text[0:digits] }
@@ -4898,7 +4901,7 @@ alloc CC_FORMAT_HELPER := "proc __omg_format(v, width, digits, fill, side, plus,
 
 # Adds a proc to the program that is not in its text. `name` is what the bytecode calls it, if not
 # as it is written there.
-proc cc_emit_text_helper(text: String, name: String := "") {
+proc cc_emit_text_helper(text: String, name: String := "", asks: Bool := false) {
     alloc saved_scopes := cc_local_scopes
     alloc saved_fidx := cc_current_file_idx
     alloc saved_line := cc_current_line
@@ -4913,7 +4916,13 @@ proc cc_emit_text_helper(text: String, name: String := "") {
     cc_current_line := 0
     cc_current_prefix := ""
     alloc made := parse_program("", tokenize(text, ""))[0]
+    # In the REPL a call is one of what the name holds, but these are there for certain.
+    alloc saved_repl := cc_in_repl
+    cc_in_repl := false
+    cc_asks := asks
     alloc pair := compile_function_body(made[2], made[3], false, "")
+    cc_asks := true
+    cc_in_repl := saved_repl
     append(cc_pending_funcs, [name == "" ? made[1] : name, made[2], pair[0], list_repeat([0, 0], length(pair[0])), 0])
     cc_file_top_names := saved_names
     cc_known_procs := saved_known
@@ -4922,6 +4931,439 @@ proc cc_emit_text_helper(text: String, name: String := "") {
     cc_current_line := saved_line
     cc_current_prefix := saved_prefix
 }
+
+# === Operators of classes ==================================================
+#
+# A class can say what `+`, `==`, `for` and so on do with its objects: it has a
+# method with a name such as `__add__` (ADR 80). No back end knows of that. All
+# they have is the instruction HAS_OBJECT, which looks at the operands on the
+# stack, leaves them there, and says whether an object is among them. In front
+# of an operator the compiler puts
+#
+#         HAS_OBJECT
+#         JUMP_IF_FALSE plain
+#         CALL __omg_op_add        # asks the class, or does what is below
+#         JUMP done
+#     plain:
+#         ADD
+#     done:
+#
+# and it does so only in a program with a class that has a method for it. The procs
+# that it calls are written in OMG and follow here, so that all back ends do
+# the same. A program without such classes is what it would be without all this.
+
+# The names, and with how many arguments they are called. `__call__` is not one
+# for an operator, and can have any number.
+alloc CC_OPERATOR_METHODS := freeze({
+    "__add__": 1, "__sub__": 1, "__mul__": 1, "__truediv__": 1, "__floordiv__": 1, "__mod__": 1, "__pow__": 1,
+    "__and__": 1, "__or__": 1, "__xor__": 1, "__lshift__": 1, "__rshift__": 1,
+    "__radd__": 1, "__rsub__": 1, "__rmul__": 1, "__rtruediv__": 1, "__rfloordiv__": 1, "__rmod__": 1, "__rpow__": 1,
+    "__rand__": 1, "__ror__": 1, "__rxor__": 1, "__rlshift__": 1, "__rrshift__": 1,
+    "__neg__": 0, "__invert__": 0, "__eq__": 1, "__cmp__": 1, "__str__": 0, "__len__": 0,
+    "__getitem__": 1, "__setitem__": 2, "__contains__": 1, "__iter__": 0
+})
+
+# What somebody could write who knows Python, and what is written here.
+alloc CC_OTHER_METHODS := freeze({
+    "__init__": "the method that makes an object is called 'init'", "__new__": "the method that makes an object is called 'init'",
+    "__ne__": "'!=' asks '__eq__'", "__lt__": "'<', '<=', '>' and '>=' ask '__cmp__'",
+    "__le__": "'<', '<=', '>' and '>=' ask '__cmp__'", "__gt__": "'<', '<=', '>' and '>=' ask '__cmp__'",
+    "__ge__": "'<', '<=', '>' and '>=' ask '__cmp__'", "__repr__": "a text is made with '__str__'",
+    "__div__": "'/' asks '__truediv__'", "__bool__": "every object counts as true",
+    "__iadd__": "'a += b' is 'a := a + b' and asks '__add__'", "__del__": "'defer' says what happens at the end of a block"
+})
+
+# Methods whose names begin and end with `__` are for the language. One that it does
+# not know, or that has the wrong parameters, would never be called.
+proc cc_check_operators(methods: [List], static_methods: [List]) {
+    for one in methods {
+        alloc name := one[0]
+        if cc_is_dunder(name) == false or name == "__call__" { continue }
+        cc_current_line := one[3]
+        if has_key(CC_OPERATOR_METHODS, name) == false {
+            alloc why := has_key(CC_OTHER_METHODS, name) ? CC_OTHER_METHODS[name] : ""
+            if why == "" {
+                alloc other := cc_nearest(name, [dict_keys(CC_OPERATOR_METHODS), ["__call__"]])
+                why := other == "" ? "such names are for operators" : "did you mean '" + other + "'?"
+            }
+            panic("SyntaxError: There is no operator for a method '" + name + "' (" + why + ") on line " + line_in(cc_current_line) + " in " + cc_current_file)
+        }
+        alloc takes := CC_OPERATOR_METHODS[name]
+        alloc most := length(one[1])
+        alloc least := most - (length(one) > 4 ? length(one[4][2]) : 0)
+        if takes < least or takes > most {
+            panic("SyntaxError: '" + name + "' has to take " + (takes == 0 ? "no arguments" : takes == 1 ? "one argument" : "two arguments") + " on line " + line_in(cc_current_line) + " in " + cc_current_file)
+        }
+        cc_operators[name] := true
+    }
+    for one in static_methods {
+        if cc_is_dunder(one[0]) {
+            panic("SyntaxError: '" + one[0] + "' cannot be static on line " + line_in(one[3]) + " in " + cc_current_file)
+        }
+    }
+}
+
+proc cc_is_dunder(name: String): Bool {
+    return length(name) > 4 and name[0:2] == "__" and name[length(name) - 2:] == "__"
+}
+
+# What HAS_OBJECT is asked. The first three say which operands count, from the top
+# of the stack; an object is a dict with a class, and a holder is a list or a
+# dict, in which there can be objects.
+alloc CC_TOP := 1
+alloc CC_SECOND := 2
+alloc CC_THIRD := 4
+alloc CC_OBJECT := 8           # is one of them an object?
+alloc CC_HOLDER := 16          # is one of them a holder?
+alloc CC_TOP_TO_TEXT := 32     # is the top one a holder, and the second one a String?
+alloc CC_TO_TEXT_TOP := 64     # the other way round
+
+# Operators with two sides: [the sign, the name in the middle of `__add__` and `__radd__`].
+alloc CC_SIDED := freeze({
+    ADD: ["+", "add"], SUB: ["-", "sub"], MUL: ["*", "mul"], DIV: ["/", "truediv"], FLOOR_DIV: ["//", "floordiv"],
+    MOD: ["%", "mod"], pow: ["**", "pow"], BAND: ["&", "and"], BOR: ["|", "or"], BXOR: ["^", "xor"],
+    SHL: ["<<", "lshift"], SHR: [">>", "rshift"]
+})
+# Builtins that ask as well, and what for: `pow` as `**`, `key` for the text of a key.
+alloc CC_ASKING_BUILTINS := freeze({length: "length", pow: "pow", has_key: "key", dict_delete: "key"})
+alloc CC_ORDERINGS := freeze({LT: 0, LE: 1, GT: 2, GE: 3})
+
+# What has to be asked before this instruction. For each thing: [what HAS_OBJECT is
+# asked, the instructions for a yes, do they do all of it?]; when they do not,
+# the instruction itself comes after them. `before` is what made the value on
+# top, or NOP where jumps meet.
+proc cc_asks_before(instr: List, before: List): [List] {
+    alloc [op, arg] := instr
+    if op == "BUILTIN" and length(arg) == 3 {
+        op := arg[2]
+        arg := true
+    }
+    alloc known := cc_operators
+    if op == "STORE_LOCAL" {
+        if has_key(known, "__iter__") == false or arg[0] != "_" { return [] }
+        # At the top level of a module it is "__mod_3____for_seq_1".
+        alloc start := arg[:6] == "__mod_" ? str_find(arg, "__", 6) + 2 : 0
+        alloc plain := arg[start:]
+        if plain[0:10] == "__for_seq_" or plain[0:10] == "__for_raw_" or plain[0:9] == "__lc_seq_" or plain[0:9] == "__lc_raw_" or plain[0:7] == "__sp_s_" {
+            return [[CC_TOP | CC_OBJECT, [["CALL", "__omg_iter"]], false]]
+        }
+        return []
+    }
+    alloc shows := has_key(known, "__str__")
+    if op == "RAISE" {
+        return shows and arg == EK_GENERIC and cc_no_object(before) == false ? [CC_ASK_TEXT] : []
+    }
+    if arg != true and arg != "text" and arg != "absent" { return [] }
+    if op == "EMIT" { return shows and cc_no_object(before) == false ? [CC_ASK_TEXT] : [] }
+    if has_key(CC_SIDED, op) {
+        alloc name := CC_SIDED[op][1]
+        alloc asks := has_key(known, "__" + name + "__") or has_key(known, "__r" + name + "__")
+        alloc all := []
+        alloc how := asks ? CC_TOP | CC_SECOND | CC_OBJECT : 0
+        if op == "ADD" and shows {
+            append(all, [CC_TOP_TO_TEXT, [["CALL", "__omg_text"]], false])
+            how := how | CC_TO_TEXT_TOP
+        }
+        if how != 0 and arg != "text" { append(all, [how, [["CALL", "__omg_op_" + name]], true]) }
+        return all
+    }
+    if has_key(CC_ORDERINGS, op) {
+        if has_key(known, "__cmp__") == false { return [] }
+        return [[CC_TOP | CC_SECOND | CC_OBJECT, [["PUSH_INT", CC_ORDERINGS[op]], ["CALL", "__omg_compare"]], true]]
+    }
+    if op == "EQ" or op == "NE" {
+        if has_key(known, "__eq__") == false and has_key(known, "__cmp__") == false { return [] }
+        alloc does := [["CALL", "__omg_equal"]]
+        if op == "NE" { does := does + [["PUSH_BOOL", false], ["EQ", false]] }
+        return [[CC_TOP | CC_SECOND | CC_HOLDER, does, true]]
+    }
+    if op == "NEG" and has_key(known, "__neg__") { return [[CC_TOP | CC_OBJECT, [["CALL", "__omg_neg"]], true]] }
+    if op == "NOT" and has_key(known, "__invert__") { return [[CC_TOP | CC_OBJECT, [["CALL", "__omg_invert"]], true]] }
+    if op == "length" and has_key(known, "__len__") { return [[CC_TOP | CC_OBJECT, [["CALL", "__omg_length"]], true]] }
+    alloc all := []
+    if op == "STORE_INDEX" {
+        alloc stores := [["CALL", "__omg_set_item"], ["POP", false]]
+        if has_key(known, "__setitem__") { append(all, [CC_THIRD | CC_OBJECT, stores, true]) }
+        if shows { append(all, [CC_SECOND | CC_HOLDER, stores, true]) }
+        return all
+    }
+    if op == "INDEX" and has_key(known, "__getitem__") {
+        append(all, [CC_SECOND | CC_OBJECT, [["CALL", arg == "absent" ? "__omg_item_or_none" : "__omg_item"]], true])
+    }
+    if op == "has" and has_key(known, "__getitem__") { append(all, [CC_SECOND | CC_OBJECT, [["CALL", "__omg_has_item"]], true]) }
+    if op == "in" and (has_key(known, "__contains__") or has_key(known, "__iter__")) {
+        append(all, [CC_SECOND | CC_OBJECT, [["CALL", "__omg_in"]], true])
+    }
+    # The keys of a dict are texts.
+    if (op == "INDEX" or op == "in" or op == "key" or op == "has") and shows and cc_no_object(before) == false { append(all, CC_ASK_TEXT) }
+    return all
+}
+
+alloc CC_ASK_TEXT := [CC_TOP | CC_HOLDER, [["CALL", "__omg_text"]], false]
+
+# Is there certainly no object in what this instruction leaves?
+proc cc_no_object(instr: List): Bool {
+    return instr[0] == "PUSH_STR" or instr[0] == "PUSH_INT" or (instr[0] == "ADD" and instr[1] == "text")
+}
+
+# Put the questions into all that has been compiled, and add the procs that they need.
+proc cc_ask_objects() {
+    alloc called := {}
+    alloc made := cc_ask_in(cc_code, cc_lines, called)
+    cc_code := made[0]
+    cc_lines := made[1]
+    for one in cc_pending_funcs {
+        made := cc_ask_in(one[2], one[3], called)
+        one[2] := made[0]
+        one[3] := made[1]
+    }
+    alloc wanted := dict_keys(called)
+    alloc i := 0
+    loop i < length(wanted) {
+        if has_key(CC_OPERATOR_PROCS, wanted[i]) {
+            alloc [needs, text] := CC_OPERATOR_PROCS[wanted[i]]
+            for more in cc_with_key(text, "k") == text ? needs : needs + ["__omg_text"] {
+                if has_key(called, more) == false {
+                    called[more] := true
+                    append(wanted, more)
+                }
+            }
+        } elif has_key(called, "__omg_method") == false {
+            called["__omg_method"] := true
+            append(wanted, "__omg_method")
+        }
+        i += 1
+    }
+    for name, about in CC_OPERATOR_PROCS {
+        if has_key(called, name) { cc_emit_text_helper(cc_with_key(about[1], name == "__omg_in" ? "item" : "key")) }
+    }
+    for op, about in CC_SIDED {
+        alloc [sign, name] := about
+        if has_key(called, "__omg_op_" + name) == false { continue }
+        # A String and something else make a text, whatever its class says.
+        alloc text := op != "ADD" ? "" : "if type_of(a) == 4 or type_of(b) == 4 { return " +
+            (has_key(cc_operators, "__str__") ? "__omg_text(a) + __omg_text(b)" : "a + b") + " }\n"
+        cc_emit_text_helper("proc __omg_op_" + name + "(a, b) {\n" + text +
+            "alloc f := __omg_method(a, \"__" + name + "__\")\nif f != none { return f(a, b) }\n" +
+            "f := __omg_method(b, \"__r" + name + "__\")\nif f != none { return f(b, a) }\nreturn a " + sign + " b }")
+    }
+}
+
+# KEY in the text of a proc is the key of a dict, for which an object becomes a text.
+proc cc_with_key(text: String, name: String): String {
+    alloc at := str_find(text, "KEY", 0)
+    if at < 0 { return text }
+    alloc key := has_key(cc_operators, "__str__") ? "type_of(" + name + ") == 5 or type_of(" + name + ") == 6 ? __omg_text(" + name + ") : " + name : name
+    return text[0:at] + key + text[at + 3:]
+}
+
+proc cc_ask_in(code: [List], lines: [[Int]], called: {Bool}): [List] {
+    alloc n := length(code)
+    alloc out := []
+    alloc out_lines := []
+    alloc at := list_repeat(0, n + 1)      # old instruction -> new one
+    alloc jumps := []                      # instructions of `out` that lead to an old one
+    alloc targets := {}
+    for instr in code {
+        if instr[0] == "JUMP" or instr[0] == "JUMP_IF_FALSE" or instr[0] == "SETUP_EXCEPT" { targets[instr[1]] := true }
+    }
+    alloc i := 0
+    loop i < n {
+        alloc instr := code[i]
+        alloc line := lines[i]
+        at[i] := length(out)
+        alloc ends := []                   # the jumps to behind it
+        # `s := s + x` is quick when nothing comes between the two, so each way
+        # has its own STORE.
+        alloc store := instr[0] == "ADD" and i + 1 < n and code[i + 1][0] == "STORE" and has_key(targets, i + 1) == false ? code[i + 1] : false
+        for ask in cc_asks_before(instr, i == 0 or has_key(targets, i) ? ["NOP", false] : code[i - 1]) {
+            alloc [how, does, all] := ask
+            append(out, ["HAS_OBJECT", how])
+            alloc more := all ? (store == false ? 1 : 2) : 0
+            append(out, ["JUMP_IF_FALSE", length(out) + 1 + length(does) + more])
+            for one in does {
+                append(out, one)
+                if one[0] == "CALL" { called[one[1]] := true }
+            }
+            if all {
+                if store != false { append(out, store) }
+                append(ends, length(out))
+                append(out, ["JUMP", 0])
+            }
+        }
+        if instr[0] == "JUMP" or instr[0] == "JUMP_IF_FALSE" or instr[0] == "SETUP_EXCEPT" { append(jumps, length(out)) }
+        append(out, instr)
+        if length(ends) > 0 and store != false {
+            i += 1
+            at[i] := length(out)
+            append(out, store)
+        }
+        for end in ends { out[end] := ["JUMP", length(out)] }
+        loop length(out_lines) < length(out) { append(out_lines, line) }
+        i += 1
+    }
+    at[n] := length(out)
+    for j in jumps { out[j] := [out[j][0], at[out[j][1]]] }
+    return [out, out_lines]
+}
+
+# The procs: name -> [those that it calls, the text]. Operators in them ask nobody.
+alloc CC_OPERATOR_PROCS := freeze({
+    "__omg_method": [[], "proc __omg_method(v, name) {
+        if type_of(v) != 6 or not has_key(v, \"__class__\") { return none }
+        alloc c := v.__class__
+        if type_of(c) != 6 or not has_key(c, \"__methods__\") or not has_key(c.__methods__, name) { return none }
+        return c.__methods__[name]
+    }"],
+    "__omg_kind_of": [[], "proc __omg_kind_of(v) {
+        if type_of(v) == 6 and has_key(v, \"__class__\") { return v.__class__.__name__ }
+        return [\"None\", \"Bool\", \"Int\", \"Float\", \"String\", \"List\", \"Dict\", \"Proc\"][type_of(v)]
+    }"],
+    "__omg_compare": [["__omg_method", "__omg_number"], "proc __omg_compare(a, b, how) {
+        alloc c := none
+        alloc f := __omg_method(a, \"__cmp__\")
+        if f != none {
+            c := f(a, b)
+        } else {
+            f := __omg_method(b, \"__cmp__\")
+            if f == none { return how == 0 ? a < b : how == 1 ? a <= b : how == 2 ? a > b : a >= b }
+            c := f(b, a)
+            how := how ^ 2
+        }
+        if __omg_number(c) == none { return false }
+        return how == 0 ? c < 0 : how == 1 ? c <= 0 : how == 2 ? c > 0 : c >= 0
+    }"],
+    "__omg_number": [["__omg_kind_of"], "proc __omg_number(c) {
+        if c != none and type_of(c) != 2 and type_of(c) != 3 {
+            _omg_vm_type_error_handle(\"__cmp__() has to give a number or none, not \" + __omg_kind_of(c))
+        }
+        return c
+    }"],
+    "__omg_bool": [["__omg_kind_of"], "proc __omg_bool(v, name) {
+        if type_of(v) != 1 { _omg_vm_type_error_handle(name + \"() has to give a Bool, not \" + __omg_kind_of(v)) }
+        return v
+    }"],
+    "__omg_equal": [["__omg_asked_equal"], "proc __omg_equal(a, b) {
+        alloc ka := type_of(a)
+        alloc kb := type_of(b)
+        if ka != 5 and ka != 6 and kb != 5 and kb != 6 { return a == b }
+        if ka == 0 or kb == 0 { return false }
+        if same(a, b) { return true }
+        if ka == 6 {
+            alloc r := __omg_asked_equal(a, b)
+            if r != none { return r }
+        }
+        if kb == 6 {
+            alloc r := __omg_asked_equal(b, a)
+            if r != none { return r }
+        }
+        if ka != kb or length(a) != length(b) { return false }
+        if ka == 6 {
+            for k in dict_keys(a) {
+                if not has_key(b, k) or not has_key(a, k) or not __omg_equal(a[k], b[k]) { return false }
+            }
+            return true
+        }
+        alloc i := 0
+        loop i < length(a) {
+            if i >= length(b) or not __omg_equal(a[i], b[i]) { return false }
+            i := i + 1
+        }
+        return true
+    }"],
+    "__omg_asked_equal": [["__omg_method", "__omg_bool", "__omg_number"], "proc __omg_asked_equal(a, b) {
+        alloc f := __omg_method(a, \"__eq__\")
+        if f != none { return __omg_bool(f(a, b), \"__eq__\") }
+        f := __omg_method(a, \"__cmp__\")
+        if f == none { return none }
+        alloc c := __omg_number(f(a, b))
+        return c == none ? false : c == 0
+    }"],
+    "__omg_text": [["__omg_shown"], "proc __omg_text(v) { return __omg_shown(v, []) }"],
+    "__omg_shown": [["__omg_method", "__omg_kind_of"], "proc __omg_shown(v, around) {
+        alloc kind := type_of(v)
+        if kind != 5 and kind != 6 { return \"\" + v }
+        if kind == 6 {
+            alloc f := __omg_method(v, \"__str__\")
+            if f != none {
+                alloc text := f(v)
+                if type_of(text) != 4 { _omg_vm_type_error_handle(\"__str__() has to give a String, not \" + __omg_kind_of(text)) }
+                return text
+            }
+        }
+        if length(around) >= 256 { return kind == 5 ? \"[...]\" : \"{...}\" }
+        for one in around {
+            if same(one, v) { return kind == 5 ? \"[...]\" : \"{...}\" }
+        }
+        append(around, v)
+        alloc parts := []
+        if kind == 5 {
+            alloc i := 0
+            loop i < length(v) {
+                append(parts, __omg_shown(v[i], around))
+                i := i + 1
+            }
+        } else {
+            for k in dict_keys(v) {
+                if has_key(v, k) { append(parts, k + \": \" + __omg_shown(v[k], around)) }
+            }
+        }
+        list_pop(around)
+        return (kind == 5 ? \"[\" : \"{\") + list_join(parts, \", \") + (kind == 5 ? \"]\" : \"}\")
+    }"],
+    "__omg_neg": [["__omg_method"], "proc __omg_neg(v) {
+        alloc f := __omg_method(v, \"__neg__\")
+        return f == none ? -v : f(v)
+    }"],
+    "__omg_invert": [["__omg_method"], "proc __omg_invert(v) {
+        alloc f := __omg_method(v, \"__invert__\")
+        return f == none ? ~v : f(v)
+    }"],
+    "__omg_length": [["__omg_method", "__omg_kind_of"], "proc __omg_length(v) {
+        alloc f := __omg_method(v, \"__len__\")
+        if f == none { return length(v) }
+        alloc n := f(v)
+        if type_of(n) != 2 { _omg_vm_type_error_handle(\"__len__() has to give an Int, not \" + __omg_kind_of(n)) }
+        if n < 0 { _omg_vm_value_error_handle(\"__len__() gave \" + n) }
+        return n
+    }"],
+    "__omg_item": [["__omg_method"], "proc __omg_item(v, key) {
+        alloc f := __omg_method(v, \"__getitem__\")
+        return f == none ? v[KEY] : f(v, key)
+    }"],
+    "__omg_item_or_none": [["__omg_method"], "proc __omg_item_or_none(v, key) {
+        alloc f := __omg_method(v, \"__getitem__\")
+        if f == none { return v[KEY] }
+        try { return f(v, key) } except err: KeyError { return none } except err: IndexError { return none }
+    }"],
+    "__omg_has_item": [["__omg_method"], "proc __omg_has_item(v, key) {
+        return __omg_method(v, \"__getitem__\") != none or has_key(v, KEY)
+    }"],
+    "__omg_set_item": [["__omg_method"], "proc __omg_set_item(v, key, value) {
+        alloc f := __omg_method(v, \"__setitem__\")
+        if f == none { v[KEY] := value } else { f(v, key, value) }
+        return none
+    }"],
+    "__omg_iter": [["__omg_method"], "proc __omg_iter(v) {
+        for i in 0..100 {
+            alloc f := __omg_method(v, \"__iter__\")
+            if f == none { return v }
+            v := f(v)
+        }
+        _omg_vm_type_error_handle(\"__iter__() gives objects with an __iter__() again and again, and never a list\")
+    }"],
+    "__omg_in": [["__omg_method", "__omg_bool", "__omg_iter", "__omg_equal"], "proc __omg_in(v, item) {
+        alloc f := __omg_method(v, \"__contains__\")
+        if f != none { return __omg_bool(f(v, item), \"__contains__\") }
+        alloc all := __omg_iter(v)
+        if type_of(all) == 6 { return has_key(all, KEY) }
+        if type_of(all) != 5 { return item in all }
+        for one in all {
+            if __omg_equal(one, item) { return true }
+        }
+        return false
+    }"]
+})
 
 proc cc_collect_top_classes(node: List, acc: {Bool}): {Bool} {
     alloc kind := node[0]
@@ -5110,6 +5552,12 @@ proc cc_emit(instr: List) {
 
 proc cc_emit_simple(opname: String) {
     cc_emit([opname, false])
+}
+
+# The same for what the program itself says, where an object can be asked: see
+# cc_ask_objects.
+proc cc_emit_operator(opname: String) {
+    cc_emit([opname, cc_asks])
 }
 
 # Intern a source-file path into cc_src_files, returning its index.
@@ -5653,7 +6101,7 @@ proc cc_compile_in_expr(node: List, negate: Bool): Bool {
     alloc jf_not_dict := cc_placeholder("JUMP_IF_FALSE")
     cc_emit(["LOAD", cc_resolve_load(c_var)])
     cc_emit(["LOAD", cc_resolve_load(v_var)])
-    cc_emit(["BUILTIN", ["has_key", 2]])
+    cc_emit(["BUILTIN", cc_asks ? ["has_key", 2, "in"] : ["has_key", 2]])
     cc_emit(["STORE", cc_resolve_store(r_var)])
     alloc jmp_done1 := cc_placeholder("JUMP")
     cc_patch(jf_not_dict, length(cc_code))
@@ -5696,7 +6144,7 @@ proc cc_compile_in_expr(node: List, negate: Bool): Bool {
     cc_emit(["LOAD", cc_resolve_load(i_var)])
     cc_emit_simple("INDEX")
     cc_emit(["LOAD", cc_resolve_load(v_var)])
-    cc_emit_simple("EQ")
+    cc_emit_operator("EQ")
     alloc jf_next := cc_placeholder("JUMP_IF_FALSE")
     cc_emit(["PUSH_BOOL", true])
     cc_emit(["STORE", cc_resolve_store(r_var)])
@@ -5818,7 +6266,7 @@ proc cc_emit_comp_body(is_dict: Bool, elem_or_key: List, val_expr: Bool | List, 
         compile_expr(elem_or_key)
         compile_expr(val_expr)
         cc_current_line := cc_node_line(elem_or_key)
-        cc_emit_simple("STORE_INDEX")
+        cc_emit_operator("STORE_INDEX")
     } else {
         cc_emit(["LOAD", cc_resolve_load(res_name)])
         compile_expr(elem_or_key)
@@ -6430,9 +6878,11 @@ proc cc_compile_or_absent(node: List): Int {
     compile_expr(base)
     compile_expr(key)
     cc_current_line := cc_node_line(node)
-    cc_emit(["BUILTIN", ["_omg_has", 2]])
+    cc_emit(["BUILTIN", cc_asks and node[0] == "index" ? ["_omg_has", 2, "has"] : ["_omg_has", 2]])
     alloc absent := cc_placeholder("JUMP_IF_FALSE")
     compile_expr([node[0], base, node[0] == "dot" ? node[2] : key, cc_node_line(node)])
+    # An object with `__getitem__` is asked once: its KeyError says that nothing is there.
+    if cc_asks and node[0] == "index" and cc_code[-1][0] == "INDEX" { cc_code[length(cc_code) - 1] := ["INDEX", "absent"] }
     return absent
 }
 
@@ -6524,7 +6974,7 @@ proc compile_node(node: List): Bool {
         loop i < n {
             compile_expr(parts[i])
             cc_current_line := node[2]
-            cc_emit_simple("ADD")
+            cc_emit(["ADD", "text"])
             i := i + 1
         }
         return false
@@ -6878,7 +7328,7 @@ proc compile_node(node: List): Bool {
     if kind == "index" {
         compile_expr(node[1])
         compile_expr(node[2])
-        cc_emit_simple("INDEX")
+        cc_emit_operator("INDEX")
         return false
     }
     if kind == "slice" {
@@ -6984,11 +7434,11 @@ proc compile_node(node: List): Bool {
     if kind == "unary" {
         compile_expr(node[2])
         if node[1] == "neg"  {
-            cc_emit_simple("NEG")
+            cc_emit_operator("NEG")
             return false
         }
         if node[1] == "bnot" {
-            cc_emit_simple("NOT")
+            cc_emit_operator("NOT")
             return false
         }
         if node[1] == "plus" { return false }
@@ -7033,13 +7483,18 @@ proc compile_node(node: List): Bool {
             compile_expr(node[2])
             compile_expr(node[3])
             cc_current_line := node[4]
-            cc_emit(["BUILTIN", ["pow", 2]])
+            cc_emit(["BUILTIN", cc_asks ? ["pow", 2, "pow"] : ["pow", 2]])
             return false
         }
         compile_expr(node[2])
         compile_expr(node[3])
         if has_key(CC_BIN_OPS, op) {
-            cc_emit_simple(CC_BIN_OPS[op])
+            # Nobody is asked whether it is `none`.
+            if (op == "eq" or op == "ne") and (node[2][0] == "none" or node[3][0] == "none") {
+                cc_emit_simple(CC_BIN_OPS[op])
+            } else {
+                cc_emit_operator(CC_BIN_OPS[op])
+            }
             return false
         }
         panic("unknown binary op " + op)
@@ -9345,6 +9800,7 @@ proc cc_compile_class(stmt: List): Bool {
     # The procs of the class are __cls_<number>_<kind>$<class>$<name>;
     # display_name in backend.omg turns that into what people read.
     alloc cls_procs := "__cls_" + cid
+    cc_check_operators(inst_methods, static_methods)
 
     # 1. Evaluate and validate parent class (in enclosing scope/context).
     alloc parent_var := false
@@ -9651,7 +10107,7 @@ proc cc_compile_match(stmt: List): Bool {
             cc_emit(["LOAD", cc_resolve_load(subj_var)])
             compile_expr(pats[0])
             cc_current_line := case_line
-            cc_emit_simple("EQ")
+            cc_emit(["EQ", cc_asks and pats[0][0] != "none"])
             alloc jf_next := cc_placeholder("JUMP_IF_FALSE")
             compile_block_node(body)
             append(end_jumps, cc_placeholder("JUMP"))
@@ -9664,7 +10120,7 @@ proc cc_compile_match(stmt: List): Bool {
                 cc_emit(["LOAD", cc_resolve_load(subj_var)])
                 compile_expr(pats[pi])
                 cc_current_line := case_line
-                cc_emit_simple("EQ")
+                cc_emit(["EQ", cc_asks and pats[pi][0] != "none"])
                 alloc jf_try := cc_placeholder("JUMP_IF_FALSE")
                 append(hit_jumps, cc_placeholder("JUMP"))
                 cc_patch(jf_try, length(cc_code))
@@ -9674,7 +10130,7 @@ proc cc_compile_match(stmt: List): Bool {
             cc_emit(["LOAD", cc_resolve_load(subj_var)])
             compile_expr(pats[pn - 1])
             cc_current_line := case_line
-            cc_emit_simple("EQ")
+            cc_emit(["EQ", cc_asks and pats[pn - 1][0] != "none"])
             alloc jf_next2 := cc_placeholder("JUMP_IF_FALSE")
             alloc body_pc := length(cc_code)
             alloc hi := 0
@@ -9737,7 +10193,7 @@ proc compile_stmt(stmt: List): Bool {
     alloc kind := stmt[0]
     if kind == "emit" {
         compile_expr(stmt[1])
-        cc_emit_simple("EMIT")
+        cc_emit_operator("EMIT")
         return false
     }
     if kind == "decl" {
@@ -9803,7 +10259,7 @@ proc compile_stmt(stmt: List): Bool {
         compile_expr(stmt[1])
         compile_expr(stmt[2])
         compile_expr(stmt[3])
-        cc_emit_simple("STORE_INDEX")
+        cc_emit_operator("STORE_INDEX")
         return false
     }
     if kind == "aug_assign" {
@@ -9812,7 +10268,7 @@ proc compile_stmt(stmt: List): Bool {
             cc_emit(["LOAD", cc_resolve_load(comp_tmp)])
             compile_expr(stmt[3])
             cc_current_line := stmt[4]
-            cc_emit_simple(CC_BIN_OPS[stmt[2]])
+            cc_emit_operator(CC_BIN_OPS[stmt[2]])
             cc_current_line := cc_node_line(stmt)
             cc_emit_expect_for(stmt[1], ["bin", stmt[2], ["id", stmt[1], stmt[4]], stmt[3], stmt[4]])
             cc_emit(["STORE", cc_resolve_store(comp_tmp)])
@@ -9824,7 +10280,7 @@ proc compile_stmt(stmt: List): Bool {
         cc_emit(["LOAD", cc_resolve_load(stmt[1])])
         compile_expr(stmt[3])
         cc_current_line := stmt[4]
-        cc_emit_simple(CC_BIN_OPS[stmt[2]])
+        cc_emit_operator(CC_BIN_OPS[stmt[2]])
         cc_current_line := cc_node_line(stmt)
         if cc_types_written {
             cc_emit_expect_for(stmt[1], ["bin", stmt[2], ["id", stmt[1], stmt[4]], stmt[3], stmt[4]])
@@ -9837,19 +10293,19 @@ proc compile_stmt(stmt: List): Bool {
         cc_emit(["ATTR", stmt[2]])
         compile_expr(stmt[4])
         cc_current_line := stmt[5]
-        cc_emit_simple(CC_BIN_OPS[stmt[3]])
+        cc_emit_operator(CC_BIN_OPS[stmt[3]])
         cc_current_line := cc_node_line(stmt)
         cc_emit(["STORE_ATTR", stmt[2]])
         return false
     }
     if kind == "aug_index_assign" {
         cc_twice([stmt[1], stmt[2]], cc_node_line(stmt))
-        cc_emit_simple("INDEX")
+        cc_emit_operator("INDEX")
         compile_expr(stmt[4])
         cc_current_line := stmt[5]
-        cc_emit_simple(CC_BIN_OPS[stmt[3]])
+        cc_emit_operator(CC_BIN_OPS[stmt[3]])
         cc_current_line := cc_node_line(stmt)
-        cc_emit_simple("STORE_INDEX")
+        cc_emit_operator("STORE_INDEX")
         return false
     }
     if kind == "expr_stmt" {
@@ -10887,6 +11343,13 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     cc_need_is_helper := false
     cc_need_expect_helper := false
     cc_need_format_helper := false
+    cc_asks := true
+    # In the REPL a class of a later line can have any of them.
+    cc_operators := {}
+    if cc_in_repl {
+        # A line has to know what classes say that came before it.
+        for name in dict_keys(CC_OPERATOR_METHODS) { cc_operators[name] := true }
+    }
     cc_method_ctx := [false, false, false]
     cc_top_class_names := {}
     cc_current_prefix := ""
@@ -10973,6 +11436,9 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
         cc_emit_is_helper()
     }
     alloc pre_code := cc_make_builtin_values(top_scope)      # what the program begins with
+    if length(cc_operators) > 0 and cc_record_asts == false {
+        cc_ask_objects()
+    }
     if cc_need_class_helpers {
         cc_emit_class_helpers()
         if has_key(top_scope, "__omg_cls_id_seq") == false {
@@ -11069,7 +11535,8 @@ alloc CC_OP_U32 := freeze({
     JUMP: OP_JUMP,
     JUMP_IF_FALSE: OP_JUMP_IF_FALSE,
     CALL_VALUE: OP_CALL_VALUE,
-    SETUP_EXCEPT: OP_SETUP_EXCEPT
+    SETUP_EXCEPT: OP_SETUP_EXCEPT,
+    HAS_OBJECT: OP_HAS_OBJECT
 })
 
 # Encode one compiled instruction tuple ["KIND", payload] into the

@@ -35,7 +35,7 @@ alloc ALL := 1 + 2 + 4 + 8 + 256 + 512 + 1024 + 2048 + 8192
 # What instructions take from the operand stack, and the kinds of what they
 # leave there whatever that was; 0 when they leave nothing.
 alloc PLAIN := freeze({
-    PUSH_INT: [0, 1], PUSH_FLOAT_BITS: [0, 2], PUSH_BOOL: [0, 4], PUSH_NONE: [0, 8],
+    PUSH_INT: [0, 1], PUSH_FLOAT_BITS: [0, 2], PUSH_BOOL: [0, 4], PUSH_NONE: [0, 8], HAS_OBJECT: [0, 4],
     EQ: [2, 4], NE: [2, 4], LT: [2, 4], LE: [2, 4], GT: [2, 4], GE: [2, 4], AND: [2, 4], OR: [2, 4],
     TRUTHY: [1, 4], LNOT: [1, 4],
     BAND: [2, 1], BOR: [2, 1], BXOR: [2, 1], SHL: [2, 1], SHR: [2, 1], NOT: [1, 1], DIV: [2, 2],
@@ -49,7 +49,7 @@ alloc PUSHES := freeze({PUSH_INT: 1, PUSH_FLOAT_BITS: 1, PUSH_BOOL: 1, PUSH_NONE
 alloc BUILTINS := freeze({
     length: 1, ascii: 1, type_of: 1, int: 1, floor: 1, ceil: 1, round: 1, float_bits: 1, time_ms: 1, clock_ms: 1,
     getpid: 1, str_find: 1, float: 2, bits_to_float: 2, sqrt: 2, log: 2, sin: 2, cos: 2, tan: 2, abs: 3, pow: 3,
-    has_key: 4, _omg_has: 4, file_exists: 4, is_dir: 4, error_trail_back: 4, append: 8, list_truncate: 8, bytes_copy: 8,
+    has_key: 4, _omg_has: 4, same: 4, file_exists: 4, is_dir: 4, error_trail_back: 4, append: 8, list_truncate: 8, bytes_copy: 8,
     chr: 256, hex: 256, binary: 256, bytes_to_string: 256, list_join: 256, time_zone: 256
 })
 # These read what they are given and keep nothing of it.
@@ -239,8 +239,77 @@ proc apply(what: Int, a: Int, b: Int, to: Int, at: Int) {
     }
 }
 
+# In front of an operator that a class can define, the program asks if there is an
+# object among the operands, and calls a proc if there is one:
+#
+#     HAS_OBJECT how   JUMP_IF_FALSE plain   CALL helper   JUMP done   plain: ADD   done:
+#
+# The proc calls a method, which can give anything. So the rules of what is between the
+# test and `plain` are put aside, and only come into force once an operand can be what
+# is asked for (see follow_all). Each question is [how, the operands from the top down,
+# the rules, the instruction].
+alloc questions := []
+alloc later := none            # the rules of the question that is being read, four numbers each
+alloc later_end := -1
+alloc answered := {}           # HAS_OBJECT that can say yes -> true
+alloc closely := false         # look at the items of lists and dicts too? See asks.omg
+
+proc ask(i: Int, stack: [Int]) {
+    alloc end := code[i][1]
+    for k in i..end {
+        if has_key(joins, k) {
+            answered[i - 1] := true
+            return none
+        }
+    }
+    alloc n := length(stack)
+    later := []
+    later_end := end
+    append(questions, [code[i - 1][1], [k < n ? stack[n - 1 - k] : 0 for k in 0..3], later, i - 1])
+}
+
+# Can HAS_OBJECT with this argument say yes to these operands, as far as is known now?
+proc can_be_asked(how: Int, operands: [Int]): Bool {
+    for k in 0..3 {
+        if (how >> k) & 1 == 1 and is_holder(operands[k], how & 16 != 0 ? LIST | DICT : DICT) { return true }
+    }
+    return how & 32 != 0 and set_of(operands[1]) & TEXT != 0 and is_holder(operands[0], LIST | DICT) or
+        how & 64 != 0 and set_of(operands[0]) & TEXT != 0 and is_holder(operands[1], LIST | DICT)
+}
+
+proc can_say_yes(i: Int): Bool { return lost or has_key(answered, i) }
+
+# An object has its class in it, a dict; and a list or dict with an object in it has a
+# dict in it, or another list.
+proc is_holder(operand: Int, wanted: Int): Bool {
+    return set_of(operand) & wanted != 0 and (closely == false or set_of(items_of(operand)) & (LIST | DICT) != 0)
+}
+
+# As follow(), also with the rules of the questions that can be answered with yes.
+proc follow_all() {
+    loop true {
+        follow()
+        alloc rest := []
+        for one in questions {
+            if can_be_asked(one[0], one[1]) == false {
+                append(rest, one)
+                continue
+            }
+            answered[one[3]] := true
+            alloc all := one[2]
+            for k in 0..length(all) // 4 { rule(all[4 * k], all[4 * k + 1], all[4 * k + 2], all[4 * k + 3]) }
+        }
+        if length(rest) == length(questions) { return none }
+        questions := rest
+    }
+}
+
 # Node `to` can hold what this makes of a and b.
 proc rule(what: Int, a: Int, b: Int, to: Int) {
+    if later != none {
+        for part in [what, a, b, to] { append(later, part) }
+        return none
+    }
     alloc at := -1
     if a >= 0 or b >= 0 {
         at := length(rules)
@@ -484,6 +553,7 @@ proc body(who: String, lo: Int, hi: Int) {
     for i in lo..hi {
         if has_key(joins, i) {
             if here { jump(i - 1, i, stack, have) }
+            if i == later_end { later := none }
             if has_key(labels, i) {
                 stack := labels[i][0][:]
                 have := labels[i][1]
@@ -549,6 +619,7 @@ proc body(who: String, lo: Int, hi: Int) {
         } elif op == "JUMP_IF_FALSE" {
             list_pop(stack)
             if be.is_many_test(code, i) { around[arg] := have } else { jump(i, arg, stack, have) }
+            if later == none and i > lo and code[i - 1][0] == "HAS_OBJECT" { ask(i, stack) }
         } elif op == "JUMP" {
             jump(i, arg, stack, have)
             here := false
@@ -871,8 +942,9 @@ proc global_node(name: String): Int {
 # === The whole program ====================================================
 
 # Take in a program, as sources.start does; `jumps` has every instruction
-# that a jump leads to as a key.
-proc start(program: [List], procs: {List}, about: {Dict}, main_end: Int, jumps: Dict) {
+# that a jump leads to as a key. `outside` are procs that something else can call;
+# for `close` see `closely`.
+proc start(program: [List], procs: {List}, about: {Dict}, main_end: Int, jumps: Dict, outside: [String] := [], close: Bool := false) {
     code := program
     funcs := procs
     info := about
@@ -912,6 +984,11 @@ proc start(program: [List], procs: {List}, about: {Dict}, main_end: Int, jumps: 
     sure_from := {}
     set_there := {}
     lost := false
+    closely := close
+    questions := []
+    later := none
+    later_end := -1
+    answered := {}
     node(0)
     node(ALL)
     for name in dict_keys(funcs) {
@@ -939,8 +1016,11 @@ proc start(program: [List], procs: {List}, about: {Dict}, main_end: Int, jumps: 
         body(name, info[name]["body_start"], info[name]["body_end"])
     }
     if lost { return false }
+    for name in outside {
+        for p in params[name] { flow(-ALL, p) }
+    }
     find_set_there(main_end)
-    follow()
+    follow_all()
     # Which procs can be called through a value depends on what is known so
     # far, and changes it.
     alloc open := dict_keys(funcs)
@@ -967,7 +1047,7 @@ proc start(program: [List], procs: {List}, about: {Dict}, main_end: Int, jumps: 
         }
         if length(news) + length(again) == 0 { break }
         open := rest
-        follow()
+        follow_all()
     }
     for call in calls[""] { can_run(call) }
     part_tested()

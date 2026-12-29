@@ -371,6 +371,7 @@ JavaScript, and on Linux not on the interpreter (`omg --vm`).
 | | |
 | --- | --- |
 | `type_of(v)` | what kind of value `v` is, as an int: `0` none, `1` bool, `2` int, `3` float, `4` string, `5` list, `6` dict, `7` proc |
+| `same(a, b)` | are they one and the same list, dict, object or proc? `==` compares what is in them. Texts, numbers, Bools and `none` are the same when they are of one kind and equal |
 | `call_builtin(name, args)` | call a built-in function by its name |
 | `executable_path()` | the path of the `omg`, or of the built program, that is running; `false` in a browser |
 

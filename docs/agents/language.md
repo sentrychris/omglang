@@ -643,11 +643,72 @@ Rules and semantics:
   directly callable (`triple(14)`, `14 |> triple`, passing `triple` as a
   callback). `__call__` participates in inheritance and `super.__call__`.
   Cycles deeper than 16 `"__call__"` hops raise `TypeError`.
+- **Operators (`__add__` and others)**: a class can say what operators do
+  with its objects, see [below](#operators-of-a-class).
 - **Instance checks (`is` / `is not`)**: `obj is Cls` returns `true` iff
   `obj` is an instance of `Cls` or any subclass of `Cls`, and `false`
   for primitives, plain dicts, or classes themselves (`Dog is Animal` is
   `false`). The right-hand operand must be a class (`TypeError`
   otherwise). `obj is not Cls` is the logical negation of `obj is Cls`.
+
+### Operators of a class
+
+A class with a method of one of these names decides what the operator does
+with its objects ([ADR 80](../adr/0080-operators-for-classes.md)):
+
+| Methods | For |
+| ------- | --- |
+| `__add__(other)` `__sub__` `__mul__` `__truediv__` `__floordiv__` `__mod__` `__pow__` | `+` `-` `*` `/` `//` `%` `**` (and `pow`) |
+| `__and__(other)` `__or__` `__xor__` `__lshift__` `__rshift__` | `&` `\|` `^` `<<` `>>` |
+| `__radd__(other)`, and an `r` in front of each of the others | the same when only the object on the right has a method; `other` is what stands on the left |
+| `__neg__()` `__invert__()` | `-a` `~a` |
+| `__eq__(other)`: a Bool | `==` `!=`, `match`, `x in list`, and objects in lists and dicts that are compared |
+| `__cmp__(other)`: a number below, at or above 0, or `none` | `<` `<=` `>` `>=`; `==` too if there is no `__eq__` |
+| `__str__()`: a String | `emit`, f-strings, `+` with a String, `raise`, keys of dicts, and objects in lists and dicts that become a text |
+| `__len__()`: an Int | `length(a)` |
+| `__getitem__(key)` `__setitem__(key, value)` | `a[key]` and `a[key] := value` |
+| `__contains__(x)`: a Bool | `x in a` |
+| `__iter__()`: something that `for` goes through | `for`, comprehensions, `[*a]`, and `x in a` if there is no `__contains__` |
+
+```omg
+class Money {
+    proc init(cents) { self.cents := cents }
+    proc __add__(other) { return Money(self.cents + other.cents) }
+    proc __mul__(times) { return Money(self.cents * times) }
+    proc __rmul__(times) { return self * times }
+    proc __cmp__(other) { return self.cents - other.cents }
+    proc __str__() { return f"{self.cents / 100:.2} EUR" }
+}
+emit 3 * Money(250) + Money(1)          # 7.51 EUR
+emit [Money(5) < Money(7), Money(5) == Money(5)]    # [true, true]
+```
+
+- Only the class is asked (and those it extends), not a field with such a name.
+- The operands are worked out from left to right first. Then the object on the
+  left is asked, and if its class has no method, the one on the right: with
+  the `r` method for arithmetic, with the same method the other way round for `==`
+  and the orderings. For `x in list` and lists that are compared, the item of the
+  list is on the left; for `match` the value that is matched is.
+- A String on either side of `+` always makes a text: `__str__` is asked, not
+  `__add__`.
+- An object is equal to itself without being asked, alone and inside lists.
+  `a == none` is `false` for every object, and nobody is asked either.
+- `none` or NaN from `__cmp__` means that the two have no order: `<`, `<=`, `>`,
+  `>=` and `==` are all `false`.
+- What a method gives has to be of the kind in the table (TypeError), and
+  `__len__` not negative (ValueError). An error in a method is an error of
+  the line with the operator.
+- `a += b` is `a := a + b`. `f"{a:>10}"` pads the text of an object; digits
+  (`:.2`) and signs are for numbers. Slices (`a[1:2]`), destructuring, truth
+  (`if a`) and `list_join` (it takes Strings) do not ask.
+- `a[key] ?? other` is `other` when `__getitem__` raises a KeyError or an
+  IndexError, or gives `none`. It is asked once.
+- `a.name` is a field or a method, always. `a["name"]` too, unless the class has
+  `__getitem__`.
+- `omg --check` follows these methods like calls: it knows what `a + b` gives.
+- Other methods whose names begin and end with `__` are SyntaxErrors (the
+  message names the nearest one that exists), except `__call__`, and so is a
+  wrong number of parameters.
 
 ## Modules
 
@@ -789,6 +850,7 @@ name of one of its procs.
 | `binary(n)` / `binary(n, w)` | binary digits; with `w`, the low `w` two's-complement bits, zero padded |
 | `float_bits(s)` / `bits_to_float(i)` | a float literal's IEEE bits as an Int, and back |
 | `type_of(v)` | 0 none, 1 bool, 2 int, 3 float, 4 string, 5 list or byte list, 6 dict, 7 proc |
+| `same(a, b)` | are they one and the same list, dict, object or proc? `==` compares what is in them. Texts, numbers, Bools and `none` are the same when they are of one kind and equal. Asks no `__eq__` |
 
 ### Numbers
 
