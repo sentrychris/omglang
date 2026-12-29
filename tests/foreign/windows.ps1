@@ -1,0 +1,123 @@
+# tests/foreign/windows.ps1: whether Windows finds nothing wrong with an NTFS that we have changed.
+#
+#   pwsh tests/foreign/windows.ps1 PROGRAM DIR SEEDS ROUNDS [KEEP]
+#
+# PROGRAM is tests/foreign/ntfs_test.omg, DIR an empty directory. Windows makes disks as files and puts
+# something of everything on them. Then PROGRAM changes them at random, Windows' own chkdsk looks at
+# each, every file has to be the same for Windows, Windows changes something itself, and PROGRAM
+# looks for what is wrong. Needs an administrator. Uses the letter X. Prints a line for each, and what
+# went wrong. With KEEP, disks that were wrong are copied to that directory.
+
+param($program, $dir, [int]$seeds, [int]$rounds, $keep = "")
+
+$ErrorActionPreference = "Continue"
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type @"
+public static class Sum { public static string Of(string p) { uint s = 0; foreach (byte v in System.IO.File.ReadAllBytes(p)) s = unchecked(s * 31 + v); return s.ToString(); } }
+"@
+$script:wrong = 0
+function Wrong($what, $more) {
+  "WRONG: $what"
+  $more | Select-Object -First 20
+  $script:wrong += 1
+  if ($keep -ne "" -and (Test-Path "$dir\before.vhd")) { Copy-Item "$dir\before.vhd" "$keep\$($what -replace '[^a-z0-9]+', '-').vhd" }
+}
+function Part($text) {
+  $text | Set-Content -Encoding ascii "$dir\part.txt"
+  $said = diskpart /s "$dir\part.txt"
+  if ($LASTEXITCODE -ne 0) { Wrong "diskpart" $said }
+}
+function Make($disk, $mb, $unit) {
+  Part "create vdisk file=$disk maximum=$mb type=fixed`nselect vdisk file=$disk`nattach vdisk`ncreate partition primary`nformat fs=ntfs label=Test unit=$unit quick`nassign letter=X"
+}
+function Detach($disk) { Part "select vdisk file=$disk`ndetach vdisk" }
+function Attach($disk) {
+  Part "select vdisk file=$disk`nattach vdisk`nselect partition 1`nassign letter=X"
+  foreach ($i in 1..50) { if (Test-Path X:\) { break }; Start-Sleep -Milliseconds 200 }
+}
+
+# Something of everything that NTFS has.
+function Fill() {
+  New-Item -ItemType Directory X:\dir | Out-Null
+  Set-Content X:\small.txt "hello"
+  [IO.File]::WriteAllBytes("X:\big.bin", [byte[]]::new(300000))
+  1..300 | ForEach-Object { Set-Content "X:\dir\file number $_.txt" "$_" }
+  1..300 | Where-Object { $_ % 3 -eq 0 } | ForEach-Object { Remove-Item "X:\dir\file number $_.txt" }
+  New-Item -ItemType Directory X:\mine | Out-Null
+  icacls X:\mine /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" | Out-Null
+  Set-Content X:\mine\secret.txt "x"
+  Set-Content X:\packed.txt ("abc" * 50000)
+  compact /c X:\packed.txt | Out-Null
+  $s = [IO.File]::Create("X:\sparse.bin"); $s.Close()
+  fsutil sparse setflag X:\sparse.bin | Out-Null
+  $s = [IO.File]::OpenWrite("X:\sparse.bin"); $s.SetLength(5000000); $s.Position = 3000000; $s.Write([byte[]](1,2,3,4), 0, 4); $s.Close()
+  $s = [IO.File]::OpenWrite("X:\grown.bin"); $s.SetLength(500000); $s.Close()
+  cmd /c mklink /H X:\dir\hard.txt X:\small.txt | Out-Null
+  Set-Content X:\small.txt -Stream beside "in a stream"
+  fsutil objectid create X:\small.txt | Out-Null
+  fsutil usn createjournal m=1048576 a=65536 X: | Out-Null
+}
+
+# What Windows keeps for itself is none of our business.
+$own = '^/(System Volume Information|\$RECYCLE\.BIN)( |/)'
+function Tree() {
+  Get-ChildItem -LiteralPath X:\ -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+    $p = $_.FullName.Substring(2).Replace("\", "/")
+    if ("$p " -notmatch $own) { if ($_.PSIsContainer) { "$p dir 0 0" } else { "$p file $($_.Length) $([Sum]::Of($_.FullName))" } }
+  }
+}
+function Ours($disk) {
+  cmd /c "$program tree $disk > $dir\tree.txt"
+  [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes("$dir\tree.txt")).Split("`n") | ForEach-Object { $_.TrimEnd("`r") } | Where-Object { $_ -ne "" -and $_ -notmatch $own }
+}
+
+# Windows uses what we have made: names in our directories, the longer ones of our files, and the rest.
+function Change($seed) {
+  $random = [Random]::new($seed)
+  $dirs = @("X:\") + @(Get-ChildItem -LiteralPath X:\ -Recurse -Directory -ErrorAction SilentlyContinue | Where-Object { $_.FullName.Length -lt 150 } | ForEach-Object { $_.FullName })
+  1..150 | ForEach-Object { [IO.File]::WriteAllBytes((Join-Path $dirs[$random.Next($dirs.Count)] "by windows $_.txt"), [byte[]]::new($random.Next(3000))) }
+  $files = @(Get-ChildItem -LiteralPath X:\ -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName.Length -lt 200 })
+  foreach ($f in $files) {
+    switch ($random.Next(8)) {
+      0 { Remove-Item -LiteralPath $f.FullName -Force }
+      1 { [IO.File]::Move($f.FullName, (Join-Path $dirs[$random.Next($dirs.Count)] "moved $($random.Next(1000000))")) }
+      2 { [IO.File]::AppendAllText($f.FullName, "w" * $random.Next(9000)) }
+    }
+  }
+}
+
+foreach ($kind in @(@("4K", 64, 4096), @("512", 48, 512), @("64K", 200, 65536))) {
+  $disk = "$dir\$($kind[0]).vhd"
+  Remove-Item "$dir\before.vhd" -ErrorAction SilentlyContinue
+  Make $disk $kind[1] $kind[2]
+  Fill
+  Detach $disk
+  Copy-Item $disk "$dir\first.vhd"
+  foreach ($seed in 1..$seeds) {
+    if ($seed % 4 -eq 1) { Copy-Item "$dir\first.vhd" $disk }
+    $name = "$($kind[0]) seed $seed"
+    Copy-Item $disk "$dir\before.vhd"
+    $said = & $program random $disk $seed $rounds
+    if ($LASTEXITCODE -ne 0) { Wrong "$name changes" $said }
+    Copy-Item $disk "$dir\before.vhd"
+    $ours = Ours $disk | Sort-Object -CaseSensitive
+    Attach $disk
+    # /f looks at a disk that nobody uses. Otherwise what Windows does meanwhile can look like damage.
+    $check = chkdsk X: /f /x
+    if ($LASTEXITCODE -ne 0) { Wrong "$name chkdsk $LASTEXITCODE" ($check | Where-Object { $_ -notmatch "Progress|Phase|^ *$" }) }
+    foreach ($i in 1..50) { if (Test-Path X:\) { break }; Start-Sleep -Milliseconds 200 }
+    $different = Compare-Object -CaseSensitive $ours (Tree | Sort-Object -CaseSensitive)
+    if ($different) { Wrong "$name files" ($different | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) }
+    Change $seed
+    $theirs = Tree | Sort-Object -CaseSensitive
+    Detach $disk
+    Copy-Item $disk "$dir\before.vhd"
+    $check = & $program check $disk
+    if ("$check" -ne "all is well") { Wrong "$name after Windows" $check }
+    $different = Compare-Object -CaseSensitive $theirs (Ours $disk | Sort-Object -CaseSensitive)
+    if ($different) { Wrong "$name files of Windows" ($different | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) }
+    "$name`: $($ours.Count) things, and $($theirs.Count) after Windows"
+  }
+}
+"wrong: $script:wrong"
+exit $script:wrong
