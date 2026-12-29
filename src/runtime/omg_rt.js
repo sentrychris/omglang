@@ -565,6 +565,13 @@ function omg_traceback() {
     return OMG_TRACEBACK_HEAD + omg_trail.map(at => omg_trace_line(at[0], at[1])).join('');
 }
 
+// The error that a catch without kinds has got. One that tells a task or a generator to
+// end is not for it, and goes on.
+function omg_error_taken(text) {
+    if (/^CancelledError[:.]/.test(text)) omg_raise_again(text);
+    return text;
+}
+
 // An error that nothing caught: a traceback, then `Kind: message`.
 function omg_uncaught(e) {
     e = _omg_error_of(e);
