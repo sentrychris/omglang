@@ -1,0 +1,341 @@
+;;;omg
+
+# tools/bluetooth/lib/apart.omg
+#
+# What strangers send is read by a program without rights: host.omg with all that belongs to it runs as the user
+# "bluetooth", and process_confine() takes everything from it but two pipes. The service keeps what is worth something:
+# the adapter, the keys of the devices, the files, the socket, and the way to the keyboard and the mouse.
+#
+#   Front      is in the service. It goes between the adapter (adapter.omg) and the other program
+#   Worker     is in the other program, and has the real host.Host
+#
+# What the other program says is not taken for true:
+#
+#   - Of the commands for the adapter only those get there that host.omg has a use for, each as long as it has to be.
+#     The rest could write into the memory of the chip.
+#   - It never gets the keys of the devices that we know. It has another number for each, and here that becomes the key
+#     when it goes to the adapter.
+#   - A device is only remembered when a person wants to get to know one, now.
+#
+# What it can do is type, move the mouse, and say wrong things about devices. That cannot be helped: what
+# a keyboard on Bluetooth types comes from there.
+
+import "std/bytes" as bytes
+import "std/dict" as dict
+import "../../lib/halves.omg" as halves
+import "../../wifi/lib/jobs.omg" as jobs_of
+import "hci.omg" as hci
+import "host.omg" as host
+
+# From the service.
+alloc BEGIN := 1        # [devices, our name, our class, whether we rest, whether Caps Lock is on]
+alloc EVENT := 2        # an event of the adapter
+alloc DATA := 3         # data from it, or for it
+alloc LOOK := 4         # [yes]
+alloc PAIR := 5         # [id]
+alloc STOP := 6         # []
+alloc ANSWER := 7       # [true, false or a number]
+alloc CONNECT := 8      # [id]
+alloc LEAVE := 9        # [id]
+alloc FORGET := 10      # [id]
+alloc REST := 11        # [yes]
+alloc LIGHTS := 12      # [caps]
+alloc KEY := 13         # [id, what it has in place of the key from now on]
+# From the other one.
+alloc READY := 32       # [why it could not give up its rights, or ""]
+alloc COMMAND := 33     # a command for the adapter
+alloc WORKS := 34       # [address, classic, le]
+alloc BROKEN := 35      # [why]
+alloc FOUND := 36       # [[id, name, what, strength, known], ...]
+alloc ASK := 37         # [id, how, number]
+alloc PAIRED := 38      # [id, why, how]
+alloc KEEP := 39        # [the device]
+alloc CHANGED := 40     # [id, state, battery, why]
+alloc ACTED := 41       # [id, keys, dx, dy, wheel, side, buttons]
+alloc NOTE := 42        # [text]
+
+alloc USER := "bluetooth"
+alloc SORTS := ["keyboard", "mouse", "sound", "phone", "computer", "other"]
+alloc KINDS := ["classic", "public", "random"]
+alloc WAYS := ["show", "compare", "type", "pin"]
+alloc STATES := ["away", "joins", "here"]
+alloc WORDS := 200                      # letters in a reason
+alloc NAME := 248                       # and in a name
+alloc SHAPE := 65536                    # bytes in what is to be remembered about a device
+alloc HEARD := 1 << 20                  # bytes that wait for the other program, and then something is wrong
+
+# The commands, and how many bytes each has.
+alloc SIZES := {}
+for [code, n] in [
+    [hci.INQUIRY, 5], [hci.INQUIRY_CANCEL, 0], [hci.CONNECT, 13], [hci.DISCONNECT, 3], [hci.CONNECT_CANCEL, 6], [hci.ACCEPT, 7], [hci.REJECT, 7],
+    [hci.KEY_IS, 22], [hci.NO_KEY, 6], [hci.PIN_IS, 23], [hci.NO_PIN, 6], [hci.AUTHENTICATE, 2], [hci.ENCRYPT, 3], [hci.ASK_NAME, 10],
+    [hci.ASK_NAME_CANCEL, 6], [hci.ABILITY_IS, 9], [hci.CONFIRM, 6], [hci.NOT_CONFIRM, 6], [hci.PASSKEY_IS, 10], [hci.NO_PASSKEY, 6], [hci.NO_ABILITY, 7],
+    [hci.USUAL_POLICY, 2], [hci.EVENTS, 8], [hci.RESET, 0], [hci.NAME, 248], [hci.LISTEN, 1], [hci.CLASS, 3], [hci.INQUIRY_KIND, 1],
+    [hci.SIMPLE_PAIRING, 1], [hci.LE_HOST, 2], [hci.SECURE_HOST, 1], [hci.READ_VERSION, 0], [hci.READ_FEATURES, 0], [hci.READ_ROOM, 0], [hci.READ_ADDRESS, 0],
+    [hci.READ_KEY_SIZE, 2], [hci.LE_EVENTS, 8], [hci.LE_READ_ROOM, 0], [hci.LE_SCAN_HOW, 7], [hci.LE_SCAN, 2], [hci.LE_CONNECT, 25],
+    [hci.LE_CONNECT_CANCEL, 0], [hci.LE_UPDATE, 14], [hci.LE_ENCRYPT, 28], [hci.LE_NO_KEY, 2], [hci.LE_PARAMETERS_YES, 14], [hci.LE_PARAMETERS_NO, 3],
+] { SIZES[f"{code}"] := n }
+
+# --- in the service -------------------------------------------------------------------------------------
+
+# `port` takes command(b) and send(b) to the adapter. `on` has works(about), broken(why), found(list), ask(id, how, number),
+# paired(id, why, how), keep(device), changed(id, state) and acted(id, what), as in host.omg, note(text), and strange(why): it
+# says what nobody can mean, and is of no use any more.
+class Front {
+    proc init(port, talk, on) {
+        self.port := port
+        self.talk := talk
+        self.on := on
+        self.known := {}                # by id
+        self.keys := {}                 # what the other one has for a key: [id or none, the key]
+        self.wanted := none             # whom a person wants to get to know
+        self.about := none
+        self.over := false
+    }
+
+    # --- for the service ---
+
+    # `devices` as keep() has them.
+    proc begin(devices, name, class_of_us, rests, caps) {
+        alloc all := []
+        for d in devices {
+            self.known[d.id] := true
+            append(all, {**d, key: self._hide(d.id, d.key)})
+        }
+        return self.talk.tell(BEGIN, [all, name, class_of_us, rests, caps])
+    }
+    proc _hide(id, key) {
+        alloc other := random_bytes(16)
+        self.keys[bytes.to_hex(other)] := [id, key]
+        return other
+    }
+    proc look(yes) { return self.talk.tell(LOOK, [yes]) }
+    proc pair(id) {
+        self.wanted := id
+        return self.talk.tell(PAIR, [id])
+    }
+    proc stop_pairing() { return self.wanted == none ? none : self.talk.tell(STOP, []) }
+    proc answer(what) { return self.talk.tell(ANSWER, [what]) }
+    proc connect(id) { return self.talk.tell(CONNECT, [id]) }
+    proc leave(id) { return self.talk.tell(LEAVE, [id]) }
+    proc forget(id) {
+        self.known := {k: true for k in dict_keys(self.known) if k != id}
+        for k in dict_keys(self.keys) { if self.keys[k][0] == id { dict_delete(self.keys, k) } }
+        return self.talk.tell(FORGET, [id])
+    }
+    proc rest(yes) { return self.talk.tell(REST, [yes]) }
+    proc lights(caps) { return self.talk.tell(LIGHTS, [caps]) }
+
+    # --- from the adapter ---
+
+    proc event(b) {
+        # A new key stays here.
+        if b[0] == hci.E_NEW_KEY and length(b) == 25 { b := b[:8] + self._hide(hci.address_of(b, 2), b[8:24]) + b[24:] }
+        return self._pass(EVENT, b)
+    }
+    proc data(b) { return self._pass(DATA, b) }
+    proc _pass(kind, b) { return self.talk.size > HEARD ? self.on.strange("it does not read what the adapter says") : self.talk.say(kind, b) }
+
+    # --- from the other program ---
+
+    # What has come out of the pipe.
+    proc take(b) {
+        alloc all := []
+        try { all := self.talk.take(b) } except e { return self.on.strange(halves.said(e)) }
+        for [kind, b] in all {
+            if self.over { return none }
+            alloc m := none
+            try { m := self._read(kind, b) } except e { return self.on.strange(f"{kind}: {halves.said(e)}") }
+            self._do(kind, m)
+        }
+        return none
+    }
+    # Whether it has the form that it should have, and only what belongs to it.
+    proc _read(kind, b) {
+        if kind == COMMAND {
+            if length(b) < 3 or b[2] != length(b) - 3 { raise("no command") }
+            alloc code := bytes.read_u16_le(b, 0)
+            if dict.get(SIZES, f"{code}", -1) != b[2] { raise(f"a command that it does not need ({code:04x})") }
+            # Whoever listens can be called by those who know our address. To be found by everybody is another thing.
+            if code == hci.LISTEN and not (b[3] in [0, 2]) { raise("nobody has said that others may find us") }
+            return b
+        }
+        if kind == DATA {
+            if length(b) < 4 or bytes.read_u16_le(b, 2) != length(b) - 4 { raise("no data") }
+            return b
+        }
+        alloc m := halves.items(bytes_to_value(b), 8)
+        match kind {
+            case READY, BROKEN, NOTE { return [halves.text(m[0], WORDS)] }
+            case WORKS { return [_id(m[0]), halves.yes(m[1]), halves.yes(m[2])] }
+            case FOUND { return [_near(n) for n in halves.items(m[0], host.KEPT)] }
+            case ASK { return [_id(m[0]), halves.one_of(m[1], WAYS), halves.number(m[2], 0, 999999)] }
+            case PAIRED { return [_id(m[0]), halves.text(m[1], WORDS), halves.text(m[2], 20)] }
+            case KEEP { return self._device(m[0]) }
+            case CHANGED { return [_id(m[0]), halves.one_of(m[1], STATES), halves.number(m[2], -1, 100), halves.text(m[3], WORDS)] }
+            case ACTED {
+                alloc keys := [[halves.number(k[0], 1, 255), halves.yes(k[1])] for k in halves.items(m[1], 64)]
+                alloc [dx, dy, wheel, side] := [halves.number(m[i], -32767, 32767) for i in 2..6]
+                return [_id(m[0]), {keys: keys, dx: dx, dy: dy, wheel: wheel, side: side, buttons: halves.number(m[6], 0, 7)}]
+            }
+            else { raise("nobody knows what that is") }
+        }
+    }
+    proc _device(d) {
+        alloc out := {
+            id: _id(d.id), kind: halves.one_of(d.kind, KINDS), name: halves.text(d.name, NAME), what: halves.one_of(d.what, SORTS), sure: halves.yes(d.sure),
+            shape: halves.binary(d.shape, 0, SHAPE), key: halves.binary(d.key, 16, 16),
+        }
+        if out.kind != "classic" {
+            out.ediv := halves.number(d.ediv, 0, 65535)
+            out.rand := halves.binary(d.rand, 8, 8)
+            out.irk := d.irk == none ? none : halves.binary(d.irk, 16, 16)
+            out.stays := dict.get(d, "stays", "") == "" ? "" : _id(d.stays)
+        }
+        return out
+    }
+    proc _do(kind, m) {
+        match kind {
+            case COMMAND { return self.port.command(self._open(m)) }
+            case DATA { return self.port.send(m) }
+            case WORKS {
+                self.about := {address: m[0], classic: m[1], le: m[2]}
+                return self.on.works(self.about)
+            }
+            case BROKEN { return self.on.broken(m[0]) }
+            case NOTE { return self.on.note(m[0]) }
+            case READY { return m[0] == "" ? none : self.on.note(f"the part that speaks with devices keeps some rights: {m[0]}") }
+            case FOUND { return self.on.found(m) }
+            # What was called off meanwhile is nobody's business any more.
+            case ASK { return self.wanted == none ? none : self.on.ask(m[0], m[1], m[2]) }
+            case PAIRED {
+                if self.wanted == none { return none }
+                self.wanted := none
+                return self.on.paired(m[0], m[1], m[2])
+            }
+            case KEEP { return self._keep(m) }
+            case CHANGED { return has_key(self.known, m[0]) ? self.on.changed(m[0], {state: m[1], battery: m[2], why: m[3]}) : none }
+            case ACTED { return has_key(self.known, m[0]) ? self.on.acted(m[0], m[1]) : none }
+            else { return none }
+        }
+    }
+    proc _keep(d) {
+        # A name that comes later is for one that we have.
+        if self.wanted == none and not has_key(self.known, d.id) { return self.talk.tell(FORGET, [d.id]) }
+        alloc real := dict.get(self.keys, bytes.to_hex(d.key), none)
+        if real != none and real[0] == d.id {
+            d.key := real[1]
+        } elif self.wanted == none { return none } else {
+            # With LE both have made the key themselves. It need not have it for longer than now.
+            self.talk.tell(KEY, [d.id, self._hide(d.id, d.key)])
+        }
+        self.known[d.id] := true
+        return self.on.keep(d)
+    }
+    # The key in place of what stands there for it.
+    proc _open(b) {
+        alloc code := bytes.read_u16_le(b, 0)
+        if code != hci.KEY_IS and code != hci.LE_ENCRYPT { return b }
+        alloc at := length(b) - 16
+        alloc real := dict.get(self.keys, bytes.to_hex(b[at:]), none)
+        # That of one device is of no use for another.
+        if real == none or code == hci.KEY_IS and hci.address_of(b, 3) != real[0] { return b }
+        return b[:at] + real[1]
+    }
+}
+
+proc _id(v) {
+    halves.text(v, 17)
+    if length(v) != 17 { raise("no address") }
+    for i, c in v { if i % 3 == 2 ? c != ":" : str_find("0123456789ABCDEF", c) < 0 { raise("no address") } }
+    return v
+}
+proc _near(v) {
+    alloc n := halves.items(v, 5)
+    return {id: _id(n[0]), name: halves.text(n[1], NAME), what: halves.one_of(n[2], SORTS), strength: halves.number(n[3], -200, 200), known: halves.yes(n[4])}
+}
+
+# --- without rights ---------------------------------------------------------------------------------------
+
+class Worker {
+    proc init(talk, trouble) {
+        self.talk := talk
+        self.jobs := jobs_of.Jobs()
+        self.host := none
+        talk.tell(READY, [trouble[:WORDS]])
+    }
+    proc wait() { return self.jobs.wait() }
+    proc tick() { return self.jobs.tick() }
+
+    proc take(kind, b) {
+        alloc h := self.host
+        if kind == EVENT { return h == none ? none : h.hci.event(b) }
+        if kind == DATA { return h == none ? none : h.hci.data(b) }
+        alloc m := bytes_to_value(b)
+        match kind {
+            case BEGIN {
+                self.host := host.Host(self, self, self.jobs)
+                self.host.rests := m[3]
+                self.host.lights := [m[4], false]
+                return self.host.begin([{**d, shape: length(d.shape) == 0 ? none : bytes_to_value(d.shape)} for d in m[0]], m[1], m[2])
+            }
+            case LOOK { return h.look(m[0]) }
+            case PAIR { return h.pair(m[0]) }
+            case STOP { return h.stop_pairing() }
+            case ANSWER { return h.answer(m[0]) }
+            case CONNECT { return h.connect(m[0]) }
+            case LEAVE { return h.leave(m[0]) }
+            case FORGET { return h.forget(m[0]) }
+            case REST { return m[0] ? h.rest() : h.awake() }
+            case LIGHTS { return h.set_lights(m[0], false) }
+            case KEY {
+                if has_key(h.known, m[0]) { h.known[m[0]].key := m[1] }
+                return none
+            }
+            else { raise(f"the service says something that is not known: {kind}") }
+        }
+    }
+
+    # --- from hci.omg ---
+
+    proc command(b) { return self.talk.say(COMMAND, b) }
+    proc data(b) { return self.talk.say(DATA, b) }
+
+    # --- from host.omg ---
+
+    proc ready(about) { return self.talk.tell(WORKS, [about.address, about.classic, about.le]) }
+    proc broken(why) { return self.talk.tell(BROKEN, [why[:WORDS]]) }
+    proc note(text) { return self.talk.tell(NOTE, [text[:WORDS]]) }
+    proc found(list) { return self.talk.tell(FOUND, [[[d.id, d.name[:NAME], d.what, d.strength, d.known] for d in list]]) }
+    proc ask(id, how, number) { return self.talk.tell(ASK, [id, how, number]) }
+    proc paired(id, why, how) { return self.talk.tell(PAIRED, [id, why[:WORDS], how]) }
+    proc keep(d) {
+        return self.talk.tell(KEEP, [{**d, name: d.name[:NAME], shape: dict.get(d, "shape", none) == none ? to_bytes([]) : value_to_bytes(d.shape)}])
+    }
+    proc changed(id, s) { return self.talk.tell(CHANGED, [id, s.state, s.battery, s.why[:WORDS]]) }
+    proc acted(id, w) { return self.talk.tell(ACTED, [id, w.keys, w.dx, w.dy, w.wheel, w.side, w.buttons]) }
+}
+
+proc work() { return halves.work(proc(talk, trouble) { return Worker(talk, trouble) }) }
+
+# --- both together ---------------------------------------------------------------------------------------
+
+# `use` is that of adapter.omg, and `on` that of Front, and has lost(why) and front(front): the other program has started, and
+# waits for begin().
+class Apart {
+    proc init(port, use, on) {
+        self.on := on
+        self.other := halves.Other(use.worker, use.user, proc(text) { return on.note(text) })
+        self.front := Front(port, self.other.talk, on)
+    }
+    proc wants() { return self.other.wants() }
+    proc turn(r) {
+        alloc b := self.other.turn(r)
+        if b == none { return none }
+        return length(b) > 0 ? self.front.take(b) : self.on.lost("the part that speaks with devices has ended")
+    }
+    proc close() {
+        self.front.over := true
+        return self.other.close()
+    }
+}
