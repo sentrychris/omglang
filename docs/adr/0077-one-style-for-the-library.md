@@ -25,7 +25,7 @@ say the module again: `log.info`, not `log.log_info`.
 | `parse(text)`, `stringify(value)` | a format that is text, there and back |
 | `pack(data)`, `unpack(data)` | a format that is bytes, there and back |
 | `open(path)`, `connect(address)` | an object that holds something of the system. It has `close()`, and closing twice is fine |
-| `read(...)`, `write(...)` | bytes from and to such an object; `line()`, `text()` for text |
+| `read(most)`, `write(data)` | bytes from and to such an object. `read` gives what is there, and an empty byte list at the end. `line()` and `text()` give text, and `line()` is `none` at the end |
 | `get(name, other := none)` | a value, or `other` when it is not there |
 | `find(...)` | the first one that fits, or `none`; `index_of` gives a place, or `-1` |
 | `each(..., proc)` | calls a proc for one after the other, without holding all in memory |
