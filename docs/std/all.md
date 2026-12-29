@@ -195,6 +195,22 @@ Numbers, choices and words that nobody can foresee. [More](random.md)
 - [`random.sample(xs: List, n: Int): List`](random.md#sample): `n` items of a list, each at most once, in any order.
 - [`random.token(n: Int := 32): String`](random.md#token): A word of `n` small letters and digits that nobody can guess: for a password, a link that is only for some, the number of a session.
 
+## std/uuid
+
+Names for things that nobody else gives to another thing, made without asking anybody (UUID, RFC 9562). [More](uuid.md)
+
+- [`uuid.v4(): String`](uuid.md#v4): A UUID of chance alone: 122 bits.
+- [`uuid.v7(): String`](uuid.md#v7): A UUID that begins with the time.
+- [`uuid.v5(space: String, name: String): String`](uuid.md#v5): The UUID of a name: always the same for the same `space` and `name`.
+- [`uuid.DNS`](uuid.md#dns): The spaces of RFC 9562 for names of computers and for addresses.
+- [`uuid.URL`](uuid.md#url)
+- [`uuid.parse(text: String): String`](uuid.md#parse): A UUID that somebody wrote, in the form that this module makes.
+- [`uuid.is_valid(text: String): Bool`](uuid.md#is_valid): Is it a UUID in the usual form, with hyphens, in small or large letters?
+- [`uuid.version(text: String): Int`](uuid.md#version): Which kind it is: 4, 5, 7 or one of the others.
+- [`uuid.time_of(text: String): Int`](uuid.md#time_of): When a `v7` was made, in milliseconds since 1970.
+- [`uuid.bytes_of(text: String): Bytes`](uuid.md#bytes_of): Its 16 bytes, for files and databases that keep them so.
+- [`uuid.from_bytes(b: Bytes): String`](uuid.md#from_bytes): The UUID with these 16 bytes.
+
 ## std/regex
 
 Searching texts for a pattern. [More](regex.md)
