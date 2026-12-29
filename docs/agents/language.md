@@ -661,8 +661,9 @@ emit shapes.area(3)
   top-level statement that has the proc or the loop.
 - A first import in an `if` or a `try` at the top level runs the module
   only when it is reached, and an import further down does not run it
-  then: of its names only the procs are there. Import what several places
-  need at the top.
+  then: of its names only the procs are there, and when it declares
+  anything else that import is an UndefinedIdentError. Import what
+  several places need at the top.
 - The two branches of an `if` cannot import two files under one name, which
   would declare it twice. Import both, and choose one:
   `alloc sys := WINDOWS ? a : b`.
