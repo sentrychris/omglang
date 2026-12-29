@@ -163,6 +163,13 @@ bad_program "duplicate top-level class"  'class A {}\nclass A {}\n'             
 bad_program "duplicate top-level proc"   'proc f() { return 1 }\nproc f() { return 2 }\n' "already declared"
 bad_program "a proc in both branches"    'if 1 in [1] { proc f() { return 1 } } else { proc f() { return 2 } }\n' "already declared"
 bad_program "a proc again in a block"    'proc f() { return 1 }\nfor i in 0..2 { proc f() { return 2 } }\n' "already declared"
+printf ';;;omg\nproc f() { return 1 }\n' > "$TMPDIR_TEST/part.omg"
+bad_program "an alloc, then a proc"      'alloc f := 1\nproc f() { return 1 }\n' "already declared"
+bad_program "a proc, then an alloc"      'proc f() { return 1 }\nif 1 in [1] { alloc [a, [f, b]] := [1, [2, 3]] }\n' "already declared"
+bad_program "a proc, then a class"       'proc f() { return 1 }\nclass f {}\n'  "already declared"
+bad_program "an import, then a proc"     'import "part.omg" as f\nproc f() { return 1 }\n' "already declared"
+bad_program "a proc, then an import"     'proc f() { return 1 }\nimport "part.omg" as f\n' "already declared"
+bad_program "two imports of one name"    'if 1 in [1] { import "part.omg" as f } else { import "part.omg" as f }\n' "already declared"
 bad_program "invalid stmt in class body" 'class A { emit 1 }\n'                 "Only 'alloc', 'proc', and 'static' declarations are allowed in a class body"
 bad_program "bad static in class body"   'class A { static emit 1 }\n'          "Expected 'alloc' or 'proc' after 'static' in class body"
 bad_program "a type that is not there"   'proc f(x: ) { return x }\n'          "Expected a type"
@@ -259,7 +266,12 @@ shown "a proc in both branches" 'proc f(a: {Int}): {Int} { alloc sep := 1 return
        |               ^^^
   3:10 |     proc sep() { return 1 }
        |          ^^^ it is declared here first"
-printf ';;;omg\nproc f() { return 1 }\n' > "$TMPDIR_TEST/part.omg"
+shown "an import of the name" 'import "part.omg" as f\nalloc f := 1\n' \
+"SyntaxError: 'f' is already declared at the top level on line 2 in FILE
+  2:7  | alloc f := 1
+       |       ^
+  1:22 | import \"part.omg\" as f
+       |                      ^ it is declared here first"
 # An import that cannot be read says which one it is.
 mkdir -p "$TMPDIR_TEST/folder"
 shown "an import with an empty path" 'import "part.omg" as a import "" as b\n' \
