@@ -258,9 +258,11 @@ typedef struct OmgStr {
  * has more brings the rest in OMG_MORE_...: see c_width in native-c.omg. */
 #define OMG_MAX_ARITY 6
 #ifndef OMG_MORE_PARAMS
+#define OMG_WIDTH OMG_MAX_ARITY
 #define OMG_MORE_PARAMS
 #define OMG_MORE_NONE
 #define OMG_MORE_SHIFTED
+#define OMG_MORE_OF(A)
 #endif
 
 typedef Value (*OmgFn)(Value *captured, int cap_count, int argc,
@@ -581,12 +583,11 @@ static int omg_frame_max = OMG_MAX_FRAMES;
 static OmgFrame omg_frame_stack[OMG_MAX_FRAMES];
 #define omg_frame_max OMG_MAX_FRAMES
 #endif
+/* How many calls run. Those deeper than OMG_MAX_FRAMES are counted but not
+ * recorded, and the recorded frames are intact once the recursion unwinds.
+ * Only tracebacks care, and they only say how many there are. */
 static int omg_frame_top = 0;
-/* Calls deeper than OMG_MAX_FRAMES are counted here instead of being
- * recorded, so each pop still pairs with its own push and the recorded
- * frames are intact once the recursion unwinds. Only tracebacks care,
- * and they only say how many there are. */
-static int omg_frame_dropped = 0;
+#define omg_frames_kept() (omg_frame_top < omg_frame_max ? omg_frame_top : omg_frame_max)
 
 #ifdef OMG_COROUTINES
 __attribute__((cold, noinline)) static void omg_frames_more(void) {
@@ -600,32 +601,30 @@ __attribute__((cold, noinline)) static void omg_frames_more(void) {
 #endif
 
 static inline void omg_frame_push(const char *name, uint32_t fi, uint32_t ln) {
+    int at = omg_frame_top++;
 #ifdef OMG_COROUTINES
-    if (__builtin_expect(omg_frame_top == omg_frame_max, 0)) omg_frames_more();
+    if (__builtin_expect(at == omg_frame_max, 0)) omg_frames_more();
 #endif
-    if (__builtin_expect(omg_frame_top < omg_frame_max, 1)) {
-        OmgFrame *f = &omg_frame_stack[omg_frame_top++];
+    if (__builtin_expect(at < omg_frame_max, 1)) {
+        OmgFrame *f = &omg_frame_stack[at];
         f->name = name;
         f->call_file_idx = fi;
         f->call_line = ln;
-        return;
     }
-    omg_frame_dropped++;
 }
 
 static inline void omg_frame_pop(void) {
-    if (__builtin_expect(omg_frame_dropped == 0, 1)) {
-        if (__builtin_expect(omg_frame_top > 0, 1)) omg_frame_top--;
-        return;
-    }
-    omg_frame_dropped--;
+#ifdef OMG_CHECK_FRAMES
+    if (omg_frame_top <= 0) abort();
+#endif
+    omg_frame_top--;
 }
 
 /* TCALL replaces the top frame's display name without touching the
  * call-site — the original caller is still the one we'll eventually
  * return to. Mirrors the Rust VM's TCO behaviour. */
 static inline void omg_frame_set_top_name(const char *name) {
-    if (omg_frame_top > 0) {
+    if (omg_frame_top > 0 && omg_frame_top <= omg_frame_max) {
         omg_frame_stack[omg_frame_top - 1].name = name;
     }
 }
@@ -710,15 +709,15 @@ static void omg_trail_note(const OmgStr *full, int depth) {
     OmgFrame old[OMG_TRAIL_MAX];
     int kept = omg_again ? omg_trail.n : 0, n = 0, i;
     memcpy(old, omg_trail.at, (size_t)kept * sizeof(OmgFrame));
-    int first = omg_frame_top - (OMG_TRAIL_MAX - 1 - kept);
-    for (i = first > depth ? first : depth; i < omg_frame_top; i++) {
+    int top = omg_frames_kept(), first = top - (OMG_TRAIL_MAX - 1 - kept);
+    for (i = first > depth ? first : depth; i < top; i++) {
         omg_trail.at[n] = omg_frame_stack[i];
         omg_trail.at[n++].name = omg_frame_name(i);
     }
     if (omg_again != 1) {
         omg_trail.at[n].call_file_idx = omg_current_file_idx;
         omg_trail.at[n].call_line = omg_current_line;
-        omg_trail.at[n++].name = omg_frame_name(omg_frame_top);
+        omg_trail.at[n++].name = omg_frame_name(top);
     }
     for (i = 0; i < kept && n < OMG_TRAIL_MAX; i++) omg_trail.at[n++] = old[i];
     omg_trail.n = n;
@@ -731,14 +730,15 @@ static void omg_trail_note(const OmgStr *full, int depth) {
 
 #define OMG_TRACEBACK_HEAD "Traceback (most recent call last):\n"
 
-/* The calls in `frames`, but for the first. `here`: how many places come after them. */
-static void omg_trace_calls(const OmgFrame *frames, int top, int dropped, int here) {
+/* The calls in `frames`, but for the first. `kept` of them are recorded, `dropped` were
+ * too deep for it. `here`: how many places come after them. */
+static void omg_trace_calls(const OmgFrame *frames, int kept, int dropped, int here) {
     /* Each intermediate frame's call site sits inside the previous
      * frame's function; name it accordingly. */
     /* The calls that were too deep to be recorded are the innermost. */
-    int tail = top;
+    int tail = kept;
     if (dropped == 0) tail -= OMG_TRACE_ENDS - here;
-    for (int i = 1; i < top; i++) {
+    for (int i = 1; i < kept; i++) {
         const OmgFrame *f = &frames[i];
         if (i < OMG_TRACE_ENDS || i >= tail) {
             omg_trace_line(f->call_file_idx, f->call_line, frames[i - 1].name);
@@ -756,6 +756,7 @@ static int omg_trace_outer(void);
 #endif
 
 static void omg_emit_traceback(const char *fullmsg) {
+    int kept = omg_frames_kept();
     omg_err_text(OMG_TRACEBACK_HEAD);
 #ifdef OMG_COROUTINES
     int outer = omg_trace_outer();
@@ -767,11 +768,11 @@ static void omg_emit_traceback(const char *fullmsg) {
         const OmgFrame *first = &omg_frame_stack[0];
         omg_trace_line(first->call_file_idx, first->call_line, "<top-level>");
     }
-    omg_trace_calls(omg_frame_stack, omg_frame_top, omg_frame_dropped, omg_again == 1 ? 0 : 1);
+    omg_trace_calls(omg_frame_stack, kept, omg_frame_top - kept, omg_again == 1 ? 0 : 1);
     /* Error site: pc -> omg_current_*, function is whichever frame
      * we're currently inside (or top-level for zero-frame errors). */
     if (omg_again != 1) {
-        omg_trace_line(omg_current_file_idx, omg_current_line, omg_frame_name(omg_frame_top));
+        omg_trace_line(omg_current_file_idx, omg_current_line, omg_frame_name(kept));
     }
     for (int i = 0; omg_again && i < omg_trail.n; i++) {
         const OmgFrame *f = &omg_trail.at[i];
@@ -856,7 +857,6 @@ typedef struct OmgBlock {
     Value *saved_rows;     /* omg_rows at try-entry */
     Value *row;            /* omg_row of the proc with the `try`, or NULL */
     int saved_frame_top;   /* depth of omg_frame_stack at try-entry */
-    int saved_frame_dropped; /* omg_frame_dropped at try-entry */
 #ifdef OMG_COROUTINES
     int saved_held;        /* omg_co_held at try-entry */
 #endif
@@ -894,7 +894,6 @@ static void omg_block_open(jmp_buf *jb, int number, int sp, Value *row) {
     b->saved_rows = omg_rows;
     b->row = row;
     b->saved_frame_top = omg_frame_top;
-    b->saved_frame_dropped = omg_frame_dropped;
 #ifdef OMG_COROUTINES
     b->saved_held = omg_co_held;
 #endif
@@ -934,10 +933,7 @@ OMG_NORETURN static void omg_throw(OmgStr *full) {
         /* Restore the frame stack to its depth at SETUP_EXCEPT so a
          * later uncaught panic doesn't include frames pushed inside
          * the now-unwound try body. */
-        if (omg_frame_top > b->saved_frame_top) {
-            omg_frame_top = b->saved_frame_top;
-        }
-        omg_frame_dropped = b->saved_frame_dropped;
+        omg_frame_top = b->saved_frame_top;
 #ifdef OMG_COROUTINES
         omg_co_held = b->saved_held;
 #endif
@@ -6091,6 +6087,41 @@ static Value omg_attr_nh(Value base, const char *name, size_t klen, uint64_t h) 
 static inline OmgClosure *omg_find_method(Value base, const char *name, size_t klen, uint64_t h) {
     if (base.tag != OMG_DICT || omg_dict_find_nh(base.v.d, name, klen, h) >= 0) return NULL;
     return omg_method_of(base.v.d, name, klen, h);
+}
+
+/* The proc that the call of a value which is none calls: an object can have one.
+ * It takes the place of the value, also in the row, where `at` says that it is. */
+OMG_NOINLINE static Value omg_proc_of(Value callee, Value *at) {
+    if (callee.tag == OMG_DICT) {
+        Value found = omg_unwrap_callable(callee);
+        omg_dec(callee);
+        callee = found;
+        if (at) *at = found;
+    }
+    if (callee.tag != OMG_CLOSURE) omg_panicf("TypeError", "%s is not a proc and cannot be called", omg_a_kind(callee));
+    return callee;
+}
+
+/* `base.name(...)` where `name` is no method: calls the value of the field with
+ * the arguments; `said` is their number and which names they have. `row` is that of the
+ * caller, or NULL, base is at row[at] with the arguments behind it, and `held` is what the
+ * caller has while the call runs. */
+OMG_NOINLINE static Value omg_call_field(Value base, const char *name, size_t klen, uint64_t h, int said, const Value *args, Value *row, int at, uint64_t held) {
+    Value callee = omg_attr_nh(base, name, klen, h), all[OMG_WIDTH];
+    omg_dec(base);
+    if (row) row[at] = callee;
+    callee = omg_proc_of(callee, row ? &row[at] : NULL);
+    for (int i = 0; i < OMG_WIDTH; i++) all[i] = i < (said & 65535) ? args[i] : omg_none();
+    if (row) {
+        ((OmgRow *)row - 1)->held = held;
+        omg_args = &row[at + 1];
+    }
+    OmgClosure *c = callee.v.c;
+    omg_frame_push(c->name, omg_current_file_idx, omg_current_line);
+    Value got = c->fn(c->captured, c->cap_count, said, all[0], all[1], all[2], all[3], all[4], all[5] OMG_MORE_OF(all));
+    omg_frame_pop();
+    omg_dec(callee);
+    return got;
 }
 
 static void omg_store_attr_nh(Value base, const char *name, size_t klen, uint64_t h, Value v) {
@@ -15514,7 +15545,7 @@ typedef struct OmgCo {
     OmgBlock *blocks;
     int block_top, block_max;
     OmgFrame *frames;
-    int frame_top, frame_max, frame_dropped;
+    int frame_top, frame_max;
     int held;
     int ffi_depth, ffi_has_err;
     Value ffi_err;
@@ -15529,10 +15560,11 @@ static OmgCo *omg_co_task = NULL;       /* the task that runs */
  * on the stack of its own where that one stands. */
 static void omg_trace_who_ran(const OmgCo *c) {
     const OmgCo *back = c->back;
+    int kept = back->frame_top < back->frame_max ? back->frame_top : back->frame_max;
     if (back->back) omg_trace_who_ran(back);
     else if (back->frame_top > 0) omg_trace_line(back->frames[0].call_file_idx, back->frames[0].call_line, "<top-level>");
-    omg_trace_calls(back->frames, back->frame_top, back->frame_dropped, 1);
-    omg_trace_line(c->ran_file, c->ran_line, back->frame_top > 0 ? back->frames[back->frame_top - 1].name : "<top-level>");
+    omg_trace_calls(back->frames, kept, back->frame_top - kept, 1);
+    omg_trace_line(c->ran_file, c->ran_line, kept > 0 ? back->frames[kept - 1].name : "<top-level>");
 }
 
 static int omg_trace_outer(void) {
@@ -15704,7 +15736,7 @@ OMG_NOINLINE static void omg_co_to(OmgCo *to, int last) {
 #define OMG_CO_EACH(DO) \
     DO(rows, omg_rows) DO(rows_end, omg_rows_end) DO(blocks, omg_block_stack) DO(block_top, omg_block_top) \
     DO(block_max, omg_block_max) DO(frames, omg_frame_stack) DO(frame_top, omg_frame_top) \
-    DO(frame_max, omg_frame_max) DO(frame_dropped, omg_frame_dropped) DO(held, omg_co_held) \
+    DO(frame_max, omg_frame_max) DO(held, omg_co_held) \
     DO(ffi_depth, omg_ffi_call_depth) DO(ffi_has_err, omg_ffi_cb_has_err) DO(ffi_err, omg_ffi_cb_err) \
     DO(limit, omg_stack_limit)
 #define OMG_CO_KEEP(FIELD, VAR) from->FIELD = VAR;
@@ -15785,7 +15817,7 @@ static void omg_co_begin(void) {
     omg_block_stack = NULL;
     omg_block_top = omg_block_max = 0;
     omg_frame_stack = NULL;
-    omg_frame_top = omg_frame_max = omg_frame_dropped = 0;
+    omg_frame_top = omg_frame_max = 0;
     if (c->is_task) omg_co_task = c->outer;
     omg_co_to(c->back, 1);      /* comes back for the next one, on Windows only */
 }
