@@ -7,20 +7,28 @@
 #     omg --build tests/pdf/pdf_test.omg pdf_test
 #     ./pdf_test                          # with --quick fewer damaged documents
 #     ./pdf_test --damage SEED COUNT      # a longer hunt with documents that are damaged
+#     ./pdf_test --rules                  # only numbers, days and sums in forms
 #     ./pdf_test --compare FOLDER         # writes what it has drawn, to look at
 #
 # README.md says where the documents come from, and the pictures that they are
 # compared with.
 
+import "std/list" as lists
 import "std/str" as str
 import "std/test" as test
 import "../../tools/draw/image.omg" as image
 import "../../tools/draw/png.omg" as png
 import "../../tools/pdf/about.omg" as about
+import "../../tools/pdf/changes.omg" as changes
 import "../../tools/pdf/document.omg" as document
 import "../../tools/pdf/forms.omg" as forms
+import "../../tools/pdf/looks.omg" as looks
+import "../../tools/pdf/marks.omg" as marks
 import "../../tools/pdf/objects.omg" as objects
 import "../../tools/pdf/page.omg" as painter
+import "../../tools/pdf/rules.omg" as rules
+import "../../tools/pdf/signed.omg" as signed
+import "../../tools/pdf/signing.omg" as signing
 import "../../tools/pdf/words.omg" as words
 import "../../tools/pdf/write.omg" as write
 import "made.omg" as docs
@@ -326,6 +334,8 @@ proc locks() {
         d := open("locked-" + name)
         holds("  the password of its owner", d.unlock("owner"))
         same("  opens it too", d.text(d.pages[0]).whole(), "The secret is out.")
+        a := d.file.lock.allows()
+        same("  who may do everything", [a.print, a.copy, a.change, a.note, a.fill], [true, true, true, true, true])
     }
     alloc d := open("locked-owner")
     holds("a lock that only forbids asks for nothing", not d.locked)
@@ -438,6 +448,325 @@ proc filling() {
     alloc now := again(more).d
     holds("  is dropped, or other programs would show that", not has_key(now.file.at(now.root, "AcroForm"), "XFA"))
 }
+
+# --- what the author of a form wants to have in it ------------------------------------------------
+
+proc number(s) { return rules.way_of(f"AFNumber_Format({s});") }
+proc as_shown(way, list) { return [rules.shown(way, s, rules.ENGLISH).text for s in list] }
+proc as_taken(way, list) {
+    alloc out := []
+    for s in list {
+        alloc [v, wrong] := rules.taken(way, none, s, rules.ENGLISH, 2026)
+        append(out, wrong == none ? v : false)
+    }
+    return out
+}
+proc works(script, all) {
+    alloc sum := rules.sum_of(script)
+    return sum == none ? none : rules.worked_out(sum, proc(name) { return has_key(all, name) ? all[name] : [] })
+}
+
+proc ruling() {
+    # how numbers are shown
+    alloc list := ["1234.5", "-0.005", "-1234567.891", "0", "", "abc"]
+    same("numbers: 1,234.50", as_shown(number("2, 0, 0, 0, \"\", true"), list), ["1,234.50", "-0.01", "-1,234,567.89", "0.00", "", "abc"])
+    same("  1234,5 with a currency", as_shown(number("1, 3, 0, 0, \" \\u20ac\", false"), list), ["1234,5 €", "0,0 €", "-1234567,9 €", "0,0 €", "", "abc"])
+    same("  in brackets, the currency in front", as_shown(number("0, 0, 2, 0, \"$\", true"), list), ["$1,235", "$0", "($1,234,568)", "$0", "", "abc"])
+    same("  1'234.50", as_shown(number("2, 4, 0, 0, \"\", true"), list)[2:3], ["-1'234'567.89"])
+    alloc red := rules.shown(number("2, 2, 1, 0, \"\", true"), "-5", rules.ENGLISH)
+    same("  red instead of a minus", [red.text, red.red], ["5,00", true])
+    same("  per cent", as_shown(rules.way_of("AFPercent_Format(1, 2);"), ["0.125", "-3"]), ["12,5%", "-300,0%"])
+    same("  half of a step goes up, as people do it", [rules.fixed(x, 2) for x in [1.005, 2.675, -1.005, 0.994999, 99.995]], ["1.01", "2.68", "-1.01", "0.99", "100.00"])
+    same("  as they are kept", [rules.kept_number(x) for x in [0.1 + 0.2, 1234567.9, 1e14, -0.0, 5.0, 1.0 / 3]], ["0.3", "1234567.9", "100000000000000", "0", "5", "0.3333333333"])
+
+    # how they are typed
+    alloc us := number("2, 0, 0, 0, \"$\", true")
+    alloc de := number("2, 2, 0, 0, \" EUR\", false")
+    same("typed: 1,234.5", as_taken(us, ["1,234.5", "1234.5", "$ 1,234", "1,5", "(12)", "-.5", "1.2.3", "12a", " ", "1,234,567"]), ["1234.5", "1234.5", "1234", "1.5", "-12", "-0.5", false, false, "", "1234567"])
+    same("  1.234,5", as_taken(de, ["1.234,5", "1234,5", "1.234", "1.5", "1.234 EUR", "−3", "1.234.567", "1,2,3"]), ["1234.5", "1234.5", "1234", "1.5", "1234", "-3", "1234567", false])
+    same("  per cent", as_taken(rules.way_of("AFPercent_Keystroke(0, 2);"), ["19", "19 %", "0,19", "0,5%"]), ["0.19", "0.19", "0.19", "0.005"])
+    # what is offered to be changed means the same as before, and so does what is shown
+    alloc wrong := []
+    for i in 0..400 {
+        alloc v := rules.kept_number((random(2_000_000) - 1_000_000) / [1.0, 10.0, 1000.0, 7.0][random(4)])
+        for marks_ in 0..5 {
+            alloc way := random(4) == 0 ? rules.way_of(f"AFPercent_Format(2, {marks_})") : number(f"2, {marks_}, {random(4)}, 0, \"{["", "$", " EUR", " €"][random(4)]}\", {random(2) == 0}")
+            if abs(float(rules.taken(way, none, rules.to_write(way, v), rules.ENGLISH, 2026)[0]) - float(v)) > 1e-9 { append(wrong, [v, way, rules.to_write(way, v)]) }
+        }
+    }
+    same("  what is there to be changed is typed again: the same number", wrong, [])
+
+    # days and times
+    proc day(form) { return rules.way_of(f"AFDate_FormatEx(\"{form}\")") }
+    same("days: dd.mm.yyyy", as_taken(day("dd.mm.yyyy"), ["24.12.2026", "24.12.26", "1.2.", "24-12-2026", "2026-12-24", "24122026", "24 Dec 2026", "31.2.2026", "29.2.2024", "29.2.2026", "12/24/2026", "x"]),
+        ["24.12.2026", "24.12.2026", "01.02.2026", "24.12.2026", "24.12.2026", "24.12.2026", "24.12.2026", false, "29.02.2024", false, false, false])
+    same("  mm/dd/yy", as_taken(day("mm/dd/yy"), ["12/24/2026", "2/3", "Dec 24, 2026", "24/12/2026"]), ["12/24/26", "02/03/26", "12/24/26", false])
+    same("  with names", as_shown(day("dddd, d mmmm yyyy"), ["24 December 2026"]), ["Thursday, 24 December 2026"])
+    same("  mmm-yy", as_taken(day("mmm-yy"), ["12/26", "december 2026", "Decembre 26"]), ["Dec-26", "Dec-26", false])
+    same("  with a time", as_taken(day("m/d/yy h:MM tt"), ["12/24/26 6:05 pm", "12/24/26 18:05", "12/24/26 13:05 pm"]), ["12/24/26 6:05 pm", "12/24/26 6:05 pm", false])
+    same("  with minutes as many authors write them", as_taken(day("dd.mm.yyyy HH:mm"), ["24.12.2026 18:05", "1.2.26"]), ["24.12.2026 18:05", "01.02.2026 00:00"])
+    same("  with something twice", as_taken(day("yyyy yyyy d d m"), ["2026 1 2", "2026"]), ["2026 2026 2 2 1", false])
+    same("  a time alone", as_taken(rules.way_of("AFTime_Keystroke(0);"), ["7:5", "0705", "24:00", "7 pm"]), ["07:05", "07:05", false, "19:00"])
+    alloc fr := rules.names_of(["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"], rules.MONTHS, rules.DAYS)
+    same("  names of another language", [rules.taken(day("d-mmm-yyyy"), none, s, fr, 2026)[0] for s in ["5.7.2026", "5 juil 2026", "5 July 2026", "1 décembre 2026"]], ["5-juil-2026", "5-juil-2026", "5-juil-2026", "1-déce-2026"])
+
+    # letters in an order, and limits
+    same("a post code, a telephone", [as_taken(rules.way_of(f"AFSpecial_Keystroke({i});"), s) for i, s in [["12345", "1234"], ["123456789", "12345-6789"], ["5551234", "(212) 555-1234", "2125551234"], ["123-45-6789"]]],
+        [["12345", false], ["12345-6789", "12345-6789"], ["555-1234", "(212) 555-1234", "(212) 555-1234"], ["123-45-6789"]])
+    same("  a form of one's own", as_taken(rules.way_of("AFSpecial_KeystrokeEx(\"AA-999 O\");"), ["ab-123 x", "ab123x", "a1-123 x"]), ["ab-123 x", "ab-123 x", false])
+    alloc limits := rules.limits_of("AFRange_Validate(true, 1, true, 10);")
+    same("limits", [rules.taken(us, limits, s, rules.ENGLISH, 2026) for s in ["1", "10.5", "x"]],
+        [["1", none], [none, [rules.WRONG.between, ["$1.00", "$10.00"]]], [none, [rules.WRONG.number, ["$1,234.50"]]]])
+    same("  only one", rules.taken(none, rules.limits_of("AFRange_Validate(false, 0, true, 10)"), "11", rules.ENGLISH, 2026)[1], [rules.WRONG.most, ["10"]])
+
+    # sums
+    alloc all := {a: ["2"], b: ["0.1", "0.2"], c: [""], d: ["Off"], e: ["1,234.5"], n: ["abc"]}
+    same("sums", [works(f"AFSimple_Calculate(\"{k}\", new Array(\"a\", \"b\", \"c\"));", all) for k in ["SUM", "PRD", "AVG", "MIN", "MAX"]], ["2.3", "0", "0.575", "0", "2"])
+    same("  of a list in one text, and with thousands", [works("AFSimple_Calculate(\"SUM\", \"a, e\");", all), works("AFSimple_Calculate(\"SUM\", [\"a\", \"d\", \"n\", \"none\"]);", all)], ["1236.5", "2"])
+    same("  formulas", [works(s, all) for s in [
+        "event.value = this.getField(\"a\").value * 3;", "var x = getField('a').value\nvar y = x / 4;\nevent.value = Math.round((x + y) * 10) / 10",
+        "event.value = this.getField(\"a\").value + \" / \" + this.getField(\"b\").value;", "event.value = (1 - -2) * -(3 + 4)",
+        "event.value = AFMakeNumber(getField(\"e\").value).toFixed(1);", "event.value = this.getField(\"a\").value / this.getField(\"c\").value;"
+    ]], ["6", "2.5", "2 / 0.1", "-21", "1234.5", ""])
+    same("what is more than that is none", [rules.sum_of(s) for s in [
+        "app.alert(1);", "event.value = 1; app.alert(1)", "if (a) event.value = 1", "AFSimple_Calculate(\"SUM\", names())", "event.value = eval(\"1\")", "event.value = \"open", "", "x = 1; event.value = x",
+        "event.value = " + str.repeat("(", 5000) + "1" + str.repeat(")", 5000), "var a = 1;"
+    ]], [none for i in 0..10])
+    same("  nor is it a form for numbers", [rules.way_of(s) for s in ["AFNumber_Format(2);", "AFNumber_Format(99, 0, 0, 0, \"\", true)", "AFNumber_Format(2, 9, 0, 0)", "AFDate_Format(99)", "AFDate_FormatEx(a)", "alert(1)", "?"]], [none for i in 0..7])
+
+    # whatever is written there: nothing breaks
+    alloc parts := [
+        "AFNumber_Format(", "AFDate_FormatEx(", "AFPercent_Format(", "AFSpecial_KeystrokeEx(", "AFRange_Validate(", "AFSimple_Calculate(", "2", "0", ",", ",", ")", ")", ");", "\"", "\"mm/dd/yyyy HH:MM\"",
+        "\"99-AA\"", "true", "event.value", "=", "getField(\"a\")", ".value", "+", "-", "*", "/", "(", "var x", "x", "\"SUM\"", "[", "]", "Math.round(", ".toFixed(", "'d'", "\\", "/*", "//", "\n", "1.5", "1e9", "new Array("
+    ]
+    alloc values := ["", "0", "-1", "12.5", "1.2.2026", "abc", "99999999999999999999", "1,2,3", "%", "24:61", "é", "(", "1/1/1", "0001-01-01", "13 pm", "Dec"]
+    alloc broken_ := []
+    for i in 0..3000 {
+        alloc s := random(3) > 0 ? parts[random(6)] : ""
+        for k in 0..random(9) { s += parts[random(length(parts))] }
+        if random(2) == 0 { s += ")" }
+        try {
+            alloc v := values[random(length(values))]
+            alloc way := rules.way_of(s)
+            rules.shown(way, v, rules.ENGLISH)
+            rules.to_write(way, v)
+            rules.taken(way, rules.limits_of(s), v, rules.ENGLISH, 2026)
+            works(s, {a: [v, "1"]})
+        } except e { append(broken_, [s, e]) }
+    }
+    same("scripts of any kind", broken_, [])
+    for form in ["", "d", "yyyy yyyy", "m m m m", "h tt", "MM", "dddd", "\\", "yy/yy", "s"] {
+        for v in values {
+            alloc way := {kind: "date", form: form}
+            try { rules.taken(way, none, rules.shown(way, v, rules.ENGLISH).text, rules.ENGLISH, 2026) } except e { append(broken_, [form, v, e]) }
+        }
+    }
+    same("  and days in any form", broken_, [])
+
+    # a form with all of that
+    alloc b := docs.bill()
+    alloc d := document.open(b)
+    alloc f := forms.of(d)
+    looks.tongue.names := rules.names_of(["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"], rules.MONTHS, rules.DAYS)
+    alloc at := {p.field.name: p for p in f.places if p.page == 1}
+    proc held() { return {name: p.field.kind == "text" ? f.said(p) : f.value(p) for name, p in at if name != "last"} }
+    alloc empty := {"cost.a": "", "cost.b": "", day: "", sum: "", tax: "", part: "", zip: "", gift: false, total: "", own: ""}
+    same("a bill", held(), empty)
+    same("  what cannot be filled in; what only a script knows can be", [[n for n, p in at if not f.is_open(p)], f.by_hand], [["sum", "tax", "total"], true])
+    same("one number, and all that is made of it", [p.field.name for p in f.write(at["cost.a"], "1.234,5")], ["cost.a", "sum", "tax", "total"])
+    f.write(at["cost.b"], "-20")
+    f.write(at.part, "19")
+    same("  a day that is none", [[p.field.name for p in f.write(at.day, "31.4.2026")], f.wrong], [["day"], [rules.WRONG.date, ["31. Dezember 2026"]]])
+    same("  too much of it", [f.write(at["cost.b"], "-6000") == [at["cost.b"]], f.wrong], [true, [rules.WRONG.between, ["-5.000,00 EUR", "5.000,00 EUR"]]])
+    f.write(at.day, "3.3.26")
+    same("  and one that is", f.wrong, none)
+    f.write(at.zip, "123456789")
+    f.tick(at.gift, true)
+    f.write(at.own, "by hand")
+    alloc full := {
+        "cost.a": "1.234,50 EUR", "cost.b": "-20,00 EUR", day: "3. März 2026", sum: "1.214,50 EUR", tax: "230,76 EUR", part: "19%",
+        zip: "12345-6789", gift: true, total: "1.470,26 EUR", own: "by hand"
+    }
+    same("all of it", held(), full)
+    same("  numbers are kept as all programs read them", [f.kept(at[n].field) for n in ["cost.a", "sum", "tax", "part"]], ["1234.5", "1214.5", "230.755", "0.19"])
+    same("  and are changed as they are written here", [f.value(at[n]) for n in ["cost.a", "part"]], ["1234,5", "19%"])
+    alloc e := document.open(f.saved())
+    for i, p in e.pages { same(f"  the same pixels on page {i + 1}", e.draw(p, 1.0).px == d.draw(d.pages[i], 1.0).px, true) }
+    for want in ["1.214,50 EUR", "3. März 2026", "12345-6789"] { holds(f"  to be seen: {want}", str_find(e.text(e.pages[1]).whole(), want) >= 0) }
+    f.write(at["cost.a"], "-2000")
+    proc is_red() {
+        alloc im := d.draw(d.pages[1], 2.0)
+        for c in im.px { if (c & 0xFFFFFF) == 0xFF0000 { return true } }
+        return false
+    }
+    same("a total below zero is red and in brackets", [f.said(at.total), is_red()], ["(2.378,80 EUR)", true])
+    f.undo()
+    same("taken back with all that was made of it", [held(), is_red()], [full, false])
+    loop length(f.steps) > 0 { f.undo() }
+    same("  all of it", [held(), f.state()], [empty, 0])
+    loop length(f.undone) > 0 { f.redo() }
+    same("  and done again", f.said(at.total), "(2.378,80 EUR)")
+    f.reset(["cost"], false)
+    same("back to the beginning: sums go along", [f.said(at["cost.a"]), f.said(at.sum), f.said(at.total)], ["", "0,00 EUR", "25,00 EUR"])
+    f.undo()
+    same("  and back", f.said(at.total), "(2.378,80 EUR)")
+    looks.tongue.names := rules.ENGLISH
+}
+
+# --- notes ------------------------------------------------------------------------------------
+
+# Written into a document: all there is to know of them.
+proc known_marks(m) { return [[n.kind, n.page, m.says(n), m.by(n), m.color(n), m.boxes(n), m.lines(n), n.to] for n in m.list if not n.gone] }
+proc opened(b, password) {
+    alloc d := document.open(b)
+    if d.locked { d.unlock(password) }
+    return d
+}
+# Does it look the same when it is read again, on all pages?
+proc looks_so(d, b, password) {
+    alloc e := opened(b, password)
+    for i, p in d.pages { if e.draw(e.pages[i], 1.3).px != d.draw(p, 1.3).px { return f"page {i + 1}" } }
+    return ""
+}
+
+proc noting() {
+    # upright and turned, a note of each kind
+    for turn in [0, 90, 180, 270] {
+        alloc b := docs.made(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Rotate {turn} {docs.FONT} /Contents 4 0 R >>", docs.stream("BT /F 12 Tf 20 250 Td (Whales are singing) Tj ET")], docs.FINE)
+        alloc c := changes.of(document.open(b))
+        alloc m := c.marks
+        m.now := proc() { return 1788300000000 }
+        alloc quad := [20.0, 262.0, 80.0, 262.0, 20.0, 247.0, 80.0, 247.0]
+        m.add(0, {kind: "highlight", quads: [quad], color: 0xFFE14D, says: "", by: "Ada"})
+        m.add(0, {kind: "strike", quads: [quad], color: 0xD02020, says: "", by: ""})
+        m.add(0, {kind: "note", at: [100, 200], color: 0xFFE14D, says: "Who says so?\nÄ, Ж, 鯨", by: "Łukasz"})
+        m.add(0, {kind: "text", at: [30, 120], turn: turn, size: 12.0, color: 0x1A4FC4, says: "Paid\nКит", by: "Ada"})
+        m.add(0, {kind: "ink", lines: [[20, 60, 40, 80, 60, 60]], wide: 2.0, color: 0xD02020, says: "", by: "Ada"})
+        c.noted()
+        alloc all := known_marks(m)
+        same(f"turned {turn}: what they are", [[x[0], x[2], x[3], x[4]] for x in all], [
+            ["highlight", "", "Ada", 0xFFE14D], ["strike", "", "", 0xD02020], ["note", "Who says so?\nÄ, Ж, 鯨", "Łukasz", 0xFFE14D],
+            ["text", "Paid\nКит", "Ada", 0x1A4FC4], ["ink", "", "Ada", 0xD02020]
+        ])
+        alloc out := c.saved()
+        same("  the document stays as it was, and they stand behind it", out[:length(b)] == b, true)
+        same("  read again", known_marks(marks.of(document.open(out))), all)
+        same("  with the same pixels", looks_so(c.d, out, ""), "")
+        alloc e := document.open(out)
+        holds("  the words can be read on the page", str_find(e.text(e.pages[0]).whole(), "Кит") >= 0)
+        # the sign of a note stands upright: seen from its own page, it is the same picture everywhere
+        alloc box := m.seen(m.list[2])
+        alloc im := e.draw(e.pages[0], 1.0)
+        alloc p := e.pages[0].matrix(1.0, 0)
+        alloc x := round(least(p[0] * box[0] + p[2] * box[1] + p[4], p[0] * box[2] + p[2] * box[3] + p[4]))
+        alloc y := round(least(p[1] * box[0] + p[3] * box[1] + p[5], p[1] * box[2] + p[3] * box[3] + p[5]))
+        same("  the sheet is where the press was, and folded at its upper right", [im.px[(y + 1) * im.w + x + 17] & 0xFFFFFF, (im.px[(y + 12) * im.w + x + 10] & 0xFFFFFF) != 0xFFFFFF], [0xFFFFFF, true])
+    }
+
+    # changing them, between what is filled in
+    alloc file := docs.form("", [
+        "<< /Type /Annot /Subtype /Text /Rect [20 200 40 220] /Contents (Why?) /T (Bob) /M (D:20261201100000Z) /C [1 1 0] /P 4 0 R >>",
+        "<< /Type /Annot /Subtype /Text /Rect [20 200 40 220] /Contents (Because) /T (Eve) /IRT 40 0 R /P 4 0 R >>",
+        "<< /Type /Annot /Subtype /Square /Rect [60 200 100 220] /C [1 0 0] /F 192 /Contents (Fixed) /P 4 0 R >>",
+        "<< /Type /Annot /Subtype /FreeText /Rect [60 100 160 120] /DA (0 0 1 rg /Helv 10 Tf) /Contents (By others) /RC (<b>By others</b>) /P 4 0 R >>",
+        "<< /Type /Annot /Subtype /Popup /Rect [60 100 160 120] /Parent 40 0 R /P 4 0 R >>"
+    ])
+    alloc c := changes.of(document.open(file))
+    alloc m := c.marks
+    alloc [why, because, fixed, other] := m.list
+    same("notes of others", [[n.kind, m.says(n), m.by(n), n.to] for n in m.list], [["note", "Why?", "Bob", -1], ["note", "Because", "Eve", why.id], ["other", "Fixed", "", -1], ["text", "By others", "", -1]])
+    same("  with their colours and sizes", [m.color(why), m.color(other), m.size(other)], [0xFFFF00, 0x0000FF, 10.0])
+    same("  what may be done with one that is locked", m.may(fixed), {write: false, remove: false, paint: false, move: false})
+    same("  and it is not", [m.change(fixed, {says: "x"}), m.change(fixed, {move: [5, 5]}), m.remove(fixed)], [[], [], []])
+    same("nothing was changed: the same bytes", c.saved() == file, true)
+    alloc states := [[known_marks(m), said(c.form)]]
+    alloc numbers := [c.state()]
+    proc did() {
+        holds("  that is a change", c.noted())
+        append(states, [known_marks(m), said(c.form)])
+        append(numbers, c.state())
+        return none
+    }
+    m.change(why, {says: "Why not?"})
+    did()
+    c.form.write(by_name(c.form)["Full name"], "Ada")
+    did()
+    m.change(other, {color: 0xD02020})
+    did()
+    m.change(other, {says: "Von mir"})
+    did()
+    m.change(other, {move: [10, -500]})
+    did()
+    same("moved, but not off the page", [round(x) for x in m.box(other)][:2], [70, 0])
+    c.form.tick(by_name(c.form)["I agree"], true)
+    did()
+    alloc ink := m.add(1, {kind: "ink", lines: [[20, 60, 40, 80]], wide: 2.0, color: 0, says: "", by: "Ada"})
+    did()
+    m.change(ink, {line: [20, 50, 40, 50]})
+    did()
+    same("a second line of a drawing", length(m.lines(ink)), 2)
+    same("a note goes, and its answer with it", [m.says(n) for n in m.remove(why)], ["Why not?", "Because"])
+    did()
+    same("  words without words are none", [n.id for n in m.change(other, {says: " \n"})], [other.id])
+    did()
+    same("  what is gone cannot be changed", [m.change(why, {says: "x"}), c.noted()], [[], false])
+    alloc out := c.saved()
+    alloc again := changes.of(document.open(out))
+    same("  read again", [[[x[0], x[2], x[5]] for x in known_marks(again.marks)], said(again.form)], [[[x[0], x[2], x[5]] for x in known_marks(m)], said(c.form)])
+    same("  with the same pixels", looks_so(c.d, out, ""), "")
+    alloc n := length(states) - 1
+    alloc wrong := []
+    for i in 1..=n {
+        c.undo()
+        if [known_marks(m), said(c.form)] != states[n - i] or c.state() != numbers[n - i] { append(wrong, n - i) }
+        if looks_so(c.d, c.saved(), "") != "" { append(wrong, f"{n - i} looks other") }
+    }
+    same("step by step back", wrong, [])
+    same("  to the same bytes", [c.saved() == file, c.undo()], [true, [[], []]])
+    for i in 1..=n {
+        c.redo()
+        if [known_marks(m), said(c.form)] != states[i] or c.state() != numbers[i] { append(wrong, i) }
+        if looks_so(c.d, c.saved(), "") != "" { append(wrong, f"{i} looks other") }
+    }
+    same("  and on again", wrong, [])
+    same("  to as many bytes, too", [length(c.saved()), c.redo()], [length(out), [[], []]])
+    c.undo()
+    m.add(0, {kind: "note", at: [299, 1], color: 0xFFE14D, says: "at the edge", by: ""})
+    c.noted()
+    same("something new ends what was taken back", c.redo(), [[], []])
+    alloc r := m.box(m.list[length(m.list) - 1])
+    holds("  all of it is on the page", r[0] >= 0 and r[1] >= 0 and r[2] <= 300 and r[3] <= 300)
+
+    # locked documents
+    for name in ["locked-rc4-40", "locked-rc4-128", "locked-aes-128", "locked-aes-256"] {
+        alloc s := changes.of(opened(bytes_of(f"{HERE}files/{name}.pdf"), "owner"))
+        alloc may := s.d.file.lock.allows().note
+        alloc added := s.marks.add(0, {kind: "text", at: [20, 40], turn: 0, size: 12.0, color: 0, says: "geheim", by: "Ada"})
+        s.noted()
+        same(f"{name}: notes if its author allows them", [added != none, s.marks.closed], [may, not may])
+        if may {
+            alloc all := s.saved()
+            same("  that nobody can read without the password", str_find(bytes_to_string(bytes_of_ascii(all)), "geheim"), -1)
+            same("  and everybody with it", known_marks(marks.of(opened(all, "open"))), known_marks(s.marks))
+            same("  looks the same", looks_so(s.d, all, "open"), "")
+        }
+    }
+
+    # all other documents in tests/pdf
+    for name in lists.sort(read_dir(HERE + "files")) {
+        if name[-4:] != ".pdf" or name[:6] == "locked" { continue }
+        alloc s := changes.of(document.open(bytes_of(f"{HERE}files/{name}")))
+        alloc had := length(s.marks.list)
+        s.marks.add(length(s.d.pages) - 1, {kind: "text", at: [20, 40], turn: 0, size: 12.0, color: 0, says: "one more", by: "Ada"})
+        s.noted()
+        alloc all := s.saved()
+        same(f"{name}: one more note", [length(marks.of(document.open(all)).list), looks_so(s.d, all, "")], [had + 1, ""])
+    }
+}
+proc least(a, b) { return a < b ? a : b }
+# Bytes that are no text are left out.
+proc bytes_of_ascii(b) { return to_bytes([x for x in b if x >= 32 and x < 127]) }
 
 # What is written behind documents of any sort: another title, read again.
 proc behind() {
@@ -583,6 +912,7 @@ proc damage(first, count) {
     alloc files := []
     for name in read_dir(HERE + "files") { if name[-4:] == ".pdf" { append(files, bytes_of(f"{HERE}files/{name}")) } }
     for i in 0..4 { append(files, docs.form("", [])) }
+    for i in 0..3 { append(files, docs.bill()) }
     alloc bad := []
     alloc slow := []
     alloc opened := 0
@@ -623,15 +953,45 @@ proc damage(first, count) {
             if f != none {
                 for p in f.places {
                     match p.field.kind {
-                        case "text" { f.write(p, "Ada") }
+                        case "text" { f.write(p, ["Ada", "12,5", "1.2.2026"][random(3)]) }
                         case "choice" { f.choose(p, [random(4)]) }
                         else { f.tick(p, not (f.value(p) ?? true)) }
                     }
                 }
                 f.undo()
                 f.reset([], false)
-                document.open(f.saved())
+                if write.can(d.file) { document.open(f.saved()) }
                 if d.count > 0 { d.draw(d.pages[0], 0.5) }
+            }
+            alloc m := marks.of(d)
+            for n in m.list[:20] {
+                m.boxes(n)
+                match random(4) {
+                    case 0 { m.change(n, {says: "Ada"}) }
+                    case 1 { m.change(n, {color: 0xD02020}) }
+                    case 2 { m.change(n, {move: [3, 4]}) }
+                    case 3 { m.remove(n) }
+                }
+            }
+            if d.count > 0 {
+                m.add(0, {kind: "highlight", quads: [[10, 20, 50, 20, 10, 10, 50, 10]], color: 0xFFE14D, says: "", by: ""})
+                m.add(0, {kind: "text", at: [20, 40], turn: 0, size: 12.0, color: 0, says: "Ada", by: ""})
+            }
+            loop length(m.steps) > 3 { m.undo() }
+            m.redo()
+            if write.can(d.file) { marks.of(document.open(d.file.b + write.behind(d.file))) }
+            if d.count > 0 { d.draw(d.pages[0], 0.5) }
+            signed.of(d, "open", [])
+            if random(3) == 0 {
+                alloc places := f == none ? [] : [i for i in 0..length(f.places) if f.can_sign(f.places[i])]
+                alloc how := {place: length(places) > 0 ? places[0] : -1, page: 0, box: [20.0, 20.0, 120.0, 60.0], name: "Ada", reason: "", lines: ["Ada", "today"], room: 500, moment: objects.Text(string_bytes("D:2026"))}
+                try {
+                    alloc r := signing.prepare(d.file.b, "open", how)
+                    if length(signed.fields(document.open(r.b))) == 0 { append(bad, f"{first + i}: the place for a signature is not found again") }
+                } except e {
+                    # these are refused in words; anything else is a mistake
+                    if f"{e}"[:14] != "RuntimeError: " { raise(e) }
+                }
             }
             about.outline(d)
             about.info(d)
@@ -652,6 +1012,11 @@ proc main() {
         t.finish()
         return none
     }
+    if "--rules" in args {
+        ruling()
+        t.finish()
+        return none
+    }
     if length(args) > 2 and args[1] == "--compare" {
         pages(args[2])
         return none
@@ -667,6 +1032,8 @@ proc main() {
     known()
     locks()
     filling()
+    ruling()
+    noting()
     behind()
     broken()
     damage(1, "--quick" in args ? 60 : 500)

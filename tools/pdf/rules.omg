@@ -1,0 +1,900 @@
+;;;omg
+
+# tools/pdf/rules.omg
+#
+# What may be written into a field of a form, how it is shown, and how it is worked out from
+# other fields. Documents say that with small programs in JavaScript (ISO 32000, 12.6.4.17).
+# These are not run here. Nearly all of them only call one of a few functions that every
+# program for PDF knows, AFNumber_Format and its relatives, or are a formula. Those are read
+# here for what they say; of all others it is only known that they are there.
+#
+#     alloc way := rules.way_of("AFNumber_Format(2, 0, 0, 0, \"$\", true);")       # or none
+#     rules.shown(way, "1234.5", names)              # {text: "$1,234.50", red: false}
+#     rules.taken(way, "1,234.5", names, 2026)       # ["1234.5", none], or [none, what is wrong]
+#     alloc sum := rules.sum_of("AFSimple_Calculate(\"SUM\", new Array(\"a\", \"b\"));")
+#     rules.worked_out(sum, proc(name) { return ["1", "2"] })                      # "3"
+#
+# A number is kept as 1234.5, whatever it looks like on the page: other programs read that.
+# What is wrong comes as [a text, what to fill into it], for people.
+
+import "std/str" as str
+
+# --- the words of a script -----------------------------------------------------------------
+
+alloc MOST := 20_000               # characters of a script; those that are read here have a few hundred
+alloc DEEP := 60                   # brackets within brackets
+
+proc _is_letter(c) { return c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c == "_" or c == "$" }
+proc _is_digit(c) { return c >= "0" and c <= "9" }
+
+# [[kind, value], ...], where kind is "name", "number", "text" or "sign". Raises an error for
+# what is not JavaScript, or more of it than is needed here.
+proc _tokens(s) {
+    alloc out := []
+    alloc n := length(s)
+    if n > MOST { raise("too long") }
+    alloc i := 0
+    loop i < n {
+        alloc c := s[i]
+        alloc two := i + 1 < n ? s[i:i + 2] : c
+        if ascii(c) <= 32 or ascii(c) == 0xA0 or ascii(c) == 0xFEFF { i += 1 } elif two == "//" {
+            loop i < n and s[i] != "\n" and s[i] != "\r" { i += 1 }
+        } elif two == "/*" {
+            alloc end := str_find(s[i + 2:], "*/")
+            if end < 0 { raise("a remark without an end") }
+            i += end + 4
+        } elif _is_letter(c) {
+            alloc from := i
+            loop i < n and (_is_letter(s[i]) or _is_digit(s[i])) { i += 1 }
+            append(out, ["name", s[from:i]])
+        } elif _is_digit(c) or c == "." and i + 1 < n and _is_digit(s[i + 1]) {
+            alloc from := i
+            loop i < n and (_is_digit(s[i]) or s[i] == ".") { i += 1 }
+            if i < n and _is_letter(s[i]) { raise("a number of another kind") }
+            append(out, ["number", _number(s[from:i])])
+        } elif c == "\"" or c == "'" {
+            alloc [text, end] := _quoted(s, i)
+            append(out, ["text", text])
+            i := end
+        } elif c in ["(", ")", "[", "]", ",", ";", ".", "+", "-", "*", "/", "="] {
+            append(out, ["sign", c])
+            i += 1
+        } else { raise(f"not known here: {c}") }
+    }
+    return out
+}
+proc _quoted(s, from) {
+    alloc out := []
+    alloc i := from + 1
+    alloc n := length(s)
+    loop i < n {
+        alloc c := s[i]
+        if c == s[from] { return [list_join(out, ""), i + 1] }
+        if c == "\n" or c == "\r" { break }
+        if c == "\\" and i + 1 < n {
+            alloc d := s[i + 1]
+            i += 2
+            alloc many := d == "u" ? 4 : d == "x" ? 2 : 0
+            if many > 0 {
+                append(out, chr(_hex(s[i:i + many], many)))
+                i += many
+            } elif _is_digit(d) {
+                # \0 to \377, as Acrobat writes signs of currencies
+                alloc v := int(d)
+                loop i < n and s[i] >= "0" and s[i] <= "7" and v < 32 {
+                    v := v * 8 + int(s[i])
+                    i += 1
+                }
+                append(out, chr(v))
+            } else { append(out, d == "n" ? "\n" : d == "t" ? "\t" : d == "r" ? "\r" : d) }
+            continue
+        }
+        append(out, c)
+        i += 1
+    }
+    raise("a text without an end")
+}
+proc _hex(s, many) {
+    alloc v := 0
+    for c in str.to_lower(s) {
+        alloc at := str_find("0123456789abcdef", c)
+        if at < 0 { raise("no number") }
+        v := v * 16 + at
+    }
+    if length(s) != many or v >= 0xD800 and v < 0xE000 or v == 0 { raise("no character") }
+    return v
+}
+# "12.5" as a number. More than one point is an error.
+proc _number(s) {
+    alloc whole := 0.0
+    alloc part := 0.0
+    alloc by := 0.0
+    for c in s {
+        if c == "." {
+            if by > 0 { raise("two points") }
+            by := 1.0
+        } elif by > 0 {
+            by := by * 10
+            part := part * 10 + int(c)
+            if by >= 1e16 { by := by / 10  part := floor(part / 10) + 0.0 }
+        } else { whole := whole * 10 + int(c) }
+    }
+    return by > 1 ? whole + part / by : whole
+}
+
+# --- what they mean ---------------------------------------------------------------------------
+
+# A value as a list: ["number", 5.0], ["text", "abc"], ["list", [...]], ["field", name], [its value],
+# ["event"], ["now"], ["var", name], ["call", which, [...]], or [sign, a, b].
+class _Reader {
+    proc init(s) {
+        self.list := _tokens(s)
+        self.i := 0
+        self.deep := 0
+        self.names := {}               # that the script has given to something
+    }
+    proc peek() { return self.i < length(self.list) ? self.list[self.i] : ["end", ""] }
+    proc is_next(sign) {
+        alloc t := self.peek()
+        return t[0] in ["sign", "name"] and t[1] == sign
+    }
+    proc take(sign) {
+        if not self.is_next(sign) { return false }
+        self.i += 1
+        return true
+    }
+    proc need(sign) { if not self.take(sign) { raise(f"no {sign}") } }
+    proc next_name() {
+        alloc t := self.peek()
+        if t[0] != "name" { raise("no name") }
+        self.i += 1
+        return t[1]
+    }
+
+    # What stands between brackets, up to the closing one.
+    proc several(end) {
+        alloc out := []
+        if self.take(end) { return out }
+        loop true {
+            append(out, self.sum())
+            if self.take(end) { return out }
+            self.need(",")
+        }
+    }
+    proc sum() {
+        self.deep += 1
+        if self.deep > DEEP { raise("too deep") }
+        alloc a := self.product()
+        loop self.is_next("+") or self.is_next("-") {
+            alloc sign := self.peek()[1]
+            self.i += 1
+            a := [sign, a, self.product()]
+        }
+        self.deep -= 1
+        return a
+    }
+    proc product() {
+        alloc a := self.one()
+        loop self.is_next("*") or self.is_next("/") {
+            alloc sign := self.peek()[1]
+            self.i += 1
+            a := [sign, a, self.one()]
+        }
+        return a
+    }
+    proc one() {
+        self.deep += 1
+        if self.deep > DEEP { raise("too deep") }
+        alloc v := self.take("-") ? ["-", ["number", 0.0], self.one()] : self.take("+") ? ["*", self.one(), ["number", 1.0]] : self.plain_one()
+        self.deep -= 1
+        return v
+    }
+    proc plain_one() {
+        alloc t := self.peek()
+        self.i += 1
+        if t[0] == "number" or t[0] == "text" { return self.behind(t) }
+        if t == ["sign", "("] {
+            alloc v := self.sum()
+            self.need(")")
+            return self.behind(v)
+        }
+        if t == ["sign", "["] { return ["list", self.several("]")] }
+        if t[0] != "name" { raise(f"not known here: {t[1]}") }
+        return self.behind(self.named(t[1]))
+    }
+    proc named(name) {
+        if name == "this" {
+            self.need(".")
+            name := self.next_name()
+            if name != "getField" { raise("not known here") }
+        }
+        match name {
+            case "true", "false" { return ["truth", name == "true"] }
+            case "getField" {
+                self.need("(")
+                alloc v := self.several(")")
+                if length(v) != 1 or v[0][0] != "text" { raise("no name of a field") }
+                return ["field", v[0][1]]
+            }
+            case "event" {
+                self.need(".")
+                self.need("value")
+                return ["event"]
+            }
+            case "new" {
+                self.need("Array")
+                self.need("(")
+                return ["list", self.several(")")]
+            }
+            case "Array" {
+                self.need("(")
+                return ["list", self.several(")")]
+            }
+            case "Math" {
+                self.need(".")
+                alloc which := self.next_name()
+                if not which in ["round", "floor", "ceil", "abs", "min", "max"] { raise("not known here") }
+                self.need("(")
+                alloc v := self.several(")")
+                if length(v) == 0 or length(v) > 1 and not which in ["min", "max"] { raise("not known here") }
+                return ["call", which, v]
+            }
+            case "AFMakeNumber", "Number", "parseFloat", "String" {
+                self.need("(")
+                alloc v := self.several(")")
+                if length(v) != 1 { raise("not known here") }
+                return ["call", name == "String" ? "text" : "number", v]
+            }
+        }
+        if has_key(self.names, name) { return ["var", name] }
+        raise(f"not known here: {name}")
+    }
+    # `.value` and the like behind it.
+    proc behind(v) {
+        loop self.take(".") {
+            alloc name := self.next_name()
+            if v[0] == "field" and name in ["value", "valueAsString"] { v := name == "value" ? ["value", v[1]] : ["call", "text", [["value", v[1]]]] } elif name == "toFixed" and v[0] != "field" {
+                self.need("(")
+                alloc n := self.several(")")
+                if length(n) != 1 or n[0][0] != "number" { raise("not known here") }
+                v := ["call", "fixed", [v, n[0]]]
+            } else { raise("not known here") }
+        }
+        return v
+    }
+
+    # A script that calls one of these functions and does nothing else: [its name, what it is given].
+    proc only_call(names) {
+        alloc name := self.next_name()
+        if not name in names { raise("not known here") }
+        self.need("(")
+        alloc given := self.several(")")
+        loop self.take(";") { }
+        if self.peek()[0] != "end" { raise("more than that") }
+        return [name, given]
+    }
+    # One that works out a value: [[a name or "", formula], ...]. "" is the value of the field.
+    proc steps() {
+        alloc out := []
+        alloc told := false
+        loop self.peek()[0] != "end" {
+            if self.take(";") { continue }
+            alloc to := ""
+            alloc new := self.take("var")
+            alloc name := self.next_name()
+            if name == "event" and not new {
+                self.need(".")
+                self.need("value")
+                told := true
+            } else {
+                if not new and not has_key(self.names, name) { raise("not known here") }
+                to := name
+            }
+            self.need("=")
+            append(out, [to, self.sum()])
+            if to != "" { self.names[to] := true }
+            if self.peek()[0] != "end" and not self.is_next(";") {
+                # an end of a line is an end, too, where nothing else can be meant
+                if not (self.is_next("var") or self.is_next("event") or self.peek()[0] == "name") { raise("not known here") }
+            }
+        }
+        if not told { raise("no value") }
+        return out
+    }
+}
+
+# --- how a value is shown, and which can be written ------------------------------------------------
+
+alloc DATES := [
+    "m/d", "m/d/yy", "mm/dd/yy", "mm/yy", "d-mmm", "d-mmm-yy", "dd-mmm-yy", "yy-mm-dd", "mmm-yy", "mmmm-yy", "mmm d, yyyy", "mmmm d, yyyy",
+    "m/d/yy h:MM tt", "m/d/yy HH:MM"
+]
+alloc TIMES := ["HH:MM", "h:MM tt", "HH:MM:ss", "h:MM:ss tt"]
+# Of numbers: what stands between thousands, and before the decimals.
+alloc MARKS := [[",", "."], ["", "."], [".", ","], ["", ","], ["'", "."]]
+# Of texts that are made of so many letters: 9 is a digit, A a letter, O one of both, X anything.
+alloc MASKS := ["99999", "99999-9999", "(999) 999-9999", "999-99-9999"]
+
+# What a script for the look of a field, or for the keys that are pressed in it, says: a dict,
+# or none when it is not one of those that everybody knows.
+#   {kind: "number", digits, marks, minus: "-", "red", "()" or "red()", sign: "$", first}
+#   {kind: "percent", digits, marks, first}, {kind: "date", form}, {kind: "mask", mask}
+proc way_of(script) {
+    try {
+        alloc [name, v] := _Reader(script).only_call([
+            "AFNumber_Format", "AFNumber_Keystroke", "AFPercent_Format", "AFPercent_Keystroke", "AFDate_Format", "AFDate_Keystroke", "AFDate_FormatEx",
+            "AFDate_KeystrokeEx", "AFTime_Format", "AFTime_Keystroke", "AFTime_FormatEx", "AFTime_KeystrokeEx", "AFSpecial_Format", "AFSpecial_Keystroke", "AFSpecial_KeystrokeEx"
+        ])
+        alloc n := length(v)
+        proc whole(i, most) {
+            if i >= n { return 0 }
+            alloc x := _constant(v[i])
+            if type_of(x) == 4 { x := _number(str.trim(x)) }
+            x := floor(x)
+            if x < 0 or x > most { raise("not known here") }
+            return x
+        }
+        proc text(i) {
+            alloc x := _constant(v[i])
+            if type_of(x) != 4 { raise("no text") }
+            return x
+        }
+        if name[:8] == "AFNumber" {
+            if n < 2 { raise("not known here") }
+            return {
+                kind: "number", digits: whole(0, 10), marks: MARKS[whole(1, 4)], minus: ["-", "red", "()", "red()"][whole(2, 3)],
+                sign: n > 4 ? text(4) : "", first: n > 5 and _constant(v[5]) in [true, 1.0]
+            }
+        }
+        if name[:9] == "AFPercent" { return {kind: "percent", digits: whole(0, 10), marks: MARKS[whole(1, 4)], first: n > 2 and _constant(v[2]) in [true, 1.0]} }
+        if n != 1 { raise("not known here") }
+        if name in ["AFDate_Format", "AFDate_Keystroke"] { return {kind: "date", form: DATES[whole(0, length(DATES) - 1)]} }
+        if name in ["AFTime_Format", "AFTime_Keystroke"] { return {kind: "date", form: TIMES[whole(0, length(TIMES) - 1)]} }
+        if name in ["AFSpecial_Format", "AFSpecial_Keystroke"] { return {kind: "mask", mask: MASKS[whole(0, 3)]} }
+        alloc form := text(0)
+        if form == "" or length(form) > 60 { raise("not known here") }
+        return name == "AFSpecial_KeystrokeEx" ? {kind: "mask", mask: form} : {kind: "date", form: form}
+    } except e { return none }
+}
+# A number, a text, true or false that stands there as such.
+proc _constant(v) {
+    if v[0] in ["number", "text"] { return v[1] }
+    if v[0] == "-" and v[1] == ["number", 0.0] and v[2][0] == "number" { return 0.0 - v[2][1] }
+    if v[0] == "truth" { return v[1] }
+    raise("not known here")
+}
+
+# Between which numbers a value has to be: [least, most], each a number or none. none when
+# the script is another one.
+proc limits_of(script) {
+    try {
+        alloc [_, v] := _Reader(script).only_call(["AFRange_Validate"])
+        if length(v) != 4 { return none }
+        proc one(i) { return _constant(v[i]) in [true, 1.0] ? _as_number(_constant(v[i + 1])) : none }
+        return [one(0), one(2)]
+    } except e { return none }
+}
+proc _as_number(x) { return type_of(x) == 4 ? _plain(x) ?? 0.0 : x }
+
+# --- numbers ---
+
+# "-1234.5" as a number, or none: the way it is kept in a document.
+proc _plain(s) {
+    s := str.trim(s)
+    alloc minus := s[:1] == "-"
+    if minus { s := s[1:] }
+    alloc points := 0
+    alloc digits := 0
+    for c in s {
+        if c == "." { points += 1 } elif _is_digit(c) { digits += 1 } else { return none }
+    }
+    if points > 1 or digits == 0 or digits > 30 { return none }
+    alloc v := _number(s)
+    return minus ? 0.0 - v : v
+}
+# What a field holds as a number, or none. Other programs may have kept it as it was typed,
+# where thousands and decimals may be told apart by either sign: see MARKS.
+proc number_in(s, way) {
+    alloc v := _plain(s)
+    if v != none { return v }
+    return typed_number(s, way == none ? MARKS[0] : way.marks, way != none and has_key(way, "sign") ? way.sign : "")
+}
+proc is_count(s) {
+    for c in s { if not _is_digit(c) { return false } }
+    return s != "" and length(s) < 6
+}
+# Are these two the same number, however it is written?
+proc is_same(a, b) {
+    alloc v := _plain(a)
+    return v != none and v == _plain(b)
+}
+proc _is_group(s, mark) {
+    if s[:1] == "-" { s := s[1:] }
+    alloc at := str_find(s, mark)
+    return at >= 1 and at <= 3 and length(s) == at + 4 and s[:1] != "0"
+}
+proc typed_number(s, marks, sign) {
+    alloc minus := false
+    alloc left := ""
+    sign := str.trim(sign)
+    if sign != "" {
+        alloc at := str_find(s, sign)
+        if at >= 0 { s := s[:at] + s[at + length(sign):] }
+    }
+    for c in s {
+        alloc k := ascii(c)
+        if c == "-" or k == 0x2212 or c == "(" { minus := true } elif _is_digit(c) or c in [".", ","] { left += c } elif k <= 32 or c in [")", "+", "'", "$"] or k in [0xA0, 0x202F, 0x2009, 0x2019, 0x20AC, 0xA3, 0xA5] { } else { return none }
+    }
+    alloc points := 0
+    alloc commas := 0
+    alloc last := ""
+    for c in left {
+        if c == "." { points += 1  last := c } elif c == "," { commas += 1  last := c }
+    }
+    if points + commas > 0 {
+        # Both of them: the last one is before the decimals. One of them more than once, or as
+        # it stands between thousands: it only makes groups.
+        alloc decimal := last
+        if points > 0 and commas > 0 { if (last == "." ? points : commas) > 1 { return none } } elif points + commas > 1 { decimal := "" } elif last != marks[1] and _is_group(left, last) { decimal := "" }
+        alloc out := ""
+        alloc group := 0
+        alloc parts := []                  # how many digits stand between the signs before the decimals
+        for c in left {
+            if _is_digit(c) {
+                out += c
+                group += 1
+            } else {
+                append(parts, group)
+                group := 0
+                if c == decimal { out += "." }
+            }
+        }
+        if decimal == "" { append(parts, group) }
+        # thousands: 1,234,567, or 12,34,567 as in India
+        if length(parts) > 1 and (parts[0] > 3 or parts[length(parts) - 1] != 3 or length([n for n in parts[1:] if n < 2 or n > 3]) > 0) { return none }
+        left := out
+    }
+    alloc v := _plain(left)
+    return v == none ? none : minus ? 0.0 - v : v
+}
+
+# A number as it is kept: with a point, and as many decimals as it has, up to ten. Computers
+# keep about 15 digits; what comes behind them would only show that.
+proc kept_number(v) {
+    alloc whole := length(fixed(v < 0 ? 0.0 - v : v, 0))
+    if whole >= 15 { return fixed(v, 0) }
+    alloc s := fixed(v, whole > 5 ? 15 - whole : 10)
+    alloc end := length(s)
+    loop s[end - 1] == "0" { end -= 1 }
+    if s[end - 1] == "." { end -= 1 }
+    s := s[:end]
+    return s == "-0" ? "0" : s
+}
+# With so many decimals. What is in the middle goes away from zero, as people do it: 1.005
+# is 1.01 with two, though the number that computers keep is a little less.
+proc fixed(v, digits) {
+    if v != v or abs(v) >= 1e15 { raise("too large a number") }
+    alloc by := 10 ** digits
+    alloc a := abs(v)
+    alloc whole := floor(a)
+    # so near to the next step that only the last bits of the number are to blame
+    alloc part := floor((a - whole) * by + 0.5 + (digits < 10 ? 1e-6 : 0.0))
+    if part >= by {
+        whole += 1
+        part -= by
+    }
+    alloc out := f"{whole}"
+    if digits > 0 { out += "." + f"{by + part}"[1:] }
+    return v < 0 and (whole > 0 or part > 0) ? "-" + out : out
+}
+# In groups of three, and with the signs of a country.
+proc _grouped(s, marks) {
+    alloc at := str_find(s, ".")
+    alloc whole := at < 0 ? s : s[:at]
+    alloc out := ""
+    for i, c in whole {
+        if i > 0 and (length(whole) - i) % 3 == 0 { out += marks[0] }
+        out += c
+    }
+    return at < 0 ? out : out + marks[1] + s[at + 1:]
+}
+
+# --- dates ---
+
+# English ones; who shows them may have others, see names_of().
+alloc MONTHS := ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+alloc DAYS := ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+alloc ENGLISH := names_of(MONTHS, MONTHS, DAYS)
+# {months, alone, short_months, days, short_days}. `alone`: as they are called without a day beside them.
+proc names_of(months, alone, days) { return {months: months, alone: alone, short_months: _short(months), days: days, short_days: _short(days)} }
+# The first three letters, or as many more as it takes to tell them apart. Not in scripts where
+# a part of a word is none.
+proc _short(list) {
+    for name in list { for c in name { if _is_digit(c) or c == " " or ascii(c) >= 0x900 and ascii(c) < 0x980 or ascii(c) >= 0x1100 { return list } } }
+    for n in 3..12 {
+        alloc seen := {}
+        for name in list { seen[name[:n]] := true }
+        if length(seen) == length(list) { return [name[:n] for name in list] }
+    }
+    return list
+}
+
+# The pieces of "mm/dd/yyyy": [[letter, how often], ...] with ["", text] for all between them.
+proc _pieces(form) {
+    alloc out := []
+    alloc i := 0
+    alloc n := length(form)
+    loop i < n {
+        alloc c := form[i]
+        alloc from := i
+        if c == "\\" and i + 1 < n {
+            append(out, ["", form[i + 1]])
+            i += 2
+            continue
+        }
+        if c in ["d", "m", "y", "H", "h", "M", "s", "t"] {
+            loop i < n and form[i] == c { i += 1 }
+            # "dd.mm.yyyy HH:mm" is what many authors write for minutes, which are M
+            if c == "m" and i - from <= 2 and length(out) > 1 and out[length(out) - 1] == ["", ":"] and out[length(out) - 2][0] in ["H", "h"] { c := "M" }
+            append(out, [c, i - from])
+        } else {
+            append(out, ["", c])
+            i += 1
+        }
+    }
+    return out
+}
+proc _two(v) { return v < 10 ? f"0{v}" : f"{v}" }
+proc _days_in(y, m) { return m == 2 ? (y % 4 == 0 and (y % 100 != 0 or y % 400 == 0) ? 29 : 28) : m in [4, 6, 9, 11] ? 30 : 31 }
+# 0 is a Sunday.
+proc _weekday(y, m, d) {
+    alloc a := m < 3 ? y - 1 : y
+    return (a + a // 4 - a // 100 + a // 400 + [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4][m - 1] + d) % 7
+}
+
+# w: {y, m, d, hour, minute, second}
+proc date_text(form, w, names) {
+    alloc out := ""
+    alloc pieces := _pieces(form)
+    alloc alone := true
+    for [c, n] in pieces { if c == "d" and n < 3 { alone := false } }
+    for [c, n] in pieces {
+        match c {
+            case "" { out += n }
+            case "d" { out += n == 1 ? f"{w.d}" : n == 2 ? _two(w.d) : (n == 3 ? names.short_days : names.days)[_weekday(w.y, w.m, w.d)] }
+            case "m" { out += n == 1 ? f"{w.m}" : n == 2 ? _two(w.m) : (n == 3 ? names.short_months : alone ? names.alone : names.months)[w.m - 1] }
+            case "y" { out += n <= 2 ? _two(w.y % 100) : f"{10000 + w.y}"[1:] }
+            case "H" { out += n == 1 ? f"{w.hour}" : _two(w.hour) }
+            case "h" { out += n == 1 ? f"{(w.hour + 11) % 12 + 1}" : _two((w.hour + 11) % 12 + 1) }
+            case "M" { out += n == 1 ? f"{w.minute}" : _two(w.minute) }
+            case "s" { out += n == 1 ? f"{w.second}" : _two(w.second) }
+            case "t" { out += n == 1 ? (w.hour < 12 ? "a" : "p") : w.hour < 12 ? "am" : "pm" }
+        }
+    }
+    return out
+}
+
+# What somebody has typed, for a field that wants a date in this form: a dict as above, or none.
+# The order is that of the form, whatever stands between the numbers. A year in front is
+# understood everywhere, and so are the names of months. `year` is the one of now.
+proc date_in(form, s, names, year) {
+    alloc order := []
+    for [c, n] in _pieces(form) {
+        if c == "h" { c := "H" }
+        if c in ["d", "m", "y", "H", "M", "s"] and not (c == "d" and n > 2) and not c in order { append(order, c) }
+    }
+    alloc numbers := []                    # [the digits, what stands behind it]
+    alloc month := 0
+    alloc late := ""
+    alloc i := 0
+    alloc n := length(s)
+    loop i < n {
+        alloc c := s[i]
+        alloc from := i
+        if _is_digit(c) {
+            loop i < n and _is_digit(s[i]) { i += 1 }
+            append(numbers, [s[from:i], i < n ? s[i] : ""])
+        } elif _is_letter(c) or ascii(c) >= 0xC0 {
+            loop i < n and (_is_letter(s[i]) or ascii(s[i]) >= 0xC0) { i += 1 }
+            alloc word := str.to_lower(s[from:i])
+            if word in ["a", "am", "p", "pm"] { late := word[:1] } elif month == 0 { month := _month(word, names) }
+            if month < 0 { return none }
+        } elif c in [" ", ".", ",", "/", "-", ":", "\t"] or ascii(c) in [0xA0, 0x202F, 0x2013] { i += 1 } else { return none }
+    }
+    # all in one piece, where the form has as many digits
+    if length(numbers) == 1 and length(order) > 1 {
+        alloc all := numbers[0][0]
+        alloc sizes := [k[1] for k in _pieces(form) if k[0] in ["d", "m", "y", "H", "h", "M", "s"]]
+        alloc sum := 0
+        for k in sizes { sum += k }
+        if sum == length(all) {
+            numbers := []
+            alloc at := 0
+            for k in sizes {
+                append(numbers, [all[at:at + k], ""])
+                at += k
+            }
+        }
+    }
+    alloc w := {y: year, m: 1, d: 1, hour: 0, minute: 0, second: 0}
+    if month > 0 {
+        w.m := month
+        if not "m" in order { return none }
+        order := [c for c in order if c != "m"]
+    }
+    alloc dated := "y" in order and length(numbers) > 0 and length(numbers[0][0]) == 4
+    if dated { order := ["y", *[c for c in order if c in ["m", "d"]], *[c for c in order if c in ["H", "M", "s"]]] }
+    if dated and "d" in order and "m" in order { order := ["y", "m", "d", *[c for c in order if c in ["H", "M", "s"]]] }
+    # a year that is missing is the one of now, and seconds and minutes that are missing are none
+    alloc least := length([c for c in order if not c in ["y", "s", "M"]])
+    if length(numbers) > length(order) or length(numbers) < least or length(numbers) == 0 and month == 0 { return none }
+    if length(numbers) < length(order) and "y" in order and length(numbers) < length([c for c in order if c in ["d", "m", "y"]]) { order := [c for c in order if c != "y"] }
+    for k, [digits, _] in numbers {
+        if length(digits) > 4 { return none }
+        alloc v := int(digits)
+        match order[k] {
+            case "y" { w.y := length(digits) <= 2 ? (v < 50 ? 2000 + v : 1900 + v) : v }
+            case "m" { w.m := v }
+            case "d" { w.d := v }
+            case "H" { w.hour := v }
+            case "M" { w.minute := v }
+            case "s" { w.second := v }
+        }
+    }
+    if late != "" {
+        if w.hour < 1 or w.hour > 12 { return none }
+        w.hour := w.hour % 12 + (late == "p" ? 12 : 0)
+    }
+    if w.y < 1 or w.y > 9999 or w.m < 1 or w.m > 12 or w.d < 1 or w.d > _days_in(w.y, w.m) or w.hour > 23 or w.minute > 59 or w.second > 59 { return none }
+    return w
+}
+# 1 to 12, 0 for the name of a day, which says nothing new, and -1 for any other word.
+proc _month(word, names) {
+    for set in [names, ENGLISH] {
+        for list in [set.months, set.alone, set.short_months] {
+            for i, m in list {
+                alloc name := str.to_lower(m)
+                if name[length(name) - 1:] == "." { name := name[:length(name) - 1] }
+                if word == name or length(word) >= 3 and name[:length(word)] == word { return i + 1 }
+            }
+        }
+    }
+    for set in [names, ENGLISH] { for list in [set.days, set.short_days] { for d in list { if length(word) >= 2 and str.to_lower(d)[:length(word)] == word { return 0 } } } }
+    return -1
+}
+
+# --- all of them ---
+
+# A value as the field shows it: {text, red}.
+proc shown(way, value, names) {
+    if way == none or str.trim(value) == "" { return {text: value, red: false} }
+    match way.kind {
+        case "number", "percent" {
+            alloc v := number_in(value, way)
+            if v == none or abs(v) >= 1e13 { return {text: value, red: false} }
+            alloc s := fixed(way.kind == "percent" ? v * 100 : v, way.digits)
+            alloc minus := s[:1] == "-"
+            s := _grouped(minus ? s[1:] : s, way.marks)
+            if way.kind == "percent" { return {text: (minus ? "-" : "") + (way.first ? "%" + s : s + "%"), red: false} }
+            s := way.first ? way.sign + s : s + way.sign
+            alloc red := minus and way.minus[:3] == "red"
+            if minus { s := way.minus in ["()", "red()"] ? f"({s})" : way.minus == "red" ? s : "-" + s }
+            return {text: s, red: red}
+        }
+        case "date" {
+            alloc w := date_in(way.form, value, names, 2000)
+            return {text: w == none ? value : date_text(way.form, w, names), red: false}
+        }
+        case "mask" { return {text: _masked(way.mask, value) ?? value, red: false} }
+    }
+    return {text: value, red: false}
+}
+# A text in the form of a mask, or none when it does not fit. What stands between the letters
+# may be left out.
+proc _masked(mask, s) {
+    alloc fine := _fit(mask, s)
+    if fine != none { return fine }
+    alloc bare := list_join([c for c in s if _is_digit(c) or _is_letter(c)], "")
+    fine := _fit(mask, bare)
+    # numbers of telephones without the one of the place
+    return fine == none and mask == MASKS[2] ? _fit("999-9999", bare) : fine
+}
+proc _fit(mask, s) {
+    alloc out := ""
+    alloc at := 0
+    for c in mask {
+        alloc d := at < length(s) ? s[at] : ""
+        if c in ["9", "A", "O", "X"] {
+            if d == "" { return none }
+            alloc letter := _is_letter(d) or ascii(d) >= 0xC0
+            if c == "9" and not _is_digit(d) or c == "A" and not letter or c == "O" and not letter and not _is_digit(d) { return none }
+            out += d
+            at += 1
+        } else {
+            out += c
+            if d == c { at += 1 }
+        }
+    }
+    return at == length(s) ? out : none
+}
+
+# What is to be kept of what somebody has typed: [value, none], or [none, [a text, what to fill in]]
+# when it does not belong there.
+# say these
+alloc WRONG := {
+    number: "A number belongs here, such as {1}.", date: "A date belongs here, such as {1}.", time: "A time belongs here, such as {1}.", mask: "This has to look like {1}.",
+    between: "The number has to be between {1} and {2}.", least: "The number has to be at least {1}.", most: "The number has to be at most {1}."
+}
+proc taken(way, limits, typed, names, year) {
+    if str.trim(typed) == "" { return ["", none] }
+    alloc v := none
+    alloc out := typed
+    if way != none {
+        match way.kind {
+            case "number", "percent" {
+                alloc s := typed
+                alloc part := way.kind == "percent" and str_find(s, "%") >= 0
+                if part { s := list_join([c for c in s if c != "%"], "") }
+                v := typed_number(s, way.marks, way.kind == "number" ? way.sign : "")
+                if v == none or abs(v) >= 1e13 { return [none, [WRONG.number, [shown(way, "1234.5", names).text]]] }
+                # 15 and 0.15 are both 15 %, as in the tables that everybody knows
+                if part or way.kind == "percent" and abs(v) >= 1 { v := v / 100 }
+                out := kept_number(v)
+            }
+            case "date" {
+                alloc w := date_in(way.form, typed, names, year)
+                alloc timed := not has_any(way.form, ["d", "m", "y"])
+                if w == none { return [none, [timed ? WRONG.time : WRONG.date, [date_text(way.form, {y: year, m: 12, d: 31, hour: 15, minute: 45, second: 0}, names)]]] }
+                out := date_text(way.form, w, names)
+            }
+            case "mask" {
+                out := _masked(way.mask, str.trim(typed))
+                if out == none { return [none, [WRONG.mask, [way.mask]]] }
+            }
+        }
+    }
+    if limits != none {
+        if v == none { v := number_in(typed, none) }
+        alloc [a, b] := limits
+        proc say_so(x) { return shown(way != none and way.kind in ["number", "percent"] ? way : none, kept_number(x), names).text }
+        if v == none { return [none, [WRONG.number, [say_so(a ?? b ?? 1.0)]]] }
+        if a != none and v < a or b != none and v > b {
+            return [none, a != none and b != none ? [WRONG.between, [say_so(a), say_so(b)]] : a != none ? [WRONG.least, [say_so(a)]] : [WRONG.most, [say_so(b)]]]
+        }
+    }
+    return [out, none]
+}
+proc has_any(s, list) {
+    for c in s { if c in list { return true } }
+    return false
+}
+# What stands in the field while somebody writes in it: numbers with the sign for decimals that
+# they use there, and per cent as such.
+proc to_write(way, value) {
+    if way == none or not way.kind in ["number", "percent"] { return value }
+    alloc v := number_in(value, way)
+    if v == none or abs(v) >= 1e13 { return value }
+    alloc s := kept_number(way.kind == "percent" ? v * 100 : v)
+    if way.marks[1] == "," { s := list_join([c == "." ? "," : c for c in s], "") }
+    return way.kind == "percent" ? s + "%" : s
+}
+
+# --- what is worked out ----------------------------------------------------------------------------
+
+# What a script works out: something for worked_out(), or none when it does more than that.
+proc sum_of(script) {
+    try {
+        alloc r := _Reader(script)
+        if r.is_next("AFSimple_Calculate") {
+            alloc [_, v] := r.only_call(["AFSimple_Calculate"])
+            if length(v) != 2 or v[0][0] != "text" or not v[0][1] in ["SUM", "PRD", "AVG", "MIN", "MAX"] { return none }
+            alloc names := []
+            if v[1][0] == "text" { names := [str.trim(x) for x in str.split(v[1][1], ",")] } elif v[1][0] == "list" {
+                for x in v[1][1] {
+                    if x[0] != "text" { return none }
+                    append(names, x[1])
+                }
+            } else { return none }
+            return {of: v[0][1], names: [x for x in names if x != ""]}
+        }
+        return {steps: r.steps()}
+    } except e { return none }
+}
+
+# The names of the fields that it needs.
+proc needs(sum) {
+    if has_key(sum, "of") { return sum.names }
+    alloc out := []
+    for [_, formula] in sum.steps { _collect(formula, out) }
+    return out
+}
+proc _collect(v, out) {
+    if v[0] == "value" { append(out, v[1]) }
+    for x in v { if type_of(x) == 5 and length(x) > 0 { _collect(x, out) } }
+    return none
+}
+# look(name): the texts in the fields of that name, and in those below it. The answer is what
+# is to be kept, "" when nothing sensible comes out.
+proc worked_out(sum, look) {
+    try {
+        if has_key(sum, "of") { return _simple(sum, look) }
+        alloc now := {}
+        alloc value := ""
+        for [name, formula] in sum.steps {
+            alloc v := _value(formula, now, value, look)
+            if name == "" { value := v } else { now[name] := v }
+        }
+        return type_of(value) == 4 ? value : kept_number(value)
+    } except e { return "" }
+}
+proc _simple(sum, look) {
+    alloc list := []
+    # an empty field counts as nothing, as it does in other programs
+    for n in sum.names { for s in look(n) { append(list, number_in(s, none) ?? 0.0) } }
+    if length(list) == 0 { return "" }
+    alloc v := list[0]
+    for x in list[1:] {
+        match sum.of {
+            case "SUM", "AVG" { v += x }
+            case "PRD" { v := v * x }
+            case "MIN" { if x < v { v := x } }
+            case "MAX" { if x > v { v := x } }
+        }
+    }
+    if sum.of == "AVG" { v := v / length(list) }
+    return kept_number(round(v * 1e6) / 1e6)
+}
+# As JavaScript has it: what looks like a number is one, and a plus with a text puts both together.
+proc _value(v, now, value, look) {
+    match v[0] {
+        case "number", "text" { return v[1] }
+        case "event" { return value }
+        case "var" { return now[v[1]] }
+        case "value" {
+            alloc list := look(v[1])
+            if length(list) == 0 { raise("no such field") }
+            return _plain(list[0]) ?? list[0]
+        }
+        case "call" {
+            alloc given := [_value(x, now, value, look) for x in v[2]]
+            if v[1] == "text" { return _as_text(given[0]) }
+            alloc a := v[1] == "number" and type_of(given[0]) == 4 ? number_in(given[0], none) ?? 0.0 : _as_factor(given[0])
+            match v[1] {
+                case "number" { return a }
+                case "round" { return floor(a + 0.5) + 0.0 }
+                case "floor" { return floor(a) + 0.0 }
+                case "ceil" { return ceil(a) + 0.0 }
+                case "abs" { return abs(a) }
+                case "fixed" { return fixed(a, _least(floor(_as_factor(given[1])), 10)) }
+                case "min", "max" {
+                    for x in given[1:] {
+                        x := _as_factor(x)
+                        if v[1] == "min" ? x < a : x > a { a := x }
+                    }
+                    return a
+                }
+            }
+        }
+        case "+" {
+            alloc a := _value(v[1], now, value, look)
+            alloc b := _value(v[2], now, value, look)
+            return type_of(a) == 4 or type_of(b) == 4 ? _as_text(a) + _as_text(b) : a + b
+        }
+        case "-", "*", "/" {
+            alloc a := _as_factor(_value(v[1], now, value, look))
+            alloc b := _as_factor(_value(v[2], now, value, look))
+            if v[0] == "/" and b == 0 { raise("nothing comes out") }
+            return v[0] == "-" ? a - b : v[0] == "*" ? a * b : a / b
+        }
+    }
+    raise("not known here")
+}
+proc _least(a, b) { return a < b ? a : b }
+proc _as_text(v) { return type_of(v) == 4 ? v : kept_number(v) }
+proc _as_factor(v) {
+    if type_of(v) != 4 { return v }
+    if str.trim(v) == "" { return 0.0 }
+    alloc n := _plain(v)
+    if n == none { raise("no number") }
+    return n
+}

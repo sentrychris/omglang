@@ -1,6 +1,6 @@
 # Tests of the library for PDF documents
 
-`tests/pdf.sh` builds and runs `pdf_test.omg`, which tests
+`tests/pdf.sh` builds and runs `pdf_test.omg` and `sign_test.omg`, which test
 [`tools/pdf/`](../../tools/pdf/README.md). The commands `pdftotext`,
 `pdfinfo` and `pdftoppm` are tested with the other commands, against what
 [Poppler](https://poppler.freedesktop.org/) prints
@@ -17,6 +17,16 @@
 - **Forms**: every kind of field is filled in, saved, read again and compared,
   as values, text and pixels; taken back and done again; cleared. Objects are
   written behind documents of every sort: packed, locked in four ways, damaged.
+- **Rules of forms** (`--rules` runs only these): numbers, days and sums, shown, typed
+  in the ways of several countries, and taken back.
+- **Notes** of every kind, on pages turned every way, written, read again and
+  compared with the same pixels.
+- **Signatures** (`sign_test.omg`): files with keys that OpenSSL has made, documents
+  that pyHanko has signed in eight ways, our own signatures in documents of every sort,
+  which OpenSSL has to accept where it is at hand, and what was changed after
+  signing. Among that are documents that somebody has prepared to change them unseen
+  later. Then bytes are changed at random: no signature may be right after it.
+  `./sign_test --damage SEED COUNT` goes on for longer.
 - **Broken documents**, which the test writes itself (`made.omg`): tables
   that are wrong, lengths that lie, trees and forms that hold themselves,
   a thousand million forms in one another.
@@ -33,6 +43,10 @@ All of them were made for these tests; none was taken from somewhere else.
 | `pictures`, `colors`, `letters`, `paths`, `frames`, `locked-*`, `packed` | `make_files.py`, with [reportlab](https://www.reportlab.com/), Pillow, fontTools, jbig2enc, libtiff and [qpdf](https://qpdf.sourceforge.io/) |
 | `paper` | Chromium, which printed `paper.html` |
 | `letter` | LibreOffice, from `letter.html` |
+
+`signed/` has documents with signatures, and files with keys. `make_signed.py` made them, with
+[pyHanko](https://github.com/MatthiasValvekens/pyHanko) and OpenSSL. The people and
+authorities in them do not exist, and their keys are good for nothing else.
 
 The password of the locked ones is `open`. The only fonts are those that
 come with OMG and two that `make_files.py` draws itself.
