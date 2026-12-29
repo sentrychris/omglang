@@ -699,7 +699,9 @@ can still say how the blocks of the next one move.
 | `vp9guess.omg` | guesses blocks, from what is around them or from other pictures |
 | `vp9turn.omg` | turns numbers into differences: cosines and sines of 4 to 32 samples |
 | `vp9smooth.omg` | smooths the edges between blocks |
+| `vp9wide.omg` | guesses blocks whose samples have 10 or 12 bits |
 | `vp9tables.omg` | the numbers that the standard gives |
+| `steps.omg` | how large the steps of the numbers are, which AV1 took over from VP9 |
 
 What is different from VP8:
 
@@ -720,8 +722,15 @@ together are small enough for that; the few blocks with larger ones go the way
 that the standard describes, one number at a time. A block of 32x32 whose numbers are all in one
 corner is turned only as far as they go.
 
-It reads profile 0: 8 bits a sample, and half as much colour each way. The other three,
-for films with 10 or 12 bits or more colour, are refused with an error.
+It reads profile 0, 8 bits a sample, and profile 2, 10 or 12 bits, which HDR films of the web are in.
+The other two, for films with more colour than half as much each way, are refused with an error.
+
+Samples of 10 and 12 bits lie in the memory as two bytes each. They are still four in one
+Int when they are smoothed and guessed, 16 bits for each. What `decode` gives is made for a screen: the same picture with
+8 bits, rounded. The samples as they were are in `pic.exact`, until the next packet. `info()` says
+which curve and colours a film has where VP9 can say it, but it can say little: that a film is HDR
+stands only in the file around it, and [`film.omg`](#films-of-any-kind) hands it on as `track.curve` and
+`track.primaries`.
 
 ## Decoding AV1
 
@@ -1046,6 +1055,8 @@ runs, in ms a picture):
 | VP9, 640x360 | 6.1 | 2.8 | 2.0, 1.0 |
 | VP9, 1280x720 | 19 | 10 | 5.9, 3.3 |
 | VP9, 1920x1080 | 37 | 24 | 11, 7.9 |
+| VP9 with 10 bits, 1280x720 | 23 | 15 | 6.0, 4.3 |
+| VP9 with 10 bits, 1920x1080 | 48 | 34 | 14, 11 |
 
 Both are decoded by one processor only, so a hard film of 1920x1080 with 30 pictures a
 second loses some of them.
@@ -1137,6 +1148,14 @@ and nearly 2,000 random ones, which come out as from libvpx, but for one random 
 that has numbers of more than 16 bits. 31 tiny ones are checked
 in; 1,600 small mistakes were tried, and the suite notices every one of the 1,463 that changed
 anything at all.
+
+With 10 and 12 bits, 7,400 random films and films of libvpx's encoder come out as from libvpx, and
+so do its two official test films. The exceptions are random films with numbers that no film may have, of more than 20 bits.
+Nine tiny ones are checked in, chosen as before: of 1,000 small mistakes put into what is only for them, 909 are noticed,
+4 never come to an end, and 87 change no picture.
+Six million edges made at random are smoothed as the formula of the standard does it, one sample at a time.
+This also showed a mistake with 8 bits: when a film changed its size by so little that the number of its blocks
+stayed, the decoder kept what it knew of their segments. Two random films of 10,000 have that.
 
 AV1 was compared with dav1d: 120 films of libaom, SVT-AV1 and rav1e with many settings, among them 16 of
 libaom's own tests, are the same in every sample, and so are 23,500 films
