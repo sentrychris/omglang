@@ -91,6 +91,7 @@ replaced it.
 | [99](0099-tests-are-procs.md) | Tests are procs whose names begin with `test_` | accepted; built, tested |
 | [100](0100-which-statements-ran.md) | `omg --cover` counts statements, in the program itself | accepted; built, tested |
 | [103](0103-texts-in-lists-are-in-quotes.md) | Texts inside lists and dicts are shown in quotes, and `none` as a word | accepted; not built yet |
+| [114](0114-c-that-is-compiled-quickly.md) | The C of a program is made to be compiled quickly | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

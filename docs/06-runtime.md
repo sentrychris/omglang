@@ -572,7 +572,7 @@ typedef struct OmgFrame {
 } OmgFrame;
 #define OMG_MAX_FRAMES 1024
 static OmgFrame omg_frame_stack[OMG_MAX_FRAMES];
-static int omg_frame_top = 0;
+static int omg_frame_top = 0;     // how many calls run, also when that is more
 ```
 
 The transpiler also emits a per-program source-file table and threads
@@ -586,26 +586,41 @@ from somewhere else. The JS back end does the same.
 
 ### How `try` becomes C
 
-A proc with a `try` calls `setjmp` once, at its start:
+A proc with a `try` is two functions. The first puts its variables into its
+[row](#what-an-error-gives-back) and calls `setjmp`, once. The second does the
+work, and is called again when an error comes back to one of its `try`s:
 
 ```c
-jmp_buf omg_jb;
-if (setjmp(omg_jb) != 0) {
-    // longjmp landed here; omg_throw restored omg_frame_top.
-    sp = omg_caught_sp;
-    stack[sp++] = omg_pending_error;
-    switch (omg_caught) {
-        case 1: goto handler_label_1;
-        case 2: goto handler_label_2;
-    }
+static Value omg_d43(Value omg_a0) {
+    Value *const omg_row = OMG_ROW_NEW();
+    omg_row[0] = omg_a0;
+    ...
+    jmp_buf omg_jb;
+    int omg_at = 0;
+    if (setjmp(omg_jb) != 0) omg_at = omg_caught;   // omg_throw restored omg_frame_top
+    return omg_t43(omg_row, &omg_jb, omg_at);
 }
+
+OMG_NOINLINE static Value omg_t43(Value *const omg_row, jmp_buf *const omg_jb, const int omg_at) {
+    Value v_text = omg_row[0];
+    int64_t v_pos = omg_row[3].v.i;
+    ...
+    switch (omg_at) {
+        case 1: sv0 = omg_pending_error; goto handler_label_1;
+    }
 ```
+
+So the second has no `setjmp` in it, which would keep the C compiler from having
+its variables in registers, and it works with them as every other proc does. Each
+store to one goes to the row too, so they are as they were when it is called again.
+A proc that is written with a stack in memory has the `setjmp` and the `switch` in
+one function, and its variables in the row alone.
 
 Each `try { body } except err { handler }` is then only a number on the
 block stack:
 
 ```c
-omg_block_open(&omg_jb, 1, sp, omg_row);   // SETUP_EXCEPT
+omg_block_open(omg_jb, 1, 0, omg_row);     // SETUP_EXCEPT
 // try body
 ...
 omg_block_close();                         // POP_BLOCK on clean exit
@@ -627,9 +642,7 @@ static void omg_panic(const char *prefix, const char *msg) {
         // Restore the frame stack to its depth at SETUP_EXCEPT so a
         // later uncaught panic doesn't include frames unwound by this
         // catch.
-        if (omg_frame_top > b->saved_frame_top) {
-            omg_frame_top = b->saved_frame_top;
-        }
+        omg_frame_top = b->saved_frame_top;
         longjmp(b->jb, 1);
     }
     // Uncaught: print a Python-style traceback via omg_emit_traceback
@@ -711,12 +724,10 @@ static Value omg_d3(Value v_names, int64_t v_i) {
     omg_row[0] = v_names;
     Value sv0, sv1;
     OMG_ROW(1, 2, 0);              // one variable, two values of expressions
-    sv0 = omg_str_lit("a text ", 7);
-    sv1 = v_names; omg_inc(sv1);
+    sv0 = omg_attr_nh(v_names, "first", 5, 2023457369u);
     omg_row[1] = sv0;
-    omg_row[2] = sv1;
-    OMG_HOLD(3LL);                 // both are there now: bits 0 and 1
-    ... omg_index(sv1, omg_int(v_i)) ...
+    OMG_HOLD(1LL);                 // it is there now: bit 0
+    ... omg_index(v_names, omg_int(v_i)) ...
     OMG_ROW_END();
 ```
 
@@ -728,9 +739,9 @@ static Value omg_d3(Value v_names, int64_t v_i) {
 - A builtin borrows its arguments and must not `omg_dec` them before it raises.
   What it has made itself by then nobody else knows: it has to free that before
   the error.
-- Procs without a `try` of their own work with C variables and only write to
-  the row. A `longjmp` would not leave those of a proc with a `try` as they were,
-  so its variables are in the row alone.
+- Procs work with C variables and only write to the row. One with a `try` reads
+  them from there again after an error ([above](#how-try-becomes-c)).
+- What a variable has and an operation only looks at is not in the row a second time.
 - The rows lie one after the other and not in the C stack: no variable has its
   address taken, and `return f(x)` stays a jump.
 - What is a plain number in C needs no place in a row, a proc without values and
