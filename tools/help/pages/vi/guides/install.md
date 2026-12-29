@@ -1,4 +1,4 @@
-<!-- Translated from English page 90bbb40c. -->
+<!-- Translated from English page a955b7d9. -->
 
 # Cài đặt
 
@@ -50,5 +50,11 @@ một trong số đó. Màn hình nền cũng có thể khởi động lại và
 
 Khởi động từ thẻ nhớ, mở “Cài đặt OMG OS”, chọn đĩa và “Sửa hệ thống trên đó”. Cách này đặt hệ
 thống của thẻ nhớ bên cạnh hệ thống trên đĩa. Mọi thứ trong `/home` và `/etc` đều được giữ.
+Phiên bản mới hơn trên thẻ nhớ cũng vào đĩa theo cách đó.
+
+Nếu cửa sổ lại nói rằng các tệp của nó bị hỏng thì không sửa được, và “Tiếp tục” sẽ xóa đĩa. Nó
+vẫn khởi động được chứ? Vậy trước hết hãy tạo [bản sao lưu](../programs/backup.md) trong đó vào
+một thẻ nhớ khác: nó cho biết những tệp nào không lưu được. Sau đó cài lại OMG OS và lấy lại
+các tệp của bạn từ bản sao lưu.
 
 [omg-install](../commands/omg-install.md) cho biết có thể làm gì trong cửa sổ dòng lệnh.

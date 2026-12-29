@@ -1,4 +1,4 @@
-<!-- Translated from English page 90bbb40c. -->
+<!-- Translated from English page a955b7d9. -->
 
 # Installeren
 
@@ -50,6 +50,11 @@ start er een. Ook het bureaublad kan ermee opnieuw starten, daar waar het wordt 
 
 Start vanaf de stick, open „OMG OS installeren”, kies de schijf en „Het systeem erop
 herstellen”. Dat zet het systeem van de stick naast dat op de schijf. Alles in `/home` en
-`/etc` blijft.
+`/etc` blijft. Een nieuwere versie op een stick komt op dezelfde manier op de schijf.
+
+Zegt het venster in plaats daarvan dat de bestanden ervan beschadigd zijn, dan kan het niet
+worden hersteld, en „Doorgaan” wist de schijf. Start het nog? Maak daar dan eerst een
+[back-up](../programs/backup.md) op een andere stick: die zegt welke bestanden niet konden
+worden bewaard. Installeer daarna OMG OS opnieuw en haal uw bestanden terug uit de back-up.
 
 In [omg-install](../commands/omg-install.md) staat wat er in de terminal kan.

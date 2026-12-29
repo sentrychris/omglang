@@ -1,4 +1,4 @@
-<!-- Translated from English page 90bbb40c. -->
+<!-- Translated from English page a955b7d9. -->
 
 # Kurulum
 
@@ -50,6 +50,11 @@ Sırayı [omg-start](../commands/omg-start.md) değiştirir.
 
 Bellekten başlatın, “OMG OS kurulumu” programını açın, diski ve “Üzerindeki sistemi onar”
 düğmesini seçin. Bu, bellekteki sistemi disktekinin yanına koyar. `/home` ve `/etc` içindeki
-her şey kalır.
+her şey kalır. Bellekteki daha yeni bir sürüm de diske aynı yolla geçer.
+
+Pencere bunun yerine dosyalarının bozuk olduğunu söylüyorsa sistem onarılamaz ve “Devam” diski
+siler. Hâlâ başlıyor mu? O zaman önce orada başka bir belleğe [yedek](../programs/backup.md)
+alın: hangi dosyaların kaydedilemediğini söyler. Ardından OMG OS’u yeniden kurun ve
+dosyalarınızı yedekten geri alın.
 
 Terminalde neler yapılabileceğini [omg-install](../commands/omg-install.md) söyler.

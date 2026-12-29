@@ -1,11 +1,11 @@
-<!-- Translated from English page aa11021e. -->
+<!-- Translated from English page a6ddd951. -->
 
 # Cài đặt
 
 Màu sắc, kích thước, bàn phím, đồng hồ, âm thanh, mạng và người dùng đều ở trong một cửa sổ, tên là Cài đặt trong danh sách chương trình.
 
-Những gì bạn thay đổi có hiệu lực ngay, và chỉ cho bạn. Mạng và danh sách người dùng thuộc về máy tính, nên ở đó chương trình hỏi mật khẩu của
-bạn.
+Những gì bạn thay đổi có hiệu lực ngay, và chỉ cho bạn. Mạng, giờ, tường lửa và danh sách người dùng thuộc về máy tính, nên ở đó chương trình hỏi mật
+khẩu của bạn.
 
 - **Mọi thứ đều quá nhỏ**: trang “Giao diện” phóng to lên, đến ba lần.
 - **Khó nhìn, khó nghe hoặc khó nhấn**: trang “Trợ năng”. Xem
@@ -14,8 +14,11 @@ bạn.
 - **Sáng hoặc tối**, cùng với màu hay hình cho nền: cũng ở “Giao diện”.
 - **Hiện ra chữ sai**: trang “Bàn phím” có danh sách 118 bàn phím. Xem
   [Ngôn ngữ và bàn phím](languages.md).
-- **Đồng hồ sai vài giờ**: chọn nơi bạn ở trên trang “Ngày và giờ”. Nếu chính giờ bị sai, `admin date -s "2026-12-25 18:30"` trong cửa sổ dòng
-  lệnh sẽ chỉnh lại.
+- **Đồng hồ sai vài giờ**: chọn nơi bạn ở trên trang “Ngày và giờ”. Nếu chính giờ bị sai, “Đặt ngày và giờ…” trên cùng trang đó sẽ
+  chỉnh lại. Khi có mạng thì không cần: ở đó có các máy chủ cho biết mấy giờ.
+- **Đặt tên khác cho máy tính**: trang “Máy tính này”. Người khác trên mạng tìm thấy nó bằng tên đó.
+- **Làm việc ở đây từ một máy tính khác**: trang “Đăng nhập từ xa”.
+- **Người khác cần đến được một chương trình ở đây**: trang “Tường lửa”. Xem [Mạng](network.md).
 - **Không có mạng**: xem [Khi có gì đó không ổn](trouble.md).
 - **Màn hình bị khóa** sau mười phút không nhấn phím, với người có mật khẩu. “Giao diện” chưa phải chỗ để đổi việc này: hãy viết `lock = 30` vào
   tệp dưới đây cho nửa giờ, hoặc `0` để không bao giờ khóa.

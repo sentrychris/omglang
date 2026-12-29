@@ -1,4 +1,4 @@
-<!-- Translated from English page 90bbb40c. -->
+<!-- Translated from English page a955b7d9. -->
 
 # Instalação
 
@@ -50,6 +50,11 @@ inicia um deles. A área de trabalho também pode reiniciar neles, ali onde se d
 
 Inicie pelo pen drive, abra “Instalar o OMG OS”, escolha o disco e “Consertar o sistema que
 está nele”. Isso põe o sistema do pen drive ao lado do que está no disco. Tudo em `/home` e
-`/etc` fica.
+`/etc` fica. Uma versão mais nova em um pen drive chega ao disco da mesma maneira.
+
+Se, em vez disso, a janela diz que os arquivos dele estão danificados, ele não pode ser
+consertado, e “Continuar” apaga o disco. Ele ainda inicia? Então faça primeiro nele um
+[backup](../programs/backup.md) em outro pen drive: ele diz quais arquivos não puderam ser
+salvos. Depois instale o OMG OS de novo e recupere seus arquivos do backup.
 
 [omg-install](../commands/omg-install.md) explica o que se pode fazer no terminal.

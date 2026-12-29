@@ -1,12 +1,12 @@
-<!-- Translated from English page aa11021e. -->
+<!-- Translated from English page a6ddd951. -->
 
 # Instellingen
 
 Kleuren, grootte, toetsenbord, klok, geluid, netwerk en mensen zitten in één venster, dat in de starter Instellingen
 heet.
 
-Wat u verandert geldt meteen, en alleen voor u. Het netwerk en de lijst van mensen horen bij de computer, daarom vraagt
-het programma daar om uw wachtwoord.
+Wat u verandert geldt meteen, en alleen voor u. Het netwerk, de tijd, de firewall en de lijst van mensen horen bij de
+computer, daarom vraagt het programma daar om uw wachtwoord.
 
 - **Alles is te klein**: de pagina ‘Uiterlijk’ maakt het groter, tot drie keer.
 - **Moeilijk te zien, te horen of in te drukken**: de pagina ‘Toegankelijkheid’. Zie
@@ -16,7 +16,12 @@ het programma daar om uw wachtwoord.
 - **De verkeerde letters** verschijnen: de pagina ‘Toetsenbord’ heeft een lijst van 118 toetsenborden. Zie
   [Talen en toetsenborden](languages.md).
 - **De klok loopt uren verkeerd**: kies uw plaats op de pagina ‘Datum en tijd’. Als de tijd zelf verkeerd is, zet
-  `admin date -s "2026-12-25 18:30"` in de terminal hem goed.
+  ‘Datum en tijd instellen…’ op dezelfde pagina hem goed. Met een netwerk is dat niet nodig: daar zeggen servers hoe laat
+  het is.
+- **Een andere naam voor de computer**: de pagina ‘Deze computer’. Anderen op het netwerk vinden hem onder die
+  naam.
+- **Hier werken vanaf een andere computer**: de pagina ‘Op afstand aanmelden’.
+- **Anderen moeten een programma hier bereiken**: de pagina ‘Firewall’. Zie [Het netwerk](network.md).
 - **Geen netwerk**: zie [Als er iets misgaat](trouble.md).
 - **Het scherm wordt vergrendeld** na tien minuten zonder toets, voor mensen met een wachtwoord. In ‘Uiterlijk’ kunt u
   dat nog niet veranderen: schrijf `lock = 30` in het bestand hieronder voor een half uur, of `0` voor nooit.

@@ -1,4 +1,4 @@
-<!-- Translated from English page 827b4017. -->
+<!-- Translated from English page 400ccea1. -->
 
 # Configuración
 
@@ -13,17 +13,24 @@ red y las personas.
   logotipo
 - **Panel táctil**: si un toque breve es un clic, en qué sentido desplazan dos dedos y a qué
   velocidad va el puntero. Solo para uno que dice dónde están los dedos
-- **Fecha y hora**: 24 o 12 horas, y su lugar
+- **Fecha y hora**: quién pone en hora el reloj, servidores de la red o usted, 24 o 12 horas, y su
+  lugar
 - **Sonido**: a qué volumen, para todo y para cada programa que suena
 - **Red**: cómo está conectado el equipo, y las redes inalámbricas; la dirección viene del
   router, o la escribe usted
+- **Cortafuegos**: quién puede llamar a este equipo, y a quién se ha rechazado últimamente. «Dejar entrar…» hace
+  una regla de uno de ellos
+- **Acceso remoto**: si otros pueden iniciar sesión aquí con [ssh](../commands/ssh.md), quién, desde dónde y con qué
+  claves
 - **Personas**: su nombre y contraseña, y quién más usa el equipo
 - **Disco cifrado**: las contraseñas que abren el disco cuando arranca el equipo, y una clave
   de recuperación. Solo donde los archivos están cifrados
 - **Actualizaciones**: una versión nueva del sistema desde un archivo, o vuelta a la anterior.
   Vea [Actualizaciones](updates.md)
-- **Este equipo**: el sistema, el procesador, la memoria
+- **Este equipo**: su nombre, y si otros en la red lo encuentran por él; el sistema, el procesador, la
+  memoria
 
-Un cambio vale enseguida. Para la red y las otras personas le pide su contraseña.
+Un cambio vale enseguida. Para lo que es del equipo, como su red, su reloj y las otras personas, le pide su
+contraseña.
 
 Vea también la guía [Configuración](../guides/settings.md).

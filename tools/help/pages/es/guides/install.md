@@ -1,4 +1,4 @@
-<!-- Translated from English page 90bbb40c. -->
+<!-- Translated from English page a955b7d9. -->
 
 # Instalación
 
@@ -50,6 +50,12 @@ arranca uno. También el escritorio puede reiniciar en ellos, allí donde se apa
 
 Arranque desde la memoria, abra «Instalar OMG OS», elija el disco y «Reparar el sistema que
 contiene». Eso pone el sistema de la memoria junto al que hay en el disco. Todo lo que hay en
-`/home` y `/etc` se queda.
+`/home` y `/etc` se queda. Una versión más nueva en una memoria llega al disco de la misma
+manera.
+
+Si en cambio la ventana dice que sus archivos están dañados, no se puede reparar, y «Continuar»
+borra el disco. ¿Todavía arranca? Entonces haga primero allí una [copia de
+seguridad](../programs/backup.md) en otra memoria: dice qué archivos no se pudieron guardar.
+Después instale OMG OS de nuevo y recupere sus archivos de la copia de seguridad.
 
 [omg-install](../commands/omg-install.md) explica lo que se puede hacer en el terminal.

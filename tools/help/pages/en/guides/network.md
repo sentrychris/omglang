@@ -3,8 +3,8 @@
 How the computer gets on the network, and who may call it.
 
 With a cable to a router nothing is to be done: the router gives the computer an
-address. The wireless cards inside of computers do not work yet, but there is
-Wi-Fi with an adapter for USB, see below.
+address. Without a cable there is Wi-Fi, with the cards and adapters that OMG OS
+knows.
 
 - The page "Network" of the [settings](../programs/settings.md) shows how the computer is
   connected. There you also give it an address by hand, if somebody has told you to.
@@ -13,7 +13,7 @@ Wi-Fi with an adapter for USB, see below.
 
 ## Wireless networks
 
-With an adapter for Wi-Fi that OMG OS knows there is a sign in the bar. A click on it lists
+With a card or an adapter for Wi-Fi that OMG OS knows there is a sign in the bar. A click on it lists
 the networks that are here; choose yours, type its password, and the computer joins it from
 then on by itself. "Forget" makes it forget the network and the password. The page "Network"
 of the settings has the same list, and in the terminal it is [omg-wifi](../commands/omg-wifi.md).

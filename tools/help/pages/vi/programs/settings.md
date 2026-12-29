@@ -1,4 +1,4 @@
-<!-- Translated from English page 827b4017. -->
+<!-- Translated from English page 400ccea1. -->
 
 # Cài đặt
 
@@ -12,17 +12,23 @@ dùng.
   chạy
 - **Bàn di chuột**: chạm nhanh có phải là bấm không, hai ngón tay cuộn theo hướng nào, và con trỏ
   đi nhanh đến đâu. Chỉ dành cho loại báo được vị trí các ngón tay
-- **Ngày và giờ**: 24 hay 12 giờ, và nơi bạn ở
+- **Ngày và giờ**: ai chỉnh đồng hồ, các máy chủ trên mạng hay bạn, 24 hay 12 giờ, và nơi bạn ở
 - **Âm thanh**: độ lớn, cho mọi thứ và cho từng chương trình phát tiếng
 - **Mạng**: máy tính được nối mạng ra sao, và các mạng không dây; địa chỉ đến từ bộ định tuyến,
   hoặc bạn tự gõ
+- **Tường lửa**: ai được kết nối đến máy tính này, và gần đây ai đã bị từ chối. “Cho vào…” tạo quy tắc từ một
+  trong số đó
+- **Đăng nhập từ xa**: người khác có thể đăng nhập vào đây bằng [ssh](../commands/ssh.md) hay không, ai, từ đâu, và bằng khóa
+  nào
 - **Người dùng**: tên và mật khẩu của bạn, và ai khác dùng máy tính
 - **Đĩa đã mã hóa**: các mật khẩu mở đĩa khi máy tính khởi động, và một khóa khôi phục. Chỉ có
   khi các tệp được mã hóa
 - **Cập nhật**: phiên bản mới của hệ thống từ một tệp, hoặc quay về phiên bản trước. Xem [Cập
   nhật](updates.md)
-- **Máy tính này**: hệ thống, bộ xử lý, bộ nhớ
+- **Máy tính này**: tên của nó, và người khác trên mạng có tìm thấy nó bằng tên đó không; hệ thống, bộ xử lý, bộ
+  nhớ
 
-Thay đổi có hiệu lực ngay. Với mạng và người dùng khác, bạn sẽ được hỏi mật khẩu.
+Thay đổi có hiệu lực ngay. Với những gì thuộc về máy tính, như mạng, đồng hồ và người dùng khác, bạn sẽ được hỏi
+mật khẩu.
 
 Xem thêm hướng dẫn [Cài đặt](../guides/settings.md).
