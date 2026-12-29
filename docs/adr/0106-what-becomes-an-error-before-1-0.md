@@ -55,6 +55,9 @@ All of these are errors from one version to the next, and none does something el
   left a `finally`. In `std/` and `examples/` nothing. In `tools/`, of whose suites 25 of 60 ran with more
   than 2,000 checks, two: `awk` left it to the language what the power of a text is, and a list of numbers for a printer
   was built with `*` from a text. `omg --check` had named that one.
+- The 578 test programs of 0.3.0 did arithmetic with the keys of a dict in four places: `for page in pages { file_seek(f, page * 4096) }`
+  needs `int(page)` now. That is the case that others will meet most. `omg --check` names it where it is certain what
+  the key goes into, which was so in three of the four.
 
 ## Why not something else
 
