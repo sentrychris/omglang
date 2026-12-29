@@ -18,6 +18,13 @@ echo "--- a new password"
 typist "now: " Difference "New" engine "more" engine2 -- passwd
 typist "now: " Difference "New" engine "more" engine -- passwd
 typist "now: " engine "New" Difference "more" Difference -- passwd
+echo "--- the passwords that programs keep are open, and open with the new password"
+omg-keys
+omg-keys close
+sleep 0.3
+typist "Password: " engine -- omg-keys open
+typist "Password: " Difference -- omg-keys open
+omg-keys close
 echo "--- the same for a program with a window, with pipes"
 piped Difference
 sleep 0.3

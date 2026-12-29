@@ -1,0 +1,158 @@
+;;;omg
+
+# tests/keys/check.omg OMG-KEYS FOLDER: the passwords that programs keep (tools/keys)
+
+import "std/json" as json
+import "std/process" as process
+import "std/str" as str
+import "../../tools/keys/ask.omg" as keys
+import "../../tools/keys/ring.omg" as ring
+
+alloc program := args[1]
+alloc dir := args[2]
+alloc st := {right: 0, wrong: 0}
+proc same(what, want, got) {
+    if want == got { st.right += 1 } else {
+        st.wrong += 1
+        emit f"wrong: {what}\n  wanted {json.stringify(want)}\n  got    {json.stringify(got)}"
+    }
+}
+proc yes(what, is_so) { same(what, true, is_so) }
+
+# === the file ================================================================
+
+alloc file := ring.place()
+alloc r := ring.make(file, "ängine")
+r.put("mail/1", {value: "se\"cret\nß", label: "Mail"})
+r.put("mail/2", {value: "other", label: "Mail"})
+yes("only its owner can read it", file_info(file).mode == 0o600)
+yes("nothing of it can be read", not str.contains(read_file(file), "cret") and not str.contains(read_file(file), "mail"))
+same("another password does not open it", none, ring.open(file, "engine"))
+same("the right one does", "se\"cret\nß", ring.open(file, "ängine").get("mail/1").value)
+alloc whole := read_file(file)
+r.lock_with("new")
+same("another password", [none, "other"], [ring.open(file, "ängine"), ring.open(file, "new").get("mail/2").value])
+r.drop("mail/2")
+same("one is forgotten", none, ring.open(file, "new").get("mail/2"))
+# damaged files
+proc write(text) {
+    alloc h := file_open(file, "w")
+    file_write(h, text)
+    file_close(h)
+}
+proc broken(what, text) {
+    write(text)
+    alloc e := ""
+    try { if ring.open(file, "ängine") == none { e := "KeysBroken: not the password" } } except x { e := x }
+    yes(f"{what}: {e}", str.starts_with(e, "KeysBroken: "))
+}
+alloc d := json.parse(whole)
+proc other(name, value) { return json.stringify({**d, **json.parse(f"{{\"{name}\": {json.stringify(value)}}}")}) }
+broken("empty", "")
+broken("half of it", whole[:length(whole) // 2])
+broken("another kind of file", "[1, 2]")
+broken("a newer one", other("omg-keys", 2))
+broken("much too expensive", other("memory", 1_000_000_000))
+broken("changed", other("items", (d.items[0] == "0" ? "1" : "0") + d.items[1:]))
+broken("a changed key", other("key", (d.key[0] == "0" ? "1" : "0") + d.key[1:]))
+broken("the items instead of the key", other("key", d.items))
+file_remove(file)
+
+# === the service =============================================================
+
+same("nobody is there", "", keys.state())
+same("and nothing can be had", [none, false], [keys.get("a"), keys.put("a", "b", "c")])
+
+proc begin(password) {
+    alloc p := process_start([program, "--serve"], {stdin: "pipe"})
+    tell(p, {password: password})
+    alloc start := clock_ms()
+    loop keys.state() == "" and clock_ms() - start < 10000 { sleep_ms(10) }
+    return p
+}
+proc tell(p, what) { tcp_write(p.stdin, json.stringify(what) + "\n") }
+proc end(p) {
+    tcp_close(p.stdin)
+    return process_wait(p.process, 5000)
+}
+
+alloc p := begin("first")
+same("it is open", "open", keys.state())
+yes("something is kept", keys.put("mail/1", "secret", "Mail for ada"))
+same("and can be had", "secret", keys.get("mail/1"))
+same("what is not there", none, keys.get("mail/3"))
+yes("only its owner can talk to it", (file_info(keys.place()) ?? {mode: 63}).mode & 63 == 0)
+alloc seen := process.run([program], {})
+yes(f"the command shows what is kept: {seen.stdout}", str.contains(seen.stdout, "mail/1") and str.contains(seen.stdout, "Mail for ada") and not str.contains(seen.stdout, "secret"))
+same("and gives one", "secret\n", process.run([program, "get", "mail/1"], {}).stdout)
+same("a second service is not wanted", 1, process.run([program, "--serve"], {input: "{\"password\": \"x\"}\n"}).code)
+same("it ends with the session", 0, end(p))
+same("and nobody is there", "", keys.state())
+
+# somebody has changed the password, as the login service says it
+p := begin("first")
+same("it is still there", "secret", keys.get("mail/1"))
+tell(p, {"do": "change", old: "first", new: "second"})
+sleep_ms(1500)
+end(p)
+p := begin("second")
+same("the new password opens it", "secret", keys.get("mail/1"))
+same("not without the old password", false, keys.is_good(keys.ask({"do": "change", old: "first", new: "third"})))
+end(p)
+
+# an administrator has changed it: nobody knows the old one but the user
+p := begin("third")
+same("it is shut", "shut", keys.state())
+same("and says nothing", [none, false], [keys.get("mail/1"), keys.put("mail/1", "x", "y")])
+same("a wrong one does not open it", false, keys.is_good(keys.ask({"do": "open", password: "first"})))
+yes("the old one does", keys.is_good(keys.ask({"do": "open", password: "second"})))
+same("then all is there", "secret", keys.get("mail/1"))
+end(p)
+p := begin("third")
+same("and opens with the new one from then on", "open", keys.state())
+end(p)
+p := begin("fourth")
+yes("or it is given up", keys.is_good(keys.ask({"do": "fresh"})))
+same("then nothing is there", ["open", none], [keys.state(), keys.get("mail/1")])
+yes("but the old file is kept", file_exists(file + ".old"))
+end(p)
+file_remove(file)
+
+# === on a terminal ===========================================================
+
+# types the answers to the questions
+proc typed(words, answers) {
+    alloc t := process_start([program, *words], {pty: [24, 80]})
+    alloc out := ""
+    alloc start := clock_ms()
+    alloc code := none
+    loop code == none and clock_ms() - start < 20000 {
+        if length(tcp_poll([t.pty], [], 50)[0]) > 0 { try { out := out + (pty_read(t.pty) ?? "") } except e { } }
+        if answers != [] and str.ends_with(out, ": ") {
+            pty_write(t.pty, answers[0] + "\r")
+            answers := answers[1:]
+            out := out + "\n"
+        }
+        code := process_wait(t.process, 0)
+    }
+    pty_close(t.pty)
+    return [code, out]
+}
+same("two different ones", 1, typed(["open"], ["one", "two"])[0])
+alloc a := typed(["open"], ["one", "one"])
+same("opened by hand", [0, false], [a[0], str.contains(a[1], "one")])
+yes("it stays", keys.state() == "open" and keys.put("x", "y", "z"))
+same("another password", 0, typed(["password"], ["one", "two", "two"])[0])
+same("not without the old one", 1, typed(["password"], ["one", "two", "two"])[0])
+same("closed", 0, process.run([program, "close"], {}).code)
+sleep_ms(200)
+same("nothing is open", 1, process.run([program], {}).code)
+same("a wrong password", 1, typed(["open"], ["one"])[0])
+same("opened again", 0, typed(["open"], ["two"])[0])
+same("it is all there", "y", keys.get("x"))
+same("forgotten", 0, process.run([program, "drop", "x"], {}).code)
+same("gone", 1, process.run([program, "drop", "x"], {}).code)
+process.run([program, "close"], {})
+
+emit f"{st.right} right, {st.wrong} wrong"
+exit(st.wrong == 0 ? 0 : 1)
