@@ -63,6 +63,25 @@ process_suite() {
         done
     done
 
+    section "Nobody reads the output any longer"
+    # A program that writes for ever ends then: by a signal, or on Windows with 1.
+    local ends=141
+    [ -n "$OMG_WINDOWS" ] && ends=1
+    printf ';;;omg\nalloc until := clock_ms() + 20000\nloop clock_ms() < until { emit "a line" }\n' > "$PROC_W/forever.omg"
+    for target in vm "" c; do
+        [ "$target" = c ] && { [ -z "$(omg_c_compiler)" ] || [ "$(omg_default_target)" = c ]; } && continue
+        if [ "$target" = vm ]; then
+            label=VM
+            set -- "$OMG_NATIVE" --vm "$PROC_W/forever.omg"
+        else
+            label="${target:+through C}"
+            "$OMG_NATIVE" --build "$PROC_W/forever.omg" "$PROC_W/forever$target" ${target:+--target $target} >/dev/null 2>&1
+            set -- "$PROC_W/forever$target"
+        fi
+        assert_eq "a program that writes for ever ends (${label:-built})" "a line $ends" \
+            "$( { "$@" 2>/dev/null; echo $? > "$PROC_W/code"; } | head -1 | tr -d '\r') $(cat "$PROC_W/code")"
+    done
+
     [ -n "$OMG_WINDOWS" ] && return
     section "fork and the exit codes of other children"
     assert_stdout "a program that forks learns how others ended (VM)" $'9\n8\ntrue\n[[], ["TERM"]]' "$OMG_NATIVE" --vm tests/process/fork_test.omg
