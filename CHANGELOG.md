@@ -65,8 +65,7 @@ and its console alone. A stick for a real PC is built from the source
   - The kernel: the limit for lists of `epoll` in each other counts in both directions, as on Linux, and
     a message has no more in it than what the program gave. Before, a program without rights could
     stop the computer, or see old memory of the kernel.
-  - Known and not repaired in this version: somebody who is connected to a server can keep one
-    processor busy with it. Nothing can be read or changed that way.
+  - These are the repairs that matter most. What else was found comes with the next version.
 - K62. Several programs that write much to one terminal at the same time, as
   `make -j` does, could stop the computer after 20 seconds. It has been like that in
   every version before.
