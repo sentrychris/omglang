@@ -686,6 +686,9 @@ OMG ships 21 zero-dependency pure-OMG standard library modules:
 - Kinds: RuntimeError, SyntaxError, TypeError, ValueError, IndexError,
   KeyError, ZeroDivisionError, AssertionError, UndefinedIdentError,
   FrozenWriteError, ModuleImportError.
+- An error can end with a guess: `UndefinedIdentError: totel (did you mean
+  'total'?)`. So never compare the text behind the kind, also because it differs
+  between back ends; name kinds in `except`.
 - Uncaught, an error prints a Python-style traceback on stderr (with the
   lines of the source where `omg FILE` runs it; of more than 40 calls the
   outermost and innermost 20) and the program exits with status 1. `exit(n)` exits with `n`;

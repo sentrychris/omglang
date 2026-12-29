@@ -14,7 +14,7 @@ them are in [language.md](language.md).
 | `'text'` | SyntaxError | `"text"` |
 | `print(x)` for a line | `print` takes a string and adds no newline | `emit x` |
 | `null`, `None`, `nil` | UndefinedIdentError | `none` (lowercase keyword), or `false` |
-| `s.length`, `xs.push(v)`, `s.split(",")` | TypeError ("is not indexable"): only dicts have attributes, and values have no methods | `length(s)`, `append(xs, v)`, `str_find`, `list_join`, or a loop |
+| `s.length`, `xs.push(v)`, `s.split(",")` | TypeError ("a List has no field or method 'push'"): only dicts have attributes, and values have no methods | `length(s)`, `append(xs, v)`, `str_find`, `list_join`, or a loop |
 | `a if c else b` | SyntaxError | `c ? a : b` |
 | `lambda x: ...` or `x => x + 1` | SyntaxError | `proc(x) { return ... }` (inline anonymous `proc`) |
 | `{1: "a"}` | SyntaxError (Invalid dict key) | `{"1": "a"}`, or a list |

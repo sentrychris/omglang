@@ -147,6 +147,19 @@ State lives in `cc_*` globals; `compile_reset` clears them.
     `HALT` and function entry points), pure literal `PUSH_*` + `POP`
     elimination, fall-through `JUMP` removal, and exact PC/line-table
     remapping.
+- **What was meant** (`say_what_was_meant`): names that nothing in the
+  finished program defines get what was probably meant behind them, in the
+  operand of `LOAD`, `STORE` and `CALL`: `totl (did you mean 'total'?)`.
+  Every runtime prints that operand when it gets there, so the words need
+  nothing at run time and cost nothing where no name is wrong. Such an
+  operand is no longer an identifier: a back end that makes a variable of
+  it goes through `var_name` in `src/backends/backend.omg`. It looks at
+  names that are alike, at what other languages call it (`CC_OTHER_NAMES`,
+  `CC_OTHER_PROCS`), at `self.`, at the standard library and at the
+  variables of other procs. When a name might be defined after all, it
+  says nothing. Keys, fields and methods are looked up when the error
+  happens: `rt_near_key` and `rt_buf_way` in `core.omg`, and `vm_say_which`
+  in the VM.
 - **Writer** `encode_instr`, `write_bytecode` (writes into a byte-list
   `wb_buf` and uses `O(F log F)` merge sort and dict-backed tables,
   making compiling `src/omg.omg` ~11x faster than the earlier quadratic
