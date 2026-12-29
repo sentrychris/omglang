@@ -53,7 +53,8 @@ Nothing is promised about these. Whoever uses them has to look at each new versi
 
 1. **What is new was an error before.** New syntax has to be a SyntaxError in the version before. A new
    word is a word only where no name can stand (`type Pet := ...`), so no program loses the name of a
-   variable. A new builtin steps back behind a proc or class of the program with its name, as all do.
+   variable. A new builtin steps back behind whatever the program declares with its name, as all do
+   ([105](0105-a-variable-is-called-by-its-name.md)).
 2. **Nothing changes its meaning without a word.** A line may stop to compile, or raise where it did
    not. It may not go on and do something else. Where the meaning of a form has to change, there is a
    version in between in which it is an error. Only for how a value is shown there can be none: that changes once,

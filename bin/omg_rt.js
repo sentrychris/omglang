@@ -90,14 +90,26 @@ function omg_bytes_to_list(b) {
     return Array.from(b.a.subarray(0, b.n));
 }
 
+// What a program asks for at once, or an error when there is no memory for it: the
+// number may have come from anywhere. The engines say so with a RangeError. `most` is
+// for lists: Node ends without an error on the way to one that is too long for it.
+function _omg_ask_room(what, count, most, make) {
+    try {
+        if (count <= most) return make(Number(count));
+    } catch (e) {
+        if (!(e instanceof RangeError)) throw e;
+    }
+    return omg_panic('SystemError.Limit', what + '(): there is no memory for ' + count + ' items');
+}
+
 function omg_bytes_repeat(item, count) {
     if (!omg_is_int(count)) omg_panic('TypeError', 'bytes_repeat() expects (int, int)');
     if (count < 0) omg_panic('ValueError', 'bytes_repeat() count must be non-negative, got ' + count);
     const c = omg_byte_check(item);
-    const n = Number(count);
-    const a = new Uint8Array(n);
-    if (c !== 0) a.fill(c);
-    return new OmgBytes(a, n);
+    return new OmgBytes(_omg_ask_room('bytes_repeat', count, Infinity, (n) => {
+        const a = new Uint8Array(n);
+        return c === 0 ? a : a.fill(c);
+    }), Number(count));
 }
 
 // `count` zeros that copies of the program have together. No program can copy
@@ -105,7 +117,7 @@ function omg_bytes_repeat(item, count) {
 function omg_bytes_shared(count) {
     if (!omg_is_int(count)) omg_panic('TypeError', 'bytes_shared() expects an int');
     if (count < 0) omg_panic('ValueError', 'bytes_shared() count must be non-negative, got ' + count);
-    const b = omg_bytes_repeat(0, count);
+    const b = new OmgBytes(_omg_ask_room('bytes_shared', count, Infinity, (n) => new Uint8Array(n)), Number(count));
     b.fixed = true;
     return b;
 }
@@ -703,22 +715,42 @@ function omg_print(v) {
     return null;
 }
 
-// Writing to a pipe in node returns before the pipe has taken everything,
-// and process.exit throws the rest away. Make a write wait instead, so
-// that a slow reader gets all a program said before it ended.
-if (typeof process !== 'undefined') {
-    for (const stream of [process.stdout, process.stderr]) {
+// In Node the output goes straight to the system. The streams of Node say that a disk is
+// full when no `try` is there any more, and process.exit throws away what a pipe has not
+// taken yet. Only a terminal has the stream: it is never full, and on Windows it takes
+// letters in a way of its own.
+let _omg_out = null;                    // writes a Buffer, whole
+if (typeof process !== 'undefined' && typeof require !== 'undefined') {
+    try {
+        const fs = require('fs');
+        if (!require('tty').isatty(1)) _omg_out = (data) => _omg_write_out(fs, data);
+    } catch (_e) { /* another engine */ }
+    if (_omg_out) {
+        _omg_write = (s) => { _omg_out(Buffer.from(s + '\n', 'utf8')); };
+        _omg_print_raw = (s) => { _omg_out(Buffer.from(s, 'utf8')); };
+    }
+    for (const stream of _omg_out ? [process.stderr] : [process.stdout, process.stderr]) {
         const handle = stream && stream._handle;
         if (handle && typeof handle.setBlocking === 'function') handle.setBlocking(true);
     }
-    // Output that does not fit where it should go is no success. Node
-    // tells of it later, so this is not an error that a program can catch.
-    if (process.stdout && typeof process.stdout.on === 'function') {
-        process.stdout.on('error', (e) => {
-            if (process.exitCode || !['ENOSPC', 'EDQUOT', 'EFBIG'].includes(e && e.code)) return;
-            process.exitCode = 1;
-            process.stderr.write('FileError.Full: cannot write the output: ' + e.message + '\n');
-        });
+}
+
+function _omg_write_out(fs, data) {
+    let at = 0;
+    while (at < data.length) {
+        try {
+            at += fs.writeSync(1, data, at);
+        } catch (e) {
+            if (e.code === 'EAGAIN') {
+                // Somebody has told the pipe not to wait: a millisecond, then again.
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+                continue;
+            }
+            if (_omg_parts[e.code] === 'Full') _omg_refused('FileError', 'cannot write the output', e);
+            // Nobody reads it any longer. That ends other programs with a signal, which Node does not get.
+            if (e.code === 'EPIPE' || e.code === 'EOF') process.exit(process.platform === 'win32' ? 1 : 141);
+            return;                     // no output at all is no error, as in every back end
+        }
     }
 }
 
@@ -1542,9 +1574,8 @@ function omg_dict_delete(d, k) {
 function omg_list_repeat(item, count) {
     if (!omg_is_int(count)) omg_panic('TypeError', 'list_repeat() count must be an int');
     if (count < 0) omg_panic('ValueError', 'list_repeat() count must be non-negative, got ' + count);
-    const n = Number(count);
-    const out = new Array(n);
-    for (let i = 0; i < n; i++) out[i] = item;
+    const out = _omg_ask_room('list_repeat', count, 1 << 27, (n) => new Array(n));
+    for (let i = 0; i < out.length; i++) out[i] = item;
     return out;
 }
 
@@ -2378,6 +2409,7 @@ function omg_file_write(handle, data) {
     }
     if (h.mode.startsWith('r')) _omg_refused('FileError', 'file_write', _omg_no('EBADF', 'it was not opened for that'));
     if (h.own > 2) _omg_fs.writeSync(h.own, chunk);
+    else if (h.own === 1 && _omg_out) _omg_out(chunk);
     else (h.own === 1 ? process.stdout : process.stderr).write(chunk);
     h.pos += chunk.length;
     return chunk.length;

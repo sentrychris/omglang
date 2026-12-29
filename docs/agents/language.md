@@ -931,10 +931,10 @@ have theirs. In the file that is run, `alloc args := ...` is what all files see.
 
 Always available, no import. Calls to them compile
 to one `BUILTIN` instruction. The authoritative list is `cc_builtins` in
-`src/compiler.omg`. A proc or class of the program with a builtin's name
+`src/compiler.omg`. What the program declares with a builtin's name
 takes its place where it is in reach (see [pitfalls.md](pitfalls.md)), so
-a program does not break when a later version brings a builtin with the
-name of one of its procs.
+a program does not break when a later version brings a builtin with a
+name that it uses.
 
 ### Text and conversion
 
