@@ -30,6 +30,8 @@ console disk. It does not exercise account creation.
 - Daily work with `git`, `vi` or the text editor over weeks.
 - [Mail](../../tools/mail/README.md) with an account of a real provider, and by somebody who gets many mails every day.
   Dovecot, Postfix and a server of our own were on the same machine.
+- Signed and encrypted mails with somebody who uses Thunderbird or Outlook. GnuPG and openssl
+  have read them and written some.
 - `git daemon` in a network that strangers reach. Broken, slow and very many requests
   were tried on one computer.
 - The login, `admin` and the locked screen by an attacker from outside. Two
@@ -152,7 +154,8 @@ console disk. It does not exercise account creation.
 **Mail and the keyring**
 - The rules are in [big programs](../agents/big-programs.md), the reasons in
   [ADR 61](../adr/0061-passwords-that-programs-keep.md) and
-  [62](../adr/0062-mails-are-read-from-the-disk.md). Test with servers of your own,
+  [62](../adr/0062-mails-are-read-from-the-disk.md), for keys
+  [67](../adr/0067-signed-and-encrypted-mails.md). Test with servers of your own,
   never with an account of a person.
 - [`tests/mail/server.py`](../../tests/mail/server.py) can do less than real servers or
   behave badly, on request. Real ones find other faults: with Dovecot and Postfix the
