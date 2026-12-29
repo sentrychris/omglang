@@ -150,7 +150,7 @@ loop n > 1 { n := n // 3 }
 emit n                          # 1
 ```
 
-**[statements.for]** `for x in y { }` carries out its block once for each item of a List, each number of a range, each character of a String or each key of a Dict, in their order. Another value is a TypeError. `y` is worked out once.
+**[statements.for]** `for x in y { }` carries out its block once for each item of a List, each number of a range, each character of a String or each key of a Dict, in their order. Another value is a TypeError. `y` is worked out once. For [a generator](06-procs.md) see [procs.generator-for], for an object [classes.op-for].
 
 ```omg
 ;;;omg

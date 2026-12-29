@@ -65,7 +65,7 @@ emit 1
 ```
 
 **[source.names]** A name consists of letters `a` to `z` and `A` to `Z`, digits and `_`, and does not begin with a digit. Small and
-capital letters are different. The [words of the language](grammar.md#tokens) are no names. `defer` and `type` are.
+capital letters are different. The [words of the language](grammar.md#tokens) are no names. `defer`, `type` and `yield` are.
 
 ```omg
 ;;;omg
