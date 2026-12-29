@@ -436,7 +436,11 @@ static inline Value omg_unset(void) {
 /* Milliseconds on a clock that nobody sets. */
 static int64_t omg_ticks(void) {
 #ifdef _WIN32
-    return (int64_t)GetTickCount64();
+    /* GetTickCount64 moves in steps of about 15 ms. */
+    LARGE_INTEGER rate, now;
+    QueryPerformanceFrequency(&rate);
+    QueryPerformanceCounter(&now);
+    return (int64_t)(now.QuadPart / rate.QuadPart * 1000 + now.QuadPart % rate.QuadPart * 1000 / rate.QuadPart);
 #else
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -6327,15 +6331,7 @@ static Value omg_builtin_time_set(Value ms_v) {
 /* clock_ms(): milliseconds on a clock that nobody sets, from a moment that
  * means nothing. */
 static Value omg_builtin_clock_ms(void) {
-#ifdef _WIN32
-    /* omg_ticks moves in steps of about 15 ms here. */
-    LARGE_INTEGER rate, now;
-    QueryPerformanceFrequency(&rate);
-    QueryPerformanceCounter(&now);
-    return omg_int((int64_t)(now.QuadPart / rate.QuadPart * 1000 + now.QuadPart % rate.QuadPart * 1000 / rate.QuadPart));
-#else
     return omg_int(omg_ticks());
-#endif
 }
 
 /* time_us() and clock_us(): the same two in microseconds. */
