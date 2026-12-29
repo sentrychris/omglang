@@ -1,0 +1,299 @@
+;;;omg
+
+# tools/apps/contacts/editing.omg
+#
+# The dialog for somebody: names, numbers and addresses, the birthday, groups and a picture.
+#
+#     editing.ask(win, {p, shelves, shelf, groups, year, photo, readonly}, fn)
+#
+# `p` is one of people.omg or none for a new one, `groups` the names that there are, `year` the
+# year it is, and `photo(fn)` asks for a file and gives fn(pixels). fn({f, shelf}) is called
+# with what is on the card then (card.omg) and the address book; false keeps the dialog open.
+
+import "../../calendar/card.omg" as card
+import "../../lang/say.omg" as say
+import "../../lib/clock.omg" as clock
+import "../../lib/utf8.omg" as utf8
+import "../../ui/ui.omg" as ui
+import "../calendar/pick.omg" as pick
+import "detail.omg" as detail
+import "face.omg" as face
+import "std/list" as lists
+import "std/str" as str
+
+# say these
+alloc OTHER := "Other"
+alloc PHONES := ["mobile", "home", "work", "main", "fax", ""]
+alloc MAILS := ["home", "work", ""]
+alloc PARTS := ["last", "first", "middle", "before", "behind"]
+
+proc is_wide(cp) { return cp >= 0x2E80 and cp < 0xD7B0 or cp >= 0xF900 and cp < 0xFB00 or cp >= 0x20000 }
+# The name as a whole: in Chinese, Japanese and Korean the family comes first, and nothing is
+# between the two.
+proc whole_name(f) {
+    if f.first != "" and f.last != "" and lists.all(utf8.cps(f.first + f.last), proc(c) { return is_wide(c) }) { return f.last + f.first }
+    return str.trim(card.joined([f.before, f.first, f.middle, f.last, f.behind]))
+}
+
+# Things of one kind, such as numbers: a line for each, and a button for one more.
+class Several {
+    # `make(x)` gives {widget, read() -> x or none for nothing, bad() -> true when it cannot be}
+    proc init(win, more, list, fresh, make) {
+        self.win := win
+        self.make := make
+        self.rows := []
+        self.box := ui.set(ui.Column([]), {gap: 6})
+        self.adding := ui.set(ui.Button(more, proc() { return self.add(fresh(), true) }), {icon: "plus", flat: true, align: "start"})
+        self.all := ui.set(ui.Column([self.box, self.adding]), {gap: 4})
+        for x in list { self.add(x, false) }
+        if list == [] { self.add(fresh(), false) }
+    }
+    proc add(x, goes) {
+        alloc r := self.make(x)
+        append(self.rows, r)
+        r.line := ui.set(ui.Row([ui.set(r.widget, {grow: 1}), ui.set(ui.Button("", proc() { return self.take_out(r) }), {icon: "close", flat: true, name: say.of("Remove"), tip: "Remove"})]), {gap: 4})
+        self.box.add(r.line)
+        if goes {
+            self.win.layout()
+            self.win.set_focus(r.first)
+        }
+        return none
+    }
+    proc take_out(r) {
+        self.rows := [o for o in self.rows if o.line.id != r.line.id]
+        self.box.clear()
+        for o in self.rows { self.box.add(o.line) }
+        self.win.layout()
+        return self.win.set_focus(self.adding)
+    }
+    proc read() { return [x for x in [r.read() for r in self.rows] if x != none] }
+    proc wrong() {
+        for r in self.rows { if r.bad() { return r } }
+        return none
+    }
+    proc enable(on) {
+        self.adding.enable(on)
+        for r in self.rows { for k in [*r.fields, r.line.kids[1]] { k.enable(on) } }
+        return none
+    }
+}
+
+# What it is for: the usual words, and the one that somebody has written.
+proc kind_choice(kinds, x) {
+    alloc names := [k == "" ? say.of(OTHER) : say.of(detail.KINDS[k]) for k in kinds]
+    alloc at := lists.index_of(kinds, x.kind)
+    alloc c := ui.set(ui.Choice("Kind", names, 0, none), {enter_opens: false, width: 120})
+    if x.label != "" or at < 0 {
+        # the words of others are not translated
+        append(names, x.label != "" ? x.label : detail.kind(x))
+        at := length(names) - 1
+    }
+    pick.names_in(c, names)
+    c.set_at(at)
+    return {widget: c, read: proc() { return c.at < length(kinds) ? {kind: kinds[c.at], label: ""} : {kind: x.kind, label: x.label} }}
+}
+proc blank_line(kind) { return {value: "", kind: kind, label: "", at: -1} }
+
+# What is typed as a number, 0 for nothing and -1 for something else.
+proc number(text) {
+    alloc typed := str.trim(text)
+    if typed == "" { return 0 }
+    for c in typed { if c < "0" or c > "9" { return -1 } }
+    return int(typed)
+}
+
+class Edit {
+    proc init(win, o, fn) {
+        self.win := win
+        self.o := o
+        self.fn := fn
+        alloc f := o.p == none ? card.blank() : o.p.f
+        self.f := f
+        self.photo := f.photo
+        alloc field := proc(name, value, fn) { return ui.set(ui.Field(name, value, fn), {limit: 500}) }
+
+        # The name as a whole, and its parts: whichever is typed changes the other.
+        self.name := field("Name", f.name, proc(w) {
+            w.set_bad("")
+            return self.split()
+        })
+        alloc from_parts := proc(w) { return self.put_together() }
+        # say: "First name", "Last name", "Middle names", "Before the name", "Behind the name"
+        self.parts := {last: field("Last name", f.last, from_parts), first: field("First name", f.first, from_parts), middle: field("Middle names", f.middle, from_parts), before: field("Before the name", f.before, from_parts), behind: field("Behind the name", f.behind, from_parts)}
+        self.parts.before.hint := say.of("Dr.")
+        self.nick := field("Nickname", f.nick, none)
+        self.firm := field("Firm", f.firm, none)
+        self.unit := field("Department", f.unit, none)
+        self.job := field("Job", f.job, none)
+        self.phones := Several(win, "One more number", f.phones, proc() { return blank_line("mobile") }, proc(x) { return self.line_of("Telephone", PHONES, x, proc(v) { return "" }) })
+        self.emails := Several(win, "One more address", f.emails, proc() { return blank_line("home") }, proc(x) {
+            return self.line_of("Mail", MAILS, x, proc(v) { return str.contains(v, "@") and not str.contains(v, " ") ? "" : "This is no address for mail" })
+        })
+        self.links := Several(win, "One more page", f.links, proc() { return blank_line("") }, proc(x) { return self.line_of("Page", MAILS, x, proc(v) { return "" }) })
+        self.places := Several(win, "One more address", f.places, proc() { return {box: "", extra: "", street: "", city: "", region: "", code: "", country: "", kind: "home", label: "", at: -1} }, proc(x) { return self.place_of(x) })
+
+        alloc b := f.birthday
+        # not a Number: that would put another day in place of one that does not exist, and say nothing
+        self.day := ui.set(ui.Field("Day", b == none ? "" : f"{b.day}", proc(w) { return w.set_bad("") }), {width: 60, limit: 2, hint: say.of("Day")})
+        self.month := ui.set(ui.Choice("Month", ["", *[say.raised(m) for m in say.now.forms.months_alone]], b == none ? 0 : b.month, proc(at) { return self.show_day() }), {enter_opens: false, width: 150})
+        pick.names_in(self.month, [say.of("Not known"), *self.month.options[1:]])
+        self.year := ui.set(ui.Field("Year", b == none or b.year == 0 ? "" : f"{b.year}", proc(w) { return w.set_bad("") }), {width: 80, limit: 4, hint: say.of("Year")})
+        self.notes := ui.set(ui.Area("Notes", f.notes, none), {rows_high: 4, wrap: true, grow: 1})
+        self.checks := [ui.set(ui.Check("", g in f.groups, none), {as_is: true}) for g in o.groups]
+        for i, c in self.checks { c.set_text(o.groups[i]) }
+        self.group := ui.set(field("A new group", "", none), {hint: say.of("A new group")})
+        alloc at := 0
+        for i, s in o.shelves { if s.id == o.shelf { at := i } }
+        self.shelf := ui.set(ui.Choice("Address book", ["" for s in o.shelves], at, none), {enter_opens: false})
+        pick.names_in(self.shelf, [s.name for s in o.shelves])
+
+        self.face := face.Face(72)
+        self.choosing := ui.Button("Choose a picture…", proc() { return o.photo(proc(im) { return self.set_photo(face.for_card(im)) }) })
+        self.removing := ui.Button("Remove", proc() { return self.set_photo(none) })
+        self.show_face()
+
+        alloc main := ui.set(ui.Column([
+            ui.set(ui.Row([self.face, ui.set(ui.Column([ui.labelled(self.name), ui.set(ui.Flow([self.choosing, self.removing]), {gap: 6})]), {gap: 6, grow: 1})]), {gap: 14}),
+            ui.form([self.firm, self.job, ui.set(self.phones.all, {name: say.of("Telephone")}), ui.set(self.emails.all, {name: say.of("Mail")}), *(length(o.shelves) > 1 ? [self.shelf] : [])])
+        ]), {gap: 12})
+        alloc where := ui.set(ui.Column([self.places.all, ui.Line(), ui.set(ui.form([ui.set(self.links.all, {name: say.of("Pages")})]), {})]), {gap: 12})
+        alloc parts := ui.form([self.parts.first, self.parts.middle, self.parts.last, self.parts.before, self.parts.behind, self.nick, self.unit])
+        alloc birth := ui.set(ui.Row([self.month, self.day, self.year]), {gap: 6, name: say.of("Birthday")})
+        alloc groups := ui.set(ui.Column([*(self.checks == [] ? [] : [ui.set(ui.Flow(self.checks), {width: 380})]), self.group]), {gap: 6, name: say.of("Groups")})
+        # say: "Person", "Addresses", "Names", "More"
+        self.pages := ui.Tabs([["Person", main], ["Addresses", where], ["Names", parts], ["More", ui.form([birth, groups, self.notes])]])
+        self.show_day()
+        if o.readonly { self.only_look() }
+    }
+    proc only_look() {
+        for w in [self.name, *[w for k, w in self.parts], self.nick, self.firm, self.unit, self.job, self.day, self.month, self.year, self.group, self.shelf, self.choosing, self.removing, *self.checks] { w.enable(false) }
+        for s in [self.phones, self.emails, self.links, self.places] { s.enable(false) }
+        self.notes.readonly := true
+        return none
+    }
+
+    # A field, and what it is for.
+    proc line_of(name, kinds, x, why) {
+        alloc v := ui.set(ui.Field(name, x.value, proc(w) { return w.set_bad("") }), {limit: 500, grow: 1})
+        alloc k := kind_choice(kinds, x)
+        return {
+            widget: ui.set(ui.Row([v, k.widget]), {gap: 4}), first: v, fields: [v, k.widget],
+            read: proc() {
+                alloc value := str.trim(v.text())
+                return value == "" ? none : {value: value, **k.read(), at: x.at}
+            },
+            bad: proc() {
+                alloc value := str.trim(v.text())
+                # what was there before is not ours to judge
+                alloc says := value == "" or value == x.value ? "" : why(value)
+                if says != "" { v.set_bad(says) }
+                return says != ""
+            }
+        }
+    }
+    proc place_of(x) {
+        alloc field := proc(name, value) { return ui.set(ui.Field(name, value, none), {limit: 500, grow: 1}) }
+        alloc street := ui.set(ui.Area("Street and number", x.street, none), {rows_high: 2, wrap: true})
+        # say: "Postcode", "City", "Region", "Country"
+        alloc [code, city, region, country] := [field("Postcode", x.code), field("City", x.city), field("Region", x.region), field("Country", x.country)]
+        alloc k := kind_choice(MAILS, x)
+        return {
+            widget: ui.form([ui.set(k.widget, {align: "start"}), street, code, city, region, country]), first: street, fields: [street, code, city, region, country, k.widget],
+            read: proc() {
+                alloc now := {**x, street: str.trim(street.text()), code: str.trim(code.text()), city: str.trim(city.text()), region: str.trim(region.text()), country: str.trim(country.text()), **k.read()}
+                return list_join([now[w] for w in ["box", "extra", "street", "city", "region", "code", "country"]], "") == "" ? none : now
+            },
+            bad: proc() { return false }
+        }
+    }
+
+    # --- names and the picture ---
+
+    proc now_parts() { return {k: str.trim(w.text()) for k, w in self.parts} }
+    proc put_together() {
+        self.name.set_text(whole_name(self.now_parts()))
+        self.name.set_bad("")
+        return self.show_face()
+    }
+    proc split() {
+        alloc p := self.now_parts()
+        alloc typed := str.trim(self.name.text())
+        if typed != whole_name(p) {
+            alloc n := card.guessed(typed)
+            for i, k in PARTS { self.parts[k].set_text(n[i]) }
+        }
+        return self.show_face()
+    }
+    proc show_face() {
+        self.face.show_one({**self.now_parts(), name: self.name.text(), photo: self.photo})
+        return self.removing.show(self.photo != none)
+    }
+    proc set_photo(photo) {
+        self.photo := photo
+        self.show_face()
+        return self.win.layout()
+    }
+    proc show_day() {
+        alloc on := self.month.at > 0
+        self.day.show(on)
+        self.year.show(on)
+        return self.win.layout()
+    }
+
+    # --- the answer ---
+
+    # The birthday, none for not known, and the field that is wrong, or none.
+    proc birthday() {
+        if self.month.at == 0 { return [none, none] }
+        alloc [day, year] := [number(self.day.text()), number(self.year.text())]
+        if year != 0 and (year < 1800 or year > self.o.year) {
+            self.year.set_bad("There is no such year")
+            return [none, self.year]
+        }
+        if day < 1 or day > clock.days_in(year == 0 ? 2024 : year, self.month.at) {
+            self.day.set_bad("There is no such day")
+            return [none, self.day]
+        }
+        return [{year: year, month: self.month.at, day: day}, none]
+    }
+    proc take() {
+        for page, s in {"0": self.phones, "00": self.emails, "1": self.places, "11": self.links} {
+            alloc r := s.wrong()
+            if r != none { return self.stay(page[0] == "0" ? 0 : 1, r.first) }
+        }
+        alloc [birthday, wrong] := self.birthday()
+        if wrong != none { return self.stay(3, wrong) }
+        alloc text := proc(w) { return str.trim(w.text()) }
+        alloc groups := [g for g in self.f.groups if not (g in self.o.groups)]
+        for i, c in self.checks { if c.on { append(groups, self.o.groups[i]) } }
+        if text(self.group) != "" and not (text(self.group) in groups) { append(groups, text(self.group)) }
+        # in the order that they had, or it would look like a change
+        groups := [*[g for g in self.f.groups if g in groups], *[g for g in groups if not (g in self.f.groups)]]
+        alloc now := {
+            **self.f, **self.now_parts(), name: text(self.name), nick: text(self.nick), firm: text(self.firm), unit: text(self.unit), job: text(self.job), notes: str.trim_right(self.notes.text()), groups: groups,
+            phones: self.phones.read(), emails: self.emails.read(), links: self.links.read(), places: self.places.read(), birthday: birthday, photo: self.photo
+        }
+        if now.name == "" { now.name := now.firm != "" ? now.firm : now.nick != "" ? now.nick : now.emails != [] ? now.emails[0].value : now.phones != [] ? now.phones[0].value : "" }
+        if now.name == "" {
+            self.name.set_bad("There is no name")
+            return self.stay(0, self.name)
+        }
+        return self.fn({f: now, shelf: self.o.shelves[self.shelf.at]})
+    }
+    proc stay(page, w) {
+        self.pages.turn_to(page)
+        self.win.layout()
+        self.win.set_focus(w)
+        return false
+    }
+}
+
+proc ask(win, o, fn) {
+    alloc e := Edit(win, o, fn)
+    # say: "A new contact", "Change the contact", "A contact"
+    alloc title := o.p == none ? "A new contact" : o.readonly ? "A contact" : "Change the contact"
+    alloc content := ui.set(ui.Scroll(ui.set(ui.Box(e.pages), {pad: 4})), {squeezes: true, width: 520})
+    ui.dialog(win, title, content, o.readonly ? [["Close", none, "primary"]] : [["Cancel", none, ""], [o.p == none ? "Add" : "Save", proc() { return e.take() }, "primary"]], none)
+    if not o.readonly { win.set_focus(e.name) }
+    return e
+}
