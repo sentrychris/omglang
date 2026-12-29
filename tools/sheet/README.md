@@ -31,11 +31,12 @@ used.
 | `functions.omg`, `functions/`, `range.omg` | the functions, and what they do with areas |
 | `format.omg`, `typed.omg` | numbers and dates as a format shows them, and as people type them |
 | `looks.omg` | fonts, colours, lines, places of cells |
+| `rules.omg` | looks that depend on values: which rules hold for a cell, colours on a scale, bars, small pictures |
 | `moving.omg`, `clip.omg`, `sorting.omg` | rows and columns that come and go; copying and filling; sorting, filters, finding |
 | `running.omg` | what stands above and below printed pages |
 | `files.omg` | one door for all kinds of files |
-| `xlsx.omg`, `xlsx_out.omg` | Excel since 2007 |
-| `ods.omg`, `ods_out.omg`, `ods_formats.omg` | LibreOffice, also as a single piece of XML (`.fods`) |
+| `xlsx.omg`, `xlsx_out.omg`, `xlsx_rules.omg` | Excel since 2007 |
+| `ods.omg`, `ods_out.omg`, `ods_formats.omg`, `ods_rules.omg` | LibreOffice, also as a single piece of XML (`.fods`) |
 | `csv.omg` | plain text, with a guess at what stands between the columns and which letters it uses |
 | `loading.omg`, `strange.omg` | formulas with the values that a file has; what in it is not known here |
 
@@ -60,6 +61,27 @@ LibreOffice knows. Formulas that give more than one value fill the cells beside 
 Where Excel and LibreOffice differ, we do what Excel does, unless a file of LibreOffice says otherwise about itself
 (`COUNTIF` with regular expressions, or whether `"a"="A"`). [`tests/sheet/ours.txt`](../../tests/sheet/ours.txt) lists every
 answer that is not the one of LibreOffice, and why.
+
+## Looks that depend on values
+
+A sheet has a list of rules (`w.about_sheet(id).rules`), the first of them counts most. Each has its areas, a look, and what it
+asks for: a value, a text, a date, blanks, errors, the largest or smallest, what lies above or below the average, values
+that are there twice, or a formula; or it gives a colour on a scale, a bar or one of 22 sets of small pictures.
+
+```omg
+import "tools/sheet/rules.omg" as rules
+
+alloc s := rules.Shown(w)                  # for as long as cells are shown
+s.begin()                                  # before each picture: has anything changed?
+emit s.look(id, row, col, w.look_id(id, row, col))   # the number of the look in w.book.looks
+```
+
+Rules are worked out only for cells that are shown. What needs a whole area (largest, average, twice, the ends of a scale) is
+worked out once and kept until a value changes. Rules move, shrink and are copied with their cells, and are
+part of each step that can be undone.
+
+320 books made at random, with rules of all kinds, had the same colours here and in LibreOffice in all 198,412 cells
+that were compared ([how, and what was left out because it differs](../../tests/sheet/README.md#looks-that-depend-on-values)).
 
 ## Beside LibreOffice
 
@@ -92,13 +114,15 @@ LibreOffice is less exact (`BESSELK`, some units); not each one was looked at.
 | work all of them out | 0.20 s |
 | after one number has changed, with a sum over all rows | 0.10 s |
 | sort by a column | 0.6 s |
+| the first cells to be seen, with three rules for 100,000 cells (largest, twice, average) | 0.05 s |
 | open `.xlsx`, `.ods`, `.csv` | 2.6 s, 3.9 s, 0.2 s |
 | save them | 4.1 s, 5.3 s, 0.8 s |
 
 ## Limits
 
-- Not kept in files: pictures, charts, pivot tables, looks that depend on the value of a cell, rules for what can be
-  typed, macros. Each is named before saving.
+- Not kept in files: pictures, charts, pivot tables, rules for what can be typed, macros. Each is named before saving.
+- A sheet that has something in all 16,384 columns of its last lines is slow: filling or deleting such rows takes up to
+  ten seconds, and a click up to a second.
 - `.xls` from before 2007 and files with a password are refused with a sentence.
 - Dates before 1900 are numbers below zero, as in LibreOffice. The 29th of February 1900, which Excel has
   and the calendar has not, does not exist: in January and February 1900 days are one off beside Excel.
