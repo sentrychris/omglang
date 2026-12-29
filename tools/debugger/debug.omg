@@ -1,0 +1,184 @@
+;;;omg
+
+# tools/debugger/debug.omg: omg-debug, a debugger for programs in OMG
+#
+#   omg-debug PROGRAM.omg [ARGUMENT...]
+#
+# See `omg-debug --help`, the page "omg-debug" of the help (tools/help), and
+# README.md in this folder for how it works.
+
+import "std/str" as str
+import "std/path" as path
+import "std/files" as files
+import "begin.omg" as begin
+import "session.omg" as session
+import "talk.omg" as talk
+import "dap.omg" as dap
+import "../shell/line.omg" as line
+
+alloc USAGE := "Usage: omg-debug [OPTIONS] PROGRAM [ARGUMENT...]
+       omg-debug --pid NUMBER PROGRAM
+       omg-debug --dap
+
+Runs a program written in OMG and stops where you say, to show what is in its
+variables. PROGRAM is a source file (.omg), or a program that was built with
+`omg --build --steps`.
+
+Options:
+  -b, --break WHERE    stop there: LINE, FILE:LINE or the name of a proc, and
+                       with `if CONDITION` behind it only when that holds
+  -c, --command WORDS  do this before asking what to do; may be given again
+      --go             do not stop at the first line
+      --library        `step` also goes into the standard library
+      --pid NUMBER     look at a program that runs already
+      --dir FOLDER     the folder that the program starts in
+      --output FILE    build the program there and leave it, for one that looks
+                       for files beside itself
+      --dap            talk with an editor through stdin and stdout, in the
+                       Debug Adapter Protocol
+  -h, --help           show this text
+
+What can be typed then: `help` lists it.
+"
+
+proc fail(text) {
+    alloc err := file_open("/dev/stderr", "w")
+    file_write(err, f"omg-debug: {text}\n")
+    file_close(err)
+}
+
+proc say(text) { emit text }
+
+proc main() {
+    if length(args) == 2 and args[1] == "--dap" { return for_an_editor() }
+    if length(args) > 4 and args[1] == "--hold" { return hold(args[2], args[3:]) }
+    alloc i := 1
+    alloc breaks := []
+    alloc commands := []
+    alloc stop := true
+    alloc everywhere := false
+    alloc pid := 0
+    alloc how := {}
+    alloc output := ""
+    loop i < length(args) and str.starts_with(args[i], "-") {
+        alloc a := args[i]
+        i += 1
+        if a == "-h" or a == "--help" {
+            emit str.trim(USAGE)
+            return 0
+        }
+        if a == "--go" {
+            stop := false
+            continue
+        }
+        if a == "--library" {
+            everywhere := true
+            continue
+        }
+        if not (a in ["-b", "--break", "-c", "--command", "--pid", "--dir", "--output"]) {
+            fail(f"there is no option {a}; see omg-debug --help")
+            return 2
+        }
+        if i >= length(args) {
+            fail(f"{a} wants something behind it")
+            return 2
+        }
+        alloc value := args[i]
+        i += 1
+        if a == "-b" or a == "--break" { append(breaks, value) }
+        elif a == "--pid" { pid := talk.number(value) }
+        elif a == "--dir" { how.dir := value }
+        elif a == "--output" { output := begin.whole(value) }
+        else { append(commands, value) }
+    }
+    if i >= length(args) {
+        fail("which program? See omg-debug --help")
+        return 2
+    }
+    alloc file := args[i]
+    alloc rest := args[i + 1:]
+    if not file_exists(file) {
+        fail(f"there is no {file}")
+        return 1
+    }
+
+    alloc folder := begin.work_folder()
+    try {
+        alloc program := path.ext(file) == ".omg" ? begin.build(begin.whole(file), folder, output) : begin.whole(file)
+        alloc tracer := begin.tracer(folder)
+        alloc start := proc() {
+            alloc s := session.Session(program, tracer)
+            s.root := begin.project_of(s.tables.files[0])
+            s.everywhere := everywhere
+            s.start(pid > 0 ? {pid: pid} : {**how, argv: [program, *rest]})
+            return s
+        }
+        return converse(talk.Talk(start, say), breaks, commands, stop, pid > 0)
+    } except err {
+        fail(talk.without_kind(err))
+        return 1
+    } finally { files.remove_tree(folder) }
+}
+
+proc for_an_editor(): Int {
+    alloc folder := begin.work_folder()
+    try { dap.Adapter(file_open("/dev/stdin", "rb"), file_open("/dev/stdout", "wb"), folder).serve() } finally { files.remove_tree(folder) }
+    return 0
+}
+
+# In a terminal of an editor: becomes the tracer, which the debugger talks to
+# through the socket `place` (dap.omg).
+proc hold(place: String, argv: List): Int {
+    alloc link := tcp_connect("unix:" + place, 0)
+    process_exec([argv[0], "3", *argv[1:]], {fds: {"3": link}})
+    return 1
+}
+
+proc converse(t, breaks: List, commands: List, stop: Bool, runs: Bool): Int {
+    t.session := t.start()
+    # Ctrl-C stops the program, not this one.
+    signal_action("INT", "count")
+    try {
+        for b in breaks { t.answer("break " + b) }
+        if runs {
+            t.tell_stop(session.stopped_event("pause"))
+        } elif stop { t.follow_start() } else {
+            t.session.go()
+            t.follow()
+        }
+        for c in commands { if not t.quits { t.answer(c) } }
+        alloc terminal := terminal_size(0) != none and terminal_size(1) != none
+        if terminal { by_hand(t) } else { from_a_file(t) }
+        # A program that ran before runs on.
+        if t.session.ended { return t.code }
+        if runs { t.session.let_go() } else { t.session.kill() }
+        return 0
+    } finally { t.session.close() }
+}
+
+proc from_a_file(t) {
+    if t.quits { return none }
+    for text in str.split_lines(stdin_read()) {
+        t.answer(text)
+        if t.quits { return none }
+    }
+}
+
+proc by_hand(t) {
+    alloc past := []
+    alloc out := file_open("/dev/stdout", "w")
+    alloc ed := line.editor(past, proc(text, place) { return t.offers(text, place) }, proc(text) { file_write(out, text) }, proc() { return "" })
+    loop not t.quits {
+        stdin_set_raw(true)
+        alloc text := none
+        try { text := line.read(ed, "(omg-debug) ") } except _ { text := "" } finally { stdin_set_raw(false) }
+        if text == none {
+            emit ""
+            return none
+        }
+        if str.trim(text) != "" and (length(past) == 0 or past[-1] != text) { append(past, text) }
+        t.answer(text)
+    }
+}
+
+exit(main())
