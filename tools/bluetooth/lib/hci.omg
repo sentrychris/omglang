@@ -1,0 +1,321 @@
+;;;omg
+
+# tools/bluetooth/lib/hci.omg
+#
+# How a computer and a Bluetooth adapter talk: the Host Controller Interface (Bluetooth Core
+# Specification, Volume 4, Part E). We send commands and get events, and in between go packets
+# with data for each connection ("ACL").
+#
+#     alloc h := hci.Hci(port, on, jobs)
+#     h.ask(hci.RESET, to_bytes([]), proc(status, b) { ... })
+#
+# `port` has command(b) and data(b), which take a packet to the adapter. What comes from there goes
+# into h.event(b) and h.data(b). `on` has event(code, b) for all events that are not about commands or
+# how full the adapter is, and broken(why) when it does not answer any more.
+#
+# A connection is known by a number, its handle, and is a Pipe here. Everything in it belongs to a
+# channel, which has a number too: pipe.send(channel, b), and `heard(channel, b)` of whoever opened
+# it. An adapter takes only so many packets at a time, and says when it has room again.
+
+import "std/bytes" as bytes
+
+alloc PATIENCE := 8000                  # ms that an adapter has for a command. Two are usual
+alloc SMALLEST := 16                    # bytes in one packet. One that takes less than that takes none
+
+# Commands: a group in the upper six bits, and a number in it.
+alloc INQUIRY := 0x0401
+alloc INQUIRY_CANCEL := 0x0402
+alloc CONNECT := 0x0405
+alloc DISCONNECT := 0x0406
+alloc CONNECT_CANCEL := 0x0408
+alloc ACCEPT := 0x0409
+alloc REJECT := 0x040A
+alloc KEY_IS := 0x040B
+alloc NO_KEY := 0x040C
+alloc PIN_IS := 0x040D
+alloc NO_PIN := 0x040E
+alloc AUTHENTICATE := 0x0411
+alloc ENCRYPT := 0x0413
+alloc ASK_NAME := 0x0419
+alloc ASK_NAME_CANCEL := 0x041A
+alloc ABILITY_IS := 0x042B
+alloc CONFIRM := 0x042C
+alloc NOT_CONFIRM := 0x042D
+alloc PASSKEY_IS := 0x042E
+alloc NO_PASSKEY := 0x042F
+alloc NO_ABILITY := 0x0434
+alloc LINK_POLICY := 0x080D
+alloc USUAL_POLICY := 0x080F
+alloc EVENTS := 0x0C01
+alloc RESET := 0x0C03
+alloc NAME := 0x0C13
+alloc PAGE_PATIENCE := 0x0C18
+alloc LISTEN := 0x0C1A
+alloc CLASS := 0x0C24
+alloc INQUIRY_KIND := 0x0C45
+alloc EXTENDED_ANSWER := 0x0C52
+alloc SIMPLE_PAIRING := 0x0C56
+alloc LE_HOST := 0x0C6D
+alloc SECURE_HOST := 0x0C7A
+alloc READ_VERSION := 0x1001
+alloc READ_COMMANDS := 0x1002
+alloc READ_FEATURES := 0x1003
+alloc READ_ROOM := 0x1005
+alloc READ_ADDRESS := 0x1009
+alloc READ_KEY_SIZE := 0x1408
+alloc LE_EVENTS := 0x2001
+alloc LE_READ_ROOM := 0x2002
+alloc LE_READ_FEATURES := 0x2003
+alloc LE_SCAN_HOW := 0x200B
+alloc LE_SCAN := 0x200C
+alloc LE_CONNECT := 0x200D
+alloc LE_CONNECT_CANCEL := 0x200E
+alloc LE_UPDATE := 0x2013
+alloc LE_ENCRYPT := 0x2019
+alloc LE_KEY_IS := 0x201A
+alloc LE_NO_KEY := 0x201B
+alloc LE_PARAMETERS_YES := 0x2020
+alloc LE_PARAMETERS_NO := 0x2021
+
+# Events.
+alloc E_INQUIRY_DONE := 0x01
+alloc E_FOUND := 0x02
+alloc E_CONNECTED := 0x03
+alloc E_WANTS := 0x04
+alloc E_GONE := 0x05
+alloc E_AUTHENTICATED := 0x06
+alloc E_NAME := 0x07
+alloc E_ENCRYPTED := 0x08
+alloc E_DONE := 0x0E
+alloc E_STATUS := 0x0F
+alloc E_HARDWARE := 0x10
+alloc E_ROOM := 0x13
+alloc E_PIN := 0x16
+alloc E_WANTS_KEY := 0x17
+alloc E_NEW_KEY := 0x18
+alloc E_FOUND_STRENGTH := 0x22
+alloc E_FOUND_MORE := 0x2F
+alloc E_KEY_AGAIN := 0x30
+alloc E_WANTS_ABILITY := 0x31
+alloc E_ABILITY := 0x32
+alloc E_COMPARE := 0x33
+alloc E_WANTS_PASSKEY := 0x34
+alloc E_PAIRED := 0x36
+alloc E_PASSKEY := 0x3B
+alloc E_LE := 0x3E
+alloc E_MAKER := 0xFF
+
+# And of those for LE, which have a number of their own.
+alloc L_CONNECTED := 0x01
+alloc L_FOUND := 0x02
+alloc L_UPDATED := 0x03
+alloc L_WANTS_KEY := 0x05
+alloc L_PARAMETERS := 0x06
+
+# What can go wrong, as far as anybody wants to know.
+alloc NO_ANSWER := 0x04
+alloc WRONG_KEY := 0x05
+alloc KEY_MISSING := 0x06
+alloc TOO_LONG_SILENT := 0x08
+alloc BY_THEM := 0x13
+alloc BY_US := 0x16
+alloc NOT_THERE := 0x3E
+
+class Hci {
+    proc init(port, on, jobs) {
+        self.port := port
+        self.on := on
+        self.jobs := jobs
+        self.asked := []                # commands: {code, b, then}. The first one is on its way
+        self.under_way := false
+        self.watch := none
+        self.over := false
+        self.pipes := {}                # by handle
+        self.room := 0                  # packets that the adapter takes now, of this many bytes
+        self.size := 0
+        self.le_room := 0               # and those for LE, when it counts them apart
+        self.le_size := 0
+        self.apart := false
+    }
+
+    # --- commands ---
+
+    # `then(status, b)`: 0 when it went well, and what was answered behind that. Without `then`
+    # nobody wants to know.
+    proc ask(code, b, then := none) {
+        if self.over { return none }
+        append(self.asked, {code: code, b: b, then: then})
+        return self._next()
+    }
+    proc _next() {
+        if self.under_way or self.asked == [] or self.over { return none }
+        self.under_way := true
+        alloc c := self.asked[0]
+        self.watch := self.jobs.at(PATIENCE, proc() { return self._broken(f"it does not answer (command {c.code:04x})") })
+        return self.port.command(bytes.u16_le(c.code) + to_bytes([length(c.b)]) + c.b)
+    }
+    proc _through(code, status, b) {
+        if not self.under_way or self.asked[0].code != code { return none }
+        alloc c := list_pop(self.asked, 0)
+        self.under_way := false
+        self.jobs.off(self.watch)
+        if c.then != none { c.then(status, b) }
+        return self._next()
+    }
+    proc _broken(why) {
+        if self.over { return none }
+        self.end()
+        return self.on.broken(why)
+    }
+    proc end() {
+        self.over := true
+        self.asked := []
+        self.pipes := {}
+        if self.watch != none { self.jobs.off(self.watch) }
+        return none
+    }
+
+    # --- events ---
+
+    proc event(all) {
+        if self.over or length(all) < 2 or length(all) != 2 + all[1] { return none }
+        alloc [code, b] := [all[0], all[2:]]
+        if code == E_DONE {
+            if length(b) < 3 { return none }
+            return self._through(bytes.read_u16_le(b, 1), length(b) > 3 ? b[3] : 0, b[4:])
+        }
+        if code == E_STATUS { return length(b) < 4 ? none : self._through(bytes.read_u16_le(b, 2), b[0], to_bytes([])) }
+        if code == E_ROOM {
+            for i in 0..(length(b) - 1) // 4 { self._more_room(bytes.read_u16_le(b, 1 + 4 * i), bytes.read_u16_le(b, 3 + 4 * i)) }
+            return self._pour()
+        }
+        if code == E_HARDWARE { return self._broken(f"it says that it is broken (number {length(b) > 0 ? b[0] : 0})") }
+        return self.on.event(code, b)
+    }
+
+    # --- data ---
+
+    # How much it takes. An adapter that does not count packets for LE apart says 0 for them.
+    proc has_room(count, size, le_count, le_size) {
+        self.room := size < SMALLEST ? 0 : count
+        self.size := size
+        self.apart := le_count > 0 and le_size >= SMALLEST
+        self.le_room := le_count
+        self.le_size := self.apart ? le_size : size
+        return none
+    }
+    proc open(handle, le, heard) {
+        alloc p := Pipe(self, handle, le, heard)
+        self.pipes[f"{handle}"] := p
+        return p
+    }
+    proc close(handle) {
+        if not has_key(self.pipes, f"{handle}") { return none }
+        alloc p := self.pipes[f"{handle}"]
+        p.over := true
+        dict_delete(self.pipes, f"{handle}")
+        # What was on its way there is not in the adapter any more.
+        self._give_back(p, p.away)
+        return self._pour()
+    }
+    proc _give_back(p, n) {
+        if p.le and self.apart { self.le_room += n } else { self.room += n }
+        return none
+    }
+    proc _more_room(handle, n) {
+        if not has_key(self.pipes, f"{handle}") { return none }
+        alloc p := self.pipes[f"{handle}"]
+        if n > p.away { n := p.away }
+        p.away -= n
+        return self._give_back(p, n)
+    }
+    # One packet of each connection after the other, so that none waits for all of another.
+    proc _pour() {
+        alloc went := true
+        loop went and not self.over {
+            went := false
+            for key in dict_keys(self.pipes) {
+                if not has_key(self.pipes, key) { continue }
+                alloc p := self.pipes[key]
+                if p.out == [] or (p.le and self.apart ? self.le_room : self.room) <= 0 { continue }
+                if p.le and self.apart { self.le_room -= 1 } else { self.room -= 1 }
+                p.away += 1
+                went := true
+                self.port.data(list_pop(p.out, 0))
+            }
+        }
+        return none
+    }
+    proc data(b) {
+        if self.over or length(b) < 4 or length(b) != 4 + bytes.read_u16_le(b, 2) { return none }
+        alloc head := bytes.read_u16_le(b, 0)
+        alloc key := f"{head & 0xFFF}"
+        return has_key(self.pipes, key) ? self.pipes[key].take((head >> 12) & 3, b[4:]) : none
+    }
+}
+
+class Pipe {
+    proc init(hci, handle, le, heard) {
+        self.hci := hci
+        self.handle := handle
+        self.le := le
+        self.heard := heard
+        self.over := false
+        self.out := []                  # packets that wait
+        self.away := 0                  # those that the adapter has
+        self.part := []                 # what there is of a frame that comes in,
+        self.have := 0                  # so many bytes,
+        self.wants := 0                 # and how many it has. 0: none has begun
+    }
+    proc send(channel, b) {
+        if self.over { return none }
+        alloc all := bytes.u16_le(length(b)) + bytes.u16_le(channel) + b
+        alloc size := self.le ? self.hci.le_size : self.hci.size
+        if size < SMALLEST { return none }
+        alloc at := 0
+        loop at < length(all) {
+            alloc piece := all[at:at + size]
+            alloc sort := at > 0 ? 1 : (self.le ? 0 : 2)
+            append(self.out, bytes.u16_le(self.handle | sort << 12) + bytes.u16_le(length(piece)) + piece)
+            at += size
+        }
+        return self.hci._pour()
+    }
+    # How many packets have not reached the other side yet.
+    proc waiting() { return length(self.out) + self.away }
+
+    proc take(sort, b) {
+        if sort != 1 {
+            self.part := []
+            self.have := 0
+            if length(b) < 4 { return none }
+            self.wants := 4 + bytes.read_u16_le(b, 0)
+        } elif self.wants == 0 { return none }
+        append(self.part, b)
+        self.have += length(b)
+        if self.have < self.wants { return none }
+        alloc all := length(self.part) == 1 ? self.part[0] : bytes.concat(self.part)
+        alloc right := self.have == self.wants
+        self.part := []
+        self.have := 0
+        self.wants := 0
+        return right ? self.heard(bytes.read_u16_le(all, 2), all[4:]) : none
+    }
+}
+
+# --- addresses -------------------------------------------------------------------------------
+
+# These bytes of an event, which may have been cut short: a slice would only be shorter then.
+proc part(b, from, to) {
+    if length(b) < to { raise("IndexError", f"an event with {length(b)} bytes, not {to}") }
+    return b[from:to]
+}
+
+# "00:1A:7D:DA:71:13" for the six bytes as they go through the air, and back.
+proc address_of(b, at) { return list_join([f"{b[at + 5 - i]:02X}" for i in 0..6], ":") }
+proc address_bytes(text) {
+    alloc out := bytes_repeat(0, 6)
+    alloc b := bytes.from_hex(list_join([text[3 * i:3 * i + 2] for i in 0..6], ""))
+    for i in 0..6 { out[i] := b[5 - i] }
+    return out
+}
