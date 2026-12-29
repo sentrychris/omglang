@@ -735,9 +735,16 @@ once. [ADR 0032](../adr/0032-machine-code-for-arm.md) says why.
   that does not trap (`trap_zero`), and the order of writes between processors,
   which the runtime does not count on.
 
+- Windows has a register for itself, x18, which nothing here uses, passes eight arguments in registers
+  (`call_windows()`), and starts a thread for Ctrl-C and one for `--profile` (`thread_begins()`). Its stack is the
+  one of the program: nobody writes below `sp` there but C, so `apart` is not needed. `WINDOWS` has the constants of
+  windows.omg that are others than on x86-64, first of all where the registers are in a CONTEXT.
+
 To test on x86-64: `qemu-user`, and for whole suites let the kernel start ARM
 programs with it (binfmt_misc). `omg --build src/omg.omg bin/omg --target
 linux-arm64` in a copy of the repository, then `tests/run.sh`.
+Programs for Windows on ARM run in the arm64 build of Wine under `qemu-user`, slowly. `fork()` needs a wineserver that
+is not emulated. GitHub has real ones: `windows-11-arm`.
 
 ### macOS: `src/backends/macho.omg` and `src/runtime/x64/macos.omg`
 

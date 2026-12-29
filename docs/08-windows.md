@@ -178,8 +178,9 @@ for that unless `--target` says otherwise.
 
 `--target c` still has its own Windows port, inside
 [`src/runtime/omg_rt.h`](../src/runtime/omg_rt.h): a platform layer of
-`omg_os_*` functions on the wide-character APIs, `setjmp`/`longjmp`
-of the plain register-restoring kind (`__USE_MINGW_SETJMP_NON_SEH`),
+`omg_os_*` functions on the wide-character APIs, a `setjmp` and `longjmp`
+of its own that restore registers and leave the stack alone (Windows' own
+walks it, on ARM whatever it is asked for),
 and the program run on a 64 MiB thread.
 
 ## Testing
