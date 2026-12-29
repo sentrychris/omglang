@@ -9,7 +9,7 @@ static const char *inner(int64_t i, int64_t *out) {
 
 static const char *middle(int64_t i, int64_t *out) {
     char label[32];
-    sprintf(label, "turn %ld", (long)i);
+    sprintf(label, "turn %lld", (long long)i);
     int64_t v;
     const char *err = inner(i, &v);
     if (err) return err;
@@ -26,6 +26,6 @@ int main(int argc, char **argv) {
         else good += v;
     }
     char answer[64];
-    sprintf(answer, "%ld %ld", (long)good, (long)bad);
+    sprintf(answer, "%lld %lld", (long long)good, (long long)bad);
     finish(answer);
 }
