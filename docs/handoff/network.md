@@ -86,6 +86,8 @@ Translations were not read by native speakers.
   is the same each time). A new kind of packet or socket gets a place in `some_packet` or `opens`.
 - A limit or a counter that all connections share must not show in what one stranger gets: he
   learns from it what others do. Tables that strangers can fill make room for whom we heard last.
+- The other side also decides how many packets it sends and what they say. None may cost as much as all that a
+  connection has: `test_work` in `tests/os/net.omg` counts how often a segment is looked at.
 - What reads messages from strangers has no rights (`names`), or is an ordinary program. The logic
   of names, clock and Wi-Fi touches no clock and no socket, but asks `world`; the tests have a
   made-up one, where an hour takes a second. New ideas go there first.

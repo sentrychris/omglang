@@ -1177,7 +1177,8 @@ kernel_net() {
     for file in checksum ifaces routes routes6 rules net ip sockets counters icmp rawip bpf packet packet_ring ip6 nd \
         groups frag tcp tcp_memory tcp_cookie tcp_loss tcp_rate tcp_pace tcp_speed tcp_bbr tcp_info tcp_urgent \
         tcp_stamps dns dhcp netcfg firewall; do
-        cat "tools/os/kernel/$file.omg"
+        # how often a segment that is on its way is looked at is counted
+        sed 's/^proc seg_at(sk, i) {$/alloc seg_looks := 0\n&\n    seg_looks += 1/' "tools/os/kernel/$file.omg"
     done
     sed -n '/^alloc fenced /,/^# === Memory ===/p' tests/os/around.omg
     cat tests/os/net_around.omg tests/os/net.omg

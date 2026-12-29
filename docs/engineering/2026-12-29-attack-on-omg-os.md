@@ -39,7 +39,6 @@ in different ways, and what was said by a stranger and believed too early.
 
 ## What is left
 
-- What an acknowledgement of TCP costs when very much is on its way and it has many gaps.
 - `udp_open` cannot say from whom alone it wants to hear, as `connect` does. `namesd` looks at the
   sender itself.
 - A page of the browser has no limit for its memory of its own; the system ends the largest
