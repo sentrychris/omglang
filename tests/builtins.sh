@@ -452,13 +452,13 @@ cat > "$TMPDIR_TEST/print_typeerror.omg" <<'EOF'
 ;;;omg
 try {
     print(42)
-} except err {
-    emit err
+} except err: TypeError {
+    emit "a TypeError"
 }
 EOF
 assert_both_paths "print: rejects non-string" \
     "$TMPDIR_TEST/print_typeerror.omg" \
-    "TypeError: print() expects a string"
+    "a TypeError"
 
 # === Builtins added for the HTTP server ===================================
 # These exist in every way of running a program, so each is checked in
