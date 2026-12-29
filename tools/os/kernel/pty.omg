@@ -27,29 +27,73 @@ alloc PTY_OUT_HEAD     := 96
 alloc PTY_OUT_TAIL     := 104
 alloc PTY_LINE         := 112             # the line being typed
 alloc PTY_LINE_LEN     := 120
-alloc PTY_TERMIOS      := 128             # 36 bytes
-alloc PTY_OWNER        := 168             # who may open its other end: see users.omg
-alloc PTY_SIZE         := 176
+alloc PTY_TERMIOS      := 128             # 44 bytes: termios.omg
+alloc PTY_OWNER        := 176             # who may open its other end: see users.omg
+alloc PTY_FLOW         := 184             # FLOW_*
+alloc PTY_COLUMN       := 192             # where the next character is shown,
+alloc PTY_LINE_COLUMN  := 200             # and where the line that is being typed begins
+alloc PTY_NEWS         := 208             # TOLD_*, for an emulator that wants them
+alloc PTY_ON_ITS_WAY   := 216             # what is shown from here on, nobody could have read yet
+alloc PTY_HELD         := 224             # and from here on that is held back: it was stopped
+alloc PTY_SIZE         := 232
 
 alloc PTY_IN_MAX       := 16384           # powers of two
 alloc PTY_OUT_MAX      := 16384
+alloc PTY_OUT_THERE    := 4095            # so much is with the emulator, as if that had read it
 alloc PTY_LINE_MAX     := 4096
 alloc PTY_EOF          := 256
+alloc PTY_LAST         := 512             # the last one of a line has this as well
 alloc PTY_COUNT        := 32
 
+alloc FLOW_STOPPED     := 1               # nothing is shown for now,
+alloc FLOW_BY_PROGRAM  := 2               # because a program wants that, and no key ends it
+alloc FLOW_EXACTLY     := 4               # the next key means itself: Ctrl+V was typed
+alloc FLOW_ALONE       := 8               # nobody else may open it, but root
+alloc FLOW_NEWS        := 16              # the emulator wants PTY_NEWS
+
+# What an emulator with TIOCPKT reads as one byte. Before anything to show it finds a 0.
+alloc TOLD_IN_GONE     := 1               # what was typed is forgotten
+alloc TOLD_OUT_GONE    := 2               # and what was to be shown
+alloc TOLD_STOPPED     := 4
+alloc TOLD_GOES_ON     := 8
+alloc TOLD_NO_KEYS     := 16              # Ctrl+S and Ctrl+Q are ordinary keys,
+alloc TOLD_KEYS        := 32              # or stop it and let it go on
+
 # Bits and places of termios that mean something here.
+alloc IFLAG_ISTRIP     := 0x20            # keys have 7 bits
 alloc IFLAG_INLCR      := 0x40
 alloc IFLAG_IGNCR      := 0x80
 alloc IFLAG_ICRNL      := 0x100
+alloc IFLAG_IUCLC      := 0x200           # and small letters only
+alloc IFLAG_IXON       := 0x400           # Ctrl+S and Ctrl+Q,
+alloc IFLAG_IXANY      := 0x800           # and any other key for the second
 alloc OFLAG_OPOST      := 1
+alloc OFLAG_OLCUC      := 2               # large letters only
 alloc OFLAG_ONLCR      := 4
+alloc OFLAG_OCRNL      := 8
+alloc OFLAG_ONOCR      := 0x10            # no CR at the beginning of a line
+alloc OFLAG_ONLRET     := 0x20            # the end of a line goes to its beginning
+alloc OFLAG_TABS       := 0x1800          # tabs become spaces
 alloc LFLAG_ECHO       := 8
 alloc LFLAG_ECHOE      := 0x10
 alloc LFLAG_ECHOK      := 0x20
 alloc LFLAG_ECHONL     := 0x40
+alloc LFLAG_NOFLSH     := 0x80            # Ctrl+C forgets nothing
 alloc LFLAG_TOSTOP     := 0x100           # who writes from the background is stopped
 alloc LFLAG_ECHOCTL    := 0x200
-alloc TERMIOS_CC       := 17              # Ctrl+C, Ctrl+\, erase, kill, end, VTIME, VMIN, ..., 10: Ctrl+Z, 14: word erase
+alloc LFLAG_ECHOKE     := 0x800           # a line that is taken back is wiped out
+alloc LFLAG_IEXTEN     := 0x8000          # Ctrl+W, Ctrl+V, Ctrl+R
+alloc TERMIOS_OFLAG    := 4
+alloc TERMIOS_CFLAG    := 8
+alloc TERMIOS_CC       := 17              # Ctrl+C, Ctrl+\, erase, kill, end, VTIME, VMIN, and these:
+alloc CC_START        := 8
+alloc CC_STOP         := 9
+alloc CC_SUSPEND      := 10
+alloc CC_END          := 11              # ends a line, beside the Enter key
+alloc CC_AGAIN        := 12              # shows the line once more
+alloc CC_WORD         := 14              # takes a word back
+alloc CC_EXACTLY      := 15              # the next key means itself
+alloc CC_END_TOO      := 16
 
 alloc pty_table        := 0
 
@@ -184,10 +228,25 @@ proc pty_leave(p) {
     if t == 0 or t == TTY_CONSOLE or __peek64(p + P_SESSION) != prog_pid(p) {
         return 0
     }
+    return pty_free_for_all(p, t, 0)
+}
+
+# TIOCNOTTY: the program gives it up itself. If it leads the session, that has none any more.
+proc pty_give_up(p, t) {
+    if __peek64(p + P_TTY) != t {
+        return 0 - ENOTTY
+    }
+    if __peek64(p + P_SESSION) == prog_pid(p) { return pty_free_for_all(p, t, 1) }
+    prog_put(p, P_TTY, 0)
+    return 0
+}
+
+proc pty_free_for_all(p, t, stays) {
     alloc flags := hal_irq_save()
     if __peek64(t + PTY_SESSION) == __peek64(p + P_SESSION) {
         prog_put(p, P_TTY, 0)
         group_signal(__peek64(t + PTY_GROUP), SIGHUP)
+        if stays { group_signal(__peek64(t + PTY_GROUP), SIGCONT) }
         __poke64(t + PTY_SESSION, 0)
         __poke64(t + PTY_GROUP, 0)
         alloc q := proc_list
@@ -221,11 +280,92 @@ proc pty_put(t, ch) {
     return 0
 }
 
+# A byte that a program writes, or one that is typed: line ends, tabs and capitals as it is
+# set. Needs room for PTY_SHOW_MOST bytes.
+alloc PTY_SHOW_MOST    := 8
+
 proc pty_show(t, ch) {
-    if ch == 10 and pty_flag(t, 4, OFLAG_OPOST) and pty_flag(t, 4, OFLAG_ONLCR) {
-        pty_put(t, 13)
+    alloc how := __peek32(t + PTY_TERMIOS + TERMIOS_OFLAG)
+    if (how & OFLAG_OPOST) == 0 {
+        return pty_put(t, ch)
+    }
+    alloc column := __peek64(t + PTY_COLUMN)
+    if ch == 13 {
+        if (how & OFLAG_ONOCR) != 0 and column == 0 { return 0 }
+        if (how & OFLAG_OCRNL) != 0 { ch := 10 }
+        if ch == 13 or (how & OFLAG_ONLRET) != 0 { pty_line_begins(t) }
+    } elif ch == 10 {
+        if (how & OFLAG_ONLCR) != 0 { pty_put(t, 13) }
+        if (how & (OFLAG_ONLCR | OFLAG_ONLRET)) != 0 { pty_line_begins(t) }
+        __poke64(t + PTY_LINE_COLUMN, __peek64(t + PTY_COLUMN))
+    } elif ch == 9 {
+        alloc spaces := 8 - (column & 7)
+        __poke64(t + PTY_COLUMN, column + spaces)
+        if (how & OFLAG_TABS) == OFLAG_TABS {
+            loop spaces > 0 {
+                pty_put(t, 32)
+                spaces -= 1
+            }
+            return 0
+        }
+    } elif ch == 8 {
+        if column > 0 { __poke64(t + PTY_COLUMN, column - 1) }
+    } elif ch >= 32 and ch != 127 {
+        if (how & OFLAG_OLCUC) != 0 and ch >= 97 and ch <= 122 { ch -= 32 }
+        if (ch & 0xC0) != 0x80 { __poke64(t + PTY_COLUMN, column + 1) }
     }
     return pty_put(t, ch)
+}
+
+proc pty_line_begins(t) {
+    __poke64(t + PTY_COLUMN, 0)
+    return __poke64(t + PTY_LINE_COLUMN, 0)
+}
+
+proc pty_wake(t) {
+    sched_wake(t)
+    return poll_wake_at(t)
+}
+
+# News for an emulator that wants them, in place of some that they are the opposite of.
+proc pty_news(t, news, old) {
+    if (__peek64(t + PTY_FLOW) & FLOW_NEWS) != 0 {
+        __poke64(t + PTY_NEWS, (__peek64(t + PTY_NEWS) & (-1 ^ old)) | news)
+        pty_wake(t)
+    }
+    return 0
+}
+
+# Nothing more is shown until pty_start: whoever writes waits.
+proc pty_stop(t) {
+    alloc flow := __peek64(t + PTY_FLOW)
+    if (flow & FLOW_STOPPED) == 0 {
+        __poke64(t + PTY_FLOW, flow | FLOW_STOPPED)
+        __poke64(t + PTY_HELD, __peek64(t + PTY_OUT_HEAD))
+        pty_news(t, TOLD_STOPPED, TOLD_GOES_ON)
+    }
+    return 0
+}
+
+proc pty_start(t) {
+    alloc flow := __peek64(t + PTY_FLOW)
+    if (flow & (FLOW_STOPPED | FLOW_BY_PROGRAM)) == FLOW_STOPPED {
+        __poke64(t + PTY_FLOW, flow & (-1 ^ FLOW_STOPPED))
+        pty_news(t, TOLD_GOES_ON, TOLD_STOPPED)
+        pty_wake(t)
+    }
+    return 0
+}
+
+# How much the emulator can read. What is typed while it is stopped is seen afterwards.
+proc pty_shown(t) {
+    alloc stopped := (__peek64(t + PTY_FLOW) & FLOW_STOPPED) != 0
+    return __peek64(t + (stopped ? PTY_HELD : PTY_OUT_HEAD)) - __peek64(t + PTY_OUT_TAIL)
+}
+
+# Whether a program can write a byte now.
+proc pty_takes(t) {
+    return (__peek64(t + PTY_FLOW) & FLOW_STOPPED) == 0 and pty_out_room(t) >= PTY_SHOW_MOST
 }
 
 # What a program writes to its terminal.
@@ -252,7 +392,7 @@ proc pty_slave_write(p, d, ubuf, n) {
             alloc err := 0
             if __peek64(t + PTY_MASTER) == 0 or __peek64(p + P_KILL) != 0 {
                 err := EIO
-            } elif pty_out_room(t) < 2 {
+            } elif pty_takes(t) == 0 {
                 if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
                     err := EAGAIN
                 } elif called_away(p) != 0 {
@@ -291,7 +431,7 @@ proc pty_slave_write(p, d, ubuf, n) {
 proc pty_master_read(p, d, ubuf, n) {
     alloc t := __peek64(d + FD_FILE)
     alloc flags := hal_irq_save()
-    loop pty_out_room(t) == PTY_OUT_MAX {
+    loop pty_shown(t) == 0 and __peek64(t + PTY_NEWS) == 0 {
         alloc err := 0
         if __peek64(t + PTY_USED) != 0 and __peek64(t + PTY_OPEN) == 0 {
             err := EIO                          # as on Linux: the programs have gone
@@ -308,9 +448,17 @@ proc pty_master_read(p, d, ubuf, n) {
     }
     alloc tail := __peek64(t + PTY_OUT_TAIL)
     alloc at := tail & (PTY_OUT_MAX - 1)
-    alloc part := min2(min2(n, PTY_OUT_MAX - pty_out_room(t)), PTY_OUT_MAX - at)
-    alloc ok := copy_to_user(__peek64(p + P_AS), ubuf, __peek64(t + PTY_OUT) + at, part)
+    alloc news := (__peek64(t + PTY_FLOW) & FLOW_NEWS) != 0 and n > 0
+    alloc part := min2(min2(n - news, pty_shown(t)), PTY_OUT_MAX - at)
+    alloc ok := 1
+    if news {                                   # one byte: what has happened, or that data follows
+        __poke64(__peek64(p + P_BUF), __peek64(t + PTY_NEWS))
+        if __peek64(t + PTY_NEWS) != 0 { part := 0 }
+        ok := copy_to_user(__peek64(p + P_AS), ubuf, __peek64(p + P_BUF), 1)
+    }
+    if ok != 0 { ok := copy_to_user(__peek64(p + P_AS), ubuf + news, __peek64(t + PTY_OUT) + at, part) }
     if ok != 0 {
+        if part == 0 { __poke64(t + PTY_NEWS, 0) }
         __poke64(t + PTY_OUT_TAIL, tail + part)
         sched_wake(t)
         poll_wake_at(t)
@@ -318,12 +466,12 @@ proc pty_master_read(p, d, ubuf, n) {
     hal_irq_restore(flags)
     if ok == 0 {
         # Where the memory shows a file, that could not be read just now (pipe_read).
-        if __peek64(__peek64(p + P_AS) + AS_FILES) == 0 or __peek64(p + P_KILL) != 0 or uvm_bring_all(__peek64(p + P_AS), ubuf, part, UVM_WRITE) == 0 {
+        if __peek64(__peek64(p + P_AS) + AS_FILES) == 0 or __peek64(p + P_KILL) != 0 or uvm_bring_all(__peek64(p + P_AS), ubuf, part + news, UVM_WRITE) == 0 {
             return 0 - EFAULT
         }
         return pty_master_read(p, d, ubuf, n)
     }
-    return part
+    return part + news
 }
 
 # === What Is Typed ==========================================================
@@ -343,57 +491,139 @@ proc pty_queue(t, value) {
     return 0
 }
 
-# The line goes to the program.
-proc pty_queue_line(t) {
+# The line goes to the program. Its last character ends it, unless the mark for the end follows.
+proc pty_queue_line(t, ends) {
+    alloc n := __peek64(t + PTY_LINE_LEN)
     alloc i := 0
-    loop i < __peek64(t + PTY_LINE_LEN) {
-        pty_queue(t, __peek8(__peek64(t + PTY_LINE) + i))
+    loop i < n {
+        pty_queue(t, __peek8(__peek64(t + PTY_LINE) + i) | (ends and i == n - 1 ? PTY_LAST : 0))
         i += 1
     }
     return __poke64(t + PTY_LINE_LEN, 0)
 }
 
-# Show a character that was typed: control characters as ^X.
-proc pty_echo(t, ch) {
-    if pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHO) == 0 {
-        if ch == 10 and pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHONL) and pty_flag(t, TERMIOS_LFLAG, LFLAG_ICANON) {
-            pty_show(t, 10)
-        }
-        return 0
-    }
-    if (ch < 32 and ch != 10 and ch != 9) or ch == 127 {
-        if pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHOCTL) {
-            pty_put(t, 94)
-            return pty_put(t, ch ^ 64)
-        }
+proc is_control(ch) {
+    return ch < 32 or ch == 127
+}
+
+# Show a key: control characters as ^X.
+proc pty_echo_key(t, ch) {
+    if is_control(ch) and ch != 9 and pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHOCTL) {
+        pty_put(t, 94)
+        __poke64(t + PTY_COLUMN, __peek64(t + PTY_COLUMN) + 2)
+        return pty_put(t, ch ^ 64)
     }
     return pty_show(t, ch)
 }
 
-# Take the last character off the line being typed: one of UTF-8 has more bytes.
-proc pty_erase(t) {
+# The same if keys are shown at all. The first one of a line says where that begins.
+proc pty_echo(t, ch) {
+    if pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHO) == 0 {
+        return 0
+    }
+    if __peek64(t + PTY_LINE_LEN) == 0 { __poke64(t + PTY_LINE_COLUMN, __peek64(t + PTY_COLUMN)) }
+    return pty_echo_key(t, ch)
+}
+
+# Go back over a tab, after which the line ends at `n`: to the end of what is before it.
+proc pty_erase_tab(t, n) {
+    alloc line := __peek64(t + PTY_LINE)
+    alloc cells := 0
+    alloc after_tab := 0
+    loop n > 0 and after_tab == 0 {
+        n -= 1
+        alloc ch := __peek8(line + n)
+        if ch == 9 {
+            after_tab := 1
+        } elif is_control(ch) {
+            if pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHOCTL) { cells += 2 }
+        } elif (ch & 0xC0) != 0x80 {
+            cells += 1
+        }
+    }
+    if after_tab == 0 { cells += __peek64(t + PTY_LINE_COLUMN) }
+    alloc back := 8 - (cells & 7)
+    loop back > 0 {
+        pty_show(t, 8)
+        back -= 1
+    }
+    return 0
+}
+
+# Take the last character off the line being typed: one of UTF-8 has more bytes. Returns the
+# first of them, or -1 when there is nothing more. It is shown as the key `with`, or wiped out.
+proc pty_erase(t, with) {
     alloc line := __peek64(t + PTY_LINE)
     alloc n := __peek64(t + PTY_LINE_LEN)
     if n == 0 {
-        return 0
+        return -1
     }
     n -= 1
     loop n > 0 and (__peek8(line + n) & 0xC0) == 0x80 {
         n -= 1
     }
+    alloc ch := __peek8(line + n)
     __poke64(t + PTY_LINE_LEN, n)
-    if pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHO) == 0 or pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHOE) == 0 {
-        return 1
+    if pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHO) == 0 {
+        return ch
+    }
+    if with != 0 {
+        pty_echo_key(t, with)
+        return ch
+    }
+    if ch == 9 {
+        pty_erase_tab(t, n)
+        return ch
     }
     alloc cells := 1
-    if __peek8(line + n) < 32 { cells := 2 }
+    if is_control(ch) { cells := pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHOCTL) ? 2 : 0 }
     loop cells > 0 {
-        pty_put(t, 8)
-        pty_put(t, 32)
-        pty_put(t, 8)
+        pty_show(t, 8)
+        pty_show(t, 32)
+        pty_show(t, 8)
         cells -= 1
     }
-    return 1
+    return ch
+}
+
+# Ctrl+U: all of the line.
+proc pty_erase_line(t, key) {
+    alloc how := __peek32(t + PTY_TERMIOS + TERMIOS_LFLAG)
+    if __peek64(t + PTY_LINE_LEN) == 0 {
+        return 0
+    }
+    alloc wipes := LFLAG_ECHOK | LFLAG_ECHOKE | LFLAG_ECHOE
+    if (how & LFLAG_ECHO) == 0 or (how & wipes) != wipes {
+        __poke64(t + PTY_LINE_LEN, 0)
+        if (how & LFLAG_ECHO) != 0 {
+            pty_echo_key(t, key)
+            if (how & LFLAG_ECHOK) != 0 { pty_show(t, 10) }
+        }
+        return 0
+    }
+    loop pty_erase(t, 0) >= 0 { }
+    return 0
+}
+
+# Ctrl+W: what is at the end and no word, and the word before it.
+proc pty_erase_word(t) {
+    alloc seen := 0
+    loop __peek64(t + PTY_LINE_LEN) > 0 {
+        alloc at := __peek64(t + PTY_LINE_LEN) - 1
+        loop at > 0 and (__peek8(__peek64(t + PTY_LINE) + at) & 0xC0) == 0x80 { at -= 1 }
+        if is_of_word(__peek8(__peek64(t + PTY_LINE) + at)) {
+            seen := 1
+        } elif seen {
+            return 0
+        }
+        pty_erase(t, 0)
+    }
+    return 0
+}
+
+proc is_of_word(ch) {
+    if ch < 128 { return (ch >= 48 and ch <= 57) or ((ch | 32) >= 97 and (ch | 32) <= 122) or ch == 95 }
+    return ch >= 0xC0 and ch != 0xD7 and ch != 0xF7
 }
 
 # The signal that a key stands for, or 0.
@@ -402,7 +632,7 @@ proc pty_signal_of(t, ch) {
         return 0
     }
     alloc cc := t + PTY_TERMIOS + TERMIOS_CC
-    if ch == __peek8(cc + 10) { return SIGTSTP }
+    if ch == __peek8(cc + CC_SUSPEND) { return SIGTSTP }
     if ch == __peek8(cc + 1) { return SIGQUIT }
     if ch == __peek8(cc) { return SIGINT }
     return 0
@@ -411,59 +641,116 @@ proc pty_signal_of(t, ch) {
 # One byte from the keyboard.
 proc pty_key(t, ch) {
     alloc cc := t + PTY_TERMIOS + TERMIOS_CC
-    if ch == 13 {
-        if pty_flag(t, 0, IFLAG_IGNCR) {
-            return 0
-        }
-        if pty_flag(t, 0, IFLAG_ICRNL) { ch := 10 }
-    } elif ch == 10 and pty_flag(t, 0, IFLAG_INLCR) {
-        ch := 13
+    alloc how := __peek32(t + PTY_TERMIOS)
+    alloc more := pty_flag(t, TERMIOS_LFLAG, LFLAG_IEXTEN)
+    if (how & IFLAG_ISTRIP) != 0 { ch := ch & 127 }
+    if (how & IFLAG_IUCLC) != 0 and more and ch >= 65 and ch <= 90 { ch += 32 }
+    alloc flow := __peek64(t + PTY_FLOW)
+    if (flow & FLOW_EXACTLY) != 0 {
+        __poke64(t + PTY_FLOW, flow & (-1 ^ FLOW_EXACTLY))
+        return pty_key_itself(t, ch)
+    }
+    if (how & IFLAG_IXON) != 0 and ch != 0 {
+        if ch == __peek8(cc + CC_START) { return pty_start(t) }
+        if ch == __peek8(cc + CC_STOP) { return pty_stop(t) }
     }
     alloc sig := pty_signal_of(t, ch)
     if sig != 0 {
         # What was typed and shown before it does not matter any more.
-        __poke64(t + PTY_LINE_LEN, 0)
-        __poke64(t + PTY_IN_TAIL, __peek64(t + PTY_IN_HEAD))
-        __poke64(t + PTY_OUT_TAIL, __peek64(t + PTY_OUT_HEAD))
-        pty_echo(t, ch)
+        if pty_flag(t, TERMIOS_LFLAG, LFLAG_NOFLSH) == 0 { pty_forget(t, 1, 1) }
+        if (how & IFLAG_IXON) != 0 { pty_start(t) }
+        if pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHO) { pty_echo_key(t, ch) }
         return group_signal(__peek64(t + PTY_GROUP), sig)
     }
+    if (how & (IFLAG_IXON | IFLAG_IXANY)) == (IFLAG_IXON | IFLAG_IXANY) { pty_start(t) }
+    alloc key := ch
+    if ch == 13 {
+        if (how & IFLAG_IGNCR) != 0 {
+            return 0
+        }
+        if (how & IFLAG_ICRNL) != 0 { ch := 10 }
+    } elif ch == 10 and (how & IFLAG_INLCR) != 0 {
+        ch := 13
+    }
+    if pty_flag(t, TERMIOS_LFLAG, LFLAG_ICANON) == 0 {
+        if ch != 10 or key == 10 { return pty_key_itself(t, ch) }
+        if pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHO) { pty_show(t, 10) }
+        return pty_queue(t, ch)
+    }
+    if ch == 0 {
+        return pty_key_itself(t, ch)
+    }
+    if ch == __peek8(cc + 2) {                  # erase
+        pty_erase(t, pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHOE) ? 0 : ch)
+        return 0
+    }
+    if ch == __peek8(cc + 3) { return pty_erase_line(t, ch) }
+    if more {
+        if ch == __peek8(cc + CC_WORD) { return pty_erase_word(t) }
+        if ch == __peek8(cc + CC_EXACTLY) {
+            __poke64(t + PTY_FLOW, __peek64(t + PTY_FLOW) | FLOW_EXACTLY)
+            if pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHO) and pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHOCTL) {
+                pty_show(t, 94)
+                pty_show(t, 8)
+            }
+            return 0
+        }
+        if ch == __peek8(cc + CC_AGAIN) and pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHO) {
+            pty_echo_key(t, ch)
+            pty_show(t, 10)
+            alloc i := 0
+            loop i < __peek64(t + PTY_LINE_LEN) {
+                pty_echo_key(t, __peek8(__peek64(t + PTY_LINE) + i))
+                i += 1
+            }
+            return 0
+        }
+    }
+    if ch == 10 {
+        if pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHO | LFLAG_ECHONL) { pty_show(t, 10) }
+    } elif ch == __peek8(cc + 4) {              # the end
+        pty_queue_line(t, 0)
+        return pty_queue(t, PTY_EOF)
+    } elif ch == __peek8(cc + CC_END) or (more and ch == __peek8(cc + CC_END_TOO)) {
+        pty_echo(t, ch)
+    } else {
+        return pty_key_itself(t, ch)
+    }
+    alloc n := __peek64(t + PTY_LINE_LEN)
+    __poke8(__peek64(t + PTY_LINE) + n, ch)
+    __poke64(t + PTY_LINE_LEN, n + 1)
+    return pty_queue_line(t, 1)
+}
+
+# A key that means nothing special, or nothing special any more.
+proc pty_key_itself(t, ch) {
     if pty_flag(t, TERMIOS_LFLAG, LFLAG_ICANON) == 0 {
         pty_echo(t, ch)
         return pty_queue(t, ch)
     }
-    if ch != 0 {
-        if ch == __peek8(cc + 2) {              # erase
-            return pty_erase(t)
-        }
-        if ch == __peek8(cc + 3) {              # the whole line
-            loop pty_erase(t) != 0 { }
-            return 0
-        }
-        if ch == __peek8(cc + 14) {             # the last word
-            alloc line := __peek64(t + PTY_LINE)
-            loop __peek64(t + PTY_LINE_LEN) > 0 and __peek8(line + __peek64(t + PTY_LINE_LEN) - 1) == 32 {
-                pty_erase(t)
-            }
-            loop __peek64(t + PTY_LINE_LEN) > 0 and __peek8(line + __peek64(t + PTY_LINE_LEN) - 1) != 32 {
-                pty_erase(t)
-            }
-            return 0
-        }
-        if ch == __peek8(cc + 4) {              # the end
-            pty_queue_line(t)
-            return pty_queue(t, PTY_EOF)
-        }
-    }
     alloc n := __peek64(t + PTY_LINE_LEN)
-    if ch != 10 and n >= PTY_LINE_MAX - 1 {
+    if n >= PTY_LINE_MAX - 1 {
         return pty_put(t, 7)                    # no more fits: a beep
     }
+    pty_echo(t, ch)
     __poke8(__peek64(t + PTY_LINE) + n, ch)
     __poke64(t + PTY_LINE_LEN, n + 1)
-    pty_echo(t, ch)
-    if ch == 10 {
-        pty_queue_line(t)
+    return 0
+}
+
+# Forget what was typed, or what is still to be shown, or both. Of the second, what is with
+# the emulator already stays, though it may not have read it: "Hello" and then Ctrl+C shows both.
+proc pty_forget(t, typed, shown) {
+    if typed {
+        __poke64(t + PTY_LINE_LEN, 0)
+        __poke64(t + PTY_IN_TAIL, __peek64(t + PTY_IN_HEAD))
+        pty_news(t, TOLD_IN_GONE, 0)
+    }
+    if shown {
+        alloc there := min2(pty_shown(t), PTY_OUT_THERE)
+        __poke64(t + PTY_OUT_HEAD, min2(__peek64(t + PTY_ON_ITS_WAY), __peek64(t + PTY_OUT_TAIL) + there))
+        __poke64(t + PTY_HELD, __peek64(t + PTY_OUT_HEAD))
+        pty_news(t, TOLD_OUT_GONE, 0)
     }
     return 0
 }
@@ -483,6 +770,7 @@ proc pty_master_write(p, d, ubuf, n) {
         alloc flags := hal_irq_save()
         alloc i := 0
         alloc said := 0                         # how much of that the other side knows of
+        __poke64(t + PTY_ON_ITS_WAY, __peek64(t + PTY_OUT_HEAD))
         loop i < part {
             alloc err := 0
             if __peek64(t + PTY_USED) != 0 and __peek64(t + PTY_OPEN) == 0 {
@@ -501,6 +789,7 @@ proc pty_master_write(p, d, ubuf, n) {
                         said := i
                     }
                     sched_wait(t, -1)
+                    __poke64(t + PTY_ON_ITS_WAY, __peek64(t + PTY_OUT_HEAD))
                     continue
                 }
             }
@@ -527,6 +816,15 @@ proc pty_typed(t) {
 }
 
 # What a program reads from its terminal: a line, or keys.
+# All that was asked for is read, and nothing comes before the end: that goes with it.
+proc pty_skip_end(t) {
+    alloc tail := __peek64(t + PTY_IN_TAIL)
+    if pty_typed(t) > 0 and (__peek16(__peek64(t + PTY_IN) + (tail & (PTY_IN_MAX - 1)) * 2) & PTY_EOF) != 0 {
+        __poke64(t + PTY_IN_TAIL, tail + 1)
+    }
+    return 0
+}
+
 proc pty_slave_read(p, d, ubuf, n) {
     alloc t := __peek64(d + FD_FILE)
     alloc may := pty_ask(p, t, SIGTTIN)
@@ -553,15 +851,16 @@ proc pty_slave_read(p, d, ubuf, n) {
             alloc tail := __peek64(t + PTY_IN_TAIL)
             alloc value := __peek16(__peek64(t + PTY_IN) + (tail & (PTY_IN_MAX - 1)) * 2)
             __poke64(t + PTY_IN_TAIL, tail + 1)
-            if value == PTY_EOF {
+            if (value & PTY_EOF) != 0 {
                 over := lines
             } else {
                 __poke8(buf + got, value)
                 got += 1
-                if lines != 0 and value == 10 { over := 1 }
+                if lines != 0 and (value & PTY_LAST) != 0 { over := 1 }
                 if patience > 0 and least > 0 { until := pit_ticks + patience }
             }
         }
+        if lines and got == want and over == 0 { pty_skip_end(t) }
         if full and pty_in_room(t) != 0 {      # for whoever types
             sched_wake(t)
             poll_wake_at(t)
@@ -606,11 +905,12 @@ proc pty_poll(d) {
     alloc ready := 0
     if __peek64(d + FD_KIND) == FD_PTY_MASTER {
         if pty_in_room(t) != 0 { ready := POLL_OUT }
-        if pty_out_room(t) < PTY_OUT_MAX { ready := ready | POLL_IN }
+        if pty_shown(t) > 0 { ready := ready | POLL_IN }
+        if __peek64(t + PTY_NEWS) != 0 { ready := ready | POLL_IN | POLL_URGENT }
         if __peek64(t + PTY_USED) != 0 and __peek64(t + PTY_OPEN) == 0 { ready := ready | POLL_HANG_UP }
         return ready
     }
-    if pty_out_room(t) >= 256 { ready := POLL_OUT }
+    if pty_out_room(t) >= 256 and pty_takes(t) { ready := POLL_OUT }
     if pty_typed(t) > 0 { ready := ready | POLL_IN }
     if __peek64(t + PTY_MASTER) == 0 { ready := ready | POLL_IN | POLL_HANG_UP }
     return ready
@@ -624,7 +924,8 @@ proc pty_ioctl(p, d, request, uarg) {
     alloc space := __peek64(p + P_AS)
     alloc buf := __peek64(p + P_BUF)
     alloc master := __peek64(d + FD_KIND) == FD_PTY_MASTER
-    if (request >= 0x5402 and request <= 0x5404) or request == 0x5410 or request == 0x5409 or request == 0x540B {
+    alloc asked := termios_asked(request)
+    if (asked & 3) != 0 and asked > 0 or request == 0x5410 or (request >= 0x5409 and request <= 0x540B) {
         alloc may := pty_ask(p, t, SIGTTOU)
         if may == 0 - EIO and request == 0x5410 {
             return 0 - ENOTTY
@@ -633,20 +934,13 @@ proc pty_ioctl(p, d, request, uarg) {
             return may
         }
     }
-    if request >= 0x5401 and request <= 0x5404 {
-        alloc r := termios_ioctl(p, t + PTY_TERMIOS, request, uarg)
-        if request != 0x5401 and r == 0 {
-            alloc flags := hal_irq_save()
-            if request == 0x5404 {
-                __poke64(t + PTY_LINE_LEN, 0)
-                __poke64(t + PTY_IN_TAIL, __peek64(t + PTY_IN_HEAD))
-            }
-            if pty_flag(t, TERMIOS_LFLAG, LFLAG_ICANON) == 0 { pty_queue_line(t) }
-            sched_wake(t)
-            poll_wake_at(t)
-            hal_irq_restore(flags)
-        }
-        return r
+    if asked >= 0 { return pty_set(p, t, asked, uarg) }
+    if request == 0x540A and master == 0 {      # TCXONC: stop, go on, and tell the other side to
+        return pty_flow(t, uarg)
+    }
+    if request == 0x541B {                      # FIONREAD
+        __poke32(buf, master ? pty_shown(t) : pty_waits(t))
+        return copy_to_user(space, uarg, buf, 4) == 0 ? 0 - EFAULT : 0
     }
     if request == 0x5413 or (request == 0x80045430 and master != 0) {
         alloc size := 4
@@ -691,13 +985,9 @@ proc pty_ioctl(p, d, request, uarg) {
             return 0 - EINVAL
         }
         alloc flags := hal_irq_save()
-        if uarg != 1 {
-            __poke64(t + PTY_LINE_LEN, 0)
-            __poke64(t + PTY_IN_TAIL, __peek64(t + PTY_IN_HEAD))
-        }
-        if uarg != 0 { __poke64(t + PTY_OUT_TAIL, __peek64(t + PTY_OUT_HEAD)) }
-        sched_wake(t)
-        poll_wake_at(t)
+        __poke64(t + PTY_ON_ITS_WAY, __peek64(t + PTY_OUT_HEAD))
+        pty_forget(t, uarg != 1, uarg != 0)
+        pty_wake(t)
         hal_irq_restore(flags)
         return 0
     }
@@ -712,7 +1002,124 @@ proc pty_ioctl(p, d, request, uarg) {
         __poke64(t + PTY_GROUP, r)
         return 0
     }
-    return 0 - ENOTTY
+    if request == 0x5429 {                      # TIOCGSID
+        if (master == 0 and __peek64(p + P_TTY) != t) or __peek64(t + PTY_SESSION) == 0 { return 0 - ENOTTY }
+        __poke32(buf, __peek64(t + PTY_SESSION))
+        return copy_to_user(space, uarg, buf, 4) == 0 ? 0 - EFAULT : 0
+    }
+    if request == 0x5422 and master == 0 { return pty_give_up(p, t) }
+    if master { return pty_master_ioctl(p, t, request, uarg) }
+    if request == 0x540C or request == 0x540D { # TIOCEXCL and TIOCNXCL
+        alloc flow := __peek64(t + PTY_FLOW)
+        __poke64(t + PTY_FLOW, request == 0x540C ? flow | FLOW_ALONE : flow & (-1 ^ FLOW_ALONE))
+        return 0
+    }
+    if request == 0x80045440 {                  # TIOCGEXCL
+        __poke32(buf, (__peek64(t + PTY_FLOW) & FLOW_ALONE) != 0)
+        return copy_to_user(space, uarg, buf, 4) == 0 ? 0 - EFAULT : 0
+    }
+    alloc r := terminal_ioctl(p, request, uarg)
+    return r > 0 ? 0 - ENOTTY : r
+}
+
+# TIOCPKT, TIOCGPKT and TIOCGPTLCK.
+proc pty_master_ioctl(p, t, request, uarg) {
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    if request == 0x5420 {
+        if copy_from_user(space, buf, uarg, 4) == 0 { return 0 - EFAULT }
+        alloc flags := hal_irq_save()
+        alloc flow := __peek64(t + PTY_FLOW)
+        if __peek32(buf) == 0 or (flow & FLOW_NEWS) == 0 { __poke64(t + PTY_NEWS, 0) }
+        __poke64(t + PTY_FLOW, __peek32(buf) != 0 ? flow | FLOW_NEWS : flow & (-1 ^ FLOW_NEWS))
+        hal_irq_restore(flags)
+        return 0
+    }
+    if request == 0x80045438 or request == 0x80045439 {
+        __poke32(buf, request == 0x80045438 and (__peek64(t + PTY_FLOW) & FLOW_NEWS) != 0)
+        return copy_to_user(space, uarg, buf, 4) == 0 ? 0 - EFAULT : 0
+    }
+    alloc r := terminal_ioctl(p, request, uarg)
+    return r > 0 ? 0 - ENOTTY : r
+}
+
+# How the terminal is set, or what somebody wants instead.
+proc pty_set(p, t, asked, uarg) {
+    alloc keys := pty_flow_keys(t)
+    alloc lines := pty_flag(t, TERMIOS_LFLAG, LFLAG_ICANON)
+    alloc r := termios_ioctl(p, t + PTY_TERMIOS, asked, uarg, 1)
+    if (asked & 3) == TERMIOS_GIVE or r != 0 {
+        return r
+    }
+    alloc flags := hal_irq_save()
+    if (asked & 3) == TERMIOS_FLUSH { pty_forget(t, 1, 0) }
+    if pty_flag(t, TERMIOS_LFLAG, LFLAG_ICANON) != lines { pty_unmark(t, lines == 0) }
+    if pty_flag(t, 0, IFLAG_IXON) == 0 { pty_start(t) }
+    alloc now := pty_flow_keys(t)
+    if now != keys { pty_news(t, now ? TOLD_KEYS : TOLD_NO_KEYS, TOLD_KEYS | TOLD_NO_KEYS) }
+    pty_wake(t)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Lines are read now, or no lines any more: what is typed already is one piece, in which the
+# mark for the end is a 0.
+proc pty_unmark(t, lines) {
+    pty_queue_line(t, 0)
+    alloc head := __peek64(t + PTY_IN_HEAD)
+    alloc i := __peek64(t + PTY_IN_TAIL)
+    loop i < head {
+        alloc at := __peek64(t + PTY_IN) + (i & (PTY_IN_MAX - 1)) * 2
+        i += 1
+        __poke16(at, (__peek16(at) & 255) | (lines and i == head ? PTY_LAST : 0))
+    }
+    return __poke64(t + PTY_FLOW, __peek64(t + PTY_FLOW) & (-1 ^ FLOW_EXACTLY))
+}
+
+# Whether Ctrl+S and Ctrl+Q stop it and let it go on, so that an emulator can do that itself.
+proc pty_flow_keys(t) {
+    alloc cc := t + PTY_TERMIOS + TERMIOS_CC
+    return pty_flag(t, 0, IFLAG_IXON) and __peek8(cc + CC_START) == 17 and __peek8(cc + CC_STOP) == 19
+}
+
+proc pty_flow(t, what) {
+    if what < 0 or what > 3 {
+        return 0 - EINVAL
+    }
+    alloc flags := hal_irq_save()
+    alloc flow := __peek64(t + PTY_FLOW)
+    if what == 0 and (flow & FLOW_BY_PROGRAM) == 0 {
+        pty_stop(t)
+        __poke64(t + PTY_FLOW, __peek64(t + PTY_FLOW) | FLOW_BY_PROGRAM)
+    }
+    if what == 1 and (flow & FLOW_BY_PROGRAM) != 0 {
+        __poke64(t + PTY_FLOW, flow & (-1 ^ FLOW_BY_PROGRAM))
+        pty_start(t)
+    }
+    if what > 1 {
+        alloc key := __peek8(t + PTY_TERMIOS + TERMIOS_CC + (what == 2 ? CC_STOP : CC_START))
+        if key != 0 {
+            alloc first := __peek64(t + PTY_HELD) == __peek64(t + PTY_OUT_HEAD)
+            pty_put(t, key)
+            if first { __poke64(t + PTY_HELD, __peek64(t + PTY_OUT_HEAD)) }
+            pty_wake(t)
+        }
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# How many bytes a program could read: of whole lines, without the marks for the end.
+proc pty_waits(t) {
+    alloc flags := hal_irq_save()
+    alloc n := 0
+    alloc at := __peek64(t + PTY_IN_TAIL)
+    loop at < __peek64(t + PTY_IN_HEAD) {
+        if (__peek16(__peek64(t + PTY_IN) + (at & (PTY_IN_MAX - 1)) * 2) & PTY_EOF) == 0 { n += 1 }
+        at += 1
+    }
+    hal_irq_restore(flags)
+    return n
 }
 
 # TIOCGPGRP and TIOCSPGRP: which group has the keyboard. Returns which one has it
@@ -734,33 +1141,4 @@ proc group_ioctl(p, group, session, request, uarg) {
         return 0 - EPERM
     }
     return group
-}
-
-# The usual settings of a terminal.
-proc termios_init(t) {
-    __memset(t, 0, TERMIOS_SIZE)
-    __poke32(t, 0x500)                          # ICRNL IXON
-    __poke32(t + 4, OFLAG_OPOST | OFLAG_ONLCR)
-    __poke32(t + 8, 0xBF)                       # 38400 baud, 8 bits, CREAD
-    __poke32(t + TERMIOS_LFLAG, 0x8A3B)         # ISIG ICANON ECHO and their like
-    # Ctrl+C, Ctrl+\, Delete, Ctrl+U, Ctrl+D, VTIME, VMIN, ...
-    return __memcpy(t + TERMIOS_CC, omg_cstr("\x03\x1c\x7f\x15\x04\x00\x01\x00\x11\x13\x1a\x00\x12\x0f\x17\x16"), 16)
-}
-
-# TCGETS (0x5401), and TCSETS, TCSETSW and TCSETSF after it.
-proc termios_ioctl(p, t, request, uarg) {
-    if request == 0x5401 {
-        if copy_to_user(__peek64(p + P_AS), uarg, t, TERMIOS_SIZE) == 0 {
-            return 0 - EFAULT
-        }
-        return 0
-    }
-    alloc buf := __peek64(p + P_BUF)
-    if copy_from_user(__peek64(p + P_AS), buf, uarg, TERMIOS_SIZE) == 0 {
-        return 0 - EFAULT
-    }
-    alloc flags := hal_irq_save()
-    __memcpy(t, buf, TERMIOS_SIZE)
-    hal_irq_restore(flags)
-    return 0
 }
