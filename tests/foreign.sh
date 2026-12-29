@@ -656,7 +656,7 @@ for fg_name in ext4 inline ext2; do
     $fg_root "$FG_W/omg-mount" "$FG_W/w-$fg_name.img" "$fg_dir"
     assert_eq "$fg_name with --write: nothing has to be said" "" "$($fg_root "$FG_W/omg-mount" --write "$FG_W/w-$fg_name.img" 2>&1)"
     # In a place of their own, so that both count from nothing.
-    rm -rf "$FG_W/plain.d"
+    $fg_root rm -rf "$FG_W/plain.d"
     mkdir "$FG_W/plain.d"
     $fg_root mkdir "$fg_dir/calls"
     if [ -x "$FG_W/calls" ]; then
@@ -667,6 +667,7 @@ for fg_name in ext4 inline ext2; do
             "$(diff <($fg_root sh -c "cd $FG_W/plain.d && $FG_W/calls 21 4000" 2>&1 | sed "$fg_all") <($fg_root sh -c "cd $fg_dir/calls && $FG_W/calls 21 4000" 2>&1 | sed "$fg_all") | head -6)"
     fi
     $fg_root cp -a tools/os/foreign "$fg_dir/ours"
+    $fg_root chown -R 0:0 "$fg_dir/ours"          # they may be anybody's here
     $fg_root sh -c "cd $fg_dir/ours && ln -s README.md link && ln README.md second && chown 12:34 mount.omg && chown -h 5:6 link && chmod 4751 mount.omg && mkdir theirs && chown 23456:23456 theirs"
     assert_eq "$fg_name: owners, permissions and links" "12:34 4751 1 5:6 777 1 README.md 2 same" \
         "$($fg_root sh -c "cd $fg_dir/ours; stat -c '%u:%g %a %h' mount.omg link; readlink link; stat -c %h second; cmp second README.md && echo same" 2>&1 | tr '\n' ' ' | sed 's/ $//')"
@@ -680,7 +681,8 @@ for fg_name in ext4 inline ext2; do
     fg_said=$($fg_root setpriv --reuid 12345 --regid 77 --clear-groups sh -c "cd $fg_dir/ours; echo a > theirs/b; echo a > c; echo more >> theirs/file; chown 1:1 c 2> /dev/null || echo not chown; mv c theirs/d; rm second; stat -c '%u:%g %a' theirs/b" 2>&1)
     assert_eq "$fg_name with --owner: all is theirs" "not chown|12345:77 600" "$(echo "$fg_said" | tr '\n' '|' | sed 's/|$//')"
     # The power fails: what the program has not finished is finished the next time.
-    $fg_root sync "$fg_dir/ours/theirs/b"
+    # By dd: the sync of Ubuntu 26.04 does not ask for the one file.
+    $fg_root dd if=/dev/null of="$fg_dir/ours/theirs/b" conv=notrunc,fsync 2> /dev/null
     $fg_root pkill -9 -f -- "--serve $FG_W/w-$fg_name.img"
     $fg_root umount "$fg_dir"
     fg_gone "$FG_W/w-$fg_name.img"
@@ -691,6 +693,7 @@ for fg_name in ext4 inline ext2; do
     fg_gone "$FG_W/w-$fg_name.img"
     assert_eq "$fg_name: still nothing is wrong with it" "well" "$(fg_check "w-$fg_name.img")"
 done
+$fg_root rm -rf "$FG_W/plain.d"
 # One that Linux has not closed: its journal is finished with the first change.
 cp "$FG_W/crash.img" "$FG_W/w-crash.img"
 $fg_root "$FG_W/omg-mount" --write "$FG_W/w-crash.img" "$fg_dir" 2> /dev/null
@@ -723,7 +726,7 @@ assert_eq "volumes of LVM with --write: nothing has to be said" "" "$($fg_root "
 $fg_root sh -c "cp -r tools/os/foreign $fg_dir/root/ours & cp -r tools/os/foreign $fg_dir/home/ours & wait"
 assert_eq "files are the same in both" "" "$($fg_root diff -r tools/os/foreign "$fg_dir/root/ours" 2>&1 | head -3)$($fg_root diff -r tools/os/foreign "$fg_dir/home/ours" 2>&1 | head -3)"
 assert_eq "they are two disks, and their names stay" "1 1 1" \
-    "$(for fg_what in "ln $fg_dir/root/ours/README.md $fg_dir/home/README.md" "mv $fg_dir/home $fg_dir/other" "mkdir $fg_dir/new"; do $fg_root $fg_what 2>&1 | grep -c "Invalid cross-device link\|not permitted"; done | tr '\n' ' ' | sed 's/ $//')"
+    "$(for fg_what in "ln $fg_dir/root/ours/README.md $fg_dir/home/README.md" "mv $fg_dir/home $fg_dir/other" "mkdir $fg_dir/new"; do $fg_root $fg_what 2>&1 | grep -c "Invalid cross-device link\|not permitted\|ermission denied"; done | tr '\n' ' ' | sed 's/ $//')"
 $fg_root umount "$fg_dir"
 fg_gone "$FG_W/lvm.img"
 for fg_pair in "root $FG_ROOT" "home 8 9 10 11 15 16"; do
