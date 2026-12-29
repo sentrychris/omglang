@@ -316,6 +316,8 @@ A few quirks:
 - **Errors that go on** show where they began, also when they came through
   `finally`, past an `except` for other kinds or were raised again with
   `raise()`. `raise(err)` makes a new error, whose trace begins there.
+- **`traceback()`** in an `except` block gives the same places as a text, from the proc
+  with the `try` on, for a log or a message.
 - **REPL chunks** show `File "<repl>", line N, column M` — `<repl>` is a
   placeholder because the chunk wasn't read from disk.
 - **Empty source map** (hand-built bytecode) falls back to a bare
