@@ -469,8 +469,10 @@ function omg_trace_line(at, name) {
 const OMG_TRACE_ENDS = 20;
 
 // `trail`: where an error that is raised again came from (see omg_trail_of).
+const OMG_TRACEBACK_HEAD = 'Traceback (most recent call last):\n';
+
 function omg_format_traceback(fullmsg, trail) {
-    let out = 'Traceback (most recent call last):\n';
+    let out = OMG_TRACEBACK_HEAD;
     if (omg_depth > 0) {
         const first = omg_frame_stack[0];
         out += omg_trace_line(first.place, '<top-level>');
@@ -554,6 +556,13 @@ function omg_error_trail_back(text, places) {
     omg_trail_text = text;
     omg_trail = places;
     return false;
+}
+
+// traceback(): what an uncaught error would have shown of the one that was caught
+// last, from the proc with the `try` on, and without its text. '' when there was none.
+function omg_traceback() {
+    if (omg_trail.length === 0) return '';
+    return OMG_TRACEBACK_HEAD + omg_trail.map(at => omg_trace_line(at[0], at[1])).join('');
 }
 
 // An error that nothing caught: a traceback, then `Kind: message`.
@@ -2583,6 +2592,7 @@ const _omg_builtins = {
     terminal_group: omg_terminal_group,
     getpid: omg_getpid,
     executable_path: omg_executable_path,
+    traceback: omg_traceback,
     env_get: omg_env_get,
     tcp_listen: omg_tcp_listen,
     tcp_accept: omg_tcp_accept,
