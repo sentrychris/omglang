@@ -284,6 +284,7 @@ oss_keys ctrl-p
 oss_check printing "Ctrl+P opens the window for printing"
 oss_check printed "and a printer in the network prints"
 oss_keys esc
+oss_check "printing closed" "Esc closes the window for printing"
 oss_keys f1
 oss_check helped "F1 opens the page about the editor"
 echo "screendump $OSS_W/help.ppm" 2> /dev/null >&9
