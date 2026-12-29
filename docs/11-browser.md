@@ -1848,7 +1848,7 @@ JavaScript engine. Nothing in it needs the network or a screen.
   made of text goes through the history in a window (`memory.script`). The
   store itself has a suite of its own, `tests/keep.sh`, with four programs
   that write at once and are stopped at random.
-- **HTTP/2**: 356 conversations with servers, most of them doing something wrong (`h2.txt`), and 150 blocks of headers
+- **HTTP/2**: 359 conversations with servers, most of them doing something wrong (`h2.txt`), and 150 blocks of headers
   (`hpack.txt`), then a page that asks a server made of node's `http2` for everything in odd ways, twice
   (`h2-server.js`). While this was written, 2,500 random conversations were compared with nghttp2: 2,134 came to the
   same end. In the others this browser gives up one answer where nghttp2 gives up the connection, names another

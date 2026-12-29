@@ -974,7 +974,7 @@ section "Browser: HTTP/2"
 
 assert_eq "header lists that Go has packed (HPACK), and our own packed and read" "150 blocks, 0 wrong
 2000 of our own, 0 wrong" "$(br hpack tests/browser/hpack.txt | sed 's/, [0-9]*% as long$//')"
-assert_eq "what 356 servers send, good ones and bad ones, whole and in pieces, as in nghttp2" "356 servers, 0 wrong" \
+assert_eq "what 359 servers send, good ones and bad ones, whole and in pieces, as in nghttp2" "359 servers, 0 wrong" \
     "$(br h2 tests/browser/h2.txt)"
 
 # === TLS =====================================================================
