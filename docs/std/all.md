@@ -164,6 +164,23 @@ More to calculate with. [More](math.md)
 - [`math.stddev(xs: List): Float`](math.md#stddev): The square root of the variance, which is in the same unit as the numbers.
 - [`math.make_rng(seed: Int): Dict`](math.md#make_rng): Numbers that look like chance and are the same each time for the same `seed`.
 
+## std/decimal
+
+Exact numbers with digits behind the point, for money and everything else that is counted in tens. [More](decimal.md)
+
+- [`decimal.Decimal(n: Int, places: Int, big: List?)`](decimal.md#decimal): An exact number.
+- [`round(places: Int := 0, way: String := "half_even"): Decimal`](decimal.md#decimalround): Rounded to so many places behind the point.
+- [`divide(by: Decimal | Int, places: Int, way: String := "half_even"): Decimal`](decimal.md#decimaldivide): Divided by a number, and rounded once, to so many places.
+- [`fixed(places: Int, group: String := "", point: String := "."): String`](decimal.md#decimalfixed): A text with exactly so many places, for people.
+- [`places(): Int`](decimal.md#decimalplaces): How many digits it has behind the point.
+- [`abs(): Decimal`](decimal.md#decimalabs): The same number without its sign.
+- [`sign(): Int`](decimal.md#decimalsign): -1 for a number below 0, 1 for one above, and 0 for 0.
+- [`to_int(): Int`](decimal.md#decimalto_int): The same number as an Int.
+- [`to_float(): Float`](decimal.md#decimalto_float): The Float that is nearest to it.
+- [`decimal.of(value: String | Int | Decimal): Decimal`](decimal.md#of): The number that a text, an Int or another Decimal stands for.
+- [`decimal.from_float(value: Float | Int): Decimal`](decimal.md#from_float): The number that a Float is shown as, with the fewest digits that mean this Float.
+- [`decimal.share(amount: String | Int | Decimal, weights: List, places: Int): [Decimal]`](decimal.md#share): An amount in parts that are as large as `weights` say, each with so many places, without losing or winning anything: together they are the amount.
+
 ## std/random
 
 Numbers, choices and words that nobody can foresee. [More](random.md)
