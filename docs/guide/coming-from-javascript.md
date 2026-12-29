@@ -105,6 +105,8 @@ emit [3, 20, 100] == [100, 20, 3]       # false
   not `undefined`, and `xs[9]` in a short list is an IndexError. `o.nam ?? "nobody"` and
   `xs[9] ?? 0` take the other value then; only the last step may be missing, as if it were
   `o?.nam`.
+- In place of a last parameter with options there are arguments with names: `resize(photo, sharp: false)` for
+  `proc resize(photo, width := 800, sharp := true)`. A misspelt one is an error.
 - **`==` compares what is inside**, for lists and dicts too, and never turns a text into a
   number: `1 == "1"` is false.
 - `and` and `or` give `true` or `false`, not one of the values. For a default there is `??`.

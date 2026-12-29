@@ -400,6 +400,16 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   that was called under the name `f$`. `display_name` leaves the number
   out of tracebacks.
 
+- **Arguments with names** ([ADR 86](../adr/0086-arguments-with-names.md), "Arguments with names" in
+  `compiler.omg`): where the compiler knows the parameters, `cc_put_in_place` makes the call one without
+  names. Elsewhere the number in CALL_VALUE and CALL_METHOD has the number K of the list of names above its 16 lowest
+  bits: `g(1, width: 3)` is CALL_VALUE `2 | K << 16`. For each such number N, `cc_make_versions` writes a version
+  `f$N` for every proc that can take these names, as `f$1` for fewer arguments, and the back ends find it in the
+  same places: `vm_version`, `c_arity_check`, `f.named` in JavaScript, the rows behind the shorter versions in machine code. For a method N
+  counts the object too. The names of number K are the parameters of a proc `__omg_names_K`, which only messages read.
+  Take `arg_count()` in `backend.omg` for how many values such a call takes from the stack.
+  A default value in the middle that is no literal is a version too, `f$(i | K << 16)` where K stands for `=height`.
+
 ## `src/vm.omg`: the interpreter
 
 The same machine written in OMG and run by whatever runtime `omg` was

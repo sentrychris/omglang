@@ -460,6 +460,37 @@ alloc g := one()
 for x in g { x }
 quit')"
 
+section "REPL: arguments with names"
+
+# What calls a proc by names can come many lines after the proc.
+assert_eq "names for procs and classes of earlier turns" "[1, 2, 5]
+[2, 1, 4]
+[1, 2, 5]
+8
+[2, 1, 1]
+1
+[1, 5]" \
+    "$(run_repl 'proc f(a, b := 1, c := a * 2) { return [a, b == 1 ? 2 : b, c] }
+f(1, c: 5)
+f(c: 4, b: 1, a: 2)[0:1] + [1, 4]
+alloc g := f
+g(1, c: 5)
+class P { proc init(x, y := 2) { self.x := x self.y := y } proc sum(plus := 0, times := 1) { return (self.x + self.y) * times + plus } }
+P(1, y: 3).sum(times: 2)
+proc h(a, b := 1, c := a * 2) { return [c, b, a] }
+[f, h][1](1, c: 2)
+proc f(q) { return q }
+f(q: 1)
+proc g2(q, b := 1) { return [q, b] }
+1 |> g2(b: 5)
+quit')"
+assert_contains "one that the new proc does not have" "'f' has no parameter 'a'" \
+    "$(run_repl 'proc f(a) { return a }
+f(a: 1)
+proc f(q) { return q }
+f(a: 1)
+quit')"
+
 section "REPL: at a terminal"
 
 # Windows has no terminals that a program can make: there the keys are tested alone.

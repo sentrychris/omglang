@@ -2093,6 +2093,33 @@ proc parse_type_behind(i: Int): List {
     return [false, i]
 }
 
+# What stands in the brackets of a call, from the one that opens them on: [the arguments, the index
+# behind them]. `name: value` is ["named", name, value, place]. Those come last.
+proc parse_arguments(i: Int): List {
+    alloc j := skip_newlines(expect("LPAREN", i))
+    alloc args := []
+    alloc names := {}
+    loop tok_kind(j) != "RPAREN" {
+        if tok_kind(j) == "ID" and tok_kind(j + 1) == "COLON" {
+            alloc name: String := tok_val(j)
+            if has_key(names, name) { syntax_error("'" + name + "' gets two values", j) }
+            if name[0] == "_" { syntax_error("'" + name + "' is a name that no caller can use, as it begins with '_'", j) }
+            names[name] := true
+            alloc a := parse_expr(skip_newlines(j + 2))
+            append(args, ["named", name, a[0], tok_place(j)])
+            j := skip_newlines(a[1])
+        } else {
+            if length(names) > 0 { syntax_error("An argument without a name stands before those with one", j) }
+            alloc a := parse_expr(j)
+            append(args, a[0])
+            j := skip_newlines(a[1])
+        }
+        if tok_kind(j) != "COMMA" { break }
+        j := skip_newlines(j + 1)
+    }
+    return [args, expect("RPAREN", j)]
+}
+
 proc parse_postfix(i: Int): List {
     alloc r := parse_primary(i)
     loop true {
@@ -2100,23 +2127,7 @@ proc parse_postfix(i: Int): List {
         if k == "LPAREN" {
             # The name that is called says more than the bracket behind it.
             alloc line := r[0][0] == "id" or r[0][0] == "dot" ? r[0][-1] : tok_place(r[1])
-            alloc j := skip_newlines(r[1] + 1)
-            alloc args := []
-            if tok_kind(j) != "RPAREN" {
-                alloc a := parse_expr(j)
-                append(args, a[0])
-                j := skip_newlines(a[1])
-                loop tok_kind(j) == "COMMA" {
-                    j := skip_newlines(j + 1)
-                    if tok_kind(j) == "RPAREN" {
-                        break
-                    }
-                    a := parse_expr(j)
-                    append(args, a[0])
-                    j := skip_newlines(a[1])
-                }
-            }
-            j := expect("RPAREN", j)
+            alloc [args, j] := parse_arguments(r[1])
             if length(args) == 0 and r[0][0] == "id" and r[0][1] == "raise" and length(parse_handlers) > 0 {
                 parse_handlers[-1][1] := true
                 append(parse_written, [raise_again(parse_handlers[-1][0], line), ["call", r[0], args, line]])
@@ -2361,24 +2372,8 @@ proc parse_primary(i: Int): List {
         if tok_kind(sj) != "LPAREN" {
             syntax_error("Expected '(' after 'super." + sm_name + "'", sj)
         }
-        sj := skip_newlines(sj + 1)
-        alloc sargs := []
-        if tok_kind(sj) != "RPAREN" {
-            alloc sa := parse_expr(sj)
-            append(sargs, sa[0])
-            sj := skip_newlines(sa[1])
-            loop tok_kind(sj) == "COMMA" {
-                sj := skip_newlines(sj + 1)
-                if tok_kind(sj) == "RPAREN" {
-                    break
-                }
-                sa := parse_expr(sj)
-                append(sargs, sa[0])
-                sj := skip_newlines(sa[1])
-            }
-        }
-        sj := expect("RPAREN", sj)
-        return [["super_call", sm_name, sargs, line], sj]
+        alloc [sargs, behind] := parse_arguments(sj)
+        return [["super_call", sm_name, sargs, line], behind]
     }
     if k == "LPAREN" {
         alloc r := parse_expr(i + 1)
@@ -3559,6 +3554,7 @@ alloc cc_proc_arity := {}
 # The default values of its last parameters, for each of those procs that
 # have some (see cc_compile_shorter).
 alloc cc_proc_defaults := {}
+alloc cc_proc_params := {}
 
 # Safe static import aliases in the current file (dict: alias -> "always"
 # or "top_only"), and the active static imports already initialized in
@@ -3847,29 +3843,35 @@ proc cc_note_count(name: String, wanted: String, got: Int, place: Int) {
 # that is read later. So such calls are counted when all files have been read.
 proc cc_count_objects_made() {
     for call in cc_objects_made {
-        alloc [name, cls, got, file, place, tree] := call
+        alloc [name, cls, args, file, place, tree] := call
         alloc takes := cc_init_takes(cls)
-        if takes != false and (got > takes[0] or got < takes[0] - takes[1]) {
+        if takes == false { continue }
+        alloc got := length(args)
+        if got > takes[0] or got < takes[0] - takes[1] {
             append(cc_unknown, ["function '" + name + "' expects " + cc_expected_of(takes[0], takes[1]) + ", got " + got, "COUNT", file, place, name, false, tree])
+        } elif cc_has_names(args) {
+            cc_current_file := file
+            cc_tree := tree
+            cc_find_places(name, takes[2], takes[0] - takes[1], args, false, place)
         }
     }
     cc_objects_made := []
 }
 
-# `name` is called with so many arguments: the class `cls`, if it is known.
-proc cc_note_object_made(name: String, cls: Bool | String, got: Int, place: Int) {
-    if cls != false { append(cc_objects_made, [name, cls, got, cc_current_file, place, cc_tree]) }
+# `name` is called with these arguments: the class `cls`, if it is known.
+proc cc_note_object_made(name: String, cls: Bool | String, args: [List], place: Int) {
+    if cls != false { append(cc_objects_made, [name, cls, args, cc_current_file, place, cc_tree]) }
 }
 
-# What making an object of the class takes: [how many arguments, how many of them have a default value],
-# or false when nobody can say.
-proc cc_init_takes(cls: Bool | String): Bool | [Int] {
+# What making an object of the class takes: [how many arguments, how many of them have a default value,
+# what the parameters are called], or false when nobody can say.
+proc cc_init_takes(cls: Bool | String): Bool | List {
     # A class that extends itself is no class, and an error when it is reached.
     for _ in 0..length(cc_class_inits) {
         if cls == false or has_key(cc_class_inits, cls) == false { return false }
         alloc [takes, above] := cc_class_inits[cls]
         if takes != false { return takes }
-        if above == true { return [0, 0] }
+        if above == true { return [0, 0, []] }
         cls := above
     }
     return false
@@ -5873,10 +5875,10 @@ alloc CC_OPERATOR_PROCS := freeze({
     }"]
 })
 
-proc cc_collect_top_classes(node: List, acc: {Bool}): {Bool} {
+proc cc_collect_top_classes(node: List, acc: {List}): {List} {
     alloc kind := node[0]
     if kind == "class" {
-        acc[node[1]] := true
+        acc[node[1]] := node
         return acc
     }
     if kind == "block" {
@@ -5930,7 +5932,7 @@ proc cc_collect_top_classes(node: List, acc: {Bool}): {Bool} {
     return acc
 }
 
-proc cc_collect_top_classes_list(ast: [List]): {Bool} {
+proc cc_collect_top_classes_list(ast: [List]): {List} {
     alloc acc := {}
     alloc i := 0
     alloc n := length(ast)
@@ -7622,22 +7624,16 @@ proc compile_node(node: List): Bool {
         alloc sp_var := cc_method_ctx[1]
         cc_emit(["LOAD", cc_resolve_load(sp_var)])
         if node[1] == "init" {
-            cc_note_object_made("super.init", cc_class_above, length(node[2]), node[3])
+            cc_note_object_made("super.init", cc_class_above, node[2], node[3])
             cc_emit(["ATTR", "__init__"])
         } else {
             cc_emit(["ATTR", "__methods__"])
             cc_emit(["ATTR", node[1]])
         }
         cc_emit(["LOAD", cc_resolve_load("self")])
-        alloc sargs := node[2]
-        alloc si := 0
-        alloc sn := length(sargs)
-        loop si < sn {
-            compile_expr(sargs[si])
-            si := si + 1
-        }
+        alloc many := cc_compile_values(node[2])
         cc_current_line := node[3]
-        cc_emit(["CALL_VALUE", sn + 1])
+        cc_emit(["CALL_VALUE", many + 1])
         return false
     }
     if kind == "is" or kind == "is_not" {
@@ -7907,7 +7903,16 @@ proc compile_node(node: List): Bool {
         cc_emit(["ATTR", node[2]])
         return false
     }
+    if kind == "held" {
+        cc_emit(["LOAD", cc_resolve_load(node[1])])
+        return false
+    }
     if kind == "call" {
+        if cc_has_names(node[2]) {
+            node := cc_put_in_place(node)
+            if node[0] == "list" { return compile_expr(node) }          # nothing will run
+            if cc_has_names(node[2]) { return cc_call_by_names(node, "CALL") }
+        }
         alloc callee := node[1]
         alloc args := node[2]
         if callee[0] == "id" {
@@ -7950,7 +7955,7 @@ proc compile_node(node: List): Bool {
                 }
                 cc_check_waiting(cname)
                 if cc_is_value_binding(cname) == false { cc_check_declared(cname, "CALL") }
-                cc_note_object_made(cname, cc_class_named(callee), length(args), cc_current_line)
+                cc_note_object_made(cname, cc_class_named(callee), args, cc_current_line)
                 cc_emit(["LOAD", cc_resolve_load(cname)])
                 alloc n := length(args)
                 if cc_compile_args(args, nested_key) == nested_key and nested_key != false {
@@ -7976,7 +7981,7 @@ proc compile_node(node: List): Bool {
             return false
         }
         alloc class_called := cc_class_named(callee)
-        if class_called != false { cc_note_object_made(callee[1][1] + "." + callee[2], class_called, length(args), cc_current_line) }
+        if class_called != false { cc_note_object_made(callee[1][1] + "." + callee[2], class_called, args, cc_current_line) }
         # value.name(...) looks the name up when it calls, so that a method
         # needs no value of its own.
         alloc is_method := callee[0] == "dot"
@@ -8438,9 +8443,9 @@ proc cc_collect_inits(ast: [List]) {
     if cc_in_repl and cc_current_prefix == "" { return none }
     for s in cc_made_at_top(ast, "class") {
         if has_key(cc_given_names, s[1]) { continue }
-        alloc takes: Bool | [Int] := false
+        alloc takes: Bool | List := false
         for m in s[5] {
-            if m[0] == "init" { takes := [length(m[1]), length(m) > 4 and m[4] != false ? length(m[4][2]) : 0] }
+            if m[0] == "init" { takes := [length(m[1]), length(m) > 4 and m[4] != false ? length(m[4][2]) : 0, m[1]] }
         }
         cc_class_inits[cc_mangle(s[1])] := [takes, s[2] == false]
     }
@@ -8462,6 +8467,7 @@ proc cc_class_named(node: List): Bool | String {
 
 proc cc_set_arity(mangled: String, params: [String], sig: Bool | List) {
     cc_proc_arity[mangled] := length(params)
+    cc_proc_params[mangled] := params
     if sig != false and length(sig[2]) > 0 {
         cc_proc_defaults[mangled] := sig[2]
     }
@@ -8698,6 +8704,7 @@ proc cc_collect_assigns_expr(node: List, assigned: {Bool}): Bool {
         cc_collect_assigns_expr(node[1], assigned)
         return false
     }
+    if kind == "named" { return cc_collect_assigns_expr(node[2], assigned) }
     if kind == "dot" {
         cc_collect_assigns_expr(node[1], assigned)
         return false
@@ -10225,7 +10232,7 @@ proc cover_into(file: String, std: Bool) {
 proc covered_points(): [List] { return cc_cover_points }
 
 # A declaration is no statement that a test could miss.
-alloc CC_NOT_COVERED := freeze({"block": true, "func": true, "pass_on": true, "class": true, "type": true, "import": true})
+alloc CC_NOT_COVERED := freeze({"block": true, "func": true, "pass_on": true, "pass_from": true, "class": true, "type": true, "import": true})
 
 proc cc_cover(stmt: List) {
     if has_key(CC_NOT_COVERED, stmt[0]) or cc_current_file[:1] == "<" { return none }
@@ -10803,6 +10810,7 @@ proc cc_compile_class(stmt: List): Bool {
     alloc init_raw_var := ""
     alloc init_params := []
     alloc init_defaults := 0
+    alloc init_sig := false
     alloc init_line := line
     alloc mi := 0
     alloc mn := length(inst_methods)
@@ -10835,7 +10843,8 @@ proc cc_compile_class(stmt: List): Bool {
             has_init := true
             init_raw_var := raw_var
             init_params := m_params
-            init_defaults := length(im) > 4 ? length(im[4][2]) : 0
+            init_sig := length(im) > 4 ? im[4] : false
+            init_defaults := init_sig == false ? 0 : length(init_sig[2])
             init_line := m_line
         } else {
             cc_emit(["STORE_ATTR", m_name])
@@ -10899,7 +10908,8 @@ proc cc_compile_class(stmt: List): Bool {
         alloc ci := 0
         alloc cn := length(init_params)
         loop ci < cn {
-            alloc cpnm := "__p_" + ci
+            # (`_` can stand there several times)
+            alloc cpnm: String := init_params[ci] == "_" ? "__p_" + ci : init_params[ci]
             append(new_params, cpnm)
             append(init_call_args, ["id", cpnm, init_line])
             ci := ci + 1
@@ -10912,6 +10922,7 @@ proc cc_compile_class(stmt: List): Bool {
         cc_current_line := init_line
         cc_emit(["LOAD", cc_resolve_load(cls_name)])
         alloc maker := cc_compile_named_closure(cls_procs + "_n$" + cls_name + "$new", new_params, new_body, init_line, false, "")
+        cc_note_proc(maker, false, ["__t_cls"] + init_params, init_sig, "", init_line, cc_pending_funcs[-1])
         # With fewer arguments the init works out the rest.
         for given in length(new_params) - init_defaults..length(new_params) {
             new_body[1][1][1][2] := init_call_args[0:given]
@@ -11624,6 +11635,15 @@ proc compile_stmt(stmt: List): Bool {
         }
         return false
     }
+    if kind == "pass_from" {
+        # A default value in the middle, in what cc_make_version makes: from a proc of its own.
+        if stmt[2] != false { cc_emit(["LOAD", stmt[2] + "$"]) }
+        for param in stmt[3] { cc_emit(["LOAD", cc_resolve_load(param)]) }
+        cc_emit(stmt[2] == false ? ["CALL", stmt[1] + "$" + stmt[4]] : ["CALL_VALUE", stmt[4]])
+        cc_declare_local(stmt[5])
+        cc_emit(["STORE_LOCAL", cc_resolve_store(stmt[5])])
+        return false
+    }
     if kind == "return" {
         # `return` only means something inside a proc. At top level
         # there is no frame to return to; this used to compile anyway
@@ -11634,7 +11654,14 @@ proc compile_stmt(stmt: List): Bool {
         }
         alloc expr := stmt[1]
         cc_current_line := cc_node_line(expr)
-        if expr[0] == "call" and expr[1][0] == "id" {
+        if expr[0] == "call" and cc_has_names(expr[2]) {
+            expr := cc_put_in_place(expr)
+            if expr[0] == "call" and cc_has_names(expr[2]) and cc_try_depth == 0 and length(cc_finally_stack) == 0 {
+                alloc key := cc_proc_called(expr)
+                if key != false and cc_result_fits(key, expr[1][0] == "id") { return cc_call_by_names(expr, "TCALL") }
+            }
+        }
+        if expr[0] == "call" and cc_has_names(expr[2]) == false and expr[1][0] == "id" {
             alloc cname := expr[1][1]
             alloc rk := cc_raise_kind(cname)
             if rk != -1 { return compile_raise(cname, rk, expr[2]) }
@@ -11654,7 +11681,7 @@ proc compile_stmt(stmt: List): Bool {
                 return false
             }
         }
-        if expr[0] == "call" and cc_try_depth == 0 and length(cc_finally_stack) == 0 {
+        if expr[0] == "call" and cc_has_names(expr[2]) == false and cc_try_depth == 0 and length(cc_finally_stack) == 0 {
             alloc static_tcall := cc_resolve_static_import_call(expr[1], length(expr[2]))
             if static_tcall != false and cc_result_fits(static_tcall, false) {
                 alloc target := cc_compile_args(expr[2], static_tcall)
@@ -12185,6 +12212,7 @@ proc compile_function_body(params: [String], body: List, sig: Bool | List, name:
 alloc cc_waiting := []
 
 proc cc_compile_shorter(mangled: String, nested: Bool | String, params: [String], sig: Bool | List, shown: String, line: Int): Bool {
+    cc_note_proc(mangled, nested, params, sig, shown, line, false)
     if sig == false or length(sig[2]) == 0 { return false }
     alloc all := length(params)
     alloc least := all - length(sig[2])
@@ -12256,6 +12284,343 @@ proc cc_compile_args(args: [List], target: Bool | String): Bool | String {
     for value in values { compile_expr(value) }
     for i in from..length(cc_lines) { cc_lines[i] := [cc_current_file_idx, cc_current_line] }
     return target
+}
+
+# --- Arguments with names -----------------------------------------------------
+#
+# f(1, width: 3), docs/adr/0086. Where the compiler knows the proc, it puts the arguments in
+# their places and nothing is left of the names. Otherwise what is called is found out as
+# the program runs, and the call says which names it has: behind the number of
+# arguments, in the bits above the 16 lowest, stands the number of the names, and each
+# proc that can take them has a version f$N for that number N, as it has f$1 for calls with fewer
+# arguments. Back ends look for either in the same way. The names themselves are the
+# parameters of a proc __omg_names_K that nobody calls, for what is said about a call that no version fits.
+#
+# A default value that is not simply written out may have to be worked out on its own: that is
+# the version "f$N" for the name "=height", which takes the parameters before that one.
+
+alloc cc_name_numbers := {}        # "width,height" -> its number
+alloc cc_shapes := {}              # N -> the names, of calls that look for what they call
+alloc cc_shapes_done := {}         # those for which the versions of all procs are made
+alloc cc_versions_wanted := {}     # f$N -> true, of calls that know what they call
+alloc cc_procs_noted := {}         # what cc_note_proc was told, by the name of the proc
+alloc cc_default_procs := {}       # f$N for "=height" -> what cc_pending_funcs gets if it is needed
+
+proc cc_has_names(args: [List]): Bool { return length(args) > 0 and args[-1][0] == "named" }
+
+proc cc_plain_args(args: [List]): [List] { return [arg[0] == "named" ? arg[2] : arg for arg in args] }
+
+proc cc_number_of(names: String): Int {
+    if has_key(cc_name_numbers, names) == false {
+        if length(cc_name_numbers) >= 32000 { panic("SyntaxError: there are too many different calls with names in one program") }
+        cc_name_numbers[names] := length(cc_name_numbers) + 1
+    }
+    return cc_name_numbers[names] << 16
+}
+
+# The values of a call that looks for what it calls, onto the stack. Gives the number for the call.
+proc cc_compile_values(args: [List]): Int {
+    for arg in args { compile_expr(arg[0] == "named" ? arg[2] : arg) }
+    if cc_has_names(args) == false { return length(args) }
+    alloc names := [arg[1] for arg in args if arg[0] == "named"]
+    alloc number := length(args) | cc_number_of(list_join(names, ","))
+    cc_shapes["" + number] := names
+    return number
+}
+
+# The key of the proc that a call calls for certain, or false.
+proc cc_proc_called(node: List): Bool | String {
+    alloc callee := node[1]
+    if callee[0] == "dot" { return cc_resolve_static_import_call(callee, length(node[2])) }
+    if callee[0] != "id" { return false }
+    alloc name := callee[1]
+    if cc_lookup_comp_var(name) != false or cc_calls_value(name) { return false }
+    alloc key := cc_resolve_call_name(name)
+    return cc_lookup_proc_arity(key) == -1 ? false : key
+}
+
+proc cc_note_names(what: String, place: Int, name: String) {
+    append(cc_unknown, [what, "COUNT", cc_current_file, place, name, false, cc_tree])
+}
+
+proc cc_note_built_in(name: String, args: [List]) {
+    alloc first := [arg for arg in args if arg[0] == "named"][0]
+    cc_note_names("'" + name + "' is built in and takes its arguments by their place, not by the name '" + first[1] + "'", first[3], first[1])
+}
+
+# The parameters that callers of a class of this file give, [names, default values], as its
+# `init` has them; false when that cannot be told here.
+proc cc_params_of_class(name: String): Bool | [List] {
+    loop true {
+        if cc_in_repl or has_key(cc_top_class_names, name) == false or has_key(cc_given_names, name) { return false }
+        alloc node := cc_top_class_names[name]
+        for member in node[4] + node[6] { if member[0] == "__call__" { return false } }
+        for method in node[5] {
+            if method[0] == "init" { return [method[1], length(method) > 4 ? method[4][2] : []] }
+        }
+        if node[2] == false { return [[], []] }
+        if node[2][0] != "id" { return false }
+        name := node[2][1]
+    }
+}
+
+# A call with names as one without, where the compiler knows whose parameters they are; as it is
+# where it does not. When the arguments stand in another order than the parameters, their values are
+# worked out here, one after the other, and the call takes them from variables.
+proc cc_put_in_place(node: List): List {
+    alloc callee := node[1]
+    alloc args := node[2]
+    alloc line := cc_node_line(node)
+    alloc name := callee[0] == "id" ? callee[1] : callee[0] == "dot" and callee[1][0] == "id" ? callee[1][1] + "." + callee[2] : ""
+    alloc plain := ["call", callee, cc_plain_args(args), line]
+    alloc params := []
+    alloc defaults := []
+    alloc is_class := false
+    alloc key := cc_proc_called(node)
+    if callee[0] == "id" and key == false {
+        if cc_raise_kind(name) != -1 or cc_calls_builtin(name) {
+            cc_note_built_in(name, args)
+            return ["list", plain[2], line]
+        }
+        if cc_lookup_comp_var(name) != false { return node }
+        if cc_calls_value(name) == false { return plain }           # nothing declares it, which is said there
+        key := cc_enclosing_nested_key(name)
+        if key == false {
+            if cc_in_function_scope(name) { return node }
+            alloc known := cc_params_of_class(name)
+            if known == false { return node }
+            params := known[0]
+            defaults := known[1]
+            is_class := true
+        }
+    }
+    if key != false {
+        if cc_takes(key, length(args)) == false { return plain }    # that is said there, too
+        params := cc_proc_params[key]
+        if has_key(cc_proc_defaults, key) { defaults := cc_proc_defaults[key] }
+    } elif is_class == false {
+        return node
+    }
+    alloc least := length(params) - length(defaults)
+    alloc by := cc_find_places(name, params, least, args, is_class, cc_node_line(node))
+    if type_of(by) != 5 { return is_class ? node : plain }
+    # Up to the last one that is given: is there a value for each, and do they come in this order?
+    alloc behind := 0
+    for i in 0..length(params) { if by[i] >= 0 { behind := i + 1 } }
+    alloc before := -1
+    alloc in_order := true
+    for i in 0..behind {
+        if by[i] < 0 {
+            if cc_is_literal(defaults[i - least]) == false { return node }
+        } else {
+            if by[i] < before { in_order := false }
+            before := by[i]
+        }
+    }
+    alloc values := plain[2]
+    if in_order == false {
+        for i in 0..length(values) {
+            if cc_is_literal(values[i]) { continue }
+            compile_expr(values[i])
+            alloc held := "__arg_" + cc_next_tmp()
+            cc_declare_local(held)
+            cc_emit(["STORE_LOCAL", cc_resolve_store(held)])
+            values[i] := ["held", held, cc_node_line(values[i])]
+        }
+    }
+    return ["call", callee, [by[i] < 0 ? cc_literal_at(defaults[i - least], line) : values[by[i]] for i in 0..behind], line]
+}
+
+# A value that is written out, as if it stood at that place.
+proc cc_literal_at(node: List, place: Int): List {
+    if node[0] == "unary" { return ["unary", node[1], cc_literal_at(node[2], place), place] }
+    return node[0:length(node) - 1] + [place]
+}
+
+# Which argument each parameter gets, -1 for one that is left out. False if that does not
+# work out, which is told unless `quiet`.
+proc cc_find_places(name: String, params: [String], least: Int, args: [List], quiet: Bool, place: Int): Bool | [Int] {
+    alloc by := list_repeat(-1, length(params))
+    for i in 0..length(args) {
+        alloc arg := args[i]
+        alloc at := i
+        if arg[0] == "named" {
+            at := 0
+            loop at < length(params) and params[at] != arg[1] { at := at + 1 }
+        }
+        if at >= length(params) {
+            alloc meant := quiet ? "" : cc_nearest(arg[1], [{p: true for p in params if p[0] != "_"}])
+            if quiet == false {
+                cc_note_names("'" + name + "' has no parameter '" + arg[1] + "'" + (meant == "" ? "" : " (did you mean '" + meant + "'?)"), arg[3], arg[1])
+            }
+            return false
+        }
+        if by[at] >= 0 {
+            if quiet == false { cc_note_names("'" + name + "' gets two values for '" + arg[1] + "', the first one by its place", arg[3], arg[1]) }
+            return false
+        }
+        by[at] := i
+    }
+    for i in 0..least {
+        if by[i] < 0 {
+            if quiet == false { cc_note_names("'" + name + "' gets no value for '" + params[i] + "'", place, name) }
+            return false
+        }
+    }
+    return by
+}
+
+# A call that still has names. `how` is "TCALL" where nothing is to be done behind it and the
+# proc is known.
+proc cc_call_by_names(node: List, how: String): Bool {
+    alloc callee := node[1]
+    alloc args := node[2]
+    alloc key := cc_proc_called(node)
+    if key != false {
+        for arg in args { compile_expr(arg[0] == "named" ? arg[2] : arg) }
+        alloc names := [arg[1] for arg in args if arg[0] == "named"]
+        alloc number := length(args) | cc_number_of(list_join(names, ","))
+        cc_versions_wanted[key + "$" + number] := [key, number, names]
+        cc_current_line := cc_node_line(node)
+        cc_emit([how, key + "$" + number])
+        return false
+    }
+    alloc cls := cc_class_named(callee)
+    if cls != false { cc_note_object_made(callee[0] == "id" ? callee[1] : callee[1][1] + "." + callee[2], cls, args, cc_node_line(node)) }
+    if callee[0] == "dot" {
+        cc_check_member(callee)
+        compile_expr(callee[1])
+    } else {
+        compile_expr(callee)
+    }
+    alloc number := cc_compile_values(args)
+    cc_current_line := cc_node_line(node)
+    cc_emit(callee[0] == "dot" ? ["CALL_METHOD", [callee[2], number]] : ["CALL_VALUE", number])
+    return false
+}
+
+# Remember what a version of the proc needs to know. `maker` is what makes the objects of a class, as in
+# cc_pending_funcs, with the parameters and default values of the `init`; else false.
+proc cc_note_proc(mangled: String, nested: Bool | String, params: [String], sig: Bool | List, shown: String, line: Int, maker: Bool | List) {
+    cc_procs_noted[mangled] := [nested, params, sig, shown, line, cc_current_file_idx, maker, cc_current_file]
+    if sig == false or maker != false { return none }
+    alloc least := length(params) - length(sig[2])
+    for i in least..length(params) {
+        alloc value := sig[2][i - least]
+        if cc_is_literal(value) { continue }
+        alloc ran := length(cc_pending_funcs)
+        alloc before := params[0:i]
+        alloc names := {}
+        for j in i..length(params) { names[params[j]] := true }
+        append(cc_waiting, [length(cc_local_scopes), names])
+        alloc at := cc_node_line(value)
+        alloc made := compile_function_body(before, ["block", [["return", value, at]], line], [{name: type for name, type in sig[0] if name in before}, false, []], shown)
+        list_pop(cc_waiting)
+        cc_default_procs[mangled + "$" + (i | cc_number_of("=" + params[i]))] := cc_pending_funcs[ran:] + [[mangled + "$" + (i | cc_number_of("=" + params[i])), before, made[0], made[1], cc_current_file_idx]]
+        cc_pending_funcs := cc_pending_funcs[0:ran]
+    }
+}
+
+# Does the proc take its object, or its class, as the first parameter?
+proc cc_takes_object(mangled: String): Bool {
+    alloc at := str_find(mangled, "__cls_")
+    if at < 0 { return false }
+    alloc a := str_find(mangled, "$", at)
+    return a > 0 and mangled[a - 1] != "s"
+}
+
+# At the end of the program: the versions that its calls with names can meet.
+proc cc_make_versions() {
+    if length(cc_shapes) == 0 and length(cc_versions_wanted) == 0 { return none }
+    alloc saved_file := cc_current_file
+    alloc saved_idx := cc_current_file_idx
+    alloc saved_line := cc_current_line
+    alloc saved_cover := cc_cover_file
+    cc_cover_file := ""
+    for version, what in cc_versions_wanted { cc_make_version(what[0], what[1], what[2]) }
+    for key, names in cc_shapes {
+        alloc number := int(key)
+        for mangled in dict_keys(cc_procs_noted) {
+            if str_find(mangled, "__omg_") < 0 { cc_make_version(mangled, cc_takes_object(mangled) ? number + 1 : number, names) }
+        }
+        alloc said := "__omg_names_" + (number >> 16)
+        if has_key(cc_shapes_done, said) == false {
+            cc_shapes_done[said] := true
+            append(cc_pending_funcs, [said, names, [["PUSH_NONE", false], ["RET", false]], [[0, 0], [0, 0]], 0])
+        }
+    }
+    cc_current_file := saved_file
+    cc_current_file_idx := saved_idx
+    cc_current_line := saved_line
+    cc_cover_file := saved_cover
+}
+
+# The version of a proc for calls with `names`, if it can take them.
+proc cc_make_version(mangled: String, number: Int, names: [String]) {
+    alloc version := mangled + "$" + number
+    if has_key(cc_shapes_done, version) or has_key(cc_procs_noted, mangled) == false { return none }
+    alloc [nested, params, sig, shown, line, file_idx, maker, file] := cc_procs_noted[mangled]
+    alloc by_place := (number & 65535) - length(names)
+    alloc least := length(params) - (sig == false ? 0 : length(sig[2]))
+    if by_place < 0 or by_place > length(params) { return none }
+    alloc given := {}
+    for i in 0..by_place { given[params[i]] := true }
+    for name in names {
+        if has_key(given, name) or not name in params { return none }
+        given[name] := true
+    }
+    for i in 0..least { if has_key(given, params[i]) == false { return none } }
+    cc_shapes_done[version] := true
+    cc_current_file := file
+    cc_current_file_idx := file_idx
+    cc_current_line := line
+    alloc takes := params[0:by_place] + names
+    if maker != false {
+        cc_make_maker(version, number, takes, maker)
+        return none
+    }
+    alloc stmts := []
+    for i in least..length(params) {
+        if has_key(given, params[i]) { continue }
+        alloc value := sig[2][i - least]
+        if cc_is_literal(value) {
+            append(stmts, ["decl", params[i], value, cc_node_line(value)])
+        } else {
+            alloc from := i | cc_number_of("=" + params[i])
+            append(stmts, ["pass_from", mangled, nested, params[0:i], from, params[i], line])
+            if has_key(cc_default_procs, mangled + "$" + from) {
+                cc_pending_funcs := cc_pending_funcs + cc_default_procs[mangled + "$" + from]
+                dict_delete(cc_default_procs, mangled + "$" + from)
+            }
+        }
+    }
+    append(stmts, ["pass_on", mangled, nested, params, line])
+    alloc made := compile_function_body(takes, ["block", stmts, line], false, shown)
+    append(cc_pending_funcs, [version, takes, made[0], made[1], file_idx])
+}
+
+# What makes an object and gets its arguments by names hands them on to the `init`, which has a
+# version for them as well: the same instructions, with other parameters.
+proc cc_make_maker(version: String, number: Int, takes: [String], maker: List) {
+    alloc code := []
+    alloc lines := []
+    alloc many := length(maker[1]) - 1
+    for i in 0..length(maker[2]) {
+        alloc instr := maker[2][i]
+        if instr[0] == "CALL_VALUE" {
+            # The values were put there one by one.
+            code := code[0:length(code) - many]
+            lines := lines[0:length(lines) - many]
+            for name in takes[1:] {
+                append(code, ["LOAD", name])
+                append(lines, maker[3][i])
+            }
+            instr := ["CALL_VALUE", number]
+        }
+        append(code, instr)
+        append(lines, maker[3][i])
+    }
+    append(cc_pending_funcs, [version, takes, code, lines, maker[4]])
 }
 
 # Rebase a function body's jump targets so they land at absolute PCs after
@@ -12550,6 +12915,14 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
         for name in dict_keys(CC_OPERATOR_METHODS) { cc_operators[name] := true }
     }
     cc_helpers := {}
+    if cc_in_repl == false {
+        cc_name_numbers := {}
+        cc_shapes := {}
+        cc_shapes_done := {}
+        cc_procs_noted := {}
+        cc_default_procs := {}
+    }
+    cc_versions_wanted := {}
     cc_yields := cc_in_repl or cc_meets_generators(file)
     if cc_yields { cc_operators["__iter__"] := true }
     cc_method_ctx := [false, false, false]
@@ -12574,6 +12947,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     cc_class_inits := {}
     cc_class_above := false
     cc_objects_made := []
+    cc_proc_params := {}
     # Everything below is per-compilation state too. Leaving it set
     # leaked one compile into the next when the compiler is used as a
     # library (the REPL): `alloc x` in a second turn was rejected as
@@ -12651,6 +13025,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     if cc_need_format_helper {
         cc_emit_text_helper(CC_FORMAT_HELPER)
     }
+    cc_make_versions()
     alloc class_code := cc_yields ? cc_make_generator_class(top_scope) : []
     alloc pre_code := cc_make_builtin_values(top_scope) + cc_make_interfaces()      # what the program begins with
     if length(cc_operators) > 0 and cc_record_asts == false {
@@ -13423,6 +13798,7 @@ proc compile_reset() {
     cc_class_inits := {}
     cc_class_above := false
     cc_objects_made := []
+    cc_proc_params := {}
     cc_nested_procs := []
     cc_later_decls := []
     cc_own_names := []
@@ -13539,21 +13915,29 @@ alloc chk_tree := []
 # The same for a name that nothing defines, with what was probably meant.
 # In what is never compiled: is it a call with a wrong number of arguments? The rest of the
 # program is asked while its code is made.
-proc chk_count(name: String, got: Int, line: Int) {
+proc chk_count(name: String, args: [List], line: Int) {
     if chk_noting == false or chk_in_function_scope(name) or has_key(chk_left_out_names, name) { return none }
-    if name == "raise" or name == "panic" {
+    alloc got := length(args)
+    if cc_has_names(args) and (cc_raise_kind(name) != -1 or cc_calls_builtin(name)) {
+        cc_note_built_in(name, args)
+    } elif name == "raise" or name == "panic" {
         if got > (name == "raise" ? 2 : 1) { cc_note_count(name, cc_counts_text(name == "raise" ? [0, 1, 2] : [0, 1]), got, line) }
     } elif cc_calls_builtin(name) {
         if cc_builtin_takes(name, got) == false { cc_note_count(name, cc_counts_text(cc_counts_of(name)), got, line) }
     } elif cc_calls_value(name) == false {
-        chk_proc_count(name, cc_resolve_call_name(name), got, line)
+        chk_proc_count(name, cc_resolve_call_name(name), args, line)
     } else {
-        cc_note_object_made(name, cc_class_named(["id", name, line]), got, line)
+        cc_note_object_made(name, cc_class_named(["id", name, line]), args, line)
     }
 }
 
-proc chk_proc_count(name: String, mangled: String, got: Int, line: Int) {
-    if cc_takes_or_unknown(mangled, got) == false { cc_note_count(name, cc_expected(mangled), got, line) }
+proc chk_proc_count(name: String, mangled: String, args: [List], line: Int) {
+    if cc_takes_or_unknown(mangled, length(args)) == false {
+        cc_note_count(name, cc_expected(mangled), length(args), line)
+    } elif cc_has_names(args) and has_key(cc_proc_params, mangled) {
+        alloc params := cc_proc_params[mangled]
+        cc_find_places(name, params, length(params) - length(cc_proc_defaults[mangled] ?? []), args, false, line)
+    }
 }
 
 # What a block that never runs declares itself: a proc in there may take the place of another one.
@@ -13713,6 +14097,7 @@ proc chk_expr(node: List): Bool {
         chk_expr(node[1])
         return false
     }
+    if kind == "named" { return chk_expr(node[2]) }
     if kind == "dot" {
         alloc target := node[1]
         alloc member := node[2]
@@ -13818,7 +14203,7 @@ proc chk_expr(node: List): Bool {
         }
         if callee[0] == "id" {
             alloc cname := callee[1]
-            if str_find(cname, "_omg_") != 0 { chk_count(cname, n, line) }
+            if str_find(cname, "_omg_") != 0 { chk_count(cname, args, line) }
             if cc_is_builtin(cname) or cc_raise_kind(cname) != -1 or cname == "_omg_traceback_of" or chk_is_defined(cname) {
                 return false
             }
@@ -13839,8 +14224,8 @@ proc chk_expr(node: List): Bool {
                     return false
                 }
                 if chk_noting {
-                    if has_key(info[1], member) { chk_proc_count(alias + "." + member, info[0] + member, n, line) }
-                    cc_note_object_made(alias + "." + member, cc_class_named(callee), n, line)
+                    if has_key(info[1], member) { chk_proc_count(alias + "." + member, info[0] + member, args, line) }
+                    cc_note_object_made(alias + "." + member, cc_class_named(callee), args, line)
                 }
             }
             return false

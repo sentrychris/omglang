@@ -492,13 +492,13 @@ emit "shared begins"
 alloc table := {one: 1, two: 2}
 alloc calls := []
 proc count(what) { append(calls, what) return length(calls) }
-class Box { proc init(v) { self.v := v } proc get() { return self.v } }
+class Box { proc init(v) { self.v := v } proc get(times := 1, plus := 0) { return self.v * times + plus } }
 EOF
 cat > "$MANY/first.omg" <<'EOF'
 defer emit label + " ends"
 import "lib/shared.omg" as shared
 alloc label := "first"
-proc main() { return [label, shared.table["two"], shared.count(label), shared.Box(7).get()] }
+proc main() { return [label, shared.table["two"], shared.count(what: label), shared.Box(v: 6).get(plus: 1)] }
 emit main() + args[1:]
 EOF
 cat > "$MANY/second.omg" <<'EOF'
@@ -508,11 +508,11 @@ if length(args) > 0 {
     emit own.name
 }
 import "lib/shared.omg" as shared
-proc late() { return after }
+proc late(_, now := none) { return now ?? after }
 alloc by_name := late
-try { emit late() } except err: UndefinedIdentError { emit "not yet" }
+try { emit late(1) } except err: UndefinedIdentError { emit "not yet" }
 alloc after := [label, shared.count(label), length(args)]
-emit by_name()
+emit by_name(1, now: after)
 exit(3)
 EOF
 cat > "$MANY/third.omg" <<'EOF'
@@ -899,6 +899,28 @@ assert_eq "--disasm of .omg prints the expected listing" \
     "$disasm_expected" "$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/disasm.omg" | tr -d '\r')"
 assert_eq "--disasm of .omgb prints the expected listing" \
     "$disasm_expected" "$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/disasm.omgb" | tr -d '\r')"
+
+# Arguments with names: the number of arguments has the number of the names above it (ADR 86).
+cat > "$TMPDIR_TEST/named.omg" <<'EOF'
+;;;omg
+proc deep(n, half := n // 2, way := "down") {
+    if n == 0 { return way }
+    alloc next := deep
+    return next(n - 1, way: way)
+}
+alloc start := deep
+emit start(way: "up", n: 300000)
+emit start(300000, way: "on")
+EOF
+"$OMG_NATIVE" --compile "$TMPDIR_TEST/named.omg" "$TMPDIR_TEST/named.omgb" >/dev/null
+named_disasm=$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/named.omg" | tr -d '\r')
+assert_contains "--disasm says which names a call has" 'CallValue(2, "way, n")' "$named_disasm"
+assert_eq "also when it reads bytecode" "$named_disasm" "$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/named.omgb" | tr -d '\r')"
+# A call at the end of a proc is one without stack, also where a default value is worked out on the way.
+assert_eq "300,000 calls with names inside each other" "up
+on" "$("$OMG_NATIVE" "$TMPDIR_TEST/named.omg" 2>&1 | tr -d '\r')"
+assert_eq "and on the interpreter" "up
+on" "$("$OMG_NATIVE" --vm "$TMPDIR_TEST/named.omg" 2>&1 | tr -d '\r')"
 
 # === Static module calls in --disasm =====================================
 section "Driver: static module calls"
