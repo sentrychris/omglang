@@ -102,6 +102,7 @@ BESIDE=(
     planned
     tryout
     calculator
+    sheet
     power
     touchpad
     crash
