@@ -74,4 +74,4 @@ assert_contains "a heading with nothing under it is an error" 'nothing under "##
 
 version=$("$OMG_NATIVE" --version | tr -d '\r')
 assert_eq "omg --version is the version that a release is named after" \
-    "omg-native-build: v$(sed -n 's/^alloc VERSION := "\(.*\)"$/\1/p' src/omg.omg | tr -d '\r')" "$version"
+    "omg $(sed -n 's/^alloc VERSION := "\(.*\)"$/\1/p' src/omg.omg | tr -d '\r')" "$version"
