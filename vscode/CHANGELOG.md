@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - Types behind names, parameters and results (`proc add(a: Int): Int`) are
   read, coloured and shown in hovers and signature help. A class in a type

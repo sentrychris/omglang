@@ -46,6 +46,11 @@ and its console alone. A stick for a real PC is built from the source
   started again; that was so in 0.2.0 too. Leaving a network right after choosing it
   no longer ends the service, and an access point that claims a channel that does not
   exist is ignored.
+- `sshd` gives a terminal its settings before the program in it starts. A program
+  that asks for a password could be faster on a busy computer, and what was typed
+  was then shown.
+- On Windows, the browser could read an older value of a cookie, or of something else that
+  pages keep, while another of its windows was removing a file of that store.
 - The screen reader says what a program adds to a line in a terminal once, whenever it
   looks. It could read all of the line again.
 - I12. The installer carries the keyboard that was chosen over to the first
