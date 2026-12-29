@@ -186,11 +186,16 @@ facts x > 0             # assertion: AssertionError when false
 
 Rules:
 
-- `alloc` of a name already declared at the top level of the same file
-  is a SyntaxError. Inside a proc, `alloc` again just rebinds.
-- Two procs of one name at the top level of a file are a SyntaxError too,
-  also in the two branches of an `if`. Put the `if` into the proc, or give
-  the procs two names. Inside a proc, each branch can have its own.
+- At the top level of a file each name is declared once, by `alloc`,
+  `proc`, `class` or `import`. Anything else is a SyntaxError, also in the
+  two branches of an `if`. Put the `if` into the proc, or give the two
+  different names. Inside a proc, `alloc` again just rebinds, and each
+  branch can have a proc of its own.
+- A proc of the top level can be called above the place where it stands.
+  Its name can be read (`h := f`) only below that. `f := other` gives it
+  another value, like that of any variable: every call of `f` in the file
+  means what the name holds then, so `f := memo(f)` works for a proc that
+  calls itself. In a file that does this, `f` holds the proc from the start.
 - `:=` and compound assignment (`+=`, etc.) to a name that was never
   declared raise UndefinedIdentError when they run. For `a[i] += v` and
   `a.k += v`, the base object and index are evaluated once.
@@ -410,7 +415,7 @@ Bool against an Int and raises TypeError.
 - `return f(x)` to a top-level proc — or to an exported proc of a
   static import alias (`return m.f(x)`) — outside a `try` is a real
   tail call in the VM, machine code and C (unbounded depth); not in
-  JavaScript.
+  JavaScript, and not when the file gives `f` another value somewhere.
 
 The closure-object pattern is still widely used across the repository
 for lightweight encapsulation (state in locals, methods as nested procs,
@@ -613,6 +618,9 @@ emit shapes.area(3)
   only when it is reached, and an import further down does not run it
   then: of its names only the procs are there. Import what several places
   need at the top.
+- The two branches of an `if` cannot import two files under one name, which
+  would declare it twice. Import both, and choose one:
+  `alloc sys := WINDOWS ? a : b`.
 - The alias is a frozen dict built at the import site: each top-level
   proc, class and `alloc` as a **snapshot of its value at import time**. A module global that is
   later reassigned is not seen through `m.value`; export a getter proc,
