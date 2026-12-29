@@ -767,6 +767,27 @@ else
         "rounds 3000 faults 0" "$old_out"
 fi
 
+# === Hubs of USB ============================================================
+section "OMG-OS: hubs of USB 2 and USB 3"
+
+# A hub is imitated, whose devices come and go at any moment, and some have no link.
+{
+    cat tests/raw/lib.omg tests/os/usb_around.omg
+    grep -h '^alloc \(U[DR]_\|USB_\|HUB_\|LINK_\|HC_\|TRB_\|usb_hub_\)' tools/os/kernel/usb.omg tools/os/kernel/xhci.omg
+    sed -nE '/^proc usb_(is_fast|hub_[a-z]*)\(/,/^}/p' tools/os/kernel/usb.omg
+    cat tests/os/usb_hub.omg
+} > "$OS_W/usb_hub.omg"
+hub_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/usb_hub.omg" "$OS_W/usb_hub" 2>&1)
+if [ "$(file_magic "$OS_W/usb_hub")" != 7f454c46 ]; then
+    fail "tests/os/usb_hub.omg builds" "$hub_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/usb_hub.omg builds (not run here)"
+else
+    hub_out=$("$OS_W/usb_hub" 20000 1 2>&1)
+    assert_contains "every device that works is there once, whatever is pulled out meanwhile" \
+        "rounds 20000 faults 0" "$hub_out"
+fi
+
 # === Disks behind Intel's VMD ===============================================
 section "OMG-OS: what is behind a VMD"
 

@@ -14,8 +14,11 @@
 #
 # Hubs are asked for news four times a second. They could tell by themselves,
 # through an endpoint of their own, but the asking has to work anyway. A hub for
-# USB 3 is also one for USB 2, where all keyboards and mice are; its other half
-# is left alone.
+# USB 3 is two hubs in one case: its half for USB 2 has all keyboards and mice, the
+# other one everything fast. That one has ports that get ready by themselves, a few
+# more things to say about them (Universal Serial Bus 3.2, chapter 10), and wants to
+# know how many hubs there are before it. A device that does not get along with it
+# can do so with the other half, once the port for USB 3 is switched off.
 
 # === Requests ===============================================================
 
@@ -25,25 +28,35 @@ alloc UR_SET           := 3
 alloc UR_DESCRIPTOR    := 6
 alloc UR_CONFIGURE     := 9
 alloc UR_SET_SETTING   := 11            # of an interface
+alloc UR_HUB_DEPTH     := 12
 
 alloc UD_TYPE_DEVICE   := 0x0100
 alloc UD_TYPE_CONFIG   := 0x0200
 alloc UD_TYPE_STRING   := 0x0300
 alloc UD_TYPE_HUB      := 0x2900
+alloc UD_TYPE_HUB_3    := 0x2A00        # one for USB 3
 
 alloc HUB_RESET        := 4
+alloc HUB_LINK         := 5             # USB 3: the state of the link, with LINK_* above the port
 alloc HUB_POWER        := 8
+alloc HUB_WARM_RESET   := 28            # USB 3: when nothing else helps
 alloc HUB_CONNECTED    := 0x0001
 alloc HUB_ENABLED      := 0x0002
 alloc HUB_LOW_SPEED    := 0x0200
 alloc HUB_HIGH_SPEED   := 0x0400
 alloc HUB_CONN_CHANGE  := 0x00010000
 alloc HUB_RESET_DONE   := 0x00100000
+alloc HUB_WARM_DONE    := 0x00200000    # USB 3
+alloc LINK_OFF         := 4             # bits 5 to 8 of the state, with USB 3
+alloc LINK_DETECT      := 5             # nobody is there, or not yet
+alloc LINK_INACTIVE    := 6             # there is somebody, and no way to talk
+alloc LINK_COMPLIANCE  := 10            # or somebody who takes this for a test
 
 # What xHCI calls the speeds.
 alloc USB_FULL         := 1
 alloc USB_LOW          := 2
 alloc USB_HIGH         := 3
+alloc USB_SUPER        := 4
 
 # === Records ================================================================
 
@@ -64,7 +77,7 @@ alloc UD_VENDOR        := 128
 alloc UD_PRODUCT       := 136
 alloc UD_KIND          := 144
 alloc UD_HUB_PORTS     := 152           # how many ports, if it is a hub
-alloc UD_PORT_DEV      := 160           # table: the device at each of them
+alloc UD_PORT_DEV      := 160           # table: the device at each of them, and from 16 on: usb_hub_again
 alloc UD_ENDPOINTS     := 168           # what usb_hid.omg reads from
 alloc UD_NAME          := 176           # 48 bytes with the NUL
 alloc UD_FAILED        := 224           # interfaces that should work but do not
@@ -529,10 +542,14 @@ proc usb_take_interfaces(dev, config, length) {
     return 0
 }
 
+proc usb_is_fast(dev) { return __peek64(dev + UD_SPEED) > USB_HIGH }
+
 proc usb_hub_start(dev) {
     alloc hc := __peek64(dev + UD_HC)
     alloc buf := __peek64(hc + HC_BUF) + USB_ANSWER
-    if usb_control(dev, 0xA0, UR_DESCRIPTOR, UD_TYPE_HUB, 0, 9, buf) < 7 {
+    alloc fast := usb_is_fast(dev)
+    if fast != 0 and usb_control(dev, 0x20, UR_HUB_DEPTH, __peek64(dev + UD_DEPTH), 0, 0, 0) < 0 { return 0 }
+    if usb_control(dev, 0xA0, UR_DESCRIPTOR, fast != 0 ? UD_TYPE_HUB_3 : UD_TYPE_HUB, 0, fast != 0 ? 12 : 9, buf) < 7 {
         return 0
     }
     alloc ports := __peek8(buf + 2)
@@ -551,7 +568,7 @@ proc usb_hub_start(dev) {
     if usb_input_give(dev, TRB_CONFIGURE, 1) == 0 {
         return 0
     }
-    __poke64(dev + UD_PORT_DEV, kcalloc(16 * 8))
+    __poke64(dev + UD_PORT_DEV, kcalloc(48 * 8))
     if __peek64(dev + UD_PORT_DEV) == 0 {
         return 0
     }
@@ -643,7 +660,7 @@ proc usb_configure(dev) {
     __poke64(dev + UD_CONFIG_NUMBER, __peek8(buf + 5))
     if cls == 9 {
         uf_drives_class(dev, buf, length, 9, UF_HUB)
-        if __peek64(dev + UD_SPEED) <= USB_HIGH and __peek64(dev + UD_DEPTH) < 5 {
+        if __peek64(dev + UD_DEPTH) < 5 {
             return usb_hub_start(dev)
         }
         return 1
@@ -792,6 +809,8 @@ proc usb_root_port(hc, n) {
     return 1
 }
 
+alloc usb_hub_moved    := 0             # a plug was seen to go in or out
+
 # The state of a hub's port, with what changed in the upper half, or -1.
 proc usb_hub_state(hub, n) {
     alloc buf := __peek64(__peek64(hub + UD_HC) + HC_BUF) + USB_ANSWER
@@ -799,37 +818,69 @@ proc usb_hub_state(hub, n) {
         return -1
     }
     alloc state := __peek32(buf)
+    if (state & HUB_CONN_CHANGE) != 0 { usb_hub_moved := 1 }
     alloc i := 0
-    loop i < 5 {
+    loop i < (usb_is_fast(hub) != 0 ? 8 : 5) {
         if (state & (0x10000 << i)) != 0 {
-            usb_control(hub, 0x23, UR_CLEAR, 16 + i, n, 0, 0)
+            # The number of the change. Those of USB 3 have others from the sixth on.
+            usb_control(hub, 0x23, UR_CLEAR, i < 5 ? 16 + i : i == 5 ? 29 : 19 + i, n, 0, 0)
         }
         i += 1
     }
     return state
 }
 
-# Returns the port's state after the reset, or 0 when it did not work.
-proc usb_hub_reset(hub, n) {
-    if usb_control(hub, 0x23, UR_SET, HUB_RESET, n, 0, 0) < 0 {
+proc usb_hub_link(state) { return __lsr(state, 5) & 15 }
+
+# With USB 3: whether only the strongest reset gets the port out of its state.
+proc usb_hub_stuck(state) {
+    alloc link := usb_hub_link(state)
+    return link == LINK_INACTIVE or link == LINK_COMPLIANCE
+}
+
+# Returns the port's state after the reset, or 0 when it did not work. With USB 3 there is a
+# stronger one, `warm`, which begins with the electricity. The hub may say that it is done
+# before the two have found each other again. That takes half a second at most, and a device
+# that is still there is seen much sooner.
+proc usb_hub_reset(hub, n, warm) {
+    if usb_control(hub, 0x23, UR_SET, warm != 0 ? HUB_WARM_RESET : HUB_RESET, n, 0, 0) < 0 {
         return 0
     }
-    alloc looks := 50
+    alloc fast := usb_is_fast(hub)
+    alloc done := 0
+    alloc nobody := 0
+    alloc looks := fast != 0 ? 60 : 50
     loop looks > 0 {
         usb_sleep(2)
         alloc state := usb_hub_state(hub, n)
         if state < 0 {
             return 0
         }
-        if (state & HUB_RESET_DONE) != 0 {
+        if (state & HUB_RESET_DONE) != 0 or (warm != 0 and (state & HUB_WARM_DONE) != 0) { done := 1 }
+        if done != 0 {
             if (state & (HUB_CONNECTED | HUB_ENABLED)) == (HUB_CONNECTED | HUB_ENABLED) {
                 return state
             }
-            return 0
+            nobody := usb_hub_link(state) == LINK_DETECT ? nobody + 1 : 0
+            if nobody > 10 { usb_hub_moved := 1 }           # it was pulled out
+            if fast == 0 or usb_hub_stuck(state) != 0 or nobody > 10 { return 0 }
         }
         looks -= 1
     }
     return 0
+}
+
+# Whether a port whose device did not work is to be looked at again. Another one may have come
+# meanwhile, which has not had its tries. But there are some that seem to go and come whenever
+# they are reset, and links that come to no end, so that is believed a few times only.
+# `at` is the port's place in the hub's table.
+proc usb_hub_again(at) {
+    alloc count := at + 16 * 8
+    alloc last := at + 32 * 8
+    alloc n := pit_ticks - __peek64(last) > USB_FAILS_TICKS ? 0 : __peek64(count)
+    __poke64(last, pit_ticks)
+    __poke64(count, n < USB_FAILS_MOST ? n + 1 : 0)
+    return n < USB_FAILS_MOST
 }
 
 proc usb_hub_port(hub, n) {
@@ -844,29 +895,46 @@ proc usb_hub_port(hub, n) {
         usb_detach(__peek64(at))
         __poke64(at, 0)
     }
-    if __peek64(at) != 0 or (state & HUB_CONNECTED) == 0 {
+    alloc fast := usb_is_fast(hub)
+    # The port does not say that somebody is there when they do not get along.
+    alloc stuck := fast != 0 and usb_hub_stuck(state)
+    if __peek64(at) != 0 or ((state & HUB_CONNECTED) == 0 and stuck == 0) {
         return 0
     }
     usb_sleep(10)
+    usb_hub_moved := 0
     alloc dev := 0
     alloc tries := USB_TRIES
     loop tries > 0 and dev == 0 and __peek64(hc + HC_DEAD) == 0 {
         tries -= 1
-        state := usb_hub_reset(hub, n)
+        state := usb_hub_reset(hub, n, fast != 0 and (stuck != 0 or tries < USB_TRIES - 1))
         if state != 0 {
-            alloc speed := USB_FULL
-            if (state & HUB_LOW_SPEED) != 0 { speed := USB_LOW }
-            if (state & HUB_HIGH_SPEED) != 0 { speed := USB_HIGH }
+            alloc speed := fast != 0 ? USB_SUPER : USB_FULL
+            if fast == 0 and (state & HUB_LOW_SPEED) != 0 { speed := USB_LOW }
+            if fast == 0 and (state & HUB_HIGH_SPEED) != 0 { speed := USB_HIGH }
             usb_sleep(5)
             dev := usb_attach(hc, root, hub, n, speed, tries)
         }
     }
     if dev == 0 {
         state := usb_hub_state(hub, n)
-        if state < 0 or (state & HUB_CONNECTED) == 0 {
+        if state < 0 { return 0 }
+        alloc unsure := usb_hub_moved
+        if (state & HUB_CONNECTED) == 0 and (fast == 0 or usb_hub_stuck(state) == 0) {
+            if stuck == 0 and (fast == 0 or usb_hub_link(state) == LINK_DETECT) { return 0 }   # pulled out
+            unsure := 1
+        }
+        if unsure != 0 and usb_hub_again(at) != 0 { return 0 }
+        if fast != 0 {
+            # It goes to the half for USB 2 then. The port stays off until the hub is plugged in
+            # again, so what comes there later is slower, but works.
+            usb_control(hub, 0x23, UR_SET, HUB_LINK, n | LINK_OFF << 8, 0, 0)
+            usb_refuse(hc, root, " behind a hub does not work with USB 3")
             return 0
         }
         dev := usb_refuse(hc, root, " behind a hub does not work")
+    } else {
+        __poke64(at + 16 * 8, 0)
     }
     __poke64(at, dev)
     return 1
