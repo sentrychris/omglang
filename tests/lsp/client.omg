@@ -1,0 +1,171 @@
+;;;omg
+
+# An editor for the tests of the language server (tests/lsp.sh): it starts the
+# server as a real one does, talks to it through pipes and remembers what the
+# server says without being asked.
+
+import "std/json" as json
+import "std/path" as path
+import "../../tools/lsp/rpc.omg" as rpc
+
+# The address of a file, and its whole path.
+proc address(name: String): String { return rpc.uri_of(name) }
+proc absolute(name: String): String { return path.normalize(path.is_abs(name) ? name : path.join(current_dir, name)) }
+
+alloc PATIENCE := 20000         # ms that an answer may take on a busy machine
+
+class Client {
+    proc init(program: String, root: String) {
+        self.program := program
+        self.root := root
+        self.start := process_start([program], {stdin: "pipe", stdout: "pipe", stderr: "pipe"})
+        self.wire := rpc.Wire(self.start.stdout, self.start.stdin)
+        self.next := 0
+        self.answers := {}          # that nobody has asked for yet, by their id
+        self.problems := {}         # by the address of the file
+        self.versions := {}         # of the text that they are about
+        self.told := 0              # how often problems came
+        self.asked := []            # what the server asks
+        self.complaints := ""       # what it wrote to stderr
+    }
+    proc begin(options: Dict): Dict {
+        alloc out := self.ask("initialize", {
+            processId: none, rootUri: rpc.uri_of(self.root),
+            capabilities: {textDocument: {publishDiagnostics: {relatedInformation: true, versionSupport: true, tagSupport: {valueSet: [1, 2]}},
+                                          documentSymbol: {hierarchicalDocumentSymbolSupport: true}}}, **options
+        })
+        self.tell("initialized", {})
+        return out
+    }
+
+    # --- talking ---
+
+    proc tell(method: String, params) { self.wire.notify(method, params) }
+    proc send(method: String, params): Int {
+        self.next += 1
+        self.wire.ask(self.next, method, params)
+        return self.next
+    }
+    proc ask(method: String, params) { return self.hear(self.send(method, params)) }
+    # The answer to a message that had no id, or none that can be read.
+    proc hear_none() { return self.hear("none") }
+    # The answer to a request. An error is a dict with `code`.
+    proc hear(id) {
+        alloc until := clock_ms() + PATIENCE
+        loop not has_key(self.answers, id) {
+            if not self.listen(until - clock_ms()) { raise("NoAnswer", f"nothing came for request {id}; stderr: {self.complaints[-2000:]}") }
+        }
+        alloc out := self.answers[id]
+        dict_delete(self.answers, id)
+        return out
+    }
+    # Take in what comes within so many ms. False if there was nothing.
+    proc listen(ms: Int): Bool {
+        if ms <= 0 or not self.wire.open { return false }
+        alloc ready := tcp_poll([self.start.stdout, self.start.stderr], [], ms)[0]
+        if self.start.stderr in ready {
+            alloc b := tcp_read(self.start.stderr, 65536)
+            self.complaints += bytes_to_string(b)
+        }
+        if self.start.stdout in ready { self.wire.take() }
+        loop true {
+            alloc b := self.wire.next()
+            if b == none { break }
+            self.take(json.parse(bytes_to_string(b)))
+        }
+        return length(ready) > 0
+    }
+    proc take(m: Dict) {
+        if not has_key(m, "method") {
+            self.answers[has_key(m, "id") and m.id != none ? m.id : "none"] := has_key(m, "error") ? m.error : m.result
+        } elif has_key(m, "id") {
+            append(self.asked, m)
+        } elif m.method == "textDocument/publishDiagnostics" {
+            self.problems[m.params.uri] := m.params.diagnostics
+            self.versions[m.params.uri] := has_key(m.params, "version") ? m.params.version : none
+            self.told += 1
+        }
+    }
+    # Listen until nothing has come for so long.
+    proc quiet(ms: Int) {
+        alloc until := clock_ms() + PATIENCE
+        loop clock_ms() < until and self.listen(ms) { }
+    }
+    # Until the problems of a file are such that `fits(problems)`.
+    proc wait_for(uri: String, fits): Bool {
+        alloc until := clock_ms() + PATIENCE
+        loop clock_ms() < until {
+            if has_key(self.problems, uri) and fits(self.problems[uri]) { return true }
+            self.listen(until - clock_ms())
+        }
+        return false
+    }
+
+    # Until the server has asked so many questions.
+    proc wait_asked(count: Int) {
+        alloc until := clock_ms() + PATIENCE
+        loop length(self.asked) < count and clock_ms() < until { self.listen(until - clock_ms()) }
+    }
+
+    # --- files ---
+
+    proc uri(name: String): String { return rpc.uri_of(self.root + "/" + name) }
+    proc open(name: String, text: String) {
+        self.tell("textDocument/didOpen", {textDocument: {uri: self.uri(name), languageId: "omg", version: 1, text: text}})
+    }
+    proc close(name: String) { self.tell("textDocument/didClose", {textDocument: {uri: self.uri(name)}}) }
+    proc change(name: String, version: Int, changes: [Dict]) {
+        self.tell("textDocument/didChange", {textDocument: {uri: self.uri(name), version: version}, contentChanges: changes})
+    }
+    proc about(name: String, method: String, more: Dict) { return self.ask("textDocument/" + method, {textDocument: {uri: self.uri(name)}, **more}) }
+
+    # --- the end ---
+
+    # Its exit code, or none if it does not end.
+    proc ended(ms: Int): Int? {
+        alloc until := clock_ms() + ms
+        loop clock_ms() < until and self.wire.open { self.listen(100) }
+        alloc left := until - clock_ms()
+        return process_wait(self.start.process, left > 1 ? left : 1)
+    }
+    proc stop(): Int? {
+        self.ask("shutdown", none)
+        self.tell("exit", none)
+        alloc code := self.ended(5000)
+        self.hang_up()
+        if code == none { process_kill(self.start.process) }
+        return code
+    }
+    proc hang_up() {
+        for h in [self.start.stdin, self.start.stdout, self.start.stderr] { try { tcp_close(h) } except e { } }
+    }
+}
+
+# A text with the cursor at `|`: [the text, {line, character}], which are counted in
+# UTF-16 as the protocol does. Without one it goes in as it is.
+proc cursor(text: String): List {
+    alloc at := str_find(text, "|")
+    if at < 0 { return [text, none] }
+    return [text[:at] + text[at + 1:], place(text, at)]
+}
+# The place of a character in a text.
+proc place(text: String, at: Int): Dict {
+    alloc line := 0
+    alloc start := 0
+    loop true {
+        alloc next := str_find(text, "\n", start)
+        if next < 0 or next >= at { break }
+        line += 1
+        start := next + 1
+    }
+    alloc character := 0
+    for c in text[start:at] { character += ascii(c) > 0xFFFF ? 2 : 1 }
+    return {line: line, character: character}
+}
+# Of the nth `needle`, and so many characters behind its start.
+proc spot(text: String, needle: String, behind: Int, nth: Int): Dict {
+    alloc at := -1
+    for _ in 0..nth { at := str_find(text, needle, at + 1) }
+    if at < 0 { panic(f"there is no {needle}") }
+    return place(text, at + behind)
+}
