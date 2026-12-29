@@ -1,4 +1,4 @@
-<!-- Translated from English page 400ccea1. -->
+<!-- Translated from English page a9a9cec5. -->
 
 # Ustawienia
 
@@ -14,7 +14,8 @@ Okno do ustawiania wyglądu pulpitu, jego języka, klawiatury, zegara, dźwięku
   szybki jest wskaźnik. Tylko dla takiego, który mówi, gdzie są palce
 - **Data i godzina**: kto ustawia zegar, serwery w sieci czy ty, 24 lub 12 godzin oraz twoje
   miejsce
-- **Dźwięk**: jak głośno, dla wszystkiego i dla każdego programu, który coś odtwarza
+- **Dźwięk**: jak głośno, dla wszystkiego i dla każdego programu, który coś odtwarza; jak głośny jest
+  mikrofon, który to jest i które programy nasłuchują
 - **Sieć**: jak komputer jest połączony i sieci bezprzewodowe; adres przychodzi z routera albo
   wpisujesz go
 - **Zapora sieciowa**: kto może się łączyć z tym komputerem i kogo ostatnio odrzucono. „Wpuść…” robi z jednego z

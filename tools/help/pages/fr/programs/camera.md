@@ -1,4 +1,4 @@
-<!-- Translated from English page 6239503d. -->
+<!-- Translated from English page 1004319d. -->
 
 # Appareil photo
 
@@ -21,7 +21,7 @@ La photo se trouve dans le dossier Images, et « Afficher » l’ouvre.
   pays : 50 Hz en Europe et dans la plus grande partie de l’Asie, 60 Hz en Amérique du Nord
 
 La caméra est allumée tant que cette fenêtre est ouverte, et éteinte dès que vous la fermez. Aucune
-image que vous n’avez pas prise n’est gardée.
+image que vous n’avez pas prise n’est gardée. Tant qu’un programme utilise une caméra, une caméra rouge se trouve dans la barre.
 
 ## Quand il n’y a pas d’image
 

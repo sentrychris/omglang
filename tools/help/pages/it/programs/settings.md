@@ -1,4 +1,4 @@
-<!-- Translated from English page 400ccea1. -->
+<!-- Translated from English page a9a9cec5. -->
 
 # Impostazioni
 
@@ -13,7 +13,8 @@ la rete e le persone.
 - **Touchpad**: se un tocco breve è un clic, in che verso scorrono due dita, e quanto è veloce il
   puntatore. Solo per uno che dice dove sono le dita
 - **Data e ora**: chi regola l’orologio, dei server in rete o Lei, 24 o 12 ore, e il luogo
-- **Audio**: il volume, per tutto e per ogni programma che suona
+- **Audio**: il volume, per tutto e per ogni programma che suona; il volume del
+  microfono, quale è, e quali programmi sono in ascolto
 - **Rete**: come è collegato il computer, e le reti senza fili; l’indirizzo viene dal router,
   oppure lo scrive Lei
 - **Firewall**: chi può chiamare questo computer, e chi è stato respinto di recente. «Fai entrare…» fa una

@@ -1,4 +1,4 @@
-<!-- Translated from English page b5eb81be. -->
+<!-- Translated from English page db183d46. -->
 
 # Bir şey ters gittiğinde
 
@@ -48,6 +48,12 @@ Ayarların “Ağ” sayfası bilgisayarın ne bildiğini söyler. Terminalde:
 
 Sessize mi alınmış? Çubukta hoparlörlü bir işaret, içinde de her program için bir kaydırıcı vardır. İşaret yoksa ses kartı bulunamamıştır ya da
 hizmet bitmiştir: `service log sound` nedenini söyler, `admin service restart sound` onu yeniden başlatır.
+
+## Başkaları beni duymuyor
+
+Ayarların “Ses” sayfasında “Mikrofonu deneyin” düğmesine basın ve konuşun: yanındaki gösterge hareket etmelidir. Zar zor hareket
+ediyorsa üstündeki kaydırıcıyı sağa çekin. Birden çok mikrofon varsa doğru olanı seçin. Bazı kulaklıkların kendi anahtarı vardır.
+Bir program dinlediği sürece ekranın kenarındaki çubukta kırmızı bir mikrofon bulunur; ona tıklamak hangisi olduğunu söyler.
 
 ## Yanlış harfler
 

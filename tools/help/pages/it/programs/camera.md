@@ -1,4 +1,4 @@
-<!-- Translated from English page 6239503d. -->
+<!-- Translated from English page 1004319d. -->
 
 # Fotocamera
 
@@ -21,7 +21,7 @@ La foto è nella cartella Immagini, e «Mostra» la apre.
   paese: 50 Hz in Europa e in gran parte dell’Asia, 60 Hz in Nordamerica
 
 La fotocamera è accesa finché questa finestra è aperta, e spenta appena la chiude. Non viene
-conservata nessuna immagine che lei non abbia scattato.
+conservata nessuna immagine che lei non abbia scattato. Finché un programma usa una fotocamera, nella barra c’è una fotocamera rossa.
 
 ## Quando non c’è immagine
 

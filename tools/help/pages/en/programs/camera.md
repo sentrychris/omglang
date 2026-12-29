@@ -19,7 +19,7 @@ The photo is in the folder Pictures, and "Show" opens it.
   and most of Asia, 60 Hz in North America
 
 The camera is on as long as this window is open, and off as soon as you close it. No picture is
-kept that you have not taken.
+kept that you have not taken. As long as any program uses a camera, a red camera is in the bar.
 
 ## When there is no picture
 
