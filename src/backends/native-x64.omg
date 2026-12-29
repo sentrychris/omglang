@@ -5031,7 +5031,7 @@ alloc MG_TEMP_REGS := [R8, R9, R10, R11]
 alloc MG_KEEPS_REGS := {
     LOAD: 1, PUSH_INT: 1, PUSH_STR: 1, PUSH_BOOL: 1, PUSH_NONE: 1, PUSH_FLOAT_BITS: 1,
     ADD: 1, SUB: 1, MUL: 1, BAND: 1, BOR: 1, BXOR: 1, SHL: 1, SHR: 1, INDEX: 1, STORE_INDEX: 1,
-    FLOOR_DIV: 1, MOD: 1, NEG: 1, NOT: 1,
+    FLOOR_DIV: 1, MOD: 1, NEG: 1, NOT: 1, JOIN: 1, SPLIT: 1,
     EQ: 1, NE: 1, LT: 1, LE: 1, GT: 1, GE: 1
 }
 alloc mg_temps := false        # may the instruction being compiled use them?
@@ -5260,7 +5260,9 @@ proc mg_deopt(): Int {
     alloc lab := x_new_label()
     # label, entries, how many on the machine stack, the accumulator's
     # entry, then filled in by mg_land: where to go, whether the two
-    # versions agree on where everything is, and what to put right.
+    # versions agree on where everything is, and what to put right (a tag for
+    # RDX, or 16 and more: the Float in this xmm register, 32 and more: the Int in
+    # this one, for RAX).
     alloc rec := [lab, snap, mg_stk_n, mg_acc, -1, false, [], []]
     mg_deopts[mg_at] := rec
     mg_defer(0, ["deopt", lab, mg_at, rec])
@@ -5282,7 +5284,7 @@ proc mg_compat(rec: List): Bool {
     if length(snap) != mg_vn or rec[2] > mg_stk_n {
         return false
     }
-    if rec[3] != mg_acc and (rec[3] >= mg_stk_n or (mg_acc >= 0 and snap[mg_acc][0] != VK_XMM)) {
+    if rec[3] != mg_acc and (rec[3] >= mg_stk_n or (mg_acc >= 0 and snap[mg_acc][0] != VK_XMM and snap[mg_acc][0] != VK_REG)) {
         return false
     }
     alloc fix := []
@@ -5293,6 +5295,13 @@ proc mg_compat(rec: List): Bool {
         alloc g := mg_vs[i]
         alloc k := f[0]
         if i >= rec[2] and i < mg_stk_n {
+            # Of a variable the careful version knows what is certain, and that holds
+            # here as well.
+            if k == VK_VAR and g[1] != TY_ANY and mg_ty(f) == g[1] {
+                append(own, g[2])
+                i := i + 1
+                continue
+            }
             if g[1] != TY_ANY and (k == VK_VAR or ((k == VK_ACC or k == VK_STK) and f[1] != g[1] and (g[1] != TY_NOHEAP or f[1] == TY_ANY))) {
                 return false
             }
@@ -5310,6 +5319,11 @@ proc mg_compat(rec: List): Bool {
         if k == VK_XMM and g[0] == VK_ACC and (g[1] == TY_ANY or g[1] == TY_NOHEAP or g[1] == TY_FLOAT) {
             # The careful version has it in RAX:RDX.
             append(fix, 16 + f[1])
+            i := i + 1
+            continue
+        }
+        if k == VK_REG and g[0] == VK_ACC and (g[1] == TY_ANY or g[1] == TY_NOHEAP or g[1] == TY_INT) {
+            append(fix, 32 + f[1])
             i := i + 1
             continue
         }
@@ -5355,7 +5369,7 @@ proc mg_land(): Bool {
     }
     alloc ok := mg_compat(rec)
     if ok == false {
-        # Not seen in practice. Both sides can always agree on
+        # This is rare. Both sides can always agree on
         # "everything on the machine stack".
         mg_flush_canon(0)
     }
@@ -8577,9 +8591,11 @@ proc mg_store_counted(d: List) {
 # are not all there, the runtime goes from one to the next, as the program does.
 proc mg_join(how: List) {
     mg_free_acc(0)
+    mg_land()
+    if mg_vs[mg_vn - 2][0] != VK_VAR { return mg_far_word(2, how) }
     alloc l := mg_vs[mg_vn - 2]
     alloc r := mg_vs[mg_vn - 1]
-    alloc slow := x_new_label()
+    alloc slow := mg_fast ? -1 : x_new_label()
     alloc back := x_new_label()
     alloc many := how[1]
     alloc at := mg_word_at(l, r, how, slow)
@@ -8593,18 +8609,23 @@ proc mg_join(how: List) {
         x_load_x(RAX, RDI, at, 0, how[0])
         if how[2] { x_bswap(1, RAX) }
     }
-    x_bind(back)
-    mg_defer(mg_vn - 2, ["join", slow, mg_at, l, mg_pin(r), how, back])
+    if slow >= 0 {
+        x_bind(back)
+        mg_defer(mg_vn - 2, ["join", slow, mg_at, l, mg_pin(r), how, back])
+    }
     mg_forget(2)
     mg_push_int(many == 2 ? [0, 65535] : many == 4 ? [0, 4294967295] : none)
+    return none
 }
 
 proc mg_split(how: List) {
     mg_free_acc(0)
+    mg_land()
+    if mg_vs[mg_vn - 3][0] != VK_VAR { return mg_far_word(3, how) }
     alloc l := mg_vs[mg_vn - 3]
     alloc r := mg_vs[mg_vn - 2]
     alloc v := mg_vs[mg_vn - 1]
-    alloc slow := x_new_label()
+    alloc slow := mg_fast ? -1 : x_new_label()
     alloc back := x_new_label()
     alloc many := how[1]
     alloc at := mg_word_at(l, r, how, slow)
@@ -8619,14 +8640,41 @@ proc mg_split(how: List) {
         if how[2] { x_bswap(1, RDX) }
         x_store_x(RDI, at, 0, how[0], RDX)
     }
-    x_bind(back)
-    mg_defer(mg_vn - 3, ["split", slow, mg_at, l, mg_pin(r), mg_pin(v), how, back])
+    if slow >= 0 {
+        x_bind(back)
+        mg_defer(mg_vn - 3, ["split", slow, mg_at, l, mg_pin(r), mg_pin(v), how, back])
+    }
     mg_forget(3)
+    return none
+}
+
+# JOIN (n = 2) and SPLIT (3) in the careful version when mg_land() had to put all
+# operands on the machine stack: the runtime does the work.
+proc mg_far_word(n: Int, how: List) {
+    alloc slow := x_new_label()
+    alloc back := x_new_label()
+    x_jmp(slow)
+    x_bind(back)
+    # Where they are for mg_push_payload, which has moved the stack by then.
+    alloc top := [VK_VAR, RSP, 24]
+    if n == 2 {
+        mg_defer(mg_vn - 1, ["join", slow, mg_at, [VK_VAR, RSP, 16], [VK_VAR, RSP, 8], how, back])
+    } else {
+        mg_defer(mg_vn - 2, ["split", slow, mg_at, [VK_VAR, RSP, 32], top, top, how, back])
+    }
+    alloc off := 16 * (n - 1)
+    x_load(RCX, RSP, off)
+    mg_drop_seq(mg_vs[mg_vn - n], off, TAG_BYTES)
+    x_alu_ri(ALU_ADD, RSP, 16 * n)
+    mg_forget(n)
+    if n == 2 { mg_push_int(none) }
+    return none
 }
 
 # Where the items of the byte list l are goes to RDI. Gives the register that
-# has the index r, once it is certain that all of these items are there. Uses
-# RCX, RDX and RSI.
+# has the index r, once it is certain that all of these items are there. If they
+# are not, it goes to `slow`, or with -1 to the careful version. Uses RCX, RDX and
+# RSI.
 proc mg_word_at(l: List, r: List, how: List, slow: Int): Int {
     if l[0] != VK_VAR { mg_fail("a byte list that is no variable") }
     alloc fixed := mg_fixed_at(l)
@@ -8637,6 +8685,7 @@ proc mg_word_at(l: List, r: List, how: List, slow: Int): Int {
         at := RSI
     }
     if fixed == none {
+        if slow < 0 { slow := mg_deopt() }
         mg_load(RCX, mg_loc(l, 0))
         x_load(RDX, RCX, 8)
         x_alu_ri(ALU_SUB, RDX, need)
@@ -8647,10 +8696,10 @@ proc mg_word_at(l: List, r: List, how: List, slow: Int): Int {
     } else {
         alloc range := mg_range(r)
         if need > fixed[0] {
-            x_jmp(slow)
+            x_jmp(slow < 0 ? mg_deopt() : slow)
         } elif range == none or range[0] < 0 or range[1] > fixed[0] - need {
             x_alu_ri(ALU_CMP, at, fixed[0] - need)
-            x_jcc(CC_A, slow)
+            x_jcc(CC_A, slow < 0 ? mg_deopt() : slow)
         }
         x_lea(RDI, BSS, fixed[1])
     }
@@ -10736,7 +10785,10 @@ proc mg_emit_deferred(): Bool {
                     mg_reset_vs(0)
                 }
                 for tag in rec[6] {
-                    if tag >= 16 {
+                    if tag >= 32 {
+                        x_mov_rr(RAX, tag - 32)
+                        tag := TAG_INT
+                    } elif tag >= 16 {
                         x_movq_rx(RAX, tag - 16)
                         tag := TAG_FLOAT
                     }
