@@ -30,8 +30,10 @@ if [ "$(omg_default_target)" = c ]; then
 else
     "$OMG_NATIVE" --build tools/pkg/pkg.omg "$PKG_W/bin/omg-pkg" > "$PKG_W/build.log" 2>&1
 fi
+# (built first: on macOS `omg` interprets a program as large as this one)
+"$OMG_NATIVE" --build tests/pkg/parts.omg "$PKG_W/bin/pkg-parts" > /dev/null 2>&1
 out=$(env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME HOME="$PKG_W/parts/home" LOCALAPPDATA="$PKG_W/parts/home" OMG="$OMG_NATIVE" \
-    "$OMG_NATIVE" tests/pkg/parts.omg "$PKG_W/parts" 2>&1 | tr -d '\r')
+    "$PKG_W/bin/pkg-parts" "$PKG_W/parts" 2>&1 | tr -d '\r')
 case "$out" in
     *"PASS [pkg]"*) pass "$(printf '%s\n' "$out" | tail -n 1 | sed 's/^PASS \[pkg\]: /the modules: /')" ;;
     *) fail "the modules" "$(printf '%s\n' "$out" | tail -n 12)" ;;
