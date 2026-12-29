@@ -1,0 +1,131 @@
+;;;omg
+
+# tools/os/foreign/ntfs_rights.omg
+#
+# Who may use a new file on Windows. There a directory says what the files in it get, and this
+# works that out as Windows does. The descriptions are those of Windows ([MS-DTYP] 2.4.6): an
+# owner, a group and a list, whose lines allow or deny something to somebody.
+
+import "disk.omg" as disk
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc put16 := disk.put16
+alloc put32 := disk.put32
+
+# Flags of a line: for files in a directory, for directories in it, only for those directly in it,
+# not for the directory itself; and that it came from there.
+alloc FILES := 1
+alloc DIRS := 2
+alloc NOT_ON := 4
+alloc NOT_HERE := 8
+alloc FROM_ABOVE := 16
+
+alloc SYSTEM := [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]
+alloc ADMINS := [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0]
+alloc USERS := [1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0]            # everybody with a name and a password
+alloc CREATOR := [0, 0, 0, 0, 0, 3]                             # 0: whoever has made it, 1: their group
+alloc ALL := 0x1F_01FF
+alloc CHANGE := 0x13_01BF
+
+# What the four letters for "read", "write", "execute" and "all" mean for a file.
+proc _meant(rights) {
+    alloc out := rights & 0x0FFF_FFFF
+    if rights & 0x1000_0000 != 0 { out := out | ALL }
+    if rights & 0x8000_0000 != 0 { out := out | 0x12_0089 }
+    if rights & 0x4000_0000 != 0 { out := out | 0x12_0116 }
+    if rights & 0x2000_0000 != 0 { out := out | 0x12_00A0 }
+    return out
+}
+
+proc _sid(b, at) {
+    if at + 8 > length(b) or b[at] != 1 or b[at + 1] > 15 or at + 8 + 4 * b[at + 1] > length(b) { disk.damaged("who may use a file") }
+    return b[at:at + 8 + 4 * b[at + 1]]
+}
+
+proc _line(kind, flags, rights, sid) {
+    alloc b := bytes_repeat(0, 8)
+    b[0] := kind
+    b[1] := flags
+    put16(b, 2, 8 + length(sid))
+    put32(b, 4, rights)
+    return b + to_bytes(sid)
+}
+
+proc _described(owner, group, lines, control) {
+    alloc n := 8
+    for l in lines { n += length(l) }
+    alloc b := bytes_repeat(0, 28)
+    b[0] := 1
+    put16(b, 2, 0x8004 | control)
+    put32(b, 4, 20 + n)
+    put32(b, 8, 20 + n + length(owner))
+    put32(b, 16, 20)
+    b[20] := 2
+    put16(b, 22, n)
+    put16(b, 24, length(lines))
+    for l in lines { b := b + l }
+    return b + to_bytes(owner) + to_bytes(group)
+}
+
+# For a disk that says nothing, or nothing that makes sense: as a new disk for data has it.
+proc _usual(is_dir) {
+    alloc on := is_dir ? FILES | DIRS : 0
+    return _described(ADMINS, SYSTEM, [_line(0, on, ALL, ADMINS), _line(0, on, ALL, SYSTEM), _line(0, on, CHANGE, USERS)], 0)
+}
+
+# The description for something new in a directory with the description b.
+proc inherited(b, is_dir) {
+    if b == none { return _usual(is_dir) }
+    try {
+        if length(b) < 20 or b[0] != 1 { disk.damaged("who may use a file") }
+        alloc [owner, group] := [_sid(b, u32(b, 4)), _sid(b, u32(b, 8))]
+        alloc list := u32(b, 16)
+        # Without a list everybody may do everything, and then it is the same for what is new.
+        if u16(b, 2) & 4 == 0 or list == 0 { return _described(owner, group, [_line(0, is_dir ? FILES | DIRS : 0, ALL, [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])], 0) }
+        alloc [at, end] := [list + 8, list + u16(b, list + 2)]
+        if end > length(b) { disk.damaged("who may use a file") }
+        alloc [out, here] := [[], []]
+        for i in 0..u16(b, list + 4) {
+            alloc n := u16(b, at + 2)
+            if n < 16 or n % 4 != 0 or at + n > end { disk.damaged("who may use a file") }
+            alloc line := b[at:at + n]
+            at += n
+            alloc flags := line[1]
+            if flags & NOT_HERE == 0 {
+                alloc plain := line[:]
+                plain[1] := 0
+                append(here, plain)
+            }
+            alloc goes_on := flags & NOT_ON == 0
+            if is_dir ? flags & (FILES | DIRS) == 0 or flags & DIRS == 0 and not goes_on : flags & FILES == 0 { continue }
+            # A directory passes on what is only for files, and does not use it itself.
+            if is_dir and flags & DIRS == 0 {
+                line[1] := FILES | NOT_HERE | FROM_ABOVE
+                append(out, line)
+                continue
+            }
+            alloc on := is_dir and goes_on ? flags & (FILES | DIRS) : 0
+            alloc rights := u32(line, 4)
+            alloc one := line[:]
+            if line[0] < 2 {
+                alloc sid := line[8:]
+                alloc creator := length(sid) == 12 and sid[2:8] == CREATOR and sid[8] < 2 and sid[9] == 0 and sid[10] == 0 and sid[11] == 0
+                if creator or rights & 0xF000_0000 != 0 {
+                    # What it means for this one, and as it stands for those below.
+                    append(out, _line(line[0], FROM_ABOVE, _meant(rights), creator ? (sid[8] == 0 ? owner : group) : sid))
+                    if on != 0 {
+                        one[1] := on | NOT_HERE | FROM_ABOVE
+                        append(out, one)
+                    }
+                    continue
+                }
+            }
+            one[1] := on | FROM_ABOVE
+            append(out, one)
+        }
+        # When there is nothing for what is new, those who may use the directory may use it.
+        if length(out) == 0 { return _described(owner, group, here, 0) }
+        return _described(owner, group, out, 0x0400)
+    } except e { return _usual(is_dir) }
+}
