@@ -42,13 +42,6 @@ mkdir -p /tmp/lsp && /tmp/lsp_test /tmp/omg-lsp /tmp/lsp --seed 7 --minutes 10
 
 A text that shows a mistake is left in the folder.
 
-Three things are left out, because the compiler is wrong there: what is behind a
-backslash at the end of a line in a string (its line numbers are one too small
-from there on), the line of an error in the width of a value in an f-string
-that goes on in the next line (`f"{value:{width⏎}}"`, one too large), and a
-default value with an error, which the compiler remembers for the programs
-after it (`cc_waiting` in `compile_reset`).
-
 ## Beside the TypeScript server
 
 The extension's server was the model for this one. `compare.mjs` puts the same
