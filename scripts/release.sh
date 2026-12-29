@@ -4,6 +4,7 @@
 #   omg-VERSION-linux-x64.tar.gz      omg for Linux on x86-64
 #   omg-VERSION-linux-arm64.tar.gz    omg for Linux on 64-bit ARM
 #   omg-VERSION-macos-arm64.tar.gz    omg for macOS on Apple's processors
+#   omg-VERSION-macos-x64.tar.gz      omg for macOS on Intel's processors
 #   omg-VERSION-windows-x64.zip       omg.exe for Windows on x86-64
 #   omg-VERSION-c.tar.gz              omg as one C file, for anything else
 #                                     with a compiler
@@ -81,8 +82,10 @@ scripts/build.sh
 bin/omg --emit-c src/omg.omg "$WORK/omg.c"
 bin/omg --build src/omg.omg "$WORK/omg-arm64" --target linux-arm64
 # Its name is part of its signature.
-mkdir "$WORK/macos"
-bin/omg --build src/omg.omg "$WORK/macos/omg" --target macos-arm64
+for kind in macos-arm64 macos-x64; do
+    mkdir "$WORK/$kind"
+    bin/omg --build src/omg.omg "$WORK/$kind/omg" --target "$kind"
+done
 
 # What every archive of omg holds beside omg itself: it reads these from
 # the folder it is in.
@@ -155,8 +158,9 @@ unix linux-x64 bin/omg
 echo "== Linux on 64-bit ARM"
 unix linux-arm64 "$WORK/omg-arm64"
 
-echo "== macOS on Apple's processors"
-unix macos-arm64 "$WORK/macos/omg" "
+echo "== macOS"
+for kind in macos-arm64 macos-x64; do
+    unix "$kind" "$WORK/$kind/omg" "
 
 macOS does not start programs that a browser has downloaded unless Apple knows
 who made them. This tells it that you want this one:
@@ -164,6 +168,7 @@ who made them. This tells it that you want this one:
 \`\`\`sh
 xattr -d com.apple.quarantine bin/omg
 \`\`\`"
+done
 
 echo "== Windows x86-64"
 dir=$(folder "omg-$VERSION-windows-x64")
