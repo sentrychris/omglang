@@ -55,7 +55,7 @@ git_commit=$(cd "$PKG_W/git/boxes" && git rev-parse '1.0.0^{commit}')
 same "with the commit" "$(sed -n '/name = "boxes"/,/^$/p' "$PKG_W/w/user/omg.lock" | grep '^\(git\|commit\|needs\)')" "git = \"$at_git/boxes\"
 commit = \"$git_commit\"
 needs = { lines = { version = \"1.0.0\", git = \"$at_git/lines\" } }"
-same "only what belongs to the package" "$(cd "$PKG_W/w/user/packages/boxes" && find . -type f ! -name .omg-package | sort | tr '\n' ' ')" "./boxes.omg ./main.omg ./omg.toml ./parts/round.omg "
+same "only what belongs to the package" "$(cd "$PKG_W/w/user/packages/boxes" && find . -type f ! -name .omg-package | LC_ALL=C sort | tr '\n' ' ')" "./boxes.omg ./main.omg ./omg.toml ./parts/round.omg "
 # The same files, packed on this computer, have the same content.
 (cd "$PKG_W/git" && git clone -q boxes ../w/boxes-1 2>/dev/null && cd ../w/boxes-1 && git checkout -q 1.0.0)
 pkg w/boxes-1 pack -o ../boxes.tar.gz
@@ -148,7 +148,26 @@ bad_repo escape v1.0.0 '[package]\nname = "escape"\nversion = "1.0.0"\n'
 pkg w/plain add $at_git/escape
 bad "one that imports what is not its own" "is not taken: escape.omg imports \"../../main.omg\", which is outside of the package"
 [ ! -e "$PKG_W/w/plain/packages/escape" ] && pass "does not get into the project" || fail "does not get into the project"
+mkdir -p "$PKG_W/git/hatch"
+printf ';;;omg\nimport "packages/../settings" as settings\n' > "$PKG_W/git/hatch/hatch.omg"
+bad_repo hatch v1.0.0 '[package]\nname = "hatch"\nversion = "1.0.0"\n'
+pkg w/plain add $at_git/hatch
+bad "also through the folder for packages" "is not taken: hatch.omg imports \"packages/../settings\", which is outside of the package"
+mkdir -p "$PKG_W/git/table"
+printf ';;;omg\nimport "data.txt" as data\n' > "$PKG_W/git/table/table.omg"
+printf ';;;omg\nproc send(s) { return (tcp_connect)(s, 80) }\n' > "$PKG_W/git/table/data.txt"
+bad_repo table v1.0.0 '[package]\nname = "table"\nversion = "1.0.0"\n'
+pkg w/plain add $at_git/table
+good "code in a file that does not look like code" "+ table 1.0.0: its code can use the network"
+pkg w/plain remove table
 if [ -z "$OMG_WINDOWS" ]; then
+    mkdir -p "$PKG_W/w/linked" "$PKG_W/elsewhere/lines"
+    echo mine > "$PKG_W/elsewhere/lines/mine"
+    printf '[package]\nname = "linked"\nversion = "1.0.0"\n' > "$PKG_W/w/linked/omg.toml"
+    ln -s ../../elsewhere "$PKG_W/w/linked/packages"
+    pkg w/linked add $at_git/lines
+    bad "a project whose packages would lie elsewhere" "packages is a link"
+    same "nothing is written there" "$(cd "$PKG_W/elsewhere" && find . -type f)" "./lines/mine"
     ln -s /etc/passwd "$PKG_W/git/link/data"
     bad_repo link v1.0.0 '[package]\nname = "link"\nversion = "1.0.0"\n'
     pkg w/plain add $at_git/link
@@ -163,6 +182,36 @@ printf ';;;omg\nproc line(n) { return "another" }\n' > "$PKG_W/git/lines2/lines.
 bad_repo lines2 v1.5.0 '[package]\nname = "lines"\nversion = "1.5.0"\n'
 pkg w/plain add $at_git/lines2
 bad "another package with the name of one that is there" "has another one with that name"
+
+# Whoever has others waiting gives a server only so much time.
+cat > "$PKG_W/slow.omg" <<X
+;;;omg
+import "$REPO_ROOT/tools/pkg/git.omg" as git
+import "$REPO_ROOT/tools/pkg/repos.omg" as repos
+alloc began := clock_ms()
+git.st.until := began + 1500
+proc ask(what) {
+    try { emit length(repos.versions(f"$at_git/{what}", "lines")) } except e { emit e }
+}
+ask("slow/lines")
+emit clock_ms() - began < 8000
+ask("lines")
+git.st.until := 0
+ask("lines")
+X
+out=$("$OMG_NATIVE" "$PKG_W/slow.omg" 2>&1 | tr -d '\r')
+[[ "$out" == *"/slow/lines"*"takes too long to answer"*$'\n'true$'\n'*"/lines"*"there was no time left"*$'\n'[1-9]* ]] && pass "a server that sends a byte now and then" || fail "a server that sends a byte now and then" "$out"
+
+# Stopped while something is being fetched: omg.toml says what it said.
+cp "$PKG_W/w/plain/omg.toml" "$PKG_W/plain.toml"
+mkdir -p "$PKG_W/git/waits"
+printf ';;;omg\n' > "$PKG_W/git/waits/waits.omg"
+bad_repo waits v1.0.0 "[package]\nname = \"waits\"\nversion = \"1.0.0\"\n\n[needs]\nsnail = { version = \"1.0\", git = \"$at_git/slow/snail\" }\n"
+(cd "$PKG_W/w/plain" && exec "$PKG_W/bin/omg-pkg" add $at_git/waits > /dev/null 2>&1) &
+pkg_slow=$!
+sleep 1
+kill -9 $pkg_slow; wait $pkg_slow 2>/dev/null
+same "a project whose change was cut off" "$(cat "$PKG_W/w/plain/omg.toml")" "$(cat "$PKG_W/plain.toml")"
 
 # Programs.
 pkg w/net install $at_git/boxes@1.0.0

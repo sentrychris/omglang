@@ -41,9 +41,16 @@ The one in the machine can be replaced without anybody noticing.
 
 **What compiles strangers' code has no secret, and what has a secret compiles nothing.** They are two workflows.
 
-**What code can reach is read from its source.** Only builtins get out of a program in OMG, and one can only be called by its
-name. So the compiler's tokenizer is enough to name everything that a package cannot do. It is told to people and written into
-`omg.lock`; it is not enforced when the program runs.
+**What code can reach is read from its source.** Only builtins get out of a program in OMG, and whoever uses one has to write
+its name. So the compiler's tokenizer is enough to name everything that a package cannot do. Every place where such a name
+stands counts, and every file that is imported, whatever it is called. It is told to people and written into `omg.lock`; it is
+not enforced when the program runs.
+
+**A new version is higher than those before it.** The oldest version that will do is taken, so a lower number that comes out
+later would get to people at once. A list refuses it, and a version of the last three days is passed over while there is another.
+
+**The list is only what was accepted.** The machine that signs it compares it with the signed files in the repository each time,
+and with a new key looks into every archive again. So whoever had its key loses with the key everything that was done with it.
 
 ## Why not something else
 
