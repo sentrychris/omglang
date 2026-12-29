@@ -59,8 +59,7 @@ wr_window() {
     sleep 2.5
     out=$(kill -0 $pid 2>/dev/null && echo running; cat "$WR_W/out.txt")
     assert_eq "omg-writer opens a window and goes on" "running" "$out"
-    kill $pid 2>/dev/null
-    wait $pid 2>/dev/null
+    stop_program $pid
 }
 with_display wr_window
 assert_eq "it says what is wrong with its options" "omg-writer: unknown option '--nothing'" \
