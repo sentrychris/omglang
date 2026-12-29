@@ -7286,7 +7286,9 @@ static OmgFileEntry *omg_file_opened_to(int64_t handle, const char *what, int wr
  * are the system's. */
 static int omg_path_why(int at, const char *path, int why) {
 #ifdef _WIN32
-    (void)at; (void)path;
+    /* The C library has one number for all that it does not know, such as a
+     * name that no file can have. */
+    if (why == EINVAL && !omg_os_exists(at, path)) return ENOENT;
 #else
     struct stat st;
     if (why == EBADF || (why == ENOTDIR && fstatat(at, path, &st, AT_SYMLINK_NOFOLLOW) != 0)) return -why;
@@ -7301,6 +7303,25 @@ static int omg_is_mark(char c) {
 #endif
     return c == '/';
 }
+
+#ifdef _WIN32
+/* The same for what GetLastError says: Windows calls a new name below a file a
+ * wrong parameter. The nearest part of the path that is there tells. */
+static DWORD omg_win_path_why(const char *path, DWORD why) {
+    wchar_t *w = why == ERROR_INVALID_PARAMETER ? omg_os_wide(path) : NULL;
+    if (!w) return why;
+    for (size_t i = wcslen(w); i-- > 1;) {
+        if (w[i] != L'/' && w[i] != L'\\') continue;
+        w[i] = 0;
+        DWORD a = GetFileAttributesW(w);
+        if (a == INVALID_FILE_ATTRIBUTES) continue;
+        if (!(a & FILE_ATTRIBUTE_DIRECTORY)) why = ERROR_PATH_NOT_FOUND;
+        break;
+    }
+    free(w);
+    return why;
+}
+#endif
 
 /* Is it one name, or "." for the folder itself, and no way to elsewhere? */
 static int omg_is_name(const OmgStr *s) {
@@ -7399,7 +7420,7 @@ static Value omg_builtin_file_open3(Value path, Value mode, Value allowed) {
     else if (fm[0] == 'x') errno = EEXIST;
     else fp = omg_os_own_stream(own, fm[0] != 'r');
 #ifdef _WIN32
-    if (!fp && errno == EACCES && omg_os_is_dir(at, full)) errno = EISDIR;
+    if (!fp && errno == EACCES && omg_os_is_dir(at, full)) errno = fm[0] == 'x' ? EEXIST : EISDIR;
 #endif
 #ifndef _WIN32
     /* Unix opens a directory to read, and then cannot read from it. */
@@ -7619,7 +7640,7 @@ static Value omg_builtin_file_info(Value path) {
 OMG_NORETURN static void omg_path_panic(const char *what, int at, const char *path) {
 #ifdef _WIN32
     (void)at;
-    omg_fail_win("FileError", GetLastError(), "%s '%s'", what, path);
+    omg_fail_win("FileError", omg_win_path_why(path, GetLastError()), "%s '%s'", what, path);
 #else
     omg_fail("FileError", omg_path_why(at, path, errno), "%s '%s'", what, path);
 #endif
@@ -8336,7 +8357,7 @@ static Value omg_builtin_file_rename(Value old_path, Value new_path) {
     free(wnew);
     free(wold);
     if (!ok) {
-        omg_fail_win("FileError", err, "cannot rename '%s' to '%s'", full_old, full_new);
+        omg_fail_win("FileError", omg_win_path_why(full_new, err), "cannot rename '%s' to '%s'", full_old, full_new);
     }
 #else
     if (renameat(old_at, full_old, new_at, full_new) != 0) {
