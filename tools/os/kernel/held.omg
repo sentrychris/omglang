@@ -1,0 +1,200 @@
+# tools/os/kernel/held.omg
+#
+# A volume with OMGFS as it was at one moment, for a program that reads all of it while others
+# go on writing (raw-mode x86-64): one that checks the disk, or that copies it. blockdev.omg
+# makes a file of this: /sys/block/sda/sda2/held.
+#
+# Nothing that a state leads to is written over as long as that state counts. So it is enough
+# not to use its blocks for anything else when it does not count any more: free_done leaves
+# them in `freed` while somebody holds the volume. What takes turns on the disk is kept in
+# memory: the state, the descriptors, and the bits of groups that have changed twice since.
+#
+# Who has checked everything and found it whole can write "whole" to that file: then the disk
+# does not say any more that it should be checked.
+#
+# When there is no more room on the disk, or no memory for that, it ends, and who reads gets an
+# error. The files of the others come first.
+#
+# Everything here is called with the lock of the filesystem.
+
+alloc Held := __layout({
+    vol: 8,                                 # 0: it has ended
+    serial: 8,                              # which commit it is
+    state: 8,                               # a page
+    descs: 8,                               # as many blocks as the descriptors have
+    desc_blocks: 8,
+    bits: 8,                                # for each group a page with its bits, or 0 when they
+    groups: 8,                              # are still on the disk, or HELD_UNREAD
+    damage: 8                               # something damaged was met since
+})
+
+alloc HELD_UNREAD      := 1
+
+proc held_list_pages(groups) {
+    return (groups * 8 + PAGE_SIZE - 1) >> 12
+}
+
+# Hold what is on this volume now. Returns the hold, or an error.
+proc held_begin(v) {
+    fs_is_mine()
+    if __peek64(v + V_HELD) != 0 {
+        return 0 - EBUSY
+    }
+    alloc t := Tree(__peek64(v + V_TREE))
+    if t == 0 or t.in_memory != 0 or __peek64(v + V_DEAD) != 0 or t.broken != 0 {
+        return 0 - EIO
+    }
+    if fs_settle(v) != 0 and __peek64(v + V_READONLY) == 0 {
+        return 0 - EIO
+    }
+    t := Tree(__peek64(v + V_TREE))             # another one if the disk has refused that
+    alloc h := Held(kcalloc(__sizeof(Held)))
+    if h == 0 {
+        return 0 - ENOMEM
+    }
+    h.serial := t.serial
+    h.groups := t.groups
+    h.desc_blocks := t.desc_blocks
+    h.state := pmm_alloc_page()
+    h.descs := pmm_alloc_pages(t.desc_blocks)
+    h.bits := pmm_alloc_pages(held_list_pages(t.groups))
+    alloc r := 0
+    if h.state == 0 or h.descs == 0 or h.bits == 0 {
+        r := 0 - ENOMEM
+    } else {
+        __memset(h.bits, 0, held_list_pages(t.groups) * PAGE_SIZE)
+        alloc copy := t.serial & 1
+        if held_read(v, 1 + copy, 1, h.state) == 0 or state_is_whole(t, h.state) != t.serial { r := 0 - EIO }
+        alloc i := 0
+        loop i < t.desc_blocks and r == 0 {
+            if held_read(v, held_descs_at(t, copy) + i, 1, h.descs + i * FS_BLOCK) == 0 { r := 0 - EIO }
+            i += 1
+        }
+    }
+    if r != 0 {
+        held_free(h)
+        return r
+    }
+    h.vol := v
+    __poke64(v + V_HELD, h)
+    return h
+}
+
+proc held_descs_at(t, copy) {
+    t := Tree(t)
+    return copy != 0 ? t.desc_b : t.desc_a
+}
+
+# As fs_block_read, but what the disk cannot read is not one of the tree's troubles.
+proc held_read(v, block, n, buf) {
+    alloc before := __peek64(v + V_UNREAD)
+    alloc ok := fs_block_read(v, block, n, buf)
+    __poke64(v + V_UNREAD, before)
+    return ok
+}
+
+# It ends: nothing is kept any more. The next commit gives back what was.
+proc held_end(v) {
+    alloc h := Held(__peek64(v + V_HELD))
+    if h == 0 {
+        return 0
+    }
+    h.vol := 0
+    __poke64(v + V_HELD, 0)
+    if __peek64(v + V_PENDING) == 0 and __peek64(v + V_READONLY) == 0 { __poke64(v + V_PENDING, pit_ticks + 1) }
+    return 1
+}
+
+proc held_free(h) {
+    h := Held(h)
+    alloc g := 0
+    loop g < h.groups and h.bits != 0 {
+        alloc page := __peek64(h.bits + g * 8)
+        if page > HELD_UNREAD { pmm_free_page(page) }
+        g += 1
+    }
+    if h.bits != 0 { pmm_free_range(h.bits, held_list_pages(h.groups)) }
+    if h.descs != 0 { pmm_free_range(h.descs, h.desc_blocks) }
+    if h.state != 0 { pmm_free_page(h.state) }
+    return kfree(h)
+}
+
+# The bits of a group are about to be written to one of its two places: keep what is there
+# when that is what somebody holds.
+proc held_save(t, g, which) {
+    t := Tree(t)
+    alloc h := Held(__peek64(t.vol + V_HELD))
+    if h == 0 {
+        return 0
+    }
+    alloc place := GroupOnDisk(h.descs)[g].place
+    if (place & GROUP_FRESH) != 0 or (place & 1) != which or __peek64(h.bits + g * 8) != 0 {
+        return 0
+    }
+    alloc page := pmm_alloc_page()
+    if page == 0 {
+        return held_end(t.vol)
+    }
+    if held_read(t.vol, free_place(t, g, which), 1, page) == 0 {
+        pmm_free_page(page)
+        page := HELD_UNREAD
+    }
+    return __poke64(h.bits + g * 8, page)
+}
+
+# All that is held is whole. Returns 0 or an error.
+proc held_whole(h) {
+    h := Held(h)
+    if h.vol == 0 {
+        return 0 - ESTALE
+    }
+    if h.damage != 0 {
+        return 0 - EIO
+    }
+    if __peek64(h.vol + V_READONLY) != 0 {
+        return 0 - EROFS
+    }
+    alloc t := Tree(__peek64(h.vol + V_TREE))
+    if (t.marks & STATE_CHECK) == 0 {
+        return 0
+    }
+    t.marks := t.marks & ~STATE_CHECK
+    __poke64(h.vol + V_PENDING, pit_ticks + 1)
+    return fs_settle(h.vol)
+}
+
+# `n` blocks from `block` on have been read into `buf`: put there what is held in memory.
+# Returns 0 when one of them could not be read, or when it has ended, and 2 when the last one
+# comes from memory.
+proc held_over(h, block, n, buf) {
+    h := Held(h)
+    if h.vol == 0 {
+        return 0
+    }
+    alloc t := Tree(__peek64(h.vol + V_TREE))
+    alloc first := held_descs_at(t, h.serial & 1)
+    alloc r := 1
+    loop n > 0 {
+        r := 2
+        alloc g := __lsr(block, GROUP_SHIFT)
+        if block == 1 or block == 2 {
+            # The other state may lead to what is something else by now.
+            if block == 1 + (h.serial & 1) { __memcpy(buf, h.state, FS_BLOCK) } else { __memset(buf, 0, FS_BLOCK) }
+        } elif block >= first and block < first + h.desc_blocks {
+            __memcpy(buf, h.descs + (block - first) * FS_BLOCK, FS_BLOCK)
+        } elif g < h.groups {
+            r := 1
+            alloc which := GroupOnDisk(h.descs)[g].place & 1
+            alloc page := __peek64(h.bits + g * 8)
+            if page != 0 and block == free_place(t, g, which) {
+                if page == HELD_UNREAD { return 0 }
+                __memcpy(buf, page, FS_BLOCK)
+                r := 2
+            }
+        }
+        block += 1
+        buf += FS_BLOCK
+        n -= 1
+    }
+    return r
+}
