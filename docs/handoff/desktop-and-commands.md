@@ -204,6 +204,25 @@ console disk. It does not exercise account creation.
   default, and none should be.
 - Left: keys on cards and sticks, lists of authorities for people, changing what is on a page.
 
+**Word processor** (`tools/apps/writer`, [decision 55](../adr/0055-a-word-processor.md))
+- Nothing in a document is ever changed in place, not even while it is read into the window: what was
+  laid out, undo and drafts are found by the numbers of blocks. A value that is changed gets
+  a new `model.number()`; forgetting that shows the old text on the page.
+- `lost` is a promise to the user. A reader that skips something counts it, and `texts.lost()` has a
+  sentence for it in all languages.
+- Before a rule of the layout is changed, compare: `tests/writer/compare.py` over a few hundred
+  documents, before and after, file by file. A rule that repairs one document often breaks ten. How LibreOffice
+  lays something out is found quickest with a document of ten lines and the places of its words.
+- Rules that depend on the document are settings of it (`model.omg`, `settings`): the two formats and
+  documents of different ages want different things. LibreOffice writes them into `settings.xml`.
+- A `.docx` without `settings.xml` is laid out by other rules than one with it. Files made for a
+  test need one.
+- LibreOffice writes an `.odt` that says less than the format asks for, and reads one in ways of its own:
+  `to_odt.omg` says why where it writes more than seems needed.
+- No file of it was opened in Word. Whoever has Word should do that first.
+- Left: checking of spelling, comments, suggested changes, drawings and charts, cropping in the window. All
+  pictures of a long document stay in memory as pixels once they were seen (`paint.pixels`).
+
 ## What comes next
 
 Most useful first. None of it is begun unless it says so.
