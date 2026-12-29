@@ -1,0 +1,208 @@
+;;;omg
+
+# tools/calendar/almanac.omg: what happens on which day, from all calendars together
+#
+#     alloc a := almanac.Almanac()
+#     if a.look() { ... }                         # something is different now
+#     for x in a.days(first, last) { ... }        # what there is on these days (since 1970)
+#     a.find("tea")                               # what has these words in it, the next time of each
+#
+# One of them is {key, kind, s, item, o, title, color, first, last, from, to, long, mine}: `key`
+# finds it again after a change, `kind` is "event" or "birthday", `s` the calendar (store.omg),
+# `o` the time (event.omg), `first` and `last` the days that it is on, `from` and `to` seconds on
+# the clock of the user, `long` true for whole days and for what takes a day or more, and
+# `mine` what the user has answered to an invitation: "yes", "maybe", "no", "open" or "".
+
+import "../lang/order.omg" as order
+import "../lang/say.omg" as say
+import "card.omg" as card
+import "event.omg" as event
+import "ical.omg" as ical
+import "invite.omg" as invite
+import "store.omg" as store
+import "when.omg" as when
+import "zone.omg" as zone
+import "../lib/clock.omg" as clock
+import "std/list" as lists
+import "std/str" as str
+
+alloc DAY := 86400
+alloc FOR_EVER := 1 << 52
+alloc MOST := 2000                   # times of one event in one look
+alloc FOUND := 300
+alloc BIRTHDAYS := "#b0508c"
+
+class Almanac {
+    proc init() {
+        self.shelves := []
+        self.people := []
+        self.births := []            # [{name, uid, birthday}]
+        self.birthdays := true       # are they wanted?
+        self.me := []                # the addresses of the user
+        self.reach := {}             # "calendar/file" -> [text, low, high]: when it can happen at all
+        self.known := {}             # the same key -> the answer of the user
+    }
+
+    # Looks at the disk. True when something is different.
+    proc look() {
+        alloc changed := self.look_at("calendars", self.shelves)
+        if changed != none { self.shelves := changed.list }
+        alloc people := self.look_at("contacts", self.people)
+        if people != none { self.people := people.list }
+        if people != none and people.different { self.births := births_in(self.people) }
+        return changed != none and changed.different or people != none and people.different
+    }
+    proc look_at(kind, old) {
+        alloc list := []
+        alloc different := false
+        for s in store.all(kind) {
+            alloc known := none
+            for o in old { if o.id == s.id { known := o } }
+            if known == none { different := true  known := s }
+            elif known.about != s.about {
+                known.look_about()
+                different := true
+            }
+            if length(known.look()) > 0 { different := true }
+            append(list, known)
+        }
+        if length(list) != length(old) { different := true }
+        return {list: order.sorted_by(list, proc(s) { return s.name }), different: different}
+    }
+    proc shelf(id) {
+        for s in self.shelves { if s.id == id { return s } }
+        return none
+    }
+
+    # What touches the days from `first` to `last`, in the order in which it begins.
+    proc days(first, last) {
+        alloc from := zone.moment(first * DAY, "")
+        alloc to := zone.moment((last + 1) * DAY, "")
+        alloc out := []
+        for s in self.shelves {
+            if s.hidden { continue }
+            for name, i in s.items {
+                if i.event == none { continue }
+                alloc reach := self.reach_of(s, i)
+                if reach[1] >= to or reach[2] < from { continue }
+                for o in event.between(i.event, from, to, MOST) { append(out, self.thing(s, i, o)) }
+            }
+        }
+        if self.birthdays { for b in self.births { self.birthday(b, first, last, out) } }
+        return in_order([x for x in out if x.first <= last and x.last >= first])
+    }
+    # From when to when anything of it can happen, in ms. One without repetitions, nearly all of
+    # them, need not be looked at when others are wanted.
+    proc reach_of(s, i) {
+        alloc key := f"{s.id}/{i.name}"
+        if has_key(self.reach, key) and self.reach[key][0] == i.text { return self.reach[key] }
+        alloc e := i.event
+        alloc r := [i.text, -FOR_EVER, FOR_EVER]
+        if e.main != none and not event.repeats(e) and e.others == [] {
+            alloc o := event.time_of(e, e.main, e.start, e.start, e.long, none)
+            # a day more, since days are not the same time everywhere
+            r := [i.text, o.from - DAY * 1000, o.to + DAY * 1000]
+        }
+        self.reach[key] := r
+        return r
+    }
+
+    proc thing(s, i, o) {
+        alloc a := when.here(o.start)
+        alloc b := when.here(o.end)
+        alloc first := a // DAY
+        alloc last := b > a ? (b - 1) // DAY : first
+        alloc c := o.c
+        alloc title := event.title(c)
+        return {
+            key: f"{s.id}/{i.name}/{ical.moment(o.id)}", kind: "event", s: s, item: i, o: o, title: title == "" ? say.of("Without a name") : title, color: s.color,
+            first: first, last: last, from: a, to: b > a ? b : a, long: o.whole or b - a >= DAY, mine: self.answer_in(c)
+        }
+    }
+    proc answer_in(c) {
+        if not ical.has(c, "ATTENDEE") { return "" }
+        alloc by := invite.organizer(c)
+        if by == none or by.address in self.me { return "" }
+        for g in invite.guests(c) { if g.address in self.me { return g.state } }
+        return ""
+    }
+
+    proc birthday(b, first, last, out) {
+        for year in clock.date_of(first)[0]..=clock.date_of(last)[0] {
+            # who was born on 29 February has a birthday each year
+            alloc d := b.birthday.month == 2 and b.birthday.day == 29 and not clock.leap(year) ? 28 : b.birthday.day
+            alloc day := clock.days_of(year, b.birthday.month, d)
+            alloc age := year - b.birthday.year
+            if day < first or day > last or b.birthday.year > 0 and age < 0 { continue }
+            alloc title := b.birthday.year == 0 or age == 0 ? say.fill("Birthday: {1}", [b.name]) : say.many(age, "Birthday: {1}, {n} year", "Birthday: {1}, {n} years", [b.name])
+            append(out, {
+                key: f"birthday/{b.uid}/{day}", kind: "birthday", s: none, item: none, o: none, uid: b.uid, title: title, color: BIRTHDAYS,
+                first: day, last: day, from: day * DAY, to: (day + 1) * DAY, long: true, mine: ""
+            })
+        }
+        return none
+    }
+
+    # Everything with these words in it, also from calendars that are not shown: of one that
+    # repeats the next time from `now` on, or the last one.
+    proc find(typed, now) {
+        alloc words := [order.plain(w) for w in str.split(typed, " ") if str.trim(w) != ""]
+        if words == [] { return [] }
+        alloc out := []
+        for s in self.shelves {
+            for name, i in s.items {
+                if i.event == none or length(out) >= FOUND { continue }
+                # most texts can be ruled out without taking them apart
+                alloc c := fits_in(i.event, words)
+                if c == none { continue }
+                alloc o := none
+                if event.repeats(i.event) { o := event.next(i.event, now) }
+                if o == none { for each in event.between(i.event, now - FOR_EVER // 1000, now, MOST) { o := each } }
+                if o == none { o := event.next(i.event, now) }
+                if o != none { append(out, self.thing(s, i, o)) }
+            }
+        }
+        return in_order(out)
+    }
+
+    # The same time after a change, or none when it is not there any more.
+    proc again(key, list) {
+        for x in list { if x.key == key { return x } }
+        return none
+    }
+}
+
+# Those of a whole day first, the longer ones before the shorter.
+proc in_order(list) {
+    return lists.sort_by(list, proc(a, b) {
+        if a.first != b.first { return a.first - b.first }
+        if a.long != b.long { return a.long ? -1 : 1 }
+        if a.long and a.last != b.last { return b.last - a.last }
+        if a.from != b.from { return a.from - b.from }
+        if a.to != b.to { return b.to - a.to }
+        return a.title < b.title ? -1 : a.title > b.title ? 1 : a.key < b.key ? -1 : a.key > b.key ? 1 : 0
+    })
+}
+
+# The part of an event that has all of these words, as order.plain() makes them, or none.
+proc fits_in(e, words) {
+    for c in e.cal.kids {
+        if c.name != "VEVENT" { continue }
+        alloc text := order.plain(list_join([ical.words(c, "SUMMARY", ""), ical.words(c, "LOCATION", ""), ical.words(c, "DESCRIPTION", ""), *[g.name + " " + g.address for g in invite.guests(c)]], " "))
+        if lists.all(words, proc(w) { return str.contains(text, w) }) { return c }
+    }
+    return none
+}
+
+proc births_in(people) {
+    alloc out := []
+    for s in people {
+        if s.hidden { continue }
+        for name, i in s.items {
+            if i.card == none or card.is_group(i.card) { continue }
+            alloc b := card.birthday(i.card)
+            if b != none { append(out, {name: card.name_of(i.card), uid: i.uid, birthday: b}) }
+        }
+    }
+    return out
+}
