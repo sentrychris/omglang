@@ -51,6 +51,12 @@ items, and those builtins that only look. With machine code they cannot
 - put a new text, list or dict into a variable: only a number, `true`, `false`, `none`,
   or something that the program has already
 
+In a generator (a proc with a `yield`) `where` goes on with who asked for the value. `step` goes from a
+`for` into the generator and from its `yield` back to the `for`; `next` and `out` at a `yield` do the same. A
+task that waits hands nothing out: `next` stops in the same task again, however many others have run
+meanwhile, and `where` ends with who runs the tasks. In the block of a generator only those
+parameters can be looked at that it uses.
+
 A program that it has started can start others: those run by themselves and are
 not looked at.
 

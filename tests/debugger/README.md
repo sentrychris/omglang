@@ -31,7 +31,7 @@ mkdir -p /tmp/cases && /tmp/cases_test --write /tmp/omg-debug /tmp/cases tests/d
 
 `programs.omg` makes a program with procs that call each other and themselves, also as the last
 thing that they do and with other numbers of arguments, loops, errors,
-`finally`, objects, and closures, and the same program once more with a line before each
+`finally`, objects, closures, and generators that others go through to the end or not, and the same program once more with a line before each
 statement that writes where it is and what is in its variables. The debugger goes through the
 first one with `step` and has to be at the same places with the same values as the second one
 says. Then it goes through it again with `next`, `step`, `out`, breakpoints and conditions at
