@@ -2,18 +2,20 @@
 
 # tools/os/foreign/mount.omg
 #
-# omg-mount: the files on a disk of Windows or Linux, for reading. See README.md.
+# omg-mount: the files on a disk of Windows or Linux. See README.md.
 #
 # Whoever made the disk may mean harm, so what is on it is looked at by a program without any
-# rights: root's part starts this one again as nobody, with only the disk, open for reading,
-# and /dev/fuse. That part says what it has found, and answers the kernel once root has mounted
-# the disk. Without root there are no rights to lose, and it is all one program.
+# rights: root's part starts this one again as nobody, with only the disk, open for reading
+# unless it is to be changed, and /dev/fuse. That part says what it has found, and answers the
+# kernel once root has mounted the disk. Without root there are no rights to lose, and it is all
+# one program.
 
 import "std/json" as json
 import "std/str" as str
 import "../../lang/say.omg" as lang
 import "../../unix/lib/cmd.omg" as cmd
 import "../../unix/lib/secret.omg" as hidden
+import "change.omg" as change
 import "disk.omg" as disk
 import "open.omg" as opening
 import "serve.omg" as serve
@@ -24,13 +26,15 @@ alloc USAGE := "Usage: omg-mount DISK [DIR]        show the files on a disk in a
        omg-mount --get DISK PATH FILE
 
 For disks of Windows (NTFS, FAT, exFAT) and Linux (ext4, ext3, ext2, btrfs, also with LVM),
-which are only read. DISK is a partition like /dev/sda3, or a file with one in it. \"umount DIR\"
-ends it. On OMG OS the files are in /media, under the name of the disk, if you do not say
-where.
+which are only read, unless you say --write. DISK is a partition like /dev/sda3, or a file with
+one in it. \"umount DIR\" ends it. On OMG OS the files are in /media, under the name of the
+disk, if you do not say where.
 
 An encrypted disk needs its password, or the recovery key of BitLocker if Windows has
 encrypted it. You are asked for it each time, and it is not stored.
 
+  --write          files can be changed, on a disk of Windows (NTFS) that is not encrypted
+                   and that Windows has shut down properly. Otherwise they are only read
   --owner UID:GID  everything belongs to this user, who may read all of it
   --stay           do not go on in the background
   --key FILE       open an encrypted disk with a file that Windows has made for that (.BEK)
@@ -288,12 +292,12 @@ proc name_of(label, path) {
     return out in ["", ".", ".."] ? parts[length(parts) - 1] : out
 }
 
-# Where the volume is that was mounted last: the kernel has given it a name that was free.
+# Where the volume is that was mounted last, or "": the kernel has given it a name that was free.
 proc place_of(path) {
     alloc at := ""
     for line in str.split_lines(file_read(file_open("/proc/mounts", "r"))) {
         alloc words := str.split(line, " ")
-        if length(words) > 2 and words[2] == "fuse.omg" and plain(words[0]) == path { at := plain(words[1]) }
+        if length(words) > 2 and plain(words[0]) == path { at := plain(words[1]) }
     }
     return at
 }
@@ -324,17 +328,24 @@ proc mount_at(o, path, dir) {
     }
     if dir[:1] != "/" { panic("the directory needs its whole path, from / on") }
     if not is_dir(dir) { panic(f"there is no directory {dir}") }
+    if o.write and place_of(path) != "" { panic(lang.of("This disk is in use already.")) }
     alloc size := disk.size_of(path)
-    alloc image := file_open(path, "rb")
+    alloc fds := {"3": file_open(path, "rb")}
+    alloc locked := false                           # a stick can have a switch for that
+    if o.write { try { fds["5"] := file_open(path, "rb+") } except e { locked := true } }
     alloc h := file_open("/dev/fuse", "rb+")
+    fds["4"] := h
     alloc uid := o.owner == none ? "" : f"{o.owner[0]}:{o.owner[1]}"
-    alloc how := {stdin: "pipe", stdout: "pipe", stderr: "null", group: true, dir: "/", fds: {"3": image, "4": h}, env: speaks()}
+    alloc how := {stdin: "pipe", stdout: "pipe", stderr: "null", group: true, dir: "/", fds: fds, env: speaks()}
     if user_ids().uid == 0 { how.user := NOBODY }
-    alloc p := process_start([myself(), "--serve", path, f"{size}", uid, o.stay ? "tell" : ""], how)
+    alloc p := process_start([myself(), "--serve", path, f"{size}", uid, o.stay ? "tell" : "", has_key(fds, "5") ? "write" : ""], how)
     alloc said := opened(o, proc() { return _line(p.stdout) }, proc(line) { return tcp_write(p.stdin, line) })
     alloc owner := o.owner ?? [0, 0]
-    alloc m := process_start(["/bin/mount", "-i", "-t", "fuse.omg", "-o",
-        f"ro,nosuid,nodev,fd=0,rootmode=40000,user_id={owner[0]},group_id={owner[1]},default_permissions,allow_other{named ? ",label=" + name_of(said.label, path) : ""}", path, dir],
+    # OMG OS lets a volume go when everything is written. Linux waits for that when it knows that
+    # there is a disk below, and then nobody else can mount that one.
+    alloc type := said.writes and not on_omg_os() and file_info(path, true).special == "block" ? "fuseblk.omg" : "fuse.omg"
+    alloc m := process_start(["/bin/mount", "-i", "-t", type, "-o",
+        f"{said.writes ? "rw" : "ro"},nosuid,nodev,fd=0,rootmode=40000,user_id={owner[0]},group_id={owner[1]},default_permissions,allow_other{named ? ",label=" + name_of(said.label, path) : ""}", path, dir],
         {stdin: h, stdout: "null", stderr: "pipe"})
     alloc why := _line(m.stderr)
     if process_wait(m.process, -1) != 0 {
@@ -350,6 +361,7 @@ proc mount_at(o, path, dir) {
     }
     if named { emit f"The files are in {shown(dir)}" }
     for n in said.notes { emit n }
+    if locked { emit lang.of("This disk is protected against writing.") }
     if o.stay {
         loop true {
             alloc line := _line(p.stdout)
@@ -372,26 +384,29 @@ proc _line(pipe) {
 
 # --- the part without rights ------------------------------------------------------------
 
-# It has the disk as descriptor 3 and /dev/fuse as 4.
-proc answer_for(path, size, owner, tell) {
-    alloc fs := none
+# It has the disk as descriptor 3 and /dev/fuse as 4, and the disk once more as 5, to write to it.
+proc answer_for(path, size, owner, tell, to_write) {
+    alloc [fs, d] := [none, none]
     try {
-        fs := opening.open(disk.open_handle(file_open("/dev/fd/3", "rb"), size), path, asking(proc(line) { emit line }))
+        d := to_write ? disk.open_both(file_open("/dev/fd/3", "rb"), file_open("/dev/fd/5", "wb"), size) : disk.open_handle(file_open("/dev/fd/3", "rb"), size)
+        fs := opening.open(d, path, asking(proc(line) { emit line }))
     } except e {
         emit json.stringify({fault: disk.reason(e)})
         return none
     }
-    emit about(fs)
+    alloc writes := to_write and fs.writes
+    emit json.stringify({**json.parse(about(fs)), writes: writes})
     alloc line := stdin_readline()                  # when it is mounted, and where
     if line == false or line == "" { return none }
     alloc dir := json.parse(line).at
     # What goes wrong later is only for --stay. Otherwise nobody is there to hear it, and to
     # write into a pipe that nobody reads would be the end of this program.
-    alloc s := serve.Server(fs, {owner: owner, at: dir, say: proc(line) {
+    alloc how := {owner: owner, at: dir, say: proc(line) {
         if tell { emit line }
         return none
-    }})
-    return s.run(file_open("/dev/fd/4", "rb"), file_open("/dev/fd/4", "wb"), proc() { emit "ready" })
+    }}
+    alloc [h, to, ready] := [file_open("/dev/fd/4", "rb"), file_open("/dev/fd/4", "wb"), proc() { emit "ready" }]
+    return writes ? change.run(fs, how, h, to, ready) : serve.Server(fs, how).run(h, to, ready)
 }
 
 proc look_for(path, size, what, rest) {
@@ -428,11 +443,11 @@ proc _owner(text) {
 
 proc main(words) {
     if length(words) > 0 and words[0] in ["--serve", "--read"] { lang.use("") }
-    if length(words) == 5 and words[0] == "--serve" {
-        return answer_for(words[1], int(words[2]), words[3] == "" ? none : _owner(words[3]), words[4] != "")
+    if length(words) == 6 and words[0] == "--serve" {
+        return answer_for(words[1], int(words[2]), words[3] == "" ? none : _owner(words[3]), words[4] != "", words[5] != "")
     }
     if length(words) > 3 and words[0] == "--read" { return look_for(words[1], int(words[2]), words[3], words[4:]) }
-    alloc o := {what: "", rest: [], owner: none, stay: false, key: "", input: false, talk: false, asked: 0}
+    alloc o := {what: "", rest: [], owner: none, stay: false, key: "", input: false, talk: false, asked: 0, write: false}
     alloc i := 0
     loop i < length(words) {
         alloc w := words[i]
@@ -441,6 +456,8 @@ proc main(words) {
             o.what := w
         } elif w == "--stay" {
             o.stay := true
+        } elif w == "--write" {
+            o.write := true
         } elif w == "--input" {
             o.input := true
         } elif w == "--talk" {
