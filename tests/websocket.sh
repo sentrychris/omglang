@@ -11,7 +11,7 @@
 #     bin/omg tests/websocket/echo.omg 24011 copies         # and wstest -m fuzzingclient, or
 #     bin/omg tests/websocket/client.omg autobahn ws://127.0.0.1:9001    # at wstest -m fuzzingserver
 #
-# Ports 24011 to 24015.
+# Ports 24011 to 24017.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -35,10 +35,11 @@ trap ws_stop EXIT
 ws_start() {
     local log="$1" tries=0
     shift
+    : >"$log"
     "$@" >"$log" 2>&1 &
     WS_PIDS="$WS_PIDS $!"
     while [ $tries -lt 100 ]; do
-        grep -q ready "$log" && return 0
+        grep -qE 'ready|^http:' "$log" && return 0
         sleep 0.1
         tries=$((tries + 1))
     done
@@ -76,6 +77,11 @@ if ws_there python3; then
         ws_same "messages of all kinds, packed too, and servers that lie or say nothing" tests/websocket/answers.expected "$WS_W/client" answers 127.0.0.1:24011
     assert_eq "who breaks the rules is told so" "told 8 1002 there is no frame of the kind 3" "$(grep told "$WS_W/server.log")"
     ws_same "the same, interpreted" tests/websocket/answers.expected "$OMG_NATIVE" --vm tests/websocket/client.omg answers 127.0.0.1:24011 small
+    if ws_start "$WS_W/proxy.log" python3 tests/fetch/proxy.py 24016; then
+        assert_eq "through a proxy that the environment names" "/: 0 wrong, 4000 enough" "$(http_proxy=http://127.0.0.1:24016 within 60 "$WS_W/client" back 127.0.0.1:24011 2>&1)"
+        assert_eq "which was asked for a connection" "ready
+CONNECT 127.0.0.1:24011 HTTP/1.1 | nobody" "$(cat "$WS_W/proxy.log")"
+    fi
 else
     echo "  (skipped: python3 not installed)"
 fi
@@ -94,6 +100,13 @@ HTTP/1.1 101" "$(within 60 "$WS_W/client" silence 127.0.0.1:24014 2>&1)"
     assert_eq "and why" "ready
 NetError.Timeout: HOST: the time for it is over
 NetError.Closed: HOST: the other side is silent, and does not answer a ping either" "$(sed 's/127.0.0.1:[0-9]*/HOST/' "$WS_W/quick.log")"
+fi
+if ws_start "$WS_W/chat.log" "$OMG_NATIVE" examples/chat.omg 24017; then
+    assert_eq "examples/chat.omg gives a page, and tells all what one says" "HTTP/1.1 200 OK | <!doctype html><meta charset=utf-8><title>Chat</title>
+ is here, 1 in all
+ is here, 2 in all
+: hello
+ has left" "$(within 60 "$WS_W/client" chat 127.0.0.1:24017 2>&1)"
 fi
 
 section "Other people's clients"

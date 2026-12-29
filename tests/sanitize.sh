@@ -85,7 +85,8 @@ assert_contains "a read past the end of a block is noticed" "heap-buffer-overflo
 SAN_EXAMPLES=()
 for f in examples/*.omg; do
     case "$(basename "$f")" in
-        donut.omg|samurai.omg) ;;           # animations that never end
+        donut.omg|samurai.omg) ;;           # animations that never end,
+        chat.omg) ;;                        # and a server
         ffi_demo.omg|win32_window.omg) ;;   # libraries that may not be here
         *) SAN_EXAMPLES+=("$f") ;;
     esac
