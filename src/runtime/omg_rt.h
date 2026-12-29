@@ -4862,6 +4862,28 @@ static wchar_t *omg_os_wide(const char *s) {
     return w;
 }
 
+/* The same for the path of a file or a folder. Windows ends at 260 characters,
+ * and for folders at 248, unless a path says that it may be longer:
+ * \\?\C:\..., from the root on and with nothing in it that has to be worked out. */
+static wchar_t *omg_os_wide_path(const char *s) {
+    wchar_t *w = omg_os_wide(s);
+    if (!w || ((w[0] == '\\' || w[0] == '/' || (w[0] && w[1] == ':')) && wcslen(w) < 245)) return w;
+    DWORD n = GetFullPathNameW(w, 0, NULL, NULL);
+    if (n < 248) return w;
+    wchar_t *to = (wchar_t *)malloc(((size_t)n + 8) * sizeof(wchar_t));
+    if (!to) { free(w); return NULL; }
+    GetFullPathNameW(w, n, to + 4, NULL);
+    if (to[4] == '\\') {
+        if (to[6] == '?' || to[6] == '.') { free(to); return w; }       /* \\?\ or \\.\ already */
+        /* Another computer: \\server\folder is \\?\UNC\server\folder. */
+        GetFullPathNameW(w, n, to + 6, NULL);
+        memcpy(to + 4, L"UNC", 3 * sizeof(wchar_t));
+    }
+    memcpy(to, L"\\\\?\\", 4 * sizeof(wchar_t));
+    free(w);
+    return to;
+}
+
 /* UTF-16 -> UTF-8. Caller owns the result. NULL on failure. */
 static char *omg_os_utf8(const wchar_t *w) {
     int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
@@ -4874,7 +4896,7 @@ static char *omg_os_utf8(const wchar_t *w) {
 
 /* Attributes of `path`, or INVALID_FILE_ATTRIBUTES. */
 static DWORD omg_os_attrs(const char *path) {
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     if (!w) return INVALID_FILE_ATTRIBUTES;
     DWORD a = GetFileAttributesW(w);
     free(w);
@@ -4927,7 +4949,7 @@ static int omg_os_link_there(int at, const char *path) {
     if (at == OMG_HERE) return 0;
     DWORD a = omg_os_attrs(path);
     if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     WIN32_FIND_DATAW f;
     HANDLE h = w ? FindFirstFileW(w, &f) : INVALID_HANDLE_VALUE;
     free(w);
@@ -4949,7 +4971,7 @@ static FILE *omg_os_fopen(int at, const char *path, const char *mode, int allowe
     if (mode[0] == 'w') wm = strchr(mode, '+') ? L"wb+" : L"wb";
     else if (mode[0] == 'a') wm = L"ab";
     else if (strchr(mode, '+')) wm = L"rb+";
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return NULL; }
     FILE *fp = NULL;
     if (mode[0] == 'x') {
@@ -5006,7 +5028,7 @@ static int64_t omg_os_file_ms(FILETIME f) {
 static int omg_os_stat(int at, const char *path, int64_t *size, int64_t *mtime_ms) {
 #ifdef _WIN32
     (void)at;
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return -1; }
     WIN32_FILE_ATTRIBUTE_DATA d;
     BOOL ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d);
@@ -5045,7 +5067,7 @@ static int64_t omg_os_ms(struct timespec t) {
 static int omg_os_info(int from, const char *path, int follow, OmgFileInfo *out) {
 #ifdef _WIN32
     (void)from;
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return -1; }
     WIN32_FILE_ATTRIBUTE_DATA d;
     int ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d), link = 0;
@@ -5198,7 +5220,7 @@ static int omg_own_stream(const char *path) {
 /* Create one directory. 0 on success or if it is already there. */
 static int omg_os_mkdir(int at, const char *path) {
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return -1; }
     int rc = _wmkdir(w);
     free(w);
@@ -6980,7 +7002,7 @@ static Value omg_builtin_open_dir(Value path) {
     HANDLE folder = INVALID_HANDLE_VALUE;
     errno = omg_os_exists(at, full) ? ENOTDIR : ENOENT;
     if (omg_os_is_dir(at, full)) {
-        wchar_t *w = omg_os_wide(full);
+        wchar_t *w = omg_os_wide_path(full);
         if (w) folder = CreateFileW(w, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                                     FILE_FLAG_BACKUP_SEMANTICS | (at == OMG_HERE ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), NULL);
         free(w);
@@ -7175,7 +7197,7 @@ static Value omg_builtin_link_target(Value path) {
     int from;
     const char *full = omg_path_arg(path, &from, "link_target() expects a path string");
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(full);
+    wchar_t *w = omg_os_wide_path(full);
     HANDLE h = !w ? INVALID_HANDLE_VALUE
              : CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -7244,7 +7266,7 @@ static Value omg_builtin_make_link(Value target, Value path) {
     strcpy(whole + dir, to);
     DWORD flags = 2 | (omg_os_is_dir(OMG_HERE, whole) ? 1 : 0);   /* ..._ALLOW_UNPRIVILEGED_CREATE */
     free(whole);
-    wchar_t *wt = omg_os_wide(to), *w = omg_os_wide(full);
+    wchar_t *wt = omg_os_wide(to), *w = omg_os_wide_path(full);
     for (wchar_t *p = wt; p && *p; p++) if (*p == L'/') *p = L'\\';     /* a link knows only that */
     int ok = wt && w && CreateSymbolicLinkW(w, wt, flags);
     DWORD e = GetLastError();
@@ -7272,7 +7294,7 @@ static void omg_file_time(Value ms, const char *who, const char *expects) {
  * `follow` what a link leads to, but not in a folder. */
 static int omg_os_set_times(int at, const char *full, Value read, Value written, int follow) {
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(full);
+    wchar_t *w = omg_os_wide_path(full);
     HANDLE h = !w ? INVALID_HANDLE_VALUE
              : CreateFileW(w, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                            OPEN_EXISTING,
@@ -7370,7 +7392,7 @@ static Value omg_builtin_make_hard_link(Value old, Value path) {
     const char *was = omg_path_arg(old, &from, "make_hard_link() expects (old: str, new: str)");
     const char *full = omg_path_arg(path, &at, "make_hard_link() expects (old: str, new: str)");
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(was), *wn = omg_os_wide(full);
+    wchar_t *w = omg_os_wide_path(was), *wn = omg_os_wide_path(full);
     int ok = w && wn && CreateHardLinkW(wn, w, NULL);
     DWORD e = ok ? 0 : omg_place_why(full, GetLastError());
     free(w);
@@ -7410,7 +7432,7 @@ static Value omg_builtin_disk_space(Value path) {
     const char *full = omg_path_arg(path, &from, "disk_space() expects a path string");
     int64_t total, used, left, files = 0, files_left = 0, unit = 0;
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(full);
+    wchar_t *w = omg_os_wide_path(full);
     ULARGE_INTEGER mine, all, all_left;
     int ok = w != NULL;
     if (ok) {
@@ -7748,7 +7770,7 @@ static Value omg_builtin_read_dir(Value path) {
     if (flen > 0 && full[flen - 1] != '/' && full[flen - 1] != '\\') pattern[flen++] = '\\';
     pattern[flen++] = '*';
     pattern[flen] = 0;
-    wchar_t *wpattern = omg_os_wide(pattern);
+    wchar_t *wpattern = omg_os_wide_path(pattern);
     free(pattern);
     WIN32_FIND_DATAW fd;
     HANDLE find = wpattern ? FindFirstFileW(wpattern, &fd) : INVALID_HANDLE_VALUE;
@@ -7852,7 +7874,7 @@ static Value omg_remove(Value path, int dir) {
     const char *full = omg_path_arg(path, &at, dir ? "remove_dir() expects a path" : "file_remove() expects a path");
     if (!full[0]) omg_fail("FileError", ENOENT, "cannot remove");
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(full);
+    wchar_t *w = omg_os_wide_path(full);
     if (!w) {
         omg_panicf("FileError.NotFound", "cannot remove '%s': invalid path", full);
     }
@@ -7893,8 +7915,8 @@ static Value omg_builtin_file_rename(Value old_path, Value new_path) {
     const char *full_new = omg_path_arg(new_path, &new_at, "file_rename() expects (old_path, new_path)");
     if (!full_old[0] || !full_new[0]) omg_fail("FileError", ENOENT, "cannot rename");
 #ifdef _WIN32
-    wchar_t *wold = omg_os_wide(full_old);
-    wchar_t *wnew = omg_os_wide(full_new);
+    wchar_t *wold = omg_os_wide_path(full_old);
+    wchar_t *wnew = omg_os_wide_path(full_new);
     if (!wold || !wnew) {
         free(wold);
         free(wnew);
@@ -9721,23 +9743,24 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
     int64_t left = timeout.v.i;
     if (left > 2147483647) left = 2147483647;
 #ifdef _WIN32
-    /* select() with sets sized for this call: an fd_set is a count and
-     * an array, and Winsock reads as many entries as the count says. */
-    size_t set_bytes = sizeof(u_int) * 2 + sizeof(SOCKET) * (size_t)(n + 1);
-    fd_set *rs = (fd_set *)malloc(set_bytes), *ws = (fd_set *)malloc(set_bytes), *es = (fd_set *)malloc(set_bytes);
-    if (!rs || !ws || !es) { fprintf(stderr, "out of memory\n"); exit(1); }
+    WSAPOLLFD *fds = (WSAPOLLFD *)calloc((size_t)n + 1, sizeof(WSAPOLLFD));
+    if (!fds) { fprintf(stderr, "out of memory\n"); exit(1); }
     LONG seen = omg_interrupt_count;
     int others = 0, nap = 1;
-    for (int i = 0; i < n; i++) others += other[i];
+    for (int i = 0; i < n; i++) {
+        others += other[i];
+        fds[i].fd = other[i] ? INVALID_SOCKET : socks[i];   /* which it passes over */
+        fds[i].events = i < nr ? POLLRDNORM : POLLWRNORM;
+    }
     int64_t until = left > 0 ? omg_ticks() + left : 0;
     for (;;) {
-        /* Nothing wakes select when the user presses Ctrl-C, so once
+        /* Nothing wakes WSAPoll when the user presses Ctrl-C, so once
          * the program listens for that the wait goes in short steps. */
         int64_t step = left;
         if (omg_interrupt_armed && (step < 0 || step > 100)) step = 100;
         int got = 0, found = 0;
         if (others > 0) {
-            /* select takes sockets only, and nothing tells when a pipe
+            /* WSAPoll takes sockets only, and nothing tells when a pipe
              * has something to read, so the wait goes in short steps. */
             for (int i = 0; i < n; i++) {
                 if (!other[i]) continue;
@@ -9756,28 +9779,13 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
             omg_nap((DWORD)(step < 0 ? 3600000 : step));
         } else {
             omg_short_ticks(step);
-            rs->fd_count = 0; ws->fd_count = 0; es->fd_count = 0;
-            for (int i = 0; i < n; i++) {
-                if (other[i]) continue;
-                if (i < nr) rs->fd_array[rs->fd_count++] = socks[i];
-                else ws->fd_array[ws->fd_count++] = socks[i];
-                es->fd_array[es->fd_count++] = socks[i];
-            }
-            struct timeval tv;
-            tv.tv_sec = (long)(step / 1000);
-            tv.tv_usec = (long)((step % 1000) * 1000);
-            got = select(0, rs, ws, es, step < 0 ? NULL : &tv);
+            got = WSAPoll(fds, (ULONG)n, step < 0 ? -1 : (int)step);
             if (got < 0) {
-                free(rs); free(ws); free(es); free(socks); free(other); free(ready);
+                free(fds); free(socks); free(other); free(ready);
                 omg_fail_sock("NetError", OMG_SOCK_ERROR(), "tcp_poll");
             }
             if (got > 0) {
-                for (int i = 0; i < n; i++) {
-                    if (other[i]) continue;
-                    fd_set *set = i < nr ? rs : ws;
-                    for (u_int k = 0; k < set->fd_count; k++) if (set->fd_array[k] == socks[i]) ready[i] = 1;
-                    for (u_int k = 0; k < es->fd_count; k++) if (es->fd_array[k] == socks[i]) ready[i] = 1;
-                }
+                for (int i = 0; i < n; i++) if (!other[i] && fds[i].revents) ready[i] = 1;
                 break;
             }
         }
@@ -9788,7 +9796,7 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
             if (left <= 0) break;
         }
     }
-    free(rs); free(ws); free(es);
+    free(fds);
 #else
     struct pollfd *fds = (struct pollfd *)calloc((size_t)n + 1, sizeof(struct pollfd));
     if (!fds) { fprintf(stderr, "out of memory\n"); exit(1); }
