@@ -70,6 +70,13 @@ bounds() {
     echo "ok bounds of the next leaf"
 }
 
+others() {
+    local bad=0
+    part "a tree that others write to" "the disk keeps what it had" ./tree meets || bad=1
+    part "a block that others write to" "the disk keeps what it had" ./tree worn || bad=1
+    done_with "mistakes of others" "$bad"
+}
+
 cuts() {
     local bad=0 i
     for ((i = 1; i <= TIMES; i++)); do
@@ -126,7 +133,7 @@ each_other() {
     done_with "both read the same" "$bad"
 }
 
-(random; bounds; each_other) > one.txt 2>&1 &
+(random; bounds; others; each_other) > one.txt 2>&1 &
 cuts > two.txt 2>&1 &
 special > three.txt 2>&1 &
 faults > four.txt 2>&1
