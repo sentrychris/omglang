@@ -1,0 +1,297 @@
+;;;omg
+
+# tools/desktop/sound/mics.omg: which microphones there are, which one is
+# listened to, and what programs get of it.
+#
+# A microphone is a part of a sound card, or a card of its own. One is on
+# at a time, and only while a program records:
+#
+#   - One that was not there before comes first: somebody has just plugged
+#     it in.
+#   - After that, the one that a person chose last, whenever it is there.
+#   - When it is pulled out, the next best goes on.
+#
+# Each has a volume, which is kept (cards.omg does that). It is worked out
+# here and not in the card. No sockets in here and no programs, only what
+# soundd.omg asks.
+
+import "std/str" as str
+import "cards.omg" as cards
+import "mixer.omg" as x
+import "wire.omg" as w
+
+alloc RATE := 48_000           # how the kernel gives the sound, with two channels
+alloc MOST_AT_ONCE := 9_600    # frames
+alloc AGAIN := 2000            # ms until one that did not work is tried again
+alloc MOST_KNOWN := 40
+
+alloc NOBODY := {id: w.NONE - 1, name: "none", title: "No microphone", key: "", twin: 1, volume: w.FULL, muted: false, rank: 0, number: -1, tried: 0}
+
+# `now` is the one that would be listened to, and `h` is it when it is on.
+alloc st := {known: [], now: NOBODY, top: 0, h: false, status: "", since: 0, got: 0, gain: 0}
+
+proc present() { return [m for m in st.known if m.number >= 0] }
+
+proc find(key, twin) {
+    for m in st.known {
+        if m.key == key and m.twin == twin { return m }
+    }
+    return none
+}
+
+proc named(name) {
+    for m in present() {
+        if m.name == name { return m }
+    }
+    return none
+}
+
+proc numbered(id) {
+    for m in present() {
+        if m.id == id { return m }
+    }
+    return none
+}
+
+proc add(key, twin, title, name) {
+    alloc m := {id: length(st.known), name: name, title: title, key: key, twin: twin, volume: w.FULL, muted: false, rank: 0, number: -1, tried: 0}
+    append(st.known, m)
+    return m
+}
+
+# Look which are there. Returns [those that came, those that went].
+proc look(now) {
+    alloc there := [about for about in cards.list() if about[4]]
+    alloc gone := []
+    for m in present() {
+        if length([1 for about in there if about[0] == m.number and cards.kind(about) == m.key]) > 0 { continue }
+        if st.h != false and st.now.id == m.id { off() }
+        m.number := -1
+        append(gone, m)
+    }
+    alloc came := []
+    for about in there {
+        if length([1 for m in present() if m.number == about[0]]) > 0 { continue }
+        alloc key := cards.kind(about)
+        alloc twin := 1
+        alloc m := find(key, 1)
+        loop m != none and m.number >= 0 {
+            twin += 1
+            m := find(key, twin)
+        }
+        if m == none {
+            alloc built_in := about[1] == "HDA-Intel"
+            alloc title := built_in ? "Built-in microphone" : about[2]
+            alloc name := (built_in ? "built-in-" : "") + cards.slug(about[2])
+            m := add(key, twin, twin == 1 ? title : f"{title} ({twin})", twin == 1 ? name : f"{name}-{twin}")
+            prefer(m)
+        }
+        m.number := about[0]
+        m.tried := 0
+        append(came, m)
+    }
+    choose(now)
+    return [came, gone]
+}
+
+proc prefer(m) {
+    st.top += 1
+    m.rank := st.top
+    return changed()
+}
+
+# Take the best of them. The one that is on is not left for one that comes back while
+# somebody records, except when that is the better one.
+proc choose(now) {
+    alloc out := NOBODY
+    for m in present() {
+        if m.tried > 0 and now - m.tried < AGAIN { continue }
+        if out.id == NOBODY.id or m.rank > out.rank { out := m }
+    }
+    if out.id != st.now.id { off() }
+    st.now := out
+    return out
+}
+
+# --- listening
+
+proc is_on() { return st.h != false }
+
+# Switch it on. False when there is none, or it does not work.
+proc on(now) {
+    if st.h != false { return true }
+    if st.now.number < 0 { return false }
+    alloc path := cards.device(st.now)
+    # Pretended cards (cards:DIR) are files, which cannot be for both.
+    if cards.st.root != "" and file_exists(path + ".mic") { path := path + ".mic" }
+    try {
+        st.h := file_open(path, "rb")
+    } except e {
+        st.now.tried := now
+        choose(now)
+        return false
+    }
+    alloc status := f"{cards.st.root}/proc/asound/card{st.now.number}/pcm0c/sub0/status"
+    st.status := file_exists(status) ? status : ""
+    st.since := now
+    st.got := 0
+    # no click at the start
+    st.gain := 0
+    return true
+}
+
+proc off() {
+    if st.h != false {
+        try { file_close(st.h) } except e { }
+    }
+    st.h := false
+    return none
+}
+
+# How many frames wait. Without the file that says so it goes by the clock.
+proc waiting(now) {
+    if st.status == "" { return (now - st.since) * RATE // 1000 - st.got }
+    for line in str.split(read_file(st.status), "\n") {
+        if line[:5] == "avail" { return int(str.trim(line[str_find(line, ":") + 1:])) }
+    }
+    return 0
+}
+
+# What it has heard since the last time, as [left, right], at the volume that it has. With
+# nothing new these are empty. When it is gone, the next one is on at the next call.
+proc heard(now) {
+    alloc left := []
+    alloc right := []
+    if not on(now) { return [left, right] }
+    alloc b := to_bytes([])
+    try {
+        alloc n := waiting(now)
+        if n <= 0 { return [left, right] }
+        b := file_read(st.h, (n > MOST_AT_ONCE ? MOST_AT_ONCE : n) * 4)
+        if length(b) < 4 { raise("it has ended") }
+    } except e {
+        off()
+        st.now.tried := now
+        choose(now)
+        return [left, right]
+    }
+    alloc n := length(b) // 4
+    st.got += n
+    x.unpack(b, 0, 4, n, left)
+    x.unpack(b, 2, 4, n, right)
+    alloc gain := st.now.muted ? 0 : x.gain(st.now.volume)
+    louder(left, st.gain, gain)
+    louder(right, st.gain, gain)
+    st.gain := gain
+    return [left, right]
+}
+
+# At another volume, which it reaches after a hundredth of a second.
+proc louder(xs, old, new) {
+    if old == 65536 and new == 65536 { return none }
+    alloc by := length(xs) < RATE // 100 ? length(xs) : RATE // 100
+    alloc i := 0
+    loop i < length(xs) {
+        alloc v := xs[i] * (i < by ? old + (new - old) * i // by : new) >> 16
+        xs[i] := v > 32767 ? 32767 : (v < -32768 ? -32768 : v)
+        i += 1
+    }
+    return none
+}
+
+# --- what a program gets
+
+# options: rate, channels (1 or 2), step (so many bytes at a time)
+proc listener(id, options) {
+    alloc l := {
+        id: id, rate: options.rate, channels: options.channels, frame: 2 * options.channels, step: options.step,
+        held: false, gone: false, lost: 0,
+        wait: bytes_repeat(0, options.step), have: 0,    # not yet a whole piece
+        came: 0,                                         # bytes that were heard in all
+        conv: false, between: 0, before_left: [], before_right: []
+    }
+    if l.rate != RATE {
+        l.conv := x.converter(RATE, l.rate)
+        l.before_left := list_repeat(0, l.conv.taps)
+        l.before_right := list_repeat(0, l.conv.taps)
+    }
+    return l
+}
+
+# Give it what was heard. Returns the pieces that are complete now. One channel is the
+# left side, as the kernel has it.
+proc hear(l, left, right) {
+    alloc n := length(left)
+    if l.conv != false {
+        alloc c := l.conv
+        l.before_left := l.before_left + left
+        if l.channels == 2 { l.before_right := l.before_right + right }
+        # So many that all samples that they look at are there.
+        n := ((length(l.before_left) - c.taps + 1) * c.to - 1 - l.between) // c.from
+        n := n < 0 ? 0 : n
+        left := list_repeat(0, n)
+        x.convert(c, l.before_left, l.between, n, left)
+        if l.channels == 2 {
+            right := list_repeat(0, n)
+            x.convert(c, l.before_right, l.between, n, right)
+        }
+        alloc past := (l.between + c.from * n) // c.to
+        l.between := (l.between + c.from * n) % c.to
+        l.before_left := l.before_left[past:]
+        if l.channels == 2 { l.before_right := l.before_right[past:] }
+    }
+    alloc out := []
+    alloc b := l.wait
+    alloc at := l.have
+    alloc i := 0
+    loop i < n {
+        alloc v := left[i]
+        b[at] := v & 255
+        b[at + 1] := (v >> 8) & 255
+        if l.channels == 2 {
+            v := right[i]
+            b[at + 2] := v & 255
+            b[at + 3] := (v >> 8) & 255
+        }
+        at += l.frame
+        if at == l.step {
+            append(out, b)
+            b := bytes_repeat(0, l.step)
+            at := 0
+        }
+        i += 1
+    }
+    l.wait := b
+    l.have := at
+    l.came += n * l.frame
+    return out
+}
+
+# --- what is kept
+
+proc changed() {
+    alloc out := []
+    for m in st.known { append(out, {key: m.key, twin: m.twin, title: m.title, name: m.name, volume: m.volume, muted: m.muted, rank: m.rank}) }
+    cards.st.mics := out[:MOST_KNOWN]
+    return cards.changed()
+}
+
+# After cards.remember. What makes no sense is left out.
+proc remember() {
+    alloc kept := []
+    try { kept := cards.st.mics[:MOST_KNOWN] } except e { }
+    for k in kept {
+        try {
+            alloc v := {key: k.key, twin: int(k.twin), title: k.title, name: k.name, volume: int(k.volume), muted: k.muted == true, rank: int(k.rank)}
+            if type_of(v.key) != 4 or type_of(v.title) != 4 or type_of(v.name) != 4 or v.key == "" or v.twin < 1 { continue }
+            if v.volume < 0 or v.volume > 4 * w.FULL or find(v.key, v.twin) != none { continue }
+            alloc m := add(v.key, v.twin, v.title, v.name)
+            m.volume := v.volume
+            m.muted := v.muted
+            m.rank := v.rank
+            if v.rank > st.top { st.top := v.rank }
+        } except e { }
+    }
+    cards.st.mics := []
+    return none
+}
