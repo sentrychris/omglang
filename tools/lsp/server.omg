@@ -1,0 +1,692 @@
+;;;omg
+
+# tools/lsp/server.omg
+#
+# The server itself: it reads messages, keeps the texts as they are in the editor,
+# answers, and says without being asked what is wrong with them.
+#
+# There is one thread, so nothing may take long. A request is answered at once.
+# Problems come in three turns: those of a text that has changed as soon as no
+# other message waits; everything that a change can mean for the other open
+# texts, a few milliseconds at a time, when nobody has typed for a moment; and what is
+# found out from the kinds of values, by a second process (kinds.omg), a little later
+# and after a text has been saved.
+
+import "std/json" as json
+import "std/path" as path
+import "answers.omg" as answers
+import "features.omg" as features
+import "format.omg" as format
+import "kinds.omg" as kinds
+import "navigation.omg" as navigation
+import "place.omg" as place
+import "problems.omg" as problems
+import "rpc.omg" as rpc
+import "semantic.omg" as semantic
+import "space.omg" as space
+
+alloc NAME := "omg-lsp"
+alloc VERSION := "1.0"
+
+alloc REST := 150               # ms without a change until everything is looked at again
+alloc LONG_REST := 400          # and until the kinds of values are
+alloc SOON := 20                # ms that the first look after a change may take for other files
+alloc SLICE := 8                # ms of work until somebody looks for messages again
+
+alloc FAR := 1 << 60
+
+proc capabilities(encoding: String): Dict {
+    return {
+        positionEncoding: encoding,
+        textDocumentSync: {openClose: true, change: 2, save: {includeText: false}},
+        completionProvider: {triggerCharacters: [".", "\"", "/"], resolveProvider: true},
+        hoverProvider: true,
+        signatureHelpProvider: {triggerCharacters: ["(", ","], retriggerCharacters: [","]},
+        definitionProvider: true,
+        referencesProvider: true,
+        documentHighlightProvider: true,
+        renameProvider: {prepareProvider: true},
+        documentSymbolProvider: true,
+        workspaceSymbolProvider: true,
+        foldingRangeProvider: true,
+        documentLinkProvider: {resolveProvider: false},
+        documentFormattingProvider: true,
+        documentRangeFormattingProvider: true,
+        codeActionProvider: {codeActionKinds: ["quickfix"]},
+        semanticTokensProvider: {legend: {tokenTypes: semantic.TYPES, tokenModifiers: semantic.MODIFIERS}, range: true, full: {delta: true}},
+        workspace: {workspaceFolders: {supported: true, changeNotifications: true}}
+    }
+}
+
+# A text that is open: what the server has told the editor about it.
+class Told {
+    alloc version := none
+    alloc said := ""            # the last problems, as they were sent
+    alloc tokens := []          # the last colours, and their number
+    alloc result := 0
+    alloc asked := 0            # the age of the text when its values were asked about
+}
+
+class Server {
+    proc init(wire) {
+        self.wire := wire
+        self.files := space.Space()
+        self.client := answers.Client()
+        self.state := "new"         # then "running", then "stopped"
+        self.settings := {enabled: true, unused: true, undefinedNames: true, kinds: true}
+        self.told := {}             # of each open text, by its path
+        self.waiting := []          # messages that have been read but not answered
+        self.now_for := none        # the id of the request that is being answered
+        self.stopped := {}          # ids that nobody waits for any more
+        self.fresh := {}            # texts that have changed and whose problems nobody has told
+        self.rest_at := FAR         # when to look at everything again
+        self.rest_for := []         # the texts that are still to be looked at then
+        self.part := 0              # the number of the chunk of the first of them where to go on
+        self.kinds_at := FAR
+        self.kinds_for := {}        # the texts whose values are to be looked at
+        self.helper := kinds.Helper()
+        self.items := []            # the last completions, and for which text
+        self.items_for := ""
+        self.items_number := 0
+        self.asked := 0             # how many questions the server has asked
+        self.results := 0
+        self.files.pause := proc() { return self.look_up() }
+    }
+
+    proc log(text: String) { kinds.complain(text) }
+
+    # --- the loop ---
+
+    # Until the editor has gone. Returns the exit code.
+    proc run(): Int {
+        loop true {
+            if length(self.waiting) == 0 { self.read(0) }
+            if length(self.waiting) > 0 {
+                alloc message := list_pop(self.waiting, 0)
+                if message == "exit" { return self.leave(self.state == "stopped" ? 0 : 1) }
+                self.receive(message)
+                continue
+            }
+            if not self.wire.open { return self.leave(self.state == "stopped" ? 0 : 1) }
+            alloc now := clock_ms()
+            if length(self.fresh) > 0 {
+                self.publish_fresh()
+            } elif now >= self.rest_at {
+                self.look_again()
+            } elif now >= self.kinds_at and not self.helper.is_busy() {
+                self.ask_for_kinds()
+            } else {
+                alloc next := self.rest_at < self.kinds_at and not self.helper.is_busy() or self.kinds_at == FAR ? self.rest_at : self.kinds_at
+                if self.helper.is_busy() { next := self.rest_at }
+                self.sleep(next == FAR ? -1 : next - now)
+            }
+        }
+    }
+    proc leave(code: Int): Int {
+        self.helper.stop()
+        return code
+    }
+
+    # Take in what has come, without waiting longer than `ms`.
+    proc read(ms: Int) {
+        if self.wire.fill(ms) { loop self.wire.fill(0) { } }
+        loop true {
+            alloc b := self.wire.next()
+            if b == none { break }
+            alloc message := rpc.parsed(b)
+            if type_of(message) != 6 {
+                # An array would be several at once, which this protocol does not have.
+                self.wire.refuse(none, message == none ? rpc.UNREADABLE : rpc.INVALID, message == none ? "This is not JSON." : "A message is an object.")
+                continue
+            }
+            if has_key(message, "method") and message.method == "exit" { append(self.waiting, "exit") }
+            elif has_key(message, "method") and message.method == "$/cancelRequest" {
+                alloc id := answers.at(message, ["params", "id"])
+                if id != none { self.stopped[json.stringify(id)] := true }
+            } else { append(self.waiting, message) }
+        }
+    }
+    proc sleep(ms: Int) {
+        alloc handles := [self.wire.input, *self.helper.handles()]
+        alloc ready := tcp_poll(handles, [], ms)[0]
+        for h in ready { if h != self.wire.input { self.hear_kinds() } }
+    }
+    # While something takes long: does anybody still wait for it?
+    proc look_up() {
+        self.read(0)
+        if self.now_for != none and has_key(self.stopped, self.now_for) { raise("Stopped", "nobody waits for this") }
+    }
+
+    # --- messages ---
+
+    proc receive(message: Dict) {
+        alloc id := has_key(message, "id") ? message.id : none
+        alloc method := has_key(message, "method") ? message.method : none
+        if method == none {
+            # An answer to a question of the server's.
+            if has_key(message, "result") and id == "settings" { self.take_settings(message.result) }
+            elif not has_key(message, "result") and not has_key(message, "error") { self.wire.refuse(id, rpc.INVALID, "A message has a method.") }
+            return none
+        }
+        if type_of(method) != 4 { return self.wire.refuse(id, rpc.INVALID, "The method of a message is a string.") }
+        alloc params := has_key(message, "params") and type_of(message.params) == 6 ? message.params : {}
+        self.files.begin()
+        if not has_key(message, "id") {
+            try { self.note(method, params) } except e { self.log(f"{method}: {e}") }
+            return none
+        }
+        alloc key := json.stringify(id)
+        if has_key(self.stopped, key) {
+            dict_delete(self.stopped, key)
+            return self.wire.refuse(id, rpc.CANCELLED, "This was cancelled.")
+        }
+        self.now_for := key
+        try {
+            self.request(id, method, params)
+        } except e: Stopped {
+            self.wire.refuse(id, rpc.CANCELLED, "This was cancelled.")
+        } except e: Refused {
+            self.wire.refuse(id, rpc.INVALID_PARAMS, e[9:])
+        } except e {
+            self.log(f"{method}: {e}")
+            self.wire.refuse(id, rpc.FAILED, f"{method} failed: {e}")
+        }
+        self.now_for := none
+        # One that came for a request that is answered already means nothing.
+        if length(self.stopped) > 0 {
+            alloc still := {}
+            for m in self.waiting { if type_of(m) == 6 and has_key(m, "id") and has_key(self.stopped, json.stringify(m.id)) { still[json.stringify(m.id)] := true } }
+            self.stopped := still
+        }
+        self.files.tidy()
+    }
+
+    # What the editor tells.
+    proc note(method: String, params: Dict) {
+        if self.state != "running" { return none }
+        if method == "textDocument/didOpen" { self.did_open(params.textDocument) }
+        elif method == "textDocument/didChange" { self.did_change(params.textDocument, params.contentChanges) }
+        elif method == "textDocument/didClose" { self.did_close(params.textDocument.uri) }
+        elif method == "textDocument/didSave" { self.did_save(rpc.path_of(params.textDocument.uri)) }
+        elif method == "initialized" { self.initialized() }
+        elif method == "workspace/didChangeConfiguration" { self.did_configure(params) }
+        elif method == "workspace/didChangeWatchedFiles" {
+            self.files.invalidate([rpc.path_of(c.uri) for c in params.changes])
+            self.everything()
+        } elif method == "workspace/didChangeWorkspaceFolders" {
+            alloc gone := [rpc.path_of(f.uri) for f in params.event.removed]
+            self.files.set_roots([*[r for r in self.files.roots if not (r in gone)], *[rpc.path_of(f.uri) for f in params.event.added]])
+            self.everything()
+        }
+        # What else there is to be told, nobody here has a use for.
+    }
+
+    proc request(id, method: String, params: Dict) {
+        if method == "initialize" {
+            if self.state != "new" { return self.wire.refuse(id, rpc.INVALID, "The server is running already.") }
+            return self.wire.answer(id, self.initialize(params))
+        }
+        if self.state == "new" { return self.wire.refuse(id, rpc.NOT_STARTED, "The server waits for `initialize`.") }
+        if self.state == "stopped" { return self.wire.refuse(id, rpc.INVALID, "The server has been shut down.") }
+        if method == "shutdown" {
+            self.state := "stopped"
+            return self.wire.answer(id, none)
+        }
+        if method == "workspace/symbol" {
+            alloc query := type_of(answers.at(params, ["query"])) == 4 ? params.query : ""
+            return self.wire.answer(id, answers.symbols(self.files, navigation.workspace_symbols(self.files, query)))
+        }
+        if method == "completionItem/resolve" { return self.wire.answer(id, self.resolve(params)) }
+        if not has_key(ABOUT_A_FILE, method) { return self.wire.refuse(id, rpc.UNKNOWN_METHOD, f"There is no {method} here.") }
+        alloc uri := answers.at(params, ["textDocument", "uri"])
+        if type_of(uri) != 4 { raise("Refused", "textDocument.uri is missing.") }
+        alloc name := rpc.path_of(uri)
+        alloc file := self.files.get(name)
+        if file == none { return self.wire.answer(id, has_key(LISTS, method) ? [] : none) }
+        if ABOUT_A_FILE[method] {
+            alloc at := self.byte_at(file, answers.at(params, ["position"]))
+            return self.wire.answer(id, self.about_place(method, file, at, params))
+        }
+        self.about_file(id, method, file, name, uri, params)
+    }
+
+    proc byte_at(file, position): Int {
+        alloc line := answers.at(position, ["line"])
+        alloc character := answers.at(position, ["character"])
+        if type_of(line) != 2 or type_of(character) != 2 { raise("Refused", "A position has a line and a character.") }
+        return place.byte_at(file.doc, line, character)
+    }
+    proc range_of(params: Dict): Dict {
+        alloc range := answers.at(params, ["range"])
+        for end in ["start", "end"] {
+            if type_of(answers.at(range, [end, "line"])) != 2 or type_of(answers.at(range, [end, "character"])) != 2 { raise("Refused", "A range has a start and an end.") }
+        }
+        return range
+    }
+
+    # A request about one place of a text.
+    proc about_place(method: String, file, at: Int, params: Dict) {
+        alloc files := self.files
+        alloc client := self.client
+        if method == "textDocument/completion" {
+            self.items_number += 1
+            self.items := features.completion(files, file, at)
+            self.items_for := file.path
+            return answers.items(client, file, self.items, self.items_number)
+        }
+        if method == "textDocument/hover" { return answers.hover(client, file, features.hover(files, file, at)) }
+        if method == "textDocument/signatureHelp" { return answers.signatures(client, features.signature_help(files, file, at)) }
+        if method == "textDocument/definition" {
+            alloc to := navigation.definition(files, file, at)
+            return to == none ? none : answers.location(files, to[0], to[1], to[2])
+        }
+        if method == "textDocument/references" {
+            alloc found := navigation.references(files, file, at, answers.at(params, ["context", "includeDeclaration"]) != false)
+            return [one for one in [answers.location(files, u[0], u[1], u[2]) for u in found] if one != none]
+        }
+        if method == "textDocument/documentHighlight" { return answers.highlights(file, navigation.highlights(files, file, at)) }
+        if method == "textDocument/prepareRename" {
+            alloc found := navigation.prepare_rename(files, file, at)
+            return found == none ? none : {range: place.range(file, found[0], found[1]), placeholder: found[2]}
+        }
+        # textDocument/rename
+        alloc name := answers.at(params, ["newName"])
+        if type_of(name) != 4 { raise("Refused", "newName is missing.") }
+        alloc found := navigation.rename(files, file, at, name)
+        if type_of(found) == 4 { raise("Refused", found) }
+        return answers.changes(files, found, name)
+    }
+
+    # And one about a text as a whole.
+    proc about_file(id, method: String, file, name: String, uri: String, params: Dict) {
+        alloc files := self.files
+        if method[:27] == "textDocument/semanticTokens" { return self.colours(id, method, file, name, params) }
+        alloc out := none
+        if method == "textDocument/documentSymbol" { out := answers.outline(self.client, file, uri, navigation.outline(file)) }
+        elif method == "textDocument/foldingRange" { out := answers.folding(navigation.folding(file)) }
+        elif method == "textDocument/documentLink" { out := answers.links(files, file, navigation.links(files, file)) }
+        elif method == "textDocument/codeAction" {
+            alloc only := answers.at(params, ["context", "only"])
+            alloc wanted := type_of(only) != 5 or "quickfix" in only or "" in only
+            out := wanted ? answers.actions(files, self.client, file, problems.of_file(files, file, self.settings, 0), self.range_of(params)) : []
+        } else {
+            alloc first := 0
+            alloc last := FAR
+            if method == "textDocument/rangeFormatting" {
+                alloc range := self.range_of(params)
+                first := range.start.line
+                last := range.end.line
+                # One that ends at the start of a line does not mean that line.
+                if range.end.character == 0 and last > first { last -= 1 }
+            }
+            alloc size := answers.at(params, ["options", "tabSize"])
+            alloc spaces := answers.at(params, ["options", "insertSpaces"]) != false
+            size := type_of(size) == 2 and size > 0 and size < 100 ? size : 4
+            alloc lines := format.lines(file.doc.b, spaces ? list_join(list_repeat(" ", size), "") : "\t")
+            out := lines == none ? [] : answers.format_edits(file, lines, first, last)
+        }
+        self.wire.answer(id, out)
+    }
+
+    proc colours(id, method: String, file, name: String, params: Dict) {
+        if method == "textDocument/semanticTokens/range" {
+            alloc range := self.range_of(params)
+            return self.wire.answer_with(id, f"{{\"data\":{semantic.written(semantic.tokens(file, range.start.line, range.end.line))}}}")
+        }
+        alloc now := semantic.tokens(file, 0, -1)
+        alloc told := has_key(self.told, name) ? self.told[name] : none
+        alloc before := answers.at(params, ["previousResultId"])
+        alloc old := told != none and told.result > 0 and before == "" + told.result ? told.tokens : none
+        self.results += 1
+        if told != none {
+            told.tokens := now
+            told.result := self.results
+        }
+        if method == "textDocument/semanticTokens/full/delta" and old != none {
+            alloc change := semantic.difference(old, now)
+            alloc edits := length(change) == 0 ? "" : f"{{\"start\":{change[0]},\"deleteCount\":{change[1]},\"data\":{semantic.written(change[2])}}}"
+            return self.wire.answer_with(id, f"{{\"resultId\":\"{self.results}\",\"edits\":[{edits}]}}")
+        }
+        self.wire.answer_with(id, f"{{\"resultId\":\"{self.results}\",\"data\":{semantic.written(now)}}}")
+    }
+
+    # The text of a completion, for the one that the user has stopped at.
+    proc resolve(item: Dict): Dict {
+        alloc data := answers.at(item, ["data"])
+        if type_of(data) != 5 or length(data) != 2 or data[0] != self.items_number or type_of(data[1]) != 2 or data[1] < 0 or data[1] >= length(self.items) { return item }
+        alloc file := self.files.get(self.items_for)
+        if file == none { return item }
+        alloc text := features.about(self.files.infer, self.items[data[1]].about, file)
+        if text != none { item.documentation := answers.markup(self.client, text) }
+        return item
+    }
+
+    # --- the start ---
+
+    proc initialize(params: Dict): Dict {
+        self.client.read(params)
+        # The first encoding on the editor's list that is known here.
+        alloc encoding := "utf-16"
+        alloc offered := answers.at(params, ["capabilities", "general", "positionEncodings"])
+        if type_of(offered) == 5 {
+            alloc known := [e for e in offered if e in ["utf-8", "utf-16", "utf-32"]]
+            if length(known) > 0 { encoding := known[0] }
+        }
+        place.count_in(encoding)
+        alloc roots := []
+        alloc folders := answers.at(params, ["workspaceFolders"])
+        if type_of(folders) == 5 { for f in folders { if type_of(answers.at(f, ["uri"])) == 4 { append(roots, rpc.path_of(f.uri)) } } }
+        if length(roots) == 0 and type_of(answers.at(params, ["rootUri"])) == 4 { roots := [rpc.path_of(params.rootUri)] }
+        if length(roots) == 0 and type_of(answers.at(params, ["rootPath"])) == 4 { roots := [path.normalize(params.rootPath)] }
+        self.files.set_roots(roots)
+        self.take_settings(answers.at(params, ["initializationOptions"]))
+        self.state := "running"
+        return {serverInfo: {name: NAME, version: VERSION}, capabilities: capabilities(encoding)}
+    }
+
+    proc initialized() {
+        alloc wanted := []
+        if self.client.register_settings { append(wanted, {id: "settings", method: "workspace/didChangeConfiguration", registerOptions: {section: "omg"}}) }
+        if self.client.register_files {
+            append(wanted, {id: "files", method: "workspace/didChangeWatchedFiles", registerOptions: {watchers: [{globPattern: "**/*.omg"}, {globPattern: "**/omg.toml"}]}})
+        }
+        if length(wanted) > 0 { self.wire.ask("register", "client/registerCapability", {registrations: wanted}) }
+        self.ask_for_settings()
+    }
+
+    # --- settings ---
+
+    proc ask_for_settings() {
+        if self.client.configuration { self.wire.ask("settings", "workspace/configuration", {items: [{section: "omg"}]}) }
+    }
+    proc did_configure(params: Dict) {
+        alloc given := answers.at(params, ["settings"])
+        # Some editors send them, others want to be asked.
+        if type_of(given) == 6 and length(given) > 0 { self.take_settings(has_key(given, "omg") ? given.omg : given) } else { self.ask_for_settings() }
+    }
+    # {diagnostics: {enabled, unused, undefinedNames, kinds}}, or a list with that in it.
+    proc take_settings(given) {
+        if type_of(given) == 5 { given := length(given) > 0 ? given[0] : none }
+        alloc diagnostics := answers.at(given, ["diagnostics"])
+        alloc changed := false
+        for name in self.settings {
+            # What is not there is as it was at the start.
+            alloc value := answers.at(diagnostics, [name]) != false
+            if value != self.settings[name] {
+                self.settings[name] := value
+                changed := true
+            }
+        }
+        if changed { self.everything() }
+    }
+
+    # --- texts ---
+
+    proc did_open(doc: Dict) {
+        alloc name := rpc.path_of(doc.uri)
+        self.files.uris[name] := doc.uri
+        self.files.open(name, string_bytes(doc.text))
+        alloc told := Told()
+        told.version := answers.at(doc, ["version"])
+        self.told[name] := told
+        self.changed(name)
+    }
+
+    proc did_change(doc: Dict, changes: [Dict]) {
+        alloc name := rpc.path_of(doc.uri)
+        if not self.files.is_open(name) { return self.log(f"a change of {doc.uri}, which is not open") }
+        self.told[name].version := answers.at(doc, ["version"])
+        alloc file := self.files.get(name)
+        if length(changes) == 1 {
+            self.one_change(name, file, changes[0])
+        } else {
+            # Many at once, as after formatting: the text is read again only
+            # when all of them are in it.
+            alloc lines := Lines(file.doc.b)
+            for c in changes { lines.change(c) }
+            alloc new := lines.whole()
+            alloc old: Bytes := file.doc.b
+            alloc from := 0
+            loop from < length(old) and from < length(new) and old[from] == new[from] { from += 1 }
+            alloc same := 0
+            loop same < length(old) - from and same < length(new) - from and old[-1 - same] == new[-1 - same] { same += 1 }
+            self.files.change(name, from, length(old) - same, to_bytes(new[from:length(new) - same]))
+        }
+        self.changed(name)
+    }
+    proc one_change(name: String, file, change: Dict) {
+        alloc new := string_bytes(change.text)
+        if not has_key(change, "range") or change.range == none { return self.files.change(name, 0, length(file.doc.b), new) }
+        alloc from := place.byte_at(file.doc, change.range.start.line, change.range.start.character)
+        alloc to := place.byte_at(file.doc, change.range.end.line, change.range.end.character)
+        self.files.change(name, from < to ? from : to, from < to ? to : from, new)
+    }
+    proc changed(name: String) {
+        self.fresh[name] := true
+        self.rest_at := clock_ms() + REST
+        self.rest_for := []
+        self.wants_kinds(name, LONG_REST)
+    }
+
+    proc did_save(name: String) {
+        self.files.invalidate([name])
+        if self.files.is_open(name) { self.wants_kinds(name, 0) }
+    }
+    proc did_close(uri: String) {
+        alloc name := rpc.path_of(uri)
+        if not self.files.is_open(name) { return none }
+        self.files.close(name)
+        for other in self.files.opened() { forget_kinds(self.files.get(other), name) }
+        for table in [self.files.uris, self.told, self.fresh, self.kinds_for] { if has_key(table, name) { dict_delete(table, name) } }
+        self.items := []
+        self.wire.notify("textDocument/publishDiagnostics", {uri: uri, diagnostics: []})
+        self.everything()
+    }
+
+    # --- problems ---
+
+    # Everything may be different now.
+    proc everything() {
+        self.rest_at := clock_ms() + REST
+        self.rest_for := []
+        for name in self.files.opened() { self.wants_kinds(name, LONG_REST) }
+    }
+
+    proc publish(name: String, until: Int) {
+        alloc file := self.files.get(name)
+        alloc found := []
+        if self.settings.enabled {
+            try {
+                for p in problems.of_file(self.files, file, self.settings, until) { append(found, answers.diagnostic(self.files, self.client, file, p)) }
+            } except e { self.log(f"problems of {name}: {e}") }
+        }
+        alloc out := {uri: self.files.uri_of(name), diagnostics: found}
+        alloc told := self.told[name]
+        if self.client.versions and told.version != none { out.version := told.version }
+        # What the editor knows already need not be said again, unless it is about
+        # another version of the text.
+        alloc said := json.stringify(out)
+        if said == told.said { return none }
+        told.said := said
+        self.wire.send(f"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{said}}}")
+    }
+    proc publish_fresh() {
+        self.files.begin()
+        alloc names := dict_keys(self.fresh)
+        self.fresh := {}
+        for name in names { if self.files.is_open(name) { self.publish(name, clock_ms() + SOON) } }
+    }
+
+    # Go through all open texts, a slice at a time.
+    proc look_again() {
+        self.files.begin()
+        if length(self.rest_for) == 0 {
+            self.rest_for := self.files.opened()
+            self.part := 0
+        }
+        alloc until := clock_ms() + SLICE
+        loop length(self.rest_for) > 0 {
+            alloc name := self.rest_for[0]
+            alloc file := self.files.is_open(name) ? self.files.get(name) : none
+            if file != none {
+                alloc chunks := file.doc.chunks
+                loop self.settings.enabled and self.part < length(chunks) {
+                    if length(chunks[self.part].errors) == 0 {
+                        try { problems.across(self.files, file, chunks[self.part], 0) } except e { self.log(f"problems of {name}: {e}") }
+                    }
+                    self.part += 1
+                    if clock_ms() >= until { return none }
+                }
+                self.publish(name, 0)
+            }
+            list_pop(self.rest_for, 0)
+            self.part := 0
+            if clock_ms() >= until { break }
+        }
+        if length(self.rest_for) == 0 {
+            self.rest_at := FAR
+            self.files.tidy()
+        }
+    }
+
+    # --- kinds of values ---
+
+    proc wants_kinds(name: String, ms: Int) {
+        if not self.settings.kinds or not self.settings.enabled { return none }
+        self.kinds_for[name] := true
+        self.kinds_at := clock_ms() + ms
+    }
+    proc ask_for_kinds() {
+        self.files.begin()
+        # A change can matter to those that import the text, too.
+        alloc names := dict_keys(self.kinds_for)
+        self.kinds_for := {}
+        self.kinds_at := FAR
+        for other in self.files.opened() {
+            if other in names { continue }
+            for name in names { if self.files.leads_to(other, name, {}) {
+                append(names, other)
+                break
+            } }
+        }
+        for i, name in names {
+            if not self.files.is_open(name) or not space.is_on_disk(name) { continue }
+            alloc file := self.files.get(name)
+            if not worth_it(file) {
+                forget_kinds(file, name)
+                continue
+            }
+            alloc texts := {}
+            alloc ages := {}
+            for one in self.files.opened() {
+                alloc f := self.files.get(one)
+                texts[one] := bytes_to_string(f.doc.b)
+                ages[one] := f.age
+            }
+            alloc dirs := self.files.std_dirs(name)
+            if self.helper.ask(length(dirs) > 0 ? path.dirname(dirs[0]) : path.dirname(name), name, texts, ages) {
+                # One at a time.
+                for other in names[i + 1:] { self.wants_kinds(other, 0) }
+            }
+            return none
+        }
+    }
+    proc hear_kinds() {
+        alloc heard := self.helper.hear()
+        if heard == none { return none }
+        alloc [answer, ages] := heard
+        for name in answer.files {
+            if not self.files.is_open(name) or not has_key(ages, name) { continue }
+            alloc file := self.files.get(name)
+            # The text has changed meanwhile: what is said about it is of no use.
+            if file.age != ages[name] { continue }
+            forget_kinds(file, answer.root)
+            for [where, line, text] in answer.problems { if where == name { note_kind(file, answer.root, line - 1, text) } }
+            self.publish(name, clock_ms() + SOON)
+        }
+    }
+}
+
+# Requests, and whether they are about one place.
+alloc ABOUT_A_FILE := freeze({
+    "textDocument/completion": true, "textDocument/hover": true, "textDocument/signatureHelp": true, "textDocument/definition": true,
+    "textDocument/references": true, "textDocument/documentHighlight": true, "textDocument/prepareRename": true, "textDocument/rename": true,
+    "textDocument/documentSymbol": false, "textDocument/foldingRange": false, "textDocument/documentLink": false, "textDocument/codeAction": false,
+    "textDocument/formatting": false, "textDocument/rangeFormatting": false, "textDocument/semanticTokens/full": false,
+    "textDocument/semanticTokens/full/delta": false, "textDocument/semanticTokens/range": false
+})
+# The ones that answer with an empty list when there is no such file.
+alloc LISTS := freeze({
+    "textDocument/completion": true, "textDocument/references": true, "textDocument/documentHighlight": true, "textDocument/documentSymbol": true,
+    "textDocument/foldingRange": true, "textDocument/documentLink": true, "textDocument/codeAction": true, "textDocument/formatting": true,
+    "textDocument/rangeFormatting": true
+})
+
+# What the second process has said stays with the chunk that it is about, so it moves
+# with it and goes when that changes: chunk.kinds is {root: [[from, to, text]]}.
+proc forget_kinds(file, root: String) {
+    for c in file.doc.chunks { if c.kinds != none and has_key(c.kinds, root) { dict_delete(c.kinds, root) } }
+}
+proc note_kind(file, root: String, line: Int, text: String) {
+    alloc doc := file.doc
+    if line < 0 or line >= length(doc.starts) { return none }
+    alloc b: Bytes := doc.b
+    alloc from := doc.starts[line]
+    alloc to := line + 1 < length(doc.starts) ? doc.starts[line + 1] - 1 : length(b)
+    loop from < to and (b[from] == 32 or b[from] == 9) { from += 1 }
+    loop to > from and (b[to - 1] == 32 or b[to - 1] == 9 or b[to - 1] == 13) { to -= 1 }
+    alloc c := doc.chunk_at(from)
+    if c.kinds == none { c.kinds := {} }
+    if not has_key(c.kinds, root) { c.kinds[root] := [] }
+    append(c.kinds[root], [from - c.start, to - c.start, text])
+}
+# As for `omg --check`, kinds make sense only when every name does.
+proc worth_it(file): Bool {
+    if file.raw or file.doc.broken() { return false }
+    for c in file.doc.chunks { for p in file.found(c).problems { if p.severity == "error" or p.code == "undefined-name" { return false } } }
+    return true
+}
+
+# A text as a list of its lines, for many changes in a row.
+class Lines {
+    proc init(b: Bytes) {
+        self.lines := []
+        alloc from := 0
+        for i in 0..length(b) {
+            if b[i] == 10 {
+                append(self.lines, to_bytes(b[from:i + 1]))
+                from := i + 1
+            }
+        }
+        append(self.lines, to_bytes(b[from:]))
+    }
+    # The number of a line and a byte in it.
+    proc spot(position: Dict): [Int] {
+        if position.line >= length(self.lines) { return [length(self.lines) - 1, length(self.lines[-1])] }
+        if position.line < 0 { return [0, 0] }
+        return [position.line, place.byte_at(Row(self.lines[position.line]), 0, position.character)]
+    }
+    proc change(c: Dict) {
+        if not has_key(c, "range") or c.range == none {
+            self.lines := Lines(string_bytes(c.text)).lines
+            return none
+        }
+        alloc [first, from] := self.spot(c.range.start)
+        alloc [last, to] := self.spot(c.range.end)
+        if last < first or last == first and to < from { [first, from, last, to] := [last, to, first, from] }
+        alloc b := to_bytes(self.lines[first][:from] + string_bytes(c.text) + self.lines[last][to:])
+        self.lines := [*self.lines[:first], *Lines(b).lines, *self.lines[last + 1:]]
+    }
+    proc whole(): Bytes {
+        alloc size := 0
+        for l in self.lines { size += length(l) }
+        return rpc.joined(self.lines, size)
+    }
+}
+# One line, as place.byte_at wants a document.
+class Row {
+    proc init(b: Bytes) {
+        self.b := b
+        self.starts := length(b) > 0 and b[-1] == 10 ? [0, length(b)] : [0]
+    }
+}
