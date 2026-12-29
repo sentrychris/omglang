@@ -2,12 +2,16 @@
 
 # tools/apps/space/measure.omg
 #
-# How much room folders take on the disk, with all that is in them,
-# counted in small pieces so that a window goes on answering meanwhile:
+# How much room folders take on the disk, with all that is in them:
 #
-#     alloc c := measure.Count("/home/ada")
-#     loop c.turn(10) { }              # 10 ms of work; false at the end
-#     emit c.top.room
+#     alloc c := measure.Count(helper, "/home/ada")
+#     loop c.step(10) { }              # 10 ms of it; false at the end
+#     emit c.tree.top.room
+#
+# A disk can be slow, or not answer at all, and a window that waits for it is taken for one
+# that hangs. So a second process goes through the folders, as in ../files/apart.omg, which
+# says what `helper` is, and tells the window what it finds. serve() is that process. Without
+# one the same is done here, in small pieces.
 #
 # It is the room that files take, not how long they are, as `du` tells
 # it. A file with two names is counted once, a link for itself and not for
@@ -15,6 +19,7 @@
 # at all.
 
 import "../../lang/say.omg" as say
+import "../files/apart.omg" as apart
 import "../files/sys.omg" as sys
 
 alloc LARGE := 20                  # so many files of a folder are kept, the largest
@@ -31,94 +36,53 @@ proc folder(name, up) {
     }
 }
 
-class Count {
-    # What is wrong with `top` is in top.note.
-    proc init(top) {
-        self.path := top
-        self.top := folder(top, none)
+# What is known so far. It is told in steps, in the order in which somebody goes through
+# the folders:
+#
+#     ["in", name, room, note]             into a folder, which takes this room itself. The first
+#                                          one is the top. With a note there is nothing to see there
+#     ["files", room, n, large, closed]    n files in the folder that one is in, the largest of
+#                                          them, and how many could not be looked at
+#     ["out"]                              all of that folder has been counted
+class Tree {
+    proc init(path) {
+        self.path := path
+        self.top := folder(path, none)
         self.room := 0             # what has been counted so far
         self.files := 0
         self.closed := 0           # folders and files that this user cannot look at
-        self.seen := {}            # files with more names, that have been counted
-        self.stack := []           # folders that have been begun, the innermost last
-        self.dev := 0
-        alloc about := none
-        try { about := file_info(top, true) } except e { }
-        if about == none or about.kind != "dir" {
-            self.top.note := about == none ? say.of("there is no such folder") : say.of("this is not a folder")
-            self.top.done := true
-        } else {
-            self.dev := about.dev
-            self.begin(self.top, top, about)
-        }
+        self.at := none            # where one is
     }
-    proc begin(node, path, about) {
-        node.room := about.blocks * 512
-        self.room += node.room
-        append(self.stack, {node: node, path: path, names: none, at: 0})
-        return none
-    }
-
-    # Work for so many milliseconds. False when all is counted.
-    proc turn(ms) {
-        alloc until := clock_ms() + ms
-        loop length(self.stack) > 0 {
-            alloc f := self.stack[length(self.stack) - 1]
-            if f.names == none {
-                self.open(f)
-            } elif f.at < length(f.names) {
-                f.at += 1
-                self.one(f, f.names[f.at - 1])
-            } else {
-                list_pop(self.stack)
-                self.finish(f.node)
+    proc take(step) {
+        match step[0] {
+            case "in" {
+                alloc node := self.top
+                if self.at != none {
+                    node := folder(step[1], self.at)
+                    append(self.at.kids, node)
+                }
+                node.room := step[2]
+                node.note := step[3]
+                self.room += step[2]
+                self.at := node
             }
-            if clock_ms() >= until { break }
-        }
-        return length(self.stack) > 0
-    }
-
-    proc open(f) {
-        try {
-            f.names := read_dir(f.path)
-        } except e {
-            f.names := []
-            f.node.note := sys.told(e)
-            self.closed += 1
+            case "files" {
+                self.at.own += step[1]
+                self.at.loose += step[2]
+                self.room += step[1]
+                self.files += step[2]
+                self.closed += step[4]
+                for [room, name] in step[3] { keep(self.at.large, room, name) }
+            }
+            case "out" { self.finish(self.at) }
         }
         return none
-    }
-    proc one(f, name) {
-        alloc path := sys.join(f.path, name)
-        alloc about := none
-        try { about := file_info(path) } except e { self.closed += 1 }
-        if about == none { return none }       # it has gone since
-        if about.kind == "dir" {
-            alloc kid := folder(name, f.node)
-            append(f.node.kids, kid)
-            if about.dev != self.dev {
-                kid.note := say.of("another disk")
-                kid.done := true
-                return none
-            }
-            return self.begin(kid, path, about)
-        }
-        if about.links > 1 {
-            alloc key := f"{about.dev} {about.inode}"
-            if has_key(self.seen, key) { return none }
-            self.seen[key] := true
-        }
-        alloc room := about.blocks * 512
-        f.node.own += room
-        f.node.loose += 1
-        self.room += room
-        self.files += 1
-        return keep(f.node.large, room, name)
     }
     proc finish(node) {
         node.room += node.own
         node.files += node.loose
         node.done := true
+        self.at := node.up
         if node.up != none {
             node.up.room += node.room
             node.up.files += node.files
@@ -205,4 +169,140 @@ proc find(top, path) {
         }
     }
     return at
+}
+
+# Goes through the folders, and calls tell(step) for each of the steps above.
+class Walk {
+    proc init(top, tell) {
+        self.tell := tell
+        self.seen := {}            # files with more names, that have been counted
+        self.stack := []           # folders that have been begun, the innermost last
+        self.dev := 0
+        self.some := none          # files that have not been told yet
+        alloc about := none
+        try { about := file_info(top, true) } except e { }
+        if about == none or about.kind != "dir" {
+            self.tell(["in", top, 0, about == none ? say.of("there is no such folder") : say.of("this is not a folder")])
+            self.tell(["out"])
+        } else {
+            self.dev := about.dev
+            self.begin(top, top, about)
+        }
+    }
+    proc begin(name, path, about) {
+        alloc names := []
+        alloc note := ""
+        try { names := read_dir(path) } except e { note := sys.told(e) }
+        self.tell(["in", name, about.blocks * 512, note])
+        append(self.stack, {path: path, names: names, at: 0})
+        if note != "" { self.file(0, 0, "", 1) }
+        return none
+    }
+
+    # Work for so many milliseconds. False when all is counted.
+    proc step(ms) {
+        alloc until := clock_ms() + ms
+        loop length(self.stack) > 0 {
+            alloc f := self.stack[length(self.stack) - 1]
+            if f.at < length(f.names) {
+                f.at += 1
+                self.one(f, f.names[f.at - 1])
+            } else {
+                list_pop(self.stack)
+                self.flush()
+                self.tell(["out"])
+            }
+            if clock_ms() >= until { break }
+        }
+        self.flush()
+        return length(self.stack) > 0
+    }
+
+    proc one(f, name) {
+        alloc path := sys.join(f.path, name)
+        alloc about := none
+        try { about := file_info(path) } except e { return self.file(0, 0, "", 1) }
+        if about == none { return none }       # it has gone since
+        if about.kind == "dir" {
+            self.flush()
+            if about.dev == self.dev { return self.begin(name, path, about) }
+            self.tell(["in", name, 0, say.of("another disk")])
+            return self.tell(["out"])
+        }
+        if about.links > 1 {
+            alloc key := f"{about.dev} {about.inode}"
+            if has_key(self.seen, key) { return none }
+            self.seen[key] := true
+        }
+        return self.file(about.blocks * 512, 1, name, 0)
+    }
+    proc file(room, n, name, closed) {
+        if self.some == none { self.some := ["files", 0, 0, [], 0] }
+        self.some[1] += room
+        self.some[2] += n
+        self.some[4] += closed
+        return n > 0 ? keep(self.some[3], room, name) : none
+    }
+    proc flush() {
+        if self.some != none { self.tell(self.some) }
+        self.some := none
+        return none
+    }
+}
+
+# --- in another process -----------------------------------------------------------------
+
+alloc PIECE := 15                  # milliseconds of work between two messages
+
+proc room_of(path) {
+    try { return disk_space(path) } except e { return none }
+}
+
+# False when the program was started for something else.
+proc serve(args) {
+    return apart.serve(args, proc(wire, m) {
+        alloc its := {steps: []}
+        alloc w := Walk(m.path, proc(step) { append(its.steps, step) })
+        alloc more := true
+        loop more and not wire.gone {
+            more := w.step(PIECE)
+            wire.hear(0)
+            wire.say({kind: "steps", steps: its.steps, disk: room_of(m.path), over: not more})
+            its.steps := []
+        }
+    })
+}
+
+class Count extends apart.Apart {
+    alloc failed := false          # the other process has ended in the middle of it
+    alloc hears := false           # there may be more to hear already
+    alloc disk := none             # how full the disk is: {total, free}, as disk_space() says
+
+    # What is wrong with `path` is in tree.top.note.
+    proc init(helper, path) {
+        super.init(helper, {do: "other", path: path})
+        self.tree := Tree(path)
+    }
+    proc here() {
+        self.disk := room_of(self.tree.path)
+        return Walk(self.tree.path, proc(step) { return self.tree.take(step) })
+    }
+    proc see(walk) { return none }
+    proc take(m) {
+        self.hears := true
+        for step in m.steps { self.tree.take(step) }
+        self.disk := m.disk
+        self.over := m.over
+        return self.over ? self.end() : none
+    }
+    # One message after the other: they take the window as long to read as it took to find
+    # what is in them.
+    proc waits() { return true }
+    proc silent() { self.hears := false }
+    proc pace() { return self.hears ? 1 : super.pace() }
+    proc broken() {
+        self.failed := true
+        self.over := true
+        return none
+    }
 }
