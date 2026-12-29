@@ -1,0 +1,741 @@
+;;;omg
+
+# tools/mail/lib/imap.omg: the mails that a server keeps (IMAP4rev1, RFC 3501)
+#
+#     alloc i := imap.Imap({host: "mail.example.org", port: 993, secure: "tls"}, {})
+#     i.login("ada", password)
+#     for f in i.folders() { emit f.name, f.use }
+#     alloc s := i.select("INBOX", false)       # {count, next, valid, changed, flags, may_write}
+#     for m in i.fetch("1:*", imap.SHORT, none) { emit m.uid, m.flags, m.size }
+#     i.close()
+#
+# All numbers of mails are UIDs, which stay with a mail for as long as `valid` is the same.
+# Names of folders are plain text here, whatever they are on the way.
+#
+# What goes wrong is raised as line.omg says it, and besides as
+#   MailLogin        the server does not take this name with this password
+#   MailRefused      the server says no to something, with its words
+#
+# Used where the server has them: CONDSTORE, MOVE, UIDPLUS, IDLE, SPECIAL-USE, SASL-IR,
+# LITERAL+. Not used: COMPRESS, QRESYNC, NOTIFY, IMAP4rev2's own ways.
+
+import "line.omg" as line
+import "message.omg" as message
+import "write.omg" as write
+import "../../lib/utf8.omg" as utf8
+import "std/bytes" as bytes
+import "std/str" as str
+
+alloc MOST := 209715200                 # bytes in one piece that a server may send,
+alloc DEEP := 100                       # and brackets in brackets
+
+# What a list of mails needs to know of each one.
+alloc FIELDS := "DATE FROM TO CC SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE LIST-ID"
+alloc SHORT := f"(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS ({FIELDS})])"
+
+# === words of the protocol ===================================================
+
+# A text as the server gets it: "quoted" where that can be, or its bytes one by one.
+proc word(text) {
+    alloc b := string_bytes(text)
+    if length(b) < 1000 {
+        alloc simple := true
+        for c in b { if c < 32 or c > 126 { simple := false } }
+        if simple { return "\"" + str.replace_all(str.replace_all(text, "\\", "\\\\"), "\"", "\\\"") + "\"" }
+    }
+    return b
+}
+
+# Names of folders on the way, RFC 3501 5.1.3: "&" with a sort of base64 for what is not ASCII.
+proc to_wire(name) {
+    alloc out := []
+    alloc held := []
+    proc flush() {
+        if held == [] { return none }
+        alloc b := bytes_to_string(write.base64(to_bytes(held), false))
+        append(out, "&" + str.replace_all(str.replace_all(b, "=", ""), "/", ",") + "-")
+        list_truncate(held, 0)
+    }
+    for c in name {
+        alloc n := ascii(c)
+        if n >= 32 and n <= 126 {
+            flush()
+            append(out, c == "&" ? "&-" : c)
+        } else {
+            for u in n > 0xFFFF ? [0xD800 + (n - 0x10000 >> 10), 0xDC00 + (n - 0x10000 & 0x3FF)] : [n] {
+                append(held, u >> 8)
+                append(held, u & 255)
+            }
+        }
+    }
+    flush()
+    return list_join(out, "")
+}
+proc from_wire(text) {
+    if not str.contains(text, "&") { return text }
+    alloc out := []
+    alloc i := 0
+    loop i < length(text) {
+        alloc end := text[i] == "&" ? str_find(text, "-", i) : -1
+        if end < 0 {
+            append(out, text[i])
+            i += 1
+            continue
+        }
+        if end == i + 1 { append(out, "&") } else {
+            alloc b := message.from_base64(string_bytes(str.replace_all(text[i + 1:end], ",", "/")))
+            alloc k := 0
+            loop k + 1 < length(b) {
+                alloc n := b[k] << 8 | b[k + 1]
+                k += 2
+                if n >= 0xD800 and n < 0xDC00 and k + 1 < length(b) {
+                    alloc low := b[k] << 8 | b[k + 1]
+                    if low >= 0xDC00 and low < 0xE000 {
+                        n := 0x10000 + (n - 0xD800 << 10) + low - 0xDC00
+                        k += 2
+                    }
+                }
+                append(out, n >= 0xD800 and n < 0xE000 or n == 0 ? "\uFFFD" : chr(n))
+            }
+        }
+        i := end + 1
+    }
+    return list_join(out, "")
+}
+
+# "1:3,7" for [1, 2, 3, 7].
+proc set_of(uids) {
+    alloc out := []
+    alloc from := none
+    alloc last := none
+    for u in [*uids, none] {
+        if last != none and u == last + 1 {
+            last := u
+            continue
+        }
+        if from != none { append(out, from == last ? f"{from}" : f"{from}:{last}") }
+        from := u
+        last := u
+    }
+    return list_join(out, ",")
+}
+# The other way round, in the order that stands there.
+proc uids_of(text) {
+    alloc out := []
+    for part in str.split(text, ",") {
+        alloc ends := str.split(part, ":")
+        alloc a := number(ends[0])
+        alloc b := number(ends[-1])
+        if a == none or b == none or b - a > 1000000 or a - b > 1000000 { return [] }
+        if a <= b { for u in a..b + 1 { append(out, u) } } else { for u in b..a + 1 { append(out, u) } }
+    }
+    return out
+}
+
+proc number(text) {
+    if not is_text(text) or text == "" or length(text) > 18 { return none }
+    for c in text { if c < "0" or c > "9" { return none } }
+    return int(text)
+}
+
+# A moment as "01-Jan-2026 10:00:00 +0100", which is what INTERNALDATE has.
+proc moment_of(text) {
+    # only the two lines in the date itself, not the one of the zone
+    alloc t := str.trim(text)
+    alloc at := str.index_of(t, " ")
+    if at < 0 { return none }
+    return message.date(str.replace_all(t[:at], "-", " ") + t[at:])
+}
+
+# === what the server says ====================================================
+
+# Reads one answer: words in brackets are lists, NIL is none, the rest texts, and what came as
+# bytes is {raw: bytes}. The first word is "*", "+" or the sign of a question.
+class Reader {
+    proc init(l, tell) {
+        self.l := l
+        self.tell := tell
+        self.b := l.words()
+        self.at := 0
+    }
+    proc bad(why) {
+        self.l.close()
+        raise("MailServer", f"{self.l.host} said something that makes no sense ({why})")
+    }
+    proc skip() { loop self.at < length(self.b) and self.b[self.at] == 32 { self.at += 1 } }
+    proc is_end() {
+        self.skip()
+        return self.at >= length(self.b)
+    }
+    # all to the end of the line, as text
+    proc rest() {
+        self.skip()
+        alloc t := message.plain(self.b[self.at:])
+        self.at := length(self.b)
+        return t
+    }
+    # a word that ends with a blank
+    proc plain() {
+        self.skip()
+        alloc from := self.at
+        loop self.at < length(self.b) and self.b[self.at] != 32 { self.at += 1 }
+        return message.plain(self.b[from:self.at])
+    }
+    proc value(deep) {
+        self.skip()
+        if self.at >= length(self.b) { self.bad("a line ends too early") }
+        if deep > DEEP { self.bad("too many brackets") }
+        alloc c := self.b[self.at]
+        if c == 40 {
+            self.at += 1
+            alloc out := []
+            loop true {
+                self.skip()
+                if self.at >= length(self.b) { self.bad("a bracket that does not close") }
+                if self.b[self.at] == 41 {
+                    self.at += 1
+                    return out
+                }
+                append(out, self.value(deep + 1))
+            }
+        }
+        if c == 34 { return self.quoted() }
+        if c == 123 or c == 126 and self.at + 1 < length(self.b) and self.b[self.at + 1] == 123 { return self.bytes() }
+        return self.atom()
+    }
+    proc quoted() {
+        alloc out := []
+        alloc i := self.at + 1
+        loop true {
+            if i >= length(self.b) { self.bad("a quote that does not close") }
+            alloc c := self.b[i]
+            if c == 34 { break }
+            if c == 92 and i + 1 < length(self.b) {
+                i += 1
+                c := self.b[i]
+            }
+            append(out, c)
+            i += 1
+        }
+        self.at := i + 1
+        return message.plain(to_bytes(out))
+    }
+    # {12} at the end of a line, and then 12 bytes and the line goes on
+    proc bytes() {
+        alloc from := self.b[self.at] == 126 ? self.at + 2 : self.at + 1
+        alloc n := message.plain(self.b[from:])
+        alloc close := str.index_of(n, "}")
+        if close < 0 or close != length(n) - 1 { self.bad("a length that does not end") }
+        n := number(str.ends_with(n, "+}") ? n[:-2] : n[:-1])
+        if n == none { self.bad("a length that is none") }
+        if n > MOST { self.bad(f"{n} bytes in one piece") }
+        alloc out := {raw: self.l.piece(n, self.tell)}
+        self.b := self.l.words()
+        self.at := 0
+        return out
+    }
+    proc atom() {
+        alloc from := self.at
+        alloc inside := 0
+        loop self.at < length(self.b) {
+            alloc c := self.b[self.at]
+            # BODY[HEADER.FIELDS (DATE FROM)] is one word
+            if c == 91 { inside += 1 }
+            if c == 93 and inside > 0 { inside -= 1 }
+            if inside == 0 and (c == 32 or c == 40 or c == 41 or c == 34) { break }
+            self.at += 1
+        }
+        if self.at == from { self.bad("a word is missing") }
+        alloc t := message.plain(self.b[from:self.at])
+        return str.to_upper(t) == "NIL" ? none : t
+    }
+}
+
+proc is_text(v) { return type_of(v) == type_of("") }
+proc is_list(v) { return type_of(v) == type_of([]) }
+proc as_text(v) { return v == none or is_list(v) ? "" : (is_text(v) ? v : message.plain(v.raw)) }
+
+# "[UIDVALIDITY 12] words" as [["UIDVALIDITY", "12"], "words"].
+proc code_of(text) {
+    if text[:1] != "[" { return [[""], text] }
+    alloc end := str.index_of(text, "]")
+    # "[BADCHARSET (UTF-8)]", "[PERMANENTFLAGS (\Seen \*)]"
+    if end < 0 { return [[""], text] }
+    alloc words := str.split(text[1:end], " ")
+    words[0] := str.to_upper(words[0])
+    return [words, str.trim(text[end + 1:])]
+}
+
+# === the connection ==========================================================
+
+class Imap {
+    proc init(at, options) {
+        self.can := {}                  # what the server can do
+        self.count := 0                 # questions so far
+        self.here := none               # the folder that is open
+        self.news := []                 # what the server told without being asked
+        self.ended := ""                # why it ended the connection, if it said so
+        self.tell := none               # a proc that hears how many bytes of a piece are there
+        self.l := line.Line(at, options)
+        alloc r := Reader(self.l, none)
+        alloc sign := r.plain()
+        alloc word := str.to_upper(r.plain())
+        alloc said := code_of(r.rest())
+        if sign != "*" or not (word in ["OK", "PREAUTH", "BYE"]) {
+            self.l.close()
+            raise("MailServer", f"{at.host} speaks no IMAP at port {at.port}")
+        }
+        if word == "BYE" {
+            self.l.close()
+            raise("MailRefused", f"{at.host} does not want to talk: {said[1]}")
+        }
+        self.open := word == "PREAUTH"
+        self.look_at(said[0])
+        if dict_keys(self.can) == [] { self.ask_what() }
+        if at.secure == "starttls" {
+            # who stands in between can take the word out of the list, or say that all is done
+            if self.open or not self.has("STARTTLS") {
+                self.l.close()
+                raise("MailLine", f"{at.host} offers no encryption at port {at.port}")
+            }
+            self.ask(["STARTTLS"])
+            self.l.go_secure()
+            # what was said before counts for nothing now
+            self.news := []
+            self.ask_what()
+        }
+    }
+
+    proc has(name) { return has_key(self.can, name) }
+    proc ask_what() {
+        self.can := {}
+        self.ask(["CAPABILITY"])
+    }
+    proc look_at(code) {
+        if code[0] != "CAPABILITY" { return none }
+        self.can := {}
+        for w in code[1:] { self.can[str.to_upper(w)] := true }
+    }
+
+    # Asks, and returns {code, text, said}: what the server said about it, each one a list of
+    # words. `parts` are texts as they are, and bytes that are announced with their length.
+    # With `each`, a proc gets what is said, one after the other, and nothing is kept.
+    proc ask(parts) { return self.ask_each(parts, none, none) }
+    proc ask_each(parts, each, instead) {
+        self.count += 1
+        alloc sign := f"a{self.count}"
+        alloc now := [sign + " "]
+        alloc said := []
+        for p in parts {
+            if is_text(p) {
+                append(now, p)
+                continue
+            }
+            alloc plus := self.has("LITERAL+") or self.has("LITERAL-") and length(p) <= 4096
+            append(now, plus ? f"{{{length(p)}+}}\r\n" : f"{{{length(p)}}}\r\n")
+            self.say(bytes.concat(now), instead)
+            now := [p]
+            if not plus {
+                alloc end := self.hear(sign, said, each, true)
+                if end != none { return self.judge(end, said) }
+            }
+        }
+        append(now, "\r\n")
+        self.say(bytes.concat(now), instead)
+        return self.judge(self.hear(sign, said, each, false), said)
+    }
+    proc say(b, instead) {
+        if instead != none { self.l.whisper(b, instead) } else { self.l.write(b) }
+    }
+    proc judge(end, said) {
+        if end.word == "OK" {
+            self.look_at(end.code)
+            return {code: end.code, text: end.text, said: said}
+        }
+        if end.word == "BAD" { raise("MailRefused", f"{self.l.host} did not understand: {end.text}") }
+        raise("MailRefused", (end.code[0] == "" ? "" : f"[{end.code[0]}] ") + end.text)
+    }
+
+    # Listens until the answer to the question `sign` is there, or until the server wants the
+    # rest of the question (`+`), when `plus` allows that: then none.
+    proc hear(sign, said, each, plus) {
+        loop true {
+            alloc r := none
+            try { r := Reader(self.l, self.tell) } except e: MailLine {
+                raise("MailLine", self.ended != "" ? f"{self.l.host} ended the connection: {self.ended}" : e[10:])
+            }
+            alloc first := r.plain()
+            if first == "+" {
+                if plus { return none }
+                r.bad("it waits for more than there is")
+            }
+            if first == "*" {
+                alloc x := self.one(r)
+                if x == none { continue }
+                if each != none { each(x) } else { append(said, x) }
+                continue
+            }
+            if first != sign { r.bad("an answer to something that nobody asked") }
+            alloc word := str.to_upper(r.plain())
+            if not (word in ["OK", "NO", "BAD"]) { r.bad("an answer that is none") }
+            alloc c := code_of(r.rest())
+            return {word: word, code: c[0], text: c[1]}
+        }
+    }
+
+    # What is said behind a "*": a list of words. The first is a name, also where a number
+    # stands before it: ["EXISTS", 12]. none for what nobody here needs.
+    proc one(r) {
+        alloc word := str.to_upper(r.plain())
+        alloc n := number(word)
+        if n != none { word := str.to_upper(r.plain()) }
+        if word in ["OK", "NO", "BAD", "BYE"] {
+            alloc c := code_of(r.rest())
+            if word == "BYE" { self.ended := c[1] }
+            self.look_at(c[0])
+            return c[0][0] == "" ? none : [word, *c[0]]
+        }
+        if word == "CAPABILITY" {
+            self.look_at([word, *str.split(r.rest(), " ")])
+            return none
+        }
+        alloc out := n == none ? [word] : [word, n]
+        loop not r.is_end() { append(out, r.value(0)) }
+        if word in ["EXISTS", "EXPUNGE", "RECENT", "VANISHED"] and self.here != none {
+            if word == "EXISTS" { self.here.count := n }
+            append(self.news, word)
+        }
+        return out
+    }
+
+    # === who it is ===========================================================
+
+    proc login(user, password) {
+        if self.open { return none }
+        if not self.l.is_secure() and not (str.to_lower(self.l.host) in line.HERE) { raise("MailLine", "a password is only sent encrypted") }
+        alloc before := self.can
+        try {
+            if self.has("AUTH=PLAIN") {
+                alloc b := write.base64(bytes.concat([to_bytes([0]), user, to_bytes([0]), password]), false)
+                if self.has("SASL-IR") {
+                    self.ask_each(["AUTHENTICATE PLAIN " + bytes_to_string(b)], none, "(the name and the password)")
+                } else {
+                    self.count += 1
+                    alloc sign := f"a{self.count}"
+                    self.l.write(f"{sign} AUTHENTICATE PLAIN\r\n")
+                    alloc end := self.hear(sign, [], none, true)
+                    if end == none {
+                        self.l.whisper(b + write.CRLF, "(the name and the password)")
+                        end := self.hear(sign, [], none, false)
+                    }
+                    self.judge(end, [])
+                }
+            } elif not self.has("LOGINDISABLED") {
+                self.ask_each(["LOGIN ", word(user), " ", word(password)], none, "(the name and the password)")
+            } else { raise("MailLine", f"{self.l.host} knows no way to log in that is known here (it has {list_join([k for k in dict_keys(self.can) if k[:5] == "AUTH="], ", ")})") }
+        } except e: MailRefused {
+            alloc text := e[13:]
+            # RFC 5530: these say that it is not about the password
+            for c in ["[UNAVAILABLE]", "[INUSE]", "[LIMIT]", "[SERVERBUG]"] { if str.starts_with(text, c) { raise("MailRefused", str.trim(text[length(c):])) } }
+            raise("MailLogin", text)
+        }
+        self.open := true
+        # some tell in their answer what they can do now, others have to be asked
+        if self.can == before { self.ask_what() }
+        return none
+    }
+
+    # === folders =============================================================
+
+    # [{name, path, use, may_open, sign}]: `use` is "inbox", "sent", "drafts", "trash", "junk",
+    # "archive", "all" or "". `sign` is what stands between a folder and one in it, or none.
+    proc folders() {
+        alloc out := []
+        alloc wish := self.has("SPECIAL-USE") and self.has("LIST-EXTENDED") ? " RETURN (SPECIAL-USE)" : ""
+        for x in self.ask(["LIST \"\" \"*\"" + wish]).said {
+            if x[0] != "LIST" or length(x) < 4 or not is_list(x[1]) { continue }
+            alloc wire := as_text(x[3])
+            alloc f := {path: wire, name: from_wire(wire), use: "", may_open: true, sign: x[2] == none ? none : as_text(x[2])}
+            for flag in x[1] {
+                flag := str.to_lower(as_text(flag))
+                if flag == "\\noselect" or flag == "\\nonexistent" { f.may_open := false }
+                if flag in ["\\sent", "\\drafts", "\\trash", "\\junk", "\\archive", "\\all"] { f.use := flag[1:] }
+            }
+            if str.to_upper(wire) == "INBOX" {
+                f.name := "INBOX"
+                f.use := "inbox"
+            }
+            append(out, f)
+        }
+        return with_uses(out)
+    }
+
+    # {count, unseen, next, valid} of a folder that need not be open.
+    proc status(path) {
+        alloc out := {count: 0, unseen: 0, next: 0, valid: 0}
+        alloc names := {MESSAGES: "count", UNSEEN: "unseen", UIDNEXT: "next", UIDVALIDITY: "valid"}
+        for x in self.ask(["STATUS ", word(path), " (MESSAGES UNSEEN UIDNEXT UIDVALIDITY)"]).said {
+            if x[0] != "STATUS" or length(x) < 3 or not is_list(x[2]) { continue }
+            for i in 0..length(x[2]) // 2 {
+                alloc k := str.to_upper(as_text(x[2][i * 2]))
+                if has_key(names, k) { out[names[k]] := number(as_text(x[2][i * 2 + 1])) ?? 0 }
+            }
+        }
+        return out
+    }
+
+    # Opens a folder: {path, count, next, valid, changed, flags, keeps, may_write}. `changed`
+    # is a number that grows with each change (none: the server has no such number), `flags`
+    # are those that it can keep, and `keeps` says whether it takes any other word as one.
+    proc select(path, only_look) {
+        self.here := none
+        self.news := []
+        alloc s := {path: path, count: 0, next: none, valid: 0, changed: none, flags: [], keeps: false, may_write: not only_look}
+        alloc r := self.ask([only_look ? "EXAMINE " : "SELECT ", word(path), self.has("CONDSTORE") ? " (CONDSTORE)" : ""])
+        for x in r.said {
+            if x[0] == "EXISTS" { s.count := x[1] }
+            if x[0] != "OK" or length(x) < 2 { continue }
+            alloc v := length(x) > 2 ? number(x[2]) : none
+            if x[1] == "UIDNEXT" { s.next := v }
+            if x[1] == "UIDVALIDITY" { s.valid := v ?? 0 }
+            if x[1] == "HIGHESTMODSEQ" { s.changed := v }
+            if x[1] == "PERMANENTFLAGS" {
+                for w in x[2:] {
+                    alloc flag := str.replace_all(str.replace_all(w, "(", ""), ")", "")
+                    if flag == "\\*" { s.keeps := true } elif flag != "" { append(s.flags, flag) }
+                }
+            }
+        }
+        if r.code[0] == "READ-ONLY" { s.may_write := false }
+        self.here := s
+        return s
+    }
+
+    proc create(path) { self.ask(["CREATE ", word(path)]) }
+    proc rename(path, to) { self.ask(["RENAME ", word(path), " ", word(to)]) }
+    proc remove(path) { self.ask(["DELETE ", word(path)]) }
+
+    # === mails ===============================================================
+
+    # Asks for `what` of the mails in `set` ("1:*"). Each is {uid, flags, size, came, head,
+    # body, changed, at}, with what was asked for: `head` and `body` are bytes. With a proc
+    # `each` they go there, one after the other.
+    proc fetch(set, what, each) { return self.fetch_with(set, what, "", each) }
+    proc fetch_with(set, what, more, each) {
+        alloc out := []
+        if set == "" { return out }
+        self.ask_each([f"UID FETCH {set} {what}{more}"], proc(x) {
+            if x[0] != "FETCH" or length(x) < 3 or not is_list(x[2]) { return none }
+            alloc m := mail_of(x)
+            # what the server tells about others on the way has no UID, or is not asked for
+            if m.uid == none { return none }
+            if each != none { each(m) } else { append(out, m) }
+        }, none)
+        return out
+    }
+
+    # A whole mail as bytes, or none when it is not there any more.
+    proc whole(uid) {
+        alloc got := none
+        for m in self.fetch(f"{uid}", "(UID BODY.PEEK[])", none) { if m.uid == uid and has_key(m, "body") { got := m.body } }
+        return got
+    }
+
+    # The flags of all mails: {uid: [flags]} with the uid as text. With `since`, only of those
+    # that have changed since that number.
+    proc flags(set, since) {
+        alloc out := {}
+        self.fetch_with(set, "(UID FLAGS)", since == none ? "" : f" (CHANGEDSINCE {since})", proc(m) { if has_key(m, "flags") { out[f"{m.uid}"] := m.flags } })
+        return out
+    }
+
+    # The UIDs of the mails for which `what` holds, upwards. `what` as the protocol has it,
+    # with bytes for words that are none of ASCII: ["UNSEEN"], ["TEXT ", word("Grüße")].
+    proc search(what) {
+        alloc wide := false
+        for p in what { if not is_text(p) { wide := true } }
+        alloc out := []
+        for x in self.ask([wide ? "UID SEARCH CHARSET UTF-8 " : "UID SEARCH ", *what]).said {
+            if x[0] != "SEARCH" { continue }
+            for w in x[1:] {
+                alloc n := number(w)
+                if n != none { append(out, n) }
+            }
+        }
+        return sorted(out)
+    }
+
+    # Puts flags on mails or takes them off: ["\Seen"].
+    proc mark(uids, flags, on) {
+        for set in sets(uids) { self.ask([f"UID STORE {set} {on ? "+" : "-"}FLAGS.SILENT ({list_join(flags, " ")})"]) }
+    }
+
+    # To another folder. Gives the UIDs there, in the order of the old ones, or [] when the
+    # server does not say them.
+    proc move(uids, path) {
+        alloc there := []
+        for set in sets(uids) {
+            alloc how := self.has("MOVE")
+            alloc r := self.ask([how ? f"UID MOVE {set} " : f"UID COPY {set} ", word(path)])
+            there := there + copied(r)
+            if not how { self.drop_set(set) }
+        }
+        return there
+    }
+    proc copy(uids, path) {
+        alloc there := []
+        for set in sets(uids) { there := there + copied(self.ask([f"UID COPY {set} ", word(path)])) }
+        return there
+    }
+
+    # Gone for good. Without UIDPLUS a server can only remove all that is marked as deleted,
+    # also by other programs that let their users take that back. So when there are others,
+    # these stay as well, with their mark.
+    proc drop(uids) { for set in sets(uids) { self.drop_set(set) } }
+    proc drop_set(set) {
+        self.ask([f"UID STORE {set} +FLAGS.SILENT (\\Deleted)"])
+        if self.has("UIDPLUS") {
+            self.ask([f"UID EXPUNGE {set}"])
+            return none
+        }
+        alloc ours := {}
+        for u in uids_of(set) { ours[f"{u}"] := true }
+        for u in self.search(["DELETED"]) { if not has_key(ours, f"{u}") { return none } }
+        self.ask(["EXPUNGE"])
+    }
+
+    # Puts a mail into a folder; its UID there, or none when the server does not say it.
+    proc put(path, b, flags) {
+        alloc r := self.ask(["APPEND ", word(path), f" ({list_join(flags, " ")}) ", b])
+        return r.code[0] == "APPENDUID" and length(r.code) > 2 ? number(r.code[2]) : none
+    }
+
+    # Waits until something happens in the open folder or `ms` are over: true when something
+    # has. `also` is asked some times a second and ends it as well when it says true.
+    proc wait(ms, also) {
+        self.news := []
+        if not self.has("IDLE") {
+            alloc start := clock_ms()
+            loop clock_ms() - start < ms {
+                if also != none and also() { return false }
+                sleep_ms(200)
+            }
+            for x in self.ask(["NOOP"]).said { if x[0] == "FETCH" { append(self.news, "FETCH") } }
+            return self.news != []
+        }
+        self.count += 1
+        alloc sign := f"a{self.count}"
+        self.l.write(f"{sign} IDLE\r\n")
+        alloc end := self.hear(sign, [], none, true)
+        if end != none { self.judge(end, []) }
+        alloc start := clock_ms()
+        loop self.news == [] and clock_ms() - start < ms {
+            if also != none and also() { break }
+            if not self.l.ready(200) { continue }
+            alloc r := Reader(self.l, none)
+            if r.plain() != "*" { r.bad("an answer to something that nobody asked") }
+            # flags that were changed elsewhere count as well
+            alloc x := self.one(r)
+            if x != none and x[0] == "FETCH" { append(self.news, "FETCH") }
+            if self.ended != "" { raise("MailLine", f"{self.l.host} ended the connection: {self.ended}") }
+        }
+        alloc some := self.news != []
+        self.l.write("DONE\r\n")
+        self.judge(self.hear(sign, [], none, false), [])
+        return some or self.news != []
+    }
+
+    proc close() {
+        if self.l.h == none { return none }
+        self.l.wait := 3000
+        try { self.ask(["LOGOUT"]) } except e { }
+        self.l.close()
+        return none
+    }
+}
+
+# What the server says about one mail.
+proc mail_of(x) {
+    alloc m := {uid: none, at: x[1]}
+    alloc list := x[2]
+    for i in 0..length(list) // 2 {
+        alloc name := str.to_upper(as_text(list[i * 2]))
+        alloc v := list[i * 2 + 1]
+        if name == "UID" { m.uid := number(as_text(v)) }
+        elif name == "FLAGS" and is_list(v) { m.flags := [as_text(f) for f in v] }
+        elif name == "RFC822.SIZE" { m.size := number(as_text(v)) ?? 0 }
+        elif name == "INTERNALDATE" { m.came := moment_of(as_text(v)) }
+        elif name == "MODSEQ" and is_list(v) and v != [] { m.changed := number(as_text(v[0])) }
+        elif name == "BODY[]" { m.body := as_bytes(v) }
+        elif str.starts_with(name, "BODY[HEADER") { m.head := as_bytes(v) }
+        elif str.starts_with(name, "BODY[") { m.part := as_bytes(v) }
+    }
+    return m
+}
+proc as_bytes(v) { return v == none or is_list(v) ? to_bytes([]) : (is_text(v) ? string_bytes(v) : v.raw) }
+
+# "[COPYUID valid from to]" as the UIDs in the other folder.
+proc copied(r) {
+    alloc code := r.code
+    # with MOVE it comes before the answer
+    for x in r.said { if x[0] == "OK" and length(x) > 1 and x[1] == "COPYUID" { code := x[1:] } }
+    return code[0] == "COPYUID" and length(code) > 3 ? uids_of(code[3]) : []
+}
+
+# Questions stay short: servers take lines of some 8000 letters.
+proc sets(uids) {
+    alloc out := []
+    alloc i := 0
+    alloc all := sorted(uids)
+    loop i < length(all) {
+        append(out, set_of(all[i:i + 500]))
+        i += 500
+    }
+    return out
+}
+proc sorted(list) {
+    alloc good := true
+    for i in 1..length(list) { if list[i] < list[i - 1] { good := false } }
+    if good { return list }
+    # most servers have them in order
+    alloc a := sorted(list[:length(list) // 2])
+    alloc b := sorted(list[length(list) // 2:])
+    alloc out := []
+    alloc i := 0
+    alloc j := 0
+    loop i < length(a) or j < length(b) {
+        if j >= length(b) or i < length(a) and a[i] <= b[j] {
+            append(out, a[i])
+            i += 1
+        } else {
+            append(out, b[j])
+            j += 1
+        }
+    }
+    return out
+}
+
+# How servers and other programs call these folders, where nobody says what they are for.
+alloc NAMES := {
+    sent: ["sent", "sent items", "sent messages", "sent mail", "gesendet", "gesendete elemente", "gesendete objekte", "envoyés", "éléments envoyés", "enviados", "elementos enviados", "posta inviata", "inviata", "verzonden", "verzonden items", "wysłane", "отправленные", "送信済み", "已发送", "보낸 편지함"],
+    drafts: ["drafts", "draft", "entwürfe", "brouillons", "borradores", "rascunhos", "bozze", "concepten", "kopie robocze", "szkice", "черновики", "下書き", "草稿", "임시 보관함"],
+    trash: ["trash", "deleted items", "deleted messages", "papierkorb", "gelöschte elemente", "gelöscht", "corbeille", "éléments supprimés", "papelera", "elementos eliminados", "lixeira", "cestino", "prullenbak", "verwijderde items", "kosz", "корзина", "удаленные", "ゴミ箱", "已删除", "휴지통"],
+    junk: ["junk", "spam", "junk e-mail", "junk email", "junk-e-mail", "bulk mail", "unerwünscht", "courrier indésirable", "correo no deseado", "lixo eletrônico", "posta indesiderata", "ongewenste e-mail", "спам", "迷惑メール", "垃圾邮件", "스팸"],
+    archive: ["archive", "archives", "archiv", "archivo", "arquivo", "archivio", "archief", "archiwum", "архив", "アーカイブ", "归档"]
+}
+proc with_uses(folders) {
+    for use in dict_keys(NAMES) {
+        alloc there := false
+        for f in folders { if f.use == use { there := true } }
+        if there { continue }
+        for f in folders {
+            if f.use != "" or not f.may_open { continue }
+            alloc name := str.to_lower(f.sign == none or f.sign == "" ? f.name : str.split(f.name, f.sign)[-1])
+            if name in NAMES[use] {
+                f.use := use
+                break
+            }
+        }
+    }
+    return folders
+}

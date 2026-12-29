@@ -1,0 +1,396 @@
+;;;omg
+
+# tools/mail/lib/write.omg: mails as they are sent
+#
+#     write.mail({
+#         from: {name: "Ada", address: "ada@example.org"},
+#         to: [{name: "", address: "charles@example.org"}],      # and cc, bcc, reply_to
+#         subject: "Notes",
+#         text: "Dear Charles,\n...",
+#         files: [{name: "notes.pdf", kind: "application/pdf", data: bytes}],
+#         answers: "id of the mail that this one answers",       # with references: [...]
+#         moment: time_ms(), zone: ""                            # time of day: the date it gets
+#     }, false)
+#
+# gives the bytes of a mail (RFC 5322 and MIME), with lines that end in CR LF. Only `from`
+# has to be there. The last argument says whether the people of "Bcc" stay in it: in the
+# copy that one keeps and in a draft, never in what is sent.
+#
+# Lines are as long as they were written, in quoted-printable: programs that read mail break
+# them where their window ends. Everything that is not ASCII is UTF-8. No header says which
+# program or which computer it was.
+
+import "../../browser/hosts.omg" as hosts
+import "../../lib/utf8.omg" as utf8
+import "std/bytes" as bytes
+import "std/str" as str
+import "std/time" as time
+
+alloc LINE := 76
+alloc CRLF := string_bytes("\r\n")
+
+proc has(d, name) { return has_key(d, name) and d[name] != none }
+proc is_ascii(text) {
+    for c in string_bytes(text) { if c > 126 or c < 32 { return false } }
+    return true
+}
+
+# === bytes as letters ========================================================
+
+alloc SIXTY := string_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+# In base64, in lines of 76 letters, or in one line when `lines` is false.
+proc base64(b: Bytes, lines) {
+    alloc n: Int := length(b)
+    alloc full: Int := (n + 2) // 3 * 4
+    alloc out: Bytes := bytes_repeat(61, lines ? full + (full + LINE - 1) // LINE * 2 : full)
+    alloc table: Bytes := SIXTY
+    alloc i: Int := 0
+    alloc o: Int := 0
+    alloc in_line: Int := 0
+    loop i < n {
+        alloc x: Int := b[i] << 16
+        if i + 1 < n { x := x | b[i + 1] << 8 }
+        if i + 2 < n { x := x | b[i + 2] }
+        out[o] := table[x >> 18]
+        out[o + 1] := table[x >> 12 & 63]
+        if i + 1 < n { out[o + 2] := table[x >> 6 & 63] }
+        if i + 2 < n { out[o + 3] := table[x & 63] }
+        i += 3
+        o += 4
+        in_line += 4
+        if lines and (in_line == 76 or i >= n) {
+            out[o] := 13
+            out[o + 1] := 10
+            o += 2
+            in_line := 0
+        }
+    }
+    return out
+}
+
+alloc HEX := string_bytes("0123456789ABCDEF")
+
+# In quoted-printable. `b` has lines that end in LF, the answer such that end in CR LF.
+proc quoted(b: Bytes) {
+    alloc n: Int := length(b)
+    # three letters for each byte, and three more for every 73 of them
+    alloc out: Bytes := bytes_repeat(0, n * 3 + n * 3 // 73 * 3 + 16)
+    alloc hex: Bytes := HEX
+    alloc o: Int := 0
+    alloc col: Int := 0
+    alloc i: Int := 0
+    loop i < n {
+        alloc c: Int := b[i]
+        if c == 10 {
+            out[o] := 13
+            out[o + 1] := 10
+            o += 2
+            col := 0
+            i += 1
+            continue
+        }
+        alloc last: Bool := i + 1 >= n or b[i + 1] == 10
+        alloc as_is: Bool := c >= 33 and c <= 126 and c != 61 or (c == 32 or c == 9) and not last
+        if col == 0 and as_is {
+            # "From " begins the next mail in old files of mails, and a single dot ends it on
+            # the way
+            if c == 46 or c == 70 and i + 4 < n and b[i + 1] == 114 and b[i + 2] == 111 and b[i + 3] == 109 and b[i + 4] == 32 { as_is := false }
+        }
+        # room for the = at the end of a line that goes on
+        alloc wide: Int := as_is ? 1 : 3
+        if col + wide > (last ? 76 : 75) {
+            out[o] := 61
+            out[o + 1] := 13
+            out[o + 2] := 10
+            o += 3
+            col := 0
+            continue
+        }
+        if as_is {
+            out[o] := c
+            o += 1
+        } else {
+            out[o] := 61
+            out[o + 1] := hex[c >> 4]
+            out[o + 2] := hex[c & 15]
+            o += 3
+        }
+        col += wide
+        i += 1
+    }
+    list_truncate(out, o)
+    return out
+}
+
+# === headers =================================================================
+
+# A text in a header: without line ends, which would begin another header.
+proc one_line(text) {
+    alloc out := []
+    for c in text { append(out, ascii(c) < 32 or ascii(c) == 127 ? " " : c) }
+    return str.trim(list_join(out, ""))
+}
+
+# Characters that belong to the one before them: accents, joiners, colours of skin.
+proc goes_on(c) {
+    return c >= 0x300 and c <= 0x36F or c == 0x200D or c >= 0xFE00 and c <= 0xFE0F or c >= 0x1F3FB and c <= 0x1F3FF or c >= 0x20D0 and c <= 0x20FF
+}
+
+# The words of RFC 2047 for a text that is not ASCII.
+proc coded(text) {
+    alloc words := []
+    alloc held := to_bytes([])
+    alloc after := false                 # was the last character one that joins?
+    for c in text {
+        alloc b := string_bytes(c)
+        # 45 bytes are 60 letters, and "=?UTF-8?B?" with "?=" 12 more
+        if length(held) + length(b) > 45 or length(held) > 30 and not after and not goes_on(ascii(c)) {
+            append(words, "=?UTF-8?B?" + bytes_to_string(base64(held, false)) + "?=")
+            held := to_bytes([])
+        }
+        held := held + b
+        after := ascii(c) == 0x200D
+    }
+    if length(held) > 0 { append(words, "=?UTF-8?B?" + bytes_to_string(base64(held, false)) + "?=") }
+    return words
+}
+
+# The pieces of a text, between which a line may end.
+proc pieces(text) {
+    alloc t := one_line(text)
+    # what looks like such a word has to become one, or it would be read as one
+    if not is_ascii(t) or str.contains(t, "=?") { return coded(t) }
+    alloc words := []
+    for w in str.split(t, " ") {
+        # blanks stay as they are: several in a row belong to the word before
+        if w == "" and words != [] { words[-1] := words[-1] + " " } else { append(words, w) }
+    }
+    # a line may have 998 letters, and a word of more has to be cut
+    for w in words { if length(w) > 900 { return coded(t) } }
+    # no line may be made of blanks alone
+    return words
+}
+
+# "Name: words" in lines of at most 78 letters, where that can be.
+proc folded(name, words) {
+    alloc out := [name + ":"]
+    alloc col := length(name) + 1
+    for i, w in words {
+        if col + 1 + length(w) > 78 and i > 0 {
+            append(out, "\r\n")
+            col := 0
+        }
+        append(out, " " + w)
+        col += 1 + length(w)
+    }
+    return list_join(out, "") + "\r\n"
+}
+
+# The characters that may be in a name without quotes, RFC 5322's atext and blanks.
+proc is_simple(name) {
+    for c in name { if not (c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or str.contains(" !#$%&'*+-/=?^_`{|}~", c)) { return false } }
+    return not str.contains(name, "  ")
+}
+
+# An address as the network has it: the name of the computer in small letters, those of other
+# alphabets as "xn--". Raises for what is none.
+proc plain_address(text) {
+    alloc t := str.trim(text)
+    alloc at := str.last_index_of(t, "@")
+    if at < 1 or at == length(t) - 1 { raise("ValueError", f"'{one_line(t)}' is not an address: it has to look like name@example.org") }
+    alloc who := t[:at]
+    alloc host := t[at + 1:]
+    if not is_ascii(who) { raise("ValueError", f"'{one_line(t)}': letters other than a to z before the @ cannot be sent") }
+    for c in who { if str.contains(" \t<>,;:()[]\\\"@", c) { raise("ValueError", f"'{one_line(t)}' is not an address: '{c}' cannot be before the @") } }
+    if who[0] == "." or who[-1] == "." or str.contains(who, "..") or length(who) > 64 { raise("ValueError", f"'{one_line(t)}' is not an address") }
+    if host[0] == "[" and host[-1] == "]" and is_ascii(host) and not str.contains(host[1:-1], "[") and not str.contains(host[1:-1], "]") and not str.contains(host, " ") { return who + "@" + host }
+    alloc name := hosts.ascii_name(utf8.cps(host))
+    if name == false or name == "" or length(name) > 253 { raise("ValueError", f"'{one_line(t)}' is not an address: '{one_line(host)}' cannot be the name of a computer") }
+    for part in str.split(name, ".") {
+        if part == "" or length(part) > 63 or part[0] == "-" or part[-1] == "-" { raise("ValueError", f"'{one_line(t)}' is not an address: '{one_line(host)}' cannot be the name of a computer") }
+        for c in part { if not (c >= "a" and c <= "z" or c >= "0" and c <= "9" or c == "-" or c == "_") { raise("ValueError", f"'{one_line(t)}' is not an address: '{one_line(host)}' cannot be the name of a computer") } }
+    }
+    return who + "@" + name
+}
+
+# [the pieces of] one person: a name and an address.
+proc person(p) {
+    alloc address := plain_address(p.address)
+    alloc name := one_line(has(p, "name") ? p.name : "")
+    if name == "" { return [address] }
+    if not is_ascii(name) or str.contains(name, "=?") { return [*coded(name), f"<{address}>"] }
+    if is_simple(name) { return [*str.split(name, " "), f"<{address}>"] }
+    return ["\"" + str.replace_all(str.replace_all(name, "\\", "\\\\"), "\"", "\\\"") + "\"", f"<{address}>"]
+}
+
+proc people(name, list) {
+    if list == [] { return "" }
+    alloc words := []
+    for i, p in list {
+        alloc w := person(p)
+        if i + 1 < length(list) { w[-1] := w[-1] + "," }
+        words := words + w
+    }
+    return folded(name, words)
+}
+
+# "<a> <b>", and at most 20 of them: the first, which began it, and the last.
+proc ids(name, list) {
+    alloc good := []
+    for x in list { if is_id(x) and not (x in good) { append(good, x) } }
+    if length(good) > 20 { good := [good[0], *good[-19:]] }
+    return good == [] ? "" : folded(name, [f"<{x}>" for x in good])
+}
+proc is_id(x) {
+    if x == "" or length(x) > 900 or not is_ascii(x) { return false }
+    return not str.contains(x, " ") and not str.contains(x, "<") and not str.contains(x, ">")
+}
+
+# A name for a mail that no other has: nothing but the part behind the @ says where it is from.
+proc fresh_id(address) {
+    alloc letters := "abcdefghijklmnopqrstuvwxyz234567"
+    return list_join([letters[c & 31] for c in random_bytes(26)], "") + "@" + address[str.last_index_of(address, "@") + 1:]
+}
+
+# "; name=value" with every value, RFC 2231 for what is not ASCII or long.
+proc parameter(name, value) {
+    alloc v := one_line(value)
+    if is_ascii(v) and length(v) <= 60 { return [name + "=\"" + str.replace_all(str.replace_all(v, "\\", "\\\\"), "\"", "\\\"") + "\""] }
+    alloc out := []
+    alloc held := "UTF-8''"
+    for c in v {
+        alloc s := ""
+        for b in string_bytes(c) {
+            alloc l := chr(b)
+            alloc simple := l >= "a" and l <= "z" or l >= "A" and l <= "Z" or l >= "0" and l <= "9" or l == "-" or l == "." or l == "_"
+            s := s + (simple ? l : "%" + chr(HEX[b >> 4]) + chr(HEX[b & 15]))
+        }
+        if length(held) + length(s) > 60 {
+            append(out, held)
+            held := ""
+        }
+        held := held + s
+    }
+    if out == [] { return [f"{name}*={held}"] }
+    append(out, held)
+    return [f"{name}*{i}*={x}" for i, x in out]
+}
+
+proc with_parameters(name, value, list) {
+    alloc words := [value]
+    for p in list {
+        words[-1] := words[-1] + ";"
+        append(words, p)
+    }
+    return folded(name, words)
+}
+
+# === parts ===================================================================
+
+proc written_text(text, kind) {
+    alloc t := str.replace_all(str.replace_all(text, "\r\n", "\n"), "\r", "\n")
+    if t != "" and t[-1] != "\n" { t := t + "\n" }
+    alloc b := string_bytes(t)
+    alloc plain := true                  # as it is?
+    alloc odd := 0
+    alloc col := 0
+    for i, c in b {
+        if c == 10 {
+            if col > 78 or i > 0 and (b[i - 1] == 32 or b[i - 1] == 9) { plain := false }
+            col := 0
+            continue
+        }
+        if c > 126 or c < 32 and c != 9 {
+            odd += 1
+            plain := false
+        }
+        if col == 0 and (c == 46 or c == 70 and i + 4 < length(b) and b[i + 1] == 114 and b[i + 2] == 111 and b[i + 3] == 109) { plain := false }
+        col += 1
+    }
+    alloc head := with_parameters("Content-Type", kind, ["charset=utf-8"])
+    if plain { return [head, string_bytes(str.replace_all(t, "\n", "\r\n"))] }
+    # text of other alphabets is shorter in base64
+    if odd * 6 > length(b) { return [head + "Content-Transfer-Encoding: base64\r\n", base64(string_bytes(str.replace_all(t, "\n", "\r\n")), true)] }
+    return [head + "Content-Transfer-Encoding: quoted-printable\r\n", quoted(b)]
+}
+
+# "image/png", or what stands for anything when that is no kind.
+proc plain_kind(kind) {
+    alloc t := str.to_lower(str.trim(kind))
+    alloc parts := str.split(t, "/")
+    if length(parts) != 2 or parts[0] == "" or parts[1] == "" or length(t) > 120 { return "application/octet-stream" }
+    for c in t { if not (c >= "a" and c <= "z" or c >= "0" and c <= "9" or str.contains("/.+-_", c)) { return "application/octet-stream" } }
+    # only a whole mail or parts of one may stand there, and these are not
+    if parts[0] == "multipart" or parts[0] == "message" { return "application/octet-stream" }
+    return t
+}
+
+proc written_file(f) {
+    alloc head := with_parameters("Content-Type", plain_kind(has(f, "kind") ? f.kind : ""), [])
+    head := head + "Content-Transfer-Encoding: base64\r\n"
+    head := head + with_parameters("Content-Disposition", "attachment", has(f, "name") and one_line(f.name) != "" ? parameter("filename", f.name) : [])
+    return [head, base64(f.data, true)]
+}
+
+# === the whole ===============================================================
+
+proc mail(m, keep_hidden) {
+    alloc from := {name: has(m.from, "name") ? m.from.name : "", address: plain_address(m.from.address)}
+    alloc out := []
+    append(out, folded("Date", [time.format(has(m, "moment") ? m.moment : time_ms(), "%a, %d %b %Y %H:%M:%S %z", has(m, "zone") ? m.zone : "")]))      # time of day: when it was written
+    append(out, people("From", [from]))
+    if has(m, "reply_to") { append(out, people("Reply-To", m.reply_to)) }
+    if has(m, "to") { append(out, people("To", m.to)) }
+    if has(m, "cc") { append(out, people("Cc", m.cc)) }
+    if keep_hidden and has(m, "bcc") { append(out, people("Bcc", m.bcc)) }
+    # who gets it only in secret is told so, and some servers want one of the three
+    alloc seen := (has(m, "to") ? length(m.to) : 0) + (has(m, "cc") ? length(m.cc) : 0)
+    if seen == 0 and not keep_hidden { append(out, "To: undisclosed-recipients:;\r\n") }
+    if has(m, "subject") and one_line(m.subject) != "" { append(out, folded("Subject", pieces(m.subject))) }
+    append(out, ids("Message-ID", [has(m, "id") ? m.id : fresh_id(from.address)]))
+    if has(m, "answers") {
+        append(out, ids("In-Reply-To", [m.answers]))
+        append(out, ids("References", [*(has(m, "references") ? m.references : []), m.answers]))
+    }
+    append(out, "MIME-Version: 1.0\r\n")
+    alloc text := written_text(has(m, "text") ? m.text : "", "text/plain")
+    if not has(m, "files") or m.files == [] {
+        append(out, text[0] + "\r\n")
+        return string_bytes(list_join(out, "")) + text[1]
+    }
+    # 128 random bits: nothing that somebody else wrote has them
+    alloc mark := "=_" + list_join([f"{x:02x}" for x in random_bytes(16)], "")
+    append(out, with_parameters("Content-Type", "multipart/mixed", [f"boundary=\"{mark}\""]) + "\r\n")
+    alloc all := [list_join(out, "")]
+    # the line end before a mark belongs to the mark, so the text gets one more
+    for p in [[text[0], text[1] + CRLF], *[written_file(f) for f in m.files]] {
+        append(all, f"--{mark}\r\n{p[0]}\r\n")
+        append(all, p[1])
+    }
+    append(all, f"--{mark}--\r\n")
+    return bytes.concat(all)
+}
+
+# === answering ===============================================================
+
+# How programs of other languages begin the subject of an answer, and of a mail sent on.
+alloc ANSWERS := ["re", "aw", "antw", "sv", "vs", "odp", "ref", "rif", "r", "res", "回复", "回覆", "答复", "答覆", "ynt", "atb", "στ", "απ", "hf"]
+alloc SENT_ON := ["fwd", "fw", "wg", "tr", "rv", "enc", "i", "vb", "vl", "doorst", "pd", "转发", "轉寄", "ilt", "továbbítás"]
+
+# A subject without what answers and mails sent on have before it.
+proc base_subject(text) {
+    alloc t := one_line(text)
+    loop true {
+        alloc at := str.index_of(t, ":")
+        if at < 0 { at := str.index_of(t, "：") }
+        if at < 1 or at > 12 { return t }
+        alloc word := str.to_lower(str.trim(t[:at]))
+        # "Re[2]", "Re (3)", "Re^2"
+        for sign in "[(^" { if str.contains(word, sign) { word := str.trim(word[:str.index_of(word, sign)]) } }
+        if not (word in ANSWERS) and not (word in SENT_ON) { return t }
+        alloc rest := str.trim(t[at + 1:])
+        if rest == "" { return t }
+        t := rest
+    }
+}

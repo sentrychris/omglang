@@ -1,0 +1,179 @@
+;;;omg
+
+# tools/mail/lib/smtp.omg: hands mails to the server that sends them (RFC 6409, 5321)
+#
+#     alloc s := smtp.Smtp({host: "mail.example.org", port: 465, secure: "tls"}, {})
+#     s.login("ada", password)
+#     s.send("ada@example.org", ["bob@example.org"], bytes)      # what write.mail made
+#     s.close()
+#
+# What goes wrong is raised as line.omg says it, and besides as
+#   MailLogin      the server does not take this name with this password
+#   MailRefused    it does not take this mail, with its words. Nothing was sent
+#   MailUnsure     the line broke after the mail was there and before the server said so:
+#                  nobody knows whether it will be sent
+#
+# When the server refuses one of the people, nobody gets the mail, so that who wrote it can
+# put that right and send it once.
+
+import "line.omg" as line
+import "write.omg" as write
+import "std/bytes" as bytes
+import "std/str" as str
+
+class Smtp {
+    proc init(at, options) {
+        self.can := {}
+        self.l := line.Line(at, options)
+        self.expect(self.answer(), 220, "MailRefused")
+        self.hello()
+        if at.secure == "starttls" {
+            if not has_key(self.can, "STARTTLS") {
+                self.l.close()
+                raise("MailLine", f"{at.host} offers no encryption at port {at.port}")
+            }
+            self.l.write("STARTTLS\r\n")
+            self.expect(self.answer(), 220, "MailLine")
+            self.l.go_secure()
+            self.hello()
+        }
+    }
+
+    # What this computer is called and where it is on its own network is nobody's business.
+    proc hello() {
+        self.l.write("EHLO [127.0.0.1]\r\n")
+        alloc a := self.answer()
+        self.expect(a, 250, "MailRefused")
+        self.can := {}
+        for t in a.lines[1:] {
+            alloc words := str.split(str.to_upper(str.trim(t)), " ")
+            self.can[words[0]] := words[1:]
+        }
+    }
+
+    # {code, lines}: "250-first", "250-second", "250 last".
+    proc answer() {
+        alloc out := {code: 0, lines: []}
+        loop true {
+            alloc t := line.text(self.l.words())
+            alloc code := length(t) >= 3 and str.is_digit(t[0]) and str.is_digit(t[1]) and str.is_digit(t[2]) ? int(t[:3]) : 0
+            if code < 200 or code > 599 or length(t) > 3 and t[3] != " " and t[3] != "-" or length(out.lines) > 1000 {
+                self.l.close()
+                raise("MailServer", f"{self.l.host} said something that makes no sense")
+            }
+            out.code := code
+            append(out.lines, t[4:])
+            if length(t) == 3 or t[3] == " " { return out }
+        }
+    }
+    proc expect(a, code, kind) { if a.code != code { raise(kind, words_of(a)) } }
+
+    proc login(user, password) {
+        if not has_key(self.can, "AUTH") { raise("MailLine", f"{self.l.host} knows no way to log in") }
+        if not self.l.is_secure() and not (str.to_lower(self.l.host) in line.HERE) { raise("MailLine", "a password is only sent encrypted") }
+        alloc ways := self.can.AUTH
+        alloc a := none
+        if "PLAIN" in ways {
+            alloc b := write.base64(bytes.concat([to_bytes([0]), user, to_bytes([0]), password]), false)
+            self.l.whisper("AUTH PLAIN " + bytes_to_string(b) + "\r\n", "AUTH PLAIN (the name and the password)")
+            a := self.answer()
+        } elif "LOGIN" in ways {
+            self.l.write("AUTH LOGIN\r\n")
+            a := self.answer()
+            for x in [user, password] {
+                if a.code != 334 { break }
+                self.l.whisper(write.base64(string_bytes(x), false) + write.CRLF, "(the name or the password)")
+                a := self.answer()
+            }
+        } else { raise("MailLine", f"{self.l.host} knows no way to log in that is known here (it has {list_join(ways, ", ")})") }
+        if a.code == 235 { return none }
+        # 454 and 421: something is broken there, and the password can be right
+        raise(a.code < 500 ? "MailRefused" : "MailLogin", words_of(a))
+    }
+
+    proc send(from, to, b) {
+        if to == [] { raise("MailRefused", "nobody is named who should get it") }
+        alloc size := ""
+        if has_key(self.can, "SIZE") {
+            size := f" SIZE={length(b)}"
+            alloc most := self.can.SIZE == [] ? 0 : number(self.can.SIZE[0])
+            if most > 0 and length(b) > most { raise("MailRefused", f"the mail has {mebibytes(length(b))} MB, and {self.l.host} takes no more than {mebibytes(most)} MB") }
+        }
+        self.l.write(f"MAIL FROM:<{from}>{size}\r\n")
+        alloc a := self.answer()
+        if a.code != 250 { self.refused(words_of(a)) }
+        alloc no := []
+        alloc done := {}
+        for x in to {
+            if has_key(done, x) { continue }
+            done[x] := true
+            self.l.write(f"RCPT TO:<{x}>\r\n")
+            a := self.answer()
+            if a.code != 250 and a.code != 251 { append(no, f"{x}: {words_of(a)}") }
+        }
+        if no != [] { self.refused(list_join(no, "\n")) }
+        self.l.write("DATA\r\n")
+        a := self.answer()
+        if a.code != 354 { self.refused(words_of(a)) }
+        self.l.write(with_dots(b))
+        try { a := self.answer() } except e { raise("MailUnsure", e) }
+        if a.code != 250 { raise("MailRefused", words_of(a)) }
+        return none
+    }
+    proc refused(why) {
+        self.l.write("RSET\r\n")
+        try { self.answer() } except e { }
+        raise("MailRefused", why)
+    }
+
+    proc close() {
+        if self.l.h == none { return none }
+        self.l.wait := 3000
+        try {
+            self.l.write("QUIT\r\n")
+            self.answer()
+        } except e { }
+        self.l.close()
+        return none
+    }
+}
+
+proc number(t) {
+    for c in t { if not str.is_digit(c) { return 0 } }
+    return t == "" or length(t) > 15 ? 0 : int(t)
+}
+proc mebibytes(n) { return (n + 1048575) // 1048576 }
+
+# What the server says about it, without the numbers for programs ("5.7.8").
+proc words_of(a) {
+    alloc out := []
+    for t in a.lines {
+        alloc words := str.split(str.trim(t), " ")
+        alloc parts := str.split(words[0], ".")
+        if length(parts) == 3 and parts[0] in ["2", "4", "5"] and number(parts[1]) < 1000 { words := words[1:] }
+        alloc w := str.trim(list_join(words, " "))
+        if w != "" { append(out, w) }
+    }
+    return out == [] ? f"it says {a.code}" : list_join(out, " ")
+}
+
+# A line that begins with a dot gets another one, and a single dot ends the mail.
+proc with_dots(b: Bytes) {
+    alloc n: Int := length(b)
+    alloc more: Int := 0
+    for i in 0..n { if b[i] == 46 and (i == 0 or b[i - 1] == 10) { more += 1 } }
+    alloc whole: Bool := n >= 2 and b[n - 1] == 10 and b[n - 2] == 13
+    alloc out: Bytes := bytes_repeat(0, n + more)
+    if more == 0 { out := b } else {
+        alloc o: Int := 0
+        for i in 0..n {
+            if b[i] == 46 and (i == 0 or b[i - 1] == 10) {
+                out[o] := 46
+                o += 1
+            }
+            out[o] := b[i]
+            o += 1
+        }
+    }
+    return bytes.concat([out, whole ? ".\r\n" : "\r\n.\r\n"])
+}
