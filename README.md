@@ -80,7 +80,7 @@ another system than your own, from any of them.
 - **Errors that help.** The line, what is wrong with it, and what was probably meant. Types are
   yours to write or to leave out. `omg --check` finds wrong ones in both cases.
 - **A library that is there.** Texts, dates, files, JSON, CSV, TOML, regular expressions, the
-  command line, other programs, windows with buttons:
+  web, the command line, other programs, windows with buttons:
   [every module](docs/std/README.md), and [160 functions](docs/built-in-functions.md) that need
   no import. For more there are [packages](docs/13-packages.md).
 - **Fast enough to write the rest in.** Programs become machine code before they start, in

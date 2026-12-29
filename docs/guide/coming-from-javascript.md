@@ -84,6 +84,8 @@ Only dicts, objects and modules have something behind a dot:
 | `parseInt(t)` | `int(t)`, or `str.to_int(t)`, which gives `none` for what is no number |
 | `x.toFixed(2)` | `f"{x:.2}"` |
 | `setTimeout(f, 100)` | `sleep_ms(100)`, and go on |
+| `await (await fetch(url)).json()` | `fetch.get(url).json()`, of [`std/fetch`](10-from-the-web.md) |
+| `await Promise.all(xs.map(f))` | `tasks.map(xs, f)`, of [`std/tasks`](10-from-the-web.md#many-at-once) |
 
 `str`, `list`, `set`, `json` and `time` are modules: `import "std/str" as str`. If you forget and
 write `s.toUpperCase()`, the message says how it is written here.
@@ -114,7 +116,8 @@ emit [3, 20, 100] == [100, 20, 3]       # false
 - Whole numbers and those with a fraction are two kinds. Whole ones are exact up to 64 bits.
 - Sorting sorts numbers as numbers.
 - **Nothing is asynchronous.** A proc that reads a file or fetches a page returns when it is
-  done, and the next line has the result. No `await`, no callbacks.
+  done, and the next line has the result. No `await`, no callbacks. What should wait beside each
+  other goes into [tasks](10-from-the-web.md#many-at-once).
 - A line ends a statement, unless it ends with an operator or a parenthesis is open.
 
 ## And what is better

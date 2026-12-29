@@ -87,6 +87,8 @@ procs here, of the language or of a module:
 | `json.dumps(v, indent=2)` | `json.pretty(v)` |
 | `datetime.now().strftime("%Y-%m-%d")` | `time.format(time_ms(), "%Y-%m-%d")` |
 | `subprocess.run(["ls", "-l"], capture_output=True)` | `process.run(["ls", "-l"])` |
+| `requests.get(url).json()` | `fetch.get(url).json()`, of [`std/fetch`](10-from-the-web.md) |
+| `await asyncio.gather(*[f(x) for x in xs])` | `tasks.map(xs, f)`, of [`std/tasks`](10-from-the-web.md#many-at-once); there is no `async` |
 
 `str`, `list`, `set`, `json`, `time` and `process` are modules: `import "std/str" as str`. If you
 forget and write `s.upper()`, the message says how it is written here.
