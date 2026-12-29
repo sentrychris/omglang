@@ -289,6 +289,11 @@ to where there is something (`fs_room_again`). `tests/fixtures/os/utmpfs.omg` pr
 - Windows packs files as its own programs (`compact /exe`) only where its filter "Wof" looks at the disk. On a
   Windows Server that is `C:` alone until `fltmc attach Wof X:`, elsewhere `compact` does nothing, and says so
   only on the screen. Where the filter is missing such files are zeros. `ntfs_test ways DISK` counts them.
+- Random changes of a disk do not find what somebody can do who means harm: such a disk has sums that are
+  right and trees that lead to themselves. `tests/foreign/harm_apfs.py` and `harm_hfs.py` make some.
+  Whoever reads another tree or packed data should add theirs there.
+- What `compression_encode_buffer` of macOS packs as zlib (`tests/foreign/mac_pack.c`) has no sum at its end, and
+  macOS reads it. So nothing behind it is no damage, but a sum that is there has to be right.
 - The windows of the kernel's own terminal cannot wait for a program: `mkdir` and `cd` there do
   not work in a directory that `omg-mount` looks after. Tests need a program for that.
 - A disk that the kernel at hand cannot read, such as the older XFS: unpack Ubuntu's packages
