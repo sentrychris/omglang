@@ -151,6 +151,8 @@ say printing
 ada /bin/lp -d Office -t "From Ada" /home/ada/note.txt >> /check/printers.out 2>&1
 until ada /bin/lpstat -W completed 2>&1 | grep -q Office-1; do sleep 0.2; done
 say printed
+until_said 'button "note.txt.*\[pressed\]'
+say "printing closed"
 until_said 'button "Text editor - Help" \[open\]'
 man -f ls > /check/man
 say helped
