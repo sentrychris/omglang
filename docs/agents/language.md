@@ -1073,6 +1073,7 @@ name of one of its procs.
 | `value_to_bytes(v)`, `value_to_bytes(v, classes)` | any value as a byte list, the same on all back ends: for a socket, a file, another program. Lists and dicts are copied. A proc, or an object of a class that is not in the list `classes`, is a TypeError; more than 1,000 lists and dicts in each other, or a cycle, a ValueError |
 | `bytes_to_value(b)`, `bytes_to_value(b, classes)` | the value again; `classes` as it was given before, in the same order. Anything else than such bytes is a ValueError, never harm |
 | `bytes_copy(src, from, dst, to, count)` | copy bytes between byte lists (may overlap, never grows `dst`, no negative indexes) |
+| `bytes_find(b, what)`, `bytes_find(b, what, from)` | index in the byte list `b` where `what` stands first at or after `from` (negative counts from the end), or `-1`. `what` is an Int 0 to 255 (else ValueError), a String (its UTF-8) or a byte list; an empty one is found at `from`. A plain list is a TypeError. Billions of bytes a second for one byte, and never more than a few steps for each byte, whatever is looked for |
 | `dict_keys(d)` | list of keys in insertion order |
 | `has_key(d, k)` | Bool; `false` if `d` is not a dict |
 | `dict_delete(d, k)` | deletes key `k` from dict `d` in place preserving insertion order; returns `true` if deleted, `false` if absent; raises FrozenWriteError on a frozen dict |

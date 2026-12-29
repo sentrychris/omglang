@@ -99,6 +99,7 @@ replaced it.
 | [99](0099-tests-are-procs.md) | Tests are procs whose names begin with `test_` | accepted; built, tested |
 | [100](0100-which-statements-ran.md) | `omg --cover` counts statements, in the program itself | accepted; built, tested |
 | [101](0101-numbers-that-wrap-round.md) | Numbers that wrap round at 64 bits are asked for by name | accepted; built |
+| [102](0102-bytes-are-searched-by-a-builtin.md) | Bytes are searched by a builtin, `bytes_find` | accepted; built |
 | [103](0103-texts-in-lists-are-in-quotes.md) | Texts inside lists and dicts are shown in quotes, and `none` as a word | accepted; built, tested |
 | [104](0104-one-way-to-write-a-program.md) | One way to write a program, and `omg --fmt` writes it | accepted; built |
 | [107](0107-a-wrong-number-of-values.md) | A call with a wrong number of arguments is an error before the program runs | accepted; built, tested |
