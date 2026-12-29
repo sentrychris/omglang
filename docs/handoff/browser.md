@@ -37,7 +37,7 @@ What is missing, in this order:
 **Workers** (2026-12-29, [63](../adr/0063-a-worker-is-a-process.md)). Each has a process of its own; `crew.omg` and `relays.omg` are the browser's side,
 `workers.omg` the page's, `worker.omg` and `scope.omg` the worker's.
 
-- Compared with Chromium: nine pages (`pages/js/workers-*.html`, 593 lines, all the same), 5,947 values made up at random that went to a worker
+- Compared with Chromium: nine pages (`pages/js/workers-*.html`, 594 lines, all the same), 5,947 values made up at random that went to a worker
   and came back (15 differ: halves of characters, which a string here does not have, and the words of errors about a `Proxy`), and the names that there are in a
   worker: 1,054 are the same, 211 of Chromium's are missing here because pages have none of it either (WebGL, WebGPU, USB, IndexedDB, WebSocket, WebAssembly, caches), none is too many.
 - A worker that lies, a page that lies about its workers: `pages/js/lies/workers.html` and `shared.html`, and more nonsense in `nonsense.txt`. A user who types and clicks

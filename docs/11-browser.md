@@ -1876,7 +1876,7 @@ JavaScript engine. Nothing in it needs the network or a screen.
   test server. They print what they find with `console.log`, and what
   they must print is what Chromium prints for the same page.
 - **Workers**: nine pages (`pages/js/workers-*.html`) that make workers, talk to them, load scripts and modules in them, end them and
-  ask what is in them, with 593 lines that are the same as in Chromium, and among them 600 values made up at random that go there and back.
+  ask what is in them, with 594 lines that are the same as in Chromium, and among them 600 values made up at random that go there and back.
   A hundred workers at once and eight that never end; a user who types while four of those run; and what a worker says that lies
   (`pages/js/lies/workers.html`). While it was written another 5,900 values were compared; 15 of them differ, nearly all because a string here has no
   halves of characters.
