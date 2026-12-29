@@ -56,4 +56,37 @@ if [ -r /proc/self/statm ]; then
     br_d=$(printf '%s' "$br_c" | sed 's/"method": "GET", "body": null/"method": "POST", "body": {"bytes": {"many": ["x", 50000000]}}/')
     assert_eq "... and one that wants to send that much is ended" "browser: the page has ended (it wants too much)" \
         "$(br_poor 2000000 "[[\"again\", 2, 0, \"ask\", 1, \"fetch\", \"http://one.test/much?100,gzip,text/plain\", $br_c], [\"again\", 60, 0, \"ask\", 1, \"fetch\", \"http://one.test/x\", $br_d]]")"
+
+    # --- what many frames make it keep together, each of them a little. 600 MB, where 100 may lie there.
+    br_c=$( (ulimit -v 500000; "$BR_W/browser" --console --memory 400 --wait 8000 --dump --proxy "http://127.0.0.1:$BR_PORT" "$(br_says one.test "<p>The page of the user</p><script>
+        const a = document.createElement('iframe'); document.body.append(a);
+        for (let i = 0; i < 10; i++) { const f = document.createElement('iframe'); f.src = '/much?60,gzip,text/plain'; document.body.append(f) }
+        a.contentWindow.x = 1; const t = Date.now(); while (Date.now() - t < 3000); console.log('the script has come to its end')</script>")" 2>&1) | tr -d '\r')
+    assert_contains "what comes for frames while a script looks at one of them has to wait when it is too much" "the script has come to its end" "$br_c"
+    assert_contains "... and the page around them stays" "<p>The page of the user</p>" "$br_c"
+    # `br_frames N STEPS`: steps for a page that has N frames, with a page of these steps in each
+    br_frames() {
+        local i at=$(br_says one.test "$2")
+        for i in $(seq "$1"); do printf '["ask", "inner", "", null], '; done
+        for i in $(seq "$1"); do printf '["lead", %s, "%s", {}], ' "$i" "$at"; done
+    }
+    br_c=$(br_wish data false | sed 's/"mode": "no-cors"/"mode": "cors"/; s/"redirect": ""/"redirect": "follow"/; s/"credentials": ""/"credentials": "same-origin"/')
+    br_deaf="[\"again\", 1, 5000, \"status\", \"\"], [\"tell\", \"log\", \"log\", \"slept\"]]"
+    assert_eq "pages in frames that ask for much and do not listen have to wait for one another" "10" \
+        "$( (ulimit -v 500000; br_lies --memory 400 "$(br_says one.test "[$(br_frames 10 "[[\"again\", 1, 0, \"ask\", 1, \"fetch\", \"http://one.test/much?60,gzip,text/plain\", $br_c], $br_deaf") [\"here\"]]")") | grep -c '^slept')"
+    assert_contains "... but what pages say to one another is not lost meanwhile" "<hello>" \
+        "$(br_lies --memory 400 "$(br_says one.test "[[\"ask\", \"inner\", \"\", null], [\"ask\", \"inner\", \"\", null],
+            [\"lead\", 1, \"$(br_says one.test "[[\"again\", 2, 0, \"ask\", 1, \"fetch\", \"http://one.test/much?60,gzip,text/plain\", $br_c], $br_deaf")\", {}],
+            [\"lead\", 2, \"$(br_says one.test '[["tell", "post", 0, "*", {"bytes": "here"}, []], ["wait", "heard"]]')\", {}],
+            [\"wait\", \"heard\"], [\"again\", 1, 2000, \"status\", \"\"], [\"tell\", \"post\", 2, \"*\", {\"bytes\": \"hello\"}, []]]")" | cut -c1-200)"
+    br_d='{"many": [{"many": ["x", 1000]}, 5000]}'
+    assert_contains "... and when what they ask for cannot wait, the one that has left the most goes" "browser: the page has ended (it does not take what it has asked for)" \
+        "$(br_lies --memory 400 "$(br_says one.test "[[\"tell\", \"store\", \"localStorage\", \"k\", $br_d], $(br_frames 3 "[[\"again\", 60, 0, \"ask\", 1, \"storage\", \"localStorage\"], $br_deaf") [\"here\"]]")" | cut -c1-200)"
+    # The first four listen to nobody, so that what the page puts into the others stays where it is
+    br_d=$(br_frames 4 "[[\"again\", 1, 0, \"ask\", 1, \"fetch\", \"http://one.test/much?60,gzip,text/plain\", $br_c], $br_deaf")
+    for br_n in $(seq 5 20); do br_d="[\"ask\", \"inner\", \"\", null], $br_d"; done
+    br_d="$br_d [\"again\", 1, 1500, \"status\", \"\"], "
+    for br_n in $(seq 5 20); do br_d="$br_d [\"tell\", \"fill\", $br_n, \"blob:http://one.test/x\", {\"bytes\": {\"bytes\": {\"many\": [{\"many\": [\"x\", 10000]}, 4000]}}, \"type\": \"text/plain\", \"says\": [], \"base\": \"\", \"policy\": \"\"}], "; done
+    assert_eq "a page that puts too much into its frames itself is ended" "browser: the page has ended (it wants too much)" \
+        "$(br_lies --memory 1000 "$(br_says one.test "[$br_d [\"here\"]]")" | grep '^browser' | cut -c1-200 | head -n 1)"
 fi
