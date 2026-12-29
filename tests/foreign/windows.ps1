@@ -7,7 +7,7 @@
 # each, every file has to be the same for Windows, Windows changes something itself, and PROGRAM
 # looks for what is wrong. Needs an administrator. Uses the letter X. Prints a line for each, and what
 # went wrong. With KEEP, disks that were wrong are copied to that directory. With -Locked Windows encrypts
-# them first (BitLocker). Windows Server cannot do that until somebody has installed it.
+# them first (BitLocker, in four ways). GitHub's Windows Server 2025 and Windows 11 can do that.
 
 param($program, $dir, [int]$seeds, [int]$rounds, $keep = "", [switch]$Locked)
 
