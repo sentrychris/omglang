@@ -186,10 +186,15 @@ interrupted
     "stty -echo -echoctl; trap 'echo interrupted' INT; stty size; sleep 20; until stty size | grep 120; do sleep 0.1; done; exit 9" 2>&1 | grep -v '^$')"
 # The settings of the terminal here come first: later they would undo what the command has set.
 ssh_begin many "MaxStartups 100"
-quiet_one() { "$W/helper" terminal -- "$W/bin/ssh" -F none -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$W/many" -p "$PORT" -i "$W/one" -t 127.0.0.1 "stty -echo; sleep 0.2; stty -a | grep -o -- '-*echo '" 2>&1 | grep -o -- '-*echo '; }
+# What is no such answer is shown as it came.
+quiet_one() {
+    local said
+    said=$("$W/helper" terminal -- "$W/bin/ssh" -F none -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$W/many" -p "$PORT" -i "$W/one" -t 127.0.0.1 "stty -echo; sleep 0.2; stty -a | grep -o -- '-*echo '" 2>&1)
+    grep -o -- '-*echo ' <<< "$said" || echo "nothing but: $(tr '\n' '|' <<< "$said")"
+}
 export -f quiet_one
 assert_eq "a command that hides what is typed hides it, 64 times" "64 -echo" \
-    "$(export W PORT; seq 64 | within 60 xargs -P 16 -I{} bash -c quiet_one | sort | uniq -c | xargs)"
+    "$(export W PORT; seq 64 | within 60 xargs -P 16 -I{} bash -c quiet_one | sort | uniq -c | xargs -d '\n' echo | sed 's/^ *//; s/ *$//')"
 assert_contains "~. ends it from here" "was closed from here
 [255]" "$(within 40 "$W/helper" terminal -e ready $'^M~.' -- "$W/bin/ssh" $OPTIONS -p "$HERE" -i "$W/one" -t 127.0.0.1 'echo ready; sleep 20' 2>&1)"
 echo "[127.0.0.1]:$HERE $(cut -d' ' -f1,2 "$W/three.pub")" > "$W/wrong"
