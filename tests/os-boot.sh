@@ -193,6 +193,8 @@ osb_type() {
             '*') key=shift-8 ;;
             '&') key=shift-7 ;;
             ':') key=shift-semicolon ;;
+            '=') key=equal ;;
+            '@') key=shift-2 ;;
             *) echo "osb_type: no key for '$ch'" >&2; return 1 ;;
         esac
         osb_monitor "sendkey $key 20"
@@ -4189,6 +4191,73 @@ assert_eq "every question to a camera and to a phone, three programs at once, an
 assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
 }
 
+# Webcams that do not exist, through the kernel: tests/camera.sh has the same without it. Their
+# pictures come in packets that keep time, some 8,000 of them in a second.
+osb_part_webcam() {
+section "OMG-OS: webcams"
+if ! "$OSB_QEMU" -device help 2>/dev/null | grep -q '"usb-redir"'; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "QEMU has usb-redir" "OMG_OS_REQUIRE_QEMU is set and this QEMU cannot do that"
+    else
+        echo "  (skipped: this QEMU has no usb-redir)"
+    fi
+    return
+fi
+"$OMG_NATIVE" --build tests/fixtures/os/usb_thing.omg "$OSB_W/usb_webcam" >/dev/null 2>&1 &
+"$OMG_NATIVE" --build tests/camera/camera_test.omg "$OSB_W/camera_test" >/dev/null 2>&1 &
+"$OMG_NATIVE" --build tools/camera/camera.omg "$OSB_W/omg-camera" >/dev/null 2>&1 &
+"$OMG_NATIVE" --build --raw tools/usb/raw/talk.omg "$OSB_W/camera-talk" >/dev/null 2>&1 &
+wait
+osb_build=$("$OSB_W/build_os" --size 64 --add "$OSB_W/camera_test=bin/camera_test" --add "$OSB_W/omg-camera=bin/camera" \
+    --add "$OSB_W/camera-talk=bin/omg-usb-talk" "$OSB_W/webcam-os" 2>&1)
+assert_contains "the disk with the program for webcams builds" "13 files" "$osb_build"
+osb_start webcam "$OSB_W/webcam-os.img" -m 512M -M q35 -smp 2 -device qemu-xhci,id=usb \
+    -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -chardev "socket,id=eye,path=$OSB_W/eye.sock,server=on,wait=off" -device usb-redir,chardev=eye,bus=usb.0
+osb_wait '^\[OMG-OS\] Console ready'
+osb_type "camera"
+osb_wait '^\[TERM\] There is no camera on USB'
+local n=1 kind pid
+# Each is plugged in when the one before it is out, and gets the next number.
+for kind in webcam webcam:bulk webcam:new:jpeg:halts; do
+    n=$((n + 1))
+    timeout $((OSB_TIMEOUT * 4)) "$OSB_W/usb_webcam" "$OSB_W/eye.sock" "$kind" > "$OSB_W/webcam-$n.txt" 2>&1 &
+    pid=$!
+    osb_wait '^\[OMG-OS\] USB .* port .*not used' "$((n - 1))"
+    osb_type "camera_test /bin/omg-usb-talk $kind@/dev/bus/usb/001/00$n"
+    osb_wait '^\[TERM\] webcam.*: \(ok\|[0-9]* faults\)' "$((n - 1))"
+    osb_type "camera photo photo$n.jpg"
+    osb_wait "^\\[TERM\\] photo$n.jpg: "
+    [ "$kind" = webcam:new:jpeg:halts ] && {
+        osb_type "camera photo -w 90 never.jpg"
+        sleep 4
+    }
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+done
+osb_wait '^\[TERM\] camera: Test Camera: it was unplugged'
+osb_type "shutdown" && osb_gone
+osb_stop
+assert_eq "their sizes, their pictures, what can be set, and one that stops now and then" \
+"webcam: ok
+webcam:bulk: ok
+webcam:new:jpeg:halts: ok" \
+    "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] //p' | grep 'WRONG\|^webcam.*: \|rror')"
+assert_eq "photos with the command, and one that is pulled out meanwhile" \
+"There is no camera on USB.
+photo2.jpg: 640x480
+photo3.jpg: 640x480
+photo4.jpg: 640x480
+camera: Test Camera: it was unplugged" \
+    "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] //p' | grep '^There is no\|^photo.*: \|^camera: ')"
+for n in 2 3 4; do
+    "$OSB_W/image" get "$OSB_W/webcam-os.img" "photo$n.jpg" "$OSB_W/photo$n.jpg" >/dev/null 2>&1
+    "$OSB_W/camera_test" --photo "$OSB_W/photo$n.jpg"
+done > "$OSB_W/photos.txt" 2>&1
+assert_eq "and the photos show what is before the camera" "$(for n in 2 3 4; do echo 'a photo of the test camera, 640x480'; done)" "$(cat "$OSB_W/photos.txt")"
+assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
+}
+
 # Braille displays that do not exist, through the kernel: tests/braille.sh has the same without it.
 osb_part_braille() {
 section "OMG-OS: Braille displays"
@@ -4745,6 +4814,7 @@ for osb_p in $OSB_PARTS; do case "$OSB_ALONE" in *" $osb_p "*) ;; *) OSB_BESIDE=
 [ -z "$OSB_BESIDE" ] || side_by_side osb_part $OSB_BESIDE
 for osb_p in $OSB_PARTS; do case "$OSB_ALONE" in *" $osb_p "*) osb_part "$osb_p" ;; esac; done
 [ -z "$OSB_BESIDE" ] || show_times "part of it" "$SIDE_TIMES"
+side_by_side osb_part ${OS_BOOT:-main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks uasp liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles pci phones webcam usbprint braille panic broken}
 assert_eq "no line was waited for in vain" "" "$(cat "$OSB_W/in-vain" 2>/dev/null)"
 
 trap - PIPE
