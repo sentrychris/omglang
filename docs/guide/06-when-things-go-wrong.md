@@ -272,7 +272,9 @@ $ omg --test .
 2 test(s): 1 passed, 1 failed (... ms)
 ```
 
-With many tests, `omg --test --only longest .` runs those with "longest" in their names.
+With many tests, `omg --test --only longest .` runs those with "longest" in their names. And
+`omg --test --cover .` says which lines of your programs no test ever ran; there is an example
+[on the page about a project](13-project.md#its-tests).
 
 ## Try it yourself
 
