@@ -715,22 +715,42 @@ function omg_print(v) {
     return null;
 }
 
-// Writing to a pipe in node returns before the pipe has taken everything,
-// and process.exit throws the rest away. Make a write wait instead, so
-// that a slow reader gets all a program said before it ended.
-if (typeof process !== 'undefined') {
-    for (const stream of [process.stdout, process.stderr]) {
+// In Node the output goes straight to the system. The streams of Node say that a disk is
+// full when no `try` is there any more, and process.exit throws away what a pipe has not
+// taken yet. Only a terminal has the stream: it is never full, and on Windows it takes
+// letters in a way of its own.
+let _omg_out = null;                    // writes a Buffer, whole
+if (typeof process !== 'undefined' && typeof require !== 'undefined') {
+    try {
+        const fs = require('fs');
+        if (!require('tty').isatty(1)) _omg_out = (data) => _omg_write_out(fs, data);
+    } catch (_e) { /* another engine */ }
+    if (_omg_out) {
+        _omg_write = (s) => { _omg_out(Buffer.from(s + '\n', 'utf8')); };
+        _omg_print_raw = (s) => { _omg_out(Buffer.from(s, 'utf8')); };
+    }
+    for (const stream of _omg_out ? [process.stderr] : [process.stdout, process.stderr]) {
         const handle = stream && stream._handle;
         if (handle && typeof handle.setBlocking === 'function') handle.setBlocking(true);
     }
-    // Output that does not fit where it should go is no success. Node
-    // tells of it later, so this is not an error that a program can catch.
-    if (process.stdout && typeof process.stdout.on === 'function') {
-        process.stdout.on('error', (e) => {
-            if (process.exitCode || !['ENOSPC', 'EDQUOT', 'EFBIG'].includes(e && e.code)) return;
-            process.exitCode = 1;
-            process.stderr.write('FileError.Full: cannot write the output: ' + e.message + '\n');
-        });
+}
+
+function _omg_write_out(fs, data) {
+    let at = 0;
+    while (at < data.length) {
+        try {
+            at += fs.writeSync(1, data, at);
+        } catch (e) {
+            if (e.code === 'EAGAIN') {
+                // Somebody has told the pipe not to wait: a millisecond, then again.
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+                continue;
+            }
+            if (_omg_parts[e.code] === 'Full') _omg_refused('FileError', 'cannot write the output', e);
+            // Nobody reads it any longer. That ends other programs with a signal, which Node does not get.
+            if (e.code === 'EPIPE' || e.code === 'EOF') process.exit(process.platform === 'win32' ? 1 : 141);
+            return;                     // no output at all is no error, as in every back end
+        }
     }
 }
 
@@ -2389,6 +2409,7 @@ function omg_file_write(handle, data) {
     }
     if (h.mode.startsWith('r')) _omg_refused('FileError', 'file_write', _omg_no('EBADF', 'it was not opened for that'));
     if (h.own > 2) _omg_fs.writeSync(h.own, chunk);
+    else if (h.own === 1 && _omg_out) _omg_out(chunk);
     else (h.own === 1 ? process.stdout : process.stderr).write(chunk);
     h.pos += chunk.length;
     return chunk.length;

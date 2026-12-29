@@ -1005,8 +1005,8 @@ FileError.Full from `file_write` or `file_close` (folders of other computers
 and devices take a file or refuse
 it at the end: whoever moves a file must not delete the old one when
 `file_close` raises; the handle is closed all the same), and from `emit` and `print`; a program that catches nothing ends
-with exit code 1. In JavaScript output `emit` does not raise it, but the
-program still ends with a message and exit code 1. Opening a directory,
+with exit code 1. An output that nobody reads any longer (`prog | head`) ends the
+program without a word: by the signal PIPE, on Windows with exit code 1. Opening a directory,
 and reading a file that was opened to write, are ValueErrors too.
 
 #### Names in an open folder

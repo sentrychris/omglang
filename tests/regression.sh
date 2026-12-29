@@ -561,6 +561,15 @@ OMG_EOF
     assert_eq "native-js: and the error comes after them" "RuntimeError: the end" "$(tail -n 1 "$TMPDIR_TEST/long_output.err")"
 fi
 
+# A program that never stops talking ends when nobody listens any more, as in `prog | head`.
+# Node has no signal for that and went on for ever. (The other ways: tests/process.sh.)
+if command -v node >/dev/null 2>&1; then
+    printf ';;;omg\nalloc n := 0\nloop true { emit "line number " + n n += 1 }\n' > "$TMPDIR_TEST/talks.omg"
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/talks.omg" "$TMPDIR_TEST/talks.js" >/dev/null
+    first=$({ within 60 node "$TMPDIR_TEST/talks.js" 2>/dev/null; [ $? -ne 124 ] && echo ended > "$TMPDIR_TEST/ended"; } | head -n 1 | tr -d '\r')
+    assert_eq "native-js: a program ends when nobody reads its output" "line number 0, ended" "$first, $(cat "$TMPDIR_TEST/ended" 2>/dev/null)"
+fi
+
 # x := x + [y] and s := s + t write at the end of a value that nobody
 # else holds. Copying it each time takes these loops over 20 seconds.
 cat > "$TMPDIR_TEST/grow.omg" <<'OMG_EOF'
