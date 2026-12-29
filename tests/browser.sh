@@ -686,6 +686,8 @@ text/html,application/xhtml+xml,image/webp,*/*;q=0.8 | gzip, deflate" \
     }
     assert_eq "scripts that never end are stopped, and with them all others of their page" \
         "$(($(wc -l < tests/browser/endless.txt))) Stopped the scripts of this page: one did not end" "$(br_endless)"
+    assert_eq "BigInt: every mistake, copies, 1,500 expressions made up at random, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-bigint.txt)" "$(br_page tests/browser/pages/js/bigint.html)"
     assert_eq "JSON.stringify(), as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-json.txt)" "$(br_page tests/browser/pages/js/json.html)"
     assert_eq "crypto.subtle with secret keys: hashes, HMAC, AES, keys from passwords, every mistake, as in Chromium" \

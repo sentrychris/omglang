@@ -458,7 +458,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `fetches.omg` | 680 | `fetch()`, `Request`, `Response` and their bodies. |
 | `xhr.omg` | 500 | `XMLHttpRequest`. |
 | `loader.omg` | 360 | Modules: fetching them, and the names a page gives them. |
-| `js/` | 24,600 | The JavaScript engine, eighteen files. See [JavaScript](#javascript). |
+| `js/` | 26,800 | The JavaScript engine, twenty-one files. See [JavaScript](#javascript). |
 | `util.omg`, `../lib/utf8.omg` | 440 | Helpers for strings and bytes. |
 
 A page goes through them in this order, the first two steps and the last in the browser, all others in the page's process:
@@ -1194,6 +1194,7 @@ A JavaScript value is an OMG value, told apart by `type_of`:
 | `true`, `false` | a bool |
 | a number | a float, always |
 | a string | a string |
+| a `BigInt` | a dict: `{"0n": an int}` below 2^62, or a list of 28 bits each in place of the int |
 | an object | an int: its place in the list `H`, the heap. `null` is 0. |
 
 Because an object is a number and not a reference, objects can point
@@ -1218,10 +1219,20 @@ of iterators, optional chaining, `??`, getters and setters, properties
 that cannot be assigned to (which strict code is told),
 symbols, `Proxy` and `Reflect`, `Map`, `Set` and the weak ones, typed
 arrays and `DataView`, promises, `JSON`, `Date`, `with`, labelled
-statements, and regular expressions with every flag of ES2025: `\p{...}`
+statements, `BigInt`, and regular expressions with every flag of ES2025: `\p{...}`
 for all properties of Unicode 17, sets of the flag `v` with `&&`, `--` and
 `\q{...}`, look-behind, named groups, and flags for a part (`(?i:...)`).
 What it does not have is listed [below](#what-is-not-there).
+
+No other value is a dict, so a `BigInt` is told from the others by `type_of` as
+they are, and the instructions look for one only where they have found that they do not
+have two numbers: a script without them is as fast as before. Equal ones are
+equal dicts, whichever way they were made. `big.omg` does the sums: by hand
+for short numbers, and with fewer products for long ones (Karatsuba's way to multiply,
+Burnikel's and Ziegler's to divide), so that a million bits are multiplied in 0.4 s and
+written as digits in 0.8 s. A `BigInt` has at most 67,108,864 bits (2^26; Chromium
+allows 2^30), and one that would be longer is a `RangeError` before anything is
+worked out. Long sums can be [stopped](#scripts-that-do-not-end) in their middle.
 
 A regular expression is read by `pattern.omg`, which names a mistake with
 Chromium's words, and written as a program for a small machine
@@ -1260,9 +1271,10 @@ made, and what is different from Chromium.
 | ---- | ----- | ---------- |
 | `parse.omg` | 2,420 | From the text of a script to a tree. |
 | `compile.omg` | 2,890 | From the tree to code for the stack machine. |
-| `core.omg` | 6,520 | Values, objects, the loop that runs the code, the collector. |
+| `core.omg` | 6,820 | Values, objects, the loop that runs the code, the collector. |
 | `lib_base.omg` | 1,830 | `Object`, `Function`, `Symbol`, the errors, `JSON`, `Reflect`, `Proxy`. |
 | `lib_array.omg`, `lib_string.omg` | 2,980 | `Array`; `String`, `Number`, `Math`. |
+| `big.omg`, `lib_big.omg` | 1,250 | Whole numbers of any length: the sums, and `BigInt` with its methods. |
 | `pattern.omg` | 1,020 | Reading a regular expression, and what is wrong with it. |
 | `matcher.omg` | 1,110 | The program for one, and the machine that runs it. |
 | `lib_regexp.omg` | 790 | `RegExp`, and what `match`, `replace` and `split` do with one. |
@@ -1550,13 +1562,13 @@ says so, and Escape stops it. From then on no script of the page runs,
 no `catch` and no `finally` either; F5 loads the page anew. Closing the
 window works all the time. All that promises have to do after a script
 counts as a part of it, and so does what the engine does by itself for
-long, such as making a key from a password.
+long, such as making a key from a password or multiplying a `BigInt` of a million digits.
 
 Memory has limits as well. The scripts of a page may take half of what the
 computer has, and never more than 4 GB; one that wants more is stopped the
 same way. This is known on Linux and OMG OS only, from `/proc/self/statm`. A
 string has at most 268,435,456 characters and an array 50,000,000 items on
-every system. A script that wants more gets a `RangeError`.
+every system, and a `BigInt` 67,108,864 bits. A script that wants more gets a `RangeError`.
 
 Functions may call each other 6,000 deep. Where a method of the engine stands
 between them (`forEach`, `sort`, a getter, `toJSON`), 1,500 are the most, or
@@ -1749,12 +1761,17 @@ JavaScript engine. Nothing in it needs the network or a screen.
   Servers that offer only TLS 1.1, only RSA key exchange, or a
   certificate nobody vouches for must be refused. Skipped where
   `openssl` is not installed.
-- **The JavaScript engine**: nineteen scripts in `tests/browser/js/`,
+- **The JavaScript engine**: twenty scripts in `tests/browser/js/`,
   run by `js/run.omg`. What each
   must print is what Node prints for the same file, byte for byte.
   One of them, `differences.js`, is the other way round: it holds
   what this engine knowingly does differently, with its own answers,
   so that a change in any of them is seen.
+- **`BigInt`**: 2,560 sums at random as in Node (`js/bigint.js`) and 1,500 expressions
+  that mix them with every other kind of value as in Chromium (`pages/js/bigint.html`).
+  While it was written, 164,000 sums of up to 9,000 bits were compared with Node,
+  and with Chromium 100,000 expressions, 15,000 calls of typed arrays, and what 153,000
+  calls of every built-in function do with one.
 - **Texts of styles**: 2,811 questions about how a declaration, a series of
   them, a selector or a rule is written after it has been read
   (`texts.txt`), and 300 style sheets made up at random with what is left of
@@ -1767,7 +1784,7 @@ JavaScript engine. Nothing in it needs the network or a screen.
   they must print is what Chromium prints for the same page.
 - **Scripts that want too much**: functions that call themselves through
   every part of the engine and values that are too large, as in Chromium
-  (`pages/js/deep.html`); 18 scripts that never end (`endless.txt`), each of
+  (`pages/js/deep.html`); 21 scripts that never end, or not for minutes (`endless.txt`), each of
   which has to be stopped; and a user made of text that presses Escape and
   closes the window while one runs (`stuck.script`).
 - **The collector**: every one of those scripts and pages is run a
@@ -1858,8 +1875,8 @@ Chromium's answer beside them.
 
 ## What is not there
 
-- **In JavaScript**: no `BigInt`, no `Intl.DateTimeFormat`, no resizable or shared
-  `ArrayBuffer`. `toLocaleString()` of a date takes no notice of the language. An array has no holes, a string counts characters and not UTF-16
+- **In JavaScript**: no `Intl.DateTimeFormat`, no resizable or shared
+  `ArrayBuffer`, no `Atomics`. `toLocaleString()` of a date takes no notice of the language. An array has no holes, a string counts characters and not UTF-16
   units (so `.` in a regular expression without the flag `u` is a whole emoji),
   and dates are in UTC. A proxy of a function traps calls and
   `new` only. `eval` runs its text at the top level and does not see

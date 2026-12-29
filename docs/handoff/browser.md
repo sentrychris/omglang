@@ -134,6 +134,7 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 | `texts.js` | HTML with mistakes in it |
 | `keys.js` | what is chosen, and keys in fields |
 | `letters.js`, `charsets.js` | regular expressions; old encodings |
+| `bigints.js` | expressions with `BigInt` and every other kind of value |
 
 - Use Liberation Mono at 10 or 20 pixels in pages made to be compared: other fonts have widths in fractions there.
 - When laying out or painting raises an error, `trip()` in `page.omg` shows a page that
@@ -149,6 +150,12 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 - `node.kids` is what scripts see, `flat.kids_of(node)` what is shown.
 - A closure of OMG that holds numbers of heap objects is invisible to the engine's collector:
   `c.add_roots`, or a class with a line in `host_trace`.
+- A value of a script is not always an object: ask `is_obj(v)` before `H[v]`. A `BigInt` is a dict, and
+  an error about a dict as an index would hold the whole heap as text.
+- The kinds of objects are numbers in several files (`new_obj(24, ...)`): look through all of
+  `js/lib_*.omg` before you take the next one. Taken are 0 to 25, 30, and 32 and above.
+- A random generator like `seed * 1103515245 % 2 ** 31` loses digits in JavaScript and goes round after some
+  dozens of values. Count how many different tests it makes.
 - A new CSS property needs a line in `grammar.omg`, or it is refused.
 - `css.zoomed()`: layout and paint count in pixels of the screen, scripts in those of the page.
 - The window layer (`tools/ui/xwindow.omg`) says `closing` when somebody wants to close, and

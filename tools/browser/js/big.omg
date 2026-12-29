@@ -1,0 +1,1167 @@
+;;;omg
+
+# tools/browser/js/big.omg
+#
+# BigInt: whole numbers of any size, and what can be done with them. Nothing
+# here knows of scripts; core.omg asks for each step, and lib_big.omg has what
+# scripts see.
+#
+#     import "big.omg" as big
+#     alloc a := big.of_text("123456789012345678901234567890")
+#     big.text(big.mul(a, a), 10)
+#
+# A BigInt is a dict, which no other value of the engine is, so that
+# type_of() tells it apart, and it is never changed once it is made. There is
+# one way only to write each number, so `==` of OMG compares two of them:
+#
+#     {"0n": an Int}                     when it lies between -2^62 and 2^62
+#     {"0n": limbs, "-": is it below 0?}     otherwise
+#
+# Limbs are the digits in base 2^28, the lowest first and the highest not 0: the
+# product of two of them and 60 such products added up fit into an Int of OMG,
+# whose + and * refuse to overflow. "Size" below is such a list without a sign;
+# [] is 0.
+#
+# The time: adding is linear; products of more than CUT limbs are made of three of
+# half the length (Karatsuba), and long divisions and texts of long numbers of
+# such products (Burnikel and Ziegler). A script can ask for work that
+# takes minutes, so each piece of it calls TURN(), which may end the script.
+
+alloc M := 0x0FFF_FFFF
+alloc SMALL := 1 << 62         # what is below it, up or down, is kept as an Int
+alloc MOST_BITS := 1 << 26     # no number is longer; Chromium has 2^30
+alloc CUT := 60                # limbs, from which on products are divided up; at most 60
+alloc CUT_DIV := 80            # the same for divisions
+alloc CUT_TEXT := 30           # and for digits
+
+alloc TURN := proc() { }       # called while something takes long
+alloc FAIL := proc(why) { raise("RangeError", why) }     # called with the words of a RangeError
+alloc ROOM := proc(bytes) { }      # told of what takes much memory
+
+proc set_hooks(turn, fail, room) {
+    TURN := turn
+    FAIL := fail
+    ROOM := room
+}
+
+# --- between sizes, Ints and BigInts --------------------------------------------------
+
+# The size of an Int that is not below 0.
+proc limbs_of(v) {
+    if v <= M {
+        return v == 0 ? [] : [v]
+    }
+    alloc high := v >> 56
+    return high == 0 ? [v & M, v >> 28] : [v & M, (v >> 28) & M, high]
+}
+
+# The size of a BigInt.
+proc size_of(a) {
+    alloc v := a["0n"]
+    if type_of(v) == 2 {
+        return limbs_of(v < 0 ? 0 - v : v)
+    }
+    return v
+}
+
+proc is_below(a) {
+    alloc v := a["0n"]
+    return type_of(v) == 2 ? v < 0 : a["-"]
+}
+
+# Take the zeros at the high end away, in place.
+proc trim(x) {
+    alloc n := length(x)
+    loop n > 0 and x[n - 1] == 0 {
+        n -= 1
+    }
+    if n < length(x) {
+        list_truncate(x, n)
+    }
+    return x
+}
+
+# The BigInt of size x, which is trimmed and from now on belongs to it.
+proc made(x, below) {
+    alloc n := length(x)
+    if n < 3 or n == 3 and x[2] < 64 {
+        alloc v := n == 0 ? 0 : x[0]
+        if n > 1 {
+            v |= x[1] << 28
+            if n > 2 {
+                v |= x[2] << 56
+            }
+        }
+        return {"0n": below ? 0 - v : v}
+    }
+    if n > 2_396_745 and bits_in(x) > MOST_BITS {
+        FAIL("Maximum BigInt size exceeded")
+    }
+    return {"0n": x, "-": below}
+}
+
+# Any Int of OMG.
+proc of_int(v) {
+    if v < SMALL and v > -SMALL {
+        return {"0n": v}
+    }
+    if v == 1 << 63 {
+        return {"0n": [0, 0, 128], "-": true}
+    }
+    return {"0n": limbs_of(v < 0 ? 0 - v : v), "-": v < 0}
+}
+
+# The 64 bits of an Int, read as a number that is not below 0.
+proc of_bits(v) {
+    return v >= 0 ? of_int(v) : {"0n": [v & M, (v >> 28) & M, (v >> 56) & 0xFF], "-": false}
+}
+
+# The lowest 64 bits of a BigInt, as an Int.
+proc low_bits(a) {
+    alloc v := a["0n"]
+    if type_of(v) == 2 {
+        return v
+    }
+    alloc low := v[0] | (v[1] << 28) | (v[2] << 56)
+    return a["-"] and low != 1 << 63 ? 0 - low : low
+}
+
+# Whether a value from a stranger is a BigInt as it is written here.
+proc is_right(a) {
+    if type_of(a) != 6 or not has_key(a, "0n") { return false }
+    alloc v := a["0n"]
+    if type_of(v) == 2 { return length(a) == 1 and v < SMALL and v > -SMALL }
+    if type_of(v) != 5 or length(a) != 2 or not has_key(a, "-") or type_of(a["-"]) != 1 { return false }
+    alloc n := length(v)
+    if n < 3 or n > 2_396_746 { return false }
+    for limb in v { if type_of(limb) != 2 or limb < 0 or limb > M { return false } }
+    return v[n - 1] != 0 and (n > 3 or v[2] >= 64) and bits_in(v) <= MOST_BITS
+}
+
+proc is_zero(a) {
+    alloc v := a["0n"]
+    return type_of(v) == 2 and v == 0
+}
+
+# How many bits an Int from 0 on takes.
+proc bits_of(v) {
+    alloc n := 0
+    loop v > 0xFFFF {
+        v >>= 16
+        n += 16
+    }
+    loop v > 0 {
+        v >>= 1
+        n += 1
+    }
+    return n
+}
+
+proc bits_in(x) {
+    alloc n := length(x)
+    return n == 0 ? 0 : (n - 1) * 28 + bits_of(x[n - 1])
+}
+
+# --- sizes ----------------------------------------------------------------------------
+
+# -1, 0 or 1: is x smaller than y, the same, or larger?
+proc compare(x, y) {
+    alloc n := length(x)
+    if n != length(y) {
+        return n < length(y) ? -1 : 1
+    }
+    loop n > 0 {
+        n -= 1
+        if x[n] != y[n] {
+            return x[n] < y[n] ? -1 : 1
+        }
+    }
+    return 0
+}
+
+proc plus(x, y) {
+    if length(x) < length(y) {
+        [x, y] := [y, x]
+    }
+    alloc out := x[:]
+    alloc n := length(y)
+    alloc c := 0
+    for i in 0..n {
+        c += x[i] + y[i]
+        out[i] := c & M
+        c >>= 28
+    }
+    loop c != 0 {
+        if n == length(out) {
+            append(out, c)
+            break
+        }
+        c += out[n]
+        out[n] := c & M
+        c >>= 28
+        n += 1
+    }
+    return out
+}
+
+# x - y, where y is not the larger one.
+proc minus(x, y) {
+    alloc out := x[:]
+    alloc n := length(y)
+    alloc c := 0
+    for i in 0..n {
+        c += x[i] - y[i]
+        out[i] := c & M
+        c >>= 28
+    }
+    loop c != 0 {
+        c += out[n]
+        out[n] := c & M
+        c >>= 28
+        n += 1
+    }
+    return trim(out)
+}
+
+# Add y to what stands in `to` from place `at` on. There is room for the sum.
+proc add_at(to, at, y) {
+    alloc c := 0
+    for v in y {
+        c += to[at] + v
+        to[at] := c & M
+        c >>= 28
+        at += 1
+    }
+    loop c != 0 {
+        c += to[at]
+        to[at] := c & M
+        c >>= 28
+        at += 1
+    }
+}
+
+# x times an Int v below 2^28, and `more` added.
+proc times_small(x, v, more) {
+    alloc out := x[:]
+    alloc c := more
+    for i, limb in x {
+        c += limb * v
+        out[i] := c & M
+        c >>= 28
+    }
+    if c != 0 {
+        append(out, c)
+    }
+    return out
+}
+
+proc times(x, y) {
+    if length(x) > length(y) {
+        [x, y] := [y, x]
+    }
+    alloc nx := length(x)
+    alloc ny := length(y)
+    if nx < 2 {
+        return nx == 0 ? [] : trim(times_small(y, x[0], 0))
+    }
+    TURN()
+    if nx <= CUT {
+        # The products of one row need no carrying: at most 60 come together
+        # in one place.
+        alloc out := list_repeat(0, nx + ny)
+        for i, v in x {
+            alloc k := i
+            for w in y {
+                out[k] := out[k] + v * w
+                k += 1
+            }
+        }
+        alloc c := 0
+        for k, v in out {
+            c += v
+            out[k] := c & M
+            c >>= 28
+        }
+        return trim(out)
+    }
+    if ny > 100_000 {
+        ROOM(ny * 32)
+    }
+    if ny >= 2 * nx {
+        # as many products of the same length as y has pieces
+        alloc sum := list_repeat(0, nx + ny)
+        alloc at := 0
+        loop at < ny {
+            add_at(sum, at, times(x, trim(y[at:at + nx])))
+            at += nx
+        }
+        return trim(sum)
+    }
+    # x = x1 B + x0 and y = y1 B + y0. The middle of the product is
+    # (x1 + x0)(y1 + y0) less the two others.
+    alloc half := (ny + 1) // 2
+    alloc x0 := trim(x[:half])
+    alloc x1 := x[half:]
+    alloc y0 := trim(y[:half])
+    alloc y1 := y[half:]
+    alloc low := times(x0, y0)
+    alloc high := times(x1, y1)
+    alloc middle := minus(minus(times(plus(x0, x1), plus(y0, y1)), low), high)
+    alloc all := low + list_repeat(0, nx + ny - length(low))
+    add_at(all, 2 * half, high)
+    add_at(all, half, middle)
+    return trim(all)
+}
+
+# x times 2^n.
+proc up(x, n) {
+    if length(x) == 0 {
+        return x
+    }
+    alloc whole := n // 28
+    alloc by := n % 28
+    alloc out := list_repeat(0, whole)
+    if by == 0 {
+        return out + x
+    }
+    alloc c := 0
+    for v in x {
+        c |= v << by
+        append(out, c & M)
+        c >>= 28
+    }
+    if c != 0 {
+        append(out, c)
+    }
+    return out
+}
+
+# x divided by 2^n, what is left over forgotten.
+proc down(x, n) {
+    alloc whole := n // 28
+    if whole >= length(x) {
+        return []
+    }
+    alloc by := n % 28
+    alloc out := x[whole:]
+    if by == 0 {
+        return out
+    }
+    alloc last := length(out) - 1
+    for i in 0..last {
+        out[i] := (out[i] >> by) | ((out[i + 1] << (28 - by)) & M)
+    }
+    out[last] := out[last] >> by
+    return trim(out)
+}
+
+# Are any of the lowest n bits of x set?
+proc any_below(x, n) {
+    alloc whole := n // 28
+    if whole >= length(x) {
+        return length(x) > 0
+    }
+    for i in 0..whole {
+        if x[i] != 0 {
+            return true
+        }
+    }
+    return x[whole] & ((1 << (n % 28)) - 1) != 0
+}
+
+# [x // v, x % v] for an Int v below 2^28.
+proc by_small(x, v) {
+    alloc out := x[:]
+    alloc i := length(x) - 1
+    alloc left := 0
+    loop i >= 0 {
+        left := (left << 28) | x[i]
+        alloc q := left // v
+        out[i] := q
+        left -= q * v
+        i -= 1
+    }
+    return [trim(out), left]
+}
+
+# [x // y, x % y] by hand, as in Knuth's algorithm D. The highest bit of y is set, and
+# it has two limbs or more.
+proc by_hand(x, y) {
+    alloc n := length(y)
+    alloc r := x[:]
+    append(r, 0)
+    alloc m := length(x) - n
+    if m < 0 {
+        return [[], x]
+    }
+    alloc q := list_repeat(0, m + 1)
+    alloc y1 := y[n - 1]
+    alloc y2 := y[n - 2]
+    alloc j := m
+    loop j >= 0 {
+        if n > 30 {
+            TURN()
+        }
+        alloc top := (r[j + n] << 28) | r[j + n - 1]
+        alloc guess := top // y1
+        alloc left := top - guess * y1
+        loop guess > M or left <= M and guess * y2 > ((left << 28) | r[j + n - 2]) {
+            guess -= 1
+            left += y1
+        }
+        if guess != 0 {
+            alloc c := 0
+            alloc k := j
+            for v in y {
+                c += r[k] - guess * v
+                r[k] := c & M
+                c >>= 28
+                k += 1
+            }
+            c += r[k]
+            r[k] := c
+            if c < 0 {
+                # once in 2^27 times it was one too many
+                guess -= 1
+                c := 0
+                k := j
+                for v in y {
+                    c += r[k] + v
+                    r[k] := c & M
+                    c >>= 28
+                    k += 1
+                }
+                r[k] := r[k] + c
+            }
+            q[j] := guess
+        }
+        j -= 1
+    }
+    return [trim(q), trim(r)]
+}
+
+# high * B^n + low, where low has n limbs at most.
+proc joined(high, low, n) {
+    if length(high) == 0 {
+        return low
+    }
+    return low + list_repeat(0, n - length(low)) + high
+}
+
+# [x // y, x % y], where y has n limbs, its highest bit is set, and the quotient
+# has n limbs at most.
+proc by_halves(x, y, n) {
+    if length(x) - n <= CUT_DIV {
+        return by_hand(x, y)
+    }
+    if n % 2 == 1 {
+        alloc [q0, r0] := by_halves(joined(x, [], 1), joined(y, [], 1), n + 1)
+        return [q0, r0[1:]]
+    }
+    alloc half := n // 2
+    alloc y1 := y[half:]
+    alloc y0 := trim(y[:half])
+    alloc [q1, r1] := by_thirds(x[n:], trim(x[half:n]), y, y1, y0, half)
+    alloc [q, r] := by_thirds(r1, trim(x[:half]), y, y1, y0, half)
+    return [joined(q1, q, half), r]
+}
+
+# The same for high * B^n + low and y = y1 * B^n + y0.
+proc by_thirds(high, low, y, y1, y0, n) {
+    alloc q := []
+    alloc r := []
+    if length(high) >= n and compare(high[n:], y1) == 0 {
+        q := list_repeat(M, n)
+        r := plus(minus(high, joined(y1, [], n)), y1)
+    } else {
+        [q, r] := by_halves(high, y1, n)
+    }
+    r := joined(r, low, n)
+    alloc off := times(q, y0)
+    loop compare(r, off) < 0 {
+        q := minus(q, [1])
+        r := plus(r, y)
+    }
+    return [q, minus(r, off)]
+}
+
+# [x // y, x % y]; y is not 0.
+proc divided(x, y) {
+    if compare(x, y) < 0 {
+        return [[], x]
+    }
+    if length(y) == 1 {
+        alloc [q1, left] := by_small(x, y[0])
+        return [q1, left == 0 ? [] : [left]]
+    }
+    # so that the highest bit of y is set
+    alloc by := 28 - bits_of(y[length(y) - 1])
+    if by > 0 {
+        x := up(x, by)
+        y := up(y, by)
+    }
+    alloc n := length(y)
+    alloc q := []
+    alloc r := []
+    if n <= CUT_DIV or length(x) - n <= CUT_DIV {
+        [q, r] := by_hand(x, y)
+    } else {
+        # as by hand, with "digits" of n limbs
+        alloc at := (length(x) - 1) // n * n
+        alloc pieces := []
+        loop at >= 0 {
+            alloc [q2, r2] := by_halves(joined(r, trim(x[at:at + n]), n), y, n)
+            append(pieces, q2)
+            r := r2
+            at -= n
+        }
+        alloc i := length(pieces) - 1
+        loop i >= 0 {
+            q += pieces[i]
+            if i > 0 {
+                q += list_repeat(0, n - length(pieces[i]))
+            }
+            i -= 1
+        }
+        trim(q)
+    }
+    return [q, by > 0 ? down(r, by) : r]
+}
+
+# --- counting -------------------------------------------------------------------------
+
+proc negated(a) {
+    alloc v := a["0n"]
+    return type_of(v) == 2 ? {"0n": 0 - v} : {"0n": v, "-": not a["-"]}
+}
+
+proc sum(x, x_below, y, y_below) {
+    if x_below == y_below {
+        return made(plus(x, y), x_below)
+    }
+    alloc order := compare(x, y)
+    if order == 0 {
+        return {"0n": 0}
+    }
+    return order > 0 ? made(minus(x, y), x_below) : made(minus(y, x), y_below)
+}
+
+proc add(a, b) {
+    alloc v := a["0n"]
+    alloc w := b["0n"]
+    if type_of(v) == 2 and type_of(w) == 2 {
+        v += w
+        return v < SMALL and v > -SMALL ? {"0n": v} : of_int(v)
+    }
+    return sum(size_of(a), is_below(a), size_of(b), is_below(b))
+}
+
+proc sub(a, b) {
+    alloc v := a["0n"]
+    alloc w := b["0n"]
+    if type_of(v) == 2 and type_of(w) == 2 {
+        v -= w
+        return v < SMALL and v > -SMALL ? {"0n": v} : of_int(v)
+    }
+    return sum(size_of(a), is_below(a), size_of(b), not is_below(b))
+}
+
+proc mul(a, b) {
+    alloc v := a["0n"]
+    alloc w := b["0n"]
+    if type_of(v) == 2 and type_of(w) == 2 {
+        alloc about := v * 1.0 * w
+        if about < 9.2e18 and about > -9.2e18 {
+            return of_int(v * w)
+        }
+    }
+    alloc x := size_of(a)
+    alloc y := size_of(b)
+    if length(x) + length(y) > MOST_BITS // 28 + 2 {
+        FAIL("Maximum BigInt size exceeded")
+    }
+    return made(times(x, y), is_below(a) != is_below(b))
+}
+
+# a / b, towards 0
+proc div(a, b) {
+    alloc v := a["0n"]
+    alloc w := b["0n"]
+    if type_of(w) == 2 {
+        if w == 0 {
+            FAIL("Division by zero")
+        }
+        if type_of(v) == 2 {
+            alloc q := (v < 0 ? 0 - v : v) // (w < 0 ? 0 - w : w)
+            return {"0n": (v < 0) != (w < 0) ? 0 - q : q}
+        }
+    }
+    return made(divided(size_of(a), size_of(b))[0], is_below(a) != is_below(b))
+}
+
+# What is left over then, with the sign of a
+proc rem(a, b) {
+    alloc v := a["0n"]
+    alloc w := b["0n"]
+    if type_of(w) == 2 {
+        if w == 0 {
+            FAIL("Division by zero")
+        }
+        if type_of(v) == 2 {
+            alloc left := (v < 0 ? 0 - v : v) % (w < 0 ? 0 - w : w)
+            return {"0n": v < 0 ? 0 - left : left}
+        }
+    }
+    return made(divided(size_of(a), size_of(b))[1], is_below(a))
+}
+
+proc power(a, b) {
+    if is_below(b) {
+        FAIL("Exponent must be positive")
+    }
+    alloc times_left := b["0n"]
+    alloc x := size_of(a)
+    if length(x) == 0 or length(x) == 1 and x[0] == 1 or is_zero(b) {
+        if length(x) == 0 and not is_zero(b) {
+            return a
+        }
+        alloc odd := type_of(times_left) == 2 ? times_left & 1 : times_left[0] & 1
+        return {"0n": is_below(a) and odd == 1 ? -1 : 1}
+    }
+    alloc bits := bits_in(x)
+    if type_of(times_left) != 2 or times_left > MOST_BITS or (bits - 1) * times_left >= MOST_BITS {
+        FAIL("Maximum BigInt size exceeded")
+    }
+    alloc below := is_below(a) and times_left & 1 == 1
+    if not any_below(x, bits - 1) {
+        # a power of 2
+        return made(up([1], (bits - 1) * times_left), below)
+    }
+    alloc out := [1]
+    loop true {
+        if times_left & 1 == 1 {
+            out := times(out, x)
+        }
+        times_left >>= 1
+        if times_left == 0 {
+            break
+        }
+        x := times(x, x)
+    }
+    return made(out, below)
+}
+
+# --- bits: those of a number below 0 are as if there were endless ones in front of it --------
+
+proc shift_up(a, n) {
+    alloc v := a["0n"]
+    if type_of(v) == 2 {
+        if v == 0 {
+            return a
+        }
+        if n < 62 and v < SMALL >> n and v > -(SMALL >> n) {
+            return {"0n": v << n}
+        }
+    }
+    alloc x := size_of(a)
+    if n + bits_in(x) > MOST_BITS {
+        FAIL("Maximum BigInt size exceeded")
+    }
+    return made(up(x, n), is_below(a))
+}
+
+proc shift_down(a, n) {
+    alloc v := a["0n"]
+    if type_of(v) == 2 {
+        return {"0n": v >> (n > 63 ? 63 : n)}
+    }
+    alloc out := down(v, n)
+    if a["-"] and any_below(v, n) {
+        # towards the smaller one
+        out := plus(out, [1])
+    }
+    return made(out, a["-"])
+}
+
+# a << b; with `back` a >> b
+proc shift(a, b, back) {
+    alloc n := b["0n"]
+    alloc is_up := is_below(b) == back
+    if type_of(n) != 2 {
+        n := SMALL
+    } elif n < 0 {
+        n := 0 - n
+    }
+    if is_up {
+        if n > MOST_BITS and not is_zero(a) {
+            FAIL("Maximum BigInt size exceeded")
+        }
+        return shift_up(a, n)
+    }
+    return shift_down(a, n)
+}
+
+# The bits of the sizes x and y put together: which 0: and, 1: or, 2: xor, 3: x and
+# not y.
+proc bitwise(which, x, y) {
+    alloc nx := length(x)
+    alloc ny := length(y)
+    if nx < ny and which != 3 {
+        [x, y] := [y, x]
+        [nx, ny] := [ny, nx]
+    }
+    alloc n := nx < ny ? nx : ny
+    if which == 0 {
+        return trim([x[i] & y[i] for i in 0..n])
+    }
+    alloc out := x[:]
+    if which == 1 {
+        for i in 0..n {
+            out[i] := x[i] | y[i]
+        }
+    } elif which == 2 {
+        for i in 0..n {
+            out[i] := x[i] ^ y[i]
+        }
+    } else {
+        for i in 0..n {
+            out[i] := x[i] & (y[i] ^ M)
+        }
+    }
+    return trim(out)
+}
+
+# A number below 0 has the bits of (its size - 1), all turned round. That leads each of
+# these back to bits of sizes.
+proc bits_and(a, b) {
+    alloc v := a["0n"]
+    alloc w := b["0n"]
+    if type_of(v) == 2 and type_of(w) == 2 {
+        return of_int(v & w)
+    }
+    alloc x := size_of(a)
+    alloc y := size_of(b)
+    if is_below(a) {
+        x := minus(x, [1])
+        if is_below(b) {
+            return made(plus(bitwise(1, x, minus(y, [1])), [1]), true)
+        }
+        return made(bitwise(3, y, x), false)
+    }
+    return is_below(b) ? made(bitwise(3, x, minus(y, [1])), false) : made(bitwise(0, x, y), false)
+}
+
+proc bits_or(a, b) {
+    alloc v := a["0n"]
+    alloc w := b["0n"]
+    if type_of(v) == 2 and type_of(w) == 2 {
+        return of_int(v | w)
+    }
+    alloc x := size_of(a)
+    alloc y := size_of(b)
+    if is_below(a) {
+        x := minus(x, [1])
+        return made(plus(is_below(b) ? bitwise(0, x, minus(y, [1])) : bitwise(3, x, y), [1]), true)
+    }
+    return is_below(b) ? made(plus(bitwise(3, minus(y, [1]), x), [1]), true) : made(bitwise(1, x, y), false)
+}
+
+proc bits_xor(a, b) {
+    alloc v := a["0n"]
+    alloc w := b["0n"]
+    if type_of(v) == 2 and type_of(w) == 2 {
+        return of_int(v ^ w)
+    }
+    alloc x := size_of(a)
+    alloc y := size_of(b)
+    if is_below(a) {
+        x := minus(x, [1])
+    }
+    if is_below(b) {
+        y := minus(y, [1])
+    }
+    alloc out := bitwise(2, x, y)
+    return is_below(a) == is_below(b) ? made(out, false) : made(plus(out, [1]), true)
+}
+
+proc bits_not(a) {
+    return sub({"0n": -1}, a)
+}
+
+# The lowest n bits of a, as a number that is not below 0.
+proc as_uint(n, a) {
+    alloc x := size_of(a)
+    if not is_below(a) {
+        return bits_in(x) <= n ? a : made(cut(x, n), false)
+    }
+    if n > MOST_BITS {
+        FAIL("Maximum BigInt size exceeded")
+    }
+    x := cut(x, n)
+    return made(length(x) == 0 ? x : minus(up([1], n), x), false)
+}
+
+# The same, the highest of them being the sign.
+proc as_int(n, a) {
+    if n == 0 {
+        return {"0n": 0}
+    }
+    if bits_in(size_of(a)) < n {
+        return a
+    }
+    alloc x := size_of(as_uint(n, a))
+    return bits_in(x) < n ? made(x, false) : made(minus(up([1], n), x), true)
+}
+
+# The lowest n bits of a size.
+proc cut(x, n) {
+    alloc whole := n // 28
+    if whole >= length(x) {
+        return x
+    }
+    alloc out := x[:whole + 1]
+    out[whole] := out[whole] & ((1 << (n % 28)) - 1)
+    return trim(out)
+}
+
+# --- which is larger ------------------------------------------------------------------
+
+# -1, 0 or 1
+proc order(a, b) {
+    alloc v := a["0n"]
+    alloc w := b["0n"]
+    if type_of(v) == 2 and type_of(w) == 2 {
+        return v < w ? -1 : (v == w ? 0 : 1)
+    }
+    alloc below := is_below(a)
+    if below != is_below(b) {
+        return below ? -1 : 1
+    }
+    alloc found := compare(size_of(a), size_of(b))
+    return below ? 0 - found : found
+}
+
+# The same for a number of JavaScript, exactly; 2 when that is no number.
+proc order_float(a, f) {
+    if f != f {
+        return 2
+    }
+    alloc v := a["0n"]
+    if type_of(v) == 2 {
+        return v < f ? -1 : (v == f ? 0 : 1)
+    }
+    if f > 1.7976931348623157e308 or f < -1.7976931348623157e308 {
+        return f > 0.0 ? -1 : 1
+    }
+    if f < 4e18 and f > -4e18 {
+        return a["-"] ? -1 : 1
+    }
+    return order(a, of_float(f))
+}
+
+# --- numbers of JavaScript --------------------------------------------------------------
+
+# The BigInt of a float that is whole.
+proc of_float(f) {
+    if f < 4e18 and f > -4e18 {
+        return {"0n": int(f)}
+    }
+    alloc below := f < 0.0
+    alloc by := 0
+    if below {
+        f := f * -1.0
+    }
+    loop f >= 4611686018427387904.0 {
+        f := f / 268435456.0
+        by += 28
+    }
+    # nothing is lost: a float this large ends in zeros, and has 53 bits
+    alloc whole := int(f)
+    alloc rest := (f - whole) * 268435456.0
+    return made(plus(up(limbs_of(whole), by), rest == 0.0 ? [] : up(limbs_of(int(rest)), by - 28)), below)
+}
+
+# The float that is nearest, or an infinite one.
+proc to_float(a) {
+    alloc v := a["0n"]
+    if type_of(v) == 2 {
+        return v * 1.0
+    }
+    alloc bits := bits_in(v)
+    if bits > 1024 {
+        return bits_to_float(a["-"] ? -4503599627370496 : 9218868437227405312)
+    }
+    # The highest 62 bits, the lowest of them set when there is anything below: that
+    # is rounded as the whole is.
+    alloc by := bits - 62
+    alloc top := down(v, by)
+    alloc high := top[0] | (top[1] << 28) | (top[2] << 56)
+    if any_below(v, by) {
+        high |= 1
+    }
+    alloc f := high * bits_to_float((by + 1023) << 52)
+    return a["-"] ? f * -1.0 : f
+}
+
+# --- text -----------------------------------------------------------------------------
+
+alloc DIGITS := "0123456789abcdefghijklmnopqrstuvwxyz"
+
+# How many digits of a base go into one limb, and the base to that power.
+proc piece_of(base) {
+    alloc n := 0
+    alloc all := 1
+    loop all * base <= M {
+        all *= base
+        n += 1
+    }
+    return [n, all]
+}
+
+# base^(count of digits in a piece * 2^i), as sizes, for each i up to where they have
+# more than `most` limbs.
+proc powers(base, most) {
+    alloc out := [[piece_of(base)[1]]]
+    loop length(out[length(out) - 1]) * 2 <= most + 1 {
+        alloc last := out[length(out) - 1]
+        append(out, times(last, last))
+    }
+    return out
+}
+
+# Put the digits of an Int on the end of `out`, with zeros in front up to n of them.
+proc put_digits(out, v, base, n) {
+    alloc at := length(out)
+    loop v > 0 {
+        append(out, v % base)
+        v //= base
+    }
+    loop length(out) - at < n {
+        append(out, 0)
+    }
+    alloc last := length(out) - 1
+    loop at < last {
+        alloc d := out[at]
+        out[at] := out[last]
+        out[last] := d
+        at += 1
+        last -= 1
+    }
+}
+
+# The same for a size. Without n, no zeros are in front.
+proc put_size(out, x, base, n, piece, table) {
+    if length(x) <= CUT_TEXT {
+        alloc parts := []
+        loop length(x) > 0 {
+            alloc [q, left] := by_small(x, piece[1])
+            append(parts, left)
+            x := q
+        }
+        alloc zeros := n - length(parts) * piece[0]
+        loop zeros > 0 {
+            append(out, 0)
+            zeros -= 1
+        }
+        alloc i := length(parts) - 1
+        alloc first := n == 0
+        loop i >= 0 {
+            put_digits(out, parts[i], base, first ? 0 : piece[0])
+            first := false
+            i -= 1
+        }
+        return none
+    }
+    TURN()
+    alloc at := length(table) - 1
+    loop compare(table[at], x) > 0 {
+        at -= 1
+    }
+    alloc [q, r] := divided(x, table[at])
+    alloc lower := piece[0] << at
+    put_size(out, q, base, n == 0 ? 0 : n - lower, piece, table)
+    put_size(out, r, base, lower, piece, table)
+}
+
+proc text(a, base) {
+    alloc v := a["0n"]
+    if type_of(v) == 2 and base == 10 {
+        return "" + v
+    }
+    alloc x := size_of(a)
+    if length(x) == 0 {
+        return "0"
+    }
+    alloc out := []
+    if length(x) > 100_000 {
+        ROOM(length(x) * 100)
+    }
+    if base & (base - 1) == 0 {
+        # each digit is some of the bits
+        alloc wide := bits_of(base) - 1
+        alloc c := 0
+        alloc have := 0
+        for limb in x {
+            c |= limb << have
+            have += 28
+            loop have >= wide {
+                append(out, c & (base - 1))
+                c >>= wide
+                have -= wide
+            }
+        }
+        append(out, c)
+        trim(out)
+        out := out[::-1]
+    } else {
+        put_size(out, x, base, 0, piece_of(base), length(x) > CUT_TEXT ? powers(base, length(x)) : [])
+    }
+    alloc letters := string_bytes(DIGITS)
+    alloc said := bytes_repeat(45, length(out) + 1)
+    for i, d in out {
+        said[i + 1] := letters[d]
+    }
+    return bytes_to_string(is_below(a) ? said : said[1:])
+}
+
+# The size that digits (a list of numbers, the highest first) stand for.
+proc read_digits(digits, from, to, base, piece, table) {
+    alloc n := to - from
+    if n <= 200 {
+        alloc x := []
+        alloc i := from
+        loop i < to {
+            # the first piece is the one that may be short
+            alloc end := i == from and n % piece[0] != 0 ? i + n % piece[0] : i + piece[0]
+            alloc v := 0
+            loop i < end {
+                v := v * base + digits[i]
+                i += 1
+            }
+            x := times_small(x, piece[1], v)
+        }
+        return trim(x)
+    }
+    alloc at := 0
+    loop piece[0] << (at + 1) < n {
+        at += 1
+    }
+    alloc middle := to - (piece[0] << at)
+    loop length(table) <= at {
+        append(table, times(table[length(table) - 1], table[length(table) - 1]))
+    }
+    TURN()
+    alloc high := read_digits(digits, from, middle, base, piece, table)
+    return plus(times(high, table[at]), read_digits(digits, middle, to, base, piece, table))
+}
+
+# The digits b[from:to] of a base; "_" is skipped. none when something else is there, or
+# nothing.
+proc of_digits(b, from, to, base, below) {
+    alloc digits := []
+    for i in from..to {
+        alloc c := b[i]
+        alloc d := c >= 48 and c <= 57 ? c - 48 : ((c | 32) >= 97 and (c | 32) <= 122 ? (c | 32) - 87 : 99)
+        if d < base {
+            append(digits, d)
+        } elif c != 95 {
+            return none
+        }
+    }
+    alloc n := length(digits)
+    if n == 0 {
+        return none
+    }
+    if n <= 15 {
+        alloc v := 0
+        for d in digits {
+            v := v * base + d
+        }
+        # 36^11 is less than 2^62, and the bases here are 16 at most
+        return {"0n": below ? 0 - v : v}
+    }
+    if n > MOST_BITS // 3 and n * (bits_of(base) - 1) > MOST_BITS {
+        FAIL("Maximum BigInt size exceeded")
+    }
+    if n > 100_000 {
+        ROOM(n * 8)
+    }
+    if base & (base - 1) == 0 {
+        alloc wide := bits_of(base) - 1
+        alloc x := []
+        alloc c := 0
+        alloc have := 0
+        alloc i := n - 1
+        loop i >= 0 {
+            c |= digits[i] << have
+            have += wide
+            if have >= 28 {
+                append(x, c & M)
+                c >>= 28
+                have -= 28
+            }
+            i -= 1
+        }
+        append(x, c)
+        return made(trim(x), below)
+    }
+    alloc piece := piece_of(base)
+    return made(read_digits(digits, 0, n, base, piece, [[piece[1]]]), below)
+}
+
+# What a script's text says: space around it, a sign for decimal digits, or 0x, 0o and
+# 0b without one; nothing is 0. none when it says no number.
+proc of_text(s) {
+    alloc b := string_bytes(s)
+    alloc i := 0
+    alloc n := length(b)
+    loop i < n and space_at(b, i, n) > 0 {
+        i += space_at(b, i, n)
+    }
+    loop true {
+        # what is a space is one from its first byte on
+        alloc k := n - 1
+        loop k > i and b[k] >= 0x80 and b[k] < 0xC0 {
+            k -= 1
+        }
+        if k < i or space_at(b, k, n) != n - k {
+            break
+        }
+        n := k
+    }
+    if i == n {
+        return {"0n": 0}
+    }
+    for k in i..n {
+        if b[k] == 95 {
+            return none
+        }
+    }
+    if b[i] == 48 and n - i > 2 {
+        alloc x := b[i + 1] | 32
+        if x == 120 or x == 111 or x == 98 {
+            return of_digits(b, i + 2, n, x == 120 ? 16 : (x == 111 ? 8 : 2), false)
+        }
+    }
+    alloc signed := b[i] == 43 or b[i] == 45
+    return of_digits(b, signed ? i + 1 : i, n, 10, b[i] == 45)
+}
+
+# How many bytes the space at b[i] takes, or 0 when there is none.
+proc space_at(b, i, n) {
+    alloc c := b[i]
+    if c <= 32 {
+        return c == 32 or c >= 9 and c <= 13 ? 1 : 0
+    }
+    if c == 0xC2 {
+        return i + 1 < n and b[i + 1] == 0xA0 ? 2 : 0
+    }
+    if c < 0xE1 or c > 0xEF or i + 2 >= n {
+        return 0
+    }
+    alloc d := (b[i + 1] << 8) | b[i + 2]
+    if c == 0xE2 {
+        return d >= 0x8080 and d <= 0x808A or d == 0x80A8 or d == 0x80A9 or d == 0x80AF or d == 0x819F ? 3 : 0
+    }
+    return c == 0xE1 and d == 0x9A80 or c == 0xE3 and d == 0x8080 or c == 0xEF and d == 0xBBBF ? 3 : 0
+}

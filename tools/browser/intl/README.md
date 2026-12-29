@@ -90,13 +90,12 @@ What is different, and why:
 - The 11 of `Locale` are odd corners: an error inside of ICU, the time zones of the whole world, the words of an
   error, and the digits and hours of a few names such as `sd` and `und-ZZ`.
 
-Two things are different everywhere in this browser: a string counts characters and not UTF-16 units, and so do the
-places that `Segmenter` gives; and there is no `BigInt`, so an `n` behind a number changes nothing.
+One thing is different everywhere in this browser: a string counts characters and not UTF-16 units, and so do the
+places that `Segmenter` gives.
 
 ## What is missing
 
 - **`DateTimeFormat`**, and `toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` of dates.
   The data has months, days, time zones and rules for weeks already.
-- **`BigInt`**, which the engine does not have at all.
 - Orders for sorting that Chromium does not have either: those of the old Chinese character sets
   (`big5han`, `gb2312`) and of languages that it does not know.
