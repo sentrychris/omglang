@@ -143,6 +143,18 @@ console disk. It does not exercise account creation.
   too. The service also tells its listeners to wake after a cancellation.
   The test enters the password and opens the launcher.
 
+**Mail and the keyring**
+- The rules are in [big programs](../agents/big-programs.md), the reasons in
+  [ADR 61](../adr/0061-passwords-that-programs-keep.md) and
+  [62](../adr/0062-mails-are-read-from-the-disk.md). Test with servers of your own,
+  never with an account of a person.
+- [`tests/mail/server.py`](../../tests/mail/server.py) can do less than real servers or
+  behave badly, on request. Real ones find other faults: with Dovecot and Postfix the
+  program asked about one certificate twice. Their packages can be unpacked and started
+  without installing them (`apt-get download`, `dpkg -x`).
+- In `os-system` Ada gets and sends mails, and her password for them opens after the
+  restart with the one that she logs in with.
+
 **Commands**
 - Compare after every change: `tests/unix/compare.py` makes up calls and asks
   GNU's commands of the machine too. For the shell, `tests/shell/compare.omg
