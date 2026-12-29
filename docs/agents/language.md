@@ -482,6 +482,12 @@ proc find(xs: [Int], wanted: Int): Int? {
 alloc total: Int := 0
 alloc double := proc(x: Int): Int { return x * 2 }
 class Dog { proc speak(times: Int): String { return "woof" + times } }
+
+type Json := None | Bool | Int | Float | String | [Json] | {Json}
+type Test := proc(Int): Bool
+proc count(xs: [Int], fits: Test): Int { return length([x for x in xs if fits(x)]) }
+alloc [width: Int, [name: String]] := [80, ["main"]]
+for key: String, value: Int in {a: 1} { emit key + value }
 ```
 
 | Type | Values |
@@ -492,6 +498,9 @@ class Dog { proc speak(times: Int): String { return "woof" + times } }
 | `[Int]`, `{Int}` | a list of Ints; a dict whose values are Ints |
 | `Int?` | an Int or `none` |
 | `Int \| Float` | one or the other |
+| `proc(Int, String): Bool` | what can be called: a proc, a class, an object with `__call__`. What it takes and gives is for `--check`. Parameters may have names, `proc(line: Int)`; without `: Bool` nothing is said of the result |
+| `(proc(): Int)?` | brackets put a type together. `proc(): Int?` gives an `Int?`; `proc(): Int \| Bool` is a SyntaxError that asks for them |
+| `Json`, `m.Json` | what stands behind `type Json :=` here, or in the file that is imported as `m` |
 | `Any` | everything, the same as no type |
 
 - **What is written holds.** A value of another kind raises a TypeError
@@ -500,6 +509,11 @@ class Dog { proc speak(times: Int): String { return "woof" + times } }
   be `none`. A parameter or variable keeps its type for as long as it is
   there, in nested procs too. A class in a type is looked up for each
   value, so a wrong name there is an error whatever the value is.
+- `type NAME := TYPE` stands at the top level of a file, before or after it is
+  used, and can be in its own type inside `[ ]`, `{ }` or `proc( )`. It is no
+  value: `emit Json` is a SyntaxError, and `emit m.Json` finds no such name in `m`. A file declares a name once,
+  as a type, a variable, a proc or a class. `type` is a word only in front of a name;
+  a variable may be called so. A type of another file is reached through an `import` at the top level.
 - Nothing is converted: an Int is no `Float`, and a Bool is no `Int`.
 - Only the outside is tested while the program runs. `[Int]` tests that
   it is a list; that its items are Ints is only looked at by `--check`.
@@ -513,9 +527,9 @@ class Dog { proc speak(times: Int): String { return "woof" + times } }
   so it knows a misspelt field, a key that nothing puts into a dict, and a proc
   that gets too few arguments through a variable. It says nothing when it does
   not know, and nothing about a proc that nothing calls.
-- The fields of a class cannot have a type, names in
-  `alloc [a, b] := ...`, `for` and `except` neither. Raw mode has no
-  types.
+- The names in `alloc [a: Int, b] := ...`, in `for` and in a comprehension can have
+  types. The fields of a class cannot yet, the name in `except` and names in
+  `[a, b] := ...` (declared elsewhere) never. Raw mode has no types.
 - `return f(x)` stays a tail call only when the result of `f` is known to
   fit the type of the result.
 

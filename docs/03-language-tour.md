@@ -334,6 +334,27 @@ is a list of Ints, `{Int}` a dict whose values are Ints, and the name of a
 class means an object of that class or of one that extends it. `Any` says
 nothing.
 
+A proc that is handed to another one is `Proc`, or says what it is called with and
+what it gives: `proc(Int): Bool`. A type that is long, or that you write often, gets a name:
+
+```omg
+type Json := None | Bool | Int | Float | String | [Json] | {Json}
+type Test := proc(Float): Bool
+
+proc first(numbers: [Float], fits: Test): Float? {
+    for n: Float in numbers {
+        if fits(n) { return n }
+    }
+    return none
+}
+emit first([1.5, 2.5], proc(n) { return n > 2.0 })     # 2.5
+alloc [width: Int, height: Int] := [80, 24]
+```
+
+`type` stands at the top level of a file, and other files write `shapes.Json` for one of a file
+that they import as `shapes`. As the lines above show, the names of a `for` and those that take a
+list apart can have types too.
+
 Types are never needed, but what is written holds. This raises a
 TypeError that names the parameter, at the call and not three calls later:
 
@@ -348,7 +369,8 @@ program without running it and finds the lines that cannot be right,
 items included. It also knows what operators and builtins take, so it
 finds `length(5)` in a program that has no types at all.
 
-The [decision record](adr/0013-optional-types.md) says why it is this way.
+Two decision records say why it is this way: [the first types](adr/0013-optional-types.md) and
+[types for whole programs](adr/0075-types-for-whole-programs.md), of which the first step is built.
 
 ## Classes & inheritance
 
