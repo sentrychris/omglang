@@ -121,7 +121,7 @@ case      = "case" nl expression nl { "," nl ! "{" expression nl } [ "," nl ] bl
 except    = "except" [ ID [ ":" nl kind { "|" nl kind } ] ] block ;
 kind      = ID { "." ID } ;
 
-member    = [ "static" ] "alloc" ID ":=" expression
+member    = [ "static" ] "alloc" ID ( ":=" expression | ":" type [ ":=" expression ] )
           | [ "static" ] "proc" ID parameters block ;
 
 parameters = "(" nl [ parameter { "," nl parameter } [ "," nl ] ] ")" [ ":" type ] ;
