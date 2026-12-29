@@ -92,6 +92,8 @@ import "std/json" as json
 import "std/bytes" as std_bytes
 import "../../tools/draw/font.omg" as font
 import "std/list" as lists
+import "../../tools/browser/h2.omg" as h2
+import "../../tools/browser/hpack.omg" as hpack
 
 alloc HEX := "0123456789abcdef"
 
@@ -1552,6 +1554,125 @@ proc moving(root) {
     return 0
 }
 
+# --- HTTP/2 ---------------------------------------------------------------------------------------
+
+# "0102ff*300.03": 300 times ff in there.
+proc bytes_in(text) {
+    alloc out := to_bytes([])
+    for i, part in u.split(text, ".") {
+        alloc star := u.find(part, "*")
+        if star < 0 {
+            out += std_bytes.from_hex(part)
+        } else {
+            out += std_bytes.from_hex(part[:star - 2]) + bytes_repeat(std_bytes.from_hex(part[star - 2:star])[0], u.to_int(part[star + 1:], 0))
+        }
+    }
+    return out
+}
+
+# What h2.omg makes of what a server says, in pieces of `step` bytes: see h2.txt.
+proc one_server(b, step) {
+    alloc st := {code: "open", ended: [], pings: 0, said: to_bytes([])}
+    alloc asked := [{n: 0, status: 0, how: "waits"} for i in 0..3]
+    alloc conn := h2.Http2(proc(b) {
+        st.said := st.said + b
+        return none
+    }, proc(m) {
+        if m[0] in ["last", "most"] { return none }
+        alloc one := asked[m[1] - 1]
+        match m[0] {
+            case "head" { one.status := m[2] }
+            case "body" { one.n += length(m[2]) }
+            case "end" { one.how := f"{one.status} {one.n}" }
+            case "broke" { one.how := "failed" }
+        }
+        return none
+    })
+    for i in 0..3 {
+        conn.ask(i + 1, {method: i == 2 ? "POST" : "GET", target: f"/{i}", host: "a", headers: [], body: i == 2 ? bytes_repeat(122, 100000) : false, most: 1 << 28, rank: i})
+    }
+    for at in 0..(length(b) + step - 1) // step { conn.feed(b[at * step:at * step + step]) }
+    alloc f := st.said[length(h2.HELLO):]
+    loop length(f) >= 9 {
+        alloc n := (f[0] << 16) | (f[1] << 8) | f[2]
+        match f[3] {
+            case 3 { append(st.ended, f"{h2.u32(f, 5)}:{h2.u32(f, 9)}") }
+            case 6 { st.pings += 1 }
+            case 7 { st.code := f"goodbye {h2.u32(f, 13)}" }
+        }
+        f := f[9 + n:]
+    }
+    # (when the answer is there already the rest of the body stays here)
+    alloc ended := st.code == "open" ? [e for e in st.ended if e != "5:8"] : []
+    return f"{list_join([one.how for one in asked], ", ")}; {st.code}; {list_join(ended, " ")}; {st.pings}"
+}
+
+proc many_at_once(path) {
+    alloc n := 0
+    alloc wrong := 0
+    for line in u.split(read_file(path), "\n") {
+        if line == "" or line[:1] == "#" { continue }
+        alloc [name, text, want] := u.split(line, "|")
+        n += 1
+        alloc b := bytes_in(text)
+        for step in [1 << 20, 100, 7, 1] {
+            if step == 1 and length(b) > 5000 { continue }
+            alloc got := one_server(b, step)
+            if got != want {
+                wrong += 1
+                emit f"{name} (in pieces of {step}): {got}, not {want}"
+                break
+            }
+        }
+    }
+    emit f"{n} servers, {wrong} wrong"
+    return 0
+}
+
+# Headers that somebody else has packed; and some of ours, there and back.
+proc packed_headers(path) {
+    alloc r := hpack.Reader()
+    alloc n := 0
+    alloc wrong := 0
+    for line in u.split(read_file(path), "\n") {
+        if line == "" or line[:1] == "#" { continue }
+        alloc parts := u.split(line, " ")
+        n += 1
+        alloc got := [std_bytes.to_hex(string_bytes(f"{pair[0]}: {pair[1]}")) for pair in r.read(std_bytes.from_hex(parts[0]), 1_000_000)]
+        if got != parts[1:] {
+            wrong += 1
+            emit f"{parts[0]}: {list_join(got, " ")}"
+        }
+    }
+    emit f"{n} blocks, {wrong} wrong"
+    alloc seed := 1
+    alloc rand := proc(n) {
+        seed := (seed * 48271) % 2147483647
+        return seed % n
+    }
+    alloc w := hpack.Writer()
+    alloc names := [":method", ":path", "cookie", "x-a", "accept", "authorization", "a-longer-name"]
+    alloc values := ["", "GET", "/", "gzip, deflate", "a=1", "https://www.example.com/"]
+    r := hpack.Reader()
+    wrong := 0
+    alloc size := 0
+    alloc plain := 0
+    for i in 0..2000 {
+        if rand(300) == 0 { w.resize(rand(5000)) }
+        alloc pairs := []
+        for k in 0..1 + rand(12) {
+            append(pairs, [names[rand(length(names))], rand(3) > 0 ? values[rand(length(values))] : bytes_to_string(to_bytes([rand(5) == 0 ? 1 + rand(127) : 32 + rand(95) for j in 0..rand(1 << rand(8))]))])
+        }
+        alloc b := w.write(pairs)
+        size += length(b)
+        for pair in pairs { plain += length(string_bytes(pair[0])) + length(string_bytes(pair[1])) }
+        if r.read(b, 1_000_000) != pairs { wrong += 1 }
+    }
+    emit f"2000 of our own, {wrong} wrong, {size * 100 // plain}% as long"
+    return 0
+}
+
+
 proc main() {
     if length(args) < 3 and (length(args) < 2 or not (args[1] in ["fonts", "authorities", "door"])) {
         emit "usage: check.omg crypto|cert|authorities|url|dom|boxes|marked|image|gunzip|sum|fetch ..."
@@ -1634,6 +1755,12 @@ proc main() {
     }
     if what == "handed" {
         return handed(args[2])
+    }
+    if what == "h2" {
+        return many_at_once(args[2])
+    }
+    if what == "hpack" {
+        return packed_headers(args[2])
     }
     if what == "silent" {
         return silent(args[2])

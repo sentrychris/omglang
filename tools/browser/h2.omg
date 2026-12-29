@@ -1,0 +1,542 @@
+;;;omg
+
+# tools/browser/h2.omg
+#
+# HTTP/2 (RFC 9113) on one connection, without ever waiting: many requests at the
+# same time, each a stream of its own. The same procs as in h1.omg, and `tell` hears
+# the same, and besides that:
+#
+#     broke NUMBER "refused" false      the server has not looked at it: ask again elsewhere
+#     broke NUMBER "older" false        it wants HTTP/1.1 for this
+#     broke NUMBER "reset" BEGAN        it does not go on with this one, and has not said why
+#     broke NUMBER "full" false         there are as many as the server wants already
+#     most N                            so many it wants; before that MOST
+#     last                              nothing more can be asked on this connection
+#
+# Everything comes in frames: 3 bytes for the length, the kind, flags, 4 for the number of
+# the stream, and what the kind has. Nobody may send more of a body than the other side has room
+# for (`window`), in one stream and in all of them together. So a server that
+# is faster than we are waits, and what it can fill of our memory is known: ROOM in all.
+#
+# What a server must not do ends the connection (fail) or the stream (reset). There
+# are frames that cost nothing to send and make work here; too many of them
+# without anything useful in between end the connection as well (`idle`).
+
+import "h1.omg" as h1
+import "hpack.omg" as hpack
+import "util.omg" as u
+
+alloc HELLO := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+# kinds of frames
+alloc DATA := 0
+alloc HEADERS := 1
+alloc PRIORITY := 2
+alloc RESET := 3
+alloc SETTINGS := 4
+alloc PROMISE := 5
+alloc PING := 6
+alloc GOAWAY := 7
+alloc WINDOW := 8
+alloc CONTINUATION := 9
+
+# flags
+alloc END := 1                       # the last frame of the stream; for SETTINGS and PING: this is the answer to one
+alloc ALL := 4                       # the headers are at their end
+alloc PADDED := 8
+alloc RANKED := 32
+
+# why a stream or the connection ends
+alloc WRONG := 1
+alloc FLOOD := 3                     # more than there was room for
+alloc CLOSED := 5
+alloc SIZE := 6
+alloc REFUSED := 7
+alloc NOT_WANTED := 8
+alloc PACKING := 9
+alloc CALM := 11
+alloc OLDER := 13
+
+alloc FRAME := 16_384                # bytes in one, at most: more has to be agreed
+alloc ROOM := 16_000_000             # of all bodies that come, before somebody has taken them,
+alloc PART := 2_000_000              # and of one
+alloc USUAL := 65_535                # what both are before anybody says something else
+alloc MOST := 100                    # requests at the same time, if the server does not say
+alloc MOST_BLOCK := 262_144          # bytes of headers as they come
+alloc MOST_IDLE := 10_000            # frames that are of no use, one after the other
+alloc FAR := (1 << 31) - 1           # the largest window there is
+alloc AHEAD := 262_144               # of bodies that we send, before the line has taken them
+
+# What we would like to have first (RFC 9218), by the rank of a request (see net.omg): 0 is what cannot wait,
+# and "i" is of use while it comes.
+alloc FIRST := ["u=0, i", "u=0", "u=1", "u=2, i", "u=3, i", "u=5, i"]
+
+proc u32(b, at) { return (b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3] }
+
+proc four(n) { return [(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255] }
+
+proc frame(kind, flags, stream, b) {
+    alloc n := length(b)
+    return to_bytes([(n >> 16) & 255, (n >> 8) & 255, n & 255, kind, flags, *four(stream)]) + b
+}
+
+class Http2 {
+    # `put` takes bytes for the server.
+    proc init(put, tell) {
+        self.put := put
+        self.tell := tell
+        self.keep := true            # can more be asked?
+        self.waits := false          # reading goes on when nobody takes what comes: see ROOM
+        self.buf := to_bytes([])
+        self.pos := 0
+        self.streams := {}           # "stream" -> what is under way, see begin()
+        self.numbers := {}           # "number of a request" -> stream
+        self.next := 1               # the next stream
+        self.most := MOST
+        self.begun := false          # have its settings come?
+        self.over_now := false       # nothing is read any more
+        self.read := hpack.Reader()
+        self.write := hpack.Writer()
+        self.block := none           # headers that go on in the next frame: {stream, flags, parts, size, frames}
+        self.idle := 0
+        self.ours := ROOM            # what the server may still send,
+        self.taken := 0              # and what it has not heard yet that there is room for again
+        self.theirs := USUAL         # what we may send,
+        self.part := USUAL           # and in a new stream
+        self.sending := []           # streams with a body that is not all sent
+        put(string_bytes(HELLO))
+        # no answers to what we have not asked; room for bodies; and for headers
+        self.send(SETTINGS, 0, 0, [0, 2, *four(0), 0, 4, *four(PART), 0, 6, *four(MOST_BLOCK)])
+        self.send(WINDOW, 0, 0, four(ROOM - USUAL))
+    }
+
+    proc send(kind, flags, stream, b) {
+        alloc put := self.put
+        put(frame(kind, flags, stream, to_bytes(b)))
+        return none
+    }
+
+    # How many more requests can go now?
+    proc room() { return self.keep ? self.most - length(self.numbers) : 0 }
+
+    # --- asking -------------------------------------------------------------------------------------
+
+    proc ask(no, r) {
+        alloc tell := self.tell
+        if self.next > FAR - 2 { self.no_more() }
+        if self.room() <= 0 { tell(["broke", no, self.keep ? "full" : "refused", false]) } else { self.begin(no, r) }
+        return none
+    }
+
+    proc begin(no, r) {
+        alloc stream := self.next
+        self.next += 2
+        alloc s := {no: no, stream: stream, asks: r, body: r.body == false ? to_bytes([]) : r.body, sent: 0, theirs: self.part, ours: PART, taken: 0,
+            headed: false, got: 0, size: -1, over: false}
+        self.streams[f"{stream}"] := s
+        self.numbers[f"{no}"] := stream
+        alloc pairs := [[":method", r.method], [":authority", r.host], [":scheme", "https"], [":path", r.target]]
+        for [name, value] in r.headers {
+            name := u.lower(name)
+            if name == "cookie" {
+                # (one by one, as only some of them change)
+                for part in u.split(value, ";") { append(pairs, [name, u.trim(part)]) }
+            } elif not (name in ["connection", "host", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te"]) {
+                append(pairs, [name, value])
+            }
+        }
+        if r.rank >= 0 { append(pairs, ["priority", FIRST[u.min(r.rank, length(FIRST) - 1)]]) }
+        if r.body != false { append(pairs, ["content-length", f"{length(r.body)}"]) }
+        alloc b := self.write.write(pairs)
+        alloc last := length(s.body) == 0 ? END : 0
+        alloc kind := HEADERS
+        loop length(b) > FRAME {
+            self.send(kind, kind == HEADERS ? last : 0, stream, b[:FRAME])
+            b := b[FRAME:]
+            kind := CONTINUATION
+        }
+        self.send(kind, ALL | (kind == HEADERS ? last : 0), stream, b)
+        if last == 0 {
+            append(self.sending, stream)
+            self.push(AHEAD)
+        }
+        return none
+    }
+
+    # Send bodies, `n` bytes at most: a piece of each in turn, as far as the server has room.
+    proc push(n) {
+        alloc stuck := 0
+        loop n > 0 and self.theirs > 0 and stuck < length(self.sending) {
+            alloc stream := list_pop(self.sending, 0)
+            alloc s := self.streams[f"{stream}"]
+            alloc size := u.min(u.min(length(s.body) - s.sent, FRAME), u.min(u.min(s.theirs, self.theirs), n))
+            if size <= 0 {
+                append(self.sending, stream)
+                stuck += 1
+                continue
+            }
+            stuck := 0
+            alloc is_last := s.sent + size == length(s.body)
+            self.send(DATA, is_last ? END : 0, stream, s.body[s.sent:s.sent + size])
+            s.sent += size
+            s.theirs -= size
+            self.theirs -= size
+            n -= size
+            if is_last { s.body := to_bytes([])  s.sent := 0 } else { append(self.sending, stream) }
+        }
+        return none
+    }
+
+    # Nobody wants the answer to this any more. The others go on.
+    proc stop(no) {
+        if has_key(self.numbers, f"{no}") { self.reset(self.numbers[f"{no}"], NOT_WANTED) }
+        return none
+    }
+
+    # Whoever has asked has taken `n` bytes of the answer to `no`.
+    proc more(no, n) {
+        if has_key(self.numbers, f"{no}") {
+            alloc s := self.streams[f"{self.numbers[f"{no}"]}"]
+            s.taken += n
+            if s.taken >= PART // 4 and not s.over {
+                self.send(WINDOW, 0, s.stream, four(s.taken))
+                s.ours += s.taken
+                s.taken := 0
+            }
+        }
+        self.has_room(n)
+        return none
+    }
+
+    # There is room again for `n` bytes of whatever comes.
+    proc has_room(n) {
+        self.taken += n
+        if self.taken >= ROOM // 4 and not self.over_now {
+            self.send(WINDOW, 0, 0, four(self.taken))
+            self.ours += self.taken
+            self.taken := 0
+        }
+        return none
+    }
+
+    # --- the ends ---------------------------------------------------------------------------------
+
+    # Forget a stream; what it had not taken is room for others.
+    proc drop(stream) {
+        alloc s := self.streams[f"{stream}"]
+        dict_delete(self.streams, f"{stream}")
+        dict_delete(self.numbers, f"{s.no}")
+        self.sending := [each for each in self.sending if each != stream]
+        return s
+    }
+
+    proc reset(stream, code) {
+        self.send(RESET, 0, stream, four(code))
+        self.drop(stream)
+        return none
+    }
+
+    # The server has made a mistake in this stream.
+    proc spoil(s, why) {
+        self.reset(s.stream, why == "large" ? NOT_WANTED : WRONG)
+        alloc tell := self.tell
+        tell(["broke", s.no, why, s.headed])
+        return none
+    }
+
+    proc finish(s) {
+        if s.size >= 0 and s.got != s.size and s.asks.method != "HEAD" and s.status != 304 { return self.spoil(s, "lost") }
+        s.over := true
+        # (the server may answer before it has heard all)
+        if length(s.body) > 0 { self.send(RESET, 0, s.stream, four(NOT_WANTED)) }
+        self.drop(s.stream)
+        alloc tell := self.tell
+        tell(["end", s.no, self.keep])
+        return none
+    }
+
+    # Nothing can be asked here any more.
+    proc no_more() {
+        if not self.keep { return none }
+        self.keep := false
+        alloc tell := self.tell
+        tell(["last"])
+        return none
+    }
+
+    # The connection is of no use any more.
+    proc fail(code) {
+        if self.over_now { return none }
+        self.send(GOAWAY, 0, 0, [*four(0), *four(code)])
+        self.end_all()
+        return none
+    }
+
+    proc end_all() {
+        self.over_now := true
+        self.no_more()
+        alloc tell := self.tell
+        alloc left := [self.streams[key] for key in self.streams]
+        self.streams := {}
+        self.numbers := {}
+        self.sending := []
+        for s in left { tell(["broke", s.no, "lost", s.headed]) }
+        return none
+    }
+
+    # The server has closed the connection.
+    proc over(cut) {
+        if not self.over_now { self.end_all() }
+        return none
+    }
+
+    # --- what comes -------------------------------------------------------------------------------
+
+    proc feed(b) {
+        if self.over_now { return none }
+        self.buf := self.pos == length(self.buf) ? b : self.buf[self.pos:] + b
+        self.pos := 0
+        loop not self.over_now and length(self.buf) - self.pos >= 9 {
+            alloc b := self.buf
+            alloc at := self.pos
+            alloc n := (b[at] << 16) | (b[at + 1] << 8) | b[at + 2]
+            alloc kind := b[at + 3]
+            if n > FRAME or not self.begun and kind != SETTINGS { return self.fail(n > FRAME and self.begun ? SIZE : WRONG) }
+            if length(b) - at - 9 < n { break }
+            self.pos := at + 9 + n
+            self.idle += 1
+            self.take(kind, b[at + 4], u32(b, at + 5) & FAR, b[at + 9:at + 9 + n])
+            if self.idle > MOST_IDLE { return self.fail(CALM) }
+        }
+        return none
+    }
+
+    proc take(kind, flags, stream, b) {
+        if self.block != none and (kind != CONTINUATION or stream != self.block.stream) { return self.fail(WRONG) }
+        match kind {
+            case 0 { return self.data(flags, stream, b) }
+            case 1 { return self.headers(flags, stream, b) }
+            case 2 { if stream == 0 or length(b) != 5 { return self.fail(stream == 0 ? WRONG : SIZE) } }
+            case 3 { return self.is_reset(stream, b) }
+            case 4 { return self.settings(flags, stream, b) }
+            case 5 { return self.fail(WRONG) }
+            case 6 {
+                if stream != 0 or length(b) != 8 { return self.fail(stream != 0 ? WRONG : SIZE) }
+                if (flags & END) == 0 { self.send(PING, END, 0, b) }
+            }
+            case 7 { return self.goes(stream, b) }
+            case 8 { return self.window(stream, b) }
+            case 9 {
+                if self.block == none { return self.fail(WRONG) }
+                return self.goes_on(flags, b)
+            }
+        }
+        # (others may have kinds that we know nothing of)
+        return none
+    }
+
+    # Has this stream been opened? If not nobody may say anything about it.
+    proc is_known(stream) { return stream % 2 == 1 and stream < self.next }
+
+    proc under_way(stream) { return has_key(self.streams, f"{stream}") ? self.streams[f"{stream}"] : none }
+
+    # Without what is only there to hide how long it is; none when that cannot be.
+    proc plain(flags, b) {
+        alloc from := 0
+        alloc more := 0
+        if (flags & PADDED) != 0 {
+            if length(b) == 0 { return none }
+            more := b[0]
+            from := 1
+        }
+        if (flags & RANKED) != 0 { from += 5 }
+        if from + more > length(b) { return none }
+        return from == 0 ? b : b[from:length(b) - more]
+    }
+
+    proc data(flags, stream, b) {
+        if not self.is_known(stream) { return self.fail(WRONG) }
+        alloc n := length(b)
+        self.ours -= n
+        if self.ours < 0 { return self.fail(FLOOD) }
+        alloc s := self.under_way(stream)
+        alloc plain := self.plain(flags & PADDED, b)
+        if plain == none { return self.fail(WRONG) }
+        if s == none {
+            # we have stopped it, and it did not know that yet
+            self.has_room(n)
+            return none
+        }
+        if length(plain) > 0 or (flags & END) != 0 { self.idle := 0 }
+        s.ours -= n
+        if s.ours < 0 { return self.fail(FLOOD) }
+        if not s.headed { return self.spoil(s, "lost") }
+        s.got += length(plain)
+        if s.got > s.asks.most or s.size >= 0 and s.got > s.size {
+            self.has_room(n)
+            return self.spoil(s, s.got > s.asks.most ? "large" : "lost")
+        }
+        alloc tell := self.tell
+        if n > length(plain) { self.more(s.no, n - length(plain)) }
+        if length(plain) > 0 {
+            if s.asks.method == "HEAD" { self.more(s.no, length(plain)) } else { tell(["body", s.no, plain]) }
+        }
+        # (whoever has heard it may have stopped it)
+        if (flags & END) != 0 and self.under_way(stream) != none { self.finish(s) }
+        return none
+    }
+
+    proc headers(flags, stream, b) {
+        if not self.is_known(stream) { return self.fail(WRONG) }
+        alloc part := self.plain(flags, b)
+        if part == none { return self.fail((flags & RANKED) != 0 and length(b) < 5 ? SIZE : WRONG) }
+        self.block := {stream: stream, flags: flags, parts: [], size: 0, frames: 0}
+        return self.goes_on(flags, part)
+    }
+
+    proc goes_on(flags, part) {
+        alloc block := self.block
+        append(block.parts, part)
+        block.size += length(part)
+        block.frames += 1
+        if block.size > MOST_BLOCK or block.frames > 64 { return self.fail(CALM) }
+        if (flags & ALL) == 0 { return none }
+        self.block := none
+        alloc whole := block.parts[0]
+        for more in block.parts[1:] { whole += more }
+        alloc pairs := []
+        try { pairs := self.read.read(whole, h1.MOST_HEAD) } except e { return self.fail(PACKING) }
+        alloc s := self.under_way(block.stream)
+        if s == none { return none }
+        self.idle := 0
+        return self.has_headers(s, pairs, (block.flags & END) != 0)
+    }
+
+    proc has_headers(s, pairs, is_last) {
+        if s.headed {
+            # behind the body: there is nobody who wants to know
+            alloc bad := length([1 for [name, value] in pairs if name[:1] == ":" or not is_plain(name, value)]) > 0
+            return is_last and not bad ? self.finish(s) : self.spoil(s, "lost")
+        }
+        alloc status := none
+        alloc headers := {}
+        alloc cookies := []
+        if length(pairs) > h1.MOST_LINES { return self.spoil(s, "lost") }
+        for i, [name, value] in pairs {
+            if not is_plain(name, value) { return self.spoil(s, "lost") }
+            if name == ":status" and i == 0 {
+                status := length(value) == 3 ? u.to_int(value, none) : none
+            } elif name[:1] == ":" {
+                return self.spoil(s, "lost")
+            } else {
+                h1.add_header(headers, cookies, name, u.trim(value))
+            }
+        }
+        if status == none or status < 100 or status == 101 { return self.spoil(s, "lost") }
+        if status < 200 { return is_last ? self.spoil(s, "lost") : none }     # "go on", and the like
+        s.headed := true
+        s.status := status
+        if has_key(headers, "content-length") {
+            s.size := u.to_int(headers["content-length"], -2)
+            if s.size == -2 { return self.spoil(s, "lost") }
+            if s.size > s.asks.most and s.asks.method != "HEAD" { return self.spoil(s, "large") }
+        }
+        alloc tell := self.tell
+        tell(["head", s.no, status, "", headers, cookies])
+        if is_last and self.under_way(s.stream) != none { self.finish(s) }
+        return none
+    }
+
+    proc is_reset(stream, b) {
+        if not self.is_known(stream) or length(b) != 4 { return self.fail(length(b) != 4 ? SIZE : WRONG) }
+        alloc s := self.under_way(stream)
+        if s == none { return none }
+        self.drop(stream)
+        alloc code := u32(b, 0)
+        alloc why := "reset"
+        # (some say "too much" when they mean that there are too many at once; what only asks for something can go again)
+        if not s.headed and (code == REFUSED or code == CALM and s.asks.method in ["GET", "HEAD"]) { why := "refused" }
+        if not s.headed and code == OLDER { why := "older" }
+        alloc tell := self.tell
+        tell(["broke", s.no, why, s.headed])
+        return none
+    }
+
+    proc settings(flags, stream, b) {
+        if stream != 0 { return self.fail(WRONG) }
+        if (flags & END) != 0 { return length(b) != 0 ? self.fail(SIZE) : not self.begun ? self.fail(WRONG) : none }
+        if length(b) % 6 != 0 { return self.fail(SIZE) }
+        self.begun := true
+        for at in 0..length(b) // 6 {
+            alloc id := (b[at * 6] << 8) | b[at * 6 + 1]
+            alloc n := u32(b, at * 6 + 2)
+            match id {
+                case 1 { self.write.resize(n) }
+                case 2 { if n != 0 { return self.fail(WRONG) } }
+                case 3 {
+                    self.most := u.min(n, MOST)
+                    alloc tell := self.tell
+                    if n == 0 { self.no_more() } else { tell(["most", self.most]) }
+                }
+                case 4 {
+                    if n > FAR { return self.fail(FLOOD) }
+                    # it counts for what is under way as well, which can come to less than nothing
+                    for key in self.streams {
+                        alloc s := self.streams[key]
+                        s.theirs += n - self.part
+                        if s.theirs > FAR { return self.fail(FLOOD) }
+                    }
+                    self.part := n
+                }
+                case 5 { if n < FRAME or n > 16_777_215 { return self.fail(WRONG) } }
+            }
+        }
+        self.send(SETTINGS, END, 0, [])
+        self.push(AHEAD)
+        return none
+    }
+
+    # The server wants to end the connection, and says which of the streams it still answers.
+    proc goes(stream, b) {
+        if stream != 0 or length(b) < 8 { return self.fail(stream != 0 ? WRONG : SIZE) }
+        alloc last := u32(b, 0) & FAR
+        alloc code := u32(b, 4)
+        self.no_more()
+        alloc tell := self.tell
+        for key in dict_keys(self.streams) {
+            alloc s := self.under_way(int(key))
+            if s != none and s.stream > last {
+                self.drop(s.stream)
+                tell(["broke", s.no, code == OLDER ? "older" : "refused", false])
+            }
+        }
+        return none
+    }
+
+    proc window(stream, b) {
+        if length(b) != 4 { return self.fail(SIZE) }
+        alloc n := u32(b, 0) & FAR
+        if stream == 0 {
+            self.theirs += n
+            if n == 0 or self.theirs > FAR { return self.fail(n == 0 ? WRONG : FLOOD) }
+        } else {
+            if not self.is_known(stream) { return self.fail(WRONG) }
+            alloc s := self.under_way(stream)
+            if s == none { return none }
+            s.theirs += n
+            if n == 0 or s.theirs > FAR { return self.spoil(s, "lost") }
+        }
+        if length(self.sending) > 0 { self.idle := 0 }
+        self.push(AHEAD)
+        return none
+    }
+}
+
+# May a header look like that? Small letters only, and nothing that would end it.
+proc is_plain(name, value) {
+    alloc b := string_bytes(name)
+    if length(b) == 0 { return false }
+    for i, c in b { if c <= 32 or c >= 127 or c >= 65 and c <= 90 or c == 58 and i > 0 { return false } }
+    for c in string_bytes(value) { if c == 0 or c == 10 or c == 13 { return false } }
+    return true
+}

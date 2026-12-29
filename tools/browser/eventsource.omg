@@ -1,0 +1,225 @@
+;;;omg
+
+# tools/browser/eventsource.omg
+#
+# EventSource: a server says something from time to time, and the page hears
+# it as events. A part of dom.omg; the standard of the WHATWG ("server-sent events").
+#
+# Such an object is one of class 0 that holds a dict:
+#
+#   state     readyState: 0 (it connects), 1 (open), 2 (closed)
+#   url, cookies
+#   flow      where the answer comes from (see flow() in dom.omg), or none
+#   rest      bytes of a line that is not all here
+#   begins    is the next line the first one, which a mark may stand before?
+#   ended     the last byte was a CR: a LF behind it belongs to that
+#   data      the lines of `data:` so far; `kind` and `id` are what the server calls the event
+#   long      how long they are together
+#   last      the id of the last event: the server hears it when we come back
+#   again     how many ms to wait before that
+
+import "js/core.omg" as c
+import "charsets.omg" as charsets
+import "params.omg" as params
+import "url.omg" as url
+import "util.omg" as u
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc arg := X["arg"]
+alloc get := X["get"]
+alloc native_data := X["native_data"]
+alloc new_native_with := X["new_native_with"]
+alloc to_bool := X["to_bool"]
+alloc to_str := X["to_str"]
+alloc U := none
+
+alloc D := {}                        # what dom.omg lends: see there
+
+alloc WAIT := 3000                   # ms until we come back
+alloc MOST := 64_000_000             # bytes of one event
+
+proc is_one(v) { return X["class_of"](v) == 0 and type_of(H[v][3]) == 6 and has_key(H[v][3], "role") and H[v][3].role == "events" }
+
+proc mine(this) {
+    if not is_one(this) { X["throw_type"]("Illegal invocation") }
+    return H[this][3]
+}
+
+proc n_new(this, args) {
+    params.must_be_new("EventSource")
+    D.need(args, 1, "Failed to construct 'EventSource'")
+    alloc address := to_str(args[0])
+    alloc options := arg(args, 1)
+    alloc cookies := X["is_obj"](options) and to_bool(get(options, "withCredentials"))
+    alloc to := D.resolve(address)
+    if to == "" { D.error("SyntaxError", f"Failed to construct 'EventSource': Cannot open an EventSource to '{address}'. The URL is invalid.") }
+    alloc h := X["new_obj"](0, D.P["EventSource"])
+    H[h][3] := {role: "events", state: 0, url: to, cookies: cookies, flow: none, rest: to_bytes([]), begins: true, ended: false, from: "", data: [], kind: "", id: "", long: 0, last: "", again: WAIT}
+    connect(h)
+    return h
+}
+
+proc connect(h) {
+    alloc x := H[h][3]
+    alloc more := [["Accept", "text/event-stream"], ["Cache-Control", "no-cache"]]
+    if x.last != "" { append(more, ["Last-Event-ID", x.last]) }
+    x.rest := to_bytes([])
+    x.begins := true
+    x.ended := false
+    x.data := []
+    x.kind := ""
+    x.id := x.last
+    x.long := 0
+    x.flow := D.flow(url.without_frag(x.url), {headers: more, credentials: x.cookies ? "include" : "same-origin", listens: true}, heard, h)
+}
+
+# It is over, or was never one.
+proc give_up(h) {
+    alloc x := H[h][3]
+    leave(x)
+    x.state := 2
+    D.fire(h, "error", {}, "Event")
+}
+
+proc leave(x) {
+    if x.flow != none {
+        x.flow.one.leave()
+        x.flow := none
+    }
+}
+
+# The connection has ended: again, in a while.
+proc come_back(h) {
+    alloc x := H[h][3]
+    leave(x)
+    x.state := 0
+    D.fire(h, "error", {}, "Event")
+    if x.state == 0 { D.timer(new_native_with(n_again, "", 0, h), x.again) }
+}
+
+proc n_again(this, args) {
+    alloc h := native_data()
+    if H[h][3].state == 0 and H[h][3].flow == none { connect(h) }
+    return U
+}
+
+proc heard(h, what, v) {
+    alloc x := H[h][3]
+    if x.state == 2 { return }
+    match what {
+        case "begins" {
+            if v.status != 200 or not is_stream(v.headers) { return give_up(h) }
+            x.state := 1
+            x.from := url.origin(url.parse(v.url))
+            D.fire(h, "open", {}, "Event")
+        }
+        case "piece" { read(h, x, v) }
+        case "ends" { come_back(h) }
+        # (what is not allowed now is not allowed later)
+        case "fails" { if has_key(v, "lost") { come_back(h) } else { give_up(h) } }
+    }
+}
+
+proc is_stream(headers) {
+    if not has_key(headers, "content-type") { return false }
+    alloc kind := f"{headers["content-type"]}"
+    alloc plain := u.lower(u.trim(u.split(kind, ";")[0]))
+    if plain != "text/event-stream" {
+        D.complain(f"EventSource's response has a MIME type (\"{plain}\") that is not \"text/event-stream\". Aborting the connection.")
+        return false
+    }
+    alloc label := charsets.parameter(kind, "charset") ?? ""
+    if label == "" or u.lower(label) == "utf-8" { return true }
+    D.complain(f"EventSource's response has a charset (\"{label}\") that is not UTF-8. Aborting the connection.")
+    return false
+}
+
+# --- what the server says ---------------------------------------------------------------------
+
+# Take the lines out of the next bytes. One ends with LF, CR or both.
+proc read(h, x, b) {
+    if x.ended and b[0] == 10 { b := b[1:] }
+    x.ended := false
+    alloc all := length(x.rest) == 0 ? b : x.rest + b
+    alloc at := 0
+    alloc n := length(all)
+    alloc i := length(x.rest)
+    loop i < n {
+        alloc c := all[i]
+        i += 1
+        if c != 10 and c != 13 { continue }
+        alloc one := all[at:i - 1]
+        x.ended := c == 13 and i == n
+        if c == 13 and i < n and all[i] == 10 { i += 1 }
+        at := i
+        line(h, x, one)
+        if x.flow == none { return }      # a listener has closed it
+    }
+    x.rest := all[at:]
+    if length(x.rest) + x.long > MOST { come_back(h) }
+}
+
+proc line(h, x, b) {
+    if x.begins and length(b) >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF { b := b[3:] }
+    x.begins := false
+    if length(b) == 0 { return tell(h, x) }
+    alloc colon := 0
+    loop colon < length(b) and b[colon] != 58 { colon += 1 }
+    if colon == 0 { return }         # a remark, which keeps the connection awake
+    alloc value := b[colon + 1:]
+    if length(value) > 0 and value[0] == 32 { value := value[1:] }
+    alloc text := bytes_to_string(charsets.decoded("UTF-8", value))
+    match bytes_to_string(b[:colon]) {
+        case "data" {
+            append(x.data, text)
+            x.long += length(value) + 1
+        }
+        case "event" { x.kind := text }
+        case "id" { if not (0 in value) { x.id := text } }
+        case "retry" {
+            if length(value) > 0 and length(value) < 10 and length([1 for c in value if c < 48 or c > 57]) == 0 { x.again := u.to_int(text, WAIT) }
+        }
+    }
+}
+
+# An empty line: that was one event.
+proc tell(h, x) {
+    alloc data := list_join(x.data, "\n")
+    alloc is_one := length(x.data) > 0
+    alloc kind := x.kind == "" ? "message" : x.kind
+    x.last := x.id
+    x.data := []
+    x.kind := ""
+    x.long := 0
+    if is_one { D.fire(h, kind, {data: data, origin: x.from, lastEventId: x.last, source: 0, ports: X["new_array"]([])}, "MessageEvent") }
+}
+
+# --- setting up ---------------------------------------------------------------------------------
+
+proc n_close(this, args) {
+    alloc x := mine(this)
+    leave(x)
+    x.state := 2
+    return U
+}
+
+alloc READS := {
+    url: proc(x) { return x.url },
+    withCredentials: proc(x) { return x.cookies },
+    readyState: proc(x) { return float(x.state) }
+}
+
+proc g_plain(this, args) {
+    alloc f := native_data()
+    return f(mine(this))
+}
+
+proc begin(lent) {
+    D := lent
+    alloc proto := D.iface_with("EventSource", D.P["EventTarget"], n_new, 1, 0)
+    for key, f in READS { D.accessor(proto, key, new_native_with(g_plain, "get " + key, 0, f), 0) }
+    D.hears("EventSource", ["open", "message", "error"])
+    for i, name in ["CONNECTING", "OPEN", "CLOSED"] { D.constant("EventSource", name, float(i)) }
+    D.methods("EventSource", {close: [n_close, 0]}, 0)
+}

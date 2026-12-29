@@ -898,6 +898,9 @@ load" "$(br_page --downloads "$BR_W/broken-off" --proxy 127.0.0.1:$BR_PORT http:
         "$(br_page --proxy 127.0.0.1:$BR_PORT "http://www.example.com/page/order.html?from=1000&count=30&most=6" | grep -v '^Could not load the script')"
     assert_eq "what scripts hear of an answer while it comes, and when that is cut off or takes too long, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-arriving.txt)" "$(br_page "$BR_AT/page/arriving.html")"
+    assert_eq "what a page hears that listens to a server (EventSource), as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-listening.txt)" \
+        "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/listening.html)"
     assert_eq "a page that is read while its scripts run, document.write(), as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-read.txt)" "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/read.html)"
     assert_eq "pages that send the reader on and on are followed five times" "0 1 2 3 4 5" \
@@ -959,6 +962,14 @@ fi
 curl -s -m 5 "$BR_AT/quit" >/dev/null 2>&1
 kill $BR_PID 2>/dev/null
 wait $BR_PID 2>/dev/null
+
+# === HTTP/2 ==================================================================
+section "Browser: HTTP/2"
+
+assert_eq "header lists that Go has packed (HPACK), and our own packed and read" "150 blocks, 0 wrong
+2000 of our own, 0 wrong" "$(br hpack tests/browser/hpack.txt | sed 's/, [0-9]*% as long$//')"
+assert_eq "what 356 servers send, good ones and bad ones, whole and in pieces, as in nghttp2" "356 servers, 0 wrong" \
+    "$(br h2 tests/browser/h2.txt)"
 
 # === TLS =====================================================================
 section "Browser: TLS"
@@ -1096,6 +1107,31 @@ safe 0" "$(br_way "")"
     done > "$BR_W/ended.txt" 2>/dev/null
     assert_eq "a file over HTTPS is there when its server says that this was all" "cut is not saved: the connection was lost
 whole" "$(cat "$BR_W/ended.txt"; ls "$BR_W/ended")"
+
+    # an address of IPv6 (this computer needs none for that)
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$BR_W/six.key" -out "$BR_W/six.pem" -days 2 \
+        -subj "/CN=localhost" -addext "subjectAltName=DNS:six.test,IP:2001:db8::7" >/dev/null 2>&1
+    assert_eq "a certificate for an address of IPv6 is for that one, however it is written, and for no other" "good
+good
+its certificate is for six.test, not for [2001:db8::8]" "$(for br_c in 2001:db8::7 2001:DB8:0:0::0:7 2001:db8::8; do
+        br cert "$BR_W/six.pem" "[$br_c]" $(date +%s) "$BR_W/six.pem"; done)"
+
+    # A server that speaks HTTP/2 and answers in awkward ways. It allows as
+    # much as it can at first, and then next to nothing.
+    if command -v node >/dev/null 2>&1; then
+        for br_c in '{}' '{"maxConcurrentStreams":7,"initialWindowSize":1000,"headerTableSize":100}'; do
+            node tests/browser/h2-server.js $BR_TLS_PORT "$BR_W/ec.pem" "$BR_W/ec.key" "$br_c" >/dev/null 2>&1 &
+            br_pid=$!
+            for br_n in {1..50}; do (echo > /dev/tcp/127.0.0.1/$BR_TLS_PORT) 2>/dev/null && break; sleep 0.1; done
+            assert_eq "a page over HTTP/2 whose server refuses, resets, says goodbye and answers early, as in Chromium: $br_c" \
+                "$(tr -d '\r' < tests/browser/want/h2.txt)" "$(br_page --ca-file "$BR_W/ec.pem" "https://127.0.0.1:$BR_TLS_PORT/")"
+            kill $br_pid 2>/dev/null
+            wait $br_pid 2>/dev/null
+            BR_TLS_PORT=$((BR_TLS_PORT + 1))
+        done
+    else
+        echo "  (no node on this machine: a page over HTTP/2 not tested)"
+    fi
 
     # the same server, but its certificate is not on the list
     openssl s_server -accept $BR_TLS_PORT -cert "$BR_W/ec.pem" -key "$BR_W/ec.key" -www -quiet >/dev/null 2>&1 &

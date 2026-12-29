@@ -1,0 +1,354 @@
+;;;omg
+
+# tools/browser/hpack.omg
+#
+# HPACK (RFC 7541), how HTTP/2 writes down headers: names and values that
+# both sides know go as a number. Some are known to everybody (KNOWN), and each
+# side keeps a table of what the other one has sent lately. So every block has to be read,
+# also one that nobody wants any more: the ones after it would mean something else.
+#
+#     alloc r := Reader()      r.read(bytes, most)   [[name, value]], or raises why not
+#     alloc w := Writer()      w.write(pairs)        bytes
+
+alloc SIZE := 4096                   # bytes in a table; each entry counts 32 more than it has
+alloc EXTRA := 32
+
+alloc KNOWN := [
+    [":authority", ""], [":method", "GET"], [":method", "POST"], [":path", "/"], [":path", "/index.html"], [":scheme", "http"], [":scheme", "https"],
+    [":status", "200"], [":status", "204"], [":status", "206"], [":status", "304"], [":status", "400"], [":status", "404"], [":status", "500"],
+    ["accept-charset", ""], ["accept-encoding", "gzip, deflate"], ["accept-language", ""], ["accept-ranges", ""], ["accept", ""],
+    ["access-control-allow-origin", ""], ["age", ""], ["allow", ""], ["authorization", ""], ["cache-control", ""], ["content-disposition", ""],
+    ["content-encoding", ""], ["content-language", ""], ["content-length", ""], ["content-location", ""], ["content-range", ""], ["content-type", ""],
+    ["cookie", ""], ["date", ""], ["etag", ""], ["expect", ""], ["expires", ""], ["from", ""], ["host", ""], ["if-match", ""], ["if-modified-since", ""],
+    ["if-none-match", ""], ["if-range", ""], ["if-unmodified-since", ""], ["last-modified", ""], ["link", ""], ["location", ""], ["max-forwards", ""],
+    ["proxy-authenticate", ""], ["proxy-authorization", ""], ["range", ""], ["referer", ""], ["refresh", ""], ["retry-after", ""], ["server", ""],
+    ["set-cookie", ""], ["strict-transport-security", ""], ["transfer-encoding", ""], ["user-agent", ""], ["vary", ""], ["via", ""], ["www-authenticate", ""]
+]
+
+# --- letters in few bits ----------------------------------------------------------------------
+
+# How many bits stand for each byte. Those with as many bits are numbered one after the
+# other, so that is all there is to know. The last is for the end, which is never written.
+alloc BITS := [
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
+    13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+    15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
+    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+    22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
+    20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26, 30
+]
+
+alloc CODES := []                    # the bits for each byte, as a number
+alloc FIRST := []                    # for each number of bits: the first code,
+alloc COUNT := []                    # how many there are,
+alloc BYTES := []                    # and what they stand for
+alloc QUICK := []                    # for the next 8 bits: the byte and how many bits it has, none when it has more
+
+proc prepare() {
+    alloc code := 0
+    CODES := [0 for b in BITS]
+    for n in 0..31 {
+        code := code << 1
+        alloc of_it := [i for i, b in BITS if b == n]
+        append(FIRST, code)
+        append(COUNT, length(of_it))
+        append(BYTES, of_it)
+        for i in of_it {
+            CODES[i] := code
+            code += 1
+        }
+    }
+    QUICK := [none for i in 0..256]
+    for i, n in BITS {
+        if n <= 8 {
+            for k in 0..(1 << (8 - n)) { QUICK[(CODES[i] << (8 - n)) + k] := [i, n] }
+        }
+    }
+}
+
+prepare()
+
+proc unpack(b) {
+    alloc out := []
+    alloc held := 0                  # bits that are not used yet,
+    alloc n := 0                     # and how many
+    alloc at := 0
+    loop true {
+        loop n < 30 and at < length(b) {
+            held := (held << 8) | b[at]
+            at += 1
+            n += 8
+        }
+        if n >= 8 {
+            alloc quick := QUICK[(held >> (n - 8)) & 255]
+            if quick != none {
+                append(out, quick[0])
+                n -= quick[1]
+                held := held & ((1 << n) - 1)
+                continue
+            }
+        }
+        alloc bits := 5
+        loop bits <= 30 and bits <= n {
+            alloc code := (held >> (n - bits)) - FIRST[bits]
+            if code >= 0 and code < COUNT[bits] { break }
+            bits += 1
+        }
+        if bits > 30 or bits > n { break }
+        alloc c := BYTES[bits][(held >> (n - bits)) - FIRST[bits]]
+        if c == 256 { raise("a text with an end in it") }
+        append(out, c)
+        n -= bits
+        held := held & ((1 << n) - 1)
+    }
+    # what is left over is only there to fill the last byte
+    if n > 7 or held != (1 << n) - 1 { raise("a text with something behind it") }
+    return to_bytes(out)
+}
+
+proc packed_size(b) {
+    alloc bits := 0
+    for c in b { bits += BITS[c] }
+    return (bits + 7) // 8
+}
+
+proc pack(b) {
+    alloc out := []
+    alloc held := 0
+    alloc n := 0
+    for c in b {
+        held := (held << BITS[c]) | CODES[c]
+        n += BITS[c]
+        loop n >= 8 {
+            n -= 8
+            append(out, held >> n)
+            held := held & ((1 << n) - 1)
+        }
+    }
+    if n > 0 { append(out, (held << (8 - n)) | ((1 << (8 - n)) - 1)) }
+    return to_bytes(out)
+}
+
+# --- numbers and texts -------------------------------------------------------------------------
+
+# `n` in the last `bits` bits of a byte that begins with `first`, and in more when it is large.
+proc number(first, bits, n) {
+    alloc most := (1 << bits) - 1
+    if n < most { return [first | n] }
+    alloc out := [first | most]
+    n -= most
+    loop n >= 128 {
+        append(out, 128 | (n & 127))
+        n := n >> 7
+    }
+    append(out, n)
+    return out
+}
+
+# --- the tables ----------------------------------------------------------------------------------
+
+# What was sent lately, the newest at the end.
+class Table {
+    proc init() {
+        self.all := []
+        self.size := 0
+        self.most := SIZE
+    }
+
+    proc add(name, value, n) {
+        self.make_room(n + EXTRA)
+        # (what is larger than the table empties it, and that is no mistake)
+        if n + EXTRA > self.most { return none }
+        append(self.all, [name, value, n + EXTRA])
+        self.size += n + EXTRA
+        return none
+    }
+
+    proc make_room(more) {
+        alloc gone := 0
+        loop gone < length(self.all) and self.size + more > self.most {
+            self.size -= self.all[gone][2]
+            gone += 1
+        }
+        if gone > 0 { self.all := self.all[gone:] }
+        return none
+    }
+
+    proc resize(most) {
+        self.most := most
+        self.make_room(0)
+        return none
+    }
+}
+
+# Reads what the server has written.
+class Reader {
+    proc init() {
+        self.table := Table()
+        self.b := to_bytes([])
+        self.at := 0
+    }
+
+    proc byte() {
+        if self.at >= length(self.b) { raise("a block that ends too early") }
+        self.at += 1
+        return self.b[self.at - 1]
+    }
+
+    # A number whose first byte has it in its last `bits` bits.
+    proc number(first, bits) {
+        alloc most := (1 << bits) - 1
+        alloc n := first & most
+        if n < most { return n }
+        alloc up := 0
+        loop true {
+            alloc c := self.byte()
+            n += (c & 127) << up
+            if n > 1 << 30 or up > 28 { raise("a number that is too large") }
+            up += 7
+            if c < 128 { return n }
+        }
+    }
+
+    proc text() {
+        alloc first := self.byte()
+        alloc n := self.number(first, 7)
+        if n > length(self.b) - self.at { raise("a block that ends too early") }
+        alloc b := self.b[self.at:self.at + n]
+        self.at += n
+        return first >= 128 ? unpack(b) : b
+    }
+
+    proc entry(i) {
+        if i <= 0 { raise("a number that nothing has") }
+        if i <= length(KNOWN) { return KNOWN[i - 1] }
+        alloc all := self.table.all
+        i -= length(KNOWN)
+        if i > length(all) { raise("a number that nothing has") }
+        return all[length(all) - i]
+    }
+
+    # The headers in this block, in their order: [name, value], both as text. Raises why it cannot
+    # be read; `most` is how many bytes may come of it. After that the
+    # connection is of no use any more.
+    proc read(b, most) {
+        self.b := b
+        self.at := 0
+        alloc out := []
+        alloc size := 0
+        loop self.at < length(b) {
+            alloc first := self.byte()
+            if first >= 128 {
+                alloc e := self.entry(self.number(first, 7))
+                append(out, [e[0], e[1]])
+                size += (length(e) > 2 ? e[2] : 64)
+            } elif first >= 32 and first < 64 {
+                if length(out) > 0 { raise("a new size of the table where none can be") }
+                alloc n := self.number(first, 5)
+                if n > SIZE { raise("a table larger than it may be") }
+                self.table.resize(n)
+            } else {
+                alloc keeps := first >= 64
+                alloc i := self.number(first, keeps ? 6 : 4)
+                alloc raw := i == 0 ? self.text() : none
+                alloc name := raw == none ? self.entry(i)[0] : text_of(raw)
+                alloc value := self.text()
+                alloc n := (raw == none ? length(string_bytes(name)) : length(raw)) + length(value)
+                alloc pair := [name, text_of(value)]
+                if keeps { self.table.add(pair[0], pair[1], n) }
+                append(out, pair)
+                size += n + EXTRA
+            }
+            if size > most { raise("too much") }
+        }
+        self.b := to_bytes([])
+        return out
+    }
+}
+
+# (Which letters may be in them is for others to say.)
+proc text_of(b) { return bytes_to_string(b) }
+
+# --- what we write --------------------------------------------------------------------------------
+
+alloc NAMES := {}                    # name -> its first number in KNOWN
+alloc PAIRS := {}                    # "name: value" -> the number of both
+for i, pair in KNOWN {
+    if not has_key(NAMES, pair[0]) { NAMES[pair[0]] := i + 1 }
+    if pair[1] != "" { PAIRS[f"{pair[0]}: {pair[1]}"] := i + 1 }
+}
+
+# What is not worth a place in the table, or is nobody's business: "never" also asks
+# proxies on the way not to keep it.
+alloc SINGLE := [":path", "content-length", "if-none-match", "if-modified-since", "range"]
+alloc NEVER := ["authorization", "proxy-authorization"]
+
+class Writer {
+    proc init() {
+        self.table := Table()
+        self.says := none            # a new size, to be written before the next block
+    }
+
+    # The server has a table of this size for us. When it allows a larger one later on we stay with the smaller:
+    # two sizes in one block are too much for some.
+    proc resize(most) {
+        if most < self.table.most {
+            self.says := most
+            self.table.resize(most)
+        }
+        return none
+    }
+
+    proc write(pairs) {
+        alloc out := []
+        if self.says != none {
+            put(out, number(32, 5, self.says))
+            self.says := none
+        }
+        for [name, value] in pairs {
+            alloc both := f"{name}: {value}"
+            if has_key(PAIRS, both) {
+                put(out, number(128, 7, PAIRS[both]))
+                continue
+            }
+            alloc all := self.table.all
+            alloc i := length(all) - 1
+            alloc named := has_key(NAMES, name) ? NAMES[name] : 0
+            loop i >= 0 and not (all[i][1] == value and all[i][0] == name) {
+                if named == 0 and all[i][0] == name { named := length(KNOWN) + length(all) - i }
+                i -= 1
+            }
+            if i >= 0 {
+                put(out, number(128, 7, length(KNOWN) + length(all) - i))
+                continue
+            }
+            alloc v := string_bytes(value)
+            alloc n := length(string_bytes(name)) + length(v)
+            alloc keeps := not (name in SINGLE or name in NEVER) and n + EXTRA <= self.table.most // 2
+            put(out, number(keeps ? 64 : name in NEVER ? 16 : 0, keeps ? 6 : 4, named))
+            if named == 0 { put_text(out, string_bytes(name)) }
+            put_text(out, v)
+            if keeps { self.table.add(name, value, n) }
+        }
+        return to_bytes(out)
+    }
+}
+
+proc put(out, more) {
+    for c in more { append(out, c) }
+    return none
+}
+
+proc put_text(out, b) {
+    alloc n := packed_size(b)
+    if n < length(b) {
+        put(out, number(128, 7, n))
+        put(out, pack(b))
+    } else {
+        put(out, number(0, 7, length(b)))
+        put(out, b)
+    }
+    return none
+}

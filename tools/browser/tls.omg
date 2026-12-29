@@ -458,7 +458,7 @@ proc shared_secret(t, group, theirs) {
 
 proc send_hello(t, group, cookie) {
     alloc ext := to_bytes([])
-    if x509.ipv4(t.host) == false {
+    if x509.address_of(t.host) == false {
         ext += extension(0, vec16(to_bytes([0]) + vec16(string_bytes(t.host))))
     }
     # please send what your authority says about your certificate (OCSP)
@@ -466,7 +466,9 @@ proc send_hello(t, group, cookie) {
     ext += extension(10, vec16(u16(29) + u16(23) + u16(24) + u16(25)))
     ext += extension(11, to_bytes([1, 0]))
     ext += extension(13, vec16(u16(0x0403) + u16(0x0503) + u16(0x0603) + u16(0x0804) + u16(0x0805) + u16(0x0806) + u16(0x0401) + u16(0x0501) + u16(0x0601)))
-    ext += extension(16, vec16(vec8(string_bytes("http/1.1"))))
+    alloc names := to_bytes([])
+    for name in t.offers { names += vec8(string_bytes(name)) }
+    ext += extension(16, vec16(names))
     ext += extension(23, to_bytes([]))
     ext += extension(43, to_bytes([4, 3, 4, 3, 3]))
     ext += extension(51, vec16(u16(group) + vec16(key_share_of(t, group))))
@@ -486,7 +488,7 @@ proc parse_hello(body) {
     alloc legacy := r16(c)
     alloc random := take(c, 32)
     take(c, r8(c))
-    alloc sh := {random: random, suite: r16(c), version: 12, group: 0, key: false, cookie: false, ems: false, retry: false}
+    alloc sh := {random: random, suite: r16(c), version: 12, group: 0, key: false, cookie: false, ems: false, retry: false, speaks: false}
     if legacy != 0x0303 {
         sh.version := 0
     }
@@ -513,10 +515,22 @@ proc parse_hello(body) {
                 sh.cookie := data
             } elif id == 23 {
                 sh.ems := true
+            } elif id == 16 {
+                sh.speaks := data
             }
         }
     }
     return sh
+}
+
+# Which of the protocols that we have offered the server wants to speak (ALPN).
+proc has_chosen(t, data) {
+    alloc c := cursor(data)
+    r16(c)
+    alloc name := bytes_to_string(take(c, r8(c)))
+    if c.p != c.end or not (name in t.offers) { broken("a protocol that was not offered") }
+    t.speaks := name
+    return none
 }
 
 # --- TLS 1.3 -----------------------------------------------------------------------------
@@ -601,7 +615,13 @@ proc handshake13(t, sh) {
     alloc s_hs := expand_label(alg, hs, "s hs traffic", th, hl)
     alloc master := sha.hkdf_extract(alg, expand_label(alg, hs, "derived", empty_hash, hl), zeros)
     t.rd := keys13(t, s_hs)
-    expect(t, 8, "the encrypted extensions")
+    alloc more := cursor(expect(t, 8, "the encrypted extensions"))
+    alloc ee := cursor(take(more, r16(more)))
+    loop ee.p < ee.end {
+        alloc id := r16(ee)
+        alloc data := take(ee, r16(ee))
+        if id == 16 { has_chosen(t, data) }
+    }
     alloc m := next_handshake(t)
     alloc wants_cert := false
     alloc cert_context := nothing
@@ -674,6 +694,7 @@ proc prf(alg, secret, label, seed, count) {
 proc handshake12(t, sh) {
     alloc alg := t.hash
     alloc nothing := to_bytes([])
+    if sh.speaks != false { has_chosen(t, sh.speaks) }
     if sh.random[24:32] == string_bytes("DOWNGRD") + to_bytes([1]) or sh.random[24:32] == string_bytes("DOWNGRD") + to_bytes([0]) {
         raise("tls: " + say.of("someone on the way tried to force an older version of TLS"))
     }
@@ -815,11 +836,21 @@ proc connect(h, host) {
     return connect_known(h, host, none)
 }
 
+# The same for whoever can speak several protocols, the one they like best first: the server chooses,
+# and `speaks` of the connection is that, or "" when it has not.
+proc connect_for(h, host, offers) {
+    return connect_as(h, host, none, offers)
+}
+
 # The same for a device that may have signed its certificate itself, as printers do.
 # `knows` is asked about one that no authority vouches for: it gets the certificate and
 # what is wrong with it, and returns "" to go on, or why not. The server has shown by
 # then that the certificate is its own.
 proc connect_known(h, host, knows) {
+    return connect_as(h, host, knows, ["http/1.1"])
+}
+
+proc connect_as(h, host, knows, offers) {
     hung_up := false
     alloc t := {
         h: h, host: u.lower(host), buf: to_bytes([]), bp: 0, hs: to_bytes([]), hp: 0,
@@ -827,7 +858,7 @@ proc connect_known(h, host, knows) {
         cipher: "", key_len: 0, hash: "sha256", random: random_bytes(32), session: random_bytes(32),
         x_secret: false, x_public: false, ec: {}, retried: false, c_ap: false, s_ap: false,
         pending: to_bytes([]), ended: false, goodbye: false, ders: [], chain: [], proof: none,
-        knows: knows, known: false,
+        knows: knows, known: false, offers: offers, speaks: "",
         later: none                  # a list: what is to be sent goes there, for whoever does not want to wait
     }
     try {

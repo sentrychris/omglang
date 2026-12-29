@@ -5,9 +5,9 @@
 # Fetching what an address names. fetch() takes an address and gives
 # back the bytes behind it, whatever kind of address it is:
 #
-#   http:, https:   asked for over HTTP/1.1, connections kept open and
-#                   used again, redirects followed, cookies kept
-#                   (cookies.omg), gzip unpacked
+#   http:, https:   asked for over HTTP/1.1 (h1.omg) or HTTP/2 (h2.omg),
+#                   connections kept open and used again, redirects followed,
+#                   cookies kept (cookies.omg), gzip unpacked
 #   file:           read from the disk (a directory becomes a page
 #                   listing it)
 #   data:           decoded from the address itself
@@ -88,16 +88,22 @@ proc is_too_large(n) {
 # --- connections --------------------------------------------------------------------------
 
 # As in other browsers, a server gets six connections at once from us when it
-# speaks HTTP/1.1. What there is no connection for waits, in the order of its rank.
+# speaks HTTP/1.1, and one when it speaks HTTP/2, which carries many requests. What there is
+# no connection for waits, in the order of its rank. Which of them a server speaks it says when the
+# first connection is there, so the others wait a moment for that.
 #
-# A connection is in lines.omg's sense somewhere else, see carriers.omg. Here is
+# The connections themselves are somewhere else, see carriers.omg. Here is
 # {no, line, key: the server it leads to, busy: number -> what was asked there, most: how many
-# that can be, 0 before it is open, served: how many it has had, since: when
+# that can be, 0 before it is open, shared: is it HTTP/2, served: how many it has had, since: when
 # something last happened, ends: it gets nothing more}.
 alloc lines := []
 alloc queue := []                    # what waits for one, an Exchange each
 alloc transfers := []                # what begin() has begun and is not at its end
 alloc PER_SERVER := 6
+alloc AT_ONCE := 100                 # requests on one connection with HTTP/2,
+alloc ENOUGH := 20                   # and so many are enough for one server. If it wants fewer it gets more connections
+alloc MOST_TRIES := 3                # for a request that servers say they have not looked at
+alloc MOMENT := 300                  # ms to wait for the first connection before there are more
 alloc MOST_LINES := 32               # to all servers
 alloc fewer := {most: MOST_LINES}    # the same, when a proxy does not take so many
 alloc SPARE_LINES := 4               # that lists of revoked certificates can have besides
@@ -108,8 +114,12 @@ alloc numbers := 0
 
 # What is known about servers: the address where it was quick, by its name;
 # and by its origin the certificates that were looked up, [which, when].
+# And which protocol they speak: "h2", "http/1.1", or "older" when they do not want HTTP/2 after all.
 alloc quick := {}
 alloc good := {}
+alloc speaks := {}
+alloc wants := {}                    # and how many requests at once on one connection
+alloc may_be := {h2: true}           # HTTP/2, see speak_older()
 alloc GOOD := 600_000
 
 # One request to a server and what comes back, without any of the rules: those
@@ -124,9 +134,11 @@ class Exchange {
         self.rank := rank
         self.silence := silence
         self.request := request_of(p, method, body, more)
+        self.request.rank := rank
         self.conn := none            # what carries it
         self.tries := 0
-        self.fresh := false          # it must have a connection that nobody has used
+        self.not_before := 0         # when it can be asked again
+        self.after := 0              # it must have a connection newer than this, which nobody has used
         self.heard := clock_ms()
         self.headed := false         # the headers are here,
         self.over := false           # and now everything, or nothing more comes because of `err`
@@ -172,7 +184,7 @@ class Exchange {
     # There is room for so many bytes more.
     proc has_taken(n) {
         self.owed += n
-        if self.owed > 500_000 and self.conn != none and not self.over {
+        if self.owed > 65_536 and self.conn != none and not self.over {
             self.conn.line.send(["more", self.no, self.owed])
             self.owed := 0
         }
@@ -182,7 +194,7 @@ class Exchange {
     proc fail(why) {
         self.over := true
         files.over := why == "large"
-        self.err := why == "lost" ? say.of("the connection was lost") : why == "large" ? say.fill("the answer is larger than {1} bytes", [files.most]) : why
+        self.err := why in ["lost", "reset", "refused", "older"] ? say.of("the connection was lost") : why == "large" ? say.fill("the answer is larger than {1} bytes", [files.most]) : why
         return none
     }
 
@@ -255,7 +267,7 @@ proc request_of(p, method, body, more) {
     append(headers, ["Accept-Language", language])
     return {
         method: method, target: (asks_proxy(p) ? url.origin(p) : "") + p.path + p.query, host: url.host_and_port(p), headers: headers, body: body,
-        most: files.most, plain: not files.as_sent, hold: false
+        most: files.most, plain: not files.as_sent, hold: false, rank: -1
     }
 }
 
@@ -266,8 +278,15 @@ proc job_for(p, key, ms, quiet) {
     return {
         host: p.host, port: p.port ?? url.default_port(p.scheme), secure: p.scheme == "https", proxy: proxy == false ? none : proxy, asks_proxy: asks_proxy(p),
         ms: ms, first: has_key(quick, p.host) ? quick[p.host] : "", quiet: quiet, language: say.now.code,
+        h2: may_be.h2 and not (has_key(speaks, key) and speaks[key] == "older"),
         good: has_key(good, key) and good[key][1] + GOOD > clock_ms() ? good[key][0] : ""
     }
+}
+
+# For tests: HTTP/1.1 with everybody.
+proc speak_older() {
+    may_be.h2 := false
+    return none
 }
 
 proc put_in_queue(x) {
@@ -291,12 +310,12 @@ proc find_ways() {
     queue := []
     for x in asked {
         if x.over { continue }
-        if has_key(stuck, x.key) {
+        if has_key(stuck, x.key) or x.not_before > clock_ms() {
             append(left, x)
             continue
         }
         alloc own := [l for l in lines if l.key == x.key and not l.ends]
-        alloc free := [l for l in own if length(l.busy) < l.most and (not x.fresh or l.served == 0)]
+        alloc free := [l for l in own if length(l.busy) < l.most and (x.after == 0 or l.no > x.after and (l.shared or l.served == 0))]
         if length(free) > 0 {
             give(free[0], x)
             found := true
@@ -305,9 +324,11 @@ proc find_ways() {
         append(left, x)
         if has_key(opening, x.key) and opening[x.key] > 0 {
             opening[x.key] -= 1      # that one is for it
+        } elif length([l for l in own if l.no > x.after and (l.most >= ENOUGH or l.most == 0 and is_first(l))]) > 0 {
+            stuck[x.key] := true     # it has room for all, now or later
         } elif length(own) >= PER_SERVER or not has_room() {
             stuck[x.key] := true
-            if x.fresh or length(own) < PER_SERVER { end_idle() }
+            if x.after > 0 or length(own) < PER_SERVER { end_idle() }
         } else {
             open(x)
             found := true
@@ -318,6 +339,9 @@ proc find_ways() {
     queue := left
     return found
 }
+
+# Is this the first connection to a server of which nobody knows whether one is enough?
+proc is_first(l) { return l.secure and may_be.h2 and (has_key(speaks, l.key) ? speaks[l.key] == "h2" : clock_ms() - l.since < MOMENT) }
 
 proc has_room() { return length(lines) < fewer.most and carriers.room() > SPARE_LINES }
 
@@ -339,7 +363,7 @@ proc end_line(l) {
 
 proc open(x) {
     numbers += 1
-    alloc l := {no: numbers, line: none, key: x.key, host: x.p.host, busy: {}, most: 0, served: 0, slow: false, since: clock_ms(), ends: false}
+    alloc l := {no: numbers, line: none, key: x.key, host: x.p.host, secure: x.p.scheme == "https", busy: {}, most: 0, shared: false, served: 0, slow: false, since: clock_ms(), ends: false}
     append(lines, l)
     l.line := carriers.start(job_for(x.p, x.key, TIMEOUT, false), {get: get_list, shelf: none})
     if l.line == none { drop(l) }
@@ -376,7 +400,7 @@ proc give_up(x) {
     alloc l := x.conn
     l.line.send(["stop", x.no])
     let_go(x)
-    l.ends := l.ends or l.most == 1  # (it would have to be read to the end)
+    l.ends := l.ends or not l.shared  # (it would have to be read to the end)
     return none
 }
 
@@ -385,7 +409,8 @@ proc give_up(x) {
 proc again(x) {
     let_go(x)
     x.tries += 1
-    x.fresh := true
+    numbers += 1
+    x.after := numbers
     put_in_queue(x)
     return none
 }
@@ -393,10 +418,17 @@ proc again(x) {
 # What the connection l tells.
 proc hear(l, m) {
     alloc now := clock_ms()
+    now_at.heard += 1
     match m[0] {
         case "open" {
-            l.most := 1
+            l.shared := m[1].proto == "h2"
+            l.most := not l.shared ? 1 : has_key(wants, l.key) ? wants[l.key] : AT_ONCE
             l.since := now
+            if not (has_key(speaks, l.key) and speaks[l.key] == "older") { speaks[l.key] := m[1].proto }
+            if l.shared {
+                # that is enough for this server
+                for other in lines { if other.key == l.key and other.no != l.no and length(other.busy) == 0 { end_line(other) } }
+            }
             l.slow := m[1].slow
             quick[l.host] := m[1].at
             if m[1].good != "" { good[l.key] := [m[1].good, now] }
@@ -409,6 +441,11 @@ proc hear(l, m) {
             drop(l)
             if l.most == 0 { has_failed(l, "lost", false) }
             for no in l.busy { lost(l.busy[no], l, "lost", l.busy[no].headed) }
+        }
+        case "last" { l.ends := true }
+        case "most" {
+            l.most := u.min(m[1], AT_ONCE)
+            wants[l.key] := l.most
         }
         case "list" { lists.wants(l.line, m[1], m[2], m[3]) }
         case "had" { lists.had(l.line, m[1]) }
@@ -434,6 +471,25 @@ proc hear(l, m) {
 
 # Something went wrong with what x has asked for on l. `began` when the server had begun to answer.
 proc lost(x, l, why, began) {
+    if why == "older" {
+        speaks[l.key] := "older"
+        for other in lines { other.ends := other.ends or other.key == l.key and other.shared }
+    }
+    if why == "full" and l.shared {
+        let_go(x)
+        return put_in_queue(x)
+    }
+    # (the server says that it has not even looked at it)
+    if why in ["older", "refused"] and x.tries < MOST_TRIES {
+        alloc is_last := l.ends
+        again(x)
+        if not is_last {
+            # only this one was too much: the same connection will do, in a moment
+            x.after := 0
+            x.not_before := clock_ms() + 50 * (x.tries - 1) * x.tries
+        }
+        return none
+    }
     if why == "lost" and not began and x.tries == 0 and (l.served > 0 or l.slow) {
         # On a connection from before it may only have been too late: servers
         # close those that nobody uses. And some do when nothing is asked for
@@ -441,7 +497,7 @@ proc lost(x, l, why, began) {
         return again(x)
     }
     let_go(x)
-    l.ends := l.ends or l.most == 1
+    l.ends := l.ends or not l.shared
     return x.fail(why)
 }
 
@@ -455,9 +511,9 @@ proc has_failed(l, why, hung_up) {
         fewer.most := u.max(4, length(others))
         return none
     }
-    if hung_up and not waits[0].fresh {
+    if hung_up and waits[0].after == 0 {
         # on a busy site one of many machines may be down
-        waits[0].fresh := true
+        waits[0].after := l.no
         return none
     }
     if length([each for each in others if each.key == l.key]) > 0 { return none }
@@ -623,7 +679,10 @@ alloc lists := Lists()
 
 # --- all of it --------------------------------------------------------------------------------
 
-alloc now_at := {work: false, looked: 0}
+alloc now_at := {work: false, looked: 0, heard: 0}
+
+# How much has come so far. Whoever has seen it all can wait for more.
+proc heard() { return now_at.heard }
 
 # Go on with everything, without waiting.
 proc step() {
@@ -816,6 +875,7 @@ proc fetch_data(address, p) {
 #   redirect         "follow", "error" or "manual"
 #   ask_first        whether another origin has to agree before it is asked, however
 #                    simple the request is
+#   listens          it is for an EventSource: what that says of itself needs no such agreement
 #   may              proc(to, first): whether the page's own rules allow this
 #                    address, on the way from `first` (false: it is that). Whoever has to
 #                    ask somebody else for that gives {said: none}, and puts the answer there
@@ -841,7 +901,7 @@ proc ask(kind, page) {
         kind: kind, page: from, source: from, method: "GET", body: false, headers: [],
         may: false, save: false, login: false, upgrade: "", integrity: "", sandbox: [],
         policy: site.USUAL, mode: kind == "data" ? "cors" : "no-cors",
-        credentials: kind == "data" ? "same-origin" : "include", redirect: "follow", ask_first: false,
+        credentials: kind == "data" ? "same-origin" : "include", redirect: "follow", ask_first: false, listens: false,
         framed: false, apart: false, among: [], rank: none, flows: false
     }
 }
@@ -945,6 +1005,9 @@ class Transfer {
 
     proc fail(why) { return self.finish(failure(self.address, why)) }
 
+    # The network was at fault: another time it may work.
+    proc is_lost(why) { return self.finish({**failure(self.address, why), lost: true}) }
+
     # Nobody waits for what others are to say any more.
     proc forget_words() {
         for word in self.words {
@@ -982,11 +1045,12 @@ class Transfer {
             }
             case "asked first" {
                 if not self.x.over { return false }
+                if self.x.err != "" { return self.is_lost(self.x.err) }
                 alloc why := self.heard_first()
                 return why == "" ? self.write() : self.fail(why)
             }
             case "asked" {
-                if self.x.err != "" { return self.fail(self.x.err) }
+                if self.x.err != "" { return self.is_lost(self.x.err) }
                 return self.x.headed ? self.look_at_answer() : false
             }
             case "login" {
@@ -1002,7 +1066,7 @@ class Transfer {
                 return self.send()
             }
             case "body" {
-                if self.x.err != "" { return self.fail(self.x.err) }
+                if self.x.err != "" { return self.is_lost(self.x.err) }
                 return self.x.over ? self.has_all() : false
             }
         }
@@ -1060,7 +1124,7 @@ class Transfer {
         self.asking := self.cross and w.mode == "cors"
         self.with_cookies := w.credentials == "include" or (w.credentials == "same-origin" and not self.cross)
         if self.asking {
-            alloc names := site.to_ask(self.headers)
+            alloc names := self.to_ask()
             if length(names) > 0 or not site.is_simple(self.method) or w.ask_first {
                 if not self.is_agreed(names) {
                     self.ask_first(names)
@@ -1072,6 +1136,11 @@ class Transfer {
     }
 
     # --- whether another origin may send such a request
+
+    proc to_ask() {
+        alloc names := site.to_ask(self.headers)
+        return self.w.listens ? [name for name in names if not (name in ["cache-control", "last-event-id"])] : names
+    }
 
     proc agreement() { return f"{self.who} {url.without_frag(url.to_string(self.p))} {self.with_cookies}" }
 
@@ -1099,8 +1168,7 @@ class Transfer {
     # What it says to that: "" when it may.
     proc heard_first() {
         alloc r := self.x
-        if r.err != "" { return r.err }
-        alloc names := site.to_ask(self.headers)
+        alloc names := self.to_ask()
         alloc why := site.closed_to(r.headers, self.who, self.with_cookies)
         if why == "" and (r.status < 200 or r.status > 299) { why := f"the server does not answer whether other sites may ask it ({r.status})" }
         if why == "" { why := site.unwanted(r.headers, self.method, names, self.with_cookies) }

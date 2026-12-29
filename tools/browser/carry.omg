@@ -4,7 +4,7 @@
 #
 # One connection to a server, from looking up its address to closing it: TLS
 # (tls.omg), the certificates that were taken back (revoked.omg), HTTP/1.1
-# (h1.omg), and the unpacking of what comes. What it does and hears goes in
+# (h1.omg) or HTTP/2 (h2.omg), and the unpacking of what comes. What it does and hears goes in
 # messages, so that it does not matter where it is done: in a process of its own
 # (see carriers.omg), as in the browser, or in the program that asks.
 #
@@ -18,7 +18,7 @@
 #     list ADDRESS BYTES         the list that it has asked for, false when there is none
 #     close
 #
-# From it, besides what h1.omg tells:
+# From it, besides what h1.omg and h2.omg tell:
 #
 #     open {proto, info, slow, good}   requests can be sent now
 #     shut WHY HUNG_UP                 it did not come to that; WHY is for the user
@@ -35,6 +35,7 @@ import "../lib/brotli.omg" as brotli
 import "../lib/inflate.omg" as zip
 import "../lang/say.omg" as say
 import "h1.omg" as h1
+import "h2.omg" as h2
 import "io.omg" as io
 import "revoked.omg" as revoked
 import "sha.omg" as sha
@@ -46,6 +47,7 @@ alloc PIECE := 262_144               # the longest part of one that is told at o
 alloc AT_ONCE := 1_000_000           # that step() reads before others have a turn
 alloc LARGEST := 1 << 30             # that something packed may hold
 alloc MOST_WAITING := 1_000_000      # bytes for the server that it does not take, before we stop reading as well
+alloc SENDING := 131_072             # bytes of a request that are made ready before they can go
 alloc QUICK := 300                   # ms for the first try at each of several addresses
 
 # --- a connection that does not wait --------------------------------------------------------
@@ -57,11 +59,13 @@ class Wire {
         self.out := []               # what is still to be written,
         self.done := 0               # and how much of the first of that is gone
         self.waiting := 0            # bytes of all that
+        self.put_in := 0             # how often there was something new
         self.ended := false          # nothing more comes,
         self.cut := false            # and nobody has said that this is all
     }
 
     proc put(b) {
+        self.put_in += 1
         if self.tls == false {
             append(self.out, b)
             self.waiting += length(b)
@@ -183,7 +187,7 @@ class Carrier {
     # Connect as `job` says: {host, port, secure, proxy: none or [host, port], asks_proxy: does
     # it ask that for pages, instead of for a way through, ms, first: the address to try first,
     # quiet: do without lists that are not here, good: certificates that were looked
-    # up not long ago (see `good` in the answer)}. `locked` is called when nothing
+    # up not long ago (see `good` in the answer), h2: may it be HTTP/2}. `locked` is called when nothing
     # but the server is needed any more.
     proc open(job, locked) {
         alloc tell := self.tell
@@ -197,7 +201,10 @@ class Carrier {
         }
         alloc wire := self.wire
         tcp_nonblocking(wire.h, true)
-        self.speaks := h1.Http1(proc(b) { return wire.put(b) }, self.hear)
+        alloc put := proc(b) { return wire.put(b) }
+        self.speaks := said.proto == "h2" ? h2.Http2(put, self.hear) : h1.Http1(put, self.hear)
+        self.is_new := said.proto != "h2"
+        wire.flush()
         tell(["open", said])
         return true
     }
@@ -216,7 +223,7 @@ class Carrier {
         }
         locked()
         if not job.secure { return out }
-        alloc t := tls.connect(wire.h, job.host)
+        alloc t := tls.connect_for(wire.h, job.host, job.h2 ? ["h2", "http/1.1"] : ["http/1.1"])
         if t == false { return say.fill("the secure connection to {1} failed: {2}", [job.host, tls.error()]) }
         wire.tls := t
         t.later := []                # from now on, who writes does not wait
@@ -224,6 +231,7 @@ class Carrier {
         for d in t.ders { sums += sha.hash("sha256", d) }
         out.good := bytes.to_hex(sha.hash("sha256", sums))
         out.info := tls.info()
+        if t.speaks == "h2" { out.proto := "h2" }
         if out.good == job.good { return out }
         alloc start := clock_ms()
         revoked.set_shelf(self.lists.shelf)
@@ -237,7 +245,7 @@ class Carrier {
 
     proc ask(no, r) {
         self.is_new := false
-        self.asked[f"{no}"] := {no: no, plain: r.plain, hold: r.hold, held: [], packed: "", pieces: [], got: 0, ready: [], room: ROOM, whole: false, keep: false}
+        self.asked[f"{no}"] := {no: no, plain: r.plain, hold: r.hold, held: [], packed: "", pieces: [], got: 0, ready: [], room: ROOM, due: 0, whole: false, keep: false}
         self.speaks.ask(no, r)
         self.wire.flush()
         return none
@@ -245,9 +253,19 @@ class Carrier {
 
     proc stop(no) {
         if has_key(self.asked, f"{no}") {
-            dict_delete(self.asked, f"{no}")
+            alloc a := self.asked[f"{no}"]
+            self.forget(a)
             self.speaks.stop(no)
         }
+        return none
+    }
+
+    # Nobody will say any more that they have taken the rest of it.
+    proc forget(a) {
+        dict_delete(self.asked, f"{a.no}")
+        for m in a.held { if m[0] == "body" { a.due += length(m[2]) } }
+        if a.due > 0 { self.speaks.more(a.no, a.due) }
+        a.due := 0
         return none
     }
 
@@ -255,8 +273,9 @@ class Carrier {
         if has_key(self.asked, f"{no}") {
             alloc a := self.asked[f"{no}"]
             a.room += n
-            self.hand_on(a)
+            a.due := u.max(0, a.due - n)
             self.speaks.more(no, n)
+            self.hand_on(a)
         }
         return none
     }
@@ -276,6 +295,10 @@ class Carrier {
 
     # What h1.omg or h2.omg has understood.
     proc hear(m) {
+        if m[0] == "last" or m[0] == "most" {
+            alloc tell := self.tell
+            return tell(m)
+        }
         alloc key := f"{m[1]}"
         if not has_key(self.asked, key) { return none }
         alloc a := self.asked[key]
@@ -292,6 +315,7 @@ class Carrier {
             }
             case "body" {
                 if a.packed == "" {
+                    a.due += length(m[2])
                     append(a.ready, m[2])
                     self.hand_on(a)
                 } else {
@@ -317,7 +341,7 @@ class Carrier {
                 self.hand_on(a)
             }
             else {
-                dict_delete(self.asked, key)
+                self.forget(a)
                 tell(m)
             }
         }
@@ -339,13 +363,14 @@ class Carrier {
             tell(["body", a.no, b])
         }
         if a.whole and length(a.ready) == 0 and has_key(self.asked, f"{a.no}") {
-            dict_delete(self.asked, f"{a.no}")
+            self.forget(a)
             tell(["end", a.no, a.keep])
         }
         return none
     }
 
-    # Is it better not to read now? With HTTP/1.1 that is how the server hears that it is too fast.
+    # Is it better not to read now? With HTTP/1.1 that is how the server hears that it is too fast;
+    # HTTP/2 has its own way, and there others wait for something else on the same connection.
     proc is_full() {
         # (a server that says something before it is asked means what it is asked first)
         if self.wire.waiting > MOST_WAITING or self.is_new { return true }
@@ -377,6 +402,13 @@ class Carrier {
         self.more_here := much >= AT_ONCE
         if wire.ended { self.speaks.over(wire.cut) }
         wire.flush()
+        # (what is large and goes to the server is made when there is room for it)
+        loop wire.waiting < SENDING and not wire.ended {
+            alloc before := wire.put_in
+            self.speaks.push(SENDING - wire.waiting)
+            if wire.put_in == before { break }
+            wire.flush()
+        }
         if length(self.asked) == 0 and (wire.ended or not self.speaks.keep) { self.close() }
         return none
     }
