@@ -357,6 +357,14 @@ say "playback ended"
 wait $film
 say "film closed"
 
+# Pictures in memory that a program and the window server share, on a server of its own
+# (tests/desktop/shared.omg)
+printf '#!/bin/sh\nexec /check/shared > /tmp/shared.sh.said 2>&1\n' > /tmp/shared.sh
+chmod 755 /tmp/shared.sh
+ada /bin/env HOME=/home/ada XDG_RUNTIME_DIR=/run/user/1000 /bin/omg-desktop --script /check/shared.script > /check/shared.server 2>&1
+cat /tmp/shared.sh.said > /check/shared.said
+say "pictures shared"
+
 # Who ends the window server gets the login screen, and until it is there the
 # keyboard belongs to nobody: what is typed must not become a command of root's.
 rm -f /tmp/said-desktop
