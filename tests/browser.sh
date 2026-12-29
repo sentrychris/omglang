@@ -524,6 +524,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-drawn-text.txt)" "$(br_page tests/browser/pages/js/drawn-text.html)"
     assert_eq "lengths, points and transformations of drawings" \
         "$(tr -d '\r' < tests/browser/want/js-drawn-dom.txt)" "$(br_page tests/browser/pages/js/drawn-dom.html)"
+    assert_eq "text-wrap: which word each line begins with" \
+        "$(tr -d '\r' < tests/browser/want/js-text-wrap.txt)" "$(br_page tests/browser/pages/js/text-wrap.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \

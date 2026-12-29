@@ -445,7 +445,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `subtle.omg` | 990 | `crypto.subtle`: the keys of scripts and what they may be used for. |
 | `around.omg` | 690 | What a window has around its document: `navigator`, `screen`, `performance`, `matchMedia()` and more. |
 | `beside.omg` | 630 | More of the same, in a small way: `navigator.storage` and `locks`, `Notification`, `trustedTypes`, subtitles. |
-| `drawn.omg` | 620 | What elements of drawings say in numbers: `baseVal`, `getCTM()`, `createSVGPoint()`, where the letters of a text are. |
+| `drawn.omg` | 810 | What elements of drawings say in numbers: `baseVal`, `getCTM()`, `createSVGPoint()`, where the letters of a text are. |
 | `rects.omg` | 110 | `DOMRect`: where something is, as scripts are told. |
 | `sketch.omg` | 1,310 | `<canvas>` for scripts: the 2D context, gradients, patterns, `Path2D`, `ImageData`, `ImageBitmap`, `OffscreenCanvas`. |
 | `matrix.omg` | 450 | `DOMMatrix` and `DOMPoint`. |
@@ -827,7 +827,7 @@ comes out a little different from other browsers.
 | | |
 | - | - |
 | Boxes | `display` (block, inline, inline-block, list-item, none, flex, inline-flex, grid, the table values, contents), `position` (static, relative, absolute, fixed, sticky), `float`, `clear`, `width`, `height`, their `min-` and `max-`, `box-sizing`, `margin`, `padding`, `border` and its parts, `inset` and `top` to `left`, `z-index`, `overflow`, `overscroll-behavior`, `scrollbar-width`, `visibility`, `aspect-ratio`, `clip-path` (`inset()`, `circle()`, `ellipse()`, `polygon()`, `rect()`, `xywh()`), `clip`, `pointer-events` |
-| Text | `font` and its parts (`font-variant` changes nothing), `font-stretch`, `font-synthesis`, `font-optical-sizing`, `font-variation-settings`, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration`, `text-transform`, `letter-spacing`, `direction`, `unicode-bidi`, `white-space`, `word-break`, `line-break`, `overflow-wrap`, `hyphens` (`auto` is as `manual`), `text-overflow`, `-webkit-line-clamp`, `vertical-align` |
+| Text | `font` and its parts (`font-variant` changes nothing), `font-stretch`, `font-synthesis`, `font-optical-sizing`, `font-variation-settings`, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration`, `text-transform`, `letter-spacing`, `direction`, `unicode-bidi`, `white-space`, `text-wrap`, `word-break`, `line-break`, `overflow-wrap`, `hyphens` (`auto` is as `manual`), `text-overflow`, `-webkit-line-clamp`, `vertical-align` |
 | Paint | `background` and `mask` with any number of layers and all their parts (pictures; `linear-`, `radial-` and `conic-gradient()`, repeating ones too, mixed `in` any space; `background-clip: text`; `mask-composite`), `border-radius` (each corner, also as an ellipse), `outline`, `box-shadow`, `text-shadow`, `filter` and `backdrop-filter` (every function but `url()`), `opacity`, `object-fit`, `object-position`, `image-rendering` |
 | Moves | `transform` (every function; what turns a box out of the page is seen from straight ahead, without perspective), `translate`, `rotate`, `scale`, `transform-origin`, `backface-visibility` |
 | Drawings | what SVG adds: `fill`, `stroke` and its parts, `clip-path: url()`, `mask`, `filter: url()`, `marker` and the others, from attributes and from style sheets |
