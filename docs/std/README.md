@@ -34,21 +34,16 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/random`](random.md) | Numbers, choices and words that nobody can foresee. |
 | [`std/regex`](regex.md) | Searching texts for a pattern. |
 | [`std/bytes`](bytes.md) | Bytes as text (hex, Base64), and numbers in files and packets. |
-| [`std/text`](text.md) | Working with whole texts: what changed between two, the words of a command line, an order for names with numbers, the word that was probably meant, sizes and times for people. |
-| [`std/unicode`](unicode.md) | Letters of all scripts. |
 
 ## Files, programs and the terminal
 
 | Module | What it is for |
 | --- | --- |
 | [`std/files`](files.md) | Reading and writing files, and folders with everything in them. |
-| [`std/io`](io.md) | Reading and writing piece by piece. |
 | [`std/path`](path.md) | Taking paths of files apart and putting them together. |
 | [`std/cli`](cli.md) | What a program is told on the command line. |
 | [`std/term`](term.md) | Colours, tables and questions in a terminal. |
 | [`std/process`](process.md) | Run other programs, feed them, and keep what they say. |
-| [`std/log`](log.md) | What a program tells about its work, for whoever runs it. |
-| [`std/config`](config.md) | The settings of a program: what is usual, a file, and the environment, which wins. |
 | [`std/errors`](errors.md) | Taking an error apart. |
 | [`std/test`](test.md) | Checks for your own programs. |
 
@@ -66,17 +61,24 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/json`](json.md) | Reading and writing JSON (RFC 8259). |
 | [`std/csv`](csv.md) | Tables as text, as spreadsheets save and open them (CSV, RFC 4180). |
 | [`std/toml`](toml.md) | Settings that people write by hand (TOML 1.0). |
-| [`std/ini`](ini.md) | Settings in lines with `name = value` below `[section]`, as many programs have them. |
-| [`std/url`](url.md) | Addresses of the web, taken apart and put together. |
 | [`std/crypto`](crypto.md) | Checksums, and proof that a message is from somebody who knows a secret. |
-| [`std/html`](html.md) | HTML, read as a browser reads it. |
-| [`std/template`](template.md) | Texts with places to fill in, for web pages, mails and configuration files. |
 
-## Databases
+## Data made smaller
 
 | Module | What it is for |
 | --- | --- |
-| [`std/sqlite`](sqlite.md) | Databases in one file each, with the SQLite of the system. |
+| [`std/gzip`](gzip.md) | Files made smaller as gzip does it (RFC 1952), which every system and every web server understands. |
+| [`std/zstd`](zstd.md) | Files made smaller as zstd does it (Zstandard, RFC 8878): newer than gzip, and faster for the same size, above all where they are unpacked. |
+| [`std/zlib`](zlib.md) | Making bytes smaller, with a sum behind them (RFC 1950), as PNG and PDF files and Git have it. |
+| [`std/deflate`](deflate.md) | Making bytes smaller without a sum behind them (RFC 1951), as zip files and WebSockets have it. |
+
+## The network
+
+| Module | What it is for |
+| --- | --- |
+| [`std/fetch`](fetch.md) | Asking web servers for something, and sending them something (HTTP and HTTPS). |
+| [`std/net`](net.md) | Connections to other programs, on this computer and on others (TCP). |
+| [`std/url`](url.md) | Addresses of the web, taken apart and put together. |
 
 ## Windows
 

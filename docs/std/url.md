@@ -10,6 +10,7 @@ import "std/url" as url
 alloc a := url.parse("https://example.org/songs?by=Miles%20Davis#top")
 a.host                                     # "example.org"
 url.parse_query(a.query).by                # "Miles Davis"
+url.join("https://example.org/songs/1", "../faq")    # "https://example.org/faq"
 ```
 
 It works on texts only and fetches nothing. The rules are those of RFC 3986.
@@ -23,6 +24,7 @@ It works on texts only and fetches nothing. The rules are those of RFC 3986.
 | [`build_query`](#build_query) | The way back, from a dict or from pairs. |
 | [`parse`](#parse) | An address taken apart: `{scheme, userinfo, host, port, path, query, fragment}`. |
 | [`format`](#format) | An address out of its parts. |
+| [`join`](#join) | What `reference` means on a page at the address `base`, as a link there or in the answer of a server: RFC 3986, section 5.2. |
 
 ## encode_component
 
@@ -114,3 +116,20 @@ An address out of its parts. What is left out is not there.
 url.format({scheme: "https", host: "example.org", path: "/songs", query: "by=a"})
     # "https://example.org/songs?by=a"
 ```
+
+## join
+
+```omg
+url.join(base: String, reference: String): String
+```
+
+What `reference` means on a page at the address `base`, as a link there or in the
+answer of a server: RFC 3986, section 5.2.
+
+  url.join("http://a/b/c?x", "../d")          "http://a/d"
+  url.join("http://a/b/c?x", "?y")            "http://a/b/c?y"
+  url.join("http://a/b/c?x", "//b/d")         "http://b/d"
+  url.join("http://a/b/c?x", "https://b/")    "https://b/"
+
+Nothing is looked at but the marks between the parts: what is in them stays as it is
+written, also when it cannot be in an address. `parse` is stricter.

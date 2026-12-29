@@ -67,7 +67,7 @@ file_exists("build")                       # false
 ## save
 
 ```omg
-files.save(path: String, data: List | String)
+files.save(path: String, data: List | String | Proc)
 ```
 
 Write a whole file: a text, or a byte list. Whatever happens meanwhile, a full disk,
@@ -80,6 +80,9 @@ runs it. Of a link the file that it leads to is replaced.
 files.save("notes.txt", "milk\nbread\n")
 read_file("notes.txt")                     # "milk\nbread\n"
 ```
+
+`data` can also be a proc that gives the next piece each time it is called, and an empty
+one at the end, for what is too large to hold in memory.
 
 ## add_to
 
