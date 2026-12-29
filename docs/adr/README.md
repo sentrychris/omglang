@@ -58,7 +58,7 @@ replaced it.
 | [49](0049-pages-without-rights.md) | A page runs in a process without rights | accepted; built, on Windows without the lock |
 | [50](0050-what-strangers-send-has-no-rights.md) | What strangers send over Wi-Fi is read by a program without rights | accepted; built |
 | [51](0051-signatures-in-documents.md) | Signatures in documents: the key stays in the window, and a name is believed only when the user says so | accepted; built |
-| [54](0054-files-are-tested-once.md) | The same files are tested once, by several machines | accepted; built |
+| [57](0057-files-are-tested-once.md) | The same files are tested once, by several machines | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.
