@@ -490,6 +490,64 @@ Asking web servers for something, and sending them something (HTTP and HTTPS). [
 - [`fetch.open(method: String, address: String, options: Dict := {}): Answer`](fetch.md#open): Gives the answer as soon as its first lines are there, for what is too large for the memory or never ends.
 - [`fetch.save(address: String, path: String, options: Dict := {}): Answer`](fetch.md#save): Saves what is at an address as a file.
 
+## std/http
+
+A web server: pages, files and services for other programs. [More](http.md)
+
+- [`http.text(status: Int, body: String): Dict`](http.md#text): Plain text.
+- [`http.html(status: Int, body: String): Dict`](http.md#html): A page.
+- [`http.json(status: Int, value): Dict`](http.md#json): Any value, as JSON.
+- [`http.bytes(status: Int, content_type: String, body: [Int]): Dict`](http.md#bytes): Bytes, with a content type: a picture that was made here, say.
+- [`http.empty(status: Int): Dict`](http.md#empty): An answer without a body, such as 204.
+- [`http.response(status: Int, headers: Dict, body: String | [Int]): Dict`](http.md#response): Just what you say.
+- [`http.redirect(status: Int, location: String): Dict`](http.md#redirect): "It is over there." 303 is for after a form, 302 for now, and 301 and 308 for ever: browsers remember those.
+- [`http.error_page(status: Int, detail: String := ""): Dict`](http.md#error_page): The small page that the server itself sends for an error.
+- [`http.send_file(req: Dict, path: String, options: Dict := {}): Dict`](http.md#send_file): A file from the disk, with all that `app.files` does for one: its type, 304, parts of it.
+- [`http.pending(): Dict`](http.md#pending): "The answer comes later." Keep the request, and give the answer to `app.respond`.
+- [`http.stream(status: Int, headers: Dict := {}): Dict`](http.md#stream): An answer in pieces: the head goes out now, `app.send` sends a piece, and `app.finish` ends it.
+- [`http.header(req: Dict, name: String): String`](http.md#header): A header by its name in any case, or `""` when it was not sent.
+- [`http.body_text(req: Dict): String`](http.md#body_text): The body as text.
+- [`http.body_json(req: Dict)`](http.md#body_json): The value that was sent as JSON.
+- [`http.form(req: Dict): {String}`](http.md#form): The fields of a form that a page has sent with POST.
+- [`http.cookies(req: Dict): {String}`](http.md#cookies): The cookies that came with the request.
+- [`http.get(d, key: String := "", other := none)`](http.md#get): `d[key]`, or `other` when there is no such key: for `req.query` and forms.
+- [`http.html_escape(s: String): String`](http.md#html_escape): Text so that it means nothing in HTML, also between quotes of either kind.
+- [`http.url_decode(s: String, plus: Bool := false): String`](http.md#url_decode): `%20` and the like back into what they stand for.
+- [`http.url_encode_path(s: String): String`](http.md#url_encode_path): A path so that it can stand in an address.
+- [`http.parse_query(s: String): {String}`](http.md#parse_query): What stands behind the `?` of an address, as a dict.
+- [`http.http_date(ms: Int): String`](http.md#http_date): A time as headers have it, from milliseconds since 1970.
+- [`http.parse_http_date(s: String): Int`](http.md#parse_http_date): The other way, in seconds since 1970; -1 when it is no such date.
+- [`http.reason(status: Int): String`](http.md#reason): What a status is called.
+- [`http.server(options: Dict := {}): Server`](http.md#server): A server, which does nothing until `listen()`.
+- [`http.Server(loop_)`](http.md#server): What `server` gives.
+- [`get(pattern: String, handler: Proc): Bool`](http.md#serverget): Answers GET, and HEAD, for the paths of a pattern.
+- [`post(pattern: String, handler: Proc): Bool`](http.md#serverpost): Answers POST, as `get` does GET.
+- [`put(pattern: String, handler: Proc): Bool`](http.md#serverput): Answers PUT, as `get` does GET.
+- [`patch(pattern: String, handler: Proc): Bool`](http.md#serverpatch): Answers PATCH, as `get` does GET.
+- [`delete(pattern: String, handler: Proc): Bool`](http.md#serverdelete): Answers DELETE, as `get` does GET.
+- [`any(pattern: String, handler: Proc): Bool`](http.md#serverany): Answers all methods, as `get` does GET.
+- [`route(method: String, pattern: String, handler: Proc): Bool`](http.md#serverroute): Answers a method by its name, as `get` does GET.
+- [`files(prefix: String, folder: String, options: Dict := {}): Bool`](http.md#serverfiles): The files of a folder, below a path.
+- [`before(hook: Proc): Bool`](http.md#serverbefore): Runs before the routes, `proc(req)`.
+- [`after(hook: Proc): Bool`](http.md#serverafter): Sees every answer on its way out, `proc(req, res)`, and may give another one.
+- [`not_found(handler: Proc): Bool`](http.md#servernot_found): Answers for paths that no route has.
+- [`on_error(handler: Proc): Bool`](http.md#serveron_error): Is told when a handler fails, `proc(req, err)`, and may give the answer.
+- [`listen(): Bool`](http.md#serverlisten): Serves until the server is stopped: by `stop`, by Ctrl-C or by SIGTERM.
+- [`start(): Bool`](http.md#serverstart): For programs that do something else as well: `start()` begins to listen, and each `poll(ms)` serves for up to so long.
+- [`poll(ms: Int): Bool`](http.md#serverpoll): Serves for up to `ms`, see `start`.
+- [`stop(within_ms: Int? := none): Bool`](http.md#serverstop): Ends the server in good order: nobody new comes in, connections without a request are closed, and requests that are being answered have `within_ms` (the option `shutdown_timeout_ms`) to finish.
+- [`running(): Bool`](http.md#serverrunning): Is it running?
+- [`port(): Int`](http.md#serverport): The port, which is the real one after `start()` also with the option `port: 0`.
+- [`respond(req: Dict, res: Dict): Bool`](http.md#serverrespond): The answer to a request whose handler has returned `pending()`.
+- [`send(req: Dict, data: String | [Int]): Bool`](http.md#serversend): One more piece of a `stream`: a text or a byte list.
+- [`finish(req: Dict): Bool`](http.md#serverfinish): The end of a `stream`.
+- [`backlog(req: Dict): Int`](http.md#serverbacklog): How many bytes the client has not taken yet.
+- [`timer(ms: Int, work: Proc): Int`](http.md#servertimer): Calls `work()` once, in `ms`.
+- [`every(ms: Int, work: Proc): Int`](http.md#serverevery): Calls `work()` every `ms`.
+- [`cancel(id: Int): Bool`](http.md#servercancel): Ends a timer.
+- [`stats(): Dict`](http.md#serverstats): `{connections, accepted, refused, requests, draining}`.
+- [`options(): Dict`](http.md#serveroptions): The options in use.
+
 ## std/websocket
 
 Connections over which both sides send messages at any time, as web pages have them (WebSockets, RFC 6455). [More](websocket.md)
@@ -503,6 +561,24 @@ Connections over which both sides send messages at any time, as web pages have t
 - [`websocket.connect(address: String, options: Dict := {}): Socket`](websocket.md#connect): Opens a WebSocket at an address that begins with ws:// or wss://, which is the one over TLS.
 - [`websocket.handshake(request: Dict, options: Dict := {}): Dict`](websocket.md#handshake): Says whether a request may become a WebSocket, and what to answer: the server's side of the beginning without a connection, for servers that read requests themselves.
 - [`websocket.accept(c, request: Dict? := none, options: Dict := {}): Socket`](websocket.md#accept): The server's side: makes a WebSocket of a connection that came.
+
+## std/tls
+
+Connections that nobody on the way can read or change (TLS 1.3 and 1.2). [More](tls.md)
+
+- [`tls.Connection(bottom, engine, host: String)`](tls.md#connection): A connection with TLS on top of another one.
+- [`read(most: Int := 65536): Bytes`](tls.md#connectionread): The bytes that have come, as soon as there are any, and at most so many.
+- [`write(data: String | List)`](tls.md#connectionwrite): Sends all of a text or of bytes.
+- [`finish()`](tls.md#connectionfinish): Says that nothing more will be written.
+- [`waiting(): Bool`](tls.md#connectionwaiting): Whether `read` has an answer without waiting: something has come, or the end.
+- [`close()`](tls.md#connectionclose): Ends it, and the connection below as well.
+- [`tls.client(host: String, options: Dict := {}): clients.Client`](tls.md#client): The engine of a client for the server `host`, with the options of `connect`, for programs that move the bytes themselves.
+- [`tls.start(c, host: String, options: Dict := {}): Connection`](tls.md#start): TLS on top of a connection that is there already, with the options of `connect`.
+- [`tls.connect(host: String, port: Int, options: Dict := {}): Connection`](tls.md#connect): A connection to a port of a host, once it is secure.
+- [`tls.Server(options: Dict)`](tls.md#server): What a server needs for all its connections, with the files read.
+- [`engine(): servers.Server`](tls.md#serverengine): The engine for one client, for programs that move the bytes themselves.
+- [`start(c): Connection`](tls.md#serverstart): The secure connection to a client that came.
+- [`tls.server(options: Dict): Server`](tls.md#server): The settings of a server.
 
 ## std/net
 
