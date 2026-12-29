@@ -115,13 +115,20 @@ emit [1 << 63, -8 >> 1, 3 << 62]        # [-9223372036854775808, -4, -4611686018
 emit 1 << 64                    # ValueError
 ```
 
-**[expressions.numbers]** Between two operands of these operators a Bool counts as 1 or 0, and, where the operator is not `+`, a String that `int()` takes as this Int, or, where the result is a Float anyway (`/`, `**`, another operand that is one), a String that `float()` takes as this Float. *This may change before
-1.0* ([what should change](../production.md#what-should-change-before-10)): write `int(x)`. Everything else that is no number is a TypeError.
+**[expressions.numbers]** For these operators a Bool counts as 1 or 0. Everything else that is no number is a TypeError, also a String with a number in it: `int(x)` and `float(x)` make one of it. `+` with a String [joins](#texts-lists-and-dicts).
 
 ```omg
 ;;;omg
-emit [true + 1, "5" - 2, "3" * 4]       # [2, 3, 12]
-emit [1] * 3                    # TypeError
+emit [true + 1, "5" + 2, int("5") - 2]  # [2, "52", 3]
+emit "5" - 2                    # TypeError
+```
+
+**[expressions.plus]** `+x` is `x * 1`: a number is what it is, and a Bool 1 or 0.
+
+```omg
+;;;omg
+emit [+5, +-2.5, +true]         # [5, -2.5, 1]
+emit +"5"                       # TypeError
 ```
 
 ## Texts, lists and dicts

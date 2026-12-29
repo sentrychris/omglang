@@ -104,7 +104,7 @@ emit [3, 20, 100] == [100, 20, 3]       # false
   `xs[9] ?? 0` take the other value then; only the last step may be missing, as if it were
   `o?.nam`.
 - **`==` compares what is inside**, for lists and dicts too, and never turns a text into a
-  number: `1 == "1"` is false.
+  number: `1 == "1"` is false. No operator does: `"6" / 2` is a TypeError, `int("6") / 2` is 3.0.
 - `and` and `or` give `true` or `false`, not one of the values. For a default there is `??`.
 - `[]` and `{}` count as false, like `0`, `""` and `none`.
 - Whole numbers and those with a fraction are two kinds. Whole ones are exact up to 64 bits.
