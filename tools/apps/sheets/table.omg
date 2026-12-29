@@ -1,0 +1,1242 @@
+;;;omg
+
+# tools/apps/sheets/table.omg
+#
+# The cells of a sheet in the window: what one sees of them, which are selected, and what
+# the mouse and the keyboard do there. What happens to the book is up to `desk`, the
+# window's Desk (desk.omg), which is told
+#
+#     desk.begin(text, mode)        somebody types: "enter" for a new text, "edit" for the old one
+#     desk.finish()                 what is being typed ends. False when it cannot
+#     desk.points()                 may a click name a cell for the formula that is being typed?
+#     desk.point(area, on, columns, rows)     then this is the area; `on` while the button is held
+#     desk.moved()                  another cell, or others, are selected
+#     desk.do(name, ...)            a command: see commands.omg
+#
+# An area is [r0, c0, r1, c1]. All of a column goes to row book.DOWN.
+
+import "../../draw/canvas.omg" as canvas
+import "../../lang/say.omg" as say
+import "../../lib/utf8.omg" as utf8
+import "../../sheet/book.omg" as book
+import "../../sheet/format.omg" as format
+import "../../sheet/grid.omg" as grid
+import "../../sheet/looks.omg" as looks
+import "../../sheet/values.omg" as values
+import "../../ui/core.omg" as core
+import "../../ui/icons.omg" as icons
+import "../../ui/scroll.omg" as scroll
+import "../../ui/theme.omg" as theme
+import "axis.omg" as axis
+import "cells.omg" as cells
+import "heights.omg" as heights
+import "screen.omg" as screen
+
+alloc HEAD := 22                   # how high the names of the columns are
+alloc MORE_ROWS := 40              # that can be seen behind those in use
+alloc MORE_COLUMNS := 12
+alloc EDGE := 4                    # how near to an edge the pointer has to be to take it
+alloc NARROW := 5                  # the least width that dragging gives
+
+# The bars go the way that the sheet does.
+class Bar extends scroll.ScrollBar {
+    proc turned() { return self.flat and self.up.turned }
+}
+
+class Table extends scroll.Rolling {
+    alloc role := "grid"
+    alloc focusable := true
+    alloc plain_keys := true
+    alloc sheet := 0               # the id of the sheet that is shown
+    alloc at := [0, 0]             # the cell that is typed into
+    alloc areas := [[0, 0, 0, 0]]  # what is selected; the last one is the one that grows,
+    alloc from := [0, 0]           # from here
+    alloc to := [0, 0]             # to here
+    alloc back_to := -1            # the column that Enter goes back to after Tab
+    alloc turned := false          # does the sheet run the other way than the window?
+    alloc far := [0, 0]            # how far one has gone, in rows and columns
+    alloc views := none            # of the other sheets
+    alloc rows := none
+    alloc columns := none
+    alloc grab := none             # what the button of the mouse holds: {kind, ...}
+    alloc grab_timer := 0
+    alloc pointer_at := [0, 0]
+    alloc guide := none            # {rows, at, size}: the edge that is being moved
+    alloc drop := none             # the area that something is about to go to
+    alloc marks := []              # [[area, color of the theme], ...]: cells of the formula that is being typed
+    alloc copied := none           # {sheet, area}: what waits to be pasted
+    alloc heads_wide := 40
+    alloc known_size := ""
+    alloc timer := 0
+    alloc under := none            # the part under the pointer, for the shade of a head
+
+    proc init(desk) {
+        super.init()
+        self.desk := desk
+        self.name := say.of("Cells")
+        self.bar := Bar()
+        self.bar_x := core.set(Bar(), {flat: true})
+        self.kids := [self.bar, self.bar_x]
+        self.bar.shown := false
+        self.bar_x.shown := false
+        self.views := {}
+        self.rows := axis.Axis()
+        self.columns := axis.Axis()
+        self.heights := heights.Heights(desk.w)
+        self.painter := cells.Painter(desk.w)
+        self.pen := screen.Pen()
+        self.painter.pen := self.pen
+        self.painter.rows := self.rows
+        self.painter.columns := self.columns
+    }
+
+    # Another book.
+    proc take(w) {
+        self.views := {}
+        self.heights := heights.Heights(w)
+        self.painter.w := w
+        self.painter.by_look := {}
+        self.copied := none
+        self.marks := []
+        self.rows.made := none
+        self.columns.made := none
+        return none
+    }
+
+    # --- where things are ---
+
+    proc about() { return self.desk.w.about_sheet(self.sheet) }
+    proc zoom() { return self.about().zoom / 100.0 }
+    proc head_h() { return theme.px(HEAD) }
+    # The window's x of something `w` wide that is at x, counted from the edge where the sheet begins.
+    proc out(x, w) { return self.turned ? self.x + self.w - x - w : self.x + x }
+    proc view() {
+        alloc b := theme.px(scroll.BAR)
+        alloc w := self.w - self.heads_wide - (self.bar.shown ? b : 0)
+        return [self.out(self.heads_wide, w), self.y + self.head_h(), w, self.h - self.head_h() - (self.bar_x.shown ? b : 0)]
+    }
+    # How much of it the rows and columns that stay take. None do when nothing else would be seen.
+    proc held_h() {
+        alloc h := self.rows.at(self.about().held[0])
+        return h > self.view()[3] * 0.8 ? 0 : h
+    }
+    proc held_w() {
+        alloc w := self.columns.at(self.about().held[1])
+        return w > self.view()[2] * 0.8 ? 0 : w
+    }
+    proc last_row() {
+        alloc n := core.most_of(self.desk.used[0], self.far[0]) + MORE_ROWS
+        return core.least_of(core.most_of(n, 60), book.DOWN + 1)
+    }
+    proc last_column() {
+        alloc n := core.most_of(self.desk.used[1], self.far[1]) + MORE_COLUMNS
+        return core.least_of(core.most_of(n, 26), book.RIGHT + 1)
+    }
+    proc full_h() { return self.rows.at(self.last_row()) }
+    proc full_w() { return self.columns.at(self.last_column()) }
+    proc wide() { return [theme.px(200), theme.px(800)] }
+    proc tall(w) { return [theme.px(120), theme.px(500)] }
+
+    proc arrange() {
+        self.renew()
+        alloc b := theme.px(scroll.BAR)
+        alloc was := [self.bar.shown, self.bar_x.shown]
+        self.bar.shown := true
+        self.bar_x.shown := true
+        if [true, true] != was { self.damage() }
+        alloc v := self.view()
+        self.bar.put(self.out(self.w - b, b), self.y + self.head_h(), b, v[3])
+        self.bar_x.put(self.out(self.heads_wide, v[2]), self.y + self.h - b, v[2], b)
+        self.roll_to(self.top)
+        self.roll_x(self.left)
+        return none
+    }
+    # The sheet may have other rows and columns now. What is at the top stays there.
+    proc renew() {
+        alloc about := self.about()
+        alloc scale := theme.now.scale * self.zoom()
+        self.turned := about.from_right != (self.win != none and self.win.mirrored)
+        self.heights.widths(self.sheet)
+        alloc fh := self.rows.made == none ? 0 : self.held_h()
+        alloc fw := self.columns.made == none ? 0 : self.held_w()
+        alloc r := self.rows.find(self.top + fh)
+        alloc c := self.columns.find(self.left + fw)
+        alloc more_y := self.top + fh - self.rows.at(r)
+        alloc more_x := self.left + fw - self.columns.at(c)
+        alloc more := self.heights.go(self.sheet, r, 12)
+        alloc tall := self.heights.tall(self.sheet)
+        alloc sizes := length(tall) == 0 ? about.heights : {**tall, **about.heights}
+        alloc digits := length(f"{self.last_row()}")
+        alloc wide := core.most_of(theme.px(36), ceil(core.text_width(list_repeat(48, digits), "small")) + theme.px(12))
+        alloc new := wide != self.heads_wide
+        self.heads_wide := wide
+        if self.columns.set(about.width, about.widths, [about.hidden_columns], scale) {
+            new := true
+            self.left := core.most_of(0, self.columns.at(c) + more_x - self.held_w())
+        }
+        if self.rows.set(self.heights.usual(self.sheet), sizes, [about.hidden_rows, about.filtered], scale) {
+            new := true
+            self.top := core.most_of(0, self.rows.at(r) + more_y - self.held_h())
+        }
+        self.painter.set_scale(scale)
+        if new { self.damage() }
+        if more and self.win != none and self.timer == 0 {
+            self.timer := self.win.after(5, proc() {
+                self.timer := 0
+                self.renew()
+                self.roll_to(self.top)
+                self.roll_x(self.left)
+            })
+        }
+        return new
+    }
+    # Another sheet, as it was left.
+    proc show_sheet(id) {
+        if id == self.sheet and self.rows.made != none { return none }
+        self.keep_view()
+        alloc s := self.desk.w.book.sheets[id]
+        self.sheet := id
+        self.rows.made := none
+        self.columns.made := none
+        self.desk.renew_used()
+        self.back_to := -1
+        self.guide := none
+        self.drop := none
+        self.grab := none
+        if has_key(self.views, id) {
+            alloc see := self.views[id]
+            self.at := see.at
+            self.areas := see.areas
+            self.from := see.from
+            self.to := see.to
+            self.far := see.far
+            self.top := 0
+            self.left := 0
+            self.renew()
+            self.top := self.rows.at(see.top[0]) + see.top[2]
+            self.left := self.columns.at(see.top[1]) + see.top[3]
+        } else {
+            self.top := 0
+            self.left := 0
+            self.at := [core.least_of(s.at[0], book.DOWN), core.least_of(s.at[1], book.RIGHT)]
+            self.areas := [self.whole([*self.at, *self.at])]
+            self.from := self.at
+            self.to := self.at
+            self.far := [self.at[0], self.at[1]]
+            self.renew()
+            alloc held := self.about().held
+            if s.top[0] > held[0] { self.top := core.most_of(0, self.rows.at(s.top[0]) - self.rows.at(held[0])) }
+            if s.top[1] > held[1] { self.left := core.most_of(0, self.columns.at(s.top[1]) - self.columns.at(held[1])) }
+        }
+        if self.w > 0 {
+            self.arrange()
+            if not has_key(self.views, id) { self.see(self.at[0], self.at[1]) }
+        }
+        self.damage()
+        return none
+    }
+    proc keep_view() {
+        if self.rows.made == none or self.sheet >= length(self.desk.w.book.sheets) { return none }
+        alloc r := self.rows.find(self.top)
+        alloc c := self.columns.find(self.left)
+        self.views[self.sheet] := {at: self.at, areas: self.areas, from: self.from, to: self.to, far: self.far, top: [r, c, self.top - self.rows.at(r), self.left - self.columns.at(c)]}
+        alloc s := self.desk.w.book.sheets[self.sheet]
+        s.at := self.at
+        s.top := [self.rows.find(self.top + self.held_h()), self.columns.find(self.left + self.held_w())]
+        return none
+    }
+
+    # --- scrolling ---
+
+    # Scroll as little as it takes to see this cell.
+    proc see(r, c) {
+        if self.w == 0 { return none }
+        if r > self.far[0] or c > self.far[1] {
+            self.far := [core.most_of(r, self.far[0]), core.most_of(c, self.far[1])]
+            self.renew()
+        }
+        alloc v := self.view()
+        alloc held := self.about().held
+        if r >= held[0] or self.held_h() == 0 {
+            alloc y := self.rows.at(r)
+            alloc h := core.least_of(self.rows.size(r), v[3] - self.held_h())
+            alloc top := self.top
+            if y + h - top > v[3] { top := y + h - v[3] }
+            if y - top < self.held_h() { top := y - self.held_h() }
+            self.roll_to(top)
+        }
+        if c >= held[1] or self.held_w() == 0 {
+            alloc x := self.columns.at(c)
+            alloc w := core.least_of(self.columns.size(c), v[2] - self.held_w())
+            alloc left := self.left
+            if x + w - left > v[2] { left := x + w - v[2] }
+            if x - left < self.held_w() { left := x - self.held_w() }
+            self.roll_x(left)
+        }
+        return none
+    }
+    proc wheel(turn, x, y) {
+        if (self.win.wheel_held & core.CTRL) != 0 {
+            self.desk.do(turn > 0 ? "zoom in" : "zoom out")
+            return true
+        }
+        alloc want := self.top - turn * theme.px(60)
+        if want + self.view()[3] > self.full_h() and self.last_row() <= book.DOWN {
+            self.far := [self.rows.find(want + self.view()[3]), self.far[1]]
+            self.renew()
+        }
+        self.roll_to(want)
+        self.desk.rolled()
+        return true
+    }
+    proc slide(turn, x, y) {
+        alloc want := self.left + (self.turned ? 0 - turn : turn) * theme.px(60)
+        if want + self.view()[2] > self.full_w() and self.last_column() <= book.RIGHT {
+            self.far := [self.far[0], self.columns.find(want + self.view()[2])]
+            self.renew()
+        }
+        self.roll_x(want)
+        self.desk.rolled()
+        return true
+    }
+    proc roll_to(at) {
+        alloc was := self.top
+        super.roll_to(at)
+        if was != self.top { self.desk.rolled() }
+        return none
+    }
+    proc roll_x(at) {
+        alloc was := self.left
+        super.roll_x(at)
+        if was != self.left { self.desk.rolled() }
+        return none
+    }
+
+    # --- from places to cells and back ---
+
+    # Where a cell or an area is in the window: [x, y, w, h], also where it cannot be seen.
+    proc rect_of(a) {
+        alloc held := self.about().held
+        alloc fh := self.held_h()
+        alloc fw := self.held_w()
+        alloc y0 := self.rows.at(a[0]) - (a[0] < held[0] and fh > 0 ? 0 : self.top)
+        alloc y1 := self.rows.at(a[2] + 1) - (a[2] < held[0] and fh > 0 ? 0 : self.top)
+        alloc x0 := self.columns.at(a[1]) - (a[1] < held[1] and fw > 0 ? 0 : self.left)
+        alloc x1 := self.columns.at(a[3] + 1) - (a[3] < held[1] and fw > 0 ? 0 : self.left)
+        return [self.out(self.heads_wide + x0, x1 - x0), self.y + self.head_h() + y0, x1 - x0, y1 - y0]
+    }
+    # The part of that which can be seen, or none.
+    proc seen_part(a) {
+        alloc [x, y, w, h] := self.rect_of(a)
+        alloc v := self.view()
+        alloc x0 := core.most_of(x, v[0])
+        alloc y0 := core.most_of(y, v[1])
+        alloc x1 := core.least_of(x + w, v[0] + v[2])
+        alloc y1 := core.least_of(y + h, v[1] + v[3])
+        return x1 <= x0 or y1 <= y0 ? none : [x0, y0, x1 - x0, y1 - y0]
+    }
+    # What is under the pointer: {kind, r, c}. The kind is "cell", "column", "row", "all", "column edge",
+    # "row edge", "corner" (the small square that fills cells), "border" (the edge of what is
+    # selected), "choices" (the button of a filter) or "".
+    proc under_pointer(x, y) {
+        alloc lx := self.turned ? self.x + self.w - 1 - x : x - self.x
+        alloc ly := y - self.y - self.head_h()
+        alloc hw := self.heads_wide
+        alloc cx := lx - hw
+        alloc edge := theme.px(EDGE)
+        alloc c := core.least_of(self.columns.find(cx < self.held_w() ? core.most_of(cx, 0) : cx + self.left), book.RIGHT)
+        alloc r := core.least_of(self.rows.find(ly < self.held_h() ? core.most_of(ly, 0) : ly + self.top), book.DOWN)
+        if ly < 0 and cx < 0 { return {kind: "all", r: r, c: c} }
+        if ly < 0 {
+            alloc place := self.rect_of([0, c, 0, c])
+            alloc before := self.turned ? place[0] + place[2] - 1 - x : x - place[0]
+            if place[2] - before <= edge { return {kind: "column edge", r: 0, c: c} }
+            if before < edge and c > 0 { return {kind: "column edge", r: 0, c: self.columns.next(c, -1, book.RIGHT)} }
+            return {kind: "column", r: 0, c: c}
+        }
+        if cx < 0 {
+            alloc place := self.rect_of([r, 0, r, 0])
+            if place[1] + place[3] - y <= edge { return {kind: "row edge", r: r, c: 0} }
+            if y - place[1] < edge and r > 0 { return {kind: "row edge", r: self.rows.next(r, -1, book.DOWN), c: 0} }
+            return {kind: "row", r: r, c: 0}
+        }
+        if not self.desk.points() {
+            if length(self.areas) == 1 {
+                alloc [ax, ay, aw, ah] := self.rect_of(self.areas[0])
+                alloc end := self.turned ? ax : ax + aw
+                if abs(x - end) <= theme.px(5) and abs(y - ay - ah) <= theme.px(5) and self.has_corner() { return {kind: "corner", r: r, c: c} }
+                alloc near := theme.px(3)
+                if x >= ax - near and x < ax + aw + near and y >= ay - near and y < ay + ah + near and (x < ax + near or x >= ax + aw - near or y < ay + near or y >= ay + ah - near) { return {kind: "border", r: r, c: c} }
+            }
+            if self.has_button(r, c) {
+                alloc b := self.button_of(r, c)
+                if x >= b[0] and x < b[0] + b[2] and y >= b[1] and y < b[1] + b[3] { return {kind: "choices", r: r, c: c} }
+            }
+        }
+        return {kind: "cell", r: r, c: c}
+    }
+    proc has_corner() { return not self.desk.is_typing() and self.about().locked == none }
+    # Has it a button to choose what the filter shows?
+    proc has_button(r, c) {
+        alloc f := self.about().filter
+        return f != none and r == f.area[0] and c >= f.area[1] and c <= f.area[3]
+    }
+    proc button_of(r, c) {
+        alloc [x, y, w, h] := self.rect_of([r, c, r, c])
+        alloc s := core.least_of(theme.px(17), core.least_of(h - 2, w - 2))
+        return [self.turned ? x + 1 : x + w - s - 2, y + h - s - 2, s, s]
+    }
+
+    # --- selecting ---
+
+    # An area with all of the merged cells that it touches.
+    proc whole(a) {
+        alloc merges := self.about().merges
+        if length(merges) == 0 { return a }
+        loop true {
+            alloc more := false
+            for m in merges {
+                if book.touch(m, a) and not book.inside(m, a) {
+                    a := [core.least_of(a[0], m[0]), core.least_of(a[1], m[1]), core.most_of(a[2], m[2]), core.most_of(a[3], m[3])]
+                    more := true
+                }
+            }
+            if not more { return a }
+        }
+    }
+    # Select one area. `at` is the cell in it that is typed into.
+    proc select(a, at := none) {
+        self.areas := [a]
+        self.at := at ?? [a[0], a[1]]
+        self.from := self.at
+        self.to := [self.at[0] == a[0] ? a[2] : a[0], self.at[1] == a[1] ? a[3] : a[1]]
+        self.back_to := -1
+        return self.selected()
+    }
+    proc selected() {
+        self.damage()
+        return self.desk.moved()
+    }
+    # To one cell, or with `extend` everything up to it.
+    proc go(r, c, extend) {
+        r := core.most_of(0, core.least_of(r, book.DOWN))
+        c := core.most_of(0, core.least_of(c, book.RIGHT))
+        if extend {
+            self.to := [r, c]
+            self.areas := [*self.areas[:length(self.areas) - 1], self.whole(around(self.from, self.to))]
+        } else {
+            alloc m := self.desk.w.merge_at(self.sheet, r, c)
+            self.at := m == none ? [r, c] : [m[0], m[1]]
+            self.areas := [m ?? [r, c, r, c]]
+            self.from := self.at
+            self.to := self.at
+        }
+        self.see(r, c)
+        return self.selected()
+    }
+    proc current() { return self.areas[length(self.areas) - 1] }
+    # Is it more than one cell (merged ones are one)?
+    proc has_many() {
+        if length(self.areas) > 1 { return true }
+        alloc a := self.areas[0]
+        if a[0] == a[2] and a[1] == a[3] { return false }
+        return self.desk.w.merge_at(self.sheet, self.at[0], self.at[1]) != a
+    }
+    # One step with an arrow, or as far as there is something with `far`.
+    proc step_by(dr, dc, far, extend) {
+        alloc p := extend ? self.to : self.at
+        alloc r := p[0]
+        alloc c := p[1]
+        if far {
+            alloc there := self.jump(r, c, dr, dc)
+            return self.go(there[0], there[1], extend)
+        }
+        # what is merged is left at its other side
+        alloc a := extend ? self.current() : (self.desk.w.merge_at(self.sheet, r, c) ?? [r, c, r, c])
+        if dr != 0 {
+            alloc start := dr > 0 ? a[2] : a[0]
+            if extend and (dr > 0) == (self.to[0] < self.from[0]) { start := self.to[0] }
+            r := self.rows.next(start, dr, book.DOWN)
+        } else {
+            alloc start := dc > 0 ? a[3] : a[1]
+            if extend and (dc > 0) == (self.to[1] < self.from[1]) { start := self.to[1] }
+            c := self.columns.next(start, dc, book.RIGHT)
+        }
+        if extend and dr != 0 and self.current()[0] == 0 and self.current()[2] == book.DOWN { return none }
+        return self.go(r, c, extend)
+    }
+    # Where Ctrl and an arrow go: the end of what is filled, the beginning of the next, or of the sheet.
+    proc jump(r, c, dr, dc) {
+        alloc id := self.sheet
+        alloc ax := dr != 0 ? self.rows : self.columns
+        alloc last := dr != 0 ? book.DOWN : book.RIGHT
+        alloc by := dr + dc
+        alloc end := dr != 0 ? self.desk.used[0] : self.desk.used[1]
+        proc full(k) { return dr != 0 ? grid.value(id, k, c) != none : grid.value(id, r, k) != none }
+        alloc k := dr != 0 ? r : c
+        alloc next := ax.next(k, by, last)
+        if next == k { return [r, c] }
+        if full(k) and full(next) {
+            loop next != k and full(next) {
+                k := next
+                next := ax.next(k, by, last)
+            }
+        } else {
+            k := next
+            loop not full(k) {
+                if by > 0 and k >= end {
+                    k := ax.seen(last, last)
+                    break
+                }
+                next := ax.next(k, by, last)
+                if next == k { break }
+                k := next
+            }
+        }
+        return dr != 0 ? [k, c] : [r, k]
+    }
+    # Tab and Enter: through what is selected if that is more than one cell.
+    proc walk(dr, dc) {
+        if self.has_many() {
+            alloc i := length(self.areas) - 1
+            for k, a in self.areas { if inside_of(self.at, a) { i := k } }
+            alloc a := self.desk.w.clipped(self.sheet, self.areas[i])
+            alloc [r, c] := self.at
+            alloc by := dr + dc
+            loop true {
+                if dr != 0 { r += by } else { c += by }
+                if r > a[2] or r < a[0] {
+                    r := by > 0 ? a[0] : a[2]
+                    c += by
+                }
+                if c > a[3] or c < a[1] {
+                    c := by > 0 ? a[1] : a[3]
+                    r += by
+                }
+                if dr != 0 and c == (by > 0 ? a[1] : a[3]) and r == (by > 0 ? a[0] : a[2]) or dc != 0 and (r > a[2] or r < a[0]) {
+                    # on to the next area
+                    i := (i + by + length(self.areas)) % length(self.areas)
+                    a := self.desk.w.clipped(self.sheet, self.areas[i])
+                    r := by > 0 ? a[0] : a[2]
+                    c := by > 0 ? a[1] : a[3]
+                }
+                alloc m := self.desk.w.merge_at(self.sheet, r, c)
+                if self.rows.size(r) > 0 and self.columns.size(c) > 0 and (m == none or m[0] == r and m[1] == c) or [r, c] == self.at { break }
+            }
+            self.at := [r, c]
+            self.see(r, c)
+            return self.selected()
+        }
+        if dc != 0 {
+            alloc from := self.back_to >= 0 ? self.back_to : self.at[1]
+            self.step_by(0, dc, false, false)
+            self.back_to := from
+            return none
+        }
+        alloc column := self.back_to
+        self.back_to := -1
+        if column >= 0 and dr > 0 { return self.go(self.rows.next(self.at[0], 1, book.DOWN), column, false) }
+        return self.step_by(dr, 0, false, false)
+    }
+    proc select_columns(extend) {
+        alloc a := self.current()
+        return self.set_current([0, a[1], book.DOWN, a[3]])
+    }
+    proc set_current(a) {
+        self.areas := [*self.areas[:length(self.areas) - 1], a]
+        self.back_to := -1
+        return self.selected()
+    }
+    # All that belongs together around the cell, and then the whole sheet.
+    proc select_all() {
+        alloc a := self.desk.region(self.at[0], self.at[1])
+        if a == none or self.areas == [a] or a[0] == a[2] and a[1] == a[3] { a := [0, 0, book.DOWN, book.RIGHT] }
+        self.areas := [a]
+        self.from := [a[0], a[1]]
+        self.to := [a[2], a[3]]
+        self.back_to := -1
+        return self.selected()
+    }
+
+    # --- the keyboard ---
+
+    proc key(name, held) {
+        alloc shift := (held & core.SHIFT) != 0
+        alloc ctrl := (held & core.CTRL) != 0
+        alloc alt := (held & core.ALT) != 0
+        alloc v := self.view()
+        if name == "left" or name == "right" {
+            if alt { return false }
+            self.back_to := -1
+            self.step_by(0, (name == "right") != self.about().from_right ? 1 : -1, ctrl, shift)
+            return true
+        }
+        if name == "up" or name == "down" {
+            if alt {
+                if name == "down" and not ctrl and not shift { return self.desk.do("choices") }
+                return false
+            }
+            self.back_to := -1
+            self.step_by(name == "down" ? 1 : -1, 0, ctrl, shift)
+            return true
+        }
+        if name == "home" and not alt {
+            self.back_to := -1
+            alloc held_now := self.about().held
+            alloc p := shift ? self.to : self.at
+            self.go(ctrl ? self.rows.seen(held_now[0], book.DOWN) : p[0], self.columns.seen(ctrl ? held_now[1] : 0, book.RIGHT), shift)
+            return true
+        }
+        if name == "end" and not alt {
+            self.back_to := -1
+            alloc p := shift ? self.to : self.at
+            if ctrl {
+                self.go(self.desk.used[0] - 1, self.desk.used[1] - 1, shift)
+            } else {
+                alloc c := self.desk.used[1] - 1
+                loop c > 0 and grid.value(self.sheet, p[0], c) == none { c -= 1 }
+                self.go(p[0], c, shift)
+            }
+            return true
+        }
+        if name == "pageup" or name == "pagedown" {
+            alloc by := name == "pagedown" ? 1 : -1
+            if ctrl { return self.desk.do(by > 0 ? "next sheet" : "previous sheet") }
+            self.back_to := -1
+            alloc p := shift ? self.to : self.at
+            if alt {
+                alloc room := v[2] - self.held_w()
+                alloc was := self.columns.at(p[1])
+                alloc c := self.columns.find(core.most_of(0, was + by * room))
+                if c == p[1] { c := self.columns.next(c, by, book.RIGHT) }
+                self.go(p[0], c, shift)
+            } else {
+                alloc room := v[3] - self.held_h()
+                alloc was := self.rows.at(p[0])
+                alloc r := self.rows.find(core.most_of(0, was + by * (room - self.rows.usual)))
+                if r == p[0] { r := self.rows.next(r, by, book.DOWN) }
+                alloc top := self.top
+                self.go(r, p[1], shift)
+                # what one sees moves as far as the cell does
+                self.roll_to(top + self.rows.at(core.least_of(r, book.DOWN)) - was)
+                self.see(self.to[0], self.to[1])
+            }
+            return true
+        }
+        if name == "tab" and not ctrl and not alt {
+            self.walk(0, shift ? -1 : 1)
+            return true
+        }
+        if name == "enter" and not ctrl and not alt {
+            self.walk(shift ? -1 : 1, 0)
+            return true
+        }
+        if name == "space" and (ctrl or shift) and not alt {
+            alloc a := self.current()
+            if ctrl and shift { self.set_current([0, 0, book.DOWN, book.RIGHT]) } elif ctrl { self.set_current([0, a[1], book.DOWN, a[3]]) } else { self.set_current([a[0], 0, a[2], book.RIGHT]) }
+            return true
+        }
+        if name == "backspace" and not alt {
+            if ctrl { self.see(self.at[0], self.at[1]) } else { self.desk.begin("", "enter") }
+            return true
+        }
+        if name == "delete" and held == 0 {
+            self.desk.do("clear")
+            return true
+        }
+        if name == "f2" and held == 0 {
+            self.desk.begin(none, "edit")
+            return true
+        }
+        if name == "escape" and held == 0 { return self.desk.do("let go") }
+        if ctrl and not alt and core.lower(name) == "a" {
+            self.select_all()
+            return true
+        }
+        if name == "space" and held == 0 {
+            self.desk.begin(" ", "enter")
+            return true
+        }
+        if length(utf8.cps(name)) != 1 or ctrl != alt or ctrl and name in ["+", "-", "=", "0"] { return false }
+        self.desk.begin(name, "enter")
+        return true
+    }
+
+    # What an input method writes goes where a text would: into the cell.
+    proc writes() { return self.desk.may_type() }
+    proc hold(cps, caret, parts) { return self.desk.hold(cps, caret, parts) }
+    proc held_spot(at) { return self.desk.held_spot(at) }
+    proc type_in(text) { return self.desk.begin(text, "enter") }
+
+    # --- the mouse ---
+
+    proc press(x, y, button, clicks, held) {
+        alloc p := self.under_pointer(x, y)
+        if button != 1 { return button == 3 }
+        self.pointer_at := [x, y]
+        alloc extend := (held & core.SHIFT) != 0
+        alloc add := (held & core.CTRL) != 0
+        if self.desk.points() and p.kind in ["cell", "column", "row", "column edge", "row edge"] {
+            alloc one := p.kind == "cell" ? self.whole([p.r, p.c, p.r, p.c]) : (p.kind[:3] == "col" ? [0, p.c, book.DOWN, p.c] : [p.r, 0, p.r, book.RIGHT])
+            self.grab := {kind: "point", what: p.kind[:3], from: [p.r, p.c]}
+            self.desk.point(one, true)
+            return true
+        }
+        if not self.desk.finish() { return true }
+        self.win.set_focus(self)
+        if p.kind == "column edge" or p.kind == "row edge" {
+            alloc rows := p.kind == "row edge"
+            alloc k := rows ? p.r : p.c
+            if clicks == 2 {
+                self.desk.do(rows ? "fit rows" : "fit columns", self.lines_with(rows, k))
+                return true
+            }
+            alloc ax := rows ? self.rows : self.columns
+            self.grab := {kind: "size", rows: rows, k: k, size: ax.size(k), start: rows ? y : x, now: ax.size(k)}
+            self.guide := {rows: rows, k: k, size: ax.size(k)}
+            self.damage()
+            return true
+        }
+        if p.kind == "all" {
+            self.areas := [[0, 0, book.DOWN, book.RIGHT]]
+            self.from := [0, 0]
+            self.to := [book.DOWN, book.RIGHT]
+            self.selected()
+            return true
+        }
+        if p.kind == "choices" {
+            self.go(p.r, p.c, false)
+            self.desk.do("choices")
+            return true
+        }
+        if p.kind == "corner" {
+            if clicks == 2 { return self.desk.do("fill down") }
+            self.grab := {kind: "fill", area: self.areas[0], copy: false}
+            return true
+        }
+        if p.kind == "border" and not extend {
+            if clicks == 2 { return self.desk.begin(none, "edit") }
+            alloc cell := [core.most_of(self.areas[0][0], core.least_of(p.r, self.areas[0][2])), core.most_of(self.areas[0][1], core.least_of(p.c, self.areas[0][3]))]
+            self.grab := {kind: "move", area: self.areas[0], from: cell, moved: false, cell: [p.r, p.c]}
+            return true
+        }
+        self.back_to := -1
+        if p.kind == "column" or p.kind == "row" {
+            alloc rows := p.kind == "row"
+            alloc k := rows ? p.r : p.c
+            if extend {
+                alloc other := rows ? self.from[0] : self.from[1]
+                self.set_current(self.whole(rows ? [core.least_of(k, other), 0, core.most_of(k, other), book.RIGHT] : [0, core.least_of(k, other), book.DOWN, core.most_of(k, other)]))
+            } else {
+                alloc a := rows ? [k, 0, k, book.RIGHT] : [0, k, book.DOWN, k]
+                self.areas := add ? [*self.areas, a] : [a]
+                self.at := rows ? [k, self.columns.seen(self.columns.find(self.left + self.held_w()), book.RIGHT)] : [self.rows.seen(self.rows.find(self.top + self.held_h()), book.DOWN), k]
+                self.at := rows ? [k, 0] : [0, k]
+                self.from := self.at
+                self.to := rows ? [k, book.RIGHT] : [book.DOWN, k]
+                self.selected()
+            }
+            self.grab := {kind: p.kind}
+            return true
+        }
+        if clicks == 2 and not extend and not add {
+            self.go(p.r, p.c, false)
+            self.desk.begin(none, "edit")
+            return true
+        }
+        if extend {
+            self.go(p.r, p.c, true)
+        } elif add {
+            alloc m := self.desk.w.merge_at(self.sheet, p.r, p.c)
+            self.at := m == none ? [p.r, p.c] : [m[0], m[1]]
+            self.from := self.at
+            self.to := self.at
+            self.areas := [*self.areas, m ?? [p.r, p.c, p.r, p.c]]
+            self.selected()
+        } else {
+            alloc link := self.desk.link_at(p.r, p.c)
+            self.go(p.r, p.c, false)
+            if link != "" { self.grab := {kind: "cell", link: link} }
+        }
+        if self.grab == none { self.grab := {kind: "cell"} }
+        return true
+    }
+    # The whole columns or rows that are selected, if this one is among them, or it alone.
+    proc lines_with(rows, k) {
+        for a in self.areas {
+            if (rows ? a[1] == 0 and a[3] == book.RIGHT and k >= a[0] and k <= a[2] : a[0] == 0 and a[2] == book.DOWN and k >= a[1] and k <= a[3]) {
+                return [rows ? [b[0], b[2]] : [b[1], b[3]] for b in self.areas if (rows ? b[1] == 0 and b[3] == book.RIGHT : b[0] == 0 and b[2] == book.DOWN)]
+            }
+        }
+        return [[k, k]]
+    }
+    proc drag(x, y) {
+        self.pointer_at := [x, y]
+        alloc g := self.grab
+        if g == none { return none }
+        if g.kind == "size" {
+            alloc by := g.rows ? y - g.start : (self.turned ? g.start - x : x - g.start)
+            alloc size := core.most_of(0, g.size + by)
+            if size != g.now {
+                g.now := size
+                self.guide := {rows: g.rows, k: g.k, size: size}
+                self.damage()
+            }
+            return none
+        }
+        self.drag_on(x, y)
+        # what is held over the edge scrolls
+        alloc v := self.view()
+        alloc over := x < v[0] or y < v[1] or x >= v[0] + v[2] or y >= v[1] + v[3]
+        if over and self.grab_timer == 0 {
+            self.grab_timer := self.win.every(40, proc() { return self.drag_far() })
+        } elif not over and self.grab_timer != 0 {
+            self.win.cancel(self.grab_timer)
+            self.grab_timer := 0
+        }
+        return none
+    }
+    proc drag_far() {
+        alloc [x, y] := self.pointer_at
+        alloc v := self.view()
+        proc way(at, from, to) { return at < from ? at - from : (at >= to ? at - to + 1 : 0) }
+        alloc dy := self.grab != none and self.grab.kind == "column" ? 0 : way(y, v[1], v[1] + v[3])
+        alloc dx := self.grab != none and self.grab.kind == "row" ? 0 : way(x, v[0], v[0] + v[2])
+        if self.turned { dx := 0 - dx }
+        proc some(n) { return n == 0 ? 0 : (n > 0 ? 4 + core.least_of(n, 80) : -4 - core.least_of(0 - n, 80)) }
+        if dy > 0 and self.top + v[3] + some(dy) > self.full_h() and self.last_row() <= book.DOWN { self.far := [self.last_row(), self.far[1]] }
+        if dx > 0 and self.left + v[2] + some(dx) > self.full_w() and self.last_column() <= book.RIGHT { self.far := [self.far[0], self.last_column()] }
+        self.roll_to(self.top + some(dy))
+        self.roll_x(self.left + some(dx))
+        return self.drag_on(x, y)
+    }
+    # The cell nearest to a place in the window, also when that is not over the cells.
+    proc cell_near(x, y) {
+        alloc v := self.view()
+        x := core.most_of(v[0], core.least_of(x, v[0] + v[2] - 1))
+        y := core.most_of(v[1], core.least_of(y, v[1] + v[3] - 1))
+        alloc lx := (self.turned ? self.x + self.w - 1 - x : x - self.x) - self.heads_wide
+        alloc ly := y - v[1]
+        return [core.least_of(self.rows.find(ly < self.held_h() ? ly : ly + self.top), book.DOWN), core.least_of(self.columns.find(lx < self.held_w() ? lx : lx + self.left), book.RIGHT)]
+    }
+    proc drag_on(x, y) {
+        alloc g := self.grab
+        if g == none { return none }
+        alloc [r, c] := self.cell_near(x, y)
+        if g.kind == "point" {
+            if [r, c] == [has_key(g, "r") ? g.r : -1, has_key(g, "c") ? g.c : -1] { return none }
+            g["r"] := r
+            g["c"] := c
+            alloc a := around(g.from, [r, c])
+            self.desk.point(g.what == "col" ? [0, a[1], book.DOWN, a[3]] : (g.what == "row" ? [a[0], 0, a[2], book.RIGHT] : self.whole(a)), true)
+            return none
+        }
+        if g.kind == "cell" {
+            if [r, c] == self.to { return none }
+            if has_key(g, "link") { g.link := "" }
+            self.to := [r, c]
+            return self.set_current(self.whole(around(self.from, self.to)))
+        }
+        if g.kind == "column" or g.kind == "row" {
+            alloc a := around(self.from, [r, c])
+            a := self.whole(g.kind == "column" ? [0, a[1], book.DOWN, a[3]] : [a[0], 0, a[2], book.RIGHT])
+            if a != self.current() { self.set_current(a) }
+            return none
+        }
+        if g.kind == "move" {
+            if [r, c] == g.cell and not g.moved { return none }
+            g.moved := true
+            alloc a := g.area
+            alloc dr := core.most_of(0 - a[0], core.least_of(r - g.from[0], book.DOWN - a[2]))
+            alloc dc := core.most_of(0 - a[1], core.least_of(c - g.from[1], book.RIGHT - a[3]))
+            alloc to := [a[0] + dr, a[1] + dc, a[2] + dr, a[3] + dc]
+            if to != self.drop {
+                self.drop := to
+                self.damage()
+            }
+            return none
+        }
+        if g.kind == "fill" {
+            alloc a := g.area
+            alloc down := r > a[2] ? r - a[2] : (r < a[0] ? a[0] - r : 0)
+            alloc over := c > a[3] ? c - a[3] : (c < a[1] ? a[1] - c : 0)
+            alloc to := none
+            if down > 0 or over > 0 {
+                to := down * self.rows.usual >= over * self.columns.usual ? [core.least_of(a[0], r), a[1], core.most_of(a[2], r), a[3]] : [a[0], core.least_of(a[1], c), a[2], core.most_of(a[3], c)]
+            }
+            if to != self.drop {
+                self.drop := to
+                self.damage()
+            }
+        }
+        return none
+    }
+    proc release(x, y, button) {
+        if self.grab_timer != 0 { self.win.cancel(self.grab_timer) }
+        self.grab_timer := 0
+        alloc g := self.grab
+        alloc drop := self.drop
+        self.grab := none
+        self.drop := none
+        self.guide := none
+        if g == none { return none }
+        self.damage()
+        if g.kind == "point" { return self.desk.point(none, false) }
+        if g.kind == "size" {
+            if g.now != g.size { self.desk.do(g.rows ? "size rows" : "size columns", self.lines_with(g.rows, g.k), g.now / (theme.now.scale * self.zoom())) }
+            return none
+        }
+        if g.kind == "move" {
+            if not g.moved { return self.go(self.cell_near(x, y)[0], self.cell_near(x, y)[1], false) }
+            if drop != none and drop != g.area { return self.desk.do("move to", g.area, drop, self.win.mouse_held) }
+            return none
+        }
+        if g.kind == "fill" and drop != none { return self.desk.do("fill to", g.area, drop, self.win.mouse_held) }
+        if g.kind == "cell" and has_key(g, "link") and g.link != "" { return self.desk.follow(g.link) }
+        return none
+    }
+    proc pointer(x, y) {
+        if self.grab != none and self.grab.kind == "size" { return self.grab.rows ? "size-v" : "size-h" }
+        alloc p := self.under_pointer(x, y)
+        if p.kind == "column edge" { return "size-h" }
+        if p.kind == "row edge" { return "size-v" }
+        if p.kind == "border" { return "move" }
+        if p.kind == "choices" or p.kind == "cell" and self.desk.link_at(p.r, p.c) != "" { return "hand" }
+        return "arrow"
+    }
+    proc moved(x, y) {
+        alloc p := self.under_pointer(x, y)
+        self.desk.over_cell(p.kind == "cell" or p.kind == "choices" ? [p.r, p.c] : none)
+        return none
+    }
+    proc leave() {
+        self.desk.over_cell(none)
+        return super.leave()
+    }
+    proc menu_at(x, y) {
+        alloc p := self.under_pointer(x, y)
+        if not self.desk.finish() { return none }
+        self.win.set_focus(self)
+        alloc inside := false
+        for a in self.areas {
+            if p.kind[:3] == "col" and a[0] == 0 and a[2] == book.DOWN and p.c >= a[1] and p.c <= a[3] { inside := true }
+            if p.kind[:3] == "row" and a[1] == 0 and a[3] == book.RIGHT and p.r >= a[0] and p.r <= a[2] { inside := true }
+            if p.kind[:3] not in ["col", "row"] and inside_of([p.r, p.c], a) { inside := true }
+        }
+        if not inside {
+            if p.kind == "all" { self.select([0, 0, book.DOWN, book.RIGHT]) } elif p.kind[:3] == "col" { self.select([0, p.c, book.DOWN, p.c]) } elif p.kind[:3] == "row" { self.select([p.r, 0, p.r, book.RIGHT]) } else { self.go(p.r, p.c, false) }
+        }
+        return self.desk.menu_here(p.kind)
+    }
+    proc menu_spot() {
+        alloc a := self.seen_part([*self.at, *self.at]) ?? self.view()
+        return [a[0] + theme.px(8), a[1] + a[3]]
+    }
+
+    # --- drawing ---
+
+    # The parts of the sheet that are seen, up to four: [r0, c0, dx, dy, x, y, w, h], the last six
+    # counted from the corner of the widget.
+    proc panes() {
+        alloc v := self.view()
+        alloc hh := self.head_h()
+        alloc hw := self.heads_wide
+        alloc fh := self.held_h()
+        alloc fw := self.held_w()
+        alloc held := self.about().held
+        alloc out := []
+        append(out, [fh > 0 ? held[0] : 0, fw > 0 ? held[1] : 0, hw - self.left, hh - self.top, hw + fw, hh + fh, v[2] - fw, v[3] - fh])
+        if fh > 0 { append(out, [0, fw > 0 ? held[1] : 0, hw - self.left, hh, hw + fw, hh, v[2] - fw, fh]) }
+        if fw > 0 { append(out, [fh > 0 ? held[0] : 0, 0, hw, hh - self.top, hw, hh + fh, fw, v[3] - fh]) }
+        if fh > 0 and fw > 0 { append(out, [0, 0, hw, hh, hw, hh, fw, fh]) }
+        return out
+    }
+    proc paint() {
+        alloc c := theme.color
+        alloc v := self.view()
+        self.pen.base := self.turned ? self.x + self.w : self.x
+        self.pen.turned := self.turned
+        self.painter.id := self.sheet
+        self.painter.set_colors(c.surface & 0xFFFFFF, c.text & 0xFFFFFF, self.about().lines ? c.line & 0xFFFFFF : -1, c.accent & 0xFFFFFF)
+        for p in self.panes() { self.paint_pane(p) }
+        # where what stays ends
+        alloc fh := self.held_h()
+        alloc fw := self.held_w()
+        if fh > 0 { self.pen.fill(0, self.y + self.head_h() + fh - 1, self.heads_wide + v[2], theme.px(1), c.edge) }
+        if fw > 0 { self.pen.fill(self.heads_wide + fw - 1, self.y, theme.px(1), self.head_h() + v[3], c.edge) }
+        self.paint_heads()
+        if self.guide != none { self.paint_guide() }
+        # the corner between the bars
+        alloc b := theme.px(scroll.BAR)
+        self.pen.fill(self.w - b, self.y, b, self.head_h(), c.window)
+        self.pen.fill(0, self.y + self.h - b, self.heads_wide, b, c.window)
+        self.pen.fill(self.heads_wide + v[2], self.y + self.h - b, self.w - self.heads_wide - v[2], b, c.window)
+        self.pen.fill(self.w - b, self.y + self.head_h(), b, v[3], c.window)
+        self.pen.fill(self.heads_wide, self.y + self.h - b, v[2], b, c.window)
+        return none
+    }
+    proc paint_pane(p) {
+        alloc [r0, c0, dx, dy, x, y, w, h] := p
+        if w <= 0 or h <= 0 { return none }
+        alloc back := self.pen.clip(x, self.y + y, w, h)
+        if back == false { return none }
+        # only what is to be drawn again
+        alloc clip := canvas.get_clip()
+        alloc x0 := self.turned ? self.pen.base - clip[2] : clip[0] - self.pen.base
+        alloc x1 := self.turned ? self.pen.base - clip[0] : clip[2] - self.pen.base
+        canvas.fill(clip[0], clip[1], clip[2] - clip[0], clip[3] - clip[1], theme.color.surface)
+        alloc first_c := core.most_of(c0, self.columns.find(x0 - dx))
+        alloc last_c := core.least_of(book.RIGHT, self.columns.find(x1 - 1 - dx))
+        alloc first_r := core.most_of(r0, self.rows.find(clip[1] - self.y - dy))
+        alloc last_r := core.least_of(book.DOWN, self.rows.find(clip[3] - 1 - self.y - dy))
+        if first_c <= last_c and first_r <= last_r {
+            self.painter.paint(first_r, last_r, first_c, last_c, dx, self.y + dy)
+            self.paint_marks(first_r, last_r, first_c, last_c, dx, self.y + dy)
+        }
+        scroll.clip_back(back)
+        return none
+    }
+    # Notes, the buttons of filters, and what is selected.
+    proc paint_marks(r0, r1, c0, c1, dx, dy) {
+        alloc c := theme.color
+        alloc about := self.about()
+        proc box(a) {
+            alloc x := self.columns.at(a[1]) + dx
+            alloc y := self.rows.at(a[0]) + dy
+            return [x, y, self.columns.at(a[3] + 1) + dx - x, self.rows.at(a[2] + 1) + dy - y]
+        }
+        proc framed(a, t, color) {
+            alloc [x, y, w, h] := box(a)
+            if w <= 0 or h <= 0 { return none }
+            alloc o := (t + 1) // 2
+            canvas.frame(self.pen.at(x - o, w + t), y - o, w + t, h + t, t, color)
+            return none
+        }
+        proc shaded(a, color) {
+            alloc [x, y, w, h] := box(a)
+            if w > 0 and h > 0 { canvas.fill(self.pen.at(x, w), y, w, h, color) }
+            return none
+        }
+        if length(about.notes) > 0 {
+            for r in r0..=r1 {
+                if self.rows.size(r) == 0 { continue }
+                for k in c0..=c1 {
+                    if not has_key(about.notes, grid.place(r, k)) { continue }
+                    alloc [x, y, w, h] := box([r, k, r, k])
+                    alloc s := core.least_of(theme.px(7), core.least_of(w, h))
+                    alloc end := self.pen.at(x + w - 1, 0)
+                    alloc by := self.turned ? s : 0 - s
+                    canvas.polygon([end, y, end + by, y, end, y + s], c.danger)
+                }
+            }
+        }
+        if about.filter != none and about.filter.area[0] >= r0 and about.filter.area[0] <= r1 {
+            for k2 in core.most_of(c0, about.filter.area[1])..=core.least_of(c1, about.filter.area[3]) {
+                if self.columns.size(k2) == 0 { continue }
+                alloc b := self.button_of(about.filter.area[0], k2)
+                alloc on := has_key(about.filter.by, k2)
+                canvas.round_rect(b[0], b[1], b[2], b[3], theme.px(3), 0, on ? c.accent : c.raised)
+                canvas.round_rect(b[0], b[1], b[2], b[3], theme.px(3), 1, on ? c.accent : c.edge)
+                alloc s := core.most_of(1, b[2] - theme.px(5))
+                icons.draw(on ? "filter" : "down", b[0] + (b[2] - s) // 2, b[1] + (b[3] - s) // 2, s, on ? c.on_accent : c.text)
+            }
+        }
+        alloc strong := theme.now.strong
+        alloc typing := self.desk.is_typing()
+        if not typing or length(self.marks) == 0 {
+            alloc tint := (strong ? 0x50 : 0x2A) << 24 | c.accent & 0xFFFFFF
+            alloc m := self.desk.w.merge_at(self.sheet, self.at[0], self.at[1]) ?? [*self.at, *self.at]
+            for a in self.areas {
+                if a == m { continue }
+                if book.inside(m, a) {
+                    # all around the cell that is typed into
+                    if m[0] > a[0] { shaded([a[0], a[1], m[0] - 1, a[3]], tint) }
+                    if m[2] < a[2] { shaded([m[2] + 1, a[1], a[2], a[3]], tint) }
+                    if m[1] > a[1] { shaded([m[0], a[1], m[2], m[1] - 1], tint) }
+                    if m[3] < a[3] { shaded([m[0], m[3] + 1, m[2], a[3]], tint) }
+                } else { shaded(a, tint) }
+            }
+            alloc edge := self.focused() or typing ? c.accent : c.edge
+            alloc t := theme.px(strong ? 3 : 2)
+            if length(self.areas) > 1 { framed(m, theme.px(1), edge) } else { framed(self.areas[0], t, edge) }
+            if length(self.areas) == 1 and self.has_corner() {
+                alloc [x, y, w, h] := box(self.areas[0])
+                alloc s := theme.px(6)
+                if w > 0 and h > 0 {
+                    canvas.fill(self.pen.at(x + w - s // 2 - 2, s + 2), y + h - s // 2 - 2, s + 2, s + 2, c.surface)
+                    canvas.fill(self.pen.at(x + w - s // 2 - 1, s), y + h - s // 2 - 1, s, s, edge)
+                }
+            }
+        }
+        for [a2, color] in self.marks {
+            shaded(a2, 0x1C << 24 | c[color] & 0xFFFFFF)
+            framed(a2, theme.px(2), c[color])
+        }
+        if self.copied != none and self.copied.sheet == self.sheet {
+            for a3 in self.copied.areas { self.dashes(box(a3), c.accent) }
+        }
+        if self.drop != none { self.dashes(box(self.drop), c.accent) }
+        return none
+    }
+    proc dashes(b, color) {
+        alloc [x, y, w, h] := b
+        if w <= 0 or h <= 0 { return none }
+        # not longer than what is seen: some are as long as the sheet
+        alloc y0 := core.most_of(y, self.y - 1000)
+        alloc y1 := core.least_of(y + h, self.y + self.h + 1000)
+        alloc x0 := core.most_of(x, -1000)
+        alloc x1 := core.least_of(x + w, self.w + 1000)
+        alloc s := theme.now.scale
+        if y1 > y0 {
+            self.pen.line(x, y0, x, y1, "medium dashed", color, s)
+            self.pen.line(x + w, y0, x + w, y1, "medium dashed", color, s)
+        }
+        if x1 > x0 {
+            self.pen.line(x0, y, x1, y, "medium dashed", color, s)
+            self.pen.line(x0, y + h, x1, y + h, "medium dashed", color, s)
+        }
+        return none
+    }
+    proc paint_heads() {
+        alloc c := theme.color
+        alloc v := self.view()
+        alloc hh := self.head_h()
+        alloc hw := self.heads_wide
+        alloc line := theme.px(1)
+        alloc held := self.about().held
+        alloc fw := self.held_w()
+        alloc fh := self.held_h()
+        proc state(rows, k) {
+            alloc best := 0
+            for a in self.areas {
+                if k < (rows ? a[0] : a[1]) or k > (rows ? a[2] : a[3]) { continue }
+                if rows ? a[1] == 0 and a[3] == book.RIGHT : a[0] == 0 and a[2] == book.DOWN { return 2 }
+                best := 1
+            }
+            return best
+        }
+        proc strip(from, x, w, shift) {
+            if w <= 0 { return none }
+            alloc back := self.pen.clip(x, self.y, w, hh)
+            if back == false { return none }
+            alloc clip := canvas.get_clip()
+            canvas.fill(clip[0], self.y, clip[2] - clip[0], hh, c.head)
+            alloc k := core.most_of(from, self.columns.find(x - shift))
+            loop k <= book.RIGHT {
+                alloc at := self.columns.at(k) + shift
+                alloc wide := self.columns.size(k)
+                if at >= x + w { break }
+                if wide > 0 {
+                    alloc s := state(false, k)
+                    if s > 0 { self.pen.fill(at, self.y, wide, hh, s == 2 ? c.accent : c.pick) }
+                    core.text_in(utf8.cps(values.column_name(k)), "small", self.pen.at(at, wide), self.y, wide, hh, "center", s == 2 ? c.on_accent : c.text)
+                    alloc after := k < book.RIGHT and self.columns.size(k + 1) == 0
+                    self.pen.fill(at + wide - (after ? line * 2 : line), self.y, after ? line * 2 : line, hh, after or theme.now.strong ? c.edge : c.line)
+                }
+                k := wide > 0 ? k + 1 : self.columns.find(at - shift)
+            }
+            self.pen.fill(x, self.y + hh - line, w, line, theme.now.strong ? c.edge : c.line)
+            scroll.clip_back(back)
+            return none
+        }
+        proc side(from, y, h, shift) {
+            if h <= 0 { return none }
+            alloc back := self.pen.clip(0, self.y + y, hw, h)
+            if back == false { return none }
+            alloc clip := canvas.get_clip()
+            self.pen.fill(0, clip[1], hw, clip[3] - clip[1], c.head)
+            alloc k := core.most_of(from, self.rows.find(clip[1] - self.y - shift))
+            alloc small := theme.font("small")
+            loop k <= book.DOWN {
+                alloc at := self.rows.at(k) + shift + self.y
+                alloc tall := self.rows.size(k)
+                if at >= clip[3] { break }
+                if tall > 0 {
+                    alloc s := state(true, k)
+                    if s > 0 { self.pen.fill(0, at, hw, tall, s == 2 ? c.accent : c.pick) }
+                    if tall >= small.asc { core.text_in(utf8.cps(f"{k + 1}"), "small", self.pen.at(0, hw), at, hw, tall, "center", s == 2 ? c.on_accent : c.text) }
+                    alloc after := k < book.DOWN and self.rows.size(k + 1) == 0
+                    self.pen.fill(0, at + tall - (after ? line * 2 : line), hw, after ? line * 2 : line, after or theme.now.strong ? c.edge : c.line)
+                }
+                k := tall > 0 ? k + 1 : self.rows.find(at - shift - self.y)
+            }
+            self.pen.fill(hw - line, clip[1], line, clip[3] - clip[1], theme.now.strong ? c.edge : c.line)
+            scroll.clip_back(back)
+            return none
+        }
+        strip(fw > 0 ? held[1] : 0, hw + fw, v[2] - fw, hw - self.left)
+        if fw > 0 { strip(0, hw, fw, hw) }
+        side(fh > 0 ? held[0] : 0, hh + fh, v[3] - fh, hh - self.top)
+        if fh > 0 { side(0, hh, fh, hh) }
+        self.pen.fill(0, self.y, hw, hh, c.head)
+        self.pen.fill(0, self.y + hh - line, hw, line, c.edge)
+        self.pen.fill(hw - line, self.y, line, hh, c.edge)
+        return none
+    }
+    # The edge of a row or a column while it is held, and how large it would be.
+    proc paint_guide() {
+        alloc g := self.guide
+        alloc c := theme.color
+        alloc v := self.view()
+        alloc [x, y, w, h] := self.rect_of(g.rows ? [g.k, 0, g.k, 0] : [0, g.k, 0, g.k])
+        alloc t := theme.px(1)
+        alloc place := [0, 0]
+        if g.rows {
+            canvas.fill(self.x, y + g.size, self.w, t, c.accent)
+            place := [self.out(self.heads_wide + theme.px(6), theme.px(90)), y + g.size + theme.px(4)]
+        } else {
+            canvas.fill(self.turned ? x + w - g.size : x + g.size, self.y, t, self.h, c.accent)
+            place := [(self.turned ? x + w - g.size - theme.px(96) : x + g.size + theme.px(6)), self.y + self.head_h() + theme.px(4)]
+        }
+        alloc says := say.number(round(g.size / (theme.now.scale * self.zoom())))
+        alloc cps := utf8.cps(says)
+        alloc wide := core.text_width(cps, "small") + theme.px(12)
+        canvas.round_rect(place[0], place[1], wide, theme.px(20), theme.px(4), 0, c.tip)
+        core.text_in(cps, "small", place[0] + theme.px(6), place[1], wide, theme.px(20), "start", c.on_tip)
+        return none
+    }
+
+    # --- for a screen reader ---
+
+    proc label() { return self.desk.w.about_sheet(self.sheet).name }
+    proc cell(name) { return {role: "cell", name: name, value: "", states: [], rect: [0, 0, 0, 0], kids: []} }
+    proc here() {
+        alloc [r, c] := self.at
+        alloc more := self.desk.about_cell(r, c)
+        alloc a := self.has_many() ? [self.cell(say.fill("{1} is selected", [list_join([area_name(b) for b in self.areas], ", ")]))] : []
+        return {role: "row", name: self.desk.shown(r, c), value: "", states: ["selected"], rect: self.seen_part([r, c, r, c]) ?? self.view(), at: 0, of: 0,
+            kids: [self.cell(values.cell_name(r, c)), *[self.cell(m) for m in more], *a]}
+    }
+    proc states() { return self.desk.can_change() ? [] : ["readonly"] }
+    # The rows that can be seen, with what is in them.
+    proc parts() {
+        alloc out := []
+        if self.w == 0 { return out }
+        alloc p := self.panes()[0]
+        alloc r := core.most_of(p[0], self.rows.find(p[5] - p[3]))
+        alloc end := self.rows.find(p[5] + p[7] - 1 - p[3])
+        alloc c0 := core.most_of(p[1], self.columns.find(p[4] - p[2]))
+        alloc c1 := core.least_of(self.desk.used[1] - 1, self.columns.find(p[4] + p[6] - 1 - p[2]))
+        alloc rows := [*[k for k in 0..(self.held_h() > 0 ? self.about().held[0] : 0)], *[k2 for k2 in r..=core.least_of(end, self.desk.used[0] - 1)]]
+        for k3 in rows {
+            if self.rows.size(k3) == 0 { continue }
+            alloc list := []
+            for c in c0..=c1 {
+                alloc t := self.desk.shown(k3, c)
+                if t != "" and self.columns.size(c) > 0 { append(list, self.cell(f"{values.cell_name(k3, c)} {t}")) }
+            }
+            if length(list) > 0 { append(out, {role: "row", name: f"{k3 + 1}", value: "", states: [], rect: self.rect_of([k3, c0, k3, c0]), kids: list}) }
+        }
+        return out
+    }
+    proc spot() { return self.seen_part(self.desk.w.merge_at(self.sheet, self.at[0], self.at[1]) ?? [*self.at, *self.at]) ?? self.view() }
+}
+
+proc around(a, b) { return [core.least_of(a[0], b[0]), core.least_of(a[1], b[1]), core.most_of(a[0], b[0]), core.most_of(a[1], b[1])] }
+proc inside_of(p, a) { return p[0] >= a[0] and p[0] <= a[2] and p[1] >= a[1] and p[1] <= a[3] }
+# "B2:C7", "B:C", "2:5"
+proc area_name(a) {
+    if a[0] == 0 and a[2] == book.DOWN and not (a[1] == 0 and a[3] == book.RIGHT) { return f"{values.column_name(a[1])}:{values.column_name(a[3])}" }
+    if a[1] == 0 and a[3] == book.RIGHT { return f"{a[0] + 1}:{a[2] + 1}" }
+    return a[0] == a[2] and a[1] == a[3] ? values.cell_name(a[0], a[1]) : values.area_name(a[0], a[1], a[2], a[3])
+}
