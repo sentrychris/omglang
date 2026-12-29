@@ -11404,6 +11404,9 @@ static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
 
 enum {
     OMG_CB_POOL_GP = 0,
+#if !defined(_WIN32)
+    OMG_CB_POOL_FP,          /* gives a number with a fraction */
+#endif
     OMG_CB_POOL_F64_0,
     OMG_CB_POOL_F32_0,
     OMG_CB_POOL_F64_GP,
@@ -11445,8 +11448,10 @@ typedef struct {
 } OmgFfiCbCallArgs;
 
 static OmgFfiCbSlot omg_ffi_cb_table[OMG_FFI_CB_MAX];
+#if defined(_WIN32)
 /* Maps (pool_kind, pool_idx) -> (slot_idx + 1), 0 means unused. */
 static uint8_t omg_ffi_fp_pool_slot[OMG_CB_POOL_COUNT][OMG_FFI_FP_POOL_MAX];
+#endif
 
 static OMG_NOINLINE void omg_ffi_cb_exec_inner(
     int slot_idx, Value fn_keep, uint8_t ret_kind, uint8_t argc,
@@ -11623,6 +11628,57 @@ static void omg_ffi_cb_invoke(
     omg_dec(fn_keep);
 }
 
+#if !defined(_WIN32)
+/* On x86-64 and 64-bit ARM (and RISC-V) the first six arguments that are whole numbers or
+ * addresses come in registers of their own, and so do the first six with a fraction,
+ * whatever order they stand in. So two kinds of trampoline take every signature: one
+ * that gives a whole number, and one that gives a fraction. */
+static void omg_ffi_cb_from_registers(
+    int slot_idx, const int64_t gp[6], const double fp[6], int64_t *out_gp, double *out_fp
+) {
+    const OmgFfiCbSlot *slot = &omg_ffi_cb_table[slot_idx];
+    uint8_t ret_kind = slot->ret_kind;
+    OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca));
+    int g = 0, f = 0;
+    for (int i = 0; i < (int)slot->argc; i++) {
+        if (slot->arg_kinds[i] == OMG_FFI_F64) {
+            ca.f64[i] = fp[f++];
+        } else if (slot->arg_kinds[i] == OMG_FFI_F32) {
+            uint64_t whole; uint32_t low;             /* the lower half of its register */
+            memcpy(&whole, &fp[f++], 8);
+            low = (uint32_t)whole;
+            memcpy(&ca.f32[i], &low, 4);
+        } else {
+            ca.gp[i] = gp[g++];
+        }
+    }
+    float rf = 0.0f;
+    omg_ffi_cb_invoke(slot_idx, &ca, out_gp, out_fp, &rf);
+    if (ret_kind == OMG_FFI_F32) {
+        uint32_t low; uint64_t whole;
+        memcpy(&low, &rf, 4);
+        whole = 0xFFFFFFFF00000000ULL | low;          /* RISC-V wants the ones */
+        memcpy(out_fp, &whole, 8);
+    }
+}
+
+#define OMG_CB_TAKES \
+    int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, \
+    double d0, double d1, double d2, double d3, double d4, double d5
+#define OMG_DEF_CB_GP(N) \
+    static int64_t omg_ffi_cb_gp_##N(OMG_CB_TAKES) { \
+        int64_t gp[6] = {a0, a1, a2, a3, a4, a5}; double fp[6] = {d0, d1, d2, d3, d4, d5}; \
+        int64_t rg = 0; double rd = 0.0; \
+        omg_ffi_cb_from_registers((N), gp, fp, &rg, &rd); \
+        return rg; \
+    } \
+    static double omg_ffi_cb_fp_##N(OMG_CB_TAKES) { \
+        int64_t gp[6] = {a0, a1, a2, a3, a4, a5}; double fp[6] = {d0, d1, d2, d3, d4, d5}; \
+        int64_t rg = 0; double rd = 0.0; \
+        omg_ffi_cb_from_registers((N), gp, fp, &rg, &rd); \
+        return rd; \
+    }
+#else
 /* 64 universal GP/ptr/str/void C trampolines. */
 #define OMG_DEF_CB_GP(N) \
     static int64_t omg_ffi_cb_gp_##N(int64_t a0, int64_t a1, int64_t a2, \
@@ -11634,10 +11690,7 @@ static void omg_ffi_cb_invoke(
         omg_ffi_cb_invoke((N), &ca, &rg, &rd, &rf); \
         return rg; \
     }
-
-#define OMG_DEF_CB_GP_8(B) \
-    OMG_DEF_CB_GP(B##0) OMG_DEF_CB_GP(B##1) OMG_DEF_CB_GP(B##2) OMG_DEF_CB_GP(B##3) \
-    OMG_DEF_CB_GP(B##4) OMG_DEF_CB_GP(B##5) OMG_DEF_CB_GP(B##6) OMG_DEF_CB_GP(B##7)
+#endif
 
 OMG_DEF_CB_GP(0)  OMG_DEF_CB_GP(1)  OMG_DEF_CB_GP(2)  OMG_DEF_CB_GP(3)
 OMG_DEF_CB_GP(4)  OMG_DEF_CB_GP(5)  OMG_DEF_CB_GP(6)  OMG_DEF_CB_GP(7)
@@ -11655,10 +11708,12 @@ OMG_DEF_CB_GP(48) OMG_DEF_CB_GP(49) OMG_DEF_CB_GP(50) OMG_DEF_CB_GP(51)
 OMG_DEF_CB_GP(52) OMG_DEF_CB_GP(53) OMG_DEF_CB_GP(54) OMG_DEF_CB_GP(55)
 OMG_DEF_CB_GP(56) OMG_DEF_CB_GP(57) OMG_DEF_CB_GP(58) OMG_DEF_CB_GP(59)
 OMG_DEF_CB_GP(60) OMG_DEF_CB_GP(61) OMG_DEF_CB_GP(62) OMG_DEF_CB_GP(63)
-#undef OMG_DEF_CB_GP_8
 #undef OMG_DEF_CB_GP
 
-/* Dedicated pure-ISO-C floating-point callback trampoline pools (8 slots each). */
+#if defined(_WIN32)
+/* Windows passes an argument in the register of its place, and which of the two that is
+ * depends on its kind: so there is a trampoline for each signature that is wanted often.
+ * Dedicated pure-ISO-C floating-point callback trampoline pools (8 slots each). */
 #define OMG_CB_8(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
 
 #define OMG_DEF_F64_0(I) \
@@ -11865,6 +11920,8 @@ OMG_CB_8(OMG_DEF_F64_GP_F64_F32)
         default: return 0; \
     }
 
+#endif
+
 static uintptr_t omg_ffi_cb_get_tramp(int pool, int idx) {
     if (pool == OMG_CB_POOL_GP) {
         switch (idx) {
@@ -11903,6 +11960,21 @@ static uintptr_t omg_ffi_cb_get_tramp(int pool, int idx) {
             default: return 0;
         }
     }
+#if !defined(_WIN32)
+#define OMG_CB_FP_8(A, B, C, D, E, F, G, H) \
+        (uintptr_t)&omg_ffi_cb_fp_##A, (uintptr_t)&omg_ffi_cb_fp_##B, (uintptr_t)&omg_ffi_cb_fp_##C, \
+        (uintptr_t)&omg_ffi_cb_fp_##D, (uintptr_t)&omg_ffi_cb_fp_##E, (uintptr_t)&omg_ffi_cb_fp_##F, \
+        (uintptr_t)&omg_ffi_cb_fp_##G, (uintptr_t)&omg_ffi_cb_fp_##H
+    static const uintptr_t fractions[OMG_FFI_CB_MAX] = {
+        OMG_CB_FP_8(0, 1, 2, 3, 4, 5, 6, 7), OMG_CB_FP_8(8, 9, 10, 11, 12, 13, 14, 15),
+        OMG_CB_FP_8(16, 17, 18, 19, 20, 21, 22, 23), OMG_CB_FP_8(24, 25, 26, 27, 28, 29, 30, 31),
+        OMG_CB_FP_8(32, 33, 34, 35, 36, 37, 38, 39), OMG_CB_FP_8(40, 41, 42, 43, 44, 45, 46, 47),
+        OMG_CB_FP_8(48, 49, 50, 51, 52, 53, 54, 55), OMG_CB_FP_8(56, 57, 58, 59, 60, 61, 62, 63)
+    };
+#undef OMG_CB_FP_8
+    return fractions[idx];
+}
+#else
     switch (pool) {
         case OMG_CB_POOL_F64_0:           OMG_CB_PICK8(omg_cb_f64_0_, idx)
         case OMG_CB_POOL_F32_0:           OMG_CB_PICK8(omg_cb_f32_0_, idx)
@@ -11927,12 +11999,17 @@ static uintptr_t omg_ffi_cb_get_tramp(int pool, int idx) {
     }
 }
 #undef OMG_CB_PICK8
+#endif
 
 static int omg_ffi_is_fp_ty(int t) {
     return t == OMG_FFI_F32 || t == OMG_FFI_F64;
 }
 
 static int omg_ffi_cb_select_pool(int ret_ty, int argc, const int arg_tys[6]) {
+#if !defined(_WIN32)
+    (void)argc; (void)arg_tys;
+    return omg_ffi_is_fp_ty(ret_ty) ? OMG_CB_POOL_FP : OMG_CB_POOL_GP;
+#else
     int any_fp = omg_ffi_is_fp_ty(ret_ty);
     for (int i = 0; i < argc; i++) {
         if (omg_ffi_is_fp_ty(arg_tys[i])) any_fp = 1;
@@ -11974,6 +12051,7 @@ static int omg_ffi_cb_select_pool(int ret_ty, int argc, const int arg_tys[6]) {
     if (argc == 1 && arg_tys[0] == OMG_FFI_F32) return OMG_CB_POOL_GP_F32;
     if (argc == 2 && arg_tys[0] == OMG_FFI_F32 && arg_tys[1] == OMG_FFI_F32) return OMG_CB_POOL_GP_F32_F32;
     return -1;
+#endif
 }
 
 static Value omg_builtin_ffi_callback(Value sig, Value fn) {
@@ -12051,6 +12129,7 @@ static Value omg_builtin_ffi_callback(Value sig, Value fn) {
     }
 
     int pool_idx = slot_idx;
+#if defined(_WIN32)
     if (pool != OMG_CB_POOL_GP) {
         pool_idx = -1;
         for (int i = 0; i < OMG_FFI_FP_POOL_MAX; i++) {
@@ -12063,6 +12142,7 @@ static Value omg_builtin_ffi_callback(Value sig, Value fn) {
             omg_panic("ValueError", "ffi_callback: floating-point callback pool is full");
         }
     }
+#endif
 
     uintptr_t tramp = omg_ffi_cb_get_tramp(pool, pool_idx);
     if (tramp == 0) {
@@ -12080,9 +12160,11 @@ static Value omg_builtin_ffi_callback(Value sig, Value fn) {
     slot->pool_idx = (uint8_t)pool_idx;
     slot->tramp_addr = tramp;
     slot->ret_str_buf = NULL;
+#if defined(_WIN32)
     if (pool != OMG_CB_POOL_GP) {
         omg_ffi_fp_pool_slot[pool][pool_idx] = (uint8_t)(slot_idx + 1);
     }
+#endif
     return omg_int((int64_t)tramp);
 }
 
@@ -12099,9 +12181,11 @@ static Value omg_builtin_ffi_callback_free(Value ptr) {
         if (slot->used && slot->tramp_addr == target) {
             Value saved_fn = slot->fn;
             char *saved_str = slot->ret_str_buf;
+#if defined(_WIN32)
             if (slot->pool_kind != OMG_CB_POOL_GP) {
                 omg_ffi_fp_pool_slot[slot->pool_kind][slot->pool_idx] = 0;
             }
+#endif
             slot->used = 0;
             slot->fn = omg_none();
             slot->tramp_addr = 0;
