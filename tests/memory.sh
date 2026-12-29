@@ -95,6 +95,22 @@ assert_eq "and values that hold each other, changed at random" "[208510, 759, 34
 "$MEM_W/right/$MEM_EXE" --build tests/regression/random_objects.omg "$MEM_W/one/objects" >/dev/null 2>&1
 assert_eq "and objects and classes" "[47919, 1014, 60]" "$("$MEM_W/one/objects" 5 100000 2>&1 | tr -d '\r')"
 
+if [ "$(uname -s)" = Linux ]; then
+    # The program keeps a block of 40 million bytes for the next one of that size. Under
+    # a limit of 140 million there is only room for the last one when that goes back.
+    section "What a program keeps goes back before memory is short"
+    cat > "$TMPDIR_TEST/mem_limit.omg" <<'OMG'
+for i in 0..6 {
+    alloc x := bytes_repeat(i, 40000000)
+    x := none
+}
+alloc last := bytes_repeat(2, 100000000)
+emit length(last)
+OMG
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/mem_limit.omg" "$MEM_W/one/limit" >/dev/null 2>&1
+    assert_eq "one of 100 million bytes after some of 40 million" 100000000 "$( (ulimit -v 140000; "$MEM_W/one/limit") 2>&1)"
+fi
+
 section "The compiler looks after its memory"
 mkdir -p "$MEM_W/omg"
 cp -r "$MEM_W/right/x64" "$MEM_W/right/std" "$MEM_W/omg/"
