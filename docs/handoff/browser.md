@@ -1,6 +1,6 @@
 # The browser: where this work stands
 
-Written on 2026-12-26, when the work went to other hands. It covers
+As of 2026-12-26. It covers
 `tools/browser`, its tests, `tools/lib/keep.omg` and the parts of `tools/draw`
 that were made for it (`svg`, `path`, `layer`, `gradients`, `shadows`,
 `filters`, `round`, `colors`). How it works stands in

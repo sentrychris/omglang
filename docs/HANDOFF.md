@@ -1,36 +1,32 @@
 # Handoff
 
-For whoever goes on with OMG and OMG OS after 2026-12-26: a person, or a
+For whoever works on OMG and OMG OS, from today or in a year: a person, or a
 coding agent of any make. You need this repository and nothing else.
 
-Until that day the work was done by about a dozen agents at once, each
-with a part of its own. They stopped at a stable state, not at the end of
-the work: everything they finished is on `main`, and the few things that
-are not have a [list of their own](#what-is-not-on-main).
+The work goes on. About a dozen agents do it at once, each with a part of its
+own, and each may be replaced on any day by one that knows nothing. So this page
+and the [pages for each part](handoff/README.md) belong to the work: whoever
+changes a part changes its page in the same pull request. What is finished is on
+`main`, and the few things that are not have a
+[list of their own](#what-is-not-on-main).
 
-**Written 2026-12-26, on the day of version
-[0.2.0](https://github.com/sentrychris/omglang/releases/tag/v0.2.0)**, the first
-one that was published. What was mended after it stands in [CHANGELOG.md](../CHANGELOG.md) under
-"Unreleased". Start at the top of the [backlog](../BACKLOG.md) and
-check the [open pull requests](https://github.com/sentrychris/omglang/pulls)
-before taking a lane.
+**State of 2026-12-29.** [0.2.0](https://github.com/sentrychris/omglang/releases/tag/v0.2.0)
+of 2026-12-26 is the first version that was published, and the only one so far.
+Since then, on `main`:
 
-**2026-12-27.** The handover [run on `8d1ba893e`](https://github.com/sentrychris/omglang/actions/runs/52018309886)
-passed on its second attempt. For a failure on a different host, see the
-[test setup](../tests/README.md#running) and the [kernel comparisons](handoff/kernel.md).
-For the work since then see [errors in the standard library](handoff/language.md),
-[sleep, the lock screen and crash notices](handoff/desktop-and-commands.md) and
-[unplugging a phone](handoff/disks-and-devices.md). The network suite now
-checks [both directions of the web connection](handoff/network.md#the-browser-in-the-guest)
-in QEMU, including the browser itself.
-Investigate [the OMGFS warning at startup](handoff/disks-and-devices.md#a-damaged-tree-at-startup)
-first in the kernel lane (K54). It happened once in QEMU and remains unexplained.
+- [One laptop](handoff/disks-and-devices.md#the-first-laptop) has OMG OS on its
+  disk, with its [touchpad](../tools/touchpad/README.md) and its
+  [Wi-Fi](handoff/network.md).
+- [Sleep locks the screen, and a crash says so on the desktop](handoff/desktop-and-commands.md).
+- [Errors of the standard library have kinds](handoff/language.md), which changes
+  what a handler may expect.
+- The network suite opens a page over HTTPS
+  [with the browser on OMG OS](handoff/network.md#the-browser-in-the-guest), in QEMU.
+- [A warning about a damaged tree](handoff/disks-and-devices.md#a-damaged-tree-at-startup)
+  came once at the start, in QEMU, and is not explained (K54).
 
-After the handoff, L44 put the error kinds of ADR 42 to use in the
-standard library and the tools. See [the language handoff](handoff/language.md)
-for the change to handlers and the next work. L45 covers [sampling a library
-on macOS](handoff/language.md#profiling-on-macos). The release tag still
-points to the earlier code.
+The rest is in [CHANGELOG.md](../CHANGELOG.md) under "Unreleased". What to do next
+is at the top of the [backlog](../BACKLOG.md), with who does what now.
 
 ## Start here
 
@@ -97,11 +93,9 @@ that comes out in QEMU.
 - `OMG_NATIVE=/path/to/omg` lets the suites use another compiler. The
   suites for OMG OS use `bin/` of the tree they are in.
 - CI runs on pull requests: about 15 minutes for Linux and OMG OS, 25 for Windows;
-  macOS takes 20 and often waits for a machine first. The rule so far: a change goes in when
+  macOS takes 20 and often waits for a machine first. A change goes in when
   somebody read it, it is rebased on `main`, and CI is green on that
-  version. The maintainer allowed one exception, for the last pull request
-  before 0.2.0: its files had passed as a whole, so the repeat after the
-  merge before it was left out.
+  version, [one after the other by their numbers](../AGENTS.md#starting-work).
 - [docs/agents/releasing.md](agents/releasing.md) has the steps for a
   release. Pushing a tag `vX.Y.Z` publishes, so it is for the maintainer to
   say when.
@@ -147,10 +141,10 @@ that comes out in QEMU.
 | The same for the network, beside Linux | `claude/net-workbench-17982891247877`, in `tests/workbench/network/` | As above |
 
 The other branches named `claude/...` are what pull requests were made from,
-or older copies of it. Their commits were compared by subject with `main`:
-nothing is missing. Branches that nobody touched since November 2026 are from
-before this work and were not looked at. Nothing was deleted; that is for the
-maintainer.
+or older copies of it. On 2026-12-26 their commits were compared by subject with
+`main`: nothing was missing. Branches that nobody touched since November 2026
+are from before this work and were not looked at. Nothing was deleted; that is
+for the maintainer.
 
 ## Ways of working that paid off
 

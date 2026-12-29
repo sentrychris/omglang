@@ -1,6 +1,6 @@
 # Languages, accessibility and packages: where this work stands
 
-Written on 2026-12-26, when the work went to other hands. It covers text in
+As of 2026-12-26. It covers text in
 every direction, the screen reader and its voice, Braille displays, input
 methods, the desktop in 19 languages including English, the help window, and packages with the
 Software program. How each part works stands in its own guide; this page has
