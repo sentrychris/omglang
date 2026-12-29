@@ -258,7 +258,7 @@ ost_stops() {
     ost_tell "sendkey ret"
     ost_wait "By itself it does" 3
     assert_contains "after two such tries it does not start by itself" "By itself it does 3 after 60 seconds" "$(ost_tail)"
-    assert_contains "the second had less" "with the options guest=002 cpus=1 disks=off net=off sound=off selftest=none fault=panic" "$(ost_read "$n" /REPORT/002/LAST-LOG.TXT)"
+    assert_contains "the second had less" "with the options guest=002 cpus=1 disks=off net=off sound=off idle=hlt selftest=none fault=panic" "$(ost_read "$n" /REPORT/002/LAST-LOG.TXT)"
     ost_tell "sendkey 3"
     sleep 2
     ost_stop
