@@ -7037,14 +7037,21 @@ static int omg_signal_number(const OmgStr *s, const char *what) {
     return -1;
 }
 
-/* How often the program was asked to stop: Ctrl-C and SIGTERM. */
+/* How often the program was asked to stop: Ctrl-C and SIGTERM, and on Windows
+ * that the console is closed, the user logs off or it shuts down. */
 #ifdef _WIN32
 static volatile LONG omg_interrupt_count = 0;       /* counted on a thread of its own */
 static int omg_interrupt_armed = 0;
 
+static volatile LONG omg_end_count = 0;             /* those of them that were no keys */
+
+/* After Ctrl-C and Ctrl-Break the program goes on. When the console is closed,
+ * the user logs off or Windows shuts down, it is ended as soon as this is
+ * back, so there it waits: the program has five seconds to end by itself. */
 static BOOL WINAPI omg_on_ctrl(DWORD kind) {
-    (void)kind;
+    if (kind > CTRL_BREAK_EVENT) InterlockedIncrement(&omg_end_count);
     InterlockedIncrement(&omg_interrupt_count);
+    if (kind > CTRL_BREAK_EVENT) Sleep(INFINITE);
     return TRUE;
 }
 #else
@@ -7223,10 +7230,11 @@ static Value omg_builtin_signal_action2(Value name, Value how) {
 static Value omg_builtin_signals_seen(void) {
     Value out = omg_list_new();
 #ifdef _WIN32
-    static LONG told = 0;               /* Ctrl-C is the only one that is counted */
-    LONG count = omg_interrupt_count;
-    if (count != told) omg_list_push(out.v.l, omg_str("INT"));
-    told = count;
+    static LONG keys_told = 0, ends_told = 0;           /* Ctrl-C, and the end of the console */
+    LONG keys = omg_interrupt_count, ends = omg_end_count;
+    keys -= ends;                       /* for a moment there may seem to be one less */
+    if (keys > keys_told) { keys_told = keys; omg_list_push(out.v.l, omg_str("INT")); }
+    if (ends > ends_told) { ends_told = ends; omg_list_push(out.v.l, omg_str("TERM")); }
 #else
     omg_sig_collect();
     for (int sig = 1; sig < OMG_SIGNALS; sig++) {
