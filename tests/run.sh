@@ -66,6 +66,7 @@ BESIDE=(
     audio
     ui
     edit
+    lsp
     term
     files
     settings
