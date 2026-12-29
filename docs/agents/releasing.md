@@ -15,12 +15,12 @@ only when the maintainer has said so for this version.
 
 | File | For |
 | ---- | --- |
-| `omg-VERSION-linux-x64.tar.gz` | Linux x86-64: `bin/omg`, [`omg-pkg`](../13-packages.md), the runtime and standard library they need beside them, the examples |
-| `omg-VERSION-linux-arm64.tar.gz` | Linux on 64-bit ARM: the same |
-| `omg-VERSION-macos-arm64.tar.gz` | macOS on Apple's processors: the same |
+| `omg-VERSION-linux-x64.tar.gz` | Linux x86-64: `bin/omg`, [`omg-pkg`](../13-packages.md), [`omg-lsp`](../../tools/lsp/README.md) for editors, [`omg-debug`](../../tools/debugger/README.md), the runtime and standard library they need beside them, the examples |
+| `omg-VERSION-linux-arm64.tar.gz` | Linux on 64-bit ARM: the same without the debugger |
+| `omg-VERSION-macos-arm64.tar.gz` | macOS on Apple's processors: the same without the debugger |
 | `omg-VERSION-macos-x64.tar.gz` | macOS on Intel's processors: the same |
-| `omg-VERSION-windows-x64.zip` | Windows x86-64: the same with `bin/omg.exe` |
-| `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile, and `omg-debug.c`, another one for who wants the debugger. `omg-pkg` is bytecode there, started by a script |
+| `omg-VERSION-windows-x64.zip` | Windows x86-64: the same with `bin/omg.exe`, without the debugger |
+| `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile, and `omg-debug.c`, another one for who wants the debugger. `omg-pkg` and `omg-lsp` are bytecode there, started by scripts |
 | `omg-os-VERSION.zip` | OMG OS with its desktop and programs: `omgos.vhd` and the scripts that start it in QEMU and VirtualBox. 180 MB, and 768 unpacked |
 | `omg-os-kernel-VERSION.zip` | The same with the kernel and its console alone |
 | `omg-language-support-N.vsix` | the VS Code extension |
@@ -34,6 +34,8 @@ its own pace.
 In the repository `std/ui` finds the files that it is made of in `tools/`. In a release they lie
 in `bin/tools/`, picked out by `scripts/imports.omg`, with those fonts of `tools/draw/fonts` that
 windows are written in. So `bin/std/ui.omg` is in a release and not in the `bin/` of the repository.
+
+`beside` in the script puts a program into the archives, and says for which systems.
 
 Beside `omg-pkg` lies `packages.toml`, the public lists of packages that it
 knows without being told. It comes from `tools/pkg/packages.toml`, and
