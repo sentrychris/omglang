@@ -543,6 +543,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-popovers.txt)" "$(br_page tests/browser/pages/js/popovers.html)"
     assert_eq "dialogs, their events and where the keyboard goes; <details> that share a name, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-dialogs.txt)" "$(br_page tests/browser/pages/js/dialogs.html)"
+    assert_eq "what is in a <template> of the page can be asked for before it is anywhere, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-template-parts.txt)" "$(br_page tests/browser/pages/js/template-parts.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
