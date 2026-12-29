@@ -183,12 +183,10 @@ typedef struct OmgStr {
  * pointers escaping. `argc` is the actual number of meaningful args
  * (0..MAX_ARITY); higher slots are passed as omg_none() and ignored.
  *
- * OMG procs in this repo use 9 parameters at most, and the unused ones cost a
- * handful of stack slots per call on x86_64; sibling-CO still works because
- * the args are passed inline. A program with a proc, a method or a call that
- * has more than 32 brings the rest in OMG_MORE_...: see c_width in
- * native-c.omg. */
-#define OMG_MAX_ARITY 32
+ * Each costs a slot on the stack at every call of a value, so there are six (what
+ * C may call an OMG proc with). A program with a proc, a method or a call that
+ * has more brings the rest in OMG_MORE_...: see c_width in native-c.omg. */
+#define OMG_MAX_ARITY 6
 #ifndef OMG_MORE_PARAMS
 #define OMG_MORE_PARAMS
 #define OMG_MORE_NONE
@@ -196,14 +194,7 @@ typedef struct OmgStr {
 #endif
 
 typedef Value (*OmgFn)(Value *captured, int cap_count, int argc,
-                       Value a0,  Value a1,  Value a2,  Value a3,
-                       Value a4,  Value a5,  Value a6,  Value a7,
-                       Value a8,  Value a9,  Value a10, Value a11,
-                       Value a12, Value a13, Value a14, Value a15,
-                       Value a16, Value a17, Value a18, Value a19,
-                       Value a20, Value a21, Value a22, Value a23,
-                       Value a24, Value a25, Value a26, Value a27,
-                       Value a28, Value a29, Value a30, Value a31 OMG_MORE_PARAMS);
+                       Value a0, Value a1, Value a2, Value a3, Value a4, Value a5 OMG_MORE_PARAMS);
 
 #define OMG_NOINLINE __attribute__((noinline))
 #define OMG_COLD     __attribute__((cold, noinline))
@@ -3219,16 +3210,8 @@ static const char *omg_class_name(OmgDict *d) {
 
 /* The code of a bound method: `captured` is the object and the method. */
 static Value omg_bound_call(Value *captured, int cap_count, int argc,
-                            Value a0, Value a1, Value a2, Value a3,
-                            Value a4, Value a5, Value a6, Value a7,
-                            Value a8, Value a9, Value a10, Value a11,
-                            Value a12, Value a13, Value a14, Value a15,
-                            Value a16, Value a17, Value a18, Value a19,
-                            Value a20, Value a21, Value a22, Value a23,
-                            Value a24, Value a25, Value a26, Value a27,
-                            Value a28, Value a29, Value a30, Value a31 OMG_MORE_PARAMS) {
+                            Value a0, Value a1, Value a2, Value a3, Value a4, Value a5 OMG_MORE_PARAMS) {
     (void)cap_count;
-    (void)a31;
     OmgClosure *m = captured[1].v.c;
     if (__builtin_expect(argc >= m->nparams || argc < m->nparams - 1 - m->optional, 0)) {
         /* Here, where omg_args has what there is to give back. */
@@ -3237,8 +3220,7 @@ static Value omg_bound_call(Value *captured, int cap_count, int argc,
     }
     omg_inc(captured[0]);
     return m->fn(m->captured, m->cap_count, argc + 1, captured[0],
-                 a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15,
-                 a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30 OMG_MORE_SHIFTED);
+                 a0, a1, a2, a3, a4 OMG_MORE_SHIFTED);
 }
 
 static int omg_same_method(OmgClosure *a, OmgClosure *b) {
@@ -11503,17 +11485,13 @@ static OMG_NOINLINE void omg_ffi_cb_exec_inner(
         }
     }
 
-    Value n = omg_none();
     Value *const omg_row = OMG_ROW_NEW();
     omg_row[0] = callee;
     OMG_ROW(1, 0, 0);
     omg_args = ca;
     omg_frame_push(omg_call_name, omg_current_file_idx, omg_current_line);
     Value res = omg_fn(omg_cap, omg_capn, (int)argc,
-                       ca[0], ca[1], ca[2], ca[3], ca[4], ca[5],
-                       n, n, n, n, n, n, n, n, n, n,
-                       n, n, n, n, n, n, n, n, n, n,
-                       n, n, n, n, n, n OMG_MORE_NONE);
+                       ca[0], ca[1], ca[2], ca[3], ca[4], ca[5] OMG_MORE_NONE);
     omg_frame_pop();
     OMG_ROW_END();
     omg_dec(callee);
