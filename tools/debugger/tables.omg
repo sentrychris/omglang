@@ -1,0 +1,484 @@
+;;;omg
+
+# tools/debugger/tables.omg
+#
+# What `omg --build --steps` writes into a program for debuggers: where each
+# proc and each line is in the code, where the variables are, and how to get
+# from a proc to the one that called it. The file is ELF and the tables are
+# DWARF 4 (src/backends/dwarf.omg writes them, and says what is in them).
+#
+#     alloc t := tables.Tables(path)
+#     t.proc_at(address)            the Routine there, or none
+#     t.place_at(address)           [file, line] or none
+#     t.rows_of(file, line)         numbers of rows of the line table
+#
+# All addresses are those in the file. A program is somewhere else in memory
+# each time it runs; machine.omg adds the difference.
+
+proc u16(b: Bytes, at: Int): Int { return b[at] | b[at + 1] << 8 }
+proc u32(b: Bytes, at: Int): Int { return b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24 }
+proc u64(b: Bytes, at: Int): Int {
+    return b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24 | b[at + 4] << 32 | b[at + 5] << 40 | b[at + 6] << 48 | b[at + 7] << 56
+}
+
+# The text at `at`, up to the byte 0 behind it.
+proc text_at(b: Bytes, at: Int): String {
+    alloc end := at
+    loop b[end] != 0 { end += 1 }
+    return bytes_to_string(b[at:end])
+}
+
+# Going through bytes in order.
+class Reader {
+    proc init(b, at) {
+        self.b := b
+        self.at := at
+    }
+    proc uleb(): Int {
+        alloc b: Bytes := self.b
+        alloc at := self.at
+        alloc out := 0
+        alloc shift := 0
+        loop b[at] >= 128 {
+            out := out | (b[at] & 127) << shift
+            shift += 7
+            at += 1
+        }
+        out := out | b[at] << shift
+        self.at := at + 1
+        return out
+    }
+    proc sleb(): Int {
+        alloc from := self.at
+        alloc out := self.uleb()
+        alloc bits := 7 * (self.at - from)
+        return bits < 64 and out & 1 << bits - 1 != 0 ? out - (1 << bits) : out
+    }
+    proc text(): String {
+        alloc out := text_at(self.b, self.at)
+        self.at += length(string_bytes(out)) + 1
+        return out
+    }
+}
+
+# A proc of the program or of its runtime, whose lines nobody knows.
+class Routine {
+    proc init(name, from, to, file, line) {
+        self.name := name            # "<top-level>" for what is in no proc
+        self.from := from
+        self.to := to
+        self.file := file            # its number in Tables.files, or -1 in the runtime
+        self.line := line
+        self.variables := []         # of Variable
+    }
+}
+
+class Variable {
+    proc init(name) {
+        self.name := name
+        self.type := 0               # for raw mode: which entry of the tables says what it is
+        self.at := 0                 # a distance from where the frame is, or an address
+        self.fixed := false          # is it an address?
+        self.boxed := false          # is what is there a cell that has the value in it?
+        self.is_parameter := false
+        self.file := -1              # where the program first stores into it; -1 for a
+        self.line := 0               # parameter, and for what is there from the start
+    }
+}
+
+# How to find who called: where the frame is counted from, and what is kept there.
+class Way {
+    alloc register := 7              # 7 is rsp, 6 is rbp
+    alloc distance := 8
+    alloc frame_kept := 0            # how far under that the rbp of the caller is, 0: it is in rbp
+    alloc known := true
+}
+
+alloc RBP_NO := 6
+alloc RSP_NO := 7
+
+class Tables {
+    proc init(path) {
+        alloc file := file_open(path, "rb")
+        alloc b := to_bytes([])
+        try { b := file_read(file) } finally { file_close(file) }
+        if length(b) < 64 or b[:4] != [127, 69, 76, 70] or b[4] != 2 { raise("ValueError", f"{path} is no program for Linux on 64 bits") }
+        self.path := path
+        self.bytes := b
+        self.machine := u16(b, 18)               # 62 is x86-64, 183 ARM
+        self.entry := u64(b, 24)
+        self.sections := {}                      # name -> [address, offset, size]
+        self.files := []                         # paths, as the compiler wrote them
+        self.procs := []                         # by address
+        self.globals := []
+        self.symbols := {}                       # names of the runtime -> address
+        self.raw := false                        # is it a program in raw mode?
+        # The line table: rows by address, each up to the next one.
+        self.row_at := []
+        self.row_file := []
+        self.row_line := []
+        self.row_begins := []                    # can a statement begin there?
+        self.of_line := []                       # for each file: line -> its rows
+        self.entries := {}                       # where the way back of each proc is, by address
+        self.read_sections()
+        if not (".debug_info" in self.sections) or not (".debug_line" in self.sections) {
+            raise("ValueError", f"{path} has nothing in it for a debugger: build it with `omg --build --steps`")
+        }
+        self.read_symbols()
+        self.read_lines()
+        self.read_info()
+        self.find_frames()
+    }
+
+    proc read_sections() {
+        alloc b: Bytes := self.bytes
+        alloc heads := u64(b, 40)
+        alloc many := u16(b, 60)
+        alloc names := u64(b, heads + 64 * u16(b, 62) + 24)
+        for i in 0..many {
+            alloc h := heads + 64 * i
+            self.sections[text_at(b, names + u32(b, h))] := [u64(b, h + 16), u64(b, h + 24), u32(b, h + 4) == 8 ? 0 : u64(b, h + 32)]
+        }
+    }
+
+    proc read_symbols() {
+        if not (".symtab" in self.sections) { return none }
+        alloc b: Bytes := self.bytes
+        alloc [_, at, size] := self.sections[".symtab"]
+        alloc names := self.sections[".strtab"][1]
+        for i in 1..size // 24 {
+            alloc e := at + 24 * i
+            alloc name := text_at(b, names + u32(b, e))
+            if name[:4] != "omg:" { self.symbols[name] := u64(b, e + 8) }
+        }
+    }
+
+    # --- lines ---
+
+    proc read_lines() {
+        alloc b: Bytes := self.bytes
+        alloc start := self.sections[".debug_line"][1]
+        alloc end := start + 4 + u32(b, start)
+        alloc program := start + 10 + u32(b, start + 6)
+        alloc base := b[start + 13]
+        if base > 127 { base -= 256 }
+        alloc range := b[start + 14]
+        alloc first := b[start + 15]
+        alloc r := Reader(b, start + 15 + first)
+        loop b[r.at] != 0 { r.text() }           # directories
+        r.at += 1
+        loop b[r.at] != 0 {
+            append(self.files, r.text())
+            r.uleb()
+            r.uleb()
+            r.uleb()
+            append(self.of_line, {})
+        }
+        r.at := program
+        alloc address := 0
+        alloc file := 0
+        alloc line := 1
+        self.begins := true
+        loop r.at < end {
+            alloc op := b[r.at]
+            r.at += 1
+            if op >= first {
+                op -= first
+                address += op // range
+                line += base + op % range
+                self.add_row(address, file, line)
+            } elif op == 0 {
+                alloc size := r.uleb()
+                if b[r.at] == 2 { address := u64(b, r.at + 1) }
+                if b[r.at] == 1 {
+                    # The code behind belongs to nobody.
+                    append(self.row_at, address)
+                    append(self.row_file, -1)
+                    append(self.row_line, 0)
+                    append(self.row_begins, false)
+                }
+                r.at += size
+            } elif op == 1 { self.add_row(address, file, line) }
+            elif op == 6 { self.begins := not self.begins }
+            elif op == 2 { address += r.uleb() }
+            elif op == 3 { line += r.sleb() }
+            elif op == 4 { file := r.uleb() - 1 }
+            elif op == 8 { address += (255 - first) // range }
+            elif op == 9 {
+                address += u16(b, r.at)
+                r.at += 2
+            } else { for _ in 0..b[start + 15 + op] { r.uleb() } }
+        }
+    }
+
+    proc add_row(address: Int, file: Int, line: Int) {
+        append(self.row_at, address)
+        append(self.row_file, file)
+        append(self.row_line, line)
+        append(self.row_begins, self.begins)
+        alloc of := self.of_line[file]
+        alloc number := length(self.row_at) - 1
+        if has_key(of, line) { append(of[line], number) } else { of[line] := [number] }
+    }
+
+    # --- procs and variables ---
+
+    # What the kinds of entries have: number -> [tag, has children, [attribute, form, ...]]
+    proc abbreviations(): Dict {
+        alloc r := Reader(self.bytes, self.sections[".debug_abbrev"][1])
+        alloc out := {}
+        loop true {
+            alloc number := r.uleb()
+            if number == 0 { return out }
+            alloc tag := r.uleb()
+            alloc children := self.bytes[r.at] != 0
+            r.at += 1
+            alloc has := []
+            loop true {
+                alloc attribute := r.uleb()
+                alloc form := r.uleb()
+                if attribute == 0 { break }
+                append(has, attribute)
+                append(has, form)
+            }
+            out[number] := [tag, children, has]
+        }
+    }
+
+    proc read_info() {
+        alloc b: Bytes := self.bytes
+        alloc start := self.sections[".debug_info"][1]
+        alloc end := start + 4 + u32(b, start)
+        alloc kinds := self.abbreviations()
+        alloc r := Reader(b, start + 11)
+        alloc depth := 0
+        alloc now := none                        # the proc whose variables come
+        self.types := {}                         # raw mode: place of an entry -> what it says
+        alloc above := []                        # the entries around this one
+        loop r.at < end {
+            alloc place := r.at - start
+            alloc number := r.uleb()
+            if number == 0 {
+                depth -= 1
+                list_pop(above)
+                if depth <= 1 { now := none }
+                continue
+            }
+            alloc [tag, children, has] := kinds[number]
+            # name, type, low, high, file, line, where it is, size, encoding, member at, count
+            alloc name := ""
+            alloc type := 0
+            alloc low := 0
+            alloc high := 0
+            alloc file := -1
+            alloc line := 0
+            alloc where := []
+            alloc size := 0
+            alloc extra := {}
+            alloc i := 0
+            loop i < length(has) {
+                alloc attribute := has[i]
+                alloc form := has[i + 1]
+                i += 2
+                alloc value := 0
+                if form == 8 { value := r.text() }
+                elif form == 1 or form == 7 {
+                    value := u64(b, r.at)
+                    r.at += 8
+                } elif form == 6 or form == 19 or form == 23 {
+                    value := u32(b, r.at)
+                    r.at += 4
+                } elif form == 11 {
+                    value := b[r.at]
+                    r.at += 1
+                } elif form == 5 {
+                    value := u16(b, r.at)
+                    r.at += 2
+                } elif form == 24 {
+                    alloc n := r.uleb()
+                    value := b[r.at:r.at + n]
+                    r.at += n
+                } else { raise("ValueError", f"{self.path}: a form of DWARF that omg does not write: {form}") }
+                if attribute == 3 { name := value }
+                elif attribute == 73 { type := value }
+                elif attribute == 17 { low := value }
+                elif attribute == 18 { high := value }
+                elif attribute == 58 { file := value - 1 }
+                elif attribute == 59 { line := value }
+                elif attribute == 2 { where := value }
+                elif attribute == 11 { size := value }
+                elif attribute == 62 { extra.encoding := value }
+                elif attribute == 56 { extra.at := value }
+                elif attribute == 55 { extra.count := value }
+            }
+            if tag == 46 {
+                now := Routine(name, low, low + high, file, line)
+                append(self.procs, now)
+            } elif tag == 5 or tag == 52 {
+                self.add_variable(now, name, type, where, tag == 5, file, line)
+            } elif tag != 17 {
+                self.note_type(place, tag, name, type, size, extra, above)
+            }
+            if children {
+                depth += 1
+                append(above, place)
+            }
+        }
+        self.procs := by_from(self.procs)
+        self.raw := not self.has_values
+    }
+
+    alloc has_values := false
+
+    # Ordinary programs have one type, `value`, which values.omg knows. Those of raw mode
+    # say what each address leads to.
+    proc note_type(place: Int, tag: Int, name: String, type: Int, size: Int, extra: Dict, above: List) {
+        if tag == 19 and name == "value" { self.has_values := true }
+        alloc parent := length(above) > 0 ? above[-1] : 0
+        if tag == 36 { self.types[place] := {what: "number", name: name, size: size, encoding: extra.encoding} }
+        elif tag == 19 { self.types[place] := {what: "layout", name: name, size: size, fields: []} }
+        elif tag == 15 { self.types[place] := {what: "address", of: type} }
+        elif tag == 1 { self.types[place] := {what: "row", of: type, count: 0} }
+        elif tag == 13 and has_key(self.types, parent) and self.types[parent].what == "layout" {
+            append(self.types[parent].fields, [name, type, extra.at])
+        } elif tag == 33 and has_key(self.types, parent) and self.types[parent].what == "row" and type_of(get_or(extra, "count")) == 2 {
+            self.types[parent].count := extra.count
+        }
+    }
+
+    proc add_variable(owner, name: String, type: Int, where: Bytes, is_parameter: Bool, file: Int, line: Int) {
+        alloc v := Variable(name)
+        v.type := type
+        v.is_parameter := is_parameter
+        v.file := file
+        v.line := line
+        if where[0] == 3 {
+            v.fixed := true
+            v.at := u64(where, 1)
+        } else {
+            alloc r := Reader(where, 1)
+            v.at := r.sleb()
+            v.boxed := r.at < length(where) and where[r.at] == 6
+        }
+        append(owner == none ? self.globals : owner.variables, v)
+    }
+
+    # --- the way back ---
+
+    proc find_frames() {
+        if not (".debug_frame" in self.sections) { return none }
+        alloc b: Bytes := self.bytes
+        alloc [_, start, size] := self.sections[".debug_frame"]
+        alloc at := start
+        loop at < start + size {
+            alloc n := u32(b, at)
+            if u32(b, at + 4) != 0xFFFFFFFF { self.entries[u64(b, at + 8)] := at }
+            at += 4 + n
+        }
+        self.frames_start := start
+    }
+
+    # How to find the caller from the code at `address`.
+    proc way_at(address: Int): Way {
+        alloc way := Way()
+        alloc p := self.proc_at(address)
+        if p == none or not has_key(self.entries, p.from) {
+            way.known := false
+            return way
+        }
+        alloc b: Bytes := self.bytes
+        alloc entry := self.entries[p.from]
+        alloc end := entry + 4 + u32(b, entry)
+        alloc r := Reader(b, entry + 24)
+        alloc here := p.from
+        loop r.at < end {
+            alloc op := b[r.at]
+            r.at += 1
+            if op >> 6 == 1 { here += op & 63 }
+            elif op == 2 {
+                here += b[r.at]
+                r.at += 1
+            } elif op == 3 {
+                here += u16(b, r.at)
+                r.at += 2
+            } elif op == 4 {
+                here += u32(b, r.at)
+                r.at += 4
+            }
+            if here > address { return way }
+            if op == 12 {
+                way.register := r.uleb()
+                way.distance := r.uleb()
+            } elif op == 13 { way.register := r.uleb() }
+            elif op == 14 { way.distance := r.uleb() }
+            elif op >> 6 == 2 {
+                alloc far := r.uleb() * 8
+                if op & 63 == RBP_NO { way.frame_kept := far }
+            } elif op >> 6 == 3 { if op & 63 == RBP_NO { way.frame_kept := 0 } }
+            elif op == 7 {
+                r.uleb()                         # nobody has called this
+                way.known := false
+            } elif op == 5 {
+                r.uleb()
+                r.uleb()
+            }
+        }
+        return way
+    }
+
+    # --- looking up ---
+
+    proc proc_at(address: Int) {
+        alloc i := last_not_above(self.starts(), address)
+        if i < 0 { return none }
+        alloc p := self.procs[i]
+        return address < p.to ? p : none
+    }
+    alloc start_list := none
+    proc starts(): List {
+        if self.start_list == none { self.start_list := [p.from for p in self.procs] }
+        return self.start_list
+    }
+
+    # The number of the row that has this address, or -1.
+    proc row_of(address: Int): Int {
+        alloc i := last_not_above(self.row_at, address)
+        return i >= 0 and self.row_file[i] >= 0 ? i : -1
+    }
+    proc place_at(address: Int): List? {
+        alloc p := self.proc_at(address)
+        if p == none or p.file < 0 { return none }
+        alloc i := self.row_of(address)
+        return i < 0 ? none : [self.row_file[i], self.row_line[i]]
+    }
+    proc rows_of(file: Int, line: Int): [Int] {
+        return has_key(self.of_line[file], line) ? self.of_line[file][line] : []
+    }
+}
+
+proc get_or(d: Dict, key: String) { return has_key(d, key) ? d[key] : none }
+
+# The number of the last entry of the sorted list `xs` that is not above `x`, or -1.
+proc last_not_above(xs: List, x: Int): Int {
+    alloc low := 0
+    alloc high := length(xs)
+    loop low < high {
+        alloc middle := (low + high) // 2
+        if xs[middle] <= x { low := middle + 1 } else { high := middle }
+    }
+    return low - 1
+}
+
+# The compiler writes them in order; nothing depends on that.
+proc by_from(procs: List): List {
+    alloc sorted := true
+    for i in 1..length(procs) { if procs[i].from < procs[i - 1].from { sorted := false } }
+    if sorted { return procs }
+    alloc out := []
+    for p in procs {
+        alloc at := length(out)
+        loop at > 0 and out[at - 1].from > p.from { at -= 1 }
+        out := [*out[:at], p, *out[at:]]
+    }
+    return out
+}
