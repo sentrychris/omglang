@@ -456,6 +456,44 @@ Bool against an Int and raises TypeError.
   tail call in the VM, machine code and C (unbounded depth); not in
   JavaScript, and not when the file gives `f` another value somewhere.
 
+### Generators
+
+A proc with a `yield` in it is a generator proc. A call runs nothing of its
+body (but tests the types of its arguments and works out default values): it gives an object of the class
+`Generator`, and `for` runs the body from one `yield` to the next.
+
+```omg
+proc evens(to) {
+    for i in 0..to { if i % 2 == 0 { yield i } }
+}
+for x in evens(7) { emit x }            # 0, 2, 4, 6
+emit [x * x for x in evens(7)]          # [0, 4, 16, 36]
+alloc g := evens(4)
+emit [g.next(), g.next(), g.next(), g.next("over")]     # [0, 2, none, "over"]
+```
+
+- `yield VALUE` is a statement and gives nothing back. It belongs to the nearest proc
+  around it. At the top level and in `init` it is a SyntaxError, and so is `return VALUE` in the
+  same proc; a plain `return` ends the generator.
+- `for x in g` and `for i, x in g` (`i` counts from 0). When the loop ends in any way
+  (`break`, `return`, an error), the generator ends too: `CancelledError` is raised at
+  its `yield`, so `finally` and `defer` in it are carried out. An `except` without kinds
+  lets it pass. A `yield` on this way out is a RuntimeError.
+- An error in the generator comes out at the `for`, or at `next()`.
+- `[... for x in g]`, `{... for x in g}` and `[*g]` make a list of all values
+  first. `x in g` stops at the first that is equal. `__iter__` of a class may be a generator proc.
+- Each of these has the generator for good: another loop over it is a
+  ValueError. After some `next()` a loop takes what is left.
+- `g.next()` gives `none` when there is none left, `g.next(v)` gives `v`; `g.close()` ends
+  it. One that is not gone through to its end by a loop and not closed is given back
+  without its `finally`.
+- As a type: `Generator`, which `is` knows too. `length(g)`, `g[0]` and destructuring do not work on it.
+- `yield` is a word only at the beginning of a statement with a value behind
+  it in the same line. In a file that declares something called `yield`, `yield (x)`,
+  `yield [x]`, `yield -x` and `yield +x` go on with that name.
+- A value costs about 100 ns in machine code, and a generator that stands still 5 to
+  6 KB. Hand out blocks rather than bytes, and use a list where there is one anyway.
+
 The closure-object pattern is still widely used across the repository
 for lightweight encapsulation (state in locals, methods as nested procs,
 a frozen dict of them returned):

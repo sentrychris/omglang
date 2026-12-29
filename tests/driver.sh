@@ -1424,6 +1424,36 @@ omg --cover: 83 percent ran, and 90 were asked for
 exit code 1" "$(cover_here --test --cover --at-least 90 --lcov lines.info)"
 assert_eq "--lcov writes the lines for other programs" "DA:3,0 DA:4,1 DA:5,1 DA:6,1 DA:8,1 DA:9,1 DA:11,0 DA:15,1 DA:17,1 DA:19,1 DA:22,1 LF:11 LH:9 end_of_record" \
     "$(tr -d '\r' < "$TMPDIR_TEST/cover/lines.info" | grep -v '^SF:.*area.omg$' | tr '\n' ' ' | sed 's/ $//')"
+# What the compiler makes of a `yield` and of loops is no statement of the program.
+cat > "$TMPDIR_TEST/cover/generators.omg" <<'EOF'
+;;;omg
+proc up(n) {
+    defer emit "over"
+    for i in 0..n {
+        if i > 5 { yield "many" }
+        yield i
+    }
+    emit "all"
+}
+for x in up(9) {
+    if x == 1 { break }
+}
+emit [y for y in up(1)] + [*up(0)]
+emit 3 in up(2) or up(2).next()
+EOF
+assert_eq "--cover of a program with generators" "over
+all
+over
+all
+over
+[0]
+all
+over
+false
+  ran  statements  file
+  90%       10/11  generators.omg
+                   never ran: 5:20
+exit code 0" "$(cover_here --cover generators.omg)"
 assert_contains "--cover --std tells of the library too" "/std/str.omg" "$(cover_here --cover --std main.omg 0 | tr '\\' '/')"
 assert_eq "--cover of a program that does not compile has no report" "1 exit code 1" \
     "$(printf ';;;omg\nemit (1\n' > "$TMPDIR_TEST/cover/broken.omg"; cover_here --cover broken.omg | grep -c SyntaxError) $(cover_here --cover broken.omg | tail -n 1)"
