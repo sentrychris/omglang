@@ -17,6 +17,8 @@ It is only part of the system on such a stick, where it opens after the login
   closed and opened again.
 - Some pages also write down what they notice: which keys came, what the pointer did, whether
   the sound card took the tone, the network cards, USB devices and batteries.
+- The window speaks the language of the desktop, and the report is English in all of them, but for
+  what somebody writes: whoever reads it may not know the other one.
 - `pages.omg` is all of it but the window, `tone.omg` the tone.
 
 Suite: `tests/run.sh tryout`.
