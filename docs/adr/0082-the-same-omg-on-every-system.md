@@ -36,7 +36,9 @@ that can be caught. What that means for what programs can see now:
   is started with a double click. Such a program has no terminal and no output, so what it says when an error ends it
   comes in a box, and the helpers it starts with streams of their own get no terminal either. Everywhere else it is an
   ordinary program, so the same line builds it on every system.
-- *`macos-x64`* is a target of `--build` like the other five, and the one that is meant on such a Mac.
+- *`macos-x64`* and *`windows-arm64`* are targets of `--build` like the others, and the ones that are meant on such
+  machines. Windows on ARM runs programs for x86-64 as well, and so does a new Mac: an `omg` for x86-64 goes on
+  building those there. The installers and packages take the one for the processor.
 
 **One line installs it.** `scripts/install.sh` and `scripts/install.ps1` take the archive of the newest
 release, compare it with its checksum and put it into the home of the user, without an administrator.
@@ -73,4 +75,5 @@ publishes them.
 - Windows warns of programs that nobody has signed when a browser has downloaded them, and macOS stops them.
   What the installers fetch is not marked that way. Certificates for both cost money and are the maintainer's
   to decide.
-- Open: windows and sound on macOS, machine code for Windows on ARM, debug information for macOS.
+- Open: letters that are typed with two keys (´ and e) in a window on macOS and on Linux, and what needs an account
+  or a certificate.
