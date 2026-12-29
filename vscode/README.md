@@ -158,8 +158,9 @@ a million times
 
 ### And the small things
 
-- **Format Document**: fixes indentation and trailing spaces and touches
-  nothing else.
+- **Format Document**: writes the one style that OMG has, as `omg --fmt` does:
+  indentation, spaces and empty lines, also for some lines only. Where a line ends
+  stays as it is, and so does a file with a syntax error.
 - Snippets for every statement (`proc`, `if`, `ifelse`, `loop`, `for`,
   `try`, `import`, `main`, ...).
 - Typing `/**` and Enter continues a comment block; brackets and quotes

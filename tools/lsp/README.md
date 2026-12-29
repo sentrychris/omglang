@@ -156,7 +156,6 @@ completion works in the middle of a line that is not finished.
 | `kinds.omg` | The second process, which looks at kinds of values with `src/types.omg` |
 | `semantic.omg` | Colours by meaning |
 | `render.omg` | What is shown about something, as Markdown |
-| `format.omg` | The formatter, also behind `tools/dev/omg-fmt.omg` |
 | `words.omg` | What is said about builtins, keywords and operators, written by hand |
 
 From the compiler it takes the tables of keywords, builtins and types, how an
