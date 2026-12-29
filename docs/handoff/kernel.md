@@ -153,7 +153,7 @@ Files of the kernel
 
 - No checks are known to fail. On a very busy computer a check of time still can. Before
   repeating a run, read what it waited for.
-- Not there: io_uring, landlock, extended attributes, SCHED_DEADLINE, seccomp filters that ask
+- Not there: io_uring, landlock, SCHED_DEADLINE, seccomp filters that ask
   another program, hardware watchdogs, `reboot` as a call
   (programs write to `/proc/sysrq-trigger`), access times.
 - `fallocate` sets no blocks aside (ZFS answers the same way), so a disk can still become full while
@@ -225,7 +225,7 @@ Files of the kernel
 1. On [the first laptop](disks-and-devices.md#the-first-laptop), which runs it: the last words and
    sleep.
 2. fio and pgbench beside Linux. stress-ng is done (K51).
-3. Calls that are missing (K52). Next: extended attributes, the time of the last access, 303 and
+3. Calls that are missing (K52). Next: the time of the last access, 303 and
    304 (`name_to_handle_at`), `rseq`, landlock, io_uring. Then `clone` with `CLONE_VM` alone, and
    `/proc/N/pagemap`. Hardly anybody asks for 153 to 156, 163, 167, 168, 171, 216, 236 to 239, 308
    and 451. Known small differences: `KCMP_EPOLL_TFD`, `syslog` 6 to 8, and `openat2` say that they
