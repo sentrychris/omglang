@@ -5,6 +5,8 @@
 #   tree random <seed> <changes> <blocks>   change items by chance, commit now and then, and
 #                                           lose the power now and then
 #   tree bounds <levels> <upper>            a leaf outside its lower or upper bound
+#   tree meets                              somebody changes another tree in between
+#   tree worn                               something else writes to the memory of a block
 #   tree speed <items>                      how long it takes to make and to find them
 
 # === The Volume =============================================================
@@ -472,6 +474,10 @@ proc run_bounds(levels, upper) {
 
     # Only the separator is wrong. Seal the tree as usual, then read it back
     # from disk so that checksums and ordering within each block are checked too.
+    # A leaf that is written is compared with it, so those are on the disk before.
+    if tree_commit(t) != 0 { die("committing the tree") }
+    way_set(levels - 1, tree_known(t, t.root))
+    if node_own(t, levels - 1) == 0 { die("changing the root") }
     sep.place := first + 10
     if tree_commit(t) != 0 { die("committing the tree with a misplaced separator") }
     tree_close(t)
@@ -499,6 +505,117 @@ proc run_bounds(levels, upper) {
     }
     tree_close(t)
     return put("misplaced separator detected\n")
+}
+
+# === Mistakes of Others =====================================================
+#
+# Whatever happens to the tree in memory, the disk has to keep what it had: the next commit
+# is refused, or all is there after it.
+
+alloc FEW              := 60              # items, in some leaves
+alloc PLACE            := 1 << 56
+
+# Item number k has 200 bytes of that number, and 210 once it was changed. The bits of
+# `changed` are the items that were.
+proc few_put(t, k, len) {
+    alloc at := tree_put(t, k, PLACE, len)
+    if at != 0 { __memset(at, k + len, len) }
+    return at != 0
+}
+
+proc few_disk() {
+    if used == 0 {
+        used := kcalloc(blocks)
+        runs := kcalloc(RUNS * __sizeof(Run))
+    }
+    __memset(disk, 0, 3 * FS_BLOCK)             # the states of the one before
+    alloc t := Tree(make_disk())
+    alloc k := 1
+    loop k <= FEW {
+        if few_put(t, k, 200) == 0 { die("putting an item in the tree") }
+        k += 1
+    }
+    if tree_commit(t) != 0 { die("a commit") }
+    if t.levels != 2 or Head(Node(tree_known(t, t.root)).page).count < 3 { wrong("the height of the tree", t.levels) }
+    return t
+}
+
+# Whether the disk has just these items, now that the tree in memory is gone.
+proc few_check(t, changed, k) {
+    tree_close(t)
+    t := Tree(open_disk())
+    alloc it := Item(tree_seek(t, 0, 0))
+    alloc n := 1
+    loop n <= FEW {
+        alloc len := 200 + ((changed >> n) & 1) * 10
+        if it == 0 { wrong("an item is not on the disk", k) }
+        if it.file != n or it.place != PLACE or it.len != len { wrong("the disk has other items", k) }
+        alloc at := Node(way_node(0)).page + it.at
+        if __peek8(at) != ((n + len) & 255) or __peek8(at + len - 1) != ((n + len) & 255) { wrong("what is in an item on the disk", k) }
+        it := Item(tree_step(t))
+        n += 1
+    }
+    if it != 0 { wrong("there is more on the disk", k) }
+    check_blocks(t)
+    return tree_close(t)
+}
+
+# There is one way for all trees, and only the lock of the filesystem keeps apart those
+# who go it. /dev/shm was once made without that, while the firewall looked for its rules:
+# the first item of the one tree came into the other one, on the disk.
+proc run_meets() {
+    alloc refused := 0
+    alloc k := 1
+    loop k <= FEW {
+        alloc other := 1
+        loop other <= FEW {
+            alloc t := Tree(few_disk())
+            alloc mem := Tree(new_tree())
+            mem.in_memory := 1
+            mem.root := Node(node_make(mem, 0)).block
+            mem.levels := 1
+            if tree_down(mem, 1, PLACE) == 0 { die("the way in memory") }
+            tree_find(t, k, PLACE)
+            tree_put_here(mem, 1, PLACE, 144)
+            # Now something else is changed on the disk, and then something there.
+            alloc changed := 0
+            if few_put(t, other, 210) != 0 and tree_commit(t) == 0 { changed := 1 << other }
+            if few_put(t, k, 210) != 0 and tree_commit(t) == 0 { changed := changed | 1 << k } else { refused += 1 }
+            few_check(t, changed, k)
+            tree_close(mem)
+            other += 7
+        }
+        k += 1
+    }
+    if refused == 0 { die("nothing was refused") }
+    return put("the disk keeps what it had\n")
+}
+
+# A device, or a proc with a wrong address, writes to a block that was changed.
+proc run_worn() {
+    alloc how := 0
+    loop how < 6 {
+        alloc k := 1
+        loop k <= FEW {
+            alloc t := Tree(few_disk())
+            if few_put(t, k, 210) == 0 { die("putting an item in the tree") }
+            alloc page := Node(way_node(0)).page
+            alloc above := Node(way_node(1)).page
+            alloc h := Head(page)
+            if how == 0 { __memset(page, 0xAA, 64) }
+            if how == 1 { __memset(page, 0, FS_BLOCK) }
+            if how == 2 { h.block := h.block + 1 }
+            if how == 3 { __poke64(item_of(page, h.count >> 1) + Item.file, FEW + 1) }
+            if how == 4 { __memcpy(item_of(page, 0), item_of(page, 1), ITEM_ROOM) }
+            # The first block has no key of its own above it: there it is the next one's.
+            if how == 5 { __poke64(child_of(above, max2(way_slot(1), 1)), way_slot(1) == 0 ? 0 : FEW + 1) }
+            if tree_commit(t) == 0 { wrong("a block that is not in order was written", how) }
+            few_check(t, 0, how)
+            k += 1
+        }
+        how += 1
+    }
+    return put("the disk keeps what it had\n")
 }
 
 proc run_speed(items) {
@@ -543,6 +660,7 @@ proc run_speed(items) {
 
 proc number(p) {
     alloc n := 0
+    if p == 0 { return 0 }
     loop __peek8(p) >= 48 and __peek8(p) <= 57 {
         n := n * 10 + __peek8(p) - 48
         p += 1
@@ -559,6 +677,7 @@ proc main(stack) {
         seed := n * 0x9E3779B97F4A7C1 + 1
         blocks := number(__peek64(args + 32))
     }
+    if what == 109 or what == 119 { blocks := 1000 }
     disk := sys_mmap(blocks * FS_BLOCK, -1, 0x22)
     old_blocks := sys_mmap(OLD_MOST * 8, -1, 0x22)
     old_pages := sys_mmap(OLD_MOST * FS_BLOCK, -1, 0x22)
@@ -574,6 +693,8 @@ proc main(stack) {
     pages1 := pages_out
     if what == 114 { run_random(number(__peek64(args + 24))) }
     elif what == 98 { run_bounds(n, number(__peek64(args + 24))) }
+    elif what == 109 { run_meets() }
+    elif what == 119 { run_worn() }
     else { run_speed(n) }
     return __syscall(231, 0, 0, 0, 0, 0, 0)
 }
