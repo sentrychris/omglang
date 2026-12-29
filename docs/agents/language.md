@@ -536,7 +536,8 @@ for key: String, value: Int in {a: 1} { emit key + value }
   also where no types are written: it follows values through the whole program,
   so it knows a misspelt field, a key that nothing puts into a dict, and a proc
   that gets too few arguments through a variable. It says nothing when it does
-  not know, and nothing about a proc that nothing calls.
+  not know, and nothing about a proc that nothing calls. It also says when a
+  proc with a type for its result can get to its end without a `return`.
 - The names in `alloc [a: Int, b] := ...`, in `for` and in a comprehension can have
   types, and so can the [fields of a class](#fields-with-types). The name in `except` and names in
   `[a, b] := ...` (declared elsewhere) never. Raw mode has no types.
