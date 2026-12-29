@@ -1,4 +1,4 @@
-<!-- Translated from English page 6ee67917. -->
+<!-- Translated from English page 1267be56. -->
 
 # Das Netzwerk
 
@@ -19,8 +19,8 @@ darauf zeigt die Netzwerke, die es hier gibt; wählen Sie Ihres, tippen Sie sein
 Computer verbindet sich von da an von selbst. „Vergessen“ lässt ihn das Netzwerk und das Passwort
 vergessen. Die Seite „Netzwerk“ der Einstellungen hat dieselbe Liste, und im Terminal ist es [omg-wifi](../commands/omg-wifi.md).
 
-- Der Computer kennt bisher zwei Arten: Intel Wireless-AC 9461, 9462 und 9560, AX101 und AX201 in Notebooks
-  mit einem Intel-Prozessor der 10. oder 11. Generation und die AX200 in jedem Computer, und Adapter für USB mit dem Chip MT7601U. **Eine echte 9461 hat sich
+- Der Computer kennt bisher zwei Arten: Intel Wireless-AC 9461, 9462 und 9560, AX101, AX201 und AX211 in Notebooks
+  mit einem Intel-Prozessor der 10. bis 14. Generation sowie die AX200 und AX210 in jedem Computer, und Adapter für USB mit dem Chip MT7601U. **Eine echte 9461 hat sich
   bisher mit einem Netzwerk verbunden**, dem Hotspot eines Telefons; einen Adapter für USB hat noch niemand
   ausprobiert. Bitte sagen Sie uns, wie es mit Ihrem ging.
 - Beide brauchen eine Datei ihres Herstellers. OMG OS hat sie, es ist also nichts zu tun.
