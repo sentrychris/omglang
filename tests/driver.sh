@@ -1245,6 +1245,35 @@ assert_eq "--test --only, with those that pass" "  ok    test_tea (N ms)
 1 test(s): 1 passed, 0 failed (N ms)
 exit code 0" "$(test_procs --test --only tea --all .)"
 assert_contains "--test on the interpreter" "5 test(s): 2 passed, 2 failed, 1 skipped" "$(test_procs --vm --test shop_test.omg)"
+cat > "$TMPDIR_TEST/test_procs/calls_test.omg" <<'EOF'
+;;;omg
+import "std/test" as test
+proc test_login(name) { test.eq(length(name), 3) }
+proc test_step() { emit "a step" }
+proc test_ada() { test_login("Ada") }
+proc test_all() { test_step() }
+EOF
+assert_eq "--test leaves alone what the file calls itself" "a step
+  PASS  calls_test.omg (2 tests, N ms)
+---
+2 test(s): 2 passed, 0 failed (N ms)
+exit code 0" "$(test_procs --test calls_test.omg)"
+cat > "$TMPDIR_TEST/test_procs/ends_test.omg" <<'EOF'
+;;;omg
+import "std/test" as test
+proc test_count() { test.eq(1, 2) }
+proc test_usage() { exit(0) }
+proc test_more() { emit "not reached" }
+EOF
+assert_eq "--test: a test that ends the program is not a pass" "  FAIL  test_count: expected 2, got 1
+          File \"ends_test.omg\", line 3, column 28, in test_count
+            proc test_count() { test.eq(1, 2) }
+                                       ^
+  FAIL  the program ended before all of its tests had run: something in it calls exit()
+  FAIL  ends_test.omg (N ms)
+---
+1 test(s): 0 passed, 1 failed (N ms)
+exit code 1" "$(test_procs --test ends_test.omg)"
 printf ';;;omg\nimport "std/test" as test\nproc test_x() { test.eq(1, 1 }\n' > "$TMPDIR_TEST/test_procs/broken_test.omg"
 assert_contains "--test on a file that is not written correctly" "FAIL  broken_test.omg (" "$(test_procs --test broken_test.omg)"
 
