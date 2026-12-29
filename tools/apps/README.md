@@ -25,6 +25,7 @@ so they look and work alike.
 | [`contacts/`](contacts/README.md) | address books: people, their numbers, addresses and birthdays, `.vcf` files, and servers for CardDAV |
 | [`documents/`](documents/README.md) | a viewer for PDF files, with chapters, finding, forms and presentations |
 | [`writer/`](writer/README.md) | a word processor for `.docx` and `.odt` files, which prints and saves as PDF |
+| [`sheets/`](sheets/README.md) | a spreadsheet for `.xlsx`, `.ods` and `.csv` files, which prints and saves as PDF |
 | [`films/`](films/README.md) | a film player for MP4, MOV, Matroska and WebM files, with subtitles |
 | [`music/`](music/README.md) | a music player for MP3, FLAC, Ogg, Opus, M4A, WAV and AIFF files |
 | [`software/`](software/README.md) | finding, installing, updating and removing programs |
