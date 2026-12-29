@@ -359,10 +359,12 @@ alloc K_BOOL := 3     #   the same, and it is true or false
 # Deeper than this and an engine could run out of stack reading it.
 alloc X_MOST := 40
 
-# A position is a file and a line in one number, which is never 0. Tracebacks
-# read it from `omg_file` and `omg_line`, so these have to be right wherever
-# something can raise an error, and only there.
-alloc FILE_STEP := 16777216
+# A position is a file and a place in it in one number, which is never 0. The program has
+# them all in a table, `omg_places`, and says in `omg_place` which one it is at: so that
+# has to be right wherever something can raise an error, and only there. (The places
+# themselves are large numbers. With those in the middle of an expression V8 finds many
+# procs too long to make them fast.)
+alloc FILE_STEP := 4294967296
 
 proc constant(text: Int | String): List { return [text, 0, 0, K_CONST, 0] }
 
@@ -415,9 +417,14 @@ proc is_raw_variable(b: Dict, name: String): Bool {
 }
 
 proc set_position(b: Dict, at: Int): String {
-    alloc line := (at - 1) % FILE_STEP
-    if b.one_file { return "omg_line = " + line }
-    return "omg_file = " + (at - 1) // FILE_STEP + ", omg_line = " + line
+    return "omg_place = " + place_number(b, at)
+}
+
+# Which entry of `omg_places` the position is. The first one is no place.
+proc place_number(b: Dict, at: Int): Int {
+    alloc known := b.ctx["places"]
+    if at != 0 and has_key(known, at) == false { known[at] := length(known) + 1 }
+    return at == 0 ? 0 : known[at]
 }
 
 # The expressions `parts` as arguments, one after the other, for something
@@ -453,7 +460,14 @@ proc placed(b: Dict, parts: [List], at: Int): List {
             first := at
         } elif last != at {
             alloc k := length(texts) - 1
-            texts[k] := "omg_at(" + texts[k] + ", " + (at - 1) // FILE_STEP + ", " + (at - 1) % FILE_STEP + ")"
+            alloc kind := parts[k][X_KIND]
+            if kind == K_CONST or kind == K_VAR {
+                texts[k] := "(" + set_position(b, at) + ", " + texts[k] + ")"
+            } else {
+                # Evaluated first, as the place is that of what gets it.
+                texts[k] := "(_v = " + texts[k] + ", " + set_position(b, at) + ", _v)"
+                b.moves := true
+            }
         }
         last := at
     }
@@ -631,9 +645,7 @@ proc push_variable(b: Dict, stack: [List], name: String, at: Int) {
         return none
     }
     b.unset[name] := true
-    alloc place := at == 0 ? "0" : "" + (at - 1) % FILE_STEP
-    if b.one_file == false and at != 0 { place := place + ", " + (at - 1) // FILE_STEP }
-    append(stack, ["omg_known(" + js + ", \"" + js_escape(be.display_name(name)) + "\", " + place + ")" + cell, 0, 0, K_VALUE, 1])
+    append(stack, ["omg_known(" + js + ", \"" + js_escape(be.display_name(name)) + "\", " + place_number(b, at) + ")" + cell, 0, 0, K_VALUE, 1])
     now_set(b, name)
 }
 
@@ -671,12 +683,13 @@ proc push_equal(b: Dict, stack: [List], no: Bool) {
 # random numbers and pictures are made of, and through functions of the runtime
 # the numbers on the way are often too large for a Number as well.
 #
-# `b.low` has for the text of an expression [another one that gives its low 32
+# `b.low` has for an expression, as low_key names it, [another one that gives its low 32
 # bits, as JavaScript's operators do: from -(2^31) to 2^31 - 1; whether that one
 # looks for a value that is no Int; whether something in it does more than to
 # read a variable]. It is made of the same parts in the same order. An error for
 # what is no Int is raised where the part is read, though, and not where it is
-# used, so nothing that does something may come between.
+# used, so nothing that does something may come between. It names the place of the
+# operator that gets the part, as elsewhere.
 alloc IN_32_BITS := freeze({BAND: "&", BOR: "|", BXOR: "^", SHL: "shl", SHR: "shr", ADD: "add", SUB: "sub", MUL: "mul", MOD: ""})
 
 # The number that an expression is, if it is written as such, or -1.
@@ -689,20 +702,25 @@ proc small_constant(x: List): Int {
     return int(text)
 }
 
-proc low_bits(b: Dict, x: List): List {
-    alloc text := x[X_TEXT]
-    if has_key(b.low, text) { return b.low[text] }
+proc low_key(x: List): String { return x[X_FIRST] + " " + x[X_LAST] + " " + x[X_TEXT] }
+
+# Those of `x`, which an operator at position `at` gets.
+proc low_bits(b: Dict, x: List, at: Int): List {
+    alloc key := low_key(x)
+    if has_key(b.low, key) { return b.low[key] }
     alloc c := small_constant(x)
-    if c >= 0 and c < 0x80000000 { return [text, false, false] }
-    return ["omg_low(" + text + ")", can_be(x) != kinds.INT, x[X_KIND] != K_CONST and x[X_KIND] != K_VAR]
+    if c >= 0 and c < 0x80000000 { return [x, false, false] }
+    alloc checks := can_be(x) != kinds.INT
+    alloc a := arguments(b, [x], checks ? at : 0)
+    return [["omg_low(" + a[0] + ")", a[1], a[2], K_VALUE, a[3] + 1], checks, x[X_KIND] != K_CONST and x[X_KIND] != K_VAR]
 }
 
-# The topmost expression is `op` of `x` and `y`. Notes how its low bits are had
-# for less, and if they are all that there is, puts that in its place.
-proc note_low_bits(b: Dict, stack: [List], op: String, x: List, y: List) {
+# The topmost expression is `op` of `x` and `y`, at position `at`. Notes how its low bits
+# are had for less, and if they are all that there is, puts that in its place.
+proc note_low_bits(b: Dict, stack: [List], op: String, x: List, y: List, at: Int) {
     alloc top := stack[length(stack) - 1]
-    alloc text := JS_BINARY[op][0] + "(" + x[X_TEXT] + ", " + y[X_TEXT] + ")"
-    if top[X_TEXT] != text { return none }
+    alloc both := arguments(b, [x, y], at)
+    if top[X_TEXT] != JS_BINARY[op][0] + "(" + both[0] + ")" { return none }
     alloc c := small_constant(y)
     alloc mask := op == "BAND" ? c : -1
     alloc value := x
@@ -716,43 +734,48 @@ proc note_low_bits(b: Dict, stack: [List], op: String, x: List, y: List) {
         mask := c - 1
     }
     if mask >= 0 and mask <= 0xffffffff {
-        alloc low := low_bits(b, value)
-        alloc new := mask == 0xffffffff ? low[0] : "(" + low[0] + " & " + (mask < 0x80000000 ? mask : mask - 0x100000000) + ")"
-        alloc out := mask < 0x80000000 ? new : "(" + new + " >>> 0)"
-        stack[length(stack) - 1] := with_text(top, out)
-        keep_low(b, out, new, low[1], low[2])
+        alloc low := low_bits(b, value, at)
+        alloc text := low[0][X_TEXT]
+        alloc new := mask == 0xffffffff ? text : "(" + text + " & " + (mask < 0x80000000 ? mask : mask - 0x100000000) + ")"
+        top := with_text(top, mask < 0x80000000 ? new : "(" + new + " >>> 0)")
+        top[X_FIRST] := low[0][X_FIRST]
+        top[X_LAST] := low[0][X_LAST]
+        stack[length(stack) - 1] := top
+        keep_low(b, top, with_text(low[0], new), low[1], low[2])
         return none
     }
-    alloc p := low_bits(b, x)
-    alloc q := low_bits(b, y)
+    alloc p := low_bits(b, x, at)
+    alloc q := low_bits(b, y, at)
     if p[1] and q[2] {
-        dict_delete(b.low, text)
+        dict_delete(b.low, low_key(top))
         return none
     }
     if op == "BAND" or op == "BOR" or op == "BXOR" {
-        keep_low(b, text, "(" + p[0] + " " + IN_32_BITS[op] + " " + q[0] + ")", p[1] or q[1], p[2] or q[2])
+        alloc parts := placed(b, [p[0], q[0]], 0)
+        keep_low(b, top, ["(" + parts[0][0] + " " + IN_32_BITS[op] + " " + parts[0][1] + ")", parts[1], parts[2], K_VALUE, parts[3] + 1], p[1] or q[1], p[2] or q[2])
     } elif op == "SHL" and c >= 0 and c < 32 {
-        keep_low(b, text, "(" + p[0] + " << " + c + ")", p[1], p[2])
+        keep_low(b, top, with_text(p[0], "(" + p[0][X_TEXT] + " << " + c + ")"), p[1], p[2])
     } elif op == "SHR" and c >= 0 and c < 64 {
-        keep_low(b, text, "omg_low_shr(" + x[X_TEXT] + ", " + c + ")", p[1], p[2])
+        alloc a := arguments(b, [x], can_be(x) == kinds.INT ? 0 : at)
+        keep_low(b, top, ["omg_low_shr(" + a[0] + ", " + c + ")", a[1], a[2], K_VALUE, a[3] + 1], p[1], p[2])
     } elif op != "MOD" {
         # These raise an error for some numbers too: where 64 bits are too few,
         # and for a shift by 64 or more.
-        alloc name := "omg_low_" + IN_32_BITS[op]
-        alloc parts := x[X_TEXT]
-        if op == "ADD" and p[0][:length(LOW_PRODUCT)] == LOW_PRODUCT and q[2] == false {
-            name := "omg_low_mul_add"
-            parts := p[0][length(LOW_PRODUCT):-1]
+        alloc product := p[0][X_TEXT]
+        alloc low := ["omg_low_" + IN_32_BITS[op] + "(" + both[0] + ")", both[1], both[2], K_VALUE, both[3] + 1]
+        if op == "ADD" and product[:length(LOW_PRODUCT)] == LOW_PRODUCT and q[2] == false {
+            low := with_text(p[0], "omg_low_mul_add(" + product[length(LOW_PRODUCT):-1] + ", " + y[X_TEXT] + ", " + place_number(b, at) + ")")
         }
-        keep_low(b, text, name + "(" + parts + ", " + y[X_TEXT] + ")", true, p[2] or q[2])
+        keep_low(b, top, low, true, p[2] or q[2])
     }
 }
 
 alloc LOW_PRODUCT := "omg_low_mul("
 
-# The same text can be there twice, and more be known of its parts once.
-proc keep_low(b: Dict, text: String, low: String, checks: Bool, does: Bool) {
-    b.low[text] := [low, checks or (has_key(b.low, text) and b.low[text][1]), does]
+# The same expression can be there twice, and more be known of its parts once.
+proc keep_low(b: Dict, x: List, low: List, checks: Bool, does: Bool) {
+    alloc key := low_key(x)
+    b.low[key] := [low, checks or (has_key(b.low, key) and b.low[key][1]), does]
 }
 
 proc is_simple(text: String): Bool {
@@ -806,7 +829,7 @@ proc make_value(b: Dict, stack: [List], i: Int): Bool {
         alloc x := stack[n - 2]
         alloc y := stack[n - 1]
         call_of(b, stack, JS_BINARY[op][0], 2, position(b, i), JS_BINARY[op][1] ? K_BOOL : K_VALUE)
-        if has_key(IN_32_BITS, op) { note_low_bits(b, stack, op, x, y) }
+        if has_key(IN_32_BITS, op) { note_low_bits(b, stack, op, x, y, position(b, i)) }
         return true
     }
     if op == "NEG" {
@@ -816,10 +839,12 @@ proc make_value(b: Dict, stack: [List], i: Int): Bool {
     # NOT is the bitwise `~`; `not` is a comparison with false.
     if op == "NOT" {
         alloc x := stack[length(stack) - 1]
-        call_of(b, stack, "omg_bnot", 1, position(b, i), K_VALUE)
-        if stack[length(stack) - 1][X_TEXT] == "omg_bnot(" + x[X_TEXT] + ")" {
-            alloc low := low_bits(b, x)
-            keep_low(b, stack[length(stack) - 1][X_TEXT], "(~" + low[0] + ")", low[1], low[2])
+        alloc at := position(b, i)
+        call_of(b, stack, "omg_bnot", 1, at, K_VALUE)
+        alloc top := stack[length(stack) - 1]
+        if top[X_TEXT] == "omg_bnot(" + arguments(b, [x], at)[0] + ")" {
+            alloc low := low_bits(b, x, at)
+            keep_low(b, top, with_text(low[0], "(~" + low[0][X_TEXT] + ")"), low[1], low[2])
         }
         return true
     }
@@ -866,7 +891,7 @@ proc make_value(b: Dict, stack: [List], i: Int): Bool {
         return true
     }
     if op == "JOIN" {
-        append(stack, constant(arg[0] + ", " + arg[1] + ", " + arg[2]))
+        append(stack, constant(arg[0] + ", " + arg[1] + ", " + arg[2] + ", " + places_of_bytes(b, arg)))
         call_of(b, stack, "omg_join", 3, position(b, i), K_VALUE)
         return true
     }
@@ -1006,6 +1031,17 @@ proc one_value(b: Dict, i: Int, goal: Int): Bool | List {
 # `at` is a position to set before the test, or "". Those with a body have a
 # `label`, 0 until something needs it.
 
+# For JOIN and SPLIT, whose bytes have a place each: that of `at + n` and that of the
+# item of the list, one after the other, as a text that is read when one is not there.
+proc places_of_bytes(b: Dict, how: List): String {
+    alloc places := []
+    for k, item in how[3] {
+        append(places, "" + place_number(b, position(b, how[4][k] - b.lo)))
+        append(places, "" + place_number(b, position(b, item - b.lo)))
+    }
+    return "\"" + list_join(places, " ") + "\""
+}
+
 proc position(b: Dict, i: Int): Int {
     alloc lines := b.ctx["src_lines"]
     if b.lo + i >= length(lines) { return 0 }
@@ -1031,7 +1067,7 @@ proc settle(b: Dict, first: Int, last: Int): String {
 proc put_settled(b: Dict, first: Int, last: Int, text: String) {
     alloc at := settle(b, first, last)
     if at != "" {
-        put_line(b, statements(at))
+        put_line(b, at + ";")
     }
     put_line(b, text)
 }
@@ -1328,7 +1364,7 @@ proc write_instruction(b: Dict, i: Int): Int {
                 put(b, {kind: "unless", test: truth(test), at: at, text: jump})
             } else {
                 # Both ways lead to the same place.
-                if at != "" { put_line(b, statements(at)) }
+                if at != "" { put_line(b, at + ";") }
                 if test[X_KIND] == K_VALUE or test[X_KIND] == K_BOOL { put_line(b, bare(test[X_TEXT]) + ";") }
             }
             return i + 1
@@ -1352,7 +1388,7 @@ proc write_instruction(b: Dict, i: Int): Int {
             put_line(b, "_level = " + (lev + 1) + ";")
         }
         b.catches := true
-        append(caught, slot(b, b.flow.depth[h] - 1) + " = omg_caught(_e, _depth, " + b.file + ");")
+        append(caught, slot(b, b.flow.depth[h] - 1) + " = omg_caught(_e, _depth);")
         alloc node := {kind: "try", label: 0, body: [], caught: caught, other: false}
         put(b, node)
         open_scope(b, node, "try", i, h, shape[1], node.body)
@@ -1409,11 +1445,8 @@ proc write_instruction(b: Dict, i: Int): Int {
         return i + 1
     }
     if op == "SPLIT" {
-        # Each byte has its own place in the program.
-        alloc at_each := [position(b, k - b.lo) for k in arg[3]]
-        alloc places := [(at_each[k] - 1) % FILE_STEP for k in 0..length(at_each)]
-        append(b.stack, constant(arg[0] + ", " + arg[1] + ", " + arg[2] + ", " + (places[0] == places[length(places) - 1] ? "null" : "" + places)))
-        put_call(b, "omg_split", 4, at_each[0])
+        append(b.stack, constant(arg[0] + ", " + arg[1] + ", " + arg[2] + ", " + places_of_bytes(b, arg)))
+        put_call(b, "omg_split", 4, position(b, arg[4][0] - b.lo))
         return i + 1
     }
     if op == "STORE_ATTR" {
@@ -1619,12 +1652,12 @@ proc print_nodes(out: Dict, pads: [String], n: Int, nodes: [Dict], skip: Bool) {
         if kind == "line" {
             be.buf_add(out, pad + node.text + "\n")
         } elif kind == "unless" {
-            if node.at != "" { be.buf_add(out, pad + statements(node.at) + "\n") }
+            if node.at != "" { be.buf_add(out, pad + node.at + ";\n") }
             be.buf_add(out, pad + "if (!" + node.test + ") " + node.text + "\n")
         } elif kind == "if" {
             print_if(out, pads, n, node)
         } elif kind == "switch" {
-            if node.at != "" { be.buf_add(out, pad + statements(node.at) + "\n") }
+            if node.at != "" { be.buf_add(out, pad + node.at + ";\n") }
             be.buf_add(out, pad + "switch (" + bare(node.test) + ") {\n")
             for k in 1..length(node.cases) + 1 {
                 alloc c := node.cases[k % length(node.cases)]
@@ -1663,13 +1696,6 @@ proc print_nodes(out: Dict, pads: [String], n: Int, nodes: [Dict], skip: Bool) {
     }
 }
 
-# `omg_file = 1, omg_line = 2` as statements.
-proc statements(at: String): String {
-    alloc k := str_find(at, ", ")
-    if k < 0 { return at + ";" }
-    return at[0:k] + "; " + at[k + 2:] + ";"
-}
-
 proc with_position(node: Dict): String {
     if node.at == "" { return bare(node.test) }
     return node.at + ", " + bare(node.test)
@@ -1678,7 +1704,7 @@ proc with_position(node: Dict): String {
 # An if with its else parts, which are often an if themselves.
 proc print_if(out: Dict, pads: [String], n: Int, node: Dict) {
     alloc pad := pad_of(pads, n)
-    if node.at != "" { be.buf_add(out, pad + statements(node.at) + "\n") }
+    if node.at != "" { be.buf_add(out, pad + node.at + ";\n") }
     alloc label := node.label == 0 ? "" : "L" + node.label + ": "
     if length(node.body) == 0 and node.other != false {
         be.buf_add(out, pad + label + "if (!" + node.test + ") {\n")
@@ -1709,24 +1735,14 @@ proc print_if(out: Dict, pads: [String], n: Int, node: Dict) {
 
 # The body of a proc or of the program itself, code[lo:hi], as a tree with
 # what has to be declared for it.
-proc body_of(lo: Int, hi: Int, ctx: Dict, is_set: [String], file: Int): Dict {
-    alloc one_file := true
-    alloc i := lo
-    loop i < hi and i < length(ctx["src_lines"]) {
-        if ctx["src_lines"][i][0] != file {
-            one_file := false
-            break
-        }
-        i := i + 1
-    }
+proc body_of(lo: Int, hi: Int, ctx: Dict, is_set: [String]): Dict {
     alloc b := {
         code: ctx["code"], lo: lo, hi: hi, ctx: ctx,
         flow: flow_of(ctx["code"], lo, hi, ctx["funcs"]),
-        file: file, one_file: one_file,
         stack: [], nodes: [], scopes: [],
         is_set: {}, trail: [], unset: {}, low: {},
         reached: true, in_switch: false, at: 0,
-        slots: 0, labels: 0, again: false, catches: false
+        slots: 0, labels: 0, again: false, catches: false, moves: false
     }
     for name in is_set { now_set(b, name) }
     b.tree := write_body(b)
@@ -1748,12 +1764,12 @@ proc declare(out: Dict, pad: String, b: Dict, locals: [String]) {
         be.buf_add(out, pad + "let " + list_join(names, ", ") + ";\n")
     }
     if b.flow.flagged { be.buf_add(out, pad + "let _level = 0;\n") }
+    if b.moves { be.buf_add(out, pad + "let _v;\n") }
 }
 
 proc emit_function(out: Dict, name: String, ctx: Dict) {
     alloc info := ctx["func_info"][name]
     alloc params := info["params"]
-    alloc file := ctx["funcs"][name][2]
     ctx["current_func"] := name
     ctx["current_captured_set"] := info["captured_set"]
     ctx["current_boxed_set"] := info["boxed_set"]
@@ -1763,13 +1779,13 @@ proc emit_function(out: Dict, name: String, ctx: Dict) {
     alloc is_set := be.INJECTED_GLOBALS + params
     alloc self_name := info["self_name"]
     if self_name != false { append(is_set, self_name) }
-    alloc b := body_of(info["body_start"], info["body_end"], ctx, is_set, file)
+    alloc b := body_of(info["body_start"], info["body_end"], ctx, is_set)
 
     alloc args := []
     if takes_itself(info) { append(args, "_f") }
     for p in params { append(args, js_var(p)) }
     be.buf_add(out, "function " + js_fn_name(ctx["func_index"][name]) + "(" + list_join(args, ", ") + ") {\n")
-    be.buf_add(out, "    omg_enter(\"" + js_escape(be.display_name(name)) + "\", " + file + ");\n")
+    be.buf_add(out, "    omg_enter(\"" + js_escape(be.display_name(name)) + "\");\n")
     if b.catches { be.buf_add(out, "    const _depth = omg_depth;\n") }
     alloc pads := [""]
     alloc n := 1
@@ -1815,7 +1831,6 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
     loop top_end < length(code) and code[top_end][0] != "HALT" { top_end := top_end + 1 }
     if top_end < length(code) { top_end := top_end + 1 }
     kinds.start(code, funcs, func_info, top_end, be.collect_jump_targets(code, 0, length(code)))
-    src_lines := be.plain_lines(src_lines)
     code := kinds.shorter(top_end, src_lines, true, MOST_CASES)
 
     alloc out := be.buf_new()
@@ -1837,6 +1852,7 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
         func_index: func_index,
         func_info: func_info,
         src_lines: src_lines,
+        places: {},                 # the positions that the program names and their numbers
         floats: {},                 # the Floats in the program and their names
         raw: {},                    # see is_raw_variable
         current_func: "",
@@ -1881,7 +1897,7 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
     ctx["current_func"] := ""
     ctx["current_captured_set"] := {}
     ctx["current_boxed_set"] := {}
-    alloc b := body_of(0, top_end, ctx, be.INJECTED_GLOBALS, 0)
+    alloc b := body_of(0, top_end, ctx, be.INJECTED_GLOBALS)
     for text, name in ctx["floats"] {
         be.buf_add(out, "const " + name + " = new OmgFloat(" + text + ");\n")
     }
@@ -1891,6 +1907,10 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
     declare(out, "    ", b, [])
     print_nodes(out, [""], 1, b.tree, false)
     be.buf_add(out, "}\n\n")
+    # For each position its file and its place there, by the numbers that are used above.
+    alloc table := ["0, 0"]
+    for at in ctx["places"] { append(table, (at - 1) // FILE_STEP + ", " + (at - 1) % FILE_STEP) }
+    be.buf_add(out, "omg_places = [" + list_join(table, ", ") + "];\n")
     # An error that nothing catches ends the program with a traceback and
     # the line `Kind: message`, and not with a stack trace of JavaScript.
     be.buf_add(out, "try {\n    omg_main();\n} catch (_e) {\n    omg_uncaught(_e);\n}\n")
