@@ -1,6 +1,6 @@
 # Handoff: films, music, sound, fonts and pictures
 
-State of 26 December 2026. The guides say how things work: [films](../10-video.md),
+State of 29 December 2026. The guides say how things work: [films](../10-video.md),
 [the film player](../../tools/apps/films/README.md), [music files](../../tools/audio/README.md),
 [the music player](../../tools/apps/music/README.md), [the sound server](../../tools/desktop/sound/README.md),
 [pictures and fonts](../../tools/draw/README.md). This page has what they do not say.
@@ -51,14 +51,26 @@ eight places. It refuses 4:2:2, 4:4:4, screen content and photos over 50 million
 ## AV1
 
 [The guide](../10-video.md#decoding-av1) says what it can do. 120 films of three encoders are the same as from dav1d.
-What it lacks, most useful first:
+Since 29 December [several processors](../10-video.md#av1-on-several-processors) share a film, and pictures that no other one needs
+are left out when it falls behind. What it lacks, most useful first:
 
-1. **Speed.** 1280x720 takes 27 to 41 ms a picture on one processor. A picture that no other one needs could be left
-   out when it is late (`refresh_frame_flags` 0 in all heads of a packet; `droppable` in `decoder.omg` says no today).
-   Then several processors, as `team.omg` does for H.264.
-2. **Films made at random**, which found nearly all mistakes in the other decoders. The parts that no film
+1. **Films made at random**, which found nearly all mistakes in the other decoders. The parts that no film
    went through are listed in [tests/video/README.md](../../tests/video/README.md#av1).
-3. **AVIF photos**: a picture of AV1 in a box like that of HEIC.
+2. **AVIF photos**: a picture of AV1 in a box like that of HEIC.
+3. **Speed.** On one processor two thirds of the time is in the filters and in moving blocks. Where many share a
+   film, the reader is the limit: 18 to 40 ms a picture for real films of 1920x1080. A picture with several tiles could be read by
+   several, one tile each; few films have them.
+
+Rules of the shared decoder, for whoever changes it (`av1team.omg`, and "several copies of the program" in `av1.omg`):
+
+- All copies read all heads, and have to come to the same books: which places are free, which picture has
+  which number, who builds the next band. Whatever changes these must not depend on who is faster. So all wait until the
+  reader says that a picture is whole before they go on to the next, and after an error in one of them (`again`)
+  all begin anew, with empty books and a number that the leader gives.
+- A place that is given back rests until all pictures that were on their way then are finished: others may still read it.
+- A copy that waits looks first whether it is still wanted (`go_on`), then into the socket.
+- Look with `crew_test`: `./crew_test FOLDER 150 SEED` with several seeds at once, so that the computer is
+  busy. A copy that waits forever is the usual mistake.
 
 The licence of its makers' patents asks that its text goes with the program
 ([Patents](../10-video.md#patents)). It does, by decision of OMG's owner: `tools/video/AV1-PATENTS.txt`,
@@ -112,12 +124,16 @@ every loop an end. Unpack with a limit (`inflate.first`, `brotli.unpack(bytes, m
 **Through C** the readers of all sound formats together take minutes with `gcc -O3`; tables written as text and not
 as lists save much of it.
 
-**Films in OMG OS** are decoded by one process, because `workers.count()` ([std/workers.omg](../../std/workers.omg)) looks
-for the line `Cpus_allowed_list` in `/proc/self/status`, which the kernel does not write. With that line H.264 films use all processors.
+**A module's variable that holds a number** is read once by those who import the module, when they do so: `mover.number` is
+always what it was then. Give it away with a proc. And nobody may write `module.x := ...`: that raises, `omg --check` does not
+find it, and the check of the language server (`npm test` in `vscode/`) does.
+
+**Names of procs** in `tools/video` should not repeat those in the list of `tests/video.sh` (`build`, `fetch`, `numbers`): the test
+of their loops finds procs by name alone.
 
 ## What nobody has tried
 
-- Any of it on a real computer with OMG OS; films there only in QEMU, whose clock says little about speed.
+- How fast films are on a real computer with OMG OS; it was only measured in QEMU, whose clock says little about speed.
 - Listening. Sound was compared as numbers, never heard from a loudspeaker or a headset.
 - The film player on Windows and on ARM.
 

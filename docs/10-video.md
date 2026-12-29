@@ -703,6 +703,7 @@ alloc s := make()
 alloc pic := s.decode(packet)       # {y, u, v}, or false when there is none to show
 emit s.info()                       # as h264.info()
 s.release(pic)                      # its memory can be used again
+emit s.droppable(packet)            # true: no other picture needs what is in it
 ```
 
 | File | What it does |
@@ -714,7 +715,9 @@ s.release(pic)                      # its memory can be used again
 | `av1smooth.omg` | the filters that go over a finished picture |
 | `av1grain.omg` | puts the grain of an old film on what is shown |
 | `av1tables.omg` | the numbers that the standard gives |
+| `av1show.omg` | makes of a finished picture what a player wants: one byte for each sample, with grain |
 | `av1film.omg` | pictures for a player |
+| `av1team.omg` | the same with [several processors](#av1-on-several-processors) |
 
 What is different from VP9:
 
@@ -734,6 +737,31 @@ shows films with 4:2:0 colours, which nearly all are, or none. With 10 or 12 bit
 Films for screens with more light (HDR: the curves PQ and HLG, the colours of BT.2020) would look grey
 and dull; [hdr.omg](#light-and-more-colours) works out their light and colours for a usual screen.
 Of a film with several layers it shows the best one.
+
+### AV1 on several processors
+
+`tools/video/av1team.omg` is used like [`team.omg`](#on-several-processors), but it shares the work in another
+way. In H.264 each copy of the program decodes pictures of its own. In AV1 the chances with which a picture
+begins are those with which another one ended, so the bits of one picture cannot be read before those of the
+other are. Reading them is a sixth to a quarter of the work, so one process, the one that has the film, does it alone, and the
+copies build the pictures from what it finds:
+
+- **The reader writes down what it finds** in memory that all see (`bytes_shared`): for each block how it is
+  guessed and where it comes from, the numbers of its transforms, and the settings of the filters. It
+  is up to four pictures ahead of the one that is waited for.
+- **The builders take the picture in bands** of 64 or 128 rows, as large as the largest blocks, one after
+  the other in turn. Each stays two such squares behind the band above, whose samples it guesses
+  from, and looks at how far the reader is.
+- **A band is filtered as soon as the one below it is built.** The filters look a few rows further down, so
+  they go over the picture in bands that lie a little higher than the blocks.
+- **A block that comes from another picture waits** until the rows that it needs are finished there. So the next
+  pictures can be built while the first is not done.
+- **Each two copies have a socket**, and tell each other with eight bytes how far they are. That message is
+  also what makes certain that the memory it speaks of has arrived.
+
+What comes out is the same to the bit. After a jump all copies stop in the middle of what they do and begin with
+the same empty books again. A copy that finds one of the others gone ends, and the player goes on with
+one process.
 
 ## Decoding H.265
 
@@ -965,17 +993,34 @@ runs, in ms a picture):
 Both are decoded by one processor only, so a hard film of 1920x1080 with 30 pictures a
 second loses some of them.
 
-AV1 takes twice as long. Two seconds of the same two sources from `ffmpeg -c:v libsvtav1 -crf 35
--preset 8`, as the player uses them, on one processor (the best of three runs, in ms a picture):
+AV1 takes twice as long on one processor, and [several](#av1-on-several-processors) share it. Two seconds of the
+same two sources from `ffmpeg -c:v libsvtav1 -crf 35 -preset 8`, and 60 pictures of three films from a camera
+that people compare encoders with, as the player uses them (the best of three runs, in ms a picture;
+dav1d on one processor):
 
-| Video | Decoding, hard | Decoding, easy | dav1d decoding, hard and easy |
-| ----- | -------------- | -------------- | ----------------------------- |
-| AV1, 640x360 | 12 | 6.7 | 1.3, 0.7 |
-| AV1, 1280x720 | 41 | 27 | 4.3, 3.0 |
-| AV1, 1920x1080 | 92 | 61 | 9.1, 6.9 |
+| Video | One | Two copies and the reader | Three | Four | Six | dav1d |
+| ----- | --- | ------------------------- | ----- | ---- | --- | ----- |
+| 640x360, hard | 11 | 6.6 | 5.2 | 5.1 | 5.1 | 1.3 |
+| 640x360, easy | 5.7 | 3.1 | 2.5 | 2.9 | 2.9 | 0.7 |
+| 1280x720, hard | 43 | 22 | 18 | 16 | 17 | 4.3 |
+| 1280x720, easy | 26 | 12 | 10 | 11 | 12 | 3.0 |
+| 1920x1080, hard | 73 | 32 | 31 | 28 | 29 | 9.1 |
+| 1920x1080, easy | 50 | 23 | 20 | 19 | 20 | 6.9 |
+| `pedestrian_area`, 1920x1080 | 111 | 54 | 40 | 41 | 36 | |
+| `crowd_run`, 1920x1080 | 142 | 70 | 47 | 45 | 45 | |
+| `in_to_tree`, 1920x1080 | 81 | 37 | 36 | 31 | 29 | |
 
-So 1280x720 is the limit at 24 to 30 pictures a second, and only if the film is not hard. Larger
-ones fall behind, and the player goes on at the next picture that needs no others.
+This computer has only four processors. The speed of the cloud machine changes by a third from hour to hour, so numbers of
+different rows and tables are only roughly comparable. With more processors the reader is the limit: it alone needs
+18 to 40 ms a picture for the last three. The player takes a copy for each processor, twelve
+at most; a film of 1920x1080 needs about 130 MB for all of them together and 8 MB more for each.
+
+When a film falls behind, the player leaves out pictures that no other one needs: in the last three films 37 to 43 of
+60. Only when that is not enough it goes on at the next picture that needs no others.
+
+In OMG OS, in QEMU with four processors, 16 pictures of `pedestrian_area` came 4.2 times as fast with six
+copies as with one process, and were the same. QEMU imitates the processor there, so the
+time itself says nothing about a real computer; nobody has measured it on one.
 
 H.265, the same two sources with `-c:v libx265 -crf 25`, 60 pictures each (the best of five
 runs on one processor, in ms a picture; ffmpeg the best of three):
@@ -1039,7 +1084,8 @@ anything at all.
 AV1 was compared with dav1d: 120 films of libaom, SVT-AV1 and rav1e with many settings, among them 16 of
 libaom's own tests, are the same in every sample. Here nobody made films at random
 yet, so this is weaker than for VP8 and VP9: no film went through [these parts](../tests/video/README.md#av1).
-13 small films are checked in. More than 3,000 damaged ones ended with an error that the decoder knows or
+13 small films are checked in. With several processors, 121 films came out the same as with one, in three
+ways to share them. More than 3,000 damaged ones ended with an error that the decoder knows or
 in a picture, and 400 of them were decoded twice and came out the same.
 
 The window is tested on Linux with Xvfb, an X server that draws into
