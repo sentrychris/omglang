@@ -140,6 +140,12 @@ each class.
   the picture that the window keeps of itself. When something lies over them, a menu
   or a message, the widget is painted instead, so its `paint()` has to draw the
   same. [`screen.omg`](../apps/gameboy/screen.omg) is an example.
+  For pictures of 256 KB and more there is a way without any copy: `win.loan(n, others)`
+  gives memory for `n` bytes, `{px, number}`, which the program fills itself, and
+  `win.show_loan(m, w, h, rows, x, y)` shows the first `rows` rows of it. Ask for another
+  loan for the next picture. It is `none` where that cannot be, as on Windows, and then
+  `show_pixels` is the way. [`stage.omg`](../apps/films/stage.omg) is an example, also of
+  other processes that help to fill it (`others`).
 - `win.may_close := proc() { ... }` is asked when the user closes the
   window. It can say false, ask them something in a dialog, and close it
   later with `win.shut_by_user()`. `win.on_close` is called when it is
