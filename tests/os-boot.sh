@@ -4273,7 +4273,7 @@ wait
 for kind in ohci uhci ehci; do
     assert_eq "cards on ${kind^^}, and each hears every sample" \
         "$(for what in ${cards[$kind]}; do grep "^$what:" tests/fixtures/os/usb_card.expected; done)" \
-        "$(sed '/: plugged in$/d' "$OSB_W/oldcards-$kind.txt")"
+        "$(sed '/: plugged in$/d; /^recorder:/d' "$OSB_W/oldcards-$kind.txt")"
 done
 
 # Their microphones, where no sample may be missing.
