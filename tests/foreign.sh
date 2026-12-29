@@ -314,16 +314,34 @@ for fg_name in ext4 btrfs xfs ntfs fat32 exfat; do
     assert_eq "$fg_name: questions with nonsense in them" "answers and errors" "$(tr -d '\r' < "$FG_W/$fg_name.asked")"
 done
 
+# What is written inside of BitLocker is encrypted as another program does it.
+for fg_way in "32768 512" "32769 4096" "32770 512" "32771 512" "32772 512" "32773 4096"; do
+    "$FG_W/lock" changes $fg_way "$((1 + ${OMG_FOREIGN_SEED:-0}))" 100 > "$FG_W/way-${fg_way% *}.said" 2>&1 &
+done
+wait
+for fg_way in 32768 32769 32770 32771 32772 32773; do
+    assert_eq "BitLocker, way $fg_way: what is written is encrypted like the rest" "every byte is the same
+damaged: something is where only BitLocker may write
+damaged: something is where only BitLocker may write" "$(tr -d '\r' < "$FG_W/way-$fg_way.said")"
+done
+assert_eq "and nothing is written when Windows is not finished with it" "as it is: can be changed
+being decrypted: only to be read
+only a part is encrypted: only to be read
+another copy says something else: only to be read
+the third copy is damaged: only to be read" "$("$FG_W/lock" unsettled 2>&1 | tr -d '\r')"
+
 # --- writing to an NTFS ---
 
-# Changes at random, and after every 50 a look at all files and at the disk itself.
-for fg_seed in 1 2 3 4; do
-    cp "$FG_W/ntfs.img" "$FG_W/random-$fg_seed.img"
-    "$FG_W/ntfs" random "$FG_W/random-$fg_seed.img" $((fg_seed + ${OMG_FOREIGN_SEED:-0} * 100)) 400 > "$FG_W/random-$fg_seed.said" 2>&1 &
+# Changes at random, and after every 50 a look at all files and at the disk itself. Windows has
+# encrypted the last one, and not locked it.
+"$FG_W/lock" "$FG_W/ntfs.img" "$FG_W/random-5.img" 32772 512 open
+for fg_seed in 1 2 3 4 5; do
+    [ "$fg_seed" = 5 ] || cp "$FG_W/ntfs.img" "$FG_W/random-$fg_seed.img"
+    "$FG_W/ntfs" random "$FG_W/random-$fg_seed.img$([ "$fg_seed" != 5 ] || echo '#')" $((fg_seed + ${OMG_FOREIGN_SEED:-0} * 100)) 400 > "$FG_W/random-$fg_seed.said" 2>&1 &
 done
 "$FG_W/ntfs" hurt "$FG_W/ntfs.img" "${OMG_FOREIGN_SEED:-1}" "${OMG_FOREIGN_TIMES:-300}" > "$FG_W/hurt.said" 2>&1 &
 wait
-for fg_seed in 1 2 3 4; do
+for fg_seed in 1 2 3 4 5; do
     assert_eq "an NTFS after 400 random changes ($fg_seed)" "400 changes" "$(tr -d '\r' < "$FG_W/random-$fg_seed.said" | sed '1s/^\(400 changes\): .*/\1/' | head -20)"
 done
 assert_eq "changing damaged ones gives errors and nothing worse" "changes and errors" "$(tr -d '\r' < "$FG_W/hurt.said")"
@@ -444,6 +462,17 @@ assert_eq "nothing is wrong with it" "all is well" "$("$FG_W/ntfs" check "$FG_W/
 $fg_root "$FG_W/omg-mount" "$FG_W/ext4.img" "$fg_dir"
 assert_eq "nor one of Linux" "omg-mount: Files on this disk can only be read here. tiny" "$($fg_root "$FG_W/omg-mount" --write "$FG_W/ext4.img" 2>&1) $($fg_root cat "$fg_dir/tiny")"
 $fg_root umount "$fg_dir"
+# One that is encrypted needs its key again, and with a wrong one it stays as it was.
+"$FG_W/lock" "$FG_W/ntfs.img" "$FG_W/bit-write.img" 32772 512 password=hello "file=$FG_W/write.BEK"
+$fg_root "$FG_W/omg-mount" --key "$FG_W/write.BEK" "$FG_W/bit-write.img" "$fg_dir"
+assert_eq "one that Windows has encrypted needs its key" "omg-mount: encrypted: That is not its password. tiny" \
+    "$(echo nonsense | $fg_root "$FG_W/omg-mount" --write --input "$FG_W/bit-write.img" "$fg_dir" 2>&1) $($fg_root cat "$fg_dir/tiny")"
+assert_eq "then it can be changed as well, whatever the path to it" " changed" \
+    "$(cd "$FG_W" && $fg_root ./omg-mount --write --key write.BEK bit-write.img "$fg_dir" 2>&1) $($fg_root sh -c "echo changed > $fg_dir/changed; cat $fg_dir/changed")"
+$fg_root umount "$fg_dir"
+fg_gone "bit-write.img"
+assert_eq "and nothing is wrong with it" "all is well changed" \
+    "$("$FG_W/ntfs" check "$FG_W/bit-write.img#hello") $("$FG_W/omg-mount" --key "$FG_W/write.BEK" --get "$FG_W/bit-write.img" /changed "$FG_W/changed" 2>&1; cat "$FG_W/changed")"
 # As after a power cut: the mark that it is being changed stays, and only Windows can look at it.
 $fg_root "$FG_W/omg-mount" --write "$FG_W/write.img" "$fg_dir"
 $fg_root sh -c "echo cut > $fg_dir/cut"
