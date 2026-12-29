@@ -79,8 +79,7 @@ http_wait_exit() {
 
 http_stop() {
     [ -n "$HTTP_PID" ] || return 0
-    kill "$HTTP_PID" 2>/dev/null
-    wait "$HTTP_PID" 2>/dev/null
+    stop_program "$HTTP_PID"
     HTTP_PID=""
 }
 
@@ -423,8 +422,7 @@ EOF
             assert_contains "and listen() returns to the program" "stopped" "$(tail -n 1 "$HTTP_W/strict.log")"
             assert_eq "new connections are refused once it has" "000" "$(http_code -m 2 "$strict/hello/x")"
         else
-            kill "$strict_pid" 2>/dev/null
-            wait "$strict_pid" 2>/dev/null
+            stop_program "$strict_pid"
         fi
         HTTP_PID=""
     fi

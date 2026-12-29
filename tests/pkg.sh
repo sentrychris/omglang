@@ -517,6 +517,5 @@ bad "nor published" "app cannot be built"
 
 pkg w frobnicate
 [ "$rc" = 2 ] && [[ "$out" == *"there is no command frobnicate"* ]] && pass "a word that is no command" || fail "a word that is no command" "$out"
-kill $PKG_SERVER 2>/dev/null
-wait $PKG_SERVER 2>/dev/null
+stop_program $PKG_SERVER
 trap - EXIT
