@@ -1,0 +1,373 @@
+;;;omg
+
+# tools/calendar/repeat.omg: on which days something happens again (RRULE, RFC 5545, 3.3.10)
+#
+#     alloc r := repeat.read("FREQ=MONTHLY;BYDAY=2TU;COUNT=10")     # none: it makes no sense
+#     repeat.between(r, start, from, to, 1000)                      # walls, in their order
+#     repeat.write(r)                                               # the text again
+#
+# Times are "walls" here: seconds since the beginning of 1970 on a clock on the wall, wherever
+# it hangs, so a meeting at nine is at nine in summer and in winter. zone.omg makes moments of
+# them. The first time, `start`, always counts as one, also when the rule would not give it.
+#
+# A rule can come from anybody. Looking through it takes at most STEPS periods and gives at
+# most as many times as are asked for, whatever is written in it.
+
+import "std/list" as lists
+import "std/str" as str
+import "std/time" as time
+
+alloc DAY := 86400
+alloc STEPS := 200_000
+alloc FREQS := ["SECONDLY", "MINUTELY", "HOURLY", "DAILY", "WEEKLY", "MONTHLY", "YEARLY"]
+alloc UNITS := {SECONDLY: 1, MINUTELY: 60, HOURLY: 3600}
+alloc DAYS := ["SU", "MO", "TU", "WE", "TH", "FR", "SA"]
+# what a part may be: its smallest and largest number, and whether it can count from the end
+alloc PARTS := {
+    BYSECOND: [0, 60, false], BYMINUTE: [0, 59, false], BYHOUR: [0, 23, false], BYMONTHDAY: [1, 31, true],
+    BYYEARDAY: [1, 366, true], BYWEEKNO: [1, 53, true], BYMONTH: [1, 12, false], BYSETPOS: [1, 366, true]
+}
+
+# === Reading and Writing ====================================================
+
+proc whole(text) {
+    alloc digits := text[:1] == "-" or text[:1] == "+" ? text[1:] : text
+    if digits == "" or length(digits) > 9 { return none }
+    for c in digits { if c < "0" or c > "9" { return none } }
+    return text[:1] == "-" ? 0 - int(digits) : int(digits)
+}
+
+# {freq, interval, count, until, wkst, byday: [[nth, weekday]], bymonth: [..] ...}. `until` is the
+# text as it is written, because only who knows the zone can say what it means; see `last` below.
+proc read(text) {
+    alloc r := {freq: "", interval: 1, count: none, until: "", last: none, wkst: 1, byday: []}
+    for name in dict_keys(PARTS) { r[str.to_lower(name)] := [] }
+    for part in str.split(str.to_upper(str.trim(text)), ";") {
+        if part == "" { continue }
+        alloc at := str_find(part, "=")
+        if at < 0 { return none }
+        alloc name := str.trim(part[:at])
+        alloc value := str.trim(part[at + 1:])
+        match name {
+            case "FREQ" {
+                if not (value in FREQS) { return none }
+                r.freq := value
+            }
+            case "INTERVAL" {
+                r.interval := whole(value)
+                if r.interval == none or r.interval < 1 { return none }
+            }
+            case "COUNT" {
+                r.count := whole(value)
+                if r.count == none or r.count < 0 { return none }
+            }
+            case "UNTIL" { r.until := value }
+            case "WKST" {
+                r.wkst := lists.index_of(DAYS, value)
+                if r.wkst < 0 { return none }
+            }
+            case "BYDAY" {
+                for d in str.split(value, ",") {
+                    d := str.trim(d)
+                    alloc day := length(d) < 2 ? -1 : lists.index_of(DAYS, d[length(d) - 2:])
+                    alloc nth := length(d) == 2 ? 0 : whole(d[:length(d) - 2])
+                    if day < 0 or nth == none or nth < -53 or nth > 53 { return none }
+                    append(r.byday, [nth, day])
+                }
+            }
+            # only the calendar that all of this is about
+            case "RSCALE" { if value != "GREGORIAN" { return none } }
+            case "SKIP" { if value != "OMIT" { return none } }
+            else {
+                if not has_key(PARTS, name) {
+                    if name[:2] == "X-" { continue }
+                    return none
+                }
+                alloc [low, high, back] := PARTS[name]
+                for v in str.split(value, ",") {
+                    alloc n := whole(str.trim(v))
+                    if n == none or not (n >= low and n <= high or back and n <= -low and n >= -high) { return none }
+                    append(r[str.to_lower(name)], n)
+                }
+            }
+        }
+    }
+    return r.freq == "" ? none : r
+}
+
+proc write(r) {
+    alloc out := ["FREQ=" + r.freq]
+    if r.interval != 1 { append(out, f"INTERVAL={r.interval}") }
+    if r.count != none { append(out, f"COUNT={r.count}") }
+    if r.until != "" { append(out, "UNTIL=" + r.until) }
+    if length(r.byday) > 0 { append(out, "BYDAY=" + list_join([(d[0] == 0 ? "" : f"{d[0]}") + DAYS[d[1]] for d in r.byday], ",")) }
+    for name in dict_keys(PARTS) {
+        alloc list := r[str.to_lower(name)]
+        if length(list) > 0 { append(out, name + "=" + list_join([f"{n}" for n in list], ",")) }
+    }
+    if r.wkst != 1 { append(out, "WKST=" + DAYS[r.wkst]) }
+    return list_join(out, ";")
+}
+
+# === Which Days =============================================================
+
+proc sorted(xs) { return lists.unique(lists.sort(xs)) }
+
+# What the rule leaves to the first time, filled in. Kept with the rule, for one start.
+proc complete(r, start) {
+    alloc day := start // DAY
+    alloc [year, month, mday] := time.date_of(day)
+    alloc sec := start - day * DAY
+    alloc c := {**r}
+    alloc free := length(r.byday) == 0 and length(r.bymonthday) == 0 and length(r.byyearday) == 0
+    if free {
+        match r.freq {
+            case "YEARLY" {
+                if length(r.byweekno) > 0 {
+                    c.byday := [[0, time.weekday_of(day)]]
+                } else {
+                    c.bymonthday := [mday]
+                    if length(r.bymonth) == 0 { c.bymonth := [month] }
+                }
+            }
+            case "MONTHLY" { c.bymonthday := [mday] }
+            case "WEEKLY" { c.byday := [[0, time.weekday_of(day)]] }
+        }
+    }
+    alloc rank := lists.index_of(FREQS, r.freq)
+    # the times of a day, or of an hour or a minute for what comes more often than once a day
+    alloc hours := length(r.byhour) > 0 ? sorted(r.byhour) : [sec // 3600]
+    alloc minutes := length(r.byminute) > 0 ? sorted(r.byminute) : [sec // 60 % 60]
+    # a leap second is the last one here
+    alloc seconds := length(r.bysecond) > 0 ? sorted([s > 59 ? 59 : s for s in r.bysecond]) : [sec % 60]
+    c.times := []
+    if rank >= 3 { for h in hours { for m in minutes { for s in seconds { append(c.times, h * 3600 + m * 60 + s) } } } }
+    if rank == 2 { for m in minutes { for s in seconds { append(c.times, m * 60 + s) } } }
+    if rank == 1 { c.times := seconds }
+    if rank == 0 { c.times := [0] }
+    c.rank := rank
+    # with BYMONTH the second Tuesday is that of the month, also in a rule for years
+    c.nth_in_month := r.freq == "MONTHLY" or length(r.bymonth) > 0
+    # "2TU" counts only in months and years
+    c.nth := r.freq == "MONTHLY" or r.freq == "YEARLY"
+    return c
+}
+
+# The number of the week that a day is in, and how many weeks its year has.
+proc week_number(day, wkst) {
+    # the week belongs to the year that has most of it
+    alloc first := day - (time.weekday_of(day) - wkst) % 7
+    alloc year := time.date_of(first + 3)[0]
+    alloc n := (first + 3 - time.days_of(year, 1, 1)) // 7 + 1
+    alloc last := time.days_of(year, 12, 31)
+    alloc end := last - (time.weekday_of(last) - wkst) % 7
+    alloc many := (end + 3 > last ? end - 7 : end) + 3
+    return [n, (many - time.days_of(year, 1, 1)) // 7 + 1]
+}
+
+# Whether the rule takes this day, all its parts together.
+proc takes(c, day: Int, year: Int, month: Int, mday: Int): Bool {
+    if length(c.bymonth) > 0 and not (month in c.bymonth) { return false }
+    if length(c.bymonthday) > 0 {
+        if not (mday in c.bymonthday or mday - time.days_in(year, month) - 1 in c.bymonthday) { return false }
+    }
+    if length(c.byyearday) > 0 {
+        alloc n := day - time.days_of(year, 1, 1) + 1
+        if not (n in c.byyearday or n - (time.is_leap(year) ? 366 : 365) - 1 in c.byyearday) { return false }
+    }
+    if length(c.byweekno) > 0 and c.freq == "YEARLY" {
+        alloc [n, of] := week_number(day, c.wkst)
+        if not (n in c.byweekno or n - of - 1 in c.byweekno) { return false }
+    }
+    if length(c.byday) > 0 {
+        alloc weekday := time.weekday_of(day)
+        for [nth, d] in c.byday {
+            if d != weekday { continue }
+            if nth == 0 or not c.nth { return true }
+            alloc before := c.nth_in_month ? mday - 1 : day - time.days_of(year, 1, 1)
+            alloc after := c.nth_in_month ? time.days_in(year, month) - mday : (time.is_leap(year) ? 366 : 365) - 1 - before
+            if nth > 0 and before // 7 + 1 == nth or nth < 0 and after // 7 + 1 == -nth { return true }
+        }
+        return false
+    }
+    return true
+}
+
+proc days_of_month(c, year, month, out) {
+    alloc first := time.days_of(year, month, 1)
+    for i in 0..time.days_in(year, month) { if takes(c, first + i, year, month, i + 1) { append(out, first + i) } }
+    return none
+}
+
+# The days of the period number k, counted from the one with the first time.
+proc days_in_period(c, start_day, k) {
+    alloc out := []
+    match c.freq {
+        case "YEARLY" {
+            alloc year := time.date_of(start_day)[0] + k * c.interval
+            for month in 1..=12 { if length(c.bymonth) == 0 or month in c.bymonth { days_of_month(c, year, month, out) } }
+        }
+        case "MONTHLY" {
+            alloc [y, m, _] := time.date_of(start_day)
+            alloc n := y * 12 + m - 1 + k * c.interval
+            if length(c.bymonth) == 0 or n % 12 + 1 in c.bymonth { days_of_month(c, n // 12, n % 12 + 1, out) }
+        }
+        case "WEEKLY" {
+            alloc first := week_start(c, start_day) + k * c.interval * 7
+            for day in first..first + 7 {
+                alloc [y, m, d] := time.date_of(day)
+                if takes(c, day, y, m, d) { append(out, day) }
+            }
+        }
+        else {
+            alloc day := start_day + k * c.interval
+            alloc [y, m, d] := time.date_of(day)
+            if takes(c, day, y, m, d) { append(out, day) }
+        }
+    }
+    return out
+}
+proc week_start(c, day) { return day - (time.weekday_of(day) - c.wkst) % 7 }
+
+# When the period number k begins, in days. Nothing in it is earlier.
+proc begin_of(c, start_day, k) {
+    match c.freq {
+        case "YEARLY" { return time.days_of(time.date_of(start_day)[0] + k * c.interval, 1, 1) }
+        case "MONTHLY" {
+            alloc [y, m, _] := time.date_of(start_day)
+            alloc n := y * 12 + m - 1 + k * c.interval
+            return time.days_of(n // 12, n % 12 + 1, 1)
+        }
+        case "WEEKLY" { return week_start(c, start_day) + k * c.interval * 7 }
+        else { return start_day + k * c.interval }
+    }
+}
+
+# Those of a set that BYSETPOS wants.
+proc chosen(c, walls) {
+    if length(c.bysetpos) == 0 { return walls }
+    alloc n := length(walls)
+    return [w for i, w in walls if i + 1 in c.bysetpos or i - n in c.bysetpos]
+}
+
+# === When ===================================================================
+
+# The times from `from` until before `to`, at most `most`. r.last, when it is not none, is the
+# wall behind which there are no more: whoever reads UNTIL puts it there.
+proc between(r, start, from, to, most) {
+    alloc out := []
+    alloc counted := 1                      # `start` is the first one
+    if start >= from and start < to { append(out, start) }
+    if r.last != none and r.last < start { return out }
+    if r.count != none and r.count <= 1 { return out }
+    alloc c := complete(r, start)
+    alloc state := {out: out, counted: counted, over: false}
+    proc offer(w) {
+        if w <= start { return true }
+        if c.last != none and w > c.last or w >= to or c.count != none and state.counted >= c.count {
+            state.over := true
+            return false
+        }
+        state.counted += 1
+        if w >= from {
+            append(state.out, w)
+            if length(state.out) >= most {
+                state.over := true
+                return false
+            }
+        }
+        return true
+    }
+    if c.rank < 3 { return often(c, start, from, to, offer, state) }
+    alloc start_day := start // DAY
+    alloc k := 0
+    if c.count == none and from > start {
+        # what lies before it needs no looking at
+        alloc far := from // DAY - start_day
+        alloc per := c.freq == "YEARLY" ? 366 : c.freq == "MONTHLY" ? 31 : c.freq == "WEEKLY" ? 7 : 1
+        k := far // (per * c.interval) - 1
+        if k < 0 { k := 0 }
+        loop begin_of(c, start_day, k + 1) * DAY <= from { k += 1 }
+        # times of the period before can only be earlier
+    }
+    alloc steps := 0
+    loop steps < STEPS {
+        steps += 1
+        alloc begin := begin_of(c, start_day, k) * DAY
+        if begin >= to or c.last != none and begin > c.last { break }
+        alloc walls := []
+        for day in days_in_period(c, start_day, k) { for t in c.times { append(walls, day * DAY + t) } }
+        for w in chosen(c, walls) { if not offer(w) { return state.out } }
+        k += 1
+    }
+    return state.out
+}
+
+# Once an hour, a minute or a second.
+proc often(c, start, from, to, offer, state) {
+    alloc unit := UNITS[c.freq]
+    alloc base := start - start % unit
+    alloc step := c.interval * unit
+    alloc k := c.count == none and from > start ? (from - base) // step : 0
+    alloc steps := 0
+    loop steps < STEPS {
+        steps += 1
+        alloc at := base + k * step
+        if at >= to or c.last != none and at > c.last { break }
+        alloc day := at // DAY
+        alloc [y, m, d] := time.date_of(day)
+        # the end of what cannot be, or -1
+        alloc skip := -1
+        if not takes(c, day, y, m, d) { skip := (day + 1) * DAY }
+        elif length(c.byhour) > 0 and not (at // 3600 % 24 in c.byhour) { skip := (at // 3600 + 1) * 3600 }
+        elif unit < 3600 and length(c.byminute) > 0 and not (at // 60 % 60 in c.byminute) { skip := (at // 60 + 1) * 60 }
+        elif unit == 1 and length(c.bysecond) > 0 and not (at % 60 in c.bysecond) { skip := at + 1 }
+        if skip >= 0 {
+            alloc next := (skip - base + step - 1) // step
+            k := next > k ? next : k + 1
+            continue
+        }
+        for w in chosen(c, [at + t for t in c.times]) { if not offer(w) { return state.out } }
+        k += 1
+    }
+    return state.out
+}
+
+# The first time at or after `from`, or none.
+proc next(r, start, from) {
+    for far in [40, 400, 4000, 40000] {
+        alloc got := between(r, start, from, from + far * DAY, 1)
+        if length(got) > 0 { return got[0] }
+        if r.last != none and r.last < from { return none }
+    }
+    return none
+}
+
+# The rule after the first time has moved: "every Tuesday" is every Wednesday then, and "the
+# second Tuesday" whatever the new day is in its month. What does not name the old day stays.
+proc moved(r, old, new) {
+    alloc c := {**r}
+    alloc [a, b] := [old // DAY, new // DAY]
+    if a == b { return c }
+    alloc [_, m1, d1] := time.date_of(a)
+    alloc [y2, m2, d2] := time.date_of(b)
+    alloc [w1, w2] := [time.weekday_of(a), time.weekday_of(b)]
+    if r.bymonthday == [d1] { c.bymonthday := [d2] }
+    if r.bymonthday == [d1 - time.days_in(time.date_of(a)[0], m1) - 1] { c.bymonthday := [d2 - time.days_in(y2, m2) - 1] }
+    if r.freq == "YEARLY" and r.bymonth == [m1] { c.bymonth := [m2] }
+    if length(r.byday) > 0 and w1 in [d[1] for d in r.byday] {
+        if length(r.byday) == 1 and r.byday[0][0] != 0 {
+            alloc nth := r.byday[0][0]
+            alloc last := d2 + 7 > time.days_in(y2, m2)
+            c.byday := [[nth < 0 and last ? -1 : (d2 - 1) // 7 + 1, w2]]
+        } else {
+            alloc days := []
+            for d in r.byday {
+                alloc x := d[1] == w1 ? [d[0], w2] : d
+                if not (x in days) { append(days, x) }
+            }
+            c.byday := days
+        }
+    }
+    return c
+}
