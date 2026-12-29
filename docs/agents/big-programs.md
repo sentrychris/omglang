@@ -563,6 +563,12 @@ The desktop speaks 19 languages ([its README](../../tools/lang/README.md),
   and protocols are described in its documentation.
 - An option that is not known has to be refused. Taking it in silence was the mistake
   found most often.
+- What a program writes that git starts goes to `say.output()` or `say.errors()`, never to
+  `">>/dev/fd/1"`: that opens a file once more, and the two write over each other.
+- A setting given with `-c` is in the environment, `GIT_CONFIG_PARAMETERS`, so it holds in
+  every program that git starts. `main.omg` starts itself once more for it.
+- `git daemon` reads what strangers write: `daemon.omg` checks a path before anything looks
+  at the disk, and names in its log cannot steer a terminal.
 - Building it takes `omg` ten seconds. `omg --check tools/unix/git.omg` is quick.
 - Suite: `tests/run.sh git`.
 
