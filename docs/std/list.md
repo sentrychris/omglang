@@ -358,7 +358,8 @@ guests                                 # ["Ada", "Cy"]
 list.unique(xs: List): List
 ```
 
-Each item once, where it comes first.
+Each item once, where it comes first. Dicts with as many entries are compared one with
+the other, which takes long for many thousands of them.
 
 ```omg
 list.unique([3, 1, 3, 2, 1])           # [3, 1, 2]

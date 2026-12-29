@@ -111,6 +111,8 @@ Without these two it is as large as what it shows needs.
 - `show(widget)`: what is in it
 - `run()`: open it, and come back when it is closed
 - `quit()`: close it
+- `tick()`: draw what has changed and call what is due, without waiting: before
+  `save_picture`, and in tests
 - `set_title(text)`
 - `after(ms, fn)`, `every(ms, fn)`: call a proc later, once or again and again. They
   give a number with which `cancel(number)` stops it
