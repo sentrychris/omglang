@@ -67,6 +67,13 @@ av1 = ["-c:v", "libaom-av1", "-crf", "4", "-b:v", "0", "-g", "25", "-cpu-used", 
 ffmpeg(*inputs, *both, *av1, "-c:a", "alac", "-c:s", "mov_text", "av1.mp4")
 # the sound begins a second later than the pictures, and is over before them
 ffmpeg(*picture, "-itsoffset", "1", *SAMPLES, half, "-map", "0:v", "-map", "1:a", *h264, "-c:a", "flac", "late.mkv")
+# with chapters, one of them without a name; MP4 has them twice, and one of the two lists leaves that out
+marks = f"{work}/marks.txt"
+with open(marks, "w") as f:
+    f.write(";FFMETADATA1\n")
+    for a, b, name in [(0, 1000, "The beginning"), (1000, 2200, "Größer; 森"), (2200, 3000, "")]:
+        f.write(f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={a}\nEND={b}\n" + (f"title={name}\n".replace(";", "\\;") if name else ""))
+ffmpeg(*picture, "-i", marks, "-map", "0:v", "-map_chapters", "1", *h264, "chapters.mp4")
 # nothing here can be shown
 ffmpeg(*picture, *SAMPLES, up, "-map", "0:v", "-map", "1:a", "-c:v", "mpeg4", "-q:v", "20", "-c:a", "flac", "strange.mkv")
 
