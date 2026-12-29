@@ -6,6 +6,46 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- G60. A mail program: `omg-mail` with a window and `mail` for the terminal. It reads and
+  sends over IMAP and SMTP, always encrypted, works without a connection and catches up later,
+  finds the servers of an address, shows threads, and answers invitations. A mail that is
+  designed as a page is drawn by a process without rights, and its pictures from elsewhere are not
+  fetched ([guide](tools/mail/README.md), [ADR 62](docs/adr/0062-mails-are-read-from-the-disk.md)).
+  Tried with made-up servers, Dovecot and Postfix, never with an account of a real provider. Outlook.com
+  lets nobody in without OAuth 2, which is not there.
+  - `omg-keys` keeps passwords for programs in an encrypted file, which opens with the login
+    ([ADR 61](docs/adr/0061-passwords-that-programs-keep.md)).
+- T24. The web browser shows pages inside of pages (`<iframe>`, `<frameset>`), as logins, payments,
+  films and maps need them. Each has a process of its own without rights, so the page around cannot
+  see what is typed into the one inside, nor the other way. Scripts of both talk with
+  `postMessage()`; `sandbox`, `frame-ancestors`, `X-Frame-Options` and `SameSite` are kept, and
+  storage in a page of another site is kept apart. A frame costs about 5 ms and 6 MB
+  ([ADR 53](docs/adr/0053-a-page-in-a-frame-is-a-page-of-its-own.md)). Scripts cannot reach into frames of their
+  own site yet (T38), and no real payment has been tried.
+- T36. Web pages can draw: `<canvas>` with its 2D context, `Path2D`, `ImageData`, `ImageBitmap`,
+  `OffscreenCanvas` and `DOMMatrix`. Of 275 drawings made up at random about 0.2% of the pixels
+  look different from Chromium's. No WebGL and no filters.
+- K40. Files on disks of Linux with ext4, ext3 and ext2 can be changed as well, also on volumes of LVM:
+  owners, permissions and links stay, and the disk's own journal keeps it in order when the power
+  fails ([ADR 52](docs/adr/0052-writing-to-disks-of-linux.md)). `e2fsck` and Linux find nothing wrong; no disk that
+  somebody works with has been tried.
+- K40. Disks with btrfs show what programs had saved right before a crash, and can be on several
+  disks (RAID0, 1, 10, 5, 6), also with as many missing as RAID allows. `omg-mount` finds the others by
+  itself, but never puts a stick together with a disk of the computer; `--with` names them. 128
+  disks after a crash and 28 sets of several had the same files as with Linux.
+- G61. PDF documents: pages can be turned, moved, removed, added from other documents, and saved as a
+  document of their own, in the list at the side and in the menu Pages. The file is written anew then,
+  so that a page that was removed is really gone ([ADR 60](docs/adr/0060-pages-of-documents.md)).
+  - `pdfunite` and `pdfseparate`, as in Poppler.
+  - Signing: what an author locks with a signature stays locked and is said before; a service that the user
+    names can confirm the time. It gets a checksum and nothing else.
+  - Repaired: "Save a copy" copied whatever stood in the file, also when another program had written only half of it.
+- K48. The processor sleeps deeply while it has nothing to do (MWAIT, with the depths that the firmware's
+  tables name) and chooses its speed itself, saving more on the battery. `omg-power processor`
+  shows it, `omg-power compare` measures whether it helps, `idle` and `speed` in `/etc/power.toml` change it. A
+  computer that does not come back twice in a row sleeps only lightly from then on
+  ([ADR 58](docs/adr/0058-how-deeply-a-processor-sleeps.md)). The report of a stick says each minute what
+  the processor and the battery did. Tried with an imitated processor only.
 - T28. In the web browser each page runs in a process of its own that has no
   rights: it cannot open a file, reach the network or start a program, and the
   cookies of other sites are not in it. So a mistake in the reader of a script, a
