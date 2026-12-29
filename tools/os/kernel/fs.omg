@@ -773,6 +773,7 @@ alloc fs_has_links     := 0               # there may be some, on one of the vol
 alloc fs_walk_buf      := 0               # room for two paths: see fs_walk_n
 alloc fs_missing       := -1              # what fs_walk_n tells besides its result
 alloc fs_outside       := 0
+alloc fs_found_in      := -1              # the directory in which fs_walk_n found the last name
 
 # Follow the first n bytes of a path from `dir`, or from the root when it
 # starts with a slash. Returns the entry, or an error. Links on the way are
@@ -815,6 +816,7 @@ proc fs_walk_names(dir, path, n, last) {
     alloc other := fs_walk_buf
     fs_missing := -1
     fs_outside := 0
+    fs_found_in := -1
     if top < 0 {
         return top
     }
@@ -871,6 +873,7 @@ proc fs_walk_names(dir, path, n, last) {
             if cur == 0 - ENOENT { fs_walk_missed(up, path + at, len, n - at, other) }
             return cur
         }
+        fs_found_in := up
         at += len
         alloc kind := __peek32(fs_node_ent(cur) + E_KIND)
         if kind == ENT_FREE {
@@ -1050,6 +1053,36 @@ proc fs_path_of(idx, buf, max) {
     return r
 }
 
+# The same, but of several names of a file the one that it has in directory `by`, if that is not
+# -1 and there still is one.
+proc fs_path_by(node, by, buf, max) {
+    fs_enter()
+    alloc r := 0 - ENOENT
+    alloc v := fs_vol_of(node)
+    if by >= 0 and v != 0 and fs_vol_of(by) == v and fs_links(node) > 1 and fs_up_now(node) != by {
+        if fs_look_into(by) == 0 { r := fs_path_of(by, buf, max) }
+    }
+    if r > 0 {
+        alloc next := Kind(kind_of(v)).next
+        alloc len := r == 1 ? 0 : r             # "/" has its slash
+        r := 0 - ENOENT
+        alloc more := __icall3(next, v, by & NODE_MASK, 0)
+        loop more > 0 and r < 0 {
+            if found_file - 1 == node & NODE_MASK and len + found_len + 2 <= max {
+                __poke8(buf + len, 47)
+                __memcpy(buf + len + 1, found_text, found_len)
+                r := len + 1 + found_len
+                __poke8(buf + r, 0)
+            } else {
+                more := __icall3(next, v, by & NODE_MASK, found_place)
+            }
+        }
+    }
+    if r < 0 { r := fs_path_of(node, buf, max) }
+    fs_leave()
+    return r
+}
+
 # The full path of what `path` means in `dir`. The last component need not
 # exist.
 proc fs_full_path(dir, path, buf, max) {
@@ -1088,7 +1121,7 @@ proc fs_new_entry(v, parent, name, len, kind, mode) {
     if fs_is_left(dir) {
         return 0 - ENOENT
     }
-    if fs_may(dir, MAY_WRITE | MAY_RUN) == 0 {
+    if land_make(dir, kind, mode) != 0 or fs_may(dir, MAY_WRITE | MAY_RUN) == 0 {
         return 0 - EACCES
     }
     if kind == ENT_DIR { mode := mode | (fs_mode(dir) & MODE_SETGID) }
@@ -1144,6 +1177,7 @@ proc fs_rmdir(dir, path) {
         alloc idx := r & NODE_MASK
         alloc named := fs_named
         alloc denied := fs_may_remove(from, r)
+        if denied == 0 { denied := land_may(from, -1, LAND_NO_DIR) }
         if idx == 0 {
             r := 0 - EBUSY                      # a volume
         } elif denied != 0 {
@@ -1184,6 +1218,7 @@ proc fs_delete(dir, path) {
         alloc idx := r & NODE_MASK
         alloc named := fs_named
         alloc denied := fs_may_remove(from, r)
+        if denied == 0 { denied := land_may(from, -1, LAND_NO_FILE) }
         if denied != 0 {
             r := denied
         } elif fs_kind(v, idx) == ENT_DIR {
@@ -1215,12 +1250,13 @@ alloc LINKS_PER_FILE   := 65000
 proc fs_link(old_dir, old_path, last, dir, path) {
     fs_enter()
     alloc r := fs_walk(old_dir, old_path, last)
-    if r >= 0 { r := fs_link_node(r, dir, path) }
+    if r >= 0 { r := fs_link_node(r, fs_is_dir(r) ? fs_up_now(r) : fs_found_in, dir, path) }
     fs_leave()
     return r
 }
 
-proc fs_link_node(node, dir, path) {
+# The same for what is at a node, which was found in directory `by`.
+proc fs_link_node(node, by, dir, path) {
     alloc v := fs_vol_of(node)
     alloc kind := fs_node_kind(node)
     alloc up := fs_walk_parent(dir, path)
@@ -1241,9 +1277,9 @@ proc fs_link_node(node, dir, path) {
     if fs_vol_of(up) != v {
         return 0 - EXDEV
     }
-    if kind == ENT_DIR or Kind(kind_of(v)).link == 0 or fs_may_link(node) == 0 {
-        return 0 - EPERM
-    }
+    alloc denied := fs_may_link(node) == 0 ? 0 - EPERM : land_move(by, node, up, -1, LAND_ONE_MORE)
+    if denied != 0 { return denied }
+    if kind == ENT_DIR or Kind(kind_of(v)).link == 0 { return 0 - EPERM }
     if fs_may(up, MAY_WRITE | MAY_RUN) == 0 {
         return 0 - EACCES
     }
@@ -1387,6 +1423,8 @@ proc fs_rename_node(old_node, node, named, new_dir, new_path, over) {
     if r != 0 {
         return r
     }
+    alloc shut := land_move(old_node, node, up, there, LAND_MOVES)
+    if shut != 0 { return shut }
     alloc k := Kind(kind_of(v))
     alloc m := Renaming(renaming)
     m.dir := old_node & NODE_MASK
@@ -1450,6 +1488,7 @@ proc fs_swap_nodes(old_node, node, named, up, there, there_named) {
     if __peek8(fs_leaf + fs_leaf_len) == 47 and fs_node_kind(there) != ENT_DIR { return fs_no_dir(there) }
     alloc r := fs_above(node, up, 0 - EINVAL)
     if r == 0 { r := fs_above(there, old_node, 0 - EINVAL) }
+    if r == 0 { r := land_move(old_node, node, up, there, LAND_SWAPS) }
     if r == 0 { r := fs_may_rename(old_node, node, up, there) }
     if r == 0 { r := fs_may_rename(up, there, old_node, node) }
     if r != 0 { return r }
@@ -1561,7 +1600,7 @@ proc fs_symlink(dir, target, path) {
                 r := 0 - EPERM                  # it has none
             } elif __peek8(fs_leaf + fs_leaf_len) != 47 {
                 r := 0 - EACCES
-                if fs_may(fs_node(v, parent), MAY_WRITE | MAY_RUN) != 0 { r := __icall6(make, v, parent, fs_leaf, fs_leaf_len, target, len) }
+                if land_make(fs_node(v, parent), ENT_LINK, 0) == 0 and fs_may(fs_node(v, parent), MAY_WRITE | MAY_RUN) != 0 { r := __icall6(make, v, parent, fs_leaf, fs_leaf_len, target, len) }
                 if r >= 0 { notify_name(fs_node(v, parent), fs_leaf, fs_leaf_len, NEWS_CREATE, 0) }
             }
         }
