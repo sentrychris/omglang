@@ -629,6 +629,10 @@ static void test_seize(void) {
     heard("stands");
     get_regs();
     printf("in its loop: %d, call %d\n", regs.pc >= (uint64_t)loop_here && regs.pc <= (uint64_t)loop_here + 4, number());
+    if (regs.pc != (uint64_t)loop_here) {       /* at the other of its two: the steps begin at the first */
+        go(PTRACE_SINGLESTEP, 0);
+        waitpid(child, NULL, __WALL);
+    }
     go(PTRACE_SINGLESTEP, 0);
     heard("a step");
     go(PTRACE_SINGLESTEP, 0);
