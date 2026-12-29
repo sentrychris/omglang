@@ -61,6 +61,13 @@ as after "Shut down", it says that the latest changes are missing. A disk that
 Windows or Linux has encrypted asks for its recovery key or password as well,
 each time: nobody stores it.
 
+Files of Windows (NTFS) can be changed after "Allow changes..." in the menu of
+such a place, or in the message about something that could not be written there.
+It asks first, and for a disk of the computer it needs the password again. The
+menu has this for disks that `omg-mount` could change (`can_allow` in
+[`disks.omg`](disks.omg)). If it cannot be done, it says why, and the files stay
+as they were, to be read.
+
 ## Keys
 
 | Keys | |
