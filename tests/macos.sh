@@ -38,12 +38,8 @@ proc busy(n) {
     for i in 0..n { total += i % 2 }
     return total
 }
-# As long as whoever watches needs to see it, however quick the machine is.
-proc caller() {
-    alloc until := clock_ms() + 300
-    loop clock_ms() < until { if busy(1000000) != 500000 { exit(1) } }
-}
-caller()
+proc caller() { return 1 + busy(80000000) }
+if caller() != 40000001 { exit(1) }
 alloc lib := ffi_open(args[1])
 emit ffi_call(ffi_sym(lib, "profile_work"), "i64:", [])
 ffi_close(lib)

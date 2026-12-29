@@ -12243,7 +12243,7 @@ static Value omg_send_signal(int64_t n, int sig, const char *who) {
         /* One that has ended is still there while somebody holds a handle. */
         if (WaitForSingleObject(p, 0) == WAIT_OBJECT_0) there = 0;
         else if (sig != 0 && !TerminateProcess(p, 128 + (UINT)sig)) {
-            /* We may end it, or there were no handle. "Access is denied" says that it is ending. */
+            /* It could be opened for this, so access denied means that it is just ending. */
             e = GetLastError();
             if (e == ERROR_ACCESS_DENIED) e = 0;
         }

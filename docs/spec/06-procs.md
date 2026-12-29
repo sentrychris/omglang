@@ -23,7 +23,7 @@ emit "change"(1, 2)             # TypeError
 proc f(a, a) { return a }       # SyntaxError
 ```
 
-**[procs.count]** A call gives a value for each parameter, no more and no fewer, but for those with a default value. Otherwise it is a TypeError, and for a proc of the same file that is called by its name a SyntaxError.
+**[procs.count]** A call gives a value for each parameter, no more and no fewer, but for those with a default value. Otherwise it is a TypeError. Where the call names what it calls, it is a SyntaxError before the program runs, also in a line that is never reached: a proc by its name, `module.name` of a file that is imported at the top level, and a built-in function.
 
 ```omg
 ;;;omg
@@ -36,6 +36,12 @@ emit g(1)                       # TypeError
 ;;;omg
 proc f(a, b) { return a + b }
 emit f(1)                       # SyntaxError
+```
+
+```omg
+;;;omg
+import "std/str" as str
+if false { emit str.trim("a", 2) }      # SyntaxError
 ```
 
 **[procs.defaults]** `b := e` gives a parameter a value for calls that leave it out. `e` is worked out in each such call, from left to right, and sees the parameters before it. Behind a parameter with a default value each has one, or it is a SyntaxError.
