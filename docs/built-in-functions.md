@@ -312,9 +312,9 @@ them.
 
 | | |
 | --- | --- |
-| `tcp_listen(host, port)` | a listening TCP socket at an IPv4 or IPv6 address, with the port 0 at one that is free; with the host `"unix:<path>"`, one that is a file on this machine |
+| `tcp_listen(host, port)` | a listening TCP socket at an IPv4 or IPv6 address, with the port 0 at one that is free; with the host `"unix:<path>"`, one that is a file on this machine; with `"fd:3"`, the one that whoever started this program has [handed to it](09-http-server.md#sockets-that-somebody-hands-over) (not on Windows) |
 | `tcp_accept(listener)` | the next connection to it |
-| `tcp_connect(host, port)`, `tcp_connect(host, port, ms)` | a connection to somewhere else; with `ms`, an error when nobody has answered by then |
+| `tcp_connect(host, port)`, `tcp_connect(host, port, ms)` | a connection to somewhere else; with `ms`, an error when nobody has answered by then. `"fd:3"` is a connection that was handed to this program |
 | `tcp_pair()` | two sockets that are connected with each other, for a program that forks. Not through C on Windows |
 | `tcp_read(h, max)` | up to `max` bytes as a byte list; empty once the other side has closed |
 | `tcp_write(h, data)` / `tcp_write(h, data, offset)` | send a string, a byte list or a list of bytes (from `offset` on); returns the number of bytes sent |
