@@ -7,6 +7,8 @@
 said=/tmp/said-ada
 say() { echo "test: $*" > /dev/kmsg; echo "$*" > /tmp/word; }
 until_said() { until grep -q -e "$1" $said 2> /dev/null; do sleep 0.2; done; }
+# and what the window that is about, $window, says itself
+until_window() { until grep -q -e "$1" $window 2> /dev/null; do sleep 0.2; done; }
 # As Ada, who can hear and make sounds
 ada() { /check/as 1000 1000 27,29 "$@"; }
 
@@ -19,7 +21,7 @@ look() {
     echo "On the screen:"
     tail -c 1500 $said
     # What the window that this is about has said (also in tests/sticks and tests/installer)
-    for more in /tmp/said-ada-locked /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents /tmp/said-films /tmp/said-software; do
+    for more in /tmp/said-ada-locked /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents /tmp/said-films /tmp/said-software /tmp/said-settings /tmp/said-planned; do
         [ -e $more ] && echo "$more:" && tail -c 1500 $more
     done
     tail -n 5 /var/log/desktop.log
@@ -64,7 +66,6 @@ if [ -n "$again" ]; then
     # In the settings she lets others log in, which the firewall has to know too, and gives the
     # computer another name. For both she is asked for her password once.
     window=/tmp/said-settings
-    until_window() { until grep -q -e "$1" $window 2> /dev/null; do sleep 0.2; done; }
     OMG_LOGIN=/run/login/1000 ada /bin/env OMG_OUTLINE=/tmp/said /bin/settings remote &
     until_window 'switch "Others can log in here" \[unchecked\]'
     # It can say so before it is on the screen, and then the keys go to another window.
@@ -326,6 +327,31 @@ crontab -l; crontab -u root -l; ls /var/spool/cron
 true' > /check/cron 2>&1
 ada /check/sleep-long 888 &
 until grep -q "job 1" /var/log/cron/ada.log 2> /dev/null; do sleep 0.2; done
+# The window for all of that. She plans a reminder there, for tomorrow, and has it at once as
+# well: what runs without a window or a terminal finds her desktop. Then she takes back the
+# one for tomorrow.
+window=/tmp/said-planned
+ada /bin/env OMG_OUTLINE=/tmp/said /bin/planned &
+until_window 'row "echo a minute'
+until_said 'button "Planned tasks".*\[pressed\]'
+say planned
+until_window 'textbox "Text".*\[focused\]'
+say "a new task"
+until_window 'row "Reminder: feed the cat"'
+grep ' row "[^C]' $window | sed 's/^ *//' > /check/planned
+say reminder
+until_said 'alert "feed the cat"'
+say reminded
+until_window 'dialog "Remove this task?"'
+say "to be removed"
+while grep -q 'row "Reminder' $window; do sleep 0.2; done
+ada /bin/atq >> /check/planned
+say removed
+while ps -e -o comm= | grep -q -x planned; do sleep 0.2; done
+until_said 'alert "feed the cat".*\[focused\]'
+say "to the message"
+while grep -q 'alert "feed the cat"' $said; do sleep 0.2; done
+say "put away"
 
 # What Ada may not do
 ada /bin/sh -c '

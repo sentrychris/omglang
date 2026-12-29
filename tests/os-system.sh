@@ -346,6 +346,21 @@ oss_check "software password" "it asks for the password before it changes someth
 oss_keys e n g i n e ret
 oss_check "for everybody" "and then everybody has the new version"
 oss_keys alt-f4
+oss_check planned "the window with her planned tasks opens"
+oss_keys tab tab ret
+oss_check "a new task" "with a dialog for a new one"
+oss_keys f e e d spc t h e spc c a t tab tab down shift-tab shift-tab ret
+oss_check reminder "a reminder for tomorrow is planned"
+oss_keys tab tab tab ret
+oss_check reminded "done at once as well, it comes to her desktop"
+oss_keys shift-tab ret
+oss_check "to be removed" "the one for tomorrow can be removed"
+oss_keys tab ret
+oss_check removed "and is not planned any more"
+oss_keys alt-f4 meta_l-m
+oss_check "to the message" "the logo key and M go to the reminder"
+oss_keys delete
+oss_check "put away" "which stays until it is put away"
 oss_check heard "two programs play at once"
 oss_check playing "songs are played"
 oss_keys audionext
@@ -449,6 +464,10 @@ assert_eq "what is done at a set time is done as her" "    ada
     one word
     /bin/sh: 1: /etc/passwd: Permission denied
     not who there is" "$(oss_file var/log/cron/ada.log | sed -n '/job 1/,/^[0-9]/p' | grep '^ ')"
+assert_eq "the window knows what crontab and at have planned" 'row "until [ -e /tmp/logged-out ]; do sleep 0.2; done; echo still there > ~/still"
+row "echo a minute >> ~/minutes"
+row "Reminder: feed the cat" [selected]
+2 = ada' "$(oss_file check/planned | sed 's/^\(2\)[[:space:]].* = /\1 = /')"
 assert_eq "that goes on when she logs out, and nothing else does" "still there; a minute; /bin/sh" \
     "$(oss_file home/ada/still); $(oss_file home/ada/minutes | head -n 1); $(oss_file check/left | awk '$2 != "sleep" { print $2 }' | sort -u | tr '\n' ' ' | sed 's/ $//')"
 # The host network can send packets during the test. Remove just the
