@@ -2098,7 +2098,9 @@ OMG_NOINLINE static int omg_compare_slow(Value a, Value b) {
         int c = omg_cmp_int_double(b.v.i, a.v.f);
         return c == OMG_CMP_UNORDERED ? OMG_CMP_UNORDERED : -c;
     }
-    omg_panicf("TypeError", "%s and %s have no order", omg_a_kind(a), omg_a_kind(b));
+    /* `a < b < c` compares what `a < b` gives with `c`. */
+    omg_panicf("TypeError", "%s and %s have no order%s", omg_a_kind(a), omg_a_kind(b),
+               a.tag == OMG_BOOL && (b.tag == OMG_INT || b.tag == OMG_FLOAT) ? ": a < b < c is written a < b and b < c" : "");
     return 0; /* unreachable */
 }
 
