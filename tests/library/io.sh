@@ -45,6 +45,23 @@ if [ -z "$OMG_WINDOWS" ]; then
     fi
 fi
 
+# A pipe cannot be passed over without reading it.
+cat > "$TMPDIR_TEST/skip.omg" <<'EOF'
+;;;omg
+import "std/io" as io
+alloc r := io.input()
+emit f"{r.skip(150000)} {bytes_to_string(r.exactly(2))} {r.skip(100000)} {r.at}"
+EOF
+assert_eq "std/io passes over what comes through a pipe" "150000 ab 49998 200000" \
+    "$( (head -c 150000 /dev/zero; printf 'ab'; head -c 49998 /dev/zero) | "$OMG_NATIVE" "$TMPDIR_TEST/skip.omg" 2>&1 | tr -d '\r')"
+assert_eq "and in the interpreter" "150000 ab 49998 200000" \
+    "$( (head -c 150000 /dev/zero; printf 'ab'; head -c 49998 /dev/zero) | "$OMG_NATIVE" --vm "$TMPDIR_TEST/skip.omg" 2>&1 | tr -d '\r')"
+if command -v node >/dev/null 2>&1; then
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/skip.omg" "$TMPDIR_TEST/skip.js"
+    assert_eq "and as JavaScript" "150000 ab 49998 200000" \
+        "$( (head -c 150000 /dev/zero; printf 'ab'; head -c 49998 /dev/zero) | node "$TMPDIR_TEST/skip.js" 2>&1 | tr -d '\r')"
+fi
+
 # The pipes of a program that this one starts (not in JavaScript, which cannot).
 cat > "$TMPDIR_TEST/pipes.omg" <<'EOF'
 ;;;omg
