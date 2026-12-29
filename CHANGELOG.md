@@ -133,12 +133,22 @@ larger changes are listed; the pull requests have the rest.
   comment under the one that it goes on with.
 - G63. A word processor, `omg-writer`: text with styles, lists, tables, pictures, notes, headers,
   columns and pages, with undo, printing and PDF. It opens and saves `.docx` and `.odt`; what a
-  document has and it cannot keep (comments, suggested changes, drawings, charts, formulas) it
+  document has and it cannot keep (drawings, charts, formulas) it
   names when it opens the file and again before it saves. Macros are neither run nor kept
   ([guide](tools/apps/writer/README.md), [ADR 55](docs/adr/0055-a-word-processor.md)). Its pages were
   compared with those of LibreOffice over 3,033 of its test documents: 95 of 100 have as many. No file of
   it has been opened in Word.
   - Carlito and Caladea come with it, fonts as wide as Calibri and Cambria (3 MB).
+- G70, first part. The word processor keeps comments and suggested changes of `.docx` and `.odt`, and
+  makes them: a menu "Review", a list beside the pages, `F8` from one to the next, accept or refuse one or
+  all. Paper and PDF show suggestions only when the user wants that. What a file has no place for is said
+  before it is saved ([guide](tools/apps/writer/README.md#comments-and-suggested-changes)).
+- G62. A spreadsheet, `omg-sheets`, with 497 functions, undo, sorting, filters, notes, printing and PDF.
+  It opens and saves `.xlsx`, `.ods` and `.csv`, and names what a file has that it cannot keep
+  (charts, pictures, pivot tables) before it saves. Macros are never run
+  ([guide](tools/apps/sheets/README.md), [the engine](tools/sheet/README.md),
+  [ADR 54](docs/adr/0054-a-spreadsheet.md)). 758 test files of LibreOffice were saved here and shown there:
+  99.4 % of 397,000 cells look the same. No file of it has been opened in Excel.
 - G64. A calendar and an address book ([guide](tools/calendar/README.md)): the windows Calendar (month,
   week, day, list) and Contacts, and the command `omg-agenda`. Events repeat, in the time zones of other
   places too, and one time, the later ones or all can be changed. Reminders come as messages of the
