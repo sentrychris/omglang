@@ -25,6 +25,9 @@ larger changes are listed; the pull requests have the rest.
   about 40 ms in place of 120), 400 pictures of 3 MB one after another take 50 ms in place of 380, and
   unpacking gzip 15.7 % fewer instructions. On 64-bit ARM a GBA game takes 16.2 % fewer
   instructions, scripts 8.1, films 5.8: counted in QEMU, not timed on an ARM processor.
+- L52, third part. What is only looked at, as in `grid[y][x]` or `length(o.name)`, is not counted any
+  more: multiplying matrices 80 ms in place of 94, trees 202 in place of 228, a page in the browser 595
+  in place of 621 (the least of seven runs). Programs are about 2 % smaller.
 - L38. Programs on Windows can copy themselves (`fork()`), as on Linux and macOS: `std/workers` shares
   work among all processors, and `tcp_pair()` and shared memory work. Tested in Wine; a copy takes
   about 75 ms there ([ADR 71](docs/adr/0071-copies-on-windows.md)).
@@ -43,6 +46,7 @@ larger changes are listed; the pull requests have the rest.
   - A closure in a loop that ends with another loop kept the variable of the last turn.
   - A call above a proc that stands in an `if` was not checked for its number of arguments, and could
     damage the stack.
+  - `math.atan(-0.0)` and `math.atan2` with a -0.0 gave the angle of the other side.
   - JavaScript: two handles that write to one file lost each other's lines, and a file that nobody
     closed stayed empty. Through C others did not see what was written until `file_close`.
 - L56. On macOS `omg FILE` ran large programs on the interpreter without a word. Two of them with a small job
