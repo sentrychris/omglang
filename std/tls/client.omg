@@ -39,7 +39,9 @@ proc status_of(data: Bytes): Bytes? {
 #
 #   protocols   what to talk about (ALPN), the best first
 #   identity    who we are, for servers that ask (identity.omg)
-#   sessions    where tickets are kept, to come back quicker (sessions.omg)
+#   sessions    a Sessions (tickets.omg) where tickets are kept to come back quicker, and
+#   place       the name for that: a ticket is only used again under the same one, so it has to
+#               say all that decides who is believed
 class Client extends engine.Engine {
     proc init(host: String, rules, options: Dict := {}) {
         self._start("server", host == "" ? "" : host + ": ")
@@ -52,6 +54,10 @@ class Client extends engine.Engine {
         self._identity := has_key(options, "identity") ? options.identity : none
         self.tell := has_key(options, "tell") ? options.tell : none
         self._versions := has_key(options, "versions") ? options.versions : [13, 12]
+        self._sessions := has_key(options, "sessions") ? options.sessions : none
+        self._good := none              # in ms since 1970
+        self._place := has_key(options, "place") ? options.place : host
+        self._ticket_of := self._sessions == none or not (13 in self._versions) ? none : self._sessions.take(self._place)
         self._script := words.Script()
         self._random := random_bytes(32)
         self._session := random_bytes(32)
@@ -67,7 +73,7 @@ class Client extends engine.Engine {
     }
 
     proc _forget() {
-        for name in ["_script", "_rules", "_identity", "_keys", "_leaf", "_wants", "_ders", "_staple", "_cookie", "_secrets"] { self[name] := none }
+        for name in ["_script", "_rules", "_identity", "_keys", "_leaf", "_wants", "_ders", "_staple", "_cookie", "_secrets", "_ticket_of"] { self[name] := none }
         return none
     }
 
@@ -100,7 +106,22 @@ class Client extends engine.Engine {
         if new { ext := ext + words.extension(51, words.vec16(words.joined([words.u16(group) + words.vec16(self._half(group).public) for group in shares]))) }
         ext := ext + words.extension(0xFF01, to_bytes([0]))
         if self._cookie != none { ext := ext + words.extension(44, self._cookie) }
-        self._say(1, to_bytes([3, 3]) + self._random + words.vec8(self._session) + words.vec16(words.numbers16([id for id in words.ORDER if words.suite(id).version in self._versions])) + to_bytes([1, 0]) + words.vec16(ext))
+        alloc proof := 0
+        if new and self._sessions != none { ext := ext + words.extension(45, to_bytes([1, 1])) }
+        if self._ticket_of != none {
+            # This one is the last, and at its end is the proof that we know the secret of the ticket.
+            alloc t := self._ticket_of
+            alloc age := (clock_ms() - t.got + t.add) & 0xFFFFFFFF
+            proof := length(t.secret) + 3
+            ext := ext + words.extension(41, words.vec16(words.vec16(t.ticket) + words.u16(age >> 16) + words.u16(age & 0xFFFF)) + words.vec16(words.vec8(bytes_repeat(0, proof - 3))))
+        }
+        alloc body := (to_bytes([3, 3]) + self._random + words.vec8(self._session) + words.vec16(words.numbers16([id for id in words.ORDER if words.suite(id).version in self._versions])) + to_bytes([1, 0]) + words.vec16(ext))
+        if proof > 0 {
+            alloc t := self._ticket_of
+            alloc part := to_bytes([1]) + words.u24(length(body)) + body[:length(body) - proof]
+            body := body[:length(body) - proof + 3] + words.binder(t.hash, t.secret, self._script.sum_with(t.hash, part))
+        }
+        self._say(1, body)
         self._shares := shares
         return none
     }
@@ -120,7 +141,7 @@ class Client extends engine.Engine {
                 r.end_here()
                 for id in ext { if not (id in ["0", "10", "16"]) { self._broken(110, f"extension {id}, which was not asked for") } }
                 self._protocol(ext)
-                self._state := "certificate"
+                self._state := self.info.resumed ? "finished" : "certificate"
             }
             case "certificate" {
                 if kind == 13 and self._wants == none { return self._certificate_request(body, raw) }
@@ -212,7 +233,7 @@ class Client extends engine.Engine {
         alloc retry := random == _RETRY
         if version == 13 {
             if session != self._session { self._broken(47, "an answer to somebody else") }
-            for name in ext { if not (name in (retry ? ["43", "51", "44"] : ["43", "51"])) { self._broken(110, f"extension {name}, which was not asked for") } }
+            for name in ext { if not (name in (retry ? ["43", "51", "44"] : self._ticket_of == none ? ["43", "51"] : ["43", "51", "41"])) { self._broken(110, f"extension {name}, which was not asked for") } }
             if self._suite != none and self._suite.name != suite.name { self._broken(47, "another cipher than it said before") }
         } else {
             if retry or self._retried { self._broken(47, "another version than it said before") }
@@ -223,7 +244,7 @@ class Client extends engine.Engine {
         self._suite := suite
         if retry { return self._again(ext, raw) }
         self.version := version
-        self.info := {version: version == 13 ? "TLS 1.3" : "TLS 1.2", cipher: suite.name, protocol: none, certificate: none}
+        self.info := {version: version == 13 ? "TLS 1.3" : "TLS 1.2", cipher: suite.name, protocol: none, certificate: none, resumed: false}
         self._script.choose(suite.hash)
         self._script.add(raw)
         if version == 13 { return self._keys13(ext) }
@@ -258,6 +279,7 @@ class Client extends engine.Engine {
         self._script.begin_again(self._suite.hash)
         self._script.add(raw)
         self._change()
+        if self._ticket_of != none and self._ticket_of.hash != self._suite.hash { self._ticket_of := none }
         self._hello(shares)
         return none
     }
@@ -271,7 +293,16 @@ class Client extends engine.Engine {
         if not (group in self._shares) { self._broken(47, "a key for a group that was not offered") }
         alloc shared := groups.agree(self._half(group), theirs)
         if shared == none { self._broken(47, "a key that cannot be one") }
-        self._secrets := words.handshake_secrets(self._suite.hash, shared, none, self._script.sum())
+        alloc before := none
+        if has_key(ext, "41") {
+            alloc t := self._ticket_of
+            if ext["41"] != [0, 0] or t.hash != self._suite.hash { self._broken(47, "a ticket that it was not shown") }
+            before := t.secret
+            self.info.resumed := true
+            self._good := t.good
+            self.info.certificate := t.certificate
+        }
+        self._secrets := words.handshake_secrets(self._suite.hash, shared, before, self._script.sum())
         # The dummy that old boxes on the way expect. After it all of ours is sealed.
         if not self._retried { self._change() }
         self._new_write_keys(words.traffic(self._suite, self._secrets.client))
@@ -330,6 +361,8 @@ class Client extends engine.Engine {
         if has_key(leaf, "proven") { try { leaf.proven() } except e: NetError.Tls { self._no_trust(rules, e) } }
         self.info.certificate := self._ders[0]
         self._kind := leaf.kind
+        # A ticket is not better than the certificate that came before it.
+        if has_key(leaf, "until") { self._good := leaf.until * 1000 }
         return none
     }
 
@@ -356,6 +389,8 @@ class Client extends engine.Engine {
             }
         }
         self._say(20, words.finished(hash, s.client, self._script.sum()))
+        # What comes with a ticket later on.
+        if self._sessions != none { self._after := [s.main, self._script.sum()] }
         self._wr_secret := data.client
         self._rd_secret := data.server
         self._new_write_keys(words.traffic(self._suite, data.client))
@@ -415,6 +450,28 @@ class Client extends engine.Engine {
     # Nothing of the handshake may come sealed with the old keys, or in the clear, behind the change.
     proc _changed() {
         if self._state != "finished12" { self._broken(10, "a change of cipher at the wrong time") }
+        return none
+    }
+
+    # --- tickets ----------------------------------------------------------------------------------------
+
+    proc _ticket(body: Bytes) {
+        alloc r := words.Reader(body)
+        alloc life := r.n16() << 16 | r.n16()
+        alloc add := r.n16() << 16 | r.n16()
+        alloc nonce := r.vec8()
+        alloc ticket := r.vec16()
+        words.extensions(r.vec16())
+        r.end_here()
+        # Long ones would make the next hello too long for some.
+        if self._sessions == none or life == 0 or length(ticket) == 0 or length(ticket) > 4096 { return none }
+        # A week is the most that the rules allow, and a day is enough.
+        if life > 86400 { life := 86400 }
+        if self._good != none and time_ms() + life * 1000 > self._good { life := (self._good - time_ms()) // 1000 }
+        alloc hash := self._suite.hash
+        alloc [main, sum] := self._after
+        self._sessions.keep(self._place, {hash: hash, secret: words.next_secret(hash, main, sum, nonce), ticket: ticket, add: add,
+            got: clock_ms(), until: clock_ms() + life * 1000, certificate: self.info.certificate, good: self._good})
         return none
     }
 }
