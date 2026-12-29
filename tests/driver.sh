@@ -1120,6 +1120,55 @@ assert_contains "--test marks passing test PASS" "PASS" "$test_fail_out"
 assert_contains "--test marks failing test FAIL" "FAIL" "$test_fail_out"
 assert_contains "--test prints mixed summary" "3 test(s): 2 passed, 1 failed" "$test_fail_out"
 
+# Procs whose names begin with test_ are tests, if nothing else in the file names them.
+mkdir -p "$TMPDIR_TEST/test_procs"
+cat > "$TMPDIR_TEST/test_procs/shop.omg" <<'EOF'
+;;;omg
+proc price(name) { return {tea: 3, cake: 5}[name] }
+EOF
+cat > "$TMPDIR_TEST/test_procs/shop_test.omg" <<'EOF'
+;;;omg
+import "std/test" as test
+import "shop.omg" as shop
+proc test_tea() { test.eq(shop.price("tea"), 3) }
+proc test_cake() { test.eq(shop.price("cake"), 4) }
+proc test_none() { shop.price("milk") }
+proc test_away() { test.skip("not today") }
+proc test_facts() { facts shop.price("tea") == 3 }
+proc helper() { raise("nobody calls this") }
+EOF
+printf ';;;omg\nproc test_itself() { emit "once" }\ntest_itself()\n' > "$TMPDIR_TEST/test_procs/own_test.omg"
+test_procs() {
+    (cd "$TMPDIR_TEST/test_procs" && "$OMG_NATIVE" "$@" 2>&1; echo "exit code $?") |
+        tr -d '\r' | sed -E -e 's/[0-9]+ ms/N ms/' -e 's/File ".*[\/\\]/File "/'
+}
+assert_eq "--test runs the procs whose names begin with test_" "once
+  PASS  own_test.omg (N ms)
+  FAIL  test_cake: expected 4, got 5
+          File \"shop_test.omg\", line 5, column 25, in test_cake
+            proc test_cake() { test.eq(shop.price(\"cake\"), 4) }
+                                    ^^
+  FAIL  test_none: KeyError: Key 'milk' not found
+          File \"shop_test.omg\", line 6, column 25, in test_none
+            proc test_none() { shop.price(\"milk\") }
+                                    ^^^^^
+          File \"shop.omg\", line 2, column 44, in price
+            proc price(name) { return {tea: 3, cake: 5}[name] }
+                                                       ^
+  SKIP  test_away: not today
+  FAIL  shop_test.omg (5 tests, N ms)
+---
+6 test(s): 3 passed, 2 failed, 1 skipped (N ms)
+exit code 1" "$(test_procs --test)"
+assert_eq "--test --only, with those that pass" "  ok    test_tea (N ms)
+  PASS  shop_test.omg (1 test, N ms)
+---
+1 test(s): 1 passed, 0 failed (N ms)
+exit code 0" "$(test_procs --test --only tea --all .)"
+assert_contains "--test on the interpreter" "5 test(s): 2 passed, 2 failed, 1 skipped" "$(test_procs --vm --test shop_test.omg)"
+printf ';;;omg\nimport "std/test" as test\nproc test_x() { test.eq(1, 1 }\n' > "$TMPDIR_TEST/test_procs/broken_test.omg"
+assert_contains "--test on a file that is not written correctly" "FAIL  broken_test.omg (" "$(test_procs --test broken_test.omg)"
+
 assert_exit_code "--test on missing path → exit 1" 1 \
     "$OMG_NATIVE" --test "$TMPDIR_TEST/no_such_test_dir"
 

@@ -32,7 +32,7 @@ starts another program (`cc`).
 | `omg f.omgb` | `run_omgb` |
 | `omg -e` / `--eval` | `run_source_text(code, "<eval>", args)` |
 | `omg --fmt [--check]` | `fmt_files` → `fmt_source` (4-space brace/bracket/paren-aware formatter; `--check` exits 1 if any file differs) |
-| `omg --test [path...]` | `run_tests` → `test_collect_files` + `test_run_one` (discovers and runs `*_test.omg` files with timing & pass/fail summary) |
+| `omg --test [--only TEXT] [--all] [path...]` | `run_tests` → `test_collect_files` finds the `*_test.omg` files, `test_names` their procs `test_*`. A file that has some runs in a process of its own through `omg -e` and `test_program`, a few lines that call `run` of `std/test`; any other file runs as it is and counts as one test |
 | REPL | `run_repl`, `repl_compile_and_run` (globals persist: `compile_source_with_globals`) |
 | `--compile` | `compile_only` |
 | `--check` | `check_only` → `cc.check_file` (static undefined-name and static-module export/arity checks), then `flow.check_all` |
@@ -288,7 +288,10 @@ may raise its own again, and the copy of a `finally` block for an error, begins
 with BUILTIN `error_trail`, which gives these places as a value, and keeps it in
 a variable beside the text of the error. BUILTIN `error_trail_back` with both
 comes right before RAISE 6. What the value is only the runtime knows. Programs
-cannot call the two: they are not in `cc_builtins`.
+cannot call the two: they are not in `cc_builtins`. `traceback()` is a builtin that
+gives the same places as a text. In a handler the compiler puts `error_trail_back` in
+front of it, with what the handler kept, so it is about the handler's own error (the
+call is `_omg_traceback_of` in the syntax tree, a name that no program can write).
 
 Layout and conventions (see them with `bin/omg --disasm f.omg`):
 
