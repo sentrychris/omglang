@@ -36,15 +36,15 @@ What is being done in each lane, and what to take if nobody has it:
 
 | Lane | Being done | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
-| L | L51, L52, L53, and L22 with them | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
+| L | L51, L52, L53 | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
 | K | K52, then K51; disks of Macs (K64) | K63: what is left of checking disks |
 | D | Wi-Fi (K50), Bluetooth (D8) | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
 | G | G49, G54, G62, G66, G67, G68 | G61, G65, G69 and G70: what PDF documents, mail, the calendar and the word processor still lack |
 | I | | I9 needs a person: no update can be published without a key |
 | T | T29, T30, T31, T38 | T39 |
 
-**Numbers.** New items take the next free one: L60, K67, D9, G72, I14, T40, P3.
-Those below them that are not in this list are given out. New decisions: 73, or
+**Numbers.** New items take the next free one: L60, K67, D9, G72, I14, T42, P3.
+Those below them that are not in this list are given out. New decisions: 74, or
 the next free one when the pull request goes in.
 
 ## What only a person can do
@@ -68,11 +68,10 @@ the next free one when the pull request goes in.
 | L53 | M | taken | **Mistakes in the compiler**: programs made at random have to do the same on the VM and in all three back ends |
 | L57 | S | open; written | **What `omg-lsp` lacks**: tried on Windows, its help page in the other languages, and the VS Code extension using it in place of the server of its own |
 | L59 | S | open | **`udp_open` for one address only** (`connect`), so that the system keeps others out. `tools/names/real.omg` then uses it |
-| L22 | S | taken | **Memory after a caught error, in C builds.** Machine code gives everything back. Through C the variables of the procs that were left stay in memory: 111 to 1,081 bytes for each error. A trial with `__attribute__((cleanup))`, `-fexceptions` and `_Unwind_ForcedUnwind` works with gcc and clang, not with MinGW. It costs 5 µs for an error instead of 0.16, and clang takes 160 s for `omg` instead of 130 |
 | L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. Not measured again since large tables became data |
+| L38 | S | mostly finished | **A profiler that sees into shared libraries.** The other half, workers on Windows, is there |
 | L31 | S | open | **Dead keys in windows of the runtime.** On other X servers `´` and `e` make `e` in a program that uses `window_open`. Windows of the toolkit have them, and so does everything on the desktop of OMG |
 | L33 | S | Windows is finished, for gdb | **Debug information for macOS**, and lines for the runtime's own procs. Visual Studio's debugger reads another format and was not tried |
-| L38 | S | open | **Workers on Windows**, where a program cannot be copied: a new one that is given its work. And a profiler that sees into shared libraries |
 
 ## OMG OS
 

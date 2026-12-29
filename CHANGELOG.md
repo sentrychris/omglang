@@ -20,6 +20,20 @@ larger changes are listed; the pull requests have the rest.
   180 ms in place of 207, a page in the browser 770 in place of 823, `md2html` 35.4 in place of 39.5.
   Keys of dicts are found by code written by hand, and a loop takes for granted what an interpreter
   keeps in its variables.
+- L52, second part. `self.text := self.text + more` and `xs[i] += more` no longer copy the whole text
+  (100,000 letters 4 ms in place of 151). Large lists grow without being copied (six million numbers
+  about 40 ms in place of 120), 400 pictures of 3 MB one after another take 50 ms in place of 380, and
+  unpacking gzip 15.7 % fewer instructions. On 64-bit ARM a GBA game takes 16.2 % fewer
+  instructions, scripts 8.1, films 5.8: counted in QEMU, not timed on an ARM processor.
+- L38. Programs on Windows can copy themselves (`fork()`), as on Linux and macOS: `std/workers` shares
+  work among all processors, and `tcp_pair()` and shared memory work. Tested in Wine; a copy takes
+  about 75 ms there ([ADR 71](docs/adr/0071-copies-on-windows.md)).
+- L58. `omg --build --many LIST OUT` builds several programs into one file, which is then the one whose
+  name it was started with. The 75 programs of OMG OS take 114 MB like that, and 466 by themselves
+  (the system does not use it yet). Every program is about 5.5 % smaller, because its table of lines is
+  ([ADR 72](docs/adr/0072-several-programs-in-one-file.md)).
+- L22. Programs that are built through C give back all memory after a caught error, as machine code does.
+- `omg --build --steps` builds a program that a debugger can go through line by line, with its variables.
 - L53, first part. Mistakes in the compiler, found with programs made at random. These gave wrong
   results without a word:
   - Of two procs with one name in different branches always the last one ran. **A name that is declared
