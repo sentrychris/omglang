@@ -67,9 +67,9 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | --- | --- |
 | [`std/json`](json.md) | Reading and writing JSON (RFC 8259). |
 | [`std/yaml`](yaml.md) | The settings of many other programs, and any data that people should be able to read (YAML 1.2). |
+| [`std/csv`](csv.md) | Tables as text, as spreadsheets save and open them (CSV, RFC 4180). |
 | [`std/toml`](toml.md) | Settings that people write by hand (TOML 1.0). |
 | [`std/ini`](ini.md) | Settings in lines with `name = value` below `[section]`, as many programs have them. |
-| [`std/csv`](csv.md) | Tables as text, as spreadsheets save and open them (CSV, RFC 4180). |
 | [`std/url`](url.md) | Addresses of the web, taken apart and put together. |
 | [`std/crypto`](crypto.md) | Checksums, and proof that a message is from somebody who knows a secret. |
 | [`std/html`](html.md) | HTML, read as a browser reads it. |

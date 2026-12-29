@@ -74,7 +74,7 @@ a `:` there.
 | [`Decimal.abs`](#decimalabs) | The same number without its sign. |
 | [`Decimal.sign`](#decimalsign) | -1 for a number below 0, 1 for one above, and 0 for 0. |
 | [`Decimal.to_int`](#decimalto_int) | The same number as an Int. |
-| [`Decimal.to_data`](#decimalto_data) | Its text, which is what JSON, YAML and others write for it. |
+| [`Decimal.to_data`](#decimalto_data) | Its text, which is what JSON, YAML and others write for it, without zeros at the end. |
 | [`Decimal.to_float`](#decimalto_float) | The Float that is nearest to it. |
 | [`of`](#of) | The number that a text, an Int or another Decimal stands for. |
 | [`from_float`](#from_float) | The number that a Float is shown as, with the fewest digits that mean this Float. |
@@ -195,7 +195,8 @@ decimal.of("3.99").round(0, "down").to_int()    # 3
 to_data(): String
 ```
 
-Its text, which is what JSON, YAML and others write for it.
+Its text, which is what JSON, YAML and others write for it, without zeros at the end. For an amount of money with its
+two places write `price.fixed(2)`.
 
 ## Decimal.to_float
 
