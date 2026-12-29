@@ -68,6 +68,18 @@ TCP, `user32.dll` and `gdi32.dll` if it opens a window, `winmm.dll` if
 it plays sound), which are part
 of Windows, and from nothing else: no C runtime DLL, no OMG. You can copy it to another machine as it is.
 
+When such a program is started with a double click, Windows opens a terminal for it. One that
+lives in a window of its own has no use for that:
+
+```powershell
+omg --build --window game.omg      # writes game.exe
+```
+
+It has no output and no input then, unless whoever starts it gives it some (`game.exe > log.txt`), and
+what it `emit`s is gone. An error that ends it comes in a box with the traceback. Programs that it starts with
+`process_start` and a stream of their own get no terminal either; others still open one. On Linux and
+macOS `--window` changes nothing, so the line can stay the same.
+
 ## Rebuilding the toolchain
 
 After changing anything in `src\`:
