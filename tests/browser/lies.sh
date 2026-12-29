@@ -42,6 +42,8 @@ curl -s -m 5 "$BR_AT/heard" > /dev/null 2>&1
 assert_eq "it hears nothing from another site that this does not want, and cannot ask as somebody else" "$(cat $BR_LIES/others.expected)" "$(br_lies http://one.test/page/lies/others.html)"
 assert_eq "a page in a frame has a say about itself and its own frames, and about nothing else in the window" "$(cat $BR_LIES/frames.expected)" "$(br_lies http://one.test/page/lies/frames.html)"
 assert_eq "it cannot call itself another site, and leads only where a link could" "$(cat $BR_LIES/moves.expected)" "$(br_lies http://one.test/page/lies/moves.html)"
+assert_eq "it writes nothing into a database that it has not open, or not the version that it wanted" "$(cat $BR_LIES/shelf.expected)" \
+    "$(br_lies http://one.test/page/lies/shelf.html | sed 's/[0-9a-f]*\(-[0-9a-f]*\)\{7\}/ID/;/the page has ended/q')"
 
 # `br_lie STEPS`: what the browser says first about a page that has just these
 br_lie() { br_lies "http://one.test/say/x?h=$(br_quoted "Content-Type: text/html")&b=$(br_quoted "[$1, [\"tell\", \"log\", \"log\", \"it goes on\"]]")" | head -n 1; }

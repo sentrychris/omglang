@@ -889,6 +889,12 @@ DOMContentLoaded interactive
 load" "$(br_page --downloads "$BR_W/broken-off" --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/broken-off.html)"
     assert_eq "what let, const and class at the top of a script are to the others, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-tops.txt)" "$(br_page tests/browser/pages/js/tops.html)"
+    assert_eq "IndexedDB: what happens in which order, in 27 cases, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-indexed-order.txt)" "$(br_page tests/browser/pages/js/indexed-order.html)"
+    assert_eq "... 670 calls that are wrong, or nearly, and the words for them, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-indexed-wrong.txt)" "$(br_page tests/browser/pages/js/indexed-wrong.html)"
+    assert_eq "... which key stands where, and what comes back, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-indexed-values.txt)" "$(br_page tests/browser/pages/js/indexed-values.html)"
     assert_eq "handlers in attributes and properties, their turn among listeners, signals, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-handlers.txt)" "$(br_page tests/browser/pages/js/handlers.html)"
     assert_eq "what a page hears of its style sheets, as in Chromium" \
@@ -935,6 +941,9 @@ $(br_page --collect-always "$BR_AT/page/net.html")"
 
     section "Browser: what it remembers"
     source tests/browser/memory.sh
+
+    section "Browser: databases that pages keep"
+    source tests/browser/stores.sh
 
     section "Browser: files that it saves, and windows"
     source tests/browser/saving.sh
