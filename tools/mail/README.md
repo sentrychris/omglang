@@ -44,6 +44,7 @@ Linux and OMG OS. On Windows and macOS it was never tried.
 | [`list.omg`](list.omg), [`reading.omg`](reading.omg), [`writing.omg`](writing.omg) | the list, a mail on show, a window to write in |
 | [`invited.omg`](invited.omg) | the box with an invitation. What is in it, and the calendar, are the business of [`tools/calendar/invite.omg`](../calendar/invite.omg); names come from [`tools/calendar/book.omg`](../calendar/book.omg) |
 | [`setup.omg`](setup.omg), [`asking.omg`](asking.omg) | setting up an account; passwords and certificates |
+| [`sorting.omg`](sorting.omg), [`lib/rules.omg`](lib/rules.omg) | the dialog with the rules for new mails; which mail a rule fits, and what is done with it |
 | [`command.omg`](command.omg) | `mail` |
 | [`lib/message.omg`](lib/message.omg), [`lib/write.omg`](lib/write.omg) | reads and writes mails (RFC 5322, MIME) |
 | [`lib/line.omg`](lib/line.omg), [`lib/imap.omg`](lib/imap.omg), [`lib/smtp.omg`](lib/smtp.omg) | the connection, and what is said over it |
@@ -69,12 +70,25 @@ or by looking through the last 5,000 when they know neither. Folders are found b
 A mail that was handed over when the connection broke is not sent again: nobody can know whether the server has it. It
 says so, and the user decides.
 
+### Rules for new mails
+
+The postman compares each mail that is new in the inbox with the rules of the account, and the first one that fits counts.
+What a rule wants is written down in `todo` like something that the user has done. He says nothing about mails that go
+elsewhere or are marked as read. A mail that a rule has moved gets the mark `$Sorted`, where the server keeps such marks,
+and its id is remembered in `settled`: whoever takes it back into the inbox, also with another program, finds it there the
+next time, too. Other programs that sort mails on the server (Sieve) know nothing of these rules.
+
+### Looking for words
+
+[`lib/seek.omg`](lib/seek.omg) looks through the mails on this computer, in a process beside the window, 2,000 mails (137 MB) in 0.8 s. The
+server is asked for the others at the same time. The window says when it cannot be asked.
+
 ### Where it all is
 
-- `~/.config/omg/mail.toml`: the accounts, without passwords
+- `~/.config/omg/mail.toml`: the accounts with their other addresses and rules, without passwords
 - `~/.config/omg/certificates.toml`: certificates that somebody has said yes to, as for printers
-- `~/.local/share/omg/mail/ID/`: the mails, as [`lib/store.omg`](lib/store.omg) describes it. The server has all of it, except `todo`, `out`
-  and `writing`: what is not told or sent yet, and what is being written
+- `~/.local/share/omg/mail/ID/`: the mails, as [`lib/store.omg`](lib/store.omg) describes it. The server has all of it, except `todo`, `out`,
+  `settled` and `writing`: what is not told or sent yet, what no rule moves again, and what is being written
 
 ### Which servers an address has
 
@@ -88,8 +102,8 @@ would learn who has a mailbox where.
 - OAuth 2. Outlook.com lets nobody in without it, Google only with an app password. A program has to be registered
   with the provider for it, which a person has to do
 - PGP and S/MIME: such mails say that they are encrypted or signed, and no more
-- Rules and filters, POP3, several addresses for one account, writing in HTML
-- A text that is looked for on this computer only: the server searches in texts
+- POP3, writing in HTML
+- Rules on the server (Sieve). The ones here work while the program is running
 - An invitation cannot be written here: that is done in the calendar, which sends it through `lib/hand.omg`
 
 ## Tests
