@@ -119,6 +119,7 @@ not found. `??` takes another value in its place:
 ```omg
 ;;;omg
 alloc nickname := none
+emit nickname                   # none
 emit nickname == none           # true
 emit nickname ?? "no nickname"  # no nickname
 ```
@@ -156,6 +157,9 @@ emit "42" + 1                   # 421
 emit float("2.5") * 2           # 5.0
 emit int(2.9)                   # 2
 ```
+
+`+` puts a text together with anything. All other signs want numbers, and a text is none, whatever
+stands in it: `"42" * 2` is an error that tells you about `int`.
 
 A text that somebody typed may be no number at all. [`str.to_int`](../std/str.md#to_int)
 gives `none` then, or what you say:
