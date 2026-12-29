@@ -22,8 +22,19 @@
 #     {do: "find", id, words, exact, from} on all pages, beginning with `from`
 #     {do: "fill", serial, id, value}      a text, true or false, or the numbers of what is chosen
 #     {do: "reset", names, but}            see Form.reset()
+#     {do: "note", serial, page, kind, says, by, color, ...}
+#                                          a new note: `quads` of a text that is marked; `at`, [x, y], of a
+#                                          sheet or of words, these with `size` and `turn`, the degrees
+#                                          that the window has turned the page; `line` of a drawing, and `wide`
+#     {do: "change", serial, id, ...}      a note, see Marks.change()
+#     {do: "remove", serial, id}
 #     {do: "undo"}, {do: "redo"}
-#     {do: "save", why}                    all of it with what was filled in
+#     {do: "save", why}                    all of it with what was changed
+#     {do: "signatures", known}            who has signed it, as it is in the file. `known`: certificates in
+#                                          base64, of those the user knows
+#     {do: "sign", name, reason, lines, room, moment, where}
+#                                          a place for a signature, see tools/pdf/signing.omg. `where`: {id} of
+#                                          an empty one, {page, x, y} of a point, or {} for none that is seen
 #
 # and what it gets:
 #
@@ -35,28 +46,63 @@
 #     {kind: "page", page, text, links}
 #     {kind: "found", id, page, at}        [[from, to], ...], characters of its text
 #     {kind: "searched", id}               that was all
-#     {kind: "form", fields, closed, signed, sums} soon after "document": see field() below
-#     {kind: "filled", serial, fields: [[id, value, said], ...], state, undo, redo}
-#                                          those that look different now. `state` is the same
-#                                          number again when all is as it was before
+#     {kind: "form", fields, closed, signed, by_hand, notes, still, add}
+#                                          soon after "document": see field() and note() below. `still`:
+#                                          no notes may be written. `add`: may it be signed where there is no
+#                                          place for that: "seen", "unseen" or ""
+#     {kind: "filled", serial, fields: [[id, value, said], ...], wrong, notes, areas, state, undo, redo}
+#                                          those that look different now, all notes of the pages on
+#                                          which some do, [[page, list], ...], and which parts of
+#                                          these look different, [[page, box], ...]. `state` is the
+#                                          same number again when all is as it was before
 #     {kind: "saved", why, state, size}    and that many bytes; or {kind: "unsaved", why, says}
+#     {kind: "signatures", list}           see signature() below
+#     {kind: "ready", at, size}            and that many bytes, for signing.finish(); or
+#                                          {kind: "unsaved", why: "sign", says}
+#
+# `file` may also be [path, end]: only the first `end` bytes of it, as somebody has signed them. Then
+# nothing can be changed.
 
+import "std/bytes" as bytes
 import "std/json" as json
+import "../../lang/say.omg" as say
+import "../../lib/clock.omg" as clock
 import "../../pdf/about.omg" as about
+import "../../pdf/changes.omg" as changes
 import "../../pdf/document.omg" as document
-import "../../pdf/forms.omg" as forms
 import "../../pdf/looks.omg" as looks
+import "../../pdf/objects.omg" as objects
 import "../../pdf/page.omg" as painter
+import "../../pdf/rules.omg" as rules
+import "../../pdf/signed.omg" as signed
+import "../../pdf/signing.omg" as signing
 import "../../pdf/text.omg" as texts
+import "../../pdf/words.omg" as words
+import "signatures.omg" as signatures
 
 alloc KEPT := 400                      # pages whose text is kept to search in
 alloc MOST := 40_000_000               # pixels of one picture
 alloc ROOM := 64 * 1024 * 1024         # how much larger a file may be than twice what it was
+alloc SIGN_WIDE := 190.0               # points: a signature that is put on a page,
+alloc SIGN_EDGE := 12.0                # and how near to its edge it comes
 
 proc plain(e) {
     alloc at := str_find(e, ": ")
     return at > 0 and at < 30 ? e[at + 2:] : e
 }
+
+proc _around(a, b) {
+    return [a[0] < b[0] ? a[0] : b[0], a[1] < b[1] ? a[1] : b[1], a[2] > b[2] ? a[2] : b[2], a[3] > b[3] ? a[3] : b[3]]
+}
+# What about.moment() has read, in ms since 1970; 0 for none.
+proc _time(t) {
+    if t == none { return 0 }
+    alloc sec := (clock.days_of(t[0], t[1], t[2]) * 24 + t[3]) * 3600 + t[4] * 60 + t[5]
+    return (sec - (t[6] != none ? t[6] * 60 : clock.local(sec * 1000).offset)) * 1000
+}
+
+# [path, end], and not the bytes of a document, which are a list as well.
+proc _is_part(file) { return type_of(file) == 5 and length(file) == 2 and type_of(file[0]) == 4 }
 
 # --- the one that reads -------------------------------------------------------------------
 
@@ -70,16 +116,20 @@ class Worker {
         self.now := ""                 # the one that is being drawn
         self.pages := []               # to read
         self.form := none
-        self.form_due := false         # nobody has looked for one yet
-        self.fills := []               # what is to be done with it
+        self.changes := none           # with that and the notes
+        self.form_due := false         # nobody has looked for them yet
+        self.fills := []               # what is to be done with them
         self.search := none            # {id, want, exact, page, left}
         self.kept := {}                # the text of pages, to search in
         self.kept_exact := false
+        self.password := ""
+        self.known := none             # what is asked about signatures
+        self.old := _is_part(file)
         try {
             alloc b := file
-            if type_of(file) == 4 {
-                alloc h := file_open(file, "rb")
-                try { b := file_read(h) } finally { file_close(h) }
+            if self.old or type_of(file) == 4 {
+                alloc h := file_open(self.old ? file[0] : file, "rb")
+                try { b := self.old ? file_read(h, file[1]) : file_read(h) } finally { file_close(h) }
             }
             self.doc := document.open(b)
             if self.doc.count == 0 and not self.doc.locked and not self.doc.file.named {
@@ -118,13 +168,15 @@ class Worker {
             case "unlock" {
                 if not self.doc.locked { return none }
                 alloc fits := false
+                self.password := m.password
                 try { fits := self.doc.unlock(m.password) } except e { return self.say({kind: "failed", why: plain(e)}, none) }
                 if fits { self.tell() } else { self.say({kind: "locked", wrong: true}, none) }
             }
             case "want" { self.want := m.list }
             case "read" { append(self.pages, m.page) }
             # not at once: half of a page may be drawn
-            case "fill", "reset", "undo", "redo", "save" { append(self.fills, m) }
+            case "fill", "reset", "note", "change", "remove", "undo", "redo", "save", "sign" { append(self.fills, m) }
+            case "signatures" { self.known := [to_bytes(bytes.base64_decode(s)) for s in m.known] }
             case "find" {
                 if m.exact != self.kept_exact {
                     self.kept := {}
@@ -154,6 +206,12 @@ class Worker {
         }
         if self.form_due {
             self.tell_form()
+            return true
+        }
+        if self.known != none {
+            alloc known := self.known
+            self.known := none
+            self.tell_signatures(known)
             return true
         }
         if length(self.pages) > 0 {
@@ -203,32 +261,58 @@ class Worker {
         return self.say({kind: "page", page: n, text: text.packed(), links: links}, none)
     }
 
-    # --- a form ---
+    # --- a form, and notes ---
 
     proc tell_form() {
         self.form_due := false
-        try { self.form := forms.of(self.doc) } except e { }
+        alloc c := changes.of(self.doc)
+        self.changes := c
+        self.form := c.form
         alloc f := self.form
-        if f == none { return self.say({kind: "form", fields: [], closed: false, signed: false, sums: false}, none) }
-        alloc m := {}                  # of each page
-        alloc list := []
-        for p in f.places {
-            if not has_key(m, p.page) { m[p.page] := self.doc.pages[p.page].matrix(1.0, 0) }
-            append(list, self.field(p, about.placed(m[p.page], p.box)))
+        alloc notes := [self.note(n) for n in c.marks.list]
+        alloc still := c.marks.closed or self.old
+        alloc add := self.old ? "" : signing.may_add(self.doc, true) ? "seen" : signing.may_add(self.doc, false) ? "unseen" : ""
+        if f == none { return self.say({kind: "form", fields: [], closed: false, signed: false, by_hand: false, notes: notes, still: still, add: add}, none) }
+        self.speak()
+        f.year := clock.local(time_ms()).year
+        alloc list := [self.field(p, about.placed(self.matrix(p.page), p.box)) for p in f.places]
+        return self.say({kind: "form", fields: list, closed: f.closed or self.old, signed: f.signed, by_hand: f.by_hand, notes: notes, still: still, add: add}, none)
+    }
+    # Months and days have the names of the language of the document, or else of the user.
+    proc speak() {
+        alloc l := none
+        try { l := self.doc.file.at(self.doc.root, "Lang") } except e { }
+        alloc has := say.forms_for(l is objects.Text ? words.of(l) : "")
+        looks.tongue.names := rules.names_of(has.months, has.months_alone, has.days)
+        return none
+    }
+    proc matrix(page) { return self.doc.pages[page].matrix(1.0, 0) }
+    # A note. `may` says what can be done with it, `time` is in ms since 1970 or 0, `size` that of the
+    # letters of words on the page, and `boxes` are the parts of the page that it covers.
+    proc note(n) {
+        alloc k := self.changes.marks
+        alloc m := self.matrix(n.page)
+        alloc boxes := [about.placed(m, b) for b in k.boxes(n)]
+        alloc all := length(boxes) == 0 ? none : boxes[0]
+        for b in boxes { all := _around(all, b) }
+        return {
+            id: n.id, page: n.page, kind: n.kind, to: n.to, box: all, boxes: boxes, says: k.says(n), by: k.by(n),
+            time: _time(about.moment(k.time(n))), color: k.color(n), size: n.kind == "text" ? k.size(n) : 0, may: self.old ? {remove: false, move: false, paint: false, write: false} : k.may(n)
         }
-        return self.say({kind: "form", fields: list, closed: f.closed, signed: f.signed, sums: f.has_sums()}, none)
     }
     # A place where something can be filled in. `size` is that of its letters in points, 0 if the
     # field chooses it.
     proc field(p, box) {
         alloc f := self.form
         alloc kind := p.field.kind
-        alloc out := {id: p.id, page: p.page, box: box, kind: kind, open: f.is_open(p), label: f.label(p), value: f.value(p), said: ""}
+        alloc out := {id: p.id, page: p.page, box: box, kind: kind, open: f.is_open(p) and not self.old, label: f.label(p), value: f.value(p), said: ""}
+        if kind == "sign" { out.empty := f.can_sign(p) and not self.old }
         if kind == "text" {
             out.size := f.size(p)
             out.at_right := f.at_right(p)
             out.many := p.field.has(looks.MANY)
             out.most := f.most(p)
+            out.said := self.said(p)
         }
         if kind == "choice" {
             out.size := f.size(p)
@@ -242,38 +326,139 @@ class Worker {
         if kind == "one" { out.stays := p.field.has(looks.STAYS) }
         return out
     }
+    # What a text or a choice shows, "" when a text shows what is in it.
+    proc said(p) {
+        if not p.field.kind in ["text", "choice"] { return "" }
+        alloc s := self.form.said(p)
+        return p.field.kind == "text" and s == self.form.value(p) ? "" : s
+    }
     proc fill(m) {
         if self.form_due { self.tell_form() }
         alloc f := self.form
+        alloc c := self.changes
+        if m.do == "sign" { return self.sign(m) }
         if m.do == "save" {
             alloc b := none
             alloc why := ""
-            try { b := f == none ? self.doc.file.b : f.saved() } except e { why := plain(e) }
+            try { b := c.saved() } except e { why := plain(e) }
             if b == none { return self.say({kind: "unsaved", why: m.why, says: why}, none) }
-            return self.say({kind: "saved", why: m.why, state: f == none ? 0 : f.state(), size: length(b)}, b)
+            return self.say({kind: "saved", why: m.why, state: c.state(), size: length(b)}, b)
         }
         alloc now := []
+        alloc noted := []
         alloc serial := has_key(m, "serial") ? m.serial : 0
-        if f != none {
-            try {
-                match m.do {
-                    case "fill" {
-                        if m.id >= 0 and m.id < length(f.places) {
-                            alloc p := f.places[m.id]
-                            now := type_of(m.value) == 4 ? f.write(p, m.value) : type_of(m.value) == 5 ? f.choose(p, m.value) : f.tick(p, m.value)
-                        }
+        c.marks.areas := []
+        try {
+            match m.do {
+                case "fill" {
+                    if f != none and m.id >= 0 and m.id < length(f.places) {
+                        alloc p := f.places[m.id]
+                        now := type_of(m.value) == 4 ? f.write(p, m.value) : type_of(m.value) == 5 ? f.choose(p, m.value) : f.tick(p, m.value)
                     }
-                    case "reset" { now := f.reset(m.names, m.but) }
-                    case "undo" { now := f.undo() }
-                    case "redo" { now := f.redo() }
                 }
-            } except e { }
-        }
+                case "reset" { if f != none { now := f.reset(m.names, m.but) } }
+                case "note" {
+                    alloc n := self.new_note(m)
+                    if n != none { noted := [n] }
+                }
+                case "change", "remove" {
+                    alloc list := c.marks.list
+                    if m.id >= 0 and m.id < length(list) { noted := m.do == "remove" ? c.marks.remove(list[m.id]) : c.marks.change(list[m.id], self.of_page(list[m.id].page, m)) }
+                }
+                case "undo" { [now, noted] := c.undo() }
+                case "redo" { [now, noted] := c.redo() }
+            }
+        } except e { }
+        c.noted()
         for p in now { if has_key(self.kept, p.page) { dict_delete(self.kept, p.page) } }
+        alloc pages := []
+        for n in noted {
+            if has_key(self.kept, n.page) { dict_delete(self.kept, n.page) }
+            if not n.page in pages { append(pages, n.page) }
+        }
         return self.say({
-            kind: "filled", serial: serial, fields: [[p.id, f.value(p), p.field.kind == "choice" ? f.said(p) : ""] for p in now],
-            state: f == none ? 0 : f.state(), undo: f != none and length(f.steps) > 0, redo: f != none and length(f.undone) > 0
+            kind: "filled", serial: serial, fields: [[p.id, f.value(p), self.said(p)] for p in now], wrong: m.do == "fill" and f != none ? f.wrong : none,
+            notes: [[page, [self.note(n) for n in c.marks.list if n.page == page and not n.gone]] for page in pages],
+            areas: [[page, about.placed(self.matrix(page), b)] for [page, b] in c.marks.areas],
+            state: c.state(), undo: length(c.steps) > 0, redo: length(c.undone) > 0
         }, none)
+    }
+    # --- signatures ---
+
+    # Of what is in the file. When something was saved, that is more than what was read.
+    proc tell_signatures(known) {
+        alloc list := []
+        try {
+            alloc d := self.doc
+            if length(self.changes.steps) > 0 {
+                d := document.open(self.changes.saved())
+                if d.locked { d.unlock(self.password) }
+            }
+            list := [self.signature(s) for s in signed.of(d, self.password, known)]
+        } except e { }
+        return self.say({kind: "signatures", list: list}, none)
+    }
+    # What signed.omg says of one, for the window. `at` is in ms since 1970, 0 for none, `cert` and `print` are
+    # what the user can keep and compare, `box` is the place on its page.
+    proc signature(s) {
+        proc name(who) { return signatures.name_of(who) }
+        proc line(s) { return signatures.in_line(s, 300) }
+        return {
+            state: s.state, only_time: s.only_time, whole: s.whole, end: s.end, after: s.after, broken: s.broken, name: name(s.who), mail: s.who == none ? "" : line(s.who.mail), by: name(s.by),
+            reason: line(s.says.reason), place: line(s.says.place), at: _time(s.time), clock: line(s.clock), sure: s.sure, trust: s.trust, over: line(s.over), fits: s.fits, people: s.people, weak: s.weak,
+            print: s.print, der: s.der == none ? "" : bytes.base64_encode(s.der), page: s.box == none ? -1 : s.page, box: s.box == none ? none : about.placed(self.matrix(s.page), s.box)
+        }
+    }
+    # Write the place for one into the document, with all that was changed.
+    proc sign(m) {
+        try {
+            alloc what := {place: -1, page: 0, box: none, name: m.name, reason: m.reason, lines: m.lines, room: m.room, moment: objects.Text(string_bytes(m.moment))}
+            alloc w := m.where
+            if has_key(w, "id") { what.place := w.id } elif has_key(w, "page") {
+                what.page := w.page
+                what.box := self.box_at(w.page, w.x, w.y, length(m.lines))
+            }
+            alloc r := signing.prepare(self.changes.saved(), self.password, what)
+            return self.say({kind: "ready", at: r.at, size: length(r.b)}, r.b)
+        } except e { return self.say({kind: "unsaved", why: "sign", says: plain(e)}, none) }
+    }
+    # So large that the lines can be read, with its middle at that point, and all of it on the page.
+    proc box_at(n, x, y, lines) {
+        alloc [w, h] := self.doc.pages[n].size()
+        alloc wide := w < SIGN_WIDE + 2 * SIGN_EDGE ? w - 2 * SIGN_EDGE : SIGN_WIDE
+        alloc high := 8.0 + 13.0 * lines
+        if high > h - 2 * SIGN_EDGE { high := h - 2 * SIGN_EDGE }
+        proc within(v, size, all) { return v < SIGN_EDGE ? SIGN_EDGE : v + size > all - SIGN_EDGE ? all - SIGN_EDGE - size : v }
+        alloc x0 := within(x - wide / 2, wide, w)
+        alloc y0 := within(y - high / 2, high, h)
+        alloc a := self.of_page(n, {line: [x0, y0, x0 + wide, y0 + high]}).line
+        return [a[0] < a[2] ? a[0] : a[2], a[1] < a[3] ? a[1] : a[3], a[0] < a[2] ? a[2] : a[0], a[1] < a[3] ? a[3] : a[1]]
+    }
+    proc new_note(m) {
+        alloc page := self.doc.pages[m.page]
+        alloc what := self.of_page(m.page, m)
+        if m.kind == "text" { what.turn := (page.turn + m.turn) % 360 }
+        return self.changes.marks.add(m.page, what)
+    }
+    # What the window says about places on a page, in the numbers of the page itself.
+    proc of_page(n, m) {
+        alloc a := self.matrix(n)
+        alloc det := a[0] * a[3] - a[1] * a[2]
+        proc back(x, y, dx, dy) { return [((x - dx) * a[3] - (y - dy) * a[2]) / det, ((y - dy) * a[0] - (x - dx) * a[1]) / det] }
+        proc along(list) {
+            alloc out := []
+            for i in 0..length(list) // 2 { for v in back(list[i * 2], list[i * 2 + 1], a[4], a[5]) { append(out, v) } }
+            return out
+        }
+        alloc out := {**m}
+        if has_key(m, "at") { out.at := back(m.at[0], m.at[1], a[4], a[5]) }
+        if has_key(m, "move") { out.move := back(m.move[0], m.move[1], 0.0, 0.0) }
+        if has_key(m, "line") {
+            out.line := along(m.line)
+            out.lines := [out.line]
+        }
+        if has_key(m, "quads") { out.quads := [along([q[0], q[1], q[2], q[3], q[6], q[7], q[4], q[5]]) for q in m.quads] }
+        return out
     }
 
     # One page further.
@@ -339,12 +524,12 @@ class Line {
     }
 }
 
-# The program was started as "PROGRAM --read FILE": do that until the pipe is
-# closed. False when it was started for something else.
+# The program was started as "PROGRAM --read FILE", or with how much of it behind that: do that
+# until the pipe is closed. False when it was started for something else.
 proc serve(args) {
-    if length(args) != 3 or args[1] != "--read" { return false }
+    if not length(args) in [3, 4] or args[1] != "--read" { return false }
     alloc line := Line()
-    line.worker := Worker(args[2], proc(m, b) { return line.say(m, b) }, proc() { return line.hear(0) })
+    line.worker := Worker(length(args) == 4 ? [args[2], int(args[3])] : args[2], proc(m, b) { return line.say(m, b) }, proc() { return line.hear(0) })
     loop true {
         line.hear(0)
         if not line.worker.work() { line.hear(-1) }
@@ -374,9 +559,9 @@ class Reader {
         self.wanted := {}              # keys
         self.told := []
         self.room := ROOM              # for a document that is saved
-        try { self.room += 2 * (type_of(file) == 4 ? file_size(file) : length(file)) } except e { }
+        try { self.room += 2 * (type_of(file) == 4 ? file_size(file) : _is_part(file) ? file[1] : length(file)) } except e { }
         if helper != none {
-            try { self.p := process_start([*helper, "--read", file], {stdin: "pipe", stdout: "pipe", stderr: "null"}) } except e { }
+            try { self.p := process_start([*helper, "--read", *(_is_part(file) ? [file[0], f"{file[1]}"] : [file])], {stdin: "pipe", stdout: "pipe", stderr: "null"}) } except e { }
         }
         if self.p == none { self.local := Worker(file, proc(m, b) { append(self.told, [m, b]) }, proc() { return none }) }
     }
@@ -388,7 +573,7 @@ class Reader {
             case "want" { self.wanted := {w[0]: true for w in m.list} }
             case "read" { self.reading[f"{m.page}"] := true }
             case "find" { self.finding := m.words == "" ? none : m.id }
-            case "fill", "reset", "undo", "redo", "save" { self.filling += 1 }
+            case "fill", "reset", "note", "change", "remove", "undo", "redo", "save", "sign", "signatures" { self.filling += 1 }
         }
         if self.local != none { return self.local.take(m) }
         alloc b := string_bytes(json.stringify(m) + "\n")
@@ -454,9 +639,9 @@ class Reader {
             alloc m := none
             try { m := json.parse(bytes_to_string(self.rest)) } except e { return self.lost() }
             self.rest := to_bytes([])
-            if m.kind in ["picture", "saved"] {
-                alloc many := m.kind == "saved" ? m.size : m.w < 1 or m.h < 1 or m.w * m.h > MOST ? 0 : m.w * m.h * 3
-                if many < 1 or m.kind == "saved" and many > self.room { return self.lost() }
+            if m.kind in ["picture", "saved", "ready"] {
+                alloc many := m.kind != "picture" ? m.size : m.w < 1 or m.h < 1 or m.w * m.h > MOST ? 0 : m.w * m.h * 3
+                if many < 1 or m.kind != "picture" and many > self.room { return self.lost() }
                 self.coming := m
                 self.pixels := bytes_repeat(0, many)
                 self.at := 0
@@ -471,7 +656,7 @@ class Reader {
                 self.waiting := false
                 self.filling += 1      # what there is to fill in is told without being asked
             }
-            case "form", "filled", "saved", "unsaved" { self.filling -= 1 }
+            case "form", "filled", "saved", "unsaved", "ready", "signatures" { self.filling -= 1 }
             case "picture", "missed" { if has_key(self.wanted, m.key) { dict_delete(self.wanted, m.key) } }
             case "page" { dict_delete(self.reading, f"{m.page}") }
             case "searched" { if m.id == self.finding { self.finding := none } }

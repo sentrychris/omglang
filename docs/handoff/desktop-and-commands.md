@@ -168,12 +168,20 @@ console disk. It does not exercise account creation.
 - The window never reads the file; `read.omg` does, in a second process.
 - The test collections of other readers come from Debian's and PyPI's source
   packages. Do not put them into the repository.
+- Signatures: `sign_test --damage SEED COUNT` hunts for a changed document that is
+  taken for right. To compare: pyHanko and `pdfsig` (Poppler). The real ones that were
+  tried came from govinfo.gov and ris.bka.gv.at (`.pdfsig`).
+- What a field works out is recognised by the text of its script (`rules.omg`). Scripts
+  that another program writes in another way are not known; then the window says that the
+  fields have to be filled in by hand.
+- Left: keys on cards and sticks, fetching time stamps, lists of authorities for people,
+  what an author locks with a signature (FieldMDP), changing pages.
 
 ## What comes next
 
 Most useful first. None of it is begun unless it says so.
 
-1. `lex`, `yacc` and `m4`; more than one window and colours in `vi`; notes and
-   signing in PDF documents.
+1. `lex`, `yacc` and `m4`; more than one window and colours in `vi`; what is left of
+   PDF documents (G61).
 2. What git still lacks ([the list](../../tools/git/README.md#what-is-not-there)):
    first the commit graph, which makes `log` fast in large repositories.

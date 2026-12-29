@@ -27,6 +27,12 @@ starts itself.
   another program has written the file, or its folder is gone), what is asked
   before something is lost, signed documents. The page has to be as it is when it
   is drawn anew from the file that was saved.
+- **Notes**: written, changed, moved, removed and taken back with the keyboard and the mouse,
+  also in a window from right to left and on pages that are turned.
+- **Signatures**: a first one is made, a wrong password, signing where the user points,
+  unseen, in the place that the author has left, and in a locked document; what is said about
+  one's own, about strangers, an authority that is known, one that is not right; the document as
+  it was signed.
 - **What is remembered** from one time to the next, a copy, properties.
 - **Somebody who presses anything**, 700 times, while the files change
   and the theme and the scale do. Every fifth time the window is
