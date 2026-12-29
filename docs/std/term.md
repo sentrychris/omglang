@@ -156,7 +156,7 @@ Ask something and give back what is typed, without blanks around it. `other` is 
 answer when nothing is typed, and at the end of the input.
 
 ```omg
-alloc name := term.ask("What is your name? ", "nobody")
+alloc name := term.ask("What is your name?", "nobody")
 ```
 
 ## confirm
@@ -195,7 +195,7 @@ Ask for a password: what is typed is not shown. Gives none if it is given up wit
 Ctrl-D. Where there is no terminal, it is a line of standard input.
 
 ```omg
-alloc password := term.secret("Password: ")
+alloc password := term.secret("Password:")
 ```
 
 ## Progress
