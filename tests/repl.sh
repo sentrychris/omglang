@@ -334,6 +334,47 @@ class Dict { proc init() { self.a := 8 } }
 emit Dict().a
 quit' | grep -v 'default value\|^ ')"
 
+section "REPL: classes with operators"
+
+# A line has to know what the classes of the lines before it say, and a proc what
+# those say that come after it.
+assert_eq "operators of a class that was typed before" "P5
+sum: P5
+true
+3
+P4
+neg" \
+    "$(run_repl 'proc add(a, b) { return a + b }
+class P { proc init(x) { self.x := x }
+proc __add__(o) { return P(self.x + o.x) }
+proc __eq__(o) { return self.x == o.x }
+proc __str__() { return "P" + self.x } }
+alloc p := P(2)
+emit p + P(3)
+emit "sum: " + add(p, P(3))
+emit [p] == [P(2)]
+emit add(1, 2)
+p += p
+emit p
+class N extends P { proc __neg__() { return "neg" } }
+emit -N(1)
+quit')"
+
+# What an expression gives is shown as its class says; inside of others as it is written.
+assert_eq "an object with __str__ alone, and in a list" "P5
+[P {x: 5}]
+none there
+Q {}" \
+    "$(run_repl 'class P { proc init(x) { self.x := x }
+proc __str__() { return "P" + self.x }
+proc __getitem__(k) { return {x: self.x}[k] } }
+P(5)
+[P(5)]
+P(5)["y"] ?? "none there"
+class Q { }
+Q()
+quit' | sed 's/^"\(.*\)"$/\1/')"
+
 section "REPL: the rest is in the next line"
 
 assert_eq "try and except, a question and its answers" "got ZeroDivisionError
