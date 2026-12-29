@@ -6,6 +6,7 @@
 #   omg-VERSION-macos-arm64.tar.gz    the same for macOS on Apple's processors
 #   omg-VERSION-macos-x64.tar.gz      the same for macOS on Intel's processors
 #   omg-VERSION-windows-x64.zip       the same for Windows on x86-64
+#   omg-VERSION-windows-arm64.zip     the same for Windows on 64-bit ARM
 #   omg-VERSION-c.tar.gz              omg and omg-debug as one C file each,
 #                                     for anything else with a compiler
 #   omglang_VERSION_amd64.deb         the same as a package for Debian and Ubuntu,
@@ -90,6 +91,7 @@ scripts/build.sh
 bin/omg --emit-c src/omg.omg "$WORK/omg.c"
 bin/omg --emit-c tools/debugger/debug.omg "$WORK/omg-debug.c"
 bin/omg --build src/omg.omg "$WORK/omg-arm64" --target linux-arm64
+bin/omg --build src/omg.omg "$WORK/omg-arm64.exe" --target windows-arm64
 # Its name is part of its signature.
 for kind in macos-arm64 macos-x64; do
     mkdir "$WORK/$kind"
@@ -108,12 +110,12 @@ done
 cp tools/draw/fonts/{Inter,LiberationSans,LiberationMono}-*.ttf tools/draw/fonts/{Inter,Liberation}-LICENSE.txt "$WORK/ui/tools/draw/fonts/"
 
 echo "== The programs beside omg"
-for system in linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64 c; do mkdir -p "$WORK/beside/$system"; done
+for system in linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64 windows-arm64 c; do mkdir -p "$WORK/beside/$system"; done
 # beside NAME SOURCE [SYSTEM...]: a program that lies beside omg, for all systems or for these.
 beside() {
     local name="$1" source="$2" system exe
     shift 2
-    [ $# -gt 0 ] || set -- linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64 c
+    [ $# -gt 0 ] || set -- linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64 windows-arm64 c
     for system in "$@"; do
         exe=
         case "$system" in
@@ -131,7 +133,7 @@ beside() {
 beside omg-pkg tools/pkg/pkg.omg
 beside omg-lsp tools/lsp/lsp.omg
 # For the last kind it is a C file too: as bytecode the interpreter would run in an interpreter.
-beside omg-debug tools/debugger/debug.omg linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64
+beside omg-debug tools/debugger/debug.omg linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64 windows-arm64
 # What holds machine code for it. Without this the interpreter runs the program.
 bin/omg --build --raw tools/debugger/raw/trace.omg "$WORK/beside/linux-x64/omg-trace"
 
@@ -227,15 +229,21 @@ xattr -d com.apple.quarantine bin/omg bin/omg-pkg bin/omg-lsp bin/omg-debug
 \`\`\`"
 done
 
-echo "== Windows x86-64"
-dir=$(folder windows-x64)
-cp bin/omg.exe "$dir/bin/omg.exe"
-readme "$dir" "Nothing has to be installed. Put \`bin\` on your PATH, in PowerShell:
+# windows KIND OMG: the archive for this kind of Windows.
+windows() {
+    local dir
+    dir=$(folder "$1")
+    cp "$2" "$dir/bin/omg.exe"
+    readme "$dir" "Nothing has to be installed. Put \`bin\` on your PATH, in PowerShell:
 
 \`\`\`powershell
 \$env:Path = \"\$PWD\\bin;\$env:Path\"
 \`\`\`"
-pack_zip "omg-$VERSION-windows-x64"
+    pack_zip "omg-$VERSION-$1"
+}
+echo "== Windows"
+windows windows-x64 bin/omg.exe
+windows windows-arm64 "$WORK/omg-arm64.exe"
 
 echo "== C source, for other systems"
 dir=$(folder c)
