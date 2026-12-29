@@ -39,7 +39,7 @@ What is being done in each lane, and what to take if nobody has it:
 | L | L37, then L46; L51 to L56 beside them | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
 | K | K52, then K51; keys for the brightness (K48); disks of Macs (K64); holes that an attack finds (K65) | K63: what is left of checking disks |
 | D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
-| G | G49, G54, G62, G63, G64, G66 | G61 and G65: what PDF documents and mail still lack |
+| G | G49, G54, G62, G63, G64, G66, G67 | G61 and G65: what PDF documents and mail still lack |
 | I | | I9 needs a person: no update can be published without a key |
 | T | T29, T30, T31, T38 | |
 
@@ -112,7 +112,6 @@ server, types and clicks, and compares pictures.
 | G49 | M | taken | **The handheld**: sleep with the lid closed; its own kernel as the normal start once it has run for hours; on ARM no `ptrace`, core files, seccomp or USB ([handheld](docs/handoff/handheld.md)) |
 | G61 | M | open | **PDF documents, what is left**: keys on cards and sticks for signing (they speak PKCS #15 or PIV over CCID; needs a reader driver), lists of authorities that vouch for people ([documents](docs/handoff/desktop-and-commands.md)) |
 | G54 | M | taken | **Films**: VP9 with 10 bits; the upper half of HE-AAC. Done: AV1 on several processors, AV1 films made at random, AVIF photos, chapters, subtitles that are pictures ([media](docs/handoff/media.md)) |
-| G60 | L | taken | **A mail program**: reading and writing mail over IMAP and SMTP, with TLS, kept apart as the browser's pages are |
 | G62 | L | taken | **A spreadsheet**: formulas, and CSV, `.xlsx` and `.ods` read and written |
 | G63 | L | taken | **A word processor**: styles, lists, tables, pictures and pages; `.docx` and `.odt` read and written |
 | G64 | L | taken | **A calendar and an address book**: events that repeat, reminders, iCalendar, vCard, CalDAV and CardDAV |
