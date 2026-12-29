@@ -1,4 +1,4 @@
-<!-- Translated from English page 79096dbc. -->
+<!-- Translated from English page 72336665. -->
 
 # Quét
 
@@ -27,6 +27,15 @@ Trong PDF tất cả các trang nằm trong một tệp. Với JPEG hoặc PNG m
 
 `Escape` dừng máy quét. Khi máy không quét, phím này đóng cửa sổ, và hỏi trước nếu có những trang bạn chưa lưu.
 
+## Chữ trên trang
+
+“Có thể tìm chữ” được đánh dấu. Chữ trên mỗi trang được đọc sau khi quét xong và được lưu trong
+tệp PDF, ở chỗ không ai nhìn thấy. Nhờ vậy sau này bạn có thể tìm lá thư theo nội dung của nó,
+sao chép từ đó và nghe đọc thành tiếng. Trang nằm ngược trong máy quét sẽ được xoay lại.
+
+Việc này diễn ra trên máy tính của bạn. Không có gì được gửi đi đâu. Chữ viết tay không đọc
+được, và trong hình JPEG và PNG không có chỗ cho chữ.
+
 ## Bản sao
 
 “In…” hoặc `Ctrl+P` chuyển các trang sang cửa sổ [in](print.md). Ở đó bạn chọn máy in và số bản. Những trang đã quét
@@ -50,4 +59,5 @@ máy cần trình điều khiển riêng thì không dùng được.
 - “Thêm máy quét…” nhận địa chỉ của máy. Máy quét hiện địa chỉ trong menu của nó, thường ở mục “Mạng”
 - Với cáp USB có thể mất vài giây trước khi máy xuất hiện
 
-Trong cửa sổ dòng lệnh có các lệnh [scan](../commands/scan.md) và [scanners](../commands/scanners.md).
+Trong cửa sổ dòng lệnh có các lệnh [scan](../commands/scan.md) và
+[scanners](../commands/scanners.md). [ocr](../commands/ocr.md) đọc những hình bạn đã có.

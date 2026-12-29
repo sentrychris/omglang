@@ -1,4 +1,4 @@
-<!-- Translated from English page d597b93e. -->
+<!-- Translated from English page 04d210e5. -->
 
 # Dokumente
 
@@ -55,6 +55,19 @@ um sie zu entfernen.
 Eine Liste aller Notizen steht an der Seite. Sie bleiben im Dokument, wenn Sie es speichern, sodass auch
 andere sie sehen.
 
+## Gescannte Seiten
+
+Eine gescannte Seite ist ein Bild. Das Fenster liest die Wörter darin, einen Augenblick nachdem
+Sie zu der Seite gekommen sind. Dann können Sie sie markieren und kopieren, und der
+Bildschirmleser spricht sie. Wenn Sie etwas suchen, werden alle Seiten gelesen, was ein bis zwei
+Sekunden für jede dauert.
+
+„Gescannte Seiten durchsuchbar machen“ im Menü „Seiten“ schreibt diese Wörter ins Dokument, wo
+sie niemand sieht, damit auch andere Programme sie finden. Speichern Sie es, um sie zu behalten.
+
+Gedrucktes wird gelesen, Handschrift nicht. In schlechten Kopien gibt es Fehler: Vergleichen Sie
+Namen und Zahlen mit dem Bild.
+
 ## Seiten
 
 `F9` zeigt kleine Bilder aller Seiten, und im Menü „Seiten“ steht, was man mit ihnen machen kann. Wählen Sie eine mit
@@ -102,6 +115,8 @@ nach einer Frage, die seine Adresse zeigt.
 Es ändert nicht, was auf den Seiten steht. Mit Schlüsseln auf Karten kann man nicht unterschreiben.
 
 Im Terminal schreibt [pdftotext](../commands/pdftotext.md) den Text eines Dokuments,
-[pdfinfo](../commands/pdfinfo.md) sagt, was darüber bekannt ist, und [pdftoppm](../commands/pdftoppm.md) macht Bilder
-seiner Seiten. [pdfunite](../commands/pdfunite.md) fügt Dokumente zusammen, und
-[pdfseparate](../commands/pdfseparate.md) zerlegt eines.
+[pdfinfo](../commands/pdfinfo.md) sagt, was darüber bekannt ist, und
+[pdftoppm](../commands/pdftoppm.md) macht Bilder seiner Seiten.
+[pdfunite](../commands/pdfunite.md) fügt Dokumente zusammen, und
+[pdfseparate](../commands/pdfseparate.md) zerlegt eines. [ocr](../commands/ocr.md) liest
+gescannte Seiten.

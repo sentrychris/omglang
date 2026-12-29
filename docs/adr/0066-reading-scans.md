@@ -42,7 +42,7 @@ goes on meanwhile, and a picture that makes the reader fall over takes nothing e
 - *Newer networks that read whole pages*: they read more, also handwriting, but the smallest take
   hundreds of megabytes and a graphics card, and those that are better invent words where they
   cannot read. A network that looks at one line says nothing that is not there.
-- *Taking all of Tesseract*: it is 200,000 lines of C++, and OMG OS has no C++ compiler. The part
+- *Taking all of Tesseract*: it is a large program in C++, and OMG OS has no C++ compiler. The part
   that runs a network is small.
 - *A service on the internet*: a letter from the doctor stays on this computer.
 

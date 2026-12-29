@@ -1,4 +1,4 @@
-<!-- Translated from English page d597b93e. -->
+<!-- Translated from English page 04d210e5. -->
 
 # Tài liệu
 
@@ -46,6 +46,19 @@ lên trang, và vẽ. Nút này cũng đổi màu. Nhấp vào một ghi chú đ
 
 Danh sách mọi ghi chú nằm ở bên cạnh. Chúng được giữ trong tài liệu khi bạn lưu, nên người khác cũng thấy.
 
+## Trang đã quét
+
+Trang đã quét là một hình ảnh. Cửa sổ đọc chữ trong đó một lát sau khi bạn đến trang ấy. Khi đó
+bạn có thể chọn và sao chép chữ, và trình đọc màn hình đọc chúng lên. Khi bạn tìm gì đó, tất cả
+các trang đều được đọc, mất một hai giây cho mỗi trang.
+
+“Cho phép tìm chữ trong các trang đã quét” trong menu “Các trang” ghi những chữ này vào tài
+liệu, ở chỗ không ai nhìn thấy, để các chương trình khác cũng tìm được. Hãy lưu tài liệu để giữ
+lại.
+
+Chữ in thì đọc được, chữ viết tay thì không. Bản sao xấu được đọc có lỗi: hãy so tên và số với
+hình.
+
 ## Các trang
 
 `F9` hiện hình nhỏ của tất cả các trang, còn menu “Các trang” có những gì có thể làm với chúng. Chọn một trang bằng cách
@@ -90,6 +103,8 @@ thể kéo cửa sổ sập theo. Liên kết đến web chỉ mở sau một c�
 Chương trình không thay đổi những gì có trên các trang. Không thể ký bằng khóa nằm trên thẻ.
 
 Trong cửa sổ dòng lệnh, [pdftotext](../commands/pdftotext.md) ghi ra văn bản của tài liệu,
-[pdfinfo](../commands/pdfinfo.md) nói những gì được biết về nó, và [pdftoppm](../commands/pdftoppm.md) tạo hình ảnh từ
-các trang của nó. [pdfunite](../commands/pdfunite.md) nối các tài liệu, và [pdfseparate](../commands/pdfseparate.md)
-tách một tài liệu thành từng trang.
+[pdfinfo](../commands/pdfinfo.md) nói những gì được biết về nó, và
+[pdftoppm](../commands/pdftoppm.md) tạo hình ảnh từ các trang của nó.
+[pdfunite](../commands/pdfunite.md) nối các tài liệu, và
+[pdfseparate](../commands/pdfseparate.md) tách một tài liệu thành từng trang.
+[ocr](../commands/ocr.md) đọc các trang đã quét.
