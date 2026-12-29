@@ -2427,6 +2427,18 @@ static Value omg_builtin_error_trail_back(Value text, Value places) {
     return omg_bool(0);
 }
 
+/* The error that an `except` without kinds has got. One that tells a task or a generator to
+ * end is not for it, and goes on. */
+static Value omg_builtin_error_taken(Value text) {
+    if (text.v.s->len >= 15 && memcmp(text.v.s->data, "CancelledError", 14) == 0
+            && (text.v.s->data[14] == ':' || text.v.s->data[14] == '.')) {
+        omg_trail.of = text.v.s;
+        omg_raise(6, text);
+    }
+    omg_inc(text);
+    return text;
+}
+
 /* The value as something a byte list can hold, or an error. */
 static unsigned char omg_byte_check(Value v) {
     if (v.tag != OMG_INT) {
