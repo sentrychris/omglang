@@ -2114,7 +2114,14 @@ function omg_file_remove(path) {
 }
 
 function omg_remove_dir(path) {
-    return _omg_remove(path, 'remove_dir', arguments.length, (fs, p) => fs.rmdirSync(_omg_no_link(p)));
+    return _omg_remove(path, 'remove_dir', arguments.length, (fs, p) => {
+        try { fs.rmdirSync(_omg_no_link(p)); }
+        catch (e) {
+            // Node says so on Windows of a file as well.
+            if (e && e.code === 'ENOENT' && _omg_is_there(p.at)) throw _omg_no('ENOTDIR', 'not a directory');
+            throw e;
+        }
+    });
 }
 
 function _omg_remove(path, what, argc, remove) {
