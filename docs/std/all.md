@@ -295,18 +295,20 @@ Run other programs, feed them, and keep what they say. [More](process.md)
 - [`process.pipeline(commands: [[String]], options: Dict): Dict`](process.md#pipeline): Run several programs at once, each reading what the one before it writes, as `a | b | c` does in a shell.
 - [`process.run(argv: [String], options: Dict): Dict`](process.md#run): Run one program and wait for it.
 
+## std/errors
+
+Taking an error apart. [More](errors.md)
+
+- [`errors.kind(err: String): String`](errors.md#kind): The kind of an error with all its parts, `""` when the text does not begin with one.
+- [`errors.group(err: String): String`](errors.md#group): The first name of the kind.
+- [`errors.text(err: String): String`](errors.md#text): What happened, without the kind in front.
+- [`errors.is_kind(err: String, wanted: String): Bool`](errors.md#is_kind): Would `except _: wanted` take the error?
+
 ## std/test
 
 Checks for your own programs. [More](test.md)
 
-- [`test.eq(actual, expected, label := none)`](test.md#eq): Is this value `expected`?
-- [`test.ne(actual, unexpected, label := none)`](test.md#ne): Is this value anything but `unexpected`?
-- [`test.check(cond, label := none)`](test.md#check): Is `cond` true?
-- [`test.approx(actual: Int | Float, expected: Int | Float, eps: Int | Float := 0.000000001, label := none)`](test.md#approx): Do two numbers differ by `eps` at most?
-- [`test.raises(fn: Proc | Dict, kind: String := "", label := none): String`](test.md#raises): Does calling `fn` raise an error of this kind, or any if none is named?
-- [`test.skip(why: String)`](test.md#skip): Leave the test that is running, because it cannot be done here.
-- [`test.run(module: Dict, only: String := "", all: Bool := false): Dict`](test.md#run): Run the tests of a module: each proc whose name begins with `test_`, or only those with `only` in their names.
-- [`test.suite(name: String): Dict`](test.md#suite): The other way, for a program that is its own test: a set of checks that are counted, and go on after one that does not hold.
+- [`test.suite(name: String): Dict`](test.md#suite): Begin a set of checks with this name.
 
 ## std/time
 

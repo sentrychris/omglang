@@ -1,7 +1,7 @@
 # Benchmarks
 
 How long the toolchain takes, and how fast the programs it builds are.
-There are three runners:
+There are two runners:
 
 - **`run.sh`** prints a page of Markdown about one version: small loops
   that each exercise one thing (`micro.omg`) on every back end, the
@@ -9,11 +9,9 @@ There are three runners:
   in [`results/`](results/).
 - **`run.omg`** runs whole programs, and compares one toolchain with
   another. It is what shows that a change made something faster.
-- **`languages.omg`** runs the same programs in OMG and in seven other
-  languages.
 
-The first two need only `bin/omg` and a shell; a C compiler, `node` and QEMU
-widen what they cover. All check the answers of what they run, and fail
+Both need only `bin/omg` and a shell; a C compiler, `node` and QEMU
+widen what they cover. Both check the answers of what they run, and fail
 on a wrong one.
 
 ```sh
@@ -66,48 +64,6 @@ up as a warning on the pull request, the whole page is in the summary of
 the run. It fails only on a wrong answer, never on a time. Read it before
 you merge, and say in the description why a warning is worth it.
 
-## Beside other languages
-
-```sh
-bin/omg benchmarks/languages.omg                      # everything, 11 minutes
-bin/omg benchmarks/languages.omg --runs 1             # quick look, 2 minutes
-bin/omg benchmarks/languages.omg sort --languages c,go
-bin/omg benchmarks/languages.omg --save numbers.json  # a record for each number
-```
-
-[`languages/`](languages/) has the programs of `runtime/` again in C,
-Rust, Go, Java, JavaScript (Node), Python and Ruby: the same way of
-doing it, the same answer, written the way somebody who knows the
-language would and not tuned for the clock. A language that is not
-installed is left out. The page has four things: the time of each program (the
-best of its runs, which take turns), the most memory it held, how long a
-program takes that only says hello, and how large it is.
-
-What to know before quoting a number:
-
-- `sha256` is written out in every language. The libraries of most have
-  it in assembly, and this is about the language. `json_text` is the
-  opposite: the library that comes with the language, which is written
-  in C or C++ for Node, Python and Ruby and in OMG for OMG. C, Rust and Java
-  come with none.
-- C and Rust do not notice when a whole number becomes too large, as
-  they are built here. Go, Java and JavaScript do not notice either. OMG
-  raises an error, Python and Ruby go on with larger numbers.
-- In C and Rust memory is given back by hand or by rules of the
-  compiler, and `errors` hands an error back as a value there and in Go.
-- Node, Java and Go use other processors of the machine to collect
-  what is no longer needed. The time is the time on the clock, so that
-  help is not visible in it.
-- Java takes memory from the system by the size of the machine, long
-  before a program needs it.
-- The size is that of the file somebody would be given. Python, Ruby,
-  Node and Java need their interpreter besides, C the library of the
-  system.
-
-The options for each compiler are those for a release, in the table
-`LANGUAGES` of `languages.omg`. Another language is one more line
-there, a file for each program and one for what they share (`bench.*`).
-
 ## What `run.omg` measures
 
 **compile**: one `omg` command on the toolchain's own source (about
@@ -158,8 +114,7 @@ screen, and says how many of its pictures were shown. The last results are in
 
 A program in `runtime/` that imports `../lib/bench.omg`, does work
 proportional to `bench.size(default)` and calls `bench.finish(answer)`,
-and a line in `sizes.json`; and the same in the other languages, with a
-line in `languages/programs.json`. Aim for 0.2 to 0.5 seconds each way.
+and a line in `sizes.json`. Aim for 0.2 to 0.5 seconds each way.
 `tests/run.sh bench` runs every program once at the VM's size.
 
 ## Results
@@ -172,7 +127,6 @@ quote both files when claiming that something got faster. Ratios from
 | Run | Why it was kept |
 | --- | --------------- |
 | [2026-12-24, cloud Linux](results/2026-12-24-cloud-linux.md) | The baseline from the first audit, at `ab3afbc` |
-| [2026-12-29, beside other languages](results/2026-12-29-languages.md) | The first comparison with C, Rust, Go, Java, Node, Python and Ruby |
 
 ## Not measured yet
 

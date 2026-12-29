@@ -20,9 +20,7 @@ place to try something.
 - `--check FILE`: looks for mistakes, and does not run it
 - `--fmt FILE`: puts a source in order; `--check` before the name only looks
   whether it is
-- `--test FOLDER`: runs the tests in files that end with `_test.omg`: each proc
-  whose name begins with `test_`. `--only TEXT` before the folder runs those with
-  this text in their names, and `--all` names those that pass too
+- `--test FOLDER`: runs the tests in files that end with `_test.omg`
 - `--profile FILE`: runs it, and says where the time went
 - `--emit-js IN OUT`, `--emit-c IN OUT`: writes it as JavaScript or C
 - `--vm FILE`: runs it step by step, which is slower

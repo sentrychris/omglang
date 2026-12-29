@@ -36,7 +36,21 @@ browser, without installing anything.
 
 ## Get it
 
-On Linux and Windows (x86-64) `omg` is in this repository, ready to run, and needs nothing else:
+One line gets the newest release, for you alone. On Linux and macOS, in a terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sentrychris/omglang/main/scripts/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/sentrychris/omglang/main/scripts/install.ps1 | iex
+```
+
+[Installing](docs/01-quickstart.md#installing) says what that does, how it is undone, and which
+packages there are. For the newest source, `omg` is in this repository, ready to run on Linux and
+Windows (x86-64), and needs nothing else:
 
 ```sh
 git clone https://github.com/sentrychris/omglang
@@ -44,10 +58,8 @@ cd omglang
 bin/omg examples/hello_world.omg        # Windows: bin\omg.exe examples\hello_world.omg
 ```
 
-The [releases](https://github.com/sentrychris/omglang/releases) have a file for each system,
-also for Linux on ARM and for Macs. [First steps](docs/guide/01-first-steps.md) says how to
-call it `omg` from anywhere, and [the quickstart](docs/01-quickstart.md) has every system and
-command.
+[First steps](docs/guide/01-first-steps.md) begins the guide, and
+[the quickstart](docs/01-quickstart.md) has every system and command.
 
 ```sh
 omg hello.omg                 # run a program
@@ -57,8 +69,8 @@ omg --build hello.omg hello   # make an executable, of about 40 KB, that needs n
 omg --help                    # the rest: format, test, measure, JavaScript, C, ...
 ```
 
-`--target windows-x64`, `linux-x64`, `linux-arm64` or `macos-arm64` builds for another system
-than your own, from any of them.
+`--target windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`, `macos-arm64` or `macos-x64` builds for
+another system than your own, from any of them.
 
 ## What it is like
 
@@ -91,10 +103,10 @@ its page says how to install it from here. For Neovim, Emacs, Helix and others t
 | -------------------------------------------- | :---: | :---: | :-----: |
 | `omg` ready to run after a clone             | ✓ (`bin/omg`); for ARM [make it](docs/01-quickstart.md#linux-on-arm) with one command | ✓ (`bin\omg.exe`) | [make it](docs/01-quickstart.md#macos) with one command |
 | Run programs, REPL, `-e`, `--fmt`, `--test`, `--check`, `--compile`, `--emit-c`, `--emit-js` | ✓ | ✓ | ✓ |
-| `omg --build` (make an executable)           | ✓, nothing needed | ✓, nothing needed | ✓, nothing needed; on Intel through a C compiler |
+| `omg --build` (make an executable)           | ✓, nothing needed | ✓, nothing needed | ✓, nothing needed |
 | Build for the other system (`--target`)      | ✓ | ✓ | ✓ |
 | Raw-mode keyboard input (`stdin_set_raw`, `stdin_read_key`), so the games run | ✓ | ✓ | ✓ |
-| Pseudo-terminals and `fork` (`pty_*`, `fork`) | ✓ | raise a catchable `ValueError` | ✓ |
+| Pseudo-terminals (`pty_*`) | ✓ | ✓, from Windows 10 1809 on | ✓ |
 | Native C FFI (`ffi_*`, `std/ffi`)            | ✓, with the C library of the system | ✓ (`bin\omg.exe`, `--build`, `--target c`) | ✓ |
 
 CI builds and tests all three, on Linux and Windows on machines that have no compiler

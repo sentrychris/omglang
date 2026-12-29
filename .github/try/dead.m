@@ -17,6 +17,9 @@ static void look(int ms) {
         if (e.type != NSEventTypeKeyDown) { if (e.type != NSEventTypeKeyUp) [NSApp sendEvent:e]; continue; }
         double t = CFAbsoluteTimeGetCurrent();
         BOOL ok = YES;
+        if (way == 0) { static BOOL waits; BOOL w = waits; if (w) [view interpretKeyEvents:[NSArray arrayWithObject:e]];
+            NSString *c = e.characters; waits = e.keyCode != 51 && e.keyCode != 123 && c.length == 0; if (waits && !w) [view interpretKeyEvents:[NSArray arrayWithObject:e]];
+            printf("  code %d wrote '%s' waits %d\n", e.keyCode, c.UTF8String, waits); continue; }
         if (way == 2) ok = [[view inputContext] handleEvent:e]; else [view interpretKeyEvents:[NSArray arrayWithObject:e]];
         t = (CFAbsoluteTimeGetCurrent() - t) * 1000;
         printf("  code %d characters '%s' marked %d string '%s' handled %d %.2f ms\n", e.keyCode, e.characters.UTF8String, [view hasMarkedText], view.string.UTF8String, ok, t);

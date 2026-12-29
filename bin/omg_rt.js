@@ -469,10 +469,8 @@ function omg_trace_line(at, name) {
 const OMG_TRACE_ENDS = 20;
 
 // `trail`: where an error that is raised again came from (see omg_trail_of).
-const OMG_TRACEBACK_HEAD = 'Traceback (most recent call last):\n';
-
 function omg_format_traceback(fullmsg, trail) {
-    let out = OMG_TRACEBACK_HEAD;
+    let out = 'Traceback (most recent call last):\n';
     if (omg_depth > 0) {
         const first = omg_frame_stack[0];
         out += omg_trace_line(first.place, '<top-level>');
@@ -511,13 +509,10 @@ function omg_panic(kind, msg) { throw new OmgError(kind, msg); }
 
 // The error that the program sees for something thrown. Every call of a
 // proc is one in JavaScript, so calls without an end stop in the engine's
-// RangeError, or Firefox's InternalError. A RangeError about anything else is a
-// list or a text that is longer than the engine can have: there is no memory for it,
-// and as everywhere no `except` takes that.
+// RangeError.
 function _omg_error_of(e) {
-    if (!(e instanceof RangeError) && e?.name !== 'InternalError') return e;
-    if (/call stack|recursion/i.test(e.message)) return new OmgError('RuntimeError', 'maximum recursion depth exceeded');
-    return new Error('out of memory');
+    if (e instanceof RangeError) return new OmgError('RuntimeError', 'maximum recursion depth exceeded');
+    return e;
 }
 
 // Where the error that was caught last came from: [place, proc] from the
@@ -558,27 +553,9 @@ function omg_error_trail_back(text, places) {
     return false;
 }
 
-// traceback(): what an uncaught error would have shown of the one that was caught
-// last, from the proc with the `try` on, and without its text. '' when there was none.
-function omg_traceback() {
-    if (omg_trail.length === 0) return '';
-    return OMG_TRACEBACK_HEAD + omg_trail.map(at => omg_trace_line(at[0], at[1])).join('');
-}
-
-// The error that a catch without kinds has got. One that tells a task or a generator to
-// end is not for it, and goes on.
-function omg_error_taken(text) {
-    if (/^CancelledError[:.]/.test(text)) omg_raise_again(text);
-    return text;
-}
-
 // An error that nothing caught: a traceback, then `Kind: message`.
 function omg_uncaught(e) {
     e = _omg_error_of(e);
-    if (e.message === 'out of memory' && typeof process !== 'undefined') {
-        process.stderr.write(e.message + '\n');
-        process.exit(1);
-    }
     if (!(e instanceof OmgError)) throw e;
     const trace = omg_format_traceback(e.kind + ': ' + e.omgMessage, e.trail);
     if (typeof process !== 'undefined') {
@@ -1086,33 +1063,23 @@ const _OMG_SURE = 9.2e18;
 function omg_low(a) {
     return typeof a === 'number' ? a | 0 : Number(BigInt.asIntN(32, _omg_big_operand(a, '&')));
 }
-// `taken` is the place of the operator that takes the bits: what is no Int is wrong there.
-function _omg_low_of(r, taken) {
-    if (typeof r === 'number') return r | 0;
-    const before = omg_place;
-    omg_place = taken;
-    const low = omg_low(r);
-    omg_place = before;
-    return low;
-}
-function omg_low_add(a, b, taken) {
+function omg_low_add(a, b) {
     if (typeof a === 'number' && typeof b === 'number') return (a | 0) + (b | 0) | 0;
-    return _omg_low_of(omg_add(a, b), taken);
+    return omg_low(omg_add(a, b));
 }
-function omg_low_sub(a, b, taken) {
+function omg_low_sub(a, b) {
     if (typeof a === 'number' && typeof b === 'number') return (a | 0) - (b | 0) | 0;
-    return _omg_low_of(omg_sub(a, b), taken);
+    return omg_low(omg_sub(a, b));
 }
-function omg_low_mul(a, b, taken) {
+function omg_low_mul(a, b) {
     if (typeof a === 'number' && typeof b === 'number') {
         const r = a * b;
         if (r < _OMG_SURE && r > -_OMG_SURE) return Math.imul(a, b);
     }
-    return _omg_low_of(omg_mul(a, b), taken);
+    return omg_low(omg_mul(a, b));
 }
-// a * b + X: the place of the addition is `place`. The order is that of the arguments of
-// omg_low_mul with one more behind it.
-function omg_low_mul_add(a, b, place, c, taken) {
+// The error of the addition is at `place`.
+function omg_low_mul_add(a, b, c, place) {
     if (typeof a === 'number' && typeof b === 'number' && typeof c === 'number') {
         const r = a * b;
         if (r < _OMG_SURE && r > -_OMG_SURE) return Math.imul(a, b) + (c | 0) | 0;
@@ -1121,18 +1088,18 @@ function omg_low_mul_add(a, b, place, c, taken) {
     omg_place = place;
     const sum = omg_add(r, c);
     omg_place = before;
-    return _omg_low_of(sum, taken);
+    return omg_low(sum);
 }
-function omg_low_shl(a, b, taken) {
+function omg_low_shl(a, b) {
     if (typeof a === 'number' && b >= 0 && b < 32 && typeof b === 'number') return a << b;
-    return _omg_low_of(omg_shl(a, b), taken);
+    return omg_low(omg_shl(a, b));
 }
-function omg_low_shr(a, b, taken) {
+function omg_low_shr(a, b) {
     if (typeof a === 'number' && b >= 0 && b < 32 && typeof b === 'number') {
         if ((a | 0) === a) return a >> b;
         if ((a >>> 0) === a) return a >>> b | 0;
     }
-    return _omg_low_of(omg_shr(a, b), taken);
+    return omg_low(omg_shr(a, b));
 }
 
 // === Indexing / slicing ====================================================
@@ -2604,7 +2571,6 @@ const _omg_builtins = {
     terminal_group: omg_terminal_group,
     getpid: omg_getpid,
     executable_path: omg_executable_path,
-    traceback: omg_traceback,
     env_get: omg_env_get,
     tcp_listen: omg_tcp_listen,
     tcp_accept: omg_tcp_accept,
@@ -3092,7 +3058,7 @@ function omg_call_builtin(name, args) {
 _omg_builtins.call_builtin = omg_call_builtin;
 // How many of them may be left out, where that is any.
 const _omg_builtins_spare = new Map([
-    ['binary', 1], ['bytes_to_value', 1], ['co_make', 1], ['co_run', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
+    ['binary', 1], ['bytes_to_value', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
     ['file_set_times', 1], ['list_pop', 1], ['process_limit', 2], ['process_nice', 1],
     ['signal_action', 1], ['str_find', 1], ['tcp_connect', 1], ['tcp_write', 1],
     ['terminal_group', 1], ['terminal_settings', 1], ['umask', 1], ['value_to_bytes', 1]
@@ -3224,276 +3190,3 @@ let current_dir = (typeof process !== 'undefined') ? process.cwd() : '/';
 let v_args = args;
 let v_module_file = module_file;
 let v_current_dir = current_dir;
-
-// === Coroutines ===========================================================
-//
-// native-js.omg leaves this out, to the end of the file, for a program without
-// co_make(). In one with it omg_frame_stack is a variable (`let`).
-//
-// Procs that can stand still, as in runtime/x64/coroutines.omg, where the builtins are
-// explained. In JavaScript only a generator can stand still, and only in its own body. So
-// each proc in which that can happen is there twice: as ever, and as a generator, which the
-// function of the first has in `waits`. Procs that run in a coroutine are generators, and
-// go through the ones they call with `yield*`.
-//
-// Such a generator yields OMG_RESTS for co_rest() and OMG_WAITS for co_wait(); the
-// value is in the OmgCo.
-
-const OMG_RESTS = 0;
-const OMG_WAITS = 1;
-
-const OMG_CO_NEW = 0;
-const OMG_CO_RESTS = 1;
-const OMG_CO_RUNS = 2;
-const OMG_CO_ENDED = 3;
-const OMG_CO_FAILED = 4;
-
-class OmgCo extends OmgProc {
-    constructor(work, owner) {
-        super(null, null, '', -2, 0);
-        this.work = work;
-        this.owner = owner;         // undefined: it is no task
-        this.gen = null;
-        this.state = OMG_CO_NEW;
-        this.value = null;          // what it hands out; the text of the error that ended it
-        this.trail = null;          // where that came from
-        this.back = null;           // who ran it, null for the program itself
-        this.held = false;          // was that a proc that cannot stand still?
-        // Where it is, while others run.
-        this.frames = [];
-        this.depth = 0;
-        this.place = 0;
-    }
-}
-
-let omg_co_now = null;              // the one that runs, null for the program itself
-let omg_co_task = null;             // the task that runs
-
-// Calls of procs that are not known by name, in a generator. They go as far as the plain
-// ones do, or give a generator to go through: `omg_goes(omg_go1(f, a)) ? yield* omg_gen : omg_gen`.
-let omg_gen = null;
-let omg_is_gen = false;
-function omg_goes(x) {
-    omg_gen = x;
-    return omg_is_gen;
-}
-function omg_go(f, ...args) {
-    f = omg_callable(f);
-    let fn = f.fn;
-    let itself = f.cells !== null;
-    if (f.method !== null) args.unshift(f.self);
-    if (f.count !== args.length) {
-        const missing = f.count - args.length;
-        if (missing < 1 || !fn.shorter || missing > fn.shorter.length) omg_arity_error(f, args.length);
-        itself = fn.shorter.itself;
-        fn = fn.shorter[missing - 1];
-    }
-    if (itself) args.unshift(f.method === null ? f : f.method);
-    const out = fn.waits ? fn.waits(...args) : fn(...args);
-    omg_is_gen = fn.waits !== undefined;
-    return out;
-}
-function omg_go0(f) {
-    if (!(f instanceof OmgProc) || f.method !== null || f.count !== 0) return omg_go(f);
-    const fn = f.fn.waits || f.fn;
-    const out = f.cells === null ? fn() : fn(f);
-    omg_is_gen = fn !== f.fn;
-    return out;
-}
-function omg_go1(f, a) {
-    if (!(f instanceof OmgProc) || f.method !== null || f.count !== 1) return omg_go(f, a);
-    const fn = f.fn.waits || f.fn;
-    const out = f.cells === null ? fn(a) : fn(f, a);
-    omg_is_gen = fn !== f.fn;
-    return out;
-}
-function omg_go2(f, a, b) {
-    if (!(f instanceof OmgProc) || f.method !== null || f.count !== 2) return omg_go(f, a, b);
-    const fn = f.fn.waits || f.fn;
-    const out = f.cells === null ? fn(a, b) : fn(f, a, b);
-    omg_is_gen = fn !== f.fn;
-    return out;
-}
-function omg_go_method(base, name, ...args) {
-    const m = omg_find_method(base, name);
-    return m !== null ? omg_go(m, base, ...args) : omg_go(omg_attr(base, name), ...args);
-}
-function omg_go_method0(base, name) {
-    const m = omg_find_method(base, name);
-    return m !== null ? omg_go1(m, base) : omg_go0(omg_attr(base, name));
-}
-function omg_go_method1(base, name, a) {
-    const m = omg_find_method(base, name);
-    return m !== null ? omg_go2(m, base, a) : omg_go1(omg_attr(base, name), a);
-}
-
-// co_make(proc) and co_make(proc, owner)
-function omg_co_make(work, owner) {
-    const f = work instanceof Map || work instanceof OmgProc ? omg_callable(work) : null;
-    const given = f !== null && f.method !== null ? 1 : 0;
-    if (f === null || given > f.count || given < f.count - (f.fn.shorter ? f.fn.shorter.length : 0)) {
-        omg_panic('TypeError', 'co_make() expects a proc that takes no arguments');
-    }
-    return new OmgCo(work, owner);
-}
-
-function* omg_co_begin(work) { return omg_goes(omg_go0(work)) ? yield* omg_gen : omg_gen; }
-
-// Goes on with c, up to where something in it yields or it ends: OMG_RESTS, OMG_WAITS
-// or -1 when it has ended.
-function omg_co_step(c, value, error, held) {
-    const place = omg_place, depth = omg_depth, frames = omg_frame_stack;
-    const now = omg_co_now, task = omg_co_task;
-    c.back = now;
-    c.held = held;
-    omg_frame_stack = c.frames;
-    omg_depth = c.depth;
-    if (c.depth > 0) omg_place = c.place;
-    omg_co_now = c;
-    if (c.owner !== undefined) omg_co_task = c;
-    try {
-        const r = error === null ? c.gen.next(value) : c.gen.throw(error);
-        if (!r.done) return r.value;
-        c.state = OMG_CO_ENDED;
-        c.value = r.value;
-    } catch (e) {
-        const known = _omg_error_of(e);
-        c.state = OMG_CO_FAILED;
-        if (!(known instanceof OmgError)) throw e;
-        c.trail = omg_trail_of(known, 1);
-        c.value = known.kind + ': ' + known.omgMessage;
-    } finally {
-        c.depth = omg_depth;
-        c.place = omg_place;
-        omg_frame_stack = frames;
-        omg_depth = depth;
-        omg_place = place;
-        omg_co_now = now;
-        omg_co_task = task;
-    }
-    c.gen = c.work = null;
-    c.frames = [];
-    return -1;
-}
-
-function omg_co_of(c, what) {
-    if (!(c instanceof OmgCo)) omg_panic('TypeError', what + '() expects what co_make() gives');
-    return c;
-}
-
-// The first step: what co_run() gives, or OMG_WAITS.
-function omg_co_start(c, value, error, held) {
-    if (c.state === OMG_CO_RUNS) omg_panic('RuntimeError', 'this coroutine runs already');
-    if (c.state > OMG_CO_RUNS) omg_panic('ValueError', 'this coroutine has ended');
-    if (c.state === OMG_CO_NEW) {
-        if (error !== null) {
-            // It is told to end before it has begun.
-            c.state = OMG_CO_FAILED;
-            c.value = error.kind + ': ' + error.omgMessage;
-            c.work = null;
-            return false;
-        }
-        c.gen = omg_co_begin(c.work);
-        value = undefined;
-    }
-    c.state = OMG_CO_RUNS;
-    c.value = null;
-    return omg_co_stood(c, omg_co_step(c, value, error, held));
-}
-
-function omg_co_stood(c, how) {
-    if (how < 0) return false;
-    if (how === OMG_WAITS && c.owner === undefined) return OMG_WAITS;
-    c.state = OMG_CO_RESTS;
-    return true;
-}
-
-// Something in c waits for the task that runs it, so this task stands still as well.
-function* omg_co_through(c) {
-    let how = OMG_WAITS;
-    while (how === OMG_WAITS) {
-        let value = null, error = null;
-        try { value = yield OMG_WAITS; } catch (e) { error = e; }
-        how = omg_co_stood(c, omg_co_step(c, value, error, false));
-    }
-    return how;
-}
-
-function omg_co_failing(text) {
-    if (typeof text !== 'string') omg_panic('TypeError', 'co_fail() expects the text of an error');
-    return omg_whole_error(text);
-}
-function omg_co_run(c, value = null) { return omg_co_start(omg_co_of(c, 'co_run'), value, null, omg_co_now !== null); }
-function omg_co_fail(c, text) { return omg_co_start(omg_co_of(c, 'co_fail'), null, omg_co_failing(text), omg_co_now !== null); }
-
-// The same two in a generator, for omg_goes().
-function omg_co_going(c, how) {
-    omg_is_gen = how === OMG_WAITS;
-    return omg_is_gen ? omg_co_through(c) : how;
-}
-function omg_go_run(c, value = null) { return omg_co_going(c, omg_co_start(omg_co_of(c, 'co_run'), value, null, false)); }
-function omg_go_fail(c, text) { return omg_co_going(c, omg_co_start(omg_co_of(c, 'co_fail'), null, omg_co_failing(text), false)); }
-
-function omg_co_value(c) {
-    omg_co_of(c, 'co_value');
-    if (c.state === OMG_CO_RUNS) omg_panic('RuntimeError', 'this coroutine runs, and has no value yet');
-    if (c.state !== OMG_CO_FAILED) return c.value;
-    const e = omg_whole_error(c.value);
-    if (c.trail !== null) {
-        e.trail = [[omg_place, omg_frame_name(omg_depth)], ...c.trail];
-        omg_trail_text = c.value;
-    }
-    throw e;
-}
-
-const OMG_HELD_TEXT = 'nobody can wait in a proc that C or the runtime has called';
-
-// In a proc that is no generator nobody can stand still.
-function omg_co_rest(_value) {
-    omg_panic('RuntimeError', omg_co_now === null || omg_co_now.owner !== undefined ? 'co_rest() outside of a coroutine' : OMG_HELD_TEXT);
-}
-function omg_co_wait(_what) {
-    omg_panic('RuntimeError', omg_co_task === null ? 'co_wait() outside of a task' : OMG_HELD_TEXT);
-}
-
-// In one that is: `yield omg_go_rest(value)`.
-function omg_go_rest(value) {
-    if (omg_co_now.owner !== undefined) omg_panic('RuntimeError', 'co_rest() outside of a coroutine');
-    omg_co_now.value = value;
-    return OMG_RESTS;
-}
-function omg_go_wait(what) {
-    if (omg_co_task === null) omg_panic('RuntimeError', 'co_wait() outside of a task');
-    for (let c = omg_co_now; c !== omg_co_task; c = c.back) {
-        if (c.held) omg_panic('RuntimeError', OMG_HELD_TEXT);
-    }
-    omg_co_task.value = what;
-    return OMG_WAITS;
-}
-
-function* omg_co_yield(what) { return yield what; }
-function omg_go_builtin(name, args) {
-    let out;
-    if (name === 'co_run' || name === 'co_fail') {
-        const go = name === 'co_run' ? omg_go_run : omg_go_fail;
-        if (!Array.isArray(args) || args.length > 2 || args.length < (name === 'co_run' ? 1 : 2)) return omg_call_builtin(name, args);
-        return go(...args);
-    }
-    if ((name === 'co_rest' || name === 'co_wait') && Array.isArray(args) && args.length === 1) {
-        out = omg_co_yield(name === 'co_rest' ? omg_go_rest(args[0]) : omg_go_wait(args[0]));
-        omg_is_gen = true;
-        return out;
-    }
-    out = omg_call_builtin(name, args);
-    omg_is_gen = false;
-    return out;
-}
-
-Object.assign(_omg_builtins, {
-    co_make: omg_co_make,
-    co_run: omg_co_run,
-    co_fail: omg_co_fail,
-    co_value: omg_co_value,
-    co_rest: omg_co_rest,
-    co_wait: omg_co_wait,
-});

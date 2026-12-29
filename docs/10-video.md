@@ -123,6 +123,10 @@ Keys that print are named by their character: `"a"`, `"A"` with Shift,
 for Shift, 2 for Ctrl, 4 for Alt, added up, so Ctrl and `l` together is
 `["key", "l", 2]`, and a click with Shift `["down", x, y, 1, 1]`.
 
+On keyboards with dead keys `´` and then `e` come as one key, `"é"`. When the
+two do not go together they come one after the other, `"´"` and `"q"`; `´` and
+space are `"´"`, and Backspace takes the `´` back.
+
 Every `"key"` is followed by a `"keyup"` with the same name, also when Shift
 has changed meanwhile, so a game can keep a list of what is down. While a
 key is held `"key"` comes again and again. When the window loses the
@@ -170,18 +174,25 @@ a window the system reports as not responding.
 
 **Limits.** There is no text drawing: it is a surface for pictures, and a program that wants letters draws them
 itself. A program that has a window is still a console
-program: `emit` goes to the terminal it was started from.
+program: `emit` goes to the terminal it was started from. When Windows starts one with a double
+click it opens a terminal beside it, unless the program was
+[built with `--window`](08-windows.md#using-it).
 
 **Where it works.** In a program run by `omg` or built with
-`omg --build` for Linux or Windows. Built through C
+`omg --build` for Linux, Windows or macOS. Built through C
 (`--target c`) or as JavaScript, the window builtins are there and raise
-a `ValueError` that says so, which a program can catch. `window_open`
-raises a `ValueError` too when there is nowhere to show a window (on
-Linux: `DISPLAY` is not set, or no X server answers there).
+`SystemError.Unsupported`, which a program can catch. `window_open`
+raises a `SystemError` too when there is nowhere to show a window (on
+Linux: `DISPLAY` is not set, or no X server answers there; on macOS: the program
+was started by a service or over ssh, and nobody is at the screen).
+
+On a Mac the Command key counts as Ctrl, and Ctrl with a click is the right button, as
+people expect of it there. A picture has one pixel for each point of the screen, so on a
+Retina screen each of them is four small ones.
 
 ## How the window gets on the screen
 
-Neither system's window code is linked into an OMG program; there is
+No system's window code is linked into an OMG program; there is
 no linker. The runtime does what a C program's libraries would do.
 
 **Linux** (`src/runtime/x64/linux.omg`). An X server is a program that
@@ -205,8 +216,17 @@ a message loop run from `window_poll`, and `SetDIBitsToDevice` to put
 the pixels up. Only a program that uses a window imports these two
 libraries.
 
-The part that is the same on both, scaling the picture into a block of
-pixels in the form both systems take, is in
+**macOS** (`src/runtime/x64/macos.omg`). Windows belong to AppKit there, a library
+for Objective-C. What a program in that language does is a call of `objc_msgSend` with
+an object, the name of a message and what goes with it, and the runtime does the same: it
+makes an `NSWindow`, takes the events from `NSApplication` in `window_poll`, and says itself
+what the close button does. A picture goes into an `IOSurface`, memory that the window server
+sees as well, and there are three of them, so that the one on the screen is never drawn
+into. The libraries are opened when the first window is, so other programs start
+without them.
+
+The part that is the same on all three, scaling the picture into a block of
+pixels in the form that they take, is in
 `src/runtime/x64/builtins.omg`. It runs as machine code whether the
 program is built or interpreted, so `window_draw` costs the same either
 way.
@@ -280,10 +300,10 @@ device the system has chosen. There is no recording and no volume
 control (scale the samples).
 
 **Where it works.** As the window: in a program run by `omg` or built
-with `omg --build` for Linux or Windows, and as a `ValueError` that
-says so when built through C or as JavaScript. `audio_open` raises a
-`ValueError` too when there is nothing to play on: on Linux when no
-sound server answers, on Windows when there is no sound device.
+with `omg --build` for Linux, Windows or macOS, and as `SystemError.Unsupported`
+when built through C or as JavaScript. `audio_open` raises a
+`SystemError` too when there is nothing to play on: on Linux when no
+sound server answers, on Windows and macOS when there is no sound device.
 
 ## How the sound gets to the loudspeakers
 
@@ -317,8 +337,13 @@ nothing waits and Windows never has to call back into the program.
 `waveOutGetPosition` is the count. Only a program that uses sound
 imports this library.
 
+**macOS** (`src/runtime/x64/macos.omg`). An audio queue of the AudioToolbox library, with
+buffers that go round in the same way. Such a queue says that it has played a buffer
+by calling the program from a thread of its own, which the runtime has no use for; it looks at the
+time of the queue instead, which is also the count.
+
 Clipping the samples to 16 bits and packing them is in
-`src/runtime/x64/builtins.omg`, the same for both.
+`src/runtime/x64/builtins.omg`, the same for all.
 
 ## The player
 
@@ -1327,7 +1352,5 @@ of its graphics drivers in 2022. Each decoder here is a few files of its own, an
 - **Sound without a sound server.** On Linux the runtime speaks to
   PulseAudio or PipeWire; a machine with neither (bare ALSA) plays
   the pictures only.
-- **macOS.** The window and sound builtins speak to an X server and to
-  PulseAudio, or to Windows. There is neither on a Mac.
 - On Windows the video stops while the window is being dragged or
   resized, and goes on when the mouse is let go.

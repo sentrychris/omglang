@@ -142,9 +142,8 @@ name on the command line is in the list `args`, and [`std/cli`](std/cli.md) read
 | | |
 | --- | --- |
 | `panic(msg)` / `raise(msg)` | raise a `RuntimeError` with this text |
-| `raise(kind, msg)` | raise an error of another kind: `raise("ValueError", "too long")`. Any name will do |
+| `raise(kind, msg)` | raise an error of another kind: `raise("ValueError", "too long")`. Any name will do, also one with parts: `"ConfigError.Missing"` |
 | `raise()` | in an `except` block: raise again what was caught |
-| `traceback()` | in an `except` block: where the error came from, the text that would have been printed if nothing had caught it, without its last line |
 | `exit_with_error(msg)` | write the text to the error output and end the program with exit code 1. Nothing catches that |
 
 ```omg
@@ -155,7 +154,9 @@ try {
 }
 ```
 
-How errors are caught: [the language tour](03-language-tour.md#try--except--finally).
+How errors are caught, and [which kinds there are](03-language-tour.md#kinds-of-errors): [the
+language tour](03-language-tour.md#try--except--finally). [`std/errors`](std/errors.md) takes an
+error apart.
 
 ## Files and folders
 
@@ -167,7 +168,7 @@ For a whole file:
 | `file_exists(path)` | is there such a file or folder? |
 | `file_size(path)` | its length in bytes |
 | `file_mtime(path)` | when a file was last changed, in ms since 1970 |
-| `file_remove(path)` | delete a file or a link, but no folder; a `ValueError` if there is none |
+| `file_remove(path)` | delete a file or a link, but no folder; a `FileError.NotFound` if there is none |
 | `file_rename(old, new)` | give a file or folder another name or place. A file that has the new name already is replaced |
 
 ```omg
@@ -232,11 +233,12 @@ And the rest:
 | `disk_space(path)` | the disk that a path is on, in bytes: a dict with `total`, `used` and `free` (what this user can still write) |
 | `disk_sync()` | wait until all disks have all that was written (not on Windows) |
 
-- The path `""` names nothing: `file_exists("")` is `false`, and `read_dir("")` a `ValueError`.
+- The path `""` names nothing: `file_exists("")` is `false`, and `read_dir("")` a `FileError.NotFound`.
   The folder that the program was started in is `"."`, and its whole path is in `current_dir`.
-- What cannot be done is a `ValueError`, also when there is no more room: `file_write`,
-  `file_close`, `emit` and `print` raise one when the disk is full. (In JavaScript `emit` cannot
-  raise it. The program ends there with a message and exit code 1.)
+- What cannot be done is a [`FileError`](03-language-tour.md#kinds-of-errors), also when there is
+  no more room: `file_write`, `file_close`, `emit` and `print` raise `FileError.Full` when the
+  disk is full. (In JavaScript `emit` cannot raise it. The program ends there with a message and
+  exit code 1.)
 - Wherever a path stands, `[folder, name]` may stand too, with a `folder` from `open_dir`.
 
 ## Time and chance
@@ -269,7 +271,7 @@ them.
 
 | | |
 | --- | --- |
-| `subprocess([cmd, args...])` | run a program and wait for it; gives its exit code. A `ValueError` if it cannot be started |
+| `subprocess([cmd, args...])` | run a program and wait for it; gives its exit code. A `ProcessError` if it cannot be started |
 | `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`), environment (`env`), process group (`group`, `foreground`), as another user (`user`), a terminal of its own (`pty`) and more descriptors (`fds`); see [Starting programs](03-language-tour.md#starting-programs) |
 | `process_wait(p, ms)` | its exit code once it has ended, or `none` when `ms` have passed first |
 | `process_stop(p, force)` | ask it to end, or with `true` end it |
@@ -280,7 +282,7 @@ them.
 | `process_nice(pid[, nice])` | how much a process gives way to others, -20 to 19; with `nice`, change it (not on Windows) |
 | `process_limit(name[, now, most])` | how much of something (`"open_files"`, `"memory"`, ...) this program may have: `[now, most]`; with both, change it (not on Windows) |
 | `process_confine()` | from now on this program can only use what it has open (not on Windows) |
-| `fork()` | make a copy of this program, which goes on from here as well: 0 in the copy, and the number of the copy in the one that called it (not on Windows; [`std/workers`](std/workers.md) is easier) |
+| `fork()` | make a copy of this program, which goes on from here as well: 0 in the copy, and the number of the copy in the one that called it. On Windows it takes as long as [starting a program](08-windows.md) ([`std/workers`](std/workers.md) is easier) |
 | `signal_action(name[, how])` | what happens when a signal comes, `"default"`, `"ignore"` or `"count"`; with `how`, change it |
 | `signals_seen()` | the names of the counted signals that came since the last call |
 | `interrupted()` | how many times the program has been asked to stop (Ctrl-C, SIGTERM); from the first call on, those are counted instead of ending it |
@@ -352,7 +354,7 @@ They work in programs run by `omg` or built to machine code, on Linux and Window
 ## Libraries written in C
 
 [`std/ffi`](std/ffi.md) makes this comfortable. It works on Windows, Linux and macOS, but not in
-JavaScript, and on Linux not on the interpreter (`omg --vm`).
+JavaScript, and on Linux not on the interpreter (`omg --vm`): there it is a `SystemError.Unsupported`.
 
 | | |
 | --- | --- |
@@ -374,18 +376,6 @@ JavaScript, and on Linux not on the interpreter (`omg --vm`).
 | `type_of(v)` | what kind of value `v` is, as an int: `0` none, `1` bool, `2` int, `3` float, `4` string, `5` list, `6` dict, `7` proc |
 | `call_builtin(name, args)` | call a built-in function by its name |
 | `executable_path()` | the path of the `omg`, or of the built program, that is running; `false` in a browser |
-
-The rest are not for programs. The compiler and the standard library use them, and they may
-change with any version ([decision 76](adr/0076-tasks.md)):
-
-| | |
-| --- | --- |
-| `co_make(work)` | a coroutine: `work` on a stack of its own, not begun yet |
-| `co_run(co, value)` | begins it or lets it go on until it rests, and gives `true` while it is not over |
-| `co_fail(co, error)` | lets it go on with an error |
-| `co_value(co)` | what it gave when it rested or ended |
-| `co_rest(value)`, `co_wait(value)` | stand still until the next `co_run`, in a generator and in a task |
-| `error_taken(error, bare)` | stands at the start of every `except` that a program writes |
 
 Every program also has three names that it did not make:
 

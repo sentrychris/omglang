@@ -16,7 +16,6 @@ problems second.
 | JS source     | `omg --emit-js foo.omg foo.js`                       |
 | Native binary | `omg --build --debug`, then gdb or perf; strace      |
 | Where the time goes | `omg --profile foo.omg`                        |
-| What never ran | `omg --cover foo.omg`, `omg --test --cover`         |
 
 The most useful tool is the second-last idea in that table turned into
 a habit: **run the program another way**. There are four ways to run
@@ -112,14 +111,14 @@ disasm is usually the first place to look.
 
 ### Looking at a machine-code executable
 
-Every executable for Linux has the names of its procs in it: `gdb -p`
-shows who called whom in a program that hangs, `perf report` where the time
-goes, and `nm foo` lists them. Your procs are `omg:add` there, those of the
+Every executable for Linux and macOS has the names of its procs in it: `gdb -p`
+(`lldb -p` on macOS) shows who called whom in a program that hangs, `perf report` or
+Instruments where the time goes, and `nm foo` lists them. Your procs are `omg:add` there, those of the
 runtime `rt_add`. That is about 90 KB for `omg` itself, with its 2,300 procs;
 `strip foo` takes it away again.
 
 `omg --build --debug` (or `-g`) puts debug information into an
-executable for Linux, on x86-64 or ARM, and for Windows: which code belongs
+executable for Linux, macOS and Windows: which code belongs
 to which line, where the variables are, how to find the way back from any
 instruction, and for Windows the names of the procs too. The code is the same as without, and nothing of
 it is loaded when the program runs; the file is larger by about a third
@@ -181,8 +180,25 @@ a C program. A method is `break 'Dog.speak'`. The rest of what to know:
   nothing for certain; it is 1 to 3.5 times as slow. With `--debug` alone it is
   the code that would run without, so a variable can have an old value or none
   in it there.
-- For macOS there is no debug information yet, and `--target c` has
-  its own way: [below](#inspecting-generated-c).
+- On macOS the debugger is lldb, which comes with Apple's command line tools
+  (`xcode-select --install`), and what shows values as in the source is
+  [`scripts/lldb_omg.py`](../scripts/lldb_omg.py). The words are a little different,
+  and lldb works like this on Linux too:
+
+  ```
+  $ lldb -O "command script import scripts/lldb_omg.py" foo
+  (lldb) breakpoint set -s foo -n add
+  (lldb) run
+      frame #0: 0x0000000100001bbb foo`add(a=1, b=10) at foo.omg:18
+  -> 18           alloc sum := a + b
+  (lldb) bt
+  (lldb) frame variable
+  (lldb) target variable names
+  ```
+
+  `-s foo` keeps lldb from stopping in the libraries of macOS as well, many of
+  which have procs with short names like `add`. A method is `Dog.speak`.
+- `--target c` has its own way: [below](#inspecting-generated-c).
 
 `strace` is the quick one. An executable built by `omg` makes its
 system calls itself, so the trace is exactly what the runtime did:
@@ -273,9 +289,7 @@ A few quirks:
 - **Errors that go on** show where they began, also when they came through
   `finally`, past an `except` for other kinds or were raised again with
   `raise()`. `raise(err)` makes a new error, whose trace begins there.
-- **`traceback()`** in an `except` block gives the same places as a text, from the proc
-  with the `try` on, for a log or a message.
-- **REPL chunks** show `File "<repl>", line N, column M` — `<repl>` is a
+- **REPL chunks** show `File "<repl>", line N` — `<repl>` is a
   placeholder because the chunk wasn't read from disk.
 - **Empty source map** (hand-built bytecode) falls back to a bare
   `Kind: message` line with no `File ...` prefix.
@@ -473,37 +487,6 @@ Run under valgrind:
 omg --build foo.omg foo --target c
 valgrind --error-exitcode=1 ./foo
 ```
-
-## What never ran
-
-`omg --cover` runs a program as `omg` does and says which of its statements never ran. With `omg --test --cover`
-that is about all tests together, so it shows what none of them looks at:
-
-```sh
-omg --cover foo.omg [args...]
-omg --test --cover [path...]
-```
-
-```
-  ran  statements  file
-  60%         3/5  main.omg
-                   never ran: 7-8
-  83%       10/12  parts/area.omg
-                   never ran: 3:33, 11
-  76%       13/17  all 2 files
-```
-
-- `7-8` are lines of which no statement ran, with what stands between them. `3:33` is the statement at column 33 of line
-  3, where another statement did run: in `if shape.kind == "circle" { return 1 }` the `return`.
-- Declarations are not counted, and neither is what can never run, as in `if false { ... }`.
-- The standard library is left out (`--std` takes it in), and so are packages of others and, with `--test`, the
-  test files.
-- `--at-least 80` makes `omg` fail when less than 80 percent ran, for scripts.
-- `--lcov FILE` writes the lines in the format of lcov, which editors (Coverage Gutters in VS Code) and services such as
-  Codecov read.
-
-The report of `--cover` goes to standard error, and the exit code is the program's. It works on the interpreter
-(`omg --vm --cover`) too. A high number says that lines ran, not that somebody checked what they did.
 
 ## Performance
 

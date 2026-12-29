@@ -51,7 +51,7 @@ else
 fi
 for f in "$DIST"/*; do
     name=$(basename "$f")
-    case "$name" in SHA256SUMS|notes.md) continue ;; esac
+    case "$name" in SHA256SUMS|notes.md|publish) continue ;; esac
     grep -q "[ *]$name\$" "$DIST/SHA256SUMS" || bad "$name is not in SHA256SUMS"
 done
 
@@ -63,11 +63,14 @@ case "$(uname -sm)" in
     "Linux aarch64") KIND=linux-arm64 ;;
     "Darwin arm64") KIND=macos-arm64 ;;
     "Darwin x86_64") KIND=macos-x64 ;;
-    MINGW*x86_64|MSYS*x86_64) KIND=windows-x64 EXE=.exe ;;
+    MINGW*|MSYS*)
+        KIND=windows-x64 EXE=.exe
+        case "${PROCESSOR_IDENTIFIER:-}" in ARM*) KIND=windows-arm64 ;; esac
+        ;;
 esac
 [ "${1:-}" != --c ] || KIND=c
 case "$KIND" in
-    windows-x64) unpack_zip "$DIST"/omg-*-windows-x64.zip ;;
+    windows-*) unpack_zip "$DIST"/omg-*-"$KIND".zip ;;
     *) tar -xzf "$DIST"/omg-*-"$KIND".tar.gz ;;
 esac || { echo "  FAIL  the archive for this system cannot be unpacked"; exit 1; }
 FOLDER=$(ls)
@@ -106,6 +109,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 if [ "$KIND" != c ]; then
     if omg --build hello.omg other --target windows-x64 >other.log 2>&1 &&
+        omg --build hello.omg other-win-arm --target windows-arm64 >>other.log 2>&1 &&
         omg --build hello.omg other-arm --target linux-arm64 >>other.log 2>&1 &&
         omg --build hello.omg other-mac --target macos-arm64 >>other.log 2>&1 &&
         omg --build hello.omg other-mac-x64 --target macos-x64 >>other.log 2>&1 &&
@@ -177,17 +181,21 @@ boots() {
 }
 
 qemu="${QEMU:-qemu-system-x86_64}"
-version=$(ls "$DIST"/omg-os-kernel-*.zip)
-version=${version##*/omg-os-kernel-}
-version=${version%.zip}
+if ls "$DIST"/omg-os-kernel-*.zip >/dev/null 2>&1; then
+    version=$(ls "$DIST"/omg-os-kernel-*.zip)
+    version=${version##*/omg-os-kernel-}
+    version=${version%.zip}
 
-echo "== OMG OS"
-boots "omg-os-$version" 512M '^init: desktop: up after' "it boots, its self-test passes, and the desktop comes up"
+    echo "== OMG OS"
+    boots "omg-os-$version" 512M '^init: desktop: up after' "it boots, its self-test passes, and the desktop comes up"
 
-same "the licences that have to go with it are there" "AV1-PATENTS.txt iwlwifi-LICENSE.txt mt7601u-LICENSE.txt" "$(ls "$WORK/omg-os-$version/licenses" 2>&1 | xargs)"
+    same "the licences that have to go with it are there" "AV1-PATENTS.txt iwlwifi-LICENSE.txt mt7601u-LICENSE.txt" "$(ls "$WORK/omg-os-$version/licenses" 2>&1 | xargs)"
 
-echo "== The kernel of OMG OS"
-boots "omg-os-kernel-$version" 128M '^\[SELFTEST\] RESULT PASS' "it boots, and its self-test passes"
+    echo "== The kernel of OMG OS"
+    boots "omg-os-kernel-$version" 128M '^\[SELFTEST\] RESULT PASS' "it boots, and its self-test passes"
+else
+    echo "== OMG OS: not in this release (release.sh --no-os)"
+fi
 
 echo
 if [ "$FAILED" = 0 ]; then

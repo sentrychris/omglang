@@ -421,7 +421,7 @@ it in the toolchain's own source until the rebuilt `bin/` is committed
 
 ### Bytecode versioning
 
-`src/compiler.omg` has `BC_VERSION := 513` (`0x000201` —
+`src/compiler.omg` has `BC_VERSION := 512` (`0x000200` —
 `(MAJOR<<16)|(MINOR<<8)|PATCH`), and the same constant is in
 `src/vm.omg` and `src/bytecode.omg`. If you change the bytecode format
 incompatibly, bump this in **all three** places (`tests/driver.sh`

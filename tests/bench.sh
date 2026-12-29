@@ -45,9 +45,3 @@ assert_contains "one that cannot run a program is not compared" "(left out: the 
     "$(bench_compare "$OMG_NATIVE" "$TMPDIR_TEST/no-omg")"
 assert_contains "a wrong answer is a failure" "1 failed" \
     "$(bench_compare "$TMPDIR_TEST/no-omg" "$OMG_NATIVE")"
-
-# One program beside its C version, or alone where there is no gcc.
-bench_out=$("$OMG_NATIVE" benchmarks/languages.omg --runs 1 --languages c objects \
-    --save "$TMPDIR_TEST/languages.json" 2>&1 | tr -d '\r')
-assert_contains "OMG beside another language" "| objects " "$bench_out"
-assert_contains "and its numbers in a file" '"program": "objects"' "$(cat "$TMPDIR_TEST/languages.json")"
