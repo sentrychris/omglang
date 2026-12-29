@@ -25,7 +25,9 @@ there is `std/html`, which reads everything.
 **From strangers.** Nothing is ever loaded: no other file and no address. Of a DTD at the
 front of the file only short texts are taken, `<!ENTITY name "text">`. An entity that is
 made of others, that has elements in it or that lies somewhere else is a ValueError when it
-is used, so a small file cannot become a large one. The other rules in a DTD are passed over.
+is used, so a small file cannot become a large one. Of the rules for attributes, `<!ATTLIST ...>`,
+the usual values are taken: an element without an attribute that has one gets it. All other
+rules in a DTD are passed over.
 
 **Names** are as they are written in the file, with their prefix: "dc:creator". Whoever
 wrote the file chose that prefix, and only the address behind it says what is meant. So a
