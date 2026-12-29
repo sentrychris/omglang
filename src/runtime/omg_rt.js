@@ -209,7 +209,7 @@ function omg_value_to_bytes(value, classes) {
             for (const x of v) put(x, depth + 1);
             return;
         }
-        byte(v.__omg_frozen ? 9 : 8);
+        byte(v.__omg_frozen === true ? 9 : 8);
         num(v.size);
         for (const [k, x] of v) { str(k); put(x, depth + 1); }
     }
@@ -274,6 +274,8 @@ function omg_bytes_to_value(v, classes) {
         }
         const d = new Map();
         while (n-- > 0) { const k = str(); d.set(k, get(depth + 1)); }
+        if (d.has('__class__') && !_omg_types_made(d)) broken();
+        for (const k of ['__types__', '__static_types__']) if (d.has(k)) _omg_marks(d, k, d.get(k));
         if (what === 9) d.__omg_frozen = true;
         return d;
     }
@@ -1226,7 +1228,7 @@ function _omg_index_set_others(base, idx, val) {
     }
     if (base instanceof Map) {
         const key = (typeof idx === 'string') ? idx : omg_to_string(idx);
-        if (base.__omg_frozen) omg_panic('FrozenWriteError', 'Imported modules are read-only');
+        if (base.__omg_frozen !== undefined || key.charCodeAt(0) === 95) _omg_guard(base, key, val);
         base.set(key, val);
         return;
     }
@@ -1358,9 +1360,131 @@ function omg_attr(base, name) {
     omg_panic('TypeError', _omg_a_kind(base) + " has no field or method '" + name + "'");
 }
 
+// Fields with types. A class that has some has a frozen dict `__types__`: name -> a list of
+// [kinds, classes, "Dog.legs must be Int"], which a value has to fit all of. For its own fields
+// there is `__static_types__`. __omg_gives of a class is the first of them. __omg_frozen of a
+// dict is `true`, or the one that whatever is stored into it has to fit.
+
+// Is `up` the class c, or one below it?
+function _omg_is_below(up, c) {
+    for (let steps = 0; up instanceof Map && steps < 100000; up = up.get('__parent__'), steps++) {
+        if (up === c || up.has('__id__') && up.get('__id__') === c.get('__id__')) return true;
+    }
+    return false;
+}
+
+// Is the value of this type? The bits of `kinds` are the numbers of type_of(), 256 is a list of
+// bytes, 512 what can be called and is no proc.
+function _omg_fits(v, kinds, classes) {
+    if ((kinds >> omg_type_of(v)) & 1) return true;
+    if (v instanceof OmgBytes) return (kinds & 256) !== 0;
+    if (!(v instanceof Map)) return false;
+    if (kinds & 512 && (omg_has_key(v, '__call__') || v.has('__omg_class__'))) return true;
+    for (const c of classes) {
+        if (c instanceof Map && _omg_is_below(v.get('__class__'), c)) return true;
+    }
+    return false;
+}
+
+// The text of what this value does not fit, or null.
+function _omg_misfit(types, name, v) {
+    const tests = types.get(name);
+    if (!Array.isArray(tests)) return null;
+    for (let i = 0; i < tests.length; i++) {
+        const one = tests[i];
+        if (!Array.isArray(one) || one.length !== 3 || typeof one[0] !== 'number' || !Array.isArray(one[1]) || typeof one[2] !== 'string') return null;
+        if (!_omg_fits(v, one[0], one[1])) return one[2];
+    }
+    return null;
+}
+
+function _omg_misfit_error(what, v) {
+    const c = v instanceof Map ? v.get('__class__') : null;
+    const name = c instanceof Map ? c.get('__name__') : null;
+    omg_panic('TypeError', what + ', not ' + (typeof name === 'string' ? name : _omg_kinds[omg_type_of(v)]));
+}
+
+// Who has a Dog goes by the types of its fields. So it cannot become something else.
+function _omg_stays_error(d) {
+    const name = d.get('__class__').get('__name__');
+    omg_panic('TypeError', 'a ' + name + ' stays a ' + name + ', because its fields have types');
+}
+
+// What d has that does not fit the types of its class c: [the text of the type, the value], or null.
+function _omg_types_bad(d, c) {
+    const types = c.get('__types__');
+    if (types instanceof Map) {
+        for (const name of types.keys()) {
+            const what = d.has(name) ? _omg_misfit(types, name, d.get(name)) : null;
+            if (what !== null) return [what, d.get(name)];
+        }
+    }
+    return null;
+}
+
+// d was filled without looking at types. Does it fit its class?
+function _omg_types_made(d) {
+    const c = d.get('__class__');
+    if (!(c instanceof Map) || c.__omg_gives === undefined) return true;
+    if (_omg_types_bad(d, c) !== null) return false;
+    _omg_marks(d, '__class__', c);
+    return true;
+}
+
+// v is stored in d under a name that means something: what has to fit from here on?
+function _omg_marks(d, name, v) {
+    if (!(v instanceof Map)) return;
+    if (name === '__types__' && v.__omg_frozen === true) d.__omg_gives = v;
+    const own = name === '__static_types__' ? v : d.get('__static_types__');
+    const c = name === '__class__' ? v : d.get('__class__');
+    let tests = c instanceof Map ? c.__omg_gives : undefined;
+    if (own instanceof Map && own.__omg_frozen === true) {
+        if (tests !== undefined) {
+            // A class that is an object of such a class as well.
+            const both = new Map(tests);
+            for (const [k, more] of own) both.set(k, both.has(k) ? both.get(k).concat(more) : more);
+            tests = both;
+        } else tests = own;
+    }
+    if (tests !== undefined) d.__omg_frozen = tests;
+}
+
+// Who has a Dog goes by the types of its fields: what says so cannot go.
+function _omg_may_go(d, name) {
+    if (name === '__class__') {
+        const c = d.get(name);
+        if (c instanceof Map && c.__omg_gives !== undefined) _omg_stays_error(d);
+    } else if (name === '__types__' && d.__omg_gives !== undefined || name === '__static_types__' && d.__omg_frozen !== undefined && d.has(name)) {
+        omg_panic('TypeError', 'a class keeps the types of its fields');
+    }
+}
+
+// v goes into d under this name. d is frozen or has types, or the name begins with "_".
+function _omg_guard(d, name, v) {
+    const tests = d.__omg_frozen;
+    if (tests === true) omg_panic('FrozenWriteError', 'Imported modules are read-only');
+    if (tests !== undefined) {
+        const what = _omg_misfit(tests, name, v);
+        if (what !== null) _omg_misfit_error(what, v);
+    }
+    if (name.charCodeAt(0) !== 95 || name !== '__class__' && name !== '__types__' && name !== '__static_types__') return;
+    if (name !== '__class__') {
+        _omg_may_go(d, name);
+    } else if (tests !== undefined) {
+        const c = d.get(name);
+        if (c instanceof Map && c.__omg_gives !== undefined && !_omg_is_below(v, c)) _omg_stays_error(d);
+    }
+    if (name === '__class__' && v instanceof Map && v.__omg_gives !== undefined) {
+        // What d has must fit before it is an object of this class.
+        const bad = _omg_types_bad(d, v);
+        if (bad !== null) _omg_misfit_error(bad[0], bad[1]);
+    }
+    _omg_marks(d, name, v);
+}
+
 function omg_attr_set(base, name, val) {
     if (base instanceof Map) {
-        if (base.__omg_frozen) omg_panic('FrozenWriteError', 'Imported modules are read-only');
+        if (base.__omg_frozen !== undefined || name.charCodeAt(0) === 95) _omg_guard(base, name, val);
         base.set(name, val);
         return;
     }
@@ -1486,6 +1610,7 @@ function omg_binary(n, w) {
 function omg_freeze(d) {
     if (!(d instanceof Map)) omg_panic('TypeError', 'freeze() expects a dict');
     const out = new Map(d);
+    out.__omg_gives = d.__omg_gives;
     out.__omg_frozen = true;
     return out;
 }
@@ -1526,10 +1651,11 @@ function omg_dict_delete(d, k) {
     if (!(d instanceof Map)) {
         omg_panic('TypeError', 'dict_delete() expects a dict');
     }
-    if (d.__omg_frozen) {
+    if (d.__omg_frozen === true) {
         omg_panic('FrozenWriteError', 'cannot delete from a frozen dict');
     }
     const key = (typeof k === 'string') ? k : omg_to_string(k);
+    if (d.__omg_frozen !== undefined || d.__omg_gives !== undefined) _omg_may_go(d, key);
     return d.delete(key);
 }
 
@@ -3312,7 +3438,11 @@ function omg_method3(base, name, a, b, c) {
 // A dict of keys and values, one after the other.
 function omg_dict(items) {
     const d = new Map();
-    for (let i = 0; i < items.length; i += 2) d.set(items[i], items[i + 1]);
+    for (let i = 0; i < items.length; i += 2) {
+        const name = items[i];
+        if (d.__omg_frozen !== undefined || name.charCodeAt(0) === 95) _omg_guard(d, name, items[i + 1]);
+        d.set(name, items[i + 1]);
+    }
     return d;
 }
 

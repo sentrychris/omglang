@@ -1781,6 +1781,8 @@ proc parse_params(i: Int): List {
 
 # Is there a type anywhere? Most programs have none, and need no search.
 alloc cc_types_written := false
+# And one for the field of a class?
+alloc cc_typed_fields := false
 alloc cc_typed_files := {}
 
 alloc TYPE_KINDS := {None: 1, Bool: 2, Int: 4, Float: 8, String: 16, List: 288, Bytes: 256, Dict: 64, Proc: 128, Any: 511}
@@ -1970,10 +1972,19 @@ proc parse_name_type(i: Int, types: Bool | Dict): Int {
     return r[1]
 }
 
-proc no_field_type(i: Int) {
-    if tok_kind(i) == "COLON" {
-        syntax_error("The fields of a class cannot have types, only variables, parameters and results", i)
+# What stands behind the name of a field, `: TYPE`, `:= value` or both:
+# [name, value or false, type, line], or [name, value, line] without a type, and the index.
+proc parse_field(name: String, i: Int, line: Int): List {
+    alloc type := parse_type_behind(i)
+    alloc j := type[1]
+    if type[0] == false {
+        alloc only := parse_expr(expect("ASSIGN", j))
+        return [[name, only[0], line], only[1]]
     }
+    cc_typed_fields := true
+    if tok_kind(j) != "ASSIGN" { return [[name, false, type[0], line], j] }
+    alloc value := parse_expr(j + 1)
+    return [[name, value[0], type[0], line], value[1]]
 }
 
 # A type behind the name of a variable, when there is one: [type, index].
@@ -2818,11 +2829,9 @@ proc parse_class(i: Int): List {
                     syntax_error("Duplicate static member '" + sf_name + "' in class '" + cls_name + "'", fj)
                 }
                 static_field_set[sf_name] := true
-                no_field_type(fj + 1)
-                fj := expect("ASSIGN", fj + 1)
-                alloc er := parse_expr(fj)
-                append(static_fields, [sf_name, er[0], mline])
-                j := skip_newlines(er[1])
+                alloc sfr := parse_field(sf_name, fj + 1, mline)
+                append(static_fields, sfr[0])
+                j := skip_newlines(sfr[1])
             } elif nk == "FUNC" {
                 alloc mj := j + 1
                 if tok_kind(mj) != "ID" {
@@ -2858,11 +2867,9 @@ proc parse_class(i: Int): List {
                 syntax_error("Duplicate member '" + f_name + "' in class '" + cls_name + "'", fj)
             }
             inst_field_set[f_name] := true
-            no_field_type(fj + 1)
-            fj := expect("ASSIGN", fj + 1)
-            alloc er := parse_expr(fj)
-            append(inst_fields, [f_name, er[0], mline])
-            j := skip_newlines(er[1])
+            alloc fr := parse_field(f_name, fj + 1, mline)
+            append(inst_fields, fr[0])
+            j := skip_newlines(fr[1])
         } elif mk == "FUNC" {
             alloc mj := j + 1
             if tok_kind(mj) != "ID" {
@@ -4318,6 +4325,7 @@ alloc cc_result_type := false
 alloc cc_result_name := ""
 
 alloc cc_need_expect_helper := false
+alloc cc_need_field_types_helper := false
 alloc cc_need_format_helper := false
 alloc cc_asks := true          # can what is compiled now meet an object with operators of its own?
 alloc cc_operators := {}       # the methods for operators that classes of the program have
@@ -7588,10 +7596,12 @@ proc compile_block_node(block: List): Bool {
         alloc i := 0
         alloc n := length(stmts)
         cc_open_blocks := cc_open_blocks + 1
+        append(cc_ahead, cc_classes_of(stmts))
         loop i < n {
             compile_stmt(stmts[i])
             i := i + 1
         }
+        list_pop(cc_ahead)
         cc_open_blocks := cc_open_blocks - 1
         return false
     }
@@ -8371,14 +8381,14 @@ proc cc_collect_assigns(node: List, assigned: {Bool}): Bool {
         alloc ci := 0
         alloc cn := length(cfs)
         loop ci < cn {
-            cc_collect_assigns_expr(cfs[ci][1], assigned)
+            if cfs[ci][1] != false { cc_collect_assigns_expr(cfs[ci][1], assigned) }
             ci := ci + 1
         }
         alloc sfs := node[4]
         ci := 0
         cn := length(sfs)
         loop ci < cn {
-            cc_collect_assigns_expr(sfs[ci][1], assigned)
+            if sfs[ci][1] != false { cc_collect_assigns_expr(sfs[ci][1], assigned) }
             ci := ci + 1
         }
         alloc cms := node[5]
@@ -8517,7 +8527,7 @@ proc cc_stmt_has_call(stmt: List): Bool {
         alloc sfi := 0
         alloc sfn := length(sfs)
         loop sfi < sfn {
-            if cc_expr_has_call(sfs[sfi][1]) {
+            if sfs[sfi][1] != false and cc_expr_has_call(sfs[sfi][1]) {
                 return true
             }
             sfi := sfi + 1
@@ -9197,6 +9207,7 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
     cc_type_scopes := []
     cc_collect_proc_arity(ast)
     cc_collect_file_types(ast)
+    append(cc_ahead, cc_classes_of(ast))
     i := 0
     loop i < n {
         if cc_many {
@@ -9213,6 +9224,7 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
         compile_stmt(ast[i])
         i := i + 1
     }
+    list_pop(cc_ahead)
     cc_close_defers()
     cc_open_defers := saved_defers
     cc_type_scopes := saved_type_scopes
@@ -9930,6 +9942,117 @@ proc cc_compile_named_closure(base_name: String, params: [String], body: List, l
     return mangled
 }
 
+# --- Types of fields ---------------------------------------------------------
+#
+# A class whose fields have types has a dict `__types__`, for those of its objects,
+# and `__static_types__` for its own: {name: [[kinds, classes, text], ...]}. A value has
+# to fit all that is there, what the class says and what the ones above it say. The
+# runtimes look there before they store into an object of such a class.
+#
+# `class Node { alloc next: Node?  alloc of: Tree }  class Tree { ... }`: Tree is not there
+# yet. Then the list of classes stays in a variable of its own, and the statement that makes
+# Tree puts it in. No object of it can be earlier than that. This is done for statements
+# that follow in the same block, where the one never runs without the other: for each
+# block that is being compiled the classes that are to come, and what holds the lists
+# that wait for them.
+alloc cc_ahead := []
+
+proc cc_classes_of(stmts: List): {[String]} {
+    alloc found := {}
+    for s in stmts { if s[0] == "class" { found[s[1]] := [] } }
+    return found
+}
+
+# The lists that wait for this class, or false when it is there already.
+proc cc_waiting_for(c: List): Bool | [String] {
+    alloc now := cc_ahead[-1]
+    # What stands behind the name of a type is a class of the top level of its file. Other
+    # files have run already: files cannot import each other in a circle.
+    if c[0] == "global" and (c[2] != cc_current_file or length(cc_local_scopes) > 1 or cc_open_blocks > 0) { return false }
+    return (c[0] == "id" or c[0] == "global") and has_key(now, c[1]) ? now[c[1]] : false
+}
+
+# The class is there now.
+proc cc_class_is_there(name: String) {
+    alloc now := cc_ahead[-1]
+    if has_key(now, name) == false { return none }
+    for holder in now[name] {
+        cc_emit(["LOAD", holder])
+        cc_emit(["LOAD", cc_resolve_load(name)])
+        cc_emit(["BUILTIN", ["append", 2]])
+        cc_emit_simple("POP")
+    }
+    dict_delete(now, name)
+}
+
+# Give the class its `__types__` or `__static_types__`, if there are any.
+proc cc_emit_field_types(cls_name: String, fields: [List], methods: [List], parent_var: Bool | String, key: String) {
+    alloc typed := [f for f in fields if length(f) > 3]
+    if length(typed) == 0 and (parent_var == false or cc_typed_fields == false) { return none }
+    alloc line := cc_current_line
+    alloc made := []
+    for f in typed {
+        cc_current_line := f[-1]
+        cc_check_type_names(f[2])
+        cc_check_type(f[2])
+        alloc type := cc_opened(f[2])
+        if type[0] == TY_ANY { continue }
+        # A variable for each list, so that none has to wait on the stack.
+        alloc holder := "__cls_w_" + cc_next_tmp()
+        cc_declare_local(holder)
+        alloc there := []
+        for c in type[1] {
+            cc_check_in_reach(c)
+            alloc waiting := cc_waiting_for(c)
+            if waiting == false { append(there, c) } else { append(waiting, cc_resolve_store(holder)) }
+        }
+        for c in there {
+            compile_expr(c)
+            cc_current_line := f[-1]
+        }
+        cc_emit(["BUILD_LIST", length(there)])
+        cc_emit(["STORE_LOCAL", cc_resolve_store(holder)])
+        append(made, [f[0], type, holder])
+    }
+    cc_current_line := line
+    cc_emit(["LOAD", cc_resolve_load(cls_name)])
+    if parent_var == false { cc_emit_simple("PUSH_NONE") } else { cc_emit(["LOAD", cc_resolve_load(parent_var)]) }
+    cc_emit(["PUSH_STR", key])
+    for m in made {
+        alloc kinds := m[1][0]
+        cc_emit(["PUSH_STR", m[0]])
+        cc_emit(["PUSH_INT", kinds & TY_LIST != 0 ? kinds & ~TY_BYTES : kinds])
+        cc_emit(["LOAD", cc_resolve_load(m[2])])
+        cc_emit(["PUSH_STR", cls_name + "." + m[0] + " must be " + m[1][4]])
+    }
+    cc_emit(["BUILD_LIST", length(made) * 4])
+    alloc names := [m[0] for m in methods if m[0] != "init"]
+    for name in names { cc_emit(["PUSH_STR", name]) }
+    cc_emit(["BUILD_LIST", length(names)])
+    cc_need_field_types_helper := true
+    cc_emit(["CALL", "__omg_field_types"])
+    cc_emit_simple("POP")
+}
+
+# A method takes the place of a field from a class above, so it has to fit its type.
+alloc CC_FIELD_TYPES_HELPER := "proc __omg_field_types(cls, parent, key, own, methods) {
+    alloc all := {}
+    if parent != none and has_key(parent, key) {
+        for name in dict_keys(parent[key]) { all[name] := parent[key][name] }
+    }
+    for name in methods {
+        if has_key(all, name) {
+            for one in all[name] { if one[0] & 128 == 0 { raise(\"TypeError\", one[2] + \", not a method\") } }
+        }
+    }
+    for i in 0..length(own) // 4 {
+        alloc name := own[i * 4]
+        for c in own[i * 4 + 2] { alloc fails := none is c }
+        all[name] := (has_key(all, name) ? all[name] : []) + [own[i * 4 + 1:i * 4 + 4]]
+    }
+    if length(all) > 0 { cls[key] := freeze(all) }
+}"
+
 proc cc_compile_class(stmt: List): Bool {
     alloc cls_name := stmt[1]
     alloc parent_expr := stmt[2]
@@ -10007,6 +10130,11 @@ proc cc_compile_class(stmt: List): Bool {
     }
     cc_emit(["STORE_ATTR", "__parent__"])
 
+    # What is stored from here on is tested, also what comes from the parent.
+    cc_class_is_there(cls_name)
+    cc_emit_field_types(cls_name, inst_fields, inst_methods, parent_var, "__types__")
+    cc_emit_field_types(cls_name, static_fields, [], parent_var, "__static_types__")
+
     # 4. Copy inherited static members from parent.
     if parent_var != false {
         cc_emit(["LOAD", cc_resolve_load(cls_name)])
@@ -10044,6 +10172,9 @@ proc cc_compile_class(stmt: List): Bool {
         cc_emit(["STORE_LOCAL", cc_resolve_store(hides_var)])
     }
     alloc fni := 0
+    # Without a value there is nothing to start with.
+    inst_fields := [f for f in inst_fields if f[1] != false]
+    static_fields := [f for f in static_fields if f[1] != false]
     loop fni < length(inst_fields) {
         cc_emit(["LOAD", cc_resolve_load(fields_var)])
         cc_emit(["PUSH_BOOL", true])
@@ -10148,7 +10279,7 @@ proc cc_compile_class(stmt: List): Bool {
     alloc fn := length(inst_fields)
     loop fi < fn {
         alloc fld := inst_fields[fi]
-        append(init_f_stmts, ["attr_assign", ["self", fld[2]], fld[0], fld[1], fld[2]])
+        append(init_f_stmts, ["attr_assign", ["self", fld[-1]], fld[0], fld[1], fld[-1]])
         fi := fi + 1
     }
     cc_method_ctx := [true, false, false]
@@ -10217,10 +10348,10 @@ proc cc_compile_class(stmt: List): Bool {
     alloc sfn := length(static_fields)
     loop sfi < sfn {
         alloc sf := static_fields[sfi]
-        cc_current_line := sf[2]
+        cc_current_line := sf[-1]
         cc_emit(["LOAD", cc_resolve_load(cls_name)])
         compile_expr(sf[1])
-        cc_current_line := sf[2]
+        cc_current_line := sf[-1]
         cc_emit(["STORE_ATTR", sf[0]])
         sfi := sfi + 1
     }
@@ -11496,6 +11627,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     cc_need_class_helpers := false
     cc_need_is_helper := false
     cc_need_expect_helper := false
+    cc_need_field_types_helper := false
     cc_need_format_helper := false
     cc_asks := true
     # In the REPL a class of a later line can have any of them.
@@ -11558,6 +11690,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     cc_prefixes[file] := ""
     cc_result_types := {}
     cc_collect_file_types(ast)
+    cc_ahead := [cc_classes_of(ast)]
     alloc i := 0
     alloc n := length(ast)
     loop i < n {
@@ -11582,6 +11715,9 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     }
     if cc_need_expect_helper {
         cc_emit_text_helper(CC_EXPECT_HELPER)
+    }
+    if cc_need_field_types_helper {
+        cc_emit_text_helper(CC_FIELD_TYPES_HELPER)
     }
     if cc_need_format_helper {
         cc_emit_text_helper(CC_FORMAT_HELPER)
@@ -12192,6 +12328,7 @@ proc compile_reset() {
     cc_need_class_helpers := false
     cc_need_is_helper := false
     cc_need_expect_helper := false
+    cc_need_field_types_helper := false
     cc_need_format_helper := false
     cc_method_ctx := [false, false, false]
     cc_top_class_names := {}
@@ -12587,15 +12724,22 @@ proc chk_expr(node: List): Bool {
     return false
 }
 
+# The classes of the block that is read, also those further down: the types of fields
+# may name them.
+alloc chk_classes := {}
+
 proc chk_block(block: List): Bool {
     if block[0] == "block" {
         alloc stmts := block[1]
+        alloc outer := chk_classes
+        chk_classes := cc_classes_of(stmts)
         alloc i := 0
         alloc n := length(stmts)
         loop i < n {
             chk_stmt(stmts[i])
             i := i + 1
         }
+        chk_classes := outer
         return false
     }
     chk_stmt(block)
@@ -12799,10 +12943,13 @@ proc chk_stmt(stmt: List): Bool {
         loop fi < fn {
             alloc f_scope := {"self": true}
             append(chk_scopes, f_scope)
-            chk_expr(ifs[fi][1])
+            if ifs[fi][1] != false { chk_expr(ifs[fi][1]) }
             chk_scopes := chk_scopes[0:length(chk_scopes) - 1]
             fi := fi + 1
         }
+        append(chk_scopes, chk_classes)
+        for f in stmt[3] + stmt[4] { if length(f) > 3 { chk_type(f[2]) } }
+        list_pop(chk_scopes)
         alloc ims := stmt[5]
         alloc mi := 0
         alloc mn := length(ims)
@@ -12826,7 +12973,7 @@ proc chk_stmt(stmt: List): Bool {
         alloc sfi := 0
         alloc sfn := length(sfs)
         loop sfi < sfn {
-            chk_expr(sfs[sfi][1])
+            if sfs[sfi][1] != false { chk_expr(sfs[sfi][1]) }
             sfi := sfi + 1
         }
         return false
@@ -12864,6 +13011,7 @@ proc chk_unit(file_path: String, ast: [List]) {
         i := i + 1
     }
     chk_scopes := [top_scope]
+    chk_classes := cc_classes_of(ast)
     for stmt in defers_nested(ast) { chk_stmt(stmt) }
 }
 
