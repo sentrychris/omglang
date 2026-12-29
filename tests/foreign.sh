@@ -20,7 +20,7 @@ mkdir -p "$FG_W"
 FG_DISKS=$PWD/tests/foreign/disks
 
 assert_eq "omg --check finds nothing wrong with them" "" "$("$OMG_NATIVE" --check tools/os/foreign/mount.omg 2>&1)"
-for fg_pair in "tests/foreign/foreign_test.omg test" "tests/foreign/lock.omg lock" "tests/foreign/linux.omg linux" "tests/foreign/ntfs_test.omg ntfs" "tests/foreign/ext4_test.omg ext" "tests/foreign/raid_test.omg raid" "tools/os/foreign/mount.omg omg-mount"; do
+for fg_pair in "tests/foreign/foreign_test.omg test" "tests/foreign/lock.omg lock" "tests/foreign/linux.omg linux" "tests/foreign/ntfs_test.omg ntfs" "tests/foreign/ext4_test.omg ext" "tests/foreign/raid_test.omg raid" "tests/foreign/core.omg core" "tools/os/foreign/mount.omg omg-mount"; do
     read -r fg_file fg_name <<< "$fg_pair"
     if build_for_test "$fg_file" "$FG_W/$fg_name" > /dev/null 2>&1; then
         pass "$fg_file builds"
@@ -249,6 +249,36 @@ A recovery key has 8 groups of 6 digits, and this has 7.
 no recovery key
 no recovery key" "$("$FG_W/test" locked "$FG_W/bit-open.img" 2>&1 | tr -d '\r')"
 assert_eq "a list of keys with wrong numbers in it" "open, or an error" "$("$FG_W/test" keys "$FG_W/bit-open.img" "${OMG_FOREIGN_SEED:-1}" 1000 2>&1 | tr -d '\r')"
+
+# --- disks that Macs encrypted before there was APFS ---
+
+# fg_core NAME HOW...
+fg_core() {
+    local name=$1; shift
+    "$FG_W/core" "$FG_W/hfs.img" "$FG_W/$name.img" größe "$@" && "$FG_W/test" list "$FG_W/$name.img" größe 2>&1 | tr -d '\r' > "$FG_W/$name.got"
+}
+fg_core core &
+fg_core core-pieces later torn round pieces moved packed first &
+fg_core core-plain plain moved &
+fg_core core-all packed pieces moved &
+for fg_name in turning start two others; do "$FG_W/core" "$FG_W/hfs.img" "$FG_W/core-$fg_name.img" größe "$fg_name" & done
+wait
+for fg_pair in "core a stick" "core-pieces after a crash, with one of its lists damaged, and in pieces" "core-plain one that is not encrypted" "core-all with a long list of keys"; do
+    read -r fg_name fg_text <<< "$fg_pair"
+    assert_eq "FileVault 2, $fg_text: every file is the same" "" "$(diff "$FG_DISKS/hfs.txt" "$FG_W/$fg_name.got" 2>&1 | head -8)"
+done
+assert_eq "and what cannot be opened" "omg-mount: not supported: The Mac is not ready with encrypting this disk, or with taking that back. Attach it to the Mac, and let it finish
+omg-mount: not supported: a Mac starts from this disk, and what opens it is on another partition, which is not known here
+omg-mount: not supported: there are several volumes in this Core Storage
+omg-mount: not supported: this is only one of the disks of a Core Storage" "$(for n in turning start two others; do "$FG_W/omg-mount" --look "$FG_W/core-$n.img" 2>&1 | tr -d '\r'; done)"
+assert_eq "--look says what it is, and the hint" '{"kind":"corestorage","label":"Größe <1>"|"notes":["The hint for its password is: Tea & cake"],"locked":true,"ways":["password"],"ids":[]}' \
+    "$("$FG_W/omg-mount" --look "$FG_W/core.img" 2>&1 | tr -d '\r' | sed 's/,"size.*"free":0,/|/')"
+assert_eq "a wrong password" "omg-mount: encrypted: That is not its password." "$(echo Größe | "$FG_W/omg-mount" --input --list "$FG_W/core.img" 2>&1 | tr -d '\r')"
+for fg_name in core core-all; do "$FG_W/test" core "$FG_W/$fg_name.img" "${OMG_FOREIGN_SEED:-1}" 100 größe > "$FG_W/$fg_name.sums" 2>&1 & done
+wait
+for fg_name in core core-all; do
+    assert_eq "$fg_name: wrong lists with sums that are right" "only errors" "$(tr -d '\r' < "$FG_W/$fg_name.sums")"
+done
 
 # --- LVM, and disks that Linux has encrypted ---
 
