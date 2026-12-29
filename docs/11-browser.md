@@ -46,6 +46,7 @@ them the JavaScript engine.
 ./browser                        # a start page
 ./browser example.com            # taken as https://example.com
 ./browser page.html              # a file; a directory is listed
+echo example.com/x | ./browser - # the address from the standard input, where others cannot read it
 ./browser --screenshot out.png --size 1280x900 https://example.com
 ```
 
@@ -642,7 +643,7 @@ keep the browser busy for minutes.
 What fails is said plainly, on the page shown in place of the one asked
 for: "its certificate is for example.org, not for example.com", "its
 certificate ran out on 1 March 2024", "its certificate was issued by
-Some Authority, which this browser does not know", "its certificate
+Some Authority, which this computer does not know", "its certificate
 (example.com) was revoked by Some Authority on 5 January 2027".
 
 `roots.omg` is Mozilla's list as packaged by the curl project. To bring
