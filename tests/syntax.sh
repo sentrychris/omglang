@@ -450,6 +450,20 @@ printf 'emit "\357\273\277" == "\\u{FEFF}"\nemit 1 \357\273\277\n' > "$marked"
 assert_eq "anywhere else it is a character like others" "SyntaxError: Unexpected character" \
     "$("$OMG_NATIVE" "$marked" 2>&1 | head -1 | cut -c1-33)"
 
+# Before a module, in the line of an error that has names in it, and what PowerShell writes.
+printf '\xef\xbb\xbf;;;omg\nproc f() { return 7 }\n' > "$TMPDIR_TEST/begin_module.omg"
+printf '\xef\xbb\xbfimport "begin_module.omg" as m\nemit m.f()\n' > "$TMPDIR_TEST/begin.omg"
+printf '\xef\xbb\xbfemit nam\n' > "$TMPDIR_TEST/begin_name.omg"
+printf '\xff\xfe;\0;\0;\0' > "$TMPDIR_TEST/begin_utf16.omg"
+assert_eq "before a module and an unknown name, and a file in UTF-16" "7
+7
+  1:6 | emit nam
+      |      ^^^
+  hint: this file is in UTF-16; save it as UTF-8" \
+    "$({ "$OMG_NATIVE" "$TMPDIR_TEST/begin.omg"; "$OMG_NATIVE" --vm "$TMPDIR_TEST/begin.omg"
+        "$OMG_NATIVE" "$TMPDIR_TEST/begin_name.omg" 2>&1 | sed -n 2,3p
+        "$OMG_NATIVE" "$TMPDIR_TEST/begin_utf16.omg" 2>&1 | sed -n '/hint/p'; } | LC_ALL=C tr -d '\r\357\273\277')"
+
 section "Syntax: hints for people who know another language"
 
 # In tests/fixtures/hints.txt what they write, and below it what they are told: behind
