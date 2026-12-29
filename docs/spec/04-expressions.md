@@ -72,6 +72,21 @@ emit [7 // 2, -7 // 2, 7 // -2, -7 % 3, 7 % -3]         # [3, -4, -4, 2, -2]
 emit [7.5 // 2, -7.5 % 2, 1 // 0.1, 1 % 0.1]            # [3.0, 0.5, 9.0, 0.09999999999999995]
 ```
 
+**[expressions.percent]** Values get into a text by standing in it, in an f-string. `%` between a text that is written out and has a `%` in it, and anything else, is a SyntaxError, unless a class
+of the program has a method `__rmod__`.
+
+```omg
+;;;omg
+alloc name := "Ada"
+emit f"Hello {name}"            # Hello Ada
+```
+
+```omg
+;;;omg
+alloc name := "Ada"
+emit "Hello %s" % name          # SyntaxError
+```
+
 **[expressions.zero]** `/`, `//` and `%` by zero are a ZeroDivisionError, for Floats too.
 
 ```omg

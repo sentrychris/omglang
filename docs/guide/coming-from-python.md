@@ -46,6 +46,7 @@ the     2
 | `len(x)`, `ord(c)` | `length(x)`, `ascii(c)` |
 | `str(x)` | `"" + x`, or `f"{x}"` |
 | `repr(text)` | `str.quoted(text)` of `std/str`; inside a list, texts have their quotes, as in Python |
+| `"%s: %d" % (a, b)`, `"{}: {}".format(a, b)` | `f"{a}: {b}"` |
 | `f"{x:.2f}"`, `f"{n:,}"` | `f"{x:.2}"`, `f"{n:,}"` |
 | `[*a, *b]`, `{**a, **b}` | the same |
 | `try: ... except ValueError as e:` | `try { ... } except e: ValueError { ... }` |
