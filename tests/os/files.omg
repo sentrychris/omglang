@@ -725,8 +725,42 @@ proc change_write() {
         return state_next()
     }
     if old < 0 { return thing_drop(i) }
-    if want == 0 { thing_lost(i) }              # whoever had it open, too
+    if want == 0 {                              # for whoever had it open, too
+        if no_memory != 0 and is_there(t) { thing_saved(i) } else { thing_lost(i) }
+    }
     return 0
+}
+
+# For want of memory the kernel writes what it can to the disk: open files that are saved
+# although nobody has asked for it.
+proc saved_meanwhile() {
+    alloc i := 0
+    loop i < THINGS {
+        alloc t := Thing(thing(i))
+        if t.opens != 0 and t.unsaved != 0 and t.links != 0 {
+            if File(t.file).changed == 0 { thing_saved(i) }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Whether an open file is what it was to be, although nobody has synced it.
+proc is_there(t) {
+    t := Thing(t)
+    if t.opens == 0 or t.unsaved == 0 { return 0 }
+    if __peek64(t.file + OF_LEN) != t.len { return 0 }
+    alloc fails := heap_fails
+    alloc pool := pool_fails
+    alloc dry := heap_dry
+    heap_fails := -1
+    pool_fails := -1
+    heap_dry := 0
+    alloc n := of_move(t.file, 0, 0, back, t.len, OF_READ, 0)
+    heap_fails := fails
+    pool_fails := pool
+    heap_dry := dry
+    return n == t.len and __memcmp(back, t.data, t.len) == 0
 }
 
 proc change_open() {
@@ -811,6 +845,95 @@ proc change_cut() {
     if n < t.len { __memset(t.data + n, 0, t.len - n) }
     if n != t.len { t.unsaved := 1 }
     t.len := n
+    return 0
+}
+
+# When something fails on the way, a part of it is zeros and the rest is what it was.
+proc hole_in_part(t, at, n) {
+    t := Thing(t)
+    loop n > 0 {
+        alloc part := min2(n, 4096)
+        if of_move(t.file, at, 0, buf, part, OF_READ, 0) != part {
+            model_old := 1                      # nobody can tell
+            return 0
+        }
+        alloc k := 0
+        loop k < part {
+            alloc now := __peek8(buf + k)
+            if now != __peek8(t.data + at + k) {
+                if now != 0 { return wrong("a hole that failed has changed the file", at + k) }
+                __poke8(t.data + at + k, 0)
+                t.unsaved := 1
+            }
+            k += 1
+        }
+        at += part
+        n -= part
+    }
+    return 0
+}
+
+# Give a part of a file back. What is not zeros is then no hole, and a block that is
+# nothing but a hole takes no room.
+proc change_hole() {
+    doing := "make a hole in a file"
+    alloc i := open_some()
+    if i < 0 { return 0 }
+    alloc t := Thing(thing(i))
+    alloc at := rnd(t.len + 1)
+    alloc n := 1 + rnd(t.len - at + 5000)
+    if rnd(2) == 0 {
+        at := at & (-4096)
+        n := (n + 4095) & (-4096)
+    }
+    alloc r := of_punch(t.file, at, n)
+    alloc counts := expect(r, 0)
+    if r != 0 { return hole_in_part(t, at, min2(n, t.len - at)) }
+    if counts == 0 { return 0 }
+    if at < t.len {
+        __memset(t.data + at, 0, min2(n, t.len - at))
+        t.unsaved := 1
+    }
+    alloc holes := of_holes(t.file, (at + 4095) >> 12, max2((at + 4095) >> 12, (at + n) >> 12))
+    if fell_back() == 0 and holes != max2(0, ((at + n) >> 12) - ((at + 4095) >> 12)) and of_is_small(t.file) == 0 { wrong("there is something in a hole", holes) }
+    return 0
+}
+
+# Where contents and holes begin: only zeros in a hole, and the two take turns.
+proc change_seek() {
+    doing := "look for the holes of all open files"
+    alloc i := 0
+    loop i < THINGS {
+        if Thing(thing(i)).opens != 0 { seek_all(thing(i)) }
+        i += 1
+    }
+    return 0
+}
+
+proc seek_all(t) {
+    t := Thing(t)
+    alloc at := 0
+    alloc rounds := 0
+    loop at < t.len {
+        alloc data := of_seek(t.file, at, 0)
+        if data == 0 - ENXIO { data := t.len }
+        if data < 0 { return expect(data, 0) }
+        if data < at or data > t.len { wrong("where contents begin", data) }
+        alloc k := at
+        loop k < data {
+            if __peek8(t.data + k) != 0 {
+                wrong("there is something in what counts as a hole", k)
+                return 0
+            }
+            k += 1
+        }
+        if data == t.len { return 0 }
+        alloc hole := of_seek(t.file, data, 1)
+        if hole < 0 { return expect(hole, 0) }
+        if hole <= data or hole > t.len { wrong("where a hole begins", hole) }
+        at := hole
+        rounds += 1
+    }
     return 0
 }
 
@@ -1189,9 +1312,11 @@ proc change() {
     elif k < 24 { change_make() }
     elif k < 42 { change_into() }
     elif k < 46 { change_cut() }
-    elif k < 51 { change_sync() }
-    elif k < 60 { change_close() }
-    elif k < 64 { change_mkdir() }
+    elif k < 49 { change_hole() }
+    elif k < 51 { change_seek() }
+    elif k < 55 { change_sync() }
+    elif k < 62 { change_close() }
+    elif k < 65 { change_mkdir() }
     elif k < 67 { change_link() }
     elif k < 71 { change_name() }
     elif k < 78 { change_delete() }
@@ -1202,6 +1327,7 @@ proc change() {
     elif k < 95 { change_settle() }
     elif k < 99 { change_daemon() }
     else { change_memory() }
+    if no_memory != 0 { saved_meanwhile() }
     if loud != 0 { say_change() }
     # As fs_enter does.
     tidy()
@@ -1887,6 +2013,11 @@ proc run_on() {
     doing := "go on after an error"
     disk_refuse := -1
     tidy()
+    if Tree(__peek64(fs_vol + V_TREE)).broken != 0 {
+        # The disk could not be read at that moment either. Now it can.
+        fs_settle_old(fs_vol)
+        tidy()
+    }
     alloc h := real_hash(FS_ROOT)
     alloc i := states_n - 1
     loop i >= 0 and __peek64(states + i * 8) != h { i -= 1 }
@@ -2735,6 +2866,37 @@ proc special_refused() {
     return detach()
 }
 
+# A disk that cannot be read for a while, also when the files should go back to what they
+# were at the last commit: once it can, they are there, and it goes on.
+proc special_unread() {
+    doing := "a disk that cannot be read for a while"
+    disk_of(1500, 1)
+    fill(buf, 50000)
+    sure(fs_write_now(FS_ROOT, omg_cstr("/kept"), buf, 50000) == 0, "a file before", 0)
+    sure(fs_settle(fs_vol) == 0 and vol_wait(fs_vol) != 0, "it is on the disk", 0)
+    tree_go_back(__peek64(fs_vol + V_TREE))
+    disk_refuse := disk_calls + 1
+    disk_refuse_n := 1 << 40
+    alloc i := 0
+    loop i < 3 {
+        tidy()
+        pit_ticks += 50
+        fs_settle_old(fs_vol)
+        sure(fs_write_now(FS_ROOT, omg_cstr("/more"), buf, 9000) == 0 - EIO, "writing while it cannot be read", i)
+        i += 1
+    }
+    disk_refuse := -1
+    disk_refuse_n := 1
+    fs_settle_old(fs_vol)
+    tidy()
+    alloc n := fs_read(FS_ROOT, omg_cstr("/kept"), back, DATA_MOST)
+    sure(n == 50000 and __memcmp(back, buf, 50000) == 0, "the file from before", n)
+    sure(fs_write_now(FS_ROOT, omg_cstr("/more"), buf, 9000) == 0, "a new file", 0)
+    detach()
+    check_disk()
+    return 0
+}
+
 # A restart between unlink and cleanup leaves a file without a name. Refuse
 # either the first read of the tree or the allocation for the file's record.
 proc special_reap(memory, repeated) {
@@ -2961,6 +3123,7 @@ proc special(name) {
         special_full(40000, DATA_MOST)
     }
     if all or cstr_eq_omg(name, "refused") { special_refused() }
+    if all or cstr_eq_omg(name, "unread") { special_unread() }
     if all or cstr_eq_omg(name, "reap-read") { special_reap(0, 0) }
     if all or cstr_eq_omg(name, "reap-memory") { special_reap(1, 0) }
     if all or cstr_eq_omg(name, "reap-repeated") { special_reap(0, 1) }

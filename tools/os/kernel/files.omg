@@ -565,7 +565,7 @@ proc chunk_calm(f, c) {
 proc chunk_drop(f, c) {
     f := File(f)
     c := Chunk(c)
-    chunk_clear(f, c, 0)
+    chunk_clear(f, c, 0, c.cap)
     chunk_calm(f, c)
     chunk_out(f, c)
     chunk_unplace(f, f + File.top, f.height, c.index)
@@ -574,19 +574,30 @@ proc chunk_drop(f, c) {
     return kfree(c)
 }
 
-# Forget what is in the blocks from number `from` of it on.
-proc chunk_clear(f, c, from) {
+# Forget what is in its blocks from number `from` to before `to`. Returns how many of
+# them had something.
+proc chunk_clear(f, c, from, to) {
     c := Chunk(c)
     alloc i := from
-    loop i < c.cap {
+    alloc had := 0
+    to := min2(to, c.cap)
+    loop i < to {
         alloc rec := Rec(c.recs)[i]
+        had += rec_has(rec)
         of_drop_page(f, c, rec)
         if (rec.page & REC_LOOSE) != 0 { loose_free(__peek64(File(f).vol + V_TREE), rec.block, 1) }
         rec.page := 0
         rec.block := 0
         i += 1
     }
-    return 0
+    return had
+}
+
+# Whether a block has contents. One without is a hole: it is read as zeros, and nothing
+# on the disk belongs to it.
+proc rec_has(rec) {
+    rec := Rec(rec)
+    return rec.block != 0 or (rec.page & (REC_DIRTY | REC_LOOSE)) != 0
 }
 
 # Room for the records of its first n blocks. Returns 0 if there is no memory.
@@ -1247,7 +1258,7 @@ proc of_cut(f, from) {
             return c
         }
         if f.maps != 0 { maps_cut(f, from) }
-        chunk_clear(f, c, from & (CHUNK_BLOCKS - 1))
+        chunk_clear(f, c, from & (CHUNK_BLOCKS - 1), c.cap)
         c.changed := 1
         chunk_busy(f, c)
     } elif f.maps != 0 {
@@ -1263,6 +1274,207 @@ proc of_cut(f, from) {
     f.cut := min2(f.cut, first)
     f.end := from
     return 0
+}
+
+# === Holes ==================================================================
+#
+# Blocks that nothing was written to take no room, and neither do those that a program
+# has given back. Only the filesystem of OMG OS has them: see kind_has_holes.
+
+# The first chunk from number `index` on that may have contents, CHUNK_NONE if there is
+# none, or an error.
+proc chunk_next(f, index) {
+    f := File(f)
+    if chunk_at(f, index) != 0 {
+        return index
+    }
+    alloc best := CHUNK_NONE
+    if f.entry != 0 and index < f.cut {
+        alloc file := f.ent + 1
+        alloc it := Item(tree_seek(__peek64(f.vol + V_TREE), file, PLACE_STRETCH | (index << CHUNK_SHIFT)))
+        if tree_error != 0 {
+            return tree_error
+        }
+        if it != 0 {
+            if it.file == file and __lsr(it.place, 56) == 3 { best := (it.place ^ PLACE_STRETCH) >> CHUNK_SHIFT }
+        }
+        if best >= f.cut { best := CHUNK_NONE }
+        if best == index {
+            return index
+        }
+    }
+    alloc c := Chunk(f.newest)
+    loop c != 0 {
+        if c.index >= index and c.index < best { best := c.index }
+        c := c.older
+    }
+    return best
+}
+
+# Whether the contents are still in the tree itself, with what is known about the file.
+# Returns 0, 1 or an error.
+proc of_is_small(f) {
+    alloc c := chunk_get(f, 0, 1)
+    if c < 0 {
+        return c
+    }
+    return File(f).small != 0 and File(f).cut != 0
+}
+
+# How many of the blocks from number `from` to before `to` are holes, or an error.
+proc of_holes(f, from, to) {
+    f := File(f)
+    alloc many := to - from
+    alloc at := from
+    loop at < to and at < f.end {
+        alloc index := chunk_next(f, at >> CHUNK_SHIFT)
+        if index < 0 {
+            return index
+        }
+        at := max2(at, index << CHUNK_SHIFT)
+        if at >= to or index == CHUNK_NONE { break }
+        alloc c := Chunk(chunk_get(f, index, 0))
+        if c < 0 {
+            return c
+        }
+        alloc i := at & (CHUNK_BLOCKS - 1)
+        alloc past := min2(to - (index << CHUNK_SHIFT), CHUNK_BLOCKS)
+        loop i < past and i < c.cap {
+            many -= rec_has(Rec(c.recs)[i])
+            i += 1
+        }
+        at := (index + 1) << CHUNK_SHIFT
+    }
+    return many
+}
+
+# Zeros from `pos` to before `end`, both in one block. A hole stays one.
+proc of_zero(f, pos, end) {
+    alloc i := pos >> 12
+    if pos >= end or i >= File(f).end {
+        return 0
+    }
+    alloc c := Chunk(chunk_get(f, i >> CHUNK_SHIFT, (i & (CHUNK_BLOCKS - 1)) + 1))
+    if c < 0 {
+        return c
+    }
+    if rec_has(Rec(c.recs)[i & (CHUNK_BLOCKS - 1)]) == 0 {
+        if i != 0 or of_is_small(f) == 0 { return 0 }
+    }
+    alloc page := of_page(f, i, 1)
+    if page < 0 and page > -4096 {
+        return page
+    }
+    __memset(page + (pos & (FS_BLOCK - 1)), 0, end - pos)
+    return 0
+}
+
+# The n bytes at `pos` become zeros, as far as the file goes. Whole blocks are given back.
+# Returns 0 or an error, and then a part of it may be done.
+proc of_punch(f, pos, n) {
+    f := File(f)
+    if __peek64(f.vol + V_DEAD) != 0 {
+        return 0 - EIO
+    }
+    if __peek64(f.vol + V_READONLY) != 0 {
+        return 0 - EROFS
+    }
+    alloc end := min2(pos + n, f.len)
+    if pos >= end {
+        return 0
+    }
+    alloc small := of_is_small(f)
+    if small < 0 {
+        return small
+    }
+    alloc first := (pos + FS_BLOCK - 1) >> 12
+    if small != 0 and first == 0 { first := 1 }     # the tree would bring it back
+    alloc past := end >> 12
+    if end == f.len { past := (end + FS_BLOCK - 1) >> 12 }
+    alloc r := of_zero(f, pos, min2(end, first << 12))
+    if r == 0 and past >= first { r := of_zero(f, max2(pos, past << 12), end) }
+    if r == 0 and past > first {
+        if f.maps != 0 { maps_hole(f, first, past) }
+        r := of_clear(f, first, past)
+    }
+    of_changed(f)
+    return r
+}
+
+# The blocks from number `from` to before `to` become a hole. Returns 0 or an error.
+proc of_clear(f, from, to) {
+    f := File(f)
+    loop from < to and from < f.end {
+        alloc index := chunk_next(f, from >> CHUNK_SHIFT)
+        if index < 0 {
+            return index
+        }
+        from := max2(from, index << CHUNK_SHIFT)
+        if from >= to or index == CHUNK_NONE { break }
+        alloc c := Chunk(chunk_get(f, index, 0))
+        if c < 0 {
+            return c
+        }
+        if chunk_clear(f, c, from & (CHUNK_BLOCKS - 1), to - (index << CHUNK_SHIFT)) != 0 {
+            c.changed := 1
+            chunk_busy(f, c)
+        }
+        from := (index + 1) << CHUNK_SHIFT
+    }
+    return 0
+}
+
+# Where the first contents from `pos` on begin, or with `hole` the first hole. After the
+# last block there is one. Returns -ENXIO when there is none before the end, or another
+# error.
+proc of_seek(f, pos, hole) {
+    f := File(f)
+    if pos >= f.len {
+        return 0 - ENXIO
+    }
+    if kind_has_holes(f.vol) == 0 {
+        return hole != 0 ? f.len : pos
+    }
+    alloc small := of_is_small(f)
+    if small < 0 {
+        return small
+    }
+    alloc i := pos >> 12
+    alloc past := min2((f.len + FS_BLOCK - 1) >> 12, f.end)
+    if small != 0 and i == 0 {
+        if hole == 0 { return pos }
+        i := 1
+        past := max2(past, 1)
+    }
+    loop i < past {
+        alloc index := chunk_next(f, i >> CHUNK_SHIFT)
+        if index < 0 {
+            return index
+        }
+        if index > i >> CHUNK_SHIFT {
+            if hole != 0 { return max2(pos, i << 12) }
+            if index == CHUNK_NONE { break }
+            i := index << CHUNK_SHIFT
+            continue
+        }
+        alloc c := Chunk(chunk_get(f, index, 0))
+        if c < 0 {
+            return c
+        }
+        alloc k := i & (CHUNK_BLOCKS - 1)
+        alloc last := min2(past - (index << CHUNK_SHIFT), CHUNK_BLOCKS)
+        loop k < last {
+            alloc has := 0
+            if k < c.cap { has := rec_has(Rec(c.recs)[k]) }
+            if (has == 0) == (hole != 0) { return max2(pos, ((index << CHUNK_SHIFT) + k) << 12) }
+            k += 1
+        }
+        i := (index + 1) << CHUNK_SHIFT
+    }
+    if hole == 0 {
+        return 0 - ENXIO
+    }
+    return min2(max2(pos, past << 12), f.len)
 }
 
 # === To the Disk ============================================================
