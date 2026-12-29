@@ -1,7 +1,7 @@
-// The editor side of the OMG extension: starts the language server and
-// adds the commands that need the `omg` binary (run, build, disassemble,
-// REPL). Everything the editor knows about the language itself comes
-// from the server in ../../server.
+// The editor side of the OMG extension: starts the language server and the
+// debugger, and adds the commands that need the `omg` binary (run, build,
+// disassemble, REPL). Everything the editor knows about the language itself
+// comes from the server, tools/lsp of the OMG repository (../../server).
 
 import { execFile } from 'child_process';
 import * as fs from 'fs';
@@ -15,65 +15,14 @@ import {
     LanguageClient, LanguageClientOptions, ServerOptions, TransportKind
 } from 'vscode-languageclient/node';
 
+import { registerDebugger } from './debugger';
+import { findOmg, omgOrExplain, pathSetting } from './find';
+
 let client: LanguageClient | undefined;
 let status: StatusBarItem | undefined;
 
-const EXE = process.platform === 'win32' ? 'omg.exe' : 'omg';
-
-function isFile(p: string): boolean {
-    try {
-        return fs.statSync(p).isFile();
-    } catch {
-        return false;
-    }
-}
-
-/**
- * Where `omg` is: the `omg.path` setting, else `bin/omg` in the folder
- * of the file or any folder above it (the layout of the OMG repository
- * itself), else in a workspace folder, else whatever PATH finds.
- */
-function findOmg(near?: string): { path: string; found: boolean } {
-    const configured = workspace.getConfiguration('omg').get<string>('path', '').trim();
-    if (configured) {
-        let p = configured;
-        if (p.startsWith('~')) p = path.join(process.env.HOME ?? process.env.USERPROFILE ?? '', p.slice(1));
-        const folder = workspace.workspaceFolders?.[0]?.uri.fsPath;
-        if (!path.isAbsolute(p) && folder) p = path.join(folder, p);
-        return { path: p, found: isFile(p) };
-    }
-    const starts: string[] = [];
-    if (near) starts.push(path.dirname(near));
-    for (const f of workspace.workspaceFolders ?? []) starts.push(f.uri.fsPath);
-    for (const start of starts) {
-        let dir = start;
-        for (let i = 0; i < 12; i++) {
-            const candidate = path.join(dir, 'bin', EXE);
-            if (isFile(candidate)) return { path: candidate, found: true };
-            const up = path.dirname(dir);
-            if (up === dir) break;
-            dir = up;
-        }
-    }
-    for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
-        if (dir && isFile(path.join(dir, EXE))) return { path: path.join(dir, EXE), found: true };
-    }
-    return { path: EXE, found: false };
-}
-
-async function omgOrExplain(near?: string): Promise<string | undefined> {
-    const omg = findOmg(near);
-    if (omg.found) return omg.path;
-    const pick = await window.showErrorMessage(
-        "Could not find the 'omg' binary. Put it on your PATH, or set its location in the settings.",
-        'Open Settings'
-    );
-    if (pick) void commands.executeCommand('workbench.action.openSettings', 'omg.path');
-    return undefined;
-}
-
 /** The OMG document a command applies to: the one given, else the active editor's. */
-async function targetDocument(uri?: Uri): Promise<TextDocument | undefined> {
+async function targetDocument(uri?: unknown): Promise<TextDocument | undefined> {
     let doc: TextDocument | undefined;
     if (uri instanceof Uri) doc = await workspace.openTextDocument(uri);
     else doc = window.activeTextEditor?.document;
@@ -122,7 +71,9 @@ async function buildFile(uri?: Uri): Promise<void> {
     const targets = [
         { label: 'Native executable', description: 'for this machine', target: '' },
         { label: 'Linux x86-64', description: '--target linux-x64', target: 'linux-x64' },
+        { label: 'Linux on ARM', description: '--target linux-arm64', target: 'linux-arm64' },
         { label: 'Windows x86-64', description: '--target windows-x64', target: 'windows-x64' },
+        { label: "macOS on Apple's processors", description: '--target macos-arm64', target: 'macos-arm64' },
         { label: 'Through a C compiler', description: '--target c', target: 'c' }
     ];
     const pick = await window.showQuickPick(targets, { placeHolder: 'Build ' + path.basename(file) + ' for' });
@@ -167,23 +118,43 @@ async function openRepl(): Promise<void> {
     window.createTerminal({ name: 'OMG REPL', shellPath: omg, cwd }).show();
 }
 
-function startClient(context: ExtensionContext): LanguageClient {
-    const serverModule = context.asAbsolutePath(path.join('out', 'server.js'));
-    const serverOptions: ServerOptions = {
-        run: { module: serverModule, transport: TransportKind.ipc },
-        debug: { module: serverModule, transport: TransportKind.ipc, options: { execArgv: ['--nolazy', '--inspect=6009'] } }
-    };
-    const clientOptions: LanguageClientOptions = {
-        documentSelector: [{ scheme: 'file', language: 'omg' }, { scheme: 'untitled', language: 'omg' }],
-        synchronize: {
-            // Files that are not open still feed imports and go to
-            // definition, so the server hears about every change.
-            fileEvents: workspace.createFileSystemWatcher('**/*.omg')
-        }
-    };
-    const c = new LanguageClient('omg', 'OMG Language Server', serverOptions, clientOptions);
-    void c.start();
-    return c;
+/**
+ * The language server is part of the extension: tools/lsp, compiled to JavaScript,
+ * so it needs no `omg`. If there is one, its standard library counts. A server that
+ * was built for this computer can be named in the settings.
+ */
+function serverOptions(context: ExtensionContext): ServerOptions {
+    const own = pathSetting('server.path');
+    if (own) return { command: own, transport: TransportKind.stdio };
+    const omg = findOmg();
+    let args: string[] = [];
+    try {
+        // Behind a link in ~/bin or so there is the folder with std/ in it.
+        if (omg.found) args = ['--omg', fs.realpathSync(omg.path)];
+    } catch {
+        // Then it is the library that the extension has.
+    }
+    return { module: context.asAbsolutePath(path.join('out', 'server.js')), args, transport: TransportKind.stdio };
+}
+
+let starting: Promise<void> = Promise.resolve();
+
+/** Starts the server, or another one in place of the one that runs. One at a time. */
+function startClient(context: ExtensionContext): Promise<void> {
+    starting = starting.then(async () => {
+        const old = client;
+        client = undefined;
+        // One that is broken cannot be stopped, and that is fine.
+        await old?.stop().catch(() => undefined);
+        const clientOptions: LanguageClientOptions = {
+            // The server says itself which files it wants to hear about when they change.
+            documentSelector: [{ scheme: 'file', language: 'omg' }, { scheme: 'untitled', language: 'omg' }]
+        };
+        client = new LanguageClient('omg', 'OMG Language Server', serverOptions(context), clientOptions);
+        // It has told the user itself if this goes wrong.
+        await client.start().catch(() => undefined);
+    });
+    return starting;
 }
 
 function refreshStatus(): void {
@@ -203,7 +174,7 @@ function refreshStatus(): void {
 }
 
 export function activate(context: ExtensionContext): void {
-    client = startClient(context);
+    void startClient(context);
 
     status = window.createStatusBarItem(StatusBarAlignment.Right, 90);
     status.name = 'OMG';
@@ -215,14 +186,13 @@ export function activate(context: ExtensionContext): void {
         commands.registerCommand('omg.build', buildFile),
         commands.registerCommand('omg.disassemble', disassemble),
         commands.registerCommand('omg.repl', openRepl),
-        commands.registerCommand('omg.restartServer', async () => {
-            if (client) await client.restart();
-            else client = startClient(context);
-        }),
+        commands.registerCommand('omg.restartServer', () => startClient(context)),
+        ...registerDebugger(targetDocument),
         workspace.registerTextDocumentContentProvider(DISASM_SCHEME, new Disassembly()),
         window.onDidChangeActiveTextEditor(refreshStatus),
         workspace.onDidChangeConfiguration((e) => {
             if (e.affectsConfiguration('omg.path')) refreshStatus();
+            if (e.affectsConfiguration('omg.path') || e.affectsConfiguration('omg.server.path')) void startClient(context);
         }),
         { dispose: () => { void client?.stop(); } }
     );
