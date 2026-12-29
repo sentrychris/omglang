@@ -16,6 +16,7 @@ mouse button on the background.
 | Look (`look`) | Light or dark, the size of everything from 100 % to 300 % or what suits the screen, a colour or a picture for the background |
 | Accessibility (`access`) | Few and strong colours, the magnifier, the [screen reader](../../desktop/reader/) with the speed and height of its voice, [Braille displays](../../desktop/reader/README.md#braille), and [help for hands](../../desktop/README.md#settings): Shift, Ctrl and Alt one after the other, the number pad as a mouse, keys that bounce |
 | Keyboard (`keys`) | What is printed on the keys ([118 keyboards](../../desktop/README.md#keyboards)), and which programs the logo key starts together with another one |
+| Touchpad (`touchpad`) | Whether a short touch is a click, which way two fingers scroll, whether it is ignored while somebody types, and how fast the pointer goes. Only where [`omg-touchpad`](../../touchpad/README.md) drives one that tells where the fingers are |
 | Language (`language`) | One of [19 languages](../../lang/README.md), each called what it calls itself, and how dates and numbers are written in it |
 | Date and time (`time`) | 24 or 12 hours, and the time zone, by the name of a place |
 | Network (`network`) | How the computer is connected, and its address: given out by the network, or set by hand. With an adapter for them, also the [wireless networks](../../wifi/README.md). Only on OMG OS |
@@ -64,6 +65,7 @@ this for files whose names end in `.update`.
 | [`../../desktop/sound/controls.omg`](../../desktop/sound/controls.omg) | The volumes, the same as in the bar |
 | [`../../desktop/wireless.omg`](../../desktop/wireless.omg) | The list of wireless networks, the same as in the bar |
 | [`network.omg`](network.omg) | Reads and writes the network's files, and knows which addresses can be right |
+| [`touchpad.omg`](touchpad.omg) | The page about the touchpad |
 | [`people.omg`](people.omg) | The page about people |
 | [`disk.omg`](disk.omg) | The page about the passwords of the disk |
 | [`updates.omg`](updates.omg) | The page about updates |

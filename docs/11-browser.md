@@ -87,7 +87,7 @@ them the JavaScript engine.
 | Alt+Right | Forward. |
 | F5, Ctrl+R | Load the page again. |
 | Escape | Stop (also a [script that does not end](#scripts-that-do-not-end)), or leave the field being typed in. |
-| Arrows, Space, PageUp, PageDown, Home, End | Scroll the page, or the [box that scrolls](#layout) around what was clicked last. The mouse wheel does that with what is below the pointer, with Shift from side to side, and the scroll bars do too. |
+| Arrows, Space, PageUp, PageDown, Home, End | Scroll the page, or the [box that scrolls](#layout) around what was clicked last. The mouse wheel does that with what is below the pointer, with Shift from side to side, as two fingers on a touchpad do, and the scroll bars do too. |
 | Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V | [Select](#selecting-and-copying) everything, copy, cut, paste: on the page, in a field, in the address bar. |
 | Ctrl+Shift+H | The headings of the page in a list. Enter goes to one. |
 | F7 | A caret in the page, or none again. With it the arrows go through the text. |

@@ -1,4 +1,4 @@
-<!-- Translated from English page 049a1ab5. -->
+<!-- Translated from English page 827b4017. -->
 
 # Impostazioni
 
@@ -10,6 +10,8 @@ la rete e le persone.
   Braille, aiuti per i tasti e il mouse
 - **Lingua**: quella della scrivania, 19 in tutto
 - **Tastiera**: ciò che è stampato sui tasti, e i programmi che il tasto con il logo avvia
+- **Touchpad**: se un tocco breve è un clic, in che verso scorrono due dita, e quanto è veloce il
+  puntatore. Solo per uno che dice dove sono le dita
 - **Data e ora**: 24 o 12 ore, e il luogo
 - **Audio**: il volume, per tutto e per ogni programma che suona
 - **Rete**: come è collegato il computer, e le reti senza fili; l’indirizzo viene dal router,

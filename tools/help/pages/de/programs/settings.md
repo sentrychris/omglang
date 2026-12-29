@@ -1,4 +1,4 @@
-<!-- Translated from English page 049a1ab5. -->
+<!-- Translated from English page 827b4017. -->
 
 # Einstellungen
 
@@ -10,6 +10,8 @@ Ton, das Netzwerk und die Benutzer.
   Braillezeilen, Hilfen für Tasten und Maus
 - **Sprache**: die des Desktops, 19 stehen zur Wahl
 - **Tastatur**: was auf Ihren Tasten steht, und Programme, die mit der Logo-Taste starten
+- **Touchpad**: ob kurzes Antippen ein Klick ist, in welche Richtung zwei Finger rollen und wie
+  schnell der Zeiger ist. Nur für eines, das sagt, wo die Finger sind
 - **Datum und Uhrzeit**: 24 oder 12 Stunden, und Ihr Ort
 - **Ton**: wie laut, für alles und für jedes Programm, das etwas abspielt
 - **Netzwerk**: wie der Computer verbunden ist, und die WLAN-Netze; die Adresse kommt vom

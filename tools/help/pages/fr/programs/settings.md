@@ -1,4 +1,4 @@
-<!-- Translated from English page 049a1ab5. -->
+<!-- Translated from English page 827b4017. -->
 
 # Paramètres
 
@@ -11,6 +11,8 @@ et les personnes.
 - **Langue**: celle du bureau, 19 au choix
 - **Clavier**: ce qui est imprimé sur vos touches, et des programmes que la touche au logo
   lance
+- **Pavé tactile**: si un toucher bref est un clic, dans quel sens deux doigts font défiler, et la
+  vitesse du pointeur. Seulement pour un pavé qui dit où sont les doigts
 - **Date et heure**: 24 ou 12 heures, et votre lieu
 - **Son**: le volume, pour tout et pour chaque programme qui joue quelque chose
 - **Réseau**: comment l’ordinateur est relié, et les réseaux sans fil ; l’adresse vient du

@@ -8,6 +8,8 @@ network and the people.
   displays, help with keys and the mouse
 - **Language**: that of the desktop, 19 of them
 - **Keyboard**: what is printed on your keys, and programs that the logo key starts
+- **Touchpad**: whether a short touch is a click, which way two fingers scroll, and how fast the pointer
+  goes. Only for one that tells where the fingers are
 - **Date and time**: 24 or 12 hours, and your place
 - **Sound**: how loud, for everything and for each program that plays
 - **Network**: how the computer is connected, and the wireless networks; the address comes
