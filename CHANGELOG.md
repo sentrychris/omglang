@@ -62,6 +62,11 @@ and its console alone. A stick for a real PC is built from the source
   - A JPEG with a second head takes no more memory than its first one says, and a login question
     without its last quote no longer ends the browser. In archives, a link cannot take the place of a folder whose name
     differs only in capitals, on disks that take both for the same.
+  - The kernel: the limit for lists of `epoll` in each other counts in both directions, as on Linux, and
+    a message has no more in it than what the program gave. Before, a program without rights could
+    stop the computer, or see old memory of the kernel.
+  - Known and not repaired in this version: somebody who is connected to a server can keep one
+    processor busy with it. Nothing can be read or changed that way.
 - K62. Several programs that write much to one terminal at the same time, as
   `make -j` does, could stop the computer after 20 seconds. It has been like that in
   every version before.
