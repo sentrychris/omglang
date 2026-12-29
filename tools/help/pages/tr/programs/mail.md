@@ -1,4 +1,4 @@
-<!-- Translated from English page c6ba4d26. -->
+<!-- Translated from English page 8109f095. -->
 
 # E-posta
 
@@ -75,6 +75,24 @@ Yazdıklarınız siz yazarken kaydedilir. Bilgisayar kapanırsa, programı bir s
 
 Sunucunun reddettiği bir e-posta, nedeniyle birlikte “Gönderilmeyi bekliyor” içinde kalır. Değiştirmek için açın ve yeniden gönderin.
 
+## İmzalı ve şifreli e-postalar
+
+İmzalı bir e-posta kimden geldiğini ve kimsenin onu değiştirmediğini gösterir. Şifreli olanı yalnızca alıcılar okuyabilir;
+ötekileri yol üzerinde sunucu işleten herkes okuyabilir. İkisi için de bir anahtar gerekir: “Dosya” menüsünde, adresinizin
+altındaki “Anahtarlarınız…” bir anahtar oluşturur ya da bir dosyadan alır. Bu, şirketinizin verdiği bir sertifika (S/MIME) ya
+da başka bir programın anahtarı (OpenPGP) olabilir.
+
+- “İmzala”, bir e-posta yazarken: size şifreli yanıt verebilsinler diye anahtarınız da birlikte gider
+- “Şifrele”: bunun için alıcıların hepsinin anahtarı gerekir. Anahtar, imzaladıkları bir e-postayla ya da “Dosya” menüsündeki
+  “Başkalarının anahtarları…” ile bir dosyadan gelir
+- İmzalı bir e-postanın üstünde kimin imzaladığı ya da neyin yanlış olduğu yazar. “Ayrıntılar…” daha fazlasını söyler
+- Herkes istediği adla anahtar oluşturabilir. Emin olmak için sahibine numarayı örneğin telefonla sorun ve karşılaştırın:
+  “Numarayı karşılaştır…”
+- “Kopyasını kaydet…”, anahtarlarınızın yanında: anahtarınız olmadan sizin için şifrelenen e-postaları kimse okuyamaz, siz de
+  okuyamazsınız
+
+Başkaları kimin kime ne zaman yazdığını yine görebilir. “Ara”, şifreli e-postaların içinde yazanları bulmaz.
+
 ## Gösterilmeyenler
 
 - E-postanın içinde olmayan resimler hiçbir zaman alınmaz: gönderen onu ne zaman ve nerede okuduğunuzu görürdü
@@ -82,7 +100,8 @@ Sunucunun reddettiği bir e-posta, nedeniyle birlikte “Gönderilmeyi bekliyor�
 - Bir bağlantı nereye götürdüğünü söyler ve tarayıcıyı açmadan önce sorar. Metindeki ad sayfanınkinden başka olabilir: sorudakini
   okuyun
 - Program olabilecek bir dosya buradan açılmaz. Kimin neden gönderdiğini biliyorsanız kaydedebilirsiniz
-- Şifrelenmiş e-postalar (PGP, S/MIME) okunamaz ve imzalar denetlenmez
+- Yolda değiştirilmiş şifreli bir e-posta gösterilmez; sizde olmayan bir anahtar için olan da gösterilmez. Onun yerine bu
+  söylenir
 
 ## Güvenli mi?
 
