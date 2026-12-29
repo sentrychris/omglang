@@ -9,7 +9,7 @@ int main(int argc, char **argv) {
         for (int64_t j = i * i; j <= n; j += i) composite[j] = 1;
     }
     char answer[32];
-    sprintf(answer, "%ld", (long)count);
+    sprintf(answer, "%lld", (long long)count);
     finish(answer);
     free(composite);
 }

@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
     int64_t n = size(argc, argv, 40000), words = 0, upper = 0, digits = 0;
     char **lines = malloc(n * sizeof *lines), line[128];
     for (int64_t i = 0; i < n; i++) {
-        sprintf(line, "line %ld: the quick brown fox, number %ld", (long)i, (long)(i * 7 % 1000));
+        sprintf(line, "line %lld: the quick brown fox, number %lld", (long long)i, (long long)(i * 7 % 1000));
         lines[i] = strdup(line);
     }
     Text text = {0};
@@ -56,6 +56,6 @@ int main(int argc, char **argv) {
     }
     for (size_t i = 0; i < text.length; i++) if (text.at[i] >= '0' && text.at[i] <= '9') digits++;
     char answer[128];
-    sprintf(answer, "%zu %ld %ld %ld", text.length, (long)words, (long)upper, (long)digits);
+    sprintf(answer, "%zu %lld %lld %lld", text.length, (long long)words, (long long)upper, (long long)digits);
     finish(answer);
 }

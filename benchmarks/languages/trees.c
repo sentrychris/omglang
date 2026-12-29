@@ -27,7 +27,7 @@ int main(int argc, char **argv) {
         drop(t);
     }
     char answer[32];
-    sprintf(answer, "%ld", (long)(total + count(keep)));
+    sprintf(answer, "%lld", (long long)(total + count(keep)));
     finish(answer);
     drop(keep);
 }
