@@ -37,6 +37,7 @@ static int bare_open_screen(void) {
     if (!b->mem) return 0;
     bare.stop = 0;
     bare_say("screen %d by %d", w, h);
+    bare_screen(1);                         /* if the program stopped while it slept */
     bare_brightness(75);
     return 1;
 }
@@ -66,9 +67,8 @@ static void bare_open_mixer(void) { bare_set_volume(bare_snd.volume); }
 
 static void bare_give(const char *path, int value) {
     char text[16];
-    int n = snprintf(text, sizeof text, "%d", value), fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd < 0 || write(fd, text, (size_t)n) != n) bare_say("cannot set %s: %s", path, strerror(errno));
-    if (fd >= 0) close(fd);
+    snprintf(text, sizeof text, "%d", value);
+    bare_put(path, text);
 }
 
 static void bare_set_volume(int step) { bare_give("/sys/class/sound/card0/volume", step * 10); }
@@ -118,6 +118,9 @@ static int bare_light_is = 75;
 
 static void bare_light(int on) { bare_give("/sys/class/backlight/panel/brightness", on ? bare_light_is : 0); }
 
+/* As Linux has it for screens without DRM: 4 is without power (FB_BLANK_POWERDOWN). */
+static void bare_screen(int on) { bare_put("/sys/class/graphics/fb0/blank", on ? "0" : "4"); }
+
 static void bare_brightness(int percent) {
     bare_light_is = percent;
     bare_light(1);
@@ -165,6 +168,7 @@ static void bare_facts(const char *path) {
         "/proc/version", "/proc/cmdline", "/proc/cpuinfo", "/proc/meminfo", "/proc/stat",
         "/proc/partitions", "/proc/mounts", "/proc/asound/card0/pcm0p/sub0/status",
         "/sys/class/power_supply/battery/capacity", "/sys/class/power_supply/battery/status",
+        "/sys/class/power_supply/battery/voltage_now", "/sys/class/power_supply/battery/current_now",
         "/sys/devices/system/cpu/online", NULL };
     for (int i = 0; files[i]; i++) bare_copy_out(f, files[i]);
     fflush(f);
