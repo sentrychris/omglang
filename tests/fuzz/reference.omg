@@ -27,9 +27,11 @@ alloc rf_globals := {}      # name -> value
 alloc rf_procs := {}        # top-level procs: name -> value
 alloc rf_types := {}        # the types of its variables that have one
 alloc rf_declared := {}     # what the top level declares
+alloc rf_file := ""         # its path, "" for the program itself
 alloc rf_sources := {}      # files that can be imported: path -> statements
 alloc rf_loaded := {}       # those that were: path -> the names of the file
 alloc rf_made := {}         # the procs that they have written down
+alloc rf_named := {}        # path -> [the types that the file declares, {name: path} of its imports]
 alloc rf_unrun := {}        # those of which only the procs are there
 alloc rf_steps := 0
 alloc rf_step_limit := 0
@@ -37,6 +39,12 @@ alloc rf_step_limit := 0
 # known to differ (see `taint`). A program cannot catch this.
 alloc rf_abort := ""
 alloc rf_alarms := []
+# What a type says about the inside of a value is a promise: nothing tests it, but
+# `omg --check` counts on it. So nothing it says is a false alarm in a program that
+# has broken one.
+alloc rf_promised := []     # [value, type, path of its file] for lists, dicts and procs
+alloc rf_signed := []       # the same for what has a signature: proc(Int): Bool
+alloc rf_broken := false
 alloc rf_caught := {}       # the kinds behind `except err:` that took an error
 alloc rf_given := {}        # `args` and the others that every file has
 alloc rf_depth := 0
@@ -181,7 +189,7 @@ proc reraise(err) {
 # globals, which are in rf_types.
 
 proc new_frame(captured, own, types) {
-    return {cells: {}, captured: captured, own: own, comps: [], handling: [], top: false, types: types, result: false}
+    return {cells: {}, captured: captured, own: own, comps: [], comp_types: [], handling: [], top: false, types: types, result: false}
 }
 
 # Add to `types` those that are written in a statement.
@@ -194,6 +202,10 @@ proc add_types(stmt, types) {
         if length(stmt) > 4 {
             types[stmt[1]] := stmt[4]
         }
+    } elif kind == "destr_decl" {
+        if length(stmt) > 4 {
+            for name, type in stmt[4] { types[name] := type }
+        }
     } elif kind == "block" {
         for inner in stmt[1] {
             add_types(inner, types)
@@ -203,6 +215,9 @@ proc add_types(stmt, types) {
     } elif kind in ["if", "loop", "for", "try"] {
         for inner in stmt[2:5] {
             add_types(inner, types)
+        }
+        if kind == "for" and length(stmt) > 6 {
+            for name, type in stmt[6] { types[name] := type }
         }
         if kind == "try" {
             add_types(stmt[1], types)
@@ -216,6 +231,20 @@ proc add_types(stmt, types) {
     }
 }
 
+# The types of what a closure made here can see. The variables of the comprehensions
+# around it hide others, and have a type or none.
+proc types_in_reach(frame) {
+    if length(frame.comps) == 0 { return frame.types }
+    alloc types := {**frame.types}
+    for i, vars in frame.comps {
+        for name, cell in vars {
+            alloc own := frame.comp_types[i]
+            if own != false and has_key(own, name) { types[name] := own[name] } elif has_key(types, name) { dict_delete(types, name) }
+        }
+    }
+    return types
+}
+
 proc is_byte_list(value) {
     try {
         bytes_copy(value, 0, value, 0, 0)
@@ -223,17 +252,17 @@ proc is_byte_list(value) {
     } except e { return false }
 }
 
-# A type is [kinds, classes, ...], where kinds has a bit for each number
-# that type_of gives, and 256 for a byte list.
+# A type is [kinds, names, items, values, text, line, proc, file], where kinds has a
+# bit for each number that type_of gives, 256 for a byte list and 512 for a dict that
+# can be called. A name is that of a class, or of a type that a file declares.
 proc test_type(frame, type, value) {
-    if type[0] == 511 {
+    alloc all := opened(type, rf_file, 0)
+    if all[0] & 511 == 511 {
         return none
     }
-    alloc classes := [eval(frame, c) for c in type[1]]
-    if (type[0] >> type_of(value)) & 1 == 1 {
-        return none
-    }
-    if type[0] & 256 != 0 and is_byte_list(value) {
+    alloc classes := [c[1] == false ? eval(frame, c[0]) : of_file(c[0], c[1]) for c in all[1]]
+    if (all[0] >> type_of(value)) & 1 == 1 or (all[0] & 256 != 0 and is_byte_list(value)) or (all[0] & 512 != 0 and type_of(value) == 6 and (is_class(value) or has_name(value, "__call__"))) {
+        promise(value, type, rf_file)
         return none
     }
     if type_of(value) == 6 {
@@ -244,6 +273,154 @@ proc test_type(frame, type, value) {
         }
     }
     type_error("not of the type")
+}
+
+# Its kinds, and its classes with the names of types opened: [node, path], where the
+# path is that of the file with the declaration, or false for what stands in the type
+# itself, which means what it means there.
+proc opened(type, file, depth) {
+    alloc kinds := type[0]
+    alloc classes := []
+    for c in type[1] {
+        alloc found := declared_type(c, file)
+        if found == false {
+            append(classes, [c, depth == 0 ? false : file])
+        } else {
+            alloc inner := opened(found[0], found[1], depth + 1)
+            kinds := kinds | inner[0]
+            classes := classes + inner[1]
+        }
+    }
+    return [kinds, classes]
+}
+
+# What `type` gives a name to: [type, path of its file], or false.
+proc declared_type(name, file) {
+    if name[0] == "dot" {
+        alloc imports := named_in(file)[1]
+        if name[1][0] != "id" or not has_key(imports, name[1][1]) { return false }
+        file := imports[name[1][1]]
+        name := ["id", name[2]]
+    }
+    alloc types := named_in(file)[0]
+    return has_key(types, name[1]) ? [types[name[1]], file] : false
+}
+
+# Known before anything runs. An import in a block is none that a type can use.
+proc named_in(file) {
+    if has_key(rf_named, file) == false {
+        alloc statements := has_key(rf_sources, file) ? rf_sources[file] : []
+        rf_named[file] := [{s[1]: s[2] for s in statements if s[0] == "type"}, {s[2]: s[1] for s in statements if s[0] == "import"}]
+    }
+    return rf_named[file]
+}
+
+# A class that the declaration of a type names, looked up in its file.
+proc of_file(node, file) {
+    if node[0] == "dot" { return lookup(of_file(node[1], file), node[2]) }
+    alloc names := file == rf_file ? rf_globals : (has_key(rf_loaded, file) ? rf_loaded[file] : {})
+    if has_key(names, node[1]) == false { undefined(node[1]) }
+    return names[node[1]]
+}
+
+proc promise(value, type, file) {
+    if type_of(value) in [5, 6] and length(rf_promised) < 400 and says_inside(type, file, 0) {
+        append(rf_promised, [value, type, file])
+    }
+    if type_of(value) in [6, 7] and length(rf_signed) < 100 {
+        for sig in signatures(type, file, 0) { append(rf_signed, [value, sig[0], sig[1]]) }
+    }
+}
+
+proc says_inside(type, file, depth) {
+    if type[2] != false or type[3] != false { return true }
+    if depth > 8 { return false }
+    for c in type[1] {
+        alloc found := declared_type(c, file)
+        if found != false and says_inside(found[0], found[1], depth + 1) { return true }
+    }
+    return false
+}
+
+# Is `value` what `type` says, as deep as it goes? A class that is not there yet, or
+# something very deep, counts as no.
+proc keeps(value, type, file, depth) {
+    if depth > 12 { return false }
+    alloc t := type_of(value)
+    alloc k := type[0]
+    if k & 511 == 511 { return true }
+    if t == 5 and (k >> 5) & 1 == 1 {
+        if type[2] == false { return true }
+        alloc all := true
+        for v in value { if keeps(v, type[2], file, depth + 1) == false { all := false break } }
+        if all { return true }
+    } elif t == 6 and (k >> 6) & 1 == 1 {
+        if type[3] == false or is_class(value) { return true }
+        alloc all := true
+        for key, v in value { if keeps(v, type[3], file, depth + 1) == false { all := false break } }
+        if all { return true }
+    } elif (k >> t) & 1 == 1 {
+        return true
+    }
+    if k & 256 != 0 and is_byte_list(value) { return true }
+    if k & 512 != 0 and t == 6 and (is_class(value) or has_name(value, "__call__")) { return true }
+    for c in type[1] {
+        alloc found := declared_type(c, file)
+        if found != false {
+            if keeps(value, found[0], found[1], depth + 1) { return true }
+        } elif t == 6 {
+            try {
+                if is_instance(value, of_file(c, file)) { return true }
+            } except e { }
+        }
+    }
+    return false
+}
+
+proc keeps_promises() {
+    if rf_broken { return false }
+    for p in rf_promised {
+        if keeps(p[0], p[1], p[2], 0) == false { return false }
+    }
+    return true
+}
+
+# The signature in a type is a promise of the proc, and of whoever calls it.
+proc hold_to_signature(f, argv, result) {
+    for p in rf_signed {
+        if is_same_callable(p[0], f) == false { continue }
+        alloc takes := p[1][0]
+        alloc gives := p[1][1]
+        if length(takes) != length(argv) or gives != false and keeps(result, gives, p[2], 0) == false {
+            rf_broken := true
+            return none
+        }
+        for i, type in takes {
+            if keeps(argv[i], type, p[2], 0) == false {
+                rf_broken := true
+                return none
+            }
+            promise(argv[i], type, p[2])
+        }
+        if gives != false { promise(result, gives, p[2]) }
+    }
+}
+
+proc is_same_callable(a, b) {
+    if type_of(a) != type_of(b) { return false }
+    if type_of(a) == 7 { return a == b }
+    if is_class(a) or is_class(b) { return is_class(a) and is_class(b) and same_object(a, b) }
+    return is_same(a, b)
+}
+
+proc signatures(type, file, depth) {
+    alloc all := type[6] == false ? [] : [[type[6], file]]
+    if depth > 8 { return all }
+    for c in type[1] {
+        alloc found := declared_type(c, file)
+        if found != false { all := all + signatures(found[0], found[1], depth + 1) }
+    }
+    return all
 }
 
 proc test_store(frame, name, value) {
@@ -375,9 +552,11 @@ proc mark_names(node, above) {
         # The value is worked out before there is a variable.
         mark_names(node[2], above)
         if kind == "decl" and length(node) > 4 { mark_names(node[4][1], above) }
+        if kind == "destr_decl" and length(node) > 4 { mark_in_types(node[4], above) }
         add_target(node[1], above)
     } elif kind == "for" {
         mark_names(node[2], above)
+        if length(node) > 6 { mark_in_types(node[6], above) }
         add_target(node[1], above)
         add_target(node[4], above)
         mark_names(node[3], above)
@@ -409,6 +588,8 @@ proc mark_names(node, above) {
             mark_names(pair[1], above)
         }
     } else {
+        if kind == "list_comp" and length(node) > 7 { mark_in_types(node[7], above) }
+        if kind == "dict_comp" and length(node) > 8 { mark_in_types(node[8], above) }
         # What `defer` puts off comes behind all the others of its block.
         for part in node {
             if is_defer(part) == false { mark_names(part, above) }
@@ -417,6 +598,10 @@ proc mark_names(node, above) {
             if is_defer(part) { mark_names(part[1], above) }
         }
     }
+}
+
+proc mark_in_types(types, above) {
+    for name, type in types { mark_names(type[1], above) }
 }
 
 proc is_defer(node) {
@@ -513,7 +698,7 @@ proc visible(frame, node) {
 # The names of the file whose code is running, and to go over to those of
 # another one.
 proc at_home() {
-    return [rf_globals, rf_procs, rf_types, rf_declared]
+    return [rf_globals, rf_procs, rf_types, rf_declared, rf_file]
 }
 
 proc go_home(home) {
@@ -521,6 +706,7 @@ proc go_home(home) {
     rf_procs := home[1]
     rf_types := home[2]
     rf_declared := home[3]
+    rf_file := home[4]
 }
 
 # `sig` is [{parameter: type}, type of the result or false, the default
@@ -625,6 +811,7 @@ proc make_proc(name, params, body, captured, sig, around) {
 }
 
 proc call_value(f, argv) {
+    alloc called := f
     alloc hops := 0
     loop type_of(f) == 6 {
         if has_name(f, "__call__") == false {
@@ -639,7 +826,10 @@ proc call_value(f, argv) {
     if type_of(f) != 7 {
         type_error("not callable")
     }
-    return f(argv)
+    if length(rf_signed) == 0 { return f(argv) }
+    alloc result := f(argv)
+    hold_to_signature(called, argv, result)
+    return result
 }
 
 # === Classes ==============================================================
@@ -1485,7 +1675,7 @@ proc destructure(pattern, value, assign) {
     }
 }
 
-proc eval_comprehension(frame, var1, var2, iter, cond, add) {
+proc eval_comprehension(frame, var1, var2, iter, cond, types, add) {
     alloc next := iterate(frame, iter, var2 != false)
     loop true {
         alloc got := next()
@@ -1495,11 +1685,13 @@ proc eval_comprehension(frame, var1, var2, iter, cond, add) {
         step()
         alloc vars := {}
         proc declare_here(target, v) {
+            if types != false and has_key(types, target[1]) { test_type(frame, types[target[1]], v) }
             vars[target[1]] := [v]
         }
         proc bind_here(target, v) {
             if type_of(target) == 4 {
                 if target != "_" {
+                    if types != false and has_key(types, target) { test_type(frame, types[target], v) }
                     vars[target] := [v]
                 }
             } else {
@@ -1511,6 +1703,7 @@ proc eval_comprehension(frame, var1, var2, iter, cond, add) {
             bind_here(var2, got[1])
         }
         append(frame.comps, vars)
+        append(frame.comp_types, types)
         alloc failed := ""
         try {
             if cond == false or truthy(eval(frame, cond)) {
@@ -1520,6 +1713,7 @@ proc eval_comprehension(frame, var1, var2, iter, cond, add) {
             failed := err
         }
         list_pop(frame.comps)
+        list_pop(frame.comp_types)
         if failed != "" {
             reraise(failed)
         }
@@ -1537,6 +1731,7 @@ proc eval(frame, node) {
 }
 
 proc false_alarm(node) {
+    if keeps_promises() == false { return none }
     append(rf_alarms, node[0] + " in line " + cc.line_in(-node[-1]))
 }
 
@@ -1650,7 +1845,7 @@ proc eval_node(frame, node) {
         if frame.top == false or length(frame.comps) > 0 {
             captured := visible(frame, node[2])
         }
-        return make_proc("", node[1], node[2], captured, length(node) > 4 ? node[4] : false, frame.types)
+        return make_proc("", node[1], node[2], captured, length(node) > 4 ? node[4] : false, types_in_reach(frame))
     }
     if kind == "index" {
         alloc base := eval(frame, node[1])
@@ -1728,7 +1923,7 @@ proc eval_node(frame, node) {
         proc add_item() {
             append(xs, eval(frame, node[1]))
         }
-        eval_comprehension(frame, node[2], node[3], node[4], node[5], add_item)
+        eval_comprehension(frame, node[2], node[3], node[4], node[5], length(node) > 7 ? node[7] : false, add_item)
         return check_size(xs)
     }
     if kind == "dict_comp" {
@@ -1741,7 +1936,7 @@ proc eval_node(frame, node) {
             }
             d[k] := v
         }
-        eval_comprehension(frame, node[3], node[4], node[5], node[6], add_pair)
+        eval_comprehension(frame, node[3], node[4], node[5], node[6], length(node) > 8 ? node[8] : false, add_pair)
         return d
     }
     raise("reference: unknown expression " + kind)
@@ -2191,6 +2386,9 @@ proc exec_statement(frame, stmt) {
     if kind == "block" {
         return exec_block(frame, stmt)
     }
+    if kind == "type" {
+        return false
+    }
     if kind == "import" {
         if stmt[3] != FIRST and has_key(rf_loaded, stmt[1]) == false {
             declare(frame, stmt[2], procs_of(stmt[1]))
@@ -2385,7 +2583,7 @@ proc run_module(path) {
         give_up("a file whose first import was reached after another one")
     }
     alloc from := at_home()
-    go_home([{**rf_given}, {}, {}, {}])
+    go_home([{**rf_given}, {}, {}, {}, path])
     rf_loaded[path] := rf_globals
     rf_made[path] := rf_procs
     run_file(rf_sources[path])
@@ -2403,7 +2601,7 @@ proc procs_of(path) {
     }
     if has_key(rf_unrun, path) == false {
         alloc from := at_home()
-        go_home([{**rf_given}, {}, {}, {}])
+        go_home([{**rf_given}, {}, {}, {}, path])
         rf_unrun[path] := rf_globals
         know_names(rf_sources[path])
         go_home(from)
@@ -2462,8 +2660,12 @@ proc run_with(globals, program, sources, step_limit) {
     rf_alarms := []
     rf_caught := {}
     rf_given := {**globals}
-    go_home([globals, {}, {}, {}])
-    rf_sources := sources
+    go_home([globals, {}, {}, {}, ""])
+    rf_sources := {**sources, "": program}
+    rf_named := {}
+    rf_promised := []
+    rf_signed := []
+    rf_broken := false
     rf_loaded := {}
     rf_unrun := {}
     rf_made := {}
