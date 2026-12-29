@@ -1,0 +1,1556 @@
+;;;omg
+
+# tools/apps/slides/odp.omg: presentations of LibreOffice (.odp, .otp, .fodp) as ours
+#
+#     alloc r := odp.Reader(parts.open("talk.odp"))
+#     alloc deck := r.read()
+#     r.lost                                     # {animations: 3}: what is not in deck, by the names in texts.omg
+#
+# The format is ISO 26300. What it says about letters and paragraphs is read as the word processor reads it
+# (tools/apps/writer/odt.omg), and how shapes look is in odg.omg. There a slide has a master and no layout, so each master
+# becomes one of ours with a layout for each way in which its slides are divided. Every shape says itself what it looks
+# like; only text gets its looks from the master, by the level of a paragraph.
+
+import "std/bytes" as bytes
+import "std/str" as str
+import "../../lib/utf8.omg" as utf8
+import "../../lib/xml.omg" as xml
+import "../writer/model.omg" as words
+import "../writer/odt.omg" as odt
+import "../writer/paint.omg" as paint
+import "curves.omg" as curves
+import "geometry.omg" as geometry
+import "model.omg" as model
+import "odc.omg" as odc
+import "odg.omg" as odg
+import "tables.omg" as tables
+import "tints.omg" as tints
+
+alloc points := odt.points
+alloc within := odt.within
+alloc SPACES := {
+    **odt.SPACES, "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0": "presentation", "urn:oasis:names:tc:opendocument:xmlns:animation:1.0": "anim",
+    "urn:oasis:names:tc:opendocument:xmlns:smil-compatible:1.0": "smil", "urn:oasis:names:tc:opendocument:xmlns:dr3d:1.0": "dr3d", "urn:oasis:names:tc:opendocument:xmlns:chart:1.0": "chart",
+    "urn:oasis:names:tc:opendocument:xmlns:script:1.0": "script", "http://www.w3.org/1998/Math/MathML": "math", "http://www.w3.org/2001/SMIL20": "smil", "http://openoffice.org/2010/draw": "drawooo", "http://openoffice.org/2010/chart": "chartooo", "urn:oasis:names:tc:opendocument:xmlns:of:1.2": "of"
+}
+alloc SHAPES := ["draw:frame", "draw:g", "draw:custom-shape", "draw:line", "draw:rect", "draw:ellipse", "draw:polyline", "draw:polygon", "draw:path", "draw:connector", "draw:circle", "draw:regular-polygon", "draw:caption", "draw:measure", "draw:control", "draw:a", "draw:page-thumbnail", "dr3d:scene"]
+alloc TEXTS := ["text:p", "text:h", "text:list"]
+# What a frame on a slide is for there and in our model.
+alloc KINDS := {
+    title: "title", subtitle: "subTitle", outline: "body", text: "body", graphic: "pic", object: "obj", chart: "chart", table: "tbl", orgchart: "dgm", "page-number": "sldNum", "date-time": "dt", footer: "ftr", header: "hdr", notes: "body",
+    page: "sldImg", vertical_title: "title", vertical_outline: "body"
+}
+alloc THEME := {
+    dark1: "dk1", light1: "lt1", dark2: "dk2", light2: "lt2", accent1: "accent1", accent2: "accent2", accent3: "accent3", accent4: "accent4", accent5: "accent5", accent6: "accent6", hyperlink: "hlink", "followed-hyperlink": "folHlink"
+}
+# The colours of a new presentation of LibreOffice, for those that say nothing about them.
+alloc COLORS := {
+    dk1: 0x000000, lt1: 0xFFFFFF, dk2: 0x000000, lt2: 0xFFFFFF, accent1: 0x18A303, accent2: 0x0369A3, accent3: 0xA33E03, accent4: 0x8E03A3, accent5: 0xC99C00, accent6: 0xC9211E, hlink: 0x0000EE, folHlink: 0x551A8B
+}
+alloc AT := {"top-left": "tl", top: "t", "top-right": "tr", left: "l", center: "ctr", right: "r", "bottom-left": "bl", bottom: "b", "bottom-right": "br"}
+
+class Reader extends odt.Reader {
+    proc init(p) {
+        super.init(p)
+        self.gradients := {}
+        self.alphas := {}                        # gradients of how much one sees through
+        self.hatches := {}
+        self.images := {}
+        self.dashes := {}
+        self.divided := {}                       # names of <style:presentation-page-layout> -> [{object, place}]
+        self.templates := {}                     # looks of tables
+        self.merged := {}
+        self.said := {footer: {}, "date-time": {}, header: {}}     # what slides write at their edges
+        self.of_master := {}                     # name of a master page -> id
+        self.edges_of := {}                      # id of a master -> its frames for these
+        self.page_ids := {}                      # name of a slide -> its id
+        self.theme := tints_of(COLORS)
+        self.named := {}                         # draw:id -> number of a shape
+        self.number := 1
+        self.base := ""                          # the folder in the file that it is in, for a chart
+        self.formats := {}                       # name of a style for numbers -> what odc.code_of() makes of it
+        self.chart := none
+    }
+
+    proc read() {
+        if self.p.locked { raise("DocumentError", "it is protected by a password") }
+        if length(self.p.macros) > 0 { self.lost.macros := length(self.p.macros) }
+        if self.p.signed { self.lost.signatures := 1 }
+        self.doc := words.blank()
+        self.deck := {
+            about: {}, w: 793.7, h: 446.457, masters: {}, layouts: {}, slides: [], text: model.no_levels(), first: 1, settings: {tabs_from_text: true, signs_middle: true, auto: true}, looks: {}, order: []
+        }
+        for name in ["settings.xml", "styles.xml", "content.xml"] {
+            if not self.p.has(name) { continue }
+            self.autos := {}
+            self.merged := {}
+            alloc r := xml.Reader(self.p.read(name), SPACES)
+            loop r.next() != xml.DONE { if r.kind == xml.START { break } }
+            r.kids(proc(name) { self.top(r, name) })
+        }
+        self.deck.about := {**self.doc.about, **self.p.about()}
+        if length(self.deck.slides) == 0 { raise("DocumentError", "it has no slides") }
+        self.finish()
+        return self.deck
+    }
+    # What could only be known at the end: where lines end, and which pages links lead to.
+    proc finish() {
+        for slide in self.deck.slides {
+            model.each(slide.shapes, proc(s) {
+                if has_key(s, "ends") {
+                    for e in s.ends { if e != none {
+                        e.num := has_key(self.named, e.id) ? self.named[e.id] : 0
+                        dict_delete(e, "id")
+                    } }
+                    s.ends := [e == none or e.num == 0 ? none : e for e in s.ends]
+                }
+            })
+        }
+        return none
+    }
+    proc top(r, name) {
+        match name {
+            case "office:settings" { self.read_settings(r) }
+            case "office:meta" { self.read_meta(r) }
+            case "office:font-face-decls" { self.read_fonts(r) }
+            case "office:styles" {
+                r.kids(proc(name) { self.style(r, name, self.raw) })
+                alloc d := self.defaults_now()
+                self.deck.text := list_repeat(model.level(words.looks(self.looks_of(d.looks)), words.shape(self.shape_of(d.shape))), 9)
+            }
+            case "office:automatic-styles" { r.kids(proc(name) { self.style(r, name, self.autos) }) }
+            case "office:master-styles" { r.kids(proc(name) { if name == "style:master-page" { self.master_page(r) } }) }
+            case "office:scripts" { super.top(r, name) }
+            case "office:body" {
+                r.kids(proc(name) {
+                    if name == "office:chart" { self.chart := odc.read(r, self) }
+                    if name in ["office:presentation", "office:drawing"] {
+                        r.kids(proc(name) {
+                            match name {
+                                case "draw:page" { append(self.deck.slides, self.slide(r)) }
+                                case "presentation:settings" { self.show(r) }
+                                case "presentation:footer-decl" { self.said.footer[r.get("presentation:name", "")] := r.whole() }
+                                case "presentation:header-decl" { self.said.header[r.get("presentation:name", "")] := r.whole() }
+                                case "presentation:date-time-decl" {
+                                    alloc fixed := r.get("presentation:source", "fixed") == "fixed"
+                                    self.said["date-time"][r.get("presentation:name", "")] := fixed ? r.whole() : {kind: "field", what: "date", says: r.whole(), code: "datetime1"}
+                                }
+                                else { }
+                            }
+                        })
+                    }
+                })
+            }
+            else { }
+        }
+        return none
+    }
+    proc read_settings(r) {
+        alloc deep := r.deep
+        loop true {
+            alloc k := r.next()
+            if k == xml.DONE or k == xml.END and r.deep < deep { return none }
+            if k == xml.START and r.name == "config:config-item" {
+                alloc name := r.get("config:name", "")
+                alloc v := r.whole()
+                if name == "ParagraphSummation" { self.deck.settings.sums := v == "true" }
+                if name == "LoadReadonly" and v == "true" { self.loses("protection") }
+            }
+        }
+    }
+    proc show(r) {
+        self.deck.settings.again := r.get("presentation:endless", "false") == "true"
+        self.deck.settings.by_hand := r.get("presentation:force-manual", "false") == "true"
+        r.kids(proc(name) { if name == "presentation:show" { self.loses("shows") } })
+        return none
+    }
+
+    # --- styles ---
+
+    proc style(r, name, into) {
+        match name {
+            case "style:style", "style:default-style" {
+                alloc family := r.get("style:family", "")
+                alloc s := {
+                    id: r.get("style:name", ""), shown: r.get("style:display-name", ""), family: family, parent: r.get("style:parent-style-name", ""), list: r.has("style:list-style-name") ? r.get("style:list-style-name", "") : none, levels: none,
+                    data: r.get("style:data-style-name", ""), share: r.get("style:percentage-data-style-name", ""),
+                    looks: {}, shape: {}, more: {}, number: none
+                }
+                r.kids(proc(name) {
+                    match name {
+                        case "style:text-properties" { self.text_says(r, s.looks) }
+                        case "style:paragraph-properties" {
+                            if r.has("style:writing-mode") and family in ["graphic", "presentation"] { s.more["style:writing-mode"] := r.get("style:writing-mode", "") }
+                            alloc edges := {k: v for k, v in r.notes() if str.starts_with(k, "fo:border")}
+                            if length(edges) > 0 { s.more := {**s.more, **edges} }
+                            self.paragraph_says(r, s)
+                            # LibreOffice writes what a presentation cannot show
+                            if has_key(s.shape, "edges") { dict_delete(s.shape, "edges") }
+                        }
+                        case "style:graphic-properties", "loext:graphic-properties", "style:drawing-page-properties", "style:table-cell-properties", "style:table-column-properties", "style:table-row-properties", "style:table-properties", "style:chart-properties" { self.graphic_says(r, s) }
+                        else { }
+                    }
+                })
+                if name == "style:default-style" { self.raw[family + " (default)"] := s } else { into[family + " " + s.id] := s }
+            }
+            case "number:number-style", "number:percentage-style", "number:currency-style", "number:date-style", "number:time-style", "number:text-style", "number:boolean-style" { self.formats[r.get("style:name", "")] := odc.code_of(r, name) }
+            case "style:page-layout" { self.layouts[r.get("style:name", "")] := self.page_size(r) }
+            case "text:list-style" { self.lists_of[r.get("style:name", "")] := self.signs(r) }
+            case "draw:gradient" { self.gradients[r.get("draw:name", "")] := self.read_gradient(r, false) }
+            case "draw:opacity" { self.alphas[r.get("draw:name", "")] := self.read_gradient(r, true) }
+            case "draw:hatch" { self.hatches[r.get("draw:name", "")] := {style: r.get("draw:style", "single"), color: odt.color_of(r.get("draw:color", ""), 0), angle: odg.angle(r.get("draw:rotation", "0")), gap: points(r.get("draw:distance", ""), 5.0)} }
+            case "draw:fill-image" {
+                alloc id := r.get("draw:name", "")
+                alloc to := r.get("xlink:href", "")
+                self.images[id] := self.picture(r) ?? self.picture_at(to)
+            }
+            case "draw:stroke-dash" { self.dashes[r.get("draw:name", "")] := r.notes() }
+            case "style:presentation-page-layout" {
+                alloc id := r.get("style:name", "")
+                alloc list := []
+                r.kids(proc(name) { if name == "presentation:placeholder" {
+                    append(list, {object: r.get("presentation:object", "outline"), place: model.place(points(r.get("svg:x", ""), 0.0), points(r.get("svg:y", ""), 0.0), points(r.get("svg:width", ""), 0.0), points(r.get("svg:height", ""), 0.0))})
+                } })
+                self.divided[id] := list
+            }
+            case "table:table-template" {
+                alloc id := r.get("table:name", r.get("text:style-name", ""))
+                alloc parts := {}
+                r.kids(proc(name) { parts[name] := r.get("table:style-name", r.get("text:style-name", "")) })
+                self.templates[id] := parts
+            }
+            else { }
+        }
+        return none
+    }
+    proc page_size(r) {
+        alloc out := {w: 0.0, h: 0.0}
+        r.kids(proc(name) { if name == "style:page-layout-properties" {
+            out.w := points(r.get("fo:page-width", ""), 0.0)
+            out.h := points(r.get("fo:page-height", ""), 0.0)
+        } })
+        return out
+    }
+    proc graphic_says(r, s) {
+        alloc said := r.notes()
+        # a colour of its own is not that of the theme that a style further up has
+        if has_key(said, "draw:fill-color") { said.fill_themed := none }
+        if has_key(said, "svg:stroke-color") { said.line_themed := none }
+        s.more := {**s.more, **said}
+        r.kids(proc(name) {
+            match name {
+                case "text:list-style" { s.levels := self.signs(r) }
+                case "style:columns" { s.more.columns := self.columns(r) }
+                case "chart:label-separator" { s.more.between := self.between(r) }
+                case "loext:fill-complex-color" { s.more.fill_themed := self.themed(r) }
+                case "loext:stroke-complex-color" { s.more.line_themed := self.themed(r) }
+                else { }
+            }
+        })
+        return none
+    }
+    # What stands between the parts of a label of a chart.
+    proc between(r) {
+        alloc out := {s: ""}
+        r.kids(proc(name) { if name == "text:p" {
+            alloc b := self.new_builder()
+            b.looks := {}
+            self.content(r, b)
+            out.s := utf8.encode([c == words.THING ? 10 : c for c in b.text])
+        } })
+        return out.s
+    }
+    # A colour of the theme and what is done to it, or none.
+    proc themed(r) {
+        alloc type := r.get("loext:theme-type", "")
+        if not has_key(THEME, type) { return none }
+        alloc change := []
+        r.kids(proc(name) { if name == "loext:transformation" { append(change, [r.get("loext:type", ""), r.int("loext:value", 10000) / 10000]) } })
+        return {of: THEME[type], change: change}
+    }
+    proc text_says(r, l) {
+        super.text_says(r, l)
+        if r.has("fo:color") {
+            l.themed := none
+            l.alpha := r.has("loext:opacity") ? odt.part(r.get("loext:opacity", "")) ?? 1.0 : 1.0
+        }
+        r.kids(proc(name) { if name == "loext:char-complex-color" { l.themed := self.themed(r) } })
+        return l
+    }
+    # A colour, by the theme when that gives the same one.
+    proc tint(rgb, themed, alpha) {
+        alloc out := tints.plain(rgb)
+        if themed != none {
+            alloc c := tints.solid(themed, self.theme)
+            alloc far := 0
+            for k in [0, 8, 16] {
+                alloc d := abs((c >> k & 255) - (rgb >> k & 255))
+                if d > far { far := d }
+            }
+            if far <= 3 { out := {of: themed.of, change: [c for c in themed.change if c[0] != "alpha"]} }
+        }
+        return alpha >= 1 ? out : {**out, change: [*out.change, ["alpha", alpha]]}
+    }
+
+    # A style and those that it is based on, the nearest first.
+    proc chain_of(family, id) {
+        alloc out := []
+        loop id != "" and length(out) < 30 {
+            alloc key := family + " " + id
+            if not has_key(self.autos, key) and not has_key(self.raw, key) and family == "presentation" { key := "graphic " + id }
+            alloc s := has_key(self.autos, key) ? self.autos[key] : has_key(self.raw, key) ? self.raw[key] : none
+            if s == none { break }
+            append(out, s)
+            id := s.parent == id ? "" : s.parent
+        }
+        return out
+    }
+    proc defaults_now() {
+        alloc key := "graphic (default)"
+        return has_key(self.raw, key) ? self.raw[key] : {id: "", looks: {}, shape: {}, more: {}, levels: none, list: none}
+    }
+    # All that styles say together, the nearest first in the list: {looks, shape, more, levels, list}.
+    proc together(list, size) {
+        alloc out := {looks: {}, shape: {}, more: {}, levels: none, list: none}
+        for k in 0..length(list) {
+            alloc s := list[length(list) - 1 - k]
+            out.looks := {**out.looks, **self.settled(s.looks, has_key(out.looks, "size") ? out.looks.size : size)}
+            out.shape := {**out.shape, **s.shape}
+            out.more := {**out.more, **s.more}
+            if s.levels != none { out.levels := s.levels }
+            if s.list != none { out.list := s.list }
+        }
+        return out
+    }
+    # The style of a shape: the same with `own`, what does not come from the styles of its master.
+    proc looks_like(family, id, until) {
+        alloc key := f"{family} {id} {until}"
+        if has_key(self.merged, key) { return self.merged[key] }
+        alloc list := self.chain_of(family, id)
+        alloc out := self.together([*list, self.defaults_now()], 18.0)
+        alloc own := []
+        for s in list {
+            if until != "" and s.family == "presentation" and str.ends_with(s.id, until) { break }
+            append(own, s)
+        }
+        out.own := self.together(own, 18.0)
+        self.merged[key] := out
+        return out
+    }
+    # What odt.omg says about letters and paragraphs, as slides say it.
+    proc looks_of(l) {
+        alloc out := {}
+        for k in ["size", "bold", "italic", "east", "under", "strike", "back", "lift", "caps", "space", "kern", "rise", "lang", "link", "hidden"] { if has_key(l, k) { out[k] := l[k] } }
+        if has_key(l, "font") { out.face := l.font }
+        if has_key(l, "color") { out.ink := l.color < 0 ? tints.AUTO : self.tint(l.color, has_key(l, "themed") ? l.themed : none, has_key(l, "alpha") ? l.alpha : 1.0) }
+        return out
+    }
+    proc shape_of(p) {
+        alloc out := {}
+        for k in ["left", "right", "first", "before", "after", "line", "tabs", "rtl", "align"] { if has_key(p, k) { out[k] := p[k] } }
+        if has_key(p, "side") { out.align := p.side } elif has_key(p, "align") and p.align in ["start", "end"] { out.align := p.align == "end" ? "right" : "left" }
+        if has_key(p, "line") and p.line[1] == 3 { out.line := [1.0, 0] }
+        return out
+    }
+
+    # --- signs in front of paragraphs ---
+
+    # Ten of {sign, ink, font, size, before, wide}.
+    proc signs(r) {
+        alloc out := list_repeat(none, 10)
+        r.kids(proc(name) {
+            alloc k := r.int("text:level", 1) - 1
+            if k < 0 or k > 9 { return none }
+            alloc l := {sign: {kind: "none"}, ink: none, font: "+text", size: 1.0, before: 0.0, wide: 0.0}
+            match name {
+                case "text:list-level-style-bullet" { l.sign := {kind: "bullet", text: bullet_of(r.get("text:bullet-char", "•"))} }
+                case "text:list-level-style-number" { l.sign := number_sign(r.get("style:num-format", ""), r.get("style:num-prefix", ""), r.get("style:num-suffix", ""), within(r.int("text:start-value", 1), 1, 32767)) }
+                case "text:list-level-style-image" { l.sign := {kind: "bullet", text: "•"} }
+                else { return none }
+            }
+            alloc inline := r.has("xlink:href") ? self.picture_at(r.get("xlink:href", "")) : none
+            r.kids(proc(name) {
+                match name {
+                    case "style:list-level-properties" {
+                        l.before := points(r.get("text:space-before", ""), 0.0)
+                        l.wide := points(r.get("text:min-label-width", ""), 0.0)
+                        r.kids(proc(name) { if name == "style:list-level-label-alignment" {
+                            l.wide := 0 - points(r.get("fo:text-indent", ""), 0.0)
+                            l.before := points(r.get("fo:margin-left", ""), 0.0) - l.wide
+                        } })
+                    }
+                    case "style:text-properties" {
+                        alloc size := r.get("fo:font-size", "")
+                        if odt.part(size) != none { l.size := within(odt.part(size), 0.05, 4.0) } elif points(size, none) != none { l.size := 0.0 - points(size, 12.0) }
+                        if r.has("fo:font-family") { l.font := odt.bare(r.get("fo:font-family", "")) } elif r.has("style:font-name") {
+                            alloc f := r.get("style:font-name", "")
+                            l.font := has_key(self.families, f) ? self.families[f] : f
+                        }
+                        if r.has("fo:color") and r.get("style:use-window-font-color", "") != "true" { l.ink := odt.color_of(r.get("fo:color", ""), 0) }
+                    }
+                    case "office:binary-data" { inline := self.kept_bytes(r.whole()) }
+                    else { }
+                }
+            })
+            if name == "text:list-level-style-image" and inline != none { l.sign := {kind: "picture", pic: inline} }
+            out[k] := l
+        })
+        return out
+    }
+    proc picture_at(to) {
+        if str.starts_with(to, "./") { to := to[2:] }
+        if to == "" { return none }
+        if not self.p.has(to) { to := self.base + to }
+        if not self.p.has(to) { return none }
+        if not has_key(self.pictures, to) {
+            alloc b := self.p.read(to)
+            self.pictures[to] := {v: words.number(), bytes: b, type: odt.type_in(b) ?? self.p.type_of(to)}
+        }
+        return self.pictures[to]
+    }
+    proc kept_bytes(s) {
+        try {
+            alloc b := bytes.base64_decode(s)
+            return length(b) == 0 ? none : {v: words.number(), bytes: b, type: odt.type_in(b) ?? ""}
+        } except e { return none }
+    }
+    # The shape of a paragraph with this sign, whose styles say how far in it is.
+    proc signed(l, left, first) {
+        if l == none { return {sign: {kind: "none"}, left: left, first: first} }
+        return {
+            sign: l.sign, sign_ink: l.ink == none ? {of: "text", change: []} : tints.plain(l.ink), sign_font: l.font, sign_size: l.size, left: left + l.before + l.wide, first: first - l.wide
+        }
+    }
+
+    # --- masters ---
+
+    proc master_page(r) {
+        alloc name := r.get("style:name", "")
+        alloc id := words.number()
+        self.of_master[name] := id
+        alloc size := has_key(self.layouts, r.get("style:page-layout-name", "")) ? self.layouts[r.get("style:page-layout-name", "")] : none
+        if size != none and size.w > 0 and size.h > 0 and length(self.deck.order) == 0 {
+            self.deck.w := size.w
+            self.deck.h := size.h
+        }
+        alloc theme := {**model.theme(), name: "Office", colors: COLORS}
+        alloc shown := r.get("style:display-name", "")
+        alloc page := r.get("draw:style-name", "")
+        alloc out := {
+            id: id, v: words.number(), name: shown == "" ? odt.unescaped(name) : shown, theme: theme, map: tints.MAP, back: none, shapes: [],
+            styles: {title: model.no_levels(), body: model.no_levels(), other: model.no_levels()}, layouts: [], odf: name
+        }
+        self.theme := tints_of(COLORS)
+        self.master := name
+        alloc list := []
+        alloc ready := false
+        proc begin() {
+            if ready { return none }
+            ready := true
+            out.styles.title := self.levels_for(name + "-title", "title")
+            out.styles.body := self.levels_for(name + "-outline", "outline")
+            return none
+        }
+        r.kids(proc(name) {
+            if name == "loext:theme" {
+                theme.name := r.get("loext:name", "Office")
+                theme.colors := {**COLORS}
+                r.kids(proc(name) { if name == "loext:theme-colors" {
+                    r.kids(proc(name) { if name == "loext:color" and has_key(THEME, r.get("loext:name", "")) { theme.colors[THEME[r.get("loext:name", "")]] := odt.color_of(r.get("loext:color", ""), 0) } })
+                } })
+                self.theme := tints_of(theme.colors)
+                return none
+            }
+            begin()
+            if name in SHAPES { self.any(r, name, list, "") }
+        })
+        begin()
+        # fonts of the theme are those that titles and text have
+        alloc main := out.styles.body[0].looks
+        theme.fonts := {major: has_key(out.styles.title[0].looks, "face") ? out.styles.title[0].looks.face : "Liberation Sans", minor: has_key(main, "face") ? main.face : "Liberation Sans"}
+        # what is behind it: said by its own style, or by the one for backgrounds
+        alloc back := self.back(page)
+        alloc plain := self.together(self.chain_of("drawing-page", page), 18.0).more
+        # what is left out there is what all shapes have
+        if back == none and has_key(plain, "draw:background-size") and not has_key(plain, "draw:fill") { back := self.fill({**self.defaults_now().more, **plain}, self.deck.w, self.deck.h, "solid") }
+        if back == none {
+            alloc one := self.looks_like("presentation", name + "-background", "")
+            back := has_key(one.more, "draw:fill") ? self.fill(one.more, self.deck.w, self.deck.h, "none") : none
+        }
+        out.back := back ?? {kind: "solid", tint: tints.themed("bg1")}
+        out.shapes := list
+        self.edges_of[id] := [s for s in list if model.is_edge(s)]
+        for s in list { if s.ph != none and s.text != none { s.text.levels := none } }
+        self.deck.masters[id] := out
+        append(self.deck.order, id)
+        self.divide(out, "")
+        return none
+    }
+    # A file may say nothing about them.
+    proc no_master() {
+        alloc id := words.number()
+        self.of_master["Default"] := id
+        self.edges_of[id] := []
+        self.deck.masters[id] := {
+            id: id, v: words.number(), name: "Default", theme: {**model.theme(), colors: COLORS}, map: tints.MAP, back: {kind: "solid", tint: tints.themed("bg1")}, shapes: [],
+            styles: {title: model.no_levels(), body: model.no_levels(), other: model.no_levels()}, layouts: [], odf: "Default"
+        }
+        append(self.deck.order, id)
+        for _, size in self.layouts { if size.w > 0 and size.h > 0 {
+            self.deck.w := size.w
+            self.deck.h := size.h
+        } }
+        return none
+    }
+    # The nine levels that a style of a master gives to text.
+    proc levels_for(name, kind) {
+        alloc out := []
+        alloc signs := none
+        for k in 0..9 {
+            alloc got := self.together(self.chain_of("presentation", kind == "outline" ? f"{name}{k + 1}" : name), 18.0)
+            if k == 0 { signs := got.levels }
+            alloc shape := self.shape_of(got.shape)
+            if kind == "outline" { shape := {**shape, **self.signed(signs == none ? none : signs[k], has_key(shape, "left") ? shape.left : 0.0, has_key(shape, "first") ? shape.first : 0.0)} } else { shape.sign := {kind: "none"} }
+            append(out, model.level(words.looks(self.looks_of(got.looks)), words.shape(shape)))
+        }
+        return out
+    }
+    # The layout of a master for slides that are divided this way; "" for a title and text.
+    proc divide(master, name) {
+        alloc list := name != "" and has_key(self.divided, name) ? self.divided[name] : [{object: "title", place: none}, {object: "outline", place: none}]
+        alloc kinds := list_join([o.object for o in list], " ")
+        for id in master.layouts { if self.deck.layouts[id].divided == kinds { return id } }
+        # LibreOffice keeps wrong places here, and works them out from those of the master
+        alloc title := none
+        alloc body := none
+        for s in master.shapes { if s.ph != none {
+            if s.ph.type == "title" and title == none { title := s.place }
+            if s.ph.type == "body" and body == none { body := s.place }
+        } }
+        title := title ?? model.place(self.deck.w * 0.05, self.deck.h * 0.04, self.deck.w * 0.9, self.deck.h * 0.167)
+        body := body ?? model.place(self.deck.w * 0.05, self.deck.h * 0.234, self.deck.w * 0.9, self.deck.h * 0.58)
+        alloc rest := [o for o in list if KINDS[has_key(KINDS, o.object) ? o.object : "outline"] != "title" and o.object != "handout"]
+        alloc n := length(rest)
+        alloc shapes := []
+        for o in list {
+            alloc type := KINDS[has_key(KINDS, o.object) ? o.object : "outline"]
+            alloc s := model.shape("shape")
+            s.geo := {preset: "rect", numbers: {}}
+            s.text := model.text([words.para([], "1")])
+            if type == "title" {
+                s.place := {**title}
+                s.ph := {type: "title", idx: 0, size: "full"}
+            } else {
+                alloc k := length([1 for x in shapes if x.ph.type != "title"])
+                alloc across := n == 1 ? 1 : n > 4 ? 3 : 2
+                alloc down := (n + across - 1) // across
+                alloc [w, h] := [(body.w - (across - 1) * body.w * 0.024) / across, (body.h - (down - 1) * body.h * 0.05) / down]
+                s.place := model.place(body.x + k % across * (w + body.w * 0.024), body.y + k // across * (h + body.h * 0.05), w, h)
+                s.ph := {type: type, idx: k + 1, size: "full"}
+                if type == "subTitle" { s.text.levels := self.full_levels("presentation", master.odf + "-subtitle") }
+            }
+            append(shapes, s)
+        }
+        alloc kind := kinds == "title subtitle" ? "title" : kinds == "title" ? "titleOnly" : kinds == "" ? "blank" : kinds == "title outline" ? "obj" : kinds == "title outline outline" ? "twoObj" : "cust"
+        alloc id := words.number()
+        self.deck.layouts[id] := {id: id, v: words.number(), master: master.id, name: "", kind: kind, back: none, map: none, shapes: shapes, with_master: true, divided: kinds, odf: name}
+        append(master.layouts, id)
+        return id
+    }
+    # The same for all levels, whatever the master says.
+    proc full_levels(family, id) {
+        alloc got := self.looks_like(family, id, "")
+        alloc looks := {size: 18.0, bold: false, italic: false, under: "none", strike: false, lift: "none", caps: "none", space: 0.0, ink: tints.themed("tx1"), **self.looks_of(got.looks)}
+        alloc shape := {align: "left", left: 0.0, right: 0.0, first: 0.0, before: 0.0, after: 0.0, line: [1.0, 0], sign: {kind: "none"}, **self.shape_of(got.shape)}
+        return list_repeat(model.level(words.looks(looks), words.shape(shape)), 9)
+    }
+
+    # --- slides ---
+
+    proc slide_id(name) {
+        if not has_key(self.page_ids, name) { self.page_ids[name] := words.number() }
+        return self.page_ids[name]
+    }
+    proc slide(r) {
+        alloc name := r.get("draw:name", "")
+        alloc used := r.get("draw:master-page-name", "")
+        if not has_key(self.of_master, used) {
+            if length(self.deck.order) == 0 { self.no_master() }
+            used := self.deck.masters[self.deck.order[0]].odf
+        }
+        alloc master := self.deck.masters[self.of_master[used]]
+        self.theme := tints_of(master.theme.colors)
+        self.master := used
+        alloc id := self.slide_id(name == "" ? f"page{length(self.deck.slides) + 1}" : name)
+        # two pages of one name
+        for s in self.deck.slides { if s.id == id { id := words.number() } }
+        alloc page := self.together(self.chain_of("drawing-page", r.get("draw:style-name", "")), 18.0).more
+        proc says(what, other) { return has_key(page, what) ? page[what] : other }
+        alloc layout := self.divide(master, r.has("presentation:presentation-page-layout-name") ? r.get("presentation:presentation-page-layout-name", "") : "(none)")
+        alloc out := {
+            id: id, v: words.number(), layout: layout, name: name, back: self.back(r.get("draw:style-name", "")), map: none, shapes: [], with_master: says("presentation:background-objects-visible", "true") == "true",
+            hidden: says("presentation:visibility", "visible") == "hidden", move: self.move(page), notes: [], steps: none, theme: none
+        }
+        if says("presentation:background-visible", "true") != "true" and out.back == none { out.back := {kind: "solid", tint: tints.plain(0xFFFFFF)} }
+        alloc at_edges := []
+        for [what, shows] in [["date-time", "presentation:display-date-time"], ["footer", "presentation:display-footer"], ["page-number", "presentation:display-page-number"]] {
+            if says(shows, "true") != "true" { continue }
+            alloc says_what := what == "page-number" ? "" : r.get(f"presentation:use-{what}-name", "")
+            for s in self.edges_of[master.id] { if s.ph.type == KINDS[what] { append(at_edges, self.at_edge(s, what, says_what)) } }
+        }
+        alloc list := []
+        r.kids(proc(name) {
+            match name {
+                case "presentation:notes" { self.slide_notes(r, out) }
+                case "anim:par", "anim:seq", "presentation:animations" { out.steps := {odf: self.kept_xml(r)} }
+                case "office:annotation" { self.loses("comments") }
+                case "office:forms" { r.kids(proc(name) { self.loses("controls") }) }
+                else { if name in SHAPES { self.any(r, name, list, "") } }
+            }
+        })
+        alloc counts := {}
+        for s in list { if s.ph != none and s.ph.type != "title" {
+            # the first of a kind belongs to the first of the layout
+            counts[s.ph.type] := (has_key(counts, s.ph.type) ? counts[s.ph.type] : 0) + 1
+            alloc k := 0
+            for l in self.deck.layouts[layout].shapes { if model.root_of(l.ph.type) == model.root_of(s.ph.type) and not model.is_named(l.ph.type) {
+                k += 1
+                if k == counts[s.ph.type] { s.ph.idx := l.ph.idx }
+            } }
+        } }
+        out.shapes := [*[s for s in at_edges if s != none], *list]
+        return out
+    }
+    # The date, the footer or the number of a slide, as the master has it.
+    proc at_edge(s, what, name) {
+        alloc out := {**model.another(s), num: self.next_number()}
+        if s.text == none { return none }
+        alloc says := none
+        if what != "page-number" {
+            says := has_key(self.said[what], name) ? self.said[what][name] : none
+            if says == none or says == "" { return none }
+        }
+        out.text := {**s.text, blocks: [b.kind != "para" or what == "page-number" ? b : self.filled_in(b, what, says) for b in s.text.blocks]}
+        return out
+    }
+    # A paragraph with something in the place of the sign for it.
+    proc filled_in(p, what, says) {
+        alloc text := []
+        alloc runs := []
+        alloc from := 0
+        for [to, l] in p.runs {
+            if words.has_thing(l) and l.thing.kind == "field" and l.thing.what == what {
+                alloc plain := words.without_id(l)
+                dict_delete(plain, "thing")
+                if type_of(says) == 4 {
+                    for c in utf8.cps(says) { append(text, c) }
+                    append(runs, [length(text), words.looks(plain)])
+                } else {
+                    append(text, words.THING)
+                    append(runs, [length(text), words.looks({**plain, thing: says})])
+                }
+            } else {
+                for c in p.text[from:to] { append(text, c) }
+                append(runs, [length(text), l])
+            }
+            from := to
+        }
+        return words.with(p, {text: text, runs: runs})
+    }
+    proc slide_notes(r, out) {
+        alloc before := {**self.lost}
+        alloc list := []
+        r.kids(proc(name) { if name in SHAPES { self.any(r, name, list, "") } })
+        self.lost := before
+        for s in list { if has_key(s, "for_notes") and s.text != none { out.notes := s.text.blocks } }
+        return none
+    }
+    # How a slide comes: {kind, way, ms, click, after}, or none.
+    proc move(page) {
+        proc get(name, other) { return has_key(page, name) ? page[name] : other }
+        alloc type := get("smil:type", "")
+        alloc auto := get("presentation:transition-type", "manual") == "automatic"
+        alloc after := auto ? seconds(get("presentation:duration", "")) : none
+        if type == "" and not auto { return none }
+        alloc speed := get("presentation:transition-speed", "medium")
+        alloc ms := get("loext:presentation-transition-duration", get("smil:dur", "")) == "" ? (speed == "slow" ? 3000 : speed == "fast" ? 1000 : 2000) : seconds(get("loext:presentation-transition-duration", get("smil:dur", "")))
+        alloc sub := get("smil:subtype", "")
+        alloc way := has_key(odg.WAYS, sub) ? odg.WAYS[sub] : ""
+        if get("smil:direction", "forward") == "reverse" { way := {l: "r", r: "l", u: "d", d: "u", "": "out"}[way in ["l", "r", "u", "d"] ? way : ""] }
+        return {kind: type == "" ? "none" : has_key(odg.MOVES, type) ? odg.MOVES[type] : "fade", way: way, ms: ms, click: true, after: after, odf: {type: type, subtype: sub, direction: get("smil:direction", ""), color: get("presentation:transition-color", get("smil:fadeColor", ""))}}
+    }
+    proc kept_xml(r) {
+        alloc from := r.open[-1][1] - 1
+        alloc spaces := {**r.prefixes}
+        r.skip()
+        return {xml: r.b[from:r.at], spaces: spaces}
+    }
+    proc back(id) {
+        if id == "" { return none }
+        alloc more := self.together(self.chain_of("drawing-page", id), 18.0).more
+        return has_key(more, "draw:fill") and more["draw:fill"] != "none" ? self.fill(more, self.deck.w, self.deck.h, "none") : none
+    }
+
+    # --- fills and lines ---
+
+    proc read_gradient(r, alphas) {
+        alloc g := {
+            style: r.get("draw:style", "linear"), angle: odg.angle(r.get("draw:angle", "0")), border: within(odt.part(r.get("draw:border", "0%")) ?? 0.0, 0.0, 1.0), cx: odt.part(r.get("draw:cx", "50%")) ?? 0.5, cy: odt.part(r.get("draw:cy", "50%")) ?? 0.5,
+            stops: []
+        }
+        if alphas { g.stops := [[0.0, odt.part(r.get("draw:start", "100%")) ?? 1.0], [1.0, odt.part(r.get("draw:end", "100%")) ?? 1.0]] } else {
+            alloc list := []
+            for [name, how] in [["draw:start-color", "draw:start-intensity"], ["draw:end-color", "draw:end-intensity"]] {
+                alloc c := odt.color_of(r.get(name, ""), 0)
+                alloc k := odt.part(r.get(how, "100%")) ?? 1.0
+                append(list, tints.plain(int((c >> 16 & 255) * k + 0.5) << 16 | int((c >> 8 & 255) * k + 0.5) << 8 | int((c & 255) * k + 0.5)))
+            }
+            g.stops := [[0.0, list[0]], [1.0, list[1]]]
+        }
+        alloc more := []
+        r.kids(proc(name) { if name == "loext:gradient-stop" {
+            alloc at := within(curves.number(r.get("svg:offset", "0")), 0.0, 1.0)
+            append(more, [at, alphas ? odt.part(r.get("svg:stop-opacity", "100%")) ?? curves.number(r.get("svg:stop-opacity", "1")) : tints.plain(odt.color_of(r.get("loext:color-value", ""), 0))])
+        } })
+        if length(more) > 1 { g.stops := more }
+        return odg.gradient(g)
+    }
+    # m: what the styles of a shape of w by h say; other: what it is when they say nothing.
+    proc fill(m, w, h, other) {
+        proc get(name, other) { return has_key(m, name) ? m[name] : other }
+        if get("loext:fill-use-slide-background", "false") == "true" { return {kind: "back"} }
+        alloc alpha := within(odt.part(get("draw:opacity", "100%")) ?? 1.0, 0.0, 1.0)
+        alloc veil := get("draw:opacity-name", "")
+        alloc out := model.NONE
+        match get("draw:fill", other) {
+            case "solid" { out := {kind: "solid", tint: self.tint(odt.color_of(get("draw:fill-color", "#729fcf"), 0x729FCF), get("fill_themed", none), alpha)} }
+            case "gradient" {
+                alloc name := get("draw:fill-gradient-name", "")
+                if has_key(self.gradients, name) {
+                    out := self.gradients[name]
+                    if alpha < 1 { out := {**out, stops: [[s[0], {**s[1], change: [*s[1].change, ["alpha", alpha]]}] for s in out.stops]} }
+                }
+            }
+            case "bitmap" {
+                alloc name := get("draw:fill-image-name", "")
+                alloc pic := has_key(self.images, name) ? self.images[name] : none
+                if pic != none { out := self.laid(pic, m, w, h, alpha) }
+            }
+            case "hatch" {
+                alloc name := get("draw:fill-hatch-name", "")
+                if has_key(self.hatches, name) {
+                    alloc one := self.hatches[name]
+                    alloc solid := get("draw:fill-hatch-solid", "false") == "true"
+                    out := {kind: "pattern", name: hatched(one), fore: tints.plain(one.color), back: solid ? self.tint(odt.color_of(get("draw:fill-color", "#ffffff"), 0xFFFFFF), get("fill_themed", none), alpha) : tints.seen_through(0xFFFFFF, 0.0), odf: one}
+                }
+            }
+            else { }
+        }
+        if veil != "" and has_key(self.alphas, veil) and out.kind in ["solid", "gradient"] { out := odg.seen_through(out, self.alphas[veil]) }
+        return out
+    }
+    # A picture as it fills a box.
+    proc laid(pic, m, w, h, alpha) {
+        proc get(name, other) { return has_key(m, name) ? m[name] : other }
+        alloc out := {kind: "picture", pic: pic, crop: none, stretch: none, tile: none, alpha: alpha}
+        alloc how := get("style:repeat", "repeat")
+        if how == "stretch" {
+            out.stretch := [0.0, 0.0, 0.0, 0.0]
+            return out
+        }
+        alloc own := odt.size_in(pic.bytes) ?? [w, h]
+        proc size(name, own, all) {
+            alloc s := get(name, "0")
+            alloc p := odt.part(s)
+            alloc v := p != none ? p * all : points(s, 0.0)
+            return v <= 0.01 ? own : v
+        }
+        alloc [wide, high] := [size("draw:fill-image-width", own[0], w), size("draw:fill-image-height", own[1], h)]
+        alloc at := has_key(AT, get("draw:fill-image-ref-point", "center")) ? AT[get("draw:fill-image-ref-point", "center")] : "ctr"
+        if how == "no-repeat" {
+            alloc x := at in ["t", "ctr", "b"] ? (w - wide) / 2 : at in ["tr", "r", "br"] ? w - wide : 0.0
+            alloc y := at in ["l", "ctr", "r"] ? (h - high) / 2 : at in ["bl", "b", "br"] ? h - high : 0.0
+            out.stretch := w <= 0 or h <= 0 ? [0.0, 0.0, 0.0, 0.0] : [x / w, y / h, (w - x - wide) / w, (h - y - high) / h]
+            return out
+        }
+        alloc [ox, oy] := [odt.part(get("draw:fill-image-ref-point-x", "0%")) ?? 0.0, odt.part(get("draw:fill-image-ref-point-y", "0%")) ?? 0.0]
+        out.tile := {x: wide * ox, y: high * oy, sx: own[0] <= 0 ? 1.0 : wide / own[0], sy: own[1] <= 0 ? 1.0 : high / own[1], flip: "none", at: at}
+        return out
+    }
+    proc line(m, other) {
+        proc get(name, other) { return has_key(m, name) ? m[name] : other }
+        alloc kind := get("draw:stroke", other)
+        if kind == "none" { return {fill: model.NONE} }
+        alloc alpha := within(odt.part(get("svg:stroke-opacity", "100%")) ?? 1.0, 0.0, 1.0)
+        # a width of nothing is the thinnest line that there is
+        alloc w := within(points(get("svg:stroke-width", "0"), 0.0), 0.0, 1584.0)
+        alloc out := {w: w < 0.25 ? 0.25 : w, fill: {kind: "solid", tint: self.tint(odt.color_of(get("svg:stroke-color", "#000000"), 0), get("line_themed", none), alpha)}, dash: "solid"}
+        alloc join := get("draw:stroke-linejoin", "round")
+        out.join := join in ["miter", "bevel"] ? join : "round"
+        out.cap := {butt: "flat", square: "sq", round: "rnd"}[get("svg:stroke-linecap", "butt") in ["square", "round"] ? get("svg:stroke-linecap", "butt") : "butt"]
+        if kind == "dash" {
+            alloc name := get("draw:stroke-dash", "")
+            if has_key(self.dashes, name) { out.dash := dashed(self.dashes[name], out.w) }
+        }
+        for [side, end] in [["start", "head"], ["end", "tail"]] {
+            alloc name := get(f"draw:marker-{side}", "")
+            if name != "" { out[end] := odg.tip(odt.unescaped(name), within(points(get(f"draw:marker-{side}-width", "0.3cm"), 8.0) / out.w, 1.0, 40.0)) }
+        }
+        return out
+    }
+    proc shadow(m) {
+        proc get(name, other) { return has_key(m, name) ? m[name] : other }
+        if get("draw:shadow", "hidden") != "visible" { return {off: true} }
+        return {
+            dx: points(get("draw:shadow-offset-x", ""), 0.0), dy: points(get("draw:shadow-offset-y", ""), 0.0), soft: points(get("loext:shadow-blur", ""), 0.0), sx: 1.0, sy: 1.0, at: "ctr", with_shape: false,
+            tint: tints.seen_through(odt.color_of(get("draw:shadow-color", "#808080"), 0x808080), within(odt.part(get("draw:shadow-opacity", "100%")) ?? 1.0, 0.0, 1.0))
+        }
+    }
+
+    # --- shapes ---
+
+    proc next_number() {
+        self.number += 1
+        return self.number
+    }
+    proc any(r, name, out, link) {
+        alloc s := none
+        match name {
+            case "draw:frame" { s := self.framed(r) }
+            case "draw:g" {
+                s := self.started(r, "group", "")
+                s.kids := []
+                r.kids(proc(name) {
+                    if name in SHAPES { self.any(r, name, s.kids, "") } else { self.about_shape(r, name, s) }
+                })
+                if length(s.kids) == 0 { return none }
+                s.place := model.around(s.kids)
+            }
+            case "draw:a" {
+                alloc to := self.goes(r.get("xlink:href", ""))
+                r.kids(proc(name) { if name in SHAPES { self.any(r, name, out, to) } })
+                return none
+            }
+            case "draw:page-thumbnail" { }
+            case "draw:control" { self.loses("controls") }
+            case "dr3d:scene" { self.loses("depth") }
+            else { s := self.drawn(r, name) }
+        }
+        if s == none { return none }
+        if link != "" { s.link := link }
+        append(out, s)
+        return none
+    }
+    proc goes(to) { return str.starts_with(to, "#") ? f"#slide {self.slide_id(to[1:])}" : to }
+    proc started(r, kind, name) {
+        alloc s := model.shape(kind)
+        s.num := self.next_number()
+        s.name := r.get("draw:name", "")
+        alloc id := r.get("xml:id", r.get("draw:id", ""))
+        if id != "" { self.named[id] := s.num }
+        if r.get("draw:display", "always") in ["none", "printer"] { s.hidden := true }
+        return s
+    }
+    # What stands in a shape and says something about it.
+    proc about_shape(r, name, s) {
+        match name {
+            case "svg:title" { if s.says == "" { s.says := r.whole() } }
+            case "svg:desc" { s.says := r.whole() }
+            case "office:event-listeners" {
+                r.kids(proc(name) { if name == "presentation:event-listener" {
+                    alloc act := r.get("presentation:action", "")
+                    alloc known := {"next-page": "#next", "previous-page": "#previous", "first-page": "#first", "last-page": "#last", stop: "#end"}
+                    if has_key(known, act) { s.link := known[act] } elif act == "show" and r.has("xlink:href") { s.link := self.goes(r.get("xlink:href", "")) } elif act != "" and act != "none" { self.loses("actions") }
+                } elif name == "script:event-listener" and not has_key(self.lost, "macros") { self.lost.macros := 1 } })
+            }
+            else { }
+        }
+        return none
+    }
+    # Its place on the slide, by its own numbers.
+    proc stands(r) {
+        alloc [w, h] := [points(r.get("svg:width", ""), 0.0), points(r.get("svg:height", ""), 0.0)]
+        w := within(w, 0.0, 1e6)
+        h := within(h, 0.0, 1e6)
+        if r.has("draw:transform") {
+            alloc at := odg.place(w, h, r.get("draw:transform", ""))
+            if r.has("svg:x") or r.has("svg:y") { return {**at, x: at.x + points(r.get("svg:x", ""), 0.0), y: at.y + points(r.get("svg:y", ""), 0.0)} }
+            return at
+        }
+        return model.place(points(r.get("svg:x", ""), 0.0), points(r.get("svg:y", ""), 0.0), w, h)
+    }
+    # {family, id} of its style, and what the master calls this kind of text
+    proc style_of(r) { return r.has("presentation:style-name") ? ["presentation", r.get("presentation:style-name", "")] : ["graphic", r.get("draw:style-name", "")] }
+
+    # Fill, line, shadow and how text stands in it.
+    proc dress(s, m, other, r) {
+        alloc p := s.place
+        alloc fill := self.fill(m, p.w, p.h, other)
+        if fill.kind == "back" {
+            s.sees_back := true
+            s.fill := none
+        } else { s.fill := fill }
+        s.line := self.line(m, other == "none" ? "none" : "solid")
+        s.shadow := self.shadow(m)
+        if has_key(m, "loext:glow-radius") or has_key(m, "loext:softedge-radius") { self.loses("effects") }
+        return none
+    }
+    proc box_of(m, free) {
+        proc get(name, other) { return has_key(m, name) ? m[name] : other }
+        alloc out := {**model.BOX}
+        alloc all := get("fo:padding", "")
+        for [side, other] in [["left", 7.09], ["right", 7.09], ["top", 3.54], ["bottom", 3.54]] { out[side] := within(points(get("fo:padding-" + side, all), other), 0.0, 1500.0) }
+        alloc stand := get("draw:textarea-vertical-align", "top")
+        out.stand := stand == "middle" ? "center" : stand == "bottom" ? "bottom" : "top"
+        alloc across := get("draw:textarea-horizontal-align", "justify")
+        out.middle := across == "center"
+        out.wrap := free ? get("draw:auto-grow-width", "false") != "true" : get("fo:wrap-option", "wrap") != "no-wrap"
+        # lines that do not end at the edge stand where the shape says, not where their paragraph does
+        if not out.wrap and across in ["left", "right"] { out.side := across }
+        alloc fit := get("draw:fit-to-size", "false")
+        if get("style:shrink-to-fit", "false") == "true" or fit == "shrink-to-fit" {
+            out.fit := "text"
+            alloc by := odt.part(get("loext:fit-to-size-font-scale", get("draw:fit-to-size-font-scale", "")))
+            out.scale := by
+            out.less := by == none ? 0.0 : within(1 - (odt.part(get("loext:fit-to-size-spacing", get("draw:fit-to-size-spacing", "100%"))) ?? 1.0), 0.0, 0.9)
+        } elif fit in ["true", "all"] { out.fit := "stretch" } elif get("draw:auto-grow-height", free ? "true" : "false") == "true" { out.fit := "shape" }
+        alloc way := get("style:writing-mode", "lr-tb")
+        out.way := way in ["tb-rl", "tb"] ? "eaVert" : way == "tb-rl90" ? "vert" : way in ["bt-lr", "tb-lr"] ? (way == "bt-lr" ? "vert270" : "mongolianVert") : "horz"
+        if has_key(m, "columns") and m.columns.n > 1 {
+            out.cols := m.columns.n > 16 ? 16 : m.columns.n
+            out.gap := m.columns.gap
+        }
+        return out
+    }
+    # The text levels of a shape whose style is `look`: what does not come from its master.
+    proc levels_of(look, more, type) {
+        alloc own := type == "subTitle" or type == "notes" ? none : look.own
+        alloc looks := own == none ? self.looks_of(look.looks) : self.looks_of(own.looks)
+        alloc shape := own == none ? self.shape_of(look.shape) : self.shape_of(own.shape)
+        for s in more {
+            looks := {**looks, **self.looks_of(self.settled(s.looks, 18.0))}
+            shape := {**shape, **self.shape_of(s.shape)}
+        }
+        for k in ["left", "first"] { if has_key(shape, k) { dict_delete(shape, k) } }
+        if type != "body" { shape.sign := {kind: "none"} }
+        if length(looks) == 0 and length(shape) == 0 { return none }
+        return list_repeat(model.level(words.looks(looks), words.shape(shape)), 9)
+    }
+    # What a paragraph in this shape gets without saying anything: nine {left, first}, and the list that is meant.
+    proc context(r, look, type) {
+        alloc text := self.chain_of("paragraph", r.get("draw:text-style-name", ""))
+        alloc margins := []
+        alloc all := {**look.shape}
+        for k in 0..length(text) { all := {**all, **text[length(text) - 1 - k].shape} }
+        for k in 0..9 {
+            alloc m := all
+            if type == "body" {
+                alloc of := self.together(self.chain_of("presentation", f"{self.master}-outline{k + 1}"), 18.0).shape
+                m := {**look.shape, **of, **look.own.shape}
+            }
+            append(margins, [has_key(m, "left") ? m.left : 0.0, has_key(m, "first") ? m.first : 0.0])
+        }
+        alloc signs := look.levels
+        if look.list != none and has_key(self.lists_of, look.list) { signs := self.lists_of[look.list] }
+        alloc master := has_key(self.deck.masters, has_key(self.of_master, self.master) ? self.of_master[self.master] : -1) ? self.deck.masters[self.of_master[self.master]] : none
+        alloc size := has_key(look.looks, "size") ? look.looks.size : 18.0
+        return {margins: margins, signs: signs, deep: 0, header: false, outline: type == "body" and master != none ? master.styles.body : none, size: size, text: text}
+    }
+
+    proc framed(r) {
+        alloc role := r.get("presentation:class", "")
+        alloc type := has_key(KINDS, role) ? KINDS[role] : ""
+        if role == "page" { return none }
+        alloc [family, id] := self.style_of(r)
+        alloc look := self.looks_like(family, id, type == "title" ? "-title" : type == "body" and role != "notes" ? "-outline1" : "")
+        alloc s := self.started(r, "shape", "draw:frame")
+        s.place := self.stands(r)
+        if role != "" and role != "notes" and type != "" { s.ph := {type: type, idx: type == "title" ? 0 : 1, size: "full"} }
+        if role == "notes" { s.for_notes := true }
+        s.geo := {preset: "rect", numbers: {}}
+        alloc said := {style: r.get("draw:text-style-name", "")}
+        alloc c := self.context(r, look, role == "notes" ? "notes" : type)
+        alloc pictures := []
+        alloc blocks := none
+        r.kids(proc(name) {
+            match name {
+                case "draw:text-box" {
+                    blocks := []
+                    r.kids(proc(name) { if name in TEXTS { self.text(r, name, blocks, c) } elif name in SHAPES { self.loses("other") } })
+                    s.box := true
+                }
+                case "draw:image" { append(pictures, self.picture(r)) }
+                case "table:table" {
+                    s.kind := "table"
+                    alloc t := self.grid(r, look)
+                    s.table := t.table
+                    s.table_look := t.look
+                }
+                case "draw:object", "draw:object-ole" {
+                    s.kind := "other"
+                    s.what := "object"
+                    s.to := r.get("xlink:href", "")
+                    r.kids(proc(name) { if name == "math:math" { s.what := "equation" } })
+                }
+                case "draw:plugin" {
+                    s.kind := "other"
+                    alloc to := r.get("xlink:href", "")
+                    s.what := str.starts_with(r.get("draw:mime-type", ""), "audio") or str.to_lower(to[str.last_index_of(to, ".") + 1:]) in ["mp3", "wav", "ogg", "flac", "m4a"] ? "sound" : "movie"
+                    s.to := to
+                }
+                case "draw:applet", "draw:floating-frame" {
+                    s.kind := "other"
+                    s.what := "object"
+                }
+                case "draw:glue-point", "draw:image-map" { }
+                else { self.about_shape(r, name, s) }
+            }
+        })
+        if s.kind == "table" {
+            s.fill := none
+            s.line := none
+            s.box := none
+            dict_delete(s, "box")
+            return s
+        }
+        if s.kind == "other" {
+            s.picture := length(pictures) > 0 ? pictures[0] : none
+            s.raw := none
+            if s.what in ["object", "equation"] { self.object(s) }
+            return s
+        }
+        if length(pictures) > 0 and blocks == none {
+            s.kind := "picture"
+            # the same picture in several formats, the best one first
+            pictures := [one for one in pictures if one != none]
+            s.picture := length(pictures) == 0 ? none : pictures[0]
+            for one in pictures { if paint.pixels_of(one) != none {
+                s.picture := one
+                break
+            } }
+            for one in pictures { if s.picture != none and one.v != s.picture.v {
+                s.picture := {**s.picture, v: words.number(), other: one}
+                break
+            } }
+            s.crop := none
+            self.dress(s, look.more, "none", r)
+            if s.picture == none { return s }
+            if has_key(look.more, "fo:clip") { s.crop := self.crop(look.more["fo:clip"], s.picture, s.place.w, s.place.h) }
+            self.picture_changes(s, look.more)
+            return s
+        }
+        if blocks == none and s.ph == none { return none }
+        # text in no style at all is filled as LibreOffice fills whatever has none
+        self.dress(s, look.more, id == "" ? "solid" : "none", r)
+        s.text := {blocks: length(blocks ?? []) == 0 ? [words.para([], "1")] : blocks, box: self.box_of(look.more, true), levels: self.levels_of(look, c.text, role == "notes" ? "notes" : type)}
+        return s
+    }
+    proc picture_changes(s, m) {
+        proc get(name, other) { return has_key(m, name) ? m[name] : other }
+        alloc more := []
+        alloc mode := get("draw:color-mode", "standard")
+        if mode == "greyscale" { append(more, ["gray"]) } elif mode == "mono" { append(more, ["two", 0.5]) } elif mode == "watermark" { append(more, ["light", 0.5, -0.7]) }
+        alloc light := odt.part(get("draw:luminance", "0%")) ?? 0.0
+        alloc contrast := odt.part(get("draw:contrast", "0%")) ?? 0.0
+        if light != 0 or contrast != 0 { append(more, ["light", light, contrast]) }
+        if length(more) > 0 { s.more := more }
+        alloc alpha := odt.part(get("draw:image-opacity", "100%")) ?? 1.0
+        if alpha < 1 { s.alpha := alpha }
+        alloc mirror := get("style:mirror", "none")
+        if str.contains(mirror, "horizontal") { s.place.flip_x := true }
+        if str.contains(mirror, "vertical") { s.place.flip_y := true }
+        return none
+    }
+    proc is_chart(b) { return str.contains(utf8.clean(b[:length(b) < 200000 ? length(b) : 200000]), "<office:chart") }
+    proc chart_at(to) {
+        alloc d := Reader(self.p)
+        d.base := to + "/"
+        d.deck := {w: 720.0, h: 405.0, settings: {}, text: none, slides: [], masters: {}, order: []}
+        try {
+            for name in [to + "/styles.xml", to + "/content.xml"] {
+                if not self.p.has(name) { continue }
+                alloc r := xml.Reader(self.p.read(name), SPACES)
+                loop r.next() != xml.DONE { if r.kind == xml.START { break } }
+                r.kids(proc(name) { d.top(r, name) })
+            }
+        } except e { return none }
+        return d.chart
+    }
+    # A chart or something of another program: what it was is kept.
+    proc object(s) {
+        alloc to := s.to
+        if str.starts_with(to, "./") { to := to[2:] }
+        if to != "" and self.p.has(to + "/content.xml") {
+            alloc kept := {}
+            for name in self.p.names { if str.starts_with(name, to + "/") { kept[name[length(to) + 1:]] := self.p.read(name) } }
+            s.raw := {odf: kept, type: self.p.type_of(to + "/")}
+            if str.contains(s.raw.type, "chart") or str.contains(s.raw.type, "opendocument.") and self.is_chart(kept["content.xml"]) { s.what := "chart" }
+            if s.what == "chart" {
+                alloc c := self.chart_at(to)
+                if c != none { s.chart := c }
+            } elif str.contains(s.raw.type, "formula") { s.what := "equation" }
+        } elif to != "" and self.p.has(to) { s.raw := {odf: {"": self.p.read(to)}, type: self.p.type_of(to)} }
+        return none
+    }
+
+    # Anything that has an outline of its own.
+    proc drawn(r, name) {
+        alloc [family, id] := self.style_of(r)
+        alloc look := self.looks_like(family, id, "")
+        alloc s := self.started(r, name in ["draw:line", "draw:connector", "draw:measure"] ? "line" : "shape", name)
+        alloc c := self.context(r, look, "")
+        alloc blocks := []
+        alloc p := none
+        if name in ["draw:line", "draw:connector", "draw:measure"] {
+            alloc [x1, y1, x2, y2] := [points(r.get("svg:x1", ""), 0.0), points(r.get("svg:y1", ""), 0.0), points(r.get("svg:x2", ""), 0.0), points(r.get("svg:y2", ""), 0.0)]
+            p := model.place(x1 < x2 ? x1 : x2, y1 < y2 ? y1 : y2, abs(x2 - x1), abs(y2 - y1))
+            p.flip_x := x2 < x1
+            p.flip_y := y2 < y1
+            s.geo := {preset: "line", numbers: {}}
+            if name == "draw:connector" {
+                s.geo.preset := "straightConnector1"
+                s.ends := [none, none]
+                for k, side in ["start", "end"] {
+                    alloc to := r.get(f"draw:{side}-shape", "")
+                    if to != "" { s.ends[k] := {id: to, site: r.int(f"draw:{side}-glue-point", 0)} }
+                }
+                if r.get("draw:type", "standard") != "line" and r.has("svg:d") {
+                    alloc v := odg.view(r.get("svg:viewBox", ""), 0.0, 0.0)
+                    alloc steps := odg.outline(r.get("svg:d", ""), v)
+                    alloc b := box_around(steps)
+                    if b != none {
+                        # in hundredths of a millimetre from where it begins
+                        alloc k := 72 / 2540
+                        alloc begin := steps[0]
+                        p := model.place(x1 + (b[0] - begin[1]) * k, y1 + (b[1] - begin[2]) * k, (b[2] - b[0]) * k, (b[3] - b[1]) * k)
+                        s.geo := {steps: curves.moved(steps, [k, 0.0, 0.0, k, 0 - b[0] * k, 0 - b[1] * k]), w: p.w, h: p.h, v: words.number(), filled: false}
+                    }
+                }
+            }
+            if name == "draw:measure" { self.loses("other") }
+        } else {
+            p := self.stands(r)
+            match name {
+                case "draw:rect" {
+                    alloc round := points(r.get("draw:corner-radius", r.get("svg:rx", "")), 0.0)
+                    alloc short := p.w < p.h ? p.w : p.h
+                    s.geo := round > 0 and short > 0 ? {preset: "roundRect", numbers: {adj: within(round / short, 0.0, 0.5) * 100000}} : {preset: "rect", numbers: {}}
+                }
+                case "draw:ellipse", "draw:circle" {
+                    if not r.has("svg:width") and r.has("svg:cx") {
+                        alloc rx := points(r.get("svg:rx", r.get("svg:r", "")), 0.0)
+                        alloc ry := points(r.get("svg:ry", r.get("svg:r", "")), 0.0)
+                        p := model.place(points(r.get("svg:cx", ""), 0.0) - rx, points(r.get("svg:cy", ""), 0.0) - ry, 2 * rx, 2 * ry)
+                    }
+                    alloc kind := r.get("draw:kind", "full")
+                    alloc numbers := {adj1: (720 - odg_degrees(r.get("draw:end-angle", "360"))) % 360 * 60000, adj2: (720 - odg_degrees(r.get("draw:start-angle", "0"))) % 360 * 60000}
+                    s.geo := kind == "section" ? {preset: "pie", numbers: numbers} : kind == "cut" ? {preset: "chord", numbers: numbers} : kind == "arc" ? {preset: "arc", numbers: numbers} : {preset: "ellipse", numbers: {}}
+                }
+                case "draw:regular-polygon" {
+                    alloc star := r.get("draw:concave", "false") == "true"
+                    s.geo := {steps: odg.regular(r.int("draw:corners", 5), star, odt.part(r.get("draw:sharpness", "50%")) ?? 0.5), w: 100.0, h: 100.0, v: words.number()}
+                }
+                case "draw:polygon", "draw:polyline", "draw:path" {
+                    alloc v := odg.view(r.get("svg:viewBox", ""), p.w, p.h)
+                    alloc steps := name == "draw:path" ? odg.outline(r.get("svg:d", ""), v) : odg.corners(r.get("draw:points", ""), v, name == "draw:polygon")
+                    alloc closed := false
+                    for one in steps { if one[0] == "Z" { closed := true } }
+                    s.geo := {steps: steps, w: v[2], h: v[3], v: words.number(), filled: closed, even: true}
+                }
+                case "draw:caption" {
+                    alloc [x, y] := [points(r.get("draw:caption-point-x", ""), 0.0), points(r.get("draw:caption-point-y", ""), 0.0)]
+                    s.geo := {preset: "borderCallout1", numbers: {adj1: 0.0, adj2: x < p.w / 2 ? 0.0 : 100000.0, adj3: p.h == 0 ? 0.0 : y / p.h * 100000, adj4: p.w == 0 ? 0.0 : x / p.w * 100000}}
+                }
+                else { s.geo := {preset: "rect", numbers: {}} }
+            }
+        }
+        s.place := p
+        r.kids(proc(name) {
+            if name in TEXTS { self.text(r, name, blocks, c) } elif name == "draw:enhanced-geometry" { self.enhanced(r, s) } else { self.about_shape(r, name, s) }
+        })
+        self.dress(s, look.more, "solid", r)
+        if s.kind == "line" {
+            s.fill := none
+            if length(blocks) > 0 and model.text_in(blocks) != "" { self.loses("line text") }
+            return s
+        }
+        alloc box := self.box_of(look.more, false)
+        if has_key(s, "bend") {
+            box.bend := s.bend[0]
+            box.bend_by := s.bend[1]
+        }
+        if has_key(s, "text_turn") { box.turn := s.text_turn }
+        s.text := {blocks: length(blocks) == 0 ? [words.para([], "1")] : blocks, box: box, levels: self.levels_of(look, c.text, "")}
+        if has_key(s, "bend") {
+            # there the letters look as the shape does
+            alloc l := {fill: s.fill.kind in ["none", "solid"] ? none : s.fill, ink: s.fill.kind == "solid" ? s.fill.tint : s.fill.kind == "gradient" ? s.fill.stops[length(s.fill.stops) // 2][1] : {rgb: 0, change: [["alpha", s.fill.kind == "none" ? 0.0 : 1.0]]}, edge: s.line.fill.kind == "none" ? none : s.line}
+            s.text.blocks := [b.kind == "para" ? words.with(b, {runs: [[run[0], words.changed(run[1], l)] for run in b.runs]}) : b for b in blocks]
+            s.fill := model.NONE
+            s.line := {fill: model.NONE}
+        }
+        # there an arc is a line only
+        if has_key(s.geo, "preset") and s.geo.preset == "arc" { s.fill := model.NONE }
+        for k in ["bend", "text_turn"] { if has_key(s, k) { dict_delete(s, k) } }
+        return s
+    }
+    proc enhanced(r, s) {
+        alloc type := r.get("draw:type", "")
+        alloc numbers := [curves.number(x) for x in str.split(str.replace_all(r.get("draw:modifiers", ""), ",", " "), " ") if x != ""]
+        alloc turned := r.get("draw:text-rotate-angle", "")
+        if turned != "" { s.text_turn := (720 - curves.number(turned)) % 360 }
+        alloc mirror := [r.get("draw:mirror-horizontal", "false") == "true", r.get("draw:mirror-vertical", "false") == "true"]
+        # what is seen in a mirror is turned the other way there
+        if mirror[0] != mirror[1] { s.place.turn := (360 - s.place.turn) % 360 }
+        if r.get("draw:text-path", "false") == "true" and has_key(odg.BENDS, type) {
+            alloc name := odg.BENDS[type]
+            s.bend := [name, odg.bend_by(name, numbers)]
+            s.geo := {preset: "rect", numbers: {}}
+            r.skip()
+            return none
+        }
+        if r.get("draw:extrusion", "false") == "true" { self.loses("depth") }
+        alloc known := str.starts_with(type, "ooxml-") ? type[6:] : has_key(odg.SAME, type) ? odg.SAME[type] : ""
+        if known != "" and geometry.is_known(known) {
+            alloc order := geometry.read(geometry.recipe_of(known)).order
+            alloc said := {}
+            if str.starts_with(type, "ooxml-") { for k, v in numbers { if k < length(order) { said[order[k]] := v } } }
+            s.geo := {preset: known, numbers: said}
+            if mirror[0] { s.place.flip_x := not s.place.flip_x }
+            if mirror[1] { s.place.flip_y := not s.place.flip_y }
+            r.skip()
+            return none
+        }
+        alloc odf := {
+            v: words.number(), type: type, view: odg.view(r.get("svg:viewBox", ""), 21600.0, 21600.0), path: r.get("draw:enhanced-path", ""), sums: {}, areas: r.get("draw:text-areas", ""),
+            stretch: [r.has("draw:path-stretchpoint-x") ? curves.number(r.get("draw:path-stretchpoint-x", "")) : none, r.has("draw:path-stretchpoint-y") ? curves.number(r.get("draw:path-stretchpoint-y", "")) : none],
+            handles: [], sites: r.get("draw:glue-points", ""), sizes: r.get("drawooo:sub-view-size", ""), mirror: mirror
+        }
+        r.kids(proc(name) {
+            if name == "draw:equation" { odf.sums[r.get("draw:name", "")] := r.get("draw:formula", "") } elif name == "draw:handle" {
+                append(odf.handles, {
+                    at: r.get("draw:handle-position", ""), polar: r.get("draw:handle-polar", ""), xs: [r.get("draw:handle-range-x-minimum", ""), r.get("draw:handle-range-x-maximum", "")],
+                    ys: [r.get("draw:handle-range-y-minimum", ""), r.get("draw:handle-range-y-maximum", "")], radius: [r.get("draw:handle-radius-range-minimum", ""), r.get("draw:handle-radius-range-maximum", "")],
+                    more: {k: v for k, v in r.notes() if k != "draw:handle-position"}
+                })
+            }
+        })
+        alloc shades := odg.shades(type)
+        if shades != none { odf.shades := shades }
+        s.geo := {odf: odf, numbers: {f"{k}": v for k, v in numbers}}
+        return none
+    }
+
+    # --- text ---
+
+    # A paragraph or a list, into `out`. c: see context().
+    proc text(r, name, out, c) {
+        if name != "text:list" { return self.para(r, out, c) }
+        alloc id := r.get("text:style-name", "")
+        alloc inner := {**c, deep: c.deep + 1}
+        if has_key(self.lists_of, id) { inner.signs := self.lists_of[id] }
+        if inner.deep > 40 {
+            r.skip()
+            return none
+        }
+        r.kids(proc(name) {
+            if not (name in ["text:list-item", "text:list-header"]) { return none }
+            alloc here := {**inner, header: name == "text:list-header"}
+            r.kids(proc(name) { if name in TEXTS {
+                self.text(r, name, out, here)
+                # a second paragraph of an item has no sign
+                if name != "text:list" { here := {**here, header: true} }
+            } })
+        })
+        return none
+    }
+    proc para(r, out, c) {
+        alloc got := self.together([*self.chain_of("paragraph", r.get("text:style-name", "")), *c.text], c.size)
+        alloc own := self.together(self.chain_of("paragraph", r.get("text:style-name", "")), c.size)
+        alloc k := within(c.deep, 1, 9) - 1
+        alloc b := self.new_builder()
+        b.looks := {**own.looks}
+        b.size := has_key(got.looks, "size") ? got.looks.size : c.size
+        b.gone := false
+        alloc bare := c.header or r.get("text:enable-numbering", "true") == "false"
+        self.content(r, b)
+        alloc shape := self.shape_of(own.shape)
+        alloc [left, first] := [has_key(shape, "left") ? shape.left : c.margins[k][0], has_key(shape, "first") ? shape.first : c.margins[k][1]]
+        alloc sign := c.deep == 0 or c.signs == none ? none : c.signs[k]
+        alloc stands := self.signed(sign, left, first)
+        if bare { stands := {sign: {kind: "none"}, left: stands.left, first: sign == none ? first : first} }
+        # only what is different from what the level says
+        alloc around := c.outline == none ? {sign: {kind: "none"}, left: 0.0, first: 0.0} : c.outline[k].shape
+        for key, v in stands { if has_key(around, key) and alike(around[key], v) { if has_key(shape, key) { dict_delete(shape, key) } } else { shape[key] := v } }
+        alloc mark := length(b.text) == 0 and b.end != none ? b.end : b.looks
+        append(out, words.new_para(b.text, b.runs, f"{k + 1}", words.shape(shape), none, words.looks(self.looks_of(mark))))
+        return none
+    }
+    proc one_inline(r, name, b) {
+        match name {
+            case "text:span" {
+                alloc before := b.looks
+                alloc got := self.together(self.chain_of("text", r.get("text:style-name", "")), b.size)
+                b.looks := {**b.looks, **got.looks}
+                self.content(r, b)
+                if length(b.text) == 0 and b.end == none { b.end := b.looks }
+                b.looks := before
+            }
+            case "text:a" {
+                alloc before := b.looks
+                alloc to := r.get("xlink:href", "")
+                if to != "" { b.looks := {**b.looks, link: self.goes(to)} }
+                self.content(r, b)
+                b.looks := before
+            }
+            case "presentation:footer", "presentation:header", "presentation:date-time" { self.put_thing(b, {kind: "field", what: name[13:], says: "", code: ""}) }
+            case "text:date", "text:time" {
+                alloc fixed := r.get("text:fixed", "false") == "true"
+                alloc says := r.whole()
+                if fixed { self.words(b, says) } else { self.put_thing(b, {kind: "field", what: "date", says: says, code: name == "text:date" ? "datetime1" : "datetime10"}) }
+            }
+            case "text:list", "text:p" { self.content(r, b) }
+            else { super.one_inline(r, name, b) }
+        }
+        return none
+    }
+    proc add(b, list) {
+        if length(list) == 0 { return none }
+        alloc l := words.looks(self.looks_of(b.looks))
+        alloc n := length(b.runs)
+        for c in list { append(b.text, c) }
+        if n > 0 and b.runs[n - 1][1].id == l.id { b.runs[n - 1][0] := length(b.text) } else { append(b.runs, [length(b.text), l]) }
+        return none
+    }
+    proc put_thing(b, t) {
+        append(b.text, words.THING)
+        append(b.runs, [length(b.text), words.looks({**self.looks_of(b.looks), thing: t})])
+        b.blank := false
+        return none
+    }
+
+    # --- tables ---
+
+    # <table:table>: {table, look}
+    proc grid(r, around) {
+        alloc widths := []
+        alloc highs := []
+        alloc rows := []
+        alloc look := {id: "", first_row: false, last_row: false, first_col: false, last_col: false, bands: false, band_cols: false, fill: none}
+        for [name, key] in [["table:use-first-row-styles", "first_row"], ["table:use-last-row-styles", "last_row"], ["table:use-first-column-styles", "first_col"], ["table:use-last-column-styles", "last_col"], ["table:use-banding-rows-styles", "bands"], ["table:use-banding-columns-styles", "band_cols"]] { look[key] := r.get(name, "false") == "true" }
+        alloc parts := has_key(self.templates, r.get("table:template-name", "")) ? self.templates[r.get("table:template-name", "")] : {}
+        alloc columns := []                      # the style of cells in each
+        proc sized(family, id, name) {
+            alloc m := self.together(self.chain_of(family, id), 18.0).more
+            return has_key(m, name) ? points(m[name], 0.0) : 0.0
+        }
+        proc part(r, name) {
+            match name {
+                case "table:table-columns", "table:table-header-columns", "table:table-column-group", "table:table-rows", "table:table-header-rows", "table:table-row-group" { r.kids(proc(name) { part(r, name) }) }
+                case "table:table-column" {
+                    for _ in 0..within(r.int("table:number-columns-repeated", 1), 1, 1000) {
+                        if length(widths) >= 1000 { break }
+                        append(widths, sized("table-column", r.get("table:style-name", ""), "style:column-width"))
+                        append(columns, r.get("table:default-cell-style-name", ""))
+                    }
+                }
+                case "table:table-row" {
+                    alloc style := r.get("table:style-name", "")
+                    alloc usual := r.get("table:default-cell-style-name", "")
+                    alloc times := within(r.int("table:number-rows-repeated", 1), 1, 100)
+                    alloc list := []
+                    r.kids(proc(name) {
+                        if not (name in ["table:table-cell", "table:covered-table-cell"]) { return none }
+                        alloc c := {
+                            covered: name == "table:covered-table-cell", style: r.get("table:style-name", usual), across: within(r.int("table:number-columns-spanned", 1), 1, 1000), down: within(r.int("table:number-rows-spanned", 1), 1, 10000), blocks: []
+                        }
+                        alloc n := within(r.int("table:number-columns-repeated", 1), 1, 1000)
+                        c.read := self.cell_text(r, c, length(list) < length(columns) ? columns[length(list)] : "", parts, around)
+                        for _ in 0..n { append(list, c) }
+                    })
+                    for _ in 0..times {
+                        append(rows, list)
+                        alloc h := sized("table-row", style, "style:row-height")
+                        append(highs, h > 0 ? h : sized("table-row", style, "style:min-row-height"))
+                    }
+                }
+                else { }
+            }
+            return none
+        }
+        r.kids(proc(name) { part(r, name) })
+        alloc n := length(widths)
+        for list in rows { if length(list) > n { n := length(list) } }
+        if n == 0 { n := 1 }
+        loop length(widths) < n { append(widths, 0.0) }
+        widths := [w > 0 ? w : 72.0 for w in widths]
+        alloc out := []
+        alloc open := {}                         # column -> [rows that go on, how wide]
+        for i, list in rows {
+            alloc cells := []
+            alloc x := 0
+            loop x < n {
+                alloc at := f"{x}"
+                alloc c := x < length(list) ? list[x] : none
+                if has_key(open, at) and open[at][0] > 0 {
+                    # from above
+                    alloc one := words.cell([words.para([], "1")])
+                    one.down := 0
+                    one.span := open[at][1]
+                    open[at][0] -= 1
+                    append(cells, one)
+                    x += one.span
+                    continue
+                }
+                if c == none or c.covered {
+                    append(cells, words.cell([words.para([], "1")]))
+                    x += 1
+                    continue
+                }
+                alloc wide := c.across > n - x ? n - x : c.across
+                alloc one := self.styled_cell(c, parts, look, i, length(rows), x, n, length(columns) > x ? columns[x] : "")
+                one.span := wide
+                if c.down > 1 { open[at] := [(c.down > length(rows) - i ? length(rows) - i : c.down) - 1, wide] }
+                append(cells, one)
+                x += wide
+            }
+            append(out, {**words.row(cells), high: highs[i]})
+        }
+        if length(out) == 0 { append(out, words.row([words.cell([words.para([], "1")]) for _ in 0..n])) }
+        alloc t := {**words.table(widths, out), pads: tables.PADS}
+        tables.mend(t)
+        # all that it says is in the cells now
+        return {table: t, look: {**look, id: ""}}
+    }
+    proc cell_text(r, c, column, parts, around) {
+        alloc id := c.style != "" ? c.style : column
+        alloc look := self.looks_like("table-cell", id, "")
+        alloc context := {**self.context(r, look, ""), text: []}
+        r.kids(proc(name) { if name in TEXTS { self.text(r, name, c.blocks, context) } })
+        return none
+    }
+    # The part of a template that a cell belongs to, and then its own style.
+    proc styled_cell(c, parts, look, y, rows, x, columns, column) {
+        alloc names := []
+        proc has(name) {
+            if has_key(parts, name) and parts[name] != "" { append(names, parts[name]) }
+            return none
+        }
+        has("table:body")
+        alloc [top, left] := [look.first_row ? 1 : 0, look.first_col ? 1 : 0]
+        if look.band_cols { has((x - left) % 2 == 0 ? "table:odd-columns" : "table:even-columns") }
+        if look.bands { has((y - top) % 2 == 0 ? "table:odd-rows" : "table:even-rows") }
+        if look.last_col and x + c.across == columns { has("table:last-column") }
+        if look.first_col and x == 0 { has("table:first-column") }
+        if look.last_row and y + c.down == rows { has("table:last-row") }
+        if look.first_row and y == 0 { has("table:first-row") }
+        alloc list := []
+        for id in [column, c.style] { if id != "" and (id != column or c.style == "") { for s in self.chain_of("table-cell", id) { append(list, s) } } }
+        for k in 0..length(names) { for s in self.chain_of("table-cell", names[length(names) - 1 - k]) { append(list, s) } }
+        alloc got := self.together(list, 18.0)
+        alloc m := got.more
+        proc get(name, other) { return has_key(m, name) ? m[name] : other }
+        alloc out := words.cell(length(c.blocks) == 0 ? [words.para([], "1")] : c.blocks)
+        out.fill := has_key(m, "draw:fill") ? self.fill(m, 100.0, 20.0, "none") : odt.color_of(get("fo:background-color", ""), none) == none ? model.NONE : {kind: "solid", tint: tints.plain(odt.color_of(m["fo:background-color"], 0))}
+        out.lines := {}
+        for side in ["left", "right", "top", "bottom"] {
+            alloc e := odt.edge(get("fo:border-" + side, get("fo:border", none)), 0.0)
+            if e != none { out.lines[side] := e[0] <= 0 ? tables.NO_LINE : {w: e[0], fill: {kind: "solid", tint: tints.plain(e[1])}, dash: e[2] == "dotted" ? "sysDot" : e[2] == "dashed" ? "dash" : "solid"} }
+        }
+        alloc all := get("fo:padding", "")
+        alloc pads := [within(points(get("fo:padding-" + side, all), other), 0.0, 500.0) for [side, other] in [["top", 3.6], ["right", 7.2], ["bottom", 3.6], ["left", 7.2]]]
+        if pads != tables.PADS { out.pads := pads }
+        alloc stand := get("draw:textarea-vertical-align", get("style:vertical-align", "top"))
+        out.stand := stand == "middle" ? "center" : stand == "bottom" ? "bottom" : "top"
+        alloc turned := (int(curves.number(get("style:rotation-angle", "0"))) % 360 + 360) % 360
+        if turned == 270 { out.way := "vert" } elif turned == 90 { out.way := "vert270" } elif get("style:writing-mode", "lr-tb") in ["tb-rl", "tb"] { out.way := "eaVert" }
+        # letters look as their cell says
+        alloc looks := self.looks_of(got.looks)
+        alloc shape := self.shape_of(got.shape)
+        if length(looks) > 0 or length(shape) > 0 {
+            out.blocks := [b.kind != "para" ? b : words.with(b, {
+                runs: [[run[0], words.looks({**looks, **run[1]})] for run in b.runs], mark: words.looks({**looks, **words.without_id(b.mark)}), shape: words.shape({**shape, **words.without_id(b.shape)})
+            }) for b in out.blocks]
+        }
+        return out
+    }
+}
+
+# --- small things -------------------------------------------------------------------------------------------------
+
+# The font for signs of LibreOffice has some at places that no other font knows.
+proc bullet_of(c) {
+    alloc known := {"\uE00A": "▪", "\uE00C": "◆"}
+    return has_key(known, c) ? known[c] : c >= "\uE000" and c <= "\uEFFF" ? "•" : c
+}
+proc tints_of(colors) { return {**colors, map: tints.MAP, own: none} }
+proc odg_degrees(s) { return str.ends_with(s, "deg") or str.ends_with(s, "rad") ? odg.angle(s) : curves.number(s) }
+proc alike(a, b) {
+    if type_of(a) == 3 or type_of(b) == 3 { return type_of(a) in [2, 3] and type_of(b) in [2, 3] and abs(a - b) < 0.05 }
+    return a == b
+}
+proc box_around(steps) {
+    alloc b := none
+    for s in steps {
+        for k in 0..length(s) // 2 {
+            alloc [x, y] := [s[2 * k + 1], s[2 * k + 2]]
+            b := b == none ? [x, y, x, y] : [x < b[0] ? x : b[0], y < b[1] ? y : b[1], x > b[2] ? x : b[2], y > b[3] ? y : b[3]]
+        }
+    }
+    return b
+}
+# How PowerPoint calls a number that is written this way.
+proc number_sign(format, before, behind, start) {
+    alloc kind := format == "1" ? "arabic" : format == "a" ? "alphaLc" : format == "A" ? "alphaUc" : format == "i" ? "romanLc" : format == "I" ? "romanUc" : ""
+    if format == "" { return {kind: "none"} }
+    if kind == "" {
+        alloc name := has_key(odt.NUMBERS, format) ? odt.NUMBERS[format] : ""
+        return {kind: "number", how: name == "decimalEnclosedCircle" ? "circleNumDbPlain" : name == "chineseCounting" ? "ea1ChsPeriod" : str.starts_with(name, "hebrew") ? "hebrew2Minus" : str.starts_with(name, "thai") ? "thaiNumPeriod" : str.starts_with(name, "hindi") ? "hindiNumPeriod" : "arabicPeriod", start: start}
+    }
+    alloc how := str.trim(before) == "(" and str.trim(behind) == ")" ? "ParenBoth" : str.starts_with(str.trim(behind), ")") ? "ParenR" : str.trim(behind) == "." ? "Period" : kind == "arabic" ? "Plain" : "Period"
+    return {kind: "number", how: kind + how, start: start}
+}
+# The pattern of PowerPoint that is most like these lines.
+proc hatched(h) {
+    alloc a := (h.angle % 180 + 180) % 180
+    alloc wide := h.gap > 6
+    if h.style in ["double", "triple"] { return abs(a % 90 - 45) < 23 ? (wide ? "openDmnd" : "diagCross") : wide ? "lgGrid" : "smGrid" }
+    if a < 23 or a >= 157 { return wide ? "horz" : "ltHorz" }
+    if a < 68 { return wide ? "wdUpDiag" : "ltUpDiag" }
+    if a < 113 { return wide ? "vert" : "ltVert" }
+    return wide ? "wdDnDiag" : "ltDnDiag"
+}
+# Dots and gaps as parts of the width of the line.
+proc dashed(d, w) {
+    proc size(name, other) {
+        alloc s := has_key(d, name) ? d[name] : ""
+        if s == "" { return other }
+        alloc p := odt.part(s)
+        alloc v := p != none ? p : points(s, w * other) / w
+        return v < 0.05 ? other : v
+    }
+    alloc round := has_key(d, "draw:style") and d["draw:style"] == "round"
+    alloc gap := size("draw:distance", 1.0)
+    alloc out := []
+    for k in ["1", "2"] {
+        alloc many := has_key(d, "draw:dots" + k) ? int(curves.number(d["draw:dots" + k])) : 0
+        for _ in 0..within(many, 0, 20) {
+            append(out, size("draw:dots" + k + "-length", 1.0))
+            append(out, gap)
+        }
+    }
+    return length(out) == 0 ? "solid" : out
+}
+# "PT0H0M5S", "2.5s" as milliseconds
+proc seconds(s) {
+    alloc out := 0.0
+    alloc n := ""
+    for i in 0..length(s) {
+        alloc c := s[i]
+        if c >= "0" and c <= "9" or c == "." { n := n + c } else {
+            if n != "" { out += curves.number(n) * (c == "H" ? 3600 : c == "M" ? 60 : 1) }
+            n := ""
+        }
+    }
+    if n != "" { out += curves.number(n) }
+    return int(out * 1000)
+}

@@ -1,0 +1,652 @@
+;;;omg
+
+# tools/apps/slides/odc.omg: a chart of an ODF document as a chart of charts.omg
+#
+#     alloc chart := odc.read(r, d)            # r stands at <office:chart>, d is the Reader of odp.omg for this chart
+#
+# ISO 26300-1, chapter 11. A chart is a document of its own in the folder of the presentation, with a table of its
+# values in it, and its rows say which cells of that table are theirs.
+
+import "std/str" as str
+import "../../lib/utf8.omg" as utf8
+import "../../lib/xml.omg" as xml
+import "../writer/odt.omg" as odt
+import "tints.omg" as tints
+
+alloc KINDS := {"chart:bar": "bar", "chart:line": "line", "chart:area": "area", "chart:circle": "pie", "chart:ring": "ring", "chart:scatter": "scatter", "chart:bubble": "bubble", "chart:radar": "radar", "chart:filled-radar": "radar", "chart:stock": "stock"}
+# What rows look like that say nothing, as in LibreOffice.
+alloc COLORS := [0x004586, 0xFF420E, 0xFFD320, 0x579D1C, 0x7E0021, 0x83CAFF, 0x314004, 0xAECF00, 0x4B1F6F, 0xFF950E, 0xC5000B, 0x0084D1]
+alloc SIGNS := ["square", "diamond", "down", "triangle", "right", "left", "bow", "glass", "circle", "star", "x", "plus", "asterisk", "dash", "bar"]
+alloc NAMES := {
+    square: "square", diamond: "diamond", "arrow-down": "down", "arrow-up": "triangle", "arrow-right": "right", "arrow-left": "left", "bow-tie": "bow", hourglass: "glass", circle: "circle", star: "star", x: "x", plus: "plus",
+    asterisk: "asterisk", "horizontal-bar": "dash", "vertical-bar": "bar"
+}
+alloc PLACES := {center: "ctr", top: "t", right: "r", left: "l", bottom: "b", inside: "inEnd", outside: "outEnd", "near-origin": "inBase", "avoid-overlap": "bestFit", "top-left": "t", "top-right": "t", "bottom-left": "b", "bottom-right": "b"}
+alloc MOST := 40000                              # cells in a line of the table
+
+proc points(s, other) { return odt.points(s, other) }
+proc number(s, other) {
+    if s == none { return other }
+    try { return float(s) } except e { return other }
+}
+proc solid(c) { return {kind: "solid", tint: tints.plain(c)} }
+
+# --- how numbers are written ------------------------------------------------------------------------------------
+
+# <number:number-style> and those like it as [code, [[condition, name of a style]...]].
+proc code_of(r, name) {
+    alloc out := {s: "", maps: [], plain: true}
+    proc more(s) {
+        out.s := out.s + s
+        out.plain := false
+        return none
+    }
+    proc long(one, two) { return r.get("number:style", "short") == "long" ? two : one }
+    r.kids(proc(name) {
+        match name {
+            case "number:number", "number:scientific-number", "number:fraction" {
+                alloc whole := r.int("number:min-integer-digits", 1)
+                alloc s := str.repeat("0", whole < 0 ? 0 : whole > 20 ? 20 : whole)
+                if r.get("number:grouping", "false") == "true" { s := length(s) < 4 ? "#,##0"[:5 - (length(s) < 1 ? 1 : length(s))] + s : s[:-3] + "," + s[-3:] }
+                if s == "" { s := "#" }
+                if name == "number:fraction" { return more(s + " " + str.repeat("?", r.int("number:min-numerator-digits", 1) % 10) + "/" + str.repeat("?", r.int("number:min-denominator-digits", 1) % 10)) }
+                alloc places := r.int("number:decimal-places", -1)
+                if places < 0 and name == "number:number" and whole == 1 and r.get("number:grouping", "false") != "true" {
+                    out.s := out.s + "General"
+                    return none
+                }
+                alloc sure := r.int("number:min-decimal-places", r.int("loext:min-decimal-places", places))
+                places := places > 20 ? 20 : places
+                if places > 0 { s := s + "." + str.repeat("0", sure < 0 ? 0 : sure > places ? places : sure) + str.repeat("#", sure > places ? 0 : places - (sure < 0 ? 0 : sure)) }
+                alloc by := number(r.get("number:display-factor", "1"), 1.0)
+                loop by >= 1000 {
+                    s := s + ","
+                    by := by / 1000
+                }
+                if name == "number:scientific-number" { s := s + "E+" + str.repeat("0", within(r.int("number:min-exponent-digits", 2), 1, 5)) }
+                more(s)
+            }
+            case "number:text" {
+                alloc s := r.whole()
+                if s == "" { return none }
+                if s in ["%", " ", "-", "/", ":", "."] { more(s) } elif str.ends_with(s, "%") and not str.contains(s, "\"") { more(length(s) == 1 ? "%" : "\"" + s[:-1] + "\"%") } else { more("\"" + str.replace_all(s, "\"", "") + "\"") }
+            }
+            case "number:currency-symbol" { more("\"" + str.replace_all(r.whole(), "\"", "") + "\"") }
+            case "number:text-content" { more("@") }
+            case "number:year" { more(long("yy", "yyyy")) }
+            case "number:month" { more(r.get("number:textual", "false") == "true" ? long("mmm", "mmmm") : long("m", "mm")) }
+            case "number:day" { more(long("d", "dd")) }
+            case "number:day-of-week" { more(long("ddd", "dddd")) }
+            case "number:hours" { more(long("h", "hh")) }
+            case "number:minutes" { more(long("m", "mm")) }
+            case "number:seconds" { more(long("s", "ss")) }
+            case "number:am-pm" { more("AM/PM") }
+            case "style:map" { append(out.maps, [r.get("style:condition", ""), r.get("style:apply-style-name", "")]) }
+            else { }
+        }
+    })
+    return [out.s == "" ? "General" : out.s, out.maps]
+}
+proc within(v, least, most) { return v < least ? least : v > most ? most : v }
+# The whole code of a style with those that it uses for some values.
+proc format_of(d, name) {
+    if not has_key(d.formats, name) { return none }
+    alloc [code, maps] := d.formats[name]
+    alloc of := {}
+    for [when, other] in maps { if has_key(d.formats, other) { of[str.replace_all(str.replace_all(when, " ", ""), "value()", "")] := d.formats[other][0] } }
+    proc get(sign) { return has_key(of, sign) ? of[sign] : none }
+    if length(of) == 0 { return code }
+    # "above; below; nothing; text"
+    if get(">0") != none and get("<0") != none { return f"{get(">0")};{get("<0")};{get("=0") ?? code}" + (get("=0") != none ? ";" + code : "") }
+    if get(">=0") != none { return f"{get(">=0")};{code}" }
+    if get(">0") != none { return f"{get(">0")};{code}" }
+    if get("<0") != none { return f"{code};{get("<0")}" }
+    return code
+}
+
+# --- the table -------------------------------------------------------------------------------------------------
+
+# <table:table> as rows of [value, text], and which of them are heads.
+proc table_in(r) {
+    alloc out := {name: r.get("table:name", ""), rows: [], heads: 0, columns: 0}
+    alloc head := false
+    proc line(r) {
+        alloc cells := []
+        alloc times := r.int("table:number-rows-repeated", 1)
+        r.kids(proc(name) {
+            if name != "table:table-cell" and name != "table:covered-table-cell" { return none }
+            alloc many := within(r.int("table:number-columns-repeated", 1), 1, MOST)
+            alloc type := r.get("office:value-type", "")
+            alloc v := type in ["float", "percentage", "currency"] ? number(r.get("office:value", ""), none) : none
+            # one that is not a number is not there
+            if v != none and v != v { v := none }
+            alloc texts := []
+            # several names in one place: the nearest to the axis is the last
+            alloc many_names := []
+            r.kids(proc(name) {
+                if name == "text:p" { append(texts, r.whole()) } elif name == "text:list" { r.kids(proc(name) { append(many_names, r.whole()) }) } else { r.skip() }
+            })
+            for _ in 0..many { if length(cells) < MOST { append(cells, [v, list_join(texts, " "), many_names]) } }
+        })
+        for _ in 0..within(times, 1, MOST) { if length(out.rows) < MOST {
+            append(out.rows, cells)
+            if head { out.heads += 1 }
+        } }
+        return none
+    }
+    proc inside(name) {
+        match name {
+            case "table:table-row" { line(r) }
+            case "table:table-header-rows" {
+                head := true
+                r.kids(inside)
+                head := false
+            }
+            case "table:table-rows", "table:table-row-group" { r.kids(inside) }
+            case "table:table-header-columns" { r.kids(proc(name) { out.columns += name == "table:table-column" ? within(r.int("table:number-columns-repeated", 1), 1, 100) : 0 }) }
+            else { }
+        }
+        return none
+    }
+    r.kids(inside)
+    return out
+}
+# "local-table.$B$2:.$B$5" as [column, row, column, row], or none when that is another table.
+proc cells_of(said, table) {
+    alloc s := str.replace_all(said, "$", "")
+    if s == "" { return none }
+    alloc ends := []
+    for part in str.split(s, ":") {
+        alloc dot := str.last_index_of(part, ".")
+        if dot > 0 and str.replace_all(part[:dot], "'", "") != table.name { return none }
+        alloc at := part[dot + 1:]
+        alloc column := 0
+        alloc k := 0
+        loop k < length(at) and str.to_upper(at[k]) >= "A" and str.to_upper(at[k]) <= "Z" and k < 4 {
+            column := column * 26 + ascii(str.to_upper(at[k])) - 64
+            k += 1
+        }
+        alloc row := 0
+        try { row := int(at[k:]) } except e { return none }
+        if column < 1 or row < 1 { return none }
+        append(ends, [column - 1, row - 1])
+    }
+    return [*ends[0], *ends[-1]]
+}
+proc cells_at(table, box) {
+    alloc out := []
+    for y in box[1]..box[3] + 1 { for x in box[0]..box[2] + 1 {
+        if length(out) >= MOST { return out }
+        append(out, y < length(table.rows) and x < length(table.rows[y]) ? table.rows[y][x] : [none, "", []])
+    } }
+    return out
+}
+
+# --- the chart -------------------------------------------------------------------------------------------------
+
+class Chart {
+    proc init(d) {
+        self.d := d
+        self.w := 1.0
+        self.h := 1.0
+        self.table := {name: "", rows: [], heads: 0, columns: 0}
+        self.next := 1                           # the row of the table that is used when nobody says which
+        self.over := {}
+    }
+    # All that the style with this name says: {more, looks, format}.
+    proc style(name) {
+        alloc list := self.d.chain_of("chart", name)
+        alloc out := {**self.d.together(list, 10.0), data: "", share: ""}
+        for k in 0..length(list) {
+            alloc s := list[length(list) - 1 - k]
+            if s.data != "" { out.data := s.data }
+            if s.share != "" { out.share := s.share }
+        }
+        return out
+    }
+    # Fill and line as charts.omg has them. fill, line: what it is when nothing is said, "solid" or "none".
+    proc look(more, fill, line) {
+        alloc f := self.d.fill(more, self.w, self.h, fill)
+        return {fill: f, line: self.d.line(more, line)}
+    }
+    proc looks(s) {
+        alloc out := self.d.looks_of(s.looks)
+        for k in ["link", "lang", "east"] { if has_key(out, k) { dict_delete(out, k) } }
+        return out
+    }
+    proc place(r, w, h, inner) {
+        return {
+            inner: inner, x: points(r.get("svg:x", ""), 0.0) / self.w, y: points(r.get("svg:y", ""), 0.0) / self.h, w: points(r.get("svg:width", ""), 0.0) / self.w, h: points(r.get("svg:height", ""), 0.0) / self.h,
+            edge_x: true, edge_y: true, edge_w: false, edge_h: false
+        }
+    }
+    proc turn(more, other) {
+        if not has_key(more, "style:rotation-angle") { return other }
+        # against the clock there
+        alloc a := (0 - number(more["style:rotation-angle"], 0.0)) % 360
+        return a > 180 ? a - 360 : a
+    }
+    proc title(r) {
+        alloc s := self.style(r.get("chart:style-name", ""))
+        alloc own := r.has("svg:x") and not (has_key(s.more, "chart:auto-position") and s.more["chart:auto-position"] == "true")
+        alloc out := {text: [], looks: {bold: false, **self.looks(s)}, turn: self.turn(s.more, none), layout: own ? self.place(r, 0.0, 0.0, false) : none, over: false, look: self.look(s.more, "none", "none"), own: true}
+        r.kids(proc(name) { if name == "text:p" { for line in str.split(r.whole(), "\n") { append(out.text, line) } } })
+        return length(out.text) == 0 ? none : out
+    }
+    proc legend(r) {
+        alloc s := self.style(r.get("chart:style-name", ""))
+        alloc side := r.get("chart:legend-position", "end")
+        alloc own := r.has("svg:x") and not (has_key(s.more, "chart:auto-position") and s.more["chart:auto-position"] == "true")
+        return {
+            side: has_key(SIDES, side) ? SIDES[side] : "r", layout: own ? {**self.place(r, 0.0, 0.0, false), w: 0.0, h: 0.0} : none, over: r.get("loext:overlay", "false") == "true",
+            looks: self.looks(s), look: self.look(s.more, "none", "none"), without: []
+        }
+    }
+    proc values(said, numbers) {
+        alloc box := cells_of(said, self.table)
+        if box == none { return none }
+        alloc list := cells_at(self.table, box)
+        return {list: [numbers ? c[0] : c[1] == "" ? c[0] == none ? none : f"{c[0]}" : c[1] for c in list], format: "", numbers: numbers, upper: [], cells: list}
+    }
+
+    proc read(r) {
+        self.w := points(r.get("svg:width", ""), 0.0)
+        self.h := points(r.get("svg:height", ""), 0.0)
+        if self.w < 1 { self.w := 480.0 }
+        if self.h < 1 { self.h := 270.0 }
+        alloc kind := r.get("chart:class", "chart:bar")
+        alloc s := self.style(r.get("chart:style-name", ""))
+        # what nobody has said is white, and has no line around it
+        if not has_key(s.more, "draw:fill") and not has_key(s.more, "draw:fill-color") { s.more["draw:fill-color"] := "#ffffff" }
+        alloc out := {
+            title: none, untitled: true, legend: none, sets: [], axes: {}, plot: {layout: none, look: none}, look: self.look(s.more, "solid", "none"), letters: {size: 10.0, face: "Liberation Sans", ink: tints.AUTO}, style: 2, gaps: "gap", from_1904: false, map: none,
+            theme: none, table: none, shapes: []
+        }
+        for k, v in self.looks(s) { out.letters[k] := v }
+        alloc plot := none
+        r.kids(proc(name) {
+            match name {
+                case "chart:title" { out.title := self.title(r) }
+                case "chart:subtitle" {
+                    alloc more := self.title(r)
+                    if more != none { if out.title == none { out.title := more } else { out.title.text := [*out.title.text, *more.text] } }
+                }
+                case "chart:legend" { out.legend := self.legend(r) }
+                case "chart:plot-area" { plot := r.tree() }
+                case "chart:data-table", "loext:data-table" {
+                    alloc m := self.style(r.get("chart:style-name", ""))
+                    proc shows(name) { return not has_key(m.more, "loext:" + name) or m.more["loext:" + name] == "true" }
+                    out.table := {across: shows("show-horizontal-border"), down: shows("show-vertical-border"), round: shows("show-outline"), keys: shows("show-keys"), look: self.look(m.more, "none", "solid"), looks: self.looks(m)}
+                }
+                case "table:table" { self.table := table_in(r) }
+                else { }
+            }
+        })
+        # the table comes after what uses it
+        if plot != none { self.plot(plot, out, kind) }
+        return out
+    }
+    proc plot(t, out, kind) {
+        alloc s := self.style(note(t, "chart:style-name", ""))
+        proc says(name) { return has_key(s.more, name) and s.more[name] == "true" }
+        alloc empty := has_key(s.more, "chart:treat-empty-cells") ? s.more["chart:treat-empty-cells"] : kind == "chart:area" ? "use-zero" : "leave-gap"
+        out.gaps := empty == "use-zero" ? "zero" : empty == "ignore" ? "span" : "gap"
+        alloc free := says("chart:auto-position") and says("chart:auto-size")
+        if not free and has_key(t.notes, "svg:width") { out.plot.layout := self.place(Notes(t), 0.0, 0.0, false) }
+        alloc at := {categories: "", axes: {}, rows: []}
+        for one in t.kids {
+            match one.name {
+                case "chartooo:coordinate-region" { if not free { out.plot.layout := self.place(Notes(one), 0.0, 0.0, true) } }
+                case "chart:axis" { self.axis(one, out, at, kind) }
+                case "chart:series" { append(at.rows, one) }
+                case "chart:wall" { out.plot.look := self.look(self.style(note(one, "chart:style-name", "")).more, "none", "none") }
+                case "chart:stock-gain-marker", "chart:stock-loss-marker", "chart:stock-range-line" { self.over[one.name] := self.style(note(one, "chart:style-name", "")).more }
+                else { }
+            }
+        }
+        self.rows(at, out, kind, s)
+        return none
+    }
+    proc axis(t, out, at, kind) {
+        alloc way := note(t, "chart:dimension", "x")
+        if way == "z" { return none }
+        alloc second := str.starts_with(note(t, "chart:name", "primary"), "secondary")
+        alloc id := way + (second ? "2" : "")
+        alloc s := self.style(note(t, "chart:style-name", ""))
+        proc get(name, other) { return has_key(s.more, name) ? s.more[name] : other }
+        proc on(name, other) { return get(name, other ? "true" : "false") == "true" }
+        alloc values := way == "y" or kind in ["chart:scatter", "chart:bubble"]
+        alloc meets := (way == "x" ? "y" : "x") + (second ? "2" : "")
+        alloc a := {
+            id: id, kind: values ? "val" : "cat", side: way == "x" ? "b" : "l", crosses: "autoZero", at: none, meets: meets, off: not on("chart:visible", true), least: number(get("chart:minimum", none), none), most: number(get("chart:maximum", none), none),
+            step: number(get("chart:interval-major", none), none), small: none, backwards: on("chart:reverse-direction", false), log: on("chart:logarithmic", false) ? 10.0 : none, format: format_of(self.d, s.data) ?? "General",
+            linked: on("chart:link-data-style-to-source", s.data == ""), lines: none, thin_lines: none, ticks: ticks(on("chart:tick-marks-major-inner", false), on("chart:tick-marks-major-outer", true)),
+            thin_ticks: ticks(on("chart:tick-marks-minor-inner", false), on("chart:tick-marks-minor-outer", false)), where: "nextTo", look: self.look(s.more, "none", "solid"), looks: self.looks(s), turn: self.turn(s.more, none), title: none, between: true, unit: "", skip: none
+        }
+        alloc parts := number(get("chart:interval-minor-divisor", none), none)
+        if parts != none and parts > 0 and a.step != none { a.small := a.step / parts }
+        if note(t, "chartooo:axis-type", "") == "date" { a.kind := "date" }
+        if not on("chart:display-label", false) { a.where := "none" } else {
+            alloc where := get("chart:axis-label-position", "near-axis")
+            a.where := where == "outside-start" ? "low" : where == "outside-end" ? "high" : where == "near-axis-other-side" ? "other" : "nextTo"
+        }
+        alloc stands := get("chart:axis-position", "")
+        if stands == "end" { a.crosses := "max" } elif stands == "start" { a.crosses := "min" } elif number(stands, none) != none {
+            a.crosses := ""
+            a.at := number(stands, 0.0)
+        }
+        for one in t.kids {
+            match one.name {
+                case "chart:title" { a.title := self.title(Notes(one)) }
+                case "chart:categories" { at.categories := note(one, "table:cell-range-address", "") }
+                case "chart:grid" { a[note(one, "chart:class", "major") == "minor" ? "thin_lines" : "lines"] := self.look(self.style(note(one, "chart:style-name", "")).more, "none", "solid") }
+                else { }
+            }
+        }
+        at.axes[id] := s
+        out.axes[id] := a
+        return none
+    }
+    proc rows(at, out, chart_kind, whole) {
+        proc said(m, name, other) { return has_key(m, name) ? m[name] : other }
+        alloc names := at.categories == "" ? none : self.values(at.categories, false)
+        if names == none and length(self.table.rows) > self.table.heads and self.table.columns > 0 {
+            names := self.values(f"A{self.table.heads + 1}:A{length(self.table.rows)}", false)
+            if not (at.categories != "" and str.contains(at.categories, ".")) { names := none }
+        }
+        if names != none {
+            # names in several steps, the nearest to the axis first
+            alloc deep := 0
+            for c in names.cells { if length(c[2]) > deep { deep := length(c[2]) } }
+            if deep > 0 {
+                alloc levels := [[k < length(c[2]) and c[2][k] != "" ? c[2][k] : none for c in names.cells] for k in 0..deep]
+                names.list := levels[deep - 1]
+                names.upper := [levels[deep - 2 - k] for k in 0..deep - 1]
+            }
+            dict_delete(names, "cells")
+        }
+        alloc sets := {}
+        alloc across := said(whole.more, "chart:vertical", "false") == "true"
+        alloc piled := said(whole.more, "chart:percentage", "false") == "true" ? "percentStacked" : said(whole.more, "chart:stacked", "false") == "true" ? "stacked" : ""
+        if across { for id in ["x", "x2"] { if has_key(out.axes, id) { out.axes[id].side := "l" } } }
+        if across { for id in ["y", "y2"] { if has_key(out.axes, id) { out.axes[id].side := "b" } } }
+        for id, side in {x2: across ? "r" : "t", y2: across ? "t" : "r"} { if has_key(out.axes, id) { out.axes[id].side := side } }
+        alloc first_x := none
+        alloc first_y := none
+        for n, t in at.rows {
+            alloc class_name := note(t, "chart:class", chart_kind)
+            alloc kind := chart_kind == "chart:stock" and class_name in ["chart:stock", chart_kind] ? "stock" : has_key(KINDS, class_name) ? KINDS[class_name] : "bar"
+            alloc second := note(t, "chart:attached-axis", "") == "secondary-y"
+            alloc key := f"{kind} {second}"
+            if not has_key(sets, key) {
+                alloc y := second and has_key(at.axes, "y2") ? "y2" : "y"
+                # each set needs an axis of names, and that of the second scale is not shown
+                if second and has_key(out.axes, "y2") and not has_key(out.axes, "x2") and has_key(out.axes, "x") {
+                    out.axes.x2 := {**out.axes.x, id: "x2", meets: "y2", off: true, title: none, lines: none, thin_lines: none, crosses: "autoZero", at: none}
+                    out.axes.y2.meets := "x2"
+                }
+                alloc scale := has_key(at.axes, y) ? at.axes[y].more : {}
+                alloc set := {
+                    kind: kind, across: across and kind == "bar", group: kind in ["bar", "area", "line"] ? (piled == "" ? kind == "bar" ? "clustered" : "standard" : piled) : "", rows: [], gap: number(said(scale, "chart:gap-width", "100"), 100.0),
+                    overlap: piled != "" ? 100.0 : number(said(scale, "chart:overlap", "0"), 0.0), colourful: kind in ["pie", "ring"], axes: [y == "y2" ? "x2" : "x", y], angle: (450 - number(said(whole.more, "chart:angle-offset", "90"), 90.0)) % 360,
+                    hole: 50.0, labels: none, smooth: false, signs: true, lines: true, filled: class_name == "chart:filled-radar", scale: 100.0, hilo: none, updown: none, plain: true
+                }
+                if kind in ["pie", "ring"] {
+                    set.against := not (has_key(out.axes, "y") and out.axes.y.backwards)
+                    if number(said(whole.more, "loext:hole-size", ""), none) != none { set.hole := number(whole.more["loext:hole-size"], 50.0) }
+                }
+                if kind == "stock" {
+                    set.hilo := {line: none}
+                    if has_key(self.over, "chart:stock-range-line") { set.hilo := {line: self.d.line(self.over["chart:stock-range-line"], "solid")} }
+                    if said(whole.more, "chart:japanese-candle-stick", "false") == "true" {
+                        proc marker(name, color) {
+                            alloc m := has_key(self.over, name) ? self.over[name] : {}
+                            return self.look(has_key(m, "draw:fill-color") or has_key(m, "draw:fill") ? m : {**m, "draw:fill-color": color}, "solid", "solid")
+                        }
+                        set.updown := {gap: 100.0, up: marker("chart:stock-gain-marker", "#ffffff"), down: marker("chart:stock-loss-marker", "#000000")}
+                    }
+                }
+                sets[key] := set
+                append(out.sets, set)
+            }
+            alloc row := self.row(t, n, sets[key], whole, names)
+            if kind in ["scatter", "bubble"] {
+                # rows without a domain share that of the first one
+                alloc said_ones := [note(one, "table:cell-range-address", "") for one in t.kids if one.name == "chart:domain"]
+                if kind == "scatter" {
+                    alloc x := length(said_ones) > 0 ? self.values(said_ones[0], true) : none
+                    first_x := first_x ?? x
+                    row.across := x ?? first_x
+                } else {
+                    alloc y := length(said_ones) > 0 ? self.values(said_ones[0], true) : none
+                    alloc x := length(said_ones) > 1 ? self.values(said_ones[1], true) : none
+                    first_x := first_x ?? x
+                    first_y := first_y ?? y
+                    row.sizes := row.values
+                    row.values := y ?? first_y ?? row.sizes
+                    row.across := x ?? first_x
+                }
+            }
+            append(sets[key].rows, row)
+        }
+        for set in out.sets { if set.kind == "ring" {
+            # there every row is a slice of all rings, as in the table
+            set.rows := turned(set.rows)
+        } }
+        # what the plot says about labels, and lines in it, counts for all
+        return none
+    }
+    proc row(t, n, set, whole, names) {
+        alloc s := self.style(note(t, "chart:style-name", ""))
+        alloc more := {**{k: v for k, v in whole.more if str.starts_with(k, "chart:")}, **s.more}
+        alloc values := self.values(note(t, "chart:values-cell-range-address", ""), true)
+        if values == none { values := self.next_values(n) }
+        alloc title := self.values(note(t, "chart:label-cell-address", ""), false)
+        alloc name := title == none ? none : list_join([x for x in title.list if x != none], " ")
+        if name == none and n + 1 < (length(self.table.rows) == 0 ? 0 : length(self.table.rows[0])) and self.table.heads > 0 { name := self.table.rows[0][n + 1][1] }
+        alloc lined := set.kind in ["line", "scatter", "radar"] and not set.filled
+        alloc color := self.color_of(more, n)
+        if lined { if not has_key(more, "svg:stroke-color") { more["svg:stroke-color"] := color } } elif not has_key(more, "draw:fill") and not has_key(more, "draw:fill-color") { more["draw:fill-color"] := color }
+        alloc out := {
+            n: n, order: n, name: name, names: names, values: {list: values.list, format: format_of(self.d, s.data) ?? "", numbers: true, upper: []}, across: none, sizes: none, look: self.row_look(more, set, lined), points: {}, sign: none, labels: self.labels(s, more), smooth: none,
+            pull: number(has_key(more, "chart:pie-offset") ? more["chart:pie-offset"] : none, 0.0), trends: [], bars: [], texts: none
+        }
+        alloc bend := has_key(more, "chart:interpolation") ? more["chart:interpolation"] : "none"
+        out.smooth := bend in ["cubic-spline", "b-spline"]
+        if set.kind in ["line", "scatter", "radar", "stock"] { out.sign := set.kind == "stock" ? {kind: "none", size: 5.0, look: none} : self.sign(more, n, out.look) }
+        if set.kind in ["pie", "ring"] and not has_key(s.more, "draw:fill") and not has_key(s.more, "draw:fill-color") {
+            for k in 0..within(length(values.list), 0, 1000) { out.points[f"{k}"] := {look: {fill: solid(COLORS[k % length(COLORS)]), line: none}, pull: none, sign: none} }
+        }
+        if set.kind == "stock" { out.look := {fill: none, line: {fill: {kind: "none"}}} }
+        alloc at := 0
+        for one in t.kids {
+            match one.name {
+                case "chart:data-point" {
+                    alloc many := within(int(number(note(one, "chart:repeated", "1"), 1.0)), 1, MOST)
+                    if has_key(one.notes, "chart:style-name") {
+                        alloc p := self.style(one.notes["chart:style-name"])
+                        alloc all := {**more, **p.more}
+                        alloc look := self.row_look(all, set, lined)
+                        alloc label := self.labels({**p, looks: {**s.looks, **p.looks}, data: p.data == "" ? s.data : p.data, share: p.share == "" ? s.share : p.share}, all)
+                        alloc own := [k for k in one.kids if k.name == "chart:data-label"]
+                        if length(own) > 0 {
+                            alloc lines := []
+                            for q in own[0].kids { if q.name == "text:p" { append(lines, [length(q.kids) == 0 ? q.text : list_join([whole_of(x) for x in q.kids], "")]) } }
+                            if length(lines) > 0 and list_join([l[0] for l in lines], "") != "" {
+                                label := label ?? self.labels(p, {**all, "chart:data-label-number": "value"})
+                                label.text := lines
+                            }
+                        }
+                        for k in 0..within(many, 0, 200) {
+                            out.points[f"{at + k}"] := {look: look, pull: has_key(p.more, "chart:pie-offset") ? number(p.more["chart:pie-offset"], 0.0) : none, sign: out.sign == none ? none : self.sign(all, n, look)}
+                            if label != none { self.point_label(out, at + k, label) } elif out.labels != none { self.point_label(out, at + k, {**out.labels, of: {}, off: true}) }
+                        }
+                    }
+                    at += many
+                }
+                case "chart:error-indicator" { self.error(one, out) }
+                case "chart:regression-curve" { self.trend(one, out) }
+                case "chart:mean-value" { append(out.trends, {kind: "mean", look: self.look(self.style(note(one, "chart:style-name", "")).more, "none", "solid"), ahead: 0.0, back: 0.0, order: 2, period: 2, crosses: none, name: none, says: false, square: false, looks: {}, format: "General", layout: none, text: none, box: none}) }
+                else { }
+            }
+        }
+        return out
+    }
+    proc point_label(out, k, label) {
+        if out.labels == none { out.labels := {**label, of: {}, value: false, name: false, share: false, row: false, key: false, text: none, size: false} }
+        out.labels.of[f"{k}"] := label
+        return none
+    }
+    # What lines and bars look like, as charts.omg says it.
+    proc row_look(more, set, lined) {
+        if not lined { return self.look(more, "solid", set.kind in ["pie", "ring", "bar", "area", "bubble"] ? "none" : "solid") }
+        alloc out := self.look(more, "none", "solid")
+        out.fill := none
+        if set.kind == "scatter" and has_key(more, "chart:lines") and more["chart:lines"] == "false" { out.line := {fill: {kind: "none"}} }
+        return out
+    }
+    proc color_of(more, n) { return "#" + hex(COLORS[n % length(COLORS)]) }
+    # Rows of a table that says nothing about which cells are whose.
+    proc next_values(n) {
+        alloc list := []
+        for y in self.table.heads..length(self.table.rows) {
+            alloc x := n + (self.table.columns == 0 ? 0 : self.table.columns)
+            append(list, x < length(self.table.rows[y]) ? self.table.rows[y][x][0] : none)
+        }
+        return {list: list}
+    }
+    proc sign(more, n, look) {
+        alloc type := has_key(more, "chart:symbol-type") ? more["chart:symbol-type"] : "none"
+        alloc size := (points(has_key(more, "chart:symbol-width") ? more["chart:symbol-width"] : "", 7.0) + points(has_key(more, "chart:symbol-height") ? more["chart:symbol-height"] : "", 7.0)) / 2
+        if type == "none" { return {kind: "none", size: 5.0, look: none} }
+        alloc name := has_key(more, "chart:symbol-name") ? more["chart:symbol-name"] : ""
+        alloc kind := type == "automatic" or not has_key(NAMES, name) ? SIGNS[n % length(SIGNS)] : NAMES[name]
+        # in the colour of the row, whatever its line does
+        alloc c := odt.color_of(has_key(more, "svg:stroke-color") ? more["svg:stroke-color"] : "", COLORS[n % length(COLORS)])
+        if has_key(more, "draw:fill-color") { c := odt.color_of(more["draw:fill-color"], c) }
+        return {kind: kind, size: within(size, 1.0, 100.0), look: {fill: solid(c), line: {w: 0.25, fill: solid(c), dash: "solid"}}}
+    }
+    proc labels(s, more) {
+        proc get(name, other) { return has_key(more, name) ? more[name] : other }
+        alloc number_says := get("chart:data-label-number", "none")
+        alloc out := {
+            of: {}, off: false, format: format_of(self.d, s.data), linked: get("chart:link-data-style-to-source", "false") == "true", looks: self.looks(s), look: none, where: "", key: get("chart:data-label-symbol", "false") == "true", value: number_says in ["value", "value-and-percentage"],
+            name: get("chart:data-label-text", "false") == "true", row: get("chart:data-label-series", "false") == "true", share: number_says in ["percentage", "value-and-percentage"], size: false, between: has_key(more, "between") ? more.between : " ", text: none,
+            turn: self.turn(more, none), layout: none, of_n: none
+        }
+        if not out.value and not out.name and not out.row and not out.share { return none }
+        if out.share { out.share_format := format_of(self.d, s.share) }
+        alloc where := get("chart:label-position", "")
+        if has_key(PLACES, where) { out.where := PLACES[where] }
+        if get("loext:label-stroke", get("chart:label-stroke", "none")) == "solid" or get("loext:label-fill", get("chart:label-fill", "none")) == "solid" {
+            proc more_get(name, other) { return get("loext:" + name, get("chart:" + name, other)) }
+            out.look := {
+                fill: more_get("label-fill", "none") == "solid" ? solid(odt.color_of(more_get("label-fill-color", ""), 0xFFFFFF)) : none,
+                line: more_get("label-stroke", "none") == "solid" ? {w: within(points(more_get("label-stroke-width", ""), 0.25), 0.25, 50.0), fill: solid(odt.color_of(more_get("label-stroke-color", ""), 0)), dash: "solid"} : none
+            }
+        }
+        return out
+    }
+    proc error(t, out) {
+        alloc m := self.style(note(t, "chart:style-name", "")).more
+        proc get(name, other) { return has_key(m, name) ? m[name] : other }
+        alloc kind := get("chart:error-category", "none")
+        alloc up := get("chart:error-upper-indicator", "false") == "true"
+        alloc down := get("chart:error-lower-indicator", "false") == "true"
+        if kind == "none" or not up and not down { return none }
+        alloc one := {way: note(t, "chart:dimension", "y"), both: up and down ? "both" : up ? "plus" : "minus", kind: "fixedVal", v: 0.0, plus: none, minus: none, look: self.look(m, "none", "solid"), ends: true}
+        match kind {
+            case "constant" {
+                one.kind := "cust"
+                one.plus := list_repeat(number(get("chart:error-upper-limit", none), 0.0), length(out.values.list))
+                one.minus := list_repeat(number(get("chart:error-lower-limit", none), 0.0), length(out.values.list))
+            }
+            case "percentage" {
+                one.kind := "percentage"
+                one.v := number(get("chart:error-percentage", none), 0.0)
+            }
+            case "standard-deviation" {
+                one.kind := "stdDev"
+                one.v := 1.0
+            }
+            case "standard-error" { one.kind := "stdErr" }
+            case "cell-range" {
+                one.kind := "cust"
+                alloc a := self.values(get("chart:error-upper-range", ""), true)
+                alloc b := self.values(get("chart:error-lower-range", ""), true)
+                one.plus := a == none ? [] : a.list
+                one.minus := b == none ? [] : b.list
+            }
+            case "error-margin" {
+                one.kind := "percentage"
+                one.v := number(get("chart:error-margin", none), 0.0)
+            }
+            else { return none }
+        }
+        append(out.bars, one)
+        return none
+    }
+    proc trend(t, out) {
+        alloc m := self.style(note(t, "chart:style-name", "")).more
+        proc get(name, other) { return has_key(m, name) ? m[name] : other }
+        proc more(name, other) { return get("loext:" + name, get("chart:" + name, other)) }
+        alloc kind := get("chart:regression-type", "none")
+        if kind == "none" { return none }
+        alloc names := {linear: "linear", logarithmic: "log", exponential: "exp", power: "power", polynomial: "poly", "moving-average": "movingAvg"}
+        alloc one := {
+            kind: has_key(names, kind) ? names[kind] : "linear", look: self.look(m, "none", "solid"), ahead: number(more("regression-extrapolate-forward", none), 0.0), back: number(more("regression-extrapolate-backward", none), 0.0), order: int(number(more("regression-max-degree", none), 2.0)),
+            period: int(number(more("regression-period", none), 2.0)), crosses: more("regression-force-intercept", "false") == "true" ? number(more("regression-intercept-value", none), 0.0) : none, name: more("regression-curve-name", none), says: false, square: false, looks: {}, format: "General", layout: none,
+            text: none, box: none
+        }
+        for k in t.kids { if k.name == "chart:equation" {
+            alloc s := self.style(note(k, "chart:style-name", ""))
+            one.says := note(k, "chart:display-equation", "false") == "true"
+            one.square := note(k, "chart:display-r-square", "false") == "true"
+            one.looks := self.looks(s)
+            one.box := self.look(s.more, "none", "none")
+            one.format := format_of(self.d, s.data) ?? "General"
+            if has_key(k.notes, "svg:x") { one.layout := {**self.place(Notes(k), 0.0, 0.0, false), w: 0.0, h: 0.0} }
+        } }
+        append(out.trends, one)
+        return none
+    }
+}
+alloc SIDES := {end: "r", start: "l", top: "t", bottom: "b", "top-end": "tr", "bottom-end": "r", "top-start": "l", "bottom-start": "l"}
+proc ticks(inner, outer) { return inner and outer ? "cross" : inner ? "in" : outer ? "out" : "none" }
+proc hex(c) {
+    alloc digits := "0123456789abcdef"
+    return list_join([digits[c >> (20 - 4 * k) & 15] for k in 0..6], "")
+}
+proc note(t, name, other) { return has_key(t.notes, name) ? t.notes[name] : other }
+# All text in a piece of a tree.
+proc whole_of(t) { return length(t.kids) == 0 ? t.text : list_join([whole_of(k) for k in t.kids], "") }
+# A piece of a tree that is asked like a reader.
+class Notes {
+    proc init(t) {
+        self.t := t
+        self.now := t
+    }
+    proc has(name) { return has_key(self.now.notes, name) }
+    proc get(name, other) { return note(self.now, name, other) }
+    proc kids(each) {
+        alloc before := self.now
+        for k in before.kids {
+            self.now := k
+            each(k.name)
+        }
+        self.now := before
+        return none
+    }
+    proc whole() { return whole_of(self.now) }
+}
+# Rows as columns: one for each value, with as many values as there were rows.
+proc turned(rows) {
+    if length(rows) == 0 { return rows }
+    return rows
+}
+
+proc read(r, d) {
+    alloc out := none
+    r.kids(proc(name) { if name == "chart:chart" and out == none { out := Chart(d).read(r) } })
+    return out
+}
