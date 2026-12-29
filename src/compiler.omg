@@ -9985,10 +9985,15 @@ proc cc_emit_class_helpers() {
     cc_emit_simple("RET")
     append(cc_pending_funcs, ["__omg_copy_dict", ["src"], cc_code, cc_lines, 0])
 
-    # 4. __omg_copy_statics(dst, src)
+    # 4. __omg_copy_statics(dst, src, names): names are those of the methods of dst
     cc_code := []
     cc_lines := []
-    cc_local_scopes := [{}, {"dst": true, "src": true}]
+    cc_local_scopes := [{}, {"dst": true, "src": true, "names": true}]
+    if cc_typed_fields or cc_in_repl {
+        for name in ["dst", "src", "names"] { cc_emit(["LOAD", name]) }
+        cc_emit(["CALL", "__omg_types_above"])
+        cc_emit_simple("POP")
+    }
     cc_emit(["LOAD", "src"])
     cc_emit(["BUILTIN", ["dict_keys", 1]])
     cc_declare_local("ks")
@@ -10041,7 +10046,7 @@ proc cc_emit_class_helpers() {
     cc_patch(jf_cs, length(cc_code))
     cc_emit(["LOAD", "dst"])
     cc_emit_simple("RET")
-    append(cc_pending_funcs, ["__omg_copy_statics", ["dst", "src"], cc_code, cc_lines, 0])
+    append(cc_pending_funcs, ["__omg_copy_statics", ["dst", "src", "names"], cc_code, cc_lines, 0])
 
     # 5. __omg_instantiate(cls)
     cc_code := []
@@ -10177,8 +10182,8 @@ proc cc_class_is_there(name: String) {
 # Give the class its `__types__` or `__static_types__`, if there are any.
 proc cc_emit_field_types(cls_name: String, fields: [List], methods: [List], parent_var: Bool | String, key: String) {
     alloc typed := [f for f in fields if length(f) > 3]
-    # In the REPL the class above can be of an earlier line.
-    if length(typed) == 0 and (parent_var == false or cc_typed_fields == false and cc_in_repl == false) { return none }
+    # What the class above has comes with the statics.
+    if length(typed) == 0 { return none }
     alloc line := cc_current_line
     alloc made := []
     for f in typed {
@@ -10241,6 +10246,22 @@ alloc CC_FIELD_TYPES_HELPER := "proc __omg_field_types(cls, parent, key, own, me
         all[name] := (has_key(all, name) ? all[name] : []) + [own[i * 4 + 1:i * 4 + 4]]
     }
     if length(all) > 0 { cls[key] := freeze(all) }
+}"
+
+# A class without a field with a type has the types of the class above. Nobody
+# knows here if that has any: it can be a value from a file that is read later.
+# So every class asks, and only programs that have fields with types have this.
+alloc CC_TYPES_ABOVE_HELPER := "proc __omg_types_above(cls, parent, methods) {
+    for key in [\"__types__\", \"__static_types__\"] {
+        if has_key(parent, key) == false or has_key(cls, key) { continue }
+        alloc all := parent[key]
+        for name in key == \"__types__\" ? methods : [] {
+            if has_key(all, name) {
+                for one in all[name] { if one[0] & 128 == 0 { raise(\"TypeError\", one[2] + \", not a method\") } }
+            }
+        }
+        cls[key] := all
+    }
 }"
 
 proc cc_compile_class(stmt: List): Bool {
@@ -10325,17 +10346,6 @@ proc cc_compile_class(stmt: List): Bool {
     cc_emit_field_types(cls_name, inst_fields, inst_methods, parent_var, "__types__")
     cc_emit_field_types(cls_name, static_fields, [], parent_var, "__static_types__")
 
-    # 4. Copy inherited static members from parent.
-    if parent_var != false {
-        cc_emit(["LOAD", cc_resolve_load(cls_name)])
-        cc_emit(["LOAD", cc_resolve_load(parent_var)])
-        cc_emit(["CALL", "__omg_copy_statics"])
-        cc_emit_simple("POP")
-    }
-
-    # The names of the fields that an instance starts with. A method takes
-    # the place of a field with its name that a class above declares, so
-    # an instance does not get that one: hides_var says if there are any.
     alloc method_names := []
     alloc mni := 0
     loop mni < length(inst_methods) {
@@ -10344,6 +10354,21 @@ proc cc_compile_class(stmt: List): Bool {
         }
         mni := mni + 1
     }
+
+    # 4. Copy inherited static members from parent, and the types of its fields.
+    alloc names_var := "__cls_ns_" + cid
+    if parent_var != false {
+        compile_expr(["list", method_names, line])
+        cc_declare_local(names_var)
+        cc_emit(["STORE_LOCAL", cc_resolve_store(names_var)])
+        for name in [cls_name, parent_var, names_var] { cc_emit(["LOAD", cc_resolve_load(name)]) }
+        cc_emit(["CALL", "__omg_copy_statics"])
+        cc_emit_simple("POP")
+    }
+
+    # The names of the fields that an instance starts with. A method takes
+    # the place of a field with its name that a class above declares, so
+    # an instance does not get that one: hides_var says if there are any.
     alloc fields_var := "__cls_fs_" + cid
     alloc hides_var := false
     if parent_var != false {
@@ -10357,7 +10382,7 @@ proc cc_compile_class(stmt: List): Bool {
     cc_emit(["STORE_LOCAL", cc_resolve_store(fields_var)])
     if parent_var != false and length(method_names) > 0 {
         hides_var := "__cls_h_" + cid
-        compile_expr(["sys_call", "__omg_hide", [["id", fields_var, line], ["list", method_names, line]], line])
+        compile_expr(["sys_call", "__omg_hide", [["id", fields_var, line], ["id", names_var, line]], line])
         cc_declare_local(hides_var)
         cc_emit(["STORE_LOCAL", cc_resolve_store(hides_var)])
     }
@@ -11908,6 +11933,9 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     if cc_need_field_types_helper {
         cc_emit_text_helper(CC_FIELD_TYPES_HELPER)
     }
+    if cc_need_class_helpers and (cc_typed_fields or cc_in_repl) {
+        cc_emit_text_helper(CC_TYPES_ABOVE_HELPER)
+    }
     if cc_need_format_helper {
         cc_emit_text_helper(CC_FORMAT_HELPER)
     }
@@ -11930,6 +11958,8 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
         cc_code := pre_code + cc_rebase(cc_code, length(pre_code))
         cc_lines := list_repeat([0, 0], length(pre_code)) + cc_lines
     }
+    # The next program may have none. In the REPL that is a line of the same.
+    if cc_in_repl == false { cc_typed_fields := false }
     alloc final_code := cc_code
     alloc final_lines := cc_lines
     alloc pf := cc_pending_funcs
