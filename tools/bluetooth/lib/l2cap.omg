@@ -1,0 +1,286 @@
+;;;omg
+
+# tools/bluetooth/lib/l2cap.omg
+#
+# The channels in a connection (Bluetooth Core Specification, Volume 3, Part A, "L2CAP"). Some
+# are always there, others are opened for a service, which has a number (its PSM), as ports are for TCP.
+#
+#     alloc c := l2cap.Channels(pipe, le, jobs)
+#     c.fixed(4, proc(b) { ... })                   # and c.send(4, b)
+#     c.connect(0x11, {open: proc(ch) { ... }, heard: proc(b) { ... }, closed: proc(why) { ... }})
+#     c.serve(0x11, proc(ch) { return {open, heard, closed} })     # when the other side opens one
+#     ch.send(b), ch.close()
+#
+# Nobody gets a channel for one of our services before the connection is encrypted with a key that we
+# trust: `trusted` says so, and whoever comes earlier waits until settle() is called.
+#
+# Only the basic mode, which everybody has.
+
+import "std/bytes" as bytes
+
+alloc SIGNALS := 1
+alloc LE_SIGNALS := 5
+
+alloc REJECT := 0x01
+alloc OPEN := 0x02
+alloc OPEN_ANSWER := 0x03
+alloc SETUP := 0x04
+alloc SETUP_ANSWER := 0x05
+alloc CLOSE := 0x06
+alloc CLOSE_ANSWER := 0x07
+alloc ECHO := 0x08
+alloc ECHO_ANSWER := 0x09
+alloc ABOUT := 0x0A
+alloc ABOUT_ANSWER := 0x0B
+alloc UPDATE := 0x12
+alloc UPDATE_ANSWER := 0x13
+alloc CREDIT_OPEN := 0x14
+alloc CREDIT_OPEN_ANSWER := 0x15
+
+alloc SDP := 1                          # the only service for those whom we do not know
+
+alloc PATIENCE := 20000                 # ms until a channel has to be there
+alloc FIRST := 0x40                     # numbers of channels that are opened
+alloc MOST := 32                        # of them at once
+alloc USUAL := 672                      # bytes in a frame, when nobody has said something else
+alloc LEAST := 48
+
+class Channels {
+    proc init(pipe, le, jobs) {
+        self.pipe := pipe
+        self.le := le
+        self.jobs := jobs
+        self.always := {}
+        self.services := {}
+        self.open := {}                 # by our number
+        self.last := 0                  # number of a message, 1 to 255
+        self.trusted := false
+        self.over := false
+        self.update := none             # LE: proc(least, most, latency, patience), true when that is fine
+    }
+    proc fixed(number, heard) {
+        self.always[f"{number}"] := heard
+        return none
+    }
+    proc serve(psm, accept) {
+        self.services[f"{psm}"] := accept
+        return none
+    }
+    proc send(number, b) { return self.over ? none : self.pipe.send(number, b) }
+
+    proc heard(number, b) {
+        if self.over { return none }
+        if number == (self.le ? LE_SIGNALS : SIGNALS) { return self._signals(b) }
+        alloc key := f"{number}"
+        if has_key(self.always, key) { return self.always[key](b) }
+        if has_key(self.open, key) and self.open[key].state == "open" { return self.open[key].on.heard(b) }
+        return none
+    }
+    # The connection is gone.
+    proc end(why) {
+        self.over := true
+        for key in dict_keys(self.open) { if has_key(self.open, key) { self._gone(self.open[key], why) } }
+        return none
+    }
+
+    # --- opening ---
+
+    proc connect(psm, on) {
+        alloc ch := self._new(psm, on)
+        if ch == none { return on.closed("there are too many channels") }
+        self._say(OPEN, bytes.u16_le(psm) + bytes.u16_le(ch.mine))
+        return ch
+    }
+    proc _new(psm, on) {
+        alloc n := FIRST
+        loop has_key(self.open, f"{n}") { n += 1 }
+        if n >= FIRST + MOST or self.over { return none }
+        alloc ch := Channel(self, psm, n, on)
+        self.open[f"{n}"] := ch
+        ch.watch := self.jobs.at(PATIENCE, proc() { return ch.close("it does not answer") })
+        return ch
+    }
+    proc _gone(ch, why) {
+        if ch.state == "gone" { return none }
+        ch.state := "gone"
+        self.jobs.off(ch.watch)
+        dict_delete(self.open, f"{ch.mine}")
+        return ch.on.closed(why)
+    }
+    # The connection is trusted now, or it never will be.
+    proc settle(yes) {
+        self.trusted := yes
+        for key in dict_keys(self.open) {
+            if not has_key(self.open, key) { continue }
+            alloc ch := self.open[key]
+            if ch.state != "waits" { continue }
+            if yes { self._accept(ch) } else { self._refuse(ch) }
+        }
+        return none
+    }
+
+    # --- messages about channels ---
+
+    proc _say(what, b) {
+        self.last := self.last % 255 + 1
+        return self._answer(what, self.last, b)
+    }
+    proc _answer(what, number, b) {
+        return self.send(self.le ? LE_SIGNALS : SIGNALS, to_bytes([what, number]) + bytes.u16_le(length(b)) + b)
+    }
+    proc _signals(all) {
+        alloc at := 0
+        loop at + 4 <= length(all) and not self.over {
+            alloc n := bytes.read_u16_le(all, at + 2)
+            if at + 4 + n > length(all) { return none }
+            alloc [what, number, b] := [all[at], all[at + 1], all[at + 4:at + 4 + n]]
+            at += 4 + n
+            # One that is too short is an error here, and nobody misses it.
+            try { self._signal(what, number, b) } except e { self._answer(REJECT, number, to_bytes([0, 0])) }
+        }
+        return none
+    }
+    proc _signal(what, number, b) {
+        if self.le {
+            if what == UPDATE {
+                alloc fine := self.update != none and self.update(bytes.read_u16_le(b, 0), bytes.read_u16_le(b, 2), bytes.read_u16_le(b, 4), bytes.read_u16_le(b, 6))
+                return self._answer(UPDATE_ANSWER, number, bytes.u16_le(fine ? 0 : 1))
+            }
+            if what == CREDIT_OPEN { return self._answer(CREDIT_OPEN_ANSWER, number, bytes_repeat(0, 8) + to_bytes([2, 0])) }
+            return what == REJECT or what == UPDATE_ANSWER ? none : self._answer(REJECT, number, to_bytes([0, 0]))
+        }
+        match what {
+            case OPEN { return self._asked(number, bytes.read_u16_le(b, 0), bytes.read_u16_le(b, 2)) }
+            case OPEN_ANSWER {
+                alloc [theirs, mine, result] := [bytes.read_u16_le(b, 0), bytes.read_u16_le(b, 2), bytes.read_u16_le(b, 4)]
+                alloc ch := self._mine(mine)
+                if ch == none or ch.state != "asked" or result == 1 { return none }
+                if result != 0 { return self._gone(ch, result == 2 ? "it does not have this service" : (result == 3 ? "it wants a better key" : "it refuses")) }
+                ch.theirs := theirs
+                ch.state := "setup"
+                return self._setup(ch)
+            }
+            case SETUP { return self._set_up(number, b) }
+            case SETUP_ANSWER {
+                alloc ch := self._mine(bytes.read_u16_le(b, 0))
+                if ch == none or ch.state != "setup" { return none }
+                alloc result := bytes.read_u16_le(b, 4)
+                # 4 is "wait". We have asked for nothing that could be refused.
+                if result == 4 { return none }
+                if result != 0 { return ch.close("it wants something that we do not have") }
+                if (bytes.read_u16_le(b, 2) & 1) != 0 { return none }
+                ch.we_are := true
+                return self._ready(ch)
+            }
+            case CLOSE {
+                alloc ch := self._mine(bytes.read_u16_le(b, 0))
+                if ch == none or ch.theirs != bytes.read_u16_le(b, 2) { return self._answer(REJECT, number, to_bytes([2, 0]) + b[:4]) }
+                self._answer(CLOSE_ANSWER, number, b[:4])
+                return self._gone(ch, "it has closed the channel")
+            }
+            case ECHO { return self._answer(ECHO_ANSWER, number, b) }
+            case ABOUT {
+                alloc kind := bytes.read_u16_le(b, 0)
+                # We have nothing special; and of the channels that are always there only this one.
+                if kind == 2 { return self._answer(ABOUT_ANSWER, number, bytes.u16_le(2) + bytes.u16_le(0) + bytes.u32_le(0)) }
+                if kind == 3 { return self._answer(ABOUT_ANSWER, number, bytes.u16_le(3) + bytes.u16_le(0) + to_bytes([2, 0, 0, 0, 0, 0, 0, 0])) }
+                return self._answer(ABOUT_ANSWER, number, bytes.u16_le(kind) + bytes.u16_le(1))
+            }
+            case REJECT, CLOSE_ANSWER, ECHO_ANSWER, ABOUT_ANSWER { return none }
+            else { return self._answer(REJECT, number, to_bytes([0, 0])) }
+        }
+    }
+    proc _mine(n) {
+        alloc key := f"{n}"
+        return has_key(self.open, key) ? self.open[key] : none
+    }
+
+    # --- the other side opens one ---
+
+    proc _asked(number, psm, theirs) {
+        proc answer(mine, result, status) {
+            return self._answer(OPEN_ANSWER, number, bytes.u16_le(mine) + bytes.u16_le(theirs) + bytes.u16_le(result) + bytes.u16_le(status))
+        }
+        if not has_key(self.services, f"{psm}") { return answer(0, 2, 0) }
+        for key, ch in self.open { if ch.theirs == theirs { return answer(0, 7, 0) } }
+        alloc ch := self._new(psm, none)
+        if ch == none { return answer(0, 4, 0) }
+        ch.theirs := theirs
+        ch.answer := answer
+        ch.state := "waits"
+        ch.on := {open: proc(c) { return none }, heard: proc(b) { return none }, closed: proc(why) { return none }}
+        if self.trusted or psm == SDP { return self._accept(ch) }
+        return answer(ch.mine, 1, 1)
+    }
+    proc _accept(ch) {
+        alloc on := self.services[f"{ch.psm}"](ch)
+        if on == none { return self._refuse(ch) }
+        ch.on := on
+        ch.state := "setup"
+        ch.answer(ch.mine, 0, 0)
+        return self._setup(ch)
+    }
+    proc _refuse(ch) {
+        ch.answer(0, 3, 0)
+        return self._gone(ch, "it may not")
+    }
+
+    # --- how large a frame may be ---
+
+    proc _setup(ch) { return self._say(SETUP, bytes.u16_le(ch.theirs) + bytes.u16_le(0)) }
+    proc _set_up(number, b) {
+        alloc ch := self._mine(bytes.read_u16_le(b, 0))
+        if ch == none { return self._answer(REJECT, number, to_bytes([2, 0]) + b[:2] + to_bytes([0, 0])) }
+        alloc more := bytes.read_u16_le(b, 2) & 1
+        alloc [strange, other] := [to_bytes([]), false]
+        alloc at := 4
+        loop at + 2 <= length(b) {
+            alloc [kind, n] := [b[at], b[at + 1]]
+            alloc v := b[at + 2:at + 2 + n]
+            if length(v) < n { return self._answer(REJECT, number, to_bytes([0, 0])) }
+            match kind & 0x7F {
+                case 1 { if bytes.read_u16_le(v, 0) >= LEAST { ch.most := bytes.read_u16_le(v, 0) } }
+                case 2, 3, 5, 6 { }
+                case 4 { if v[0] != 0 { other := true } }
+                # With the highest bit it is only a hint.
+                else { if kind < 0x80 { strange := strange + to_bytes([kind]) } }
+            }
+            at += 2 + n
+        }
+        proc answer(result, rest) { return self._answer(SETUP_ANSWER, number, bytes.u16_le(ch.theirs) + bytes.u16_le(more) + bytes.u16_le(result) + rest) }
+        if length(strange) > 0 { return answer(3, strange) }
+        if other { return answer(1, to_bytes([4, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0])) }
+        answer(0, to_bytes([]))
+        if more != 0 { return none }
+        ch.they_are := true
+        return self._ready(ch)
+    }
+    proc _ready(ch) {
+        if ch.state != "setup" or not ch.we_are or not ch.they_are { return none }
+        ch.state := "open"
+        self.jobs.off(ch.watch)
+        return ch.on.open(ch)
+    }
+}
+
+class Channel {
+    proc init(channels, psm, mine, on) {
+        self.channels := channels
+        self.psm := psm
+        self.mine := mine
+        self.theirs := -1
+        self.on := on
+        self.state := "asked"           # then "setup", "open", "gone"; "waits" for the key
+        self.most := USUAL              # bytes in a frame for them
+        self.we_are := false            # they have agreed with us
+        self.they_are := false          # and we with them
+        self.watch := none
+        self.answer := none
+    }
+    proc send(b) { return self.state == "open" ? self.channels.send(self.theirs, b) : none }
+    proc close(why := "we have closed the channel") {
+        if self.state == "gone" { return none }
+        if self.theirs >= 0 and self.state != "waits" { self.channels._say(CLOSE, bytes.u16_le(self.theirs) + bytes.u16_le(self.mine)) }
+        return self.channels._gone(self, why)
+    }
+}
