@@ -13,258 +13,341 @@
 #
 # All that is read is text: `int` and `float` make numbers of it. A field that contains a
 # comma, a quote or the end of a line stands in quotes, with the quotes in it doubled. Lines
-# may end as on Windows.
+# may end as on Windows, and the mark that Excel puts at the front of a file is left out.
 #
-# Where something else stands between the fields, take the procs whose names end with
-# `_with_delim`: `";"` is common where people write `1,5` for one and a half, and `"\t"` is
-# what a copied piece of a spreadsheet has.
+# The last parameter of each proc is a dict of options, which may be left out:
+#
+# | Option | |
+# | --- | --- |
+# | `delim` | what stands between the fields: `","` if left out. `";"` is common where people write `1,5` for one and a half, and `"\t"` is what a copied piece of a spreadsheet has |
+# | `columns` | with dicts: the names of the columns |
+# | `line_end` | for `stringify`: `"\n"` if left out. RFC 4180 has `"\r\n"` |
+#
+# A table that is too large for the memory is read row by row with `each` or a `Reader`, and written
+# with `out.line(csv.stringify([row]))`, where `out` is a Writer of `std/io`.
 
-proc _validate_delim(delim: String, caller) {
-    if length(delim) != 1 {
-        raise("ValueError", f"csv.{caller}: delimiter must be a single-character string")
+import "dict.omg" as dict
+import "io.omg" as io
+
+proc _delim(options: Dict, who: String): Bytes {
+    alloc delim: String := options.delim
+    if length(delim) != 1 or delim == "\"" or delim == "\n" or delim == "\r" {
+        raise("ValueError", f"csv.{who}: `delim` is one character, and no quote or end of a line")
     }
-    if delim == "\"" or delim == "\n" or delim == "\r" {
-        raise("ValueError", f"csv.{caller}: delimiter cannot be '\"', '\\n', or '\\r'")
-    }
-    return none
+    return string_bytes(delim)
 }
 
-proc _matches_delim(raw, n, pos, db, dlen) {
-    if pos + dlen > n {
-        return false
+# What was read: the rows, the lines in which they begin, where the row behind them begins and in
+# which line, and what is wrong with that one.
+class _Rows {
+    proc init(rows: [[String]], lines: [Int], next: Int, line: Int, wrong: String) {
+        self.rows := rows
+        self.lines := lines
+        self.next := next
+        self.line := line
+        self.wrong := wrong
     }
-    if dlen == 1 {
-        return raw[pos] == db[0]
-    }
-    alloc k := 0
-    loop k < dlen {
-        if raw[pos + k] != db[k] {
-            return false
-        }
-        k += 1
-    }
-    return true
 }
 
-# The rows of a table with `delim`, one character, between the fields.
-#
-#     csv.parse_with_delim("a;b\n1,5;2\n", ";")  # [["a", "b"], ["1,5", "2"]]
-proc parse_with_delim(text: String, delim: String): [[String]] {
-    _validate_delim(delim, "parse_with_delim")
-
-    alloc raw := string_bytes(text)
-    alloc n := length(raw)
-    if n == 0 {
-        return []
-    }
-
-    alloc db := string_bytes(delim)
-    alloc dlen := length(db)
+# The rows in b[from:], which begins in `line`. When `last` is false more bytes will come: a row
+# counts only when its end is there.
+proc _rows(b: Bytes, from: Int, line: Int, db: Bytes, last: Bool): _Rows {
+    alloc n := length(b)
+    alloc d := db[0]
+    alloc dn := length(db)
     alloc rows := []
-    alloc pos := 0
-
+    alloc lines := []
+    alloc pos := from
     loop pos < n {
+        alloc begin := pos
+        alloc within := 0
         alloc row := []
         loop true {
-            if pos < n and raw[pos] == 34 {
-                # Quoted field.
+            if pos < n and b[pos] == 34 {
                 pos += 1
-                alloc buf := to_bytes([])
-                alloc closed := false
-                loop pos < n {
-                    alloc b := raw[pos]
-                    if b == 34 {
-                        if pos + 1 < n and raw[pos + 1] == 34 {
-                            append(buf, 34)
-                            pos += 2
-                        } else {
-                            pos += 1
-                            closed := true
-                            break
-                        }
-                    } else {
-                        append(buf, b)
-                        pos += 1
+                alloc parts := none
+                alloc start := pos
+                alloc text := ""
+                loop true {
+                    alloc end := bytes_find(b, 34, pos)
+                    if end < 0 {
+                        return _Rows(rows, lines, begin, line, last ? "a quote is opened and never closed" : "")
                     }
-                }
-                if not closed {
-                    raise("ValueError", "csv.parse: unterminated quoted field")
-                }
-                append(row, bytes_to_string(buf))
-
-                if pos >= n {
-                    break
-                }
-                if _matches_delim(raw, n, pos, db, dlen) {
-                    pos += dlen
-                    continue
-                }
-                if raw[pos] == 13 {
-                    pos += 1
-                    if pos < n and raw[pos] == 10 {
-                        pos += 1
+                    if end + 1 < n and b[end + 1] == 34 {
+                        if parts == none { parts := [] }
+                        append(parts, bytes_to_string(b[pos:end + 1]))
+                        pos := end + 2
+                        continue
                     }
+                    text := bytes_to_string(b[pos:end])
+                    pos := end + 1
                     break
                 }
-                if raw[pos] == 10 {
-                    pos += 1
-                    break
+                if parts != none {
+                    append(parts, text)
+                    text := list_join(parts, "")
                 }
-                raise("ValueError", f"csv.parse: unexpected character after closing quote at byte {pos}")
+                within += _ends(b, start, pos)
+                append(row, text)
             } else {
-                # Unquoted field (also handles empty field after trailing delimiter).
                 alloc start := pos
                 loop pos < n {
-                    if _matches_delim(raw, n, pos, db, dlen) {
-                        break
-                    }
-                    alloc b := raw[pos]
-                    if b == 10 or b == 13 {
-                        break
-                    }
+                    alloc c := b[pos]
+                    if c == 10 or c == 13 or c == d and (dn == 1 or b[pos:pos + dn] == db) { break }
                     pos += 1
                 }
-                append(row, bytes_to_string(raw[start:pos]))
-
-                if pos >= n {
-                    break
-                }
-                if _matches_delim(raw, n, pos, db, dlen) {
-                    pos += dlen
-                    continue
-                }
-                if raw[pos] == 13 {
-                    pos += 1
-                    if pos < n and raw[pos] == 10 {
-                        pos += 1
-                    }
-                    break
-                }
-                if raw[pos] == 10 {
-                    pos += 1
-                    break
-                }
+                append(row, bytes_to_string(b[start:pos]))
+            }
+            # What comes may be the second half of a quote, or of the end of a line.
+            if not last and pos + 1 >= n { return _Rows(rows, lines, begin, line, "") }
+            if pos >= n { break }
+            alloc c := b[pos]
+            if c == d and (dn == 1 or b[pos:pos + dn] == db) {
+                pos += dn
+            } elif c == 10 {
+                pos += 1
+                break
+            } elif c == 13 {
+                pos += pos + 1 < n and b[pos + 1] == 10 ? 2 : 1
+                break
+            } else {
+                alloc more := not last and pos + dn > n
+                return _Rows(rows, lines, begin, line, more ? "" : "behind a closed quote comes more text")
             }
         }
         append(rows, row)
+        append(lines, line)
+        line += within + 1
     }
-
-    return rows
+    return _Rows(rows, lines, n, line, "")
 }
 
-# The rows of a table, each a list of texts. An empty line is a row without fields.
+# How many lines end in b[from:to]?
+proc _ends(b: Bytes, from: Int, to: Int): Int {
+    alloc ends := 0
+    for i in from..to {
+        alloc c := b[i]
+        if c <= 13 and (c == 10 or c == 13 and (i + 1 >= length(b) or b[i + 1] != 10)) { ends += 1 }
+    }
+    return ends
+}
+
+# Where does the text begin? Excel puts a mark in front of it.
+proc _behind_mark(b: Bytes): Int { return length(b) >= 3 and b[0] == 239 and b[1] == 187 and b[2] == 191 ? 3 : 0 }
+
+proc _parse(text: String, options: Dict, who: String): [[String]] {
+    alloc b := string_bytes(text)
+    alloc got := _rows(b, _behind_mark(b), 1, _delim(options, who), true)
+    if got.wrong != "" { raise("ValueError", f"csv.{who} (line {got.line}): {got.wrong}") }
+    return got.rows
+}
+
+# The rows of a table, each a list of texts. An empty line is a row with one empty field.
 #
 #     csv.parse("a,b\n1,\"x, y\"\n")              # [["a", "b"], ["1", "x, y"]]
+#     csv.parse("a;b\n1,5;2\n", {delim: ";"})    # [["a", "b"], ["1,5", "2"]]
 #     csv.parse("a,\"b")                         # ValueError
-proc parse(text: String): [[String]] {
-    return parse_with_delim(text, ",")
+proc parse(text: String, options: Dict := {}): [[String]] {
+    return _parse(text, dict.options(options, {delim: ","}, "csv.parse"), "parse")
 }
 
-# As `parse_dicts`, with `delim` between the fields.
-#
-#     csv.parse_dicts_with_delim("a;b\n1;2\n", ";")  # [{a: "1", b: "2"}]
-proc parse_dicts_with_delim(text: String, delim: String): [{String}] {
-    alloc rows := parse_with_delim(text, delim)
-    alloc nrows := length(rows)
-    if nrows <= 1 {
-        return []
-    }
-    alloc headers := rows[0]
-    alloc nh := length(headers)
-    alloc out := []
-    alloc r := 1
-    loop r < nrows {
-        alloc row := rows[r]
-        alloc rlen := length(row)
-        alloc rec := {}
-        alloc c := 0
-        loop c < nh {
-            if c < rlen {
-                rec[headers[c]] := row[c]
-            } else {
-                rec[headers[c]] := ""
-            }
-            c += 1
-        }
-        append(out, rec)
-        r += 1
-    }
+proc _record(names: [String], row: [String]): {String} {
+    alloc many := length(row)
+    alloc out := {}
+    for i, name in names { out[name] := i < many ? row[i] : "" }
     return out
 }
 
 # A table whose first row has the names of the columns: a dict for each of the other rows. A
-# row that is too short has `""` for what is missing.
+# row that is too short has `""` for what is missing. With `columns` the names are those, and the
+# first row is one like the others.
 #
 #     csv.parse_dicts("name,age\nAda,36\nLinus\n")
 #         # [{name: "Ada", age: "36"}, {name: "Linus", age: ""}]
-proc parse_dicts(text: String): [{String}] {
-    return parse_dicts_with_delim(text, ",")
+#     csv.parse_dicts("Ada,36\n", {columns: ["name", "age"]})  # [{name: "Ada", age: "36"}]
+proc parse_dicts(text: String, options: Dict := {}): [{String}] {
+    alloc o := dict.options(options, {delim: ",", columns: none}, "csv.parse_dicts")
+    alloc rows := _parse(text, o, "parse_dicts")
+    if o.columns != none { return [_record(o.columns, row) for row in rows] }
+    return [_record(rows[0], rows[i]) for i in 1..length(rows)]
 }
 
-proc _quote_field(s) {
-    alloc raw := string_bytes(s)
-    alloc n := length(raw)
-    alloc buf := to_bytes([34])
-    alloc i := 0
-    loop i < n {
-        alloc b := raw[i]
-        if b == 34 {
-            append(buf, 34)
-            append(buf, 34)
-        } else {
-            append(buf, b)
-        }
-        i += 1
-    }
-    append(buf, 34)
-    return bytes_to_string(buf)
-}
-
-# As `stringify`, with `delim` between the fields.
+# A table that is read row by row, so that it may be larger than the memory. `source` is a path or
+# anything else that a Reader of `std/io` takes. `line` is the number of the line in which
+# the row that came last begins, for messages about what is wrong in it.
 #
-#     csv.stringify_with_delim([["a", "b"], [1.5, 2]], "\t")  # "a\tb\n1.5\t2"
-proc stringify_with_delim(rows: [List], delim: String): String {
-    _validate_delim(delim, "stringify_with_delim")
+#     import "std/io" as io
+#     alloc out := io.Writer("sales.csv")
+#     for row in [["what", "price"], ["pear", 2], ["fig", "?"]] { out.line(csv.stringify([row])) }
+#     out.close()
+#
+#     alloc table := csv.Reader("sales.csv")
+#     table.next()                               # ["what", "price"]
+#     table.next()                               # ["pear", "2"]
+#     [table.next(), table.line]                 # [["fig", "?"], 3]
+#     table.next()                               # none
+#     table.close()
+class Reader {
+    alloc line := 0
 
-    alloc nrows := length(rows)
-    if nrows == 0 {
-        return ""
+    proc init(source: String | List | Int | Dict, options: Dict := {}) {
+        alloc o := dict.options(options, {delim: ",", columns: none}, "csv.Reader")
+        self._db := _delim(o, "Reader")
+        self._names := o.columns
+        self._own := type_of(source) != 6 and type_of(source) != 0
+        self._from := io.Reader(source)
+        self._from.skip(_behind_mark(self._from.peek(3)))
+        self._rest := to_bytes([])
+        self._last := false
+        self._got := _Rows([], [], 0, 1, "")
+        self._at := 0
     }
 
+    # The next row, or `none` behind the last one. A ValueError says in which line something is wrong.
+    proc next(): [String] | None {
+        loop self._at >= length(self._got.rows) {
+            alloc got := self._got
+            if got.wrong != "" { raise("ValueError", f"csv.Reader (line {got.line}): {got.wrong}") }
+            if self._last { return none }
+            # A row that is long already has to grow by a quarter before it is looked at again.
+            alloc b := self._rest
+            alloc old := length(b)
+            loop not self._last and (length(b) == old or length(b) < old // 4 * 5) {
+                alloc piece := self._from.read(length(b) < 65536 ? 65536 : length(b))
+                self._last := length(piece) == 0
+                b := b + piece
+            }
+            self._got := _rows(b, 0, got.line, self._db, self._last)
+            self._rest := b[self._got.next:]
+            self._at := 0
+        }
+        alloc i := self._at
+        self._at := i + 1
+        self.line := self._got.lines[i]
+        return self._got.rows[i]
+    }
+
+    # The next row as a dict, or `none`. The names are the option `columns`; without it they are
+    # the first row, which the first call reads.
+    #
+    #     alloc people := csv.Reader(to_bytes("id,name\n1,Ada\n"))
+    #     people.next_dict()                     # {id: "1", name: "Ada"}
+    proc next_dict(): {String} | None {
+        alloc row := self.next()
+        if self._names == none and row != none {
+            self._names := row
+            row := self.next()
+        }
+        return row == none ? none : _record(self._names, row)
+    }
+
+    # Closes the file, when a path was given.
+    proc close() { if self._own { self._from.close() } }
+}
+
+# Call `fn` with one row after the other of a table that may be larger than the memory. When `fn`
+# returns false, that was the last one. A Reader says the numbers of the lines, too.
+#
+#     alloc sum := 0
+#     csv.each(to_bytes("pear,2\nfig,3\n"), proc(row) { sum += int(row[1]) })
+#     sum                                        # 5
+proc each(source: String | List | Int | Dict, fn: Proc | Dict, options: Dict := {}) {
+    alloc from := Reader(source, dict.options(options, {delim: ","}, "csv.each"))
+    try {
+        loop true {
+            alloc row := from.next()
+            if row == none or fn(row) == false { return none }
+        }
+    } finally {
+        from.close()
+    }
+}
+
+# As `each`, with a dict for each row, as `parse_dicts` makes them.
+#
+#     alloc names := []
+#     csv.each_dict(to_bytes("id,name\n1,Ada\n2,Bo\n"), proc(person) { append(names, person.name) })
+#     names                                      # ["Ada", "Bo"]
+proc each_dict(source: String | List | Int | Dict, fn: Proc | Dict, options: Dict := {}) {
+    alloc from := Reader(source, dict.options(options, {delim: ",", columns: none}, "csv.each_dict"))
+    try {
+        loop true {
+            alloc record := from.next_dict()
+            if record == none or fn(record) == false { return none }
+        }
+    } finally {
+        from.close()
+    }
+}
+
+proc _field(cell, delim: String, alone: Bool): String {
+    if cell == none { return alone ? "\"\"" : "" }
+    alloc s := "" + cell
+    if str_find(s, delim) < 0 and str_find(s, "\"") < 0 and str_find(s, "\n") < 0 and str_find(s, "\r") < 0 and not (alone and s == "") {
+        return s
+    }
+    alloc parts := []
+    alloc from := 0
+    loop true {
+        alloc i := str_find(s, "\"", from)
+        if i < 0 { break }
+        append(parts, s[from:i + 1])
+        from := i + 1
+    }
+    append(parts, s[from:])
+    return "\"" + list_join(parts, "\"") + "\""
+}
+
+proc _stringify(rows: [List], options: Dict, who: String): String {
+    _delim(options, who)
+    if not (options.line_end in ["\n", "\r\n"]) { raise("ValueError", f"csv.{who}: `line_end` is \"\\n\" or \"\\r\\n\"") }
     alloc lines := []
-    alloc r := 0
-    loop r < nrows {
-        alloc row := rows[r]
-        if type_of(row) != 5 {
-            raise("TypeError", f"csv.stringify_with_delim: row {r} must be a list")
-        }
-        alloc rlen := length(row)
-        alloc fields := []
-        alloc c := 0
-        loop c < rlen {
-            alloc cell := row[c]
-            alloc s := ""
-            if cell != none {
-                s := "" + cell
-            }
-            alloc needs_quote := str_find(s, delim) >= 0 or str_find(s, "\"") >= 0 or str_find(s, "\n") >= 0 or str_find(s, "\r") >= 0 or (rlen == 1 and s == "")
-            if needs_quote {
-                append(fields, _quote_field(s))
-            } else {
-                append(fields, s)
-            }
-            c += 1
-        }
-        append(lines, list_join(fields, delim))
-        r += 1
+    for r, row in rows {
+        if type_of(row) != 5 { raise("TypeError", f"csv.{who}: row {r} must be a list") }
+        # A line with nothing in it would be no row.
+        append(lines, list_join([_field(cell, options.delim, length(row) == 1) for cell in row], options.delim))
     }
-    return list_join(lines, "\n")
+    return list_join(lines, options.line_end)
 }
 
 # Rows as text, without a line end behind the last one. Numbers and bools are written as
 # `emit` shows them, and `none` is an empty field.
 #
 #     csv.stringify([["Ada", 1815, true, none]]) # "Ada,1815,true,"
-proc stringify(rows: [List]): String {
-    return stringify_with_delim(rows, ",")
+#     csv.stringify([["a", "b"], [1.5, 2]], {delim: "\t"})  # "a\tb\n1.5\t2"
+proc stringify(rows: [List], options: Dict := {}): String {
+    return _stringify(rows, dict.options(options, {delim: ",", line_end: "\n"}, "csv.stringify"), "stringify")
+}
+
+# Dicts as a table whose first row has the names of the columns: all keys, in the order in which they
+# are met. `columns` says which ones, and in which order. What a dict does not have is an empty field.
+#
+#     csv.stringify_dicts([{name: "Ada", born: 1815}, {name: "Bo", town: "Oslo"}])
+#         # "name,born,town\nAda,1815,\nBo,,Oslo"
+#     csv.stringify_dicts([{name: "Ada", born: 1815}], {columns: ["born"]})  # "born\n1815"
+proc stringify_dicts(dicts: [Dict], options: Dict := {}): String {
+    alloc o := dict.options(options, {delim: ",", line_end: "\n", columns: none}, "csv.stringify_dicts")
+    alloc names := o.columns
+    if names == none {
+        alloc seen := {}
+        for d in dicts { for name in dict_keys(d) { seen[name] := true } }
+        names := dict_keys(seen)
+    }
+    alloc rows := [names]
+    for d in dicts { append(rows, [has_key(d, name) ? d[name] : none for name in names]) }
+    return length(names) == 0 ? "" : _stringify(rows, o, "stringify_dicts")
+}
+
+# The rows of a table with `delim` between the fields.
+# Outdated since 0.4.0: use csv.parse(text, {delim: ";"}).
+proc parse_with_delim(text: String, delim: String): [[String]] { return _parse(text, {delim: delim}, "parse_with_delim") }
+
+# As `parse_dicts`, with `delim` between the fields.
+# Outdated since 0.4.0: use csv.parse_dicts(text, {delim: ";"}).
+proc parse_dicts_with_delim(text: String, delim: String): [{String}] { return parse_dicts(text, {delim: delim}) }
+
+# As `stringify`, with `delim` between the fields.
+# Outdated since 0.4.0: use csv.stringify(rows, {delim: ";"}).
+proc stringify_with_delim(rows: [List], delim: String): String {
+    return _stringify(rows, {delim: delim, line_end: "\n"}, "stringify_with_delim")
 }
