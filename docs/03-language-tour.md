@@ -407,6 +407,98 @@ finds `length(5)` in a program that has no types at all.
 Two decision records say why it is this way: [the first types](adr/0013-optional-types.md) and
 [types for whole programs](adr/0075-types-for-whole-programs.md), of which the first two steps are built.
 
+### Generators: one value after the other
+
+A proc with a `yield` in it hands out values one by one, and `for` takes them:
+
+```omg
+proc countdown(n) {
+    emit "begin"
+    loop n > 0 {
+        yield n
+        n -= 1
+    }
+    emit "end"
+}
+for x in countdown(3) { emit x }        # begin, 3, 2, 1, end
+```
+
+A call of such a proc runs nothing of it yet. It gives a `Generator`, and the
+loop runs that from one `yield` to the next. So nothing has to be there before
+it is needed, and the caller can stop at any time. That suits what comes bit by
+bit, what is large, and what has no end:
+
+```omg
+proc pieces(path) {
+    alloc f := file_open(path, "rb")
+    defer file_close(f)
+    loop true {
+        alloc piece := file_read(f, 65536)
+        if length(piece) == 0 { return }
+        yield piece
+    }
+}
+
+proc has_a_zero(path) {
+    for piece in pieces(path) {
+        if 0 in piece { return true }       # the file is closed here, too
+    }
+    return false
+}
+```
+
+- **However the loop ends, the generator ends with it**: at the last value, by
+  `break` or `return`, or by an error. Its `finally` and `defer` are carried out then.
+- `return` without a value ends a generator early. With a value it is a
+  SyntaxError: what it gives is what it yields.
+- One generator is for one loop. A second loop over the same one is a
+  ValueError; call the proc again for another.
+- `[f(x) for x in g]`, `[*g]` and `x in g` take a generator too, and so does
+  `for i, x in g`, where `i` counts from 0. The first two make a list of
+  all the values, so not for one that never ends.
+
+Without a loop, `g.next()` gives the next value, and `none` when there is none
+left, or what stands in the brackets: `g.next("over")`. `g.close()` ends it. Two
+side by side:
+
+```omg
+proc down(n) { loop n > 0 { yield n  n -= 1 } }
+proc letters() { for c in "abc" { yield c } }
+alloc first := down(2)
+alloc second := letters()
+loop true {
+    alloc n := first.next()
+    if n == none { break }
+    emit f"{n}{second.next()}"          # 2a ← and 1b in the second turn
+}
+second.close()
+```
+
+A class whose objects go into `for` writes its [`__iter__`](#operators-for-your-own-classes)
+best with `yield`:
+
+```omg
+class Tree {
+    proc init(value, left := none, right := none) {
+        self.value := value
+        self.left := left
+        self.right := right
+    }
+    proc __iter__() {
+        if self.left != none { for x in self.left { yield x } }
+        yield self.value
+        if self.right != none { for x in self.right { yield x } }
+    }
+}
+emit [*Tree(2, Tree(1), Tree(3))]       # [1, 2, 3]
+```
+
+As a type it is written `Generator`: `proc countdown(n: Int): Generator`. `yield`
+is a word only at the beginning of a statement, with a value behind it. A value
+from a generator costs about 100 ns. Of a list that is there anyway, a loop
+over the list is much faster. The
+[decision record](adr/0084-generators.md) says why it is this way.
+
 ## Classes & inheritance
 
 OMG has first-class single-inheritance classes with implicit `self`,
@@ -530,7 +622,7 @@ object is `none`. A method whose name begins and ends with `__` and that is
 not in this table (nor `__call__`) is an error, so that a slip is found at once.
 
 `__iter__` gives a list, a dict or a text to go through, or another object that
-has an `__iter__`:
+has an `__iter__`. It can also [`yield`](#generators-one-value-after-the-other) the values:
 
 ```omg
 class Deck {
