@@ -13,12 +13,12 @@ param($program, $dir, [int]$seeds, [int]$rounds, $keep = "")
 $ErrorActionPreference = "Continue"
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 Add-Type @"
-public static class Sum { public static string Of(string p) { uint s = 0; foreach (byte v in System.IO.File.ReadAllBytes(p)) s = unchecked(s * 31 + v); return s.ToString(); } }
+public static class Sum { public static string Of(string p) { uint s = 0; byte[] b = System.IO.File.ReadAllBytes(p); foreach (byte v in b) s = unchecked(s * 31 + v); return b.Length + " " + s; } }
 "@
 $script:wrong = 0
 function Wrong($what, $more) {
   "WRONG: $what"
-  $more | Select-Object -First 20
+  $more | Select-Object -Last 40
   $script:wrong += 1
   if ($keep -ne "" -and (Test-Path "$dir\before.vhd")) { Copy-Item "$dir\before.vhd" "$keep\$($what -replace '[^a-z0-9]+', '-').vhd" }
 }
@@ -58,12 +58,13 @@ function Fill() {
   fsutil usn createjournal m=1048576 a=65536 X: | Out-Null
 }
 
-# What Windows keeps for itself is none of our business.
+# What Windows keeps for itself is none of our business. The size that it lists for a second name of a
+# file can be an old one, so this reads them.
 $own = '^/(System Volume Information|\$RECYCLE\.BIN)( |/)'
 function Tree() {
   Get-ChildItem -LiteralPath X:\ -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
     $p = $_.FullName.Substring(2).Replace("\", "/")
-    if ("$p " -notmatch $own) { if ($_.PSIsContainer) { "$p dir 0 0" } else { "$p file $($_.Length) $([Sum]::Of($_.FullName))" } }
+    if ("$p " -notmatch $own) { if ($_.PSIsContainer) { "$p dir 0 0" } else { "$p file $([Sum]::Of($_.FullName))" } }
   }
 }
 function Ours($disk) {
@@ -104,7 +105,7 @@ foreach ($kind in @(@("4K", 64, 4096), @("512", 48, 512), @("64K", 200, 65536)))
     Attach $disk
     # /f looks at a disk that nobody uses. Otherwise what Windows does meanwhile can look like damage.
     $check = chkdsk X: /f /x
-    if ($LASTEXITCODE -ne 0) { Wrong "$name chkdsk $LASTEXITCODE" ($check | Where-Object { $_ -notmatch "Progress|Phase|^ *$" }) }
+    if ($LASTEXITCODE -ne 0) { Wrong "$name chkdsk $LASTEXITCODE" ($check | Where-Object { $_ -notmatch "Progress|Phase| processed\.|^ *$" }) }
     foreach ($i in 1..50) { if (Test-Path X:\) { break }; Start-Sleep -Milliseconds 200 }
     $different = Compare-Object -CaseSensitive $ours (Tree | Sort-Object -CaseSensitive)
     if ($different) { Wrong "$name files" ($different | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) }
