@@ -330,13 +330,13 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps ufull; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "36 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "37 files" "$osb_build"
 
 # With one that looks after hardware, for that of osb_part_acpi, and one that leaves
 # something behind for the firmware, for osb_part_uefi.
@@ -2993,6 +2993,7 @@ osb_last() {
         upinned) echo "pinned done" ;;
         uowntime) echo "own time done" ;;
         udumps) echo "dumps done" ;;
+        ufull) echo "full done" ;;
         *) echo "the end" ;;
     esac
 }
@@ -3080,9 +3081,11 @@ wait
 wait
 (osb_same dumps_one udumps 2 -cpu max) &
 (osb_same dumps_four udumps 3 -M q35 -cpu max -smp 4) &
+(osb_same full_two ufull 2 -cpu max -smp 2) &
+(osb_same full_four ufull 2 -M q35 -smp 4) &
 wait
 local osb_p
-for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo unotify ulimits userve uasync ucopy uareas utrace useccomp uipc uowntime; do
+for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo unotify ulimits userve uasync ucopy uareas utrace useccomp uipc uowntime ufull; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
 done
 osb_as_linux uepoll epoll_two:2
@@ -3097,6 +3100,7 @@ osb_as_linux upinned pinned_one:2 pinned_four:3
 cp tests/fixtures/os/udumps.expected "$OSB_W/udumps.linux"
 osb_as_linux udumps dumps_one:2 dumps_four:3
 osb_as_linux uowntime owntime_one:2 owntime_two:2
+osb_as_linux ufull full_two:2 full_four:2
 # nor this one, which uses up all of the memory.
 cp tests/fixtures/os/uhunger.expected "$OSB_W/uhunger.linux"
 osb_as_linux uhunger hunger_one:2 hunger_two:1
