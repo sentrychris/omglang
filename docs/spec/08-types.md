@@ -104,7 +104,7 @@ emit Number                     # SyntaxError
 proc f(x: Thing) { }            # UndefinedIdentError, before it runs
 ```
 
-**[types.default]** A default value and what a pattern, `for` or a comprehension gives to a name with a type are tested too.
+**[types.default]** A default value and what a pattern, `for` or a comprehension gives to a name with a type are tested too. A pattern is gone through from left to right: first whether it has as many items as the List, then each name with its type and each pattern in it in turn.
 
 ```omg
 ;;;omg
