@@ -584,6 +584,16 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
 - **`o.text := o.text + more`** (`mg_into`): the runtime gets the owner and the
   key with the operands, finds what is there now, and lets it grow when nobody
   else has it (`rt_add_into`). `mg_into` only decides what is worth asking.
+- **A value that is only looked at has no count** (`mg_find_lent`): the one in the
+  middle of `grid[y][x]`, `self.items[i]`, `length(o.name)` or `a[i].kind == k`.
+  It is lent (`MG_LENT_ACC`, or not `owned` on the machine stack) if nothing between
+  the instruction that takes it out and the one that looks at it can take it away from
+  where it is, and if that is itself a variable or lent. A new instruction is taken
+  for one that can, until it is in `MG_LOOKS`; a new builtin, until it is in
+  `MG_LOOKING`. Whatever hands a value on, instead of looking at it, has to ask
+  `mg_needs_drop` first, or go through `mg_take_owned`. Sometimes the runtime makes the
+  value, as with a letter that is not ASCII: `.lend` gives that to `rt_keep_lent`,
+  which has it until 16 others have come.
 - **Ints that wait for the other operand are in R8 to R11** (`VK_REG`,
   given out by `mg_free_reg`), and arithmetic with a constant changes
   them there. Only the fast version does this. An instruction that can
