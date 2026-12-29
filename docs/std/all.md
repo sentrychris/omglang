@@ -574,7 +574,7 @@ Connections that nobody on the way can read or change (TLS 1.3 and 1.2). [More](
 - [`read(most: Int := 65536): Bytes`](tls.md#connectionread): The bytes that have come, as soon as there are any, and at most so many.
 - [`write(data: String | List)`](tls.md#connectionwrite): Sends all of a text or of bytes.
 - [`finish()`](tls.md#connectionfinish): Says that nothing more will be written.
-- [`waiting(): Bool`](tls.md#connectionwaiting): Whether `read` has an answer without waiting: something has come, or the end.
+- [`waiting(ms: Int := 0): Bool`](tls.md#connectionwaiting): Whether `read` has an answer without waiting: something has come, or the end.
 - [`close()`](tls.md#connectionclose): Ends it, and the connection below as well.
 - [`tls.client(host: String, options: Dict := {}): clients.Client`](tls.md#client): The engine of a client for the server `host`, with the options of `connect`, for programs that move the bytes themselves.
 - [`tls.start(c, host: String, options: Dict := {}): Connection`](tls.md#start): TLS on top of a connection that is there already, with the options of `connect`.

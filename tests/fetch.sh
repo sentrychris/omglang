@@ -32,6 +32,7 @@ trap ft_stop EXIT
 ft_start() {
     local log="$1" tries=0
     shift
+    : >"$log"
     "$@" >"$log" 2>&1 &
     FT_PIDS="$FT_PIDS $!"
     while [ $tries -lt 100 ]; do
