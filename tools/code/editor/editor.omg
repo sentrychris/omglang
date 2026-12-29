@@ -1,0 +1,273 @@
+;;;omg
+
+# tools/code/editor/editor.omg
+#
+# The widget that shows a model (text/model.omg) and lets people write in it. What it can do is in commands (editor/actions.omg and others),
+# which get the editor and change its model and its selections; it says itself only where things are and what they look like.
+#
+# A selection is [line, column, line, column]: where it began, and where the caret is. There is always one at least, and
+# the first one is the main one.
+
+import "../../draw/canvas.omg" as canvas
+import "../../draw/font.omg" as letters
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../../ui/scroll.omg" as scroll
+import "../base/event.omg" as event
+import "../base/util.omg" as util
+import "../text/buffer.omg" as buffer
+import "../text/model.omg" as models
+import "../work/look.omg" as look
+
+class Editor extends scroll.Rolling {
+    alloc role := "textbox"
+    alloc focusable := true
+    alloc plain_keys := true
+    alloc model := none
+    alloc selections := [[0, 0, 0, 0]]
+    alloc options := {}                # the settings that begin with "editor.", for the language of the model, without that beginning
+    alloc clips := true
+    alloc services := none
+    alloc context := {editorTextFocus: true, editorFocus: true, textInputFocus: true, editorReadonly: false}      # what conditions can ask about this one: "editorReadonly", "suggestWidgetVisible", ...
+
+    # `services`: the workbench, or a dict with those of its fields that a test needs ({} will do)
+    proc init(services) {
+        super.init()
+        self.services := services
+        self.context := {**self.context}
+        self.name := "Editor"
+        self.on_cursor := event.Event()        # {editor, reason}: the selections have changed
+        self.on_scroll := event.Event()
+        self.on_model := event.Event()         # another text is shown
+        self.on_focus := event.Event()
+        self.on_blur := event.Event()
+        self.on_type := event.Event()          # the text that was typed, after it is there
+        self.read_options()
+    }
+    proc read_options() {
+        alloc s := has_key(self.services, "settings") ? self.services.settings : none
+        alloc out := {fontSize: 14, fontFamily: "monospace", lineHeight: 0, tabSize: 4, insertSpaces: true, lineNumbers: "on", readOnly: false}
+        if s != none {
+            for id in s.known { if id[:7] == "editor." { out[id[7:]] := s.get_for(id, self.model == none ? "" : self.model.language) } }
+        }
+        self.options := out
+        self.style := 0
+        self.changed()
+        return none
+    }
+    proc set_model(model) {
+        if self.stop != none { self.stop() }
+        self.model := model
+        self.selections := [[0, 0, 0, 0]]
+        self.top := 0
+        self.left := 0
+        self.stop := model == none ? none : model.on_change.on(proc(e) { self.after_change(e) })
+        self.read_options()
+        self.on_model.fire(self)
+        return none
+    }
+    alloc stop := none
+    proc after_change(e) {
+        self.set_selections([self.carried(s, e.changes) for s in self.selections], "model")
+        self.changed()
+        return none
+    }
+    proc carried(s, changes) {
+        alloc a := [s[0], s[1]]
+        alloc b := [s[2], s[3]]
+        for c in changes {
+            a := models.moved(a, c.range, models.end_of(c), false)
+            b := models.moved(b, c.range, models.end_of(c), false)
+        }
+        return [*a, *b]
+    }
+
+    # --- selections ---
+
+    # Selections that touch become one. reason: "keyboard", "mouse", "model", "command" ...
+    proc set_selections(list: [[Int]], reason: String) {
+        self.selections := list
+        self.damage()
+        self.on_cursor.fire({editor: self, reason: reason})
+        return none
+    }
+    proc caret(): [Int] { return self.selections[0][2:] }
+
+    # Change the text at several places and say where the selections are then (none: they move with the text).
+    # join: part of the step that Undo takes back.
+    proc edit(edits: [Dict], after, join: Bool) {
+        if self.model.readonly or self.options.readOnly { return false }
+        alloc before := self.selections
+        self.model.edit(edits, {before: before, join: join})
+        if after != none { self.set_selections(after, "command") }
+        self.model.set_after(self.selections)
+        return true
+    }
+    proc undo() {
+        alloc s := self.model.undo()
+        if s != none { self.set_selections(s, "command") }
+        return self.reveal_caret()
+    }
+    proc redo() {
+        alloc s := self.model.redo()
+        if s != none { self.set_selections(s, "command") }
+        return self.reveal_caret()
+    }
+    # Writing: the text goes to each caret.
+    proc type_in(text: String) {
+        alloc edits := []
+        for s in self.selections {
+            alloc r := models.before([s[2], s[3]], [s[0], s[1]]) ? [s[2], s[3], s[0], s[1]] : s
+            append(edits, {range: r, text: text})
+        }
+        if self.model.readonly or self.options.readOnly { return none }
+        alloc places := self.model.edit(edits, {before: self.selections, join: true})
+        self.set_selections([[p[2], p[3], p[2], p[3]] for p in places], "keyboard")
+        self.model.set_after(self.selections)
+        self.reveal_caret()
+        self.on_type.fire(text)
+        return none
+    }
+
+    # --- places on the screen ---
+
+    proc font(): Dict { return look.mono(self.options.fontFamily, self.options.fontSize * theme.now.scale, false, false) }
+    proc row_h(): Int {
+        alloc h := self.options.lineHeight
+        alloc size := self.options.fontSize
+        return theme.px(h == 0 ? size * 1.5 : (h < 8 ? h * size : h))
+    }
+    proc gutter(): Int { return ceil(letters.advance(self.font(), 48) * util.most(5, length("" + self.model.line_count()) + 2)) + theme.px(18) }
+    proc full_h() { return self.model == none ? 0 : self.model.line_count() * self.row_h() + util.most(0, self.h - self.row_h()) }
+    # The rows from first to last that can be seen.
+    proc seen(): [Int] {
+        alloc first := self.top // self.row_h()
+        return [first, util.least(self.model.line_count() - 1, first + self.h // self.row_h() + 1)]
+    }
+    # Where a place is, in pixels of the window: [x, y, width of the character, height]
+    proc spot_of(p: [Int]): [Int] {
+        alloc b := self.model.line(p[0])
+        return [self.x + self.gutter() + self.x_of(b, p[1]) - self.left, self.y + p[0] * self.row_h() - self.top, theme.px(8), self.row_h()]
+    }
+    proc x_of(b: Bytes, col: Int): Int {
+        alloc f := self.font()
+        alloc x := 0.0
+        alloc tab := letters.advance(f, 32) * self.options.tabSize
+        for cp in utf8.decode_range(b, 0, col) { x := cp == 9 ? (floor(x / tab + 0.001) + 1) * tab : x + letters.advance(f, cp) }
+        return floor(x + 0.5)
+    }
+    # The place at a pixel of the window.
+    proc place_at(x: Int, y: Int): [Int] {
+        alloc line := util.between((y - self.y + self.top) // self.row_h(), 0, self.model.line_count() - 1)
+        alloc b := self.model.line(line)
+        alloc want := x - self.x - self.gutter() + self.left
+        alloc c := 0
+        alloc last := 0
+        loop c < length(b) {
+            alloc next := buffer.after(b, c)
+            alloc at := self.x_of(b, next)
+            if (last + at) / 2 >= want { return [line, c] }
+            last := at
+            c := next
+        }
+        return [line, length(b)]
+    }
+    # Scroll so that a place can be seen: "near" (as little as it takes), "center", "top", or "center-if-far".
+    proc show_place(p: [Int], how: String) {
+        alloc h := self.row_h()
+        alloc y := p[0] * h
+        if how == "center" or how == "center-if-far" and (y < self.top or y + h > self.top + self.h) {
+            self.roll_to(y - self.h // 2)
+        } elif how == "top" { self.roll_to(y) } else { self.roll_into(y, y + h) }
+        return none
+    }
+    proc reveal_caret() { return self.show_place(self.caret(), "near") }
+    proc spot() { return self.spot_of(self.caret()) }
+
+    # Where one was, to come back to after a restart.
+    proc state(): Dict { return {selections: self.selections, top: self.top // util.most(1, self.row_h())} }
+    proc restore(state: Dict) {
+        self.set_selections([self.model.valid_range(s) for s in state.selections ?? [[0, 0, 0, 0]]], "command")
+        self.top := (state.top ?? 0) * self.row_h()
+        return none
+    }
+
+    # --- drawing ---
+
+    proc paint() {
+        alloc c := look.c
+        canvas.fill(self.x, self.y, self.w, self.h, c["editor.background"])
+        if self.model == none { return none }
+        alloc h := self.row_h()
+        alloc f := self.font()
+        alloc g := self.gutter()
+        alloc [first, last] := self.seen()
+        alloc lift := (h - f.asc - f.desc) // 2 + f.asc
+        for i in first..=last {
+            alloc y := self.y + i * h - self.top
+            alloc b := self.model.line(i)
+            alloc no := utf8.cps("" + (i + 1))
+            canvas.text(f, no, 0, length(no), self.x + g - theme.px(18) - letters.measure(f, no, 0, length(no)), y + lift, i == self.caret()[0] ? c["editorLineNumber.activeForeground"] : c["editorLineNumber.foreground"])
+            alloc old := scroll.clip_to(self.x + g, self.y, self.w - g, self.h)
+            if old == none { continue }
+            for s in self.selections {
+                alloc r := models.before([s[2], s[3]], [s[0], s[1]]) ? [s[2], s[3], s[0], s[1]] : s
+                if i < r[0] or i > r[2] or r[0] == r[2] and r[1] == r[3] { continue }
+                alloc x0 := i == r[0] ? self.x_of(b, r[1]) : 0
+                alloc x1 := i == r[2] ? self.x_of(b, r[3]) : self.x_of(b, length(b)) + theme.px(8)
+                canvas.fill(self.x + g + x0 - self.left, y, x1 - x0, h, c["editor.selectionBackground"])
+            }
+            alloc x := self.x + g - self.left
+            alloc cps := utf8.decode_range(b, 0, length(b))
+            alloc from := 0
+            for k, cp in cps {
+                if cp == 9 {
+                    canvas.text(f, cps, from, k, x + self.x_of(b, from), y + lift, c["editor.foreground"])
+                    from := k + 1
+                }
+            }
+            canvas.text(f, cps, from, length(cps), x + (from == 0 ? 0 : self.x_of(b, from)), y + lift, c["editor.foreground"])
+            for s2 in self.selections {
+                if s2[2] == i and self.focused() { canvas.fill(x + self.x_of(b, s2[3]), y, theme.px(2), h, c["editorCursor.foreground"]) }
+            }
+            scroll.clip_back(old)
+        }
+        return none
+    }
+
+    # --- the keyboard and the mouse ---
+
+    proc writes() { return self.model != none and not (self.model.readonly or self.options.readOnly) }
+    proc key(name, held) {
+        if self.model == none or (held & (core.CTRL | core.ALT)) != 0 { return false }
+        if name == "space" { name := " " }
+        if name == "enter" { name := "\n" }
+        if length(name) != 1 { return false }
+        self.type_in(name)
+        return true
+    }
+    proc focus() {
+        self.damage()
+        self.on_focus.fire(self)
+        return none
+    }
+    proc blur() {
+        self.damage()
+        self.on_blur.fire(self)
+        return none
+    }
+    proc pointer(x, y) { return x < self.x + self.gutter() ? "arrow" : "text" }
+    proc press(x, y, button, clicks, held) {
+        self.win.set_focus(self)
+        if self.model == none { return true }
+        alloc p := self.place_at(x, y)
+        self.set_selections([[*((held & core.SHIFT) != 0 ? self.selections[0][:2] : p), *p]], "mouse")
+        return true
+    }
+    proc drag(x, y) {
+        if self.model != none { self.set_selections([[*self.selections[0][:2], *self.place_at(x, y)]], "mouse") }
+        return none
+    }
+    proc value() { return self.model == none ? "" : self.model.line_text(self.caret()[0]) }
+}

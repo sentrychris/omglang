@@ -1,0 +1,408 @@
+;;;omg
+
+# tools/code/text/model.omg
+#
+# A text that is open: its bytes (buffer.omg), what was done to it and can be
+# undone, what is marked in it, its language, and how it lies on the disk (the
+# ends of its lines, its character set). Several editors can show one model.
+# It knows nothing of windows, carets or files.
+#
+# A place is [line, column] and a range [line, column, line, column], all from 0;
+# columns count bytes of UTF-8 (chars.omg turns them into other counts).
+#
+#     alloc m := model.Model("a := 1\n", {language: "omg"})
+#     m.on_change.on(proc(e) { ... e.changes ... })
+#     m.edit([{range: [0, 0, 0, 1], text: "b"}], {})
+#     m.undo()
+#
+# WHAT A CHANGE SAYS. `changes` has one {range, text, lines, ends} for each edit, from the
+# last in the text to the first. `range` is where the old text was, before any
+# of them; since later ones come first it is also right when they are carried
+# out one after the other. `text` are the bytes that are there now, `lines` how many
+# newlines are in them, and `end` the place behind them, once this one and those
+# before it in the text are done.
+
+import "../base/event.omg" as event
+import "buffer.omg" as buffer
+
+alloc MOST_UNDO := 5000                # steps that can be undone
+alloc ids := [0]
+
+proc before(a: [Int], b: [Int]): Bool { return a[0] < b[0] or a[0] == b[0] and a[1] < b[1] }
+proc same(a: [Int], b: [Int]): Bool { return a[0] == b[0] and a[1] == b[1] }
+
+proc bytes_of(text: String | List): Bytes { return type_of(text) == 4 ? to_bytes(string_bytes(text)) : to_bytes(text) }
+
+# Without "\r": [the bytes, how many "\r\n", how many "\n" alone or "\r" alone]
+proc plain_lines(b: Bytes): List {
+    alloc n := length(b)
+    alloc crlf := 0
+    alloc lf := 0
+    alloc cr := 0
+    alloc i := 0
+    loop i < n {
+        alloc c := b[i]
+        if c == 10 { lf += 1 } elif c == 13 {
+            if i + 1 < n and b[i + 1] == 10 {
+                crlf += 1
+                i += 1
+            } else { cr += 1 }
+        }
+        i += 1
+    }
+    if crlf + cr == 0 { return [b, 0, lf] }
+    alloc out := bytes_repeat(0, n - crlf)
+    alloc at := 0
+    i := 0
+    loop i < n {
+        alloc c2 := b[i]
+        if c2 == 13 {
+            c2 := 10
+            if i + 1 < n and b[i + 1] == 10 { i += 1 }
+        }
+        out[at] := c2
+        at += 1
+        i += 1
+    }
+    return [out, crlf, lf + cr]
+}
+
+# Where a place goes when an edit is made: `end` is what is behind the new text now. `stays` says
+# that one where the text is put in stays before it.
+proc moved(p: [Int], range: [Int], end: [Int], stays: Bool): [Int] {
+    if p[0] < range[0] or p[0] == range[0] and p[1] < range[1] { return p }
+    if p[0] == range[0] and p[1] == range[1] and stays { return p }
+    if p[0] > range[2] { return [p[0] - range[2] + end[0], p[1]] }
+    if p[0] == range[2] and p[1] >= range[3] { return [end[0], p[1] - range[3] + end[1]] }
+    # it was in what is gone
+    return stays ? [range[0], range[1]] : [end[0], end[1]]
+}
+
+class Model {
+    alloc eol := "\n"                  # how lines end in the file: "\n" or "\r\n"
+    alloc encoding := "utf8"           # and its character set, as files.encoding has them,
+    alloc bom := false                 # with a mark in front
+    alloc language := "plaintext"
+    alloc path := ""                   # where it is on the disk, "" for one that is nowhere yet
+    alloc uri := ""                    # "file:///...", "untitled:Untitled-1", "git:/...": what tells it from others
+    alloc readonly := false
+    alloc version := 1                 # grows with every change, also by Undo
+    alloc state := 1                   # which text this is: Undo brings an old one back
+    alloc saved := 1                   # the one that is on the disk
+    alloc past := []                   # [{steps, before, after, from, to, open}, ...]
+    alloc future := []
+    alloc decorations := {}            # owner -> [{range, style, grows}, ...], see decorate()
+    alloc tokens := none               # the colours of its lines: see grammar/tokens.omg
+    alloc closed := false
+
+    proc init(text, options: Dict) {
+        ids[0] += 1
+        self.id := ids[0]
+        for k, v in options { self[k] := v }
+        self.on_change := event.Event()          # {model, changes, version, undoing, redoing, flush, reason}
+        self.on_marks := event.Event()           # the owner whose decorations have changed
+        self.on_state := event.Event()           # saved or not, another language, other ends of lines ...: which it was
+        self.on_close := event.Event()
+        alloc [b, crlf, lf] := plain_lines(bytes_of(text))
+        if not has_key(options, "eol") { self.eol := crlf > lf ? "\r\n" : "\n" }
+        self.mixed := crlf > 0 and lf > 0
+        self.buffer := buffer.Buffer(b)
+    }
+
+    # --- reading ---
+
+    proc line_count(): Int { return self.buffer.lines }
+    proc line(i: Int): Bytes { return self.buffer.line(i) }
+    proc line_length(i: Int): Int { return self.buffer.line_length(i) }
+    proc line_text(i: Int): String { return bytes_to_string(self.buffer.line(i)) }
+    proc bytes(): Bytes { return self.buffer.bytes() }
+    # As one string, with "\n" at the ends of lines.
+    proc text(): String { return bytes_to_string(self.buffer.bytes()) }
+    proc bytes_in(r: [Int]): Bytes { return self.buffer.part(r[0], r[1], r[2], r[3]) }
+    proc text_in(r: [Int]): String { return bytes_to_string(self.buffer.part(r[0], r[1], r[2], r[3])) }
+    proc offset(p: [Int]): Int { return self.buffer.offset(p[0], p[1]) }
+    proc place(offset: Int): [Int] { return self.buffer.place(offset) }
+    proc end(): [Int] { return [self.buffer.lines - 1, self.buffer.line_length(self.buffer.lines - 1)] }
+    proc whole(): [Int] { return [0, 0, *self.end()] }
+    # A place that is there, and not inside of a character.
+    proc valid(p: [Int]): [Int] {
+        if p[0] < 0 { return [0, 0] }
+        if p[0] >= self.buffer.lines { return self.end() }
+        if p[1] <= 0 { return [p[0], 0] }
+        alloc b := self.buffer.line(p[0])
+        return [p[0], buffer.snap(b, p[1])]
+    }
+    proc valid_range(r: [Int]): [Int] {
+        alloc a := self.valid([r[0], r[1]])
+        alloc b := self.valid([r[2], r[3]])
+        return before(b, a) ? [*b, *a] : [*a, *b]
+    }
+
+    # --- changing ---
+
+    # Put texts in place of others, all at once: [{range, text}, ...], where text is a String or bytes.
+    # The ranges are those of the text as it is now and must not overlap (they may touch). options, all optional:
+    #     before, after       what editors want back with Undo and Redo: any value, their selections
+    #     join                true: part of the last step (see stop())
+    #     reason              passed on to who listens
+    # Returns the ranges of the new texts, in the order of `edits`.
+    proc edit(edits: [Dict], options: Dict): [[Int]] {
+        if length(edits) == 0 { return [] }
+        alloc from := self.state
+        ids[0] += 1
+        self.state := ids[0]
+        alloc [changes, back, places] := self.carry_out(edits)
+        alloc step := {changes: [{range: c.range, text: c.text} for c in changes[::-1]], back: back}
+        alloc n := length(self.past)
+        if n > 0 and self.past[n - 1].open and (options.join ?? false) {
+            alloc e := self.past[n - 1]
+            append(e.steps, step)
+            e.to := self.state
+            if has_key(options, "after") { e.after := options.after }
+        } else {
+            if n > 0 { self.past[n - 1].open := false }
+            append(self.past, {steps: [step], before: options.before ?? none, after: options.after ?? none, from: from, to: self.state, open: true})
+            if n >= MOST_UNDO { list_pop(self.past, 0) }
+        }
+        self.future := []
+        self.told(changes, {reason: options.reason ?? ""}, from)
+        return places
+    }
+    # What comes next is a step of its own for Undo.
+    proc stop() {
+        alloc n := length(self.past)
+        if n > 0 { self.past[n - 1].open := false }
+        return none
+    }
+    # What editors want back with Redo, when they know it only after the edit.
+    proc set_after(v) {
+        alloc n := length(self.past)
+        if n > 0 { self.past[n - 1].after := v }
+        return none
+    }
+    # True when the user could go on with this step.
+    proc is_open(): Bool {
+        alloc n := length(self.past)
+        return n > 0 and self.past[n - 1].open
+    }
+
+    # [the changes, the edits that undo them, the ranges of the new texts]
+    proc carry_out(edits: [Dict]): List {
+        alloc list := []
+        for i, e in edits { append(list, {i: i, range: self.valid_range(e.range), text: plain_lines(bytes_of(e.text))[0]}) }
+        list := sorted(list)
+        for k in 1..length(list) {
+            alloc [one, two] := [list[k - 1].range, list[k].range]
+            if before([two[0], two[1]], [one[2], one[3]]) { raise("ValueError", f"edits overlap: {one} and {two}") }
+        }
+        alloc places := list_repeat(none, length(edits))
+        alloc back := []
+        alloc line := 0                              # what the edits before this one have done to the number of a line,
+        alloc last := -1                             # and in this line, by its old number,
+        alloc col := 0                               # to a column
+        for e in list {
+            alloc r := e.range
+            alloc b: Bytes := e.text
+            alloc n := buffer.newlines(b, 0, length(b))
+            alloc c0 := r[1] + (r[0] == last ? col : 0)
+            alloc l0 := r[0] + line
+            alloc end := [l0 + n, n == 0 ? c0 + length(b) : length(b) - after_newline(b)]
+            e.lines := n
+            e.end := end
+            places[e.i] := [l0, c0, *end]
+            append(back, {range: [l0, c0, *end], text: self.bytes_in(r)})
+            line := end[0] - r[2]
+            col := end[1] - r[3]
+            last := r[2]
+        }
+        alloc changes := []
+        for k in 0..length(list) {
+            alloc e2 := list[length(list) - 1 - k]
+            alloc r2 := e2.range
+            self.buffer.replace(r2[0], r2[1], r2[2], r2[3], e2.text)
+            append(changes, {range: r2, text: e2.text, lines: e2.lines, end: e2.end})
+        }
+        self.move_marks(changes)
+        return [changes, back, places]
+    }
+
+    proc told(changes, more, from) {
+        self.version += 1
+        if self.tokens != none { self.tokens.changed(changes) }
+        self.on_change.fire({model: self, changes: changes, version: self.version, undoing: false, redoing: false, flush: false, reason: "", **more})
+        if (from == self.saved) != (self.state == self.saved) { self.on_state.fire("dirty") }
+        return none
+    }
+
+    proc can_undo(): Bool { return length(self.past) > 0 }
+    proc can_redo(): Bool { return length(self.future) > 0 }
+    # Returns what was given as `before` with the step, or none.
+    proc undo() {
+        if length(self.past) == 0 { return none }
+        alloc e := list_pop(self.past)
+        e.open := false
+        append(self.future, e)
+        alloc from := self.state
+        self.state := e.from
+        for k in 0..length(e.steps) {
+            alloc [changes, _, _] := self.carry_out(e.steps[length(e.steps) - 1 - k].back)
+            self.told(changes, {undoing: true}, from)
+            from := self.state
+        }
+        return e.before
+    }
+    proc redo() {
+        if length(self.future) == 0 { return none }
+        alloc e := list_pop(self.future)
+        append(self.past, e)
+        alloc from := self.state
+        self.state := e.to
+        for s in e.steps {
+            alloc [changes, _, _] := self.carry_out(s.changes)
+            self.told(changes, {redoing: true}, from)
+            from := self.state
+        }
+        return e.after
+    }
+
+    # Another text altogether, as when the file has changed on the disk. Only what differs is changed, so that
+    # carets and marks stay where they are, and Undo brings the old one back.
+    proc set_text(text, options: Dict) {
+        alloc new: Bytes := plain_lines(bytes_of(text))[0]
+        alloc old: Bytes := self.bytes()
+        alloc n := length(new) < length(old) ? length(new) : length(old)
+        alloc a := 0
+        loop a < n and new[a] == old[a] { a += 1 }
+        if a == length(new) and a == length(old) { return none }
+        loop a > 0 and (a < length(old) and (old[a] & 0xC0) == 0x80 or a < length(new) and (new[a] & 0xC0) == 0x80) { a -= 1 }
+        alloc z := 0
+        loop z < n - a and new[length(new) - 1 - z] == old[length(old) - 1 - z] { z += 1 }
+        loop z > 0 and (old[length(old) - z] & 0xC0) == 0x80 { z -= 1 }
+        self.stop()
+        self.edit([{range: [*self.place(a), *self.place(length(old) - z)], text: new[a:length(new) - z]}], options)
+        self.stop()
+        return none
+    }
+
+    # --- saved or not ---
+
+    proc is_dirty(): Bool { return self.state != self.saved }
+    proc mark_saved() {
+        alloc was := self.is_dirty()
+        self.saved := self.state
+        self.stop()
+        if was { self.on_state.fire("dirty") }
+        return none
+    }
+    # What is on the disk is none of the texts that were here.
+    proc mark_unsaved() {
+        alloc was := self.is_dirty()
+        self.saved := 0
+        if was == false { self.on_state.fire("dirty") }
+        return none
+    }
+    proc set_eol(eol: String) {
+        if eol == self.eol { return none }
+        self.eol := eol
+        self.mark_unsaved()
+        self.on_state.fire("eol")
+        return none
+    }
+    proc set_language(id: String) {
+        if id == self.language { return none }
+        self.language := id
+        self.on_state.fire("language")
+        return none
+    }
+    # The bytes for the disk in UTF-8, with the ends of lines that the file has.
+    proc file_bytes(): Bytes {
+        alloc b := self.bytes()
+        if self.eol == "\n" { return b }
+        alloc out := bytes_repeat(0, length(b) + self.buffer.lines - 1)
+        alloc at := 0
+        for c in b {
+            if c == 10 {
+                out[at] := 13
+                at += 1
+            }
+            out[at] := c
+            at += 1
+        }
+        return out
+    }
+
+    # --- marks that move with the text ---
+
+    # All that `owner` has marked: [{range, style, ...}, ...], instead of what it had before. `style` is the name of
+    # a look, or a dict that says it: see editor/marks.omg. `grows` says whether typing at its
+    # ends makes a mark longer: "none" (the default), "both", "before", "after". They keep moving with the text until
+    # the owner says something else. The dicts are kept and changed in place, so an owner can hold on to them.
+    proc decorate(owner: String, list: [Dict]) {
+        if length(list) == 0 {
+            if has_key(self.decorations, owner) == false or length(self.decorations[owner]) == 0 { return none }
+        }
+        self.decorations[owner] := list
+        self.on_marks.fire(owner)
+        return none
+    }
+    proc move_marks(changes: [Dict]) {
+        for owner, list in self.decorations {
+            for d in list {
+                for c in changes {
+                    alloc r := d.range
+                    if r[2] < c.range[0] or r[2] == c.range[0] and r[3] < c.range[1] { continue }
+                    alloc how := d.grows ?? "none"
+                    alloc empty := r[0] == r[2] and r[1] == r[3]
+                    alloc a := moved([r[0], r[1]], c.range, end_of(c), how == "both" or how == "before")
+                    alloc b := moved([r[2], r[3]], c.range, end_of(c), not (how == "both" or how == "after" or empty and how == "none"))
+                    d.range := before(b, a) ? [*a, *a] : [*a, *b]
+                }
+            }
+        }
+        return none
+    }
+
+    # Nobody shows it any more.
+    proc close() {
+        if self.closed { return none }
+        self.closed := true
+        self.on_close.fire(self)
+        for e in [self.on_change, self.on_marks, self.on_state, self.on_close] { e.clear() }
+        return none
+    }
+}
+
+proc after_newline(b: Bytes): Int {
+    alloc i := length(b)
+    loop i > 0 and b[i - 1] != 10 { i -= 1 }
+    return i
+}
+# The place behind the new text of a change while those before it in the text are still to come.
+proc end_of(c: Dict): [Int] {
+    if c.lines == 0 { return [c.range[0], c.range[1] + length(c.text)] }
+    return [c.range[0] + c.lines, length(c.text) - after_newline(c.text)]
+}
+
+# In the order of the text. Two at the same place stay as they came.
+proc sorted(list: [Dict]): [Dict] {
+    alloc fine := true
+    for i in 1..length(list) {
+        if before([list[i].range[0], list[i].range[1]], [list[i - 1].range[0], list[i - 1].range[1]]) { fine := false }
+    }
+    if fine { return list }
+    alloc m := length(list) // 2
+    alloc a := sorted(list[:m])
+    alloc b := sorted(list[m:])
+    alloc out := []
+    alloc [i, j] := [0, 0]
+    loop i < length(a) or j < length(b) {
+        if j == length(b) or i < length(a) and not before([b[j].range[0], b[j].range[1]], [a[i].range[0], a[i].range[1]]) {
+            append(out, a[i])
+            i += 1
+        } else {
+            append(out, b[j])
+            j += 1
+        }
+    }
+    return out
+}

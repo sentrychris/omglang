@@ -1,0 +1,157 @@
+;;;omg
+
+# tools/code/work/files.omg
+#
+# The texts that are open, each once, whoever shows it, and the way to and from the disk.
+#
+#     alloc m := wb.files.open(uri.of_path("/home/ada/a.omg"))      # the model, read now if it is not there yet; raises when it cannot be read
+#     wb.files.save(m, {reason: "explicit"}, proc(ok) { ... })
+#
+# Who has to do something with a text before it goes to the disk (format it, take blanks away) adds itself to `savers`:
+#     append(wb.files.savers, proc(model, how, done) { ...  done() })
+# Texts that are on no disk (`git:`, `untitled:` ...) come from who adds a reader for the first part of their URI:
+#     wb.files.readers["git"] := proc(uri) { return {bytes, readonly: true, language: ""} }
+
+import "std/path" as path
+import "std/files" as std_files
+import "../../apps/edit/files.omg" as old
+import "../../lib/utf8.omg" as utf8
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../text/model.omg" as models
+
+class Files {
+    alloc open_ones := {}              # uri -> model
+    alloc holders := {}                # uri -> how many show it
+    alloc readers := {}
+    alloc savers := []
+    alloc last := 0
+    proc init(wb) {
+        self.wb := wb
+        self.on_open := event.Event()      # a model that is new
+        self.on_save := event.Event()      # a model that is on the disk now
+        self.on_dirty := event.Event()     # a model that is saved or not, as it was not before
+        self.on_close := event.Event()
+        self.on_disk := event.Event()      # {created: [path], changed: [path], deleted: [path]}: the disk has changed, through us or others
+        self.readers["untitled"] := proc(uri) { return {bytes: to_bytes([]), readonly: false} }
+    }
+    proc get(uri: String) { return self.open_ones[uri] ?? none }
+    proc all(): List { return [m for _, m in self.open_ones] }
+    proc dirty(): List { return [m for _, m in self.open_ones if m.is_dirty()] }
+
+    proc open(uri: String) {
+        if has_key(self.open_ones, uri) { return self.open_ones[uri] }
+        alloc p := uris.to_path(uri)
+        alloc how := p != "" ? self.read(p, "") : self.readers[uris.scheme(uri)](uri)
+        alloc m := models.Model(how.bytes, {uri: uri, path: p, readonly: how.readonly ?? false, encoding: how.encoding ?? "utf8", bom: how.bom ?? false})
+        m.time := how.time ?? 0
+        m.untitled := uris.scheme(uri) == "untitled"
+        m.language := (how.language ?? "") != "" ? how.language : self.wb.languages.language_of(p == "" ? uri : p, m.line_text(0))
+        self.open_ones[uri] := m
+        self.holders[uri] := 0
+        m.on_state.on(proc(what) { if what == "dirty" { self.on_dirty.fire(m) } })
+        m.on_change.on(proc(e) { self.check_dirty(m) })
+        m.was_dirty := false
+        self.on_open.fire(m)
+        return m
+    }
+    proc check_dirty(m) {
+        if m.is_dirty() != m.was_dirty {
+            m.was_dirty := m.is_dirty()
+            self.on_dirty.fire(m)
+        }
+        return none
+    }
+    # A new text that is nowhere yet.
+    proc untitled(text: String, language: String) {
+        loop true {
+            self.last += 1
+            if not has_key(self.open_ones, f"untitled:Untitled-{self.last}") { break }
+        }
+        alloc m := self.open(f"untitled:Untitled-{self.last}")
+        if text != "" {
+            m.edit([{range: [0, 0, 0, 0], text: text}], {})
+        }
+        if language != "" { m.set_language(language) }
+        return m
+    }
+    # Who shows a text holds it; when nobody does any more and it is saved, it goes.
+    proc hold(m) {
+        self.holders[m.uri] := (self.holders[m.uri] ?? 0) + 1
+        return none
+    }
+    proc let_go(m) {
+        self.holders[m.uri] := (self.holders[m.uri] ?? 1) - 1
+        if self.holders[m.uri] > 0 { return none }
+        dict_delete(self.open_ones, m.uri)
+        dict_delete(self.holders, m.uri)
+        self.on_close.fire(m)
+        m.close()
+        return none
+    }
+
+    # --- the disk ---
+
+    # {bytes in UTF-8, encoding, bom, time, readonly}. encoding "": find out.
+    proc read(p: String, encoding: String): Dict {
+        alloc b := old.read_bytes(p)
+        alloc time := file_mtime(p)
+        if length(b) >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF { return {bytes: b[3:], encoding: "utf8", bom: true, time: time} }
+        return {bytes: b, encoding: "utf8", bom: false, time: time}
+    }
+    # how: {reason: "explicit" | "afterDelay" | "focusOut", path: another place, over: true to write over what others have changed}
+    proc save(m, how: Dict, done: Proc) {
+        alloc p := how.path ?? m.path
+        if p == "" {
+            return self.wb.commands.run("workbench.action.files.saveAs", {model: m, done: done})
+        }
+        alloc rest := self.savers[:]
+        proc step() {
+            if length(rest) > 0 {
+                alloc one := rest[0]
+                rest := rest[1:]
+                return one(m, how, step)
+            }
+            try {
+                alloc b := m.file_bytes()
+                std_files.save(p, m.bom ? to_bytes([0xEF, 0xBB, 0xBF, *b]) : b)
+                m.time := file_mtime(p)
+            } except e {
+                self.wb.notify.error(f"Failed to save '{path.basename(p)}': {e}", [])
+                return done(false)
+            }
+            if p != m.path { self.move(m, uris.of_path(p)) }
+            m.mark_saved()
+            self.check_dirty(m)
+            self.on_save.fire(m)
+            self.on_disk.fire({created: [], changed: [p], deleted: []})
+            return done(true)
+        }
+        return step()
+    }
+    # The text has another name from now on.
+    proc move(m, uri: String) {
+        alloc n := self.holders[m.uri] ?? 0
+        dict_delete(self.open_ones, m.uri)
+        dict_delete(self.holders, m.uri)
+        m.uri := uri
+        m.path := uris.to_path(uri)
+        m.untitled := false
+        self.open_ones[uri] := m
+        self.holders[uri] := n
+        m.set_language(self.wb.languages.language_of(m.path, m.line_text(0)))
+        m.on_state.fire("name")
+        return none
+    }
+    # Forget what was changed and take what is on the disk.
+    proc revert(m) {
+        if m.path != "" and file_exists(m.path) {
+            alloc how := self.read(m.path, m.encoding)
+            m.set_text(how.bytes, {reason: "disk"})
+            m.time := how.time
+        }
+        m.mark_saved()
+        self.check_dirty(m)
+        return none
+    }
+}

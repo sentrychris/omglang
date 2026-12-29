@@ -1,0 +1,282 @@
+;;;omg
+
+# tools/code/text/buffer.omg
+#
+# The bytes of a text (UTF-8), kept so that a change costs the same in a
+# small file and in one of 200 MB. It is a list of chunks of about 8 KB, each
+# with whole lines. A chunk is never changed, only replaced: so a snapshot is
+# a copy of the list, whoever has one can go on reading it while the user
+# types, and Undo needs no copies.
+#
+# Lines end with "\n" here, whatever the file has (see model.omg). Lines and
+# columns count from 0, and a column is a byte in its line. One that is inside
+# of a character is the caller's mistake: snap() finds the beginning.
+
+alloc CHUNK := 8192                    # bytes that a chunk has, about
+alloc NONE := bytes_repeat(0, 0)
+
+# {b: its bytes, n: how many lines end in it, at: where its lines begin, or none until somebody asks}
+proc chunk(b: Bytes, n: Int): Dict { return {b: b, n: n, at: none} }
+
+proc newlines(b: Bytes, from: Int, to: Int): Int {
+    alloc n := 0
+    alloc i := from
+    loop i < to {
+        if b[i] == 10 { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+# The places where the lines of a chunk begin. The last one is where a line would begin
+# after its last newline, or behind its end.
+proc starts(c: Dict): [Int] {
+    if c.at == none {
+        alloc b: Bytes := c.b
+        alloc n := length(b)
+        alloc at := [0]
+        alloc i := 0
+        loop i < n {
+            if b[i] == 10 { append(at, i + 1) }
+            i += 1
+        }
+        c.at := at
+    }
+    return c.at
+}
+
+# Cut bytes into chunks. All but the last end with a newline, and only the last
+# one of a text may not.
+proc cut(b: Bytes): [Dict] {
+    alloc out := []
+    alloc n := length(b)
+    alloc from := 0
+    alloc lines := 0
+    alloc i := 0
+    alloc end := 0                     # behind the last newline seen
+    loop i < n {
+        if b[i] == 10 {
+            lines += 1
+            end := i + 1
+            if end - from >= CHUNK {
+                append(out, chunk(from == 0 and end == n ? b : b[from:end], lines))
+                from := end
+                lines := 0
+            }
+        }
+        i += 1
+    }
+    if from < n { append(out, chunk(from == 0 ? b : b[from:], lines)) }
+    return out
+}
+
+class Buffer {
+    alloc chunks := []
+    alloc size := 0                    # bytes
+    alloc lines := 1
+    alloc lines_to := []               # how many lines end before chunk k,
+    alloc bytes_to := []               # and how many bytes are before it;
+    alloc known := 0                   # right for that many chunks
+    alloc last := 0                    # the chunk that was looked at last
+
+    proc init(b: Bytes) { self.set(b) }
+    proc set(b: Bytes) {
+        self.chunks := cut(b)
+        self.size := length(b)
+        alloc n := 1
+        for c in self.chunks { n += c.n }
+        self.lines := n
+        self.known := 0
+        self.last := 0
+        return none
+    }
+
+    # A text of its own with the same bytes, which costs next to nothing.
+    proc snapshot() {
+        alloc s := Buffer(NONE)
+        s.chunks := self.chunks[:]
+        s.size := self.size
+        s.lines := self.lines
+        return s
+    }
+
+    # Work out where the chunks begin, as far as chunk k.
+    proc know(k: Int) {
+        alloc i := self.known
+        if i > k { return none }
+        alloc [l, b] := [self.lines_to, self.bytes_to]
+        alloc chunks := self.chunks
+        list_truncate(l, i)
+        list_truncate(b, i)
+        alloc [lines, bytes] := [0, 0]
+        if i > 0 {
+            lines := l[i - 1] + chunks[i - 1].n
+            bytes := b[i - 1] + length(chunks[i - 1].b)
+        }
+        loop i <= k {
+            append(l, lines)
+            append(b, bytes)
+            alloc c := chunks[i]
+            lines += c.n
+            bytes += length(c.b)
+            i += 1
+        }
+        self.known := i
+        return none
+    }
+    # The chunk that has a line, by its number in `lines_to`, or a byte in `bytes_to`.
+    proc chunk_with(line: Int): Int {
+        alloc n := length(self.chunks)
+        if n == 0 { return 0 }
+        self.know(n - 1)
+        alloc to := self.lines_to
+        alloc k := self.last
+        if k < n and to[k] <= line and (k + 1 == n or line < to[k + 1]) { return k }
+        k := below(to, line)
+        # a last line without a newline, which begins where the last chunk ends
+        self.last := k
+        return k
+    }
+
+    # [chunk, where the line begins in it, where it ends without its newline]
+    proc find(line: Int): [Int] {
+        if line < 0 or line >= self.lines { raise("IndexError", f"there is no line {line}") }
+        if length(self.chunks) == 0 { return [0, 0, 0] }
+        alloc k := self.chunk_with(line)
+        alloc c := self.chunks[k]
+        alloc at := starts(c)
+        alloc i := line - self.lines_to[k]
+        alloc from := at[i]
+        alloc to := i + 1 < length(at) ? at[i + 1] - 1 : length(c.b)
+        return [k, from, to]
+    }
+
+    # The bytes of a line, without its end.
+    proc line(line: Int): Bytes {
+        alloc [k, from, to] := self.find(line)
+        return length(self.chunks) == 0 ? NONE[:] : self.chunks[k].b[from:to]
+    }
+    proc line_length(line: Int): Int {
+        alloc [_, from, to] := self.find(line)
+        return to - from
+    }
+
+    # How many bytes are before a place, and the place behind so many bytes.
+    proc offset(line: Int, col: Int): Int {
+        if length(self.chunks) == 0 { return 0 }
+        alloc [k, from, _] := self.find(line)
+        return self.bytes_to[k] + from + col
+    }
+    proc place(offset: Int): [Int] {
+        if offset <= 0 or length(self.chunks) == 0 { return [0, 0] }
+        if offset >= self.size { return [self.lines - 1, self.line_length(self.lines - 1)] }
+        self.know(length(self.chunks) - 1)
+        alloc k := below(self.bytes_to, offset)
+        alloc rest := offset - self.bytes_to[k]
+        alloc at := starts(self.chunks[k])
+        alloc i := below(at, rest)
+        return [self.lines_to[k] + i, rest - at[i]]
+    }
+
+    # The bytes from one place to another.
+    proc part(l0: Int, c0: Int, l1: Int, c1: Int): Bytes {
+        if length(self.chunks) == 0 { return NONE[:] }
+        alloc [k0, a, _] := self.find(l0)
+        alloc [k1, b, _] := self.find(l1)
+        if k0 == k1 { return self.chunks[k0].b[a + c0:b + c1] }
+        alloc n := self.bytes_to[k1] + b + c1 - self.bytes_to[k0] - a - c0
+        alloc out := bytes_repeat(0, n)
+        alloc first: Bytes := self.chunks[k0].b
+        alloc at := length(first) - a - c0
+        bytes_copy(first, a + c0, out, 0, at)
+        for k in k0 + 1..k1 {
+            alloc m: Bytes := self.chunks[k].b
+            bytes_copy(m, 0, out, at, length(m))
+            at += length(m)
+        }
+        bytes_copy(self.chunks[k1].b, 0, out, at, b + c1)
+        return out
+    }
+    proc bytes(): Bytes {
+        alloc out := bytes_repeat(0, self.size)
+        alloc at := 0
+        for c in self.chunks {
+            bytes_copy(c.b, 0, out, at, length(c.b))
+            at += length(c.b)
+        }
+        return out
+    }
+
+    # Put `b` in place of what is between two places.
+    proc replace(l0: Int, c0: Int, l1: Int, c1: Int, b: Bytes) {
+        if length(self.chunks) == 0 {
+            self.set(b[:])
+            return none
+        }
+        alloc [k0, a, _] := self.find(l0)
+        alloc [k1, e, _] := self.find(l1)
+        a += c0
+        e += c1
+        alloc first: Bytes := self.chunks[k0].b
+        alloc end: Bytes := self.chunks[k1].b
+        alloc left := a
+        alloc right := length(end) - e
+        alloc gone := self.bytes_to[k1] + e - self.bytes_to[k0] - a
+        # a chunk that is not the last has to end with a newline, so what comes next may be needed
+        alloc next := k1 + 1
+        alloc tail := right == 0 and k1 + 1 < length(self.chunks) and (length(b) > 0 ? b[length(b) - 1] != 10 : left > 0 and first[left - 1] != 10)
+        # and small ones that are neighbours become one
+        if tail or (left + length(b) + right < CHUNK // 4 and next < length(self.chunks) and length(self.chunks[next].b) < CHUNK) {
+            next += 1
+        }
+        alloc more := next > k1 + 1 ? length(self.chunks[k1 + 1].b) : 0
+        alloc all := bytes_repeat(0, left + length(b) + right + more)
+        bytes_copy(first, 0, all, 0, left)
+        bytes_copy(b, 0, all, left, length(b))
+        bytes_copy(end, e, all, left + length(b), right)
+        if more > 0 { bytes_copy(self.chunks[k1 + 1].b, 0, all, left + length(b) + right, more) }
+        alloc before := 0
+        for k in k0..next { before += self.chunks[k].n }
+        alloc new := cut(all)
+        alloc after := 0
+        for c in new { after += c.n }
+        if length(new) == next - k0 {
+            for i, c in new { self.chunks[k0 + i] := c }
+        } else {
+            self.chunks := [*self.chunks[:k0], *new, *self.chunks[next:]]
+        }
+        self.lines += after - before
+        self.size += length(b) - gone
+        if self.known > k0 { self.known := k0 }
+        if self.last >= length(self.chunks) { self.last := 0 }
+        return none
+    }
+}
+
+# The last of these numbers, which grow, that is not above n: its place.
+proc below(list: [Int], n: Int): Int {
+    alloc a := 0
+    alloc b := length(list)
+    loop a + 1 < b {
+        alloc m := (a + b) // 2
+        if list[m] <= n { a := m } else { b := m }
+    }
+    return a
+}
+
+# The beginning of the character that column c of a line is in.
+proc snap(b: Bytes, c: Int): Int {
+    if c <= 0 { return 0 }
+    if c >= length(b) { return length(b) }
+    loop c > 0 and (b[c] & 0xC0) == 0x80 { c -= 1 }
+    return c
+}
+# Behind the character that begins at c.
+proc after(b: Bytes, c: Int): Int {
+    alloc n := length(b)
+    if c >= n { return n }
+    c += 1
+    loop c < n and (b[c] & 0xC0) == 0x80 { c += 1 }
+    return c
+}
+proc before(b: Bytes, c: Int): Int { return c <= 0 ? 0 : snap(b, c - 1) }

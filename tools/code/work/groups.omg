@@ -1,0 +1,544 @@
+;;;omg
+
+# tools/code/work/groups.omg
+#
+# The middle of the window: groups of pages with their tabs, beside and below each other. A page is what a tab shows: a text, two of them
+# compared, a picture, the settings.
+#
+#     wb.editors.open("file:///home/ada/a.omg", {preview: true, selection: [3, 0, 3, 5]})
+#     wb.editors.register("image", {title: "Image", test: proc(uri) { return 10 }, make: proc(wb, uri, how) { return a Page }})
+#     wb.editors.active            # the page in use, or none
+#     wb.editors.editor()          # its Editor (editor/editor.omg), if it has one
+
+import "std/path" as path
+import "../../draw/canvas.omg" as canvas
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../../ui/menus.omg" as menus
+import "../../ui/scroll.omg" as scroll
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "look.omg" as look
+
+alloc ids := [0]
+
+# What a tab shows. Those that extend it say what they are; on_change tells when title, icon or "dirty" are others now.
+class Page {
+    alloc kind := ""                   # the name it was registered with
+    alloc uri := ""
+    alloc icon := "file"
+    alloc widget := none               # what fills the group; it gets the keyboard when the page does, or `focus_on` in it
+    alloc group := none
+    alloc preview := false             # shown for the time being: the next page takes its place. Its title is slanted
+    alloc pinned := false
+    alloc editor := none               # for pages with a text: the Editor
+    proc init(wb) {
+        ids[0] += 1
+        self.id := ids[0]
+        self.wb := wb
+        self.on_change := event.Event()
+    }
+    proc title(): String { return path.basename(uris.to_path(self.uri)) }
+    # What tells two with the same title apart, in grey: a folder.
+    proc detail(): String { return "" }
+    proc tip(): String { return self.title() }
+    proc is_dirty(): Bool { return false }
+    proc can_save(): Bool { return false }
+    proc save(how: Dict, done: Proc) { return done(true) }
+    # The tab is closed: let go of what it holds. Nobody is asked here any more.
+    proc close() { return none }
+    proc focus() { return self.wb.focus_on(self.widget) }
+    # The page is seen now, or not any more.
+    proc shown_now(yes: Bool) { return none }
+    # What brings it back after a restart (with `uri` and `kind`), and that again.
+    proc state(): Dict { return {} }
+    proc restore(state: Dict) { return none }
+    # A second one of the same, for a group beside this one, or none if there can only be one.
+    proc twin() { return none }
+    proc reveal(selection: [Int]) { return none }
+}
+
+# A group: tabs, and one page.
+class Group extends core.Widget {
+    alloc clips := true
+    alloc active := none
+    alloc first := 0                   # how far the tabs are scrolled, in pixels
+    alloc mark := none
+    alloc held_tab := none
+    alloc shown_w := 0                 # the width that the tabs were scrolled for
+    proc init(area) {
+        super.init()
+        self.area := area
+        self.wb := area.wb
+        self.pages := []
+        self.recent := []              # the pages, the one in use last at the end
+        self.name := "Editor Group"
+        self.context := {activeEditorGroup: true}
+    }
+    proc tab_h() { return theme.px(35) }
+    proc arrange() {
+        if self.active != none and self.w != self.shown_w {
+            self.shown_w := self.w
+            self.show_tab(self.active)
+        }
+        if self.active != none { self.active.widget.put(self.x, self.y + self.tab_h(), self.w, util.most(0, self.h - self.tab_h())) }
+        return none
+    }
+    # [[page, x, w], ...]
+    proc spots(): List {
+        alloc out := []
+        alloc x := self.x - self.first
+        for p in self.pages {
+            alloc w := util.most(theme.px(90), core.text_width(utf8.cps(p.title()), "body") + (self.detail_of(p) == "" ? 0 : core.text_width(utf8.cps(self.detail_of(p)), "small") + theme.px(6)) + theme.px(66))
+            append(out, [p, x, w])
+            x += w
+        }
+        return out
+    }
+    # The folder, where two have the same title.
+    proc detail_of(p) {
+        for o in self.pages { if o.id != p.id and o.title() == p.title() { return p.detail() } }
+        return ""
+    }
+    proc buttons() {
+        alloc out := []
+        alloc x := self.x + self.w - theme.px(8)
+        if self.active == none { return out }
+        alloc more := {resource: self.active.uri, activeEditor: self.active.kind}
+        alloc rest := self.wb.menus.rest("editor/title", more, self.active)
+        if length(rest) > 0 {
+            x -= theme.px(24)
+            append(out, {x: x, icon: "ellipsis", tip: "More Actions...", run: proc() { menus.open_at(self.win, rest, self.x + self.w - theme.px(200), self.y + self.tab_h()) }})
+        }
+        for it in [k for k in self.wb.menus.live("editor/title", more) if k.name == "navigation"][::-1] {
+            x -= theme.px(24)
+            append(out, {x: x, icon: it.icon, tip: it.title, run: proc() { return self.wb.commands.run(it.command, self.active) }})
+        }
+        return out
+    }
+    proc tab_at(x, y) {
+        if y >= self.y + self.tab_h() { return none }
+        for s in self.spots() { if x >= s[1] and x < s[1] + s[2] { return s } }
+        return none
+    }
+    proc button_at(x, y) {
+        if y >= self.y + self.tab_h() { return none }
+        for b in self.buttons() { if x >= b.x and x < b.x + theme.px(24) { return b } }
+        return none
+    }
+    proc moved(x, y) {
+        alloc b := self.button_at(x, y)
+        alloc s := b == none ? self.tab_at(x, y) : none
+        self.mark := s == none ? none : s[0].id
+        self.tip := b != none ? b.tip : (s == none ? "" : s[0].tip())
+        return self.damage()
+    }
+    proc leave() {
+        self.mark := none
+        self.damage()
+        return super.leave()
+    }
+    proc press(x, y, button, clicks, held) {
+        self.area.set_group(self)
+        alloc b := self.button_at(x, y)
+        if b != none {
+            if button == 1 {
+                alloc run := b.run
+                run()
+            }
+            return true
+        }
+        alloc s := self.tab_at(x, y)
+        if s == none {
+            if button == 1 and clicks == 2 and y < self.y + self.tab_h() { self.wb.commands.run("workbench.action.files.newUntitledFile", none) }
+            return button == 1
+        }
+        alloc p := s[0]
+        if button == 2 or button == 1 and x >= s[1] + s[2] - theme.px(28) {
+            self.area.close(p, proc(ok) { })
+            return true
+        }
+        if button != 1 { return false }
+        self.turn_to(p, true)
+        if clicks == 2 and p.preview { self.area.keep(p) }
+        return true
+    }
+    proc wheel(turn, x, y) {
+        if y >= self.y + self.tab_h() { return false }
+        self.first := util.between(self.first - turn * theme.px(60), 0, util.most(0, self.tabs_w() - self.w + theme.px(80)))
+        self.damage()
+        return true
+    }
+    proc tabs_w() {
+        alloc w := 0
+        for s in self.spots() { w += s[2] }
+        return w
+    }
+    proc menu_at(x, y) {
+        alloc s := self.tab_at(x, y)
+        if s == none { return none }
+        return self.wb.menus.items("editor/title/context", {resource: s[0].uri}, s[0])
+    }
+    # Put a page in, at a place in the row of tabs (-1: after the one in use).
+    proc put_page(p, at: Int) {
+        if at < 0 {
+            at := length(self.pages)
+            if self.active != none { for i, o in self.pages { if o.id == self.active.id { at := i + 1 } } }
+        }
+        p.group := self
+        self.pages := [*self.pages[:at], p, *self.pages[at:]]
+        return none
+    }
+    proc turn_to(p, focus: Bool) {
+        if self.active == none or self.active.id != p.id {
+            if self.active != none {
+                self.active.shown_now(false)
+                self.take(self.active.widget)
+            }
+            self.active := p
+            self.add(p.widget)
+            p.shown_now(true)
+            self.show_tab(p)
+        }
+        self.recent := [*[o for o in self.recent if o.id != p.id], p]
+        self.area.set_group(self)
+        self.area.tell()
+        if focus { p.focus() }
+        return none
+    }
+    proc show_tab(p) {
+        if self.w <= 0 { return none }
+        for s in self.spots() {
+            if s[0].id != p.id { continue }
+            alloc room := self.w - theme.px(8) - theme.px(24) * length(self.buttons())
+            if s[1] + s[2] > self.x + room { self.first += s[1] + s[2] - self.x - room }
+            alloc x := s[1]
+            if x < self.x { self.first := util.most(0, self.first - (self.x - x)) }
+        }
+        return none
+    }
+    # Take a page out without closing it.
+    proc take_page(p) {
+        self.pages := [o for o in self.pages if o.id != p.id]
+        self.recent := [o for o in self.recent if o.id != p.id]
+        if self.active != none and self.active.id == p.id {
+            alloc had := self.win != none and self.win.focused != none and self.wb.is_within(self.win.focused, self)
+            p.shown_now(false)
+            self.take(p.widget)
+            self.active := none
+            if length(self.recent) > 0 { self.turn_to(self.recent[-1], had) } else { self.area.tell() }
+        }
+        self.changed()
+        return none
+    }
+    proc describe(): Dict { return {**super.describe(), kids: [*[{role: "tab", name: s[0].title(), value: "", states: [*(self.active != none and s[0].id == self.active.id ? ["selected"] : []), *(s[0].is_dirty() ? ["unsaved"] : [])], rect: [s[1], self.y, s[2], self.tab_h()], kids: []} for s in self.spots()], *[k.describe() for k in self.kids]]} }
+    proc paint() {
+        alloc c := look.c
+        alloc h := self.tab_h()
+        canvas.fill(self.x, self.y, self.w, self.h, c["editor.background"])
+        if length(self.pages) == 0 { return self.paint_empty() }
+        canvas.fill(self.x, self.y, self.w, h, c["editorGroupHeader.tabsBackground"])
+        canvas.fill(self.x, self.y + h - theme.px(1), self.w, theme.px(1), c["editorGroupHeader.tabsBorder"])
+        alloc used := self.area.group == self
+        alloc back := scroll.clip_to(self.x, self.y, self.w - theme.px(8) - theme.px(24) * length(self.buttons()), h)
+        if back != none {
+            for s in self.spots() {
+                alloc p := s[0]
+                alloc on := p.id == self.active.id
+                canvas.fill(s[1], self.y, s[2], on ? h : h - theme.px(1), c[on ? "tab.activeBackground" : "tab.inactiveBackground"])
+                canvas.fill(s[1] + s[2] - theme.px(1), self.y, theme.px(1), h, c["tab.border"])
+                if on { canvas.fill(s[1], self.y, s[2] - theme.px(1), theme.px(1), used ? c["tab.activeBorderTop"] : 0) }
+                alloc ink := c[on ? "tab.activeForeground" : "tab.inactiveForeground"]
+                alloc x := s[1] + theme.px(10)
+                if type_of(p.icon) == 7 {
+                    alloc draw := p.icon
+                    draw(x, self.y + (h - theme.px(16)) // 2, theme.px(16))
+                } else { look.sign(p.icon, x, self.y + (h - theme.px(16)) // 2, theme.px(16), ink) }
+                x += theme.px(22)
+                alloc t := utf8.cps(p.title())
+                core.text_in(t, "body", x, self.y, s[2], h, "start", p.preview ? look.faded(ink, 0.8) : ink)
+                x += core.text_width(t, "body") + theme.px(6)
+                if self.detail_of(p) != "" { core.text_in(utf8.cps(self.detail_of(p)), "small", x, self.y, s[2], h, "start", c["descriptionForeground"]) }
+                alloc cx := s[1] + s[2] - theme.px(26)
+                if p.is_dirty() and self.mark != p.id { look.sign("circle-filled", cx, self.y + (h - theme.px(16)) // 2, theme.px(16), ink) } elif on or self.mark == p.id {
+                    look.sign("close", cx, self.y + (h - theme.px(16)) // 2, theme.px(16), ink)
+                }
+            }
+            scroll.clip_back(back)
+        }
+        for b in self.buttons() { look.sign(b.icon, b.x + theme.px(4), self.y + (h - theme.px(16)) // 2, theme.px(16), c["icon.foreground"]) }
+        return none
+    }
+    # A group without pages: the keys to begin with.
+    proc paint_empty() {
+        alloc c := look.c
+        alloc y := self.y + self.h // 2 - theme.px(60)
+        for id in ["workbench.action.showCommands", "workbench.action.quickOpen", "workbench.action.findInFiles", "workbench.action.files.openFolder", "workbench.action.terminal.toggleTerminal"] {
+            if not self.wb.commands.has(id) { continue }
+            core.text_in(utf8.cps(self.wb.commands.get(id).title), "body", self.x, y, self.w // 2 - theme.px(8), theme.px(24), "end", c["descriptionForeground"])
+            core.text_in(utf8.cps(self.wb.keys.label(id)), "body", self.x + self.w // 2 + theme.px(8), y, self.w // 2, theme.px(24), "start", c["foreground"])
+            y += theme.px(28)
+        }
+        return none
+    }
+}
+
+# All groups, as a tree: a group, or {across: Bool, parts: [...], shares: [Float]}.
+class Area extends core.Widget {
+    alloc group := none                # the one in use
+    alloc active := none               # and its page
+    proc init(wb) {
+        super.init()
+        self.wb := wb
+        self.kinds := []
+        self.on_active := event.Event()        # another page is in use: the page, or none
+        self.on_open := event.Event()
+        self.on_close := event.Event()
+        self.on_change := event.Event()        # a page has another title, or is saved or not
+        self.group := Group(self)
+        self.tree := self.group
+        self.kids := [self.group]
+        self.grab := none
+    }
+    # A kind of page. test: proc(uri) -> how well it can show that: 0 not at all, 1 if nobody else does, 10 it is for that, 20 only that.
+    # make: proc(wb, uri, how) -> Page.
+    proc register(kind: String, how: Dict) { return append(self.kinds, {kind: kind, title: kind, **how}) }
+    proc kinds_for(uri: String): [Dict] {
+        alloc out := []
+        for k in self.kinds {
+            alloc test := k.test
+            alloc n := test(uri)
+            if n <= 0 { continue }
+            alloc at := 0
+            loop at < length(out) and out[at].points >= n { at += 1 }
+            out := [*out[:at], {**k, points: n}, *out[at:]]
+        }
+        return out
+    }
+    proc groups(): List {
+        alloc out := []
+        proc walk(t) {
+            if has_key(t, "shares") { for p in t.parts { walk(p) } } else { append(out, t) }
+        }
+        walk(self.tree)
+        return out
+    }
+    proc pages(): List {
+        alloc out := []
+        for g in self.groups() { out := [*out, *g.pages] }
+        return out
+    }
+    proc editor() { return self.active == none ? none : self.active.editor }
+    proc find(uri: String) {
+        for g in [self.group, *self.groups()] { for p in g.pages { if p.uri == uri { return p } } }
+        return none
+    }
+
+    # Show something. what: a URI or a Page. how: {preview, pinned, focus (true), selection: [l0, c0, l1, c1], group: a Group,
+    # side: "right" or "below" (a group beside the one in use, made if there is none), kind: which kind of page, at: which tab}
+    # Returns the page, or none when it cannot be shown (the user has been told).
+    proc open(what, how: Dict) {
+        alloc g := how.group ?? self.group
+        alloc side := how.side ?? none
+        if side == true { side := "right" }
+        if side == "right" or side == "below" { g := self.beside(g, side) }
+        alloc page := none
+        alloc fresh := false
+        if type_of(what) == 4 {
+            for p in g.pages { if p.uri == what and (how.kind ?? p.kind) == p.kind { page := p } }
+            if page == none {
+                alloc kinds := self.kinds_for(what)
+                if has_key(how, "kind") { kinds := [k for k in kinds if k.kind == how.kind] }
+                if length(kinds) == 0 {
+                    self.wb.notify.error(f"There is no editor for {what}", [])
+                    return none
+                }
+                try {
+                    alloc make := kinds[0].make
+                    page := make(self.wb, what, how)
+                } except e {
+                    if env_get("OMG_CODE_STRICT") != none { raise() }
+                    self.wb.notify.error(f"Unable to open '{path.basename(uris.to_path(what))}': {e}", [])
+                    return none
+                }
+                page.kind := kinds[0].kind
+                page.uri := what
+                fresh := true
+            }
+        } else {
+            page := what
+            fresh := page.group == none
+            if not fresh { g := page.group }
+        }
+        if fresh {
+            alloc preview := (how.preview ?? false) and self.wb.settings.get("workbench.editor.enablePreview") != false
+            alloc old := none
+            for p2 in g.pages { if p2.preview { old := p2 } }
+            alloc at := how.at ?? -1
+            if preview and old != none { for i, o in g.pages { if o.id == old.id { at := i } } }
+            page.preview := preview
+            page.pinned := how.pinned ?? false
+            g.put_page(page, at)
+            page.on_change.on(proc(v) {
+                if page.preview and page.is_dirty() { page.preview := false }
+                if page.group != none { page.group.damage() }
+                self.on_change.fire(page)
+            })
+            g.turn_to(page, how.focus ?? true)
+            if preview and old != none { self.drop(old) }
+            self.on_open.fire(page)
+        } else {
+            if not (how.preview ?? false) { self.keep(page) }
+            g.turn_to(page, how.focus ?? true)
+        }
+        if has_key(how, "selection") and how.selection != none { page.reveal(how.selection) }
+        return page
+    }
+    # A page that was only looked at stays.
+    proc keep(p) {
+        if p.preview {
+            p.preview := false
+            p.group.damage()
+        }
+        return none
+    }
+    proc set_group(g) {
+        if self.group == g { return none }
+        alloc was := self.group
+        self.group := g
+        was.damage()
+        g.damage()
+        return self.tell()
+    }
+    proc tell() {
+        alloc p := self.group.active
+        if p == self.active { return none }
+        self.active := p
+        self.wb.context.set("activeEditor", p == none ? none : p.kind)
+        self.wb.context.set("activeEditorIsDirty", p != none and p.is_dirty())
+        self.wb.context.set("editorIsOpen", p != none)
+        self.on_active.fire(p)
+        return none
+    }
+    # Close a page. When it has changes that no other page shows, the user is asked first; done(false): it stays.
+    proc close(p, done: Proc) {
+        if p.is_dirty() and length([o for o in self.pages() if o.uri == p.uri]) == 1 {
+            return self.wb.ask_save([p], proc(yes) {
+                if yes { self.drop(p) }
+                done(yes)
+            })
+        }
+        self.drop(p)
+        return done(true)
+    }
+    proc drop(p) {
+        alloc g := p.group
+        if g == none { return none }
+        g.take_page(p)
+        p.group := none
+        p.close()
+        self.on_close.fire(p)
+        if length(g.pages) == 0 and length(self.groups()) > 1 { self.remove_group(g) }
+        return none
+    }
+
+    # --- groups beside each other ---
+
+    # A new group beside g: "left", "right", "above" or "below".
+    proc split(g, side: String) {
+        alloc fresh := Group(self)
+        alloc across := side == "left" or side == "right"
+        alloc first := side == "left" or side == "above"
+        proc change(t) {
+            if t == g { return {across: across, parts: first ? [fresh, g] : [g, fresh], shares: [0.5, 0.5]} }
+            if not has_key(t, "shares") { return t }
+            for i, p in t.parts {
+                if p == g and t.across == across {
+                    alloc at := first ? i : i + 1
+                    alloc n := length(t.parts) + 1
+                    return {across: across, parts: [*t.parts[:at], fresh, *t.parts[at:]], shares: [1.0 / n for _ in 0..n]}
+                }
+            }
+            t.parts := [change(p) for p in t.parts]
+            return t
+        }
+        self.tree := change(self.tree)
+        self.add(fresh)
+        self.wb.context.set("multipleEditorGroups", true)
+        self.set_group(fresh)
+        return fresh
+    }
+    proc beside(g, side) {
+        alloc all := self.groups()
+        for i, o in all { if o == g and i + 1 < length(all) { return all[i + 1] } }
+        return self.split(g, side)
+    }
+    proc remove_group(g) {
+        alloc all := self.groups()
+        if length(all) == 1 { return none }
+        alloc at := 0
+        for i, o in all { if o == g { at := i } }
+        alloc next := all[at > 0 ? at - 1 : 1]
+        proc change(t) {
+            if not has_key(t, "shares") { return t }
+            alloc parts := [change(p) for p in t.parts if p != g]
+            if length(parts) == 1 { return parts[0] }
+            alloc sum := 0.0
+            alloc shares := [t.shares[i] for i, p in t.parts if p != g]
+            for s in shares { sum += s }
+            return {across: t.across, parts: parts, shares: [s / sum for s in shares]}
+        }
+        self.tree := change(self.tree)
+        self.take(g)
+        self.wb.context.set("multipleEditorGroups", length(all) > 2)
+        if self.group == g {
+            self.set_group(next)
+            if next.active != none { next.active.focus() }
+        }
+        self.changed()
+        return none
+    }
+    proc arrange() {
+        self.edges := []
+        proc put(t, x, y, w, h) {
+            if not has_key(t, "shares") { return t.put(x, y, w, h) }
+            alloc whole := t.across ? w : h
+            alloc at := 0
+            alloc sum := 0.0
+            for i, p in t.parts {
+                sum += t.shares[i]
+                alloc end := i == length(t.parts) - 1 ? whole : floor(whole * sum + 0.5)
+                if t.across { put(p, x + at, y, end - at, h) } else { put(p, x, y + at, w, end - at) }
+                if i < length(t.parts) - 1 { append(self.edges, {tree: t, at: i, across: t.across, spot: (t.across ? x : y) + end, from: t.across ? y : x, to: t.across ? y + h : x + w, whole: whole}) }
+                at := end
+            }
+            return none
+        }
+        put(self.tree, self.x, self.y, self.w, self.h)
+        return none
+    }
+    alloc edges := []
+    proc edge_at(x, y) {
+        for e in self.edges { if abs((e.across ? x : y) - e.spot) <= theme.px(3) and (e.across ? y : x) >= e.from and (e.across ? y : x) < e.to { return e } }
+        return none
+    }
+    # Moves the edge between two groups; the layout asks this before the groups are.
+    proc move_edge(e, by: Int) {
+        alloc t := e.tree
+        alloc d := by * 1.0 / util.most(1, e.whole)
+        alloc least := theme.px(120) * 1.0 / util.most(1, e.whole)
+        d := util.between(d, least - t.shares[e.at], t.shares[e.at + 1] - least)
+        t.shares[e.at] += d
+        t.shares[e.at + 1] -= d
+        self.changed()
+        return none
+    }
+    proc paint_after() {
+        for e in self.edges {
+            if e.across { canvas.fill(e.spot, e.from, theme.px(1), e.to - e.from, look.c["editorGroup.border"]) } else { canvas.fill(e.from, e.spot, e.to - e.from, theme.px(1), look.c["editorGroup.border"]) }
+        }
+        return none
+    }
+}

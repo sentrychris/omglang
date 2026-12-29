@@ -1,0 +1,349 @@
+;;;omg
+
+# tools/code/work/tree.omg
+#
+# Rows that fold: files, what was found, the outline of a text, variables of a debugger, changes. All of them use this one, so that
+# keys, the mouse, menus and screen readers work the same everywhere.
+#
+#     alloc t := tree.Tree("Files")
+#     t.set_items([{id: "/a", text: "a", icon: "folder", kids: proc(item, fn) { fn([...]) }}])
+#     t.on_open.on(proc(e) { ... e.item ... e.preview ... })
+#
+# An item is a dict:
+#     id        what tells it from the others in the whole tree, also after set_items(): open rows stay open by it
+#     text      what it says; `detail` in grey after it, `note` at the right end
+#     icon      a name for look.sign(), or a proc(x, y, size) that draws it; `ink` is its colour
+#     color     the colour of the text, `strike`, `italic`, `bold`: how it is written
+#     marks     [[from, to], ...] in code points of text: what was looked for
+#     kids      a list, a proc(item, fn) that gives fn a list when it knows it, or none for a leaf
+#     open      is it open when it is seen first?
+#     badge     a few letters at the right end, in `badge_color`
+#     check     true, false or "mixed": a box in front, told to on_check
+#     actions   [{icon, tip, run: proc(item)}, ...]: buttons at the right end of the row under the pointer or the keyboard
+#     context   {name: value} for the conditions of its menu and its keys
+#     tip       what pops up
+
+import "../../draw/canvas.omg" as canvas
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../../ui/scroll.omg" as scroll
+import "../../ui/lists.omg" as lists
+import "../base/event.omg" as event
+import "../base/util.omg" as util
+import "look.omg" as look
+import "input.omg" as input
+
+class Tree extends lists.Rows {
+    alloc role := "tree"
+    alloc row := 22
+    alloc many := true
+    alloc clips := true
+    alloc indent := 8                  # how far a level goes in: the setting workbench.tree.indent
+    alloc single := true               # does one click open a row? workbench.list.openMode
+    alloc background := "sideBar.background"
+    alloc menu_id := ""                # the menu for the right button: see menus.omg
+    alloc services := none             # the workbench, for menus and settings
+    alloc field := none                # a name that is being changed
+
+    proc init(name: String) {
+        super.init()
+        self.name := name
+        self.items := []
+        self.flat := []                # [{item, depth, at}, ...]: the rows
+        self.folded := {}              # id -> open or not, once somebody has said so
+        self.loaded := {}              # id -> its kids
+        self.context := {listFocus: true, treeHasItems: false}
+        self.on_open := event.Event()      # {item, preview, side, focus}
+        self.on_pick := event.Event()      # the items that are chosen
+        self.on_fold := event.Event()      # {item, open}
+        self.on_check := event.Event()     # {item, on}
+        self.on_remove := proc(t) { }
+        self.fn := proc(t) { self.on_pick.fire(self.chosen()) }
+        self.id_of := proc(i) { return self.flat[i].item.id }
+    }
+
+    # --- what is in it ---
+
+    proc set_items(items: [Dict]) {
+        self.items := items
+        self.loaded := {}
+        return self.rebuild()
+    }
+    # Something in the items has changed, or the kids of this one have to be asked for again (none: of all).
+    proc refresh(item) {
+        if item == none { self.loaded := {} } else { dict_delete(self.loaded, item.id) }
+        return self.rebuild()
+    }
+    proc is_open(item: Dict): Bool { return self.folded[item.id] ?? item.open ?? false }
+    proc has_kids(item: Dict): Bool { return (item.kids ?? none) != none and not (type_of(item.kids) == 5 and length(item.kids) == 0) }
+    proc kids_of(item: Dict): List {
+        alloc k := item.kids
+        if type_of(k) == 5 { return k }
+        if not has_key(self.loaded, item.id) {
+            self.loaded[item.id] := []
+            alloc now := true
+            k(item, proc(list) {
+                self.loaded[item.id] := list
+                if not now { self.rebuild() }
+            })
+            now := false
+        }
+        return self.loaded[item.id]
+    }
+    proc rebuild() {
+        alloc chosen := {}
+        for i in self.picks() { if i < length(self.flat) { chosen[self.flat[i].item.id] := true } }
+        alloc here := self.at >= 0 and self.at < length(self.flat) ? self.flat[self.at].item.id : none
+        alloc flat := []
+        proc walk(items, depth) {
+            for it in items {
+                append(flat, {item: it, depth: depth})
+                if self.has_kids(it) and self.is_open(it) { walk(self.kids_of(it), depth + 1) }
+            }
+        }
+        walk(self.items, 0)
+        self.flat := flat
+        self.context["treeHasItems"] := length(flat) > 0
+        self.picked := {}
+        self.at := -1
+        self.from := -1
+        for i2, f in flat {
+            if has_key(chosen, f.item.id) { self.picked[i2] := true }
+            if f.item.id == here { self.at := i2 }
+        }
+        return self.set_count(length(flat))
+    }
+    proc text_of(i) { return self.flat[i].item.text }
+    # The items that are chosen, and the one with the keyboard.
+    proc chosen(): [Dict] { return [self.flat[i].item for i in self.picks()] }
+    proc current(): Dict? { return self.at >= 0 and self.at < length(self.flat) ? self.flat[self.at].item : none }
+    proc find(id): Int {
+        for i, f in self.flat { if f.item.id == id { return i } }
+        return -1
+    }
+    # Choose the row with this id and scroll to it; what is above it has to be open.
+    proc pick(id) {
+        alloc i := self.find(id)
+        if i >= 0 { self.set_at(i) }
+        return i >= 0
+    }
+    proc fold(item: Dict, open: Bool) {
+        if not self.has_kids(item) or self.is_open(item) == open { return none }
+        self.folded[item.id] := open
+        self.rebuild()
+        self.on_fold.fire({item: item, open: open})
+        return none
+    }
+    proc fold_all() {
+        for f in self.flat { if self.has_kids(f.item) { self.folded[f.item.id] := false } }
+        return self.rebuild()
+    }
+    proc open_item(item: Dict, how: Dict) { return self.on_open.fire({item: item, preview: true, side: false, focus: false, **how}) }
+
+    # Write over the name of a row. fn(text) is told the new one, or none when it was given up.
+    proc rename(item: Dict, start: String, fn: Proc) {
+        alloc i := self.find(item.id)
+        if i < 0 { return none }
+        self.show_row(i)
+        alloc done := false
+        alloc f := input.Input(item.text, start, none)
+        self.field := {id: item.id, widget: f}
+        proc end(v) {
+            if done { return none }
+            done := true
+            self.field := none
+            self.take(f)
+            self.win.set_focus(self)
+            fn(v)
+        }
+        f.on_enter := proc(w) { end(w.text()) }
+        f.on_escape := proc(w) { end(none) }
+        f.on_leave := proc(w) { end(w.text() == start ? none : w.text()) }
+        self.add(f)
+        self.changed()
+        self.win.set_focus(f)
+        return f
+    }
+
+    # --- its place ---
+
+    proc view(): [Int] { return [self.x, self.y, self.w, self.h] }
+    proc arrange() {
+        super.arrange()
+        if self.field != none {
+            alloc i := self.find(self.field.id)
+            if i >= 0 {
+                alloc r := self.part_rect(i)
+                alloc x := self.text_x(i)
+                self.field.widget.put(x - theme.px(4), r[1], r[0] + r[2] - x - theme.px(2), theme.px(self.row))
+            }
+        }
+        return none
+    }
+    proc text_x(i: Int): Int { return self.x + theme.px(20 + self.flat[i].depth * self.indent + (has_key(self.flat[i].item, "check") ? 20 : 0) + ((self.flat[i].item.icon ?? "") == "" ? 2 : 22)) }
+    proc buttons(i: Int): [Dict] {
+        alloc list := self.flat[i].item.actions ?? []
+        alloc x := self.x + self.w - theme.px(6 + 22 * length(list))
+        return [{x: x + theme.px(22) * k, how: a} for k, a in list]
+    }
+
+    # --- what the user does ---
+
+    proc press(x, y, button, clicks, held) {
+        if button == 1 {
+            alloc i := self.under(x, y)
+            self.win.set_focus(self)
+            if i >= 0 {
+                alloc f := self.flat[i]
+                for b in self.buttons(i) {
+                    if x >= b.x and x < b.x + theme.px(22) {
+                        alloc run := b.how.run
+                        run(f.item)
+                        return true
+                    }
+                }
+                alloc level := self.x + theme.px(4 + f.depth * self.indent)
+                if has_key(f.item, "check") and x >= level + theme.px(16) and x < level + theme.px(36) {
+                    self.on_check.fire({item: f.item, on: f.item.check != true})
+                    return true
+                }
+                alloc on_arrow := self.has_kids(f.item) and x < level + theme.px(16)
+                if not on_arrow { super.press(x, y, button, clicks, held) }
+                if held == 0 and self.has_kids(f.item) and (on_arrow or clicks == 1 and self.single or clicks == 2 and not self.single) {
+                    self.fold(f.item, not self.is_open(f.item))
+                } elif not on_arrow and (held == 0 or held == core.ALT) and (clicks == 2 or self.single) {
+                    self.open_item(f.item, {preview: clicks < 2, focus: clicks == 2, side: held == core.ALT})
+                }
+                return true
+            }
+        }
+        return super.press(x, y, button, clicks, held)
+    }
+    proc open_it() { return none }
+    proc key(name, held) {
+        alloc it := self.current()
+        if it != none and held == 0 {
+            if name == "right" and self.has_kids(it) {
+                if not self.is_open(it) { self.fold(it, true) } elif self.at + 1 < length(self.flat) { self.choose(self.at + 1, 0) }
+                return true
+            }
+            if name == "left" {
+                if self.has_kids(it) and self.is_open(it) { self.fold(it, false) } else {
+                    alloc i := self.at
+                    loop i > 0 and self.flat[i].depth >= self.flat[self.at].depth { i -= 1 }
+                    if self.flat[i].depth < self.flat[self.at].depth { self.choose(i, 0) }
+                }
+                return true
+            }
+            if name == "enter" or name == "space" and self.typed_now() == "" {
+                if self.has_kids(it) and name == "space" { self.fold(it, not self.is_open(it)) } elif has_key(it, "check") and name == "space" {
+                    self.on_check.fire({item: it, on: it.check != true})
+                } else { self.open_item(it, {preview: name == "space", focus: name == "enter"}) }
+                return true
+            }
+        }
+        return super.key(name, held)
+    }
+    proc menu_at(x, y) {
+        alloc i := self.under(x, y)
+        if i >= 0 and self.is_picked(i) == false { self.take_row(i, 0) }
+        if i < 0 { self.set_at(-1) }
+        if self.menu_id == "" or self.services == none { return self.menu }
+        alloc it := i < 0 ? none : self.flat[i].item
+        alloc items := self.services.menus.items(self.menu_id, it == none ? {} : it.context ?? {}, {item: it, items: self.chosen()})
+        return length(items) == 0 ? none : items
+    }
+    proc moved(x, y) {
+        super.moved(x, y)
+        alloc i := self.under(x, y)
+        self.tip := i < 0 ? "" : (self.flat[i].item.tip ?? "")
+        return none
+    }
+
+    # --- what it looks like ---
+
+    proc cells_of(i) { return [] }
+    proc parts() {
+        alloc out := super.parts()
+        for p in out {
+            p.role := "treeitem"
+        }
+        return out
+    }
+    proc paint() {
+        alloc c := look.c
+        canvas.fill(self.x, self.y, self.w, self.h, c[self.background] ?? 0)
+        if self.nothing() != "" { core.note_in(self.empty, self.view()) }
+        alloc back := scroll.clip_to(self.x, self.y, self.w - (self.bar.shown ? theme.px(10) : 0), self.h)
+        if back == none { return none }
+        alloc clip := canvas.get_clip()
+        alloc h := theme.px(self.row)
+        alloc here := self.focused()
+        alloc k := util.most(0, (self.top + clip[1] - self.y) // h)
+        loop k < length(self.flat) {
+            alloc y := self.y + k * h - self.top
+            if y >= clip[3] { break }
+            self.paint_row(k, y, h, here)
+            k += 1
+        }
+        scroll.clip_back(back)
+        return none
+    }
+    proc paint_row(k: Int, y: Int, h: Int, here: Bool) {
+        alloc c := look.c
+        alloc f := self.flat[k]
+        alloc it := f.item
+        alloc chosen := self.is_picked(k)
+        alloc hot := k == self.hot_row
+        if chosen { canvas.fill(self.x, y, self.w, h, c[here ? "list.activeSelectionBackground" : "list.inactiveSelectionBackground"]) } elif hot {
+            canvas.fill(self.x, y, self.w, h, c["list.hoverBackground"])
+        }
+        if here and k == self.at and (self.ringed() or not chosen) { canvas.frame(self.x, y, self.w, h, theme.px(1), c["focusBorder"]) }
+        alloc plain := chosen and here ? c["list.activeSelectionForeground"] : c["foreground"]
+        alloc ink := it.color ?? none
+        if ink == none or chosen and here { ink := plain }
+        alloc x := self.x + theme.px(4 + f.depth * self.indent)
+        if self.has_kids(it) { look.sign(self.is_open(it) ? "chevron-down" : "chevron-right", x, y + (h - theme.px(16)) // 2, theme.px(16), c["icon.foreground"]) }
+        x += theme.px(16)
+        if has_key(it, "check") {
+            look.sign(it.check == true ? "check-box" : (it.check == false ? "empty-box" : "mixed-box"), x + theme.px(1), y + (h - theme.px(16)) // 2, theme.px(16), ink)
+            x += theme.px(20)
+        }
+        alloc icon := it.icon ?? ""
+        if icon != "" {
+            if type_of(icon) == 7 { icon(x, y + (h - theme.px(16)) // 2, theme.px(16)) } else { look.sign(icon, x, y + (h - theme.px(16)) // 2, theme.px(16), it.ink ?? c["icon.foreground"]) }
+            x += theme.px(20)
+        }
+        x += theme.px(2)
+        alloc end := self.x + self.w - theme.px(8)
+        alloc list := it.actions ?? []
+        if length(list) > 0 and (hot or chosen and here) {
+            for b in self.buttons(k) { look.sign(b.how.icon, b.x + theme.px(3), y + (h - theme.px(16)) // 2, theme.px(16), plain) }
+            end -= theme.px(22) * length(list)
+        }
+        alloc badge := it.badge ?? ""
+        if badge != "" {
+            alloc b2 := utf8.cps("" + badge)
+            alloc w := core.text_width(b2, "small")
+            core.text_in(b2, "small", end - w, y, w, h, "start", it.badge_color ?? c["descriptionForeground"])
+            end -= w + theme.px(8)
+        }
+        if self.field != none and self.field.id == it.id { return none }
+        alloc cps := utf8.cps(it.text)
+        alloc kind := (it.bold ?? false) ? "strong" : "body"
+        alloc w2 := core.text_width(cps, kind)
+        for m in it.marks ?? [] {
+            alloc x0 := x + core.text_width(cps[:m[0]], kind)
+            canvas.fill(x0, y + theme.px(2), core.text_width(cps[m[0]:m[1]], kind), h - theme.px(4), c["editor.findMatchHighlightBackground"] ?? 0)
+        }
+        core.text_in(cps, kind, x, y, util.most(0, end - x), h, "start", ink)
+        if it.strike ?? false { canvas.fill(x, y + h // 2, util.least(w2, end - x), theme.px(1), ink) }
+        x += w2 + theme.px(8)
+        alloc detail := it.detail ?? ""
+        if detail != "" and x < end { core.text_in(utf8.cps(detail), "small", x, y, end - x, h, "start", look.faded(plain, 0.7)) }
+        alloc note := it.note ?? ""
+        if note != "" and x < end { core.text_in(utf8.cps(note), "small", x, y, end - x, h, "end", look.faded(plain, 0.7)) }
+        return none
+    }
+}

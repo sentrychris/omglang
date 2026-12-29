@@ -1,0 +1,134 @@
+# How OMG Code is put together
+
+For who changes the editor, people and agents alike. How to use it: [README.md](README.md). Why it was
+written anew: [ADR 112](../../docs/adr/0112-a-code-editor-like-vs-code.md).
+
+**The measure is VS Code.** Whoever knows it should find everything where they expect it: the same
+names of commands, settings, conditions (`when`), theme colours and icons, the same keys, the same
+files (`settings.json`, `keybindings.json`, `.vscode/tasks.json`, `launch.json`, `extensions`), and what a
+command does to a text is byte for byte the same. In doubt, look at what VS Code does and do that. It has
+its own name and its own drawings.
+
+Everything is pure OMG: no JavaScript engine, no library in C. External programs are used where VS Code uses
+them too: git, language servers, debug adapters, shells. ripgrep is not: search is our own.
+
+## The parts
+
+| Folder | What | Who fills it |
+| --- | --- | --- |
+| `base/` | events, paths and URIs, JSON with comments, fuzzy search, globs, child processes, watching files | text |
+| `text/` | the text engine: `buffer.omg` (lines in chunks), `model.omg` (edits, undo, marks), words, finding, comparing | text |
+| `grammar/` | TextMate grammars and their regular expressions, themes, colours of lines, brackets, language configuration | grammar |
+| `share/` | data: grammars, themes, snippets of languages, icon themes, each with its licence | grammar |
+| `editor/` | the widget: `editor.omg` (view), `actions*.omg` (commands), find widget, suggestions, hovers | view, commands, languages |
+| `work/` | the window: workbench, layout, groups, views, settings, keys, menus, notifications | window, files |
+| `lang/` | language servers and all that they know | languages |
+| `git/` | source control, the diff editor, merging | git |
+| `debug/`, `term/`, `tasks/` | debugger, terminal, tasks | debug |
+| `search/` | search in files, quick open, symbols | search |
+| `ext/` | extensions | extensions |
+
+`code.omg` is the program, `app.omg` puts the parts together. A part is a module with `proc start(wb)`, one line in
+`PARTS` in `app.omg`; it adds its commands, keys, menus, views, settings, status entries. It never reaches into another
+part: it uses the services below, or a command by its id.
+
+## Places
+
+- Texts are UTF-8, `Bytes` everywhere. A **place** is `[line, column]`, both from 0, the column in bytes. A **range** is
+  `[line, column, line, column]`, the end not in it. A **selection** is `[anchor line, anchor column, caret line, caret column]`.
+- "\n" between lines inside; `model.eol` says what the file has.
+- UTF-16 (language servers, debug adapters) and columns on the screen (tabs, wide letters) are worked out at the edges only.
+- A document is named by its URI (`base/uri.omg`), a file on the disk by its clean path (`uris.clean`).
+
+## Services: the fields of the workbench `wb`
+
+The head of each file says how it is used. In short:
+
+- `commands` (`work/commands.omg`): `add(id, {title, category, run, when, icon})`, `run(id, args)`. **Everything that a user can do
+  is a command.** An error in one becomes a notification; with `OMG_CODE_STRICT=1` (tests) it ends the program.
+- `context`: `set(name, value)`, `holds(when)`. A widget says what is so while it has the keyboard in its field `context`, a dict.
+- `keys`: `add("ctrl+k ctrl+s", id, when, args)`, `label(id)`.
+- `settings`: `define(id, {type, default, description, enum, ...})` as in an extension's `contributes.configuration`, `get(id)`,
+  `get_for(id, language)`, `set(id, value, layer, language)`, `on_change` with `e.affects(id)`. Define a setting before it is read; read it when it is
+  used, or follow `on_change`.
+- `menus`: `add(menu, {command, group, when})`, menus named as in VS Code.
+- `views`: `add_container`, `add`, `show(id, focus)`, `badge(container, n, tip)`.
+- `editors` (`work/groups.omg`): `open(uri or Page, {preview, side, selection, focus, group})`, `register(kind, ...)`, `active`, `editor()`, `on_active`.
+- `files` (`work/files.omg`): `open(uri)` -> model, `save`, `savers`, `readers`, `on_open`, `on_save`, `on_close`, `on_disk`.
+- `languages`: which language a file is in, its configuration, and providers (below).
+- `markers`: problems. `output.channel(name)`: logs. `status.add(...)`. `notify.info/warn/error/progress`. `quick.pick/input/add`. `storage`, `storage.of_folder`.
+- `layout.float(widget, fn)`: a widget over the rest. `win.after(ms, fn)`, `win.every`, `win.hear(handle, fn)`. `wb.editor()`: the editor that has the
+  keyboard. `wb.new_editor(options)`: one more, for a diff, a peek, an input with colours.
+- `wb.folders`: the open folders; `on_folders`. `wb.on_start`: the window is there. `wb.on_quit`.
+
+Shared widgets: `work/tree.omg` (every list and tree), `work/input.omg` (every field), `work/look.omg` (colours `look.c["..."]`, `look.sign` for icons, fonts), `../ui`.
+
+## The editor widget (`editor/editor.omg`)
+
+What others rely on. The owner may change all else.
+
+```
+set_model(m)  model  selections  set_selections(list, reason)  caret()
+edit(edits, after, join)      type_in(text)      undo()  redo()
+show_place(place, "near" | "center" | "center-if-far" | "top")   reveal_caret()   spot_of(place) -> [x, y, w, h]   place_at(x, y)
+seen() -> [first line, last line]        row_h()      font()     options (the settings "editor.*" without that beginning)
+context        services        state() restore(state)
+zones.add({line, height: rows or pixels, widget | paint, order}) -> a handle with remove(), update()      a gap below a line: peek, lenses, diffs, comments
+overlays.add(widget, proc(editor) -> [x, y, w, h] or none)  overlays.remove(widget)                       hover, suggestions, find
+folds.set(ranges)  folds.closed            hidden(ranges by owner)
+on_cursor {editor, reason}   on_scroll   on_model   on_focus   on_blur   on_type text   on_hover {place, x, y} or none   on_click {place, held, part}
+```
+
+**Looks of text**: `model.decorate(owner, [{range, style, grows}])`. A `style` is a dict: `{color, background, border, underline: "wavy" | "line" | "dotted" | "double", underline_color,
+bold, italic, strike, fade (0 to 1), whole_line, before: text, after: text, after_color, gutter: icon name, gutter_color, ruler: colour, minimap: colour, tip, class}`; colours are
+names of theme colours or 0xAARRGGBB. Registered names for styles: `editor/marks.omg`.
+
+**Colours of a line**: `model.tokens.line(i)` -> a flat list `[end column, colour index, flags, end column, ...]` (flags: 1 italic, 2 bold, 4 underline, 8 strike), made by `grammar/tokens.omg`; the view asks only for the lines it
+draws. Until a line is known, the list is empty and the text has the colour `editor.foreground`; `tokens.on_change` says which lines have become known. `model.tokens.kind_at(place)` -> "code", "comment", "string" or "regex", for
+brackets, comments, suggestions.
+
+## Languages
+
+`wb.languages.provide(kind, selector, {ask: proc(model, how, give) -> a proc that stops it, or none})`. `give(none)` when there is nothing. Kinds, `how`, what is given:
+
+| Kind | `how` | Given |
+| --- | --- | --- |
+| `completion` | `{at, trigger, kind}` | `{items: [{label, detail, description, kind, insert, snippet, range, filter, sort, preselect, commit, edits, command, docs, deprecated, data}], partial}`; `resolve(item, give)` in the provider |
+| `hover` | `{at}` | `{text: Markdown, range}` |
+| `signature` | `{at, trigger}` | `{signatures: [{label, docs, params: [{label: [from, to], docs}]}], active, param}` |
+| `definition`, `declaration`, `type_definition`, `implementation`, `references` | `{at, declaration}` | `[{uri, range, target}]` |
+| `highlight` | `{at}` | `[{range, kind: "read", "write", "text"}]` |
+| `symbols` | `{}` | `[{name, detail, kind, range, selection, kids, deprecated}]` |
+| `workspace_symbols` | `{query}`, model none | `[{name, detail, kind, uri, range}]` |
+| `actions` | `{range, only, problems}` | `[{title, kind, preferred, edit, command, args, disabled}]`; `resolve` |
+| `lens` | `{}` | `[{range, title, command, args}]`; `resolve` |
+| `format`, `format_range`, `format_type` | `{range, at, typed, tab_size, spaces}` | `[{range, text}]` |
+| `rename` | `{at, name}` | a workspace edit; `prepare(model, at, give)` -> `{range, text}` |
+| `links` | `{}` | `[{range, target, tip}]` |
+| `colors` | `{}` | `[{range, color: 0xAARRGGBB, forms}]` |
+| `folding` | `{}` | `[{from, to, kind}]`, lines |
+| `selection` | `{at}` | ranges, the smallest first |
+| `semantic` | `{range}` | `[{range, type, modifiers}]` |
+| `inlay` | `{range}` | `[{at, text, kind, tip, before, after}]` |
+| `calls`, `types` | `{at}` or `{item, way}` | items `{name, detail, kind, uri, range, selection, data}` |
+| `linked` | `{at}` | ranges that are changed together |
+| `inline` | `{at}` | `[{text, range}]`: grey text to take with Tab |
+
+A **workspace edit** is `{changes: [{uri, edits: [{range, text}]} | {create | delete | rename, to}]}`; `wb.commands.run("_applyEdit", edit)` carries it out, one undo step for each text.
+
+## Processes
+
+The window never waits. What can take longer than a few milliseconds runs in another process (`base/run.omg`: start, talk in lines or in `Content-Length` messages, stop, with `wb.win.hear`) or in
+slices from `win.after(0, ...)`. A big job of our own (search, watching, comparing) is the same program started again with a hidden word: `omg-code --part search`.
+
+## Rules
+
+- Read `AGENTS.md`, `docs/agents/language.md` and `docs/agents/pitfalls.md`. Traps met here: names of methods of `core.Widget` (`moved`, `parts`, `take`, `add`, `show`, `state`, `press`, `value`, `label`,
+  `changed`, `focus`, `reveal`) are taken: a class that extends it and uses one for something else breaks when the pointer moves. `has_key(widget, "parts")` is true for methods. `is`, `in`, `return`, `match`, `type` and other keywords cannot
+  be names of fields after a dot. A variable that was given a type keeps it in all of the proc.
+- Comments, names and texts are plain English, as in the rest of the repository: say what a thing is for, not how clever it is. Titles of commands are VS Code's.
+- No placeholders: what is there works, and what does not work is not there. What is missing is written down in `README.md`, "What is missing".
+- Nothing slows down typing. A key in a file of 100,000 lines: under 8 ms until it is drawn.
+- Every part has a file of tests, `tests/code/PART_test.omg`, which `tests/code.sh` finds by itself. It uses the editor as somebody would, through `tests/code/user.omg`, and
+  compares with the real thing wherever there is one (VS Code, git, a language server).
+- Works on Linux, Windows, macOS and OMG OS: paths through `std/path` and `base/uri.omg`, processes through `base/run.omg`.
