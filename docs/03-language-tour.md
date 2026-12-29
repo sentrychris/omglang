@@ -2,9 +2,10 @@
 
 <!-- {% raw %} (this page shows template tags; keep the website from acting on them) -->
 
-A whirlwind tour of OMG. If you've used Python or JS, most of it will feel
-familiar — with a few quirks (declaration vs assignment, the `;;;omg` header,
-keywords like `proc` and `facts`).
+All of the language on one page, for people who program already. If you've used Python or JS,
+most of it will feel familiar, with a few quirks (declaration vs assignment, the `;;;omg` header,
+keywords like `proc` and `facts`). To learn it step by step, with programs that are of use, take
+[the guide](guide/README.md).
 
 ## The header
 
@@ -47,6 +48,7 @@ Lists and dicts are heterogeneous. Equality is structural (`[1,2] == [1,2]`).
 
 OMG distinguishes **declaration** (`alloc`) from **assignment** (`:=`).
 
+<!-- omg: wrong -->
 ```omg
 alloc x := 5     # introduces a new binding
 x := 6           # reassigns the existing binding
@@ -71,6 +73,7 @@ This catches typos. Without `alloc`, a misspelled name like `cont` instead
 of `count` would either silently create a new binding or shadow the outer
 one. With `:=` requiring prior declaration, the typo errors immediately:
 
+<!-- omg: wrong -->
 ```omg
 alloc count := 0
 cont := count + 1   # → UndefinedIdentError: cont
@@ -82,7 +85,7 @@ Use `alloc` once per name per scope. Re-declaring inside a loop body is fine
 ## Output
 
 ```omg
-emit "hello"        # prints, with newline
+emit "hello"        # hello   ← and ends the line
 emit 42 + 8         # 50
 emit [1, 2, 3]      # [1, 2, 3]
 ```
@@ -95,6 +98,9 @@ An expression ends with its line. It goes on in the next one behind an
 operator, and anywhere between parentheses:
 
 ```omg
+alloc [price, count, shipping] := [30, 4, 5]
+alloc [country, paid_already] := ["Iceland", false]
+
 alloc total := price * count +
     shipping
 if (total > 100
@@ -110,6 +116,8 @@ alloc text := ("one part "
 ## Control flow
 
 ```omg
+alloc [x, status, ready] := [7, 404, false]
+
 if x > 0 {
     emit "positive"
 } elif x < 0 {                     # `else if` also works; newlines before elif/else ok
@@ -171,16 +179,17 @@ core bytecode with zero extra runtime overhead:
 ```omg
 # Ranges (`..` half-open, `..=` inclusive) & membership (`in` / `not in`)
 emit 1..=5                         # [1, 2, 3, 4, 5]
-emit 3 in 1..5                     # true  (O(1) bounds check, no list allocated)
-emit "ell" in "hello"              # true  (substring test; dict key / list scan too)
+emit 3 in 1..5                     # true  ← two comparisons, no list is made
+emit "ell" in "hello"              # true  ← a part of a text; also a key of a dict, an item of a list
 emit "z" not in {a: 1, b: 2}       # true
 
 # Exponentiation (`**`, right-associative, same rules as `pow`)
 emit 2 ** 10                       # 1024
-emit 2 ** 3 ** 2                   # 512   (2 ** (3 ** 2))
+emit 2 ** 3 ** 2                   # 512   ← 2 ** (3 ** 2)
 emit 9.0 ** 0.5                    # 3.0
 
 # Ternary conditional (`?:`) & nullish coalescing (`??`)
+alloc [score, configured_port] := [75, none]
 alloc label := score >= 70 ? "pass" : "retry"
 alloc port := configured_port ?? 8080   # only `none` triggers fallback (`0`, `false`, `""` kept)
 alloc color := options.color ?? "red"   # also when options has no such key
@@ -189,7 +198,7 @@ alloc folder := args[1] ?? "."          # or the list is too short
 # Pipe operator (`|>`): feeds the left value as the first argument on the right
 proc dbl(x) { return x * 2 }
 proc add(a, b) { return a + b }
-emit 5 |> dbl |> add(3)            # 13    (add(dbl(5), 3))
+emit 5 |> dbl |> add(3)            # 13    ← add(dbl(5), 3)
 emit ["a", "b", "c"] |> list_join("-")  # a-b-c
 ```
 
@@ -241,6 +250,7 @@ nested proc is written*. Using a variable that the enclosing proc only
 declares further down is therefore a compile-time error, rather than a
 surprise at run time:
 
+<!-- omg: wrong -->
 ```omg
 proc outer() {
     proc get() { return late }    # SyntaxError: 'late' is used in a nested
@@ -261,7 +271,7 @@ proc count_down(n) {
     if n == 0 { return "done" }
     return count_down(n - 1)   # tail call — no stack growth
 }
-emit count_down(1000000)       # works
+emit count_down(1000000)       # done
 ```
 
 Three cases are ordinary calls instead, and do use a stack frame each:
@@ -358,6 +368,7 @@ list apart can have types too.
 Types are never needed, but what is written holds. This raises a
 TypeError that names the parameter, at the call and not three calls later:
 
+<!-- omg: wrong -->
 ```omg
 average("1, 2, 3")      # TypeError: numbers of average() must be [Float], not String
 ```
@@ -462,9 +473,9 @@ runnable walkthrough.
 alloc s := "hello"
 emit length(s)             # 5
 emit s[0]                  # h
-emit s[:2]                 # he     (omitted start defaults to 0)
+emit s[:2]                 # he     ← without a start: from the beginning
 emit s[1:4]                # ell
-emit s[::-1]               # olleh  (3-arg stepped slice: step -1 reverses)
+emit s[::-1]               # olleh  ← the third number is the step
 emit s + " world"          # hello world
 emit f"greeting: {s}!"     # greeting: hello!
 emit str_find(s, "ll")     # 2
@@ -478,7 +489,7 @@ operate on **code points**, not bytes:
 
 ```omg
 alloc s := "héllo"
-emit length(s)             # 5 (not 6)
+emit length(s)             # 5   ← not 6
 emit s[1]                  # é
 ```
 
@@ -512,15 +523,15 @@ For raw byte access use `string_bytes(s)`, which gives a
 alloc xs := [1, 2, 3]
 emit length(xs)            # 3
 emit xs[0]                 # 1
-emit xs[-1]                # 3 (negative indices count from end)
-emit xs[:2]                # [1, 2] (`xs[:]` copies the whole list)
-emit xs[::2]               # [1, 3] (3-arg slice step; `xs[::-1]` reverses)
-emit xs + [4, 5]           # [1, 2, 3, 4, 5] (fresh list)
-emit [0, *xs, *4..6]       # [0, 1, 2, 3, 4, 5] (spread lists, byte lists, ranges)
+emit xs[-1]                # 3   ← negative numbers count from the end
+emit xs[:2]                # [1, 2]   ← `xs[:]` copies the whole list
+emit xs[::2]               # [1, 3]   ← the third number is the step; `xs[::-1]` reverses
+emit xs + [4, 5]           # [1, 2, 3, 4, 5]   ← a new list
+emit [0, *xs, *4..6]       # [0, 1, 2, 3, 4, 5]   ← lists, byte lists and ranges
 xs[0] := 99                # in-place mutation
 emit xs                    # [99, 2, 3]
 append(xs, 4)              # in-place push, amortized O(1)
-emit list_pop(xs)          # 4 (in-place pop; optional index arg)
+emit list_pop(xs)          # 4   ← takes it out of this list; a second argument says which
 list_truncate(xs, 2)       # in-place shrink to at most 2 items
 emit xs                    # [99, 2]
 ```
@@ -546,10 +557,15 @@ alloc b := bytes_repeat(0, 3)      # [0, 0, 0]
 b[0] := 255
 append(b, 16)
 emit b                     # [255, 0, 0, 16]
-emit b[0] + 1              # 256: an element read is an ordinary Int
-emit b[1:]                 # [0, 0, 16] (a byte list)
+emit b[0] + 1              # 256   ← what is read is an ordinary Int
+emit b[1:]                 # [0, 0, 16]   ← a byte list as well
 emit to_bytes([1, 2]) == [1, 2]    # true
 emit to_bytes("hi")        # [104, 105]
+```
+
+<!-- omg: wrong -->
+```omg
+alloc b := bytes_repeat(0, 3)
 b[0] := 256                # ValueError: a byte list holds whole numbers from 0 to 255, not 256
 ```
 
@@ -579,7 +595,7 @@ alloc d := {name: "Ada", age: 36}
 emit d.name                # Ada
 emit d["age"]              # 36
 d.email := "ada@example.com"
-emit dict_delete(d, "age") # true (removes in place, preserves order)
+emit dict_delete(d, "age") # true   ← it was there
 emit dict_keys(d)          # [name, email]
 for k, v in d {
     emit f"{k}: {v}"
@@ -699,6 +715,7 @@ for examples.
 
 ## Errors
 
+<!-- omg: part -->
 ```omg
 panic("something went wrong")         # → RuntimeError: something went wrong
 raise("bad input")                    # functionally identical to panic
@@ -715,6 +732,7 @@ catchable with try/except. `exit_with_error("msg")` prints to stderr verbatim
 and message intact. The traceback shows where the error began, also when the
 handler has caught other errors before it calls `raise()`.
 
+<!-- omg: part -->
 ```omg
 try {
     save(document)
@@ -730,10 +748,16 @@ and that looks like one that is: `did you mean 'KeyError'?`
 
 ## Imports
 
+<!-- file: modules/shapes.omg -->
 ```omg
-import "./modules/math.omg" as math
+;;;omg
+proc area(width, height) { return width * height }
+```
 
-emit math.is_prime(97)                # true
+```omg
+import "modules/shapes.omg" as shapes
+
+emit shapes.area(3, 4)                # 12
 ```
 
 The imported file's top-level bindings become attributes of the alias.
@@ -742,7 +766,7 @@ or a loop runs it before the statement that defines the proc or before the
 loop, not each time.
 Imports are resolved at compile time and inlined into the bytecode.
 Calls through an unconditional, unreassigned, unshadowed top-level
-import alias (`math.is_prime(97)`) compile directly to a direct call
+import alias (`shapes.area(3, 4)`) compile directly to a direct call
 with no dict-lookup overhead. Run `omg --check file.omg` to statically
 check undefined names and static-module exports/arities without running.
 
@@ -752,32 +776,12 @@ Other people's modules come as packages: `omg-pkg add shapes`, and then
 
 ## The standard library (`std/`)
 
-OMG ships a **20-module, zero-dependency standard library** written in
-pure OMG under [`std/`](../std/). Import any module with
-`import "std/<name>" as <alias>` (the `.omg` extension is optional):
+What most programs need is in the library: texts, lists, files, dates, JSON, CSV and TOML,
+regular expressions, options of the command line, tests, other programs, windows. It is written
+in OMG, and nothing has to be installed for it. `import "std/str" as str` imports a module;
+the `.omg` at the end of its name may be left out.
 
-| Module | Highlights |
-| ------ | ---------- |
-| `std/str` | `trim`, `split`, `split_lines`, `replace_all`, `starts_with`, `ends_with`, `to_upper`/`to_lower`, padding, predicates |
-| `std/list` | `map`, `filter`, `reduce`, `any`/`all`, stable O(N log N) `sort`/`sort_by`, `binary_search`, `chunk`, `zip`, `unique`, `group_by` |
-| `std/dict` | `keys`, `values`, `items`, `get`, `merge`, `from_items`, `filter`, `map_values`, `invert`, `pick`, `omit` |
-| `std/math` | Constants (`PI`, `TAU`, `E`), `clamp`, `gcd`/`lcm`, `is_prime`, `exp`/`log2`/`log10`, inverse trig, `mean`/`median`/`stddev`, `make_rng` |
-| `std/path` | Cross-platform POSIX/Windows `normalize`, `join`, `dirname`, `basename`, `ext`, `stem`, `with_ext`, `is_abs` |
-| `std/files` | `walk` and `remove_tree` for whole directories; neither follows a link. `save` writes a file as a whole: there is the new one or the old one, never half of it |
-| `std/test` | Lightweight `suite(name)` test runner (`check`, `eq`, `ne`, `approx`, `raises`, `summary`, `finish`) |
-| `std/json` | RFC 8259 `parse`, `stringify`, and `pretty` (full `\uXXXX` and UTF-16 surrogate pairs) |
-| `std/bytes` | Hex & RFC 4648 Base64 codecs, LE/BE `u16`/`u32`/`u64` pack/read/write, `concat`, `find`, `xor` |
-| `std/crypto` | FIPS 180-4 `sha256`/`sha256_hex`, RFC 2104 `hmac_sha256`/`hmac_sha256_hex`, `crc32`, `fnv1a_64`, `constant_time_eq` |
-| `std/csv` | RFC 4180 `parse`, `parse_dicts`, `stringify`, and custom-delimiter variants |
-| `std/regex` | Linear-time Thompson-NFA `compile`, `is_match`, `find`, `find_all`, `replace`, `replace_all`, `split` |
-| `std/cli` | Declarative CLI flag & option parser `make_parser(name, description)` (`--long`, `-s`, `-vf`, `--no-flag`, typed values, `--help`) |
-| `std/heap` | Binary heap & priority queue `make_heap`, `make_min_heap`, `make_max_heap`, `heap_sort`, `nlargest`, `nsmallest` |
-| `std/set` | Insertion-ordered, cross-type-safe hash set `make`, `from_list`, `union`, `intersect`, `diff`, `sym_diff`, subset/superset/disjoint |
-| `std/url` | RFC 3986 `parse`, `format`, `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query` |
-| `std/time` | Dates and time zones: `fields`, `moment`, `date`, `format`, `iso`, `parse`, `parse_as`, `add`, `days_between`, `start_of`, `week_of`, `is_zone`, `zone_names` ([below](#dates-and-time-zones)) |
-| `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, `[[arrays]]`, dotted keys, multiline strings, radix ints; no dates and times) |
-| `std/process` | `run(argv, options)` and `pipeline(commands, options)`: run other programs, feed them, and keep what they print ([Starting programs](#starting-programs)) |
-| `std/workers` | `map(work, items)`: the same work for many items, on all processors ([below](#work-on-several-processors)) |
+[**Every module, with all it can do and examples**](std/README.md)
 
 The modules say with [types](#types-where-you-want-them) what their procs take and give, so
 `omg --check` finds a wrong call without running it
@@ -808,179 +812,8 @@ pipeline combining `toml`, `cli`, `regex`, `set`, `heap`, `url`,
 
 ## Built-in functions
 
-The full list, grouped by area. Argument counts in parens.
-
-**Strings & chars**
-`length(x)`, `chr(i)` (any Unicode scalar value `0..0x10FFFF`, excluding
-surrogates), `ascii(s)`, `str_find(s, sub)` or `str_find(s, sub, start)`
-(code-point index, or `-1`), `string_bytes(s)` (a byte list),
-`bytes_to_string(bytes)` (a byte list or a list of Ints 0..255)
-
-**Numeric**
-`int(x)`, `float(x)`, `floor(x)`, `ceil(x)`, `round(x)`, `abs(x)`, `pow(a,b)`,
-`sqrt(x)`, `log(x)`, `sin(x)`, `cos(x)`, `tan(x)`
-
-**Formatting**
-`hex(i)`, `binary(i)` or `binary(i, width)`, `float_bits(s)`, `bits_to_float(i)`
-
-**Collections**
-`freeze(d)` (makes a dict immutable), `dict_keys(d)`, `has_key(d, k)`,
-`dict_delete(d, k)` (in place, returns `true`/`false`),
-`append(list, item)` (in place), `list_pop(list)` or
-`list_pop(list, index)` (in place, list or byte list),
-`list_truncate(list, n)` (in place, list or byte list),
-`list_join(parts, sep)` (linear-time join of a list of strings),
-`list_repeat(item, n)`,
-`bytes_repeat(value, n)` (a byte list of `n` times `value`),
-`bytes_shared(n)` (`n` zeros that this program and its later copies,
-made by `fork()`, have together),
-`shared_make(n)`, `shared_open(number)` and `shared_remove(number)` (the
-same for programs that were started apart, not on Windows),
-`to_bytes(x)` (a new byte list from a list, a string or a byte list),
-`bytes_copy(src, from, dst, to, count)` (a run of bytes from one byte
-list into another), `value_to_bytes(v)` and `bytes_to_value(b)` (any
-value as bytes, and back; `value_to_bytes(v, [Class])` for objects)
-
-**File I/O**
-`read_file(path)` (returns string),
-`file_open(path, mode)` (returns int handle; mode `"x"` makes a file that
-must not be there yet, and a third argument such as `0o600` says who may
-do what with a new one), `file_read(h)` (a string,
-or a byte list from a binary handle),
-`file_read(h, max)` (at most `max` bytes), `file_write(h, data)`,
-`file_close(h)`,
-`file_exists(p)`, `file_size(p)`, `file_mtime(p)` (ms since 1970),
-`file_set_mtime(p, ms)`,
-`file_set_times(p, read, written)` (the times of the last read and the
-last write; `none` leaves one of them),
-`file_truncate(h, size)` (cut an open file to that length, or fill it up
-with zeros),
-`file_sync(h)` (wait until the disk really has what was written), and
-`disk_sync()` for everything,
-`file_info(p)` (a dict with `kind`, `size`, `mtime`, `mode`, `uid`,
-`gid`, `links` and more, or `none`; `file_info(p, true)` follows a
-link),
-`make_link(target, p)` (a link at `p` that leads to `target`),
-`link_target(p)` (what a link leads to),
-`make_hard_link(old, new)` (one more name for the same file),
-`make_fifo(p, permissions)` (a pipe with a name),
-`is_dir(p)`, `read_dir(p)` (sorted list of names),
-`make_dir(p)` (mkdir -p), `remove_dir(p)` (an empty one),
-`open_dir(p)` (a handle for the names in a folder, as below),
-`file_remove(p)` (delete a file or a link),
-`disk_space(p)` (a dict with the bytes in `total`, `used` and `free` of
-the disk that a path is on, and more),
-`umask(mask)` (the permissions that new files do not get; returns the
-mask before, and `umask()` only tells it),
-`file_set_owner(p, uid, gid)` (whom a file belongs to; `-1` leaves one of
-them, and only root may give a file away),
-`file_rename(old, new)` (rename or move), `chmod(p, mode)` (permission bits; on
-Windows it only checks that the file exists)
-
-An empty path names nothing, and neither does one with a zero byte in it:
-`file_exists("")` is `false` and `read_dir("")` a `ValueError`. The current
-folder is `"."`.
-
-Each of these calls also takes `[folder, name]` for a path, where `folder`
-comes from `open_dir` and `name` is one name in it. A program that goes
-through folders to which others can write uses that: nobody can rename a
-folder, or put a link in its place, and so have it change files
-elsewhere. ([Details](agents/language.md#names-in-an-open-folder))
-
-What cannot be done is a `ValueError`, also when there is no more room:
-`file_write`, `file_close`, `emit` and `print` raise one when the disk
-is full, `file_close` also when a folder on another device or computer
-does not take the file after all, and a file that cannot be read is not an empty one. (`emit` in
-JavaScript cannot raise it. There the program ends with a message and
-exit code 1.)
-
-**Errors**
-`panic(msg)`, `raise(msg)`, `raise(kind, msg)`, `raise()`, `exit_with_error(msg)`
-
-**Networking**
-`tcp_listen(host, port)`, `tcp_accept(listener)`, `tcp_connect(host, port)`
-and `tcp_connect(host, port, ms)` (waits no longer than `ms`),
-`tcp_pair()` (two sockets connected with each other, for `fork`),
-`tcp_read(h, max)` (a byte list; empty once the other side has closed),
-`tcp_write(h, data)` and `tcp_write(h, data, offset)` (return the bytes
-sent), `tcp_finish(h)` (nothing more to write, but the answer can still
-be read), `tcp_close(h)`, `tcp_peer(h)` (`"address:port"`), `tcp_local(h)`
-(the same for this end; `tcp_listen(host, 0)` lets the system choose the
-port),
-`tcp_peer_user(h)` (`{pid, uid, gid}` of the program at the other end of
-a local socket, `none` for one over a network),
-`tcp_nonblocking(h, on)` (accept and read then return `false` rather
-than wait), `tcp_poll(reads, writes, timeout_ms)` (waits for any of
-several sockets, pipes and files; returns `[readable, writable]`). The
-host `"unix:<path>"` is a socket that is a file on this machine.
-`udp_open(host, port)`, `udp_send(h, data, host, port)`,
-`udp_recv(h, timeout_ms)` (`[bytes, host, port]`, or `none`): single
-packets. `udp_set(h, changes)` and `udp_error(h)`: how far they go, and
-what became of them. `dns_lookup(name)`: the addresses of a name.
-[09-http-server.md](09-http-server.md) has the details, and a web
-server built on them.
-
-**A window**
-`window_open(title, width, height)`, `window_draw(win, pixels, width)`
-(one int per pixel, `red * 65536 + green * 256 + blue`, or a byte list
-with blue, green, red and an unused byte for each; scaled to fit),
-`window_poll(win)` (`false`, or `["key", name, held]`,
-`["move", x, y, held]`, `["down", x, y, button, held]`,
-`["up", x, y, button, held]`, `["wheel", x, y, turn, held]`,
-`["resize", w, h]`, `["close"]`), `window_title(win, title)`,
-`window_cursor(win, shape)`, `clipboard_get(win)`,
-`clipboard_set(win, text)`, `window_close(win)`. A program can have
-several windows, and polls each. On Linux and Windows, in programs run
-by `omg` or built to machine code.
-[10-video.md](10-video.md) has the details, and a video player built
-on them.
-
-**Sound**
-`audio_open(rate, channels)`, `audio_write(audio, samples, from)`
-(16-bit ints; takes what there is room for, returns how many, never
-waits), `audio_played(audio)` (moments heard so far: a clock),
-`audio_pause(audio, on)`, `audio_close(audio)`. Where the window
-works. [10-video.md](10-video.md#sound) has the details.
-
-**Process control**
-`interrupted()` (how many times the program has been asked to stop by
-Ctrl-C or SIGTERM; from the first call on they are counted instead of
-ending it),
-`subprocess(argv_list)` (run a child, return its exit code; a program
-that cannot be started raises a catchable `ValueError`),
-`user_ids()` (`{uid, gid, groups}` of the user your program runs as),
-`process_start(argv, options)`, `process_wait(process, timeout_ms)`,
-`process_stop(process, force)`,
-`process_kill(pid, force)`,
-`process_exec(argv, options)` (see [Starting programs](#starting-programs)),
-`process_nice(pid)`, `process_nice(pid, nice)` (how much a process gives
-way to others, from -20 to 19; 0 is this one),
-`process_limit(name)`, `process_limit(name, now, most)` (how much of
-something this program may have, such as `"open_files"` or `"memory"`),
-`process_event(process, timeout_ms)`, `process_signal(pid, name)`,
-`signal_action(name)`, `signal_action(name, how)`, `signals_seen()`,
-`terminal_group()`, `terminal_group(group)` (see
-[Signals and job control](#signals-and-job-control)),
-`terminal_size(terminal)` (`[rows, columns]` of the terminal behind
-stdin (0), stdout (1) or stderr (2), or `none` when that is no terminal),
-`terminal_settings(terminal)`, `terminal_settings(terminal, changes)`
-(see [The settings of a terminal](#the-settings-of-a-terminal)),
-`exit(code)`, `getpid()`, `env_get(name)` (environment variable string or `none`),
-`executable_path()` (absolute path of the
-native OMG executable running the program, or `false` when there is
-none, as in the browser)
-
-**Reflection**
-`type_of(v)`: what kind of value `v` is, as an int: `0` none (what a proc
-that returns nothing gives), `1` bool, `2` int, `3` float, `4` string,
-`5` list (a byte list too), `6` dict, `7` proc. A number and not a
-name, because the programs that need it (an interpreter looking at
-every value it handles) ask millions of times a second.
-
-`call_builtin(name, args_list)` — dispatches to another builtin. Used by
-the OMG-in-OMG interpreter; rarely useful in user code. It also reaches
-a builtin whose name you gave to a proc of your own: a call of the name
-then means your proc.
+About 160 functions are there without an import. [**A page of their own**](built-in-functions.md)
+has them all, by what they are for.
 
 ## Starting programs
 
@@ -1091,6 +924,7 @@ for either with `tcp_poll`, or leave it to `std/process`.
 A program that only prepares something for another one need not stay
 beside it. `process_exec(argv, options)` puts the other one in its place:
 
+<!-- omg: not on a page -->
 ```omg
 ;;;omg
 # As `nice` does it: run a program that lets all others go first.
@@ -1114,9 +948,10 @@ exit code.
 `process_limit` is for the same kind of program. What it sets holds for
 every program that comes after it:
 
+<!-- omg: not on a page -->
 ```omg
 ;;;omg
-emit process_limit("open_files")            # [1024, 524288]: now, and the most
+emit process_limit("open_files")            # [1024, 524288]   ← now, and the most
 process_limit("open_files", 64, 64)
 process_limit("cpu_time", 10, none)         # a signal after ten seconds of work
 process_exec(args[1:], {})
@@ -1158,6 +993,7 @@ some keys into signals. `stdin_set_raw(true)` switches that off, which is
 all that most programs need. A program like `stty`, or one that passes
 every key on to another computer, needs to see and set the rest:
 
+<!-- omg: part -->
 ```omg
 alloc was := terminal_settings(0)
 emit was                       # {input: 1280, output: 5, control: 191, local: 35387, chars: [3, 28, ...]}
@@ -1300,16 +1136,16 @@ wall shows then, which depends on where the wall is:
 ```omg
 import "std/time" as time
 
-alloc now := time_ms()
-emit time.format(now, "%A, %-d %B %Y, %H:%M")     # Saturday, 26 December 2026, 11:30
-emit time.format(now, "%H:%M %Z", "Asia/Tokyo")   # 19:30 JST
-emit time.iso(now)                                # 2026-12-26T10:30:00.123Z
-emit time.fields(now).yearday                     # 360
+alloc t := time.parse("2026-12-26T10:30:00Z")          # time_ms() would be now
+emit time.format(t, "%A, %-d %B %Y, %H:%M", "UTC")     # Saturday, 26 December 2026, 10:30
+emit time.format(t, "%H:%M %Z", "Asia/Tokyo")          # 19:30 JST
+emit time.iso(t)                                       # 2026-12-26T10:30:00Z
+emit time.fields(t, "UTC").yearday                     # 360
 
-alloc party := time.moment({year: 2027, month: 1, day: 1, hour: 20})
-emit time.days_between(now, party)                # 6
-emit time.iso(time.add(party, {months: 1, days: -1}))
-emit time.parse("2026-12-26T09:30:00+01:00")      # 1798273800000
+alloc party := time.moment({year: 2027, month: 1, day: 1, hour: 20}, "UTC")
+emit time.days_between(t, party, "UTC")                # 6
+emit time.iso(time.add(party, {months: 1, days: -1}, "UTC"))
+emit time.parse("2026-12-26T09:30:00+01:00")           # 1798273800000
 emit time.parse_as("26.12.2026 9:30", "%d.%m.%Y %H:%M")
 ```
 
@@ -1329,7 +1165,7 @@ all years. The names of months and days are English.
 ```omg
 ;;;omg
 emit "args: " + args
-emit "first: " + args[0]   # the script path or binary
+emit "first: " + args[0]
 emit "count: " + length(args)
 ```
 
@@ -1356,36 +1192,21 @@ Most programs only care that `args[1..]` are their user-supplied arguments;
 ### Read a file as lines
 
 ```omg
-alloc src := read_file("data.txt")
-alloc lines := []
-alloc start := 0
-loop start < length(src) {
-    alloc nl := str_find(src, "\n", start)
-    if nl < 0 {
-        append(lines, src[start:])
-        break
-    }
-    append(lines, src[start:nl])
-    start := nl + 1
-}
+import "std/files" as files
+import "std/str" as str
+
+files.save("data.txt", "first\nsecond\n")
+emit str.split_lines(read_file("data.txt"))      # [first, second]
 ```
 
-### Sort a list (insertion sort, in-place)
+### Sort
 
 ```omg
-proc sort(xs) {
-    alloc i := 1
-    loop i < length(xs) {
-        alloc j := i
-        loop j > 0 and xs[j] < xs[j - 1] {
-            alloc t := xs[j]
-            xs[j] := xs[j - 1]
-            xs[j - 1] := t
-            j -= 1
-        }
-        i += 1
-    }
-}
+import "std/list" as list
+
+emit list.sort([3, 1, 2])                        # [1, 2, 3]
+alloc people := [{name: "Linus", age: 21}, {name: "Ada", age: 36}]
+emit [p.name for p in list.sort_on(people, proc(p) { return p.name })]   # [Ada, Linus]
 ```
 
 ### Map & comprehensions (`std/list` also provides `map`, `filter`, `sort`)
@@ -1402,7 +1223,7 @@ emit list.map([1, 2, 3], proc(x) { return x * x })   # [1, 4, 9]
 ## Read next
 
 - [04-pipeline.md](04-pipeline.md) — what happens between `.omg` and `./foo`
-- [examples/](../examples/) — 22 working programs of varying size,
+- [examples/](../examples/) — working programs of varying size,
   from `hello_world.omg` to `oop_shapes.omg`, `stdlib_tour.omg`, and the
   spinning ASCII `donut.omg`
 
