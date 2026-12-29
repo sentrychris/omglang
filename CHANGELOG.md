@@ -20,6 +20,42 @@ larger changes are listed; the pull requests have the rest.
   Pictures are kept as the screen has them, large ones lie in memory that the
   program and the window server share (MIT-SHM), and a film's pictures are
   enlarged on several processors.
+- K54. OMGFS no longer damages its tree while OMG OS starts. `/dev/shm` was
+  made without the filesystem's lock while the firewall looked for its rules,
+  and once in a great while an item of one got into the tree of the other. The
+  kernel now reports any use of a filesystem without its lock, and does not
+  write a tree that is wrong in memory. A search looks at each key against all
+  blocks above it, and cleaning up after a restart keeps its work on the disk
+  when it cannot read the tree.
+- I12. The installer carries the keyboard that was chosen over to the first
+  start. The menu of two systems says when each was made and which one starts
+  by itself. Repairing a disk puts it on the firmware's start list again.
+- I11. Programs for everybody: `omg-pkg install --everybody` and a button in
+  Software ([ADR 46](docs/adr/0046-programs-for-everybody.md)). Root checks what
+  a person has fetched, and a user that nobody is builds it. `omg-pkg` does not
+  follow a source from https to http any more: a source that gives its own key
+  could be led away to one with another key.
+- G48. The settings have pages for what belongs to the computer: the servers
+  that set its clock, the firewall, remote login with SSH, and its name. A
+  computer can be renamed without a restart (`sethostname`).
+- D2. Two fingers on a touchpad also scroll to the sides, and so does a wheel
+  with Shift. The settings have a page for the touchpad: tapping, direction,
+  speed, and whether it is ignored while somebody types, for each user.
+- G54. OMG Films plays AV1 on several processors, two and a half to three times
+  as fast on four, and leaves out pictures that no other one needs when it falls
+  behind.
+- G53. The Game Boy app, First try, the notice about full memory and the faults
+  of Wi-Fi speak all 18 languages. Nobody who speaks them every day has read the
+  texts.
+- L48. A program can give up its rights: after `process_confine()` it uses what it
+  has open, and nothing else ([ADR 45](docs/adr/0045-a-program-gives-up-its-rights.md)).
+  Not on Windows.
+- L47. `shared_make(n)`, `shared_open(number)` and `shared_remove(number)`: memory for
+  programs that were started apart. Not on Windows, not in JavaScript.
+- L49. `Bytes` is a type for byte lists. A loop over the pixels of a picture took
+  18 ms in place of 34 with it.
+- L50. Shared bytes in a circle of objects are let go of. 200 rounds with 33 MB each
+  left 6.6 GB.
 - OMG OS is installed on [the first real PC](docs/handoff/disks-and-devices.md#the-first-laptop),
   a laptop, with its touchpad and its Wi-Fi.
 - K57. It did not get to its desktop there at first (Asus X1500E, Core
@@ -60,12 +96,6 @@ larger changes are listed; the pull requests have the rest.
 - A Wi-Fi network that hides its name could be joined once and was not
   found again, when the answer to the question for its name was the last
   thing the computer had heard of it.
-- OMGFS retries cleanup of files left without names after a restart
-  if it cannot read the tree or allocate memory for a file record.
-  It keeps the work on disk if reads continue to fail.
-- On a damaged OMGFS volume, a search that crossed into another block
-  could return an entry before the requested key. It now reports a disk
-  error and records the path through the tree on the first such failure.
 - On Windows, `run-vbox.ps1` leaves a VirtualBox machine with the chosen
   name alone. Start it again in VirtualBox Manager or use `-VmName` to
   give a new machine a different name. Headless tests pick a fresh name.
