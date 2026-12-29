@@ -1,0 +1,130 @@
+;;;omg
+# std/tls/trust.omg and std/tls/identity.omg: files and texts as people have them, keys that do not
+# belong to the certificate, files that are replaced while a server runs, certificates made for
+# development, and names. The rest of tests/trust.sh compares with openssl and Go.
+#
+#     omg tests/trust/certificates_test.omg FOLDER        a folder for files
+
+import "std/files" as files
+import "std/test" as test
+import "std/tls/identity" as identity
+import "std/tls/pem" as pem
+import "std/tls/reasons" as reasons
+import "std/tls/trust" as trust
+import "std/tls/x509" as x509
+
+alloc t := test.suite("certificates")
+alloc folder := args[1]
+
+proc said(what) {
+    try {
+        what()
+    } except err {
+        return err
+    }
+    return "nothing"
+}
+proc has(what, part, label) {
+    alloc text := said(what)
+    t.check(str_find(text, part) >= 0, f"{label}: {text}")
+}
+
+# --- made at once, and believed
+
+alloc one := identity.self_signed(["localhost", "127.0.0.1", "::1", "*.dev.test"])
+alloc two := identity.self_signed("other.test", 30)
+alloc me := identity.Identity(one.cert, one.key)
+t.eq([me.kind, me.schemes, length(me.chain), me.staple], ["p256", [0x0403], 1, none], "a new identity")
+t.eq([me.covers(x) for x in ["localhost", "LocalHost.", "127.0.0.1", "[::1]", "0:0::1", "a.dev.test", "dev.test", "a.b.dev.test", "", none]],
+    [true, true, true, true, true, true, false, false, false, false], "the names of a new identity")
+t.check(me.until > time_ms() // 1000 + 364 * 86400, "good for a year")
+t.eq(identity.self_signed(["localhost"]).fingerprint == one.fingerprint, false, "each has a key of its own")
+has(proc() { identity.self_signed(["a b"]) }, "ValueError: tls: 'a b' is no name", "no name")
+has(proc() { identity.self_signed([]) }, "ValueError", "no names")
+
+alloc hello := string_bytes("hello")
+for rules in [trust.Rules({trust: one.fingerprint}), trust.Rules({ca: one.cert}), trust.Rules({ca: [two.cert, one.cert]}), trust.Rules({ca: two.cert, trust: [one.fingerprint]})] {
+    alloc leaf := rules.check(me.chain, "localhost")
+    t.check(leaf.verify(0x0403, hello, me.sign(0x0403, hello)), "the key signs for the certificate")
+    t.eq(leaf.fingerprint(), one.fingerprint, "the fingerprint")
+}
+alloc wide := list_join([one.fingerprint[2 * i:2 * i + 2] for i in 0..32], ":")
+t.eq(trust.Rules({trust: wide}).check(me.chain, "anything").subject, "localhost", "a fingerprint with colons")
+has(proc() { trust.Rules({ca: one.cert}).check(me.chain, "other.test") }, "is for localhost, *.dev.test, 127.0.0.1 and 1 more, not for other.test", "an authority does not help against another name")
+has(proc() { trust.Rules({trust: two.fingerprint}).check(me.chain, "localhost") }, "NetError.Tls: localhost: its certificate was issued by localhost", "another fingerprint")
+has(proc() { trust.Rules({ca: two.cert}).check(me.chain, "localhost") }, "does not know", "another authority")
+t.eq(trust.Rules({ca: one.cert}).check_client(me.chain).subject, "localhost", "a client")
+# one that is known vouches for itself only
+has(proc() { trust.Rules({trust: one.fingerprint}).check(identity.Identity(two.cert, two.key).chain + me.chain, "other.test") }, "does not know", "it vouches for nobody else")
+
+# --- texts and files as they come
+
+alloc messy := "Bag Attributes\n  friendlyName: x\nsubject=CN = localhost\n" + list_join(x509.split(one.cert, "\n"), " \r\n") + "\ntrailing"
+t.eq(identity.Identity(messy, one.key).chain, me.chain, "other line ends, blanks, and words around it")
+t.eq(trust.Rules({ca: messy}).check(me.chain, "localhost").subject, "localhost", "the same for an authority")
+t.eq(identity.Identity(one.key + one.cert).chain, me.chain, "both in one text")
+proc at(name) { return folder + "/" + name }
+files.save(at("cert.pem"), one.cert)
+files.save(at("key.pem"), one.key)
+files.save(at("both.pem"), one.cert + two.cert + two.key)
+files.save(at("empty.pem"), "")
+has(proc() { identity.Identity(at("nothing.pem"), one.key) }, "ValueError: tls: cert: the file '" + at("nothing.pem") + "' cannot be read", "no such file")
+has(proc() { identity.Identity(at("cert.pem"), at("nothing.pem")) }, "ValueError: tls: key: the file", "no such key")
+has(proc() { identity.Identity(at("empty.pem"), one.key) }, "there is no certificate in '", "an empty file")
+has(proc() { identity.Identity(at("cert.pem")) }, "there is no secret key in '", "no key")
+has(proc() { identity.Identity(at("key.pem"), at("cert.pem")) }, "the wrong way round?", "the wrong way round")
+has(proc() { identity.Identity(at("cert.pem"), at("cert.pem")) }, "but a certificate: are the two", "a certificate as key")
+has(proc() { identity.Identity(at("cert.pem"), two.key) }, "is not the one of the certificate for localhost", "the key of another")
+has(proc() { identity.Identity(at("both.pem")) }, "has to come first in '", "the wrong order")
+has(proc() { identity.Identity(one.cert, one.key, {passwort: "x"}) }, "no option 'passwort'", "an unknown option")
+has(proc() { identity.Identity(one.cert[:200] + one.cert[210:], one.key) }, "certificate 1 in the text given is damaged", "a damaged certificate")
+has(proc() { identity.Identity(one.cert, one.key[:80] + "AAAA" + one.key[84:]) }, "ValueError: tls:", "a damaged key")
+
+has(proc() { trust.Rules({ca: at("nothing.pem")}) }, "ValueError: tls: ca: there is no file", "no such authorities")
+has(proc() { trust.Rules({ca: at("empty.pem")}) }, "ValueError: tls: there is no certificate in the file", "a file without any")
+has(proc() { trust.Rules({ca: []}) }, "ValueError", "an empty list of authorities")
+t.eq(trust.Rules({ca: [at("cert.pem"), "system"]}).check(me.chain, "localhost").subject, "localhost", "an authority beside those of the system")
+
+# --- files that are replaced, as certbot does every 60 days
+
+me := identity.Identity(at("cert.pem"), at("key.pem"))
+me.every := 0
+t.check(me.fresh().chain == me.chain, "nothing has changed")
+files.save(at("cert.pem"), two.cert + two.cert)
+alloc next := me.fresh()
+t.eq([next.chain == me.chain, str_find("" + me.trouble, "is not the one of the certificate") > 0], [true, true], "the certificate is new and the key not yet")
+t.eq(me.fresh().chain == me.chain, true, "still so")
+files.save(at("key.pem"), two.key)
+sleep_ms(20)
+next := me.fresh()
+t.eq([next.names, next.trouble, length(next.chain)], [["other.test"], none, 2], "both are new")
+t.eq(next.fresh().names, ["other.test"], "and stay")
+file_remove(at("key.pem"))
+t.eq([next.fresh().names, next.trouble != none], [["other.test"], true], "a file is gone")
+next.every := 60_000
+files.save(at("cert.pem"), one.cert)
+files.save(at("key.pem"), one.key)
+t.eq(next.fresh().names, ["other.test"], "it does not look again at once")
+
+# --- names
+
+proc covers(names, host) { return x509.covers({names: names, ips: [x509.address(n) for n in names if x509.address(n) != none]}, host) }
+for [names, host, want] in [
+    [["example.org"], "example.org", true], [["example.org"], "EXAMPLE.ORG", true], [["example.org"], "example.org.", true],
+    [["example.org"], "www.example.org", false], [["*.example.org"], "example.org", false], [["*.example.org"], ".example.org", false],
+    [["*.example.org"], "a.example.org", true], [["*.example.org"], "a.b.example.org", false], [["*.b.example.org"], "a.b.example.org", true],
+    [["a.*.example.org"], "a.b.example.org", false], [["w*.example.org"], "www.example.org", false], [["*"], "localhost", false], [["*.org"], "example.org", false],
+    [["*.co.uk"], "example.co.uk", false], [["*.ck"], "www.ck", false], [["*.www.ck"], "a.www.ck", true], [["*.a.ck"], "b.a.ck", false], [["*.example.co.uk"], "a.example.co.uk", true],
+    [["*.printer.lan"], "a.printer.lan", true], [["*.0.0.1"], "10.0.0.1", false], [["10.0.0.1"], "10.0.0.1", true], [["10.0.0.1"], "10.0.0.01", false],
+    [["::1"], "0:0:0:0:0:0:0:1", true], [["2001:db8::a"], "2001:DB8:0::A", true], [["::ffff:10.0.0.1"], "::ffff:a00:1", true], [["::ffff:10.0.0.1"], "10.0.0.1", false],
+    [["1::"], "1:0:0:0:0:0:0:0", true], [["::1"], "::1::", false], [["::1"], "1:2:3", false], [["::1"], ":::1", false], [["::1"], "::1%lo", false]
+] { t.eq(covers(names, host), want, f"{names} for {host}") }
+
+# --- words
+
+t.eq(reasons.of(["{1} and {2}", "{2}", "x"]), "{2} and x", "a name that looks like a mark")
+t.eq(reasons.of(["on {1}", 951782400]), "on 29 February 2000", "a day")
+t.eq(reasons.of(["for {1}", ["a\n\x1b[31m"]]), "for a??[31m", "names of strangers")
+for text in ["AB", "", 5, one.fingerprint + "0", "g" + one.fingerprint[1:]] { has(proc() { trust.Rules({trust: text}) }, "ValueError: tls: trust is the SHA-256", "no fingerprint") }
+
+t.finish()
