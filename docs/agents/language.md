@@ -535,10 +535,45 @@ for key: String, value: Int in {a: 1} { emit key + value }
   that gets too few arguments through a variable. It says nothing when it does
   not know, and nothing about a proc that nothing calls.
 - The names in `alloc [a: Int, b] := ...`, in `for` and in a comprehension can have
-  types. The fields of a class cannot yet, the name in `except` and names in
+  types, and so can the [fields of a class](#fields-with-types). The name in `except` and names in
   `[a, b] := ...` (declared elsewhere) never. Raw mode has no types.
 - `return f(x)` stays a tail call only when the result of `f` is known to
   fit the type of the result.
+
+### Fields with types
+
+```omg
+class Dog {
+    alloc legs: Int := 4
+    alloc name: String                  # nothing there until it is stored
+    alloc owner: Person?                # a class further down
+    static alloc made: Int := 0
+    proc init(name) { self.name := name  Dog.made += 1 }
+}
+class Person { alloc dogs: [Dog] := [] }
+
+alloc rex := Dog("Rex")
+rex.owner := Person()
+```
+
+`rex.legs := "four"` raises `TypeError: Dog.legs must be Int, not String`.
+
+- **Every store is tested**, whoever makes it and however: in a method, from outside,
+  `rex[key] := v`, `rex.legs += 1`, `{**rex, legs: v}`, and giving a dict that class. What does not
+  fit is a TypeError, and the object stays as it was. `bytes_to_value` raises its ValueError.
+- With a type a field may go without a value. It is not there then until
+  something is stored: `has_key(rex, "name")` is false and reading it is a KeyError. It is no `none`.
+- A type holds for objects of classes that extend this one. One that writes a type for a field it
+  inherits adds to it: a value has to fit both. A method can take the
+  place of an inherited field only if that takes a `Proc`; else making the class is a TypeError.
+- The type may name the class itself and classes further down in the same block or at the top
+  level of the file. Such a class is looked up once, when the class with the field is made. Any other name
+  that is not there yet is an UndefinedIdentError at that moment.
+- An object whose class (or one above it) has types for fields **keeps its class**: `dict_delete(rex, "__class__")`
+  and `rex.__class__ := Other` are a TypeError, unless `Other` extends the class it has. For a plain dict with
+  the same fields write `{k: v for k, v in rex if k != "__class__"}`.
+- Fields that no class wrote down can be stored as ever, and `dict_delete(rex, "legs")` works.
+- A class with such types has `__types__` or `__static_types__`, which belong to the language: replacing them or taking them away is a TypeError.
 
 ## Classes and OOP
 
@@ -610,6 +645,7 @@ Rules and semantics:
   expr`) are evaluated fresh on each construction, in inheritance order
   (parent defaults before child defaults, and later defaults may read
   earlier `self.*` fields), before `init` runs.
+- **Types**: `alloc legs: Int := 4`, see [fields with types](#fields-with-types).
 - **A field and a method with one name**: in one class it is a syntax
   error. Between a class and one that extends it, the lower one decides:
   a `proc hook` takes the place of an inherited `alloc hook := none`,
