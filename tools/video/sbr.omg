@@ -1,0 +1,1137 @@
+;;;omg
+
+# tools/video/sbr.omg
+#
+# The upper half of HE-AAC: "spectral band replication". The AAC inside of such a
+# file has half the sampling rate and so only the lower half of the pitches. A few
+# hundred bytes a second beside it say how the upper half is made from the lower one:
+# which pitches to copy where, how loud each group of them is, how much noise and
+# which single tones are in it.
+#
+#     import "sbr.omg" as sbr
+#     alloc u := sbr.Upper(rate, 2)     # the sampling rate of the AAC inside; 1 or 2 channels
+#     u.read(crc, end)                  # the bits of a block, from where aac.omg stands
+#     alloc out := u.make([left, right])   # 1024 moments each become 2048
+#
+# Nothing that OMG comes with may import this file, only a program of its own that
+# somebody builds: see docs/adr/0069-the-high-tones-of-he-aac-are-left-out-of-builds.md.
+# Everything else plays such files without it, at half the sampling rate.
+#
+# How it works, for each block of 1024 moments: a filter bank cuts the sound into 32
+# bands of pitches (analyse), 32 slots in time. The bands from `kx` on are filled with
+# copies of lower ones (copy_up), made less tonal as the file says (predict, chirp), and
+# brought to the loudness that it says (adjust). Another filter bank with 64 bands makes
+# sound of all (synthesis), at twice the sampling rate.
+#
+# The names of the standard, ISO/IEC 14496-3, part 4.6.18, are in the comments. Only
+# + - * / and sqrt are used, as in aac.omg, so the sound is the same everywhere.
+
+import "aac.omg" as aac
+import "sbrtables.omg" as tables
+
+proc fail(msg) { raise(f"sbr: {msg}") }
+
+# === Numbers worked out once ===================================================
+
+# A code of sbrtables.omg as aac.vlc_read wants it: [table, numbers].
+proc code(c) {
+    alloc words := []
+    alloc word := 0
+    alloc before := 0
+    for n in c[0] {
+        word := word << n - before
+        append(words, word)
+        word += 1
+        before := n
+        # the next word may be shorter
+        loop word & 1 == 0 and before > 1 {
+            word := word >> 1
+            before -= 1
+        }
+    }
+    return [aac.vlc_build(c[0], words), c[1]]
+}
+
+proc window() {
+    alloc c := tables.HALF[:]
+    for i in 321..640 { append(c, c[640 - i]) }
+    c[384] := -c[384]
+    c[512] := -c[512]
+    return c
+}
+
+# The natural logarithm and its inverse, for numbers that are not large.
+proc ln(x) {
+    alloc whole := 0
+    loop x > 1.5 {
+        x := x / 2.0
+        whole += 1
+    }
+    alloc y := (x - 1.0) / (x + 1.0)
+    alloc power := y
+    alloc sum := 0.0
+    for k in 0..30 {
+        sum += power / (2 * k + 1)
+        power := power * y * y
+    }
+    return 2.0 * sum + whole * 0.6931471805599453
+}
+proc exp(x) {
+    alloc term := 1.0
+    alloc sum := 1.0
+    for k in 1..40 {
+        term := term * x / k
+        sum += term
+    }
+    return sum
+}
+proc nearest(x) { return floor(x + 0.5) }
+
+# 2 to the power i / 2, from i = -HALVES_ZERO on.
+alloc HALVES_ZERO := 300
+proc halves() {
+    alloc up := [1.0, 1.4142135623730951]
+    alloc down := [1.0, 0.7071067811865476]
+    for i in 2..301 {
+        append(up, up[i - 2] * 2.0)
+        append(down, down[i - 2] / 2.0)
+    }
+    return [*[down[HALVES_ZERO - i] for i in 0..HALVES_ZERO], *up]
+}
+
+# e to the power i * pi * (a * k + b) / n for k from 0 to many - 1.
+proc turns(many, a, b, n) {
+    alloc re := []
+    alloc im := []
+    for k in 0..many {
+        alloc x := (a * k + b) / n
+        # aac.sine knows angles from -pi to pi
+        x -= 2.0 * floor(x / 2.0 + 0.5)
+        append(re, aac.cosine(x * aac.PI))
+        append(im, aac.sine(x * aac.PI))
+    }
+    return [re, im]
+}
+
+alloc C := window()
+alloc C_HALF := [C[2 * i] for i in 0..320]
+alloc HALVES := halves()
+alloc NOISE_RE := [tables.NOISE[2 * i] for i in 0..512]
+alloc NOISE_IM := [tables.NOISE[2 * i + 1] for i in 0..512]
+alloc SMOOTH := [0.33333333333333, 0.30150283239582, 0.21816949906249, 0.11516383427084, 0.03183050093751]
+alloc LIMITS := [0.70795, 1.0, 1.41254, 10000000000.0]
+
+# into the bands, before and after the Fourier transform
+alloc IN_BEFORE := turns(32, 1, 0, 64.0)
+alloc IN_AFTER := turns(32, -1, -0.5, 128.0)
+# ... and back
+alloc OUT_BEFORE := turns(64, -255, -127.5, 128.0)
+alloc OUT_AFTER := turns(64, 1, 0, 128.0)
+alloc REV_32 := aac.bit_reversal(32, 5)
+alloc REV_64 := aac.bit_reversal(64, 6)
+
+alloc ENV := [[code(tables.ENV_FINE_PITCH), code(tables.ENV_FINE_TIME)], [code(tables.ENV_PITCH), code(tables.ENV_TIME)]]
+alloc SIDE := [[code(tables.SIDE_FINE_PITCH), code(tables.SIDE_FINE_TIME)], [code(tables.SIDE_PITCH), code(tables.SIDE_TIME)]]
+alloc NOISE := [ENV[1][0], code(tables.NOISE_TIME)]
+alloc NOISE_SIDE := [SIDE[1][0], code(tables.NOISE_SIDE_TIME)]
+
+proc bits(n) { return n == 0 ? 0 : aac.br_bits(n) }
+proc read_code(c) { return c[1][aac.vlc_read(c[0])] }
+
+# === Which bands there are =====================================================
+
+# How far bs_start_freq is from the lowest band, by sampling rate (of the whole).
+proc begins(rate) {
+    if rate < 18783 { return [-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7] }
+    if rate < 23004 { return [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13] }
+    if rate < 27713 { return [-5, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16] }
+    if rate < 37566 { return [-6, -4, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16] }
+    if rate < 75132 { return [-4, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16, 20] }
+    return [-2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16, 20, 24]
+}
+# `many` steps from a to b, each larger than the one before by the same factor.
+proc widening(a, b, many) {
+    alloc each := ln(b / a) / many
+    alloc edges := [nearest(a * exp(each * k)) for k in 0..many + 1]
+    edges[many] := b
+    alloc steps := [edges[k + 1] - edges[k] for k in 0..many]
+    sort(steps)
+    return steps
+}
+proc sort(list) {
+    for i in 1..length(list) {
+        alloc v := list[i]
+        alloc j := i
+        loop j > 0 and list[j - 1] > v {
+            list[j] := list[j - 1]
+            j -= 1
+        }
+        list[j] := v
+    }
+    return none
+}
+proc edges_of(from, steps) {
+    alloc out := [from]
+    for s in steps { append(out, out[length(out) - 1] + s) }
+    return out
+}
+
+# The bands of a header (4.6.18.3).
+class Bands {
+    proc init(rate, start, stop, across, scale, alter, noise) {
+        alloc unit := rate < 32000 ? 3000 : rate < 64000 ? 4000 : 5000
+        alloc k0 := (unit * 256 + rate) // (2 * rate) + begins(rate)[start]
+        alloc lowest := (unit * 512 + rate) // (2 * rate)
+        alloc k2 := stop == 14 ? 2 * k0 : 3 * k0
+        if stop < 14 {
+            alloc steps := widening(lowest, 64, 13)
+            k2 := lowest
+            for i in 0..stop { k2 += steps[i] }
+        }
+        if k2 > 64 { k2 := 64 }
+        alloc most := rate <= 32000 ? 48 : rate <= 44100 ? 35 : 32
+        if k0 < 1 or k2 <= k0 or k2 - k0 > most { fail("bands that cannot be") }
+        alloc master := scale == 0 ? self.even(k0, k2, alter) : self.octaves(k0, k2, [12, 10, 8][scale - 1], alter)
+        alloc many := length(master) - 1
+        if many < 1 or across >= many { fail("no bands") }
+        self.k0 := k0
+        self.master := master
+        self.high := master[across:]
+        alloc n := length(self.high) - 1
+        self.low := [self.high[0], *[self.high[i] for i in 1..n + 1 if (i ^ n) & 1 == 0]]
+        self.kx := self.high[0]
+        self.m := self.high[n] - self.kx
+        if self.kx > 32 or self.kx + self.m > 64 { fail("bands that cannot be") }
+        alloc lows := length(self.low) - 1
+        # those that share a level of noise
+        alloc wanted := nearest(noise * ln(k2 / self.kx) / ln(2.0))
+        alloc noises := wanted < 1 ? 1 : wanted
+        if noises > 5 { fail("too many levels of noise") }
+        self.noise := [self.low[0]]
+        alloc at := 0
+        for k in 1..noises + 1 {
+            at += (lows - at) // (noises + 1 - k)
+            append(self.noise, self.low[at])
+        }
+        self.patches(rate)
+    }
+    proc even(k0, k2, alter) {
+        alloc wide := alter + 1
+        alloc many := (k2 - k0 + (alter == 1 ? 2 : 0)) // (2 * wide) * 2
+        if many < 1 { fail("no bands") }
+        alloc steps := list_repeat(wide, many)
+        alloc left := k2 - k0 - many * wide
+        alloc k := left < 0 ? 0 : many - 1
+        loop left != 0 and k >= 0 and k < many {
+            alloc by := left < 0 ? -1 : 1
+            steps[k] += by
+            k -= by
+            left -= by
+        }
+        return edges_of(k0, steps)
+    }
+    proc octaves(k0, k2, each, alter) {
+        # 2.2449: what is wider than that has two parts
+        alloc two := k2 * 10000 > 22449 * k0
+        alloc k1 := two ? 2 * k0 : k2
+        alloc many := 2 * nearest(each * ln(k1 / k0) / ln(2.0) / 2.0)
+        if many < 1 { fail("no bands") }
+        alloc steps := widening(k0, k1, many)
+        if steps[0] < 1 { fail("bands without a width") }
+        alloc out := edges_of(k0, steps)
+        if not two { return out }
+        alloc largest := steps[many - 1]
+        alloc more := 2 * nearest(each * ln(k2 / k1) / ln(2.0) / (alter == 1 ? 2.6 : 2.0))
+        if more < 1 { fail("no bands") }
+        alloc rest := widening(k1, k2, more)
+        if rest[0] < largest {
+            alloc change := largest - rest[0]
+            alloc room := (rest[more - 1] - rest[0]) // 2
+            if change > room { change := room }
+            rest[0] += change
+            rest[more - 1] -= change
+            sort(rest)
+        }
+        if rest[0] < 1 { fail("bands without a width") }
+        return [*out, *edges_of(k1, rest)[1:]]
+    }
+    # From which bands the upper ones are copied: [the first one, how many] each.
+    proc patches(rate) {
+        alloc master := self.master
+        alloc last := length(master) - 1
+        alloc end := self.kx + self.m
+        alloc goal := (2048000 * 2 + rate) // (2 * rate)
+        alloc k := last
+        if goal < end {
+            k := 0
+            loop k < last and master[k] < goal { k += 1 }
+        }
+        alloc from := self.k0
+        alloc filled := self.kx
+        self.copies := []
+        alloc sb := 0
+        loop sb != end {
+            alloc j := k
+            alloc odd := 0
+            loop true {
+                if j < 0 { fail("nothing to copy the high tones from") }
+                sb := master[j]
+                odd := sb - 2 + self.k0 & 1
+                if sb <= self.k0 - 1 + from - odd { break }
+                j -= 1
+            }
+            alloc many := sb > filled ? sb - filled : 0
+            if many > 0 {
+                if self.k0 - odd - many < 0 { fail("nothing to copy the high tones from") }
+                append(self.copies, [self.k0 - odd - many, many])
+                filled := sb
+                from := sb
+            } else {
+                from := self.kx
+            }
+            if length(self.copies) > 6 { fail("too many copies") }
+            if master[k] - sb < 3 {
+                # nothing new will come if this was the last already
+                if k == last and many == 0 and sb != end { fail("nothing to copy the high tones from") }
+                k := last
+            }
+        }
+        alloc n := length(self.copies)
+        if n > 1 and self.copies[n - 1][1] < 3 { self.copies := self.copies[0:n - 1] }
+        if n == 0 { fail("nothing to copy the high tones from") }
+    }
+    # Where the loudness is held within limits (4.6.18.3.2.3).
+    proc limits(kind) {
+        if kind == 0 { return [self.low[0], self.low[length(self.low) - 1]] }
+        # 2 to the power 0.49 / 1.2, 2, 3
+        alloc least := [1.3271520, 1.1850927, 1.1198721][kind - 1]
+        alloc borders := [self.kx]
+        for c in self.copies { append(borders, borders[length(borders) - 1] + c[1]) }
+        # the copies may end before the bands do: the last limit is where those end
+        borders[length(borders) - 1] := self.kx + self.m
+        alloc all := [*self.low, *borders[1:length(borders) - 1]]
+        sort(all)
+        alloc k := 1
+        loop k < length(all) {
+            if all[k] >= all[k - 1] * least {
+                k += 1
+            } elif all[k] == all[k - 1] or not all[k] in borders {
+                all := [*all[0:k], *all[k + 1:]]
+            } elif all[k - 1] in borders {
+                k += 1
+            } else {
+                all := [*all[0:k - 1], *all[k:]]
+            }
+        }
+        return all
+    }
+}
+
+# === One channel ===============================================================
+
+class Voice {
+    proc init() {
+        self.heard := list_repeat(0.0, 288 + 1024)
+        # 32 bands, 40 slots each: 8 of the block before, 32 of this one
+        self.low_re := list_repeat(0.0, 32 * 40)
+        self.low_im := list_repeat(0.0, 32 * 40)
+        self.high_re := list_repeat(0.0, 64 * 40)
+        self.high_im := list_repeat(0.0, 64 * 40)
+        # what is finished: 38 slots of 64 bands, of which 6 belong to the next block
+        self.done_re := list_repeat(0.0, 38 * 64)
+        self.done_im := list_repeat(0.0, 38 * 64)
+        self.ring := list_repeat(0.0, 1280 + 32 * 128)
+        self.ended := 0                   # where the last envelope of the block before did
+        self.forget()
+    }
+    proc forget() {
+        self.envelopes := 0
+        self.edges := [0]                 # of the envelopes in time, in pairs of slots (t_E)
+        self.noise_edges := [0]           # (t_Q)
+        self.fine := []                   # of each envelope: 1, with the narrow bands
+        self.exact := 0                   # 1: steps of 3 dB (bs_amp_res)
+        self.sudden := -1                 # the envelope with a sudden sound in it (l_A)
+        self.sudden_before := -1
+        self.modes := list_repeat(0, 5)   # bs_invf_mode
+        self.modes_before := list_repeat(0, 5)
+        self.bend := list_repeat(0.0, 5)  # bwArray
+        self.loud := []                   # numbers of each envelope, and as they are meant
+        self.loud_last := false
+        self.fine_last := 0
+        self.noises := []
+        self.noises_last := false
+        self.tones := []                  # bs_add_harmonic, a number for each narrow band
+        self.tones_before := list_repeat(0, 64)
+        self.rows := []                   # the last four slots' gains and noise, for smoothing
+        self.noise_at := 0
+        self.tone_at := 0
+        return none
+    }
+
+    # --- what the file says ---------------------------------------------------
+
+    proc read_grid(exact) {
+        self.sudden_before := self.sudden == self.envelopes ? 0 : -1
+        if self.envelopes > 0 { self.fine_last := self.fine[self.envelopes - 1] }
+        alloc kind := bits(2)
+        alloc many := 1
+        alloc edges := []
+        alloc pointer := 0
+        self.exact := exact
+        if kind == 0 {
+            many := 1 << bits(2)
+            if many > 4 { fail("too many envelopes") }
+            if many == 1 { self.exact := 0 }
+            edges := [i * (16 // many) for i in 0..many + 1]
+            self.fine := list_repeat(bits(1), many)
+        } else {
+            alloc first := kind == 1 ? 0 : bits(2)
+            alloc last := kind == 2 ? 16 : 16 + bits(2)
+            alloc ahead := kind == 1 ? 0 : bits(2)
+            alloc behind := kind == 2 ? 0 : bits(2)
+            many := ahead + behind + 1
+            if many > 5 { fail("too many envelopes") }
+            edges := list_repeat(first, many + 1)
+            edges[many] := last
+            for i in 0..ahead { edges[i + 1] := edges[i] + 2 * bits(2) + 2 }
+            for i in 0..behind { edges[many - 1 - i] := edges[many - i] - 2 * bits(2) - 2 }
+            pointer := bits([0, 1, 2, 2, 3, 3][many])
+            if pointer > many + 1 { fail("a pointer to nowhere") }
+            self.fine := list_repeat(0, many)
+            for i in 0..many { self.fine[kind == 1 ? many - 1 - i : i] := bits(1) }
+        }
+        for i in 0..many { if edges[i] >= edges[i + 1] or edges[i] < 0 { fail("envelopes that end before they begin") } }
+        self.sudden := kind & 1 == 1 and pointer > 0 ? many + 1 - pointer : kind == 2 and pointer > 1 ? pointer - 1 : -1
+        self.envelopes := many
+        self.edges := edges
+        if many == 1 {
+            self.noise_edges := edges
+        } else {
+            alloc middle := many // 2
+            if kind == 2 {
+                middle := pointer == 0 ? 1 : pointer == 1 ? many - 1 : pointer - 1
+            } elif kind != 0 {
+                middle := pointer < 2 ? many - 1 : many + 1 - pointer
+            }
+            self.noise_edges := [edges[0], edges[middle], edges[many]]
+        }
+        return none
+    }
+    # As the other channel has it.
+    proc same_grid(v) {
+        self.sudden_before := self.sudden == self.envelopes ? 0 : -1
+        if self.envelopes > 0 { self.fine_last := self.fine[self.envelopes - 1] }
+        self.exact := v.exact
+        self.envelopes := v.envelopes
+        self.edges := v.edges
+        self.fine := v.fine
+        self.sudden := v.sudden
+        self.noise_edges := v.noise_edges
+        return none
+    }
+    proc read_ways() {
+        self.in_time := [bits(1) for i in 0..self.envelopes]
+        self.noise_in_time := [bits(1) for i in 1..length(self.noise_edges)]
+        return none
+    }
+    # `like`: false, or the modes that both channels have. With fewer bands than before
+    # the others are kept, for when there are more again.
+    proc read_modes(bands, like) {
+        self.modes_before := self.modes
+        self.modes := self.modes[:]
+        for i in 1..length(bands.noise) { self.modes[i - 1] := like == false ? bits(2) : like[i - 1] }
+        return none
+    }
+    # `side`: how it is shared between left and right.
+    proc read_loud(bands, side) {
+        alloc codes := side ? SIDE[self.exact] : ENV[self.exact]
+        alloc first := (side ? 6 : 7) - self.exact
+        alloc by := side ? 2 : 1
+        alloc last := self.loud_last
+        alloc was := self.fine_last
+        self.loud := []
+        for e in 0..self.envelopes {
+            alloc fine := self.fine[e]
+            alloc table := fine == 1 ? bands.high : bands.low
+            alloc many := length(table) - 1
+            alloc out := list_repeat(0, many)
+            if self.in_time[e] == 1 {
+                if last == false { fail("loudness from a block that is not there") }
+                alloc old := was == 1 ? bands.high : bands.low
+                alloc j := 0
+                for k in 0..many {
+                    # the band there was that has the lowest of these pitches
+                    loop j + 2 < length(old) and old[j + 1] <= table[k] { j += 1 }
+                    if fine < was {
+                        # of the narrow ones the one that begins there
+                        j := 0
+                        loop j + 2 < length(old) and old[j] < table[k] { j += 1 }
+                    }
+                    if j >= length(last) { fail("loudness from a block that is not there") }
+                    out[k] := last[j] + by * read_code(codes[1])
+                }
+            } else {
+                out[0] := by * bits(first)
+                for k in 1..many { out[k] := out[k - 1] + by * read_code(codes[0]) }
+            }
+            for v in out { if v < 0 or v > 127 { fail("a loudness that cannot be") } }
+            append(self.loud, out)
+            last := out
+            was := fine
+        }
+        self.loud_last := last
+        return none
+    }
+    proc read_noise(bands, side) {
+        alloc codes := side ? NOISE_SIDE : NOISE
+        alloc by := side ? 2 : 1
+        alloc many := length(bands.noise) - 1
+        alloc last := self.noises_last
+        self.noises := []
+        for e in 0..length(self.noise_in_time) {
+            alloc out := list_repeat(0, many)
+            if self.noise_in_time[e] == 1 {
+                if last == false or length(last) != many { fail("noise from a block that is not there") }
+                for k in 0..many { out[k] := last[k] + by * read_code(codes[1]) }
+            } else {
+                out[0] := by * bits(5)
+                for k in 1..many { out[k] := out[k - 1] + by * read_code(codes[0]) }
+            }
+            for v in out { if v < 0 or v > 30 { fail("a noise that cannot be") } }
+            append(self.noises, out)
+            last := out
+        }
+        self.noises_last := last
+        return none
+    }
+    proc read_tones(bands) {
+        self.tones := bits(1) == 1 ? [bits(1) for i in 1..length(bands.high)] : []
+        return none
+    }
+
+    # --- sound into bands (4.6.18.4.1) ----------------------------------------
+
+    # 1024 moments: 32 slots of the lowest kx bands, behind the 8 slots from before.
+    proc analyse(sound, kx) {
+        alloc heard := self.heard
+        alloc low_re := self.low_re
+        alloc low_im := self.low_im
+        for i in 0..288 { heard[i] := heard[i + 1024] }
+        for i in 0..1024 { heard[288 + i] := sound[i] + 0.0 }
+        for i in 0..32 * 40 {
+            if i % 40 < 8 {
+                low_re[i] := low_re[i + 32]
+                low_im[i] := low_im[i + 32]
+            }
+        }
+        for slot in 0..32 {
+            into_bands(heard, 319 + 32 * slot)
+            for k in 0..32 {
+                low_re[40 * k + 8 + slot] := k < kx ? band_re[k] : 0.0
+                low_im[40 * k + 8 + slot] := k < kx ? band_im[k] : 0.0
+            }
+        }
+        return none
+    }
+
+    # --- the high tones, copied (4.6.18.6) ------------------------------------
+
+    proc bend_more(bands) {
+        for i in 1..length(bands.noise) {
+            alloc now := self.modes[i - 1]
+            alloc was := self.modes_before[i - 1]
+            alloc new := now + was == 1 ? 0.6 : [0.0, 0.75, 0.9, 0.98][now]
+            alloc old := self.bend[i - 1]
+            new := new < old ? 0.75 * new + 0.25 * old : 0.90625 * new + 0.09375 * old
+            self.bend[i - 1] := new < 0.015625 ? 0.0 : new > 0.99609375 ? 0.99609375 : new
+        }
+        return none
+    }
+    # How each slot of a band follows from the two before it: two complex numbers for
+    # each band. What follows well is a tone, and is taken away as far as the file says.
+    proc copy_up(bands) {
+        alloc first := 2 * self.edges[0] + 2
+        alloc end := 2 * self.edges[self.envelopes] + 2
+        alloc to := bands.kx
+        alloc g := 0
+        for c in bands.copies {
+            for p in c[0]..c[0] + c[1] {
+                loop g + 2 < length(bands.noise) and to >= bands.noise[g + 1] { g += 1 }
+                copy_band(self.low_re, self.low_im, 40 * p, self.high_re, self.high_im, 40 * to, first, end, self.bend[g])
+                to += 1
+            }
+        }
+        # what no copy reaches is silent
+        for k in to..bands.kx + bands.m {
+            for i in 0..40 {
+                self.high_re[40 * k + i] := 0.0
+                self.high_im[40 * k + i] := 0.0
+            }
+        }
+        return none
+    }
+
+    # --- and brought to their loudness (4.6.18.7) -----------------------------
+
+    # loud: of each envelope and band as it is meant, noises: of each part and level.
+    proc adjust(bands, h, loud, noises, fresh) {
+        alloc kx := bands.kx
+        alloc m := bands.m
+        alloc high_re := self.high_re
+        alloc high_im := self.high_im
+        alloc done_re := self.done_re
+        alloc done_im := self.done_im
+        alloc smooth := h.smoothing == 0
+        alloc rows := self.rows
+        alloc wanted := list_repeat(0.0, m)
+        alloc noise := list_repeat(0.0, m)
+        alloc there := list_repeat(0.0, m)
+        alloc g_row := list_repeat(0.0, m)
+        alloc n_row := list_repeat(0.0, m)
+        alloc tones_now := list_repeat(0, 64)
+        # only after something was lost is there a hole in front
+        for i in 0..64 * 2 * self.edges[0] {
+            done_re[i] := 0.0
+            done_im[i] := 0.0
+        }
+        for e in 0..self.envelopes {
+            alloc table := self.fine[e] == 1 ? bands.high : bands.low
+            alloc from := 2 * self.edges[e] + 2
+            alloc end := 2 * self.edges[e + 1] + 2
+            alloc calm := e != self.sudden and e != self.sudden_before
+            for i in 1..length(table) { for k in table[i - 1] - kx..table[i] - kx { wanted[k] := loud[e][i - 1] } }
+            alloc part := noises[length(noises) > 1 and self.edges[e] >= self.noise_edges[1] ? 1 : 0]
+            for i in 1..length(bands.noise) { for k in bands.noise[i - 1] - kx..bands.noise[i] - kx { noise[k] := part[i - 1] } }
+            # single tones, in the middle of a narrow band
+            tones_now := list_repeat(0, 64)
+            for i, v in self.tones {
+                alloc k := (bands.high[i] + bands.high[i + 1]) // 2
+                if v == 1 and (e >= self.sudden or self.tones_before[k] == 1) { tones_now[k] := 1 }
+            }
+            # how loud the copies are
+            loudness(high_re, high_im, kx, m, from, end, there)
+            alloc toned := list_repeat(false, m)
+            for i in 1..length(table) {
+                alloc sum := 0.0
+                alloc has := false
+                for k in table[i - 1]..table[i] {
+                    sum += there[k - kx]
+                    if tones_now[k] == 1 { has := true }
+                }
+                for k in table[i - 1] - kx..table[i] - kx {
+                    toned[k] := has
+                    if h.each == 0 { there[k] := sum / (table[i] - table[i - 1]) }
+                }
+            }
+            alloc gain := list_repeat(0.0, m)
+            alloc hiss := list_repeat(0.0, m)
+            alloc tone := list_repeat(0.0, m)
+            for k in 0..m {
+                alloc share := wanted[k] / (1.0 + noise[k])
+                hiss[k] := sqrt(share * noise[k])
+                if tones_now[k + kx] == 1 { tone[k] := sqrt(share) }
+                gain[k] := sqrt((toned[k] ? share * noise[k] : calm ? share : wanted[k]) / (1.0 + there[k]))
+            }
+            for i in 1..length(h.limits) {
+                alloc a := h.limits[i - 1] - kx
+                alloc b := h.limits[i] - kx
+                alloc meant := 0.000000000001
+                alloc got := 0.000000000001
+                for k in a..b {
+                    meant += wanted[k]
+                    got += there[k]
+                }
+                alloc most := LIMITS[h.gains] * sqrt(meant / got)
+                if most > 100000.0 { most := 100000.0 }
+                got := 0.000000000001
+                for k in a..b {
+                    if gain[k] > most {
+                        hiss[k] := hiss[k] * most / gain[k]
+                        gain[k] := most
+                    }
+                    got += there[k] * gain[k] * gain[k] + (tone[k] > 0.0 ? tone[k] * tone[k] : calm ? hiss[k] * hiss[k] : 0.0)
+                }
+                alloc boost := sqrt(meant / got)
+                if boost > 1.584893192 { boost := 1.584893192 }
+                for k in a..b {
+                    gain[k] := gain[k] * boost
+                    hiss[k] := hiss[k] * boost
+                    tone[k] := tone[k] * boost
+                }
+            }
+            if e == 0 and (fresh or length(rows) == 0 or length(rows[0][0]) != m) { rows := list_repeat([gain, hiss], 4) }
+            for slot in from - 2..end - 2 {
+                append(rows, [gain, hiss])
+                alloc g := gain
+                alloc n := hiss
+                if smooth and calm {
+                    alloc at := length(rows) - 1
+                    for k in 0..m {
+                        g_row[k] := 0.0
+                        n_row[k] := 0.0
+                    }
+                    for j in 0..5 { add_row(g_row, n_row, rows[at - j][0], rows[at - j][1], SMOOTH[j], m) }
+                    g := g_row
+                    n := n_row
+                }
+                fill_slot(high_re, high_im, 40 * kx + slot + 2, done_re, done_im, 64 * slot + kx, m, g, n, tone, calm, self.noise_at, self.tone_at, kx)
+                self.noise_at := self.noise_at + m & 511
+                self.tone_at := self.tone_at + 1 & 3
+            }
+        }
+        self.rows := rows[length(rows) - 4:]
+        self.tones_before := tones_now
+        return none
+    }
+
+    # --- all bands of the block, for the other filter bank (4.6.18.5) ----------
+
+    # Into re and im, 38 slots of 64 bands. `was`: the bands of the block before.
+    proc gather(re, im, bands, was) {
+        alloc turn := 2 * self.ended - 32
+        if turn < 0 { turn := 0 }
+        for slot in 0..38 {
+            alloc b := slot < turn ? was : bands
+            alloc from := slot < turn ? 64 * (slot + 32) : 64 * slot
+            alloc at := 64 * slot
+            for k in 0..b[0] {
+                re[at + k] := self.low_re[40 * k + slot + 2]
+                im[at + k] := self.low_im[40 * k + slot + 2]
+            }
+            alloc end := slot < 32 ? b[0] + b[1] : b[0]
+            for k in b[0]..end {
+                re[at + k] := slot < turn ? self.last_re[from - 2048 + k] : self.done_re[from + k]
+                im[at + k] := slot < turn ? self.last_im[from - 2048 + k] : self.done_im[from + k]
+            }
+            for k in end..64 {
+                re[at + k] := 0.0
+                im[at + k] := 0.0
+            }
+        }
+        return none
+    }
+
+    # --- bands into sound (4.6.18.4.2) ----------------------------------------
+
+    # The first 32 slots of re and im as 2048 moments, or as 1024 of half the rate. Those
+    # have no room for the upper 32 bands, which would be heard as wrong low ones.
+    proc synthesis(re, im, half) {
+        if half {
+            for slot in 0..32 {
+                for i in 64 * slot + 32..64 * slot + 64 {
+                    re[i] := 0.0
+                    im[i] := 0.0
+                }
+            }
+        }
+        alloc ring := self.ring
+        alloc top := 32 * 128
+        for i in 0..1152 { ring[top + i] := ring[i] }
+        alloc out := list_repeat(0.0, 2048)
+        for slot in 0..32 {
+            alloc at := top - 128 * (slot + 1)
+            into_sound(re, im, 64 * slot, ring, at)
+            for n in 0..64 {
+                alloc sum := 0.0
+                for j in 0..5 { sum += ring[at + 256 * j + n] * C[128 * j + n] + ring[at + 256 * j + 192 + n] * C[128 * j + 64 + n] }
+                out[64 * slot + n] := sum
+            }
+        }
+        if half { return [out[2 * i] for i in 0..1024] }
+        return out
+    }
+}
+
+alloc band_re := list_repeat(0.0, 32)
+alloc band_im := list_repeat(0.0, 32)
+alloc f_re := aac.f_re
+alloc f_im := aac.f_im
+
+# One slot: the 320 newest moments, of which the last is heard[last], as 32 bands. The
+# sum of the standard is a Fourier transform of 64 real numbers at places that lie
+# between two of the usual ones, so one of 32 complex numbers does it. aac.fft turns the
+# other way round, which exchanging real and imaginary parts makes good.
+proc into_bands(heard, last) {
+    alloc window := C_HALF
+    alloc c := IN_BEFORE[0]
+    alloc s := IN_BEFORE[1]
+    for n in 0..32 {
+        alloc a := 0.0
+        alloc b := 0.0
+        for j in 0..5 {
+            a += heard[last - n - 64 * j] * window[n + 64 * j]
+            b += heard[last - n - 32 - 64 * j] * window[n + 32 + 64 * j]
+        }
+        f_im[n] := a * c[n] - b * s[n]
+        f_re[n] := a * s[n] + b * c[n]
+    }
+    aac.fft(32, REV_32)
+    alloc tc := IN_AFTER[0]
+    alloc ts := IN_AFTER[1]
+    for k in 0..32 {
+        # the odd ones are those from the other end, mirrored
+        alloc j := k & 1 == 0 ? k >> 1 : 63 - k >> 1
+        alloc x := f_im[j]
+        alloc y := k & 1 == 0 ? f_re[j] : -f_re[j]
+        band_re[k] := 2.0 * (x * tc[k] - y * ts[k])
+        band_im[k] := 2.0 * (x * ts[k] + y * tc[k])
+    }
+    return none
+}
+
+# One slot of 64 bands, from place `from` on, as 128 numbers in `ring`.
+proc into_sound(re, im, from, ring, at) {
+    alloc c := OUT_BEFORE[0]
+    alloc s := OUT_BEFORE[1]
+    for j in 0..32 {
+        alloc k := 2 * j
+        alloc a := re[from + k]
+        alloc b := im[from + k]
+        f_im[j] := (a * c[k] - b * s[k]) / 64.0
+        f_re[j] := (a * s[k] + b * c[k]) / 64.0
+        k := 127 - 2 * (j + 32)
+        a := re[from + k]
+        b := im[from + k]
+        f_im[j + 32] := (a * c[k] - b * s[k]) / 64.0
+        f_re[j + 32] := -(a * s[k] + b * c[k]) / 64.0
+    }
+    aac.fft(64, REV_64)
+    alloc tc := OUT_AFTER[0]
+    alloc ts := OUT_AFTER[1]
+    for n in 0..64 {
+        alloc x := f_im[n]
+        alloc y := f_re[n]
+        ring[at + n] := x * tc[n] - y * ts[n]
+        ring[at + 64 + n] := -(x * ts[n] + y * tc[n])
+    }
+    return none
+}
+
+# One band, from place `from` of the low ones to place `to`, slots first to end - 1.
+proc copy_band(re, im, from, out_re, out_im, to, first, end, bend) {
+    alloc r01 := 0.0
+    alloc i01 := 0.0
+    alloc r02 := 0.0
+    alloc i02 := 0.0
+    alloc r11 := 0.0
+    alloc r12 := 0.0
+    alloc i12 := 0.0
+    alloc r22 := 0.0
+    # what each slot has in common with the one before it, and with the one before that
+    for n in from + 2..from + 40 {
+        alloc a := re[n]
+        alloc b := im[n]
+        alloc a1 := re[n - 1]
+        alloc b1 := im[n - 1]
+        alloc a2 := re[n - 2]
+        alloc b2 := im[n - 2]
+        r01 += a * a1 + b * b1
+        i01 += b * a1 - a * b1
+        r02 += a * a2 + b * b2
+        i02 += b * a2 - a * b2
+        r11 += a1 * a1 + b1 * b1
+        r12 += a1 * a2 + b1 * b2
+        i12 += b1 * a2 - a1 * b2
+        r22 += a2 * a2 + b2 * b2
+    }
+    alloc xr := 0.0
+    alloc xi := 0.0
+    alloc d := r22 * r11 - (r12 * r12 + i12 * i12) / 1.000001
+    if d != 0.0 {
+        xr := (r01 * r12 - i01 * i12 - r02 * r11) / d
+        xi := (r01 * i12 + i01 * r12 - i02 * r11) / d
+    }
+    alloc yr := 0.0
+    alloc yi := 0.0
+    if r11 != 0.0 {
+        yr := -(r01 + xr * r12 + xi * i12) / r11
+        yi := -(i01 + xi * r12 - xr * i12) / r11
+    }
+    if xr * xr + xi * xi >= 16.0 or yr * yr + yi * yi >= 16.0 {
+        xr := 0.0
+        xi := 0.0
+        yr := 0.0
+        yi := 0.0
+    }
+    yr := yr * bend
+    yi := yi * bend
+    xr := xr * bend * bend
+    xi := xi * bend * bend
+    for i in first..end {
+        alloc n := from + i
+        out_re[to + i] := re[n] + yr * re[n - 1] - yi * im[n - 1] + xr * re[n - 2] - xi * im[n - 2]
+        out_im[to + i] := im[n] + yr * im[n - 1] + yi * re[n - 1] + xr * im[n - 2] + xi * re[n - 2]
+    }
+    return none
+}
+
+# The mean of the squares of slots from to end - 1 of each band.
+proc loudness(re, im, kx, m, from, end, out) {
+    for k in 0..m {
+        alloc sum := 0.0
+        for i in 40 * (kx + k) + from..40 * (kx + k) + end { sum += re[i] * re[i] + im[i] * im[i] }
+        out[k] := sum / (end - from)
+    }
+    return none
+}
+proc add_row(g_row, n_row, g, n, by, m) {
+    for k in 0..m {
+        g_row[k] := g_row[k] + g[k] * by
+        n_row[k] := n_row[k] + n[k] * by
+    }
+    return none
+}
+
+# One slot of all high bands: copies, and either a tone or noise with each.
+proc fill_slot(re, im, from, out_re, out_im, to, m, gain, hiss, tone, calm, noise_at, tone_at, kx) {
+    alloc nr := NOISE_RE
+    alloc ni := NOISE_IM
+    alloc c := tone_at == 0 ? 1.0 : tone_at == 2 ? -1.0 : 0.0
+    alloc s := tone_at == 1 ? 1.0 : tone_at == 3 ? -1.0 : 0.0
+    if kx & 1 == 1 { s := -s }
+    for k in 0..m {
+        alloc x := re[from + 40 * k] * gain[k]
+        alloc y := im[from + 40 * k] * gain[k]
+        if tone[k] != 0.0 {
+            x += tone[k] * c
+            y += tone[k] * s
+        } elif calm {
+            alloc n := noise_at + k + 1 & 511
+            x += hiss[k] * nr[n]
+            y += hiss[k] * ni[n]
+        }
+        s := -s
+        out_re[to + k] := x
+        out_im[to + k] := y
+    }
+    return none
+}
+
+# === One element of the stream =================================================
+
+# Nothing of a block before.
+proc quiet(v) {
+    v.last_re := list_repeat(0.0, 6 * 64)
+    v.last_im := list_repeat(0.0, 6 * 64)
+    return none
+}
+
+class Upper {
+    # rate: of the AAC inside; half: the sound comes out at that rate too
+    proc init(rate, channels, half := false) {
+        self.rate := 2 * rate
+        self.half := half
+        self.voices := [Voice() for i in 0..channels]
+        self.header := false
+        self.bands := false
+        self.on := false             # there was a header
+        self.told := false           # something was read for this block
+        self.lost := false           # but it was broken, or builds on what is not there
+        self.was := [32, 0]          # kx and m of the block before
+        self.fresh := false
+        self.coupled := false
+        self.stereo := false         # a Stereo of ps.omg: one channel becomes two
+        self.right := false
+        self.re := [list_repeat(0.0, 38 * 64) for i in 0..channels]
+        self.im := [list_repeat(0.0, 38 * 64) for i in 0..channels]
+        for v in self.voices { quiet(v) }
+    }
+
+    # Only the lower half from here on, until there is a header again.
+    proc off() {
+        self.on := false
+        self.header := false
+        self.bands := false
+        for v in self.voices { v.forget() }
+        return none
+    }
+
+    # What a block says. aac.omg's reader stands behind the four bits that say that
+    # this is for us. Broken: this block has no high tones. Files repeat the header
+    # rarely, so the last good one goes on.
+    proc read(crc, end) {
+        self.told := true
+        self.fresh := false
+        self.lost := false
+        alloc header := self.header
+        alloc bands := self.bands
+        try {
+            if crc { bits(10) }
+            if bits(1) == 1 { self.read_header() }
+            if self.on { self.read_block() }
+            if aac.br_at() > end { fail("more than there is") }
+        } except e {
+            self.off()
+            self.header := header
+            self.bands := bands
+            self.on := header != false
+            self.lost := true
+        }
+        return none
+    }
+
+    # What follows is not the next block but one from somewhere else in the file.
+    proc jump() {
+        self.voices := [Voice() for v in self.voices]
+        for v in self.voices { quiet(v) }
+        self.was := [32, 0]
+        self.right := false
+        if self.stereo != false { self.stereo.jump() }
+        return none
+    }
+    proc read_header() {
+        alloc h := {exact: bits(1), start: bits(4), stop: bits(4), across: bits(3), scale: 2, alter: 1, noise: 2, limiter: 2, gains: 2, each: 1, smoothing: 1, limits: []}
+        bits(2)
+        alloc one := bits(1)
+        alloc two := bits(1)
+        if one == 1 {
+            h.scale := bits(2)
+            h.alter := bits(1)
+            h.noise := bits(2)
+        }
+        if two == 1 {
+            h.limiter := bits(2)
+            h.gains := bits(2)
+            h.each := bits(1)
+            h.smoothing := bits(1)
+        }
+        alloc old := self.header
+        if old == false or [old.start, old.stop, old.across, old.scale, old.alter, old.noise] != [h.start, h.stop, h.across, h.scale, h.alter, h.noise] {
+            self.bands := Bands(self.rate, h.start, h.stop, h.across, h.scale, h.alter, h.noise)
+            self.fresh := true
+            for v in self.voices { v.noise_at := 0 }
+        }
+        h.limits := self.bands.limits(h.limiter)
+        self.header := h
+        self.on := true
+        return none
+    }
+    proc read_block() {
+        alloc b := self.bands
+        alloc h := self.header
+        alloc v := self.voices[0]
+        alloc pair := length(self.voices) == 2
+        if bits(1) == 1 { bits(pair ? 8 : 4) }
+        self.coupled := pair and bits(1) == 1
+        v.read_grid(h.exact)
+        if pair {
+            alloc w := self.voices[1]
+            if self.coupled { w.same_grid(v) } else { w.read_grid(h.exact) }
+            v.read_ways()
+            w.read_ways()
+            v.read_modes(b, false)
+            if self.coupled {
+                w.read_modes(b, v.modes)
+                v.read_loud(b, false)
+                v.read_noise(b, false)
+                w.read_loud(b, true)
+                w.read_noise(b, true)
+            } else {
+                w.read_modes(b, false)
+                v.read_loud(b, false)
+                w.read_loud(b, false)
+                v.read_noise(b, false)
+                w.read_noise(b, false)
+            }
+            v.read_tones(b)
+            w.read_tones(b)
+        } else {
+            v.read_ways()
+            v.read_modes(b, false)
+            v.read_loud(b, false)
+            v.read_noise(b, false)
+            v.read_tones(b)
+        }
+        if bits(1) == 1 {
+            alloc left := bits(4)
+            if left == 15 { left += bits(8) }
+            left := left * 8
+            loop left > 7 {
+                alloc kind := bits(2)
+                left -= 2
+                if kind == 2 and not pair and self.stereo != false {
+                    left -= self.stereo.read(left)
+                } else {
+                    left := 0
+                }
+            }
+            if left < 0 { fail("more than there is") }
+        }
+        return none
+    }
+
+    # The numbers of a block as they are meant: [loudness, noise] of each channel (4.6.18.3.5).
+    proc meant() {
+        alloc out := []
+        for i, v in self.voices {
+            alloc by := v.exact == 1 ? 2 : 1
+            alloc zero := HALVES_ZERO
+            if self.coupled {
+                # one says how loud both are, the other how that is shared
+                alloc both := self.voices[0]
+                alloc side := self.voices[1]
+                alloc loud := []
+                for e in 0..v.envelopes { append(loud, shared(both.loud[e], side.loud[e], by, 14, 24, i)) }
+                alloc noises := []
+                for e in 0..length(v.noises) { append(noises, shared([-n for n in both.noises[e]], side.noises[e], 2, 14, 24, i)) }
+                append(out, [loud, noises])
+            } else {
+                append(out, [[[HALVES[zero + 12 + n * by] for n in one] for one in v.loud], [[HALVES[zero + 12 - 2 * n] for n in one] for one in v.noises]])
+            }
+        }
+        return out
+    }
+
+    # One channel as two, which are the same until the file says how they differ.
+    proc sides() {
+        alloc v := self.voices[0]
+        if not self.stereo.began and self.right == false {
+            alloc one := v.synthesis(self.re[0], self.im[0], self.half)
+            return [one, one]
+        }
+        if self.right == false {
+            self.right := Voice()
+            self.right.ring := v.ring[:]
+        }
+        alloc re := self.re[0][:]
+        alloc im := self.im[0][:]
+        if self.stereo.began { self.stereo.make(self.re[0], self.im[0], re, im) }
+        return [v.synthesis(self.re[0], self.im[0], self.half), self.right.synthesis(re, im, self.half)]
+    }
+
+    # 1024 moments of each channel in, 2048 out; one channel may become two.
+    proc make(sound) {
+        if self.on and not self.told { self.off() }
+        alloc on := self.on and not self.lost
+        alloc now := on ? [self.bands.kx, self.bands.m] : [32, 0]
+        alloc meant := on ? self.meant() : []
+        for i, v in self.voices {
+            for n in 0..6 * 64 {
+                v.last_re[n] := v.done_re[2048 + n]
+                v.last_im[n] := v.done_im[2048 + n]
+            }
+            v.analyse(sound[i], now[0])
+            if on {
+                v.bend_more(self.bands)
+                v.copy_up(self.bands)
+                v.adjust(self.bands, self.header, meant[i][0], meant[i][1], self.fresh)
+            }
+            v.gather(self.re[i], self.im[i], now, self.was)
+            v.ended := on ? v.edges[v.envelopes] : 0
+        }
+        self.was := now
+        self.told := false
+        if self.stereo != false { return self.sides() }
+        return [v.synthesis(self.re[i], self.im[i], self.half) for i, v in self.voices]
+    }
+}
+
+proc shared(both, side, by, more, middle, right) {
+    alloc out := []
+    for k, n in both {
+        alloc other := HALVES[HALVES_ZERO + middle - side[k] * by]
+        alloc one := HALVES[HALVES_ZERO + more + n * by] / (1.0 + other)
+        append(out, right == 1 ? one * other : one)
+    }
+    return out
+}

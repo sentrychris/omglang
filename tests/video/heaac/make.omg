@@ -1,0 +1,547 @@
+;;;omg
+# Writes sound in HE-AAC at random. The AAC in it comes from a file, and the upper half is drawn:
+# every choice that the format has, with numbers that stay within bounds.
+#
+#     make CORE.aac OUT.aac SEED FRAMES [MODE]
+#
+# CORE.aac is AAC-LC in ADTS, with one or two channels; of the rates that the sound may have
+# in the end, half of 16000 to 96000. MODE is any of these words in one, as "ps-flat-fix-L2A2":
+#
+#     heads     a header in every block, so that each has other bands
+#     quiet     hardly any noise
+#     ps        stereo as in version 2; CORE has to have one channel then
+#     20        ... never with 34 groups of pitches
+#     flat      ... and no phases
+#     fix       ... with one header at the beginning
+#     L0 to L5  ... with this way to say how loud the sides are, A0 to A5 how alike
+#     nolevel   ... that says nothing about how loud, nolike how alike
+#     one, reg  ... with one part in a block, with parts of the same length
+#
+# tests/video/README.md says what it is for.
+
+import "../../../tools/video/aac.omg" as aac
+import "../../../tools/video/sbr.omg" as sbr
+import "../../../tools/video/sbrtables.omg" as tables
+import "../../../tools/video/ps.omg" as ps
+
+alloc state := [int(args[3]) * 7919 + 13]
+proc rnd(n) {
+    state[0] := state[0] * 1103515245 + 12345 & 0xFFFFFFFF
+    return (state[0] >> 12) % n
+}
+proc chance(a, b) { return rnd(b) < a }
+
+# --- bits ---
+alloc out := []
+proc put(v, n) {
+    for i in 0..n { append(out, v >> n - 1 - i & 1) }
+    return none
+}
+# as sbr.code does it
+proc words2(c) {
+    alloc d := {}
+    alloc word := 0
+    alloc before := 0
+    for i, n in c[0] {
+        word := word << n - before
+        d[f"{c[1][i]}"] := [word, n]
+        word += 1
+        before := n
+        loop word & 1 == 0 and before > 1 {
+            word := word >> 1
+            before -= 1
+        }
+    }
+    return d
+}
+alloc ENV := [[words2(tables.ENV_FINE_PITCH), words2(tables.ENV_FINE_TIME)], [words2(tables.ENV_PITCH), words2(tables.ENV_TIME)]]
+alloc SIDE := [[words2(tables.SIDE_FINE_PITCH), words2(tables.SIDE_FINE_TIME)], [words2(tables.SIDE_PITCH), words2(tables.SIDE_TIME)]]
+alloc NOISE := [ENV[1][0], words2(tables.NOISE_TIME)]
+alloc NSIDE := [SIDE[1][0], words2(tables.NOISE_SIDE_TIME)]
+alloc LEVEL := [[words2(tables.LEVEL_PITCH), words2(tables.LEVEL_TIME)], [words2(tables.LEVEL_FINE_PITCH), words2(tables.LEVEL_FINE_TIME)]]
+alloc ALIKE := [words2(tables.ALIKE_PITCH), words2(tables.ALIKE_TIME)]
+alloc PHASE := [words2(tables.PHASE_PITCH), words2(tables.PHASE_TIME)]
+alloc TURN := [words2(tables.TURN_PITCH), words2(tables.TURN_TIME)]
+proc coded(d, v) {
+    alloc w := d[f"{v}"]
+    return put(w[0], w[1])
+}
+# a new number near `from` within lo..hi, its distance within reach
+proc near(from, lo, hi, reach) {
+    alloc span := chance(1, 12) ? reach : chance(1, 3) ? 5 : 2
+    if span > reach { span := reach }
+    alloc v := from + rnd(2 * span + 1) - span
+    if v < lo { v := lo }
+    if v > hi { v := hi }
+    if v - from > reach { v := from + reach }
+    if from - v > reach { v := from - reach }
+    return v
+}
+
+# --- the header ---
+alloc rate := 0
+alloc header := [false]
+alloc bands := [false]
+proc draw_header() {
+    loop true {
+        alloc h := {exact: rnd(2), start: rnd(16), stop: rnd(16), across: chance(1, 2) ? 0 : rnd(8), scale: rnd(4), alter: rnd(2), noise: rnd(4), limiter: rnd(4), gains: rnd(4), each: rnd(2), smoothing: rnd(2)}
+        if chance(1, 3) { h := {**h, scale: 2, alter: 1, noise: 2} }
+        if chance(1, 3) { h := {**h, limiter: 2, gains: 2, each: 1} }
+        if header[0] != false and chance(1, 3) {
+            # only what does not change the bands
+            alloc o := header[0]
+            h := {**h, start: o.start, stop: o.stop, across: o.across, scale: o.scale, alter: o.alter, noise: o.noise}
+        }
+        try {
+            bands[0] := sbr.Bands(2 * rate, h.start, h.stop, h.across, h.scale, h.alter, h.noise)
+            alloc reach := 0
+            for c in bands[0].copies { reach += c[1] }
+            # there ffmpeg leaves what it had before
+            if reach < bands[0].m { continue }
+            header[0] := h
+            return h
+        } except e { }
+    }
+}
+proc put_header(h) {
+    put(h.exact, 1)
+    put(h.start, 4)
+    put(h.stop, 4)
+    put(h.across, 3)
+    put(rnd(4), 2)
+    alloc one := not (h.scale == 2 and h.alter == 1 and h.noise == 2) or chance(1, 2)
+    alloc two := not (h.limiter == 2 and h.gains == 2 and h.each == 1 and h.smoothing == 1) or chance(1, 2)
+    put(one ? 1 : 0, 1)
+    put(two ? 1 : 0, 1)
+    if one {
+        put(h.scale, 2)
+        put(h.alter, 1)
+        put(h.noise, 2)
+    }
+    if two {
+        put(h.limiter, 2)
+        put(h.gains, 2)
+        put(h.each, 1)
+        put(h.smoothing, 1)
+    }
+    return none
+}
+
+# --- a channel ---
+class Chan {
+    proc init() {
+        self.last := false
+        self.fine_last := 0
+        self.noise_last := false
+        self.end := 16
+        self.fine := []
+        self.exact := 0
+    }
+    proc grid() {
+        alloc first := self.end - 16
+        loop true {
+            alloc kind := first == 0 ? rnd(2) : 2 + rnd(2)
+            alloc many := 0
+            alloc edges := []
+            alloc ahead := 0
+            alloc behind := 0
+            alloc last := 16
+            alloc log := 0
+            if kind == 0 {
+                log := rnd(3)
+                many := 1 << log
+                edges := [i * (16 // many) for i in 0..many + 1]
+            } else {
+                last := kind == 2 ? 16 : 16 + rnd(4)
+                ahead := kind == 1 ? 0 : rnd(4)
+                behind := kind == 2 ? 0 : rnd(4)
+                many := ahead + behind + 1
+                if many > 5 { continue }
+                edges := list_repeat(first, many + 1)
+                edges[many] := last
+                for i in 0..ahead { edges[i + 1] := edges[i] + 2 * rnd(4) + 2 }
+                for i in 0..behind { edges[many - 1 - i] := edges[many - i] - 2 * rnd(4) - 2 }
+                alloc good := edges[0] >= 0
+                for i in 0..many { if edges[i] >= edges[i + 1] { good := false } }
+                if not good { continue }
+            }
+            put(kind, 2)
+            alloc one := rnd(2)
+            self.fine := [kind == 0 ? one : rnd(2) for i in 0..many]
+            if kind == 0 {
+                put(log, 2)
+                put(one, 1)
+            } else {
+                if kind != 1 { put(first, 2) }
+                if kind != 2 { put(last - 16, 2) }
+                if kind != 1 { put(ahead, 2) }
+                if kind != 2 { put(behind, 2) }
+                for i in 0..ahead { put((edges[i + 1] - edges[i]) // 2 - 1, 2) }
+                for i in 0..behind { put((edges[many - i] - edges[many - 1 - i]) // 2 - 1, 2) }
+                put(rnd(many + 2) & (1 << [0, 1, 2, 2, 3, 3][many]) - 1, [0, 1, 2, 2, 3, 3][many])
+                for i in 0..many { put(self.fine[kind == 1 ? many - 1 - i : i], 1) }
+            }
+            self.exact := kind == 0 and many == 1 ? 0 : header[0].exact
+            self.many := many
+            self.end := last
+            self.noises := many > 1 ? 2 : 1
+            return none
+        }
+    }
+    proc same(o) {
+        self.fine := o.fine
+        self.exact := o.exact
+        self.many := o.many
+        self.end := o.end
+        self.noises := o.noises
+        return none
+    }
+    proc ways(fresh) {
+        self.way := [fresh and e == 0 or self.last == false and e == 0 ? 0 : rnd(2) for e in 0..self.many]
+        self.nway := [fresh and e == 0 or self.noise_last == false and e == 0 ? 0 : rnd(2) for e in 0..self.noises]
+        for w in self.way { put(w, 1) }
+        for w in self.nway { put(w, 1) }
+        return none
+    }
+    proc modes() {
+        for i in 1..length(bands[0].noise) { put(rnd(4), 2) }
+        return none
+    }
+    proc loud(side) {
+        alloc c := side ? SIDE[self.exact] : ENV[self.exact]
+        alloc hi := (side ? 24 : 64) // (self.exact + 1)
+        alloc reach := (side ? 24 : 60) // (self.exact + 1)
+        if side and self.exact == 0 { reach := 24 }
+        if not side and self.exact == 1 { reach := 31 }
+        for e in 0..self.many {
+            alloc table := self.fine[e] == 1 ? bands[0].high : bands[0].low
+            alloc n := length(table) - 1
+            alloc now := list_repeat(0, n)
+            for k in 0..n {
+                if self.way[e] == 0 {
+                    if k == 0 {
+                        now[0] := rnd(hi)
+                        put(now[0], (side ? 6 : 7) - self.exact)
+                    } else {
+                        now[k] := near(now[k - 1], 0, hi, reach)
+                        coded(c[0], now[k] - now[k - 1])
+                    }
+                } else {
+                    alloc old := self.fine_last == 1 ? bands[0].high : bands[0].low
+                    alloc i := 0
+                    if self.fine[e] >= self.fine_last {
+                        loop i + 2 < length(old) and old[i + 1] <= table[k] { i += 1 }
+                    } else {
+                        loop old[i] != table[k] { i += 1 }
+                    }
+                    now[k] := near(self.last[i], 0, hi, reach)
+                    coded(c[1], now[k] - self.last[i])
+                }
+            }
+            self.last := now
+            self.fine_last := self.fine[e]
+        }
+        return none
+    }
+    proc noise(side) {
+        alloc c := side ? NSIDE : NOISE
+        alloc hi := side ? 12 : 30
+        alloc reach := side ? 12 : 31
+        for e in 0..self.noises {
+            alloc now := list_repeat(0, length(bands[0].noise) - 1)
+            alloc still := side ? 6 : 30
+            for k in 0..length(now) {
+                if self.nway[e] == 0 {
+                    if k == 0 {
+                        now[0] := QUIET[0] ? still : rnd(hi + 1)
+                        put(now[0], 5)
+                    } else {
+                        now[k] := QUIET[0] ? still : near(now[k - 1], 0, hi, reach)
+                        coded(c[0], now[k] - now[k - 1])
+                    }
+                } else {
+                    now[k] := QUIET[0] ? still : near(self.noise_last[k], 0, hi, reach)
+                    coded(c[1], now[k] - self.noise_last[k])
+                }
+            }
+            self.noise_last := now
+        }
+        return none
+    }
+    proc tones() {
+        if chance(1, 2) { return put(0, 1) }
+        put(1, 1)
+        for i in 1..length(bands[0].high) { put(chance(1, 4) ? 1 : 0, 1) }
+        return none
+    }
+}
+
+# --- stereo ---
+alloc MODE := [""]
+proc has(what) { return str_find(MODE[0], what) >= 0 }
+class Sides {
+    proc init() {
+        self.began := false
+        self.levels := false
+        self.likes := false
+        self.more := false
+        self.lm := 0
+        self.am := 0
+        self.level := []
+        self.like := []
+        self.phase := []
+        self.turn := []
+    }
+    proc walk(c, last, n, lo, hi, reach, around) {
+        alloc way := length(last) == n ? rnd(2) : 0
+        put(way, 1)
+        alloc now := list_repeat(0, n)
+        for k in 0..n {
+            alloc from := way == 1 ? last[k] : k == 0 ? 0 : now[k - 1]
+            if around {
+                alloc d := chance(1, 2) ? 0 : rnd(8)
+                now[k] := from + d & 7
+                coded(c[way], d)
+            } else {
+                now[k] := near(from, lo, hi, reach)
+                coded(c[way], now[k] - from)
+            }
+        }
+        return now
+    }
+    proc write() {
+        alloc head := not self.began or chance(1, 6) and not has("fix")
+        put(head ? 1 : 0, 1)
+        if head {
+            self.began := true
+            self.levels := chance(5, 6) or has("L")
+            if has("nolevel") { self.levels := false }
+            put(self.levels ? 1 : 0, 1)
+            if self.levels {
+                alloc m := WIDE[0] ? rnd(6) : [0, 1, 3, 4][rnd(4)]
+                if has("L") { m := int(MODE[0][str_find(MODE[0], "L") + 1]) }
+                if m // 3 != self.lm // 3 or m % 3 != self.lm % 3 { self.level := [] }
+                if m % 3 != self.lm % 3 {
+                    self.phase := []
+                    self.turn := []
+                }
+                self.lm := m
+                put(m, 3)
+            }
+            self.likes := chance(5, 6) or has("A")
+            if has("nolike") { self.likes := false }
+            put(self.likes ? 1 : 0, 1)
+            if self.likes {
+                alloc m := WIDE[0] ? rnd(6) : [0, 1, 3, 4][rnd(4)]
+                if has("A") { m := int(MODE[0][str_find(MODE[0], "A") + 1]) }
+                if m % 3 != self.am % 3 { self.like := [] }
+                self.am := m
+                put(m, 3)
+            }
+            self.more := PHASES[0] and self.levels and chance(1, 2)
+            put(self.more ? 1 : 0, 1)
+        }
+        alloc free := has("reg") ? 0 : rnd(2)
+        put(free, 1)
+        alloc i := has("one") ? 1 : rnd(4)
+        # what was said in another mode cannot go on
+        if free == 0 and i == 0 and (self.levels and length(self.level) == 0 or self.likes and length(self.like) == 0 or self.more and length(self.phase) == 0) { i := 1 }
+        put(i, 2)
+        alloc many := [[0, 1, 2, 4], [1, 2, 3, 4]][free][i]
+        if free == 1 {
+            alloc at := 0
+            for e in 0..many {
+                at := at + rnd(32 - at)
+                if chance(1, 4) and e == many - 1 { at := 31 }
+                put(at, 5)
+            }
+        }
+        if self.levels {
+            alloc fine := self.lm > 2 ? 1 : 0
+            for e in 0..many { self.level := self.walk(LEVEL[fine], self.level, ps.GROUPS[self.lm], -7 - 8 * fine, 7 + 8 * fine, 14 + 16 * fine, false) }
+        } else { self.level := [] }
+        if self.likes {
+            for e in 0..many { self.like := self.walk(ALIKE, self.like, ps.GROUPS[self.am], 0, 7, 7, false) }
+        } else { self.like := [] }
+        if self.more {
+            alloc keep := out[:]
+            alloc from := length(out)
+            put(0, 2)
+            alloc phases := rnd(3) > 0
+            put(phases ? 1 : 0, 1)
+            if phases {
+                for e in 0..many {
+                    self.phase := self.walk(PHASE, self.phase, ps.PHASED[self.lm], 0, 7, 7, true)
+                    self.turn := self.walk(TURN, self.turn, ps.PHASED[self.lm], 0, 7, 7, true)
+                }
+            }
+            put(0, 1)
+            alloc body := out[from:]
+            alloc bytes := (length(body) + 7) // 8
+            loop length(out) > from { pop(out) }
+            put(bytes < 15 ? bytes : 15, 4)
+            if bytes >= 15 { put(bytes - 15, 8) }
+            for b in body { append(out, b) }
+            loop (length(out) - from - (bytes < 15 ? 4 : 12)) % 8 != 0 { append(out, 0) }
+        }
+        return none
+    }
+}
+proc pop(l) { return remove_last(l) }
+
+# --- a block ---
+alloc WIDE := [true]
+alloc QUIET := [false]
+alloc PHASES := [true]
+class Element {
+    proc init(pair, stereo) {
+        self.pair := pair
+        self.c := [Chan(), Chan()]
+        self.sides := stereo ? Sides() : false
+    }
+    proc write(fresh, first) {
+        alloc p := self.c[0]
+        alloc q := self.c[1]
+        if first {
+            put(1, 1)
+            put_header(header[0])
+        } else {
+            put(0, 1)
+        }
+        if chance(1, 8) {
+            put(1, 1)
+            put(rnd(16), 4)
+            if self.pair { put(rnd(16), 4) }
+        } else { put(0, 1) }
+        if self.pair {
+            alloc both := chance(1, 2) and (p.end == q.end)
+            put(both ? 1 : 0, 1)
+            p.grid()
+            if both { q.same(p) } else { q.grid() }
+            if both != self.was_both {
+                # what the numbers mean has changed
+                fresh := true
+            }
+            self.was_both := both
+            p.ways(fresh)
+            q.ways(fresh)
+            p.modes()
+            if both {
+                p.loud(false)
+                p.noise(false)
+                q.loud(true)
+                q.noise(true)
+            } else {
+                q.modes()
+                p.loud(false)
+                q.loud(false)
+                p.noise(false)
+                q.noise(false)
+            }
+            p.tones()
+            q.tones()
+        } else {
+            p.grid()
+            p.ways(fresh)
+            p.modes()
+            p.loud(false)
+            p.noise(false)
+            p.tones()
+        }
+        if self.sides != false and chance(9, 10) {
+            put(1, 1)
+            alloc from := length(out)
+            put(2, 2)
+            self.sides.write()
+            alloc body := out[from:]
+            loop length(out) > from { remove_last(out) }
+            alloc bytes := (length(body) + 7) // 8
+            put(bytes < 15 ? bytes : 15, 4)
+            if bytes >= 15 { put(bytes - 15, 8) }
+            alloc start := length(out)
+            for b in body { append(out, b) }
+            loop (length(out) - start) % 8 != 0 { append(out, 0) }
+        } else { put(0, 1) }
+        return none
+    }
+}
+proc remove_last(l) { return list_pop(l) }
+
+# --- the file ---
+alloc b := []
+proc load(path) {
+    alloc h := file_open(path, "rb")
+    alloc all := file_read(h)
+    file_close(h)
+    return all
+}
+proc go() {
+    alloc all := load(args[1])
+    alloc frames := int(args[4])
+    alloc h := file_open(args[2], "wb")
+    if length(args) > 5 { MODE[0] := args[5] }
+    alloc stereo := length(args) > 5 and str_find(args[5], "ps") >= 0
+    if length(args) > 5 and str_find(args[5], "quiet") >= 0 { QUIET[0] := true }
+    if stereo and str_find(args[5], "20") >= 0 { WIDE[0] := false }
+    if stereo and str_find(args[5], "flat") >= 0 { PHASES[0] := false }
+    alloc p := 0
+    alloc n := 0
+    alloc element := false
+    loop p + 7 < length(all) and n < frames {
+        alloc size := (all[p + 3] & 3) << 11 | all[p + 4] << 3 | all[p + 5] >> 5
+        alloc ri := all[p + 2] >> 2 & 15
+        alloc channels := (all[p + 2] & 1) << 2 | all[p + 3] >> 6
+        alloc packet := all[p + 7:p + size]
+        if n == 0 {
+            aac.set_asc(to_bytes([2 << 3 | ri >> 1, (ri & 1) << 7 | channels << 3]))
+            rate := aac.info().rate
+            element := Element(channels == 2, stereo)
+            element.was_both := false
+        }
+        # where the block ends: aac's reader stands behind the three bits that say so
+        aac.sounds(packet, none)
+        alloc end := aac.br_at() - 3
+        out := []
+        for i in 0..end { append(out, packet[i >> 3] >> 7 - (i & 7) & 1) }
+        alloc core := out
+        alloc tries := 0
+        # keep what was, in case it gets too long
+        alloc fresh := false
+        alloc first := n == 0 or chance(1, 8) or has("heads")
+        if first {
+            alloc o := header[0]
+            draw_header()
+            alloc k := header[0]
+            fresh := o == false or [o.start, o.stop, o.across, o.scale, o.alter, o.noise] != [k.start, k.stop, k.across, k.scale, k.alter, k.noise]
+        }
+        out := []
+        alloc crc := chance(1, 10)
+        put(crc ? 14 : 13, 4)
+        if crc { put(rnd(1024), 10) }
+        element.write(fresh, first)
+        loop length(out) % 8 != 0 { append(out, 0) }
+        alloc body := out
+        alloc bytes := length(body) // 8
+        if bytes > 269 { panic(f"{bytes} bytes") }
+        out := core
+        put(6, 3)
+        put(bytes < 15 ? bytes : 15, 4)
+        if bytes >= 15 { put(bytes - 14, 8) }
+        for x in body { append(out, x) }
+        put(7, 3)
+        loop length(out) % 8 != 0 { append(out, 0) }
+        alloc long := length(out) // 8 + 7
+        alloc packed := list_repeat(0, long)
+        for i in 0..7 { packed[i] := all[p + i] }
+        packed[3] := packed[3] & 0xFC | long >> 11
+        packed[4] := long >> 3 & 255
+        packed[5] := packed[5] & 31 | (long & 7) << 5
+        for i, x in out { packed[7 + (i >> 3)] := packed[7 + (i >> 3)] | x << 7 - (i & 7) }
+        file_write(h, to_bytes(packed))
+        p += size
+        n += 1
+    }
+    file_close(h)
+    return none
+}
+go()
