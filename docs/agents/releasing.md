@@ -76,6 +76,9 @@ number that the file system of OMG OS takes by chance.
 
    An agent in a container of claude.ai cannot push tags; the maintainer has to.
 
+6. **Keep its programs.** After the tag, on the next branch: put the conformance programs of the version into
+   [`tests/kept/`](../../tests/kept/README.md), so that later ones have to do the same with them.
+
 The workflow stops before it builds anything if the tag is not the
 version in `src/omg.omg`, is not on `main`, or if CI has not passed on
 `main` for that commit. It stops before it publishes if a file does not
