@@ -2540,6 +2540,19 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'any',
         raises: ['TypeError: there is no builtin of that name.'],
         example: 'emit call_builtin("length", ["abc"])    # → 3'
+    }),
+    b({
+        name: 'traceback',
+        category: 'Errors',
+        signatures: ['traceback()'],
+        params: [],
+        minArgs: 0, maxArgs: 0,
+        summary: 'Where the error came from that an `except` block has caught.',
+        details: 'What would have been printed if nothing had caught it, without its last line: `Traceback (most recent call last):` and a line for each call, from the proc with the `try` on. The text of the error is what `except` gives.\n\nOutside an `except` block it is about the error that was caught last, and empty if there was none.',
+        returns: 'The lines as one string.',
+        returnType: 'string',
+        example: 'try {\n    emit 1 / 0\n} except err {\n    emit traceback()\n    emit err\n}',
+        see: ['raise']
     })
 ];
 
@@ -2572,7 +2585,7 @@ export const RAISERS: readonly BuiltinDoc[] = [
         returns: 'Does not return.',
         returnType: 'never',
         example: 'proc port(text) {\n    alloc n := int(text)\n    if n > 65535 { raise("ValueError", "no such port: " + n) }\n    return n\n}\n\ntry {\n    emit port("70000")\n} except err: ValueError {\n    emit err                  # → ValueError: no such port: 70000\n}',
-        see: ['panic']
+        see: ['panic', 'traceback']
     })
 ];
 

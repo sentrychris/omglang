@@ -734,6 +734,12 @@ These pages are made from the comments in `std/`
   the block has caught other errors in between.
   Elsewhere, also in a proc that is written in the block, it is a
   RuntimeError without a text.
+- `traceback()` in an `except` block gives where the error came from: "Traceback
+  (most recent call last):" and a line `  File "...", line N, column N, in NAME` for each
+  call, from the proc with the `try` on, joined by line ends, without the text of the
+  error and without lines of the source. Other errors caught in the block do not change
+  it. Elsewhere, also in a proc that the block calls, it is about the error that was
+  caught last, and "" if there was none.
 - `try`/`except e` catches everything, `except e: KeyError` errors of that
   kind. `e` is a string: `"Kind: message"`. To look at the kind some other
   way compare the front, `e[0:9] == "KeyError:"`. Never compare the message.
