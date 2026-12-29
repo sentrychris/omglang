@@ -316,8 +316,10 @@ it alone.
   failures (stack limits, clang strictness).
 - A window without a screen: `Xvfb :99 -screen 0 1280x900x24 &` and
   `DISPLAY=:99`. More in [big-programs.md](big-programs.md).
-- Raw-mode keyboard input on a real Windows console cannot be tested
-  automatically; say so instead of claiming it works.
+- Keys, on Linux, macOS and a real Windows: `tests/process/console_test.omg` types them
+  into programs that have a terminal of their own. In Wine that cannot work.
+- Wine 9 can stop with "free(): invalid pointer" before the program starts when the
+  environment is large: `env -i HOME="$HOME" PATH="$PATH" wine f.exe`.
 
 ## Bootstrapping from nothing
 
