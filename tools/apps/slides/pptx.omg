@@ -1,0 +1,644 @@
+;;;omg
+
+# tools/apps/slides/pptx.omg: presentations of PowerPoint (.pptx, .potx, .ppsx) as ours
+#
+#     alloc r := pptx.Reader(parts.open("talk.pptx"))
+#     alloc deck := r.read()
+#     r.lost                                     # {effects: 3}: what is not in deck, by the names in texts.omg
+#
+# The format is ISO 29500-1, chapter 19 and, for how things look, drawing.omg. A shape that this program knows
+# nothing of keeps its own XML in `raw`, with the parts that it needs, so that to_pptx.omg can write it as it was:
+#
+#     {xml: bytes, spaces: {prefix: address}, parts: {id: {kind, type, bytes, name, parts} or {kind, to: address}}}
+
+import "std/str" as str
+import "../../lib/parts.omg" as parts
+import "../../lib/utf8.omg" as utf8
+import "../../lib/xml.omg" as xml
+import "../writer/model.omg" as words
+import "charts.omg" as charts
+import "drawing.omg" as drawing
+import "model.omg" as model
+import "tables.omg" as tables
+import "tints.omg" as tints
+
+alloc MOST_KEPT := 64 * 1048576                  # bytes of parts that are only kept
+
+class Reader {
+    proc init(p) {
+        self.p := p
+        self.lost := {}
+        self.pictures := {}
+        self.part := ""                          # what is being read
+        self.slides := {}                        # name of a part -> id of a slide
+        self.masters := {}                       # and of masters and layouts
+        self.layouts := {}
+        self.kept := 0
+        self.d := drawing.Reader(proc(id) { return self.link(id) }, proc(id, svg) { return self.picture(id, svg) }, proc(kind) { return self.loses(kind) })
+        self.d.goes := proc(id, action) { return self.goes(id, action) }
+    }
+    proc loses(kind) {
+        self.lost[kind] := (has_key(self.lost, kind) ? self.lost[kind] : 0) + 1
+        return none
+    }
+    proc links() { return self.p.relations(self.part) }
+    proc link(id) {
+        alloc l := self.links()
+        return has_key(l, id) ? l[id] : none
+    }
+    # A picture that lies in the file; one that is somewhere else is not fetched.
+    proc picture(id, svg) {
+        alloc one := self.bytes_of(id)
+        alloc drawn := svg == "" ? none : self.bytes_of(svg)
+        if drawn == none { return one }
+        alloc key := f"{one == none ? 0 : one.v}/{drawn.v}"
+        if not has_key(self.pictures, key) { self.pictures[key] := {**drawn, v: words.number(), other: one} }
+        return self.pictures[key]
+    }
+    proc bytes_of(id) {
+        alloc l := self.link(id)
+        if l == none or l.outside or not self.p.has(l.to) { return none }
+        if not has_key(self.pictures, l.to) { self.pictures[l.to] := {v: words.number(), bytes: self.p.read(l.to), type: self.p.type_of(l.to)} }
+        return self.pictures[l.to]
+    }
+    # Where a link leads: an address, or "#slide 7" with the id of a slide, "#next", "#previous", "#first", "#last",
+    # "#end".
+    proc goes(id, action) {
+        if str.starts_with(action, "ppaction://hlinkshowjump") {
+            for [word, to] in [["nextslide", "#next"], ["previousslide", "#previous"], ["firstslide", "#first"], ["lastslide", "#last"], ["endshow", "#end"]] { if str.contains(action, "jump=" + word) { return to } }
+            return ""
+        }
+        alloc l := id == "" ? none : self.link(id)
+        if l == none { return "" }
+        if l.kind == "slide" { return has_key(self.slides, l.to) ? f"#slide {self.slides[l.to]}" : "" }
+        return l.outside ? l.to : ""
+    }
+    proc related(name, kind) {
+        for id, rel in self.p.relations(name) { if rel.kind == kind and not rel.outside and self.p.has(rel.to) { return self.p.real(rel.to) } }
+        return none
+    }
+    proc open(name) {
+        self.part := name
+        alloc r := xml.Reader(self.p.read(name), drawing.SPACES)
+        loop r.next() != xml.DONE { if r.kind == xml.START { return r } }
+        raise("DocumentError", f"{name} is empty")
+    }
+
+    proc read() {
+        if self.p.locked { raise("DocumentError", "it is protected by a password") }
+        if length(self.p.macros) > 0 { self.lost.macros := length(self.p.macros) }
+        if self.p.signed { self.lost.signatures := 1 }
+        self.deck := {
+            about: self.p.about(), w: 720.0, h: 540.0, masters: {}, layouts: {}, slides: [], text: model.no_levels(), first: 1, settings: {}, looks: {}, order: []
+        }
+        alloc main := self.p.main
+        alloc r := self.open(main)
+        self.deck.first := r.int("firstSlideNum", 1)
+        alloc slides := []
+        alloc masters := []
+        r.kids(proc(name) {
+            match name {
+                case "p:sldSz" {
+                    self.deck.w := drawing.length_of(r.get("cx", ""), 720.0)
+                    self.deck.h := drawing.length_of(r.get("cy", ""), 540.0)
+                }
+                case "p:sldMasterIdLst" { r.kids(proc(name) { append(masters, r.get("r:id", "")) }) }
+                case "p:sldIdLst" { r.kids(proc(name) { append(slides, r.get("r:id", "")) }) }
+                case "p:defaultTextStyle" { self.deck.text := self.d.levels(r) ?? self.deck.text }
+                case "p:custShowLst" { self.loses("shows") }
+                else { }
+            }
+        })
+        alloc styles := self.related(main, "tableStyles")
+        alloc show := self.related(main, "presProps")
+        if styles != none { self.deck.looks := self.table_looks(styles) }
+        if show != none { self.show(show) }
+        alloc links := self.p.relations(main)
+        for id in slides { if has_key(links, id) and self.p.has(links[id].to) { self.slides[self.p.real(links[id].to)] := words.number() } }
+        for id in masters { if has_key(links, id) and self.p.has(links[id].to) { self.master(self.p.real(links[id].to)) } }
+        self.comments := {}
+        for name, id in self.slides { append(self.deck.slides, self.slide(name, id)) }
+        if length(self.deck.masters) == 0 { raise("DocumentError", "it has no slide master") }
+        return self.deck
+    }
+    # <p:showPr>
+    proc show(name) {
+        alloc r := self.open(name)
+        r.kids(proc(name) {
+            if name != "p:showPr" { return none }
+            self.deck.settings := {again: drawing.is_on(r.get("loop", none), false), by_hand: not drawing.is_on(r.get("useTimings", none), true)}
+        })
+        return none
+    }
+
+    # --- themes, masters, layouts ---
+
+    proc theme(name) {
+        alloc out := model.theme()
+        alloc r := self.open(name)
+        out.name := r.get("name", "")
+        r.kids(proc(name) { if name == "a:themeElements" { self.elements(r, out) } })
+        return out
+    }
+    # A slide, a layout or a chart may have something else in place of parts of the theme.
+    proc instead(name, theme) {
+        alloc other := self.related(name, "themeOverride")
+        if other == none { return none }
+        alloc out := {**theme, id: words.number()}
+        alloc back := self.part
+        try { self.elements(self.open(other), out) } except e: XmlError | DocumentError { out := none }
+        self.part := back
+        return out
+    }
+    proc elements(r, out) {
+        r.kids(proc(name) {
+            match name {
+                case "a:clrScheme" {
+                    out.colors := {**out.colors}
+                    r.kids(proc(name) {
+                        alloc t := self.d.tint_in(r)
+                        if t != none and not tints.is_themed(t) { out.colors[name[2:]] := tints.solid(t, {own: none, map: {}}) & 0xFFFFFF }
+                    })
+                }
+                case "a:fontScheme" {
+                    out.fonts := {**out.fonts}
+                    r.kids(proc(name) {
+                        alloc which := name == "a:majorFont" ? "major" : name == "a:minorFont" ? "minor" : ""
+                        if which != "" { r.kids(proc(name) { if name == "a:latin" and r.get("typeface", "") != "" { out.fonts[which] := r.get("typeface", "") } }) }
+                    })
+                }
+                case "a:fmtScheme" {
+                    r.kids(proc(name) {
+                        match name {
+                            case "a:fillStyleLst" { out.fills := self.fills(r) }
+                            case "a:bgFillStyleLst" { out.backs := self.fills(r) }
+                            case "a:lnStyleLst" {
+                                out.lines := []
+                                r.kids(proc(name) { if name == "a:ln" { append(out.lines, self.d.line(r)) } })
+                            }
+                            case "a:effectStyleLst" {
+                                out.shades := []
+                                r.kids(proc(name) {
+                                    alloc one := none
+                                    alloc before := {**self.lost}
+                                    r.kids(proc(name) { if name == "a:effectLst" { one := self.d.effects(r) } })
+                                    # what a theme only has ready is not lost
+                                    self.lost := before
+                                    append(out.shades, one == none or has_key(one, "off") ? none : one)
+                                })
+                            }
+                            else { }
+                        }
+                    })
+                }
+                else { }
+            }
+        })
+        return none
+    }
+    proc fills(r) {
+        alloc out := []
+        r.kids(proc(name) { if name in drawing.FILLS { append(out, self.d.fill(r) ?? model.NONE) } })
+        return out
+    }
+    proc map_of(r) {
+        alloc out := {**tints.MAP}
+        for k, v in r.notes() { out[k] := v }
+        return out
+    }
+    proc master(name) {
+        if has_key(self.masters, name) { return self.masters[name] }
+        alloc id := words.number()
+        self.masters[name] := id
+        alloc theme := self.related(name, "theme")
+        alloc out := {
+            id: id, v: words.number(), name: "", theme: theme == none ? model.theme() : self.theme(theme), map: tints.MAP, back: none, shapes: [],
+            styles: {title: model.no_levels(), body: model.no_levels(), other: model.no_levels()}, layouts: []
+        }
+        alloc layouts := []
+        alloc r := self.open(name)
+        r.kids(proc(name) {
+            match name {
+                case "p:cSld" { self.common(r, out) }
+                case "p:clrMap" { out.map := self.map_of(r) }
+                case "p:sldLayoutIdLst" { r.kids(proc(name) { append(layouts, r.get("r:id", "")) }) }
+                case "p:txStyles" {
+                    r.kids(proc(name) {
+                        alloc which := name == "p:titleStyle" ? "title" : name == "p:bodyStyle" ? "body" : name == "p:otherStyle" ? "other" : ""
+                        if which != "" { out.styles[which] := self.d.levels(r) ?? out.styles[which] }
+                    })
+                }
+                case "p:hf" { out.shows := {k: r.get(k, "1") != "0" for k in ["dt", "ftr", "sldNum", "hdr"]} }
+                else { }
+            }
+        })
+        if out.name == "" { out.name := out.theme.name }
+        # the master has to be there before its layouts are
+        self.deck.masters[id] := out
+        append(self.deck.order, id)
+        alloc links := self.p.relations(name)
+        for l in layouts { if has_key(links, l) and self.p.has(links[l].to) { append(out.layouts, self.layout(self.p.real(links[l].to), id)) } }
+        return id
+    }
+    proc layout(name, master) {
+        if has_key(self.layouts, name) { return self.layouts[name] }
+        if master == none {
+            alloc of := self.related(name, "slideMaster")
+            if of == none { raise("DocumentError", f"{name} has no master") }
+            master := self.master(of)
+            # which may have read this one meanwhile
+            if has_key(self.layouts, name) { return self.layouts[name] }
+        }
+        alloc id := words.number()
+        self.layouts[name] := id
+        alloc r := self.open(name)
+        alloc out := {
+            id: id, v: words.number(), master: master, name: "", kind: r.get("type", "cust"), back: none, map: none, shapes: [], with_master: drawing.is_on(r.get("showMasterSp", none), true)
+        }
+        self.of_slide(r, out)
+        out.theme := self.instead(name, self.deck.masters[master].theme)
+        self.deck.layouts[id] := out
+        return id
+    }
+    # What a slide and a layout have in common.
+    proc of_slide(r, out) {
+        r.kids(proc(name) {
+            match name {
+                case "p:cSld" { self.common(r, out) }
+                case "p:clrMapOvr" { r.kids(proc(name) { if name == "a:overrideClrMapping" { out.map := self.map_of(r) } }) }
+                case "p:transition" { if has_key(out, "move") { out.move := self.move(r) } }
+                case "p:timing" { if has_key(out, "steps") { out.steps := self.kept_xml(r, true) } }
+                else { }
+            }
+        })
+        return none
+    }
+    proc common(r, out) {
+        out.name := r.get("name", "")
+        r.kids(proc(name) {
+            match name {
+                case "p:bg" {
+                    r.kids(proc(name) {
+                        if name == "p:bgRef" { out.back := {kind: "theme", n: r.int("idx", 1001), tint: self.d.tint_in(r)} }
+                        if name == "p:bgPr" { r.kids(proc(name) { if name in drawing.FILLS { out.back := self.d.fill(r) } }) }
+                    })
+                }
+                case "p:spTree" { out.shapes := self.shapes(r) }
+                case "p:controls" { self.loses("controls") }
+                else { }
+            }
+        })
+        return none
+    }
+    proc slide(name, id) {
+        alloc of := self.related(name, "slideLayout")
+        alloc layout := of == none ? none : self.layout(of, none)
+        if layout == none { raise("DocumentError", f"{name} has no layout") }
+        alloc r := self.open(name)
+        alloc out := {
+            id: id, v: words.number(), layout: layout, name: "", back: none, map: none, shapes: [], with_master: drawing.is_on(r.get("showMasterSp", none), true),
+            hidden: not drawing.is_on(r.get("show", none), true), move: none, notes: [], steps: none, theme: none
+        }
+        self.of_slide(r, out)
+        out.theme := self.instead(name, model.theme_of(self.deck, out).theme)
+        alloc notes := self.related(name, "notesSlide")
+        if notes != none { out.notes := self.notes(notes) }
+        if self.related(name, "comments") != none { self.loses("comments") }
+        return out
+    }
+    proc notes(name) {
+        alloc r := self.open(name)
+        alloc out := {name: "", back: none, shapes: []}
+        alloc before := {**self.lost}
+        r.kids(proc(name) { if name == "p:cSld" { self.common(r, out) } })
+        self.lost := before
+        for s in out.shapes { if s.ph != none and s.ph.type == "body" and s.text != none { return s.text.blocks } }
+        return []
+    }
+
+    # <p:transition>: {kind, way, ms, click, after}
+    proc move(r) {
+        alloc speed := r.get("spd", "fast")
+        alloc out := {kind: "none", way: "", ms: speed == "slow" ? 1500 : speed == "med" ? 1000 : 500, click: drawing.is_on(r.get("advClick", none), true), after: r.has("advTm") ? r.int("advTm", 0) : none}
+        if r.has("p14:dur") { out.ms := r.int("p14:dur", out.ms) }
+        r.kids(proc(name) {
+            if name in ["p:sndAc", "p:extLst"] {
+                if name == "p:sndAc" { self.loses("sounds") }
+                return none
+            }
+            out.kind := str.contains(name, ":") ? name[str_find(name, ":") + 1:] : name
+            out.way := r.get("dir", r.get("orient", ""))
+            if r.has("thruBlk") and drawing.is_on(r.get("thruBlk", none), false) { out.way := "black" }
+        })
+        return out
+    }
+
+    # --- shapes ---
+
+    proc shapes(r) {
+        alloc out := []
+        r.kids(proc(name) { self.shape(r, name, out) })
+        return out
+    }
+    proc shape(r, name, out) {
+        alloc s := none
+        match name {
+            case "p:sp", "dsp:sp" { s := self.plain(r) }
+            case "p:cxnSp" { s := self.connector(r) }
+            case "p:pic" { s := self.picture_shape(r) }
+            case "p:grpSp", "dsp:grpSp" { s := self.group(r) }
+            case "p:graphicFrame" { s := self.frame(r) }
+            case "p:contentPart", "p14:contentPart" { self.loses("ink") }
+            else { }
+        }
+        if s != none and not s.hidden_for_all { append(out, s) }
+        return none
+    }
+    # <p:nvSpPr> and the like: the name, the placeholder, the link.
+    proc about(r, s) {
+        r.kids(proc(name) {
+            match name {
+                case "p:cNvPr", "dsp:cNvPr" {
+                    s.num := r.int("id", 0)
+                    s.name := r.get("name", "")
+                    s.says := r.get("descr", "")
+                    if s.says == "" { s.says := r.get("title", "") }
+                    s.hidden := drawing.is_on(r.get("hidden", none), false)
+                    r.kids(proc(name) {
+                        if name == "a:hlinkClick" {
+                            alloc to := self.goes(r.get("r:id", ""), r.get("action", ""))
+                            if to != "" { s.link := to }
+                            if str.contains(r.get("action", ""), "media") { s.plays := true }
+                        }
+                    })
+                }
+                case "p:cNvSpPr" { if drawing.is_on(r.get("txBox", none), false) { s.box := true } }
+                case "p:cNvCxnSpPr" {
+                    s.ends := [none, none]
+                    r.kids(proc(name) {
+                        alloc k := name == "a:stCxn" ? 0 : name == "a:endCxn" ? 1 : -1
+                        if k >= 0 { s.ends[k] := {num: r.int("id", 0), site: r.int("idx", 0)} }
+                    })
+                }
+                case "p:nvPr" {
+                    r.kids(proc(name) {
+                        if name == "p:ph" {
+                            s.ph := {type: r.get("type", "obj"), idx: r.int("idx", 0), size: r.get("sz", "full")}
+                            if r.get("orient", "horz") == "vert" { s.ph.upright := true }
+                        }
+                        if name in ["a:videoFile", "a:audioFile", "a:wavAudioFile", "a:quickTimeFile", "a:audioCd"] { s.movie := [name == "a:videoFile" or name == "a:quickTimeFile" ? "movie" : "sound", r.get("r:link", r.get("r:embed", ""))] }
+                        if name == "p:extLst" { r.kids(proc(name) { r.kids(proc(name) { if name == "p14:media" and r.has("r:embed") { s.media := r.get("r:embed", "") } }) }) }
+                    })
+                }
+                else { }
+            }
+        })
+        return none
+    }
+    proc new(kind) { return {**model.shape(kind), hidden_for_all: false} }
+    proc plain(r) {
+        alloc s := self.new("shape")
+        if drawing.is_on(r.get("useBgFill", none), false) { s.sees_back := true }
+        r.kids(proc(name) {
+            match name {
+                case "p:nvSpPr", "dsp:nvSpPr" { self.about(r, s) }
+                case "p:spPr", "dsp:spPr" { self.d.look(r, s) }
+                case "p:style", "dsp:style" { s.style := self.d.style(r) }
+                case "p:txBody", "dsp:txBody" { s.text := self.d.text(r) }
+                case "dsp:txXfrm" { s.text_place := self.d.place(r) }
+                else { }
+            }
+        })
+        # (written as a place on the slide)
+        if has_key(s, "text_place") {
+            if s.place == none or s.text_place == none { dict_delete(s, "text_place") } else { s.text_place := {**s.text_place, x: s.text_place.x - s.place.x, y: s.text_place.y - s.place.y, turn: s.text_place.turn - s.place.turn} }
+        }
+        return s
+    }
+    proc connector(r) {
+        alloc s := self.new("line")
+        r.kids(proc(name) {
+            match name {
+                case "p:nvCxnSpPr" { self.about(r, s) }
+                case "p:spPr" { self.d.look(r, s) }
+                case "p:style" { s.style := self.d.style(r) }
+                else { }
+            }
+        })
+        return s
+    }
+    proc picture_shape(r) {
+        alloc s := self.new("picture")
+        s.picture := none
+        s.crop := none
+        alloc raw := self.kept_xml(r, false)
+        r.kids(proc(name) {
+            match name {
+                case "p:nvPicPr" { self.about(r, s) }
+                case "p:blipFill" {
+                    alloc f := self.d.blip(r)
+                    s.picture := f.pic
+                    s.crop := f.crop
+                    if f.alpha < 1 { s.alpha := f.alpha }
+                    if has_key(f, "more") { s.more := f.more }
+                }
+                case "p:spPr" { self.d.look(r, s) }
+                case "p:style" { s.style := self.d.style(r) }
+                else { }
+            }
+        })
+        if has_key(s, "movie") {
+            s.kind := "other"
+            s.what := s.movie[0]
+            s.raw := raw.done()
+        }
+        return s
+    }
+    proc group(r) {
+        alloc s := self.new("group")
+        alloc at := none
+        s.kids := []
+        r.kids(proc(name) {
+            match name {
+                case "p:nvGrpSpPr", "dsp:nvGrpSpPr" { self.about(r, s) }
+                case "p:grpSpPr", "dsp:grpSpPr" {
+                    self.d.look(r, s)
+                    at := s.place
+                }
+                else { self.shape(r, name, s.kids) }
+            }
+        })
+        if length(s.kids) == 0 { return none }
+        if at == none { at := model.place(0.0, 0.0, 0.0, 0.0) }
+        # the places in it count in the group's own way; here they are those on the slide
+        if has_key(at, "inner") {
+            alloc kx := at.inner[0] > 0 ? at.w / at.inner[0] : 1.0
+            alloc ky := at.inner[1] > 0 ? at.h / at.inner[1] : 1.0
+            s.kids := [model.moved(k, at.inner_at[0], at.inner_at[1], kx, ky, at.x, at.y) for k in s.kids]
+        }
+        s.place := {x: at.x, y: at.y, w: at.w, h: at.h, turn: at.turn, flip_x: at.flip_x, flip_y: at.flip_y}
+        if s.place.w == 0 and s.place.h == 0 { s.place := model.around(s.kids) }
+        return s
+    }
+
+    # A table, a chart, a diagram or something of another program.
+    proc frame(r) {
+        alloc raw := self.kept_xml(r, false)
+        alloc s := self.new("other")
+        s.what := "object"
+        s.picture := none
+        r.kids(proc(name) {
+            match name {
+                case "p:nvGraphicFramePr" { self.about(r, s) }
+                case "p:xfrm" { s.place := self.d.place(r) }
+                case "a:graphic" {
+                    r.kids(proc(name) {
+                        if name != "a:graphicData" { return none }
+                        alloc uri := r.get("uri", "")
+                        r.kids(proc(name) {
+                            match name {
+                                case "a:tbl" {
+                                    s.kind := "table"
+                                    alloc t := tables.read(r, self.d)
+                                    s.table := t.table
+                                    s.table_look := t.look
+                                }
+                                case "c:chart" {
+                                    s.what := "chart"
+                                    s.chart := r.get("r:id", "")
+                                }
+                                case "dgm:relIds" {
+                                    s.what := "diagram"
+                                    alloc l := self.link(r.get("r:dm", ""))
+                                    s.data := l == none ? "" : l.to
+                                }
+                                else { self.object(r, name, s) }
+                            }
+                        })
+                        if s.kind == "other" and s.what == "object" and str.contains(uri, "chartex") { s.what := "chart" }
+                    })
+                }
+                else { }
+            }
+        })
+        if s.kind == "table" { return s }
+        s.raw := raw.done()
+        if s.what == "diagram" { s.kids := self.diagram(s) }
+        if s.what == "chart" and has_key(s, "chart") {
+            alloc l := self.link(s.chart)
+            s.chart := none
+            if l != none and not l.outside and self.p.has(l.to) {
+                alloc back := self.part
+                alloc name := self.p.real(l.to)
+                try {
+                    s.chart := charts.read(self.open(name), self.d)
+                    s.chart.theme := self.instead(name, model.theme())
+                    s.chart.shapes := self.on_chart(name)
+                } except e: XmlError | DocumentError { s.chart := none }
+                self.part := back
+            }
+        }
+        return s
+    }
+    # What somebody has drawn on a chart: [{at: [x0, y0, x1, y1] as parts of the chart, shape}].
+    proc on_chart(name) {
+        alloc other := self.related(name, "chartUserShapes")
+        alloc out := []
+        if other == none { return out }
+        self.part := other
+        alloc r := xml.Reader(self.p.read(other), {**drawing.SPACES, "http://schemas.openxmlformats.org/drawingml/2006/chartDrawing": "p", "http://purl.oclc.org/ooxml/drawingml/chartDrawing": "p"})
+        loop r.next() != xml.DONE and r.kind != xml.START { }
+        if r.kind != xml.START { return out }
+        r.kids(proc(name) {
+            alloc at := [0.0, 0.0, none, none]
+            alloc list := []
+            r.kids(proc(name) {
+                if name in ["p:from", "p:to"] {
+                    alloc k := name == "p:from" ? 0 : 2
+                    r.kids(proc(name) {
+                        alloc v := 0.0
+                        try { v := float(str.trim(r.whole())) } except e { }
+                        at[name == "p:x" ? k : k + 1] := v
+                    })
+                } else { self.shape(r, name, list) }
+            })
+            for s in list { append(out, {at: at, shape: s}) }
+        })
+        return out
+    }
+    # <p:oleObj>: the picture that the other program left of it.
+    proc object(r, name, s) {
+        if name == "p:pic" {
+            alloc one := self.picture_shape(r)
+            if one != none { s.picture := one.picture }
+            return none
+        }
+        if name in ["p:oleObj", "p:embed", "p:link"] or name[0] == "?" { r.kids(proc(name) { self.object(r, name, s) }) }
+        return none
+    }
+    # What a diagram looked like when it was saved: PowerPoint keeps that in a part of its own, whose name is in the
+    # data of the diagram. Shapes, with their places in the frame.
+    proc diagram(s) {
+        alloc back := self.part
+        alloc out := []
+        alloc name := none
+        # the drawing is related to the slide, and the data has its id
+        alloc id := ""
+        if s.data != "" and self.p.has(s.data) {
+            alloc r := xml.Reader(self.p.read(s.data), drawing.SPACES)
+            loop r.next() != xml.DONE { if r.kind == xml.START and r.has("relId") { id := r.get("relId", "") } }
+        }
+        alloc l := id == "" ? none : self.link(id)
+        if l == none { for _, one in self.links() { if one.kind == "diagramDrawing" and (l == none) { l := one } } }
+        if l == none or l.outside or not self.p.has(l.to) { return out }
+        try {
+            alloc r := self.open(self.p.real(l.to))
+            r.kids(proc(name) { if name == "dsp:spTree" { out := self.shapes(r) } })
+        } except e: XmlError | DocumentError { out := [] }
+        self.part := back
+        alloc at := s.place ?? model.place(0.0, 0.0, 0.0, 0.0)
+        return [model.moved(k, 0.0, 0.0, 1.0, 1.0, at.x, at.y) for k in out]
+    }
+
+    # --- what is only kept ---
+
+    # The element that r stands at, as it is in the file. With `now` it is read to its end, else the answer's done()
+    # gives it once somebody has read it.
+    proc kept_xml(r, now) {
+        alloc from := r.open[-1][1] - 1
+        alloc spaces := {**r.prefixes}
+        alloc part := self.part
+        proc done() {
+            alloc b := r.b[from:r.at]
+            alloc out := {xml: b, spaces: spaces, parts: {}}
+            alloc links := self.p.relations(part)
+            alloc says := bytes_to_string(b)
+            for id, l in links { if str.contains(says, f"\"{id}\"") { out.parts[id] := self.kept_part(l, 0) } }
+            return out
+        }
+        if not now { return {done: done} }
+        r.skip()
+        return done()
+    }
+    proc kept_part(l, deep) {
+        if l.outside { return {kind: l.kind, to: l.to} }
+        if not self.p.has(l.to) or deep > 4 { return {kind: l.kind, to: ""} }
+        if l.kind == "slide" { return {kind: l.kind, slide: has_key(self.slides, l.to) ? self.slides[l.to] : 0} }
+        alloc name := self.p.real(l.to)
+        alloc b := self.p.read(name)
+        self.kept += length(b)
+        if self.kept > MOST_KEPT * 8 { raise("DocumentError", "it is too large") }
+        alloc parts := {}
+        for id, more in self.p.relations(name) { parts[id] := self.kept_part(more, deep + 1) }
+        return {kind: l.kind, type: self.p.type_of(name), name: name, bytes: b, parts: parts}
+    }
+
+    # --- looks of tables ---
+
+    proc table_looks(name) {
+        alloc out := {}
+        alloc r := self.open(name)
+        r.kids(proc(name) { if name == "a:tblStyle" { out[r.get("styleId", "")] := tables.read_look(r, self.d) } })
+        return out
+    }
+}

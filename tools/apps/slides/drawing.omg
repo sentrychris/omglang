@@ -1,0 +1,606 @@
+;;;omg
+
+# tools/apps/slides/drawing.omg: reading DrawingML, the part of .pptx that says how things look
+#
+#     alloc d := drawing.Reader(related, loses)
+#     d.look(r, s)               # r stands at <p:spPr>: puts its place, outline, fill and line into s
+#     d.text(r)                  # at <p:txBody>: {blocks, box, levels}
+#
+# related(id) gives what an id of the part leads to, {kind, to, outside}, and picture(id) the picture there;
+# loses(kind) counts what our model has no place for, by the names of texts.omg. ISO 29500-1, chapters 20 and 21.
+
+import "std/str" as str
+import "../../lib/utf8.omg" as utf8
+import "../../lib/xml.omg" as xml
+import "../writer/model.omg" as words
+import "make_text.omg" as make_text
+import "model.omg" as model
+import "tints.omg" as tints
+
+alloc EMU := 12700.0
+alloc BASE := "http://schemas.openxmlformats.org/"
+alloc SPACES := {
+    "http://schemas.openxmlformats.org/presentationml/2006/main": "p", "http://purl.oclc.org/ooxml/presentationml/main": "p",
+    "http://schemas.openxmlformats.org/drawingml/2006/main": "a", "http://purl.oclc.org/ooxml/drawingml/main": "a",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships": "r", "http://purl.oclc.org/ooxml/officeDocument/relationships": "r",
+    "http://schemas.openxmlformats.org/drawingml/2006/chart": "c", "http://purl.oclc.org/ooxml/drawingml/chart": "c",
+    "http://schemas.openxmlformats.org/drawingml/2006/diagram": "dgm", "http://purl.oclc.org/ooxml/drawingml/diagram": "dgm",
+    "http://schemas.microsoft.com/office/drawing/2008/diagram": "dsp", "http://schemas.microsoft.com/office/drawing/2016/SVG/main": "asvg",
+    "http://schemas.microsoft.com/office/powerpoint/2010/main": "p14", "http://schemas.microsoft.com/office/drawing/2010/main": "a14", "http://schemas.microsoft.com/office/drawing/2012/chart": "c15"
+}
+alloc COLORS := ["a:srgbClr", "a:schemeClr", "a:sysClr", "a:prstClr", "a:scrgbClr", "a:hslClr"]
+alloc FILLS := ["a:noFill", "a:solidFill", "a:gradFill", "a:blipFill", "a:pattFill", "a:grpFill"]
+
+# --- numbers ----------------------------------------------------------------------------------------
+
+proc number(s, other) {
+    if s == none or s == "" { return other }
+    try { return float(s) } except e { return other }
+}
+# Parts of one: "90000" and "90%" are 0.9.
+proc part(s, other) {
+    if s == none or s == "" { return other }
+    if str.ends_with(s, "%") { return number(s[:length(s) - 1], (other ?? 0.0) * 100) / 100 }
+    return number(s, (other ?? 0.0) * 100000) / 100000
+}
+alloc UNITS := {cm: 72 / 2.54, mm: 72 / 25.4, "in": 72.0, pt: 1.0, pc: 12.0, pi: 12.0}
+# A length: EMU, or "2cm" in the strict kind of the format.
+proc length_of(s, other) {
+    if s == none or s == "" { return other }
+    if length(s) > 2 and has_key(UNITS, s[length(s) - 2:]) { return number(s[:length(s) - 2], 0.0) * UNITS[s[length(s) - 2:]] }
+    alloc v := number(s, none)
+    return v == none or abs(v) > 1e11 ? other : v / EMU
+}
+proc angle(s) { return number(s, 0.0) / 60000 }
+proc is_on(s, other) { return s == none ? other : s == "1" or s == "true" or s == "on" }
+proc hex(s) {
+    alloc v := 0
+    for i in 0..length(s) {
+        alloc k := str_find("0123456789abcdef", str.to_lower(s[i]))
+        if k < 0 { return 0 }
+        v := v * 16 + k
+    }
+    return v & 0xFFFFFF
+}
+alloc CHANGES := {hue: 21600000.0, hueOff: 21600000.0}
+
+class Reader {
+    proc init(related, picture, loses) {
+        self.related := related
+        self.picture := picture
+        self.loses := loses
+        self.goes := proc(id, action) { return "" }     # where a link leads, see pptx.omg
+        self.said := {}                          # what the last paragraph said about letters, which counts in charts only
+    }
+
+    # --- colours ---
+
+    # The colour that the element is, or the one in it.
+    proc tint(r) {
+        alloc out := none
+        match r.name {
+            case "a:srgbClr" { out := tints.plain(hex(r.get("val", "000000"))) }
+            case "a:schemeClr" { out := tints.themed(r.get("val", "tx1")) }
+            case "a:sysClr" {
+                alloc last := r.get("lastClr", "")
+                out := tints.plain(last != "" ? hex(last) : r.get("val", "") == "window" ? 0xFFFFFF : 0)
+            }
+            case "a:prstClr" { out := tints.plain(tints.named(r.get("val", "black"))) }
+            case "a:scrgbClr" {
+                alloc c := [tints.power(part(r.get(k, "0"), 0.0), 1 / tints.GAMMA) for k in ["r", "g", "b"]]
+                out := tints.plain(tints.byte(c[0]) << 16 | tints.byte(c[1]) << 8 | tints.byte(c[2]))
+            }
+            case "a:hslClr" {
+                alloc c := tints.from_hsl([number(r.get("hue", "0"), 0.0) / 21600000, part(r.get("sat", "0"), 0.0), part(r.get("lum", "0"), 0.0)])
+                out := tints.plain(tints.byte(c[0]) << 16 | tints.byte(c[1]) << 8 | tints.byte(c[2]))
+            }
+            else { return self.tint_in(r) }
+        }
+        alloc change := []
+        r.kids(proc(name) {
+            alloc what := name[2:]
+            alloc v := r.get("val", "")
+            append(change, [what, has_key(CHANGES, what) ? number(v, 0.0) / CHANGES[what] : v == "" ? 1.0 : part(v, 1.0)])
+        })
+        return {**out, change: change}
+    }
+    proc tint_in(r) {
+        alloc out := none
+        r.kids(proc(name) { if name in COLORS { out := self.tint(r) } })
+        return out
+    }
+
+    # --- fills ---
+
+    proc fill(r) {
+        match r.name {
+            case "a:noFill" { return {kind: "none"} }
+            case "a:grpFill" { return {kind: "group"} }
+            case "a:solidFill" {
+                alloc t := self.tint_in(r)
+                return t == none ? none : {kind: "solid", tint: t}
+            }
+            case "a:gradFill" { return self.gradient(r) }
+            case "a:blipFill" {
+                alloc f := self.blip(r)
+                # what says neither is laid beside itself
+                if f.stretch == none and f.tile == none { f.tile := {x: 0.0, y: 0.0, sx: 1.0, sy: 1.0, flip: "none", at: "tl"} }
+                return f
+            }
+            case "a:pattFill" {
+                alloc out := {kind: "pattern", name: r.get("prst", "pct50"), fore: tints.BLACK, back: tints.WHITE}
+                r.kids(proc(name) {
+                    if name == "a:fgClr" { out.fore := self.tint_in(r) ?? out.fore }
+                    if name == "a:bgClr" { out.back := self.tint_in(r) ?? out.back }
+                })
+                return out
+            }
+            else { return none }
+        }
+    }
+    proc gradient(r) {
+        alloc out := {kind: "gradient", stops: [], way: "linear", angle: 0.0, scaled: false, to: [0.0, 0.0, 0.0, 0.0], with_shape: is_on(r.get("rotWithShape", none), true)}
+        r.kids(proc(name) {
+            if name == "a:gsLst" {
+                r.kids(proc(name) {
+                    if name != "a:gs" { return none }
+                    alloc at := part(r.get("pos", "0"), 0.0)
+                    alloc t := self.tint_in(r)
+                    if t != none { append(out.stops, [at < 0 ? 0.0 : at > 1 ? 1.0 : at, t]) }
+                })
+            } elif name == "a:lin" {
+                out.angle := angle(r.get("ang", "0"))
+                out.scaled := is_on(r.get("scaled", none), false)
+            } elif name == "a:path" {
+                out.way := r.get("path", "circle")
+                r.kids(proc(name) { if name == "a:fillToRect" { out.to := self.sides(r) } })
+            }
+        })
+        if length(out.stops) == 0 { return none }
+        # they need not be in their order in the file
+        alloc sorted := []
+        for s in out.stops {
+            alloc k := length(sorted)
+            loop k > 0 and sorted[k - 1][0] > s[0] { k -= 1 }
+            sorted := [*sorted[:k], s, *sorted[k:]]
+        }
+        out.stops := sorted
+        return length(sorted) == 1 ? {kind: "solid", tint: sorted[0][1]} : out
+    }
+    proc sides(r) { return [part(r.get(k, "0"), 0.0) for k in ["l", "t", "r", "b"]] }
+    # A picture that fills something: also <p:blipFill>, the picture of a picture.
+    proc blip(r) {
+        alloc out := {kind: "picture", pic: none, crop: none, stretch: none, tile: none, alpha: 1.0}
+        r.kids(proc(name) {
+            match name {
+                case "a:blip" {
+                    alloc id := r.get("r:embed", "")
+                    if id == "" { id := r.get("r:link", "") }
+                    alloc svg := ""
+                    alloc more := []
+                    r.kids(proc(name) {
+                        if name == "a:alphaModFix" { out.alpha := part(r.get("amt", "100000"), 1.0) } elif name == "a:extLst" {
+                            r.kids(proc(name) { r.kids(proc(name) { if name == "asvg:svgBlip" { svg := r.get("r:embed", "") } }) })
+                        } elif name in ["a:duotone", "a:clrChange", "a:grayscl", "a:biLevel", "a:lum"] { append(more, self.changed_picture(r, name)) }
+                    })
+                    out.pic := self.picture(id, svg)
+                    more := [m for m in more if m != none]
+                    if length(more) > 0 { out.more := more }
+                }
+                case "a:srcRect" {
+                    alloc c := self.sides(r)
+                    if c != [0.0, 0.0, 0.0, 0.0] { out.crop := c }
+                }
+                case "a:stretch" {
+                    out.stretch := [0.0, 0.0, 0.0, 0.0]
+                    r.kids(proc(name) { if name == "a:fillRect" { out.stretch := self.sides(r) } })
+                }
+                case "a:tile" {
+                    out.tile := {
+                        x: length_of(r.get("tx", "0"), 0.0), y: length_of(r.get("ty", "0"), 0.0), sx: part(r.get("sx", "100000"), 1.0), sy: part(r.get("sy", "100000"), 1.0),
+                        flip: r.get("flip", "none"), at: r.get("algn", "tl")
+                    }
+                }
+                else { }
+            }
+        })
+        return out
+    }
+    # What is done to the colours of a picture: [what, ...], or none for what is not shown here.
+    proc changed_picture(r, name) {
+        if name == "a:grayscl" { return ["gray"] }
+        if name == "a:biLevel" { return ["two", part(r.get("thresh", "50000"), 0.5)] }
+        if name == "a:lum" { return ["light", part(r.get("bright", "0"), 0.0), part(r.get("contrast", "0"), 0.0)] }
+        if name == "a:duotone" {
+            alloc two := []
+            r.kids(proc(name) { if name in COLORS { append(two, self.tint(r)) } })
+            return length(two) == 2 ? ["tones", two[0], two[1]] : none
+        }
+        alloc from := none
+        alloc to := none
+        r.kids(proc(name) { if name == "a:clrFrom" { from := self.tint_in(r) } elif name == "a:clrTo" { to := self.tint_in(r) } })
+        return from == none or to == none ? none : ["one", from, to]
+    }
+
+    proc line(r) {
+        alloc out := {}
+        if r.has("w") { out.w := length_of(r.get("w", ""), 0.75) }
+        if r.has("cap") { out.cap := r.get("cap", "flat") }
+        if r.has("cmpd") { out.compound := r.get("cmpd", "sng") }
+        r.kids(proc(name) {
+            if name in FILLS {
+                alloc f := self.fill(r)
+                if f != none { out.fill := f }
+                return none
+            }
+            match name {
+                case "a:prstDash" { out.dash := r.get("val", "solid") }
+                case "a:custDash" {
+                    alloc list := []
+                    r.kids(proc(name) { if name == "a:ds" { for k in ["d", "sp"] { append(list, part(r.get(k, "100000"), 1.0)) } } })
+                    if length(list) > 0 { out.dash := list }
+                }
+                case "a:round" { out.join := "round" }
+                case "a:bevel" { out.join := "bevel" }
+                case "a:miter" { out.join := "miter" }
+                case "a:headEnd" { out.head := self.tip(r) }
+                case "a:tailEnd" { out.tail := self.tip(r) }
+                else { }
+            }
+        })
+        return out
+    }
+    proc tip(r) { return {kind: r.get("type", "none"), w: r.get("w", "med"), long: r.get("len", "med")} }
+
+    # The shadow of an <a:effectLst>, {dx, dy, soft, tint, scale}, or none; what else is there is counted.
+    proc effects(r) {
+        alloc out := none
+        r.kids(proc(name) {
+            if name == "a:outerShdw" {
+                alloc far := length_of(r.get("dist", "0"), 0.0)
+                alloc way := angle(r.get("dir", "0")) * 3.141592653589793 / 180
+                out := {
+                    dx: far * cos(way), dy: far * sin(way), soft: length_of(r.get("blurRad", "0"), 0.0), sx: part(r.get("sx", "100000"), 1.0), sy: part(r.get("sy", "100000"), 1.0),
+                    at: r.get("algn", "b"), with_shape: is_on(r.get("rotWithShape", none), true)
+                }
+                out.tint := self.tint_in(r) ?? tints.BLACK
+            } elif name != "?a:ext" { self.loses("effects") }
+        })
+        return out ?? {off: true}
+    }
+
+    # --- outlines ---
+
+    proc place(r) {
+        alloc out := model.place(0.0, 0.0, 0.0, 0.0)
+        out.turn := angle(r.get("rot", "0"))
+        out.flip_x := is_on(r.get("flipH", none), false)
+        out.flip_y := is_on(r.get("flipV", none), false)
+        r.kids(proc(name) {
+            match name {
+                case "a:off" {
+                    out.x := length_of(r.get("x", "0"), 0.0)
+                    out.y := length_of(r.get("y", "0"), 0.0)
+                }
+                case "a:ext" {
+                    out.w := length_of(r.get("cx", "0"), 0.0)
+                    out.h := length_of(r.get("cy", "0"), 0.0)
+                }
+                case "a:chOff" { out.inner_at := [length_of(r.get("x", "0"), 0.0), length_of(r.get("y", "0"), 0.0)] }
+                case "a:chExt" { out.inner := [length_of(r.get("cx", "0"), 0.0), length_of(r.get("cy", "0"), 0.0)] }
+                else { }
+            }
+        })
+        return out
+    }
+    proc preset(r) {
+        alloc out := {preset: r.get("prst", "rect"), numbers: {}}
+        r.kids(proc(name) {
+            if name == "a:avLst" { r.kids(proc(name) { if name == "a:gd" and str.starts_with(r.get("fmla", ""), "val ") { out.numbers[r.get("name", "")] := number(str.trim(r.get("fmla", "")[4:]), 0.0) } }) }
+        })
+        return out
+    }
+    # The same words as in presets.omg, see make_presets.omg.
+    proc custom(r) {
+        alloc numbers := []
+        alloc sums := []
+        alloc handles := []
+        alloc sites := []
+        alloc rect := "l t r b"
+        alloc outlines := []
+        proc word(s) {
+            for c in [",", ";", "|"] { s := str.replace_all(s, c, "") }
+            return s == "" ? "0" : s
+        }
+        proc said(name) { return word(r.get(name, "-")) }
+        proc at() {
+            alloc p := "0 0"
+            r.kids(proc(name) { if name == "a:pos" { p := f"{said("x")} {said("y")}" } })
+            return p
+        }
+        proc sum() { return list_join([word(r.get("name", "")), *[word(w) for w in str.split(r.get("fmla", ""), " ") if w != ""]], " ") }
+        r.kids(proc(name) {
+            match name {
+                case "a:avLst" { r.kids(proc(name) { if name == "a:gd" { append(numbers, word(r.get("name", "")) + " " + word(str.trim(str.replace_all(r.get("fmla", ""), "val", "")))) } }) }
+                case "a:gdLst" { r.kids(proc(name) { if name == "a:gd" { append(sums, sum()) } }) }
+                case "a:ahLst" {
+                    r.kids(proc(name) {
+                        alloc h := name == "a:ahXY" ? f"xy {said("gdRefX")} {said("minX")} {said("maxX")} {said("gdRefY")} {said("minY")} {said("maxY")}" : f"polar {said("gdRefR")} {said("minR")} {said("maxR")} {said("gdRefAng")} {said("minAng")} {said("maxAng")}"
+                        append(handles, h + " " + at())
+                    })
+                }
+                case "a:cxnLst" {
+                    r.kids(proc(name) {
+                        alloc a := said("ang")
+                        append(sites, a + " " + at())
+                    })
+                }
+                case "a:rect" { rect := f"{said("l")} {said("t")} {said("r")} {said("b")}" }
+                case "a:pathLst" {
+                    r.kids(proc(name) {
+                        if name != "a:path" { return none }
+                        alloc out := [said("w"), said("h"), said("fill"), said("stroke")]
+                        r.kids(proc(name) {
+                            if not has_key(STEPS, name) { return none }
+                            alloc step := STEPS[name]
+                            append(out, step)
+                            if name == "a:arcTo" {
+                                for k in ["wR", "hR", "stAng", "swAng"] { append(out, said(k)) }
+                                return none
+                            }
+                            alloc many := 0
+                            r.kids(proc(name) {
+                                if name != "a:pt" or many >= POINTS[step] { return none }
+                                append(out, said("x"))
+                                append(out, said("y"))
+                                many += 1
+                            })
+                        })
+                        append(outlines, list_join(out, " "))
+                    })
+                }
+                else { }
+            }
+        })
+        return {recipe: list_join([list_join(numbers, ","), list_join(sums, ","), list_join(handles, ","), list_join(sites, ","), rect, list_join(outlines, ";")], "|"), numbers: {}}
+    }
+
+    # <p:spPr>: how a shape stands and looks. All that it does not say stays as it is in s.
+    proc look(r, s) {
+        r.kids(proc(name) {
+            if name in FILLS {
+                s.fill := self.fill(r) ?? s.fill
+                return none
+            }
+            match name {
+                case "a:xfrm" { s.place := self.place(r) }
+                case "a:prstGeom" { s.geo := self.preset(r) }
+                case "a:custGeom" { s.geo := self.custom(r) }
+                case "a:ln" { s.line := self.line(r) }
+                case "a:effectLst" { s.shadow := self.effects(r) }
+                case "a:effectDag" { self.loses("effects") }
+                case "a:sp3d" { if r.has("extrusionH") or not r.empty { self.loses("depth") } }
+                else { }
+            }
+        })
+        return none
+    }
+    # <p:style>
+    proc style(r) {
+        alloc out := {fill: [0, none], line: [0, none], effect: [0, none], font: ["none", none]}
+        r.kids(proc(name) {
+            alloc idx := r.get("idx", "0")
+            alloc key := name == "a:lnRef" ? "line" : name == "a:fillRef" ? "fill" : name == "a:effectRef" ? "effect" : name == "a:fontRef" ? "font" : ""
+            if key == "" { return none }
+            out[key] := [key == "font" ? idx : int(number(idx, 0.0)), self.tint_in(r)]
+        })
+        return out
+    }
+
+    # --- text -------------------------------------------------------------------------------------
+
+    proc text(r) {
+        alloc out := {blocks: [], box: {}, levels: none}
+        r.kids(proc(name) {
+            match name {
+                case "a:bodyPr" { out.box := self.box(r) }
+                case "a:lstStyle" { out.levels := self.levels(r) }
+                case "a:p" { append(out.blocks, self.paragraph(r)) }
+                else { }
+            }
+        })
+        if length(out.blocks) == 0 { append(out.blocks, words.para([], "1")) }
+        return out
+    }
+    proc box(r) {
+        alloc out := {}
+        for name, side in {lIns: "left", tIns: "top", rIns: "right", bIns: "bottom"} { if r.has(name) { out[side] := length_of(r.get(name, "0"), model.BOX[side]) } }
+        if r.has("anchor") { out.stand := match_word({t: "top", ctr: "center", b: "bottom", just: "top", dist: "top"}, r.get("anchor", "t"), "top") }
+        if r.has("anchorCtr") { out.middle := is_on(r.get("anchorCtr", none), false) }
+        if r.has("wrap") { out.wrap := r.get("wrap", "square") != "none" }
+        if r.has("vert") { out.way := r.get("vert", "horz") }
+        if r.has("rot") { out.turn := angle(r.get("rot", "0")) }
+        if r.has("numCol") { out.cols := r.int("numCol", 1) < 1 ? 1 : r.int("numCol", 1) }
+        if r.has("spcCol") { out.gap := length_of(r.get("spcCol", "0"), 0.0) }
+        if r.has("upright") { out.upright := is_on(r.get("upright", none), false) }
+        r.kids(proc(name) {
+            match name {
+                case "a:normAutofit" {
+                    out.fit := "text"
+                    out.scale := part(r.get("fontScale", "100000"), 1.0)
+                    out.less := part(r.get("lnSpcReduction", "0"), 0.0)
+                }
+                case "a:spAutoFit" { out.fit := "shape" }
+                case "a:noAutofit" { out.fit := "none" }
+                case "a:prstTxWarp" { if not (r.get("prst", "textNoShape") in ["textNoShape", "textPlain"]) { out.bend := r.get("prst", "") } }
+                case "a:sp3d" { self.loses("depth") }
+                else { }
+            }
+        })
+        return out
+    }
+    # Nine levels of {looks, shape}, or none when nothing is said.
+    proc levels(r) {
+        alloc out := model.no_levels()
+        alloc any := false
+        r.kids(proc(name) {
+            alloc k := length(name) == 9 and str.starts_with(name, "a:lvl") and str.ends_with(name, "pPr") ? int(number(name[5:6], 1.0)) - 1 : name == "a:defPPr" ? -1 : none
+            if k == none or k > 8 { return none }
+            alloc got := self.about_paragraph(r)
+            alloc one := model.level(words.looks(got.looks), words.shape(got.shape))
+            any := true
+            if k >= 0 { out[k] := one } else { for i in 0..9 { out[i] := one } }
+        })
+        return any ? out : none
+    }
+
+    # <a:pPr> and all that is like it: {shape, looks, level}, where looks are those of its <a:defRPr>.
+    proc about_paragraph(r) {
+        alloc shape := {}
+        alloc looks := {}
+        alloc level := r.int("lvl", 0)
+        if r.has("marL") { shape.left := length_of(r.get("marL", "0"), 0.0) }
+        if r.has("marR") { shape.right := length_of(r.get("marR", "0"), 0.0) }
+        if r.has("indent") { shape.first := length_of(r.get("indent", "0"), 0.0) }
+        if r.has("algn") { shape.align := match_word({l: "left", ctr: "center", r: "right", just: "both", justLow: "both", dist: "both", thaiDist: "both"}, r.get("algn", "l"), "left") }
+        if r.has("rtl") { shape.rtl := is_on(r.get("rtl", none), false) }
+        if r.has("defTabSz") { shape.tab_size := length_of(r.get("defTabSz", ""), 72.0) }
+        r.kids(proc(name) {
+            match name {
+                case "a:lnSpc" {
+                    alloc v := self.room(r)
+                    if v != none { shape.line := v[1] ? [v[0], 0] : [v[0], 1] }
+                }
+                # parts of the size of its letters are below 0
+                case "a:spcBef" { alloc v := self.room(r) if v != none { shape.before := v[1] ? 0.0 - v[0] : v[0] } }
+                case "a:spcAft" { alloc v := self.room(r) if v != none { shape.after := v[1] ? 0.0 - v[0] : v[0] } }
+                case "a:buNone" { shape.sign := {kind: "none"} }
+                case "a:buChar" { shape.sign := {kind: "bullet", text: r.get("char", "•")} }
+                case "a:buAutoNum" { shape.sign := {kind: "number", how: r.get("type", "arabicPeriod"), start: r.int("startAt", 1)} }
+                case "a:buBlip" {
+                    alloc id := ""
+                    r.kids(proc(name) { if name == "a:blip" { id := r.get("r:embed", "") } })
+                    alloc pic := self.picture(id, "")
+                    shape.sign := pic == none ? {kind: "bullet", text: "•"} : {kind: "picture", pic: pic}
+                }
+                case "a:buClrTx" { shape.sign_ink := {of: "text", change: []} }
+                case "a:buClr" { shape.sign_ink := self.tint_in(r) }
+                case "a:buSzTx" { shape.sign_size := 1.0 }
+                case "a:buSzPct" { shape.sign_size := part(r.get("val", "100000"), 1.0) }
+                case "a:buSzPts" { shape.sign_size := 0.0 - number(r.get("val", "1800"), 1800.0) / 100 }
+                case "a:buFontTx" { shape.sign_font := "+text" }
+                case "a:buFont" { shape.sign_font := r.get("typeface", "") }
+                case "a:tabLst" {
+                    alloc tabs := []
+                    r.kids(proc(name) { if name == "a:tab" { append(tabs, [length_of(r.get("pos", "0"), 0.0), match_word({l: "left", ctr: "center", r: "right", dec: "point"}, r.get("algn", "l"), "left"), ""]) } })
+                    shape.tabs := tabs
+                }
+                case "a:defRPr" { looks := self.letters(r) }
+                else { }
+            }
+        })
+        return {shape: shape, looks: looks, level: level < 0 ? 0 : level > 8 ? 8 : level}
+    }
+    # [how much, is it a part]
+    proc room(r) {
+        alloc out := none
+        r.kids(proc(name) {
+            if name == "a:spcPct" { out := [part(r.get("val", "100000"), 1.0), true] }
+            if name == "a:spcPts" { out := [number(r.get("val", "0"), 0.0) / 100, false] }
+        })
+        return out
+    }
+
+    # <a:rPr>
+    proc letters(r) {
+        alloc out := {}
+        if r.has("sz") { out.size := number(r.get("sz", "1800"), 1800.0) / 100 }
+        if r.has("b") { out.bold := is_on(r.get("b", none), false) }
+        if r.has("i") { out.italic := is_on(r.get("i", none), false) }
+        if r.has("u") { out.under := match_word(UNDER, r.get("u", "none"), "single") }
+        if r.has("strike") { out.strike := r.get("strike", "noStrike") != "noStrike" }
+        if r.has("cap") { out.caps := match_word({"none": "none", all: "all", small: "small"}, r.get("cap", "none"), "none") }
+        if r.has("spc") { out.space := number(r.get("spc", "0"), 0.0) / 100 }
+        if r.has("kern") { out.kern := number(r.get("kern", "0"), 0.0) / 100 }
+        if r.has("lang") { out.lang := r.get("lang", "") }
+        if r.has("baseline") {
+            alloc v := part(r.get("baseline", "0"), 0.0)
+            out.lift := v > 0 ? "up" : v < 0 ? "down" : "none"
+        }
+        r.kids(proc(name) {
+            if name in FILLS {
+                alloc f := self.fill(r)
+                if f == none { return none }
+                if f.kind == "solid" { out.ink := f.tint } elif f.kind == "gradient" {
+                    out.ink := f.stops[0][1]
+                    self.loses("text effects")
+                } elif f.kind == "none" { out.ink := {rgb: 0, change: [["alpha", 0.0]]} } elif f.kind == "pattern" { out.ink := f.fore }
+                return none
+            }
+            match name {
+                case "a:latin" { if r.get("typeface", "") != "" { out.face := r.get("typeface", "") } }
+                case "a:ea" { if not (r.get("typeface", "") in ["", "+mn-ea", "+mj-ea"]) { out.east := r.get("typeface", "") } }
+                case "a:highlight" {
+                    alloc t := self.tint_in(r)
+                    if t != none and not tints.is_themed(t) { out.back := tints.solid(t, {own: none, map: {}}) & 0xFFFFFF }
+                }
+                case "a:hlinkClick" {
+                    alloc to := self.goes(r.get("r:id", ""), r.get("action", ""))
+                    if to != "" { out.link := to }
+                }
+                case "a:ln" {
+                    alloc l := self.line(r)
+                    if has_key(l, "fill") and l.fill.kind != "none" { self.loses("text effects") }
+                }
+                case "a:effectLst" { if not r.empty { self.loses("text effects") } }
+                else { }
+            }
+        })
+        return out
+    }
+
+    proc paragraph(r) {
+        alloc b := make_text.Builder()
+        alloc about := {shape: {}, looks: {}, level: 0}
+        alloc mark := {}
+        r.kids(proc(name) {
+            match name {
+                case "a:pPr" { about := self.about_paragraph(r) }
+                case "a:r" {
+                    alloc looks := {}
+                    r.kids(proc(name) {
+                        if name == "a:rPr" { looks := self.letters(r) } elif name == "a:t" { b.add(utf8.cps(r.whole()), looks) }
+                    })
+                }
+                case "a:br" {
+                    alloc looks := {}
+                    r.kids(proc(name) { if name == "a:rPr" { looks := self.letters(r) } })
+                    b.add([words.LINE], looks)
+                }
+                case "a:fld" {
+                    alloc looks := {}
+                    alloc type := r.get("type", "")
+                    alloc says := ""
+                    r.kids(proc(name) {
+                        if name == "a:rPr" { looks := self.letters(r) } elif name == "a:t" { says := r.whole() }
+                    })
+                    b.thing({kind: "field", what: type == "slidenum" ? "page" : str.starts_with(type, "datetime") ? "date" : "code", says: says, code: type}, looks)
+                }
+                case "?a14:m" { self.loses("equations") }
+                case "a14:m" {
+                    self.loses("equations")
+                    alloc t := make_text.said_by(r.tree())
+                    if t != "" { b.add(utf8.cps(t), {italic: true}) }
+                }
+                case "a:endParaRPr" { mark := self.letters(r) }
+                else { }
+            }
+        })
+        self.said := about.looks
+        return words.new_para(b.text, b.runs, f"{about.level + 1}", words.shape(about.shape), none, words.looks(length(b.text) == 0 ? mark : length(mark) > 0 ? mark : {}))
+    }
+}
+alloc UNDER := {"none": "none", sng: "single", dbl: "double", heavy: "thick", dotted: "dotted", dottedHeavy: "dotted", dash: "dashed", dashHeavy: "dashed", dashLong: "dashed", dashLongHeavy: "dashed", dotDash: "dashed", wavy: "wave", wavyHeavy: "wave", wavyDbl: "wave", words: "single"}
+alloc STEPS := {"a:moveTo": "M", "a:lnTo": "L", "a:cubicBezTo": "C", "a:quadBezTo": "Q", "a:arcTo": "A", "a:close": "Z"}
+alloc POINTS := {M: 1, L: 1, C: 3, Q: 2, Z: 0}
+proc match_word(d, k, other) { return has_key(d, k) ? d[k] : other }
