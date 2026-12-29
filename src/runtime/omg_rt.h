@@ -9203,6 +9203,38 @@ static Value omg_builtin_type_of(Value v) {
     }
 }
 
+/* Are a and b one and the same list, dict or proc, and not only equal? What
+ * nobody can change is the same when it is of the same kind and equal. */
+static Value omg_builtin_same(Value a, Value b) {
+    if (a.tag != b.tag) return omg_bool(0);
+    if (a.tag == OMG_LIST) return omg_bool(a.v.l == b.v.l);
+    if (a.tag == OMG_DICT) return omg_bool(a.v.d == b.v.d);
+    if (a.tag == OMG_BYTES) return omg_bool(a.v.y == b.v.y);
+    if (a.tag == OMG_CLOSURE) {
+        /* A method of an object is a new value each time that it is read. */
+        OmgClosure *x = a.v.c, *y = b.v.c;
+        return omg_bool(x == y || (x->fn == omg_bound_call && y->fn == omg_bound_call &&
+                                   x->captured[1].v.c == y->captured[1].v.c && x->captured[0].v.d == y->captured[0].v.d));
+    }
+    return omg_bool(omg_values_equal(a, b));
+}
+
+/* Is there an object among the operands? A program asks before an operator when
+ * it has a class with a method for that. For the bits see CC_OBJECT in
+ * compiler.omg; `how` is a number in the program, so little of this is left. */
+static inline int omg_is_holder(Value v) { return v.tag == OMG_LIST || v.tag == OMG_DICT; }
+static inline int omg_is_asked(int how, Value v) {
+    if (how & 16) return omg_is_holder(v);
+    return v.tag == OMG_DICT && v.v.d->has_class;
+}
+static inline int omg_has_object(int how, Value top, Value second, Value third) {
+    if ((how & 1) && omg_is_asked(how, top)) return 1;
+    if ((how & 2) && omg_is_asked(how, second)) return 1;
+    if ((how & 4) && omg_is_asked(how, third)) return 1;
+    if ((how & 32) && omg_is_holder(top) && second.tag == OMG_STR) return 1;
+    return (how & 64) && omg_is_holder(second) && top.tag == OMG_STR;
+}
+
 /* A type that is written in the program: v has to be of one of the kinds,
  * which are bits with the numbers of type_of. 256 is a byte list. */
 static const unsigned char omg_kind_of_tag[] = {
@@ -13142,6 +13174,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "binary") == 0)     return omg_builtin_binary2(a[0], a[1]);
         if (strcmp(n, "has_key") == 0)    return omg_has_key(a[0], a[1]);
         if (strcmp(n, "_omg_has") == 0)   return omg_has_item(a[0], a[1]);
+        if (strcmp(n, "same") == 0)       return omg_builtin_same(a[0], a[1]);
         if (strcmp(n, "list_repeat") == 0) return omg_list_repeat(a[0], a[1]);
         if (strcmp(n, "bytes_repeat") == 0) return omg_builtin_bytes_repeat(a[0], a[1]);
         if (strcmp(n, "append") == 0)     return omg_builtin_append(a[0], a[1]);
