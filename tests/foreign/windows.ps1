@@ -1,14 +1,15 @@
 # tests/foreign/windows.ps1: whether Windows finds nothing wrong with an NTFS that we have changed.
 #
-#   pwsh tests/foreign/windows.ps1 PROGRAM DIR SEEDS ROUNDS [KEEP]
+#   pwsh tests/foreign/windows.ps1 PROGRAM DIR SEEDS ROUNDS [KEEP] [-Locked]
 #
 # PROGRAM is tests/foreign/ntfs_test.omg, DIR an empty directory. Windows makes disks as files and puts
 # something of everything on them. Then PROGRAM changes them at random, Windows' own chkdsk looks at
 # each, every file has to be the same for Windows, Windows changes something itself, and PROGRAM
 # looks for what is wrong. Needs an administrator. Uses the letter X. Prints a line for each, and what
-# went wrong. With KEEP, disks that were wrong are copied to that directory.
+# went wrong. With KEEP, disks that were wrong are copied to that directory. With -Locked Windows encrypts
+# them first (BitLocker). Windows Server cannot do that until somebody has installed it.
 
-param($program, $dir, [int]$seeds, [int]$rounds, $keep = "")
+param($program, $dir, [int]$seeds, [int]$rounds, $keep = "", [switch]$Locked)
 
 $ErrorActionPreference = "Continue"
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -33,8 +34,31 @@ function Make($disk, $mb, $unit) {
 function Detach($disk) { Part "select vdisk file=$disk`ndetach vdisk" }
 function Attach($disk) {
   Part "select vdisk file=$disk`nattach vdisk`nselect partition 1`nassign letter=X"
+  Open
   foreach ($i in 1..50) { if (Test-Path X:\) { break }; Start-Sleep -Milliseconds 200 }
 }
+
+# Windows encrypts it, all or only what is in use, and is asked for its password whenever it comes back.
+$secret = "Correct horse 7"
+$typed = ConvertTo-SecureString $secret -AsPlainText -Force
+function Lock($method, $all) {
+  if ($all) { Enable-BitLocker X: -EncryptionMethod $method -PasswordProtector -Password $typed -WarningAction SilentlyContinue | Out-Null }
+  else { Enable-BitLocker X: -EncryptionMethod $method -UsedSpaceOnly -PasswordProtector -Password $typed -WarningAction SilentlyContinue | Out-Null }
+  foreach ($i in 1..600) { if ((Get-BitLockerVolume X:).VolumeStatus -eq "FullyEncrypted") { return }; Start-Sleep -Milliseconds 500 }
+  Wrong "encrypting" (manage-bde -status X:)
+}
+function Open() {
+  if (-not $Locked) { return }
+  foreach ($i in 1..50) {
+    $v = Get-BitLockerVolume X: -ErrorAction SilentlyContinue
+    if ($v -and $v.LockStatus -eq "Unlocked") { return }
+    Unlock-BitLocker X: -Password $typed -ErrorAction SilentlyContinue | Out-Null
+    Start-Sleep -Milliseconds 200
+  }
+  Wrong "unlocking" (manage-bde -status X:)
+}
+# How PROGRAM is told that.
+$key = if ($Locked) { "#$secret" } else { "" }
 
 # Something of everything that NTFS has.
 function Fill() {
@@ -68,7 +92,7 @@ function Tree() {
   }
 }
 function Ours($disk) {
-  cmd /c "$program tree $disk > $dir\tree.txt"
+  cmd /c "$program tree ""$disk$key"" > $dir\tree.txt"
   [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes("$dir\tree.txt")).Split("`n") | ForEach-Object { $_.TrimEnd("`r") } | Where-Object { $_ -ne "" -and $_ -notmatch $own }
 }
 
@@ -87,18 +111,22 @@ function Change($seed) {
   }
 }
 
-foreach ($kind in @(@("4K", 64, 4096), @("512", 48, 512), @("64K", 200, 65536))) {
+$kinds = if ($Locked) {
+  @(@("XTS", 70, 4096, "XtsAes128", $false), @("XTS-256", 100, 512, "XtsAes256", $true), @("CBC", 200, 65536, "Aes128", $false), @("CBC-256", 70, 4096, "Aes256", $true))
+} else { @(@("4K", 64, 4096), @("512", 48, 512), @("64K", 200, 65536)) }
+foreach ($kind in $kinds) {
   $disk = "$dir\$($kind[0]).vhd"
   Remove-Item "$dir\before.vhd" -ErrorAction SilentlyContinue
   Make $disk $kind[1] $kind[2]
   Fill
+  if ($Locked) { Lock $kind[3] $kind[4] }
   Detach $disk
   Copy-Item $disk "$dir\first.vhd"
   foreach ($seed in 1..$seeds) {
     if ($seed % 4 -eq 1) { Copy-Item "$dir\first.vhd" $disk }
     $name = "$($kind[0]) seed $seed"
     Copy-Item $disk "$dir\before.vhd"
-    $said = & $program random $disk $seed $rounds
+    $said = & $program random "$disk$key" $seed $rounds
     if ($LASTEXITCODE -ne 0) { Wrong "$name changes" $said }
     Copy-Item $disk "$dir\before.vhd"
     $ours = Ours $disk | Sort-Object -CaseSensitive
@@ -108,7 +136,7 @@ foreach ($kind in @(@("4K", 64, 4096), @("512", 48, 512), @("64K", 200, 65536)))
     if ($LASTEXITCODE -ne 0) {
       Wrong "$name chkdsk $LASTEXITCODE" ($check | Where-Object { $_ -notmatch "Progress|Phase| processed\.|^ *$" })
       Detach $disk
-      & $program chkdsk $disk | Where-Object { $_ -notmatch "Phase| processed\.|^ *$" }
+      & $program chkdsk "$disk$key" | Where-Object { $_ -notmatch "Phase| processed\.|^ *$" }
       Attach $disk
     }
     foreach ($i in 1..50) { if (Test-Path X:\) { break }; Start-Sleep -Milliseconds 200 }
@@ -118,7 +146,7 @@ foreach ($kind in @(@("4K", 64, 4096), @("512", 48, 512), @("64K", 200, 65536)))
     $theirs = Tree | Sort-Object -CaseSensitive
     Detach $disk
     Copy-Item $disk "$dir\before.vhd"
-    $check = & $program check $disk
+    $check = & $program check "$disk$key"
     if ("$check" -ne "all is well") { Wrong "$name after Windows" $check }
     $different = Compare-Object -CaseSensitive $theirs (Ours $disk | Sort-Object -CaseSensitive)
     if ($different) { Wrong "$name files of Windows" ($different | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) }
