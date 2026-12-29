@@ -10,7 +10,9 @@
 #     a.ethernet(e)                               # and one for them
 #
 # `air` has at(ms, what), and send(ap, frame, then), where then(true or false) says whether the
-# one it is for has acknowledged it. It calls heard(frame).
+# one it is for has acknowledged it. The rate is then in ap.how, 0 for one from before 802.11n
+# (what the numbers mean is in ../os/wifi_air.omg). For each frame it calls hears(how), whether
+# the access point can receive that at all, and then heard(frame).
 
 import "std/bytes" as bytes
 import "../../../tools/lib/aes.omg" as aes
@@ -23,16 +25,24 @@ import "../os/wifi_air.omg" as wifi
 
 alloc COUNTRY := to_bytes([68, 69, 32, 1, 13, 20])          # Germany, channels 1 to 13, 20 dBm
 
+# That it knows sorts of traffic (WMM), and how long each waits for its turn.
+alloc SORTS := frames.element(frames.E_VENDOR, frames.WMM + to_bytes([1, 1, 0, 0, 3, 164, 0, 0, 39, 164, 0, 0, 66, 67, 94, 0, 98, 50, 47, 0]))
+
 class AccessPoint {
     # `o`: name, password ("" for none), kind ("open", "wpa2", "wpa3", "wpa2/wpa3"), channel,
     # and if they shall not be as usual: address, hidden, direct (the newer way of WPA3 only),
     # tokens (wants one first), silent (does not answer), full (takes nobody), rates (their
     # numbers, all of them), hows (the ways to join that it offers, also some that it does not
     # know here), able (its abilities), roams (what it says to those that know 802.11r), names_key
-    # (says in the first message of the handshake which main key it means).
+    # (says in the first message of the handshake which main key it means), fast (what it does
+    # with 802.11n: {side, guard, short, heap, gap} as in frames.fast, and `deaf`: it
+    # acknowledges the frames and does nothing else with them).
     proc init(air, o) {
         self.air := air
-        self.o := {address: to_bytes([2, 0, 0, 0, 1, o.channel]), hidden: false, direct: false, tokens: false, silent: false, full: false, kind: "wpa2", password: "", rates: none, hows: none, able: none, roams: false, names_key: false, **o}
+        self.o := {address: to_bytes([2, 0, 0, 0, 1, o.channel]), hidden: false, direct: false, tokens: false, silent: false, full: false, kind: "wpa2", password: "", rates: none, hows: none, able: none, roams: false, names_key: false, fast: none, **o}
+        if self.o.fast != none { self.o.fast := {side: 0, guard: 0, short: 3, heap: 3, gap: 5, deaf: false, **self.o.fast} }
+        self.how := 0
+        self.came := 0
         self.name := string_bytes(self.o.name)
         self.address := self.o.address
         self.channel := self.o.channel
@@ -75,7 +85,21 @@ class AccessPoint {
         if self.channel < 15 and self.o.rates == none { b := b + frames.element(frames.E_MORE_RATES, to_bytes([48, 72, 96, 108])) }
         if self.o.roams { b := b + frames.element(54, to_bytes([0x12, 0x34, 1])) }
         if self.o.direct { b := b + frames.element(frames.E_RSNX, to_bytes([0x20])) }
-        return b + frames.element(frames.E_VENDOR, frames.WMM + to_bytes([1, 1, 0, 0, 3, 164, 0, 0, 39, 164, 0, 0, 66, 67, 94, 0, 98, 50, 47, 0]))
+        return b + self._fast() + SORTS
+    }
+    proc _fast() {
+        alloc n := self.o.fast
+        if n == none { return to_bytes([]) }
+        alloc can := bytes_repeat(0, 26)
+        can[0] := 0x0C | n.short << 5 | (self.channel > 14 ? 2 : 0)
+        can[1] := 0x01
+        can[2] := n.heap | n.gap << 2
+        can[3] := 0xFF
+        alloc now := bytes_repeat(0, 22)
+        now[0] := self.channel
+        now[1] := n.side == 0 ? 0 : (n.side == 1 ? 5 : 7)
+        now[2] := n.guard
+        return frames.element(frames.E_HT, can) + frames.element(frames.E_HT_NOW, now)
     }
     proc _about(kind, to, name) {
         alloc able := 0x0401 | (self.o.kind == "open" ? 0 : 0x10)
@@ -144,6 +168,8 @@ class AccessPoint {
 
     # --- frames ---
 
+    # Said once, however often it happens.
+    proc _wrong(what) { return length(self.log) > 0 and self.log[length(self.log) - 1] == what ? none : append(self.log, what) }
     proc _numbered(f) {
         self.count := (self.count + 1) & 0xFFF
         f[22] := (self.count << 4) & 0xF0
@@ -157,7 +183,21 @@ class AccessPoint {
         return wifi.close(c.key, f, 0, c.sent)
     }
 
+    # Whether it can receive that.
+    proc hears(how) {
+        self.came := how
+        if how < wifi.FAST { return true }
+        alloc n := self.o.fast
+        if n == none { return false }
+        alloc side := how & wifi.NEXT != 0 ? 1 : (how & wifi.BEFORE != 0 ? -1 : 0)
+        return (side == 0 or side == n.side) and (how & wifi.SHORT == 0 or n.short >> (side == 0 ? 0 : 1) & 1 == 1)
+    }
     proc heard(f) {
+        if self.on and length(f) >= 20 and f[0] == 0x84 and f[4:10] == self.address {
+            alloc key := bytes.to_hex(f[10:16])
+            if has_key(self.clients, key) and self.clients[key].comes != none { self._skip(self.clients[key], (f[18] | f[19] << 8) >> 4) }
+            return none
+        }
         if not self.on or self.o.silent or frames.header(f) == 0 { return none }
         alloc who := f[10:16]
         alloc key := bytes.to_hex(who)
@@ -193,6 +233,23 @@ class AccessPoint {
             if not locked { return append(self.log, "an action without a lock") }
             if f[25] == 0 { return self._send(self._lock(c, self._numbered(frames.build(frames.ACTION, 0, who, self.address, self.address, to_bytes([8, 1]) + f[26:28]))), none) }
         }
+        # About many frames at a time. Who has said that such frames are locked and sends one
+        # that is not gets no answer.
+        if f[0] == frames.ACTION and c != none and f[24] == 3 and (locked or not c.protect) and c.fast {
+            if f[25] == 0 and length(f) >= 33 {
+                alloc what := bytes.read_u16_le(f, 27)
+                c.comes := {next: bytes.read_u16_le(f, 31) >> 4, kept: {}}
+                append(self.log, f"{key} sends {what >> 6} at a time")
+                return self._manage_to(c, to_bytes([3, 1, f[26], 0, 0]) + f[27:29] + to_bytes([0, 0]))
+            }
+            if f[25] == 1 and c.goes != none and c.goes.state == "asked" and f[26] == c.goes.token {
+                alloc fine := bytes.read_u16_le(f, 27) == 0
+                append(self.log, f"{key} takes {fine ? f"{bytes.read_u16_le(f, 29) >> 6} at a time" : "them one by one"}")
+                c.goes.state := fine ? "yes" : "no"
+                c.goes.size := bytes.read_u16_le(f, 29) >> 6
+                return self._pump(c)
+            }
+        }
         return none
     }
     proc _auth(f, who, key) {
@@ -204,8 +261,8 @@ class AccessPoint {
         if self.o.full { return answer(17, to_bytes([])) }
         self.guests += 1
         alloc fresh := {
-            guest: self.guests, address: who, state: "auth", sae: none, heard: none, key: none, keys: none, sent: 0, seen: 0, protect: false, how: 0, said: none, main: none, number: 0,
-            sleeps: false, waits: [], last: -1, wants: none, random: none,
+            guest: self.guests, address: who, state: "auth", sae: none, heard: none, key: none, keys: none, sent: 0, seen: none, protect: false, how: 0, said: none, main: none, number: 0,
+            sleeps: false, waits: [], last: -1, wants: none, random: none, fast: false, wide: false, next: 4090, comes: none, goes: none, many: 0,
         }
         if how == 0 {
             if self.o.kind == "wpa3" { return answer(13, to_bytes([])) }
@@ -259,7 +316,11 @@ class AccessPoint {
                 c.said := frames.element(frames.E_RSN, c.said) + (rsnx == none ? to_bytes([]) : frames.element(frames.E_RSNX, rsnx))
             }
         }
-        self._manage(frames.build(frames.ASSOC_ANSWER, 0, c.address, self.address, self.address, bytes.u16_le(0x0411) + bytes.u16_le(status) + bytes.u16_le(0xC001) + self._rates()))
+        alloc can := frames.find(all, frames.E_HT)
+        c.fast := self.o.fast != none and can != none
+        c.wide := c.fast and can[0] & 2 != 0
+        if can != none and (length(can) != 26 or can[3] != 0xFF or can[2] & 3 != 3) { append(self.log, f"it says of itself {bytes.to_hex(can)}") }
+        self._manage(frames.build(frames.ASSOC_ANSWER, 0, c.address, self.address, self.address, bytes.u16_le(0x0411) + bytes.u16_le(status) + bytes.u16_le(0xC001) + self._rates() + (c.fast ? self._fast() : to_bytes([])) + SORTS))
         if status != 0 { return append(self.log, f"refused with {status}") }
         if self.o.kind == "open" {
             c.state := "in"
@@ -373,7 +434,7 @@ class AccessPoint {
         c.wants := none
         c.key := wifi.key(c.keys[32:48])
         c.sent := 0
-        c.seen := 0
+        c.seen := list_repeat(0, 17)
         append(self.log, f"{bytes.to_hex(c.address)} {c.state == "in" ? "has new keys" : "is in"}")
         c.state := "in"
         return none
@@ -381,7 +442,32 @@ class AccessPoint {
 
     # --- data ---
 
+    # Those that come many at a time are put in order first, and everything behind one that is
+    # missing waits until that has come or is given up.
     proc _data(c, f) {
+        if self.came >= wifi.FAST { c.many += 1 }
+        if self.o.fast != none and self.o.fast.deaf and self.came >= wifi.FAST { return none }
+        if c.comes == none or f[0] != frames.QOS or f[24] & 15 != 0 { return self._takes(c, f) }
+        alloc n := (f[22] | f[23] << 8) >> 4
+        if n - c.comes.next & 0xFFF >= 2048 { return none }
+        if n - c.comes.next & 0xFFF >= 64 { self._wrong("it is too far ahead of a frame that is missing") }
+        c.comes.kept[f"{n}"] := f
+        return self._skip(c, c.comes.next)
+    }
+    proc _skip(c, to) {
+        alloc h := c.comes
+        loop has_key(h.kept, f"{h.next}") or h.next != to and to - h.next & 0xFFF < 2048 {
+            alloc key := f"{h.next}"
+            h.next := h.next + 1 & 0xFFF
+            if has_key(h.kept, key) {
+                alloc f := h.kept[key]
+                dict_delete(h.kept, key)
+                self._takes(c, f)
+            }
+        }
+        return none
+    }
+    proc _takes(c, f) {
         # Whether it sleeps: then its frames wait here.
         c.sleeps := f[1] & frames.SLEEPS != 0
         if not c.sleeps and length(c.waits) > 0 {
@@ -393,8 +479,10 @@ class AccessPoint {
         if f[1] & frames.PROTECTED != 0 {
             alloc o := c.key == none ? none : wifi.open(c.key, f)
             if o == none { return append(self.log, "a frame with a wrong lock") }
-            if o[1] <= c.seen { return append(self.log, "a number that has been there") }
-            c.seen := o[1]
+            # Each sort of traffic has numbers of its own, because they overtake each other.
+            alloc sort := f[0] & 0x80 != 0 ? f[24] & 15 : 16
+            if o[1] <= c.seen[sort] { return self._wrong("a number that has been there") }
+            c.seen[sort] := o[1]
             f := o[0]
         } elif c.key != none and c.wants == none { return append(self.log, "a frame without a lock") }
         alloc e := frames.ethernet(f[16:22], f[10:16], f[frames.header(f):])
@@ -419,7 +507,109 @@ class AccessPoint {
         alloc f := self._numbered(from_ap(e, self.address, true))
         if c.key != none { f := self._lock(c, f) }
         if c.sleeps { return append(c.waits, f) }
+        # The numbers of its frames begin shortly before the last one there is.
+        if c.fast and c.state == "in" { return self._sends_many(c, f) }
         return self._send(f, none)
+    }
+
+    # --- 802.11n ---
+
+    # How many frames have come that way.
+    proc fast_ones() {
+        alloc n := 0
+        for k in dict_keys(self.clients) { n += self.clients[k].many }
+        return n
+    }
+    proc the_first() { return self.clients[dict_keys(self.clients)[0]] }
+    proc _manage_to(c, body) {
+        alloc f := self._numbered(frames.build(frames.ACTION, 0, c.address, self.address, self.address, body))
+        return self._send(c.protect ? self._lock(c, f) : f, none)
+    }
+    # It asks first whether it may send many at a time, and does it then: what has not arrived
+    # goes out again behind others.
+    proc begin(c) {
+        alloc g := {state: "asked", token: self.count & 255, size: 64, out: [], busy: false, holds: -1}
+        c.goes := g
+        self.air.at(500, proc() {
+            if g.state != "asked" { return none }
+            g.state := "no"
+            append(self.log, f"{bytes.to_hex(c.address)} does not say whether it takes many at a time")
+            return self._pump(c)
+        })
+        return self._manage_to(c, to_bytes([3, 0, g.token]) + bytes.u16_le(2 | 64 << 6) + bytes.u16_le(0) + bytes.u16_le(c.next << 4))
+    }
+    # Not any more.
+    proc end(c) {
+        c.goes.state := "no"
+        self._manage_to(c, to_bytes([3, 2, 0, 8, 1, 0]))
+        return self._pump(c)
+    }
+    proc _way(c, many) {
+        alloc n := self.o.fast
+        alloc side := c.wide ? n.side : 0
+        return wifi.FAST | 7 | (side == 0 ? 0 : (side == 1 ? wifi.NEXT : wifi.BEFORE)) | (many ? wifi.MANY : 0)
+    }
+    proc _sends_many(c, f) {
+        if c.goes == none { self.begin(c) }
+        alloc g := c.goes
+        f[22] := c.next << 4 & 0xF0
+        f[23] := c.next >> 4
+        append(g.out, {n: c.next, f: f, tries: 0})
+        c.next := c.next + 1 & 0xFFF
+        # A moment later, so that there are more of them.
+        self.air.at(1, proc() { return self._pump(c) })
+        return none
+    }
+    proc _sends(f, how, then) {
+        self.how := how
+        self._send(f, then)
+        self.how := 0
+        return none
+    }
+    proc _pump(c) {
+        alloc g := c.goes
+        if g == none or g.state == "asked" or g.busy or length(g.out) == 0 or not self.on { return none }
+        if g.state == "no" {
+            for x in g.out { self._sends(x.f, self._way(c, false), none) }
+            g.out := []
+            return none
+        }
+        alloc all := [x for x in g.out if x.n - g.out[0].n & 0xFFF < g.size]
+        # For tests: this one gets lost each time.
+        all := [x for x in all if x.n != g.holds]
+        if length(all) == 0 { return none }
+        g.busy := true
+        alloc left := {n: length(all)}
+        alloc how := self._way(c, true)
+        for x in all {
+            x.tries += 1
+            self._sends(x.f, how, proc(there) {
+                x.done := there
+                left.n -= 1
+                if left.n > 0 { return none }
+                g.busy := false
+                alloc gone := [y for y in all if not y.done and y.tries >= 8]
+                g.out := [y for y in g.out if not (y in all) or not y.done and y.tries < 8]
+                if length(gone) > 0 and c.goes == g { self.give_up(c, length(g.out) > 0 ? g.out[0].n : c.next) }
+                return c.goes == g ? self._pump(c) : none
+            })
+        }
+        return none
+    }
+    # The frame with this number gets lost until it is another one.
+    proc holds(c, n) {
+        c.goes.holds := n
+        return self._pump(c)
+    }
+    proc forget_held(c) {
+        c.goes.out := [x for x in c.goes.out if x.n != c.goes.holds]
+        c.goes.holds := -1
+        return none
+    }
+    # What is before this number will not come any more.
+    proc give_up(c, first) {
+        c.goes.out := [x for x in c.goes.out if x.n - first & 0xFFF < 2048]
+        return self._send(to_bytes([0x84, 0, 0, 0]) + c.address + self.address + bytes.u16_le(5) + bytes.u16_le(first << 4), none)
     }
 }
 

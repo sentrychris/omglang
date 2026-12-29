@@ -11,7 +11,8 @@ Shows the wireless networks that are here, and joins one of them.
     omg-wifi firmware FILE
 
 Without anything it says how it is, and lists the networks with how strong they are. The
-nearer to 0, the stronger: -45 dBm is very good, -80 dBm hardly enough.
+nearer to 0, the stronger: -45 dBm is very good, -80 dBm hardly enough. When it is in a
+network it also says how fast it sends and hears in the air. About half of that gets through.
 
 - `join NAME`: into this network. It asks for the password, unless the computer knows it.
   From then on the computer joins it by itself, also after a restart
@@ -34,6 +35,9 @@ Inside the computer the Intel Wireless-AC 9461, 9462 and 9560, in notebooks with
 11th-generation Intel processor. On USB those with the chip MT7601U. **A real 9461 has
 joined two networks so far**, a phone's and a building's. The others were only tested with ones
 that a program imitates.
+
+Intel's cards use 802.11n, with up to 150 Mbit/s in the air. That was not tried with a real card
+yet. If nothing gets through that way, the computer goes back to the older rates by itself.
 
 They need a file of their maker, `iwlwifi-QuZ-a0-jf-b0-77.ucode` or `mt7601u.bin`. Both come
 with OMG OS, in `/usr/lib/firmware`, and the licences of the makers lie beside them. When you

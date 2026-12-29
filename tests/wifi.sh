@@ -162,7 +162,9 @@ wf_says() {
     kill "$wf_pid"
     wait "$wf_pid" 2>/dev/null
 } > "$WF_W/service.out" 2>&1
-assert_eq "what it says, and to whom" "" "$(diff tests/wifi/service.expected "$WF_W/service.out")"
+# How fast it sends depends on what came through until then.
+assert_eq "what it says, and to whom" "" \
+    "$(sed -E 's/It sends at [0-9]+ Mbit\/s( and hears at [0-9]+)?\./It sends at some Mbit\/s./' "$WF_W/service.out" | diff tests/wifi/service.expected -)"
 assert_eq "its log has how much the radio hears, and why it was in no network" \
     "An adapter: cannot join \"Home\": the password is wrong
 An adapter: hears 3 access points, 0 of them on 5 GHz, the best with -50 dBm" \

@@ -8,7 +8,8 @@
 #
 # `host` is the computer: take(at, n) and put(at, bytes) are its memory, interrupt() interrupts
 # it. `clock` has at(ms, what). `air` has send(chip, channel, rate, frame, then), which calls
-# then(true or false) when it is known whether somebody has acknowledged the frame.
+# then(true or false) when it is known whether somebody has acknowledged the frame. `rate` is a
+# place in frames.RATES, or one of 802.11n, as ../os/wifi_air.omg writes it down.
 #
 # A real one is pickier than this. But it complains (`complaints`, and a line on the log) when
 # a driver does what a real one would not survive, and a test looks for those.
@@ -62,7 +63,7 @@ alloc CHANNELS := [
 # number.
 alloc SIZES := {
     "1.08": 32, "5.08": 32, "1.28": 148, "1.2b": 28, "1.18": 48, "1.19": 4, "5.17": 36, "3.05": 24, "1.0d": 1940, "1.0c": 12,
-    "1.0e": 8, "1.98": 4, "1.9b": 8, "2.01": 8, "4.04": 20, "1.77": 4, "1.c8": 28, "1.d2": 60, "2.03": 4, "c.00": 4, "c.02": 4, "1.1e": 8,
+    "5.0f": 28, "5.16": 16, "1.0e": 8, "1.98": 4, "1.9b": 8, "2.01": 8, "4.04": 20, "1.77": 4, "1.c8": 28, "1.d2": 60, "2.03": 4, "c.00": 4, "c.02": 4, "1.1e": 8,
 }
 
 proc hex(b) { return bytes.to_hex(b) }
@@ -72,7 +73,7 @@ class Chip {
         self.host := host
         self.clock := clock
         self.air := air
-        self.o := {revision: 0x354, radio: 0x00108000, firmware: none, address: to_bytes([2, 0x94, 0x61, 0, 0, 1]), radio_on: true, stuck: false, registers: false, log: none, **o}
+        self.o := {revision: 0x354, radio: 0x00108000, firmware: none, address: to_bytes([2, 0x94, 0x61, 0, 0, 1]), radio_on: true, stuck: false, fast: true, heaps: 8, registers: false, log: none, **o}
         self.complaints := []
         self.csr := bytes_repeat(0, 0x4000)
         self.more := {}
@@ -109,11 +110,13 @@ class Chip {
         self.flushing := false
         self.ready := false
         self.phys := {}                 # what the driver has set up
+        self.sides := {}                # and whether a channel has a second one, 1 or -1
         self.macs := {}
         self.bindings := {}
         self.stations := {}
         self.scan := none
         self.held := []                 # frames that wait until the chip is back from other channels
+        self.mute := false              # it takes frames and says nothing about them
         self.everybody := false
         return none
     }
@@ -394,6 +397,8 @@ class Chip {
         if key == "1.0d" { return self._look(b) }
         if key == "1.0e" { return self._look_ends(2) }
         if key == "3.05" { return self._protect(b) }
+        if key == "5.0f" { return self._rates(b) }
+        if key == "5.16" { return self._heap(b) }
         if key == "1.1e" { return self._flush_station(b) }
         if key == "1.d0" { self.everybody := b[3] == 1 }
         return bytes.u32_le(0)
@@ -402,7 +407,7 @@ class Chip {
     # What was burned into it.
     proc _about() {
         # Which bands and standards, and that it has one antenna.
-        return bytes.u32_le(0) + bytes.u16_le(0x0A1D) + to_bytes([0, 1]) + bytes.u32_le(0x2F) + bytes.u32_le(1) + bytes.u32_le(1) +
+        return bytes.u32_le(0) + bytes.u16_le(0x0A1D) + to_bytes([0, 1]) + bytes.u32_le(self.o.fast ? 0x2F : 0x2B) + bytes.u32_le(1) + bytes.u32_le(1) +
             bytes.u32_le(1) + self._channels() + bytes_repeat(0, 4 * (110 - length(CHANNELS)))
     }
     proc _channels() {
@@ -431,7 +436,16 @@ class Chip {
         }
         alloc channel := bytes.read_u32_le(b, 8)
         if not (channel in CHANNELS) or (channel < 15) != (b[12] == 1) { self.complain(f"there is no channel {channel} in band {b[12]}") }
+        # Alone, or with the one behind it or before it. Not every two belong together.
+        alloc side := b[13] == 0 ? 0 : (b[14] == 4 ? -1 : 1)
+        if b[13] > 1 or b[14] != 0 and b[14] != 4 { self.complain(f"a channel of width {b[13]} at {b[14]}") }
+        if side != 0 and channel > 14 and side != (((channel > 148 ? channel - 149 : channel - 36) // 4) % 2 == 0 ? 1 : -1) { self.complain(f"channel {channel} does not go with the one {side == 1 ? "behind" : "before"} it") }
         self.phys[key] := channel
+        self.sides[key] := side
+        for k in dict_keys(self.stations) {
+            alloc s := self.stations[k]
+            if side == 0 and self._side_of(int(k)) == 0 and s.flags >> 26 & 3 != 0 { self.complain("a station with two channels where there is one") }
+        }
         return bytes.u32_le(0)
     }
     # Who we are in a network.
@@ -465,12 +479,60 @@ class Chip {
         if not change {
             alloc mac := f"{b[4]}"
             if not has_key(self.macs, mac) { self.complain("a station of no network") }
-            self.stations[key] := {mac: mac, address: b[8:14]}
+            self.stations[key] := {mac: mac, address: b[8:14], flags: 0, heaps: {}, rates: none}
         }
+        if not has_key(self.stations, key) { return bytes.u32_le(8) }
+        alloc s := self.stations[key]
+        alloc [flags, about] := [bytes.read_u32_le(b, 20), bytes.read_u32_le(b, 24)]
+        if flags & ~about != 0 { self.complain(f"a station with {flags:x}, of which only {about:x} counts") }
+        s.flags := s.flags & ~about | flags
+        if s.flags >> 26 & 3 > (self._side_of(b[16]) == 0 ? 0 : 1) { self.complain("a station with two channels where there is one") }
+        # The older way to say that many frames get one answer. This firmware has an order for it.
+        if b[17] & 24 != 0 { self.complain("traffic that comes many at a time, said with the station") }
         return bytes.u32_le(1)
+    }
+    # Many frames with one answer, from now on or not any more.
+    proc _heap(b) {
+        alloc [what, who, sort] := [bytes.read_u32_le(b, 0), bytes.read_u32_le(b, 4), f"{b[8]}"]
+        alloc key := none
+        for k in dict_keys(self.stations) { if who == 1 << int(k) { key := k } }
+        if key == none or b[8] > 7 or what != 0 and what != 2 {
+            self.complain(f"{what} for traffic {sort} of the stations {who:x}, many at a time")
+            return bytes.u32_le(0xFFFFFFFF)
+        }
+        alloc heaps := self.stations[key].heaps
+        if what == 2 {
+            if not has_key(heaps, sort) { self.complain(f"traffic {sort} does not come many at a time") } else { dict_delete(heaps, sort) }
+            return bytes.u32_le(0)
+        }
+        alloc [first, size] := [bytes.read_u16_le(b, 12), bytes.read_u16_le(b, 14)]
+        if has_key(heaps, sort) { self.complain(f"traffic {sort} comes many at a time already") }
+        if size == 0 or size > 64 or first > 4095 { self.complain(f"{size} at a time from {first} on") }
+        if length(dict_keys(heaps)) >= self.o.heaps { return bytes.u32_le(0xFFFFFFFF) }
+        alloc place := 0
+        loop length([k for k in dict_keys(heaps) if heaps[k].id == place]) > 0 { place += 1 }
+        heaps[sort] := {id: place, next: first, size: size, there: {}}
+        return bytes.u32_le(place)
+    }
+    # How it may send to a station. The rate it finds by itself.
+    proc _rates(b) {
+        if not has_key(self.stations, f"{b[0]}") {
+            self.complain("rates for no station")
+            return bytes.u32_le(0)
+        }
+        alloc s := self.stations[f"{b[0]}"]
+        alloc r := {wide: b[4], fast: b[5] == 1, short: b[7], old: bytes.read_u16_le(b, 10), new: bytes.read_u16_le(b, 12), longest: bytes.read_u16_le(b, 24)}
+        if b[5] > 1 or b[6] == 0 or b[6] > 3 { self.complain(f"rates of sort {b[5]} for the antennas {b[6]}") }
+        if r.wide > (s.flags >> 26 & 3) { self.complain("rates for two channels where there is one") }
+        if r.old == 0 or r.old >> 12 != 0 or self._channel_of(b[0]) > 14 and r.old & 15 != 0 { self.complain(f"the rates {r.old:x}") }
+        if r.fast != (r.new != 0) or r.new > 255 or r.fast and (r.longest < 1500 or r.longest > 7935) { self.complain(f"the rates {r.new:x} of 802.11n, with {r.longest} bytes") }
+        if bytes.read_u32_le(b, 14) != 0 or bytes.read_u32_le(b, 18) != 0 { self.complain("rates for two antennas, and it has one") }
+        s.rates := r
+        return bytes.u32_le(0)
     }
     proc _station_gone(which) {
         self._once(self.stations, f"{which}", "station", 3)
+        if has_key(self.stations, f"{which}") and length(dict_keys(self.stations[f"{which}"].heaps)) > 0 { self.complain(f"station {which} goes away, and its frames still come many at a time") }
         dict_delete(self.stations, f"{which}")
         for k in dict_keys(self.queues) {
             if self.queues[k].station == which { self.complain(f"station {which} goes away before its queue {k}") }
@@ -497,7 +559,7 @@ class Chip {
         if not has_key(self.stations, f"{station}") { self.complain("a queue for no station") }
         alloc which := 1
         loop has_key(self.queues, f"{which}") { which += 1 }
-        self.queues[f"{which}"] := {size: 8 << b[16], counts: bytes.read_u64_le(b, 20), ring: bytes.read_u64_le(b, 28), at: 0, station: station, tid: b[8]}
+        self.queues[f"{which}"] := {size: 8 << b[16], counts: bytes.read_u64_le(b, 20), ring: bytes.read_u64_le(b, 28), at: 0, station: station, tid: b[8], out: [], busy: false, round: 0, alone: 0, deal: "", token: 0, next: 0}
         return bytes.u16_le(which) + bytes_repeat(0, 6)
     }
     proc _flush_station(b) {
@@ -507,6 +569,9 @@ class Chip {
             alloc q := self.queues[k]
             if q.station != b[0] { continue }
             n += 1
+            q.out := []
+            q.round += 1
+            q.busy := false
             out := out + bytes.u16_le(q.tid) + bytes.u16_le(int(k)) + bytes.u16_le(q.at) + bytes.u16_le(q.at)
         }
         return bytes.u16_le(b[0]) + bytes.u16_le(n) + out + bytes_repeat(0, 128 - length(out))
@@ -625,6 +690,12 @@ class Chip {
         for k in dict_keys(self.bindings) { if self.bindings[k].mac == mac { return self.phys[self.bindings[k].phy] } }
         return 0
     }
+    proc _side_of(station) {
+        if not has_key(self.stations, f"{station}") { return 0 }
+        alloc mac := self.stations[f"{station}"].mac
+        for k in dict_keys(self.bindings) { if self.bindings[k].mac == mac and has_key(self.sides, self.bindings[k].phy) { return self.sides[self.bindings[k].phy] } }
+        return 0
+    }
     proc _frame(which, q, b, at, n, sizes) {
         if b[0] != 0x1C { return self.complain(f"order {b[0]:x} in queue {which}") }
         alloc number := bytes.read_u16_le(b, 2)
@@ -649,9 +720,25 @@ class Chip {
             if rate >> 14 & 3 == 0 { self.complain(f"rate {rate:x} without an antenna") }
             if kind > 1 or kind == 0 and (rate & 7 > 3 or channel > 14) { self.complain(f"there is no rate {rate:x} on channel {channel}") }
             rate := kind == 0 ? rate & 3 : 4 + (rate & 7)
-        } else { rate := channel > 14 ? 4 : 0 }
+        }
         if f[1] & 0x40 != 0 and flags & 2 == 0 { self.complain("a key that it does not have") }
         self.sent += 1
+        if self.mute { return none }
+        alloc own := q.tid < 8
+        if own and (f[0] & 0x8C != 0x88 or f[24] & 15 != q.tid) { self.complain(f"a frame of another sort in the queue for {q.tid}") }
+        # It knows by its number where a frame is.
+        if own and number_of(f) & 255 != at { self.complain(f"frame {number_of(f)} at {at} of queue {which}") }
+        alloc r := self.stations[f"{q.station}"].rates
+        if flags & 1 == 0 and (not own or r == none or not r.fast) {
+            self.complain("a frame without a rate, where it does not choose one")
+            rate := channel > 14 ? 4 : 0
+        }
+        if own {
+            self.log(f"frame {which} {at}: flags {flags:x}, {flags & 1 == 0 ? "802.11n" : f"rate {rate}"}, parts {n}, {hex(f[:head])}")
+            q.next := number_of(f) + 1 & 0xFFF
+            append(q.out, {f: f, at: at, number: number, size: size, tries: 0, rate: flags & 1 == 0 ? none : rate})
+            return self._pump(which, q)
+        }
         self.log(f"frame {which} {at}: flags {flags:x}, rate {rate}, parts {n}, {hex(f[:head])}")
         alloc go := proc() {
             return self.air.send(self, channel, rate, f, proc(there) {
@@ -664,14 +751,97 @@ class Chip {
         if self.scan != none and self.scan.channel != 0 { return append(self.held, go) }
         return go()
     }
+
+    # With 802.11n: one after the other at first, and when the access point has agreed as many
+    # as there are, with one answer for all of them. What that does not name is sent again,
+    # behind others.
+    proc _pump(which, q) {
+        if q.busy or length(q.out) == 0 or not self._life_of(q, which) { return none }
+        if self.scan != none and self.scan.channel != 0 { return append(self.held, proc() { return self._pump(which, q) }) }
+        alloc [s, r] := [self.stations[f"{q.station}"], self.stations[f"{q.station}"].rates]
+        alloc side := r.wide == 0 ? 0 : self._side_of(q.station)
+        alloc short := r.short >> r.wide & 1
+        alloc how := wifi.FAST | 7 | (short == 1 ? wifi.SHORT : 0) | (side == 0 ? 0 : (side == 1 ? wifi.NEXT : wifi.BEFORE))
+        alloc said := 0x4200 | 7 | r.wide << 11 | short << 20
+        if r.new & 0x80 == 0 { self.complain("rate 7 is the only one that this card here knows") }
+        if not has_key(r, "said") or r.said != said {
+            r.said := said
+            self._tells(5, 0xF7, bytes.u32_le(q.station) + bytes.u32_le(1) + bytes.u32_le(said) + bytes_repeat(0, 8))
+        }
+        alloc given := q.out[0].rate
+        alloc many := q.deal == "yes" and given == none
+        alloc all := many ? q.out[:64] : q.out[:1]
+        # Not more than 64 numbers behind the first one that is missing.
+        all := [x for x in all if x.at - all[0].at & 255 < 64 and x.rate == given]
+        if given != none { how := given }
+        alloc left := {n: length(all), done: 0}
+        alloc round := q.round
+        q.busy := true
+        for x in all {
+            x.tries += 1
+            self.air.send(self, self._channel_of(q.station), how | (many ? wifi.MANY : 0), x.f, proc(there) {
+                if q.round != round or not self._life_of(q, which) { return none }
+                x.done := there
+                left.n -= 1
+                left.done += there ? 1 : 0
+                return left.n > 0 ? none : self._pumped(which, q, all, many, said, left.done)
+            })
+        }
+        return none
+    }
+    proc _pumped(which, q, all, many, said, done) {
+        alloc gone := [x for x in all if not x.done and x.tries >= 6]
+        q.out := [x for x in q.out if not (x in all) or not x.done and x.tries < 6]
+        # The first one that is not done.
+        alloc until := length(q.out) > 0 ? q.out[0].at : q.at
+        q.busy := false
+        if many {
+            if length(gone) > 0 {
+                # Those before this one do not come any more.
+                alloc s := self.stations[f"{q.station}"]
+                alloc first := length(q.out) > 0 ? number_of(q.out[0].f) : q.next
+                self.air.send(self, self._channel_of(q.station), self._channel_of(q.station) > 14 ? 4 : 0, to_bytes([0x84, 0, 0, 0]) + s.address + self.o.address + bytes.u16_le(q.tid << 12 | 5) + bytes.u16_le(first << 4), proc(there) { return none })
+            }
+            self._tells(0, 0xC5, bytes_repeat(0, 4) + to_bytes([q.station]) + bytes_repeat(0, 9) + bytes.u16_le(length(all)) + bytes.u16_le(done) + bytes_repeat(0, 6) +
+                bytes.u32_le(said) + bytes.u16_le(1) + bytes.u16_le(0) + bytes.u16_le(which) + bytes.u16_le(until) + to_bytes([which, q.tid, 0, 0]))
+        } elif length(q.out) == 0 or q.out[0] != all[0] {
+            alloc x := all[0]
+            self._packet(0, 0x1C, x.number, to_bytes([1, 0, 0, x.done ? 0 : 15]) + bytes.u32_le(said) + bytes_repeat(0, 20) + x.f[22:24] + bytes.u16_le(x.size) + to_bytes([0, q.station << 4 | q.tid]) +
+                x.f[0:2] + bytes.u16_le(which) + bytes.u16_le(0) + bytes.u16_le(x.done ? 0x01 : 0x83) + bytes.u16_le(x.number) + bytes.u32_le(x.at + 1 & 255))
+            q.alone += 1
+            if q.alone == 3 { self._ask(which, q) }
+        }
+        return self._pump(which, q)
+    }
+    # Its firmware asks the access point by itself whether it takes many at a time. It has no
+    # keys, so an access point that wants such frames locked does not listen.
+    proc _ask(which, q) {
+        alloc s := self.stations[f"{q.station}"]
+        q.token := 77
+        alloc first := length(q.out) > 0 ? number_of(q.out[0].f) : q.next
+        return self.air.send(self, self._channel_of(q.station), self._channel_of(q.station) > 14 ? 4 : 0, to_bytes([0xD0, 0, 0, 0]) + s.address + self.o.address + s.address + to_bytes([0, 0]) +
+            to_bytes([3, 0, q.token]) + bytes.u16_le(2 | q.tid << 2 | 64 << 6) + bytes.u16_le(0) + bytes.u16_le(first << 4), proc(there) { return none })
+    }
+    # The answer to that, which our driver hears as well.
+    proc _agreed(f) {
+        for k in dict_keys(self.queues) {
+            alloc q := self.queues[k]
+            if q.station < 0 or q.token == 0 or f[26] != q.token or not has_key(self.stations, f"{q.station}") or self.stations[f"{q.station}"].address != f[10:16] { continue }
+            q.deal := f[27] | f[28] << 8 == 0 ? "yes" : "no"
+            q.token := 0
+            self.log(f"queue {k}: many at a time: {q.deal}")
+        }
+        return none
+    }
     proc _life_of(q, which) { return has_key(self.queues, f"{which}") and self.queues[f"{which}"] == q }
 
     # --- frames that come in --------------------------------------------------------
 
     # Returns whether it acknowledges the frame.
-    proc heard(f, channel, strength) {
+    proc heard(f, channel, strength, how) {
         if not self.running or not self.ready { return false }
         alloc mine := f[4:10] == self.o.address
+        if (f[0] == 0x84 or how >= wifi.FAST) and mine { return self._heard_fast(f, channel, strength, how) }
         alloc all := f[4] & 1 != 0
         alloc kind := f[0] & 0x0C
         alloc news := f[0] == 0x80 or f[0] == 0x50
@@ -688,18 +858,70 @@ class Chip {
             }
         }
         if not passes { return mine and on }
+        if mine and f[0] == 0xD0 and length(f) >= 33 and f[24] == 3 and f[25] == 1 { self._agreed(f) }
+        self._pass(f, channel, strength, channel < 15 ? 0x4000 : 0x4100, 0x7F000000)
+        return mine
+    }
+    # What comes the way of 802.11n, and what belongs to it.
+    proc _heard_fast(f, channel, strength, how) {
+        if self.scan != none and self.scan.channel != 0 { return false }
+        for k in dict_keys(self.stations) {
+            alloc s := self.stations[k]
+            if s.address != f[10:16] or self._channel_of(int(k)) != channel { continue }
+            if f[0] == 0x84 {
+                alloc [sort, first] := [f[17] >> 4, (f[18] | f[19] << 8) >> 4]
+                if not has_key(s.heaps, f"{sort}") { return false }
+                self._moved(s.heaps[f"{sort}"], first)
+                self._tells(0, 0xC2, bytes.u32_le(sort | int(k) << 4) + bytes.u32_le(first | first << 12 | s.heaps[f"{sort}"].id << 24))
+                return true
+            }
+            alloc side := how & wifi.NEXT != 0 ? 1 : (how & wifi.BEFORE != 0 ? -1 : 0)
+            if s.rates == none or side != 0 and side != self._side_of(int(k)) { return false }
+            alloc heap := how & wifi.MANY == 0 ? none : (has_key(s.heaps, f"{f[24] & 15}") ? s.heaps[f"{f[24] & 15}"] : none)
+            # Without a place where it writes down what has come it cannot answer for many.
+            if how & wifi.MANY != 0 and heap == none { return false }
+            alloc about := 0x7F000000
+            if heap != none {
+                alloc n := number_of(f)
+                alloc old := n - heap.next & 0xFFF >= 2048
+                if not old {
+                    heap.there[f"{n}"] := true
+                    if n - heap.next & 0xFFF >= heap.size { self._moved(heap, n - heap.size + 1 & 0xFFF) }
+                    self._moved(heap, heap.next)
+                }
+                about := (old ? 0x80000000 : 0) | heap.id << 24 | n << 12 | heap.next
+            }
+            self._pass(f, channel, strength, 0x4200 | how & 7 | (side == 0 ? 0 : 1 << 11) | (how & wifi.SHORT != 0 ? 1 << 20 : 0), about)
+            return true
+        }
+        return false
+    }
+    # Nothing before this one is waited for any more.
+    proc _moved(heap, to) {
+        loop heap.next != to and to - heap.next & 0xFFF < 2048 {
+            dict_delete(heap.there, f"{heap.next}")
+            heap.next := heap.next + 1 & 0xFFF
+        }
+        loop has_key(heap.there, f"{heap.next}") {
+            dict_delete(heap.there, f"{heap.next}")
+            heap.next := heap.next + 1 & 0xFFF
+        }
+        return none
+    }
+    proc _pass(f, channel, strength, rate, order) {
         self.got += 1
         alloc head := wifi.header_length(f)
-        if head == 0 { return mine }
+        if head == 0 { return none }
         alloc gap := head % 4 != 0
         alloc body := gap ? f[:head] + to_bytes([0, 0]) + f[head:] : f
         alloc status := 3 | (f[1] & 0x40 != 0 ? 7 << 8 : 0)
-        alloc about := bytes.u16_le(length(body)) + to_bytes([0, head // 2 | (gap ? 0x20 : 0), 0, 0, 0, channel < 15 ? 0x40 : 0]) + bytes_repeat(0, 4) + bytes.u32_le(status) + bytes_repeat(0, 4) +
-            bytes_repeat(0, 8) + bytes.u32_le(channel < 15 ? 0x4000 : 0x4100) + to_bytes([-strength, 0, channel, 0]) + bytes_repeat(0, 12)
-        self._tells(0, 0xC1, about + body)
-        return mine
+        alloc about := bytes.u16_le(length(body)) + to_bytes([0, head // 2 | (gap ? 0x20 : 0), 0, 0, 0, channel < 15 ? 0x40 : 0]) + bytes_repeat(0, 4) + bytes.u32_le(status) + bytes.u32_le(order) +
+            bytes_repeat(0, 8) + bytes.u32_le(rate) + to_bytes([-strength, 0, channel, 0]) + bytes_repeat(0, 12)
+        return self._tells(0, 0xC1, about + body)
     }
 }
+
+proc number_of(f) { return f[22] >> 4 | f[23] << 4 }
 
 # What the firmware says about its radio.
 proc radio_of(file) {

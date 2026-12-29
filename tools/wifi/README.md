@@ -24,7 +24,7 @@ It drives the adapter, speaks IEEE 802.11 with the access points and does the en
 | --- | --- |
 | Inside the computer | Intel Wireless-AC 9461, 9462 and 9560 in notebooks with a processor of the 11th generation ("Tiger Lake", the device 8086:a0f0). 2.4 and 5 GHz. The same device can also be a Wi-Fi 6 AX201, which has another radio and does not work yet: `omg-wifi` says so then |
 | On USB | Sticks with the chip MediaTek MT7601U, which are small and cheap. 2.4 GHz only. When one is plugged in as the system starts, it is used and not the card inside |
-| How fast | With the rates of 802.11a and g for now: up to 54 Mbit/s in the air. Both could do more (802.11n, and Intel's cards 802.11ac) |
+| How fast | Intel's cards with 802.11n: up to 150 Mbit/s in the air on two channels of 5 GHz, 72 on one (one antenna). **That was only tried with an imitated card**; the real one has worked with the older rates so far. The MT7601U with the rates of 802.11g, up to 54 Mbit/s. About half of such a number gets through |
 | Networks | Open, WPA2 and WPA3 with a password, WPA2 and WPA3 mixed. "WPA/WPA2" as well, where only the frames for everybody use the old cipher. Networks that hide their name |
 | Not | WEP and the first WPA, which protect nobody. Networks that want a name and a password for each person (802.1X, "enterprise"). "Enhanced open" (OWE). Being an access point |
 
@@ -88,7 +88,8 @@ The way to a card is `/dev/bus/pci` ([`tools/lib/pci.omg`](../lib/pci.omg)): its
 | [`lib/security.omg`](lib/security.omg) | What protects a network, and the handshake that makes the keys |
 | [`lib/sae.omg`](lib/sae.omg) | Joining with a password in WPA3 |
 | [`lib/ccmp.omg`](lib/ccmp.omg), [`lib/tkip.omg`](lib/tkip.omg) | The cipher, and the old one, only to open frames for everybody |
-| [`lib/rates.omg`](lib/rates.omg) | How fast to send |
+| [`lib/heaps.omg`](lib/heaps.omg) | 802.11n: puts frames that come many at a time in order |
+| [`lib/rates.omg`](lib/rates.omg) | How fast to send, when the radio does not know it better |
 | [`lib/adapter.omg`](lib/adapter.omg) | An adapter from the device to the network card, and which chips there are |
 | [`lib/mt7601.omg`](lib/mt7601.omg) | The MediaTek MT7601U. How it is switched on follows the driver `mtw` of OpenBSD |
 | [`lib/intel.omg`](lib/intel.omg) | Intel's cards. What they are told and when follows the drivers `iwx` of OpenBSD and `iwlwifi` of Linux, the parts under a BSD licence |
@@ -106,9 +107,14 @@ To add a chip, write a radio as `station.omg` describes it and add it to `CHIPS`
 
 The program inside such a card does a good part of the work. It goes through the channels by itself when it is told to look for networks, comes back in between when we are in one, stays with an access point, sends a frame again until it has arrived, and knows what is allowed in which country. So a radio can say that it `looks` by itself, and then `station.omg` leaves that to it. It could do the ciphers too. Here `omg-wifi` does them, for these cards as for the others.
 
+802.11n is fast because of two things. The rates are higher, and on 5 GHz a second channel can go with the first. And up to 64 frames go out together and get one answer. When we send, the card does all of that: it finds the best rate, asks the access point whether it takes many at a time, and sends again what is missing. We only put ordinary traffic into a queue of its own, where the number of each frame has to be that of its place. When we receive, the access point asks *us*: the station answers, tells the card to write down what arrives (`radio.heap`), and puts the frames in order (`lib/heaps.omg`), because one that was sent again comes behind others.
+
+Cards and access points can disagree about this, so there are two ways back. If ten frames get no answer and nothing has come for 20 seconds, the station joins once more and does without 802.11n at this access point. If the card itself fails twice while it does 802.11n, the service does without it until the next start.
+
 What is not there:
 
-- 802.11n and 802.11ac, and with them the higher rates.
+- 802.11ac, which Intel's cards could do, and more than two channels at once. Two channels on 2.4 GHz are left out on purpose: there they are in the way of nearly everybody.
+- Sending many at a time where management frames are protected, as always with WPA3. The card asks for it by itself, and only our program has the key for the question. So sending is slower there; receiving is not. This is what we expect of a real card; nobody has seen it.
 - Saving power. The card stays awake, which a notebook on its battery will feel. While the computer sleeps it is in no network.
 - Limits for the transmitter that the maker of a computer has put into its tables (ACPI: SAR, PPAG). The limits for each country, which the card knows itself, hold.
 - The file for a card in an Ice Lake (10th generation) does not come with OMG OS, and its device numbers are not in the list, because nobody has asked yet. The driver knows which file that would be.
@@ -136,16 +142,26 @@ It has no name, no address and nothing about the password. Networks have numbers
 | `4 key 1` | The first message of the handshake. `our key` or `another key` after it: some access points say which main key they mean, and it is ours or not. When it is not, the password is another one, or the network has one for each device |
 | `5 arrived`, `5 lost` | Our answer, and whether the access point has acknowledged it |
 | `6 key 3` | The third message: the access point has found our proof right |
+| `802.11n, 40 MHz` | We do 802.11n together, on two channels, or `20 MHz` on one. Without this it is the older way |
+| `without 802.11n, because nothing came back with it` | We were in with 802.11n, and nothing got through |
 | `7000 thrown out: 15` | It has sent us away, with its reason |
 | `in`, `not in` | How it ended |
 
 An access point that says `key 1` again and again while our answers arrive finds our proof wrong. That is a wrong password, or a network that wants to know each device first and does the same with those that it does not know. The settings show the address of the adapter, on the page Network, for whoever has to tell it to such a network.
 
+A minute after we are in there is another line, once each time:
+
+```
+Intel wireless card: after a minute: sends at 150 Mbit/s, hears at 135, 5210 frames sent, 9120 got, 12 twice, 0 bad
+```
+
+The rates are those of the last frames. `twice` came a second time although we had it, and `bad` could not be opened. `omg-wifi` shows the rates as well.
+
 ## Tests
 
 `tests/run.sh wifi` takes less than a minute. It checks the ciphers against the numbers in the standards, and sends the station through some twenty situations among access points that are programs: wrong passwords, one that is switched off, goes to another channel or has new keys or another password, somebody who calls theirs the same, up to 70 per cent of all frames lost, a building with fifteen access points of one name and none of the slow rates. A thousand networks are made up at random to see whether anything breaks.
 
-The same situations run a second time with the driver for Intel's cards and [a card that a program imitates](../../tests/fixtures/wifi/intel_chip.omg), and then what goes wrong with such a card: the radio is switched off, its program stops or hangs, it is another card or another file.
+The same situations run a second time with the driver for Intel's cards and [a card that a program imitates](../../tests/fixtures/wifi/intel_chip.omg), and then what goes wrong with such a card: the radio is switched off, its program stops or hangs, it is another card or another file. With 802.11n: one and two channels, an access point that changes that, goes to another channel or band, or names two channels that do not belong together, frames that come out of order, late or never, one that acknowledges everything and passes nothing on, and a card that does not send any more.
 
 `tests/run.sh os-net` has a machine with an adapter that [a program imitates](../../tests/fixtures/os/usb_wifi.omg) through QEMU's `usb-redir`, and `tests/run.sh os-system` one where somebody joins a network on the whole system. Linux's own driver for the chip works with that imitation too, which is how we know that it is a fair one.
 
@@ -162,10 +178,10 @@ Then three programs belong together: the card, an access point, and QEMU, where 
 
 ```sh
 pci_wifi 7201 7202 tools/wifi/firmware/iwlwifi-QuZ-a0-jf-b0-77.ucode    # tests/fixtures/os/pci_wifi.omg
-point 7202 Home wpa2/wpa3 "a good password" 36                          # tests/wifi/point.omg
+point 7202 Home wpa2/wpa3 "a good password" 36 fast 1                    # tests/wifi/point.omg
 qemu-system-x86_64 -M q35 ... -device qemu-xhci,addr=14.0,multifunction=on -device pci-wire,addr=14.3,port=7201
 ```
 
-In December 2026 this was run with OMG OS and with Linux 7.3.11, whose own driver takes the card for a Wireless-AC 9461 and works with it. What both drivers wrote to it, all orders and registers, was compared, and where ours differed without a reason it was corrected. Linux tells newer cards about networks with newer orders, and this one too. OpenBSD uses the older ones with the same file, and so do we. For the comparison Linux was made to use them as well, by one line (`iwl_mvm_has_mld_api`).
+In December 2026 this was run with OMG OS and with Linux 7.3.11, whose own driver takes the card for a Wireless-AC 9461 and works with it. What both drivers wrote to it, all orders and registers, was compared, and where ours differed without a reason it was corrected. Linux tells newer cards about networks with newer orders, and this one too. OpenBSD uses the older ones with the same file, and so do we. For the comparison Linux was made to use them as well, by one line (`iwl_mvm_has_mld_api`). With 802.11n both give the same orders in the same order now. The comparison showed one that we had wrong: that many frames come at a time is told to this file with an order of its own (`O_HEAP`), and the older way is for older files.
 
 An imitation knows what its author knew. It cannot tell whether a real card needs something that neither driver says why it does.

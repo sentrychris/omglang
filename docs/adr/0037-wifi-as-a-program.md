@@ -66,6 +66,20 @@ taken, and used first.
   Linux's driver takes for a real one, and the other side was the access point that Linux
   has.
 
+## Later: 802.11n
+
+On 29 December 2026 Intel's cards got 802.11n. The program that is in the card does the
+sending: which rate, and how many frames at a time. What comes in is put in order by our own
+program, before the cipher, because the number that protects a frame from being sent twice may
+only go up. The cipher stayed with us as well, although the card has one. A key in two places
+would be a second thing to get wrong, and the program locks about 210 and opens 240 Mbit/s on
+one core of a server at 2.3 GHz, more than one antenna can carry. The price is that the card cannot
+ask for sending many at a time where that question has to be locked (WPA3).
+
+Nobody has seen it with a real card yet. So it must be able to fail: without an answer the
+station goes back to the older rates by itself, and after two failures of the card the service
+does.
+
 ## Later: cards inside the computer
 
 On 27 December 2026 Intel's Wireless-AC 9461 was added, for a notebook that has neither a
