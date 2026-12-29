@@ -35,6 +35,15 @@
 #                                  Whoever hangs up does not want it any more, and so does {"do": "stop"}
 #   {"do": "connect", "id": "..."}, {"do": "leave", "id": "..."}, {"do": "forget", "id": "..."}      {"ok": true}
 #   {"do": "on"}, {"do": "off"}    {"ok": true}
+#
+# And for the sound server alone, which has headphones as one of its cards. Those that are "here" have `volume` as well, 0 to
+# 127, or -1 when nobody else may set it, and `turned`, which is another number whenever somebody has changed that on them:
+#
+#   {"do": "volume", "id": "...", "volume": 64}      {"ok": true}
+#   {"do": "play", "id": "..."}    {"play": true, "runs": false, "late": 150}, and from then on all that comes is sound, 48,000
+#                                  moments a second with two channels of 16 bits. It hears {"runs": true} when time passes, so
+#                                  that more is wanted, and {"late": ms} when that is another one. When the
+#                                  headphones are gone we hang up
 #   {"do": "firmware", "name": "...", "bytes": "..."}      a file of the maker, in base64: {"ok": true} when it is one
 #                                  for this adapter. It is kept, and the adapter is switched on
 #
@@ -58,7 +67,8 @@ alloc MOST := 32                        # programs that listen,
 alloc MOST_EACH := 8                    # and those of one user. Who sits at the computer finds a place all the same
 alloc LONGEST := 4096                   # bytes in what one of them says,
 alloc LONGEST_FILE := 2 << 20           # and when it may hand in a file
-alloc LAPTOP := 0x10C                   # what others take us for
+alloc LAPTOP := 0x08010C                # what others take us for: a notebook from which sound can come
+alloc LATE := 150                       # ms that headphones need for what they have got, when they do not say it
 
 alloc NOT_SAVED := "it cannot be written to the disk, so it is only until the computer starts again"
 
@@ -71,7 +81,8 @@ alloc NOT_SAVED := "it cannot be written to the disk, so it is only until the co
 #   open(found, jobs, on)          begin with it: lib/adapter.omg
 #   hands(jobs, lights)            lib/hands.omg, or what is like it. Raises when there is no such thing
 #   called()                       the name of this computer
-#   may(user)                      whether this one may ask, {uid, ...} or none
+#   may(user)                      whether this one may ask, {uid, ...} or none,
+#   plays(user)                    and whether that is the sound server
 #   power                          the socket that says when the computer sleeps, or ""
 class Service {
     proc init(world) {
@@ -80,7 +91,7 @@ class Service {
         self.jobs := jobs_of.Jobs()
         self.adapter := none
         self.front := none              # the program that speaks with devices, when it runs,
-        self.runs := false              # and whether the adapter is ready for it
+        self.serves := false              # and whether the adapter is ready for it
         self.address := ""
         self.name := ""
         self.path := ""
@@ -91,6 +102,8 @@ class Service {
         self.rests := false
         self.states := {}               # of the devices, by id
         self.left := {}                 # those that somebody wants not to be here now
+        self.sounds := {}               # of the headphones that are here: {runs, late, volume, turned},
+        self.players := {}              # and who has their sound
         self.hands := none
         self.hands_wait := false        # there were none just now
         self.said := ""
@@ -164,7 +177,7 @@ class Service {
         return self.front.begin([{**d, rests: has_key(self.left, d.id)} for d in self.known.devices], self.world.called(), LAPTOP, self.rests, self.hands != none and self.hands.caps)
     }
     proc works(about) {
-        self.runs := true
+        self.serves := true
         self.address := about.address
         alloc a := self.adapter
         self.jobs.at(HOLDS, proc() {
@@ -199,9 +212,10 @@ class Service {
     # What was there with this adapter is not any more.
     proc _let_all_go() {
         self.front := none
-        self.runs := false
+        self.serves := false
         self.address := ""
         self.states := {}
+        for id in dict_keys(self.sounds) { self._no_sound(id) }
         self._search_ends()
         self._paired("the adapter does not work any more", "refused")
         if self.hands != none {
@@ -247,6 +261,7 @@ class Service {
         if d == none { return none }
         alloc before := dict.get(self.states, id, {state: "away"})
         self.states[id] := s
+        if s.state != "here" { self._no_sound(id) } elif d.what == "sound" and not has_key(self.sounds, id) { self.sounds[id] := {runs: false, late: LATE, volume: -1, turned: 0} }
         if before.state == "here" and s.state != "here" and self.hands != none { self.hands.let_go(id) }
         if before.state != s.state and s.state != "joins" and (before.state == "here" or s.state == "here" or s.why != "" and s.why != dict.get(before, "why", "")) {
             # Which one that is stands in the list of omg-bluetooth.
@@ -290,11 +305,11 @@ class Service {
         alloc line := json.stringify(self.now()) + "\n"
         if line == self.said { return none }
         self.said := line
-        for l in self.listeners { self._say(l, line) }
+        for l in self.listeners { if l.plays == "" { self._say(l, line) } }
         return none
     }
     proc now() {
-        alloc state := self.name == "" ? "absent" : (not self.known.on ? "off" : (self.trouble.why != "" ? "absent" : (self.rests ? "rests" : (self.runs ? "ready" : "starting"))))
+        alloc state := self.name == "" ? "absent" : (not self.known.on ? "off" : (self.trouble.why != "" ? "absent" : (self.rests ? "rests" : (self.serves ? "ready" : "starting"))))
         alloc n := {adapter: self.name, on: self.known.on, state: state, why: self.trouble.why, address: self.address, devices: []}
         if self.trouble.firmware != "" {
             n.firmware := self.trouble.firmware
@@ -302,7 +317,12 @@ class Service {
         }
         for d in self.known.devices {
             alloc s := dict.get(self.states, d.id, {state: "away", battery: -1, why: ""})
-            append(n.devices, {id: d.id, name: d.name, what: d.what, state: s.state, battery: s.battery, why: s.why, sure: d.sure})
+            alloc one := {id: d.id, name: d.name, what: d.what, state: s.state, battery: s.battery, why: s.why, sure: d.sure}
+            if has_key(self.sounds, d.id) {
+                one.volume := self.sounds[d.id].volume
+                one.turned := self.sounds[d.id].turned
+            }
+            append(n.devices, one)
         }
         return n
     }
@@ -357,12 +377,12 @@ class Service {
         try { h := tcp_accept(self.door) } except e { return none }
         alloc user := tcp_peer_user(h)
         alloc theirs := [l for l in self.listeners if user != none and l.user != none and l.user.uid == user.uid]
-        if (length(self.listeners) >= MOST or length(theirs) >= MOST_EACH) and (length(theirs) >= MOST or not self.world.may(user)) {
+        if (length(self.listeners) >= MOST or length(theirs) >= MOST_EACH) and (length(theirs) >= MOST or not self.world.may(user) and not self.world.plays(user)) {
             tcp_close(h)
             return none
         }
         tcp_nonblocking(h, true)
-        alloc l := {h: h, part: "", deaf: false, looks: false, user: user}
+        alloc l := {h: h, part: "", deaf: false, looks: false, plays: "", user: user}
         append(self.listeners, l)
         return self._say(l, json.stringify(self.now()) + "\n")
     }
@@ -379,6 +399,7 @@ class Service {
         self.listeners := [x for x in self.listeners if x.h != l.h]
         tcp_close(l.h)
         l.looks := false
+        if l.plays != "" { dict_delete(self.players, l.plays) }
         self._look_or_not()
         if self.pairs != none and self.pairs.l.h == l.h {
             self.pairs := none
@@ -390,6 +411,7 @@ class Service {
         alloc b := to_bytes([])
         try { b := tcp_read(l.h, 65536) } except e { }
         if length(b) == 0 { return self._hang_up(l) }
+        if l.plays != "" { return self.front == none ? none : self.front.play(l.plays, b) }
         alloc all := str.split(l.part + bytes_to_string(b), "\n")
         if l.deaf {
             if length(all) == 1 { return none }
@@ -411,7 +433,7 @@ class Service {
                 m := json.parse(line)
                 m := {
                     what: dict.get(m, "do", ""), id: f"{dict.get(m, "id", "")}", yes: dict.get(m, "yes", false) == true,
-                    number: dict.get(m, "number", none), name: f"{dict.get(m, "name", "")}", bytes: dict.get(m, "bytes", ""),
+                    number: dict.get(m, dict.get(m, "do", "") == "volume" ? "volume" : "number", none), name: f"{dict.get(m, "name", "")}", bytes: dict.get(m, "bytes", ""),
                 }
             } except e { return self._hang_up(l) }
             self._do(l, m)
@@ -429,6 +451,7 @@ class Service {
     }
     proc _do(l, m) {
         if m.what == "" { return none }
+        if m.what in ["play", "volume"] { return self.world.plays(l.user) ? self._sound(l, m) : self._refuse(l, "this is for the sound server alone") }
         if not self.world.may(l.user) { return self._refuse_this(l, m.what, "only somebody who sits at the computer may do that") }
         alloc f := self.front
         match m.what {
@@ -448,6 +471,7 @@ class Service {
             case "forget" {
                 if not self.known.forget(m.id) { return self._refuse(l, "this computer does not know this device") }
                 if self.hands != none { self.hands.let_go(m.id) }
+                self._no_sound(m.id)
                 if f != none { f.forget(m.id) }
                 self.states := {k: v for k, v in self.states if k != m.id}
                 dict_delete(self.left, m.id)
@@ -464,7 +488,7 @@ class Service {
             }
             else { }
         }
-        if not self.runs or self.rests {
+        if not self.serves or self.rests {
             return self._refuse_this(l, m.what, not self.known.on ? "Bluetooth is switched off" : "there is no adapter for Bluetooth that works")
         }
         match m.what {
@@ -491,6 +515,47 @@ class Service {
             }
             else { return self._refuse(l, "nobody knows how to do that") }
         }
+    }
+
+    # --- the sound server ---
+
+    proc _sound(l, m) {
+        alloc s := dict.get(self.sounds, m.id, none)
+        if m.what == "volume" {
+            if s == none or type_of(m.number) != type_of(0) or m.number < 0 or m.number > 127 { return self._refuse(l, "there is nothing that could be so loud") }
+            self.front.loud(m.id, m.number)
+            return self._answer(l, {ok: true})
+        }
+        if s == none or has_key(self.players, m.id) { return self._answer(l, {play: false, why: s == none ? "these headphones are not here" : "somebody plays on them already"}) }
+        self._answer(l, {play: true, runs: s.runs, late: s.late})
+        if not (l in self.listeners) { return none }
+        l.plays := m.id
+        l.part := ""
+        self.players[m.id] := l
+        return none
+    }
+    proc _no_sound(id) {
+        if not has_key(self.sounds, id) { return none }
+        dict_delete(self.sounds, id)
+        return has_key(self.players, id) ? self._hang_up(self.players[id]) : none
+    }
+    proc _tell_player(id, m) { return has_key(self.players, id) ? self._answer(self.players[id], m) : none }
+    # From Front.
+    proc runs(id, yes) {
+        if not has_key(self.sounds, id) { return none }
+        self.sounds[id].runs := yes
+        return self._tell_player(id, {runs: yes})
+    }
+    proc late(id, ms) {
+        if not has_key(self.sounds, id) { return none }
+        self.sounds[id].late := ms
+        return self._tell_player(id, {late: ms})
+    }
+    proc loud(id, volume) {
+        if not has_key(self.sounds, id) { return none }
+        self.sounds[id].volume := volume
+        self.sounds[id].turned += 1
+        return self.show()
     }
 
     # The radio looks for devices as long as somebody wants that, but not for ever.
