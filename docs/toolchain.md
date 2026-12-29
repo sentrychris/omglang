@@ -105,7 +105,7 @@ Everything is in `src/`:
 | `backends/arm64.omg`     | The instructions `native-x64.omg` works with, for 64-bit ARM. | `native-x64.omg` |
 | `backends/homes.omg`     | Which variables of a raw-mode proc live in registers. | `native-x64.omg` |
 | `backends/inline.omg`    | Puts small raw-mode procs in place of their calls. | `native-x64.omg` |
-| `backends/rows.omg`      | Finds rows of tests of one variable that can be one jump. | `kinds.omg`, `inline.omg` |
+| `backends/rows.omg`      | Finds rows and trees of tests of one variable that can be one jump. | `kinds.omg`, `inline.omg`, `native-x64.omg` |
 | `backends/kinds.omg`     | What the variables, lists and results of a program can hold, worked out from all of it at once, and which lists never change their length. | `native-x64.omg`, `native-c.omg` |
 | `runtime/x64/*.omg` | The runtime for machine code, written in OMG: values, memory, NUL-safe UTF-8 strings, full Unicode `chr`/`ascii`, checked 64-bit integer math, floats, builtins (including `list_pop`, `list_truncate`, `dict_delete`, `str_find`, `list_join`), errors and `try`/`except` frame-unwind cleanup (`core`, `float`, `builtins`), one file per system for talking to it (`linux`, `windows`, and `macos` behind `linux`), and logarithms, powers and angles for ARM, which has no instructions for them (`elementary`). Compiled into every executable `--build` writes. | everything `native-x64.omg` produces |
 | `runtime/omg_rt.h`  | The same job in C (including length-tracked NUL-safe `OmgStr`, checked 64-bit overflow, and full Unicode `chr`/`ascii`). Pasted at the top of every generated C file. | everything `native-c.omg` produces |
