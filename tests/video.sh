@@ -91,7 +91,7 @@ assert_eq "nothing makes their busiest loops slow" "" "$("$OMG_NATIVE" tests/vid
     filter_luma filter_chroma cb_bin mc_h mc_v mc_avg mc_copy mc_four mc_down mc_two mc_j set_motion \
     smooth six add_flat guess eight_across eight_down four numbers quickly fetch build take_columns take_rows \
     guess_wide pairs_across pairs_down whole_steps put_four all_the_same wide_rows_in wide_rows_out four_out wide_columns_in wide_columns_out \
-    four_by_four four_more add_wide fitted held_in squeeze 2>&1 | tr -d '\r')"
+    four_by_four four_more add_wide fitted held_in squeeze take_numbers put64 get64 smooth_square 2>&1 | tr -d '\r')"
 web_want="PASS [vp8]: 27 films, 180 pictures, 12 of them left out
 PASS [vp9]: 41 films, 223 pictures"
 # web_films COMMAND...: what the test program says of both kinds of films
