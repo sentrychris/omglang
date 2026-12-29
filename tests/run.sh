@@ -43,6 +43,7 @@ BESIDE=(
     browser
     curves
     trust
+    tls
     apps
     fuzz
     ffi
