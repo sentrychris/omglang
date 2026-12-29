@@ -6,7 +6,7 @@
 # window goes on while a large one takes its time, and on another processor
 # if there is one.
 #
-#     alloc p := decode.Pictures(own.again(args), "holiday.mkv", 1)   # track 1
+#     alloc p := decode.Pictures(own.again(args), "holiday.mkv", 1, none)   # track 1
 #     p.seek(61500000, false)                    # from this moment on
 #     loop true {
 #         p.step()
@@ -20,10 +20,19 @@
 #     seek N US 0       the pictures from this moment on; N comes back with them
 #     seek N US 1       only one from about there, and quickly
 #     clock US 1        the film is here now, and plays; 0: it stands still
+#     into NUMBER       a picture can be put into this memory (shared_make)
+#     gone NUMBER       that is not wanted any more
 #
 # and says for each picture 64 bytes, and then its planes: Y, U and V, with
 # nothing between the rows. What it says in between has a kind of its own:
 # "Z", the film is over, and "E", why there are no pictures.
+#
+# Large pictures do not go through the pipe. When the first one has come, and so its size
+# is known, the window makes some memory of that size and says so. The answer to each "into"
+# with a new number is "M", or "N" if that cannot be, and to "gone" "G", with the number
+# behind it. From then on a picture is put there, and only its 64 bytes are said, "S": the last
+# four are the number of the memory. When nobody needs the picture any more, the window
+# says "into" again.
 #
 # It decodes as fast as its pictures are taken: a pipe takes no more than it has
 # room for. When it is late it leaves out pictures that no other one needs, and
@@ -41,6 +50,10 @@ alloc FAR := 1000                      # packets that are looked through for one
 alloc LATE := 1500000                  # us after which that is done
 alloc MOST := 1 << 27                  # bytes of a picture
 alloc SMALL := 300000                  # pixels that one processor has no trouble with
+alloc WAITING := 4                     # how many pictures may wait for their time
+# Memory for so many pictures: those, the one that is shown, and one that is worked on.
+alloc PLACES := WAITING + 2
+alloc large := [1000000]               # bytes of a picture for which that is done. For tests
 alloc crew := [0]                      # how many to use; 0: what suits the film. For tests
 alloc clock := [proc() { return clock_ms() }]    # tests have one of their own
 
@@ -85,8 +98,24 @@ class Decoder {
         self.good := 0                 # how many could be decoded
         self.trouble := ""
         self.out := bytes_repeat(0, 0)
+        self.places := {}              # by number: {px, free}
+        self.full := false             # a picture waits until one is free
         self.work := decoder.of(self.track)
         self.hire()
+    }
+
+    # A free place for so many bytes: its number, "" if none is free now, or none if there
+    # are none of that size.
+    proc place(size) {
+        alloc any := none
+        for number in dict_keys(self.places) {
+            alloc m := self.places[number]
+            if length(m.px) == size {
+                if m.free { return number }
+                any := ""
+            }
+        }
+        return any
     }
 
     # Every picture is forgotten, and what was given out has to be done again.
@@ -146,6 +175,17 @@ class Decoder {
             self.busy := true
             self.film.seek(self.target // 1000)
             self.begin()
+        } elif words[0] == "into" {
+            self.full := false
+            if has_key(self.places, words[1]) { self.places[words[1]].free := true } else {
+                alloc good := true
+                try { self.places[words[1]] := {px: shared_open(int(words[1])), free: true} } except e { good := false }
+                self.say(good ? "M" : "N", words[1])
+            }
+        } elif words[0] == "gone" {
+            self.full := false
+            if has_key(self.places, words[1]) { dict_delete(self.places, words[1]) }
+            self.say("G", words[1])
         }
         return none
     }
@@ -183,6 +223,10 @@ class Decoder {
             alloc earlier := false
             for p in self.queue { if p.at < least { earlier := true } }
             if not earlier or self.single or length(self.held) > AHEAD {
+                if self.place(size_of(self.held[first][3])) == "" {
+                    self.full := true
+                    return none
+                }
                 alloc h := list_pop(self.held, first)
                 # not every file says how long a picture is there
                 if h[0] + h[1] > self.target or h[0] == self.target or self.single or length(self.held) == 0 and length(self.queue) == 0 { self.send(h) }
@@ -309,14 +353,17 @@ class Decoder {
         alloc h := s.height
         alloc cw := (w + 1) // 2
         alloc ch := (h + 1) // 2
-        alloc size := w * h + 2 * cw * ch
-        if length(self.out) != HEAD + size { self.out := bytes_repeat(0, HEAD + size) }
+        alloc size := size_of(s)
+        alloc place := self.place(size)
+        alloc apart := place != none and place != ""
+        alloc room := apart ? HEAD : HEAD + size       # for what goes through the pipe
+        if length(self.out) != room { self.out := bytes_repeat(0, room) }
         alloc out := self.out
-        out[0] := to_bytes("P")[0]
+        out[0] := to_bytes(apart ? "S" : "P")[0]
         put32(out, 4, self.number)
         put64(out, 8, at)
         put64(out, 16, long)
-        put32(out, 24, size)
+        put32(out, 24, apart ? 0 : size)
         put32(out, 28, w)
         put32(out, 32, h)
         put32(out, 36, s.pixel[0])
@@ -327,18 +374,25 @@ class Decoder {
         put32(out, 52, has_key(s, "curve") ? s.curve : 2)
         put32(out, 56, has_key(s, "primaries") ? s.primaries : 2)
         alloc o := HEAD
+        alloc to := out
+        if apart {
+            put32(out, 60, int(place))
+            self.places[place].free := false
+            to := self.places[place].px
+            o := 0
+        }
         for plane in 0..3 {
             alloc from := plane == 0 ? pic.y : plane == 1 ? pic.u : pic.v
             alloc stride := plane == 0 ? s.coded_width : s.coded_width // 2
             alloc wide := plane == 0 ? w : cw
             alloc p := plane == 0 ? s.crop_top * stride + s.crop_left : s.crop_top // 2 * stride + s.crop_left // 2
             for y in 0..(plane == 0 ? h : ch) {
-                bytes_copy(from, p, out, o, wide)
+                bytes_copy(from, p, to, o, wide)
                 p += stride
                 o += wide
             }
         }
-        self.write(out, HEAD + size)
+        self.write(out, room)
         return none
     }
 
@@ -348,6 +402,9 @@ class Decoder {
         return none
     }
 }
+
+# The bytes of a picture, all planes.
+proc size_of(s) { return s.width * s.height + 2 * ((s.width + 1) // 2) * ((s.height + 1) // 2) }
 
 proc words_of(line) {
     alloc out := []
@@ -389,7 +446,7 @@ proc serve(args) {
         return true
     }
     try {
-        loop d.orders(d.busy ? 0 : -1) { if d.busy { d.step() } }
+        loop d.orders(d.busy and not d.full ? 0 : -1) { if d.busy and not d.full { d.step() } }
     } except e {
         # nobody reads what is written any more
     }
@@ -403,10 +460,19 @@ class Pictures {
     alloc over := false                # the last one is in `ready`, or was
     alloc error := ""
 
-    proc init(helper, path, id) {
-        self.ready := []               # {at, long, w, h, pixel, colours, full, curve, primaries, b}, in the order of time
+    # `others`: more programs are to see the pictures. It is called with the number of each
+    # memory for them, and true, and then with false when that is not used any more. Or none.
+    proc init(helper, path, id, others) {
+        # {at, long, w, h, pixel, colours, full, curve, primaries, b, number}, in the order of
+        # time. The number is that of the memory b, or -1.
+        self.ready := []
         self.free := []                # rooms for pictures that are not needed any more
-        self.room := 4                 # how many may wait in `ready`
+        self.room := WAITING           # how many may wait in `ready`
+        self.others := others
+        self.places := {}              # memory that the other process sees, by number
+        self.offered := []             # the numbers of those that it has not answered yet
+        self.leaving := {}             # not to be used any more, but it may not know that yet
+        self.size := 0                 # for pictures of so many bytes
         self.number := 0
         self.head := bytes_repeat(0, HEAD)
         self.have := 0                 # bytes of the head, or of what follows it
@@ -435,7 +501,51 @@ class Pictures {
 
     # A picture whose room can be used again.
     proc give_back(pic) {
-        if length(self.free) < 3 { append(self.free, pic.b) }
+        if pic.number >= 0 {
+            if has_key(self.places, f"{pic.number}") { self.tell(f"into {pic.number}") }
+        } elif length(self.free) < 3 { append(self.free, pic.b) }
+        return none
+    }
+
+    # Pictures of so many bytes are coming: have the next ones put where we see them.
+    proc offer(size) {
+        self.size := size
+        self.withdraw()
+        if size < large[0] { return none }
+        for _i in 0..PLACES {
+            try {
+                alloc made := shared_make(size)
+                self.places[f"{made[0]}"] := made[1]
+                append(self.offered, made[0])
+            } except e { break }
+        }
+        for number in self.offered {
+            if self.p == none { break }            # it has ended meanwhile
+            if self.others != none { self.others(number, true) }
+            self.tell(f"into {number}")
+        }
+        return none
+    }
+    # The answer. Everybody who is to see it does now, and so its number can go. If one
+    # cannot be seen there, all pictures go through the pipe.
+    proc answered(number, good) {
+        if not (number in self.offered) { return none }
+        self.offered := [n for n in self.offered if n != number]
+        shared_remove(number)
+        if not good { self.withdraw() }
+        return none
+    }
+    proc withdraw() {
+        # first of all nothing is there any more: to tell it can find out that it has ended
+        alloc [offered, places] := [self.offered, self.places]
+        self.offered := []
+        self.places := {}
+        for number in offered { shared_remove(number) }
+        for number in dict_keys(places) {
+            self.leaving[number] := places[number]
+            self.tell(f"gone {number}")
+            if self.others != none { self.others(int(number), false) }
+        }
         return none
     }
 
@@ -465,9 +575,9 @@ class Pictures {
         if self.about == none {
             alloc h := self.head
             alloc size := get32(h, 24)
-            self.about := {kind: chr(h[0]), number: get32(h, 4), at: get64(h, 8), long: get64(h, 16), size: size, w: get32(h, 28), h: get32(h, 32),
+            self.about := {kind: chr(h[0]), order: get32(h, 4), at: get64(h, 8), long: get64(h, 16), size: size, w: get32(h, 28), h: get32(h, 32),
                 pixel: [get32(h, 36), get32(h, 40)], colours: get32(h, 44), full: h[48] == 1,
-                curve: get32(h, 52), primaries: get32(h, 56)}
+                curve: get32(h, 52), primaries: get32(h, 56), number: -1}
             if size > MOST { return self.lost() }
             if size > 0 {
                 self.b := none
@@ -481,16 +591,31 @@ class Pictures {
         }
         alloc a := self.about
         self.about := none
+        alloc place := f"{get32(self.head, 60)}"
         if a.kind == "E" {
             self.error := bytes_to_string(self.b)
-        } elif a.number != self.number {
+        } elif a.kind == "M" or a.kind == "N" {
+            self.answered(int(bytes_to_string(self.b)), a.kind == "M")
+        } elif a.kind == "G" {
+            alloc gone := bytes_to_string(self.b)
+            if has_key(self.leaving, gone) { dict_delete(self.leaving, gone) }
+        } elif a.kind == "S" and not has_key(self.places, place) and not has_key(self.leaving, place) {
+            # nobody has offered that
+            return self.lost()
+        } elif a.order != self.number {
             # of before the last order
             if a.kind == "P" { append(self.free, self.b) }
+            if a.kind == "S" { self.tell(f"into {place}") }
         } elif a.kind == "Z" {
             self.over := true
-        } elif a.kind == "P" {
+        } elif a.kind == "P" or a.kind == "S" {
             a.b := self.b
+            if a.kind == "S" {
+                a.b := has_key(self.places, place) ? self.places[place] : self.leaving[place]
+                a.number := int(place)
+            }
             append(self.ready, a)
+            if a.kind == "P" and a.size != self.size { self.offer(a.size) }
         }
         self.b := none
         return none
@@ -507,6 +632,8 @@ class Pictures {
         if self.p == none { return none }
         alloc p := self.p
         self.p := none
+        self.withdraw()
+        self.leaving := {}
         try { tcp_close(p.stdin) } except e { }
         try { tcp_close(p.stdout) } except e { }
         # it ends by itself, but not always at once

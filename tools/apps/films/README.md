@@ -76,6 +76,11 @@ Several processes, all of them this program:
   screen takes one processor 24 to 36 ms at 3840x2160, and a film leaves 33 or 41 ms for all
   that there is to do. Each of them works out some rows, in memory that all of them see, and
   the window does its share. When one of them ends, the window goes on alone.
+- **A large picture is copied once on its way**, by the process that decodes: into memory that the
+  window and those who paint see too (six such places, [`decode.omg`](decode.omg)). They paint
+  into memory that the window server sees (`win.loan()` of the [toolkit](../../ui/README.md)), and
+  that goes to the screen from there when the film fills all of it. Where there is no such
+  memory, as on Windows, pictures go through pipes and sockets.
 
 | File | What is in it |
 | ---- | ------------- |
