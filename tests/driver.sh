@@ -401,7 +401,7 @@ EOF
     assert_eq "and so is a program that omg runs" "3" \
         "$(for i in 1 2 3; do "$OMG_NATIVE" "$TMPDIR_TEST/where.omg"; done | sort -u | wc -l | tr -d ' ')"
 fi
-if [ -n "$OMG_WINDOWS" ] && [ "$default_target" = windows-x64 ]; then
+if [[ "$default_target" == windows-* ]]; then
     cat > "$TMPDIR_TEST/where.omg" <<'EOF'
 alloc handle := ffi_sym(ffi_open("kernel32.dll"), "GetModuleHandleW")
 emit ffi_call(handle, "i64:ptr", [none]) == 0x140000000
@@ -670,7 +670,7 @@ made_twice() {
         pass "$label: and the folder is not in them"
     fi
 }
-for target in linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64; do
+for target in linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64 windows-arm64; do
     made_twice "$target" "main-$target.exe" --build --target "$target"
 done
 # A conditional jump of ARM reaches a megabyte. The beginning of this one, what is outside of its procs, is
@@ -680,7 +680,7 @@ awk 'BEGIN {
     for (i = 0; i < 3000; i++) { s = "all := ["; for (k = 0; k < 30; k++) s = s "n * " k ", "; print s "more(n)]" }
     print "emit f\"{length(all)} {all[29]} {all[30]}\"\nemit more(-1)"
 }' > "$TMPDIR_TEST/long.omg"
-for target in linux-arm64 macos-arm64; do
+for target in linux-arm64 macos-arm64 windows-arm64; do
     assert_eq "$target: a program that begins with more than a megabyte in one piece is built" "" \
         "$("$OMG_NATIVE" --build "$TMPDIR_TEST/long.omg" "$TMPDIR_TEST/long-$target" --target "$target" 2>&1 | grep -v '^built: ')"
     [ "$target" != "$default_target" ] ||

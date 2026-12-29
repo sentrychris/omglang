@@ -2,7 +2,7 @@
 
 The native `omg` runs on Windows as an ordinary program, `omg.exe`. It
 is the same toolchain as on Linux (the same OMG source, built by its
-own x86-64 back end), with every command: run, REPL, `--check`,
+own back end, for x86-64 or for ARM), with every command: run, REPL, `--check`,
 `--compile`, `--build`, `--emit-c`, `--emit-js`, `--disasm`. No WSL, no
 Cygwin, no C compiler, no Rust.
 
@@ -173,7 +173,7 @@ events into the escape sequences a Unix terminal sends, so that
 raw-mode programs (the games) see the same bytes on both.
 
 The driver ([`omg.omg`](../src/omg.omg)) asks the runtime it was built
-with which system it is on (`linux-x64` or `windows-x64`) and builds
+with which system it is on (`windows-x64` or `windows-arm64`, say) and builds
 for that unless `--target` says otherwise.
 
 `--target c` still has its own Windows port, inside
