@@ -5321,6 +5321,28 @@ static wchar_t *omg_os_wide(const char *s) {
     return w;
 }
 
+/* The same for the path of a file or a folder. Windows ends at 260 characters,
+ * and for folders at 248, unless a path says that it may be longer:
+ * \\?\C:\..., from the root on and with nothing in it that has to be worked out. */
+static wchar_t *omg_os_wide_path(const char *s) {
+    wchar_t *w = omg_os_wide(s);
+    if (!w || ((w[0] == '\\' || w[0] == '/' || (w[0] && w[1] == ':')) && wcslen(w) < 245)) return w;
+    DWORD n = GetFullPathNameW(w, 0, NULL, NULL);
+    if (n < 248) return w;
+    wchar_t *to = (wchar_t *)malloc(((size_t)n + 8) * sizeof(wchar_t));
+    if (!to) { free(w); return NULL; }
+    GetFullPathNameW(w, n, to + 4, NULL);
+    if (to[4] == '\\') {
+        if (to[6] == '?' || to[6] == '.') { free(to); return w; }       /* \\?\ or \\.\ already */
+        /* Another computer: \\server\folder is \\?\UNC\server\folder. */
+        GetFullPathNameW(w, n, to + 6, NULL);
+        memcpy(to + 4, L"UNC", 3 * sizeof(wchar_t));
+    }
+    memcpy(to, L"\\\\?\\", 4 * sizeof(wchar_t));
+    free(w);
+    return to;
+}
+
 /* UTF-16 -> UTF-8. Caller owns the result. NULL on failure. */
 static char *omg_os_utf8(const wchar_t *w) {
     int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
@@ -5333,7 +5355,7 @@ static char *omg_os_utf8(const wchar_t *w) {
 
 /* Attributes of `path`, or INVALID_FILE_ATTRIBUTES. */
 static DWORD omg_os_attrs(const char *path) {
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     if (!w) return INVALID_FILE_ATTRIBUTES;
     DWORD a = GetFileAttributesW(w);
     free(w);
@@ -5386,7 +5408,7 @@ static int omg_os_link_there(int at, const char *path) {
     if (at == OMG_HERE) return 0;
     DWORD a = omg_os_attrs(path);
     if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     WIN32_FIND_DATAW f;
     HANDLE h = w ? FindFirstFileW(w, &f) : INVALID_HANDLE_VALUE;
     free(w);
@@ -5408,7 +5430,7 @@ static FILE *omg_os_fopen(int at, const char *path, const char *mode, int allowe
     if (mode[0] == 'w') wm = strchr(mode, '+') ? L"wb+" : L"wb";
     else if (mode[0] == 'a') wm = L"ab";
     else if (strchr(mode, '+')) wm = L"rb+";
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return NULL; }
     FILE *fp = NULL;
     if (mode[0] == 'x') {
@@ -5465,7 +5487,7 @@ static int64_t omg_os_file_ms(FILETIME f) {
 static int omg_os_stat(int at, const char *path, int64_t *size, int64_t *mtime_ms) {
 #ifdef _WIN32
     (void)at;
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return -1; }
     WIN32_FILE_ATTRIBUTE_DATA d;
     BOOL ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d);
@@ -5504,7 +5526,7 @@ static int64_t omg_os_ms(struct timespec t) {
 static int omg_os_info(int from, const char *path, int follow, OmgFileInfo *out) {
 #ifdef _WIN32
     (void)from;
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return -1; }
     WIN32_FILE_ATTRIBUTE_DATA d;
     int ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d), link = 0;
@@ -5657,7 +5679,7 @@ static int omg_own_stream(const char *path) {
 /* Create one directory. 0 on success or if it is already there. */
 static int omg_os_mkdir(int at, const char *path) {
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return -1; }
     int rc = _wmkdir(w);
     free(w);
@@ -7438,7 +7460,7 @@ static Value omg_builtin_open_dir(Value path) {
     HANDLE folder = INVALID_HANDLE_VALUE;
     errno = omg_os_exists(at, full) ? ENOTDIR : ENOENT;
     if (omg_os_is_dir(at, full)) {
-        wchar_t *w = omg_os_wide(full);
+        wchar_t *w = omg_os_wide_path(full);
         if (w) folder = CreateFileW(w, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                                     FILE_FLAG_BACKUP_SEMANTICS | (at == OMG_HERE ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), NULL);
         free(w);
@@ -7633,7 +7655,7 @@ static Value omg_builtin_link_target(Value path) {
     int from;
     const char *full = omg_path_arg(path, &from, "link_target() expects a path string");
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(full);
+    wchar_t *w = omg_os_wide_path(full);
     HANDLE h = !w ? INVALID_HANDLE_VALUE
              : CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -7702,7 +7724,7 @@ static Value omg_builtin_make_link(Value target, Value path) {
     strcpy(whole + dir, to);
     DWORD flags = 2 | (omg_os_is_dir(OMG_HERE, whole) ? 1 : 0);   /* ..._ALLOW_UNPRIVILEGED_CREATE */
     free(whole);
-    wchar_t *wt = omg_os_wide(to), *w = omg_os_wide(full);
+    wchar_t *wt = omg_os_wide(to), *w = omg_os_wide_path(full);
     for (wchar_t *p = wt; p && *p; p++) if (*p == L'/') *p = L'\\';     /* a link knows only that */
     int ok = wt && w && CreateSymbolicLinkW(w, wt, flags);
     DWORD e = GetLastError();
@@ -7730,7 +7752,7 @@ static void omg_file_time(Value ms, const char *who, const char *expects) {
  * `follow` what a link leads to, but not in a folder. */
 static int omg_os_set_times(int at, const char *full, Value read, Value written, int follow) {
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(full);
+    wchar_t *w = omg_os_wide_path(full);
     HANDLE h = !w ? INVALID_HANDLE_VALUE
              : CreateFileW(w, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                            OPEN_EXISTING,
@@ -7828,7 +7850,7 @@ static Value omg_builtin_make_hard_link(Value old, Value path) {
     const char *was = omg_path_arg(old, &from, "make_hard_link() expects (old: str, new: str)");
     const char *full = omg_path_arg(path, &at, "make_hard_link() expects (old: str, new: str)");
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(was), *wn = omg_os_wide(full);
+    wchar_t *w = omg_os_wide_path(was), *wn = omg_os_wide_path(full);
     int ok = w && wn && CreateHardLinkW(wn, w, NULL);
     DWORD e = ok ? 0 : omg_place_why(full, GetLastError());
     free(w);
@@ -7868,7 +7890,7 @@ static Value omg_builtin_disk_space(Value path) {
     const char *full = omg_path_arg(path, &from, "disk_space() expects a path string");
     int64_t total, used, left, files = 0, files_left = 0, unit = 0;
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(full);
+    wchar_t *w = omg_os_wide_path(full);
     ULARGE_INTEGER mine, all, all_left;
     int ok = w != NULL;
     if (ok) {
@@ -8206,7 +8228,7 @@ static Value omg_builtin_read_dir(Value path) {
     if (flen > 0 && full[flen - 1] != '/' && full[flen - 1] != '\\') pattern[flen++] = '\\';
     pattern[flen++] = '*';
     pattern[flen] = 0;
-    wchar_t *wpattern = omg_os_wide(pattern);
+    wchar_t *wpattern = omg_os_wide_path(pattern);
     free(pattern);
     WIN32_FIND_DATAW fd;
     HANDLE find = wpattern ? FindFirstFileW(wpattern, &fd) : INVALID_HANDLE_VALUE;
@@ -8310,7 +8332,7 @@ static Value omg_remove(Value path, int dir) {
     const char *full = omg_path_arg(path, &at, dir ? "remove_dir() expects a path" : "file_remove() expects a path");
     if (!full[0]) omg_fail("FileError", ENOENT, "cannot remove");
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(full);
+    wchar_t *w = omg_os_wide_path(full);
     if (!w) {
         omg_panicf("FileError.NotFound", "cannot remove '%s': invalid path", full);
     }
@@ -8351,8 +8373,8 @@ static Value omg_builtin_file_rename(Value old_path, Value new_path) {
     const char *full_new = omg_path_arg(new_path, &new_at, "file_rename() expects (old_path, new_path)");
     if (!full_old[0] || !full_new[0]) omg_fail("FileError", ENOENT, "cannot rename");
 #ifdef _WIN32
-    wchar_t *wold = omg_os_wide(full_old);
-    wchar_t *wnew = omg_os_wide(full_new);
+    wchar_t *wold = omg_os_wide_path(full_old);
+    wchar_t *wnew = omg_os_wide_path(full_new);
     if (!wold || !wnew) {
         free(wold);
         free(wnew);
