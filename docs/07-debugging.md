@@ -111,14 +111,14 @@ disasm is usually the first place to look.
 
 ### Looking at a machine-code executable
 
-Every executable for Linux has the names of its procs in it: `gdb -p`
-shows who called whom in a program that hangs, `perf report` where the time
-goes, and `nm foo` lists them. Your procs are `omg:add` there, those of the
+Every executable for Linux and macOS has the names of its procs in it: `gdb -p`
+(`lldb -p` on macOS) shows who called whom in a program that hangs, `perf report` or
+Instruments where the time goes, and `nm foo` lists them. Your procs are `omg:add` there, those of the
 runtime `rt_add`. That is about 90 KB for `omg` itself, with its 2,300 procs;
 `strip foo` takes it away again.
 
 `omg --build --debug` (or `-g`) puts debug information into an
-executable for Linux, on x86-64 or ARM, and for Windows: which code belongs
+executable for Linux, macOS and Windows: which code belongs
 to which line, where the variables are, how to find the way back from any
 instruction, and for Windows the names of the procs too. The code is the same as without, and nothing of
 it is loaded when the program runs; the file is larger by about a third
@@ -180,8 +180,22 @@ a C program. A method is `break 'Dog.speak'`. The rest of what to know:
   nothing for certain; it is 1 to 3.5 times as slow. With `--debug` alone it is
   the code that would run without, so a variable can have an old value or none
   in it there.
-- For macOS there is no debug information yet, and `--target c` has
-  its own way: [below](#inspecting-generated-c).
+- On macOS the debugger is lldb, which comes with Apple's command line tools
+  (`xcode-select --install`), and what shows values as in the source is
+  [`scripts/lldb_omg.py`](../scripts/lldb_omg.py). The words are a little different,
+  and lldb works like this on Linux too:
+
+  ```
+  $ lldb -O "command script import scripts/lldb_omg.py" foo
+  (lldb) breakpoint set -n add
+  (lldb) run
+      frame #0: 0x0000000100001bbb foo`add(a=1, b=10) at foo.omg:18
+  -> 18           alloc sum := a + b
+  (lldb) bt
+  (lldb) frame variable
+  (lldb) target variable names
+  ```
+- `--target c` has its own way: [below](#inspecting-generated-c).
 
 `strace` is the quick one. An executable built by `omg` makes its
 system calls itself, so the trace is exactly what the runtime did:

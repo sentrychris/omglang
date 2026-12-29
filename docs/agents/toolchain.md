@@ -503,7 +503,8 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   `return` that goes on after a `finally`) are marked as such (`mg_asides`).
   gdb's picture of a value is in `value_types()`: a change to the
   objects' layout (`core.omg`) has to go there and into
-  `scripts/gdb-omg.py`.
+  `scripts/gdb-omg.py` and `scripts/lldb_omg.py`. In a program for macOS the sections are in
+  a segment without an address, `__DWARF` (`macho.omg`), as Go does it, and not in a file of their own beside it.
 - Managed values are two words (tag, payload). Tags:
   `T_INT 0, T_FLOAT 1, T_BOOL 2, T_NONE 3, T_UNSET 4`, heap tags from 8:
   `T_STR 8, T_LIST 9, T_DICT 10, T_CLOSURE 11, T_CELL 12, T_BYTES 13`.
