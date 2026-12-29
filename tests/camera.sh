@@ -31,7 +31,7 @@ cam_try() { timeout 60 "$WORK/camera_test" "$WORK/stand_in" "$1" > "$WORK/$1.txt
 cam_kinds=(webcam webcam:jpeg webcam:plain webcam:bulk webcam:old webcam:new webcam:strict webcam:narrow webcam:quick webcam:slow webcam:large webcam:large:jpeg webcam:shy
     webcam:infrared webcam:infrared:jpeg webcam:bulk:new:jpeg)
 cam_odd=(webcam:stays webcam:noend webcam:jpeg:noend webcam:bumpy webcam:jpeg:bumpy webcam:halts=12 webcam:bulk:halts=12 webcam:full=2)
-cam_ends=(webcam:full=5 webcam:busy webcam:silent webcam:mute webcam:dies=3 webcam:gone=3 webcam:gone=14)
+cam_ends=(webcam:full=5 webcam:busy webcam:silent webcam:mute webcam:hush=330 webcam:dies=3 webcam:gone=3 webcam:gone=14)
 for kind in "${cam_kinds[@]}" "${cam_odd[@]}" "${cam_ends[@]}"; do
     while [ "$(jobs -rp | wc -l)" -ge 6 ]; do wait -n; done
     cam_try "$kind" &
