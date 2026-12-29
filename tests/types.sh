@@ -46,7 +46,7 @@ assert_eq "what is outdated does not" 0 $?
 # tests use the rest of tools/ with other values than the programs do; the ones in
 # tests/process ask the system for what is wrong on purpose.
 types_work="$TMPDIR_TEST/check"
-for types_file in src/omg.omg tools/browser/browser.omg std/*.omg examples/*.omg tests/*/*_test.omg \
+for types_file in src/omg.omg tools/browser/browser.omg std/*.omg std/tls/*.omg examples/*.omg tests/*/*_test.omg \
     $(find tools -name '*.omg' -not -path 'tools/os/kernel/*' -exec grep -lE '^main\(' {} +); do
     # The last one is there to use what will go away.
     case "$types_file" in tests/process/* | tests/library/outdated_test.omg) continue ;; esac
