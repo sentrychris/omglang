@@ -1,0 +1,101 @@
+# Mail
+
+A mail program with a window, a command for the terminal, and everything below them: IMAP, SMTP, MIME.
+All of it is OMG. How somebody uses it is in the help: [Mail](../help/pages/en/programs/mail.md),
+[mail](../help/pages/en/commands/mail.md).
+
+```sh
+bin/omg --build tools/mail/mail.omg omg-mail        # the window
+bin/omg --build tools/browser/browser.omg omg-browser   # beside it, for mails that are designed as pages
+bin/omg --build tools/keys/keys.omg omg-keys        # beside it, to keep passwords
+ln -s omg-mail mail                                 # the command
+
+./omg-mail
+./omg-mail "mailto:ada@example.org?subject=Tea"
+./omg-mail letter.eml
+./mail -s "The backup is done" ada@example.org < report.txt
+```
+
+Linux and OMG OS. On Windows and macOS it was never tried.
+
+## Is it safe?
+
+- **Nobody outside of this project has checked its encryption.** TLS comes from
+  [the browser](../browser/README.md), and is as young as that. The program says so where an account is set up.
+- Every connection is encrypted before a password goes over it: TLS from the start, or `STARTTLS`, which has to
+  succeed. A server that offers no encryption is refused. What it says before the encryption begins is
+  thrown away, and it ends the connection when more of it comes than belongs there.
+- A server with a certificate that nobody knows is shown with its SHA-256. Whoever says yes says it for this
+  certificate only: another one is asked about again, with a stronger warning.
+- A password is in memory, or in the [keyring](../keys/README.md) when the user wants that. It is in no file of this
+  program, in no log and in no argument. Setting up an account shows the names of the servers before it sends the password there.
+- HTML is drawn by a page process of the browser, which has no rights ([ADR 49](../../docs/adr/0049-pages-without-rights.md)). It gets pictures that are in the
+  mail, and nothing else: what it wants from elsewhere is refused and counted. No script runs, and a link is only heard after a
+  click of the user. Where no browser is, a designed mail is not shown.
+- Files that can be programs are not opened from here. What is opened lies in a folder that only its owner can
+  look into, until the window closes.
+
+## The parts
+
+| | |
+| --- | --- |
+| [`mail.omg`](mail.omg) | the program: a window, a command, a postman or a helper, by its name and arguments |
+| [`window.omg`](window.omg), [`desk.omg`](desk.omg) | one window program for each user; the main window |
+| [`list.omg`](list.omg), [`reading.omg`](reading.omg), [`writing.omg`](writing.omg) | the list, a mail on show, a window to write in |
+| [`setup.omg`](setup.omg), [`asking.omg`](asking.omg) | setting up an account; passwords and certificates |
+| [`command.omg`](command.omg) | `mail` |
+| [`lib/message.omg`](lib/message.omg), [`lib/write.omg`](lib/write.omg) | reads and writes mails (RFC 5322, MIME) |
+| [`lib/line.omg`](lib/line.omg), [`lib/imap.omg`](lib/imap.omg), [`lib/smtp.omg`](lib/smtp.omg) | the connection, and what is said over it |
+| [`lib/guess.omg`](lib/guess.omg), [`lib/attempt.omg`](lib/attempt.omg) | which servers an address has; trying them in a process beside the window |
+| [`lib/store.omg`](lib/store.omg), [`lib/accounts.omg`](lib/accounts.omg) | mails and accounts on the disk |
+| [`lib/post.omg`](lib/post.omg) | the postman |
+| [`lib/sight.omg`](lib/sight.omg) | a mail in HTML, by a process without rights |
+| [`lib/hand.omg`](lib/hand.omg), [`lib/outbox.omg`](lib/outbox.omg) | for other programs that have a mail to send |
+
+### The postman
+
+For each account there is one process that talks to the servers, `omg-mail --post ID`. Windows and commands
+start it when it is not there, and talk to it through a socket in the folder of the account. It holds the password, and
+goes three seconds after the last one who listened, when nothing is left to send.
+
+Everybody else reads what is on the disk, and never waits for a server. What the user does with a mail is changed
+there at once and written down in `todo`; the postman tells the server when he can, also days later. Two
+programs can change the same files at the same time ([`tools/lib/keep.omg`](../lib/keep.omg)).
+
+He asks servers for what is new in the way they know: `IDLE` for the inbox, `CONDSTORE` for marks,
+or by looking through the last 5,000 when they know neither. Folders are found by `SPECIAL-USE`, or by their usual names.
+
+A mail that was handed over when the connection broke is not sent again: nobody can know whether the server has it. It
+says so, and the user decides.
+
+### Where it all is
+
+- `~/.config/omg/mail.toml`: the accounts, without passwords
+- `~/.config/omg/certificates.toml`: certificates that somebody has said yes to, as for printers
+- `~/.local/share/omg/mail/ID/`: the mails, as [`lib/store.omg`](lib/store.omg) describes it. The server has all of it, except `todo`, `out`
+  and `writing`: what is not told or sent yet, and what is being written
+
+### Which servers an address has
+
+[`lib/guess.omg`](lib/guess.omg) knows a few large providers. For others it asks the domain of the address, and nobody else: the
+file that Thunderbird uses (`autoconfig`, only over HTTPS, and without the address in the question), then
+SRV records (RFC 6186), then `imap.` and `smtp.` in front of it. There is no list of all providers at a third place that
+would learn who has a mailbox where.
+
+## What is not there
+
+- OAuth 2. Outlook.com lets nobody in without it, Google only with an app password. A program has to be registered
+  with the provider for it, which a person has to do
+- PGP and S/MIME: such mails say that they are encrypted or signed, and no more
+- Rules and filters, POP3, several addresses for one account, writing in HTML
+- A text that is looked for on this computer only: the server searches in texts
+- Invitations are found (`message.content(m).dates`) and can be sent (`lib/hand.omg`)
+
+## Tests
+
+`tests/run.sh mail` (45 s), with a server that is made up ([`tests/mail/server.py`](../../tests/mail/server.py)). It can leave out what servers
+need not know, and it can misbehave in nine ways. Python's `email` package reads what is
+written here and the other way round.
+
+By hand it was also tried with Dovecot 2.3 and Postfix 3.8 on this machine. **It has never been near an account with a
+real provider**, so what is said about them above comes from their help pages.
