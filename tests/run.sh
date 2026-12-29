@@ -104,6 +104,7 @@ BESIDE=(
     keys
     lang
     mail
+    calendar
     installer
     sticks
     backup
