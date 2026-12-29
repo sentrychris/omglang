@@ -1,4 +1,4 @@
-<!-- Translated from English page 7dcbaa66. -->
+<!-- Translated from English page 8c1bbcd8. -->
 
 # Documentos
 
@@ -17,7 +17,8 @@ todas partes.
 - `Alt+Left`: vuelve adonde estaba antes de seguir un enlace
 - `F5`: una presentación, una página tras otra en toda la pantalla; `Escape` la termina
 - `Ctrl+P`: lo imprime, vea [Imprimir](print.md)
-- `Ctrl+S`: guarda lo que ha rellenado; `Ctrl+Shift+S` guarda una copia
+- `Ctrl+H`, `Ctrl+U`, `Ctrl+K`: resalta las palabras que ha marcado, las subraya, las tacha
+- `Ctrl+S`: guarda lo que ha rellenado o escrito; `Ctrl+Shift+S` guarda una copia
 
 Cada documento se abre en la página donde lo dejó. Cuando cambia su archivo, la ventana muestra el
 nuevo.
@@ -32,12 +33,37 @@ Donde puede rellenar algo, la página es azul claro. Haga clic allí, o vaya de 
 Nada está en el archivo hasta que lo guarda. La ventana pregunta antes de cerrarse con algo sin
 guardar. También puede imprimir un formulario sin guardarlo.
 
-Las sumas no se calculan: rellénelas usted. Un botón que envía un formulario por internet no hace nada
-aquí. Guarde el formulario y envíe el archivo.
+Los números y las fechas se ven como quiere el autor. Escríbalos como prefiera: la ventana dice qué está
+mal cuando no puede leer uno. Las sumas habituales se calculan mientras escribe. Cuando un formulario
+tiene otras, la ventana dice que tiene que rellenarlas usted.
+
+Un botón que envía un formulario por internet no hace nada aquí. Guarde el formulario y envíe el archivo.
 
 Si alguien ha firmado el documento, la ventana pregunta antes del primer cambio, porque después la
 firma quizá ya no valga. Algunos autores no permiten que se rellenen sus formularios; la ventana lo
 dice.
+
+## Notas
+
+Marque palabras con el ratón y pulse `Ctrl+H`. El botón con el lápiz tiene más: una hoja con una nota,
+palabras que escribe en la página, y dibujar. También cambia los colores. Haga clic en una nota para
+elegirla, y pulse `Enter` para leerla o `Delete` para quitarla.
+
+A un lado hay una lista de todas las notas. Se conservan en el documento cuando lo guarda, así que los
+demás también las ven.
+
+## Firmar
+
+«Firmar…» en el menú «Archivo» pone su firma en el documento. Haga clic donde va, o pulse `Enter`. La
+primera vez crea su firma: un nombre y una contraseña. Si una autoridad le ha dado una como archivo
+(`.p12` o `.pfx`), use esa. Guarde una copia de ella, y la contraseña: nadie se las puede devolver.
+
+Cuando alguien ha firmado un documento, una línea sobre la página dice quién, y si la firma es correcta.
+Detrás de «Firmas…» ve cuándo se firmó, qué se cambió después, y el documento como era entonces.
+
+Cualquiera puede escribir cualquier nombre en una firma. Cada firma tiene un número: pídaselo a la
+persona, por teléfono por ejemplo, y compare los dos. Diga después que conoce esa firma. No se comprueba
+si alguien ha retirado la suya.
 
 ## Seguro de abrir
 
@@ -47,7 +73,8 @@ una pregunta que muestra su dirección.
 
 ## Lo que aún no sabe hacer
 
-No escribe notas, y no puede firmar.
+No cambia lo que hay en las páginas, ni qué páginas hay. No se puede firmar con claves que están en
+tarjetas.
 
 En un terminal, [pdftotext](../commands/pdftotext.md) escribe el texto de un documento,
 [pdfinfo](../commands/pdfinfo.md) dice qué se sabe de él, y [pdftoppm](../commands/pdftoppm.md) hace
