@@ -108,7 +108,10 @@ weeks, after an update, or when the battery runs empty while it writes.
   on the older way, and the log says `goes on without UASP`.
 - Webcams: only tried with [imitated ones](../../tests/camera/README.md). `camera show` says what
   one can do. Cameras that are not on USB (Intel's IPU6) have no driver.
-- No driver at all: Bluetooth, volumes of a RAID, sound over HDMI, sound over USB on EHCI, OHCI and UHCI.
+- Sound, microphones and webcams on EHCI, OHCI and UHCI: tried in QEMU with imitated devices, and
+  behind a translating hub only with the imitation above. If sound has gaps there, begin with the
+  times in `ei_hub_has_time` and the eighths in `ei_split_mask`.
+- No driver at all: Bluetooth, volumes of a RAID, sound over HDMI.
 
 ## Rules that are easy to break
 
@@ -132,6 +135,8 @@ weeks, after an update, or when the battery runs empty while it writes.
   how `usb.omg` uses rings has to hold in `usb_old.omg`; `tests/os/usb_old.omg` says so.
   What to look for there: a place in a ring that is used again while the controller may still read
   it, and packets that a hub or a half-done piece still holds when a transfer is stopped.
+- The names in `listed_all()` can have a mark in front of the slash, also a letter. Lists without
+  such marks are read with `word_next`, never with `listed_next`.
 - Do not commit cryptsetup's test disks (GPL) or programs of Ubuntu that the checks by hand use.
 
 - Cameras and phones: never believe the number of a file after an error or after a card was changed.
@@ -257,8 +262,7 @@ should be checked. The kernel says so only in its messages.
    from the stick on other PCs.
 2. Touchpads of other makers. Scrolling to the sides and the page in the settings are written and
    were tried with imitated touchpads only: ask how they do on the first laptop.
-3. Sound over USB on the older controllers (transfers that keep time: `eh_open` and the others
-   refuse kind 1), and interrupts for them instead of asking a hundred times a second.
+3. Interrupts for the older USB controllers, instead of asking a hundred times a second.
 4. Updates from the network. A real VMD: the first laptop has one, switched off in
    its settings. A [stick for a try](../../tools/os/stick/README.md) writes nothing to the disks, so it
    can say what the driver finds there with VMD switched on.
