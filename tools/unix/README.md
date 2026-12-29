@@ -93,8 +93,10 @@ mistake, never ignored.
 | `patch` | `-p COUNT -R -N -d DIR -i PATCH -b -z ENDING -E -f -t -l -s -F LINES -o FILE -r FILE`, `--dry-run`, `--no-backup-if-mismatch`, `--binary` | Reads what `diff`, `diff -u`, `diff -c` and `git diff` write, but not the scripts of `diff -e` |
 | `pathchk` | `-p -P`, `--portability` | |
 | `pdfinfo` | `-f PAGE -l PAGE -box -meta -custom -isodates -rawdates -dests -url -enc UTF-8 -opw PASSWORD -upw PASSWORD` | As Poppler's. What each document says of itself, its paper and its lock |
+| `pdfseparate` | `-f PAGE -l PAGE -opw PASSWORD -upw PASSWORD` | As Poppler's, with the passwords besides. A document of each page |
 | `pdftoppm` | `-f PAGE -l PAGE -o -e -singlefile -r NUMBER -scale-to NUMBER -scale-to-x NUMBER -scale-to-y NUMBER -x -y -W -H NUMBER -sz NUMBER -cropbox -mono -gray -png -sep SIGN -forcenum -opw PASSWORD -upw PASSWORD -q` | As Poppler's. Pages as pictures: PPM, PGM, PBM or PNG |
 | `pdftotext` | `-f PAGE -l PAGE -r NUMBER -x -y -W -H NUMBER -layout -raw -nopgbrk -eol KIND -enc UTF-8 -cropbox -opw PASSWORD -upw PASSWORD -q` | As Poppler's. The text in the order in which it is read, or with `-layout` as it lies on the page. See [documents](#documents) |
+| `pdfunite` | `-opw PASSWORD -upw PASSWORD` | As Poppler's, with the passwords besides. One document of several. See [documents](#documents) |
 | `pgrep`, `pkill` | `-c -f -i -l -n -o -v -x -a -d TEXT -u USERS -P PARENTS -g GROUPS`; the signal for `pkill` | |
 | `ping` | `-c COUNT -i SECONDS -s BYTES -t HOPS -w SECONDS -W SECONDS -I ADDRESS -M do -p PATTERN -a -D -n -O -q -4 -6` | See [the network](#the-network) |
 | `poweroff`, `reboot` | | They ask [`/bin/init`](../init/) |
@@ -266,9 +268,9 @@ still 150 MB in a second.
 
 ## Documents
 
-`pdftotext`, `pdfinfo` and `pdftoppm` take the options of Poppler's
-commands and share one program, which looks at the name it was started
-with. [`tools/pdf`](../pdf/README.md) does the work.
+`pdftotext`, `pdfinfo`, `pdftoppm`, `pdfunite` and `pdfseparate` take the
+options of Poppler's commands and share one program, which looks at the name
+it was started with. [`tools/pdf`](../pdf/README.md) does the work.
 
 They were compared with Poppler 24.02 on documents with which other
 readers are tested. `pdfinfo` prints exactly the same for 1,521 of 1,602
@@ -276,6 +278,14 @@ of them. Text and pictures cannot be the same to the last blank and
 pixel: where a column or a paragraph ends is a matter of opinion, and
 Poppler, for example, puts an empty line between some paragraphs where
 `pdftotext` here does not.
+
+`pdfunite` and `pdfseparate` give the same pages with the same text. What
+they keep besides is more: the table of contents, title, forms, layers, files
+that are attached and what is said about paragraphs, each only as far as it
+belongs to the pages. Of a tagged document with 1,096 pages (29 MB, 91,589
+objects) `pdfseparate` makes a page in 0.47 seconds, where Poppler's takes
+0.40, and its file has 0.16 MB instead of 4.8 (100 pages, 2026-12-29). Eight
+documents of 137 pages are joined in 6.7 seconds.
 
 Whatever is not in the table above is not there: `-bbox`, `-tsv` and
 `-htmlmeta` of `pdftotext`, `-struct` and `-js` of `pdfinfo`, JPEG, TIFF and
