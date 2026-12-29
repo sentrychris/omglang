@@ -12,7 +12,7 @@ mkdir -p "$out"
 parts=$(sed -n 's/^alloc DEFAULT_KERNEL_PARTS := \[\(.*\)\]$/\1/p' "$root/tools/os/build_os.omg" | tr -d '",')
 shared=() own=()
 for p in $parts; do shared+=("$root/tools/os/kernel/$p.omg"); done
-for p in layout cpu cores vmm board h700 last heat lcd codec pad sdmmc calls signals debug disk main; do own+=("$here/$p.omg"); done
+for p in layout cpu cores vmm board h700 last heat lcd codec pad sdmmc calls signals debug copy disk main; do own+=("$here/$p.omg"); done
 if [ ! -x "$out/join" ] || [ "$here/join.omg" -nt "$out/join" ] || [ "$root/src/backends/raw-c.omg" -nt "$out/join" ]; then
     "$omg" --build "$here/join.omg" "$out/join"
 fi

@@ -372,6 +372,7 @@ isr_common:
 /* === For __icall ======================================================== */
 
         .globl  arm_cmpxchg32, arm_fpu_save, arm_fpu_load, arm_smc, arm_debug_load
+        .globl  arm_copy_from, arm_copy_to, arm_copy_failed
 
 /* (at, old, new): what was there */
 arm_cmpxchg32:
@@ -407,6 +408,62 @@ arm_debug_load:
         .endr
 2:      isb
         mov     x0, xzr
+        ret
+
+/* (to, from, how many bytes): from a program's memory, and to it. 0, or 1 when it had to
+ * stop. A page fault in here ends at arm_copy_failed when there is no such page: copy.omg. */
+        .macro  copies name, from, to
+\name:
+        subs    x2, x2, #64
+        b.lo    2f
+1:      \from   x3, [x1]
+        \from   x4, [x1, #8]
+        \from   x5, [x1, #16]
+        \from   x6, [x1, #24]
+        \from   x7, [x1, #32]
+        \from   x8, [x1, #40]
+        \from   x9, [x1, #48]
+        \from   x10, [x1, #56]
+        \to     x3, [x0]
+        \to     x4, [x0, #8]
+        \to     x5, [x0, #16]
+        \to     x6, [x0, #24]
+        \to     x7, [x0, #32]
+        \to     x8, [x0, #40]
+        \to     x9, [x0, #48]
+        \to     x10, [x0, #56]
+        add     x1, x1, #64
+        add     x0, x0, #64
+        subs    x2, x2, #64
+        b.hs    1b
+2:      adds    x2, x2, #56                     /* now it is how many are left, less 8 */
+        b.lt    4f
+3:      \from   x3, [x1]
+        \to     x3, [x0]
+        add     x1, x1, #8
+        add     x0, x0, #8
+        subs    x2, x2, #8
+        b.ge    3b
+4:      tbz     x2, #2, 5f
+        \from   w3, [x1]
+        \to     w3, [x0]
+        add     x1, x1, #4
+        add     x0, x0, #4
+5:      tbz     x2, #1, 6f
+        \from\()h w3, [x1]
+        \to\()h w3, [x0]
+        add     x1, x1, #2
+        add     x0, x0, #2
+6:      tbz     x2, #0, 7f
+        \from\()b w3, [x1]
+        \to\()b w3, [x0]
+7:      mov     x0, xzr
+        ret
+        .endm
+        copies  arm_copy_from, ldtr, str
+        copies  arm_copy_to, ldr, sttr
+arm_copy_failed:
+        mov     x0, #1
         ret
 
         .arch_extension fp
