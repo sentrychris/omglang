@@ -1,0 +1,188 @@
+;;;omg
+
+# tools/browser/link.omg
+#
+# How the two parts of the browser talk: the one that has the window, the
+# network and the files (browser.omg), and one for each page, which has
+# nothing (page.omg). Between them are two pipes. A message is any value of
+# OMG (value_to_bytes), here always a list with its name first, and goes
+# over as eight bytes that say how long it is and then its bytes.
+#
+# Nobody has to believe the other side. What is longer than MOST, or is no
+# message at all, closes the link, and so does the end of the other program.
+
+alloc MOST := 400_000_000            # bytes of one message
+alloc CHUNK := 1_048_576
+alloc AT_ONCE := 32_000_000          # that take() reads before it lets others go on
+
+class Link {
+    # Handles to read from and to write to. They must not wait (tcp_nonblocking)
+    # if send() is not to: then what has no room goes with flush().
+    proc init(from, to) {
+        self.from := from
+        self.to := to
+        self.open := true
+        self.why := ""               # it was closed because of that, "" when the other side has ended
+        self.out := []               # what is still to be written,
+        self.done := 0               # and how much of the first of that is gone
+        self.head := bytes_repeat(0, 8)
+        self.body := none            # what is coming, `size` bytes, of which `got` are here
+        self.size := 0
+        self.got := 0
+    }
+
+    proc send(message) {
+        if not self.open { return false }
+        alloc b := value_to_bytes(message)
+        alloc head := bytes_repeat(0, 8)
+        for i in 0..8 { head[i] := (length(b) >> 8 * i) & 255 }
+        append(self.out, head)
+        append(self.out, b)
+        return self.flush()
+    }
+
+    # Write what there is room for. False when some is left.
+    proc flush() {
+        loop self.open and length(self.out) > 0 {
+            alloc n := 0
+            try {
+                n := tcp_write(self.to, self.out[0], self.done)
+            } except e {
+                self.end("")
+                return true
+            }
+            if n <= 0 { return false }
+            self.done += n
+            if self.done >= length(self.out[0]) {
+                list_pop(self.out, 0)
+                self.done := 0
+            }
+        }
+        return true
+    }
+
+    # The messages that have come, without waiting for more.
+    proc take() {
+        alloc out := []
+        alloc much := 0
+        loop self.open and much < AT_ONCE and length(tcp_poll([self.from], [], 0)[0]) > 0 {
+            alloc b := to_bytes([])
+            try { b := tcp_read(self.from, CHUNK) } except e { }
+            if length(b) == 0 {
+                self.end("")
+                break
+            }
+            much += length(b)
+            self.feed(b, out)
+        }
+        return out
+    }
+
+    proc feed(b, out) {
+        alloc at := 0
+        loop at < length(b) and self.open {
+            if self.body == none {
+                self.head[self.got] := b[at]
+                at += 1
+                self.got += 1
+                if self.got < 8 { continue }
+                self.size := 0
+                for i in 0..8 { self.size += self.head[i] << 8 * i }
+                self.got := 0
+                if self.size < 1 or self.size > MOST {
+                    self.end("a message of this length makes no sense")
+                    break
+                }
+                # (who only says that much is coming gets no memory for it)
+                self.body := bytes_repeat(0, self.size < CHUNK ? self.size : CHUNK)
+            }
+            alloc n := self.size - self.got
+            if n > length(b) - at { n := length(b) - at }
+            if self.got + n > length(self.body) {
+                alloc room := 2 * length(self.body)
+                if room < self.got + n { room := self.got + n }
+                if room > self.size { room := self.size }
+                alloc more := bytes_repeat(0, room)
+                bytes_copy(self.body, 0, more, 0, self.got)
+                self.body := more
+            }
+            bytes_copy(b, at, self.body, self.got, n)
+            at += n
+            self.got += n
+            if self.got == self.size {
+                alloc message := none
+                try { message := bytes_to_value(self.body) } except e { }
+                self.body := none
+                self.got := 0
+                if type_of(message) != 5 or length(message) == 0 or type_of(message[0]) != 4 {
+                    self.end("this is no message")
+                } else {
+                    append(out, message)
+                }
+            }
+        }
+        return none
+    }
+
+    # Wait until something comes, `ms` at most.
+    proc wait(ms) {
+        if self.open { tcp_poll([self.from], length(self.out) > 0 ? [self.to] : [], ms) }
+        return none
+    }
+
+    # Is there something that has not gone yet?
+    proc is_full() { return self.open and length(self.out) > 0 }
+
+    # Nothing of it is needed any more.
+    proc close() {
+        for h in self.from == self.to ? [self.from] : [self.from, self.to] {
+            try { tcp_close(h) } except e { }
+        }
+        return none
+    }
+
+    proc end(why) {
+        self.open := false
+        self.why := why
+        self.out := []
+        self.body := none
+        return none
+    }
+}
+
+# What has come, against what it is to look like: one letter for each thing
+# after the name. s a string, i a whole number, n any number, b true or
+# false, x bytes, l a list, d a dict; with ? behind it, it can be none.
+proc looks(message, shape) {
+    alloc at := 1
+    alloc i := 0
+    loop i < length(shape) {
+        alloc free := i + 1 < length(shape) and shape[i + 1] == "?"
+        if at >= length(message) { return false }
+        if not (free and message[at] == none) and not is_a(message[at], shape[i]) { return false }
+        at += 1
+        i += free ? 2 : 1
+    }
+    return at == length(message)
+}
+
+proc is_a(v, letter) {
+    alloc t := type_of(v)
+    match letter {
+        case "s" { return t == 4 }
+        case "i" { return t == 2 }
+        case "n" { return t == 2 or t == 3 and v == v and v - v == 0 }
+        case "b" { return t == 1 }
+        case "x" { return is_bytes(v) }
+        case "l" { return t == 5 }
+        case "d" { return t == 6 }
+        else { return false }
+    }
+}
+
+# Is it a byte list, and not another one?
+proc is_bytes(v) {
+    if type_of(v) != 5 { return false }
+    try { bytes_copy(v, 0, bytes_repeat(0, 1), 0, length(v) == 0 ? 0 : 1) } except e { return false }
+    return true
+}
