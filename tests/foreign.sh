@@ -191,9 +191,10 @@ or only of the first: true
 the last of them is damaged: nothing, not the newest
 in the middle: This disk was not ejected on the Mac, and its journal cannot be used. The latest changes are missing here." \
     "$("$FG_W/test" hfs "$FG_W/hfs.img" "$FG_W/hfs-crash.img" 2>&1 | tr -d '\r')"
-assert_eq "what Apple's own program has packed is unpacked" "158 bytes: true, and one more: damaged: compressed data
+assert_eq "what Apple's own program has packed is unpacked, and what is rare in the way of Windows" "158 bytes: true, and one more: damaged: compressed data
 53 bytes: true, and one more: damaged: compressed data
-183 bytes: true, and one more: damaged: compressed data" "$("$FG_W/test" unpacked 2>&1 | tr -d '\r')"
+183 bytes: true, and one more: damaged: compressed data
+hello world, and one more: damaged: compressed data" "$("$FG_W/test" unpacked 2>&1 | tr -d '\r')"
 assert_eq "what is wrong or strange on an NTFS" "notes: 0
 Windows is only asleep or was not shut down properly
 closed: 0
@@ -389,6 +390,18 @@ assert_eq "--look says what it is" '{"kind":"ext4","label":"Linux files"' "$(fg_
 assert_eq "--list shows a directory" "             4  tiny" "$(fg_mount --list "$FG_W/ntfs.img" | grep ' tiny$')"
 fg_mount --get "$FG_W/ntfs.img" packed/numbers "$FG_W/numbers"
 assert_eq "--get copies a compressed file" "$(seq 15000 | cksum)" "$(cksum < "$FG_W/numbers")"
+# Files that Windows Server 2025 has packed in the four ways of its own programs (tests/foreign/windows.ps1 -Packed).
+gzip -dc "$FG_DISKS/packed.img.gz" > "$FG_W/packed.img"
+assert_eq "an NTFS with files that Windows packed as its own programs: every file is the same" "" \
+    "$("$FG_W/ntfs" tree "$FG_W/packed.img" 2>&1 | tr -d '\r' | grep -v '^/System Volume Information\|^/\$RECYCLE.BIN' | LC_ALL=C sort | diff "$FG_DISKS/packed.txt" - 2>&1 | head -8)"
+assert_eq "all four ways are there" "4096: 8, 8192: 9, 16384: 9, 32768: 8" "$("$FG_W/ntfs" ways "$FG_W/packed.img" | tr -d '\r')"
+assert_eq "pieces of such a file, in any order, are those of the whole" "the same" "$("$FG_W/test" pieces "$FG_W/packed.img" 1 3000 2>&1 | tr -d '\r')"
+assert_eq "damage in one gives only errors" "only errors" "$("$FG_W/test" change "$FG_W/packed.img" "${OMG_FOREIGN_SEED:-1}" "${OMG_FOREIGN_TIMES:-300}" 2>&1 | tr -d '\r')"
+cp "$FG_W/packed.img" "$FG_W/packed-write.img"
+assert_eq "such files are unpacked before they are changed" "300 changes, all is well" \
+    "$("$FG_W/ntfs" random "$FG_W/packed-write.img" "${OMG_FOREIGN_SEED:-1}" 300 2>&1 | tail -1 | cut -d: -f1), $("$FG_W/ntfs" check "$FG_W/packed-write.img" 2>&1 | head -3 | tr -d '\r')"
+cp "$FG_W/packed.img" "$FG_W/packed-write.img"
+assert_eq "and damage there gives errors and nothing worse" "changes and errors" "$("$FG_W/ntfs" hurt "$FG_W/packed-write.img" "${OMG_FOREIGN_SEED:-1}" "${OMG_FOREIGN_TIMES:-300}" 2>&1 | tr -d '\r')"
 assert_eq "a name that is not there" "omg-mount: there is no a/nothing" "$(fg_mount --get "$FG_W/ntfs.img" a/nothing "$FG_W/nothing")"
 echo "as before" > "$FG_W/copy"
 for fg_what in packed short linux; do
