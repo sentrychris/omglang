@@ -38,6 +38,7 @@ fg_what() {
         clusters) echo "the same with checksums, and with clusters of blocks" ;;
         btrfs) echo "a btrfs with subvolumes, a snapshot and packed files" ;;
         btrfs-old) echo "a btrfs with everything twice, small nodes and other sums" ;;
+        btrfs-crash) echo "a btrfs after a crash, with what programs had saved in its logs" ;;
         xfs) echo "an XFS as Linux makes it today" ;;
         xfs-crash) echo "an XFS after a crash, with changes that are only in its log" ;;
         xfs-old) echo "the same of the kind from before 2014, without checksums" ;;
@@ -50,7 +51,7 @@ fg_what() {
         exfat-4k) echo "an exFAT on a disk with sectors of 4096 bytes" ;;
     esac
 }
-FG_ALL="ext4 inline ext2 crash clusters btrfs btrfs-old xfs xfs-crash xfs-old ntfs asleep fat12 fat16 fat32 exfat exfat-4k"
+FG_ALL="ext4 inline ext2 crash clusters btrfs btrfs-old btrfs-crash xfs xfs-crash xfs-old ntfs asleep fat12 fat16 fat32 exfat exfat-4k"
 for fg_name in $FG_ALL; do
     gzip -dc "$FG_DISKS/$fg_name.img.gz" > "$FG_W/$fg_name.img"
     "$FG_W/test" list "$FG_W/$fg_name.img" 2>&1 | tr -d '\r' > "$FG_W/$fg_name.got" &
@@ -304,11 +305,11 @@ wait
 for fg_name in $FG_ALL bit-open; do
     assert_eq "$fg_name: a damaged disk gives only errors" "only errors" "$(tr -d '\r' < "$FG_W/$fg_name.changed")"
 done
-for fg_name in btrfs btrfs-old; do
+for fg_name in btrfs btrfs-old btrfs-crash; do
     "$FG_W/test" nodes "$FG_W/$fg_name.img" "${OMG_FOREIGN_SEED:-1}" "${OMG_FOREIGN_TIMES:-300}" > "$FG_W/$fg_name.nodes" 2>&1 &
 done
 wait
-for fg_name in btrfs btrfs-old; do
+for fg_name in btrfs btrfs-old btrfs-crash; do
     assert_eq "$fg_name: wrong trees with sums that are right" "only errors" "$(tr -d '\r' < "$FG_W/$fg_name.nodes")"
 done
 for fg_name in xfs xfs-crash; do
@@ -445,7 +446,7 @@ fg_gone() {
     return 1
 }
 
-for fg_name in ext4 crash btrfs xfs-crash asleep; do
+for fg_name in ext4 crash btrfs btrfs-crash xfs-crash asleep; do
     fg_said=$($fg_root "$FG_W/omg-mount" "$FG_W/$fg_name.img" "$fg_dir" 2>&1)
     assert_eq "$fg_name is mounted" "$([ "$fg_name" = asleep ] && echo "Windows is only asleep" || :)" "${fg_said%%,*}"
     # Links of Windows are where the disk is. The kernel counts the length of a link itself.
