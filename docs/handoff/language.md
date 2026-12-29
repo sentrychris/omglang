@@ -94,6 +94,13 @@ repository as the one without, and says nothing new about damaged ones. Rules th
 
 omg became 327 kB smaller (4.6 %) and as fast as before.
 
+L61. [Decision 75](../adr/0075-types-for-whole-programs.md) is built in steps; the first is `type NAME := TYPE`,
+`proc(Int): Int` as a type, and types of names in patterns, `for` and comprehensions. The compiler puts what a name
+means into the bytecode (`cc_opened`), and an `EXPECT` tests it, so no runtime knows of names. `cc_file_types` has the types of
+each file from the start, and of a file that is imported before it is compiled, because files may import each other.
+A node of a type holds `[kinds, names, items, values, text, line, proc, file]`. `src/types.omg` and `src/flow.omg` keep the words
+that were written (`must be Pet`) beside what they mean. A comprehension says what is in it only where it stands.
+
 `tools/lib` has them too, for what 35 suites give its procs. Where a list of bytes is asked for, the
 type is `[Int]`, because plain lists of numbers work as well. Loops that are worth it take `Bytes`
 and are handed one: `_bytes` in `deflate.omg`. That and the types made gzip 19 % faster, md5sum 12 %
