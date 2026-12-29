@@ -3407,14 +3407,14 @@ function omg_co_going(c, how) {
 function omg_go_run(c, value = null) { return omg_co_going(c, omg_co_start(omg_co_of(c, 'co_run'), value, null, false)); }
 function omg_go_fail(c, text) { return omg_co_going(c, omg_co_start(omg_co_of(c, 'co_fail'), null, omg_co_failing(text), false)); }
 
-function omg_co_value(c) {
+function omg_co_value(c, more = '') {
     omg_co_of(c, 'co_value');
     if (c.state === OMG_CO_RUNS) omg_panic('RuntimeError', 'this coroutine runs, and has no value yet');
     if (c.state !== OMG_CO_FAILED) return c.value;
-    const e = omg_whole_error(c.value);
+    const e = omg_whole_error(c.value + more);
     if (c.trail !== null) {
         e.trail = [[omg_place, omg_frame_name(omg_depth)], ...c.trail];
-        omg_trail_text = c.value;
+        omg_trail_text = c.value + more;
     }
     throw e;
 }

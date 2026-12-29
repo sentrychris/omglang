@@ -12744,12 +12744,18 @@ static Value omg_builtin_co_fail(Value of, Value text) {
     return omg_co_run(c, omg_none(), text.v.s);
 }
 
-static Value omg_builtin_co_value(Value of) {
+static Value omg_builtin_co_value_2(Value of, Value more) {
     OmgCo *c = omg_co_of(of, "co_value");
     Value v = c->holds[OMG_CO_VALUE];
     if (c->state == OMG_CO_RUNS) omg_panic("RuntimeError", "this coroutine runs, and has no value yet");
+    if (more.tag != OMG_STR && more.tag != OMG_NONE) omg_panic("TypeError", "co_value() expects a string");
     omg_inc(v);
     if (c->state == OMG_CO_FAILED) {
+        if (more.tag == OMG_STR) {
+            Value whole = omg_str_concat(v, more);
+            omg_dec(v);
+            v = whole;
+        }
         if (c->trail.tag == OMG_BYTES) {
             omg_builtin_error_trail_back(v, c->trail);
             omg_again = OMG_AGAIN_HERE;
@@ -12758,6 +12764,7 @@ static Value omg_builtin_co_value(Value of) {
     }
     return v;
 }
+static Value omg_builtin_co_value_1(Value of) { return omg_builtin_co_value_2(of, omg_none()); }
 
 /* After standing still: the error that is to be raised here, or the value that co_run()
  * was given. Whoever waited takes over its count. */
@@ -12891,7 +12898,8 @@ static Value omg_co_none(const char *what) { omg_panicf("TypeError", "%s() expec
 static Value omg_builtin_co_run_1(Value c) { (void)c; return omg_co_none("co_run"); }
 static Value omg_builtin_co_run_2(Value c, Value v) { (void)c; (void)v; return omg_co_none("co_run"); }
 static Value omg_builtin_co_fail(Value c, Value t) { (void)c; (void)t; return omg_co_none("co_fail"); }
-static Value omg_builtin_co_value(Value c) { (void)c; return omg_co_none("co_value"); }
+static Value omg_builtin_co_value_1(Value c) { (void)c; return omg_co_none("co_value"); }
+static Value omg_builtin_co_value_2(Value c, Value v) { (void)c; (void)v; return omg_co_none("co_value"); }
 static Value omg_builtin_co_rest(Value v) { (void)v; omg_panic("RuntimeError", "co_rest() outside of a coroutine"); }
 static Value omg_builtin_co_wait(Value v) { (void)v; omg_panic("RuntimeError", "co_wait() outside of a task"); }
 static Value omg_builtin_co_ready(Value v) { (void)v; omg_panic("RuntimeError", "co_ready() without tasks"); }
@@ -12918,7 +12926,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "bytes_shared") == 0) return omg_builtin_bytes_shared(a[0]);
         if (strcmp(n, "co_make") == 0) return omg_builtin_co_make_1(a[0]);
         if (strcmp(n, "co_run") == 0) return omg_builtin_co_run_1(a[0]);
-        if (strcmp(n, "co_value") == 0) return omg_builtin_co_value(a[0]);
+        if (strcmp(n, "co_value") == 0) return omg_builtin_co_value_1(a[0]);
         if (strcmp(n, "co_rest") == 0) return omg_builtin_co_rest(a[0]);
         if (strcmp(n, "co_wait") == 0) return omg_builtin_co_wait(a[0]);
         if (strcmp(n, "co_ready") == 0) return omg_builtin_co_ready(a[0]);
@@ -13091,6 +13099,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "ffi_callback") == 0)  return omg_builtin_ffi_callback(a[0], a[1]);
         if (strcmp(n, "co_make") == 0) return omg_builtin_co_make_2(a[0], a[1]);
         if (strcmp(n, "co_run") == 0) return omg_builtin_co_run_2(a[0], a[1]);
+        if (strcmp(n, "co_value") == 0) return omg_builtin_co_value_2(a[0], a[1]);
         if (strcmp(n, "co_fail") == 0) return omg_builtin_co_fail(a[0], a[1]);
     }
     if (argc == 3) {
