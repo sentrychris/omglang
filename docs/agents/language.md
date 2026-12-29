@@ -737,8 +737,9 @@ These pages are made from the comments in `std/`
 - `traceback()` in an `except` block gives where the error came from: "Traceback
   (most recent call last):" and a line `  File "...", line N, column N, in NAME` for each
   call, from the proc with the `try` on, joined by line ends, without the text of the
-  error and without lines of the source. Other errors caught in the block do not change
-  it. Elsewhere, also in a proc that the block calls, it is about the error that was
+  error. Where `omg FILE` runs the program, the line of the source and a mark stand below
+  each, as in what an uncaught error prints. Other errors caught in the block do not
+  change it. Elsewhere, also in a proc that the block calls, it is about the error that was
   caught last, and "" if there was none.
 - `try`/`except e` catches everything but a `CancelledError`, `except e: KeyError`
   errors of that kind. A `CancelledError` tells what runs to end, so it goes on through
