@@ -1,6 +1,6 @@
 # Bluetooth
 
-`omg-bluetooth` gives OMG OS keyboards and mice without a cable. It is a service, and the command that asks it:
+`omg-bluetooth` gives OMG OS keyboards, mice and headphones without a cable. It is a service, and the command that asks it:
 
 ```console
 $ omg-bluetooth
@@ -8,6 +8,7 @@ Bluetooth is on.
 
   Keys-To-Go    C4:0F:08:12:34:56  keyboard    connected, battery 87 %
   Travel mouse  00:1F:20:AB:CD:EF  mouse       not here
+  Headphones    00:1B:66:12:34:56  headphones  connected
 ```
 
 The page "Bluetooth" of the [settings](../apps/settings/README.md) has the same for people. For
@@ -24,11 +25,27 @@ adapters and devices that programs of ours imitate, also in a whole machine in Q
 | - | - |
 | Bluetooth LE | Keyboards and mice ("HID over GATT"), Secure Connections and the older way of pairing, addresses that change, the battery |
 | Classic Bluetooth | Keyboards and mice ("Human Interface Device Profile"), pairing with and without comparing numbers, and that from before Bluetooth 2.1 with a number |
+| Sound | Headphones and loudspeakers ("Advanced Audio Distribution Profile", with the codec SBC that all of them know), their volume, their buttons, and how late they are |
 | Adapters | On USB, as Bluetooth's specification has them, which goes for most sticks and for those inside of notebooks. Those of Intel get [their program](firmware/README.md) first |
-| Not there | Sound, files, phones, controllers of games. The file for adapters of other makers that need one (Realtek, MediaTek, Broadcom). The keyboard before the password of an encrypted disk, when no service runs yet. Waking the computer |
+| Not there | Microphones of headsets, and calls. Better codecs than SBC (AAC, aptX, LDAC, LC3), and headphones that know only Bluetooth LE Audio. Files, phones, controllers of games. The file for adapters of other makers that need one (Realtek, MediaTek, Broadcom). The keyboard before the password of an encrypted disk, when no service runs yet. Waking the computer |
 
-Sound is what comes next. Until then headphones are found, but neither the command nor the settings
-offers to connect them.
+## Sound
+
+Headphones that are here are a sound card of the [sound server](../desktop/sound/README.md) with a volume of its own, and are
+chosen like any other. Nothing of this needs a setting.
+
+- **How good it is.** 48,000 moments a second with two channels become 345 kbit/s, the best that the profile
+  proposes for this codec. When the radio does not get everything through, fewer bits are sent for a while, in three
+  steps down to 183 kbit/s, before anything has to be left out.
+- **How late it is.** Newer headphones say so; for others we take 150 ms. The sound server counts that in, so that a film
+  waits for them. Four seconds after the last sound they are told to rest, because their radio costs them their
+  battery. Until they have woken up again no sound is lost.
+- **Volume.** That of the headphones is the one in the bar, and their buttons move it. Those that have none, or do not say so,
+  get sound that is quieter already.
+- **Buttons** arrive as keys of a keyboard: play, pause, next and previous are for the
+  [music player](../apps/music/README.md).
+- A device that has been a pair of headphones is only that: one that says later that it is a keyboard as
+  well gets no further.
 
 ## Who may what
 
@@ -50,8 +67,8 @@ offers to connect them.
 What strangers send is read by a second program, `omg-bluetooth --worker`, which runs as the user
 `bluetooth` and has given up all rights but two pipes ([decision 68](../../docs/adr/0068-bluetooth-in-two-programs.md)). It
 does not get the keys either: the service puts them in when a command goes to the adapter. What is left to
-somebody who takes that program over is typing, as a keyboard could, and being the one device that a person is
-just getting to know.
+somebody who takes that program over is typing, as a keyboard could, hearing what is played on headphones, and being the one
+device that a person is just getting to know.
 
 ## Which file does what
 
@@ -67,6 +84,8 @@ just getting to know.
 | [`lib/hci.omg`](lib/hci.omg), [`l2cap.omg`](lib/l2cap.omg), [`smp.omg`](lib/smp.omg), [`att.omg`](lib/att.omg), [`sdp.omg`](lib/sdp.omg) | the protocols, each named as in the specification |
 | [`lib/secrets.omg`](lib/secrets.omg) | what two devices compute to have a secret together |
 | [`lib/input.omg`](lib/input.omg), [`hid.omg`](lib/hid.omg), [`keys.omg`](lib/keys.omg) | keyboards and mice, and what their messages mean |
+| [`lib/sound.omg`](lib/sound.omg), [`stream.omg`](lib/stream.omg), [`sbc.omg`](lib/sbc.omg) | headphones: what they are, the way of the sound to them, and how it is made small |
+| [`lib/buttons.omg`](lib/buttons.omg) | their buttons and their volume |
 | [`lib/hands.omg`](lib/hands.omg) | the way to `/dev/input/event0` and `event1` |
 | [`lib/known.omg`](lib/known.omg) | the devices that this computer knows |
 
@@ -87,6 +106,7 @@ adapter stands there as soon as one is found.
 | it does not take its program | The chip has refused the file, or has not answered after it |
 | it does not know this computer any more | The device was paired with somebody else since, or has forgotten. Forget it here, and pair it again. Or another one has its address, which ends by itself |
 | it cannot be written to the disk | The disk is full, or `/var/lib/bluetooth` cannot be written. All works until the computer starts again |
+| it plays for somebody else | Headphones mostly stay with the phone that they were with before. End that there |
 | it knows somebody else already | It wants to be told with its button that it is to be found |
 
 For a report of a real computer the log and `omg-bluetooth` are what matters. The addresses in the latter are those of

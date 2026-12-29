@@ -47,7 +47,7 @@ De pagina ‘Netwerk’ van de instellingen zegt wat de computer weet. In de ter
 - Een pagina gaat met haar naam niet open, maar andere wel: de server is weg, niet uw netwerk.
 - Anderen kunnen een programma hier niet bereiken: het heeft een regel nodig, zie [Het netwerk](network.md).
 
-## Een toetsenbord of muis met Bluetooth maakt geen verbinding
+## Een apparaat met Bluetooth maakt geen verbinding
 
 Houd de knop voor Bluetooth of de aan-uitknop ingedrukt tot er een lampje knippert: pas dan kunnen
 anderen het vinden. Kies daarna ‘Apparaten zoeken’ op de pagina ‘Bluetooth’ van de instellingen.
@@ -55,6 +55,8 @@ Dezelfde pagina zegt ook of de adapter van de computer niet werkt, en waarom. Is
 sindsdien met een andere computer verbonden geweest, kies dan ‘Vergeten…’ en verbind het opnieuw.
 Naar het wachtwoord van een versleutelde schijf wordt gevraagd voordat Bluetooth er is: daarvoor
 is het toetsenbord van de computer nodig, of een met een kabel.
+Een koptelefoon die met een telefoon verbonden is, antwoordt vaak niemand anders: verbreek dat eerst
+daar.
 
 ## Geen geluid
 

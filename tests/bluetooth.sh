@@ -1,5 +1,5 @@
 #!/bin/bash
-# tests/bluetooth.sh: keyboards and mice on Bluetooth (tools/bluetooth), without a radio and without a kernel.
+# tests/bluetooth.sh: keyboards, mice and headphones on Bluetooth (tools/bluetooth), without a radio and without a kernel.
 #
 # The adapters are programs (tests/bluetooth/air.omg), and so are the devices around them. For most of this, time only
 # goes on when nothing is left to do, so an hour is a second. What the whole system does with an adapter that is
@@ -15,7 +15,7 @@ mkdir -p "$BT_W"
 
 section "Bluetooth: ciphers and keys"
 
-for bt_p in secrets_test taken devices hostile serving; do
+for bt_p in secrets_test sbc_test taken devices hostile serving; do
     build_for_test "tests/bluetooth/$bt_p.omg" "$BT_W/$bt_p" > "$BT_W/$bt_p.log" 2>&1 || fail "$bt_p.omg builds" "$(tail -n 5 "$BT_W/$bt_p.log")"
 done
 build_for_test tools/bluetooth/bluetooth.omg "$BT_W/omg-bluetooth" > "$BT_W/omg-bluetooth.log" 2>&1 || fail "omg-bluetooth builds" "$(tail -n 5 "$BT_W/omg-bluetooth.log")"
@@ -31,6 +31,14 @@ while IFS= read -r bt_line; do
         *) fail "what the service takes from the part without rights" "$bt_line" ;;
     esac
 done < <("$BT_W/taken" 2>&1)
+
+# What is made small for headphones, and what they make of it.
+while IFS= read -r bt_line; do
+    case "${bt_line%$'\r'}" in
+        "ok "*) pass "sound for headphones: ${bt_line#ok }" ;;
+        *) fail "sound for headphones" "$bt_line" ;;
+    esac
+done < <("$BT_W/sbc_test" 2>&1)
 
 section "Bluetooth: the files of makers"
 
@@ -278,12 +286,74 @@ bt_two() {
     bt_end
     cat "$dir/devices.json.damaged"
 }
+# Headphones as a card of the sound server, which has another one that is built in.
+bt_sound() {
+    local dir pid i sound
+    bt_begin sound plain
+    printf '%s\n' plain "sound 66:77:88:99:AA:BB 3 late=180 loud=1 buttons=1 Headphones" > "$dir/room"
+    mkdir -p "$dir/dev" "$dir/proc/asound"
+    : > "$dir/dev/dsp"
+    echo " 0 [HDA            ]: HDA-Intel - HD Audio" > "$dir/proc/asound/cards"
+    "$BT_W/soundd" --socket "$dir/sound" --out "cards:$dir" --state "$dir/state" > "$dir/soundd" 2>&1 &
+    sound=$!
+    export PULSE_SERVER="unix:$dir/sound"
+    bt_says soundd listening
+    touch "$dir/plugged" "$dir/may"
+    bt_until "Bluetooth is on"
+    within 60 "$BT_W/tone" 400 1500
+    echo "== they are new, and nobody knows how loud they are"
+    bt_do pair Headphones
+    bt_says heard "has the volume 64"
+    "$BT_W/volume" cards
+    echo "== what they play is late"
+    within 60 "$BT_W/tone" 400 2000 | sed 's/by [0-9]* ms/by more than 100 ms/'
+    bt_says heard "hears 400 Hz"
+    echo "== somebody turns them down, and there is a button for the next song"
+    bt_there "1 turn 30"
+    for i in $(seq 100); do "$BT_W/volume" cards | grep -q "24 %" && break; sleep 0.1; done
+    "$BT_W/volume" 80
+    bt_says heard "has the volume 104"
+    bt_there "1 press 75"
+    bt_says typed "key 163 0"
+    cat "$dir/typed"
+    echo "== out of reach while they play"
+    "$BT_W/tone" 1000 6000 > "$dir/tone" 2>&1 &
+    i=$!
+    bt_says heard "hears 1000 Hz"
+    bt_there "1 vanish"
+    bt_says soundd "playing on Built-in sound" 2
+    bt_there "1 back"
+    bt_there "1 call"
+    bt_says soundd "playing on Headphones" 2
+    wait $i
+    grep "to its end" "$dir/tone"
+    "$BT_W/volume" cards
+    echo "== whoever is not the sound server does not play on them"
+    touch "$dir/nosound"
+    bt_do forget Headphones
+    bt_do pair Headphones
+    bt_says soundd "playing on Built-in sound" 4
+    kill $sound $pid
+    wait $sound $pid
+    echo "== what the server and the headphones have to say"
+    sed "s|$dir|DIR|" "$dir/soundd" | awk '!(/Headphones|Built-in/ && seen[$0]++ > 1)'
+    # When they rest, and how often they begin, depends on how fast this machine is.
+    grep -v "rests\|hears nothing" "$dir/heard" | LC_ALL=C sort -u
+}
+# The audio_ builtins speak with a sound server on Linux only.
+if omg_linux; then
+    for bt_p in tests/bluetooth/tone.omg tools/desktop/sound/soundd.omg tools/desktop/sound/volume.omg; do
+        build_for_test "$bt_p" "$BT_W/$(basename "$bt_p" .omg)" > "$BT_W/build.log" 2>&1 || fail "$bt_p builds" "$(tail -n 5 "$BT_W/build.log")"
+    done
+    bt_sound > "$BT_W/sound.out" 2>&1 &
+fi
 bt_mistake > "$BT_W/mistake.out" 2>&1 &
 bt_two > "$BT_W/two.out" 2>&1 &
 bt_moods > "$BT_W/moods.out" 2>&1 &
 bt_life > "$BT_W/life.out" 2>&1
 wait
 assert_eq "what it says, and to whom" "" "$(diff tests/bluetooth/service.expected "$BT_W/life.out")"
+! omg_linux || assert_eq "headphones are a sound card with a volume of its own, and what they play is late" "" "$(diff tests/bluetooth/sound.expected "$BT_W/sound.out")"
 assert_eq "with two adapters, and when parts of all this go or cannot be written down" "" "$(diff tests/bluetooth/two.expected "$BT_W/two.out")"
 bt_log="$BT_W/life/log"
 assert_eq "its log has neither names nor addresses of devices" "0" "$(grep -ci 'c4:55\|66:77\|small\|old k' "$bt_log")"

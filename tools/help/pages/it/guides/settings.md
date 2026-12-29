@@ -22,7 +22,7 @@ computer, perciò lì il programma chiede la Sua password.
   nome.
 - **Per lavorare qui da un altro computer**: la pagina «Accesso remoto».
 - **Altri devono raggiungere un programma qui**: la pagina «Firewall». Veda [La rete](network.md).
-- **Una tastiera o un mouse senza cavo**: la pagina «Bluetooth» li trova e li connette.
+- **Una tastiera, un mouse o delle cuffie senza cavo**: la pagina «Bluetooth» li trova e li connette.
 - **Niente rete**: veda [Quando qualcosa non va](trouble.md).
 - **Lo schermo si blocca** dopo dieci minuti senza un tasto, per chi ha una password. In «Aspetto» non si può
   ancora cambiare: scriva `lock = 30` nel file qui sotto per mezz’ora, o `0` per mai.

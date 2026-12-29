@@ -47,7 +47,7 @@ A página “Rede” das configurações diz o que o computador sabe. No termina
 - Uma página não abre pelo nome, mas outras sim: o servidor está fora, não a sua rede.
 - Outros não alcançam um programa daqui: ele precisa de uma regra, veja [A rede](network.md).
 
-## Um teclado ou mouse Bluetooth não se conecta
+## Um dispositivo Bluetooth não se conecta
 
 Mantenha pressionado o botão de Bluetooth, ou o de ligar, até uma luz piscar: só então outros
 podem encontrá-lo. Depois escolha “Procurar dispositivos” na página “Bluetooth” das configurações.
@@ -55,6 +55,7 @@ A mesma página diz se o adaptador do computador não funciona, e por quê. Se o
 depois com outro computador, escolha “Esquecer…” e conecte-o outra vez. A senha de um disco
 criptografado é pedida antes de haver Bluetooth: para isso é preciso o teclado do computador, ou
 um com cabo.
+Fones conectados a um telefone muitas vezes não respondem a mais ninguém: desconecte-os primeiro lá.
 
 ## Sem som
 
