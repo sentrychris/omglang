@@ -382,7 +382,6 @@ interface Scope {
     /** Everything this body declares at its own level, wherever it is. */
     all: Map<string, Sym>;
     info?: ProcInfo;
-    loopDepth: number;
     /** While default values are read: the parameters, which one can use only once they are declared. */
     waiting?: Set<string>;
 }
@@ -436,7 +435,7 @@ class Walker {
                 break;
             }
         }
-        const top: Scope = { declared: new Map(), all: new Map(), loopDepth: 0 };
+        const top: Scope = { declared: new Map(), all: new Map() };
         this.scopes.push(top);
         this.predeclare(f.stmts, top, undefined, true);
         this.collectTopClasses(f.stmts);
@@ -635,7 +634,7 @@ class Walker {
      */
     private parameters(node: FuncStmt | AnonFuncExpr | ClassMethod, info: ProcInfo, scope: Scope): void {
         const head: Scope = {
-            declared: new Map(), all: new Map(), info, loopDepth: 0,
+            declared: new Map(), all: new Map(), info,
             waiting: new Set(node.params.map((p) => p.name))
         };
         for (const p of node.params) {
@@ -815,17 +814,13 @@ class Walker {
             }
             case 'loop':
                 this.expr(s.cond);
-                this.scope.loopDepth++;
                 this.block(s.body.stmts);
-                this.scope.loopDepth--;
                 break;
             case 'for':
                 this.expr(s.iter);
                 this.declareForTarget(s.name);
                 if (s.name2) this.declareForTarget(s.name2);
-                this.scope.loopDepth++;
                 this.block(s.body.stmts);
-                this.scope.loopDepth--;
                 break;
             case 'try':
                 this.block(s.body.stmts);
@@ -852,14 +847,7 @@ class Walker {
                 this.expr(s.expr);
                 break;
             case 'break':
-            case 'continue':
-                if (this.scope.loopDepth === 0) {
-                    f.diagnostics.push({
-                        severity: 'error', code: s.type + '-outside-loop',
-                        message: "SyntaxError: '" + s.type + "' outside of loop",
-                        start: s.start, end: s.end
-                    });
-                }
+            case 'continue':      // (the parser says when there is no loop)
                 break;
         }
     }
@@ -921,7 +909,7 @@ class Walker {
             this.nested.push({ name: s.name.name, sym: procSym, depth: this.scopes.length });
         }
 
-        const scope: Scope = { declared: new Map(), all: new Map(), info, loopDepth: 0 };
+        const scope: Scope = { declared: new Map(), all: new Map(), info };
         this.parameters(s, info, scope);
         this.predeclare(s.body.stmts, scope, info, false);
         for (const [name, lsym] of scope.all) info.locals.set(name, lsym);
@@ -946,7 +934,7 @@ class Walker {
         const info: ProcInfo = { sym: procSym, node: e, parent: parentInfo, locals: new Map() };
         f.registerProc(info);
 
-        const scope: Scope = { declared: new Map(), all: new Map(), info, loopDepth: 0 };
+        const scope: Scope = { declared: new Map(), all: new Map(), info };
         this.parameters(e, info, scope);
         this.predeclare(e.body.stmts, scope, info, false);
         for (const [nm, lsym] of scope.all) info.locals.set(nm, lsym);
@@ -1080,7 +1068,7 @@ class Walker {
         const info: ProcInfo = { sym: methSym, node: m, parent: enclosing.info, locals: new Map() };
         f.registerProc(info);
 
-        const scope: Scope = { declared: new Map(), all: new Map(), info, loopDepth: 0 };
+        const scope: Scope = { declared: new Map(), all: new Map(), info };
         this.parameters(m, info, scope);
         this.predeclare(m.body.stmts, scope, info, false);
         for (const [nm, lsym] of scope.all) info.locals.set(nm, lsym);
