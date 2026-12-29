@@ -1,0 +1,210 @@
+# tools/os/kernel/machine.omg
+#
+# More text files about the whole machine (raw-mode x86-64), which the programs of a Linux
+# system read: df, lsblk, lsof, vmstat, iostat, lscpu and so on. As in procfs.omg, a line that
+# the kernel knows nothing about is not there.
+#
+#   /proc/filesystems                      the kinds that there are: kinds.omg
+#   /proc/locks                            who has locked which file: locks.omg
+#   /proc/diskstats, /sys/block/N/stat     what disks had to do
+#   /proc/vmstat                           pages of memory, and what faults and disks brought
+#   /proc/devices                          the numbers of devices: dev.omg
+#   /proc/swaps, /proc/modules             there is no such thing here, and they say so
+
+proc machine_text(t, name) {
+    if cstr_eq_omg(name, "filesystems") { return kinds_text(t) }
+    if cstr_eq_omg(name, "locks")       { return locks_text(t) }
+    if cstr_eq_omg(name, "diskstats")   { return disks_text(t) }
+    if cstr_eq_omg(name, "vmstat")      { return memory_text(t) }
+    if cstr_eq_omg(name, "interrupts")  { return irqs_text(t) }
+    if cstr_eq_omg(name, "modules")     { return 0 }
+    if cstr_eq_omg(name, "swaps")       { return text_say(t, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n") }
+    if cstr_eq_omg(name, "devices")     { return devices_text(t) }
+    return 0 - ENOENT
+}
+
+# Those without "nodev" are on disks, and mount can find out which one it is.
+proc kinds_text(t) {
+    text_say(t, "nodev\tsysfs\nnodev\tproc\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\ttmpfs\n")
+    return text_say(t, "\tomgfs\n\tvfat\n\texfat\nnodev\tfuse\n")
+}
+
+proc devices_text(t) {
+    text_say(t, "Character devices:\n  1 mem\n  5 /dev/tty\n 10 misc\n 13 input\n 14 sound\n 29 fb\n136 pts\n")
+    return text_say(t, "189 usb_device\n\nBlock devices:\n  8 sd\n")
+}
+
+# === Memory =================================================================
+
+proc memory_line(t, name, n) {
+    text_say(t, name)
+    text_next(t, n)
+    return text_char(t, 10)
+}
+
+proc memory_text(t) {
+    alloc flags := hal_irq_save()
+    alloc free := pmm_free_pages
+    alloc clean := of_clean
+    alloc dirty := of_unsaved
+    alloc faults := used_faults
+    alloc faults_read := used_faults_read
+    alloc read := 0
+    alloc wrote := 0
+    alloc i := 0
+    loop i < disk_count {
+        alloc d := disk_ptr(i)
+        # What goes to an encrypted disk goes to the one below it as well.
+        if disk_present(d) and __peek64(d + DK_KIND) != DISK_CRYPT {
+            read += DiskCounts(d + DK_COUNTS).read
+            wrote += DiskCounts(d + DK_COUNTS).wrote
+        }
+        i += 1
+    }
+    hal_irq_restore(flags)
+    memory_line(t, "nr_free_pages", free)
+    memory_line(t, "nr_file_pages", clean + dirty)
+    memory_line(t, "nr_dirty", dirty)
+    memory_line(t, "nr_writeback", __lsr(wq_all + 7, 3))
+    memory_line(t, "nr_slab_unreclaimable", heap_total_bytes // PAGE_SIZE)
+    memory_line(t, "pgpgin", read // 2)                     # in KiB
+    memory_line(t, "pgpgout", wrote // 2)
+    memory_line(t, "pswpin", 0)
+    memory_line(t, "pswpout", 0)
+    memory_line(t, "pgfault", faults + faults_read)
+    return memory_line(t, "pgmajfault", faults_read)
+}
+
+# === Disks ==================================================================
+
+# How much each disk had to do. Nobody counts that for its partitions.
+proc disks_text(t) {
+    alloc name := kcalloc(40)
+    if name == 0 { return 0 - ENOMEM }
+    alloc i := 0
+    loop i < disk_count {
+        alloc d := disk_ptr(i)
+        if disk_present(d) {
+            disk_name(d, name)
+            text_dec_wide(t, 8, 4, 32)
+            text_dec_wide(t, i * 16, 8, 32)
+            text_char(t, 32)
+            text_cstr(t, name)
+            disk_counts_text(t, d)
+        }
+        i += 1
+    }
+    return kfree(name)
+}
+
+# Reads, joined to others, sectors, ms, the same for writes, how many are under way, how
+# long there were any and that times how many, four about what is given back to a disk, and
+# two about emptying its cache. Commands go to a disk one after the other here.
+proc disk_counts_text(t, d) {
+    alloc c := DiskCounts(d + DK_COUNTS)
+    alloc flags := hal_irq_save()
+    alloc read_ms := c.read_ns // 1_000_000
+    alloc write_ms := c.write_ns // 1_000_000
+    alloc flush_ms := c.flush_ns // 1_000_000
+    text_next(t, c.reads)
+    text_next(t, 0)
+    text_next(t, c.read)
+    text_next(t, read_ms)
+    text_next(t, c.writes)
+    text_next(t, 0)
+    text_next(t, c.wrote)
+    text_next(t, write_ms)
+    text_next(t, 0)
+    text_next(t, read_ms + write_ms + flush_ms)
+    text_next(t, read_ms + write_ms + flush_ms)
+    text_say(t, " 0 0 0 0")
+    text_next(t, c.flushes)
+    text_next(t, flush_ms)
+    hal_irq_restore(flags)
+    return text_char(t, 10)
+}
+
+# === Locks ==================================================================
+
+# As fcntl and flock have given them out. Behind each come those that wait for it.
+proc locks_text(t) {
+    alloc flags := hal_irq_save()
+    alloc nr := 1
+    alloc k := locks
+    loop k != 0 {
+        flock_line(t, nr, k)
+        nr += 1
+        k := __peek64(k + LK_NEXT)
+    }
+    k := rlock_locks
+    loop k != 0 {
+        rlock_line(t, nr, 0, k)
+        alloc w := rlock_waits
+        loop w != 0 {
+            if rlock_in_the_way(w) == k { rlock_line(t, nr, 1, w) }
+            w := __peek64(w + RL_NEXT)
+        }
+        nr += 1
+        k := __peek64(k + RL_NEXT)
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# For /proc/N/fdinfo: those that program `pid` has with open file d.
+proc locks_of(t, d, pid) {
+    alloc flags := hal_irq_save()
+    alloc k := locks
+    loop k != 0 {
+        if __peek64(k + LK_OWNER) == d {
+            text_say(t, "lock:\t")
+            flock_line(t, 1, k)
+        }
+        k := __peek64(k + LK_NEXT)
+    }
+    k := rlock_locks
+    loop k != 0 {
+        alloc own := __peek64(k + RL_OWNER) == d
+        if __peek64(k + RL_PID) == pid { own := __peek64(k + RL_FILE) == lock_file(d) }
+        if own {
+            text_say(t, "lock:\t")
+            rlock_line(t, 1, 0, k)
+        }
+        k := __peek64(k + RL_NEXT)
+    }
+    return hal_irq_restore(flags)
+}
+
+proc flock_line(t, nr, k) {
+    lock_line(t, nr, 0, "FLOCK  ", __peek64(k + LK_ALONE), __peek64(k + LK_PID), __peek64(k + LK_FILE))
+    return text_say(t, " 0 EOF\n")
+}
+
+proc rlock_line(t, nr, waits, k) {
+    lock_line(t, nr, waits, __peek64(k + RL_PID) < 0 ? "OFDLCK " : "POSIX  ", __peek64(k + RL_ALONE), __peek64(k + RL_PID), __peek64(k + RL_FILE))
+    text_next(t, __peek64(k + RL_FIRST))
+    if __peek64(k + RL_LAST) == RLOCK_END { return text_say(t, " EOF\n") }
+    text_next(t, __peek64(k + RL_LAST))
+    return text_char(t, 10)
+}
+
+# Up to the numbers of the file, which are those of stat. `file` is what lock_file says.
+proc lock_line(t, nr, waits, kind, alone, pid, file) {
+    text_dec(t, nr)
+    text_say(t, waits != 0 ? ": -> " : ": ")
+    text_say(t, kind)
+    text_say(t, "ADVISORY  ")
+    text_say(t, alone != 0 ? "WRITE" : "READ ")
+    text_next(t, pid)
+    alloc node := -1
+    if (file & 0xFF) == FD_DISK {
+        alloc f := file >> 8
+        if __peek64(f + OF_ENT) >= 0 { node := fs_node(__peek64(f + OF_VOL), __peek64(f + OF_ENT)) }
+    }
+    if (file & 0xFF) == FD_DIR { node := file >> 8 }
+    if node < 0 or node_is_made(node) { return text_say(t, " 00:00:0") }
+    text_say(t, " 00:")
+    text_hex(t, 1 + (node >> NODE_SHIFT), 2, HEX_LOWER)
+    text_char(t, 58)
+    return text_dec(t, 1 + (node & NODE_MASK))
+}

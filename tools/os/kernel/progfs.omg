@@ -1,0 +1,171 @@
+# tools/os/kernel/progfs.omg
+#
+# More about a program than procfs.omg and procfd.omg have (raw-mode x86-64):
+#
+#   /proc/N/fdinfo/M      how descriptor M was opened, where it stands, and its locks
+#   /proc/N/smaps         its memory as in maps, and how much of each area is there
+#   /proc/N/smaps_rollup  the same, added up
+
+# === Descriptors ============================================================
+
+proc procfs_fdinfo(t, pid, fd) {
+    if fd < 0 or fd > 0x7FFFFFFF { return 0 - ENOENT }
+    alloc reader := __peek64(t + T_READER)
+    alloc flags := hal_irq_save()
+    alloc q := proc_find(pid)
+    alloc d := 0
+    alloc close := 0
+    if q != 0 {
+        if reader != 0 and user_may_look(reader, q) == 0 {
+            hal_irq_restore(flags)
+            return 0 - EACCES
+        }
+        d := fd_look(q, fd)
+        if d != 0 {
+            file_hold(d)
+            close := __peek64(fd_entry(q, fd) + 8) != 0
+        }
+    }
+    hal_irq_restore(flags)
+    if d == 0 { return 0 - ENOENT }
+    alloc kind := __peek64(d + FD_KIND)
+    alloc file := __peek64(d + FD_FILE)
+    text_say(t, "pos:\t")
+    text_dec(t, fd_has_place(kind) != 0 or kind == FD_LIST ? __peek64(d + FD_POS) : 0)
+    text_say(t, "\nflags:\t0")
+    alloc how := __peek64(d + FD_FLAGS) & (-1 ^ O_CLOEXEC) | (close ? O_CLOEXEC : 0)
+    if kind == FD_CONSOLE { how := how | O_RDWR }
+    text_octal_short(t, how)
+    # The mount that it is on, with the number that it has in mountinfo.
+    alloc node := kind == FD_DISK or kind == FD_DIR ? fd_node(d) : -1
+    if node >= 0 and node_is_made(node) == 0 {
+        text_say(t, "\nmnt_id:\t")
+        text_dec(t, MOUNT_ID + (node >> NODE_SHIFT))
+        text_say(t, "\nino:\t")
+        text_dec(t, 1 + (node & NODE_MASK))
+    }
+    text_char(t, 10)
+    locks_of(t, d, pid)
+    if kind == FD_PROGRAM { pidfd_text(t, file) }
+    if kind == FD_SIGNAL {
+        text_say(t, "sigmask:\t")
+        text_hex64(t, file)
+        text_char(t, 10)
+    }
+    file_put(d)
+    return 0
+}
+
+# With no zero in front.
+proc text_octal_short(t, n) {
+    alloc shift := 0
+    loop __lsr(n, shift + 3) != 0 { shift += 3 }
+    loop shift >= 0 {
+        text_char(t, 48 + (__lsr(n, shift) & 7))
+        shift -= 3
+    }
+    return 0
+}
+
+# === Memory =================================================================
+
+# In bytes. What is not in any file has always changed. A page that several programs have is
+# shared, and Pss gives each of them its part. The kernel has those of files as well, which
+# does not count.
+alloc Pages := __layout({
+    size: 8, rss: 8, pss: 8, pss_changed: 8,
+    shared_clean: 8, shared_changed: 8, own_clean: 8, own_changed: 8,
+    nameless: 8, locked: 8
+})
+
+alloc PAGES_ROUND      := 256             # so many pages are looked at at once
+
+# Add to `sums` what is there from `start` to `end`, in the program with this PID, which has
+# the memory `space`. Needs the lock of the filesystem. Returns 0 when the program has gone.
+proc pages_look(pid, space, shown, sums) {
+    shown := Shown(shown)
+    sums := Pages(sums)
+    alloc va := shown.start
+    alloc parts := sums.pss << 12               # in 4096ths of a byte
+    alloc parts_changed := sums.pss_changed << 12
+    alloc there := 1
+    loop va < shown.end and there != 0 {
+        alloc end := min2(shown.end, va + PAGES_ROUND * PAGE_SIZE)
+        alloc flags := hal_irq_save()
+        alloc q := proc_find(pid)
+        if q == 0 { there := 0 } elif __peek64(q + P_AS) != space { there := 0 }
+        loop va < end and there != 0 {
+            alloc next := as_skip(space, va)
+            if next != va {
+                va := next
+                continue
+            }
+            alloc e := Pte(as_pte(space, va)).word
+            if (e & PTE_P) != 0 {
+                alloc users := pmm_users(phys_to_virt(e & PTE_ADDR_MASK))
+                alloc changed := 1
+                if (e & PTE_FILE) != 0 {
+                    users := max2(users - 1, 1)
+                    changed := (e & PTE_W) != 0
+                } else {
+                    sums.nameless += PAGE_SIZE
+                }
+                sums.rss += PAGE_SIZE
+                parts += (PAGE_SIZE << 12) // users
+                if changed != 0 { parts_changed += (PAGE_SIZE << 12) // users }
+                if users > 1 {
+                    if changed != 0 { sums.shared_changed += PAGE_SIZE } else { sums.shared_clean += PAGE_SIZE }
+                } else {
+                    if changed != 0 { sums.own_changed += PAGE_SIZE } else { sums.own_clean += PAGE_SIZE }
+                }
+                if (shown.how & AREA_LOCKED) != 0 { sums.locked += PAGE_SIZE }
+            }
+            va += PAGE_SIZE
+        }
+        hal_irq_restore(flags)
+    }
+    sums.size += shown.end - shown.start
+    sums.pss := parts >> 12
+    sums.pss_changed := parts_changed >> 12
+    return there
+}
+
+proc pages_line(t, name, bytes) {
+    alloc line := __peek64(t + T_LEN)
+    text_say(t, name)
+    loop __peek64(t + T_LEN) - line < 16 and __peek64(t + T_FAILED) == 0 { text_char(t, 32) }
+    text_dec_wide(t, bytes // 1024, 8, 32)
+    return text_say(t, " kB\n")
+}
+
+proc pages_text(t, sums, how) {
+    sums := Pages(sums)
+    if how >= 0 {
+        pages_line(t, "Size:", sums.size)
+        pages_line(t, "KernelPageSize:", PAGE_SIZE)
+        pages_line(t, "MMUPageSize:", PAGE_SIZE)
+    }
+    pages_line(t, "Rss:", sums.rss)
+    pages_line(t, "Pss:", sums.pss)
+    pages_line(t, "Pss_Dirty:", sums.pss_changed)
+    pages_line(t, "Shared_Clean:", sums.shared_clean)
+    pages_line(t, "Shared_Dirty:", sums.shared_changed)
+    pages_line(t, "Private_Clean:", sums.own_clean)
+    pages_line(t, "Private_Dirty:", sums.own_changed)
+    pages_line(t, "Anonymous:", sums.nameless)
+    pages_line(t, "Swap:", 0)
+    pages_line(t, "SwapPss:", 0)
+    pages_line(t, "Locked:", sums.locked)
+    if how < 0 { return 0 }
+    text_say(t, "VmFlags:")
+    if (how & AREA_NONE) == 0 { text_say(t, " rd") }
+    if (how & AREA_WRITE) != 0 { text_say(t, " wr") }
+    if (how & AREA_EXEC) != 0 { text_say(t, " ex") }
+    if (how & AREA_SHARED) != 0 { text_say(t, " sh") }
+    text_say(t, " mr")
+    if (how & AREA_FIXED) == 0 { text_say(t, " mw") }
+    text_say(t, " me")
+    if (how & AREA_LOCKED) != 0 { text_say(t, " lo") }
+    if (how & AREA_NO_DUMP) != 0 { text_say(t, " dd") }
+    return text_say(t, " \n")
+}
