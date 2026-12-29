@@ -1,13 +1,13 @@
 #!/bin/bash
 # Make the files of a release in dist/, from the last commit:
 #
-#   omg-VERSION-linux-x64.tar.gz      omg and omg-pkg for Linux on x86-64
-#   omg-VERSION-linux-arm64.tar.gz    omg for Linux on 64-bit ARM
-#   omg-VERSION-macos-arm64.tar.gz    omg for macOS on Apple's processors
-#   omg-VERSION-macos-x64.tar.gz      omg for macOS on Intel's processors
-#   omg-VERSION-windows-x64.zip       omg.exe for Windows on x86-64
-#   omg-VERSION-c.tar.gz              omg as one C file, for anything else
-#                                     with a compiler
+#   omg-VERSION-linux-x64.tar.gz      omg, omg-pkg, omg-lsp and omg-debug for Linux
+#   omg-VERSION-linux-arm64.tar.gz    the same for Linux on 64-bit ARM
+#   omg-VERSION-macos-arm64.tar.gz    the same for macOS on Apple's processors
+#   omg-VERSION-macos-x64.tar.gz      the same for macOS on Intel's processors
+#   omg-VERSION-windows-x64.zip       the same for Windows on x86-64
+#   omg-VERSION-c.tar.gz              omg and omg-debug as one C file each,
+#                                     for anything else with a compiler
 #   omg-os-VERSION.zip                OMG OS with its desktop and programs
 #   omg-os-kernel-VERSION.zip         the kernel and its console alone
 #   omg-language-support-VERSION.vsix the VS Code extension, which has a
@@ -80,6 +80,7 @@ cd "$SOURCE"
 echo "== omg $VERSION, from $(git -C "$DIST" rev-parse --short HEAD)"
 scripts/build.sh
 bin/omg --emit-c src/omg.omg "$WORK/omg.c"
+bin/omg --emit-c tools/debugger/debug.omg "$WORK/omg-debug.c"
 bin/omg --build src/omg.omg "$WORK/omg-arm64" --target linux-arm64
 # Its name is part of its signature.
 for kind in macos-arm64 macos-x64; do
@@ -98,18 +99,33 @@ bin/omg scripts/imports.omg std/ui.omg | grep '^tools/' | while read -r file; do
 done
 cp tools/draw/fonts/{Inter,LiberationSans,LiberationMono}-*.ttf tools/draw/fonts/{Inter,Liberation}-LICENSE.txt "$WORK/ui/tools/draw/fonts/"
 
-echo "== omg-pkg"
-mkdir "$WORK/pkg"
-for system in linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64; do
-    mkdir "$WORK/pkg/$system"
-    case "$system" in windows-*) name=omg-pkg.exe ;; *) name=omg-pkg ;; esac
-    bin/omg --build tools/pkg/pkg.omg "$WORK/pkg/$system/$name" --target "$system"
-done
-# Where omg itself is made from C, omg-pkg is bytecode, which any omg runs.
-mkdir "$WORK/pkg/c"
-bin/omg --compile tools/pkg/pkg.omg "$WORK/pkg/c/omg-pkg.omgb"
-printf '#!/bin/sh\nhere=$(dirname "$0")\nexec "$here/omg" "$here/omg-pkg.omgb" "$@"\n' > "$WORK/pkg/c/omg-pkg"
-chmod +x "$WORK/pkg/c/omg-pkg"
+echo "== The programs beside omg"
+for system in linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64 c; do mkdir -p "$WORK/beside/$system"; done
+# beside NAME SOURCE [SYSTEM...]: a program that lies beside omg, for all systems or for these.
+beside() {
+    local name="$1" source="$2" system exe
+    shift 2
+    [ $# -gt 0 ] || set -- linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64 c
+    for system in "$@"; do
+        exe=
+        case "$system" in
+            # Where omg itself is made from C, this is bytecode, which any omg runs.
+            c)
+                bin/omg --compile "$source" "$WORK/beside/c/$name.omgb"
+                printf '#!/bin/sh\nhere=$(dirname "$0")\nexec "$here/omg" "$here/%s.omgb" "$@"\n' "$name" > "$WORK/beside/c/$name"
+                chmod +x "$WORK/beside/c/$name"
+                continue ;;
+            windows-*) exe=.exe ;;
+        esac
+        bin/omg --build "$source" "$WORK/beside/$system/$name$exe" --target "$system"
+    done
+}
+beside omg-pkg tools/pkg/pkg.omg
+beside omg-lsp tools/lsp/lsp.omg
+# For the last kind it is a C file too: as bytecode the interpreter would run in an interpreter.
+beside omg-debug tools/debugger/debug.omg linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64
+# What holds machine code for it. Without this the interpreter runs the program.
+bin/omg --build --raw tools/debugger/raw/trace.omg "$WORK/beside/linux-x64/omg-trace"
 
 # What every archive of omg holds beside omg itself: it reads these from
 # the folder it is in.
@@ -119,7 +135,7 @@ folder() {
     mkdir -p "$dir/bin"
     cp -R bin/std bin/x64 bin/omg_rt.h bin/raw_rt.h bin/omg_rt.js "$dir/bin/"
     cp -R "$WORK/ui/." "$dir/bin/"
-    cp "$WORK/pkg/$1/"* tools/pkg/packages.toml "$dir/bin/"
+    cp "$WORK/beside/$1/"* tools/pkg/packages.toml "$dir/bin/"
     cp -R examples "$dir/"
     cp LICENSE CHANGELOG.md "$dir/"
     echo "$dir"
@@ -127,12 +143,15 @@ folder() {
 
 # readme DIR HOW-TO-START: the README of an archive.
 readme() {
+    local debugger=
+    [ ! -e "$1/bin/omg-debug" ] && [ ! -e "$1/bin/omg-debug.exe" ] || debugger=" \`omg-debug\` goes through a program line by line."
     cat > "$1/README.md" <<EOF_README
 # OMG $VERSION
 
 OMG is a small programming language. This folder has \`omg\`, which runs
-programs, builds them into executables and is the whole toolchain, and
-\`omg-pkg\`, which gets packages that others have written.
+programs, builds them into executables and is the whole toolchain,
+\`omg-pkg\`, which gets packages that others have written, and \`omg-lsp\`,
+the language server for your editor.$debugger
 
 $2
 
@@ -145,9 +164,11 @@ omg --build examples/hello_world.omg hello   # make it an executable
 omg                                     # try things out line by line
 omg --help
 omg-pkg --help                          # packages for your projects
+omg-lsp --help                          # what your editor starts
 \`\`\`
 
 - The manual: <$WEB/tree/v$VERSION/docs>
+- What to write into the settings of an editor: <$WEB/blob/v$VERSION/tools/lsp/README.md#editors>
 - What is new: [CHANGELOG.md](CHANGELOG.md)
 - The source, and where to report a problem: <$WEB>
 EOF_README
@@ -194,7 +215,7 @@ macOS does not start programs that a browser has downloaded unless Apple knows
 who made them. This tells it that you want this one:
 
 \`\`\`sh
-xattr -d com.apple.quarantine bin/omg bin/omg-pkg
+xattr -d com.apple.quarantine bin/omg bin/omg-pkg bin/omg-lsp bin/omg-debug
 \`\`\`"
 done
 
@@ -210,13 +231,22 @@ pack_zip "omg-$VERSION-windows-x64"
 
 echo "== C source, for other systems"
 dir=$(folder c)
-cp "$WORK/omg.c" "$dir/omg.c"
+cp "$WORK/omg.c" "$WORK/omg-debug.c" "$dir/"
 readme "$dir" "Here it is one C file, for other systems with a C compiler.
-Compile it once, which takes a few minutes, and put \`bin\` on your PATH:
+Compile it once, and put \`bin\` on your PATH:
 
 \`\`\`sh
 cc -O3 -w omg.c -o bin/omg -lm          # add -ldl if the linker asks for dlopen
 export PATH=\"\$PWD/bin:\$PATH\"
+\`\`\`
+
+That takes about a quarter of an hour. With \`-O1\` it is done in a third of the time, and
+\`omg\` is then about a tenth slower.
+
+\`omg-debug\`, which goes through a program line by line, is another one, if you want it:
+
+\`\`\`sh
+cc -O1 -w omg-debug.c -o bin/omg-debug -lm
 \`\`\`
 
 \`omg --build\` uses the C compiler too on these systems."
