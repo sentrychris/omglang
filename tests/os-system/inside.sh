@@ -415,6 +415,12 @@ say playing
 until_music "playing 2/3 Silence - Part 2"
 say "next song"
 until_music "paused 2/3 Silence - Part 2"
+# After three seconds of a song, "the one before" is its own beginning, and a slow computer has
+# played as much until it hears the key.
+case "$(music --status | cut -d ' ' -f 3)" in
+0:0[012]) ;;
+*) music --previous ;;
+esac
 say held
 until_music "paused 1/3 Silence - Part 1"
 say "song before"
