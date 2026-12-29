@@ -210,10 +210,10 @@ fi
 if omg_linux; then
     cat > "$TMPDIR_TEST/large.omg" <<EOF
 ;;;omg
+import "std/str" as str
 if length(args) > 5 {
     import "$REPO_ROOT/src/omg.omg" as big
 }
-import "std/str" as str
 # The kilobytes in a line like "VmHWM:     1234 kB".
 proc line(name) {
     for l in str.split(read_file("/proc/self/status"), "\n") {

@@ -149,6 +149,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/format.omg` | The one style of OMG: `omg --fmt`, the language server and `tools/dev/omg-fmt.omg` ([ADR 104](docs/adr/0104-one-way-to-write-a-program.md)) |
 | `src/types.omg` | Finds wrong kinds of values for `omg --check`, from types that are written and from what is stored where |
 | `src/flow.omg` | The same for the whole program: follows every value from the line that makes it to those that use it |
+| `src/outdated.omg` | What a program uses that will go away, for `omg --check` |
 | `src/profile.omg` | Watches a program for `omg --profile` and writes the report |
 | `src/cover.omg` | Adds up which statements ran for `omg --cover` and writes the report |
 | `src/bytecode.omg` | Reads `.omgb` back in for the back ends and `--disasm` |
