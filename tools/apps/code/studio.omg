@@ -1,0 +1,1597 @@
+;;;omg
+
+# tools/apps/code/studio.omg
+#
+# The window of the code editor: that of the text editor (tools/apps/edit)
+# with a project around it. What is in it is in files of its own; this one
+# puts them together and is what each of them knows of the others.
+#
+#     alloc win := ui.Window("OMG Code", 1200, 800)
+#     alloc s := studio.Studio(win, {state: folder, root: "/home/ada/hello", programs: {omg, lsp, debug, git, pkg}, me: [...], shell: [...]})
+#     s.start(["a.omg:12"])
+#     win.run()
+#     s.end()
+
+import "std/path" as path
+import "std/str" as str
+import "../../lang/errors.omg" as errors
+import "../../lang/keys.omg" as keys
+import "../../lang/say.omg" as say
+import "../../lib/utf8.omg" as utf8
+import "../../lsp/rpc.omg" as rpc
+import "../../print/ask.omg" as ask
+import "../../ui/core.omg" as core
+import "../../ui/edit.omg" as edit
+import "../../ui/menus.omg" as menus
+import "../../ui/theme.omg" as theme
+import "../../ui/ui.omg" as ui
+import "../edit/code.omg" as code
+import "../edit/drafts.omg" as drafts
+import "../edit/editor.omg" as editor
+import "../edit/files.omg" as files
+import "../edit/output.omg" as output
+import "../edit/places.omg" as places
+import "../files/bin.omg" as bin
+import "committing.omg" as committing
+import "debugger.omg" as debugger
+import "floats.omg" as floats
+import "folders.omg" as folders
+import "git.omg" as git
+import "helping.omg" as helping
+import "looking.omg" as looking
+import "page.omg" as page
+import "picker.omg" as picker
+import "problems.omg" as problems
+import "project.omg" as project
+import "runner.omg" as runner
+import "searching.omg" as searching
+import "server.omg" as server
+import "signs.omg" as signs
+import "terminals.omg" as terminals
+
+alloc NAME := "OMG Code"           # say: "OMG Code"
+alloc CALM := 80                   # ms after a change until the colours are asked for
+alloc SLOW := 250                  # and until it is compared with the last commit
+alloc STEPS := 60                  # how many places Back remembers
+
+alloc of := drafts.of
+
+# --- one file -----------------------------------------------------------------------
+
+class Sheet extends editor.Doc {
+    alloc desk := none
+    alloc kind := "file"           # or "diff": something to read, that is no file
+    alloc title := ""              # the name of such a one
+    alloc told := ""               # under which path the language server knows it
+    alloc before := none           # its text at the last commit (git.Before),
+    alloc before_of := ""          # and of which commit and file that is
+    alloc marks := {}              # line -> "new", "changed" or "gone"
+    alloc tokens := []             # colours as the server has numbered them,
+    alloc tokens_id := ""          # and what it calls them
+    alloc color_timer := 0
+    alloc git_timer := 0
+
+    proc make_code() { return page.Page("Text", "", "text") }
+    proc name() { return self.kind == "diff" ? self.title : super.name() }
+    proc is_changed() { return self.kind == "file" and super.is_changed() }
+    # What has no name yet is a program: that is what this window is for.
+    proc guess_language() {
+        super.guess_language()
+        if self.path == "" and self.language() == "text" { self.code.set_language("omg") }
+        return none
+    }
+    proc is_blank() { return self.kind == "diff" or super.is_blank() }
+    # What is wrong in this line, for the line at the bottom.
+    proc problem_at(line) {
+        if self.desk == none { return "" }
+        for p in self.desk.problems.of(self.path) { if p.line <= line and p.end >= line and p.how <= 2 { return problems.first_line(p.says) } }
+        return ""
+    }
+    proc color_at(line) {
+        if self.desk == none { return "" }
+        alloc out := ""
+        for p in self.desk.problems.of(self.path) {
+            if p.line == line and p.how == 1 { return "danger" }
+            if p.line == line and p.how == 2 { out := "warning" }
+        }
+        return out
+    }
+}
+
+# --- parts of the window ----------------------------------------------------------------
+
+# The line at the bottom, with more behind it.
+class Status extends editor.Status {
+    alloc more := []
+    proc tell(says, color, notes, news) { return super.tell(says, color, [*self.more, *notes], news) }
+}
+# All of the window. It hears keys that nothing in it wants, before the
+# menu bar does: F10 is a step while a program is gone through.
+class Whole extends core.Column {
+    alloc desk := none
+    proc key(name, held) { return self.desk.late_key(name, held) }
+}
+
+class Studio extends editor.Editor {
+    alloc called := NAME
+    alloc job := none              # what runs in a terminal of its own
+    alloc trail := []              # where the caret was before it jumped: [[path, place], ...]
+    alloc trail_at := 0
+    alloc again_timer := 0
+    alloc settings_timer := 0
+    alloc same_timer := 0
+    alloc stamp := ""              # when git last wrote something
+    alloc first_part := 0          # how wide the side is while nobody has pulled at it
+    alloc quiet := false           # nothing is a step of its own while this is true
+
+    # `o` has `root` ("" for none), `state` (a folder, "" for none),
+    # `programs` (omg, lsp, debug, git, pkg), `me` (how this program is
+    # started again), `shell`, `recent_folders` and `open_window`, proc(folder).
+    proc init(win, o) {
+        self.o := o
+        self.root := o.root
+        self.programs := o.programs
+        self.me := o.me
+        self.project := o.root == "" ? none : project.Project(o.root)
+        self.git := git.Git(win, o.programs.git, o.root, proc() { self.git_changed() })
+        self.server := server.Server(win, o.programs.lsp, o.root)
+        self.debugger := debugger.Debugger(win, o.programs.debug)
+        super.init(win, {state: o.state, omg: o.programs.omg})
+    }
+
+    # --- what is kept from one time to the next ---
+
+    proc more_settings() {
+        alloc s := self.store.settings()
+        alloc g := self.settings
+        g.breaks := {}
+        alloc breaks := of(s, "breaks", {})
+        if type_of(breaks) == 6 {
+            for p in breaks { if type_of(breaks[p]) == 5 { g.breaks[p] := [{line: b.line, on: of(b, "on", true) == true, condition: "" + of(b, "condition", ""), log: "" + of(b, "log", "")} for b in breaks[p] if type_of(b) == 6 and type_of(of(b, "line", none)) == 2] } }
+        }
+        alloc watches := of(s, "watches", [])
+        g.watches := type_of(watches) == 5 ? [w for w in watches if type_of(w) == 4] : []
+        alloc arguments := of(s, "arguments", {})
+        g.arguments := type_of(arguments) == 6 ? arguments : {}
+        g.target := "" + of(s, "target", "")
+        g.terminal := of(s, "terminal", false) == true
+        g.errors := of(s, "errors", "uncaught")
+        g.closes := of(s, "closes", true) == true
+        g.side := of(s, "side", true) == true
+        g.parts := of(s, "parts", [0, 0.7])
+        if type_of(g.parts) != 5 or length(g.parts) != 2 { g.parts := [0, 0.7] }
+        self.debugger.breaks := g.breaks
+        self.debugger.errors := g.errors
+        return none
+    }
+    proc keep_settings() {
+        if self.settings_timer == 0 {
+            self.settings_timer := self.win.after(500, proc() { self.put_settings() })
+        }
+        return none
+    }
+    proc put_settings() {
+        if self.settings_timer != 0 { self.win.cancel(self.settings_timer) }
+        self.settings_timer := 0
+        self.settings.parts := [self.across.part == self.first_part ? 0 : self.across.part, self.split.part]
+        return self.store.put_settings(self.settings)
+    }
+
+    # --- the window ---
+
+    proc build() {
+        self.more_settings()
+        self.bar := ui.MenuBar([
+            ["File", proc() { return self.file_menu() }],
+            ["Edit", proc() { return self.edit_menu() }],
+            ["Search", proc() { return self.search_menu() }],
+            ["Go", proc() { return self.go_menu() }],
+            ["Program", proc() { return self.program_menu() }],
+            ["Git", proc() { return self.git_menu() }],
+            ["View", proc() { return self.view_menu() }]
+        ])
+        self.tabs := ui.TabRow([say.of("Untitled")], 0, proc(at) { self.turn_to(at) })
+        self.tabs.name := say.of("Files")
+        self.tabs.on_shut := proc(at) { self.close_doc(self.docs[at], none) }
+        self.stage := ui.set(editor.Stage(), {grow: 1})
+        self.output := output.Output("Output", proc(p, line) { self.go_to_place(p, line) })
+        self.problems := problems.Problems(self)
+        self.terminals := terminals.Terminals(self.win, self.o.shell)
+        self.terminals.on_change := proc() { self.name_terminals() }
+        self.terminals.leaves := proc(name, held) { return self.is_ours(name, held) }
+        self.build_find()
+        self.build_panel()
+        self.build_notice()
+        self.split := ui.set(ui.Split(ui.set(ui.Column([self.tabs, self.notice, self.stage, self.find_bar]), {gap: 0}), self.panel), {upright: true, part: self.settings.parts[1]})
+        self.build_side()
+        # as wide as the names of its pages need it, until somebody pulls at it
+        self.first_part := core.most_of(0.22, core.least_of(0.45, (self.side.row.wide()[1] + theme.px(16)) / self.win.w))
+        self.across := ui.set(ui.Split(self.side, self.split), {part: self.settings.parts[0] == 0 ? self.first_part : self.settings.parts[0], grow: 1})
+        self.build_tools()
+        self.status := Status()
+        alloc all := ui.set(Whole([self.bar, self.tools, self.across, self.status]), {gap: 0, desk: self})
+        all.takes := {
+            offer: proc(k, load, part, held) {
+                alloc n := length(editor.files_of(load))
+                return n == 0 ? "" : say.many(n, "Open it", "Open the {n} files", [])
+            },
+            take: proc(k, load, part, held) { for p in editor.files_of(load) { self.open(p, false) } },
+            wait: none
+        }
+        self.floor := floats.Floor(all)
+        self.help := helping.Helping(self, self.floor)
+        self.win.show(self.floor)
+        for key, by in {"Ctrl+PageDown": 1, "Ctrl+Tab": 1, "Ctrl+PageUp": -1, "Ctrl+Shift+Tab": -1} { self.win.shortcut(key, self.turner(by)) }
+        # there and back: a terminal wants all other keys for its program
+        self.win.shortcut("Ctrl+`", proc() {
+            alloc t := self.terminals.now()
+            if t != none and self.win.focused != none and self.win.focused.id == t.view.id { return self.to_text() }
+            return self.show_bottom(2)
+        })
+        self.server.on_problems := proc(p, list) { self.take_diagnostics(p, list) }
+        self.server.on_state := proc() { self.server_changed() }
+        self.server.on_edit := proc(edits) { return self.apply_edits(edits) }
+        self.debugger.on_state := proc() { self.debug_changed() }
+        self.debugger.on_output := proc(which, text) { self.output.say(utf8.cps(text)) }
+        self.debugger.on_refused := proc(text) { self.debug_refused(text) }
+        self.debugger.on_placed := proc(p) { self.breaks_shown(p) }
+        return none
+    }
+
+    proc build_side() {
+        self.files := folders.Files(self, self.root)
+        self.searching := searching.Searching(self)
+        self.changes := committing.Committing(self)
+        self.inspector := looking.Looking(self)
+        self.nothing := ui.set(ui.Box(ui.set(ui.Column([
+            ui.paragraph("No folder is open. A project is a folder with programs that belong together."),
+            ui.Button("Open a folder...", proc() { self.ask_for_folder() }), ui.Button("New project...", proc() { self.ask_for_project() })
+        ]), {gap: 10})), {pad: 12, shown: self.root == ""})
+        self.heading := ui.set(ui.Label(self.project == none ? "" : self.project.name), {kind: "strong", grow: 1, as_is: true})
+        self.files_page := ui.set(ui.Column([
+            self.nothing,
+            ui.set(ui.Box(ui.set(ui.Row([
+                self.heading, ui.set(ui.Button("", proc() { self.files.make(self.folder_chosen(), false) }), {icon: "plus", flat: true, tip: "New file"}),
+                ui.set(ui.Button("", proc() { self.look_around() }), {icon: "refresh", flat: true, tip: "Look again"})
+            ]), {gap: 2})), {pad: 4, shown: self.root != ""}),
+            ui.set(self.files.tree, {grow: 1, shown: self.root != ""})
+        ]), {gap: 0})
+        self.side := ui.Tabs([["Files", self.files_page], ["Search", self.searching.pane], ["Changes", self.changes.pane], ["Debugger", self.inspector.pane]])
+        self.side.shown := self.settings.side
+        return none
+    }
+    proc folder_chosen() {
+        alloc row := self.files.tree.chosen()
+        return row == none ? self.root : (is_dir(row.id) ? row.id : path.dirname(row.id))
+    }
+
+    proc build_tools() {
+        proc button(icon, tip, fn) { return ui.set(ui.Button("", fn), {icon: icon, tip: tip, flat: true}) }
+        self.choice := ui.set(ui.Choice("What to run", [say.of("This file")], 0, proc(at) {
+            self.settings.target := at == 0 ? "" : self.project.programs[at - 1][0]
+            self.keep_settings()
+        }), {width: 170})
+        self.runs := [
+            self.choice, button("play", "Run (Ctrl+F5)", proc() { self.run_it() }), button("bug", "Run in the debugger (F5)", proc() { self.debug_it(false) })
+        ]
+        self.going := button("play", "Go on (F5)", proc() { self.go_on() })
+        self.pausing := button("pause", "Stop where it is (F6)", proc() { self.debugger.pause() })
+        self.steps := [
+            button("step-over", "To the next line (F10)", proc() { self.debugger.over() }), button("step-into", "Into the call (F11)", proc() { self.debugger.into() }),
+            button("step-out", "Out of the proc (Shift+F11)", proc() { self.debugger.out() })
+        ]
+        self.ending := button("stop", "End the program (Shift+F5)", proc() { self.stop() })
+        self.saying := ui.set(ui.Label(""), {color: "muted", grow: 1})
+        self.branch := ui.set(ui.Button("", proc() { self.changes.branches() }), {icon: "branch", flat: true, tip: "Branches", shown: false})
+        self.tools := ui.set(ui.Box(ui.set(ui.Row([*self.runs, self.going, self.pausing, *self.steps, self.ending, self.saying, self.branch]), {gap: 2})), {pad: 3})
+        self.name_programs()
+        return none
+    }
+    # What can be run: the file that is shown, and the programs of omg.toml.
+    proc name_programs() {
+        alloc list := [say.of("This file")]
+        alloc at := 0
+        if self.project != none {
+            for p in self.project.programs {
+                append(list, p[0])
+                if p[0] == self.settings.target { at := length(list) - 1 }
+            }
+        }
+        self.choice.at := at
+        self.choice.set_options(list)
+        return none
+    }
+
+    # The panel below: what a program says, what is wrong, terminals.
+    proc build_panel() {
+        super.build_panel()
+        self.entry.on_enter := proc(f) {
+            alloc text := f.text() + "\n"
+            if self.debugger.is_on() { self.debugger.input(text) } elif self.task == none or self.task.send(text) == false { return none }
+            self.output.say(utf8.cps(text))
+            f.set_text("")
+        }
+        self.bottoms := ui.set(ui.TabRow([say.of("Output"), say.of("Problems"), say.of("Terminal")], 0, proc(at) { self.turn_bottom(at) }), {name: say.of("Below")})
+        self.shells := ui.set(ui.TabRow([], 0, proc(at) { self.terminals.turn_to(at) }), {name: say.of("Terminals"), grow: 1, shown: false})
+        self.shells.on_shut := proc(at) { self.terminals.shut(self.terminals.list[at]) }
+        self.another := ui.set(ui.Button("", proc() { self.terminal_in(self.root) }), {icon: "plus", flat: true, tip: "Another terminal", shown: false})
+        self.under := ui.set(ui.Column([ui.set(self.output, {grow: 1}), self.entry]), {gap: 0, grow: 1})
+        self.problems.tree.shown := false
+        self.terminals.stage.shown := false
+        self.panel := ui.set(ui.Column([
+            ui.set(ui.Box(ui.set(ui.Row([
+                self.bottoms, self.doing, self.shells, self.another, self.stopper, ui.set(ui.Button("", proc() { self.show_panel(false) }), {icon: "close", flat: true, tip: "Close"})
+            ]), {gap: 6})), {pad: 2}),
+            self.under, ui.set(self.problems.tree, {grow: 1}), ui.set(self.terminals.stage, {grow: 1})
+        ]), {gap: 0, shown: false})
+        return none
+    }
+    proc turn_bottom(at) {
+        self.bottoms.set_at(at)
+        self.under.show(at == 0)
+        self.problems.tree.show(at == 1)
+        self.terminals.stage.show(at == 2)
+        self.doing.show(at != 2)
+        self.stopper.show(at == 0)
+        self.shells.show(at == 2)
+        self.another.show(at == 2)
+        if at == 2 {
+            if length(self.terminals.list) == 0 { self.terminals.open_shell(self.root) }
+            if self.panel.shown { self.win.set_focus(self.terminals.now().view) }
+        }
+        return none
+    }
+    proc show_panel(on) {
+        if on { self.turn_bottom(0) }
+        return super.show_panel(on)
+    }
+    proc show_bottom(at) {
+        self.panel.show(true)
+        self.turn_bottom(at)
+        if at == 1 { self.win.set_focus(self.problems.tree) }
+        return none
+    }
+    proc name_terminals() {
+        self.shells.set_names([name[:24] for name in self.terminals.names()], self.terminals.at)
+        if length(self.terminals.list) == 0 and self.bottoms.at == 2 { return self.show_panel(false) }
+        if self.bottoms.at == 2 and self.panel.shown and self.terminals.now() != none and self.win.top().kind == "base" { self.win.set_focus(self.terminals.now().view) }
+        return none
+    }
+    proc show_side(at) {
+        self.settings.side := true
+        self.side.show(true)
+        self.side.turn_to(at)
+        return none
+    }
+    proc terminal_in(dir) {
+        self.show_only_terminals()
+        return self.terminals.open_shell(dir)
+    }
+    proc run_in_terminal(argv, dir, env) {
+        self.show_only_terminals()
+        return self.terminals.open(path.basename(argv[0]), argv, dir, env, proc(code) { self.look_around() })
+    }
+    # The page with the terminals, without one being opened for it.
+    proc show_only_terminals() {
+        self.panel.show(true)
+        self.bottoms.set_at(2)
+        self.under.show(false)
+        self.problems.tree.show(false)
+        self.terminals.stage.show(true)
+        self.doing.show(false)
+        self.stopper.show(false)
+        self.shells.show(true)
+        self.another.show(true)
+        return none
+    }
+
+    # --- the beginning and the end ---
+
+    proc start(paths) {
+        self.server.start()
+        super.start(paths)
+        self.debug_changed()
+        if self.root != "" {
+            self.look_around()
+            self.win.every(editor.LOOK, proc() { self.look_now_and_then() })
+        } else { self.changes.show() }
+        return none
+    }
+    proc end() {
+        if self.ended { return none }
+        super.end()
+        self.put_settings()
+        self.debugger.leave()
+        self.server.stop()
+        self.git.stop()
+        self.searching.stop()
+        self.terminals.leave()
+        return none
+    }
+    proc look_now_and_then() {
+        self.files.look()
+        if self.project.look() {
+            self.name_programs()
+            self.heading.set_text(self.project.name)
+        }
+        alloc now := self.git_stamp()
+        if now != self.stamp {
+            self.stamp := now
+            self.git.look()
+        }
+        return none
+    }
+    # git writes one of these with everything that it does.
+    proc git_stamp() {
+        alloc out := ""
+        for name in ["index", "HEAD", "logs/HEAD", "FETCH_HEAD"] {
+            try { out += f"{file_mtime((self.git.top == "" ? self.root : self.git.top) + "/.git/" + name)} " } except e { out += "- " }
+        }
+        return out
+    }
+    proc look_around() {
+        if self.root == "" { return none }
+        self.files.known := {}
+        self.files.look()
+        self.git.look()
+        return none
+    }
+
+    # --- the files that are open ---
+
+    proc make_doc(p, f) {
+        alloc d := Sheet(p, f)
+        d.desk := self
+        d.code.sign := proc(line) { return d.color_at(line) }
+        return d
+    }
+    proc add_doc(d) {
+        super.add_doc(d)
+        alloc c := d.code
+        c.closes := self.settings.closes
+        c.on_move := proc() {
+            self.refresh()
+            self.caret_moved(d)
+        }
+        c.before_key := proc(name, held) { return self.early_key(d, name, held) }
+        c.on_typed := proc(cps) { return self.help.typed(cps) }
+        c.on_gutter := proc(line) { return self.toggle_break(d.path, line) }
+        c.gutter_menu := proc(line) { return self.break_items(d.path, line) }
+        c.on_follow := proc(place) { return self.go_to_definition() }
+        c.on_rest := proc(place, rect) { return self.help.rests(d, place, rect) }
+        c.on_restless := proc() { return self.help.restless() }
+        c.on_blur := proc() { return self.help.close() }
+        c.menu := proc() { return self.text_menu() }
+        self.meet(d)
+        return d
+    }
+    # Is it one of those that the language server knows?
+    proc is_known(d) { return d.told != "" }
+    # The file has a name, another one, or another language.
+    proc meet(d) {
+        alloc p := d.kind == "file" and path.is_abs(d.path) and d.language() == "omg" ? d.path : ""
+        if d.told != p {
+            if d.told != "" {
+                self.server.close(d.told)
+                self.problems.forget(d.told)
+            }
+            d.told := p
+            d.tokens_id := ""
+            if p != "" {
+                self.server.open(p, proc() { return d.code.edit.text() })
+                self.ask_colors(d)
+            } else { d.code.set_colours([]) }
+        }
+        d.code.breaks := p == "" ? none : proc(line) { return self.break_at(p, line) }
+        self.show_stand(d)
+        self.ask_before(d)
+        return none
+    }
+    proc forget(d) {
+        self.help.close()
+        if d.told != "" {
+            self.server.close(d.told)
+            self.problems.forget(d.told)
+            d.told := ""
+        }
+        for t in ["color_timer", "git_timer"] {
+            if d[t] != 0 { self.win.cancel(d[t]) }
+            d[t] := 0
+        }
+        return super.forget(d)
+    }
+    # A dialog that closes gives the keyboard back to who had it before: a
+    # file that is opened by its answer has it after that.
+    proc to_text() {
+        if self.win.top().kind != "base" { self.win.after(1, proc() { if self.win.top().kind == "base" { self.win.set_focus(self.doc().code) } }) }
+        return super.to_text()
+    }
+    proc turn_to(at) {
+        self.help.close()
+        super.turn_to(at)
+        self.problems.show()
+        if self.docs[at].path != "" and self.root != "" { self.files.tree.choose_id(self.docs[at].path) }
+        return none
+    }
+    # Where a program of this file runs.
+    proc title_of(name) { return self.project == none ? f"{name} - {NAME}" : f"{name} - {self.project.name} - {NAME}" }
+    proc seen(p) { return project.seen_from(self.root, p) }
+
+    proc write(d, then) {
+        alloc was := d.path
+        super.write(d, then)
+        if d.unsaved { return none }              # it did not work
+        self.meet(d)
+        if d.told != "" { self.server.saved(d.told) }
+        if self.root != "" {
+            self.files.look()
+            self.git.look()
+        }
+        return none
+    }
+    proc save(d, then) { return d.kind == "file" ? super.save(d, then) : none }
+    # The language server looks at it anyway. Without one `omg --check` does.
+    proc check(d, aloud) {
+        if self.server.works() == false { return super.check(d, aloud) }
+        if aloud {
+            alloc n := self.problems.count()
+            if n == [0, 0] { return self.tell(say.of("No problems"), "text") }
+            self.show_bottom(1)
+        }
+        return none
+    }
+    # What a compiler said in the output can be clicked there.
+    proc take_problems(text, folder) { return self.server.works() ? 0 : super.take_problems(text, folder) }
+    proc forget_problems(docs) { return self.server.works() ? none : super.forget_problems(docs) }
+
+    # Save all files that have a name, and the one that is shown in any
+    # case. Then `then`.
+    proc with_all_saved(then) {
+        alloc here := self.doc()
+        for d in self.docs {
+            if d.kind == "file" and d.path != "" and (d.is_changed() or d.gone or d.how.time == 0 and d.id == here.id) {
+                return self.save(d, proc() { return self.with_all_saved(then) })
+            }
+        }
+        return then()
+    }
+
+    # The text has changed: `old` lines from `line` on are `new` ones now.
+    proc lines_moved(d, line, old, new) {
+        super.lines_moved(d, line, old, new)
+        alloc lines := d.code.edit.lines
+        if d.told != "" {
+            alloc out := []
+            for i in line..line + new {
+                if i > line { append(out, 10) }
+                for c in lines[i] { append(out, c) }
+            }
+            self.server.change(d.told, line, old, utf8.encode(out))
+            d.code.colours_moved(line, old, new)
+            self.problems.moved(d.path, line, old, new)
+            self.ask_colors(d)
+        }
+        if old != new {
+            self.move_breaks(d, line, old, new)
+            if d.code.stands >= line + old { d.code.stands += new - old }
+            if d.code.calls >= line + old { d.code.calls += new - old }
+            d.code.flaws := self.problems.flaws(d.path)
+            d.marks := {}
+        }
+        d.code.set_same([])
+        self.compare_soon(d)
+        return none
+    }
+
+    # --- colours, other places of a name ---
+
+    proc ask_colors(d) {
+        if d.color_timer != 0 { self.win.cancel(d.color_timer) }
+        d.color_timer := self.win.after(CALM, proc() {
+            d.color_timer := 0
+            if d.told == "" or self.server.works() == false { return none }
+            alloc more := d.tokens_id == "" ? {} : {previousResultId: d.tokens_id}
+            self.server.ask_last(d.tokens_id == "" ? "semanticTokens/full" : "semanticTokens/full/delta", d.told, none, more, f"colors{d.id}", proc(answer) {
+                if type_of(answer) != 6 or has_key(answer, "resultId") == false {
+                    d.tokens_id := ""
+                    return none
+                }
+                d.tokens_id := answer.resultId
+                if has_key(answer, "data") { d.tokens := answer.data } else {
+                    for e in answer.edits { d.tokens := [*d.tokens[:e.start], *(has_key(e, "data") ? e.data : []), *d.tokens[e.start + e.deleteCount:]] }
+                }
+                # the text may have gone on: then there will be others
+                if d.color_timer == 0 { d.code.set_colours(colours_in(d.tokens)) }
+            })
+        })
+        return none
+    }
+    proc caret_moved(d) {
+        self.help.moved()
+        if self.same_timer != 0 { self.win.cancel(self.same_timer) }
+        self.same_timer := 0
+        if d.told == "" or length(d.code.same) > 0 and self.on_same(d) { return none }
+        d.code.set_same([])
+        self.same_timer := self.win.after(SLOW, proc() {
+            self.same_timer := 0
+            if d.told == "" { return none }
+            alloc c := d.code.edit.caret
+            self.server.ask_last("documentHighlight", d.told, c, {}, "same", proc(answer) {
+                if type_of(answer) != 5 or d.code.edit.caret != c { return none }
+                d.code.set_same(length(answer) < 2 ? [] : [[h.range.start.line, h.range.start.character, h.range.end.character] for h in answer])
+            })
+        })
+        return none
+    }
+    proc on_same(d) {
+        alloc c := d.code.edit.caret
+        for s in d.code.same { if s[0] == c[0] and s[1] <= c[1] and s[2] >= c[1] { return true } }
+        return false
+    }
+
+    # --- problems ---
+
+    proc take_diagnostics(p, list) {
+        self.problems.take(p, list)
+        alloc d := self.with_path(p)
+        if d != none {
+            d.code.flaws := self.problems.flaws(p)
+            d.code.damage()
+        }
+        self.count_problems()
+        return none
+    }
+    proc count_problems() {
+        alloc [bad, odd] := self.problems.count()
+        self.status.more := [
+            *(bad == 0 ? [] : [say.many(bad, "One error", "{n} errors", [])]), *(odd == 0 ? [] : [say.many(odd, "One warning", "{n} warnings", [])])
+        ]
+        self.bottoms.names[1] := say.of("Problems") + (bad + odd == 0 ? "" : f" {bad + odd}")
+        self.bottoms.set_names(self.bottoms.names, self.bottoms.at)
+        return self.refresh()
+    }
+    proc server_changed() {
+        if self.server.works() {
+            for d in self.docs {
+                d.tokens_id := ""
+                if d.told != "" { self.ask_colors(d) }
+            }
+        } elif self.server.wrong != "" and self.server.talk == none {
+            self.tell(say.fill("The language server does not run: {1}", [self.server.wrong]), "danger")
+        }
+        return none
+    }
+    proc wrong_at(d, place) { return self.problems.at(d.path, place) }
+    proc next_problem_by(by) {
+        alloc d := self.doc()
+        alloc list := self.problems.of(d.path)
+        alloc c := d.code.edit.caret
+        alloc best := none
+        for p in list {
+            alloc at := [p.line, p.from]
+            alloc ahead := by > 0 ? edit.before(c, at) : edit.before(at, c)
+            if ahead and (best == none or (by > 0 ? edit.before(at, [best.line, best.from]) : edit.before([best.line, best.from], at))) { best := p }
+        }
+        if best != none { return self.show_range(d.path, best.line, best.from, best.from, true) }
+        # on to the next file, or around in this one
+        alloc paths := [p for p in self.problems.by]
+        if length(paths) == 0 { return self.tell(say.of("There are no problems"), "text") }
+        alloc at2 := 0
+        for i, p2 in paths { if p2 == d.path { at2 := i + by } }
+        alloc p3 := paths[(at2 + length(paths)) % length(paths)]
+        alloc all := self.problems.of(p3)
+        alloc first := by > 0 ? all[0] : all[-1]
+        return self.show_range(p3, first.line, first.from, first.from, true)
+    }
+    proc next_problem() { return self.server.works() ? self.next_problem_by(1) : super.next_problem() }
+
+    # --- showing a place ---
+
+    # The caret is about to jump: where it is now can be come back to.
+    proc note_place() {
+        alloc d := self.doc()
+        if d.path == "" { return none }
+        alloc now := [d.path, d.code.edit.caret]
+        self.trail := [*self.trail[:self.trail_at], now][0 - STEPS:]
+        self.trail_at := length(self.trail)
+        return none
+    }
+    proc back() {
+        if self.trail_at == 0 { return none }
+        alloc d := self.doc()
+        if self.trail_at == length(self.trail) and d.path != "" { append(self.trail, [d.path, d.code.edit.caret]) }
+        self.trail_at -= 1
+        return self.go_along()
+    }
+    proc forward() {
+        if self.trail_at + 1 >= length(self.trail) { return none }
+        self.trail_at += 1
+        return self.go_along()
+    }
+    proc go_along() {
+        alloc [p, place] := self.trail[self.trail_at]
+        alloc d := self.open(p, true)
+        if d != none { self.go_to(d, place[0], place[1]) }
+        return none
+    }
+    proc show_place(p, line, col) { return self.show_range(p, line, col, col, true) }
+    # Show it, selected. `stay`: the keyboard goes there too.
+    proc show_range(p, line, from, to, stay) {
+        alloc had := self.win.focused
+        if stay { self.note_place() }
+        alloc d := self.open(p, false)
+        if d == none { return none }
+        self.help.close()
+        line := core.least_of(core.most_of(line, 0), length(d.code.edit.lines) - 1)
+        if from == 0 and to == 0 {
+            from := code.blanks(d.code.edit.lines[line])
+            to := from
+        }
+        d.code.show_line(line)
+        d.code.go([line, from], false)
+        if to > from { d.code.go([line, to], true) }
+        if stay { self.to_text() } elif had != none and had.win != none { self.win.set_focus(had) }
+        return d
+    }
+    proc show_location(l) { return self.show_range(rpc.path_of(l.uri), l.range.start.line, l.range.start.character, l.range.end.line == l.range.start.line ? l.range.end.character : l.range.start.character, true) }
+
+    # Something to read beside the files. There is one at a time.
+    proc show_diff(title, text) {
+        alloc had := self.win.focused
+        alloc d := none
+        for x in self.docs { if x.kind == "diff" { d := x } }
+        if d == none {
+            d := self.make_doc("", editor.NOTHING)
+            d.kind := "diff"
+            d.code.set_language("text")
+            d.code.readonly := true
+            d.code.inks := proc(line, cps) { return diff_inks(cps) }
+            d.title := title
+            self.add_doc(d)
+            d.number := -1
+            d.code.numbers := false
+        }
+        d.title := title
+        d.code.set_cps(edit.newlines(utf8.cps(text)))
+        self.turn_to(self.index_of(d))
+        d.code.go([0, 0], false)
+        if had != none and had.win != none { self.win.set_focus(had) }
+        return d
+    }
+
+    # --- files that come, go and move ---
+
+    # [[path, 1 (new), 2 (changed) or 3 (gone)], ...]; empty for who does not know.
+    proc files_moved(list) {
+        self.server.moved_on(list)
+        self.look_at_disk()
+        self.look_around()
+        return none
+    }
+    proc path_moved(p, to) {
+        for d in self.docs {
+            alloc now := folders.moved_path(d.path, p, to)
+            if d.path == "" or now == d.path { continue }
+            d.path := now
+            d.how.time := editor.time_of(now)
+            d.guess_language()
+            self.meet(d)
+        }
+        alloc breaks := {}
+        for q in self.settings.breaks { breaks[folders.moved_path(q, p, to)] := self.settings.breaks[q] }
+        self.settings.breaks := breaks
+        self.debugger.breaks := breaks
+        self.keep_settings()
+        self.keep_soon()
+        self.files_moved([[p, 3], [to, 1]])
+        return self.refresh()
+    }
+    proc path_gone(p) {
+        for d in self.docs {
+            if folders.moved_path(d.path, p, "") != d.path and d.path != "" and d.is_changed() == false { self.close_doc(d, none) }
+        }
+        for q in dict_keys(self.settings.breaks) { if folders.moved_path(q, p, "") != q { dict_delete(self.settings.breaks, q) } }
+        self.keep_settings()
+        return self.files_moved([[p, 3]])
+    }
+    proc to_the_bin(p) {
+        try { bin.Bin(bin.home_bin()).put(p) } except e { return ui.message(self.win, say.of("It cannot be moved to the bin"), say.about(path.basename(p), errors.told(e)), "error") }
+        return self.path_gone(p)
+    }
+    # Change a file that is not open here. fn(lines) says what is to be done:
+    # [[from, to, text], ...]. Returns how many that were.
+    proc edit_file(p, fn) {
+        alloc f := files.load(p)
+        alloc lines := edit.split_lines(f.cps)
+        alloc list := fn(lines)
+        if length(list) == 0 { return 0 }
+        files.store(p, applied(lines, list), {coding: f.coding, eol: f.eol, mixed: f.mixed, mark: f.mark, time: f.time})
+        return length(list)
+    }
+    # What the language server wants to have done: {changes: {uri: [{range, newText}, ...]}}.
+    proc apply_edits(edits) {
+        alloc by := has_key(edits, "changes") ? edits.changes : {}
+        if has_key(edits, "documentChanges") { for c in edits.documentChanges { if has_key(c, "edits") { by[c.textDocument.uri] := c.edits } } }
+        alloc n := 0
+        alloc wrong := []
+        alloc written := []
+        for uri in by {
+            alloc p := rpc.path_of(uri)
+            alloc list := [[server.place_of(e.range.start), server.place_of(e.range.end), e.newText] for e in by[uri]]
+            alloc d := self.with_path(p)
+            if d != none {
+                d.code.take_edits(list)
+                n += length(list)
+                continue
+            }
+            try {
+                n += self.edit_file(p, proc(lines) { return list })
+                append(written, [p, 2])
+            } except e { append(wrong, say.about(self.seen(p), errors.told(e))) }
+        }
+        if length(written) > 0 { self.files_moved(written) }
+        if length(wrong) > 0 { ui.message(self.win, "Some files were not written", list_join(wrong, "\n"), "error") }
+        return n
+    }
+
+    # --- what the language server is asked for ---
+
+    proc nothing_to_suggest() { return self.tell(say.of("There is nothing to suggest here"), "text") }
+    proc needs_server() {
+        if self.server.works() and self.is_known(self.doc()) { return true }
+        self.tell(self.server.works() ? say.of("This works in programs in OMG that have a file") : say.of("The language server does not run"), "text")
+        return false
+    }
+    proc go_to_definition() {
+        if self.needs_server() == false { return none }
+        alloc d := self.doc()
+        self.server.ask("definition", d.told, d.code.edit.caret, {}, proc(answer) {
+            alloc l := type_of(answer) == 5 ? (length(answer) > 0 ? answer[0] : none) : answer
+            if type_of(l) != 6 or has_key(l, "uri") == false { return self.tell(say.of("Nobody knows where this is declared"), "text") }
+            return self.show_location(l)
+        })
+        return none
+    }
+    proc show_uses() {
+        if self.needs_server() == false { return none }
+        alloc d := self.doc()
+        alloc c := d.code.edit.caret
+        alloc w := d.code.edit.word_at(c)
+        alloc name := utf8.encode(d.code.edit.cps_in(w[0], w[1]))
+        self.server.ask("references", d.told, c, {context: {includeDeclaration: true}}, proc(answer) {
+            if type_of(answer) != 5 or length(answer) == 0 { return self.tell(say.of("There is no name here"), "text") }
+            alloc by := {}
+            for l in answer {
+                alloc p := rpc.path_of(l.uri)
+                if not has_key(by, p) { by[p] := {} }
+                alloc line := l.range.start.line
+                if not has_key(by[p], line) { by[p][line] := [] }
+                append(by[p][line], [l.range.start.character, l.range.end.character])
+            }
+            self.show_side(1)
+            return self.searching.give(name, [{path: p, hits: self.lines_of(p, by[p])} for p in by])
+        })
+        return none
+    }
+    proc lines_of(p, spans) {
+        alloc d := self.with_path(p)
+        alloc lines := []
+        if d != none { lines := d.code.edit.lines } else { try { lines := edit.split_lines(files.load(p).cps) } except e { } }
+        alloc out := []
+        for key in spans {
+            alloc line := int(key)
+            alloc l := line < length(lines) ? lines[line] : []
+            alloc from := core.least_of(code.blanks(l), spans[key][0][0])
+            append(out, [line, spans[key], [from, utf8.encode(l[from:from + 300])]])
+        }
+        return out
+    }
+    proc rename() {
+        if self.needs_server() == false { return none }
+        alloc d := self.doc()
+        alloc c := d.code.edit.caret
+        self.server.ask("prepareRename", d.told, c, {}, proc(answer) {
+            if type_of(answer) != 6 or has_key(answer, "refused") { return self.tell(type_of(answer) == 6 and answer.refused != "" ? answer.refused : say.of("There is no name here"), "text") }
+            alloc r := has_key(answer, "range") ? answer.range : answer
+            alloc was := utf8.encode(d.code.edit.cps_in(server.place_of(r.start), server.place_of(r.end)))
+            ui.prompt(self.win, "Another name", say.fill("Another name for {1}", [was]), was, "Rename", proc(name) {
+                name := str.trim(name)
+                if name == was or name == "" { return none }
+                self.server.ask("rename", d.told, c, {newName: name}, proc(answer2) {
+                    if type_of(answer2) != 6 or has_key(answer2, "refused") {
+                        alloc why := type_of(answer2) == 6 ? answer2.refused : ""
+                        return ui.message(self.win, "It keeps its name", why == "" ? say.of("There is no name here") : why, "error")
+                    }
+                    alloc n := self.apply_edits(answer2)
+                    return self.tell(say.many(n, "Changed in one place", "Changed in {n} places", []), "text")
+                })
+            })
+        })
+        return none
+    }
+    # What can be done about the problem at the caret.
+    proc repair() {
+        if self.needs_server() == false { return none }
+        alloc d := self.doc()
+        alloc c := d.code.edit.caret
+        alloc raw := [p.raw for p in self.problems.of(d.path) if p.line <= c[0] and p.end >= c[0]]
+        alloc spot := d.code.spot_of(c)
+        self.server.request("textDocument/codeAction", {
+            textDocument: {uri: rpc.uri_of(d.told)}, range: {start: server.position([c[0], 0]), end: server.position([c[0], length(d.code.edit.lines[c[0]])])}, context: {diagnostics: raw}
+        }, "repair", proc(answer) {
+            if type_of(answer) != 5 or length(answer) == 0 { return self.tell(say.of("There is no repair for this line"), "text") }
+            proc one(a) { return ui.item(a.title, "", proc() { if has_key(a, "edit") { self.apply_edits(a.edit) } }) }
+            return menus.open_at(self.win, [one(a) for a in answer], spot[0], spot[1] + d.code.row_h())
+        })
+        return none
+    }
+    proc format() {
+        alloc d := self.doc()
+        if self.server.works() == false or self.is_known(d) == false { return super.format() }
+        self.server.ask("formatting", d.told, none, {options: {tabSize: length(d.code.unit), insertSpaces: d.code.unit[0] != 9}}, proc(answer) {
+            if type_of(answer) != 5 { return self.tell(say.of("A program with a mistake in it cannot be formatted"), "danger") }
+            d.code.take_edits([[server.place_of(e.range.start), server.place_of(e.range.end), e.newText] for e in answer])
+            return self.tell(length(answer) == 0 ? say.of("It is formatted already") : say.of("Formatted"), "text")
+        })
+        return none
+    }
+
+    # --- going to something by its name ---
+
+    proc pick_file() {
+        if self.root == "" { return self.ask_to_open() }
+        alloc p := picker.Picker(self.win, "Open a file of the project", "Some letters of its name", proc(item, written) { self.show_place(self.root + "/" + item.text, 0, 0) })
+        p.paths := true
+        p.set_empty(say.of("No file is called that"))
+        alloc list := [{text: self.seen(r), icon: "file"} for r in self.settings.recent if project.seen_from(self.root, r) != r]
+        p.set_items(list)
+        alloc all := []
+        alloc had := {}
+        for r2 in list { had[r2.text] := true }
+        runner.Run(self.win, [*self.me, "--files", self.root], {lines: proc(names) { for n in names { if not has_key(had, n) { append(all, {text: n, icon: "file"}) } } }}, proc(r) {
+            if p.is_open() { p.set_items([*list, *all]) }
+        })
+        return p
+    }
+    # The names of this file.
+    proc pick_name() {
+        if self.needs_server() == false { return none }
+        alloc d := self.doc()
+        alloc was := d.code.edit.caret
+        alloc p := picker.Picker(self.win, "Names in this file", "Some letters of its name", proc(item, written) {
+            d.code.go(was, false)
+            self.show_range(d.path, item.data.line, item.data.from, item.data.from, true)
+        })
+        p.on_look := proc(item) {
+            if p.written() == "" { return none }
+            d.code.show_line(item.data.line)
+            d.code.go([item.data.line, item.data.from], false)
+        }
+        p.on_leave := proc() {
+            d.code.show_line(was[0])
+            d.code.go(was, false)
+        }
+        self.server.ask("documentSymbol", d.told, none, {}, proc(answer) {
+            alloc out := []
+            proc walk(list, inside) {
+                for s in list {
+                    append(out, {
+                        text: s.name, after: inside, note: f"{s.selectionRange.start.line + 1}", kind: "code", icon: none,
+                        data: {line: s.selectionRange.start.line, from: s.selectionRange.start.character}
+                    })
+                    if has_key(s, "children") { walk(s.children, s.name) }
+                }
+            }
+            if type_of(answer) == 5 { walk(answer, "") }
+            p.set_empty(say.of("Nothing here is called that"))
+            p.set_items(out)
+        })
+        return p
+    }
+    proc pick_name_of_all() {
+        alloc p := picker.Picker(self.win, "Names in the project", "Some letters of its name", proc(item, written) { self.show_location(item.data) })
+        p.source := proc(text) {
+            self.server.request("workspace/symbol", {query: text}, "symbols", proc(answer) {
+                if p.is_open() == false { return none }
+                alloc list := type_of(answer) == 5 ? answer : []
+                p.show_items([{text: s.name, kind: "code", note: self.seen(rpc.path_of(s.location.uri)), data: s.location} for s in list[:200]])
+                p.set_empty(say.of("Nothing here is called that"))
+            })
+        }
+        p.typed()
+        return p
+    }
+    proc search_in(inside) {
+        self.show_side(1)
+        return self.searching.begin("", inside == self.root or inside == "." ? "" : inside)
+    }
+    proc search_all(replacing) {
+        alloc e := self.doc().code.edit
+        alloc text := e.has_selection() and e.start()[0] == e.end()[0] ? e.selected() : ""
+        self.show_side(1)
+        self.searching.begin(text, "")
+        if replacing { self.win.set_focus(self.searching.with) }
+        return none
+    }
+
+    # --- git ---
+
+    proc git_changed() {
+        self.files.take_changes()
+        self.changes.show()
+        alloc g := self.git
+        self.branch.show(g.there)
+        if g.there {
+            alloc name := g.branch == "" ? g.oid[:8] : g.branch
+            self.branch.set_text(name[:30] + (g.ahead > 0 ? f" ↑{g.ahead}" : "") + (g.behind > 0 ? f" ↓{g.behind}" : ""))
+        }
+        for d in self.docs { self.ask_before(d) }
+        return none
+    }
+    # The text at the last commit, to compare this one with.
+    proc ask_before(d) {
+        alloc key := d.kind == "file" and self.git.there and self.git.oid != "" and git.inside(self.git.top, d.path) != none ? self.git.oid + d.path : ""
+        if key == d.before_of { return none }
+        d.before_of := key
+        d.before := none
+        d.marks := {}
+        d.code.changes := none
+        if key == "" { return none }
+        self.git.committed(d.path, proc(b) {
+            if d.before_of != key or b == none { return none }
+            alloc text := files.told(files.understood(b), 0).cps
+            d.before := git.Before(text)
+            d.code.changes := proc(line) { return has_key(d.marks, line) ? d.marks[line] : "" }
+            self.compare(d)
+        })
+        return none
+    }
+    proc compare_soon(d) {
+        if d.before == none { return none }
+        if d.git_timer != 0 { self.win.cancel(d.git_timer) }
+        d.git_timer := self.win.after(SLOW, proc() {
+            d.git_timer := 0
+            self.compare(d)
+        })
+        return none
+    }
+    proc compare(d) {
+        if d.before == none { return none }
+        alloc lines := d.code.edit.lines
+        d.marks := git.marks_of(d.before.changes(lines), length(lines))
+        d.code.damage()
+        return none
+    }
+
+    # --- running ---
+
+    # What is to be run: {name, path, raw}, or none after saying why not.
+    proc target() {
+        if self.project != none and self.settings.target != "" {
+            for p in self.project.programs { if p[0] == self.settings.target { return {name: p[0], path: p[1], raw: p[2]} } }
+        }
+        alloc d := self.doc()
+        if d.kind == "file" and d.language() == "omg" and d.path != "" { return {name: d.name(), path: d.path, raw: is_raw(d.code.edit.lines)} }
+        if d.kind == "file" and d.language() == "omg" { return {name: d.name(), path: "", raw: false} }
+        self.tell(say.of("This is no program in OMG. Choose one beside the button."), "danger")
+        return none
+    }
+    proc folder_of(t) { return self.root != "" and project.seen_from(self.root, t.path) != t.path ? self.root : path.dirname(t.path) }
+    proc arguments_of(t) { return has_key(self.settings.arguments, t.path) ? editor.words_of(self.settings.arguments[t.path]) : [] }
+    proc is_busy() { return self.task != none or self.job != none or self.debugger.is_on() }
+    proc busy_already() {
+        if self.is_busy() == false { return false }
+        self.tell(say.fill("Another program is running. Stop it first ({1}).", [keys.shown("Shift+F5")]), "danger")
+        return true
+    }
+    # With everything saved: go(target).
+    proc with_target(go) {
+        if self.busy_already() { return none }
+        alloc t := self.target()
+        if t == none { return none }
+        # one without a file gets one first
+        if t.path == "" { return self.save(self.doc(), proc() { return self.with_target(go) }) }
+        return self.with_all_saved(proc() { return go(t) })
+    }
+    proc run_it() {
+        return self.with_target(proc(t) {
+            if t.raw { return self.build_target(t, proc(out) { return self.run_argv(t, [out, *self.arguments_of(t)]) }) }
+            return self.run_argv(t, [self.omg, t.path, *self.arguments_of(t)])
+        })
+    }
+    proc run_argv(t, argv) {
+        alloc dir := self.folder_of(t)
+        if self.settings.terminal {
+            self.show_only_terminals()
+            self.job := self.terminals.open(t.name, argv, dir, {}, proc(code) {
+                self.job := none
+                self.show_state()
+            })
+            return self.show_state()
+        }
+        alloc began := clock_ms()
+        self.entry.show(true)
+        self.launch(say.fill("{1} is running", [t.name]), argv, dir, proc(code) {
+            self.doing.set_text(ended_text(t.name, code, clock_ms() - began))
+            self.show_state()
+        })
+        return self.show_state()
+    }
+    proc build_it() { return self.with_target(proc(t) { return self.build_target(t, none) }) }
+    # Beside its file, or as `omg-pkg` would call it.
+    proc build_target(t, then) {
+        alloc out := path.join(path.dirname(t.path), path.stem(t.path))
+        self.launch(say.fill("{1} is being built", [t.name]), [self.omg, "--build", *(t.raw ? ["--raw"] : []), t.path, out], self.folder_of(t), proc(code) {
+            self.doing.set_text(code == 0 ? say.fill("{1} is built", [self.seen(out)]) : say.fill("{1} was not built", [t.name]))
+            self.show_state()
+            self.look_around()
+            if code == 0 and then != none { then(out) }
+        })
+        return self.show_state()
+    }
+    proc stop() {
+        if self.debugger.is_on() { return self.debugger.stop() }
+        if self.job != none { return self.terminals.shut(self.job) }
+        return super.stop()
+    }
+    proc no_omg(name, e) {
+        self.doing.set_text("")
+        ui.message(self.win, say.of("The program cannot be started"), say.about(name, errors.told(e)), "error")
+        return none
+    }
+
+    # --- the debugger ---
+
+    proc debug_it(first) {
+        return self.with_target(proc(t) {
+            if t.raw { return self.tell(say.of("The debugger does not know programs in raw mode"), "danger") }
+            self.output.start(self.folder_of(t))
+            self.began := [t.name, clock_ms()]
+            self.debugger.on_terminal := proc(argv, dir, env) {
+                self.show_only_terminals()
+                self.terminals.open(t.name, argv, dir, env, proc(code) { })
+                return true
+            }
+            if self.settings.terminal == false { self.show_panel(true) }
+            self.entry.show(self.settings.terminal == false)
+            self.doing.set_text(say.fill("{1} is being built", [t.name]))
+            self.debugger.start({program: t.path, args: self.arguments_of(t), dir: self.folder_of(t), terminal: self.settings.terminal, first: first})
+        })
+    }
+    alloc began := ["", 0]
+    alloc refused_for := ""
+    proc debug_refused(text) {
+        self.doing.set_text(say.fill("{1} was not started", [self.began[0]]))
+        self.output.say(utf8.cps(text + "\n"))
+        self.show_panel(true)
+        self.refused_for := self.began[0]
+        return none
+    }
+    proc is_standing() { return self.debugger.state == "stopped" }
+    proc go_on() { return self.debugger.go() }
+    proc debug_changed() {
+        alloc g := self.debugger
+        alloc name := self.began[0]
+        if g.state == "running" { self.doing.set_text(say.fill("{1} is running", [name])) }
+        if g.state == "stopped" {
+            g.passed()
+            self.show_side(3)
+            self.show_frame(false)
+            alloc why := {"breakpoint": say.of("Stopped at a breakpoint"), "step": say.of("One step further"), "entry": say.of("Before the first line"), "pause": say.of("Stopped where it was"), "exception": say.of("Stopped at an error")}
+            self.doing.set_text(has_key(why, g.why) ? why[g.why] : g.why)
+            if g.why == "exception" { self.tell(g.error, "danger") } else { self.hush() }
+        }
+        if g.state == "off" and name != "" {
+            self.entry.show(false)
+            if self.refused_for == "" { self.doing.set_text(g.code == none ? say.fill("{1} was stopped", [name]) : ended_text(name, g.code, clock_ms() - self.began[1])) }
+            self.refused_for := ""
+            self.began := ["", 0]
+            self.hush()
+        }
+        for d in self.docs { self.show_stand(d) }
+        self.inspector.changed()
+        self.help.words.close()
+        self.show_state()
+        return self.refresh()
+    }
+    # Which buttons there are.
+    proc show_state() {
+        alloc g := self.debugger
+        alloc on := g.is_on()
+        for b in self.runs { b.show(on == false) }
+        for b2 in self.runs[1:] { b2.enable(self.is_busy() == false) }
+        self.going.show(g.state == "stopped")
+        self.pausing.show(g.state == "running" or g.state == "starting")
+        self.pausing.enable(g.state == "running")
+        for b3 in self.steps {
+            b3.show(on)
+            b3.enable(g.state == "stopped")
+        }
+        self.ending.show(self.is_busy())
+        self.stopper.enable(self.is_busy())
+        self.saying.set_text(on ? (g.state == "stopped" and g.frame() != none ? f"{path.basename(g.frame().path)}:{g.frame().line + 1}  {g.frame().name}" : self.doing.text) : "")
+        return none
+    }
+    # The line where it stands, in a file that is open.
+    proc show_stand(d) {
+        alloc g := self.debugger
+        alloc stands := -1
+        alloc calls := -1
+        if g.state == "stopped" and d.path != "" {
+            if length(g.frames) > 0 and g.frames[0].path == d.path { stands := g.frames[0].line }
+            if g.at > 0 and g.frame().path == d.path { calls := g.frame().line }
+        }
+        if stands != d.code.stands or calls != d.code.calls {
+            d.code.stands := stands
+            d.code.calls := calls
+            d.code.damage()
+        }
+        return none
+    }
+    proc show_frame(stay) {
+        alloc f := self.debugger.frame()
+        if f == none or f.path == "" or file_exists(f.path) == false { return none }
+        return self.show_range(f.path, f.line, 0, 0, stay or self.win.focused == none or self.is_text(self.win.focused))
+    }
+    proc is_text(k) {
+        for d in self.docs { if d.code.id == k.id { return true } }
+        return false
+    }
+    # A caller, in the list of calls.
+    proc look_at_call(i, stay) {
+        self.debugger.at := i
+        self.show_frame(stay)
+        for d in self.docs { self.show_stand(d) }
+        self.inspector.fetch()
+        return self.show_state()
+    }
+
+    # --- breakpoints ---
+
+    proc breaks_of(p) { return has_key(self.settings.breaks, p) ? self.settings.breaks[p] : [] }
+    proc point_at(p, line) {
+        for b in self.breaks_of(p) { if b.line == line { return b } }
+        return none
+    }
+    # For Page.breaks.
+    proc break_at(p, line) {
+        alloc b := self.point_at(p, line)
+        if b == none { return "" }
+        if b.on == false or self.debugger.why_not(p, line) != "" { return "off" }
+        return b.log != "" ? "log" : (b.condition != "" ? "if" : "on")
+    }
+    proc breaks_shown(p) {
+        alloc d := self.with_path(p)
+        if d != none { d.code.damage() }
+        return self.inspector.show()
+    }
+    proc breaks_changed(p) {
+        if has_key(self.settings.breaks, p) and length(self.settings.breaks[p]) == 0 { dict_delete(self.settings.breaks, p) }
+        self.keep_settings()
+        self.debugger.tell_breaks(p)
+        return self.breaks_shown(p)
+    }
+    proc set_break(p, line, more) {
+        if p == "" { return self.tell(say.of("Save the file first"), "text") }
+        alloc b := self.point_at(p, line)
+        if b == none {
+            b := {line: line, on: true, condition: "", log: ""}
+            alloc list := [x for x in self.breaks_of(p) if x.line < line]
+            self.settings.breaks[p] := [*list, b, *[x for x in self.breaks_of(p) if x.line > line]]
+        }
+        for k in more { b[k] := more[k] }
+        return self.breaks_changed(p)
+    }
+    proc toggle_break(p, line) {
+        if self.point_at(p, line) == none { return self.set_break(p, line, {}) }
+        self.settings.breaks[p] := [b for b in self.breaks_of(p) if b.line != line]
+        return self.breaks_changed(p)
+    }
+    proc switch_break(p, b) {
+        b.on := b.on == false
+        return self.breaks_changed(p)
+    }
+    proc clear_breaks() {
+        alloc paths := dict_keys(self.settings.breaks)
+        for p in paths { self.settings.breaks[p] := [] }
+        for p2 in paths { self.breaks_changed(p2) }
+        return none
+    }
+    proc ask_condition(p, line) {
+        alloc b := self.point_at(p, line)
+        ui.prompt(self.win, "Condition", "Stop there only if this is true, such as i > 100", b == none ? "" : b.condition, "Set", proc(s) { self.set_break(p, line, {condition: str.trim(s), on: true}) })
+        return none
+    }
+    proc ask_log(p, line) {
+        alloc b := self.point_at(p, line)
+        ui.prompt(self.win, "Write down", "Do not stop there, but write this into the output. {x} is the value of x.", b == none ? "" : b.log, "Set", proc(s) { self.set_break(p, line, {log: s, on: true}) })
+        return none
+    }
+    proc break_items(p, line) {
+        if self.settings.breaks == none or p == "" { return none }
+        alloc b := self.point_at(p, line)
+        return [
+            ui.item(b == none ? "Breakpoint here" : "Remove the breakpoint", "F9", proc() { self.toggle_break(p, line) }), ui.item("Condition...", "", proc() { self.ask_condition(p, line) }),
+            ui.item("Write something down instead...", "", proc() { self.ask_log(p, line) }), *(b == none ? [] : [ui.tick("On", b.on, proc(on) { self.switch_break(p, b) })]), ui.line(),
+            ui.set(ui.item("Run to here", "", proc() { self.debugger.until(p, line) }), {enabled: self.is_standing()})
+        ]
+    }
+    # They stay with their lines.
+    proc move_breaks(d, line, old, new) {
+        if d.path == "" or not has_key(self.settings.breaks, d.path) { return none }
+        alloc lines := d.code.edit.lines
+        # a line that was pushed down by a new one above it
+        alloc pushed := new > old and code.blanks(lines[line]) == length(lines[line])
+        alloc had := {}
+        alloc out := []
+        for b in self.settings.breaks[d.path] {
+            if b.line >= line + old or pushed and b.line >= line { b.line += new - old } elif b.line >= line + new { b.line := line + new - 1 }
+            if has_key(had, b.line) { continue }
+            had[b.line] := true
+            append(out, b)
+        }
+        self.settings.breaks[d.path] := out
+        self.keep_settings()
+        return self.inspector.show()
+    }
+
+    # --- folders and projects ---
+
+    # A window for each. One with nothing in it is not kept.
+    proc open_folder(p) {
+        try { self.o.open_window(p) } except e { return ui.message(self.win, say.of("The folder cannot be opened"), say.about(p, errors.told(e)), "error") }
+        if self.root == "" and length([d for d in self.docs if d.is_blank() == false]) == 0 { self.quit() }
+        return none
+    }
+    proc ask_for_folder() {
+        ui.choose_folder(self.win, {title: "Open a folder", folder: self.root == "" ? self.folder : path.dirname(self.root)}, proc(p) { self.open_folder(p) })
+        return none
+    }
+    # omg-pkg makes one: a folder with an omg.toml and a program.
+    proc ask_for_project() {
+        ui.save_file(self.win, {title: "New project", folder: self.root == "" ? self.folder : path.dirname(self.root), name: ""}, proc(p) {
+            runner.Run(self.win, [self.programs.pkg, "new", path.basename(p), "--program"], {dir: path.dirname(p)}, proc(r) {
+                if r.code != 0 { return ui.message(self.win, "The project cannot be made", str.trim(r.wrong == "" ? r.text() : r.wrong), "error") }
+                return self.open_folder(p)
+            })
+        })
+        return none
+    }
+    # What omg-pkg does for this project, with its words in the output.
+    proc package(says, argv) {
+        if self.busy_already() { return none }
+        return self.with_all_saved(proc() {
+            self.launch(says, [self.programs.pkg, *argv], self.root, proc(code) {
+                self.doing.set_text(code == 0 ? say.of("Done") : say.of("That did not work"))
+                self.files_moved([[path.join(self.root, "omg.toml"), 2]])
+                self.show_state()
+            })
+            self.show_state()
+        })
+    }
+
+    # --- keys ---
+
+    # Before the text hears of it.
+    proc early_key(d, name, held) {
+        if self.help.key(name, held) { return true }
+        if held == core.CTRL and (name == " " or name == "space") {
+            self.help.suggest(true)
+            return true
+        }
+        return false
+    }
+    # After everything that has the keyboard, and before the menus.
+    proc late_key(name, held) {
+        # these are for the text only while the keyboard is there: after
+        # Ctrl+A in a list the next letter would be all that is left of it
+        if held == core.CTRL and (name in ["a", "c", "v", "x"]) and self.is_text(self.win.focused) == false { return true }
+        if self.debugger.is_on() == false { return false }
+        if name == "f10" and held == 0 { self.debugger.over() }
+        elif name == "f11" and held == 0 { self.debugger.into() }
+        elif name == "f11" and held == core.SHIFT { self.debugger.out() }
+        else { return false }
+        return true
+    }
+
+    # Of the keys that are typed into a terminal: what ends and starts
+    # programs is for the window, and so are the steps while one stands.
+    proc is_ours(name, held) {
+        if name == "f5" and (held == core.SHIFT or held == core.CTRL) { return true }
+        if self.is_standing() { return (name in ["f5", "f9", "f10"]) and held == 0 or name == "f11" and (held == 0 or held == core.SHIFT) }
+        return held == core.CTRL + core.SHIFT and length(name) == 1
+    }
+
+    # --- the menus ---
+
+    proc can(text, key, fn, yes) { return ui.set(ui.item(text, key, fn), {enabled: yes}) }
+    proc file_menu() {
+        alloc d := self.doc()
+        alloc recent := [self.recent_item(p) for p in self.settings.recent if self.with_path(p) == none]
+        alloc folders_ := self.o.recent_folders()
+        proc folder_item(p) { return ui.item(p, "", proc() { self.open_folder(p) }) }
+        return [
+            ui.item("New", "Ctrl+N", proc() { self.new_doc() }), ui.item("Open...", "Ctrl+O", proc() { self.ask_to_open() }),
+            self.can("Open a file of the project...", "Ctrl+P", proc() { self.pick_file() }, self.root != ""), ui.set(ui.more("Open again", recent), {enabled: length(recent) > 0}), ui.line(),
+            ui.item("Open a folder...", "Ctrl+Shift+N", proc() { self.ask_for_folder() }), ui.set(ui.more("Folders", [folder_item(p) for p in folders_]), {enabled: length(folders_) > 0}),
+            ui.item("New project...", "", proc() { self.ask_for_project() }), ui.line(),
+            self.can("Save", "Ctrl+S", proc() { self.save(self.doc(), none) }, d.kind == "file"), self.can("Save as...", "Ctrl+Shift+S", proc() { self.save_as(self.doc(), none) }, d.kind == "file"), ui.item("Save all", "", proc() { self.save_all() }), ui.line(),
+            ui.more("Line ends", [
+                ui.tick("LF: Linux, macOS, OMG OS", d.how.eol == "\n", proc(on) { self.set_eol("\n") }), ui.tick("CRLF: Windows", d.how.eol != "\n", proc(on) { self.set_eol("\r\n") })
+            ]), ui.item("Characters...", "", proc() { self.ask_characters() }), self.can("Print...", "", proc() { self.print() }, ask.is_here()), ui.line(),
+            ui.item("Close", "Ctrl+W", proc() { self.close_doc(self.doc(), none) }), ui.item("Quit", "Ctrl+Q", proc() { self.quit() })
+        ]
+    }
+    proc edit_menu() {
+        alloc known := self.is_known(self.doc())
+        return [
+            *super.edit_menu(), ui.line(), self.can("Suggest", "Ctrl+Space", proc() { self.help.suggest(true) }, known), self.can("Repair...", "Alt+Enter", proc() { self.repair() }, known),
+            self.can("Another name...", "F2", proc() { self.rename() }, known), self.can("Format", "Ctrl+Shift+I", proc() { self.format() }, self.doc().language() == "omg")
+        ]
+    }
+    proc text_menu() {
+        alloc e := self.doc().code.edit
+        alloc some := e.has_selection()
+        alloc known := self.is_known(self.doc())
+        proc c() { return self.doc().code }
+        return [
+            self.can("Go to the declaration", "F12", proc() { self.go_to_definition() }, known), self.can("Where it is used", "Shift+F12", proc() { self.show_uses() }, known), self.can("Another name...", "F2", proc() { self.rename() }, known),
+            self.can("Repair...", "Alt+Enter", proc() { self.repair() }, known), ui.line(), self.can("Cut", "Ctrl+X", proc() { c().cut() }, some), self.can("Copy", "Ctrl+C", proc() { c().copy() }, some), self.can("Paste", "Ctrl+V", proc() { c().paste() }, c().readonly == false), ui.line(),
+            self.can("Breakpoint", "F9", proc() { self.toggle_break(self.doc().path, c().edit.caret[0]) }, known), self.can("Run to here", "", proc() { self.debugger.until(self.doc().path, c().edit.caret[0]) }, self.is_standing() and known),
+            self.can("Watch it", "", proc() { self.inspector.work_out(self.said_here()) }, known and self.said_here() != "")
+        ]
+    }
+    # What is selected, or the name at the caret with what it belongs to.
+    proc said_here() {
+        alloc e := self.doc().code.edit
+        if e.has_selection() { return e.start()[0] == e.end()[0] ? e.selected() : "" }
+        return helping.name_at(e.lines[e.caret[0]], e.caret[1])
+    }
+    proc search_menu() {
+        return [
+            ui.item("Find...", "Ctrl+F", proc() { self.show_find(false) }), ui.item("Find the next", "F3", proc() { self.find_next(1) }), ui.item("Find the one before", "Shift+F3", proc() { self.find_next(-1) }),
+            ui.item("Replace...", "Ctrl+H", proc() { self.show_find(true) }), ui.line(), self.can("Search in all files...", "Ctrl+Shift+F", proc() { self.search_all(false) }, self.root != ""),
+            self.can("Replace in all files...", "Ctrl+Shift+H", proc() { self.search_all(true) }, self.root != "")
+        ]
+    }
+    proc go_menu() {
+        alloc known := self.is_known(self.doc())
+        return [
+            self.can("Go to the declaration", "F12", proc() { self.go_to_definition() }, known), self.can("Where it is used", "Shift+F12", proc() { self.show_uses() }, known), self.can("What is this?", "Ctrl+I", proc() { self.help.about_caret() }, true), ui.line(),
+            self.can("Names in this file...", "Ctrl+Shift+O", proc() { self.pick_name() }, known), self.can("Names in the project...", "Ctrl+T", proc() { self.pick_name_of_all() }, self.server.works()), ui.line(),
+            self.can("Back", "Alt+Left", proc() { self.back() }, self.trail_at > 0), self.can("Forward", "Alt+Right", proc() { self.forward() }, self.trail_at + 1 < length(self.trail)), ui.line(),
+            ui.item("The next problem", "F8", proc() { self.next_problem() }), ui.item("The problem before", "Shift+F8", proc() { self.next_problem_by(-1) }), ui.line(),
+            ui.item("Go to line...", "Ctrl+G", proc() { self.ask_for_line() }), ui.item("Go to the other bracket", "Ctrl+B", proc() { self.doc().code.go_to_pair() })
+        ]
+    }
+    proc program_menu() {
+        alloc g := self.debugger
+        alloc free := self.is_busy() == false
+        alloc stands := self.is_standing()
+        alloc d := self.doc()
+        return [
+            g.is_on() ? self.can("Go on", "F5", proc() { self.go_on() }, stands) : self.can("Run in the debugger", "F5", proc() { self.debug_it(false) }, free), self.can("Run", "Ctrl+F5", proc() { self.run_it() }, free),
+            self.can("Go through it from the first line", "", proc() { self.debug_it(true) }, free), self.can("Arguments...", "", proc() { self.ask_arguments() }, true), ui.tick("Run it in a terminal", self.settings.terminal, proc(on) {
+                self.settings.terminal := on
+                self.keep_settings()
+            }), self.can("End the program", "Shift+F5", proc() { self.stop() }, free == false), ui.line(),
+            self.can("To the next line", "F10", proc() { g.over() }, stands), self.can("Into the call", "F11", proc() { g.into() }, stands), self.can("Out of the proc", "Shift+F11", proc() { g.out() }, stands),
+            self.can("Stop where it is", "F6", proc() { g.pause() }, g.state == "running"), ui.line(), self.can("Breakpoint", "F9", proc() { self.toggle_break(d.path, d.code.edit.caret[0]) }, self.is_known(d)),
+            ui.more("Stop at errors", [self.errors_item("That nothing catches", "uncaught"), self.errors_item("All", "all"), self.errors_item("None", "none")]), ui.line(),
+            self.can("Build", "F7", proc() { self.build_it() }, free), self.can("Add a package...", "", proc() {
+                ui.prompt(self.win, "Add a package", "Its name, a folder or an address", "", "Add", proc(s) { if str.trim(s) != "" { self.package(say.fill("{1} is being added", [str.trim(s)]), ["add", str.trim(s)]) } })
+            }, free and self.project != none and self.project.has_manifest), self.can("Fetch the packages", "", proc() { self.package(say.of("The packages are being fetched"), ["fetch"]) }, free and self.project != none and self.project.has_manifest)
+        ]
+    }
+    proc errors_item(text, which) {
+        return ui.tick(text, self.settings.errors == which, proc(on) {
+            self.settings.errors := which
+            self.debugger.errors := which
+            self.debugger.tell_errors()
+            self.keep_settings()
+        })
+    }
+    proc ask_arguments() {
+        alloc t := self.target()
+        if t == none { return none }
+        ui.prompt(self.win, "Arguments", say.fill("What {1} is started with", [t.name]), has_key(self.settings.arguments, t.path) ? self.settings.arguments[t.path] : "", "Set", proc(s) {
+            if str.trim(s) == "" { dict_delete(self.settings.arguments, t.path) } else { self.settings.arguments[t.path] := s }
+            self.keep_settings()
+        })
+        return none
+    }
+    proc git_menu() { return [self.can("Commit...", "Ctrl+K", proc() {
+        self.show_side(2)
+        self.win.set_focus(self.changes.words)
+    }, self.git.there), ui.line(), *self.changes.items()] }
+    proc view_menu() {
+        proc side(text, key, at) { return ui.item(text, key, proc() {
+            self.show_side(at)
+            self.win.set_focus([self.files.tree, self.searching.field, self.changes.tree, self.inspector.tree][at])
+        }) }
+        return [
+            side("Files", "Ctrl+Shift+E", 0), side("Changes", "Ctrl+Shift+G", 2), side("Debugger", "Ctrl+Shift+D", 3), ui.tick("The side", self.side.shown, proc(on) {
+                self.settings.side := on
+                self.side.show(on)
+                self.keep_settings()
+            }), ui.line(),
+            ui.item("Output", "Ctrl+Shift+U", proc() { self.show_bottom(0) }), ui.item("Problems", "Ctrl+Shift+M", proc() { self.show_bottom(1) }), ui.item("Terminal", "Ctrl+`", proc() { self.show_bottom(2) }), ui.line(),
+            ui.tick("Close brackets", self.settings.closes, proc(on) {
+                self.settings.closes := on
+                for d in self.docs { d.code.closes := on }
+                self.keep_settings()
+            }), *[i for i in super.view_menu() if i.text != say.of("Output")]
+        ]
+    }
+}
+
+# --- small things ---------------------------------------------------------------------------
+
+# The names of the server's numbers for kinds of names, as colours here:
+# tools/lsp/semantic.omg has them in this order.
+alloc COLOURS := ["code_name", "code_name", "code_name", "", "", "", "code_name"]
+proc colours_in(data) {
+    alloc out := []
+    alloc line := 0
+    alloc col := 0
+    alloc i := 0
+    loop i + 4 < length(data) {
+        if data[i] > 0 { col := 0 }
+        line += data[i]
+        col += data[i + 1]
+        alloc color := data[i + 3] < length(COLOURS) ? COLOURS[data[i + 3]] : ""
+        append(out, [line, col, col + data[i + 2], color == "" ? "text" : color])
+        i += 5
+    }
+    return out
+}
+proc diff_inks(cps) {
+    if length(cps) == 0 { return [] }
+    alloc c := cps[0]
+    if c == 64 { return [[0, length(cps), "code_word"]] }
+    if c == 43 { return [[0, length(cps), "good"]] }
+    if c == 45 { return [[0, length(cps), "danger"]] }
+    return c == 32 or c == 9 ? [] : [[0, length(cps), "code_name"]]
+}
+# The text when all of these are done: [[from, to, text], ...].
+proc applied(lines, list) {
+    alloc out := []
+    alloc at := [0, 0]
+    proc copy(to) {
+        alloc [line, col] := at
+        loop line < to[0] {
+            for c in lines[line][col:] { append(out, c) }
+            append(out, 10)
+            line += 1
+            col := 0
+        }
+        for c2 in lines[line][col:to[1]] { append(out, c2) }
+        at := to
+    }
+    proc real(p) { return p[0] >= length(lines) ? [length(lines) - 1, length(lines[length(lines) - 1])] : [p[0], core.least_of(p[1], length(lines[p[0]]))] }
+    for [from, to, text] in page.sorted_edits(list) {
+        if edit.before(real(from), at) { continue }
+        copy(real(from))
+        for c in utf8.cps(text) { append(out, c) }
+        at := real(to)
+    }
+    copy(real([length(lines), 0]))
+    return out
+}
+# Is it in raw mode? Only there the names of these operations exist.
+proc is_raw(lines) {
+    for l in lines {
+        for i, c in l {
+            if c != 95 or i + 6 >= length(l) or l[i + 1] != 95 { continue }
+            alloc word := utf8.encode(l[i:i + 9])
+            if word[:6] == "__peek" or word[:6] == "__poke" or word == "__syscall" { return true }
+        }
+    }
+    return false
+}
+proc ended_text(name, code, ms) {
+    alloc s := ms // 100
+    alloc time := say.number(f"{s // 10}.{s % 10}")
+    if code == 0 { return say.fill("{1} has ended after {2} s", [name, time]) }
+    return code == none or code > 128 ? say.fill("{1} was stopped after {2} s", [name, time]) : say.fill("{1} has ended with code {3} after {2} s", [name, time, code])
+}
