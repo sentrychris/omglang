@@ -22,6 +22,7 @@
 #
 # Pages of the browser's own (history, bookmarks) are shown in the same way.
 
+import "../../std/list.omg" as list
 import "util.omg" as u
 import "charsets.omg" as charsets
 import "../lib/utf8.omg" as utf8
@@ -57,6 +58,9 @@ import "aloud.omg" as aloud
 import "typed.omg" as typed
 import "own.omg" as own
 import "pane.omg" as pane
+import "ahead.omg" as ahead
+import "coming.omg" as coming
+import "loader.omg" as loader
 import "framed.omg" as framed
 import "confine.omg" as confine
 import "door.omg" as door
@@ -1039,6 +1043,8 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
     css.lend_mover(motion.mover)
     webfonts.forget()
     sheet_cache := {}
+    coming_sheets := {}
+    late_sheets := []
     js_down := false
     rolling := {}
     held := false
@@ -1052,7 +1058,8 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
     csp.begin(url.parse(has_home ? inside.home : address), boxes)
     csp.add(says, false)
     alloc [name, told] := charsets.of_page(bytes, charset)
-    alloc d := tree.begin(charsets.decoded(name, bytes), may_script())
+    alloc text := charsets.decoded(name, bytes)
+    alloc d := tree.begin(text, may_script())
     tree.allow_shadows(true)
     d.charset := name
     d.told := told
@@ -1060,7 +1067,7 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
     # goes on from there
     loop not tree.is_done() {
         alloc first := tree.go_on()
-        if first != false and dom.is_script(first) {
+        if first != false and first.tag == "script" and dom.is_script(first) {
             tree.hold(first)
             break
         }
@@ -1107,6 +1114,7 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
     pane.tell(["title", title])
     number_details()
     framed.survey(doc)
+    look_ahead(text)
     return true
 }
 
@@ -1172,25 +1180,97 @@ proc ask_for(kind, node) {
     return w
 }
 
-# What a page needs: from a server, or something that its own scripts have
+# What a page needs, once it is there: from a server, or something that its own scripts have
 # made (URL.createObjectURL), or that is in the address itself (data:).
-proc fetch(address, w) {
-    if u.starts_with(address, "blob:") {
-        alloc blob := addresses.blob_at(address)
-        alloc may := w.may
-        if blob == none or w.method != "GET" or (may != false and not may(url.parse(address), false)) {
-            return {status: 0, error: blob == none ? "there is no such thing" : net.NOT_ALLOWED, headers: {}, body: to_bytes([]), url: address, type: "error"}
-        }
-        return {status: 200, reason: "OK", error: "", headers: {"content-type": blob[1], "content-length": f"{length(blob[0])}"}, body: blob[0], url: address, type: "basic"}
-    }
-    if u.starts_with(u.lower(address), "data:") {
-        return net.fetch(address, w)
-    }
-    alloc r := pane.fetch(address, said_of(w), w.may, tick)
+proc fetch(address, w) { return taken(coming.wait(coming.begin(address, w, none), tick)) }
+
+proc taken(r) {
     if r.status == 0 and r.error == "stopped" {
         halt := halt or busy         # nothing else comes either, which is said a moment later
     }
     return r
+}
+
+# What an attribute says, where that is one of some words
+proc word_of(node, name) { return has_key(node.attrs, name) ? u.lower(u.trim(node.attrs[name])) : "" }
+
+# Ask for what the text `b` of the page names, before the page has been read as far as that.
+proc look_ahead(b) {
+    if not coming.is_far(base_url) { return none }
+    alloc from := base_url
+    alloc based := false
+    alloc in_force := 0              # rules in <meta> that count already: behind the next one others may hold
+    for m in html.find_all(doc, "meta", []) { if csp.of_meta(m) != "" { in_force += 1 } }
+    ahead.look(b, 0, may_script(), proc(node) {
+        alloc has := node.attrs
+        proc at(name) { return has_key(has, name) and u.trim(has[name]) != "" ? url.resolve_in(from, has[name], doc.charset) : "" }
+        match node.tag {
+            case "base" {
+                if has_key(has, "href") and not based {
+                    based := true
+                    alloc to := url.resolve_in(url.without_frag(page_url), has["href"], doc.charset)
+                    if to != "" and csp.quietly(proc() { return csp.may_have("base", url.parse(to), node, false) }) { from := to }
+                }
+            }
+            case "meta" {
+                if csp.of_meta(node) != "" {
+                    in_force -= 1
+                    return in_force >= 0
+                }
+            }
+            case "script" {
+                alloc kind := dom.script_kind(node)
+                if at("src") != "" and (kind == "module" or kind == "classic" and not has_key(has, "nomodule")) {
+                    alloc w := ask_for("script", node)
+                    if kind == "module" { w := {**w, **loader.how(at("src"), node, "")} }
+                    coming.early(at("src"), w, kind == "module" or has_key(has, "async") or has_key(has, "defer") ? coming.LATER : coming.SCRIPT)
+                }
+            }
+            case "link" { link_ahead(node, at("href")) }
+            case "img" {
+                # (without scripts nobody asks for a picture that is not shown)
+                if may_script() ? word_of(node, "loading") != "lazy" : not u.contains(u.join(u.words(word_of(node, "style")), ""), "display:none") {
+                    alloc one := sources.choose(node, node.before)
+                    alloc where := one == false ? "" : url.resolve_in(from, one.where, doc.charset)
+                    if where != "" { coming.early(where, ask_for("picture", node), coming.PICTURE) }
+                }
+            }
+        }
+        return true
+    })
+    return none
+}
+
+# What kind of thing a <link rel=preload> is about
+alloc PRELOADED := {script: "script", style: "style", image: "picture", font: "font", fetch: "data"}
+
+proc link_ahead(node, where) {
+    if where != "" {
+        if is_sheet_link(node) { coming.early(where, ask_for("style", node), coming.SHEET) } else { preload(node, where) }
+    }
+    return none
+}
+
+# Ask for what a <link rel=preload> or a <link rel=modulepreload> names, at `where`. None when it is no such thing, or
+# when it comes at once in any case.
+proc preload(node, where) {
+    alloc rel := u.words(word_of(node, "rel"))
+    alloc kind := word_of(node, "as")
+    alloc w := none
+    if "modulepreload" in rel {
+        w := {**ask_for("script", node), **loader.how(where, node, "")}
+    } elif "preload" in rel and has_key(PRELOADED, kind) {
+        if has_key(node.attrs, "media") and not css.media_query(node.attrs["media"]) { return none }
+        w := ask_for(PRELOADED[kind], node)
+        if kind == "image" and has_key(node.attrs, "imagesrcset") {
+            alloc one := sources.choose({attrs: {src: where, srcset: node.attrs["imagesrcset"], sizes: has_key(node.attrs, "imagesizes") ? node.attrs["imagesizes"] : ""}}, [])
+            where := one == false ? "" : in_page(one.where)
+        }
+    }
+    if w == none or where == "" { return none }
+    alloc one := coming.early(where, w, kind == "style" ? coming.SHEET : coming.LATER)
+    if one != none { one.keeps := true }
+    return one
 }
 
 # A page from times when nobody looked at it may call its own style sheets
@@ -1205,29 +1285,50 @@ proc sheet_key(where, w) {
     return f"{w.mode} {w.credentials} {w.integrity} {w.nonce} {where}"
 }
 
-# Fetch a style sheet, the sheets it imports first. `w` says how. `layer`
+# Read a style sheet, the sheets it imports first. `w` says how it is asked for. `layer`
 # is the name of the layer that it belongs into, or false; `set` the encoding
 # it is in if nobody says otherwise ("" if that is not known).
 proc load_sheet(address, media, depth, w, layer, set) {
-    if sheet_count >= 60 or depth > 4 or halt {
+    if sheet_count >= MOST_SHEETS or depth > 4 or halt {
         return false
     }
     sheet_count += 1
     alloc had := have_sheet(address, w, set)
-    return had != false and add_sheet(had[0], had[1], media, depth, had[2], layer, had[3])
+    if had == none {
+        lacks_sheet := true
+        return true
+    }
+    return had != false and add_sheet(had[0], had[4], had[1], media, depth, had[2], layer, had[3])
 }
 
+alloc MOST_SHEETS := 60
+alloc lacks_sheet := false     # did load_sheet() come by one that is not here yet?
+
 # A sheet as [bytes in UTF-8, where it is from, what others may hear of that,
-# the encoding it came in], or false. Scripts change pages, and then it is
-# asked for again.
+# the encoding it came in, what it imports], false when it cannot be had, or none when it has not
+# come yet: it has been asked for then. Scripts change pages, and then it is asked for again.
 proc have_sheet(address, w, set) {
     alloc key := sheet_key(address, w)
     if has_key(sheet_cache, key) {
         return sheet_cache[key]
     }
-    set_status(say.fill("Loading {1}", [address]))
-    tick()
-    alloc r := fetch(address, w)
+    if not has_key(coming_sheets, key) {
+        if length(coming_sheets) >= MOST_SHEETS {
+            return none              # (when one of the others is here)
+        }
+        set_status(say.fill("Loading {1}", [address]))
+        coming_sheets[key] := coming.begin(address, w, coming.SHEET)
+    }
+    if coming_sheets[key].is_stopped() and not halt {
+        # the page was to go elsewhere; if it stays after all, it needs this
+        if is_left() { return none }
+        coming_sheets[key] := coming.begin(address, w, coming.SHEET)
+    }
+    if not coming_sheets[key].is_here() {
+        return none
+    }
+    alloc r := taken(coming_sheets[key].r)
+    dict_delete(coming_sheets, key)
     if r.status < 200 or r.status >= 300 {
         if r.error != "stopped" {
             sheet_cache[key] := false
@@ -1243,16 +1344,29 @@ proc have_sheet(address, w, set) {
     if said == "" {
         said := set
     }
-    sheet_cache[key] := [is_sheet(r) ? charsets.text_of(r.body, said, "") : to_bytes([]), r.url, policy, said]
+    alloc bytes := is_sheet(r) ? charsets.text_of(r.body, said, "") : to_bytes([])
+    sheet_cache[key] := [bytes, r.url, policy, said, css.imports_of(bytes)]
     return sheet_cache[key]
 }
 
-# `policy` is what others may hear of the address of the sheet when it asks
-# for more; false for one that stands in the page itself. Gives whether all
-# that it asks for has come.
-proc add_sheet(bytes, address, media, depth, policy, layer, set) {
+alloc coming_sheets := {}      # see sheet_key -> what has been asked for (see coming.omg)
+
+# How a sheet from `address` asks for another one; `policy` as for add_sheet().
+proc for_import(address, policy) {
+    alloc w := ask_for("style", false)
+    if policy != false {
+        w.source := url.parse(address)
+        w.policy := policy
+    }
+    return w
+}
+
+# `imports` is what css.imports_of(bytes) gives, and `policy` what others may hear of the address of the
+# sheet when it asks for more; false for one that stands in the page itself. Gives whether all
+# that it asks for could be had, as far as it has come.
+proc add_sheet(bytes, imports, address, media, depth, policy, layer, set) {
     alloc all := true
-    for imp in css.imports_of(bytes) {
+    for imp in imports {
         if imp[0] == "" {
             css.name_layers(layer == false ? 0 : css.layer_in(0, layer), imp[1])
             continue
@@ -1270,12 +1384,7 @@ proc add_sheet(bytes, address, media, depth, policy, layer, set) {
                 alloc name := says[1] == "" ? f"import {sheet_count}" : says[1]
                 into := layer == false ? name : layer + "." + name
             }
-            alloc w := ask_for("style", false)
-            if policy != false {
-                w.source := url.parse(address)
-                w.policy := policy
-            }
-            all := load_sheet(where, m, depth + 1, w, into, set) and all
+            all := load_sheet(where, m, depth + 1, for_import(address, policy), into, set) and all
         }
     }
     css.set_base(address)
@@ -1284,6 +1393,87 @@ proc add_sheet(bytes, address, media, depth, policy, layer, set) {
         heard[address] := policy
     }
     return all
+}
+
+# --- sheets that have not come yet ---
+
+alloc late_sheets := []        # the <link> and <style> elements that want some of them
+
+# Has a sheet come, with all that it imports? None when it has not, and else whether all of
+# it could be had. What is missing has been asked for then.
+proc how_sheet_went(address, w, set, depth) {
+    seen_sheets += 1
+    if depth > 4 or seen_sheets > MOST_SHEETS { return false }
+    alloc had := have_sheet(address, w, set)
+    return had == none or had == false ? had : how_imports_went(had[4], had[1], had[2], had[3], depth)
+}
+
+proc how_imports_went(imports, address, policy, set, depth) {
+    alloc all := true
+    for imp in imports {
+        alloc where := imp[0] == "" ? "" : url.resolve(address, imp[0])
+        if where != "" and css.import_says(imp[1])[2] {
+            alloc one := how_sheet_went(where, for_import(address, policy), set, depth + 1)
+            all := one == none or all == none ? none : one and all
+        }
+    }
+    return all
+}
+alloc seen_sheets := 0
+
+# The same for a <link> or <style>
+proc how_it_went(node) {
+    alloc set := has_key(doc, "told") and doc.told ? doc.charset : ""
+    seen_sheets := 0
+    if node.tag == "style" {
+        alloc text := html.text_of(node)
+        if not has_key(node, "imports") or node.imports[0] != text { node.imports := [text, css.imports_of(string_bytes(text))] }
+        return how_imports_went(node.imports[1], base_url, false, set, 0)
+    }
+    alloc where := is_sheet_link(node) ? in_page(node.attrs["href"]) : ""
+    return where == "" ? false : how_sheet_went(where, ask_for("style", node), encoding_of(node, set), 0)
+}
+
+# The parser has come by this element, which may bring rules, or a script has put it in: ask for them.
+proc js_given(node) {
+    if length([1 for other in late_sheets if other.nid == node.nid]) > 0 or
+        not (node.tag == "link" ? is_sheet_link(node) : dom.is_css(node) and u.contains(html.text_of(node), "@import")) {
+        return none
+    }
+    alloc good := how_it_went(node)
+    if good == none {
+        append(late_sheets, node)
+    } elif node.tag == "link" and not has_key(node, "told") {
+        node.sheet := good
+        dom.sheet_came(node, good, false)
+    }
+}
+
+# Which of those that were missing are here? Did any come?
+proc take_sheets() {
+    if length(late_sheets) == 0 { return false }
+    alloc left := []
+    alloc did := false
+    for node in late_sheets {
+        alloc good := how_it_went(node)
+        if good == none {
+            append(left, node)
+        } else {
+            node.sheet_comes := false
+            node.sheet := good
+            did := true
+            if js_on { dom.sheet_came(node, good, true) }
+        }
+    }
+    late_sheets := left
+    return did
+}
+
+# Scripts, and whoever looks at the page, wait for the sheets that stand in what has been read of
+# it, unless they are for something else, such as a printer. Or only those of the element `one`.
+proc are_sheets_here(one) {
+    take_sheets()
+    return length([1 for node in late_sheets if (one == none ? has_key(node, "in_text") : node.nid == one.nid) and css.media_query(has_key(node.attrs, "media") ? node.attrs["media"] : "")]) == 0
 }
 
 alloc heard := {}              # address of a sheet -> what others may hear of it, when it asks for a font
@@ -1298,6 +1488,7 @@ proc load_styles() {
         css.add_sheet(string_bytes(FOR_NO_SCRIPTS), 0, -1, false)
     }
     sheet_count := 0
+    late_sheets := []
     read_sheets(doc)
     if js_on {
         read_adopted(dom.adopted(doc))
@@ -1313,7 +1504,7 @@ proc load_styles() {
 proc read_adopted(list) {
     for own in list {
         if not own.off {
-            add_sheet(string_bytes(own.text), base_url, media_of(own.media == false ? "" : own.media), 0, false, false, "")
+            add_sheet(string_bytes(own.text), css.imports_of(string_bytes(own.text)), base_url, media_of(own.media == false ? "" : own.media), 0, false, false, "")
         }
     }
 }
@@ -1388,6 +1579,7 @@ proc read_sheets(top) {
         if halt {
             break
         }
+        lacks_sheet := false
         # what scripts have made of the sheet, by its rules or switching it off
         alloc now := js_on ? dom.sheet_says(node) : false
         alloc media := media_of(now != false and now.media != false ? now.media : has_key(node.attrs, "media") ? node.attrs["media"] : "")
@@ -1396,25 +1588,30 @@ proc read_sheets(top) {
                 continue
             }
             alloc text := now != false and now.text != false ? now.text : html.text_of(node)
-            node.sheet := may_style(node) and add_sheet(string_bytes(text), base_url, media, 0, false, false, set)
+            node.sheet := may_style(node) and add_sheet(string_bytes(text), css.imports_of(string_bytes(text)), base_url, media, 0, false, false, set)
         } else {
             alloc where := in_page(node.attrs["href"])
-            alloc label := has_key(node.attrs, "charset") ? charsets.name_of(node.attrs["charset"]) : ""
-            alloc its := label == "" ? set : label
+            alloc its := encoding_of(node, set)
             node.sheet := false
             if now != false and (now.off or now.text != false) {
                 node.sheet := true
                 alloc had := have_sheet(where, ask_for("style", node), its)
-                if not now.off and had != false {
-                    add_sheet(string_bytes(now.text), had[1], media, 0, had[2], false, had[3])
+                if not now.off and had != false and had != none {
+                    add_sheet(string_bytes(now.text), css.imports_of(string_bytes(now.text)), had[1], media, 0, had[2], false, had[3])
                 }
-            } elif where != "" and "stylesheet" in u.words(u.lower(node.attrs["rel"])) {
-                node.sheet := load_sheet(where, media, 0, ask_for("style", node), false, its)
             } elif where != "" {
-                node.sheet := have_sheet(where, ask_for("style", node), its) != false
+                node.sheet := load_sheet(where, media, 0, ask_for("style", node), false, its)
             }
         }
+        node.sheet_comes := lacks_sheet
+        if lacks_sheet { append(late_sheets, node) }
     }
+}
+
+# The encoding of the sheet that a <link> names, when nobody else says one; `set` is that of the page.
+proc encoding_of(node, set) {
+    alloc label := has_key(node.attrs, "charset") ? charsets.name_of(node.attrs["charset"]) : ""
+    return label == "" ? set : label
 }
 
 # The number of a media query for css.omg, -1 when it always holds
@@ -1426,8 +1623,7 @@ proc media_of(text) {
 # What scripts are told of the sheet that a <link> has brought: [its text, where it
 # is from, may they read it?], or false when none has come.
 proc js_sheet_text(node) {
-    alloc rel := has_key(node.attrs, "rel") ? u.words(u.lower(node.attrs["rel"])) : []
-    if not "stylesheet" in rel or "alternate" in rel or has_key(node.attrs, "disabled") or not has_key(node.attrs, "href") or not has_key(node, "sheet") or not node.sheet {
+    if not is_sheet_link(node) or not has_key(node, "sheet") or not node.sheet {
         return false
     }
     alloc where := in_page(node.attrs["href"])
@@ -1449,8 +1645,13 @@ proc may_style(node) {
     return node.judged[1]
 }
 
-# The elements with sheets for the page, and those that only have them
-# fetched (rel=preload): scripts often make the one into the other then.
+# Is this a <link> to a sheet for the page?
+proc is_sheet_link(node) {
+    alloc rel := u.words(word_of(node, "rel"))
+    return "stylesheet" in rel and not "alternate" in rel and not has_key(node.attrs, "disabled") and word_of(node, "href") != ""
+}
+
+# The elements with sheets for the page.
 proc collect_styles(node, out) {
     for k in node.kids {
         if k.t != 1 {
@@ -1458,12 +1659,8 @@ proc collect_styles(node, out) {
         }
         if k.tag == "style" {
             append(out, k)
-        } elif k.tag == "link" and has_key(k.attrs, "href") and has_key(k.attrs, "rel") and u.trim(k.attrs["href"]) != "" {
-            alloc rel := u.words(u.lower(k.attrs["rel"]))
-            alloc sheet := "stylesheet" in rel and not ("alternate" in rel) and not has_key(k.attrs, "disabled")
-            if sheet or ("preload" in rel and has_key(k.attrs, "as") and u.lower(k.attrs["as"]) == "style") {
-                append(out, k)
-            }
+        } elif k.tag == "link" {
+            if is_sheet_link(k) { append(out, k) }
         } else {
             collect_styles(k, out)
         }
@@ -1492,28 +1689,68 @@ proc picture_key(where, w) {
     return f"{who} {w.mode} {w.credentials} {w.upgrade} {csp.about("picture")} {where}"
 }
 
-# The picture at an address, or false. `w` says how it is asked for.
-proc get_picture(where, w) {
+alloc coming_pictures := {}    # see picture_key -> {one: what was asked for, where, began, then, nodes, holds: does the page's `load` wait for it?}
+
+# Have the picture at `where` used by `then`, a proc, when it is here: at once if it is known.
+# `w` says how it is asked for, `rank` how soon, and `name` who wants it (`node`, if it is one): who
+# asks twice hears of it once. Nobody hears of one that was stopped.
+proc bring_picture(where, w, rank, holds, name, node, then) {
     alloc key := picture_key(where, w)
-    if has_key(pictures, key) {
-        return pictures[key]
+    alloc is_bad := has_key(pictures, key) and pictures[key] == false
+    if has_key(pictures, key) and not (is_bad and js_on and node != none) {
+        then()
+        return none
     }
-    alloc im := false
-    alloc t0 := clock_ms()
-    alloc r := fetch(where, w)
-    alloc t1 := clock_ms()
-    if r.status != 0 and length(r.body) > 0 {
-        im := pics.decode(r.body)        # (some servers send one with "404 Not Found")
+    if not has_key(coming_pictures, key) {
+        # (scripts hear a little later of one that cannot be had, as if it had been asked for again)
+        if not is_bad { set_status(say.fill("Loading {1}", [where])) }
+        coming_pictures[key] := {one: is_bad ? coming.not_to_be_had(where) : coming.begin(where, w, rank), where: where, began: clock_ms(), then: {}, nodes: {}, holds: false}
     }
-    if verbose {
-        alloc shown := where
-        if length(shown) > 90 {
-            shown := shown[:90] + "..."
+    coming_pictures[key].then[name] := then
+    if node != none { coming_pictures[key].nodes[name] := node }
+    coming_pictures[key].holds := coming_pictures[key].holds or holds
+    return none
+}
+
+# Is this one on its way for `name`?
+proc is_coming(where, w, name) {
+    alloc key := picture_key(where, w)
+    return has_key(coming_pictures, key) and has_key(coming_pictures[key].then, name)
+}
+
+# Use the pictures that have come, in that order. That can take long: with a window it is gone
+# on with a moment later. Did any come?
+proc take_pictures() {
+    if length(coming_pictures) == 0 { return false }
+    alloc here := []
+    for key in coming_pictures {
+        if coming_pictures[key].one.is_here() { append(here, [coming_pictures[key].one.place, key]) }
+    }
+    alloc began := clock_ms()
+    for [_, key] in list.sort_by(here, proc(a, b) { return a[0] - b[0] }) {
+        alloc it := coming_pictures[key]
+        dict_delete(coming_pictures, key)
+        if keep_picture(key, it) {
+            for name in it.then {
+                alloc then := it.then[name]
+                then()
+            }
         }
-        note_time(f"picture {shown}: {r.status}, {length(r.body)} bytes, fetched in {t1 - t0} ms, decoded in {clock_ms() - t1} ms, {im != false}")
+        if seen and clock_ms() - began > 40 { break }
     }
-    if r.status == 0 and r.error == "stopped" {
-        return false
+    return length(here) > 0
+}
+
+# What has come is this picture, or none (false). Not when it was stopped.
+proc keep_picture(key, it) {
+    alloc where := it.where
+    alloc r := taken(it.one.r)
+    if r.status == 0 and r.error == "stopped" { return false }
+    alloc t1 := clock_ms()
+    # (some servers send one with "404 Not Found")
+    alloc im := r.status != 0 and length(r.body) > 0 ? pics.decode(r.body) : false
+    if verbose {
+        note_time(f"picture {length(where) > 90 ? where[:90] + "..." : where}: {r.status}, {length(r.body)} bytes, there after {t1 - it.began} ms, decoded in {clock_ms() - t1} ms, {im != false}")
     }
     pictures[key] := im
     if has_key(r, "foreign") {
@@ -1521,23 +1758,19 @@ proc get_picture(where, w) {
     } else {
         picture_from[key] := u.starts_with(where, "data:") or u.starts_with(where, "blob:") ? "own" : "others"
     }
-    return im
+    return true
 }
 
 # Have an <img> show the file `one`, see sources.choose(): "load" when it does,
-# "error" when that is no picture, "" when it was stopped. Is it to be `known`
-# already? Then true or false, and nothing is fetched.
+# "error" when that is no picture. It is here, or is it to be `known` whether it is? Then true or
+# false.
 proc show_picture(node, one, known) {
-    alloc w := ask_for("picture", node)
-    alloc key := picture_key(one.where, w)
+    alloc key := picture_key(one.where, ask_for("picture", node))
     if known and (not has_key(pictures, key) or pictures[key] == false) {
         return false
     }
-    alloc im := get_picture(one.where, w)
+    alloc im := has_key(pictures, key) ? pictures[key] : false
     if im == false {
-        if not has_key(pictures, key) {
-            return ""
-        }
         lacks_picture(node, "broken")
         return "error"
     }
@@ -1619,35 +1852,63 @@ proc is_near(node) {
 # Where the page stands, for those that wait.
 proc place_of_page() { return f"{sx} {sy} {rolled_n} {laid_out}" }
 
-# Fetch the fonts that the page has for the texts on it. What is written in them may need
+alloc coming_fonts := []       # {face, key, where, one: what was asked for}
+alloc arrived := {fonts: false, pictures: false, behind: false, last: 0, cost: 0}   # what the page has not been laid out with yet
+
+# Ask for the fonts that the page has for the texts on it. What is written in them may need
 # others in turn: another font has other letters.
 proc load_fonts() {
-    alloc rounds := 0
-    loop rounds < 8 and not halt and pending == false {
-        alloc list := webfonts.take_wanted()
-        if length(list) == 0 {
-            break
-        }
-        for face in list {
-            alloc got := get_font(face, false)
-            if got == false and (halt or pending != false) {
-                webfonts.put_off(face)
-            } else {
-                webfonts.settle(face, got)
-            }
-        }
-        webfonts.change()
-        # (the styles too: how wide a "ch" is depends on the font)
-        reflow()
-        rounds += 1
-    }
+    for face in webfonts.take_wanted() { go_on_with_font(face) }
 }
 
-# What the font file of a face holds, as draw/font.omg has it, or false. With `at_once` nothing
-# is fetched: "later" when that would have to be.
-proc get_font(face, at_once) {
-    loop not halt and pending == false {
-        alloc was := face.at
+# From the next place where the font for a face may be.
+proc go_on_with_font(face) {
+    if halt or pending != false { return webfonts.put_off(face) }
+    alloc one := next_font(face)
+    if type_of(one) == 6 and has_key(one, "wanted") {
+        set_status(say.fill("Loading {1}", [one.where]))
+        alloc same := [it for it in coming_fonts if it.key == one.key]
+        append(coming_fonts, {face: face, key: one.key, where: one.where, one: length(same) > 0 ? same[0].one : coming.begin(one.where, one.wanted, none)})
+    } else {
+        webfonts.settle(face, one)
+        arrived.fonts := true
+    }
+    return none
+}
+
+# Use the fonts that have come. Did any?
+proc take_fonts() {
+    alloc here := [it for it in coming_fonts if it.one.is_here()]
+    if length(here) == 0 { return false }
+    coming_fonts := [it for it in coming_fonts if not it.one.is_here()]
+    for it in here {
+        alloc r := taken(it.one.r)
+        if r.status == 0 and r.error == "stopped" {
+            webfonts.put_off(it.face)
+            continue
+        }
+        keep_font(it.key, it.where, r)
+        if fonts[it.key] == false {
+            go_on_with_font(it.face)
+        } else {
+            webfonts.settle(it.face, fonts[it.key])
+            arrived.fonts := true
+        }
+    }
+    return true
+}
+
+proc keep_font(key, where, r) {
+    if has_key(fonts, key) { return none }
+    fonts[key] := r.status >= 200 and r.status < 300 ? woff.face(r.body) : false
+    if verbose { note_time(f"font {where[:90]}: {r.status}, {length(r.body)} bytes, {fonts[key] != false}") }
+    return none
+}
+
+# What a face is made of, from where it stands in its list of places on: what draw/font.omg has, false if there is
+# nothing, or {key, where, wanted: how to ask for it} for one that has to be fetched.
+proc next_font(face) {
+    loop true {
         alloc one := webfonts.next_source(face)
         if one == false {
             return false
@@ -1673,37 +1934,35 @@ proc get_font(face, at_once) {
         alloc key := f"{is_apart() ? "null" : site.is_web(w.page) ? site.origin(w.page) : url.without_frag(page_url)} {csp.about("font")} {where}"
         if not has_key(fonts, key) {
             if not u.starts_with(where, "data:") and not u.starts_with(where, "blob:") {
-                if at_once {
-                    face.at := was
-                    return "later"
-                }
-                set_status(say.fill("Loading {1}", [where]))
-                tick()
+                return {key: key, where: where, wanted: w}
             }
-            alloc r := fetch(where, w)
-            if r.error == "stopped" {
-                return false
-            }
-            fonts[key] := r.status >= 200 and r.status < 300 ? woff.face(r.body) : false
-            if verbose {
-                note_time(f"font {where[:90]}: {r.status}, {length(r.body)} bytes, {fonts[key] != false}")
-            }
+            keep_font(key, where, fetch(where, w))
         }
         if fonts[key] != false {
             return fonts[key]
         }
     }
-    return at_once ? "later" : false
 }
 
-# Fetch the pictures of the page, showing them as they come.
+# The same for a layout, which waits for nothing: "later" when it has to be fetched.
+proc font_at_hand(face) {
+    alloc was := face.at
+    alloc one := next_font(face)
+    if type_of(one) == 6 and has_key(one, "wanted") {
+        face.at := was
+        return "later"
+    }
+    return one
+}
+
+# Ask for the pictures of the page, those first that can be seen, and use those that are
+# here.
 proc load_pictures() {
     load_fonts()
     pictures_due := false
-    alloc changed := false
-    alloc last := clock_ms()
     alloc count := 0
     waited_at := ""
+    alloc far := []
     for [node, before] in shown_pictures(doc, []) {
         if halt or pending != false or count >= 400 {
             break
@@ -1715,38 +1974,21 @@ proc load_pictures() {
         alloc one := known ? dom.picture_due(node) : wanted_picture(node, before)
         if not known and (one == false or one.where == "") {
             lacks_picture(node, one == false ? "none" : "broken")
-            changed := changed or layout_stale
+            arrived.pictures := arrived.pictures or layout_stale
             continue
         }
         if one == false or not known and (has_key(node, "img") and node.img_at == one.where and node.dense == one.dense or has_key(node, "tried") and node.tried == one.where) {
             continue
         }
-        if known and one.lazy and not is_near(node) {
+        alloc near := is_near(node)
+        if known and one.lazy and not near {
             waited_at := place_of_page()
             continue
         }
         count += 1
-        if not has_key(pictures, picture_key(one.where, ask_for("picture", node))) {
-            set_status(say.fill("Loading {1}", [one.where]))
-            tick()
-        }
-        alloc how := show_picture(node, one, false)
-        if known {
-            dom.picture_came(node, one, how)
-        } elif how != "" {
-            node.tried := how == "error" ? one.where : ""
-            if js_on {
-                dom.tell_later(node, how)
-            }
-        }
-        changed := changed or how != ""
-        if changed and clock_ms() - last > 700 {
-            lay_out_again()
-            tick()
-            changed := false
-            last := clock_ms()
-        }
+        if near { bring_for(node, one, known, coming.PICTURE) } else { append(far, [node, one, known]) }
     }
+    for [node, one, known] in far { bring_for(node, one, known, coming.FAR) }
     if framed.wake(is_near) or waited_at != "" {
         waited_at := place_of_page()
     }
@@ -1755,48 +1997,97 @@ proc load_pictures() {
         for [node, before] in shown_pictures(doc, []) {
             if not has_key(node, "img") {
                 lacks_picture(node, "broken")
-                changed := true
+                arrived.pictures := true
             }
         }
     }
+    if halt or is_left() { return none }
     # and those that style sheets put in the text or before items of lists
     for where in lay.take_wanted() {
         alloc full := url.resolve(base_url, where)
-        if halt or pending != false or full == "" {
-            continue
+        if full != "" {
+            alloc w := ask_for("picture", false)
+            bring_picture(full, w, coming.PICTURE, true, "text " + where, none, proc() {
+                lay.set_picture(where, pictures[picture_key(full, w)])
+                arrived.pictures := true
+            })
         }
-        set_status(say.fill("Loading {1}", [full]))
-        tick()
-        lay.set_picture(where, get_picture(full, ask_for("picture", false)))
-        changed := true
     }
-    if changed {
-        lay_out_again()
+    # and behind things
+    for where in paint.take_wanted()[:200] {
+        alloc full := url.resolve(base_url, where)
+        if full != "" {
+            alloc w := ask_for("picture", false)
+            bring_picture(full, w, coming.PICTURE, true, "behind " + where, none, proc() {
+                paint.set_image(where, pictures[picture_key(full, w)])
+                arrived.behind := true
+            })
+        }
     }
-    # pictures that style sheets put behind things
+    return none
+}
+
+# Have an <img> show the file `one` (see sources.choose()) when it has come. `known` for one that scripts
+# hear of.
+proc bring_for(node, one, known, rank) {
+    alloc w := ask_for("picture", node)
+    alloc name := f"{uid_of(node)}"
+    if is_coming(one.where, w, name) { return none }
+    bring_picture(one.where, w, rank, not known or not one.lazy, name, node, proc() {
+        if known {
+            # meanwhile a script may have asked for another one
+            alloc due := dom.picture_due(node)
+            if due == false or due.turn != one.turn { return none }
+        }
+        alloc how := show_picture(node, one, false)
+        if known {
+            dom.picture_came(node, one, how)
+        } else {
+            node.tried := how == "error" ? one.where : ""
+            if js_on { dom.tell_later(node, how) }
+        }
+        arrived.pictures := true
+    })
+    return none
+}
+
+# Is something on its way that the page's `load` waits for?
+proc is_awaited() { return length(late_sheets) > 0 or length(coming_fonts) > 0 or length([1 for key in coming_pictures if coming_pictures[key].holds]) > 0 }
+
+# Use what has come, and show the page with it: at once when it was all, and else now and then,
+# as laying out a large page takes long. Does it look different now? No scripts are run here.
+proc arrive() {
+    if in_after or tripped != "" { return false }
+    in_after := true
+    if take_sheets() { js_after() }
+    if (take_fonts() or take_pictures()) and length(coming_fonts) == 0 and length(coming_pictures) == 0 and not busy { set_status("") }
+    alloc is_other := false
     alloc rounds := 0
-    loop rounds < 3 and not halt and pending == false {
-        alloc wanted := paint.take_wanted()
-        if length(wanted) == 0 {
-            break
-        }
-        alloc n := 0
-        for where2 in wanted {
-            if halt or pending != false or n >= 60 {
-                break
-            }
-            n += 1
-            alloc full := url.resolve(base_url, where2)
-            if full != "" {
-                set_status(say.fill("Loading {1}", [full]))
-                tick()
-                paint.set_image(where2, get_picture(full, ask_for("picture", false)))
-            }
-        }
-        repaint()
+    loop rounds < 8 and not halt and (arrived.fonts or arrived.pictures or arrived.behind) and doc != false and
+        (not is_awaited() or clock_ms() - arrived.last > u.max(200, 8 * arrived.cost)) {
         rounds += 1
+        show_arrivals()
+        is_other := true
+        # (another font has other letters, and what is drawn now may want more pictures)
+        load_pictures()
     }
-    return true
+    in_after := false
+    return is_other
+}
+
+proc show_arrivals() {
+    alloc began := clock_ms()
+    if arrived.fonts {
+        webfonts.change()
+        # (the styles too: how wide a "ch" is depends on the font)
+        reflow()
+    } elif arrived.pictures {
+        lay_out_again()
+    } else {
+        repaint()
+    }
+    arrived := {fonts: false, pictures: false, behind: false, last: clock_ms(), cost: clock_ms() - began}
+    return none
 }
 
 # Where a page leads that only says "go there"; "" when it does not.
@@ -1826,8 +2117,8 @@ proc is_left() { return pending != false or away }
 # when the user or a script goes elsewhere. When nothing comes of that, as
 # when it is a file to be saved, this goes on where it was (`again`).
 proc complete(again, scroll_to) {
-    if again and unstyled {
-        load_styles()
+    if again and (unstyled or length(late_sheets) > 0) {
+        if js_on { load_styles() } else { wait_for_sheets() }
         styled := false
     }
     alloc is_laid_out := false
@@ -1859,13 +2150,24 @@ proc complete(again, scroll_to) {
     if not js_on {
         size_pictures()
     }
+    if js_on and not halt and not is_left() {
+        # nobody is shown a page without its style
+        in_script += 1
+        dom.wait_until(proc() { return are_sheets_here(none) })
+        in_script -= 1
+        if dom.is_dirty() {
+            js_refresh()
+            is_laid_out := true
+        }
+    }
     if not is_laid_out or halt {
         reflow()
     }
     alloc aimed := again
     if not again {
-        aimed := goto_fragment(page_url) or take_autofocus(scroll_to == 0)
-        if scroll_to > 0 {
+        # (the user may have rolled what has been on show already)
+        aimed := sy == 0 and goto_fragment(page_url) or take_autofocus(scroll_to == 0 and sy == 0)
+        if scroll_to > 0 and sy == 0 {
             sy := scroll_to
             clamp_scroll()
         }
@@ -1874,18 +2176,11 @@ proc complete(again, scroll_to) {
     tick()
     alloc t_pics := clock_ms()
     load_pictures()
-    if js_on {
-        dom.page_is_shown()
-    }
-    if verbose {
-        note_time(f"pictures {clock_ms() - t_pics} ms")
-    }
-    if scroll_to > 0 and sy != scroll_to {
-        sy := scroll_to
-        clamp_scroll()
-    }
     whole := not is_left()
-    js_hold_load()
+    hold_load(scroll_to)
+    if verbose {
+        note_time(f"what the page waits for {clock_ms() - t_pics} ms")
+    }
     if js_on and not halt and not is_left() {
         in_script += 1
         dom.finish_load()
@@ -5176,6 +5471,7 @@ proc show_page(o) {
         moves := 1
     }
     alloc t0 := clock_ms()
+    arrived.last := t0
     busy := true
     show_document(o.bytes, o.charset, o.address, o.policy, o.says, o.boxes)
     alloc next := sent_on()
@@ -5186,7 +5482,7 @@ proc show_page(o) {
         pane.wait_to_stay()
     }
     alloc t1 := clock_ms()
-    load_styles()
+    if not (may_script() and dom.wants_engine(doc)) { wait_for_sheets() }
     if verbose {
         note_time(f"page {t1 - t0} ms, style sheets {clock_ms() - t1} ms ({length(o.bytes)} bytes of HTML)")
     }
@@ -5201,6 +5497,19 @@ proc show_page(o) {
         if reader != 0 { tell_reader() }
         pane.tell(["done"])
     }
+}
+
+# On a page without scripts nothing can be done before its sheets are here.
+proc wait_for_sheets() {
+    load_styles()
+    alloc did := false
+    loop length(late_sheets) > 0 and not halt and not is_left() {
+        pane.listen(30)
+        pane.pump()
+        did := take_sheets() or did
+        if length(late_sheets) > 0 { tick() }
+    }
+    if did { load_styles() }
 }
 
 # To another part of the page on show, because the user says so; `scroll_to`
@@ -5246,22 +5555,24 @@ proc rest(patience) {
         if away or js_on == false or pane.has_more() {
             break                    # (the browser goes on with it afterwards)
         }
+        if arrive() { continue }
         alloc w := dom.wait_ms(true)
         if w < 0 and (webfonts.is_waiting() or css.is_lively()) and js_settle() {
             continue              # (a script waits for a font, or its change of the page makes something move)
         }
-        if w < 0 or clock_ms() + w > until {
+        alloc waits := length(coming_pictures) > 0 or length(coming_fonts) > 0 or length(late_sheets) > 0 or dom.is_waiting()
+        if waits ? clock_ms() >= until : w < 0 or clock_ms() + w > until {
             break
         }
-        if w > 0 {
+        if w != 0 {
             # as in a window, new pictures are fetched while scripts
             # wait; that is not time that the scripts have had
             alloc began := clock_ms()
             if js_settle() {
-                until += clock_ms() - began
-                if until > latest {
-                    until := latest
-                }
+                until := u.min(latest, until + clock_ms() - began)
+            } elif waits {
+                pane.wait(w < 0 ? 50 : u.min(w, 50))
+                if w < 0 or w > 50 { until := u.min(latest, until + clock_ms() - began) }
             } else {
                 pane.wait(w)
             }
@@ -5304,9 +5615,9 @@ proc tick() {
     if (pictures_due or webfonts.is_waiting()) and not js_on and whole and busy == false and in_after == false {
         in_after := true
         load_pictures()
-        set_status("")
         in_after := false
     }
+    if busy == false and in_script == 0 { arrive() }
     js_settle()
     settle_states()
     if js_told and not js_dead and in_script == 0 {
@@ -5370,7 +5681,7 @@ proc spare_time() {
     if (dirty or half_drawn) and doc != false {
         return u.max(0, 16 - (clock_ms() - last_draw))
     }
-    alloc ms := has_caret() ? 60 : picking != none or held != false ? 16 : 250
+    alloc ms := has_caret() or arrived.fonts or arrived.pictures or arrived.behind ? 60 : picking != none or held != false ? 16 : 250
     alloc w := js_live() ? dom.wait_ms(false) : js_on or not whole ? -1 : motion.wait(false, clock_ms())
     if w == 0 and not js_on {
         w := 16 - (clock_ms() - motion.time())
@@ -5607,9 +5918,6 @@ proc js_settle() {
     keep_focus()
     if (pictures_due or webfonts.is_waiting()) and halt == false and pending == false {
         load_pictures()
-        if busy == false {
-            set_status("")
-        }
     }
     in_after := false
     return true
@@ -5630,6 +5938,7 @@ proc js_boot(address) {
     js_told := false
     dom.attach(doc, address, base_url, JS_HOST)
     js_on := true
+    load_styles()
     alloc waited := early
     early := []
     for one in waited { if type_of(one[0]) == 6 { dom.tell_later(one[0], one[1]) } else { from_far(one) } }
@@ -5690,6 +5999,7 @@ proc js_pump() {
     if not js_live() {
         return false
     }
+    pane.pump()                      # (an answer that came before a timer was due goes first)
     alloc moved := {**rolling, page: false}    # (which keeps its place if it is there already)
     rolling := {}
     for uid in moved {
@@ -5725,28 +6035,52 @@ proc js_collect() {
     }
 }
 
-# Do what the page's `load` has to wait for, but not for ever.
-proc js_hold_load() {
+# Do what the page's `load` has to wait for, but not for ever. A page that is to stand `scroll_to` far
+# down gets there when it is long enough, unless the user has rolled it.
+proc hold_load(scroll_to) {
     alloc t0 := clock_ms()
+    alloc stood := sy
+    alloc is_told := not js_on
     framed.no_calm()
-    loop not js_stopped() and clock_ms() - t0 < 30_000 {
-        if js_on and dom.holds_load() {
+    loop not js_stopped() and not away {
+        pane.pump()
+        arrive()
+        if not is_told and length(coming_fonts) == 0 {
+            dom.page_is_shown()
+            is_told := true
+        }
+        if scroll_to > 0 and sy == stood and sy != scroll_to {
+            sy := scroll_to
+            clamp_scroll()
+            stood := sy
+        }
+        alloc now := clock_ms() - t0
+        # (a page can go on like this for long)
+        alloc at_work := js_on and now < 30_000 and dom.holds_load()
+        alloc waits := now < 120_000 and (is_awaited() or js_on and dom.is_awaited()) or framed.is_waiting() and not framed.was_calm()
+        if js_on and (at_work or waits) {
             in_script += 1
             dom.pump()
             in_script -= 1
-            js_refresh()
-            # (a page can go on like this for long)
             js_collect()
-        } elif framed.is_waiting() and not framed.was_calm() {
-            # what is in the frames belongs to the page
-            pane.wait(20)
-            pane.pump()
-            tick()
-        } else {
-            break
         }
+        if js_on and (not at_work and not waits or clock_ms() - arrived.last > u.max(200, 8 * arrived.cost)) and is_changed() {
+            alloc began := clock_ms()
+            js_refresh()
+            arrived.last := clock_ms()
+            arrived.cost := arrived.last - began
+            if pictures_due or webfonts.is_waiting() { load_pictures() }
+            continue
+        }
+        if not at_work and not waits { break }
+        tick()
+        alloc rest := js_on ? dom.wait_ms(false) : -1
+        if rest != 0 { pane.listen(rest < 0 ? 20 : u.min(20, rest)) }
     }
 }
+
+# Does the page have to be laid out again because of its scripts?
+proc is_changed() { return dom.is_dirty() or layout_stale or pictures_due or webfonts.is_waiting() }
 
 # The nodes this file holds on to, which must stay known to the page
 # although no script may reach them.
@@ -5760,6 +6094,9 @@ proc js_held() {
     }
     if dragged != false {
         append(out, dragged.node)
+    }
+    for key in coming_pictures {
+        for _, node in coming_pictures[key].nodes { append(out, node) }
     }
     return out
 }
@@ -5884,6 +6221,73 @@ proc js_fetch(kind, where, node, more) {
     }
     return r
 }
+
+# The same for something that nobody waits for: gives what can say whether it is here (see coming.omg).
+proc js_ask(kind, where, node, more, rank) {
+    set_status(say.fill("Loading {1}", [where]))
+    alloc w := ask_for(kind, node)
+    for name, value in more {
+        w[name] := value
+    }
+    return coming.begin(where, w, rank)
+}
+
+# What a script asks for, and gets while it comes.
+proc js_flow(where, more) {
+    alloc w := ask_for("data", false)
+    for name, value in more {
+        w[name] := value
+    }
+    return coming.flowing(where, w)
+}
+
+# Between two scripts of a page that is being read: there is nothing to do for `ms` milliseconds (-1: for as
+# long as nothing comes).
+proc js_breathe(ms) {
+    js_collect()
+    if ms != 0 { pane.listen(ms < 0 ? 30 : u.min(ms, 30)) }
+    tick()
+    arrive()
+    show_so_far()
+}
+
+# While a page waits for one of its scripts the user sees what stands before that, as soon as all style
+# sheets named so far are here: now and then only, as laying out a large page takes long.
+proc show_so_far() {
+    if not seen or not js_on or halt or is_left() or in_after or tripped != "" or clock_ms() - arrived.last <= u.max(200, 8 * arrived.cost) or not is_changed() or not are_sheets_here(none) or not has_content(doc.body) {
+        return none
+    }
+    alloc began := clock_ms()
+    in_after := true
+    js_refresh()
+    load_pictures()
+    in_after := false
+    arrived.last := clock_ms()
+    arrived.cost := arrived.last - began
+    dirty := true
+}
+
+# Is there anything in it to look at? Until then the page before stays in the window.
+proc has_content(node) {
+    if node == none or node == false { return false }
+    if node.t != 1 { return node.t == 3 and u.trim(node.text) != "" }
+    if node.tag in ["script", "style", "template", "noscript", "head"] { return false }
+    if node.tag in ["img", "svg", "canvas", "video", "input", "button", "iframe"] { return true }
+    for k in node.kids { if has_content(k) { return true } }
+    return false
+}
+
+# Use what is here now, without showing it yet.
+proc js_take() {
+    if not in_after {
+        in_after := true
+        take_sheets()
+        take_pictures()
+        in_after := false
+    }
+}
+
+proc js_early(node) { return preload(node, in_page(node.attrs["href"])) }
 
 proc js_referrer() { return page_from }
 
@@ -6077,16 +6481,17 @@ proc js_hit(x, y) {
 # How large the picture of an <img> is.
 proc js_picture(node) { return pics.whole_size(node) }
 
-proc js_bring(node, one, known) {
-    if not known {
-        set_status(say.fill("Loading {1}", [one.where]))
-    }
-    alloc how := show_picture(node, one, known)
-    if not known {
-        set_status("")
-    }
+# Is the picture `one` for this node known already? Then it is shown.
+proc js_bring(node, one) {
+    alloc is_here := show_picture(node, one, true)
     js_after()
-    return how
+    return is_here
+}
+
+# A script waits for this one.
+proc js_wish(node, one) {
+    bring_for(node, one, true, coming.PICTURE)
+    js_after()
 }
 
 proc js_hide(node, why) {
@@ -6214,11 +6619,11 @@ proc js_command(name, value) {
 }
 
 proc js_host() {
-    return {open: js_open, close: js_close, fetch: js_fetch, referrer: js_referrer, navigate: js_navigate, fragment: js_fragment, push_state: js_moved_to,
+    return {open: js_open, close: js_close, fetch: js_fetch, ask: js_ask, flow: js_flow, idle: js_breathe, given: js_given, sheets_here: are_sheets_here, take: js_take, early: js_early, referrer: js_referrer, navigate: js_navigate, fragment: js_fragment, push_state: js_moved_to,
             history: js_history, history_length: js_history_length, name_window: js_name_window, window_name: js_window_name, reflow: js_reflow, sheet_text: js_sheet_text, restyle: js_restyle_host, rect: js_rect,
             view: js_view, scroll: js_scroll, show: show, rolled: js_rolled, roll: js_roll, title: js_set_title, cookie_get: js_cookie_get,
             cookie_set: js_cookie_set, storage: js_storage, store: js_store, log: js_log, alert: js_alert, focus: js_focus,
-            activate: js_activate, submit: js_submit, complain: complain, hit: js_hit, picture: js_picture, bring: js_bring, hide: js_hide, look: js_look, fonts: js_fonts, held: js_held, state: js_state,
+            activate: js_activate, submit: js_submit, complain: complain, hit: js_hit, picture: js_picture, bring: js_bring, wish: js_wish, hide: js_hide, look: js_look, fonts: js_fonts, held: js_held, state: js_state,
             chosen: chosen.nodes, choose: js_choose, enter: js_enter, chosen_text: js_chosen_text, spots: js_spots, caret_at: js_caret_at,
             framed: js_framed, far: FAR, target: js_target_of, tell: pane.tell, mine: proc() { if elsewhere { pane.tell(["mine", 0]) } }, origin: own_origin, home: home, apart: is_apart, has_keys: proc() { return not elsewhere or focus != false and framed.is_frame(focus) },
             step: js_go_step, copy: js_copy, command: js_command, drawn: draw_again}
@@ -6319,7 +6724,7 @@ proc main() {
     H := options.h
     gfx.resize(W, H)
     JS_HOST := js_host()
-    webfonts.begin(proc(face) { return get_font(face, true) })
+    webfonts.begin(font_at_hand)
     css.lend(states.mark)
     css.set_window(view_w(), view_h())
     mouse.begin({tell: js_event, live: js_live, view: proc() { return {x: sx, y: sy, top: 0, keys: mods} }})

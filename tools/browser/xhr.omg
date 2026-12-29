@@ -19,10 +19,11 @@
 #   made      [the answer as an object] once somebody has asked for it, or false
 #   upload    the object that hears how the body goes
 #   turn      the number of the last send(): an older one has nothing to say
-#
-# The browser waits for each answer, so it comes whole: a script hears of its
-# beginning, of all of it and of its end at once, and `timeout` is looked at when
-# it is there.
+#   flow      what the answer comes from while it is on its way (see flow() in dom.omg), or none
+#   parts     pieces of the body that are not in `answer.body` yet
+#   got       how many bytes have come, and `total` how many there will be, or 0
+#   began     when send() was called; `told` when the script last heard how far it is, and `owes` whether
+#             more has come since then
 
 import "js/core.omg" as c
 import "js/lib_typed.omg" as typed
@@ -70,7 +71,8 @@ proc n_new(this, args) {
     params.must_be_new("XMLHttpRequest")
     alloc h := X["new_obj"](0, D.P["XMLHttpRequest"])
     H[h][3] := {role: "xhr", state: 0, sending: false, method: "GET", url: "", async: true, asked: [], timeout: 0, cookies: false, body: false,
-        answer: false, wrong: false, way: "", type: "", made: false, upload: X["new_obj"](0, D.P["XMLHttpRequestUpload"]), turn: 0, sent: false}
+        answer: false, wrong: false, way: "", type: "", made: false, upload: X["new_obj"](0, D.P["XMLHttpRequestUpload"]), turn: 0, sent: false,
+        flow: none, parts: [], got: 0, total: 0, began: 0, told: 0, owes: false}
     return h
 }
 
@@ -89,6 +91,14 @@ proc tell(h, name, loaded, total) {
 }
 
 proc forget(x) {
+    if x.flow != none {
+        x.flow.one.leave()
+        x.flow := none
+    }
+    x.parts := []
+    x.got := 0
+    x.total := 0
+    x.owes := false
     x.answer := false
     x.wrong := false
     x.made := false
@@ -186,7 +196,7 @@ proc n_send(this, args) {
     x.turn += 1
     if not x.async {
         x.sent := true
-        run(this, x.turn)
+        run(this)
         if x.wrong {
             wrong("NetworkError", "send", f"Failed to load '{x.url}'.")
         }
@@ -202,7 +212,9 @@ proc n_send(this, args) {
         tell(x.upload, "loadstart", 0, length(x.body))
     }
     if x.turn == turn and x.state == 1 and x.sending {
-        D.later(this, turn)
+        x.began := clock_ms()
+        x.flow := D.flow(x.url, how_to_ask(x), heard, [this, turn])
+        x.flow.until := x.timeout > 0 ? x.began + x.timeout : -1
     }
     return U
 }
@@ -225,7 +237,7 @@ proc body_ends(x, name) {
 
 proc went_wrong(h, x, name) {
     alloc turn := x.turn
-    x.answer := false
+    forget(x)
     x.wrong := true
     x.sending := false
     goes_to(h, x, 4)
@@ -238,53 +250,38 @@ proc went_wrong(h, x, name) {
     }
 }
 
-# The turn of a request has come. Listeners may stop it or begin another one
-# at any time.
-proc run(h, turn) {
+proc how_to_ask(x) {
+    return {method: x.method, headers: site.outgoing(x.asked, false), credentials: x.cookies ? "include" : "same-origin", body: x.body,
+        ask_first: has_key(x, "heard") and x.heard}
+}
+
+# How the answer begins.
+proc take_answer(x, r) {
+    x.answer := {status: r.status, reason: has_key(r, "reason") ? r.reason : "", url: r.url == url.without_user(x.url) ? x.url : url.without_frag(r.url), headers: r.headers,
+        body: r.status in [204, 205, 304] or x.method == "HEAD" ? false : r.body}
+    x.total := has_key(r.headers, "content-length") and not has_key(r.headers, "content-encoding") ? u.to_int(f"{r.headers["content-length"]}", 0) : 0
+}
+
+# A script that asks for an answer at once, and stands still until it is there.
+proc run(h) {
     alloc x := H[h][3]
-    alloc goes_on := proc() { return x.turn == turn and x.sending }
-    if not goes_on() {
-        return
-    }
-    alloc began := clock_ms()
-    alloc r := D.ask(x.url, {method: x.method, headers: site.outgoing(x.asked, false), credentials: x.cookies ? "include" : "same-origin", body: x.body,
-        ask_first: has_key(x, "heard") and x.heard})
-    if r.status == 0 and x.async {
-        went_wrong(h, x, "error")
-        return
-    }
-    if x.async and x.timeout > 0 and clock_ms() - began > x.timeout {
-        went_wrong(h, x, "timeout")
-        return
-    }
+    alloc turn := x.turn
+    alloc r := D.ask(x.url, how_to_ask(x))
+    x.sending := false
     if r.status == 0 {
         x.wrong := true
-        x.sending := false
         x.state := 4
         return
     }
-    if x.async {
-        body_ends(x, "load")
-        if not goes_on() {
-            return
-        }
-    }
-    x.answer := {status: r.status, reason: has_key(r, "reason") ? r.reason : "", url: r.url == url.without_user(x.url) ? x.url : url.without_frag(r.url), headers: r.headers,
-        body: r.status in [204, 205, 304] or x.method == "HEAD" ? false : r.body}
-    alloc n := x.answer.body == false ? 0 : length(x.answer.body)
-    alloc total := has_key(r.headers, "content-length") and not has_key(r.headers, "content-encoding") ? u.to_int(f"{r.headers["content-length"]}", 0) : 0
-    if x.async {
-        goes_to(h, x, 2)
-        if goes_on() and n > 0 {
-            goes_to(h, x, 3)
-        }
-        if goes_on() and n > 0 {
-            tell(h, "progress", n, total)
-        }
-        if not goes_on() {
-            return
-        }
-    }
+    take_answer(x, r)
+    x.got := x.answer.body == false ? 0 : length(x.answer.body)
+    is_done(h, x, turn)
+}
+
+# All of the answer is here.
+proc is_done(h, x, turn) {
+    alloc [n, total] := [x.got, x.total]
+    x.flow := none
     x.sending := false
     goes_to(h, x, 4)
     if x.turn == turn {
@@ -292,6 +289,62 @@ proc run(h, turn) {
         # (a listener may have begun another request)
         tell(h, "loadend", x.turn == turn ? n : 0, x.turn == turn ? total : 0)
     }
+}
+
+# Something of the answer has come, to the object `h` in its turn. Listeners may stop it or begin another one at
+# any time.
+proc heard(data, what, v) {
+    alloc [h, turn] := data
+    alloc x := H[h][3]
+    proc goes_on() { return x.turn == turn and x.sending }
+    if not goes_on() {
+        return
+    }
+    match what {
+        case "fails" { went_wrong(h, x, "error") }
+        case "late" { went_wrong(h, x, "timeout") }
+        case "begins" {
+            body_ends(x, "load")
+            if goes_on() {
+                take_answer(x, v)
+                goes_to(h, x, 2)
+            }
+        }
+        case "piece" {
+            if x.answer.body == false { return }
+            append(x.parts, v)
+            x.got += length(v)
+            if x.state != 3 or clock_ms() - x.told >= 50 { tell_progress(h, x) } else { x.owes := true }
+        }
+        case "ends" {
+            if v != "" {
+                went_wrong(h, x, "error")
+                return
+            }
+            if x.owes { tell_progress(h, x) }
+            if goes_on() { is_done(h, x, turn) }
+        }
+    }
+}
+
+# How far it is; not more often than every 50 ms.
+proc tell_progress(h, x) {
+    alloc turn := x.turn
+    x.told := clock_ms()
+    x.owes := false
+    goes_to(h, x, 3)
+    if x.turn == turn and x.sending {
+        tell(h, "progress", x.got, x.total)
+    }
+}
+
+# What has come of the body: bytes, or false for none.
+proc body_of(x) {
+    if x.answer != false and length(x.parts) > 0 {
+        x.answer.body := streams.joined([x.answer.body, *x.parts])
+        x.parts := []
+    }
+    return x.answer == false ? false : x.answer.body
 }
 
 proc n_abort(this, args) {
@@ -351,7 +404,7 @@ proc plain_kind(x) { return u.lower(u.trim(u.split(kind_of(x), ";")[0])) }
 proc is_xml(kind) { return kind in ["text/xml", "application/xml"] or u.ends_with(kind, "+xml") }
 
 proc text_of(x) {
-    if x.state < 3 or x.answer == false or x.answer.body == false {
+    if x.state < 3 or body_of(x) == false {
         return ""
     }
     alloc label := charsets.parameter(x.type, "charset") ?? ""
@@ -384,7 +437,7 @@ proc g_answer(this, args) {
 }
 
 proc made_of(x) {
-    alloc bytes := x.answer.body == false ? bytes_repeat(0, 0) : x.answer.body
+    alloc bytes := body_of(x) == false ? bytes_repeat(0, 0) : x.answer.body
     if x.way == "arraybuffer" {
         return typed.new_buffer(bytes[:])
     }
@@ -413,7 +466,7 @@ proc made_of(x) {
 # only XML becomes one.
 proc document_of(x) {
     alloc kind := plain_kind(x)
-    if x.answer.body == false or not (is_xml(kind) or (kind == "text/html" and x.way != "")) {
+    if body_of(x) == false or not (is_xml(kind) or (kind == "text/html" and x.way != "")) {
         return 0
     }
     return D.document(text_of(x), kind)
@@ -458,6 +511,9 @@ proc s_timeout(this, args) {
         cannot_set("InvalidAccessError", "timeout", "Timeouts cannot be set for synchronous requests made from a document.")
     }
     x.timeout := n - n != 0.0 ? 0 : int(n) & 0xFFFFFFFF
+    if x.flow != none {
+        x.flow.until := x.timeout > 0 ? x.began + x.timeout : -1
+    }
     return U
 }
 

@@ -68,6 +68,8 @@ import "checks.omg" as checks
 import "forms.omg" as forms
 import "blobs.omg" as blobs
 import "loader.omg" as loader
+import "coming.omg" as coming
+import "../../std/list.omg" as listed
 import "js/lib_module.omg" as module
 import "pictures.omg" as pictures
 import "rolls.omg" as rolls
@@ -167,6 +169,7 @@ alloc CHARSET := "UTF-8"        # the encoding of the page, in which its links a
 alloc READY := "loading"
 alloc UNHEARD := false       # does a script run that came too late for document.write()?
 alloc CURRENT_SCRIPT := false
+alloc GIVES_UP := proc() { return false }     # is the page stopped, or left?
 alloc TASKS := []        # work for later: scripts to fetch, events to send
 alloc TASK_AT := 0
 alloc FOCUS := false     # the node that has the keyboard, as the browser told it
@@ -1032,6 +1035,7 @@ proc rules_change(root) {
     }
 }
 
+alloc NEW_SHEETS := []         # <link> and <style> elements that scripts have put in, for pump()
 alloc BOOKS := false           # does a shadow tree need its rules read?
 
 # An element changed in a way a selector can see (an attribute, its
@@ -1146,6 +1150,9 @@ proc notice(node, added, root) {
     if tag == "style" or tag == "link" {
         rules_change(root)
         drop_sheet(node)
+        if added {
+            append(NEW_SHEETS, node)
+        }
         if not added and has_key(node, "told") {
             dict_delete(node, "told")
         }
@@ -1175,8 +1182,8 @@ proc run_woken() {
     WOKEN := []
     for node in now {
         if is_connected(node) and starts(node) {
-            if has_key(node.attrs, "src") {
-                append(TASKS, [0, node])
+            if has_key(node.attrs, "src") or script_kind(node) == "module" {
+                run_when_here(node, not g_async(none, node))
             } else {
                 run_script_node(node, false)
             }
@@ -1477,6 +1484,18 @@ proc new_element(tag) {
     node.ei := 1
     node.ne := 0
     return node
+}
+
+# This <link> or <style> stands in the page itself: scripts behind it wait for its style sheets, as for
+# no others.
+proc is_given(node) {
+    node.in_text := true
+    if node.tag == "link" {
+        tell_when_early(node)
+    }
+    if has_key(HOST, "given") {
+        HOST["given"](node)
+    }
 }
 
 # Scripts that text brought in, and not a script with createElement: rules
@@ -3431,6 +3450,7 @@ proc sheet_attribute(node, name) {
         x.queries := false
     } elif name in ["href", "rel", "type", "disabled"] {
         drop_sheet(node)
+        append(NEW_SHEETS, node)
     }
 }
 
@@ -4060,10 +4080,7 @@ proc is_apart(node) {
 proc picture_due(node) { return images.due(node) }
 proc tell_later(node, name) { append(TASKS, [3, node, name]) }
 proc picture_came(node, one, how) { return images.came(node, one, how) }
-proc page_is_shown() {
-    fontset.page_is_shown()
-    return images.page_is_shown()
-}
+proc page_is_shown() { return fontset.page_is_shown() }
 
 # The fonts that scripts have given the page, for webfonts.declare()
 proc added_fonts() { return fontset.added() }
@@ -5488,6 +5505,7 @@ proc settle_news() {
                 hear_meta(node)
             } elif node.tag == "style" or node.tag == "link" {
                 rules_change(shadow_around(node))
+                is_given(node)
             } elif node.tag == "iframe" {
                 frame_changes("came", node, "")
             }
@@ -5515,8 +5533,11 @@ proc tell_news(fresh, came) {
 }
 
 # The parser has come to a script. It runs now when it is to run where it
-# stands and is there.
+# stands and is there. Or it has come to a <link> or <style> in the body.
 proc take_turn(node) {
+    if node.tag != "script" {
+        return WRITING > 0 or OPENED ? false : run_in_turn(node)
+    }
     if not starts(node) {
         return false
     }
@@ -5525,20 +5546,49 @@ proc take_turn(node) {
         return false
     }
     alloc turn := turn_of(node)
-    if turn > 0 {
-        append(LATE[turn], node)
+    if turn == 1 {
+        ask_for_script(node, coming.LATER)
+        append(LATE[1], node)
+    } elif turn == 2 {
+        run_when_here(node, false)
     } elif has_key(node.attrs, "src") and (WRITING > 0 or OPENED) {
+        ask_for_script(node, coming.SCRIPT)
         NEXT := node
-    } else {
+    } elif WRITING > 0 {
         run_in_place(node)
+    } else {
+        run_in_turn(node)
     }
     return true
 }
 
-proc run_in_place(node) {
-    if has_key(node.attrs, "src") and WRITING == 0 {
-        tell_early()                     # the page can go on while this comes
+# The parser waits for this script, and scripts wait for the style sheets that stand before
+# them; meanwhile the page can go on with other things. False when it was stopped: it
+# is the next one when the page goes on.
+proc run_in_turn(node) {
+    if node.tag != "script" {
+        # rules in the middle of the body
+        if not wait_until(proc() { return is_sheet_here(node) }) {
+            NEXT := node
+            return false
+        }
+        return true
     }
+    tell_early()
+    ask_for_script(node, coming.SCRIPT)
+    loop true {
+        if wait_until(proc() { return is_script_here(node) and are_sheets_here() }) and not is_broken_off(node) { break }
+        if GIVES_UP() {
+            NEXT := node
+            return false
+        }
+        ask_for_script(node, coming.SCRIPT)
+    }
+    run_in_place(node)
+    return true
+}
+
+proc run_in_place(node) {
     alloc rest := tree.rest()
     tree.read_to(tree.rest_now())
     WRITING += 1
@@ -5611,7 +5661,7 @@ proc open_anew() {
     tree.watch()
     OPENED := true
     NEXT := false
-    LATE := [[], [], []]
+    LATE := [[], []]
     STAGE := 0
     READY := "loading"
     return true
@@ -5644,6 +5694,13 @@ proc n_doc_close(this, args) {
 proc go_on_written() {
     if NEXT != false {
         alloc node := NEXT
+        if not is_script_here(node) {
+            if not has_key(node, "awaited") {
+                node.awaited := true
+                await(COMING, node.wish, go_on_written, node, [])
+            }
+            return none
+        }
         NEXT := false
         run_in_place(node)
         read_written()
@@ -7588,13 +7645,124 @@ proc n_abort_controller(this, args) {
     return o
 }
 
-# --- fetch and XMLHttpRequest ---------------------------------------------------------------
+# --- what has been asked for ------------------------------------------------------------------
 #
-# The browser fetches one thing at a time and waits for it, so a
-# request a script makes is put off until the script has returned;
-# the page stands still while it is fetched.
+# Scripts, modules and answers to requests come from the browser while the page goes on. What
+# waits for them stands in COMING, and pump() looks what is here. Each is
+#   one     what it waits for: is_here() says whether that has come, `place` which of all answers it was
+#   run     a proc: here it is
+#   node    the element that wants it, or none
+#   held    objects of scripts that are needed then
+#   holds   does the page's `load` wait for it?
+#   over    nobody wants it any more
 
-# Ask the browser. `kind`, and what may be in `more`, are explained at
+alloc COMING := []
+alloc ORDERED := []                  # scripts that run one after the other, whichever comes first
+
+# Something that was here at once
+class Here {
+    proc init(r) {
+        self.r := r
+        self.place := 0
+    }
+    proc is_here() { return true }
+    proc is_stopped() { return false }
+    proc leave() { return none }
+}
+
+proc await(list, one, run, node, held) {
+    alloc it := {one: one, run: run, node: node, held: held, holds: node != none, over: false}
+    append(list, it)
+    return it
+}
+
+# Do what waits for something that is here, in the order in which that came. True when there was something.
+proc take_coming() {
+    alloc did := false
+    alloc until := clock_ms() + 50       # (then it is the turn of timers, however fast more comes)
+    loop take_round() {
+        did := true
+        if length(FLOWS) == 0 or clock_ms() > until { break }
+    }
+    return did
+}
+
+proc take_round() {
+    if length(COMING) == 0 and length(ORDERED) == 0 and length(FLOWS) == 0 {
+        return false
+    }
+    alloc here := [[it.one.place, it] for it in [*COMING, *ORDERED[:1]] if not it.over and it.one.is_here()]
+    for it in FLOWS {
+        if it.one.has_news() or is_late(it) {
+            append(here, [it.one.place(), it])
+        }
+    }
+    for [_, it] in listed.sort_by(here, proc(a, b) { return a[0] - b[0] }) {
+        if it.over {
+            continue                     # (one before it has ended it)
+        }
+        X["begins"]()
+        try {
+            if has_key(it, "hear") {
+                hear_flow(it)
+            } else {
+                it.over := true
+                alloc run := it.run
+                run()
+            }
+        } except e {
+            promise.report(caught(e))
+        }
+        promise.run_microtasks()
+    }
+    COMING := [it for it in COMING if not it.over]
+    ORDERED := [it for it in ORDERED if not it.over]
+    FLOWS := [it for it in FLOWS if it.one.state != 2]
+    return length(here) > 0
+}
+
+# What scripts have asked for with fetch() and XMLHttpRequest, which they get while it comes:
+# hear(data, what, value) is told of it (see Flowing in coming.omg), and once of "late" when `until`, a time, is
+# over; -1 is for ever. Nobody else waits for any of that.
+alloc FLOWS := []
+
+proc flow(where, w, hear, data) {
+    alloc it := {one: has_key(HOST, "flow") ? HOST["flow"](where, w) : NoFlow(where), hear: hear, data: data, until: -1, over: false}
+    append(FLOWS, it)
+    return it
+}
+
+# ... where there is no network
+class NoFlow {
+    proc init(where) {
+        self.where := where
+        self.state := 0
+        self.pulls := true
+    }
+    proc has_news() { return self.state == 0 }
+    proc place() { return 0 }
+    proc next() {
+        self.state := 2
+        return ["fails", {status: 0, error: "no network here", url: self.where, headers: {}}]
+    }
+    proc leave() { self.state := 2 }
+}
+
+# One thing of this is news: everybody else has a turn before the next one.
+proc hear_flow(it) {
+    alloc hear := it.hear
+    if is_late(it) {
+        it.until := -1
+        hear(it.data, "late", none)
+    } elif it.one.has_news() {
+        alloc [what, v] := it.one.next()
+        hear(it.data, what, v)
+    }
+}
+
+proc is_late(it) { return it.until >= 0 and clock_ms() >= it.until }
+
+# Ask the browser, and wait. `kind`, and what may be in `more`, are explained at
 # ask() in net.omg; `node` is the element that wants it, or false. Gives
 # what fetch() there gives.
 proc host_fetch(kind, where, node, more) {
@@ -7602,6 +7770,37 @@ proc host_fetch(kind, where, node, more) {
         return {status: 0, error: "no network here", url: where, body: bytes_repeat(0, 0), headers: {}, type: "error"}
     }
     return HOST["fetch"](kind, where, node, more)
+}
+
+# The same without waiting. Gives what can say whether it is here (see coming.omg).
+proc host_ask(kind, where, node, more, rank) {
+    return has_key(HOST, "ask") ? HOST["ask"](kind, where, node, more, rank) : Here(host_fetch(kind, where, node, more))
+}
+
+
+# While the page is read: wait until is_met() holds, and go on with timers and with what else has come. False
+# when the page was stopped. No script is running.
+proc wait_until(is_met) {
+    loop not is_met() {
+        if GIVES_UP() {
+            return false
+        }
+        alloc did := pump()
+        if has_key(HOST, "idle") {
+            HOST["idle"](did ? 0 : wait_ms(false))
+        }
+    }
+    return true
+}
+
+# Are the style sheets here that stand in what has been read of the page?
+# And do they know it, if it took a while? Their `load` comes before the scripts that waited for them.
+proc are_sheets_here() { return is_sheet_here(none) }
+
+# Is the one here that this element asks for?
+proc is_sheet_here(node) {
+    return not has_key(HOST, "sheets_here") or
+        HOST["sheets_here"](node) and length([1 for task in TASKS[TASK_AT:] if task[0] == 3 and length(task) == 5]) == 0
 }
 
 # What the server says about the encoding of something.
@@ -7739,13 +7938,72 @@ proc is_from_others(node) {
     return true
 }
 
-# Run the script of a <script> element: fetched when it names a
-# file, its own text otherwise. `later`: it came too late for
-# document.write().
+# Ask for what this script needs: `node.wish` can say whether it is here. That is
+# false for one that the rules of the page are against.
+proc ask_for_script(node, rank) {
+    if has_key(node, "wish") or unfit(node) != "" {
+        return none
+    }
+    alloc kind := script_kind(node)
+    if has_key(node.attrs, "src") {
+        alloc where := url.resolve_in(BASE, node.attrs["src"], CHARSET)
+        if kind == "module" {
+            node.known_as := where
+            node.wish := loader.Graph(where, "", node, "", none).ask()
+        } elif not has_key(node.attrs, "nomodule") {
+            node.wish := host_ask("script", where, node, {}, rank)
+        }
+    } elif kind == "module" {
+        alloc text := own_text(node)
+        node.wish := false
+        if text != false {
+            INLINE_COUNT += 1
+            node.known_as := f"script {INLINE_COUNT} of the page"
+            node.wish := loader.Graph("", "", none, "", loader.of_text(string_bytes(text), node.known_as, has_key(node, "line") ? node.line : 1, BASE, node))
+            node.wish.is_here()          # (asks for what it needs)
+        }
+    }
+    return none
+}
+
+proc is_script_here(node) { return not has_key(node, "wish") or node.wish == false or node.wish.is_here() }
+
+# Has nobody fetched it because the page is on its way elsewhere? When it stays after all,
+# that is done once more.
+proc is_broken_off(node) {
+    if not has_key(node, "wish") or node.wish == false or not node.wish.is_stopped() {
+        return false
+    }
+    dict_delete(node, "wish")
+    return true
+}
+
+# Run this one as soon as it is here, or when it is its turn among those that `keep_order`.
+proc run_when_here(node, keep_order) {
+    ask_for_script(node, coming.LATER)
+    if not has_key(node, "wish") or node.wish == false or not keep_order and node.wish.is_here() and not node.wish.is_stopped() {
+        append(TASKS, [0, node])
+        return none
+    }
+    await(keep_order ? ORDERED : COMING, node.wish, proc() {
+        if is_broken_off(node) {
+            if GIVES_UP() { append(AGAIN, node) } else { run_when_here(node, keep_order) }
+        } else {
+            run_script_node(node, true)
+        }
+    }, node, [])
+    return none
+}
+
+alloc AGAIN := []                    # what was broken off, see is_broken_off()
+
+# Run the script of a <script> element: what it names, which is here, or
+# its own text. `later`: it came too late for document.write().
 proc run_script_node(node, later) {
     if unfit(node) != "" {
         return no_script(node, unfit(node))
     }
+    ask_for_script(node, coming.SCRIPT)
     alloc kind := script_kind(node)
     if kind == "map" {
         return read_map(node)
@@ -7762,7 +8020,8 @@ proc run_script_node(node, later) {
     alloc external := has_key(node.attrs, "src")
     if external {
         alloc where := url.resolve_in(BASE, node.attrs["src"], CHARSET)
-        alloc r := host_fetch("script", where, node, {})
+        alloc r := node.wish.r
+        dict_delete(node, "wish")
         if r.status < 200 or r.status >= 300 {
             return no_script(node, "Could not load the script " + where)
         }
@@ -7821,30 +8080,21 @@ proc read_map(node) {
 # <script type="module">
 proc run_module_node(node) {
     alloc external := has_key(node.attrs, "src")
-    alloc entry := false
-    alloc where := ""
-    if external {
-        where := url.resolve_in(BASE, node.attrs["src"], CHARSET)
-        entry := loader.one(where, "", node, "")
-    } else {
-        alloc text := own_text(node)
-        if text == false {
-            return false
-        }
-        INLINE_COUNT += 1
-        where := f"script {INLINE_COUNT} of the page"
-        entry := loader.of_text(string_bytes(text), where, has_key(node, "line") ? node.line : 1, BASE, node)
+    alloc graph := node.wish
+    if graph == false {
+        return false
     }
-    alloc wrong := entry == false ? "gone" : loader.ready(entry)
+    dict_delete(node, "wish")
+    alloc wrong := graph.wrong == "" ? loader.ready(graph.entry) : graph.wrong
     if type_of(wrong) == 4 and wrong != "" {
-        return no_script(node, "Could not load the module " + where + (entry == false ? "" : " with all it needs"))
+        return no_script(node, "Could not load the module " + node.known_as + (graph.entry == none ? "" : " with all it needs"))
     }
     alloc before := CURRENT_SCRIPT
     alloc unheard := UNHEARD
     CURRENT_SCRIPT := false
     UNHEARD := true
     if wrong == "" {
-        promise.then_native(module.evaluate(entry.no), module_ended, 0)
+        promise.then_native(module.evaluate(graph.entry.no), module_ended, 0)
     } else {
         promise.report(wrong[0])
     }
@@ -7890,23 +8140,22 @@ proc import_later(which, options, key) {
             throw_type(f"\"{type}\" is not a valid module type.")
         }
         alloc asker := loader.asker(key, BASE)
-        append(TASKS, [9, p, loader.resolve(called, asker.base), type, asker])
+        alloc graph := loader.Graph(loader.resolve(called, asker.base), type, asker.who, asker.base, none).ask()
+        await(COMING, graph, proc() { run_import(p, graph) }, none, [p])
     } except e {
         promise.settle(p, false, caught(e))
     }
     return p
 }
 
-proc run_import(task) {
-    alloc [_, p, where, type, asker] := task
-    alloc entry := loader.one(where, type, asker.who, asker.base)
-    alloc wrong := entry == false ? "gone" : loader.ready(entry)
+proc run_import(p, graph) {
+    alloc wrong := graph.wrong == "" ? loader.ready(graph.entry) : graph.wrong
     if type_of(wrong) == 5 {
         promise.settle(p, false, wrong[0])
     } elif wrong != "" {
-        promise.settle(p, false, make_error(9, "Failed to fetch dynamically imported module: " + where))
+        promise.settle(p, false, make_error(9, "Failed to fetch dynamically imported module: " + graph.wish[0]))
     } else {
-        promise.then_native(module.evaluate(entry.no), import_ended, [p, entry.no])
+        promise.then_native(module.evaluate(graph.entry.no), import_ended, [p, graph.entry.no])
     }
 }
 
@@ -7939,14 +8188,19 @@ proc brought(node) {
 }
 
 # Tell each <link> and <style> that what it stands for has come, or has not:
-# `now`, or when this script has ended. Things that are only wanted early
-# (rel=preload) are fetched when they are needed, so nothing is known against
-# them yet, unless they are style sheets.
+# `now`, or when this script has ended.
 proc tell_links(now) {
     for [top, tag] in [*[[top, "link"] for top in [DOC, *shadow_roots()]], *[[top, "style"] for top in [DOC, *shadow_roots()]]] {
         for node in collect(top, tag, [], []) {
             alloc what := brought(node)
             if has_key(node, "told") and node.told == what {
+                continue
+            }
+            if has_key(node, "sheet_comes") and node.sheet_comes {
+                continue                 # (see sheet_came)
+            }
+            if what[:6] == "early " {
+                tell_when_early(node)
                 continue
             }
             node.told := what
@@ -7961,6 +8215,36 @@ proc tell_links(now) {
             }
         }
     }
+}
+
+# The sheet of a <link>, or what a <style> imports, is here now, or cannot be had. Was it `awaited`?
+proc sheet_came(node, good, awaited) {
+    good := good or node.tag == "style"      # (as in Chromium)
+    rules_change(shadow_around(node))
+    RESTYLE_ALL := true
+    node.told := brought(node)
+    append(TASKS, awaited ? [3, node, good ? "load" : "error", false, true] : [3, node, good ? "load" : "error"])
+}
+
+# Tell a <link> that is there to have something fetched early when that is here.
+proc tell_when_early(node) {
+    alloc what := brought(node)
+    if what[:6] != "early " or has_key(node, "told") and node.told == what {
+        return none
+    }
+    node.told := what
+    alloc one := has_key(HOST, "early") ? HOST["early"](node) : none
+    if one == none {
+        append(TASKS, [3, node, "load"])
+        return none
+    }
+    alloc it := await(COMING, one, proc() {
+        if node.told == what {
+            fire(node.nid, one.r.status >= 200 and one.r.status < 300 ? "load" : "error", false, false, {}, "Event")
+        }
+    }, node, [])
+    it.holds := false
+    return none
 }
 
 # When a script of the page has its turn: 0 where it stands, 1 when all of
@@ -8005,18 +8289,24 @@ proc body_begins() {
     return true
 }
 
-alloc LATE := [[], [], []]     # scripts that cannot come; those that wait for the document; async
+alloc LATE := [[], []]         # scripts that cannot come; those that wait for the document
 alloc STAGE := 0               # 1: the body has begun, 2: the document is read, 3: DOMContentLoaded
 
 # Read the page to its end and run its scripts. `stop` is a proc that says
 # when to give up (the page asked to go somewhere else).
 # When it is called again it goes on where it was.
 proc run_scripts(stop) {
+    GIVES_UP := stop
+    alloc again := AGAIN
+    AGAIN := []
+    for node in again { run_when_here(node, false) }
     loop STAGE < 2 {
         alloc node := NEXT
         if node != false {
             NEXT := false
-            run_in_place(node)
+            if not run_in_turn(node) {
+                return false
+            }
         } else {
             node := read_on()
             settle_hosts()
@@ -8052,12 +8342,19 @@ proc read_out() {
 }
 
 proc page_is_read(stop) {
+    GIVES_UP := stop
     if STAGE == 0 {
         STAGE := 1
         body_begins()
     }
     tell_early()
+    # what has come long ago for the last elements is heard of before the end
     if STAGE == 1 {
+        promise.run_microtasks()
+        if has_key(HOST, "take") {
+            HOST["take"]()
+        }
+        tell_loads()
         STAGE := 2
         tree.leave()
         if SHEETS and has_key(HOST, "sheets") {
@@ -8072,14 +8369,21 @@ proc page_is_read(stop) {
         fire(DOC_NID, "readystatechange", false, false, {}, "Event")
         promise.run_microtasks()
     }
-    for turn2 in [1, 2] {
-        loop length(LATE[turn2]) > 0 {
-            alloc node2 := LATE[turn2][0]
-            LATE[turn2] := LATE[turn2][1:]
-            run_script_node(node2, true)
-            if stop() {
-                return false
-            }
+    loop length(LATE[1]) > 0 {
+        alloc node := LATE[1][0]
+        ask_for_script(node, coming.LATER)
+        alloc is_here := wait_until(proc() { return is_script_here(node) })
+        alloc is_off := is_here and is_broken_off(node)
+        if not is_here or is_off and GIVES_UP() {
+            return false
+        }
+        if is_off {
+            continue
+        }
+        LATE[1] := LATE[1][1:]
+        run_script_node(node, true)
+        if stop() {
+            return false
         }
     }
     if STAGE == 3 {
@@ -8114,21 +8418,13 @@ proc run_task(task) {
     alloc kind := task[0]
     try {
         if kind == 0 {
-            if is_connected(task[1]) {
-                run_script_node(task[1], true)
-            }
-        } elif kind == 1 {
-            fetches.run(task[1])
-        } elif kind == 2 {
-            xhr.run(task[1], task[2])
+            run_script_node(task[1], true)
         } elif kind == 3 {
-            fire(task[1].nid, task[2], length(task) > 3 and task[1].nid != DOC_NID, false, {}, "Event")
+            fire(task[1].nid, task[2], length(task) == 4 and task[1].nid != DOC_NID, false, {}, "Event")
         } elif kind == 4 {
             fire(0, "hashchange", false, false, {oldURL: task[1], newURL: task[2]}, "HashChangeEvent")
         } elif kind == 5 {
             frames.hear(H[task[1]][3])
-        } elif kind == 9 {
-            run_import(task)
         } elif kind == 10 {
             go_on_written()
         } elif kind == 8 {
@@ -8137,8 +8433,6 @@ proc run_task(task) {
             posts.hear(task[1])
         } elif kind == 14 {
             task[1]()
-        } elif kind == 15 {
-            images.run(task[1], task[2])
         } elif kind == 16 {
             if images.is_current(task[1], task[3]) {
                 fire(task[1].nid, task[2], false, false, {}, "Event")
@@ -8204,19 +8498,11 @@ proc say_errors() {
     return true
 }
 
-# Do what waits: the requests scripts made, the timers that are due.
-# True when something ran.
-proc pump() {
-    alloc did := false
-    for r in csp.refusals() {
-        # the page hears what its rules have kept from it
-        alloc at := r.node != false and has_key(r.node, "nid") and is_connected(r.node) ? r.node.nid : DOC_NID
-        fire(at, "securitypolicyviolation", true, false, {
-            blockedURI: r.what, violatedDirective: r.directive, effectiveDirective: r.directive, originalPolicy: r.policy,
-            documentURI: url.without_frag(ADDRESS), referrer: g_referrer(0, 0), disposition: "enforce", statusCode: 200.0
-        }, "SecurityPolicyViolationEvent")
-        did := true
-    }
+# What has come from outside, and the tasks: not the timers.
+proc take_news() {
+    alloc did := take_coming()
+    # (what the modules that wait for the end of the document import is asked for as soon as they are here)
+    for node in LATE[1] { is_script_here(node) }
     alloc n := 0
     loop TASK_AT < length(TASKS) and n < 8 {
         alloc task := TASKS[TASK_AT]
@@ -8231,6 +8517,44 @@ proc pump() {
         TASKS := []
         TASK_AT := 0
     }
+    return did
+}
+
+# Tell the page of what was there as soon as it was needed, as it had been asked for long before.
+proc tell_loads() {
+    alloc loads := [task for task in TASKS[TASK_AT:] if task[0] in [0, 3, 16]]
+    TASKS := [task for task in TASKS[TASK_AT:] if not task[0] in [0, 3, 16]]
+    TASK_AT := 0
+    for task in loads {
+        run_task(task)
+        promise.run_microtasks()
+    }
+}
+
+# Do what waits: the requests scripts made, the timers that are due.
+# True when something ran.
+proc pump() {
+    alloc did := false
+    if length(NEW_SHEETS) > 0 {
+        # the page may be laid out much later
+        alloc nodes := NEW_SHEETS
+        NEW_SHEETS := []
+        for node in nodes {
+            if is_connected(node) and has_key(HOST, "given") {
+                HOST["given"](node)
+            }
+        }
+    }
+    for r in csp.refusals() {
+        # the page hears what its rules have kept from it
+        alloc at := r.node != false and has_key(r.node, "nid") and is_connected(r.node) ? r.node.nid : DOC_NID
+        fire(at, "securitypolicyviolation", true, false, {
+            blockedURI: r.what, violatedDirective: r.directive, effectiveDirective: r.directive, originalPolicy: r.policy,
+            documentURI: url.without_frag(ADDRESS), referrer: g_referrer(0, 0), disposition: "enforce", statusCode: 200.0
+        }, "SecurityPolicyViolationEvent")
+        did := true
+    }
+    did := take_news() or did
     alloc due := promise.next_due()
     if due >= 0 and due <= clock_ms() {
         promise.run_timers()
@@ -8247,20 +8571,29 @@ proc pump() {
     return did
 }
 
-# Is there something on its way that the page's `load` waits for: a script
+# Is there something to do that the page's `load` waits for: a script
 # that another one has added, news for a <link>?
 proc holds_load() {
-    return length([task for task in TASKS[TASK_AT:] if task[0] in [0, 3, 10, 15, 16]]) > 0
+    return length([task for task in TASKS[TASK_AT:] if task[0] in [0, 3, 10, 16]]) > 0 or length([1 for it in COMING if it.holds and it.one.is_here()]) > 0
 }
+
+# Is something on its way that it waits for? Is anything?
+proc is_awaited() { return length(ORDERED) > 0 or length([1 for it in COMING if it.holds]) > 0 }
+proc is_waiting() { return length(COMING) > 0 or length(ORDERED) > 0 or length([1 for it in FLOWS if it.one.state == 0 or it.one.pulls and it.one.state == 1]) > 0 }
 
 # How long the browser may sleep before pump() has work: 0 when
 # there is some now, -1 when none is in sight. What moves without end does not
 # count for a picture of the page (`still`).
 proc wait_ms(still) {
-    if TASK_AT < length(TASKS) or csp.waiting() {
+    if TASK_AT < length(TASKS) or csp.waiting() or length([1 for it in [*COMING, *ORDERED[:1]] if it.one.is_here()]) > 0 or length([1 for it in FLOWS if it.one.has_news()]) > 0 {
         return 0
     }
     alloc due := promise.next_due()
+    for it in FLOWS {
+        if it.until >= 0 and (due < 0 or it.until < due) {
+            due := it.until
+        }
+    }
     alloc picture := frames.wait(still)
     if due < 0 {
         return picture
@@ -8516,18 +8849,18 @@ proc gc_roots() {
             }
         }
     }
-    for node in images.held() {
+    for node in [*images.held(), *LATE[0], *LATE[1], *AGAIN, *NEW_SHEETS, *(NEXT == false ? [] : [NEXT]), *[it.node for it in [*COMING, *ORDERED] if it.node != none]] {
         if has_key(node, "nid") {
             gc_node(node.nid)
         }
     }
-    alloc out := [P, LOCATION, HIST, images.gc_roots(), watch.gc_roots(), frames.gc_roots(), posts.gc_roots(), around.gc_roots(), fontset.gc_roots(), players.gc_roots(), SHEET_LIST, ranges.gc_roots(), others.gc_roots()]
+    alloc out := [[it.held for it in COMING], [it.data for it in FLOWS], P, LOCATION, HIST, images.gc_roots(), watch.gc_roots(), frames.gc_roots(), posts.gc_roots(), around.gc_roots(), fontset.gc_roots(), players.gc_roots(), SHEET_LIST, ranges.gc_roots(), others.gc_roots()]
     alloc i := TASK_AT
     loop i < length(TASKS) {
         alloc task := TASKS[i]
         if type_of(task) == 5 {
-            if task[0] in [0, 3, 15, 16] {
-                # a script or a picture to fetch, an event for a node
+            if task[0] in [0, 3, 16] {
+                # a script to fetch, an event for a node
                 if has_key(task[1], "nid") {
                     gc_node(task[1].nid)
                 }
@@ -9503,7 +9836,7 @@ proc setup() {
     fetches.begin({P: P, iface_with: iface_with, accessor: proc(proto, key, read) { open_accessor(proto, key, read, 0) }, need: need_args,
                    base: proc() { return BASE }, address: proc() { return ADDRESS }, is_signal: is_signal, follow: follow, on_abort: on_abort,
                    is_aborted: proc(signal) { return signal_x(signal)[2] }, why_aborted: proc(signal) { return signal_x(signal)[3] },
-                   later: proc(job) { append(TASKS, [1, job]) }, ask: proc(where, w) { return host_fetch("data", where, false, w) },
+                   flow: flow,
                    log: proc(level, text) {
                        if has_key(HOST, "log") {
                            HOST["log"](level, text)
@@ -9512,8 +9845,8 @@ proc setup() {
     def(g, "fetch", fetches.n_fetch, 1)
     xhr.begin({P: P, iface: iface, iface_with: iface_with, accessor: open_accessor, constant: constant, error: dom_error, need: need_args, is_heard: is_heard,
                fire: proc(h, name, props, kind) { return fire(target_nid(h), name, false, false, props, kind) },
-               resolve: proc(address) { return url.resolve_in(BASE, address, CHARSET) }, ask: proc(where, w) { return host_fetch("data", where, false, w) },
-               later: proc(h, turn) { append(TASKS, [2, h, turn]) }, document: proc(text, kind) { return other_document(text, false) },
+               resolve: proc(address) { return url.resolve_in(BASE, address, CHARSET) }, ask: proc(where, w) { return host_fetch("data", where, false, w) }, flow: flow,
+               document: proc(text, kind) { return other_document(text, false) },
                page_text: proc(v) {
                    return is_node(v) and NODES[H[v][3]].t == 9 ? [html.outer_html(NODES[H[v][3]]), "text/html;charset=UTF-8"] : false
                },
@@ -9722,8 +10055,9 @@ proc setup() {
                   },
                   is_apart: is_apart, sized: sized_by, text: proc(node, name) { return attr_or(node, name, "") }, word: proc(node, name) { return u.lower(u.trim(attr_or(node, name, ""))) },
                   address: proc(where) { return url.resolve_in(BASE, where, CHARSET) }, soon: proc() { promise.queue(new_native(n_choose_pictures, "", 0)) },
-                  task: proc(node, name, turn) { append(TASKS, [16, node, name, turn]) }, fetch: proc(node, turn) { append(TASKS, [15, node, turn]) },
-                  show: proc(node, one, known) { return has_key(HOST, "bring") ? HOST["bring"](node, one, known) : known ? false : "error" },
+                  task: proc(node, name, turn) { append(TASKS, [16, node, name, turn]) },
+                  show: proc(node, one) { return has_key(HOST, "bring") and HOST["bring"](node, one) },
+                  wish: proc(node, one) { return has_key(HOST, "wish") ? HOST["wish"](node, one) : images.came(node, one, "error") },
                   hide: proc(node, why) { return has_key(HOST, "hide") ? HOST["hide"](node, why) : false },
                   look: proc() { return has_key(HOST, "look") ? HOST["look"]() : false },
                   settle: proc(p, ok) { promise.settle(p, ok, ok ? U : dom_exception("EncodingError", "The source image cannot be decoded.")) }})
@@ -9834,7 +10168,7 @@ proc attach(doc, address, base, host) {
     promise.set_reporter(tell_error)
     X["set_watch"](has_key(host, "watch") ? host["watch"] : false)
     c.set_import_hook(import_later)
-    loader.begin(proc(address, who, more) { return host_fetch("script", address, who, more) }, complain)
+    loader.begin(proc(address, who, more) { return host_ask("script", address, who, more, coming.LATER) }, complain)
     c.add_roots(loader.gc_roots)
     js.set_may_eval(csp.may_eval)
     NODES := []
@@ -9866,9 +10200,14 @@ proc attach(doc, address, base, host) {
     DUE_HOSTS := {}
     BOOKS := false
     TASKS := []
+    NEW_SHEETS := []
     TASK_AT := 0
     READY := "loading"
-    LATE := [[], [], []]
+    COMING := []
+    ORDERED := []
+    FLOWS := []
+    AGAIN := []
+    LATE := [[], []]
     STAGE := 0
     CURRENT_SCRIPT := false
     UNHEARD := false
@@ -9893,6 +10232,7 @@ proc attach(doc, address, base, host) {
     css.prepare_doc(doc)
     tree.watch()
     setup()
+    for node in [*html.find_all(doc, "link", []), *html.find_all(doc, "style", [])] { is_given(node) }
     return true
 }
 
@@ -9909,6 +10249,8 @@ proc leave() {
     WRAP := []
     LIS := []
     TASKS := []
+    NEW_SHEETS := []
+    FLOWS := []
     TASK_AT := 0
     HOST := {}
     return true

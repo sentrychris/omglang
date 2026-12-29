@@ -197,6 +197,8 @@ Escape ends it, and with it all scripts of the page
 the next page runs
 one that never ends while its page loads
 a window can be closed while one runs" "$(br_at_window stuck start)"
+    assert_eq "what stands before a script is on show while the page waits for that" "a page is on show before its scripts are there
+and goes on" "$(br_at_window first start)"
     printf '#!/bin/sh\nexec "%s/browser" "$@"\n' "$BR_W" > "$BR_W/direct"
     chmod +x "$BR_W/direct"
     assert_eq "files are saved while the page goes on" "a page may save one file, and goes on where it was

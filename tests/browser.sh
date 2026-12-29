@@ -855,7 +855,7 @@ $(br_page --page-only --size 2176x1436 --zoom 2 tests/browser/pages/js/events.ht
     assert_eq "which pictures are fetched for a page without scripts" "yes-1 yes-2 yes-3 yes-4 yes-5 yes-6" \
         "$("$BR_W/browser" --no-js --size 1292x762 --dump --proxy 127.0.0.1:$BR_PORT http://www.example.com/heard > /dev/null 2>&1
            "$BR_W/browser" --no-js --size 1292x762 --dump --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/plain-images.html > /dev/null 2>&1
-           "$BR_W/browser" --no-js --dump --proxy 127.0.0.1:$BR_PORT http://www.example.com/heard 2>&1 | tr -d '\r' | grep -o 'say/[a-z0-9-]*' | sed 's/say.//' | tr '\n' ' ' | sed 's/ $//')"
+           "$BR_W/browser" --no-js --dump --proxy 127.0.0.1:$BR_PORT http://www.example.com/heard 2>&1 | tr -d '\r' | grep -o 'say/[a-z0-9-]*' | sed 's/say.//' | sort | tr '\n' ' ' | sed 's/ $//')"
     assert_eq "100 media queries and 3,000 made up at random: do they hold, and how are they written, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-media.txt)" "$(br_page --size 1292x762 tests/browser/pages/js/media.html)"
     assert_eq "what forms send, byte for byte, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-sent.txt)" \
@@ -884,8 +884,8 @@ $(br_page --page-only --size 2176x1436 --zoom 2 tests/browser/pages/js/events.ht
 two loading
 classic.js interactive
 module
-async
 DOMContentLoaded interactive
+async
 load" "$(br_page --downloads "$BR_W/broken-off" --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/broken-off.html)"
     assert_eq "what let, const and class at the top of a script are to the others, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-tops.txt)" "$(br_page tests/browser/pages/js/tops.html)"
@@ -893,6 +893,11 @@ load" "$(br_page --downloads "$BR_W/broken-off" --proxy 127.0.0.1:$BR_PORT http:
         "$(tr -d '\r' < tests/browser/want/js-handlers.txt)" "$(br_page tests/browser/pages/js/handlers.html)"
     assert_eq "what a page hears of its style sheets, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-arrive.txt)" "$(br_page "$BR_AT/page/arrive.html")"
+    assert_eq "in which order 30 pages hear of scripts, style sheets, pictures and requests that take their time, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-order.txt)" \
+        "$(br_page --proxy 127.0.0.1:$BR_PORT "http://www.example.com/page/order.html?from=1000&count=30&most=6" | grep -v '^Could not load the script')"
+    assert_eq "what scripts hear of an answer while it comes, and when that is cut off or takes too long, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-arriving.txt)" "$(br_page "$BR_AT/page/arriving.html")"
     assert_eq "a page that is read while its scripts run, document.write(), as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-read.txt)" "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/read.html)"
     assert_eq "pages that send the reader on and on are followed five times" "0 1 2 3 4 5" \

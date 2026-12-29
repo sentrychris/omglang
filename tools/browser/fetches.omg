@@ -13,9 +13,13 @@
 #   kind      what it is, as Content-Type says; "" when nobody knows
 #   used      whether its bytes were read (with a stream: ask that)
 #   wrong     [why] when it cannot be read any more, or false
+#   flow      what it comes from while it is not all there (see Flowing in coming.omg), or none
+#   source    the stream that this puts it into, which has another one behind it after clone(); or 0
+#   parts     what has come of it for `tell`, [promise, how, whose headers]: who wants all of it, or none
 #
-# The browser fetches one thing at a time and waits for it, so a request is put
-# off until the script has returned, and an answer comes whole.
+# The answer is there when its headers have come, and
+# its body is taken from the browser as fast as somebody reads it: the server waits for a script
+# that does not.
 
 import "js/core.omg" as c
 import "js/lib_promise.omg" as promise
@@ -80,7 +84,7 @@ proc rejected(why) {
 
 # --- bodies -----------------------------------------------------------------------------------
 
-proc body_of(bytes, kind) { return {bytes: bytes, stream: 0, kind: kind, used: false, wrong: false} }
+proc body_of(bytes, kind) { return {bytes: bytes, stream: 0, kind: kind, used: false, wrong: false, flow: none, source: 0, parts: [], tell: none} }
 
 # What a script may give as a body: a new one, which has the bytes as they are
 # now. A Blob, a form and text say what kind of content they are.
@@ -89,7 +93,7 @@ proc extract(v, what) {
         if streams.is_used(v) or streams.is_locked(v) {
             throw_type(f"{what}: Response body object should not be disturbed or locked")
         }
-        return {bytes: U, stream: v, kind: "", used: false, wrong: false}
+        return {**body_of(U, ""), stream: v}
     }
     if params.is_a(v, "form") {
         alloc [bytes, kind] := forms.multipart(forms_entries(params.of(v).pairs), "UTF-8")
@@ -117,7 +121,11 @@ proc is_locked(b) { return b != false and b.stream != 0 and streams.is_locked(b.
 # The stream of a body. One that was read already has nothing more to give, and
 # nobody can read it.
 proc stream_of(b) {
-    if b.stream == 0 {
+    if b.stream == 0 and b.flow != none and not b.used {
+        b.flow.pulls := false
+        b.source := streams.by_pieces([want_piece, b], [want_nothing, b])
+        b.stream := b.source
+    } elif b.stream == 0 {
         b.stream := streams.of_bytes(b.used ? EMPTY : b.bytes)
         b.bytes := U
         if b.wrong != false {
@@ -131,14 +139,57 @@ proc stream_of(b) {
 
 proc nobody(ok, v, data) { return true }
 
+# Somebody reads the stream of an answer that is still coming, or gives it up.
+proc want_piece(b, _) {
+    b.flow.pulls := true
+    return U
+}
+
+proc want_nothing(b, _) {
+    b.flow.leave()
+    return U
+}
+
+# Something of the body of an answer has come: a piece, or its end with why that is too early, or "".
+proc more_of(b, what, v) {
+    if b.source != 0 {
+        if what == "piece" {
+            b.flow.pulls := false
+            streams.add_piece(b.source, v)
+        } elif v == "" {
+            streams.end_pieces(b.source)
+        } else {
+            streams.fail_stream(b.source, type_error("network error"))
+        }
+        return
+    }
+    if what == "piece" {
+        append(b.parts, v)
+        return
+    }
+    b.flow := none
+    alloc parts := b.parts
+    b.parts := []
+    if v != "" { b.wrong := [type_error("network error")] }
+    if b.tell == none {
+        b.bytes := streams.joined(parts)
+    } elif v == "" {
+        all_read(true, streams.joined(parts), b.tell)
+    } else {
+        all_read(false, b.wrong[0], b.tell)
+    }
+    b.tell := none
+}
+
 # The same body once more: both have all of it.
 proc copy_body(b) {
     if b == false {
         return false
     }
-    if b.stream == 0 {
+    if b.stream == 0 and b.flow == none {
         return {**b}
     }
+    stream_of(b)
     alloc two := streams.tee(b.stream, true)
     b.stream := two[0]
     return {**b, stream: two[1]}
@@ -176,13 +227,18 @@ proc n_read(this, args) {
         alloc x := mine(this, role)
         alloc b := x.body
         need_unused(b, f"Failed to execute '{how}' on '{role == "request" ? "Request" : "Response"}'")
-        alloc data := [out, how, x]
+        # (not `x` itself: it has this body, and the collector would go round and round)
+        alloc data := [out, how, {headers: x.headers}]
         if b == false {
             promise.then_native(U, was_read, [EMPTY, *data])
         } elif b.wrong != false {
             promise.reject_promise(out, b.wrong[0])
         } elif b.stream != 0 {
             streams.read_all(b.stream, all_read, data)
+        } elif b.flow != none {
+            b.used := true
+            b.tell := data
+            b.flow.pulls := true
         } else {
             b.used := true
             alloc bytes := b.bytes
@@ -520,8 +576,8 @@ proc n_redirect(this, args) {
 # --- fetch ------------------------------------------------------------------------------------------
 
 # What goes on between fetch() and its answer: {out: the promise, x: what the
-# request holds, over: whether the page has heard of the end, body: that of the
-# answer, hook: what waits for the end of the page's patience}.
+# request holds, over: whether the page has heard of the answer, body: that of the
+# answer, hook: what waits for the end of the page's patience, flow: what comes}.
 proc n_fetch(this, args) {
     if length(args) == 0 {
         return rejected(type_error("Failed to execute 'fetch' on 'Window': 1 argument required, but only 0 present."))
@@ -538,7 +594,7 @@ proc n_fetch(this, args) {
     if wrong != false {
         return rejected(wrong[0])
     }
-    alloc job := {out: promise.new_promise(), x: x, over: false, body: false, hook: [false]}
+    alloc job := {out: promise.new_promise(), x: x, over: false, body: false, hook: [false], flow: none}
     if x.signal != 0 {
         if D.is_aborted(x.signal) {
             give_up(job)
@@ -549,7 +605,7 @@ proc n_fetch(this, args) {
     if x.body != false and x.body.stream != 0 {
         streams.read_all(x.body.stream, body_there, job)
     } else {
-        D.later(job)
+        run(job)
     }
     return job.out
 }
@@ -560,7 +616,7 @@ proc body_there(ok, v, job) {
     }
     if ok {
         job.x.body := body_of(v, job.x.body.kind)
-        D.later(job)
+        run(job)
     } else {
         job.over := true
         promise.reject_promise(job.out, type_error("Failed to fetch"))
@@ -578,11 +634,21 @@ proc give_up(job) {
     if sent != false and sent.stream != 0 {
         streams.stop(sent.stream, why)
     }
+    if job.flow != none {
+        job.flow.leave()
+    }
     alloc b := job.body
     if b != false and b.stream != 0 {
+        if b.source != 0 {
+            streams.fail_stream(b.source, why)
+        }
         streams.fail_stream(b.stream, why)
-    } elif b != false and not b.used {
+    } elif b != false and (not b.used or b.tell != none) {
         b.wrong := [why]
+        if b.tell != none {
+            all_read(false, why, b.tell)
+            b.tell := none
+        }
     }
 }
 
@@ -608,26 +674,35 @@ proc how_to_ask(x) {
     return w
 }
 
-# Its turn has come.
 proc run(job) {
-    if job.over {
-        return
+    if not job.over {
+        job.flow := D.flow(job.x.url, how_to_ask(job.x), heard, job).one
     }
+}
+
+proc heard(job, what, v) {
+    match what {
+        case "begins" { answered(job, v) }
+        case "fails" {
+            job.over := true
+            # why is for the user only: a page could tell from it which servers
+            # there are in the home network
+            D.log("error", f"Could not fetch {job.x.url}: {v.error}")
+            promise.reject_promise(job.out, type_error("Failed to fetch"))
+        }
+        else {
+            if job.body != false { more_of(job.body, what, v) }
+            if what == "ends" and (job.body == false or job.body.used) { job.hook[0] := false }
+        }
+    }
+}
+
+proc answered(job, r) {
     job.over := true
-    alloc x := job.x
-    alloc r := D.ask(x.url, how_to_ask(x))
-    if r.status == 0 and r.error != "" {
-        # why is for the user only: a page could tell from it which servers
-        # there are in the home network
-        D.log("error", f"Could not fetch {x.url}: {r.error}")
-        promise.reject_promise(job.out, type_error("Failed to fetch"))
-        return
-    }
-    alloc has_body := not (r.status in [0, 101, 204, 205, 304]) and x.method != "HEAD"
-    if has_body {
-        job.body := {**body_of(r.body, ""), hook: job.hook}
-    } else {
-        job.hook[0] := false
+    if not (r.status in [0, 101, 204, 205, 304]) and job.x.method != "HEAD" {
+        job.body := {**body_of(U, ""), hook: job.hook, flow: job.flow}
+        # (it waits in the browser until somebody wants it)
+        job.flow.pulls := false
     }
     promise.resolve_promise(job.out, new_response([[u.lower(name), f"{value}"] for name, value in r.headers], "fixed", job.body, {
         status: r.status, text: has_key(r, "reason") ? r.reason : "", type: r.type, url: r.type == "opaque" ? "" : url.without_frag(r.url),

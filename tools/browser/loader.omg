@@ -29,8 +29,8 @@ alloc call := X["call"]
 alloc new_object := X["new_object"]
 alloc put := X["put"]
 
-# How a script is fetched: proc(address, who, more), which gives what
-# net.fetch() does. `who` is the element that wants it, or something with as
+# How a script is asked for: proc(address, who, more), which gives something that can say
+# whether it is here (see coming.omg). `who` is the element that wants it, or something with as
 # much of one as the rules of the page ask for (see heir()).
 alloc fetch := false
 alloc say := false                   # proc(text): something for the console
@@ -39,6 +39,7 @@ alloc say := false                   # proc(text): something for the console
 # [what is wrong with it] or false, to: [address, type] for each that it
 # names, address, who}. false: there is none.
 alloc known := {}
+alloc coming := {}                   # what has been asked for: key -> what fetch() gave
 
 # What the import maps say: names -> address, or none for a name that is not
 # to be used; the same for the modules under an address; the checksums of
@@ -51,10 +52,11 @@ alloc sums := {}
 alloc askers := {}
 alloc asked := []                    # [name, address or none, by whom]: too late to change these
 
-proc begin(how, tell) {
-    fetch := how
+proc begin(ask, tell) {
+    fetch := ask
     say := tell
     known := {}
+    coming := {}
     names := {}
     scopes := {}
     sums := {}
@@ -279,13 +281,9 @@ proc of_json(bytes, name) {
     return e
 }
 
-# The entry of the module at `address`, false when it cannot be had. `from`
-# is the address of the text that names it.
-proc one(address, type, who, from) {
-    alloc key := f"{type} {address}"
-    if has_key(known, key) {
-        return known[key]
-    }
+# How the module at `address` is asked for (see ask() in net.omg): `who` wants it, and `from`
+# is the address of the text that names it, or "".
+proc how(address, who, from) {
     alloc more := {mode: "cors"}
     if not has_key(who.attrs, "crossorigin") {
         more["credentials"] := "same-origin"
@@ -296,7 +294,30 @@ proc one(address, type, who, from) {
     if has_key(sums, address) and not has_key(who.attrs, "integrity") {
         more["integrity"] := sums[address]
     }
-    alloc r := fetch(address, who, more)
+    return more
+}
+
+proc ask_for(address, type, who, from) {
+    alloc key := f"{type} {address}"
+    if not has_key(known, key) and not has_key(coming, key) {
+        coming[key] := fetch(address, who, how(address, who, from))
+    }
+}
+
+# The entry of the module at `address`, false when it cannot be had, and none when it is on
+# its way. `from` is the address of the text that names it.
+proc look(address, type, who, from) {
+    alloc key := f"{type} {address}"
+    if has_key(known, key) {
+        return known[key]
+    }
+    ask_for(address, type, who, from)
+    alloc one := coming[key]
+    if not one.is_here() {
+        return none
+    }
+    dict_delete(coming, key)
+    alloc r := one.r
     if r.status < 200 or r.status >= 300 {
         return false
     }
@@ -311,8 +332,89 @@ proc one(address, type, who, from) {
     return e
 }
 
-# Read everything that module `e` needs. "" when all of it is there, "gone"
-# when some of it is not, or [what is wrong with some of it].
+# A module with everything that it needs, all of which is asked for as soon as somebody names
+# it. is_here() says whether it has come, and then `entry` is the module and `wrong` is "", "gone" when
+# some of it cannot be had, or [what is wrong with some of it].
+class Graph {
+    proc init(address, type, who, from, entry) {
+        self.wish := [address, type, who, from]
+        self.entry := entry          # or none when its text has to come first
+        self.wrong := ""
+        self.over := false
+        self.place := 0              # which of all answers was the last one
+        self.waits := []
+        self.gone := {}              # those that cannot be had: nobody asks for them twice here
+        self.stopped := false
+    }
+
+    # Ask for it now, and look at what comes later. (A script is running, or the parser is.)
+    proc ask() {
+        if self.entry == none {
+            alloc [address, type, who, from] := self.wish
+            ask_for(address, type, who, from)
+        }
+        return self
+    }
+
+    # Was some of it not fetched because the page is on its way elsewhere?
+    proc is_stopped() { return self.stopped }
+
+    proc is_here() {
+        if self.over { return true }
+        if length(self.waits) > 0 and length([1 for one in self.waits if one.is_here()]) == 0 { return false }
+        self.waits := []
+        if self.entry == none {
+            alloc [address, type, who, from] := self.wish
+            alloc entry := self.look(address, type, who, from)
+            if entry == none { return false }
+            if entry == false { return self.ends("gone") }
+            self.entry := entry
+        }
+        alloc seen := {}
+        alloc queue := [self.entry]
+        alloc i := 0
+        loop i < length(queue) {
+            alloc m := queue[i]
+            i += 1
+            if m.error != false {
+                # (what is wrong with one that came before it would count more)
+                if length(self.waits) == 0 { return self.ends(m.error) }
+                continue
+            }
+            if has_key(seen, m.no) { continue }
+            seen[m.no] := 1
+            for [address, type] in m.to {
+                alloc next := self.look(address, type, m.who, m.address)
+                if next == false {
+                    if length(self.waits) == 0 { return self.ends("gone") }
+                } elif next != none {
+                    append(queue, next)
+                }
+            }
+        }
+        return length(self.waits) == 0 ? self.ends("") : false
+    }
+
+    proc look(address, type, who, from) {
+        alloc key := f"{type} {address}"
+        if has_key(self.gone, key) { return false }
+        alloc was := has_key(coming, key) ? coming[key] : none
+        alloc entry := look(address, type, who, from)
+        if entry == none { append(self.waits, coming[key]) } elif was != none { self.place := u.max(self.place, was.place) }
+        if entry == false and was != none and was.is_stopped() { self.stopped := true }
+        if entry == false { self.gone[key] := true }
+        return entry
+    }
+
+    proc ends(wrong) {
+        self.over := true
+        self.wrong := wrong
+        return true
+    }
+}
+
+# Tell each module that `e` needs what stands for what it names; all of them are here (see Graph). "", or
+# [what is wrong with one of them].
 proc complete(e) {
     alloc seen := {}
     alloc queue := [e]
@@ -329,10 +431,7 @@ proc complete(e) {
         seen[m.no] := 1
         alloc needs := []
         for [address, type] in m.to {
-            alloc next := one(address, type, m.who, m.address)
-            if next == false {
-                return "gone"
-            }
+            alloc next := known[f"{type} {address}"]
             append(needs, next.no)
             append(queue, next)
         }
@@ -341,7 +440,7 @@ proc complete(e) {
     return ""
 }
 
-# Everything ready to run? "" , "gone", or [the error].
+# Is everything ready to run? "", or [the error].
 proc ready(e) {
     alloc wrong := complete(e)
     if wrong != "" {
