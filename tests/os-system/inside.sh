@@ -108,7 +108,21 @@ if [ -n "$again" ]; then
     until_said 'textbox "Search" = set'
     say "launcher after sleep"
     # The clock was hours slow, and is set. She has not been away for that long,
-    # and a message of a minute has not been there for longer.
+    # and a message of a minute has not been there for longer. A page counts to 60 in 15
+    # seconds meanwhile.
+    cat > /check/turns.html << 'PAGE'
+<!DOCTYPE html><body><script>
+let turns = 0, began = performance.now()
+let timer = setInterval(() => {
+    if (++turns < 60) return
+    clearInterval(timer)
+    let took = (performance.now() - began) / 1000
+    document.body.textContent = "60 turns " + (took >= 14 && took < 120 ? "in time" : "in " + took + " seconds")
+}, 250)
+</script>
+PAGE
+    ada /bin/browser --dump --wait 120000 /check/turns.html > /check/turns 2>&1 &
+    page=$!
     ada /bin/env XDG_RUNTIME_DIR=/run/user/1000 notify-send -t 60000 "Still here" >> /check/wifi 2>&1
     until_said 'Still here'
     date -s "@$(($(date +%s) + 7200))" > /dev/null
@@ -119,6 +133,8 @@ if [ -n "$again" ]; then
     date -s "@$(($(date +%s) - 7200))" > /dev/null
     while grep -q 'Still here' $said; do sleep 1; done
     say "message over"
+    wait $page
+    say "page: $(grep -o '60 turns in[^<]*' /check/turns)"
     exit
 fi
 echo '* * * * * echo a minute >> ~/minutes' | ada crontab -
