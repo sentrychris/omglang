@@ -101,6 +101,9 @@ larger changes are listed; the pull requests have the rest.
 - K50. Intel's wireless cards sleep between beacons while the computer runs on its
   battery; `omg-wifi saving battery|always|never` changes that. Tried with an imitated card
   only, which gets the same orders from Linux's driver.
+- K50. Intel's Wi-Fi cards do 802.11ac, with up to 433 Mbit/s in the air in place of 150,
+  where the access point and the country allow four channels at once. When nothing gets
+  through that way, the next try is without it. So far only with an imitated card.
 - K40. Files on disks of Windows (NTFS, also inside of BitLocker) can be changed:
   "Allow changes..." in Files, or `omg-mount --write`
   ([ADR 48](docs/adr/0048-writing-to-disks-of-windows.md)). `chkdsk` finds nothing wrong
