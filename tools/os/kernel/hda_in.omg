@@ -1,0 +1,251 @@
+# tools/os/kernel/hda_in.omg
+#
+# Recording with HD Audio (hda.omg): the microphone that is built into a notebook, and
+# whatever is plugged into the sockets for microphones and for a line input. The codec has
+# converters for that, too, and the way from a pin to one of them is found and opened as for
+# playing, in the other direction.
+#
+# One input records at a time. A microphone that somebody plugs in comes before the
+# built-in one, for as long as it is there (hda_input_worth). The card listens only while
+# a program has the microphone's file open (sound.omg). It writes into a ring, and the
+# timer tick takes out what is new.
+#
+# How loud it is: a microphone gives very little, so its amplifiers are set to 20 decibels
+# more than what comes in. A program can ask for more or less (SC_LEVEL).
+#
+# Left out: microphones that hang on the chipset and not on the codec, which newer
+# notebooks have; the microphone of a headset with one plug for both, which every codec
+# finds in a way of its own; more than one input at once. NOBODY HAS TRIED THIS ON A REAL
+# COMPUTER.
+
+alloc HDA_IN_TAG        := 2                # connects the stream with a converter
+alloc HDA_MIC_BASE      := 80               # quarters of a decibel for a microphone at SC_LEVEL 50
+alloc HDA_LEVEL_STEP    := 3                # and for each step from there
+alloc HDA_PIN_IN        := 0x20             # a pin can do that, and is told to with the same bit
+alloc HDA_DEV_LINE      := 8                # what the BIOS says that hangs on it
+alloc HDA_DEV_MIC       := 10
+
+alloc hda_in            := 0                # registers of the stream, 0 when there is none
+alloc hda_in_ring       := 0
+alloc hda_in_pieces     := 0                # the list of its pieces
+alloc hda_inputs        := 0                # how many pins can record
+alloc hda_input         := 0                # the one that does, 0 before the first time
+alloc hda_in_level      := 0                # as loud as it was made
+alloc hda_in_running    := 0
+alloc hda_in_pos        := 0                # so far the ring has been emptied
+alloc hda_in_card       := 0                # where the card was at the last tick
+alloc hda_in_still      := 0                # ticks without progress
+alloc hda_in_restarts   := 0
+alloc hda_in_ticks      := 0                # since the sockets were asked
+
+# === Finding a Microphone ===================================================
+
+# Note every pin that something can come in at and a converter that hears it. Returns how
+# many there are.
+proc hda_find_inputs() {
+    hda_inputs := 0
+    hda_input := 0
+    alloc pin := hda_first
+    loop pin < hda_end {
+        alloc row := hda_node(pin)
+        alloc config := __peek32(row + HN_CONFIG)
+        alloc device := __lsr(config, 20) & 0x0F
+        if hda_kind(pin) == HDA_W_PIN and (__peek32(row + HN_CAPS) & HDA_CAP_DIGITAL) == 0 and __lsr(config, 30) != 1 and (device == HDA_DEV_LINE or device == HDA_DEV_MIC) and (__peek32(row + HN_CAN) & HDA_PIN_IN) != 0 {
+            alloc adc := hda_first
+            loop adc < hda_end {
+                if hda_kind(adc) == HDA_W_ADC and (__peek32(hda_node(adc) + HN_CAPS) & (HDA_CAP_DIGITAL | 1)) == 1 and hda_find(adc, pin) != 0 {
+                    __poke8(row + HN_ROLE, HDA_INPUT)
+                    __poke8(row + HN_ADC, adc)
+                    if hda_senses(pin) != 0 and (__peek32(row + HN_CAN) & HDA_PIN_TRIGGER) != 0 { hda_ask(pin, HDA_SET_SENSE) }
+                    hda_inputs += 1
+                    break
+                }
+                adc += 1
+            }
+        }
+        pin += 1
+    }
+    return hda_inputs
+}
+
+# How much we would like to record from this pin: from a microphone that somebody has
+# plugged in, a line that is, the built-in microphone, a socket that cannot say whether
+# there is something, and last from one that says that there is nothing.
+proc hda_input_worth(pin) {
+    alloc config := __peek32(hda_node(pin) + HN_CONFIG)
+    alloc mic := (__lsr(config, 20) & 0x0F) == HDA_DEV_MIC
+    if hda_senses(pin) != 0 { return (hda_plugged_in(pin) != 0 ? 7 : 1) + mic }
+    if __lsr(config, 30) == 2 { return 5 + mic }
+    return 3 + mic
+}
+
+# The pin to record from now, or 0 when the codec does not answer.
+proc hda_choose_input() {
+    alloc best := 0
+    alloc most := 0
+    alloc node := hda_first
+    loop node < hda_end {
+        if __peek8(hda_node(node) + HN_ROLE) == HDA_INPUT {
+            alloc worth := hda_input_worth(node)
+            if hda_mute != 0 { return 0 }
+            if worth > most {
+                most := worth
+                best := node
+            }
+        }
+        node += 1
+    }
+    return best
+}
+
+# Microphones without a battery get their voltage from the codec. Which voltages a pin can
+# give stands in bits 8 to 13; 80 % of its own is what most are made for.
+proc hda_mic_power(can) {
+    if (can & 0x1000) != 0 { return 4 }         # 80 %
+    if (can & 0x0200) != 0 { return 1 }         # 50 %
+    if (can & 0x2000) != 0 { return 5 }         # 100 %
+    return 0
+}
+
+# Record from this pin, `level` from 0 to 100, and no more from the one before.
+proc hda_open_input(pin, level) {
+    alloc row := hda_node(pin)
+    alloc adc := __peek8(row + HN_ADC)
+    if hda_input != 0 and hda_input != pin {
+        hda_ask(hda_input, HDA_SET_PIN)
+        if __peek8(hda_node(hda_input) + HN_ADC) != adc { hda_ask(__peek8(hda_node(hda_input) + HN_ADC), HDA_SET_STREAM) }
+    }
+    hda_input := pin
+    hda_in_level := level
+    if hda_find(adc, pin) == 0 { return 0 }
+
+    alloc more := (level - 50) * HDA_LEVEL_STEP
+    alloc drive := HDA_PIN_IN
+    if (__lsr(__peek32(row + HN_CONFIG), 20) & 0x0F) == HDA_DEV_MIC {
+        more += HDA_MIC_BASE
+        drive := drive | hda_mic_power(__peek32(row + HN_CAN))
+    }
+    hda_wake(pin)
+    hda_ask(pin, HDA_SET_PIN | drive)
+    # Each amplifier on the way does as much as it can of what is left to do.
+    if (__peek32(row + HN_CAPS) & HDA_CAP_AMP_IN) != 0 {
+        hda_ask(pin, HDA_SET_AMP | 0x7000 | hda_gain(pin, HDA_P_AMP_IN, more))
+        more -= hda_gained
+    }
+    alloc node := pin
+    loop node != adc {
+        alloc via := __peek8(hda_node(node) + HN_VIA)
+        node := __peek8(hda_node(node) + HN_FROM)
+        hda_wake(node)
+        if __peek8(hda_node(node) + HN_CONNS) > 1 and hda_kind(node) != HDA_W_MIXER {
+            hda_ask(node, HDA_SET_CONN | via)
+        }
+        more -= hda_open_amp(node, via + 1, more)
+        if node != adc { more -= hda_open_amp(node, 0, more) }
+    }
+    hda_ask(adc, HDA_SET_FORMAT | HDA_FORMAT)
+    hda_ask(adc, HDA_SET_STREAM | (HDA_IN_TAG << 4))
+    return 1
+}
+
+# Look at the sockets again, and record from the best input there is now. Called when
+# recording begins and a few times a second meanwhile. The first time takes about a
+# millisecond.
+proc hda_hear(level) {
+    hda_in_ticks := 0
+    alloc pin := hda_choose_input()
+    if pin == 0 or (pin == hda_input and level == hda_in_level) { return 0 }
+    alloc other := pin != hda_input
+    hda_open_input(pin, level)
+    if other {
+        ser_puts("[OMG-OS] HD Audio: recording comes from pin ")
+        ser_hex(pin)
+        ser_nl()
+    }
+    return 1
+}
+
+# === The Stream That Records ================================================
+
+proc hda_in_begin() {
+    alloc phys := virt_to_phys(hda_in_pieces)
+    hda_stream_reset(hda_in)
+    __poke32(hda_in + HDA_SD_BDPL, phys & 0xFFFFFFFF)
+    __poke32(hda_in + HDA_SD_BDPU, __lsr(phys, 32))
+    __poke32(hda_in + HDA_SD_CBL, HDA_RING)
+    __poke16(hda_in + HDA_SD_LVI, __udiv(HDA_RING, HDA_PIECE) - 1)
+    __poke16(hda_in + HDA_SD_FMT, HDA_FORMAT)
+    __poke8(hda_in + HDA_SD_TAG, HDA_IN_TAG << 4)
+    __poke8(hda_in + HDA_SD_STS, 0x1C)
+    __poke8(hda_in + HDA_SD_CTL, 2)
+    hda_in_pos := 0
+    hda_in_card := 0
+    hda_in_still := 0
+    hda_in_running := 1
+    return 1
+}
+
+proc hda_in_end() {
+    if hda_in_running != 0 { hda_stream_reset(hda_in) }
+    hda_in_running := 0
+    return 0
+}
+
+# Every hundredth of a second, with interrupts off.
+proc hda_in_tick() {
+    alloc e := __peek64(hda_card + SC_EAR)
+    if e == 0 { return 0 }
+    if __peek64(e + SC_STARTED) == 0 or rest_by != 0 {
+        hda_in_restarts := 0
+        return hda_in_end()
+    }
+    if hda_in_running == 0 {
+        hda_hear(__peek64(e + SC_LEVEL))
+        return hda_in_begin()
+    }
+    alloc now := __peek32(hda_in + HDA_SD_LPIB)
+    if now == HDA_RING { now := 0 }
+    if now > HDA_RING { return hda_deaf() }     # all ones: it does not answer at all
+    now := now & (HDA_RING - HDA_FRAME)
+    if now == hda_in_card {
+        hda_in_still += 1
+        if hda_in_still >= HDA_STUCK {
+            hda_in_restarts += 1
+            if hda_in_restarts >= 3 { return hda_deaf() }
+            hda_in_begin()
+        }
+        return 0
+    }
+    hda_in_card := now
+    hda_in_still := 0
+    # What the card has just heard may be on its way to the memory.
+    alloc fresh := ((now - hda_in_pos) & (HDA_RING - 1)) - HDA_MARGIN
+    if fresh > 0 {
+        alloc part := min2(fresh, HDA_RING - hda_in_pos)
+        ear_put(e, hda_in_ring + hda_in_pos, part)
+        ear_put(e, hda_in_ring, fresh - part)
+        hda_in_pos := (hda_in_pos + fresh) & (HDA_RING - 1)
+    }
+    hda_in_ticks += 1
+    if hda_in_ticks >= HDA_LISTEN or __peek64(e + SC_LEVEL) != hda_in_level { hda_hear(__peek64(e + SC_LEVEL)) }
+    return 0
+}
+
+# The card does not record. It may still play.
+proc hda_deaf() {
+    hda_in_end()
+    snd_deaf(hda_card)
+    ser_puts("[OMG-OS] HD Audio: the card stopped recording")
+    ser_nl()
+    return 0
+}
+
+# Once the card is found. Not having a microphone is no fault.
+proc hda_in_init() {
+    if hda_in == 0 or hda_inputs == 0 { return 0 }
+    hda_in_ring := dma_alloc(HDA_RING)
+    if hda_in_ring == 0 or snd_add_ear(hda_card) == 0 { return 0 }
+    hda_in_pieces := hda_pieces + 512
+    hda_list_pieces(hda_in_pieces, hda_in_ring)
+    return 1
+}
