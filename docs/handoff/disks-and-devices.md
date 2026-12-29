@@ -25,6 +25,7 @@ Also there, or in the pull requests that are open on 2026-12-26:
 | OMG OS from a stick, for a try on a real PC | [guide](../../tools/os/stick/README.md), ADR 38 |
 | USB on PCs from before xHCI: EHCI, OHCI, UHCI | [tools/os](../../tools/os/README.md#usb-controllers) |
 | Sound over USB, volume keys, `/dev/bus/usb` | [tools/os](../../tools/os/README.md) |
+| Recording, with HD Audio and on USB | [tools/os](../../tools/os/README.md#programs) |
 | Files of cameras (PTP) and phones (MTP), also in the file manager | [tools/usb](../../tools/usb/README.md), [folders](../../tools/folders/README.md), [file manager](../../tools/apps/files/README.md) |
 | Printers on USB without a driver (IPP over USB) | [tools/print](../../tools/print/README.md) |
 | Scanning on the network and on USB (eSCL), passwords, copies; certificates that printers and scanners sign themselves | [tools/scan](../../tools/scan/README.md) |
@@ -86,6 +87,9 @@ weeks, after an update, or when the battery runs empty while it writes.
 - xHCI on Intel PCs where the ports have to be switched over from EHCI (`xhci_route_ports`).
 - Other HD Audio codecs than the one above. The search for a way through was checked with the descriptions of
   1,013 real ones, not with sound.
+- Sockets and microphones of HD Audio, on any computer. If the loudspeakers stay silent with nothing
+  plugged in, `sound=all` on the kernel's command line has them play, and the lines after `Codec` in the
+  log say what the board claims about its sockets.
 - Firmware that ignores `\EFI\BOOT\BOOTX64.EFI` on a fixed disk; x2APIC left on; ACPI tables with
   wrong checksums or above 4 GiB; 5-level page tables left on.
 - Touchpads on I2C other than the one above: only tried with

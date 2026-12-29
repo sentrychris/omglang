@@ -3929,17 +3929,18 @@ assert_eq "and the program knows what it plays on, and when it is gone" "$(cat t
 assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
 
 # The microphones of three of them. Each sample is one more than the one before, so none is
-# missing if that is so in the end, with one channel of 16 bits or two of 24.
+# missing if that is so in the end, with one channel of 16 bits or two of 24. The recorder
+# has nothing to play on.
 local mic
 for mic in headset recorder meeting; do
-    cp tests/fixtures/os/uhear.expected "$OSB_W/hears-$mic.want"
+    sed "$([ $mic = recorder ] && echo '/^to play meanwhile/s/fine/-19/')" tests/fixtures/os/uhear.expected > "$OSB_W/hears-$mic.want"
     (osb_hear "hears-$mic" $mic -device qemu-xhci,id=usb \
         -chardev "socket,id=card,path=$OSB_W/hears-$mic.sock,server=on,wait=off" -device usb-redir,chardev=card,bus=usb.0) &
 done
 wait
 for mic in headset recorder meeting; do
     assert_eq "the microphone of a $mic on USB is heard, every sample" \
-        "$(cat tests/fixtures/os/uhear.expected)" "$(cat "$OSB_W/hears-$mic.said")"
+        "$(cat "$OSB_W/hears-$mic.want")" "$(cat "$OSB_W/hears-$mic.said")"
 done
 
 # A program plays for six seconds through the sound server. A headset is plugged in after
