@@ -1958,22 +1958,33 @@ function _omg_is_there(path) {
     try { _omg_fs.lstatSync(path); return true; } catch (_e) { return false; }
 }
 
+// Is it a name below a file? The nearest part of it that is there says so.
+function _omg_below_file(path) {
+    for (let up = path; ;) {
+        up = up.slice(0, Math.max(up.lastIndexOf('/'), up.lastIndexOf('\\'), 0));
+        if (up === '') return false;
+        try { return !_omg_fs.statSync(up).isDirectory(); } catch (_e) { /* further up */ }
+    }
+}
+
 // `e` is what Node threw: "ENOENT: no such file or directory, open '/x'".
 function _omg_refused(group, what, e) {
     if (e instanceof OmgError) throw e;
     // A path with a zero byte in it, which no file can have.
     if (group === 'FileError' && e && e.code === 'ERR_INVALID_ARG_VALUE') e = _omg_no('ENOENT', 'no such file or directory');
     // For a name below a file ("notes.txt/one") Linux and macOS say that the
-    // file is no folder. Nothing has such a name.
-    const below = e && e.code === 'ENOTDIR' && e.path !== undefined &&
-        !(_omg_is_there(e.path) && (e.dest === undefined || _omg_is_there(e.dest)));
+    // file is no folder, and Windows of a new name that it is a wrong argument.
+    // Nothing has such a name.
+    const below = e && e.path !== undefined && (e.code === 'ENOTDIR'
+        ? !(_omg_is_there(e.path) && (e.dest === undefined || _omg_is_there(e.dest)))
+        : _omg_on_windows && e.code === 'EINVAL' && _omg_below_file(e.dest === undefined ? e.path : e.dest));
     const code = (e && e.code) || '', known = Object.prototype.hasOwnProperty.call(_omg_parts, code);
     let said = (e && e.message) || code || 'error';
     if (code && said.startsWith(code + ': ')) said = said.slice(code.length + 2).split(', ')[0];
     else if (code && said.endsWith(' ' + code)) said = code;        // "spawnSync /x ENOENT"
     // Node's numbers are the system's below 0, but its own on Windows.
     if (e && e.errno < 0 && e.errno > -4000) said += ' (os error ' + -e.errno + ')';
-    omg_panic(known ? group + '.' + (below ? 'NotFound' : _omg_parts[code]) : group, what + ': ' + said);
+    omg_panic(known || below ? group + '.' + (below ? 'NotFound' : _omg_parts[code]) : group, what + ': ' + said);
 }
 
 // An error as Node would have it, for what is noticed here.
