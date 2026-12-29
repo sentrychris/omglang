@@ -37,7 +37,7 @@ What is being done in each lane, and what to take if nobody has it:
 | Lane | Being done | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
 | L | L37, then L46; L51 to L56 beside them | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
-| K | K52, then K51; disks of Macs (K64) | K66, then K63: what is left of checking disks |
+| K | K52, then K51; disks of Macs (K64) | K63: what is left of checking disks |
 | D | Wi-Fi (K50), Bluetooth (D8) | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
 | G | G49, G54, G62, G63, G64, G66, G67, G68 | G61 and G65: what PDF documents and mail still lack |
 | I | | I9 needs a person: no update can be published without a key |
@@ -89,13 +89,12 @@ the next free one when the pull request goes in.
 | K48 | M | waits for a notebook | **Longer on the battery.** Deep idle states, the processor's speed and the brightness of the screen are done, with imitated hardware only ([ADR 58](docs/adr/0058-how-deeply-a-processor-sleeps.md), [power](tools/power/README.md)). Left is what a real notebook says: `admin omg-power compare` with the cable out, eight minutes, and whether its keys and its screen do it; then `_DSM` of the device LPS0. [The first laptop](docs/handoff/disks-and-devices.md#the-first-laptop) lost 6% of its battery in 8 minutes in which it did next to nothing |
 | K40 | L | taken; reading (XFS came last), and writing to NTFS and ext4, are finished | **Disks of other systems**: those of Windows (NTFS, BitLocker) and with ext4, ext3 and ext2 can be changed ([ADR 48](docs/adr/0048-writing-to-disks-of-windows.md), [ADR 52](docs/adr/0052-writing-to-disks-of-linux.md)), tried with no disk of a person. btrfs is read as Linux would after a crash, and on several disks (RAID0, 1, 10, 5, 6). Left: writing to btrfs and XFS. Dropped: unlocking BitLocker with the chip in the computer, which gives the key only to the Windows that it was made for |
 | K64 | M | taken | **Disks of Macs**: reading APFS and HFS+ |
-| K66 | S | open | **What an acknowledgement of TCP costs.** With megabytes on their way and many gaps, `seg_take_sack` and `tcp_find_lost` (`tcp_loss.omg`) look at every segment again. `tcp_find_lost` has nothing to do when nothing new has arrived, and runs of segments that have arrived could be one entry, as in Linux |
 
 ### Drivers
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| K50 | M | open; two kinds of chips are finished | **Wi-Fi, faster and with more chips.** Intel's cards do 802.11n and 802.11ac (up to 433 Mbit/s in the air) and sleep between beacons on the battery, so far only with an imitated card: see how fast the real one is, and whether its battery lasts longer. The card could do the cipher itself. Then 802.11n for the MT7601U (54 Mbit/s at most), RTL8188EU, AR9271 or MT7612U ([decision](docs/adr/0037-wifi-as-a-program.md)) |
+| K50 | M | open; two kinds of chips are finished | **Wi-Fi, faster and with more chips.** Intel's cards do 802.11n and 802.11ac (up to 433 Mbit/s in the air), sleep between beacons on the battery and do the cipher themselves, so far only with an imitated card: see how fast the real one is, and whether its battery lasts longer. Then 802.11n for the MT7601U (54 Mbit/s at most), RTL8188EU, AR9271 or MT7612U ([decision](docs/adr/0037-wifi-as-a-program.md)) |
 | D2 | S | the driver and its settings are finished | **Touchpads on I2C**, which most notebooks have ([guide](tools/touchpad/README.md)). One real one works, an ELAN1200. Each user has settings for it, and two fingers also scroll to the sides, which nobody has tried on a real one. Then: controllers of other makers, touch screens |
 | D3 | M | taken | **What is left of USB and VMD**: sound, microphones and webcams work on controllers from before xHCI too, tried with imitated devices. Recording works with imitated devices (HD Audio and USB, `record`, the sound server); it needs somebody with a real microphone. The settings have a page for microphones, and the bar a sign while somebody records or uses a camera. Disks behind Intel's VMD have a driver (`tools/os/kernel/vmd.omg`) that only an imitated one has tried: it needs a report from a real computer. Webcams on USB have a driver, a command and a window for photos ([guide](tools/camera/README.md)); it needs a real one, then recording films with sound. A window that records sound is missing |
 | D8 | L | taken | **Bluetooth**, the last part of the first laptop without a driver: a program of its own and no part of the kernel, like the one for Wi-Fi; first keyboards and mice, then headphones, with a page in the settings |
@@ -112,7 +111,7 @@ server, types and clicks, and compares pictures.
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
 | G41 | M | open | **What the Game Boy emulators still lack**: the exact timing of the Advance's cartridges (232 of mGBA's checks fail, mGBA itself fails 252), two rare cartridges, infrared ([list](tools/gb/ACCURACY.md)) |
-| G49 | M | taken | **The handheld**: what its sleep costs of the battery, from the log of the real one; its own kernel as the normal start once it has run for hours; on ARM no `ptrace`, core files, seccomp or USB ([handheld](docs/handoff/handheld.md)) |
+| G49 | M | taken | **The handheld**: what its sleep costs of the battery, from the log of the real one; its own kernel as the normal start once it has run for hours; on ARM no USB ([handheld](docs/handoff/handheld.md)) |
 | G61 | M | open | **PDF documents, what is left**: keys on cards and sticks for signing (they speak PKCS #15 or PIV over CCID; needs a reader driver), lists of authorities that vouch for people ([documents](docs/handoff/desktop-and-commands.md)) |
 | G54 | M | taken | **Films, what is left**: files of camcorders and television (`.mts`, `.ts`) with H.264 that is interlaced, and MPEG-2; subtitles of television (DVB); sound in DTS; VP8 and H.265 on several processors ([media](docs/handoff/media.md)). The high tones of HE-AAC are there, and in no build by default ([ADR 69](docs/adr/0069-the-high-tones-of-he-aac-are-left-out-of-builds.md)) |
 | G62 | L | taken | **A spreadsheet**: formulas, and CSV, `.xlsx` and `.ods` read and written |
