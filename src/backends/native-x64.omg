@@ -4525,7 +4525,7 @@ alloc VK_FLOAT := 3     # [kind, bits]
 alloc VK_STR := 4       # [kind, text]
 alloc VK_VAR := 5       # [kind, base, disp]   a variable's slot, borrowed
 alloc VK_STK := 6       # [kind, type, owned, range]       on the machine stack
-alloc VK_ACC := 7       # [kind, type, range]              in RAX:RDX, owned
+alloc VK_ACC := 7       # [kind, type, range]              in RAX:RDX, owned unless it is MG_LENT_ACC
 alloc VK_XMM := 8       # [kind, register]                 a Float, in one of MG_TEMP_XMM
 alloc VK_REG := 9       # [kind, register, range]          an Int, in one of MG_TEMP_REGS
 
@@ -4580,6 +4580,7 @@ alloc mg_stub_drop := -1
 alloc mg_stub_release := -1
 alloc mg_stub_drop_acc := -1
 alloc mg_stub_swap := -1
+alloc mg_stub_lend := -1
 
 alloc mg_name := ""            # proc being compiled; "" for the top level
 alloc mg_vars := {}            # name -> [MV_*, disp]
@@ -4848,9 +4849,15 @@ proc mg_needs_drop(e: List): Bool {
         return e[2] and e[1] == TY_ANY
     }
     if e[0] == VK_ACC {
-        return e[1] == TY_ANY
+        return e[1] == TY_ANY and length(e) != 4
     }
     return false
+}
+
+# Is this value on the machine stack or in RAX:RDX, and may have a count that belongs
+# to somebody else?
+proc mg_is_lent(e: List): Bool {
+    return e[0] == VK_ACC ? e[1] == TY_ANY and length(e) == 4 : e[0] == VK_STK and e[1] == TY_ANY and e[2] == false
 }
 
 proc mg_push(e: List) {
@@ -4865,6 +4872,14 @@ proc mg_push_acc(ty: Int) {
     mg_acc := mg_vn
     mg_vs[mg_vn] := [VK_ACC, ty]
     mg_vn := mg_vn + 1
+}
+
+# A value in RAX:RDX that somebody else holds for as long as it is needed here (see
+# mg_find_lent).
+alloc MG_LENT_ACC := [VK_ACC, TY_ANY, none, true]
+proc mg_push_lent() {
+    mg_push_acc(TY_ANY)
+    mg_vs[mg_vn - 1] := MG_LENT_ACC
 }
 
 # An Int in RAX, of which `range` is known.
@@ -5345,7 +5360,7 @@ proc mg_compat(rec: List): Bool {
                 return false
             }
             # What is only lent there has to be lent here too.
-            if g[2] == false and (k != VK_VAR or f[1] == BSS) {
+            if g[2] == false and (k != VK_VAR or f[1] == BSS) and mg_is_lent(f) == false {
                 return false
             }
             append(own, g[2])
@@ -5384,6 +5399,8 @@ proc mg_compat(rec: List): Bool {
                 if f[1] == TY_INT { append(fix, TAG_INT) }
                 if f[1] == TY_BOOL { append(fix, TAG_BOOL) }
                 if f[1] == TY_FLOAT { append(fix, TAG_FLOAT) }
+            } elif mg_is_lent(f) != mg_is_lent(g) {
+                return false
             }
         }
         i := i + 1
@@ -6536,6 +6553,72 @@ proc mg_loop_wants(t: Int, end: Int, targets: {Bool}): Bool {
     return false
 }
 
+# --- values that are only looked at --------------------------------------------
+#
+# In `grid[y][x]`, `self.items[i]` and `length(o.name)` the value in the middle is
+# taken out of something, looked at, and done with. Between the two nobody can take it
+# away from where it is, if no variable, field or item is given a value there and no
+# proc is called. So it needs no count of its own (MG_LENT_ACC), provided that what it
+# comes out of is held by somebody as well: a variable, or once more something that is
+# only lent.
+#
+# For instructions that change nothing: how many values they take, and which of these
+# they only look at, a bit for each from the lowest up. All of what a builtin gets
+# belongs to its caller.
+alloc MG_LOOKS := {
+    LOAD: [0, 0], PUSH_INT: [0, 0], PUSH_STR: [0, 0], PUSH_BOOL: [0, 0], PUSH_NONE: [0, 0], PUSH_FLOAT_BITS: [0, 0], NOP: [0, 0],
+    INDEX: [2, 3], ATTR: [1, 1], SLICE: [3, 7],
+    ADD: [2, 3], SUB: [2, 3], MUL: [2, 3], DIV: [2, 3], FLOOR_DIV: [2, 3], MOD: [2, 3],
+    BAND: [2, 3], BOR: [2, 3], BXOR: [2, 3], SHL: [2, 3], SHR: [2, 3], NEG: [1, 1], NOT: [1, 1],
+    EQ: [2, 3], NE: [2, 3], LT: [2, 3], LE: [2, 3], GT: [2, 3], GE: [2, 3],
+    AND: [2, 3], OR: [2, 3], TRUTHY: [1, 1], LNOT: [1, 1]
+}
+alloc MG_LOOKING := {
+    length: 1, has_key: 1, type_of: 1, ascii: 1, chr: 1, int: 1, float: 1, abs: 1, floor: 1, ceil: 1, round: 1, sqrt: 1, pow: 1,
+    str_find: 1, string_bytes: 1, bytes_to_string: 1, to_bytes: 1, dict_keys: 1, list_join: 1, hex: 1, float_bits: 1, bits_to_float: 1
+}
+# Those that change something, but do not take away what these operands come from: it is
+# the first one that they change.
+alloc MG_LOOKS_LAST := {JUMP_IF_FALSE: [1, 1], JUMP_IF_TRUE: [1, 1], SWITCH: [1, 1], STORE_INDEX: [3, 1], STORE_ATTR: [2, 1], POP: [1, 1]}
+alloc MG_CHANGING := {append: 1, list_pop: 1, list_truncate: 1, dict_delete: 1}
+alloc MG_LENT_FAR := 16        # so many instructions at most: rt_keep_lent keeps as many values
+alloc mg_lent := {}            # instructions whose value is only looked at
+
+proc mg_find_lent(lo: Int, hi: Int, depths: [Int], targets: {Bool}) {
+    mg_lent := {}
+    for i in lo..hi {
+        alloc op := mg_code[i][0]
+        if (op == "INDEX" or op == "ATTR" or op == "LOAD") and depths[i - lo] >= 0 {
+            if op == "LOAD" and (has_key(mg_vars, mg_code[i][1]) == false or mg_vars[mg_code[i][1]][0] == MV_PLAIN) { continue }
+            if mg_only_looked_at(i + 1, depths[i - lo] - MG_LOOKS[op][0], lo, hi, depths, targets) { mg_lent[i] := true }
+        }
+    }
+}
+
+# The value with `under` others below it, which the instruction before `k` has made.
+proc mg_only_looked_at(k: Int, under: Int, lo: Int, hi: Int, depths: [Int], targets: {Bool}): Bool {
+    alloc far := k + MG_LENT_FAR - 1
+    loop k < hi and k < far {
+        if depths[k - lo] < 0 or has_key(targets, k) { return false }
+        alloc [op, arg] := mg_code[k]
+        alloc goes_on := has_key(MG_LOOKS, op)
+        alloc looks := goes_on ? MG_LOOKS[op] : [0, 0]
+        if op == "BUILTIN" {
+            goes_on := has_key(MG_LOOKING, arg[0])
+            if goes_on == false and has_key(MG_CHANGING, arg[0]) == false { return false }
+            looks := [arg[1], goes_on ? (1 << arg[1]) - 1 : 1]
+        } elif goes_on == false {
+            if has_key(MG_LOOKS_LAST, op) == false { return false }
+            looks := MG_LOOKS_LAST[op]
+        }
+        alloc first := depths[k - lo] - looks[0]
+        if first <= under { return looks[1] >> (under - first) & 1 == 1 }
+        if goes_on == false { return false }
+        k := k + 1
+    }
+    return false
+}
+
 # Does the value the INDEX at `k` leaves go straight into arithmetic?
 # Then the fast version guesses that the element is an Int.
 proc mg_feeds_int(k: Int, lo: Int, hi: Int, depths: [Int], targets: {Bool}): Bool {
@@ -6671,6 +6754,9 @@ proc mg_materialise(i: Int, own: Bool): Bool {
         }
         x_push(RAX)
         ne[1] := e[1]
+        if mg_is_lent(e) {
+            if own { mg_inc_if_heap(RAX, RDX) } else { ne[2] := false }
+        }
         mg_acc := -1
     }
     if range != none { append(ne, range) }
@@ -6767,6 +6853,7 @@ proc mg_take_owned(): Int {
         if e[1] == TY_INT { x_mov_ri(RDX, TAG_INT) }
         if e[1] == TY_BOOL { x_mov_ri(RDX, TAG_BOOL) }
         if e[1] == TY_FLOAT { x_mov_ri(RDX, TAG_FLOAT) }
+        if mg_is_lent(e) { mg_inc_if_heap(RAX, RDX) }
         return e[1]
     }
     if k == VK_STK {
@@ -7360,7 +7447,8 @@ proc mg_onto(l: List): [List]? {
         return [[2, slot[0], slot[1]], [0, held]]
     }
     if held == 0 {
-        return none
+        # What is only lent comes from a field or an item, and may go back there.
+        return mg_is_lent(l) and mg_into() != none ? [[0, 0], [0, 0]] : none
     }
     # A variable that closures have as well. Every load of it counts.
     alloc next := mg_code[mg_at + 1]
@@ -7608,7 +7696,7 @@ proc mg_arith(op: String): Bool {
         alloc onto := mg_onto(l)
         if onto != none {
             mg_park(2)
-            alloc into := onto[1][1] == 1 ? mg_into() : none
+            alloc into := onto[1][1] == 1 or mg_is_lent(l) ? mg_into() : none
             helper := into == none ? "rt_add_onto" : "rt_add_into"
             extras := into == none ? onto : onto + into
         }
@@ -7839,7 +7927,7 @@ proc mg_index_ok(e: List): Bool {
 # is its entry, RCX holds it, `tag` says which it is. RAX and RDX
 # survive.
 proc mg_drop_seq(e: List, off: Int, tag: Int) {
-    if e[0] == VK_ACC {
+    if e[0] == VK_ACC and mg_needs_drop(e) {
         x_push_i(tag)
         x_push(RCX)
         x_mov_rr(RDI, RSP)
@@ -8019,6 +8107,7 @@ proc mg_index(): Bool {
     # Not a list: a byte list is read after the body (mg_index_bytes),
     # unless what is known says that there is none.
     alloc other := from < 0 ? x_new_label() : slow
+    alloc lent := ity == TY_ANY and spec == false and xmm < 0 and has_key(mg_lent, mg_at) and mg_needs_drop(l) == false
     if seq < 0 {
         mg_tag_cmp(l, offs[1], TAG_LIST)
         x_jcc(CC_NE, other)
@@ -8056,11 +8145,11 @@ proc mg_index(): Bool {
     } elif by < 0 {
         x_load(RDX, base, disp + 8)
         x_load(RAX, base, disp)
-        if ity == TY_ANY { mg_inc_if_heap(RAX, RDX) }
+        if ity == TY_ANY and lent == false { mg_inc_if_heap(RAX, RDX) }
     } else {
         x_load_x(RDX, base, by, 3, 8)
         x_load_x(RAX, base, by, 3, 0)
-        if ity == TY_ANY { mg_inc_if_heap(RAX, RDX) }
+        if ity == TY_ANY and lent == false { mg_inc_if_heap(RAX, RDX) }
     }
     mg_drop_seq(l, offs[1], TAG_LIST)
     if offs[0] > 0 {
@@ -8079,8 +8168,8 @@ proc mg_index(): Bool {
         mg_push_acc(TY_INT)
         return false
     }
-    if safe == false { mg_defer(mg_vn, ["helper", slow, mg_at, "rt_index", [l, r], [], ity, 0, back, -1]) }
-    mg_push_acc(ity)
+    if safe == false { mg_defer(mg_vn, ["helper", slow, mg_at, "rt_index", [l, r], [], ity, lent ? 3 : 0, back, -1]) }
+    if lent { mg_push_lent() } else { mg_push_acc(ity) }
     return false
 }
 
@@ -8410,21 +8499,22 @@ proc mg_get_field(name: String, helper: String): Bool {
     }
     alloc slow := x_new_label()
     alloc back := x_new_label()
+    alloc lent := has_key(mg_lent, mg_at) and mg_needs_drop(e) == false
     mg_tag_cmp(e, 0, TAG_DICT)
     x_jcc(CC_NE, slow)
     mg_load(RCX, mg_loc(e, 0))
     mg_find_field(name, site, slow)
     x_load(RAX, RSI, 16)
     x_load(RDX, RSI, 24)
-    mg_inc_if_heap(RAX, RDX)
+    if lent == false { mg_inc_if_heap(RAX, RDX) }
     mg_drop_seq(e, 0, TAG_DICT)
     if e[0] == VK_STK {
         x_lea(RSP, RSP, 16)
     }
     mg_forget(1)
     x_bind(back)
-    mg_defer(mg_vn, ["helper", slow, mg_at, helper, [e], extras, TY_ANY, 0, back, -1])
-    mg_push_acc(TY_ANY)
+    mg_defer(mg_vn, ["helper", slow, mg_at, helper, [e], extras, TY_ANY, lent ? 3 : 0, back, -1])
+    if lent { mg_push_lent() } else { mg_push_acc(TY_ANY) }
     return false
 }
 
@@ -10074,6 +10164,10 @@ proc mg_load_var(name: String, i: Int): Bool {
         x_load(RAX, RCX, 8)
         x_alu_ri(ALU_CMP, RDX, TAG_UNSET)
         x_jcc(CC_E, undef)
+        if has_key(mg_lent, i) {
+            mg_push_lent()
+            return false
+        }
         mg_inc_if_heap(RAX, RDX)
         mg_push_acc(TY_ANY)
         return false
@@ -10499,7 +10593,7 @@ proc mg_builtin(name: String, argc: Int): Bool {
         mg_push([VK_NONE])
         return false
     }
-    if name == "length" and argc == 1 and mg_vs[mg_vn - 1][0] == VK_VAR and mg_ty(mg_vs[mg_vn - 1]) == TY_ANY {
+    if name == "length" and argc == 1 and (mg_vs[mg_vn - 1][0] == VK_VAR or mg_is_lent(mg_vs[mg_vn - 1])) and mg_ty(mg_vs[mg_vn - 1]) == TY_ANY {
         return mg_length()
     }
     if name == "sqrt" and argc == 1 and mg_num_cand(mg_vs[mg_vn - 1]) {
@@ -10697,7 +10791,7 @@ proc mg_int_builtin(): Bool {
 
 alloc LONG := kinds.TEXT | kinds.LIST | kinds.DICT | kinds.BYTES   # what has a length
 
-# length(xs) of a variable is one load, which is what the condition of most
+# length(xs) of a variable, or of what somebody else holds, is one load, which is what the condition of most
 # loops is made of: texts, lists, dicts and byte lists have it in the same
 # place. Anything that is none of them asks the runtime, which raises.
 proc mg_length(): Bool {
@@ -10728,6 +10822,7 @@ proc mg_length(): Bool {
     }
     mg_load(RCX, mg_loc(e, 0))
     x_load(RAX, RCX, 8)
+    if e[0] == VK_STK { x_lea(RSP, RSP, 16) }
     mg_forget(1)
     if slow >= 0 {
         x_bind(back)
@@ -11121,6 +11216,8 @@ proc mg_emit_deferred(): Bool {
             } elif d[7] == 2 {
                 x_test_rr(RAX, RAX)
                 x_jcc(CC_NE, d[9])
+            } elif d[7] == 3 {
+                x_call(mg_stub_lend)
             }
             x_jmp(d[8])
         }
@@ -11457,7 +11554,7 @@ proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
                     mg_release(RSP, 0)
                 }
                 x_alu_ri(ALU_ADD, RSP, 16)
-            } elif e[0] == VK_ACC and e[1] == TY_ANY {
+            } elif mg_needs_drop(e) {
                 x_call(mg_stub_drop_acc)
             }
             mg_forget(1)
@@ -11752,6 +11849,7 @@ proc mg_body(name: String, lo: Int, hi: Int, label: Int): Bool {
     append(mg_fntab, fn_base)
     if x_debug { mg_debug(display, lo, hi) }
 
+    mg_find_lent(lo, hi, depths, targets)
     mg_dl_at := -1
     mg_deopts := {}
     mg_heads := {}
@@ -12590,6 +12688,8 @@ proc gen_stubs() {
     mg_stub_release := x_new_label()
     mg_stub_drop_acc := x_new_label()
     mg_stub_swap := x_new_label()
+    mg_stub_lend := x_new_label()
+    gen_lend_stub()
     if x_arm {
         gen_drop_stubs_arm()
         return gen_profile_stubs()
@@ -12642,6 +12742,37 @@ proc gen_stubs() {
     x_patch_short(p4)
     x_ret()
     gen_profile_stubs()
+}
+
+# mg_stub_lend: the value in RAX:RDX has a count for whoever asked, who does not want
+# it, because somebody else holds the value too. If nobody does, as with a letter
+# that was only made to be looked at, the runtime keeps it for a while.
+proc gen_lend_stub() {
+    append(gen_symtab, x_here())
+    append(gen_symtab, ".lend")
+    x_bind(mg_stub_lend)
+    if x_arm { arm.leaf(mg_stub_lend) }
+    x_alu_ri(ALU_CMP, RDX, 8)
+    alloc counted := x_jcc_short(CC_AE)
+    gen_leaf_ret()
+    x_patch_short(counted)
+    x_alu_mi(ALU_CMP, RAX, 0, 1)
+    alloc last := x_jcc_short(CC_E)
+    x_dec_m(RAX, 0)
+    gen_leaf_ret()
+    x_patch_short(last)
+    if x_arm { gen_put_link() }
+    x_enter()
+    x_push(RAX)
+    x_push(RDX)
+    x_push(RDX)
+    x_push(RAX)
+    x_call(rw_need("rt_keep_lent"))
+    x_alu_ri(ALU_ADD, RSP, 16)
+    x_pop(RDX)
+    x_pop(RAX)
+    x_pop_frame()
+    x_ret()
 }
 
 proc gen_swap() {
@@ -13248,7 +13379,7 @@ proc gen_is_host(): Bool {
 proc gen_host_table(): [Int] {
     alloc procs := dict_keys(rw_labels)
     alloc globals := dict_keys(rw_globals)
-    alloc own := {".init": rw_init_label, ".drop": mg_stub_drop, ".release": mg_stub_release, ".drop_acc": mg_stub_drop_acc, ".swap": mg_stub_swap}
+    alloc own := {".init": rw_init_label, ".drop": mg_stub_drop, ".release": mg_stub_release, ".drop_acc": mg_stub_drop_acc, ".swap": mg_stub_swap, ".lend": mg_stub_lend}
     for nm in procs {
         gen_str(nm)
     }
@@ -13727,6 +13858,7 @@ proc generate_hosted(program: List, host: List, argv: [String], target: String):
     mg_stub_release := rw_labels[".release"]
     mg_stub_drop_acc := rw_labels[".drop_acc"]
     mg_stub_swap := rw_labels[".swap"]
+    mg_stub_lend := rw_labels[".lend"]
     x_host_bss := host[1] - rw_globals["rt_tag"]
     x_bss_size := X_HOSTED
     hosted_entry := gen_program(program, argv)
