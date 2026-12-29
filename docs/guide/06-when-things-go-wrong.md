@@ -24,15 +24,17 @@ emit "This line is never reached."
 ```console
 $ omg cake.omg
 Traceback (most recent call last):
-  File "...cake.omg", line 4, in <top-level>
+  File "...cake.omg", line 4, column 6, in <top-level>
     emit share(12, 0)
-  File "...cake.omg", line 2, in share
+         ^^^^^
+  File "...cake.omg", line 2, column 40, in share
     proc share(cake, people) { return cake / people }
+                                           ^
 ZeroDivisionError: ...
 ```
 
 The last line has the kind of error and what happened. Above it is how the program got there:
-line 4 called `share`, and in there line 2 went wrong.
+line 4 called `share`, and in there line 2 went wrong, at the `/` in column 40.
 
 ## Going on after an error
 
