@@ -123,6 +123,7 @@ proc near(a, b := 10, c := a + b) {   # default values, for the last parameters
     return [a, b, c]    # worked out by each call that leaves them out
 }
 near(1)                 # [1, 10, 11]; near(1, 2) gives [1, 2, 3]
+near(1, c: 5)           # [1, 10, 5]: arguments with names come last, in any order
 proc third(_, _, a) { return a }      # `_` for what is not used; other names only once
 
 if x < 2 {
@@ -250,6 +251,11 @@ Rules:
   builtin, or `module.name` of a file that is imported at the top level
   (decision 107). Through a value (a closure, a parameter, an item of a list)
   and for `call_builtin` it is a TypeError at run time.
+- `f(1, width: 3)` names a parameter (decision 86). The values are worked out as they stand,
+  then the default values of what is missing. It works for procs, methods, classes (names of
+  `init`), `super.m(...)`, `x |> f(b: 1)` and procs in variables. A wrong, double or missing name
+  is the same error as a wrong number of arguments. Builtins take no names, and a
+  parameter that begins with `_` has none for callers.
 - `module.name` where the module has no such name is an
   UndefinedIdentError before the program begins, too, when the file imports
   the module at its top level; for an `import` inside of a proc, when the
@@ -1298,8 +1304,7 @@ RAISE instruction. They cannot be used as values either.
 Do not write these; they do not parse or do not exist:
 
 `while` (use `loop`), `!` (use `not`), `;`, single-quoted strings,
-`null`/`nil` (use `none`), variadic parameters, arguments with names
-(`f(b: 1)`), Python-style
+`null`/`nil` (use `none`), variadic parameters, Python-style
 `lambda` or arrow functions (use `proc(x) { ... }`), methods on
 built-in strings or lists (`s.upper()`, `xs.push()` — use `std/str` /
 `std/list` or builtins), `del` statement (use `dict_delete` /

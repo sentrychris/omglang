@@ -3417,6 +3417,40 @@ function omg_call_shorter(f, args) {
     return all.itself ? all[missing - 1](f.method === null ? f : f.method, ...args) : all[missing - 1](...args);
 }
 
+// Calls with names (docs/adr/0086). `said` is the number of the arguments, and above its 16
+// lowest bits the number of the names that the last ones have. A proc that can take them has a version
+// for that number.
+const omg_call_names = new Map();
+
+function omg_named_version(f, said) {
+    const all = f.fn.named;
+    const fn = all ? all.get(said) : undefined;
+    if (fn !== undefined) return fn;
+    // The compiler says the same about a proc that it knows.
+    const params = f.fn.params, names = omg_call_names.get(said >> 16), by_place = (said & 65535) - names.length;
+    const least = f.count - (f.fn.shorter ? f.fn.shorter.length : 0);
+    const panic = (text) => omg_panic('TypeError', "'" + f.name + "' " + text);
+    for (const name of names) {
+        const at = params.indexOf(name);
+        if (at < f.hidden) panic("has no parameter '" + name + "'");
+        if (at < by_place) panic("gets two values for '" + name + "', the first one by its place");
+    }
+    if (by_place > params.length) panic('gets more arguments than it has parameters');
+    for (let i = by_place; i < least; i++) if (!names.includes(params[i])) panic("gets no value for '" + params[i] + "'");
+    panic('takes its arguments by their place');
+}
+
+function omg_named(said, f, ...args) {
+    f = omg_callable(f);
+    if (f.method !== null) { args.unshift(f.self); said++; }
+    const fn = omg_named_version(f, said);
+    return f.fn.named.itself ? fn(f.method === null ? f : f.method, ...args) : fn(...args);
+}
+function omg_method_named(said, base, name, ...args) {
+    const m = omg_find_method(base, name);
+    return m !== null ? omg_named(said + 1, m, base, ...args) : omg_named(said, omg_attr(base, name), ...args);
+}
+
 // The OmgProc that a value stands for when it is called.
 function omg_callable(v) {
     let hops = 0;
@@ -3607,6 +3641,20 @@ function omg_go_method0(base, name) {
 function omg_go_method1(base, name, a) {
     const m = omg_find_method(base, name);
     return m !== null ? omg_go2(m, base, a) : omg_go1(omg_attr(base, name), a);
+}
+
+function omg_go_named(said, f, ...args) {
+    f = omg_callable(f);
+    if (f.method !== null) { args.unshift(f.self); said++; }
+    const fn = omg_named_version(f, said);
+    if (f.fn.named.itself) args.unshift(f.method === null ? f : f.method);
+    const out = fn.waits ? fn.waits(...args) : fn(...args);
+    omg_is_gen = fn.waits !== undefined;
+    return out;
+}
+function omg_go_method_named(said, base, name, ...args) {
+    const m = omg_find_method(base, name);
+    return m !== null ? omg_go_named(said + 1, m, base, ...args) : omg_go_named(said, omg_attr(base, name), ...args);
 }
 
 // co_make(proc) and co_make(proc, owner)

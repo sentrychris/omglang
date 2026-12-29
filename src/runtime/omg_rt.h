@@ -2611,6 +2611,7 @@ static void omg_cell_set(Value cell, Value v) {
  * the callee; drop it so the error is reported at the call, as on the
  * VMs. */
 static void omg_drop_args(int argc) {
+    argc &= 65535;
     if (omg_block_top > 0) for (int i = 0; i < argc; i++) omg_dec(omg_args[i]);
 }
 
@@ -2622,6 +2623,38 @@ OMG_NORETURN static void omg_arity_error(const char *name, int least, int most, 
     }
     omg_panicf("TypeError", "function '%s' expects %d arguments, got %d",
                name, most, got);
+}
+
+/* Calls with names (docs/adr/0086): above the 16 lowest bits of argc stands the number of the names
+ * that the last arguments have, "width,height". */
+static const char *const *omg_call_names;
+
+static const char *omg_nth_name(const char *names, int i, int *len) {
+    for (; i > 0 && *names; i--) { names += strcspn(names, ","); if (*names) names++; }
+    *len = (int)strcspn(names, ",");
+    return *len ? names : NULL;
+}
+
+/* A call that no version of the proc takes. The compiler says the same about a proc that it knows. */
+OMG_NORETURN static void omg_names_error(const char *name, const char *params, int hidden, int least, int argc) {
+    const char *names = omg_call_names[argc >> 16], *one, *other;
+    int count = 0, given = 0, len, plen, at, i;
+    omg_frame_pop();
+    while (omg_nth_name(names, given, &len)) given++;
+    while (omg_nth_name(params, count, &len)) count++;
+    int by_place = (argc & 65535) - given;
+    for (i = 0; (one = omg_nth_name(names, i, &len)) != NULL; i++) {
+        for (at = 0; (other = omg_nth_name(params, at, &plen)) != NULL && !(plen == len && memcmp(one, other, len) == 0); at++) { }
+        if (!other || at < hidden) omg_panicf("TypeError", "'%s' has no parameter '%.*s'", name, len, one);
+        if (at < by_place) omg_panicf("TypeError", "'%s' gets two values for '%.*s', the first one by its place", name, len, one);
+    }
+    if (by_place > count) omg_panicf("TypeError", "'%s' gets more arguments than it has parameters", name);
+    for (at = by_place; at < least; at++) {
+        other = omg_nth_name(params, at, &plen);
+        for (i = 0; (one = omg_nth_name(names, i, &len)) != NULL && !(plen == len && memcmp(one, other, len) == 0); i++) { }
+        if (!one) omg_panicf("TypeError", "'%s' gets no value for '%.*s'", name, plen, other);
+    }
+    omg_panicf("TypeError", "'%s' takes its arguments by their place", name);
 }
 
 /* A LOAD or STORE of a name that nothing has been stored into yet. */
@@ -3817,7 +3850,7 @@ static Value omg_bound_call(Value *captured, int cap_count, int argc,
                             Value a0, Value a1, Value a2, Value a3, Value a4, Value a5 OMG_MORE_PARAMS) {
     (void)cap_count;
     OmgClosure *m = captured[1].v.c;
-    if (__builtin_expect(argc >= m->nparams || argc < m->nparams - 1 - m->optional, 0)) {
+    if (__builtin_expect((argc >= m->nparams && argc < 65536) || argc < m->nparams - 1 - m->optional, 0)) {
         /* Here, where omg_args has what there is to give back. */
         omg_drop_args(argc);
         omg_arity_error(m->name, m->nparams - 1 - m->optional, m->nparams - 1, argc);
