@@ -94,10 +94,15 @@ repository as the one without, and says nothing new about damaged ones. Rules th
 
 omg became 327 kB smaller (4.6 %) and as fast as before.
 
+`tools/lib` has them too, for what 35 suites give its procs. Where a list of bytes is asked for, the
+type is `[Int]`, because plain lists of numbers work as well. Loops that are worth it take `Bytes`
+and are handed one: `_bytes` in `deflate.omg`. That and the types made gzip 19 % faster, md5sum 12 %
+and sha512sum 8 % (12 MB, the least of five runs). For SHA-256, CRC-32, xz and bzip2 it changed nothing
+that could be measured.
+
 ## Next, in this order
 
-1. L37 goes on in `tools/lib` and then `tools/ui`. Start with a module and check the programs that
-   import it.
+1. L37 goes on in `tools/ui`. Start with a module and check the programs that import it.
 2. Of the 1,800 `except` blocks in the repository nearly all take every error. Where one means a
    missing key or a missing file, say so.
 3. Errors at run time name a line and no column. Fields of classes cannot have types
