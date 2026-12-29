@@ -13,8 +13,8 @@
 #
 # A device has interfaces, and one program has an interface for itself, or a driver of the
 # kernel has it. A driver does not give it away: what would do that on Linux (DISCONNECT)
-# is refused with EBUSY. There are no isochronous transfers, the ones of cameras that
-# send films and of microphones.
+# is refused with EBUSY. Isochronous transfers, those of cameras that send films, are in
+# usb_iso.omg.
 #
 # How it works: a pipe stands for an endpoint and has a ring of the controller. What
 # programs want (Urb) waits there in turn. uf_feed gives the controller as much of it as
@@ -76,8 +76,10 @@ alloc UsbPipe := __layout({
     own: [8, 4],
     number: 4,                              # what the controller calls the endpoint
     address: 4,
-    kind: 4,                                # 0 control, 2 bulk, 3 interrupt
+    kind: 4,                                # 0 control, 1 isochronous, 2 bulk, 3 interrupt
     packet: 4,
+    burst: 4,                               # isochronous: so many packets more in an interval,
+    unsure: 4,                              # and the controller has lost some, not saying which
     iface: 4,
     hold: 4,                                # not 0: nothing new for the controller
     mend: 4,                                # the USB task has to look after it
@@ -104,7 +106,10 @@ alloc Urb := __layout({
     part: 8,                                # how many the controller has now,
     got: 8,                                 # how many of them were moved, and how many
     partial: 8,                             # until it was stopped
-    from: 4, count: 4                       # its records in the ring, 0 when it has none
+    from: 4, count: 4,                      # its records in the ring, 0 when it has none
+    packets: 8,                             # isochronous: a table, see usb_iso.omg,
+    most: 4, at: 4,                         # how many are in it and how many are over,
+    errors: 4                               # and how many of these came to nothing
 })
 
 alloc UsbJob := __layout({
@@ -516,6 +521,7 @@ proc uf_place(pipe, u) {
     alloc control := pipe.kind == 0
     alloc need := control ? 2 + pages : max2(pages, 1)
     alloc oldest := Urb(uf_placed(pipe))
+    if u.packets != 0 { return uf_place_packets(pipe, u, oldest) }
     if oldest != 0 and uf_behind(at, oldest.from) + need >= XH_RING - 1 { return 0 }
 
     if part == 0 { u.zero := 0 }
@@ -629,6 +635,7 @@ proc uf_on_transfer(dev, endpoint, trb, cc, left) {
     alloc pipe := UsbPipe(uf_pipe(dev, endpoint))
     if pipe == 0 { return 0 }
     alloc at := (trb - virt_to_phys(__peek64(pipe.ring + XR_TRBS))) >> 4
+    if pipe.kind == 1 { return uf_on_packet(pipe, at, cc, left) }
     if at < 0 or at >= XH_RING { return pipe.kind != 0 }
     alloc u := pipe.first
     loop u != 0 {
@@ -748,6 +755,7 @@ proc uf_urb_free(u) {
         }
         kfree(u.pages)
     }
+    kfree(u.packets)
     alloc flags := hal_irq_save()
     uf_memory -= n * PAGE_SIZE + UF_COST
     hal_irq_restore(flags)
@@ -809,7 +817,8 @@ proc uf_mend(pipe) {
     flags := hal_irq_save()
     if __peek64(hc + HC_DEAD) == 0 { xhci_poll(hc) }            # what was over before it stopped
     alloc oldest := Urb(uf_placed(pipe))
-    alloc stays := oldest != 0 and pipe.halted == 0
+    # What an isochronous transfer has missed does not come again, so it begins anew.
+    alloc stays := oldest != 0 and pipe.halted == 0 and pipe.kind != 1
     if stays { stays := oldest.cancel == 0 }
     if stays { uf_take_back(pipe.ring, (oldest.from + oldest.count) % (XH_RING - 1)) }
     alloc before := Urb(0)
@@ -821,6 +830,7 @@ proc uf_mend(pipe) {
             u.moved += u.partial
             uf_finish_behind(u, before, 0 - ENOENT)
         } else {
+            if u.count == 0 and u.packets != 0 { uf_packets_anew(u) }
             before := u
         }
         u := next
@@ -841,6 +851,7 @@ proc uf_mend(pipe) {
     if move { usb_endpoint_command(dev, TRB_MOVE_EP, number, to) }
     flags := hal_irq_save()
     pipe.halted := 0
+    pipe.unsure := 0
     pipe.hold -= 1
     if stays { uf_bell(pipe) }
     uf_feed(pipe)
@@ -901,16 +912,27 @@ proc uf_open_pipe(dev, iface, at, more, end) {
     alloc kind := __peek8(at + 3) & 3
     alloc packet := __peek16(at + 4)
     alloc number := (address & 15) * 2 + __lsr(address, 7)
-    if kind < 2 or number < 2 or (packet & 0x7FF) == 0 or uf_pipe(dev, number) != 0 { return 1 }
+    if kind == 0 or number < 2 or (packet & 0x7FF) == 0 or uf_pipe(dev, number) != 0 { return 1 }
+    # The controllers from before USB 3 have no driver for those. The others do work.
+    if kind == 1 and __peek64(__peek64(dev + UD_HC) + HC_KIND) != 0 { return 1 }
     alloc pipe := UsbPipe(uf_pipe_new(dev, number, address, kind, packet & 0x7FF, iface))
     if pipe == 0 { return 0 }
     alloc burst := 0
     if __peek64(dev + UD_SPEED) > USB_HIGH {
-        if uf_step(more, end) >= 6 and __peek8(more + 1) == 0x30 { burst := __peek8(more + 2) & 15 }
-    } elif kind == 3 and __peek64(dev + UD_SPEED) == USB_HIGH {
+        if uf_step(more, end) >= 6 and __peek8(more + 1) == 0x30 {
+            burst := __peek8(more + 2) & 15
+            # Several bursts in one interval are more than we ask the controller for.
+            if kind == 1 and (__peek8(more + 3) & 3) != 0 {
+                uf_pipe_free(pipe)
+                return 0
+            }
+        }
+    } elif (kind == 3 or kind == 1) and __peek64(dev + UD_SPEED) == USB_HIGH {
         burst := __lsr(packet, 11) & 3
     }
+    pipe.burst := burst
     alloc exponent := kind == 3 ? usb_exponent(dev, __peek8(at + 6)) : 0
+    if kind == 1 { exponent := uf_iso_exponent(dev, __peek8(at + 6)) }
     if usb_open(dev, number, kind + __lsr(address, 7) * 4, packet & 0x7FF, burst, exponent, pipe.ring, 0) == 0 {
         uf_pipe_free(pipe)
         return 0
