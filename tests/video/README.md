@@ -131,29 +131,53 @@ here. They were decoded like libvpx after each step of the work.
 ## AV1
 
 `av1/` has 13 small films from three encoders, libaom, SVT-AV1 and rav1e, made of test patterns of ffmpeg with
-8, 10 and 12 bits, 4:2:0, 4:2:2 and 4:4:4, grain, screen content, tiles, and sizes that change on the way.
-`sums.txt` has a sum for each picture (Adler-32 of its samples, two bytes each, beginning with 0).
-They come from our decoder, on a day when all samples of these films were the same as those of `dav1d`.
+8, 10 and 12 bits, 4:2:0, 4:2:2 and 4:4:4, grain, screen content, tiles, and sizes that change on the way, and
+`av1/random/` has 97 tiny ones made at random (153 KB). `sums.txt` has a sum for each picture (Adler-32 of its samples, two bytes each, beginning with 0).
+They come from our decoder, on a day when all samples of these films were the same as those of `dav1d` 1.4.1.
 
-They were chosen from 104 such films. Each of the 882 blocks of the decoder's source wrote down whether it was
-used: all 104 films and 16 of libaom's own tests used 841 of them, and these 13 use 835. Which small mistakes the 13
-films notice, as was tried for VP8 and VP9, nobody has looked at.
+`av1/make.py FOLDER SEED FILMS [LARGEST SIDE] [BITS] [COLOURS] [MOST PICTURES]` makes them. Nearly every bit
+of an AV1 film is packed by an arithmetic coder whose odds change with each one, and what the next bit means depends on
+all before it. So the maker is the decoder itself: `make.py` puts `writer.omg` in the place of
+the procs that read a bit in a copy of it. Whenever that copy asks for a value, the writer picks one, writes it down
+in the way the reader expects, and answers with it. It knows the names of the questions in the heads
+of films and pictures, and keeps to the few values that the standard allows there (which pictures can be shown again,
+which sizes fit, how far a vector may point). So a film uses whatever the decoder can read, and a value that no
+decoder may meet does not get into one.
 
-None of the 120 films went through these parts of the format, so they are only read against
-the standard:
+That finds what the decoder does wrong with a value it has understood. If it asked for the wrong thing, the film would be
+wrong in the same way; then the other decoders would lose the thread at once.
 
-- a picture whose references are not all named (`frame_refs_short_signaling`);
-- tiles of different sizes (`uniform_tile_spacing_flag` 0);
-- movement of the whole picture that is more than turning and scaling (affine);
-- parts of the picture that always use one reference, are always skipped or never move;
-- the times when pictures should be decoded and shown (they are read and not used);
-- a head that says that the film is sRGB.
+`dav1d` 1.4.1 and `aomdec` of libaom 3.8.2 decoded 23,500 such films, and all samples are the same as ours, also with two, three, five
+and seven processors in 4,000 of them. The first 400 showed one mistake. A film counts its pictures in few bits and begins again at 0, and of two that are half of the way
+round apart each counts as the earlier one. We asked the wrong way round, and mirrored the vectors of such a picture. All 120 films of encoders
+had been right.
+
+To do the same after a change:
+
+```sh
+python3 tests/video/av1/make.py MANY 1 500        # 500 films
+omg --build tests/video/av1_test.omg av1_test
+for f in MANY/*.ivf; do
+    ./av1_test --raw $f ours.yuv; dav1d -q -i $f -o theirs.yuv
+    cmp ours.yuv theirs.yuv || echo $f
+done
+```
+
+The 97 were chosen as above, with 4,353 mistakes in the decoder: 400 random films of 64 samples a side at most noticed
+3,548 of them, and 300 others of up to 400 a side 210 of the rest. The 97 notice all of these 3,758. Of those that nobody noticed we read
+all: most change nothing, some only matter for damaged films or several processors, and about 220 are in the exact way
+that is there for blocks with very large numbers. Films seldom have such blocks. So `av1_ways_test.omg` gives
+random blocks to the quick way and to the exact one and compares: this notices about half of the 220, and it found a mistake that no
+film had shown. With 12 bits and the sharpest filter in both directions, samples that should have been white
+became black where the brightest and the darkest samples alternate in a certain way. 400,000 blocks of each kind agree now.
+
+Random films go through every line of the decoder but for films in several layers, of which it takes the largest picture as
+other decoders do, and what only several processors need.
 
 `av1_test tests/video/av1 --broken SEED FILMS` damages films, decodes them twice with others in between,
 and complains if something differs or if a mistake is not one that the decoder knows.
-Of the films that a player can show, a second decoder leaves out the pictures that no other one needs (17), and has to get
+Of the films that a player can show, a second decoder leaves out the pictures that no other one needs, and has to get
 the same for the rest. Several processors are tested with the [film player](../films/README.md).
-A script that writes films at random, as those for VP8 and VP9 do, would be the next step.
 
 ## H.265
 
