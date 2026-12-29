@@ -58,11 +58,10 @@ lands in all four in one change, with a test that runs on all four.
    `READERS` if it keeps nothing of what it is given. Without either it is
    taken to do anything, which is right but slower. One that calls a proc
    it is given must be said there, as `ffi_callback` is.
-9. The editor: an entry in `vscode/server/src/builtins.ts` and the name
-   in the builtin list of `vscode/syntaxes/omg.tmLanguage.json`. CI's
-   *VS Code extension* job fails until both match `cc_builtins`. Then
-   `node tools/lsp/make_words.mjs` brings it to the language server in OMG;
-   the `lsp` suite fails until that is done.
+9. The editors: an entry in `tools/lsp/words.omg`, with an example that
+   runs, and the name in the builtin list of
+   `vscode/syntaxes/omg.tmLanguage.json`. The `lsp` suite fails until both
+   match `cc_builtins`, and until the example prints what it says.
 10. Docs: the README's builtin table, and the builtin tables in
    [language.md](language.md).
 11. A test: a line in a `tests/conformance/*.omg` program and its
@@ -92,7 +91,7 @@ lands in all four in one change, with a test that runs on all four.
 ### New syntax
 
 `src/compiler.omg` only (lexer, parser, code generator), lowered to
-existing opcodes where possible. Then the language server in OMG
+existing opcodes where possible. Then the language server
 (`tools/lsp/tree.omg`, also `lexer.omg` or `analysis.omg`; the `lsp` suite
 compares it with the compiler), the editor grammar in
 `vscode/syntaxes/`, the docs ([language.md](language.md), the README,
@@ -193,7 +192,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `os-boot`, `os-net` | OMG-OS in an emulated machine, alone and on a network (needs `qemu-system-x86_64`) |
 | `ui` | the toolkit: widgets driven by events with no window, pictures of the gallery at two scales, a random user |
 | `edit` | the text editor: files, colours, finding, drafts, running programs, a random user, its window |
-| `lsp` | the language server: what an editor asks for, the protocol, problems compared with the compiler on broken files, random typing |
+| `lsp` | the language server: what an editor asks for, the protocol, problems compared with the compiler on broken files, random typing, the text about every builtin, no false alarm in any program of the repository |
 | `debugger` | `omg-debug`: written-down sessions, an editor, programs at random gone through line by line. Notices a change to the layout of values or the names of the runtime |
 | `code` | the code editor with the language server, the debugger and git behind it |
 | `term` | the terminal: compared with tmux, keys, pictures, `nano.omg` in it, a random program and user, its window |
@@ -284,7 +283,7 @@ fixed ports (19876 to 19882): do not run two copies at once.
 | `binaries` | builds each `bin/` since `main` with the one before it, and compares the bytes |
 | `native` (ubuntu on x86-64 and ARM, macos, windows) | `check-bin.sh`; on macOS tries the `omg` that `cc` makes of `omg.c`; rebuilds with `build.sh` (and `build.ps1` on Windows); runs `tests/run.sh` |
 | `standalone-linux`, `standalone-windows` | `tests/standalone.sh` with every compiler removed from `PATH` |
-| `editor` | the VS Code extension's tests and package |
+| `editor` | the VS Code extension: the grammar, the suite `lsp` against the server in it, and the package |
 
 On macOS `cc` is `scripts/cc-cache/cc`: a C file that has been compiled
 before, with the same options, compiler and system, is not compiled

@@ -14,7 +14,7 @@ problems second.
 | The same program another way | `omg foo.omg` against `omg --build foo.omg`, `--target c`, `--emit-js` |
 | C source      | `omg --emit-c foo.omg foo.c`                         |
 | JS source     | `omg --emit-js foo.omg foo.js`                       |
-| Line by line | `omg-debug foo.omg` (Linux and OMG OS)              |
+| Line by line | F5 in VS Code, or `omg-debug foo.omg` (Linux and OMG OS) |
 | Native binary | `omg --build --debug`, then gdb or perf; strace      |
 | Where the time goes | `omg --profile foo.omg`                        |
 
@@ -116,8 +116,11 @@ Breakpoint 1: total, shop.omg:10
 `next`, `step`, `out` and `go` go on, `vars` and `where` show the variables and the
 calls, and an expression by itself shows its value. When nothing catches an error, it stops
 where that happens, with all variables still there. `help` lists the rest, and so does its
-[help page](../tools/help/pages/en/commands/omg-debug.md). Editors use the same through
-`omg-debug --dap`.
+[help page](../tools/help/pages/en/commands/omg-debug.md).
+
+In VS Code, with [the extension](../vscode/README.md#debugging), it is F9 for a breakpoint and
+F5 to start. The extension looks for `omg-debug` beside `omg`; in this repository it finds the
+source, and nothing has to be built. Other editors use the same through `omg-debug --dap`.
 
 ### Disassembling bytecode
 

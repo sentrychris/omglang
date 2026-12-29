@@ -121,9 +121,11 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
    a `bin/` that cannot rebuild the `src/` beside it.
 5. **Tests compare error kinds, never wording.** The text after
    `ValueError:` differs between back ends on purpose.
-6. **Leave the VS Code extension (`vscode/`) alone** unless the task is
-   about it, except for the two lists a new builtin must be added to
-   ([below](docs/agents/changing-omg.md#a-new-builtin)).
+6. **The VS Code extension (`vscode/`) knows nothing about OMG** but the
+   colours in its grammar. All the rest is `tools/lsp`, which it carries as
+   JavaScript, and `tools/debugger`
+   ([ADR 91](docs/adr/0091-one-language-server.md)). A new builtin goes into
+   `tools/lsp/words.omg` and the grammar ([below](docs/agents/changing-omg.md#a-new-builtin)).
 7. **Not to bring back:** the `omgc`, `omgcc` and `omgjs` binaries,
    `package.sh`, the `omglang-native` repository, committed web
    bundles. Their jobs are `omg --compile`, `--emit-c`, `--emit-js` and
@@ -164,7 +166,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `benchmarks/` | Two runners, 13 programs and a set of micro-benchmarks, and results worth keeping |
 | `ROADMAP.md`, `BACKLOG.md`, `STATUS.md`, `ARCHITECTURE.md`, `CHANGELOG.md` | The [engineering records](docs/adr/0001-engineering-records.md) |
 | `rust/` | Frozen Rust runtime. Do not touch |
-| `vscode/` | VS Code extension (TypeScript) |
+| `vscode/` | VS Code extension: the colours, the themes, and what starts the language server and the debugger (TypeScript) |
 | `web/` | Two pages that forward to the playground on the product site |
 
 ## Read next

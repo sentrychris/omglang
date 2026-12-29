@@ -61,8 +61,9 @@ dap.configurations.omg = {
 }
 ```
 
-This has not been tried in Neovim; the tests are an editor of their own
-([tests/debugger](../../tests/debugger/README.md)).
+This has not been tried in Neovim. In VS Code [the extension](../../vscode/README.md#debugging)
+does all of it, tried in a real one by [a script](../../vscode/test/real/try.mjs); the tests
+here are an editor of their own ([tests/debugger](../../tests/debugger/README.md)).
 
 ## How it works
 
