@@ -63,7 +63,8 @@ lands in all four in one change, with a test that runs on all four.
    *VS Code extension* job fails until both match `cc_builtins`. Then
    `node tools/lsp/make_words.mjs` brings it to the language server in OMG;
    the `lsp` suite fails until that is done.
-10. Docs: the README's builtin table, and the builtin tables in
+10. Docs: a line in [the built-in functions](../built-in-functions.md), the page that
+   people read (the `manual` suite fails until it has the name), and the exact rules in
    [language.md](language.md).
 11. A test: a line in a `tests/conformance/*.omg` program and its
    `.expected` (or a new pair). Builtins that touch processes, files or
@@ -95,8 +96,8 @@ lands in all four in one change, with a test that runs on all four.
 existing opcodes where possible. Then the language server in OMG
 (`tools/lsp/tree.omg`, also `lexer.omg` or `analysis.omg`; the `lsp` suite
 compares it with the compiler), the editor grammar in
-`vscode/syntaxes/`, the docs ([language.md](language.md), the README,
-`docs/03-language-tour.md`), and conformance cases, including a
+`vscode/syntaxes/`, the docs ([language.md](language.md), `docs/03-language-tour.md`, and
+[the guide](../guide/README.md) when everybody needs it), and conformance cases, including a
 `tests/syntax.sh` check if it adds a new syntax error. Words that people
 bring from other languages get a hint in `src/diagnostics.omg`.
 

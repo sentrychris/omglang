@@ -12,7 +12,7 @@ persistence across reopens, and a REPL.
 ## Get it running
 
 You need the OMG runtime on your `PATH` as `omg` (see the top-level
-[`README.md`](../../README.md#get-it-running)). Then:
+[`README.md`](../../README.md#get-it)). Then:
 
 ```sh
 omg tools/db/omgdb.omg mydata.db
