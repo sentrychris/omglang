@@ -16,7 +16,7 @@ mkdir -p "$WF_W"
 
 section "Wi-Fi: ciphers and keys"
 
-for wf_p in vectors networks strangers intel limits serving point; do
+for wf_p in vectors networks strangers apart intel limits serving point; do
     build_for_test "tests/wifi/$wf_p.omg" "$WF_W/$wf_p" > "$WF_W/$wf_p.log" 2>&1 || fail "$wf_p.omg builds" "$(tail -n 5 "$WF_W/$wf_p.log")"
 done
 build_for_test tools/wifi/wifi.omg "$WF_W/omg-wifi" > "$WF_W/omg-wifi.log" 2>&1 || fail "omg-wifi builds" "$(tail -n 5 "$WF_W/omg-wifi.log")"
@@ -41,22 +41,27 @@ assert_eq "with its licence" "16d5040c7cf851fc693b7542e20870935b99802533ea1bfd23
 
 # Each has a clock of its own, so they do not disturb each other.
 "$WF_W/networks" "$WF_W/known.json" > "$WF_W/networks.raw" 2>&1 &
-"$WF_W/networks" "$WF_W/known-intel.json" "$WF_INTEL" > "$WF_W/networks-intel.raw" 2>&1 &
+"$WF_W/networks" "$WF_W/known-intel.json" --intel "$WF_INTEL" > "$WF_W/networks-intel.raw" 2>&1 &
+# With the station as a program of its own, as in the service, it has to be the same.
+"$WF_W/networks" "$WF_W/known-apart.json" --apart > "$WF_W/networks-apart.raw" 2>&1 &
+"$WF_W/networks" "$WF_W/known-intel-apart.json" --intel "$WF_INTEL" --apart > "$WF_W/networks-intel-apart.raw" 2>&1 &
+"$WF_W/apart" "$WF_INTEL" > "$WF_W/apart.raw" 2>&1 &
 "$WF_W/strangers" "$WF_INTEL" > "$WF_W/strangers.raw" 2>&1 &
 "$WF_W/intel" "$WF_INTEL" > "$WF_W/intel.raw" 2>&1 &
 "$WF_W/limits" tests/wifi/limits.aml > "$WF_W/limits.raw" 2>&1 &
 wait
-# wf_compare <name>: a part of the output for each situation.
+# wf_compare <name> [other]: a part of the output for each situation. The other one is a run in which
+# the same is expected.
 wf_part() { awk -v name="--- $1" '$0 == name { on = 1; next } /^--- / { on = 0 } on' "$2"; }
 wf_compare() {
-    local name
-    tr -d '\r' < "$WF_W/$1.raw" > "$WF_W/$1.out"
+    local name run="${2:-$1}"
+    tr -d '\r' < "$WF_W/$run.raw" > "$WF_W/$run.out"
     # Windows has no permissions of this kind, and says 0666 of every file.
-    if [ -n "$OMG_WINDOWS" ]; then sed -i 's/permissions 438$/permissions 384/' "$WF_W/$1.out"; fi
+    if [ -n "$OMG_WINDOWS" ]; then sed -i 's/permissions 438$/permissions 384/' "$WF_W/$run.out"; fi
     while IFS= read -r name; do
-        assert_eq "$name" "$(wf_part "$name" "tests/wifi/$1.expected")" "$(wf_part "$name" "$WF_W/$1.out")"
+        assert_eq "$name" "$(wf_part "$name" "tests/wifi/$1.expected")" "$(wf_part "$name" "$WF_W/$run.out")"
     done < <(sed -n 's/^--- //p' "tests/wifi/$1.expected")
-    assert_eq "and nothing else happens" "" "$(diff <(grep '^---' "tests/wifi/$1.expected") <(grep '^---' "$WF_W/$1.out"))"
+    assert_eq "and nothing else happens" "" "$(diff <(grep '^---' "tests/wifi/$1.expected") <(grep '^---' "$WF_W/$run.out"))"
 }
 
 section "Wi-Fi: into networks, out of them, and back"
@@ -71,6 +76,13 @@ section "Wi-Fi: the same with a card inside the computer"
 wf_compare networks-intel
 wf_compare intel
 wf_compare limits
+
+# tools/wifi/lib/apart.omg: what reads the frames of strangers has no rights, and what it says is
+# not taken for true.
+section "Wi-Fi: the same with the station as a program without rights"
+wf_compare networks networks-apart
+wf_compare networks-intel networks-intel-apart
+wf_compare apart
 
 if [ "$(omg_default_target)" != windows-x64 ]; then
 section "Wi-Fi: the service and the command"
@@ -117,6 +129,31 @@ wf_inside() {
     kill "$pid"
     wait "$pid" 2>/dev/null
 }
+# The part that speaks with networks makes a mistake. It is a program of its own, and the service
+# begins again with another one.
+wf_mistake() {
+    local dir="$WF_W/mistake" out="$WF_W/mistake.out" pid station
+    mkdir -p "$dir/run"
+    { echo good; head -c 300000 /dev/zero; } > "$dir/adapter.bin"
+    touch "$dir/plugged" "$dir/may"
+    printf 'Home|wpa2|6|-50|a good password\n' > "$dir/points"
+    "$WF_W/serving" "$dir" > "$out" 2>&1 &
+    pid=$!
+    wf_says "ready" 1 "$out"
+    echo "a good password" | within 60 "$WF_W/omg-wifi" join Home --root "$dir"
+    if [ -r "/proc/$pid/status" ]; then
+        station=$(pgrep -P "$pid" -f -- --station)
+        sed -n 's/^\(NoNewPrivs\|Seccomp\):[[:space:]]*/\1 /p' "/proc/$station/status"
+        for wf_i in "/proc/$station/fd/"*; do readlink "$wf_i"; done | sed 's/:.*//' | sort | uniq -c
+    fi
+    touch "$dir/puzzle"
+    wf_says "ready" 2 "$out"
+    wf_says '^in "Home"' 2 "$out"
+    kill "$pid"
+    wait "$pid" 2>/dev/null
+}
+wf_mistake > "$WF_W/mistake.log" 2>&1 &
+wf_mistake=$!
 wf_inside soon ": found" > "$WF_W/soon.log" 2>&1 &
 wf_soon=$!
 wf_inside late "ready" > "$WF_W/late.log" 2>&1 &
@@ -203,7 +240,7 @@ assert_eq "and what each try was like, with a number for the network and no name
     "network 1, channel 6, -50 dBm, wpa2 (2, for all 4, able 0), we take 2, rates 1 2 5 11: auth 0.2: 0, taken: 0, key 1, arrived, key 1, arrived, key 1, arrived, key 1, not in" \
     "$(sed -n 's/^An adapter: \(network 1,.*, not in\)$/\1/p' "$WF_W/serving.out" | sed -E 's/([:,]) [0-9]+ (auth|taken|key|arrived|again)/\1 \2/g' | head -n 1)"
 assert_eq "frames get through when the computer is in a network" "true false true false true false true false true false true false true false true" \
-    "$(sed -n 's/^carrier //p' "$WF_W/serving.out" | xargs)"
+    "$(sed -n 's/^carrier //p' "$WF_W/root/card" | xargs)"
 assert_eq "the access point hears each time that the computer goes to sleep" "2" "$(grep -c '^Cafe: .*is in, leaves$' "$WF_W/serving.out")"
 wait "$wf_soon" "$wf_late"
 wf_asks='{"wait": true}
@@ -217,5 +254,20 @@ An adapter: omg-power does not say how strongly it may send in this computer
 An adapter: ready
 $wf_asks
 limits: {WRDS: [1, [7, 1]]}" "$(sed 's/^power: //' "$WF_W/late.log" "$WF_W/late.out")"
+wait "$wf_mistake"
+if [ -d /proc/self/fd ]; then
+    assert_eq "the part that speaks with networks has given up its rights, and has pipes open and nothing else" "Connected with Home.
+NoNewPrivs 1
+Seccomp 2
+      9 pipe" "$(cat "$WF_W/mistake.log")"
+fi
+assert_eq "when it makes a mistake the log says where, and the service begins again" "An adapter: Traceback (most recent call last):
+An adapter: RuntimeError: the service says something that is not known: 99
+An adapter: the part that speaks with networks has ended
+absent: the part that speaks with networks has ended
+An adapter: found
+An adapter: ready
+joining \"Home\"
+in \"Home\", channel 6, -50 dBm" "$(sed -n '/Traceback/,$p' "$WF_W/mistake.out" | grep -v '  File \|: network 1,')"
 assert_eq "only root can read the passwords" "-rw-------" "$(ls -l "$WF_W/root/networks.json" | cut -c1-10)"
 fi
