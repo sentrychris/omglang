@@ -5,6 +5,7 @@ Tells how the battery, the cable and the lid are, and has the computer rest.
     omg-power
     omg-power processor
     admin omg-power sleep
+    admin omg-power light 60
     admin omg-power compare
 
 You can also choose "Sleep" beside "Switch off" in the launcher. If you have a
@@ -13,6 +14,9 @@ password, the screen locks before the computer rests.
 While the computer rests, nothing runs, and it needs very little power. A key, the power
 button or the lid wakes it up, and everything goes on as it was.
 
+- `light PERCENT`: how bright the screen is, from 1 to 100. The keys for it and the sun in
+  the bar of the desktop do the same. Not every screen can be changed; for one that can,
+  `omg-power` says how bright it is
 - `processor SECONDS`: how warm the processor is, how fast it runs, how much of the time it
   sleeps, and how many watts the battery gives. It looks for so many seconds, 5 without this
 - `compare MINUTES`: does it help on this computer that its processor sleeps deeply? For that
