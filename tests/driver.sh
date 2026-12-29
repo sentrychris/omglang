@@ -1272,6 +1272,11 @@ assert_eq "--test --only, with those that pass" "  ok    test_tea (N ms)
 ---
 1 test(s): 1 passed, 0 failed (N ms)
 exit code 0" "$(test_procs --test --only tea --all .)"
+# In a folder with a `std` of its own the program that runs the tests takes that one.
+mkdir -p "$TMPDIR_TEST/test_std" && cp -r std "$TMPDIR_TEST/test_std/std"
+printf 'import "std/test" as test\nproc test_sum() { test.eq(1 + 1, 3) }\n' > "$TMPDIR_TEST/test_std/sum_test.omg"
+assert_eq "--test names the places in the test, not those in the library" "1" \
+    "$(cd "$TMPDIR_TEST/test_std" && "$OMG_NATIVE" --test sum_test.omg 2>&1 | grep -c 'File "')"
 assert_contains "--test on the interpreter" "5 test(s): 2 passed, 2 failed, 1 skipped" "$(test_procs --vm --test shop_test.omg)"
 cat > "$TMPDIR_TEST/test_procs/calls_test.omg" <<'EOF'
 ;;;omg
