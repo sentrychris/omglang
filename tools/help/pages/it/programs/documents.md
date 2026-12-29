@@ -1,4 +1,4 @@
-<!-- Translated from English page 7dcbaa66. -->
+<!-- Translated from English page 8c1bbcd8. -->
 
 # Documenti
 
@@ -16,7 +16,8 @@ Mostra file PDF: libri, moduli, diapositive, tutto ciò che è fatto per avere o
 - `Alt+Left`: torna dov’era prima di seguire un collegamento
 - `F5`: una presentazione, una pagina dopo l’altra su tutto lo schermo; `Escape` la termina
 - `Ctrl+P`: lo stampa, vedi [Stampare](print.md)
-- `Ctrl+S`: salva ciò che ha compilato; `Ctrl+Shift+S` salva una copia
+- `Ctrl+H`, `Ctrl+U`, `Ctrl+K`: evidenzia le parole che ha segnato, le sottolinea, le barra
+- `Ctrl+S`: salva ciò che ha compilato o scritto; `Ctrl+Shift+S` salva una copia
 
 Ogni documento si apre alla pagina dove l’ha lasciato. Quando il suo file cambia, la finestra mostra
 quello nuovo.
@@ -32,12 +33,38 @@ fatto.
 Niente è nel file finché non lo salva. La finestra chiede prima di chiudersi con qualcosa che non è
 salvato. Può anche stampare un modulo senza salvarlo.
 
-Le somme non vengono calcolate: le scriva lei. Un pulsante che invia un modulo via internet qui non fa
-niente. Salvi il modulo e invii il file.
+I numeri e le date hanno l’aspetto voluto dall’autore. Li scriva come preferisce: la finestra dice che
+cosa non va quando non riesce a leggerne uno. Le somme consuete vengono calcolate mentre scrive. Quando
+un modulo ne ha altre, la finestra dice che deve compilarle lei.
+
+Un pulsante che invia un modulo via internet qui non fa niente. Salvi il modulo e invii il file.
 
 Se qualcuno ha firmato il documento, la finestra chiede prima della prima modifica, perché dopo la firma
 potrebbe non valere più. Alcuni autori non permettono che i loro moduli vengano compilati; la finestra
 lo dice.
+
+## Note
+
+Segni delle parole con il mouse e prema `Ctrl+H`. Il pulsante con la penna offre altro: un foglietto con
+una nota, parole che scrive sulla pagina, e il disegno. Cambia anche i colori. Faccia clic su una nota
+per sceglierla, e prema `Enter` per leggerla o `Delete` per rimuoverla.
+
+Di lato c’è un elenco di tutte le note. Restano nel documento quando lo salva, così le vedono anche gli
+altri.
+
+## Firmare
+
+«Firma…» nel menu «File» mette la sua firma nel documento. Faccia clic dove deve stare, o prema `Enter`.
+La prima volta crea la sua firma: un nome e una password. Se un’autorità gliene ha data una come file
+(`.p12` o `.pfx`), usi quella. Ne conservi una copia, e la password: nessuno può ridargliele.
+
+Quando qualcuno ha firmato un documento, una riga sopra la pagina dice chi, e se la firma è corretta.
+Dietro «Firme…» vede quando è stato firmato, che cosa è stato modificato dopo, e il documento com’era
+allora.
+
+Chiunque può scrivere qualsiasi nome in una firma. Ogni firma ha un numero: lo chieda alla persona, per
+esempio al telefono, e confronti i due. Poi dica che conosce questa firma. Non viene controllato se
+qualcuno ha ritirato la propria.
 
 ## Sicuro da aprire
 
@@ -47,7 +74,8 @@ solo dopo una domanda che ne mostra l’indirizzo.
 
 ## Che cosa non sa ancora fare
 
-Non scrive note, e non può firmare.
+Non cambia ciò che c’è sulle pagine, né quali pagine ci sono. Le chiavi su carte non possono essere usate
+per firmare.
 
 In un terminale [pdftotext](../commands/pdftotext.md) scrive il testo di un documento,
 [pdfinfo](../commands/pdfinfo.md) dice che cosa se ne sa, e [pdftoppm](../commands/pdftoppm.md) fa

@@ -1,4 +1,4 @@
-<!-- Translated from English page 7dcbaa66. -->
+<!-- Translated from English page 8c1bbcd8. -->
 
 # Documentos
 
@@ -17,7 +17,8 @@ parte.
 - `Alt+Left`: de volta para onde você estava antes de seguir um link
 - `F5`: uma apresentação, uma página depois da outra na tela inteira; `Escape` a termina
 - `Ctrl+P`: imprime o documento, veja [Imprimir](print.md)
-- `Ctrl+S`: salva o que você preencheu; `Ctrl+Shift+S` salva uma cópia
+- `Ctrl+H`, `Ctrl+U`, `Ctrl+K`: realça as palavras que você marcou, sublinha, risca
+- `Ctrl+S`: salva o que você preencheu ou escreveu; `Ctrl+Shift+S` salva uma cópia
 
 Cada documento abre na página em que você o deixou. Quando o arquivo dele muda, a janela mostra o novo.
 
@@ -31,12 +32,39 @@ Onde você pode preencher algo, a página é azul-clara. Clique ali, ou vá de c
 Nada está no arquivo até você salvar. A janela pergunta antes de fechar com algo que não foi salvo. Você
 também pode imprimir um formulário sem salvá-lo.
 
-As somas não são calculadas: preencha-as você mesmo. Um botão que envia um formulário pela internet não
-faz nada aqui. Salve o formulário e envie o arquivo.
+Os números e as datas têm a aparência que o autor quer. Escreva-os como preferir: a janela diz o que está
+errado quando não consegue ler um. As somas comuns são calculadas enquanto você escreve. Quando um
+formulário tem outras, a janela diz que você mesmo precisa preenchê-las.
+
+Um botão que envia um formulário pela internet não faz nada aqui. Salve o formulário e envie o arquivo.
 
 Se alguém assinou o documento, a janela pergunta antes da primeira mudança, porque depois dela a
 assinatura pode não valer mais. Alguns autores não permitem que seus formulários sejam preenchidos; a
 janela diz isso.
+
+## Notas
+
+Marque palavras com o mouse e pressione `Ctrl+H`. O botão com a caneta tem mais: uma folha com uma nota,
+palavras que você escreve na página, e desenhar. Ele também muda as cores. Clique em uma nota para
+escolhê-la, e pressione `Enter` para lê-la ou `Delete` para removê-la.
+
+Uma lista de todas as notas fica ao lado. Elas são guardadas no documento quando você o salva, e assim os
+outros também as veem.
+
+## Assinar
+
+“Assinar…” no menu “Arquivo” põe a sua assinatura no documento. Clique onde ela deve ficar, ou pressione
+`Enter`. Na primeira vez, você cria a sua assinatura: um nome e uma senha. Se uma autoridade lhe deu uma
+como arquivo (`.p12` ou `.pfx`), use essa. Guarde uma cópia dela, e a senha: ninguém pode devolvê-las a
+você.
+
+Quando alguém assinou um documento, uma linha acima da página diz quem, e se a assinatura está correta.
+Em “Assinaturas…” você vê quando ele foi assinado, o que foi alterado depois, e o documento como era
+então.
+
+Qualquer pessoa pode escrever qualquer nome em uma assinatura. Cada assinatura tem um número: pergunte-o
+à pessoa, por telefone por exemplo, e compare os dois. Depois diga que você conhece essa assinatura. Não
+se verifica se alguém retirou a sua.
 
 ## Seguro para abrir
 
@@ -46,7 +74,7 @@ que mostra o endereço dele.
 
 ## O que ainda não sabe fazer
 
-Não escreve notas, e não pode assinar.
+Não muda o que há nas páginas, nem quais páginas há. Chaves em cartões não podem ser usadas para assinar.
 
 Em um terminal, [pdftotext](../commands/pdftotext.md) escreve o texto de um documento,
 [pdfinfo](../commands/pdfinfo.md) diz o que se sabe sobre ele, e [pdftoppm](../commands/pdftoppm.md) faz
