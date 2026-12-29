@@ -114,7 +114,7 @@ Larger, demo-quality programs that compose the smaller tools.
 | Tool                  | What it does |
 |-----------------------|--------------|
 | `site/ssg.omg`    | Static site generator. Walks `<site>/content/`, parses front-matter, converts each markdown file via `md2html.omg`, applies `<site>/templates/*.html`, and writes a parallel directory tree to `<site>/out/`. The folder is itself an example site: `omg tools/site/ssg.omg tools/site` builds [`site/content/`](site/content/) with [`site/templates/`](site/templates/). |
-| `lib/http.omg`    | An HTTP/1.1 server library: one loop serving every connection at once, with routes, static files (ranges, caching headers), keep-alive, limits and timeouts, answers that come later or in pieces, and a clean stop on Ctrl-C. About 45,000 requests a second when built. See [`docs/09-http-server.md`](../docs/09-http-server.md). |
+| `lib/http.omg`    | The web server under its old name, for programs that were written before it became [`std/http`](../docs/09-http-server.md). New programs import that. |
 | `site/http_server.omg` | Serves a folder with that library: `omg tools/site/http_server.omg [webroot] [port] [--host ADDRESS] [--list] [--cache SECONDS] [--quiet]`. |
 | `site/demo_app.omg` | An example application on it: a page, a collection with `GET` and `POST`, an answer that comes later, and one that arrives in pieces. |
 | `db/omgdb.omg`   | A small SQL database written in OMG — a 4-KB paged on-disk format, a recursive-descent SQL parser (`CREATE` / `INSERT` / `SELECT` / `DELETE` / `DROP` with `WHERE` and `ORDER BY`), and a SQLite-style REPL with one-shot `-e` and stdin pipeline modes. See [`db/README.md`](db/README.md). |
