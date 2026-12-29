@@ -1,0 +1,1257 @@
+;;;omg
+
+# std/sqlite.omg: databases in one file each, with the SQLite of the system.
+#
+#     import "std/sqlite" as sqlite
+#
+#     alloc db := sqlite.open("shop.db")
+#     db.run("CREATE TABLE orders (id INTEGER PRIMARY KEY, name TEXT, total REAL)")
+#     db.run("INSERT INTO orders (name, total) VALUES (?, ?)", ["Ada", 12.5])    # 1
+#     db.query("SELECT name, total FROM orders WHERE total > ?", [10])    # [{name: "Ada", total: 12.5}]
+#     db.close()
+#
+# std/postgres has the same calls. What a program must know of SQL is not
+# explained here: https://sqlite.org/lang.html does that.
+#
+# Values never stand in the text of a statement, where a value from somebody
+# else could become a part of it. They go beside it: a list for ? (the first
+# value for the first one, or for ?1, ?2 the one with that number), or a dict
+# for names (:name, @name or $name, each with the key "name"). There have to be
+# exactly as many as the statement wants, otherwise it does not run.
+#
+# - Int: INTEGER, all 64 bits.
+# - Float: REAL, exactly. NaN is a ValueError: SQLite would store NULL.
+# - String: TEXT, any Unicode, also with a zero character in it.
+# - Bytes: BLOB. Any other list is a TypeError, as is a dict.
+# - Bool: INTEGER 1 or 0, and an Int comes back.
+# - none: NULL.
+#
+# What comes back is of the kind that SQLite has stored, and that depends on the
+# type of the column: 1 in a REAL column is 1.0, and "12" in an INTEGER column
+# is 12.
+#
+# An error from SQLite has one of these kinds:
+#
+# - DatabaseError.Constraint: a rule of the database was broken, which is UNIQUE, NOT NULL,
+#   CHECK, a foreign key, or RAISE in a trigger.
+# - DatabaseError.Busy: another program is writing, and the time to wait
+#   (timeout_ms) was not enough. The same transaction can be tried again.
+# - DatabaseError alone: everything else, such as wrong SQL, no such table, a full disk,
+#   a damaged file.
+#
+# so `except err: DatabaseError` catches all of them, and db.last_error tells more
+# about it. A file that cannot be opened is a FileError, one that is not there a
+# FileError.NotFound. What a program itself does wrong is a ValueError or a TypeError.
+#
+# It needs the library: libsqlite3.so.0 on Linux (the package libsqlite3-0 or
+# sqlite-libs), and what macOS and Windows bring along. The VM on Linux (omg
+# --vm), OMG OS and JavaScript cannot load libraries. Without the library, open()
+# is a SystemError.NotFound.
+#
+# One program can have a file open several times, and several programs can have
+# the same one. But a copy of the program (fork, std/workers) cannot use what the
+# original has open, and gets a ValueError when it tries. It has to open the file
+# itself, and the original must have closed it before if it was in WAL mode or in
+# the middle of a transaction.
+#
+# Not there: procs of OMG that SQL can call. The library's call for it has more
+# arguments than ffi_call can pass.
+
+# The calls of the library that are used. Without those in the second list it
+# works too.
+alloc _CALLS := [
+    "libversion", "libversion_number", "open_v2", "close", "extended_result_codes", "extended_errcode",
+    "errmsg", "busy_timeout", "db_readonly", "file_control", "get_autocommit", "prepare_v2", "finalize",
+    "reset", "clear_bindings", "step", "next_stmt", "stmt_readonly", "stmt_status", "changes",
+    "last_insert_rowid", "bind_parameter_count", "bind_parameter_name", "bind_int64", "bind_double",
+    "bind_text", "bind_blob", "bind_zeroblob", "bind_null", "column_count", "column_name", "column_type",
+    "column_int64", "column_double", "column_text", "column_blob", "column_bytes",
+    "backup_init", "backup_step", "backup_finish"
+]
+alloc _NEW_CALLS := ["changes64", "error_offset"]
+
+# The addresses of the calls, for each library that was loaded.
+alloc _loaded := {}
+
+# What is open, by the address of the connection: {pid, file, calls, at}.
+alloc _opened := {}
+
+# So many statements are kept ready at most: twice this.
+alloc _KEEP := 50
+
+# A longer text is not kept.
+alloc _KEEP_LENGTH := 20000
+
+alloc _PIECE := 67108864                # ffi_read gives no more at once
+alloc _LARGEST := 2147483647            # of an int in C
+alloc _ROW := 100
+alloc _DONE := 101
+
+# --- Opening ------------------------------------------------------------------
+
+# Open a database: a file, or ":memory:" for one that is gone when it is closed.
+# A file that is not there is made. Returns a Database.
+#
+# Options, all of them optional:
+#
+# - read_only: true only reads. The file has to be there.
+# - create: with false, a file that is not there is a FileError.NotFound.
+# - timeout_ms: how long to wait while another program is writing, before there is
+#   a DatabaseError.Busy. Usually 5000.
+# - foreign_keys: with false SQLite does not look whether a REFERENCES is right.
+# - wal: with true others can read while one program writes ("write-ahead log").
+#   This stays with the file, and there are two more beside it while it is open. It
+#   is not for a file on another computer. false goes back. Left out, the file
+#   stays as it is. For ":memory:" it means nothing.
+# - library: the path of the library to use, instead of the system's.
+#
+# Raises a FileError when the file cannot be opened, a SystemError.NotFound when
+# there is no library, a ValueError when an option does not exist, a DatabaseError
+# when the file is no database, and a DatabaseError.Busy when `wal` cannot be
+# changed because others use the file.
+#
+#     alloc db := sqlite.open(":memory:")
+#     db.value("SELECT 6 * 7")    # 42
+#     db.close()
+#     sqlite.open("not-there.db", {create: false})    # FileError.NotFound
+proc open(path: String, options: Dict := {}): Database { return Database(path, options) }
+
+# The version of SQLite, such as "3.45.1". Raises a SystemError.NotFound when
+# there is no library, so this is also how to find out whether there is one. `library` is the
+# option of open().
+#
+#     sqlite.version()[:2]    # "3."
+proc version(library: String? := none): String {
+    return ffi_call(_load(library).libversion, "str:", [])
+}
+
+# A name of a table, a column or an index as SQL writes it, whatever is in it.
+# Values do not need this: they go beside the statement.
+#
+#     sqlite.quote_name("order")    # "\"order\""
+#     sqlite.quote_name("5\" disk")    # "\"5\"\" disk\""
+#
+# For the name of a column that comes from somebody else, look first whether there
+# is such a column: SQLite takes a name in quotes that it does not know for a text,
+# and gives no error.
+proc quote_name(name: String): String {
+    if str_find(name, "\0") >= 0 { raise("ValueError", "sqlite.quote_name: a name cannot have a zero character in it") }
+    alloc parts := []
+    alloc from := 0
+    loop true {
+        alloc at := str_find(name, "\"", from)
+        if at < 0 { break }
+        append(parts, name[from:at])
+        from := at + 1
+    }
+    append(parts, name[from:])
+    return "\"" + list_join(parts, "\"\"") + "\""
+}
+
+proc _load(library) {
+    alloc key := library ?? ""
+    if has_key(_loaded, key) { return _loaded[key] }
+    alloc names := library == none ? _usual_libraries() : [library]
+    alloc handle := 0
+    alloc why := ""
+    for name in names {
+        try {
+            handle := ffi_open(name)
+            break
+        } except e { why := _without_kind(e) }
+    }
+    if handle == 0 {
+        raise("SystemError.NotFound", "sqlite: cannot load the library of SQLite, tried " + list_join(names, " and ") + f": {why}")
+    }
+    alloc calls := {}
+    for name in _CALLS {
+        try {
+            calls[name] := ffi_sym(handle, "sqlite3_" + name)
+        } except _ {
+            raise("SystemError.Unsupported", f"sqlite: the library is not SQLite, or too old: it has no sqlite3_{name}")
+        }
+    }
+    for name in _NEW_CALLS {
+        calls[name] := 0
+        try { calls[name] := ffi_sym(handle, "sqlite3_" + name) } except _ { }
+    }
+    calls.number := ffi_call(calls.libversion_number, "i32:", [])
+    _loaded[key] := calls
+    return calls
+}
+
+proc _usual_libraries() {
+    if env_get("OS") == "Windows_NT" { return ["winsqlite3.dll", "sqlite3.dll"] }
+    if is_dir("/System/Library") { return ["/usr/lib/libsqlite3.dylib"] }
+    return ["libsqlite3.so.0", "libsqlite3.so"]
+}
+
+# What an error says, without its kind.
+proc _without_kind(e) {
+    alloc at := str_find(e, ": ")
+    return at < 0 ? e : e[at + 2:]
+}
+
+proc _check_options(options) {
+    alloc kinds := {read_only: 1, create: 1, foreign_keys: 1, wal: 1, timeout_ms: 2, library: 4}
+    for name, v in options {
+        if not has_key(kinds, name) { raise("ValueError", f"sqlite.open: there is no option '{name}'") }
+        if type_of(v) != kinds[name] {
+            alloc wanted := kinds[name] == 1 ? "true or false" : (kinds[name] == 2 ? "an Int" : "a String")
+            raise("TypeError", f"sqlite.open: the option {name} has to be {wanted}")
+        }
+    }
+    if has_key(options, "timeout_ms") and (options.timeout_ms < 0 or options.timeout_ms > _LARGEST) {
+        raise("ValueError", "sqlite.open: timeout_ms is out of range")
+    }
+}
+
+# [code, address of the connection]. There can be one although the code is an error.
+proc _connect(calls, path, flags) {
+    # SQLite can be built so that "file:" begins a URI with options in it.
+    if path[:5] == "file:" { path := "./" + path }
+    alloc out := ffi_alloc(8)
+    try {
+        alloc code := ffi_call(calls.open_v2, "i32:str,ptr,i32,ptr", [path, out, flags, 0])
+        return [code, ffi_read(out, "ptr", 0)]
+    } finally { ffi_free(out) }
+}
+
+proc _message(calls, at) {
+    return at == 0 ? "out of memory" : ffi_call(calls.errmsg, "str:ptr", [at]) ?? "no message"
+}
+
+# Which file it is, whatever path leads to it, or none when there is none.
+proc _file_of(path) {
+    if path == ":memory:" { return none }
+    alloc its := file_info(path, true)
+    if its == none { return none }
+    return its.inode == 0 ? path : f"{its.dev} {its.inode}"
+}
+
+# SQLite keeps in memory which locks the program has on a file. In a copy of the
+# program these notes are wrong: the locks belong to the original. It would then
+# read without a lock while others write. 1 asks for the lock that is noted, and
+# touches nothing.
+proc _check_copy(file) {
+    if file == none { return none }
+    alloc me := getpid()
+    for _, other in _opened {
+        if other.pid == me or other.file != file { continue }
+        alloc out := ffi_alloc(8)
+        try {
+            ffi_call(other.calls.file_control, "i32:ptr,str,i32,ptr", [other.at, "main", 1, out])
+            if ffi_read(out, "i32", 0) != 0 {
+                raise("ValueError", "sqlite.open: this program is a copy, and the original had this file open when it was made, in WAL mode or in a transaction. Close it before fork() or std/workers")
+            }
+        } finally { ffi_free(out) }
+    }
+}
+
+# --- A database ---------------------------------------------------------------
+
+# An open database. open() makes one. Fields that a program can read:
+#
+# - path: as it was given.
+# - version: of SQLite, such as "3.45.1".
+# - read_only: true also when the program may not write to the file.
+# - last_error: what SQLite said the last time that it had an error, or none.
+#
+# last_error is a dict:
+#
+# - code, name: such as 2067 and "SQLITE_CONSTRAINT_UNIQUE", as SQLite calls them.
+# - message: what the text of the error says too.
+# - table, column, constraint: what the message names, otherwise none.
+# - columns: all of them, for a rule about several together. `column` is none then.
+# - sql: the statement, without its values. Of script() what was left of the text.
+# - place: sql[place:] begins with what was wrong in it. none when that is not known.
+#
+#     alloc db := sqlite.open(":memory:")
+#     db.run("CREATE TABLE users (email TEXT UNIQUE)")
+#     db.run("INSERT INTO users VALUES (?)", ["ada@example.org"])
+#     try {
+#         db.run("INSERT INTO users VALUES (?)", ["ada@example.org"])
+#     } except _: DatabaseError.Constraint {
+#         # tell the user that this address is taken
+#     }
+#     db.last_error.column    # "email"
+#     db.last_error.name    # "SQLITE_CONSTRAINT_UNIQUE"
+#     db.close()
+class Database {
+    proc init(path: String, options: Dict := {}) {
+        self._at := 0
+        _check_options(options)
+        if path == "" or str_find(path, "\0") >= 0 { raise("ValueError", "sqlite.open: this is no path of a file") }
+        alloc read_only := has_key(options, "read_only") and options.read_only
+        alloc create := not has_key(options, "create") or options.create
+        if read_only and has_key(options, "wal") {
+            raise("ValueError", "sqlite.open: the option wal changes the file, which read_only forbids")
+        }
+        alloc calls := _load(has_key(options, "library") ? options.library : none)
+        self.path := path
+        self.version := ffi_call(calls.libversion, "str:", [])
+        self.last_error := none
+        self._calls := calls
+        self._pid := getpid()
+        self._copied := false
+        self._depth := 0
+        self._lost := none
+        self._new := {}
+        self._old := {}
+        self._timeout := has_key(options, "timeout_ms") ? options.timeout_ms : 5000
+
+        _check_copy(_file_of(path))
+        # 1 only reads, 2 writes too, 4 makes the file. 0x8000: no locks between
+        # threads, since OMG uses it from one only.
+        alloc flags := 0x8000 | (read_only ? 1 : 2 | (create ? 4 : 0))
+        alloc [code, at] := _connect(calls, path, flags)
+        if code != 0 {
+            alloc message := _message(calls, at)
+            if at != 0 { ffi_call(calls.close, "i32:ptr", [at]) }
+            raise(_no_file(path, create and not read_only), f"sqlite.open: cannot open '{path}': {message}")
+        }
+        self._at := at
+        _opened["" + at] := {pid: self._pid, file: _file_of(path), calls: calls, at: at}
+        try {
+            ffi_call(calls.extended_result_codes, "i32:ptr,i32", [at, 1])
+            # SQLite reads the file only when it needs something from it. That it is
+            # no database should be known here. (That somebody is writing just now
+            # is no reason to wait.)
+            try { self.value("PRAGMA schema_version") } except _: DatabaseError.Busy { self.last_error := none }
+            ffi_call(calls.busy_timeout, "i32:ptr,i32", [at, self._timeout])
+            self.read_only := ffi_call(calls.db_readonly, "i32:ptr,str", [at, "main"]) == 1
+            alloc keys := not has_key(options, "foreign_keys") or options.foreign_keys
+            self.run("PRAGMA foreign_keys = " + (keys ? "ON" : "OFF"))
+            if has_key(options, "wal") { self._set_wal(options.wal) }
+        } except _ {
+            alloc its := self.last_error
+            self.close()
+            if its == none { raise() }
+            # 14: SQLITE_CANTOPEN
+            raise(its.code & 255 == 14 ? _no_file(path, create and not read_only) : _kind_of(its.code), f"sqlite.open: cannot open '{path}': {its.message}")
+        }
+    }
+
+    # Several programs that do this to a new file at once are in each other's way, and
+    # SQLite then says at once that it is locked, without waiting.
+    proc _set_wal(on) {
+        alloc wanted := on ? "wal" : "delete"
+        alloc until := clock_ms() + self._timeout
+        loop true {
+            try {
+                alloc mode := self.value("PRAGMA journal_mode")
+                if mode == "memory" and self.path == ":memory:" or on == (mode == "wal") { break }
+                mode := self.value("PRAGMA journal_mode = " + wanted)
+                if mode == wanted { break }
+                _fail_with(self, 1, f"the journal cannot be '{wanted}', it stays '{mode}'", none, none, none)
+            } except _: DatabaseError.Busy {
+                if clock_ms() >= until { raise() }
+                sleep_ms(5)
+            }
+        }
+        self.last_error := none
+    }
+
+    # All rows of a SELECT, each a dict with the names of the columns as its keys,
+    # in their order. A statement that gives no rows gives [].
+    #
+    #     alloc db := sqlite.open(":memory:")
+    #     db.query("SELECT 1 AS id, 'Ada' AS name UNION SELECT 2, 'Linus'")
+    #         # [{id: 1, name: "Ada"}, {id: 2, name: "Linus"}]
+    #     db.query("SELECT :a + :b AS sum", {a: 1, b: 2})    # [{sum: 3}]
+    #     db.query("SELECT ?", [])    # ValueError
+    #     db.close()
+    #
+    # When two columns have one name, the first has it as its key and the next ones
+    # are "id:1", "id:2", as SQLite itself calls them in a table that is made of
+    # such rows. rows() does without names.
+    #
+    # All rows are in memory at once. each() has one after the other.
+    proc query(sql: String, values: List | Dict := []): [Dict] {
+        alloc it := _take(self, sql)
+        try { return _all(self, it, values, false) } finally { _give(self, it) }
+    }
+
+    # As query(), but each row is a list with the values in the order of the
+    # columns.
+    #
+    #     alloc db := sqlite.open(":memory:")
+    #     db.rows("SELECT 1 AS id, 2 AS id")    # [[1, 2]]
+    #     db.close()
+    proc rows(sql: String, values: List | Dict := []): [List] {
+        alloc it := _take(self, sql)
+        try { return _all(self, it, values, true) } finally { _give(self, it) }
+    }
+
+    # The first row, or none when there is none.
+    #
+    #     alloc db := sqlite.open(":memory:")
+    #     db.one("SELECT 1 AS a WHERE ? > 5", [3]) == none    # true
+    #     db.close()
+    proc one(sql: String, values: List | Dict := []): Dict? {
+        alloc it := _take(self, sql)
+        try { return _first(self, it, values, false) } finally { _give(self, it) }
+    }
+
+    # The first column of the first row, or none when there is no row.
+    #
+    #     alloc db := sqlite.open(":memory:")
+    #     db.value("SELECT count(*) FROM sqlite_master")    # 0
+    #     db.close()
+    proc value(sql: String, values: List | Dict := []) {
+        alloc it := _take(self, sql)
+        try { return _first(self, it, values, true) } finally { _give(self, it) }
+    }
+
+    # Call `work` with one row after the other, each a dict as from query(). Only
+    # one of them is in memory. An error in `work` ends it, and goes on.
+    #
+    # `work` can use the database, but what it changes in the same table may or may
+    # not be seen by the rows that follow.
+    #
+    #     alloc db := sqlite.open(":memory:")
+    #     alloc sum := 0
+    #     db.each("VALUES (1), (2)", [], proc(row) { sum += row.column1 })
+    #     sum    # 3
+    #     db.close()
+    proc each(sql: String, values: List | Dict, work: Proc | Dict) {
+        alloc it := _take(self, sql)
+        try { _each(self, it, values, work) } finally { _give(self, it) }
+        return none
+    }
+
+    # Run a statement, and return how many rows an INSERT, UPDATE or DELETE has
+    # changed. What triggers and foreign keys changed besides is not counted. For
+    # every other statement it is 0.
+    #
+    #     alloc db := sqlite.open(":memory:")
+    #     db.run("CREATE TABLE t (a)")    # 0
+    #     db.run("INSERT INTO t VALUES (?), (?)", [1, 2])    # 2
+    #     db.run("DELETE FROM t WHERE a > 5")    # 0
+    #     db.close()
+    #
+    # Every statement by itself is a transaction, and the disk has to have it before
+    # this returns. Many of them are much faster in one transaction().
+    proc run(sql: String, values: List | Dict := []): Int {
+        alloc it := _take(self, sql)
+        try { return _run(self, it, values) } finally { _give(self, it) }
+    }
+
+    # Run several statements that stand behind each other, with ; between them.
+    # They have no values. Each is a transaction by itself, unless the text says
+    # BEGIN and COMMIT or this is called in transaction(). An error ends it: what
+    # was before stays done, except for a transaction that the text began.
+    #
+    #     alloc db := sqlite.open(":memory:")
+    #     db.script("CREATE TABLE a (x); CREATE TABLE b (y); -- two of them")
+    #     db.tables()    # ["a", "b"]
+    #     db.close()
+    proc script(sql: String) {
+        _ready(self)
+        alloc text := _text_for(sql, "script")
+        alloc calls := self._calls
+        alloc before := ffi_call(calls.get_autocommit, "i32:ptr", [self._at])
+        try {
+            alloc from := text + 16
+            loop ffi_read(from, "u8", 0) != 0 {
+                alloc code := ffi_call(calls.prepare_v2, "i32:ptr,ptr,i32,ptr,ptr", [self._at, from, -1, text, text + 8])
+                alloc next := ffi_read(text, "ptr", 8)
+                alloc at := ffi_read(text, "ptr", 0)
+                if code != 0 { _fail(self, code, ffi_read(from, "cstr", 0), true) }
+                if at != 0 {
+                    try {
+                        if ffi_call(calls.bind_parameter_count, "i32:ptr", [at]) > 0 {
+                            raise("ValueError", "sqlite.script: a statement in it has a place for a value: use run()")
+                        }
+                        loop true {
+                            code := ffi_call(calls.step, "i32:ptr", [at])
+                            if code == _DONE { break }
+                            if code != _ROW { _fail(self, code, bytes_to_string(_bytes_at(from, next - from)), false) }
+                        }
+                    } finally { ffi_call(calls.finalize, "i32:ptr", [at]) }
+                    _look_for_end(self)
+                    if self._lost != none { _ready(self) }
+                }
+                from := next
+            }
+        } except _ {
+            if before != 0 and ffi_call(calls.get_autocommit, "i32:ptr", [self._at]) == 0 {
+                try { self.run("ROLLBACK") } except _ { }
+            }
+            raise()
+        } finally { ffi_free(text) }
+        return none
+    }
+
+    # Call `work`, and do all that it changes in the database or nothing: an error
+    # in it undoes everything, and goes on. Returns what `work` returns.
+    #
+    #     alloc db := sqlite.open(":memory:")
+    #     db.run("CREATE TABLE accounts (name TEXT, cents INTEGER CHECK (cents >= 0))")
+    #     db.run("INSERT INTO accounts VALUES ('ada', 100), ('bob', 0)")
+    #     proc pay(from, to, cents) {
+    #         db.transaction(proc() {
+    #             db.run("UPDATE accounts SET cents = cents + ? WHERE name = ?", [cents, to])
+    #             db.run("UPDATE accounts SET cents = cents - ? WHERE name = ?", [cents, from])
+    #         })
+    #     }
+    #     pay("ada", "bob", 30)
+    #     pay("ada", "bob", 500)    # DatabaseError.Constraint
+    #     db.rows("SELECT cents FROM accounts")    # [[70], [30]]
+    #     db.close()
+    #
+    # One in another is a savepoint: an error in the inner one undoes only that, if
+    # the outer one catches it.
+    #
+    # `kind` says what is reserved at the beginning:
+    #
+    # - "immediate": the right to write, which one program has at a time. So waiting for
+    #   others happens here or never, and `work` does not fail in the middle because of
+    #   them. This is the usual one.
+    # - "deferred": nothing. For a `work` that only reads, and has to see the same state
+    #   all the time. If it writes all the same, there can be a DatabaseError.Busy at once.
+    # - "exclusive": the whole file, so that nobody can read it either.
+    #
+    # A database that is only read has nothing to reserve, and the inner ones have
+    # what the outer one has. In `work` there must be no BEGIN, COMMIT or ROLLBACK:
+    # after one, every statement is a DatabaseError until `work` has ended.
+    proc transaction(work: Proc | Dict, kind: String := "immediate") {
+        if not kind in ["immediate", "deferred", "exclusive"] { raise("ValueError", f"sqlite.transaction: there is no kind '{kind}'") }
+        _ready(self)
+        alloc depth := self._depth
+        # Somebody can also have begun one with run("BEGIN").
+        alloc inner := depth > 0 or ffi_call(self._calls.get_autocommit, "i32:ptr", [self._at]) == 0
+        self.run(inner ? f"SAVEPOINT omg_{depth}" : (self.read_only or kind == "deferred" ? "BEGIN" : (kind == "exclusive" ? "BEGIN EXCLUSIVE" : "BEGIN IMMEDIATE")))
+        self._depth := depth + 1
+        try {
+            alloc result := work()
+            self.run(inner ? f"RELEASE omg_{depth}" : "COMMIT")
+            return result
+        } except _ {
+            self._undo(inner, depth)
+            raise()
+        } finally {
+            self._depth := depth
+            if depth == 0 { self._lost := none }
+        }
+    }
+
+    proc _undo(inner, depth) {
+        # Some errors make SQLite undo all by itself, such as a full disk.
+        if self._at == 0 or self._copied or self._lost != none { return none }
+        try {
+            if inner {
+                self.run(f"ROLLBACK TO omg_{depth}")
+                self.run(f"RELEASE omg_{depth}")
+            } elif ffi_call(self._calls.get_autocommit, "i32:ptr", [self._at]) == 0 {
+                self.run("ROLLBACK")
+            }
+        } except e { self._lost := "the inner part could not be undone: " + _without_kind(e) }
+    }
+
+    # A statement that is used many times, with other values each time. Returns a
+    # Statement, which takes memory until close() of it or of the database. The calls
+    # above keep the last statements ready as well, so this is hardly faster. But when
+    # the statement is wrong, the error comes here and not later.
+    #
+    #     alloc db := sqlite.open(":memory:")
+    #     alloc add := db.prepare("SELECT ? + ?")
+    #     add.value([1, 2])    # 3
+    #     add.value([3, 4])    # 7
+    #     add.close()
+    #     db.close()
+    proc prepare(sql: String): Statement {
+        _ready(self)
+        return Statement(self, sql)
+    }
+
+    # The number of the row that was added last with this connection: its INTEGER
+    # PRIMARY KEY, if the table has one. 0 before the first.
+    #
+    #     alloc db := sqlite.open(":memory:")
+    #     db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, a)")
+    #     db.run("INSERT INTO t (a) VALUES ('x')")
+    #     db.last_id()    # 1
+    #     db.close()
+    proc last_id(): Int {
+        _ready(self)
+        return ffi_call(self._calls.last_insert_rowid, "i64:ptr", [self._at])
+    }
+
+    # How many rows the last INSERT, UPDATE or DELETE has changed: what run()
+    # returned, also when it was query() or script() that did it.
+    proc changes(): Int {
+        _ready(self)
+        return _changes(self)
+    }
+
+    # The names of the tables, sorted. Those that SQLite has for itself, those that
+    # are only there for this connection (TEMP) and views are left out.
+    proc tables(): [String] {
+        return [row[0] for row in self.rows("SELECT name FROM main.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite^_%' ESCAPE '^' ORDER BY name")]
+    }
+
+    # The same as sqlite.quote_name(), for code that does not know which kind of
+    # database it was given.
+    proc quote_name(name: String): String { return quote_name(name) }
+
+    # Copy the whole database into another file, as it is at this moment, also while
+    # other programs use it. An older copy there is replaced as a whole or, after an
+    # error, not at all. In WAL mode others can write in the meantime; otherwise they
+    # wait. Not in a transaction.
+    #
+    # Copying the file itself instead can give half of a change.
+    #
+    #     alloc db := sqlite.open("a.db")
+    #     db.run("CREATE TABLE t (a)")
+    #     db.backup("copy.db")
+    #     db.close()
+    #     alloc copy := sqlite.open("copy.db")
+    #     copy.tables()    # ["t"]
+    #     copy.close()
+    proc backup(path: String) {
+        _ready(self)
+        alloc calls := self._calls
+        if path == "" or path == ":memory:" or str_find(path, "\0") >= 0 { raise("ValueError", "sqlite.backup: this is no path of a file") }
+        if ffi_call(calls.get_autocommit, "i32:ptr", [self._at]) == 0 { raise("ValueError", "sqlite.backup: not in a transaction") }
+        alloc was := _file_of(path)
+        if was != none and was == _file_of(self.path) { raise("ValueError", "sqlite.backup: this is the file of the database itself") }
+        alloc done := false
+        alloc [code, to] := _connect(calls, path, 0x8006)
+        try {
+            if code != 0 { raise(_no_file(path, true), f"sqlite.backup: cannot open '{path}': {_message(calls, to)}") }
+            ffi_call(calls.extended_result_codes, "i32:ptr,i32", [to, 1])
+            ffi_call(calls.busy_timeout, "i32:ptr,i32", [to, self._timeout])
+            alloc copy := ffi_call(calls.backup_init, "ptr:ptr,str,ptr,str", [to, "main", self._at, "main"])
+            if copy != 0 {
+                code := ffi_call(calls.backup_step, "i32:ptr,i32", [copy, -1])
+                alloc end := ffi_call(calls.backup_finish, "i32:ptr", [copy])
+                if end != 0 { code := end }
+                done := code == _DONE
+            } else { code := ffi_call(calls.extended_errcode, "i32:ptr", [to]) }
+            if not done { _fail_with(self, code, _message(calls, to), none, none, "backup") }
+        } finally {
+            if to != 0 { ffi_call(calls.close, "i32:ptr", [to]) }
+            if not done and was == none and file_exists(path) { file_remove(path) }
+        }
+        return none
+    }
+
+    # Let go of the file. A transaction that is not finished is undone, and
+    # statements of prepare() end with it. Closing twice is fine. In a copy of the
+    # program (fork) this only forgets what the original has open.
+    proc close() {
+        if self._at == 0 { return none }
+        alloc at := self._at
+        alloc calls := self._calls
+        self._at := 0
+        self._new := {}
+        self._old := {}
+        if self._copied or getpid() != self._pid { return none }
+        dict_delete(_opened, "" + at)
+        loop true {
+            alloc statement := ffi_call(calls.next_stmt, "ptr:ptr,ptr", [at, 0])
+            if statement == 0 { break }
+            ffi_call(calls.finalize, "i32:ptr", [statement])
+        }
+        ffi_call(calls.close, "i32:ptr", [at])
+        return none
+    }
+}
+
+# A statement that Database.prepare() made ready. It has the calls of the database
+# without the text of the statement, which is in the field `sql`.
+#
+#     alloc db := sqlite.open(":memory:")
+#     db.run("CREATE TABLE points (x, y)")
+#     alloc add := db.prepare("INSERT INTO points VALUES (:x, :y)")
+#     db.transaction(proc() {
+#         for i in 0..100 { add.run({x: i, y: i * i}) }
+#     })
+#     add.close()
+#     db.value("SELECT max(y) FROM points")    # 9801
+#     db.close()
+class Statement {
+    proc init(db: Database, sql: String) {
+        self.sql := sql
+        self._db := db
+        self._it := _prepare(db, sql)
+    }
+
+    # The one to use: another one when this is in use, by an each() around this call.
+    proc _take() {
+        alloc it := self._it
+        if it.at == 0 or it.closed { raise("ValueError", "sqlite: the statement is closed") }
+        _ready(self._db)
+        if it.busy { it := _prepare(self._db, self.sql) it.closed := true }
+        it.busy := true
+        return it
+    }
+
+    # All rows, each a dict. See Database.query.
+    proc query(values: List | Dict := []): [Dict] {
+        alloc it := self._take()
+        try { return _all(self._db, it, values, false) } finally { _give(self._db, it) }
+    }
+
+    # All rows, each a list. See Database.rows.
+    proc rows(values: List | Dict := []): [List] {
+        alloc it := self._take()
+        try { return _all(self._db, it, values, true) } finally { _give(self._db, it) }
+    }
+
+    # The first row, or none. See Database.one.
+    proc one(values: List | Dict := []): Dict? {
+        alloc it := self._take()
+        try { return _first(self._db, it, values, false) } finally { _give(self._db, it) }
+    }
+
+    # The first column of the first row, or none. See Database.value.
+    proc value(values: List | Dict := []) {
+        alloc it := self._take()
+        try { return _first(self._db, it, values, true) } finally { _give(self._db, it) }
+    }
+
+    # Call `work` with one row after the other. See Database.each.
+    proc each(values: List | Dict, work: Proc | Dict) {
+        alloc it := self._take()
+        try { _each(self._db, it, values, work) } finally { _give(self._db, it) }
+        return none
+    }
+
+    # Run it, and return how many rows were changed. See Database.run.
+    proc run(values: List | Dict := []): Int {
+        alloc it := self._take()
+        try { return _run(self._db, it, values) } finally { _give(self._db, it) }
+    }
+
+    # The names of the columns that it gives, also when two are the same. [] for a
+    # statement that gives no rows.
+    #
+    #     alloc db := sqlite.open(":memory:")
+    #     alloc both := db.prepare("SELECT 1 AS id, 2 AS id")
+    #     both.columns()    # ["id", "id"]
+    #     both.query()    # [{id: 1, "id:1": 2}]
+    #     db.close()
+    proc columns(): [String] {
+        alloc it := self._take()
+        try {
+            _name_columns(self._db, it)
+            return it.names[:]
+        } finally { _give(self._db, it) }
+    }
+
+    # Let go of it. Closing twice is fine, and so is closing the database before.
+    proc close() {
+        alloc it := self._it
+        if it.closed { return none }
+        it.closed := true
+        if not it.busy { _finalize(self._db, it) }
+        return none
+    }
+}
+
+# --- Statements -----------------------------------------------------------------
+#
+# Inside, a statement is a dict:
+#
+#   at         its address, 0 when it is gone
+#   sql        its text
+#   busy       it is being used just now
+#   closed     nobody will want it again: _give lets go of it
+#   count      how many values it wants
+#   wants      names of its values, or none when they have none
+#   reads      it does not change the file
+#   counts     it is an INSERT, UPDATE or DELETE
+#   ends       it could be a COMMIT or ROLLBACK
+#   names      names of its columns, or none when they are not known yet
+#   keys       the same for the dict of a row, each only once
+#   cells      [at, i] for each column i: what the calls for a column take
+#   prepared   how often SQLite made it ready again
+#   large      it holds a large value
+
+# Can the database be used?
+proc _ready(db) {
+    if db._at == 0 { raise("ValueError", "sqlite: the database is closed") }
+    if db._copied or getpid() != db._pid {
+        db._copied := true
+        raise("ValueError", "sqlite: this program is a copy, and what the original has open cannot be used in it. Open the database again")
+    }
+    if db._lost != none { raise("DatabaseError", "sqlite: the transaction is over, " + db._lost) }
+}
+
+# The statement for a text, ready to run. Those that were used are kept. New ones
+# go to _new. When that is full it takes the place of _old, and what was not used
+# since the last time goes away.
+proc _take(db, sql) {
+    _ready(db)
+    alloc it := none
+    if has_key(db._new, sql) {
+        it := db._new[sql]
+    } elif has_key(db._old, sql) {
+        it := db._old[sql]
+        dict_delete(db._old, sql)
+        _keep(db, it)
+    }
+    if it == none or it.busy {
+        alloc another := it != none or length(sql) > _KEEP_LENGTH
+        it := _prepare(db, sql)
+        if another { it.closed := true } else { _keep(db, it) }
+    }
+    it.busy := true
+    return it
+}
+
+proc _keep(db, it) {
+    if length(db._new) >= _KEEP {
+        for _, gone in db._old {
+            gone.closed := true
+            if not gone.busy { _finalize(db, gone) }
+        }
+        db._old := db._new
+        db._new := {}
+    }
+    db._new[it.sql] := it
+}
+
+# After it was used, whatever happened.
+proc _give(db, it) {
+    it.busy := false
+    if db._at == 0 or db._copied { return none }
+    if it.closed { return _finalize(db, it) }
+    ffi_call(db._calls.reset, "i32:ptr", [it.at])
+    if it.large {
+        ffi_call(db._calls.clear_bindings, "i32:ptr", [it.at])
+        it.large := false
+    }
+    return none
+}
+
+proc _finalize(db, it) {
+    alloc at := it.at
+    it.at := 0
+    if at != 0 and db._at != 0 and not db._copied and getpid() == db._pid { ffi_call(db._calls.finalize, "i32:ptr", [at]) }
+    return none
+}
+
+# The text of a statement in memory of C, behind room for two addresses.
+proc _text_for(sql, call) {
+    if str_find(sql, "\0") >= 0 { raise("ValueError", f"sqlite.{call}: a statement cannot have a zero character in it") }
+    alloc text := ffi_alloc(length(string_bytes(sql)) + 17)
+    ffi_write(text, "cstr", 16, sql)
+    return text
+}
+
+proc _prepare(db, sql) {
+    alloc calls := db._calls
+    alloc text := _text_for(sql, "prepare")
+    alloc at := 0
+    alloc more := false
+    try {
+        alloc code := ffi_call(calls.prepare_v2, "i32:ptr,ptr,i32,ptr,ptr", [db._at, text + 16, -1, text, text + 8])
+        if code != 0 { _fail(db, code, sql, true) }
+        at := ffi_read(text, "ptr", 0)
+        alloc rest := ffi_read(text, "ptr", 8)
+        # Blanks, comments and more ; may follow, but no statement.
+        loop at != 0 and not more and ffi_read(rest, "u8", 0) != 0 {
+            code := ffi_call(calls.prepare_v2, "i32:ptr,ptr,i32,ptr,ptr", [db._at, rest, -1, text, text + 8])
+            alloc second := ffi_read(text, "ptr", 0)
+            if second != 0 { ffi_call(calls.finalize, "i32:ptr", [second]) }
+            more := code != 0 or second != 0
+            rest := ffi_read(text, "ptr", 8)
+        }
+    } finally { ffi_free(text) }
+    if at == 0 { raise("ValueError", "sqlite: there is no statement in this text") }
+    if more {
+        ffi_call(calls.finalize, "i32:ptr", [at])
+        raise("ValueError", "sqlite: more than one statement at once: script() is for that")
+    }
+    alloc count := ffi_call(calls.bind_parameter_count, "i32:ptr", [at])
+    alloc reads := ffi_call(calls.stmt_readonly, "i32:ptr", [at]) != 0
+    alloc it := {
+        at: at,
+        sql: sql,
+        busy: false,
+        closed: false,
+        count: count,
+        wants: none,
+        reads: reads,
+        counts: not reads and _changes_rows(sql),
+        ends: reads and ffi_call(calls.column_count, "i32:ptr", [at]) == 0,
+        names: none,
+        keys: none,
+        cells: none,
+        prepared: 0,
+        large: false
+    }
+    if count > 0 { it.wants := _wanted(calls, at, count) }
+    return it
+}
+
+# The names of the values, or none for ? and ?1. For a statement with both the
+# list has "" in it.
+proc _wanted(calls, at, count) {
+    alloc names := []
+    alloc named := false
+    for i in 1..=count {
+        alloc name := ffi_call(calls.bind_parameter_name, "str:ptr,i32", [at, i])
+        name := name == none or name[0] == "?" ? "" : name[1:]
+        append(names, name)
+        named := named or name != ""
+    }
+    return named ? names : none
+}
+
+# Is it an INSERT, UPDATE or DELETE? Only asked about one that writes.
+proc _changes_rows(sql) {
+    alloc b: Bytes := string_bytes(sql)
+    alloc n := length(b)
+    alloc i := 0
+    loop i < n {
+        if b[i] == 45 {                                    # -- to the end of the line
+            loop i < n and b[i] != 10 { i += 1 }
+        } elif b[i] == 47 {                                # /* */
+            i += 2
+            loop i + 1 < n and not (b[i] == 42 and b[i + 1] == 47) { i += 1 }
+            i += 2
+        } elif b[i] | 32 >= 97 and b[i] | 32 <= 122 {
+            break
+        } else { i += 1 }
+    }
+    alloc word := ""
+    loop i < n and b[i] | 32 >= 97 and b[i] | 32 <= 122 and length(word) < 8 {
+        word += chr(b[i] | 32)
+        i += 1
+    }
+    return word in ["insert", "update", "delete", "replace", "with"]
+}
+
+# --- Values in ----------------------------------------------------------------
+
+proc _bind(db, it, values) {
+    if type_of(values) == 6 { values := _by_name(it, values) } elif it.wants != none {
+        raise("ValueError", f"sqlite: the values of this statement have names ({list_join(it.wants, ", ")}). Give them as a dict")
+    }
+    if length(values) != it.count { raise("ValueError", f"sqlite: the statement wants {it.count} values, and there are {length(values)}") }
+    alloc calls := db._calls
+    alloc at := it.at
+    for i, v in values {
+        alloc kind := type_of(v)
+        alloc code := 0
+        if kind == 2 {
+            code := ffi_call(calls.bind_int64, "i32:ptr,i32,i64", [at, i + 1, v])
+        } elif kind == 4 {
+            alloc text := string_bytes(v)
+            alloc size := length(text)
+            if size > 1000 { it.large := true }
+            # -1 lets SQLite make a copy.
+            if size == 0 {
+                code := ffi_call(calls.bind_text, "i32:ptr,i32,str,i32,ptr", [at, i + 1, "", 0, -1])
+            } elif size > _LARGEST {
+                _fail_with(db, 18, "string or blob too big", it.sql, none, none)
+            } else { code := ffi_call(calls.bind_text, "i32:ptr,i32,ptr,i32,ptr", [at, i + 1, text, size, -1]) }
+        } elif kind == 3 {
+            if v != v { raise("ValueError", f"sqlite: value {i + 1} is NaN, which SQLite cannot store") }
+            code := ffi_call(calls.bind_double, "i32:ptr,i32,f64", [at, i + 1, v])
+        } elif kind == 0 {
+            code := ffi_call(calls.bind_null, "i32:ptr,i32", [at, i + 1])
+        } elif kind == 1 {
+            code := ffi_call(calls.bind_int64, "i32:ptr,i32,i64", [at, i + 1, v ? 1 : 0])
+        } else {
+            alloc blob := _bytes_or_none(v)
+            if blob == none {
+                alloc what := kind == 5 ? "a list that is no byte list" : (kind == 6 ? "a dict" : "a proc")
+                raise("TypeError", f"sqlite: value {i + 1} is {what}, and there is no such kind in SQLite")
+            }
+            alloc size := length(blob)
+            if size > 1000 { it.large := true }
+            if size == 0 {
+                code := ffi_call(calls.bind_zeroblob, "i32:ptr,i32,i32", [at, i + 1, 0])
+            } elif size > _LARGEST {
+                _fail_with(db, 18, "string or blob too big", it.sql, none, none)
+            } else { code := ffi_call(calls.bind_blob, "i32:ptr,i32,ptr,i32,ptr", [at, i + 1, blob, size, -1]) }
+        }
+        if code != 0 { _fail(db, code, it.sql, false) }
+    }
+}
+
+proc _bytes_or_none(v) {
+    if type_of(v) != 5 { return none }
+    try {
+        alloc b: Bytes := v
+        return b
+    } except _: TypeError { return none }
+}
+
+# The values of a dict in the order in which the statement wants them.
+proc _by_name(it, values) {
+    alloc wants := it.wants ?? []
+    if it.count > 0 and it.wants == none { raise("ValueError", "sqlite: the values of this statement have no names. Give them as a list") }
+    alloc out := []
+    alloc used := {}
+    for name in wants {
+        if name == "" { raise("ValueError", "sqlite: some values of this statement have a name and some have none") }
+        if not has_key(values, name) { raise("ValueError", f"sqlite: there is no value for '{name}'") }
+        used[name] := true
+        append(out, values[name])
+    }
+    if length(values) != length(used) {
+        for name in values {
+            if not has_key(used, name) { raise("ValueError", f"sqlite: there is a value for '{name}', which is not in the statement") }
+        }
+    }
+    return out
+}
+
+# --- Rows out -----------------------------------------------------------------
+
+# SQLite makes a statement ready again when a table has changed since, and then
+# "SELECT *" can have other columns. It does so in the first step: this is called
+# after that.
+proc _name_columns(db, it) {
+    alloc calls := db._calls
+    alloc at := it.at
+    alloc prepared := 0
+    if it.names != none and calls.number >= 3020000 {
+        prepared := ffi_call(calls.stmt_status, "i32:ptr,i32,i32", [at, 5, 0])
+        if prepared == it.prepared { return none }
+    }
+    alloc n := ffi_call(calls.column_count, "i32:ptr", [at])
+    alloc cells := [[at, i] for i in 0..n]
+    alloc names := [ffi_call(calls.column_name, "str:ptr,i32", cell) ?? "" for cell in cells]
+    alloc seen := {}
+    alloc keys := []
+    for name in names { seen[name] := 0 }
+    alloc first := {}
+    for name in names {
+        alloc key := name
+        if has_key(first, name) {
+            loop has_key(seen, key) {
+                seen[name] += 1
+                key := name + ":" + seen[name]
+            }
+            seen[key] := 0
+        }
+        first[key] := true
+        append(keys, key)
+    }
+    it.names := names
+    it.keys := keys
+    it.cells := cells
+    it.prepared := prepared
+    return none
+}
+
+proc _cell(db, cell) {
+    alloc calls := db._calls
+    alloc kind := ffi_call(calls.column_type, "i32:ptr,i32", cell)
+    if kind == 1 { return ffi_call(calls.column_int64, "i64:ptr,i32", cell) }
+    if kind == 3 {
+        alloc from := ffi_call(calls.column_text, "ptr:ptr,i32", cell)
+        if from == 0 { _fail(db, 7, none, false) }
+        alloc size := ffi_call(calls.column_bytes, "i32:ptr,i32", cell)
+        return size == 0 ? "" : bytes_to_string(_bytes_at(from, size))
+    }
+    if kind == 5 { return none }
+    if kind == 2 { return ffi_call(calls.column_double, "f64:ptr,i32", cell) }
+    alloc from := ffi_call(calls.column_blob, "ptr:ptr,i32", cell)
+    alloc size := ffi_call(calls.column_bytes, "i32:ptr,i32", cell)
+    return from == 0 ? to_bytes([]) : _bytes_at(from, size)
+}
+
+proc _bytes_at(from, size) {
+    if size <= _PIECE { return ffi_read(from, size, 0) }
+    alloc out := bytes_repeat(0, size)
+    alloc done := 0
+    loop done < size {
+        alloc n := size - done < _PIECE ? size - done : _PIECE
+        bytes_copy(ffi_read(from, n, done), 0, out, done, n)
+        done += n
+    }
+    return out
+}
+
+proc _row(db, it, as_list) {
+    if as_list { return [_cell(db, cell) for cell in it.cells] }
+    alloc row := {}
+    alloc keys := it.keys
+    for i, cell in it.cells { row[keys[i]] := _cell(db, cell) }
+    return row
+}
+
+# One step: true when there is a row, false at the end.
+proc _step(db, it) {
+    alloc code := ffi_call(db._calls.step, "i32:ptr", [it.at])
+    if code == _ROW { return true }
+    if code != _DONE { _fail(db, code, it.sql, false) }
+    if it.ends { _look_for_end(db) }
+    return false
+}
+
+proc _all(db, it, values, as_list) {
+    _bind(db, it, values)
+    alloc out := []
+    if not _step(db, it) { return out }
+    _name_columns(db, it)
+    append(out, _row(db, it, as_list))
+    loop _step(db, it) { append(out, _row(db, it, as_list)) }
+    return out
+}
+
+proc _first(db, it, values, only_value) {
+    _bind(db, it, values)
+    if not _step(db, it) { return none }
+    alloc out := none
+    if only_value { out := _cell(db, [it.at, 0]) } else {
+        _name_columns(db, it)
+        out := _row(db, it, false)
+    }
+    # INSERT ... RETURNING is only done when it has come to its end.
+    if not it.reads { loop _step(db, it) { } }
+    return out
+}
+
+proc _each(db, it, values, work) {
+    _bind(db, it, values)
+    alloc first := true
+    loop _step(db, it) {
+        if first { _name_columns(db, it) }
+        first := false
+        work(_row(db, it, false))
+        _ready(db)
+    }
+}
+
+proc _run(db, it, values) {
+    _bind(db, it, values)
+    loop _step(db, it) { }
+    return it.counts ? _changes(db) : 0
+}
+
+proc _changes(db) {
+    if db._calls.changes64 != 0 { return ffi_call(db._calls.changes64, "i64:ptr", [db._at]) }
+    return ffi_call(db._calls.changes, "i32:ptr", [db._at])
+}
+
+# In transaction(): is it still there? Without it each statement would be done
+# for good, one by one.
+proc _look_for_end(db) {
+    if db._depth > 0 and db._lost == none and ffi_call(db._calls.get_autocommit, "i32:ptr", [db._at]) != 0 {
+        db._lost := "there was a COMMIT or ROLLBACK in it"
+    }
+}
+
+# --- Errors -------------------------------------------------------------------
+
+# Raise what SQLite just said. `placed`: it is about the text of the statement.
+proc _fail(db, code, sql, placed) {
+    alloc calls := db._calls
+    alloc message := _message(calls, db._at)
+    alloc place := none
+    if placed and calls.error_offset != 0 {
+        alloc offset := ffi_call(calls.error_offset, "i32:ptr", [db._at])
+        if offset >= 0 { place := length(bytes_to_string(string_bytes(sql)[:offset])) }
+    }
+    if db._depth > 0 and db._lost == none and ffi_call(calls.get_autocommit, "i32:ptr", [db._at]) != 0 {
+        db._lost := "SQLite has undone it after an error: " + message
+    }
+    _fail_with(db, code, message, sql, place, none)
+}
+
+proc _fail_with(db, code, message, sql, place, call) {
+    alloc about := _about(code, message)
+    db.last_error := {
+        code: code,
+        name: _code_name(code),
+        message: message,
+        table: about.table,
+        column: length(about.columns) == 1 ? about.columns[0] : none,
+        columns: about.columns,
+        constraint: about.constraint,
+        sql: sql,
+        place: place
+    }
+    alloc text := call == none ? "sqlite: " : f"sqlite.{call}: "
+    raise(_kind_of(code), text + message + (place == none ? "" : f" (character {place + 1} of the statement)"))
+}
+
+# 19: SQLITE_CONSTRAINT, 5: SQLITE_BUSY, 262: SQLITE_LOCKED_SHAREDCACHE. Another
+# SQLITE_LOCKED is this program's own doing, such as DROP TABLE in an each() over
+# the table, and trying again does not help.
+proc _kind_of(code) {
+    if code & 255 == 19 { return "DatabaseError.Constraint" }
+    return code & 255 == 5 or code == 262 ? "DatabaseError.Busy" : "DatabaseError"
+}
+
+# SQLite says only that it cannot open a file. Whether it is there can be seen.
+proc _no_file(path, create) {
+    if file_exists(path) { return "FileError" }
+    alloc folder := path
+    loop length(folder) > 0 and folder[length(folder) - 1] != "/" and folder[length(folder) - 1] != "\\" { folder := folder[:length(folder) - 1] }
+    return not create or folder != "" and not file_exists(folder) ? "FileError.NotFound" : "FileError"
+}
+
+# What the message about a broken rule names. SQLite says it only there:
+#
+#   UNIQUE constraint failed: users.name, users.city
+#   CHECK constraint failed: positive
+#   cannot store TEXT value in INTEGER column users.age
+proc _about(code, message) {
+    alloc out := {table: none, columns: [], constraint: none}
+    alloc rule := " constraint failed: "
+    alloc at := str_find(message, rule)
+    if code == 275 {
+        if at >= 0 { out.constraint := message[at + length(rule):] }
+        return out
+    }
+    alloc rest := ""
+    if code in [1299, 1555, 2067, 2579] and at >= 0 {
+        rest := message[at + length(rule):]
+        if rest[:7] == "index '" {
+            out.constraint := rest[7:length(rest) - 1]
+            return out
+        }
+    } elif code == 3091 {
+        at := str_find(message, " column ")
+        if at >= 0 { rest := message[at + 8:] }
+    }
+    # A name can have a point or a comma in it, and nobody marks that. Then none
+    # is better than a wrong one.
+    loop length(rest) > 0 {
+        alloc comma := str_find(rest, ", ")
+        alloc one := comma < 0 ? rest : rest[:comma]
+        rest := comma < 0 ? "" : rest[comma + 2:]
+        alloc point := str_find(one, ".")
+        if point < 0 or str_find(one, ".", point + 1) >= 0 or out.table != none and out.table != one[:point] {
+            return {table: none, columns: [], constraint: none}
+        }
+        out.table := one[:point]
+        append(out.columns, one[point + 1:])
+    }
+    return out
+}
+
+# The name of a code: the low 8 bits are the kind of error, the others say more.
+proc _code_name(code) {
+    alloc basic := ["OK", "ERROR", "INTERNAL", "PERM", "ABORT", "BUSY", "LOCKED", "NOMEM", "READONLY", "INTERRUPT", "IOERR", "CORRUPT", "NOTFOUND", "FULL", "CANTOPEN", "PROTOCOL", "EMPTY", "SCHEMA", "TOOBIG", "CONSTRAINT", "MISMATCH", "MISUSE", "NOLFS", "AUTH", "FORMAT", "RANGE", "NOTADB", "NOTICE", "WARNING"]
+    alloc low := code & 255
+    if low >= length(basic) { return f"SQLITE_{code}" }
+    alloc more := {
+        ERROR: ["MISSING_COLLSEQ", "RETRY", "SNAPSHOT"],
+        ABORT: ["", "ROLLBACK"],
+        BUSY: ["RECOVERY", "SNAPSHOT", "TIMEOUT"],
+        LOCKED: ["SHAREDCACHE", "VTAB"],
+        READONLY: ["RECOVERY", "CANTLOCK", "ROLLBACK", "DBMOVED", "CANTINIT", "DIRECTORY"],
+        IOERR: ["READ", "SHORT_READ", "WRITE", "FSYNC", "DIR_FSYNC", "TRUNCATE", "FSTAT", "UNLOCK", "RDLOCK", "DELETE", "BLOCKED", "NOMEM", "ACCESS", "CHECKRESERVEDLOCK", "LOCK", "CLOSE", "DIR_CLOSE", "SHMOPEN", "SHMSIZE", "SHMLOCK", "SHMMAP", "SEEK", "DELETE_NOENT", "MMAP", "GETTEMPPATH", "CONVPATH", "VNODE", "AUTH", "BEGIN_ATOMIC", "COMMIT_ATOMIC", "ROLLBACK_ATOMIC", "DATA", "CORRUPTFS", "IN_PAGE"],
+        CORRUPT: ["VTAB", "SEQUENCE", "INDEX"],
+        CANTOPEN: ["NOTEMPDIR", "ISDIR", "FULLPATH", "CONVPATH", "DIRTYWAL", "SYMLINK"],
+        CONSTRAINT: ["CHECK", "COMMITHOOK", "FOREIGNKEY", "FUNCTION", "NOTNULL", "PRIMARYKEY", "TRIGGER", "UNIQUE", "VTAB", "ROWID", "PINNED", "DATATYPE"],
+        AUTH: ["USER"]
+    }
+    alloc name := basic[low]
+    alloc high := code >> 8
+    if high > 0 and has_key(more, name) and high <= length(more[name]) and more[name][high - 1] != "" {
+        return f"SQLITE_{name}_{more[name][high - 1]}"
+    }
+    return "SQLITE_" + name
+}

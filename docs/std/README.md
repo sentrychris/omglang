@@ -66,6 +66,12 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/html`](html.md) | HTML, read as a browser reads it. |
 | [`std/template`](template.md) | Texts with places to fill in, for web pages, mails and configuration files. |
 
+## Databases
+
+| Module | What it is for |
+| --- | --- |
+| [`std/sqlite`](sqlite.md) | Databases in one file each, with the SQLite of the system. |
+
 ## Windows
 
 | Module | What it is for |

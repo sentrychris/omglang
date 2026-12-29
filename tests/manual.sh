@@ -16,8 +16,8 @@ mkdir -p "$MANUAL_W"
 manual_doc() { "$OMG_NATIVE" tools/doc/omg-doc.omg "$@" 2>&1; }
 
 manual_std=$(ls std/*.omg)
-# std/ffi needs machine code or C.
-manual_others=$(printf '%s\n' $manual_std | grep -vxF std/ffi.omg)
+# std/ffi, and std/sqlite which is made of it, need machine code or C.
+manual_others=$(printf '%s\n' $manual_std | grep -vxF -e std/ffi.omg -e std/sqlite.omg)
 # Its examples start the commands of Unix, and JavaScript starts no programs.
 manual_js=$(printf '%s\n' $manual_others | grep -vxF std/process.omg)
 manual_here="$manual_std"
