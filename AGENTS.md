@@ -16,15 +16,23 @@ Nobody has to approve a design or a plan.
 
 1. Read [`STATUS.md`](STATUS.md) for what works and how well, and
    [`BACKLOG.md`](BACKLOG.md) for what to do next. Check open pull
-   requests: an item may be taken.
+   requests: an item may be taken. [`docs/HANDOFF.md`](docs/HANDOFF.md)
+   has what cost others the most time, and a page for each part.
 2. Take the first open item in a lane that no other thread is in. The
    lanes and their rules are at the top of the backlog.
-3. Build it, test it, and open a pull request. Say in its description
-   what changed for the records: a rating, a finished or new item, a
-   decision. Add a [decision record](docs/adr/README.md) when later work
-   has to live with your choice.
-4. Merge it once it is reviewed and CI is green, rebased on main. Then
-   take the next item.
+3. Build it and test it. Change your item's line in the backlog and the
+   page of your part in [`docs/handoff/`](docs/handoff/README.md) with
+   it. Add a [decision record](docs/adr/README.md) when later work has
+   to live with your choice.
+4. Open a pull request when it is finished, not before: every push takes
+   a dozen machines for half an hour. Say in its description what
+   changed for the changelog and the ratings in `STATUS.md`.
+5. **Pull requests go in by their number, lowest first.** When yours is
+   the lowest open one, rebase it on main, and merge it once somebody
+   has read it and CI is green on that version. Take the next free number
+   for a decision record at this last rebase. If it is the lowest and has
+   to wait, put `waits: ` before its title, and the next one may pass.
+   Then take the next item.
 
 Never claim more than you tested. Ask a person only for what an agent
 cannot do: secrets, money, accounts, real hardware, and steps outside
