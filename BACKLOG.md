@@ -38,13 +38,13 @@ What is being done in each lane, and what to take if nobody has it:
 | ---- | ---------- | ---------------------------- |
 | L | L37, then L46 | One thread at a time, so nothing until those are in |
 | K | K51, then K52 and K58 | The same. K30 is small and touches only the start from a BIOS |
-| D | The touchpad page (D2), Wi-Fi (K50) | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
+| D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
 | G | G52, G53, G54 | G55: the timers of pages in the browser go wrong when the clock is set |
-| I | The installer on real disks, I11 | I9 needs a person: no update can be published without a key |
+| I | | I13, pictures of programs in sources. I9 needs a person: no update can be published without a key |
 | T | T28: the browser runs what strangers write with all rights of the user | T30: a page with 50 pictures waits for each |
 
-**Numbers.** New items take the next free one: L49, K62, D7, G60, I14, T36, P2.
-Those below them that are not in this list are given out. New decisions: 45, or
+**Numbers.** New items take the next free one: L51, K62, D7, G60, I14, T36, P2.
+Those below them that are not in this list are given out. New decisions: 48, or
 the next free one when the pull request goes in.
 
 ## What only a person can do
@@ -78,7 +78,7 @@ the next free one when the pull request goes in.
 | K51 | M | taken | **Load, beside Linux.** stress-ng, fio and pgbench on OMG OS and on Linux in the same machine. The lists and runners are described in [kernel](docs/handoff/kernel.md); no run was made |
 | K52 | M | taken, after K51 | **Calls that Linux has and OMG OS not**: about 25 small ones ([list](docs/handoff/kernel.md)), extended attributes, `io_uring`, landlock, futexes with priority inheritance, seccomp filters that ask another program, times of reading |
 | K48 | M | open | **Deep idle states, the processor's frequency, keys for the brightness**, so that a notebook lasts longer. Only worth it with a real one. [The first laptop](docs/handoff/disks-and-devices.md#the-first-laptop) lost 6% of its battery in 8 minutes in which it did next to nothing |
-| K40 | L | taken, after I11; reading is finished | **Disks of other systems**: writing to them, unlocking BitLocker with the chip in the computer, btrfs over several disks, XFS, APFS |
+| K40 | L | taken; reading is finished | **Disks of other systems**: writing to them, unlocking BitLocker with the chip in the computer, btrfs over several disks, XFS, APFS |
 | K30 | S | open | **The screen at its own size, also from a BIOS.** Started from UEFI, OMG OS has the size that the screen says it has. Started from a BIOS it has 1024x768: there the size has to come from EDID through VBE |
 
 ### Drivers

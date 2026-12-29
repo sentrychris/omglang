@@ -97,7 +97,7 @@ machines. One handheld with an ARM processor has run it
 - **Done when** somebody who does not know the project has installed it
   from a published file, kept data on it, and updated it.
 
-*Items: I9, I11, K29. Done: I1 to I8, I10, K20, K21, K31, L16, T6: 0.2.0 is the
+*Items: I9, K29. Done: I1 to I8, I10 to I12, K20, K21, K31, L16, T6: 0.2.0 is the
 first release. Nobody who does not know the project has installed it yet.*
 
 ## The language, alongside
@@ -111,7 +111,7 @@ These serve every milestone and wait for none.
 | Safe | Optional types, also in `std/`; names and kinds of values checked before running; `bin/` that anybody can check | Types in the toolchain and `tools/lib` (L37) | |
 | Low level | Raw mode with named layouts | The kernel uses them throughout | One language from kernel to application |
 | Fast | `omg foo.omg` runs machine code, on x86-64 and 64-bit ARM; programs without what they do not use; the compiler knows what variables hold; work on all processors | | |
-| Shared | 22 modules, packages | Installing for everybody (I11) | |
+| Shared | 22 modules, packages, installing for everybody | | |
 
 ## Not planned
 
