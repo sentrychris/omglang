@@ -1,0 +1,298 @@
+;;;omg
+# tools/os/check/rescue.omg on disks that are damaged in many ways. Each time a filesystem with
+# some files is made, in many steps, so that older blocks lie around. Then something is
+# damaged: blocks that nobody can read or that have something else in them, or entries of
+# the tree that say what is not so, with checksums that are right. Afterwards the disk has
+# to be whole, everything that was not damaged has to be there, and no file may have other
+# contents than before unless rescue.omg says so. Run by tests/os.sh.
+#
+#   omgfs-rescue <first seed> <how many>
+#   omgfs-rescue <first seed> <how many> <start of a path>
+#                               leaves each disk that is all whole again in a file, whose name
+#                               goes on with its number and .img, for the kernel's code
+
+import "std/list" as list
+import "../../../tools/os/omgfs.omg" as fs
+import "../../../tools/os/check/rescue.omg" as rescue
+
+alloc OFF := 1024
+alloc seed := 1
+alloc failures := 0
+alloc now := ""
+
+proc pick(n) {
+    seed := (seed * 1103515245 + 12345) & 0x7FFF_FFFF
+    return (seed >> 8) % n
+}
+
+proc wrong(text) {
+    failures += 1
+    if failures <= 20 { emit f"FAIL {now}: {text}" }
+    return none
+}
+
+# A disk in memory, some of whose blocks cannot be read: until they are written.
+proc disk_of(img, unreadable) {
+    return {
+        size: length(img),
+        read: proc(at, n) {
+            if length(unreadable) > 0 {
+                for b in (at - OFF) // 4096..(at - OFF + n + 4095) // 4096 { if b in unreadable { panic("the disk cannot read this") } }
+            }
+            return img[at:at + n]
+        },
+        write: proc(at, b) {
+            if length(unreadable) > 0 {
+                for i in (at - OFF) // 4096..(at - OFF + length(b)) // 4096 { if i in unreadable { dict_delete(unreadable, i) } }
+            }
+            bytes_copy(b, 0, img, at, length(b))
+        },
+    }
+}
+
+proc contents(size) {
+    alloc b := bytes_repeat(pick(256), size)
+    loop size > 8 {
+        # No two blocks are the same.
+        fs.put32(b, size - 8, pick(1 << 22))
+        size -= 4096
+    }
+    return b
+}
+
+# Files, directories and links, with a few names for some: [volume, {path: contents}].
+proc some_files(img, blocks) {
+    alloc v := fs.format(img, OFF, blocks, 1000, to_bytes([pick(256) for i in 0..24]))
+    alloc model := {}
+    alloc dirs := [""]
+    for i in 0..5 { append(dirs, f"{dirs[pick(length(dirs))]}/d{i}") }
+    for i in 1..length(dirs) { fs.need_dir(v, dirs[i], 1000) }
+    for step in 0..40 + pick(150) {
+        alloc path := f"{dirs[pick(length(dirs))]}/f{pick(60)}"
+        alloc what := pick(10)
+        if path in model and what < 3 {
+            fs.remove(v, path)
+            dict_delete(model, path)
+        } elif path in model and model[path].link { continue } elif path not in model and what == 3 {
+            fs.link(v, path, f"../to{step}", 1000 + step)
+            model[path] := {data: string_bytes(f"../to{step}"), link: true}
+        } elif path not in model and what == 4 and length(model) > 0 {
+            alloc other := [k for k in model][pick(length(model))]
+            fs.add_name(v, fs.find(v, other), path, 1000 + step)
+            model[path] := model[other]
+        } else {
+            alloc size := pick(3) == 0 ? pick(1500) : pick(60000)
+            alloc data := contents(size)
+            fs.write(v, path, data, 1000 + step)
+            if path in model { model[path].data := data } else { model[path] := {data: data, link: false} }
+        }
+        if pick(4) == 0 { fs.commit(v) }
+    }
+    fs.commit(v)
+    return [v, model]
+}
+
+# --- damage -----------------------------------------------------------------------
+
+# Something else is in a block, or the disk cannot read it.
+proc hurt(v, img, unreadable, block) {
+    alloc at := OFF + block * 4096
+    alloc how := pick(4)
+    if how == 0 {
+        unreadable[block] := 1
+    } elif how == 1 {
+        bytes_copy(bytes_repeat(0, 4096), 0, img, at, 4096)
+    } elif how == 2 {
+        img[at + pick(4096)] ^= 1 << pick(8)
+    } else {
+        # A write went to the wrong place.
+        bytes_copy(img[OFF + pick(v.blocks) * 4096:], 0, img, at, 4096)
+    }
+    return none
+}
+
+# Entries of the tree that are wrong, with everything around them as it should be.
+proc lie(v, img, n) {
+    alloc items := fs._items(v)
+    for round in 0..n {
+        alloc i := pick(length(items))
+        alloc how := pick(6)
+        alloc b := items[i][2]
+        if how == 0 {
+            items := items[:i] + items[i + 1:]
+        } elif how == 1 and length(b) > 0 {
+            b[pick(length(b))] := pick(256)
+        } elif how == 2 {
+            items[i] := [items[pick(length(items))][0], items[i][1], b]
+        } elif how == 3 {
+            # The same as another of its kind.
+            alloc k := pick(length(items))
+            loop items[k][1] >> 56 != items[i][1] >> 56 { k := pick(length(items)) }
+            items[i] := [items[i][0], items[i][1], to_bytes(items[k][2])]
+        } elif how == 4 {
+            alloc k := pick(length(items))
+            alloc one := items[i]
+            items[i] := items[k]
+            items[k] := one
+        } elif length(b) > 0 {
+            b[0] := (b[0] + 1) & 255
+        }
+        if length(items) == 0 { return none }
+    }
+    if pick(2) == 0 {
+        items := list.sort_by(items, proc(a, b) { return a[0] != b[0] ? a[0] - b[0] : (a[1] < b[1] ? -1 : (a[1] > b[1] ? 1 : 0)) })
+    }
+    # As commit() does it.
+    alloc root := fs._write_tree(v, items)
+    fs._settle(v)
+    alloc st := to_bytes(v.state)
+    fs.put64(st, 24, root[0])
+    fs.put32(st, 32, root[1])
+    fs.put32(st, 36, root[2])
+    fs.put32(st, 4092, 0)
+    fs.put32(st, 4092, fs.crc32c(st, 0, 4096))
+    bytes_copy(st, 0, img, OFF + (1 + (v.serial & 1)) * 4096, 4096)
+    return none
+}
+
+# --- a run ------------------------------------------------------------------------
+
+proc open_all(disk, room) { return fs.open_in(disk, OFF, room) }
+
+proc run(number, keep) {
+    seed := number * 7919 + 1
+    alloc blocks := 1200 + pick(1000)
+    alloc img := bytes_repeat(0, OFF + blocks * 4096)
+    alloc [v, model] := some_files(img, blocks)
+    v := fs.open(img, OFF)
+    alloc unreadable := {}
+    alloc kind := pick(9)
+    now := f"{number}, kind {kind}"
+    if kind == 0 {
+        # The first block, a state, descriptors, bits, or the copy.
+        for i in 0..1 + pick(2) { hurt(v, img, unreadable, [0, 1, 2, 16, 17, 18, 19, blocks - 1][pick(8)]) }
+    } elif kind < 3 {
+        # Blocks of the tree.
+        for i in 0..kind { hurt(v, img, unreadable, v.tree[pick(length(v.tree))][0]) }
+    } elif kind == 3 {
+        # The root of the tree.
+        hurt(v, img, unreadable, fs.get64(v.state, 24))
+    } elif kind == 4 {
+        # Contents of a file.
+        alloc all := [f for f in fs.numbers(v) if length(v.files[f].runs) > 0]
+        if length(all) > 0 {
+            alloc file := all[pick(length(all))]
+            alloc runs := v.files[file].runs
+            hurt(v, img, unreadable, runs[pick(length(runs))][1])
+        }
+    } elif kind == 5 {
+        # Anywhere.
+        for i in 0..pick(60) { hurt(v, img, unreadable, 1 + pick(blocks - 2)) }
+    } elif kind < 8 {
+        lie(v, img, kind == 6 ? 1 : 1 + pick(12))
+    } else {
+        # Nearly everything about files, and both states.
+        for run in v.tree { if pick(3) > 0 { hurt(v, img, unreadable, run[0]) } }
+        for i in 1..3 { hurt(v, img, unreadable, i) }
+    }
+    alloc disk := disk_of(img, unreadable)
+    # Without the first block and its copy nothing can be read, and without both nobody can say
+    # that this was one.
+    try { fs._front(disk, OFF, blocks * 4096) } except e {
+        if kind == 0 or kind == 5 { return none }
+        wrong(e)
+    }
+    # Both say that something is damaged, or neither does.
+    alloc said_wrong := []
+    try {
+        alloc u := open_all(disk, blocks * 4096)
+        said_wrong := fs.check(u) + fs.check_contents(u)
+        if u.older { append(said_wrong, "older") }
+    } except e { said_wrong := [e] }
+    alloc r := rescue.look(disk, OFF, blocks * 4096, true, 5000, proc(what, done, all) { return none })
+    alloc said := {}
+    for file in rescue._here(r, r.damaged) + r.older + r.nameless { said[file] := 1 }
+    alloc older := length(r.older) > 0 or r.before
+    alloc moved := length(r.homeless)
+    alloc damaged := length(r.damaged)
+    alloc was_whole := rescue.is_whole(r)
+    if was_whole != (length(said_wrong) == 0) { wrong(f"check() says {said_wrong[:3]}, and {r.notes} {length(r.nowhere)} {length(r.homeless)} is found") }
+    rescue.write(r, "")
+    if keep != "" and damaged == 0 and length(model) > 30 { save(f"{keep}{number}.img", img[OFF:]) }
+
+    # Now it is whole.
+    alloc w := open_all(disk, blocks * 4096)
+    for line in fs.check(w) { wrong(line) }
+    alloc bad := {}
+    for line in fs.check_contents(w) {
+        if str_find(line, " is damaged") < 0 { wrong(line) } else { bad[fs.find(w, line[:str_find(line, " is damaged")])] := 1 }
+    }
+    if (length(bad) > 0) != (damaged > 0) { wrong(f"{length(bad)} files are damaged, and it says {damaged}") }
+    if fs.is_marked(w) != (damaged > 0) { wrong("the mark for damage") }
+    alloc again := rescue.look(disk, OFF, blocks * 4096, true, 5000, proc(what, done, all) { return none })
+    if length(again.notes) + length(again.nowhere) + length(again.homeless) + length(again.renamed) + length(again.nameless) > 0 {
+        wrong(f"there is still something: {again.notes} {again.nowhere} {length(again.homeless)}")
+    }
+
+    # Every file is there, and what it was.
+    alloc same := 0
+    alloc lost := 0
+    alloc whole := (kind == 0 or kind == 4) and not r.before
+    for path in model {
+        alloc file := fs.find(w, path)
+        if file < 0 {
+            lost += 1
+            if whole { wrong(f"{path} is lost") }
+            continue
+        }
+        if file in bad { continue }
+        if fs.size(w, file) > 1_000_000 { continue }     # kinds 6 and 7
+        alloc data := fs.read(w, file)
+        if data == model[path].data {
+            same += 1
+        } elif file in said == false and kind != 6 and kind != 7 and not r.before {
+            wrong(f"{path} has other contents, and nobody says so: {length(data)} bytes, not {length(model[path].data)}")
+        }
+    }
+    if kind == 4 and length(bad) > 1 { wrong(f"{length(bad)} files are damaged by one block") }
+    if whole and not r.before and (moved > 0 or older) { wrong("files have moved") }
+    # A file in there now that was in none of the places before has a new one in /lost+found.
+    for [path, file] in fs.all_names(w) {
+        if path in model or path[:11] == "/lost+found" or fs.kind(w, file) == fs.DIR { continue }
+        if kind == 6 or kind == 7 or older { continue }
+        wrong(f"{path} was not there")
+    }
+    count.runs += 1
+    count.files += length(model)
+    count.same += same
+    count.lost += lost
+    count.moved += moved
+    count.whole += was_whole
+    if length(model) > 0 {
+        alloc k := f"{kind}"
+        if k not in count.kinds { count.kinds[k] := [0, 0, 0] }
+        alloc c := count.kinds[k]
+        c[0] += length(model)
+        c[1] += same
+        c[2] += lost
+    }
+    return none
+}
+
+alloc count := {runs: 0, files: 0, same: 0, lost: 0, moved: 0, whole: 0, kinds: {}}
+
+proc save(path, bytes) {
+    alloc h := file_open(path, "wb")
+    file_write(h, bytes)
+    file_close(h)
+    return none
+}
+
+alloc first := int(args[1])
+for i in first..first + int(args[2]) { run(i, length(args) > 3 ? args[3] : "") }
+emit f"{count.runs} disks, {count.whole} of them whole all the same. {count.files} files: {count.same} as before, {count.lost} not in their place, {count.moved} without a name"
+if env_get("RESCUE_KINDS") != none {
+    for k in list.sort([k for k in count.kinds]) { emit f"kind {k}: {count.kinds[k][0]} files, {count.kinds[k][1]} as before, {count.kinds[k][2]} not in their place" }
+}
+if failures > 0 { exit(1) }
+emit "omgfs-rescue ok"

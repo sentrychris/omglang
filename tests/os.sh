@@ -993,6 +993,8 @@ for program in files few tree; do
 done
 build_out=$("$OMG_NATIVE" --build tests/fixtures/os/omgfs-rules.omg "$FILES_W/rules" 2>&1)
 is_executable "$FILES_W/rules" || { files_built=0; fail "omgfs-rules.omg builds" "$build_out"; }
+build_out=$("$OMG_NATIVE" --build tests/fixtures/os/omgfs-rescue.omg "$FILES_W/rescue" 2>&1)
+is_executable "$FILES_W/rescue" || { files_built=0; fail "omgfs-rescue.omg builds" "$build_out"; }
 assert_eq "few hashes and small blocks are really that" "4" \
     "$(grep -c -e '^alloc HASH_MASK := 0x1F$' -e '^alloc CHUNK_SHIFT := 2$' -e '^alloc CHUNK_BLOCKS := 4$' -e '^alloc CHILDREN_MOST := 10$' "$FILES_W/few.omg")"
 if [ "$files_built" = 0 ]; then
@@ -1001,6 +1003,7 @@ elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
     pass "the filesystem's tests build (not run here)"
     files_out=$("$FILES_W/rules" 2>&1)
     assert_contains "images hold what a model holds: writing, overwriting, removing, links" "omgfs ok" "$files_out"
+    assert_contains "damaged disks are whole after a repair, with everything that was not damaged" "omgfs-rescue ok" "$("$FILES_W/rescue" 1 60 2>&1)"
 else
     files_out=$(tests/os/files.sh "$FILES_W" 2>&1)
     assert_contains "thousands of random changes, and all is as in the model" "ok random changes" "$files_out"
@@ -1014,6 +1017,8 @@ else
     assert_contains "sizes, holes, links, full and damaged disks, other versions" "ok special cases" "$files_out"
     assert_contains "images hold what a model holds: writing, overwriting, removing, links" "ok outside of the kernel" "$files_out"
     assert_contains "the kernel and the tools read each other's disks" "ok both read the same" "$files_out"
+    assert_contains "damaged disks are whole after a repair, with everything that was not damaged" "ok repaired disks" "$files_out"
+    assert_contains "and the kernel reads on them what the tools read" "ok both read the same on repaired disks" "$files_out"
 fi
 
 # What measures it also runs on Linux, and stays in order that way.
