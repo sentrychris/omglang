@@ -1,6 +1,6 @@
 # OMG Pictures
 
-Shows PNG, JPEG, GIF and WebP files, one after another.
+Shows PNG, JPEG, GIF, WebP and AVIF files, one after another.
 
 ```sh
 bin/omg --build tools/apps/pictures/pictures.omg omg-pictures
@@ -76,10 +76,10 @@ window of 1000 x 640 at any size.
 
 ## Limits
 
-- No AVIF, BMP, TIFF or SVG files, and no more than 40 million pixels.
-- An animated WebP shows its first picture only.
+- No BMP, TIFF or SVG files, and no more than 40 million pixels, 50 million in AVIF files.
+- An animated WebP shows its first picture only, and an AVIF file with a film the one that stands for it.
 - Colours are shown as they are in the file: profiles are not looked at,
-  except in HEIC files.
+  except in AVIF and HEIC files.
 - JPEG files are only read. Copies are PNG files, which are larger for
   photos.
 - "Only the picture" fills the window, not the screen. The window can be
