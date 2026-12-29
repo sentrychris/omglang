@@ -159,7 +159,12 @@ size)` takes them back by size, so no block carries a header. Small classes are 
 more is mapped and unmapped on its own, up to a sixteenth larger than
 asked for. On Windows the runtime chooses the addresses itself, from a random
 one between 16 and 24 TiB on, so that a copy of the program finds them free
-([decision 71](adr/0071-copies-on-windows.md)).
+([decision 71](adr/0071-copies-on-windows.md)). A program that asks for as much as it has just given back, such
+as for a picture that it makes again and again, keeps blocks of that size
+from then on (`rt_big_free`). On Linux a list of 1 MiB or more grows without
+being copied, because the system moves its pages (`rt_regrow`), and memory
+for 4 MiB or more is asked for in large pages (`os_heap`), but not for byte lists
+(`rt_alloc_bytes`).
 
 Memory is reclaimed by reference counting, strings included. A value
 in a variable or on the operand stack owns one count; moving a value
