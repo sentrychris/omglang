@@ -10,7 +10,7 @@ set -u
 source "$(dirname "$0")/lib.sh" 2>/dev/null || source "tests/lib.sh"
 require_native_toolchain
 
-section "USB: files of cameras and phones"
+section "USB: files of cameras and phones, pictures of webcams"
 
 if [ "$(omg_default_target)" != "linux-x64" ]; then
     echo "  (skipped: that needs Linux on x86-64)"
@@ -50,6 +50,21 @@ for kind in "${usb_kinds[@]}"; do
 done
 wait
 for kind in "${usb_kinds[@]}"; do assert_eq "every question to a $kind" "" "$(usb_said "$kind")"; done
+
+# How talk.omg puts the pictures of a webcam together: the same lines, with the kernel, a
+# camera and a program that is sometimes slow all made up by films.omg around them.
+{
+    sed -e '/^proc ioctl(/d' -e '/^proc main(/,/^}/d' \
+        -e 's/__syscall(SYS_WRITE, 1, s.out, s.left, 0, 0, 0)/written(1, s.out, s.left)/' tools/usb/raw/talk.omg
+    cat tests/usb/films.omg
+} > "$WORK/films.omg"
+if "$OMG_NATIVE" --build --raw "$WORK/films.omg" "$WORK/films" >/dev/null 2>&1; then
+    for seed in 1 100000; do timeout 100 "$WORK/films" 400 "$seed" > "$WORK/films-$seed.txt" 2>&1 & done
+    wait
+    assert_eq "pictures of webcams arrive whole or not at all (800 films)" "faults 0 faults 0" "$(tail -q -n 1 "$WORK"/films-*.txt | xargs)"
+else
+    fail "films.omg builds"
+fi
 
 section "USB: devices that misbehave"
 
