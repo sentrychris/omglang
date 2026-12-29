@@ -233,6 +233,15 @@ for i in 0..3 {
 emit best < 500 ? "machine code" : f"{best} ms"
 EOF
     assert_stdout "omg file.omg runs machine code" "machine code" "$OMG_NATIVE" "$TMPDIR_TEST/fast.omg"
+
+    # A program with megabytes of code finds a place too, although omg's own memory is then
+    # large as well.
+    {
+        echo ";;;omg"
+        sed -n "s,^import \"[./]*/src/,import \"$REPO_ROOT/src/,p" "$REPO_ROOT/tests/regression/several_programs.omg"
+        sed 1d "$TMPDIR_TEST/fast.omg"
+    } > "$TMPDIR_TEST/large.omg"
+    assert_stdout "and so does a large one" "machine code" "$OMG_NATIVE" "$TMPDIR_TEST/large.omg"
 fi
 
 # What compiling needed is given back before the program starts. This one
