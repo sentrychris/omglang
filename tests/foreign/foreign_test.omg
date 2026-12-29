@@ -23,12 +23,14 @@
 #   windows IMAGE         small things that go wrong on an NTFS
 #   exfat IMAGE           and on an exFAT
 #   btrfs IMAGE           and on a btrfs that has everything twice
+#   xfs IMAGE CRASHED     and on an XFS, and in the log of one that was not shut down
 #   locked IMAGE          and with the keys of BitLocker on a disk that is encrypted but open
 #   typed ANSWER PROGRAM WORD...
 #                         what a program says in a terminal where ANSWER is typed at every question
 #   keys IMAGE SEED N     opens that n times, each time with other bytes in the list of keys changed
 #   nodes IMAGE SEED N    reads a btrfs n times, each time with other bytes in its trees changed, and
 #                         the sums made right again
+#   sums IMAGE SEED N     the same with the inodes, the directories, the trees and the log of an XFS
 #
 # See tests/foreign.sh and tests/foreign/make.sh.
 
@@ -46,6 +48,7 @@ import "../../tools/os/foreign/lvm.omg" as lvm
 import "../../tools/os/foreign/ntfs.omg" as ntfs
 import "../../tools/os/foreign/open.omg" as opening
 import "../../tools/os/foreign/serve.omg" as serve
+import "../../tools/os/foreign/xfs.omg" as xfs
 import "../../tools/os/crypt/luks.omg" as ours
 
 alloc SPECIAL := {"4096": "pipe", "8192": "char", "24576": "block", "49152": "socket"}
@@ -709,7 +712,7 @@ proc volumes() {
         return opening._volumes({name: "server", notes: [], volumes: [{name: name, disk: of_bytes(b), why: ""} for [name, b] in all]}, "it", none, 0)
     }
     alloc e2 := file_read(file_open(args[2], "rb"))
-    alloc fs := show([["home", e2], ["root", string_bytes("XFSB") + bytes_repeat(0, 200_000)], ["swap", bytes_repeat(0, 4086) + string_bytes("SWAPSPACE2") + bytes_repeat(1, 9000)], ["new", bytes_repeat(0, 200_000)]])
+    alloc fs := show([["home", e2], ["root", string_bytes("OMGFS03") + bytes_repeat(0, 200_000)], ["swap", bytes_repeat(0, 4086) + string_bytes("SWAPSPACE2") + bytes_repeat(1, 9000)], ["new", bytes_repeat(0, 200_000)]])
     emit f"{fs.label}: {length(fs.list(fs.root)) > 5}, {fs.notes}"
     # Some of NTFS have numbers that need more room than there is.
     alloc [low, high] := [(77 << 48) | 5, (0x7FFF << 48) | 5]
@@ -744,8 +747,133 @@ proc typed(answer, argv) {
 
 # ----------------------------------------------------------------------------------------
 
+proc of_xfs(path, crashed) {
+    alloc b := file_read(file_open(path, "rb"))
+    alloc fs := xfs.open(of_bytes(b))
+    alloc sum := proc(at, n, where) {
+        bytes_copy(xfs.NOTHING, 0, b, at + where, 4)
+        return put(b, at + where, disk.crc32c(0xFFFF_FFFF, b, at, n) ^ 0xFFFF_FFFF, 4)
+    }
+    alloc big := proc(at, n, size) { for i in 0..size { b[at + i] := (n >> ((size - 1 - i) * 8)) & 255 } }
+    # One number of the first block, of an inode, or of the first block of a directory.
+    alloc with := proc(what, begin, size, where, at, n, wide, fn) {
+        alloc was := b[begin:begin + size]
+        big(begin + at, n, wide)
+        sum(begin, size, where)
+        try { emit f"{what}: {fn(xfs.open(of_bytes(b)))}" } except e { emit f"{what}: {disk.reason(e)}" }
+        bytes_copy(was, 0, b, begin, size)
+        return none
+    }
+    alloc first := proc(what, at, n, wide) { return with(what, 0, 512, 224, at, n, wide, proc(fs) { return length(fs.notes) > 0 ? fs.notes[0] : "nothing" }) }
+    alloc has := fs.has
+    first("as it is", 216, has, 4)
+    first("something new", 216, has | 0x100, 4)
+    first("damage that Linux has found", 216, has | 0x10, 4)
+    first("the log elsewhere", 48, 0, 8)
+    first("a new version", 100, 0xB4A6, 2)
+    first("a very old one", 100, 3, 2)
+    first("too large", 8, 1 << 40, 8)
+    first("blocks", 4, 3000, 4)
+    alloc file := fs.look(fs.look(fs.root, "a"), "numbers")
+    alloc place := fs._place_of(file)
+    alloc node := proc(what, at, n, wide) {
+        return with(what, place, fs.inode_size, 100, at, n, wide, proc(fs) { return str.replace_all(error_of(proc() { return length(fs.read(file, 0, 100_000)) }), f"{file}", "N") })
+    }
+    node("a file", 16, 2, 4)
+    node("on a disk for that", 90, 1, 2)
+    node("another number", 152, file + 1, 8)
+    node("behind the end", 176 + 8, 0x7FFF_FFFF, 4)
+    b[place + 60] := b[place + 60] ^ 1
+    emit f"a wrong sum: {str.replace_all(error_of(proc() { return xfs.open(of_bytes(b)).info(file) }), f"{file}", "N")}"
+    # One bit in the first and in the last record of what has to be done.
+    b := file_read(file_open(crashed, "rb"))
+    fs := xfs.open(of_bytes(b))
+    alloc at := fs._byte_of(fs.log_at)
+    alloc records := [k for k in 0..fs.log_blocks * fs.block // 512 if disk.be32(b, at + k * 512) == 0xFEED_BABE]
+    alloc last := records[0]
+    for k in records { if xfs.be64(b, at + k * 512 + 16) > xfs.be64(b, at + last * 512 + 16) { last := k } }
+    alloc tail := disk.be32(b, at + last * 512 + 28)
+    for [what, k] in [["its last record", last], ["the first that is needed", tail]] {
+        b[at + k * 512 + 700] := b[at + k * 512 + 700] ^ 1
+        emit f"{what}: {xfs.open(of_bytes(b)).notes}"
+        b[at + k * 512 + 700] := b[at + k * 512 + 700] ^ 1
+    }
+    emit f"records: {last > tail}"
+    # What cannot be is no longer called a write that was interrupted.
+    big(at + tail * 512 + 40, 1_000_000, 4)
+    big(at + tail * 512 + 32, 0, 4)
+    emit f"with more in it than there is: {xfs.open(of_bytes(b)).notes}"
+    return none
+}
+
+# Random changes in an XFS, with sums that are right for them.
+proc sums(path, times) {
+    alloc b := file_read(file_open(path, "rb"))
+    alloc whole := xfs.open(of_bytes(b))
+    alloc [be16, be32] := [disk.be16, disk.be32]
+    # What has a sum: [where, how long, where in it the sum is]. In the log it is that of a record,
+    # where nothing in place of the sum means that there is none.
+    alloc found := []
+    alloc [log_at, log_end] := [whole._byte_of(whole.log_at), whole._byte_of(whole.log_at) + whole.log_blocks * whole.block]
+    alloc record := none
+    # Each kind that begins so has it there.
+    alloc kinds := {"1481003842": 224, "1112359219": 64, "1480868403": 4, "1480869939": 4, "1481854029": 12}     # XFSB BMA3 XDB3 XDD3 XSLM
+    for k in 0..length(b) // 512 {
+        alloc at := k * 512
+        if at >= log_at and at < log_end {
+            if be32(b, at) == 0xFEED_BABE { record := at }
+            if record != none and (be32(b, at) != 0 or be32(b, at + 64) != 0) { append(found, [at, 512, record + 32 - at]) }
+        } elif be16(b, at) == 0x494E and b[at + 4] == 3 {
+            if at % whole.inode_size == 0 { append(found, [at, whole.inode_size, 100]) }
+        } elif f"{be32(b, at)}" in kinds {
+            alloc sum := kinds[f"{be32(b, at)}"]
+            alloc size := sum == 224 ? 512 : sum == 4 ? whole.dir_block : whole.block
+            # A long link is shorter than its block, but its sum is that of all.
+            if at % whole.block == 0 and at + size <= length(b) and xfs.is_right(b[at:at + size], sum) { append(found, [at, size, sum]) }
+        }
+    }
+    alloc r := Reader()
+    alloc worst := 0
+    for t in 0..times {
+        alloc was := []
+        for k in 0..1 + rnd(6) {
+            alloc [at, size, sum] := found[rnd(rnd(20) == 0 ? 1 : length(found))]
+            append(was, [at, b[at:at + size]])
+            for i in 0..1 + rnd(3) {
+                # Most of what matters is at the beginning.
+                alloc where := [rnd(size), rnd(200), rnd(100)][rnd(3)]
+                b[at + where] := [rnd(256), b[at + where] ^ (1 << rnd(8)), 255, 0, b[at + where] + 1 & 255][rnd(5)]
+            }
+            if at >= log_at and at < log_end {
+                append(was, [at + sum, b[at + sum:at + sum + 4]])
+                bytes_copy(xfs.NOTHING, 0, b, at + sum, 4)
+            } else {
+                bytes_copy(xfs.NOTHING, 0, b, at + sum, 4)
+                alloc c := disk.crc32c(0xFFFF_FFFF, b, at, size) ^ 0xFFFF_FFFF
+                for i in 0..4 { b[at + sum + i] := (c >> (i * 8)) & 255 }
+            }
+        }
+        alloc began := time_ms()
+        r.left := 3000
+        try {
+            alloc fs := xfs.open(of_bytes(b))
+            r.walk(fs, fs.root, 0)
+        } except e { r.note(e) }
+        alloc took := time_ms() - began
+        if took > worst { worst := took }
+        for i in 0..length(was) {
+            alloc [at, old] := was[length(was) - 1 - i]
+            bytes_copy(old, 0, b, at, length(old))
+        }
+    }
+    for e in r.strange { emit f"not looked at: {e}" }
+    if worst > 5000 { emit f"one of them took {worst} ms" }
+    emit length(found) > 100 and r.files > 0 and r.errors > 0 and length(r.strange) == 0 ? "only errors" : f"{length(found)} places, {r.files} files, {r.errors} errors"
+    return none
+}
+
 alloc what := args[1]
-if what in ["change", "ask", "keys", "nodes"] { st.seed := int(args[3]) }
+if what in ["change", "ask", "keys", "nodes", "sums"] { st.seed := int(args[3]) }
 if what == "tree" { tree(args[2], "", proc(l) { emit l }) }
 if what == "mounts" { mounts(args[2], args[3:]) }
 if what == "media" { media(args[2:]) }
@@ -766,6 +894,8 @@ if what == "windows" { windows(args[2]) }
 if what == "exfat" { exfat(args[2]) }
 if what == "btrfs" { of_btrfs(args[2]) }
 if what == "nodes" { nodes(args[2], int(args[4])) }
+if what == "xfs" { of_xfs(args[2], args[3]) }
+if what == "sums" { sums(args[2], int(args[4])) }
 if what == "locked" { locked(args[2]) }
 if what == "keys" { keys(args[2], length(args) > 5 ? args[5] : none, int(args[4])) }
 if what == "volumes" { volumes() }
