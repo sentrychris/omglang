@@ -27,6 +27,21 @@
 # should leave its build log in $CONF_DIR/err and set a non-zero CONF_RC.
 
 conf_norm() { tr -d '\r'; }
+# The same for the text in $conf_said, without a program. Whoever compares in another way (tests/kept.sh) changes both.
+conf_tidy() { [[ "$conf_said" != *$'\r'* ]] || conf_said=${conf_said//$'\r'/}; }
+
+# conf_text VARIABLE FILE [exactly]: the file without \r, and without the ends of lines behind its last one,
+# as $(tr -d '\r' < FILE) has it. That starts two programs for a file of a few lines, which is
+# 40 thousandths of a second on Windows, six thousand times. This starts none, but for a file with a 0 in it.
+conf_text() {
+    local conf_said=
+    if IFS= read -r -d '' conf_said < "$2"; then conf_said=$(tr -d '\r\0' < "$2"; echo .); conf_said=${conf_said%.}; fi
+    conf_tidy
+    if [ -z "${3:-}" ]; then
+        while [[ "$conf_said" == *$'\n' ]]; do conf_said=${conf_said%$'\n'}; done
+    fi
+    printf -v "$1" '%s' "$conf_said"
+}
 
 # The frames of a traceback on stdin, paths reduced to file names, and how many
 # it leaves out. Not the lines of the source, which not all show.
@@ -34,15 +49,15 @@ conf_frames() { conf_norm | grep '^  File "\|^  \.\.\. ' | sed 's#File ".*[/\\]#
 
 # conformance_program BACKEND LABEL FILE: one program on one backend.
 conformance_program() {
-    local backend="$1" label="$2" f="$3" name expected actual kind last frames
-    name=$(basename "$f" .omg)
-    expected=$(conf_norm < "${f%.omg}.expected")
+    local backend="$1" label="$2" f="$3" name expected actual kind last frames marked
+    name=${f##*/}; name=${name%.omg}
+    conf_text expected "${f%.omg}.expected"
     : > "$CONF_DIR/out"; : > "$CONF_DIR/err"
     case "$f" in
         */fail/*) ;;
         *)
             conf_run "$backend" "$f"
-            actual=$(conf_norm < "$CONF_DIR/out")
+            conf_text actual "$CONF_DIR/out"
             if [ "$CONF_RC" = 0 ] && [ "$actual" = "$expected" ]; then
                 pass "$name ($label)"
             else
@@ -52,10 +67,12 @@ $(conf_norm < "$CONF_DIR/err" | tail -n 6)"
             fi
             return ;;
     esac
-    kind=$(sed -n 's/^# expect: //p' "$f" | conf_norm | head -n 1)
+    conf_text kind "$f"
+    kind=${kind#*$'\n# expect: '}; kind=${kind%%$'\n'*}
     conf_run "$backend" "$f"
-    actual=$(conf_norm < "$CONF_DIR/out")
-    last=$(conf_norm < "$CONF_DIR/err" | tail -n 1)
+    conf_text actual "$CONF_DIR/out"
+    conf_text last "$CONF_DIR/err"
+    last=${last##*$'\n'}
     case "$last" in
         "$kind:"*|"$kind")
             if [ "$CONF_RC" = 1 ] && [ "$actual" = "$expected" ]; then
@@ -66,11 +83,11 @@ stdout: $actual"
             fi
             if [ -f "${f%.omg}.traceback" ]; then
                 frames=$(conf_frames < "$CONF_DIR/err")
-                if [ "$frames" = "$(conf_norm < "${f%.omg}.traceback")" ]; then
+                conf_text marked "${f%.omg}.traceback"
+                if [ "$frames" = "$marked" ]; then
                     pass "traceback positions: $name ($label)"
                 else
-                    fail "traceback positions: $name ($label)" "$(diff \
-                        <(conf_norm < "${f%.omg}.traceback") <(echo "$frames"))"
+                    fail "traceback positions: $name ($label)" "$(diff <(echo "$marked") <(echo "$frames"))"
                 fi
             fi ;;
         *)

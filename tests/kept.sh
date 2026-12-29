@@ -21,6 +21,11 @@ conf_norm() {
     if [ -n "$KEPT_PLAIN" ]; then LC_ALL=C sed 's/none//g' | tr -d '\r"\\'; else tr -d '\r'; fi
 }
 
+conf_tidy() {
+    conf_said=${conf_said//$'\r'/}
+    if [ -n "$KEPT_PLAIN" ]; then conf_said=${conf_said//none/}; conf_said=${conf_said//[\"\\]/}; fi
+}
+
 conf_run() {
     (cd "$KEPT" && "$OMG_NATIVE" "$2") >"$CONF_DIR/out" 2>"$CONF_DIR/err"
     CONF_RC=$?

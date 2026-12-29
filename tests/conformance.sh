@@ -44,7 +44,7 @@ conf_run() {
             [ -s "$CONF_DIR/ran.ran" ] || CONF_RC=9 ;;
         aot)
             # A build failure leaves its log where the caller looks.
-            rm -f "$CONF_DIR/prog"
+            [ ! -e "$CONF_DIR/prog" ] || rm -f "$CONF_DIR/prog"
             if "$OMG_NATIVE" --build "$f" "$CONF_DIR/prog" >"$CONF_DIR/err" 2>&1; then
                 "$CONF_DIR/prog" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
                 CONF_RC=$?
@@ -52,7 +52,7 @@ conf_run() {
                 CONF_RC=9
             fi ;;
         aot_c)
-            rm -f "$CONF_DIR/prog"
+            [ ! -e "$CONF_DIR/prog" ] || rm -f "$CONF_DIR/prog"
             if "$OMG_NATIVE" --build "$f" "$CONF_DIR/prog" --target c >"$CONF_DIR/err" 2>&1; then
                 "$CONF_DIR/prog" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
                 CONF_RC=$?
@@ -119,33 +119,53 @@ fi
 # it, every way: the line, the column and all calls of the traceback.
 section "Conformance: where errors are"
 
-# ways_of FILE NAME ARGUMENT: all ways to run FILE, in places_ways: a name and a command each. In
-# JavaScript the command has ARGUMENT.
-ways_of() {
-    places_ways=(interpreter "'$OMG_NATIVE' --vm $1")
-    [ "$(omg_default_target)" = c ] || places_ways+=(run "'$OMG_NATIVE' $1")
-    "$OMG_NATIVE" --build "$1" "$CONF_DIR/$2" >/dev/null 2>&1
-    places_ways+=(AOT "'$CONF_DIR/$2'")
-    if [ "$(omg_default_target)" != c ] && [ -n "$(omg_c_compiler)" ]; then
-        "$OMG_NATIVE" --build --target c "$1" "$CONF_DIR/$2_c" >/dev/null 2>&1
-        places_ways+=("AOT through C" "'$CONF_DIR/$2_c'")
-    fi
-    if command -v node >/dev/null 2>&1; then
-        "$OMG_NATIVE" --emit-js "$1" "$CONF_DIR/$2.js" >/dev/null 2>&1
-        places_ways+=(JavaScript "node '$CONF_DIR/$2.js' $3")
-    fi
+PLACES=tests/places/errors.omg
+places_ways="" places_many=$("$OMG_NATIVE" "$PLACES" | tr -d '\r')
+# places_way NAME COMMAND...: all of them this way, beside the other ways.
+places_way() {
+    local dir="$CONF_DIR/places/$1" k
+    places_ways="$places_ways $1"
+    shift
+    mkdir -p "$dir"
+    for ((k = 0; k < places_many; k++)); do
+        "$@" "$k" > /dev/null 2> "$dir/$k"
+        echo "exit $?" >> "$dir/$k"
+    done &
 }
-
-ways_of tests/places/errors.omg places ""
-out=$("$OMG_NATIVE" tests/places/compare.omg tests/places/errors.omg "${places_ways[@]}" 2>&1 | tr -d '\r')
+places_way interpreter "$OMG_NATIVE" --vm "$PLACES"
+[ "$(omg_default_target)" = c ] || places_way run "$OMG_NATIVE" "$PLACES"
+"$OMG_NATIVE" --build "$PLACES" "$CONF_DIR/places_aot" >/dev/null 2>&1
+places_way AOT "$CONF_DIR/places_aot"
+if [ "$(omg_default_target)" != c ] && [ -n "$(omg_c_compiler)" ]; then
+    "$OMG_NATIVE" --build --target c "$PLACES" "$CONF_DIR/places_c" >/dev/null 2>&1
+    places_way C "$CONF_DIR/places_c"
+fi
+if command -v node >/dev/null 2>&1; then
+    "$OMG_NATIVE" --emit-js "$PLACES" "$CONF_DIR/places.js" >/dev/null 2>&1
+    places_way JavaScript node "$CONF_DIR/places.js"
+fi
+wait
+# shellcheck disable=SC2086
+out=$("$OMG_NATIVE" tests/places/compare.omg "$PLACES" "$CONF_DIR/places" $places_ways 2>&1 | tr -d '\r')
 case "$out" in
     *" 0 wrong") pass "each error is where it is marked ($out)" ;;
     *) fail "each error is where it is marked" "$(head -n 40 <<< "$out")" ;;
 esac
 
 section "Conformance: no memory left"
-ways_of tests/places/memory.omg memory texts
-out=$("$OMG_NATIVE" tests/places/compare.omg --lines tests/places/memory.omg "${places_ways[@]}" 2>&1 | tr -d '\r')
+places_ways=(interpreter "'$OMG_NATIVE' --vm tests/places/memory.omg")
+[ "$(omg_default_target)" = c ] || places_ways+=(run "'$OMG_NATIVE' tests/places/memory.omg")
+"$OMG_NATIVE" --build tests/places/memory.omg "$CONF_DIR/memory" >/dev/null 2>&1
+places_ways+=(AOT "'$CONF_DIR/memory'")
+if [ "$(omg_default_target)" != c ] && [ -n "$(omg_c_compiler)" ]; then
+    "$OMG_NATIVE" --build --target c tests/places/memory.omg "$CONF_DIR/memory_c" >/dev/null 2>&1
+    places_ways+=("AOT through C" "'$CONF_DIR/memory_c'")
+fi
+if command -v node >/dev/null 2>&1; then
+    "$OMG_NATIVE" --emit-js tests/places/memory.omg "$CONF_DIR/memory.js" >/dev/null 2>&1
+    places_ways+=(JavaScript "node '$CONF_DIR/memory.js' texts")
+fi
+out=$("$OMG_NATIVE" tests/places/limited.omg tests/places/memory.omg "${places_ways[@]}" 2>&1 | tr -d '\r')
 case "$out" in
     *" 0 wrong") pass "the program ends and says where that was ($out)" ;;
     *) fail "the program ends and says where that was" "$(head -n 40 <<< "$out")" ;;
@@ -163,24 +183,31 @@ INSIDE_WAYS="run vm aot_c js"
 [ "$(omg_default_target)" != c ] || INSIDE_WAYS="run js"
 [ -n "$(omg_c_compiler)" ] || INSIDE_WAYS="run vm js"
 command -v node >/dev/null 2>&1 || INSIDE_WAYS="${INSIDE_WAYS% js}"
+INSIDE_BROKEN=$'\n(SyntaxError|UndefinedIdentError|ModuleImportError)'
 inside_a_coroutine() {
-    local name way
+    local name way text expected
+    CONF_DIR="$TMPDIR_TEST" name=${1##*/} name=${name%.omg}
+    conf_text text "$1"
     # In a task co_rest() is an error.
-    if grep -q '^import "std/tasks"' "$1"; then return; fi
-    CONF_DIR="$TMPDIR_TEST" name="$(basename "$1" .omg)"
-    ln -s "$REPO_ROOT/tests/conformance/modules" "$CONF_DIR/modules" 2>/dev/null
-    [ -e "$CONF_DIR/modules/util.omg" ] || cp -r tests/conformance/modules "$CONF_DIR/"
+    [[ $'\n'"$text" != *$'\n''import "std/tasks"'* ]] || return
+    if [[ "$text" == *modules/* ]]; then
+        ln -s "$REPO_ROOT/tests/conformance/modules" "$CONF_DIR/modules" 2>/dev/null
+        [ -e "$CONF_DIR/modules/util.omg" ] || cp -r tests/conformance/modules "$CONF_DIR/"
+    fi
     awk -v direct="$CONF_DIR/direct.omg" -v standing="$CONF_DIR/standing.omg" -f tests/conformance/inside.awk "$1"
     conf_run run "$CONF_DIR/direct.omg"
-    if grep -q "^SyntaxError\|^UndefinedIdentError\|^ModuleImportError" "$CONF_DIR/err"; then return; fi
-    tr -d '\r' < "$CONF_DIR/out" > "$CONF_DIR/expected"
-    echo "exit code $CONF_RC" >> "$CONF_DIR/expected"
+    conf_text text "$CONF_DIR/err"
+    [[ ! $'\n'"$text" =~ $INSIDE_BROKEN ]] || return
+    conf_text expected "$CONF_DIR/out" exactly
+    expected="${expected}exit code $CONF_RC"
     for way in $INSIDE_WAYS; do
         if [ "$way" = aot_c ] && [ -z "${OMG_TEST_EVERY:-}" ] && [ $((${#name} % 4)) != 0 ]; then continue; fi
-        rm -f "$CONF_DIR/out"
+        : > "$CONF_DIR/out"
         CFLAGS=-O0 conf_run "$way" "$CONF_DIR/standing.omg"
-        echo "exit code $CONF_RC" >> "$CONF_DIR/out"
-        assert_eq "$name ($way)" "" "$(tr -d '\r' < "$CONF_DIR/out" | diff "$CONF_DIR/expected" - | head -n 5)$(
+        conf_text text "$CONF_DIR/out" exactly
+        text="${text}exit code $CONF_RC"
+        if [ "$text" = "$expected" ]; then pass "$name ($way)"; continue; fi
+        fail "$name ($way)" "$(diff <(echo "$expected") <(echo "$text") | head -n 5)$(
             [ "$CONF_RC" -lt 2 ] || tail -n 3 "$CONF_DIR/err")"
     done
 }
