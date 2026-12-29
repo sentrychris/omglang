@@ -85,6 +85,9 @@ at home until one fits. A long one helps; with `sftp://` that is not possible.
 | Renaming a directory while a file in it is open | works | does not |
 | Locks between programs | only on this computer | only on this computer |
 
+- Names of Windows and Macs can be longer than the 255 bytes that Linux and OMG OS have for one, such as 86
+  Chinese characters. They are cut, and `~`, a number and their ending follow; over there they stay as they
+  are ([how](../lib/long_names.omg)). Tried with a folder in memory, never with a real Windows or Mac.
 - Other computers may change files, too: what is new there is seen here after a second at
   the latest.
 - "Make it only if it is not there" can say that it is there when the connection broke just then,
