@@ -101,7 +101,7 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 - What scripts no longer reach is freed when 100,000 new objects are there, and an element counts as one of them although it takes
   about 4 KB with its style. A script that made 300,000 `<div>` and threw them away had 540 MB at its highest.
 - No password for a proxy (407). `showModal()` does not lie above everything.
-  No `document.evaluate`, `elementsFromPoint`, `XMLSerializer`, `DOMMatrix`.
+  No `document.evaluate`, `elementsFromPoint`, `XMLSerializer`.
 - Letters are a whole number of pixels wide and not kerned; fonts that write pictures for
   words (Material Icons) show the words.
 
@@ -130,6 +130,7 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 | `rolls.js` | boxes that scroll, with a wheel |
 | `shown/chromium.js` | pictures of pages |
 | `values.js`, `sheets.js` | values of CSS, and style sheets with mistakes in them |
+| `sketches.js` | drawings on a `<canvas>`, made up at random, pixel by pixel; `--write` puts Chromium's answers into the suite |
 | `texts.js` | HTML with mistakes in it |
 | `keys.js` | what is chosen, and keys in fields |
 | `letters.js`, `charsets.js` | regular expressions; old encodings |
