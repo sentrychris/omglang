@@ -1,0 +1,862 @@
+;;;omg
+
+# tools/code/search/regex.omg
+#
+# Reads a regular expression for the search in files and gives back a tree.
+# VS Code gives its patterns to ripgrep, which reads them as the regular
+# expressions of Rust, and if that does not work, as those of Perl
+# (`--engine auto`). So does this: `tree(source, options)` tries the one and
+# then the other. What the two mean by the same letters differs in places:
+# `[a&&b]`, `[[:alpha:]]` in a set, `\<`, `{` that repeats nothing.
+#
+# A tree is a list whose first item says what it is:
+#
+#     [EMPTY]
+#     [SET, set]                     one character of a set (classes.omg)
+#     [CAT, trees]                   one after the other
+#     [ALT, trees]                   the first that fits
+#     [REP, tree, least, most, as many as possible]   most -1: no end
+#     [GROUP, tree, number]          only for Perl's: what \1 asks for
+#     [LOOK, which]                  a place: start of a line, edge of a word
+#     [AROUND, tree, back, not]      (?= (?! (?<= (?<!
+#     [BACK, number]                 \1
+#     [ATOM, tree]                   (?> and a++
+#
+# A line ends at "\n", "\r\n" and "\r" alone, as with ripgrep's --crlf.
+
+import "../../browser/class_tables.omg" as tables
+import "../../browser/classes.omg" as classes
+
+alloc EMPTY := 0
+alloc SET := 1
+alloc CAT := 2
+alloc ALT := 3
+alloc REP := 4
+alloc GROUP := 5
+alloc LOOK := 6
+alloc AROUND := 7
+alloc BACK := 8
+alloc ATOM := 9
+
+alloc LINE_START := 0
+alloc LINE_END := 1
+alloc TEXT_START := 2
+alloc TEXT_END := 3
+alloc EDGE := 4                # \b
+alloc NO_EDGE := 5             # \B
+alloc WORD_START := 6          # \<
+alloc WORD_END := 7            # \>
+alloc BEFORE_WORD := 8         # \b{start-half}: no word before
+alloc AFTER_WORD := 9          # \b{end-half}: no word behind
+
+alloc CR := 13
+alloc LF := 10
+
+# --- sets --------------------------------------------------------------------------
+
+alloc known := {}
+
+proc remember(name, make) {
+    if not has_key(known, name) { known[name] := make() }
+    return known[name]
+}
+
+# What Unicode calls the letters of a word: \w.
+proc word_set() {
+    return remember("w", proc() {
+        return classes.union([classes.having("Alphabetic"), classes.of_kind("M"), classes.of_kind("Nd"),
+                              classes.of_kind("Pc"), classes.having("Join_Control")])
+    })
+}
+# Perl's has all numbers, and fewer signs that belong to letters.
+proc perl_word_set() {
+    return remember("pw", proc() {
+        return classes.union([classes.of_kind("L"), classes.of_kind("N"), classes.of_kind("Mn"), classes.of_kind("Pc")])
+    })
+}
+proc digit_set() { return remember("d", proc() { return classes.of_kind("Nd") }) }
+proc space_set() { return remember("s", proc() { return classes.having("White_Space") }) }
+proc not_set(name, set) { return remember(name, proc() { return classes.others(set) }) }
+
+# The sets of [:alpha:] and so on.
+alloc POSIX := {
+    alnum: [48, 57, 65, 90, 97, 122], alpha: [65, 90, 97, 122], ascii: [0, 127], blank: [9, 9, 32, 32],
+    cntrl: [0, 31, 127, 127], digit: [48, 57], graph: [33, 126], lower: [97, 122], print: [32, 126],
+    punct: [33, 47, 58, 64, 91, 96, 123, 126], space: [9, 13, 32, 32], upper: [65, 90],
+    word: [48, 57, 65, 90, 95, 95, 97, 122], xdigit: [48, 57, 65, 70, 97, 102]
+}
+
+# --- reading -----------------------------------------------------------------------
+
+alloc t := []                  # the characters of the pattern, as numbers
+alloc at := 0
+alloc perl := false
+alloc any_case := false        # the flag i
+alloc dot_all := false         # s
+alloc by_line := true          # m
+alloc lazy := false            # U
+alloc spaced := false          # x
+alloc groups := 0
+alloc names := {}
+alloc asked := []              # numbers and names that \1 and \k<name> ask for
+alloc needs_perl := false
+
+proc wrong(what) { raise("PatternError", what) }
+
+proc here(text) {
+    alloc n := length(text)
+    if at + n > length(t) { return false }
+    alloc k := 0
+    loop k < n {
+        if t[at + k] != ascii(text[k]) { return false }
+        k += 1
+    }
+    return true
+}
+
+proc take_if(text) {
+    if not here(text) { return false }
+    at += length(text)
+    return true
+}
+
+proc more() { return at < length(t) }
+proc now() { return at < length(t) ? t[at] : -1 }
+proc code(ch) { return ascii(ch) }
+
+proc skip_blanks() {
+    if not spaced { return none }
+    loop at < length(t) {
+        if classes.has(space_set(), t[at]) { at += 1 } elif t[at] == 35 {
+            loop at < length(t) and t[at] != LF { at += 1 }
+        } else { return none }
+    }
+}
+
+proc one(c) {
+    if any_case { return [SET, classes.any_case([c, c], true)] }
+    return [SET, [c, c]]
+}
+
+# A set with a name, like \w. Perl does not look for the other case in it.
+proc of_set(set) { return [SET, any_case and not perl ? classes.any_case(set, true) : set] }
+
+# The tree of `source`. `options`: any_case; fixed: the text itself; lines: a
+# match ends with its line, so no set may have an end of a line in it (only
+# for Rust's; Perl's see one line at a time). -> {tree, perl, groups}
+proc tree(source, options) {
+    alloc cps := [ascii(ch) for ch in source]
+    if options.fixed ?? false {
+        any_case := options.any_case ?? false
+        return {tree: cat_of([one(c) for c in cps]), perl: false, groups: 0}
+    }
+    try {
+        return read(cps, options, false)
+    } except problem {
+        try {
+            return read(cps, options, true)
+        } except { }
+        raise("PatternError", message_of(problem))
+    }
+}
+
+proc message_of(problem) {
+    alloc text := "" + problem
+    alloc cut := str_find(text, ": ")
+    return cut < 0 ? text : text[cut + 2:]
+}
+
+proc read(cps, options, as_perl) {
+    t := cps
+    at := 0
+    perl := as_perl
+    any_case := options.any_case ?? false
+    dot_all := false
+    by_line := true
+    lazy := false
+    spaced := false
+    groups := 0
+    names := {}
+    asked := []
+    alloc root := either(0)
+    if more() { wrong("a ) that closes nothing") }
+    for what in asked {
+        if type_of(what) == 2 {
+            if what > groups { wrong(f"there is no group {what}") }
+        }
+    }
+    if not perl and options.lines ?? true { root := without_ends(root) }
+    return {tree: root, perl: perl, groups: groups}
+}
+
+proc cat_of(list) {
+    if length(list) == 1 { return list[0] }
+    if length(list) == 0 { return [EMPTY] }
+    return [CAT, list]
+}
+
+proc either(depth) {
+    if depth > 200 { wrong("too many brackets in each other") }
+    alloc ways := []
+    alloc row := []
+    # Flags that are set in the middle end with the bracket they are in.
+    alloc before := [any_case, dot_all, by_line, lazy, spaced]
+    loop true {
+        skip_blanks()
+        alloc c := now()
+        if c < 0 or c == 41 { break }
+        if c == 124 {
+            at += 1
+            append(ways, cat_of(row))
+            row := []
+            continue
+        }
+        if perl and depth == 0 and take_if("\\K") {
+            # What was before is no part of the match.
+            row := [[AROUND, cat_of(row), true, false]]
+            continue
+        }
+        alloc item := part(depth)
+        if item == none { continue }
+        append(row, item)
+    }
+    [any_case, dot_all, by_line, lazy, spaced] := before
+    append(ways, cat_of(row))
+    return length(ways) == 1 ? ways[0] : [ALT, ways]
+}
+
+# One thing and how often it comes.
+proc part(depth) {
+    alloc item := atom(depth)
+    if item == none { return none }
+    alloc first := true
+    loop true {
+        skip_blanks()
+        alloc c := now()
+        alloc least := 0
+        alloc most := -1
+        if c == 42 { at += 1 } elif c == 43 { at += 1  least := 1 } elif c == 63 { at += 1  most := 1 } elif c == 123 {
+            alloc count := times()
+            if count == none { return item }        # Perl's: a { like any other character
+            [least, most] := count
+        } else { return item }
+        if perl and not first { wrong("nothing is there that could be repeated") }
+        if perl and item[0] == LOOK { wrong("nothing is there that could be repeated") }
+        first := false
+        alloc greedy := not lazy
+        alloc whole := false
+        if now() == 63 { at += 1  greedy := lazy } elif perl and now() == 43 { at += 1  whole := true }
+        item := [REP, item, least, most, greedy]
+        if whole { item := [ATOM, item] }
+    }
+}
+
+# {2} {2,} {2,5} {,5} -> [least, most]. None: these are only characters.
+proc times() {
+    alloc from := at
+    at += 1
+    skip_count_blanks()
+    alloc least := number()
+    skip_count_blanks()
+    alloc most := least
+    if now() == 44 {
+        at += 1
+        skip_count_blanks()
+        most := number()
+        skip_count_blanks()
+        if most == none {
+            if least == none { return no_times(from, "a number is missing after {") }
+            most := -1
+        }
+        least := least ?? 0
+    }
+    if least == none { return no_times(from, "a number is missing after {") }
+    if now() != 125 { return no_times(from, "a { is not closed") }
+    at += 1
+    if most >= 0 and least > most { wrong("the numbers in { } are the wrong way round") }
+    if least > 65535 or most > 65535 { wrong("a number in { } is too large") }
+    return [least, most]
+}
+
+proc no_times(from, why) {
+    if not perl { wrong(why) }
+    at := from
+    return none
+}
+
+proc skip_count_blanks() {
+    if perl or spaced { loop now() == 32 or now() == 9 { at += 1 } }
+}
+
+proc number() {
+    alloc from := at
+    alloc n := 0
+    loop now() >= 48 and now() <= 57 {
+        n := n * 10 + now() - 48
+        if n > 1000000 { wrong("a number is too large") }
+        at += 1
+    }
+    return at == from ? none : n
+}
+
+proc atom(depth) {
+    alloc c := t[at]
+    if c == 40 { return bracket(depth) }
+    if c == 91 { return [SET, set_in_brackets(0)] }
+    if c == 46 { at += 1  return [SET, any_character()] }
+    if c == 94 { at += 1  return [LOOK, by_line ? LINE_START : TEXT_START] }
+    if c == 36 { at += 1  return [LOOK, by_line ? LINE_END : TEXT_END] }
+    if c == 92 { return escape() }
+    if c == 42 or c == 43 or c == 63 { wrong("nothing is there that could be repeated") }
+    if c == 123 {
+        if not perl { wrong("nothing is there that could be repeated") }
+        if times() != none { wrong("nothing is there that could be repeated") }
+    }
+    at += 1
+    return one(c)
+}
+
+proc any_character() {
+    return dot_all ? [0, classes.LAST] : [0, 9, 11, 12, 14, classes.LAST]
+}
+
+# Something in round brackets, whose ( is at `at`.
+proc bracket(depth) {
+    at += 1
+    if not take_if("?") {
+        if perl and take_if("*") { wrong("words with (* are not known") }
+        groups += 1
+        alloc n := groups
+        return closed([GROUP, either(depth + 1), n])
+    }
+    if take_if("P<") or (not here("<=") and not here("<!") and take_if("<")) or (perl and take_if("'")) {
+        alloc end := t[at - 1] == 39 ? 39 : 62
+        alloc name := name_until(end)
+        if has_key(names, name) { wrong(f"two groups have the name {name}") }
+        groups += 1
+        alloc k := groups
+        names[name] := k
+        return closed([GROUP, either(depth + 1), k])
+    }
+    if perl {
+        if take_if("=") { return closed([AROUND, either(depth + 1), false, false]) }
+        if take_if("!") { return closed([AROUND, either(depth + 1), false, true]) }
+        if take_if("<=") { return closed([AROUND, either(depth + 1), true, false]) }
+        if take_if("<!") { return closed([AROUND, either(depth + 1), true, true]) }
+        if take_if(">") { return closed([ATOM, either(depth + 1)]) }
+        if take_if("#") {
+            loop more() and now() != 41 { at += 1 }
+            if not more() { wrong("a ( is not closed") }
+            at += 1
+            return none
+        }
+        if take_if("P=") {
+            append(asked, name_until(41))
+            return [BACK, group_named(asked[length(asked) - 1])]
+        }
+    } elif here("=") or here("!") or here("<=") or here("<!") {
+        wrong("this cannot look ahead or back")
+    }
+    # Flags: (?i) for what follows, (?i: ) for what is in it.
+    alloc saved := [any_case, dot_all, by_line, lazy, spaced]
+    alloc on := true
+    alloc some := false
+    loop true {
+        alloc c := now()
+        if c < 0 { wrong("a ( is not closed") }
+        at += 1
+        if c == 41 {
+            if not some and not perl { wrong("nothing is there that could be repeated") }
+            return none
+        }
+        if c == 58 {
+            alloc inside := either(depth + 1)
+            closed(inside)
+            [any_case, dot_all, by_line, lazy, spaced] := saved
+            return [CAT, [inside]]
+        }
+        if c == 45 {
+            if not on { wrong("two - in the flags") }
+            on := false
+            continue
+        }
+        some := true
+        if c == code("i") { any_case := on } elif c == code("s") { dot_all := on } elif c == code("m") { by_line := on } elif c == code("x") {
+            spaced := on
+        } elif not perl and c == code("U") { lazy := on } elif not perl and (c == code("u") or c == code("R")) {
+            if not on { wrong("the flags u and R cannot be switched off here") }
+        } elif perl and (c == code("n") or c == code("J")) { wrong("a flag that is not known") } else {
+            wrong(f"there is no flag {chr(c)}")
+        }
+    }
+}
+
+proc closed(node) {
+    if now() != 41 { wrong("a ( is not closed") }
+    at += 1
+    return node
+}
+
+proc name_until(end) {
+    alloc from := at
+    loop more() and now() != end { at += 1 }
+    if not more() or at == from { wrong("the name of a group is missing") }
+    alloc name := list_join([chr(c) for c in t[from:at]], "")
+    alloc c0 := t[from]
+    if c0 >= 48 and c0 <= 57 { wrong("the name of a group cannot begin with a digit") }
+    for c in t[from:at] {
+        if not classes.has(word_set(), c) and (perl or (c != 46 and c != 91 and c != 93)) { wrong(f"{name} is no name for a group") }
+    }
+    at += 1
+    return name
+}
+
+proc group_named(name) {
+    if not has_key(names, name) { wrong(f"there is no group {name}") }
+    return names[name]
+}
+
+proc is_punctuation(c) {
+    return (c >= 32 and c <= 47) or (c >= 58 and c <= 64) or (c >= 91 and c <= 96) or (c >= 123 and c <= 126)
+}
+
+# What follows a \ outside of [ ].
+proc escape() {
+    at += 1
+    if not more() { wrong("a \\ at the end") }
+    alloc c := now()
+    if perl and c >= 49 and c <= 57 { return back_by_number() }
+    if c == code("b") {
+        at += 1
+        if not perl and now() == 123 {
+            for [name, which] in [["{start}", WORD_START], ["{end}", WORD_END], ["{start-half}", BEFORE_WORD], ["{end-half}", AFTER_WORD]] {
+                if take_if(name) { return [LOOK, which] }
+            }
+        }
+        return [LOOK, EDGE]
+    }
+    if c == code("B") { at += 1  return [LOOK, NO_EDGE] }
+    if c == code("A") { at += 1  return [LOOK, TEXT_START] }
+    if c == code("z") { at += 1  return [LOOK, TEXT_END] }
+    if perl {
+        if c == code("Z") { at += 1  return [LOOK, TEXT_END] }
+        if c == code("k") {
+            at += 1
+            alloc open := now()
+            at += 1
+            alloc close := open == 60 ? 62 : open == 39 ? 39 : open == 123 ? 125 : -1
+            if close < 0 { wrong("the name of a group is missing") }
+            return [BACK, group_named(name_until(close))]
+        }
+        if c == code("g") { wrong("\\g is not known") }
+        if c == code("R") {
+            at += 1
+            return [ATOM, [ALT, [[CAT, [[SET, [13, 13]], [SET, [10, 10]]]], [SET, [10, 13, 133, 133, 8232, 8233]]]]]
+        }
+        if c == code("N") { at += 1  return [SET, [0, 9, 11, 12, 14, classes.LAST]] }
+        if c == code("Q") {
+            at += 1
+            alloc row := []
+            loop more() and not here("\\E") {
+                append(row, one(now()))
+                at += 1
+            }
+            take_if("\\E")
+            return length(row) == 0 ? none : cat_of(row)
+        }
+        if c == code("E") { at += 1  return none }
+        if c == code("G") or c == code("X") { wrong(f"\\{chr(c)} is not known") }
+    } else {
+        if c == 60 { at += 1  return [LOOK, WORD_START] }
+        if c == 62 { at += 1  return [LOOK, WORD_END] }
+    }
+    alloc what := character(false)
+    if type_of(what) == 2 { return one(what) }
+    return of_set(what)
+}
+
+proc back_by_number() {
+    alloc from := at
+    alloc n := number()
+    if n >= 10 and n > groups {
+        # Not a group: a character by its number in octal.
+        at := from
+        alloc value := 0
+        alloc digits := 0
+        loop digits < 3 and now() >= 48 and now() <= 55 {
+            value := value * 8 + now() - 48
+            at += 1
+            digits += 1
+        }
+        if digits > 0 { return one(value) }
+        at := from
+        n := number()
+    }
+    append(asked, n)
+    return [BACK, n]
+}
+
+# The character or the set after a \, whose letter is at `at`.
+proc character(in_set) {
+    alloc c := now()
+    at += 1
+    if c == code("d") { return digit_set() }
+    if c == code("D") { return not_set("D", digit_set()) }
+    if c == code("w") { return perl ? perl_word_set() : word_set() }
+    if c == code("W") { return perl ? not_set("PW", perl_word_set()) : not_set("W", word_set()) }
+    if c == code("s") { return space_set() }
+    if c == code("S") { return not_set("S", space_set()) }
+    if c == code("n") { return 10 }
+    if c == code("r") { return 13 }
+    if c == code("t") { return 9 }
+    if c == code("f") { return 12 }
+    if c == code("a") { return 7 }
+    if c == code("p") or c == code("P") { return property(c == code("P")) }
+    if c == code("x") { return by_hex() }
+    if perl {
+        if c == code("v") { return [10, 13, 133, 133, 8232, 8233] }
+        if c == code("V") { return classes.others([10, 13, 133, 133, 8232, 8233]) }
+        if c == code("h") { return blanks() }
+        if c == code("H") { return classes.others(blanks()) }
+        if c == code("e") { return 27 }
+        if c == code("b") and in_set { return 8 }
+        if c == code("c") {
+            alloc letter := now()
+            if letter < 32 or letter > 126 { wrong("a letter is missing after \\c") }
+            at += 1
+            return (letter >= 97 and letter <= 122 ? letter - 32 : letter) ^ 64
+        }
+        if c == code("o") and now() == 123 {
+            at += 1
+            alloc big := 0
+            loop now() >= 48 and now() <= 55 { big := big * 8 + now() - 48  at += 1 }
+            if now() != 125 { wrong("a { is not closed") }
+            at += 1
+            return big
+        }
+        if c >= 48 and c <= 55 {
+            alloc v := c - 48
+            alloc more_digits := 2
+            loop more_digits > 0 and now() >= 48 and now() <= 55 {
+                v := v * 8 + now() - 48
+                at += 1
+                more_digits -= 1
+            }
+            return v
+        }
+        if c > 127 or not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)) { return c }
+    } else {
+        if c == code("v") { return 11 }
+        if c == code("u") { return by_hex_of(4) }
+        if c == code("U") { return by_hex_of(8) }
+        if is_punctuation(c) and c != 60 and c != 62 { return c }
+    }
+    wrong(f"\\{chr(c)} is not known")
+}
+
+proc blanks() { return [9, 9, 32, 32, 160, 160, 5760, 5760, 6158, 6158, 8192, 8202, 8239, 8239, 8287, 8287, 12288, 12288] }
+
+proc hex_value(c) {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    return -1
+}
+
+proc in_braces() {
+    at += 1
+    alloc value := 0
+    alloc digits := 0
+    loop more() and now() != 125 {
+        alloc h := hex_value(now())
+        if h < 0 { wrong("a number in hexadecimal is wrong") }
+        value := value * 16 + h
+        if value > classes.LAST { wrong("there is no such character") }
+        digits += 1
+        at += 1
+    }
+    if not more() or digits == 0 { wrong("a number in hexadecimal is not closed") }
+    at += 1
+    return good(value)
+}
+
+proc good(value) {
+    if value > classes.LAST or (value >= 0xD800 and value <= 0xDFFF) { wrong("there is no such character") }
+    return value
+}
+
+proc by_hex() {
+    if now() == 123 { return in_braces() }
+    if not perl { return by_hex_of(2) }
+    alloc value := 0
+    alloc left := 2
+    loop left > 0 and more() and hex_value(now()) >= 0 {
+        value := value * 16 + hex_value(now())
+        at += 1
+        left -= 1
+    }
+    return value
+}
+
+proc by_hex_of(digits) {
+    if now() == 123 { return in_braces() }
+    alloc value := 0
+    for _ in 0..digits {
+        alloc h := more() ? hex_value(now()) : -1
+        if h < 0 { wrong("a number in hexadecimal is wrong") }
+        value := value * 16 + h
+        at += 1
+    }
+    return good(value)
+}
+
+# \p{...} \pL
+proc property(negated) {
+    alloc name := ""
+    if now() == 123 {
+        alloc from := at + 1
+        loop more() and now() != 125 { at += 1 }
+        if not more() { wrong("a { is not closed") }
+        name := list_join([chr(c) for c in t[from:at]], "")
+        at += 1
+    } else {
+        if not more() { wrong("the name of a property is missing") }
+        name := chr(now())
+        at += 1
+    }
+    if perl and name[0:1] == "^" {
+        negated := not negated
+        name := name[1:]
+    }
+    alloc set := property_set(name)
+    if perl and any_case and (set == classes.of_kind("Lu") or set == classes.of_kind("Ll") or set == classes.of_kind("Lt")) {
+        set := classes.of_kind("LC")
+    }
+    if set == none { wrong(f"there is no property {name} of characters") }
+    return negated ? classes.others(set) : set
+}
+
+proc loose(name) {
+    alloc out := []
+    for ch in name {
+        alloc c := ascii(ch)
+        if c == 32 or c == 45 or c == 95 { continue }
+        append(out, c >= 65 and c <= 90 ? chr(c + 32) : ch)
+    }
+    return list_join(out, "")
+}
+
+# Rust and Perl do not mind how the letters are written: \p{greek}, \p{Is_L}.
+alloc by_name := {}
+proc property_set(name) {
+    if length(by_name) == 0 {
+        for entry in split_blanks(classes_names()) {
+            for alias in split_on(entry, "/") { by_name[loose(alias)] := alias }
+        }
+    }
+    alloc wanted := name
+    alloc value := none
+    for sign in ["!=", "=", ":"] {
+        alloc cut := str_find(name, sign)
+        if cut > 0 and sign != "!=" {
+            wanted := name[:cut]
+            value := name[cut + 1:]
+            break
+        }
+    }
+    try {
+        if value != none {
+            alloc kind := loose(wanted)
+            alloc real := by_name[loose(value)] ?? value
+            if kind == "gc" or kind == "generalcategory" { return classes.of_kind(real) }
+            if kind == "sc" or kind == "script" { return classes.of_script(real, false) }
+            if kind == "scx" or kind == "scriptextensions" { return classes.of_script(real, true) }
+            return none
+        }
+        alloc plain := loose(wanted)
+        if plain == "any" { return [0, classes.LAST] }
+        if plain == "ascii" { return [0, 127] }
+        if plain == "assigned" { return classes.others(classes.of_kind("Cn")) }
+        alloc alias2 := by_name[plain] ?? wanted
+        alloc found := classes.of_kind(alias2)
+        if found != none { return found }
+        found := classes.having(alias2)
+        if found != none { return found }
+        found := classes.of_script(alias2, perl)
+        return found == none and plain[:2] == "is" ? property_set(plain[2:]) : found
+    } except { return none }
+}
+
+proc classes_names() {
+    alloc whole := "L/Letter M/Mark/Combining_Mark N/Number P/Punctuation/punct S/Symbol Z/Separator C/Other LC/Cased_Letter"
+    return f"{tables.kind_names()} {tables.script_names()} {tables.names()} {whole}"
+}
+
+proc split_on(text, sign) {
+    alloc out := []
+    alloc from := 0
+    loop true {
+        alloc next := str_find(text, sign, from)
+        if next < 0 { break }
+        append(out, text[from:next])
+        from := next + 1
+    }
+    append(out, text[from:])
+    return out
+}
+proc split_blanks(text) { return [w for w in split_on(text, " ") if w != ""] }
+
+# --- sets in [ ] -------------------------------------------------------------------
+
+# The [ is at `at`.
+proc set_in_brackets(depth) {
+    if depth > 100 { wrong("too many brackets in each other") }
+    at += 1
+    alloc negated := take_if("^")
+    alloc parts := []
+    alloc total := none                    # what && -- and ~~ have made so far
+    alloc how := 0
+    alloc first := true
+    loop true {
+        if spaced and not perl { skip_blanks() }
+        alloc c := now()
+        if c < 0 { wrong("a [ is not closed") }
+        if c == 93 and not first {
+            at += 1
+            break
+        }
+        if not perl {
+            if first and c == 45 {
+                # Any number of - at the beginning stand for themselves.
+                loop now() == 45 {
+                    at += 1
+                    append(parts, one(45)[1])
+                }
+                first := false
+                continue
+            }
+            if c == 91 {
+                first := false
+                alloc named := posix()
+                append(parts, named != none ? named : set_in_brackets(depth + 1))
+                continue
+            }
+            if here("&&") or here("--") or here("~~") {
+                total := put_together(total, how, classes.set_of(flat(parts)))
+                parts := []
+                how := c
+                at += 2
+                continue
+            }
+        } elif c == 91 {
+            alloc named2 := posix()
+            if named2 != none {
+                first := false
+                append(parts, named2)
+                continue
+            }
+        }
+        first := false
+        if perl and take_if("\\E") { continue }
+        if perl and take_if("\\Q") {
+            loop more() and not here("\\E") {
+                append(parts, one(now())[1])
+                at += 1
+            }
+            continue
+        }
+        alloc from := in_a_set()
+        if now() == 45 and at + 1 < length(t) and t[at + 1] != 93 and (perl or t[at + 1] != 45) {
+            if perl and type_of(from) != 2 { wrong("a range of characters is wrong") }
+            at += 1
+            alloc to := in_a_set()
+            if type_of(from) != 2 or type_of(to) != 2 { wrong("a range of characters is wrong") }
+            if from > to { wrong("a range of characters is the wrong way round") }
+            append(parts, any_case ? classes.any_case([from, to], true) : [from, to])
+            continue
+        }
+        append(parts, type_of(from) == 2 ? one(from)[1] : of_set(from)[1])
+    }
+    alloc set := put_together(total, how, classes.set_of(flat(parts)))
+    return negated ? classes.others(set) : set
+}
+
+proc flat(parts) {
+    alloc out := []
+    for p in parts {
+        for x in p { append(out, x) }
+    }
+    return out
+}
+
+proc put_together(total, how, set) {
+    if total == none { return set }
+    if how == 38 { return classes.in_both(total, set) }
+    if how == 45 { return classes.without(total, set) }
+    return classes.without(classes.together(total, set), classes.in_both(total, set))
+}
+
+# A character or a set in [ ].
+proc in_a_set() {
+    alloc c := now()
+    if c != 92 {
+        at += 1
+        return c
+    }
+    at += 1
+    if not more() { wrong("a \\ at the end") }
+    return character(true)
+}
+
+# [:alpha:] or none.
+proc posix() {
+    if not here("[:") { return none }
+    alloc k := at + 2
+    alloc negated := k < length(t) and t[k] == 94
+    if negated { k += 1 }
+    alloc from := k
+    loop k < length(t) and t[k] >= 97 and t[k] <= 122 { k += 1 }
+    if k + 1 >= length(t) or t[k] != 58 or t[k + 1] != 93 { return none }
+    alloc name := list_join([chr(c) for c in t[from:k]], "")
+    if not has_key(POSIX, name) {
+        if perl { wrong(f"there is no set [:{name}:]") }
+        return none
+    }
+    at := k + 2
+    alloc set := perl ? wide_posix(name) : of_set(POSIX[name])[1]
+    return negated ? classes.others(set) : set
+}
+
+# Perl's mean all of Unicode here.
+proc wide_posix(name) {
+    if name == "alpha" { return classes.of_kind("L") }
+    if name == "alnum" { return classes.union([classes.of_kind("L"), classes.of_kind("N")]) }
+    if name == "digit" { return digit_set() }
+    if name == "lower" { return any_case ? classes.of_kind("LC") : classes.of_kind("Ll") }
+    if name == "upper" { return any_case ? classes.of_kind("LC") : classes.of_kind("Lu") }
+    if name == "space" { return space_set() }
+    if name == "word" { return perl_word_set() }
+    if name == "blank" { return blanks() }
+    if name == "punct" { return classes.union([classes.of_kind("P"), [36, 36, 43, 43, 60, 62, 94, 94, 96, 96, 124, 124, 126, 126]]) }
+    return POSIX[name]
+}
+
+# --- a match that stays in its line --------------------------------------------------
+
+# The same tree with sets that have no end of a line. One that has nothing
+# else cannot be: then only Perl's way is left.
+proc without_ends(node) {
+    alloc kind := node[0]
+    if kind == SET {
+        alloc set := node[1]
+        if length(set) == 0 { return node }
+        if set[0] > 13 or (length(set) == 2 and set[0] == set[1] and set[0] != 10 and set[0] != 13) { return node }
+        alloc less := classes.without(set, [10, 10, 13, 13])
+        if length(less) == 0 { wrong("the end of a line cannot be in a search by lines") }
+        return [SET, less]
+    }
+    if kind == CAT or kind == ALT { return [kind, [without_ends(n) for n in node[1]]] }
+    if kind == REP { return [REP, without_ends(node[1]), node[2], node[3], node[4]] }
+    if kind == GROUP { return [GROUP, without_ends(node[1]), node[2]] }
+    return node
+}

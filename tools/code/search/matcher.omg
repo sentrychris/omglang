@@ -1,0 +1,1088 @@
+;;;omg
+
+# tools/code/search/matcher.omg
+#
+# Finds a pattern in the bytes of a file, quickly. `matcher.compile(source,
+# options)` makes a Matcher from what regex.omg reads; `m.next(from)` finds
+# the first match at or after a place in the bytes that `m.look_at(bytes)`
+# got, and puts it into `m.from` and `m.to`.
+#
+# Three things find it, the quick ones for the others:
+#
+#   - The window: a row of places that every match has in it, with the bytes
+#     that can be at each ("class" in "class \w+"). A byte that is in none of
+#     them lets the search jump over as many bytes as the window has places.
+#   - The automaton: all ways through the pattern at once, one step for each
+#     character. A step that was made once is remembered in a table. One goes
+#     forward and says where the match ends, one backward and says where it
+#     begins.
+#   - For what can look ahead and back (\1, (?=...)) the program for regular
+#     expressions of tools/browser/js, on the lines where the automaton for a
+#     simpler pattern, which fits at least as often, found something.
+#
+# With `lines` a match is in one line; ends of lines are "\n", and for ^ and $
+# also "\r".
+
+import "../../browser/classes.omg" as classes
+import "../../browser/js/matcher.omg" as slow
+import "../../../std/list.omg" as lists
+import "../../../std/str.omg" as str
+import "regex.omg" as regex
+
+# --- the program -------------------------------------------------------------------
+
+# A pattern as a small program, for the automaton: rows of three numbers.
+alloc P_SET := 0               # set, next: one character
+alloc P_WAYS := 1              # a, b: go on at both, a is the better one
+alloc P_LOOK := 2              # which, next
+alloc P_FOUND := 3
+alloc P_ANY := 4               # -, next: any character at all, and what is none
+alloc MOST_STEPS := 60000
+
+# Kinds of characters, for looks.
+alloc K_NONE := 0              # beginning or end of the text
+alloc K_OTHER := 1
+alloc K_WORD := 2
+alloc K_LF := 3
+alloc K_CR := 4
+
+# How often each byte comes in 100,000 bytes of programs and their texts.
+alloc OFTEN := [
+    20, 8, 2, 2, 1, 1, 1, 1, 1, 1, 2398, 1, 1, 20, 1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 24636, 128, 1649, 275, 81, 29, 69,
+    116, 1314, 1314, 128, 318, 1664, 807, 1245, 327, 1094, 628, 428, 277, 276, 217, 251, 140, 200, 140, 1016, 167, 188, 1470, 218, 90, 11,
+    286, 108, 163, 158, 286, 196, 99, 85, 191, 30, 66, 149, 134, 159, 206, 135, 34, 174, 250, 257, 93, 62, 97, 46, 49, 36, 530, 92, 525, 14,
+    1099, 227, 3421, 775, 1774, 1712, 5194, 1465, 880, 1489, 2792, 89, 618, 2588, 1227, 3175, 3593, 1415, 90, 3090, 3179, 4001, 1196, 423,
+    807, 486, 600, 113, 626, 85, 627, 5, 1
+]
+
+proc often(byte) { return byte < 128 ? OFTEN[byte] : 24 }
+
+# Gives each set of the tree its number, the same for the same set, and puts
+# each once into `sets`.
+proc number_sets(node, sets) {
+    alloc kind := node[0]
+    if kind == regex.SET {
+        for i, other in sets {
+            if length(other) == length(node[1]) and other == node[1] {
+                append(node, i)
+                return none
+            }
+        }
+        append(node, length(sets))
+        append(sets, node[1])
+    } elif kind == regex.CAT or kind == regex.ALT {
+        for each in node[1] { number_sets(each, sets) }
+    } elif kind == regex.REP or kind == regex.GROUP or kind == regex.ATOM { number_sets(node[1], sets) }
+}
+
+proc may_be_empty(node) {
+    alloc kind := node[0]
+    if kind == regex.SET { return false }
+    if kind == regex.CAT {
+        for each in node[1] { if not may_be_empty(each) { return false } }
+        return true
+    }
+    if kind == regex.ALT {
+        for each in node[1] { if may_be_empty(each) { return true } }
+        return false
+    }
+    if kind == regex.REP { return node[2] == 0 or may_be_empty(node[1]) }
+    return kind == regex.GROUP or kind == regex.ATOM ? may_be_empty(node[1]) : true
+}
+
+class Program {
+    proc init(tree, back) {
+        self.ops := []
+        self.looks := 0                  # which kinds of looks it has, as bits
+        self.back := back
+        alloc end := self.put(P_FOUND, 0, 0)
+        self.begin := self.write(tree, end)
+        # The same, but it may begin later as well.
+        alloc later := self.put(P_ANY, 0, 0)
+        self.hunt := self.put(P_WAYS, self.begin, later)
+        self.ops[later + 2] := self.hunt
+    }
+
+    # Every piece is written behind what follows it, whose number it gets.
+    proc put(op, a, b) {
+        alloc at := length(self.ops)
+        if at > 3 * MOST_STEPS { raise("PatternError", "the pattern is too large") }
+        append(self.ops, op)
+        append(self.ops, a)
+        append(self.ops, b)
+        return at
+    }
+
+    proc write(node, next) {
+        alloc kind := node[0]
+        if kind == regex.EMPTY { return next }
+        if kind == regex.SET {
+            return self.put(P_SET, node[2], next)
+        }
+        if kind == regex.CAT {
+            alloc list := node[1]
+            if self.back {
+                for each in list { next := self.write(each, next) }
+            } else {
+                alloc i := length(list) - 1
+                loop i >= 0 {
+                    next := self.write(list[i], next)
+                    i -= 1
+                }
+            }
+            return next
+        }
+        if kind == regex.ALT {
+            alloc ways := [self.write(each, next) for each in node[1]]
+            alloc i := length(ways) - 2
+            alloc at := ways[length(ways) - 1]
+            loop i >= 0 {
+                at := self.put(P_WAYS, ways[i], at)
+                i -= 1
+            }
+            return at
+        }
+        if kind == regex.LOOK {
+            self.looks := self.looks | (1 << node[1])
+            return self.put(P_LOOK, node[1], next)
+        }
+        if kind == regex.GROUP or kind == regex.ATOM { return self.write(node[1], next) }
+        if kind == regex.REP {
+            alloc [_, inner, least, most, greedy] := node
+            if most < 0 {
+                alloc again := self.put(P_WAYS, 0, 0)
+                alloc body := self.write(inner, again)
+                self.ops[again + 1] := greedy ? body : next
+                self.ops[again + 2] := greedy ? next : body
+                # What may be empty is written as (a+)? instead of a*: so a turn
+                # that found nothing can end the loop, as in Rust.
+                if least == 0 and may_be_empty(inner) {
+                    again := greedy ? self.put(P_WAYS, body, next) : self.put(P_WAYS, next, body)
+                }
+                next := least == 0 ? again : body
+                least := least == 0 ? 0 : least - 1
+            } else {
+                alloc optional := most - least
+                alloc out := next
+                loop optional > 0 {
+                    alloc more := self.write(inner, next)
+                    next := greedy ? self.put(P_WAYS, more, out) : self.put(P_WAYS, out, more)
+                    optional -= 1
+                }
+            }
+            loop least > 0 {
+                next := self.write(inner, next)
+                least -= 1
+            }
+            return next
+        }
+        raise("PatternError", "this is only for the slow way")
+    }
+}
+
+# --- classes of characters -----------------------------------------------------------
+
+# Characters that are in the same sets are the same to the pattern: all
+# characters fall into a few classes.
+class Classes {
+    # sets: of the pattern. words: none, or the letters of words when it has
+    # looks for their edges. ends: it has looks for the ends of lines.
+    proc init(sets, words, ends) {
+        alloc all := [set for set in sets]
+        alloc own := length(all)
+        append(all, words ?? [])
+        append(all, ends ? [10, 10] : [])
+        append(all, ends ? [13, 13] : [])
+        alloc starts := [0]
+        alloc ids := [0]
+        alloc rows := [[]]               # for each class: in which sets it is
+        for set in all {
+            if length(set) == 0 {
+                rows := [[*r, false] for r in rows]
+                continue
+            }
+            [starts, ids, rows] := split(starts, ids, rows, set)
+        }
+        self.starts := starts
+        self.ids := ids
+        self.count := length(rows)
+        self.wrong := self.count         # bytes that are no character
+        self.edge := self.count + 1      # the end of the text
+        self.members := []
+        for k in 0..own {
+            alloc row := bytes_repeat(0, self.count + 2)
+            for c, r in rows { row[c] := r[k] ? 1 : 0 }
+            append(self.members, row)
+        }
+        self.kinds := [r[own] ? K_WORD : r[own + 1] ? K_LF : r[own + 2] ? K_CR : K_OTHER for r in rows]
+        append(self.kinds, K_OTHER)
+        append(self.kinds, K_NONE)
+        self.of_byte := [self.find(c) for c in 0..128]
+        self.bytes_of := [[] for _ in 0..self.count]
+        for c in 0..128 { append(self.bytes_of[self.of_byte[c]], c) }
+        self.blocks := none              # made for the first character that is not ASCII
+    }
+
+    proc find(c) {
+        alloc low := 0
+        alloc high := length(self.starts)
+        loop high - low > 1 {
+            alloc middle := (low + high) // 2
+            if self.starts[middle] <= c { low := middle } else { high := middle }
+        }
+        return self.ids[low]
+    }
+
+    proc of(c) {
+        if c < 128 { return self.of_byte[c] }
+        if self.blocks == none { self.blocks := list_repeat(none, 0x110000 >> 6) }
+        alloc block := self.blocks[c >> 6]
+        if block == none {
+            alloc from := (c >> 6) << 6
+            block := [self.find(k) for k in from..from + 64]
+            self.blocks[c >> 6] := block
+        }
+        return block[c & 63]
+    }
+}
+
+# Cuts the stretches of characters where `set` begins and ends.
+proc split(starts, ids, rows, set) {
+    alloc new_starts := []
+    alloc new_ids := []
+    alloc new_rows := []
+    alloc number := {}
+    alloc i := 0
+    alloc k := 0
+    alloc at := 0
+    loop at <= classes.LAST {
+        loop i + 1 < length(starts) and starts[i + 1] <= at { i += 1 }
+        loop k < length(set) and set[k + 1] < at { k += 2 }
+        alloc inside := k < length(set) and set[k] <= at
+        alloc end := i + 1 < length(starts) ? starts[i + 1] : classes.LAST + 1
+        if k < length(set) {
+            alloc edge := inside ? set[k + 1] + 1 : set[k]
+            if edge < end { end := edge }
+        }
+        alloc key := ids[i] * 2 + (inside ? 1 : 0)
+        if not has_key(number, key) {
+            number[key] := length(new_rows)
+            append(new_rows, [*rows[ids[i]], inside])
+        }
+        append(new_starts, at)
+        append(new_ids, number[key])
+        at := end
+    }
+    return [new_starts, new_ids, new_rows]
+}
+
+# --- the automaton ------------------------------------------------------------------
+
+alloc MOST_STATES := 4000
+alloc UNKNOWN := -1
+
+# Whether the look `which` fits between two kinds of characters.
+proc fits(which, before, after) {
+    if which == regex.LINE_START { return before == K_NONE or before == K_LF or (before == K_CR and after != K_LF) }
+    if which == regex.LINE_END { return after == K_NONE or after == K_CR or (after == K_LF and before != K_CR) }
+    if which == regex.TEXT_START { return before == K_NONE }
+    if which == regex.TEXT_END { return after == K_NONE }
+    alloc word_before := before == K_WORD
+    alloc word_after := after == K_WORD
+    if which == regex.EDGE { return word_before != word_after }
+    if which == regex.NO_EDGE { return word_before == word_after }
+    if which == regex.WORD_START { return not word_before and word_after }
+    if which == regex.WORD_END { return word_before and not word_after }
+    if which == regex.BEFORE_WORD { return not word_before }
+    return not word_after
+}
+
+# The table of an automaton that is made while it runs. A state is the row of
+# places in the program that the next character can go on from, best first. Its
+# line in the table has a place for each ASCII character and, from 128 on, for
+# each class. What is there: the line of the next state; below 0 when there is
+# something to do: UNKNOWN, or -2 - line for a state that says "found before
+# the last character" or from which nothing leads on (line 0).
+class Automaton {
+    # anywhere: a match may begin at every character, else only at the first.
+    # longest: all matches count, not only the best one.
+    proc init(program, groups, anywhere, longest) {
+        self.program := program
+        self.groups := groups
+        self.anywhere := anywhere
+        self.longest := longest
+        self.width := 128 + groups.count + 2
+        self.seen := bytes_repeat(0, length(program.ops) // 3)
+        self.looks := program.looks != 0
+        self.forget()
+    }
+
+    proc forget() {
+        self.table := list_repeat(UNKNOWN, self.width)
+        self.states := [[]]              # state 0 leads nowhere
+        self.before := [K_OTHER]         # the kind of the last character, for looks
+        self.found := [false]
+        self.lines_of := {}
+        self.begins := [-1, -1, -1, -1, -1]
+    }
+
+    proc state(threads, before, found) {
+        if length(threads) == 0 and not found { return 0 }
+        alloc key := f"{before} {found} {threads}"
+        alloc line := self.lines_of[key] ?? -1
+        if line >= 0 { return line }
+        if length(self.states) >= MOST_STATES { self.forget() }
+        line := length(self.states) * self.width
+        for _ in 0..self.width { append(self.table, UNKNOWN) }
+        append(self.states, threads)
+        append(self.before, before)
+        append(self.found, found)
+        self.lines_of[key] := line
+        return line
+    }
+
+    proc first(kind) {
+        alloc before := self.looks ? kind : 0
+        alloc line := self.begins[before]
+        if line < 0 {
+            line := self.state([self.anywhere ? self.program.hunt : self.program.begin], before, false)
+            self.begins[before] := line
+        }
+        return line
+    }
+
+    proc go_or_known(line, group) {
+        alloc to := self.table[line + 128 + group]
+        return to == UNKNOWN ? self.go(line, group) : to
+    }
+
+    # Where the character of class `group` leads from the state at `line`.
+    # Looks between the last character and this one are worked out now.
+    proc go(line, group) {
+        alloc number := line // self.width
+        alloc kinds := self.groups.kinds
+        alloc before := self.before[number]
+        alloc after := kinds[group]
+        if self.program.back { [before, after] := [after, before] }
+        alloc ops := self.program.ops
+        alloc seen := self.seen
+        alloc members := self.groups.members
+        alloc next := []
+        alloc done := []                 # places seen, to be forgotten again
+        alloc taken := {}
+        alloc found := false
+        alloc stack := []
+        for start in self.states[number] {
+            append(stack, start)
+            loop length(stack) > 0 {
+                alloc at := list_pop(stack)
+                if seen[at // 3] == 1 { continue }
+                seen[at // 3] := 1
+                append(done, at)
+                alloc op := ops[at]
+                if op == P_SET {
+                    if members[ops[at + 1]][group] == 1 {
+                        alloc to := ops[at + 2]
+                        if not has_key(taken, to) {
+                            taken[to] := true
+                            append(next, to)
+                        }
+                    }
+                } elif op == P_WAYS {
+                    append(stack, ops[at + 2])
+                    append(stack, ops[at + 1])
+                } elif op == P_LOOK {
+                    if fits(ops[at + 1], before, after) { append(stack, ops[at + 2]) }
+                } elif op == P_ANY {
+                    append(next, ops[at + 2])
+                } else {
+                    found := true
+                    if not self.longest {
+                        stack := []
+                        break
+                    }
+                }
+            }
+            if found and not self.longest { break }
+        }
+        for at in done { seen[at // 3] := 0 }
+        alloc states := length(self.states)
+        alloc to := self.state(next, self.looks ? kinds[group] : 0, found)
+        alloc value := found or to == 0 ? -2 - to : to
+        if length(self.states) >= states {
+            alloc table := self.table
+            table[line + 128 + group] := value
+            if group < self.groups.count {
+                for c in self.groups.bytes_of[group] { table[line + c] := value }
+            }
+        }
+        return value
+    }
+}
+
+# The class of the character at `i`, whose first byte is not ASCII, and how
+# many bytes it has: class * 8 + bytes.
+proc wide(groups, b, i, n) {
+    alloc c := b[i]
+    if c >= 0xC2 and c < 0xE0 {
+        if i + 1 < n and b[i + 1] & 0xC0 == 0x80 { return groups.of(((c & 31) << 6) | (b[i + 1] & 63)) * 8 + 2 }
+    } elif c >= 0xE0 and c < 0xF0 {
+        if i + 2 < n and b[i + 1] & 0xC0 == 0x80 and b[i + 2] & 0xC0 == 0x80 {
+            alloc code := ((c & 15) << 12) | ((b[i + 1] & 63) << 6) | (b[i + 2] & 63)
+            if code >= 0x800 and (code < 0xD800 or code > 0xDFFF) { return groups.of(code) * 8 + 3 }
+        }
+    } elif c >= 0xF0 and c < 0xF5 {
+        if i + 3 < n and b[i + 1] & 0xC0 == 0x80 and b[i + 2] & 0xC0 == 0x80 and b[i + 3] & 0xC0 == 0x80 {
+            alloc code4 := ((c & 7) << 18) | ((b[i + 1] & 63) << 12) | ((b[i + 2] & 63) << 6) | (b[i + 3] & 63)
+            if code4 >= 0x10000 and code4 <= 0x10FFFF { return groups.of(code4) * 8 + 4 }
+        }
+    }
+    return groups.wrong * 8 + 1
+}
+
+# The same for the character that ends before `i`.
+proc wide_back(groups, b, i) {
+    alloc from := i - 1
+    loop from > 0 and i - from < 4 and b[from] & 0xC0 == 0x80 { from -= 1 }
+    if b[from] >= 0xC0 {
+        alloc both := wide(groups, b, from, i)
+        if both & 7 == i - from { return both }
+    }
+    return groups.wrong * 8 + 1
+}
+
+proc class_at(groups, b, i, n) {
+    if i >= n { return groups.edge }
+    return b[i] < 128 ? groups.of_byte[b[i]] : wide(groups, b, i, n) >> 3
+}
+
+proc class_before(groups, b, i) {
+    if i <= 0 { return groups.edge }
+    return b[i - 1] < 128 ? groups.of_byte[b[i - 1]] : wide_back(groups, b, i) >> 3
+}
+
+# Runs from `at` to `end` in the `n` bytes of `b`: the end of the best match
+# or -1. `early`: the first place where it is sure that there is one.
+proc forward(auto, b, at, end, n, early) {
+    alloc groups := auto.groups
+    alloc line := auto.first(auto.looks ? groups.kinds[class_before(groups, b, at)] : 0)
+    alloc table := auto.table
+    alloc found := -1
+    alloc i := at
+    loop i < end {
+        alloc c := b[i]
+        alloc size := 1
+        if c >= 128 {
+            alloc both := wide(groups, b, i, n)
+            size := both & 7
+            c := 128 + (both >> 3)
+        }
+        alloc to := table[line + c]
+        if to >= 0 { line := to } else {
+            if to == UNKNOWN {
+                to := auto.go(line, c < 128 ? groups.of_byte[c] : c - 128)
+                table := auto.table
+            }
+            if to >= 0 { line := to } else {
+                line := -2 - to
+                if line == 0 { return found }
+                found := i
+                if early { return found }
+            }
+        }
+        i += size
+    }
+    alloc last := auto.go_or_known(line, class_at(groups, b, end, n))
+    return last < -2 ? end : found
+}
+
+# Runs back from `at` to `from`: where the longest match that ends at `at`
+# begins, or -1.
+proc backward(auto, b, at, from, n) {
+    alloc groups := auto.groups
+    alloc line := auto.first(auto.looks ? groups.kinds[class_at(groups, b, at, n)] : 0)
+    alloc table := auto.table
+    alloc found := -1
+    alloc i := at
+    loop i > from {
+        alloc c := b[i - 1]
+        alloc size := 1
+        if c >= 128 {
+            alloc both := wide_back(groups, b, i)
+            size := both & 7
+            c := 128 + (both >> 3)
+        }
+        alloc to := table[line + c]
+        if to >= 0 { line := to } else {
+            if to == UNKNOWN {
+                to := auto.go(line, c < 128 ? groups.of_byte[c] : c - 128)
+                table := auto.table
+            }
+            if to >= 0 { line := to } else {
+                line := -2 - to
+                if line == 0 { return found }
+                found := i
+            }
+        }
+        i -= size
+    }
+    alloc last := auto.go_or_known(line, class_before(groups, b, from))
+    return last < -2 ? from : found
+}
+
+# An automaton for a tree that has to fit from the beginning of a text on.
+proc whole(tree) {
+    alloc sets := []
+    number_sets(tree, sets)
+    alloc program := Program(tree, false)
+    return Automaton(program, Classes(sets, none, false), false, false)
+}
+
+# --- the window ---------------------------------------------------------------------
+
+alloc WIDEST := 24             # places of a window
+alloc STEP_COST := 2.6         # of the automaton for a byte, in ns
+
+# The bytes that characters of `set` have at each place, for each length that
+# they can have: [[bytes at the first place, ...], ...]. Bytes as 256 flags.
+proc variants_of(set) {
+    alloc out := []
+    for [low, high, size] in [[0, 0x7F, 1], [0x80, 0x7FF, 2], [0x800, 0xFFFF, 3], [0x10000, 0x10FFFF, 4]] {
+        alloc places := none
+        alloc i := 0
+        loop i < length(set) {
+            alloc a := set[i] > low ? set[i] : low
+            alloc z := set[i + 1] < high ? set[i + 1] : high
+            i += 2
+            if a > z { continue }
+            if places == none { places := [bytes_repeat(0, 256) for _ in 0..size] }
+            for k in 0..size {
+                alloc shift := 6 * (size - 1 - k)
+                alloc from := a >> shift
+                alloc to := z >> shift
+                alloc lead := k > 0 ? 0x80 : size == 1 ? 0 : size == 2 ? 0xC0 : size == 3 ? 0xE0 : 0xF0
+                alloc mask := k > 0 ? 63 : size == 1 ? 127 : size == 2 ? 31 : size == 3 ? 15 : 7
+                alloc row := places[k]
+                if to - from >= mask { [from, to] := [0, mask] }
+                loop from <= to {
+                    row[lead | (from & mask)] := 1
+                    from += 1
+                }
+            }
+        }
+        if places != none { append(out, places) }
+    }
+    return out
+}
+
+# The pattern as a row of things that follow each other: a list of variants
+# or none where anything can be. -> false when it became too much.
+proc in_a_row(node, out) {
+    if length(out) > 400 { return false }
+    alloc kind := node[0]
+    if kind == regex.EMPTY or kind == regex.LOOK or kind == regex.AROUND { return true }
+    if kind == regex.SET {
+        append(out, length(node[1]) == 0 ? none : variants_of(node[1]))
+        return true
+    }
+    if kind == regex.CAT {
+        for each in node[1] { if not in_a_row(each, out) { return false } }
+        return true
+    }
+    if kind == regex.GROUP or kind == regex.ATOM { return in_a_row(node[1], out) }
+    if kind == regex.REP {
+        alloc times := node[2]
+        loop times > 0 {
+            if not in_a_row(node[1], out) { return false }
+            times -= 1
+            if length(out) > 60 { break }
+        }
+        if times > 0 or node[3] != node[2] { append(out, none) }
+        return true
+    }
+    if kind == regex.ALT {
+        # Each way is one variant when all are short rows of single bytes.
+        alloc ways := []
+        for each in node[1] {
+            alloc row := []
+            if not in_a_row(each, row) { return false }
+            alloc variants := [[]]
+            for item in row {
+                if item == none or length(item) * length(variants) > 6 {
+                    variants := none
+                    break
+                }
+                alloc longer := []
+                for v in variants {
+                    for w in item { append(longer, [*v, *w]) }
+                }
+                variants := longer
+            }
+            if variants == none or length(ways) > 24 {
+                ways := none
+                break
+            }
+            for v in variants { append(ways, v) }
+        }
+        if ways == none or length([v for v in ways if length(v) == 0]) > 0 { append(out, none) } else { append(out, ways) }
+        return true
+    }
+    append(out, none)
+    return true
+}
+
+class Window {
+    # places: from the last to the first, for each the bytes that can be there.
+    proc init(places, exact) {
+        self.size := length(places)
+        self.exact := exact              # what fits is a match, and there is no other
+        self.skip := bytes_repeat(self.size, 256)
+        self.next := bytes_repeat(self.size, 256)
+        self.masks := list_repeat(0, 256)
+        alloc j := self.size - 1
+        loop j >= 0 {
+            alloc row := places[j]
+            for c in 0..256 {
+                if row[c] == 1 {
+                    self.skip[c] := j
+                    if j > 0 { self.next[c] := j }
+                    self.masks[c] := self.masks[c] | (1 << j)
+                }
+            }
+            j -= 1
+        }
+        self.cost := cost_of(places)
+    }
+
+    # The last place of the first window in b[from..n], or -1.
+    proc find(b, from, n) {
+        alloc size := self.size
+        alloc skip := self.skip
+        alloc i := from + size - 1
+        if size == 1 {
+            loop i < n and skip[b[i]] != 0 { i += 1 }
+            return i < n ? i : -1
+        }
+        alloc masks := self.masks
+        alloc next := self.next
+        loop true {
+            loop i < n {
+                alloc s := skip[b[i]]
+                if s == 0 { break }
+                i += s
+            }
+            if i >= n { return -1 }
+            alloc j := 1
+            loop j < size and masks[b[i - j]] & (1 << j) != 0 { j += 1 }
+            if j == size { return i }
+            i += next[b[i]]
+        }
+    }
+}
+
+# What a byte costs with these places, in ns, for texts like programs.
+proc cost_of(places) {
+    alloc size := length(places)
+    alloc jump := 0.0
+    alloc last := 0.0
+    alloc all := 1.0
+    for j, row in places {
+        alloc sum := 0
+        for c in 0..256 { if row[c] == 1 { sum += often(c) } }
+        if j == 0 { last := sum / 100000.0 }
+        alloc share := sum / 100000.0
+        all := all * (share > 1.0 ? 1.0 : share)
+    }
+    for c in 0..256 {
+        alloc shift := size
+        for j, row in places {
+            if row[c] == 1 {
+                shift := j
+                break
+            }
+        }
+        jump += (often(c) / 100000.0) * (shift == 0 ? 1 : shift)
+    }
+    return (2.0 + last * 6.0 + all * 300.0) / (jump < 0.5 ? 0.5 : jump)
+}
+
+# The best window of a tree, or none when there is none that helps.
+proc window_of(tree, has_looks) {
+    alloc found := places_of(tree, has_looks)
+    if found == none { return none }
+    alloc window := Window(found[0], found[1])
+    return window.cost > STEP_COST * 1.2 ? none : window
+}
+
+# -> [places, is it all of the match] or none
+proc places_of(tree, has_looks) {
+    loop tree[0] == regex.GROUP or tree[0] == regex.ATOM or (tree[0] == regex.CAT and length(tree[1]) == 1) {
+        tree := tree[0] == regex.CAT ? tree[1][0] : tree[1]
+    }
+    alloc row := []
+    if not in_a_row(tree, row) or length(row) == 0 { return none }
+    if tree[0] == regex.ALT and row[0] == none {
+        # What can be at the end of one of the windows of all ways.
+        alloc all := none
+        for way in tree[1] {
+            alloc theirs := places_of(way, true)
+            if theirs == none { return none }
+            if all == none { all := theirs[0] } else {
+                alloc both := length(all) < length(theirs[0]) ? length(all) : length(theirs[0])
+                all := all[:both]
+                for j in 0..both {
+                    alloc into := all[j]
+                    alloc from := theirs[0][j]
+                    for c in 0..256 { if from[c] == 1 { into[c] := 1 } }
+                }
+            }
+        }
+        return [all, false]
+    }
+    alloc best := none
+    alloc best_cost := 1000000.0
+    alloc end := (length(row) < 80 ? length(row) : 80) - 1
+    loop end >= 0 {
+        if row[end] == none {
+            end -= 1
+            continue
+        }
+        alloc offsets := [0]
+        alloc places := []
+        alloc i := end
+        loop i >= 0 and row[i] != none and lists.min(offsets) < WIDEST {
+            alloc longer := []
+            for from in offsets {
+                for v in row[i] {
+                    alloc size := length(v)
+                    for k, part in v {
+                        alloc j := from + size - 1 - k
+                        if j >= 60 { continue }
+                        loop length(places) <= j { append(places, bytes_repeat(0, 256)) }
+                        alloc into := places[j]
+                        for c in 0..256 { if part[c] == 1 { into[c] := 1 } }
+                    }
+                    if not (from + size in longer) { append(longer, from + size) }
+                }
+            }
+            offsets := longer
+            alloc least := lists.min(offsets)
+            if least > length(places) { least := length(places) }
+            alloc cost := cost_of(places[:least])
+            if cost < best_cost {
+                best_cost := cost
+                best := [[to_bytes(p) for p in places[:least]], i, end]
+            }
+            i -= 1
+            if length(offsets) > 12 { break }
+        }
+        end -= 1
+        # Long patterns: the first good one will do.
+        if best != none and best_cost < 0.4 and length(row) > 24 { break }
+    }
+    if best == none { return none }
+    alloc [places, first, last] := best
+    # Is a window all there is to a match? Then it needs no automaton.
+    alloc exact := not has_looks and first == 0 and last == length(row) - 1 and is_plain(tree)
+    if exact {
+        alloc size := 0
+        for variants in row { size += length(variants[0]) }
+        exact := size == length(places)
+    }
+    return [places, exact]
+}
+
+# One character after the other, each with places that do not depend on each
+# other: ASCII, or a single character.
+proc is_plain(tree) {
+    if tree[0] == regex.CAT {
+        for each in tree[1] { if not is_plain(each) { return false } }
+        return true
+    }
+    if tree[0] == regex.SET {
+        alloc set := tree[1]
+        return length(set) > 0 and (set[length(set) - 1] < 128 or (length(set) == 2 and set[0] == set[1]))
+    }
+    return false
+}
+
+# --- the slow way --------------------------------------------------------------------
+
+# A tree as a regular expression of JavaScript, with the sets and looks
+# written out, because they mean less there.
+proc in_js(node) {
+    alloc kind := node[0]
+    if kind == regex.EMPTY { return "" }
+    if kind == regex.SET { return set_in_js(node[1]) }
+    if kind == regex.CAT { return list_join([in_js(n) for n in node[1]], "") }
+    if kind == regex.ALT { return "(?:" + list_join([in_js(n) for n in node[1]], "|") + ")" }
+    if kind == regex.REP {
+        alloc most := node[3] < 0 ? "" : f"{node[3]}"
+        return "(?:" + in_js(node[1]) + "){" + f"{node[2]},{most}" + "}" + (node[4] ? "" : "?")
+    }
+    if kind == regex.GROUP { return f"(?<g{node[2]}>{in_js(node[1])})" }
+    if kind == regex.BACK { return f"\\k<g{node[1]}>" }
+    if kind == regex.AROUND { return "(?" + (node[2] ? "<" : "") + (node[3] ? "!" : "=") + in_js(node[1]) + ")" }
+    if kind == regex.ATOM {
+        atoms += 1
+        alloc name := f"a{atoms}"
+        return f"(?:(?=(?<{name}>{in_js(node[1])}))\\k<{name}>)"
+    }
+    alloc which := node[1]
+    alloc inside := "(?!(?<=\\r)\\n)"            # not between "\r" and "\n"
+    if which == regex.LINE_START { return "(?<![^\\r\\n])" + inside }
+    if which == regex.LINE_END { return "(?![^\\r\\n])" + inside }
+    if which == regex.TEXT_START { return "(?<![\\s\\S])" }
+    if which == regex.TEXT_END { return "(?![\\s\\S])" }
+    alloc w := set_in_js(regex.perl_word_set())
+    if which == regex.EDGE { return f"(?:(?<={w})(?!{w})|(?<!{w})(?={w}))" }
+    if which == regex.NO_EDGE { return f"(?:(?<={w})(?={w})|(?<!{w})(?!{w}))" }
+    if which == regex.WORD_START { return f"(?<!{w})(?={w})" }
+    if which == regex.WORD_END { return f"(?<={w})(?!{w})" }
+    return which == regex.BEFORE_WORD ? f"(?<!{w})" : f"(?!{w})"
+}
+alloc atoms := 0
+alloc NOTHING := chr(0xFFFE)
+
+proc set_in_js(set) {
+    if classes.has(set, 0xFFFE) { set := classes.without(set, [0xFFFE, 0xFFFE]) }
+    alloc out := ["["]
+    alloc i := 0
+    loop i < length(set) {
+        append(out, "\\u{" + hex(set[i]) + "}")
+        if set[i + 1] > set[i] { append(out, "-\\u{" + hex(set[i + 1]) + "}") }
+        i += 2
+    }
+    append(out, "]")
+    return list_join(out, "")
+}
+
+# A tree that fits wherever `node` does, without what only the slow way knows.
+proc simpler(node, lines) {
+    alloc kind := node[0]
+    if kind == regex.AROUND { return [regex.EMPTY] }
+    if kind == regex.BACK { return [regex.REP, [regex.SET, lines ? [0, 9, 11, classes.LAST] : [0, classes.LAST]], 0, -1, true] }
+    if kind == regex.SET { return [regex.SET, lines ? classes.without(node[1], [10, 10]) : node[1]] }
+    if kind == regex.CAT or kind == regex.ALT { return [kind, [simpler(n, lines) for n in node[1]]] }
+    if kind == regex.REP { return [regex.REP, simpler(node[1], lines), node[2], node[3], node[4]] }
+    if kind == regex.GROUP or kind == regex.ATOM { return simpler(node[1], lines) }
+    return node
+}
+
+# --- all together --------------------------------------------------------------------
+
+class Matcher {
+    # options: any_case, fixed, lines (true unless given).
+    proc init(source, options) {
+        alloc read := regex.tree(source, options)
+        self.lines := options.lines ?? true
+        self.tree := read.tree
+        self.has_ends := str_find(source, "\\r") >= 0 or str_find(source, "\\n") >= 0 or str_find(source, "\n") >= 0
+        self.any_case := options.any_case ?? false
+        self.perl := read.perl
+        alloc simple := self.perl ? simpler(self.tree, self.lines) : self.tree
+        self.window := window_of(simple, has(simple, regex.LOOK))
+        self.exact := self.window != none and self.window.exact and not self.perl
+        self.ahead := none               # the automata, made when they are needed
+        self.behind := none
+        self.simple := simple
+        self.sets := []
+        number_sets(simple, self.sets)
+        self.slow := none
+        self.look_at(to_bytes([]))
+        if not self.exact { Program(simple, false) }      # too large? Say so now.
+        if self.perl { self.make_slow() }
+    }
+
+    proc make_automata() {
+        alloc ahead := Program(self.simple, false)
+        alloc behind := Program(self.simple, true)
+        alloc words := ahead.looks >> regex.EDGE == 0 ? none : self.perl ? regex.perl_word_set() : regex.word_set()
+        alloc groups := Classes(self.sets, words, ahead.looks & 15 != 0)
+        self.groups := groups
+        self.ahead := Automaton(ahead, groups, true, false)
+        self.behind := Automaton(behind, groups, false, true)
+    }
+
+    proc make_slow() {
+        atoms := 0
+        self.slow := slow.compile(in_js(self.tree), self.any_case and has(self.tree, regex.BACK) ? "iu" : "u")
+    }
+
+    # The bytes to search from now on. At the edges of b[..size] the text ends.
+    proc look_at(b, size := none) {
+        self.b := b
+        self.n := size ?? length(b)
+        self.from := -1
+        self.to := -1
+        self.line_from := 0              # the line in which the last window was
+        self.line_to := -1
+        self.text := none
+    }
+
+    # The first match that begins at `at` or later -> true, m.from, m.to.
+    proc next(at) {
+        if at > self.n { return false }
+        if self.exact {
+            alloc last := self.window.find(self.b, at, self.n)
+            if last < 0 { return false }
+            self.from := last + 1 - self.window.size
+            self.to := last + 1
+            return true
+        }
+        if self.ahead == none { self.make_automata() }
+        if self.perl { return self.next_slow(at) }
+        if self.window == none { return self.next_in(at, self.n) }
+        if not self.lines {
+            # A window tells only that there may be a match.
+            if self.window.find(self.b, at, self.n) < 0 { return false }
+            return self.next_in(at, self.n)
+        }
+        if at <= self.line_to {
+            if self.next_in(at, self.line_to) { return true }
+            at := self.line_to + 1
+        }
+        loop at <= self.n {
+            if not self.find_line(at) { return false }
+            alloc from := self.line_from > at ? self.line_from : at
+            if self.next_in(from, self.line_to) { return true }
+            at := self.line_to + 1
+        }
+        return false
+    }
+
+    # The next line with a window into line_from and line_to (without "\n").
+    proc find_line(at) {
+        alloc b := self.b
+        alloc last := self.window.find(b, at, self.n)
+        if last < 0 { return false }
+        alloc i := last
+        loop i > 0 and b[i - 1] != 10 { i -= 1 }
+        self.line_from := i
+        i := last
+        alloc n := self.n
+        loop i < n and b[i] != 10 { i += 1 }
+        self.line_to := i
+        return true
+    }
+
+    proc next_in(from, to) {
+        alloc end := forward(self.ahead, self.b, from, to, self.n, false)
+        if end < 0 { return false }
+        self.from := backward(self.behind, self.b, end, from, self.n)
+        self.to := end
+        return true
+    }
+
+    proc next_slow(at) {
+        alloc b := self.b
+        if not self.lines {
+            if self.text == none {
+                if self.window != none and self.window.find(b, at, self.n) < 0 { return false }
+                self.take_text(0, self.n)
+            }
+            return self.slow_from(at)
+        }
+        loop at <= self.n {
+            if self.text == none or at > self.line_to {
+                if self.window != none {
+                    if not self.find_line(at) { return false }
+                } else {
+                    alloc place := forward(self.ahead, b, at, self.n, self.n, true)
+                    if place < 0 { return false }
+                    alloc i := place
+                    loop i > 0 and b[i - 1] != 10 { i -= 1 }
+                    self.line_from := i
+                    i := place
+                    loop i < self.n and b[i] != 10 { i += 1 }
+                    self.line_to := i
+                }
+                alloc to := self.line_to
+                if to > self.line_from and to < self.n and b[to - 1] == 13 { to -= 1 }
+                self.take_text(self.line_from, to)
+            }
+            if self.slow_from(at > self.line_from ? at : self.line_from) { return true }
+            at := self.line_to + 1
+        }
+        return false
+    }
+
+    # The text that the slow way sees. A byte that is no character is one that
+    # no pattern finds.
+    proc take_text(from, to) {
+        self.text := bytes_to_string(self.b[from:to])
+        self.text_from := from
+        self.places := none              # of the characters, when there are others than ASCII
+        if length(self.text) != to - from {
+            alloc places := []
+            alloc good := []
+            alloc i := from
+            alloc start := from
+            loop i < to {
+                append(places, i)
+                alloc size := self.b[i] < 128 ? 1 : wide(self.groups, self.b, i, to)
+                if size >> 3 == self.groups.wrong and size > 1 {
+                    if i > start { append(good, bytes_to_string(self.b[start:i])) }
+                    append(good, NOTHING)
+                    start := i + 1
+                }
+                i += size & 7
+            }
+            append(places, to)
+            self.places := places
+            if length(good) > 0 { self.text := list_join([*good, bytes_to_string(self.b[start:to])], "") }
+        }
+    }
+
+    proc slow_from(at) {
+        alloc from := at - self.text_from
+        if self.places != none {
+            alloc low := 0
+            loop low < length(self.places) and self.places[low] < at { low += 1 }
+            from := low
+        }
+        if from > length(self.text) { return false }
+        alloc found := false
+        loop true {
+            found := slow.search(self.slow, self.text, from, false)
+            if type_of(found) != 5 { return false }
+            self.from := self.places == none ? found[0] + self.text_from : self.places[found[0]]
+            # Perl's do not begin inside of "\r\n" unless the pattern speaks of it.
+            if self.has_ends or self.from == 0 or self.from >= self.n or self.b[self.from] != 10 or self.b[self.from - 1] != 13 { break }
+            from := found[0] + 1
+        }
+        self.to := self.places == none ? found[1] + self.text_from : self.places[found[1]]
+        return true
+    }
+
+    # All matches, one after the other: fn(from, to) -> false to stop. An empty
+    # match right behind another does not count, nor one inside of "\r\n".
+    proc each(fn) {
+        alloc at := 0
+        alloc last := -1
+        loop self.next(at) {
+            alloc to := self.to
+            if self.from == to {
+                at := to + 1
+                loop at < self.n and self.b[at] & 0xC0 == 0x80 { at += 1 }
+                if to == last or (to > 0 and to < self.n and self.b[to] == 10 and self.b[to - 1] == 13) { continue }
+            } else { at := to }
+            last := to
+            if fn(self.from, to) == false { return none }
+        }
+    }
+}
+
+# Is there a node of this kind in the tree?
+proc has(node, kind) {
+    if node[0] == kind { return true }
+    if node[0] == regex.CAT or node[0] == regex.ALT {
+        for n in node[1] { if has(n, kind) { return true } }
+        return false
+    }
+    if node[0] == regex.REP or node[0] == regex.GROUP or node[0] == regex.ATOM or node[0] == regex.AROUND { return has(node[1], kind) }
+    return false
+}
+
+# Raises "PatternError: why" for what is no pattern.
+proc compile(source, options := {}) { return Matcher(source, options) }

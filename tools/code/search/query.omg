@@ -1,0 +1,435 @@
+;;;omg
+
+# tools/code/search/query.omg
+#
+# Makes from what somebody wrote into the fields of the search what the
+# processes of engine.omg need, one spec for each folder that is searched. As
+# in VS Code, whose QueryBuilder and calls of ripgrep this follows step by
+# step: so the same files are searched, and the same is found in them.
+#
+#     alloc q := query.make({text, regex, same_case, word, includes, excludes, use_excludes, only_open}, {
+#         folders: [{path, name}], get: proc(setting, folder) { ... }, home: "/home/me", open: [paths of open files], any_case: false
+#     })
+#     q.wrong          # "" or why there is no search
+#     q.folders        # [{folder, name, pattern, fixed, any_case, lines, globs, local, parent, global, follow, encoding, filter}]
+#
+# What it means by its fields: "*.ts" and "src" are a name or an ending of a
+# path anywhere; "./src" begins at the folder; what begins with "/" or "~" is
+# searched even when it is outside.
+
+import "std/path" as paths
+import "std/str" as str
+import "../base/glob.omg" as glob
+
+# --- the pattern ------------------------------------------------------------------------
+
+proc has_capital(text) { return str.to_lower(text) != text or str.lower(text) != text }
+
+# With "smart case" a capital letter in the search says that case counts. In
+# a regular expression \S is none.
+proc without_escapes(text) {
+    alloc out := []
+    alloc i := 0
+    loop i < length(text) {
+        if text[i] == "\\" and i + 1 < length(text) and text[i + 1] != "\n" { i += 2 } else {
+            append(out, text[i])
+            i += 1
+        }
+    }
+    return list_join(out, "")
+}
+
+# Can a regular expression find something that goes over the end of a line?
+proc is_over_lines(source) {
+    alloc i := 0
+    loop i < length(source) {
+        if source[i] == "\n" { return true }
+        if source[i] == "\\" {
+            i += 1
+            if i < length(source) and source[i] in "nrW" { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+proc escaped(text) { return list_join([c in "\\{}*+?|^$.[]()" ? "\\" + c : c for c in text], "") }
+proc is_word_character(c) { return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_" }
+
+# \u0041 and \u{0041} the way ripgrep writes them.
+proc hex_of(source) {
+    alloc out := []
+    alloc i := 0
+    alloc n := length(source)
+    proc are_four(from) {
+        if from + 4 > n { return false }
+        for c in source[from:from + 4] { if not is_word_character(c) or c == "_" { return false } }
+        return true
+    }
+    loop i < n {
+        if source[i] != "\\" or i + 1 >= n {
+            append(out, source[i])
+            i += 1
+        } elif (source[i + 1] == "u" or source[i + 1] == "U") and are_four(i + 2) {
+            append(out, "\\x{" + source[i + 2:i + 6] + "}")
+            i += 6
+        } elif (source[i + 1] == "u" or source[i + 1] == "U") and source[i + 2:i + 3] == "{" and are_four(i + 3) and source[i + 7:i + 8] == "}" {
+            append(out, "\\x{" + source[i + 3:i + 7] + "}")
+            i += 8
+        } else {
+            append(out, source[i:i + 2])
+            i += 2
+        }
+    }
+    return list_join(out, "")
+}
+
+# \n finds "\r\n" as well. How that is said depends on what is around it: see
+# VS Code's fixRegexNewline.
+proc newlines(source) {
+    if str_find(source, "\\n") < 0 { return source }
+    alloc n := length(source)
+    # Where each bracket ends, and is it repeated?
+    alloc open := []
+    alloc repeated := {}
+    alloc i := 0
+    alloc in_set := false
+    loop i < n {
+        alloc c := source[i]
+        if c == "\\" { i += 1 } elif in_set { if c == "]" { in_set := false } } elif c == "[" { in_set := true } elif c == "(" { append(open, i) } elif c == ")" {
+            if length(open) == 0 { return source }
+            repeated[list_pop(open)] := is_repeat(source, i + 1)
+        }
+        i += 1
+    }
+    if in_set or length(open) > 0 { return source }
+    alloc out := []
+    alloc around := []                   # "behind", "times" or "" for each open bracket
+    proc innermost() {
+        if "behind" in around { return "behind" }
+        alloc k := length(around) - 1
+        loop k >= 0 {
+            if around[k] != "" { return around[k] }
+            k -= 1
+        }
+        return ""
+    }
+    i := 0
+    loop i < n {
+        alloc c := source[i]
+        if c == "\\" {
+            if source[i + 1:i + 2] == "n" and innermost() != "behind" {
+                append(out, is_repeat(source, i + 2) or innermost() == "times" ? "(?:\\r?\\n)" : "\\r?\\n")
+            } else { append(out, source[i:i + 2]) }
+            i += 2
+            continue
+        }
+        if c == "[" {
+            alloc end := i + 1
+            alloc at := -1                 # of the \n in it
+            loop source[end] != "]" {
+                if source[end] == "\\" {
+                    if source[end + 1] == "n" and at < 0 and source[end - 1] != "-" and not (source[end + 2] == "-" and source[end + 3] != "]") { at := end }
+                    end += 1
+                }
+                end += 1
+            }
+            alloc whole := source[i:end + 1]
+            alloc negated := source[i + 1] == "^"
+            if at >= 0 and innermost() != "behind" {
+                alloc rest := source[i + (negated ? 2 : 1):at] + source[at + 2:end]
+                if not negated { whole := rest == "" ? "\\r?\\n" : f"(?:[{rest}]|\\r?\\n)" } elif is_repeat(source, end + 1) { whole := rest == "" ? "." : f"[^{rest}]" } else {
+                    whole := "(?!\\r?\\n" + (rest == "" ? "" : f"|[{rest}]") + ")"
+                }
+            }
+            append(out, whole)
+            i := end + 1
+            continue
+        }
+        if c == "(" {
+            alloc behind := source[i:i + 4] in ["(?<=", "(?<!"]
+            append(around, behind ? "behind" : repeated[i] ? "times" : "")
+        } elif c == ")" { list_pop(around) }
+        append(out, c)
+        i += 1
+    }
+    return list_join(out, "")
+}
+
+proc is_repeat(source, i) {
+    alloc c := source[i:i + 1]
+    if c == "*" or c == "+" or c == "?" { return true }
+    if c != "{" { return false }
+    alloc k := i + 1
+    loop k < length(source) and source[k] >= "0" and source[k] <= "9" { k += 1 }
+    return k > i + 1 and source[k:k + 1] in ["}", ","]
+}
+
+# -> {pattern, fixed, any_case, lines}, for scan.Scanner.
+proc pattern_of(q, smart) {
+    alloc text := q.text
+    alloc regex := q.regex ?? false
+    if regex { text := str.replace(str.replace(text, "\r\n", "\n"), "\n", "\\n") }
+    alloc same_case := q.same_case ?? false
+    if smart and has_capital(regex ? without_escapes(text) : text) { same_case := true }
+    alloc over := (regex and is_over_lines(text)) or str_find(text, "\n") >= 0
+    if over and not regex {
+        text := escaped(text)
+        regex := true
+    }
+    if regex { text := hex_of(text) }
+    if q.word ?? false {
+        if not regex { text := escaped(text) }
+        alloc first := text[:1]
+        alloc last := text[-1:]
+        text := str.replace(text, "\n", "\\n")
+        if first != "" and is_word_character(first) { text := "\\b" + text }
+        if last != "" and is_word_character(last) { text := text + "\\b" }
+        regex := true
+    } elif regex { text := str.replace(newlines(text), "\n", "\\r?\\n") }
+    return {pattern: text, fixed: not regex, any_case: not same_case, lines: not over}
+}
+
+# --- which files ----------------------------------------------------------------------------
+
+# Things in { } that are written out: "a{b,c}" is "ab" and "ac".
+proc written_out(pattern) {
+    alloc fixed := []
+    alloc inside := []
+    alloc state := 0
+    alloc i := 0
+    alloc n := length(pattern)
+    loop i < n {
+        alloc c := pattern[i]
+        alloc into := state == 0 ? fixed : inside
+        if c == "\\" and i + 1 < n {
+            alloc next := pattern[i + 1]
+            append(into, next == "{" or next == "}" ? next : "\\" + next)
+            i += 2
+            continue
+        }
+        if c == "{" {
+            if state == 1 { return [list_join(fixed, "") + "{" + list_join(inside, "") + "{" + pattern[i + 1:]] }
+            state := 1
+        } elif c == "}" and state == 1 {
+            alloc rest := written_out(pattern[i + 1:])
+            alloc ways := glob.cut(list_join(inside, ""), ",")
+            if length(ways) == 0 { ways := [""] }
+            alloc out := []
+            for w in ways { for r in rest { append(out, list_join(fixed, "") + w + r) } }
+            return out
+        } else { append(into, c) }
+        i += 1
+    }
+    return [list_join(fixed, "") + (state == 1 ? "{" + list_join(inside, "") : "")]
+}
+
+proc from_root(g) { return g[:2] == "**" or g[:1] == "/" ? g : "/" + g }
+
+# The globs for the walk: what is searched, and with "!" what is not.
+proc globs_of(includes, excludes) {
+    alloc out := []
+    alloc others := [i for i in includes if i[:2] != "**"]
+    if length(others) > 0 {
+        append(out, "!*")
+        for include in others {
+            for one in written_out(include) {
+                # Each folder on the way there has to be let through.
+                alloc parts := glob.cut(one, "/")
+                for k in 0..length(parts) { append(out, from_root(list_join(parts[:k + 1], "/"))) }
+            }
+        }
+    }
+    for i in includes { if i[:2] == "**" { append(out, i) } }
+    for e in excludes { append(out, "!" + from_root(e)) }
+    return out
+}
+
+# For what "!pattern" in the settings brings back: a walk that sees only that.
+proc globs_back(patterns) {
+    alloc all := []
+    for p in patterns { for one in written_out(p) { append(all, one) } }
+    alloc out := []
+    proc add(g) { if not (g in out) { append(out, g) } }
+    if length([p for p in all if p[:2] == "**"]) == 0 {
+        add("!*")
+        for p in all {
+            alloc parts := glob.cut(p, "/")
+            for k in 1..length(parts) { add(from_root(list_join(parts[:k], "/")) + "/") }
+        }
+    }
+    for p in all {
+        add(from_root(p))
+        add(from_root(p + "/**"))
+    }
+    alloc named := {}
+    for p in patterns { for w in glob.spread(p) { for part in glob.cut(w, "/") { named[part] := true } } }
+    for f in glob.FOLDERS_OF_TOOLS { if not has_key(named, f) { add("!**/" + f) } }
+    return out
+}
+
+proc is_absolute(p) { return p[:1] == "/" or (length(p) > 2 and p[1] == ":" and p[2] in "/\\") }
+proc is_path(p) {
+    if is_absolute(p) or p == "." or p == ".." { return true }
+    return p[:2] in ["./", ".\\"] or p[:3] in ["../", "..\\"]
+}
+proc with_slashes(p) { return str.replace(p, "\\", "/") }
+proc sanitised(p) {
+    p := with_slashes(p)
+    if p[:2] == "./" { p := p[2:] }
+    loop p[-1:] == "/" { p := p[:-1] }
+    return p
+}
+
+# The field of files: {everywhere: {glob: true} or none, places: [{path, patterns: none or {glob: true}}]}. Raises "QueryError: why".
+proc read_field(text, how) {
+    alloc everywhere := {}
+    alloc places := []
+    proc place(path, pattern) {
+        for p in places {
+            if p.path == path {
+                if pattern != none and pattern != "" {
+                    if p.patterns == none { p.patterns := {} }
+                    p.patterns[pattern] := true
+                }
+                return none
+            }
+        }
+        alloc patterns := none
+        if pattern != none and pattern != "" {
+            patterns := {}
+            patterns[pattern] := true
+        }
+        append(places, {path: path, patterns: patterns})
+    }
+    for piece in glob.cut(with_slashes(text), ",") {
+        alloc p := str.trim(piece)
+        if p == "" { continue }
+        if p == "~" or p[:2] == "~/" { p := how.home + p[1:] }
+        if not is_path(p) {
+            if p[-1:] == "/" { loop p[-1:] == "/" { p := p[:-1] } }
+            if p[:1] == "." { p := "*" + p }
+            for g in ["**/" + p + "/**", "**/" + p] { everywhere[str.replace(g, "**/**", "**")] := true }
+            continue
+        }
+        # A path, and perhaps globs behind it.
+        alloc sign := 0
+        loop sign < length(p) and not (p[sign] in "*{}()[]?") { sign += 1 }
+        alloc rest := none
+        if sign < length(p) {
+            alloc cut := sign - 1
+            loop cut >= 0 and p[cut] != "/" { cut -= 1 }
+            if cut >= 0 {
+                rest := sanitised(p[cut + 1:])
+                p := p[:cut]
+                if str_find(p, "/") < 0 { p := p + "/" }
+            }
+        }
+        for [path, pattern] in where(p, how) {
+            alloc both := pattern != none and pattern != "" and rest != none ? pattern + "/" + rest : (pattern == none or pattern == "" ? rest : pattern)
+            place(path, both)
+            if both != none and both != "" and both[-2:] != "**" { place(path, both + "/**") }
+        }
+    }
+    return {everywhere: length(everywhere) > 0 ? everywhere : none, places: places}
+}
+
+# Which folder a path means, and the rest of it: [[folder, pattern], ...]
+proc where(p, how) {
+    if is_absolute(p) { return [[without_slash(paths.normalize(p)), none]] }
+    if length(how.folders) == 1 {
+        alloc root := how.folders[0].path
+        if p == ".." or p[:3] == "../" { return [[without_slash(paths.normalize(root + "/" + p)), none]] }
+        return [[root, sanitised(p) == "." ? "" : sanitised(p)]]
+    }
+    if p == "./" { return [] }
+    # With several folders the name of one comes first: ./name/src
+    alloc name := p[:2] == "./" ? p[2:] : p
+    alloc out := []
+    for f in how.folders {
+        if name == f.name { append(out, [f.path, none]) } elif name[:length(f.name) + 1] == f.name + "/" { append(out, [f.path, sanitised(name[length(f.name) + 1:])]) }
+    }
+    if length(out) == 0 { raise("QueryError", f"No folder of the workspace has the name: {name}") }
+    return out
+}
+
+proc without_slash(p) { return length(p) > 1 and p[-1:] == "/" ? p[:-1] : p }
+
+# "!name" in a field means that sign, not that something comes back.
+proc no_exceptions(patterns) {
+    if patterns == none { return none }
+    alloc out := {}
+    for p, v in patterns { out[str.trim_left(p)[:1] == "!" ? "{!}" + str.trim_left(p)[1:] : p] := v }
+    return out
+}
+
+proc is_back(p) { return str.trim_left(p)[:1] == "!" }
+
+proc make(q, how) {
+    alloc get := how.get
+    alloc roots := how.folders
+    alloc main := length(roots) > 0 ? roots[0].path : ""
+    alloc out := {folders: [], wrong: "", pattern: none}
+    alloc pattern := pattern_of(q, get("search.smartCase", main) ?? false)
+    out.pattern := pattern
+    alloc use := q.use_excludes ?? true
+    alloc any_case := how.any_case ?? false
+    alloc inside := none
+    alloc outside := none
+    try {
+        inside := read_field(q.includes ?? "", how)
+        outside := read_field(q.excludes ?? "", how)
+    } except e: QueryError {
+        out.wrong := e[str_find(e, ": ") + 2:]
+        return out
+    }
+    outside.everywhere := no_exceptions(outside.everywhere)
+    alloc wanted := length(inside.places) > 0 ? inside.places : [{path: f.path, patterns: none} for f in roots]
+    for place in wanted {
+        alloc folder := place.path
+        # What the field excludes in this folder.
+        alloc not_here := none
+        alloc all_out := false
+        for p in outside.places {
+            if p.path == folder {
+                if p.patterns == none { all_out := true }
+                not_here := no_exceptions(p.patterns)
+                break
+            }
+        }
+        if all_out { continue }
+        alloc excludes := use ? {**(get("files.exclude", folder) ?? {}), **(get("search.exclude", folder) ?? {})} : {}
+        excludes := {**(outside.everywhere ?? {}), **excludes, **(not_here ?? {})}
+        alloc includes := {**(inside.everywhere ?? {}), **(place.patterns ?? {})}
+        alloc spec := {
+            pattern: pattern.pattern, fixed: pattern.fixed, lines: pattern.lines, any_case: pattern.any_case, folder: folder, any_case_globs: any_case,
+            globs: globs_of(dict_keys(includes), [p for p, v in excludes if v == true and not is_back(p)]),
+            local: use and (get("search.useIgnoreFiles", folder) ?? true),
+            parent: use and (get("search.useParentIgnoreFiles", folder) ?? false),
+            "global": use and (get("search.useGlobalIgnoreFiles", folder) ?? false),
+            follow: get("search.followSymlinks", folder) ?? true,
+            encoding: get("files.encoding", folder) ?? "utf8",
+            around: [q.context ?? 0, q.context ?? 0],
+            filter: {includes: includes, excludes: excludes}
+        }
+        if q.only_open ?? false {
+            alloc open := [p for p in how.open ?? [] if folder == "/" or p[:length(folder) + 1] == folder + "/"]
+            if length(open) == 0 { continue }
+            spec["only"] := [p[(folder == "/" ? 1 : length(folder) + 1):] for p in open]
+        }
+        append(out.folders, spec)
+        alloc back := [without_sign(p) for p, v in excludes if v == true and is_back(p)]
+        back := [p for p in back if p != "" and not is_absolute(p)]
+        if length(back) > 0 and not (q.only_open ?? false) {
+            append(out.folders, {**spec, globs: globs_back(back), local: false, parent: false, "global": false, back: back,
+                nested: [o.path[length(folder) + 1:] for o in wanted if o.path[:length(folder) + 1] == folder + "/"]})
+        }
+    }
+    return out
+}
+
+proc without_sign(p) {
+    p := str.trim(str.trim_left(p)[1:])
+    loop p[-1:] == "/" { p := p[:-1] }
+    return p
+}

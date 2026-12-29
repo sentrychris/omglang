@@ -1,0 +1,490 @@
+;;;omg
+
+# tools/code/search/engine.omg
+#
+# The search in the files of a folder: `omg-code --part search`, a process
+# that waits for searches and starts a copy of itself for each processor. It
+# goes through the folder and hands out the files in small lots; what the
+# copies find goes to the editor at once. A new search ends the one before.
+#
+# Through its standard input and output go values (value_to_bytes), each with
+# its length in 4 bytes in front. To it:
+#
+#     {id, folders: [spec, ...], most, texts: {path: Bytes}, loose: [paths of texts], workers}
+#     {stop: true}
+#
+# and from it:
+#
+#     {id, files: [[number of the folder, path, count, rows, around], ...]}      rows: see scan.omg; the number is -1 for a text of `loose`
+#     {id, done: true, limit: Bool, wrong: "" or why, files: how many, bytes, ms, loops}
+#
+# A spec is what query.omg makes: the options of walk.Walk and scan.Scanner,
+# `encoding`, `filter` ({includes, excludes}: globs as VS Code reads them, which
+# the paths have to pass as well), `only` (paths: these and no walk), and
+# `back`: this is a second walk in the same folder, only for what these globs
+# bring back. `texts` are files whose text is not that on the disk, by their
+# whole path; those of them that are in no folder are searched as well.
+
+import "../../../std/workers.omg" as workers
+import "../base/glob.omg" as glob
+import "scan.omg" as scan
+import "walk.omg" as walk
+
+alloc LOT_FILES := 48          # that a copy gets at once
+alloc LOT_BYTES := 1 << 20
+alloc AHEAD := 2               # lots for each copy, so that it never waits
+alloc MOST_COPIES := 16
+alloc LOOK_UP := 131072        # after so many bytes a copy looks whether it shall stop
+alloc PATIENCE := 400_000      # us until one that does not stop is ended
+
+# --- values through a pipe -----------------------------------------------------------
+
+proc framed(b) {
+    alloc n := length(b)
+    alloc out := bytes_repeat(0, n + 4)
+    for i in 0..4 { out[i] := (n >> (8 * i)) & 255 }
+    bytes_copy(b, 0, out, 4, n)
+    return out
+}
+
+proc write_all(h, b) {
+    alloc at := 0
+    loop at < length(b) {
+        alloc n := tcp_write(h, b, at)
+        if n == 0 { tcp_poll([], [h], -1) }
+        at += n
+    }
+}
+
+# Puts together what comes in pieces.
+class Frames {
+    proc init() {
+        self.b := bytes_repeat(0, 0)
+        self.from := 0
+    }
+    proc add(b) {
+        self.b := self.from < length(self.b) ? self.b[self.from:] + b : b
+        self.from := 0
+    }
+    # The bytes of the next value, or none when it is not all there.
+    proc next() {
+        alloc b := self.b
+        alloc i := self.from
+        if length(b) - i < 4 { return none }
+        alloc n := b[i] | b[i + 1] << 8 | b[i + 2] << 16 | b[i + 3] << 24
+        if length(b) - i - 4 < n { return none }
+        self.from := i + 4 + n
+        return b[i + 4:i + 4 + n]
+    }
+}
+
+# --- a copy: searches files ------------------------------------------------------------
+
+# One lot after the other. Between files it looks whether something newer has
+# come: then what it still has is of no use.
+class Work {
+    proc init(h) {
+        self.h := h
+        self.frames := Frames()
+        self.lots := []
+        self.id := 0
+        self.folders := []
+        self.scanners := []
+        self.texts := {}
+    }
+
+    # Takes in what has come -> false at the end. `wait`: until something comes.
+    proc hear(wait) {
+        if not wait and length(tcp_poll([self.h], [], 0)[0]) == 0 { return true }
+        alloc some := tcp_read(self.h, 1 << 16)
+        if length(some) == 0 { return false }
+        self.frames.add(some)
+        loop true {
+            alloc b := self.frames.next()
+            if b == none { return true }
+            alloc order := bytes_to_value(b)
+            if has_key(order, "lot") {
+                append(self.lots, order)
+                continue
+            }
+            # A new search, or an end: lots of the old one are only answered.
+            self.id := order.id
+            if has_key(order, "folders") {
+                self.folders := order.folders
+                self.texts := order.texts
+                self.scanners := [scan.Scanner(spec) for spec in order.folders]
+            }
+        }
+    }
+
+    proc run() {
+        loop true {
+            loop length(self.lots) == 0 { if not self.hear(true) { return none } }
+            alloc order := self.lots[0]
+            self.lots := self.lots[1:]
+            alloc found := []
+            alloc count := 0
+            alloc size := 0
+            alloc wrong := ""
+            alloc looked := 0
+            for [number, path, bytes] in order.lot {
+                if order.id != self.id { break }
+                alloc spec := self.folders[number]
+                alloc full := path_of(spec, path, bytes)
+                alloc text := self.texts[full] ?? none
+                if text == none { text := scan.read(full, bytes, spec.encoding ?? "") }
+                if text == none { continue }
+                size += length(text)
+                looked += length(text) + 8192
+                try {
+                    alloc got := self.scanners[number].look(text, order.most - count)
+                    if got.count > 0 {
+                        append(found, [bytes < 0 ? -1 : number, path, got.count, got.rows, got.around])
+                        count += got.count
+                        if count >= order.most { break }
+                    }
+                } except e { wrong := e }
+                if looked >= LOOK_UP {
+                    looked := 0
+                    if not self.hear(false) { return none }
+                }
+            }
+            alloc said := length(found) == 0 ? bytes_repeat(0, 0) : value_to_bytes({id: order.id, files: found})
+            write_all(self.h, framed(value_to_bytes([order.id, count, size, wrong, said])))
+        }
+    }
+}
+
+# Texts without a file have a size below 0 and their whole name.
+proc path_of(spec, path, size) { return size < 0 ? path : spec.folder == "/" ? "/" + path : spec.folder + "/" + path }
+
+# --- the one that hands out ---------------------------------------------------------------
+
+class Copy {
+    proc init(socket, pid) {
+        self.socket := socket
+        self.pid := pid
+        self.lots := 0                   # that it has and has not answered
+        self.old := 0                    # how many of them are of a search that is over
+        self.since := 0                  # and since when
+        self.frames := Frames()
+        self.knows := 0                  # the search that it was told of
+    }
+}
+
+alloc crew := []
+alloc now := none              # the search that is running
+alloc output := none
+alloc input := none
+
+proc tell(value) { write_all(output, framed(value_to_bytes(value))) }
+
+proc hire(many) {
+    loop length(crew) < many {
+        alloc pair := none
+        alloc pid := -1
+        try {
+            pair := tcp_pair()
+            pid := fork()
+        } except { }
+        if pid == 0 {
+            try {
+                tcp_close(pair[0])
+                for other in crew { tcp_close(other.socket) }
+                Work(pair[1]).run()
+            } except { }
+            exit(0)
+        }
+        if pair != none { tcp_close(pair[1]) }
+        if pid < 0 {
+            if pair != none { tcp_close(pair[0]) }
+            break
+        }
+        append(crew, Copy(pair[0], pid))
+    }
+}
+
+proc dismiss(copy) {
+    tcp_close(copy.socket)
+    try { process_kill(copy.pid, true) } except { }
+    crew := [c for c in crew if c != copy]
+}
+
+# Ends the search that is running, at once. Copies that are busy with it stop
+# after the file they are in; one that does not is ended (see `serve`).
+proc stop() {
+    if now == none { return none }
+    for copy in crew {
+        if copy.lots == 0 { continue }
+        copy.old := copy.lots
+        copy.since := clock_us()
+        copy.knows := 0
+        try { write_all(copy.socket, framed(value_to_bytes({id: 0}))) } except { }
+    }
+    now := none
+}
+
+proc begin(order) {
+    stop()
+    alloc search := {id: order.id, folders: order.folders, texts: order.texts ?? {}, most: order.most ?? 20000, began: clock_us(), walks: [],
+        files: 0, bytes: 0, count: 0, wrong: "", loops: 0, lot: [], lot_bytes: 0, ready: [], limit: false, workers: 1}
+    # Is it a pattern and are these globs? Say so before anything is started.
+    try {
+        for number, spec in order.folders {
+            scan.Scanner(spec)
+            alloc one := {number: number, walk: none, gate: Gate(spec), seen: none}
+            if not has_key(spec, "only") {
+                one.walk := walk.Walk(spec)
+                # A second walk in the same folder leaves out what the first had.
+                if has_key(spec, "back") {
+                    alloc first := search.walks[length(search.walks) - 1]
+                    first.seen := {}
+                    one.seen := first.seen
+                }
+                append(search.walks, one)
+            } else {
+                for path in spec.only {
+                    if not one.gate.lets(path, none, true) { continue }
+                    alloc info := none
+                    try { info := file_info(spec.folder + "/" + path, true) } except { }
+                    add(search, number, path, info == none ? 0 : info.size)
+                }
+            }
+        }
+        for path in order.loose ?? [] { add(search, 0, path, -1) }
+    } except e {
+        tell({id: order.id, done: true, limit: false, wrong: message_of(e), files: 0, bytes: 0, ms: 0, loops: 0})
+        return none
+    }
+    now := search
+    alloc many := order.workers ?? 0
+    if many <= 0 { many := workers.count() }
+    search.workers := many > MOST_COPIES ? MOST_COPIES : many
+    hire(search.workers)
+    if length(crew) == 0 { alone() }
+}
+
+proc message_of(problem) {
+    alloc text := "" + problem
+    alloc cut := str_find(text, "Error: ")
+    return cut < 0 ? text : text[cut + 7:]
+}
+
+proc add(search, number, path, size) {
+    append(search.lot, [number, path, size])
+    search.lot_bytes += size + 4096
+    if length(search.lot) >= LOT_FILES or search.lot_bytes >= LOT_BYTES { close_lot(search) }
+}
+
+proc close_lot(search) {
+    if length(search.lot) == 0 { return none }
+    append(search.ready, search.lot)
+    search.lot := []
+    search.lot_bytes := 0
+}
+
+# One folder more -> false when there is none.
+proc go_on(search) {
+    if length(search.walks) == 0 { return false }
+    alloc one := search.walks[0]
+    if one.walk.step() {
+        alloc some := one.walk.take()
+        if length(some) > 0 {
+            alloc names := none
+            proc is_beside(name) {
+                if names == none {
+                    names := {}
+                    for n in one.walk.names { names[n] := true }
+                }
+                return has_key(names, name)
+            }
+            for [path, size] in some {
+                if not one.gate.lets(path, is_beside, false) { continue }
+                if one.seen != none {
+                    if has_key(one.seen, path) { continue }
+                    one.seen[path] := true
+                }
+                add(search, one.number, path, size)
+            }
+        }
+    } else {
+        search.loops += one.walk.loops
+        search.walks := search.walks[1:]
+        if length(search.walks) == 0 { close_lot(search) }
+    }
+    return true
+}
+
+# Whether a path passes the globs of a search as VS Code reads them.
+class Gate {
+    proc init(spec) {
+        alloc filter := spec.filter ?? {}
+        alloc how := {ignore_case: spec.any_case_globs ?? false}
+        alloc includes := filter.includes ?? {}
+        self.includes := length(includes) > 0 ? glob.among(includes, how) : none
+        self.excludes := glob.Rules(filter.excludes ?? {}, how)
+        self.nested := spec.nested ?? []
+        self.back := not has_key(spec, "back") ? none : glob.Rules(back_rules(spec.back), how)
+    }
+    # `parents`: a file is also out when a folder above it is.
+    proc lets(path, siblings, parents) {
+        if self.includes != none {
+            alloc fits := self.includes
+            if not fits(path, siblings) { return false }
+        }
+        if not self.excludes.is_empty() {
+            if self.excludes.has(path, siblings) { return false }
+            alloc at := parents ? length(path) - 1 : -1
+            loop at > 0 {
+                if path[at] == "/" and self.excludes.has(path[:at]) and not self.excludes.is_back(path) { return false }
+                at -= 1
+            }
+        }
+        if self.back != none {
+            if not self.back.is_back(path) { return false }
+            for n in self.nested { if path[:length(n) + 1] == n + "/" { return false } }
+        }
+        return true
+    }
+}
+
+proc back_rules(patterns) {
+    alloc out := {}
+    for p in patterns { out["!" + p] := true }
+    return out
+}
+
+proc hand_out(search) {
+    for copy in crew {
+        loop copy.lots < AHEAD and (length(search.ready) > 0 or (copy.lots == 0 and length(search.lot) > 0)) {
+            if length(search.ready) == 0 { close_lot(search) }
+            if copy.knows != search.id {
+                copy.knows := search.id
+                write_all(copy.socket, framed(value_to_bytes({id: search.id, folders: search.folders, texts: search.texts})))
+            }
+            alloc lot := search.ready[0]
+            search.ready := search.ready[1:]
+            search.files += length(lot)
+            write_all(copy.socket, framed(value_to_bytes({id: search.id, lot: lot, most: search.most - search.count})))
+            copy.lots += 1
+        }
+    }
+}
+
+proc listen(copy) {
+    alloc some := bytes_repeat(0, 0)
+    try { some := tcp_read(copy.socket, 1 << 18) } except { }
+    if length(some) == 0 {
+        # It has died, with what it had to do.
+        if copy.lots > copy.old and now != none { now.wrong := "a process of the search has ended" }
+        dismiss(copy)
+        return none
+    }
+    copy.frames.add(some)
+    loop true {
+        alloc b := copy.frames.next()
+        if b == none { return none }
+        copy.lots -= 1
+        if copy.old > 0 { copy.old -= 1 }
+        alloc [id, count, size, wrong, said] := bytes_to_value(b)
+        if now == none or id != now.id { continue }
+        now.bytes += size
+        if wrong != "" { now.wrong := message_of(wrong) }
+        if length(said) > 0 and now.count < now.most {
+            write_all(output, framed(said))
+            now.count += count
+        }
+        if now.count >= now.most { now.limit := true }
+    }
+}
+
+# Is there a copy that has not answered?
+proc is_waiting() {
+    for copy in crew { if copy.lots > copy.old { return true } }
+    return false
+}
+
+proc finish(search) {
+    now := none
+    tell({id: search.id, done: true, limit: search.limit, wrong: search.wrong, files: search.files, bytes: search.bytes,
+          ms: (clock_us() - search.began) // 1000, loops: search.loops})
+}
+
+# Where no copies can be made.
+proc alone() {
+    alloc search := now
+    alloc scanners := [scan.Scanner(spec) for spec in search.folders]
+    loop go_on(search) { }
+    close_lot(search)
+    for lot in search.ready {
+        for [number, path, size] in lot {
+            alloc spec := search.folders[number]
+            alloc full := path_of(spec, path, size)
+            alloc text := (search.texts[full] ?? none) ?? scan.read(full, size, spec.encoding ?? "")
+            if text == none { continue }
+            search.files += 1
+            search.bytes += length(text)
+            alloc got := scanners[number].look(text, search.most - search.count)
+            if got.count == 0 { continue }
+            search.count += got.count
+            tell({id: search.id, files: [[number, path, got.count, got.rows, got.around]]})
+            if search.count >= search.most {
+                search.limit := true
+                return finish(search)
+            }
+        }
+    }
+    finish(search)
+}
+
+# `omg-code --part search`
+proc serve(_) {
+    input := file_open("/dev/stdin", "rb")
+    output := file_open("/dev/stdout", "wb")
+    alloc frames := Frames()
+    loop true {
+        alloc busy := now != none and length(now.walks) > 0 and length(now.ready) < 4 * length(crew) + 4
+        alloc late := [c for c in crew if c.old > 0]
+        alloc heard := tcp_poll([input, *[c.socket for c in crew]], [], busy or (now != none and not is_waiting()) ? 0 : length(late) > 0 ? 100 : -1)[0]
+        for copy in late {
+            if clock_us() - copy.since > PATIENCE and not (copy.socket in heard) {
+                dismiss(copy)
+                if now != none { hire(now.workers) }
+            }
+        }
+        if input in heard {
+            alloc some := tcp_read(input, 1 << 18)
+            if length(some) == 0 { break }
+            frames.add(some)
+            alloc last := none
+            loop true {
+                alloc b := frames.next()
+                if b == none { break }
+                last := b
+            }
+            # Only the last of several counts.
+            if last != none {
+                alloc order := bytes_to_value(last)
+                if has_key(order, "folders") { begin(order) } else { stop() }
+            }
+            continue
+        }
+        for copy in [c for c in crew if c.socket in heard] { listen(copy) }
+        if now == none { continue }
+        if now.limit {
+            alloc search := now
+            stop()
+            finish(search)
+            continue
+        }
+        if busy { go_on(now) }
+        if length(crew) == 0 {
+            # They have all died. The rest is done here.
+            alone()
+            continue
+        }
+        hand_out(now)
+        if length(now.walks) == 0 and length(now.ready) == 0 and length(now.lot) == 0 and not is_waiting() { finish(now) }
+    }
+    for copy in crew { tcp_close(copy.socket) }
+}

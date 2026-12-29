@@ -1,0 +1,554 @@
+;;;omg
+
+# tools/code/search/walk.omg
+#
+# Which files of a folder are searched. As in ripgrep, on which VS Code's
+# search stands: `.gitignore`, `.ignore` and `.rgignore` of every folder and of
+# those above, `.git/info/exclude`, the list of the user that git has for all
+# repositories, and globs that count more than all of these.
+#
+#     alloc w := walk.Walk({folder: "/home/me/project", globs: ["!**/node_modules"], local: true, parent: false, global: false, follow: true})
+#     loop w.step() { for [path, size] in w.take() { ... } }       # path from the folder on
+#
+# One `step` reads one folder, so a search can do something else in between.
+
+import "../../browser/classes.omg" as classes
+import "matcher.omg" as matcher
+import "regex.omg" as regex
+
+# --- globs as ripgrep reads them ------------------------------------------------------
+
+# In ripgrep's globs a character is a byte: ? does not fit "é". So the bytes
+# from 128 on are written as the characters with these numbers.
+alloc NOT_SLASH := [0, 46, 48, 255]
+alloc ANY := [0, 255]
+
+proc bytes_as_characters(text) {
+    alloc b := string_bytes(text)
+    if length(b) == length(text) { return b }
+    alloc out := bytes_repeat(0, 0)
+    for c in b {
+        if c < 128 { append(out, c) } else {
+            append(out, 0xC0 | (c >> 6))
+            append(out, 0x80 | (c & 63))
+        }
+    }
+    return out
+}
+
+proc one_set(set) { return [regex.SET, set] }
+proc many(set) { return [regex.REP, [regex.SET, set], 0, -1, true] }
+
+# The tree of a glob (regex.omg). Raises "GlobError: why".
+proc glob_tree(glob, any_case) {
+    alloc cs := [c for c in string_bytes(glob)]
+    alloc n := length(cs)
+    alloc i := 0
+    alloc before := -1                       # the character before this one
+    alloc stack := [[[]]]                    # for each open { the ways, each a row of parts
+    alloc prefix := "prefix"
+    alloc suffix := "suffix"
+    # Parts are trees, or the words "prefix" and "suffix" for ** at the beginning and the end.
+    proc row() {
+        alloc ways := stack[length(stack) - 1]
+        return ways[length(ways) - 1]
+    }
+    loop i < n {
+        alloc c := cs[i]
+        alloc last := before
+        before := c
+        i += 1
+        if c == 63 { append(row(), one_set(NOT_SLASH)) } elif c == 42 {
+            if i >= n or cs[i] != 42 {
+                append(row(), many(NOT_SLASH))
+                continue
+            }
+            i += 1
+            alloc now := row()
+            if length(now) == 0 {
+                if i < n and cs[i] != 47 { append(now, many(NOT_SLASH)) } else {
+                    append(now, prefix)
+                    i += 1
+                    before := 47
+                }
+                continue
+            }
+            if last != 47 and (length(stack) <= 1 or (last != 44 and last != 123)) {
+                append(now, many(NOT_SLASH))
+                continue
+            }
+            alloc at_end := i >= n or (length(stack) > 1 and (cs[i] == 44 or cs[i] == 125))
+            if not at_end and cs[i] != 47 {
+                append(now, many(NOT_SLASH))
+                continue
+            }
+            if not at_end {
+                i += 1
+                before := 47
+            }
+            alloc popped := list_pop(now)
+            if type_of(popped) == 4 { append(now, popped) } elif at_end { append(now, suffix) } else {
+                append(now, [regex.ALT, [one_set([47, 47]), [regex.CAT, [one_set([47, 47]), many(ANY), one_set([47, 47])]]]])
+            }
+        } elif c == 91 {
+            alloc negated := i < n and (cs[i] == 33 or cs[i] == 94)
+            if negated { i += 1 }
+            alloc ranges := []
+            alloc first := true
+            alloc in_range := false
+            loop true {
+                if i >= n { raise("GlobError", "a [ is not closed") }
+                alloc k := cs[i]
+                i += 1
+                if k == 93 and not first { break }
+                if k == 45 and not first and not in_range {
+                    in_range := true
+                    continue
+                }
+                first := false
+                if in_range {
+                    alloc from := ranges[length(ranges) - 2]
+                    if from > k { raise("GlobError", "a range of characters is the wrong way round") }
+                    ranges[length(ranges) - 1] := k
+                    in_range := false
+                } else {
+                    append(ranges, k)
+                    append(ranges, k)
+                }
+            }
+            if in_range {
+                append(ranges, 45)
+                append(ranges, 45)
+            }
+            alloc set := classes.set_of(ranges)
+            if any_case { set := classes.in_both(classes.any_case(set, true), [0, 127]) }
+            append(row(), one_set(negated ? classes.without(ANY, set) : set))
+            before := 93
+        } elif c == 123 { append(stack, [[]]) } elif c == 125 {
+            if length(stack) < 2 { raise("GlobError", "a } that closes nothing") }
+            alloc ways := [row_tree(w) for w in list_pop(stack) if length(w) > 0]
+            if length(ways) > 0 { append(row(), [regex.ALT, ways]) }
+        } elif c == 44 and length(stack) > 1 { append(stack[length(stack) - 1], []) } elif c == 92 {
+            if i >= n { raise("GlobError", "a \\ at the end") }
+            append(row(), one_set([cs[i], cs[i]]))
+            before := cs[i]
+            i += 1
+        } else { append(row(), one_set(any_case and c < 128 ? classes.in_both(classes.any_case([c, c], true), [0, 127]) : [c, c])) }
+    }
+    if length(stack) > 1 { raise("GlobError", "a { is not closed") }
+    alloc only := stack[0][0]
+    # "**" alone is everything.
+    if length(only) == 1 and type_of(only[0]) == 4 { return many(ANY) }
+    return row_tree(only)
+}
+
+proc row_tree(row) {
+    alloc out := []
+    for part in row {
+        if part == "prefix" {
+            append(out, [regex.ALT, [[regex.REP, one_set([47, 47]), 0, 1, true], [regex.CAT, [many(ANY), one_set([47, 47])]]]])
+        } elif part == "suffix" {
+            append(out, one_set([47, 47]))
+            append(out, many(ANY))
+        } else { append(out, part) }
+    }
+    return [regex.CAT, out]
+}
+
+# Tells whether a whole text fits a glob.
+class Glob {
+    proc init(glob, any_case := false) {
+        alloc tree := [regex.CAT, [glob_tree(glob, any_case), [regex.LOOK, regex.TEXT_END]]]
+        self.auto := matcher.whole(tree)
+    }
+    proc fits(b) { return matcher.forward(self.auto, b, 0, length(b), length(b), true) >= 0 }
+}
+
+# --- one list of rules ------------------------------------------------------------------
+
+alloc NO_WORD := 0             # nothing is said about it
+alloc IGNORE := 1
+alloc KEEP := 2
+
+proc is_plain(text) {
+    for ch in text { if ch in "*?[]{}\\" { return false } }
+    return true
+}
+
+# The lines of an ignore file, or the globs of a search.
+class Rules {
+    # any_case: capital and small letters are the same.
+    proc init(any_case := false) {
+        self.any_case := any_case
+        self.count := 0
+        self.keeps := []                 # for each rule: does it bring back?
+        self.dirs := []                  # is it only for folders?
+        self.names := {}                 # name: its rules, the last one first
+        self.paths := {}
+        self.ends := {}                  # ".ext": [rule, ending]
+        self.others := []                # [rule, Glob], the last one first
+        self.keepers := 0
+        self.problems := []
+    }
+
+    proc add(line) {
+        if line[0:1] == "#" { return none }
+        alloc end := length(line)
+        if end > 0 and line[end - 1] in "\r\n" {
+            loop end > 0 and line[end - 1] in "\r\n" { end -= 1 }
+            line := line[:end]
+        }
+        if line[end - 2:end] != "\\ " {
+            loop end > 0 and line[end - 1] in " \t" { end -= 1 }
+            line := line[:end]
+        }
+        if line == "" { return none }
+        alloc keep := false
+        alloc from_root := false
+        if line[:2] == "\\!" or line[:2] == "\\#" {
+            line := line[1:]
+            from_root := line[0] == "/"
+        } else {
+            if line[0] == "!" {
+                keep := true
+                line := line[1:]
+            }
+            if line[:1] == "/" {
+                line := line[1:]
+                from_root := true
+            }
+        }
+        alloc only_dir := false
+        if line[-1:] == "/" {
+            only_dir := true
+            line := line[:-1]
+            if line[-1:] == "\\" { line := line[:-1] }
+        }
+        alloc glob := line
+        alloc by_name := not from_root and str_find(line, "/") < 0 and line[:3] != "**/"
+        if by_name { glob := "**/" + line }
+        if glob[-3:] == "/**" { glob := glob + "/*" }
+        # The quick ways: a name, an ending, a path without signs.
+        alloc rest := glob[:3] == "**/" ? glob[3:] : none
+        alloc number := self.count
+        if rest != none and str_find(rest, "/") < 0 and is_plain(rest) and not self.any_case and rest != "" { front(self.names, rest, number) } elif rest != none and
+            rest[:2] == "*." and str_find(rest, "/") < 0 and is_plain(rest[1:]) and not self.any_case and length(rest) > 2 {
+            alloc dot := length(rest) - 1
+            loop rest[dot] != "." { dot -= 1 }
+            front(self.ends, rest[dot:], [number, rest[1:]])
+        } elif is_plain(glob) and not self.any_case { front(self.paths, glob, number) } else {
+            try {
+                self.others := [[number, Glob(glob, self.any_case)], *self.others]
+            } except problem {
+                append(self.problems, f"{line}: {problem}")
+                return none
+            }
+        }
+        append(self.keeps, keep)
+        append(self.dirs, only_dir)
+        if keep { self.keepers += 1 }
+        self.count += 1
+    }
+
+    proc add_text(text) {
+        alloc from := text[:1] == chr(0xFEFF) ? 1 : 0
+        loop from < length(text) {
+            alloc to := str_find(text, "\n", from)
+            if to < 0 { to := length(text) }
+            self.add(text[from:to])
+            from := to + 1
+        }
+    }
+
+    # What the last rule that fits says. `path` begins where the rules are.
+    proc said(path, name, is_dir) {
+        alloc best := -1
+        alloc dirs := self.dirs
+        for i in self.names[name] ?? NOTHING {
+            if is_dir or not dirs[i] {
+                best := i
+                break
+            }
+        }
+        for i in self.paths[path] ?? NOTHING {
+            if is_dir or not dirs[i] {
+                if i > best { best := i }
+                break
+            }
+        }
+        if length(self.ends) > 0 {
+            alloc dot := length(name) - 1
+            loop dot >= 0 and name[dot] != "." { dot -= 1 }
+            if dot >= 0 {
+                for [i, ending] in self.ends[name[dot:]] ?? NOTHING {
+                    if i > best and (is_dir or not dirs[i]) and name[-length(ending):] == ending {
+                        best := i
+                        break
+                    }
+                }
+            }
+        }
+        if length(self.others) > 0 {
+            alloc b := none
+            for [i, glob] in self.others {
+                if i < best { break }
+                if not is_dir and dirs[i] { continue }
+                if b == none { b := bytes_as_characters(path) }
+                if glob.fits(b) {
+                    best := i
+                    break
+                }
+            }
+        }
+        if best < 0 { return NO_WORD }
+        return self.keeps[best] ? KEEP : IGNORE
+    }
+}
+
+alloc NOTHING := []
+
+proc front(dict, key, item) {
+    if has_key(dict, key) { dict[key] := [item, *dict[key]] } else { dict[key] := [item] }
+}
+
+# The globs of a search mean the opposite: they name what is searched, and
+# with "!" what is not. A file that none names is out when there are some.
+class Globs {
+    proc init(globs, any_case) {
+        self.rules := Rules(any_case)
+        for g in globs { self.rules.add(g) }
+        if length(self.rules.problems) > 0 { raise("GlobError", self.rules.problems[0]) }
+        self.some := self.rules.count > self.rules.keepers
+    }
+    proc said(path, name, is_dir) {
+        alloc what := self.rules.said(path, name, is_dir)
+        if what == KEEP { return IGNORE }
+        if what == IGNORE { return KEEP }
+        return self.some and not is_dir ? IGNORE : NO_WORD
+    }
+}
+
+# --- files with rules ---------------------------------------------------------------------
+
+proc text_of(path) {
+    try {
+        alloc h := file_open(path, "r")
+        defer file_close(h)
+        return file_read(h)
+    } except { return none }
+}
+
+proc rules_of(path, any_case) {
+    alloc text := text_of(path)
+    if text == none { return none }
+    alloc rules := Rules(any_case)
+    rules.add_text(text)
+    return rules.count == 0 ? none : rules
+}
+
+# Where git keeps what all working copies of a repository share.
+proc git_folder(dir) {
+    alloc dot := dir + "/.git"
+    if is_dir(dot) { return dot }
+    alloc text := text_of(dot)
+    if text == none or text[:8] != "gitdir: " { return none }
+    alloc real := without_end(text[8:])
+    if real[:1] != "/" and real[1:2] != ":" { real := dir + "/" + real }
+    alloc common := text_of(real + "/commondir")
+    if common == none { return real }
+    common := without_end(common)
+    return common[:1] == "/" ? common : real + "/" + common
+}
+
+proc without_end(text) {
+    alloc n := length(text)
+    loop n > 0 and text[n - 1] in " \t\r\n" { n -= 1 }
+    return text[:n]
+}
+
+proc home() { return env_get("HOME") ?? env_get("USERPROFILE") ?? "" }
+
+# The file with what the user never wants to see in any repository.
+proc global_file() {
+    alloc config := env_get("XDG_CONFIG_HOME") ?? ""
+    if config == "" { config := home() + "/.config" }
+    for path in [home() + "/.gitconfig", config + "/git/config"] {
+        alloc found := excludes_file(text_of(path) ?? "")
+        if found != none { return found }
+    }
+    return config + "/git/ignore"
+}
+
+proc excludes_file(text) {
+    alloc from := 0
+    loop from < length(text) {
+        alloc to := str_find(text, "\n", from)
+        if to < 0 { to := length(text) }
+        alloc line := without_end(text[from:to])
+        from := to + 1
+        alloc sign := str_find(line, "=")
+        if sign < 0 { continue }
+        alloc key := without_end(line[:sign])
+        loop key[:1] == " " or key[:1] == "\t" { key := key[1:] }
+        if length(key) != 12 { continue }
+        alloc small := list_join([(c >= "A" and c <= "Z") ? chr(ascii(c) + 32) : c for c in key], "")
+        if small != "excludesfile" { continue }
+        alloc value := line[sign + 1:]
+        loop value[:1] in [" ", "\t", "\""] { value := value[1:] }
+        loop value[-1:] in [" ", "\t", "\""] { value := value[:-1] }
+        return value[:1] == "~" ? home() + value[1:] : value
+    }
+    return none
+}
+
+# --- the walk ---------------------------------------------------------------------------
+
+# The files with rules that count in a folder: rows of [rules, in front, from]:
+# their paths begin at character `from` of the path in the searched folder, or
+# have `in front` before it when the rules are of a folder above.
+class Layers {
+    proc init(special, plain, git, own) {
+        self.special := special          # .rgignore
+        self.plain := plain              # .ignore
+        self.git := git                  # .gitignore
+        self.own := own                  # .git/info/exclude
+    }
+}
+
+proc said_by(rows, path, name, is_dir) {
+    for [rules, before, from] in rows {
+        alloc what := rules.said(before != "" ? before + path : from > 0 ? path[from:] : path, name, is_dir)
+        if what != NO_WORD { return what }
+    }
+    return NO_WORD
+}
+
+class Walk {
+    # options: folder; globs: as ripgrep's -g; local, parent, global: which
+    # ignore files count; follow: links are followed; any_case_globs;
+    # most_size: larger files are left out.
+    proc init(options) {
+        self.folder := options.folder
+        loop length(self.folder) > 1 and self.folder[-1:] == "/" { self.folder := self.folder[:-1] }
+        self.any_case := options.any_case_globs ?? false
+        self.globs := Globs(options.globs ?? [], self.any_case)
+        self.local := options.local ?? true
+        self.follow := options.follow ?? true
+        self.most_size := options.most_size ?? 0
+        self.everywhere := none
+        self.found := []
+        self.names := []                 # all that is in the last folder that was read
+        self.loops := 0                  # links that lead back to where they are
+        self.unread := 0                 # folders that cannot be read
+        alloc layers := Layers([], [], [], [])
+        if self.local and options.parent ?? false { layers := self.above() }
+        if self.local and options.global ?? false { self.everywhere := rules_of(global_file(), self.any_case) }
+        # Folders to come: [path from the folder on, its layers, numbers of the folders above].
+        self.stack := []
+        alloc info := file_info(self.folder, true)
+        if info != none and info.kind == "dir" { append(self.stack, ["", layers, [[info.dev, info.inode]]]) }
+    }
+
+    # The rules of the folders above the one that is searched.
+    proc above() {
+        alloc layers := Layers([], [], [], [])
+        alloc dir := self.folder
+        alloc before := ""
+        loop true {
+            alloc cut := length(dir) - 1
+            loop cut >= 0 and dir[cut] != "/" { cut -= 1 }
+            if cut < 0 { break }
+            before := dir[cut + 1:] + "/" + before
+            dir := dir[:cut]
+            alloc more := self.rules_in(dir == "" ? "/" : dir, before, 0)
+            for which in ["special", "plain", "git", "own"] {
+                for row in more[which] { append(layers[which], row) }
+            }
+            if dir == "" { break }
+        }
+        return layers
+    }
+
+    proc rules_in(dir, before, from, names := none) {
+        alloc out := Layers([], [], [], [])
+        for [which, name] in [["special", ".rgignore"], ["plain", ".ignore"], ["git", ".gitignore"]] {
+            if names != none and not (name in names) { continue }
+            alloc rules := rules_of(dir + "/" + name, self.any_case)
+            if rules != none { append(out[which], [rules, before, from]) }
+        }
+        if names == none or ".git" in names {
+            alloc git := git_folder(dir)
+            alloc own := git == none ? none : rules_of(git + "/info/exclude", self.any_case)
+            if own != none { append(out.own, [own, before, from]) }
+        }
+        return out
+    }
+
+    # What is said about an entry: true when it is left out.
+    proc is_out(path, name, is_dir, layers) {
+        alloc what := self.globs.said(path, name, is_dir)
+        if what != NO_WORD { return what == IGNORE }
+        if not self.local { return false }
+        for rows in [layers.special, layers.plain, layers.git, layers.own] {
+            if length(rows) > 0 {
+                what := said_by(rows, path, name, is_dir)
+                if what != NO_WORD { return what == IGNORE }
+            }
+        }
+        return self.everywhere != none and self.everywhere.said(path, name, is_dir) == IGNORE
+    }
+
+    # Reads one more folder -> false when all are done.
+    proc step() {
+        if length(self.stack) == 0 { return false }
+        alloc [folder, layers, above] := list_pop(self.stack)
+        alloc dir := folder == "" ? self.folder : self.folder + "/" + folder
+        alloc names := []
+        try { names := read_dir(dir) } except {
+            self.unread += 1
+            return true
+        }
+        self.names := names
+        if self.local {
+            alloc some := [n for n in names if n[0] == "." and n in [".gitignore", ".ignore", ".rgignore", ".git"]]
+            if length(some) > 0 {
+                alloc more := self.rules_in(dir, "", folder == "" ? 0 : length(folder) + 1, some)
+                layers := Layers([*more.special, *layers.special], [*more.plain, *layers.plain], [*more.git, *layers.git], [*more.own, *layers.own])
+            }
+        }
+        alloc start := folder == "" ? "" : folder + "/"
+        alloc deeper := []
+        for name in names {
+            alloc path := start + name
+            alloc full := dir + "/" + name
+            alloc info := none
+            try { info := file_info(full, self.follow) } except { self.unread += 1 }
+            if info == none { continue }
+            if info.kind == "file" {
+                if self.most_size > 0 and info.size > self.most_size { continue }
+                if not self.is_out(path, name, false, layers) { append(self.found, [path, info.size]) }
+            } elif info.kind == "dir" {
+                if self.is_out(path, name, true, layers) { continue }
+                alloc number := [info.dev, info.inode]
+                if self.follow and number in above and file_info(full).kind == "link" {
+                    self.loops += 1
+                    continue
+                }
+                append(deeper, [path, layers, [*above, number]])
+            }
+        }
+        alloc i := length(deeper) - 1
+        loop i >= 0 {
+            append(self.stack, deeper[i])
+            i -= 1
+        }
+        return true
+    }
+
+    # The files that were found since the last time.
+    proc take() {
+        alloc out := self.found
+        self.found := []
+        return out
+    }
+}

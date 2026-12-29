@@ -1,0 +1,216 @@
+;;;omg
+
+# tools/code/search/scan.omg
+#
+# Finds the matches of a search in the bytes of one file, and puts them into
+# rows for the view: `scan.Scanner(spec).look(bytes)` gives {count, rows,
+# around}. A row is what is found in one line:
+#
+#     [line, from, text, [column, to line, to column, ...]]
+#
+# with lines and columns (bytes) from 0, as everywhere in the editor. `text`
+# is the line, or for a line that is very long the piece around a match, which
+# begins at the column `from`: such a match has a row of its own. For a match over several lines it has all of
+# them. `around` are lines near a match: [line, text].
+#
+# As ripgrep it looks into no file that is not text (one that has a zero
+# byte), and finds out by the mark at its beginning when it is UTF-16.
+
+import "../text/encodings.omg" as encodings
+import "matcher.omg" as matcher
+
+alloc LONGEST := 1000          # bytes of a line that is shown whole
+alloc IN_FRONT := 100          # of a longer one, before the match
+alloc BEHIND := 200            # and behind it
+alloc PIECE := 65536           # as much as ripgrep reads at once
+alloc PEEK := 1024
+
+# The text of a file in UTF-8, or none when it is not text. `bytes` may be
+# only the beginning: then a mark is all that is looked for.
+proc text_of(b, encoding) {
+    alloc n := length(b)
+    if n >= 2 and ((b[0] == 0xFF and b[1] == 0xFE) or (b[0] == 0xFE and b[1] == 0xFF)) {
+        return encodings.decode(b[2:], b[0] == 0xFF ? "utf16le" : "utf16be")
+    }
+    if n >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF { return b[3:] }
+    if encoding != "utf8" and encoding != "utf8bom" and encoding != "" { return encodings.decode(b, encoding) }
+    alloc some := n < PEEK ? n : PEEK
+    alloc i := 0
+    loop i < some and b[i] != 0 { i += 1 }
+    return i < some ? none : b
+}
+
+# Reads a file and gives its text, or none.
+proc read(path, size, encoding) {
+    alloc h := none
+    try { h := file_open(path, "rb") } except { return none }
+    defer file_close(h)
+    try {
+        if size > 1 << 20 {
+            # A large one that is no text shows that at its beginning.
+            alloc head := file_read(h, PIECE)
+            alloc wide := length(head) >= 2 and head[0] + head[1] == 0x1FD
+            alloc i := 0
+            alloc n := length(head)
+            if not wide { loop i < n and head[i] != 0 { i += 1 } }
+            if i < n and not wide { return none }
+            alloc rest := file_read(h)
+            return text_of(head + rest, encoding)
+        }
+        return text_of(file_read(h), encoding)
+    } except { return none }
+}
+
+proc first_zero(b) {
+    if str_find(bytes_to_string(b), chr(0)) < 0 { return -1 }
+    alloc zero := 0
+    loop b[zero] != 0 { zero += 1 }
+    return zero
+}
+
+# Where ripgrep stops in a file with a zero byte: it searches one piece after
+# the other, and not the one that has it.
+proc end_of_text(b, zero) {
+    alloc from := 0
+    alloc size := PIECE
+    loop true {
+        alloc to := from + size
+        if to > zero { return from }
+        alloc end := to
+        loop end > from and b[end - 1] != 10 { end -= 1 }
+        if end == from { size := size * 2 } else {
+            from := end
+        }
+    }
+}
+
+class Scanner {
+    # spec: pattern, fixed, any_case, lines, around: lines before and after.
+    proc init(spec) {
+        self.m := matcher.compile(spec.pattern, {any_case: spec.any_case ?? false, fixed: spec.fixed ?? false, lines: spec.lines ?? true})
+        self.around := spec.around ?? [0, 0]
+        self.whole := not (spec.lines ?? true)
+    }
+
+    # `most`: no more matches than this.
+    proc look(b, most := 1 << 40) {
+        alloc m := self.m
+        alloc none_found := {count: 0, rows: [], around: []}
+        m.look_at(b)
+        if not m.next(0) { return none_found }
+        alloc n := length(b)
+        alloc zero := first_zero(b)
+        if zero >= 0 {
+            # When a match can go over lines, it is the first one near the zero byte that ends the search.
+            if self.whole { if zero < PIECE { return none_found } } else {
+                n := end_of_text(b, zero)
+                if m.from >= n { return none_found }
+                b := b[:n]
+                m.look_at(b)
+                zero := -1
+            }
+        }
+        alloc rows := []
+        alloc count := 0
+        alloc line := 0                  # of `at`
+        alloc start := 0                 # where it begins
+        alloc at := 0
+        alloc end := -1                  # where the line of the last row ends
+        alloc ranges := []
+        alloc line_end := -1             # of the last line that was looked at
+        alloc odd := not encodings.is_utf8(b, true)
+        # A piece of the text and how long it is, as the editor shows it: with U+FFFD for bytes that are no UTF-8.
+        proc shown_text(p, q) { return bytes_to_string(odd ? encodings.mended(b[p:q]) : b[p:q]) }
+        proc wide(p, q) { return odd ? length(encodings.mended(b[p:q])) : q - p }
+        m.each(proc(from, to) {
+            if from == n and to == n and (n == 0 or b[n - 1] == 10) { return false }      # there is no line any more
+            loop at < from {
+                if b[at] == 10 {
+                    line += 1
+                    start := at + 1
+                }
+                at += 1
+            }
+            alloc to_line := line
+            alloc to_start := start
+            loop at < to {
+                if b[at] == 10 {
+                    to_line += 1
+                    to_start := at + 1
+                }
+                at += 1
+            }
+            if zero >= 0 and zero >= start {
+                alloc edge := to
+                loop edge < n and b[edge] != 10 { edge += 1 }
+                if zero < edge { return false }
+            }
+            count += 1
+            if to <= end and to_line == line {
+                append(ranges, wide(start, from))
+                append(ranges, to_line)
+                append(ranges, wide(to_start, to))
+                return count < most
+            }
+            alloc last := to > from and b[to - 1] == 10 ? to - 1 : to
+            if last < line_end { last := line_end } else {
+                loop last < n and b[last] != 10 { last += 1 }
+                line_end := last
+            }
+            ranges := [wide(start, from), to_line, wide(to_start, to)]
+            alloc text_end := last > start and b[last - 1] == 13 ? last - 1 : last
+            if text_end - start <= LONGEST {
+                end := to_line == line ? last : -1
+                append(rows, [line, 0, shown_text(start, text_end), ranges])
+            } else {
+                end := -1
+                alloc piece := from - start > IN_FRONT ? from - IN_FRONT : start
+                loop piece > start and b[piece] & 0xC0 == 0x80 { piece -= 1 }
+                alloc shown := to - from > LONGEST ? from + LONGEST : to
+                alloc piece_end := shown + BEHIND < text_end ? shown + BEHIND : text_end
+                loop piece_end < text_end and b[piece_end] & 0xC0 == 0x80 { piece_end += 1 }
+                append(rows, [line, wide(start, piece), shown_text(piece, piece_end), ranges])
+            }
+            line := to_line
+            start := to_start
+            return count < most
+        })
+        return {count: count, rows: rows, around: self.near(b, rows)}
+    }
+
+    # The lines before and after those with a match.
+    proc near(b, rows) {
+        alloc [before, after] := self.around
+        if before == 0 and after == 0 { return [] }
+        alloc taken := {}
+        alloc wanted := {}
+        for [line, _, _, ranges] in rows {
+            alloc last := ranges[length(ranges) - 2]
+            for k in line..last + 1 { taken[k] := true }
+            for k in line - before..line { wanted[k] := true }
+            for k in last + 1..last + after + 1 { wanted[k] := true }
+        }
+        alloc out := []
+        alloc n := length(b)
+        alloc from := 0
+        alloc line := 0
+        alloc odd := not encodings.is_utf8(b, true)
+        alloc final := rows[length(rows) - 1][3]
+        alloc stop := final[length(final) - 2] + after
+        loop from < n and line <= stop {
+            alloc to := from
+            loop to < n and b[to] != 10 { to += 1 }
+            if has_key(wanted, line) and not has_key(taken, line) {
+                alloc end := to > from and b[to - 1] == 13 ? to - 1 : to
+                if end - from > LONGEST {
+                    end := from + LONGEST
+                    loop end < n and b[end] & 0xC0 == 0x80 { end += 1 }
+                }
+                append(out, [line, bytes_to_string(odd ? encodings.mended(b[from:end]) : b[from:end])])
+            }
+            from := to + 1
+            line += 1
+        }
+        return out
+    }
+}
