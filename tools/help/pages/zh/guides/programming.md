@@ -1,4 +1,4 @@
-<!-- Translated from English page f7b4ce4e. -->
+<!-- Translated from English page 7a98ea17. -->
 
 # 编写程序
 
@@ -52,6 +52,8 @@
 - 单独使用`omg`可以逐行尝试
 - `omg --profile hello.omg`说明时间花在哪里
 - `omg --test tests`运行测试：参见[omg](../commands/omg.md)
+
+由多个文件组成的程序可以用[OMG Code](../programs/code.md)编写。它在您编写时就指出错误，还能逐行调试程序。
 
 ## 桌面程序
 
