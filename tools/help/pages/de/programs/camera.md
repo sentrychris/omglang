@@ -1,4 +1,4 @@
-<!-- Translated from English page 6239503d. -->
+<!-- Translated from English page 1004319d. -->
 
 # Kamera
 
@@ -21,7 +21,7 @@ Das Foto liegt im Ordner Bilder, und „Zeigen“ öffnet es.
   Landes: 50 Hz in Europa und den meisten Ländern Asiens, 60 Hz in Nordamerika
 
 Die Kamera ist an, solange dieses Fenster offen ist, und aus, sobald Sie es schließen. Es wird kein
-Bild behalten, das Sie nicht aufgenommen haben.
+Bild behalten, das Sie nicht aufgenommen haben. Solange irgendein Programm eine Kamera verwendet, ist in der Leiste eine rote Kamera.
 
 ## Wenn kein Bild da ist
 

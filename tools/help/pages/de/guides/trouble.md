@@ -1,4 +1,4 @@
-<!-- Translated from English page b5eb81be. -->
+<!-- Translated from English page db183d46. -->
 
 # Wenn etwas schiefgeht
 
@@ -55,6 +55,14 @@ Die Seite „Netzwerk“ der Einstellungen sagt, was der Computer weiß. Im Term
 Ist er stumm geschaltet? Die Leiste hat ein Zeichen mit einem Lautsprecher und darin einen Regler für
 jedes Programm. Wenn das Zeichen fehlt, wurde keine Soundkarte gefunden, oder der Dienst ist zu
 Ende: `service log sound` sagt, warum, und `admin service restart sound` startet ihn wieder.
+
+## Die anderen hören mich nicht
+
+Klicken Sie auf der Seite „Ton“ der Einstellungen auf „Mikrofon ausprobieren“ und sprechen Sie: Der
+Balken daneben muss sich bewegen. Tut er das kaum, schieben Sie den Regler darüber nach rechts. Gibt
+es mehrere Mikrofone, wählen Sie das richtige. Manche Headsets haben einen eigenen Schalter. Solange
+ein Programm zuhört, ist in der Leiste am Bildschirmrand ein rotes Mikrofon, und ein Klick darauf sagt,
+welches es ist.
 
 ## Falsche Buchstaben
 

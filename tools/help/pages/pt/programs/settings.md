@@ -1,4 +1,4 @@
-<!-- Translated from English page 400ccea1. -->
+<!-- Translated from English page a9a9cec5. -->
 
 # Configurações
 
@@ -15,7 +15,8 @@ rede e as pessoas.
   ponteiro. Só para um que diz onde estão os dedos
 - **Data e hora**: quem acerta o relógio, servidores na rede ou você, 24 ou 12 horas, e o seu
   lugar
-- **Som**: o volume, de tudo e de cada programa que toca algo
+- **Som**: o volume, de tudo e de cada programa que toca algo; o volume do
+  microfone, qual é ele e quais programas estão ouvindo
 - **Rede**: como o computador está conectado, e as redes sem fio; o endereço vem do roteador, ou
   você o digita
 - **Firewall**: quem pode chamar este computador, e quem foi recusado ultimamente. “Deixar entrar…” faz uma
