@@ -285,8 +285,8 @@ section "REPL: what was typed before"
 
 # Two procs of one name that are inside others, and two classes.
 assert_eq "nested procs of one name stay apart" "[1, 2]
-[A, B]
-[mk, mk2]" \
+[\"A\", \"B\"]
+[\"mk\", \"mk2\"]" \
     "$(run_repl 'proc f() { proc h() { return 1 } return h() }
 proc g() { proc h() { return 2 } return h() }
 emit [f(), g()]
@@ -382,7 +382,7 @@ quit')"
 
 # What an expression gives is shown as its class says; inside of others as it is written.
 assert_eq "an object with __str__ alone, and in a list" "P5
-[P {x: 5}]
+[P5]
 none there
 Q {}" \
     "$(run_repl 'class P { proc init(x) { self.x := x }
