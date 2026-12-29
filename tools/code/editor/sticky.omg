@@ -1,0 +1,345 @@
+;;;omg
+
+# tools/code/editor/sticky.omg
+#
+# The lines at the top of an editor that say what one is in: the class, the function, the loop whose beginning has gone out of sight. Which ones is worked out as
+# in VS Code: from the symbols of the text if there are some, or else from what can be folded. A click goes there, with Shift to the end, and the arrow
+# in front of a line folds it.
+
+import "../../draw/canvas.omg" as canvas
+import "../../draw/font.omg" as letters
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../base/util.omg" as util
+import "../work/look.omg" as look
+import "paint.omg" as painting
+import "row.omg" as rows
+
+# Blocks inside each other: [{from, to, kids}, ...], lines, `to` is the one with the end of the block.
+proc node(from: Int, to: Int): Dict { return {from: from, to: to, kids: []} }
+proc in_order(list: [Dict]): [Dict] {
+    for i in 1..length(list) {
+        alloc one := list[i]
+        alloc k := i
+        loop k > 0 and (list[k - 1].from > one.from or list[k - 1].from == one.from and list[k - 1].to < one.to) {
+            list[k] := list[k - 1]
+            k -= 1
+        }
+        list[k] := one
+    }
+    return list
+}
+proc of_symbols(tree: [Dict]): [Dict] { return in_order([of_symbol(s, s.selection[0]) for s in tree]) }
+proc of_symbol(s: Dict, was: Int): Dict {
+    alloc out := node(s.selection[0], s.range[2])
+    for kid in s.kids ?? [] {
+        alloc at := kid.selection[0]
+        if at == kid.range[2] { continue }
+        # one that begins on the same line does not come twice
+        if at != was { append(out.kids, of_symbol(kid, at)) } else { for inner in kid.kids ?? [] { append(out.kids, of_symbol(inner, at)) } }
+    }
+    in_order(out.kids)
+    return out
+}
+# list: [{from, to}, ...] as folds.omg has them, sorted, those that hold others first
+proc of_folds(list: [Dict]): [Dict] {
+    alloc top := []
+    alloc open := []
+    for f in list {
+        loop length(open) > 0 and open[-1].to <= f.from { list_pop(open) }
+        alloc n := node(f.from, f.to + 1)
+        append(length(open) > 0 ? open[-1].kids : top, n)
+        append(open, n)
+    }
+    return top
+}
+
+# The blocks that touch lines first to last: [[line, last line in it, how deep], ...]
+proc candidates(tree: [Dict], first: Int, last: Int): List {
+    alloc out := []
+    proc below(kids: [Dict], line: Int): Int {
+        alloc [a, b] := [0, length(kids)]
+        loop a < b {
+            alloc m := (a + b) // 2
+            if kids[m].from <= line { a := m + 1 } else { b := m }
+        }
+        return util.most(0, a - 1)
+    }
+    proc go(kids, depth, was) {
+        if length(kids) == 0 { return none }
+        for i in below(kids, first)..=below(kids, last) {
+            alloc n := kids[i]
+            if n.to > n.from + 1 and first <= n.to + 1 and n.from - 1 <= last and n.from != was {
+                was := n.from
+                append(out, [n.from, n.to - 1, depth])
+                go(n.kids, depth + 1, n.from)
+            }
+        }
+        return none
+    }
+    go(tree, 0, -1)
+    return out
+}
+
+class Sticky extends core.Widget {
+    alloc role := "group"
+    alloc name := "Sticky Scroll"
+    alloc clips := true
+    alloc list := []                   # [[line, the line with its end], ...] that are shown
+    alloc shift := 0                   # the last one is pushed out by so many pixels
+    alloc tree := []
+    alloc old := true                  # is it?
+    alloc timer := 0
+    alloc over := -1
+    alloc at_side := false
+    alloc end_of := -1                 # of this one the end is shown, while Shift is held
+    alloc at := 0                      # which one the keyboard is on
+    alloc pics := {}
+    alloc back := none
+    proc init(editor) {
+        super.init()
+        self.editor := editor
+        self.shown := false
+        self.context := {stickyScrollFocused: true, editorFocus: true}
+    }
+
+    # --- which lines ---
+
+    proc know() {
+        if not self.old { return self.tree }
+        self.old := false
+        alloc e := self.editor
+        alloc symbols := e.options["stickyScroll.defaultModel"] == "outlineModel" and has_key(e.services, "symbols") ? e.services.symbols.of(e.model) : []
+        self.tree := length(symbols) > 0 ? of_symbols(symbols) : of_folds(e.folds.list)
+        return self.tree
+    }
+    # The text, its symbols or its folds are others: see to it in so many ms.
+    proc stir(ms: Int) {
+        alloc e := self.editor
+        if ms == 0 or e.win == none {
+            self.old := true
+            return e.settle()
+        }
+        if self.timer == 0 {
+            self.timer := e.win.after(ms, proc() {
+                self.timer := 0
+                self.old := true
+                return e.settle()
+            })
+        }
+        return none
+    }
+    proc stop() {
+        if self.timer != 0 and self.editor.win != none { self.editor.win.cancel(self.timer) }
+        self.timer := 0
+        return none
+    }
+    # Worked out again whenever the text is scrolled or another one. True when there is something to show.
+    proc place() {
+        alloc e := self.editor
+        alloc o := e.options
+        alloc was := [self.list, self.shift]
+        alloc list := []
+        alloc shift := 0
+        if o["stickyScroll.enabled"] and e.top > 0 and e.model != none {
+            alloc l := e.lines
+            alloc h := l.row_h
+            alloc most := util.least(floor(e.h / h * 0.25 + 0.5), o["stickyScroll.maxLineCount"])
+            alloc [first, last] := e.seen()
+            for c in candidates(self.know(), first, last) {
+                if length(list) >= most { break }
+                if c[0] >= l.n or l.is_hidden(c[0]) and l.is_hidden(util.least(c[1], l.n - 1)) { continue }
+                alloc y := c[2] * h
+                alloc end := util.least(c[1], l.n - 1)
+                alloc bottom := l.top_of(end) + (l.is_hidden(end) ? 0 : l.rows_of(end) * h) - e.top
+                if y > l.top_of(c[0]) - e.top and y <= bottom {
+                    append(list, [c[0], util.least(c[1] + 1, l.n - 1)])
+                    if y + h > bottom { shift := bottom - y - h }
+                }
+            }
+        }
+        self.list := list
+        self.shift := shift
+        if self.end_of >= 0 and was[0] != list { self.end_of := -1 }
+        alloc high := length(list) * e.lines.row_h + shift
+        alloc g := e.box
+        alloc seen := length(list) > 0 and high > 0
+        if seen != self.shown {
+            e.context["stickyScrollVisible"] := seen
+            if not seen and self.focused() and self.win != none { self.win.set_focus(e) }
+            self.show(seen)
+        }
+        if not seen { return false }
+        alloc x := e.from_real(e.real_x() + g.left, g.edge - g.left)
+        if [self.x, self.y, self.w, self.h] != [x, e.y, g.edge - g.left, high] {
+            if self.y == e.y and self.h != high { self.damage() }
+            self.put(x, e.y, g.edge - g.left, high)
+        } elif was != [list, shift] { self.damage() }
+        return true
+    }
+    proc line_of(i: Int): Int { return self.list[i][i == self.end_of ? 1 : 0] }
+
+    # --- how they look ---
+
+    proc paint() {
+        alloc e := self.editor
+        if e.box == none or e.model == none { return none }
+        alloc turned := canvas.mirror(false)
+        alloc x := e.real_x() + e.box.left
+        alloc clip := canvas.get_clip()
+        canvas.clip(clip[0], util.most(clip[1], self.y), clip[2], util.least(clip[3], self.y + self.h))
+        alloc h := e.lines.row_h
+        alloc keep := {}
+        alloc n := length(self.list)
+        # the last one goes under the others
+        for k in 0..n {
+            alloc i := n - 1 - k
+            alloc line := self.line_of(i)
+            if line >= e.model.line_count() { continue }
+            alloc p := self.picture(line, i)
+            keep[line] := p
+            canvas.paste(p.pic, x, self.y + i * h + (i == n - 1 ? self.shift : 0))
+        }
+        self.pics := keep
+        canvas.clip(clip[0], clip[1], clip[2], clip[3])
+        alloc border := look.c["editorStickyScroll.border"] ?? 0
+        if border != 0 { canvas.fill(x, self.y + self.h - theme.px(1), self.w, theme.px(1), border) }
+        canvas.mirror(turned)
+        return none
+    }
+    # The shadow below them, painted by the editor, since it lies outside.
+    proc shadow() {
+        alloc color := look.c["editorStickyScroll.shadow"] ?? 0
+        if not self.shown or color == 0 { return none }
+        alloc x := self.editor.real_x() + self.editor.box.left
+        for k in 0..theme.px(4) { canvas.fill(x, self.y + self.h + k, self.w, 1, look.faded(color, 0.7 * (1 - k / theme.px(4)))) }
+        return none
+    }
+    proc picture(line: Int, i: Int): Dict {
+        alloc e := self.editor
+        alloc g := e.box
+        alloc c := look.c
+        alloc o := e.options
+        alloc h := e.lines.row_h
+        alloc b := e.model.line(line)
+        alloc more := length(b) > 2000
+        if more { b := b[:2000] }
+        alloc tokens := e.model.tokens
+        alloc toks := tokens == none ? [] : tokens.line(line)
+        alloc left := o["stickyScroll.scrollWithEditor"] ? e.left : 0
+        alloc hot := self.over == i and not self.at_side
+        alloc number := type_of(o.lineNumbers) == 7 ? o.lineNumbers(line + 1) : (o.lineNumbers == "off" ? "" : "" + (o.lineNumbers == "relative" ? abs(e.caret()[0] - line) : line + 1))
+        alloc fold := e.folds.look(line)
+        if fold != "" and not (o.showFoldingControls == "always" or fold == "closed" and o.showFoldingControls != "never" or o.showFoldingControls == "mouseover" and self.at_side and self.over >= 0) { fold := "" }
+        alloc ring := self.focused() and self.at == i
+        alloc sig := [e.look_key, left, self.w, b, toks, hot, number, fold, ring]
+        alloc p := self.pics[line] ?? none
+        if p != none and p.sig == sig { return p }
+        p := {sig: sig, pic: canvas.make(self.w, h)}
+        alloc before := canvas.target(p.pic)
+        canvas.clip(0, 0, self.w, h)
+        alloc bg := c["editorStickyScroll.background"] ?? c["editor.background"]
+        alloc text := g.text - g.left
+        canvas.fill(0, 0, self.w, h, look.over(bg, c["editor.background"]))
+        canvas.fill(0, 0, text, h, look.over(c["editorStickyScrollGutter.background"] ?? bg, c["editor.background"]))
+        if hot { canvas.fill(text, 0, self.w - text, h, c["editorStickyScrollHover.background"] ?? 0) }
+        if number != "" {
+            alloc f := e.fonts[0]
+            alloc one := letters.advance(f, 48)
+            rows.put(f, to_bytes(string_bytes(number)), 0, length(number), g.numbers + g.numbers_w - length(number) * one - g.left + 0.0, one + 0.0, e.base, c["editorLineNumber.foreground"])
+        }
+        if fold != "" {
+            alloc size := theme.px(o.fontSize * 1.15)
+            look.sign(fold == "closed" ? "chevron-right" : "chevron-down", g.marks - g.left + theme.px(2) + (g.marks_w - theme.px(2) - size) // 2, (h - size) // 2, size, c["editorGutter.foldingControlForeground"])
+        }
+        canvas.clip(text, 0, self.w, h)
+        alloc r := rows.Row(e.face, b, 0, length(b), {indent: 0, vis: 0, texts: none})
+        alloc f2 := {palette: tokens == none ? none : tokens.palette ?? none, focused: false}
+        r.paint(painting.pieces_of(e, f2, r, toks, none, none, none), text - left, e.base, text, self.w)
+        if length(toks) > 0 { painting.token_lines(e, r, toks, text - left, f2.palette) }
+        if ring { canvas.frame(text, 0, self.w - text, h, theme.px(1), c["focusBorder"]) }
+        canvas.target(before)
+        return p
+    }
+
+    # --- the mouse and the keyboard ---
+
+    proc index_at(y: Int): Int { return util.between((y - self.y) // self.editor.lines.row_h, 0, length(self.list) - 1) }
+    proc moved(x, y) {
+        alloc e := self.editor
+        alloc i := self.index_at(y)
+        alloc side := e.to_real(x) - e.real_x() < e.box.text
+        alloc end := (self.win.mouse_held & core.SHIFT) != 0 ? i : -1
+        if [i, side, end] == [self.over, self.at_side, self.end_of] { return none }
+        self.over := i
+        self.at_side := side
+        self.end_of := end
+        return self.damage()
+    }
+    proc leave() {
+        super.leave()
+        self.over := -1
+        self.end_of := -1
+        return self.damage()
+    }
+    proc pointer(x, y) { return "hand" }
+    proc wheel(turn, x, y) { return self.editor.wheel(turn, x, y) }
+    proc slide(turn, x, y) { return self.editor.slide(turn, x, y) }
+    proc press(x, y, button, clicks, held) {
+        alloc e := self.editor
+        if button != 1 or length(self.list) == 0 { return false }
+        alloc i := self.index_at(y)
+        alloc line := self.list[i][0]
+        if (held & core.SHIFT) != 0 {
+            self.go([self.list[i][1], 0], "center-if-far")
+            return true
+        }
+        alloc rx := e.to_real(x) - e.real_x()
+        if rx < e.box.text {
+            if rx >= e.box.marks and e.folds.look(line) != "" { self.fold(i, line) } else { self.go([line, 0], "near") }
+            return true
+        }
+        alloc b := e.model.line(line)
+        alloc r := rows.Row(e.face, b, 0, length(b), {indent: 0, vis: 0, texts: none})
+        alloc col := r.col_at(rx - e.box.text + (e.options["stickyScroll.scrollWithEditor"] ? e.left : 0))
+        # the beginning of the word that is hit
+        alloc toks := e.model.tokens == none ? [] : e.model.tokens.line(line)
+        alloc from := 0
+        for k in 0..length(toks) // 3 { if toks[k * 3] <= col { from := toks[k * 3] } }
+        self.go([line, util.least(from, length(b))], "near")
+        if (held & (core.CTRL | core.ALT)) != 0 and has_key(e.services, "commands") and e.services.commands.has("editor.action.revealDefinition") { e.services.commands.run("editor.action.revealDefinition", none) }
+        return true
+    }
+    proc go(place: [Int], how: String) {
+        alloc e := self.editor
+        e.show_place(place, how)
+        e.set_selections([[*place, *place]], "command")
+        if self.win != none { self.win.set_focus(e) }
+        return none
+    }
+    proc fold(i: Int, line: Int) {
+        alloc e := self.editor
+        alloc f := e.folds.starts(line)
+        e.folds.toggle(line)
+        alloc to := e.folds.is_closed(line) and f != none ? f.to : line
+        return e.roll_to(e.lines.top_of(to) - e.lines.row_h * i + 1)
+    }
+    # The command "Focus Editor Sticky Scroll", and the keys that are for it then.
+    proc begin() {
+        if not self.shown { return none }
+        self.focusable := true
+        self.at := length(self.list) - 1
+        self.win.set_focus(self)
+        return self.damage()
+    }
+    proc step(by: Int) {
+        self.at := util.between(self.at + by, 0, length(self.list) - 1)
+        return self.damage()
+    }
+    proc open() { return length(self.list) == 0 ? none : self.go([self.list[util.least(self.at, length(self.list) - 1)][0], 0], "near") }
+    proc blur() {
+        self.focusable := false
+        return self.damage()
+    }
+    proc value() { return self.list == [] ? "" : self.editor.model.line_text(self.line_of(util.least(self.at, length(self.list) - 1))) }
+}
