@@ -1147,6 +1147,32 @@ false
     done
 fi
 
+# A folder that is closed for this user. root may look into every one.
+if [ "$(uname -s)" = Linux ] && [ "$(id -u)" != 0 ]; then
+    cat > "$TMPDIR_TEST/closed.omg" <<'EOF'
+;;;omg
+import "std/files" as files
+import "std/str" as str
+alloc d := files.temp_dir()
+for name in ["a", "closed", "z"] {
+    make_dir(d + "/" + name)
+    files.save(d + "/" + name + "/x.csv", "")
+}
+chmod(d + "/closed", 0)
+proc short(paths) { return [str.replace(p, d + "/", "") for p in paths] }
+emit short(files.matching(d, "*.csv"))
+emit short(files.walk(d, true))
+try { files.walk(d) } except e: ValueError { emit str_find(e, "closed") > 0 }
+try { files.walk(d + "/closed", true) } except e: ValueError { emit "ValueError" }
+chmod(d + "/closed", 0o700)
+files.remove_tree(d)
+EOF
+    assert_eq "files.matching leaves out closed folders, files.walk only when it is told to" "[a/x.csv, z/x.csv]
+[a, a/x.csv, closed, z, z/x.csv]
+true
+ValueError" "$("$OMG_NATIVE" "$TMPDIR_TEST/closed.omg" 2>&1)"
+fi
+
 # A password as somebody types it, in a terminal: arrows and other keys that send
 # several characters are not in it, and the question goes to the terminal also where
 # the output goes into a file.

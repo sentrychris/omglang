@@ -225,7 +225,7 @@ Bytes as text (hex, Base64), and numbers in files and packets. [More](bytes.md)
 
 Reading and writing files, and folders with everything in them. [More](files.md)
 
-- [`files.walk(dir: String): [String]`](files.md#walk): The path of everything below the folder `dir`, each folder before what is in it, by name.
+- [`files.walk(dir: String, leave_out: Bool := false): [String]`](files.md#walk): The path of everything below the folder `dir`, each folder before what is in it, by name.
 - [`files.remove_tree(path: String)`](files.md#remove_tree): Remove whatever is at `path`: a file, a link, or a folder with everything in it.
 - [`files.save(path: String, data: List | String)`](files.md#save): Write a whole file: a text, or a byte list.
 - [`files.add_to(path: String, data: List | String)`](files.md#add_to): Add a text or bytes to the end of a file.
