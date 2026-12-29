@@ -225,6 +225,9 @@ require_native_toolchain
 FINISHED=""
 ended() {
     local code=$?
+    # A subshell that is killed right after it began still has this trap, and would take
+    # away the files of all the others. (bash 3.2 has no BASHPID.)
+    [ "${BASHPID:-$$}" = "$$" ] || return
     rm -rf "$TMPDIR_TEST"
     if [ -z "$FINISHED" ] && [ "$code" = 0 ]; then
         echo -e "${RED}A suite stopped before its end${NC}, $FAIL_COUNT of $TEST_COUNT tests had failed"
