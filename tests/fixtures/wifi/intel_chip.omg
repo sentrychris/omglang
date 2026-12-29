@@ -68,6 +68,9 @@ alloc CHANNELS := [
     149, 153, 157, 161, 165, 169, 173, 177, 181,
 ]
 
+# How a station's order says that it can use one channel, two or four. (For four Linux says both.)
+alloc WIDTHS := [0, 1, 3]
+
 # How long an order is that this firmware takes, where others take another one. By group and
 # number.
 alloc SIZES := {
@@ -83,13 +86,14 @@ class Chip {
         self.host := host
         self.clock := clock
         self.air := air
-        self.o := {revision: 0x354, radio: 0x00108000, firmware: none, address: to_bytes([2, 0x94, 0x61, 0, 0, 1]), radio_on: true, stuck: false, fast: true, heaps: 8, registers: false, late: 8, log: none, **o}
+        self.o := {revision: 0x354, radio: 0x00108000, firmware: none, address: to_bytes([2, 0x94, 0x61, 0, 0, 1]), radio_on: true, stuck: false, fast: true, faster: true, closed: [0, 0], rules: 0x3B, asks: true, heaps: 8, registers: false, late: 8, log: none, **o}
         self.complaints := []
         self.csr := bytes_repeat(0, 0x4000)
         self.more := {}
         self.sent := 0
         self.got := 0
         self.life := 0                  # counts resets: what belongs to an earlier life is over
+        self.closed := self.o.closed    # channels that are not allowed in this country
         self.slept := 0                 # ms,
         self.missed := 0                # and beacons that did not come when they should have
         self._reset()
@@ -123,7 +127,8 @@ class Chip {
         self.flushing := false
         self.ready := false
         self.phys := {}                 # what the driver has set up
-        self.sides := {}                # and whether a channel has a second one, 1 or -1
+        self.sides := {}                # and whether a channel has a second one, 1 or -1,
+        self.fours := {}                # or is one of four
         self.macs := {}
         self.bindings := {}
         self.stations := {}
@@ -551,7 +556,7 @@ class Chip {
         }
         if key == "c.02" { return self._about() }
         if key == "2.00" { return bytes_repeat(0, 32) + bytes.u32_le(1) + bytes.concat([bytes.u32_le(0x8000) for i in 0..17]) + bytes_repeat(0, 144) }
-        if key == "1.c8" { return bytes.u32_le(0) + (b[0:2] == bytes.u16_le(0x5A5A) ? bytes.u16_le(0x3030) : b[0:2]) + bytes_repeat(0, 6) + b[2:3] + bytes_repeat(0, 3) + self._channels() }
+        if key == "1.c8" { return bytes.u32_le(0) + (b[0:2] == bytes.u16_le(0x5A5A) ? bytes.u16_le(0x3030) : b[0:2]) + bytes.u16_le(self.o.rules) + bytes_repeat(0, 4) + b[2:3] + bytes_repeat(0, 3) + self._channels() }
         if key == "1.08" { return self._phy(b) }
         if key == "1.28" { return self._mac(b) }
         if key == "1.2b" { return self._bind(b) }
@@ -588,17 +593,25 @@ class Chip {
     # What was burned into it.
     proc _about() {
         # Which bands and standards, and that it has one antenna.
-        return bytes.u32_le(0) + bytes.u16_le(0x0A1D) + to_bytes([0, 1]) + bytes.u32_le(self.o.fast ? 0x2F : 0x2B) + bytes.u32_le(1) + bytes.u32_le(1) +
-            bytes.u32_le(1) + self._channels() + bytes_repeat(0, 4 * (110 - length(CHANNELS)))
+        return bytes.u32_le(0) + bytes.u16_le(0x0A1D) + to_bytes([0, 1]) + bytes.u32_le(0x23 | (self.o.fast ? 4 : 0) | (self.o.faster ? 8 : 0)) + bytes.u32_le(1) + bytes.u32_le(1) +
+            bytes.u32_le(self.o.asks ? 1 : 0) + self._channels() + bytes_repeat(0, 4 * (110 - length(CHANNELS)))
     }
     proc _channels() {
         alloc out := bytes.u32_le(length(CHANNELS))
         for c in CHANNELS {
             # May be used, may be spoken on first, 20 MHz.
             alloc v := c <= 11 ? 0x309 : (c <= 13 ? 0x301 : (c >= 36 and c <= 64 or c >= 100 and c <= 144 ? 0x701 : 0))
+            if self.closed[0] <= c and c <= self.closed[1] { v := 0 }
             out := out + bytes.u32_le(v)
         }
         return out
+    }
+
+    # It has found out in which country it is, where these channels are not allowed.
+    proc country(name, from, to) {
+        self.closed := [from, to]
+        alloc b := string_bytes(name)
+        return self._tells(0, 0xC9, to_bytes([b[1], b[0], 0x30, 0]))
     }
 
     proc _once(there, key, what, action) {
@@ -617,15 +630,21 @@ class Chip {
         }
         alloc channel := bytes.read_u32_le(b, 8)
         if not (channel in CHANNELS) or (channel < 15) != (b[12] == 1) { self.complain(f"there is no channel {channel} in band {b[12]}") }
-        # Alone, or with the one behind it or before it. Not every two belong together.
-        alloc side := b[13] == 0 ? 0 : (b[14] == 4 ? -1 : 1)
-        if b[13] > 1 or b[14] != 0 and b[14] != 4 { self.complain(f"a channel of width {b[13]} at {b[14]}") }
+        # Alone, or with the one behind it or before it, or as one of four. Not every two belong
+        # together, nor every four.
+        alloc side := b[13] == 0 ? 0 : (b[14] & 4 != 0 ? -1 : 1)
+        alloc four := b[13] == 2
+        if four {
+            alloc k := (channel > 148 ? channel - 149 : channel - 36) // 4 % 4
+            if channel < 15 or not self.o.faster or b[14] != [1, 0, 4, 5][k] { self.complain(f"channel {channel} is not at {b[14]} of four") }
+            side := k % 2 == 0 ? 1 : -1
+        } elif b[13] > 1 or b[14] != 0 and b[14] != 4 { self.complain(f"a channel of width {b[13]} at {b[14]}") }
         if side != 0 and channel > 14 and side != (((channel > 148 ? channel - 149 : channel - 36) // 4) % 2 == 0 ? 1 : -1) { self.complain(f"channel {channel} does not go with the one {side == 1 ? "behind" : "before"} it") }
         self.phys[key] := channel
         self.sides[key] := side
+        self.fours[key] := four
         for k in dict_keys(self.stations) {
-            alloc s := self.stations[k]
-            if side == 0 and self._side_of(int(k)) == 0 and s.flags >> 26 & 3 != 0 { self.complain("a station with two channels where there is one") }
+            if self.stations[k].flags >> 26 & 3 > WIDTHS[self._width_of(int(k))] { self.complain("a station with more channels than there are") }
         }
         return bytes.u32_le(0)
     }
@@ -685,7 +704,7 @@ class Chip {
         alloc [flags, about] := [bytes.read_u32_le(b, 20), bytes.read_u32_le(b, 24)]
         if flags & ~about != 0 { self.complain(f"a station with {flags:x}, of which only {about:x} counts") }
         s.flags := s.flags & ~about | flags
-        if s.flags >> 26 & 3 > (self._side_of(b[16]) == 0 ? 0 : 1) { self.complain("a station with two channels where there is one") }
+        if s.flags >> 26 & 3 > WIDTHS[self._width_of(b[16])] { self.complain("a station with more channels than there are") }
         # The older way to say that many frames get one answer. This firmware has an order for it.
         if b[17] & 24 != 0 { self.complain("traffic that comes many at a time, said with the station") }
         return bytes.u32_le(1)
@@ -720,11 +739,13 @@ class Chip {
             return bytes.u32_le(0)
         }
         alloc s := self.stations[f"{b[0]}"]
-        alloc r := {wide: b[4], fast: b[5] == 1, short: b[7], old: bytes.read_u16_le(b, 10), new: bytes.read_u16_le(b, 12), longest: bytes.read_u16_le(b, 24)}
-        if b[5] > 1 or b[6] == 0 or b[6] > 3 { self.complain(f"rates of sort {b[5]} for the antennas {b[6]}") }
-        if r.wide > (s.flags >> 26 & 3) { self.complain("rates for two channels where there is one") }
+        alloc r := {wide: b[4], fast: b[5] > 0, faster: b[5] == 2, short: b[7], code: b[8] & 2 != 0, old: bytes.read_u16_le(b, 10), new: bytes.read_u16_le(b, 12), longest: bytes.read_u16_le(b, 24)}
+        if b[5] > 2 or b[6] == 0 or b[6] > 3 { self.complain(f"rates of sort {b[5]} for the antennas {b[6]}") }
+        if r.wide > 2 or WIDTHS[r.wide] > (s.flags >> 26 & 3) { self.complain("rates for more channels than there are") }
+        if r.short > 7 or b[8] & ~2 != 0 or b[9] != 0 or not r.fast and (r.short != 0 or r.code) { self.complain(f"ways to send that it does not have: {r.short}, {b[8]}, {b[9]}") }
         if r.old == 0 or r.old >> 12 != 0 or self._channel_of(b[0]) > 14 and r.old & 15 != 0 { self.complain(f"the rates {r.old:x}") }
-        if r.fast != (r.new != 0) or r.new > 255 or r.fast and (r.longest < 1500 or r.longest > 7935) { self.complain(f"the rates {r.new:x} of 802.11n, with {r.longest} bytes") }
+        if r.fast != (r.new != 0) or r.new > (r.faster ? 0x3FF : 255) or r.fast and (r.longest < 1500 or r.longest > (r.faster ? 11454 : 7935)) { self.complain(f"the rates {r.new:x} of 802.11n, with {r.longest} bytes") }
+        if r.faster and (not self.o.faster or self._channel_of(b[0]) < 15 or r.new & 0xFF != 0xFF) { self.complain(f"the rates {r.new:x} of 802.11ac") }
         if bytes.read_u32_le(b, 14) != 0 or bytes.read_u32_le(b, 18) != 0 { self.complain("rates for two antennas, and it has one") }
         s.rates := r
         return bytes.u32_le(0)
@@ -891,6 +912,13 @@ class Chip {
         for k in dict_keys(self.bindings) { if self.bindings[k].mac == mac { return self.phys[self.bindings[k].phy] } }
         return 0
     }
+    # 0 for one channel, 1 for two, 2 for four.
+    proc _width_of(station) {
+        if self._side_of(station) == 0 { return 0 }
+        alloc mac := self.stations[f"{station}"].mac
+        for k in dict_keys(self.bindings) { if self.bindings[k].mac == mac { return self.fours[self.bindings[k].phy] ? 2 : 1 } }
+        return 0
+    }
     proc _side_of(station) {
         if not has_key(self.stations, f"{station}") { return 0 }
         alloc mac := self.stations[f"{station}"].mac
@@ -964,9 +992,14 @@ class Chip {
         alloc [s, r] := [self.stations[f"{q.station}"], self.stations[f"{q.station}"].rates]
         alloc side := r.wide == 0 ? 0 : self._side_of(q.station)
         alloc short := r.short >> r.wide & 1
-        alloc how := wifi.FAST | 7 | (short == 1 ? wifi.SHORT : 0) | (side == 0 ? 0 : (side == 1 ? wifi.NEXT : wifi.BEFORE))
-        alloc said := 0x4200 | 7 | r.wide << 11 | short << 20
-        if r.fast and r.new & 0x80 == 0 { self.complain("rate 7 is the only one that this card here knows") }
+        # Always the fastest one.
+        alloc best := 0
+        loop r.new >> best + 1 != 0 { best += 1 }
+        # With one channel there is no rate 9, whatever it is told.
+        if best == 9 and r.wide == 0 { best := 8 }
+        if r.fast and best < 7 { self.complain("this card here only knows how to send with rate 7 and more") }
+        alloc how := (r.faster ? wifi.FASTER : wifi.FAST) | best | (short == 1 ? wifi.SHORT : 0) | (r.wide == 2 ? wifi.FOUR : (side == 0 ? 0 : (side == 1 ? wifi.NEXT : wifi.BEFORE)))
+        alloc said := 0x4000 | (r.faster ? 0x300 : 0x200) | best | r.wide << 11 | (r.code ? 1 << 16 : 0) | short << 20
         if not r.fast {
             # The fastest of those before 802.11n.
             how := 11
@@ -1094,7 +1127,8 @@ class Chip {
                 return true
             }
             alloc side := how & wifi.NEXT != 0 ? 1 : (how & wifi.BEFORE != 0 ? -1 : 0)
-            if s.rates == none or side != 0 and side != self._side_of(int(k)) { return false }
+            alloc [four, faster] := [how & wifi.FOUR != 0, how & wifi.FASTER != 0]
+            if s.rates == none or side != 0 and side != self._side_of(int(k)) or four and self._width_of(int(k)) < 2 or faster and not s.rates.faster { return false }
             alloc heap := how & wifi.MANY == 0 ? none : (has_key(s.heaps, f"{f[24] & 15}") ? s.heaps[f"{f[24] & 15}"] : none)
             # Without a place where it writes down what has come it cannot answer for many.
             if how & wifi.MANY != 0 and heap == none { return false }
@@ -1109,7 +1143,7 @@ class Chip {
                 }
                 about := (old ? 0x80000000 : 0) | heap.id << 24 | n << 12 | heap.next
             }
-            self._pass(f, channel, strength, 0x4200 | how & 7 | (side == 0 ? 0 : 1 << 11) | (how & wifi.SHORT != 0 ? 1 << 20 : 0), about)
+            self._pass(f, channel, strength, (faster ? 0x4300 : 0x4200) | how & 15 | (four ? 2 << 11 : (side == 0 ? 0 : 1 << 11)) | (how & wifi.SHORT != 0 ? 1 << 20 : 0), about)
             return true
         }
         return false

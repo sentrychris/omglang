@@ -80,6 +80,9 @@ Nobody has seen it with a real card yet. So it must be able to fail: without an 
 station goes back to the older rates by itself, and after two failures of the card the service
 does.
 
+802.11ac came on the same day, with up to 433 Mbit/s in the air. Then the cipher can be what is
+slowest on one core, and that is the next reason to give it to the card.
+
 ## Later: cards inside the computer
 
 On 27 December 2026 Intel's Wireless-AC 9461 was added, for a notebook that has neither a
