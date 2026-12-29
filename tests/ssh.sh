@@ -322,6 +322,27 @@ ssh_begin small "LoginGraceTime 2" "MaxStartups 6"
 assert_eq "ten who say nothing from one address" "3 taken, and not for long" "$(within 60 "$W/helper" silent "$PORT" 10)"
 assert_eq "and then others get in again" "in" "$($T -p "$PORT" 127.0.0.1 'echo in' < /dev/null 2> /dev/null)"
 kill $SSH_PID
+if command -v python3 > /dev/null; then
+    ssh_begin full "MaxStartups 4"
+    python3 -c '
+import socket, sys, time
+held = []
+for i in range(4):
+    s = socket.socket()
+    s.bind((f"127.0.1.{i % 2 + 1}", 0))
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+    s.recv(5)
+    held.append(s)
+print("all places are taken", flush=True)
+time.sleep(30)' "$PORT" > "$W/held" 2>&1 &
+    holder=$!
+    tries=0
+    until [ -s "$W/held" ] || [ $tries -ge 200 ]; do sleep 0.05; tries=$((tries + 1)); done
+    assert_eq "two addresses that say nothing do not keep a third one out" "all places are taken, in" \
+        "$(cat "$W/held"), $($T -p "$PORT" 127.0.0.1 'echo in' < /dev/null 2> /dev/null)"
+    kill $holder $SSH_PID
+fi
+assert_eq "the time does not tell which names there are" "late, late" "$(within 30 "$W/helper" unknown "$HERE" "$USER" nobody-like-that)"
 # The service listens with root's rights for those who want ports of this computer.
 ssh_begin wide "GatewayPorts yes"
 assert_eq "nobody has it listen at a place in the files" "yes no no yes" "$(within 30 "$W/helper" listen "$PORT" "$W/one" 127.0.0.1 "unix:$W/socket" "$W/socket" localhost)$(ls "$W/socket" 2> /dev/null)"
