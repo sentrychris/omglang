@@ -9,7 +9,8 @@
 # What `launch` takes: `program` (a .omg file, or a program built with
 # `omg --build --steps`), `args`, `cwd`, `env`, `stopOnEntry`, `noDebug`,
 # `library` (does "step into" go into the standard library?), `output` (where
-# the program is built, if it looks for files beside itself), and `console`:
+# the program is built, if it looks for files beside itself), `vm` (does the interpreter
+# run it?), and `console`:
 # "internalConsole", where what the program prints becomes output events, or
 # "integratedTerminal" and "externalTerminal", where the editor runs it in a
 # terminal of its own. `attach` takes `program` and `processId`.
@@ -22,7 +23,7 @@ import "std/path" as path
 import "std/json" as json
 import "../lsp/rpc.omg" as rpc
 import "begin.omg" as begin
-import "session.omg" as session
+import "engine.omg" as engine
 import "values.omg" as values
 import "express.omg" as express
 
@@ -30,7 +31,9 @@ alloc AT_ONCE := 100             # so many parts of a list come without being as
 alloc SHORT := 200
 
 class Adapter {
-    proc init(input, output, folder) {
+    # `vm`: is it the interpreter that runs every program?
+    proc init(input, output, folder, vm) {
+        self.vm := vm
         self.wire := rpc.Wire(input, output)
         self.folder := folder            # for the program that is built
         self.seq := 0
@@ -83,8 +86,8 @@ class Adapter {
             alloc handles := [self.wire.input] + [p[0] for p in self.pipes]
             alloc s := self.session
             alloc runs := s != none and s.running and not s.ended
-            if runs { append(handles, s.machine.link) }
-            alloc ready := runs and length(s.machine.news) > 0 ? tcp_poll(handles, [], 0)[0] : tcp_poll(handles, [], -1)[0]
+            if runs { for h in s.handles() { append(handles, h) } }
+            alloc ready := tcp_poll(handles, [], runs ? s.patience() : -1)[0]
             for p in self.pipes { if p[0] in ready { self.take_output(p) } }
             self.pipes := [p for p in self.pipes if p[0] != none]
             if runs {
@@ -347,7 +350,7 @@ class Adapter {
             case "completions" {
                 alloc first := self.from_one ? 1 : 0
                 alloc place := (get(a, "column") ?? first) - first
-                alloc [from, names] := express.offers(s, self.frame(get(a, "frameId")), a.text, place)
+                alloc [from, names] := s.offers(self.frame(get(a, "frameId")), a.text, place)
                 self.answer(m, {targets: [{label: n, start: from + first, length: place - from} for n in names]})
             }
             case "exceptionInfo" {
@@ -381,42 +384,37 @@ class Adapter {
         alloc from := type_of(get(a, "cwd")) == 4 ? a.cwd : current_dir
         alloc file := path.is_abs(a.program) ? path.normalize(a.program) : path.join(from, a.program)
         if not file_exists(file) { raise("ValueError", f"there is no {file}") }
-        alloc program := path.ext(file) == ".omg" ? begin.build(file, self.folder, type_of(get(a, "output")) == 4 ? path.join(from, a.output) : "") : file
-        alloc tracer := begin.tracer(self.folder)
-        alloc s := session.Session(program, tracer)
-        s.root := begin.project_of(s.tables.files[0])
+        alloc how := {vm: self.vm or get(a, "vm") == true, output: type_of(get(a, "output")) == 4 ? path.join(from, a.output) : ""}
+        if what == "attach" { how.pid := a.processId }
+        alloc s := begin.Ready(file, self.folder, how).session()
         s.everywhere := get(a, "library") == true
         s.errors := self.kept_errors
         if what == "attach" {
             s.start({pid: int("" + a.processId)})
             return self.ready(m, s)
         }
-        alloc argv := [program, *["" + x for x in get(a, "args") ?? []]]
+        alloc argv := [s.program, *["" + x for x in get(a, "args") ?? []]]
         alloc env := {}
         for k, v in get(a, "env") ?? {} { env[k] := v == none ? none : "" + v }
         alloc console := get(a, "console") ?? "internalConsole"
         if console == "internalConsole" or not self.can_terminal {
             s.start({argv: argv, dir: from, env: env, stdin: "pipe", stdout: "pipe", stderr: "pipe"})
-            self.pipes := [[s.machine.stdout, "stdout", to_bytes([])], [s.machine.stderr, "stderr", to_bytes([])]]
-            self.input := s.machine.stdin
+            self.pipes := [[s.stdout, "stdout", to_bytes([])], [s.stderr, "stderr", to_bytes([])]]
+            self.input := s.stdin
             return self.ready(m, s)
         }
-        # In a terminal of the editor: what runs there lets us in through a socket.
-        alloc place := self.folder + "/hold"
-        alloc listener := tcp_listen("unix:" + place, 0)
-        alloc me := executable_path()
-        alloc again := path.ext(args[0]) == ".omg" ? [me, begin.whole(args[0])] : [me]
+        # In a terminal of the editor.
+        alloc command := s.command(argv)
         self.seq += 1
         self.asked["" + self.seq] := proc(answer) {
             try {
                 if get(answer, "success") != true { raise("ValueError", get(answer, "message") ?? "the editor has no terminal for the program") }
-                if length(tcp_poll([listener], [], 20000)[0]) == 0 { raise("ValueError", "the program did not start in the terminal") }
-                s.start({link: tcp_accept(listener)})
+                s.start({taken: true})
                 self.ready(m, s)
-            } except err { self.refuse(m, err) } finally { tcp_close(listener) }
+            } except err { self.refuse(m, err) }
         }
         self.wire.send(json.stringify({seq: self.seq, type: "request", command: "runInTerminal", arguments: {
-            kind: console == "externalTerminal" ? "external" : "integrated", title: path.basename(file), cwd: from, args: [*again, "--hold", place, tracer, *argv], env: env}}))
+            kind: console == "externalTerminal" ? "external" : "integrated", title: path.basename(file), cwd: from, args: command, env: env}}))
     }
 
     proc ready(m: Dict, s) {
@@ -431,7 +429,7 @@ class Adapter {
         if s == none { return none }
         if has_key(self.wants, "processId") {
             # Where it was found.
-            return self.happened(session.stopped_event("pause"))
+            return self.happened(engine.stopped_event("pause"))
         }
         if get(self.wants, "noDebug") == true {
             s.breaks := []
@@ -544,7 +542,7 @@ class Adapter {
             return many > 0 ? out[from:from + many] : out
         }
         if of.what == "locals" or of.what == "globals" {
-            if (of.what == "locals" or of.frame.routine.name == "<top-level>") and self.result != none and self.result[1] != values.NONE and of.frame.registers != none {
+            if (of.what == "locals" or of.frame.routine.name == "<top-level>") and self.result != none and self.result[1] != values.NONE and of.frame.innermost {
                 append(out, {name: "(gave back)", place: 0, **self.value(self.result, "")})
             }
             for [name, v, place] in of.what == "locals" ? s.locals(of.frame) : s.globals(of.file) {

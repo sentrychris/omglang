@@ -1,0 +1,212 @@
+;;;omg
+
+# tools/debugger/code.omg
+#
+# What tables.omg says about machine code, about bytecode: where each proc and each
+# line is, and which variables there are. It is worked out from a .omgb file, as the
+# compiler for machine code does it (mg_debug and gen_debug in
+# src/backends/native-x64.omg), so that a step goes the same way in both.
+#
+#     alloc t := code.Tables("program.omgb")
+#     t.code, t.funcs               the program, for the interpreter
+#
+# A place is the number of an instruction.
+
+import "std/str" as str
+import "tables.omg" as tables
+import "../../src/bytecode.omg" as bytecode
+import "../../src/backends/backend.omg" as backend
+import "../../src/backends/needed.omg" as needed
+
+alloc NO_FILE := 4294967295      # in the lines of a .omgb: what the compiler has added
+
+# The procs that only a program in raw mode can call, and what they are for.
+proc is_raw(name: String): Bool {
+    return name[:2] == "__" and name[:6] != "__omg_" and name[:6] != "__cls_" and name[:6] != "__mod_"
+}
+
+class Tables {
+    proc init(path) {
+        alloc bytes := none
+        alloc file := file_open(path, "rb")
+        try { bytes := to_bytes(file_read(file)) } finally { file_close(file) }
+        alloc parsed := none
+        try { parsed := bytecode.parse_bytecode(bytes) } except _ { raise("ValueError", f"{path} is damaged, or no bytecode that this omg-debug knows") }
+        self.path := path
+        for instr in parsed[0] {
+            if instr[0] == "CALL" and is_raw(instr[1]) and not has_key(parsed[1], instr[1]) {
+                raise("ValueError", f"this is a program in raw mode (it calls {instr[1]}): the interpreter cannot run those")
+            }
+        }
+        parsed := needed.only_needed(parsed)
+        self.code := parsed[0]
+        self.funcs := parsed[1]
+        self.lines := parsed[3]
+        self.files := parsed[2]
+        self.procs := []
+        self.named := {}                         # name in the bytecode -> its Routine
+        self.globals := []
+        self.symbols := {}
+        self.raw := false
+        self.row_at := []                        # as in tables.omg
+        self.row_file := []
+        self.row_line := []
+        self.row_begins := []
+        self.of_line := [{} for _ in self.files]
+        self.made_at := {}                       # proc -> where it is written down
+        for i, instr in self.code { if instr[0] == "MAKE_FUNC" { self.made_at[instr[1]] := self.line_of(i) } }
+        alloc globals := backend.collect_globals(self.code)
+        alloc about := backend.analyze_all_functions(self.code, self.funcs, globals)
+        alloc order := backend.sorted_funcs_by_addr(self.funcs)
+        self.main_end := length(order) == 0 ? length(self.code) : order[0][0]
+        self.add("", 0, self.main_end)
+        for [_, name] in order {
+            alloc its := about[name]
+            alloc p := self.add(name, its.body_start, its.body_end)
+            for v in its.params { self.add_variable(p, v, true) }
+            for v in its.locals { self.add_variable(p, v, false) }
+            for v in its.captured_list { self.add_variable(p, v, false) }
+        }
+        self.add_globals(globals)
+        self.starts := [p.from for p in self.procs]
+    }
+
+    # [file, line], [-1, 0] for what the compiler has added.
+    proc line_of(i: Int): List {
+        if i >= length(self.lines) or self.lines[i][0] == NO_FILE { return [-1, 0] }
+        return self.lines[i]
+    }
+
+    # --- procs and lines ---
+
+    proc add(name: String, from: Int, to: Int) {
+        alloc place := has_key(self.made_at, name) ? self.made_at[name] : self.line_of(from)
+        alloc p := tables.Routine(name == "" ? "<top-level>" : backend.display_name(name), from, to, place[0], place[1])
+        p.key := name
+        append(self.procs, p)
+        self.named[name] := p
+        alloc there := self.reached(from, to)
+        alloc last := none
+        alloc still := from                      # up to there it is the line `last`
+        for i in from..to {
+            if there[i - from] == 0 { continue }
+            alloc now := self.line_of(i)
+            if now == last or i < still { continue }
+            # What a call leaves out has the line where it is written down, in another place.
+            still := i
+            loop still < to and self.code[still][0][:5] == "PUSH_" and self.line_of(still) != last { still += 1 }
+            if last != none and still < to and self.line_of(still) == last { continue }
+            still := from
+            last := now
+            append(self.row_at, i)
+            append(self.row_file, now[0])
+            append(self.row_line, now[1])
+            # After a `finally` a `return` goes on; it has been there before.
+            append(self.row_begins, not (self.code[i][0] == "LOAD" and self.code[i][1][:10] == "__fin_ret_"))
+            if now[0] < 0 { continue }
+            alloc of := self.of_line[now[0]]
+            if has_key(of, now[1]) { append(of[now[1]], length(self.row_at) - 1) } else { of[now[1]] := [length(self.row_at) - 1] }
+        }
+        return p
+    }
+
+    # Which instructions of a proc anything leads to: 1 for these.
+    proc reached(from: Int, to: Int): Bytes {
+        alloc out := bytes_repeat(0, to - from)
+        alloc left := [from]
+        loop length(left) > 0 {
+            alloc i := list_pop(left)
+            loop i < to and out[i - from] == 0 {
+                alloc op := self.code[i][0]
+                # `loop true` asks nothing.
+                if op == "PUSH_BOOL" and self.code[i][1] and i + 1 < to and self.code[i + 1][0] == "JUMP_IF_FALSE" {
+                    i += 2
+                    continue
+                }
+                out[i - from] := 1
+                if op == "JUMP" {
+                    i := self.goal(self.code[i][1], to)
+                    continue
+                }
+                if op == "JUMP_IF_FALSE" or op == "SETUP_EXCEPT" { append(left, self.goal(self.code[i][1], to)) }
+                if op == "RET" or op == "TCALL" or op == "RAISE" or op == "HALT" { break }
+                i += 1
+            }
+        }
+        return out
+    }
+    # A jump to a jump goes where that one goes.
+    proc goal(i: Int, to: Int): Int {
+        for _ in 0..64 {
+            if i >= to or self.code[i][0] != "JUMP" { break }
+            i := self.code[i][1]
+        }
+        return i
+    }
+
+    # --- variables ---
+
+    # `v.key` is its name in the bytecode.
+    proc add_variable(p, key: String, is_parameter: Bool) {
+        alloc v := tables.Variable(shown(key))
+        if v.name == "" { return none }
+        v.key := key
+        v.is_parameter := is_parameter
+        append(p.variables, v)
+    }
+
+    # Those of the program itself first. One of a module goes by its own name if no other has it.
+    proc add_globals(names: Dict) {
+        alloc stored := {}                       # where each gets its first value
+        for i, instr in self.code {
+            if instr[0] == "STORE_LOCAL" or instr[0] == "STORE" or instr[0] == "MAKE_FUNC" {
+                if not has_key(stored, instr[1]) { stored[instr[1]] := self.line_of(i) }
+            }
+        }
+        alloc taken := {}
+        for own in [true, false] {
+            for key in names {
+                alloc name := shown(key)
+                if name == "" or (backend.strip_mod_prefix(key) == false) != own { continue }
+                if has_key(taken, name) { name := key }
+                taken[name] := true
+                alloc v := tables.Variable(name)
+                v.key := key
+                v.fixed := true
+                if has_key(stored, key) {
+                    v.file := stored[key][0]
+                    v.line := stored[key][1]
+                }
+                append(self.globals, v)
+            }
+        }
+    }
+
+    # --- looking up ---
+
+    proc proc_at(at: Int) {
+        alloc i := tables.last_not_above(self.starts, at)
+        if i < 0 { return none }
+        return at < self.procs[i].to ? self.procs[i] : none
+    }
+    # The number of the row that has this instruction, or -1.
+    proc row_of(at: Int): Int {
+        alloc i := tables.last_not_above(self.row_at, at)
+        return i >= 0 and self.row_file[i] >= 0 ? i : -1
+    }
+    proc place_at(at: Int): List? {
+        alloc p := self.proc_at(at)
+        if p == none or p.file < 0 { return none }
+        alloc i := self.row_of(at)
+        return i < 0 ? none : [self.row_file[i], self.row_line[i]]
+    }
+    # The first row of a proc where its variables can be read.
+    proc entry_row(p): Int { return self.row_of(p.from) }
+}
+
+# The name of a variable as in the source, or "" for one that the compiler made.
+proc shown(key: String): String {
+    alloc bare := backend.strip_mod_prefix(key)
+    if bare == false { bare := key }
+    return bare[:2] == "__" ? "" : bare
+}
