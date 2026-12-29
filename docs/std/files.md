@@ -114,7 +114,8 @@ files.each_line(path: String, fn: Proc | Dict)
 ```
 
 Give `fn` one line after the other. The file is never in memory as a whole, so it may
-have any size. When `fn` returns false, that was the last one.
+have any size; only a single line has to fit. When `fn` returns false, that was the last
+one.
 
 ```omg
 alloc longest := ""

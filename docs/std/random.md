@@ -10,7 +10,8 @@ import "std/random" as random
 
 All of it comes from the system's own source of chance, the one that keys and passwords
 are made from, so it needs no starting value. A program that wants the same "chance"
-each time, a game with a level number or a test, makes a `random.Source` with a number:
+each time, a game with a level number or a test, makes a `random.Source` with a number.
+That one is not for passwords: who has seen some of its numbers can work out the next.
 
 ```omg
 alloc dice := random.Source(7)

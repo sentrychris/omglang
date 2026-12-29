@@ -274,7 +274,7 @@ Colours, tables and questions in a terminal. [More](term.md)
 
 - [`term.is_terminal(stream: Int := 1): Bool`](term.md#is_terminal): Is this stream a terminal, and not a file or a pipe?
 - [`term.size(): Dict`](term.md#size): How many rows and columns of text fit into the terminal: 24 and 80 where there is none.
-- [`term.colours(on: Bool? := none): Bool`](term.md#colours): Does `paint` give colours?
+- [`term.use_color(on: Bool? := none): Bool`](term.md#use_color): Does `paint` give colours?
 - [`term.paint(text: String, how: String): String`](term.md#paint): A text in a colour.
 - [`term.plain(text: String): String`](term.md#plain): A text without colours and other commands for the terminal.
 - [`term.width(text: String): Int`](term.md#width): How many columns a text takes in a terminal.
