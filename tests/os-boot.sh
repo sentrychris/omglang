@@ -334,13 +334,13 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps uused upids ufull useals usplice umore ulog utty ulend uattrs uatimes; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps uused upids ufull useals usplice umore ulog utty ulend uattrs uatimes uhandles upath uopen2 urseq; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "48 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "52 files" "$osb_build"
 
 # With one that looks after hardware, for that of osb_part_acpi, and one that leaves
 # something behind for the firmware, for osb_part_uefi.
@@ -3095,6 +3095,10 @@ osb_last() {
         ulend*) echo "lending done" ;;
         uattrs*) echo "attributes done" ;;
         uatimes*) echo "times done" ;;
+        uhandles*) echo "handles done" ;;
+        upath*) echo "names done" ;;
+        uopen2*) echo "ways done" ;;
+        urseq*) echo "pieces done" ;;
         *) echo "the end" ;;
     esac
 }
@@ -3216,7 +3220,18 @@ wait
 (osb_same atimes_one uatimes 2 -cpu max) &
 (osb_same atimes_shm "uatimes /dev/shm" 2 -smp 2) &
 wait
-local osb_p
+# Each in a directory that it makes, on the disk and in memory.
+(osb_same handles_disk "uhandles /d" 2) &
+(osb_same handles_shm "uhandles /dev/shm" 2 -smp 2) &
+(osb_same path_disk "upath /d" 2 -cpu max -smp 2) &
+(osb_same path_shm "upath /dev/shm" 2) &
+wait
+(osb_same open2_disk "uopen2 /d" 2 -cpu max) &
+(osb_same open2_shm "uopen2 /dev/shm" 2 -smp 2) &
+(osb_same rseq_one urseq 1) &
+(osb_same rseq_four urseq 3 -M q35 -cpu max -smp 4) &
+wait
+local osb_p osb_n
 for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync ucopy uareas utrace useccomp uipc uowntime uused ufull useals usplice umore utty; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
 done
@@ -3246,6 +3261,15 @@ for osb_p in attrs atimes; do
     assert_eq "$osb_p of files in memory, 2 times" "$(cat "tests/fixtures/os/u$osb_p.expected"{,})" "$(osb_shown "u$osb_p /dev/shm")"
     assert_eq "no fault was the kernel's: ${osb_p}_shm" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
 done
+for osb_p in handles path open2; do
+    for osb_n in disk:/d shm:/dev/shm; do
+        osb_log="$OSB_W/${osb_p}_${osb_n%:*}.log"
+        assert_eq "the same as on Linux: u$osb_p ${osb_n#*:}, 2 times" "$(cat "tests/fixtures/os/u$osb_p.expected"{,})" "$(osb_shown "u$osb_p ${osb_n#*:}")"
+        assert_eq "no fault was the kernel's: u$osb_p ${osb_n#*:}" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
+    done
+done
+cp tests/fixtures/os/urseq.expected "$OSB_W/urseq.linux"
+osb_as_linux urseq rseq_one:1 rseq_four:3
 osb_as_linux uowntime owntime_one:2 owntime_two:2
 osb_as_linux ufull full_two:2 full_four:2
 # nor this one, which uses up all of the memory.
