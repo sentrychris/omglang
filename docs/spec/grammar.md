@@ -182,7 +182,7 @@ item       = [ "*" ] expression ;
 dict       = "{" nl [ entry nl { "," nl entry nl } [ "," nl ] ] "}"
            | "{" nl expression nl ":" nl expression nl comprehension "}" ;
 entry      = key nl ":" nl expression | "**" nl expression ;
-key        = ID | STR
+key        = ID | STR | "[" nl expression nl "]"
            | "alloc" | "and" | "as" | "break" | "case" | "class" | "continue" | "elif" | "else" | "emit" | "except"
            | "extends" | "facts" | "false" | "finally" | "for" | "if" | "import" | "in" | "is" | "loop" | "match"
            | "none" | "not" | "or" | "proc" | "return" | "self" | "static" | "super" | "true" | "try" ;
