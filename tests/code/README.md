@@ -17,6 +17,7 @@ code_test FOLDER PROGRAMS random SEED STEPS
 | `runs` | building, running, terminals |
 | `steps` | breakpoints, steps, variables, errors that nothing catches |
 | `commits` | commits, branches, what has changed, who wrote a line |
+| `losses` | what has been lost once and may not be again: names that are patterns, files of another branch, typing while an answer is on its way; and folders that name programs to start |
 | `looks` | small windows, large letters, dark, from right to left |
 | `random` | somebody who presses, clicks and types at random: nothing may fail, no text may be lost, and what the language server and the editor think the text is has to be the same |
 

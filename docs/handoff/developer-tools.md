@@ -50,6 +50,12 @@ The editor that uses them is `tools/apps/code` ([README](../../tools/apps/code/R
   `PATH`. Without it every `import "std/..."` is an error.
 - Only root can take hold of a program that somebody else has started, on OMG OS as on Ubuntu
   (`ptrace_scope` 1). A program that `omg-debug` starts itself is no trouble.
+- A proc that ends with a call leaves its frame to the other one, and the way back moves on the
+  stack. Whatever the debugger keeps about a frame has to follow (`lift_from` in `session.omg`).
+  `programs.omg` makes such calls at random: run `random_test` over some hundred programs after a
+  change of the steps.
+- A program that ran before the debugger came must run on without it, at any moment: whatever the
+  debugger writes into it, `raw/trace.omg` has to know how to undo.
 - In a container that allows no ptrace the suite `debugger` says so and tests only the interpreter's engine.
 - A step that differs between the engines: `random_test` with `--vm` and without says at which stop. Where they
   differ the interpreter was right more often than not.
