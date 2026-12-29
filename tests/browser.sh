@@ -361,6 +361,9 @@ if [ "$(br fonts)" = "found" ]; then
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/many.html --page-only --size 800x309 --screenshot "$BR_W/many.png" >/dev/null 2>&1
     assert_eq "hundreds of pictures and style sheets are all fetched" "21 parts, 0 differ" \
         "$(br alike "$BR_W/many.png" tests/browser/shown/many.png 133 103 1.5)"
+    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/handed.html --page-only --size 800x309 --screenshot "$BR_W/handed.png" >/dev/null 2>&1
+    assert_eq "masks, clips, patterns and markers inherit from where they stand" "21 parts, 0 differ" \
+        "$(br alike "$BR_W/handed.png" tests/browser/shown/handed.png 133 103 1.5)"
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/columns.html --page-only --size 800x412 --screenshot "$BR_W/columns.png" >/dev/null 2>&1
     assert_eq "text in columns, and boxes that go on in the next one, look as in Chromium" "28 parts, 0 differ" \
         "$(br alike "$BR_W/columns.png" tests/browser/shown/columns.png 133 103 1.5)"
