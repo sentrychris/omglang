@@ -183,14 +183,17 @@ typedef struct OmgStr {
  * pointers escaping. `argc` is the actual number of meaningful args
  * (0..MAX_ARITY); higher slots are passed as omg_none() and ignored.
  *
- * The cap is generously sized — OMG procs in this repo use ≤9 params,
- * and 32 lets a future user write a struct-init-style helper without
- * hitting it. The cost is a handful of stack slots per call on x86_64
- * (args beyond 6 spill); sibling-CO still works because the args are
- * passed inline. If you raise it further, mirror the change in
- * native-c.omg (args_list + emit_function), compiler.omg's allowlist,
- * and the docs in docs/06-runtime.md. */
+ * OMG procs in this repo use 9 parameters at most, and the unused ones cost a
+ * handful of stack slots per call on x86_64; sibling-CO still works because
+ * the args are passed inline. A program with a proc, a method or a call that
+ * has more than 32 brings the rest in OMG_MORE_...: see c_width in
+ * native-c.omg. */
 #define OMG_MAX_ARITY 32
+#ifndef OMG_MORE_PARAMS
+#define OMG_MORE_PARAMS
+#define OMG_MORE_NONE
+#define OMG_MORE_SHIFTED
+#endif
 
 typedef Value (*OmgFn)(Value *captured, int cap_count, int argc,
                        Value a0,  Value a1,  Value a2,  Value a3,
@@ -200,7 +203,7 @@ typedef Value (*OmgFn)(Value *captured, int cap_count, int argc,
                        Value a16, Value a17, Value a18, Value a19,
                        Value a20, Value a21, Value a22, Value a23,
                        Value a24, Value a25, Value a26, Value a27,
-                       Value a28, Value a29, Value a30, Value a31);
+                       Value a28, Value a29, Value a30, Value a31 OMG_MORE_PARAMS);
 
 #define OMG_NOINLINE __attribute__((noinline))
 #define OMG_COLD     __attribute__((cold, noinline))
@@ -498,7 +501,7 @@ static int omg_frame_top = 0;
 /* Calls deeper than OMG_MAX_FRAMES are counted here instead of being
  * recorded, so each pop still pairs with its own push and the recorded
  * frames are intact once the recursion unwinds. Only tracebacks care,
- * and they print the outermost OMG_MAX_FRAMES frames. */
+ * and they only say how many there are. */
 static int omg_frame_dropped = 0;
 
 static inline void omg_frame_push(const char *name, uint32_t fi, uint32_t ln) {
@@ -578,7 +581,8 @@ static void omg_trace_line(uint32_t file, unsigned line, const char *name) {
 /* Where the error that was caught last came from: the lines from the proc with
  * the `try` to the one that raised it, from the outside in. One that is raised
  * again is shown with them, and not as if it began there. It is known by the
- * address of its text; nothing holds that for this. */
+ * address of its text; nothing holds that for this. Others can be caught before
+ * that, so the handler keeps the places (error_trail) and gives them back. */
 #define OMG_TRAIL_MAX 32
 static struct {
     const OmgStr *of;
@@ -612,6 +616,10 @@ static void omg_trail_note(const OmgStr *full, int depth) {
     omg_trail.of = full;
 }
 
+/* Of many calls a traceback shows this many of the outermost and as many of the
+ * innermost, and says how many there are between them. As in the other runtimes. */
+#define OMG_TRACE_ENDS 20
+
 static void omg_emit_traceback(const char *fullmsg) {
     omg_err_text("Traceback (most recent call last):\n");
     /* Top-level entry: where main called the outermost frame from. */
@@ -621,9 +629,19 @@ static void omg_emit_traceback(const char *fullmsg) {
     }
     /* Each intermediate frame's call site sits inside the previous
      * frame's function; name it accordingly. */
+    /* The calls that were too deep to be recorded are the innermost. */
+    int tail = omg_frame_top;
+    if (omg_frame_dropped == 0) tail -= OMG_TRACE_ENDS - (omg_again ? 0 : 1);
     for (int i = 1; i < omg_frame_top; i++) {
         const OmgFrame *f = &omg_frame_stack[i];
-        omg_trace_line(f->call_file_idx, f->call_line, omg_frame_stack[i - 1].name);
+        if (i < OMG_TRACE_ENDS || i >= tail) {
+            omg_trace_line(f->call_file_idx, f->call_line, omg_frame_stack[i - 1].name);
+        } else if (i == OMG_TRACE_ENDS) {
+            int more = tail - OMG_TRACE_ENDS + omg_frame_dropped;
+            char text[48];
+            snprintf(text, sizeof(text), "  ... %d more call%s ...\n", more, more == 1 ? "" : "s");
+            omg_err_text(text);
+        }
     }
     /* Error site: pc -> omg_current_*, function is whichever frame
      * we're currently inside (or top-level for zero-frame errors). */
@@ -1142,6 +1160,20 @@ static int omg_parse_float(const char *s, size_t len, double *out) {
     return 1;
 }
 
+/* A value in an error: "an Int", "none". */
+static const char *omg_a_kind(Value v) {
+    switch (v.tag) {
+        case OMG_INT: return "an Int";
+        case OMG_FLOAT: return "a Float";
+        case OMG_BOOL: return "a Bool";
+        case OMG_STR: return "a String";
+        case OMG_LIST: case OMG_BYTES: return "a List";
+        case OMG_DICT: return "a Dict";
+        case OMG_CLOSURE: return "a Proc";
+        default: return "none";
+    }
+}
+
 /* Coerce `v` to int64. Mirrors `Value::as_int` in rust/src/value.rs:
  * accept ints, bools, finite in-range floats (truncated toward zero),
  * and numeric strings (parsed). Reject lists, dicts, closures, none,
@@ -1168,23 +1200,12 @@ static inline int64_t omg_as_int(Value v) {
             size_t slen = v.v.s->len;
             int64_t n;
             if (!omg_parse_int(s, slen, &n)) {
-                omg_panicf("TypeError", "Invalid literal for int(): '%.*s'", (int)slen, s);
+                omg_panicf("TypeError", "cannot make an Int of '%.*s'", (int)slen, s);
             }
             return n;
         }
-        case OMG_LIST:
-        case OMG_BYTES:
-            omg_panic("TypeError",
-                      "cannot convert list to int (use length() instead)");
-        case OMG_DICT:
-            omg_panic("TypeError", "cannot convert dict to int");
-        case OMG_CLOSURE:
-            omg_panic("TypeError", "cannot convert function to int");
-        case OMG_NONE:
-            omg_panic("TypeError", "cannot convert none to int");
-        case OMG_UNSET:
         default:
-            omg_panic("TypeError", "cannot convert value to int");
+            omg_panicf("TypeError", "%s is not a number", omg_a_kind(v));
     }
     return 0; /* unreachable */
 }
@@ -1203,23 +1224,12 @@ OMG_NOINLINE static double omg_as_double_slow(Value v) {
             double d;
             if (!omg_parse_float(s, slen, &d)) {
                 omg_panicf("TypeError",
-                           "Invalid literal for float(): '%.*s'", (int)slen, s);
+                           "cannot make a Float of '%.*s'", (int)slen, s);
             }
             return d;
         }
-        case OMG_LIST:
-        case OMG_BYTES:
-            omg_panic("TypeError",
-                      "cannot convert list to float (use length() instead)");
-        case OMG_DICT:
-            omg_panic("TypeError", "cannot convert dict to float");
-        case OMG_CLOSURE:
-            omg_panic("TypeError", "cannot convert function to float");
-        case OMG_NONE:
-            omg_panic("TypeError", "cannot convert none to float");
-        case OMG_UNSET:
         default:
-            omg_panic("TypeError", "cannot convert value to float");
+            omg_panicf("TypeError", "%s is not a number", omg_a_kind(v));
     }
     return 0.0; /* unreachable */
 }
@@ -1648,7 +1658,7 @@ OMG_NOINLINE static int omg_compare_slow(Value a, Value b) {
         int c = omg_cmp_int_double(b.v.i, a.v.f);
         return c == OMG_CMP_UNORDERED ? OMG_CMP_UNORDERED : -c;
     }
-    omg_panic("TypeError", "cannot order-compare these values");
+    omg_panicf("TypeError", "%s and %s have no order", omg_a_kind(a), omg_a_kind(b));
     return 0; /* unreachable */
 }
 
@@ -2314,6 +2324,21 @@ static Value omg_bytes_from(const void *p, size_t n) {
     if (n > 0) memcpy(v.v.y->data, p, n);
     v.v.y->len = (int)n;
     return v;
+}
+
+/* error_trail(): where the error that was caught last came from.
+ * error_trail_back(text, places) has the runtime know them again, right before
+ * the error with this text is raised again. Only the compiler writes calls of
+ * these two. */
+static Value omg_builtin_error_trail(void) {
+    return omg_bytes_from(omg_trail.at, (size_t)omg_trail.n * sizeof(OmgFrame));
+}
+
+static Value omg_builtin_error_trail_back(Value text, Value places) {
+    memcpy(omg_trail.at, places.v.y->data, (size_t)places.v.y->len);
+    omg_trail.n = places.v.y->len / (int)sizeof(OmgFrame);
+    omg_trail.of = text.v.s;
+    return omg_bool(0);
 }
 
 /* The value as something a byte list can hold, or an error. */
@@ -3079,6 +3104,16 @@ static OmgClosure *omg_method_of(OmgDict *d, const char *key, size_t klen, uint6
     return d->entries[i].val.v.c;
 }
 
+/* What the class of an object is called, or NULL. */
+static const char *omg_class_name(OmgDict *d) {
+    if (!d->has_class) return NULL;
+    int i = omg_dict_find_nh(d, "__class__", 9, OMG_HASH_CLASS);
+    if (i < 0 || d->entries[i].val.tag != OMG_DICT) return NULL;
+    d = d->entries[i].val.v.d;
+    i = omg_dict_find_n(d, "__name__", 8);
+    return i >= 0 && d->entries[i].val.tag == OMG_STR ? d->entries[i].val.v.s->data : NULL;
+}
+
 /* The code of a bound method: `captured` is the object and the method. */
 static Value omg_bound_call(Value *captured, int cap_count, int argc,
                             Value a0, Value a1, Value a2, Value a3,
@@ -3088,14 +3123,14 @@ static Value omg_bound_call(Value *captured, int cap_count, int argc,
                             Value a16, Value a17, Value a18, Value a19,
                             Value a20, Value a21, Value a22, Value a23,
                             Value a24, Value a25, Value a26, Value a27,
-                            Value a28, Value a29, Value a30, Value a31) {
+                            Value a28, Value a29, Value a30, Value a31 OMG_MORE_PARAMS) {
     (void)cap_count;
     (void)a31;
     OmgClosure *m = captured[1].v.c;
     omg_inc(captured[0]);
     return m->fn(m->captured, m->cap_count, argc + 1, captured[0],
                  a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15,
-                 a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30);
+                 a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30 OMG_MORE_SHIFTED);
 }
 
 static int omg_same_method(OmgClosure *a, OmgClosure *b) {
@@ -3129,6 +3164,8 @@ static Value omg_dict_get_nh(OmgDict *d, const char *key, size_t klen, uint64_t 
     if (idx < 0) {
         OmgClosure *m = omg_method_of(d, key, klen, h);
         if (m) return omg_bind(d, m);
+        const char *of = omg_class_name(d);
+        if (of) omg_panicf("KeyError", "%s has no field or method '%.*s'", of, (int)klen, key);
         omg_panicf("KeyError", "\"Key '%.*s' not found\"", (int)klen, key);
     }
     /* Caller takes ownership; dict's slot keeps its own. */
@@ -3166,7 +3203,7 @@ static Value omg_unwrap_callable(Value callee) {
             }
             if (!m) {
                 omg_dec(callee);
-                omg_panic("TypeError", "cannot call non-function value");
+                omg_panic("TypeError", "a Dict is not a proc and cannot be called");
             }
             next = omg_bind(d, m);
         }
@@ -3933,12 +3970,10 @@ OMG_NOINLINE static Value omg_index_slow(Value base, Value idx) {
         omg_bytes_done(idx, k);
         return found;
     }
-    {
-        /* Same wording as the Rust VM ("<value> is not indexable"). */
-        char vbuf[64];
-        if (base.tag == OMG_NONE) omg_panic("TypeError", "none is not indexable");
-        omg_panicf("TypeError", "%s is not indexable", omg_value_to_cstr(base, vbuf, sizeof(vbuf)));
+    if (base.tag == OMG_LIST || base.tag == OMG_STR || base.tag == OMG_BYTES) {
+        omg_panicf("TypeError", "%s is indexed with an Int, not with %s", omg_a_kind(base), omg_a_kind(idx));
     }
+    omg_panicf("TypeError", "%s cannot be indexed", omg_a_kind(base));
     return omg_none(); /* unreachable */
 }
 
@@ -4024,7 +4059,10 @@ OMG_NOINLINE static void omg_store_index_slow(Value base, Value idx, Value v) {
         omg_dict_set_val(base.v.d, idx, v);
         return;
     }
-    omg_panic("TypeError", "cannot index-assign this value");
+    if (base.tag == OMG_LIST || base.tag == OMG_BYTES) {
+        omg_panicf("TypeError", "a List is indexed with an Int, not with %s", omg_a_kind(idx));
+    }
+    omg_panicf("TypeError", "%s cannot be %s", omg_a_kind(base), base.tag == OMG_STR ? "changed" : "indexed");
 }
 
 static inline void omg_store_index(Value base, Value idx, Value v) {
@@ -4050,8 +4088,7 @@ static inline void omg_store_index(Value base, Value idx, Value v) {
  * name, so it passes the length and the hash. */
 static Value omg_attr_nh(Value base, const char *name, size_t klen, uint64_t h) {
     if (base.tag == OMG_DICT) return omg_dict_get_nh(base.v.d, name, klen, h);
-    omg_panicf("TypeError", "%s has no attribute '%s'",
-               base.tag == OMG_STR ? "string" : "value", name);
+    omg_panicf("TypeError", "%s has no field or method '%s'", omg_a_kind(base), name);
     return omg_none(); /* unreachable */
 }
 
@@ -4067,7 +4104,7 @@ static void omg_store_attr_nh(Value base, const char *name, size_t klen, uint64_
         omg_dict_set_nh(base.v.d, name, klen, h, v);
         return;
     }
-    omg_panicf("TypeError", "cannot set attribute '%s' on this value", name);
+    omg_panicf("TypeError", "%s has no fields: '%s' cannot be set", omg_a_kind(base), name);
 }
 
 /* `length(x)` — extended for lists. (Dicts are deliberately *not*
@@ -4083,7 +4120,7 @@ static Value omg_length(Value v) {
         case OMG_DICT: return omg_int((int64_t)omg_dict_len(v.v.d));
         default: break;
     }
-    omg_panic("TypeError", "length() expects list, string or dict (type mismatch)");
+    omg_panicf("TypeError", "%s has no length and nothing to go through", omg_a_kind(v));
     return omg_none(); /* unreachable */
 }
 
@@ -4826,8 +4863,6 @@ static FILE *omg_os_own_stream(int which, int write) {
     FILE *fp = fdopen(fd, write ? "w" : "r");
     if (!fp) { int e = errno; close(fd); errno = e; }
 #endif
-    /* No buffer: the stream has other readers and writers. */
-    if (fp) setvbuf(fp, NULL, _IONBF, 0);
     return fp;
 }
 
@@ -4866,21 +4901,54 @@ static int omg_os_mkdir(int at, const char *path) {
     return -1;
 }
 
-/* 64-bit seek / tell (`long` is 32 bits on Windows). */
+/* An open file is read and written here past the buffer of its FILE: what a
+ * program writes is there for everybody at once, and what others wrote for
+ * it. The buffer is never used, so there is nothing in it to flush. */
 static int omg_os_seek(FILE *fp, int64_t off) {
 #ifdef _WIN32
-    return _fseeki64(fp, off, SEEK_SET);
+    return _lseeki64(_fileno(fp), off, SEEK_SET) < 0 ? -1 : 0;
 #else
-    return fseek(fp, (long)off, SEEK_SET);
+    return lseek(fileno(fp), (off_t)off, SEEK_SET) < 0 ? -1 : 0;
 #endif
 }
 
 static int64_t omg_os_tell(FILE *fp) {
 #ifdef _WIN32
-    return (int64_t)_ftelli64(fp);
+    return (int64_t)_lseeki64(_fileno(fp), 0, SEEK_CUR);
 #else
-    return (int64_t)ftell(fp);
+    return (int64_t)lseek(fileno(fp), 0, SEEK_CUR);
 #endif
+}
+
+/* At most n bytes, as the system has them: 0 at the end, -1 for an error. */
+static int64_t omg_os_read(FILE *fp, void *p, size_t n) {
+    if (n > 1073741824) n = 1073741824;
+#ifdef _WIN32
+    return _read(_fileno(fp), p, (unsigned int)n);
+#else
+    ssize_t got;
+    do { got = read(fileno(fp), p, n); } while (got < 0 && errno == EINTR);
+    return got;
+#endif
+}
+
+/* All n bytes. 0, or the reason why not. */
+static int omg_os_write_all(FILE *fp, const void *p, size_t n) {
+    const char *at = (const char *)p;
+    while (n > 0) {
+        size_t step = n > 1073741824 ? 1073741824 : n;
+#ifdef _WIN32
+        int put = _write(_fileno(fp), at, (unsigned int)step);
+        if (put == 0) { errno = ENOSPC; put = -1; }
+#else
+        ssize_t put = write(fileno(fp), at, step);
+        if (put < 0 && errno == EINTR) continue;
+#endif
+        if (put < 0) return errno ? errno : EIO;
+        at += put;
+        n -= (size_t)put;
+    }
+    return 0;
 }
 
 /* Microseconds since the UNIX epoch; 0 if the clock cannot be read. */
@@ -5062,6 +5130,7 @@ static int omg_pk_put(OmgPacked *b, Value v, const OmgList *known, int depth) {
         case OMG_FLOAT: {
             uint64_t bits;
             memcpy(&bits, &v.v.f, 8);
+            if (v.v.f != v.v.f) bits = UINT64_C(0x7ff8000000000000);
             omg_pk_byte(b, 4);
             unsigned char *p = omg_pk_room(b, 8);
             for (int i = 0; i < 8; i++) p[i] = (unsigned char)(bits >> (8 * i));
@@ -6254,7 +6323,6 @@ typedef struct {
     int binary;
     int valid;
     int own;    /* a stream of the program itself */
-    int reads;  /* opened to read; not every system tells otherwise */
     int only_reads;
 } OmgFileEntry;
 
@@ -6409,7 +6477,6 @@ static Value omg_builtin_file_open3(Value path, Value mode, Value allowed) {
 #endif
     int h = omg_file_alloc(fp, binary);
     omg_file_table[h - 1].own = own >= 0;
-    omg_file_table[h - 1].reads = fm[0] == 'r' || strchr(fm, '+') != NULL;
     omg_file_table[h - 1].only_reads = fm[0] == 'r' && strchr(fm, '+') == NULL;
     return omg_int((int64_t)h);
 }
@@ -6463,7 +6530,7 @@ static Value omg_builtin_file_open(Value path, Value mode) {
  * pointer in *out_buf and the byte count in *out_len. The result is 0,
  * or the reason why there is not all of it, and then no buffer. */
 static int omg_slurp_file(FILE *fp, char **out_buf, size_t *out_len) {
-    size_t cap = 1024, len = 0;
+    size_t cap = 65536, len = 0;
     char *buf = (char *)malloc(cap);
     if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
     for (;;) {
@@ -6473,15 +6540,14 @@ static int omg_slurp_file(FILE *fp, char **out_buf, size_t *out_len) {
             if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
             buf = nb;
         }
-        size_t got = fread(buf + len, 1, cap - len, fp);
-        len += got;
+        int64_t got = omg_os_read(fp, buf + len, cap - len);
+        if (got < 0) {
+            int e = errno;
+            free(buf);
+            return e ? e : EIO;
+        }
         if (got == 0) break;
-    }
-    if (ferror(fp)) {
-        int e = errno;
-        clearerr(fp);
-        free(buf);
-        return e ? e : EIO;
+        len += (size_t)got;
     }
     /* Trim and terminate; some callers want a NUL-terminated string. */
     char *nb = (char *)realloc(buf, len + 1);
@@ -6496,7 +6562,6 @@ static Value omg_builtin_file_read(Value h) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "file_read() expects a handle");
     OmgFileEntry *e = omg_file_get(h.v.i);
     if (!e) omg_panic("ValueError", "invalid file handle");
-    if (!e->reads) omg_panic("ValueError", "file_read: the file was not opened to read");
     char *buf;
     size_t len;
     int why = omg_slurp_file(e->fp, &buf, &len);
@@ -6518,7 +6583,6 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
     if (maxbytes.v.i < 0) omg_panic("ValueError", "file_read: max_bytes must be non-negative");
     OmgFileEntry *e = omg_file_get(h.v.i);
     if (!e) omg_panic("ValueError", "invalid file handle");
-    if (!e->reads) omg_panic("ValueError", "file_read: the file was not opened to read");
     size_t want = (size_t)maxbytes.v.i, cap = 0, len = 0;
     char *buf = NULL;
     while (len < want) {
@@ -6530,17 +6594,14 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
             if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
             buf = nb;
         }
-        size_t got = fread(buf + len, 1, step, e->fp);
-        len += got;
-        if (got < step) break;
-    }
-    if (ferror(e->fp)) {
-        int why = errno;
-        clearerr(e->fp);           /* what there is, and the next call tells of it */
-        if (len == 0) {
+        int64_t got = omg_os_read(e->fp, buf + len, step);
+        if (got < 0 && len == 0) {
+            int why = errno;
             free(buf);
             omg_panicf("ValueError", "file_read: %s (os error %d)", strerror(why), why);
         }
+        if (got <= 0) break;        /* after an error the next call tells of it */
+        len += (size_t)got;
     }
     if (e->binary) {
         Value out = omg_bytes_from(buf, len);
@@ -6962,13 +7023,10 @@ static Value omg_builtin_umask(void) {
     return mask;
 }
 
-/* The answer of file_write: how much of it was written, all of it. */
-static Value omg_file_wrote(OmgFileEntry *e, size_t wrote, size_t n) {
-    if (wrote < n) {
-        int why = errno;
-        clearerr(e->fp);
-        omg_panicf("ValueError", "file_write: %s (os error %d)", strerror(why), why);
-    }
+/* The answer of file_write: how much was written, all of it unless `why`
+ * says what was in the way. */
+static Value omg_file_wrote(int why, size_t n) {
+    if (why) omg_panicf("ValueError", "file_write: %s (os error %d)", strerror(why), why);
     return omg_int((int64_t)n);
 }
 
@@ -6980,7 +7038,7 @@ static Value omg_builtin_file_write(Value h, Value data) {
     if (e->binary) {
         if (data.tag == OMG_BYTES) {
             size_t n = (size_t)data.v.y->len;
-            return omg_file_wrote(e, n > 0 ? fwrite(data.v.y->data, 1, n, e->fp) : 0, n);
+            return omg_file_wrote(omg_os_write_all(e->fp, data.v.y->data, n), n);
         }
         if (data.tag != OMG_LIST) omg_panic("TypeError", "file_write() binary handle expects list");
         OmgList *l = data.v.l;
@@ -6996,13 +7054,13 @@ static Value omg_builtin_file_write(Value h, Value data) {
                 buf[i] = (unsigned char)l->items[i].v.i;
             }
         }
-        size_t wrote = l->len > 0 ? fwrite(buf, 1, l->len, e->fp) : 0;
+        int why = omg_os_write_all(e->fp, buf, l->len);
         free(buf);
-        return omg_file_wrote(e, wrote, l->len);
+        return omg_file_wrote(why, l->len);
     }
     if (data.tag != OMG_STR) omg_panic("TypeError", "file_write() text handle expects string");
     size_t n = data.v.s->len;
-    return omg_file_wrote(e, n > 0 ? fwrite(data.v.s->data, 1, n, e->fp) : 0, n);
+    return omg_file_wrote(omg_os_write_all(e->fp, data.v.s->data, n), n);
 }
 
 static Value omg_builtin_file_close(Value h) {
@@ -7018,7 +7076,7 @@ static Value omg_builtin_file_close(Value h) {
 #endif
         return omg_none();
     }
-    /* What was written last goes out only now. */
+    /* Some disks say only now that something did not reach them. */
     int only_reads = e->only_reads;
     int why = fclose(e->fp) != 0 ? errno : 0;
     e->fp = NULL;
@@ -7055,11 +7113,11 @@ static Value omg_builtin_file_sync(Value h) {
 #ifdef _WIN32
     /* The names in a folder are in the journal of NTFS, and there is nothing
      * that a program could wait for. */
-    if (e->fp && (fflush(e->fp) != 0 || !FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(e->fp))))) {
+    if (e->fp && !FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(e->fp)))) {
         omg_panicf("ValueError", "file_sync: os error %lu", (unsigned long)GetLastError());
     }
 #else
-    int fd = e->fp ? (fflush(e->fp) != 0 ? -1 : fileno(e->fp)) : omg_os_openat(e->folder, ".", O_RDONLY | O_DIRECTORY, 0);
+    int fd = e->fp ? fileno(e->fp) : omg_os_openat(e->folder, ".", O_RDONLY | O_DIRECTORY, 0);
     int failed = fd < 0;
 #ifdef F_FULLFSYNC
     /* On macOS fsync leaves it in the memory of the disk. */
@@ -7099,7 +7157,7 @@ static Value omg_builtin_file_truncate(Value h, Value size) {
     LARGE_INTEGER none, was, end;
     none.QuadPart = 0;
     end.QuadPart = size.v.i;
-    int ok = fflush(e->fp) == 0 && SetFilePointerEx(file, none, &was, FILE_CURRENT) &&
+    int ok = SetFilePointerEx(file, none, &was, FILE_CURRENT) &&
              SetFilePointerEx(file, end, NULL, FILE_BEGIN);
     if (ok) {
         ok = SetEndOfFile(file);
@@ -7109,7 +7167,7 @@ static Value omg_builtin_file_truncate(Value h, Value size) {
     }
     if (!ok) omg_panicf("ValueError", "file_truncate: os error %lu", (unsigned long)GetLastError());
 #else
-    if (fflush(e->fp) != 0 || ftruncate(fileno(e->fp), (off_t)size.v.i) != 0) {
+    if (ftruncate(fileno(e->fp), (off_t)size.v.i) != 0) {
         omg_panicf("ValueError", "file_truncate: %s (os error %d)", strerror(errno), errno);
     }
 #endif
@@ -7550,7 +7608,6 @@ static OmgTcpEntry omg_stream_get(int64_t handle, int wrong, const char *what) {
     OmgTcpEntry out;
     memset(&out, 0, sizeof(out));
     if (f->own) fflush(stdout);
-    fflush(f->fp);
 #ifdef _WIN32
     out.fd = (omg_sock_t)_get_osfhandle(_fileno(f->fp));
 #else
@@ -11253,8 +11310,9 @@ static OMG_NOINLINE void omg_ffi_cb_exec_inner(
         omg_capn = callee.v.c->cap_count;
         if (callee.v.c->name) omg_call_name = callee.v.c->name;
     } else {
+        const char *kind = omg_a_kind(callee);
         omg_dec(callee);
-        omg_panic("TypeError", "cannot call non-function value");
+        omg_panicf("TypeError", "%s is not a proc and cannot be called", kind);
     }
 
     Value ca[6];
@@ -11286,7 +11344,7 @@ static OMG_NOINLINE void omg_ffi_cb_exec_inner(
                        ca[0], ca[1], ca[2], ca[3], ca[4], ca[5],
                        n, n, n, n, n, n, n, n, n, n,
                        n, n, n, n, n, n, n, n, n, n,
-                       n, n, n, n, n, n);
+                       n, n, n, n, n, n OMG_MORE_NONE);
     omg_frame_pop();
     omg_dec(callee);
 
