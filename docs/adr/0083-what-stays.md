@@ -94,8 +94,8 @@ names: `except err: ValueError | FileError`.
 
 ### How outdated things are marked
 
-With a comment in the line above the `proc`, `class`, `alloc` or `type`, in exactly this form. The version
-is the first that has the mark, and the rest says what to write in its place:
+With a comment right above the `proc`, `class`, `alloc` or `type`, in exactly this form. The version
+is the first that has the mark, and the rest, which may go on in the next lines, says what to write in its place:
 
 ```
 # Outdated since 0.4.0: use csv.parse(text, {delim: ";"}).
@@ -103,7 +103,8 @@ proc parse_with_delim(text: String, delim: String): [[String]] { ... }
 ```
 
 `omg --check` and the language server read it, for modules of `std/`, of a package and of the
-program itself. Outdated syntax and builtins are known to the compiler. An outdated thing is no error:
+program itself. They name each line in another file of the program that uses it, not those in `std/`
+and in packages. Outdated syntax and builtins are known to the compiler. An outdated thing is no error:
 `omg --check` still ends with 0.
 
 ### Repairs for older versions
@@ -148,5 +149,6 @@ programs. The maintainer decides whether and when.
 ## Consequences
 
 - Threads that change what programs see write down whether it can break one, and the changelog has it.
-- `omg --check` has to learn about outdated things (part of L68).
+- `omg --check` reads the marks ([`src/outdated.omg`](../../src/outdated.omg)), at the top level of modules: which class an object has is not
+  known for certain, so methods and fields are not looked at. The language server has to learn it (part of L68).
 - Whoever takes something out of `std/` before 1.0 is wrong, even when nothing in this repository uses it.
