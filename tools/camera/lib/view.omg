@@ -1,0 +1,412 @@
+;;;omg
+
+# tools/camera/lib/view.omg: what the window "Camera" shows and does, apart from window.omg
+# so that tests/camera/view_test.omg can drive it with no window on a screen:
+#
+#     alloc v := View(win, {all, mark, state, folder, show})
+#     win.show(v.root)
+#     v.begin()
+#
+# `all` gives the cameras that there are (camera.omg), `mark` a text that is another one when
+# something was plugged in or pulled out, `state` is the file to remember things in, `folder`
+# the one for photos, and `show` a proc that opens a photo and says what went wrong, or none.
+#
+# The camera is on as long as the window is there, and not a moment longer.
+
+import "../../lang/errors.omg" as errors
+import "../../lang/heard.omg" as heard
+import "../../lang/say.omg" as say
+import "../../ui/ui.omg" as ui
+import "camera.omg" as camera
+import "finder.omg" as finder
+import "keep.omg" as keep
+import "photo.omg" as photo
+import "pixels.omg" as pixels
+import "std/path" as path
+import "std/str" as str
+
+alloc LIKES := [1280, 720]      # the size for whoever has not chosen one
+alloc RATE := 30                # pictures in a second
+alloc SHARE := 0.6              # of a processor, at most, for showing them
+
+# What camera.omg says, as it comes, and as it is shown (tools/lang/heard.omg).
+# say in these: 2
+alloc WHY := [
+    ["it was unplugged", "The camera was unplugged."],
+    ["another program is using it", "Another program is using the camera."],
+    ["you may not use it", "You may not use the camera."],
+    ["it is not there", "The camera was unplugged."],
+    ["it had to start again", "The camera had to start again."],
+    ["it does not answer", "The camera does not answer."],
+    ["it has no pictures that OMG OS can read", "The camera has no pictures that can be shown here."],
+    ["there is no room for its pictures on the bus; something else at the same socket may take it", "The USB cable has no room for so many pictures. Try a smaller size, or another socket."],
+    ["this USB controller cannot carry its pictures", "This USB socket cannot carry the pictures. Try another one."],
+    ["the camera sends no pictures", "The camera sends no pictures."],
+    ["the camera does not want to send this size: {1}", "The camera does not want to send pictures of this size."],
+    ["the camera does not begin: {1}", "The camera does not want to send pictures of this size."],
+    ["the pictures have stopped: {1}", "The pictures have stopped."],
+    ["the camera has sent something that is no picture", "The camera has sent something that is no picture."],
+    ["an error on the way (number {1})", "There was an error on the way to the camera."]
+]
+
+# The names of what can be set, by those of uvc.omg.
+# say these
+alloc NAMES := {
+    brightness: "Brightness", contrast: "Contrast", saturation: "Saturation", hue: "Hue", sharpness: "Sharpness", gamma: "Gamma",
+    gain: "Gain", backlight: "Light from behind", mains: "Flicker of lamps", "white-auto": "Automatic white balance", white: "White balance",
+    "exposure-auto": "Automatic exposure", exposure: "Exposure", "focus-auto": "Automatic focus", focus: "Focus", zoom: "Zoom"
+}
+# say these
+alloc MAINS := ["Off", "50 Hz", "60 Hz", "Automatic"]
+# say these
+alloc TIMERS := ["At once", "After 3 seconds", "After 10 seconds"]
+alloc SECONDS := [0, 3, 10]
+
+class View {
+    proc init(win, o) {
+        self.win := win
+        self.o := o
+        self.kept := keep.read(o.state)
+        self.cams := []
+        self.at := none                 # the one that is chosen, of o.all()
+        self.cam := none                # it, open
+        self.ready := false             # it has said what it can do
+        self.ear := none                # where it is listened to
+        self.shown := none              # the last picture that came
+        self.rest := 0                  # no picture is shown before that
+        self.snap := false              # the next one is a photo
+        self.count := 0                 # seconds until then
+        self.timer := none
+        self.last := ""                 # the last photo
+        self.marked := none
+        self.waits := {}                # settings that are on their way: name to value, or none
+        self.make()
+    }
+
+    # --- what is in the window ---
+
+    proc make() {
+        self.finder := finder.Finder()
+        self.finder.mirror := self.kept.mirror
+        self.list := ui.Column([])
+        self.panel := ui.set(ui.Scroll(self.list), {shown: false, width: 260})
+        self.camera := ui.set(ui.Choice("Camera", [], -1, proc(at) { return self.choose(self.cams[at]) }), {tip: "Camera"})
+        self.size := ui.set(ui.Choice("Size", [], -1, proc(at) { return self.choose_size(at) }), {tip: "Size"})
+        self.when := ui.set(ui.Choice("When", TIMERS, 0, none), {tip: "When the photo is taken"})
+        # Enter takes a photo, wherever one is
+        for c in [self.camera, self.size, self.when] { c.enter_opens := false }
+        self.mirror := ui.set(ui.Check("As in a mirror", self.kept.mirror, proc(on) {
+            self.finder.set_mirror(on)
+            self.kept.mirror := on
+            return keep.write(self.o.state, self.kept)
+        }), {tip: "Only here. Photos show everything as others see it.", height: 28})
+        self.more := ui.set(ui.Button("Settings", proc() { return self.open_panel(not self.panel.shown) }), {icon: "settings"})
+        alloc top := ui.set(ui.Flow([self.camera, self.size, self.mirror, self.more]), {gap: 12})
+
+        self.says := ui.set(ui.Label(""), {color: "muted", role: "status", grow: 1})
+        self.look := ui.set(ui.Button("Show", proc() { return self.show_last() }), {shown: false})
+        self.again := ui.set(ui.Button("Try again", proc() { return self.open(self.at) }), {shown: false})
+        self.shoot := ui.set(ui.Button("Take a photo", proc() { return self.press() }), {primary: true})
+        alloc below := ui.set(ui.Row([self.says, self.look, self.again, self.when, self.shoot]), {gap: 10})
+        alloc middle := ui.set(ui.Row([self.finder, self.panel]), {grow: 1, gap: 12, align: "fill"})
+        self.root := ui.set(ui.Column([top, middle, below]), {pad: 12, gap: 10})
+        self.win.shortcut("Escape", proc() { return self.calm() })
+        return self.state()
+    }
+
+    # What can be used now.
+    proc state() {
+        alloc on := self.cam != none and self.ready
+        self.shoot.enable(on and self.shown != none or self.count > 0)
+        # say: "Stop"
+        self.shoot.set_text(self.count > 0 ? "Stop" : "Take a photo")
+        self.size.enable(on)
+        self.camera.enable(length(self.cams) > 0)
+        self.more.enable(on)
+        self.when.enable(on and self.count == 0)
+        return none
+    }
+
+    # --- cameras ---
+
+    proc begin() {
+        self.watch()
+        self.win.every(1000, proc() { return self.watch() })
+        # Whoever waits for a picture that does not come has to be asked now and then.
+        self.win.every(250, proc() { return self.go_on() })
+        return none
+    }
+
+    # Which cameras there are, when that may be something else now.
+    proc watch() {
+        alloc mark := self.o.mark()
+        if mark == self.marked { return none }
+        self.marked := mark
+        alloc before := self.at == none ? "" : self.at.device.path
+        self.cams := self.o.all()
+        self.camera.set_options([c.name for c in self.cams])
+        alloc here := -1
+        for i, c in self.cams { if c.device.path == before { here := i } }
+        self.camera.set_at(here)
+        if here >= 0 {
+            self.at := self.cams[here]
+            return self.state()
+        }
+        self.close()
+        self.at := none
+        if length(self.cams) == 0 {
+            # say this
+            self.finder.set_note("No camera is plugged in.")
+            self.again.show(false)
+            self.open_panel(false)
+            return self.state()
+        }
+        alloc first := self.cams[0]
+        for c in self.cams { if c.name == self.kept.camera { first := c } }
+        return self.choose(first)
+    }
+    proc choose(c) {
+        for i, d in self.cams { if d.device.path == c.device.path { self.camera.set_at(i) } }
+        self.at := c
+        return self.open(c)
+    }
+
+    proc open(found) {
+        self.close()
+        self.again.show(false)
+        # say this
+        self.finder.set_note("The camera is starting…")
+        alloc cam := none
+        # What an older one still says is of no use.
+        proc mine() { return self.cam != none and cam != none and self.ear == cam.link.p.stdout }
+        try {
+            cam := camera.Camera(found, {
+                ready: proc() { return mine() ? self.is_ready() : none },
+                picture: proc(p) { return mine() ? self.picture(p) : none },
+                trouble: proc(why) { return mine() ? self.trouble(why) : none },
+                lost: proc(why) { return mine() ? self.lost(why) : none }
+            })
+        } except e { return self.trouble(errors.told(e)) }
+        self.cam := cam
+        self.ear := cam.link.p.stdout
+        self.win.hear(self.ear, proc() { return self.go_on() })
+        self.go_on()
+        return self.state()
+    }
+    proc close() {
+        self.calm()
+        self.shown := none
+        self.ready := false
+        self.waits := {}
+        if self.ear != none { self.win.deaf(self.ear) }
+        self.ear := none
+        alloc cam := self.cam
+        self.cam := none
+        if cam != none { cam.end() }
+        return none
+    }
+
+    # Let it do what there is to do, but no more than one picture: the user is there as well.
+    proc go_on() {
+        alloc cam := self.cam
+        alloc before := self.shown
+        for i in 0..64 {
+            if self.cam == none or cam.over or self.shown != before { return none }
+            alloc [r, w, ms] := cam.wants()
+            alloc [a, b] := tcp_poll(r, w, 0)
+            cam.turn(a, b)
+            if length(a) == 0 and length(b) == 0 { return none }
+        }
+        return none
+    }
+
+    proc lost(why) {
+        self.close()
+        return self.trouble(why)
+    }
+    proc trouble(why) {
+        self.calm()
+        self.shown := none
+        alloc t := heard.shown(why, WHY)
+        self.finder.set_note(t == why ? say.fill("The camera cannot be used: {1}", [why]) : t)
+        self.again.show(true)
+        self.open_panel(self.panel.shown and self.cam != none)
+        return self.state()
+    }
+
+    # --- pictures ---
+
+    proc is_ready() {
+        self.ready := true
+        self.sizes := self.cam.sizes()
+        self.size.set_options([f"{s.width} × {s.height}" for s in self.sizes])
+        alloc wish := self.kept.camera == self.at.name and self.kept.width > 0 ? [self.kept.width, self.kept.height] : LIKES
+        # the largest that is not larger than the wish
+        alloc at := length(self.sizes) - 1
+        for i, s in self.sizes { if i < at and s.width <= wish[0] and s.height <= wish[1] { at := i } }
+        self.size.set_at(at)
+        self.state()
+        self.start()
+        if self.panel.shown { self.open_panel(true) }
+        return none
+    }
+    proc start() {
+        alloc s := self.sizes[self.size.at]
+        self.shown := none
+        self.cam.start(s.width, s.height, RATE)
+        return self.go_on()
+    }
+    proc choose_size(at) {
+        alloc s := self.sizes[at]
+        self.kept := {**self.kept, camera: self.at.name, width: s.width, height: s.height}
+        keep.write(self.o.state, self.kept)
+        self.calm()
+        self.again.show(false)
+        self.start()
+        return self.state()
+    }
+
+    proc picture(p) {
+        alloc now := self.win.now()
+        alloc first := self.shown == none
+        self.shown := p
+        if self.snap { self.keep_photo(p) }
+        if now < self.rest and not first { return none }
+        alloc im := pixels.read(p.kind, p.data, p.from, p.width, p.height)
+        # one that is damaged; the next one comes
+        if im == false { return none }
+        if self.finder.note.text != "" { self.finder.set_note("") }
+        self.finder.set_picture(im)
+        self.rest := now + floor((self.win.now() - now) / SHARE)
+        return first ? self.state() : none
+    }
+
+    # --- photos ---
+
+    proc press() {
+        if self.count > 0 { return self.calm() }
+        if self.cam == none or self.shown == none { return none }
+        self.count := SECONDS[self.when.at]
+        self.look.show(false)
+        return self.tick()
+    }
+    proc tick() {
+        self.timer := none
+        self.finder.set_count(self.count)
+        if self.count == 0 {
+            self.says.set_text("")
+            self.snap := true
+            return self.state()
+        }
+        self.says.set_text(f"{self.count}")
+        self.timer := self.win.after(1000, proc() {
+            self.count -= 1
+            return self.tick()
+        })
+        return self.state()
+    }
+    # No photo after all.
+    proc calm() {
+        self.snap := false
+        if self.timer != none { self.win.cancel(self.timer) }
+        self.timer := none
+        if self.count == 0 { return none }
+        self.count := 0
+        self.finder.set_count(0)
+        self.says.set_text("")
+        return self.state()
+    }
+    proc keep_photo(p) {
+        self.snap := false
+        try {
+            alloc b := photo.jpeg(p, photo.QUALITY)
+            self.last := photo.save(self.o.folder, say.bare(say.fill("Photo {1}", [photo.moment()])), b)
+        } except e {
+            alloc why := errors.told(e)
+            return ui.message(self.win, "The photo was not saved", say.sentence(heard.shown(why, WHY)), "error")
+        }
+        self.finder.blink()
+        self.says.set_text(say.fill("Saved as {1}", [path.basename(self.last)]))
+        self.look.show(self.o.show != none)
+        return none
+    }
+    proc show_last() {
+        alloc why := self.o.show(self.last)
+        return why == "" ? none : ui.message(self.win, "The photo cannot be shown", say.sentence(why), "error")
+    }
+
+    # --- what can be set ---
+
+    proc open_panel(on) {
+        self.panel.show(on)
+        if not on or self.cam == none { return none }
+        alloc cam := self.cam
+        cam.look(proc() { return self.cam == none or self.cam.link.p.stdout != cam.link.p.stdout ? none : self.fill_panel() })
+        return self.go_on()
+    }
+    proc fill_panel() {
+        self.waits := {}
+        alloc rows := []
+        alloc had := self.win.focused == none ? "" : self.win.focused.label()
+        for k in self.cam.knobs {
+            alloc name := k.name
+            alloc w := none
+            if str.ends_with(name, "-auto") {
+                w := ui.Check(NAMES[name], k.now == 1, proc(on) { return self.turn(name, on ? 1 : 0) })
+                append(rows, w)
+                continue
+            }
+            if name == "mains" and k.most < length(MAINS) and k.least == 0 {
+                w := ui.Choice(NAMES[name], MAINS[:k.most + 1], k.now, proc(at) { return self.turn(name, at) })
+            } else {
+                w := ui.set(ui.Slider(NAMES[name], k.least, k.most, k.now, proc(v) { return self.turn(name, v) }), {step: k.step})
+                alloc by_itself := self.cam.knob(f"{name}-auto")
+                if by_itself != none { w.enable(by_itself.now == 0) }
+            }
+            append(rows, ui.set(ui.Label(w.name), {color: "muted"}))
+            append(rows, w)
+        }
+        # say this
+        if length(rows) == 0 { append(rows, ui.paragraph("Nothing can be set on this camera.")) } else {
+            append(rows, ui.Button(say.meant("settings", "Reset"), proc() { return self.usual() }))
+        }
+        self.list.clear()
+        for r in rows {
+            self.list.add(r)
+            # the keyboard stays where it was
+            if r.focusable and r.label() == had { self.win.set_focus(r) }
+        }
+        return none
+    }
+    # A slider that is moved has many values in a second. Only the newest one counts while
+    # the camera is still busy with the one before.
+    proc turn(name, v) {
+        if self.cam == none { return none }
+        if has_key(self.waits, name) {
+            self.waits[name] := v
+            return none
+        }
+        self.waits[name] := none
+        self.cam.set(name, v, proc(ok) {
+            alloc next := has_key(self.waits, name) ? self.waits[name] : none
+            dict_delete(self.waits, name)
+            if next != none { return self.turn(name, next) }
+            # what depends on it can be moved now, or not any more
+            return str.ends_with(name, "-auto") ? self.open_panel(true) : none
+        })
+        return self.go_on()
+    }
+    proc usual() {
+        # what works by itself first: the camera takes nothing else meanwhile
+        alloc some := [k for k in self.cam.knobs if not str.ends_with(k.name, "-auto") and self.cam.knob(f"{k.name}-auto") == none] + [k for k in self.cam.knobs if str.ends_with(k.name, "-auto")]
+        proc next(i) {
+            if self.cam == none { return none }
+            if i == length(some) { return self.open_panel(true) }
+            return self.cam.set(some[i].name, some[i].usual, proc(ok) { return next(i + 1) })
+        }
+        next(0)
+        return self.go_on()
+    }
+
+    proc end() { return self.close() }
+}
