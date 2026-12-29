@@ -482,6 +482,10 @@ function omg_trace_line(file, line, name) {
     return '  File "' + omg_lookup_file(file) + '", line ' + line + ', in ' + name + '\n';
 }
 
+// Of many calls it shows this many of the outermost and as many of the
+// innermost, and says how many there are between them. As in the other runtimes.
+const OMG_TRACE_ENDS = 20;
+
 // `trail`: where an error that is raised again came from (see omg_trail_of).
 function omg_format_traceback(fullmsg, trail) {
     let out = 'Traceback (most recent call last):\n';
@@ -489,9 +493,15 @@ function omg_format_traceback(fullmsg, trail) {
         const first = omg_frame_stack[0];
         out += omg_trace_line(first.file_idx, first.line, '<top-level>');
     }
+    const rows = omg_depth + (trail ? 0 : 1);
     for (let i = 1; i < omg_depth; i++) {
         const f = omg_frame_stack[i];
-        out += omg_trace_line(f.file_idx, f.line, omg_frame_stack[i - 1].name);
+        if (i < OMG_TRACE_ENDS || i >= rows - OMG_TRACE_ENDS) {
+            out += omg_trace_line(f.file_idx, f.line, omg_frame_stack[i - 1].name);
+        } else if (i === OMG_TRACE_ENDS) {
+            const more = rows - 2 * OMG_TRACE_ENDS;
+            out += '  ... ' + more + (more === 1 ? ' more call' : ' more calls') + ' ...\n';
+        }
     }
     for (const at of trail || [[omg_file, omg_line, omg_frame_name(omg_depth)]]) out += omg_trace_line(at[0], at[1], at[2]);
     out += fullmsg;
