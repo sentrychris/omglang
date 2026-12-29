@@ -115,6 +115,17 @@ if [ "$KIND" != c ]; then
         bad "it builds for Windows, Linux and macOS" "$(cat other.log)"
     fi
 fi
+# A window that is drawn once, for which no screen is needed.
+cat > window.omg <<'OMG'
+;;;omg
+import "std/ui" as ui
+alloc win := ui.Window("Release")
+win.show(ui.set(ui.Column([ui.Label("It works"), ui.Button("Good")]), {pad: 16}))
+win.tick()
+ui.save_picture(win, "window.png")
+emit f"{win.w > 100} {win.h > 40} {file_exists("window.png")}"
+OMG
+same "a program with a window, and the fonts for it" "true true true" "$(OMG_SCALE=1 omg window.omg 2>&1 | tr -d '\r')"
 if omg examples/hello_world.omg >example.log 2>&1; then ok "examples/hello_world.omg runs"; else bad "examples/hello_world.omg runs" "$(cat example.log)"; fi
 
 # The rest is the same on every system, so it is enough where the tools

@@ -125,9 +125,14 @@ theme uses, light or dark. When the numbers change, call `redraw()` of the widge
 
 ## Give it away
 
-`omg --build shopping.omg shopping` makes one file of it, with the letters that it draws
-inside, and `--target windows-x64` one for Windows. (When that is started with a double click,
-an empty terminal opens beside the window.)
+`omg --build shopping.omg shopping` makes one file of it, and `--target windows-x64` one for
+Windows. (When that is started with a double click, an empty terminal opens beside the window.)
+
+Only the letters are not in that file. On another computer the program takes the fonts that are
+there, and looks a little different with them. To have it the same everywhere, put the folder
+`fonts` beside the program. It is in `bin/tools/draw/` where you installed OMG, and in
+`tools/draw/` of the repository. You may give these fonts to anybody, with their licences, which
+lie among them.
 
 `ui.save_picture(win, "shopping.png")` after `win.tick()` in place of `win.run()` draws the
 window into a file, without a screen. That is how the pictures on this page were made, and it
