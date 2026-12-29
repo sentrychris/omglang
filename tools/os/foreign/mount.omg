@@ -15,6 +15,7 @@ import "std/str" as str
 import "../../lang/say.omg" as lang
 import "../../unix/lib/cmd.omg" as cmd
 import "../../unix/lib/secret.omg" as hidden
+import "bitlocker.omg" as bitlocker
 import "change.omg" as change
 import "disk.omg" as disk
 import "ntfs.omg" as ntfs
@@ -204,19 +205,16 @@ class Writer {
     }
 }
 
-# What is on it is not worth a question: this says what would be asked. With `to_write` also whether
-# it could be changed. Nothing is changed here.
-proc look_at(d, path, to_write) {
+# What is on it is not worth a question: this says what would be asked.
+proc look_at(d, path) {
     alloc st := {says: none}
-    if to_write { d.put := proc(at, b) { return disk.refuse(30) } }
     alloc lock := opening.lock_of(d)
     if lock != none and not lock.is_open { st.says := lock.says } else {
         try {
-            alloc fs := opening.open(d, path, proc(says) {
+            emit about(opening.open(d, path, proc(says) {
                 st.says := says
                 panic("encrypted: it is not open")
-            })
-            emit to_write ? json.stringify({**json.parse(about(fs)), writes: fs.writes}) : about(fs)
+            }))
         } except e { if st.says == none { panic(disk.reason(e)) } }
     }
     if st.says == none { return none }
@@ -227,7 +225,7 @@ proc look_at(d, path, to_write) {
 
 # What the part without rights does, or all of it when there are none.
 proc look(what, d, path, rest, ask, ready, take) {
-    if what == "--look" { return look_at(d, path, length(rest) > 0) }
+    if what == "--look" { return look_at(d, path) }
     alloc fs := opening.open(d, path, ask)
     ready()
     if what == "--list" { list(fs, length(rest) > 0 ? rest[0] : "/") } else { copy(fs, rest[0], take) }
@@ -309,12 +307,20 @@ proc plain(path) {
     return bytes_to_string(out)
 }
 
-# {at, type, options} of where a disk is mounted, or none.
+# {at, type, options} of where a disk is mounted, or none. The system may know it by another name,
+# such as the one that a link leads to.
 proc mounted(path) {
     alloc found := none
+    alloc me := file_info(path, true)
+    alloc is_it := proc(name, type) {
+        if name == path { return true }
+        if name[:1] != "/" or str_find(type, ".omg") < 0 or me == none { return false }
+        alloc i := file_info(name, true)
+        return i != none and i.dev == me.dev and i.inode == me.inode
+    }
     for line in str.split_lines(file_read(file_open("/proc/mounts", "r"))) {
         alloc words := str.split(line, " ")
-        if length(words) > 3 and plain(words[0]) == path { found := {at: plain(words[1]), type: words[2], options: str.split(words[3], ",")} }
+        if length(words) > 3 and is_it(plain(words[0]), words[2]) { found := {at: plain(words[1]), type: words[2], options: str.split(words[3], ",")} }
     }
     return found
 }
@@ -325,25 +331,28 @@ proc _number(options, name) {
     return 0
 }
 
-# The files of a disk are there to be read, and are to be changed from now on. If that cannot be, all
-# stays as it is. Otherwise they go for a moment, which only works while nobody uses them, and this
-# gives where they were.
-proc change_over(o, path, was) {
+# The files of a disk are there to be read, and are to be changed from now on: whether that can be.
+proc may_change_over(o, was, dir) {
+    if dir != none and dir != was.at { panic(lang.of("This disk is in use already.")) }
     if was.type == "fuse.omg" { panic(lang.of("Files on this disk can only be read here.")) }
     if was.type != "fuse.omg-ntfs" or not ("ro" in was.options) { panic(lang.of("This disk is in use already.")) }
-    alloc p := process_start([myself(), "--read", path, f"{disk.size_of(path)}", "--look", "write"],
-        {stdin: "null", stdout: "pipe", stderr: "null", dir: "/", user: NOBODY, fds: {"3": file_open(path, "rb")}, env: speaks()})
-    alloc line := _line(p.stdout)
-    process_wait(p.process, -1)
-    if line == "" { panic(lang.of("the part that reads the disk has ended")) }
-    alloc said := json.parse(line)
-    if "locked" in said { panic(lang.of("Files on this disk can only be read here.")) }
-    if not said.writes { panic(said.notes[-1]) }
-    alloc u := process_start(["/bin/umount", was.at], {stdin: "null", stderr: "pipe"})
-    alloc why := _line(u.stderr)
-    if process_wait(u.process, -1) != 0 { panic(lang.of("Something still uses its files.")) }
     if o.owner == none { o.owner := [_number(was.options, "user_id="), _number(was.options, "group_id=")] }
-    return was.at
+    return none
+}
+
+# Program p, which has the disk now, will show its files. Those that are there go for a moment, which
+# only works while nobody uses them. If that cannot be, they stay as they are, and p ends.
+proc let_go(was, p, said) {
+    alloc why := said.writes ? "" : said.notes[-1]
+    if why == "" {
+        alloc u := process_start(["/bin/umount", was.at], {stdin: "null", stderr: "null"})
+        if process_wait(u.process, -1) != 0 { why := lang.of("Something still uses its files.") }
+    }
+    if why == "" { return none }
+    tcp_close(p.stdin)
+    process_wait(p.process, -1)
+    panic(why)
+    return none
 }
 
 proc on_omg_os() {
@@ -355,10 +364,9 @@ proc on_omg_os() {
 proc mount_at(o, path, dir) {
     alloc was := o.write ? mounted(path) : none
     if was != none {
-        if dir != none and dir != was.at { panic(lang.of("This disk is in use already.")) }
-        dir := change_over(o, path, was)
+        may_change_over(o, was, dir)
         # In /media it gets its name again.
-        if on_omg_os() and str.starts_with(dir, MEDIA + "/") { dir := none }
+        dir := on_omg_os() and str.starts_with(was.at, MEDIA + "/") ? none : was.at
     }
     alloc named := dir == none
     if named {
@@ -372,6 +380,7 @@ proc mount_at(o, path, dir) {
     alloc fds := {"3": file_open(path, "rb")}
     alloc locked := false                           # a stick can have a switch for that
     if o.write { try { fds["5"] := file_open(path, "rb+") } except e { locked := true } }
+    if locked and was != none { panic(lang.of("This disk is protected against writing.")) }
     alloc h := file_open("/dev/fuse", "rb+")
     fds["4"] := h
     alloc uid := o.owner == none ? "" : f"{o.owner[0]}:{o.owner[1]}"
@@ -379,6 +388,7 @@ proc mount_at(o, path, dir) {
     if user_ids().uid == 0 { how.user := NOBODY }
     alloc p := process_start([myself(), "--serve", path, f"{size}", uid, o.stay ? "tell" : "", has_key(fds, "5") ? "write" : ""], how)
     alloc said := opened(o, proc() { return _line(p.stdout) }, proc(line) { return tcp_write(p.stdin, line) })
+    if was != none { let_go(was, p, said) }
     alloc owner := o.owner ?? [0, 0]
     # OMG OS lets a volume go when everything is written. Linux waits for that when it knows that
     # there is a disk below, and then nobody else can mount that one.
@@ -436,7 +446,7 @@ proc answer_for(path, size, owner, tell, to_write) {
         return none
     }
     alloc writes := to_write and fs.writes
-    emit json.stringify({**json.parse(about(fs)), writes: writes, plain: ntfs.is_at(d)})
+    emit json.stringify({**json.parse(about(fs)), writes: writes, plain: fs.kind == "ntfs" and (ntfs.is_at(d) or bitlocker.is_at(d))})
     alloc line := stdin_readline()                  # when it is mounted, and where
     if line == false or line == "" { return none }
     alloc dir := json.parse(line).at
