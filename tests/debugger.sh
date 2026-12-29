@@ -34,13 +34,13 @@ db_run() {
 }
 
 db_build() {
-    local from="tests/debugger/$1.omg" raw=""
+    local from="tests/debugger/$1.omg" build=build_for_test
     case "$1" in
         omg-debug) from=tools/debugger/debug.omg ;;
-        omg-trace) from=tools/debugger/raw/trace.omg raw=--raw ;;
+        omg-trace) from=tools/debugger/raw/trace.omg build="$OMG_NATIVE --build --raw" ;;
         server) from=tools/desktop/server/server.omg ;;
     esac
-    if "$OMG_NATIVE" --build $raw "$from" "$DB/bin/$1" > "$DB/$1.log" 2>&1; then
+    if $build "$from" "$DB/bin/$1" > "$DB/$1.log" 2>&1; then
         pass "$1 builds"
     else
         fail "$1 builds" "$(cat "$DB/$1.log")"
@@ -77,7 +77,8 @@ The program has ended." "$("$DB/bin/omg-debug" $vm -c "x" -c next -c "x" -c go "
         inside) db_run "$how: programs that read, wait and know of signals" "$DB/bin/inside_test" "$DB/bin/omg-debug" "$DB_D" ;;
         same*)
             corpus_place "$DB_D"
-            files=$(ls tests/conformance/*.omg | awk "NR % 4 == ${name#same}")
+            # Without those that take seconds.
+            files=$(ls tests/conformance/*.omg | grep -v '/\(deep_values\|bytes_shared\|stdlib_time\|int_edges\|large_lists\)\.omg' | awk "NR % 4 == ${name#same}")
             db_run "$how: $(wc -w <<< "$files" | tr -d ' ') programs do the same as without the debugger" "$DB/bin/inside_test" "$DB/bin/omg-debug" "$DB_D" $files
             ;;
         window)

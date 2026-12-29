@@ -9,12 +9,18 @@ Runs a program in OMG and stops where you say, to show what is in its variables.
 PROGRAM is a source file, or one that was built with `omg --build --steps`. It
 stands before its first line then, and `(omg-debug)` waits for what you type.
 
+Here the program runs as machine code. With `--vm`, and always on systems other than
+Linux and OMG OS on x86-64, the bytecode interpreter runs it. That is slower, and works the same.
+PROGRAM can be a file from `omg --compile` there.
+
 - `-b`, `--break WHERE`: stop there: a line, `FILE:LINE` or the name of a proc, and with
   `if CONDITION` behind it only when that holds
 - `-c`, `--command WORDS`: do this before asking; may be given again
 - `--go`: do not stop at the first line
 - `--library`: `step` also goes into the standard library
-- `--pid NUMBER`: look at a program that runs already. It runs on when you leave
+- `--vm`: let the bytecode interpreter run the program. Then procs of the program can be called
+  while it stands, a variable can get any value, and a condition costs next to nothing
+- `--pid NUMBER`: look at a program that runs already. It runs on when you leave. Not with `--vm`
 - `--dir FOLDER`: the folder that the program starts in
 - `--output FILE`: build the program there and leave it, for one that looks for files beside
   itself
@@ -50,17 +56,20 @@ An empty line does the last step once more. Ctrl+C stops a program that runs.
 - A name or an expression shows its value: `basket`, `basket.items[0].price * 2`,
   `[x for x in xs if x > 3]`. `print` does the same with something that looks like a command
 - `total := 5` changes a variable, `set basket.count := 5` also a field or an item. It has to be
-  a number, `true`, `false`, `none`, or something that the program has already
+  a number, `true`, `false`, `none`, or something that the program has already. With `--vm` it
+  can be anything
 - `show total` prints it at each stop from then on, `hide 1` ends that
 - `where` shows the calls that led here, `up` and `down` go to another one of them
 - `list` shows the lines around
 
-Procs of the program cannot be called.
+Procs of the program can be called with `--vm` only: `basket.total()`. One that takes longer than ten
+seconds is ended.
 
 ## Examples
 
     omg-debug hello.omg
     omg-debug -b total -c go -c vars shop.omg basket.txt
+    omg-debug --vm -b "shop.omg:12 if basket.total() > 100" --go shop.omg
     omg-debug --pid 1234 ./server
 
 See also: [omg](omg.md), whose `--profile` says where the time goes, and

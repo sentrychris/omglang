@@ -8,6 +8,7 @@
 #   session    a program that runs is stopped, changed, taken hold of
 #   random     programs made at random, gone through line by line
 #   dap        what an editor says to the debugger
+#   vm-...     the same with the bytecode interpreter, and what only that has to do
 #   lsp        what an editor says to the language server
 #
 # So it is a test of the kernel as well: ptrace, sockets that programs
@@ -54,7 +55,7 @@ osd_while_it_talks() {
 
 osd_disk() {
     local name add=()
-    for name in cases session random dap; do
+    for name in cases session random dap inside; do
         "$OMG_NATIVE" --build "tests/debugger/${name}_test.omg" "$OSD_W/${name}_test" || return 1
         add+=(--add "$OSD_W/${name}_test=check/${name}_test")
     done
@@ -75,7 +76,7 @@ if osd_disk > "$OSD_W/build" 2>&1; then
         -drive "if=none,id=os,format=raw,file=$OSD_W/os.img" -device nvme,serial=os,drive=os < /dev/null > "$OSD_W/qemu" 2>&1
     assert_contains "the machine runs them and switches itself off" "all services have stopped" "$(tail -n 5 "$OSD_W/os.log" 2>&1)"
     assert_eq "no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]\|BUG:' "$OSD_W/os.log")"
-    for osd_name in command cases session random dap lsp; do
+    for osd_name in command cases session random dap vm-cases vm-inside vm-random lsp; do
         osd_said="$OSD_W/$osd_name.said"
         "$OMG_NATIVE" tools/os/image.omg get "$OSD_W/os.img" "check/said/$osd_name" "$osd_said" > /dev/null 2>&1 || : > "$osd_said"
         if [ "$osd_name" = command ]; then
