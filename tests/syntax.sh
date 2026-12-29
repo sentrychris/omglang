@@ -398,6 +398,18 @@ assert_eq "an error in --eval" "  1:10 | emit 1 + )" \
 assert_eq "an error in the REPL" "  hint: ':=' gives a variable a value, '==' compares" \
     "$(printf 'x = 1\n' | "$OMG_NATIVE" 2>&1 | tr -d '\r' | grep hint)"
 
+section "Syntax: hints for people who know another language"
+
+# In tests/fixtures/hints.txt what they write, and below it what they are told: behind
+# "hint:", or in parentheses behind a name that there is not.
+while IFS= read -r written && IFS= read -r told; do
+    printf ';;;omg\n%b\n' "$written" > "$TMPDIR_TEST/hint.omg"
+    said=$("$OMG_NATIVE" "$TMPDIR_TEST/hint.omg" 2>&1 | tr -d '\r' |
+        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-z]* (\(.*\))$/    \1/p' | head -n 1)
+    printf '%s\n%s\n' "$written" "$said"
+done < tests/fixtures/hints.txt > "$TMPDIR_TEST/hints.txt"
+assert_eq "each says how it is written here" "" "$(diff tests/fixtures/hints.txt "$TMPDIR_TEST/hints.txt")"
+
 section "Names that nothing declares"
 
 # The program does not begin, whatever runs or builds it, and all of them are shown.
