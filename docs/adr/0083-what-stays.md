@@ -56,7 +56,8 @@ Nothing is promised about these. Whoever uses them has to look at each new versi
    variable. A new builtin steps back behind a proc or class of the program with its name, as all do.
 2. **Nothing changes its meaning without a word.** A line may stop to compile, or raise where it did
    not. It may not go on and do something else. Where the meaning of a form has to change, there is a
-   version in between in which it is an error.
+   version in between in which it is an error. Only for how a value is shown there can be none: that changes once,
+   before 1.0 and in one version ([80](0080-operators-for-classes.md), [103](0103-texts-in-lists-are-in-quotes.md)).
 3. **What goes away is outdated first.** It keeps working, is marked with what to write in its
    place, and `omg --check` names each line that uses it. Before 1.0 it goes away with the next Y at
    the earliest, and what `std/` has marked goes away only with 1.0, all at once. From 1.0 on it stays
