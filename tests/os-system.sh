@@ -537,6 +537,16 @@ oss_keys volumedown volumedown
 oss_check softer "the volume keys of a USB keyboard change the volume"
 oss_check battery "the battery is in the bar"
 oss_check joined "she joins a wireless network, and the bar says so"
+oss_check settings "the page about logging in from others opens"
+oss_keys tab spc
+oss_check "who are you" "its switch asks for her password"
+oss_keys e n g i n e ret
+oss_check "sshd: " "and then others can log in"
+oss_keys shift-tab end tab spc
+oss_check "which name" "the computer can have another name"
+oss_keys k i t c h e n ret
+oss_check changed "which counts at once, without another password"
+oss_keys alt-f4
 oss_check folder "a folder of another computer opens and closes"
 for ((oss_i = 0; oss_i < OSS_TIMEOUT * 10; oss_i++)); do
     grep -q '^\[OMG-OS\] At rest' "$OSS_LOG" && break
@@ -559,8 +569,7 @@ assert_eq "the access point has seen both, and that it left" "is in, leaves, is 
     "$(sed -n 's/^[0-9a-f]* \(is in\|leaves\)$/\1/p' "$OSS_W/point" | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
 assert_eq "and nobody has treated the adapter badly" "" "$(grep complaint "$OSS_W/adapter")"
 exec 8>&-
-# SSH was off, and somebody inside has turned it on and told the firewall.
-oss_until "sshd: "
+# The firewall lets this in since she has turned the switch.
 sed -n "s/.*test: sshd: \([^ ]* [^ ]*\).*/[127.0.0.1]:$oss_ssh \1/p" "$OSS_LOG" | tr -d '\r' > "$OSS_W/known"
 printf '#!/bin/sh\necho engine\n' > "$OSS_W/password"
 chmod +x "$OSS_W/password"
@@ -580,6 +589,11 @@ fi
 oss_quit
 assert_eq "after the service has asked for it" "The power button was pressed: the computer is switched off" \
     "$(oss_file var/log/power.log | tr -d '\r' | sed -n 's/^.*\(The power button\)/\1/p')"
+assert_eq "its new name, for all who ask, and the rule that lets others in from the same network" "kitchen
+kitchen
+kitchen
+Others on the network find this computer as kitchen.local.
+  1  in allow tcp 22 from network" "$(oss_file check/changed | sed -E 's/  +(once|[0-9]+ times)$//')"
 assert_eq "in the folder of another computer she reads and writes, nobody else looks into it, and then it is gone" "omg-folder: from now on 127.0.0.1 is known by its ED25519 key.
 /net/127.0.0.1-ada
 written Here
