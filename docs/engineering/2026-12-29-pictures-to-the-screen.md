@@ -68,9 +68,82 @@ out of a dict is a byte list. In a window that costs less than what is won:
 sixty lines of text take half a millisecond more to draw, and the picture gets
 to the server 18 ms sooner at 1920x1080.
 
+On the same day the language got a type for byte lists, `Bytes` (L49). With it the compiler is
+certain, and those loops were written again. Another measurement, so with other numbers,
+the best of seven rounds in microseconds:
+
+| | Before | Pictures as bytes | And with the type |
+| --- | --- | --- | --- |
+| Fill 1920x1080 | 2153 | 365 | 369 |
+| Fill 1920x1080 with a colour that is seen through | 8532 | 7272 | 3518 |
+| Put a picture of 800x600 into another | 900 | 174 | 171 |
+| A rectangle of 300x100 with round corners | 33 | 9.9 | 9.4 |
+| A line of 77 letters | 25 | 32 | 33 |
+| A round shape, 180 across | 65 | 104 | 87 |
+| A picture with a clear edge, 300x300 | 473 | 606 | 450 |
+| A gradient, 600x400 | 1837 | 2131 | 1558 |
+
+Text and round shapes are still slower than they were: most of their pixels are neither
+empty nor full, and mixing one takes three loads and three stores where a number took one of each.
+The machine is not quiet; differences of a tenth say nothing.
+
+## Shared memory
+
+A picture of 3840x2160 has 33 MB, and the server still spent 25 ms on it. It came
+through a socket, went into a list of what was received, and from there into the
+picture of the window, into that of the screen, and then into the memory of the
+graphics card. Memory that both see (MIT-SHM,
+[ADR 47](../adr/0047-pictures-in-shared-memory.md)) saves the first two. The same
+measurement again, the versions with and without it taking turns:
+
+| Whole pictures in a second | Through the socket | In shared memory |
+| --- | --- | --- |
+| 1920x1080, straight | 319 | 487 |
+| 1920x1080, drawn | 236 | 573 |
+| 3840x2160, straight | 41 | 44 |
+| 3840x2160, drawn | 35 | 50 |
+
+What one picture costs at 3840x2160, in ms of processor time:
+
+| | Through the socket | In shared memory |
+| --- | --- | --- |
+| The program, straight | 7.9 to 8.2 | 5.4 to 5.5 |
+| The program, drawn | 11.4 to 11.7 | 3.8 |
+| The server | 24.1 to 25.8 | 16.2 to 18.6 |
+
+## A film
+
+[`benchmarks/desktop/film.omg`](../../benchmarks/desktop/film.omg) is the film player as it
+is, on all of the screen, and counts the pictures that were shown in four or six seconds. The
+films are test pictures from ffmpeg (`testsrc2`, H.264), without sound. The decoder, the
+window and the server share the four processors.
+
+Pictures shown in a second at 3840x2160, the best of three runs (two for the last two films),
+the three versions taking turns:
+
+| Film | Before all of this | Pictures as bytes | And shared memory, and help |
+| --- | --- | --- | --- |
+| 1920x1080, 24 a second | 9.5 | 12 | 24, all of them |
+| 1920x1080, 30 a second | 9.7 | 13 | 30, all of them |
+| 1920x1080, 60 a second | 9.8 | 12 | 25 |
+| 3840x2160, 24 a second | 10 | 13 | 16 |
+
+On a screen of 1920x1080 all pictures of the first two were shown before, too.
+
+Shared memory alone was not enough: the film with 24 pictures still showed 13 a second. Each
+one has to be enlarged and to get the colours of a screen, and that took
+one processor 42 ms at 3840x2160. Two things changed:
+
+- A picture that is shown exactly twice as large has a loop of its own. It works out the
+  colours of each row once, not for every row of the screen: 24 ms in place of 42.
+- Up to three more processes do part of the rows ([painters.omg](../../tools/apps/films/painters.omg)).
+
 ## What follows
 
-A picture of 3840x2160 has 33 MB, and the server still spends 25 ms on it. It
-comes through a socket, goes into a list of what was received, from there into
-the picture of the window, into that of the screen, and then into the memory of
-the graphics card. Memory that both see (MIT-SHM) saves the first two.
+- A film that is itself 3840x2160 (G59 in the backlog). Decoding it, with nothing else to do, gives
+  31 pictures a second on all four processors, and 12 MB for each go through a pipe.
+- The server needs 19 ms for a picture of this size. It compares it with the last one, so
+  that only what changed goes to the graphics card.
+- Programs that open their window with `window_open`, without the toolkit, still send
+  their pictures through the socket.
+- Nobody has seen any of this on a real screen of that size.

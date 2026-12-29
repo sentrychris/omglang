@@ -51,8 +51,13 @@ console disk. It does not exercise account creation.
   as slow. Layers (`layer.omg`), pages of PDF documents (`tools/pdf/sheet.omg`)
   and the browser's glass are lists of numbers 0xAARRGGBB still, because they
   can be seen through. `canvas.of_numbers` makes a picture out of one.
+- The picture of a large window lies in memory that the window server reads
+  (`tools/ui/xwindow.omg`, [ADR 47](../adr/0047-pictures-in-shared-memory.md)). Call
+  `host.ready()` before you draw into it in a new place, or the server may take
+  a half drawn one. Do not keep `pic.px` in a variable over a `host.draw`.
 - `benchmarks/desktop/run.sh` counts the whole pictures that reach the screen
-  in a second. Run it before and after a change to that way.
+  in a second, and with `FILM=...` those of a film. Run it before and after a
+  change to that way.
 - `tools/ui/gallery` shows every widget. `ui_test FOLDER --random SEED STEPS`
   hunts for those that forget to draw themselves anew.
 - Slow work in a window runs in a second copy of the program (`--work`, or a
