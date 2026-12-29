@@ -8,7 +8,7 @@ those of OpenSSH, so what people know and what they have in `~/.ssh` works here 
 | `ssh` | a shell or a command on another computer, forwarded ports |
 | `scp` | copies files to it, from it, or between two others |
 | `sftp` | looks around over there and copies, with commands or from a file |
-| `ssh-keygen` | makes keys, changes their passwords, looks after `known_hosts` |
+| `ssh-keygen` | makes keys, changes their passwords, looks after `known_hosts`, signs files and checks signatures |
 | `ssh-copy-id` | puts a key on another computer |
 | `sshd` | lets others in; a service that is off until somebody turns it on |
 | `sftp-server` | the files for `scp` and `sftp`; `sshd` starts it |
@@ -112,13 +112,17 @@ for the finished program on every processor, nobody has measured.
 
 - **No outsider has reviewed the cryptography.** The numbers of the RFCs come out right and
   OpenSSH understands it, which does not show that it has no weakness.
+- `ssh-keygen -Y` writes the same bytes as OpenSSH 9.6 and took the same decisions in 40 calls
+  made to fail. It says in words of its own why something is refused, and `-U` (a key that is
+  with an agent) is not there.
 - Tried against OpenSSH 9.6 and 10.6, Dropbear 2022.83, PuTTY 0.81, TinySSH and asyncssh 2.25
   on Linux, and inside OMG OS in QEMU. Not tried: routers and switches, slow or lossy
   networks, real hardware.
 - Not there: an agent for keys (`ssh-agent`, `-A`), certificates, keys on security sticks,
   forwarding of X11 and local sockets, one connection for several programs
   (`ControlMaster`), `Match` in `sshd_config`, compression, and `scp`'s old protocol.
-- RSA and ECDSA keys of your own cannot be used to log in from here.
+- RSA and ECDSA keys of your own cannot be used to log in from here, nor to sign files.
+  Signatures that others have made with them are checked.
 - Signatures, the server's and yours, are Ed25519, RSA or ECDSA: they would not hold against
   a quantum computer, which can only matter once there is one.
 - About 35 MB/s on a computer where OpenSSH does more than 100.

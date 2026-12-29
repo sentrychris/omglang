@@ -1,19 +1,24 @@
 ;;;omg
 
 # ssh-keygen: makes a key for logging in, and shows and changes keys and the list
-# of known computers.
+# of known computers. With -Y it signs files and checks signatures, as git asks it to.
 
 import "../unix/lib/cmd.omg" as cmd
 import "lib/client.omg" as client
 import "lib/keys.omg" as keys
+import "../lib/digests.omg" as digests
+import "lib/authorized.omg" as authorized
 import "lib/known.omg" as known
+import "lib/signed.omg" as signed
 import "lib/terminal.omg" as terminal
+import "lib/wire.omg" as wire
 
-cmd.st.usage := "[-q] [-t ed25519] [-f FILE] [-N PASSWORD] [-C COMMENT]\n       ssh-keygen -y [-f FILE] [-P PASSWORD]          the public key of a key\n       ssh-keygen -l [-f FILE]                        what people compare\n       ssh-keygen -p [-f FILE] [-P OLD] [-N NEW]      another password\n       ssh-keygen -c [-f FILE] [-C COMMENT]           another comment\n       ssh-keygen -F HOST | -R HOST [-f FILE]         look for a computer, or forget it\n       ssh-keygen -A [-f DIR]                         the keys of this computer"
+cmd.st.usage := "[-q] [-t ed25519] [-f FILE] [-N PASSWORD] [-C COMMENT]\n       ssh-keygen -y [-f FILE] [-P PASSWORD]          the public key of a key\n       ssh-keygen -l [-f FILE]                        what people compare\n       ssh-keygen -p [-f FILE] [-P OLD] [-N NEW]      another password\n       ssh-keygen -c [-f FILE] [-C COMMENT]           another comment\n       ssh-keygen -F HOST | -R HOST [-f FILE]         look for a computer, or forget it\n       ssh-keygen -A [-f DIR]                         the keys of this computer\n       ssh-keygen -Y sign -f KEY -n NAMESPACE [-O hashalg=sha256] [FILE...]\n       ssh-keygen -Y verify -f SIGNERS -I NAME -n NAMESPACE -s SIGNATURE [-r REVOKED] [-O OPTION] < FILE\n       ssh-keygen -Y find-principals -f SIGNERS -s SIGNATURE [-O OPTION]\n       ssh-keygen -Y match-principals -f SIGNERS -I NAME\n       ssh-keygen -Y check-novalidate -n NAMESPACE -s SIGNATURE < FILE"
 
 proc main() {
-    alloc o := cmd.options("qt:f:N:C:yP:lpcF:R:HAb:a:v|h", {help: "h"})
+    alloc o := cmd.options("qt:f:N:C:yP:lpcF:R:HAb:a:vY:n:s:I:O:r:U|h", {help: "h"})
     if o.h > 0 { cmd.help() }
+    if o.Y != none { return with_signatures(o) }
     if length(o.rest) > 0 { cmd.bad_usage(f"what is {o.rest[0]} for?") }
     alloc who := client.me()
     if o.F != none { return look_for(o, who) }
@@ -214,6 +219,143 @@ proc forget(o, who) {
     put(file + ".old", text, 0o600)
     replace(file, list_join(keep, "\n"))
     if o.q == 0 { cmd.line(f"{file} is without {o.R} now, and {file}.old is what it was") }
+    return none
+}
+
+# --- signatures ---------------------------------------------------------------------------
+
+# What git and others read are the names after -Y, the first word "Good" and the exit codes.
+proc with_signatures(o) {
+    alloc needs := {sign: "nf", verify: "nsIf", "find-principals": "sf", "match-principals": "If", "check-novalidate": "ns"}
+    alloc names := {n: "what it is for (-n)", s: "a file with the signature (-s)", I: "a name (-I)", f: o.Y == "sign" ? "a key (-f)" : "a file of allowed signers (-f)"}
+    if not has_key(needs, o.Y) { cmd.bad_usage(f"-Y {o.Y} is not known") }
+    for c in needs[o.Y] { if (o[c] ?? "") == "" { cmd.bad_usage(f"-Y {o.Y} needs {names[c]}") } }
+    if o.Y != "sign" and length(o.rest) > 0 { cmd.bad_usage(f"what is {o.rest[0]} for?") }
+    alloc how := {hash: "sha512", now: time_ms(), key: false}
+    for [letter, value] in o.given {
+        if letter != "O" { continue }
+        if value[:8] == "hashalg=" and o.Y == "sign" {
+            how.hash := value[8:]
+            if not (how.hash in signed.SUMS) { cmd.fail(f"the sum {how.hash} cannot be signed here, only {list_join(signed.SUMS, " and ")}") }
+        } elif value[:12] == "verify-time=" and o.Y != "sign" {
+            how.now := authorized.moment(value[12:], true)
+            if how.now == none { cmd.fail(f"{value[12:]} is no time, those look like 20301231 or 20301231235959") }
+        } elif value == "print-pubkey" and o.Y != "sign" {
+            how.key := true
+        } else {
+            cmd.bad_usage(f"-O {value} is not known with -Y {o.Y}")
+        }
+    }
+    if o.Y == "sign" { return sign_all(o, how) }
+    if o.Y == "match-principals" { return names_that_fit(o, how) }
+    # As others do it, there is one more line on the output when it is none.
+    alloc refuse := proc(why) {
+        cmd.warn(why)
+        if o.Y != "find-principals" { cmd.line("Could not verify signature.") }
+        cmd.finish(255)
+    }
+    alloc s := none
+    try { s := signed.read(read_file(o.s)) } except e { refuse(f"{o.s}: {cmd.why(e)}") }
+    if o.Y == "find-principals" {
+        alloc found := signers_of(o, how, s.blob, refuse)
+        for e in found { for name in wire.split(e.names) { cmd.line(name) } }
+        if length(found) == 0 {
+            # `git` writes this into messages of commits, where it should be the same everywhere
+            cmd.flush()
+            cmd.to_stderr("No principal matched.\n")
+            cmd.finish(255)
+        }
+        return none
+    }
+    alloc sum := sum_of_file("-", s.hash)                        # first, as whoever writes it may not expect us to go
+    if s.space != o.n { refuse(f"this is a signature for {wire.harmless(s.space)}, not for {o.n}") }
+    if not signed.is_right(s, sum) { refuse("the signature does not belong to this text") }
+    alloc whom := ""
+    if o.Y == "verify" {
+        if o.r != none {
+            alloc gone := true
+            try { gone := signed.is_revoked(bytes_of(o.r), s.blob) } except e { refuse(f"{o.r}: {cmd.why(e)}") }
+            if gone { refuse("this key has been revoked") }
+        }
+        if length([1 for e in signers_of(o, how, s.blob, refuse) if signed.is_for(e, o.n) and signed.is_named(e, o.I)]) == 0 {
+            refuse(f"{o.I} does not sign with this key, says {o.f}")
+        }
+        whom := f"for {o.I} "
+    }
+    if o.q == 0 { cmd.line(f"Good \"{wire.harmless(o.n)}\" signature {whom}with {keys.describe(s.blob)[0]} key {keys.fingerprint(s.blob)}") }
+    if how.key { cmd.line(keys.line(s.blob, "")) }
+    return none
+}
+
+# The entries of a list that count for a key, or for all with none.
+proc signers_of(o, how, blob, refuse) {
+    try { return signed.signers(read_file(o.f), o.f, how.now, blob, cmd.warn) } except e { refuse(f"{o.f}: {cmd.why(e)}") }
+}
+
+proc names_that_fit(o, how) {
+    alloc any := false
+    for e in signers_of(o, how, none, cmd.fail) {
+        if not signed.is_named(e, o.I) { continue }
+        any := true
+        cmd.line(e.names)
+    }
+    if not any { cmd.fail(f"{o.I} is not in the list") }
+    return none
+}
+
+proc sum_of_file(file, hash) {
+    alloc h := file == "-" ? cmd.stdin() : file_open(file, "rb")
+    alloc sum := digests.of(hash)
+    try {
+        loop true {
+            alloc b := cmd.piece(h)
+            if length(b) == 0 { break }
+            sum.add(b, 0, length(b))
+        }
+    } finally { cmd.close(h) }
+    return sum.end()
+}
+
+proc bytes_of(file) {
+    alloc h := file_open(file, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
+
+# The key to sign with. A file with the public half stands for the other one beside it.
+proc key_to_sign_with(o) {
+    alloc file := o.f
+    alloc wanted := none
+    if o.U > 0 { cmd.fail("no program that keeps keys (ssh-agent) is known here, give the file with the key") }
+    if not file_exists(file) { cmd.fail(f"{file}: there is no such file") }
+    if str_find(read(file), "PRIVATE KEY-----") < 0 {
+        for line in known.lines(read(file)) { if wanted == none { wanted := keys.of_line(line) } }
+        if wanted == none { cmd.fail(f"{file}: there is no key in this file") }
+        alloc other := file[length(file) - 4:] == ".pub" ? file[:length(file) - 4] : ""
+        if other == "" or not file_exists(other) { cmd.fail(f"{file} is a public key, and the one that signs is not beside it") }
+        file := other
+    }
+    alloc k := opened(file, o.P)
+    if wanted != none and k.blob() != wanted.blob { cmd.fail(f"{file} is not the key that belongs to {o.f}") }
+    return k
+}
+
+proc sign_all(o, how) {
+    alloc k := key_to_sign_with(o)
+    for file in length(o.rest) == 0 ? ["-"] : o.rest {
+        alloc text := ""
+        try { text := signed.make(k, o.n, how.hash, sum_of_file(file, how.hash)) } except e { cmd.fail(f"{file}: {cmd.why(e)}") }
+        if file == "-" {
+            cmd.put(text)
+            continue
+        }
+        alloc to := file + ".sig"
+        if file_exists(to) {
+            alloc a := asked(f"{to} is there already. Replace it (yes or no)? ", false)
+            if known.str_lower(a) != "yes" and known.str_lower(a) != "y" { cmd.fail(f"{to} stays as it is") }
+        }
+        try { put(to, text, 0o644) } except e { cmd.fail(f"{to}: {cmd.why(e)}") }
+        if o.q == 0 { cmd.to_stderr(f"The signature is in {to}\n") }
+    }
     return none
 }
 

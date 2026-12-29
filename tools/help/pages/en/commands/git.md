@@ -53,7 +53,22 @@ To take something back:
 Settings are in `~/.gitconfig` and in `.git/config` of each repository. In
 `.gitignore` are the names of files that are not to be kept.
 
-Commits cannot be signed, and signatures are not checked.
+A signature shows that a commit or a tag is from you. With the key that you log in with
+([ssh-keygen](ssh-keygen.md) makes one):
+
+    git config --global gpg.format ssh
+    git config --global user.signingKey ~/.ssh/id_ed25519.pub
+    git commit -S -m "Signed"       # or for all: git config --global commit.gpgSign true
+    git tag -s v1 -m "The first"
+
+To check those of others, write a line for each of them into a file, with their address and
+their public key, and say where it is:
+
+    git config --global gpg.ssh.allowedSignersFile ~/.ssh/signers
+    git log --show-signature
+    git verify-tag v1
+
+Without `gpg.format` the program `gpg` signs and checks.
 
 See also [diff](diff.md), [patch](patch.md) and [vi](vi.md), which git opens for a
 message when you give none.
