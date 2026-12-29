@@ -131,17 +131,24 @@ larger changes are listed; the pull requests have the rest.
 - An imported file, or an import, can be called `args` without taking the program's arguments away.
 - `iconv` knows its long options, `git COMMAND -h` works outside of a repository, and `omg --fmt` leaves a
   comment under the one that it goes on with.
-
-## 0.3.1 (2026-12-30)
-
-**Everybody who has 0.2.0 or 0.3.0 should take this version.** It repairs a fault in how data is
-checked, in all of the ways in which OMG runs a program. A program that was built with an older version
-has the fault inside: build it again with this one.
-
-For the language nothing else is new, but that very long programs can be built for 64-bit ARM. OMG OS and its programs in
-this version have everything that is named below, and more repairs of their security (K65).
-What it was tried on, and where to begin, is as [for 0.3.0](CHANGELOG.md#030-2026-12-29).
-
+- G63. A word processor, `omg-writer`: text with styles, lists, tables, pictures, notes, headers,
+  columns and pages, with undo, printing and PDF. It opens and saves `.docx` and `.odt`; what a
+  document has and it cannot keep (comments, suggested changes, drawings, charts, formulas) it
+  names when it opens the file and again before it saves. Macros are neither run nor kept
+  ([guide](tools/apps/writer/README.md), [ADR 55](docs/adr/0055-a-word-processor.md)). Its pages were
+  compared with those of LibreOffice over 3,033 of its test documents: 95 of 100 have as many. No file of
+  it has been opened in Word.
+  - Carlito and Caladea come with it, fonts as wide as Calibri and Cambria (3 MB).
+- G64. A calendar and an address book ([guide](tools/calendar/README.md)): the windows Calendar (month,
+  week, day, list) and Contacts, and the command `omg-agenda`. Events repeat, in the time zones of other
+  places too, and one time, the later ones or all can be changed. Reminders come as messages of the
+  desktop, also while no window is open, and the month of the clock in the bar shows what there is.
+  Files with `.ics` and `.vcf` are read and written, and calendars published on the web can be
+  subscribed to. Both keep in step with servers over CalDAV and CardDAV and work without a network: a
+  change on both sides is joined field by field
+  ([ADR 56](docs/adr/0056-calendars-are-files-that-programs-share.md)). Mail finds addresses in the same
+  address books, and invitations go through both programs. Google and Microsoft cannot be kept in step
+  with, and no account of a real provider has been tried.
 - G60. A mail program: `omg-mail` with a window and `mail` for the terminal. It reads and
   sends over IMAP and SMTP, always encrypted, works without a connection and catches up later,
   finds the servers of an address, shows threads, and answers invitations. A mail that is
