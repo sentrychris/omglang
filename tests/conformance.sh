@@ -64,6 +64,15 @@ conf_run() {
     esac
 }
 
+# The interpreter and JavaScript have no coroutines so far, and say so.
+lacks_coroutines() {
+    case "$1" in
+        vm|js) ;;
+        run) [ "$(omg_default_target)" = c ] || return 1 ;;
+        *) return 1 ;;
+    esac
+}
+
 # corpus BACKEND LABEL: the whole corpus on one backend, several
 # programs at a time. (The C compiler takes seconds over each.)
 corpus() {
@@ -72,6 +81,12 @@ corpus() {
 }
 corpus_program() {
     CONF_DIR="$TMPDIR_TEST"
+    if [[ "$1" == */coroutine* ]] && lacks_coroutines "$CORPUS_BACKEND"; then
+        conf_run "$CORPUS_BACKEND" "$1"
+        assert_contains "no coroutines yet, and it says so: $(basename "$1" .omg) ($CORPUS_LABEL)" \
+            "RuntimeError: coroutines are not here yet" "$(tail -n 1 "$CONF_DIR/err")"
+        return
+    fi
     conformance_program "$CORPUS_BACKEND" "$CORPUS_LABEL" "$1"
 }
 
