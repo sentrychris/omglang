@@ -40,3 +40,4 @@ L([1, 2, 3].toString(), String([1, [2, 3]]), [] + "", [null] + "", [undefined, 1
 function Fn(a, b) { this.a = a } Fn.prototype.get = function () { return this.a }; var bound = Fn.prototype.get.bind({ a: 5 }); L(new Fn(3).get(), bound(), Fn.length, Fn.name, bound.name, (function () { }).name, (() => { }).name, Fn.call({}, 1), typeof Fn.apply);
 var nf = new Function("a", "b", "return a * b"); L(nf(3, 4), eval("1 + 2"), eval("var ev = 5; ev * 2"), typeof ev, new Boolean(false) ? 1 : 2, Boolean(""), !!"0");
 L(Reflect.ownKeys({ a: 1, b: 2 }), Reflect.has({ a: 1 }, "a"), Reflect.get({ a: 5 }, "a"), Reflect.apply(Math.max, null, [1, 2]), Reflect.construct(Date, [0]) instanceof Date, typeof globalThis);
+var long = new Array(20001), longer = []; longer.length = 30000; L(long.length, longer.length, new Array(10002).join("x").length, [...Array(12000).keys()].splice(3, 11000).length);
