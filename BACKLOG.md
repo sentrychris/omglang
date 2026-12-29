@@ -110,9 +110,7 @@ server, types and clicks, and compares pictures.
 
 ## Installing
 
-| Item | Size | State | What, and when it is done |
-| ---- | ---- | ----- | ------------------------- |
-| I13 | S | open | **Pictures in sources.** A source has the icon of each program, so that Software shows it before it is installed. Now all of them look the same until then |
+Only I9 is open, and needs a person (above).
 
 ## Tests and tooling
 
