@@ -1,4 +1,4 @@
-<!-- Translated from English page 79096dbc. -->
+<!-- Translated from English page 72336665. -->
 
 # Tarama
 
@@ -28,6 +28,16 @@ Bunu adı yazdığınız yerde seçersiniz.
 
 `Escape` tarayıcıyı durdurur. Tarama yapılmıyorken pencereyi kapatır, kaydetmediğiniz sayfalar varsa önce sorar.
 
+## Sözcükler
+
+“Sözcükler aranabilsin” işaretlidir. Her sayfanın sözcükleri sayfa tarandıktan sonra okunur ve
+PDF’ye, kimsenin görmediği bir yere kaydedilir. Böylece mektubu sonra içinde yazanlarla
+bulabilir, ondan kopyalayabilir ve sesli okutabilirsiniz. Tarayıcıda ters duran bir sayfa
+döndürülür.
+
+Bu, bilgisayarınızda olur. Hiçbir yere hiçbir şey gönderilmez. El yazısı okunmaz, JPEG ve PNG
+resimlerinde de sözcükler için yer yoktur.
+
 ## Kopyalar
 
 “Yazdır…” veya `Ctrl+P`, sayfaları [yazdıran](print.md) pencereye verir. Yazıcıyı ve kaç kopya olacağını orada
@@ -53,3 +63,4 @@ sürücüsüne ihtiyaç duyanlar çalışmaz.
 - USB kablosunda ortaya çıkması birkaç saniye sürebilir
 
 Terminalde [scan](../commands/scan.md) ve [scanners](../commands/scanners.md) komutları vardır.
+[ocr](../commands/ocr.md) elinizde zaten olan resimleri okur.

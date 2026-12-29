@@ -1,4 +1,4 @@
-<!-- Translated from English page 0f64cedc. -->
+<!-- Translated from English page ea59f828. -->
 
 # Sehen, Hören und Hände
 
@@ -47,6 +47,13 @@ OMG OS nach Ihrem Namen fragt.
 - `F7`: eine Schreibmarke auf der Seite, die mit den Pfeiltasten durch den Text geht
 - `H`, `Shift+H`, `1` bis `6`: mit der Schreibmarke, zur nächsten Überschrift, zu der davor,
   zur nächsten dieser Ebene
+
+### Briefe auf Papier
+
+Mit einem Scanner liest der Computer Ihnen einen Brief vor. Öffnen Sie
+[Scannen](../programs/scan.md), scannen Sie die Seite und gehen Sie mit `Tab` zu ihr: Der
+Bildschirmleser sagt, was darauf steht. In [Dokumente](../programs/documents.md) tut er dasselbe
+mit PDF-Dateien, die nur aus Bildern bestehen.
 
 ## Ohne Maus
 
