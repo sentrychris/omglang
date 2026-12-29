@@ -30,12 +30,13 @@ Nothing of git's source or tests is in this repository.
 | [`difference.omg`](difference.omg), [`patch.omg`](patch.omg), [`combined.omg`](combined.omg), [`merges.omg`](merges.omg), [`three.omg`](three.omg) | showing changes, those of merges too |
 | [`pretty.omg`](pretty.omg), [`graph.omg`](graph.omg), [`dates.omg`](dates.omg) | how a commit is printed |
 | [`merging.omg`](merging.omg), [`sequence.omg`](sequence.omg), [`steps.omg`](steps.omg) | merging; rebase and cherry-pick, which stop and go on |
+| [`signing.omg`](signing.omg), [`titles.omg`](titles.omg) | signatures of commits and tags; what a merge says about itself |
 | [`talk.omg`](talk.omg), [`web.omg`](web.omg), [`serving.omg`](serving.omg), [`receiving.omg`](receiving.omg), [`sending.omg`](sending.omg), [`fetching.omg`](fetching.omg) | other computers: over ssh, http, https and folders; both sides |
 | [`importing.omg`](importing.omg), [`exporting.omg`](exporting.omg), [`mails.omg`](mails.omg), [`applying.omg`](applying.omg) | streams, mails and patches |
 
 ## How it was compared
 
-`tests/run.sh git` plays 60 scripts with about 700 lines and compares what
+`tests/run.sh git` plays 67 scripts with about 730 lines and compares what
 is printed and what is left behind with what git 2.43.0 did. `NAME.differs`
 beside a script is where ours says something else on purpose.
 
@@ -47,12 +48,29 @@ rebases, 300 rounds of random work after which both repositories were the same
 byte for byte as `fast-export` writes them. Two mistakes in ten are easy to miss
 this way; what nobody has done yet is daily work with it over weeks.
 
+## Signatures
+
+[`signing.omg`](signing.omg) hands commits and tags to another program and reads
+what it answers: `gpg`, `gpgsm`, or `ssh-keygen` with `gpg.format = ssh`. The last
+one is [here](../ssh/README.md), so nothing has to be installed for it. Everything
+that makes a commit goes by `-S` and `commit.gpgSign`, a rebase also when it goes on
+later. `verify-commit`, `verify-tag`, `tag -v`, `log --show-signature`, `%G?`
+and its relatives and `merge --verify-signatures` check.
+
+It was compared with git 2.43 with keys of `ssh` and OpenSSH 9.6, with GnuPG 2.4,
+and with a made-up `gpg` that answers what a real one says rarely: a key that is
+too old, a revoked one, two signatures at once. Three things are different:
+
+- A tag that cannot be signed is not made. git 2.43 makes one without a signature
+  when it was `ssh-keygen` that failed.
+- `git log` goes on after a commit with a signature of a kind that nobody knows.
+- `fast-export` finds signatures of all three kinds in tags, not only those of `gpg`.
+
 ## What is not there
 
-- **Signatures.** Commits and tags are not signed, and signatures are not
-  checked. `verify-commit` and `verify-tag` say so. The settings that ask
-  for it (`commit.gpgSign`, `merge.verifySignatures`, `log.showSignature` and
-  the like) are ignored. Do not rely on them.
+- **Signatures with an agent.** `user.signingKey = key::...` and
+  `gpg.ssh.defaultKeyCommand` hand a key to `ssh-keygen -U`, which only
+  OpenSSH's has: ours knows no agent.
 - **Commands:** `bugreport`, `commit-graph`, `daemon`, `diagnose`, `fetch-pack`,
   `filter-branch`, `fsmonitor`, `http-push`, `imap-send`, `instaweb`,
   `merge-index`, `merge-one-file`, `multi-pack-index`, `pack-redundant`,
