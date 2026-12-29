@@ -86,6 +86,8 @@ It works with ext4, ext3 and ext2, whatever their settings, but not with quotas,
 
 The journal of the disk is used as Linux does it ([decision 52](../../../docs/adr/0052-writing-to-disks-of-linux.md)). So if the power fails, a disk is in order the next time, here and on Linux: what is missing is at most what was written in the last second, or ten seconds with changes all the time, and nothing that a program has made sure of (`fsync`). If a Linux was not shut down, its journal is finished here with the first change. When that cannot be done for sure, and always with ext2, which has no journal, Linux has to check the disk first.
 
+It also works on volumes of LVM, as installers of Linux make them, also inside of a LUKS that the kernel knows. When several have files they are changed all at once, and something can only be copied from one to another, not renamed. What LVM has written about its volumes is never changed. A volume is only read when there is a snapshot of it, when several computers use the group or another one owns it (`system_id`), or when the list has something in it that is not known here.
+
 What cannot be done there: pipes, sockets and devices, changing the mode of a file with a list of rights (ACL), and changing anything in directories that Linux has encrypted, or in which large and small letters are the same. What is new gets no ACL and no label of SELinux.
 
 ## How it works
@@ -103,7 +105,7 @@ What cannot be done there: pipes, sockets and devices, changing the mode of a fi
 | [`ntfs_bits.omg`](ntfs_bits.omg), [`ntfs_tree.omg`](ntfs_tree.omg), [`ntfs_rights.omg`](ntfs_rights.omg) | Which clusters are free, the sorted names of directories, and who may do what with a new file |
 | [`ext4_write.omg`](ext4_write.omg) | Changes ext4 and the older two. What it stands on: [`ext4_space.omg`](ext4_space.omg) (what is in use, and how changes get to the disk), [`ext4_files.omg`](ext4_files.omg), [`ext4_dirs.omg`](ext4_dirs.omg), [`ext4_log.omg`](ext4_log.omg) (the journal), [`ext4_hash.omg`](ext4_hash.omg) (how names in large directories are sorted) |
 | [`fat.omg`](fat.omg) | Reads FAT and exFAT |
-| [`bitlocker.omg`](bitlocker.omg), [`luks.omg`](luks.omg), [`lvm.omg`](lvm.omg) | Make a disk out of what is inside of one. The first can also write |
+| [`bitlocker.omg`](bitlocker.omg), [`luks.omg`](luks.omg), [`lvm.omg`](lvm.omg) | Make a disk out of what is inside of one. The first and the last can also write |
 | [`open.omg`](open.omg) | Finds out what is on a disk, and what is in that, and asks for a key |
 | [`disk.omg`](disk.omg) | Reads pieces of a disk, never beyond its end, and keeps the last ones. Numbers and checksums |
 
@@ -154,7 +156,7 @@ None of these came from a computer that somebody works with.
 
 ## Not there yet
 
-- Writing to btrfs and XFS, and to anything in LVM or in a LUKS that the kernel does not know. Files can go the other way on a stick with exFAT.
+- Writing to btrfs and XFS, and to anything in a LUKS that the kernel does not know. Files can go the other way on a stick with exFAT.
 - BitLocker with a key that only the chip of the computer has (TPM), without a recovery key. The chip gives it only to the Windows that it was made for.
 - LUKS with other ciphers than AES, with a file for a key, or with its header on another disk. LVM with volumes on several disks, thin ones, snapshots and RAID.
 - btrfs with files spread over several disks (RAID0, 10, 5, 6). After a crash, what programs had saved in the last half minute (the tree that Linux calls the log) is missing, and it says so.
