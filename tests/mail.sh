@@ -94,12 +94,12 @@ ml_with mood-strip "--without STARTTLS" "$W/bin/moods" FOLDER strip & JOBS="$JOB
 ml_with postman "" "$W/bin/postman" FOLDER & JOBS="$JOBS $!"
 ml_with window "" "$W/bin/window" FOLDER "$W/bin/keys" & JOBS="$JOBS $!"
 ml_with hand "" "$W/bin/hand" FOLDER & JOBS="$JOBS $!"
-ml_with postman-less "--without CONDSTORE,MOVE,LITERAL+" "$W/bin/postman" FOLDER & JOBS="$JOBS $!"
+ml_with postman-less "--without CONDSTORE,MOVE,LITERAL+,KEYWORDS" "$W/bin/postman" FOLDER & JOBS="$JOBS $!"
 wait $JOBS
 
 assert_eq "mails that Python wrote are read" "500 mails, 0 differences" "$(cat "$W/compare.out")"
 assert_eq "Python reads the mails that are written" "500 mails, 0 not as they should be" "$(cat "$W/written.out")"
-assert_eq "words are found in the mails on this computer" "44 right, 0 wrong" "$(cat "$W/seek.out")"
+assert_eq "words are found in the mails on this computer, and rules fit" "60 right, 0 wrong" "$(cat "$W/seek.out")"
 assert_eq "IMAP" "41 right, 0 wrong" "$(cat "$W/imap-tls.out")"
 assert_eq "IMAP that begins without TLS" "41 right, 0 wrong" "$(cat "$W/imap-start.out")"
 assert_eq "IMAP with a server that can do nothing besides" "39 right, 0 wrong" "$(cat "$W/imap-less.out")"
@@ -107,9 +107,9 @@ assert_eq "IMAP with one that cannot remove single mails" "41 right, 0 wrong" "$
 assert_eq "SMTP" "21 right, 0 wrong" "$(cat "$W/smtp-tls.out")"
 assert_eq "SMTP that begins without TLS, and the older way to log in" "21 right, 0 wrong" "$(cat "$W/smtp-start.out")"
 for mood in "${MOODS[@]}" strip; do assert_eq "a server that is not as it should be: $mood" "$mood: right" "$(cat "$W/mood-$mood.out")"; done
-assert_eq "the postman fetches, sends, and does without a network" "51 right, 0 wrong" "$(cat "$W/postman.out")"
-assert_eq "somebody at the window" "118 right, 0 wrong" "$(cat "$W/window.out")"
+assert_eq "the postman fetches, sends, and does without a network" "59 right, 0 wrong" "$(cat "$W/postman.out")"
+assert_eq "somebody at the window" "145 right, 0 wrong" "$(cat "$W/window.out")"
 assert_eq "mails of other programs, and the command mail" "27 right, 0 wrong" "$(cat "$W/hand.out")"
-assert_eq "the same with a server that can do less" "51 right, 0 wrong" "$(cat "$W/postman-less.out")"
+assert_eq "the same with a server that can do less" "59 right, 0 wrong" "$(cat "$W/postman-less.out")"
 
 end_suite
