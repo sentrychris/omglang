@@ -1,6 +1,6 @@
 # Battery, lid, power button and sleep
 
-`omg-power` knows how full the battery is, whether the cable is in and the lid is closed, and what to do when somebody presses the power button. It has the computer sleep when the lid is closed. It is a service of OMG OS, and the command that asks it:
+`omg-power` knows how full the battery is, whether the cable is in and the lid is closed, and what to do when somebody presses the power button. It has the computer sleep when the lid is closed, and tells the kernel how deeply the processor can sleep between two things that it has to do. It is a service of OMG OS, and the command that asks it:
 
 ```
 $ omg-power
@@ -32,6 +32,8 @@ On every model of a computer these things are wired differently. So whoever made
 ```toml
 lid = "sleep"       # or "nothing"
 button = "off"      # or "sleep", "nothing"
+idle = "deep"       # or "light", "hlt": see "The processor"
+speed = "auto"      # or "quick", "saving", "fixed", "firmware"
 ```
 
 What it says is in `/var/log/power.log`: the devices that it has found, and what goes wrong in the tables, each kind of trouble once an hour.
@@ -61,6 +63,36 @@ The [login service](../login/README.md) listens during a session. It sends `wait
 
 `echo mem > /sys/power/state` does the same, as on Linux, and comes back when the computer is awake again.
 
+## The processor
+
+A processor that has nothing to do for a moment can do more than stop. It can empty the caches of a core and take the power from it, and when all cores sleep like that, from most of the rest of the chip. Which such *depths* there are, how long the processor needs to come back from each and how to ask for them stands in the tables, and some computers load that part of the tables only when the system has said what it understands. This program does both ([`processor.omg`](processor.omg)) and tells the kernel, which chooses a depth each time a core has nothing to do ([`idle.omg`](../os/kernel/idle.omg), [decision 58](../../docs/adr/0058-how-deeply-a-processor-sleeps.md)). Newer processors of Intel also choose their speed by themselves (HWP). They are told whether to be quick or to save power.
+
+| Setting | |
+| ------- | --- |
+| `idle = "deep"` | as deeply as the tables and the processor allow |
+| `idle = "light"` | no deeper than C1E, from which a core comes back at once |
+| `idle = "hlt"` | as before all this: the core stops, and nothing else |
+| `speed = "auto"` | in the middle between quick and saving with the cable in, nearer to saving without |
+| `speed = "quick"`, `"saving"` | always the same |
+| `speed = "fixed"` | always the speed that it had at the start, as before all this |
+| `speed = "firmware"` | whatever the firmware has set |
+
+**A computer that does not come back.** Firmware can say something that is not true. Then the computer stands still, and no program can notice that until the next start. So before the processor sleeps deeply for the first time, `/var/lib/power/deep-idle` says so, and the file is deleted when the computer has gone on for two minutes or was switched off as it should be. When it was still there twice in a row, the processor sleeps only lightly, and the log says why. Another version of the system tries again, and so does one whose file was deleted or whose `/etc/power.toml` says `idle = "deep"` itself. A system from a stick forgets all of this when it ends: there `idle=hlt` in `OMGOS\OPTIONS.TXT` helps.
+
+**Does it help?** `omg-power processor` shows what the processor does now:
+
+```
+$ admin omg-power processor
+it can sleep as deeply as: C1E, C6, C10
+it chooses its speed: 192, where 0 is quick and 255 saves power
+44 °C, 900 MHz, 3.3 W, asleep 92 % (C10 88 %)
+The battery gives 5.3 W.
+```
+
+The numbers of this example are made up: no real computer has said them yet. `admin omg-power compare` measures it. For eight minutes, or as many as it is told, the processor goes without all this, with it, with it and without it, and at the end stand the watts of the battery both ways. The cable has to be out, and the computer left alone. The report of [a system from a stick](../os/stick/README.md) has a line about the processor each minute.
+
+The kernel's option `idle=hlt` turns the depths off whatever this program says, and `idle=6` allows none deeper than C6.
+
 ## The parts
 
 | File | What it does |
@@ -69,6 +101,10 @@ The [login service](../login/README.md) listens during a session. It sends `wait
 | [`client.omg`](client.omg) | Reads changes for the login service and the bar |
 | [`sleep.omg`](sleep.omg) | When the computer sleeps, who is asked before, and when it goes on |
 | [`machine.omg`](machine.omg) | Finds the devices in the tables, answers events, keeps what they say |
+| [`processor.omg`](processor.omg) | How deeply the processor can sleep, and what the kernel is told about that and its speed |
+| [`trial.omg`](trial.omg) | Whether the computer came back from it |
+| [`measure.omg`](measure.omg) | What `/proc/idle` and the batteries say, for people: watts, degrees, MHz |
+| [`compare.omg`](compare.omg) | `omg-power compare` |
 | [`pointing.omg`](pointing.omg) | Finds touchpads, their bus and its controller, and switches them on |
 | [`wireless.omg`](wireless.omg) | Reads how strongly a wireless card may send |
 | [`supplies.omg`](supplies.omg) | What a battery says in the words of Linux, and what to do about wrong numbers |
@@ -76,7 +112,7 @@ The [login service](../login/README.md) listens during a session. It sends `wait
 | [`hardware.omg`](hardware.omg) | Tables, ports, registers and events, as the kernel has them |
 | [`aml.omg`](aml.omg) | The interpreter of the tables, with [`values.omg`](values.omg) and [`numbers.omg`](numbers.omg) |
 
-The kernel's side is in [`acpidev.omg`](../os/kernel/acpidev.omg) (events and the lock shared with the firmware, `/dev/acpi`), [`rawio.omg`](../os/kernel/rawio.omg) (ports and registers), [`rest.omg`](../os/kernel/rest.omg) (sleep) and [`supply.omg`](../os/kernel/supply.omg) (`/sys/class/power_supply`).
+The kernel's side is in [`acpidev.omg`](../os/kernel/acpidev.omg) (events and the lock shared with the firmware, `/dev/acpi`), [`rawio.omg`](../os/kernel/rawio.omg) (ports and registers), [`rest.omg`](../os/kernel/rest.omg) (sleep) and [`supply.omg`](../os/kernel/supply.omg) (`/sys/class/power_supply`), [`idle.omg`](../os/kernel/idle.omg) (the depths, the speed, `/proc/idle`).
 
 ## Trying it
 
@@ -94,4 +130,7 @@ Tests: `tests/run.sh power`, and the part `acpi` of `os-boot`.
 - Events that arrive through a pin of the chipset (GPIO), as on tablets, are not heard. The battery is still looked at every ten seconds.
 - Batteries behind SMBus or I2C are not known.
 - Asleep, a notebook uses more than with S3, the deeper sleep of older firmware: the memory, the graphics card and the disks stay on, and so does the light behind a black screen. How much more nobody has measured.
+- **No real processor has slept deeply yet**, nor chosen its speed here. The depths were tried with a processor for QEMU that is made up ([`idle_cpu.c`](../../tests/fixtures/os/idle_cpu.c)), and the search for them with made-up tables that do it in the three ways that we know of. Whether a battery lasts longer with this, nobody has measured.
+- Only the instruction MWAIT, so Intel's processors and newer ones of AMD. Depths behind a port (older AMD) and the tables `_LPI` and `_PSS` are not used. AMD's own way to choose a speed (CPPC) is not there.
+- The chip as a whole only gets to its deepest sleep when other parts of the board let it: the graphics card, the disk, USB. Nobody tells those anything yet.
 - Keys for the brightness do nothing.

@@ -174,6 +174,24 @@ Files of the kernel
   program [stopped](../../tests/crash/README.md) runs as Ada. Check the
   report passed to Logs, its permissions and who can read it.
 
+## How deeply the processor sleeps (K48)
+
+- `tools/power/processor.omg` finds the depths in the firmware's tables and `kernel/idle.omg` uses
+  them ([decision 58](../adr/0058-how-deeply-a-processor-sleeps.md), [how it is set and
+  measured](../../tools/power/README.md#the-processor)). **No real processor has done it.**
+- What to ask for from the laptop: `admin omg-power compare` with the cable out, eight minutes. Or
+  the report of a stick: `6-LIFE.TXT` has a line `processor:` a minute. "asleep 90 % (C10 80 %)" and
+  fewer watts than with `idle = "hlt"` is what it is for. If the package line of `/proc/idle` stays at
+  C2 or C3 while the cores are at C10, something else keeps the chip awake: a device whose link does
+  not sleep, or the screen.
+- "the computer stood still 2 times" in `power.log` means that this computer does not come back from
+  it. Then try `idle=6`, `idle=1` on the kernel's command line of a stick, to find the depth.
+- To try the kernel's half: build `tests/fixtures/os/idle_cpu.c` into a QEMU (its top says how) and
+  start with `-cpu max` and the option `idle=any`. Without that QEMU, `idle=any` alone runs MWAIT as
+  HLT, which is what the part `acpi` of `os-boot` does.
+- The code for this is x86-64. `kernel/arm` joins the file as well, finds no such processor and
+  stays at HLT; names in it must not be those of `kernel/arm/heat.omg`.
+
 ## What comes next, in this order
 
 1. On [the first laptop](disks-and-devices.md#the-first-laptop), which runs it: the last words and
@@ -186,5 +204,6 @@ Files of the kernel
    `KCMP_EPOLL_TFD`, `syslog` 6 to 8, and `openat2` say that they are not there.
 4. `(deleted)` in `/proc/N/exe` and `cwd`; a core file for those who set `ulimit -c` while
    `omg-crash` is the reader; a help page for `omg-crash`.
-5. K48: deeper idle states, the processor's frequency, the keys for the brightness.
+5. K48: what [the first laptop](disks-and-devices.md#the-first-laptop) says about the deeper idle
+   states and the processor's speed (below), and the keys for the brightness.
 6. Storms with `pti=on` on several cores, and one with core files, as parts of `os-boot`.
