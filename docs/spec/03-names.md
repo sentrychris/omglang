@@ -125,15 +125,21 @@ emit f(true)                    # inside
 emit f(false)                   # UndefinedIdentError
 ```
 
-**[names.builtin]** The names of [built-in functions](12-builtins.md) can be declared like others. Where one is, it means what was declared.
+**[names.builtin]** The names of [built-in functions](12-builtins.md) can be declared like others. Where one is, it means what was declared, whether it is read
+or called. In the text of a proc before a variable of its own is declared, and at the top level before one of the file is, it means the function.
 
 ```omg
 ;;;omg
 proc f() {
-    alloc length := 3
+    alloc length := length("four") - 1
     return length
 }
-emit [f(), length("four")]      # [3, 4]
+proc g(abs) { return abs(-1) }
+emit [f(), length("four")]                      # [3, 4]
+emit g(proc(x) { return "mine" })               # mine
+alloc floor := floor(2.5)
+emit floor                                      # 2
+emit floor(3.5)                                 # TypeError
 ```
 
 **[names.wildcard]** `_` is a name like others. Only in a [pattern](05-statements.md) it takes nothing, and a proc may have several parameters of this name, of which the last is the one that `_` means.
