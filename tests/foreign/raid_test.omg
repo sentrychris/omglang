@@ -1,0 +1,239 @@
+;;;omg
+
+# tests/foreign/raid_test.omg
+#
+# A btrfs on several disks (tools/os/foreign/btrfs.omg):
+#
+#   pack FILE IMAGE...       only the blocks of the disks that have something in them, in one file
+#   unpack FILE DIR          the disks again: DIR/1.img, DIR/2.img ...
+#   look FILE LOST SEED      reads all files with every disk, and in every order; without each one and each two of
+#                            them, which may give errors but nothing wrong; and with wrong bytes on
+#                            as many disks as can be LOST. Only /plain has no sums, so nobody can see that
+#                            it is wrong, unless the first block of a disk says that it is old
+#   list FILE                every file, as `foreign_test tree` prints them for a real one
+
+import "../../tools/os/foreign/btrfs.omg" as btrfs
+import "../../tools/os/foreign/disk.omg" as disk
+import "std/crypto" as crypto
+import "std/list" as lists
+
+alloc BLOCK := 4096
+alloc FIRST := 16                       # the block with the numbers of the whole
+alloc NOTHING := bytes_repeat(0, 1_048_576)
+alloc st := {seed: 1}
+
+proc rnd(n) {
+    st.seed := (st.seed * 1103515245 + 12345) & 0x7FFFFFFF
+    return (st.seed >> 8) % n
+}
+
+# --- packing -------------------------------------------------------------------------------
+
+# How many disks, the size of each, and then [disk, first block, how many] with the bytes of those.
+proc pack(to, images) {
+    alloc out := file_open(to, "wb")
+    alloc head := bytes_repeat(0, 8 + 8 * length(images))
+    disk.put32(head, 0, length(images))
+    for i, path in images { disk.put64(head, 8 + 8 * i, disk.size_of(path)) }
+    file_write(out, head)
+    for i, path in images {
+        alloc h := file_open(path, "rb")
+        alloc at := 0
+        loop true {
+            alloc b := file_read(h, length(NOTHING))
+            if length(b) == 0 { break }
+            if b != NOTHING[:length(b)] {
+                alloc k := 0
+                alloc many := length(b) // BLOCK
+                alloc is_empty := proc(k) { return b[k * BLOCK:(k + 1) * BLOCK] == NOTHING[:BLOCK] }
+                loop k < many {
+                    if is_empty(k) {
+                        k += 1
+                        continue
+                    }
+                    alloc end := k + 1
+                    loop end < many and not is_empty(end) { end += 1 }
+                    alloc what := bytes_repeat(0, 12)
+                    disk.put32(what, 0, i)
+                    disk.put32(what, 4, at // BLOCK + k)
+                    disk.put32(what, 8, end - k)
+                    file_write(out, what)
+                    file_write(out, b[k * BLOCK:end * BLOCK])
+                    k := end
+                }
+            }
+            at += length(b)
+        }
+        file_close(h)
+    }
+    return file_close(out)
+}
+
+# [{size, has: {number of a block: its bytes}}, ...]
+proc packed(path) {
+    alloc b := file_read(file_open(path, "rb"))
+    alloc many := disk.u32(b, 0)
+    alloc out := [{size: disk.u64(b, 8 + 8 * i), has: {}} for i in 0..many]
+    alloc at := 8 + 8 * many
+    loop at < length(b) {
+        alloc [i, first, n] := [disk.u32(b, at), disk.u32(b, at + 4), disk.u32(b, at + 8)]
+        at += 12
+        for k in 0..n {
+            out[i].has[first + k] := b[at:at + BLOCK]
+            at += BLOCK
+        }
+    }
+    return out
+}
+
+proc unpack(path, dir) {
+    for i, one in packed(path) {
+        alloc h := file_open(f"{dir}/{i + 1}.img", "wb")
+        for nr in dict_keys(one.has) {
+            file_seek(h, int(nr) * BLOCK)
+            file_write(h, one.has[nr])
+        }
+        alloc last := one.size // BLOCK - 1
+        file_seek(h, last * BLOCK)
+        file_write(h, last in one.has ? one.has[last] : NOTHING[:BLOCK])
+        file_close(h)
+    }
+    return none
+}
+
+proc disk_of(one) {
+    return disk.Disk(proc(at, n) {
+        alloc out := bytes_repeat(0, n)
+        for nr in at // BLOCK..(at + n - 1) // BLOCK + 1 {
+            if not (nr in one.has) { continue }
+            alloc [low, high] := [nr * BLOCK, (nr + 1) * BLOCK]
+            if low < at { low := at }
+            if high > at + n { high := at + n }
+            bytes_copy(one.has[nr], low - nr * BLOCK, out, low - at, high - low)
+        }
+        return out
+    }, one.size)
+}
+
+# --- reading -------------------------------------------------------------------------------
+
+# {path: what it is} of all that can be read, with those disks.
+proc read_all(disks) {
+    alloc out := {}
+    try {
+        alloc all := [disk_of(one) for one in disks]
+        all[0].others := all[1:]
+        alloc fs := btrfs.open(all[0])
+        walk(fs, fs.root, "", out)
+    } except e { mine(e) }
+    return out
+}
+
+proc walk(fs, nr, path, out) {
+    alloc names := {}
+    for [name, child, kind] in fs.list(nr) { names[name] := child }
+    for name in lists.sort(dict_keys(names)) {
+        alloc child := names[name]
+        try {
+            alloc i := fs.info(child)
+            alloc more := i.kind == "file" ? crypto.sha256_hex(fs.read(child, 0, i.size)) : (i.kind == "link" ? bytes_to_string(fs.target(child)) : "")
+            out[f"{path}/{name}"] := f"{i.kind} {i.mode & 0o777} {i.uid}:{i.gid} {i.kind == "dir" ? "-" : f"{i.links}"} {i.kind == "file" ? f"{i.size}" : "-"} {i.mtime // 1_000_000} {more}"
+            if i.kind == "dir" { walk(fs, child, f"{path}/{name}", out) }
+        } except e { mine(e) }
+    }
+    return none
+}
+
+# An error has to be one that a person can read.
+proc mine(e) {
+    alloc why := disk.reason(e)
+    if str_find(why, "damaged: ") != 0 and str_find(why, "not supported: ") != 0 { emit f"not looked at: {why}" }
+    return none
+}
+
+# [how many are the same, how many are wrong, and those]
+proc compared(want, got) {
+    alloc [same, wrong, those] := [0, 0, []]
+    for path in dict_keys(got) {
+        if path in want and got[path] == want[path] { same += 1 } else {
+            wrong += 1
+            append(those, path)
+        }
+    }
+    return [same, wrong, those]
+}
+
+proc mixed(list) {
+    list := list[:]
+    for i in 0..length(list) {
+        alloc k := i + rnd(length(list) - i)
+        alloc one := list[i]
+        list[i] := list[k]
+        list[k] := one
+    }
+    return list
+}
+
+# Other bytes in some of the blocks of a disk, but not in the first one with its number. `always`: in all of
+# them, on a disk that was not there when the others were changed the last time.
+proc spoiled(one, always) {
+    alloc out := {size: one.size, has: {}}
+    for nr in dict_keys(one.has) {
+        alloc b := one.has[nr]
+        if int(nr) != FIRST and (always or rnd(3) == 0) {
+            b := b[:]
+            alloc from := rnd(BLOCK)
+            for i in from..(from + 40 < BLOCK ? from + 40 : BLOCK) { b[i] := rnd(256) }
+            for i in 0..8 { b[i * 512] := b[i * 512] ^ 255 }
+        }
+        out.has[nr] := b
+    }
+    if always {
+        alloc b := out.has[FIRST][:]
+        disk.put64(b, 0x48, disk.u64(b, 0x48) - 1)
+        bytes_copy(btrfs.sum_of(disk.u16(b, 0xC4), b, 32, BLOCK - 32), 0, b, 0, 4)
+        out.has[FIRST] := b
+    }
+    return out
+}
+
+proc look(path, lost) {
+    alloc all := packed(path)
+    alloc want := read_all(all)
+    alloc n := length(want)
+    alloc say := proc(what, results) {
+        alloc [low, high, wrong] := [n, 0, {}]
+        for [same, bad, those] in results {
+            if same < low { low := same }
+            if same > high { high := same }
+            for path in those { wrong[path] := true }
+        }
+        emit f"{what}: {low == n ? "all" : (high == 0 ? "none" : "some")}{length(wrong) > 0 ? f", {list_join(lists.sort(dict_keys(wrong)), " and ")} can be wrong" : ""}"
+        return none
+    }
+    say("in any order", [compared(want, read_all(mixed(all))) for i in 0..4])
+    alloc numbers := [i for i in 0..length(all)]
+    alloc without := proc(gone) { return compared(want, read_all(mixed([all[i] for i in numbers if not (i in gone)]))) }
+    say("without one", [without([i]) for i in numbers])
+    alloc two := []
+    for i in numbers { for k in numbers { if k > i and length(all) > 2 { append(two, without([i, k])) } } }
+    say("without two", two)
+    alloc bad := proc(always) {
+        alloc which := mixed(numbers)[:lost == 0 ? 1 : lost]
+        return compared(want, read_all(mixed([i in which ? spoiled(all[i], always) : all[i] for i in numbers])))
+    }
+    say(lost == 2 ? "two are damaged" : "one is damaged", [bad(false) for i in 0..12])
+    say(lost == 2 ? "two are old" : "one is old", [bad(true) for i in 0..12])
+    return none
+}
+
+if args[1] == "pack" { pack(args[2], args[3:]) }
+if args[1] == "unpack" { unpack(args[2], args[3]) }
+if args[1] == "list" {
+    alloc got := read_all(packed(args[2]))
+    for path in dict_keys(got) { emit f"{path} {got[path]}" }
+}
+if args[1] == "look" {
+    st.seed := int(args[4])
+    look(args[2], int(args[3]))
+}
