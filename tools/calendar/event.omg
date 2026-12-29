@@ -4,6 +4,7 @@
 #
 #     alloc e := event.open(cal)                       # a VCALENDAR of ical.omg; none: no event in it
 #     for o in event.between(e, from, to, 500) { ... } # each time it happens, in ms
+#     event.among(e, from, to, 500, purse)             # the same, with a limit for several events
 #     event.due(e, from, to)                           # the reminders between two moments
 #     event.fresh({title: "Tea", start: t, end: u})    # a new one, as a VCALENDAR
 #     event.change(e, {title: "Coffee"})               # all of them
@@ -31,6 +32,9 @@ import "std/time" as time
 
 alloc DAY := 86400
 alloc MOST := 5000                  # times of one event at once
+# How many times by a rule are looked at for all events of a month or a week together. A small
+# file can have thousands of events, and each can come every minute.
+alloc LOOK := 20_000
 alloc MAKER := "-//OMG//Calendar//EN"
 
 # === Looking at one =========================================================
@@ -116,8 +120,14 @@ proc time_of(e, c, id, start, long, end) {
 # Does it touch the time between the two? One without a length has a moment.
 proc touches(o, from, to) { return o.from < to and (o.to > from or o.to == o.from and o.from >= from) }
 
+# For how many times there is room, and whether that was too little. The same one can go through
+# the looks at many events.
+proc purse(left) { return {left: left, short: false} }
+
 # Each time that it happens and touches the time from `from` until before `to`, in ms.
-proc between(e, from, to, most) {
+proc between(e, from, to, most) { return among(e, from, to, most, purse(LOOK)) }
+# Only what a rule makes is taken from the purse: anything else is written out in a file.
+proc among(e, from, to, most, purse) {
     alloc out := []
     if e.main != none {
         alloc start := e.start
@@ -148,9 +158,11 @@ proc between(e, from, to, most) {
         if single {
             offer(start, none)
         } else {
-            # A day more on both sides, for clocks and for changes of the time
-            alloc reach := size(e.long) + DAY
-            alloc ahead := DAY
+            # A day more on both sides, for clocks and for changes of the time. Of what comes every
+            # minute that would be more than is wanted, and a clock is changed by an hour or two.
+            alloc margin := margin_of(e)
+            alloc reach := size(e.long) + margin
+            alloc ahead := margin
             for x in e.others {
                 if not x.future { continue }
                 reach += abs(x.start.wall - x.id.wall) + size(x.long)
@@ -159,7 +171,15 @@ proc between(e, from, to, most) {
             alloc low := zone.wall(from, start.zone) - reach
             alloc high := zone.wall(to, start.zone) + ahead
             if e.rule != none {
-                for w in repeat.between(e.rule, start.wall, low, high, most < MOST ? most + length(e.off) + length(e.off_days) + length(e.others) + 100 : MOST) { offer({**start, wall: w}, none) }
+                if purse.left > 0 {
+                    repeat.each(e.rule, start.wall, low, high, proc(w) {
+                        purse.left -= 1
+                        offer({**start, wall: w}, none)
+                        if purse.left > 0 and length(out) < most { return true }
+                        purse.short := true
+                        return false
+                    })
+                } else { purse.short := true }
             } else {
                 offer(start, none)
             }
@@ -173,6 +193,8 @@ proc between(e, from, to, most) {
     }
     return lists.sort_by(out, proc(a, b) { return a.from != b.from ? a.from - b.from : a.to - b.to })
 }
+
+proc margin_of(e) { return e.rule != none and has_key(repeat.UNITS, e.rule.freq) ? 3 * 3600 : DAY }
 
 # The time with this id, or none.
 proc at_id(e, id) {
@@ -253,7 +275,8 @@ proc has_alarms(e) {
 }
 
 # The reminders after `from`, up to `to`, in ms. Those of an event that is called off are none.
-proc due(e, from, to) {
+proc due(e, from, to) { return due_among(e, from, to, purse(LOOK)) }
+proc due_among(e, from, to, purse) {
     if not has_alarms(e) { return [] }
     alloc [before, after] := reach_of(e)
     alloc out := []
@@ -264,14 +287,21 @@ proc due(e, from, to) {
         append(out, x)
         return none
     }
-    for o in between(e, from - after - 2 * DAY * 1000, to + before + 2 * DAY * 1000, MOST) {
+    alloc margin := 2 * margin_of(e) * 1000
+    for o in among(e, from - after - margin, to + before + margin, MOST, purse) {
         if o.off { continue }
+        # an event can have thousands of reminders too
+        purse.left -= length(o.c.kids)
+        if purse.left < 0 {
+            purse.short := true
+            break
+        }
         for x in alarms_of(o) { if not is_fixed(x.a) { offer(x, f"{x.ms} {o.from}") } }
     }
     # A moment of its own can be years away from the event. Of one that repeats it is once for all.
     proc fixed(o) {
         if o.off { return none }
-        for x in alarms_of(o) { if is_fixed(x.a) and x.ms > from and x.ms <= to { offer({**x, o: ical.has(o.c, "RECURRENCE-ID") ? o : meant(e, x.ms) ?? o}, f"{x.ms}") } }
+        for x in alarms_of(o) { if is_fixed(x.a) and x.ms > from and x.ms <= to { offer({**x, o: ical.has(o.c, "RECURRENCE-ID") ? o : meant(e, x.ms, purse) ?? o}, f"{x.ms}") } }
         return none
     }
     for x in e.others { if not x.future { fixed(time_of(e, x.c, x.id, x.start, x.long, none)) } }
@@ -279,9 +309,9 @@ proc due(e, from, to) {
     return lists.sort_by(out, proc(a, b) { return a.ms - b.ms })
 }
 # Which time of an event is meant by a reminder at this moment: the next one, or none.
-proc meant(e, ms) {
+proc meant(e, ms, purse) {
     if not repeats(e) { return none }
-    for o in between(e, ms, ms + 400 * DAY * 1000, 50) { if o.from >= ms and not o.off and not ical.has(o.c, "RECURRENCE-ID") { return o } }
+    for o in among(e, ms, ms + 400 * DAY * 1000, 50, purse) { if o.from >= ms and not o.off and not ical.has(o.c, "RECURRENCE-ID") { return o } }
     return none
 }
 
