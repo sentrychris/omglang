@@ -16,10 +16,12 @@ import "../../lang/order.omg" as order
 import "../../lang/say.omg" as say
 import "../../lib/clock.omg" as clock
 import "../../lib/utf8.omg" as utf8
+import "../../ui/theme.omg" as theme
 import "../../desktop/shell/apps.omg" as apps
 import "../../pkg/names.omg" as names
 import "../../pkg/version.omg" as version
 import "../../pkg/source.omg" as source
+import "../../pkg/icon.omg" as icon
 import "../../pkg/disk.omg" as disk
 import "../../pkg/home.omg" as home
 import "../../pkg/programs.omg" as programs
@@ -49,16 +51,24 @@ proc day(made) {
 
 proc packages(n) { return say.many(n, "{n} package", "{n} packages", []) }
 
-# The picture of an installed program, or the one for all.
-proc picture_of(to, r) {
-    for f in dict_keys(r.files) {
-        if not str.starts_with(f, "share/icons/") or not str.ends_with(f, ".png") { continue }
-        try {
-            alloc im := image.decode(disk.bytes(f"{to.share}/{f[6:]}"))
-            if im != false { return ui.icon_of(im) }
-        } except { }
-    }
-    return "package"
+alloc SHOWN := 48                  # the size of a picture beside the name of its program
+alloc SLICE := 12                  # milliseconds for pictures, and then the window has its turn
+
+# The bytes of the picture of a program: what is installed, and otherwise
+# what the source has. None when there is none.
+proc picture_of(to, p) {
+    if p.mine == none { return icon.known(p.x.icon) }
+    return icon.best(p.name, dict_keys(p.mine.files), proc(f) { return disk.bytes(f"{to.share}/{f[6:]}") })
+}
+
+# As the toolkit takes it, no larger than it is shown, or none.
+proc decoded(b) {
+    if b == none { return none }
+    alloc im := none
+    try { im := image.decode(b) } except { }
+    if im == none or im == false { return none }
+    alloc most := theme.px(SHOWN)
+    return im[0] <= most and im[1] <= most ? im : icons.fitted(icons.from(im), most, most)
 }
 
 proc buttons_in(w) {
@@ -83,6 +93,10 @@ class Software {
         self.doing := ""               # the name of the package it is about
         self.queue := []               # those to install after this: {key, all}, `all` for everybody
         self.fetched := false
+        self.art := none               # what fetches pictures, when nothing else goes on
+        self.lacking := false          # there may be pictures to fetch
+        self.drawn := {}               # by picture_key: {im, icon}, or none for what has none
+        self.drawing := false
         self.opened := []              # programs that somebody has opened here
         self.problems := []
         self.rows := []
@@ -194,13 +208,86 @@ class Software {
                 if word != "" and not str.contains(order.plain(f"{p.title} {p.name} {p.about}"), word) { continue }
                 append(self.rows, p)
             }
-            self.list.set_items([{text: p.title, icon: p.mine == none ? "package" : picture_of(self.place_of(p), p.mine), note: self.page == MINE ? (self.can_update(p) ? say.of("update") : version.text(p.mine.version)) : p.about} for p in self.rows])
+            self.list.set_items([{text: p.title, icon: self.icon_of(p), note: self.page == MINE ? (self.can_update(p) ? say.of("update") : version.text(p.mine.version)) : p.about} for p in self.rows])
         }
         self.list.empty := self.nothing()
         alloc at := -1
         for i, r in self.rows { if r.key == self.chosen { at := i } }
         self.list.set_at(at)
+        self.draw_more()
         return self.tell()
+    }
+
+    # --- pictures ---
+
+    # A program that is not installed has the one of the source.
+    proc picture_key(p) { return p.mine == none ? p.x.icon : f"{p.name} {version.text(p.mine.version)}{p.shared ? " for everybody" : ""}" }
+    # What was read so far, {im, icon}, or none.
+    proc drawn_of(p) {
+        alloc k := self.picture_key(p)
+        return has_key(self.drawn, k) ? self.drawn[k] : none
+    }
+    proc icon_of(p) {
+        alloc d := self.drawn_of(p)
+        return d == none ? "package" : d.icon
+    }
+
+    # Read it, if nobody has yet. Says whether it had to.
+    proc draw(p) {
+        alloc k := self.picture_key(p)
+        if has_key(self.drawn, k) { return false }
+        alloc im := none
+        try { im := decoded(picture_of(self.place_of(p), p)) } except { }
+        self.drawn[k] := im == none ? none : {im: im, icon: ui.icon_of(im)}
+        return true
+    }
+
+    # Read those of the rows that are not there yet, a few at a time.
+    proc draw_more() {
+        if self.drawing or self.page == SOURCES { return none }
+        alloc until := clock_ms() + SLICE
+        alloc new := false
+        for i, p in self.rows {
+            alloc took := self.draw(p)
+            if type_of(self.list.items[i].icon) == 4 and self.drawn_of(p) != none {
+                self.list.items[i].icon := self.icon_of(p)
+                if p.key == self.chosen { self.show_head(p) }
+                new := true
+            }
+            if not took or clock_ms() < until { continue }
+            self.drawing := true
+            self.win.after(1, proc() {
+                self.drawing := false
+                return self.draw_more()
+            })
+            break
+        }
+        if new { self.list.changed() }
+        return none
+    }
+
+    # Fetching them must not keep anybody waiting. So other work ends it, and
+    # after that it goes on.
+    proc fetch_pictures() {
+        if not self.lacking or self.task != none or self.art != none { return none }
+        self.lacking := false          # until other work ends it
+        proc tell(x) {
+            if has_key(x, "pictures") {
+                for k in dict_keys(self.drawn) { if self.drawn[k] == none { dict_delete(self.drawn, k) } }
+                self.draw_more()
+            }
+            if has_key(x, "done") or has_key(x, "failed") {
+                self.art := none
+                self.fetch_pictures()
+            }
+            return none
+        }
+        try { self.art := self.start(["pictures", *(self.may ? ["everybody"] : [])], tell) } except { }
+        return self.look_at_pictures()
+    }
+    proc look_at_pictures() {
+        if self.art != none { self.art.poll() }
+        return self.art == none ? none : self.win.after(100, proc() { return self.look_at_pictures() })
     }
 
     # What to say when there are no rows.
@@ -283,8 +370,20 @@ class Software {
         return none
     }
 
+    # The name of the chosen program, and its picture, which may come later.
+    proc show_head(p) {
+        alloc d := self.drawn_of(p)
+        self.head.clear()
+        if d != none { self.head.add(ui.Picture(d.im, "")) }
+        self.head.add(ui.set(ui.Label(p.title), {kind: "title", wrap: true, grow: 1}))
+        return self.head.changed()
+    }
+
     proc tell_program(p) {
-        self.about.add(ui.set(ui.Label(p.title), {kind: "title", wrap: true}))
+        self.head := ui.set(ui.Row([]), {gap: 12})
+        self.draw(p)
+        self.show_head(p)
+        self.about.add(self.head)
         if p.about != "" { self.about.add(ui.paragraph(p.about)) }
         if self.doing == p.key or self.waits(p) {
             if self.doing != p.key {
@@ -361,10 +460,15 @@ class Software {
                 then(x)
                 self.refresh()
                 self.next()
+                self.fetch_pictures()
             }
             return none
         }
         self.again.enable(false)
+        if self.art != none {
+            self.lacking := true
+            self.art.stop()
+        }
         try {
             self.task := start(tell)
         } except e {
@@ -403,6 +507,7 @@ class Software {
         self.problems := []
         return self.begin(["lists", *(self.may ? ["everybody"] : [])], "", proc(x) { return none }, proc(x) {
             self.fetched := true
+            self.lacking := true
             if has_key(x, "failed") { append(self.problems, x.failed) }
             return none
         })
@@ -566,7 +671,9 @@ class Software {
                 ui.confirm(self.win, say.fill("Do you trust {1}?", [name]), says, "Add it", false, proc() {
                     try { home.remember(got.source) } except e { ui.message(self.win, "The source could not be added", say.raised(work.plain(e)), "error") }
                     self.chosen := name
-                    return self.refresh()
+                    self.refresh()
+                    self.lacking := true
+                    return self.fetch_pictures()
                 })
                 return none
         })
