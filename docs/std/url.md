@@ -108,7 +108,9 @@ url.parse("http://x:port/")                        # ValueError
 url.format(parts: Dict): String
 ```
 
-An address out of its parts. What is left out is not there.
+An address out of its parts. What is left out is not there. The parts go into it as they are:
+what comes from people goes through `encode_component` or `build_query` first. A `?` or `#` that
+`query` or `fragment` begins with is not doubled.
 
 ```omg
 url.format({scheme: "https", host: "example.org", path: "/songs", query: "by=a"})
