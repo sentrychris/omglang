@@ -1,0 +1,280 @@
+;;;omg
+
+# tests/debugger/session_test.omg
+#
+#   session_test TRACER FOLDER [SEED ROUNDS]
+#
+# What cannot be typed into a transcript: stopping a program that runs, changing
+# breakpoints meanwhile, taking hold of one that runs already, faults, a terminal.
+
+import "std/str" as str
+import "std/path" as path
+import "../../tools/debugger/session.omg" as session
+import "../../tools/debugger/begin.omg" as begin
+import "../../tools/debugger/express.omg" as express
+import "../../tools/debugger/machine.omg" as machine
+import "programs.omg" as programs
+
+alloc bad := 0
+proc check(name: String, is_, should) {
+    if is_ == should { emit "PASS " + name } else {
+        bad += 1
+        emit f"FAIL {name}\n  should: {should}\n  is:     {is_}"
+    }
+}
+
+alloc LOOPS := ";;;omg
+alloc stop := false
+alloc turns := 0
+proc turn(n) {
+    alloc m := n + 1
+    return m
+}
+loop not stop {
+    turns := turn(turns)
+}
+emit \"turns \" + (turns > 0)
+"
+alloc SLEEPS := ";;;omg
+alloc said := stdin_readline()
+emit \"heard \" + said
+sleep_ms(300)
+emit \"slept\"
+"
+alloc FALLS := ";;;omg
+# deep
+proc deep(n) {
+    process_signal(getpid(), \"SEGV\")
+    return n
+}
+deep(3)
+"
+# Procs that end with calls of others, with more and with fewer arguments.
+alloc TAILS := ";;;omg
+alloc many := 0
+proc none_() {
+    many += 1
+    return many & 7
+}
+proc three(a, b, c) {
+    if c < 1 { return a + b }
+    alloc d := deep(a & 3)
+    return one(a + b * c + d)
+}
+proc one(a) {
+    many += a & 1
+    if a % 7 == 0 { return none_() }
+    return five(a // 2, 1, 2, a % 3, a)
+}
+proc five(a, b, c, d, e) {
+    alloc x := a + b + c
+    return d == 0 ? x + e : two(x, d - 1)
+}
+proc two(a, b) { return three(a, b, b) }
+proc deep(n) {
+    if n < 1 { return none_() }
+    return 1 + deep(n - 1)
+}
+emit \"begun\"
+alloc sum := 0
+for i in 0..WORK { sum := (sum * 31 + three(i, i % 5, i % 4)) & 0xFFFFFFFF }
+emit f\"{sum} {many}\"
+"
+# A program is written, built, and stands before its first line.
+proc built(name: String, text: String, folder: String): String {
+    alloc file := folder + "/" + name + ".omg"
+    alloc h := file_open(file, "w")
+    file_write(h, text)
+    file_close(h)
+    return begin.build(file, folder, "")
+}
+proc shown(s, text: String): String { return express.shown(s, s.evaluate(text, s.frames(1)[0]), 200) }
+proc where(s): String { return list_join([f.routine.name + ":" + f.line for f in s.frames(10)], " ") }
+proc told(e): String { return e == none ? "nothing" : (e.what == "stopped" ? e.why : e.what + " " + e.code) }
+
+# All that a program has written, once it has ended.
+proc rest_of(h): String {
+    alloc out := ""
+    loop true {
+        alloc more := []
+        try { more := tcp_read(h, 65536) } except _: ValueError { }
+        if length(more) == 0 { return out }
+        out += bytes_to_string(more)
+    }
+}
+
+proc pausing(tracer: String, folder: String) {
+    alloc program := built("loops", LOOPS, folder)
+    alloc s := session.Session(program, tracer)
+    s.start({argv: [program], stdin: "null", stdout: "pipe"})
+    alloc out := s.machine.stdout
+    s.stop_at_first(0)
+    s.go()
+    check("it stands before its first line", told(s.wait(5000)) + " " + where(s), "start <top-level>:2")
+    s.go()
+    check("nothing happens while it runs", told(s.wait(50)), "nothing")
+    s.pause()
+    check("it can be stopped anywhere", told(s.wait(5000)), "pause")
+    alloc turns := int(shown(s, "turns"))
+    check("and has come somewhere", turns > 0, true)
+    s.go()
+    s.wait(20)
+    alloc early := s.meanwhile(proc() { s.set_break(0, 6, {}) })
+    check("a breakpoint while it runs", [length(early), told(s.wait(5000)), where(s)], [0, "break", "turn:6 <top-level>:9"])
+    check("it went on from where it was", int(shown(s, "n")) > turns, true)
+    s.go()
+    # It stops there again and again, now and then just when the breakpoint is taken away.
+    alloc times := 0
+    for i in 0..200 {
+        alloc e := s.wait(i % 3)
+        if e != none {
+            if told(e) != "break" or where(s) != "turn:6 <top-level>:9" { check("where it stops", told(e) + " " + where(s), "break turn:6 <top-level>:9") }
+            times += 1
+            s.go()
+        }
+        for e in s.meanwhile(proc() {
+            s.breaks := []
+            if i % 2 == 0 { s.set_break(0, 6, {}) }
+        }) {
+            if e.what == "stopped" { s.go() }
+        }
+    }
+    s.pause()
+    alloc e := s.wait(5000)
+    check("two hundred changes while it runs", told(e) == "pause" or told(e) == "break", true)
+    check("and it stopped at some of them", times > 0, true)
+    s.breaks := []
+    s.evaluate("stop := true", s.frames(1)[0])
+    s.go()
+    check("a variable that was changed ends it", told(s.wait(5000)), "ended 0")
+    check("and it says what it would have said", rest_of(out), "turns true\n")
+}
+
+# Many systems let only root do that to a program that somebody else has started.
+proc may_attach(): Bool {
+    if user_ids().uid == 0 { return true }
+    try { return str.trim(read_file("/proc/sys/kernel/yama/ptrace_scope")) == "0" } except _ { return true }
+}
+
+# One that runs already, waits for a line, and goes on by itself afterwards.
+proc attaching(tracer: String, folder: String) {
+    alloc program := built("sleeps", SLEEPS, folder)
+    alloc p := process_start([program], {stdin: "pipe", stdout: "pipe"})
+    sleep_ms(100)
+    alloc s := session.Session(program, tracer)
+    s.start({pid: p.pid})
+    check("it stands where it waited", where(s), "<top-level>:2")
+    s.set_break(0, 3, {})
+    s.go()
+    check("and waits on", told(s.wait(50)), "nothing")
+    tcp_write(p.stdin, to_bytes("you\n"))
+    check("what it waited for has come", told(s.wait(5000)) + " " + where(s), "break <top-level>:3")
+    check("and can be seen", shown(s, "said"), "\"you\"")
+    s.over(s.frames(1)[0])
+    check("a step in it", told(s.wait(5000)) + " " + where(s), "step <top-level>:4")
+    s.let_go()
+    check("left to itself it goes on", rest_of(p.stdout), "heard you\nslept\n")
+    check("to its end", process_wait(p.process, 5000), 0)
+
+    # And one whose debugger is gone all of a sudden, with a breakpoint in it.
+    p := process_start([program], {stdin: "pipe", stdout: "pipe"})
+    sleep_ms(100)
+    s := session.Session(program, tracer)
+    s.start({pid: p.pid})
+    s.set_break(0, 3, {})
+    s.go()
+    s.close()
+    tcp_write(p.stdin, to_bytes("me\n"))
+    check("without a debugger", rest_of(p.stdout), "heard me\nslept\n")
+    check("it runs on", process_wait(p.process, 5000), 0)
+
+    alloc said := ""
+    try { session.Session(program, tracer).start({pid: 999999999}) } except err { said := err }
+    check("nobody to take hold of", said, "ValueError: there is no such process")
+}
+
+# The debugger goes without a word, at any moment: the program must not find anything of it.
+proc vanishing(tracer: String, folder: String, seed: Int, rounds: Int) {
+    alloc program := built("tails", str.replace(TAILS, "WORK", "2000000", -1), folder)
+    alloc right := rest_of(process_start([program], {stdout: "pipe"}).stdout)
+    alloc r := programs.Rolls(seed)
+    alloc wrong := []
+    alloc stood := 0
+    alloc ran := 0
+    for round in 0..rounds {
+        alloc p := process_start([program], {stdin: "null", stdout: "pipe"})
+        alloc begun := bytes_to_string(tcp_read(p.stdout, 6))
+        alloc s := session.Session(program, tracer)
+        s.start({pid: p.pid})
+        alloc done := []
+        for _ in 0..1 + r.below(8) {
+            s.breaks := []
+            for _ in 0..r.below(3) {
+                alloc line := r.one_of([4, 5, 8, 9, 10, 13, 14, 15, 18, 19, 21, 23, 24])
+                s.set_break(0, line, {})
+                append(done, f"break {line}")
+            }
+            alloc f := s.frames(1)
+            alloc how := length(f) == 0 ? "go" : r.one_of(["into", "over", "over", "out", "out", "go"])
+            append(done, how)
+            if how == "into" { s.into(f[0]) } elif how == "over" { s.over(f[0]) } elif how == "out" { s.out(f[0]) } else { s.go() }
+            # Without a breakpoint it does not stop any more.
+            alloc e := s.wait(how == "go" and length(s.breaks) == 0 ? 0 : r.one_of([0, 1, 2000]))
+            if e == none or e.what == "ended" { break }
+        }
+        if s.running { ran += 1 } elif not s.ended { stood += 1 }
+        # Its line to the tracer is closed, or somebody ends the tracer.
+        alloc kind := s.ended ? 2 : r.below(4)
+        alloc tracing := [int(str.trim(line[10:])) for line in str.split_lines(read_file(f"/proc/{p.pid}/status")) if line[:10] == "TracerPid:"][0]
+        if kind == 0 { process_signal(tracing, "TERM") }
+        elif kind == 1 { process_signal(tracing, "HUP") }
+        if kind != 0 { s.close() }
+        alloc said := rest_of(p.stdout)
+        alloc code := process_wait(p.process, 10000)
+        if kind == 0 { s.close() }
+        if begun + said != right or code != 0 { append(wrong, f"round {round}: {list_join(done, ", ")}, then {["TERM", "HUP", "closed", "closed"][kind]}: {code} {said}") }
+    }
+    check(f"{rounds} that lose their debugger end as they should", list_join(wrong, "\n    "), "")
+    check("some of them while they stood, some while they ran", stood > 0 and ran > 0, true)
+}
+
+proc faults(tracer: String, folder: String) {
+    alloc program := built("falls", FALLS, folder)
+    alloc s := session.Session(program, tracer)
+    s.start({argv: [program], stdin: "null", stdout: "null", stderr: "null"})
+    s.go()
+    alloc e := s.wait(5000)
+    check("a fault stops it", [told(e), e.text], ["signal", "SIGSEGV"])
+    check("where it was", str.ends_with(where(s), "deep:4 <top-level>:7"), true)
+    s.go()
+    check("and ends it", told(s.wait(5000)), "ended 139")
+}
+
+# In a terminal of its own.
+proc terminal(tracer: String, folder: String) {
+    alloc program := built("sleeps", SLEEPS, folder)
+    alloc s := session.Session(program, tracer)
+    s.start({argv: [program], pty: [20, 70]})
+    alloc pty := s.machine.pty
+    s.set_break(0, 3, {})
+    s.go()
+    pty_write(pty, "there\r")
+    check("typed in a terminal", told(s.wait(5000)) + " " + shown(s, "said"), "break \"there\"")
+    # Ctrl-C in it stops the program, and does not end it.
+    s.go()
+    sleep_ms(50)
+    pty_write(pty, "\x03")
+    check("Ctrl-C there stops it", told(s.wait(5000)), "pause")
+    s.go()
+    check("and it goes on", told(s.wait(5000)), "ended 0")
+    pty_close(pty)
+}
+
+pausing(args[1], args[2])
+if may_attach() {
+    attaching(args[1], args[2])
+    vanishing(args[1], args[2], length(args) > 3 ? int(args[3]) : 1, length(args) > 4 ? int(args[4]) : 40)
+} else { emit "(attaching left out: not allowed here)" }
+faults(args[1], args[2])
+terminal(args[1], args[2])
+exit(bad)
