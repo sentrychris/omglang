@@ -28,7 +28,7 @@ a file as OMG source (so editors and tools can recognize it).
 | Float   | `3.14`, `1.0e-3`, `3.141_592`       |
 | String  | `"hello"`, `"line\n"`, `f"hi {name}"` |
 | Bool    | `true`, `false`                     |
-| None    | `none`; also produced when a `proc` falls off the end without `return`. `emit` of `none` prints a blank line. |
+| None    | `none`; also produced when a `proc` falls off the end without `return`. `emit none` prints `none`. |
 | List    | `[1, 2, 3]`, `[]`, `["a", 5, true]` |
 | Dict    | `{name: "Ada", age: 36}`            |
 | Closure | from `proc` definitions or inline `proc(x) { ... }` expressions |
@@ -93,7 +93,7 @@ emit ["1", 1, none] # ["1", 1, none]
 
 `emit` is a statement, not a function. It always takes one expression.
 
-A text on its own is shown as it is, and `none` as nothing. Inside a list, a
+A text on its own is shown as it is, and `none` as `none`. Inside a list, a
 dict or an object both are shown as they are written in a program: a text in
 quotes, with `\n` for the end of a line, and `none`. A key of a dict has quotes
 only when it is no word, `{name: "Ada", "two words": 2}`. The same goes for `+`

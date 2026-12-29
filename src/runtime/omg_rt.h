@@ -1513,7 +1513,7 @@ static void omg_emit(Value v) {
             putchar('\n');
             break;
         case OMG_BOOL:    puts(v.v.b ? "true" : "false"); break;
-        case OMG_NONE:    putchar('\n'); break;
+        case OMG_NONE:    puts("none"); break;
         case OMG_CLOSURE: printf("<proc>\n"); break;
         case OMG_LIST:
         case OMG_DICT:
@@ -2223,7 +2223,7 @@ static const char *omg_value_to_bytes(Value v, char *buf, size_t bufsize, size_t
             if (v.v.b) { *out_len = 4; return "true"; }
             *out_len = 5; return "false";
         case OMG_NONE:
-            *out_len = 0; return "";
+            *out_len = 4; return "none";
         case OMG_CLOSURE:
             *out_len = 6; return "<proc>";
         case OMG_LIST:
@@ -3473,8 +3473,9 @@ static int omg_dict_find_n(OmgDict *d, const char *key, size_t klen) {
     return omg_dict_find_nh(d, key, klen, omg_str_hash_n(key, klen));
 }
 
-/* The same for a key of any kind. */
+/* The same for a key of any kind. Nothing is kept under `none`. */
 static int omg_dict_find_val(OmgDict *d, Value key) {
+    if (key.tag == OMG_NONE) return -1;
     uint64_t h = key.tag == OMG_INT ? omg_number_hash(key.v.i) : 0;
     if (h) return omg_dict_find_nh(d, NULL, 0, h);
     char buf[64];
@@ -3590,6 +3591,7 @@ static void omg_dict_set_val(OmgDict *d, Value key, Value v) {
         return;
     }
     if (d->frozen) omg_panic("FrozenWriteError", "Imported modules are read-only");
+    if (key.tag == OMG_NONE) omg_panic("TypeError", "none is no key");
     const char *k = omg_value_to_bytes(key, buf, sizeof(buf), &klen);
     omg_dict_set_n(d, k, klen, v);
     omg_bytes_done(key, k);
@@ -3952,6 +3954,7 @@ static Value omg_has_key(Value v, Value k) {
         r.v.b = omg_dict_find_val(v.v.d, k) >= 0;
         if (r.v.b || !v.v.d->has_class) return r;
     }
+    if (k.tag == OMG_NONE) { r.v.b = 0; return r; }
     char kbuf[64];
     size_t klen = 0;
     const char *ks = omg_value_to_bytes(k, kbuf, sizeof(kbuf), &klen);
@@ -4330,7 +4333,6 @@ static void omg_out_value(OmgOut *out, Value v);
 /* What a List or Dict holds: as it is written in a program (ADR 103). */
 static void omg_out_inside(OmgOut *out, Value v) {
     if (v.tag == OMG_STR) omg_out_quoted(out, v.v.s->data, v.v.s->len);
-    else if (v.tag == OMG_NONE) omg_out_write(out, "none", 4);
     else omg_out_value(out, v);
 }
 
@@ -4343,7 +4345,7 @@ static void omg_out_value(OmgOut *out, Value v) {
         case OMG_FLOAT:   omg_out_puts(out, omg_float_format(v.v.f, buf, sizeof(buf))); break;
         case OMG_STR:     omg_out_write(out, v.v.s->data, v.v.s->len); break;
         case OMG_BOOL:    omg_out_puts(out, v.v.b ? "true" : "false"); break;
-        case OMG_NONE:    break;
+        case OMG_NONE:    omg_out_puts(out, "none"); break;
         case OMG_CLOSURE: omg_out_puts(out, "<proc>"); break;
         case OMG_LIST: {
             if (!omg_print_enter(v.v.l)) { omg_out_puts(out, "[...]"); break; }
@@ -4741,6 +4743,7 @@ OMG_NOINLINE static Value omg_index_slow(Value base, Value idx) {
                 return base.v.d->entries[at].val;
             }
         }
+        if (idx.tag == OMG_NONE) omg_panic("KeyError", "none is no key");
         const char *k = omg_value_to_bytes(idx, buf, sizeof(buf), &klen);
         uint64_t h = omg_str_hash_n(k, klen);
         if (omg_dict_find_nh(base.v.d, k, klen, h) < 0 && !omg_method_of(base.v.d, k, klen, h)) {

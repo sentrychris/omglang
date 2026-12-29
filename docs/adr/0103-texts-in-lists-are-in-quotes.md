@@ -51,7 +51,7 @@ is shown is no mistake. So it has to come now or never. The next version changes
 - **Quotes only for texts that could be something else** (`"1"`, `""`, `"none"`, `"a, b"`). Shorter lists of names, but how a text is shown
   would depend on what is in it, and `[a, "b, c"]` looks like two kinds of values.
 - **`none` as a word on its own too**, so that `"total: " + none` is `total: none`. That is a question of what `+` does with `none`,
-  and is on the list of [production.md](../production.md#what-should-change-before-10) by itself.
+  and [ADR 115](0115-none-is-shown-as-none.md) answers it by itself.
 - **Leaving it, and `--check` warns.** It cannot know what somebody reads off a screen.
 
 ## Consequences
