@@ -471,7 +471,8 @@ section "Syntax: hints for people who know another language"
 while IFS= read -r written && IFS= read -r told; do
     printf ';;;omg\n%b\n' "$written" > "$TMPDIR_TEST/hint.omg"
     said=$("$OMG_NATIVE" "$TMPDIR_TEST/hint.omg" 2>&1 | tr -d '\r' |
-        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-zA-Z]* (\(.*\)) on line .*$/    \1/p' | head -n 1)
+        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-zA-Z.]* (\(.*\)) on line .*$/    \1/p' \
+            -e 's/^ModuleImportError: .* (\(.*\)) on line .*$/    \1/p' | head -n 1)
     printf '%s\n%s\n' "$written" "$said"
 done < tests/fixtures/hints.txt > "$TMPDIR_TEST/hints.txt"
 assert_eq "each says how it is written here" "" "$(diff tests/fixtures/hints.txt "$TMPDIR_TEST/hints.txt")"
@@ -491,10 +492,18 @@ assert_contains "and they are said" "a List has no field or method 'forEach' (it
 
 # What all of these say of the library is there.
 hints_std=$({ sed -n '/^alloc CC_IN_STD := /,/^})/p' src/compiler.omg | grep -o '"[a-z]*\.[a-z_]*"' | tr -d '"'
+    sed -n '/^alloc CC_OTHER_MEMBERS := /,/^})/p' src/compiler.omg | grep -oE '\b(json|csv|random|time|math|str|list|dict|regex|files|path|process)\.[a-z_]+' 
     printf '%s\n' "$hints_ways" | sed -n 's/^.*=\([a-z]*\.[a-z_]*\)(.*, from std\/[a-z]*$/\1/p'; } | sort -u)
 assert_eq "the library has what the hints say" "" "$(for one in ${hints_std:-none.at_all}; do
-    grep -q "^proc ${one#*.}(" "std/${one%%.*}.omg" || echo "$one"
+    grep -qE "^(proc|class) ${one#*.}\\b" "std/${one%%.*}.omg" || echo "$one"
 done)"
+# And no name is said to be missing that is there.
+assert_eq "the library does not have what they say is called otherwise" "" "$("$OMG_NATIVE" -e 'import "src/compiler.omg" as cc
+for file, names in cc.CC_OTHER_MEMBERS {
+    alloc text := "\n" + read_file("std/" + file + ".omg")
+    for name in names { for before in ["\nproc ", "\nalloc ", "\nclass "] { for after in ["(", " "] { if str_find(text, before + name + after) >= 0 { emit file + "." + name } } } }
+}
+for name, one in cc.CC_OTHER_MODULES { if name in cc.CC_STD or one not in cc.CC_STD { emit name } }' 2>&1)"
 
 section "Names that nothing declares"
 
