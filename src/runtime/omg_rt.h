@@ -120,7 +120,9 @@
 #ifdef OMG_COROUTINES
 #ifndef _WIN32
 #include <sys/mman.h>
+#if defined(OMG_UCONTEXT) || !(defined(__aarch64__) || defined(__x86_64__) && !defined(__ILP32__))
 #include <ucontext.h>     /* for processors that omg_switch() is not written for */
+#endif
 #endif
 #ifndef __has_feature
 #define __has_feature(WHAT) 0
