@@ -1180,6 +1180,7 @@ kernel_net() {
         # how often a segment that is on its way is looked at is counted
         sed 's/^proc seg_at(sk, i) {$/alloc seg_looks := 0\n&\n    seg_looks += 1/' "tools/os/kernel/$file.omg"
     done
+    sed -n -e '/^alloc SOCK_PIECE /p' -e '/^# === Pieces =/,/^# === Sending =/p' tools/os/kernel/sockmsg.omg
     sed -n '/^alloc fenced /,/^# === Memory ===/p' tests/os/around.omg
     cat tests/os/net_around.omg tests/os/net.omg
 }
