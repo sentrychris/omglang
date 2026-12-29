@@ -365,3 +365,10 @@ assert_eq "an error in --eval" "  1:10 | emit 1 + )" \
     "$("$OMG_NATIVE" --eval 'emit 1 + )' 2>&1 | tr -d '\r' | sed -n 2p)"
 assert_eq "an error in the REPL" "  hint: ':=' gives a variable a value, '==' compares" \
     "$(printf 'x = 1\n' | "$OMG_NATIVE" 2>&1 | tr -d '\r' | grep hint)"
+
+section "Syntax: the bytecode knows the place of each instruction"
+
+# tests/places/cases.omg says what can fail where; the other files are looked at for names
+# and operators that do not stand where the bytecode has them.
+assert_eq "cases, the standard library and the toolchain" "all in place" \
+    "$("$OMG_NATIVE" tests/places/places.omg tests/places/cases.omg std/*.omg examples/*.omg src/omg.omg 2>&1 | tr -d '\r' | tail -n +2)"
