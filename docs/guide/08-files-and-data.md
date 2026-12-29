@@ -5,37 +5,48 @@
 ```omg
 ;;;omg
 import "std/files" as files
+import "std/path" as path
 
-files.save("notes.txt", "milk\nbread\n")
-files.add_to("notes.txt", "tea\n")
+alloc folder := files.temp_dir()        # a new, empty one
+alloc notes := path.join(folder, "notes.txt")
 
-emit read_file("notes.txt")
-emit files.lines("notes.txt")           # [milk, bread, tea]
-emit file_exists("notes.txt")           # true
-file_remove("notes.txt")
+files.save(notes, "milk\nbread\n")
+files.add_to(notes, "tea\n")
+
+emit read_file(notes)
+emit files.lines(notes)                 # [milk, bread, tea]
+emit file_exists(notes)                 # true
+files.remove_tree(folder)
 ```
+
+While you try things out, let your programs work in a folder of their own, as this one does.
+`files.save` replaces a file that is there, and `files.remove_tree` removes a folder with
+everything in it. Neither asks, and there is no way back.
 
 `read_file` gives all of a file as one text, and `files.lines` a list of its lines. A file
 that is not there is an error, so ask with `file_exists` when that can happen. For a file that
 is too large to be read at once, `files.each_line(path, fn)` gives one line after the other to
 a proc.
 
-A path without a `/` in front is seen from the folder in which the program was started. Put
-paths together with `path.join`, and it is right on Windows too:
+A path without a `/` in front is seen from the folder in which the program was started.
+`path.join` puts paths together, on Windows too, and `std/path` takes them apart:
 
 ```omg
 ;;;omg
 import "std/files" as files
 import "std/path" as path
 
-make_dir("photos")
-files.save(path.join("photos", "list.txt"), "none yet")
-files.save(path.join("photos", "cat.jpg"), "")
+alloc photos := files.temp_dir()
+make_dir(path.join(photos, "summer"))
+files.save(path.join(photos, "list.txt"), "none yet")
+files.save(path.join(photos, "summer/cat.jpg"), "")
 
-emit files.matching("photos", "*.jpg")          # [photos/cat.jpg]
-emit path.stem("photos/cat.jpg")                # cat
-emit path.ext("photos/cat.jpg")                 # .jpg
-files.remove_tree("photos")
+for file in files.matching(photos, "*.jpg") {   # in all folders below
+    emit path.basename(file)                    # cat.jpg
+    emit path.stem(file)                        # cat
+    emit path.ext(file)                         # .jpg
+}
+files.remove_tree(photos)
 ```
 
 ## Data
