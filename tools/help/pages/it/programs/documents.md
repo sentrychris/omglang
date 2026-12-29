@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c1bbcd8. -->
+<!-- Translated from English page d597b93e. -->
 
 # Documenti
 
@@ -52,6 +52,20 @@ per sceglierla, e prema `Enter` per leggerla o `Delete` per rimuoverla.
 Di lato c’è un elenco di tutte le note. Restano nel documento quando lo salva, così le vedono anche gli
 altri.
 
+## Pagine
+
+`F9` mostra piccole immagini di tutte le pagine, e il menu «Pagine» ha ciò che si può fare con esse. Ne
+scelga una con un clic, più d’una con `Ctrl` o `Shift`, e le ruoti, le sposti o le rimuova. Può anche
+trascinarle in un altro posto con il mouse, o premere `Alt+Up`, `Alt+Down` e `Delete`. `Ctrl+Z` annulla.
+
+«Inserisci un altro documento…» mette tutte le pagine di un altro file PDF dietro quelle che ha scelto.
+«Salva queste pagine con nome…» ne fa un documento a sé.
+
+Quando salva, le pagine che ha rimosso spariscono dal file, con tutto ciò che c’era sopra.
+
+Le pagine di un documento che qualcuno ha firmato devono restare come sono. Può comunque salvarne alcune
+come documento a sé, senza la firma.
+
 ## Firmare
 
 «Firma…» nel menu «File» mette la sua firma nel documento. Faccia clic dove deve stare, o prema `Enter`.
@@ -66,6 +80,13 @@ Chiunque può scrivere qualsiasi nome in una firma. Ogni firma ha un numero: lo 
 esempio al telefono, e confronti i due. Poi dica che conosce questa firma. Non viene controllato se
 qualcuno ha ritirato la propria.
 
+Un servizio su internet può confermare quando ha firmato, così gli altri non devono credere al suo
+orologio. Spunti «Fai confermare l’ora da un servizio» e scriva sotto il suo indirizzo, come lo indica
+l’autorità. Il servizio riceve un numero e non viene a sapere nulla del documento.
+
+Alcuni documenti stabiliscono quali campi devono restare come sono dopo una firma. La finestra lo dice
+prima che firmi, e dopo nessuno può più modificare qui quei campi.
+
 ## Sicuro da aprire
 
 Un documento può venire da chiunque. Niente di ciò che contiene viene mai eseguito, e uno che è
@@ -74,9 +95,9 @@ solo dopo una domanda che ne mostra l’indirizzo.
 
 ## Che cosa non sa ancora fare
 
-Non cambia ciò che c’è sulle pagine, né quali pagine ci sono. Le chiavi su carte non possono essere usate
-per firmare.
+Non cambia ciò che c’è sulle pagine. Le chiavi su carte non possono essere usate per firmare.
 
 In un terminale [pdftotext](../commands/pdftotext.md) scrive il testo di un documento,
 [pdfinfo](../commands/pdfinfo.md) dice che cosa se ne sa, e [pdftoppm](../commands/pdftoppm.md) fa
-immagini delle sue pagine.
+immagini delle sue pagine. [pdfunite](../commands/pdfunite.md) unisce documenti, e
+[pdfseparate](../commands/pdfseparate.md) ne divide uno.

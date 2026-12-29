@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c1bbcd8. -->
+<!-- Translated from English page d597b93e. -->
 
 # Documentos
 
@@ -52,6 +52,20 @@ elegirla, y pulse `Enter` para leerla o `Delete` para quitarla.
 A un lado hay una lista de todas las notas. Se conservan en el documento cuando lo guarda, así que los
 demás también las ven.
 
+## Páginas
+
+`F9` muestra imágenes pequeñas de todas las páginas, y el menú «Páginas» tiene lo que se puede hacer con
+ellas. Elija una con un clic, varias con `Ctrl` o `Shift`, y gírelas, muévalas o quítelas. También puede
+arrastrarlas a otro lugar con el ratón, o pulsar `Alt+Up`, `Alt+Down` y `Delete`. `Ctrl+Z` lo deshace.
+
+«Insertar otro documento…» pone todas las páginas de otro archivo PDF detrás de las que ha elegido.
+«Guardar estas páginas como…» hace con ellas un documento propio.
+
+Cuando guarda, las páginas que ha quitado desaparecen del archivo, con todo lo que había en ellas.
+
+Las páginas de un documento que alguien ha firmado tienen que quedarse como están. Aun así puede guardar
+algunas como un documento propio, sin la firma.
+
 ## Firmar
 
 «Firmar…» en el menú «Archivo» pone su firma en el documento. Haga clic donde va, o pulse `Enter`. La
@@ -65,6 +79,13 @@ Cualquiera puede escribir cualquier nombre en una firma. Cada firma tiene un nú
 persona, por teléfono por ejemplo, y compare los dos. Diga después que conoce esa firma. No se comprueba
 si alguien ha retirado la suya.
 
+Un servicio en internet puede confirmar cuándo ha firmado, para que los demás no tengan que creer a su
+reloj. Marque «Pedir a un servicio que confirme la hora» y escriba debajo su dirección, como la indica la
+autoridad. El servicio recibe un número y no se entera de nada del documento.
+
+Algunos documentos fijan qué campos tienen que quedarse como están después de una firma. La ventana se lo
+dice antes de firmar, y después nadie puede cambiar aquí esos campos.
+
 ## Seguro de abrir
 
 Un documento puede venir de cualquiera. Nada de lo que contiene se ejecuta nunca, y uno que está dañado
@@ -73,9 +94,9 @@ una pregunta que muestra su dirección.
 
 ## Lo que aún no sabe hacer
 
-No cambia lo que hay en las páginas, ni qué páginas hay. No se puede firmar con claves que están en
-tarjetas.
+No cambia lo que hay en las páginas. No se puede firmar con claves que están en tarjetas.
 
 En un terminal, [pdftotext](../commands/pdftotext.md) escribe el texto de un documento,
 [pdfinfo](../commands/pdfinfo.md) dice qué se sabe de él, y [pdftoppm](../commands/pdftoppm.md) hace
-imágenes de sus páginas.
+imágenes de sus páginas. [pdfunite](../commands/pdfunite.md) une documentos, y
+[pdfseparate](../commands/pdfseparate.md) separa uno en páginas.

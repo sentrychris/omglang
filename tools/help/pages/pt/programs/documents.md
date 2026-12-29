@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c1bbcd8. -->
+<!-- Translated from English page d597b93e. -->
 
 # Documentos
 
@@ -51,6 +51,20 @@ escolhê-la, e pressione `Enter` para lê-la ou `Delete` para removê-la.
 Uma lista de todas as notas fica ao lado. Elas são guardadas no documento quando você o salva, e assim os
 outros também as veem.
 
+## Páginas
+
+`F9` mostra imagens pequenas de todas as páginas, e o menu “Páginas” tem o que se pode fazer com elas.
+Escolha uma com um clique, várias com `Ctrl` ou `Shift`, e gire, mova ou remova. Você também pode
+arrastá-las com o mouse para outro lugar, ou pressionar `Alt+Up`, `Alt+Down` e `Delete`. `Ctrl+Z` desfaz.
+
+“Inserir outro documento…” põe todas as páginas de outro arquivo PDF atrás das que você escolheu. “Salvar
+estas páginas como…” faz delas um documento próprio.
+
+Quando você salva, as páginas que removeu somem do arquivo, com tudo o que havia nelas.
+
+As páginas de um documento que alguém assinou têm de ficar como estão. Mesmo assim, você pode salvar
+algumas delas como um documento próprio, sem a assinatura.
+
 ## Assinar
 
 “Assinar…” no menu “Arquivo” põe a sua assinatura no documento. Clique onde ela deve ficar, ou pressione
@@ -66,6 +80,13 @@ Qualquer pessoa pode escrever qualquer nome em uma assinatura. Cada assinatura t
 à pessoa, por telefone por exemplo, e compare os dois. Depois diga que você conhece essa assinatura. Não
 se verifica se alguém retirou a sua.
 
+Um serviço na internet pode confirmar quando você assinou, para que os outros não precisem acreditar no
+seu relógio. Marque “Pedir a um serviço que confirme a hora” e escreva abaixo o endereço dele, como a
+autoridade o indica. O serviço recebe um número e não fica sabendo nada do documento.
+
+Alguns documentos determinam quais campos têm de ficar como estão depois de uma assinatura. A janela diz
+isso antes de você assinar, e depois ninguém mais pode alterar esses campos aqui.
+
 ## Seguro para abrir
 
 Um documento pode vir de qualquer pessoa. Nada do que há nele é executado, e um que está danificado ou
@@ -74,8 +95,9 @@ que mostra o endereço dele.
 
 ## O que ainda não sabe fazer
 
-Não muda o que há nas páginas, nem quais páginas há. Chaves em cartões não podem ser usadas para assinar.
+Não muda o que há nas páginas. Chaves em cartões não podem ser usadas para assinar.
 
 Em um terminal, [pdftotext](../commands/pdftotext.md) escreve o texto de um documento,
 [pdfinfo](../commands/pdfinfo.md) diz o que se sabe sobre ele, e [pdftoppm](../commands/pdftoppm.md) faz
-imagens das suas páginas.
+imagens das suas páginas. [pdfunite](../commands/pdfunite.md) junta documentos, e
+[pdfseparate](../commands/pdfseparate.md) separa um.
