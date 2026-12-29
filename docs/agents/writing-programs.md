@@ -34,6 +34,7 @@ Keep top-level code small: declare globals, define procs, call
 calls and closures that behave; top-level names are globals that every
 proc shares and that cannot be declared twice.
 
+<!-- omg: not on a page -->
 ```omg
 ;;;omg
 # usage: omg main.omg FILE
