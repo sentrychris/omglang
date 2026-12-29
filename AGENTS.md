@@ -148,6 +148,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/diagnostics.omg` | Shows a syntax error with its line, a marker and a hint, and finds the ones after it |
 | `src/types.omg` | Finds wrong kinds of values for `omg --check`, from types that are written and from what is stored where |
 | `src/flow.omg` | The same for the whole program: follows every value from the line that makes it to those that use it |
+| `src/outdated.omg` | What a program uses that will go away, for `omg --check` |
 | `src/profile.omg` | Watches a program for `omg --profile` and writes the report |
 | `src/cover.omg` | Adds up which statements ran for `omg --cover` and writes the report |
 | `src/bytecode.omg` | Reads `.omgb` back in for the back ends and `--disasm` |
