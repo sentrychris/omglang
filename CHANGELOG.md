@@ -6,6 +6,12 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- G55. When the clock is set, as at the start of a computer whose own clock
+  is wrong, programs wait no longer and no shorter for that: messages stay
+  for as long as they should, a program that is asked to end has its time,
+  sound and films go on, and the web server does not close its connections.
+  Only the desktop's windows and its lock did so before.
+  `notify-send -t MS` says how long a message stays.
 - G31. Windows are several times as fast on large screens. A window of
   3840x2160 whose picture changes as a whole shows 50 pictures a second in
   place of 7, one of 1920x1080 570 in place of 41. A film in HD with 24 or 30
