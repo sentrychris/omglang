@@ -1,4 +1,4 @@
-<!-- Translated from English page dff7d79a. -->
+<!-- Translated from English page b4959e02. -->
 
 # Spreadsheet
 
@@ -78,6 +78,25 @@ opent `Alt+Down` die lijst. In andere cellen biedt het de teksten aan die al in 
 ‘Rijen en kolommen in beeld houden’ in het menu ‘Beeld’ houdt vast wat boven en naast de cel staat
 waarin u bent, zodat de namen van de kolommen blijven staan als u naar beneden gaat.
 
+## Voorwaardelijke opmaak
+
+Cellen kunnen een kleur krijgen die afhangt van wat erin staat: rood voor alles onder nul, of groen
+voor de tien grootste waarden. Selecteer de cellen en kies ‘Nieuw…’ onder ‘Voorwaardelijke opmaak’ in
+het menu ‘Opmaak’. Daar zegt u wanneer de opmaak geldt en hoe de cellen er dan uitzien. Als een waarde
+verandert, verandert de kleur mee. In hetzelfde menu staan ook:
+
+- ‘Kleuren van de kleinste tot de grootste waarde’: kleine waarden krijgen de ene kleur, grote een
+  andere, en de rest een kleur daartussen
+- ‘Balken op basis van de waarde’: in elke cel een balk, die langer is naarmate de waarde groter is
+- ‘Kleine afbeeldingen’: een pijl, een verkeerslicht of een vlag laat zien hoe groot de waarde is
+
+Met een formule kan de kleur van een andere cel afhangen. Voor de cellen `A2` tot en met `D9` kleurt
+`=$C2>100` een hele rij als de waarde in kolom `C` van die rij meer is dan 100. De formule is die voor
+de eerste cel, en de andere gebruiken de cellen naast zich, net als bij kopiëren.
+
+‘Alles op dit blad…’ toont ze in een lijst, zodat u ze kunt wijzigen of verwijderen. Als er voor een cel
+twee gelden, gaat de bovenste voor; ‘Omhoog verplaatsen’ en ‘Omlaag verplaatsen’ veranderen de volgorde.
+
 ## Afdrukken
 
 ‘Pagina…’ in het menu ‘Bestand’ heeft het papier, wat boven en onder aan elke pagina staat, en rijen
@@ -111,6 +130,6 @@ hem wilt houden.
 
 ## Wat het nog niet kan
 
-Het tekent geen grafieken, toont geen afbeeldingen, en heeft geen draaitabellen. Kleuren die van de
-waarde van een cel afhangen en regels voor wat er mag worden getypt, worden niet getoond.
-Spreadsheets van voor 2007 (`.xls`) en die met een wachtwoord kunnen niet worden geopend.
+Het tekent geen grafieken, toont geen afbeeldingen, en heeft geen draaitabellen. Regels voor wat er
+mag worden getypt, kent het niet. Spreadsheets van voor 2007 (`.xls`) en die met een wachtwoord kunnen
+niet worden geopend.

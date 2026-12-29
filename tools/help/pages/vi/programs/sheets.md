@@ -1,4 +1,4 @@
-<!-- Translated from English page dff7d79a. -->
+<!-- Translated from English page b4959e02. -->
 
 # Bảng tính
 
@@ -75,6 +75,25 @@ khác, nó đưa ra những văn bản đã có trong cột để bạn chọn.
 “Cố định hàng và cột” trong menu “Xem” giữ yên những gì ở phía trên và bên cạnh ô mà bạn đang ở, nhờ đó
 tên các cột vẫn còn khi bạn đi xuống.
 
+## Định dạng có điều kiện
+
+Ô có thể đổi màu theo nội dung của nó: chẳng hạn màu đỏ cho mọi giá trị nhỏ hơn không, hoặc màu xanh lá
+cho mười giá trị lớn nhất. Hãy chọn các ô, rồi chọn “Mới…” trong mục “Định dạng có điều kiện” của menu
+“Định dạng”. Ở đó bạn cho biết khi nào thì áp dụng, và khi ấy các ô trông ra sao. Khi một giá trị thay
+đổi, màu của ô cũng đổi theo. Trong mục đó còn có:
+
+- “Tô màu từ nhỏ đến lớn”: giá trị nhỏ có một màu, giá trị lớn có màu khác, còn lại là màu ở giữa
+- “Thanh dài ngắn theo giá trị”: mỗi ô có một thanh
+- “Hình nhỏ”: mũi tên, đèn giao thông hoặc lá cờ cho biết giá trị lớn đến đâu
+
+Nếu dùng công thức, định dạng có thể phụ thuộc vào một ô khác. Với các ô từ `A2` đến `D9`, `=$C2>100`
+tô màu cả hàng khi ô của hàng đó ở cột `C` lớn hơn 100. Công thức được viết cho ô đầu tiên, còn các ô
+khác dùng những ô bên cạnh chúng, giống như khi sao chép công thức.
+
+“Tất cả trên trang tính này…” liệt kê mọi định dạng như vậy để bạn sửa hoặc xóa bỏ. Khi hai định
+dạng cùng áp dụng cho một ô, định dạng ở trên được ưu tiên; “Chuyển lên” và “Chuyển xuống” đổi thứ
+tự của chúng.
+
 ## In
 
 “Trang…” trong menu “Tệp” có khổ giấy, những gì ở đầu và cuối mỗi trang, và các hàng lặp lại trên mỗi
@@ -105,6 +124,6 @@ Những gì bạn chưa lưu được giữ lại vài giây một lần. Nếu 
 
 ## Những gì chưa làm được
 
-Chương trình không vẽ biểu đồ, không hiện hình ảnh, và không có bảng tổng hợp (pivot). Màu thay đổi theo
-giá trị của ô và quy tắc về những gì được nhập vào không được hiển thị. Không mở được bảng từ trước năm
-2007 (`.xls`) và bảng có mật khẩu.
+Chương trình không vẽ biểu đồ, không hiện hình ảnh, và không có bảng tổng hợp (pivot). Chương trình cũng
+không biết đến các quy tắc về những gì được nhập vào ô. Không mở được bảng từ trước năm 2007 (`.xls`) và
+bảng có mật khẩu.
