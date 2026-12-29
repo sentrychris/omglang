@@ -1,0 +1,922 @@
+;;;omg
+
+# tools/code/git/repo.omg
+#
+# One repository of git, without waiting for it. Nothing here is written into .git by the editor itself: it is all done by the program `git`.
+#
+#     alloc g := repo.Git(win, {setting: proc(id) { ... }, trusted: proc() { return false }, wishes: proc() { return {} }})
+#     g.find(proc() { ... g.version ("" : there is none) ... })
+#     alloc r := repo.Repository(g, "/home/ada/hello")
+#     r.on_change.on(proc(e) { r.branch; r.files; r.ahead ... })
+#     r.refresh()
+#     r.ask(["show", "HEAD:a.omg"], {}, proc(out) { out.code, out.stdout ... })       # only looks: runs beside others
+#     r.order("Commit", ["commit", "-m", "x"], {}, proc(out) { ... })                 # changes something: one after another
+#
+# What comes back is {code, stdout: Bytes, stderr: String, kind}: kind is "" when all went well, else one of the words in `kind_of`, or "Failed".
+#
+# A folder that came from somebody else may name programs in its .git/config, and git starts them when it only looks at files: as soon as the
+# folder is open. So what the editor asks by itself in a folder that the user does not trust goes without them (`ask`). What the user tells git
+# to do (`order`) is as it is in a terminal: with hooks and filters.
+
+import "std/path" as path
+import "std/time" as time
+import "../base/run.omg" as run
+import "../base/event.omg" as event
+import "../base/util.omg" as util
+import "parse.omg" as parse
+
+alloc OLDEST := "2.17"                 # status --find-renames; older ones have been without repairs since 2019
+alloc BESIDE := 6                      # so many run at the same time
+alloc PIECE := 30000                   # bytes of names in one command: Windows takes 32767 in all
+alloc TRIES := 10                      # when another git holds the lock
+
+# It must not ask anything in a terminal that nobody sees, and not open an editor there. What it says is read by programs, so it is English.
+# The variables of a git that started this editor are not for others.
+alloc QUIET := {
+    GIT_TERMINAL_PROMPT: "0", GIT_PAGER: "cat", LANGUAGE: "en", LC_ALL: "C.UTF-8", LANG: "C.UTF-8", GIT_DIR: none, GIT_WORK_TREE: none, GIT_INDEX_FILE: none, GIT_PREFIX: none,
+    GIT_CONFIG_PARAMETERS: none, GIT_CONFIG_COUNT: none
+}
+# Of a folder that nobody trusts: no programs, and no other computer is asked for what this one lacks.
+alloc ALONE := {GIT_ALLOW_PROTOCOL: "none", GIT_NO_LAZY_FETCH: "1"}
+alloc CAREFUL := ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"]
+
+proc has(text: String, what: String): Bool { return str_find(text, what) >= 0 }
+# What went wrong, by what git says. "" when it does not say anything that is known.
+proc kind_of(says: String, out: String): String {
+    if has(says, "Another git process seems to be running") or has(says, "If no other git process is currently running") or has(says, ".lock': File exists") { return "RepositoryIsLocked" }
+    if has(says, "Authentication failed") or has(says, "could not read Username") or has(says, "could not read Password") or has(says, "Permission denied (publickey") { return "AuthenticationFailed" }
+    if has(says, "ot a git repository") { return "NotAGitRepository" }
+    if has(says, "bad config") { return "BadConfigFile" }
+    if has(says, "detected dubious ownership in repository at") { return "NotASafeGitRepository" }
+    if has(says, "Repository not found") or has(says, "does not appear to be a git repository") { return "RepositoryNotFound" }
+    if has(says, "unable to access") { return "CantAccessRemote" }
+    if has(says, "is not fully merged") { return "BranchNotFullyMerged" }
+    if has(says, "ouldn't find remote ref") { return "NoRemoteReference" }
+    if has(says, "A branch named '") or has(says, "a branch named '") { return "BranchAlreadyExists" }
+    if has(says, "is not a valid branch name") { return "InvalidBranchName" }
+    if has(says, "ommit your changes or stash them") or has(says, "annot pull with rebase: You have unstaged changes") or has(says, "ou have unstaged changes") { return "DirtyWorkTree" }
+    if has(says, "ontains modified or untracked files") or has(says, "use --force to delete it") { return "WorktreeContainsChanges" }
+    if has(says, "is already used by worktree at") or has(says, "is already checked out at") { return "WorktreeBranchAlreadyUsed" }
+    if has(says, "not possible because you have unmerged files") or has(says, "ou have not concluded your merge") { return "UnmergedChanges" }
+    if has(says, "Aborting commit due to empty commit message") { return "EmptyCommitMessage" }
+    if has(says, "Please tell me who you are") or has(says, "user.useConfigOnly set but no") or has(says, "no email was given") or has(says, "no name was given") or has(says, "empty ident name") { return "NoUserNameConfigured" }
+    if has(says, "ou are on a branch yet to be born") { return "BranchNotYetBorn" }
+    if has(says, "o upstream branch") or has(says, "no tracking information") { return "NoUpstreamBranch" }
+    if has(says, "No remote repository specified") { return "NoRemoteRepositorySpecified" }
+    if has(says, "ould not read from remote repository") { return "RemoteConnectionError" }
+    if has(says, "failed to push some refs to") {
+        if has(says, "(stale info)") { return "ForcePushWithLeaseRejected" }
+        if has(says, "(remote ref updated since checkout)") { return "ForcePushWithLeaseIfIncludesRejected" }
+        return "PushRejected"
+    }
+    if has(says, "would clobber existing tag") { return "TagConflict" }
+    if has(says, "annot rebase onto multiple branches") { return "CantRebaseMultipleBranches" }
+    if has(says, "annot lock ref") or has(says, "nable to update local ref") { return "CantLockRef" }
+    if has(says, "he previous cherry-pick is now empty") { return "CherryPickEmpty" }
+    if has(says, "o stash found") or has(says, "o stash entries found") { return "NoStashFound" }
+    if has(says, "ould be overwritten by") or has(says, "already exists, no checkout") { return "LocalChangesOverwritten" }
+    if has(says, "patch does not apply") { return "PatchDoesNotApply" }
+    if has(out, "CONFLICT ") or has(says, "CONFLICT ") or has(says, "could not apply ") { return "Conflict" }
+    if has(out, "No local changes to save") { return "NoLocalChanges" }
+    if has(out, "othing to commit") or has(out, "othing added to commit") or has(out, "no changes added to commit") { return "NothingToCommit" }
+    return ""
+}
+# What it says about it in one line for a person: without "error: " and "fatal: ", and without its hints.
+proc says(r: Dict): String {
+    alloc best := ""
+    for l in parse.lines_of(string_bytes(r.stderr)) {
+        if l[:5] == "hint:" or l == "" or l[:8] == "warning:" { continue }
+        for word in ["error: ", "fatal: ", "remote: ", "ERROR: "] { if l[:length(word)] == word { l := l[length(word):] } }
+        if best == "" { best := l }
+    }
+    if best == "" { for l in parse.lines_of(r.stdout) { if best == "" and l != "" { best := l } } }
+    return best
+}
+
+# "2.43.0" and "2.9": -1, 0 or 1 as a number is smaller, the same or bigger.
+proc compare(a: String, b: String): Int {
+    alloc x := parse.cut(a, ".")
+    alloc y := parse.cut(b, ".")
+    for i in 0..3 {
+        alloc m := i < length(x) ? parse.number(x[i]) : 0
+        alloc n := i < length(y) ? parse.number(y[i]) : 0
+        if m != n { return m < n ? -1 : 1 }
+    }
+    return 0
+}
+
+# --- the program ---------------------------------------------------------------------------
+
+class Git {
+    alloc program := "git"
+    alloc version := ""                # "": there is none
+    alloc known := false               # has anybody looked?
+    alloc waiting := []                # [proc]: what begins when one of those that run has ended
+    alloc now := 0                     # how many run
+    alloc all := []                    # those that run
+    alloc gone := false
+
+    # host: {setting: proc(id), trusted: proc() -> is what the folder names started?, wishes: proc() -> more of the environment for what the user orders}
+    proc init(win, host: Dict) {
+        self.win := win
+        self.host := host
+        self.on_line := event.Event()      # {text, bad}: for the log
+        self.on_found := event.Event()
+    }
+    proc setting(id) {
+        alloc fn := self.host["setting"]
+        return fn(id)
+    }
+    proc trusted(): Bool {
+        alloc fn := self.host["trusted"]
+        return fn()
+    }
+    proc wishes(): Dict {
+        alloc fn := self.host["wishes"]
+        return fn()
+    }
+    proc say(text: String) { return self.on_line.fire({text: text, bad: false}) }
+    proc complain(text: String) { return self.on_line.fire({text: text, bad: true}) }
+
+    # Which git: the setting git.path (one, or several to try), then the one in PATH.
+    proc find(fn: Proc) {
+        alloc wish := self.setting("git.path")
+        alloc tries := [p for p in (type_of(wish) == type_of([]) ? wish : [wish ?? ""]) if type_of(p) == type_of("") and p != ""]
+        append(tries, "git")
+        if util.WINDOWS { for name in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)", "LocalAppData"] { if env_get(name) != none { append(tries, env_get(name) + (name == "LocalAppData" ? "\\Programs" : "") + "\\Git\\cmd\\git.exe") } } }
+        proc next(i) {
+            if i == length(tries) {
+                self.known := true
+                self.version := ""
+                self.complain("Git was not found. Install it, or say in the setting \"git.path\" where it is.")
+                self.on_found.fire(none)
+                return fn()
+            }
+            return run.all(self.win, [tries[i], "--version"], {env: QUIET}, proc(r) {
+                alloc text := bytes_to_string(r.stdout)
+                if r.code != 0 or text[:12] != "git version " { return next(i + 1) }
+                alloc at := 12
+                loop at < length(text) and (text[at] >= "0" and text[at] <= "9" or text[at] == ".") { at += 1 }
+                self.program := tries[i]
+                self.version := text[12:at]
+                loop self.version[-1:] == "." { self.version := self.version[:length(self.version) - 1] }
+                self.known := true
+                self.say(f"Using git \"{self.version}\" from \"{self.program}\"")
+                self.on_found.fire(none)
+                return fn()
+            })
+        }
+        return next(0)
+    }
+    proc is_there(): Bool { return self.version != "" }
+    proc is_old(): Bool { return self.version != "" and compare(self.version, OLDEST) < 0 }
+    proc at_least(v: String): Bool { return compare(self.version, v) >= 0 }
+
+    # Start it. how: {env, input, quiet: not in the log, before: arguments that are not shown, hear: proc(Bytes) for what comes at once instead of
+    # stdout at the end, complain: proc(text)}. Returns the program (.kill()), or none.
+    proc start(dir: String, words: [String], how: Dict, fn: Proc) {
+        alloc began := clock_ms()
+        alloc options := {dir: dir, env: {**QUIET, **(how.env ?? {})}}
+        alloc p := none
+        proc ended(r) {
+            self.all := [q for q in self.all if q != p]
+            r.kind := r.code == 0 ? "" : kind_of(r.stderr, length(r.stdout) < 100000 ? bytes_to_string(r.stdout) : "")
+            if r.code != 0 and r.kind == "" { r.kind := "Failed" }
+            r.words := words
+            if (how.quiet ?? false) == false {
+                self.say(f"> git {shown(words)} [{clock_ms() - began}ms]{p != none and has_key(how, "stopped") ? " (cancelled)" : ""}")
+                alloc show := self.setting("git.commandsToLog") ?? []
+                if length(r.stdout) > 0 and length([w for w in words if w in show]) > 0 { self.say(bytes_to_string(r.stdout)) }
+                if r.stderr != "" { self.say(r.stderr) }
+            }
+            return fn(r)
+        }
+        alloc argv := [self.program, *(how.before ?? []), *words]
+        if self.version == "" {
+            self.win.after(0, proc() { fn({code: 127, stdout: bytes_repeat(0, 0), stderr: "Git was not found.", kind: "NoGit", words: words}) })
+            return none
+        }
+        if not has_key(how, "hear") {
+            if has_key(how, "input") { options.input := how.input }
+            p := run.all(self.win, argv, options, ended)
+        } else {
+            options.speaks := "bytes"
+            alloc hear := how["hear"]
+            try {
+                p := run.Program(self.win, argv, options, {hear: hear, complain: how.complain ?? none, ended: proc(code) { ended({code: code, stdout: bytes_repeat(0, 0), stderr: p.complaints}) }})
+            } except e: ValueError {
+                self.win.after(0, proc() { ended({code: 127, stdout: bytes_repeat(0, 0), stderr: e}) })
+                return none
+            }
+            if has_key(how, "input") { p.send(how.input) }
+            p.finish()
+        }
+        if p != none { append(self.all, p) }
+        return p
+    }
+    # The same, when not too many run: for all that only looks. Returns a proc that ends it.
+    proc beside(dir: String, words: [String], how: Dict, fn: Proc): Proc {
+        alloc state := {p: none, off: false}
+        proc begin() {
+            if state.off { return none }
+            self.now += 1
+            state.p := self.start(dir, words, how, proc(r) {
+                self.now -= 1
+                loop self.now < BESIDE and length(self.waiting) > 0 {
+                    alloc next := self.waiting[0]
+                    self.waiting := self.waiting[1:]
+                    next()
+                }
+                if state.off == false { fn(r) }
+            })
+            return none
+        }
+        if self.now < BESIDE { begin() } else { append(self.waiting, begin) }
+        return proc() {
+            state.off := true
+            how.stopped := true
+            if state.p != none { state.p.kill() }
+        }
+    }
+    # The window is about to go.
+    proc leave() {
+        self.gone := true
+        self.waiting := []
+        for p in self.all { p.leave() }
+        self.all := []
+        return none
+    }
+}
+# The words of a command as one would write them, for the log: without passwords in addresses.
+proc shown(words: [String]): String {
+    alloc out := []
+    for w in words {
+        alloc at := str_find(w, "://")
+        if at > 0 {
+            alloc end := str_find(w, "@", at)
+            alloc slash := str_find(w, "/", at + 3)
+            alloc colon := str_find(w, ":", at + 3)
+            if end > 0 and colon > 0 and colon < end and (slash < 0 or end < slash) { w := w[:colon] + ":***" + w[end:] }
+        }
+        append(out, length(w) > 200 ? w[:200] + "..." : (w == "" or has(w, " ") or has(w, "\n") ? f"\"{w}\"" : w))
+        if length(out) > 40 {
+            append(out, f"... ({length(words) - 40} more)")
+            break
+        }
+    }
+    return list_join(out, " ")
+}
+
+# --- where a repository is ------------------------------------------------------------------
+
+# A path without links in it, as git says it.
+proc real(p: String): String {
+    alloc todo := path.split_parts(path.normalize(p))
+    alloc now := ""
+    alloc links := 0
+    loop length(todo) > 0 {
+        alloc next := now == "" ? todo[0] : path.join(now, todo[0])
+        todo := todo[1:]
+        alloc i := file_info(next)
+        if i == none or i.kind != "link" or links > 40 {
+            now := next
+            continue
+        }
+        links += 1
+        alloc to := link_target(next)
+        todo := [*path.split_parts(path.normalize(path.is_abs(to) ? to : path.join(now, to))), *todo]
+        now := ""
+    }
+    return now
+}
+# Where the repository begins that a folder or file is in, "" when there is none.
+proc top_of(p: String): String {
+    alloc now := p
+    loop true {
+        if file_exists(path.join(now, ".git")) { return now }
+        alloc up := path.dirname(now)
+        if up == now or up == "" or up == "." { return "" }
+        now := up
+    }
+}
+# The folder with HEAD and index of the repository in `top`: {git, common}, or none. .git is a file in submodules and worktrees.
+proc places(top: String): Dict? {
+    alloc g := path.join(top, ".git")
+    if not file_exists(g) { return none }
+    try {
+        if not is_dir(g) {
+            alloc text := read_file(g)
+            if text[:8] != "gitdir: " { return none }
+            g := first_line(text[8:])
+            if not path.is_abs(g) { g := path.normalize(path.join(top, g)) }
+        }
+        alloc common := g
+        alloc file := path.join(g, "commondir")
+        if file_exists(file) {
+            common := first_line(read_file(file))
+            if not path.is_abs(common) { common := path.normalize(path.join(g, common)) }
+        }
+        return {git: g, common: common}
+    } except { return none }
+}
+proc first_line(s: String): String {
+    alloc n := length(s)
+    loop n > 0 and s[n - 1] in ["\n", "\r"] { n -= 1 }
+    return s[:n]
+}
+
+# --- one repository -----------------------------------------------------------------------------
+
+class Repository {
+    alloc known := false               # has status been read?
+    alloc problem := none              # why it could not be: what `start` gives
+    alloc oid := ""                    # the commit, "" before the first
+    alloc branch := ""                 # "" while no branch is checked out
+    alloc upstream := ""               # "origin/main", "" when there is none
+    alloc ahead := 0
+    alloc behind := 0
+    alloc files := []                  # as parse.status has them
+    alloc more := false                # there are more than git.statusLimit
+    alloc merging := false
+    alloc rebasing := false
+    alloc picking := false             # a cherry-pick stands still
+    alloc reverting := false
+    alloc config := {}                 # "user.name" -> value, the last one counts
+    alloc remotes := []                # [{name, fetch, push, read_only}, ...]
+    alloc tracked := {}                # branch -> {remote, name}: what is set for it
+    alloc stashes := 0
+    alloc took := 0                    # ms of the last status
+
+    alloc queue := []                  # orders that wait
+    alloc busy := false
+    alloc running := {}                # name of what is being done -> how many of them
+    alloc looking := false
+    alloc again := false
+    alloc closed := false
+    alloc filters := []                # what switches off the programs that the folder names; none: that cannot be done
+    alloc stamp := ""
+
+    proc init(git: Git, top: String) {
+        self.git := git
+        self.win := git.win
+        self.top := top
+        self.place := places(top) ?? {git: path.join(top, ".git"), common: path.join(top, ".git")}
+        self.kind := self.place.common != self.place.git ? "worktree" : (has(self.place.git, "/modules/") and not is_dir(path.join(top, ".git")) ? "submodule" : "repository")
+        self.on_change := event.Event()        # {}: status has been read
+        self.on_running := event.Event()       # name: begins or has ended
+        self.on_order := event.Event()         # {name, result}: something was done
+        self.fn_status := none
+    }
+    proc name(): String { return path.basename(self.top) }
+    # The path of a file in it, as git has it: "" for the folder itself, none when it is somewhere else.
+    proc inside(p: String): String? {
+        if p == self.top { return "" }
+        alloc from := self.top == "/" ? "/" : self.top + "/"
+        return p[:length(from)] == from ? p[length(from):] : none
+    }
+    proc whole(name: String): String { return self.top == "/" ? "/" + name : self.top + "/" + name }
+
+    # --- looking ---
+
+    proc careful(): Bool { return self.git.trusted() == false }
+    # Ask git something. how as in Git.start; also net: another computer may be asked.
+    proc ask(words: [String], how: Dict, fn: Proc): Proc {
+        alloc h := {**how, before: ["--no-optional-locks", *(how.before ?? [])]}
+        if self.careful() {
+            if self.filters == none {
+                self.win.after(0, proc() { fn({code: 1, stdout: bytes_repeat(0, 0), stderr: "The settings of this folder start programs.", kind: "Untrusted", words: words}) })
+                return proc() { }
+            }
+            h.before := [*h.before, *CAREFUL, *self.filters]
+            h.env := {**(how.env ?? {}), **ALONE}
+        }
+        return self.git.beside(self.top, words, h, fn)
+    }
+
+    # Read again how things stand. Several wishes at once are one; one that comes meanwhile is another.
+    proc refresh() {
+        if self.closed { return none }
+        if self.looking or self.busy {
+            self.again := true
+            return none
+        }
+        self.looking := true
+        self.again := false
+        self.stamp := self.stamp_now()
+        alloc began := clock_ms()
+        self.read_config(proc() {
+            alloc words := ["status", "--porcelain=v2", "--branch", "-z"]
+            if self.git.at_least("2.35") { append(words, "--show-stash") }
+            append(words, (self.git.setting("git.untrackedChanges") ?? "mixed") == "hidden" ? "-uno" : "-uall")
+            if self.git.setting("git.ignoreSubmodules") == true { append(words, "--ignore-submodules") } elif self.careful() { append(words, "--ignore-submodules=dirty") }
+            alloc like := self.git.setting("git.similarityThreshold") ?? 50
+            if like != 50 { append(words, f"--find-renames={like}%") }
+            alloc limit := self.git.setting("git.statusLimit") ?? 10000
+            alloc parts := []
+            alloc seen := 0
+            alloc full := false
+            alloc stop := none
+            stop := self.ask(words, {quiet: false, hear: proc(b) {
+                if full { return none }
+                append(parts, b)
+                if limit > 0 {
+                    seen += parse.zeros_in(b)
+                    # headers and old names count too: then a little more is read than has to be
+                    if seen > limit * 2 + 10 {
+                        full := true
+                        stop()
+                        self.took := clock_ms() - began
+                        self.take(parse.status(joined(parts), limit))
+                    }
+                }
+            }}, proc(r) {
+                self.took := clock_ms() - began
+                if r.code != 0 { return self.fail(r) }
+                self.take(parse.status(joined(parts), limit))
+            })
+        })
+        return none
+    }
+    proc fail(r) {
+        self.problem := r
+        return self.looked()
+    }
+    proc take(s) {
+        self.problem := none
+        self.oid := s.oid
+        self.branch := s.branch
+        self.upstream := s.upstream
+        self.ahead := s.ahead
+        self.behind := s.behind
+        self.files := s.files
+        self.more := s.more
+        self.stashes := s.stashes
+        alloc g := self.place.git
+        self.merging := file_exists(path.join(g, "MERGE_HEAD"))
+        self.rebasing := file_exists(path.join(g, "rebase-merge")) or file_exists(path.join(g, "rebase-apply"))
+        self.picking := file_exists(path.join(g, "CHERRY_PICK_HEAD")) and self.rebasing == false
+        self.reverting := file_exists(path.join(g, "REVERT_HEAD"))
+        return self.looked()
+    }
+    proc looked() {
+        self.looking := false
+        if self.closed { return none }
+        self.known := true
+        self.on_change.fire({})
+        if self.again { self.refresh() }
+        return none
+    }
+    # The settings of git here, and which of them start programs. Reading them starts none.
+    proc read_config(fn: Proc) {
+        proc take(b, scoped) {
+            self.config := {}
+            self.tracked := {}
+            alloc by := {}
+            alloc off := []
+            alloc scope := "local"
+            alloc i := 0
+            alloc words := parse.zeros(b, false)
+            alloc names := {}
+            loop i < length(words) {
+                if scoped {
+                    scope := words[i]
+                    i += 1
+                    if i == length(words) { break }
+                }
+                alloc w := words[i]
+                i += 1
+                alloc nl := str_find(w, "\n")
+                alloc key := nl < 0 ? w : w[:nl]
+                alloc value := nl < 0 ? "true" : w[nl + 1:]
+                self.config[key] := value
+                if key[:7] == "remote." {
+                    alloc name := parse.middle(key)
+                    alloc last := parse.last_word(key)
+                    if last in ["url", "pushurl"] {
+                        if not has_key(by, name) { by[name] := {name: name, fetch: "", push: ""} }
+                        if last == "url" and by[name].fetch == "" { by[name].fetch := value }
+                        if last == "pushurl" and by[name].push == "" { by[name].push := value }
+                    }
+                }
+                if key[:7] == "branch." {
+                    alloc b2 := parse.middle(key)
+                    if not has_key(self.tracked, b2) { self.tracked[b2] := {remote: "", name: ""} }
+                    if parse.last_word(key) == "remote" { self.tracked[b2].remote := value }
+                    if parse.last_word(key) == "merge" { self.tracked[b2].name := value[:11] == "refs/heads/" ? value[11:] : value }
+                }
+                if key[:7] == "filter." and scope not in ["system", "global", "command"] { names[parse.middle(key)] := true }
+            }
+            self.filters := []
+            for name in names {
+                if has(name, "=") {
+                    self.filters := none
+                    break
+                }
+                for what in ["clean=", "smudge=", "process=", "required=false"] {
+                    append(self.filters, "-c")
+                    append(self.filters, f"filter.{name}.{what}")
+                }
+            }
+            self.remotes := []
+            for k, r in by {
+                if r.push == "" { r.push := r.fetch }
+                r.read_only := r.push in ["", "no_push"]
+                append(self.remotes, r)
+            }
+            return fn()
+        }
+        alloc words := ["config", "--list", "--includes", "-z"]
+        alloc h := {quiet: true, before: ["-c", "core.fsmonitor=false"]}
+        self.git.beside(self.top, [*words, "--show-scope"], h, proc(r) {
+            if r.code == 0 { return take(r.stdout, true) }
+            # an older git, which cannot say where a setting comes from: then all of them are taken for the folder's
+            return self.git.beside(self.top, words, h, proc(r2) { return r2.code == 0 ? take(r2.stdout, false) : self.fail(r2) })
+        })
+        return none
+    }
+
+    # The times of the files in .git that change when somebody else does something here.
+    proc stamp_now(): String {
+        alloc g := self.place.git
+        alloc c := self.place.common
+        alloc files := [path.join(g, "HEAD"), path.join(g, "index"), path.join(g, "MERGE_HEAD"), path.join(g, "CHERRY_PICK_HEAD"), path.join(g, "rebase-merge"), path.join(g, "rebase-apply"), path.join(g, "logs/HEAD"), path.join(g, "FETCH_HEAD"),
+            path.join(c, "config"), path.join(c, "packed-refs"), path.join(c, "refs/stash")]
+        if self.branch != "" { append(files, path.join(c, "refs/heads/" + self.branch)) }
+        if self.upstream != "" { append(files, path.join(c, "refs/remotes/" + self.upstream)) }
+        alloc out := []
+        for f in files {
+            alloc i := file_info(f)
+            append(out, i == none ? "-" : f"{i.mtime}.{i.size}.{i.inode}")
+        }
+        return list_join(out, " ")
+    }
+    # Has somebody else done something? Cheap: to be asked every second.
+    proc look() {
+        if self.busy or self.looking or self.closed { return none }
+        if not is_dir(self.top) or not file_exists(path.join(self.top, ".git")) {
+            self.closed := true
+            self.on_change.fire({gone: true})
+            return none
+        }
+        if self.stamp_now() != self.stamp { self.refresh() }
+        return none
+    }
+
+    # --- doing ---
+
+    # Do something with several commands, when all that was wished before is done. fn gets a proc: call it at the end with the last result.
+    # `go` (below) starts the commands in it.
+    proc turn(name: String, fn: Proc, done: Proc) {
+        append(self.queue, {name: name, fn: fn, done: done})
+        self.running[name] := (self.running[name] ?? 0) + 1
+        self.on_running.fire(name)
+        return self.next()
+    }
+    proc next() {
+        if self.busy or length(self.queue) == 0 { return none }
+        self.busy := true
+        alloc q := self.queue[0]
+        self.queue := self.queue[1:]
+        alloc fn := q.fn
+        alloc once := false
+        return fn(proc(r) {
+            if once { return none }
+            once := true
+            self.busy := false
+            self.running[q.name] -= 1
+            if self.running[q.name] == 0 { dict_delete(self.running, q.name) }
+            alloc done := q.done
+            done(r)
+            self.on_running.fire(q.name)
+            self.on_order.fire({name: q.name, result: r})
+            if length(self.queue) == 0 { self.refresh() }
+            self.next()
+        })
+    }
+    proc is_running(name: String): Bool { return has_key(self.running, name) }
+    # One command of a turn. When another git holds the lock it is tried again.
+    proc go(words: [String], how: Dict, fn: Proc) {
+        proc once(k) {
+            alloc p := self.git.start(self.top, words, {**how, env: {**self.git.wishes(), **(how.env ?? {})}}, proc(r) {
+                if r.kind == "RepositoryIsLocked" and k < TRIES {
+                    self.win.after(k * k * 50, proc() { once(k + 1) })
+                    return none
+                }
+                return fn(r)
+            })
+            if has_key(how, "started") {
+                alloc started := how["started"]
+                started(p)
+            }
+            return none
+        }
+        return once(1)
+    }
+    # One command that changes something.
+    proc order(name: String, words: [String], how: Dict, fn: Proc) { return self.turn(name, proc(done) { self.go(words, how, done) }, fn) }
+    # The same command for many names: `words` stands in front of each piece of them. fn gets the last result, or the first that is bad.
+    proc many(words: [String], names: [String], fn: Proc) {
+        alloc pieces := pieces_of(names)
+        proc step(i) {
+            return self.go([*words, "--", *pieces[i]], {}, proc(r) {
+                if r.code != 0 or i == length(pieces) - 1 { return fn(r) }
+                return step(i + 1)
+            })
+        }
+        return step(0)
+    }
+    proc close() {
+        self.closed := true
+        self.queue := []
+        return none
+    }
+
+    # --- files -----------------------------------------------------------------------------------
+
+    # Names of files, not patterns: [ab].omg is one file. All paths here are those in the repository.
+    proc add(names: [String], tracked_only: Bool, fn: Proc) {
+        return self.turn("Add", proc(done) { self.many(["--literal-pathspecs", "add", tracked_only ? "-u" : "-A"], names, done) }, fn)
+    }
+    # Everything, or all that git knows already.
+    proc add_all(tracked_only: Bool, fn: Proc) { return self.order("Add", ["add", tracked_only ? "-u" : "-A", "--", "."], {}, fn) }
+    # Out of the index again.
+    proc unstage(names: [String], fn: Proc) {
+        return self.turn("RevertFiles", proc(done) {
+            alloc words := self.oid == "" ? ["--literal-pathspecs", "rm", "--cached", "-r", "-q", "-f"] : ["--literal-pathspecs", "reset", "-q", "HEAD"]
+            self.many(words, names, proc(r) {
+                # "needs merge": it did, and has only something to say about others
+                done(r.code != 0 and has(bytes_to_string(r.stdout), ": needs merge") ? {**r, code: 0, kind: ""} : r)
+            })
+        }, fn)
+    }
+    proc unstage_all(fn: Proc) { return self.order("RevertFiles", self.oid == "" ? ["rm", "--cached", "-r", "-q", "-f", "--", "."] : ["reset", "-q", "HEAD", "--", "."], {}, fn) }
+    # Back to what the index has. Files that are not in it are not for this one.
+    proc checkout_files(names: [String], from: String, fn: Proc) {
+        return self.turn("Checkout", proc(done) { self.many(["--literal-pathspecs", "checkout", "-q", *(from == "" ? [] : [from])], names, done) }, fn)
+    }
+    proc clean(names: [String], fn: Proc) { return self.turn("Clean", proc(done) { self.many(["--literal-pathspecs", "clean", "-f", "-q"], names, done) }, fn) }
+    proc remove(names: [String], cached: Bool, fn: Proc) { return self.turn("Remove", proc(done) { self.many(["--literal-pathspecs", "rm", "-q", *(cached ? ["--cached"] : [])], names, done) }, fn) }
+    # A text goes into the index as the content of a file. none: the file goes out of it.
+    proc stage_text(name: String, content: Bytes?, fn: Proc) {
+        return self.turn("Stage", proc(done) {
+            if content == none { return self.go(["--literal-pathspecs", "rm", "--cached", "-q", "-f", "--", name], {}, done) }
+            # with --path, so that the ends of lines and the filters are those of that file
+            return self.go(["hash-object", "--stdin", "-w", "--path", name], {input: content}, proc(r) {
+                if r.code != 0 { return done(r) }
+                alloc hash := first_line(bytes_to_string(r.stdout))
+                self.go(["--literal-pathspecs", "ls-files", "--stage", "-z", "--", name], {quiet: true}, proc(r2) {
+                    alloc rows := parse.zeros(r2.stdout, false)
+                    proc put(mode, more) { return self.go(["update-index", *more, "--cacheinfo", f"{mode},{hash},{name}"], {}, done) }
+                    if r2.code == 0 and length(rows) > 0 { return put(rows[0][:6], []) }
+                    alloc info := file_info(self.whole(name))
+                    alloc mode := info == none ? "100644" : (info.kind == "link" ? "120000" : (info.mode & 64 != 0 and self.config["core.filemode"] != "false" ? "100755" : "100644"))
+                    return put(mode, ["--add"])
+                })
+            })
+        }, fn)
+    }
+    # The bytes of a file in a commit ("HEAD"), in the index (""), or of one side of a conflict ("1" base, "2" ours, "3" theirs), as they would be
+    # in the folder: fn gets them, or none and the result when it is not there.
+    proc content(name: String, ref: String, fn: Proc) {
+        alloc side := ref in ["1", "2", "3"]
+        alloc of := side ? f":{ref}:{name}" : f"{ref}:{name}"
+        return self.ask(["cat-file", self.careful() and self.filters != none and length(self.filters) > 0 ? "blob" : "--filters", of], {quiet: true}, proc(r) { return r.code == 0 ? fn(r.stdout, r) : fn(none, r) })
+    }
+
+    # --- commits -------------------------------------------------------------------------------------
+
+    # how: {all, amend, signoff, sign, empty, no_verify, no_edit, editor: git asks for the message in the editor of the user}. message "" with amend: keep the one it has.
+    proc commit(message: String, how: Dict, fn: Proc) {
+        alloc words := ["commit", "--quiet"]
+        alloc h := {}
+        proc wants(k) { return how[k] ?? false }
+        if message != "" {
+            h.input := message
+            for w in ["--allow-empty-message", "--file", "-"] { append(words, w) }
+        }
+        if wants("verbose") { append(words, "--verbose") }
+        if wants("all") { append(words, "--all") }
+        if wants("amend") { append(words, "--amend") }
+        if message == "" and wants("editor") == false {
+            if wants("amend") { append(words, "--no-edit") } else {
+                h.input := ""
+                append(words, "--file")
+                append(words, "-")
+            }
+            append(words, "--allow-empty-message")
+        }
+        if wants("signoff") { append(words, "--signoff") }
+        if has_key(how, "sign") and how.sign != none { append(words, how.sign ? "-S" : "--no-gpg-sign") }
+        if wants("empty") { append(words, "--allow-empty") }
+        if wants("no_verify") { append(words, "--no-verify") }
+        if self.git.setting("git.requireGitUserConfig") ?? true { h.before := ["-c", "user.useConfigOnly=true"] }
+        h.env := how.env ?? {}
+        return self.order("Commit", words, h, fn)
+    }
+    # The commit before is the one again; what was in the last one is in the index. The first commit goes altogether.
+    proc undo_commit(fn: Proc) {
+        return self.turn("Reset", proc(done) {
+            self.go(["rev-list", "--parents", "-n", "1", "HEAD"], {quiet: true}, proc(r) {
+                if r.code != 0 { return done(r) }
+                if length(parse.cut(first_line(bytes_to_string(r.stdout)), " ")) > 1 { return self.go(["reset", "--soft", "HEAD~"], {}, done) }
+                return self.go(["update-ref", "-d", "HEAD"], {}, done)
+            })
+        }, fn)
+    }
+    # Commits: how {from: [refs], range, most, skip, file, follow, author, grep, stat, reverse}. fn gets a list, or none and the result.
+    proc log(how: Dict, fn: Proc) {
+        alloc words := ["-c", "i18n.logOutputEncoding=UTF-8", "log", f"--format={parse.COMMIT}", "-z", "--no-ext-diff", "--decorate=full"]
+        alloc h := {}
+        if how.stat ?? false {
+            append(words, "--shortstat")
+            if self.git.at_least("2.31") { append(words, "--diff-merges=first-parent") }
+        }
+        if how.topo ?? false { append(words, "--topo-order") }
+        if has_key(how, "most") { append(words, f"-n{how.most}") }
+        if (how.skip ?? 0) > 0 { append(words, f"--skip={how.skip}") }
+        if has_key(how, "author") { append(words, f"--author={how.author}") }
+        if has_key(how, "grep") { for w in [f"--grep={how.grep}", "--extended-regexp", "--regexp-ignore-case"] { append(words, w) } }
+        if how.by_author_date ?? false { append(words, "--author-date-order") }
+        if how.follow ?? false { append(words, "--follow") }
+        if has_key(how, "from") {
+            append(words, "--stdin")
+            h.input := list_join(how.from, "\n") + "\n"
+        }
+        if has_key(how, "range") { append(words, how.range) }
+        append(words, "--")
+        if has_key(how, "file") { append(words, how.file) }
+        return self.ask(words, h, proc(r) {
+            if r.code != 0 { return has(r.stderr, "does not have any commits yet") or has(r.stderr, "bad default revision") ? fn([], r) : fn(none, r) }
+            return fn(parse.commits(r.stdout), r)
+        })
+    }
+    # The files that differ between two commits (a "": the empty one).
+    proc between(a: String, b: String, fn: Proc) {
+        alloc words := ["diff-tree", "-r", "--raw", "--numstat", "--no-ext-diff", "--no-textconv", "--no-abbrev", "-z", f"--find-renames={self.git.setting("git.similarityThreshold") ?? 50}%"]
+        words := a == "" ? [*words, "--root", "--no-commit-id", b, "--"] : [*words, a, b, "--"]
+        return self.ask(words, {}, proc(r) { return r.code == 0 ? fn(parse.raw(r.stdout), r) : fn(none, r) })
+    }
+
+    # --- branches, tags --------------------------------------------------------------------------------
+
+    # patterns: ["refs/heads", "refs/remotes", "refs/tags"]; sort "" or "committerdate".
+    proc refs(patterns: [String], sort: String, fn: Proc) {
+        alloc words := ["for-each-ref", f"--format={parse.REF}"]
+        if sort != "" and sort != "alphabetically" { append(words, f"--sort=-{sort}") }
+        return self.ask([*words, *patterns], {quiet: true}, proc(r) { return fn(r.code == 0 ? parse.refs(r.stdout, [m.name for m in self.remotes]) : [], r) })
+    }
+    # to "": to the branch itself. how: {track, detach, force}
+    proc checkout(to: String, how: Dict, fn: Proc) {
+        alloc words := ["checkout", "-q"]
+        if how.track ?? false { append(words, "--track") }
+        if how.detach ?? false { append(words, "--detach") }
+        if how.force ?? false { append(words, "--force") }
+        return self.order("Checkout", [*words, to, "--"], {}, fn)
+    }
+    proc make_branch(name: String, checkout: Bool, from: String, fn: Proc) {
+        alloc words := checkout ? ["checkout", "-q", "-b", name, "--no-track"] : ["branch", "-q", "--no-track", name]
+        return self.order("CreateBranch", from == "" ? words : [*words, from], {}, fn)
+    }
+    proc delete_branch(name: String, force: Bool, fn: Proc) { return self.order("DeleteBranch", ["branch", force ? "-D" : "-d", "--", name], {}, fn) }
+    proc rename_branch(name: String, fn: Proc) { return self.order("RenameBranch", ["branch", "-m", name], {}, fn) }
+    proc set_upstream(name: String, upstream: String, fn: Proc) { return self.order("SetBranchUpstream", ["branch", f"--set-upstream-to={upstream}", name], {}, fn) }
+    proc merge(ref: String, fn: Proc) { return self.order("Merge", ["merge", *(self.git.setting("git.enableCommitSigning") == true ? ["-S"] : []), ref], {env: {GIT_EDITOR: "true"}}, fn) }
+    proc merge_abort(fn: Proc) { return self.order("MergeAbort", ["merge", "--abort"], {}, fn) }
+    proc rebase(ref: String, fn: Proc) { return self.order("Rebase", ["rebase", ref], {env: {GIT_EDITOR: "true"}}, fn) }
+    proc rebase_abort(fn: Proc) { return self.order("RebaseAbort", ["rebase", "--abort"], {}, fn) }
+    proc rebase_continue(fn: Proc) { return self.order("RebaseContinue", ["rebase", "--continue"], {env: {GIT_EDITOR: "true"}}, fn) }
+    proc cherry_pick(id: String, fn: Proc) { return self.order("CherryPick", ["cherry-pick", id], {env: {GIT_EDITOR: "true"}}, fn) }
+    proc cherry_pick_abort(fn: Proc) { return self.order("CherryPick", ["cherry-pick", "--abort"], {}, fn) }
+    proc tag(name: String, message: String, ref: String, fn: Proc) {
+        alloc words := message == "" ? ["tag", name] : ["tag", "-a", name, "-m", message]
+        return self.order("Tag", ref == "" ? words : [*words, ref], {}, fn)
+    }
+    proc delete_tag(name: String, fn: Proc) { return self.order("DeleteTag", ["tag", "-d", name], {}, fn) }
+    proc reset(ref: String, mode: String, fn: Proc) { return self.order("Reset", ["reset", f"--{mode}", ref], {}, fn) }
+
+    # --- other computers ------------------------------------------------------------------------------------
+
+    # how: {remote, ref, all, prune, depth, quiet: it was not the user who wished it}
+    proc fetch(how: Dict, fn: Proc) {
+        alloc words := ["fetch"]
+        if (how.remote ?? "") != "" {
+            append(words, how.remote)
+            if (how.ref ?? "") != "" { append(words, how.ref) }
+        } elif how.all ?? false { append(words, "--all") }
+        if how.prune ?? false { append(words, "--prune") }
+        if has_key(how, "depth") { append(words, f"--depth={how.depth}") }
+        return self.order(how.quiet ?? false ? "FetchQuiet" : "Fetch", words, {env: how.env ?? {}}, fn)
+    }
+    # how: {rebase, remote, branch, tags, autostash, unshallow}
+    proc pull(how: Dict, fn: Proc) {
+        alloc words := ["pull"]
+        if how.tags ?? false { append(words, "--tags") }
+        if how.unshallow ?? false { append(words, "--unshallow") }
+        if how.autostash ?? false and self.git.at_least("2.27") { append(words, "--autostash") }
+        if how.rebase ?? false { append(words, "-r") }
+        if (how.remote ?? "") != "" and (how.branch ?? "") != "" {
+            append(words, how.remote)
+            append(words, how.branch)
+        }
+        return self.order("Pull", words, {env: {GIT_EDITOR: "true"}}, fn)
+    }
+    # how: {remote, name (or a refspec), upstream: set it, follow_tags, tags, force: "" | "force" | "lease" | "includes"}
+    proc push(how: Dict, fn: Proc) {
+        alloc words := ["push"]
+        alloc force := how.force ?? ""
+        if force in ["lease", "includes"] {
+            append(words, "--force-with-lease")
+            if force == "includes" and self.git.at_least("2.30") { append(words, "--force-if-includes") }
+        } elif force == "force" { append(words, "--force") }
+        if how.upstream ?? false { append(words, "-u") }
+        if how.follow_tags ?? false { append(words, "--follow-tags") }
+        if how.tags ?? false { append(words, "--tags") }
+        if how.delete ?? false { append(words, "--delete") }
+        if (how.remote ?? "") != "" { append(words, how.remote) }
+        if (how.name ?? "") != "" { append(words, how.name) }
+        return self.order("Push", words, {}, fn)
+    }
+    proc add_remote(name: String, url: String, fn: Proc) { return self.order("Remote", ["remote", "add", "--", name, url], {}, fn) }
+    proc remove_remote(name: String, fn: Proc) { return self.order("Remote", ["remote", "remove", "--", name], {}, fn) }
+
+    # --- stashes -----------------------------------------------------------------------------------------------
+
+    proc stash(message: String, untracked: Bool, staged: Bool, fn: Proc) {
+        alloc words := ["stash", "push"]
+        if untracked { append(words, "-u") }
+        if staged { append(words, "-S") }
+        if message != "" {
+            append(words, "-m")
+            append(words, message)
+        }
+        return self.order("Stash", words, {}, fn)
+    }
+    # what: "pop", "apply" or "drop"
+    proc stash_do(what: String, index: Int, reinstate: Bool, fn: Proc) { return self.order("Stash", ["stash", what, *(reinstate and what != "drop" ? ["--index"] : []), "stash@{" + index + "}"], {}, fn) }
+    proc stash_clear(fn: Proc) { return self.order("Stash", ["stash", "clear"], {}, fn) }
+    proc stash_list(fn: Proc) { return self.ask(["-c", "i18n.logOutputEncoding=UTF-8", "stash", "list", f"--format={parse.STASH}", "-z"], {quiet: true}, proc(r) { return fn(r.code == 0 ? parse.stashes(r.stdout) : [], r) }) }
+
+    # --- worktrees and submodules --------------------------------------------------------------------------------------
+
+    # [{path, branch, commit, detached, main}, ...]
+    proc worktrees(fn: Proc) {
+        # -z came with 2.36
+        alloc z := self.git.at_least("2.36")
+        return self.ask(["worktree", "list", "--porcelain", *(z ? ["-z"] : [])], {quiet: true}, proc(r) {
+            alloc out := []
+            alloc now := none
+            for l in z ? parse.zeros(r.stdout, false) : parse.lines_of(r.stdout) {
+                if l[:9] == "worktree " {
+                    now := {path: l[9:], branch: "", commit: "", detached: false, bare: false, main: length(out) == 0}
+                    append(out, now)
+                } elif now == none { continue } elif l[:5] == "HEAD " { now.commit := l[5:] } elif l[:7] == "branch " { now.branch := l[7:18] == "refs/heads/" ? l[18:] : l[7:] } elif l == "detached" { now.detached := true } elif l == "bare" { now.bare := true }
+            }
+            return fn([w for w in out if w.bare == false], r)
+        })
+    }
+    # What .gitmodules says: [{name, path, url}, ...].
+    proc submodules(fn: Proc) {
+        if not file_exists(self.whole(".gitmodules")) { return fn([]) }
+        return self.ask(["config", "-z", "--list", "-f", self.whole(".gitmodules")], {quiet: true}, proc(r) {
+            alloc by := {}
+            if r.code == 0 {
+                for each in parse.config(r.stdout) {
+                    alloc name := parse.middle(each[0])
+                    if name == "" { continue }
+                    if not has_key(by, name) { by[name] := {name: name, path: "", url: ""} }
+                    alloc last := parse.last_word(each[0])
+                    if last in ["path", "url"] { by[name][last] := each[1] }
+                }
+            }
+            alloc out := []
+            for k, m in by { if m.path != "" { append(out, m) } }
+            return fn(out)
+        })
+    }
+}
+proc joined(parts: [Bytes]): Bytes {
+    if length(parts) == 1 { return parts[0] }
+    alloc n := 0
+    for p in parts { n += length(p) }
+    alloc out := bytes_repeat(0, n)
+    alloc at := 0
+    for p in parts {
+        bytes_copy(p, 0, out, at, length(p))
+        at += length(p)
+    }
+    return out
+}
+# Names in pieces that fit into one command.
+proc pieces_of(names: [String]): [[String]] {
+    alloc out := [[]]
+    alloc n := 0
+    for name in names {
+        if n + length(name) > PIECE and length(out[-1]) > 0 {
+            append(out, [])
+            n := 0
+        }
+        append(out[-1], name)
+        n += length(name) + 1
+    }
+    return out
+}

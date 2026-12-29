@@ -1,0 +1,332 @@
+;;;omg
+
+# tools/code/git/parse.omg
+#
+# What git says, as values: its status, commits, branches, stashes, who wrote a line. Names of files may hold any bytes but zero, so they
+# are only looked at as bytes, and everything is asked with -z where git can.
+
+# --- bytes ------------------------------------------------------------------------------
+
+# The bytes between zeros. What stands behind the last zero counts only when `open` is false.
+proc zeros(b: Bytes, open: Bool): [String] {
+    alloc out := []
+    alloc from := 0
+    alloc i := 0
+    alloc n := length(b)
+    loop i < n {
+        if b[i] == 0 {
+            append(out, bytes_to_string(b[from:i]))
+            from := i + 1
+        }
+        i += 1
+    }
+    if from < n and not open { append(out, bytes_to_string(b[from:])) }
+    return out
+}
+proc lines_of(b: Bytes): [String] {
+    alloc out := []
+    alloc from := 0
+    alloc i := 0
+    alloc n := length(b)
+    loop i < n {
+        if b[i] == 10 {
+            alloc to := i > from and b[i - 1] == 13 ? i - 1 : i
+            append(out, bytes_to_string(b[from:to]))
+            from := i + 1
+        }
+        i += 1
+    }
+    if from < n { append(out, bytes_to_string(b[from:])) }
+    return out
+}
+proc cut(s: String, by: String): [String] {
+    alloc out := []
+    alloc from := 0
+    alloc n := length(by)
+    loop true {
+        alloc i := str_find(s, by, from)
+        if i < 0 { break }
+        append(out, s[from:i])
+        from := i + n
+    }
+    append(out, s[from:])
+    return out
+}
+proc number(s: String): Int {
+    try { return int(s) } except { return 0 }
+}
+
+# --- status ------------------------------------------------------------------------------
+
+# What becomes of the two letters of a file in a conflict.
+alloc CONFLICTS := {DD: "both-deleted", AU: "added-by-us", UD: "deleted-by-them", UA: "added-by-them", DU: "deleted-by-us", AA: "both-added", UU: "both-modified"}
+alloc IN_INDEX := {M: "index-modified", A: "index-added", D: "index-deleted", R: "index-renamed", C: "index-copied", T: "type-changed"}
+alloc IN_TREE := {M: "modified", D: "deleted", A: "intent-to-add", R: "intent-to-rename", C: "intent-to-rename", T: "type-changed"}
+
+# `git status --porcelain=v2 --branch -z`: {oid, branch, upstream, ahead, behind, stashes, files: [{x, y, path, from, sub}, ...], more}.
+# oid is "" before the first commit, branch "" when none is checked out, upstream "" when there is none or it is gone.
+# Reads at most `limit` files (0: all); more: there were others.
+proc status(b: Bytes, limit: Int): Dict {
+    alloc out := {oid: "", branch: "", upstream: "", ahead: 0, behind: 0, stashes: 0, files: [], more: false}
+    alloc n := length(b)
+    alloc known := false                 # has it said how far the two are apart?
+    alloc i := 0
+    loop i < n {
+        alloc end := i
+        loop end < n and b[end] != 0 { end += 1 }
+        if end == n { break }            # cut off
+        alloc kind := b[i]
+        if kind == 35 {
+            alloc w := cut(bytes_to_string(b[i + 2:end]), " ")
+            if w[0] == "branch.oid" and w[1] != "(initial)" { out.oid := w[1] }
+            if w[0] == "branch.head" and w[1] != "(detached)" { out.branch := bytes_to_string(b[i + 14:end]) }
+            if w[0] == "branch.upstream" { out.upstream := bytes_to_string(b[i + 18:end]) }
+            if w[0] == "branch.ab" {
+                known := true
+                out.ahead := number(w[1][1:])
+                out.behind := number(w[2][1:])
+            }
+            if w[0] == "stash" { out.stashes := number(w[1]) }
+            i := end + 1
+            continue
+        }
+        if limit > 0 and length(out.files) >= limit {
+            out.more := true
+            break
+        }
+        if kind == 63 or kind == 33 {
+            # a folder is another repository in this one
+            if b[end - 1] != 47 { append(out.files, {x: chr(kind), y: chr(kind), path: bytes_to_string(b[i + 2:end]), from: "", sub: ""}) }
+            i := end + 1
+            continue
+        }
+        alloc blanks := kind == 49 ? 8 : (kind == 50 ? 9 : 10)
+        alloc at := i
+        loop blanks > 0 and at < end {
+            if b[at] == 32 { blanks -= 1 }
+            at += 1
+        }
+        alloc f := {x: chr(b[i + 2]), y: chr(b[i + 3]), path: bytes_to_string(b[at:end]), from: "", sub: b[i + 5] == 78 ? "" : bytes_to_string(b[i + 5:i + 9])}
+        i := end + 1
+        if kind == 50 {
+            end := i
+            loop end < n and b[end] != 0 { end += 1 }
+            if end == n { break }
+            f.from := bytes_to_string(b[i:end])
+            i := end + 1
+        }
+        append(out.files, f)
+    }
+    if not known { out.upstream := "" }
+    return out
+}
+# How many files a piece of that has, about: for who wants to stop git when there are too many.
+proc zeros_in(b: Bytes): Int {
+    alloc k := 0
+    for c in b { if c == 0 { k += 1 } }
+    return k
+}
+
+# --- commits --------------------------------------------------------------------------------
+
+alloc COMMIT := "%H%x1f%aN%x1f%aE%x1f%at%x1f%ct%x1f%P%x1f%D%x1f%B"
+# `git log --format=COMMIT -z [--shortstat]`:
+# [{id, author, email, time, commit_time, parents, refs: [names], message, subject, stat: {files, insertions, deletions} or none}, ...]
+proc commits(b: Bytes): [Dict] {
+    alloc out := []
+    for part in zeros(b, false) {
+        alloc w := cut(part, "\x1f")
+        if length(w) < 8 {
+            # behind the zero of a commit: its numbers
+            if length(out) > 0 { out[-1].stat := stat(part) }
+            continue
+        }
+        # "\n 1 file changed\n" of the commit before stands in front of the next one
+        alloc id := w[0]
+        alloc line := last_line(id)
+        if line != id {
+            if length(out) > 0 { out[-1].stat := stat(id[:length(id) - length(line)]) }
+            id := line
+        }
+        alloc message := list_join(w[7:], "\x1f")
+        loop length(message) > 0 and message[-1] == "\n" { message := message[:length(message) - 1] }
+        alloc nl := str_find(message, "\n")
+        append(out, {
+            id: id, author: w[1], email: w[2], time: number(w[3]) * 1000, commit_time: number(w[4]) * 1000, parents: w[5] == "" ? [] : cut(w[5], " "),
+            refs: w[6] == "" ? [] : cut(w[6], ", "), message: message, subject: nl < 0 ? message : message[:nl], stat: none
+        })
+    }
+    return out
+}
+proc last_line(s: String): String {
+    alloc i := length(s)
+    loop i > 0 and s[i - 1] != "\n" { i -= 1 }
+    return s[i:]
+}
+# " 3 files changed, 4 insertions(+), 1 deletion(-)"
+proc stat(s: String): Dict? {
+    if str_find(s, "changed") < 0 { return none }
+    alloc out := {files: 0, insertions: 0, deletions: 0}
+    for part in cut(s, ",") {
+        alloc n := 0
+        for c in part { if c >= "0" and c <= "9" { n := n * 10 + int(c) } }
+        if str_find(part, "file") >= 0 { out.files := n } elif str_find(part, "insertion") >= 0 { out.insertions := n } elif str_find(part, "deletion") >= 0 { out.deletions := n }
+    }
+    return out
+}
+
+# `git diff --raw -z` or `git diff-tree -r --raw -z`, with --numstat or without: [{kind, path, from, insertions, deletions, old_mode, new_mode, old, new}, ...],
+# kind as those of a status ("index-added", "modified", "deleted", "index-renamed").
+proc raw(b: Bytes): [Dict] {
+    alloc words := zeros(b, false)
+    alloc out := []
+    alloc by := {}
+    alloc i := 0
+    loop i < length(words) {
+        alloc w := words[i]
+        i += 1
+        if w == "" { continue }
+        if w[0] == ":" {
+            alloc p := cut(w, " ")
+            alloc k := p[4][0]
+            alloc f := {kind: k == "A" ? "index-added" : (k == "D" ? "deleted" : (k == "R" ? "index-renamed" : (k == "C" ? "index-copied" : (k == "T" ? "type-changed" : "modified")))),
+                path: words[i], from: "", insertions: 0, deletions: 0, old_mode: p[0][1:], new_mode: p[1], old: p[2], new: p[3], binary: false}
+            i += 1
+            if k == "R" or k == "C" {
+                f.from := f.path
+                f.path := words[i]
+                i += 1
+            }
+            append(out, f)
+            by[f.path] := f
+            continue
+        }
+        alloc t := cut(w, "\t")
+        if length(t) < 3 { continue }
+        alloc name := list_join(t[2:], "\t")
+        if name == "" {
+            name := words[i + 1]
+            i += 2
+        }
+        if has_key(by, name) {
+            by[name].binary := t[0] == "-"
+            by[name].insertions := number(t[0])
+            by[name].deletions := number(t[1])
+        }
+    }
+    return out
+}
+
+# --- branches, tags, stashes ------------------------------------------------------------------
+
+alloc REF := "%(refname)%00%(objectname)%00%(*objectname)%00%(upstream)%00%(upstream:track)%00%(committerdate:unix)%00%(*committerdate:unix)%00%(authorname)%00%(*authorname)%00%(subject)%00%(*subject)%00%(HEAD)%00%(symref)%00"
+# [{id: "refs/heads/main", type: "head" | "remote" | "tag", name, remote, commit, upstream, ahead, behind, gone, time, author, subject, current}, ...]
+proc refs(b: Bytes, remotes: [String]): [Dict] {
+    alloc w := zeros(b, true)
+    alloc out := []
+    alloc i := 0
+    loop i + 12 < length(w) {
+        alloc id := w[i]
+        loop length(id) > 0 and id[0] == "\n" { id := id[1:] }
+        alloc f := w[i:i + 13]
+        i += 13
+        alloc type := id[:11] == "refs/heads/" ? "head" : (id[:13] == "refs/remotes/" ? "remote" : (id[:10] == "refs/tags/" ? "tag" : ""))
+        # origin/HEAD is another name for one that is there
+        if type == "" or type == "remote" and f[12] != "" { continue }
+        alloc r := {
+            id: id, type: type, name: id[type == "head" ? 11 : (type == "remote" ? 13 : 10):], remote: "", commit: f[2] != "" ? f[2] : f[1], upstream: f[3], ahead: 0, behind: 0, gone: f[4] == "[gone]",
+            time: number(f[6] != "" ? f[6] : f[5]) * 1000, author: f[8] != "" ? f[8] : f[7], subject: f[10] != "" ? f[10] : f[9], current: f[11] == "*"
+        }
+        if type == "remote" { r.remote := remote_of(r.name, remotes) }
+        for word in cut(f[4], " ") {
+            if word == "[ahead" { r.ahead := -1 } elif word == "behind" or word == "[behind" { r.behind := -1 } else {
+                alloc n := 0
+                for c in word { if c >= "0" and c <= "9" { n := n * 10 + int(c) } }
+                if r.behind == -1 { r.behind := n } elif r.ahead == -1 { r.ahead := n }
+            }
+        }
+        append(out, r)
+    }
+    return out
+}
+# "origin" of "origin/feature/a": the longest name of a remote that it begins with.
+proc remote_of(name: String, remotes: [String]): String {
+    alloc best := ""
+    for r in remotes { if length(r) > length(best) and name[:length(r) + 1] == r + "/" { best := r } }
+    if best != "" { return best }
+    alloc at := str_find(name, "/")
+    return at < 0 ? "" : name[:at]
+}
+
+alloc STASH := "%H%x1f%P%x1f%gd%x1f%gs%x1f%at"
+# `git stash list --format=STASH -z`: [{id, parents, index, branch, text, time}, ...]
+proc stashes(b: Bytes): [Dict] {
+    alloc out := []
+    for part in zeros(b, false) {
+        alloc w := cut(part, "\x1f")
+        if length(w) < 5 { continue }
+        alloc says := list_join(w[3:length(w) - 1], "\x1f")
+        alloc wip := says[:4] == "WIP "
+        alloc branch := ""
+        alloc text := says
+        alloc at := str_find(says, ": ")
+        alloc on := wip ? 7 : 3
+        if at >= on and says[:on] in ["WIP on ", "On "] {
+            branch := says[on:at]
+            text := wip ? f"WIP ({says[at + 2:]})" : says[at + 2:]
+        }
+        append(out, {id: w[0], parents: cut(w[1], " "), index: length(out), branch: branch, text: text, time: number(w[-1]) * 1000})
+    }
+    return out
+}
+
+# --- settings ------------------------------------------------------------------------------------
+
+# `git config -z --get-regexp ...`: [[key, value], ...]. The parts of a key that do not come from the user are small letters.
+proc config(b: Bytes): [[String]] {
+    alloc out := []
+    for part in zeros(b, false) {
+        alloc at := str_find(part, "\n")
+        append(out, at < 0 ? [part, ""] : [part[:at], part[at + 1:]])
+    }
+    return out
+}
+# "a.b" of "remote.a.b.url"
+proc middle(key: String): String {
+    alloc a := str_find(key, ".")
+    alloc z := length(key)
+    loop z > 0 and key[z - 1] != "." { z -= 1 }
+    return z - 1 > a ? key[a + 1:z - 1] : ""
+}
+proc last_word(key: String): String {
+    alloc z := length(key)
+    loop z > 0 and key[z - 1] != "." { z -= 1 }
+    return key[z:]
+}
+
+# --- who wrote a line ------------------------------------------------------------------------------
+
+# `git blame --root --incremental`: {commits: {id: {id, author, email, time, subject}}, lines: [id of each line]}, for a file of so many lines.
+proc blame(b: Bytes, count: Int): Dict {
+    alloc known := {}
+    alloc lines := list_repeat("", count)
+    alloc now := none
+    alloc from := 0
+    alloc n := 0
+    for l in lines_of(b) {
+        if now == none {
+            alloc w := cut(l, " ")
+            if length(w) < 4 or length(w[0]) < 40 { continue }
+            from := number(w[2]) - 1
+            n := number(w[3])
+            if not has_key(known, w[0]) { known[w[0]] := {id: w[0], author: "", email: "", time: 0, subject: ""} }
+            now := known[w[0]]
+            continue
+        }
+        if l[:7] == "author " { now.author := l[7:] } elif l[:12] == "author-mail " { now.email := l[13:length(l) - 1] } elif l[:12] == "author-time " { now.time := number(l[12:]) * 1000 } elif l[:8] == "summary " { now.subject := l[8:] } elif l[:9] == "filename " {
+            for i in from..from + n { if i < count { lines[i] := now.id } }
+            now := none
+        }
+    }
+    return {commits: known, lines: lines}
+}
