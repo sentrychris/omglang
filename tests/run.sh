@@ -6,6 +6,9 @@
 # Usage:
 #   tests/run.sh                 Run every suite
 #   tests/run.sh builtins        Run a single suite (no .sh extension)
+#   tests/run.sh --part 1/2      The first half of them, for the first of two
+#                                computers that share the work; also with names
+#   tests/run.sh --list          Say which suites that would be, and run none
 #   OMG_TEST_JOBS=1 tests/run.sh One thing at a time (normally as many
 #                                as there are processors)
 #
@@ -150,8 +153,19 @@ ALONE=(
 
 # Allow filtering: `tests/run.sh builtins repl`.
 FILTER=()
+PART=""
+LIST=""
 while [ $# -gt 0 ]; do
     case "$1" in
+        --list) LIST=1 ;;
+        --part)
+            PART="${2:-}"
+            [ $# -lt 2 ] || shift
+            if ! [[ "$PART" =~ ^([1-9][0-9]?)/([1-9][0-9]?)$ ]] || [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[2]}" ]; then
+                echo "--part needs something like 1/2"
+                exit 2
+            fi
+            ;;
         -v|--verbose) ;;  # accepted for old habits; nothing is hidden any more
         -h|--help)
             sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
@@ -183,6 +197,20 @@ fi
 # counters are initialised exactly once.
 source tests/lib.sh
 
+if [ -n "$PART" ]; then
+    mine=" $(part_of "$PART" "${OMG_OS_REQUIRE_QEMU:+machines/}" ${BESIDE[@]+"${BESIDE[@]}"} ${ALONE[@]+"${ALONE[@]}"} | tr '\n' ' ')"
+    beside=() alone=()
+    for suite in ${BESIDE[@]+"${BESIDE[@]}"}; do case "$mine" in *" $suite "*) beside+=("$suite") ;; esac; done
+    for suite in ${ALONE[@]+"${ALONE[@]}"}; do case "$mine" in *" $suite "*) alone+=("$suite") ;; esac; done
+    BESIDE=(${beside[@]+"${beside[@]}"})
+    ALONE=(${alone[@]+"${alone[@]}"})
+fi
+if [ -n "$LIST" ]; then
+    printf '%s\n' ${BESIDE[@]+"${BESIDE[@]}"} ${ALONE[@]+"${ALONE[@]}"}
+    rm -rf "$TMPDIR_TEST"
+    exit 0
+fi
+
 require_native_toolchain
 
 # A suite on its own, or one of ALONE, that calls `exit` would take the
@@ -203,6 +231,7 @@ START=$(date +%s)
 echo "OMG test suite"
 echo "  repo:    $REPO_ROOT"
 echo "  tempdir: $TMPDIR_TEST"
+[ -z "$PART" ] || echo "  part:    $PART"
 
 # What a suite prints is shown when it has finished, in the order above.
 # A suite on its own, or one of ALONE, prints as it goes.
@@ -212,9 +241,18 @@ if [ ${#BESIDE[@]} -eq 1 ]; then
 elif [ ${#BESIDE[@]} -gt 1 ]; then
     side_by_side run_suite "${BESIDE[@]}"
 fi
+SUITE_TIMES="$SIDE_TIMES"              # suites use `side_by_side` themselves
 for suite in ${ALONE[@]+"${ALONE[@]}"}; do
+    began=$SECONDS
     run_suite "$suite"
+    SUITE_TIMES="$SUITE_TIMES$((SECONDS - began)) $suite
+"
 done
+# Where the time goes. OMG_TEST_TIMES=FILE gets all of them.
+if [ $((${#BESIDE[@]} + ${#ALONE[@]})) -gt 1 ]; then
+    show_times suite "$SUITE_TIMES"
+    [ -z "${OMG_TEST_TIMES:-}" ] || printf '%s' "$SUITE_TIMES" | sort -rn > "$OMG_TEST_TIMES"
+fi
 # Those of suites that ran side by side are gone, and copied if need be.
 [ "$FAIL_COUNT" = 0 ] || keep_logs "$TMPDIR_TEST" alone
 

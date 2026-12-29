@@ -4524,7 +4524,11 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part ${OS_BOOT:-main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles pci phones usbprint braille panic broken}
+OSB_PARTS="${OS_BOOT:-main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles pci phones usbprint braille panic broken}"
+# OS_BOOT_PART=1/2: only what the first of two computers does.
+[ -z "${OS_BOOT_PART:-}" ] || OSB_PARTS=$(part_of "$OS_BOOT_PART" os-boot/ $OSB_PARTS)
+side_by_side osb_part $OSB_PARTS
+show_times "part of it" "$SIDE_TIMES"
 assert_eq "no line was waited for in vain" "" "$(cat "$OSB_W/in-vain" 2>/dev/null)"
 
 trap - PIPE

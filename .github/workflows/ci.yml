@@ -31,6 +31,8 @@ jobs:
   # its checked-in binaries do not run on.
   seed-c:
     name: omg as C (seed for other systems)
+    needs: systems
+    if: needs.systems.outputs.list != '[]'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -66,6 +68,8 @@ jobs:
   # nothing comes in that way which the source does not show.
   binaries:
     name: bin/ built by the omg before it
+    needs: systems
+    if: needs.systems.outputs.others == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -83,14 +87,22 @@ jobs:
           BEFORE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
         run: scripts/check-bin.sh --since "$BEFORE"
 
-  # Which systems the native job runs on. Everything, except that a pull
-  # request that cannot change anything on macOS does not wait for one of
-  # its machines; scripts/ci-systems.sh has the rule.
+  # What there is to do. Everything, with two exceptions:
+  #   - A pull request that cannot change anything on macOS does not wait
+  #     for one of its machines; scripts/ci-systems.sh has the rule.
+  #   - A push to main whose files a pull request has just been tested with,
+  #     every byte of them, is not tested again; scripts/ci-tested.sh finds
+  #     that out. What the pull request left out is done now.
   systems:
     name: Which systems to test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       list: ${{ steps.pick.outputs.list }}
+      others: ${{ steps.pick.outputs.others }}
+      mark: ${{ steps.pick.outputs.mark }}
     steps:
       # For a pull request this is a merge commit: its first parent is
       # main, so the difference between the two is the change.
@@ -101,15 +113,34 @@ jobs:
 
       - name: Pick
         id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
+          tree=$(git rev-parse 'HEAD^{tree}')
+          tested=no
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             list=$(git diff --name-only HEAD^1 HEAD | scripts/ci-systems.sh)
           else
             list=$(scripts/ci-systems.sh < /dev/null)
+            tested=$(scripts/ci-tested.sh "$tree")
           fi
+          how=all
+          [ "$list" = "$(scripts/ci-systems.sh < /dev/null)" ] || how=some
+          case "$tested" in
+            all) list='[]' ;;
+            some) list=$(scripts/ci-systems.sh --rest) ;;
+          esac
+          echo "these files, $tree, were tested before: $tested"
           echo "$list"
-          echo "list=$list" >> "$GITHUB_OUTPUT"
+          {
+            echo "list=$list"
+            echo "others=$([ "$tested" = no ] && echo true || echo false)"
+            echo "mark=tested-$how-$tree"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$tested" != no ]; then
+            echo "A pull request was tested with exactly these files ($tested systems), so that is not done again." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # The native toolchain, built and tested on all systems. It writes
   # machine code itself (OMG -> bytecode -> x86-64 or ARM), and this is a
@@ -119,13 +150,14 @@ jobs:
   # suite also puts the conformance corpus and the examples through
   # `--build --target c` wherever a C compiler is installed.
   native:
-    name: Native toolchain (${{ matrix.os }})
+    name: Native toolchain (${{ matrix.os }}, ${{ matrix.part }})
     needs: [seed-c, systems]
+    if: needs.systems.outputs.list != '[]'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.systems.outputs.list) }}
+        include: ${{ fromJSON(needs.systems.outputs.list) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -197,8 +229,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/cc-kept
-          key: cc-macos-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: cc-macos-
+          key: cc-macos-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            cc-macos-${{ matrix.part }}-
+            cc-macos-
 
       # The bootstrap on a system with no omg for it: one C file, one
       # compiler command, and from then on everything through C. Without
@@ -292,7 +326,7 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends samba || true
 
       - name: Run end-to-end test suite
-        run: tests/run.sh 2>&1 | tee tests.log
+        run: tests/run.sh --part ${{ matrix.part }} 2>&1 | tee tests.log
 
       # The cross-backend regression program, interpreted by the
       # native driver and built to an executable.
@@ -327,7 +361,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/cc-kept
-          key: cc-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          key: cc-macos-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Summarise failure
         if: failure()
@@ -335,7 +369,7 @@ jobs:
           for f in check-bin.log native-build.log native-rebuild.log tests.log regressions.log; do
             [ -f "$f" ] || continue
             {
-              echo "### ${{ matrix.os }}: tail of $f"
+              echo "### ${{ matrix.os }}, ${{ matrix.part }}: tail of $f"
               echo '```'
               tail -n 60 "$f"
               echo '```'
@@ -346,7 +380,7 @@ jobs:
           last=$(ls -t native-build.log native-rebuild.log tests.log regressions.log 2>/dev/null | head -n 1 || true)
           if [ -n "$last" ]; then
             msg=$(tail -n 60 "$last" | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-            echo "::error title=${{ matrix.os }} $last::$msg"
+            echo "::error title=${{ matrix.os }}, ${{ matrix.part }} $last::$msg"
           fi
 
   # OMG-OS (tools/os/), booted. The other jobs check the disk image byte
@@ -356,21 +390,32 @@ jobs:
   # it is installed here, and the suite must not skip itself. The kernel for
   # 64-bit ARM starts here too (os-arm), which needs a compiler for it.
   #
-  # Two computers share the work. Some of the hosted runners are half as
-  # fast as others, and one of those did not get through all of it.
+  # Four computers share the work. Some of the hosted runners are half as
+  # fast as others, and one of those did not get through all of it when there
+  # were two.
   os-boot:
     name: ${{ matrix.name }}
+    needs: systems
+    if: needs.systems.outputs.others == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: OMG-OS boots (QEMU)
-            logs: os-boot
+          - name: OMG-OS boots (QEMU), 1/2
+            logs: os-boot-1
+            boot: 1/2
             suites: os os-boot
-          - name: OMG OS with its programs (QEMU)
-            logs: os-programs
-            suites: handheld-card os-arm os-system os-unix os-install os-sticks os-stick os-backup os-self os-net os-ssh os-processors
+          - name: OMG-OS boots (QEMU), 2/2
+            logs: os-boot-2
+            boot: 2/2
+            suites: os-boot
+          - name: OMG OS with its programs (QEMU), 1/2
+            logs: os-programs-1
+            suites: --part 1/2 handheld-card os-arm os-system os-unix os-install os-sticks os-stick os-backup os-self os-net os-ssh os-processors
+          - name: OMG OS with its programs (QEMU), 2/2
+            logs: os-programs-2
+            suites: --part 2/2 handheld-card os-arm os-system os-unix os-install os-sticks os-stick os-backup os-self os-net os-ssh os-processors
     permissions:
       contents: read
     steps:
@@ -387,7 +432,7 @@ jobs:
       - name: Build the image and boot it
         run: |
           set -o pipefail
-          export OMG_TEST_LOGS="$PWD/machine-logs"
+          export OMG_TEST_LOGS="$PWD/machine-logs" OS_BOOT_PART=${{ matrix.boot }}
           OMG_OS_REQUIRE_QEMU=1 tests/run.sh ${{ matrix.suites }} 2>&1 | tee os-boot.log
 
       # What each machine said on its serial line, whole: a check that fails
@@ -419,6 +464,8 @@ jobs:
   # passes interpreted and built to machine code.
   standalone-linux:
     name: Standalone (Linux, nothing installed)
+    needs: systems
+    if: needs.systems.outputs.others == 'true'
     runs-on: ubuntu-latest
     # A bare image: no gcc, no cargo, no node, not even git.
     container: ubuntu:24.04
@@ -441,6 +488,8 @@ jobs:
 
   standalone-windows:
     name: Standalone (Windows, nothing on PATH)
+    needs: systems
+    if: needs.systems.outputs.others == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -469,6 +518,8 @@ jobs:
   # it takes minutes of compiling and nothing else depends on it.
   sanitizers:
     name: C runtime under sanitizers
+    needs: systems
+    if: needs.systems.outputs.others == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -500,6 +551,8 @@ jobs:
   # The packaged extension is kept with the run.
   editor:
     name: VS Code extension
+    needs: systems
+    if: needs.systems.outputs.others == 'true'
     runs-on: ubuntu-latest
     # It only reads the repository; the artifact upload does not go
     # through this token.
@@ -545,3 +598,23 @@ jobs:
             grep -A 25 '^not ok' vscode/test.log | head -n 120 || tail -n 60 vscode/test.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Everything has passed: say which files that was, for the push to main
+  # that comes after the merge (scripts/ci-tested.sh). The mark is the name.
+  tested:
+    name: Everything passed
+    needs: [systems, seed-c, binaries, native, os-boot, standalone-linux, standalone-windows, sanitizers, editor]
+    if: github.event_name == 'pull_request' && success()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Write it down
+        run: echo '${{ needs.systems.outputs.list }}' > tested.txt
+
+      - name: Leave the mark
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.systems.outputs.mark }}
+          path: tested.txt
+          retention-days: 14
+          overwrite: true
