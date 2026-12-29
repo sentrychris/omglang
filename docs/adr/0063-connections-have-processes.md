@@ -15,7 +15,7 @@ that the next wall.
 ## Decision
 
 **One process carries one connection** ([carry.omg](../../tools/browser/carry.omg)): it looks up the name, connects,
-does the handshake, gives up its rights, and from then on speaks HTTP/1.1 ([h1.omg](../../tools/browser/h1.omg)) or HTTP/2
+gives up its rights, does the handshake, looks at the certificates, and from then on speaks HTTP/1.1 ([h1.omg](../../tools/browser/h1.omg)) or HTTP/2
 ([h2.omg](../../tools/browser/h2.omg)). It is told what to ask for and tells what came. It knows no rules.
 
 **All rules stay in the browser** ([net.omg](../../tools/browser/net.omg)): which request goes next, on which connection, with

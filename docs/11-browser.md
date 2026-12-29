@@ -289,7 +289,7 @@ talks to the other half of the browser, which holds the cookies, the network and
         the browser                                       a page
  window, keys, address bar          ── clicks, keys ──>   HTML, CSS, scripts
  cookies, storage, history          <── wants this ───    layout, letters, pictures
- HTTP, TLS, certificates            ── bytes ────────>
+ which request may go where         ── bytes ────────>
  files, clipboard, dialogs          <── its picture ──    no files, no network, no window
 ```
 
@@ -305,9 +305,11 @@ says something senseless is ended. The next page has a new process, also when it
 
 `browser --verbose --dump about:home` says which it is: "the page is locked in", or why not.
 
-What this does not do: a mistake in a reader of certificates or of HTTP is still one beside the
-cookies. And a page that has taken over its own process still has what is in this page: what
-you type into it, and what its site lets it ask for.
+What this does not do: a page that has taken over its own process still has what is in this page: what
+you type into it, and what its site lets it ask for. With the readers of certificates and of HTTP it is the same. Each connection has
+[a process without rights](#many-requests-at-once) as well, and whoever takes that over has
+what goes over this connection, cookies for this server among it, and nothing else. On Windows they are still
+beside all cookies.
 
 ## Pages inside of a page
 
@@ -543,7 +545,7 @@ Pictures with `loading="lazy"` are not asked for before the window comes near.
 | HTTP/1.1 | Six connections to a server at most, one request at a time on each. |
 | HTTP/2 | One connection, with up to 100 requests at once. When the server wants fewer than 20 at once it gets more connections, six at most. |
 | All together | 28 connections, and four more for lists of revoked certificates. |
-| A page | 1,000 requests that the browser knows of. The others wait in the page. |
+| A page | 1,000 requests that the browser knows of, or 3,000 when they are not for pictures. The others wait in the page. |
 
 Whether a server speaks HTTP/2 is only known when the first connection is
 there, so the others wait for that, 300 ms at most. A connection is kept for
@@ -551,13 +553,12 @@ a minute after its last request. Requests that say who the user is (with cookies
 share one, nor do those of pages from different sites: a server can see that
 all of one connection comes from one person.
 
-A request that ended before the server had looked at it goes out again on another
-connection, three times at most: when a connection that had been idle was closed at that
-moment, or when the server says so (`GOAWAY`, `REFUSED_STREAM`). One that
-changes something, such as `POST`, only when it is certain that the server has not
-begun with it.
+A request goes out once more on another connection when the one it was sent on had been used before and
+ended without a word, as servers close those that nobody uses. Its method makes no
+difference there, as in Chromium. When the server says that it has not looked at a request (`GOAWAY`, `REFUSED_STREAM`),
+it goes out up to three times more.
 
-Each connection has a process of its own (`carriers.omg`), which has given up its
+Each connection has a process of its own (`carriers.omg`), which gives up its
 [rights](#a-page-is-locked-in) once it is connected. So the window does not stand still while a
 certificate is checked, and what a server sends is taken apart by somebody who
 holds no cookies and no files. They are started from a copy of the browser that was made before it
