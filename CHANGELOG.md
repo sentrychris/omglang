@@ -151,9 +151,11 @@ larger changes are listed; the pull requests have the rest.
     computer.
   - Whoever is woken while all cores compute has its turn after 1 ms, not after 10.
   - The filesystem goes on after a disk that could not be read for a moment.
-- The handheld gets dark after ten minutes without a button and switches off after ten more,
-  with the place in the game kept. The page SYSTEM chooses which of the two systems on the
-  card starts.
+- The handheld sleeps with its lid closed, and after ten minutes without a button: screen,
+  sound and light are off, and the processor runs at 480 MHz. It goes on where it was in half
+  a second (measured in the emulated handheld). After four hours, or a tenth of the battery,
+  it switches itself off, with the place in the game kept. The page SYSTEM chooses which of
+  the two systems on the card starts.
 - T37. The tests on GitHub run on more machines at once, each with a share of the suites, and
   the same files are not tested again after a merge
   ([ADR 57](docs/adr/0057-files-are-tested-once.md)). A pull request took 27 minutes and now takes
