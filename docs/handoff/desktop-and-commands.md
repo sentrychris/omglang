@@ -256,8 +256,13 @@ console disk. It does not exercise account creation.
 - Tests never open a dialog for files: a random user in Arabic once wrote beside its folder, because the test knew
   that dialog by its English name. `Desk.pick` stands in for it.
 - No file of it was opened in Excel. Whoever has Excel should do that first.
-- Left: looks that depend on values, rules for what can be typed, charts, pictures, pivot tables, `LET` and
-  `LAMBDA`, looks when copying between windows.
+- Looks that depend on values are worked out in `rules.omg` and nowhere else; the window, paper and both kinds of files ask
+  it. After a change there let `rules_compare.py` compare the colours with LibreOffice's.
+- One cell in the last row of the last column has made finding, sorting, moving, printing and `.csv` hang before
+  (`test_far` in the tests of the window). Go through a sheet by `grid.parts` or `grid.last_in`, never by row and column.
+- Left, most frequent in other people's files first (G71): pictures, charts, rules for what can be typed, pivot tables,
+  `LET` and `LAMBDA`, looks when copying between windows. None of it is begun. The readers count what
+  they skip, so `strange.omg` is where each of them starts.
 
 ## What comes next
 

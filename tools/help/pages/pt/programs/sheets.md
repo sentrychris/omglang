@@ -1,4 +1,4 @@
-<!-- Translated from English page dff7d79a. -->
+<!-- Translated from English page b4959e02. -->
 
 # Planilha
 
@@ -77,6 +77,26 @@ Nas outras células, oferece os textos que já estão na coluna.
 “Manter linhas e colunas à vista”, no menu “Exibir”, segura o que está acima e ao lado da célula em que
 você está, para que os nomes das colunas continuem ali quando você desce.
 
+## Formatação condicional
+
+As células podem ganhar uma cor conforme o que há nelas: vermelho para tudo o que está abaixo de zero, ou
+verde para os dez maiores valores. Selecione as células e escolha “Novo…” em “Formatação condicional”, no
+menu “Formatar”. Ali você diz quando a regra vale e que aparência as células têm então. Quando um valor
+muda, a cor muda também. O mesmo menu tem ainda:
+
+- “Cores do menor ao maior”: valores pequenos têm uma cor, os grandes outra, e os demais uma cor
+  intermediária
+- “Barras proporcionais ao valor”: uma barra em cada célula
+- “Imagens pequenas”: uma seta, um semáforo ou uma bandeira que diz se o valor é grande ou pequeno
+
+Com uma fórmula, a cor pode depender de outra célula. Para as células de `A2` a `D9`, `=$C2>100`
+colore uma linha inteira quando a célula dela na coluna `C` é maior que 100. A fórmula é a da
+primeira célula, e as outras usam as células ao lado delas, como quando ela é copiada.
+
+“Todas as regras desta planilha…” mostra a lista das regras, para alterá-las ou removê-las. Quando
+duas valem para uma célula, a de cima tem prioridade; “Mover para cima” e “Mover para baixo” mudam a
+ordem delas.
+
 ## Imprimir
 
 “Página…”, no menu “Arquivo”, tem o papel, o que fica em cima e embaixo de cada página, e as linhas que
@@ -109,6 +129,5 @@ estará ali de novo na próxima vez que você abrir a planilha. Salve-a então, 
 
 ## O que ela ainda não sabe fazer
 
-Ela não desenha gráficos, não mostra imagens e não tem tabelas dinâmicas. Cores que dependem do valor de uma
-célula e regras para o que pode ser digitado não são mostradas. Tabelas de antes de 2007 (`.xls`) e as que têm
-senha não podem ser abertas.
+Ela não desenha gráficos, não mostra imagens e não tem tabelas dinâmicas. Regras para o que pode ser
+digitado não são reconhecidas. Tabelas de antes de 2007 (`.xls`) e as que têm senha não podem ser abertas.

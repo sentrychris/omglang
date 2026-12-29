@@ -38,6 +38,7 @@ keys, buttons and dialogs all end in `desk.do("name of a command")`.
 | `cells.omg` | how cells are drawn, on the screen (`screen.omg`) and on paper (`paper.omg`) alike |
 | `axis.omg`, `heights.omg` | where a million rows are; how high those need to be that nobody has set |
 | `entry.omg`, `refs.omg` | typing into a cell or the line above; what stands where in a formula that is not finished |
+| `by_value.omg`, `icons.omg` | looks that depend on values: the list of them, making and changing one; the small pictures |
 | `explain.omg` | what functions do, and what they want |
 | `bars.omg`, `tabs.omg` | tools and finding; the names of the sheets |
 | `papers.omg` | the file that is open, others that change it meanwhile, drafts |
@@ -60,8 +61,8 @@ if it has them.
 
 - A book of 100,000 rows takes three to five seconds to open or save. After a moment a dialog says so, with "Stop"
   ([more](../../sheet/README.md#speed)).
-- No charts, pictures, pivot tables, looks that depend on values, or rules for what can be typed. They are lost when a
-  file that has them is saved, which is said before.
+- No charts, pictures, pivot tables, or rules for what can be typed. They are lost when a file that has them is saved,
+  which is said before.
 - Between two windows only values go, as text. Within one window looks and formulas go too.
 - The names of functions are English in every language.
 - A sheet that is protected with a password cannot be opened up here. One without can.
