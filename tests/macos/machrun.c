@@ -1,10 +1,10 @@
 /* A stand-in for macOS, to run its programs on Linux: machrun FILE ARGV0 [ARGUMENTS]
  *
- * It loads a program that `omg --build --target macos-arm64` has written, as dyld
- * would, at another place than the file names, and has the functions of libSystem
+ * It loads a program that `omg --build --target macos-arm64` (on x86-64 macos-x64) has
+ * written, as dyld would, at another place than the file names, and has the functions of libSystem
  * that such a program calls, with the numbers and layouts of macOS (mac_const.h).
- * They do their work with those of the C library here. For 64-bit ARM; elsewhere
- * in qemu-aarch64. tests/macos.sh uses it.
+ * They do their work with those of the C library here. For 64-bit ARM, elsewhere
+ * in qemu-aarch64, and for x86-64. tests/macos.sh uses it.
  *
  * It is stricter than macOS where that finds mistakes: a flag or an option that no
  * program of ours uses ends it with 99 and a message, as does a function that it
@@ -53,6 +53,13 @@
 typedef long L;
 #define A L a, L b, L c, L d, L e, L f, L g, L h, L on_stack
 #define FN(name) static L m_##name(A)
+/* An argument behind the named ones: on the stack on Apple's processors, in the next
+ * register on Intel's. */
+#ifdef __x86_64__
+#define MORE(reg) (reg)
+#else
+#define MORE(reg) on_stack
+#endif
 #define USED (void)a,(void)b,(void)c,(void)d,(void)e,(void)f,(void)g,(void)h,(void)on_stack
 
 static int mac_errno;
@@ -163,8 +170,8 @@ FN(openat) {
     USED;
     if (hidden(b)) return ret((errno = ENOENT, -1));
     if (!strcmp((char *)b, unopened_name)) unopened = -1;
-    if (((c & M_O_CREAT) != 0) && (on_stack & ~07777L)) stop("openat: permissions %lo", on_stack);
-    return ret(openat(at_fd(a), (char *)b, oflags((uint32_t)c), (mode_t)on_stack));
+    if (((c & M_O_CREAT) != 0) && (MORE(d) & ~07777L)) stop("openat: permissions %lo", MORE(d));
+    return ret(openat(at_fd(a), (char *)b, oflags((uint32_t)c), (mode_t)MORE(d)));
 }
 FN(read) { USED; if (c > 0x7FFFFFFF) return retl((errno = EINVAL, -1)); return retl(read((int)a, (void *)b, c)); }
 FN(write) { USED; if (c > 0x7FFFFFFF) return retl((errno = EINVAL, -1)); return retl(write((int)a, (void *)b, c)); }
@@ -172,7 +179,7 @@ FN(close) { USED; if ((int)a == unopened) unopened = -1; return ret(close((int)a
 FN(lseek) { USED; return retl(lseek((int)a, b, (int)c)); }
 FN(fcntl) {
     USED;
-    int fd = (int)a; L v = on_stack;
+    int fd = (int)a; L v = MORE(c);
     switch ((int)b) {
     case M_F_DUPFD: return ret(fcntl(fd, F_DUPFD, (int)v));
     case M_F_DUPFD_CLOEXEC: return ret(fcntl(fd, F_DUPFD_CLOEXEC, (int)v));
@@ -380,7 +387,7 @@ FN(ioctl) {
     /* The size of a terminal that nobody has opened yet is forgotten. */
     if ((uint32_t)b == (uint32_t)M_TIOCSWINSZ && (int)a == unopened) return ret(0);
     for (int i = 0; i < 5; i++)
-        if ((uint32_t)known[i].m == (uint32_t)b) return ret(ioctl((int)a, known[i].l, on_stack));
+        if ((uint32_t)known[i].m == (uint32_t)b) return ret(ioctl((int)a, known[i].l, MORE(c)));
     stop("ioctl %lx", b);
 }
 FN(grantpt) { USED; return ret(grantpt((int)a)); }
@@ -538,8 +545,14 @@ static void on_signal(int sig, siginfo_t *info, void *ctx) {
     uint8_t minfo[104] = { 0 };
     uint64_t mctx[816 / 8] = { 0 }, muc[7] = { 0 };
     ((int32_t *)minfo)[0] = m; ((int32_t *)minfo)[3] = info->si_pid;
+#ifdef __x86_64__
+    static const int order[17] = {REG_RAX, REG_RBX, REG_RCX, REG_RDX, REG_RDI, REG_RSI, REG_RBP, REG_RSP, REG_R8,
+                                  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15, REG_RIP};
+    for (int i = 0; i < 17; i++) mctx[2 + i] = u->uc_mcontext.gregs[order[i]];
+#else
     for (int i = 0; i < 31; i++) mctx[2 + i] = u->uc_mcontext.regs[i];
     mctx[2 + 31] = u->uc_mcontext.sp; mctx[2 + 32] = u->uc_mcontext.pc;
+#endif
     muc[6] = (uint64_t)mctx;
     ((void (*)(L, void *, void *))handlers[m].handler)(m, minfo, muc);
     errno = keep;
@@ -831,8 +844,14 @@ static uint64_t uleb(const uint8_t **p) {
 
 /* Call main on a stack of its own. */
 extern L enter(L argc, char **argv, char **envp, char **apple, void *entry, void *sp);
+#ifdef __x86_64__
+#define PROCESSOR 0x1000007
+__asm__(".text\nenter:\n push %rbx\n mov %rsp, %rbx\n mov %r9, %rsp\n call *%r8\n mov %rbx, %rsp\n pop %rbx\n ret\n");
+#else
+#define PROCESSOR 0x100000C
 __asm__(".text\nenter:\n stp x29, x30, [sp, #-32]!\n mov x9, sp\n str x19, [sp, #16]\n mov x19, x9\n mov sp, x5\n "
         "blr x4\n mov sp, x19\n ldr x19, [sp, #16]\n ldp x29, x30, [sp], #32\n ret\n");
+#endif
 
 int main(int argc, char **argv, char **envp) {
     if (argc < 3) stop("usage: machrun FILE ARGV0 [ARGUMENTS]");
@@ -847,7 +866,7 @@ int main(int argc, char **argv, char **envp) {
         at += n;
     }
     close(fd);
-    if (r32(file) != 0xFEEDFACF || r32(file + 4) != 0x100000C || r32(file + 12) != 2) stop("not such a program");
+    if (r32(file) != 0xFEEDFACF || r32(file + 4) != PROCESSOR || r32(file + 12) != 2) stop("not such a program");
     if ((r32(file + 24) & 0x200084) != 0x200084) stop("header flags");
     /* Somewhere else, by a number of pages of 16 KB that changes. */
     uint64_t slide = getenv("MACHRUN_SLIDE") ? strtoull(getenv("MACHRUN_SLIDE"), NULL, 0)
@@ -894,8 +913,21 @@ int main(int argc, char **argv, char **envp) {
             else if (op == 0x70) { at = seg[imm][0] + uleb(&q); }
             else if (op == 0x90) {
                 L (*fn)(A) = NULL;
+                char plain[64];
+#ifdef __x86_64__
+                /* Six have two forms there, and only this one is as everywhere. */
+                static const char *const two[] = {"_fstat", "_fstatat", "_statfs", "_fstatfs", "_fdopendir", "_readdir"};
+                snprintf(plain, sizeof plain, "%s", name);
+                char *end = strchr(plain, '$');
+                if (end) { if (strcmp(end, "$INODE64")) stop("no such form: %s", name); *end = 0; }
+                int needs = 0;
+                for (int i = 0; i < 6; i++) needs |= !strcmp(plain, two[i]);
+                if (needs != (end != NULL)) stop("the wrong form: %s", name);
+#else
+                snprintf(plain, sizeof plain, "%s", name);
+#endif
                 for (size_t i = 0; i < sizeof table / sizeof *table; i++)
-                    if (name[0] == '_' && !strcmp(name + 1, table[i].name)) fn = table[i].fn;
+                    if (plain[0] == '_' && !strcmp(plain + 1, table[i].name)) fn = table[i].fn;
                 if (!fn) stop("libSystem has no %s here", name);
                 *(uint64_t *)(at + slide) = (uint64_t)fn; at += 8;
             } else stop("bind opcode %x", op);
