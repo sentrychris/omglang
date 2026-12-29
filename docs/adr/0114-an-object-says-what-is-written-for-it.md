@@ -27,7 +27,9 @@ class Point {
 json.stringify({at: Point(1.5, 2.0)})       # {"at":[1.5,2.0]}
 ```
 
-- `std/json`, `std/yaml` and `std/toml` ask for it, and each module that takes values to write does (databases, tables, templates, logs).
+- `std/json`, `std/yaml` and `std/toml` ask for it, and each module that writes values for programs does (databases, the fields of a log line in JSON). There an object was a TypeError before, so no program changes.
+- What people read keeps `__str__`: templates, tables in a terminal, `emit`. An object was always shown there, and a class that happens to have a proc `to_data` must not look different after an update.
+- It is called without values. A `to_data` that needs one is a TypeError that names it, `Point.to_data`.
 - An object whose class has none is a TypeError that names the class: `json.stringify: Point has no proc to_data(), which says what is written for an object`.
 - It counts only for objects of a class, and only when it is a proc. A plain dict with a key `to_data` is a dict like others.
 - What it gives counts as one level more, so an object that gives itself ends at the limit of 128 levels with a ValueError.
