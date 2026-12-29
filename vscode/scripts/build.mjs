@@ -1,6 +1,7 @@
-// Bundles the extension: one file for the client, one for the language
-// server. Everything they need from node_modules is folded in, so the
-// packaged extension carries no node_modules of its own.
+// Bundles the extension: one file for the client, one that runs the language
+// server in node, and the server itself (server.mjs). Everything they need from
+// node_modules is folded in, so the packaged extension carries no node_modules
+// of its own.
 //
 //   node scripts/build.mjs               development build
 //   node scripts/build.mjs --production  minified, no source maps
@@ -11,6 +12,8 @@ import { build, context } from 'esbuild';
 import { readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { buildServer } from './server.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const production = process.argv.includes('--production');
@@ -30,7 +33,7 @@ const common = {
 
 const targets = [
     { ...common, entryPoints: ['client/src/extension.ts'], outfile: 'out/extension.js', external: ['vscode'] },
-    { ...common, entryPoints: ['server/src/server.ts'], outfile: 'out/server.js' }
+    { ...common, entryPoints: ['server/src/host.ts'], outfile: 'out/server.js', external: ['./omg-lsp.js'] }
 ];
 
 if (tests) {
@@ -45,6 +48,7 @@ if (tests) {
     });
 }
 
+await buildServer(root, production);
 if (watch) {
     for (const t of targets) {
         const ctx = await context(t);
