@@ -6,6 +6,16 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+## 0.3.1 (2026-12-30)
+
+**Everybody who has 0.2.0 or 0.3.0 should take this version.** It repairs a fault in how data is
+checked, in all of the ways in which OMG runs a program. A program that was built with an older version
+has the fault inside: build it again with this one.
+
+For the language nothing else is new, but that very long programs can be built for 64-bit ARM. OMG OS and its programs in
+this version have everything that is named below, and more repairs of their security (K65).
+What it was tried on, and where to begin, is as [for 0.3.0](CHANGELOG.md#030-2026-12-29).
+
 - G60. A mail program: `omg-mail` with a window and `mail` for the terminal. It reads and
   sends over IMAP and SMTP, always encrypted, works without a connection and catches up later,
   finds the servers of an address, shows threads, and answers invitations. A mail that is

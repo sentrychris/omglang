@@ -11,8 +11,9 @@ changes a part changes its page in the same pull request. What is finished is on
 [list of their own](#what-is-not-on-main).
 
 **State of 2026-12-29.** [0.2.0](https://github.com/sentrychris/omglang/releases/tag/v0.2.0)
-of 2026-12-26 is the first version that was published, and the only one so far.
-Since then, on `main`:
+of 2026-12-26 is the first version that was published, and
+[0.3.0](https://github.com/sentrychris/omglang/releases/tag/v0.3.0) of 2026-12-29 the second.
+Since 0.2.0:
 
 - [One laptop](handoff/disks-and-devices.md#the-first-laptop) has OMG OS on its
   disk, with its [touchpad](../tools/touchpad/README.md) and its
@@ -25,7 +26,7 @@ Since then, on `main`:
 - [Starting could damage the disk](handoff/disks-and-devices.md#a-damaged-tree-at-startup),
   rarely and mostly without a warning, and no longer does (K54).
 
-The rest is in [CHANGELOG.md](../CHANGELOG.md) under 0.3.0, which is ready to be
+The rest is in [CHANGELOG.md](../CHANGELOG.md). 0.3.1 repairs a fault that is in both, and is
 published when the maintainer says so. What to do next
 is at the top of the [backlog](../BACKLOG.md), with who does what now.
 
@@ -104,7 +105,8 @@ that comes out in QEMU.
   say when.
 - **0.2.0** was published in this way on 2026-12-26, from commit `73c28535347f`:
   [nine files](https://github.com/sentrychris/omglang/releases/tag/v0.2.0), which
-  were downloaded again afterwards and fit `SHA256SUMS`.
+  were downloaded again afterwards and fit `SHA256SUMS`. **0.3.0** followed on 2026-12-29, from
+  commit `c981283b4`, with [as many](https://github.com/sentrychris/omglang/releases/tag/v0.3.0).
 - Updates of OMG OS are signed, and nobody has a key for that yet: decide who
   makes and keeps it (I9 in the backlog) before the first update is given
   out. From 0.2.0 on, every change to the format of the disks or of packages
