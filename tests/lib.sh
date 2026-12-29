@@ -126,19 +126,31 @@ is_executable() {
     [ -x "$1" ] || [ -x "$1.exe" ]
 }
 
+# How long it was since the check before, where that is long: whoever wants a suite to be
+# faster sees where its time goes, also on a computer that is not here. OMG_TEST_LONG=2
+# shows those of two seconds, too.
+CHECK_AT=$SECONDS
+check_took() {
+    CHECK_TOOK=""
+    [ $((SECONDS - CHECK_AT)) -lt "${OMG_TEST_LONG:-20}" ] || CHECK_TOOK=" ($((SECONDS - CHECK_AT)) s)"
+    CHECK_AT=$SECONDS
+}
+
 # `pass` and `fail` update the running counts. Tests should call these
 # rather than printing pass/fail themselves.
 pass() {
     PASS_COUNT=$((PASS_COUNT+1))
     TEST_COUNT=$((TEST_COUNT+1))
-    echo -e "  ${GREEN}✓${NC} $1"
+    check_took
+    echo -e "  ${GREEN}✓${NC} $1$CHECK_TOOK"
 }
 
 fail() {
     FAIL_COUNT=$((FAIL_COUNT+1))
     TEST_COUNT=$((TEST_COUNT+1))
     FAILED_TESTS="$FAILED_TESTS\n  - $1"
-    echo -e "  ${RED}✗${NC} $1"
+    check_took
+    echo -e "  ${RED}✗${NC} $1$CHECK_TOOK"
     if [ -n "${2:-}" ]; then
         echo -e "      ${YELLOW}$2${NC}"
     fi
@@ -474,7 +486,7 @@ side_by_side() {
         fi
     done
     wait $SIDE_PIDS
-    SIDE_PIDS=""
+    SIDE_PIDS="" CHECK_AT=$SECONDS
     rm -rf "$dir"
 }
 
@@ -544,7 +556,7 @@ side_by_side_worker() {
             # From bash 5.3 on, what runs in the background ignores Ctrl-C,
             # and so would all that it starts.
             trap - INT QUIT
-            TEST_COUNT=0 PASS_COUNT=0 FAIL_COUNT=0 FAILED_TESTS=""
+            TEST_COUNT=0 PASS_COUNT=0 FAIL_COUNT=0 FAILED_TESTS="" CHECK_AT=$SECONDS
             TMPDIR_TEST="$dir/$i/tmp"
             SIDE_REPORT="$dir/$i"
             mkdir "$TMPDIR_TEST"

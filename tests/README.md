@@ -47,11 +47,27 @@ command: use it for programs that wait for others.
 
 What a suite writes is deleted at the end. With `OMG_TEST_LOGS=DIR` the logs
 of those that fail are copied to `DIR` first, for OMG OS what each machine said
-on its serial line. CI keeps them for two weeks: `os-boot-logs-1` on the page of
-the run. If the ordinary update reports a filesystem warning or fails a disk
+on its serial line. CI keeps them for two weeks: `os-boot-1-logs-1` and the like on the page of
+the run (the first number is the machine's, the last says which try). If the ordinary update reports a filesystem warning or fails a disk
 check, `os-boot/` also holds the [two test disks](../docs/handoff/disks-and-devices.md#a-damaged-tree-at-startup)
 `update-before.img.gz` and `update-after.img.gz`. CI puts `update-good.log`
 beside them. When running just one suite, look for the log under `alone/`.
+
+### On several machines
+
+CI shares the suites among machines, so that a run takes less time
+([ADR 57](../docs/adr/0057-files-are-tested-once.md)):
+
+```sh
+tests/run.sh --part 1/3          # what the first of three machines does
+tests/run.sh --list --part 2/3   # only the names
+OS_BOOT_PART=1/2 tests/run.sh os-boot    # the same for the parts of os-boot
+```
+
+[`seconds.txt`](seconds.txt) says about how long each suite takes; the longest are given out first,
+each to whoever has the least to do. A new suite needs no line there, only one that takes minutes
+does. Each run shows at its end how long the longest took, and `OMG_TEST_TIMES=FILE` keeps
+all of them. How many machines there are for each system stands in `scripts/ci-systems.sh`.
 
 ### Tests of OMG OS on a crowded computer
 
@@ -105,7 +121,9 @@ has stopped a pull request at least once.
   `OMG_FONTS=tools/draw/fonts`.
 - **Other versions of the usual tools.** Ubuntu 26.04 has `mkdir` and others written
   in Rust, whose `mkdir` two programs can both succeed in, and a bash that calls
-  itself by another name in its errors.
+  itself by another name in its errors. They say "Permission denied" where GNU's say
+  "Operation not permitted", "Invalid input" for "Invalid argument", and their `cat` says
+  nothing when a connection is cut off. Compare whether something failed, not the words.
 - **Ports from 32768 on** are given to connections of any program, and nobody can
   listen there for a minute afterwards. Tests take numbers from 10000 to 32767.
 - **The folder of a test has a name made at random.** A pattern as short as `x` finds
@@ -113,7 +131,10 @@ has stopped a pull request at least once.
 - **QEMU's keyboard holds five keys.** A test presses five in a second.
 - **Windows**: a variable `TZ` with a slash is changed by Git's bash on its way to a
   program, `RUNNER~1` stands in paths, a missing folder is error 3 and not 2, and a
-  program that has just ended cannot be ended.
+  program that has just ended cannot be ended. There is no `/tmp` and no `/etc/passwd`, and
+  `file_info(...).mode` has no permissions for others. With Wine much of it can be seen here:
+  `omg --build X.omg X.exe --target windows-x64`, then
+  `env -i HOME=$HOME PATH=/usr/bin:/bin WINEDEBUG=-all wine X.exe`.
 
 ## Who is the referee?
 
@@ -224,7 +245,7 @@ take its place:
 | `tests/os-stick.sh`    | OMG OS from a stick, for a try (`tools/os/stick`): packing and the report without a machine; then in QEMU a program with all rights that tries every way to write, while five other disks have to stay the same byte for byte; a kernel that stops, a firmware that leaves things switched on, a damaged stick, and the whole system. Skipped like `os-boot` |
 | `tests/os-backup.sh`   | `omg-backup` on OMG OS, in QEMU, with two USB sticks: one is pulled out while a version is written and plugged in again, the other one has too little room. Then `fsck` looks at both and `recover.py` gets the files out. Skipped like `os-boot`, and without dosfstools, mtools, exfatprogs and sleuthkit |
 | `tests/web.sh`         | The browser bundles: built by `scripts/build-web.sh`, then loaded and run the way the site's playground loads them (`tests/web-bundles.mjs`): the playground bundle, every stage of the explorer bundle, and the JavaScript the explorer generates, linked with the runtime. Needs `node` |
-| `tests/scripts.sh`     | `scripts/ci-systems.sh`, which decides when a pull request can do without macOS; and that `side_by_side` adds up counts and notices a suite that stops early; and that `scripts/cc-cache/cc`, which keeps what the C compiler made on the macOS machines of CI, compiles whatever is new and nothing twice; and that `scripts/check-bin.sh` finds binaries that are not from the source, also one that copies itself |
+| `tests/scripts.sh`     | `scripts/ci-systems.sh`, which decides when a pull request can do without macOS, and `scripts/ci-tested.sh`, which finds out whether the same files were tested before; that each suite is in one part of `run.sh --part`; and that `side_by_side` adds up counts and notices a suite that stops early; and that `scripts/cc-cache/cc`, which keeps what the C compiler made on the macOS machines of CI, compiles whatever is new and nothing twice; and that `scripts/check-bin.sh` finds binaries that are not from the source, also one that copies itself |
 | `tests/docs.sh`        | The Markdown pages: every relative link and heading exists, and no page holds a template tag that would stop the website from building (`tests/docs/check.omg`) |
 | `tests/process.sh`     | Programs that a program starts: `process_start`, `process_wait`, `process_stop`, `process_kill`, `process_event` and the signals, with pipes, files, a directory, an environment and a process group of their own, `std/process`, `fork` beside them; sockets that are a file on this machine; `tcp_poll` with pipes and files. On the VM, built, and through C (`tests/process/*.omg`) |
 | `tests/release.sh`     | The notes that `scripts/release-notes.omg` takes out of the changelog. The files of a release are built and tried by the Release workflow instead (`docs/agents/releasing.md`) |
