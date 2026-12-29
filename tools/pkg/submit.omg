@@ -1,0 +1,226 @@
+;;;omg
+
+# tools/pkg/submit.omg
+#
+# Sending a package to a public list, which somebody else keeps. What goes
+# there is only a small signed file (author.omg) that says which commit of
+# which repository this version is. Everything that can be wrong with it is
+# looked for here first, so that nobody has to wait for an answer to hear
+# of it. `omg-pkg publish` and `omg-pkg withdraw` without a directory.
+#
+# Every author has a key, which is made here when it is needed and stays in
+# ~/.config/omg/keys. The omg.toml of a package names it, which shows that
+# whoever can write to the repository and whoever signs know each other:
+# nobody can send in what belongs to somebody else.
+
+import "std/str" as str
+import "std/files" as files
+import "std/process" as process
+import "disk.omg" as disk
+import "names.omg" as names
+import "version.omg" as version
+import "manifest.omg" as manifest
+import "signify.omg" as signify
+import "archive.omg" as archive
+import "source.omg" as source
+import "resolve.omg" as resolve
+import "project.omg" as project
+import "publish.omg" as publish
+import "repos.omg" as repos
+import "author.omg" as author
+import "alike.omg" as alike
+import "reach.omg" as reach
+import "home.omg" as home
+
+# A public list is a web site, and has to hold all of them for good.
+alloc MOST := 8_388_608                      # 8 MB, packed
+
+proc key_file() { return f"{publish.keys()}/author.sec" }
+
+# The keys of whoever publishes here: from `file`, or their own, made now
+# if there is none yet.
+proc own_pair(file, say) {
+    if file == "" {
+        file := key_file()
+        if not disk.is_file(file) {
+            disk.directory(publish.keys())
+            disk.write(file, signify.secret_file(signify.new_pair(), "author"), 0o600)
+            say(f"A key was made for you: {file}")
+            say("What you publish is signed with it. Whoever has it can publish in your name, and without it you cannot publish new versions of your packages: keep a copy in a safe place")
+        }
+    }
+    alloc b := disk.bytes(file)
+    if b == none { panic(f"{file} cannot be read") }
+    return signify.read_secret(b, file)
+}
+
+# The source that takes packages: `to`, or the only one that does.
+proc list_for(sources, to, offline) {
+    if to != "" and not has_key(sources, to) { panic(f"no source is called {to}; there are {str.join(dict_keys(sources), ", ")}") }
+    alloc open_ := {}
+    for n in dict_keys(sources) {
+        if to != "" and n != to { continue }
+        alloc l := source.list_of(sources[n], offline)
+        if l.submit != "" { open_[n] := {source: sources[n], list: l} }
+    }
+    alloc all := dict_keys(open_)
+    if length(all) == 0 { panic(to != "" ? f"{to} does not take packages from others; whoever runs it uses omg-pkg publish DIR" : "no source is known that takes packages from others. For a source of your own say which directory it is in: omg-pkg publish DIR") }
+    if length(all) > 1 { panic(f"{str.join(all, " and ")} take packages: say which one with --to {all[0]}") }
+    return open_[all[0]]
+}
+
+# --- what is asked of a package in a public list ----------------------------------------------------
+# These two are also what the keeper's program looks at (keep.omg).
+
+# What is missing in an omg.toml, as a list of lines.
+proc missing(m) {
+    alloc out := []
+    if m.description == "" { append(out, "description = \"...\": one sentence that says what it is for") }
+    if m.license == "" { append(out, "license = \"...\": without one nobody may use it; for instance \"MIT\"") }
+    if m.repository == "" { append(out, "repository = \"https://...\": where it can be fetched") }
+    return out
+}
+
+# What is wrong with the files of an opened archive, as a list of lines.
+proc faults_in(o, std) {
+    alloc out := []
+    alloc all := {}
+    for f in o.files { all[f[0]] := f[1] }
+    alloc found := reach.of_files(all, o.manifest, std)
+    for f in o.files {
+        alloc small := names.lower(f[0])
+        if not (f[0] in found.code or str.ends_with(small, ".omg") or str.ends_with(small, ".md") or str.ends_with(small, ".toml") or str.ends_with(small, ".txt")) { continue }
+        alloc line := names.hidden_in(bytes_to_string(f[1]))
+        if line > 0 { append(out, f"{f[0]} has a character in line {line} that nobody can see, or that changes the order of the others") }
+    }
+    return [*out, *found.faults, *found.broken]
+}
+
+# --- publishing --------------------------------------------------------------------------------------
+
+# How the files here differ from those at the tag: a list of lines.
+proc _differences(p, o) {
+    alloc there := {}
+    for f in o.files { there[f[0]] := f[1] }
+    alloc out := []
+    for f in archive.members(p.dir, p.manifest) {
+        if not has_key(there, f) {
+            append(out, f"{f} is not there")
+        } elif disk.bytes(f"{p.dir}/{f}") != there[f] { append(out, f"{f} is another one there") }
+        dict_delete(there, f)
+    }
+    return [*out, *[f"{f} is not here" for f in dict_keys(there)]]
+}
+
+proc _tests_pass(p, omg) {
+    alloc dir := f"{p.dir}/tests"
+    if not is_dir(dir) or length([f for f in files.walk(dir) if str.ends_with(f, "_test.omg")]) == 0 { return "it has no tests: files like tests/NAME_test.omg" }
+    alloc r := process.run([omg, "--test", "tests"], {dir: p.dir})
+    if r.code != 0 { panic("its tests do not pass:\n" + str.trim(r.stdout + r.stderr)) }
+    alloc lines := str.split_lines(str.trim(r.stdout))
+    return "its tests pass: " + lines[length(lines) - 1]
+}
+
+# People get the lowest version that will do. So a lower one than there is
+# would be taken at once by those who are to wait for a new one, and nobody
+# would look for it there. Panics when x is lower than one of `before` that
+# goes together with it.
+proc rises(x, before) {
+    for y in before {
+        if version.group(y.version) == version.group(x.version) and version.compare(y.version, x.version) > 0 {
+            panic(f"{x.name} {version.text(x.version)} is lower than {version.text(y.version)}, which is there already: whoever uses the package would never look for it there. Give it a higher number")
+        }
+    }
+    return true
+}
+
+# Make the file that publishes the package in the project p in the list
+# `at`: {source, list}. Gives {file, text}.
+proc release(p, at, key, omg, there, say) {
+    alloc m := manifest.check_package(p.manifest)
+    alloc full := f"{m.name} {version.text(m.version)}"
+    alloc lacks := missing(m)
+    if length(lacks) > 0 { panic(f"{m.where} has to say more in [package] before others can find it:\n    {str.join(lacks, "\n    ")}") }
+    alloc all := at.list.packages
+    alloc before := has_key(all, m.name) ? all[m.name] : []
+    if length(before) == 0 {
+        if m.name in alike.STANDARD { panic(f"{m.name} is the name of a module that comes with OMG, or may come one day; take another one") }
+        alloc like := alike.too_near(m.name, dict_keys(all))
+        if length(like) > 0 { say(f"{m.name} can be taken for {str.join(like, " and ")}, which {length(like) == 1 ? "is" : "are"} in {at.source.name} already. It is not taken unless the keepers of {at.source.name} agree, so think of another name") }
+    }
+    for x in before {
+        if x.version == m.version { panic(f"{full} is in {at.source.name} already, and stays as it is: give this one a new version") }
+    }
+    rises(m, before)
+
+    alloc pair := own_pair(key, say)
+    alloc line := signify.line(pair)
+    alloc last := length(before) == 0 ? none : before[length(before) - 1]
+    if last != none and last.author != "" and last.author != line {
+        panic(f"{version.text(last.version)} was signed with another key than yours, {last.author}. If you have that one, say where it is with --key; if you have lost it, or the package has a new author, ask the keepers of {at.source.name}")
+    }
+    if m.author != line {
+        if m.author != "" { panic(f"{m.where} names another author, {m.author}. If you have that key, say where it is with --key; if you are the new author, put your own there: {line}") }
+        manifest.change(p.dir, "package", "author", manifest.quoted(line))
+        panic(f"your key is written into {m.where} now, so that everybody can see that the package is yours. Commit that, give it the tag v{version.text(m.version)}, push both, and say omg-pkg publish again")
+    }
+
+    alloc wrong := project.own_faults(p)
+    if length(wrong) > 0 { panic(str.join(wrong, "\n")) }
+    say(_tests_pass(p, omg))
+
+    # From here on what is in the repository counts, and not what is here.
+    say(f"looking at {m.repository}")
+    alloc x := none
+    for y in repos.versions(m.repository, m.name) {
+        if y.version == m.version { x := y }
+    }
+    if x == none { panic(f"{m.repository} has no tag for this version. To make it: git tag v{version.text(m.version)}, and git push origin v{version.text(m.version)}") }
+    repos.load(x, false)
+    alloc packed := repos.archive_of(x, false)
+    alloc o := archive.open(packed, full)
+    for d in _differences(p, o)[:10] { say(f"at the tag v{version.text(m.version)}, which is what others get, {d}") }
+    alloc e := look_into(o, packed, x, line, omg)
+    publish.try_it(at.list, e, packed, proc(y) { return source.archive_of(at.source, y, false) }, omg, there)
+    say(length(e.reach) == 0 ? "its code can only work with what it is given" : f"others will be told that its code can {reach.words(e.reach)}")
+    return {file: author.file_name(e), text: author.signed(pair, e)}
+}
+
+# The entry for the package in the opened archive `o`, which comes from the
+# repository of x, with everything that a public list wants to know. Panics
+# when it cannot be there. `line` is the author's public key.
+proc look_into(o, packed, x, line, omg) {
+    alloc m := o.manifest
+    alloc faults := [*[f"{manifest.FILE} does not say {l}" for l in missing(m)], *faults_in(o, reach.std_of(omg))]
+    if m.repository != x.git { append(faults, f"{manifest.FILE} says that it is from {m.repository == "" ? "nowhere" : m.repository}, and it is from {x.git}") }
+    if m.author != line { append(faults, f"{manifest.FILE} {m.author == "" ? "does not name its author" : "names another author, " + names.printable(m.author)}") }
+    for n in dict_keys(m.needs) {
+        if m.needs[n].git != "" { append(faults, f"it needs {n} from a repository. In a list there are only packages that need others from the same list, so {n} has to be there first, and then be needed as {n} = \"{version.as_need(m.needs[n].version)}\"") }
+    }
+    if length(packed) > MOST { append(faults, f"it is larger than {MOST // 1_048_576} MB; leave_out in {manifest.FILE} can name what others do not need") }
+    if length(faults) > 0 { panic(f"{m.name} {version.text(m.version)}: {str.join(faults, "\n    ")}") }
+    alloc e := publish.entry_of(o, packed, omg)
+    e.repository := x.git
+    e.commit := x.commit
+    e.author := line
+    return e
+}
+
+# The file that says that nobody should use a version any more.
+proc withdrawal(at, name, v, why, key, say) {
+    alloc all := at.list.packages
+    alloc x := none
+    for y in has_key(all, name) ? all[name] : [] {
+        if y.version == v { x := y }
+    }
+    if x == none { panic(f"there is no {name} {version.text(v)} in {at.source.name}") }
+    if x.withdrawn != "" { panic(f"{name} {version.text(v)} is withdrawn already: {x.withdrawn}") }
+    if why == "" { panic("say why, so that people know what to do") }
+    for c in string_bytes(why) {
+        if c < 32 or c > 126 { panic("say why in ASCII, on one line") }
+    }
+    alloc pair := own_pair(key, say)
+    if x.author != signify.line(pair) { panic(f"{name} {version.text(v)} was signed with another key than yours, {x.author}") }
+    alloc y := {name: name, version: v, repository: "", commit: "", content: "", withdrawn: why, author: ""}
+    return {file: author.file_name(y), text: author.signed(pair, y)}
+}
