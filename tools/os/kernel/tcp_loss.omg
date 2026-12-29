@@ -26,6 +26,7 @@ alloc SG_SEQ            := 0               # 4 bytes, and so has the end
 alloc SG_END            := 4
 alloc SG_TIME           := 8               # when it was last sent, in microseconds
 alloc SG_BEFORE         := 16              # when it was sent the time before that
+alloc SG_UPTO           := 16              # when it has arrived: so has all from here up to there
 alloc SG_FLAGS          := 24              # 4 bytes
                                            # from 28 to 63: tcp_speed.omg
 
@@ -39,6 +40,13 @@ alloc TM_FAST           := 1               # repairs a loss, at a lower rate
 alloc TM_SLOW           := 2               # heard nothing for a while, starts anew
 
 alloc RACK_KEEP         := 16              # so many repairs may a longer wait last
+
+# The other side decides what its acknowledgements say, and how many it sends. So none of them
+# may cost as much as all that is on its way. What has arrived is passed over by SG_UPTO, what
+# is lost is looked for from LOST_FROM on, and SEG_LOOKS of the segments are looked at in one
+# tick for what else is lost: with more on its way that waits for the next one.
+alloc SEG_LOOKS         := 32768
+alloc SEG_JUMP          := 16384           # bytes from where on finding a place costs less
 
 # Found out from one acknowledgement.
 alloc ta_now            := 0
@@ -92,6 +100,8 @@ proc seg_flag(sk, e, set, clear) {
         tk_set(sk, TK_SEG_GONE, tk(sk, TK_SEG_GONE) + gone * seg_len(e))
     }
     if (new & (-1 ^ old) & SGF_LOST) != 0 {
+        alloc at := __peek32(e + SG_SEQ)
+        if tk(sk, TK_SEG_LOST) == 1 or seq_diff(at, tk(sk, TK_LOST_FROM)) < 0 { tk_set(sk, TK_LOST_FROM, at) }
         if tk(sk, TK_BBR) != 0 { bbr_note_loss(sk) }
         tk_set(sk, TK_LOST, tk(sk, TK_LOST) + seg_len(e))
         if tk(sk, TK_BBR) != 0 { bbr_lost(sk, e) }
@@ -122,6 +132,13 @@ proc seg_find(sk, seq) {
     return from
 }
 
+# The number `i` or, behind what has arrived together with segment `e`, a later one.
+proc seg_behind(sk, e, i) {
+    alloc upto := __peek64(e + SG_UPTO)
+    if seq_diff(upto, __peek32(e + SG_END)) < SEG_JUMP { return i }
+    return max2(i, seg_find(sk, upto) - 1)  # one that lies across the end had not arrived
+}
+
 # Remember a segment that has just been sent, from SND_NXT on.
 proc seg_add(sk, seq, len, flags) {
     alloc e := seg_at(sk, tk(sk, TK_SEG_COUNT))
@@ -147,13 +164,15 @@ proc tcp_pipe(sk) {
     return seq_diff(__peek32(seg_at(sk, n - 1) + SG_END), __peek32(seg_at(sk, 0) + SG_SEQ)) - tk(sk, TK_SEG_GONE)
 }
 
+# None of them has arrived, or is lost: `clear` is that flag.
 proc seg_flag_all(sk, clear) {
     if tk(sk, TK_SEG_FLAGGED) == 0 {
         return 0
     }
+    alloc count := clear == SGF_SACKED ? TK_SEG_SACKED : TK_SEG_LOST
     alloc n := tk(sk, TK_SEG_COUNT)
-    alloc i := 0
-    loop i < n {
+    alloc i := clear == SGF_SACKED ? 0 : seg_find(sk, tk(sk, TK_LOST_FROM))
+    loop i < n and tk(sk, count) > 0 {
         seg_flag(sk, seg_at(sk, i), 0, clear)
         i += 1
     }
@@ -190,15 +209,18 @@ proc tcp_send_again(sk, e) {
 # Send again what is lost, as far as the rate allows. Returns 1 when nothing
 # lost is left, so that something new may be sent.
 proc tcp_send_lost(sk) {
+    if tk(sk, TK_SEG_LOST) == 0 { return 1 }
     alloc n := tk(sk, TK_SEG_COUNT)
-    alloc i := 0
+    alloc i := seg_find(sk, tk(sk, TK_LOST_FROM))
     alloc pipe := -1
     loop i < n and tk(sk, TK_SEG_LOST) > 0 {
         alloc e := seg_at(sk, i)
         i += 1
         if (__peek32(e + SG_FLAGS) & SGF_LOST) == 0 {
+            if (__peek32(e + SG_FLAGS) & SGF_SACKED) != 0 { i := seg_behind(sk, e, i) }
             continue
         }
+        tk_set(sk, TK_LOST_FROM, __peek32(e + SG_SEQ))
         if pipe < 0 {
             pipe := tcp_pipe(sk)
         }
@@ -252,6 +274,7 @@ proc seg_arrived(sk, e) {
     alloc end := __peek32(e + SG_END)
     alloc rtt := max2(ta_now - time, 1)
     ta_delivered += seg_len(e)
+    tk_set(sk, TK_LOOK, 1)
     speed_take(sk, e)
     tally(AT_TCP + TcpCount.delivered)
     tk_set(sk, TI_DELIVERED, tk(sk, TI_DELIVERED) + 1)
@@ -313,20 +336,8 @@ proc seg_drop_acked(sk) {
 }
 
 # The segments that lie between `from` and `to` have. Most of it was in the last
-# acknowledgement already, so what lies in one of its parts is left out: when a lot is on
-# its way, looking at all of it each time takes far too long.
+# acknowledgement already, or in one before: that is passed over.
 proc seg_take_sack(sk, from, to) {
-    alloc known := 0
-    if tk(sk, TK_SEG_SACKED) > 0 {
-        alloc k := 0
-        loop k < TCP_SACKS and known == 0 {
-            alloc at := sk + TK_KNOWN + k * 16
-            if __peek64(at) != __peek64(at + 8) and seq_diff(__peek64(at), from) >= 0 and seq_diff(to, __peek64(at + 8)) >= 0 {
-                known := at
-            }
-            k += 1
-        }
-    }
     alloc n := tk(sk, TK_SEG_COUNT)
     alloc i := seg_find(sk, from)
     loop i < n {
@@ -334,17 +345,14 @@ proc seg_take_sack(sk, from, to) {
         if seq_diff(__peek32(e + SG_END), to) > 0 {
             break
         }
+        i += 1
         if (__peek32(e + SG_FLAGS) & SGF_SACKED) == 0 {
             seg_arrived(sk, e)
             seg_flag(sk, e, SGF_SACKED, SGF_LOST)
-        }
-        i += 1
-        if known != 0 {
-            if seq_diff(__peek32(e + SG_SEQ), __peek64(known)) >= 0 {
-                # The one that lies across its end was not in it.
-                i := max2(i, seg_find(sk, __peek64(known + 8)) - 1)
-                known := 0
-            }
+            __poke64(e + SG_UPTO, to)
+        } else {
+            i := seg_behind(sk, e, i)
+            if seq_diff(to, __peek64(e + SG_UPTO)) > 0 { __poke64(e + SG_UPTO, to) }
         }
     }
     return 0
@@ -410,13 +418,6 @@ proc tcp_take_sacks(sk) {
             seg_take_sack(sk, from, to)
         }
     }
-    i := 0
-    loop i < TCP_SACKS {
-        alloc at := sk + TK_KNOWN + i * 16
-        __poke64(at, i < sg_sacks ? get_be32(sg_sack_at + i * 8) : 0)
-        __poke64(at + 8, i < sg_sacks ? get_be32(sg_sack_at + i * 8 + 4) : 0)
-        i += 1
-    }
     return 0
 }
 
@@ -435,6 +436,17 @@ proc tcp_reo_window(sk) {
 # Look for segments that should have arrived by now. Returns whether there are
 # any. For those that still have time, LOSS_AT says when to look again.
 proc tcp_find_lost(sk) {
+    # Until then only something that has arrived can show that something else is lost.
+    alloc at := tk(sk, TK_LOSS_AT)
+    if tk(sk, TK_LOOK) == 0 and (at == 0 or at > pit_ticks) { return 0 }
+    if tk(sk, TK_LOOKS_AT) != pit_ticks {
+        tk_set(sk, TK_LOOKS_AT, pit_ticks)
+        tk_set(sk, TK_LOOKS, 0)
+    } elif tk(sk, TK_LOOKS) > SEG_LOOKS {
+        tcp_at(sk, TK_LOSS_AT, pit_ticks + 1)
+        return 0
+    }
+    tk_set(sk, TK_LOOK, 0)
     tk_set(sk, TK_LOSS_AT, 0)
     alloc time := tk(sk, TK_RACK_TIME)
     if time == 0 or tk(sk, TK_SACK_OK) == 0 {
@@ -446,17 +458,23 @@ proc tcp_find_lost(sk) {
     alloc wait := 0
     alloc n := tk(sk, TK_SEG_COUNT)
     alloc i := 0
+    alloc looks := 0
     loop i < n {
         alloc e := seg_at(sk, i)
         alloc flags := __peek32(e + SG_FLAGS)
         alloc t := __peek64(e + SG_TIME)
         i += 1
-        if (flags & (SGF_SACKED | SGF_LOST)) != 0 {
+        looks += 1
+        if (flags & SGF_SACKED) != 0 {
+            i := seg_behind(sk, e, i)
+            continue
+        }
+        if (flags & SGF_LOST) != 0 {
             continue
         }
         if t > time or (t == time and seq_diff(__peek32(e + SG_END), end) >= 0) {
-            if tk(sk, TK_SEG_FLAGGED) == 0 {
-                break                       # and the others were sent later
+            if (flags & SGF_AGAIN) == 0 {
+                break                       # and the others were sent later, or once more since
             }
             continue                        # nothing sent after it has arrived
         }
@@ -467,6 +485,7 @@ proc tcp_find_lost(sk) {
             wait := max2(wait, t - due)
         }
     }
+    tk_set(sk, TK_LOOKS, tk(sk, TK_LOOKS) + looks)
     if wait > 0 {
         tcp_at(sk, TK_LOSS_AT, pit_ticks + 1 + __udiv(wait, 10_000))
     }
@@ -491,7 +510,7 @@ proc tcp_find_lost_reno(sk, acked) {
         return 1
     }
     tk_set(sk, TK_DUPACKS, tk(sk, TK_DUPACKS) + 1)
-    alloc i := 1
+    alloc i := 1 + tk(sk, TK_SEG_SACKED)    # those before have the mark
     loop i < n {
         alloc e := seg_at(sk, i)
         if (__peek32(e + SG_FLAGS) & (SGF_SACKED | SGF_LOST)) == 0 {
