@@ -3677,6 +3677,26 @@ static const char *omg_types_bad(OmgDict *d, OmgDict *c, Value *found) {
     return NULL;
 }
 
+/* Does the class c ask all of its fields that `old` asks? One that extends it does. One that got its
+ * `__parent__` by hand has types of its own, or none. */
+static int omg_types_cover(OmgDict *c, OmgDict *old) {
+    OmgDict *types = omg_dict_in(old, "__types__"), *its = omg_dict_in(c, "__types__");
+    for (int i = 0; types && types != its && i < types->used; i++) {
+        const OmgDictEntry *t = &types->entries[i];
+        if (!t->key || t->val.tag != OMG_LIST) continue;
+        int at = its ? omg_dict_find_nh(its, t->key, t->klen, t->hash) : -1;
+        if (at < 0 || its->entries[at].val.tag != OMG_LIST) return 0;
+        const OmgList *tests = t->val.v.l, *more = its->entries[at].val.v.l;
+        if (more->len < tests->len) return 0;
+        for (int k = 0; k < tests->len; k++) {
+            if (tests->items[k].tag != OMG_LIST || more->items[k].tag != OMG_LIST || tests->items[k].v.l->len != 3 || more->items[k].v.l->len != 3) return 0;
+            const Value *a = tests->items[k].v.l->items, *b = more->items[k].v.l->items;
+            if (!omg_values_equal(a[0], b[0]) || !omg_values_equal(a[2], b[2])) return 0;
+        }
+    }
+    return 1;
+}
+
 /* Who has a Dog goes by the types of its fields. So it cannot become something else. */
 static void omg_stays_error(OmgDict *d) {
     const char *name = omg_class_name(d);
@@ -3702,7 +3722,7 @@ OMG_NOINLINE static void omg_types_store(OmgDict *d, const char *key, size_t kle
     int is_class = klen == 9 && memcmp(key, "__class__", 9) == 0;
     if (is_class && d->types & OMG_TYPED && !omg_types_later) {
         OmgDict *c = omg_dict_in(d, "__class__");
-        if (c && !(v.tag == OMG_DICT && omg_is_below(v.v.d, c))) omg_stays_error(d);
+        if (c && !(v.tag == OMG_DICT && omg_is_below(v.v.d, c) && omg_types_cover(v.v.d, c))) omg_stays_error(d);
     }
     int is_types = klen == 9 && memcmp(key, "__types__", 9) == 0;
     int is_own = klen == 16 && memcmp(key, "__static_types__", 16) == 0;
