@@ -13,6 +13,8 @@
 #             of the reader
 #   terminal  what is typed, and what programs write
 #   web       a page in the browser: page.html
+#   asked     what the browser itself asks: files for a page, a name and a
+#             password for a server (asked.html, tests/browser/server.omg)
 #   settings  the page of the settings for all of this
 #   edit      a text in the editor
 #   print     the same text on paper: a printer that is made up (tests/print)
@@ -180,6 +182,7 @@ else
         rd_build omg-print tools/print/print.omg &
         rd_build printer tests/print/printer.omg &
         rd_build folders tests/folders/window_test.omg &
+        rd_build site tests/browser/server.omg &
         wait)"
     cp tests/desktop-shell/do.sh "$RD/bin/"
 
@@ -197,6 +200,20 @@ else
             sleep 0.1
         done
     done
+
+    # a server that wants to know who it is
+    for try in 1 2 3 4 5; do
+        SITE_PORT=$((20000 + RANDOM % 12000))
+        "$RD/bin/site" "$SITE_PORT" > /dev/null 2>&1 < /dev/null &
+        SITE_PID=$!
+        disown "$SITE_PID"
+        for _ in $(seq 50); do
+            [ -n "$(curl -s -m 2 "http://127.0.0.1:$SITE_PORT/ready" 2> /dev/null)" ] && break 2
+            kill -0 "$SITE_PID" 2> /dev/null || break
+            sleep 0.1
+        done
+    done
+    sed "s/PORT/$SITE_PORT/" tests/reader/asked.html > "$RD/asked.html"
 
     rd_run toolkit "$RD/bin/gallery" &
     rd_run shell "$RD/bin/omg-shell" &
@@ -216,6 +233,7 @@ else
     rd_run long "$RD/bin/browser" "$RD/long.html" &
     rd_speaking &
     reader=false rd_run kept "$RD/bin/gallery" &
+    reader=false rd_run asked "$RD/bin/browser" "$RD/asked.html" &
     rd_run spy "$RD/bin/gallery" &
     rd_run trouble "$RD/bin/omg-shell" &
     language=de rd_run tongues "$RD/bin/settings" &
@@ -227,7 +245,7 @@ else
     rd_run print "$RD/bin/edit" "$RD/print/letter" &
     rd_run network "$RD/bin/folders" --show "$RD/network" &
     wait
-    kill "$PRINTER_PID"
+    kill "$PRINTER_PID" "$SITE_PID"
     rd_check toolkit "every control says what it is, and what happens to it"
     rd_check shell "the launcher, the bar and messages; the reader's own keys"
     rd_check terminal "a terminal: typing, output, earlier commands"
@@ -251,6 +269,8 @@ else
     sed -i -E -e '/ Loading$/d' -e 's/^[0-9]+ //' -e 's/^OMG browser$/A long page/' "$RD/long.out"
     uniq "$RD/long.out" > "$RD/long.once" && mv "$RD/long.once" "$RD/long.out"
     rd_check long "reading on in a very long page, from the link that has the keyboard"
+    sed -i "s/localhost:$SITE_PORT/SITE/" "$RD/asked.out"
+    rd_check asked "the browser's own questions: files for a page, a name and a password for a server"
     rd_check kept "what the keys have changed stays, also where it cannot be written down"
     rd_check tongues "the reader speaks the language of the desktop, also when that changes"
     rd_check foreign "a page in another language, and words of a third one in it"
