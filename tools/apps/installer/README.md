@@ -15,7 +15,9 @@ another way to answer its questions:
 3. **Encryption**: whether the files shall be [encrypted](../../os/crypt/README.md),
    and then the password, twice, and the keyboard that it is typed on when
    the computer starts. It begins with the one of whoever is logged in, and
-   a password that it cannot write is refused.
+   a password that it cannot write is refused. The login screen of the new
+   system begins with this keyboard, and without encryption with the one of
+   whoever is logged in.
 4. **The last question.** The disk once more, what will be lost or what
    stays, and the words `erase sdb` or `add to sdb` to type. Only then the button works, and Enter does
    not push the one that erases.
@@ -25,7 +27,8 @@ A disk that has OMG OS already can be **repaired** instead, when it does
 not start any more: "Repair the system on it…" on the first page. It gets
 the system that the computer runs now, beside its own, and keeps all files
 and settings ([how](../../os/install/README.md#repairing)). If they are
-encrypted, the password of the disk is asked for.
+encrypted, the password of the disk is asked for. The computer starts it
+first again, also where it had forgotten about it.
 
 The window runs as whoever is logged in and writes to no disk itself.
 `omg-install --talk` does that as root, after the password of somebody
