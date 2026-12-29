@@ -107,7 +107,8 @@ weeks, after an update, or when the battery runs empty while it writes.
   [QEMU's and imitated ones](../../tools/os/README.md#fast-usb-disks). One that gets into trouble goes
   on the older way, and the log says `goes on without UASP`.
 - Webcams: only tried with [imitated ones](../../tests/camera/README.md). `camera show` says what
-  one can do. Cameras that are not on USB (Intel's IPU6) have no driver.
+  one can do. Cameras that are not on USB (Intel's IPU6) have no driver. The desktop's sign for a
+  camera in use does not say which program has it: the shell sees only the processes of its own user.
 - Sound, microphones and webcams on EHCI, OHCI and UHCI: tried in QEMU with imitated devices, and
   behind a translating hub only with the imitation above. If sound has gaps there, begin with the
   times in `ei_hub_has_time` and the eighths in `ei_split_mask`.

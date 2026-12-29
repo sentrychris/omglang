@@ -14,6 +14,8 @@
 #             and the window to change them with (tools/apps/settings)
 #   volume    the loudspeaker in the bar and the page of the settings, with
 #             the sound server tools/desktop/sound; a second sound card, and none
+#   watched   signs in the bar while a program records or uses a camera, and
+#             the microphones in the settings
 #   wireless  the networks in the bar, with the service tools/wifi and access
 #             points that do not exist
 #   songs     the keys for music are told to the program for them
@@ -84,8 +86,8 @@ ds_run() {
         cat "tests/desktop-shell/$1.script"
     fi | sed -e "s|DIR|$at|g" -e "s|BIN|$DS/bin|g" > "$at/script"
     local sound=""
-    if [ "$1" = volume ]; then
-        bash "$DS/bin/do.sh" "$at" cards one
+    if [ "$1" = volume ] || [ "$1" = watched ]; then
+        bash "$DS/bin/do.sh" "$at" $([ "$1" = volume ] && echo cards one || echo mics one)
         "$DS/bin/soundd" --socket "$at/pulse" --out "cards:$at/cards" > /dev/null 2>&1 &
         sound=$!
         echo "$sound" > "$at/pulse.pid"
@@ -155,6 +157,7 @@ else
         ds_build settings tools/apps/settings/settings.omg &
         ds_build many tests/desktop-shell/many.omg &
         ds_build soundd tools/desktop/sound/soundd.omg &
+        ds_build record tools/desktop/sound/record.omg &
         ds_build tone tests/desktop-shell/tone.omg &
         ds_build lamp tests/desktop-shell/lamp.omg &
         ds_build shots tests/desktop-shell/shots.omg &
@@ -176,7 +179,7 @@ else
     assert_eq "every program has an entry and a picture" "all of them" \
         "$("$OMG_NATIVE" tests/desktop-shell/entries.omg "$DS/icons" 2>&1)"
 
-    for name in launcher bar messages settings follow volume light wireless songs keyboards typing language keys crash reports leave silent trouble phones print memory; do ds_run $name & done
+    for name in launcher bar messages settings follow volume light watched wireless songs keyboards typing language keys crash reports leave silent trouble phones print memory; do ds_run $name & done
     wait
     ds_check launcher "the launcher finds programs and starts them"
     ds_check bar "the bar shows windows, and its menus and the logo key work"
@@ -187,6 +190,7 @@ else
     ds_check follow "frames, keyboard and pointer follow them too"
     ds_check volume "the volume, for everything and for one program"
     ds_check light "how bright the screen is, and its light when nobody is there"
+    ds_check watched "a sign while a program listens or a camera is on, and the microphones"
     ds_check wireless "wireless networks, from no adapter to one that is pulled out"
     ds_check songs "the keys for music"
     ds_check keyboards "the bar says which alphabet is on, and numbers are keys"
