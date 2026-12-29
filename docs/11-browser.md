@@ -444,6 +444,8 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `happen.omg` | 600 | The kinds of events, what each of them carries, and how a script makes one. |
 | `subtle.omg` | 990 | `crypto.subtle`: the keys of scripts and what they may be used for. |
 | `around.omg` | 690 | What a window has around its document: `navigator`, `screen`, `performance`, `matchMedia()` and more. |
+| `beside.omg` | 630 | More of the same, in a small way: `navigator.storage` and `locks`, `Notification`, `trustedTypes`, subtitles. |
+| `drawn.omg` | 620 | What elements of drawings say in numbers: `baseVal`, `getCTM()`, `createSVGPoint()`, where the letters of a text are. |
 | `rects.omg` | 110 | `DOMRect`: where something is, as scripts are told. |
 | `sketch.omg` | 1,310 | `<canvas>` for scripts: the 2D context, gradients, patterns, `Path2D`, `ImageData`, `ImageBitmap`, `OffscreenCanvas`. |
 | `matrix.omg` | 450 | `DOMMatrix` and `DOMPoint`. |
@@ -1101,7 +1103,8 @@ shows every picture like that; `image-orientation` in CSS is not known.
 - **SVG**: files, and `<svg>` in the page itself, whose shapes take
   part in the page's style sheets. Shapes, paths, strokes with dashes and
   markers, gradients, patterns, clips, masks, filters, `use` and
-  `symbol`. A drawing is drawn anew for each size and so is always sharp.
+  `symbol`; text in the fonts of the page, also along a path
+  (`../draw/written.omg`). A drawing is drawn anew for each size and so is always sharp.
   It gives up after four seconds, with what it has by then.
 
 `pictures.omg` puts them in their places: as an `<img>`, as an `<svg>`,
@@ -1954,10 +1957,10 @@ Chromium's answer beside them.
 - **AVIF pictures.** Animated GIFs and WebPs stand still. `sizes="auto"` counts
   as not said, and the posters of videos are not shown. No video or
   sound.
-- **In SVG**: no text, no HTML inside of a drawing (`foreignObject`), no
-  `<animate>`; an `<svg>` with `overflow: visible` ends at its box all the
+- **In SVG**: no HTML inside of a drawing (`foreignObject`), no
+  `<animate>`, no text from top to bottom; an `<svg>` with `overflow: visible` ends at its box all the
   same. What a mouse points at in a drawing is the whole drawing.
-  Scripts can change a drawing by its attributes, not through `baseVal`.
+  `animVal` says the same as `baseVal`.
 - **HTTP/2 and HTTP/3.** Every server asked so far still speaks 1.1.
   Pictures are fetched one at a time over one connection.
 - **In TLS**: no way to find out that a certificate was revoked when its

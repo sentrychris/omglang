@@ -520,6 +520,10 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-jobs.txt)" "$(br_page tests/browser/pages/js/jobs.html)"
     assert_eq "small interfaces beside the document: locks, storage, subtitles, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-beside.txt)" "$(br_page tests/browser/pages/js/beside.html)"
+    assert_eq "text in drawings" \
+        "$(tr -d '\r' < tests/browser/want/js-drawn-text.txt)" "$(br_page tests/browser/pages/js/drawn-text.html)"
+    assert_eq "lengths, points and transformations of drawings" \
+        "$(tr -d '\r' < tests/browser/want/js-drawn-dom.txt)" "$(br_page tests/browser/pages/js/drawn-dom.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
