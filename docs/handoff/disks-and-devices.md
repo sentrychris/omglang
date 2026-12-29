@@ -163,8 +163,8 @@ started, because the firewall's task begins at the start only there. A card that
 (Wi-Fi) comes later. That is from reading the code. What the two tasks do must also meet within
 microseconds, and it was seen once in all runs on GitHub. A disk that was damaged like that stays
 so. The kernel says at the next start "Something on this disk was damaged" if it noticed, and
-"Repair the system on it" in the installer refuses such a disk. No command on an installed
-system checks its disk yet (K58).
+"Repair the system on it" in the installer refuses such a disk. `admin fsck` says what is wrong,
+and `admin fsck --mend` repairs it ([next section](#checking-and-repairing-a-disk-k58)).
 
 **What looks for such faults now:**
 
@@ -193,6 +193,30 @@ entry could not be loaded for lack of memory, cleanup could erase it without che
 return the error and keep the marker, and the disk's task tries again on another turn. After four
 failed reads it leaves the marker for a remount or the next request for deferred cleanup. Running
 out of memory does not use up those retries.
+
+## Checking and repairing a disk (K58)
+
+[The guide](../../tools/os/check/README.md) says what `fsck` does, and
+[decision 59](../adr/0059-checking-a-disk-in-use.md) why it is made like that. For whoever changes it:
+
+- `held.omg` keeps one state of a volume. `free_done` puts blocks that become free into `freed`
+  while somebody holds it. Blocks that take turns are copied: the state and the descriptors at
+  once, the bits of a group when they change for the second time. A new kind of block that is written over in
+  place has to be added there.
+- `fs_reopen` goes on from the newest state on the disk after `remount,rw`. Open files stay open,
+  also those without a name. What was in memory only and could not be written is lost, and
+  `fsync` says so.
+- The mark "should be checked" is kept when something damaged was met after the state was held:
+  "whole" is refused with `EIO` then, and `fsck` says to check again.
+- `rescue.omg` must never trust a number from the disk before it has compared it: sizes up to
+  2^44, blocks inside of the volume, names without `/`. The random test makes checksums that are right
+  around wrong contents for that.
+- `is_whole` of `rescue.omg` and the strict check in `omgfs.omg` have to agree. The random test
+  asserts it for every disk. If you change the format, change both.
+
+Not done (K63): the installer's repair could do it by itself, and the desktop could say that a disk
+should be checked. The kernel says so only in its messages.
+
 ## Traps in tests
 
 - A disk started from UEFI in QEMU: give the variables a writable copy as pflash. With `-bios`

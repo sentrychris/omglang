@@ -1,0 +1,499 @@
+;;;omg
+
+# tools/os/check/fsck.omg
+#
+# fsck: is everything on a disk of OMG OS whole, and what can be repaired? README.md says how
+# it works, and rescue.omg does the work.
+#
+#   fsck                 the disk that this computer is running from, while it goes on
+#   fsck DISK            another one: sdb, /dev/sdb2, or a file with the image of a disk
+#   fsck -l, --list      which ones there are
+#     -q, --quick        leave out what is in the files, which takes the longest
+#     -a, --all          list all files, and not only the first of them
+#     -m, --mend         repair it, after a question
+#     -y, --yes          repair it without a question
+#     -n, --check        only look, which it does anyway: for scripts from Linux
+#
+# Ends with the numbers that fsck has on Linux: 0 all is whole, 1 repaired, 2 repaired and the
+# computer starts again, 4 something is damaged, 8 it could not be done.
+
+import "rescue.omg" as rescue
+import "../omgfs.omg" as fs
+import "std/list" as list
+import "std/time" as clock
+import "../crypt/luks.omg" as luks
+import "../crypt/recovery.omg" as recovery
+import "../install/table.omg" as table
+import "../install/targets.omg" as targets
+import "../../unix/lib/cmd.omg" as cmd
+import "../../unix/lib/secret.omg" as hidden
+
+alloc LIST := 20                        # lines of each kind, without --all
+
+alloc quick := false
+alloc every := false
+
+proc over(text) {
+    clear()
+    cmd.fail_with(8, text)
+}
+
+# === Which One ==============================================================
+
+# A disk to look at: {name, off, room, read, write, close}, and
+#   held     its state is held while others write to the disk
+#   at       where it is mounted, or ""
+#   device   its name in /dev, or ""
+#   inside   what makes the disk with the files of an encrypted one, or none
+proc find(what) {
+    alloc here := targets.on_omg_os()
+    if what == "" {
+        if not here { over("this computer does not run OMG OS. Say which disk or file: fsck disk.img") }
+        for words in targets._words("/proc/mounts") {
+            if length(words) > 1 and words[1] == "/" and words[0][:5] == "/dev/" { return device(words[0][5:]) }
+        }
+        over("this system runs from memory, and not from a disk")
+    }
+    if here {
+        alloc name := what[:5] == "/dev/" ? what[5:] : what
+        if directory_of(name) != "" { return device(name) }
+    }
+    return image(what)
+}
+
+# Where the kernel says something about a disk or partition, or "".
+proc directory_of(name) {
+    if name == "" or str_find(name, "/") >= 0 { return "" }
+    for disk in read_dir("/sys/block") {
+        if not targets.is_on("/dev/" + name, disk) { continue }
+        alloc dir := name == disk ? f"/sys/block/{disk}" : f"/sys/block/{disk}/{name}"
+        if file_exists(dir) { return dir }
+    }
+    return ""
+}
+
+proc device(name) {
+    if user_ids().uid != 0 { over("only root can read a disk. Type: admin fsck") }
+    alloc dir := directory_of(name)
+    alloc at := ""
+    for words in targets._words("/proc/mounts") {
+        if length(words) > 1 and words[0] == "/dev/" + name { at := words[1] }
+    }
+    if file_exists(dir + "/held") { return opened(dir + "/held", name, at, true) }
+    if at != "" { over(f"{at} is in use, and it is no disk of OMG OS") }
+    for words in targets._words("/proc/crypt") {
+        if length(words) > 1 and words[1] == name { return device(words[0]) }
+    }
+    alloc d := opened("/dev/" + name, name, "", false)
+    if is_ours(d, 0, d.room) { return opened_up(d, 0, d.room) }
+    d.close()
+    # A whole disk: one of its partitions.
+    alloc found := []
+    for part in read_dir(dir) {
+        if part == name or not targets.is_on("/dev/" + part, name) { continue }
+        if file_exists(f"{dir}/{part}/held") {
+            append(found, part)
+            continue
+        }
+        alloc p := opened("/dev/" + part, part, "", false)
+        if is_ours(p, 0, p.room) { append(found, part) }
+        p.close()
+    }
+    if length(found) == 0 { over(f"there are no files of OMG OS on {name}. This program knows no others") }
+    if length(found) > 1 { over(f"say which of them: {list_join(found, ", ")}") }
+    return device(found[0])
+}
+
+# All that this program can check in this computer.
+proc list_disks() {
+    if not targets.on_omg_os() { over("this computer does not run OMG OS. Say which file: fsck disk.img") }
+    if user_ids().uid != 0 { over("only root can read a disk. Type: admin fsck --list") }
+    alloc open := {words[1]: words[0] for words in targets._words("/proc/crypt") if length(words) > 1}
+    alloc at := {words[0]: words[1] for words in targets._words("/proc/mounts") if length(words) > 1}
+    alloc lines := []
+    for disk in list.sort(read_dir("/sys/block")) {
+        alloc parts := list.sort([part for part in read_dir("/sys/block/" + disk) if part != disk and targets.is_on("/dev/" + part, disk)])
+        for name in [disk] + parts {
+            alloc dir := directory_of(name)
+            alloc what := "OMG OS"
+            if "/dev/" + name in at {
+                alloc place := at["/dev/" + name]
+                what += place == "/" ? ", which this computer is running from" : f", in use at {place}"
+            }
+            if name in open {
+                what := f"encrypted, and open as {open[name]}"
+            } elif not file_exists(dir + "/held") {
+                # A disk that nobody can read, or without anything in it, is none to check.
+                try {
+                    alloc d := opened_at("/dev/" + name, name, "", false)
+                    what := fs.is_at(d, 0, d.room) ? "OMG OS" : (luks.is_at(d, 0) ? "encrypted" : "")
+                    d.close()
+                } except e { continue }
+            }
+            if what != "" { append(lines, [name, size_of(int(targets.line_of(dir + "/size")) * 512), what]) }
+        }
+    }
+    if length(lines) == 0 { over("there is no disk with files of OMG OS") }
+    alloc wide := proc(k) { return list.max_val([length(one[k]) for one in lines]) }
+    for one in lines { cmd.line(f"{one[0]}{str_repeat_of(" ", wide(0) - length(one[0]))}  {str_repeat_of(" ", wide(1) - length(one[1]))}{one[1]}  {one[2]}") }
+    return none
+}
+
+proc size_of(n) { return n >= 10 << 30 ? f"{grouped(n >> 30)} GiB" : f"{grouped(n >> 20)} MiB" }
+
+proc opened(file, name, at, held) {
+    try {
+        return opened_at(file, name, at, held)
+    } except e {
+        if cmd.errno(e) == 16 { over("somebody is checking this disk already") }
+        over(f"{name}: {cmd.why(e)}")
+    }
+}
+
+proc opened_at(file, name, at, held) {
+    alloc h := file_open(file, held ? "rb+" : "rb")
+    alloc size := held ? file_size(file) : int(targets.line_of(directory_of(name) + "/size")) * 512
+    return {name: name, file: file, device: name, at: at, held: held, off: 0, room: size, size: size, h: h,
+        read: targets.reader(h, size), close: proc() { return file_close(h) }, inside: none}
+}
+
+# Whether files of OMG OS can be there. Of an encrypted disk that is only known with its
+# password.
+proc is_ours(d, at, room) { return fs.is_at(d, at, room) or luks.is_at(d, at) }
+
+# `d` with the files that begin at `at`.
+proc opened_up(d, at, room) {
+    d.off := at
+    d.room := room
+    if fs.is_at(d, at, room) { return d }
+    alloc h := none
+    try { h := luks.read(d, at) } except e { over(f"{d.name}: {fs.reason(e)}") }
+    cmd.line(f"{d.name} is encrypted.")
+    alloc found := none
+    loop found == none {
+        alloc password := asked()
+        cmd.line("This takes a few seconds.")
+        cmd.flush()
+        try { found := recovery.open(h, password) } except e { over(f"{d.name}: {fs.reason(e)}") }
+        if found == none { cmd.warn("that is not the password") }
+        if found == none and not cmd.is_terminal(0) { over("nothing was looked at") }
+    }
+    d.off := at + h.first
+    d.room := room - h.first
+    d.inside := proc(read, write) { return luks.over({size: d.size, read: read, write: write}, at + h.first, found.key, h.sector) }
+    d.read := d.inside(d.read, none).read
+    if not fs.is_at(d, d.off, d.room) { over(f"there are no files of OMG OS on {d.name}. This program knows no others") }
+    return d
+}
+
+proc asked() {
+    if cmd.is_terminal(0) { return hidden.ask("Its password: ") }
+    alloc answer := stdin_readline()
+    if answer == false { over("the password is missing") }
+    return answer
+}
+
+# An ordinary file: the image of a disk, or of its files alone.
+proc image(file) {
+    alloc s := none
+    try { s := targets.image(file) } except e { over(fs.reason(e)) }
+    if not s.exists { over(f"there is no {file}") }
+    alloc h := none
+    try { h := file_open(file, "rb") } except e { over(f"{file}: {cmd.why(e)}") }
+    alloc d := {name: file, file: file, device: "", at: "", held: false, off: 0, room: s.size, size: s.size, h: h,
+        read: targets.reader(h, s.size), close: proc() { return file_close(h) }, inside: none}
+    if is_ours(d, 0, d.room) { return opened_up(d, 0, d.room) }
+    for p in table.read(d).parts {
+        if is_ours(d, p.first * 512, p.count * 512) { return opened_up(d, p.first * 512, p.count * 512) }
+    }
+    over(f"there are no files of OMG OS in {file}")
+}
+
+# The same, to write to. Nobody else can meanwhile: the kernel sees to that.
+proc to_write(d, file) {
+    alloc h := file_open(file, "rb+")
+    alloc files := {read: targets.reader(h, d.size), write: proc(at, b) {
+        file_seek(h, at)
+        file_write(h, b)
+    }}
+    if d.inside != none { files := d.inside(files.read, files.write) }
+    return {size: d.size, h: h, read: files.read, write: files.write,
+        close: proc() {
+            file_sync(h)
+            return file_close(h)
+        }}
+}
+
+proc must_write(d, file) {
+    try {
+        return to_write(d, file)
+    } except e {
+        over(cmd.errno(e) == 16 ? f"{d.name} is in use" : f"{d.name}: {cmd.why(e)}")
+    }
+}
+
+# === Looking ================================================================
+
+alloc shown := ""
+alloc NAMES := {contents: "Reading what is in the files", search: "Looking for older copies"}
+
+proc progress(what, done, all) {
+    if not cmd.is_terminal(2) or all == 0 { return none }
+    alloc text := f"{NAMES[what]}: {done * 100 // all} %"
+    if text == shown { return none }
+    clear()
+    shown := text
+    cmd.to_stderr(text)
+    return none
+}
+
+proc clear() {
+    if shown == "" { return none }
+    cmd.flush()
+    cmd.to_stderr("\r" + str_repeat_of(" ", length(shown)) + "\r")
+    shown := ""
+    return none
+}
+
+proc str_repeat_of(s, n) {
+    alloc out := ""
+    for i in 0..n { out += s }
+    return out
+}
+
+proc look(d, disk, contents) {
+    alloc r := none
+    try {
+        r := rescue.look(disk, d.off, d.room, contents, time_ms() // 1000, progress)
+    } except e {
+        over(f"{d.name}: {fs.reason(e)}")
+    }
+    clear()
+    if d.held {
+        # What cannot be read counts as damaged, but not when it has ended.
+        try { disk.read(0, 512) } except e {
+            over("the disk is too full to keep it as it was while others write to it. Delete something or close programs, and try again")
+        }
+    }
+    return r
+}
+
+# === Saying =================================================================
+
+proc many(n, one, more) { return n == 1 ? f"{grouped(n)} {one}" : f"{grouped(n)} {more}" }
+
+proc grouped(n) {
+    alloc s := f"{n}"
+    alloc out := ""
+    for i, c in s {
+        if i > 0 and (length(s) - i) % 3 == 0 { out += "," }
+        out += c
+    }
+    return out
+}
+
+# A name can have anything in it.
+proc clean(path) {
+    alloc out := ""
+    for c in path { out += c < " " or c == "\x7f" ? "?" : c }
+    return out
+}
+
+# What was found is also for the log on the disk, because a repair ends with a restart.
+alloc said := []
+
+proc tell(text) {
+    append(said, text)
+    return cmd.line(text)
+}
+
+proc listed(title, lines) {
+    if length(lines) == 0 { return none }
+    tell("")
+    tell(title)
+    for i, one in lines {
+        append(said, "    " + clean(one))
+        if every or i < LIST or length(lines) == LIST + 1 { cmd.line("    " + clean(one)) }
+    }
+    if not every and length(lines) > LIST + 1 { cmd.line(f"    and {grouped(length(lines) - LIST)} more, which --all shows") }
+    return none
+}
+
+proc damaged_part(lost, size) { return lost >= size ? "all of it" : f"{grouped(lost)} KiB of {grouped(size)}" }
+
+proc report(r) {
+    alloc v := r.v
+    alloc path := proc(file) { return file in r.paths and r.paths[file] != "" ? r.paths[file] : "/" }
+    listed(length(r.damaged) == 1 ? "A part of this file is damaged. Whoever reads it gets an error there:" : "Parts of these files are damaged. Whoever reads them gets an error there:",
+        [f"{path(int(file))}  ({damaged_part(r.damaged[file] * 4, (fs.size(v, int(file)) + 1023) // 1024)})" for file in r.damaged])
+    listed("These names lead to nothing any more. A repair removes them:", list.sort(r.nowhere))
+    listed("These have no name any more. A repair gives them one:", [path(file) for file in r.homeless])
+    listed("There were two with the same name. A repair calls one of them:", r.renamed)
+    listed("Nobody knows any more whom these belonged to, and who could read them. After a repair only root can:", [path(file) for file in r.nameless])
+    listed("What the disk knew about these had to be taken from older places on it. Some may be as they were before the last changes:", [path(file) for file in r.older if file not in r.damaged])
+    listed("This is wrong as well:", r.notes)
+    if r.no_root { tell("Even the directory / is gone. Everything that was found is in /lost+found.") }
+    if length(r.notes) + length(r.nowhere) + length(r.older) > 0 and r.before { tell("What was changed in the last seconds before that may be missing.") }
+    return none
+}
+
+proc log_of(d) {
+    return f"fsck repaired this disk ({d.name}) on {clock.format(time_ms(), "%Y-%m-%d %H:%M:%S")}.\n" + list_join(said, "\n") + "\n"
+}
+
+proc counted(r) {
+    alloc v := r.v
+    alloc dirs := 0
+    alloc files := 0
+    for file in fs.numbers(v) { if fs.kind(v, file) == fs.DIR { dirs += 1 } else { files += 1 } }
+    return f"{many(files, "file", "files")} in {many(dirs, "directory", "directories")}"
+}
+
+# What can be done about damaged contents, which nobody can bring back from what is there.
+proc advice(d, r) {
+    if length(r.damaged) == 0 { return none }
+    cmd.line("")
+    cmd.line("Nothing on the disk says what was in the damaged parts. Get those files from a backup or")
+    cmd.line("delete them, and check the disk again. Files of the system itself come back when it is")
+    cmd.line("repaired from a stick for installing OMG OS.")
+    return none
+}
+
+# === The Work ===============================================================
+
+proc main() {
+    alloc o := cmd.options("nyqmal", {"check": "n", "yes": "y", "quick": "q", "mend": "m", "all": "a", "list": "l"})
+    if length(o.rest) > 1 { cmd.bad_usage("one disk at a time") }
+    if o.l > 0 { return list_disks() }
+    quick := o.q > 0
+    every := o.a > 0
+    alloc mending := o.n == 0 and (o.m > 0 or o.y > 0)
+    alloc d := find(length(o.rest) > 0 ? o.rest[0] : "")
+    alloc where := d.at == "/" ? f"{d.name}, which this computer is running from" : (d.at != "" ? f"{d.name}, in use at {d.at}" : d.name)
+    cmd.line(f"Checking {where}")
+    cmd.flush()
+    alloc r := look(d, d, not quick)
+    if rescue.is_whole(r) {
+        cmd.line(quick ? f"All names and lists are whole: {counted(r)}. What is in the files was not read." : f"Everything is whole: {counted(r)}.")
+        if fs.is_marked(r.v) and not quick { say_whole(d, r, mending) }
+        return none
+    }
+    report(r)
+    if not mending {
+        advice(d, r)
+        if rescue.can_mend(r) {
+            cmd.line("")
+            cmd.line(f"To repair {length(r.damaged) > 0 ? "the rest" : "it"}: {targets.on_omg_os() and d.device != "" ? "admin " : ""}fsck --mend{d.at == "/" ? "" : " " + d.name}")
+        }
+        cmd.finish(4)
+    }
+    if not rescue.can_mend(r) {
+        advice(d, r)
+        cmd.finish(4)
+    }
+    if d.at != "" and d.at != "/" { over(f"it cannot be repaired while it is in use. First: admin umount {d.at}") }
+    if d.at == "/" { return mend_running(d, r, o.y > 0) }
+    if o.y == 0 and not cmd.ask(f"Repair {d.name}? [y/n]") { over("nothing was changed") }
+    d.close()
+    alloc disk := must_write(d, d.file)
+    r.v.disk := disk
+    written(d, r, disk)
+    advice(d, r)
+    cmd.finish(length(r.damaged) > 0 ? 4 : 1)
+}
+
+# The disk says since some time that it should be checked. That is done.
+proc say_whole(d, r, mending) {
+    if d.held {
+        try {
+            file_seek(d.h, 0)
+            file_write(d.h, string_bytes("whole"))
+            d.close()
+        } except e {
+            over(cmd.errno(e) == 5 ? "programs have met something damaged meanwhile. Check the disk again" : f"the system goes on saying that this disk should be checked: {cmd.why(e)}")
+        }
+        cmd.line("The system does not say any more that this disk should be checked.")
+        return none
+    }
+    if not mending {
+        cmd.line(f"It still says that something was damaged once. fsck --mend {d.name} takes that away.")
+        return none
+    }
+    d.close()
+    r.v.disk := must_write(d, d.file)
+    written(d, r, r.v.disk)
+    return none
+}
+
+proc written(d, r, disk) {
+    try {
+        rescue.write(r, log_of(d))
+        disk.close()
+    } except e {
+        alloc why := fs.reason(e)
+        over(why == "the volume is full" ? "there is not enough room on the disk to write its lists again. Nothing was changed" : f"the disk could not be written: {why}. What was there before still counts")
+    }
+    # What is there now has to be whole, but for the contents.
+    disk := must_write(d, d.file)
+    alloc again := look({name: d.name, off: d.off, room: d.room, held: false}, disk, false)
+    disk.close()
+    if not rescue.is_whole(again) {
+        report(again)
+        over("this is still wrong afterwards")
+    }
+    cmd.line("")
+    cmd.line(f"Repaired: {counted(again)}.")
+    return none
+}
+
+# Nobody can write to it while it is repaired, and what programs have in memory of it
+# does not fit any more afterwards. So the computer starts again.
+proc mend_running(d, r, sure) {
+    cmd.line("")
+    cmd.line("While the disk is repaired no program can save anything, and then the computer starts")
+    cmd.line("again. Save your work and close all other programs first.")
+    advice(d, r)
+    if not sure and not cmd.ask("Repair it now? [y/n]") { over("nothing was changed") }
+    d.close()
+    # From here on it goes to its end, also when the window is closed.
+    for name in ["INT", "HUP", "TERM"] { signal_action(name, "ignore") }
+    if not remounted("remount,ro,force") { over("the disk could not be taken from the other programs. Nothing was changed") }
+    alloc disk := none
+    alloc now := none
+    try {
+        disk := to_write(d, "/dev/" + d.device)
+        now := rescue.look(disk, d.off, d.room, false, time_ms() // 1000, progress)
+        clear()
+        # Contents were read before, and nobody can have made them whole.
+        for file in r.damaged { if int(file) in now.v.files { now.damaged[int(file)] := r.damaged[file] } }
+        rescue.write(now, log_of(d))
+        disk.close()
+    } except e {
+        clear()
+        if disk != none { try { file_close(disk.h) } except again { } }
+        alloc why := fs.reason(e)
+        if not remounted("remount,rw") { cmd.warn("nothing can be saved until the computer is started again") }
+        over(why == "the volume is full" ? "there is not enough room on the disk to write its lists again. Nothing was changed" : f"it could not be repaired: {why}. What was there before still counts")
+    }
+    cmd.line("")
+    cmd.line(f"The disk is repaired: {counted(now)}. What was found is in {rescue.LOG}. The computer starts again now.")
+    cmd.flush()
+    if not ran(["/bin/reboot"]) {
+        # The first program could not even begin on this disk. All is written: the kernel does it.
+        alloc h := file_open("/proc/sysrq-trigger", "w")
+        file_write(h, "b")
+        file_close(h)
+    }
+    cmd.finish(2)
+}
+
+proc remounted(how) { return ran(["/bin/mount", "-o", how, "/"]) }
+
+# Whether it ended well.
+proc ran(argv) {
+    try { return process_wait(process_start(argv, {}).process, -1) == 0 } except e { return false }
+}
+
+cmd.st.usage := "[-q] [-a] [-m | -y] [DISK]"
+cmd.st.wrong := 8
+cmd.run("fsck", main)
