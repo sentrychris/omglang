@@ -1,0 +1,191 @@
+;;;omg
+
+# tools/code/ext/registry.omg
+#
+# The extensions that are there, as `wb.extensions`, and what they declare in their package.json under "contributes".
+#
+#     wb.extensions.point("grammars", proc(list) { for it in list { ... it.value.path ... it.ext.file(it.value.path) ... } })
+#
+# point() calls the proc at once, and again whenever an extension came, went or was switched on or off: each time with everything that there is
+# of this kind now, [{ext, value}, ...]. A value is what stands in package.json, an item of the list if it is one. Nobody has checked it.
+#
+#     wb.extensions.list            # {key: Extension}, see package.omg; key is "publisher.name" in small letters
+#     wb.extensions.get("golang.Go")
+#     wb.extensions.on_change.on(proc(keys) { ... })
+#
+# They lie in one folder for all windows of a user, each in a folder "publisher.name-version", as VS Code keeps them. install.omg puts them there.
+
+import "std/path" as path
+import "std/files" as files
+import "std/json" as json
+import "std/str" as str
+import "../../lang/say.omg" as say
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "package.omg" as package
+
+alloc FORMAT := 3                      # of the file that keeps what was read; another number when package.omg reads something else
+
+# Where extensions are kept: one place for all windows.
+proc usual_folder(): String {
+    alloc wish := env_get("OMG_CODE_EXTENSIONS")
+    if wish != none and wish != "" { return uris.clean(wish) }
+    try { return path.normalize(files.data_dir("omg/code/extensions")) } except { return "" }
+}
+
+class Extensions {
+    alloc list := {}
+    alloc points := []                 # [{name, fn, seen}, ...]
+    alloc runs := {}                   # key -> who runs the code of that extension: {command: proc(id, args)}
+    # folder: "" for none.
+    proc init(wb, folder: String) {
+        self.wb := wb
+        self.folder := folder
+        self.on_change := event.Event()        # the keys of those that came, went or changed
+        self.on_runs := event.Event()          # the key of one whose code runs now, or does not any more
+        self.says := []                        # what was wrong when they were read: [folder, text]
+        self.list := self.read_all()
+        self.choose()
+    }
+    proc get(id: String) { return self.list[str.to_lower(id)] ?? none }
+    # Those that are switched on.
+    proc live(): List { return [e for _, e in self.list if e.enabled] }
+    proc of(name: String): [Dict] {
+        alloc out := []
+        for _, e in self.list { if e.enabled { for v in e.of(name) { append(out, {ext: e, value: v}) } } }
+        return out
+    }
+    proc point(name: String, fn: Proc) {
+        alloc p := {name: name, fn: fn, seen: self.seen(name)}
+        append(self.points, p)
+        fn(self.of(name))
+        return none
+    }
+    proc seen(name) { return [e.folder for _, e in self.list if e.enabled and has_key(e.contributes, name)] }
+
+    # who: {command: proc(id, args)}, or none when its code has ended.
+    proc set_runs(key: String, who: Dict?) {
+        if who == none { dict_delete(self.runs, key) } else { self.runs[key] := who }
+        self.wb.context.set("extensionRuns." + key, who != none)
+        return self.on_runs.fire(key)
+    }
+
+    # --- on and off ---
+
+    # Is it on? What was said for this folder counts more than what was said for all.
+    proc is_on(key: String): Bool {
+        alloc s := self.wb.storage
+        if key in s.of_folder.get("extensions.enabled", []) { return true }
+        if key in s.of_folder.get("extensions.disabled", []) { return false }
+        return key not in s.get("extensions.disabled", [])
+    }
+    proc choose() {
+        for key, e in self.list { e.enabled := self.is_on(key) }
+        return none
+    }
+    # Switch one on or off, everywhere or in this folder only.
+    proc set_on(key: String, on: Bool, here: Bool) {
+        alloc s := self.wb.storage
+        proc change(store, name, there) {
+            alloc now := [k for k in store.get(name, []) if k != key]
+            store.set(name, there ? [*now, key] : now)
+            return none
+        }
+        if here {
+            change(s.of_folder, "extensions.disabled", not on)
+            change(s.of_folder, "extensions.enabled", on and key in s.get("extensions.disabled", []))
+        } else {
+            change(s, "extensions.disabled", not on)
+            change(s.of_folder, "extensions.disabled", false)
+            change(s.of_folder, "extensions.enabled", false)
+        }
+        s.write_all()
+        self.choose()
+        return self.tell([key])
+    }
+    proc tell(keys: [String]) {
+        # one that its author works on is in the same folder and yet another
+        alloc again := [self.list[k].folder for k in keys if has_key(self.list, k) and self.list[k].linked]
+        for p in self.points {
+            alloc now := self.seen(p.name)
+            if now == p.seen and length([f for f in now if f in again]) == 0 { continue }
+            p.seen := now
+            alloc fn := p.fn
+            fn(self.of(p.name))
+        }
+        return self.on_change.fire(keys)
+    }
+
+    # --- the disk ---
+
+    # What install.omg wrote down: {key: {source: "gallery" | "file" | "folder", time, pinned, folder: only for one that lies elsewhere}}
+    proc notes(): Dict {
+        alloc file := self.folder + "/extensions.json"
+        if self.folder == "" or not file_exists(file) { return {} }
+        try {
+            alloc v := package.value_in(file)
+            return type_of(v) == 6 ? {k: n for k, n in v if type_of(n) == 6} : {}
+        } except { return {} }
+    }
+    proc write_notes(n: Dict) {
+        return files.save(self.folder + "/extensions.json", json.pretty(n, 2) + "\n")
+    }
+    proc read_all(): Dict {
+        alloc out := {}
+        self.says := []
+        if self.folder == "" or not is_dir(self.folder) { return out }
+        alloc notes := self.notes()
+        alloc kept := self.read_kept()
+        alloc fresh := {}
+        alloc news := false
+        alloc places := [[path.join(self.folder, n), false] for n in read_dir(self.folder) if n[0] != "."]
+        for key, note in notes { if type_of(note.folder ?? none) == 4 { append(places, [note.folder, true]) } }
+        for [folder, linked] in places {
+            alloc file := folder + "/package.json"
+            if not file_exists(file) {
+                if linked { append(self.says, [folder, "there is no package.json in it"]) }
+                continue
+            }
+            try {
+                alloc mark := f"{file_mtime(file)} {file_size(file)}"
+                alloc m := none
+                if has_key(kept, folder) and kept[folder].mark == mark and not linked { m := kept[folder].manifest } else {
+                    m := package.manifest(folder, say.now.code)
+                    news := news or not linked
+                }
+                if not linked { fresh[folder] := {mark: mark, manifest: m} }
+                alloc e := package.Extension(folder, m)
+                e.linked := linked
+                e.meta := notes[e.key] ?? {}
+                if has_key(out, e.key) and not linked and package.compare(e.version, out[e.key].version) < 0 { continue }
+                out[e.key] := e
+            } except err { append(self.says, [folder, err]) }
+        }
+        if news or length(fresh) != length(kept) { self.keep(fresh) }
+        return out
+    }
+    # What was read before, so that a start with many extensions is quick: {folder: {mark, manifest}}
+    proc read_kept(): Dict {
+        alloc file := self.folder + "/.read"
+        try {
+            if file_exists(file) {
+                alloc v := bytes_to_value(files.read_bytes(file))
+                if v.format == FORMAT and v.language == say.now.code { return v.all }
+            }
+        } except { }
+        return {}
+    }
+    proc keep(all) {
+        try { files.save(self.folder + "/.read", value_to_bytes({format: FORMAT, language: say.now.code, all: all})) } except { }
+        return none
+    }
+    # Look again: something was put there or taken away.
+    proc reload() {
+        alloc was := self.list
+        self.list := self.read_all()
+        self.choose()
+        alloc keys := [k for k, e in self.list if not has_key(was, k) or was[k].folder != e.folder or was[k].linked]
+        for k2 in was { if not has_key(self.list, k2) { append(keys, k2) } }
+        return self.tell(keys)
+    }
+}
