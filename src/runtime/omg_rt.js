@@ -359,30 +359,23 @@ function omg_as_int(v) {
         // strict integer parse, no whitespace, no junk tail.
         if (!/^[+-]?\d+$/.test(v)) {
             throw new OmgError('TypeError',
-                "Invalid literal for int(): '" + v + "'");
+                "cannot make an Int of '" + v + "'");
         }
         if (v.length < 16) return Number(v) + 0;
         const n = BigInt(v);
         if (n < OMG_I64_MIN || n > OMG_I64_MAX) {
             throw new OmgError('TypeError',
-                "Invalid literal for int(): '" + v + "'");
+                "cannot make an Int of '" + v + "'");
         }
         return omg_int_of(n);
     }
-    if (Array.isArray(v) || v instanceof OmgBytes) {
-        throw new OmgError('TypeError',
-            'cannot convert list to int (use length() instead)');
-    }
-    if (v instanceof Map) {
-        throw new OmgError('TypeError', 'cannot convert dict to int');
-    }
-    if (v === null) {
-        throw new OmgError('TypeError', 'cannot convert none to int');
-    }
-    if (v instanceof OmgProc) {
-        throw new OmgError('TypeError', 'cannot convert function to int');
-    }
-    throw new OmgError('TypeError', 'cannot convert value to int');
+    throw new OmgError('TypeError', _omg_a_kind(v) + ' is not a number');
+}
+
+// A value in an error: "an Int", "none".
+function _omg_a_kind(v) {
+    const kind = _omg_kinds[omg_type_of(v)];
+    return kind === 'None' ? 'none' : (kind === 'Int' ? 'an ' : 'a ') + kind;
 }
 
 // The number a string spells, or null. Number() and parseFloat() both
@@ -405,14 +398,11 @@ function omg_as_float(v) {
         const f = omg_parse_float(v);
         if (f === null) {
             throw new OmgError('TypeError',
-                "Invalid literal for float(): '" + v + "'");
+                "cannot make a Float of '" + v + "'");
         }
         return f;
     }
-    if (Array.isArray(v) || v instanceof OmgBytes) {
-        throw new OmgError('TypeError', 'cannot convert list to float');
-    }
-    throw new OmgError('TypeError', 'cannot convert value to float');
+    throw new OmgError('TypeError', _omg_a_kind(v) + ' is not a number');
 }
 
 function omg_truthy(v) {
@@ -925,12 +915,12 @@ function omg_eq(a, b) {
 }
 function omg_ne(a, b) { return !omg_eq(a, b); }
 
-function omg_compare(a, b) {
-    if (typeof a === 'string' && typeof b === 'string') return _omg_str_cmp(a, b);
-    if (a instanceof OmgFloat) a = a.v;
-    if (b instanceof OmgFloat) b = b.v;
+function omg_compare(x, y) {
+    if (typeof x === 'string' && typeof y === 'string') return _omg_str_cmp(x, y);
+    const a = x instanceof OmgFloat ? x.v : x;
+    const b = y instanceof OmgFloat ? y.v : y;
     if (omg_is_int(a) && omg_is_int(b)) return a < b ? -1 : a > b ? 1 : a == b ? 0 : NaN;
-    omg_panic('TypeError', 'cannot order-compare these values');
+    omg_panic('TypeError', _omg_a_kind(x) + ' and ' + _omg_a_kind(y) + ' have no order');
 }
 
 function omg_lt(a, b) {
@@ -1143,25 +1133,28 @@ function omg_index(base, idx) {
 
 function _omg_index_others(base, idx) {
     if (typeof base === 'string') {
-        if (!omg_is_int(idx)) omg_panic('TypeError', 'string index must be int');
+        if (!omg_is_int(idx)) _omg_bad_index(base, idx);
         const letters = _omg_letters(base) || base;
         return letters[_norm_idx(idx, letters.length, 'string')];
     }
     if (Array.isArray(base)) {
-        if (!omg_is_int(idx)) omg_panic('TypeError', 'list index must be int');
+        if (!omg_is_int(idx)) _omg_bad_index(base, idx);
         const r = _norm_idx(idx, base.length, 'list');
         return base[r];
     }
     if (base instanceof OmgBytes) {
-        if (!omg_is_int(idx)) omg_panic('TypeError', 'list index must be int');
+        if (!omg_is_int(idx)) _omg_bad_index(base, idx);
         return base.a[_norm_idx(idx, base.n, 'list')];
     }
     if (base instanceof Map) {
         const key = (typeof idx === 'string') ? idx : omg_to_string(idx);
         return omg_dict_get(base, key);
     }
-    // Same wording as the Rust VM.
-    omg_panic('TypeError', (base === null ? 'none' : omg_to_string(base)) + ' is not indexable');
+    omg_panic('TypeError', _omg_a_kind(base) + ' cannot be indexed');
+}
+
+function _omg_bad_index(base, idx) {
+    omg_panic('TypeError', _omg_a_kind(base) + ' is indexed with an Int, not with ' + _omg_a_kind(idx));
 }
 
 function omg_index_set(base, idx, val) {
@@ -1185,13 +1178,13 @@ function omg_index_set(base, idx, val) {
 
 function _omg_index_set_others(base, idx, val) {
     if (Array.isArray(base)) {
-        if (!omg_is_int(idx)) omg_panic('TypeError', 'list index must be int');
+        if (!omg_is_int(idx)) _omg_bad_index(base, idx);
         const r = _norm_idx(idx, base.length, 'list');
         base[r] = val;
         return;
     }
     if (base instanceof OmgBytes) {
-        if (!omg_is_int(idx)) omg_panic('TypeError', 'list index must be int');
+        if (!omg_is_int(idx)) _omg_bad_index(base, idx);
         const r = _norm_idx(idx, base.n, 'list');
         base.a[r] = omg_byte_check(val);
         return;
@@ -1202,7 +1195,7 @@ function _omg_index_set_others(base, idx, val) {
         base.set(key, val);
         return;
     }
-    omg_panic('TypeError', 'cannot assign to index of value');
+    omg_panic('TypeError', _omg_a_kind(base) + ' cannot be ' + (typeof base === 'string' ? 'changed' : 'indexed'));
 }
 
 // `many` bytes from b[at + first] on as one Int, and an Int into them; `high`:
@@ -1305,7 +1298,11 @@ function omg_dict_get(d, key) {
     if (v !== undefined || d.has(key)) return v;
     const m = omg_method_of(d, key);
     if (m !== null) return omg_bind(d, m);
-    omg_panic('KeyError', "Key '" + key + "' not found");
+    const of = d.get('__class__');
+    if (of instanceof Map && typeof of.get('__name__') === 'string') {
+        omg_panic('KeyError', of.get('__name__') + " has no field or method '" + key + "'");
+    }
+    omg_panic('KeyError', "\"Key '" + key + "' not found\"");
 }
 
 // What `base.name(...)` calls with base as its first argument, or null
@@ -1316,7 +1313,7 @@ function omg_find_method(base, name) {
 
 function omg_attr(base, name) {
     if (base instanceof Map) return omg_dict_get(base, name);
-    omg_panic('TypeError', 'cannot read attribute of value');
+    omg_panic('TypeError', _omg_a_kind(base) + " has no field or method '" + name + "'");
 }
 
 function omg_attr_set(base, name, val) {
@@ -1325,7 +1322,7 @@ function omg_attr_set(base, name, val) {
         base.set(name, val);
         return;
     }
-    omg_panic('TypeError', 'cannot assign attribute of value');
+    omg_panic('TypeError', _omg_a_kind(base) + " has no fields: '" + name + "' cannot be set");
 }
 
 // === Builtins ==============================================================
@@ -1337,7 +1334,7 @@ function omg_length(v) {
     if (Array.isArray(v)) return v.length;
     if (v instanceof Map)  return v.size;
     if (v instanceof OmgBytes) return v.n;
-    omg_panic('TypeError', 'length() expects list, string or dict (type mismatch)');
+    omg_panic('TypeError', _omg_a_kind(v) + ' has no length and nothing to go through');
 }
 
 function omg_chr(n) {
@@ -3093,10 +3090,10 @@ function omg_callable(v) {
         }
         // A method of the object, or what makes instances of the class.
         const m = omg_method_of(v, '__call__') || v.get('__new__');
-        if (!(m instanceof OmgProc)) omg_panic('TypeError', 'cannot call non-function value');
+        if (!(m instanceof OmgProc)) omg_panic('TypeError', 'a Dict is not a proc and cannot be called');
         return omg_bind(v, m);
     }
-    if (!(v instanceof OmgProc)) omg_panic('TypeError', 'cannot call non-function value');
+    if (!(v instanceof OmgProc)) omg_panic('TypeError', _omg_a_kind(v) + ' is not a proc and cannot be called');
     return v;
 }
 
