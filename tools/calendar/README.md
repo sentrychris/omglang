@@ -44,7 +44,9 @@ The command is in the help: [omg-agenda](../help/pages/en/commands/omg-agenda.md
   mean nothing to us are written again as they were, also on the way to a server and back. Of a second note, title or firm of
   a person only the one changes that somebody has typed something else for.
 - **Files can come from anybody.** A rule is looked through for a limited number of steps, however it is written, the end of one
-  with a `COUNT` is only looked for once, and one that finds nothing in all of its steps is not looked through again. One that names more than 1,440 times of a day is none. An event lasts at most 4 million days, a time zone is read up to its 200th
+  with a `COUNT` is only looked for once, and one that finds nothing in all of its steps is not looked through again. One that names more than 1,440 times of a day is none.
+  For all events of one look together 20,000 times by rules are looked at (`event.LOOK`, `almanac.each_event`): each calendar has its part
+  of them, what comes once a day or less is before the rest, and the window says when something is missing. An event lasts at most 4 million days, a time zone is read up to its 200th
   part. A broken event costs only itself; nothing in a file is ever run or fetched.
 - **Nothing is overwritten that somebody else has changed.** Whoever writes looks at the file first, and a server is told
   which version is meant (`If-Match`). Two changes to one event are put together; where both changed the same thing, the
@@ -66,7 +68,7 @@ The command is in the help: [omg-agenda](../help/pages/en/commands/omg-agenda.md
 - **Who is asked about is told to one server only**, that of the account with the event, and only when somebody opens "Find a
   time…". The question holds no title. When the server wants to send it on to a stranger, it does not go.
 - A task that repeats is one task with the day when it is due next. Ticking it off moves that day on, as other programs do it, so
-  there is no list of those that are done.
+  there is no list of those that are done. The rule counts from the start (`DTSTART`), and the day when it is due stays as long after it.
 - An invitation is only changed by who has sent it, never by an older mail than the last one, and nobody can call off with a
   mail what is the user's own. `X-OMG-SENT` in an event says which version of it was answered, because a guest's own changes give
   it new numbers. Reminders, "hidden" and "free" are the guest's own business and no new version.
