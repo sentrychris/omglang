@@ -1,0 +1,281 @@
+;;;omg
+
+# tools/apps/settings/remote.omg
+#
+# The page about logging in from other computers, with SSH: whether that is possible, from
+# where, with what and for whom, and the keys that let in whoever uses this window. The
+# service is sshd (tools/ssh); its settings, the firewall and the service itself are root's,
+# and the keys are the user's own.
+
+import "std/json" as json
+import "std/str" as str
+import "../../init/services.omg" as services
+import "../../lang/errors.omg" as errors
+import "../../lang/say.omg" as say
+import "../../lib/firewall.omg" as rules
+import "../../lib/host.omg" as host
+import "../../lib/users.omg" as users
+import "../../login/face.omg" as face
+import "../../ssh/lib/authorized.omg" as authorized
+import "../../ssh/lib/keys.omg" as keys
+import "../../ssh/lib/known.omg" as known
+import "../../ssh/lib/serverfile.omg" as serverfile
+import "../../ui/ui.omg" as ui
+import "computer.omg" as computer
+import "network.omg" as network
+
+# say this
+alloc WHAT := "With SSH you can work on this computer from another one, and copy files. Whoever knows a password or has a key gets in as that user."
+# say this
+alloc MINE := "Whoever has one of these keys gets in as you, without your password. ssh-keygen makes a key on the other computer, and its public part belongs here."
+alloc EXAMPLE := "ssh-ed25519 AAAA…"
+alloc PATIENCE := 5                      # so many looks without an answer from the service are too many
+
+class Remote extends ui.Column {
+    alloc seen := none                   # how it is, as in now()
+    alloc silent := 0                    # so often it did not wait for calls, although it is on
+    alloc own := none                    # my keys, once they have been read
+    alloc ticks := []                    # one for each of the people
+
+    # `system` is in front of all files, `asker` is an asking.Asker, `me` is {name, home}.
+    proc init(win, system, asker, me) {
+        self.in_win := win
+        self.system := system
+        self.asker := asker
+        self.me := me
+        self.switch := ui.Switch("Others can log in here", false, proc(on) { return self.turn(on) })
+        self.wrong := ui.set(ui.paragraph("The service does not answer. In Logs, sshd says why."), {color: "danger", role: "alert"})
+        self.line := ui.set(ui.Label(""), {wrap: true, grow: 1, as_is: true})
+        self.copying := ui.Button("Copy", proc() { return self.in_win.copy(say.bare(self.line.text)) })
+        self.mark := ui.set(ui.Label(""), {name: "Key of this computer", wrap: true, tip: "The other computer shows this the first time"})
+        self.from := ui.Choice("From where", ["This network", "Everywhere"], 0, proc(at) { return self.set_from(at) })
+        self.passwords := ui.Switch("With a password too", true, proc(on) { return self.do({"do": "ssh-with", "passwords": on}) })
+        self.passwords_say := ui.set(ui.paragraph(""), {color: "muted", kind: "small"})
+        self.people := ui.set(ui.Column([]), {gap: 6})
+        self.people_say := ui.set(ui.paragraph(""), {color: "muted", kind: "small"})
+        self.list := ui.set(ui.List("My keys", [], proc(l) { return self.removing.enable(l.at >= 0) }), {row: 34, height: 110, empty: say.of("None yet")})
+        self.adding := ui.set(ui.Button("Add…", proc() { return self.ask_key() }), {icon: "plus"})
+        self.removing := ui.Button("Remove…", proc() { return self.ask_remove() })
+        self.how := ui.form([ui.set(ui.Row([self.line, self.copying]), {name: "On the other computer"}), self.mark, self.from])
+        self.mine := ui.Section("My keys", ui.set(ui.Column([
+            self.list, ui.Row([self.adding, self.removing]), ui.set(ui.paragraph(MINE), {color: "muted", kind: "small"})
+        ]), {gap: 10}))
+        super.init([
+            ui.set(ui.Column([self.switch, ui.set(ui.paragraph(WHAT), {color: "muted", kind: "small"}), self.wrong]), {gap: 8}),
+            self.how,
+            ui.set(ui.Column([self.passwords, self.passwords_say]), {gap: 6}),
+            ui.Section("Who may log in", ui.set(ui.Column([self.people, self.people_say]), {gap: 8})),
+            self.mine
+        ])
+        self.gap := 16
+        self.look()
+    }
+
+    # --- how it is ---
+
+    proc now() {
+        alloc text := computer.text_of(self.system + serverfile.FILE)
+        alloc ports := serverfile.ports(text)
+        alloc lines := rules.current(self.system)
+        alloc reach := "nobody"
+        for place in ["network", ""] {
+            if rules.verdict(lines, "tcp", ports[0], place) == "allow" { reach := place }
+        }
+        alloc db := users.read(self.system)
+        return {
+            on: services.read(self.system, "sshd").enabled, ports: ports, reach: reach, guarded: rules.guards(lines),
+            place: self.where_to(ports[0]), mark: self.mark_now(), passwords: serverfile.by_password(text), plain: serverfile.is_plain(text),
+            people: [{p: p, may: serverfile.lets_in(text, p.name, [users.group_name(db, g) for g in users.groups_of(db, p)])} for p in users.somebody(db)],
+            usual: serverfile.value(text, "authorizedkeysfile") == serverfile.USUAL.authorizedkeysfile
+        }
+    }
+
+    # What to type somewhere else.
+    proc where_to(port) {
+        alloc name := ""
+        try { name := json.parse(read_file(self.system + "/run/names/status.json")).near } except e { }
+        alloc s := network.status(self.system)
+        if name == "" and has_key(s, "address") and s.address != "none" { name := str.split(s.address, "/")[0] }
+        if name == "" { name := host.now(self.system) }
+        return f"ssh {port == 22 ? "" : f"-p {port} "}{self.me.name}@{name}"
+    }
+
+    # The first start of the service makes its key.
+    proc mark_now() {
+        alloc k := keys.of_line(computer.text_of(self.system + serverfile.KEY))
+        return k == none ? "" : keys.fingerprint(k.blob)
+    }
+
+    # Called now and then.
+    proc look() {
+        alloc now := self.now()
+        self.silent := now.on and not waits(self.system, now.ports[0]) ? self.silent + 1 : 0
+        alloc wrong := self.silent > PATIENCE
+        if self.seen != now or wrong != self.wrong.shown {
+            self.seen := now
+            self.wrong.show(wrong)
+            self.fill()
+        }
+        return self.fill_keys()
+    }
+
+    proc fill() {
+        alloc s := self.seen
+        self.switch.set_on(s.on)
+        self.how.show(s.on)
+        self.line.set_text(s.place)
+        self.mark.set_text(s.mark)
+        for w in self.how.rows[1] { w.show(s.mark != "") }
+        self.from.set_options(["This network", "Everywhere", *(s.reach == "nobody" ? [say.of("Nowhere: the firewall is in the way")] : [])])
+        self.from.set_at(s.reach == "nobody" ? 2 : s.reach == "network" ? 0 : 1)
+        self.from.enable(s.guarded)
+        self.passwords.set_on(s.passwords)
+        self.passwords_say.set_text(s.passwords ? "Whoever has no password needs a key." : "Only whoever has a key gets in.")
+        self.fill_people()
+        self.mine.show(s.usual)
+        return self.in_win.layout()
+    }
+
+    proc fill_people() {
+        alloc s := self.seen
+        # As long as the same people are there the keyboard stays where it is.
+        if [t.name for t in self.ticks] != [face.title(p.p) for p in s.people] {
+            self.people.clear()
+            self.ticks := [ui.set(ui.Check("", false, proc(on) { return self.set_people() }), {as_is: true}) for p in s.people]
+            for i, t in self.ticks {
+                t.set_text(face.title(s.people[i].p))
+                self.people.add(t)
+            }
+        }
+        for i, t in self.ticks {
+            t.set_on(s.people[i].may)
+            t.enable(s.plain)
+        }
+        self.people_say.set_text(s.plain ? "" : say.fill("{1} has rules of its own about that.", [serverfile.FILE]))
+        return self.people_say.show(not s.plain)
+    }
+
+    # --- changing ---
+
+    proc do(request) {
+        return self.asker.ask(request, "This could not be changed", proc(ok) {
+            self.seen := none
+            self.silent := 0
+            return self.look()
+        })
+    }
+
+    # What the firewall lets in already stays as it is.
+    proc turn(on) { return self.do({"do": "ssh", "on": on, "from": on and self.seen.reach != "nobody" ? "rules" : "network"}) }
+
+    proc set_from(at) {
+        if at > 1 { return none }
+        return self.do({"do": "ssh", "on": true, "from": at == 0 ? "network" : ""})
+    }
+
+    proc set_people() {
+        alloc names := []
+        for i, t in self.ticks { if t.on { append(names, self.seen.people[i].p.name) } }
+        return self.do({"do": "ssh-who", "people": length(names) == length(self.ticks) ? none : names})
+    }
+
+    # --- my keys ---
+
+    proc file() { return self.me.home + "/" + authorized.NAME }
+
+    proc fill_keys() {
+        alloc now := []
+        try { now := authorized.of_file(self.file()) } except e { }
+        if now == self.own { return none }
+        self.own := now
+        self.list.set_items([{text: called(k), icon: "key", note: keys.describe(k.blob)[0]} for k in now])
+        self.list.set_at(length(now) == 0 ? -1 : self.list.at < 0 ? 0 : self.list.at)
+        return self.removing.enable(length(now) > 0)
+    }
+
+    proc change_keys(fn) {
+        try { fn() } except e { ui.message(self.in_win, "The keys could not be changed", errors.sentence(e), "warning") }
+        return self.fill_keys()
+    }
+
+    proc ask_key() {
+        alloc field := ui.set(ui.Field("Public key", "", proc(f) { return f.set_bad("") }), {width: 360, hint: EXAMPLE})
+        alloc wrong := ui.set(ui.paragraph(""), {color: "danger", kind: "small", widest: 440, role: "alert"})
+        wrong.show(false)
+        alloc tell := proc(why) {
+            field.set_bad(why)
+            wrong.set_text(why)
+            wrong.show(why != "")
+            self.in_win.layout()
+            return self.in_win.set_focus(field)
+        }
+        return ui.dialog(self.in_win, "Another key", ui.set(ui.Column([
+            ui.form([field]), wrong,
+            ui.Row([ui.Button("From a file…", proc() {
+                return ui.open_file(self.in_win, {title: "Choose the public key", folder: self.me.home, kinds: [[say.of("Public keys"), [".pub"]], [say.of("All files"), []]]}, proc(p) {
+                    try { field.set_text(first_key(read_file(p))) } except e { return tell(errors.sentence(e)) }
+                    return tell(fault(field.text(), self.own))
+                })
+            })]),
+        ]), {gap: 12}), [
+            ["Cancel", none, ""],
+            ["Add", proc() {
+                alloc why := fault(field.text(), self.own)
+                if why != "" {
+                    tell(why)
+                    return false
+                }
+                return self.change_keys(proc() { return authorized.add(self.file(), str.trim(field.text())) })
+            }, "primary"]
+        ], none)
+    }
+
+    proc ask_remove() {
+        alloc k := self.own[self.list.at]
+        return ui.confirm(self.in_win, say.fill("Remove the key {1}?", [called(k)]), "Whoever has it does not get in with it any more. Who is in stays in.", "Remove", true, proc() {
+            return self.change_keys(proc() { return authorized.remove(self.file(), k.blob) })
+        })
+    }
+}
+
+# The comment of a key says whose it is, as a rule.
+proc called(k) { return k.comment != "" ? k.comment : keys.fingerprint(k.blob) }
+
+# The line in a file that is a key, or all of it for fault() to say what is wrong.
+proc first_key(text) {
+    for line in known.lines(text) { if authorized.entry(line) != none { return str.trim(line) } }
+    return text[:200]
+}
+
+# "" or what is wrong with a line that is to let somebody in.
+proc fault(line, there) {
+    if str_find(line, "PRIVATE KEY") >= 0 { return say.of("This is the secret part of a key, which has to stay where it is. The public one is in the file that ends in .pub.") }
+    alloc e := authorized.entry(line)
+    if e == none { return say.of("This is not a public key") }
+    alloc [kind, bits] := keys.describe(e.blob)
+    if not (kind in ["ED25519", "RSA", "ECDSA"]) { return say.fill("Keys of the kind {1} are not known here", [kind]) }
+    if kind == "RSA" and bits < 2048 { return say.of("This key is too short to be safe") }
+    for k in there { if k.blob == e.blob { return say.of("This key is there already") } }
+    return ""
+}
+
+# Whether a program waits for calls at this port.
+proc waits(system, port) {
+    for name in ["tcp6", "tcp"] {
+        for line in str.split(computer.text_of(f"{system}/proc/net/{name}"), "\n") {
+            alloc w := [x for x in str.split(line, " ") if x != ""]
+            if length(w) < 4 or w[3] != "0A" { continue }
+            if hex(w[1][str_find(w[1], ":") + 1:]) == port { return true }
+        }
+    }
+    return false
+}
+proc hex(text) {
+    alloc n := 0
+    for c in str.to_lower(text) {
+        alloc digit := str_find("0123456789abcdef", c)
+        if digit < 0 { return -1 }
+        n := n * 16 + digit
+    }
+    return n
+}

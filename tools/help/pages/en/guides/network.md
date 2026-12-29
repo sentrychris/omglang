@@ -51,12 +51,17 @@ web browser with a line:
         tcp_close(caller)
     }
 
-Start it with `omg hello.omg`, and in a second terminal open port 8000:
+Start it with `omg hello.omg`. The page "Firewall" of the settings has the button "Add…":
+choose "Another port" and type 8000. In a second terminal it is
 
     admin firewall allow tcp 8000 from network
 
 Other computers in the house now find it at `http://ADDRESS:8000`, with the address
 that the page "Network" of the settings shows.
 
-[firewall](../commands/firewall.md) lists the rules, and who was turned away. `admin firewall remove 1`
-takes the first of them away again.
+The page lists the rules, and below them who wanted to reach a program here and was turned
+away; the command is [firewall](../commands/firewall.md). `admin firewall remove 1` takes the first rule away again.
+
+To log in to this computer from another one, or to copy files, switch on "Others can log in
+here" on the page "Remote login" of the settings. It opens the firewall for that as well, and
+says what to type on the other computer. See also [sshd](../commands/sshd.md).
