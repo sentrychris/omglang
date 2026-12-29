@@ -446,6 +446,29 @@ Checksums, and proof that a message is from somebody who knows a secret. [More](
 - [`crypto.crc32(data: List | String, sum: Int := 0): Int`](crypto.md#crc32): The CRC-32 of zip, gzip and PNG: a number from 0 to 4294967295.
 - [`crypto.fnv1a_64(data: List | String): Int`](crypto.md#fnv1a_64): FNV-1a with 64 bits, a quick number to sort things into groups by.
 
+## std/html
+
+HTML, read as a browser reads it. [More](html.md)
+
+- [`html.escape(s: String): String`](html.md#escape): The text with & < > " and ' written so that they mean nothing in HTML.
+- [`html.unescape(s: String): String`](html.md#unescape): The text that a piece of HTML without tags stands for: &amp; and the 2,230 other names of the HTML standard, and numbers as in &#233; and &#xE9;.
+- [`html.Node(kind: String, name: String := "", attributes: Dict? := none, value: String := "")`](html.md#node): A piece of a page: an element, a text and so on. parse() makes them, and a program can make some itself and put them into a tree.
+- [`get(name: String, other: Any := none): Any`](html.md#nodeget): The value of an attribute, or `other` when there is none of that name.
+- [`text(): String`](html.md#nodetext): All the text in it, put together as it is, also that of scripts and styles.
+- [`find(selector: String): Node?`](html.md#nodefind): The first element in it that a selector fits, or none.
+- [`find_all(selector: String): [Node]`](html.md#nodefind_all): All elements in it that a selector fits, in the order of the page.
+- [`matches(selector: String): Bool`](html.md#nodematches): Does a selector fit this element?
+- [`html(): String`](html.md#nodehtml): The node as HTML, with everything in it. parse() makes the same tree of that again, but for the few that no HTML stands for: a <p> in a <p>, which a program can make, or an element with a <plaintext> in it, which nothing can end.
+- [`inner_html(): String`](html.md#nodeinner_html): What is in the node as HTML, without its own tags.
+- [`add(child: Node | String, before: Node? := none): Node`](html.md#nodeadd): Put a node into this one, at the end or in front of `before`, one of its children.
+- [`remove(): Node`](html.md#noderemove): Take the node out of the tree that it is in, with everything in it.
+- [`html.parse(source: String | Bytes, options: Dict := {}): Node`](html.md#parse): The tree of a page, as a browser would build it.
+- [`html.text_of(source: Node | String, options: Dict := {}): String`](html.md#text_of): What there is to read in a page or in a part of one, as plain text: for a search, or for a mail that is sent as text too.
+- [`html.TAGS`](html.md#tags): What clean() allows without other options: the elements, their attributes ("*" is any element) and the beginnings of addresses.
+- [`html.ATTRIBUTES`](html.md#attributes)
+- [`html.SCHEMES`](html.md#schemes)
+- [`html.clean(source: String, options: Dict := {}): String`](html.md#clean): HTML from somebody else, a comment or a mail, with nothing left in it but what is allowed: no scripts, no styles, nothing that happens on a click, and only addresses that are harmless.
+
 ## std/ui
 
 Programs with windows: buttons, texts, lists, tables, menus and dialogs. [More](ui.md)
