@@ -143,6 +143,7 @@ BESIDE=(
     scripts
     docs
     manual
+    get-omg
     release
 )
 
