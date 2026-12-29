@@ -547,6 +547,83 @@ proc file_set_len(p, f, len) {
     return r
 }
 
+alloc FALLOC_KEEP      := 1               # the file does not become longer
+alloc FALLOC_PUNCH     := 2               # a hole
+alloc FALLOC_ZERO      := 0x10
+
+# fallocate. OMGFS writes to free blocks and never over what is there, so blocks that are
+# set aside now would be of no use later. It says whether there is room for all of it, as
+# other filesystems of this kind do, and what is written later can fail all the same.
+proc sys_fallocate(p, fd, mode, off, n) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    if off < 0 or n <= 0 {
+        return 0 - EINVAL
+    }
+    mode := mode & 0xFFFFFFFF
+    alloc what := mode & (FALLOC_PUNCH | FALLOC_ZERO)
+    if (mode & (-1 ^ (FALLOC_KEEP | FALLOC_PUNCH | FALLOC_ZERO))) != 0 or what == FALLOC_PUNCH | FALLOC_ZERO or mode == FALLOC_PUNCH {
+        return 0 - EOPNOTSUPP
+    }
+    if (__peek64(d + FD_FLAGS) & O_ACCMODE) == 0 {
+        return 0 - EBADF
+    }
+    alloc kind := __peek64(d + FD_KIND)
+    if kind == FD_PIPE_WRITE or kind == FD_PIPE_BOTH {
+        return 0 - ESPIPE
+    }
+    if kind != FD_DISK {
+        return 0 - ENODEV
+    }
+    alloc f := __peek64(d + FD_FILE)
+    alloc v := __peek64(f + OF_VOL)
+    if n > FS_MAX_FILE or off > FS_MAX_FILE or off + n > __icall1(Kind(kind_of(v)).most, v) {
+        return 0 - EFBIG
+    }
+    alloc holes := kind_has_holes(v)
+    # FAT has no holes: a file gets all of its room when it becomes longer.
+    if holes == 0 and (mode != 0 or Kind(kind_of(v)).fills == 0) {
+        return 0 - EOPNOTSUPP
+    }
+    alloc end := off + n
+    if end > __peek64(f + OF_LEN) and (mode & FALLOC_KEEP) == 0 {
+        if limit_length(p, end) != 0 {
+            return 0 - EFBIG
+        }
+    }
+    alloc r := 0
+    if what != 0 {
+        # Others get their turn after each piece.
+        loop off < end and r == 0 and __peek64(p + P_KILL) == 0 {
+            alloc piece := min2(end, (off | 0x3FFFFFFF) + 1) - off
+            fs_enter()
+            if off < __peek64(f + OF_LEN) { r := of_punch(f, off, piece) } else { piece := end - off }
+            fs_leave()
+            off += piece
+        }
+    } elif holes != 0 {
+        fs_enter()
+        alloc from := off >> 12
+        alloc need := of_holes(f, from, (end + FS_BLOCK - 1) >> 12)
+        if need < 0 { r := need }
+        loop r == 0 and need > 0 and fs_room(v) - FS_SPARE < need {
+            if fs_make_room(v) == 0 { r := 0 - ENOSPC }
+        }
+        if __peek64(v + V_READONLY) != 0 { r := 0 - EROFS }
+        fs_leave()
+    }
+    if r != 0 {
+        return r
+    }
+    if end > __peek64(f + OF_LEN) and (mode & FALLOC_KEEP) == 0 {
+        return file_set_len(p, f, end)
+    }
+    if what != 0 { notify_file(fs_node(v, __peek64(f + OF_ENT)), NEWS_MODIFY) }
+    return 0
+}
+
 # pread64 and pwrite64.
 proc sys_move_at(p, fd, ubuf, n, at, writing) {
     if at < 0 {
@@ -651,6 +728,18 @@ proc sys_lseek(p, fd, off, whence) {
         base := block_length(__peek64(d + FD_FILE))
     } elif whence == 2 and kind == FD_RAW and dev_is_pci(__peek64(d + FD_FILE)) != 0 {
         base := PCI_CONFIG_SIZE
+    } elif (whence == 3 or whence == 4) and kind == FD_DISK {
+        # The first contents from there on, or the first hole.
+        alloc f := __peek64(d + FD_FILE)
+        if off < 0 {
+            return 0 - ENXIO
+        }
+        alloc r := of_fresh(f)
+        if r != 0 { return r }
+        fs_enter()
+        off := of_seek(f, off, whence == 4)
+        fs_leave()
+        if off < 0 { return off }
     } elif whence != 0 {
         return 0 - EINVAL
     }
@@ -1729,12 +1818,15 @@ proc sys_mprotect(p, start, size, prot) {
 }
 
 proc sys_munmap(p, start, size) {
-    if size <= 0 or size > USER_END or start < 0 or start > USER_END {
+    # Linux has twice as much memory for programs, and nothing is ever there here.
+    if size <= 0 or size > 2 * USER_END or start < 0 or start > 2 * USER_END - size or (start & 4095) != 0 {
         return 0 - EINVAL
     }
-    alloc end := (start + size + 4095) & (-4096)
-    if as_range_ok(start, end) == 0 {
-        return 0 - EINVAL
+    # The same for what is below the first address.
+    alloc end := min2((start + size + 4095) & (-4096), USER_END)
+    start := max2(start, USER_MIN)
+    if start >= end {
+        return 0
     }
     if as_unmap(__peek64(p + P_AS), start, end) == 0 {
         return 0 - ENOMEM
