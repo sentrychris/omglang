@@ -509,9 +509,10 @@ if length(args) > 0 {
 }
 import "lib/shared.omg" as shared
 proc late() { return after }
+alloc by_name := late
 try { emit late() } except err: UndefinedIdentError { emit "not yet" }
 alloc after := [label, shared.count(label), length(args)]
-emit late()
+emit by_name()
 exit(3)
 EOF
 cat > "$MANY/third.omg" <<'EOF'
