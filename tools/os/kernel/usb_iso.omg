@@ -1,0 +1,271 @@
+# tools/os/kernel/usb_iso.omg
+#
+# Isochronous transfers for programs (raw-mode x86-64): a part of usb_files.omg, with the
+# records and the numbers of Linux. Cameras send their films in this way, a packet in each
+# interval of the bus, 8,000 a second for most. Nobody asks for one again that has come to
+# nothing: it is lost, and the next one comes in its time.
+#
+# One transfer (Urb) has up to 128 packets, each with a place of its own in the program's
+# memory. How much came and what went wrong is told for each packet, and the transfer as a
+# whole is always a success, unless it was called off. For the controller every packet is
+# one or more records in the ring, more when its place in our memory goes over the end of a
+# page. The event of the last one says that the packet is over. -EXDEV is what stands there
+# for a packet that nothing came of.
+#
+# Only on controllers of USB 3 (xhci.omg), which serve devices of all speeds.
+
+alloc UF_PACKETS       := 128             # in one transfer, as on Linux
+alloc UF_PACKET_MOST   := 49_152          # bytes: 16 packets of USB 3 three times
+alloc CC_MISSED        := 23              # its time was over when the controller got to it
+alloc TRB_NO_NEWS      := 0x200           # the event can wait for the next one,
+alloc UF_NEWS_EACH     := 32              # but not for more than so many, or news get lost
+
+# A packet: its place in the transfer is behind those before it.
+alloc UP_LENGTH        := 0
+alloc UP_GOT           := 4
+alloc UP_STATUS        := 8               # 0 or an error
+alloc UP_RECORD        := 12              # its first record, counted from that of the transfer
+alloc UP_SIZE          := 16
+
+# === What the Program Says ==================================================
+
+# Its list of packets, 12 bytes for each: the length, how much came, and what became of it.
+# Returns a table of ours, or an error.
+proc uf_packets(p, uarg, most) {
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, uarg, most * 12) == 0 { return 0 - EFAULT }
+    alloc table := kcalloc(most * UP_SIZE)
+    if table == 0 { return 0 - ENOMEM }
+    alloc i := 0
+    loop i < most {
+        __poke32(table + i * UP_SIZE + UP_LENGTH, __peek32(buf + i * 12))
+        __poke32(table + i * UP_SIZE + UP_STATUS, 0 - EXDEV)
+        i += 1
+    }
+    return table
+}
+
+# How long all of them are, or -1 when one cannot be, or all of them do not fit in a ring.
+proc uf_packets_length(table, most) {
+    alloc n := 0
+    alloc records := 0
+    alloc i := 0
+    loop i < most {
+        alloc length := __peek32(table + i * UP_SIZE + UP_LENGTH)
+        if length > UF_PACKET_MOST { return -1 }
+        records += uf_records(n, length)
+        n += length
+        i += 1
+    }
+    return records < XH_RING - 1 ? n : -1
+}
+
+# Tell it what became of them.
+proc uf_tell_packets(p, u) {
+    u := Urb(u)
+    alloc buf := __peek64(p + P_BUF)
+    alloc i := 0
+    loop i < u.most {
+        alloc packet := u.packets + i * UP_SIZE
+        __poke32(buf + i * 12, __peek32(packet + UP_LENGTH))
+        __poke32(buf + i * 12 + 4, __peek32(packet + UP_GOT))
+        __poke32(buf + i * 12 + 8, __peek32(packet + UP_STATUS))
+        i += 1
+    }
+    return copy_to_user(__peek64(p + P_AS), u.user + URB_SIZE, buf, u.most * 12)
+}
+
+# Whether each of them can be moved in one interval. Interrupts are off.
+proc uf_packets_fit(pipe, u) {
+    pipe := UsbPipe(pipe)
+    u := Urb(u)
+    alloc most := pipe.packet * (pipe.burst + 1)
+    alloc i := 0
+    loop i < u.most {
+        if __peek32(u.packets + i * UP_SIZE + UP_LENGTH) > most { return 0 }
+        i += 1
+    }
+    return 1
+}
+
+# === For the Controller =====================================================
+
+# The interval of an endpoint, as a power of two of 1/8 ms.
+proc uf_iso_exponent(dev, interval) {
+    alloc exponent := max2(min2(interval, 16) - 1, 0)
+    return __peek64(dev + UD_SPEED) < USB_HIGH ? min2(exponent + 3, 15) : exponent
+}
+
+# How many records a packet takes that is `at` bytes behind the start: one for each page.
+proc uf_records(at, length) {
+    return length == 0 ? 1 : __lsr(at + length - 1, 12) - __lsr(at, 12) + 1
+}
+
+# Give the controller a whole transfer. Returns 0 when the ring has no room for it now.
+# As in uf_place, the first record is written last.
+proc uf_place_packets(pipe, u, oldest) {
+    pipe := UsbPipe(pipe)
+    u := Urb(u)
+    alloc ring := pipe.ring
+    alloc place := 0
+    alloc need := 0
+    alloc i := 0
+    loop i < u.most {
+        alloc packet := u.packets + i * UP_SIZE
+        __poke32(packet + UP_RECORD, need)
+        need += uf_records(place, __peek32(packet + UP_LENGTH))
+        place += __peek32(packet + UP_LENGTH)
+        i += 1
+    }
+    alloc at := __peek64(ring + XR_AT)
+    if oldest != 0 and uf_behind(at, Urb(oldest).from) + need >= XH_RING - 1 { return 0 }
+    alloc trbs := __peek64(ring + XR_TRBS)
+    alloc first := trbs + at * 16
+    alloc cycle := __peek64(ring + XR_CYCLE)
+    alloc first_bits := 0
+    u.part := u.len
+    u.partial := 0
+    u.from := at
+    u.count := need
+    place := 0
+    i := 0
+    loop i < u.most {
+        alloc length := __peek32(u.packets + i * UP_SIZE + UP_LENGTH)
+        alloc on_bus := max2(__udiv(length + pipe.packet - 1, pipe.packet), 1)
+        # All of it is one burst, whose last packet has this number.
+        alloc bits := (TRB_ISOCH << 10) | TRB_SOON | ((on_bus - 1) << 16)
+        alloc done := 0
+        loop 1 {
+            alloc size := min2(length - done, PAGE_SIZE - (place & (PAGE_SIZE - 1)))
+            alloc param := 0
+            if size > 0 { param := virt_to_phys(__peek64(u.pages + __lsr(place, 12) * 8)) + (place & (PAGE_SIZE - 1)) }
+            place += size
+            done += size
+            # An event for each packet, and an interrupt for many of them.
+            if u.inward != 0 { bits := bits | TRB_SAY_SHORT }
+            alloc more := 0
+            if done < length {
+                bits := bits | TRB_CHAIN
+                more := on_bus - __udiv(done, pipe.packet)
+            } else {
+                bits := bits | TRB_IOC | (i + 1 < u.most and __umod(i + 1, UF_NEWS_EACH) != 0 ? TRB_NO_NEWS : 0)
+            }
+            alloc status := size | (min2(more, 31) << 17)
+            if first_bits == 0 {
+                __poke64(first, param)
+                __poke32(first + 8, status)
+                ring_step(ring)
+                first_bits := bits
+            } else {
+                trb_put(ring, param, status, bits)
+            }
+            if (bits & TRB_CHAIN) != 0 and __peek64(ring + XR_AT) == 0 {
+                alloc link := trbs + (XH_RING - 1) * 16 + 12
+                __poke32(link, __peek32(link) | TRB_CHAIN)
+            }
+            bits := TRB_NORMAL << 10
+            if done >= length { break }
+        }
+        i += 1
+    }
+    __mfence()
+    __poke32(first + 12, first_bits | cycle)
+    return 1
+}
+
+# Nothing of it is done yet.
+proc uf_packets_anew(u) {
+    u := Urb(u)
+    alloc i := 0
+    loop i < u.at {
+        __poke32(u.packets + i * UP_SIZE + UP_GOT, 0)
+        __poke32(u.packets + i * UP_SIZE + UP_STATUS, 0 - EXDEV)
+        i += 1
+    }
+    u.at := 0
+    u.errors := 0
+    u.moved := 0
+    return 0
+}
+
+# The packets up to number `to` are over. Of those that nobody has said anything about
+# nothing came: that is how their record was made.
+proc uf_packets_until(u, to) {
+    u := Urb(u)
+    if to > u.at {
+        u.errors := u.errors + to - u.at
+        u.at := to
+    }
+    return 0
+}
+
+# News of the record at place `at` of the ring. Interrupts are off. Returns 1: it was one of
+# ours.
+#
+# When the controller was late, it may say so without a record. The next packet that comes
+# shows which ones are lost. If none comes, because these were the last ones in the ring, the
+# USB task stops the endpoint and lets it begin again with what is still wanted.
+proc uf_on_packet(pipe, at, cc, left) {
+    pipe := UsbPipe(pipe)
+    if cc >= 26 and cc <= 28 { return 1 }       # it was stopped: uf_mend knows
+    if cc == CC_DRY or cc == CC_FULL {
+        if pipe.unsure != 0 and uf_placed(pipe) != 0 {
+            pipe.mend := 1
+            uf_want()
+        }
+        return 1
+    }
+    if at < 0 or at >= XH_RING {
+        pipe.unsure := 1
+        return 1
+    }
+    alloc u := pipe.first
+    loop u != 0 {
+        if u.count != 0 and uf_behind(at, u.from) < u.count { break }
+        u := u.next
+    }
+    if u == 0 { return 1 }
+    loop pipe.first != u {
+        alloc before := pipe.first
+        uf_packets_until(before, before.most)
+        uf_finish(before, before.cancel != 0 ? 0 - ENOENT : 0)
+    }
+    pipe.unsure := 0
+    alloc record := uf_behind(at, u.from)
+    alloc i := u.at
+    loop i + 1 < u.most and __peek32(u.packets + (i + 1) * UP_SIZE + UP_RECORD) <= record { i += 1 }
+    alloc packet := u.packets + i * UP_SIZE
+    # Some controllers speak of the last record once more when a packet was short.
+    if i >= u.most or __peek32(packet + UP_RECORD) > record { return 1 }
+    uf_packets_until(u, i)
+    if cc == CC_OK or cc == CC_SHORT {
+        # What the records before this one had room for has come, and what is not left here.
+        alloc place := uf_packet_place(u, i)
+        alloc length := __peek32(packet + UP_LENGTH)
+        alloc end := length
+        if record - __peek32(packet + UP_RECORD) + 1 < uf_records(place, length) {
+            end := (((__lsr(place, 12) + record - __peek32(packet + UP_RECORD) + 1) << 12) - place)
+        }
+        alloc got := max2(end - left, 0)
+        __poke32(packet + UP_GOT, got)
+        __poke32(packet + UP_STATUS, 0)
+        u.moved += got
+    } else {
+        __poke32(packet + UP_STATUS, cc == CC_MISSED ? 0 - EXDEV : uf_error(cc))
+        u.errors := u.errors + 1
+    }
+    u.at := i + 1
+    if u.at == u.most { uf_finish(u, 0) }
+    uf_feed(pipe)
+    return 1
+}
+
+# Where a packet is in its transfer.
+proc uf_packet_place(u, i) {
+    alloc place := 0
+    loop i > 0 {
+        i -= 1
+        place += __peek32(Urb(u).packets + i * UP_SIZE + UP_LENGTH)
+    }
+    return place
+}

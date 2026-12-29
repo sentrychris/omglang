@@ -1015,7 +1015,8 @@ Sound is `pcm.omg` (the cards, each with a ring of samples), `hda.omg` and
 `tests/os/usb_sound.omg`, which runs the driver on Linux with damaged ones.
 
 USB devices that a program drives itself (`/dev/bus/usb`) are `usb_files.omg`
-(the transfers), `usb_calls.omg` (Linux's `ioctl` calls) and `usb_tree.omg`
+(the transfers), `usb_iso.omg` (those of webcams, a packet in each interval),
+`usb_calls.omg` (Linux's `ioctl` calls) and `usb_tree.omg`
 (`/sys/bus/usb` and news). A program and the USB task work on the same lines of
 transfers, and a device can go at any time, so after a change run
 `tests/os/usb_files.omg` (`tests/os.sh` has the command that builds it) with some
