@@ -1,0 +1,297 @@
+;;;omg
+
+# tools/print/lib/ink.omg: the parts of a page that are more than text, boxes and pictures
+#
+# Slides have shapes with any outline, colours that change from one to another, and things that are
+# turned. A page (paper.omg) can have these parts as well:
+#
+#   {kind: "shape", steps, even, paint}         the inside of an outline
+#   {kind: "line", steps, pen, paint}           a line along it; pen: {width, cap, join, limit, dash}
+#   {kind: "group", m, alpha, clip, parts}      parts that go through a matrix, inside of an outline, or none
+#   {kind: "shadow", dx, dy, soft, color, parts}    the shadow of these parts, without themselves
+#
+# Steps are ["M", x, y], ["L", x, y], ["C", x1, y1, x2, y2, x, y] and ["Z"], in points. What they are filled with:
+#
+#   {kind: "color", color}                      0xAARRGGBB
+#   {kind: "linear", at: [x0, y0, x1, y1], stops: [[0.0, color], ...]}
+#   {kind: "circles", at: [x0, y0, r0, x1, y1, r1], stops}
+#   {kind: "image", im, m, across, down}        a picture, [width, height, bytes]; m takes its pixels to the page.
+#                                               With across or down it is there again and again
+#
+# paint() draws them, and all others that paper.omg knows, on a board (tools/draw/board.omg) through its matrix.
+
+import "../../draw/board.omg" as board
+import "../../draw/font.omg" as font
+import "../../draw/image.omg" as image
+import "../../draw/path.omg" as path
+import "../../draw/sheet.omg" as sheet
+
+alloc PEN := {width: 1.0, cap: "butt", join: "miter", limit: 8.0, dash: []}
+alloc NEW := ["shape", "line", "group", "shadow"]
+
+# --- outlines ------------------------------------------------------------------------------------
+
+# Steps as a path in the pixels of a board.
+proc subs_of(steps, m) {
+    alloc p := board.begun(board.FINE)
+    for s in steps {
+        match s[0] {
+            case "M" { board.move(p, m, s[1], s[2]) }
+            case "L" { board.line(p, m, s[1], s[2]) }
+            case "C" { board.curve(p, m, s[1], s[2], s[3], s[4], s[5], s[6]) }
+            else { board.close(p) }
+        }
+    }
+    return p.subs
+}
+# The box around the points of steps: [x0, y0, x1, y1], or none.
+proc box(steps) {
+    alloc out := none
+    for s in steps {
+        alloc i := 1
+        loop i + 1 < length(s) {
+            out := wider(out, s[i], s[i + 1])
+            i += 2
+        }
+    }
+    return out
+}
+proc wider(out, x, y) {
+    return out == none ? [x, y, x, y] : [x < out[0] ? x : out[0], y < out[1] ? y : out[1], x > out[2] ? x : out[2], y > out[3] ? y : out[3]]
+}
+proc grown(b, by) { return b == none ? none : [b[0] - by, b[1] - by, b[2] + by, b[3] + by] }
+proc joined(a, b) { return a == none ? b : b == none ? a : wider(wider(a, b[0], b[1]), b[2], b[3]) }
+proc turned(b, m) {
+    if b == none { return none }
+    alloc out := none
+    for [x, y] in [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]] { out := wider(out, m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]) }
+    return out
+}
+# Where a part is seen, as far as that is known without drawing it.
+proc reach(part) {
+    match part.kind {
+        case "shape" { return box(part.steps) }
+        case "line" { return grown(box(part.steps), part.pen.width * (part.pen.join == "miter" ? 2.5 : 0.75) + 1) }
+        case "group" {
+            alloc out := none
+            for p in part.parts { out := joined(out, reach(p)) }
+            return turned(out, part.m)
+        }
+        case "shadow" {
+            alloc out := none
+            for p in part.parts { out := joined(out, reach(p)) }
+            if out == none { return none }
+            return grown([out[0] + part.dx, out[1] + part.dy, out[2] + part.dx, out[3] + part.dy], part.soft * 1.6 + 1)
+        }
+        case "text" { return [part.x - part.f.size, part.top, part.x + part.f.size * (length(part.s) + 1), part.low] }
+        else { return [part.x, part.y, part.x + part.w, part.y + part.h] }
+    }
+}
+
+# --- colours --------------------------------------------------------------------------------------
+
+proc tile_of(im) {
+    if length(tiles) > 60 { tiles := {} }
+    alloc key := f"{im[0]} {im[1]} {length(im[2])}"
+    for one in has_key(tiles, key) ? tiles[key] : [] { if one[0] == im[2] { return one[1] } }
+    alloc t := sheet.of_picture(im)
+    if not has_key(tiles, key) { tiles[key] := [] }
+    append(tiles[key], [im[2], t])
+    return t
+}
+alloc tiles := {}
+proc source_of(p) {
+    if p.kind == "image" {
+        alloc tile := tile_of(p.im)
+        if p.across or p.down { return {kind: "tiles", tile: tile, m: p.m, across: p.across, down: p.down} }
+        return {kind: "picture", tile: tile, m: p.m, stays: true}
+    }
+    return p.kind == "color" ? p : {kind: p.kind, at: p.at, stops: p.stops}
+}
+proc color(c) { return {kind: "color", color: c} }
+
+# --- drawing ----------------------------------------------------------------------------------------
+
+proc is_upright(m) { return m[1] == 0 and m[2] == 0 and m[0] == m[3] and m[0] > 0 }
+
+# lines(part, f) and sized(f, px) are those of paper.omg.
+proc paint(b, parts, by) {
+    alloc m := b.state.m
+    alloc c := b.state.clip
+    for part in parts {
+        # (a group leaves another state behind than the one that it found)
+        alloc st := b.state
+        # what cannot be seen costs nothing
+        alloc r := turned(reach(part), m)
+        if r == none or r[2] < c.x0 or r[3] < c.y0 or r[0] > c.x1 or r[1] > c.y1 { continue }
+        match part.kind {
+            case "text" { text(b, part, by) }
+            case "fill" {
+                alloc source := color(part.color)
+                if is_upright(m) {
+                    alloc [x, w] := by.edges(part.x * m[0] + m[4], part.w * m[0])
+                    alloc [y, h] := by.edges(part.y * m[0] + m[5], part.h * m[0])
+                    st.m := path.SAME
+                    board.put(b, board.hard(b, x, y, w, h, 1), source)
+                    st.m := m
+                } else { board.put(b, board.area(b, part.x, part.y, part.w, part.h), source) }
+            }
+            case "picture" { board.picture(b, tile_of(part.im), 0, 0, part.im[0], part.im[1], part.x, part.y, part.w, part.h, true) }
+            case "shape" {
+                board.put(b, board.shape(subs_of(part.steps, m), part.even), source_of(part.paint))
+            }
+            case "line" {
+                for k in ["width", "cap", "join", "limit", "dash"] { st[k] := part.pen[k] }
+                # the thinnest line is one pixel
+                alloc k := path.scale_of(m)
+                if st.width * k < 1 { st.width := 1 / k }
+                board.stroke(b, subs_of(part.steps, m), source_of(part.paint))
+            }
+            case "group" { group(b, part, by) }
+            case "shadow" { shadow(b, part, by) }
+            case "leaf" { leaf(b, part, by) }
+            else { }
+        }
+    }
+    return none
+}
+
+proc text(b, part, by) {
+    alloc m := b.state.m
+    alloc source := color(part.color)
+    if is_upright(m) {
+        # as the letters of the font itself are drawn for this size
+        alloc f := by.sized(part.f, part.f.size * m[0])
+        b.state.m := path.SAME
+        board.write(b, board.glyphs_of(by.line_of(part, f)), part.x * m[0] + m[4], part.y * m[0] + m[5], source, false)
+        b.state.m := m
+        return none
+    }
+    alloc f := by.sized(part.f, by.REFERENCE)
+    alloc k := part.f.size / by.REFERENCE
+    b.state.m := path.times(m, [k, 0.0, 0.0, k, part.x, part.y])
+    board.write(b, board.glyphs_of(by.line_of(part, f)), 0.0, 0.0, source, false)
+    b.state.m := m
+    return none
+}
+# The page of a PDF document as a picture of itself, as fine as it is seen.
+proc leaf(b, part, by) {
+    alloc k := path.scale_of(b.state.m)
+    alloc size := part.book.sizes[part.n]
+    alloc seen := part.book.draw(part.n, part.w * k / size[0], [0, 0, ceil(part.w * k), ceil(part.h * k)])
+    alloc im := [seen.w, seen.h, by.bytes_of(seen)]
+    board.picture(b, sheet.of_picture(im), 0, 0, seen.w, seen.h, part.x, part.y, part.w, part.h, false)
+    return none
+}
+
+proc group(b, part, by) {
+    alloc st := b.state
+    board.save(b)
+    b.state.m := path.times(st.m, part.m)
+    if part.clip != none { board.cut(b, subs_of(part.clip, b.state.m), false) }
+    if part.alpha >= 1 { paint(b, part.parts, by) } elif part.alpha > 0 {
+        alloc c := b.state.clip
+        alloc w := c.x1 - c.x0
+        alloc h := c.y1 - c.y0
+        if w > 0 and h > 0 {
+            # together first, then onto what is there
+            alloc apart := board.make(w, h, false)
+            apart.state.m := path.times([1.0, 0.0, 0.0, 1.0, 0.0 - c.x0, 0.0 - c.y0], b.state.m)
+            paint(apart, part.parts, by)
+            b.state.m := path.SAME
+            b.state.alpha := b.state.alpha * part.alpha
+            board.picture(b, apart.sheet, 0, 0, w, h, c.x0, c.y0, w, h, false)
+        }
+    }
+    board.restore(b)
+    return none
+}
+
+proc shadow(b, part, by) {
+    alloc st := b.state
+    alloc m := st.m
+    alloc c := st.clip
+    alloc r := turned(reach(part), m)
+    alloc soft := part.soft * path.scale_of(m) / 2
+    if soft > board.SOFTEST { soft := board.SOFTEST }
+    alloc more := ceil(soft * 3) + 1
+    # where it can be seen, and as much around it as gets into that
+    alloc x0 := sheet.max(floor(r[0]), c.x0) - more
+    alloc y0 := sheet.max(floor(r[1]), c.y0) - more
+    alloc x1 := sheet.min(ceil(r[2]), c.x1) + more
+    alloc y1 := sheet.min(ceil(r[3]), c.y1) + more
+    if x1 <= x0 or y1 <= y0 { return none }
+    alloc apart := board.make(x1 - x0, y1 - y0, false)
+    # (its way is that of the page and not turned with the thing: whoever makes the part has seen to that)
+    apart.state.m := path.times([1.0, 0.0, 0.0, 1.0, m[0] * part.dx + m[2] * part.dy - x0, m[1] * part.dx + m[3] * part.dy - y0], m)
+    paint(apart, part.parts, by)
+    alloc map := sheet.shade(apart.sheet, x0, y0)
+    if map == false { return none }
+    if soft > 0 { map := sheet.soften(map, soft, [x0, y0, x1, y1]) }
+    if map == false { return none }
+    st.m := path.SAME
+    board.put(b, proc(dx, dy, w, h) { return cut_to(map, dx, dy, w, h) }, color(part.color))
+    st.m := m
+    return none
+}
+# The part of a map, moved by dx, dy, that lies between 0 and w, h.
+proc cut_to(map, dx, dy, w, h) {
+    alloc x := map[2] + dx
+    alloc y := map[3] + dy
+    alloc x0 := sheet.max(x, 0)
+    alloc y0 := sheet.max(y, 0)
+    alloc x1 := sheet.min(x + map[0], w)
+    alloc y1 := sheet.min(y + map[1], h)
+    if x1 <= x0 or y1 <= y0 { return false }
+    if x0 == x and y0 == y and x1 == x + map[0] and y1 == y + map[1] { return [map[0], map[1], x, y, map[4]] }
+    alloc out := bytes_repeat(0, (x1 - x0) * (y1 - y0))
+    for row in y0..y1 { bytes_copy(map[4], (row - y) * map[0] + x0 - x, out, (row - y0) * (x1 - x0), x1 - x0) }
+    return [x1 - x0, y1 - y0, x0, y0, out]
+}
+
+# The outline of what a pen draws along these steps, as steps.
+proc along(steps, pen) {
+    alloc out := []
+    for [pts, closed] in path.stroke(subs_of(steps, path.SAME), {**path.pen(pen.width), cap: pen.cap, join: pen.join, limit: pen.limit, dash: pen.dash}, 0.05) {
+        for i in 0..length(pts) // 2 { append(out, [i == 0 ? "M" : "L", pts[i * 2], pts[i * 2 + 1]]) }
+        append(out, ["Z"])
+    }
+    return out
+}
+# These parts as a picture of the box r, with `scale` pixels for a point: [width, height, bytes], or none.
+proc picture_of(parts, r, scale, by) {
+    alloc w := ceil((r[2] - r[0]) * scale)
+    alloc h := ceil((r[3] - r[1]) * scale)
+    if w < 1 or h < 1 { return none }
+    if w * h > 16000000 {
+        alloc less := sqrt(16000000 / (w * h * 1.0))
+        return less < 0.01 ? none : picture_of(parts, r, scale * less, by)
+    }
+    alloc b := board.make(w, h, false)
+    alloc kx := w / (r[2] - r[0])
+    alloc ky := h / (r[3] - r[1])
+    b.state.m := [kx, 0.0, 0.0, ky, 0.0 - r[0] * kx, 0.0 - r[1] * ky]
+    paint(b, parts, by)
+    return sheet.picture(b.sheet)
+}
+
+# Does anything of it have a colour that is not a gray?
+proc colored(part, others) {
+    match part.kind {
+        case "shape" { return paint_colored(part.paint, others) }
+        case "line" { return paint_colored(part.paint, others) }
+        case "shadow" { return is_color(part.color) }
+        case "group" {
+            for p in part.parts { if p.kind in NEW ? colored(p, others) : others(p) { return true } }
+            return false
+        }
+        else { return false }
+    }
+}
+proc is_color(c) { return not (c >> 16 & 255 == c & 255 and c >> 8 & 255 == c & 255) }
+proc paint_colored(p, others) {
+    if p.kind == "color" { return is_color(p.color) }
+    if p.kind == "image" { return others({kind: "picture", im: p.im}) }
+    for s in p.stops { if is_color(s[1]) { return true } }
+    return false
+}
