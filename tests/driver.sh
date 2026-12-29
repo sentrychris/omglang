@@ -173,6 +173,8 @@ if n == 23 { emit zz }
 if n == 24 { emit ages.cleo }
 if n == 25 { for x in 5 { emit x } }
 if n == 26 { try { emit ages.adda } except e { panic(e) } }
+if n == 27 { let x := 5 }
+if n == 28 { print(5) }
 EOF
 cat > "$TMPDIR_TEST/meant.expected" <<'EOF'
 UndefinedIdentError: totel (did you mean 'total'?)
@@ -187,10 +189,10 @@ UndefinedIdentError: width (did you mean 'self.width'?)
 UndefinedIdentError: area (did you mean 'self.area'?)
 KeyError: Shape has no field or method 'widht' (did you mean 'width'?)
 KeyError: Shape has no field or method 'aera' (did you mean 'area'?)
-KeyError: "Key 'is_prim' not found" (did you mean 'is_prime'?)
-KeyError: "Key 'adda' not found" (did you mean 'ada'?)
-KeyError: "Key 'bbo' not found" (did you mean 'bob'?)
-KeyError: "Key 'keys' not found" (it is written dict_keys(d))
+KeyError: Key 'is_prim' not found (did you mean 'is_prime'?)
+KeyError: Key 'adda' not found (did you mean 'ada'?)
+KeyError: Key 'bbo' not found (did you mean 'bob'?)
+KeyError: Key 'keys' not found (it is written dict_keys(d))
 TypeError: a List has no field or method 'push' (it is written append(xs, value))
 TypeError: a String has no field or method 'length' (it is written length(s))
 TypeError: a String has no field or method 'nothing'
@@ -198,13 +200,15 @@ UndefinedIdentError: cuont (did you mean 'count'?)
 UndefinedIdentError: limt (did you mean 'limit'?)
 UndefinedIdentError: ovr (did you mean 'over'?)
 UndefinedIdentError: zz
-KeyError: "Key 'cleo' not found"
+KeyError: Key 'cleo' not found
 TypeError: an Int has no length and nothing to go through
-RuntimeError: KeyError: "Key 'adda' not found"
+RuntimeError: KeyError: Key 'adda' not found
+UndefinedIdentError: let (a variable is made with 'alloc name := value')
+TypeError: print() expects a string (emit writes any value)
 EOF
 "$OMG_NATIVE" --compile "$TMPDIR_TEST/meant.omg" "$TMPDIR_TEST/meant.omgb"
 for way in "" --vm; do
-    for meant_i in $(seq 26); do
+    for meant_i in $(seq 28); do
         meant_what=$TMPDIR_TEST/meant.omg
         # In a program that is compiled for later the names have it as well.
         [ $((meant_i % 5)) = 0 ] && meant_what=$TMPDIR_TEST/meant.omgb
