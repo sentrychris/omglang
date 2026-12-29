@@ -4847,7 +4847,7 @@ done
 "$OMG_NATIVE" --build tests/foreign/ext4_test.omg "$osb_d/ext" >/dev/null 2>&1
 osb_add=(--add "$osb_d/mount=bin/umount")
 for osb_p in ufuse ufwrite mount omg-mount uforeign calls; do osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p"); done
-for osb_p in ext4 inline ext2 crash clusters ntfs asleep btrfs xfs-crash; do
+for osb_p in ext4 inline ext2 crash clusters ntfs asleep btrfs xfs-crash apfs hfs-crash; do
     gzip -dc "tests/foreign/disks/$osb_p.img.gz" > "$osb_d/$osb_p.img"
     # Users and groups have 16 bits here. Who does not fit in there is nobody.
     sed 's/:70000 /:65534 /' "tests/foreign/disks/$osb_p.txt" > "$osb_d/$osb_p.txt"
@@ -4875,7 +4875,7 @@ osb_add+=(--add "$osb_d/key.BEK=want/key" --add tests/foreign/disks/exfat.txt=wa
 gzip -dc tests/foreign/disks/btrfs-raid5.pack.gz > "$osb_d/raid.pack"
 "$osb_d/raid" unpack "$osb_d/raid.pack" "$osb_d"
 osb_build=$("$OSB_W/build_os" --size 40 "${osb_add[@]}" "$osb_d/os" 2>&1)
-assert_contains "an image with programs for that" "29 files" "$osb_build"
+assert_contains "an image with programs for that" "31 files" "$osb_build"
 cp "$osb_d/ntfs.img" "$osb_d/changed.img"
 cp "$osb_d/ext4.img" "$osb_d/changed4.img"
 
@@ -4906,7 +4906,9 @@ osb_start foreign "$osb_d/os.img" -M q35 -smp 2 -nic none -fw_cfg "name=opt/omgo
     -drive "if=none,id=d17,format=raw,snapshot=on,file=$osb_d/1.img" -device virtio-blk-pci,drive=d17 \
     -drive "if=none,id=d18,format=raw,snapshot=on,file=$osb_d/2.img" -device virtio-blk-pci,drive=d18 \
     -drive "if=none,id=d19,format=raw,snapshot=on,file=$osb_d/3.img" -device virtio-blk-pci,drive=d19 \
-    -drive "if=none,id=d20,format=raw,snapshot=on,file=$osb_d/4.img" -device usb-storage,id=st4,drive=d20,bus=usb.0
+    -drive "if=none,id=d20,format=raw,snapshot=on,file=$osb_d/4.img" -device usb-storage,id=st4,drive=d20,bus=usb.0 \
+    -drive "if=none,id=d21,format=raw,snapshot=on,file=$osb_d/apfs.img" -device virtio-blk-pci,drive=d21 \
+    -drive "if=none,id=d22,format=raw,snapshot=on,file=$osb_d/hfs-crash.img" -device virtio-blk-pci,drive=d22
 osb_wait '^\[OMG-OS\] Console ready'
 
 # osb_printed <command> <last line>: run it, and show what it has printed on the terminal
@@ -4942,6 +4944,9 @@ assert_eq "nor does a stick get disks of the computer" "omg-mount: not supported
     "$(osb_printed "omg-mount /dev/$osb_last /mnt" "omg-mount: ")"
 assert_eq "one with XFS, after a crash" "xfs: all $(wc -l < tests/foreign/disks/xfs-crash.txt) are the same
 mounts done, 0 left" "$(osb_printed "uforeign mounts /mnt vdg-xfs" "mounts done")"
+assert_eq "two of a Mac, the older one after a crash" "apfs: all $(wc -l < tests/foreign/disks/apfs.txt) are the same
+hfs: all $(wc -l < tests/foreign/disks/hfs-crash.txt) are the same
+mounts done, 0 left" "$(osb_printed "uforeign mounts /mnt vdl-apfs vdm-hfs" "mounts done")"
 
 assert_eq "without saying where, they are in /media, each of them once" "$(cat tests/fixtures/os/uforeign.media)" \
     "$(osb_printed "uforeign media vda vdb" "media done" | grep -v PLAIN)"
