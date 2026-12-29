@@ -27,6 +27,8 @@ for each in webp jpeg png gif; do
     dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --pictures tests/draw/$each/list.txt
 done > "$DR_W/pictures-vm.txt" &
 dr_pictures_vm=$!
+dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --written tests/draw/jpeg/writing.txt > "$DR_W/written-vm.txt" &
+dr_written_vm=$!
 dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --woff > "$DR_W/woff-vm.txt" &
 dr_woff_vm=$!
 dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --cff tests/draw/cff/ > "$DR_W/cff-vm.txt" &
@@ -84,6 +86,8 @@ DR_PICTURES="[21, []] [22, []] [17, []] [15, []]"
 wait $dr_pictures_vm
 assert_eq "WebP, JPEG, PNG and GIF pictures are the same on the VM" "$DR_PICTURES" \
     "$(tr '\n' ' ' < "$DR_W/pictures-vm.txt" | sed 's/ $//')"
+wait $dr_written_vm
+assert_eq "JPEG files are written the same on the VM" "[40, []]" "$(cat "$DR_W/written-vm.txt")"
 wait $dr_woff_vm
 assert_eq "web fonts are the same on the VM" "[8, []]" "$(cat "$DR_W/woff-vm.txt")"
 wait $dr_cff_vm
@@ -97,6 +101,8 @@ if command -v node >/dev/null 2>&1; then
         "$(for each in webp jpeg png gif; do
             dr node "$DR_W/draw_test.js" "$DR_W" --pictures tests/draw/$each/list.txt
         done | tr '\n' ' ' | sed 's/ $//')"
+    assert_eq "JPEG files are written the same as JavaScript" "[40, []]" \
+        "$(dr node "$DR_W/draw_test.js" "$DR_W" --written tests/draw/jpeg/writing.txt)"
     assert_eq "web fonts are the same as JavaScript" "[8, []]" \
         "$(dr node "$DR_W/draw_test.js" "$DR_W" --woff)"
     assert_eq "outlines in the CFF format are the same as JavaScript" "[60, []]" \
