@@ -678,7 +678,7 @@ function omg_assert(v) {
 // cell, a list with the value in it, or this.
 const OMG_UNSET = Symbol('omg_unset');
 
-function omg_undefined(name) { omg_panic('UndefinedIdentError', name); }
+function omg_undefined(name) { omg_panic('UndefinedIdentError', name + ' has no value yet'); }
 
 // It is told the place, so that nothing has to be noted for the usual case.
 function omg_known(v, name, place) {
@@ -3636,7 +3636,7 @@ const omg_func_table = new Map();
 function omg_arity_error(f, got) {
     const least = f.count - (f.fn.shorter ? f.fn.shorter.length : 0);
     const range = least < f.count ? (least - f.hidden) + ' to ' : '';
-    omg_panic('TypeError', "function '" + f.name + "' expects " + range + (f.count - f.hidden) + ' arguments, got ' + (got - f.hidden));
+    omg_panic('TypeError', "function '" + f.name + "' expects " + range + (f.count - f.hidden) + (range === '' && f.count - f.hidden === 1 ? ' argument' : ' arguments') + ', got ' + (got - f.hidden));
 }
 
 // The value f is called with less than all arguments: by the version of its
