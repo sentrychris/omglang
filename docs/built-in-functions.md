@@ -224,7 +224,7 @@ And the rest:
 | `file_info(path, true)` | the same for what a link leads to |
 | `file_set_mtime(path, ms)` | say when it was last changed |
 | `file_set_times(path, read, written)` | set when it was read and written last; `none` leaves one of the two |
-| `chmod(path, mode)` | set a file's permission bits (`0o755`, or `493`, is `rwxr-xr-x`); on Windows it only checks the file exists |
+| `chmod(path, mode)` | set a file's permission bits (`0o755`, or `493`, is `rwxr-xr-x`); Windows keeps one of them, whether a file may be written |
 | `umask()`, `umask(mask)` | the permission bits that new files do not get; with an argument, sets them and returns the ones before |
 | `file_set_owner(path, uid, gid)` | whom a file belongs to; `-1` leaves the user or the group as it is (not on Windows) |
 | `make_link(target, path)` | make a link at `path` that leads to `target`, which is kept as it is written and need not exist |
