@@ -1033,7 +1033,7 @@ safe 0" "$(br_way "")"
     BR_TLS_PORT=$((BR_TLS_PORT + 1))
 
     # Records as they come, and as they should not.
-    assert_eq "what somebody on the way puts between the records of a server is noticed" \
+    assert_eq "what somebody on the way puts between the records of a server is noticed, and nothing without end is waited for" \
         "$(cat tests/browser/want/records.txt)" "$(br records)"
 
     # Two files whose length nobody says. One server says goodbye at the end,
