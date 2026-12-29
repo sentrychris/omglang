@@ -1,0 +1,451 @@
+;;;omg
+
+# tools/browser/intl/spans.omg
+#
+# Two moments as one text: "Dec 29 – 31, 2026". What both have in common is said once, in the way
+# of the language. As ICU does it (dtitvfmt.cpp and dtitvinf.cpp), with its odd ends.
+#
+# A language has patterns such as "MMM d – d, y" for some fields together, one for each field that
+# can be the greatest one that differs. A field that comes again belongs to the second moment.
+# Where there is no such pattern, both moments are written in full.
+#
+# maker() finds the patterns for a way to write dates; write() writes two moments.
+
+import "../util.omg" as u
+import "./know.omg" as know
+import "./zones.omg" as zones
+import "./calendars.omg" as calendars
+import "./patterns.omg" as patterns
+import "./dates.omg" as dates
+
+# The fields that can differ, the greatest first
+alloc ERA := 0
+alloc YEAR := 1
+alloc MONTH := 2
+alloc DAY := 3
+alloc HALF := 4
+alloc HOUR := 5
+alloc MINUTE := 6
+alloc SECOND := 7
+alloc FRACTION := 8
+alloc LETTER := "GyMdahm"
+# How small a field is, and how small what a letter of a pattern stands for
+alloc SMALL := [0, 10, 20, 30, 40, 50, 60, 70, 80]
+alloc SMALL_LETTERS := {
+    "G": 0, "y": 10, "Y": 10, "u": 10, "U": 10, "r": 10, "M": 20, "L": 20, "Q": 20, "q": 20, "D": 20, "w": 20, "W": 30, "d": 30, "E": 30, "e": 30,
+    "c": 30, "F": 30, "a": 40, "A": 40, "h": 50, "H": 50, "k": 50, "K": 50, "m": 60, "s": 70, "S": 80, "g": 0, "l": 0, "O": 0, "v": 0, "V": 0, "z": 0,
+    "Z": 0, "x": 0, "X": 0
+}
+
+# --- skeletons --------------------------------------------------------------------------------------
+
+proc times(letter, n) { return list_join(list_repeat(letter, n), "") }
+
+proc widths(skeleton) {
+    alloc out := {}
+    for ch in skeleton {
+        out[ch] := (has_key(out, ch) ? out[ch] : 0) + 1
+    }
+    return out
+}
+
+proc has_any(text, letters) {
+    for ch in letters {
+        if str_find(text, ch) >= 0 { return true }
+    }
+    return false
+}
+
+# Whether a pattern shows nothing as small as the field, so that a difference there cannot be seen
+proc ignored(pattern, field) {
+    for text in patterns.cut(pattern) {
+        if has_key(SMALL_LETTERS, text[0]) and SMALL_LETTERS[text[0]] >= SMALL[field] {
+            return false
+        }
+    }
+    return true
+}
+
+# The skeleton with the hours as the language has them, and with "a" behind them where they go to 12
+proc with_hours(g, skeleton) {
+    alloc at := -1
+    alloc hours := ""
+    alloc period := ""
+    alloc rest := ""
+    for ch in skeleton {
+        if ch in ["h", "H", "k", "K"] {
+            if at < 0 { at := length(rest) }
+            hours += ch
+        } elif ch in ["a", "b", "B"] {
+            period += ch
+        } else {
+            rest += ch
+        }
+    }
+    if at < 0 {
+        return skeleton
+    }
+    alloc usual := list_join([text for text in patterns.cut(patterns.best(g, hours[0])) if text[0] != "'"], "")
+    alloc letter := "H"
+    for ch in ["h", "K", "k"] {
+        if letter == "H" and str_find(usual, ch) >= 0 { letter := ch }
+    }
+    alloc half := str_find(usual, "b") >= 0 ? "b" : str_find(usual, "B") >= 0 ? "B" : period == "" ? "a" : period[0]
+    alloc n := u.max(length(hours), length(period))
+    return rest[:at] + letter + (letter == "h" or letter == "K" ? times(half, n >= 5 ? 5 : n >= 3 ? 3 : 1) : "") + rest[at:]
+}
+
+# A skeleton in four: the letters of the date and of the time, and each as the data has them
+proc parted(skeleton) {
+    alloc date := ""
+    alloc time := ""
+    alloc date_start := ""
+    alloc time_start := ""
+    alloc hour := ""
+    for ch in skeleton {
+        if ch in ["E", "d", "M", "y"] {
+            date += ch
+        } elif ch in ["h", "H", "k", "K", "m", "z", "v"] {
+            time += ch
+            hour := hour == "" and not (ch in ["m", "z", "v"]) ? ch : hour
+        } elif ch in ["a", "b", "B", "s", "S", "A", "V", "Z"] {
+            time += ch
+            time_start += ch
+        } elif ch != "O" and ch != "x" and ch != "X" {
+            date += ch
+            date_start += ch
+        }
+    }
+    alloc n := widths(skeleton)
+    alloc many := {}
+    for ch in "yMEdmzv" { many[ch] := has_key(n, ch) ? n[ch] : 0 }
+    alloc usual := date_start + times("y", many["y"]) + times("M", many["M"] == 2 ? 1 : u.min(many["M"], 5))
+    usual += times("E", many["E"] > 3 ? u.min(many["E"], 5) : u.min(many["E"], 1)) + times("d", u.min(many["d"], 1))
+    return [date, usual, time, time_start + hour + times("m", u.min(many["m"], 1)) + times("z", u.min(many["z"], 1)) + times("v", u.min(many["v"], 1))]
+}
+
+# The skeleton of the data that is nearest, and what differs: 0 nothing, 1 how long the fields are, 2 letters that mean
+# nearly the same, -1 the fields.
+proc nearest(s, skeleton) {
+    alloc other := has_any(skeleton, "zkKab")
+    if other {
+        skeleton := list_join([ch == "z" ? "v" : ch == "k" ? "H" : ch == "K" ? "h" : ch for ch in skeleton if ch != "a" and ch != "b"], "")
+    }
+    alloc mine := widths(skeleton)
+    alloc best := ""
+    alloc least := 1 << 30
+    alloc what := -1
+    for name in dict_keys(s.table) {
+        alloc theirs := widths(name)
+        alloc far := 0
+        alloc differs := 1
+        for ch in dict_keys(mine) {
+            if not has_key(theirs, ch) {
+                far += 4096
+                differs := -1
+            } elif mine[ch] != theirs[ch] {
+                far += ch == "M" and (mine[ch] <= 2) != (theirs[ch] <= 2) ? 256 : abs(mine[ch] - theirs[ch])
+            }
+        }
+        for ch in dict_keys(theirs) {
+            if not has_key(mine, ch) {
+                far += 4096
+                differs := -1
+            }
+        }
+        if far < least {
+            best := name
+            least := far
+            what := far == 0 ? 0 : differs
+            if far == 0 { break }
+        }
+    }
+    return [best, other and what != -1 ? 2 : what]
+}
+
+# --- finding patterns -------------------------------------------------------------------------------
+
+proc given(s, skeleton, field) {
+    if has_key(s.table, skeleton) {
+        alloc list := s.table[skeleton]
+        for letter in field == HALF ? ["a", "B"] : field == HOUR ? ["h", "H"] : [LETTER[field]] {
+            for i in 0..length(list) // 2 {
+                if list[2 * i] == letter { return list[2 * i + 1] }
+            }
+        }
+    }
+    return ""
+}
+
+# A pattern of the skeleton `best` with its fields as `skeleton` has them
+proc fitted(skeleton, best, pattern, differs) {
+    alloc swaps := {}
+    if differs == 2 {
+        for [ch, from] in [["z", "v"], ["K", "h"], ["k", "H"], ["b", "a"]] {
+            if str_find(skeleton, ch) >= 0 { swaps[from] := ch }
+        }
+    }
+    alloc mine := widths(skeleton)
+    alloc theirs := widths(best)
+    alloc out := []
+    for text in patterns.cut(pattern) {
+        alloc ch := text[0]
+        if ch != "'" and has_key(patterns.LETTERS, ch) {
+            alloc n := length(text)
+            ch := has_key(swaps, ch) ? swaps[ch] : ch
+            alloc key := ch == "L" ? "M" : ch
+            alloc was := has_key(theirs, key) ? theirs[key] : key == "a" or key == "b" ? 1 : 0
+            if was == n and has_key(mine, key) and mine[key] > n { n := mine[key] }
+            append(out, times(ch, n))
+        } else {
+            append(out, text)
+        }
+    }
+    return list_join(out, "")
+}
+
+# Takes a pattern for a field, in two parts: the second begins with the first field that comes again. ICU has a
+# pattern whose first part is "" as one for each of the two moments.
+proc take(s, field, pattern, later) {
+    for [start, value] in [["latestFirst:", true], ["earliestFirst:", false]] {
+        if pattern[:length(start)] == start {
+            pattern := pattern[length(start):]
+            later := value
+        }
+    }
+    alloc seen := {}
+    alloc n := 0
+    for text in patterns.cut(pattern) {
+        if text[0] != "'" and has_key(patterns.LETTERS, text[0]) {
+            if has_key(seen, text[0]) { break }
+            seen[text[0]] := true
+        }
+        n += length(text)
+    }
+    s.by[field] := [pattern[:n], pattern[n:], later]
+}
+
+# Looks for the pattern of a field. `want` is {skeleton, best: the nearest one of the data, longer, longer_best: both with
+# more fields, or ""}. Returns whether it was found with more fields. The year of "MMMd" is in "yMMMd".
+proc find(s, want, field, differs, may_grow) {
+    alloc best := want.best
+    alloc pattern := given(s, best, field)
+    if pattern == "" {
+        if ignored(best, field) {
+            return false
+        }
+        if field == HALF {
+            pattern := given(s, best, HOUR)
+            if pattern != "" {
+                take(s, field, fitted(want.skeleton, best, pattern, differs), false)
+            }
+            return false
+        }
+        if may_grow {
+            want.longer := LETTER[field] + want.skeleton
+            want.longer_best := LETTER[field] + best
+            if want.grown {
+                want.skeleton := want.longer
+                want.best := want.longer_best
+                best := want.best
+            }
+            pattern := given(s, want.longer_best, field)
+            if pattern == "" and differs == 0 {
+                alloc [other, what] := nearest(s, want.longer_best)
+                differs := what
+                if what != -1 {
+                    pattern := given(s, other, field)
+                    best := other
+                }
+            }
+        }
+    }
+    if pattern == "" {
+        return false
+    }
+    take(s, field, differs == 0 ? pattern : fitted(want.skeleton, best, pattern, differs), false)
+    return want.longer != ""
+}
+
+# The patterns for a date alone or a time alone. Returns whether the data has them.
+proc find_all(s, date, time) {
+    alloc skeleton := time != "" ? time : date
+    alloc [best, differs] := nearest(s, skeleton)
+    if best == "" {
+        return false
+    }
+    s.date := date == "" ? "" : patterns.best(s.g, date)
+    s.time := time == "" ? "" : patterns.best(s.g, time)
+    if differs == -1 {
+        return false
+    }
+    alloc want := {skeleton: skeleton, best: best, longer: "", longer_best: "", grown: false}
+    if time != "" {
+        for field in [MINUTE, HOUR, HALF] { find(s, want, field, differs, false) }
+        return true
+    }
+    find(s, want, DAY, differs, true)
+    if find(s, want, MONTH, differs, true) {
+        want.skeleton := want.longer
+        want.best := want.longer_best
+        want.grown := true
+    }
+    find(s, want, YEAR, differs, true)
+    find(s, want, ERA, differs, true)
+    return true
+}
+
+# `base` is as for dates.maker(), `skeleton` says what to write, `g` finds patterns, and `data` is what the data calls the calendar.
+proc maker(base, skeleton, g, data) {
+    alloc s := {base: base, g: patterns.with_own_hours(g), table: know.spans(base.part, data), by: {}, writers: {}, date: "", time: "", join: "", between: (know.dated(base.part, data, "span") ?? ["{0} – {1}"])[0]}
+    s.whole := patterns.best(s.g, skeleton)
+    alloc [date, usual_date, time, usual_time] := parted(with_hours(s.g, skeleton))
+    if date != "" and time != "" {
+        s.join := know.fact(base.part, "join")[2]
+    }
+    alloc found := find_all(s, usual_date, usual_time)
+    if time != "" and date == "" {
+        # on two days: with the date before the time
+        for field in [DAY, MONTH, YEAR] { s.by[field] := ["", patterns.best(s.g, "yMd" + time), false] }
+        s.by[ERA] := ["", patterns.best(s.g, "GyMd" + time), false]
+    } elif time != "" and found {
+        alloc more := skeleton
+        for field in [DAY, MONTH, YEAR, ERA] {
+            if str_find(date, LETTER[field]) < 0 {
+                more := LETTER[field] + more
+                s.by[field] := ["", patterns.best(s.g, more), false]
+            }
+        }
+        alloc day := patterns.best(s.g, date)
+        for field in [HALF, HOUR, MINUTE] {
+            if has_key(s.by, field) and s.by[field][0] != "" {
+                alloc [first, second, later] := s.by[field]
+                take(s, field, patterns.joined(s.join, first + second, day), later)
+            }
+        }
+    }
+    return s
+}
+
+# --- writing -----------------------------------------------------------------------------------------
+
+proc written(s, pattern, ms) {
+    if not has_key(s.writers, pattern) {
+        s.writers[pattern] := dates.maker(s.base, pattern, "")
+    }
+    return dates.write(s.writers[pattern], ms)
+}
+
+# What is on the calendar and on the clock then: a list with a number for each field
+proc fields_of(s, ms) {
+    alloc z := s.base.zone
+    if ms < z.from or ms >= z.to {
+        zones.look(z, ms)
+    }
+    alloc there := ms + z.ahead
+    alloc rest := there % 86400000
+    alloc [era, year, month, day] := calendars.fields(s.base.calendar, there // 86400000)[:4]
+    alloc hour := rest // 3600000
+    return [era, year, month, day, hour // 12, hour % 12, rest // 60000 % 60, rest // 1000 % 60, rest % 1000]
+}
+
+# Puts pieces behind others, texts between fields being one.
+proc add(out, pieces) {
+    for piece in pieces {
+        alloc last := length(out) - 1
+        if piece[0] == "" and last >= 0 and out[last][0] == "" {
+            out[last] := ["", out[last][1] + piece[1]]
+        } elif piece[1] != "" {
+            append(out, piece)
+        }
+    }
+}
+
+# "{0} – {1}" as [text, "0", text, "1", text]. What is between ' and ' is not taken for a name there.
+proc holes(pattern) {
+    alloc [a, b] := [str_find(pattern, "{0}"), str_find(pattern, "{1}")]
+    alloc [x, y] := a < b ? [a, b] : [b, a]
+    return [u.replace(dates.plain(t), "''", "'") for t in [pattern[:x], pattern[x + 1:x + 2], pattern[x + 3:y], pattern[y + 1:y + 2], pattern[y + 3:]]]
+}
+
+proc add_both(s, out, pattern, a, b) {
+    alloc [start, one, middle, two, end] := holes(s.between)
+    add(out, [["", start]])
+    add(out, written(s, pattern, one == "0" ? a : b))
+    add(out, [["", middle]])
+    add(out, written(s, pattern, two == "0" ? a : b))
+    add(out, [["", end]])
+    return one == "1"
+}
+
+# Two moments as pieces [letter, text, whose]: "startRange", "endRange" or "shared". None when both look the same,
+# and one of them is to be written as any other.
+proc write(s, a, b) {
+    alloc [first, second] := [fields_of(s, a), fields_of(s, b)]
+    alloc field := 0
+    loop field < 9 and first[field] == second[field] { field += 1 }
+    if field == 9 {
+        return none
+    }
+    alloc out := []
+    alloc later := false
+    if not has_key(s.by, field) or s.by[field][0] == "" and s.by[field][1] == "" {
+        if ignored(s.whole, field) {
+            return none
+        }
+        if field >= HALF and s.date != "" and s.time != "" {
+            alloc [start, one, middle, _, end] := holes(s.join)
+            add(out, [["", start]])
+            if one == "0" {
+                later := add_both(s, out, s.time, a, b)
+                add(out, [["", middle]])
+                add(out, written(s, s.date, a))
+            } else {
+                add(out, written(s, s.date, a))
+                add(out, [["", middle]])
+                later := add_both(s, out, s.time, a, b)
+            }
+            add(out, [["", end]])
+        } else {
+            later := add_both(s, out, s.whole, a, b)
+        }
+    } elif s.by[field][0] == "" {
+        later := add_both(s, out, s.by[field][1], a, b)
+    } else {
+        later := s.by[field][2]
+        add(out, written(s, s.by[field][0], later ? b : a))
+        add(out, s.by[field][1] == "" ? [] : written(s, s.by[field][1], later ? a : b))
+    }
+    return with_owners(out, later)
+}
+
+# Whose each piece is. Fields that come twice tell where the two moments are; what is between their first and
+# last ones belongs to them. When none does, it is no text of two moments.
+proc with_owners(pieces, later) {
+    alloc from := [length(pieces), length(pieces)]
+    alloc to := [-1, -1]
+    for i, piece in pieces {
+        if piece[0] != "" {
+            alloc j := i + 1
+            loop j < length(pieces) and pieces[j][0] != piece[0] { j += 1 }
+            if j < length(pieces) {
+                from := [u.min(from[0], i), u.min(from[1], j)]
+                to := [u.max(to[0], i), u.max(to[1], j)]
+            }
+        }
+    }
+    if to[0] < 0 {
+        return none
+    }
+    alloc names := later ? ["endRange", "startRange"] : ["startRange", "endRange"]
+    alloc start := later ? 1 : 0
+    alloc out := []
+    for i, piece in pieces {
+        alloc whose := "shared"
+        for k in [start, 1 - start] {
+            if whose == "shared" and i >= from[k] and i <= to[k] { whose := names[k] }
+        }
+        append(out, [piece[0], piece[1], whose])
+    }
+    return out
+}

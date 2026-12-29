@@ -269,6 +269,7 @@ function whole(tag) {
 }
 // The folder that knows most about a tag: of its script, and of its country if there is one.
 function section(tag) {
+    if (tag == "zh-MY") return "zh"; // as in ICU, which knows only "zh-Hans-MY"
     const [lang, script, region] = whole(tag);
     const plain = whole(lang)[1] == script, said = tag.split("-").some(x => x.length < 4 && x != lang);
     const tries = [];
@@ -282,12 +283,15 @@ const text = map => [...map].map(([k, v]) => k + "\t" + v).join("\n");
 const texts = {};
 const sections = {}, known = {};
 const steps = s => s ? 1 + steps(up(s)) : 0;
-const orders = {}, root = facts("und");
+const orders = {}, root = facts("und"), taken = new Map();
 for (const lang of LANGUAGES) {
     const need = new Set();
     for (const t of TAGS) if (t.split("-")[0] == lang) for (let s = section(t); s && !need.has(s); s = up(s)) need.add(s);
     orders[lang] = [...need].sort((a, b) => steps(a) - steps(b) || (a < b ? -1 : 1));
     for (const s of orders[lang]) { known[s] = facts(s); [0, 2].forEach(i => ordered(known[s][i], (up(s) ? known[up(s)] : root)[i])); sections[s] = up(s); }
+    for (const s of orders[lang]) if (known[up(s)]) joins(known[s][0], known[up(s)][0]);
+    for (const s of [...orders[lang]].reverse()) [0, 2].forEach(i => halves(known[s][i], known[up(s)] ? known[up(s)][i] : new Map()));
+    for (const s of orders[lang]) [0, 2].forEach(i => halved(known[s][i], known[up(s)] ? known[up(s)][i] : new Map()));
     for (const s of orders[lang]) known[s][3] = CALENDARS.map(([cal]) => [cal + ".time", times(s, cal)]);
     for (const s of orders[lang]) for (const [k, v] of known[s].pop()) { known[s][2].set(k, v); known[s][2].delete(k.replace(".time", ".join")); }
     for (const s of orders[lang]) known[s][2] = differ(known[s][0], known[s][2]);
@@ -299,6 +303,28 @@ function ordered(map, above) {
     for (const [k, v] of map) if (/(^|\.)some$/.test(k)) {
         const own = twos(v), theirs = above.has(k) ? twos(above.get(k)) : new Map(), first = [...own].filter(([a, b]) => theirs.get(a) !== b);
         map.set(k, [...first, ...[...theirs].filter(([a, b]) => own.get(a) === b)].flat().join("\t"));
+    }
+}
+// Where a language says only how to put date and time together, and not how with "at", the packages take the one for the
+// other. ICU goes on to the language above it: the French of Mali.
+function joins(map, above) {
+    const [at, join, theirs, usual] = [[map, "at"], [map, "join"], [above, "at"], [above, "join"]].map(([m, k]) => m.get(k).split("\t"));
+    map.set("at", at.map((x, i) => x == join[i] && join[i] != usual[i] ? theirs[i] : x).join("\t"));
+}
+
+// Where two times are on both sides of noon a language can have a pattern with "AM" and one with "in the morning".
+// ICU takes the one that is told first, by the language itself and then by those above it, and "B" goes before "a".
+// First is found who takes which (it needs all of them as they are), and then the other one is left out.
+function halves(map, above) {
+    for (const [k, v] of map) if (/(^|\.)span\./.test(k)) {
+        const own = twos(v), theirs = twos(above.get(k) || "");
+        if (own.has("a") && own.has("B")) { const a = own.get("a") !== theirs.get("a"), b = own.get("B") !== theirs.get("B"); (taken.get(map) || taken.set(map, new Map()).get(map)).set(k, b ? "B" : a ? "a" : ""); }
+    }
+}
+function halved(map, above) {
+    for (const [k, mine] of taken.get(map) || []) {
+        const which = mine || (taken.get(above) || new Map()).get(k) || "B", own = twos(map.get(k));
+        taken.get(map).set(k, which); own.delete(which == "a" ? "B" : "a"); map.set(k, [...own].flat().join("\t"));
     }
 }
 function twos(v) { const l = v.split("\t"), o = new Map(); for (let i = 0; i < l.length; i += 2) o.set(l[i], l[i + 1]); return o; }
@@ -325,6 +351,7 @@ function differ(ours, others) {
             const list = [...more].filter(([a, b]) => less.get(a) != b).flat(); if (list.length) own.set(k, list.join("\t"));
         } else if (v !== theirs) own.set(k, v);
     }
+    for (const k of ours.keys()) if (/^span\./.test(k) && !others.has("generic." + k)) own.set("generic." + k, "-"); // not in the others
     return own;
 }
 
