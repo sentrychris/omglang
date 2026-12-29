@@ -6,6 +6,36 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- L54. `omg --check` follows values through the whole program, also where no types are written: a
+  field that no object there has, a key that nothing puts into a dict, too few arguments for a proc
+  that is called through a variable, an operator for kinds that it does not take. It says only what
+  fails for everything that can get to a line. It also names a class in a type that does not exist,
+  also inside of `[...]` and `{...}`.
+- L55. Errors say what was probably meant (`Key 'nmae' not found (did you mean 'name'?)`), also for words
+  of other languages, a missing `self.` and a module that is not imported. Errors about kinds say
+  which kind there was. Tracebacks show the line of the source under each place, and 40 places at most.
+- L46. A traceback stays whole when a handler catches other errors.
+- L37. The toolchain, `tools/lib` and `tools/ui` have types.
+- L52, first part. Faster compiled programs, the least of five runs each: the browser's JavaScript engine
+  180 ms in place of 207, a page in the browser 770 in place of 823, `md2html` 35.4 in place of 39.5.
+  Keys of dicts are found by code written by hand, and a loop takes for granted what an interpreter
+  keeps in its variables.
+- L53, first part. Mistakes in the compiler, found with programs made at random. These gave wrong
+  results without a word:
+  - Of two procs with one name in different branches always the last one ran. **A name that is declared
+    twice at the top level is a SyntaxError now, whatever declares it.**
+  - After `f := memo(f)` every call of `f` went on calling the old proc.
+  - In machine code and C, a proc with the name of a variable or of an import.
+  - A closure in a loop that ends with another loop kept the variable of the last turn.
+  - A call above a proc that stands in an `if` was not checked for its number of arguments, and could
+    damage the stack.
+  - JavaScript: two handles that write to one file lost each other's lines, and a file that nobody
+    closed stayed empty. Through C others did not see what was written until `file_close`.
+- L56. On macOS `omg FILE` ran large programs on the interpreter without a word. Two of them with a small job
+  take 2 and 3 seconds now, and did not finish in 10 before.
+- An imported file, or an import, can be called `args` without taking the program's arguments away.
+- `iconv` knows its long options, `git COMMAND -h` works outside of a repository, and `omg --fmt` leaves a
+  comment under the one that it goes on with.
 - G60. A mail program: `omg-mail` with a window and `mail` for the terminal. It reads and
   sends over IMAP and SMTP, always encrypted, works without a connection and catches up later,
   finds the servers of an address, shows threads, and answers invitations. A mail that is
