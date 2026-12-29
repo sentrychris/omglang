@@ -1,6 +1,6 @@
 # 75. Types for whole programs: fields, procs, interfaces, type parameters
 
-2026-12-29. Accepted. Built: steps 1 and 2 of the four at the end.
+2026-12-29. Accepted. Built: steps 1 to 3 of the four at the end.
 
 ## Context
 
@@ -163,3 +163,14 @@ value could be both. That one of them is wider is no reason to say anything: an 
   name up in the types of the class each time: about 14 and 20 billionths of a second. `benchmarks/runtime/objects.omg`
   mostly makes objects and calls methods: 366 instructions per step before, now and with types. `trees.omg` with depth 12
   takes 24,427,524 before and 24,427,525 now.
+- A test for a class became cheaper when interfaces came, because both ask one builtin, `_omg_fits`, and that notes in machine
+  code which shape of an object fits what. A loop with three such tests in each step, two parameters and an `is`,
+  measured the same way on the same day:
+
+  | | a class, before | a class, now | an interface with a field and a proc |
+  | - | - | - | - |
+  | machine code, instructions per step | 2051 | 511 | 640 |
+  | machine code, 5 million steps | 0.69 s | 0.21 s | 0.21 s |
+  | C, instructions per step | 9558 | 2218 | 2512 |
+  | C, 5 million steps | 2.86 s | 0.72 s | 0.77 s |
+  | JavaScript (Node 22), 5 million steps | 1.7 s | 0.69 s | 1.0 s |
