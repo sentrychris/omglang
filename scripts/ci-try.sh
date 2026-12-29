@@ -3,13 +3,15 @@
 # JSON list for its matrix: these suites on these systems. The suites are named one by one, because
 # that branch may not know the groups `language` and `programs`.
 #
-# Each says in which line it waits when other tries are before it: there is one Mac of each kind,
-# and of all other systems one machine for what takes less than two minutes, and three more, which take turns.
+# Each says in which line it waits when other tries are before it: there is one Mac of each kind, and of all
+# other systems one machine for what takes less than two minutes, and several more: five with Windows, which
+# most ask for, three of the others. It takes the line where the fewest are now.
 #
 # Usage: scripts/ci-try.sh "windows arm" "kinds types"
 #
 # The names of the suites, and how long they take, are those of the repository that this is in, or of
-# the one in OMG_TRY_REPO.
+# the one in OMG_TRY_REPO. OMG_TRY_BUSY says who stands in which line, as "windows-latest, line 2", one below
+# the other. Without it GitHub is asked, where GITHUB_REPOSITORY says which repository.
 set -u
 repo="${OMG_TRY_REPO:-$(dirname "$0")/..}"
 
@@ -25,12 +27,34 @@ seconds() {
         { sum += (prefix $1 in takes) ? takes[prefix $1] : ($1 in takes) ? takes[$1] : 10 } END { print int(sum) }' \
         "$repo/tests/seconds.txt" -
 }
+# The names of the tries' jobs that wait or run now end with their line.
+ask_who_waits() {
+    [ -n "${GITHUB_REPOSITORY:-}" ] && command -v gh > /dev/null || return 0
+    for how in in_progress pending queued waiting; do
+        gh api "repos/$GITHUB_REPOSITORY/actions/workflows/try.yml/runs?per_page=100&status=$how" --jq '.workflow_runs[].id'
+    done | sort -u | xargs -P 8 -I RUN gh api "repos/$GITHUB_REPOSITORY/actions/runs/RUN/jobs?per_page=100" \
+        --jq '.jobs[] | select(.status != "completed") | .name' | sed -n 's/^\([a-z0-9.-]*\), .* (\(line [0-9]*\))$/\1, \2/p'
+}
+busy=${OMG_TRY_BUSY-$(ask_who_waits 2> /dev/null)}
+# pick_line <os> <lines>: the one with the fewest. Where several are the same, the number of the run says which.
+pick_line() {
+    local best="" fewest="" n at k
+    for ((k = 0; k < $2; k++)); do
+        n=$(((${GITHUB_RUN_NUMBER:-1} + k) % $2 + 1))
+        at=$(grep -cxF "$1, line $n" <<< "$busy")
+        [ -z "$best" ] || [ "$at" -lt "$fewest" ] || continue
+        best=$n fewest=$at
+    done
+    line="line $best"
+    busy="$busy
+$1, $line"
+}
 list=()
 for system in ${1:-}; do
-    of=$share
+    of=$share lines=3
     case "$system" in
         linux) os=ubuntu-latest kind=Linux ;;
-        windows) os=windows-latest kind=Windows ;;
+        windows) os=windows-latest kind=Windows lines=5 ;;
         windows-arm) os=windows-11-arm kind=Windows ;;
         arm) os=ubuntu-24.04-arm kind=Linux ;;
         # Two kinds, by turns: each waits for machines of its own.
@@ -42,10 +66,11 @@ for system in ${1:-}; do
         # A suite that is not here may be new in that branch.
         # shellcheck disable=SC2086
         names=$(OMG_TEST_SYSTEM=$kind "$repo/tests/run.sh" --list --part "$i/$of" $2) || names=$2
-        line="$i/$of, line $((${GITHUB_RUN_NUMBER:-1} % 3 + 1))"
         # shellcheck disable=SC2086
-        [ "$(seconds "$kind" $names)" -ge 120 ] || line=short
-        [ $kind != Darwin ] || line=1/1
+        if [ $kind = Darwin ]; then line=1/1
+        elif [ "$(seconds "$kind" $names)" -lt 120 ]; then line=short
+        else pick_line "$os" $lines
+        fi
         # shellcheck disable=SC2086
         list+=("{\"os\": \"$os\", \"what\": \"$2\", \"part\": \"$i/$of\", \"line\": \"$line\", \"suites\": \"$(echo $names)\"}")
     done

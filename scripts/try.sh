@@ -67,7 +67,7 @@ for system in $on; do
     case "$system" in linux | windows | windows-arm) here="$here $system" ;; esac
 done
 if [ -n "$here" ] && tests/run.sh --list --part 1/1 repl > /dev/null 2>&1; then
-    here=$(GITHUB_RUN_NUMBER=$RANDOM OMG_TRY_REPO="$PWD" "$BASH" "$(dirname "$me")/ci-try.sh" "$here" "${suites[*]}") || exit 2
+    here=$(GITHUB_REPOSITORY=$repo GITHUB_RUN_NUMBER=$RANDOM OMG_TRY_REPO="$PWD" "$BASH" "$(dirname "$me")/ci-try.sh" "$here" "${suites[*]}") || exit 2
 else
     here="[]"
 fi
