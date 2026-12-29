@@ -928,7 +928,9 @@ with `accent-color` is drawn as in the other half if one could not see its mark 
   template, `repeat(auto-fill, ...)`, lines with names, named areas,
   items on the lines they ask for or in the first free place (`dense`
   too), items over several columns and rows, and rows and columns that
-  are added when the template has too few.
+  are added when the template has too few. A grid with `subgrid` stands in
+  columns or rows of the grid around it, which are then as wide as what is
+  in both of them needs.
 - **Text in columns** (`columns.omg`): everything is laid out as one long
   column first, and then cut into pieces that go beside each other. The
   height is what the tallest piece that cannot be cut needs, or the whole
@@ -986,7 +988,8 @@ of a hundred. What is known to differ:
   has a height;
 - a break beside spaces that are kept (`pre-wrap`) in an element with
   padding;
-- `subgrid` and `justify-items: baseline` are not understood.
+- `justify-items: baseline` is not understood. In a grid with `subgrid`,
+  `baseline` lines up what stands in that grid only, not with its neighbours.
 
 **From right to left.** Hebrew, Arabic and the like are kept in the order
 in which they are read. Lines are filled in that order, and then the
@@ -2016,7 +2019,7 @@ Chromium's answer beside them.
 - **In CSS**: no `zoom`;
   in `@container` no `scroll-state()`; no perspective; what is scaled up is enlarged as a
   picture, letters too; no `border-image`; a background with `fixed` moves with its box; no
-  `subgrid`, no vertical writing; text in columns has one row of them (no `column-height`),
+  no vertical writing; text in columns has one row of them (no `column-height`),
   a gradient behind a box that is cut begins anew in each column, and grids and flex boxes
   are cut between their rows only;
   `scroll-behavior`, `scroll-snap-type` and `scroll-margin` change

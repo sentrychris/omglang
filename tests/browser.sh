@@ -627,6 +627,10 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-columns-lines.txt)" "$(br_page tests/browser/pages/js/columns-lines.html)"
     assert_eq "columns with everything in them" \
         "$(tr -d '\r' < tests/browser/want/js-columns-mixed.txt)" "$(br_page tests/browser/pages/js/columns-mixed.html)"
+    assert_eq "grids that stand in the columns and rows of the grid around them" \
+        "$(tr -d '\r' < tests/browser/want/js-subgrid.txt)" "$(br_page tests/browser/pages/js/subgrid.html)"
+    assert_eq "what subgrid says" \
+        "$(tr -d '\r' < tests/browser/want/js-subgrid-words.txt)" "$(br_page tests/browser/pages/js/subgrid-words.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
