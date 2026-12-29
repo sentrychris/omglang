@@ -26,7 +26,7 @@ tasks.group(proc(g) {
     g.start(proc() { for x in ["a", "b"] { append(order, x) tasks.pause() } })
     g.start(proc() { for x in [1, 2] { append(order, x) tasks.pause() } })
 })
-emit order                      # [a, 1, b, 2]
+emit order == ["a", 1, "b", 2]  # true
 ```
 
 **[tasks.order]** Tasks that can go on do so in the order in which that came to be. For those that wait for a time that is the order of their times; for what the system tells of several connections at once it is left open.
@@ -81,7 +81,7 @@ tasks.group(proc(g) {
     sleep_ms(1)
     t.cancel()
 })
-emit order                      # [again, in order]
+emit list_join(order, ", ")     # again, in order
 ```
 
 **[tasks.not-taken]** An `except` that names no kinds does not take a CancelledError. One that names it does.
