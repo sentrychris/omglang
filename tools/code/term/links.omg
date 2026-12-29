@@ -1,0 +1,387 @@
+;;;omg
+
+# tools/code/term/links.omg
+#
+# What in the text of a terminal can be opened: web addresses, names of files and folders that are there, with the line and column that so
+# many programs write behind them ("a.py:12:3", "File \"a.py\", line 12", "a.ts(3,5)"), and lines of a list below the name of its file
+# (ripgrep, a diff). The rules are those of VS Code.
+#
+#     links.paths("error in src/a.c:3:7: ...", false)      # [{at: 9, text: "src/a.c", row: 3, col: 7, end: 20, quote: 0}, ...]
+#     links.addresses("see https://example.org/a.")          # [[4, 25], ...]
+
+import "std/path" as path
+import "std/str" as str
+import "../../browser/js/matcher.omg" as matcher
+
+alloc LONGEST := 2000                  # characters of a line that are looked at
+alloc MOST := 10                       # links of names in one line
+
+# --- regular expressions --------------------------------------------------------------------
+
+alloc made := {}
+proc search(source: String, text: String, from: Int) {
+    if not has_key(made, source) { made[source] := matcher.compile(source, "") }
+    alloc p := made[source]
+    alloc r := false
+    try { r := matcher.search(p, text, from, false) } except { return none }
+    if r == false { return none }
+    proc group(name) {
+        for n in p[3][name] ?? [] { if r[n * 2] >= 0 { return text[r[n * 2]:r[n * 2 + 1]] } }
+        return ""
+    }
+    return {at: r[0], end: r[1], text: text[r[0]:r[1]], group: group, slots: r}
+}
+
+# A line and a column behind a name, in all the ways that programs have. As in VS Code's terminalLinkParsing.ts.
+proc suffix(at_end: Bool): String {
+    alloc e := at_end ? "$" : ""
+    alloc a := "(?::|#| |['\"],|, )(?<row0>\\d+)([:.](?<col0>\\d+)(?:-(?:(?<rowEnd0>\\d+)\\.)?(?<colEnd0>\\d+))?)?" + e
+    alloc b := "['\"]?(?:,? |: ?| on )lines? (?<row1>\\d+)(?:-(?<rowEnd1>\\d+))?(?:,? (?:col(?:umn)?|characters?) (?<col1>\\d+)(?:-(?<colEnd1>\\d+))?)?" + e
+    alloc c := ":? ?[\\[\\(](?<row2>\\d+)(?:(?:, ?|:)(?<col2>\\d+))?[\\]\\)]" + e
+    return str.replace(f"({a}|{b}|{c})", " ", "[\u{a0} ]")
+}
+alloc SUFFIX := suffix(false)
+alloc SUFFIX_END := suffix(true)
+alloc BEFORE := "(?<path>(?:file:\\/\\/\\/)?[^\\s\\|<>\\[\\({][^\\s\\|<>]*)$"
+alloc QUOTES := "^(?<prefix>['\"]+)"
+alloc OPENS := "(?<bracket>[\\[\\(])(?![\\]\\)])"
+alloc UNIX := "(?:(?:(?:\\.\\.?|\\~|file:\\/\\/)|(?:[^\\0<>\\?\\s!`&*()\\[\\]'\":;\\\\][^\\0<>\\?\\s!`&*()'\":;\\\\]*))?(?:\\/(?:[^\\0<>\\?\\s!`&*()'\":;\\\\])+)+)"
+alloc DRIVE := "(?:\\\\\\\\\\?\\\\|file:\\/\\/\\/)?[a-zA-Z]:"
+alloc WINDOWS := "(?:(?:(?:" + DRIVE + "|\\.\\.?|\\~)|(?:[^\\0<>\\?\\|\\/\\s!`&*()\\[\\]'\":;][^\\0<>\\?\\|\\/\\s!`&*()'\":;]*))?(?:(?:\\\\|\\/)(?:[^\\0<>\\?\\|\\/\\s!`&*()'\":;])+)+)"
+alloc WHOLE := [
+    "^ *File (?<link>\"(?<path>.+)\"(, line (?<line>\\d+))?)",
+    "^ +FILE +(?<link>(?<path>.+)(?::(?<line>\\d+)(?::(?<col>\\d+))?)?)",
+    "^(?<link>(?<path>.+)\\((?<line>\\d+)(?:, ?(?<col>\\d+))?\\)) ?:",
+    "^(?<link>(?<path>.+):(?<line>\\d+)(?::(?<col>\\d+))?) ?:",
+    "^(?:PS\\s+)?(?<link>(?<path>[^>]+))>",
+    "^ *(?<link>(?<path>.+))"
+]
+
+proc number(s: String): Int { return s == "" ? 0 : int(s) }
+proc places(m): Dict {
+    proc first(name) {
+        for i in 0..3 {
+            alloc v := m.group(name + i)
+            if v != "" { return number(v) }
+        }
+        return 0
+    }
+    return {at: m.at, text: m.text, row: first("row"), col: first("col"), row_end: first("rowEnd"), col_end: first("colEnd")}
+}
+# The line and column at the end of a name, {at, text, row, col, ...} with 0 for what is not there, or none.
+proc suffix_of(name: String) {
+    alloc m := search(SUFFIX_END, name, 0)
+    return m == none ? none : places(m)
+}
+
+# Names of files that may be in a line: {at, text, suffix, prefix}. Whether they are there is for others to find out.
+proc paths(line: String, windows: Bool): [Dict] {
+    alloc out := []
+    # those with a line behind them
+    alloc from := 0
+    loop true {
+        alloc m := search(SUFFIX, line, from)
+        if m == none { break }
+        from := m.end > m.at ? m.end : m.at + 1
+        alloc s := places(m)
+        if m.end < length(line) and line[m.end] == "/" { continue }
+        alloc b := search(BEFORE, line[:m.at], 0)
+        if b == none { continue }
+        alloc at := b.at
+        alloc name := b.group("path")
+        alloc prefix := none
+        alloc q := search(QUOTES, name, 0)
+        if q != none {
+            prefix := {at: at, text: q.text}
+            name := name[length(q.text):]
+            if str.trim(name) == "" { continue }
+            if length(q.text) > 1 and s.text[0] in "'\"" and q.text[-1] == s.text[0] {
+                alloc n := length(q.text) - 1
+                prefix := {at: at + n, text: q.text[-1]}
+                at += n
+            }
+        }
+        alloc begins := at + (prefix == none ? 0 : length(prefix.text))
+        append(out, {at: begins, text: name, suffix: s, prefix: prefix})
+        alloc k := 0
+        loop true {
+            alloc o := search(OPENS, name, k)
+            if o == none { break }
+            append(out, {at: begins + o.at + 1, text: name[o.at + 1:], suffix: s, prefix: prefix})
+            k := o.end
+        }
+    }
+    # and those with a slash in them
+    alloc plain := []
+    from := 0
+    loop true {
+        alloc m2 := search(windows ? WINDOWS : UNIX, line, from)
+        if m2 == none or m2.text == "" { break }
+        from := m2.end
+        alloc [at2, text] := [m2.at, m2.text]
+        if search("^[-+]{3} [abciow12]\\/", line, 0) != none and at2 == 4 or line[:10] == "diff --git" and search("^[abciow12]\\/", text, 0) != none {
+            text := text[2:]
+            at2 += 2
+        }
+        append(plain, {at: at2, text: text, suffix: none, prefix: none})
+    }
+    if length(out) == 0 { return plain }
+    for p in plain { insert(out, p, 0, length(out)) }
+    return out
+}
+# Where there is no other one already.
+proc insert(list, p, a, b) {
+    if a > b { return none }
+    alloc i := (a + b) // 2
+    if i >= length(list) or p.at < list[i].at and (i == 0 or p.at > list[i - 1].at) {
+        if i >= length(list) or p.at + length(p.text) < list[i].at and (i == 0 or p.at > list[i - 1].at + length(list[i - 1].text)) {
+            append(list, none)
+            alloc k := length(list) - 1
+            loop k > i {
+                list[k] := list[k - 1]
+                k -= 1
+            }
+            list[i] := p
+        }
+        return none
+    }
+    if p.at > list[i].at { return insert(list, p, i + 1, b) }
+    return insert(list, p, a, i - 1)
+}
+# When nothing else was found: the line as programs write it with a name that has blanks in it: [{at, text, name, row, col}, ...].
+proc whole(line: String): [Dict] {
+    alloc out := []
+    for source in WHOLE {
+        alloc m := search(source, line, 0)
+        if m == none { continue }
+        alloc link := m.group("link")
+        if link == "" or m.group("path") == "" or length(link) > 1024 { continue }
+        append(out, {at: str_find(line, link), text: link, name: m.group("path"), row: number(m.group("line")), col: number(m.group("col"))})
+    }
+    return out
+}
+
+# --- addresses ------------------------------------------------------------------------------
+
+alloc SCHEMES := ["http", "https", "mailto", "file", "ftp", "vscode", "vscode-insiders"]
+# Where an address ends, at the latest; and what cannot be its last letter.
+alloc STOPS := " \t<>'\"、。｡､，．：；‘〈「『〔（［｛｢｣｝］）〕』」〉’｀～…"
+alloc NOT_LAST := ".,;:"
+
+# [[from, to], ...] of a line, in characters.
+proc addresses(line: String): List {
+    alloc out := []
+    alloc n := length(line)
+    alloc from := 0
+    loop from < n {
+        alloc at := str_find(line, "://", from)
+        alloc mail := str_find(line, "mailto:", from)
+        alloc a := -1
+        alloc body := 0
+        if mail >= 0 and (at < 0 or mail < at) {
+            a := mail
+            body := mail + 7
+        } elif at > 0 {
+            a := at
+            loop a > 0 and (str.is_alnum(line[a - 1]) or line[a - 1] in "+.-") { a -= 1 }
+            body := at + 3
+            alloc scheme := str.to_lower(line[a:at])
+            # "xhttp" and the like: the scheme at its end
+            alloc fits := scheme in SCHEMES
+            if not fits { for s in SCHEMES { if str.ends_with(scheme, s) and not str.is_alnum(line[at - length(s) - 1]) {
+                a := at - length(s)
+                fits := true
+            } } }
+            if not fits {
+                from := body
+                continue
+            }
+        } else { break }
+        # brackets that were open before it began are not a part of it
+        alloc open := {"(": 0, "[": 0, "{": 0}
+        alloc around := a > 0 ? line[a - 1] : ""
+        alloc end := body
+        loop end < n {
+            alloc c := line[end]
+            if c in STOPS { break }
+            if c in "([{" { open[c] := open[c] + 1 }
+            if c in ")]}" {
+                alloc o := c == ")" ? "(" : (c == "]" ? "[" : "{")
+                if open[o] == 0 { break }
+                open[o] := open[o] - 1
+            }
+            if c == around and c in "*|" { break }
+            end += 1
+        }
+        loop end > body and line[end - 1] in NOT_LAST { end -= 1 }
+        if end > body { append(out, [a, end]) }
+        from := end > body ? end : body
+    }
+    return out
+}
+
+# --- files that are there --------------------------------------------------------------------
+
+alloc looked := {}                     # name -> [when, path or ""], for ten seconds
+alloc KEEPS := 10000
+
+# The clean path of a name, if there is a file or folder of that name: tried in the folder `dir`, and in the others.
+proc file_of(name: String, dirs: [String], home: String): String {
+    if str.starts_with(name, "file://") {
+        alloc p := name[7:]
+        # a name of a computer may come first
+        alloc slash := str_find(p, "/")
+        if slash > 0 { p := p[slash:] }
+        name := unescaped(p)
+    }
+    alloc s := suffix_of(name)
+    if s != none { name := name[:s.at] }
+    alloc ask := str_find(name, "?")
+    if ask >= 0 and not str.starts_with(name, "\\\\?\\") { name := name[:ask] }
+    if name == "" { return "" }
+    if name[0] == "~" {
+        if home == "" { return "" }
+        name := home + name[1:]
+    }
+    if path.is_abs(name) { return is_there(path.normalize(name)) }
+    for d in dirs {
+        if d == "" { continue }
+        alloc got := is_there(path.normalize(path.join(d, name)))
+        if got != "" { return got }
+    }
+    return ""
+}
+proc is_there(p: String): String {
+    alloc now := clock_ms()
+    alloc known := looked[p] ?? none
+    if known != none and now - known[0] < KEEPS { return known[1] }
+    if length(dict_keys(looked)) > 2000 { looked := {} }
+    alloc got := ""
+    try { got := file_exists(p) or is_dir(p) ? p : "" } except { }
+    looked[p] := [now, got]
+    return got
+}
+proc forget() {
+    looked := {}
+    return none
+}
+proc unescaped(s: String): String {
+    if str_find(s, "%") < 0 { return s }
+    alloc b := string_bytes(s)
+    alloc out := []
+    alloc i := 0
+    proc digit(c) { return c >= 48 and c <= 57 ? c - 48 : (c | 32) >= 97 and (c | 32) <= 102 ? (c | 32) - 87 : -1 }
+    loop i < length(b) {
+        if b[i] == 37 and i + 2 < length(b) and digit(b[i + 1]) >= 0 and digit(b[i + 2]) >= 0 {
+            append(out, digit(b[i + 1]) * 16 + digit(b[i + 2]))
+            i += 3
+        } else {
+            append(out, b[i])
+            i += 1
+        }
+    }
+    return bytes_to_string(to_bytes(out))
+}
+
+# --- all of it for a line ---------------------------------------------------------------------
+
+# The links of a line: [{from, to, kind: "address" | "file" | "folder", target, row, col, row_end, col_end}, ...]. before(i) is the i-th line above
+# it (from 1 on), or none; dirs are the folders that names are looked for in.
+proc of_line(line: String, before: Proc, dirs: [String], home: String, windows: Bool): [Dict] {
+    if line == "" or length(line) > LONGEST { return [] }
+    alloc out := []
+    proc is_free(a, b) {
+        for l in out { if a < l.to and b > l.from { return false } }
+        return true
+    }
+    for [a, b] in addresses(line) {
+        alloc text := line[a:b]
+        if str.starts_with(str.to_lower(text), "file://") {
+            alloc p := file_of(text, dirs, home)
+            if p == "" { continue }
+            alloc s := suffix_of(text)
+            append(out, file_link(a, b, p, s))
+        } else { append(out, {from: a, to: b, kind: "address", target: text, row: 0, col: 0, row_end: 0, col_end: 0}) }
+    }
+    alloc listed := below_a_name(line, before, dirs, home)
+    if listed != none and is_free(listed.from, listed.to) { return [*out, listed] }
+    alloc n := 0
+    for p2 in paths(line, windows) {
+        if n >= MOST { break }
+        if length(p2.text) > 1024 { continue }
+        n += 1
+        alloc from := p2.prefix == none ? p2.at : p2.prefix.at
+        alloc to := p2.suffix == none ? p2.at + length(p2.text) : p2.suffix.at + length(p2.suffix.text)
+        # as it is, and without what often stands behind a name but is no part of it
+        alloc tries := [[p2.text, 0]]
+        if p2.suffix == none {
+            alloc t := p2.text
+            loop length(t) > 1 and t[-1] in "[]\"'.,;:)" {
+                t := t[:length(t) - 1]
+                append(tries, [t, length(p2.text) - length(t)])
+            }
+        }
+        for [name, less] in tries {
+            alloc p3 := file_of(name, dirs, home)
+            if p3 == "" and length(name) > 2 and name[1] == "/" and name[0] in "abciow12" { p3 := file_of(name[2:], dirs, home) }
+            if p3 == "" { continue }
+            if is_free(from, to - less) { append(out, file_link(from, to - less, p3, p2.suffix == none ? suffix_of(name) : p2.suffix)) }
+            break
+        }
+    }
+    if length([l for l in out if l.kind != "address"]) == 0 {
+        for w in whole(line) {
+            alloc p4 := file_of(w.name, dirs, home)
+            if p4 == "" and w.name != str.trim(w.name) { p4 := file_of(str.trim(w.name), dirs, home) }
+            if p4 == "" or not is_free(w.at, w.at + length(w.text)) { continue }
+            append(out, file_link(w.at, w.at + length(w.text), p4, w.row > 0 ? {row: w.row, col: w.col, row_end: 0, col_end: 0} : none))
+            break
+        }
+    }
+    # words that are names
+    alloc at := 0
+    loop at < length(line) {
+        if line[at] in " \t()[]{}'\"<>|,;" {
+            at += 1
+            continue
+        }
+        alloc end := at
+        loop end < length(line) and line[end] not in " \t()[]{}'\"<>|,;" { end += 1 }
+        alloc word := line[at:end]
+        loop length(word) > 1 and word[-1] in ".:*@" { word := word[:length(word) - 1] }
+        if is_free(at, at + length(word)) and length(word) > 1 {
+            alloc p5 := file_of(word, dirs[:1], home)
+            if p5 != "" { append(out, file_link(at, at + length(word), p5, suffix_of(word))) }
+        }
+        at := end
+    }
+    return out
+}
+proc file_link(from: Int, to: Int, p: String, s): Dict {
+    return {from: from, to: to, kind: is_dir(p) ? "folder" : "file", target: p, row: s == none ? 0 : s.row, col: s == none ? 0 : s.col, row_end: s == none ? 0 : s.row_end, col_end: s == none ? 0 : s.col_end}
+}
+# "  12:3  error ..." below the name of a file (ripgrep, eslint), and "@@ -1,2 +3,4 @@" of a diff.
+proc below_a_name(line: String, before: Proc, dirs: [String], home: String) {
+    alloc m := search("^ *(?<link>(?<line>\\d+):(?<col>\\d+)?)", line, 0)
+    if m != none {
+        for i in 1..500 {
+            alloc up := before(i)
+            if up == none { break }
+            if search("^\\s*\\d", up, 0) != none { continue }
+            alloc p := file_of(str.trim(up), dirs, home)
+            return p == "" ? none : {**file_link(0, length(line), p, none), row: number(m.group("line")), col: number(m.group("col"))}
+        }
+        return none
+    }
+    alloc d := search("^(?<link>@@ .+ \\+(?<toFileLine>\\d+),(?<toFileCount>\\d+) @@)", line, 0)
+    if d == none { return none }
+    for k in 1..5000 {
+        alloc up2 := before(k)
+        if up2 == none { break }
+        alloc f := search("\\+\\+\\+ b\\/(?<path>.+)", up2, 0)
+        if f == none { continue }
+        alloc p2 := file_of(str.trim(f.group("path")), dirs, home)
+        return p2 == "" ? none : {**file_link(0, length(d.group("link")), p2, none), row: number(d.group("toFileLine"))}
+    }
+    return none
+}

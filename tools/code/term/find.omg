@@ -1,0 +1,252 @@
+;;;omg
+
+# tools/code/term/find.omg
+#
+# Finding in a terminal: the small widget at its upper right edge, and what it looks through. It goes upwards, as what one looks for is mostly
+# further back.
+
+import "std/str" as str
+import "../../browser/js/matcher.omg" as matcher
+import "../../draw/canvas.omg" as canvas
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../base/util.omg" as util
+import "../text/buffer.omg" as buffer
+import "../text/find.omg" as find
+import "../work/input.omg" as input
+import "../work/look.omg" as look
+import "../work/tool.omg" as tool
+import "screen.omg" as screen
+
+alloc MOST := 1000                     # that are marked, as in VS Code
+alloc NO_WORD := " ~!@#$%^&*()+`-=[]{}|\\;:\"',./<>?"
+alloc LATER := 200                     # ms after new output until it looks again
+
+# All places of a text: [[row, from cell, row, to cell], ...], from the top; at most MOST, the last ones.
+# how: {text, regex, same_case, word}. Raises a ValueError for a regular expression that is none.
+proc all(s, how: Dict): List {
+    if how.text == "" { return [] }
+    # each line in one piece, and the row where it begins
+    alloc starts := []
+    for i in 0..length(s.lines) { if not s.lines[i].joins or i == 0 { append(starts, i) } }
+    alloc text := s.text_of(0, length(s.lines) - 1)
+    alloc out := []
+    proc keep(line: Int, bytes, from: Int, to: Int) {
+        if how.word and (from > 0 and str_find(NO_WORD, chr_at(bytes, from - 1)) < 0 or to < length(bytes) and str_find(NO_WORD, chr_at(bytes, to)) < 0) { return none }
+        alloc [a, b] := [cell_of(s, starts[line], from, false), cell_of(s, starts[line], to, true)]
+        return append(out, [s.gone + a[0], a[1], s.gone + b[0], b[1]])
+    }
+    if how.regex {
+        alloc prog := none
+        for flags in ["u", ""] { if prog == none { try { prog := matcher.compile(how.text, flags + (how.same_case ? "" : "i")) } except { } } }
+        if prog == none { raise("ValueError", "This is not a regular expression.") }
+        for n, line in str.split(text, "\n") {
+            alloc at := 0
+            loop at <= length(line) {
+                alloc r := matcher.search(prog, line, at, false)
+                if r == false or r == none { break }
+                if r[1] > r[0] { keep(n, string_bytes(line), length(string_bytes(line[:r[0]])), length(string_bytes(line[:r[1]]))) }
+                at := r[1] > r[0] ? r[1] : r[1] + 1
+            }
+        }
+    } else {
+        alloc b := buffer.Buffer(string_bytes(text))
+        alloc f := find.Finder({text: how.text, regex: false, same_case: how.same_case, word: false})
+        for r2 in f.all({buffer: b, whole: proc() { return [0, 0, b.lines - 1, b.line_length(b.lines - 1)] }}, none, none) { keep(r2[0], b.line(r2[0]), r2[1], r2[3]) }
+    }
+    return length(out) > MOST ? out[length(out) - MOST:] : out
+}
+proc chr_at(b, i: Int): String { return b[i] < 128 ? chr(b[i]) : "é" }
+# The cell where the byte `at` of a line begins (or, with `end`, where the letter before it ends).
+proc cell_of(s, row: Int, at: Int, end: Bool): List {
+    alloc left := at
+    loop true {
+        alloc r := s.lines[row]
+        alloc cells: List := r.cells
+        alloc more := row + 1 < length(s.lines) and s.lines[row + 1].joins
+        alloc n := more ? screen.filled(s.lines, row) : length(cells)
+        for x in 0..n {
+            if left <= 0 and not end { return [row, x] }
+            alloc c := x < length(cells) ? cells[x] : 0
+            if c == screen.TAIL and screen.is_tail(cells, x) { continue }
+            left -= c < 128 ? 1 : length(string_bytes(s.letters(c)))
+            if left <= 0 and end { return [row, x + ((c & screen.WIDE) != 0 ? 2 : 1)] }
+        }
+        if not more { return [row, n] }
+        row += 1
+    }
+}
+
+class Widget extends core.Widget {
+    alloc role := "search"
+    alloc name := "Find in Terminal"
+    alloc places := []
+    alloc at := -1
+    alloc wrong := ""
+    alloc later := 0
+    alloc stamp := none
+    proc init(terminal) {
+        super.init()
+        self.terminal := terminal
+        self.wb := terminal.wb
+        self.context := {terminalFindFocused: true, terminalFocusInAny: true}
+        self.field := input.Input("Find", "", proc(w) { self.typed() })
+        self.field.hint := "Find"
+        self.field.context := {inputFocus: true, terminalFindInputFocused: true}
+        self.field.on_escape := proc(w) { self.close() }
+        proc turned(icon, tip, command) {
+            return tool.Tool({icon: icon, tip: tip, name: tip, on: false, size: 20, run: proc() { self.look_now(true) }})
+        }
+        self.cases := turned("case-sensitive", "Match Case", "workbench.action.terminal.toggleFindCaseSensitive")
+        self.words := turned("whole-word", "Match Whole Word", "workbench.action.terminal.toggleFindWholeWord")
+        self.regex := turned("regex", "Use Regular Expression", "workbench.action.terminal.toggleFindRegex")
+        self.up_button := tool.Tool({icon: "arrow-up", tip: "Previous Match", name: "Previous Match", run: proc() { self.go(-1) }})
+        self.down_button := tool.Tool({icon: "arrow-down", tip: "Next Match", name: "Next Match", run: proc() { self.go(1) }})
+        self.close_button := tool.Tool({icon: "close", tip: "Close", name: "Close", run: proc() { self.close() }})
+        self.kids := [self.field, self.cases, self.words, self.regex, self.up_button, self.down_button, self.close_button]
+        self.tips()
+    }
+    proc tips() {
+        for [t, tip, command] in [[self.cases, "Match Case", "toggleFindCaseSensitive"], [self.words, "Match Whole Word", "toggleFindWholeWord"], [self.regex, "Use Regular Expression", "toggleFindRegex"],
+            [self.up_button, "Previous Match", "findPrevious"], [self.down_button, "Next Match", "findNext"], [self.close_button, "Close", "hideFind"]] {
+            t.tip := self.wb.keys.with_label(tip, "workbench.action.terminal." + command)
+        }
+        return none
+    }
+    proc wide() { return [theme.px(200), theme.px(420)] }
+    proc tall(w) { return [theme.px(34), theme.px(34)] }
+    proc arrange() {
+        alloc b := theme.px(22)
+        alloc y := self.y + theme.px(4)
+        alloc x := self.x + self.w - theme.px(6) - b
+        for t in [self.close_button, self.down_button, self.up_button] {
+            t.put(x, y + theme.px(2), b, b)
+            x -= b
+        }
+        alloc count := theme.px(70)
+        self.count_x := x + b - count
+        alloc fw := self.count_x - self.x - theme.px(10)
+        self.field.side := theme.px(66)
+        self.field.put(self.x + theme.px(6), y, fw, theme.px(26))
+        alloc tx := self.x + theme.px(6) + fw - theme.px(63)
+        for t2 in [self.cases, self.words, self.regex] {
+            t2.put(tx, y + theme.px(3), theme.px(20), theme.px(20))
+            tx += theme.px(20)
+        }
+        return none
+    }
+    proc says(): String {
+        if self.wrong != "" { return "Wrong pattern" }
+        if self.field.text() == "" { return "" }
+        if length(self.places) == 0 { return "No results" }
+        alloc n := length(self.places) >= MOST ? f"{MOST}+" : "" + length(self.places)
+        return self.at < 0 ? f"? of {n}" : f"{self.at + 1} of {n}"
+    }
+    proc paint() {
+        alloc c := look.c
+        for i in 1..4 { canvas.round_rect(self.x - i, self.y, self.w + i * 2, self.h + i, theme.px(6), 0, 0x14000000) }
+        canvas.round_rect(self.x, self.y - theme.px(6), self.w, self.h + theme.px(6), theme.px(6), 0, c["editorWidget.background"])
+        canvas.round_rect(self.x, self.y - theme.px(6), self.w, self.h + theme.px(6), theme.px(6), theme.px(1), c["editorWidget.border"])
+        core.text_in(utf8.cps(self.says()), "small", self.count_x, self.y, theme.px(70), self.h, "center", c[self.wrong != "" or self.says() == "No results" ? "errorForeground" : "editorWidget.foreground"])
+        return none
+    }
+    proc press(x, y, button, clicks, held) { return true }
+
+    # --- looking ---
+
+    proc how(): Dict { return {text: self.field.text(), regex: self.regex.on, same_case: self.cases.on, word: self.words.on} }
+    proc look() {
+        self.wrong := ""
+        self.places := []
+        alloc s := self.terminal.view.screen
+        self.stamp := [s.written, s.gone, s.w, s.side]
+        try { self.places := all(s, self.how()) } except e: ValueError { self.wrong := str.trim_prefix("" + e, "ValueError: ") }
+        self.field.severity := self.wrong != "" ? "error" : ""
+        self.field.bad := self.wrong
+        return none
+    }
+    # From what is selected, or from the end.
+    proc look_now(again: Bool) {
+        self.look()
+        self.at := -1
+        if length(self.places) > 0 {
+            alloc from := again and self.from != none ? self.from : none
+            self.at := length(self.places) - 1
+            if from != none { for i, p in self.places { if p[0] < from[0] or p[0] == from[0] and p[1] <= from[1] { self.at := i } } }
+        }
+        return self.show_it()
+    }
+    alloc from := none
+    proc typed() { return self.look_now(true) }
+    proc go(by: Int) {
+        alloc s := self.terminal.view.screen
+        if self.field.text() == "" { return none }
+        alloc was := self.at >= 0 and self.at < length(self.places) ? self.places[self.at] : none
+        if self.stamp != [s.written, s.gone, s.w, s.side] {
+            self.look()
+            self.at := was == none ? -1 : index_of(self.places, was)
+        }
+        alloc n := length(self.places)
+        if n == 0 { return self.show_it() }
+        self.at := self.at < 0 ? (by < 0 ? n - 1 : 0) : (self.at + by + n) % n
+        return self.show_it()
+    }
+    proc show_it() {
+        self.mark()
+        alloc v := self.terminal.view
+        if self.at >= 0 {
+            alloc p := self.places[self.at]
+            self.from := p
+            v.choose([p[0], p[1]], [p[2], p[3]], false)
+            v.reveal_row(p[0])
+        } else { v.drop() }
+        return self.damage()
+    }
+    proc mark() {
+        alloc found := {}
+        alloc w := self.terminal.view.screen.w
+        for i, p in self.places {
+            for row in p[0]..p[2] + 1 {
+                if not has_key(found, row) { found[row] := [] }
+                append(found[row], [row == p[0] ? p[1] : 0, row == p[2] ? p[3] : w, i == self.at])
+            }
+        }
+        self.terminal.view.found := found
+        self.terminal.view.damage()
+        return none
+    }
+    # The program has written something.
+    proc changed_text() {
+        alloc s := self.terminal.view.screen
+        if self.later != 0 or self.win == none or self.stamp == [s.written, s.gone, s.w, s.side] or self.field.text() == "" { return none }
+        self.later := self.win.after(LATER, proc() {
+            self.later := 0
+            if self.up == none { return none }
+            alloc was := self.at >= 0 and self.at < length(self.places) ? self.places[self.at] : none
+            self.look()
+            self.at := was == none ? -1 : index_of(self.places, was)
+            self.mark()
+            self.damage()
+        })
+        return none
+    }
+    # Open with what is selected, when that is in one line.
+    proc open() {
+        self.tips()
+        alloc t := self.terminal.view.sel == none ? "" : self.terminal.view.selected()
+        if t != "" and str_find(t, "\n") < 0 {
+            self.from := [self.terminal.view.sel.a[0], self.terminal.view.sel.a[1]]
+            self.field.set_text(t)
+        }
+        self.field.edit.go([0, 0], false)
+        self.field.edit.go([0, length(utf8.cps(self.field.text()))], true)
+        if self.field.text() != "" { self.look_now(true) }
+        return self.win.set_focus(self.field)
+    }
+    proc close() { return self.terminal.pane.close_find() }
+}
+proc index_of(list: List, p): Int {
+    for i, o in list { if o == p { return i } }
+    return -1
+}

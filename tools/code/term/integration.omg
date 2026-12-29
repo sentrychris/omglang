@@ -1,0 +1,288 @@
+;;;omg
+
+# tools/code/term/integration.omg
+#
+# What a shell says about itself between the letters: where a prompt begins (A) and ends (B), where the output of a command begins (C) and
+# ends (D, with the exit code), what the command is (E) and in which folder the shell is (P;Cwd=). In VS Code's words (OSC 633), those of
+# FinalTerm (OSC 133), and the older ways to tell a folder (OSC 7, OSC 1337 and OSC 9;9).
+#
+#     alloc i := integration.Integration(view.screen)
+#     i.on_command := proc(c) { ... }          # it has ended
+#     i.commands                               # [{text, code, dir, at, took, ...}, ...], the oldest first
+#     i.place(c)                               # {prompt, output, end}: rows, -1 for what is gone
+#
+# A command is noted on the rows themselves (their field `mark`), because rows move: when they are laid out for another width, when
+# the first ones are forgotten.
+
+import "std/str" as str
+import "../base/util.omg" as util
+import "links.omg" as links
+import "screen.omg" as screen
+
+alloc MOST := 10000                    # commands that are kept
+
+class Integration {
+    alloc commands := []
+    alloc now := none                  # the one whose prompt is there, or that runs
+    alloc dir := ""
+    alloc folders := []                # where it has been, the last one first
+    alloc nonce := ""                  # who knows it may say what a command was: a program that only writes text does not
+    alloc speaks := false              # the shell has said something of all this
+    alloc is_rich := false
+    alloc progress := none             # [state, percent] of OSC 9;4
+    alloc on_command := none           # proc(command): it has ended
+    alloc on_begin := none             # proc(command): it runs
+    alloc on_dir := none               # proc(folder)
+    alloc on_speaks := none            # proc(), once
+    alloc on_progress := none
+    alloc home := ""
+
+    proc init(s) {
+        self.screen := s
+        self.ids := 0
+        self.known := none
+    }
+    # What an OSC says. Returns whether it was one of these.
+    proc hear(number: Int, text: String): Bool {
+        if number == 633 or number == 133 {
+            self.sequence(text, number == 633)
+            return true
+        }
+        if number == 7 {
+            alloc at := str_find(text, "file://")
+            if at == 0 {
+                alloc rest := text[7:]
+                alloc slash := str_find(rest, "/")
+                if slash >= 0 { self.set_dir(links.unescaped(rest[slash:])) }
+            }
+            return true
+        }
+        if number == 1337 {
+            if text[:11] == "CurrentDir=" { self.set_dir(text[11:]) }
+            if text == "SetMark" { self.mark_row({prompt: self.new()}) }
+            return true
+        }
+        if number == 9 {
+            if text[:2] == "9;" {
+                alloc p := str.trim(text[2:])
+                if length(p) > 1 and p[0] == "\"" and p[-1] == "\"" { p := p[1:length(p) - 1] }
+                self.set_dir(p)
+                return true
+            }
+            if text[:2] == "4;" {
+                alloc f := str.split(text[2:], ";")
+                alloc state := str.to_int(f[0], 0)
+                self.progress := state == 0 ? none : [state, util.between(length(f) > 1 ? str.to_int(f[1], 0) : 0, 0, 100)]
+                if self.on_progress != none { self.on_progress() }
+                return true
+            }
+        }
+        return false
+    }
+    proc sequence(text, full) {
+        alloc at := str_find(text, ";")
+        alloc what := at < 0 ? text : text[:at]
+        alloc rest := at < 0 ? "" : text[at + 1:]
+        if not self.speaks {
+            self.speaks := true
+            if self.on_speaks != none { self.on_speaks() }
+        }
+        match what {
+            case "A" { self.prompt_begins() }
+            case "B" { self.prompt_ends() }
+            case "C" { self.begins() }
+            case "D" { self.ends(rest == "" ? none : str.to_int(str.split(rest, ";")[0], none)) }
+            case "E" {
+                if not full { return none }
+                alloc f := str.split(rest, ";")
+                alloc c := self.now
+                if c == none { return none }
+                c.text := unescaped(f[0])
+                c.trusted := length(f) > 1 and self.nonce != "" and f[1] == self.nonce
+                c.told := true
+            }
+            case "P" {
+                alloc eq := str_find(rest, "=")
+                if eq < 0 { return none }
+                alloc value := rest[eq + 1:]
+                alloc semi := str_find(value, ";")
+                if semi >= 0 { value := value[:semi] }
+                if rest[:eq] == "Cwd" { self.set_dir(unescaped(value)) }
+                if rest[:eq] == "HasRichCommandDetection" { self.is_rich := value == "True" }
+            }
+            else { }
+        }
+        return none
+    }
+    proc set_dir(d: String) {
+        if d == "" { return none }
+        self.folders := [d, *[f for f in self.folders if f != d][:49]]
+        if d == self.dir { return none }
+        self.dir := d
+        if self.on_dir != none { self.on_dir(d) }
+        return none
+    }
+
+    # --- commands -------------------------------------------------------------------------------
+
+    proc new(): Dict {
+        self.ids += 1
+        return {id: self.ids, text: "", trusted: false, told: false, code: none, dir: self.dir, at: 0, when: 0, took: 0, state: "typed", x: 0, col: 0}
+    }
+    # Note something on the row where the caret is.
+    proc mark_row(what: Dict) {
+        alloc row := self.screen.row(self.screen.y)
+        row.mark := row.mark == none ? what : {**row.mark, **what}
+        self.known := none
+        return none
+    }
+    proc prompt_begins() {
+        alloc c := self.now
+        if c != none and c.state == "typed" { self.unmark(c) }
+        if c != none and c.state == "runs" { self.ends(none) }
+        c := self.new()
+        c.x := self.screen.x
+        self.now := c
+        return self.mark_row({prompt: c})
+    }
+    proc prompt_ends() {
+        alloc c := self.now
+        if c == none or c.state != "typed" {
+            self.prompt_begins()
+            c := self.now
+        }
+        c.col := self.screen.x
+        return self.mark_row({typed: c})
+    }
+    proc begins() {
+        alloc c := self.now
+        if c == none {
+            c := self.new()
+            self.now := c
+        }
+        if not c.told { c.text := self.read(c) }
+        c.state := "runs"
+        c.at := clock_ms()
+        c.when := time_ms()
+        c.dir := self.dir
+        self.mark_row({ran: c})
+        if self.on_begin != none { self.on_begin(c) }
+        return none
+    }
+    proc ends(code) {
+        alloc c := self.now
+        if c == none or c.state != "runs" { return none }       # Enter, and nothing before it
+        c.state := "ended"
+        c.code := code
+        c.took := clock_ms() - c.at
+        self.mark_row({done: c})
+        self.now := none
+        append(self.commands, c)
+        if length(self.commands) > MOST { self.commands := self.commands[MOST // 10:] }
+        if self.on_command != none { self.on_command(c) }
+        return none
+    }
+    # What stands between the end of the prompt and the caret.
+    proc read(c: Dict): String {
+        alloc s := self.screen
+        alloc p := self.places()[c.id] ?? none
+        if p == none or p.typed < 0 { return "" }
+        alloc a := p.typed - s.gone
+        alloc b := s.base + s.y
+        alloc out := ""
+        for i in a..b + 1 {
+            alloc row := s.lines[i]
+            alloc text := s.row_text(row, i == a ? c.col : 0, i == b ? s.x : s.w)
+            out += (i > a and not row.joins ? "\n" : "") + text
+        }
+        return str.trim(out)
+    }
+    proc unmark(c: Dict) {
+        for row in self.screen.lines {
+            alloc m := row.mark
+            if m == none { continue }
+            alloc left := {}
+            for k, v in m { if v.id != c.id { left[k] := v } }
+            row.mark := length(dict_keys(left)) == 0 ? none : left
+        }
+        return none
+    }
+
+    # --- where they are ---------------------------------------------------------------------------
+
+    # id -> {prompt, typed, output, end}, the numbers of rows, -1 where one is gone.
+    proc places(): Dict {
+        alloc s := self.screen
+        alloc stamp := [s.written, s.gone, s.w, length(s.lines), self.ids]
+        if self.known != none and self.known[0] == stamp { return self.known[1] }
+        alloc out := {}
+        for i, row in s.lines {
+            alloc m := row.mark
+            if m == none { continue }
+            for k, v in m {
+                if not has_key(out, v.id) { out[v.id] := {prompt: -1, typed: -1, output: -1, end: -1} }
+                out[v.id][k == "ran" ? "output" : (k == "done" ? "end" : k)] := s.gone + i
+            }
+        }
+        self.known := [stamp, out]
+        return out
+    }
+    proc place(c: Dict): Dict { return self.places()[c.id] ?? {prompt: -1, typed: -1, output: -1, end: -1} }
+    # All that can be found on the screen, with the one that is there now.
+    proc seen(): List {
+        alloc p := self.places()
+        return [c for c in (self.now == none ? self.commands : [*self.commands, self.now]) if has_key(p, c.id) and p[c.id].prompt >= 0]
+    }
+    # What a command has written.
+    proc output(c: Dict): String {
+        alloc s := self.screen
+        alloc p := self.place(c)
+        if p.output < 0 { return "" }
+        alloc end := p.end < 0 ? s.gone + s.base + s.y : p.end
+        # the row of the next prompt is not a part of it, unless something stands before that
+        alloc rows := []
+        for n in p.output..end { append(rows, n - s.gone) }
+        if length(rows) == 0 { return "" }
+        return s.text_of(rows[0], rows[-1])
+    }
+    # The command that a row belongs to: its prompt, what was typed or its output.
+    proc at_row(n: Int) {
+        alloc found := none
+        for c in self.seen() {
+            alloc p := self.place(c)
+            if p.prompt <= n and (p.end < 0 or n < p.end or p.end == p.prompt) { found := c }
+        }
+        return found
+    }
+    # The folder that a row's names are meant from: that of the command it belongs to.
+    proc dir_at(n: Int): String {
+        alloc c := self.at_row(n)
+        return c == none or c.dir == "" ? self.dir : c.dir
+    }
+}
+
+# \xAB is a byte, \\ is one \.
+proc unescaped(s: String): String {
+    if str_find(s, "\\") < 0 { return s }
+    alloc b := string_bytes(s)
+    alloc out := []
+    alloc i := 0
+    proc digit(c) { return c >= 48 and c <= 57 ? c - 48 : ((c | 32) >= 97 and (c | 32) <= 102 ? (c | 32) - 87 : -1) }
+    loop i < length(b) {
+        if b[i] == 92 and i + 1 < length(b) {
+            if b[i + 1] == 92 {
+                append(out, 92)
+                i += 2
+                continue
+            }
+            if (b[i + 1] | 32) == 120 and i + 3 < length(b) and digit(b[i + 2]) >= 0 and digit(b[i + 3]) >= 0 {
+                append(out, digit(b[i + 2]) * 16 + digit(b[i + 3]))
+                i += 4
+                continue
+            }
+        }
+        append(out, b[i])
+        i += 1
+    }
+    return bytes_to_string(to_bytes(out))
+}

@@ -1,0 +1,794 @@
+;;;omg
+
+# tools/code/term/terminal.omg
+#
+# One terminal of the workbench: a program with what it has written, its name, its icon, the marks of its commands and the links in its text. It
+# lives in a pane (panel.omg), wherever that is shown: `wb.terminals` (terminals.omg) has them all.
+#
+#     t.send("make", true)          # type something, with Enter
+#     t.show(true)                  # bring it into sight, with the keyboard
+#     t.on_data := proc(bytes) {}   # what the program writes, before it is drawn
+#     t.on_end := proc(code) {}
+#     t.kill()
+
+import "std/path" as path
+import "std/str" as str
+import "std/time" as time
+import "../../ui/core.omg" as core
+import "../../ui/menus.omg" as ui_menus
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../editor/options.omg" as editor_options
+import "../work/look.omg" as look
+import "integration.omg" as integration
+import "links.omg" as links
+import "options.omg" as options
+import "profiles.omg" as profiles
+import "program.omg" as program
+import "replay.omg" as replay
+import "screen.omg" as screen
+import "view.omg" as view
+
+alloc T := options.T
+alloc EARLY := 500                     # ms: a program that ends before that with an error has not really started
+alloc ids := [0]
+
+# A line that the editor itself writes into a terminal, as VS Code has them.
+proc words(text: String, loud: Bool): String { return f"\x1b[0m\x1b[7m * \x1b[0{loud ? ";104" : ""}m {text} \x1b[0m\r\n" }
+
+class Terminal {
+    alloc id := 0                      # first: objects are compared by their fields
+    alloc given := ""                  # a name from the user or from whoever made it
+    alloc given_icon := none
+    alloc given_color := none
+    alloc process := ""                # the name of the program that runs in it
+    alloc label := ""                  # what the list shows
+    alloc detail := ""                 # and in grey behind it
+    alloc program := none              # see program.omg; none before it has started and after its end
+    alloc state := "new"               # "new", "runs", "ended"
+    alloc code := none
+    alloc group := none                # its group in the panel, or
+    alloc page := none                 # its page among the editors
+    alloc pane := none
+    alloc began := 0
+    alloc touched := false             # the user has typed something
+    alloc killed := false
+    alloc on_data := none
+    alloc on_end := none               # proc(code)
+    alloc waits := ""                  # after the end: it stays until a key is pressed, or for good
+    alloc signs := []                  # [{id, icon, color, tip, spin, weight}, ...]: the state of a task, a bell
+    alloc zoom := 0
+    alloc env := {}
+    alloc kids := []                   # names of the programs that run in it
+
+    # how: {name, argv | profile, dir, env, icon, color, plain (the shell without our script), task: its name, on_end, on_data, before: what stands there
+    # already, stays: true | "key" (it does not go when the program ends), title: a template of its own, hidden, twin}
+    proc init(all, how: Dict) {
+        ids[0] += 1
+        self.id := ids[0]
+        self.all := all
+        self.wb := all.wb
+        self.how := how
+        self.given := how.name ?? ""
+        self.on_end := how.on_end ?? none
+        self.on_data := how.on_data ?? none
+        self.on_change := event.Event()
+        self.profile := how.profile ?? none
+        if self.profile == none and not has_key(how, "argv") { self.profile := profiles.usual(self.wb) }
+        self.kind := ""
+        self.first_dir := profiles.folder(self.wb, how.dir ?? "")
+        self.dir := self.first_dir
+        self.view := view.View(proc(text) { self.typed(text) })
+        self.marks := integration.Integration(self.view.screen)
+        self.join()
+        self.follow_settings()
+        if (how.before ?? "") != "" { self.view.feed(string_bytes(how.before)) }
+        self.name_it()
+    }
+    # The hooks of the widget, the screen and the shell.
+    proc join() {
+        alloc v := self.view
+        alloc s := v.screen
+        alloc i := self.marks
+        v.context := {terminalFocus: true, terminalFocusInAny: true, terminalTextSelected: false, terminalTextSelectedInFocused: false, terminalAltBufferActive: false}
+        v.on_size := proc(rows, columns) {
+            self.all.size := [rows, columns]
+            if self.state == "new" { return self.start() }
+            if self.program != none { self.program.size(rows, columns) }
+            return none
+        }
+        v.on_change := proc() { self.seen() }
+        v.on_selection := proc() {
+            alloc any := v.sel != none
+            if v.context.terminalTextSelected != any {
+                v.context.terminalTextSelected := any
+                v.context.terminalTextSelectedInFocused := any
+                if self.all.active is Terminal and self.all.active.id == self.id { self.wb.context.set("terminalTextSelected", any) }
+                self.wb.context.on_change.fire("terminalTextSelected")
+            }
+        }
+        v.on_focus := proc(yes) { if yes { self.all.use(self) } else { self.all.left(self) } }
+        v.on_key := proc(name, held) { return self.key(name, held) }
+        v.keeps_key := proc(command, name, held, chord) { return self.state == "runs" and self.all.skip.is_for_shell(command, name, held, chord, s) }
+        v.on_paste := proc(text, fn) { return self.all.ask_paste(self, text, fn) }
+        v.on_drop := proc(load) { return self.all.drop(self, load) }
+        v.on_zoom := proc(by) { return self.set_zoom(self.zoom + by) }
+        v.link_at := proc(row, column) { return self.link_at(row, column) }
+        v.sign_of := proc(row) { return self.sign_of(row) }
+        v.guide_of := proc(row) { return self.guide_of(row) }
+        v.sticky := proc(top) { return self.sticky(top) }
+        v.marks := proc() { return self.ruler() }
+        v.menu_items := proc() { return self.wb.menus.items(self.page == none ? "TerminalInstanceContext" : "TerminalEditorInstanceContext", {}, self) }
+        s.on_osc := proc(number, text) { return self.heard_osc(number, text) }
+        s.on_side := proc() {
+            v.context.terminalAltBufferActive := s.side == 1
+            self.wb.context.on_change.fire("terminalAltBufferActive")
+        }
+        i.home := profiles.home()
+        i.on_dir := proc(d) {
+            self.dir := d
+            self.all.past.went(d)
+            self.name_it()
+        }
+        i.on_begin := proc(c) { self.name_it() }
+        i.on_command := proc(c) {
+            self.all.past.ran(c, self.kind)
+            self.name_it()
+            links.forget()
+            self.all.on_command.fire({terminal: self, command: c})
+        }
+        i.on_speaks := proc() { self.all.tell_context() }
+        i.on_progress := proc() { self.show_progress() }
+        return none
+    }
+    proc setting(id: String) { return self.wb.settings.get(T + id) }
+    # What the settings say about looks and manners.
+    proc follow_settings() {
+        alloc get := self.setting
+        alloc font := get("fontFamily") ?? ""
+        alloc keys := {}
+        alloc size := util.between(floor((get("fontSize") ?? 14) + self.zoom), 6, 100)
+        alloc weight := get("fontWeightBold")
+        alloc multi := self.wb.settings.get("editor.multiCursorModifier")
+        self.view.use({
+            font: font == "" ? self.wb.settings.get("editor.fontFamily") ?? "monospace" : font, size: size, line_height: get("lineHeight"), letter_spacing: get("letterSpacing"),
+            bold: not (weight == "normal" or type_of(weight) == 2 and weight < 600), caret: get("cursorStyle"), caret_idle: get("cursorStyleInactive"), caret_blinks: get("cursorBlinking"),
+            caret_width: get("cursorWidth"), blinks: get("textBlinking"), contrast: get("minimumContrastRatio"), bright: get("drawBoldTextInBrightColors"),
+            ground: self.page == none ? "panel.background" : "editor.background", wheel: get("mouseWheelScrollSensitivity"), fast: get("fastScrollSensitivity"), smooth: get("smoothScrolling"),
+            separators: get("wordSeparators"), copies: get("copyOnSelection"), right: get("rightClickBehavior"), middle: get("middleClickBehavior"),
+            alt_moves: get("altClickMovesCursor") and multi != "ctrlCmd", link_key: multi == "ctrlCmd" ? core.ALT : (util.MAC ? 8 : core.CTRL),
+            glyphs: get("customGlyphs"), fits: get("rescaleOverlappingGlyphs"), marks: get("shellIntegration.decorationsEnabled"), zooms: get("mouseWheelZoom")
+        })
+        alloc s := self.view.screen
+        s.set_scrollback(util.most(0, floor(get("scrollback") ?? 1000)))
+        s.kitty_allowed := get("enableKittyKeyboardProtocol")
+        self.view.says_size := get("resizeDimensionsOverlay.enabled")
+        return none
+    }
+    proc set_zoom(n) {
+        self.zoom := n
+        self.follow_settings()
+        return none
+    }
+
+    # --- the program ------------------------------------------------------------------------------
+
+    proc start() {
+        if self.state == "runs" { return none }
+        alloc s := self.view.screen
+        self.state := "runs"
+        self.code := none
+        self.killed := false
+        self.began := clock_ms()
+        alloc plan := none
+        if self.profile != none {
+            plan := profiles.launch(self.wb, self.profile, {folder: self.how.folder ?? "", env: self.how.env ?? {}, plain: self.how.plain ?? false})
+        } else {
+            alloc env := profiles.base_env(self.wb)
+            for k, v in {**(self.setting("env." + options.OWN) ?? {}), **(self.how.env ?? {})} { env[k] := v == none ? none : "" + v }
+            plan := {argv: self.how.argv, env: env, kind: "", nonce: "", wrong: ""}
+        }
+        self.kind := plan.kind
+        self.marks.nonce := plan.nonce
+        self.argv := plan.argv
+        self.env := plan.env
+        self.process := profiles.bare(plan.argv[0])
+        # what follows is of another program: what it asks for is over
+        if plan.wrong != "" { return self.failed(plan.wrong) }
+        try {
+            self.program := program.Program(self.wb.win, plan.argv, {rows: s.h, columns: s.w, dir: self.first_dir, env: plan.env}, {
+                hear: proc(b) { self.heard(b) }, ended: proc(code) { self.ended(code) }, quiet: proc() { self.look() }
+            })
+        } except e {
+            return self.failed(str.replace("" + e, "ValueError: ", ""))
+        }
+        s.answer := proc(text) { if self.program != none { self.program.send(text) } }
+        self.name_it()
+        return none
+    }
+    # It could not even be started.
+    proc failed(why: String) {
+        self.program := none
+        self.state := "ended"
+        self.code := 127
+        alloc text := f"The terminal could not be started: {why}"
+        self.wb.notify.error(text, [{title: "Open Settings", run: proc() { self.wb.commands.run("workbench.action.terminal.openSettings", none) }}])
+        self.view.feed(string_bytes("\x1b[31m" + text + "\x1b[0m\r\n"))
+        self.view.screen.caret_shown := false
+        self.view.refresh()
+        alloc fn := self.on_end
+        if fn != none { fn(127) }
+        return self.on_change.fire(self)
+    }
+    proc heard(b) {
+        if self.on_data != none {
+            alloc fn := self.on_data
+            fn(b)
+        }
+        alloc bells := self.view.screen.bells
+        self.view.feed(b)
+        if self.view.screen.bells != bells { self.ring() }
+        self.view.refresh()
+        alloc replies := self.setting("autoReplies") ?? {}
+        if length(dict_keys(replies)) > 0 { self.reply(replies) }
+        return none
+    }
+    # Questions that are always answered the same: when the line of the caret ends with one.
+    alloc replied := [-1, ""]
+    proc reply(all: Dict) {
+        alloc s := self.view.screen
+        alloc n := s.gone + s.base + s.y
+        alloc line := s.row_text(s.row(s.y), 0, s.w)
+        for question, answer in all {
+            if question == "" or type_of(answer) != 4 or str_find(line, question) < 0 or self.replied == [n, question] { continue }
+            self.replied := [n, question]
+            self.program.send(str.replace_all(str.replace_all(answer, "\\r", "\r"), "\\n", "\n"))
+        }
+        return none
+    }
+    # What the user types.
+    proc typed(text: String) {
+        self.touched := true
+        if self.state == "ended" {
+            if self.waits == "key" { self.wb.win.after(0, proc() { self.close() }) }
+            return none
+        }
+        if self.program != none { self.program.send(text) }
+        return none
+    }
+    # Send a text, as if it was typed; with `enter`, it is run.
+    proc send(text: String, enter: Bool) {
+        if self.state == "new" { self.start() }
+        if self.program == none { return none }
+        # several lines are one command for a shell that can tell what is pasted
+        alloc s := self.view.screen
+        alloc out := str.replace_all(str.replace_all(text, "\r\n", "\n"), "\n", "\r")
+        if s.brackets_paste and str_find(out, "\r") >= 0 and enter { out := "\x1b[200~" + out + "\x1b[201~" }
+        if enter and (length(out) == 0 or out[-1] != "\r") { out += "\r" }
+        self.view.to_end()
+        return self.program.send(out)
+    }
+    proc text(): String { return self.view.screen.text_all() }
+    proc ended(code: Int) {
+        self.code := code
+        self.state := "ended"
+        alloc early := clock_ms() - self.began < EARLY
+        self.program := none
+        self.kids := []
+        alloc s := self.view.screen
+        if self.marks.now != none and self.marks.now.state == "runs" { self.marks.ends(code) }
+        s.feed(string_bytes(s.side == 1 ? "\x1b[?1049l\x1b[0m" : "\x1b[0m"))
+        alloc fn := self.on_end
+        if fn != none { fn(code) }
+        if self.killed { return none }
+        if self.waits != "" or (self.how.stays ?? false) != false {
+            if self.waits == "" { self.waits := self.how.stays == "key" ? "key" : "stays" }
+            alloc text := self.says_end(code)
+            if s.x > 0 { self.view.feed(string_bytes("\r\n")) }
+            self.view.feed(string_bytes(text + "\x1b[?25l"))
+            self.view.refresh()
+            self.name_it()
+            return self.on_change.fire(self)
+        }
+        if code != 0 and (early or self.setting("showExitAlert")) {
+            alloc line := shown_argv(self.argv)
+            self.wb.notify.error(early ? f"The terminal's program \"{line}\" could not run (exit code {code})." : f"The terminal's program \"{line}\" ended with the exit code {code}.", [])
+        }
+        return self.all.remove(self)
+    }
+    # The last line of a terminal that stays.
+    proc says_end(code: Int): String {
+        if has_key(self.how, "says_end") {
+            alloc fn := self.how.says_end
+            return fn(code)
+        }
+        return words(self.waits == "key" ? "Press any key to close the terminal." : f"The program has ended with the exit code {code}.", false)
+    }
+    # The same once more, in the same place.
+    proc restart(how: Dict) {
+        self.how := {**self.how, **how}
+        if has_key(how, "on_end") { self.on_end := how.on_end }
+        if has_key(how, "on_data") { self.on_data := how.on_data }
+        self.on_end_later := none
+        alloc go := proc() {
+            alloc s := self.view.screen
+            s.feed(string_bytes("\x1bc"))
+            s.forget_all()
+            self.marks.commands := []
+            self.marks.now := none
+            self.waits := ""
+            self.state := "new"
+            self.first_dir := profiles.folder(self.wb, self.how.dir ?? "")
+            if (self.how.before ?? "") != "" { self.view.feed(string_bytes(self.how.before)) }
+            self.start()
+            self.view.changed()
+            self.view.refresh()
+        }
+        if self.program == none { return go() }
+        # the new one begins when the old one is gone
+        self.killed := true
+        self.on_end := proc(code) { self.wb.win.after(0, proc() {
+            self.on_end := self.how.on_end ?? none
+            go()
+        }) }
+        return self.program.end()
+    }
+    # Its program ends, and it goes.
+    proc kill() {
+        self.killed := true
+        if self.program != none { self.program.end() }
+        return self.all.remove(self)
+    }
+    proc close() { return self.kill() }
+    # The window goes.
+    proc leave() {
+        self.killed := true
+        self.on_end := none
+        if self.program != none { self.program.leave() }
+        return none
+    }
+
+    # --- names ------------------------------------------------------------------------------------
+
+    # A moment after it was busy: which program is it now, and where?
+    proc look() {
+        if self.program == none { return none }
+        program.find_name(self.wb.win, self.program, proc(name) {
+            if name != self.process {
+                self.process := name
+                self.name_it()
+            }
+        })
+        program.find_children(self.wb.win, self.program, proc(names) {
+            if names != self.kids {
+                self.kids := names
+                self.on_change.fire(self)
+            }
+        })
+        # a shell that says nothing about itself
+        if not self.marks.speaks { program.find_dir(self.wb.win, self.program.pid, proc(d) {
+            if d != "" and d != self.dir {
+                self.dir := d
+                self.name_it()
+            }
+        }) }
+        return none
+    }
+    proc heard_osc(number, text): Bool {
+        if number in [0, 1, 2] {
+            self.wb.win.after(0, proc() { self.name_it() })
+            return false
+        }
+        return self.marks.hear(number, text)
+    }
+    # What the words of the settings "tabs.title" and "tabs.description" stand for.
+    proc parts(): Dict {
+        alloc folder := length(self.wb.folders) > 0 ? self.wb.folders[0] : ""
+        alloc c := self.marks.now
+        alloc p := self.marks.progress
+        return {
+            cwd: self.dir, cwdFolder: self.dir != "" and (length(self.wb.folders) > 1 or self.dir != folder) and folder != "" ? path.basename(self.dir) : "",
+            workspaceFolder: folder == "" ? "" : path.basename(folder), workspaceFolderName: folder == "" ? "" : path.basename(folder), local: "", host: "",
+            process: self.process, sequence: self.view.screen.title, task: has_key(self.how, "task") ? "Task" : "", shellType: self.kind,
+            shellCommand: c != none and c.state == "runs" ? c.text : "", shellPromptInput: c != none and c.state == "runs" ? c.text : "",
+            progress: p == none ? "" : f"{p[1]}%"
+        }
+    }
+    proc name_it() {
+        alloc between := self.setting("tabs.separator") ?? " - "
+        alloc parts := self.parts()
+        alloc title := self.given
+        if title == "" { title := filled(self.how.title ?? self.setting("tabs.title") ?? "${process}", parts, between) }
+        if title == "" { title := self.process }
+        if title == "" { title := "Terminal" }
+        alloc detail := filled(self.setting("tabs.description") ?? "", parts, between)
+        if title == self.label and detail == self.detail { return none }
+        self.label := title
+        self.detail := detail
+        self.view.name := f"Terminal {self.all.number_of(self)}, {title}"
+        return self.on_change.fire(self)
+    }
+    proc rename(name: String) {
+        self.given := str.trim(name)
+        return self.name_it()
+    }
+    proc icon(): String | Dict {
+        if self.given_icon != none { return self.given_icon }
+        alloc i := self.how.icon ?? ""
+        if i == "" and self.profile != none { i := self.profile.icon }
+        return i == "" ? self.setting("tabs.defaultIcon") ?? "terminal" : i
+    }
+    # The name of a colour of the theme, or "".
+    proc color(): String {
+        if self.given_color != none { return self.given_color }
+        alloc c := self.how.color ?? ""
+        if c == "" and self.profile != none { c := self.profile.color }
+        return c == "" ? self.setting("tabs.defaultColor") ?? "" : c
+    }
+    # Its colour as a number, or `usual`.
+    proc ink(usual: Int): Int {
+        alloc c := self.color()
+        return c != "" and has_key(look.c, c) ? look.c[c] : usual
+    }
+    proc set_look(icon, color) {
+        if icon != none { self.given_icon := icon }
+        if color != none { self.given_color := color }
+        return self.on_change.fire(self)
+    }
+    # A sign at the end of its row in the list: what a task does, a bell. With `icon` none, the sign is taken away.
+    proc sign(id: String, how: Dict?) {
+        self.signs := [s for s in self.signs if s.id != id]
+        if how != none { append(self.signs, {id: id, icon: "", color: "", tip: "", spin: false, weight: 1, **how}) }
+        return self.on_change.fire(self)
+    }
+    proc main_sign() {
+        alloc best := none
+        for s in self.signs { if best == none or s.weight >= best.weight { best := s } }
+        return best
+    }
+    proc ring() {
+        self.all.on_bell.fire(self)
+        if not self.setting("enableVisualBell") { return none }
+        self.sign("bell", {icon: "bell", tip: "Bell", weight: 0})
+        self.wb.win.after(util.most(0, floor(self.setting("bellDuration"))), proc() { self.sign("bell", none) })
+        return none
+    }
+    proc show_progress() {
+        alloc p := self.marks.progress
+        self.sign("progress", p == none ? none : {icon: p[0] == 2 ? "error" : (p[0] == 4 ? "warning" : "loading"), spin: p[0] in [1, 3], tip: p[0] == 3 ? "The program is busy" : f"{p[1]}%", weight: 2})
+        return self.name_it()
+    }
+    # Something runs in it that would be lost: not the shell itself.
+    proc is_busy(): Bool {
+        if self.program == none { return false }
+        if self.profile == none { return true }
+        alloc passed := self.setting("ignoreProcessNames") ?? []
+        for k in self.kids { if k not in passed and k != "" { return true } }
+        return false
+    }
+    proc show(focus: Bool) { return self.all.show(self, focus) }
+
+    # --- what is seen ---------------------------------------------------------------------------------
+
+    proc seen() {
+        return self.pane == none ? none : self.pane.seen()
+    }
+    proc key(name: String, held: Int): Bool {
+        if self.state == "ended" and self.waits == "key" and name not in ["shift", "ctrl", "alt", "meta"] {
+            self.typed("")
+            return true
+        }
+        return self.all.key(self, name, held)
+    }
+
+    # --- links ---------------------------------------------------------------------------------------------
+
+    alloc links_of := none             # [first row, text, links] of the line that was asked for last
+
+    # The links of the line that the row n belongs to: [{parts, tip, open, ...}, ...].
+    proc links_at(n: Int): List {
+        alloc s := self.view.screen
+        alloc i := n - s.gone
+        if i < 0 or i >= length(s.lines) { return [] }
+        alloc [a, b] := s.line_around(i)
+        if b - a > 50 { return [] }
+        # the text, and for each of its letters the cell where it is
+        alloc cells := []
+        alloc letters := []
+        for k in a..b + 1 {
+            alloc row := s.lines[k]
+            alloc end := screen.filled(s.lines, k)
+            for x in 0..end {
+                alloc c := x < length(row.cells) ? row.cells[x] : 0
+                if c == screen.TAIL and screen.is_tail(row.cells, x) { continue }
+                alloc t := s.letters(c)
+                append(letters, t)
+                alloc marks := (c & screen.JOINED) != 0 ? length(s.joined[c & screen.CODE]) : 1
+                for each in 0..marks { append(cells, [k - a, x, (c & screen.WIDE) != 0 ? 2 : 1]) }
+            }
+        }
+        alloc text := list_join(letters, "")
+        alloc key := [s.gone + a, text, self.dir]
+        if self.links_of != none and self.links_of[0] == key { return self.links_of[1] }
+        alloc out := []
+        for l in links.of_line(text, proc(up) {
+            alloc at := a - up
+            return at < 0 ? none : s.row_text(s.lines[at], 0, s.w)
+        }, self.dirs_for(s.gone + a), profiles.home(), util.WINDOWS) {
+            if l.kind != "address" and self.setting("enableFileLinks") == "off" { continue }
+            if l.kind == "address" and uris.scheme(l.target) not in (self.setting("allowedLinkSchemes") ?? []) { continue }
+            append(out, {**l, parts: parts_of(cells, l.from, l.to, s.gone + a)})
+        }
+        self.links_of := [key, out]
+        return out
+    }
+    # Where names in this row are looked for.
+    proc dirs_for(n: Int): List {
+        alloc out := []
+        for d in [self.marks.speaks ? self.marks.dir_at(n) : self.dir, self.dir, self.first_dir, *self.wb.folders] { if d != "" and d not in out { append(out, d) } }
+        return out
+    }
+    proc link_at(row: Int, column: Int) {
+        alloc s := self.view.screen
+        alloc i := row - s.gone
+        if i < 0 or i >= length(s.lines) { return none }
+        # one that the program has made
+        alloc looks := s.lines[i].looks
+        alloc own := column < length(looks) ? s.link_of(looks[column]) : none
+        if own != none and own.uri != "" { return self.told_link({kind: "own", target: own.uri, parts: self.same_link(i, column, own)}) }
+        for l in self.links_at(row) { for p in l.parts { if p[0] == row and column >= p[1] and column < p[2] { return self.told_link(l) } } }
+        return none
+    }
+    # The cells beside each other with the same link of a program, also in the rows that belong together.
+    proc same_link(i: Int, column: Int, own): List {
+        alloc s := self.view.screen
+        alloc out := []
+        alloc [a, b] := s.line_around(i)
+        for k in a..b + 1 {
+            alloc looks := s.lines[k].looks
+            alloc from := -1
+            for x in 0..length(looks) + 1 {
+                alloc l := x < length(looks) ? s.link_of(looks[x]) : none
+                alloc on := l != none and l.uri == own.uri and (l.id ?? "") == (own.id ?? "")
+                if on and from < 0 { from := x }
+                if not on and from >= 0 {
+                    append(out, [s.gone + k, from, x])
+                    from := -1
+                }
+            }
+        }
+        return out
+    }
+    proc told_link(l: Dict): Dict {
+        alloc key := self.view.how.link_key == core.ALT ? "Alt" : (util.MAC ? "Cmd" : "Ctrl")
+        alloc what := l.kind == "file" ? "Open file in editor" : (l.kind == "folder" ? (self.in_folders(l.target) ? "Show folder in the explorer" : "Open folder in a new window") : "Follow link")
+        return {parts: l.parts, tip: self.setting("showLinkHover") ? f"{what} ({key} + click)" : "", open: proc() { return self.open_link(l) }, link: l}
+    }
+    proc in_folders(p: String): Bool {
+        for f in self.wb.folders { if p == f or str.starts_with(p, f + "/") { return true } }
+        return false
+    }
+    proc open_link(l: Dict) {
+        alloc wb := self.wb
+        if l.kind == "own" and uris.scheme(l.target) == "file" {
+            # file://host/path#12
+            alloc rest := l.target[7:]
+            alloc slash := str_find(rest, "/")
+            alloc p := links.unescaped(slash < 0 ? rest : rest[slash:])
+            alloc hash := str.last_index_of(p, "#")
+            alloc row := 0
+            if hash > 0 and not file_exists(p) {
+                row := str.to_int(str.replace(str.split(p[hash + 1:], ",")[0], "L", ""), 0)
+                p := p[:hash]
+            }
+            return self.open_link({kind: is_dir(p) ? "folder" : "file", target: p, row: row, col: 0, row_end: 0, col_end: 0})
+        }
+        if l.kind in ["address", "own"] {
+            if uris.scheme(l.target) not in (self.setting("allowedLinkSchemes") ?? []) {
+                wb.notify.warn(f"Links that begin with \"{uris.scheme(l.target)}:\" are not opened from a terminal. The setting \"terminal.integrated.allowedLinkSchemes\" says which are.", [])
+                return none
+            }
+            return wb.commands.run("vscode.open", [l.target])
+        }
+        if l.kind == "folder" {
+            if self.in_folders(l.target) and wb.commands.has("revealInExplorer") { return wb.commands.run("revealInExplorer", uris.of_path(l.target)) }
+            return wb.commands.run("vscode.openFolder", [uris.of_path(l.target), {forceNewWindow: true}])
+        }
+        alloc how := {}
+        if l.row > 0 {
+            alloc [r, c] := [l.row - 1, util.most(0, l.col - 1)]
+            how.selection := l.row_end > 0 ? [r, c, l.row_end - 1, util.most(0, l.col_end - 1)] : [r, c, r, l.col_end > 0 ? l.col_end - 1 : c]
+        }
+        return wb.editors.open(uris.of_path(l.target), how)
+    }
+
+    # --- commands ----------------------------------------------------------------------------------------------
+
+    # What stands left of a row.
+    proc sign_of(row) {
+        alloc m := row.mark
+        if m == none or not has_key(m, "prompt") and not has_key(m, "ran") { return none }
+        alloc how := self.setting("shellIntegration.decorationsEnabled")
+        if how not in ["both", "gutter"] { return none }
+        alloc c := m.prompt ?? m.ran
+        if has_key(m, "ran") and not has_key(m, "prompt") and self.marks.place(c).prompt >= 0 { return none }
+        if c.state == "typed" { return {icon: "circle-outline", color: "terminalCommandDecoration.defaultBackground", tip: "", menu: none} }
+        if c.state == "runs" { return {icon: "circle-outline", color: "terminalCommandDecoration.defaultBackground", tip: "The command runs since " + time_of(c.when), menu: proc() { return self.command_menu(c) }} }
+        alloc bad := c.code != none and c.code != 0
+        alloc tip := c.code == none ? "" : f"The command ended with the exit code {c.code}"
+        tip += (tip == "" ? "The command took " : ", after ") + long_of(c.took) + f" ({time_of(c.when)})"
+        return {icon: bad ? "error-small" : "circle-filled", color: bad ? "terminalCommandDecoration.errorBackground" : "terminalCommandDecoration.successBackground", tip: tip, menu: proc() { return self.command_menu(c) }}
+    }
+    proc command_menu(c): List {
+        alloc wb := self.wb
+        proc copy(text) { return proc() { wb.win.copy(text) } }
+        alloc out := []
+        alloc ended := c.state == "ended"
+        if c.text != "" and self.state == "runs" { append(out, ui_menus.item("Rerun Command", "", proc() { self.rerun(c) })) }
+        if c.text != "" { append(out, ui_menus.item("Copy Command", "", copy(c.text))) }
+        if ended {
+            append(out, ui_menus.item("Copy Command and Output", "", proc() { wb.win.copy(c.text + "\n" + self.marks.output(c)) }))
+            append(out, ui_menus.item("Copy Output", "", proc() { wb.win.copy(self.marks.output(c)) }))
+            append(out, ui_menus.line())
+            append(out, ui_menus.item("Open Output in an Editor", "", proc() { self.open_text(self.marks.output(c)) }))
+            append(out, ui_menus.item("Select Output", "", proc() { self.select_output(c) }))
+        }
+        if length(out) > 0 { append(out, ui_menus.line()) }
+        append(out, ui_menus.item("Toggle Visibility of Marks", "", proc() { wb.settings.set(T + "shellIntegration.decorationsEnabled", self.setting("shellIntegration.decorationsEnabled") == "never" ? "both" : "never", "user", "") }))
+        return out
+    }
+    proc rerun(c) {
+        # one that the program behind the terminal could have made up is shown first
+        if c.trusted or c.text == "" { return self.send(c.text, true) }
+        return self.wb.ask("Do you want to run this command?", c.text, ["Run"], proc(title) { if title != none { self.send(c.text, true) } })
+    }
+    proc open_text(text: String) {
+        alloc m := self.wb.files.untitled(text, "plaintext")
+        return self.wb.editors.open(m.uri, {})
+    }
+    proc select_output(c) {
+        alloc p := self.marks.place(c)
+        if p.output < 0 or p.end <= p.output { return none }
+        self.view.choose([p.output, 0], [p.end - 1, self.view.screen.w], false)
+        return self.view.reveal_row(p.output)
+    }
+    proc guide_of(n: Int) {
+        if not self.setting("shellIntegration.showCommandGuide") or not self.marks.speaks { return none }
+        alloc c := self.marks.at_row(n)
+        if c == none or c.state == "typed" { return none }
+        alloc p := self.marks.place(c)
+        alloc s := self.view.screen
+        alloc end := p.end < 0 ? s.gone + s.base + s.y : p.end - 1
+        return end <= p.prompt ? none : [p.prompt, end]
+    }
+    # The command whose output is at the top, when its own line is above that.
+    proc sticky(top: Int) {
+        if not self.setting("stickyScroll.enabled") or not self.marks.speaks or self.view.screen.side == 1 { return none }
+        alloc c := self.marks.at_row(top)
+        if c == none or c.state == "typed" { return none }
+        alloc p := self.marks.place(c)
+        alloc s := self.view.screen
+        if p.output < 0 { return none }
+        alloc from := p.typed >= 0 ? p.typed : p.prompt
+        if top <= from or c.text == "" { return none }
+        alloc first := str.split(str.trim(c.text), " ")[0]
+        if first in (self.setting("stickyScroll.ignoredCommands") ?? []) { return none }
+        alloc most := util.most(1, util.least(self.setting("stickyScroll.maxLineCount") ?? 5, s.h * 2 // 5))
+        alloc rows := []
+        for n in from..util.most(from + 1, p.output) { if length(rows) < most and n - s.gone >= 0 and n - s.gone < length(s.lines) { append(rows, n) } }
+        # not over a command that has already come so far
+        if p.end >= 0 and top + length(rows) > p.end { return none }
+        return {rows: rows, go: proc() { self.view.roll_to(from - s.gone) }}
+    }
+    # The marks in the scroll bar.
+    proc ruler(): List {
+        alloc out := []
+        alloc how := self.setting("shellIntegration.decorationsEnabled")
+        if how in ["both", "overviewRuler"] and self.marks.speaks {
+            alloc places := self.marks.places()
+            for c in self.marks.commands {
+                alloc p := places[c.id] ?? none
+                if p == none or p.prompt < 0 { continue }
+                append(out, [p.prompt, look.c[c.code != none and c.code != 0 ? "terminalCommandDecoration.errorBackground" : "terminalCommandDecoration.successBackground"], "left"])
+            }
+        }
+        for n, list in self.view.found { append(out, [n, look.c["terminalOverviewRuler.findMatchForeground"], "right"]) }
+        return out
+    }
+    # To the command before (-1) or behind (1) the one at the top or in use.
+    proc jump(by: Int, select: Bool) {
+        alloc v := self.view
+        alloc s := v.screen
+        alloc now := self.at_command == none ? s.gone + s.base + s.y : self.at_command
+        alloc rows := []
+        for c in self.marks.seen() { append(rows, self.marks.place(c).prompt) }
+        if length(rows) == 0 {
+            # a shell that does not tell: from one empty line to the next, so to say a page
+            return v.roll(by * util.most(1, s.h - 1))
+        }
+        alloc to := none
+        for r in rows { if by < 0 and r < now { to := r } }
+        if by > 0 { for r2 in rows[::-1] { if r2 > now { to := r2 } } }
+        if to == none {
+            if by > 0 {
+                self.at_command := none
+                v.to_end()
+            }
+            return none
+        }
+        if select {
+            alloc start := self.select_from == none ? now : self.select_from
+            self.select_from := start
+            v.choose([util.least(start, to), 0], [util.most(start, to), 0], false)
+        }
+        self.at_command := to
+        v.roll_to(to - s.gone - s.h // 4)
+        v.flash(to)
+        return none
+    }
+    alloc at_command := none
+    alloc select_from := none
+    # The user goes on at the end.
+    proc forget_place() {
+        self.at_command := none
+        self.select_from := none
+        return none
+    }
+
+    # --- after a restart ----------------------------------------------------------------------------------------------
+
+    proc state_now(): Dict {
+        alloc most := self.setting("persistentSessionScrollback") ?? 100
+        return {
+            text: replay.of_screen(self.view.screen, util.most(0, floor(most))), dir: self.dir, name: self.given, icon: self.given_icon ?? self.how.icon ?? "", color: self.given_color ?? self.how.color ?? "",
+            profile: self.profile, zoom: self.zoom
+        }
+    }
+}
+
+# The cells of the letters from `from` up to `to`, as [row, from cell, to cell].
+proc parts_of(cells: List, from: Int, to: Int, first: Int): List {
+    alloc out := []
+    for i in from..util.least(to, length(cells)) {
+        alloc [r, x, w] := cells[i]
+        if length(out) > 0 and out[-1][0] == first + r { out[-1][2] := x + w } else { append(out, [first + r, x, x + w]) }
+    }
+    return out
+}
+# A template with its words; `${separator}` is there only between two that say something.
+proc filled(text: String, parts: Dict, between: String): String {
+    alloc pieces := []                 # [is a separator, text]
+    alloc at := 0
+    alloc n := length(text)
+    loop at < n {
+        alloc rest := text[at:]
+        alloc from := str_find(rest, "${")
+        alloc to := from < 0 ? -1 : str_find(rest[from:], "}")
+        if to < 0 {
+            append(pieces, [false, rest])
+            break
+        }
+        if from > 0 { append(pieces, [false, rest[:from]]) }
+        alloc word := rest[from + 2:from + to]
+        if word == "separator" { append(pieces, [true, between]) } elif has_key(parts, word) { append(pieces, [false, parts[word]]) } else { append(pieces, [false, rest[from:from + to + 1]]) }
+        at += from + to + 1
+    }
+    alloc out := ""
+    alloc wants := false
+    for p in pieces {
+        if p[0] { wants := out != "" } elif str.trim(p[1]) != "" {
+            out += (wants ? between : "") + p[1]
+            wants := false
+        }
+    }
+    return str.trim(str.replace_all(str.replace_all(out, "\n", " "), "\t", " "))
+}
+proc shown_argv(argv: List): String { return str.join([str_find(a, " ") >= 0 ? f"'{a}'" : a for a in argv], " ") }
+proc long_of(ms: Int): String {
+    if ms < 1000 { return f"{ms} ms" }
+    if ms < 60000 { return f"{ms / 1000:.1} s" }
+    if ms < 3600000 { return f"{ms // 60000} min {ms // 1000 % 60} s" }
+    return f"{ms // 3600000} h {ms // 60000 % 60} min"
+}
+proc time_of(ms: Int): String { return time.format(ms, "%H:%M:%S", "") }

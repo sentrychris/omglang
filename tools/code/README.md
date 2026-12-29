@@ -18,6 +18,21 @@ languages other than OMG it uses what is there, as VS Code does: language server
 `F1` or `Ctrl+Shift+P` has every command by its name, with its key beside it. `Ctrl+P` opens a file by some letters of its
 name. On a Mac `Cmd` stands where `Ctrl` is here, as in VS Code.
 
+## The terminal
+
+`` Ctrl+` `` opens and closes it, `` Ctrl+Shift+` `` makes another one, `Ctrl+Shift+5` splits it. The arrow beside `+` has the shells
+that are installed. A terminal can also stand among the editors ("Create New Terminal in Editor Area").
+
+- A mark stands at each command: blue when it went well, red when not. `Ctrl+Up` and `Ctrl+Down` go from one to the next, a click on a mark copies
+  the output or runs the command again, `Ctrl+Alt+R` has the commands of before. For this bash, zsh, fish and PowerShell read a small script when they start
+  (`terminal.integrated.shellIntegration.enabled`). In a shell that you start yourself:
+  `. "$(omg-code --locate-shell-integration-path bash)"`.
+- `Ctrl` and a click open what looks like a file, with its line, or an address. `Alt` and the mouse select columns.
+- Most keys go to the shell. Those that the editor keeps are in `terminal.integrated.commandsToSkipShell`.
+- After a restart the terminals are there again with their text, and with new shells
+  (`terminal.integrated.enablePersistentSessions`).
+- Not on Windows yet: OMG has no way to a console there.
+
 ## Extensions
 
 `Ctrl+Shift+X` searches [open-vsx.org](https://open-vsx.org), the registry of the Eclipse Foundation, and shows what is

@@ -1,0 +1,547 @@
+;;;omg
+
+# tools/code/term/terminals.omg
+#
+# All terminals of the window, as `wb.terminals`: in the panel, in groups that stand beside each other, among the editors, or hidden.
+#
+#     alloc t := wb.terminals.create({name: "build", argv: ["make"], dir: folder, env: {CC: "clang"}, focus: true})
+#     t.send("text", true)     t.show(true)     t.kill()     t.on_data := proc(bytes) { ... }
+#     wb.terminals.active      # the one that was used last, or none
+#
+# create() takes what terminal.omg says, and: location: "panel" (or what the setting says), "editor" or "hidden"; side: a terminal to stand beside, or
+# true for a group beside the editors; focus; show: false to change nothing that is seen.
+
+import "std/path" as path
+import "std/str" as str
+import "../../draw/canvas.omg" as canvas
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../work/look.omg" as look
+import "keys.omg" as keys
+import "options.omg" as options
+import "panel.omg" as panel
+import "past.omg" as past
+import "profiles.omg" as profiles
+import "skip.omg" as skip
+import "terminal.omg" as terminal
+
+alloc T := options.T
+alloc KEPT := "terminal.kept"
+
+class Terminals {
+    alloc list := []                   # all of them, the oldest first
+    alloc groups := []                 # those in the panel: panel.Group
+    alloc group := none                # the one that is seen
+    alloc active := none
+    alloc size := [24, 80]             # of the last one that was seen: for those that nobody has seen yet
+    alloc view := none                 # the widget in the panel, once somebody looks
+    alloc made := 0
+    alloc quits := false
+    proc init(wb) {
+        self.wb := wb
+        self.on_change := event.Event()        # a terminal, or none when there are more or fewer of them
+        self.on_active := event.Event()
+        self.on_open := event.Event()
+        self.on_close := event.Event()
+        self.on_command := event.Event()       # {terminal, command}: it has ended, see integration.omg
+        self.on_bell := event.Event()
+        self.past := past.Past(wb)
+        self.skip := skip.Skip(wb)
+        self.tell_context()
+    }
+
+    # --- making and ending -----------------------------------------------------------------------------
+
+    # One that is nowhere yet.
+    proc make(how: Dict) {
+        alloc t := terminal.Terminal(self, how)
+        append(self.list, t)
+        t.on_change.on(proc(x) { self.changed(t) })
+        self.on_open.fire(t)
+        return t
+    }
+    proc create(how: Dict) {
+        alloc where := how.location ?? (self.wb.settings.get(T + "defaultLocation") == "editor" ? "editor" : "panel")
+        alloc side := how.side ?? none
+        if side != true and side != false and side != none and not has_key(how, "location") { where := side.page != none ? "editor" : "panel" }
+        alloc t := self.make(how)
+        if where == "hidden" {
+            # it has to run also when nobody looks
+            t.view.screen.resize(self.size[0], self.size[1])
+            t.start()
+            return t
+        }
+        if where == "editor" { self.put_page(t, {side: side != none and side != false, focus: how.focus ?? true, behind: (how.show ?? true) == false}) } else {
+            self.put_group(t, side == true or side == false ? none : side)
+            if how.show ?? true { self.show(t, how.focus ?? true) } else {
+                t.view.screen.resize(self.size[0], self.size[1])
+                t.start()
+            }
+        }
+        return t
+    }
+    proc put_page(t, how: Dict) {
+        t.pane := none
+        alloc page := panel.TerminalPage(self, t)
+        self.wb.editors.open(page, how)
+        self.changed(none)
+        return page
+    }
+    proc put_group(t, beside) {
+        t.page := none
+        panel.Pane(t)
+        t.follow_settings()
+        if beside != none and beside.group != none { beside.group.add(t, beside.group.place_of(beside) + 1) } else {
+            self.made += 1
+            alloc g := panel.Group(self.made)
+            g.add(t, 0)
+            append(self.groups, g)
+        }
+        self.group := t.group
+        return self.changed(none)
+    }
+    # The folder for one that is split from another.
+    proc split_dir(t): String {
+        match self.wb.settings.get(T + "splitCwd") {
+            case "initial" { return t.first_dir }
+            case "inherited" { return t.dir }
+            else { return "" }
+        }
+    }
+    proc split(t, how: Dict) {
+        if t == none { return self.create(how) }
+        alloc more := {dir: self.split_dir(t), **how}
+        if not has_key(more, "profile") and not has_key(more, "argv") { more.profile := t.profile ?? profiles.usual(self.wb) }
+        if t.page != none { return self.create({**more, location: "editor", side: true}) }
+        return self.create({**more, location: "panel", side: t})
+    }
+    # Its program has ended or is being ended: take it from where it is seen.
+    proc remove(t) {
+        if t.id not in [o.id for o in self.list] { return none }
+        self.list := [o for o in self.list if o.id != t.id]
+        alloc had := t.view.win != none and t.view.win.focused != none and self.wb.is_within(t.view.win.focused, t.pane)
+        alloc g := t.group
+        if g != none {
+            alloc i := g.place_of(t)
+            g.take(t)
+            if length(g.list) == 0 {
+                alloc k := self.index_of(g)
+                self.groups := [o for o in self.groups if o.id != g.id]
+                if self.group != none and self.group.id == g.id { self.group := length(self.groups) == 0 ? none : self.groups[util.least(k, length(self.groups) - 1)] }
+            }
+        }
+        alloc page := t.page
+        t.page := none
+        if page != none { self.wb.editors.drop(page) }
+        if self.active is terminal.Terminal and self.active.id == t.id { self.set_active(g != none and self.group != none ? self.group.now() : (length(self.list) == 0 ? none : self.list[-1])) }
+        self.changed(none)
+        self.on_close.fire(t)
+        if self.quits { return none }
+        if g != none and length(self.groups) == 0 {
+            if self.wb.settings.get(T + "hideOnLastClosed") and self.wb.views.is_shown("terminal") { self.wb.layout.show_part("panel", false) }
+        } elif g != none and had { self.wb.win.set_focus(self.group.now().view) }
+        return none
+    }
+    proc page_closed(page) {
+        alloc t := page.terminal
+        t.page := none
+        t.killed := true
+        if t.program != none { t.program.end() }
+        return self.remove(t)
+    }
+    # Several can go at once; ask when something runs in them.
+    proc ask_kill(list: List) {
+        proc go() {
+            for t in list { t.kill() }
+            return none
+        }
+        alloc how := self.wb.settings.get(T + "confirmOnKill")
+        alloc busy := [t for t in list if t.is_busy() and (how == "always" or how == (t.page == none ? "panel" : "editor"))]
+        if length(busy) == 0 { return go() }
+        return self.wb.ask(length(busy) == 1 ? f"Do you want to end what runs in the terminal {busy[0].label}?" : f"Do you want to end what runs in {length(busy)} terminals?", "", ["End"], proc(title) { if title != none { go() } }, {kind: "warning"})
+    }
+
+    # --- which one ------------------------------------------------------------------------------------------
+
+    proc index_of(g): Int {
+        for i, o in self.groups { if o.id == g.id { return i } }
+        return -1
+    }
+    proc group_now() { return self.group }
+    proc number_of(t): Int {
+        for i, o in self.list { if o.id == t.id { return i + 1 } }
+        return length(self.list) + 1
+    }
+    proc set_active(t) {
+        alloc was := self.active
+        self.active := t
+        if (was == none ? 0 : was.id) != (t == none ? 0 : t.id) {
+            if was != none { was.forget_place() }
+            self.tell_context()
+            self.tell_title()
+            self.on_active.fire(t)
+        }
+        return none
+    }
+    # It has the keyboard.
+    proc use(t) {
+        if t.group != none {
+            t.group.at := t.group.place_of(t)
+            if self.view != none { self.view.tabs.fill() }
+        }
+        self.set_active(t)
+        if t.view.screen.tells_focus and t.program != none { }
+        return self.tell_context()
+    }
+    proc left(t) {
+        t.forget_place()
+        return none
+    }
+    # A page among the editors is seen: it counts as the one in use when nothing else is.
+    proc use_later(t) { return self.set_active(t) }
+    # Show another group, without the keyboard.
+    proc turn_to(t) {
+        if t.group == none { return none }
+        alloc other := self.group == none or self.group.id != t.group.id
+        self.group := t.group
+        t.group.at := t.group.place_of(t)
+        self.set_active(t)
+        if other and self.view != none { self.view.fill() }
+        return self.tell_title()
+    }
+    proc show(t, focus: Bool) {
+        if t.page != none {
+            self.wb.editors.open(t.page, {focus: focus, behind: false})
+            return none
+        }
+        # one that was hidden gets a place now
+        if t.group == none { self.put_group(t, none) }
+        self.turn_to(t)
+        self.wb.views.show("terminal", false)
+        if self.view != none and length(self.view.kids) == 0 { self.view.fill() }
+        if focus { self.wb.win.after(0, proc() { if t.view.win != none { self.wb.win.set_focus(t.view) } }) }
+        return none
+    }
+    # The one for commands: that in use, or a new one.
+    proc need() {
+        if self.active != none { return self.active }
+        return self.create({})
+    }
+    proc step(by: Int) {
+        alloc n := length(self.groups)
+        if n == 0 { return none }
+        alloc k := self.group == none ? 0 : (self.index_of(self.group) + by + n) % n
+        return self.show(self.groups[k].now(), true)
+    }
+    proc step_pane(by: Int) {
+        alloc g := self.group
+        if g == none or length(g.list) < 2 { return none }
+        return self.show(g.list[(g.at + by + length(g.list)) % length(g.list)], true)
+    }
+
+    # --- moving them ---------------------------------------------------------------------------------------------
+
+    proc to_editor(t) {
+        if t.page != none { return none }
+        self.leave_group(t)
+        return self.put_page(t, {focus: true})
+    }
+    proc leave_group(t) {
+        alloc g := t.group
+        if g == none { return none }
+        if t.pane != none and t.pane.up != none { self.view.take(t.pane) }
+        t.pane.take(t.view)
+        g.take(t)
+        if length(g.list) == 0 {
+            alloc k := self.index_of(g)
+            self.groups := [o for o in self.groups if o.id != g.id]
+            if self.group != none and self.group.id == g.id { self.group := length(self.groups) == 0 ? none : self.groups[util.least(k, length(self.groups) - 1)] }
+        }
+        return self.view == none ? none : self.view.fill()
+    }
+    proc to_panel(t) {
+        alloc page := t.page
+        if page == none { return none }
+        t.page := none
+        t.pane.take(t.view)
+        page.widget.terminal := t
+        self.wb.editors.drop(page)
+        self.put_group(t, none)
+        return self.show(t, true)
+    }
+    # Dragged in the list: before `to`, or to the end. A group goes as a whole when all of it was taken.
+    proc move(list: List, to) {
+        alloc ids := [t.id for t in list]
+        if to != none and to.id in ids { return none }
+        for t in list { if t.page != none { self.to_panel(t) } }
+        alloc whole := []
+        for g in self.groups { if length([t for t in g.list if t.id in ids]) == length(g.list) { append(whole, g) } }
+        alloc rest := [t for t in list if t.group.id not in [g.id for g in whole]]
+        for t2 in rest {
+            t2.group.take(t2)
+            self.made += 1
+            alloc g2 := panel.Group(self.made)
+            g2.add(t2, 0)
+            append(self.groups, g2)
+            append(whole, g2)
+        }
+        if to != none and length(to.group.list) > 1 {
+            # into the group that it was let go in
+            for g3 in whole {
+                for t3 in g3.list[:] { to.group.add(t3, to.group.place_of(to)) }
+                self.groups := [o for o in self.groups if o.id != g3.id]
+            }
+            self.group := to.group
+        } else {
+            alloc names := [g4.id for g4 in whole]
+            alloc others := [o for o in self.groups if o.id not in names]
+            alloc at := length(others)
+            if to != none { for i, o2 in others { if o2.id == to.group.id { at := i } } }
+            self.groups := [*others[:at], *whole, *others[at:]]
+        }
+        return self.changed(none)
+    }
+    proc join(list: List) {
+        if length(list) < 2 { return none }
+        for t in list { if t.page != none { self.to_panel(t) } }
+        alloc g := list[0].group
+        for t2 in list[1:] {
+            if t2.group.id == g.id { continue }
+            alloc old := t2.group
+            old.take(t2)
+            if length(old.list) == 0 { self.groups := [o for o in self.groups if o.id != old.id] }
+            g.add(t2, length(g.list))
+        }
+        g.at := 0
+        self.group := g
+        self.changed(none)
+        return self.show(list[0], true)
+    }
+    # Each pane of its group gets a group of its own.
+    proc unsplit(t) {
+        alloc g := t.group
+        if g == none or length(g.list) < 2 { return none }
+        alloc at := self.index_of(g)
+        alloc out := []
+        for each in g.list[:] {
+            self.made += 1
+            alloc one := panel.Group(self.made)
+            g.take(each)
+            one.add(each, 0)
+            append(out, one)
+        }
+        self.groups := [*self.groups[:at], *out, *self.groups[at + 1:]]
+        self.group := t.group
+        self.changed(none)
+        return self.show(t, true)
+    }
+
+    # --- telling the others --------------------------------------------------------------------------------------------
+
+    proc changed(t) {
+        if t == none { if self.view != none { self.view.fill() } } elif self.view != none {
+            self.view.tabs.fill()
+            self.view.tabs.damage()
+        }
+        self.tell_context()
+        self.tell_title()
+        self.wb.views.badge("terminal", 0, "")
+        return self.on_change.fire(t)
+    }
+    # The buttons of the view follow it.
+    proc tell_title() { return self.wb.views.on_change.fire(none) }
+    proc tell_context() {
+        alloc set := self.wb.context.set
+        alloc a := self.active
+        set("terminalProcessSupported", not util.WINDOWS)
+        set("terminalIsOpen", length(self.list) > 0)
+        set("terminalCount", length(self.list))
+        set("terminalGroupCount", length(self.groups))
+        set("terminalEditorActive", self.wb.editors.active != none and self.wb.editors.active.kind == "terminal")
+        set("terminalShellType", a == none ? "" : a.kind)
+        set("terminalShellIntegrationEnabled", a != none and a.marks.speaks)
+        set("terminalAltBufferActive", a != none and a.view.screen.side == 1)
+        set("terminalTextSelected", a != none and a.view.sel != none)
+        set("terminalSplitTerminal", a != none and a.group != none and length(a.group.list) > 1)
+        set("terminalSplitPaneActive", a != none and a.group != none and length(a.group.list) > 1)
+        set("terminalFindVisible", a != none and a.pane != none and a.pane.finder != none)
+        set("taskTerminalActive", a != none and has_key(a.how, "task"))
+        if length(self.list) > 0 { set("terminalHasBeenCreated", true) }
+        return none
+    }
+    # Is the list there?
+    proc list_shown(): Bool {
+        if not self.wb.settings.get(T + "tabs.enabled") { return false }
+        match self.wb.settings.get(T + "tabs.hideCondition") {
+            case "singleTerminal" { return length(self.groups) > 1 or length(self.groups) == 1 and length(self.groups[0].list) > 1 }
+            case "singleGroup" { return length(self.groups) > 1 }
+            else { return length(self.groups) > 0 }
+        }
+    }
+    # Is something that is there for one terminal alone (its name, its buttons) in the title of the view?
+    proc in_title(setting: String): Bool {
+        if self.group == none { return false }
+        alloc one := length(self.groups) == 1 and length(self.groups[0].list) == 1
+        match self.wb.settings.get(T + setting) {
+            case "always" { return true }
+            case "singleTerminal" { return one }
+            case "singleTerminalOrNarrow" { return one or self.view != none and self.view.list_w < panel.MIDDLE }
+            else { return false }
+        }
+    }
+    proc command_line(t): String { return terminal.shown_argv(t.argv) }
+    # The icon of a sign, which may turn.
+    proc sign_of(s: Dict) {
+        if not s.spin or not self.wb.settings.get(T + "tabs.enableAnimation") { return s.icon }
+        return proc(x, y, size) {
+            spinner(x, y, size, look.c[s.color == "" ? "icon.foreground" : s.color], self.wb.win.now())
+            self.wb.win.damage_rect(x, y, x + size, y + size)
+        }
+    }
+
+    # --- the view in the panel ----------------------------------------------------------------------------------------------
+
+    proc make_view() {
+        self.view := panel.Panel(self)
+        return self.view
+    }
+    alloc asked := false
+    # Somebody looks at the panel: when there is nothing in it, a shell begins.
+    proc panel_seen() {
+        if length(self.groups) > 0 or self.asked or self.quits { return none }
+        self.asked := true
+        self.wb.win.after(0, proc() {
+            self.asked := false
+            if length(self.groups) == 0 and self.wb.views.is_shown("terminal") {
+                alloc focus := self.view != none and self.wb.win.focused != none and self.wb.is_within(self.wb.win.focused, self.view)
+                self.create({location: "panel", focus: focus or self.wants_focus})
+                self.wants_focus := false
+            }
+        })
+        return none
+    }
+    alloc wants_focus := false
+    proc toggle() {
+        alloc wb := self.wb
+        alloc here := self.view != none and wb.win.focused != none and wb.is_within(wb.win.focused, self.view)
+        if wb.views.is_shown("terminal") and here { return wb.layout.show_part("panel", false) }
+        return self.focus_view()
+    }
+    proc focus_view() {
+        self.wants_focus := length(self.groups) == 0
+        self.wb.views.show("terminal", false)
+        if self.group != none { self.show(self.group.now(), true) }
+        return none
+    }
+
+    # --- what is put in ----------------------------------------------------------------------------------------------------------
+
+    # Several lines at once are a danger for a shell that runs each of them.
+    proc ask_paste(t, text: String, fn: Proc) {
+        alloc how := self.wb.settings.get(T + "enableMultiLinePasteWarning")
+        alloc lines := str.split(str.replace_all(text, "\r\n", "\n"), "\n")
+        alloc s := t.view.screen
+        if self.wb.settings.get(T + "ignoreBracketedPasteMode") {
+            alloc plain := fn
+            fn := proc(x) {
+                t.view.to_end()
+                t.view.drop()
+                t.view.send(keys.paste(x, s, true))
+            }
+        }
+        if length(lines) == 1 or how == "never" { return fn(text) }
+        if how == "auto" and (s.brackets_paste and not self.wb.settings.get(T + "ignoreBracketedPasteMode") or length(lines) == 2 and str.trim(lines[1]) == "") { return fn(text) }
+        alloc shown := []
+        for line in lines[:3] { append(shown, length(line) > 30 ? line[:30] + "…" : line) }
+        if length(lines) > 3 { append(shown, "…") }
+        self.wb.ask(f"Do you want to paste {length(lines)} lines of text into the terminal?", "A shell may run each of them at once.\n\n" + str.join(shown, "\n"), ["Paste", "Paste as One Line"], proc(title, never) {
+            if title == none { return none }
+            if never { self.wb.settings.set(T + "enableMultiLinePasteWarning", "never", "user", "") }
+            fn(title == "Paste" ? text : str.join(lines, " "))
+            if t.view.win != none { t.view.win.set_focus(t.view) }
+        }, {kind: "warning", check: "Do not ask me again"})
+        return none
+    }
+    # Files that are dropped in it are written there by name, as the shell wants them.
+    proc drop(t, load) {
+        alloc text := ""
+        if load.kind == "paths" { text := str.join([keys.quoted(p, t.kind) for p in load.data], " ") } elif load.kind == "words" { text := load.data } else { return false }
+        self.show(t, true)
+        if load.kind == "words" { t.view.paste_with_care(text) } else { t.view.paste_text(text + " ") }
+        return true
+    }
+
+    # --- keys -------------------------------------------------------------------------------------------------------------------------
+
+    proc key(t, name: String, held: Int): Bool { return false }
+
+    # --- after a restart ------------------------------------------------------------------------------------------------------------------
+
+    proc keep() {
+        alloc store := self.wb.storage.of_folder
+        alloc get := self.wb.settings.get
+        if not get(T + "enablePersistentSessions") or get(T + "persistentSessionReviveProcess") == "never" { return store.set(KEPT, none) }
+        alloc groups := []
+        for g in self.groups {
+            # tasks and what others have made are not shells to come back
+            alloc list := [t.state_now() for t in g.list if t.profile != none and not has_key(t.how, "task") and not (t.how.own ?? false)]
+            if length(list) > 0 { append(groups, {list: list, shares: length(list) == length(g.list) ? g.shares : [1.0 for x in list], at: util.least(g.at, length(list) - 1), now: self.group != none and self.group.id == g.id}) }
+        }
+        return store.set(KEPT, length(groups) == 0 ? none : {groups: groups})
+    }
+    proc again(k: Dict): Dict {
+        alloc how := {profile: k.profile ?? none, dir: k.dir ?? "", name: k.name ?? "", icon: k.icon ?? "", color: k.color ?? ""}
+        if how.profile == none or not profiles.is_program(how.profile.path) { how.profile := profiles.usual(self.wb) }
+        alloc text := k.text ?? ""
+        if str.trim(text) != "" { how.before := text + "\r\n" + terminal.words("History restored", true) + "\r\n" }
+        return how
+    }
+    proc bring_back() {
+        alloc was := self.wb.storage.of_folder.get(KEPT, none)
+        if was == none or not self.wb.settings.get(T + "enablePersistentSessions") { return none }
+        self.wb.storage.of_folder.set(KEPT, none)
+        alloc now := none
+        for g in was.groups {
+            alloc first := none
+            for k in g.list {
+                alloc t := self.make(self.again(k))
+                t.set_zoom(k.zoom ?? 0)
+                self.put_group(t, first)
+                first := t
+            }
+            if first != none and first.group != none {
+                first.group.shares := g.shares
+                first.group.at := g.at
+                if g.now { now := first.group }
+            }
+        }
+        if now != none { self.group := now }
+        if self.group != none { self.set_active(self.group.now()) }
+        return self.changed(none)
+    }
+    proc leave() {
+        self.keep()
+        self.past.keep()
+        self.quits := true
+        for t in self.list { t.leave() }
+        return none
+    }
+}
+
+# A turning circle, three quarters of one, by the clock.
+proc spinner(x: Int, y: Int, size: Int, color: Int, now: Int) {
+    alloc n := 12
+    alloc step := now // 90 % n
+    alloc r := size * 0.36
+    alloc dot := util.most(1, size // 8)
+    for i in 0..n {
+        alloc a := i * 6.283185 / n
+        alloc age := (step - i + n) % n
+        alloc strong := util.most(0.12, 1.0 - age / n * 1.1)
+        canvas.round_rect(floor(x + size / 2 + sin(a) * r - dot / 2 + 0.5), floor(y + size / 2 - cos(a) * r - dot / 2 + 0.5), dot, dot, dot // 2, 0, look.faded(color, strong))
+    }
+    return none
+}

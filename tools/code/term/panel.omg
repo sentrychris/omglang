@@ -1,0 +1,408 @@
+;;;omg
+
+# tools/code/term/panel.omg
+#
+# Where terminals are seen: a pane with one of them and its find widget; a group, several panes beside each other; the view in the panel, a group
+# with the list of all beside it; and a page among the editors.
+
+import "../../draw/canvas.omg" as canvas
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../base/util.omg" as util
+import "../work/groups.omg" as groups
+import "../work/look.omg" as look
+import "../work/tree.omg" as tree
+import "find.omg" as find
+
+alloc LIST := 120                      # the width of the list at first, and its limits, as in VS Code
+alloc NARROW := 46                     # only icons
+alloc MIDDLE := 63                     # narrower than that it is NARROW, wider it is at least
+alloc WIDE := 80
+alloc WIDEST := 500
+alloc LEAST := 80                      # no pane is narrower
+alloc BLOCK := 30                      # what Resize Terminal moves an edge by
+
+# One terminal.
+class Pane extends core.Widget {
+    alloc clips := true
+    alloc role := "group"
+    alloc finder := none
+    proc init(terminal) {
+        super.init()
+        self.terminal := terminal
+        self.context := {terminalFocusInAny: true}
+        self.kids := [terminal.view]
+        terminal.pane := self
+    }
+    proc wide() { return [theme.px(LEAST), theme.px(400)] }
+    proc tall(w) { return [theme.px(40), theme.px(200)] }
+    proc arrange() {
+        self.terminal.view.put(self.x, self.y, self.w, self.h)
+        if self.finder != none {
+            alloc w := util.least(theme.px(420), self.w - theme.px(20))
+            self.finder.put(self.x + self.w - w - theme.px(18), self.y, w, theme.px(34))
+        }
+        return none
+    }
+    proc seen() { return self.finder == none ? none : self.finder.changed_text() }
+    proc open_find() {
+        if self.finder == none {
+            self.finder := find.Widget(self.terminal)
+            self.add(self.finder)
+            self.changed()
+        }
+        self.terminal.wb.context.set("terminalFindVisible", true)
+        return self.finder.open()
+    }
+    proc close_find() {
+        if self.finder == none { return none }
+        self.take(self.finder)
+        self.finder := none
+        self.terminal.view.found := {}
+        self.terminal.view.damage()
+        self.terminal.wb.context.set("terminalFindVisible", false)
+        self.win.set_focus(self.terminal.view)
+        return self.changed()
+    }
+}
+
+# What the user moves to give one more room than another.
+class Edge extends core.Widget {
+    alloc clips := false
+    alloc down := false
+    proc init(across: Bool, fn: Proc) {
+        super.init()
+        self.across := across          # it stands upright and moves to the side
+        self.fn := fn
+    }
+    proc pointer(x, y) { return self.across ? "size-h" : "size-v" }
+    proc press(x, y, button, clicks, held) {
+        if button != 1 { return false }
+        if clicks == 2 { return self.told(none) }
+        self.down := true
+        return true
+    }
+    proc told(at) {
+        alloc fn := self.fn
+        fn(at)
+        return true
+    }
+    proc drag(x, y) { return self.told(self.across ? x : y) }
+    proc release(x, y, button) {
+        self.down := false
+        return self.damage()
+    }
+    proc enter() { return self.damage() }
+    proc leave() {
+        self.damage()
+        return super.leave()
+    }
+    proc paint() {
+        if self.hot or self.down { canvas.fill(self.x, self.y, self.w, self.h, look.color("sash.hoverBorder")) }
+        return none
+    }
+    proc describe() { return {role: "none", name: "", value: "", states: [], rect: [self.x, self.y, 0, 0], kids: []} }
+}
+
+# A group in the panel: `list` of terminals, their shares of the room.
+class Group {
+    alloc id := 0
+    alloc list := []
+    alloc shares := []
+    alloc at := 0                      # which one was used last
+    proc init(id: Int) { self.id := id }
+    proc now() { return length(self.list) == 0 ? none : self.list[util.between(self.at, 0, length(self.list) - 1)] }
+    proc place_of(t): Int {
+        for i, o in self.list { if o.id == t.id { return i } }
+        return -1
+    }
+    proc add(t, at: Int) {
+        t.group := self
+        self.list := [*self.list[:at], t, *self.list[at:]]
+        self.shares := [1.0 for o in self.list]
+        self.at := at
+        return none
+    }
+    proc take(t) {
+        alloc i := self.place_of(t)
+        if i < 0 { return none }
+        self.list := [o for o in self.list if o.id != t.id]
+        self.shares := [1.0 for o in self.list]
+        if self.at >= i and self.at > 0 { self.at -= 1 }
+        t.group := none
+        return none
+    }
+}
+
+# The view: the group in use, and the list.
+class Panel extends core.Widget {
+    alloc clips := true
+    alloc role := "group"
+    alloc name := "Terminal"
+    alloc list_w := LIST
+    alloc shown_group := -1
+    alloc edges := []
+    proc init(all) {
+        super.init()
+        self.all := all
+        self.wb := all.wb
+        self.tabs := Tabs(all)
+        self.list_edge := Edge(true, proc(at) { self.set_list(at) })
+        self.list_w := self.wb.storage.of_folder.get("terminal.list", LIST)
+        self.fill()
+    }
+    # Do the panes stand over each other? In a narrow place beside the editors they do.
+    proc is_upright(): Bool { return self.w < self.h * 4 // 5 }
+    proc fill() {
+        alloc g := self.all.group_now()
+        for k in self.kids[:] { self.take(k) }
+        self.kids := []
+        self.edges := []
+        if g != none {
+            for i, t in g.list {
+                self.add(t.pane)
+                if i > 0 {
+                    alloc e := Edge(true, proc(at) { self.move_edge(i, at) })
+                    append(self.edges, e)
+                    self.add(e)
+                }
+            }
+        }
+        self.tabs.fill()
+        if self.all.list_shown() {
+            self.add(self.tabs)
+            self.add(self.list_edge)
+        }
+        self.shown_group := g == none ? -1 : g.id
+        return self.changed()
+    }
+    proc set_list(at) {
+        if at == none { self.list_w := LIST } else {
+            alloc w := floor((self.wb.settings.get("terminal.integrated.tabs.location") == "left" ? at - self.x : self.x + self.w - at) / theme.now.scale)
+            self.list_w := w < MIDDLE ? NARROW : util.between(w, WIDE, WIDEST)
+        }
+        self.wb.storage.of_folder.set("terminal.list", self.list_w)
+        self.all.tell_title()
+        return self.changed()
+    }
+    proc arrange() {
+        self.all.panel_seen()
+        alloc g := self.all.group_now()
+        alloc [x, w] := [self.x, self.w]
+        if self.all.list_shown() {
+            alloc lw := util.least(theme.px(self.list_w), self.w // 2)
+            alloc left := self.wb.settings.get("terminal.integrated.tabs.location") == "left"
+            self.tabs.put(left ? x : x + w - lw, self.y, lw, self.h)
+            self.list_edge.put((left ? x + lw : x + w - lw) - theme.px(2), self.y, theme.px(4), self.h)
+            if left { x += lw + theme.px(1) }
+            w -= lw + theme.px(1)
+        }
+        if g == none { return none }
+        alloc n := length(g.list)
+        alloc upright := self.is_upright()
+        alloc room := (upright ? self.h : w) - theme.px(1) * (n - 1)
+        alloc sum := 0.0
+        for s in g.shares { sum += s }
+        alloc at := upright ? self.y : x
+        for i, t in g.list {
+            alloc size := i == n - 1 ? (upright ? self.y + self.h : x + w) - at : floor(room * g.shares[i] / sum)
+            if upright { t.pane.put(x, at, w, size) } else { t.pane.put(at, self.y, size, self.h) }
+            at += size
+            if i < n - 1 {
+                self.edges[i].across := not upright
+                if upright { self.edges[i].put(x, at - theme.px(1), w, theme.px(4)) } else { self.edges[i].put(at - theme.px(1), self.y, theme.px(4), self.h) }
+                at += theme.px(1)
+            }
+        }
+        return none
+    }
+    # The edge before pane i goes to a place in the window.
+    proc move_edge(i: Int, at) {
+        alloc g := self.all.group_now()
+        if at == none {
+            g.shares := [1.0 for s in g.shares]
+            return self.changed()
+        }
+        alloc upright := self.is_upright()
+        alloc sizes := [(upright ? t.pane.h : t.pane.w) * 1.0 for t in g.list]
+        alloc a := g.list[i - 1].pane
+        alloc both := sizes[i - 1] + sizes[i]
+        alloc least := util.least(theme.px(LEAST), both / 2)
+        alloc first := util.between((at - (upright ? a.y : a.x)) * 1.0, least, both - least)
+        sizes[i - 1] := first
+        sizes[i] := both - first
+        g.shares := sizes
+        return self.changed()
+    }
+    # "Resize Terminal Left" and so on: the edge at that side of the pane in use, or the edge of the panel.
+    proc resize(side: String) {
+        alloc g := self.all.group_now()
+        alloc upright := self.is_upright()
+        if side in (upright ? ["left", "right"] : ["up", "down"]) {
+            if not upright {
+                alloc l := self.wb.layout
+                l.sizes["panel"] := util.most(77, l.sizes["panel"] + (side == "up" ? BLOCK : 0 - BLOCK))
+                return l.changed()
+            }
+            return none
+        }
+        if g == none or length(g.list) < 2 { return none }
+        alloc by := side in ["left", "up"] ? 0 - theme.px(BLOCK) : theme.px(BLOCK)
+        alloc i := g.at < length(g.list) - 1 ? g.at + 1 : g.at
+        alloc p := g.list[i].pane
+        return self.move_edge(i, (upright ? p.y : p.x) + by)
+    }
+    proc paint() {
+        alloc c := look.c
+        canvas.fill(self.x, self.y, self.w, self.h, c["panel.background"])
+        return none
+    }
+    proc paint_after() {
+        alloc c := look.c
+        for e in self.edges {
+            if e.across { canvas.fill(e.x, e.y, theme.px(1), e.h, c["terminal.border"]) } else { canvas.fill(e.x, e.y, e.w, theme.px(1), c["terminal.border"]) }
+            e.paint()
+        }
+        if self.all.list_shown() {
+            canvas.fill(self.list_edge.x + theme.px(2), self.y, theme.px(1), self.h, look.color("terminal.tab.border") == 0 ? c["panel.border"] : look.color("terminal.tab.border"))
+            self.list_edge.paint()
+        }
+        return none
+    }
+}
+
+# The list of the terminals in the panel. Those of one group are held together by a line before them.
+class Tabs extends tree.Tree {
+    proc init(all) {
+        super.init("Terminal tabs")
+        self.all := all
+        self.aligned := true
+        self.guides := "none"
+        self.sticks := 0
+        self.background := "panel.background"
+        self.services := all.wb
+        self.context := {listFocus: true, terminalTabsFocus: true, terminalFocusInAny: false, terminalTabsSingularSelection: true}
+        self.dress := proc(it) { return self.dressed_up(it) }
+        self.args_of := proc(it, items) { return it == none ? none : {terminals: [k.terminal for k in items]} }
+        self.on_pick.on(proc(list) {
+            self.context.terminalTabsSingularSelection := length(list) == 1
+            all.wb.context.on_change.fire("terminalTabsSingularSelection")
+            if length(list) == 1 { all.turn_to(list[0].terminal) }
+        })
+        self.on_open.on(proc(e) {
+            all.turn_to(e.item.terminal)
+            if e.focus or all.wb.settings.get("terminal.integrated.tabs.focusMode") == "singleClick" { all.show(e.item.terminal, true) }
+        })
+        self.loads := proc(k, part) {
+            alloc list := self.chosen()
+            return part < 0 or length(list) == 0 ? none : {kind: "terminals", data: [it.terminal for it in list], text: length(list) == 1 ? list[0].text : f"{length(list)} terminals", icon: "terminal"}
+        }
+        self.takes := {
+            offer: proc(k, load, part, held) { return load.kind == "terminals" ? ["", "move"] : (load.kind in ["paths", "words"] and part >= 0 ? "Put it into the terminal" : "") },
+            take: proc(k, load, part, held) {
+                if load.kind == "terminals" { return all.move(load.data, part < 0 ? none : self.flat[part].item.terminal) }
+                return part < 0 ? none : all.drop(self.flat[part].item.terminal, load)
+            },
+            wait: proc(k, load, part) { return part < 0 ? none : all.turn_to(self.flat[part].item.terminal) }
+        }
+    }
+    proc fill() {
+        alloc items := []
+        for g in self.all.groups { for i, t in g.list { append(items, self.item_of(t, length(g.list) == 1 ? "" : (i == 0 ? "first" : (i == length(g.list) - 1 ? "last" : "between")))) } }
+        self.set_items(items)
+        for f in self.flat { f.depth := f.item.place == "" ? 0 : 1 }
+        alloc now := self.all.group_now()
+        if now != none and length(self.picked) <= 1 { self.pick("" + now.now().id) }
+        return none
+    }
+    proc is_narrow(): Bool { return self.w < theme.px(MIDDLE) }
+    proc item_of(t, place: String): Dict {
+        return {
+            id: "" + t.id, terminal: t, place: place, text: t.label, icon: proc(x, y, size) {
+                if place != "" { hook(place, x - theme.px(9), y - theme.px(3), theme.px(8), theme.px(self.row)) }
+                look.sign(t.icon(), x, y, size, t.ink(look.c["icon.foreground"]))
+            }
+        }
+    }
+    proc dressed_up(it): Dict {
+        alloc t := it.terminal
+        alloc sign := t.main_sign()
+        alloc tip := t.label + (t.detail == "" ? "" : f"  {t.detail}") + (t.program == none ? "" : f"\nProcess {t.program.pid}: {self.all.command_line(t)}") + (sign == none or sign.tip == "" ? "" : "\n" + sign.tip)
+        alloc signs := sign == none ? {} : {sign: [self.all.sign_of(sign), look.c[sign.color == "" ? "icon.foreground" : sign.color]]}
+        if self.is_narrow() { return {text: "", tip: tip, **signs} }
+        return {text: t.label, detail: t.detail, tip: tip, **signs, actions: self.w < theme.px(105) ? [] : [
+            {icon: "split-horizontal", tip: self.all.wb.keys.with_label("Split", "workbench.action.terminal.splitActiveTab"), run: proc(k) { self.all.split(t, {}) }},
+            {icon: "trash", tip: self.all.wb.keys.with_label("Kill", "workbench.action.terminal.killActiveTab"), run: proc(k) { self.all.ask_kill([t]) }}
+        ]}
+    }
+    proc menu_at(x, y) {
+        self.menu_id := self.under(x, y) < 0 and x >= 0 ? "TerminalTabEmptyAreaContext" : "TerminalTabContext"
+        return super.menu_at(x, y)
+    }
+    proc press(x, y, button, clicks, held) {
+        if button == 1 and clicks == 2 and self.under(x, y) < 0 {
+            self.all.wb.commands.run("workbench.action.terminal.new", none)
+            return true
+        }
+        if button == 2 and self.under(x, y) >= 0 {
+            self.all.ask_kill([self.flat[self.under(x, y)].item.terminal])
+            return true
+        }
+        return super.press(x, y, button, clicks, held)
+    }
+}
+# The line that holds a group together, before an icon.
+proc hook(place: String, x: Int, y: Int, w: Int, h: Int) {
+    alloc ink := look.faded(look.c["foreground"], 0.6)
+    alloc p := theme.px(1)
+    alloc middle := y + h // 2
+    canvas.fill(x, place == "first" ? middle : y, p, place == "between" ? h : h - h // 2, ink)
+    if place == "last" { canvas.fill(x, y, p, h // 2, ink) }
+    canvas.fill(x, middle, w - theme.px(1), p, ink)
+    return none
+}
+
+# A terminal among the editors.
+class TerminalPage extends groups.Page {
+    alloc kind := "terminal"
+    proc init(all, terminal) {
+        super.init(all.wb)
+        self.all := all
+        self.terminal := terminal
+        self.uri := f"terminal:/{terminal.id}"
+        self.widget := Pane(terminal)
+        self.widget.context := {terminalFocusInAny: true, terminalEditorFocus: true}
+        terminal.page := self
+        terminal.follow_settings()
+        self.icon := proc(x, y, size) { return look.sign(terminal.icon(), x, y, size, terminal.ink(look.c["icon.foreground"])) }
+        self.stop := terminal.on_change.on(proc(t) { self.on_change.fire(self) })
+    }
+    proc title(): String { return self.terminal.label == "" ? "Terminal" : self.terminal.label }
+    proc place(how: String): String { return self.terminal.detail }
+    alloc says_place := false
+    proc tip(): String { return self.title() + (self.terminal.detail == "" ? "" : f"  {self.terminal.detail}") }
+    proc decoration() { return none }
+    proc is_dirty(): Bool { return self.wb.settings.get("terminal.integrated.confirmOnKill") in ["editor", "always"] and self.terminal.is_busy() }
+    # Closing it ends what runs there.
+    proc question(n: Int) {
+        return {text: n == 1 ? "Do you want to end what runs in this terminal?" : f"Do you want to end what runs in these {n} terminals?", detail: "Closing it ends its programs.", yes: "End"}
+    }
+    proc focus() { return self.wb.win.set_focus(self.terminal.view) }
+    proc shown_now(yes: Bool) {
+        if yes { self.all.use_later(self.terminal) }
+        return none
+    }
+    proc close() {
+        alloc stop := self.stop
+        stop()
+        if self.terminal.page != none and self.terminal.page.id == self.id { self.all.page_closed(self) }
+        return none
+    }
+    proc state(): Dict { return self.terminal.state_now() }
+    proc restore(state: Dict) { return none }
+    proc twin() {
+        alloc t := self.all.make({profile: self.terminal.profile, dir: self.all.split_dir(self.terminal)})
+        return TerminalPage(self.all, t)
+    }
+}

@@ -1,0 +1,287 @@
+;;;omg
+
+# tools/code/term/program.omg
+#
+# A program that runs in a terminal of its own (a pseudo-terminal: it cannot tell the difference), and what one can find out about it.
+#
+#     alloc p := program.Program(win, ["/bin/bash"], {rows: 24, columns: 80, dir: folder, env: {}}, {
+#         hear: proc(bytes) { ... }, ended: proc(code) { ... }
+#     })
+#     p.send("ls\r")
+#
+# Raises a ValueError when there is no such program. A flood is taken in slices, so that the window goes on; the program waits meanwhile, and its
+# output ends soon after it is interrupted.
+
+import "std/path" as path
+import "std/str" as str
+import "../base/run.omg" as run
+import "../base/util.omg" as util
+
+alloc SLICE := 8                       # ms of one turn of the window for what a program says
+alloc PIECE := 4096
+alloc LOOKS := 1000                    # ms between looks whether it has ended while something else keeps the terminal
+alloc LAST_WORDS := 250                # ms for what is still on its way after its end
+
+class Program {
+    alloc running := true
+    alloc waiting := []                # Bytes that it has not taken yet
+    alloc sent := 0                    # and how much of the first of them it has
+    alloc code := none
+    alloc heard := 0                   # bytes
+    alloc open := true
+
+    # how: {rows, columns, dir, env}
+    proc init(win, argv: [String], how: Dict, ears: Dict) {
+        self.win := win
+        self.ears := {hear: proc(b) { }, ended: none, quiet: none, **ears}
+        self.argv := argv
+        alloc options := {pty: [how.rows ?? 24, how.columns ?? 80], env: how.env ?? {}}
+        if (how.dir ?? "") != "" { options.dir := how.dir }
+        alloc p := process_start(argv, options)
+        self.process := p.process
+        self.pid := p.pid
+        self.fd := p.pty
+        win.hear(self.fd, proc() { self.read() })
+        win.feed(self.fd, proc() { return length(self.waiting) > 0 }, proc() { self.push() })
+        self.timer := win.every(LOOKS, proc() { self.look() })
+        self.calm := 0
+    }
+    proc read() {
+        if not self.open { return none }
+        alloc until := clock_ms() + SLICE
+        alloc parts := []
+        alloc size := 0
+        alloc over := false
+        loop size < 1 << 20 {
+            alloc got := pty_read(self.fd)
+            if got == false {
+                over := true
+                break
+            }
+            if got == "" { break }
+            alloc b := string_bytes(got)
+            append(parts, b)
+            size += length(b)
+            if clock_ms() >= until { break }
+        }
+        if size > 0 {
+            alloc all := parts[0]
+            if length(parts) > 1 {
+                all := bytes_repeat(0, size)
+                alloc at := 0
+                for b2 in parts {
+                    bytes_copy(b2, 0, all, at, length(b2))
+                    at += length(b2)
+                }
+            }
+            self.heard += size
+            alloc fn := self.ears.hear
+            fn(all)
+            self.rest()
+        }
+        if over { self.shut_line() }
+        return none
+    }
+    # A moment after it has said something: time to see what it is now.
+    proc rest() {
+        if self.calm != 0 or self.ears.quiet == none { return none }
+        self.calm := self.win.after(200, proc() {
+            self.calm := 0
+            alloc fn := self.ears.quiet
+            if self.running and fn != none { fn() }
+        })
+        return none
+    }
+    # The terminal is gone: the program has ended, or will soon.
+    proc shut_line() {
+        if self.open {
+            self.open := false
+            self.win.deaf(self.fd)
+            pty_close(self.fd)
+        }
+        return self.wait_for_it(0)
+    }
+    proc wait_for_it(n) {
+        if not self.running { return none }
+        alloc code := process_wait(self.process, 0)
+        if code != none { return self.gone(code) }
+        if n == 100 { process_stop(self.process, true) }
+        self.win.after(n == 0 ? 1 : 10, proc() { self.wait_for_it(n + 1) })
+        return none
+    }
+    # Something that it has started can keep the terminal when it has gone itself.
+    proc look() {
+        if not self.running or not self.open { return none }
+        alloc code := process_wait(self.process, 0)
+        if code == none { return none }
+        self.code := code
+        self.win.after(LAST_WORDS, proc() { self.gone(code) })
+        self.win.cancel(self.timer)
+        return none
+    }
+    proc gone(code) {
+        if not self.running { return none }
+        self.running := false
+        self.code := code
+        self.win.cancel(self.timer)
+        if self.calm != 0 { self.win.cancel(self.calm) }
+        if self.open {
+            self.open := false
+            self.win.deaf(self.fd)
+            pty_close(self.fd)
+        }
+        alloc fn := self.ears.ended
+        if fn != none { fn(code) }
+        return none
+    }
+
+    # Type something, a String or Bytes. What the program does not take at once waits.
+    proc send(what) {
+        if not self.running or not self.open { return none }
+        alloc b := type_of(what) == 4 ? string_bytes(what) : what
+        if length(b) == 0 { return none }
+        append(self.waiting, b)
+        return self.push()
+    }
+    proc push() {
+        loop self.open and length(self.waiting) > 0 {
+            alloc b := self.waiting[0]
+            alloc n := 0
+            # when it can take none, machine code raises an error and C returns -1
+            try { n := pty_write(self.fd, bytes_to_string(b[self.sent:self.sent + PIECE])) } except { }
+            if n <= 0 { return none }
+            self.sent += n
+            if self.sent >= length(b) {
+                self.waiting := self.waiting[1:]
+                self.sent := 0
+            }
+        }
+        return none
+    }
+    proc size(rows: Int, columns: Int) {
+        if self.open { pty_resize(self.fd, rows, columns) }
+        return none
+    }
+    # "INT", "TERM" ...: to what has the terminal now, or else to the program.
+    proc tell(name: String) {
+        if not self.running { return none }
+        alloc group := foreground(self.pid)
+        try { process_signal(group > 0 ? 0 - group : self.pid, name) } except { }
+        return none
+    }
+    # Its terminal goes away, which ends most programs; what stays is ended.
+    proc end() {
+        if not self.running { return none }
+        self.waiting := []
+        try { process_signal(self.pid, "HUP") } except { }
+        self.win.after(20, proc() { self.shut_line() })
+        return none
+    }
+    # The window goes, and no timer will come any more.
+    proc leave() {
+        if not self.running { return none }
+        self.ears := {**self.ears, ended: none, quiet: none}
+        try { process_signal(self.pid, "HUP") } except { }
+        if self.open {
+            self.open := false
+            self.win.deaf(self.fd)
+            pty_close(self.fd)
+        }
+        alloc code := process_wait(self.process, 300)
+        if code == none {
+            process_stop(self.process, true)
+            code := process_wait(self.process, 1000)
+        }
+        return self.gone(code)
+    }
+}
+
+# --- what runs in there ------------------------------------------------------------------
+
+# The fields of /proc/PID/stat after the name, which can have anything in it.
+proc stat(pid: Int): List {
+    alloc text := ""
+    try { text := read_file(f"/proc/{pid}/stat") } except { return [] }
+    if text == false or text == none { return [] }
+    alloc at := str.last_index_of(text, ")")
+    return at < 0 ? [] : str.split(text[at + 2:], " ")
+}
+# The group of processes that has the terminal of `pid`, or 0.
+proc foreground(pid: Int): Int {
+    alloc f := stat(pid)
+    return length(f) > 5 ? int(f[5]) : 0
+}
+proc name_of(pid: Int): String {
+    try {
+        alloc text := read_file(f"/proc/{pid}/cmdline")
+        alloc end := str_find(text, chr(0))
+        alloc first := end < 0 ? text : text[:end]
+        # a shell that was started to log in calls itself "-bash"
+        if length(first) > 1 and first[0] == "-" { first := first[1:] }
+        first := str.split(first, " ")[0]
+        if first != "" { return path.basename(first) }
+        return str.trim(read_file(f"/proc/{pid}/comm"))
+    } except { return "" }
+}
+# Tell the name of the program that has the terminal: "bash", "vim" ... fn is called at once on Linux, a little later on a Mac.
+proc find_name(win, p, fn: Proc) {
+    if util.LINUX {
+        alloc group := foreground(p.pid)
+        alloc name := group > 0 ? name_of(group) : ""
+        return fn(name == "" ? path.basename(p.argv[0]) : name)
+    }
+    if util.WINDOWS { return fn(path.basename(p.argv[0])) }
+    run.all(win, ["ps", "-o", "tpgid=", "-p", "" + p.pid], {}, proc(r) {
+        alloc group := str.trim(bytes_to_string(r.stdout))
+        if r.code != 0 or group == "" or group == "0" { return fn(path.basename(p.argv[0])) }
+        run.all(win, ["ps", "-o", "comm=", "-p", group], {}, proc(r2) {
+            alloc name := path.basename(str.trim(bytes_to_string(r2.stdout)))
+            if length(name) > 1 and name[0] == "-" { name := name[1:] }
+            fn(name == "" ? path.basename(p.argv[0]) : name)
+        })
+        return none
+    })
+    return none
+}
+# The names of the programs that were started from it, those of them that still run.
+proc find_children(win, p, fn: Proc) {
+    if util.LINUX {
+        alloc out := []
+        alloc todo := [p.pid]
+        loop length(todo) > 0 and length(out) < 100 {
+            alloc pid := list_pop(todo)
+            alloc kids := ""
+            try { kids := read_file(f"/proc/{pid}/task/{pid}/children") } except { }
+            for k in str.split(str.trim(kids), " ") {
+                if k == "" { continue }
+                append(todo, int(k))
+                append(out, name_of(int(k)))
+            }
+        }
+        return fn(out)
+    }
+    if util.WINDOWS { return fn([]) }
+    run.all(win, ["pgrep", "-P", "" + p.pid, "-l"], {}, proc(r) {
+        alloc names := []
+        for line in str.split(str.trim(bytes_to_string(r.stdout)), "\n") {
+            alloc at := str_find(line, " ")
+            if at > 0 { append(names, path.basename(line[at + 1:])) }
+        }
+        fn(names)
+    })
+    return none
+}
+# The folder that a program works in now: "" when nobody says it.
+proc find_dir(win, pid: Int, fn: Proc) {
+    if util.LINUX {
+        alloc d := ""
+        try { d := link_target(f"/proc/{pid}/cwd") } except { }
+        return fn(d)
+    }
+    if util.WINDOWS { return fn("") }
+    run.all(win, ["lsof", "-a", "-p", "" + pid, "-d", "cwd", "-Fn"], {}, proc(r) {
+        for line in str.split(bytes_to_string(r.stdout), "\n") { if line[:1] == "n" { return fn(line[1:]) } }
+        return fn("")
+    })
+    return none
+}

@@ -47,7 +47,8 @@ The head of each file says how it is used. In short:
 - `commands` (`work/commands.omg`): `add(id, {title, category, run, when, icon})`, `run(id, args)`. **Everything that a user can do
   is a command.** An error in one becomes a notification; with `OMG_CODE_STRICT=1` (tests) it ends the program.
 - `context`: `set(name, value)`, `holds(when)`. A widget says what is so while it has the keyboard in its field `context`, a dict.
-- `keys`: `add("ctrl+k ctrl+s", id, when, args)`, `label(id)`.
+- `keys`: `add("ctrl+k ctrl+s", id, when, args)`, `label(id)`. A widget with `keeps_key(command, name, held, chord)` has the first word: a terminal gives
+  most keys to its program.
 - `settings`: `define(id, {type, default, description, enum, ...})` as in an extension's `contributes.configuration`, `get(id)`,
   `get_for(id, language)`, `set(id, value, layer, language)`, `on_change` with `e.affects(id)`. Define a setting before it is read; read it when it is
   used, or follow `on_change`.
@@ -56,7 +57,8 @@ The head of each file says how it is used. In short:
   description, `` `#editor.fontSize#` `` is a link. `inspect(id, language)` says which file a value comes from.
 - Widgets for pages: `tool.Tool` (an icon to push), `tool.Push` (a button), `tool.Box` (on or off), `choose.Choose` (one of several, with a
   description for each), `prose.Prose` (short Markdown with links), `input.Input`. A widget with `copy_text()` is what Copy copies.
-- `menus`: `add(menu, {command, group, when})`, menus named as in VS Code.
+- `menus`: `add(menu, {command, group, when})`, menus named as in VS Code. In "view/title" also `label: proc() -> {text, icon, ink, tip, run}` (a button with
+  words), `items` (a button that opens a menu), `small` (a narrow one, for the arrow beside "+"), `shown: proc() -> Bool`.
 - `views`: `add_container`, `add`, `show(id, focus)`, `badge(container, n, tip)`.
 - `editors` (`work/groups.omg`): `open(uri or Page, {preview, side, selection, focus, group})`, `register(kind, ...)`, `active`, `editor()`, `on_active`.
 - `files` (`work/files.omg`): `open(uri)` -> model, `save`, `savers`, `readers`, `on_open`, `on_save`, `on_close`, `on_disk`.
@@ -64,6 +66,10 @@ The head of each file says how it is used. In short:
 - `markers`: problems. `output.channel(name)`: logs. `status.add(...)`. `notify.info/warn/error/progress`. `quick.pick/input/wizard/add` (its head lists all options). `ask(text, detail, [buttons], fn)`: a question that has to be answered. `storage`, `storage.of_folder`.
 - `layout.float(widget, fn)`: a widget over the rest. `win.after(ms, fn)`, `win.every`, `win.hear(handle, fn)`. `wb.editor()`: the editor that has the
   keyboard. `wb.new_editor(options)`: one more, for a diff, a peek, an input with colours.
+- `terminals` (`term/terminals.omg`): `create({name, argv or profile, dir, env, location: "panel", "editor" or "hidden", stays, before, on_end, on_data, focus})`
+  gives a terminal with `send(text, enter)`, `kill()`, `show(focus)`, `view.screen` (its text), `marks` (its commands, their codes and output).
+  `tasks/variables.omg` puts values for `${file}`, `${workspaceFolder}`, `${config:...}`, `${input:...}` and so on: `now(wb, text, how)`, `ask(wb, value, how, fn)`.
+- `wb.quit_asks`: procs that say what to ask before the window closes. `Page.question(n)`: the same for a tab when that is not about saving.
 - `wb.folders`: the open folders; `on_folders`. `wb.on_start`: the window is there. `wb.on_quit`.
 
 Shared widgets: `work/tree.omg` (every list and tree), `work/input.omg` (every field), `work/tool.omg` (small buttons with an icon, the line for work that goes on), `work/look.omg` (colours `look.c["..."]`, `look.sign` for icons, by any name that VS Code has, fonts), `../ui`.
