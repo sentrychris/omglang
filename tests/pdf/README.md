@@ -1,9 +1,9 @@
 # Tests of the library for PDF documents
 
-`tests/pdf.sh` builds and runs `pdf_test.omg` and `sign_test.omg`, which test
-[`tools/pdf/`](../../tools/pdf/README.md). The commands `pdftotext`,
-`pdfinfo` and `pdftoppm` are tested with the other commands, against what
-[Poppler](https://poppler.freedesktop.org/) prints
+`tests/pdf.sh` builds and runs `pdf_test.omg`, `bind_test.omg` and `sign_test.omg`,
+which test [`tools/pdf/`](../../tools/pdf/README.md). The commands `pdftotext`,
+`pdfinfo`, `pdftoppm`, `pdfunite` and `pdfseparate` are tested with the other commands,
+against what [Poppler](https://poppler.freedesktop.org/) prints
 (`tests/unix/pdf.sh`).
 
 - **Pages** are drawn and compared with the pictures in `expected/`, which
@@ -21,10 +21,17 @@
   in the ways of several countries, and taken back.
 - **Notes** of every kind, on pages turned every way, written, read again and
   compared with the same pixels.
+- **Pages** (`bind_test.omg`): turned, moved, removed, taken from several documents, once and
+  twice. Everything that leads from one place to another has to lead there still: links, chapters,
+  names of pages, fields and their sums, layers, paragraphs for screen readers. What was on a
+  page that is gone must not be in the file, and no object may be there that nothing leads to.
+  Random steps, each compared with a simple model, and damaged documents:
+  `./bind_test --random SEED COUNT` and `--damage SEED COUNT` go on for longer.
 - **Signatures** (`sign_test.omg`): files with keys that OpenSSL has made, documents
   that pyHanko has signed in eight ways, our own signatures in documents of every sort,
   which OpenSSL has to accept where it is at hand, and what was changed after
-  signing. Among that are documents that somebody has prepared to change them unseen
+  signing, also when the author has locked some of the fields. `hour.omg` is a service that
+  confirms the time, rightly and in all the wrong ways. Among that are documents that somebody has prepared to change them unseen
   later. Then bytes are changed at random: no signature may be right after it.
   `./sign_test --damage SEED COUNT` goes on for longer.
 - **Broken documents**, which the test writes itself (`made.omg`): tables
