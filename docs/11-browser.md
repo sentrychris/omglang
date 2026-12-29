@@ -421,7 +421,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `webfonts.omg`, `descriptors.omg` | 790 | The fonts that a page brings along: what `@font-face` says of them, and which of them, or of the system's, has each letter of a text. |
 | `fontset.omg` | 510 | The same fonts for scripts: `FontFace`, `document.fonts`. |
 | `../draw/font.omg` and five more | 5,130 | TrueType files: finding them, reading them, turning outlines into pixels; letters that join, and the order of mixed text. |
-| `../draw/image.omg`, `jpeg.omg`, `webp.omg`, `vp8.omg` | 4,530 | PNG, JPEG, GIF and WebP decoders. |
+| `../draw/image.omg`, `jpeg.omg`, `webp.omg`, `vp8.omg`, `bmp.omg` | 4,800 | PNG, JPEG, GIF, WebP, BMP and ICO decoders. AVIF comes from `../video/avif.omg`. |
 | `paint.omg`, `../draw/canvas.omg` | 4,960 | From boxes to a list of things to draw, and drawing them. |
 | `sources.omg` | 190 | Which of several files an `<img>` shows: `srcset`, `sizes`, `<picture>`. |
 | `backdrop.omg` | 320 | What is behind the text of a box: its layers of pictures and gradients, its shadows. |
@@ -1101,12 +1101,15 @@ pixel.
 - **WebP**: lossy and lossless, with transparency; the first frame of an
   animation. The pixels are the ones that Chromium shows. Colour
   profiles are not looked at, here or in the other kinds.
+- **AVIF**, by the decoder of the [video player](10-video.md), and **BMP** and **ICO**
+  (`tools/draw/bmp.omg`; of an ICO the largest picture). AVIF takes about three times as long as
+  WebP, so servers are not told of it, and an `<img>` in a `<picture>` that has the choice takes
+  another; a page that gives nothing else is shown.
 
 A file that ends early shows the rows that it has, and is clear below
 them. `image.upright(bytes)` also turns a photograph the way the camera
 was held, which JPEG and PNG files note in an Exif block. The browser
 shows every picture like that; `image-orientation` in CSS is not known.
-
 - **SVG**: files, and `<svg>` in the page itself, whose shapes take
   part in the page's style sheets. Shapes, paths, strokes with dashes and
   markers, gradients, patterns, clips, masks, filters, `use` and
@@ -1963,7 +1966,7 @@ Chromium's answer beside them.
   scripts that are put in that way do not run. "Back" does not undo what was
   followed inside of a frame. Ctrl+F, the list of headings and the caret of F7 are for the page around only.
   A frame that is turned shows upright, one that is enlarged is less sharp, and `filter` does not change it.
-- **AVIF pictures.** Animated GIFs and WebPs stand still. `sizes="auto"` counts
+- **Animated GIFs and WebPs** stand still. `sizes="auto"` counts
   as not said. No video or sound: of a video its poster is shown.
 - **In SVG**: no HTML inside of a drawing (`foreignObject`), no
   `<animate>`, no text from top to bottom. What a mouse points at in a drawing is the whole drawing.
