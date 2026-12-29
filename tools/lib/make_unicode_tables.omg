@@ -1,0 +1,673 @@
+;;;omg
+
+# tools/lib/make_unicode_tables.omg
+#
+# Writes the tables of std/unicode, the files std/unicode/*_data.omg, from the files of
+# the Unicode Character Database and the order of texts of the Common Locale Data
+# Repository, which belongs to the same version of Unicode:
+#
+#     base=https://www.unicode.org/Public/17.0.0/ucd
+#     for f in UnicodeData.txt SpecialCasing.txt CaseFolding.txt PropList.txt \
+#         DerivedCoreProperties.txt DerivedNormalizationProps.txt EastAsianWidth.txt \
+#         extracted/DerivedGeneralCategory.txt auxiliary/GraphemeBreakProperty.txt \
+#         auxiliary/WordBreakProperty.txt emoji/emoji-data.txt; do
+#         curl -O $base/$f
+#     done
+#     curl -O https://raw.githubusercontent.com/unicode-org/cldr/release-48/common/uca/allkeys_CLDR.txt
+#     omg tools/lib/make_unicode_tables.omg . std/unicode
+#
+# A third argument names another file with the order of texts: allkeys.txt of
+# https://www.unicode.org/Public/17.0.0/uca/ has that of Unicode itself (the DUCET), with
+# which the tests of Unicode can be run. How a table is packed says
+# std/unicode/tables.omg.
+
+import "../../std/str.omg" as str
+
+alloc VERSION := "17.0.0"
+alloc END := 0x110000
+
+alloc folder := "."
+alloc target := "std/unicode"
+alloc order := "allkeys_CLDR.txt"
+
+# --- Reading ----------------------------------------------------------------------------
+
+proc code(s: String): Int {
+    alloc n := 0
+    for c in string_bytes(s) { n := n * 16 + (c >= 65 ? c - 55 : c - 48) }
+    return n
+}
+proc codes(s: String): [Int] { return [code(x) for x in str.split(s, " ") if x != ""] }
+
+proc lines(name: String): [String] {
+    alloc path := name[0] == "/" ? name : f"{folder}/{name}"
+    alloc out := []
+    for line in str.split_lines(read_file(path)) {
+        alloc end := str_find(line, "#")
+        if end >= 0 { line := line[:end] }
+        line := str.trim(line)
+        if line != "" { append(out, line) }
+    }
+    return out
+}
+
+# The lines of a file with what stands between the ";", the first of them as two numbers.
+proc rows(name: String): [List] {
+    alloc out := []
+    for line in lines(name) {
+        alloc parts := [str.trim(x) for x in str.split(line, ";")]
+        alloc ends := str.split(parts[0], "..")
+        append(out, [code(ends[0]), code(ends[length(ends) - 1]), *parts[1:]])
+    }
+    return out
+}
+
+# UnicodeData.txt: the character, its category, its class, what it is made of, and the
+# capital, the small and the title letter.
+proc read_data(): [Dict] {
+    alloc out := []
+    for line in str.split_lines(read_file(folder + "/UnicodeData.txt")) {
+        if line == "" { continue }
+        alloc p := str.split(line, ";")
+        append(out, {cp: code(p[0]), kind: p[2], class_: int(p[3]), made_of: p[5], up: p[12], low: p[13], title: p[14]})
+    }
+    return out
+}
+
+# --- Packing ----------------------------------------------------------------------------
+
+proc put(out: Bytes, n: Int) {
+    loop n > 127 {
+        append(out, 128 | n & 127)
+        n := n >> 7
+    }
+    append(out, n)
+}
+
+# The columns as unpack() in std/unicode/tables.omg reads them, in base64.
+proc packed(columns: [List]): String {
+    alloc out := to_bytes([length(columns)])
+    alloc below := [length([n for n in column if n < 0]) > 0 for column in columns]
+    for k, column in columns { put(out, length(column) * 2 + (below[k] ? 1 : 0)) }
+    for k, column in columns {
+        for n in column {
+            alloc m := below[k] ? (n < 0 ? -2 * n - 1 : 2 * n) : n
+            if m >= 1 << 21 { panic(f"{m} does not fit into three steps") }
+            put(out, m)
+        }
+    }
+    return base64(shorter(out))
+}
+
+alloc FAR := 1 << 40
+proc steps(n: Int): Int { return n < 128 ? 1 : (n < 16384 ? 2 : 3) }
+
+# What was there before is not written again. Which pieces are best is worked out from the
+# end: `outside` is what the bytes from i on take, `inside` the same when the bytes before
+# are written as they are, so that these can join them.
+proc shorter(data: Bytes): Bytes {
+    alloc n := length(data)
+    alloc heads := list_repeat(-1, 65536)
+    alloc before := list_repeat(-1, n)
+    alloc found := list_repeat(none, n)
+    for i in 0..n - 2 {
+        alloc h := (data[i] * 2654435 + data[i + 1] * 40503 + data[i + 2]) & 65535
+        alloc one := []
+        alloc best := 2
+        alloc j := heads[h]
+        alloc tries := 600
+        loop j >= 0 and tries > 0 {
+            alloc many := 0
+            loop i + many < n and many < 8000 and data[i + many] == data[j + many] { many += 1 }
+            if many > best {
+                append(one, [many, i - j])
+                best := many
+            }
+            j := before[j]
+            tries -= 1
+        }
+        found[i] := one
+        before[i] := heads[h]
+        heads[h] := i
+    }
+    alloc outside := list_repeat(0, n + 1)
+    alloc inside := list_repeat(0, n + 1)
+    alloc choice := list_repeat(none, n)
+    for back in 1..n + 1 {
+        alloc i := n - back
+        alloc least := FAR
+        if found[i] != none {
+            alloc from := 3
+            for [many, far] in found[i] {
+                for m in from..many + 1 {
+                    alloc cost := steps((m - 3) * 2 + 1) + steps(far - 1) + outside[i + m]
+                    if cost < least {
+                        least := cost
+                        choice[i] := [m, far]
+                    }
+                }
+                from := many + 1
+            }
+        }
+        alloc plain := 1 + inside[i + 1]
+        if plain + 1 < least { choice[i] := none }
+        outside[i] := plain + 1 < least ? plain + 1 : least
+        # Inside, one more plain byte is cheaper by the one that begins a piece.
+        inside[i] := plain < least ? plain : least
+        if plain == least and choice[i] != none { inside[i] := least }
+    }
+    alloc out := to_bytes([n & 127 | 128, n >> 7 & 127 | 128, n >> 14])
+    alloc plain := to_bytes([])
+    proc flush() {
+        if length(plain) == 0 { return none }
+        put(out, length(plain) * 2)
+        for c in plain { append(out, c) }
+        list_truncate(plain, 0)
+    }
+    alloc i := 0
+    loop i < n {
+        alloc copy := choice[i]
+        # What is not worth it when plain bytes come before it.
+        if copy == none or (length(plain) > 0 and 1 + inside[i + 1] < steps((copy[0] - 3) * 2 + 1) + steps(copy[1] - 1) + outside[i + copy[0]]) {
+            append(plain, data[i])
+            i += 1
+            continue
+        }
+        flush()
+        put(out, (copy[0] - 3) * 2 + 1)
+        put(out, copy[1] - 1)
+        i += copy[0]
+    }
+    flush()
+    return out
+}
+
+alloc DIGITS := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+# In lines of 120 digits, always four together.
+proc base64(b: Bytes): String {
+    alloc digits := string_bytes(DIGITS)
+    alloc out := to_bytes([])
+    alloc held := 0
+    alloc bits := 0
+    alloc many := 0
+    for c in [*b, 0, 0, 0] {
+        held := (held << 8 | c) & 0xFFFFFF
+        bits += 8
+        loop bits >= 6 {
+            bits -= 6
+            if many % 120 == 0 { append(out, 10) }
+            append(out, digits[held >> bits & 63])
+            many += 1
+        }
+    }
+    # Whole fours, with some zeros behind the end.
+    list_truncate(out, length(out) - many % 4)
+    return bytes_to_string(out)
+}
+
+# --- The files --------------------------------------------------------------------------
+
+proc save(name: String, about: [String], tables: [List]) {
+    alloc parts := [f";;;omg\n\n# std/unicode/{name}_data.omg\n#\n"]
+    for line in about { append(parts, f"# {line}\n") }
+    append(parts, "#\n# From Unicode " + VERSION + ". Copyright (c) 1991-2026 Unicode, Inc. Unicode and the Unicode\n")
+    append(parts, "# Logo are registered trademarks of Unicode, Inc. in the U.S. and other countries. The\n")
+    append(parts, "# licence is in LICENSE-unicode.txt.\n#\n")
+    append(parts, "# Written by tools/lib/make_unicode_tables.omg: do not edit, run that again.\n")
+    alloc size := 0
+    for [table, remarks, columns] in tables {
+        append(parts, "\n")
+        for line in remarks { append(parts, f"# {line}\n") }
+        alloc text := packed(columns)
+        size += length(text)
+        append(parts, f"proc {table}(): String {{\n    return \"{text}\"\n}}\n")
+        emit f"  {name}.{table}: {length(text)} characters"
+    }
+    alloc h := file_open(f"{target}/{name}_data.omg", "wb")
+    file_write(h, string_bytes(list_join(parts, "")))
+    file_close(h)
+    emit f"{target}/{name}_data.omg: {size} characters"
+}
+
+# How many characters have the same value, and which, from a list with one for each.
+proc runs(all: [Int]): [List] {
+    alloc many := []
+    alloc values := []
+    alloc from := 0
+    for i in 1..END + 1 {
+        if i == END or all[i] != all[from] {
+            append(many, i - from)
+            append(values, all[from])
+            from := i
+        }
+    }
+    if values[length(values) - 1] == 0 {
+        list_pop(values)
+        list_pop(many)
+    }
+    return [many, values]
+}
+
+# The columns that by_character() in std/unicode/tables.omg takes, and those in `more`
+# behind them.
+proc stretches(all: [Int], more: [List] := []): [List] {
+    alloc pages := 0
+    alloc top := 0
+    alloc start := 0
+    loop start < END {
+        alloc same := true
+        for i in start..start + 256 {
+            if all[i] != all[start] { same := false }
+            if all[i] > top { top := all[i] }
+        }
+        if not same { pages += 1 }
+        start += 256
+    }
+    if 18 + pages + top > 255 { panic(f"{pages} pages and {top} values are more than a table can have") }
+    return [[pages], *runs(all), *more]
+}
+
+proc mark(all: List, name: String, which: String, value) {
+    for r in rows(name) {
+        if r[2] == which { for i in r[0]..r[1] + 1 { all[i] := value } }
+    }
+}
+
+# --- Capital and small letters ----------------------------------------------------------
+
+proc write_case(data: [Dict]) {
+    alloc ways := {upper: {}, lower: {}, title: {}, fold: {}}
+    for d in data {
+        if d.up != "" { ways.upper[d.cp] := [code(d.up)] }
+        if d.low != "" { ways.lower[d.cp] := [code(d.low)] }
+        if d.title != "" { ways.title[d.cp] := [code(d.title)] }
+    }
+    for line in lines("SpecialCasing.txt") {
+        alloc p := [str.trim(x) for x in str.split(line, ";")]
+        # A fifth part names a language or the final sigma, which cases.omg knows.
+        if length(p) > 5 or (length(p) == 5 and p[4] != "") { continue }
+        alloc cp := code(p[0])
+        ways.lower[cp] := codes(p[1])
+        ways.title[cp] := codes(p[2])
+        ways.upper[cp] := codes(p[3])
+    }
+    for line in lines("CaseFolding.txt") {
+        alloc p := [str.trim(x) for x in str.split(line, ";")]
+        if p[1] == "C" or p[1] == "F" { ways.fold[code(p[0])] := codes(p[2]) }
+    }
+    alloc remarks := {
+        upper: ["Capital letters: for each character the number of what happens to it, 0 for nothing.", "Then for each of these how far away the new letter is, how many come behind that, and",
+            "those one after the other."],
+        lower: ["The same for small letters,"],
+        title: ["for the first letter of a word,"],
+        fold: ["and for comparing texts whatever the letters are."]
+    }
+    alloc tables := []
+    for name, way in ways {
+        alloc all := list_repeat(0, END)
+        alloc known := {}
+        alloc far := []
+        alloc many := []
+        alloc behind := []
+        for key, to in way {
+            alloc cp := int(key)
+            if to == [cp] { continue }
+            alloc what := f"{to[0] - cp} {to[1:]}"
+            if not has_key(known, what) {
+                append(far, to[0] - cp)
+                append(many, length(to) - 1)
+                for c in to[1:] { append(behind, c) }
+                known[what] := length(far)
+            }
+            all[cp] := known[what]
+        }
+        append(tables, [name, remarks[name], stretches(all, [far, many, behind])])
+    }
+    alloc all := list_repeat(0, END)
+    mark(all, "DerivedCoreProperties.txt", "Cased", 1)
+    alloc ignorable := list_repeat(0, END)
+    mark(ignorable, "DerivedCoreProperties.txt", "Case_Ignorable", 2)
+    append(tables, ["cased", ["1 for letters that are capital or small, 2 for what does not count between letters, as an", "apostrophe, 3 for both: which form a Greek sigma has depends on them."],
+        stretches([a | ignorable[i] for i, a in all])])
+    save("case", ["Capital and small letters, for cases.omg."], tables)
+}
+
+# --- What a character is ----------------------------------------------------------------
+
+# The categories in an order in which kinds.omg can tell letters, marks, numbers,
+# punctuation, signs and white space by the number alone. "+" stands for characters that are
+# capital letters although their category does not say so, "-" for small ones, "_" for
+# controls that are white space.
+alloc KINDS := ["Cn", "Lu", "Ll", "Lt", "Lm", "Lm-", "Lo", "Lo-", "Mn", "Mn-", "Mc", "Me", "Nd", "Nl", "Nl+", "Nl-", "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po", "Sm", "Sc", "Sk", "So", "So+", "So-",
+    "Zs", "Zl", "Zp", "Cc_", "Cc", "Cf", "Cs", "Co"]
+
+proc place(list: List, x): Int {
+    for i, y in list { if x == y { return i } }
+    panic(f"{x} is not in the list")
+}
+
+proc write_kinds(data: [Dict]) {
+    alloc kinds := list_repeat("Cn", END)
+    for r in rows("DerivedGeneralCategory.txt") { for i in r[0]..r[1] + 1 { kinds[i] := r[2] } }
+    # Every row of digits has ten and begins with its zero.
+    alloc value := {}
+    alloc from := 0
+    for i in 1..END {
+        if kinds[i] != "Nd" { continue }
+        if kinds[i - 1] != "Nd" { from := i }
+        value[i] := (i - from) % 10
+    }
+    for line in str.split_lines(read_file(folder + "/UnicodeData.txt")) {
+        alloc p := str.split(line, ";")
+        if length(p) > 6 and p[6] != "" and value[code(p[0])] != int(p[6]) { panic("a digit is out of its row: " + line) }
+    }
+    alloc big := list_repeat(false, END)
+    alloc small := list_repeat(false, END)
+    alloc blank := list_repeat(false, END)
+    mark(big, "DerivedCoreProperties.txt", "Uppercase", true)
+    mark(small, "DerivedCoreProperties.txt", "Lowercase", true)
+    mark(blank, "PropList.txt", "White_Space", true)
+    alloc all := list_repeat(0, END)
+    for i, kind in kinds {
+        if kind == "Lu" and not big[i] or kind == "Ll" and not small[i] or kind[0] == "Z" and not blank[i] { panic(f"{hex(i)} is {kind} and does not count as that") }
+        if big[i] and kind != "Lu" { kind := kind + "+" }
+        if small[i] and kind != "Ll" { kind := kind + "-" }
+        if blank[i] and kind[0] != "Z" { kind := kind + "_" }
+        all[i] := place(KINDS, kind)
+    }
+    save("kinds", ["What characters are, for kinds.omg, which has the names of the numbers."], [["kinds", ["For each character its category."], stretches(all)]])
+}
+
+# --- Where characters and words end -----------------------------------------------------
+
+alloc CLUSTERS := ["", "CR", "LF", "Control", "Extend", "ZWJ", "Regional_Indicator", "Prepend", "SpacingMark", "L", "V", "T", "H", "Picture", "Consonant", "Linker", "Apart"]
+alloc WORDS := ["", "CR", "LF", "Newline", "Extend", "ZWJ", "Format", "Regional_Indicator", "Katakana", "Hebrew_Letter", "ALetter", "Single_Quote", "Double_Quote", "MidNumLet", "MidLetter", "MidNum",
+    "Numeric", "ExtendNumLet", "WSegSpace", "Picture", "PictureLetter", "Letter"]
+
+proc write_breaks(data: [Dict]) {
+    alloc all := list_repeat(0, END)
+    for r in rows("GraphemeBreakProperty.txt") {
+        for i in r[0]..r[1] + 1 { all[i] := place(CLUSTERS, r[2] == "LV" or r[2] == "LVT" ? "H" : r[2]) }
+    }
+    for i in 0xAC00..0xD7A4 { if CLUSTERS[all[i]] != "H" { panic("the syllables of Korean are somewhere else") } }
+    for r in rows("emoji-data.txt") {
+        if r[2] != "Extended_Pictographic" { continue }
+        for i in r[0]..r[1] + 1 {
+            if all[i] != 0 { panic(f"{hex(i)} is a picture and more") }
+            all[i] := place(CLUSTERS, "Picture")
+        }
+    }
+    # The letters and signs of Indic scripts that make one character (rule GB9c). A mark
+    # that is not one of those is "Apart".
+    alloc joins := list_repeat("", END)
+    for r in rows("DerivedCoreProperties.txt") { if r[2] == "InCB" { for i in r[0]..r[1] + 1 { joins[i] := r[3] } } }
+    for i in 0..END {
+        alloc was := CLUSTERS[all[i]]
+        if was == "Extend" {
+            if joins[i] == "Linker" { all[i] := place(CLUSTERS, "Linker") }
+            if joins[i] == "" { all[i] := place(CLUSTERS, "Apart") }
+        } elif joins[i] == "Consonant" and was == "" {
+            all[i] := place(CLUSTERS, "Consonant")
+        } elif joins[i] != "" and was != "ZWJ" {
+            panic(f"{hex(i)} joins as {joins[i]} and is {was}")
+        }
+    }
+    alloc clusters := stretches(all)
+    all := list_repeat(0, END)
+    for r in rows("DerivedGeneralCategory.txt") { if r[2][0] in ["L", "N"] { for i in r[0]..r[1] + 1 { all[i] := place(WORDS, "Letter") } } }
+    for r in rows("WordBreakProperty.txt") { for i in r[0]..r[1] + 1 { all[i] := place(WORDS, r[2]) } }
+    for r in rows("emoji-data.txt") {
+        if r[2] != "Extended_Pictographic" { continue }
+        for i in r[0]..r[1] + 1 {
+            alloc was := WORDS[all[i]]
+            if was != "" and was != "ALetter" and was != "Letter" { panic(f"{hex(i)} is a picture and {was}") }
+            all[i] := place(WORDS, was == "ALetter" ? "PictureLetter" : "Picture")
+        }
+    }
+    save("breaks", ["Where characters and words end, for breaks.omg, which has the names of the values."],
+        [["clusters", ["What each character does to those beside it in a character that people see,"], clusters], ["words", ["and in a word."], stretches(all)]])
+}
+
+# --- How wide it is ---------------------------------------------------------------------
+
+# 0 is one cell, 1 none, 2 two cells, 3 one cell or, as a picture, two, 4 a picture with two
+# cells, 5 a colour of skin, which belongs to the picture before it.
+proc write_width(data: [Dict]) {
+    alloc all := list_repeat(0, END)
+    for r in rows("EastAsianWidth.txt") { if r[2] in ["W", "F"] { for i in r[0]..r[1] + 1 { all[i] := 2 } } }
+    for r in rows("emoji-data.txt") { if r[2] == "Emoji" { for i in r[0]..r[1] + 1 { all[i] := all[i] == 0 ? 3 : 4 } } }
+    for i in 0x1F1E6..0x1F200 { all[i] := 0 }
+    mark(all, "emoji-data.txt", "Emoji_Modifier", 5)
+    for kind in ["Mn", "Me", "Cf", "Cc", "Zl", "Zp"] { mark(all, "DerivedGeneralCategory.txt", kind, 1) }
+    for r in rows("DerivedCoreProperties.txt") {
+        if r[2] == "Default_Ignorable_Code_Point" { for i in r[0]..r[1] + 1 { if not (i in [0x115F, 0x3164, 0xFFA0]) { all[i] := 1 } } }
+    }
+    mark(all, "PropList.txt", "Prepended_Concatenation_Mark", 0)
+    all[0xAD] := 0
+    # The vowels and last letters of Korean syllables that are written in parts.
+    for r in rows("GraphemeBreakProperty.txt") { if r[2] == "V" or r[2] == "T" { for i in r[0]..r[1] + 1 { all[i] := 1 } } }
+    save("width", ["How many cells of a terminal characters take, for width.omg."],
+        [["widths", ["0 is one cell, 1 none, 2 two cells, 3 one cell or, as a picture, two, 4 a picture with two", "cells, 5 a colour of skin, which belongs to the picture before it."], stretches(all)]])
+}
+
+# --- Letters and their marks ------------------------------------------------------------
+
+proc write_forms(data: [Dict]) {
+    alloc classes := list_repeat(0, END)
+    alloc never := {}
+    for r in rows("DerivedNormalizationProps.txt") { if r[2] == "Full_Composition_Exclusion" { for i in r[0]..r[1] + 1 { never[i] := true } } }
+    alloc heads := []
+    alloc firsts := []
+    alloc seconds := []
+    alloc gaps := []
+    alloc many := []
+    alloc letters := []
+    alloc [last, first, second, other, letter] := [-1, 0, 0, -1, 0]
+    for d in data {
+        classes[d.cp] := d.class_
+        if d.made_of == "" { continue }
+        if d.made_of[0] == "<" {
+            alloc all := codes(str.split(d.made_of, "> ")[1])
+            append(gaps, d.cp - other - 1)
+            append(many, length(all))
+            other := d.cp
+            for c in all {
+                append(letters, c - letter)
+                letter := c
+            }
+            continue
+        }
+        alloc both := codes(d.made_of)
+        append(heads, (d.cp - last - 1) * 4 + (length(both) == 1 ? 2 : (has_key(never, d.cp) ? 1 : 0)))
+        last := d.cp
+        append(firsts, both[0] - first)
+        first := both[0]
+        if length(both) == 2 {
+            append(seconds, both[1] - second)
+            second := both[1]
+        }
+        if length(both) > 2 { panic(f"{hex(d.cp)} is made of three") }
+    }
+    save("forms", ["Letters and their marks, for forms.omg."],
+        [["classes", ["The class of a mark, for each character. Marks of one class get in each other's way, so", "their order counts; that of others does not."], runs(classes)],
+            ["pairs", ["Characters that are the same as two others, or as one: how many are left out since the last", "one, times 4, and 2 more for those that are one, 1 more for those that are never put",
+                "together again. Then the first ones, each as the way from the one before, and the second", "ones in the same way."], [heads, firsts, seconds]],
+            ["others", ["Characters that mean about the same as others, as a ligature or a small raised digit: how", "many are left out since the last one, how many others it is, and those, each as the way",
+                "from the one before."], [gaps, many, letters]]])
+}
+
+# --- The order of texts -----------------------------------------------------------------
+
+# A weight is [first, second, third]. In the file "*" stands before those that may be left
+# out, spaces and punctuation; they are the lowest ones.
+proc read_order(): Dict {
+    alloc weights := {}
+    alloc most := 0
+    alloc least := 0xFFFF
+    alloc ranges := []
+    for line in lines(order) {
+        if line[0] == "@" {
+            if str.starts_with(line, "@implicitweights") {
+                alloc p := str.split(line[17:], ";")
+                alloc ends := str.split(str.trim(p[0]), "..")
+                append(ranges, [code(ends[0]), code(ends[1]), code(str.trim(p[1]))])
+            }
+            continue
+        }
+        alloc p := str.split(line, ";")
+        alloc list := []
+        for w in str.split(p[1], "[")[1:] {
+            alloc one := [code(x) for x in str.split(str.split(w[1:], "]")[0], ".")]
+            append(list, one)
+            if w[0] == "*" and one[0] > most { most := one[0] }
+            if w[0] == "." and one[0] > 1 and one[0] < least { least := one[0] }
+        }
+        weights[list_join([hex(c) for c in codes(p[0])], " ")] := list
+    }
+    if least <= most { panic("punctuation is not before all the others") }
+    return {weights: weights, most: most, ranges: ranges}
+}
+
+proc write_order(data: [Dict]) {
+    alloc read := read_order()
+    alloc same := {}
+    for d in data { if d.made_of != "" and d.made_of[0] != "<" { same[hex(d.cp)] := true } }
+    # What is taken apart before is not needed.
+    alloc singles := {}
+    alloc groups := []
+    for key in read.weights {
+        alloc cps := [code(str.to_upper(x)) for x in str.split(key, " ")]
+        if length(cps) == 1 {
+            if not has_key(same, key) { singles[cps[0]] := read.weights[key] }
+        } elif length([c for c in cps if has_key(same, hex(c))]) == 0 {
+            append(groups, [cps, read.weights[key]])
+        }
+    }
+    for g in groups { if not has_key(singles, g[0][0]) { panic(f"{hex(g[0][0])} begins a group and has no weight itself") } }
+    alloc pages := {}
+    for c in singles { pages[int(c) >> 8] := true }
+    alloc heads := []
+    alloc thirds := []
+    alloc seconds := []
+    alloc firsts := []
+    alloc last_first := 0
+    proc weigh(list) {
+        for [first, second, third] in list {
+            alloc kind := first == 0 ? (second == 0 ? 2 : 3) : (second == 0x20 ? 0 : 1)
+            if first == 0 and second == 0 and third != 0 { panic("a weight that has only a third part") }
+            append(thirds, third << 2 | kind)
+            if kind == 1 or kind == 3 { append(seconds, second) }
+            if kind < 2 {
+                append(firsts, first - last_first)
+                last_first := first
+            }
+        }
+    }
+    alloc cp := 0
+    alloc last := -1
+    loop cp < END {
+        if not has_key(singles, cp) {
+            cp += 1
+            continue
+        }
+        alloc one := singles[cp]
+        # A row of characters with one weight each, which are the same or go up by one.
+        alloc to := cp
+        alloc step := -1
+        loop length(one) == 1 and has_key(singles, to + 1) {
+            alloc [before, after] := [singles[to], singles[to + 1]]
+            if length(after) != 1 or after[0][1] != one[0][1] or after[0][2] != one[0][2] { break }
+            alloc by := after[0][0] - before[0][0]
+            if by != 0 and by != 1 or step >= 0 and by != step { break }
+            step := by
+            to += 1
+        }
+        alloc gap := cp - last - 1
+        append(heads, (to > cp ? 1 + step : 3 * (length(one) - 1)) * 2 + (gap > 0 ? 1 : 0))
+        if gap > 0 { append(heads, gap) }
+        if to > cp { append(heads, to - cp) }
+        weigh(one)
+        last := to
+        cp := to + 1
+    }
+    # Two or three characters that count as one, in the order of their numbers.
+    alloc by_key := {}
+    for g in groups { by_key[(g[0][0] << 21 | g[0][1]) << 21 | (length(g[0]) > 2 ? g[0][2] : 0)] := g }
+    alloc keys := []
+    for g in groups { append(keys, (g[0][0] << 21 | g[0][1]) << 21 | (length(g[0]) > 2 ? g[0][2] : 0)) }
+    keys := sorted(keys)
+    alloc joined := []
+    alloc were := [0, 0, 0]
+    for key in keys {
+        alloc [cps, list] := by_key[key]
+        append(joined, (length(list) - 1) * 2 + length(cps) - 2)
+        for i, c in cps {
+            append(joined, c - were[i] < 0 ? (were[i] - c) * 2 - 1 : (c - were[i]) * 2)
+            were[i] := c
+        }
+        weigh(list)
+    }
+    # Where the weights are worked out from the number of the character: from, how many, the
+    # weight that comes first, and what is taken off for the second.
+    alloc ranges := []
+    for r in rows("PropList.txt") {
+        if r[2] != "Unified_Ideograph" { continue }
+        alloc core := r[0] >= 0x4E00 and r[1] <= 0x9FFF or r[0] >= 0xF900 and r[1] <= 0xFAFF
+        for x in [r[0], r[1] - r[0] + 1, core ? 0xFB40 : 0xFB80, 0] { append(ranges, x) }
+    }
+    alloc bases := {}
+    alloc listed := [[0x17000, 0x187FF, 0xFB00], [0x18800, 0x18AFF, 0xFB01], [0x18D00, 0x18D7F, 0xFB00], [0x18D80, 0x18DFF, 0xFB01], [0x1B170, 0x1B2FF, 0xFB02], [0x18B00, 0x18CFF, 0xFB03]]
+    if length(read.ranges) > 0 { listed := read.ranges }
+    for [from, to, lead] in listed {
+        if not has_key(bases, lead) { bases[lead] := from }
+        # What is in the range and no letter counts as any other unknown character.
+        alloc at := -1
+        for d in data {
+            if d.cp >= from and d.cp <= to { at := d.cp > at ? d.cp : at }
+        }
+        for x in [from, to - from + 1, lead, bases[lead]] { append(ranges, x) }
+    }
+    save("order", ["The order of texts, for order.omg: the root of the Common Locale Data Repository, which is", "the default table of Unicode with a few changes."],
+        [["weights", ["The highest first weight of spaces and punctuation, and how many groups of 256 characters", "there are in which one has weights. Then the characters:", "for each, or for a row of them, a number that is twice what follows and one more when",
+            "some are left out since the last one; how many is the next number. 1 and 2 are rows, 1 of", "characters with the same weight, 2 with weights that go up by one, and how many more there",
+            "are is the next number; 0, 3, 6, ... is one character with 1, 2, 3, ... weights.", "Characters that count as one together: twice how many weights less one, and one more when",
+            "they are three, then the characters, each as the way from the one that was there before.", "Their weights: the third part times 4 and 0 (the second part is 32), 1, 2 (there is", "nothing but that) or 3 (no first part). Second parts. First parts, as the way from the one",
+            "before. Ranges in which weights are worked out: from, how many, the first weight, and what", "is taken from the number for the next."], [[read.most, length(pages)], heads, joined, thirds, seconds, firsts, ranges]]])
+}
+
+proc sorted(list: [Int]): [Int] {
+    alloc n := length(list)
+    if n < 2 { return list }
+    alloc a := sorted(list[:n // 2])
+    alloc b := sorted(list[n // 2:])
+    alloc out := []
+    alloc [i, j] := [0, 0]
+    loop i < length(a) or j < length(b) {
+        if j >= length(b) or i < length(a) and a[i] <= b[j] {
+            append(out, a[i])
+            i += 1
+        } else {
+            append(out, b[j])
+            j += 1
+        }
+    }
+    return out
+}
+
+proc main() {
+    if length(args) < 3 { exit_with_error("usage: make_unicode_tables FOLDER OUT [allkeys.txt]") }
+    folder := args[1]
+    target := args[2]
+    if length(args) > 3 { order := args[3] }
+    alloc data := read_data()
+    write_order(data)
+    if length(args) > 3 { return none }
+    write_case(data)
+    write_kinds(data)
+    write_breaks(data)
+    write_width(data)
+    write_forms(data)
+}
+
+main()
