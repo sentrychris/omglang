@@ -589,6 +589,48 @@ A `finally` block always executes on normal exit, after `except`, before
 re-raising an uncaught error (preserving its exact error kind), and on
 `return`, `break`, or `continue`.
 
+### `defer`
+
+What is opened has to be closed, also when something goes wrong in between.
+`defer` says so in the line behind the opening:
+
+```omg
+proc first_line(path) {
+    alloc f := file_open(path, "r")
+    defer file_close(f)
+    alloc all := file_read(f)
+    return all[:str_find(all, "\n")]
+}
+```
+
+The statement behind `defer`, or a block `defer { ... }`, is carried out when the
+`{ }` around it ends, whichever way: at its end, by `return`, `break` or
+`continue`, or by an error. Of several the last one comes first:
+
+```omg
+proc work() {
+    emit "open"
+    defer emit "close"
+    emit "connect"
+    defer emit "disconnect"
+    emit "read"
+}
+work()          # open, connect, read, disconnect, close
+```
+
+- In a loop it is carried out at the end of each turn, and at the top level of
+  a file when the file ends.
+- It is worked out at the end, with what its variables hold then.
+- It belongs to the block it stands in, not to the whole proc as in Go. In
+  `if f != none { defer file_close(f) }` it would run at once, so that is a
+  SyntaxError. Write `defer { if f != none { file_close(f) } }`.
+- `return`, `break` and `continue` cannot lead out of it.
+
+It does the same as `try { the rest of the block } finally { ... }`, without
+moving the rest one level in.
+
+### Kinds of errors
+
 The error kinds you'll see: `RuntimeError`, `TypeError`, `ValueError`,
 `IndexError`, `KeyError`, `ZeroDivisionError`, `AssertionError`,
 `UndefinedIdentError`, `ModuleImportError`, `FrozenWriteError`, and those

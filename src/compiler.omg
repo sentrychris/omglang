@@ -2227,13 +2227,102 @@ proc parse_block(i: Int): List {
     alloc j := expect("LBRACE", i)
     j := skip_newlines(j)
     alloc stmts := []
+    alloc open := []            # each `defer` so far: [what stands before it, its block, line]
     loop tok_kind(j) != "RBRACE" {
-        alloc r := parse_stmt(j)
-        append(stmts, r[0])
-        j := skip_newlines(r[1])
+        if is_defer(j) {
+            alloc d := parse_defer(j, "RBRACE")
+            append(open, [stmts, d[0], tok_line(j)])
+            stmts := []
+            j := d[1]
+        } else {
+            alloc r := parse_stmt(j)
+            append(stmts, r[0])
+            j := skip_newlines(r[1])
+        }
     }
     cc_block_depth := cc_block_depth - 1
-    return [["block", stmts, line], j + 1]
+    if length(open) == 0 { return [["block", stmts, line], j + 1] }
+    # What follows a `defer` is a `try` that has it as its `finally`.
+    alloc all := []
+    for [before, last, at] in open { all := all + before + [["defer", last, at]] }
+    all := all + stmts
+    alloc k := length(open) - 1
+    loop k >= 0 {
+        alloc [before, last, at] := open[k]
+        stmts := before + [["try", ["block", stmts, at], false, false, last, at]]
+        k := k - 1
+    }
+    alloc block := ["block", stmts, line]
+    append(parse_written, [block, ["block", all, line]])
+    return [block, j + 1]
+}
+
+# --- defer ---
+#
+# `defer S` does S when the block it stands in ends, however that happens. A name
+# `defer` can still be used: it is this word only where a statement begins and another
+# one could begin behind it on the same line, which was never of use.
+alloc parse_deferred := false       # is the parser inside of one?
+
+alloc DEFER_NOT := ["ALLOC", "FUNC", "CLASS", "IMPORT", "RETURN", "BREAK", "CONTINUE"]
+alloc DEFER_START := ["ID", "LBRACE", "EMIT", "FACTS", "IF", "MATCH", "LOOP", "FOR", "TRY", "SELF", "SUPER"] + DEFER_NOT
+
+proc is_defer(i: Int): Bool {
+    return tok_kind(i) == "ID" and tok_val(i) == "defer" and tok_kind(i + 1) in DEFER_START
+}
+
+# Returns the block of a `defer` and where the next statement begins. `end` is what
+# ends the block that it stands in.
+proc parse_defer(i: Int, end: String): List {
+    alloc k := tok_kind(i + 1)
+    if k in DEFER_NOT or is_defer(i + 1) {
+        syntax_error("'" + (k == "ID" ? "defer" : tok_describe(k)) + "' cannot be deferred", i + 1)
+    }
+    alloc around := parse_deferred
+    alloc loops := parse_loops
+    parse_deferred := true
+    parse_loops := 0
+    alloc r := []
+    if k == "LBRACE" {
+        r := parse_block(i + 1)
+    } else {
+        cc_block_depth := cc_block_depth + 1
+        alloc s := parse_stmt(i + 1)
+        cc_block_depth := cc_block_depth - 1
+        r := [["block", [s[0]], tok_line(i)], s[1]]
+    }
+    parse_deferred := around
+    parse_loops := loops
+    alloc next := skip_newlines(r[1])
+    if tok_kind(next) == end {
+        syntax_error("Nothing follows this 'defer' in its block, so it would run at once", i)
+    }
+    return [r[0], next]
+}
+
+# `defer` at the top level of a file. A `try` around the rest would hide from other files
+# what is declared in it, so this is one with nothing in it that stays open until the file
+# ends. defers_nested() makes the other form of it, for who follows what a program does.
+proc open_try(last: List, line: Int): List {
+    alloc node := ["try", ["block", [], line, "open"], false, false, last, line]
+    append(parse_written, [node, ["defer", last, line]])
+    return node
+}
+
+proc is_open_try(node: List): Bool {
+    return node[0] == "try" and length(node[1]) == 4
+}
+
+proc defers_nested(stmts: [List]): [List] {
+    alloc i := 0
+    loop i < length(stmts) {
+        if is_open_try(stmts[i]) {
+            alloc node := stmts[i]
+            return stmts[0:i] + [["try", ["block", defers_nested(stmts[i + 1:]), node[5]], false, false, node[4], node[5]]]
+        }
+        i := i + 1
+    }
+    return stmts
 }
 
 # The block of a proc. It runs when somebody calls it, so an `except` around it
@@ -2241,11 +2330,14 @@ proc parse_block(i: Int): List {
 proc parse_body(i: Int): List {
     alloc around := parse_handlers
     alloc loops := parse_loops
+    alloc deferred := parse_deferred
     parse_handlers := []
     parse_loops := 0
+    parse_deferred := false
     alloc r := parse_block(i)
     parse_handlers := around
     parse_loops := loops
+    parse_deferred := deferred
     return r
 }
 
@@ -2261,7 +2353,9 @@ proc parse_loop_body(i: Int): List {
 
 # The parser says so, because the compiler leaves out the branches that never run.
 proc in_a_loop(what: String, i: Int) {
-    if parse_loops == 0 { syntax_error("'" + what + "' outside of loop", i) }
+    if parse_loops == 0 {
+        syntax_error(parse_deferred ? "'" + what + "' cannot lead out of a 'defer'" : "'" + what + "' outside of loop", i)
+    }
 }
 
 # The `except` blocks that the parser is in, from the outside in: the name of the
@@ -2692,6 +2786,7 @@ proc parse_stmt(i: Int): List {
         return [["func", name, pr[0], body[0], line], body[1]]
     }
     if k == "RETURN" {
+        if parse_deferred { syntax_error("'return' cannot lead out of a 'defer'", i) }
         alloc nk := tok_kind(i + 1)
         if nk == "NL" or nk == "RBRACE" or nk == "EOF" or tok_line(i + 1) > line {
             return [["return", ["none", line], line], i + 1]
@@ -2873,9 +2968,16 @@ proc parse_stmt(i: Int): List {
 proc parse_program(file: String, tokens: [List]): [List] {
     set_parse_state(file, tokens)
     parse_handlers := []
+    parse_deferred := false
     alloc i := skip_newlines(0)
     alloc stmts := []
     loop tok_kind(i) != "EOF" {
+        if is_defer(i) {
+            alloc d := parse_defer(i, "EOF")
+            append(stmts, open_try(d[0], tok_line(i)))
+            i := d[1]
+            continue
+        }
         alloc r := parse_stmt(i)
         append(stmts, r[0])
         i := skip_newlines(r[1])
@@ -7752,6 +7854,8 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
     alloc saved_method_ctx := cc_method_ctx
     alloc saved_top_classes := cc_top_class_names
     alloc saved_type_scopes := cc_type_scopes
+    alloc saved_defers := cc_open_defers
+    cc_open_defers := []
     cc_current_prefix := prefix
     cc_current_file   := resolved
     cc_current_file_idx := cc_intern_file(resolved)
@@ -7785,6 +7889,10 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
         if cc_many {
             # Others may want what is imported here, and not this file.
             cc_load_for_procs(ast[i], true)
+            if is_open_try(ast[i]) {
+                # From here on nothing of others can come between.
+                for later in ast[i:] { cc_load_for_procs(later, true) }
+            }
             cc_many_begin(cc_many_group[resolved])
         } elif cc_block_imports {
             cc_load_for_procs(ast[i], false)
@@ -7792,6 +7900,8 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
         compile_stmt(ast[i])
         i := i + 1
     }
+    cc_close_defers()
+    cc_open_defers := saved_defers
     cc_type_scopes := saved_type_scopes
     cc_top_class_names := saved_top_classes
     cc_method_ctx := saved_method_ctx
@@ -8025,6 +8135,41 @@ proc cc_compile_finally_copy(fin_body: List, compiled_flag: [Bool], above: Dict)
     cc_local_scopes[top] := scope
     compiled_flag[0] := true
     cc_skip_top_dup_check := saved_skip
+}
+
+# The end of a `try` with a `finally`: the block for when nothing went wrong, and the
+# one for an error, which goes on behind it. The SETUP_EXCEPT is at `setup`.
+proc cc_finish_finally(setup: Int, fin_body: List, compiled_flag: [Bool], above: Dict, line: Int) {
+    # A `return` or `break` at the end of the body has a copy of the block too: with
+    # another line between them a debugger knows that these are two.
+    cc_current_line := line
+    cc_emit_simple("POP_BLOCK")
+    cc_compile_finally_copy(fin_body, compiled_flag, above)
+    alloc j_fin_end := cc_placeholder("JUMP")
+    cc_patch(setup, length(cc_code))
+    alloc fin_err_var := "__fin_e_" + cc_next_tmp()
+    cc_current_line := line
+    cc_declare_local(fin_err_var)
+    cc_emit(["STORE_LOCAL", cc_resolve_store(fin_err_var)])
+    cc_emit_keep_trail(fin_err_var)
+    cc_compile_finally_copy(fin_body, compiled_flag, above)
+    cc_current_line := line
+    cc_emit_reraise(fin_err_var)
+    cc_patch(j_fin_end, length(cc_code))
+    cc_declare_all_in(fin_body)
+}
+
+# What `defer` at the top level of this file still has to do, see open_try():
+# [the SETUP_EXCEPT, its block, line].
+alloc cc_open_defers := []
+
+# The file ends here. The last one comes first.
+proc cc_close_defers() {
+    loop length(cc_open_defers) > 0 {
+        alloc [setup, last, line] := list_pop(cc_open_defers)
+        cc_try_depth := cc_try_depth - 1
+        cc_finish_finally(setup, last, [false], cc_local_scopes[-1], line)
+    }
 }
 
 # An error that a handler may raise again keeps the places it came through, in a
@@ -9169,6 +9314,11 @@ proc compile_stmt(stmt: List): Bool {
         alloc fin_body := stmt[4]
         alloc again := length(stmt) > 6
         alloc try_line := stmt[-1]
+        if is_open_try(stmt) {
+            append(cc_open_defers, [cc_placeholder("SETUP_EXCEPT"), fin_body, try_line])
+            cc_try_depth := cc_try_depth + 1
+            return false
+        }
         if fin_body == false {
             alloc handler_idx := cc_placeholder("SETUP_EXCEPT")
             # Track open SETUP_EXCEPT so any return/break/tail-call in the
@@ -9209,23 +9359,7 @@ proc compile_stmt(stmt: List): Bool {
         }
         cc_try_depth := cc_try_depth - 1
         cc_finally_stack := cc_finally_stack[0:length(cc_finally_stack) - 1]
-        # A `return` or `break` at the end of the body has a copy of the block too: with
-        # another line between them a debugger knows that these are two.
-        cc_current_line := try_line
-        cc_emit_simple("POP_BLOCK")
-        cc_compile_finally_copy(fin_body, compiled_flag, above)
-        alloc j_fin_end := cc_placeholder("JUMP")
-        cc_patch(outer_handler_idx, length(cc_code))
-        alloc fin_err_var := "__fin_e_" + cc_next_tmp()
-        cc_current_line := try_line
-        cc_declare_local(fin_err_var)
-        cc_emit(["STORE_LOCAL", cc_resolve_store(fin_err_var)])
-        cc_emit_keep_trail(fin_err_var)
-        cc_compile_finally_copy(fin_body, compiled_flag, above)
-        cc_current_line := try_line
-        cc_emit_reraise(fin_err_var)
-        cc_patch(j_fin_end, length(cc_code))
-        cc_declare_all_in(fin_body)
+        cc_finish_finally(outer_handler_idx, fin_body, compiled_flag, above, try_line)
         return false
     }
     if kind == "func" {
@@ -9912,6 +10046,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     cc_pending_funcs := []
     cc_funcs := []
     cc_break_stack := []
+    cc_open_defers := []
     # Seed the top-level scope dict from `known_globals` without mutating
     # the caller's list.
     alloc top_scope := {}
@@ -9990,6 +10125,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
         compile_stmt(ast[i])
         i := i + 1
     }
+    cc_close_defers()
     if cc_many {
         for path in cc_many_files {
             if cc_find_loaded(path) == false { cc_load_module(path, path, 0) }
@@ -10637,6 +10773,7 @@ proc compile_reset() {
     parse_written := []
     parse_handlers := []
     parse_loops := 0
+    parse_deferred := false
     cc_block_depth := 0
     cc_block_imports := false
     cc_many := false
@@ -11289,11 +11426,7 @@ proc chk_unit(file_path: String, ast: [List]) {
         i := i + 1
     }
     chk_scopes := [top_scope]
-    i := 0
-    loop i < n {
-        chk_stmt(ast[i])
-        i := i + 1
-    }
+    for stmt in defers_nested(ast) { chk_stmt(stmt) }
 }
 
 # Run full compilation checks plus static name/arity verification across
