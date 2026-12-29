@@ -210,8 +210,13 @@ console disk. It does not exercise account creation.
   test need one.
 - LibreOffice writes an `.odt` that says less than the format asks for, and reads one in ways of its own:
   `to_odt.omg` says why where it writes more than seems needed.
+- Suggested changes are marks on letters, ends of paragraphs and rows (`review.omg`), never a list of
+  steps. Whatever deletes something in `desk.omg` goes through `without`, or it is gone without a trace while
+  changes are suggested. `review_test --random` finds such places: it refuses all and wants the old text.
+- In `.odt` what is to go stands in a list of its own, and rows of tables are an addition of
+  LibreOffice to the format. How that is said was found by saving with LibreOffice and by giving it our files.
 - No file of it was opened in Word. Whoever has Word should do that first.
-- Left: checking of spelling, comments, suggested changes, drawings and charts, cropping in the window. All
+- Left: checking of spelling, drawings and charts, cropping in the window. All
   pictures of a long document stay in memory as pixels once they were seen (`paint.pixels`).
 
 ## What comes next
