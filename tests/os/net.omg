@@ -180,12 +180,17 @@ proc udp_make(src, sport, dst, dport, len) {
 
 # A segment without options, with `len` bytes of data that are at fr + 54.
 proc tcp_make(src, sport, dst, dport, seq, ack, flags, len) {
+    return tcp_make_with(0, src, sport, dst, dport, seq, ack, flags, len)
+}
+
+# The first `options` of these bytes, 4 to 40, are options.
+proc tcp_make_with(options, src, sport, dst, dport, seq, ack, flags, len) {
     alloc t := fr + 34
     put_be16(t, sport)
     put_be16(t + 2, dport)
     put_be32(t + 4, seq)
     put_be32(t + 8, ack)
-    __poke8(t + 12, 0x50)
+    __poke8(t + 12, 0x50 + (options << 2))
     __poke8(t + 13, flags)
     put_be16(t + 14, 65535)
     put_be16(t + 18, 0)
@@ -657,6 +662,151 @@ proc test_nothing_lost() {
     rounds(10 * pit_hz)
     udp_close(sk)
     return 0
+}
+
+# --- What an Acknowledgement Costs ------------------------------------------------------
+
+alloc ACKS             := 4000
+alloc their_port       := 3000            # of the last connection
+
+# One that says which parts of ours have arrived, `n` of them: they are at addr_a, as pairs
+# of numbers that count from `una`. Returns how often a segment was looked at for it.
+proc parts_arrive(una, n) {
+    alloc o := fr + 54
+    put_be32(o, n == 0 ? 0x01010101 : 0x01010500 | (2 + n * 8))
+    alloc i := 0
+    loop i < n * 2 {
+        put_be32(o + 4 + i * 4, una + __peek64(addr_a + i * 8))
+        i += 1
+    }
+    alloc len := tcp_make_with(4 + n * 8, FAR, their_port, US, 80, 9001, una, ACK, 4 + n * 8)
+    alloc before := seg_looks
+    arrives(fr, len)
+    return seg_looks - before
+}
+
+# A connection of a stranger with `most` segments on their way, each with 536 bytes. With
+# `parts` he can say which of them have arrived.
+proc much_on_its_way(l, most, parts) {
+    their_port += 1
+    alloc from := out_n
+    alloc o := fr + 54
+    put_be32(o, 0x02040218)                 # at most 536 bytes in one,
+    put_be32(o + 4, parts ? 0x04020303 : 0x01010303)
+    put_be32(o + 8, 0x08010101)             # and a window that is 256 times as large
+    arrives(fr, tcp_make_with(12, FAR, their_port, US, 80, 9000, 0, SYN, 12))
+    alloc f := sent4(from, 6)
+    expect(f != 0, "a call with options is answered")
+    alloc una := get_be32(f + 38) + 1
+    arrives(fr, tcp_make(FAR, their_port, US, 80, 9001, una, ACK, 0))
+    alloc sk := stream_accept(l, 0)
+    expect(sk > 0, "a call with options arrives")
+    tk_set(sk, TK_TX_MOST, TCP_BUF_MOST)
+    tk_set(sk, TK_SND_WND, TCP_BUF_MOST)
+    tk_set(sk, TK_CWND, TCP_BUF_MOST)
+    alloc sent := 0
+    loop tk(sk, TK_SEG_COUNT) < most {
+        tk_set(sk, TK_PACE_NEXT, 0)
+        if stream_put(sk, 0, outs, 536 * 40, 0, 0) <= 0 { rounds(1) }
+        sent += 1
+        expect(sent < 100000, "much can be on its way")
+    }
+    return sk
+}
+
+proc hangs_up(sk, una) {
+    arrives(fr, tcp_make(FAR, their_port, US, 80, 9001, una, RST, 0))
+    return stream_close(sk)
+}
+
+proc part(i, from, to) {
+    __poke64(addr_a + i * 16, from * 536)
+    return __poke64(addr_a + i * 16 + 8, to * 536)
+}
+
+# Parts by chance, and some time between them. What is lost goes out again, more follows, and
+# after each acknowledgement the kernel has to know the same as somebody who looks at everything.
+proc some_parts(sk, times) {
+    loop times > 0 {
+        times -= 1
+        alloc una := tk(sk, TK_SND_UNA)
+        alloc all := __udiv(seq_diff(tk(sk, TK_SND_NXT), una), 536)
+        alloc n := 1 + pick(3)
+        alloc i := 0
+        alloc near := pick(all + 1)
+        loop i < n {
+            alloc from := one(2) ? pick(all + 1) : min2(near + pick(20), all)
+            part(i, from, min2(from + 1 + pick(one(3) ? 1000 : 6), all))
+            i += 1
+        }
+        if one(20) { una := una + pick(min2(all, 300) + 1) * 536 - one(4) * pick(100) }
+        if seq_diff(una, tk(sk, TK_SND_UNA)) < 0 { una := tk(sk, TK_SND_UNA) }
+        parts_arrive(una, n)
+        segments_are_well(sk)
+        extra_us += pick(3000)
+        if extra_us > 6000 {
+            tk_set(sk, TK_CWND, pick(TCP_BUF_MOST) + 3000)
+            tk_set(sk, TK_SND_WND, TCP_BUF_MOST)
+            extra_us := 0
+            rounds(one(10) ? 1 + pick(40) : 1)
+            stream_put(sk, 0, outs, 536 * pick(200), 0, 0)
+            segments_are_well(sk)
+        }
+    }
+    return 0
+}
+
+# Somebody who sends many acknowledgements, which cost him nothing, may not have the kernel
+# look at everything that is on its way for each of them.
+proc test_work() {
+    ip_configure(US, 0xFFFFFF00, GATE, NAMES, MADE_DHCP)
+    arp_heard(GATE)
+    alloc l := listens(80)
+    alloc most := 4000
+    alloc sk := much_on_its_way(l, most, 1)
+    alloc una := tk(sk, TK_SND_UNA)
+    alloc i := 0
+    alloc n := 0
+    # All but the first has arrived, and that is said again and again, in two ways.
+    loop i < ACKS {
+        if i & 1 { part(0, most - 2, most - 1) } else { part(0, 1, most - 1) }
+        n += parts_arrive(una, 1)
+        i += 1
+    }
+    expect(n < ACKS * 100, "what was said before costs little")
+    hangs_up(sk, una)
+    # Every other one has, and is said by itself.
+    sk := much_on_its_way(l, most, 1)
+    una := tk(sk, TK_SND_UNA)
+    n := 0
+    i := 0
+    loop i < most // 2 - 4 {
+        part(0, 2 * i + 1, 2 * i + 2)
+        n += parts_arrive(una, 1)
+        i += 1
+    }
+    expect(n < SEG_LOOKS + ACKS * 50, "gaps cost little")
+    segments_are_well(sk)
+    hangs_up(sk, una)
+    # The same for somebody who cannot say which parts have arrived. He says that he waits, and
+    # then that he has got one byte more.
+    sk := much_on_its_way(l, most, 0)
+    una := tk(sk, TK_SND_UNA)
+    n := 0
+    i := 0
+    loop i < ACKS {
+        if i % 200 == 199 { una += 1 }
+        n += parts_arrive(una, 0)
+        i += 1
+    }
+    expect(n < ACKS * 50, "waiting costs little")
+    segments_are_well(sk)
+    hangs_up(sk, una)
+    sk := much_on_its_way(l, 1000, 1)
+    some_parts(sk, 3000)
+    hangs_up(sk, tk(sk, TK_SND_UNA))
+    stream_close(l)
+    return rounds(400)
 }
 
 proc dhcp_starts() {
@@ -1621,6 +1771,43 @@ proc some_rules() {
 }
 
 # What has to be so whatever has come.
+# What a connection knows of the segments on their way, looked at one by one. The kernel does
+# not do that, so nothing may be missing in what lets it pass over them.
+proc segments_are_well(sk) {
+    alloc n := tk(sk, TK_SEG_COUNT)
+    alloc flagged := 0
+    alloc arrived := 0
+    alloc lost := 0
+    alloc gone := 0
+    alloc upto := -1
+    alloc time := tk(sk, TK_RACK_TIME)
+    alloc i := 0
+    loop i < n {
+        alloc e := seg_at(sk, i)
+        alloc flags := __peek32(e + SG_FLAGS)
+        alloc end := __peek32(e + SG_END)
+        flagged += flags != 0
+        arrived += (flags & SGF_SACKED) != 0
+        lost += (flags & SGF_LOST) != 0
+        if (flags & (SGF_SACKED | SGF_LOST)) != 0 { gone += seg_len(e) }
+        expect((flags & SGF_SACKED) == 0 or (flags & SGF_LOST) == 0, "what has arrived is not lost")
+        expect(i == 0 or __peek32(seg_at(sk, i - 1) + SG_END) == __peek32(e + SG_SEQ), "segments have no gaps")
+        if upto >= 0 {
+            expect(seq_diff(end, upto) > 0 or (flags & SGF_SACKED) != 0, "all has arrived that is passed over")
+        }
+        if tk(sk, TK_SACK_OK) != 0 {
+            if (flags & SGF_SACKED) != 0 and (upto < 0 or seq_diff(__peek64(e + SG_UPTO), upto) > 0) { upto := __peek64(e + SG_UPTO) }
+            if (flags & SGF_LOST) != 0 { expect(seq_diff(__peek32(e + SG_SEQ), tk(sk, TK_LOST_FROM)) >= 0, "nothing lost is passed over") }
+            if (flags & (SGF_SACKED | SGF_LOST)) == 0 and __peek64(e + SG_TIME) < time {
+                expect(tk(sk, TK_LOSS_AT) != 0, "somebody looks again for what may be lost")
+            }
+        }
+        i += 1
+    }
+    expect(flagged == tk(sk, TK_SEG_FLAGGED) and arrived == tk(sk, TK_SEG_SACKED), "segments that have arrived are counted")
+    return expect(lost == tk(sk, TK_SEG_LOST) and gone == tk(sk, TK_SEG_GONE), "and those that are lost")
+}
+
 proc all_is_well() {
     alloc sk := sk_first()
     alloc many := 0
@@ -1634,6 +1821,7 @@ proc all_is_well() {
             expect(tk(sk, TK_TX_LEN) >= 0 and tk(sk, TK_TX_LEN) <= max2(tk(sk, TK_TX_SIZE), 0), "what waits to be sent has its place")
             expect(tk(sk, TK_STATE) < TS_SYN_SENT or (out >= 0 and next >= 0 and next <= out), "numbers of what was sent are in order")
             expect(tk(sk, TK_GAPS) >= 0 and tk(sk, TK_GAPS) <= 16, "there are few gaps")
+            if tk(sk, TK_STATE) >= TS_ESTABLISHED { segments_are_well(sk) }
         } else {
             expect(tk(sk, SK_RX_COUNT) >= 0 and tk(sk, SK_RX_BYTES) >= 0 and tk(sk, SK_RX_BYTES) <= 2 * UDP_QUEUE_MAX, "few datagrams wait")
             expect((tk(sk, SK_RX_COUNT) == 0) == (tk(sk, SK_RX_HEAD) == 0), "datagrams are counted")
@@ -1738,6 +1926,7 @@ proc main(stack) {
         test_shorter_line()
         test_nothing_lost()
         test_dhcp_woken()
+        test_work()
         say("ok what was possible once")
         return 0
     }
