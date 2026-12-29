@@ -285,6 +285,35 @@ static void bare_cost_skip(int64_t us) {
     bare_cost.last_wall += us;
 }
 
+/* The system has found `name`. It is brought up once, and let go of when it is gone. */
+static void bare_stick_seen(const char *name) {
+    int free_at = -1;
+    for (int i = 0; i < BARE_MAX_STICKS; i++) {
+        if (!bare_stick[i].name[0]) { if (free_at < 0) free_at = i; }
+        else if (strcmp(bare_stick[i].name, name) == 0) { bare_stick[i].there = 1; return; }
+    }
+    if (free_at < 0 || strlen(name) >= sizeof bare_stick[0].name) return;
+    char dir[128];
+    snprintf(dir, sizeof dir, BARE_STICKS "/%s", name);
+    strcpy(bare_stick[free_at].name, name);
+    bare_stick[free_at].there = 1;
+    bare_stick[free_at].on = bare_stick_open(name, dir);
+    bare_say("stick %s%s%s", name, bare_stick[free_at].on ? "" : ": ", bare_stick[free_at].on ? "" : strerror(errno));
+}
+
+static void bare_sticks(void) {
+    for (int i = 0; i < BARE_MAX_STICKS; i++) bare_stick[i].there = 0;
+    bare_find_sticks();
+    for (int i = 0; i < BARE_MAX_STICKS; i++) {
+        if (!bare_stick[i].name[0] || bare_stick[i].there) continue;
+        char dir[128];
+        snprintf(dir, sizeof dir, BARE_STICKS "/%s", bare_stick[i].name);
+        if (bare_stick[i].on) bare_stick_close(dir);
+        bare_say("stick %s is gone", bare_stick[i].name);
+        bare_stick[i].name[0] = 0;
+    }
+}
+
 static int bare_boot_number(void) {
     int n = 0;
     FILE *f = fopen(BARE_LOGS "/count.txt", "re");
@@ -337,13 +366,14 @@ __attribute__((constructor)) static void omg_first_program(int argc, char **argv
             bare_card_alarm();
             return;                         /* and main() begins */
         }
-        int64_t begin = bare_us(), noted = 0;
+        int64_t begin = bare_us(), noted = 0, looked = 0;
         int status = 0, facts = 0;
         pid_t got = 0;
         while (child > 0 && (got = waitpid(child, &status, WNOHANG)) != child) {
             while (got > 0) got = waitpid(-1, NULL, WNOHANG);
             usleep(100000);
             int64_t t = bare_us() - begin;
+            if (t - looked > 1000000) { looked = t; bare_sticks(); }
             /* When the picture is there, note how the hardware is set up;
              * the kernel's words are written out first, in case that stops it. */
             if (have_card && !facts && t > 4000000) {
