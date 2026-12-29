@@ -46,6 +46,25 @@ larger changes are listed; the pull requests have the rest.
     no longer overwrites a log; in the folder of somebody else's repository only the
     commands that need it refuse.
 - Printing and scanning believe a certificate that nobody signed for one question only.
+- G53. When a server asks for a name and a password, or a page for files, the web
+  browser shows the same dialogs as all other programs: in the user's language and
+  theme, from right to left where that is right, and read aloud. Errors of secure
+  connections are in the user's language too. After following a link the screen reader
+  says the name of the new page; it said only "page".
+- G54. The film player has chapters, and shows subtitles that are pictures (as on DVDs
+  and Blu-ray discs), in the film or beside it. The picture viewer, the file manager and
+  printing read AVIF photos. Repaired in AV1: some films with pictures out of order took
+  the wrong one for an earlier one, and in rare films of 12 bits white samples became black.
+- K52. Programs of this year's Linux systems (glibc 2.42 and later, as in Ubuntu 26.04)
+  see a terminal on OMG OS: before, their shells had no prompt and no editing. Ctrl+S,
+  Ctrl+Q, Ctrl+V and Ctrl+R work. New calls: `splice`, `tee`, `vmsplice`, sealed memory
+  files, `execveat`, `pidfd_getfd`, `kcmp`, `unshare`, `syslog`, `reboot`,
+  `process_madvise` and others.
+- In the installer a password for the disk that was typed before another keyboard was
+  chosen could be another one than the person thought (`"` and `@` change places between
+  the US and the UK keyboard). The choice stands before the password now, is for the
+  desktop as well, and forgets what was typed before. So does the login screen when a new
+  person chooses another keyboard after the password.
 - K52. Programs of Linux find out what they have used: `getrusage` and `/proc/N/io` have
   real numbers, and some sixty files of `/proc` and `/sys` are new. Files can have holes
   (`fallocate`, `SEEK_HOLE`).
