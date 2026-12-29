@@ -36,7 +36,7 @@ while read -r mark expired home; do
 done <<< "$CI_MARKS"
 EOF
 chmod +x "$TMPDIR_TEST/gh/gh"
-ci_tested() { CI_MARKS="$1" GITHUB_REPOSITORY=a/b PATH="$(in_path "$TMPDIR_TEST/gh"):$PATH" "$REPO_ROOT/scripts/ci-tested.sh" "${2-$ci_tree}" | tr -d '\r'; }
+ci_tested() { CI_MARKS="$1" GITHUB_REPOSITORY=a/b PATH="$(in_path "$TMPDIR_TEST/gh"):$PATH" "$REPO_ROOT/scripts/ci-tested.sh" "${2-$ci_tree}" "${3-tested}" | tr -d '\r'; }
 if command -v jq > /dev/null; then
     assert_eq "on every system" "all" "$(ci_tested "tested-some-$ci_tree false 1
 tested-all-$ci_tree false 1")"
@@ -44,6 +44,7 @@ tested-all-$ci_tree false 1")"
     assert_eq "other files were" "no" "$(ci_tested "tested-all-${ci_tree/5/6} false 1")"
     assert_eq "a mark that has gone does not count" "no" "$(ci_tested "tested-all-$ci_tree true 1")"
     assert_eq "nor does one from a fork" "no" "$(ci_tested "tested-all-$ci_tree false 2")"
+    assert_eq "a release that was tried is something else" "no all" "$(ci_tested "tried-all-$ci_tree false 1") $(ci_tested "tried-all-$ci_tree false 1" "$ci_tree" tried)"
     assert_eq "nobody can tell" "no no" "$(ci_tested broken) $(ci_tested "tested-all- false 1" "")"
 else
     echo "  (skipped: jq not installed)"
