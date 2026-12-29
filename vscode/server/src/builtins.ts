@@ -45,6 +45,9 @@ function b(doc: BuiltinDoc): BuiltinDoc {
     return doc;
 }
 
+const NOT_PROMISED = 'For the standard library only: it may change with any version.';
+const ONLY_MACHINE_CODE = 'In machine code only so far: a RuntimeError in programs built through C, in JavaScript and with `--vm`.';
+
 export const BUILTINS: readonly BuiltinDoc[] = [
     // --- Strings and characters ------------------------------------------
     b({
@@ -1686,6 +1689,111 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['process_start', 'process_event', 'signal_action']
     }),
     b({
+        name: 'co_make',
+        category: 'Coroutines',
+        signatures: ['co_make(work)', 'co_make(work, owner)'],
+        params: [
+            { name: 'work', doc: 'A proc without parameters.' },
+            { name: 'owner', doc: 'With one it is a task: co_wait() inside stands still for whoever runs the task.' }
+        ],
+        minArgs: 1, maxArgs: 2,
+        summary: 'Makes a coroutine: a proc that can stand still in the middle and go on later.',
+        details: NOT_PROMISED,
+        returns: 'The coroutine, which has not begun yet.',
+        returnType: 'proc',
+        raises: ['TypeError: `work` is no proc or has parameters.'],
+        platform: ONLY_MACHINE_CODE,
+        example: 'alloc c := co_make(proc() { co_rest(1) return 2 })\nemit co_run(c)   # → true\nemit co_value(c) # → 1',
+        see: ['co_run', 'co_value']
+    }),
+    b({
+        name: 'co_run',
+        category: 'Coroutines',
+        signatures: ['co_run(c)', 'co_run(c, value)'],
+        params: [
+            { name: 'c', doc: 'What co_make() gave.' },
+            { name: 'value', doc: 'What co_rest() or co_wait() gives in there, none without it.' }
+        ],
+        minArgs: 1, maxArgs: 2,
+        summary: 'Lets a coroutine go on until it stands still or has ended.',
+        details: NOT_PROMISED,
+        returns: 'true when it stands still, false when it has ended.',
+        returnType: 'bool',
+        raises: ['ValueError: it has ended already. RuntimeError: it runs.'],
+        platform: ONLY_MACHINE_CODE,
+        example: 'alloc c := co_make(proc() { return 2 })\nemit co_run(c)   # → false\nemit co_value(c) # → 2',
+        see: ['co_make', 'co_fail']
+    }),
+    b({
+        name: 'co_fail',
+        category: 'Coroutines',
+        signatures: ['co_fail(c, text)'],
+        params: [
+            { name: 'c', doc: 'What co_make() gave.' },
+            { name: 'text', doc: 'The error, such as `"CancelledError: enough"`.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Lets a coroutine go on with an error that is raised where it stands.',
+        details: NOT_PROMISED,
+        returns: 'true when it stands still again, false when it has ended.',
+        returnType: 'bool',
+        raises: ['ValueError: it has ended already. RuntimeError: it runs.'],
+        platform: ONLY_MACHINE_CODE,
+        example: 'alloc c := co_make(proc() { try { co_rest(1) } finally { emit "tidied up" } })\nco_run(c)\nemit co_fail(c, "OwnError: stop") # → false',
+        see: ['co_run']
+    }),
+    b({
+        name: 'co_value',
+        category: 'Coroutines',
+        signatures: ['co_value(c)'],
+        params: [
+            { name: 'c', doc: 'What co_make() gave.' }
+        ],
+        minArgs: 1, maxArgs: 1,
+        summary: 'What a coroutine handed out when it stood still, or what its proc returned.',
+        details: NOT_PROMISED,
+        returns: 'That value.',
+        returnType: 'any',
+        raises: ['The error that ended it, each time. RuntimeError: it runs.'],
+        platform: ONLY_MACHINE_CODE,
+        example: 'alloc c := co_make(proc() { co_rest("half") return "whole" })\nco_run(c)\nemit co_value(c) # → half',
+        see: ['co_run', 'co_rest']
+    }),
+    b({
+        name: 'co_rest',
+        category: 'Coroutines',
+        signatures: ['co_rest(value)'],
+        params: [
+            { name: 'value', doc: 'What co_value() gives meanwhile.' }
+        ],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Stands still, for whoever runs this coroutine.',
+        details: NOT_PROMISED,
+        returns: 'The value of the next co_run().',
+        returnType: 'any',
+        raises: ['RuntimeError: not in a coroutine, or in a proc that C or the runtime has called.'],
+        platform: ONLY_MACHINE_CODE,
+        example: 'alloc c := co_make(proc() { emit co_rest(1) })\nco_run(c)\nco_run(c, "again") # → again',
+        see: ['co_run']
+    }),
+    b({
+        name: 'co_wait',
+        category: 'Coroutines',
+        signatures: ['co_wait(value)'],
+        params: [
+            { name: 'value', doc: 'What co_value() of the task gives meanwhile.' }
+        ],
+        minArgs: 1, maxArgs: 1,
+        summary: 'The task stands still, with all coroutines that it runs.',
+        details: NOT_PROMISED,
+        returns: 'The value of the next co_run() of the task.',
+        returnType: 'any',
+        raises: ['RuntimeError: not in a task, or in a proc that C or the runtime has called.'],
+        platform: ONLY_MACHINE_CODE,
+        example: 'alloc t := co_make(proc() { emit co_wait(1) }, "owner")\nco_run(t)\nco_run(t, "again") # → again',
+        see: ['co_make', 'co_rest']
+    }),
+    b({
         name: 'fork',
         category: 'Time and process',
         signatures: ['fork()'],
@@ -2695,6 +2803,7 @@ export const RAW_OPS: readonly RawOpDoc[] = [
     raw('__rsp()', 'The stack pointer.'),
     raw('__rbp()', 'The frame pointer.'),
     raw('__unwind(rsp, rbp, target, a, b)', 'Resets the stack and frame pointers and jumps to `target`: how a raised error reaches its handler.'),
+    raw('__switch(save, sp, start)', 'Goes over to another stack: `save` gets where this one stands, `sp` is what was saved there, or the top of a new stack on which the proc at `start` is called.'),
     raw('__sym(name)', 'The address of a named proc or data item. Takes a string literal.'),
     raw('__brk()', 'A breakpoint instruction (`int3`).'),
     raw('__import(name)', 'A Windows system function, named as `"kernel32.dll!WriteFile"`. Windows only.')
