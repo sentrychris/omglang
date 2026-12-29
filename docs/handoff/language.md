@@ -16,6 +16,7 @@ requests brought:
 - Debug information for Windows (`--build --debug`).
 - Programs at another address each time ([ADR 40](../adr/0040-programs-anywhere-in-memory.md)).
 - `std/time` and `time_zone()`: dates and time zones.
+- `std/deflate`, `std/zlib`, `std/gzip` and `std/zstd` pack and unpack. Before, Zstandard could only be unpacked.
 - Names of procs in executables for Linux, for gdb, perf and crash reports. `strip`
   takes them out: 90 KB in `omg`, 4 KB in the smallest program.
 - Errors with kinds of their own: `raise("ConfigError", text)`, `except err: KeyError | IndexError`,
@@ -120,7 +121,7 @@ such questions go round in circles, so they stop at what they are asking already
 
 `tools/lib` has them too, for what 35 suites give its procs. Where a list of bytes is asked for, the
 type is `[Int]`, because plain lists of numbers work as well. Loops that are worth it take `Bytes`
-and are handed one: `_bytes` in `deflate.omg`. That and the types made gzip 19 % faster, md5sum 12 %
+and are handed one: `bytes_of` in `std/deflate/unpacking.omg`. That and the types made gzip 19 % faster, md5sum 12 %
 and sha512sum 8 % (12 MB, the least of five runs). For SHA-256, CRC-32, xz and bzip2 it changed nothing
 that could be measured.
 
