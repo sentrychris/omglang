@@ -6,8 +6,12 @@
 # tar file, made smaller with gzip, with everything in a directory
 # NAME-VERSION. `tar xzf` unpacks it too.
 #
-# The same files always make the same bytes: they are in the order of
-# their names, and there are no times, owners or permissions.
+# The same files always make the same tar file: they are in the order of
+# their names, and there are no times, owners or permissions. Its SHA-256
+# is what this program means by the content of a package. Whoever makes it
+# smaller, and however well, the content stays the same:
+#
+#     gunzip < shapes-1.2.0.tar.gz | sha256sum
 #
 # Reading believes nothing. Only plain files with names that are good on
 # every system are taken, no two of which differ only in capital letters,
@@ -15,6 +19,7 @@
 
 import "std/str" as str
 import "std/bytes" as raw
+import "std/crypto" as crypto
 import "../lib/deflate.omg" as deflate
 import "../lib/inflate.omg" as inflate
 import "disk.omg" as disk
@@ -40,8 +45,23 @@ proc _left_out(p, list) {
     return false
 }
 
-# The files that belong to the package in `dir`, by name. Hidden ones, the
-# packages it uses and its lock file do not.
+# Does what is called `name` in the folder `here` of a package ("" is the
+# package itself) belong to it? Hidden files, the packages it uses and its
+# lock file do not.
+proc _belongs(here, name, m) {
+    if name[0] == "." or here == "" and name in ["packages", "omg.lock"] { return false }
+    return not _left_out(here == "" ? name : f"{here}/{name}", m.leave_out)
+}
+
+# Something at `p` that is no folder: can it be in a package? Panics when not.
+proc _may_be_in(p, kind) {
+    if kind != "file" { panic(f"{p} is not a plain file, and only those can be in a package; leave_out in {manifest.FILE} can name it") }
+    alloc fault := names.path_fault(p)
+    if fault != "" { panic(f"{p} cannot be in a package: {fault}") }
+    return true
+}
+
+# The files that belong to the package in `dir`, by name.
 proc members(dir, m) {
     alloc out := []
     alloc todo := [""]
@@ -49,21 +69,39 @@ proc members(dir, m) {
         alloc here := list_pop(todo)
         for name in read_dir(here == "" ? dir : f"{dir}/{here}") {
             alloc p := here == "" ? name : f"{here}/{name}"
-            if name[0] == "." or p in ["packages", "omg.lock"] or _left_out(p, m.leave_out) { continue }
+            if not _belongs(here, name, m) { continue }
             alloc at := file_info(f"{dir}/{p}")
             if at == none { continue }
             if at.kind == "dir" {
                 append(todo, p)
                 continue
             }
-            if at.kind != "file" { panic(f"{p} is not a plain file, and only those can be in a package; leave_out in {manifest.FILE} can name it") }
-            alloc fault := names.path_fault(p)
-            if fault != "" { panic(f"{p} cannot be in a package: {fault}") }
+            _may_be_in(p, at.kind)
             append(out, p)
             if length(out) > MOST_FILES { panic(f"these are more than {MOST_FILES} files, which is too many for a package") }
         }
     }
     return by_name(out)
+}
+
+# Those of [[path, kind, bytes], ...] that belong to the package, which is
+# how git.omg gives the files of a commit: [[path, bytes], ...].
+proc of_commit(all, m) {
+    alloc out := []
+    for f in all {
+        alloc here := ""
+        alloc inside := true
+        for name in str.split(f[0], "/") {
+            inside := inside and _belongs(here, name, m)
+            here := here == "" ? name : f"{here}/{name}"
+        }
+        # another repository in this one, which nobody has fetched
+        if not inside or f[1] == "other" { continue }
+        _may_be_in(f[0], f[1])
+        append(out, [f[0], f[2]])
+        if length(out) > MOST_FILES { panic(f"these are more than {MOST_FILES} files, which is too many for a package") }
+    }
+    return out
 }
 
 # A list of names in the order of their characters.
@@ -133,7 +171,29 @@ proc _head(p, size) {
 # The bytes of the archive of the package in `dir`, whose manifest is `m`.
 proc pack(dir, m) {
     manifest.check_package(m)
-    alloc list := members(dir, m)
+    return packed(m, [[p, _read(dir, p)] for p in members(dir, m)])
+}
+
+proc _read(dir, p) {
+    alloc b := disk.bytes(f"{dir}/{p}")
+    if b == none { panic(f"{dir}/{p} cannot be read") }
+    return b
+}
+
+# The archive with these files, [[path, bytes], ...], of the package whose
+# manifest is `m`.
+proc packed(m, files) {
+    alloc out := deflate.gzip(tar(m, files))
+    if length(out) > MOST_PACKED { panic("the archive is larger than 64 MB") }
+    return out
+}
+
+# The same before it is made smaller.
+proc tar(m, files) {
+    manifest.check_package(m)
+    alloc named := {}
+    for f in files { named[f[0]] := f[1] }
+    alloc list := by_name([f[0] for f in files])
     _check_names(list)
     for name in dict_keys(m.programs) {
         if not m.programs[name].file in list { panic(f"{m.where}: the program {name} is made from {m.programs[name].file}, which is not in the package") }
@@ -141,8 +201,7 @@ proc pack(dir, m) {
     alloc parts := []
     alloc total := 0
     for p in list {
-        alloc b := disk.bytes(f"{dir}/{p}")
-        if b == none { panic(f"{dir}/{p} cannot be read") }
+        alloc b := named[p]
         if signify.is_secret(b) { panic(f"{p} holds a secret key, which must not get into a package") }
         total += length(b)
         if total > MOST { panic("the package is larger than 256 MB") }
@@ -151,9 +210,7 @@ proc pack(dir, m) {
         append(parts, bytes_repeat(0, (BLOCK - length(b) % BLOCK) % BLOCK))
     }
     append(parts, bytes_repeat(0, 2 * BLOCK))
-    alloc out := deflate.gzip(raw.concat(parts))
-    if length(out) > MOST_PACKED { panic("the archive is larger than 64 MB") }
-    return out
+    return raw.concat(parts)
 }
 
 # --- reading ----------------------------------------------------------------------------------
@@ -187,10 +244,16 @@ proc _text(b) {
 # another one needs a directory.
 proc _check_names(list) {
     alloc seen := {}
+    alloc folders := {}
     for p in list {
         alloc small := names.lower(p)
         if has_key(seen, small) { panic(f"the package has {seen[small]} and {p}, which are one file on some systems") }
         seen[small] := p
+        for i, c in p {
+            if c != "/" { continue }
+            if has_key(folders, small[:i]) and folders[small[:i]] != p[:i] { panic(f"the package has the folders {folders[small[:i]]} and {p[:i]}, which are one on some systems") }
+            folders[small[:i]] := p[:i]
+        }
     }
     for p in list {
         alloc small := names.lower(p)
@@ -201,11 +264,20 @@ proc _check_names(list) {
     return true
 }
 
-# What is in an archive: {manifest, files: [[name, bytes]]}. `where` is
-# what to call it in messages.
-proc open(packed, where) {
-    if length(packed) > MOST_PACKED { panic(f"{where} is larger than 64 MB") }
-    alloc b := inflate.gunzip_most(packed, MOST + BLOCK * (2 * MOST_FILES + 2))
+# The tar file in an archive, or false.
+proc _unpacked(b) { return inflate.gunzip_most(b, MOST + BLOCK * (2 * MOST_FILES + 2)) }
+
+# What this archive holds, as a hash, or "" when it is none.
+proc content(b) {
+    alloc all := length(b) > MOST_PACKED ? false : _unpacked(b)
+    return all == false ? "" : crypto.sha256_hex(all)
+}
+
+# What is in an archive: {manifest, files: [[name, bytes]], content}.
+# `where` is what to call it in messages.
+proc open(packed_, where) {
+    if length(packed_) > MOST_PACKED { panic(f"{where} is larger than 64 MB") }
+    alloc b := _unpacked(packed_)
     if b == false { panic(f"{where} cannot be unpacked: it is no gzip file, or damaged, or too large") }
     alloc files := []
     alloc top := ""
@@ -243,12 +315,12 @@ proc open(packed, where) {
     _check_names([f[0] for f in files])
     alloc m := none
     for f in files {
-        if f[0] == manifest.FILE { m := manifest.read(bytes_to_string(f[1]), f"{manifest.FILE} in {where}") }
+        if f[0] == manifest.FILE { m := manifest.read_theirs(bytes_to_string(f[1]), f"{manifest.FILE} in {where}") }
     }
     if m == none { panic(f"{where} has no {manifest.FILE}") }
     manifest.check_package(m)
     if top != f"{m.name}-{version.text(m.version)}" { panic(f"{where} has the directory {top}, but its {manifest.FILE} says {m.name} {version.text(m.version)}") }
-    return {manifest: m, files: files}
+    return {manifest: m, files: files, content: crypto.sha256_hex(b)}
 }
 
 # Write the files of an opened archive into the new directory `dir`.

@@ -14,41 +14,74 @@
 
 import "std/str" as str
 import "version.omg" as version
+import "source.omg" as source
 
 alloc ROOT := ""
+alloc MOST := 500                  # packages that are looked into for one project
 
 proc _who(name) { return name == ROOT ? "this project" : name }
 
-# `needs`, of the project: {name: {version, from, path}}.
+# `needs`, of the project: {name: {version, from, path, git}}, and so are
+# those of every entry.
 # `lists`: {name of a source: {name of a package: [oldest, ..., newest]}}.
 # `locals`, the packages that are directories of this computer:
-# {name: {version, needs}}, with needs like the project's.
+# {name: {version, needs}}.
+# `repos` looks into Git repositories, each of which is a source with one
+# package that is called by its address: repos.versions(address, name) gives
+# what a list would have, and repos.load(entry) what the entry needs, when
+# that is none. With `repos` none, only what `lists` has is there.
 #
 # Gives {name: {name, version, source, needs, ...}}, with the entry of the
 # source's list, and source none for a local one.
-proc resolve(needs, lists, locals) {
+proc resolve(needs, lists, locals, repos := none) {
+    alloc found := {}
+    proc all_of(source, name) {
+        if has_key(lists, source) { return has_key(lists[source], name) ? lists[source][name] : [] }
+        if repos == none { return [] }
+        alloc key := f"{source} {name}"
+        if not has_key(found, key) {
+            alloc look := repos.versions
+            found[key] := look(source, name)
+        }
+        return found[key]
+    }
+    proc looked_into(x) {
+        if x != none and x.needs == none {
+            alloc load := repos.load
+            load(x)
+        }
+        return x
+    }
+
     # Which source a package comes from, for somebody who has theirs from
-    # `their` ("" for the project and what is local).
-    proc source_for(name, their, by) {
+    # `their` ("" for the project, for what is local, and for repositories).
+    # What the project says itself counts for everybody.
+    proc source_for(name, need, their, by) {
+        if has_key(needs, name) and needs[name].git != "" { return needs[name].git }
         if has_key(needs, name) and needs[name].from != "" {
             if not has_key(lists, needs[name].from) { panic(f"{_who(by)} wants {name} from {needs[name].from}, but no source is called that") }
             return needs[name].from
         }
+        if need.git != "" { return need.git }
         if their != "" { return their }
         alloc have := [s for s in dict_keys(lists) if has_key(lists[s], name)]
         if length(have) == 0 {
             alloc asked := dict_keys(lists)
-            panic(length(asked) == 0 ? f"{_who(by)} needs {name}, but there is no source to take it from: omg-pkg source add" : f"{_who(by)} needs {name}, which is not in {str.join(asked, " or ")}")
+            panic(length(asked) == 0 ? f"{_who(by)} needs {name}, but there is no source to take it from: omg-pkg add {name}" : f"{_who(by)} needs {name}, which is not in {str.join(asked, " or ")}")
         }
         if length(have) > 1 { panic(f"{name} is in {str.join(have, " and in ")}: say which one is meant, with {name} = {{ version = \"...\", from = \"{have[0]}\" }} in [needs]") }
         return have[0]
     }
 
-    # The oldest version in a source that will do.
-    proc oldest(source, name, need) {
-        if not has_key(lists[source], name) { return none }
-        for x in lists[source][name] {
-            if version.fits(x.version, need) and x.withdrawn == "" { return x }
+    # The oldest version in a source that will do. One that has only just come
+    # out is passed over while there is another, or a low number would be a way
+    # around the wait. One that was withdrawn is only for who has it (`kept`,
+    # from omg.lock).
+    proc oldest(from, name, need) {
+        alloc good := [x for x in all_of(from, name) if version.fits(x.version, need)]
+        alloc fine := [x for x in good if x.withdrawn == ""]
+        for list in [[x for x in fine if not source.is_young(x)], fine, [x for x in good if has_key(x, "kept")]] {
+            if length(list) > 0 { return looked_into(list[0]) }
         }
         return none
     }
@@ -61,8 +94,8 @@ proc resolve(needs, lists, locals) {
     proc ask(needs_of, their, by) {
         for n in dict_keys(needs_of) {
             if has_key(locals, n) { continue }
-            alloc need := by == ROOT or has_key(locals, by) ? needs_of[n].version : needs_of[n]
-            if need != none { append(todo, [n, need, source_for(n, their, by)]) }
+            alloc need := needs_of[n].version
+            if need != none { append(todo, [n, need, source_for(n, needs_of[n], their, by), by]) }
         }
         return true
     }
@@ -74,10 +107,12 @@ proc resolve(needs, lists, locals) {
         if x == none { continue }
         alloc full := f"{t[2]} {t[0]} {version.text(x.version)}"
         if has_key(seen, full) { continue }
+        # Each could need one more from a server that makes them up as it goes.
+        if length(dict_keys(seen)) >= MOST { panic(f"more than {MOST} packages are needed, which cannot be right; the last one is {t[0]}, for {_who(t[3])}") }
         seen[full] := true
         alloc kind := f"{t[0]} {version.group(x.version)}"
         if not has_key(best, kind) or version.compare(x.version, best[kind].version) > 0 { best[kind] := x }
-        ask(x.needs, t[2], x.name)
+        ask(x.needs, x.git == "" ? t[2] : "", x.name)
     }
 
     # Then go through what is really used, and check it.
@@ -85,7 +120,7 @@ proc resolve(needs, lists, locals) {
     alloc wanted_by := {}
     proc use(needs_of, their, by) {
         for n in dict_keys(needs_of) {
-            alloc need := by == ROOT or has_key(locals, by) ? needs_of[n].version : needs_of[n]
+            alloc need := needs_of[n].version
             if has_key(locals, n) {
                 alloc l := locals[n]
                 if need != none and (l.version == none or not version.fits(l.version, need)) {
@@ -99,18 +134,19 @@ proc resolve(needs, lists, locals) {
                 continue
             }
             if need == none { panic(f"{_who(by)} needs {n} from a directory, which only the project itself can say") }
-            alloc source := source_for(n, their, by)
+            alloc source := source_for(n, needs_of[n], their, by)
             alloc kind := f"{n} {version.group(need)}"
             if has_key(out, n) and version.group(out[n].version) != version.group(need) {
                 panic(f"{_who(by)} needs {n} {version.as_need(need)}, and {_who(wanted_by[n])} needs {n} {version.group(out[n].version)}; these do not go together")
             }
-            if oldest(source, n, need) == none { panic(_missing(lists, source, n, need, _who(by))) }
+            if oldest(source, n, need) == none { panic(_missing(all_of(source, n), source, n, need, _who(by))) }
             alloc x := best[kind]
             # It may be the entry of another source. The same bytes are the
             # same package; anything else is another one with its name.
-            alloc here := [y for y in lists[source][n] if y.version == x.version]
-            if length(here) == 0 or here[0].sha256 != x.sha256 {
-                panic(f"{n} {version.text(x.version)} is not the same in every source, and {_who(by)} takes it from {source}: say which one is meant, with {n} = {{ version = \"{version.as_need(x.version)}\", from = \"{source}\" }} in [needs]")
+            alloc here := [y for y in all_of(source, n) if y.version == x.version]
+            if length(here) == 0 or not same(looked_into(here[0]), x) {
+                alloc from := here != [] and here[0].git != "" ? "git" : "from"
+                panic(f"{n} {version.text(x.version)} is not the same in every source, and {_who(by)} takes it from {source}: say which one is meant, with {n} = {{ version = \"{version.as_need(x.version)}\", {from} = \"{source}\" }} in [needs]")
             }
             if has_key(out, n) {
                 # Of two sources that both have it, always the same one is
@@ -123,7 +159,7 @@ proc resolve(needs, lists, locals) {
             chosen.source := source
             out[n] := chosen
             wanted_by[n] := by
-            use(x.needs, source, n)
+            use(x.needs, x.git == "" ? source : "", n)
         }
         return true
     }
@@ -131,8 +167,14 @@ proc resolve(needs, lists, locals) {
     return out
 }
 
-proc _missing(lists, source, name, need, who) {
-    alloc all := has_key(lists[source], name) ? lists[source][name] : []
+# Are two entries the same package? Two archives can hold the same files
+# and be made smaller in another way.
+proc same(a, b) {
+    if a.content != "" and b.content != "" { return a.content == b.content }
+    return a.sha256 != "" and a.sha256 == b.sha256
+}
+
+proc _missing(all, source, name, need, who) {
     alloc start := f"{who} needs {name} {version.as_need(need)}"
     if length(all) == 0 { return f"{start}, and there is no {name} in {source}" }
     alloc fit := [x for x in all if version.fits(x.version, need)]
