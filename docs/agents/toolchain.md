@@ -309,6 +309,14 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   sees that the value fits. A type with a class in it is tested by a proc
   that the compiler adds, `__omg_expect`; procs the compiler adds have
   line 0, and tracebacks leave such lines out.
+- `omg --build --many` (ADR 72) is the compiler's: `compile_many()` in
+  `compiler.omg` compiles a small start that looks at the name, and the
+  programs behind it like imported files. The code of each file at the top level is
+  behind `LOAD __omg_many_N`, `JUMP_IF_FALSE`: N stands for the set of
+  programs that need the file. No back end has to know of it. Those that
+  work out what is set for certain leave this test out of account
+  (`is_many_test()` in `backend.omg` says why that is right); without that
+  the 27 programs with a window took 74 MB in place of 64.
 - A program carries a table of its lines for tracebacks
   (`gen_line_rows()` in `native-x64.omg`, read by `rt_trace_row()` in
   `core.omg`): every 64th row in full, the others as what is different from
