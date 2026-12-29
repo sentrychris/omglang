@@ -650,7 +650,8 @@ paint one long wall: each keeps far enough behind the one before.
 What comes out is the same to the bit, whoever decodes it. If a copy ends that should
 not, `t.gone` says so, and the film player goes on with one process. Pictures only come
 faster when several are given out before the first is waited for; `t.deep` says how
-many. Windows has no `fork`; there a film is decoded by one.
+many. `team.can()` is false where programs cannot be copied: in JavaScript, and through
+C on Windows. There a film is decoded by one.
 
 ## Decoding VP8
 
