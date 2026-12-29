@@ -1,0 +1,290 @@
+;;;omg
+
+# tools/code/ext/shop.omg
+#
+# Getting extensions, as `wb.extensions.shop`: from open-vsx.org, the registry of the Eclipse Foundation, from a .vsix file, or from a folder that its
+# author works in. Not from Microsoft's marketplace: its terms allow that to products of Microsoft only.
+#
+#     shop.find({text: "python"}, proc(r) { r.error or r.cards, r.total })
+#     shop.install("golang.Go", {}, proc(error) { ... })            # "" when it is there, with those that it needs
+#     shop.on_busy.on(proc(key) { ... shop.busy[key] ?? none ... })  # {what: "Installing", part: 0.4}
+#
+# Nothing is asked in the network unless the user searches, opens a page or installs something, or has switched on `extensions.autoCheckUpdates`.
+# The work is done by other processes (shop_server.omg), of which there are at most three: one for searching, one for pictures, one that installs.
+
+import "std/crypto" as crypto
+import "std/path" as path
+import "std/files" as files
+import "std/str" as str
+import "../base/event.omg" as event
+import "../base/run.omg" as run
+import "package.omg" as package
+
+alloc REST := 60000                    # ms after which one that nobody asks any more ends
+
+# One of the other processes, started when it is needed.
+class Lane {
+    alloc program := none
+    alloc open := {}                   # number of a question -> {fn, tell}
+    alloc last := 0
+    alloc timer := 0
+    proc init(shop) {
+        self.shop := shop
+        self.win := shop.wb.win
+    }
+    # fn(answer) gets {done} or {error}, tell(part) hears how far it is.
+    proc ask(what: Dict, fn: Proc, tell: Proc?) {
+        if self.timer != 0 { self.win.cancel(self.timer) }
+        self.timer := 0
+        if self.program == none {
+            try {
+                alloc p := none
+                p := run.Program(self.win, run.own("extensions"), {speaks: "json"}, {hear: proc(m) { self.hear(m) }, ended: proc(code) { self.ended(p) }})
+                self.program := p
+            } except e { return self.win.after(0, proc() { fn({error: e}) }) }
+        }
+        self.last += 1
+        self.open["" + self.last] := {fn: fn, tell: tell}
+        self.program.send({**what, id: self.last})
+        return none
+    }
+    proc hear(m) {
+        alloc id := "" + (m.id ?? "")
+        if type_of(m) != 6 or not has_key(self.open, id) { return none }
+        alloc q := self.open[id]
+        if has_key(m, "part") {
+            if q.tell != none { q.tell(m.part) }
+            return none
+        }
+        dict_delete(self.open, id)
+        if length(self.open) == 0 {
+            self.timer := self.win.after(REST, proc() {
+                self.timer := 0
+                self.program.finish()
+            })
+        }
+        return q.fn(m)
+    }
+    proc ended(p) {
+        if self.program != p { return none }
+        self.program := none
+        alloc open := self.open
+        self.open := {}
+        for _, q in open { q.fn({error: self.shop.stopped ? "stopped" : "the program that does this has ended: " + p.complaints}) }
+        return none
+    }
+    proc stop() {
+        if self.program != none { self.program.kill() }
+        return none
+    }
+    proc leave() {
+        if self.program != none { self.program.leave() }
+        return none
+    }
+}
+
+class Shop {
+    alloc busy := {}                   # key -> {what, part}
+    alloc newer := {}                  # key -> the version that is there for one that is installed
+    alloc stopped := false
+    alloc turn := 0
+    alloc pictures := {}               # key/version -> a file, or "" while it is on its way
+    alloc queue := []                  # what is still to be done by the one that installs
+    alloc working := false
+
+    proc init(wb) {
+        self.wb := wb
+        self.all := wb.extensions
+        self.on_busy := event.Event()      # the key of one that something is done with, or not any more
+        self.on_picture := event.Event()
+        self.finds := Lane(self)
+        self.pics := Lane(self)
+        self.works := Lane(self)
+        wb.on_quit.on(proc(w) { for l in [self.finds, self.pics, self.works] { l.leave() } })
+    }
+    proc base(): String {
+        alloc b := self.wb.settings.get("extensions.registry") ?? "https://open-vsx.org"
+        loop b[-1:] == "/" { b := b[:length(b) - 1] }
+        return b
+    }
+
+    # --- looking around ---
+
+    # q: {text, category, sort: "relevance" | "downloadCount" | "rating" | "timestamp", from}. fn({cards, total, from} or {error}). Of several
+    # questions, one after the other, only the last one is answered.
+    proc find(q: Dict, fn: Proc) {
+        self.turn += 1
+        alloc turn := self.turn
+        return self.finds.ask({ask: "find", base: self.base(), text: "", category: "", sort: "relevance", "from": 0, "count": 40, **q}, proc(r) {
+            if turn != self.turn { return none }
+            if has_key(r, "error") { return fn(r) }
+            alloc list := r.done.extensions ?? []
+            return fn({cards: [card(x) for x in list if type_of(x) == 6 and package.is_name(x.name ?? none) and package.is_name(x.namespace ?? none)], total: r.done.totalSize ?? 0, "from": r.done.offset ?? 0})
+        }, none)
+    }
+    # All that open-vsx says about one: fn({card, page} or {error}).
+    proc about(id: String, version: String, fn: Proc) {
+        return self.finds.ask({ask: "about", base: self.base(), name: id, version: version}, proc(r) { return fn(has_key(r, "error") ? r : {card: card(r.done), page: r.done}) }, none)
+    }
+    proc text(url: String, fn: Proc) { return self.finds.ask({ask: "text", base: self.base(), url: url}, fn, none) }
+    # The file with the picture of a card, or "" as long as it is not there; on_picture tells when it has come.
+    proc picture(c: Dict): String {
+        if c.icon != "" { return c.icon }
+        if c.icon_url == "" { return "" }
+        alloc k := f"{c.key}-{c.version}"
+        if has_key(self.pictures, k) { return self.pictures[k] }
+        self.pictures[k] := ""
+        if self.all.folder == "" { return "" }
+        alloc file := f"{self.all.folder}/.pictures/{k}"
+        if file_exists(file) {
+            self.pictures[k] := file
+            return file
+        }
+        self.pics.ask({ask: "picture", base: self.base(), url: c.icon_url, "to": file}, proc(r) {
+            if has_key(r, "error") { return none }
+            self.pictures[k] := file
+            return self.on_picture.fire(c.key)
+        }, none)
+        return ""
+    }
+
+    # A file from the net, for others: the pictures in a README. It is kept for a month. fn(its path, or "" when it cannot be had)
+    proc file_from(url: String, fn: Proc) {
+        if self.all.folder == "" or str.to_lower(url[:8]) != "https://" and url[:17] != "http://127.0.0.1:" { return self.wb.win.after(0, proc() { fn("") }) }
+        alloc file := f"{self.all.folder}/.pictures/{crypto.sha256_hex(string_bytes(url))[:32]}"
+        if file_exists(file) { return self.wb.win.after(0, proc() { fn(file) }) }
+        return self.pics.ask({ask: "picture", base: self.base(), url: url, "to": file}, proc(r) { return fn(has_key(r, "error") ? "" : file) }, none)
+    }
+
+    # --- installing ---
+
+    proc set_busy(key, what, part) {
+        if what == "" { dict_delete(self.busy, key) } else { self.busy[key] := {what: what, part: part} }
+        return self.on_busy.fire(key)
+    }
+    # One after the other: `what` for the other process, fn(answer) when it is done.
+    proc work(key: String, says: String, what: Dict, fn: Proc) {
+        self.set_busy(key, says, -1)
+        append(self.queue, {key: key, says: says, what: {**what, top: self.all.folder}, fn: fn})
+        return self.next()
+    }
+    proc next() {
+        if self.working or length(self.queue) == 0 { return none }
+        alloc q := self.queue[0]
+        self.queue := self.queue[1:]
+        self.working := true
+        return self.works.ask(q.what, proc(r) {
+            self.working := false
+            self.set_busy(q.key, "", 0)
+            alloc fn := q.fn
+            fn(r)
+            self.next()
+        }, proc(part) { self.set_busy(q.key, q.says, part) })
+    }
+    # Give up what is being installed.
+    proc stop() {
+        self.stopped := true
+        alloc waiting := self.queue
+        self.queue := []
+        for q in waiting {
+            self.set_busy(q.key, "", 0)
+            alloc fn := q.fn
+            fn({error: "stopped"})
+        }
+        self.works.stop()
+        return none
+    }
+    # From the registry, with what it needs and the pack that it stands for. how: {version, plain: without those}. fn("" or what went wrong)
+    proc install(id: String, how: Dict, fn: Proc) {
+        self.stopped := false
+        alloc key := str.to_lower(id)
+        alloc version := how.version ?? ""
+        return self.work(key, self.all.get(id) == none ? "Installing" : "Updating", {ask: "get", base: self.base(), name: id, version: version, note: {pinned: version != ""}}, proc(r) {
+            if has_key(r, "error") { return fn(r.error) }
+            dict_delete(self.newer, key)
+            self.all.reload()
+            if how.plain ?? false { return fn("") }
+            return self.others(r.done, fn)
+        })
+    }
+    # Those that an extension needs have to be there. Those that only belong to its pack may be missing: they are named.
+    proc others(done, fn) {
+        alloc list := [[id, true] for id in done.needs]
+        for id2 in done.pack { append(list, [id2, false]) }
+        alloc missing := []
+        proc step() {
+            loop length(list) > 0 and (self.all.get(list[0][0]) != none or list[0][0][:7] == "vscode.") { list := list[1:] }
+            if length(list) == 0 {
+                if length(missing) > 0 { self.wb.output.channel("Extensions").line(f"{done.id} also stands for these, which are not at {self.base()}: {list_join(missing, ", ")}") }
+                return fn("")
+            }
+            alloc [id, must] := list[0]
+            list := list[1:]
+            return self.install(id, {}, proc(e) {
+                if e != "" and must { return fn(f"{done.id} needs {id}: {e}") }
+                if e != "" { append(missing, id) }
+                return step()
+            })
+        }
+        return step()
+    }
+    proc install_file(file: String, fn: Proc) {
+        self.stopped := false
+        return self.work(file, "Installing", {ask: "install", file: file, note: {source: "file"}}, proc(r) {
+            if has_key(r, "error") { return fn(r.error, none) }
+            self.all.reload()
+            return fn("", r.done)
+        })
+    }
+    proc link(folder: String, fn: Proc) {
+        return self.work(folder, "Installing", {ask: "link", folder: folder}, proc(r) {
+            if has_key(r, "error") { return fn(r.error, none) }
+            self.all.reload()
+            return fn("", r.done)
+        })
+    }
+    proc remove(key: String, fn: Proc) {
+        return self.work(key, "Uninstalling", {ask: "remove", key: key}, proc(r) {
+            dict_delete(self.newer, key)
+            self.all.reload()
+            return fn(r.error ?? "")
+        })
+    }
+    proc pin(key: String, on: Bool) {
+        return self.work(key, "Updating", {ask: "pin", key: key, on: on}, proc(r) { self.all.reload() })
+    }
+
+    # --- news ---
+
+    # Which of those that are installed have a newer version? fn(number or -1, error)
+    proc look_for_news(fn: Proc) {
+        alloc names := [e.id for _, e in self.all.list if not e.linked and e.publisher != ""]
+        if length(names) == 0 { return fn(0, "") }
+        return self.works.ask({ask: "newest", base: self.base(), names: names}, proc(r) {
+            if has_key(r, "error") { return fn(-1, r.error) }
+            self.newer := {}
+            for id, version in r.done {
+                alloc e := self.all.get(id)
+                if e != none and package.is_version(version) and package.compare(version, e.version) > 0 { self.newer[e.key] := version }
+            }
+            self.on_busy.fire("")
+            return fn(length(self.newer), "")
+        }, none)
+    }
+    # Those that are to be brought up to date: not the ones that somebody wants at their version.
+    proc outdated(): [String] { return [k for k in self.newer if has_key(self.all.list, k) and not (self.all.list[k].meta.pinned ?? false)] }
+}
+
+# What a list shows of an extension: from the registry, or of one that is here.
+proc card(x: Dict): Dict {
+    proc word(name) { return type_of(x[name] ?? none) == 4 ? x[name] : "" }
+    proc number(name) { return type_of(x[name] ?? none) in [2, 3] ? x[name] : 0 }
+    alloc id := f"{word("namespace")}.{word("name")}"
+    alloc files_ := type_of(x["files"] ?? none) == 6 ? x["files"] : {}
+    return {id: id, key: str.to_lower(id), title: word("displayName") != "" ? word("displayName") : word("name"), text: word("description"), publisher: word("namespace"), version: word("version"), icon: "",
+        icon_url: type_of(files_.icon ?? none) == 4 ? files_.icon : "", verified: (x.verified ?? false) == true, downloads: number("downloadCount"), rating: number("averageRating"), reviews: number("reviewCount"),
+        deprecated: (x.deprecated ?? false) == true, time: word("timestamp")}
+}
+proc card_of(e): Dict {
+    return {id: e.id, key: e.key, title: e.title, text: e.text, publisher: e.publisher, version: e.version, icon: e.icon == "" ? "" : e.file(e.icon), icon_url: "", verified: false, downloads: 0, rating: 0, reviews: 0, deprecated: false, time: ""}
+}

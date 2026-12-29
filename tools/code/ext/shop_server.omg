@@ -1,0 +1,230 @@
+;;;omg
+
+# tools/code/ext/shop_server.omg
+#
+# The other process of shop.omg, `omg-code --part extensions`: it asks open-vsx.org, unpacks and removes, while the window goes on. It reads one question
+# a line as JSON, {id, ask, ...}, and writes one answer a line: {id, done: value} or {id, error: text}, before it perhaps {id, part: 0.4}.
+#
+#     find      {base, text, category, sort, from, count}      -> what the search of open-vsx gives
+#     about     {base, name, version}                          -> its page there: versions, addresses of files
+#     text      {base, url}                                    -> a text file: README, changelog
+#     picture   {base, url, to}                                -> puts it into the file `to`
+#     newest    {base, names: [...]}                           -> {name: version}
+#     get       {base, name, version, top, note}               -> downloads, checks and installs it
+#     install   {file, top, note}    link {folder, top}    remove {key, top}    pin {key, top, on}
+
+import "std/files" as files
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "../../browser/tls.omg" as tls
+import "../../lib/place.omg" as place
+import "../../lib/sha256.omg" as sha256
+import "../../unix/lib/web.omg" as web
+import "install.omg" as install
+import "package.omg" as package
+
+alloc MOST_JSON := 20_000_000
+alloc MOST_TEXT := 5_000_000
+alloc MOST_PICTURE := 2_000_000
+alloc MOST_FILE := 600_000_000
+alloc now := {id: 0, near: false, swept: false}        # the question; is its registry on this computer?
+
+proc say(d: Dict) {
+    print(json.stringify({id: now.id, **d}) + "\n")
+    return none
+}
+
+# Which programs run here, as extensions name it: "linux-x64", "win32-arm64", "darwin-arm64". The first bytes of this program say so.
+proc platform(): String {
+    alloc b := to_bytes([])
+    try {
+        alloc h := file_open(executable_path(), "rb")
+        b := file_read(h, 4096)
+        file_close(h)
+    } except { return "universal" }
+    if length(b) < 64 { return "universal" }
+    if b[0] == 0x7F { return "linux-" + (b[18] == 183 ? "arm64" : "x64") }
+    if b[0] == 77 and b[1] == 90 {
+        alloc at := b[60] | b[61] << 8
+        return "win32-" + (at + 6 < length(b) and b[at + 4] == 0x64 and b[at + 5] == 0xAA ? "arm64" : "x64")
+    }
+    if b[0] == 0xCF and b[1] == 0xFA { return "darwin-" + (b[4] == 12 ? "arm64" : "x64") }
+    return "universal"
+}
+
+# --- the network ---
+
+# Only over TLS whose certificate is checked. A registry on this computer may do without, for tests and behind a tunnel; but none on the net
+# can send us to a program on this computer.
+alloc HERE := ["127.0.0.1", "localhost", "[::1]"]
+proc allowed(p) {
+    if p.scheme != "https" and (p.host not in HERE or not now.near) { raise("ValueError", f"{p.host} would be asked without encryption") }
+    return p
+}
+# take(bytes, from, to) gets the body, tell(done, all) is told how far it is; more than `most` bytes are an error.
+proc fetch(address: String, most: Int, take: Proc, tell: Proc) {
+    alloc p := allowed(web.address(address))
+    for i in 0..8 {
+        alloc q := web.question("GET", p)
+        for h in [["User-Agent", "OMG-Code"], ["Accept", "*/*"], ["Accept-Encoding", "gzip"]] { append(q.headers, h) }
+        alloc a := web.ask(q)
+        if a.status in web.MOVED and a.header("location") != none {
+            alloc skipped := 0
+            web.each_piece(a, false, proc(b, from, to) {
+                skipped += to - from
+                if skipped > 1_000_000 { raise("ValueError", "the answer is too long") }
+            })
+            alloc next := allowed(web.led_to(p, a.header("location")))
+            a.done()
+            p := next
+            continue
+        }
+        if a.status != 200 {
+            a.connection.close()
+            raise("ValueError", a.status == 404 ? "it is not there" : f"{p.host} answers {a.status}")
+        }
+        alloc got := 0
+        alloc length_said := a.length
+        web.each_piece(a, true, proc(b, from, to) {
+            got += to - from
+            if got > most { raise("ValueError", "it is too large") }
+            take(b, from, to)
+            tell(got, length_said)
+        })
+        a.done()
+        return none
+    }
+    raise("ValueError", "it leads from one address to the next without an end")
+}
+proc fetched(address: String, most: Int): Bytes {
+    alloc parts := []
+    alloc size := 0
+    fetch(address, most, proc(b, from, to) {
+        append(parts, b[from:to])
+        size += to - from
+    }, proc(done, all) { })
+    alloc out := bytes_repeat(0, size)
+    alloc at := 0
+    for x in parts {
+        bytes_copy(x, 0, out, at, length(x))
+        at += length(x)
+    }
+    return out
+}
+proc value_at(address: String) {
+    alloc v := json.parse(bytes_to_string(fetched(address, MOST_JSON)))
+    if type_of(v) != 6 { raise("ValueError", "the answer makes no sense") }
+    if type_of(v.error ?? none) == 4 { raise("ValueError", v.error) }
+    return v
+}
+proc escaped(text: String): String {
+    alloc out := []
+    for b in string_bytes(text) { append(out, b >= 48 and b <= 57 or b >= 65 and b <= 90 or b >= 97 and b <= 122 or b == 45 or b == 46 or b == 95 ? chr(b) : f"%{b:02X}") }
+    return list_join(out, "")
+}
+# "golang.Go" as the end of an address.
+proc named(name: String): String {
+    alloc at := str_find(name, ".")
+    if at < 1 or not package.is_name(name[:at]) or not package.is_name(name[at + 1:]) { raise("ValueError", f"{name} is no name of an extension") }
+    return f"{name[:at]}/{name[at + 1:]}"
+}
+
+# --- what can be asked ---
+
+proc find(q) {
+    alloc a := f"{q.base}/api/-/search?query={escaped(q.text)}&offset={q["from"]}&size={q["count"]}&sortBy={escaped(q.sort)}&sortOrder=desc"
+    if q.category != "" { a += "&category=" + escaped(q.category) }
+    return value_at(a)
+}
+proc about(q) { return value_at(f"{q.base}/api/{named(q.name)}" + (q.version == "" ? "" : "/" + escaped(q.version))) }
+proc newest(q) {
+    alloc out := {}
+    for name in q.names {
+        try { out[name] := package.text_of(value_at(f"{q.base}/api/{named(name)}"), "version") } except { }
+    }
+    return out
+}
+proc picture(q) {
+    # those that nobody has looked at for a month go
+    if not now.swept {
+        now.swept := true
+        alloc dir := path.dirname(q["to"])
+        if is_dir(dir) { for name in read_dir(dir) { if time_ms() - file_mtime(dir + "/" + name) > 30 * 86400000 { try { file_remove(dir + "/" + name) } except { } } } }
+    }
+    alloc b := fetched(q.url, MOST_PICTURE)
+    make_dir(path.dirname(q["to"]))
+    files.save(q["to"], b)
+    return q["to"]
+}
+proc get(q) {
+    alloc d := about(q)
+    alloc all := d.downloads ?? {}
+    alloc mine := platform()
+    alloc url := type_of(all) == 6 ? (all[mine] ?? all["universal"] ?? none) : none
+    if url == none and (d.targetPlatform ?? "universal") in ["universal", mine] { url := (d.files ?? {}).download ?? none }
+    if type_of(url) != 4 { raise("ValueError", f"there is none of it for {mine}") }
+    make_dir(q.top)
+    alloc file := f"{q.top}/.new-{getpid()}.vsix"
+    alloc last := [0]
+    proc tell(from, share) {
+        return proc(done, whole) {
+            alloc part := from + (whole > 0 ? share * done / whole : 0.0)
+            if clock_ms() - last[0] > 100 {
+                last[0] := clock_ms()
+                say({part: part})
+            }
+        }
+    }
+    try {
+        alloc h := file_open(file, "wb")
+        alloc sum := sha256.Sum()
+        try {
+            fetch(url, MOST_FILE, proc(b, from, to) {
+                sum.add(b, from, to)
+                file_write(h, from == 0 and to == length(b) ? b : b[from:to])
+            }, tell(0.0, 0.7))
+        } finally { file_close(h) }
+        # the sum lies beside each file, by its name
+        alloc said := ""
+        if length(url) > 5 and url[length(url) - 5:] == ".vsix" and type_of((d.files ?? {}).sha256 ?? none) == 4 { said := str.trim(bytes_to_string(fetched(url[:length(url) - 5] + ".sha256", 1000))) }
+        if said != "" and str.to_lower(str.split(said, " ")[0]) != list_join([f"{x:02x}" for x in sum.end()], "") { raise("ValueError", "what has arrived is not what open-vsx has: its sum is another") }
+        return install.from_file(q.top, file, {source: "gallery", platform: mine, **q.note}, q.name, tell(0.7, 0.3))
+    } finally { try { file_remove(file) } except { } }
+}
+proc quiet(done, all) { return none }
+alloc ASKS := {
+    find: find, about: about, newest: newest, picture: picture, get: get,
+    text: proc(q) { return bytes_to_string(fetched(q.url, MOST_TEXT)) },
+    install: proc(q) { return install.from_file(q.top, q.file, q.note, "", quiet) },
+    link: proc(q) { return install.link(q.top, q.folder) },
+    remove: proc(q) { return install.remove(q.top, q.key) },
+    pin: proc(q) { return install.pin(q.top, q.key, q.on) }
+}
+
+# The words of an error, without its kind.
+proc words_of(e: String): String {
+    alloc at := str_find(e, "Error: ")
+    return place.why(at < 0 ? e : e[at + 7:])
+}
+
+proc serve(args) {
+    web.st.connect := 15000
+    web.st.quiet := 30000
+    web.st.agent := "OMG-Code"
+    # the authority of a proxy that looks into everything, where a company has one: other programs are told in the same way
+    alloc file := env_get("SSL_CERT_FILE") ?? ""
+    try { if file != "" and file_info(file, true).kind == "file" { tls.add_ca_file(file) } } except { }
+    loop true {
+        alloc line := stdin_readline()
+        if line == false { return none }
+        alloc q := {}
+        try { q := json.parse(line) } except { continue }
+        now.id := q.id
+        try {
+            now.near := has_key(q, "base") and web.address(q.base).host in HERE
+            alloc fn := ASKS[q.ask]
+            say({done: fn(q)})
+        } except e { say({error: words_of(e)}) }
+    }
+}

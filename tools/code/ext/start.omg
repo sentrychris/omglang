@@ -1,0 +1,266 @@
+;;;omg
+
+# tools/code/ext/start.omg
+#
+# Extensions as the user meets them: the view at the side, a page for each, the commands and settings of VS Code for them, and what a folder recommends.
+# What installed ones declare is taken in apply.omg.
+
+import "std/files" as files
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "../../lang/say.omg" as say
+import "../../ui/ui.omg" as ui
+import "../base/jsonc.omg" as jsonc
+import "../base/uri.omg" as uris
+import "../work/outside.omg" as outside
+import "package.omg" as package
+import "page.omg" as page
+import "shop.omg" as shops
+import "view.omg" as view
+
+alloc VIEW := "workbench.view.extensions"
+alloc LIST := "workbench.extensions.list"
+
+proc start(wb) {
+    alloc ext := wb.extensions
+    alloc shop := shops.Shop(wb)
+    ext.shop := shop
+    outside.start(wb)
+
+    wb.settings.define("extensions.registry", {type: "string", default: "https://open-vsx.org", section: "Extensions", description: "Where extensions are looked for and come from: a server that answers as open-vsx.org does. It is asked only when you search, open the page of an extension or install one."})
+    wb.settings.define("extensions.autoCheckUpdates", {type: "boolean", default: false, section: "Extensions", description: "Asks the registry once a day whether there are newer versions of the installed extensions. It learns from that which ones you have."})
+    wb.settings.define("extensions.autoUpdate", {type: "string", enum: ["on", "off"], enumDescriptions: ["Newer versions that were found are installed.", "They are only shown."], default: "off", section: "Extensions", description: "What happens to newer versions that `extensions.autoCheckUpdates` has found."})
+    wb.settings.define("extensions.ignoreRecommendations", {type: "boolean", default: false, section: "Extensions", description: "Says nothing about the extensions that a folder recommends."})
+
+    wb.views.add_container({id: VIEW, title: "Extensions", icon: "extensions", place: "sidebar", order: 5, key: "ctrl+shift+x"})
+    wb.views.add({id: LIST, container: VIEW, title: "Extensions", make: proc(w) { return view.View(w) }})
+    wb.editors.register("extension", {title: "Extension", test: proc(uri) { return str.starts_with(uri, "extension:") ? 20 : 0 }, make: proc(w, uri, how) { return page.ExtensionPage(w, uri, how) }})
+
+    proc list_view() { return wb.views.widget(LIST) }
+    proc look_for(text) {
+        wb.views.show(LIST, false)
+        alloc v := list_view()
+        v.set_query(text)
+        return wb.focus_on(v.field)
+    }
+    proc bad(what, e) {
+        if e != "" and e != "stopped" { wb.notify.error(f"{what}: {e}", []) }
+        return none
+    }
+    proc cmd(id, title, run) { return wb.commands.add(id, {title: title, category: title == "" ? "" : "Extensions", run: run}) }
+    proc menu(id, group, when) { return wb.menus.add("view/title", {command: id, group: group, when: "view == " + LIST + (when == "" ? "" : " && " + when)}) }
+    # An id comes from a menu, or in a list or a dict as extensions give it.
+    proc id_in(args): String {
+        if type_of(args) == 5 { args := length(args) > 0 ? args[0] : none }
+        if type_of(args) == 6 { args := args.id ?? none }
+        return type_of(args) == 4 ? args : ""
+    }
+
+    # --- searching ---
+
+    cmd("workbench.extensions.search", "", proc(args) { return look_for(id_in(args)) })
+    cmd("workbench.extensions.action.focusExtensionsView", "Focus on Extensions View", proc(args) { return look_for(list_view().query) })
+    cmd("workbench.extensions.action.installExtensions", "Install Extensions", proc(args) { return look_for("") })
+    for [id, title, query, group] in [
+        ["installedExtensions", "Show Installed Extensions", "@installed ", "3_installed@1"], ["showEnabledExtensions", "Show Enabled Extensions", "@enabled ", "3_installed@2"],
+        ["showDisabledExtensions", "Show Disabled Extensions", "@disabled ", "3_installed@3"], ["extensionUpdates", "Show Extension Updates", "@updates ", "3_installed@4"],
+        ["showPopularExtensions", "Show Popular Extensions", "@popular ", "2_find@1"], ["showRecommendedExtensions", "Show Recommended Extensions", "@recommended ", "2_find@2"],
+        ["recentlyPublishedExtensions", "Show Recently Published Extensions", "@sort:publishedDate ", "2_find@3"], ["showLanguageExtensions", "Language Extensions", "@category:\"programming languages\" @sort:installs ", ""],
+        ["showRecommendedKeymapExtensions", "Keymaps", "@category:keymaps @sort:installs ", ""]
+    ] {
+        cmd("workbench.extensions.action." + id, title, proc(args) { return look_for(query) })
+        if group != "" { menu("workbench.extensions.action." + id, group, "") }
+    }
+    wb.menus.add("view/title", {submenu: "extensions/category", title: "Category", group: "2_find@4", when: "view == " + LIST})
+    for i, c in view.CATEGORIES {
+        cmd("workbench.extensions.action.category." + i, "", proc(args) { return look_for(f"@category:\"{str.to_lower(c)}\" ") })
+        wb.menus.add("extensions/category", {command: "workbench.extensions.action.category." + i, title: c, group: f"1@{i}"})
+    }
+    wb.commands.add("workbench.extensions.action.clearExtensionsSearchResults", {title: "Clear Extensions Search Results", category: "Extensions", icon: "clear-all", when: "hasSearchExtensionsValue", run: proc(args) { return look_for("") }})
+    menu("workbench.extensions.action.clearExtensionsSearchResults", "navigation@1", "hasSearchExtensionsValue")
+    wb.commands.add("workbench.extensions.action.refreshExtension", {title: "Refresh", category: "Extensions", icon: "refresh", run: proc(args) {
+        ext.reload()
+        return list_view().typed()
+    }})
+    menu("workbench.extensions.action.refreshExtension", "navigation@2", "")
+
+    # --- installing ---
+
+    proc install(id, how) {
+        if id == "" { return none }
+        alloc was := ext.get(id)
+        return shop.install(id, how, proc(e) { return bad(f"{id} {say.of("could not be installed")}", e) })
+    }
+    cmd("workbench.extensions.installExtension", "", proc(args) {
+        alloc id := id_in(args)
+        # as in VS Code, it can also be a file
+        if str.ends_with(id, ".vsix") { return wb.commands.run("workbench.extensions.command.installFromVSIX", [id]) }
+        # "a.b@1.2.3"
+        alloc at := str_find(id, "@")
+        return at < 0 ? install(id, {}) : install(id[:at], {version: id[at + 1:]})
+    })
+    proc from_files(list) {
+        for file in list {
+            alloc p := str.starts_with(file, "file:") ? uris.to_path(file) : file
+            shop.install_file(p, proc(e, done) {
+                if e != "" { return bad(f"{path.basename(p)} {say.of("could not be installed")}", e) }
+                wb.notify.info(f"{done.title} {done.version} {say.of("is installed.")}", [{title: "Show Extension", run: proc() { return wb.commands.run("extension.open", [done.id, {}]) }}])
+                # what it needs comes from the registry only when the user says so
+                alloc missing := [n for n in done.needs if ext.get(n) == none]
+                if length(missing) > 0 {
+                    wb.notify.warn(f"{done.title} {say.of("needs other extensions:")} {list_join(missing, ", ")}", [{title: "Install", run: proc() { for m in missing { install(m, {}) } }}])
+                }
+            })
+        }
+        return none
+    }
+    cmd("workbench.extensions.command.installFromVSIX", "", proc(args) { return from_files(type_of(args) == 5 ? args : [args]) })
+    wb.commands.add("workbench.extensions.action.installVSIX", {title: "Install from VSIX...", category: "Extensions", run: proc(args) {
+        return ui.open_file(wb.win, {title: "Install from VSIX", many: true, kinds: [["VSIX Extensions", [".vsix"]]], folder: length(wb.folders) > 0 ? wb.folders[0] : current_dir}, proc(list) { return from_files(type_of(list) == 5 ? list : [list]) })
+    }})
+    menu("workbench.extensions.action.installVSIX", "5_install", "")
+    wb.menus.add("explorer/context", {command: "workbench.extensions.command.installFromVSIX", title: "Install Extension VSIX", group: "extensions", when: "resourceExtname == .vsix"})
+    wb.commands.add("workbench.extensions.action.installExtensionFromLocation", {title: "Install Extension from Location...", category: "Developer", run: proc(args) {
+        return ui.choose_folder(wb.win, {title: "Install Extension from Location", folder: length(wb.folders) > 0 ? wb.folders[0] : current_dir}, proc(p) {
+            return shop.link(uris.clean(p), proc(e, done) { return e == "" ? wb.commands.run("extension.open", [done.id, {}]) : bad(p, e) })
+        })
+    }})
+    wb.commands.add("workbench.extensions.action.openExtensionsFolder", {title: "Open Extensions Folder", category: "Developer", run: proc(args) { return wb.commands.run(wb.commands.has("revealFileInOS") ? "revealFileInOS" : "vscode.open", [uris.of_path(ext.folder)]) }})
+    cmd("workbench.extensions.uninstallExtension", "", proc(args) {
+        alloc e := ext.get(id_in(args))
+        if e == none { return none }
+        alloc needing := [o.title for _, o in ext.list if e.key in [str.to_lower(n) for n in o.needs]]
+        proc go() { return shop.remove(e.key, proc(why) { return bad(f"{e.title} {say.of("could not be uninstalled")}", why) }) }
+        if length(needing) == 0 { return go() }
+        return ui.confirm(wb.win, "Uninstall", f"{e.title} {say.of("is needed by:")} {list_join(needing, ", ")}.", "Uninstall", true, go)
+    })
+    cmd("workbench.extensions.action.install.anotherVersion", "", proc(args) {
+        alloc id := id_in(args)
+        return shop.about(id, "", proc(r) {
+            if has_key(r, "error") { return bad(id, r.error) }
+            alloc all := type_of(r.page.allVersions ?? none) == 6 ? [v for v in r.page.allVersions if package.is_version(v)] : []
+            alloc now := ext.get(id)
+            return wb.quick.pick([{text: v2, detail: now != none and now.version == v2 ? say.of("installed") : ""} for v2 in all], {hint: "Select Version to Install", sort: false}, proc(it) {
+                if it != none { install(id, {version: it.text}) }
+            })
+        })
+    })
+    cmd("workbench.extensions.action.pin", "", proc(args) { return shop.pin(str.to_lower(id_in(args)), true) })
+    cmd("workbench.extensions.action.unpin", "", proc(args) { return shop.pin(str.to_lower(id_in(args)), false) })
+
+    # --- newer versions ---
+
+    proc update_all() {
+        for key in shop.outdated() { install(ext.list[key].id, {}) }
+        return none
+    }
+    proc check(quiet) {
+        return shop.look_for_news(proc(n, e) {
+            wb.storage.set("extensions.checked", time_ms())
+            if n < 0 { return quiet ? none : bad(say.of("The registry cannot be asked"), e) }
+            n := length(shop.outdated())
+            if quiet and wb.settings.get("extensions.autoUpdate") == "on" { return update_all() }
+            if quiet { return none }
+            if n == 0 { return wb.notify.info(say.of("All extensions are up to date."), []) }
+            look_for("@updates ")
+        })
+    }
+    cmd("workbench.extensions.action.checkForUpdates", "Check for Extension Updates", proc(args) { return check(false) })
+    cmd("workbench.extensions.action.updateAllExtensions", "Update All Extensions", proc(args) { return update_all() })
+    menu("workbench.extensions.action.checkForUpdates", "1_updates@1", "")
+    menu("workbench.extensions.action.updateAllExtensions", "1_updates@2", "")
+
+    # --- on and off ---
+
+    for [id2, on, here] in [["enable", true, false], ["enableForWorkspace", true, true], ["disable", false, false], ["disableForWorkspace", false, true]] {
+        cmd("workbench.extensions.action." + id2, "", proc(args) {
+            alloc e := ext.get(id_in(args))
+            return e == none ? none : ext.set_on(e.key, on, here)
+        })
+    }
+    for [id3, title3, on3, here3] in [["enableAll", "Enable All Extensions", true, false], ["enableAllWorkspace", "Enable All Extensions for this Workspace", true, true], ["disableAll", "Disable All Installed Extensions", false, false], ["disableAllWorkspace", "Disable All Installed Extensions for this Workspace", false, true]] {
+        cmd("workbench.extensions.action." + id3, title3, proc(args) {
+            for key in dict_keys(ext.list) { ext.set_on(key, on3, here3) }
+            return none
+        })
+        if not here3 { menu("workbench.extensions.action." + id3, "4_enable", "") }
+    }
+
+    # --- the page, and the menu of one ---
+
+    proc open(args) {
+        alloc id := id_in(args)
+        alloc how := type_of(args) == 5 and length(args) > 1 and type_of(args[1]) == 6 ? args[1] : {}
+        if id == "" or str_find(id, ".") < 1 { return none }
+        alloc e := ext.get(id)
+        return wb.editors.open("extension:" + (e != none ? e.id : id), how)
+    }
+    cmd("extension.open", "", open)
+    wb.commands.add("workbench.extensions.action.copyExtensionId", {run: proc(args) { return wb.win.copy(id_in(args)) }})
+    wb.commands.add("workbench.extensions.action.copyExtension", {run: proc(args) {
+        alloc e := ext.get(id_in(args))
+        if e == none { return none }
+        return wb.win.copy(f"Name: {e.title}\nId: {e.id}\nDescription: {e.text}\nVersion: {e.version}\nPublisher: {e.publisher}\nLink: {shop.base()}/extension/{str.replace(e.id, ".", "/", 1)}")
+    }})
+    wb.commands.add("workbench.extensions.action.copyLink", {run: proc(args) { return wb.win.copy(f"{shop.base()}/extension/{str.replace(id_in(args), ".", "/", 1)}") }})
+    wb.commands.add("workbench.extensions.action.configure", {run: proc(args) { return wb.commands.run("workbench.action.openSettings", "@ext:" + id_in(args)) }})
+    wb.commands.add("workbench.extensions.action.configureKeybindings", {run: proc(args) { return wb.commands.run("workbench.action.openGlobalKeybindings", "@ext:" + id_in(args)) }})
+
+    # the recommendations of the folder: the file is changed, and nothing else in it
+    alloc FILE := "/.vscode/extensions.json"
+    proc recommend(id, yes) {
+        if id == "" or length(wb.folders) == 0 { return none }
+        alloc file := wb.folders[0] + FILE
+        alloc text := file_exists(file) ? package.text_in(file) : "{\n\t\"recommendations\": [\n\t]\n}\n"
+        alloc now := jsonc.read(text).value
+        alloc list := [r for r in type_of(now) == 6 ? package.texts_of(now, "recommendations") : [] if str.to_lower(r) != str.to_lower(id)]
+        make_dir(path.dirname(file))
+        files.save(file, jsonc.set(text, ["recommendations"], yes ? [*list, id] : list))
+        wb.files.on_disk.fire({created: [], changed: [file], deleted: []})
+        return ext.on_change.fire([str.to_lower(id)])
+    }
+    cmd("workbench.extensions.action.addExtensionToWorkspaceRecommendations", "", proc(args) { return recommend(id_in(args), true) })
+    cmd("workbench.extensions.action.removeExtensionFromWorkspaceRecommendations", "", proc(args) { return recommend(id_in(args), false) })
+    cmd("workbench.extensions.action.configureWorkspaceFolderRecommendedExtensions", "Configure Recommended Extensions (Workspace Folder)", proc(args) {
+        if length(wb.folders) == 0 { return wb.notify.info(say.of("Open a folder first."), []) }
+        alloc file := wb.folders[0] + FILE
+        if not file_exists(file) {
+            make_dir(path.dirname(file))
+            files.save(file, "{\n\t// Extensions that everybody who works in this folder should have, as \"publisher.name\"\n\t\"recommendations\": [\n\t],\n\t// Extensions that VS Code would recommend, and that are not wanted here\n\t\"unwantedRecommendations\": [\n\t]\n}\n")
+        }
+        return wb.editors.open(uris.of_path(file), {})
+    })
+    cmd("workbench.extensions.action.installWorkspaceRecommendedExtensions", "Install Workspace Recommended Extensions", proc(args) {
+        for id4 in ext.recommended() { if ext.get(id4) == none { install(id4, {}) } }
+        return none
+    })
+
+    for [id5, title5, group5, when5] in [
+        ["workbench.extensions.action.enable", "Enable", "1_enable@1", "isExtensionOff"], ["workbench.extensions.action.enableForWorkspace", "Enable (Workspace)", "1_enable@2", "!isExtensionEnabled && workspaceFolderCount != 0"],
+        ["workbench.extensions.action.disable", "Disable", "1_enable@3", "extensionStatus == installed && !isExtensionOff"], ["workbench.extensions.action.disableForWorkspace", "Disable (Workspace)", "1_enable@4", "isExtensionEnabled && workspaceFolderCount != 0"],
+        ["workbench.extensions.installExtension", "Install", "0_install@1", "extensionStatus == uninstalled"], ["workbench.extensions.action.install.anotherVersion", "Install Specific Version...", "0_install@2", "isGalleryExtension && !isExtensionLinked"],
+        ["workbench.extensions.action.pin", "Keep This Version", "0_install@3", "extensionStatus == installed && !isExtensionLinked && !isExtensionPinned"], ["workbench.extensions.action.unpin", "Do Not Keep This Version", "0_install@4", "isExtensionPinned"],
+        ["workbench.extensions.uninstallExtension", "Uninstall", "0_install@5", "extensionStatus == installed"],
+        ["workbench.extensions.action.copyExtension", "Copy", "2_copy@1", "extensionStatus == installed"], ["workbench.extensions.action.copyExtensionId", "Copy Extension ID", "2_copy@2", ""], ["workbench.extensions.action.copyLink", "Copy Link", "2_copy@3", "isGalleryExtension"],
+        ["workbench.extensions.action.configure", "Settings", "3_configure@1", "extensionStatus == installed && extensionHasConfiguration"], ["workbench.extensions.action.configureKeybindings", "Keyboard Shortcuts", "3_configure@2", "extensionStatus == installed && extensionHasKeybindings"],
+        ["workbench.extensions.action.addExtensionToWorkspaceRecommendations", "Add to Workspace Recommendations", "4_recommend", "workspaceFolderCount != 0 && !isExtensionRecommendedHere"],
+        ["workbench.extensions.action.removeExtensionFromWorkspaceRecommendations", "Remove from Workspace Recommendations", "4_recommend", "isExtensionRecommendedHere"]
+    ] { wb.menus.add("extension/context", {command: id5, title: title5, group: group5, when: when5}) }
+
+    # --- when the window is there ---
+
+    wb.on_start.on(proc(w) {
+        # what the folder wants, once
+        alloc missing := [id6 for id6 in ext.recommended() if ext.get(id6) == none]
+        if length(missing) > 0 and not wb.settings.get("extensions.ignoreRecommendations") and not wb.storage.of_folder.get("extensions.told", false) {
+            wb.notify.info(f"{say.of("This folder recommends extensions:")} {list_join(missing, ", ")}", [
+                {title: "Install All", run: proc() { return wb.commands.run("workbench.extensions.action.installWorkspaceRecommendedExtensions", none) }},
+                {title: "Show Recommendations", run: proc() { return look_for("@recommended ") }},
+                {title: "Don't Show Again", run: proc() { return wb.storage.of_folder.set("extensions.told", true) }}
+            ])
+        }
+        if wb.settings.get("extensions.autoCheckUpdates") and time_ms() - wb.storage.get("extensions.checked", 0) > 86400000 { wb.win.after(5000, proc() { check(true) }) }
+    })
+    return none
+}

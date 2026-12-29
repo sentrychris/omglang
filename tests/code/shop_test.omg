@@ -1,0 +1,329 @@
+;;;omg
+
+# tests/code/shop_test.omg: getting extensions: archives that mean harm, a registry on this computer in place of open-vsx.org, the view
+# "Extensions" and the page of one.
+
+import "std/bytes" as bytes
+import "std/crypto" as crypto
+import "std/files" as files
+import "std/json" as json
+import "std/str" as str
+import "user.omg" as user
+import "../../tools/lib/zip.omg" as zip
+import "../../tools/code/app.omg" as app
+import "../../tools/code/ext/install.omg" as install
+import "../../tools/code/ext/shop.omg" as shops
+import "../../tools/code/work/outside.omg" as outside
+
+# --- the registry: this program once more, with "site" and a folder ---
+
+# It gives the files of the folder, and writes down what it was asked.
+proc site(folder: String) {
+    alloc l := tcp_listen("127.0.0.1", 0)
+    user.put(folder + "/port.new", str.split(tcp_local(l), ":")[1])
+    file_rename(folder + "/port.new", folder + "/port")
+    alloc log := file_open(folder + "/log", "ab")
+    loop true {
+        # when the test is over, also if it broke
+        alloc ready := tcp_poll([l], [], 60000)
+        if length(ready[0]) == 0 { exit(0) }
+        alloc h := tcp_accept(l)
+        alloc text := ""
+        loop str_find(text, "\r\n\r\n") < 0 {
+            alloc b := tcp_read(h, 8192)
+            if length(b) == 0 { break }
+            text += bytes_to_string(b)
+        }
+        if text == "" {
+            tcp_close(h)
+            continue
+        }
+        alloc where := str.split(text, " ")[1]
+        file_write(log, string_bytes(where + "\n"))
+        alloc file := folder + str.split(where, "?")[0]
+        if str.starts_with(where, "/api/-/search") { file := folder + "/api/search-" + (str_find(where, "offset=0&") >= 0 ? "0" : "1") }
+        if is_dir(file) { file += "/index" }
+        alloc head := "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n"
+        alloc body := to_bytes([])
+        if str.starts_with(where, "/away/") {
+            head := "HTTP/1.1 302 Found\r\nLocation: " + bytes_to_string(bytes.base64_decode(where[6:])) + "\r\nContent-Length: 0\r\n"
+        } elif file_exists(file) {
+            body := files.read_bytes(file)
+            head := f"HTTP/1.1 200 OK\r\nContent-Length: {length(body)}\r\n"
+        }
+        alloc out := string_bytes(head + "Connection: close\r\n\r\n") + body
+        alloc at := 0
+        loop at < length(out) { at += tcp_write(h, out, at) }
+        tcp_close(h)
+    }
+}
+if length(args) > 2 and args[1] == "site" { site(args[2]) }
+
+alloc t := user.suite("shop")
+alloc top := user.folder("shop")
+alloc net := top + "/net"
+make_dir(net)
+
+# A .vsix. entries: [[name, text, kind, mode], ...]
+proc vsix(file: String, entries: List): String {
+    alloc w := zip.Writer(file, 6)
+    for e in entries {
+        alloc b := string_bytes(e[1])
+        w.begin({name: e[0], kind: length(e) > 2 ? e[2] : "file", mode: length(e) > 3 ? e[3] : 0o644, mtime: 1700000000000, size: length(b)}, true)
+        w.data(b)
+        w.done()
+    }
+    w.end()
+    return file
+}
+proc manifest(name: String, version: String, more: Dict): String { return json.stringify({name: name, publisher: "Ada", version: version, engines: {vscode: "*"}, **more}) }
+proc quiet(done, all) { return none }
+proc fails(what: Proc): String {
+    try { what() } except e { return e }
+    return ""
+}
+proc names(folder: String): [String] { return sort_names([n for n in read_dir(folder) if n != ".read"]) }
+
+proc sort_names(list) {
+    for i in 1..length(list) {
+        alloc j := i
+        loop j > 0 and list[j] < list[j - 1] {
+            alloc x := list[j]
+            list[j] := list[j - 1]
+            list[j - 1] := x
+            j -= 1
+        }
+    }
+    return list
+}
+
+# --- unpacking ---
+
+alloc ext := top + "/extensions"
+alloc good := vsix(top + "/good.vsix", [["extension.vsixmanifest", "<x/>"], ["[Content_Types].xml", "<x/>"], ["extension/package.json", manifest("tool", "1.0.0", {})], ["extension/bin/run.sh", "echo", "file", 0o755], ["extension/set.txt", "x", "file", 0o6777], ["extension/README.md", "# Tool"]])
+alloc done := install.from_file(ext, good, {source: "file"}, "", quiet)
+t.eq([done.key, done.version, names(ext), names(done.folder)], ["ada.tool", "1.0.0", ["ada.tool-1.0.0", "extensions.json"], ["README.md", "bin", "package.json", "set.txt"]], "what is in the folder \"extension\" is unpacked, and nothing else")
+if file_info("/", true) != none and file_exists("/bin/sh") {
+    t.eq([file_info(done.folder + "/bin/run.sh", false).mode, file_info(done.folder + "/set.txt", false).mode & 0o6022], [0o755, 0], "programs can be run; nobody else can write, and nothing runs as its owner")
+}
+alloc hostile := {
+    "a path that leads out": [["extension/package.json", manifest("bad", "1.0.0", {})], ["extension/../../../out.txt", "x"]],
+    "no package.json": [["extension/readme.md", "x"]],
+    "no folder of an extension": [["package.json", manifest("bad", "1.0.0", {})]],
+    "a name that is a path": [["extension/package.json", json.stringify({name: "../../x", publisher: "Ada", version: "1.0.0"})]],
+    "a version that is a path": [["extension/package.json", manifest("bad", "1.0.0/../../x", {})]],
+    "a package.json that is none": [["extension/package.json", "[1, 2"]]
+}
+for what, entries in hostile {
+    alloc why := fails(proc() { return install.from_file(ext, vsix(top + "/bad.vsix", entries), {}, "", quiet) })
+    t.check(why != "", what + " is refused")
+    t.eq([names(ext), file_exists(top + "/out.txt"), file_exists(top + "/../out.txt")], [["ada.tool-1.0.0", "extensions.json"], false, false], what + ": nothing is left of it")
+}
+user.put(top + "/none.vsix", "PK this is no archive")
+t.check(fails(proc() { return install.from_file(ext, top + "/none.vsix", {}, "", quiet) }) != "", "a file that is no archive is refused")
+t.check(fails(proc() { return install.from_file(ext, good, {}, "Bob.other", quiet) }) != "", "one that says it is another than was asked for is refused")
+# a link in it, to a file of the user
+user.put(top + "/secret", "secret")
+alloc linked := install.from_file(ext, vsix(top + "/link.vsix", [["extension/package.json", manifest("links", "1.0.0", {})], ["extension/there", top + "/secret", "link"], ["extension/dir", top, "link"], ["extension/dir2/x", "x"]]), {}, "", quiet)
+t.eq(names(linked.folder), ["dir2", "package.json"], "links are left out")
+install.remove(ext, "ada.links")
+# a size that is a lie: the list says 10 bytes, and it is 3 MB
+alloc bomb := files.read_bytes(vsix(top + "/bomb.vsix", [["extension/package.json", manifest("bomb", "1.0.0", {})], ["extension/zeros", str.repeat("0", 3000000)]]))
+for i in 0..length(bomb) - 4 { if bomb[i] == 0xC0 and bomb[i + 1] == 0xC6 and bomb[i + 2] == 0x2D and bomb[i + 3] == 0 { 
+        bomb[i] := 10
+        bomb[i + 1] := 0
+        bomb[i + 2] := 0
+    }
+ }
+alloc h := file_open(top + "/bomb.vsix", "wb")
+file_write(h, bomb)
+file_close(h)
+t.check(fails(proc() { return install.from_file(ext, top + "/bomb.vsix", {}, "", quiet) }) != "", "one that unpacks to more than it says is refused")
+t.eq(names(ext), ["ada.tool-1.0.0", "extensions.json"], "and leaves nothing")
+
+# --- one version after the other ---
+
+install.from_file(ext, vsix(top + "/new.vsix", [["extension/package.json", manifest("tool", "1.1.0", {})]]), {source: "file", pinned: true}, "ada.TOOL", quiet)
+t.eq(names(ext), ["ada.tool-1.1.0", "extensions.json"], "a new version takes the place of the old one")
+install.from_file(ext, good, {source: "file"}, "", quiet)
+install.from_file(ext, good, {source: "file"}, "", quiet)
+t.eq(names(ext), ["ada.tool-1.0.0", "extensions.json"], "also the other way round, and the same one twice")
+make_dir(ext + "/ada.tool-box-1.0.0")
+user.put(ext + "/ada.tool-box-1.0.0/package.json", manifest("tool-box", "1.0.0", {}))
+install.remove(ext, "ada.tool")
+t.eq([names(ext), json.parse(read_file(ext + "/extensions.json"))], [["ada.tool-box-1.0.0", "extensions.json"], {}], "removing one leaves another whose name begins like it")
+user.put(ext + "/.lock", "")
+alloc began := clock_ms()
+file_set_times(ext + "/.lock", time_ms() - 60000, time_ms() - 60000)
+install.pin(ext, "ada.tool-box", true)
+t.check(clock_ms() - began < 5000 and not file_exists(ext + "/.lock"), "a lock that somebody left behind does not hold for ever")
+
+# --- the registry ---
+
+proc net_file(name: String, text: String) {
+    alloc at := length(name) - 1
+    loop name[at] != "/" { at -= 1 }
+    make_dir(net + name[:at])
+    return user.put(net + name, text)
+}
+alloc server := process_start([executable_path(), "site", net], {stdin: "null", stdout: "null", stderr: "null"})
+loop not file_exists(net + "/port") { sleep_ms(5) }
+alloc base := "http://127.0.0.1:" + read_file(net + "/port")
+proc asked(): [String] { return [l for l in str.split(read_file(net + "/log"), "\n") if l != ""] }
+# publish one there. sum: "" for the right one
+proc publish(name: String, version: String, more: Dict, entries: List, sum: String) {
+    alloc at := f"/files/{name}-{version}"
+    make_dir(net + "/files")
+    alloc m := manifest(name, version, more)
+    vsix(net + at + ".vsix", [["extension/package.json", m], *entries])
+    user.put(net + at + ".sha256", sum == "" ? crypto.sha256_hex(files.read_bytes(net + at + ".vsix")) : sum)
+    user.put(net + at + ".json", m)
+    user.put(net + at + ".md", f"# {name}\n\nIt is a **{name}**.")
+    alloc page := {namespace: "Ada", name: name, version: version, displayName: more.displayName ?? name, description: more.description ?? "", downloadCount: 12345, averageRating: 4.5, reviewCount: 3, verified: true, allVersions: {latest: base, "1.0.0": base},
+        downloads: {universal: base + at + ".vsix"}, "files": {download: base + at + ".vsix", manifest: base + at + ".json", readme: base + at + ".md", sha256: base + at + ".sha256", icon: base + "/files/icon.svg"}}
+    net_file(f"/api/Ada/{name}/index", json.stringify(page))
+    net_file(f"/api/Ada/{name}/{version}", json.stringify(page))
+    return page
+}
+make_dir(net + "/files")
+user.put(net + "/files/icon.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"#ff0000\"/></svg>")
+alloc colours := publish("colours", "1.0.0", {displayName: "Colours", description: "Many colours", extensionDependencies: ["Ada.base"], extensionPack: ["Ada.gone"], contributes: {themes: [{label: "Night", uiTheme: "vs-dark", path: "./n.json"}]}}, [["extension/n.json", "{}"], ["extension/README.md", "# Colours"]], "")
+alloc based := publish("base", "2.0.0", {displayName: "Base"}, [], "")
+publish("wrong", "1.0.0", {displayName: "Wrong"}, [], "00")
+net_file("/api/search-0", json.stringify({offset: 0, totalSize: 3, extensions: [{**colours, "files": {icon: base + "/files/icon.svg"}}, based, 5, {name: "../x", namespace: "Ada"}]}))
+net_file("/api/search-1", json.stringify({offset: 2, totalSize: 3, extensions: [based, {**based, name: "third", displayName: "Third"}]}))
+
+alloc work := top + "/work"
+make_dir(work + "/.vscode")
+user.put(work + "/.vscode/settings.json", "{}")
+user.put(work + "/.vscode/extensions.json", "{\n  // for all\n  \"recommendations\": [\"Ada.colours\", \"no name\"]\n}\n")
+user.put(work + "/a.txt", "one\n")
+install.remove(ext, "ada.tool-box")
+alloc u := user.User(app.make([work], {size: [1100, 800], extensions: ext, state: top + "/state"}))
+alloc wb := u.wb
+proc page_now() { return wb.editors.active }
+alloc shop := wb.extensions.shop
+wb.settings.set_default("extensions.registry", "", base + "/")
+t.eq(length(asked()), 0, "nothing is asked before the user wants something")
+t.check(u.has("alert", "*This folder recommends*") or u.find("", "This folder recommends*") != none, "what the folder recommends is offered")
+u.press("escape")
+
+# --- the view ---
+
+u.open(work + "/a.txt")
+u.press("ctrl+shift+x")
+t.eq(wb.win.focused.name, "Search Extensions", "its key opens the view, with the keyboard in the field")
+u.write("colours")
+t.check(u.wait("an answer", proc() { return u.has("option", "Colours") }), "what the registry has found is shown")
+alloc view := wb.views.widget("workbench.extensions.list")
+t.eq([[c.id, c.version, c.downloads, c.rating] for c in view.results.cards][:2], [["Ada.colours", "1.0.0", 12345, 4.5], ["Ada.base", "2.0.0", 12345, 4.5]], "with what is known about it, and without what is none")
+u.wait("the third", proc() { return length(view.results.cards) == 3 })
+t.eq([c.title for c in view.results.cards], ["Colours", "Base", "Third"], "the next ones come at the end, none of them twice")
+t.check(str_find(asked()[0], "query=colours&offset=0") > 0, "one question for all the letters")
+u.wait("a picture", proc() { return shop.picture(view.results.cards[0]) != "" })
+t.eq(read_file(shop.picture(view.results.cards[0]))[:4], "<svg", "pictures come after")
+u.click("button", "Install Colours")
+t.check(u.wait("both are there", proc() { return wb.extensions.get("Ada.colours") != none and wb.extensions.get("ada.BASE") != none and length(shop.busy) == 0 }), "a click installs it, with what it needs")
+t.check("Ada.gone" in wb.output.channel("Extensions").text(), "what is missing of a pack is named")
+t.eq([e.meta.source for _, e in wb.extensions.list], ["gallery", "gallery"], "where they come from is remembered")
+t.check(not u.has("button", "Install Colours") and u.has("button", "Manage Colours"), "and the button is another")
+u.click("button", "Clear Extensions Search Results")
+t.eq([view.query, u.has("option", "Colours"), u.has("option", "Base"), u.find("button", "Installed").value], ["", true, true, "2"], "without words: what is installed")
+u.click("button", "Recommended")
+u.wait("the recommended", proc() { return length(view.recommended.cards) == 1 })
+t.eq([c.id for c in view.recommended.cards], ["Ada.colours"], "what the folder recommends")
+t.eq(wb.win.focused.name, "Recommended", "the line over it has the keyboard")
+u.press("up down down enter")
+t.eq(page_now().uri, "extension:Ada.colours", "with the keys to the first one, and its page")
+
+# --- the page ---
+
+u.command("extension.open", ["Ada.colours", {}])
+alloc page := page_now()
+t.eq(page.title(), "Extension: Colours", "the page of one")
+t.check(u.has("button", "Uninstall") and u.has("button", "Disable") and u.has("tab", "Features") and u.has("tab", "Extension Pack"), "with what can be done, and its tabs")
+u.click("button", "Disable")
+t.eq([wb.extensions.get("ada.colours").enabled, u.has("button", "Enable")], [false, true], "switched off there")
+u.click("button", "Enable")
+u.click("button", "Uninstall")
+t.check(u.wait("it is gone", proc() { return wb.extensions.get("ada.colours") == none }), "uninstalled there")
+t.eq(names(ext), [".pictures", "ada.base-2.0.0", "extensions.json"], "nothing of it is left on the disk")
+
+# --- what goes wrong ---
+
+alloc told := []
+shop.install("Ada.wrong", {}, proc(e) { append(told, e) })
+shop.install("Ada.nobody", {}, proc(e2) { append(told, e2) })
+shop.install("nonsense", {}, proc(e3) { append(told, e3) })
+u.wait("three answers", proc() { return length(told) == 3 })
+t.check("sum" in told[0] and "not there" in told[1] and "no name" in told[2], "another sum, an unknown one, no name: " + list_join(told, " | "))
+t.eq([names(ext), length(shop.busy)], [[".pictures", "ada.base-2.0.0", "extensions.json"], 0], "nothing is left of those")
+# a registry that sends us elsewhere
+alloc got := []
+shop.text(base + "/away/" + bytes.base64_encode(string_bytes("http://example.org/x")), proc(r) { append(got, r.error ?? "") })
+shop.text(base + "/away/" + bytes.base64_encode(string_bytes(base + "/files/base-2.0.0.md")), proc(r2) { append(got, r2.done ?? r2.error) })
+u.wait("both", proc() { return length(got) == 2 })
+t.check("without encryption" in got[0], "it cannot lead to where nothing is encrypted: " + got[0])
+t.eq(got[1], "# base\n\nIt is a **base**.", "but to another place of its own")
+alloc file := []
+shop.file_from(base + "/files/icon.svg", proc(f) { append(file, f) })
+u.wait("a file", proc() { return length(file) == 1 })
+alloc before := length(asked())
+shop.file_from(base + "/files/icon.svg", proc(f2) { append(file, f2) })
+shop.file_from("ftp://a/b", proc(f3) { append(file, f3) })
+u.wait("more", proc() { return length(file) == 3 })
+t.eq([file[0] != "", file[0] == file[1], file[2], length(asked())], [true, true, "", before], "a file from the net is asked for once")
+
+# --- newer ones ---
+
+publish("base", "2.1.0", {displayName: "Base"}, [], "")
+u.command("workbench.extensions.action.checkForUpdates", none)
+u.wait("the news", proc() { return length(shop.newer) == 1 })
+t.eq([shop.newer, view.query, wb.views.container("workbench.view.extensions").badge], [{"ada.base": "2.1.0"}, "@updates", 1], "a newer version is found, and shown")
+shop.pin("ada.base", true)
+u.wait("pinned", proc() { return length(shop.busy) == 0 })
+t.eq(shop.outdated(), [], "one that is to stay as it is is not brought up to date with the others")
+shop.pin("ada.base", false)
+u.wait("not pinned", proc() { return length(shop.busy) == 0 })
+u.click("button", "Update to v2.1.0 Base")
+t.check(u.wait("the new one", proc() { return wb.extensions.get("ada.base").version == "2.1.0" }), "updated with a click")
+u.wait("quiet", proc() { return length(shop.busy) == 0 })
+t.eq(shop.newer, {}, "and that is all")
+
+# --- from a file, from a folder ---
+
+u.command("workbench.extensions.command.installFromVSIX", [good])
+t.check(u.wait("the tool", proc() { return wb.extensions.get("ada.tool") != none }), "from a file")
+alloc mine := top + "/mine"
+make_dir(mine)
+user.put(mine + "/package.json", manifest("mine", "0.0.1", {}))
+shop.link(mine, proc(e4, d) { append(told, e4) })
+u.wait("my own", proc() { return wb.extensions.get("ada.mine") != none })
+t.eq([wb.extensions.get("ada.mine").folder, wb.extensions.get("ada.mine").linked], [mine, true], "from the folder where somebody writes it")
+shop.remove("ada.mine", proc(e5) { append(told, e5) })
+u.wait("gone", proc() { return wb.extensions.get("ada.mine") == none })
+t.check(file_exists(mine + "/package.json"), "which stays when it is taken out")
+
+# --- recommendations ---
+
+u.command("workbench.extensions.action.addExtensionToWorkspaceRecommendations", "Ada.tool")
+u.command("workbench.extensions.action.removeExtensionFromWorkspaceRecommendations", "ada.colours")
+t.eq([wb.extensions.recommended(), "// for all" in read_file(work + "/.vscode/extensions.json")], [["Ada.tool"], true], "the file of the folder is changed, and what somebody wrote in it stays")
+
+# --- links ---
+
+alloc opened := []
+outside.instead.run := proc(argv) { append(opened, argv[-1]) }
+u.command("vscode.open", ["https://example.org/a b?x=\"1\""])
+t.eq(length(opened), 0, "a page of the web is not opened without a question")
+t.check(u.has("button", "Open"), "which comes first")
+u.click("button", "Open")
+t.eq(opened, ["https://example.org/a%20b?x=%221%22"], "then the system opens it, with an address that no shell can misread")
+u.command("vscode.open", ["javascript:alert(1)"])
+t.eq(length(opened), 1, "other kinds of addresses are not opened")
+u.command("vscode.open", ["file://" + work + "/a.txt"])
+t.eq(page_now().uri, "file://" + work + "/a.txt", "a file goes to an editor")
+
+process_stop(server.process, true)
+process_wait(server.process, -1)
+t.finish()

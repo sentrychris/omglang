@@ -1,0 +1,146 @@
+;;;omg
+
+# tools/code/ext/install.omg
+#
+# Extensions into the folder where registry.omg finds them, and out of it. A .vsix is a ZIP file with the extension in its folder
+# "extension/". Anybody can have made it: sizes, names and links in it are looked at before and while it is unpacked.
+#
+#     install.from_file(top, "/tmp/a.vsix", {source: "file"}, tell)      # {key, id, version, folder, pack, needs}; raises a ValueError
+#     install.link(top, "/home/ada/my-extension")
+#     install.remove(top, "ada.colours")
+#
+# All of this takes a while, so another process does it: shop_server.omg.
+
+import "std/files" as files
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "../../lib/place.omg" as place
+import "../../lib/zip.omg" as zip
+import "../base/util.omg" as util
+import "package.omg" as package
+
+alloc MOST_FILES := 100_000
+alloc MOST_BYTES := 1_500_000_000      # of all that is in one
+alloc PATIENCE := 20000                # ms that another window may take to write its notes
+
+# top: the folder with all extensions. note: what is remembered about it, {source, pinned}. want: "publisher.name" that it has to be, or "".
+# tell(done, all) is called now and then.
+proc from_file(top: String, file: String, note: Dict, want: String, tell: Proc): Dict {
+    alloc z := none
+    try { z := zip.open(file) } except e { raise("ValueError", f"{path.basename(file)} is no extension: {place.why(e)}") }
+    alloc fresh := ""
+    try {
+        alloc all := 0
+        alloc list := []
+        for e in z.entries {
+            if not str.starts_with(e.name, "extension/") or e.name == "extension/" { continue }
+            append(list, {**e, name: e.name[10:]})
+            all += e.size
+        }
+        if length(list) == 0 { raise("ValueError", f"{path.basename(file)} is no extension: it has no folder \"extension\"") }
+        if length(list) > MOST_FILES or all > MOST_BYTES { raise("ValueError", f"{path.basename(file)} is too large: {length(list)} files, {all} bytes") }
+        make_dir(top)
+        fresh := f"{top}/.new-{getpid()}-{clock_ms()}"
+        make_dir(fresh)
+        alloc left := []
+        alloc to := place.Place(fresh, {windows: util.WINDOWS}, proc(name, why) { append(left, f"{name}: {why}") })
+        alloc done := 0
+        for e2 in list {
+            if e2.kind == "dir" { to.dir(e2) } elif e2.kind == "file" {
+                # who unpacks owns it, and can change it
+                if e2.mode != none { e2.mode := e2.mode & 0o755 | 0o600 }
+                if to.file(e2) {
+                    z.read(e2, proc(b, from, end) { to.write(b, from, end) })
+                    to.close()
+                }
+            }
+            done += e2.size
+            tell(done, all)
+            if to.full { raise("ValueError", "the disk is full") }
+        }
+        to.end()
+        if length(left) > 0 { raise("ValueError", f"it cannot be unpacked: {left[0]}") }
+        alloc e3 := package.read(fresh, "en")
+        if want != "" and e3.key != str.to_lower(want) { raise("ValueError", f"it is {e3.id} and not {want}") }
+        alloc at := f"{top}/{e3.key}-{e3.version}"
+        put_aside(top, at)
+        file_rename(fresh, at)
+        fresh := ""
+        change_notes(top, proc(notes) { notes[e3.key] := {id: e3.id, version: e3.version, time: time_ms(), **note} })
+        # others of it, older or newer: this is the one that is wanted
+        for name in read_dir(top) { if name != path.basename(at) and is_of(top + "/" + name, name, e3.key) { put_aside(top, top + "/" + name) } }
+        return {key: e3.key, id: e3.id, title: e3.title, version: e3.version, folder: at, pack: e3.pack, needs: e3.needs}
+    } finally {
+        z.close()
+        if fresh != "" { try { files.remove_tree(fresh) } except { } }
+        sweep(top)
+    }
+}
+# Is a folder there one of this extension?
+proc is_of(folder, name, key) {
+    if name[0] == "." or not str.starts_with(str.to_lower(name), key + "-") or not file_exists(folder + "/package.json") { return false }
+    try { return package.read(folder, "en").key == key } except { return false }
+}
+# A folder that is in the way gets a name that nobody looks at, at once; sweep() takes it from the disk.
+proc put_aside(top, at) {
+    if file_info(at, false) != none { file_rename(at, f"{top}/.old-{getpid()}-{clock_ms()}-{path.basename(at)}") }
+    return none
+}
+# What was put aside, and what is left of an unpacking that somebody ended an hour ago.
+proc sweep(top: String) {
+    for name in read_dir(top) {
+        if str.starts_with(name, ".old-") or str.starts_with(name, ".new-") and time_ms() - file_mtime(top + "/" + name) > 3600000 {
+            try { files.remove_tree(top + "/" + name) } except { }
+        }
+    }
+    return none
+}
+
+# One that its author works on stays where it is: only its place is written down.
+proc link(top: String, folder: String): Dict {
+    alloc e := package.read(folder, "en")
+    make_dir(top)
+    change_notes(top, proc(notes) { notes[e.key] := {id: e.id, version: e.version, time: time_ms(), source: "folder", folder: folder} })
+    return {key: e.key, id: e.id, title: e.title, version: e.version, folder: folder, pack: e.pack, needs: e.needs}
+}
+proc remove(top: String, key: String) {
+    if is_dir(top) { for name in read_dir(top) { if is_of(top + "/" + name, name, key) { put_aside(top, top + "/" + name) } } }
+    change_notes(top, proc(notes) { dict_delete(notes, key) })
+    sweep(top)
+    return none
+}
+# Keep one at the version that it has, or not any more.
+proc pin(top: String, key: String, yes: Bool) {
+    return change_notes(top, proc(notes) {
+        if not has_key(notes, key) { notes[key] := {source: "file", time: time_ms()} }
+        notes[key].pinned := yes
+    })
+}
+
+# fn(notes) changes extensions.json. Two windows can do so at the same time: whoever has made the file ".lock" is the one who may.
+proc change_notes(top: String, fn: Proc) {
+    alloc lock := top + "/.lock"
+    alloc until := clock_ms() + PATIENCE
+    loop true {
+        try {
+            file_close(file_open(lock, "x"))
+            break
+        } except {
+            # somebody who has died does not take it away
+            alloc old := file_info(lock, false)
+            if old != none and time_ms() - old.mtime > PATIENCE or clock_ms() > until { try { file_remove(lock) } except { } }
+            if clock_ms() > until + PATIENCE { raise("ValueError", f"{top} cannot be written to") }
+            sleep_ms(20)
+        }
+    }
+    try {
+        alloc file := top + "/extensions.json"
+        alloc notes := {}
+        if file_exists(file) { try { notes := package.value_in(file) } except { } }
+        if type_of(notes) != 6 { notes := {} }
+        fn(notes)
+        files.save(file, json.pretty(notes, 2) + "\n")
+    } finally { try { file_remove(lock) } except { } }
+    return none
+}
