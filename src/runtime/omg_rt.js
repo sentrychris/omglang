@@ -1019,6 +1019,10 @@ function omg_raw_log(x) {
     return Math.log(x);
 }
 function omg_raw_pow(x, y) {
+    if (x === 0 && y < 0) omg_panic('ZeroDivisionError', '0 to a power below 0');
+    if (x < 0 && Number.isFinite(x) && Number.isFinite(y) && y !== Math.floor(y)) {
+        omg_panic('ValueError', 'a number below 0 to a power that is not whole');
+    }
     /* C's pow() gives 1 here, JavaScript's gives NaN. */
     return x === 1 || (x === -1 && Math.abs(y) === Infinity) ? 1 : Math.pow(x, y);
 }

@@ -79,12 +79,13 @@ emit [7.5 // 2, -7.5 % 2, 1 // 0.1, 1 % 0.1]            # [3.0, 0.5, 9.0, 0.0999
 emit 1.0 / 0.0                  # ZeroDivisionError
 ```
 
-**[expressions.power]** `a ** b` is an Int for an Int and an Int that is not less than 0, otherwise a Float. It is the same as `pow(a, b)`. What is too large is `inf`, and what is no number `nan`; so are `0 ** -1` and `(-8) ** 0.5`, *which may become errors before 1.0*. It binds from right to left and tighter than a sign in front of it.
+**[expressions.power]** `a ** b` is an Int for an Int and an Int that is not less than 0, otherwise a Float. It is the same as `pow(a, b)`. What is too large is `inf`. 0 to a power below 0 is a ZeroDivisionError, and a number below 0 to a power that is not whole a ValueError. It binds from right to left and tighter than a sign in front of it.
 
 ```omg
 ;;;omg
 emit [2 ** 10, 2 ** -1, 9.0 ** 0.5]     # [1024, 0.5, 3.0]
 emit [2 ** 3 ** 2, -2 ** 2, 2 ** -2]    # [512, -4, 0.25]
+emit (-8) ** 0.5                        # ValueError
 ```
 
 **[expressions.overflow]** When the result of `+`, `-`, `*`, `//`, `**` or a sign for Ints does not fit into 64 bits, it is a ValueError. Nothing becomes a Float by itself.
