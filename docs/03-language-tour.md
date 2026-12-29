@@ -494,7 +494,7 @@ emit lunch == Money(1250)              # true
 | `__radd__(other)`, and an `r` in front of each of the others | the same when only the object on the right has a method; `other` is what stands on the left |
 | `__neg__()` `__invert__()` | `-a` `~a` |
 | `__eq__(other)`: a Bool | `==` `!=`, `match`, `x in list`, and objects in lists and dicts that are compared |
-| `__cmp__(other)`: a number below, at or above 0, or `none` | `<` `<=` `>` `>=`; `==` too if there is no `__eq__` |
+| `__cmp__(other)`: a number below, at or above 0, or `none` | `<` `<=` `>` `>=`; without an `__eq__` also `==` for two objects of related classes |
 | `__str__()`: a String | `emit`, f-strings, `+` with a String, `raise`, keys of dicts, and objects in lists and dicts that become a text |
 | `__len__()`: an Int | `length(a)` |
 | `__getitem__(key)` `__setitem__(key, value)` | `a[key]` and `a[key] := value` |

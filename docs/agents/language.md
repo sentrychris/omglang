@@ -663,7 +663,7 @@ with its objects ([ADR 80](../adr/0080-operators-for-classes.md)):
 | `__radd__(other)`, and an `r` in front of each of the others | the same when only the object on the right has a method; `other` is what stands on the left |
 | `__neg__()` `__invert__()` | `-a` `~a` |
 | `__eq__(other)`: a Bool | `==` `!=`, `match`, `x in list`, and objects in lists and dicts that are compared |
-| `__cmp__(other)`: a number below, at or above 0, or `none` | `<` `<=` `>` `>=`; `==` too if there is no `__eq__` |
+| `__cmp__(other)`: a number below, at or above 0, or `none` | `<` `<=` `>` `>=`; without an `__eq__` also `==` for two objects of related classes |
 | `__str__()`: a String | `emit`, f-strings, `+` with a String, `raise`, keys of dicts, and objects in lists and dicts that become a text |
 | `__len__()`: an Int | `length(a)` |
 | `__getitem__(key)` `__setitem__(key, value)` | `a[key]` and `a[key] := value` |
@@ -693,6 +693,9 @@ emit [Money(5) < Money(7), Money(5) == Money(5)]    # [true, true]
   `__add__`.
 - An object is equal to itself without being asked, alone and inside lists.
   `a == none` is `false` for every object, and nobody is asked either.
+- `==` asks `__cmp__` only about an object of the same class, or of one above or below it; all else
+  is unequal without asking. So `money == "x"` is `false` and no error. A number class that is to be equal
+  to an Int needs an `__eq__`.
 - `none` or NaN from `__cmp__` means that the two have no order: `<`, `<=`, `>`,
   `>=` and `==` are all `false`.
 - What a method gives has to be of the kind in the table (TypeError), and
