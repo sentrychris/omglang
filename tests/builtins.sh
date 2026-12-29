@@ -1991,6 +1991,20 @@ FileError.NotFound
 TypeError
 TypeError" yes "$TMPDIR_TEST/mv_a.txt" "$TMPDIR_TEST/mv_b.txt" "$TMPDIR_TEST/mv_c.txt"
 
+section "A line for the error output: cli.warn"
+
+cat > "$TMPDIR_TEST/warn.omg" <<'EOF'
+;;;omg
+import "std/cli" as cli
+cli.warn("warned: \u{e9}")
+emit "went on"
+EOF
+assert_every_path "it comes there, and the program goes on" "$TMPDIR_TEST/warn.omg" "warned: é
+went on" yes
+assert_eq "it is not in the output" "went on" "$("$OMG_NATIVE" "$TMPDIR_TEST/warn.omg" 2>/dev/null | tr -d '\r')"
+assert_eq "nobody sees it where the error output is closed, which is no mistake" "went on" \
+    "$("$OMG_NATIVE" "$TMPDIR_TEST/warn.omg" 2>&- | tr -d '\r')"
+
 section "Values inside lists are shown as they are written in a program"
 
 # Random ones, of all kinds and with every character that needs care (decision 103).
