@@ -4924,7 +4924,14 @@ static int64_t omg_os_tell(FILE *fp) {
 static int64_t omg_os_read(FILE *fp, void *p, size_t n) {
     if (n > 1073741824) n = 1073741824;
 #ifdef _WIN32
-    return _read(_fileno(fp), p, (unsigned int)n);
+    /* Not _read(): once at the end of a file, some versions of it say "the
+     * end" for ever, also when the file has grown. */
+    DWORD got = 0;
+    if (ReadFile((HANDLE)_get_osfhandle(_fileno(fp)), p, (DWORD)n, &got, NULL)) return got;
+    DWORD why = GetLastError();
+    if (why == ERROR_BROKEN_PIPE || why == ERROR_HANDLE_EOF) return 0;
+    errno = why == ERROR_ACCESS_DENIED || why == ERROR_INVALID_HANDLE ? EBADF : EIO;
+    return -1;
 #else
     ssize_t got;
     do { got = read(fileno(fp), p, n); } while (got < 0 && errno == EINTR);
