@@ -19,10 +19,11 @@ manual_doc() { "$OMG_NATIVE" tools/doc/omg-doc.omg "$@" 2>&1; }
 manual_std=$(ls std/*.omg)
 # std/ffi, and std/sqlite which is made of it, need machine code or C.
 manual_others=$(printf '%s\n' $manual_std | grep -vxF -e std/ffi.omg -e std/sqlite.omg)
-# Its examples start the commands of Unix, and JavaScript starts no programs.
-manual_js=$(printf '%s\n' $manual_others | grep -vxF std/process.omg)
+# JavaScript starts no programs and has no connections.
+manual_js=$(printf '%s\n' $manual_others | grep -vxF -e std/process.omg -e std/net.omg)
 manual_here="$manual_std"
 if [ -n "$OMG_WINDOWS" ]; then
+    # The examples of std/process start the commands of Unix.
     manual_here=$(printf '%s\n' $manual_std | grep -vxF std/process.omg)
     manual_others="$manual_js"
 fi

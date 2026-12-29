@@ -1,36 +1,25 @@
 ;;;omg
 
-# std/deflate.omg: make bytes smaller, and back (RFC 1951).
+# std/deflate.omg: making bytes smaller without a sum behind them (RFC 1951), as zip files and
+# WebSockets have it.
 #
-#   import "std/deflate" as deflate
+#     import "std/deflate" as deflate
 #
-#   alloc small := deflate.pack(bytes)
-#   alloc same := deflate.unpack(small)
+#     alloc text := string_bytes("to be, or not to be, that is the question")
+#     alloc small := deflate.pack(text)
+#     length(small) < length(text)               # true
+#     deflate.unpack(small) == text              # true
 #
-# This is the bare stream, as it is in zip files, in WebSockets and inside of the other two.
-# It has no sum that shows whether it is whole: std/gzip has one, for files and
-# for HTTP's "gzip", and std/zlib for PNG and for HTTP's "deflate".
+# Take [std/gzip](gzip.md) for files and for what is sent, or [std/zstd](zstd.md): they notice when
+# something is damaged. This module is for formats that have such a stream inside.
 #
-# What comes from somebody else can be small and become very large: a
-# thousand times as many bytes. Say how many are enough:
+# What comes from somebody else can be small and become very large, a thousand times as many
+# bytes. Say how many are enough, and more of them are a ValueError before they are made:
 #
-#   deflate.unpack(body, 10_000_000)       # a ValueError when there are more
+#     deflate.unpack(small, 10)                  # ValueError
 #
-# In pieces, for what does not fit into memory or comes over a connection:
-#
-#   alloc p := deflate.Packer(6)
-#   send(p.add(some))  send(p.add(more))  send(p.end())
-#
-#   alloc u := deflate.Unpacker(10_000_000)
-#   loop not u.done { use(u.add(receive())) }
-#
-# Pieces can be of any size. A Packer keeps what it gets until it has 256 KB.
-# After flush() the other side can unpack everything that was added.
-#
-# WebSockets pack each message by itself but may copy from those before it
-# (RFC 7692). A message is what p.add(message) and p.flush() give, without the last
-# four bytes, which are always 00 00 FF FF. The other side adds them again:
-# u.add(received), then u.add(to_bytes([0, 0, 255, 255])).
+# What does not fit into memory, or comes over a connection, goes through a `Packer` and an
+# `Unpacker` in pieces of any size.
 
 import "deflate/packing.omg" as packing
 import "deflate/unpacking.omg" as unpacking
@@ -39,6 +28,8 @@ alloc _NAME := "deflate"
 
 # The bytes made smaller. `level` says how long to look for what can be left out: from 1, which
 # is fast, to 9, which is slow and a little smaller.
+#
+#     length(deflate.pack(bytes_repeat(65, 10_000)))   # 27
 proc pack(data: [Int], level: Int := 6): Bytes {
     alloc d := packing.Packing(packing.places(level, _NAME), 32768)
     packing.all(d, unpacking.bytes_of(data))
@@ -47,6 +38,10 @@ proc pack(data: [Int], level: Int := 6): Bytes {
 
 # The bytes that were packed. A ValueError when `data` is damaged or cut short, when something
 # follows the end of the stream, or when more than `most` bytes come out.
+#
+#     alloc small := deflate.pack(string_bytes("Ada"))
+#     bytes_to_string(deflate.unpack(small))     # "Ada"
+#     deflate.unpack(small[:3])                  # ValueError
 proc unpack(data: [Int], most: Int? := none): Bytes {
     alloc u := Unpacker(most)
     alloc out := u.add(data)
@@ -55,9 +50,14 @@ proc unpack(data: [Int], most: Int? := none): Bytes {
     return out
 }
 
-# The stream that begins at data[at], whatever follows it: [bytes, the place behind it]. For
-# formats that have such streams inside. `most` as above; whoever knows how many bytes there
-# are gives that number, and saves memory.
+# The stream that begins at data[at], whatever follows it, as `[bytes, the place behind it]`.
+# For formats that have such streams inside. With `most` as in `unpack`: whoever knows how many
+# bytes there are gives that number, and saves memory.
+#
+#     alloc file := string_bytes("head") + deflate.pack(string_bytes("Ada")) + string_bytes("tail")
+#     alloc [name, behind] := deflate.unpack_at(file, 4)
+#     bytes_to_string(name)                      # "Ada"
+#     bytes_to_string(file[behind:])             # "tail"
 proc unpack_at(data: [Int], at: Int := 0, most: Int? := none): List {
     if at < 0 or at > length(data) { raise("ValueError", "deflate: this place is not in the data") }
     unpacking.limit(most, _NAME)
@@ -71,52 +71,68 @@ proc _fault(how: Int, most: Int?): String {
     return how == unpacking.BAD ? "the data is damaged" : f"more than {most} bytes come out of it"
 }
 
+# Makes bytes smaller that come in pieces. What the calls give, one after the other, is the
+# stream. It keeps what it gets until there are 256 KB, so most calls of `add` give nothing.
+#
+#     alloc p := deflate.Packer()
+#     alloc out := p.add(string_bytes("to be, ")) + p.add(string_bytes("or not to be")) + p.end()
+#     bytes_to_string(deflate.unpack(out))       # "to be, or not to be"
+#
+# The messages of a WebSocket are each `p.add(message) + p.flush()` without the last four bytes,
+# which are always 0, 0, 255 and 255.
 class Packer {
-    # `reach`: how far back it may copy from, up to 32768 bytes. Less is for others who keep
-    # less: with a WebSocket's max_window_bits of 10 it is 1024.
+    # `reach` is how far back it may copy from, up to 32768 bytes. Less is for others who keep
+    # less.
     proc init(level: Int := 6, reach: Int := 32768) {
         if reach < 1 or reach > 32768 { raise("ValueError", "deflate: 'reach' is a number from 1 to 32768") }
         self.stream := packing.in_pieces(packing.places(level, _NAME), reach, packing.PIECE)
     }
 
-    # Gives what is ready, which often is nothing.
+    # Takes the next bytes, and gives what is ready, which often is nothing.
     proc add(data: [Int]): Bytes {
         if self.stream.ended { raise("ValueError", "deflate: this stream has ended") }
         return self.stream.add(unpacking.bytes_of(data)) ? self.stream.to.taken() : to_bytes([])
     }
 
-    # Gives all that is needed to unpack what was added so far. It ends in 00 00 FF FF. This
-    # costs a few bytes each time, so not after every line.
+    # Gives all that is needed to unpack what was added so far. This costs a few bytes each
+    # time, so not after every line.
     proc flush(): Bytes {
         if self.stream.ended { raise("ValueError", "deflate: this stream has ended") }
         self.stream.sync()
         return self.stream.to.taken()
     }
 
-    # Gives the end of the stream.
+    # Gives the end of the stream. Nothing can be added after that.
     proc end(): Bytes {
         if self.stream.ended { raise("ValueError", "deflate: this stream has ended") }
         self.stream.end()
         return self.stream.to.taken()
     }
 
-    # What is added from now on copies nothing from before, so that it can be unpacked
-    # without that. After flush(): this is "no_context_takeover" of WebSockets.
+    # Forgets what was added: what comes from now on copies nothing from before, so that it can
+    # be unpacked without that. It is for the moment after `flush`.
     proc forget() {
         return self.stream.forget()
     }
 }
 
+# Unpacks a stream that comes in pieces. `done` is true when it has ended, and `rest` has the
+# bytes that came after its end. More than `most` bytes in all are a ValueError.
+#
+#     alloc small := deflate.pack(string_bytes("Ada"))
+#     alloc u := deflate.Unpacker(1000)
+#     alloc out := u.add(small[:2]) + u.add(small[2:])
+#     u.end()                                    # none
+#     [bytes_to_string(out), u.done]             # ["Ada", true]
 class Unpacker {
-    # `done` is true when the stream has ended, and `rest` has the bytes that came after it.
     proc init(most: Int? := none) {
         self.stream := unpacking.Keeping(none, 0, most, _NAME)
         self.done := false
         self.rest := to_bytes([])
     }
 
-    # Gives what these bytes make known: all of it, nothing is held back. A ValueError when the
-    # stream is damaged or gives more than `most` bytes, and from then on always.
+    # Takes the next bytes, and gives all that they make known. A ValueError when the stream is
+    # damaged or gives more than `most` bytes, and from then on always.
     proc add(data: [Int]): Bytes {
         alloc w := self.stream
         w.check()
@@ -135,15 +151,15 @@ class Unpacker {
         return w.got()
     }
 
-    # Nothing more comes. A ValueError when the stream is not complete.
+    # Says that nothing more comes. A ValueError when the stream is not complete.
     proc end() {
         self.stream.check()
         if not self.done { self.stream.fail("the data ends too early") }
         return none
     }
 
-    # Go on behind the end of a stream, with one that may copy from it, and give what is
-    # in `rest`. Somebody may end a stream in the middle of a WebSocket.
+    # Goes on behind the end of a stream, with one that may copy from it, and gives what is in
+    # `rest`. A WebSocket may end a stream with a message and go on with the next one.
     proc again(): Bytes {
         self.end()
         self.stream.z.again()
@@ -153,8 +169,8 @@ class Unpacker {
         return self.add(b)
     }
 
-    # From now on, `most` more bytes may come out, whatever came out before: a WebSocket
-    # says this before each message.
+    # Allows `most` more bytes from now on, whatever came out before. A WebSocket says this
+    # before each message.
     proc allow(most: Int?) {
         return self.stream.allow(most)
     }
