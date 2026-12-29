@@ -2252,10 +2252,9 @@ function _omg_is_open(fd) {
 }
 
 // A stream of the program itself, under the name it has on every
-// system; from 3 on one that whoever started the program gave it. What
-// is read of it is read at once, because Node cannot say where in a file
-// its stdin stands; what is written goes out at once, after what `emit`
-// wrote.
+// system; from 3 on one that whoever started the program gave it. It is read from
+// where it stands, which Node cannot tell: taken for the start, until somebody
+// moves it. What is written goes out at once, after what `emit` wrote.
 function _omg_own_stream(own, path, mode, binary) {
     if (!_omg_is_open(own)) {
         _omg_refused('FileError', "cannot open '" + path + "'", _omg_no('ENOENT', 'nobody gave a stream with that number'));
@@ -2263,9 +2262,10 @@ function _omg_own_stream(own, path, mode, binary) {
     if (own < 3 && (own === 0) !== mode.startsWith('r')) {
         _omg_refused('FileError', "cannot open '" + path + "'", _omg_no('EBADF', 'it was not opened for that'));
     }
-    const h = { path, mode, binary, buf: Buffer.alloc(0), pos: 0, own };
+    const h = { path, mode, binary, pos: 0, own, placed: false };
     if (mode.startsWith('r')) {
-        try { h.buf = _omg_fs.readFileSync(own); } catch (_e) { /* closed: nothing to read */ }
+        h.from = own;
+        h.moves = _omg_fs.fstatSync(own).isFile();
     }
     const fd = _omg_next_fd++;
     _omg_handles.set(fd, h);
@@ -2300,15 +2300,7 @@ function omg_file_read(handle, max) {
     }
     const h = _omg_opened_to(handle, 'file_read', false);
     const most = max === undefined ? Infinity : Number(max);
-    let got;
-    if (h.own === undefined) {
-        got = _omg_file_bytes(h, most);
-    } else {
-        if (!h.mode.startsWith('r')) _omg_refused('FileError', 'file_read', _omg_no('EBADF', 'it was not opened for that'));
-        const end = Math.min(h.buf.length, h.pos + most);
-        got = h.buf.subarray(h.pos, end);
-        h.pos = Math.max(h.pos, end);
-    }
+    const got = _omg_file_bytes(h, most);
     if (h.binary) return omg_bytes_from(got);
     return got.toString('utf8');
 }
@@ -2318,21 +2310,38 @@ function _omg_file_bytes(h, most) {
     const parts = [];
     let size = 65536, total = 0;
     while (total < most) {
-        const part = Buffer.allocUnsafe(Math.min(size, most - total));
-        let n;
-        try { n = _omg_fs.readSync(h.made, part, 0, part.length, h.placed ? h.pos : null); }
+        let part;
+        try { part = _omg_read_piece(h, Math.min(size, most - total), 'file_read'); }
         catch (e) {
-            if (e && e.code === 'EOF') break;           // the end of a pipe on Windows
             if (total > 0) break;                       // the next call tells of it
-            _omg_refused('FileError', 'file_read', e);
+            throw e;
         }
-        if (n === 0) break;
-        parts.push(n === part.length ? part : part.subarray(0, n));
-        h.pos += n;
-        total += n;
-        if (n === size && size < 8388608) size *= 2;
+        if (part.length === 0) break;
+        parts.push(part);
+        total += part.length;
+        if (part.length === size && size < 8388608) size *= 2;
     }
     return parts.length === 1 ? parts[0] : Buffer.concat(parts, total);
+}
+
+// What one read of the system gives, at most `most` bytes. Nothing is the end.
+function _omg_read_piece(h, most, name) {
+    const part = Buffer.allocUnsafe(most);
+    for (;;) {
+        let n = 0;
+        try { n = _omg_fs.readSync(h.own === undefined ? h.made : h.from, part, 0, most, h.placed ? h.pos : null); }
+        catch (e) {
+            const code = (e && e.code) || 'error';
+            if (code === 'EAGAIN' || code === 'EINTR') {    // somebody made it one that does not wait
+                _omg_rest(5);
+                continue;
+            }
+            // The end of a pipe is an error on Windows.
+            if (code !== 'EOF') _omg_refused(name === 'tcp_read' ? 'NetError' : 'FileError', name, e);
+        }
+        h.pos += n;
+        return n === most ? part : part.subarray(0, n);
+    }
 }
 
 // file_size(path) in bytes; file_mtime(path), the time of the last
@@ -2675,6 +2684,7 @@ function omg_file_seek(handle, offset) {
     if (off < 0) omg_panic('ValueError', 'file_seek() expects a non-negative offset');
     if (h.moves === false) _omg_refused('FileError', 'file_seek', _omg_no('ESPIPE', 'a pipe has no place to go to'));
     h.pos = off;
+    if (h.from !== undefined) h.placed = true;
     return off;
 }
 
@@ -2686,40 +2696,50 @@ function omg_file_tell(handle) {
 
 // === Stdin / process control (node-only) =================================
 
+// What has come from standard input and nobody has asked for yet. It is read in
+// pieces, as they come: somebody may be typing it, or another program waits
+// for an answer before it sends more.
+let _omg_in = null;
+const _omg_console = { own: 0, from: 0, placed: false, pos: 0 };
+
+// Is there something of standard input to give?
+function _omg_in_fill() {
+    if (_omg_in !== null && _omg_in.length > 0) return true;
+    if (!_omg_fs) return false;
+    try { _omg_in = _omg_read_piece(_omg_console, 65536, 'stdin'); }
+    catch (_e) { _omg_in = null; }                              // closed
+    return _omg_in !== null && _omg_in.length > 0;
+}
+
 function omg_stdin_readline() {
-    if (typeof require === 'undefined') return false;
-    // Synchronous one-line stdin read via fs.readFileSync('/dev/stdin').
-    // Cached on first call so subsequent calls walk lines from the cache.
-    if (!omg_stdin_readline._buf) {
-        try {
-            omg_stdin_readline._buf = _omg_fs.readFileSync(0, 'utf8');
-            omg_stdin_readline._pos = 0;
-        } catch (_e) {
-            omg_stdin_readline._buf = '';
-            omg_stdin_readline._pos = 0;
-        }
-    }
-    const buf = omg_stdin_readline._buf;
-    let pos = omg_stdin_readline._pos;
-    if (pos >= buf.length) return false;
-    const nl = buf.indexOf('\n', pos);
-    let line;
-    if (nl < 0) { line = buf.slice(pos); omg_stdin_readline._pos = buf.length; }
-    else { line = buf.slice(pos, nl); omg_stdin_readline._pos = nl + 1; }
-    if (line.endsWith('\r')) line = line.slice(0, -1);
-    return line;
+    if (!_omg_in_fill()) return false;
+    const parts = [];
+    do {
+        const end = _omg_in.indexOf(10);
+        parts.push(end < 0 ? _omg_in : _omg_in.subarray(0, end));
+        _omg_in = end < 0 ? null : _omg_in.subarray(end + 1);
+        if (end >= 0) break;
+    } while (_omg_in_fill());
+    let line = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+    if (line.length > 0 && line[line.length - 1] === 13) line = line.subarray(0, line.length - 1);
+    return line.toString('utf8');
+}
+
+// All that is left of it.
+function _omg_in_rest() {
+    const parts = [];
+    while (_omg_in_fill()) { parts.push(_omg_in); _omg_in = null; }
+    return Buffer.concat(parts);
 }
 
 function omg_stdin_read() {
-    if (typeof require === 'undefined') return '';
-    try { return _omg_fs.readFileSync(0, 'utf8'); }
-    catch (_e) { return ''; }
+    if (!_omg_fs) return '';
+    return _omg_in_rest().toString('utf8');
 }
 
 function omg_stdin_read_bytes() {
-    if (typeof require === 'undefined') return new OmgBytes(new Uint8Array(0), 0);
-    try { return omg_bytes_from(_omg_fs.readFileSync(0)); }
-    catch (_e) { return new OmgBytes(new Uint8Array(0), 0); }
+    if (!_omg_fs) return new OmgBytes(new Uint8Array(0), 0);
+    return omg_bytes_from(_omg_in_rest());
 }
 
 function omg_subprocess(argv) {
@@ -2990,11 +3010,17 @@ function omg_clock_adjust(_changes) {
 
 function omg_sleep_ms(n) {
     if (!omg_is_int(n)) omg_panic('TypeError', 'sleep_ms() expects an int');
-    const ms = Number(n);
-    if (ms <= 0) return null;
-    const end = Date.now() + ms;
-    while (Date.now() < end) { /* busy wait */ }
+    if (n > 0) _omg_rest(Number(n));
     return null;
+}
+
+// Wait so many milliseconds. A page may not stop its main thread; there it turns
+// round until the time is over.
+function _omg_rest(ms) {
+    const end = performance.now() + ms;
+    try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+    catch (_e) { /* not here */ }
+    while (performance.now() < end) { /* the rest of it */ }
 }
 
 function omg_stdin_set_raw(on) {
@@ -3165,8 +3191,16 @@ function omg_tcp_pair() {
 function omg_tcp_connect(_host, _port, _ms) {
     omg_panic('NetError.Unsupported', 'tcp_connect is not supported in the JS runtime');
 }
-function omg_tcp_read(_h, _max) {
-    omg_panic('NetError.Unsupported', 'tcp_read is not supported in the JS runtime');
+// Of an open file: what is there by now, at most `max` bytes. Waits when nothing is.
+function omg_tcp_read(handle, max) {
+    if (!omg_is_int(handle) || !omg_is_int(max)) omg_panic('TypeError', 'tcp_read() expects (handle: int, max: int)');
+    if (max < 0) omg_panic('ValueError', 'tcp_read: max_bytes must be non-negative');
+    const h = _omg_handles.get(Number(handle));
+    if (h === undefined || h.folder !== undefined) {
+        omg_panic('NetError.Unsupported', 'tcp_read is not supported in the JS runtime, except for files');
+    }
+    _omg_opened_to(handle, 'tcp_read', false);
+    return omg_bytes_from(_omg_read_piece(h, Math.min(Number(max), 1048576), 'tcp_read'));
 }
 function omg_tcp_write(_h, _data, _offset) {
     omg_panic('NetError.Unsupported', 'tcp_write is not supported in the JS runtime');
