@@ -1,4 +1,4 @@
-<!-- Translated from English page c6ba4d26. -->
+<!-- Translated from English page 8109f095. -->
 
 # E-mail
 
@@ -87,6 +87,27 @@ de nouveau là quand vous ouvrez le programme la fois suivante.
 Un e-mail que le serveur refuse reste dans « En attente d’envoi », avec la raison. Ouvrez-le pour le
 changer, et envoyez-le encore une fois.
 
+## E-mails signés et chiffrés
+
+Un e-mail signé montre de qui il vient et que personne ne l’a modifié. Un e-mail chiffré ne peut être
+lu que par ses destinataires ; tout autre peut être lu par quiconque s’occupe d’un serveur sur le
+chemin. Pour les deux, il vous faut une clé : « Vos clés… » dans le menu « Fichier », sous votre
+adresse, en crée une ou la prend dans un fichier. Ce peut être un certificat de votre entreprise
+(S/MIME) ou une clé d’un autre programme (OpenPGP).
+
+- « Signer », quand vous écrivez un e-mail : votre clé l’accompagne, pour qu’on puisse vous répondre
+  en chiffrant
+- « Chiffrer » : il faut une clé de tous les destinataires. Elle arrive avec un e-mail qu’ils ont
+  signé, ou d’un fichier, avec « Clés des autres… » dans le menu « Fichier »
+- Au-dessus d’un e-mail signé est écrit qui l’a signé, ou ce qui ne va pas. « Détails… » en dit plus
+- N’importe qui peut créer une clé à n’importe quel nom. Pour être sûr, demandez le numéro à son
+  propriétaire, par téléphone par exemple, et comparez-le : « Comparer le numéro… »
+- « Enregistrer une copie… », dans vos clés : sans votre clé, personne ne peut lire les e-mails
+  chiffrés pour vous, pas même vous
+
+Les autres peuvent toujours voir qui écrit à qui, et quand. « Rechercher » ne trouve pas ce qui est
+écrit dans les e-mails chiffrés.
+
 ## Ce qui n’est pas montré
 
 - Les images qui ne sont pas dans l’e-mail ne sont jamais chargées : l’expéditeur verrait quand et où
@@ -97,7 +118,8 @@ changer, et envoyez-le encore une fois.
   autre que celui de la page : lisez celui de la question
 - Un fichier qui pourrait être un programme ne s’ouvre pas d’ici. Vous pouvez l’enregistrer si vous
   savez qui l’a envoyé et pourquoi
-- Les e-mails chiffrés (PGP, S/MIME) ne peuvent pas être lus, et les signatures ne sont pas vérifiées
+- Un e-mail chiffré qui a été modifié en route n’est pas montré, ni un e-mail pour une clé que vous
+  n’avez pas. C’est écrit à la place
 
 ## Est-ce sûr ?
 
