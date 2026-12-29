@@ -893,6 +893,8 @@ load" "$(br_page --downloads "$BR_W/broken-off" --proxy 127.0.0.1:$BR_PORT http:
         "$(tr -d '\r' < tests/browser/want/js-handlers.txt)" "$(br_page tests/browser/pages/js/handlers.html)"
     assert_eq "what a page hears of its style sheets, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-arrive.txt)" "$(br_page "$BR_AT/page/arrive.html")"
+    assert_eq "what moves, and what does not, when style sheets come late, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-sheets-late.txt)" "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/sheets-late.html)"
     assert_eq "in which order 30 pages hear of scripts, style sheets, pictures and requests that take their time, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-order.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT "http://www.example.com/page/order.html?from=1000&count=30&most=6" | grep -v '^Could not load the script')"
