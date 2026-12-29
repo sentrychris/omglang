@@ -502,10 +502,18 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
     times as much). `mg_heads` is what the head may rely on; every jump
     back tests and loads what is missing (`mg_back_checks`), and a jump
     into the loop goes to a place in front of it that does the same.
+  - A variable that the loop stores something unknown into can be promised as
+    well (`mg_find_soft`): the place in a program that an interpreter runs, the
+    list that this is in. It has to be used as an Int, or as a list, and a turn
+    has to read it before it stores into it (`mg_live_at`). Only a jump back
+    where nobody knows what it holds tests it. In a loop that is often in its
+    careful version one of these promises may be wrong: print `mg_loop_soft`.
   - `mg_guess_kinds` guesses for a whole proc what is a Float and what
     an Int: forward from constants and operations, then backward from
     what a value is used for. A guess may be wrong; it is tested where
-    it is used and costs a detour through the careful version.
+    it is used and costs a detour through the careful version. The
+    constant that a variable starts with says nothing (`vague`) when it later
+    gets values from lists and calls, and its items or its kind are asked for.
   - `mg_arith` and `mg_float_arith` compute straight into the register
     of a variable when the next instruction stores there; they do that
     store as well and set `mg_stored`, so `mg_run` skips it.
@@ -556,6 +564,15 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   engine of the browser asks this for both operands of nearly everything.
 - **Division by a constant** is a multiplication and a shift
   (`mg_div_const`, and `rw_div_magic` in raw mode).
+- **Keys of dicts are found by code written by hand** (`gen_lookup`): `.find`
+  for the runtime (`__dict_find`), `.index` and `.has` for `a[b]` and
+  `has_key()` in programs. They leave the registers of variables alone, and
+  what is rare they hand to the procs of `core.omg` that can do all of it
+  (`rt_index`, `bi_has_key`): both have to agree on what a dict looks like.
+- **Lists are made and given back without `rt_alloc()`** while there are free
+  pieces of their size: `rt_quick()` says up to which size, `rt_take()` and
+  `rt_give()` do it. The memory tests set `rt_quick()` to 0, so that all of it
+  goes through the checked `rt_alloc()`.
 - `BUILTIN name` calls the runtime proc `bi_<name>` (or
   `bi_<name>_<argc>`), found by name: nothing per builtin lives here.
 - Output is position independent with no relocations, and the system puts it
