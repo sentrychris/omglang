@@ -30,20 +30,15 @@
 # other. A proc or an object of a class is a `TypeError`.
 
 alloc _MAX_DEPTH := 128
-alloc _HEX_BYTES := string_bytes("0123456789abcdef")
 
-proc _skip_ws(raw, n, st) {
-    alloc pos := st[0]
+# Where the next byte is that is no space, from pos on.
+proc _after_space(raw: Bytes, n: Int, pos: Int): Int {
     loop pos < n {
         alloc b := raw[pos]
-        if b == 32 or b == 9 or b == 10 or b == 13 {
-            pos += 1
-        } else {
-            break
-        }
+        if b != 32 and b != 10 and b != 13 and b != 9 { break }
+        pos += 1
     }
-    st[0] := pos
-    return none
+    return pos
 }
 
 proc _hex_nibble(b) {
@@ -92,134 +87,78 @@ proc _append_utf8(buf, cp) {
     return none
 }
 
-proc _parse_string(raw, n, st) {
-    alloc pos := st[0]
-    if pos >= n or raw[pos] != 34 {
-        raise("ValueError", f"json.parse: expected '\"' at byte {pos}")
-    }
-    pos += 1
-    alloc start := pos
-
-    # Fast path: scan unescaped string content directly.
-    loop pos < n {
-        alloc b := raw[pos]
-        if b == 34 {
-            st[0] := pos + 1
-            return bytes_to_string(raw[start:pos])
-        }
-        if b == 92 or b < 32 {
-            break
-        }
-        pos += 1
-    }
-
-    if pos >= n {
-        raise("ValueError", "json.parse: unterminated string")
-    }
-
-    # Slow path: string contains escape sequences (or an illegal control byte).
+# A string with an escape in it, or with an error: `start` is behind its quotation mark, and
+# up to `pos` there is nothing special. Gives the text and the place behind the string.
+proc _escaped_string(raw: Bytes, n: Int, start: Int, pos: Int): List {
     alloc buf := raw[start:pos]
     loop pos < n {
         alloc b := raw[pos]
-        if b == 34 {
-            st[0] := pos + 1
-            return bytes_to_string(buf)
-        }
+        if b == 34 { return [bytes_to_string(buf), pos + 1] }
         if b < 32 {
             raise("ValueError", f"json.parse: unescaped control character 0x{hex(b)} in string at byte {pos}")
         }
-        if b == 92 {
-            pos += 1
-            if pos >= n {
-                raise("ValueError", "json.parse: unterminated escape sequence")
-            }
-            alloc esc := raw[pos]
-            pos += 1
-            if esc == 34 {
-                append(buf, 34)
-            } elif esc == 92 {
-                append(buf, 92)
-            } elif esc == 47 {
-                append(buf, 47)
-            } elif esc == 98 {
-                append(buf, 8)
-            } elif esc == 102 {
-                append(buf, 12)
-            } elif esc == 110 {
-                append(buf, 10)
-            } elif esc == 114 {
-                append(buf, 13)
-            } elif esc == 116 {
-                append(buf, 9)
-            } elif esc == 117 {
-                alloc code := _parse_hex4(raw, n, pos)
-                pos += 4
-                if code >= 0xD800 and code <= 0xDBFF {
-                    if pos + 6 > n or raw[pos] != 92 or raw[pos + 1] != 117 {
-                        raise("ValueError", "json.parse: lone high UTF-16 surrogate")
-                    }
-                    alloc low := _parse_hex4(raw, n, pos + 2)
-                    if low < 0xDC00 or low > 0xDFFF {
-                        raise("ValueError", "json.parse: invalid low UTF-16 surrogate")
-                    }
-                    pos += 6
-                    alloc cp := 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
-                    _append_utf8(buf, cp)
-                } elif code >= 0xDC00 and code <= 0xDFFF {
-                    raise("ValueError", "json.parse: lone low UTF-16 surrogate")
-                } else {
-                    _append_utf8(buf, code)
-                }
-            } else {
-                raise("ValueError", f"json.parse: invalid escape sequence at byte {pos - 1}")
-            }
-        } else {
+        if b != 92 {
             append(buf, b)
             pos += 1
+            continue
+        }
+        pos += 1
+        if pos >= n {
+            raise("ValueError", "json.parse: unterminated escape sequence")
+        }
+        alloc esc := raw[pos]
+        pos += 1
+        if esc == 117 {
+            alloc code := _parse_hex4(raw, n, pos)
+            pos += 4
+            if code >= 0xD800 and code <= 0xDBFF {
+                if pos + 6 > n or raw[pos] != 92 or raw[pos + 1] != 117 {
+                    raise("ValueError", "json.parse: lone high UTF-16 surrogate")
+                }
+                alloc low := _parse_hex4(raw, n, pos + 2)
+                if low < 0xDC00 or low > 0xDFFF {
+                    raise("ValueError", "json.parse: invalid low UTF-16 surrogate")
+                }
+                pos += 6
+                code := 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+            } elif code >= 0xDC00 and code <= 0xDFFF {
+                raise("ValueError", "json.parse: lone low UTF-16 surrogate")
+            }
+            _append_utf8(buf, code)
+        } else {
+            alloc meant := esc == 110 ? 10 : esc == 34 or esc == 92 or esc == 47 ? esc :
+                esc == 116 ? 9 : esc == 114 ? 13 : esc == 98 ? 8 : esc == 102 ? 12 : -1
+            if meant < 0 {
+                raise("ValueError", f"json.parse: invalid escape sequence at byte {pos - 1}")
+            }
+            append(buf, meant)
         }
     }
     raise("ValueError", "json.parse: unterminated string")
-    return none
 }
 
-proc _parse_number(raw, n, st) {
-    alloc start := st[0]
+# Where the number ends that begins at `start`, and whether it has a fraction or an exponent.
+proc _number_end(raw: Bytes, n: Int, start: Int): List {
     alloc pos := start
     alloc is_float := false
-
     if pos < n and raw[pos] == 45 {
         pos += 1
     }
-
-    if pos >= n {
+    if pos >= n or raw[pos] < 48 or raw[pos] > 57 {
         raise("ValueError", f"json.parse: invalid number at byte {start}")
     }
-
-    if raw[pos] == 48 {
-        pos += 1
-        if pos < n and raw[pos] >= 48 and raw[pos] <= 57 {
-            raise("ValueError", f"json.parse: leading zero in number at byte {start}")
-        }
-    } elif raw[pos] >= 49 and raw[pos] <= 57 {
-        pos += 1
-        loop pos < n and raw[pos] >= 48 and raw[pos] <= 57 {
-            pos += 1
-        }
-    } else {
-        raise("ValueError", f"json.parse: invalid number at byte {start}")
+    if raw[pos] == 48 and pos + 1 < n and raw[pos + 1] >= 48 and raw[pos + 1] <= 57 {
+        raise("ValueError", f"json.parse: leading zero in number at byte {start}")
     }
-
+    pos := _digits_end(raw, n, pos)
     if pos < n and raw[pos] == 46 {
         is_float := true
         pos += 1
         if pos >= n or raw[pos] < 48 or raw[pos] > 57 {
             raise("ValueError", f"json.parse: expected digit after decimal point at byte {pos}")
         }
-        loop pos < n and raw[pos] >= 48 and raw[pos] <= 57 {
-            pos += 1
-        }
+        pos := _digits_end(raw, n, pos)
     }
-
     if pos < n and (raw[pos] == 101 or raw[pos] == 69) {
         is_float := true
         pos += 1
@@ -229,145 +168,47 @@ proc _parse_number(raw, n, st) {
         if pos >= n or raw[pos] < 48 or raw[pos] > 57 {
             raise("ValueError", f"json.parse: expected digit in exponent at byte {pos}")
         }
-        loop pos < n and raw[pos] >= 48 and raw[pos] <= 57 {
-            pos += 1
-        }
+        pos := _digits_end(raw, n, pos)
     }
-
-    st[0] := pos
-    alloc text := bytes_to_string(raw[start:pos])
-    if not is_float {
-        try {
-            return int(text)
-        } except {
-            return float(text)
-        }
-    }
-    return float(text)
+    return [pos, is_float]
 }
 
-proc _parse_array(raw, n, st, depth) {
-    if depth >= _MAX_DEPTH {
-        raise("ValueError", "json.parse: maximum nesting depth exceeded")
+proc _digits_end(raw: Bytes, n: Int, pos: Int): Int {
+    loop pos < n {
+        alloc b := raw[pos]
+        if b < 48 or b > 57 { break }
+        pos += 1
     }
-    st[0] += 1
-    _skip_ws(raw, n, st)
-
-    alloc arr := []
-    if st[0] < n and raw[st[0]] == 93 {
-        st[0] += 1
-        return arr
-    }
-
-    loop true {
-        _skip_ws(raw, n, st)
-        alloc val := _parse_value(raw, n, st, depth + 1)
-        append(arr, val)
-        _skip_ws(raw, n, st)
-        if st[0] >= n {
-            raise("ValueError", "json.parse: unterminated array")
-        }
-        alloc b := raw[st[0]]
-        if b == 93 {
-            st[0] += 1
-            return arr
-        }
-        if b == 44 {
-            st[0] += 1
-        } else {
-            raise("ValueError", f"json.parse: expected ',' or ']' in array at byte {st[0]}")
-        }
-    }
-    return arr
+    return pos
 }
 
-proc _parse_object(raw, n, st, depth) {
-    if depth >= _MAX_DEPTH {
-        raise("ValueError", "json.parse: maximum nesting depth exceeded")
+# Is that word there?
+proc _is_word(raw: Bytes, n: Int, pos: Int, word: Bytes): Bool {
+    alloc size := length(word)
+    if pos + size > n { return false }
+    for i in 0..size {
+        if raw[pos + i] != word[i] { return false }
     }
-    st[0] += 1
-    _skip_ws(raw, n, st)
-
-    alloc obj := {}
-    if st[0] < n and raw[st[0]] == 125 {
-        st[0] += 1
-        return obj
-    }
-
-    loop true {
-        _skip_ws(raw, n, st)
-        if st[0] >= n or raw[st[0]] != 34 {
-            raise("ValueError", f"json.parse: expected string key in object at byte {st[0]}")
-        }
-        alloc key := _parse_string(raw, n, st)
-        _skip_ws(raw, n, st)
-        if st[0] >= n or raw[st[0]] != 58 {
-            raise("ValueError", f"json.parse: expected ':' after object key at byte {st[0]}")
-        }
-        st[0] += 1
-        _skip_ws(raw, n, st)
-        alloc val := _parse_value(raw, n, st, depth + 1)
-        obj[key] := val
-        _skip_ws(raw, n, st)
-        if st[0] >= n {
-            raise("ValueError", "json.parse: unterminated object")
-        }
-        alloc b := raw[st[0]]
-        if b == 125 {
-            st[0] += 1
-            return obj
-        }
-        if b == 44 {
-            st[0] += 1
-        } else {
-            raise("ValueError", f"json.parse: expected ',' or '}}' in object at byte {st[0]}")
-        }
-    }
-    return obj
+    return true
 }
 
-proc _parse_value(raw, n, st, depth) {
-    alloc pos := st[0]
-    if pos >= n {
-        raise("ValueError", "json.parse: unexpected end of input")
+alloc _TRUE := string_bytes("true")
+alloc _FALSE := string_bytes("false")
+alloc _NULL := string_bytes("null")
+
+# Where a string ends that has nothing special in it: at its quotation mark, or else at the
+# byte that is special.
+proc _string_end(raw: Bytes, n: Int, pos: Int): Int {
+    loop pos < n {
+        alloc b := raw[pos]
+        if b == 34 or b == 92 or b < 32 { break }
+        pos += 1
     }
-    alloc b := raw[pos]
-    if b == 123 {
-        return _parse_object(raw, n, st, depth)
-    }
-    if b == 91 {
-        return _parse_array(raw, n, st, depth)
-    }
-    if b == 34 {
-        return _parse_string(raw, n, st)
-    }
-    if b == 116 {
-        if pos + 4 <= n and raw[pos + 1] == 114 and raw[pos + 2] == 117 and raw[pos + 3] == 101 {
-            st[0] := pos + 4
-            return true
-        }
-        raise("ValueError", f"json.parse: invalid literal at byte {pos}")
-    }
-    if b == 102 {
-        if pos + 5 <= n and raw[pos + 1] == 97 and raw[pos + 2] == 108 and raw[pos + 3] == 115 and raw[pos + 4] == 101 {
-            st[0] := pos + 5
-            return false
-        }
-        raise("ValueError", f"json.parse: invalid literal at byte {pos}")
-    }
-    if b == 110 {
-        if pos + 4 <= n and raw[pos + 1] == 117 and raw[pos + 2] == 108 and raw[pos + 3] == 108 {
-            st[0] := pos + 4
-            return none
-        }
-        raise("ValueError", f"json.parse: invalid literal at byte {pos}")
-    }
-    if b == 45 or (b >= 48 and b <= 57) {
-        return _parse_number(raw, n, st)
-    }
-    raise("ValueError", f"json.parse: unexpected byte 0x{hex(b)} at offset {pos}")
-    return none
+    return pos
 }
+
+# After how many different keys the parser stops noting which key came behind which.
+alloc _MOST_FOLLOW := 256
 
 # The value that a text in JSON stands for.
 #
@@ -375,63 +216,201 @@ proc _parse_value(raw, n, st, depth) {
 #     json.parse("\"caf\\u00e9\"")               # "café"
 #     json.parse("[1, 2")                        # ValueError
 proc parse(text: String) {
-    alloc raw := string_bytes(text)
-    alloc n := length(raw)
-    alloc st := [0]
-    _skip_ws(raw, n, st)
-    if st[0] >= n {
+    alloc raw: Bytes := string_bytes(text)
+    alloc n: Int := length(raw)
+    alloc pos: Int := _after_space(raw, n, 0)
+    if pos >= n {
         raise("ValueError", "json.parse: empty input")
     }
-    alloc val := _parse_value(raw, n, st, 0)
-    _skip_ws(raw, n, st)
-    if st[0] < n {
-        raise("ValueError", f"json.parse: unexpected trailing data at byte {st[0]}")
+    # The list or dict that the next value goes into, with the key, and those around it.
+    alloc into := none
+    alloc in_dict := false
+    alloc key := ""
+    alloc around := []
+    alloc keys := []
+    # Objects in a row mostly have the same keys: for each key the one that came behind it, and
+    # its bytes with the quotation mark. Then no new text is made, and the dicts share it.
+    alloc follows := {}
+
+    loop true {
+        if in_dict {
+            if pos < n and raw[pos] <= 32 { pos := _after_space(raw, n, pos) }
+            if pos >= n or raw[pos] != 34 {
+                raise("ValueError", f"json.parse: expected string key in object at byte {pos}")
+            }
+            pos += 1
+            alloc next := follows[key] ?? none
+            if next != none and _is_word(raw, n, pos, next[1]) {
+                key := next[0]
+                pos += length(next[1])
+            } else {
+                alloc start := pos
+                pos := _string_end(raw, n, pos)
+                if pos < n and raw[pos] == 34 {
+                    pos += 1
+                    alloc last := key
+                    key := bytes_to_string(raw[start:pos - 1])
+                    if length(follows) < _MOST_FOLLOW { follows[last] := [key, raw[start:pos]] }
+                } else {
+                    alloc [string, behind] := _escaped_string(raw, n, start, pos)
+                    key := string
+                    pos := behind
+                }
+            }
+            if pos < n and raw[pos] <= 32 { pos := _after_space(raw, n, pos) }
+            if pos >= n or raw[pos] != 58 {
+                raise("ValueError", f"json.parse: expected ':' after object key at byte {pos}")
+            }
+            pos += 1
+        }
+        if pos < n and raw[pos] <= 32 { pos := _after_space(raw, n, pos) }
+        if pos >= n {
+            raise("ValueError", "json.parse: unexpected end of input")
+        }
+
+        alloc val := none
+        alloc b := raw[pos]
+        if b == 34 {
+            alloc start := pos + 1
+            pos := _string_end(raw, n, start)
+            if pos < n and raw[pos] == 34 {
+                val := bytes_to_string(raw[start:pos])
+                pos += 1
+            } else {
+                alloc [string, behind] := _escaped_string(raw, n, start, pos)
+                val := string
+                pos := behind
+            }
+        } elif b >= 48 and b <= 57 or b == 45 {
+            # Up to 18 digits are added up here; whatever is more than that is read as a text.
+            alloc start := pos
+            alloc whole := 0
+            alloc digits := b == 45 ? pos + 1 : pos
+            alloc most := digits + 18 < n ? digits + 18 : n
+            pos := digits
+            loop pos < most {
+                b := raw[pos]
+                if b < 48 or b > 57 { break }
+                whole := whole * 10 + (b - 48)
+                pos += 1
+            }
+            if pos < n { b := raw[pos] }
+            if pos > digits and raw[digits] != 48 and (pos == n or b != 46 and b != 101 and b != 69 and (b < 48 or b > 57)) {
+                val := digits > start ? 0 - whole : whole
+            } else {
+                alloc [behind, is_float] := _number_end(raw, n, start)
+                pos := behind
+                alloc number := bytes_to_string(raw[start:pos])
+                if is_float {
+                    val := float(number)
+                } else {
+                    try { val := int(number) } except { val := float(number) }
+                }
+            }
+        } elif b == 123 or b == 91 {
+            if length(around) >= _MAX_DEPTH {
+                raise("ValueError", "json.parse: maximum nesting depth exceeded")
+            }
+            alloc inner := b == 123 ? {} : []
+            pos += 1
+            if pos < n and raw[pos] <= 32 { pos := _after_space(raw, n, pos) }
+            if pos == n or raw[pos] != b + 2 {
+                append(around, into)
+                append(keys, key)
+                into := inner
+                in_dict := b == 123
+                continue
+            }
+            pos += 1
+            val := inner
+        } elif b == 116 and _is_word(raw, n, pos, _TRUE) {
+            val := true
+            pos += 4
+        } elif b == 102 and _is_word(raw, n, pos, _FALSE) {
+            val := false
+            pos += 5
+        } elif b == 110 and _is_word(raw, n, pos, _NULL) {
+            pos += 4
+        } elif b == 116 or b == 102 or b == 110 {
+            raise("ValueError", f"json.parse: invalid literal at byte {pos}")
+        } else {
+            raise("ValueError", f"json.parse: unexpected byte 0x{hex(b)} at offset {pos}")
+        }
+
+        # It goes to its place, and with a bracket so does what it is in.
+        loop true {
+            if pos < n and raw[pos] <= 32 { pos := _after_space(raw, n, pos) }
+            if length(around) == 0 {
+                if pos < n {
+                    raise("ValueError", f"json.parse: unexpected trailing data at byte {pos}")
+                }
+                return val
+            }
+            if in_dict { into[key] := val } else { append(into, val) }
+            if pos >= n {
+                raise("ValueError", in_dict ? "json.parse: unterminated object" : "json.parse: unterminated array")
+            }
+            b := raw[pos]
+            if b == 44 {
+                pos += 1
+                break
+            }
+            if b != (in_dict ? 125 : 93) {
+                raise("ValueError", f"json.parse: expected ',' or '{in_dict ? "}" : "]"}' in {in_dict ? "object" : "array"} at byte {pos}")
+            }
+            pos += 1
+            val := into
+            into := list_pop(around)
+            key := list_pop(keys)
+            in_dict := type_of(into) == 6
+        }
     }
-    return val
 }
 
-proc _escape_string(s) {
+# What stands in a JSON string for a byte that may not be there as it is.
+proc _escape(b: Int): String {
+    if b == 34 { return "\\\"" }
+    if b == 92 { return "\\\\" }
+    if b == 10 { return "\\n" }
+    if b == 13 { return "\\r" }
+    if b == 9 { return "\\t" }
+    if b == 8 { return "\\b" }
+    if b == 12 { return "\\f" }
+    return "\\u00" + (b < 16 ? "0" : "") + hex(b)
+}
+
+# The string with quotation marks and escapes, in `parts`.
+proc _write_string(s: String, parts: List) {
     alloc raw := string_bytes(s)
     alloc n := length(raw)
-    alloc buf := to_bytes([34])
-    alloc i := 0
-    loop i < n {
-        alloc b := raw[i]
-        if b == 34 {
-            append(buf, 92)
-            append(buf, 34)
-        } elif b == 92 {
-            append(buf, 92)
-            append(buf, 92)
-        } elif b == 8 {
-            append(buf, 92)
-            append(buf, 98)
-        } elif b == 12 {
-            append(buf, 92)
-            append(buf, 102)
-        } elif b == 10 {
-            append(buf, 92)
-            append(buf, 110)
-        } elif b == 13 {
-            append(buf, 92)
-            append(buf, 114)
-        } elif b == 9 {
-            append(buf, 92)
-            append(buf, 116)
-        } elif b < 32 {
-            append(buf, 92)
-            append(buf, 117)
-            append(buf, 48)
-            append(buf, 48)
-            append(buf, _HEX_BYTES[(b >> 4) & 0x0F])
-            append(buf, _HEX_BYTES[b & 0x0F])
-        } else {
-            append(buf, b)
+    alloc pos := _string_end(raw, n, 0)
+    append(parts, "\"")
+    if pos == n {
+        append(parts, s)
+    } else {
+        alloc start := 0
+        loop pos < n {
+            append(parts, bytes_to_string(raw[start:pos]))
+            append(parts, _escape(raw[pos]))
+            start := pos + 1
+            pos := _string_end(raw, n, start)
         }
-        i += 1
+        append(parts, bytes_to_string(raw[start:n]))
     }
-    append(buf, 34)
-    return bytes_to_string(buf)
+    append(parts, "\"")
+}
+
+# How many keys are remembered with their quotation marks while one value is written.
+alloc _MOST_NAMES := 256
+
+# The key as it is written, with the comma before it and the colon behind.
+proc _name(key: String, between: String, colon: String, names: Dict): String {
+    alloc parts := [between]
+    _write_string(key, parts)
+    append(parts, colon)
+    alloc name := list_join(parts, "")
+    if length(names) < _MOST_NAMES { names[key] := name }
+    return name
 }
 
 proc _spaces(count) {
@@ -441,118 +420,64 @@ proc _spaces(count) {
     return bytes_to_string(bytes_repeat(32, count))
 }
 
-proc _write_value(val, parts, indent, level, is_pretty) {
+# The value in `parts`. `names`: for each level the keys as they are written there. `gap`: what is before each item of
+# a list or a dict on a line of its own, or "" for all in one line; `step` more for those inside.
+proc _write_value(val, parts: List, names: [Dict], level: Int, gap: String, step: String) {
     if level > _MAX_DEPTH {
         raise("ValueError", "json.stringify: maximum nesting depth exceeded")
     }
     alloc t := type_of(val)
-    if t == 0 {
-        append(parts, "null")
-        return none
-    }
-    if t == 1 {
-        if val {
-            append(parts, "true")
-        } else {
-            append(parts, "false")
-        }
-        return none
-    }
-    if t == 2 {
+    if t == 4 {
+        _write_string(val, parts)
+    } elif t == 2 {
         append(parts, "" + val)
-        return none
-    }
-    if t == 3 {
+    } elif t == 6 {
+        if length(val) == 0 {
+            append(parts, "{}")
+            return none
+        }
+        alloc inner := gap == "" ? "" : gap + step
+        alloc colon := gap == "" ? ":" : ": "
+        alloc between := "," + inner
+        # on one line they are the same at every level
+        alloc at := gap == "" ? 0 : level
+        loop length(names) <= at { append(names, {}) }
+        alloc known := names[at]
+        append(parts, "{")
+        alloc first := true
+        for k in dict_keys(val) {
+            alloc name := known[k] ?? _name(k, between, colon, known)
+            append(parts, first ? name[1:] : name)
+            first := false
+            _write_value(val[k], parts, names, level + 1, inner, step)
+        }
+        append(parts, gap + "}")
+    } elif t == 5 {
+        if length(val) == 0 {
+            append(parts, "[]")
+            return none
+        }
+        alloc inner := gap == "" ? "" : gap + step
+        alloc before := "[" + inner
+        alloc between := "," + inner
+        for item in val {
+            append(parts, before)
+            before := between
+            _write_value(item, parts, names, level + 1, inner, step)
+        }
+        append(parts, gap + "]")
+    } elif t == 1 {
+        append(parts, val ? "true" : "false")
+    } elif t == 0 {
+        append(parts, "null")
+    } elif t == 3 {
         if val != val or (val - val) != 0.0 {
             raise("ValueError", "json.stringify: cannot serialize non-finite float (NaN or Infinity)")
         }
         append(parts, "" + val)
-        return none
+    } else {
+        raise("TypeError", "json.stringify: unsupported value type (cannot serialize proc)")
     }
-    if t == 4 {
-        append(parts, _escape_string(val))
-        return none
-    }
-    if t == 5 {
-        alloc n := length(val)
-        if n == 0 {
-            append(parts, "[]")
-            return none
-        }
-        if is_pretty {
-            alloc child_pad := _spaces(indent * (level + 1))
-            alloc close_pad := _spaces(indent * level)
-            append(parts, "[\n")
-            alloc i := 0
-            loop i < n {
-                if i > 0 {
-                    append(parts, ",\n")
-                }
-                append(parts, child_pad)
-                _write_value(val[i], parts, indent, level + 1, true)
-                i += 1
-            }
-            append(parts, "\n")
-            append(parts, close_pad)
-            append(parts, "]")
-        } else {
-            append(parts, "[")
-            alloc i := 0
-            loop i < n {
-                if i > 0 {
-                    append(parts, ",")
-                }
-                _write_value(val[i], parts, 0, level + 1, false)
-                i += 1
-            }
-            append(parts, "]")
-        }
-        return none
-    }
-    if t == 6 {
-        alloc keys := dict_keys(val)
-        alloc n := length(keys)
-        if n == 0 {
-            append(parts, "{}")
-            return none
-        }
-        if is_pretty {
-            alloc child_pad := _spaces(indent * (level + 1))
-            alloc close_pad := _spaces(indent * level)
-            append(parts, "{\n")
-            alloc i := 0
-            loop i < n {
-                if i > 0 {
-                    append(parts, ",\n")
-                }
-                alloc k := keys[i]
-                append(parts, child_pad)
-                append(parts, _escape_string(k))
-                append(parts, ": ")
-                _write_value(val[k], parts, indent, level + 1, true)
-                i += 1
-            }
-            append(parts, "\n")
-            append(parts, close_pad)
-            append(parts, "}")
-        } else {
-            append(parts, "{")
-            alloc i := 0
-            loop i < n {
-                if i > 0 {
-                    append(parts, ",")
-                }
-                alloc k := keys[i]
-                append(parts, _escape_string(k))
-                append(parts, ":")
-                _write_value(val[k], parts, 0, level + 1, false)
-                i += 1
-            }
-            append(parts, "}")
-        }
-        return none
-    }
-    raise("TypeError", "json.stringify: unsupported value type (cannot serialize proc)")
     return none
 }
 
@@ -563,7 +488,7 @@ proc _write_value(val, parts, indent, level, is_pretty) {
 #     json.stringify(json.parse)                 # TypeError
 proc stringify(val): String {
     alloc parts := []
-    _write_value(val, parts, 0, 0, false)
+    _write_value(val, parts, [{}], 0, "", "")
     return list_join(parts, "")
 }
 
@@ -576,6 +501,6 @@ proc pretty(val, indent_spaces: Int): String {
         raise("ValueError", "json.pretty: indent_spaces must be a non-negative integer")
     }
     alloc parts := []
-    _write_value(val, parts, indent_spaces, 0, true)
+    _write_value(val, parts, [{}], 0, "\n", _spaces(indent_spaces))
     return list_join(parts, "")
 }
