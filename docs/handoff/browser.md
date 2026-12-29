@@ -34,6 +34,23 @@ What is missing, in this order:
 
 ## What came last, and how far it was checked
 
+**Workers** (2026-12-29, [63](../adr/0063-a-worker-is-a-process.md)). Each has a process of its own; `crew.omg` and `relays.omg` are the browser's side,
+`workers.omg` the page's, `worker.omg` and `scope.omg` the worker's.
+
+- Compared with Chromium: eight pages (`pages/js/workers-*.html`, 582 lines, all the same), 5,947 values made up at random that went to a worker
+  and came back (15 differ: halves of characters, which a string here does not have, and the words of errors about a `Proxy`), and the names that there are in a
+  worker: 1,054 are the same, 211 of Chromium's are missing here because pages have none of it either (WebGL, WebGPU, USB, IndexedDB, WebSocket, WebAssembly, caches), none is too many.
+- A worker that lies, a page that lies about its workers: `pages/js/lies/workers.html` and `shared.html`, and more nonsense in `nonsense.txt`. A user who types and clicks
+  while four workers never end: `workers.script`.
+- 400 MB each way, 100,000 small messages, 200 workers of which each waits for its turn, 100 at once (3.5 s here on a busy machine, about 1 s in Chromium).
+- Without a window the browser asks all pages and workers whether they rest, in rounds with a number (`hear_of_some()` in `browser.omg`). An answer from an older round
+  does not count. Whoever adds a process that can start other work has to look at that.
+- An `IndexedDB`, or anything else a worker is to have too, needs three things: its messages in `OF_WORKERS` or `ASKED_BY_WORKERS` (`guard.omg`), its names in the lists of `scope.omg`, and
+  nothing that asks for a document on the way.
+- Differences left: `importScripts()` of a script with a syntax error says so without "Failed to execute 'importScripts'", an `OffscreenCanvas` and streams cannot be
+  handed over, `transferControlToOffscreen()` is missing. In sandboxed frames and those from `data:` `isSecureContext` is true here and false in Chromium, workers or not.
+- Not tried: workers on Windows and on a Mac, and under Wine; sites that need a login.
+
 **What moves** (2026-12-29): transitions, `@keyframes`, the Web Animations API. How it works stands in
 [the guide](../11-browser.md#what-moves).
 
@@ -85,8 +102,8 @@ text from right to left with choosing) were joined by hand on the last day.
 - Windows of the browser were only tried on Linux with our own X server
   (`omg-desktop --script`). Not on Windows, macOS, or a real screen with OMG OS.
 - About 20 live sites were opened with it. They looked as in Chromium but for their
-  fonts. nodejs.org and archive.org stop without `Intl`, openstreetmap.org
-  without workers.
+  fonts. nodejs.org and archive.org stop without `Intl`. openstreetmap.org
+  stopped without workers, which there were none of then.
 
 ## Not on main
 

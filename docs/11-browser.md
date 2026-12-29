@@ -338,6 +338,40 @@ A frame costs about 5 ms and 6 MB. A window has 60 at most, and eight inside of 
 A page can put a frame where its reader does not expect it, or lay something over it, and so have them click on something they
 do not see. That is so on the web, and a site that minds has to refuse to be shown in others.
 
+## Workers
+
+A script can start another one that runs beside it (`new Worker("sums.js")`): for work that takes long, so that the page
+goes on in the meantime. Here **a worker is a process of its own**, as a page is, and has as few rights
+([ADR 63](adr/0063-a-worker-is-a-process.md)). While it runs, the page scrolls and
+answers, on another processor of the computer if there is one. `terminate()` ends it at once, whatever it does, and all the
+memory that it had is free.
+
+- **Its script** is one of the page's own site, or one that the page has made (`blob:`, `data:`), of the old kind or a module, with
+  `importScripts()` or `import`. A worker can have workers itself.
+- **In it** is what Chromium has in a worker: `fetch()`, `XMLHttpRequest`, timers, `crypto`, `Blob` and `FileReader`, streams, `URL`,
+  `OffscreenCanvas` with letters and pictures, `Intl`. There is no `document`, no `localStorage` and no `document.cookie`,
+  and what this browser does not have for pages either (`indexedDB`, WebGL, WebAssembly) a script does not find there.
+- **They talk** with `postMessage()`: values of every kind, copied, or handed over, so that the sender has them no more (`ArrayBuffer`, `MessagePort`,
+  `ImageBitmap`). A `MessagePort` can be handed on to other workers and to frames. An `OffscreenCanvas` and streams cannot be handed over yet, and
+  a `<canvas>` of the page cannot be drawn on by a worker.
+- **What the pages and workers of one origin have in common**: `BroadcastChannel`, and the addresses that
+  `URL.createObjectURL()` gives. That holds for one window; another window is a program of its own.
+- **Whose they are**: a worker asks servers with the cookies of its page, and is shut in as that is (`sandbox`, a frame in a page of another
+  site). Its own rules (`Content-Security-Policy`) come with its script; one from `blob:` or `data:` has those of its page. The page needs
+  `worker-src` where it has rules.
+- **When something goes wrong** in it and nobody catches that, the page hears `error`, with the file and the line.
+
+They end with the page that made them. At most 128 run at once, fewer on a computer with less than 5 GB; up to 1,000 more wait until one
+ends. All workers of a page together may take as much memory as a page may, and the largest is ended when they want more. One takes
+about 14 MB before it does anything. A page and a worker that send each other a number a thousand times take 0.2 s for that, 100 workers
+that are made at once have all answered after about 3 s on four processors.
+
+Without a window (`--dump`, `--screenshot`) the browser waits for workers as it does for timers, and not for those that never
+come to an end.
+
+There are no shared workers and no service workers, and `navigator.serviceWorker` is not there, so that sites which look for it go on without. They lose
+what works without a network, and messages that come when the page is closed.
+
 ## The parts
 
 Each is a file in `tools/browser/` that can be imported and used alone;
@@ -346,14 +380,16 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `browser.omg` | 3,450 | The browser: the window with its bar, history, the network, files, dialogs; which page is on show. |
+| `browser.omg` | 3,550 | The browser: the window with its bar, history, the network, files, dialogs; which page is on show. |
 | `family.omg` | 450 | The pages inside of a page: who is in whom, how large, and one picture of them all. |
 | `hands.omg` | 270 | Which of them the mouse and the keys are for. |
-| `wires.omg` | 80 | Where the ends of a `MessageChannel` are that goes from one page to another. |
-| `page.omg` | 6,150 | The process of a page: loading what belongs to it, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
-| `pages.omg`, `link.omg`, `door.omg` | 490 | Starting and ending these processes; what the two say to each other, and how it goes over. |
-| `guard.omg` | 390 | What a page may say and what it gets: every question of it is answered here. |
-| `pane.omg`, `confine.omg` | 170 | The page's end of the line, its picture; giving up the rights. |
+| `wires.omg` | 90 | Where the ends of a `MessageChannel` are that goes from one page to another. |
+| `crew.omg` | 280 | The workers of the pages: starting and ending them, how many there can be. |
+| `relays.omg` | 70 | What pages and workers of one origin have in common: `blob:` addresses, `BroadcastChannel`. |
+| `page.omg` | 6,370 | The process of a page: loading what belongs to it, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
+| `pages.omg`, `link.omg`, `door.omg` | 530 | Starting and ending these processes; what the two say to each other, and how it goes over. |
+| `guard.omg` | 420 | What a page or a worker may say and what it gets: every question of it is answered here. |
+| `pane.omg`, `confine.omg` | 200 | The page's end of the line, its picture; giving up the rights. |
 | `own.omg` | 40 | The pages of the browser itself, and when something goes wrong. |
 | `reach.omg` | 320 | A page without a mouse: the order of Tab, and where a text stands. |
 | `chosen.omg` | 1,030 | The text of a page as one can select it: which letter is under the mouse, where the words and lines are, what is copied. |
@@ -423,7 +459,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `sources.omg` | 190 | Which of several files an `<img>` shows: `srcset`, `sizes`, `<picture>`. |
 | `backdrop.omg` | 320 | What is behind the text of a box: its layers of pictures and gradients, its shadows. |
 | `../draw/gradients.omg`, `shadows.omg`, `filters.omg` | 780 | Colours that run into one another, shadows of boxes, blurring and changing the colours of what is drawn. |
-| `dom.omg` | 9,780 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `dom.omg` | 9,980 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `faces.omg` | 390 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
 | `lists.omg` | 140 | Lists of nodes, most of which follow what happens to the page. |
 | `customs.omg` | 780 | Elements that scripts define (`customElements`): the registry, making them, what they are told and when. |
@@ -438,7 +474,10 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `watch.omg` | 330 | `MutationObserver`: who hears of which change. |
 | `walk.omg` | 370 | `TreeWalker` and `NodeIterator`. |
 | `frames.omg` | 630 | What happens once for each picture that is drawn: `requestAnimationFrame()`, `ResizeObserver`, `IntersectionObserver`. |
-| `posts.omg` | 760 | Values that a page sends, and copies of them: `structuredClone()`, `MessageChannel`, `BroadcastChannel`, `postMessage()`; the same as bytes for another page. |
+| `posts.omg` | 850 | Values that a page sends, and copies of them: `structuredClone()`, `MessageChannel`, `BroadcastChannel`, `postMessage()`; the same as bytes for another page. |
+| `worker.omg` | 260 | The process of a worker: its script, what it waits for, when it is over. |
+| `scope.omg` | 190 | What there is in a worker (`DedicatedWorkerGlobalScope`): a list, and nothing beside it. |
+| `workers.omg` | 130 | `Worker` for the script that makes one. |
 | `framed.omg` | 300 | `<iframe>` and `<frame>` in the page around them: what they load, how large they are, when they are told `load`. |
 | `others.omg` | 180 | The window of another page as a script sees it: `parent`, `top`, `frames[0]`, `contentWindow`. |
 | `happen.omg` | 600 | The kinds of events, what each of them carries, and how a script makes one. |
@@ -456,7 +495,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `panel.omg` | 150 | Dialogs of the [toolkit](../tools/ui/README.md) that lie over the page, for the browser's own questions. |
 | `picker.omg` | 70 | The one in which the user chooses files. |
 | `asking.omg` | 40 | The one in which they type a name and a password. |
-| `blobs.omg` | 330 | `Blob`, `File` and `FileReader` for scripts. |
+| `blobs.omg` | 350 | `Blob`, `File` and `FileReader` for scripts. |
 | `streams.omg` | 2,760 | `ReadableStream`, `WritableStream`, `TransformStream` and what changes text and bytes on their way through them. |
 | `params.omg` | 560 | `Headers`, `FormData` and `URLSearchParams`: values under names. |
 | `addresses.omg` | 210 | `URL` for scripts, and the parts of an address as links and `location` tell them. |
@@ -1460,8 +1499,9 @@ What a page sends (`posts.omg`) is copied at that moment, with
 everything in it, so nobody sees later changes: this is what
 `structuredClone()` does too. A port of a `MessageChannel` holds what came
 until it is started, and can be sent through another port itself, as the
-bytes of an `ArrayBuffer` can; whoever sent them then has none. All of it
-stays within one page: a `BroadcastChannel` does not reach other windows.
+bytes of an `ArrayBuffer` can; whoever sent them then has none. What goes
+to a [worker](#workers) or to a page in a frame goes as bytes, which the other side does not believe blindly.
+A `BroadcastChannel` reaches the pages and workers of its origin in this window, not in others.
 
 What a script asks a server for is a `Request`, and what it gets a
 `Response` (`fetches.omg`). Their bodies are streams (`streams.omg`), made
@@ -1834,6 +1874,11 @@ JavaScript engine. Nothing in it needs the network or a screen.
   sizes, and use `fetch`, `XMLHttpRequest` and cookies against the
   test server. They print what they find with `console.log`, and what
   they must print is what Chromium prints for the same page.
+- **Workers**: eight pages (`pages/js/workers-*.html`) that make workers, talk to them, load scripts and modules in them, end them and
+  ask what is in them, with 582 lines that are the same as in Chromium, and among them 600 values made up at random that go there and back.
+  A hundred workers at once and eight that never end; a user who types while four of those run; and what a worker says that lies
+  (`pages/js/lies/workers.html`). While it was written another 5,900 values were compared; 15 of them differ, nearly all because a string here has no
+  halves of characters.
 - **Scripts that want too much**: functions that call themselves through
   every part of the engine and values that are too large, as in Chromium
   (`pages/js/deep.html`); 21 scripts that never end, or not for minutes (`endless.txt`), each of
@@ -1935,8 +1980,8 @@ Chromium's answer beside them.
   the variables of the function that calls it. An error is known by its line, not by its column.
   Setting `arguments[0]` does not change the parameter. Many programs that
   the standard calls wrong are run all the same.
-- **For scripts in a page**: on a `<canvas>` no WebGL and no filters; no WebSocket, workers, service
-  workers or IndexedDB. `crypto.subtle` has no Ed25519 and no X25519, and
+- **For scripts in a page**: on a `<canvas>` no WebGL and no filters; no WebSocket, `SharedWorker`, service
+  workers, IndexedDB or `transferControlToOffscreen()`. `crypto.subtle` has no Ed25519 and no X25519, and
   no AES keys of 192 bits (as Chromium). There is one registry of elements that
   scripts define, not one for a part of the page; `formStateRestoreCallback` is never called, and the
   properties that name other elements for a screen reader
