@@ -1,0 +1,628 @@
+;;;omg
+
+# tools/os/foreign/ext4_dirs.omg
+#
+# Directories of ext4, ext3 and ext2 that are changed, and what is made, removed and gets another
+# name in them. Below it is ext4_files.omg, and above it ext4_write.omg.
+#
+# A directory is a list of names in blocks. As soon as it needs a second block, its first one
+# becomes an index: the names are sorted by a number that is made from them (ext4_hash.omg), and
+# the index says from which number on they are in which block. When a block is full, half of its
+# names go into a new one. To anybody who does not know it, an index looks like empty blocks.
+
+import "std/list" as lists
+import "disk.omg" as disk
+import "ext4.omg" as ext4
+import "ext4_files.omg" as files
+import "ext4_hash.omg" as hashes
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc put16 := disk.put16
+alloc put32 := disk.put32
+alloc damaged := disk.damaged
+alloc refuse := disk.refuse
+alloc crc := disk.crc32c
+
+alloc ENOENT := 2
+alloc EIO := 5
+alloc EEXIST := 17
+alloc ENOTDIR := 20
+alloc ENOSPC := 28
+alloc EMLINK := 31
+alloc ENAMETOOLONG := 36
+alloc ENOTEMPTY := 39
+
+alloc HAS_INDEXES := 0x20
+alloc MAY_MANY_DIRS := 0x20             # more than a directory can count
+alloc IN_LARGEDIR := 0x4000
+alloc IS_CASEFOLD := 0x4000_0000
+alloc MOST_LINKS := 65000
+alloc CODES := [0, 5, 3, 0, 2, 0, 4, 0, 1, 0, 7, 0, 6, 0, 0, 0]          # the kind of an inode, mode >> 12, as directories have it
+alloc TAIL := 12                        # bytes for the checksum at the end of a block
+
+proc _needs(n) { return 8 + (n + 3) // 4 * 4 }
+
+class Directories extends files.Files {
+    proc init(d) {
+        self.near := {}                 # in which block of a directory a name found room
+        super.init(d)
+        alloc flags := u32(self.sb, 0x160)
+        self.signed := flags & 2 == 0
+        self.key := [u32(self.sb, 0xEC + i * 4) for i in 0..4]
+        self.held := {}                 # files that are open: how often
+    }
+    proc _take_back() {
+        if length(self.before) > 0 { self.dirs := disk.Names(disk.KEPT_NAMES) }
+        self.near := {}
+        return super._take_back()
+    }
+    proc _may_be_nameless(nr) { return nr in self.orphans }
+
+    # A directory in which something changes.
+    proc _dir(nr) {
+        alloc node := self.inode(nr)
+        if node.kind != "dir" { refuse(ENOTDIR) }
+        if node.links == 0 { refuse(ENOENT) }
+        if node.flags & files.IS_FIXED != 0 { refuse(files.EPERM) }
+        if node.flags & (ext4.IS_ENCRYPTED | IS_CASEFOLD) != 0 { refuse(files.EOPNOTSUPP) }
+        if node.inline != none { return node }
+        if node.size < self.block or node.size % self.block != 0 { damaged(f"the size of directory {nr}") }
+        return node
+    }
+    proc _name(name) {
+        alloc b := string_bytes(name)
+        if length(b) > 255 { refuse(ENAMETOOLONG) }
+        if length(b) == 0 or name == "." or name == ".." or str_find(name, "/") >= 0 or str_find(name, chr(0)) >= 0 { refuse(files.EINVAL) }
+        return b
+    }
+
+    # --- blocks of names ---------------------------------------------------------------------------
+
+    proc _where(node, k) {
+        alloc at := self.run_of(node, k, 1)[0]
+        if at < 1 { damaged(f"directory {node.nr} has a hole") }
+        return at
+    }
+    proc _names_in(node, k) {
+        alloc b := self.blocks(self._where(node, k), 1)
+        if self.sums and not self._block_is_right(node, k, b) { damaged(f"directory {node.nr}") }
+        return b
+    }
+    # How much of a block is for names.
+    proc _room() { return self.sums ? self.block - TAIL : self.block }
+
+    proc _size_at(b, at) {
+        alloc size := u16(b, at + 4)
+        if self.block >= 65536 and (size == 65535 or size == 0) { size := 65536 }
+        if size < 8 + b[at + 6] or size % 4 != 0 or at + size > self.block { damaged("the names in a directory") }
+        return size
+    }
+    # [where, size, number, name, kind] for each place in a block, empty ones too.
+    proc _items(b) {
+        alloc [out, at] := [[], 0]
+        loop at < self._room() {
+            alloc size := self._size_at(b, at)
+            append(out, [at, size, u32(b, at), b[at + 8:at + 8 + b[at + 6]], b[at + 7]])
+            at += size
+        }
+        return out
+    }
+    proc _put_item(b, at, size, nr, name, code) {
+        put32(b, at, nr)
+        put16(b, at + 4, size > 65535 ? 65535 : size)
+        b[at + 6] := length(name)
+        b[at + 7] := code
+        return bytes_copy(name, 0, b, at + 8, length(name))
+    }
+
+    # The checksum of a block, which is at its end, or behind the room of an index.
+    proc _seal(node, k, b, is_index) {
+        if not self.sums { return none }
+        if not is_index {
+            alloc at := self.block - TAIL
+            put32(b, at, 0)
+            put16(b, at + 4, TAIL)
+            put16(b, at + 6, 0xDE00)
+            return put32(b, at + 8, crc(node.seed, b, 0, at))
+        }
+        alloc at := k == 0 ? 0x18 + b[0x1D] : 8
+        alloc end := at + u16(b, at) * 8
+        alloc c := crc(node.seed, b, 0, at + u16(b, at + 2) * 8)
+        return put32(b, end + 4, crc(crc(c, b, end, 4), to_bytes([0, 0, 0, 0]), 0, 4))
+    }
+
+    # Another block for a directory: its number there. There is nothing in it yet.
+    proc _more_room(node) {
+        alloc k := node.size // self.block
+        if node.size >= ext4.LARGEST_DIR { refuse(ENOSPC) }
+        alloc at := self.new_block(node, self._goal(node, k))
+        self._add_piece(node, k, 1, at)
+        node.size += self.block
+        return k
+    }
+
+    # A block that has only these names: [number, name, kind].
+    proc _fill(node, k, list) {
+        alloc b := self.empty(self._where(node, k))
+        alloc [at, end] := [0, self._room()]
+        if length(list) == 0 { put16(b, 4, end > 65535 ? 65535 : end) }
+        for i, [nr, name, code] in list {
+            alloc size := i == length(list) - 1 ? end - at : _needs(length(name))
+            self._put_item(b, at, size, nr, name, code)
+            at += size
+        }
+        return self._seal(node, k, b, false)
+    }
+
+    # Puts a name into block k, if there is room for it.
+    proc _put_name(node, k, nr, name, code) {
+        alloc need := _needs(length(name))
+        alloc [at, end, b] := [0, self._room(), self._names_in(node, k)]
+        loop at < end {
+            alloc size := self._size_at(b, at)
+            alloc used := u32(b, at) == 0 ? 0 : _needs(b[at + 6])
+            if size - used >= need {
+                b := self.edit(self._where(node, k))
+                if used > 0 { put16(b, at + 4, used) }
+                self._put_item(b, at + used, size - used, nr, name, code)
+                self._seal(node, k, b, false)
+                return true
+            }
+            at += size
+        }
+        return false
+    }
+
+    # --- what is in a directory ---------------------------------------------------------------------
+
+    # Its names, each with the number of the inode, and above that the block that has it.
+    proc _known(node) {
+        self._spill_dir(node)
+        alloc names := self.dirs.get(node.nr)
+        if names != none { return names }
+        names := {}
+        for k in 0..node.size // self.block {
+            for [at, size, nr, name, code] in self._items(self._names_in(node, k)) {
+                if nr == 0 or length(name) == 0 { continue }
+                name := bytes_to_string(name)
+                if name != "." and name != ".." { names[name] := nr | (k << 32) }
+            }
+            if length(names) > disk.MOST_NAMES { disk.too_many() }
+        }
+        return self.dirs.put(node.nr, names)
+    }
+    proc look(nr, name) {
+        alloc node := self.inode(nr)
+        if node.kind != "dir" { refuse(ENOTDIR) }
+        if node.inline != none or node.flags & ext4.IS_ENCRYPTED != 0 { return super.look(nr, name) }
+        alloc names := self._known(node)
+        return name in names ? names[name] & 0xFFFF_FFFF : none
+    }
+    proc _is_empty(node) {
+        if node.flags & ext4.IS_ENCRYPTED != 0 { refuse(files.EOPNOTSUPP) }
+        if node.inline != none { return length(self.list(node.nr)) == 0 }
+        return length(self._known(node)) == 0
+    }
+
+    # A small directory can be in its inode. Before it changes it gets a block, as all others.
+    proc _spill_dir(node) {
+        if node.inline == none { return none }
+        alloc [above, list] := [u32(node.inline, 0), []]
+        for b in [node.inline[4:60], node.inline[60:node.size]] {
+            alloc at := 0
+            loop at + 8 <= length(b) {
+                alloc size := u16(b, at + 4)
+                if size < 8 + b[at + 6] or size % 4 != 0 or at + size > length(b) { damaged("the names in a directory") }
+                if u32(b, at) != 0 { append(list, [u32(b, at), b[at + 8:at + 8 + b[at + 6]], b[at + 7]]) }
+                at += size
+            }
+        }
+        self._empty_inline(node)
+        node.size := 0
+        self._more_room(node)
+        self._fill(node, 0, [[node.nr, string_bytes("."), self._code_of(node)], [above, string_bytes(".."), self._code_of(node)], *list])
+        self.dirs.drop(node.nr)
+        return none
+    }
+
+    # Whose directory it is in.
+    proc _above(node) {
+        if node.inline != none { return u32(node.inline, 0) }
+        alloc list := self._items(self._names_in(node, 0))
+        if length(list) < 2 or list[1][3] != string_bytes("..") { damaged(f"directory {node.nr}") }
+        return list[1][2]
+    }
+    proc _set_above(node, nr) {
+        self._spill_dir(node)
+        self._above(node)
+        alloc b := self.edit(self._where(node, 0))
+        put32(b, u16(b, 4), nr)
+        return self._seal(node, 0, b, node.flags & ext4.IS_INDEXED != 0)
+    }
+
+    # --- names that come and go ----------------------------------------------------------------------
+
+    proc _code_of(node) { return self.has & ext4.IN_FILETYPE != 0 ? CODES[node.type >> 12] : 0 }
+
+    # A name for `child` in directory `node`, where nothing has that name.
+    proc _add_name(node, name, child) {
+        alloc names := self._known(node)
+        alloc b := string_bytes(name)
+        alloc k := self._put_somewhere(node, names, b, child.nr, self._code_of(child))
+        if length(names) >= disk.MOST_NAMES { disk.too_many() }
+        names[name] := child.nr | (k << 32)
+        self.dirs.count += 1
+        return none
+    }
+    proc _put_somewhere(node, names, b, nr, code) {
+        if node.flags & ext4.IS_INDEXED != 0 {
+            if self.compat & HAS_INDEXES != 0 { return self._add_sorted(node, names, b, nr, code) }
+            # Somebody has switched the indexes off. Then the blocks of one are only empty ones.
+            if self.sums { refuse(files.EOPNOTSUPP) }
+            node.flags := node.flags & ~ext4.IS_INDEXED
+        }
+        alloc many := node.size // self.block
+        alloc hint := node.nr in self.near and self.near[node.nr] < many ? self.near[node.nr] : many - 1
+        if self._put_name(node, hint, nr, b, code) { return hint }
+        for k in 0..many {
+            if k != hint and self._put_name(node, k, nr, b, code) {
+                self.near[node.nr] := k
+                return k
+            }
+        }
+        if many == 1 and self.compat & HAS_INDEXES != 0 {
+            self._make_index(node, names)
+            return self._add_sorted(node, names, b, nr, code)
+        }
+        alloc new := self._more_room(node)
+        self._fill(node, new, [[nr, b, code]])
+        self.near[node.nr] := new
+        return new
+    }
+
+    # Where a name is in its block: [the block, where in it, where the one in front of it is or -1].
+    proc _place_of_name(node, names, name) {
+        alloc k := names[name] >> 32
+        alloc [b, prev, at, want] := [self._names_in(node, k), -1, 0, string_bytes(name)]
+        loop at < self._room() {
+            alloc size := self._size_at(b, at)
+            if u32(b, at) == names[name] & 0xFFFF_FFFF and b[at + 6] == length(want) and b[at + 8:at + 8 + b[at + 6]] == want { return [k, at, prev] }
+            prev := at
+            at += size
+        }
+        # Its bytes are no text, so that it was shown in another way.
+        refuse(EIO)
+    }
+    proc _drop_name(node, name) {
+        alloc names := self._known(node)
+        alloc [k, at, prev] := self._place_of_name(node, names, name)
+        alloc b := self.edit(self._where(node, k))
+        alloc size := self._size_at(b, at)
+        if prev >= 0 {
+            alloc both := size + self._size_at(b, prev)
+            bytes_copy(bytes_repeat(0, size), 0, b, at, size)
+            put16(b, prev + 4, both > 65535 ? 65535 : both)
+        } else {
+            put32(b, at, 0)
+            bytes_copy(bytes_repeat(0, size - 6), 0, b, at + 6, size - 6)
+        }
+        self._seal(node, k, b, false)
+        dict_delete(names, name)
+        self.dirs.count -= 1
+        return none
+    }
+    # The same name for something else.
+    proc _give_name(node, name, child) {
+        alloc names := self._known(node)
+        alloc [k, at, prev] := self._place_of_name(node, names, name)
+        alloc b := self.edit(self._where(node, k))
+        put32(b, at, child.nr)
+        b[at + 7] := self._code_of(child)
+        self._seal(node, k, b, false)
+        names[name] := child.nr | (k << 32)
+        return none
+    }
+
+    # --- the index ---------------------------------------------------------------------------------
+
+    proc _hash(way, name) { return hashes.of(name, way, self.key, self.signed) }
+
+    # The first block of a directory becomes its index, and its names go into the second one.
+    proc _make_index(node, names) {
+        alloc way := self.sb[0xFC]
+        if way > hashes.TEA { refuse(files.EOPNOTSUPP) }
+        alloc list := [[x[2], x[3], x[4]] for x in self._items(self._names_in(node, 0)) if x[2] != 0]
+        if length(list) < 3 or list[0][1] != string_bytes(".") or list[1][1] != string_bytes("..") { damaged(f"directory {node.nr}") }
+        # Linux wants to know next time how these numbers were made.
+        if u32(self.sb, 0x160) & 3 == 0 { put32(self.sb, 0x160, u32(self.sb, 0x160) | 1) }
+        alloc k := self._more_room(node)
+        self._fill(node, k, list[2:])
+        for x in list[2:] { names[bytes_to_string(x[1])] := x[0] | (k << 32) }
+        alloc b := self.empty(self._where(node, 0))
+        self._put_item(b, 0, 12, list[0][0], list[0][1], list[0][2])
+        self._put_item(b, 12, self.block - 12, list[1][0], list[1][1], list[1][2])
+        b[0x1C] := way
+        b[0x1D] := 8
+        node.flags := node.flags | ext4.IS_INDEXED
+        return self._put_index(node, {k: 0, list: [[0, k]]})
+    }
+    proc _limit(k) { return (self.block - (k == 0 ? 0x20 : 8)) // 8 - (self.sums ? 1 : 0) }
+
+    proc _put_index(node, p) {
+        alloc b := self.edit(self._where(node, p.k))
+        alloc from := p.k == 0 ? 0x20 : 8
+        for i, [hash, block] in p.list {
+            put32(b, from + i * 8, hash)
+            put32(b, from + i * 8 + 4, block)
+        }
+        alloc end := from + length(p.list) * 8
+        alloc left := from + self._limit(p.k) * 8 - end
+        bytes_copy(bytes_repeat(0, left), 0, b, end, left)
+        put16(b, from, self._limit(p.k))
+        put16(b, from + 2, length(p.list))
+        return self._seal(node, p.k, b, true)
+    }
+
+    # The way to the names with a number, from the first block on: {k, list, i} for each step. The
+    # last one says in which block they are.
+    proc _index_to(node, b, name) {
+        alloc [way, levels] := [b[0x1C], b[0x1E]]
+        if u32(b, 0x18) != 0 or b[0x1D] != 8 or b[0x1F] & 1 != 0 or levels > 3 { damaged(f"the index of directory {node.nr}") }
+        if way > hashes.TEA { refuse(files.EOPNOTSUPP) }
+        alloc [hash, out, k] := [self._hash(way, name), [], 0]
+        for step in 0..levels + 1 {
+            alloc from := k == 0 ? 0x20 : 8
+            alloc count := u16(b, from + 2)
+            if u16(b, from) != self._limit(k) or count == 0 or count > self._limit(k) or k != 0 and u32(b, 0) != 0 { damaged(f"the index of directory {node.nr}") }
+            alloc list := [[u32(b, from + i * 8), u32(b, from + i * 8 + 4) & 0xFFF_FFFF] for i in 0..count]
+            list[0][0] := 0
+            alloc i := count - 1
+            loop i > 0 and list[i][0] > hash { i -= 1 }
+            append(out, {k: k, list: list, i: i})
+            k := list[i][1]
+            if k == 0 or k >= node.size // self.block { damaged(f"the index of directory {node.nr}") }
+            if step < levels { b := self._names_in(node, k) }
+        }
+        return [way, hash, out]
+    }
+
+    proc _add_sorted(node, names, name, nr, code) {
+        for tries in 0..8 {
+            alloc [way, hash, path] := self._index_to(node, self._names_in(node, 0), name)
+            alloc k := path[-1].list[path[-1].i][1]
+            if self._put_name(node, k, nr, name, code) { return k }
+            # Half of them goes into a new block.
+            alloc list := []
+            for x in self._items(self._names_in(node, k)) { if x[2] != 0 { append(list, [self._hash(way, x[3]), length(list), x[2], x[3], x[4]]) } }
+            if length(list) < 2 { damaged(f"directory {node.nr}") }
+            list := lists.sort_by(list, proc(a, b) { return a[0] - b[0] })
+            alloc all := 0
+            for x in list { all += _needs(length(x[3])) }
+            alloc [n, size] := [0, 0]
+            loop n < length(list) - 1 and (n == 0 or size + _needs(length(list[n][3])) // 2 <= all // 2) {
+                size += _needs(length(list[n][3]))
+                n += 1
+            }
+            # Names with the same number can be in both. Then the number in the index is odd.
+            alloc from := list[n][0] | (list[n - 1][0] == list[n][0] ? 1 : 0)
+            alloc new := self._more_room(node)
+            self._fill(node, k, [x[2:] for x in list[:n]])
+            self._fill(node, new, [x[2:] for x in list[n:]])
+            for x in list[n:] { names[bytes_to_string(x[3])] := x[2] | (new << 32) }
+            self._add_step(node, path, length(path) - 1, from, new)
+        }
+        damaged(f"directory {node.nr}")
+    }
+
+    # Behind the place where the way went in step j comes another block.
+    proc _add_step(node, path, j, hash, k) {
+        alloc p := path[j]
+        alloc list := [*p.list[:p.i + 1], [hash, k], *p.list[p.i + 1:]]
+        if length(list) <= self._limit(p.k) { return self._put_index(node, {k: p.k, list: list}) }
+        if j == 0 {
+            # All of it goes one step down.
+            alloc b := self.edit(self._where(node, 0))
+            if b[0x1E] + 1 >= (self.has & IN_LARGEDIR != 0 ? 3 : 2) { refuse(ENOSPC) }
+            b[0x1E] := b[0x1E] + 1
+            alloc down := self._new_step(node)
+            self._put_index(node, {k: down, list: list})
+            return self._put_index(node, {k: 0, list: [[0, down]]})
+        }
+        alloc half := length(list) // 2
+        alloc new := self._new_step(node)
+        self._put_index(node, {k: p.k, list: list[:half]})
+        self._put_index(node, {k: new, list: list[half:]})
+        return self._add_step(node, path, j - 1, list[half][0], new)
+    }
+    proc _new_step(node) {
+        alloc k := self._more_room(node)
+        put16(self.edit(self._where(node, k)), 4, self.block > 65535 ? 65535 : self.block)
+        return k
+    }
+
+    # --- what is made ---------------------------------------------------------------------------------
+
+    # Directories count those in them, as far as they can.
+    proc _one_more(node) {
+        if node.links == 1 { return none }
+        node.links += 1
+        if node.links >= MOST_LINKS and node.flags & ext4.IS_INDEXED != 0 { node.links := 1 }
+        return none
+    }
+    proc _one_less(node) {
+        if node.links > 2 { node.links -= 1 }
+        return none
+    }
+    proc _check_more(node) {
+        if node.links >= MOST_LINKS - 1 and not (self.may & MAY_MANY_DIRS != 0 and node.flags & ext4.IS_INDEXED != 0) { refuse(EMLINK) }
+        return none
+    }
+
+    # A file, a directory, or a link when `target` says to where. `who` is whom it belongs to, [uid, gid], or
+    # none for whoever has the directory. Returns its number.
+    proc make(dir, name, type, mode, who, target) {
+        return self.change(proc() {
+            alloc d := self._dir(dir)
+            alloc b := self._name(name)
+            if name in self._known(d) { refuse(EEXIST) }
+            if type == files.DIR { self._check_more(d) }
+            alloc node := self.new_node(d, type, mode, who)
+            if type == files.DIR {
+                node.links := 2
+                self._more_room(node)
+                self._fill(node, 0, [[node.nr, string_bytes("."), self._code_of(node)], [dir, string_bytes(".."), self._code_of(d)]])
+                self._one_more(d)
+            }
+            if type == files.LINK { self._put_target(node, target) }
+            self.save(node)
+            self._add_name(d, name, node)
+            self._changed(d)
+            self.save(d)
+            return node.nr
+        })
+    }
+    # Another name for a file.
+    proc link(nr, dir, name) {
+        return self.change(proc() {
+            alloc [d, node] := [self._dir(dir), self.inode(nr)]
+            self._name(name)
+            if node.kind == "dir" or node.flags & (files.IS_FIXED | files.IS_APPEND) != 0 { refuse(files.EPERM) }
+            if name in self._known(d) { refuse(EEXIST) }
+            if node.links < 1 { refuse(ENOENT) }
+            if node.links >= MOST_LINKS { refuse(EMLINK) }
+            node.links += 1
+            self.put_time(node, "ctime", files.now())
+            self.save(node)
+            self._add_name(d, name, node)
+            self._changed(d)
+            return self.save(d)
+        })
+    }
+    proc _put_target(node, target) {
+        if length(target) == 0 { refuse(ENOENT) }
+        if length(target) >= self.block or length(target) >= 4096 { refuse(ENAMETOOLONG) }
+        if length(target) < 60 {
+            bytes_copy(target, 0, node.map, 0, length(target))
+            node.size := length(target)
+            return none
+        }
+        self._no_blocks(node)
+        return self.put_bytes(node, 0, target)
+    }
+
+    # --- what goes away -------------------------------------------------------------------------------
+
+    # Something loses a name. If that was the last one it goes away, or when nobody has it open any more.
+    # That comes last in a change, because it can take several steps.
+    proc _lose(node) {
+        node.links := node.kind == "dir" ? 0 : node.links - 1
+        self.put_time(node, "ctime", files.now())
+        if node.links > 0 { return self.save(node) }
+        if not (node.nr in self.held) { return self.destroy(node) }
+        self.list_orphan(node)
+        return self.save(node)
+    }
+    proc _may_lose(node) {
+        if node.flags & (files.IS_FIXED | files.IS_APPEND) != 0 { refuse(files.EPERM) }
+        if node.links < 1 { damaged(f"inode {node.nr}") }
+        return self.may_go(node)
+    }
+
+    proc remove(dir, name, is_dir) {
+        return self.change(proc() {
+            alloc d := self._dir(dir)
+            if d.flags & files.IS_APPEND != 0 { refuse(files.EPERM) }
+            alloc nr := self.look(dir, name)
+            if nr == none { refuse(ENOENT) }
+            alloc node := self.inode(nr)
+            if is_dir and node.kind != "dir" { refuse(ENOTDIR) }
+            if not is_dir and node.kind == "dir" { refuse(files.EISDIR) }
+            self._may_lose(node)
+            if is_dir and not self._is_empty(node) { refuse(ENOTEMPTY) }
+            self._drop_name(d, name)
+            if is_dir { self._one_less(d) }
+            self._changed(d)
+            self.save(d)
+            self.dirs.drop(nr)
+            return self._lose(node)
+        })
+    }
+
+    # `keep` says that nothing may be there already.
+    proc rename(dir, name, to_dir, to_name, keep) {
+        return self.change(proc() {
+            alloc [d, to] := [self._dir(dir), self._dir(to_dir)]
+            if d.flags & files.IS_APPEND != 0 { refuse(files.EPERM) }
+            self._name(to_name)
+            alloc nr := self.look(dir, name)
+            if nr == none { refuse(ENOENT) }
+            alloc node := self.inode(nr)
+            if node.flags & (files.IS_FIXED | files.IS_APPEND) != 0 { refuse(files.EPERM) }
+            if dir == to_dir and name == to_name { return none }
+            alloc is_dir := node.kind == "dir"
+            alloc old := self.look(to_dir, to_name)
+            if old != none and keep { refuse(EEXIST) }
+            if old == nr { return none }
+            alloc moves := is_dir and dir != to_dir
+            if moves {
+                self._not_below(to, nr)
+                if node.flags & (ext4.IS_ENCRYPTED | IS_CASEFOLD) != 0 { refuse(files.EOPNOTSUPP) }
+            }
+            alloc gone := old == none ? none : self.inode(old)
+            if gone != none {
+                if is_dir and gone.kind != "dir" { refuse(ENOTDIR) }
+                if not is_dir and gone.kind == "dir" { refuse(files.EISDIR) }
+                self._may_lose(gone)
+                if is_dir and not self._is_empty(gone) { refuse(ENOTEMPTY) }
+                self._give_name(to, to_name, node)
+                if is_dir { self._one_less(to) }
+                self.dirs.drop(old)
+            } else {
+                if moves { self._check_more(to) }
+                self._add_name(to, to_name, node)
+            }
+            self._drop_name(d, name)
+            if moves {
+                self._set_above(node, to_dir)
+                self._one_less(d)
+                self._one_more(to)
+            }
+            self.put_time(node, "ctime", files.now())
+            self.save(node)
+            self._changed(d)
+            self.save(d)
+            if to_dir != dir {
+                self._changed(to)
+                self.save(to)
+            }
+            return gone == none ? none : self._lose(gone)
+        })
+    }
+    # No directory gets into itself.
+    proc _not_below(node, nr) {
+        for i in 0..4096 {
+            if node.nr == nr { refuse(files.EINVAL) }
+            if node.nr == self.root { return none }
+            node := self.inode(self._above(node))
+            if node.kind != "dir" { damaged(f"directory {node.nr}") }
+        }
+        damaged("directories are inside of each other")
+        return none
+    }
+
+    # --- open files ------------------------------------------------------------------------------------
+
+    proc hold(nr) {
+        self.held[nr] := (nr in self.held ? self.held[nr] : 0) + 1
+        return none
+    }
+    # Nobody has it open any more: then one without a name goes away.
+    proc release(nr) {
+        if not (nr in self.held) { return none }
+        self.held[nr] -= 1
+        if self.held[nr] > 0 { return none }
+        dict_delete(self.held, nr)
+        return nr in self.orphans ? self.change(proc() { return self.destroy(self.inode(nr)) }) : none
+    }
+}

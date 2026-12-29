@@ -20,7 +20,7 @@ mkdir -p "$FG_W"
 FG_DISKS=$PWD/tests/foreign/disks
 
 assert_eq "omg --check finds nothing wrong with them" "" "$("$OMG_NATIVE" --check tools/os/foreign/mount.omg 2>&1)"
-for fg_pair in "tests/foreign/foreign_test.omg test" "tests/foreign/lock.omg lock" "tests/foreign/linux.omg linux" "tests/foreign/ntfs_test.omg ntfs" "tools/os/foreign/mount.omg omg-mount"; do
+for fg_pair in "tests/foreign/foreign_test.omg test" "tests/foreign/lock.omg lock" "tests/foreign/linux.omg linux" "tests/foreign/ntfs_test.omg ntfs" "tests/foreign/ext4_test.omg ext" "tools/os/foreign/mount.omg omg-mount"; do
     read -r fg_file fg_name <<< "$fg_pair"
     if build_for_test "$fg_file" "$FG_W/$fg_name" > /dev/null 2>&1; then
         pass "$fg_file builds"
@@ -361,6 +361,58 @@ if [ -n "$OMG_WINDOWS" ] && [ -n "${CI:-}" ]; then
     [ "$(tail -1 <<< "$fg_said")" = "wrong: 0" ] || echo "$fg_said" | head -100
 fi
 
+# --- writing to an ext4, ext3 or ext2 ---
+
+# What Linux has made, one of them with a journal that has to be finished first, and where there is a mke2fs
+# disks of many other kinds. e2fsck says after every 50 changes whether anything is wrong with one.
+fg_made=""
+for fg_name in ext4 inline ext2 crash; do
+    cp "$FG_W/$fg_name.img" "$FG_W/made-$fg_name.img"
+    fg_made="$fg_made $fg_name"
+done
+if command -v mke2fs > /dev/null && command -v e2fsck > /dev/null; then
+    while read -r fg_name fg_size fg_options; do
+        # shellcheck disable=SC2086
+        mke2fs -q -F $fg_options "$FG_W/made-$fg_name.img" "$fg_size" > /dev/null 2>&1 && fg_made="$fg_made $fg_name"
+    done << 'END'
+small-blocks 14M -t ext4 -b 1024
+no-sums 12M -t ext4 -b 1024 -O ^metadata_csum,^64bit
+no-journal 16M -t ext4 -O ^has_journal
+ext3 14M -t ext3 -b 1024 -I 128
+oldest 8M -t ext2 -b 1024 -r 0 -O none
+many-groups 40M -t ext4 -b 1024 -g 1024 -E lazy_itable_init=1
+other-places 40M -t ext4 -O meta_bg,^resize_inode
+no-indexes 14M -t ext4 -O ^dir_index
+nearly-full 5M -t ext4 -b 1024 -N 300
+END
+fi
+fg_nr=0
+for fg_name in $fg_made; do
+    fg_nr=$((fg_nr + 1))
+    "$FG_W/ext" random "$FG_W/made-$fg_name.img" $((fg_nr + ${OMG_FOREIGN_SEED:-0} * 100)) 300 > "$FG_W/made-$fg_name.said" 2>&1 &
+    [ $((fg_nr % 4)) != 0 ] || wait
+done
+wait
+for fg_name in $fg_made; do
+    assert_eq "ext4, $fg_name: well after 300 random changes" "300 changes" "$(tr -d '\r' < "$FG_W/made-$fg_name.said" | sed '1s/^\(300 changes\): .*/\1/' | head -20)"
+done
+if [ "$fg_nr" -gt 4 ]; then
+    # The power fails somewhere: what was written last arrives in part, or not at all.
+    for fg_pair in "1 -t ext4" "2 -t ext4 -b 1024 -O ^metadata_csum" "3 -t ext3 -b 1024" "4 -t ext2"; do
+        fg_name=power-${fg_pair%% *}
+        # shellcheck disable=SC2086
+        mke2fs -q -F ${fg_pair#* } "$FG_W/$fg_name.img" 12M > /dev/null 2>&1
+        "$FG_W/ext" crash "$FG_W/$fg_name.img" "$((${fg_pair%% *} + ${OMG_FOREIGN_SEED:-0} * 100))" 80 20 > "$FG_W/$fg_name.said" 2>&1 &
+    done
+    wait
+    for fg_nr in 1 2 3 4; do
+        assert_eq "the power fails 20 times: a disk is as before or after a change ($fg_nr)" "20 times without power" "$(sed 's/^.*commits: \(20 times without power\), .*/\1/' "$FG_W/power-$fg_nr.said" | head -20)"
+    done
+fi
+for fg_name in ext4 ext2; do "$FG_W/ext" hurt "$FG_W/$fg_name.img" "${OMG_FOREIGN_SEED:-1}" "${OMG_FOREIGN_TIMES:-200}" > "$FG_W/hurt-$fg_name.said" 2>&1 & done
+wait
+for fg_name in ext4 ext2; do assert_eq "$fg_name: changing damaged ones gives errors and nothing worse" "changes and errors" "$(tr -d '\r' < "$FG_W/hurt-$fg_name.said")"; done
+
 # --- as ordinary files, through the real Linux ---
 
 # As root where that is to be had: here, or on a machine of CI's.
@@ -463,8 +515,8 @@ $fg_root umount "$fg_dir"
 fg_gone "$FG_W/write.img"
 assert_eq "nothing is wrong with it" "all is well" "$("$FG_W/ntfs" check "$FG_W/write.img")"
 # One that cannot be changed stays as it was.
-$fg_root "$FG_W/omg-mount" "$FG_W/ext4.img" "$fg_dir"
-assert_eq "nor one of Linux" "omg-mount: Files on this disk can only be read here. tiny" "$($fg_root "$FG_W/omg-mount" --write "$FG_W/ext4.img" 2>&1) $($fg_root cat "$fg_dir/tiny")"
+$fg_root "$FG_W/omg-mount" "$FG_W/btrfs.img" "$fg_dir"
+assert_eq "nor one with btrfs" "omg-mount: Files on this disk can only be read here. tiny" "$($fg_root "$FG_W/omg-mount" --write "$FG_W/btrfs.img" 2>&1) $($fg_root cat "$fg_dir/root/tiny")"
 $fg_root umount "$fg_dir"
 # One that is encrypted needs its key again, and with a wrong one it stays as it was.
 "$FG_W/lock" "$FG_W/ntfs.img" "$FG_W/bit-write.img" 32772 512 password=hello "file=$FG_W/write.BEK"
@@ -495,7 +547,7 @@ $fg_root pkill -f -- "--serve $FG_W/ended.img"
 $fg_root umount "$fg_dir"
 fg_gone "$FG_W/ended.img"
 assert_eq "when the program is told to end, it leaves all in order" "all is well" "$("$FG_W/ntfs" check "$FG_W/ended.img")"
-for fg_pair in "asleep Windows is only asleep" "ext4 Files on this disk can only be read here."; do
+for fg_pair in "asleep Windows is only asleep" "btrfs Files on this disk can only be read here."; do
     read -r fg_name fg_text <<< "$fg_pair"
     fg_said=$($fg_root "$FG_W/omg-mount" --write "$FG_W/$fg_name.img" "$fg_dir" 2>&1)
     assert_eq "$fg_name is only read, and it says why" "$fg_text 1" "${fg_said%%,*} $($fg_root touch "$fg_dir/new" 2>&1 | grep -ci read-only)"
@@ -511,6 +563,61 @@ if fg_loop=$($fg_root losetup -f --show "$FG_W/loop.img" 2> /dev/null); then
     assert_eq "umount of a disk comes back when all is written" "all is well" "$("$FG_W/ntfs" check "$FG_W/loop-after.img")"
     $fg_root losetup -d "$fg_loop"
 fi
+
+# Disks of Linux: whose files they are, links, and nothing wrong with them for e2fsck.
+fg_check() {
+    cp "$FG_W/$1" "$FG_W/checked.img"
+    command -v e2fsck > /dev/null || { echo well; return; }
+    e2fsck -fn "$FG_W/checked.img" > "$FG_W/checked.said" 2>&1 && echo well || head -8 "$FG_W/checked.said"
+}
+for fg_name in ext4 inline ext2; do
+    cp "$FG_W/$fg_name.img" "$FG_W/w-$fg_name.img"
+    # First to be read, and then the next program takes it over.
+    $fg_root "$FG_W/omg-mount" "$FG_W/w-$fg_name.img" "$fg_dir"
+    assert_eq "$fg_name with --write: nothing has to be said" "" "$($fg_root "$FG_W/omg-mount" --write "$FG_W/w-$fg_name.img" 2>&1)"
+    # In a place of their own, so that both count from nothing.
+    rm -rf "$FG_W/plain.d"
+    mkdir "$FG_W/plain.d"
+    $fg_root mkdir "$fg_dir/calls"
+    if [ -x "$FG_W/calls" ]; then
+        # A directory of the oldest kind does not say what its names are, so what is counted with them differs.
+        fg_all=""
+        [ "$fg_name" != ext2 ] || fg_all='s/\( list .* names\) .*/\1/'
+        assert_eq "$fg_name: random calls give the same as on an ordinary disk" "" \
+            "$(diff <($fg_root sh -c "cd $FG_W/plain.d && $FG_W/calls 21 4000" 2>&1 | sed "$fg_all") <($fg_root sh -c "cd $fg_dir/calls && $FG_W/calls 21 4000" 2>&1 | sed "$fg_all") | head -6)"
+    fi
+    $fg_root cp -a tools/os/foreign "$fg_dir/ours"
+    $fg_root sh -c "cd $fg_dir/ours && ln -s README.md link && ln README.md second && chown 12:34 mount.omg && chown -h 5:6 link && chmod 4751 mount.omg && mkdir theirs && chown 23456:23456 theirs"
+    assert_eq "$fg_name: owners, permissions and links" "12:34 4751 1 5:6 777 1 README.md 2 same" \
+        "$($fg_root sh -c "cd $fg_dir/ours; stat -c '%u:%g %a %h' mount.omg link; readlink link; stat -c %h second; cmp second README.md && echo same" 2>&1 | tr '\n' ' ' | sed 's/ $//')"
+    assert_eq "$fg_name: what others make is theirs, and only where they may" "23456:23456 no" \
+        "$($fg_root setpriv --reuid 23456 --regid 23456 --clear-groups sh -c "echo x > $fg_dir/ours/theirs/file; echo x 2> /dev/null > $fg_dir/ours/mount.omg" 2> /dev/null; echo "$($fg_root stat -c '%u:%g' "$fg_dir/ours/theirs/file") $($fg_root grep -qx x "$fg_dir/ours/mount.omg" && echo yes || echo no)")"
+    $fg_root umount "$fg_dir"
+    fg_gone "$FG_W/w-$fg_name.img"
+    assert_eq "$fg_name: nothing is wrong with it" "well" "$(fg_check "w-$fg_name.img")"
+    # As one user's own, in the desktop: what is new belongs to whom its directory belongs.
+    $fg_root "$FG_W/omg-mount" --write --owner 12345:77 "$FG_W/w-$fg_name.img" "$fg_dir"
+    fg_said=$($fg_root setpriv --reuid 12345 --regid 77 --clear-groups sh -c "cd $fg_dir/ours; echo a > theirs/b; echo a > c; echo more >> theirs/file; chown 1:1 c 2> /dev/null || echo not chown; mv c theirs/d; rm second; stat -c '%u:%g %a' theirs/b" 2>&1)
+    assert_eq "$fg_name with --owner: all is theirs" "not chown|12345:77 600" "$(echo "$fg_said" | tr '\n' '|' | sed 's/|$//')"
+    # The power fails: what the program has not finished is finished the next time.
+    $fg_root sync "$fg_dir/ours/theirs/b"
+    $fg_root pkill -9 -f -- "--serve $FG_W/w-$fg_name.img"
+    $fg_root umount "$fg_dir"
+    fg_gone "$FG_W/w-$fg_name.img"
+    $fg_root "$FG_W/omg-mount" --write "$FG_W/w-$fg_name.img" "$fg_dir" > /dev/null 2>&1
+    assert_eq "$fg_name: and on the disk it is whose the directory is" "23456:23456 0:0 x|more" \
+        "$($fg_root stat -c '%u:%g' "$fg_dir/ours/theirs/b" "$fg_dir/ours/theirs/d" 2>&1 | tr '\n' ' ')$($fg_root cat "$fg_dir/ours/theirs/file" | tr '\n' '|' | sed 's/|$//')"
+    $fg_root umount "$fg_dir"
+    fg_gone "$FG_W/w-$fg_name.img"
+    assert_eq "$fg_name: still nothing is wrong with it" "well" "$(fg_check "w-$fg_name.img")"
+done
+# One that Linux has not closed: its journal is finished with the first change.
+cp "$FG_W/crash.img" "$FG_W/w-crash.img"
+$fg_root "$FG_W/omg-mount" --write "$FG_W/w-crash.img" "$fg_dir" 2> /dev/null
+$fg_root sh -c "echo new > $fg_dir/new-one"
+$fg_root umount "$fg_dir"
+fg_gone "$FG_W/w-crash.img"
+assert_eq "one that Linux has not closed is finished, then changed" "well new" "$(fg_check w-crash.img) $("$FG_W/omg-mount" --get "$FG_W/w-crash.img" /new-one "$FG_W/new-one" 2>&1; cat "$FG_W/new-one")"
 
 # What the kernel of OMG OS has to do as Linux does it: tests/os-boot.sh has the other half.
 # They are x86-64 programs.
