@@ -62,6 +62,7 @@ case "$(uname -sm)" in
     "Linux x86_64") KIND=linux-x64 ;;
     "Linux aarch64") KIND=linux-arm64 ;;
     "Darwin arm64") KIND=macos-arm64 ;;
+    "Darwin x86_64") KIND=macos-x64 ;;
     MINGW*x86_64|MSYS*x86_64) KIND=windows-x64 EXE=.exe ;;
 esac
 [ "${1:-}" != --c ] || KIND=c
@@ -107,6 +108,7 @@ if [ "$KIND" != c ]; then
     if omg --build hello.omg other --target windows-x64 >other.log 2>&1 &&
         omg --build hello.omg other-arm --target linux-arm64 >>other.log 2>&1 &&
         omg --build hello.omg other-mac --target macos-arm64 >>other.log 2>&1 &&
+        omg --build hello.omg other-mac-x64 --target macos-x64 >>other.log 2>&1 &&
         omg --build hello.omg other-linux --target linux-x64 >>other.log 2>&1; then
         ok "it builds for Windows, Linux and macOS"
     else
