@@ -1,0 +1,153 @@
+# === Digests and ciphers ==================================================
+#
+# What std/crypto and std/tls are built on: whole blocks, as quickly as the processor can.
+# The loops themselves are written by src/backends/ciphers.omg; here is what they are given,
+# and which of them. A program does not call these builtins: their names begin with _omg_,
+# and nobody is promised that they stay. omg_rt.h and omg_rt.js have the same ones.
+#
+# None of this takes a time that depends on what is digested or enciphered, or on the key.
+
+# What a processor may have beyond what each of them has.
+alloc CPU_ASKED := 1
+alloc CPU_SHA := 2             # SHA-1 and SHA-256
+alloc CPU_SHA512 := 4
+alloc CPU_AES := 8             # AES, and products without carries
+
+alloc rt_cpu := 0
+
+proc rt_cpu_can(what) {
+    if rt_cpu == 0 {
+        rt_cpu := CPU_ASKED | (OS_ARM64 ? os_cpu_arm() : rt_cpu_x64())
+    }
+    return rt_cpu & what
+}
+
+proc rt_cpu_x64() {
+    alloc can := 0
+    if OS_ARM64 == 0 {
+        alloc out := rt_alloc(16)
+        __cpuid(0, 0, out)
+        alloc last := __peek32(out)
+        __cpuid(1, 0, out)
+        alloc c := __peek32(out + 8)
+        # SSSE3 and SSE4.1 go with both. PCLMULQDQ, AES
+        if c & 0x80200 == 0x80200 {
+            if c & 0x2000002 == 0x2000002 { can := CPU_AES }
+            if last >= 7 {
+                __cpuid(7, 0, out)
+                if __peek32(out + 4) & 0x20000000 { can := can | CPU_SHA }
+            }
+        }
+        rt_free(out, 16)
+    }
+    return can
+}
+
+# _omg_digest(what, state, data, from, count): `count` blocks of the byte list `data` from place
+# `from` on go into `state`, a byte list which is changed. `what` is
+#
+#     1 MD5, 2 SHA-1, 3 SHA-224 and SHA-256, 4 SHA-384 and SHA-512
+#
+# and `state` has the 16, 20, 32 or 64 bytes that would be the digest if this was all.
+#
+# With 16 more it is what PBKDF2 does all the time. `state` is two such states, the inner
+# one and the outer one of an HMAC, which stay as they are. `data` is two halves of the size
+# of the digest (or shorter, a multiple of four bytes) and `from` is 0: `count` times the
+# first half becomes its own HMAC, and the second half gets that, with xor.
+#
+# With 256 more it does without the special instructions of the processor, for tests.
+alloc DIGEST_TURNS := 16
+alloc DIGEST_PLAIN := 256
+
+proc bi__omg_digest(wt, what, st, state, dt, data, ft, from, ct, count) {
+    if wt != T_INT or st != T_BYTES or dt != T_BYTES or ft != T_INT or ct != T_INT {
+        return rt_type_error("_omg_digest() expects (int, byte list, byte list, int, int)")
+    }
+    alloc kind := what & 15
+    alloc size := kind == 1 ? 16 : kind == 2 ? 20 : kind == 3 ? 32 : 64
+    alloc block := kind == 4 ? 128 : 64
+    alloc n := __peek64(data + L_LEN)
+    alloc turns := what & DIGEST_TURNS
+    alloc wrong := kind < 1 or kind > 4 or count < 0 or __peek64(state + L_LEN) != (turns ? 2 * size : size)
+    if turns {
+        wrong := wrong or from != 0 or n & 7 or n == 0 or n > 2 * size
+    } else {
+        wrong := wrong or from < 0 or from > n or count > __udiv(n - from, block)
+    }
+    if wrong { return rt_throw("ValueError", "_omg_digest(): this does not fit together") }
+    rt_tag := T_NONE
+    if count == 0 { return 0 }
+    alloc h := __peek64(state + L_ITEMS)
+    alloc p := __peek64(data + L_ITEMS)
+    alloc plain := what & DIGEST_PLAIN
+    if turns { rt_digest_turns(kind, h, p, count, size, block, n // 2, plain) }
+    else { rt_digest(kind, h, p + from, count, plain) }
+    return 0
+}
+
+proc rt_digest(kind, h, p, count, plain) {
+    if kind == 3 {
+        if plain == 0 and rt_cpu_can(CPU_SHA) { __sha256_run(h, p, count) } else { __sha256_plain(h, p, count) }
+    } elif kind == 4 {
+        if OS_ARM64 {
+            if plain == 0 and rt_cpu_can(CPU_SHA512) {
+                __sha512_run(h, p, count)
+                return 0
+            }
+        }
+        __sha512_plain(h, p, count)
+    } elif kind == 2 {
+        if plain == 0 and rt_cpu_can(CPU_SHA) { __sha1_run(h, p, count) } else { __sha1_plain(h, p, count) }
+    } else {
+        __md5_plain(h, p, count)
+    }
+    return 0
+}
+
+# `half` is the size of what comes out of the digest, which can be less than `size`.
+proc rt_digest_turns(kind, h, p, count, size, block, half, plain) {
+    # The state in work, the block for the inner digest and the one for the outer. Each
+    # takes the `half` bytes that came before and has the same end every time.
+    alloc room := size + block
+    alloc work := rt_alloc(room)
+    alloc b := work + size
+    __memset(work, 0, room)
+    __memcpy(b, p, half)
+    __poke8(b + half, 0x80)
+    alloc bits := 8 * (block + half)
+    if kind == 1 {
+        __poke16(b + block - 8, bits)
+    } else {
+        __poke8(b + block - 2, bits >> 8)
+        __poke8(b + block - 1, bits)
+    }
+    alloc sum := p + half
+    loop count > 0 {
+        rt_copy_words(work, h, size)
+        rt_digest(kind, work, b, 1, plain)
+        rt_copy_words(b, work, half)
+        rt_copy_words(work, h + size, size)
+        rt_digest(kind, work, b, 1, plain)
+        rt_copy_words(b, work, half)
+        alloc i := 0
+        loop i < half {
+            __poke32(sum + i, __peek32(sum + i) ^ __peek32(b + i))
+            i := i + 4
+        }
+        count := count - 1
+    }
+    __memcpy(p, b, half)
+    __memset(work, 0, room)
+    rt_free(work, room)
+    return 0
+}
+
+# A few times four bytes: less to begin with than __memcpy.
+proc rt_copy_words(to, from, bytes) {
+    alloc i := 0
+    loop i < bytes {
+        __poke32(to + i, __peek32(from + i))
+        i := i + 4
+    }
+    return 0
+}
