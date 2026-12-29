@@ -46,6 +46,7 @@
 import "backend.omg" as be
 import "homes.omg" as homes
 import "inline.omg" as inline
+import "small.omg" as small
 import "rows.omg" as rows
 import "macho.omg" as macho
 import "kinds.omg" as kinds
@@ -1607,7 +1608,7 @@ proc pp_depths(code: [List], lo: Int, hi: Int, funcs: {List}): [Int] {
                 d := d - 2
             } elif op == "STORE_INDEX" or op == "SPLIT" {
                 d := d - 3
-            } elif op == "NEG" or op == "NOT" or op == "TRUTHY" or op == "LNOT" or op == "ATTR" or op == "EXPECT" or op == "NOP" or op == "POP_BLOCK" or op == "MAKE_FUNC" or op == "SETTLE" {
+            } elif op == "NEG" or op == "NOT" or op == "TRUTHY" or op == "LNOT" or op == "ATTR" or op == "EXPECT" or op == "NOP" or op == "LET_GO" or op == "POP_BLOCK" or op == "MAKE_FUNC" or op == "SETTLE" {
                 d := d
             } else {
                 # Every remaining opcode takes two values and leaves one.
@@ -4654,7 +4655,7 @@ alloc VK_NONE := 2      # [kind]
 alloc VK_FLOAT := 3     # [kind, bits]
 alloc VK_STR := 4       # [kind, text]
 alloc VK_VAR := 5       # [kind, base, disp]   a variable's slot, borrowed
-alloc VK_STK := 6       # [kind, type, owned, range]       on the machine stack
+alloc VK_STK := 6       # [kind, type, owned, range]       on the machine stack; and the variable that has the count
 alloc VK_ACC := 7       # [kind, type, range]              in RAX:RDX, owned unless it is MG_LENT_ACC
 alloc VK_XMM := 8       # [kind, register]                 a Float, in one of MG_TEMP_XMM
 alloc VK_REG := 9       # [kind, register, range]          an Int, in one of MG_TEMP_REGS
@@ -4692,6 +4693,7 @@ alloc mg_funcs := {}
 alloc mg_files := []
 alloc mg_lines := []            # lines alone: the debug information, the profile
 alloc mg_places := []
+alloc mg_calls := []            # see small.put_in_place()
 alloc mg_info := {}
 alloc mg_globals := {}         # name -> bss offset of its slot
 alloc mg_gsafe := {}           # global name -> index of the top level's store that makes it certainly set
@@ -7156,6 +7158,8 @@ proc mg_materialise(i: Int, own: Bool): Bool {
             x_patch_short(p)
         } else {
             ne[2] := false
+            append(ne, none)
+            append(ne, e[2])
         }
     } elif k == VK_XMM {
         x_push_i(TAG_FLOAT)
@@ -7184,7 +7188,7 @@ proc mg_materialise(i: Int, own: Bool): Bool {
         }
         mg_acc := -1
     }
-    if range != none { append(ne, range) }
+    if range != none and length(ne) == 3 { append(ne, range) }
     mg_vs[i] := ne
     mg_stk_n := mg_stk_n + 1
     return false
@@ -10999,6 +11003,43 @@ proc mg_store_var(name: String, is_local: Bool, i: Int): Bool {
     return false
 }
 
+# LET_GO: nobody reads this variable of a small proc before it gets its next value.
+# Is there nothing to do, because it certainly holds no value that is counted?
+proc mg_holds_nothing(name: String): Bool {
+    # What nothing stores into any more is no variable.
+    if has_key(mg_vars, name) == false { return has_key(mg_globals, name) == false or has_key(mg_light_globals, mg_globals[name]) }
+    alloc disp := mg_vars[name][1]
+    return has_key(mg_light, disp) or (mg_fast and has_key(mg_facts, disp) and mg_facts[disp][1] < 8)
+}
+
+proc mg_let_go(name: String) {
+    alloc base := has_key(mg_vars, name) ? RBP : BSS
+    alloc disp := base == RBP ? mg_vars[name][1] : mg_global_slot(name)
+    alloc held := 0
+    for k in 0..mg_vn {
+        if mg_vs[k][0] == VK_VAR and mg_vs[k][1] == base and mg_vs[k][2] == disp { held += 1 }
+    }
+    alloc e := mg_vn > 0 ? mg_vs[mg_vn - 1] : [VK_NONE]
+    if held == 1 and e[0] == VK_VAR and e[1] == base and e[2] == disp and mg_ty(e) == TY_ANY {
+        # The answer is what the variable holds: it takes the count along.
+        mg_free_acc(1)
+        x_load(RAX, base, disp)
+        x_load(RDX, base, disp + 8)
+        mg_forget(1)
+        mg_push_acc(TY_ANY)
+    } else {
+        # What waits on the machine's stack may live from the count that goes away here.
+        for i in 0..mg_stk_n {
+            alloc e := mg_vs[i]
+            if mg_is_lent(e) and (length(e) < 5 or e[4] == disp) { mg_materialise(i, true) }
+        }
+        mg_settle_var(base, disp)
+        mg_release(base, disp)
+    }
+    x_store_i(base, disp + 8, TAG_UNSET)
+    if base == RBP { mg_unlearn(disp) }
+}
+
 # --- calls ----------------------------------------------------------------------
 
 proc mg_release_slots() {
@@ -12042,7 +12083,7 @@ proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
                 jop := nop
             }
         }
-        if op == "NOP" {
+        if op == "NOP" or (op == "LET_GO" and mg_holds_nothing(arg)) {
             i := i + 1
             continue
         }
@@ -12064,6 +12105,8 @@ proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
             mg_store_var(arg, false, i)
         } elif op == "STORE_LOCAL" {
             mg_store_var(arg, true, i)
+        } elif op == "LET_GO" {
+            mg_let_go(arg)
         } elif op == "CALL" {
             if has_key(mg_funcs, arg) {
                 mg_call(arg)
@@ -12375,6 +12418,8 @@ proc mg_body(name: String, lo: Int, hi: Int, label: Int): Bool {
             pi := pi + 1
         }
         alloc nslots := 0
+        alloc catches := false
+        for i in lo..hi { if mg_code[i][0] == "SETUP_EXCEPT" { catches := true } }
         for nm in dict_keys(info["locals"]) {
             nslots := nslots + 1
             alloc disp := base - 16 * nslots
@@ -12386,7 +12431,8 @@ proc mg_body(name: String, lo: Int, hi: Int, label: Int): Bool {
                 if set { mg_safe[nm] := -1 }
                 mg_note_kinds(nm, disp, set)
             }
-            append(mg_slots, disp)
+            # A small proc without a call has let go of its variables, if no error came in between.
+            if catches or str_find(nm, ":") < 0 { append(mg_slots, disp) }
         }
         for nm in caps {
             nslots := nslots + 1
@@ -14346,6 +14392,7 @@ proc gen_tables(main_end_label: Int, argv: [String]): [Int] {
     for f in mg_files {
         gen_str(f)
     }
+    for one in mg_calls { gen_str(one[0]) }
     x_data_align(8)
     alloc names_off := length(x_data)
     for nm in names {
@@ -14381,6 +14428,11 @@ proc gen_tables(main_end_label: Int, argv: [String]): [Int] {
     alloc files_off := length(x_data)
     for f in mg_files {
         x_data_u32(gen_str(f))
+    }
+    # Behind them those of small procs without a call: see rt_trace_deep().
+    for one in mg_calls {
+        x_data_u32(gen_str(one[0]))
+        for k in 1..4 { x_data_u32(one[k] & 0xffffffff) }
     }
     for arg in argv {
         gen_str(arg)
@@ -14430,6 +14482,14 @@ proc gen_tables(main_end_label: Int, argv: [String]): [Int] {
 }
 
 proc mg_setup(parsed: List): Int {
+    mg_calls := []
+    if mg_opt and x_debug == false {
+        alloc [without, calls] := small.put_in_place(parsed, {**MG_LOOKING, **MG_CHANGING})
+        if length(calls) > 0 {
+            parsed := without
+            mg_calls := calls
+        }
+    }
     mg_code := parsed[0]
     mg_funcs := parsed[1]
     mg_files := parsed[2]
@@ -14771,7 +14831,9 @@ proc hosted_parts(at: Int): List {
 # What the profiler (src/profile.omg) has to know about the program that
 # hosted_parts(at) gave the parts of, as text: a line "S address name" for
 # every proc of it and of the runtime, "F file" for its files, "L address
-# file line" where the code of another line begins; "B address" is where
+# file line" where the code of another line begins. A number of a file behind the last
+# means a small proc whose code stands where it is called, and there is a line "C file
+# fileOfTheCall lineOfTheCall name" for each of those; "B address" is where
 # its code begins and "E address" where it ends, and that of the runtime
 # is below "R address".
 proc hosted_map(at: Int, host: List): String {
@@ -14786,6 +14848,9 @@ proc hosted_map(at: Int, host: List): String {
     }
     for f in mg_files {
         out := out + f"F {f}\n"
+    }
+    for [name, file, from, place] in mg_calls {
+        out := out + f"C {file} {from} {be.line_in(place)} {name}\n"
     }
     i := 0
     loop i < length(mg_linetab) {

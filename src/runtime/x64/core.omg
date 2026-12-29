@@ -2363,13 +2363,11 @@ proc rt_trail_note(bp, target_bp, full, known) {
     loop p != 0 and n < TRAIL_MAX {
         alloc off := __peek64(p + 8) - 1 - rt_code_at
         if __ult(off, code_end) {
-            # Of one that comes again the first place is where that happens.
-            if known == 1 {
-                known := 0
-            } else {
-                __poke64(rt_trail + n * 8, off)
-                n := n + 1
-            }
+            # Of one that comes again the first place is where that happens: what counts
+            # begins with the proc around it.
+            __poke64(rt_trail + n * 8, off | (known == 1 ? 1 : 0) << TRACE_UP)
+            known := 0
+            n := n + 1
         }
         p := __peek64(p)
         if p == target_bp { break }
@@ -2559,16 +2557,58 @@ proc rt_row_more() {
     return n
 }
 
-# Add the traceback line for the code address `pc`, if it is in the
-# program, and under it the line of the source where omg runs it.
-proc rt_trace_line(pc) {
-    alloc place := rt_trace_row(pc)
+# The code of a small proc goes where it is called (small.omg). A place in it has the
+# number of a file behind the last real one, which stands for a row (gen_tables):
+# [0] the name of the proc [4] its file [8] the file, or again such a number, and
+# [12] the place of the call, or NO_CALL if the caller was gone from the stack by then.
+alloc NO_CALL := 0xffffffff
+
+# That row, or 0 for a real file.
+proc rt_trace_small(file) {
+    alloc files := rt_prog(10)
+    return file < files ? 0 : rt_prog_table(11) + files * 4 + (file - files) * 16
+}
+
+# How many procs are running at this place in the program's code: 1, and 1 more for each
+# small one around it. 0 if it is in none.
+proc rt_trace_deep(off) {
+    if rt_trace_row(rt_code_at + off) == 0 { return 0 }
+    alloc n := 1
+    alloc file := rt_row_file
+    loop true {
+        alloc row := rt_trace_small(file)
+        if row == 0 { return n }
+        file := __peek32(row + 8)
+        if file == NO_CALL { return n }
+        n := n + 1
+    }
+}
+
+# A place in a traceback is how far it is in the program's code, and above that which of
+# the procs is meant, from the innermost on.
+alloc TRACE_UP := 40
+
+# Add the traceback line for such a place, if it is in the program, and under it
+# the line of the source where omg runs it.
+proc rt_trace_line(at) {
+    alloc off := at & (1 << TRACE_UP) - 1
+    alloc up := at >> TRACE_UP
+    alloc place := rt_trace_row(rt_code_at + off)
+    alloc from := rt_row_file
+    alloc row := rt_trace_small(from)
+    loop up > 0 {
+        place := __peek32(row + 12)
+        from := __peek32(row + 8)
+        row := rt_trace_small(from)
+        up := up - 1
+    }
     alloc line := place & PLACE_LINE
     alloc column := place >> PLACE_COLUMN
-    alloc fi := rt_table_find(rt_prog_table(7), rt_prog(6), 20, pc - rt_code_at)
+    alloc fi := rt_table_find(rt_prog_table(7), rt_prog(6), 20, off)
     if line == 0 or fi < 0 { return 0 }
-    alloc name := rt_data_at + __peek32(rt_prog_table(7) + fi * 20 + 4)
-    alloc file := rt_data_at + __peek32(rt_prog_table(11) + rt_row_file * 4)
+    alloc name := rt_data_at + __peek32(row != 0 ? row : rt_prog_table(7) + fi * 20 + 4)
+    if row != 0 { from := __peek32(row + 4) }
+    alloc file := rt_data_at + __peek32(rt_prog_table(11) + from * 4)
     alloc b := rt_err_buf()
     rt_buf_str(b, "  File \"")
     rt_buf_str(b, file)
@@ -2585,26 +2625,56 @@ proc rt_trace_line(pc) {
     return 0
 }
 
+# The lines for what is in rt_trail, from the outside in: no more than the TRAIL_MAX
+# procs that are nearest to the error. Each place there stands for the procs from the
+# one it says on outwards. Which those are is only asked here, for most errors are
+# caught and nobody wants to know.
+proc rt_trace_trail() {
+    alloc n := 0
+    alloc i := 0
+    loop i < rt_trail_n {
+        alloc at := __peek64(rt_trail + i * 8)
+        alloc more := rt_trace_deep(at & (1 << TRACE_UP) - 1) - (at >> TRACE_UP)
+        if more > 0 { n := n + more }
+        i := i + 1
+    }
+    loop i > 0 {
+        i := i - 1
+        alloc at := __peek64(rt_trail + i * 8)
+        alloc off := at & (1 << TRACE_UP) - 1
+        alloc up := rt_trace_deep(off)
+        loop up > at >> TRACE_UP {
+            up := up - 1
+            n := n - 1
+            if n < TRAIL_MAX { rt_trace_line(off | up << TRACE_UP) }
+        }
+    }
+    return 0
+}
+
 alloc TRACEBACK_HEAD := "Traceback (most recent call last):\n"
 
 # `known`: is it an error that comes again, with its places in rt_trail?
 proc rt_traceback(bp, known) {
     rt_buf_str(rt_err_buf(), TRACEBACK_HEAD)
-    # Collect the return addresses that are lines, innermost first.
+    # Collect the places of the calls, innermost first.
     alloc depth := 0
     alloc p := bp
     loop p != 0 {
-        depth := depth + 1
+        depth := depth + rt_trace_deep(__peek64(p + 8) - 1 - rt_code_at)
         p := __peek64(p)
     }
-    alloc pcs := rt_alloc(depth * 8 + 8)
+    alloc places := rt_alloc(depth * 8 + 8)
     depth := 0
     p := bp
     loop p != 0 {
-        alloc pc := __peek64(p + 8) - 1
-        if rt_trace_row(pc) != 0 {
-            __poke64(pcs + depth * 8, pc)
+        alloc off := __peek64(p + 8) - 1 - rt_code_at
+        alloc deep := rt_trace_deep(off)
+        alloc up := 0
+        loop up < deep {
+            __poke64(places + depth * 8, off | up << TRACE_UP)
             depth := depth + 1
+            up := up + 1
         }
         p := __peek64(p)
     }
@@ -2615,18 +2685,14 @@ proc rt_traceback(bp, known) {
     loop i > last {
         i := i - 1
         if i < last + TRACE_ENDS or i >= depth - TRACE_ENDS {
-            rt_trace_line(__peek64(pcs + i * 8))
+            rt_trace_line(__peek64(places + i * 8))
         } elif i == last + TRACE_ENDS {
             rt_buf_str(rt_err_buf(), "  ... ")
             rt_buf_int(rt_err_buf(), more)
             rt_buf_str(rt_err_buf(), more == 1 ? " more call ...\n" : " more calls ...\n")
         }
     }
-    i := known ? rt_trail_n : 0
-    loop i > 0 {
-        i := i - 1
-        rt_trace_line(rt_code_at + __peek64(rt_trail + i * 8))
-    }
+    if known { rt_trace_trail() }
     return 0
 }
 

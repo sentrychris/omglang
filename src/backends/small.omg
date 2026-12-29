@@ -1,0 +1,484 @@
+;;;omg
+# Small procs without a call, for the machine code of ordinary programs.
+#
+# Where a small proc is called its code goes in place of the call: no arguments
+# on the stack, no frame, and a loop around it keeps its variables in registers.
+# This works on the bytecode, before anything is worked out about it, so all that
+# is known of the caller's values counts inside as well.
+#
+# Nobody can tell the difference. A traceback still shows the proc: the place of an
+# instruction that came from one has a number of a file behind those of the real
+# files, and that stands for [the file, the name of the proc, the place of the
+# call] (see rt_trace_deep in core.omg).
+#
+# What the variables of such a proc are in its caller is `name of the proc:name of the
+# variable`. An argument that is a variable of the caller or a constant needs none: it
+# stands wherever the parameter did. The others are let go of behind the code (LET_GO), so
+# that nothing holds a value longer than the proc did. Where the call was the last thing
+# that the caller did, the variables go with it, as its own do; they have a `;` in the name.
+
+import "backend.omg" as be
+
+# How many instructions a small proc may have, and by how much a program may grow: so
+# many thousandths, and in any case so much.
+alloc LONGEST := 60
+alloc GROWTH := 20
+alloc ALWAYS := 600
+alloc CALL_SIZE := 6
+
+# What it may consist of, and about how much machine code each of these is.
+alloc FITS := freeze({
+    PUSH_INT: 0, PUSH_STR: 1, PUSH_BOOL: 0, PUSH_NONE: 0, PUSH_FLOAT_BITS: 1, LOAD: 1, STORE: 2, STORE_LOCAL: 2, POP: 0, LET_GO: 1, NOP: 0,
+    STORE_INDEX: 8, STORE_ATTR: 8, NEG: 1, NOT: 1, ATTR: 5, EXPECT: 1, INDEX: 5, SLICE: 5, BUILD_LIST: 8, BUILD_DICT: 12,
+    ADD: 2, SUB: 2, MUL: 2, DIV: 2, FLOOR_DIV: 2, MOD: 2, EQ: 2, NE: 2, LT: 2, LE: 2, GT: 2, GE: 2,
+    BAND: 1, BOR: 1, BXOR: 1, SHL: 2, SHR: 2, AND: 0, OR: 0, JUMP: 1, JUMP_IF_FALSE: 1, RET: 0, RAISE: 5, CALL: CALL_SIZE, TCALL: CALL_SIZE, CALL_VALUE: 12, CALL_METHOD: 12, BUILTIN: 5, HAS_OBJECT: 3
+})
+alloc RUNS := freeze({CALL: 1, TCALL: 1, CALL_VALUE: 1, CALL_METHOD: 1})
+alloc JUMPS := freeze({JUMP: 1, JUMP_IF_FALSE: 1, SETUP_EXCEPT: 1})
+alloc CONSTANTS := freeze({PUSH_INT: 1, PUSH_STR: 1, PUSH_BOOL: 1, PUSH_NONE: 1, PUSH_FLOAT_BITS: 1})
+
+alloc code := []
+alloc funcs := {}
+alloc places := []
+alloc info := {}
+alloc quick := {}              # the builtins that such a proc may use
+alloc chosen := {}             # the calls that get the code of the proc
+alloc callers := {}            # the procs that have such calls
+alloc unused := {}             # the procs that nobody calls any more then -> true, or false if somebody does
+alloc possible := {}           # proc -> can_be_small()
+alloc ready := {}              # proc -> its code as it goes to where it is called, or none
+
+# `parsed` is [code, procs, files, places] as bytecode.omg gives it. The same with small
+# procs in place of calls, and a list with [the name of a proc, its file, file and place of
+# the call, or -1 and 0] for each number of a file behind the last of `files`.
+proc put_in_place(parsed: List, builtins: {Int}): List {
+    code := parsed[0]
+    funcs := parsed[1]
+    places := parsed[3]
+    quick := builtins
+    if length(funcs) == 0 or length(places) < length(code) { return [parsed, []] }
+    info := be.analyze_all_functions(code, funcs, be.collect_globals(code))
+    ready := {}
+    possible := {}
+    alloc order := be.sorted_funcs_by_addr(funcs)
+    choose(order)
+    alloc made := {code: [], chains: [], base: 0, at: list_repeat(0, length(code) + 1), later: [], whole: true}
+    alloc main_end := order[0][0]
+    spread(made, "", 0, main_end, false)
+    for one in order {
+        if has_key(unused, one[1]) == false { spread(made, one[1], info[one[1]]["body_start"], info[one[1]]["body_end"], false) }
+    }
+    # Some calls stay after all, and what they call can have others of that kind.
+    alloc late := {}
+    alloc before := -1
+    loop length(late) > before {
+        before := length(late)
+        for name in dict_keys(unused) {
+            if unused[name] or has_key(late, name) { continue }
+            late[name] := true
+            spread(made, name, info[name]["body_start"], info[name]["body_end"], false)
+        }
+    }
+    made.at[length(code)] := length(made.code)
+    settle(made)
+    alloc procs := {}
+    for name, about in funcs {
+        if (unused[name] ?? false) == false { procs[name] := [about[0], made.at[about[1]], about[2]] }
+    }
+    for i in 0..made.at[main_end - 1] + 1 {
+        if made.code[i][0] == "MAKE_FUNC" and (unused[made.code[i][1]] ?? false) { made.code[i] := ["NOP", 0] }
+    }
+    alloc seen := {}
+    alloc called := []
+    alloc files := length(parsed[2])
+
+    # The number of the file for the last of these, and its place.
+    proc number(chain: List, n: Int): List {
+        alloc [name, file, place] := chain[n - 1]
+        alloc from := n > 1 ? number(chain, n - 1) : [-1, 0]
+        if n == 1 and name == "" { return [file, place] }
+        alloc key := f"{name} {file} {from[0]} {from[1]}"
+        if has_key(seen, key) == false {
+            seen[key] := files + length(called)
+            append(called, [name, file, from[0], from[1]])
+        }
+        return [seen[key], place]
+    }
+    alloc lines := [type_of(chain[0]) == NUMBER ? chain : number(chain, length(chain)) for chain in made.chains]
+    return [[made.code, procs, parsed[2], lines], called]
+}
+
+alloc NUMBER := type_of(0)
+
+# Which calls get the code of the proc: those that probably run most often for what the
+# copies cost, until the program has grown by as much as it may.
+#
+# Nobody knows how often a proc runs. What counts here is from how many places it is called,
+# more if that is in a loop, and more if the proc there is itself called from many. The
+# root keeps this from growing without end where procs call each other in a circle.
+proc choose(order: List) {
+    chosen := {}
+    callers := {}
+    alloc sites := []          # [the instruction, who calls, whom, how often as far as loops say]
+    alloc sizes := {"": 0}
+    alloc loaded := {}
+    alloc whole := 0
+    alloc parts := [["", 0, order[0][0]]]
+    for one in order { append(parts, [one[1], info[one[1]]["body_start"], info[one[1]]["body_end"]]) }
+    for [who, lo, hi] in parts {
+        alloc size := 0
+        alloc ends := []       # of the loops that we are in
+        alloc begins := {}
+        for i in lo..hi {
+            alloc [op, arg] := code[i]
+            size := size + (FITS[op] ?? 5)
+            if op == "LOAD" { loaded[arg] := true }
+            if has_key(JUMPS, op) {
+                if arg <= i and (begins[arg] ?? 0) < i { begins[arg] := i }
+            } elif op == "STORE" or (op == "MAKE_FUNC" and who != "") { loaded[arg] := true }
+        }
+        for i in lo..hi {
+            if has_key(begins, i) { append(ends, begins[i]) }
+            loop length(ends) > 0 and ends[length(ends) - 1] < i { list_pop(ends) }
+            alloc inside := length(ends)
+            alloc [op, arg] := code[i]
+            if (op == "CALL" or op == "TCALL") and arg != who and has_key(info, arg) { append(sites, [i, who, arg, 1 << 3 * (inside > 4 ? 4 : inside)]) }
+        }
+        sizes[who] := size
+        whole := whole + size
+    }
+    alloc often := {}
+    for [who, lo, hi] in parts { often[who] := 1.0 }
+    alloc places := {}
+    for round in 0..4 {
+        alloc next := {}
+        for [who, lo, hi] in parts { next[who] := 1.0 }
+        for [i, who, callee, times] in sites {
+            next[callee] := next[callee] + times * sqrt(often[who])
+            if round == 0 { places[callee] := (places[callee] ?? 0) + 1 }
+        }
+        often := next
+    }
+    alloc rows := []
+    for k, [i, who, callee, times] in sites {
+        if can_be_small(callee) { append(rows, [-int(1000.0 * times * often[who] / (sizes[callee] + 1)), k]) }
+    }
+    alloc left := whole * GROWTH // 1000 + ALWAYS
+    alloc copies := {}         # proc -> how many copies of it there are
+    for [worth, k] in be.sorted_by_first(rows) {
+        alloc [i, who, callee, times] := sites[k]
+        # The only call of a proc costs nothing, for the proc itself is left out then.
+        alloc only := places[callee] == 1 and has_key(loaded, callee) == false
+        if times * often[who] < 3.0 and only == false { continue }
+        alloc more := 1 + (copies[who] ?? 0)
+        alloc cost := (sizes[callee] - CALL_SIZE) * (only ? more - 1 : more)
+        if cost > left { continue }
+        left := left - cost
+        chosen[i] := true
+        callers[who] := true
+        places[callee] := places[callee] - 1
+        sizes[who] := sizes[who] + sizes[callee] - CALL_SIZE
+        copies[callee] := (copies[callee] ?? 0) + more
+    }
+    unused := {}
+    for callee, left in places {
+        # A closure of a proc finds those of its versions that take fewer arguments by name.
+        alloc at := str_find(callee, "$")
+        if left == 0 and has_key(loaded, callee) == false and (at < 0 or has_key(loaded, callee[:at]) == false) { unused[callee] := true }
+    }
+}
+
+# Can the code of this proc stand where it is called?
+proc can_be_small(name: String): Bool {
+    if has_key(possible, name) { return possible[name] }
+    alloc about := info[name]
+    alloc lo: Int := about["body_start"]
+    alloc hi: Int := about["body_end"]
+    alloc can := hi - lo <= LONGEST and length(about["boxed_set"]) == 0 and length(about["captured_list"]) == 0 and about["self_name"] == false
+    for i in lo..(can ? hi : lo) {
+        if has_key(FITS, code[i][0]) == false { can := false }
+        for to in be.goes_to(code[i]) { if to <= i or to >= hi { can := false } }
+    }
+    possible[name] := can
+    return can
+}
+
+# Jumps that were noted for `later` go to an instruction of the old code.
+proc settle(made: Dict) {
+    for i in made.later { made.code[i] := [made.code[i][0], made.at[made.code[i][1] - made.base]] }
+}
+
+# One instruction more. `chain`: its place, or for one from another proc [[name of the
+# proc, file, place], ...] from the outside in, where "" is the caller itself.
+proc add(made: Dict, op: String, arg, chain: List) {
+    append(made.code, [op, arg])
+    append(made.chains, chain)
+}
+
+# The proc `name` is still called.
+proc is_called(made: Dict, name: String) {
+    if made.whole and has_key(unused, name) { unused[name] := false }
+}
+
+proc jump(made: Dict, op: String, old: Int, chain: List) {
+    append(made.later, length(made.code))
+    add(made, op, old, chain)
+}
+
+# The instructions [lo, hi) of the proc `who` go to `made`, with small procs in place of
+# calls. With `part` this is such a small one itself, and its chains begin with it.
+proc spread(made: Dict, who: String, lo: Int, hi: Int, part: Bool) {
+    alloc [sites, gone] := has_key(callers, who) ? find_sites(who, lo, hi) : [{}, {}]
+    alloc me := part ? be.display_name(who) : ""
+    for i in lo..hi {
+        made.at[i - lo + (part ? 0 : lo)] := length(made.code)
+        alloc instr := code[i]
+        alloc here := part ? [[me, places[i][0], places[i][1]]] : places[i]
+        if has_key(sites, i) {
+            put(made, sites[i], instr[0] == "TCALL", i, part ? here : [["", places[i][0], places[i][1]]])
+        } elif has_key(gone, i) {
+            # The variable stands further down as well. Whether it is set at all is asked here.
+            if instr[0] == "LOAD" {
+                add(made, "LOAD", instr[1], here)
+                add(made, "POP", false, here)
+            }
+        } else {
+            if has_key(JUMPS, instr[0]) { jump(made, instr[0], instr[1], here) } else {
+                if instr[0] == "CALL" or instr[0] == "TCALL" { is_called(made, instr[1]) }
+                append(made.code, instr)
+                append(made.chains, here)
+            }
+        }
+    }
+}
+
+# The calls in [lo, hi) of the proc `who` that get a small proc in their place: instruction ->
+# {small, given: parameter -> the instruction that stands for it}. And the instructions that
+# only gave such an argument.
+proc find_sites(who: String, lo: Int, hi: Int): List {
+    alloc sites := {}
+    alloc gone := {}
+    alloc targets := be.collect_jump_targets(code, lo, hi)
+    alloc from := []           # where each of the values on the stack that are known was made, or -1
+    for i in lo..hi {
+        if has_key(targets, i) { from := [] }
+        alloc [op, arg] := code[i]
+        if has_key(chosen, i) {
+            alloc small := small_one(arg)
+            if small != none and names_fit(small, who) {
+                alloc given := {}
+                alloc n := length(small.params)
+                for j in 0..n {
+                    alloc k := length(from) - n + j
+                    if k < 0 or from[k] < 0 or has_key(small.stored, small.params[j]) { continue }
+                    if stands(who, from[k], i, small) {
+                        given[small.params[j]] := code[from[k]]
+                        no_more_at(from[k], sites, gone)
+                        gone[from[k]] := i
+                    }
+                }
+                # What lies on the stack below the arguments would have to be on the machine's
+                # stack where the ways through the code meet. So it is put there after that.
+                alloc below := {}
+                alloc k := length(from) - n - 1
+                loop op == "CALL" and small.ways > 1 and tests(i) < 0 and k >= 0 and from[k] >= 0 and stands(who, from[k], i, small) {
+                    no_more_at(from[k], sites, gone)
+                    gone[from[k]] := i
+                    below[from[k]] := true
+                    k := k - 1
+                }
+                sites[i] := {small: small, given: given, below: below}
+            }
+        }
+        alloc effect := be.stack_effect(code[i], funcs)
+        if effect == false or op == "JUMP_IF_FALSE" or effect[2] == false {
+            from := []
+            continue
+        }
+        list_truncate(from, effect[0] >= length(from) ? 0 : length(from) - effect[0])
+        if effect[1] == 1 { append(from, op == "LOAD" or has_key(CONSTANTS, op) ? i : -1) }
+    }
+    return [sites, gone]
+}
+
+# Instruction `at` was to be put behind a call further up. It goes further down now.
+proc no_more_at(at: Int, sites: Dict, gone: Dict) {
+    if has_key(gone, at) and has_key(sites[gone[at]].below, at) { dict_delete(sites[gone[at]].below, at) }
+}
+
+# Where a test of what the call at instruction i gives goes on if that is false. -1 if it
+# is not a test that comes next.
+proc tests(i: Int): Int { return code[i][0] == "CALL" and code[i + 1][0] == "JUMP_IF_FALSE" ? code[i + 1][1] : -1 }
+
+# Is what instruction `at` gives still the same all through the small proc called at `i`?
+proc stands(who: String, at: Int, i: Int, small: Dict): Bool {
+    alloc [op, name] := code[at]
+    if op != "LOAD" { return true }
+    alloc about := who == "" ? none : info[who]
+    alloc own := about != none and (has_key(about["locals"], name) or has_key(about["params_set"], name)) and has_key(about["boxed_set"], name) == false
+    if own == false and small.sets { return false }
+    for k in at + 1..i {
+        alloc instr := code[k]
+        if own ? (instr[0] == "STORE" or instr[0] == "STORE_LOCAL") and instr[1] == name : instr[0] != "LOAD" and has_key(CONSTANTS, instr[0]) == false {
+            return false
+        }
+    }
+    return true
+}
+
+# The global variables that the small proc uses must not be something else in `who`.
+proc names_fit(small: Dict, who: String): Bool {
+    if who == "" { return true }
+    alloc about := info[who]
+    for name in small.globals {
+        if has_key(about["locals"], name) or has_key(about["params_set"], name) or has_key(about["captured_set"], name) or about["self_name"] == name { return false }
+    }
+    return true
+}
+
+# The code of the proc `name` as it goes to where it is called, or none if it is not small.
+proc small_one(name: String): Dict? {
+    if has_key(ready, name) { return ready[name] }
+    ready[name] := none        # for one that calls itself
+    alloc about := info[name]
+    alloc lo: Int := about["body_start"]
+    alloc hi: Int := about["body_end"]
+    alloc made := {code: [], chains: [], base: lo, at: list_repeat(0, hi - lo + 1), later: [], whole: false}
+    spread(made, name, lo, hi, true)
+    made.at[hi - lo] := length(made.code)
+    settle(made)
+    alloc small := {name: name, params: about["params"], code: made.code, chains: made.chains, stored: {}, holds: {}, globals: {}, sets: false, uses: {}, targets: {}, tested: {}, ways: 0}
+    for p in small.params { small.uses[p] := 0 }
+    for i, instr in made.code {
+        alloc [op, arg] := instr
+        # What runs then can change any variable of the file.
+        if has_key(RUNS, op) or (op == "BUILTIN" and has_key(quick, arg[0]) == false) { small.sets := true }
+        for to in be.goes_to(instr) {
+            small.targets[to] := true
+            if op != "JUMP" { small.tested[to] := true }
+        }
+        if op == "RET" or op == "TCALL" or (op == "JUMP" and made.code[arg][0] == "RET") { small.ways := small.ways + 1 }
+        if op != "LOAD" and op != "STORE" and op != "STORE_LOCAL" { continue }
+        if str_find(arg, ":") >= 0 { continue }
+        if str_find(arg, ";") >= 0 {
+            small.holds[arg] := true
+            continue
+        }
+        if has_key(about["params_set"], arg) {
+            if op == "LOAD" { small.uses[arg] := small.uses[arg] + 1 } else { small.stored[arg] := true }
+        } elif has_key(about["locals"], arg) {
+            small.holds[arg] := true
+        } else {
+            small.globals[arg] := true
+            if op != "LOAD" { small.sets := true }
+        }
+    }
+    ready[name] := small
+    return small
+}
+
+# The small proc of `site` goes where instruction i calls it. `here` is the place of the call as
+# a chain. With `last` what it gives is what the caller gives, and the caller is gone from
+# the places as it is from the stack.
+proc put(made: Dict, site: Dict, last: Bool, i: Int, here: List) {
+    alloc small := site.small
+    alloc given := site.given
+    alloc prefix := small.name + (last ? ";" : ":")
+
+    # A variable of the small proc, as it is called here.
+    proc hidden(name) {
+        alloc at := str_find(name, ";")
+        if at < 0 { return prefix + name }
+        return last ? name : name[:at] + ":" + name[at + 1:]
+    }
+    alloc held := [hidden(name) for name in dict_keys(small.holds)]
+    # The arguments that lie on the stack go into variables, but for those that the code
+    # takes from there first of all.
+    alloc rest := [p for p in small.params if has_key(given, p) == false]
+    alloc first := 0
+    loop first < length(rest) and small.uses[rest[first]] == 1 and has_key(small.stored, rest[first]) == false and has_key(small.targets, first) == false and
+        first < length(small.code) and small.code[first][0] == "LOAD" and small.code[first][1] == rest[first] { first += 1 }
+    if first < length(rest) { first := 0 }
+    alloc place := length(here) == 1 and here[0][0] == "" ? [here[0][1], here[0][2]] : here
+    if first == 0 {
+        for k in 0..length(rest) {
+            alloc p := rest[length(rest) - 1 - k]
+            if small.uses[p] == 0 and has_key(small.stored, p) == false { add(made, "POP", false, place) } else {
+                add(made, "STORE_LOCAL", hidden(p), place)
+                append(held, hidden(p))
+            }
+        }
+    }
+    # What tests the answer right behind the call.
+    alloc test := tests(i)
+    # Where several ways through the code meet, a variable has the answer.
+    alloc met := length(site.below) > 0
+    alloc ends := []           # jumps to there
+    alloc at := []
+    alloc inside := []         # jumps within
+    alloc n := length(small.code)
+
+    # Back to the caller with the value on the stack.
+    proc back(chain, k) {
+        if last { return add(made, "RET", false, chain) }
+        alloc end := length(made.code)
+        alloc answer := end > 0 ? made.code[end - 1] : ["", false]
+        # Is it true or false for certain? A JUMP to here has become the way back itself.
+        alloc known := test >= 0 and k > 0 and answer[0] == "PUSH_BOOL" and at[k - 1] == end - 1 and has_key(small.tested, k) == false
+        if known {
+            list_pop(made.code)
+            list_pop(made.chains)
+        }
+        if met { add(made, "STORE_LOCAL", prefix, chain) }
+        for name in held { add(made, "LET_GO", name, chain) }
+        if known { return jump(made, "JUMP", answer[1] ? i + 2 : test, chain) }
+        if k == n - 1 { return none }
+        if test >= 0 {
+            jump(made, "JUMP_IF_FALSE", test, chain)
+            return jump(made, "JUMP", i + 2, chain)
+        }
+        append(ends, length(made.code))
+        add(made, "JUMP", 0, chain)
+    }
+
+    for k in 0..n {
+        append(at, length(made.code))
+        if k < first { continue }
+        alloc [op, arg] := small.code[k]
+        alloc chain := last ? small.chains[k] : here + small.chains[k]
+        if op == "RET" {
+            back(chain, k)
+        } elif op == "TCALL" and last == false {
+            # The small one is gone from the places as well, and lets go of all it has before.
+            for name in held { add(made, "LET_GO", name, here) }
+            is_called(made, arg)
+            add(made, "CALL", arg, place)
+            back(chain, k)
+        } elif op == "JUMP" and small.code[arg][0] == "RET" {
+            back(chain, k)
+        } elif op == "JUMP" or op == "JUMP_IF_FALSE" {
+            append(inside, length(made.code))
+            add(made, op, arg, chain)
+        } elif (op == "LOAD" or op == "STORE" or op == "STORE_LOCAL") and has_key(given, arg) {
+            append(made.code, given[arg])
+            append(made.chains, chain)
+        } elif (op == "LOAD" or op == "STORE" or op == "STORE_LOCAL") and (has_key(small.uses, arg) or has_key(small.holds, arg)) {
+            add(made, op, hidden(arg), chain)
+        } else {
+            if op == "CALL" or op == "TCALL" { is_called(made, arg) }
+            append(made.code, small.code[k])
+            append(made.chains, chain)
+        }
+    }
+    for j in inside { made.code[j] := [made.code[j][0], at[made.code[j][1]]] }
+    for j in ends { made.code[j] := ["JUMP", length(made.code)] }
+    if met {
+        for key in be.sorted_by_first([[int(k)] for k in dict_keys(site.below)]) {
+            append(made.code, code[key[0]])
+            append(made.chains, place)
+        }
+        add(made, "LOAD", prefix, place)
+        add(made, "LET_GO", prefix, place)
+    }
+}
+
