@@ -43,6 +43,14 @@ Trang “Mạng” trong cài đặt nói những gì máy tính biết. Trong c
 - Một trang không mở được bằng tên, nhưng các trang khác thì được: do máy chủ, không phải do mạng của bạn.
 - Người khác không đến được một chương trình ở đây: nó cần một quy tắc, xem [Mạng](network.md).
 
+## Bàn phím hoặc chuột Bluetooth không kết nối được
+
+Giữ nút Bluetooth của nó, hoặc nút bật, cho đến khi đèn nhấp nháy: chỉ khi đó người khác mới tìm
+thấy nó. Sau đó nhấn “Tìm thiết bị” ở trang “Bluetooth” trong phần cài đặt. Trang đó cũng cho biết
+khi bộ điều hợp của máy tính không hoạt động, và vì sao. Nếu từ đó thiết bị đã kết nối với một máy
+tính khác, hãy chọn “Quên…” rồi kết nối lại từ đầu. Mật khẩu của ổ đĩa đã mã hóa được hỏi trước
+khi có Bluetooth: khi đó cần bàn phím của máy tính, hoặc một bàn phím có dây.
+
 ## Không có âm thanh
 
 Có phải đang tắt tiếng không? Trên thanh có ký hiệu hình loa, trong đó có thanh trượt cho từng chương trình. Nếu không có ký hiệu, thì không tìm thấy cạc
