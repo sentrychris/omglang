@@ -4863,8 +4863,6 @@ static FILE *omg_os_own_stream(int which, int write) {
     FILE *fp = fdopen(fd, write ? "w" : "r");
     if (!fp) { int e = errno; close(fd); errno = e; }
 #endif
-    /* No buffer: the stream has other readers and writers. */
-    if (fp) setvbuf(fp, NULL, _IONBF, 0);
     return fp;
 }
 
@@ -4903,21 +4901,54 @@ static int omg_os_mkdir(int at, const char *path) {
     return -1;
 }
 
-/* 64-bit seek / tell (`long` is 32 bits on Windows). */
+/* An open file is read and written here past the buffer of its FILE: what a
+ * program writes is there for everybody at once, and what others wrote for
+ * it. The buffer is never used, so there is nothing in it to flush. */
 static int omg_os_seek(FILE *fp, int64_t off) {
 #ifdef _WIN32
-    return _fseeki64(fp, off, SEEK_SET);
+    return _lseeki64(_fileno(fp), off, SEEK_SET) < 0 ? -1 : 0;
 #else
-    return fseek(fp, (long)off, SEEK_SET);
+    return lseek(fileno(fp), (off_t)off, SEEK_SET) < 0 ? -1 : 0;
 #endif
 }
 
 static int64_t omg_os_tell(FILE *fp) {
 #ifdef _WIN32
-    return (int64_t)_ftelli64(fp);
+    return (int64_t)_lseeki64(_fileno(fp), 0, SEEK_CUR);
 #else
-    return (int64_t)ftell(fp);
+    return (int64_t)lseek(fileno(fp), 0, SEEK_CUR);
 #endif
+}
+
+/* At most n bytes, as the system has them: 0 at the end, -1 for an error. */
+static int64_t omg_os_read(FILE *fp, void *p, size_t n) {
+    if (n > 1073741824) n = 1073741824;
+#ifdef _WIN32
+    return _read(_fileno(fp), p, (unsigned int)n);
+#else
+    ssize_t got;
+    do { got = read(fileno(fp), p, n); } while (got < 0 && errno == EINTR);
+    return got;
+#endif
+}
+
+/* All n bytes. 0, or the reason why not. */
+static int omg_os_write_all(FILE *fp, const void *p, size_t n) {
+    const char *at = (const char *)p;
+    while (n > 0) {
+        size_t step = n > 1073741824 ? 1073741824 : n;
+#ifdef _WIN32
+        int put = _write(_fileno(fp), at, (unsigned int)step);
+        if (put == 0) { errno = ENOSPC; put = -1; }
+#else
+        ssize_t put = write(fileno(fp), at, step);
+        if (put < 0 && errno == EINTR) continue;
+#endif
+        if (put < 0) return errno ? errno : EIO;
+        at += put;
+        n -= (size_t)put;
+    }
+    return 0;
 }
 
 /* Microseconds since the UNIX epoch; 0 if the clock cannot be read. */
@@ -6292,7 +6323,6 @@ typedef struct {
     int binary;
     int valid;
     int own;    /* a stream of the program itself */
-    int reads;  /* opened to read; not every system tells otherwise */
     int only_reads;
 } OmgFileEntry;
 
@@ -6447,7 +6477,6 @@ static Value omg_builtin_file_open3(Value path, Value mode, Value allowed) {
 #endif
     int h = omg_file_alloc(fp, binary);
     omg_file_table[h - 1].own = own >= 0;
-    omg_file_table[h - 1].reads = fm[0] == 'r' || strchr(fm, '+') != NULL;
     omg_file_table[h - 1].only_reads = fm[0] == 'r' && strchr(fm, '+') == NULL;
     return omg_int((int64_t)h);
 }
@@ -6501,7 +6530,7 @@ static Value omg_builtin_file_open(Value path, Value mode) {
  * pointer in *out_buf and the byte count in *out_len. The result is 0,
  * or the reason why there is not all of it, and then no buffer. */
 static int omg_slurp_file(FILE *fp, char **out_buf, size_t *out_len) {
-    size_t cap = 1024, len = 0;
+    size_t cap = 65536, len = 0;
     char *buf = (char *)malloc(cap);
     if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
     for (;;) {
@@ -6511,15 +6540,14 @@ static int omg_slurp_file(FILE *fp, char **out_buf, size_t *out_len) {
             if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
             buf = nb;
         }
-        size_t got = fread(buf + len, 1, cap - len, fp);
-        len += got;
+        int64_t got = omg_os_read(fp, buf + len, cap - len);
+        if (got < 0) {
+            int e = errno;
+            free(buf);
+            return e ? e : EIO;
+        }
         if (got == 0) break;
-    }
-    if (ferror(fp)) {
-        int e = errno;
-        clearerr(fp);
-        free(buf);
-        return e ? e : EIO;
+        len += (size_t)got;
     }
     /* Trim and terminate; some callers want a NUL-terminated string. */
     char *nb = (char *)realloc(buf, len + 1);
@@ -6534,7 +6562,6 @@ static Value omg_builtin_file_read(Value h) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "file_read() expects a handle");
     OmgFileEntry *e = omg_file_get(h.v.i);
     if (!e) omg_panic("ValueError", "invalid file handle");
-    if (!e->reads) omg_panic("ValueError", "file_read: the file was not opened to read");
     char *buf;
     size_t len;
     int why = omg_slurp_file(e->fp, &buf, &len);
@@ -6556,7 +6583,6 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
     if (maxbytes.v.i < 0) omg_panic("ValueError", "file_read: max_bytes must be non-negative");
     OmgFileEntry *e = omg_file_get(h.v.i);
     if (!e) omg_panic("ValueError", "invalid file handle");
-    if (!e->reads) omg_panic("ValueError", "file_read: the file was not opened to read");
     size_t want = (size_t)maxbytes.v.i, cap = 0, len = 0;
     char *buf = NULL;
     while (len < want) {
@@ -6568,17 +6594,14 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
             if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
             buf = nb;
         }
-        size_t got = fread(buf + len, 1, step, e->fp);
-        len += got;
-        if (got < step) break;
-    }
-    if (ferror(e->fp)) {
-        int why = errno;
-        clearerr(e->fp);           /* what there is, and the next call tells of it */
-        if (len == 0) {
+        int64_t got = omg_os_read(e->fp, buf + len, step);
+        if (got < 0 && len == 0) {
+            int why = errno;
             free(buf);
             omg_panicf("ValueError", "file_read: %s (os error %d)", strerror(why), why);
         }
+        if (got <= 0) break;        /* after an error the next call tells of it */
+        len += (size_t)got;
     }
     if (e->binary) {
         Value out = omg_bytes_from(buf, len);
@@ -7000,13 +7023,10 @@ static Value omg_builtin_umask(void) {
     return mask;
 }
 
-/* The answer of file_write: how much of it was written, all of it. */
-static Value omg_file_wrote(OmgFileEntry *e, size_t wrote, size_t n) {
-    if (wrote < n) {
-        int why = errno;
-        clearerr(e->fp);
-        omg_panicf("ValueError", "file_write: %s (os error %d)", strerror(why), why);
-    }
+/* The answer of file_write: how much was written, all of it unless `why`
+ * says what was in the way. */
+static Value omg_file_wrote(int why, size_t n) {
+    if (why) omg_panicf("ValueError", "file_write: %s (os error %d)", strerror(why), why);
     return omg_int((int64_t)n);
 }
 
@@ -7018,7 +7038,7 @@ static Value omg_builtin_file_write(Value h, Value data) {
     if (e->binary) {
         if (data.tag == OMG_BYTES) {
             size_t n = (size_t)data.v.y->len;
-            return omg_file_wrote(e, n > 0 ? fwrite(data.v.y->data, 1, n, e->fp) : 0, n);
+            return omg_file_wrote(omg_os_write_all(e->fp, data.v.y->data, n), n);
         }
         if (data.tag != OMG_LIST) omg_panic("TypeError", "file_write() binary handle expects list");
         OmgList *l = data.v.l;
@@ -7034,13 +7054,13 @@ static Value omg_builtin_file_write(Value h, Value data) {
                 buf[i] = (unsigned char)l->items[i].v.i;
             }
         }
-        size_t wrote = l->len > 0 ? fwrite(buf, 1, l->len, e->fp) : 0;
+        int why = omg_os_write_all(e->fp, buf, l->len);
         free(buf);
-        return omg_file_wrote(e, wrote, l->len);
+        return omg_file_wrote(why, l->len);
     }
     if (data.tag != OMG_STR) omg_panic("TypeError", "file_write() text handle expects string");
     size_t n = data.v.s->len;
-    return omg_file_wrote(e, n > 0 ? fwrite(data.v.s->data, 1, n, e->fp) : 0, n);
+    return omg_file_wrote(omg_os_write_all(e->fp, data.v.s->data, n), n);
 }
 
 static Value omg_builtin_file_close(Value h) {
@@ -7056,7 +7076,7 @@ static Value omg_builtin_file_close(Value h) {
 #endif
         return omg_none();
     }
-    /* What was written last goes out only now. */
+    /* Some disks say only now that something did not reach them. */
     int only_reads = e->only_reads;
     int why = fclose(e->fp) != 0 ? errno : 0;
     e->fp = NULL;
@@ -7093,11 +7113,11 @@ static Value omg_builtin_file_sync(Value h) {
 #ifdef _WIN32
     /* The names in a folder are in the journal of NTFS, and there is nothing
      * that a program could wait for. */
-    if (e->fp && (fflush(e->fp) != 0 || !FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(e->fp))))) {
+    if (e->fp && !FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(e->fp)))) {
         omg_panicf("ValueError", "file_sync: os error %lu", (unsigned long)GetLastError());
     }
 #else
-    int fd = e->fp ? (fflush(e->fp) != 0 ? -1 : fileno(e->fp)) : omg_os_openat(e->folder, ".", O_RDONLY | O_DIRECTORY, 0);
+    int fd = e->fp ? fileno(e->fp) : omg_os_openat(e->folder, ".", O_RDONLY | O_DIRECTORY, 0);
     int failed = fd < 0;
 #ifdef F_FULLFSYNC
     /* On macOS fsync leaves it in the memory of the disk. */
@@ -7137,7 +7157,7 @@ static Value omg_builtin_file_truncate(Value h, Value size) {
     LARGE_INTEGER none, was, end;
     none.QuadPart = 0;
     end.QuadPart = size.v.i;
-    int ok = fflush(e->fp) == 0 && SetFilePointerEx(file, none, &was, FILE_CURRENT) &&
+    int ok = SetFilePointerEx(file, none, &was, FILE_CURRENT) &&
              SetFilePointerEx(file, end, NULL, FILE_BEGIN);
     if (ok) {
         ok = SetEndOfFile(file);
@@ -7147,7 +7167,7 @@ static Value omg_builtin_file_truncate(Value h, Value size) {
     }
     if (!ok) omg_panicf("ValueError", "file_truncate: os error %lu", (unsigned long)GetLastError());
 #else
-    if (fflush(e->fp) != 0 || ftruncate(fileno(e->fp), (off_t)size.v.i) != 0) {
+    if (ftruncate(fileno(e->fp), (off_t)size.v.i) != 0) {
         omg_panicf("ValueError", "file_truncate: %s (os error %d)", strerror(errno), errno);
     }
 #endif
@@ -7588,7 +7608,6 @@ static OmgTcpEntry omg_stream_get(int64_t handle, int wrong, const char *what) {
     OmgTcpEntry out;
     memset(&out, 0, sizeof(out));
     if (f->own) fflush(stdout);
-    fflush(f->fp);
 #ifdef _WIN32
     out.fd = (omg_sock_t)_get_osfhandle(_fileno(f->fp));
 #else
