@@ -25,6 +25,11 @@ alloc gn_taken := {}        # names from FOREIGN in use
 alloc gn_vars := []         # names in reach, innermost last: {name, type, fixed}
 alloc gn_procs := []        # top-level procs so far: {name, params, result}
 alloc gn_classes := []      # classes so far
+alloc gn_named := []        # types with a name that can be used here: {name, of}
+alloc gn_type_stmts := []   # what declares those of this file
+alloc gn_type_files := {}   # the imports whose classes stand in these
+alloc gn_hidden := {}       # and those that a proc hides, perhaps: their classes cannot
+alloc gn_typed := {}        # the variables of loops that had a type: never a second one
 alloc gn_budget := 0        # nodes left for this case
 alloc gn_result := false    # type the proc being written returns, or false
 alloc gn_in_proc := false
@@ -83,7 +88,7 @@ proc pick_weighted(table) {
 
 # Names that mean something in the languages OMG is turned into. Taken
 # from the front, so that each is used once.
-alloc FOREIGN := ["constructor", "var", "function", "this", "new", "delete", "typeof", "void", "with",
+alloc FOREIGN := ["type", "constructor", "var", "function", "this", "new", "delete", "typeof", "void", "with",
     "yield", "await", "let", "const", "arguments", "eval", "undefined", "null", "NaN", "Infinity",
     "Object", "Math", "Map", "BigInt", "Number", "prototype", "__proto__", "hasOwnProperty", "toString",
     "valueOf", "require", "module", "process", "globalThis", "double", "char", "long", "struct",
@@ -240,20 +245,39 @@ proc written(t, right) {
         t := any_type()
     }
     if chance(4) {
-        return [511, [], false, false, "Any", 0]
+        return made_type(511, [], "Any")
     }
     alloc w := plain_type(t)
-    if chance(12) {
-        w := [w[0] | 1, w[1], w[2], w[3], w[4] + "?", 0]
-    }
+    if chance(12) { w := or_none(w) }
     if chance(12) {
         alloc other := plain_type(any_type())
-        # Of two lists, or two dicts, the inner type is known if it is the same.
-        alloc items := one_inner(w, other, 2, 288)
-        alloc values := one_inner(w, other, 3, 64)
-        w := [w[0] | other[0], w[1] + other[1], items, values, w[4] + " | " + other[4], 0]
+        w := chance(80) ? either(w, other) : either(other, w)
     }
-    return w
+    return chance(20) ? named_type(t, w) : w
+}
+
+proc made_type(kinds, names, text) {
+    return [kinds, names, false, false, text, 0, false, ""]
+}
+
+# `proc(): Int?` gives an Int or none, and `proc(): Int | String` is an error.
+proc in_brackets(a) {
+    return a[6] == false or a[4][0] == "(" ? a : a[0:4] + ["(" + a[4] + ")"] + a[5:]
+}
+
+proc or_none(a) {
+    a := in_brackets(a)
+    return [a[0] | 1] + a[1:4] + [a[4] + "?"] + a[5:]
+}
+
+# `a | b`, as type_or in src/compiler.omg puts them together: of two lists, two dicts
+# or two procs, what is inside is known if it is the same.
+proc either(a, b) {
+    a := in_brackets(a)
+    b := in_brackets(b)
+    alloc kinds := a[0] | b[0]
+    alloc calls := (a[0] & 640) == 0 ? b[6] : ((b[0] & 640) == 0 ? a[6] : false)
+    return [kinds & 511 == 511 ? 511 : kinds, a[1] + b[1], one_inner(a, b, 2, 288), one_inner(a, b, 3, 64), a[4] + " | " + b[4], 0, calls, ""]
 }
 
 proc one_inner(a, b, place, kind) {
@@ -262,30 +286,114 @@ proc one_inner(a, b, place, kind) {
     return a[place] != false and b[place] != false and a[place][4] == b[place][4] ? a[place] : false
 }
 
+# A name for the type `w`, which is one for values of type `t`: a new `type` for this
+# file, or one that is there.
+proc named_type(t, w) {
+    alloc there := [n.name for n in gn_named if n.of == t]
+    if length(there) > 0 and chance(60) {
+        alloc name := pick(there)
+        return made_type(0, [id(name)], name)
+    }
+    if is_everywhere(t) == false or type_everywhere(w) == false { return w }
+    know_files(w)
+    alloc name := fresh("T")
+    alloc it := made_type(0, [id(name)], name)
+    if chance(15) {
+        # A type may be in itself, as long as it is in a list, a dict or a proc there.
+        alloc again := pick([[288, [], it, false, "[" + name + "]", 0, false, ""],
+            [64, [], false, it, "{" + name + "}", 0, false, ""],
+            [640, [], false, false, "proc(): " + name, 0, [[], it, "proc(): " + name], ""]])
+        w := chance(50) ? either(w, again) : either(again, w)
+    }
+    append(gn_type_stmts, ["type", name, w, 0])
+    append(gn_named, {name: name, of: t})
+    return it
+}
+
+# Can it stand in a `type`? A class of a proc cannot.
+proc is_everywhere(t) {
+    if is_list(t) or is_dict(t) { return is_everywhere(t[1]) }
+    return is_obj(t) == false or gn_classes[t[1]].local == false
+}
+
+proc type_everywhere(w) {
+    for c in w[1] {
+        for cls in gn_classes { if cls.local and c == id(cls.name) { return false } }
+        if c[0] == "dot" and has_key(gn_hidden, c[1][1]) { return false }
+    }
+    for part in [w[2], w[3]] + (w[6] == false ? [] : w[6][0] + [w[6][1]]) {
+        if part != false and type_everywhere(part) == false { return false }
+    }
+    return true
+}
+
+proc know_files(w) {
+    for c in w[1] { if c[0] == "dot" { gn_type_files[c[1][1]] := true } }
+    for part in [w[2], w[3]] { if part != false { know_files(part) } }
+    if w[6] != false { for part in w[6][0] + [w[6][1]] { if part != false { know_files(part) } } }
+}
+
+# The names of imports for a variable that hides one. A type that names a class of the
+# file would be a SyntaxError then.
+proc files_to_hide() {
+    alloc names := [n for n in vars_of(["file"], false) if has_key(gn_type_files, n) == false]
+    for n in names { gn_hidden[n] := true }
+    return names
+}
+
 proc plain_type(t) {
+    alloc w := type_as_it_is(t)
+    return chance(5) ? named_type(t, w) : w
+}
+
+proc type_as_it_is(t) {
     match t {
-        case "int"   { return [4, [], false, false, "Int", 0] }
-        case "float" { return [8, [], false, false, "Float", 0] }
-        case "str"   { return [16, [], false, false, "String", 0] }
-        case "bool"  { return [2, [], false, false, "Bool", 0] }
-        case "none"  { return [1, [], false, false, "None", 0] }
+        case "int"   { return made_type(4, [], "Int") }
+        case "float" { return made_type(8, [], "Float") }
+        case "str"   { return made_type(16, [], "String") }
+        case "bool"  { return made_type(2, [], "Bool") }
+        case "none"  { return made_type(1, [], "None") }
         case "bytes" {
-            return chance(60) ? [256, [], false, false, "Bytes", 0] : [288, [], plain_type("int"), false, "[Int]", 0]
+            return chance(60) ? made_type(256, [], "Bytes") : [288, [], made_type(4, [], "Int"), false, "[Int]", 0, false, ""]
         }
     }
     if is_list(t) {
+        if chance(25) { return made_type(288, [], "List") }
         alloc inner := plain_type(t[1])
-        return chance(25) ? [288, [], false, false, "List", 0] : [288, [], inner, false, "[" + inner[4] + "]", 0]
+        return [288, [], inner, false, "[" + inner[4] + "]", 0, false, ""]
     }
     if is_dict(t) {
+        if chance(25) { return made_type(64, [], "Dict") }
         alloc inner := plain_type(t[1])
-        return chance(25) ? [64, [], false, false, "Dict", 0] : [64, [], false, inner, "{" + inner[4] + "}", 0]
+        return [64, [], false, inner, "{" + inner[4] + "}", 0, false, ""]
     }
     if is_obj(t) {
         alloc name := gn_classes[t[1]].name
-        return [0, [id(name)], false, false, name, 0]
+        return made_type(0, [id(name)], name)
     }
-    return [128, [], false, false, "Proc", 0]
+    if is_proc(t) == false or chance(30) { return made_type(128, [], "Proc") }
+    alloc takes := [plain_type(p) for p in t[1]]
+    alloc gives := chance(80) ? plain_type(t[2]) : false
+    alloc text := "proc(" + list_join([(chance(30) ? pick(["a", "it", "type"]) + ": " : "") + p[4] for p in takes], ", ") + ")"
+    if gives != false {
+        if chance(20) { gives := or_none(gives) }
+        text := text + ": " + gives[4]
+    }
+    return [640, [], false, false, text, 0, [takes, gives, text], ""]
+}
+
+# `node`, which declares names, with types for some of them: [[name, type], ...].
+proc with_types(node, names) {
+    alloc types := {}
+    alloc is_loop := node[0] == "for"
+    if chance(35) {
+        for [name, t] in names {
+            if name == "_" or chance(25) or is_loop and has_key(gn_typed, name) { continue }
+            types[name] := written(t, false)
+            if is_loop { gn_typed[name] := true }
+        }
+    }
+    return length(types) == 0 ? node : node + [types, 0]
 }
 
 # How few arguments the proc that with_head came to last can be called with.
@@ -1212,6 +1320,7 @@ proc comprehension(is_dict, type, depth) {
         if owner(var1) != "" { var1 := owner(var1) }
     }
     alloc iter := over[0]
+    alloc typed := []
     if chance(12) {
         alloc t1 := scalar_type()
         alloc t2 := scalar_type()
@@ -1221,12 +1330,15 @@ proc comprehension(is_dict, type, depth) {
         var1 := ["pattern", [id(a), id(b)], 0]
         add_var(a, t1, true)
         add_var(b, t2, true)
+        typed := [[a, t1], [b, t2]]
     } elif chance(30) {
         var2 := fresh("v")
+        typed := [[var1, over[2]], [var2, over[3]]]
         add_var(var1, over[2], true)
         add_var(var2, over[3], true)
     } else {
         add_var(var1, over[1], true)
+        typed := [[var1, over[1]]]
     }
     alloc cond := false
     if chance(35) {
@@ -1235,9 +1347,9 @@ proc comprehension(is_dict, type, depth) {
     alloc node := false
     if is_dict {
         alloc key := expr(pick(["str", "str", "int"]), d)
-        node := ["dict_comp", key, expr(type, d), var1, var2, iter, cond, 0]
+        node := with_types(["dict_comp", key, expr(type, d), var1, var2, iter, cond, 0], typed)
     } else {
-        node := ["list_comp", expr(type, d), var1, var2, iter, cond, 0]
+        node := with_types(["list_comp", expr(type, d), var1, var2, iter, cond, 0], typed)
     }
     list_truncate(gn_vars, mark)
     return node
@@ -1332,7 +1444,7 @@ proc proc_body(params, result, size, self_class) {
     }
     if chance(10) {
         # A local that hides a global, declared before anything uses it.
-        alloc names := vars_of("int", true) + vars_of(["file"], false)
+        alloc names := vars_of("int", true) + files_to_hide()
         if length(names) > 0 {
             alloc name := pick(names)
             if chance(30) and is_file_name(name) {
@@ -1348,7 +1460,7 @@ proc proc_body(params, result, size, self_class) {
     if chance(3) {
         # Declared below everything that uses it. That is this variable then
         # and has no value, unless it stands in a proc that is in here.
-        alloc names := [v.name for v in gn_vars[:mark] if v.type == "int" or is_file(v.type)]
+        alloc names := [v.name for v in gn_vars[:mark] if v.type == "int"] + files_to_hide()
         names := [n for n in names if owner(n) == "" and is_declared(n, mark) == false]
         if length(names) > 0 { append(stmts, decl(pick(names), literal(scalar_type()))) }
     }
@@ -1514,7 +1626,7 @@ proc new_class(stmts) {
         parent := below(number)
     }
     alloc name := fresh("C")
-    alloc cls := {name: name, parent: parent, fields: [], methods: [], call: [], operators: [],
+    alloc cls := {name: name, local: gn_in_proc, parent: parent, fields: [], methods: [], call: [], operators: [],
         static_fields: [], static_procs: [], init: [], init_least: 0}
     alloc fields := []
     alloc methods := []
@@ -2038,7 +2150,7 @@ proc keep_method(stmts) {
 # is the proc's own variable or, when the block did not run, nothing.
 proc hide_name(stmts) {
     alloc t := scalar_type()
-    alloc names := vars_of(t, true) + vars_of(["file"], false)
+    alloc names := vars_of(t, true) + files_to_hide()
     if length(names) == 0 {
         return none
     }
@@ -2162,7 +2274,7 @@ proc for_loop(stmts) {
             gn_vars[mark].fixed := true
             gn_vars[mark].type := "gone"
         }
-        append(stmts, ["for", pattern, pairs, block(loop_block(1 + below(3))), false, 0])
+        append(stmts, with_types(["for", pattern, pairs, block(loop_block(1 + below(3))), false, 0], [[a, t1], [b, t2]][pattern[1][0][1] == "_" ? 1 : 0:]))
         list_truncate(gn_vars, mark)
         return none
     }
@@ -2174,7 +2286,7 @@ proc for_loop(stmts) {
         alloc object := expr(["obj", below(length(gn_classes))], 1)
         add_var(var1, "str", false)
         if chance(50) { var2 := fresh("v") }
-        append(stmts, ["for", var1, object, block(loop_block(1 + below(3))), var2, 0])
+        append(stmts, with_types(["for", var1, object, block(loop_block(1 + below(3))), var2, 0], [[var1, "str"]]))
         list_truncate(gn_vars, mark)
         return none
     }
@@ -2185,7 +2297,8 @@ proc for_loop(stmts) {
     } else {
         add_var(var1, over[1], false)
     }
-    append(stmts, ["for", var1, over[0], block(loop_block(1 + below(3))), var2, 0])
+    alloc typed := var2 == false ? [[var1, over[1]]] : [[var1, over[2]], [var2, over[3]]]
+    append(stmts, with_types(["for", var1, over[0], block(loop_block(1 + below(3))), var2, 0], typed))
     list_truncate(gn_vars, mark)
 }
 
@@ -2333,11 +2446,11 @@ proc destructure(stmts) {
     }
     if chance(30) {
         alloc c := fresh("x")
-        append(stmts, ["destr_decl", ["pattern", [id(a), ["pattern", [id(b), id(c)], 0]], 0],
-            ["list", [values[0], ["list", [values[1], expr(t1, 1)], 0]], 0], 0])
+        append(stmts, with_types(["destr_decl", ["pattern", [id(a), ["pattern", [id(b), id(c)], 0]], 0],
+            ["list", [values[0], ["list", [values[1], expr(t1, 1)], 0]], 0], 0], [[a, t1], [b, t2], [c, t1]]))
         add_var(c, t1, false)
     } else {
-        append(stmts, ["destr_decl", ["pattern", [id(a), id(b)], 0], ["list", values, 0], 0])
+        append(stmts, with_types(["destr_decl", ["pattern", [id(a), id(b)], 0], ["list", values, 0], 0], [[a, t1], [b, t2]]))
     }
     add_var(a, t1, false)
     add_var(b, t2, false)
@@ -2421,7 +2534,8 @@ alloc mz_value := 100       # each value that is stored is another one
 
 # Write one into `procs`, and its calls into `stmts`.
 proc maze(stmts, procs) {
-    alloc found := [v for v in gn_vars if owner(v.name) == "" and (is_file(v.type) or v.type in ["int", "float", "str", "bool"])]
+    alloc files := files_to_hide()
+    alloc found := [v for v in gn_vars if v.name in files or owner(v.name) == "" and v.type in ["int", "float", "str", "bool"]]
     if length(found) == 0 { return none }
     mz_names := [pick(found), pick(found)]
     mz_param := maze_name("p")
@@ -2489,7 +2603,7 @@ proc maze_statement(stmts, depth, in_loop) {
         if chance(20) and v.name[-1] in "0123456789" {
             # The name as that of a class, beside the type that is right. Not
             # one like `double`: it is a SyntaxError to call Float that.
-            alloc type := [4, [id(v.name)], false, false, "Int | " + v.name, 0]
+            alloc type := [4, [id(v.name)], false, false, "Int | " + v.name, 0, false, ""]
             append(stmts, maze_guarded(["decl", maze_name("t"), maze_value(), 0, type, 0]))
         } else {
             append(stmts, decl(v.name, chance(25) ? maze_read(v) : maze_value()))
@@ -2694,6 +2808,11 @@ proc one_file(file, cases) {
     gn_self := -1
     gn_method_limit := 0
     gn_plain := 0
+    gn_named := []
+    gn_type_stmts := []
+    gn_type_files := {}
+    gn_hidden := {}
+    gn_typed := {}
     nm_names := []
     alloc stmts := []
     alloc procs := []
@@ -2762,6 +2881,11 @@ proc one_file(file, cases) {
         alloc at := below(length(stmts) + 1)
         stmts := stmts[0:at] + [p] + stmts[at:]
     }
+    # Types are known from the start too.
+    for t in gn_type_stmts {
+        alloc at := below(length(stmts) + 1)
+        stmts := stmts[0:at] + [t] + stmts[at:]
+    }
     if chance(40) {
         # At the end of the file, with the names of all of it.
         for i in 0..1 + below(3) {
@@ -2774,7 +2898,7 @@ proc one_file(file, cases) {
     if file == "" { return stmts }       # nothing can import the program itself
     append(gn_files, {name: file, changing: [v.name for v in nm_names],
         vars: [v for v in gn_vars if owner(v.name) == "" and is_file(v.type) == false],
-        procs: gn_procs,
+        procs: gn_procs, types: [n for n in gn_named if owner(n.name) == ""],
         classes: [{number: n, name: gn_classes[n].name} for n in first_class..length(gn_classes)]})
     return stmts
 }
@@ -2795,6 +2919,8 @@ proc import_file(stmts, file, with_classes) {
     for p in file.procs {
         add_var(name + "." + p.name, ["proc", p.params, p.result], true, p.least)
     }
+    # An import in a proc or a block has none that a type could name.
+    if gn_in_proc == false and gn_blocks == 0 or chance(5) { for t in file.types { append(gn_named, {name: name + "." + t.name, of: t.of}) } }
     if with_classes {
         for c in file.classes {
             gn_classes[c.number].name := name + "." + c.name
