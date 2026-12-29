@@ -1,4 +1,4 @@
-<!-- Translated from English page a6ddd951. -->
+<!-- Translated from English page 4783ea64. -->
 
 # Configuración
 
@@ -23,6 +23,7 @@ ordenador, así que ahí el programa le pide su contraseña.
   nombre.
 - **Para trabajar aquí desde otro ordenador**: la página «Acceso remoto».
 - **Otros deben poder llegar a un programa de aquí**: la página «Cortafuegos». Vea [La red](network.md).
+- **Un teclado o un ratón sin cable**: la página «Bluetooth» lo encuentra y lo conecta.
 - **No hay red**: vea [Cuando algo va mal](trouble.md).
 - **La pantalla se bloquea** tras diez minutos sin tocar una tecla, para quienes tienen contraseña. En
   «Aspecto» todavía no se puede cambiar: escriba `lock = 30` en el archivo de abajo para media hora, o
