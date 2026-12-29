@@ -1,0 +1,534 @@
+;;;omg
+
+# tools/mail/lib/sealed.omg: mails that are signed or encrypted
+#
+#     sealed.looks(m)                       # "" for most mails: there is nothing to do
+#     alloc [v, mail] := sealed.open(b, w)  # what was found out, and the mail as it is to be shown
+#     sealed.seal(b, {how: "pgp", sign: own, readers: [key, key], now})       # the other way round
+#
+# Both kinds are known: OpenPGP (RFC 3156, and texts between lines of dashes) and S/MIME (RFC 8551).
+# Whole mails go in and come out. What is hidden or protected of the header is put back where it
+# belongs (RFC 9788, and "protected-headers" of older programs), so that nobody else has to know
+# about it.
+#
+# `w`: {own: Seals, known: Known, now, meets, unlock: proc(k)}. unlock() is asked for a key that is still locked,
+# and gives true when it is open. `meets` is false where keys are not to be taken from: in the
+# folder for spam.
+#
+# What was found out:
+#   {how: "pgp" | "smime" | "", locked, opened, why, key, whole, around, signs, met, from}
+#   why     when it could not be opened: "locked" (`key` says which one is needed), "no key",
+#           "changed", "no proof", "large", "other", "broken"
+#   whole   nobody can have changed it unseen
+#   around  a signature stood around what was encrypted. Whoever made it need not know what is in
+#           it, so it does not count.
+#   signs   [{how, state, name, mails, print, made, trust, since, fits, over, weak, data}]
+#           state: "right", "wrong", "missing" (its key is not here), "unknown" (a kind that is not known
+#           here), "over" (it was right once, or its key was not valid)
+#           trust: "own", "sure" (compared by the user), "led" (`over` vouches for it, whom the user
+#           knows), "new" (its key came with this mail), "seen" (it is the one from before, `since`
+#           then), "other" (it is not the one from before), "" (nothing is known about it)
+#           fits: it belongs to the address that the mail says it is from
+#   met     "new" or "other": a key came with this mail without a signature
+#   from    who it is from by what is encrypted or signed, when that is somebody else
+#
+# Only a mail that is signed or encrypted as a whole counts as that. One that has such a thing
+# somewhere inside is shown as every other, because the rest could be from anybody. For the same
+# reason what was opened is never shown together with other parts of the mail.
+
+import "../../lib/asn1.omg" as asn1
+import "../../lib/cms.omg" as cms
+import "../../lib/envelope.omg" as envelope
+import "../../browser/x509.omg" as x509
+import "../../apps/documents/signatures.omg" as signatures
+import "../../pgp/keys.omg" as pgp
+import "../../pgp/message.omg" as pgps
+import "../../pgp/packets.omg" as packets
+import "message.omg" as message
+import "seals.omg" as seals
+import "write.omg" as write
+import "std/bytes" as bytes
+import "std/str" as str
+
+alloc LAYERS := 4                    # signed, encrypted, and once more
+alloc HIDDEN := "[...]"              # the subject that everybody sees
+alloc SMIME := ["application/pkcs7-mime", "application/x-pkcs7-mime"]
+# Of the header these are protected with the text.
+alloc PROTECTED := ["subject", "from", "to", "cc", "bcc", "date", "reply-to", "message-id", "in-reply-to", "references", "followup-to"]
+
+# --- what a mail looks like ---------------------------------------------------------------------
+
+# "sealed", "signed", "key" (only that came along), or "".
+proc looks(m) {
+    alloc l := layer(m)
+    if l != none { return l.form }
+    return message.header(m, "Autocrypt") != "" ? "key" : ""
+}
+
+# The outermost of what is around a mail or a part: {form, how, part, text}, or none.
+proc layer(p) {
+    match p.kind {
+        case "multipart/encrypted" {
+            if length(p.parts) == 2 { return {form: "sealed", how: "pgp", part: p.parts[1]} }
+        }
+        # what some servers make of the same
+        case "multipart/mixed" {
+            if length(p.parts) == 3 and p.parts[1].kind == "application/pgp-encrypted" and p.parts[2].kind == "application/octet-stream" { return {form: "sealed", how: "pgp", part: p.parts[2]} }
+        }
+        case "multipart/signed" {
+            if length(p.parts) != 2 { return none }
+            alloc by := p.parts[1].kind
+            return {form: "signed", how: by == "application/pgp-signature" ? "pgp" : "smime", part: p.parts[1], text: p.parts[0]}
+        }
+        case "application/pkcs7-mime", "application/x-pkcs7-mime" {
+            alloc type := has_key(p.params, "smime-type") ? str.to_lower(p.params["smime-type"]) : ""
+            # the name says it where nothing else does
+            return {form: type == "signed-data" or type == "" and str.ends_with(str.to_lower(p.name), ".p7s") ? "signed" : "sealed", how: "smime", part: p}
+        }
+        case "text/plain" {
+            if p.to - p.from < 60 { return none }
+            alloc at := p.from
+            loop at < p.to and p.b[at] <= 32 { at += 1 }
+            alloc begin := bytes_to_string(to_bytes([c < 128 ? c : 63 for c in p.b[at:at + 40]]))
+            if p.how == "base64" { begin := bytes_to_string(to_bytes([c < 128 ? c : 63 for c in message.from_base64(p.b[at:at + 56])])) }
+            if str.starts_with(begin, "-----BEGIN PGP MESSAGE-----") { return {form: "sealed", how: "pgp", part: p, alone: true} }
+            if str.starts_with(begin, "-----BEGIN PGP SIGNED MESSAGE-----") { return {form: "signed", how: "pgp", part: p} }
+        }
+        else { }
+    }
+    return none
+}
+
+# --- opening ------------------------------------------------------------------------------------
+
+proc open(b, w) {
+    alloc m := message.read(b)
+    alloc people := message.people(m, "From")
+    alloc from := people == [] ? "" : str.to_lower(people[0].address)
+    alloc v := {how: "", locked: false, opened: true, why: "", key: none, whole: true, around: false, signs: [], met: "", from: ""}
+    alloc st := {from: from, w: w, v: v, pgp: [], told: message.moment(m)}
+    st.came := autocrypt(m, from)
+    alloc p := m
+    for i in 0..LAYERS {
+        alloc l := layer(p)
+        if l == none { break }
+        # a signature in another one: the inner one is by whom it was written, the outer one by who sent it on
+        alloc inside := none
+        try { inside := l.form == "sealed" ? unsealed(l, st) : unsigned(l, st) } except e {
+            v.opened := false
+            v.why := reason(seals.why(e))
+        }
+        if inside == none {
+            if v.how == "" { v.how := l.how }
+            v.locked := v.locked or l.form == "sealed"
+            return [v, b]
+        }
+        v.how := l.how
+        p := message.read(inside)
+    }
+    meet_all(st, p)
+    if v.how == "" { return [v, b] }
+    return [v, whole_again(m, p, v)]
+}
+proc reason(text) {
+    match text {
+        case "locked", "no key" { return text }
+        case pgps.CHANGED { return "changed" }
+        case pgps.NO_PROOF { return "no proof" }
+        case pgps.LARGE { return "large" }
+        case pgps.OTHER, envelope.OTHER, pgp.OTHER { return "other" }
+        else { return "broken" }
+    }
+}
+
+# What was encrypted, as the bytes of a part with its header.
+proc unsealed(l, st) {
+    alloc v := st.v
+    v.locked := true
+    if v.signs != [] {
+        v.around := true
+        v.signs := []
+    }
+    alloc w := st.w
+    alloc b := message.bytes(l.part)
+    if l.how == "smime" {
+        alloc e := none
+        # some say nothing about the kind, or the wrong thing
+        if kind_of(b) == cms.SIGNED {
+            v.locked := false
+            return unsigned(l, st)
+        }
+        e := envelope.read(b)
+        alloc own := [k for k in w.own.list(w.now) if k.how == "smime" and is_one(e.readers, k.key)]
+        alloc out := envelope.open(e, [{key: s.key, cert: s.cert} for s in unlocked(own, st)])
+        if out == none { raise("no key") }
+        v.whole := out.whole
+        return out.content
+    }
+    alloc blocks := packets.unarmored(b)
+    if blocks != [] { b := blocks[0].data }
+    alloc own := [k for k in w.own.list(w.now) if k.how == "pgp"]
+    alloc fits := pgps.whose(b, [k.key for k in own])
+    alloc out := pgps.open(b, [s.key for s in unlocked([k for k in own if k.print in [x.print for x in fits]], st)])
+    if out == none { raise("no key") }
+    st.pgp := out.signs
+    v.whole := true
+    alloc text := has_key(l, "alone") ? as_part(out.text, l.part) : out.text
+    if out.signs != [] { check_pgp(out.text, out.signs, st) }
+    return text
+}
+proc is_one(readers, c) {
+    for r in readers { if envelope.is_for(r, c) { return true } }
+    return false
+}
+# Their secrets. When none of them can be opened, the user has to say a password.
+proc unlocked(own, st) {
+    if own == [] { raise("no key") }
+    alloc out := []
+    for k in own { if st.w.own.secret(k) != none or st.w.unlock(k) { append(out, st.w.own.secret(k)) } }
+    if out == [] {
+        st.v.key := {how: own[0].how, print: own[0].print, name: own[0].name, mails: own[0].mails}
+        raise("locked")
+    }
+    return out
+}
+proc kind_of(b) {
+    try { return asn1.oid(b, asn1.kids(b, asn1.first(b))[0]) } except e { return "" }
+}
+# A text without a header, as a part with one.
+proc as_part(text, of) {
+    alloc label := has_key(of.params, "charset") ? of.params.charset : "utf-8"
+    for c in label { if not (c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c == "-" or c == "_") { label := "utf-8" } }
+    return string_bytes(f"Content-Type: text/plain; charset={label}\r\n\r\n") + text
+}
+
+# What was signed, as the bytes of a part, and what is to be said about it.
+proc unsigned(l, st) {
+    alloc b := message.bytes(l.part)
+    if l.how == "smime" {
+        alloc s := cms.read(b)
+        alloc beside := has_key(l, "text")
+        alloc text := beside ? l.text.b[l.text.start:l.text.to] : s.content
+        if text == none or s.kind != cms.DATA { raise("broken") }
+        check_smime(text, s, st)
+        return text
+    }
+    if has_key(l, "text") {
+        alloc text := l.text.b[l.text.start:l.text.to]
+        alloc blocks := packets.unarmored(b)
+        check_pgp(text, pgps.signs(blocks == [] ? b : blocks[0].data), st)
+        return text
+    }
+    alloc [text, signs] := in_dashes(b)
+    check_pgp(text, signs, st)
+    return as_part(text, l.part)
+}
+
+# A text with its signature below it (RFC 9580, 7): [the text, signatures]. What stands before or
+# behind it was not signed and is not shown.
+proc in_dashes(b) {
+    alloc lines := []
+    alloc at := 0
+    alloc state := "before"
+    loop at < length(b) {
+        alloc stop := message.line_end(b, at, length(b))
+        alloc last := message.without_cr(b, at, stop)
+        alloc line := b[at:last]
+        if state == "before" and starts(line, "-----BEGIN PGP SIGNED MESSAGE-----") { state := "head" } elif state == "head" {
+            if length(line) == 0 { state := "text" }
+        } elif state == "text" {
+            if starts(line, "-----BEGIN PGP SIGNATURE-----") { break }
+            if starts(line, "- ") { line := line[2:] }
+            alloc n := length(line)
+            loop n > 0 and (line[n - 1] == 32 or line[n - 1] == 9) { n -= 1 }
+            append(lines, line[:n])
+        }
+        at := stop + 1
+    }
+    alloc blocks := [x for x in packets.unarmored(b[at < length(b) ? at : length(b):]) if x.kind == "SIGNATURE"]
+    if state != "text" or blocks == [] { raise("broken") }
+    # the end of the last line belongs to the dashes
+    alloc text := []
+    for i, line in lines {
+        if i > 0 { append(text, write.CRLF) }
+        append(text, line)
+    }
+    return [bytes.concat(text), pgps.signs(blocks[0].data)]
+}
+proc starts(b, text) {
+    alloc t := string_bytes(text)
+    return length(b) >= length(t) and b[:length(t)] == t
+}
+
+# --- signatures -----------------------------------------------------------------------------------
+
+proc check_smime(text, s, st) {
+    alloc w := st.w
+    alloc message_of := cms.of_bytes(text)
+    alloc known := w.own.docs.known()
+    for x in s.signers[:20] {
+        alloc c := cms.cert_of(x, s.certs)
+        alloc one := {how: "smime", state: "missing", name: "", mails: [], print: "", made: cms.made(x), trust: "", since: 0, fits: false, over: "", weak: false, data: ""}
+        append(st.v.signs, one)
+        if c == none { continue }
+        alloc who := cms.person(c)
+        one.name := signatures.name_of(who)
+        one.mails := [signatures.in_line(t, 200) for t in cms.mails(c)[:20]]
+        one.print := cms.fingerprint(c.der)
+        one.data := write.text_of(c.der)
+        alloc bad := cms.problem(x, c, s.kind, message_of)
+        one.state := bad == "" ? "right" : bad == "unknown" ? "unknown" : "wrong"
+        one.weak := cms.is_weak(x, c)
+        if one.state != "right" { continue }
+        one.fits := fits(one.mails, st.from)
+        alloc at := one.made != 0 ? one.made : st.told == none ? w.now : st.told // 1000
+        if not cms.is_valid(c, at) or not cms.is_for_people(c) { one.state := "over" }
+        alloc up := c.issuer == c.subject ? none : cms.leads(c, s.certs, known, at)
+        # who vouches for it, as far as that can be seen here
+        alloc by := up != none ? up.to : over(c, s.certs)
+        if one.fits and one.state == "right" and w.meets and not is_own(one.print, w) {
+            alloc met := w.known.meet(st.from, "smime", {data: c.der, print: one.print, name: one.name, ids: [], by: by == none ? "" : cms.fingerprint(by.der)}, proc(was) {
+                alloc old := x509.parse(was)
+                return old == false or c.not_before > old.not_before
+            }, w.now)
+            one.trust := met == "new" ? "new" : ""
+        }
+        trust(one, st, by == none ? "" : cms.fingerprint(by.der))
+        if one.trust != "own" and c.der in known { one.trust := "sure" } elif not one.trust in ["own", "sure"] and up != none { one.trust := "led" }
+        one.over := by != none ? signatures.name_of(cms.person(by)) : c.issuer == c.subject ? "" : signatures.name_of(cms.issuer(c))
+    }
+    return none
+}
+# The certificate that vouches for this one, if it came along.
+proc over(c, ders) {
+    if c.issuer == c.subject { return none }
+    for der in ders[:20] {
+        alloc by := x509.parse(der)
+        if by != false and by.subject == c.issuer and x509.signed_by(c, by) { return by }
+    }
+    return none
+}
+
+proc check_pgp(text, list, st) {
+    alloc w := st.w
+    alloc those := [k.key for k in w.own.list(w.now) if k.how == "pgp"]
+    if st.came != none { append(those, st.came.key) }
+    for s in list[:20] {
+        if s == none { continue }
+        alloc found := w.known.by_number("pgp", s.print != none ? s.print : packets.hex(s.id ?? to_bytes([])))
+        if found != none { those := those + pgp.read(found[1].data) }
+    }
+    # one that lies in the mail itself
+    alloc inner := attached(message.read(text))
+    those := those + inner
+    for x in pgps.check(text, list, those) {
+        alloc one := {how: "pgp", state: x.state, name: "", mails: [], print: x.id, made: x.made, trust: "", since: 0, fits: false, over: "", weak: false, data: ""}
+        append(st.v.signs, one)
+        alloc k := x.key
+        if k == none { continue }
+        one.name := k.people == [] ? "" : signatures.in_line(k.people[0].name, 80)
+        one.mails := [signatures.in_line(p.mail, 200) for p in k.people[:20] if p.mail != ""]
+        one.print := k.print
+        one.fits := fits(one.mails, st.from)
+        one.data := write.text_of(pgp.write(k, "", ""))
+        if one.fits and x.state == "right" and w.meets and not is_own(one.print, w) { one.trust := meet(k, st) == "new" ? "new" : "" }
+        trust(one, st, "")
+    }
+    return none
+}
+proc fits(mails, from) {
+    for x in mails { if from != "" and str.to_lower(x) == from { return true } }
+    return false
+}
+proc is_own(print, w) { return w.own.one(print, w.now) != none }
+# `by`: the number of the certificate that vouches for it, or "".
+proc trust(one, st, by) {
+    if is_own(one.print, st.w) {
+        one.trust := "own"
+        return none
+    }
+    # what counts is the key that goes with the address on show, and not whose else it is
+    alloc k := st.from == "" ? none : st.w.known.one(st.from, one.how)
+    if k == none { return none }
+    if k.print == one.print or by != "" and by == k.by {
+        one.trust := k.sure and k.print == one.print ? "sure" : one.trust == "new" ? "new" : "seen"
+        one.since := k.since
+    } elif k.other != none and k.other.print == one.print {
+        one.trust := "other"
+        one.since := k.since
+    } else { one.trust := one.fits ? "other" : "" }
+    return none
+}
+
+# --- keys that come along -------------------------------------------------------------------------
+
+proc meet(k, st) {
+    alloc ids := []
+    for p in k.parts { ids := ids + [p.key.print, packets.hex(p.key.id)] }
+    return st.w.known.meet(st.from, "pgp", {data: pgp.write(k, "", ""), print: k.print, name: k.people == [] ? "" : signatures.in_line(k.people[0].name, 80), ids: ids, by: ""}, proc(was) {
+        alloc old := pgp.read(was)
+        return old == [] or k.gone and not old[0].gone or not old[0].gone and pgp.newest(k) > pgp.newest(old[0])
+    }, st.w.now)
+}
+# Keys that came without a signature that shows whose they are.
+proc meet_all(st, p) {
+    if st.from == "" or not st.w.meets { return none }
+    for s in st.v.signs { if s.how == "pgp" and s.fits and s.state == "right" { return none } }
+    # in a mail that is not right in any way nothing is taken
+    if [s for s in st.v.signs if s.state == "wrong"] != [] { return none }
+    if st.came == none or is_own(st.came.key.print, st.w) { return none }
+    alloc met := meet(st.came.key, st)
+    st.v.met := met == "same" ? "" : met
+    return none
+}
+# The key in the header of a mail (Autocrypt 1.1), when it is for who has written it: {key}, or none.
+proc autocrypt(m, from) {
+    alloc good := []
+    for [name, text] in m.head {
+        if str.to_lower(name) != "autocrypt" or length(text) > 200_000 { continue }
+        alloc said := {}
+        alloc strange := false
+        for part in str.split(text, ";") {
+            alloc at := str_find(part, "=")
+            if at < 0 { continue }
+            alloc key := str.to_lower(str.trim(part[:at]))
+            said[key] := str.trim(part[at + 1:])
+            # what we do not know could change everything, but for names with "_"
+            if key[:1] != "_" and not key in ["addr", "prefer-encrypt", "keydata"] { strange := true }
+        }
+        if strange or not has_key(said, "addr") or not has_key(said, "keydata") or str.to_lower(said.addr) != from { continue }
+        append(good, said.keydata)
+    }
+    # with two of them nobody can say which one is meant
+    if length(good) != 1 or from == "" { return none }
+    try {
+        alloc all := pgp.read(message.from_base64(string_bytes(good[0])))
+        return length(all) == 1 ? {key: all[0]} : none
+    } except e { return none }
+}
+# Keys that are files of this mail.
+proc attached(m) {
+    alloc out := []
+    for p in m.parts[:50] {
+        if p.kind != "application/pgp-keys" or p.to - p.from > 300_000 { continue }
+        try { out := out + pgp.read(message.bytes(p))[:5] } except e { }
+    }
+    return out
+}
+
+# --- the mail as it is shown ------------------------------------------------------------------------
+
+# The header of the mail with the part that was inside.
+proc whole_again(m, p, v) {
+    alloc inner := {}
+    if has_key(p.params, "hp") or has_key(p.params, "protected-headers") {
+        for [name, text] in p.head { if str.to_lower(name) in PROTECTED { inner[str.to_lower(name)] := true } }
+    }
+    # a mail that claims to be from two different people is from the one whom servers have seen
+    if has_key(inner, "from") {
+        alloc one := message.people(p, "From")
+        alloc other := message.people(m, "From")
+        if one == [] or other == [] or str.to_lower(one[0].address) != str.to_lower(other[0].address) {
+            v.from := one == [] ? "" : signatures.in_line(one[0].address, 200)
+            dict_delete(inner, "from")
+        }
+    }
+    alloc out := []
+    for [name, text] in m.head {
+        alloc low := str.to_lower(name)
+        if low[:8] == "content-" or low in ["mime-version", "autocrypt"] or has_key(inner, low) { continue }
+        append(out, f"{name}: {text}\r\n")
+    }
+    for [name, text] in p.head { if has_key(inner, str.to_lower(name)) or str.to_lower(name)[:8] == "content-" { append(out, f"{name}: {text}\r\n") } }
+    return string_bytes(list_join(out, "") + "\r\n") + p.b[p.from:p.to]
+}
+# The subject once more, above the text, for programs that do not know that it was hidden.
+proc without_twice(c) {
+    for s in c.shown {
+        for kind in ["plain", "html"] {
+            alloc p := s[kind]
+            if p != none and has_key(p.params, "hp-legacy-display") and p.params["hp-legacy-display"] == "1" { s[kind] := {**p, twice: true} }
+        }
+    }
+    return c
+}
+
+# --- the other way round ----------------------------------------------------------------------------
+
+# `b` is a mail as write.omg makes them. o: {how, sign: what Seals.secret() gives or none, readers: none
+# or [key], now}: keys as pgp/keys.omg or x509.omg read them.
+proc seal(b, o) {
+    if o.sign == none and o.readers == none { return b }
+    alloc [head, at] := raw_head(b)
+    alloc own := []                      # of the text
+    alloc outer := []                    # what everybody sees
+    alloc kept := []                     # what stands inside, too
+    for [name, raw] in head {
+        if name[:8] == "content-" {
+            append(own, name == "content-type" ? raw[:-2] + f";\r\n hp=\"{o.readers == none ? "clear" : "cipher"}\"; protected-headers=\"v1\"\r\n" : raw)
+            continue
+        }
+        if name == "mime-version" {
+            append(outer, raw)
+            continue
+        }
+        append(kept, raw)
+        if o.readers != none {
+            # who gets it in secret is only written into one's own copy
+            if name == "bcc" { continue }
+            if name == "subject" {
+                append(outer, f"Subject: {HIDDEN}\r\n")
+                append(own, f"HP-Outer: Subject: {HIDDEN}\r\n")
+                continue
+            }
+            append(own, "HP-Outer: " + raw)
+        }
+        append(outer, raw)
+    }
+    alloc part := string_bytes(list_join([*own, *kept], "") + "\r\n") + b[at:]
+    if o.how == "smime" {
+        alloc now := part
+        if o.sign != none { now := with_signature(part, cms.make(cms.of_bytes(part), o.sign.key, o.sign.certs, cms.for_mails(o.now)), "application/pkcs7-signature", "sha-256", "smime.p7s") }
+        if o.readers != none {
+            alloc sealed := envelope.make(now, o.readers, false)
+            now := write.with_parameters("Content-Type", "application/pkcs7-mime", ["smime-type=enveloped-data", "name=\"smime.p7m\""]) + "Content-Transfer-Encoding: base64\r\n" + "Content-Disposition: attachment; filename=\"smime.p7m\"\r\n\r\n"
+            now := string_bytes(now) + write.base64(sealed, true)
+        }
+        return string_bytes(list_join(outer, "")) + now
+    }
+    if o.readers == none {
+        alloc sig := packets.armored("SIGNATURE", pgps.sign(part, o.sign.key, o.now))
+        return string_bytes(list_join(outer, "")) + with_signature(part, sig, "application/pgp-signature", "pgp-" + pgps.hash_of(o.sign.key, o.now), "signature.asc")
+    }
+    alloc mark := fresh_mark()
+    alloc sealed := packets.armored("MESSAGE", pgps.seal(part, o.readers, o.sign == none ? none : o.sign.key, o.now))
+    alloc begin := write.with_parameters("Content-Type", "multipart/encrypted", ["protocol=\"application/pgp-encrypted\"", f"boundary=\"{mark}\""])
+    begin := begin + f"\r\n--{mark}\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\r\n--{mark}\r\nContent-Type: application/octet-stream; name=\"encrypted.asc\"\r\nContent-Disposition: inline; filename=\"encrypted.asc\"\r\n\r\n"
+    return string_bytes(list_join(outer, "") + begin) + sealed + string_bytes(f"\r\n--{mark}--\r\n")
+}
+proc fresh_mark() { return "=_" + list_join([f"{x:02x}" for x in random_bytes(16)], "") }
+proc with_signature(part, sig, kind, sum, name) {
+    alloc mark := fresh_mark()
+    alloc head := write.with_parameters("Content-Type", "multipart/signed", [f"protocol=\"{kind}\"", f"micalg={sum}", f"boundary=\"{mark}\""])
+    alloc below := write.with_parameters("Content-Type", kind, [f"name=\"{name}\""])
+    if kind != "application/pgp-signature" {
+        below := below + "Content-Transfer-Encoding: base64\r\n"
+        sig := write.base64(sig, true)
+    }
+    below := below + f"Content-Disposition: attachment; filename=\"{name}\"\r\n\r\n"
+    return string_bytes(head + f"\r\n--{mark}\r\n") + part + string_bytes(f"\r\n--{mark}\r\n" + below) + sig + string_bytes(f"--{mark}--\r\n")
+}
+# The header as it is written: [[[name in small letters, all of its lines], ...], where the rest begins].
+proc raw_head(b) {
+    alloc out := []
+    alloc at := 0
+    loop at < length(b) {
+        alloc stop := message.line_end(b, at, length(b))
+        alloc next := stop < length(b) ? stop + 1 : stop
+        if message.without_cr(b, at, stop) == at { return [out, next] }
+        alloc line := bytes_to_string(b[at:next])
+        if (b[at] == 32 or b[at] == 9) and out != [] { out[-1][1] := out[-1][1] + line } else { append(out, [str.to_lower(line[:str_find(line, ":")]), line]) }
+        at := next
+    }
+    return [out, at]
+}

@@ -5,15 +5,17 @@
 # A window to write a mail in. What is written is kept on the disk while it is written, so
 # that it is still there when the computer goes off; it goes away with the window.
 #
-#     writing.open({accounts, account: id, box, act, people, open, hours}, {
+#     writing.open({accounts, account: id, box, act, people, open, hours, vault}, {
 #         to: [{name, address}], cc, bcc, subject, text, files: [{name, kind, data}],
 #         from: address,                       # which one of the account's
 #         answers: id, references: [ids],      # of the mail that this one answers
 #         then: [...],                         # what the store is asked for when it is sent
-#         draft: {folder, uid}                 # it was one, and is gone when this one is sent or kept
+#         draft: {folder, uid},                # it was one, and is gone when this one is sent or kept
+#         locks: true, signs: true,            # it is to be encrypted, or signed
 #     })                                       # all of it can be left out
 
 import "../apps/files/kinds.omg" as kinds
+import "../apps/documents/signatures.omg" as signatures
 import "../calendar/book.omg" as book
 import "../lang/errors.omg" as errors
 import "../lang/say.omg" as say
@@ -22,8 +24,10 @@ import "../ui/ui.omg" as ui
 import "lib/accounts.omg" as accounts
 import "lib/message.omg" as message
 import "lib/outbox.omg" as outbox
+import "lib/seals.omg" as seals
 import "lib/store.omg" as store
 import "lib/write.omg" as write
+import "keybox.omg" as keybox
 import "signs.omg" as signs
 import "words.omg" as words
 import "std/files" as files
@@ -125,6 +129,10 @@ proc left_over(box) {
     if not is_dir(desk_of(box)) { return out }
     for name in read_dir(desk_of(box)) {
         alloc dir := path.join(desk_of(box), name)
+        if file_exists(path.join(dir, SEALED)) {
+            append(out, {kept: name, sealed: store.whole(path.join(dir, SEALED))})
+            continue
+        }
         try {
             alloc d := json.parse(read_file(path.join(dir, "text.json")))
             d.files := [{name: f.name, kind: f.kind, data: store.whole(path.join(dir, f.at))} for f in d.files]
@@ -133,6 +141,16 @@ proc left_over(box) {
         } except e { try { files.remove_tree(dir) } except err { } }
     }
     return out
+}
+
+# What is to be encrypted is never on the disk as it is: it lies there as a mail to oneself, with
+# the same as in text.json as its text.
+alloc SEALED := "text.sealed"
+proc from_sealed(b) {
+    alloc c := message.content(message.read(b))
+    alloc d := json.parse(message.text(c.shown[0].plain))
+    d.files := [{**d.files[i], data: message.bytes(f)} for i, f in c.files]
+    return d
 }
 
 # --- the window -------------------------------------------------------------------------------
@@ -192,6 +210,7 @@ class Writer {
             self.sender := i
             self.account := self.senders[i][0].id
             self.touch()
+            self.fit_keys()
         }), {enter_opens: false})
         self.to := self.field(say.meant("mail", "To"))
         # say: "Copy to", "Hidden copy to"
@@ -208,13 +227,30 @@ class Writer {
             take: proc(a, load, row, held) { for p in load.data { self.attach(p) } },
             wait: none
         }
+        # for those who have a key
+        self.own := []               # their keys, see seals.omg
+        self.can := {}               # address in small letters -> what vault.can() says
+        self.asked_can := 0
+        self.chose := false          # whether to encrypt was said by the user
+        self.sending := false
+        self.signs := ui.Check(say.meant("a mail", "Sign"), has(what, "signs") and what.signs, proc(on) { self.touch() })
+        self.locks := ui.Check(say.meant("a mail", "Encrypt"), has(what, "locks") and what.locks, proc(on) {
+            self.chose := true
+            # only a signature shows whom it is from
+            if on { self.signs.set_on(true) }
+            self.touch()
+            return self.look_at_keys()
+        })
+        self.about_keys := ui.set(ui.Label(""), {as_is: true, wrap: true, widest: 4000, grow: 1, role: "status", color: "muted"})
+        self.guard := ui.set(ui.Row([self.signs, self.locks, self.about_keys]), {gap: 14})
+        self.guard.show(false)
         self.told := ui.set(ui.Label(""), {as_is: true, wrap: true, widest: 4000, grow: 1, role: "alert", color: "danger"})
         self.send_button := ui.set(ui.Button("Send", proc() { self.send() }), {primary: true, icon: "send"})
         self.root := ui.set(ui.Column([
             ui.set(ui.Row([
                 self.send_button, ui.set(ui.Button("Attach a file…", proc() { self.ask_file() }), {icon: "clip"}), ui.set(ui.Button("Keep as a draft", proc() { self.keep_draft() }), {icon: "save"}), ui.Space(), self.more
             ]), {gap: 8}),
-            self.rows, self.files_row, self.text, self.told
+            self.rows, self.guard, self.files_row, self.text, self.told
         ]), {pad: 10, gap: 8})
         self.told.show(false)
 
@@ -234,6 +270,89 @@ class Writer {
         win.may_close := proc() { return self.may_go() }
         win.on_close := proc() { self.forget() }
         if has(what, "kept") { self.changed := true }
+        # whoever has no key does not need to hear about them
+        self.ready := not seals.are_there(signatures.folder())
+        if self.ready { self.locks.set_on(false) } else { self.ask_own(proc() { }) }
+    }
+
+    # === signing and encrypting ================================================
+
+    # Until this has been answered nobody knows whether the mail is to be encrypted: nothing of it is
+    # sent, and nothing kept.
+    proc ask_own(fn) {
+        return self.o.vault.ask({"do": "own"}, to_bytes([]), proc(a, b) {
+            if self.over { return none }
+            if has_key(a, "why") {
+                alloc its := self.its_account()
+                if self.locks.on or its.sign or its.locks { return self.tell(say.sentence(a.why)) }
+            } else { self.own := a.own }
+            self.ready := true
+            self.fit_keys()
+            return fn()
+        })
+    }
+    proc mine() { return [k for k in self.own if seals.is_his(k, self.its_account().address)] }
+    # Another sender, or one's own keys have come.
+    proc fit_keys() {
+        alloc mine := self.mine()
+        alloc was := self.guard.shown
+        self.guard.show(mine != [] or self.locks.on)
+        self.locks.enable([k for k in mine if k.reads and k.state == ""] != [] or self.locks.on)
+        self.signs.enable([k for k in mine if k.signs] != [])
+        if not was and self.guard.shown {
+            if self.its_account().sign or self.locks.on { self.signs.set_on(true) }
+        }
+        if not self.signs.enabled { self.signs.set_on(false) }
+        return self.look_at_keys()
+    }
+    proc receivers() {
+        alloc out := []
+        for f in [self.to, self.cc, self.bcc] { for p in message.addresses(f.text()) { if str.contains(p.address, "@") and not str.to_lower(p.address) in out { append(out, str.to_lower(p.address)) } } }
+        return out
+    }
+    # Are there keys of all of them?
+    proc look_at_keys() {
+        if not self.guard.shown or self.over { return none }
+        alloc all := self.receivers()
+        alloc new := [x for x in all if not has_key(self.can, x)]
+        if new == [] { return self.tell_keys() }
+        return self.o.vault.ask({"do": "can", addresses: new}, to_bytes([]), proc(a, b) {
+            if self.over or has_key(a, "why") { return none }
+            for x in a.can { self.can[x.address] := x }
+            return self.tell_keys()
+        })
+    }
+    proc way() { return outbox.way(self.mine(), self.can, self.receivers(), has(self.what, "how") ? self.what.how : "pgp") }
+    proc tell_keys() {
+        alloc way := self.way()
+        alloc all := self.receivers()
+        # what the user wants for every mail, as long as they have not said it about this one
+        if not self.chose and way != none and self.its_account().locks and all != [] and not (has(self.what, "locks") and self.what.locks) {
+            self.locks.set_on(way.missing == [])
+            if self.locks.on { self.signs.set_on(true) }
+        }
+        alloc says := ""
+        alloc color := "muted"
+        if self.locks.on {
+            if way == none {
+                says := say.of("You have no key for this address.")
+                color := "danger"
+            } elif way.missing != [] and all != [] {
+                says := say.fill("There is no key of {1}.", [say.joined(way.missing)])
+                color := "danger"
+            } elif all != [] { says := say.of("Only those who get it can read it. Whom it is from and to, and when, can be seen by others.") }
+        } elif way != none and all != [] and way.missing == [] { says := say.of("There are keys of all who get it.") }
+        self.about_keys.set_text(says)
+        self.about_keys.color := color
+        return self.about_keys.changed()
+    }
+    # What outbox.put_sealed() wants to know, or none for a mail that is sent as it is.
+    proc how() {
+        if not self.guard.shown or not self.locks.on and not self.signs.on { return none }
+        alloc way := self.locks.on ? self.way() : none
+        alloc k := self.signs.on ? seals.signer(self.own, self.its_account().address, way == none ? "" : way.how) : none
+        if way == none and k == none { return none }
+        return {how: way == none ? k.how : way.how, sign: k == none ? "" : k.print, locks: way != none}
     }
 
     # This address of the account that the window was opened for, or else its first one.
@@ -379,6 +498,13 @@ class Writer {
     proc touch() {
         self.changed := true
         self.tell("")
+        if self.guard.shown {
+            if self.asked_can != 0 { self.win.cancel(self.asked_can) }
+            self.asked_can := self.win.after(400, proc() {
+                self.asked_can := 0
+                return self.look_at_keys()
+            })
+        }
         if self.timer != 0 { self.win.cancel(self.timer) }
         self.timer := self.win.after(KEEP_AFTER, proc() {
             self.timer := 0
@@ -388,7 +514,8 @@ class Writer {
     }
     proc dir() { return path.join(desk_of(self.o.box(self.o.account)), self.name) }
     proc note() {
-        if self.over { return none }
+        if self.over or not self.ready { return none }
+        if self.locks.on { return self.note_sealed() }
         try {
             store.make_all(self.dir())
             for f in self.files {
@@ -396,15 +523,41 @@ class Writer {
                 f.at := list_join([f"{x:02x}" for x in random_bytes(6)], "")
                 store.save(path.join(self.dir(), f.at), f.data)
             }
-            alloc w := self.what
-            alloc d := {
-                from: self.its_account().address, to: message.addresses(self.to.text()), cc: message.addresses(self.cc.text()), bcc: message.addresses(self.bcc.text()), subject: self.subject.text(), text: self.text.text(),
-                files: [{name: f.name, kind: f.kind, at: f.at} for f in self.files], answers: has(w, "answers") ? w.answers : none, references: list_in(w, "references"),
-                then: list_in(w, "then"), draft: has(w, "draft") ? w.draft : none
-            }
-            store.save(path.join(self.dir(), "text.json"), json.stringify(d))
+            store.save(path.join(self.dir(), "text.json"), json.stringify(self.all_of_it()))
+            if file_exists(path.join(self.dir(), SEALED)) { file_remove(path.join(self.dir(), SEALED)) }
         } except e { self.tell(errors.sentence(e)) }
         return none
+    }
+    proc all_of_it() {
+        alloc w := self.what
+        return {
+            from: self.its_account().address, to: message.addresses(self.to.text()), cc: message.addresses(self.cc.text()), bcc: message.addresses(self.bcc.text()), subject: self.subject.text(), text: self.text.text(),
+            files: [{name: f.name, kind: f.kind, at: f.at} for f in self.files], answers: has(w, "answers") ? w.answers : none, references: list_in(w, "references"),
+            then: list_in(w, "then"), draft: has(w, "draft") ? w.draft : none, locks: self.locks.on, signs: self.signs.on
+        }
+    }
+    proc note_sealed() {
+        return self.for_oneself({text: json.stringify(self.all_of_it()), files: [{name: f"{i}", kind: "application/octet-stream", data: f.data} for i, f in self.files]}, proc(why, b) {
+            if self.over { return none }
+            if why != "" { return self.tell(say.sentence(why)) }
+            try {
+                store.make_all(self.dir())
+                store.save(path.join(self.dir(), SEALED), b)
+                # nothing of it stays there that everybody could read
+                for f in self.files { f.at := "" }
+                for name in read_dir(self.dir()) { if name != SEALED { file_remove(path.join(self.dir(), name)) } }
+            } except e { self.tell(errors.sentence(e)) }
+            return none
+        })
+    }
+    # A mail that only the user can read: fn("", bytes), or why not.
+    proc for_oneself(m, fn) {
+        alloc a := self.its_account()
+        alloc way := self.way()
+        if way == none { return fn(say.of("there is no key of yours to encrypt it for"), none) }
+        alloc b := none
+        try { b := write.mail({**m, from: {name: a.name, address: a.address}, id: write.fresh_id(a.address), moment: time_ms()}, true) } except e { return fn(seals.why(e), none) }     # time of day: when it was written
+        return self.o.vault.ask({"do": "seal", how: way.how, sign: "", to: [], me: a.address}, b, proc(answer, back) { return fn(has_key(answer, "why") ? answer.why : "", back) })
     }
     # It is sent or kept, or nobody wants it.
     proc leave() {
@@ -454,8 +607,21 @@ class Writer {
         }
         alloc m := self.written()
         if m == none { return false }
+        if not self.ready {
+            self.ask_own(proc() { return self.keep_draft() })
+            return true
+        }
+        if self.locks.on {
+            self.for_oneself(m, proc(why, b) { return why != "" ? self.tell(say.sentence(why)) : self.put_draft(a, box, place, b) })
+            return true
+        }
+        try { return self.put_draft(a, box, place, write.mail({**m, from: {name: a.name, address: a.address}, id: write.fresh_id(a.address), moment: time_ms()}, true)) } except e {     # time of day: when it was written
+            self.tell(errors.sentence(e))
+            return false
+        }
+    }
+    proc put_draft(a, box, place, b) {
         try {
-            alloc b := write.mail({**m, from: {name: a.name, address: a.address}, id: write.fresh_id(a.address), moment: time_ms()}, true)     # time of day: when it was written
             alloc name := f"{self.name}.draft"
             store.save(path.join(box.dir, "out/" + name), b)
             box.ask({"do": "put", folder: place.path, file: name, flags: ["\\Draft", "\\Seen"]})
@@ -486,23 +652,76 @@ class Writer {
             return self.win.set_focus(self.to)
         }
         if str.trim(m.subject) == "" {
-            return ui.confirm(self.win, "Send it without a subject?", "The subject is what people see first of a mail.", "Send", false, proc() { return self.send_it(m) })
+            return ui.confirm(self.win, "Send it without a subject?", "The subject is what people see first of a mail.", "Send", false, proc() { return self.send_right(m) })
         }
-        return self.send_it(m)
+        return self.send_right(m)
     }
-    proc send_it(m) {
+    # Encrypted, if it is to be, or not at all.
+    proc send_right(m) {
+        if self.sending { return none }
+        if not self.ready { return self.ask_own(proc() { return self.send_right(m) }) }
+        if not self.guard.shown { return self.send_it(m, none) }
+        # the addresses may have been typed just now
+        return self.o.vault.ask({"do": "can", addresses: self.receivers()}, to_bytes([]), proc(a, b) {
+            if self.over or self.sending { return none }
+            if has_key(a, "why") { return self.tell(say.sentence(a.why)) }
+            for x in a.can { self.can[x.address] := x }
+            self.tell_keys()
+            if not self.locks.on {
+                if not has(self.what, "locks") or not self.what.locks { return self.send_it(m, self.how()) }
+                return ui.confirm(self.win, "Send it without encryption?", "The mail that you answer was encrypted. Others can read this one on the way, also what you quote from it.", "Send", true, proc() { return self.send_it(m, self.how()) })
+            }
+            alloc way := self.way()
+            if way != none and way.missing == [] { return self.send_it(m, self.how()) }
+            alloc says := way == none ? say.of("You have no key for this address. A copy could not be read again, not even by you.") : say.fill("There is no key of {1}. When they send you a mail that is signed, their key comes with it.", [say.joined(way.missing)])
+            return ui.dialog(self.win, "It cannot be encrypted for everybody", ui.set(ui.paragraph(says), {as_is: true, width: 420}), [["Cancel", none, "primary"], ["Send it without encryption", proc() {
+                self.locks.set_on(false)
+                self.send_it(m, self.how())
+                return true
+            }, "danger"]], none)
+        })
+    }
+    # `how`: see how().
+    proc send_it(m, how) {
         alloc a := self.its_account()
+        if how != none { return self.send_sealed(m, how, a) }
+        try { outbox.put(self.o.box(a.id), a, m, self.what_follows(a)) } except e { return self.tell(errors.sentence(e)) }
+        return self.is_sent(m, a)
+    }
+    proc send_sealed(m, how, a) {
+        self.wait_for(true)
+        alloc then := self.what_follows(a)
+        try {
+            outbox.put_sealed(self.o.box(a.id), a, m, then, how, proc(what, b, fn) { return self.o.vault.ask(what, b, fn) }, proc(why, answer) {
+                self.wait_for(false)
+                if why == "" { return self.is_sent(m, a) }
+                if why == "locked" { return keybox.unlock(self.win, self.o.vault, answer.key, proc() { return self.send_sealed(m, how, a) }) }
+                return self.tell(say.sentence(why))
+            })
+        } except e {
+            self.wait_for(false)
+            return self.tell(errors.sentence(e))
+        }
+        return none
+    }
+    proc wait_for(yes) {
+        self.sending := yes
+        self.send_button.enable(not yes)
+        return none
+    }
+    # What is done with other mails once this one is gone. They are in the box of the account that the
+    # window was opened for: when it is sent by another one, that is done at once.
+    proc what_follows(a) { return a.id == self.o.account ? self.follows() : [] }
+    proc follows() {
         alloc then := list_in(self.what, "then")
         if has(self.what, "draft") { then := [*then, {"do": "drop", folder: self.what.draft.folder, uids: [self.what.draft.uid]}] }
-        try {
-            # the mails that this is about are in the box of the first account
-            if a.id != self.o.account {
-                for w in then { self.o.box(self.o.account).ask(w) }
-                self.o.act(self.o.account)
-                then := []
-            }
-            outbox.put(self.o.box(a.id), a, m, then)
-        } except e { return self.tell(errors.sentence(e)) }
+        return then
+    }
+    proc is_sent(m, a) {
+        if a.id != self.o.account and self.follows() != [] {
+            for w in self.follows() { self.o.box(self.o.account).ask(w) }
+            self.o.act(self.o.account)
+        }
         # next time they are offered, also without a line to the server
         try {
             for f in ["to", "cc", "bcc"] { for p in list_in(m, f) { book.keep(p.name, p.address) } }
