@@ -21,6 +21,7 @@ import "../../ui/files.omg" as files
 import "../../ui/dialogs.omg" as dialogs
 import "../../ui/menus.omg" as menus
 import "../../lib/users.omg" as users
+import "../../pdf/changes.omg" as changes
 import "../../pdf/forms.omg" as forms
 import "../../pdf/marks.omg" as marks
 import "../../pdf/text.omg" as texts
@@ -98,7 +99,7 @@ class Viewer {
         self.sent := {}                # keys of the pictures that were asked for
         self.polling := false
         self.told := ""                # said in the middle of the bar
-        self.old_stamp := none
+        self.tried := none             # the same of the last version that was read again
         self.past := []                # places from before a jump
         self.next := []
         self.page := -1                # the one that was said last
@@ -121,6 +122,8 @@ class Viewer {
         self.declined := none          # the stamp of a version of the file that is not wanted
         self.then := none              # what comes after saving
         self.copy_to := ""
+        self.arranging := false        # other pages have been asked for and are not here yet,
+        self.arrange_next := []        # and what the user has done with them meanwhile
         self.signer := sign.Signer(self, signatures.folder())
         self.signed := []              # the signatures in it, as read.omg tells them
         self.cut := none               # {end, path, says}: only what somebody has signed is shown
@@ -157,6 +160,22 @@ class Viewer {
         self.contents := ui.set(view.Contents(say.of("Contents"), proc(to) { return self.jump(to) }), {grow: 1, rows_high: 16})
         self.thumbs := ui.set(view.Thumbs(say.of("Pages"), proc(i) { return self.jump({page: i, x: none, y: none}) }), {grow: 1})
         self.thumbs.on_need := proc() { return self.need() }
+        self.thumbs.on_remove := proc() { return self.drop_pages() }
+        self.thumbs.on_move := proc(by) { return self.move_pages(by) }
+        self.thumbs.menu := proc() { return self.page_items(true) }
+        self.thumbs.loads := proc(k, i) { return self.may_arrange() ? {kind: "pages", data: k.picks(), text: self.picks_say(), icon: "file"} : none }
+        self.thumbs.takes := {
+            offer: proc(k, load, part, held) {
+                if load.kind == "pages" { return self.may_arrange() and self.would_move(part) ? [say.of("Move it here"), "move"] : "" }
+                return load.kind == "paths" and self.may_arrange() and length([p for p in load.data if core.lower(p[-4:]) != ".pdf"]) == 0 ? say.of("Insert it here") : ""
+            },
+            take: proc(k, load, part, held) {
+                if load.kind == "pages" { return self.arrange(proc() { return self.reader.ask({do: "move", serial: 0, pages: self.thumbs.picks(), to: part}) }) }
+                for i, p in load.data { self.add_pages(p, "", part, i > 0) }
+                return none
+            },
+            wait: none
+        }
         self.notes := ui.set(notes.Notes(say.of("Notes"), proc(n) { return v.show_note(n.id) }), {grow: 1})
         self.notes.page_name := proc(i) { return self.label_of(i) }
         self.notes.words_of := proc(n) { return v.said(n) }
@@ -176,7 +195,7 @@ class Viewer {
         self.number := ui.set(ui.Field("Page", "", none), {width: 56, tip: "The page to go to"})
         self.number.on_enter := proc(f) { return self.go_typed() }
         self.count := ui.set(ui.Label(""), {color: "muted"})
-        self.says := ui.set(ui.Label(""), {color: "muted", grow: 1, align: "center"})
+        self.says := ui.set(ui.Label(""), {color: "muted", grow: 1, align: "center", role: "status"})
         self.smaller := small("minus", "Smaller", "Ctrl+-", proc() { return self.zoom(-1) })
         self.size := ui.set(ui.Button("", proc() { return self.win_menu(self.size, self.size_items()) }), {flat: true, width: 72, name: "Size", tip: "How large the pages are"})
         self.larger := small("plus", "Larger", "Ctrl++", proc() { return self.zoom(1) })
@@ -245,6 +264,7 @@ class Viewer {
                 ]
             }],
             ["Notes", proc() { return self.note_items() }],
+            ["Pages", proc() { return self.page_items(false) }],
             ["View", proc() {
                 alloc there := self.doc != none
                 return [
@@ -330,6 +350,7 @@ class Viewer {
         self.win.set_title(path.basename(p) + " - " + say.of("Documents"))
         self.stamp := stamp_of(p)
         self.seen := self.stamp
+        self.tried := none
         if self.stamp == none {
             alloc why := is_dir(p) ? say.of("This is a folder.") : file_exists(p) ? say.of("This file cannot be read.") : say.of("There is no such file.")
             self.view.set_says("warning", why)
@@ -341,7 +362,7 @@ class Viewer {
         return self.poll_soon()
     }
     proc stop() {
-        for r in [self.reader, self.fresh] { if r != none { r.stop() } }
+        for r in [self.reader, self.fresh, self.signer] { if r != none { r.stop() } }
         self.reader := none
         self.fresh := none
         self.sent := {}
@@ -388,7 +409,7 @@ class Viewer {
             alloc at := v.place()
             if at != none { place := {path: self.path, page: at.page, dx: at.dx, dy: at.dy, fit: v.fit, zoom: v.zoom, turn: v.turn, two: v.two} }
         }
-        keep.write_state(self.memory, {side: self.side.shown, tab: self.tabs.at, light: self.state.light, dark: self.state.dark}, place)
+        keep.write_state(self.memory, {side: self.side.shown, tab: self.tabs.at, light: self.state.light, dark: self.state.dark, clock: self.state.clock}, place)
         self.state := keep.read_state(self.memory)
         return none
     }
@@ -484,7 +505,7 @@ class Viewer {
                 self.keeper.show(self.keeper.shown or m.state != 0)
                 self.thumbs.renew(v.filled(m))
                 if m.wrong != none {
-                    alloc name := length(m.fields) > 0 ? v.fields[m.fields[0][0]].label : ""
+                    alloc name := length(m.fields) > 0 ? v.field_of(m.fields[0][0]).label : ""
                     alloc why := say.fill(m.wrong[0], m.wrong[1])
                     self.say_notice(self.form_says, name == "" ? why : say.about(name, why))
                 } elif self.trouble != "" { self.say_notice(self.form_says, "") }
@@ -493,6 +514,8 @@ class Viewer {
                 self.need()
                 return self.tell()
             }
+            case "pages" { return self.pages_came(m) }
+            case "not_added" { return self.not_added(m) }
             case "saved" { return self.saved(m, b) }
             case "signatures" { return self.signatures_came(m.list) }
             case "ready" { return self.signed_now(m, b) }
@@ -577,7 +600,7 @@ class Viewer {
     proc look_again() {
         if self.path == "" or self.cut != none or self.fresh != none and self.fresh.busy() { return none }
         alloc now := stamp_of(self.path)
-        if now == self.stamp or now == none { return none }
+        if now == self.stamp or now == self.tried or now == none { return none }
         if now != self.seen {
             self.seen := now
             return none
@@ -586,10 +609,10 @@ class Viewer {
         if self.is_changed() { return none }
         return self.read_again(now)
     }
-    # The same file, which is another one now. The reader stays where they are.
+    # The same file, which is another one now. The reader stays where they are. Until it could be read,
+    # `stamp` is that of the version that is seen.
     proc read_again(now) {
-        self.old_stamp := self.stamp
-        self.stamp := now
+        self.tried := now
         if self.doc == none { return self.open(self.path) }
         if self.fresh != none { self.fresh.stop() }
         self.fresh := read.Reader(self.helper, self.path, proc(m, b) { return self.fresh_heard(m) })
@@ -609,9 +632,10 @@ class Viewer {
         self.fresh := none
         if self.is_changed() {
             # somebody began to write meanwhile
-            self.stamp := self.old_stamp
+            self.tried := none
             return r.stop()
         }
+        self.stamp := self.tried
         if self.reader != none { self.reader.stop() }
         self.reader := r
         r.on := proc(m2, b) { return self.heard(m2, b) }
@@ -648,7 +672,8 @@ class Viewer {
     }
     proc save(from, to) {
         if path.normalize(to) == from and self.cut == none { return self.save_now(none) }
-        if self.is_changed() or self.cut != none {
+        # what is seen, also when somebody has changed or removed the file since
+        if self.is_changed() or self.cut != none or self.doc != none and self.reader != none and stamp_of(from) != self.stamp {
             self.copy_to := to
             return self.ask_for("copy")
         }
@@ -685,6 +710,8 @@ class Viewer {
         self.then := none
         self.signed := []
         self.sign_bar.show(false)
+        self.arranging := false
+        self.arrange_next := []
         self.say_notice("", "")
         self.keeper.show(false)
         return none
@@ -782,14 +809,19 @@ class Viewer {
     }
     proc signed_now(m, b) {
         self.told := ""
+        self.tell()
+        return self.signer.finish(m, b, proc(done) { return self.keep_signed(done) })
+    }
+    proc keep_signed(done) {
         try {
-            alloc done := self.signer.finish(m, b)
-            if done == none { return none }
+            # confirming the time can take a while
+            if stamp_of(self.path) != self.stamp { raise(say.of("Another program has changed the file. Open it again first.")) }
             put_file(self.path, done)
         } except e { return ui.message(self.win, "The document was not signed", say.about(path.basename(self.path), self.why(e)), "error") }
         self.form_state := self.form_kept
-        self.read_again(stamp_of(self.path))
+        self.stamp := stamp_of(self.path)
         self.seen := self.stamp
+        self.read_again(self.stamp)
         self.told := say.of("Signed and saved")
         return self.tell()
     }
@@ -918,6 +950,185 @@ class Viewer {
         return self.notes.set_picked(v.picked)
     }
 
+    # --- pages ---
+
+    # What can be done with the pages that are chosen in the list at the side: the menu of that name, and the
+    # one of the list (`own`).
+    # say: "The author of this document does not allow its pages to be changed."
+    # say: "Somebody has signed this document. Its pages have to stay as they are."
+    proc page_items(own) {
+        alloc out := []
+        alloc open := self.may_arrange()
+        alloc some := self.form != none and self.form.whole == ""
+        alloc n := length(self.thumbs.picks())
+        alloc all := n == length(self.view.sizes)
+        if n > 0 { append(out, ui.set(ui.item(self.picks_say(), "", none), {enabled: false})) }
+        if self.form != none and self.form.fixed != "" { append(out, ui.set(ui.item(say.of(self.form.fixed), "", none), {enabled: false})) }
+        if length(out) > 0 { append(out, ui.line()) }
+        # in the bar these keys would be taken from everything in the window
+        append(out, ui.set(ui.item("Turn right in the document", "", proc() { return self.turn_pages(90) }), {enabled: open}))
+        append(out, ui.set(ui.item("Turn left in the document", "", proc() { return self.turn_pages(270) }), {enabled: open}))
+        append(out, ui.set(ui.item("Move up", own ? "Alt+Up" : "", proc() { return self.move_pages(-1) }), {icon: "up", enabled: open and self.step_to(-1) >= 0}))
+        append(out, ui.set(ui.item("Move down", own ? "Alt+Down" : "", proc() { return self.move_pages(1) }), {icon: "down", enabled: open and self.step_to(1) >= 0}))
+        append(out, ui.set(ui.item("Remove from the document", own ? "Delete" : "", proc() { return self.drop_pages() }), {icon: "trash", enabled: open and not all}))
+        append(out, ui.line())
+        append(out, ui.set(ui.item("Insert another document...", "", proc() { return self.ask_pages() }), {icon: "plus", enabled: open}))
+        append(out, ui.set(ui.item("Save these pages as...", "", proc() { return self.ask_where_some() }), {icon: "save", enabled: some and n > 0}))
+        return out
+    }
+    proc picks_say() {
+        alloc list := self.thumbs.picks()
+        alloc n := length(list)
+        if n == 0 { return "" }
+        if n == 1 { return say.fill("Page {1}", [self.label_of(list[0])]) }
+        if list[-1] - list[0] == n - 1 { return say.fill("Pages {1} to {2}", [self.label_of(list[0]), self.label_of(list[-1])]) }
+        return say.many(n, "{n} page", "{n} pages", [])
+    }
+    proc may_arrange() { return self.reader != none and self.form != none and self.cut == none and self.form.fixed == "" and length(self.view.sizes) > 0 }
+    # Ask the other process for other pages. One after the other: what is chosen is only known again when the
+    # answer to the last is here.
+    proc arrange(fn) {
+        if not self.may_arrange() { return none }
+        if self.arranging {
+            if length(self.arrange_next) < 100 { append(self.arrange_next, fn) }
+            return none
+        }
+        self.view.settle()
+        self.told := ""
+        self.arranging := true
+        fn()
+        self.tell()
+        return self.poll_soon()
+    }
+    # Its answer is here, or there will be none.
+    proc arrange_on() {
+        self.arranging := false
+        if length(self.arrange_next) == 0 { return none }
+        alloc fn := self.arrange_next[0]
+        self.arrange_next := self.arrange_next[1:]
+        return self.arrange(fn)
+    }
+    proc turn_pages(by) { return self.arrange(proc() { return self.reader.ask({do: "turn", serial: 0, pages: self.thumbs.picks(), by: by}) }) }
+    # Before which page they would come one step up or down, -1 if there is none.
+    proc step_to(by) {
+        alloc list := self.thumbs.picks()
+        alloc n := length(self.view.sizes)
+        if length(list) == 0 { return -1 }
+        # several that do not stand together come together first
+        if list[-1] - list[0] != length(list) - 1 { return by < 0 ? list[0] : list[-1] + 1 }
+        return by < 0 ? list[0] - 1 : list[-1] + 2 > n ? -1 : list[-1] + 2
+    }
+    proc would_move(to) {
+        alloc list := self.thumbs.picks()
+        return length(list) > 0 and (list[-1] - list[0] != length(list) - 1 or to < list[0] or to > list[-1] + 1)
+    }
+    proc move_pages(by) {
+        return self.arrange(proc() {
+            alloc to := self.step_to(by)
+            return to < 0 ? self.arrange_on() : self.reader.ask({do: "move", serial: 0, pages: self.thumbs.picks(), to: to})
+        })
+    }
+    proc drop_pages() {
+        return self.arrange(proc() {
+            alloc list := self.thumbs.picks()
+            if length(list) < length(self.view.sizes) { return self.reader.ask({do: "drop", serial: 0, pages: list}) }
+            self.arrange_on()
+            return self.tell_soon(say.of("One page has to stay in the document."))
+        })
+    }
+    proc ask_pages() {
+        return self.asks(self.win, {title: say.of("Insert a document"), folder: path.dirname(self.path), kinds: KINDS}, proc(p) { return self.add_pages(p, "", -1, false) })
+    }
+    # All pages of another document. `at`: before which page, -1 for behind those that are chosen; `behind`:
+    # behind those that came last.
+    proc add_pages(p, password, at, behind) {
+        return self.arrange(proc() {
+            alloc list := self.thumbs.picks()
+            alloc to := at >= 0 and not behind ? at : length(list) == 0 ? length(self.view.sizes) : list[-1] + 1
+            self.told := say.of("Reading...")
+            return self.reader.ask({do: "add", serial: 0, path: p, name: path.stem(p), at: to, password: password})
+        })
+    }
+    # say: "There are no pages in this document.", "The author of this document does not allow its pages to be copied."
+    proc not_added(m) {
+        if not m.locked {
+            self.told := ""
+            ui.message(self.win, "The document was not inserted", say.about(path.basename(m.path), why_not(m.why)), "error")
+            self.arrange_on()
+            return self.tell()
+        }
+        self.told := ""
+        alloc f := ui.set(ui.Field("Password", "", none), {secret: true, width: 280})
+        if m.password != "" { f.set_bad("That is not the password.") }
+        alloc says := m.password != "" ? say.of("That is not the password. Capitals matter.") : say.about(path.basename(m.path), say.of("This document can only be read with its password."))
+        ui.dialog(self.win, "Password", ui.set(ui.Column([ui.paragraph(says), ui.labelled(f)]), {gap: 12}), [
+            ["Cancel", none, ""],
+            ["Insert", proc() {
+                alloc given := f.text()
+                self.add_pages(m.path, given, m.at, false)
+                return true
+            }, "primary"]
+        ], none)
+        self.win.set_focus(f)
+        self.arrange_on()
+        return self.tell()
+    }
+    # The document has other pages now, or the same ones in another order or another way.
+    proc pages_came(m) {
+        alloc v := self.view
+        alloc before := v.at()
+        alloc to := view.where_to(m.from, length(v.sizes))
+        self.doc.count := m.count
+        self.doc.sizes := m.sizes
+        self.doc.labels := m.labels
+        self.doc.outline := m.outline
+        self.form.by_hand := m.by_hand
+        self.form_state := m.state
+        self.can := [m.undo, m.redo]
+        self.sent := {}
+        self.page := -1
+        self.past := [{**p, page: to[p.page]} for p in self.past if to[p.page] >= 0]
+        self.next := [{**p, page: to[p.page]} for p in self.next if to[p.page] >= 0]
+        alloc top := self.contents.top
+        self.contents.set_outline(m.outline)
+        self.contents.roll_to(top)
+        self.thumbs.set_pages(m.sizes, m.labels, m.from, m.turned)
+        v.set_pages(m.sizes, m.from, m.turned)
+        v.set_fields(m.fields)
+        v.set_notes(m.notes)
+        self.notes.set_notes(v.all_notes())
+        self.keeper.show(self.keeper.shown or m.state != 0)
+        # what is new is shown, and what was turned if nothing of it can be seen
+        alloc new := [i for i, old in m.from if old < 0]
+        alloc [a, b] := v.seen()
+        alloc gone := length([i for i in to if i < 0])
+        if length(new) > 0 { v.go_page(new[0]) } elif length(m.turned) > 0 and length([i for i in m.turned if i >= a and i < b]) == 0 { v.go_page(m.turned[0]) }
+        self.told := ""
+        if length(new) > 0 { self.told := say.many(length(new), "{n} page was inserted.", "{n} pages were inserted.", []) } elif gone > 0 { self.told := say.many(gone, "{n} page was removed.", "{n} pages were removed.", []) } elif length(m.turned) > 0 {
+            self.told := say.many(length(m.turned), "{n} page was turned.", "{n} pages were turned.", [])
+        } elif length(self.thumbs.picks()) > 0 and [i for i in m.from] != [i for i in 0..m.count] { self.told := say.fill("Now at place {1} of {2}", [self.thumbs.picks()[0] + 1, m.count]) }
+        if self.bottom.shown and str.trim(self.words.text()) != "" { self.search() } else { self.stop_search() }
+        self.need_texts()
+        self.arrange_on()
+        self.tell()
+        return self.need()
+    }
+    # The chosen pages as a document of their own.
+    proc ask_where_some() {
+        if self.form == none or self.form.whole != "" { return none }
+        alloc pages := self.thumbs.picks()
+        alloc name := f"{path.stem(self.path)}, {self.picks_say()}.pdf"
+        return self.asks_where(self.win, {title: say.of("Save these pages"), folder: path.dirname(self.path), name: name, kinds: KINDS}, proc(to) {
+            if path.normalize(to) == self.path { return ui.message(self.win, "The pages were not saved", say.of("This is the document that is open. Choose another name."), "error") }
+            self.copy_to := to
+            self.view.settle()
+            self.reader.ask({do: "save", why: "some", pages: pages})
+            return self.poll_soon()
+        })
+    }
+
+    # --- notes in dialogs ---
+
     proc new_note(page, x, y) {
         alloc f := ui.set(ui.Area("Note", "", none), {width: 380, rows_high: 7, limit: 10000})
         ui.dialog(self.win, "Write a note", f, [
@@ -1003,9 +1214,9 @@ class Viewer {
     proc saved(m, b) {
         match m.why {
             case "print" { return self.print_with(proc() { return printing.bytes(path.basename(self.path), b) }) }
-            case "copy" {
-                try { put_file(self.copy_to, b) } except e { ui.message(self.win, "The copy could not be saved", why_not(read.plain(e)), "error") }
-                return none
+            case "copy", "some" {
+                try { put_file(self.copy_to, b) } except e { return ui.message(self.win, "The copy could not be saved", why_not(read.plain(e)), "error") }
+                return m.why == "some" ? self.tell_soon(say.fill("Saved as {1}", [path.basename(self.copy_to)])) : none
             }
         }
         alloc then := self.then
@@ -1013,6 +1224,11 @@ class Viewer {
         try { put_file(self.path, b) } except e { return ui.message(self.win, "The file was not saved", say.about(path.basename(self.path), why_not(read.plain(e))), "error") }
         self.stamp := stamp_of(self.path)
         self.seen := self.stamp
+        if self.fresh != none {
+            # it was reading what stood there before
+            self.fresh.stop()
+            self.fresh := none
+        }
         self.form_kept := m.state
         self.told := say.of("Saved")
         if length(self.signed) > 0 { self.ask_signatures() }
