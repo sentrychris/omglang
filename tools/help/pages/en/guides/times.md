@@ -3,6 +3,9 @@
 The computer can do something for you at a time that you choose, once or again and
 again, also when you are not logged in. It has to be on for that.
 
+The program [Planned tasks](../programs/planned.md) does it with a window: reminders,
+commands, and what became of them. The rest of this page is about the same in a terminal.
+
 ## Once
 
 [at](../commands/at.md) takes commands and does them later. Type this in a
@@ -35,7 +38,8 @@ what you want.
 
 ## What became of it
 
-Nothing appears on the screen. What the commands write is in a file with your name:
+Nothing appears on the screen, unless a command is `notify-send --wait --stay TEXT`: that
+is a reminder. What the commands write is in a file with your name:
 
     less /var/log/cron/ada.log
 

@@ -90,6 +90,7 @@ BESIDE=(
     gameboy
     h265
     space
+    planned
     tryout
     calculator
     power
