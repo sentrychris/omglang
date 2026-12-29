@@ -508,6 +508,13 @@ UndefinedIdentError: gone_e on line 3 in FILE
 UndefinedIdentError: gone_f on line 4 in FILE
   4:16 | emit false and gone_f
        |                ^^^^^^"
+names "of a module, in what is never compiled" 'import "std/math" as math\nif false { emit math.gone_a }\nproc f() { if false { return math.gone_b(1) } }\nif false { emit [math.gone for math in []] }\n' \
+"UndefinedIdentError: math.gone_a on line 2 in FILE
+  2:22 | if false { emit math.gone_a }
+       |                      ^^^^^^
+UndefinedIdentError: math.gone_b on line 3 in FILE
+  3:35 | proc f() { if false { return math.gone_b(1) } }
+       |                                   ^^^^^^"
 names "in types, also those that nothing tests" 'proc f(x: Strng, y: [Lst]): {Dct} { return {} }\ntype Many := [Itm]\nproc g() { for n: Nmb in [] { } }\n' \
 "UndefinedIdentError: Strng on line 1 in FILE
   1:11 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
