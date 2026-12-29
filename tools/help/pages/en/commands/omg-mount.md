@@ -1,6 +1,6 @@
 # omg-mount
 
-Shows the files on a disk of Windows or Linux. Those of Windows can be changed, if you want that.
+Shows the files on a disk of Windows or Linux. On many they can be changed as well, if you want that.
 
     admin omg-mount [OPTION]... DISK [DIRECTORY]
     admin omg-mount --write DISK [DIRECTORY]
@@ -16,8 +16,9 @@ It reads NTFS, ext4, ext3, ext2, btrfs, XFS, FAT and exFAT, also on LVM and on d
 or LUKS have encrypted. For those it asks for the password or the recovery key, each time.
 In the desktop, [Files](../programs/files.md) does all this with sticks and disks by itself.
 
-- `--write`: files can be changed, on a disk with NTFS, also inside of BitLocker. If its files are there
-  already, to be read, they change over, as soon as no program uses them
+- `--write`: files can be changed, on a disk with NTFS, also inside of BitLocker, and on one with ext4,
+  ext3 or ext2. If its files are there already, to be read, they change over, as soon as no program uses
+  them
 - `--look`: only say what is on it, as JSON
 - `--list`: only show what is in a directory there
 - `--get`: copy one file from it
@@ -34,8 +35,11 @@ nothing can be changed there. Restart Windows once instead of shutting it down, 
 you click Shut down. A disk that was pulled out while something was written to it has to be checked by
 Windows first.
 
-**Writing is new.** Windows has checked many disks that were changed like this, but all of them were
-made for that. Have a copy of what is important. Before a disk is pulled out, `umount` has to have
+A disk of a Linux that was not shut down is finished with the first change, as Linux would do it. If that
+cannot be done for sure, Linux has to check it first.
+
+**Writing is new.** Windows and Linux have checked many disks that were changed like this, but all of
+them were made for that. Have a copy of what is important. Before a disk is pulled out, `umount` has to have
 ended without an error.
 
 ## Examples
