@@ -195,6 +195,9 @@ Files of the kernel
   partitions as 0, and `F_GETFL` does not show `O_LARGEFILE`, which Linux adds by itself.
 - Spectre 1 is open everywhere. AMD's processors before Zen 4 are not protected against Spectre 2
   inside the kernel; that needs help from the compiler.
+- A directory that was removed while somebody has it open has no extended attributes any more and
+  gets none (`ENOENT`); on Linux it keeps them until the last one closes it. All attributes of one
+  file have room for 512 KiB together (`ATTR_ALL_MOST`); ext4 has 4 KiB.
 - The installer flushes the disk 501 times, once for each write to `/dev/sdX`.
 - A program that an OMG program starts inherits its large stack limit. That is the language's.
 - On ARM: no clock without a system call, no USB; see [its page](handheld.md).
