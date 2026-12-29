@@ -546,7 +546,7 @@ until ! grep -q 'dialog "The account is there"' $window; do sleep 0.2; done
 say "calendars there"
 until ! grep -q 'dialog "Accounts"' $window; do sleep 0.2; done
 say "at the days"
-until_window 'dialog "New event"'
+until_window 'dialog "A new event"'
 say "new event"
 until_window 'button "lunch"'
 say "written down"
@@ -557,7 +557,7 @@ ada /bin/env HOME=/home/ada XDG_RUNTIME_DIR=/run/user/1000 OMG_OUTLINE=/tmp/said
 until_window 'button "New contact…"'
 until_said 'button "Contacts".*\[pressed\]'
 say contacts
-until_window 'dialog "New contact"'
+until_window 'dialog "A new contact"'
 say "new contact"
 until_window 'option "bob"'
 say "bob there"
