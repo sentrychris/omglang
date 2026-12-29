@@ -169,8 +169,12 @@ __asm__(
 #ifdef OMG_COROUTINES
 #ifndef _WIN32
 #include <sys/mman.h>
+/* For processors that omg_switch() is not written for. Only there: Apple's
+ * header is an error for a program that does not ask for old rules. */
 #if defined(OMG_UCONTEXT) || !(defined(__aarch64__) || defined(__x86_64__) && !defined(__ILP32__))
-#include <ucontext.h>     /* for processors that omg_switch() is not written for */
+#undef OMG_UCONTEXT
+#define OMG_UCONTEXT 1
+#include <ucontext.h>
 #endif
 #endif
 #ifndef __has_feature
@@ -1276,9 +1280,7 @@ static void omg_give_back(OmgBlock *b) {
 typedef struct OmgSpot {        /* where somebody left a stack */
 #if defined(_WIN32)
     LPVOID fiber;
-#elif defined(OMG_UCONTEXT) || !(defined(__aarch64__) || defined(__x86_64__) && !defined(__ILP32__))
-#undef OMG_UCONTEXT
-#define OMG_UCONTEXT 1
+#elif defined(OMG_UCONTEXT)
     ucontext_t at;
 #else
     void *sp;
