@@ -137,6 +137,10 @@ programs. The maintainer decides whether and when.
   The suite `kept` runs them with the toolchain of today. Whatever comes out differently has to stand in
   a list beside them with the reason, and that list is what the changelog says about breaking programs.
   A release adds its own.
+- **So do the names.** `tests/kept/names.txt` lists the options, the builtins, the kinds of errors and what is public
+  in `std/`, with parameters, defaults and types, as the last version had them. The same suite fails when one is gone or
+  would refuse a call that it took. From the version on that has arguments with names
+  ([86](README.md)), another name of a parameter counts too.
 
 ## Why not something else
 
