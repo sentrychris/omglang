@@ -1,0 +1,432 @@
+;;;omg
+
+# tools/sheet/xlsx_rules.omg
+#
+# Looks that depend on values (rules.omg) in .xlsx files. Excel has them in two places: a list
+# that it always had, and an extension ("x14") for what came in 2010, such as cells of other
+# sheets, bars with an axis and more pictures. Bars are in both, and share an id.
+
+import "std/str" as str
+import "../lib/xml.omg" as xml
+import "formula.omg" as formula
+import "loading.omg" as loading
+import "looks.omg" as looks
+import "rules.omg" as rules
+import "values.omg" as v
+
+alloc OPS := {equal: "=", notEqual: "<>", lessThan: "<", lessThanOrEqual: "<=", greaterThan: ">", greaterThanOrEqual: ">=", between: "between", notBetween: "outside"}
+alloc TEXTS := {containsText: "has", notContainsText: "has not", beginsWith: "begins", endsWith: "ends"}
+alloc PLAIN := {containsBlanks: "empty", notContainsBlanks: "filled", containsErrors: "wrong", notContainsErrors: "right", duplicateValues: "often", uniqueValues: "once"}
+alloc WHEN := {yesterday: "yesterday", today: "today", tomorrow: "tomorrow", last7Days: "last 7 days", lastWeek: "last week", thisWeek: "this week", nextWeek: "next week", lastMonth: "last month", thisMonth: "this month", nextMonth: "next month"}
+alloc POINTS := {min: "least", max: "most", num: "number", percent: "percent", percentile: "part", formula: "formula", autoMin: "auto", autoMax: "auto"}
+# Pictures that only the extension has, and those that Excel does not know at all: what comes nearest.
+alloc NEW_SETS := ["3Stars", "3Triangles", "5Boxes"]
+alloc NOT_THERE := {"3Smilies": "3Symbols2", "3ColorSmilies": "3Symbols"}
+
+# What such a file cannot say about rules: names of strange.omg.
+proc lost(list) {
+    for rule in list {
+        if rule.kind != "icons" { continue }
+        if has_key(NOT_THERE, rule.set) { return ["details"] }
+        if rules.has(rule, "own") { for k in rule.own { if k != none and has_key(NOT_THERE, k[0]) { return ["details"] } } }
+    }
+    return []
+}
+proc turned(d) {
+    alloc out := {}
+    for k, x in d { if not has_key(out, x) { out[x] := k } }
+    return out
+}
+proc note(e, name, other) { return has_key(e.notes, name) ? e.notes[name] : other }
+proc yes(e, name, other) {
+    alloc s := note(e, name, "")
+    return s == "" ? other : s == "1" or s == "true"
+}
+proc pick(d, key, other) { return has_key(d, key) ? d[key] : other }
+
+# --- reading ----------------------------------------------------------------------------------------
+
+# For one sheet. `file` is the Reading of xlsx.omg.
+class Reading {
+    proc init(file, way) {
+        self.file := file
+        self.way := way
+        self.found := []                 # [priority, rule], as they come
+        self.ids := {}                   # of bars: id -> its number in there
+    }
+    proc areas(s) {
+        alloc out := []
+        for part in str.split(str.trim(s), " ") {
+            alloc a := v.read_area(part)
+            if a != none { append(out, a) }
+        }
+        return out
+    }
+    # A list of the element conditionalFormatting, in one form or the other.
+    proc take(e, more) {
+        alloc at := more ? xml.one(e, "xm:sqref") : none
+        alloc areas := self.areas(more ? (at == none ? "" : at.text) : note(e, "sqref", ""))
+        if length(areas) == 0 { return none }
+        for r in xml.all(e, more ? "x14:cfRule" : "cfRule") {
+            alloc id := note(r, "id", "")
+            if more and has_key(self.ids, id) {
+                self.better(self.ids[id], r)
+                continue
+            }
+            alloc rule := none
+            try { rule := self.rule(r, areas, more) } except _: FormulaError { }
+            if rule == none {
+                self.file.lost("conditions")
+                continue
+            }
+            alloc link := more ? none : self.link(r)
+            if link != none { self.ids[link] := length(self.found) }
+            append(self.found, [loading.number_in(note(r, "priority", ""), 1.0e9), rule])
+        }
+        return none
+    }
+    # The id that the other half of it has.
+    proc link(r) {
+        for ext in xml.all(xml.one(r, "extLst"), "ext") {
+            alloc id := xml.one(ext, "x14:id")
+            if id != none { return str.trim(id.text) }
+        }
+        return none
+    }
+    proc better(at, r) {
+        alloc bars := xml.one(r, "x14:dataBar")
+        alloc [_, rule] := self.found[at]
+        if bars == none or rule.kind != "bars" { return none }
+        alloc new := {**rule}
+        try { self.bars(new, bars, "x14:") } except _: FormulaError { return self.file.lost("conditions") }
+        self.found[at][1] := new
+        return none
+    }
+    # All of them, the most important one first.
+    proc done() {
+        alloc list := [x[1] for x in self.found]
+        alloc by := [x[0] for x in self.found]
+        # few, and nearly in order
+        for i in 1..length(list) {
+            alloc k := i
+            loop k > 0 and by[k - 1] > by[k] {
+                alloc [n, one] := [by[k], list[k]]
+                by[k] := by[k - 1]
+                list[k] := list[k - 1]
+                by[k - 1] := n
+                list[k - 1] := one
+                k -= 1
+            }
+        }
+        return list
+    }
+
+    proc tree(s, areas) {
+        alloc [r, c] := rules.first({areas: areas})
+        s := str.trim(s)
+        return formula.parse(str.starts_with(s, "=") ? s[1:] : s, r, c, self.way)
+    }
+    proc rule(e, areas, more) {
+        alloc kind := note(e, "type", "")
+        alloc x := more ? "x14:" : ""
+        alloc rule := {areas: areas, look: self.look(e, more), stop: yes(e, "stopIfTrue", false)}
+        alloc texts := [f.text for f in xml.all(e, more ? "xm:f" : "formula")]
+        proc wanted(n) { return length(texts) >= n }
+        if kind == "cellIs" {
+            alloc op := note(e, "operator", "")
+            if has_key(TEXTS, op) { kind := op } else {
+                if not has_key(OPS, op) or not wanted(op in ["between", "notBetween"] ? 2 : 1) { return none }
+                return {**rule, kind: "is", op: OPS[op], a: self.tree(texts[0], areas), b: wanted(2) ? self.tree(texts[1], areas) : none}
+            }
+        }
+        if has_key(TEXTS, kind) {
+            alloc text := note(e, "text", none)
+            alloc a := none
+            if more and wanted(2) { a := self.tree(texts[1], areas) } elif wanted(1) { a := text_in(self.tree(texts[0], areas), TEXTS[kind]) }
+            if a == none and text != none { a := [formula.WORD, text] }
+            if a != none { return {**rule, kind: "text", op: TEXTS[kind], a: a} }
+            return wanted(1) ? {**rule, kind: "formula", a: self.tree(texts[0], areas)} : none
+        }
+        if has_key(PLAIN, kind) { return {**rule, kind: PLAIN[kind]} }
+        match kind {
+            case "expression" { return wanted(1) ? rules.known({**rule, kind: "formula", a: self.tree(texts[0], areas)}) : none }
+            case "top10" { return {**rule, kind: "top", n: int(loading.number_in(note(e, "rank", ""), 10.0)), percent: yes(e, "percent", false), bottom: yes(e, "bottom", false)} }
+            case "aboveAverage" { return {**rule, kind: "average", below: not yes(e, "aboveAverage", true), equal: yes(e, "equalAverage", false), away: int(loading.number_in(note(e, "stdDev", ""), 0.0))} }
+            case "timePeriod" {
+                alloc when := note(e, "timePeriod", "")
+                return has_key(WHEN, when) ? {**rule, kind: "date", when: WHEN[when]} : none
+            }
+            case "colorScale" {
+                alloc s := xml.one(e, x + "colorScale")
+                alloc points := [self.point(p, areas, x) for p in xml.all(s, x + "cfvo")]
+                alloc colors := [self.file.color(k) for k in xml.all(s, x + "color")]
+                if length(points) < 2 or length(points) != length(colors) { return none }
+                for i, p in points { points[i] := {**p, color: colors[i] ?? 0} }
+                return {**rule, kind: "scale", points: points}
+            }
+            case "dataBar" {
+                alloc s := xml.one(e, x + "dataBar")
+                if s == none { return none }
+                # as they were before the extension
+                alloc new := {**rule, kind: "bars", from: {what: "least", a: none, over: false}, to: {what: "most", a: none, over: false}, color: 0x638EC6, below: none, line: none, line_below: none,
+                    axis: "none", axis_color: 0, gradient: true, shortest: 10, longest: 90, way: "", hides: false}
+                self.bars(new, s, x)
+                return new
+            }
+            case "iconSet" {
+                alloc s := xml.one(e, x + "iconSet")
+                if s == none { return none }
+                alloc set := note(s, "iconSet", "3TrafficLights1")
+                alloc points := [self.point(p, areas, x) for p in xml.all(s, x + "cfvo")]
+                alloc own := none
+                if yes(s, "custom", false) { own := [note(k, "iconSet", "") == "NoIcons" ? none : [note(k, "iconSet", ""), int(loading.number_in(note(k, "iconId", ""), 0.0))] for k in xml.all(s, x + "cfIcon")] }
+                if length(points) < 2 or (own == none ? not has_key(rules.SETS, set) or rules.SETS[set] != length(points) : length(own) != length(points)) { return none }
+                for i in own ?? [] { if i != none and (not has_key(rules.SETS, i[0]) or i[1] >= rules.SETS[i[0]]) { return none } }
+                return {**rule, kind: "icons", set: has_key(rules.SETS, set) ? set : "3Arrows", points: points, turned: yes(s, "reverse", false), hides: not yes(s, "showValue", true), own: own}
+            }
+        }
+        return none
+    }
+    proc point(p, areas, x) {
+        alloc what := note(p, "type", "")
+        if not has_key(POINTS, what) { what := "num" }
+        alloc f := xml.one(p, "xm:f")
+        alloc said := f != none ? f.text : note(p, "val", "")
+        alloc a := none
+        if not (what in ["min", "max", "autoMin", "autoMax"]) {
+            alloc n := v.reads[0](said)
+            a := n != none ? [formula.NUMBER, n] : (str.trim(said) == "" ? [formula.NUMBER, 0.0] : self.tree(said, areas))
+        }
+        return {what: POINTS[what], a: a, over: not yes(p, "gte", true)}
+    }
+    # What an element about bars says goes into `rule`.
+    proc bars(rule, s, x) {
+        alloc points := [self.point(p, rule.areas, x) for p in xml.all(s, x + "cfvo")]
+        if length(points) == 2 {
+            # the old half says "min" where the new one has to say what is meant
+            rule.from := points[0]
+            rule.to := points[1]
+        }
+        proc color(name, other) { return self.file.color(xml.one(s, x + name)) ?? other }
+        rule.hides := not yes(s, "showValue", not rule.hides)
+        rule.color := color("color", color("fillColor", rule.color))
+        rule.shortest := int(loading.number_in(note(s, "minLength", ""), 10.0))
+        rule.longest := int(loading.number_in(note(s, "maxLength", ""), 90.0))
+        if x == "" { return none }
+        rule.gradient := yes(s, "gradient", true)
+        rule.axis := pick({middle: "middle", "none": "none"}, note(s, "axisPosition", ""), "auto")
+        rule.axis_color := color("axisColor", 0)
+        rule.way := pick({leftToRight: "right", rightToLeft: "left"}, note(s, "direction", ""), "")
+        rule.below := yes(s, "negativeBarColorSameAsPositive", false) ? none : color("negativeFillColor", 0xFF0000)
+        rule.line := yes(s, "border", false) ? color("borderColor", rule.color) : none
+        rule.line_below := rule.line == none or yes(s, "negativeBarBorderColorSameAsPositive", true) ? none : color("negativeBorderColor", rule.below ?? rule.color)
+        return none
+    }
+
+    # --- what cells get ---
+
+    # Differences are kept beside the looks of cells, or in the rule itself.
+    proc look(e, more) {
+        alloc d := none
+        if more { d := xml.one(e, "x14:dxf") } else {
+            alloc k := int(loading.number_in(note(e, "dxfId", ""), -1.0))
+            if k >= 0 and k < length(self.file.changes) { d := self.file.changes[k] }
+        }
+        return d == none ? {} : self.file.change(d)
+    }
+}
+
+# What somebody looks for in the formula that says the same as "contains x": the tree of x, or none.
+proc text_in(t, op) {
+    alloc out := [none]
+    if op == "begins" or op == "ends" {
+        if t[0] == formula.EQUAL { return is_plain(t[2]) ? t[2] : none }
+        return none
+    }
+    formula.each(t, proc(x) { if x[0] == formula.CALL and formula.entries[x[1]][0] == "SEARCH" and length(x[2]) == 2 and is_plain(x[2][0]) { out[0] := x[2][0] } })
+    return out[0]
+}
+proc is_plain(t) { return t[0] in [formula.WORD, formula.NUMBER, formula.CELL, formula.NAMED] }
+
+# --- writing ------------------------------------------------------------------------------------------
+
+alloc OP_NAMES := turned(OPS)
+alloc TEXT_NAMES := turned(TEXTS)
+alloc PLAIN_NAMES := turned(PLAIN)
+alloc WHEN_NAMES := turned(WHEN)
+alloc POINT_NAMES := {least: "min", most: "max", number: "num", percent: "percent", part: "percentile", formula: "formula"}
+
+# The formulas that say the same for programs that do not know the kind. {} is the cell.
+alloc SAME := {
+    "has": "NOT(ISERROR(SEARCH([],{})))", "has not": "ISERROR(SEARCH([],{}))", "begins": "LEFT({},LEN([]))=[]", "ends": "RIGHT({},LEN([]))=[]",
+    "empty": "LEN(TRIM({}))=0", "filled": "LEN(TRIM({}))>0", "wrong": "ISERROR({})", "right": "NOT(ISERROR({}))",
+    "yesterday": "FLOOR({},1)=TODAY()-1", "today": "FLOOR({},1)=TODAY()", "tomorrow": "FLOOR({},1)=TODAY()+1", "last 7 days": "AND(TODAY()-FLOOR({},1)<=6,FLOOR({},1)<=TODAY())",
+    "last week": "AND(TODAY()-ROUNDDOWN({},0)>=(WEEKDAY(TODAY())),TODAY()-ROUNDDOWN({},0)<(WEEKDAY(TODAY())+7))",
+    "this week": "AND(TODAY()-ROUNDDOWN({},0)<=WEEKDAY(TODAY())-1,ROUNDDOWN({},0)-TODAY()<=7-WEEKDAY(TODAY()))",
+    "next week": "AND(ROUNDDOWN({},0)-TODAY()>(7-WEEKDAY(TODAY())),ROUNDDOWN({},0)-TODAY()<=(14-WEEKDAY(TODAY())))",
+    "last month": "AND(MONTH({})=MONTH(EDATE(TODAY(),0-1)),YEAR({})=YEAR(EDATE(TODAY(),0-1)))", "this month": "AND(MONTH({})=MONTH(TODAY()),YEAR({})=YEAR(TODAY()))",
+    "next month": "AND(MONTH({})=MONTH(EDATE(TODAY(),0+1)),YEAR({})=YEAR(EDATE(TODAY(),0+1)))",
+    "last year": "YEAR({})=YEAR(TODAY())-1", "this year": "YEAR({})=YEAR(TODAY())", "next year": "YEAR({})=YEAR(TODAY())+1"
+}
+proc same(what, cell, text := "") { return str.replace_all(str.replace_all(SAME[what], "[]", text), "{}", cell) }
+
+# For one sheet. `file` is the Writing of xlsx_out.omg, `number` counts the ids in the book.
+class Writing {
+    proc init(file, way, number) {
+        self.file := file
+        self.way := way
+        self.number := number
+        self.more := []                  # what goes into the extension
+    }
+    proc write(x, list) {
+        for i, rule in list {
+            alloc where := list_join([v.area_name(a[0], a[1], a[2], a[3]) for a in rule.areas], " ")
+            alloc cell := rules.first(rule)
+            if is_new(rule) {
+                append(self.more, [where, self.rule(rule, cell, i + 1, "x14:", self.id())])
+                continue
+            }
+            alloc id := rule.kind == "bars" ? self.id() : ""
+            x.raw(f"<conditionalFormatting sqref=\"{where}\">{self.rule(rule, cell, i + 1, "", id)}</conditionalFormatting>")
+            if rule.kind == "bars" { append(self.more, [where, self.rule(rule, cell, 0, "x14:", id)]) }
+        }
+        return none
+    }
+    # The end of the sheet: what only the extension can say.
+    proc extension() {
+        if length(self.more) == 0 { return "" }
+        alloc out := ["<extLst><ext xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\" uri=\"{78C0D931-6437-407d-A8EE-F0AAD7539E65}\"><x14:conditionalFormattings>"]
+        for [where, rule] in self.more { append(out, f"<x14:conditionalFormatting xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\">{rule}<xm:sqref>{where}</xm:sqref></x14:conditionalFormatting>") }
+        append(out, "</x14:conditionalFormattings></ext></extLst>")
+        return list_join(out, "")
+    }
+    proc id() {
+        self.number[0] += 1
+        return "{" + f"{self.number[0]:08X}" + "-0A5E-4C1D-9B2F-3D6E8A7C5B10}"
+    }
+
+    proc rule(rule, cell, priority, x, id) {
+        alloc notes := {type: "", priority: priority > 0 ? priority : none, dxfId: none, stopIfTrue: has(rule, "stop") ? 1 : none}
+        if x != "" { notes["id"] := id }
+        alloc name := v.cell_name(cell[0], cell[1])
+        proc text(t) { return formula.print(t, cell[0], cell[1], self.way) }
+        alloc formulas := []
+        alloc inside := ""
+        match rule.kind {
+            case "is" {
+                notes.type := "cellIs"
+                notes["operator"] := OP_NAMES[rule.op]
+                formulas := rule.b == none ? [text(rule.a)] : [text(rule.a), text(rule.b)]
+            }
+            case "formula" {
+                notes.type := "expression"
+                formulas := [text(rule.a)]
+            }
+            case "text" {
+                formulas := [same(rule.op, name, text(rule.a))]
+                if rule.a[0] == formula.WORD or x != "" {
+                    notes.type := TEXT_NAMES[rule.op]
+                    notes["operator"] := rule.op == "has not" ? "notContains" : TEXT_NAMES[rule.op]
+                    if x == "" { notes["text"] := rule.a[1] } else { append(formulas, text(rule.a)) }
+                } else { notes.type := "expression" }
+            }
+            case "empty", "filled", "wrong", "right" {
+                notes.type := PLAIN_NAMES[rule.kind]
+                formulas := [same(rule.kind, name)]
+            }
+            case "often", "once" { notes.type := PLAIN_NAMES[rule.kind] }
+            case "date" {
+                notes.type := has_key(WHEN_NAMES, rule.when) ? "timePeriod" : "expression"
+                if has_key(WHEN_NAMES, rule.when) { notes["timePeriod"] := WHEN_NAMES[rule.when] }
+                formulas := [same(rule.when, name)]
+            }
+            case "top" {
+                notes.type := "top10"
+                notes["rank"] := rule.n
+                notes["percent"] := has(rule, "percent") ? 1 : none
+                notes["bottom"] := has(rule, "bottom") ? 1 : none
+            }
+            case "average" {
+                notes.type := "aboveAverage"
+                notes["aboveAverage"] := has(rule, "below") ? 0 : none
+                notes["equalAverage"] := has(rule, "equal") ? 1 : none
+                notes["stdDev"] := rule.away > 0 ? rule.away : none
+            }
+            case "scale" {
+                notes.type := "colorScale"
+                inside := f"<{x}colorScale>{list_join([self.point(p, i, cell, x) for i, p in rule.points], "")}{list_join([self.file.color(x + "color", p2.color) for p2 in rule.points], "")}</{x}colorScale>"
+            }
+            case "bars" {
+                notes.type := "dataBar"
+                inside := self.bars(rule, cell, x)
+                if x == "" { inside += "<extLst><ext xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\" uri=\"{B025F937-C7B1-47D3-B67F-A62EFF666E3E}\"><x14:id>" + id + "</x14:id></ext></extLst>" }
+            }
+            case "icons" {
+                notes.type := "iconSet"
+                alloc set := rule.set
+                if has_key(NOT_THERE, set) { set := NOT_THERE[set] }
+                inside := f"<{x}iconSet" + xml.written({iconSet: set, showValue: has(rule, "hides") ? 0 : none, reverse: has(rule, "turned") ? 1 : none, custom: has(rule, "own") ? 1 : none}) + ">" + list_join([self.point(p3, i3, cell, x) for i3, p3 in rule.points], "")
+                if has(rule, "own") { for k in rule.own { inside += k == none ? "<x14:cfIcon iconSet=\"NoIcons\" iconId=\"0\"/>" : f"<x14:cfIcon iconSet=\"{has_key(NOT_THERE, k[0]) ? NOT_THERE[k[0]] : k[0]}\" iconId=\"{k[1]}\"/>" } }
+                inside += f"</{x}iconSet>"
+            }
+        }
+        alloc paints := rule.kind in rules.PAINTS
+        if paints { notes.stopIfTrue := none }
+        if x == "" and not paints { notes.dxfId := self.file.change(change(self.file, rule.look, "dxf")) }
+        alloc leaf := x == "" ? "formula" : "xm:f"
+        alloc out := f"<{x}cfRule{xml.written(notes)}>"
+        for f in formulas { out += f"<{leaf}>{xml.safe(f)}</{leaf}>" }
+        out += inside
+        if x != "" and not paints { out += change(self.file, rule.look, "x14:dxf") }
+        return out + f"</{x}cfRule>"
+    }
+    proc point(p, i, cell, x) {
+        alloc what := p.what == "auto" ? (x == "" ? (i == 0 ? "min" : "max") : (i == 0 ? "autoMin" : "autoMax")) : POINT_NAMES[p.what]
+        alloc notes := {type: what, gte: has(p, "over") ? 0 : none}
+        if p.a == none { return f"<{x}cfvo{xml.written(notes)}/>" }
+        alloc text := formula.print(p.a, cell[0], cell[1], self.way)
+        if x == "" { return f"<cfvo{xml.written({**notes, val: text})}/>" }
+        return f"<x14:cfvo{xml.written(notes)}><xm:f>{xml.safe(text)}</xm:f></x14:cfvo>"
+    }
+    proc bars(rule, cell, x) {
+        alloc points := self.point(rule.from, 0, cell, x) + self.point(rule.to, 1, cell, x)
+        alloc notes := {minLength: rule.shortest, maxLength: rule.longest, showValue: has(rule, "hides") ? 0 : none}
+        if x == "" { return f"<dataBar{xml.written(notes)}>{points}{self.file.color("color", rule.color)}</dataBar>" }
+        notes["border"] := rule.line != none ? 1 : none
+        notes["gradient"] := rule.gradient ? none : 0
+        notes["direction"] := rule.way == "" ? none : (rule.way == "right" ? "leftToRight" : "rightToLeft")
+        notes["negativeBarColorSameAsPositive"] := rule.below == none ? 1 : none
+        notes["negativeBarBorderColorSameAsPositive"] := rule.line_below != none ? 0 : none
+        notes["axisPosition"] := {auto: none, middle: "middle", "none": "none"}[rule.axis]
+        alloc out := f"<x14:dataBar{xml.written(notes)}>{points}"
+        if rule.line != none { out += self.file.color("x14:borderColor", rule.line) }
+        if rule.below != none { out += self.file.color("x14:negativeFillColor", rule.below) }
+        if rule.line_below != none { out += self.file.color("x14:negativeBorderColor", rule.line_below) }
+        if rule.axis != "none" { out += self.file.color("x14:axisColor", rule.axis_color) }
+        return out + "</x14:dataBar>"
+    }
+}
+proc has(d, key) { return rules.has(d, key) }
+
+# Can only the extension say it?
+proc is_new(rule) {
+    if rule.kind == "icons" and (rule.set in NEW_SETS or has(rule, "own")) { return true }
+    alloc far := [false]
+    rules.each_tree(rule, proc(t) { formula.each(t, proc(x) { if (x[0] == formula.CELL or x[0] == formula.CELLS) and x[1] != formula.OWN { far[0] := true } }) })
+    return far[0]
+}
+# What is different, as an element.
+proc change(file, look, name) {
+    alloc font := ""
+    for [key, tag] in [["bold", "b"], ["italic", "i"], ["strike", "strike"]] { if has_key(look, key) { font += look[key] ? f"<{tag}/>" : f"<{tag} val=\"0\"/>" } }
+    if has_key(look, "under") { font += look.under == 2 ? "<u val=\"double\"/>" : (look.under ? "<u/>" : "<u val=\"none\"/>") }
+    if looks.has(look, "color") and look.color != none { font += file.color("color", look.color) }
+    alloc out := font == "" ? "" : f"<font>{font}</font>"
+    alloc code := looks.code_of(look)
+    if code != "" { out += file.format_of(code) }
+    if looks.has(look, "fill") and look.fill != none { out += f"<fill><patternFill patternType=\"solid\">{file.color("fgColor", look.fill)}{file.color("bgColor", look.fill)}</patternFill></fill>" }
+    alloc sides := ""
+    for side in looks.SIDES { if looks.has(look, side) and look[side] != none { sides += file.side(side, look[side]) } }
+    if sides != "" { out += f"<border>{sides}</border>" }
+    return f"<{name}>{out}</{name}>"
+}
