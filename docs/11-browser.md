@@ -1577,7 +1577,8 @@ most, and a page counts as if it had three tenths of all memory on top (`oom_sco
 a text that is not saved is worth more than a page that can be loaded again.
 
 The largest page that we know, the [HTML standard](https://html.spec.whatwg.org/) in one piece with
-16 MB of text, takes 4.2 GB, so a computer with less than about 6 GB does not show it.
+16 MB of text, takes 2.4 GB, and 2.8 GB with its scripts. With the limits of a computer that has 4 GB it is shown,
+with those of 3 GB it is not. A long page of Wikipedia takes 220 MB.
 
 The limits hold on Linux and OMG OS. On macOS and Windows nobody can say how much a page has, and
 only the scripts have limits, those of the engine.
