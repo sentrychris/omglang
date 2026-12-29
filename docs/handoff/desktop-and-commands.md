@@ -46,6 +46,13 @@ console disk. It does not exercise account creation.
 - A widget that keeps a proc which keeps the widget is not given back before
   the next search for garbage. The shell lost 10 KB with every window that
   way: set such fields to `none` when it is taken away.
+- A picture of `tools/draw/canvas.omg` is a byte list, blue, green, red and a 0
+  for each pixel. Move rows with `bytes_copy`; a loop over pixels is ten times
+  as slow. Layers (`layer.omg`), pages of PDF documents (`tools/pdf/sheet.omg`)
+  and the browser's glass are lists of numbers 0xAARRGGBB still, because they
+  can be seen through. `canvas.of_numbers` makes a picture out of one.
+- `benchmarks/desktop/run.sh` counts the whole pictures that reach the screen
+  in a second. Run it before and after a change to that way.
 - `tools/ui/gallery` shows every widget. `ui_test FOLDER --random SEED STEPS`
   hunts for those that forget to draw themselves anew.
 - Slow work in a window runs in a second copy of the program (`--work`, or a

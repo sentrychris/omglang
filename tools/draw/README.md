@@ -145,13 +145,22 @@ around the place where it was built and the folder it was started from,
 which could be anybody's. Where it finds none it takes the system's. With `OMG_FONTS` set, `pick()` takes fonts
 from there only.
 
-## Pictures as bytes
+## What a picture is
 
-`window_draw` wants one Int for each pixel, and that is what a canvas
-holds. A screen, or a window on its way to one, is a byte list with
-blue, green, red and an unused byte for each pixel. `canvas.to_bgrx`
-copies from the one to the other, and `canvas.over_bgrx` lays a shape
-over bytes: a pointer, a shadow.
+`canvas.make(w, h)` gives a dict with `w`, `h`, `clip` and `px`: a byte
+list with blue, green, red and a 0 for each pixel, row by row from the
+top. A screen, a window of X11 and `window_draw` take the same form, so
+nothing has to be worked out on the way there, and `bytes_copy` moves
+whole rows. A program that makes pictures itself, such as a film player,
+can write into `px`.
+
+- `canvas.at(pic, x, y)` is the colour of one pixel, 0xRRGGBB.
+- `canvas.numbers(pic)` is a list with such a number for each pixel, and
+  `canvas.of_numbers(list, w, h)` a picture out of one. Both are slow, for
+  tests and for pictures that are made in another way.
+- `canvas.to_bgrx` copies a part of the picture into other bytes, and
+  `canvas.over_bgrx` lays a shape over bytes that are no canvas: a
+  pointer, a shadow.
 
 ## Drawings
 
@@ -185,8 +194,8 @@ through 150 million pixels, and keeps what is there by then.
 ## Speed
 
 Built, on one core of a shared cloud machine (December 2026): about
-30,000 lines of 54 letters a second into a canvas, and 5 to 7 ms to copy
-1000 x 800 pixels to bytes. A line of Arabic as long takes half a
+30,000 lines of 54 letters a second into a canvas, and 0.4 ms for one
+colour over all of 1920 x 1080 pixels. A line of Arabic as long takes half a
 millisecond the first time, one of Hindi 1 and one of Burmese 2, and as
 little as a Latin one after that, because the last 300 lines of each font
 are kept.
