@@ -71,9 +71,9 @@ import "std/list" as list
 proc last_letter(word) { return word[-1] }
 
 alloc words := ["pear", "fig", "banana"]
-emit list.sort_on(words, last_letter)                       # [banana, fig, pear]
-emit list.sort_on(words, proc(word) { return word[1] })     # [banana, pear, fig]
-emit list.sort_on(words, length)                            # [fig, pear, banana]
+emit list.sort_on(words, last_letter)                       # ["banana", "fig", "pear"]
+emit list.sort_on(words, proc(word) { return word[1] })     # ["banana", "pear", "fig"]
+emit list.sort_on(words, length)                            # ["fig", "pear", "banana"]
 ```
 
 The second one has no name, because it is used only here. The third is a builtin: its name

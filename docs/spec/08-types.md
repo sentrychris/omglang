@@ -66,7 +66,7 @@ x := none                       # TypeError
 ```omg
 ;;;omg
 alloc xs: [Int] := ["not tested"]
-emit xs                         # [not tested]
+emit xs                         # ["not tested"]
 xs := {}                        # TypeError
 ```
 
