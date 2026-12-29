@@ -1,0 +1,237 @@
+;;;omg
+
+# tools/lsp/rpc.omg
+#
+# Messages of the Language Server Protocol: JSON-RPC 2.0, each with a line in
+# front that says how many bytes it has.
+#
+#     Content-Length: 52\r\n\r\n{"jsonrpc":"2.0","method":"initialized","params":{}}
+#
+# And the addresses of files, which are URIs there (file:///home/ada/a.omg).
+
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "lexer.omg" as lexer
+
+# Codes of errors, as the protocol has them.
+alloc UNREADABLE := -32700
+alloc INVALID := -32600
+alloc UNKNOWN_METHOD := -32601
+alloc INVALID_PARAMS := -32602
+alloc FAILED := -32603
+alloc NOT_STARTED := -32002
+alloc CANCELLED := -32800
+
+alloc MOST := 256 << 20         # bytes of one message; nobody means more than that
+alloc AT_ONCE := 1 << 20
+
+alloc START := string_bytes("content-length:")
+
+# Where a message comes in and goes out. `input` and `output` are handles.
+class Wire {
+    alloc open := true
+    proc init(input: Int, output: Int) {
+        self.input := input
+        self.output := output
+        self.pieces := []           # what has come in and has not been read
+        self.held := 0              # how many bytes that is
+        self.need := 1              # so many are needed before it is worth a look
+        self.bad := 0               # bytes that belonged to no message
+    }
+
+    # Wait up to `ms` for something to come in (-1: for as long as it takes), and take it.
+    proc fill(ms: Int): Bool {
+        if not self.open or length(tcp_poll([self.input], [], ms)[0]) == 0 { return false }
+        self.take()
+        return true
+    }
+    proc take() {
+        alloc some := bytes_repeat(0, 0)
+        try { some := tcp_read(self.input, AT_ONCE) } except e { }
+        if length(some) == 0 {
+            self.open := false
+        } else {
+            append(self.pieces, some)
+            self.held += length(some)
+        }
+    }
+
+    # The bytes of the next message, or none if it is not all there yet.
+    proc next(): Bytes? {
+        loop self.held >= self.need and self.held > 0 {
+            alloc b: Bytes := length(self.pieces) == 1 ? self.pieces[0] : joined(self.pieces, self.held)
+            self.pieces := [b]
+            alloc at := 0
+            alloc size := -1
+            # The lines in front, up to an empty one.
+            loop true {
+                alloc end := at
+                loop end < length(b) and b[end] != 10 { end += 1 }
+                if end >= length(b) {
+                    at := -1
+                    break
+                }
+                alloc stop := end > at and b[end - 1] == 13 ? end - 1 : end
+                if stop == at {
+                    at := end + 1
+                    # An empty line before anything else means nothing.
+                    if size >= 0 { break }
+                    self.drop(b, at)
+                    return self.next()
+                }
+                if says_length(b, at, stop) { size := number_in(b, at + length(START), stop) }
+                at := end + 1
+            }
+            if at < 0 {
+                # Half a line. If that goes on for long it is none of ours.
+                if length(b) > 65536 {
+                    self.bad += length(b)
+                    self.drop(b, length(b))
+                } else { self.need := length(b) + 1 }
+                return none
+            }
+            if size > MOST {
+                self.open := false
+                return none
+            }
+            if length(b) - at < size {
+                self.need := at + size
+                return none
+            }
+            alloc out := to_bytes(b[at:at + size])
+            self.drop(b, at + size)
+            return out
+        }
+        return none
+    }
+    proc drop(b: Bytes, count: Int) {
+        alloc rest := to_bytes(b[count:])
+        self.pieces := length(rest) > 0 ? [rest] : []
+        self.held := length(rest)
+        self.need := 1
+    }
+
+    proc send(text: String) {
+        alloc b := string_bytes(text)
+        # If nobody reads it any more, the program ends as at the end of its input.
+        try { write_all(self.output, to_bytes(string_bytes(f"Content-Length: {length(b)}\r\n\r\n") + b)) } except e { self.open := false }
+    }
+    proc answer(id, result) { self.answer_with(id, json.stringify(result)) }
+    # The same with a result that is JSON already.
+    proc answer_with(id, text: String) { self.send(f"{{\"jsonrpc\":\"2.0\",\"id\":{json.stringify(id)},\"result\":{text}}}") }
+    proc refuse(id, code: Int, message: String) { self.send(json.stringify({jsonrpc: "2.0", id: id, error: {code: code, message: message}})) }
+    proc notify(method: String, params) { self.send(json.stringify({jsonrpc: "2.0", method: method, params: params})) }
+    proc ask(id, method: String, params) { self.send(json.stringify({jsonrpc: "2.0", id: id, method: method, params: params})) }
+}
+
+# To a pipe, a socket or a file, all of it.
+proc write_all(to: Int, b: Bytes) {
+    alloc done := 0
+    loop done < length(b) {
+        alloc n := tcp_write(to, b, done)
+        if n == 0 { tcp_poll([], [to], 1000) }
+        done += n
+    }
+}
+proc joined(pieces: List, size: Int): Bytes {
+    alloc out := bytes_repeat(0, size)
+    alloc at := 0
+    for p in pieces {
+        bytes_copy(p, 0, out, at, length(p))
+        at += length(p)
+    }
+    return out
+}
+proc says_length(b: Bytes, from: Int, to: Int): Bool {
+    if to - from <= length(START) { return false }
+    for i, c in START {
+        alloc d := b[from + i]
+        if d >= 65 and d <= 90 { d += 32 }
+        if c != d { return false }
+    }
+    return true
+}
+proc number_in(b: Bytes, from: Int, to: Int): Int {
+    alloc out := 0
+    alloc any := false
+    for i in from..to {
+        if lexer.is_digit(b[i]) {
+            out := out * 10 + b[i] - 48
+            any := true
+            if out > MOST { return MOST + 1 }
+        } elif b[i] != 32 and b[i] != 9 { return -1 }
+    }
+    return any ? out : -1
+}
+
+# What a message says, or none if it is no JSON.
+proc parsed(b: Bytes) {
+    try { return json.parse(bytes_to_string(b)) } except e { }
+    # Half of a pair of UTF-16 is no character, but an editor can have one. Its
+    # text has to be known all the same: another character stands in for it.
+    try { return json.parse(bytes_to_string(whole_pairs(b))) } except e { }
+    return none
+}
+proc whole_pairs(b: Bytes): Bytes {
+    alloc out := to_bytes(b[:])
+    # Is there one of the halves at `i`, \uD8.. to \uDB.. (0) or \uDC.. to \uDF.. (4)?
+    proc half(i: Int, which: Int): Bool {
+        if i + 5 >= length(b) or b[i] != 92 or b[i + 1] != 117 or lexer.hex_value(b[i + 2]) != 13 { return false }
+        alloc second := lexer.hex_value(b[i + 3])
+        return second >= 8 + which and second < 12 + which
+    }
+    alloc i := 0
+    loop i < length(b) {
+        if b[i] != 92 { i += 1 } elif half(i, 0) and half(i + 6, 4) { i += 12 } elif half(i, 0) or half(i, 4) {
+            bytes_copy(string_bytes("fffd"), 0, out, i + 2, 4)
+            i += 6
+        } else { i += 2 }
+    }
+    return out
+}
+
+# --- addresses ---
+
+# The path in an address of a file, or the address itself if it is of something else.
+proc path_of(uri: String): String {
+    if str.to_lower(uri[:7]) != "file://" { return uri }
+    alloc rest := unescaped(uri[7:])
+    alloc letters := string_bytes(rest[:4])
+    # file:///c:/x and file:///c%3A/x are c:/x
+    if length(letters) >= 3 and letters[0] == 47 and lexer.is_alpha(letters[1]) and letters[1] != 95 and letters[2] == 58 {
+        return path.normalize(str.to_lower(rest[1]) + rest[2:])
+    }
+    # file://server/share is a folder of another computer.
+    if rest[:1] != "/" { return "//" + rest }
+    return path.normalize(rest)
+}
+proc uri_of(name: String): String {
+    if not path.is_abs(name) { return name }
+    alloc out := string_bytes(name[:2] == "//" ? "file:" : (name[0] == "/" ? "file://" : "file:///"))
+    for c in string_bytes(name) {
+        if lexer.is_alnum(c) or c == 45 or c == 46 or c == 47 or c == 126 { append(out, c) } else {
+            append(out, 37)
+            for d in string_bytes(str.to_upper(hex(256 + c)[-2:])) { append(out, d) }
+        }
+    }
+    return bytes_to_string(out)
+}
+proc unescaped(text: String): String {
+    alloc b := string_bytes(text)
+    alloc out := []
+    alloc i := 0
+    loop i < length(b) {
+        alloc high := b[i] == 37 and i + 2 < length(b) ? lexer.hex_value(b[i + 1]) : -1
+        alloc low := high >= 0 ? lexer.hex_value(b[i + 2]) : -1
+        if low >= 0 {
+            append(out, high * 16 + low)
+            i += 3
+        } else {
+            append(out, b[i])
+            i += 1
+        }
+    }
+    try { return bytes_to_string(out) } except e: ValueError { }
+    return text
+}
