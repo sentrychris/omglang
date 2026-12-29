@@ -30,7 +30,8 @@
 # as wait4() gives it, and for a program that has started another one the pid of that.
 #
 # When the debugger goes, the program that was started here ends, and one that ran already
-# goes on by itself.
+# goes on by itself: without the breakpoints and the other things that the debugger has put
+# into it. So this program remembers what was there before.
 
 alloc STR_DATA         := 32              # where the bytes of a text begin
 
@@ -59,6 +60,7 @@ alloc SYS_EXECVE       := 59
 alloc SYS_EXIT         := 60
 alloc SYS_WAIT4        := 61
 alloc SYS_KILL         := 62
+alloc SYS_MUNMAP       := 11
 alloc SYS_FCNTL        := 72
 alloc SYS_SIGACTION    := 13
 alloc SYS_PTRACE       := 101
@@ -70,7 +72,12 @@ alloc O_CLOEXEC        := 0x80000
 alloc SIGINT           := 2
 alloc SIGQUIT          := 3
 alloc SIGTRAP          := 5
+alloc SIGHUP           := 1
+alloc SIGSEGV          := 11
+alloc SIGPIPE          := 13
+alloc SIGTERM          := 15
 alloc SIGCHLD          := 17
+alloc SIGSTOP          := 19
 alloc SIGTSTP          := 20
 alloc SIGTTIN          := 21
 alloc SIGTTOU          := 22
@@ -101,6 +108,21 @@ alloc started          := 0               # is it a program that was started her
 alloc fresh            := 0               # the pid of one that has not said a word yet
 alloc memory           := -1              # its memory as a file,
 alloc memory_of        := 0               # and whose that is
+
+# What has to be undone in a program that was not started here.
+alloc INT3             := 0xCC            # what a breakpoint is
+alloc TRAP             := 0x7FFFFFFFF010  # stands on the stack for where a proc goes back to, see session.omg
+alloc AROUND           := 4096            # how far a proc that ends with a call can move that
+alloc RIP              := 16 * 8          # in the registers
+alloc RSP              := 19 * 8
+alloc PLACES           := 1048576         # a power of two
+alloc held             := 0               # its pid
+alloc planted          := 0               # a table: address, the byte that was there and 256 while a breakpoint is there
+alloc many             := 0               # how many places it has
+alloc traps            := 0               # place on the stack, what was there: two of them
+alloc traps_n          := 0
+alloc ran              := 0               # has it gone on since those were set?
+alloc last             := 0               # the signal with which it has stopped, 0 once the debugger has dealt with it
 
 proc ptrace(what, pid, at, data) { return __syscall(SYS_PTRACE, what, pid, at, data, 0, 0) }
 
@@ -161,6 +183,140 @@ proc move(call, pid, at, buf, n) {
         done += r
     }
     return done
+}
+
+# --- What was there before ---
+
+proc new_table() {
+    if planted != 0 { __syscall(SYS_MUNMAP, planted, 16 * PLACES, 0, 0, 0, 0) }
+    planted := __syscall(SYS_MMAP, 0, 16 * PLACES, 3, 0x22, -1, 0)
+    many := 0
+    traps_n := 0
+    return planted > 0 or planted < -4096
+}
+
+# Where in the table this address is, or belongs.
+proc entry_of(at) {
+    alloc i := (at ^ __lsr(at, 15)) * 40503 & PLACES - 1
+    loop __peek64(planted + 16 * i) != 0 and __peek64(planted + 16 * i) != at { i := i + 1 & PLACES - 1 }
+    return planted + 16 * i
+}
+
+# The debugger is about to write these bytes.
+proc remember(pid, at, bytes, n) {
+    if pid != held or held == 0 or at == 0 { return 0 }
+    alloc was := small + 96
+    if n == 1 {
+        alloc e := entry_of(at)
+        if __peek8(bytes) != INT3 {
+            if __peek64(e) == at { __poke64(e + 8, __peek64(e + 8) & 0xFF) }
+            return 0
+        }
+        if __peek64(e) == at and (__peek64(e + 8) & 256) != 0 { return 0 }
+        if __peek64(e) == 0 {
+            if many >= PLACES // 2 { return 0 }
+            many += 1
+        }
+        if move(SYS_PREAD, pid, at, was, 1) != 1 { return 0 }
+        __poke64(e, at)
+        __poke64(e + 8, __peek8(was) | 256)
+        return 0
+    }
+    if n == 8 and __peek64(bytes) == TRAP {
+        if ran != 0 { traps_n := 0 }
+        ran := 0
+        if traps_n < 2 and move(SYS_PREAD, pid, at, was, 8) == 8 {
+            __poke64(traps + 16 * traps_n, at)
+            __poke64(traps + 16 * traps_n + 8, __peek64(was))
+            traps_n += 1
+        }
+    }
+    return 0
+}
+
+# Everything as it was, in a program that stands. Its registers are at `regs`.
+proc undo(regs) {
+    alloc i := 0
+    loop i < PLACES and many > 0 {
+        alloc e := planted + 16 * i
+        if __peek64(e) != 0 {
+            many -= 1
+            if (__peek64(e + 8) & 256) != 0 { move(SYS_PWRITE, held, __peek64(e), e + 8, 1) }
+        }
+        i += 1
+    }
+    alloc sp := __peek64(regs + RSP)
+    if __peek64(regs + RIP) == TRAP {
+        # It has just gone back to where the debugger waited for it.
+        alloc best := 0
+        i := 0
+        loop i < traps_n {
+            alloc t := traps + 16 * i
+            if __peek64(t) < sp and (best == 0 or __peek64(t) > __peek64(best)) { best := t }
+            i += 1
+        }
+        if best != 0 { __poke64(regs + RIP, __peek64(best + 8)) }
+    }
+    # Only the first can have moved, and not as far as the second: see session.omg.
+    i := 0
+    loop i < traps_n {
+        alloc place := __peek64(traps + 16 * i)
+        alloc from := place - AROUND
+        alloc to := place + AROUND
+        if from < sp { from := sp & -8 }
+        if i == 0 and traps_n > 1 and to > __peek64(traps + 16) { to := __peek64(traps + 16) }
+        if i > 0 {
+            from := place
+            to := place + 8
+        }
+        loop from < to {
+            if move(SYS_PREAD, held, from, small + 96, 8) == 8 and __peek64(small + 96) == TRAP {
+                move(SYS_PWRITE, held, from, traps + 16 * i + 8, 8)
+            }
+            from += 8
+        }
+        i += 1
+    }
+    traps_n := 0
+    return 0
+}
+
+# The debugger has gone. A program that ran before it came goes on without it.
+proc leave() {
+    if held == 0 { return 0 }
+    alloc regs := out + HEAD
+    alloc asked := 0
+    if ptrace(PT_GETREGS, held, 0, regs) < 0 {
+        __syscall(SYS_KILL, held, SIGSTOP, 0, 0, 0, 0)
+        asked := 1
+    }
+    loop 1 {
+        if ptrace(PT_GETREGS, held, 0, regs) < 0 {
+            alloc r := __syscall(SYS_WAIT4, held, small, ALL_CHILDREN, 0, 0, 0)
+            if r == 0 - EINTR { continue }
+            if r < 0 { return 0 }
+            alloc status := __peek32(small)
+            if (status & 0xFF) != 0x7F { return 0 }     # it has ended
+            last := __lsr(status, 16) != 0 ? 0 : (status >> 8) & 0xFF
+            if ptrace(PT_GETREGS, held, 0, regs) < 0 { return 0 }
+        }
+        if last == SIGTRAP {
+            alloc e := entry_of(__peek64(regs + RIP) - 1)
+            if __peek64(e) != 0 and (__peek64(e + 8) & 256) != 0 { __poke64(regs + RIP, __peek64(regs + RIP) - 1) }
+        }
+        if last == SIGSEGV and __peek64(regs + RIP) == TRAP { last := 0 }
+        undo(regs)
+        ptrace(PT_SETREGS, held, 0, regs)
+        if last == SIGSTOP { asked := 0 }
+        if last == SIGTRAP or last == SIGSTOP or last == SIGINT { last := 0 }
+        if asked == 0 {
+            ptrace(PT_DETACH, held, 0, last)
+            return 0
+        }
+        # Our own signal is still to come.
+        ptrace(PT_CONT, held, 0, last)
+    }
+    return 0
 }
 
 # --- What the debugger wants ---
@@ -226,11 +382,21 @@ proc answer(n) {
     }
     alloc r := 0 - EIO
     if what == SET_REGISTERS and n == REGS { r := ptrace(PT_SETREGS, pid, 0, bytes) }
-    if what == WRITE { r := move(SYS_PWRITE, pid, a, bytes, n) }
-    if what == GO_ON { r := ptrace(PT_CONT, pid, 0, a) }
+    if what == WRITE {
+        remember(pid, a, bytes, n)
+        r := move(SYS_PWRITE, pid, a, bytes, n)
+    }
+    if pid == held and (what == SET_REGISTERS or what == GO_ON or what == GO_PAST or what == ONE) { last := 0 }
+    if what == GO_ON {
+        ran := 1
+        r := ptrace(PT_CONT, pid, 0, a)
+    }
     if what == GO_PAST and n == 1 { r := go_past(pid, a, __peek8(bytes)) }
     if what == SIGNAL { r := __syscall(SYS_KILL, pid, a, 0, 0, 0, 0) }
-    if what == LET_GO { r := ptrace(PT_DETACH, pid, 0, a) }
+    if what == LET_GO {
+        r := ptrace(PT_DETACH, pid, 0, a)
+        if pid == held { held := 0 }
+    }
     if what == ONE { r := one(pid) }
     return say(what, pid, r, 0, 0)
 }
@@ -272,7 +438,14 @@ proc tell_news() {
         } elif event != 0 {
             ptrace(PT_GETEVENTMSG, pid, 0, small + 8)
             more := __peek64(small + 8)
-            if event == 4 { forget_memory() }       # it has become another program
+            if event == 4 {                         # it has become another program
+                forget_memory()
+                if pid == held { new_table() }
+            }
+        }
+        if pid == held {
+            last := event != 0 ? 0 : (status >> 8) & 0xFF
+            if (status & 0xFF) != 0x7F { held := 0 }
         }
         if say(0, pid, status, more, 0) == 0 { return 0 }
     }
@@ -317,6 +490,8 @@ proc main(stack) {
             say(0, 0, err, 0, 0)
             return 1
         }
+        traps := small + 3072
+        if new_table() != 0 { held := pid }
     } else {
         pid := __syscall(SYS_FORK, 0, 0, 0, 0, 0, 0)
         if pid == 0 {
@@ -337,11 +512,18 @@ proc main(stack) {
     ignore(SIGTSTP)
     ignore(SIGTTIN)
     ignore(SIGTTOU)
-    __poke64(small, 1 << SIGCHLD - 1)
+    # It hears from the link that the debugger has gone, and has something to do then.
+    ignore(SIGPIPE)
+    alloc heard := 1 << SIGCHLD - 1
+    if held != 0 {
+        ignore(SIGHUP)
+        heard := heard | 1 << SIGTERM - 1
+    }
+    __poke64(small, heard)
     __syscall(SYS_SIGPROCMASK, 0, small, 0, 8, 0, 0)
     alloc news := __syscall(SYS_SIGNALFD, -1, small, 8, O_CLOEXEC | 0x800, 0, 0)
     if news < 0 { return 1 }
-    if tell_news() == 0 { return 0 }                # what came before there was the descriptor
+    if tell_news() == 0 { return leave() }          # what came before there was the descriptor
     loop 1 {
         alloc wait := small + 128
         __poke32(wait, link)
@@ -351,11 +533,15 @@ proc main(stack) {
         alloc r := __syscall(SYS_POLL, wait, 2, -1, 0, 0, 0)
         if r < 0 { continue }
         if __peek16(wait + 14) != 0 {
-            __syscall(SYS_READ, news, small, 1024, 0, 0, 0)
-            if tell_news() == 0 { return 0 }
+            alloc read := __syscall(SYS_READ, news, small, 1024, 0, 0, 0)
+            loop read >= 128 {
+                read -= 128
+                if __peek32(small + read) == SIGTERM { return leave() }
+            }
+            if tell_news() == 0 { return leave() }
         }
         if __peek16(wait + 6) != 0 {
-            if hear() == 0 { return 0 }
+            if hear() == 0 { return leave() }
         }
     }
     return 0

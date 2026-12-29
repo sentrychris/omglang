@@ -85,7 +85,9 @@ in memory at every line, with its kind
 parent or get leave from the system. So a program of 9 KB does that, and talks
 with the debugger through a socket: records of five words, answers in the same order, news in
 between. One question and answer take about 50 millionths of a second. When the debugger
-dies, the program that it had started ends, and one that it had only taken hold of runs on.
+dies, the program that it had started ends, and one that it had only taken hold of runs on:
+omg-trace remembers what was there before a breakpoint, and puts it back. (Only `kill -9` of
+omg-trace itself leaves them in it, and the program ends at the next one.)
 
 **Steps.** Nothing goes one instruction at a time, which would make the program a
 hundred thousand times slower. For `next` there is a breakpoint at the beginning of every

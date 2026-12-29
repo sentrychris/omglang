@@ -7,7 +7,7 @@ programs below. All of it takes about half a minute. It needs Linux on x86-64.
 | ---- | ------------ |
 | `cases/NAME.txt` | A conversation about `cases/NAME.omg`: what is typed, what the debugger says, what the program writes |
 | `cases_test.omg` | Has those conversations again and compares every line |
-| `session_test.omg` | A program that runs: stopping it, changing breakpoints two hundred times meanwhile, taking hold of one that runs already, faults, a terminal |
+| `session_test.omg` | A program that runs: stopping it, changing breakpoints two hundred times meanwhile, taking hold of one that runs already, forty that lose their debugger at any moment, faults, a terminal |
 | `dap_test.omg` | An editor: a whole session, one in a terminal, mistakes, and sessions in which requests come at random, with things missing. Each request gets one answer |
 | `programs.omg`, `random_test.omg` | Programs at random, see below |
 
