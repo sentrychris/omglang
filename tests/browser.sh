@@ -86,8 +86,7 @@ wrong: 0" \
     "$(br crypto tests/browser/rsa-edges.txt)"
 
 # 7352 questions of Project Wycheproof, made to catch the mistakes that
-# code like this is known to make. A run takes about a minute of one
-# processor, so four files are done at a time.
+# code like this is known to make. Four files are done at a time.
 br_built wycheproof
 assert_eq "the Wycheproof vectors: ciphers, key agreement, signatures" \
 "aes_cbc_pkcs5_test: 216, wrong: 0

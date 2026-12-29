@@ -35,7 +35,7 @@ assert_eq "a wrong type makes --check fail" 1 $?
 types_check() {
     "$OMG_NATIVE" --check "$1" 2>&1 | head -3 >"$TMPDIR_TEST/check-${1//\//-}"
 }
-for types_file in src/omg.omg tools/browser/browser.omg std/*.omg examples/*.omg tests/*/*_test.omg \
+for types_file in src/omg.omg tools/browser/browser.omg std/*.omg std/tls/*.omg examples/*.omg tests/*/*_test.omg \
     $(find tools -name '*.omg' -not -path 'tools/os/kernel/*' -exec grep -lE '^main\(' {} +); do
     case "$types_file" in tests/process/*) continue ;; esac
     while [ "$(jobs -rp | wc -l)" -ge "${OMG_TEST_JOBS:-4}" ]; do wait -n; done
