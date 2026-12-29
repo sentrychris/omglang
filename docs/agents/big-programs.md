@@ -808,6 +808,9 @@ the kernel a network card ([its README](../../tools/wifi/README.md),
   before anything is read, and what does not fit is dropped without a word.
 - Nothing in `lib/` waits or asks for the time except through `lib/jobs.omg`:
   the tests have a clock of their own (`tests/wifi/world.omg`).
+- The station is a program without rights (`lib/apart.omg`,
+  [ADR 50](../adr/0050-what-strangers-send-has-no-rights.md)). The service does not believe what it
+  says: whatever is new there needs a check of its form in `Front._read`.
 - "The password is wrong" may only be said when the access point has
   acknowledged our proof twice and did not go on. Frames get lost, and a
   network with a wrong password is left alone for up to ten minutes.

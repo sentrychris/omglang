@@ -48,8 +48,11 @@ Translations were not read by native speakers.
 - It works against the real hostapd (imitated air) with WPA2, WPA3 and without a password. Intel's
   cards do 802.11n since 29 December 2026, so far only with the imitated card; the MT7601U still has
   the rates of 802.11g (54 Mbit/s). Next: how fast the real 9461 is (`omg-wifi` says it, and the line
-  `after a minute` in the log), then other chips (RTL8188EU, AR9271, MT7612U), lower rights for the
-  service, OWE.
+  `after a minute` in the log), then other chips (RTL8188EU, AR9271, MT7612U), OWE.
+- What reads frames of strangers is a program without rights since the same day (`omg-wifi
+  --station`, [decision 50](../adr/0050-what-strangers-send-has-no-rights.md)). A new thing that the
+  station wants from a radio, or the keeper from the station, needs a message in `lib/apart.omg` and
+  a check of its form there. `networks.omg --apart` finds what was forgotten.
 - Heavy traffic in both directions stopped Wi-Fi for good until 29 December 2026, also in 0.2.0 and in what
   is on the first laptop: `omg-tap` waited for the service and the service for `omg-tap`. `flood` in
   `os-net` tries that.
