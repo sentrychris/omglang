@@ -1,4 +1,4 @@
-<!-- Translated from English page 400ccea1. -->
+<!-- Translated from English page a9a9cec5. -->
 
 # Instellingen
 
@@ -14,7 +14,8 @@ geluid, het netwerk en de mensen.
   aanwijzer gaat. Alleen voor een touchpad dat zegt waar de vingers zijn
 - **Datum en tijd**: wie de klok gelijkzet, servers op het netwerk of u, 24 of 12 uur, en uw
   plaats
-- **Geluid**: hoe hard, voor alles en voor elk programma dat iets afspeelt
+- **Geluid**: hoe hard, voor alles en voor elk programma dat iets afspeelt; hoe hard de
+  microfoon staat, welke het is, en welke programma’s meeluisteren
 - **Netwerk**: hoe de computer verbonden is, en de draadloze netwerken; het adres komt van de
   router, of u typt het
 - **Firewall**: wie deze computer mag bellen, en wie de laatste tijd is afgewezen. ‘Toelaten…’ maakt van een

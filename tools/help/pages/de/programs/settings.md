@@ -1,4 +1,4 @@
-<!-- Translated from English page 400ccea1. -->
+<!-- Translated from English page a9a9cec5. -->
 
 # Einstellungen
 
@@ -14,7 +14,8 @@ Ton, das Netzwerk und die Benutzer.
   schnell der Zeiger ist. Nur für eines, das sagt, wo die Finger sind
 - **Datum und Uhrzeit**: wer die Uhr stellt, Server im Netzwerk oder Sie, 24 oder 12 Stunden, und
   Ihr Ort
-- **Ton**: wie laut, für alles und für jedes Programm, das etwas abspielt
+- **Ton**: wie laut, für alles und für jedes Programm, das etwas abspielt; wie laut das
+  Mikrofon ist, welches es ist und welche Programme zuhören
 - **Netzwerk**: wie der Computer verbunden ist, und die WLAN-Netze; die Adresse kommt vom
   Router, oder Sie tippen sie ein
 - **Firewall**: wer diesen Computer anrufen darf und wer in letzter Zeit abgewiesen wurde. „Durchlassen …“
