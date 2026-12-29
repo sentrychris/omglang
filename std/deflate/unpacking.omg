@@ -1,0 +1,673 @@
+;;;omg
+
+# std/deflate/unpacking.omg: a part of std/deflate, std/gzip and std/zlib.
+# Programs import those.
+#
+# Deflate (RFC 1951) is a stream of bits: runs of bytes copied as they are, or
+# symbols under a Huffman code, each either a byte or "copy n bytes from d
+# bytes back".
+#
+#     alloc z := unpacking.Stream(room)
+#     p := unpacking.run(z, bytes, p, length(bytes))
+#
+# works on until the bytes are used up (z.how is NEED), z.out has no room left
+# (FULL), the stream has ended (DONE) or makes no sense (BAD). It can go on after
+# NEED and FULL. For that it never stops within something: a symbol that is not
+# there as a whole waits in z.bits, which has all that was read and not used. So
+# the bytes can come in any pieces, and none has to be kept or read again.
+#
+# This is where a page, a picture or a clone of a repository spends its time,
+# so it is written for the compiler: it takes the bytes eight or four at a time.
+
+alloc _LEN_BASE := [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+alloc _LEN_EXTRA := [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+alloc _DIST_BASE := [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+alloc _DIST_EXTRA := [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+alloc _ORDER := [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+# --- The tables of a code -------------------------------------------------
+
+# A code is read through a table with an entry for all that the next 10 (9 for
+# distances, 7 for the lengths of codes) bits can be. A longer code leads from
+# there to a second table for the rest of its bits. An entry has four bytes:
+# how many bits the code has, with what it is in the upper two; the number of
+# extra bits; and a number of 16 bits.
+alloc _LIT_BITS := 10
+alloc _DIST_BITS := 9
+alloc _SHORT_BITS := 7
+alloc _PLAIN := 0                      # the number is the symbol
+alloc _BASE := 1                       # the number is where a length or distance begins
+alloc _END := 2
+alloc _ON := 3                         # the number is where the second table begins, and in
+                                       # place of the extra bits is the mask for its bits
+alloc _NOTHING := 63                   # no code leads there: more bits than there can be
+
+# What the symbols mean.
+alloc _SYMBOLS := 0
+alloc _LITERALS := 1
+alloc _DISTANCES := 2
+
+# The codes that everybody knows, made when a stream has them.
+alloc _fixed_lit := to_bytes([])
+alloc _fixed_dist := to_bytes([])
+
+# The table for the code whose symbols have the lengths lens[from:from + n].
+# An empty one when the lengths make no code: too many short ones, or some that
+# lead nowhere. As in zlib, only a code with a single symbol of one bit may do that.
+proc _codes(lens: Bytes, from: Int, n: Int, bits: Int, meaning: Int, whole: Bool): Bytes {
+    alloc count := list_repeat(0, 16)
+    for i in from..from + n {
+        count[lens[i]] += 1
+    }
+    count[0] := 0
+    alloc next := list_repeat(0, 16)
+    alloc code := 0
+    alloc longest := 0
+    alloc first := 1 << bits           # the first of the entries that lead on
+    alloc open := 1                    # so many codes of this length are free
+    for len in 1..16 {
+        code := code + count[len - 1] << 1
+        next[len] := code
+        open := (open << 1) - count[len]
+        if open < 0 { return to_bytes([]) }
+        if count[len] > 0 {
+            longest := len
+            if len > bits and first == 1 << bits {
+                first := code >> len - bits
+            }
+        }
+    }
+    if whole and open > 0 and (meaning == _SYMBOLS or longest > 1) { return to_bytes([]) }
+    alloc size := 1 << bits
+    alloc more := longest > bits ? longest - bits : 0
+    alloc table := bytes_repeat(_NOTHING, (size + ((size - first) << more)) * 4)
+    for i in 0..n {
+        alloc len := lens[from + i]
+        if len == 0 {
+            continue
+        }
+        alloc c := next[len]
+        next[len] := c + 1
+        alloc kind := _PLAIN
+        alloc extra := 0
+        alloc number := i
+        if meaning == _LITERALS and i >= 256 {
+            if i == 256 {
+                kind := _END
+            } elif i < 286 {
+                kind := _BASE
+                extra := _LEN_EXTRA[i - 257]
+                number := _LEN_BASE[i - 257]
+            } else {
+                continue
+            }
+        } elif meaning == _DISTANCES {
+            if i >= 30 {
+                continue
+            }
+            kind := _BASE
+            extra := _DIST_EXTRA[i]
+            number := _DIST_BASE[i]
+        }
+        # the code arrives lowest bit first: turn it round
+        alloc r := 0
+        for k in 0..len {
+            r := r << 1 | c >> k & 1
+        }
+        alloc at := r
+        alloc step := 1 << len
+        alloc end := size
+        if len > bits {
+            alloc second := size + ((c >> len - bits) - first << more)
+            alloc link := (r & size - 1) * 4
+            table[link] := _ON << 6
+            table[link + 1] := (1 << more) - 1
+            table[link + 2] := second & 255
+            table[link + 3] := second >> 8
+            at := second + (r >> bits)
+            step := 1 << len - bits
+            end := second + (1 << more)
+        }
+        loop at < end {
+            table[at * 4] := kind << 6 | len
+            table[at * 4 + 1] := extra
+            table[at * 4 + 2] := number & 255
+            table[at * 4 + 3] := number >> 8
+            at += step
+        }
+    }
+    return table
+}
+
+# --- Unpacking ------------------------------------------------------------
+
+alloc WINDOW := 32768                  # how far back a copy can reach
+alloc BEHIND := 266                    # room behind z.out that FULL leaves: for the longest copy,
+                                       # written eight bytes at a time
+alloc _MASK := 0xFF_FFFF_FFFF_FFFF
+
+# What `how` can be.
+alloc NEED := 0
+alloc FULL := 1
+alloc DONE := 2
+alloc BAD := 3
+
+# What comes next in the stream.
+alloc _BLOCK := 0                      # the three bits that a block begins with
+alloc _SIZE := 1                       # how many bytes are copied as they are
+alloc _BYTES := 2                      # those bytes
+alloc _COUNTS := 3                     # how many lengths of codes there are
+alloc _SHORT := 4                      # the code that the lengths are written in
+alloc _LENGTHS := 5
+alloc _CODES := 6                      # symbols
+
+class Stream {
+    # `room`: how many bytes can come out before it is FULL.
+    proc init(room: Int) {
+        self.out := bytes_repeat(0, room + BEHIND)
+        self.op := 0                   # so much of `out` is written
+        self.how := NEED
+        self.bits := 0                 # what was read and not used, the lowest bit first
+        self.many := 0                 # so many bits, 55 at most. Above them can be what comes
+                                       # next: reading that again changes nothing
+        self.next := _BLOCK
+        self.last := false             # this is the last block
+        self.forgives := false         # an empty block may be written with two zeros, as in some PDF documents
+        self.left := 0                 # bytes to copy as they are, or lengths that are still to come
+        self.lit := to_bytes([])       # the codes of this block
+        self.dist := to_bytes([])
+        self.lens := to_bytes([])      # the lengths of its codes, as far as they are known
+        self.got := 0
+        self.lits := 0
+    }
+
+    # How many whole bytes were read that do not belong to the stream any more, once it is DONE.
+    proc over(): Int { return self.many >> 3 }
+    # Those bytes.
+    proc spare(): Bytes {
+        alloc out := bytes_repeat(0, self.many >> 3)
+        for i in 0..length(out) { out[i] := self.bits >> 8 * i & 255 }
+        return out
+    }
+
+    # Begin another stream, which can copy from what came out of the last one.
+    proc again() {
+        self.bits := 0
+        self.many := 0
+        self.next := _BLOCK
+        self.last := false
+        self.how := NEED
+        return none
+    }
+}
+
+# Unpack src[p:n], and return how far it was read. That is n when z.how is NEED.
+proc run(z: Stream, src: Bytes, p: Int, n: Int): Int {
+    alloc out: Bytes := z.out
+    alloc op: Int := z.op
+    alloc high := length(out) - BEHIND # with more than that there is no room for a symbol
+    alloc bb: Int := z.bits
+    alloc bn: Int := z.many
+    alloc next: Int := z.next
+    alloc how := NEED
+    loop true {
+        if next == _CODES {
+            alloc lt: Bytes := z.lit
+            alloc dt: Bytes := z.dist
+            how := FULL
+            loop op <= high {
+                # A symbol for a byte takes at most 15 bits, one for a copy 48.
+                if bn < 15 {
+                    if p + 8 <= n {
+                        bb := (bb | (src[p] | src[p + 1] << 8 | src[p + 2] << 16 | src[p + 3] << 24 | src[p + 4] << 32 | src[p + 5] << 40 | src[p + 6] << 48 | src[p + 7] << 56) << bn) & _MASK
+                        alloc whole := 55 - bn >> 3
+                        p += whole
+                        bn += whole << 3
+                    } else {
+                        loop bn < 48 and p < n {
+                            bb |= src[p] << bn
+                            bn += 8
+                            p += 1
+                        }
+                    }
+                }
+                alloc o := (bb & 1023) << 2
+                alloc e := lt[o] | lt[o + 1] << 8 | lt[o + 2] << 16 | lt[o + 3] << 24
+                if (e & 0xC0) == 0xC0 {
+                    o := (e >> 16) + (bb >> _LIT_BITS & (e >> 8 & 255)) << 2
+                    e := lt[o] | lt[o + 1] << 8 | lt[o + 2] << 16 | lt[o + 3] << 24
+                }
+                alloc eb := e & 63
+                if (e & 0xC0) == 0 {
+                    if eb > bn {
+                        how := bn < 15 ? NEED : BAD
+                        break
+                    }
+                    bb >>= eb
+                    bn -= eb
+                    out[op] := e >> 16
+                    op += 1
+                    continue
+                }
+                if bn < 48 {
+                    if p + 8 <= n {
+                        bb := (bb | (src[p] | src[p + 1] << 8 | src[p + 2] << 16 | src[p + 3] << 24 | src[p + 4] << 32 | src[p + 5] << 40 | src[p + 6] << 48 | src[p + 7] << 56) << bn) & _MASK
+                        alloc whole := 55 - bn >> 3
+                        p += whole
+                        bn += whole << 3
+                    } else {
+                        loop bn < 48 and p < n {
+                            bb |= src[p] << bn
+                            bn += 8
+                            p += 1
+                        }
+                    }
+                }
+                if eb > bn {
+                    how := NEED
+                    break
+                }
+                if (e & 0x80) != 0 {
+                    bb >>= eb
+                    bn -= eb
+                    next := _BLOCK
+                    how := NEED
+                    break
+                }
+                # when the bits do not reach, it begins again from here
+                alloc bb0 := bb
+                alloc bn0 := bn
+                bb >>= eb
+                bn -= eb
+                alloc xb := e >> 8 & 255
+                alloc len := (e >> 16) + (bb & (1 << xb) - 1)
+                bb >>= xb
+                bn -= xb
+                o := (bb & 511) << 2
+                e := dt[o] | dt[o + 1] << 8 | dt[o + 2] << 16 | dt[o + 3] << 24
+                if (e & 0xC0) == 0xC0 {
+                    o := (e >> 16) + (bb >> _DIST_BITS & (e >> 8 & 255)) << 2
+                    e := dt[o] | dt[o + 1] << 8 | dt[o + 2] << 16 | dt[o + 3] << 24
+                }
+                eb := e & 63
+                xb := e >> 8 & 255
+                if eb + xb > bn {
+                    how := eb == _NOTHING and bn >= 15 ? BAD : NEED
+                    bb := bb0
+                    bn := bn0
+                    break
+                }
+                bb >>= eb
+                alloc dist := (e >> 16) + (bb & (1 << xb) - 1)
+                bb >>= xb
+                bn -= eb + xb
+                if dist > op {
+                    how := BAD
+                    break
+                }
+                alloc from := op - dist
+                alloc stop := op + len
+                if dist < 8 {
+                    # what is repeated is shorter than eight bytes: write it until it is not
+                    alloc near := op + 8
+                    loop op < near {
+                        out[op] := out[from]
+                        op += 1
+                        from += 1
+                    }
+                    from := op - dist * (7 // dist + 1)
+                }
+                loop op < stop {
+                    alloc v := out[from] | out[from + 1] << 8 | out[from + 2] << 16 | out[from + 3] << 24 | out[from + 4] << 32 | out[from + 5] << 40 | out[from + 6] << 48 | out[from + 7] << 56
+                    out[op] := v & 255
+                    out[op + 1] := v >> 8 & 255
+                    out[op + 2] := v >> 16 & 255
+                    out[op + 3] := v >> 24 & 255
+                    out[op + 4] := v >> 32 & 255
+                    out[op + 5] := v >> 40 & 255
+                    out[op + 6] := v >> 48 & 255
+                    out[op + 7] := v >> 56 & 255
+                    op += 8
+                    from += 8
+                }
+                op := stop
+            }
+            if next == _CODES { break }
+            continue
+        }
+        if next == _BYTES {
+            alloc left: Int := z.left
+            loop bn >= 8 and left > 0 and op < high {
+                out[op] := bb & 255
+                op += 1
+                bb >>= 8
+                bn -= 8
+                left -= 1
+            }
+            alloc some := left
+            if some > n - p { some := n - p }
+            if some > high - op { some := high - op }
+            if some > 0 and bn == 0 {
+                bb := 0                # what stood above the bits that count is copied now
+                bytes_copy(src, p, out, op, some)
+                op += some
+                p += some
+                left -= some
+            }
+            z.left := left
+            if left > 0 {
+                how := op >= high ? FULL : NEED
+                break
+            }
+            next := _BLOCK
+            continue
+        }
+        # What is left is short, and takes no more than 32 bits at a time.
+        loop bn < 32 and p < n {
+            bb |= src[p] << bn
+            bn += 8
+            p += 1
+        }
+        if next == _BLOCK {
+            if z.last {
+                bb >>= bn & 7
+                bn -= bn & 7
+                how := DONE
+                break
+            }
+            if bn < 3 { break }
+            alloc kind := bb >> 1 & 3
+            if kind == 3 {
+                how := BAD
+                break
+            }
+            z.last := (bb & 1) == 1
+            bb >>= 3
+            bn -= 3
+            if kind == 0 {
+                # as they are, from the next whole byte on
+                bb >>= bn & 7
+                bn -= bn & 7
+                next := _SIZE
+            } elif kind == 1 {
+                if length(_fixed_lit) == 0 {
+                    alloc fl := bytes_repeat(8, 288)
+                    for i in 144..256 { fl[i] := 9 }
+                    for i in 256..280 { fl[i] := 7 }
+                    _fixed_lit := _codes(fl, 0, 288, _LIT_BITS, _LITERALS, false)
+                    _fixed_dist := _codes(bytes_repeat(5, 30), 0, 30, _DIST_BITS, _DISTANCES, false)
+                }
+                z.lit := _fixed_lit
+                z.dist := _fixed_dist
+                next := _CODES
+            } else { next := _COUNTS }
+        } elif next == _SIZE {
+            if bn < 32 { break }
+            alloc size := bb & 0xFFFF
+            if (bb >> 16 & 0xFFFF) != (size ^ 0xFFFF) and not (z.forgives and (bb & 0xFFFF_FFFF) == 0) {
+                how := BAD
+                break
+            }
+            bb >>= 32
+            bn -= 32
+            z.left := size
+            next := _BYTES
+        } elif next == _COUNTS {
+            if bn < 14 { break }
+            z.lits := (bb & 31) + 257
+            z.got := 0
+            z.left := (bb >> 10 & 15) + 4
+            alloc dists := (bb >> 5 & 31) + 1
+            if z.lits > 286 or dists > 30 {
+                how := BAD
+                break
+            }
+            z.lens := bytes_repeat(0, z.lits + dists)
+            z.lit := bytes_repeat(0, 19)
+            bb >>= 14
+            bn -= 14
+            next := _SHORT
+        } elif next == _SHORT {
+            loop z.got < z.left and bn >= 3 {
+                z.lit[_ORDER[z.got]] := bb & 7
+                z.got += 1
+                bb >>= 3
+                bn -= 3
+                if bn < 3 and p < n {
+                    bb |= src[p] << bn
+                    bn += 8
+                    p += 1
+                }
+            }
+            if z.got < z.left { break }
+            z.dist := _codes(z.lit, 0, 19, _SHORT_BITS, _SYMBOLS, true)
+            if length(z.dist) == 0 {
+                how := BAD
+                break
+            }
+            z.got := 0
+            next := _LENGTHS
+        } else {
+            alloc lens: Bytes := z.lens
+            alloc ct: Bytes := z.dist
+            alloc got: Int := z.got
+            alloc all := length(lens)
+            how := DONE                # with this part of it
+            loop got < all {
+                loop bn < 14 and p < n {
+                    bb |= src[p] << bn
+                    bn += 8
+                    p += 1
+                }
+                alloc o := (bb & 127) * 4
+                alloc eb := ct[o] & 63
+                alloc sym := ct[o + 2]
+                alloc xb := sym < 16 ? 0 : sym == 16 ? 2 : sym == 17 ? 3 : 7
+                if eb + xb > bn {
+                    how := NEED
+                    break
+                }
+                if sym < 16 {
+                    lens[got] := sym
+                    got += 1
+                } else {
+                    alloc times := (bb >> eb & (1 << xb) - 1) + (sym == 18 ? 11 : 3)
+                    if got + times > all or (sym == 16 and got == 0) {
+                        how := BAD
+                        break
+                    }
+                    alloc again := sym == 16 ? lens[got - 1] : 0
+                    for k in got..got + times { lens[k] := again }
+                    got += times
+                }
+                bb >>= eb + xb
+                bn -= eb + xb
+            }
+            z.got := got
+            if how != DONE { break }
+            how := NEED
+            z.lit := _codes(lens, 0, z.lits, _LIT_BITS, _LITERALS, true)
+            z.dist := _codes(lens, z.lits, all - z.lits, _DIST_BITS, _DISTANCES, true)
+            # without a code for its end a block has none
+            if length(z.lit) == 0 or length(z.dist) == 0 or lens[256] == 0 {
+                how := BAD
+                break
+            }
+            next := _CODES
+        }
+    }
+    z.op := op
+    z.bits := bb
+    z.many := bn
+    z.next := next
+    z.how := how
+    return p
+}
+
+# --- All at once, and in pieces -------------------------------------------
+
+# Room for more in z.out, after FULL: twice as much, but not for more than `most` bytes.
+# False when these are there already.
+proc grow(z: Stream, most: Int?): Bool {
+    alloc room := length(z.out) - BEHIND
+    if most != none and room >= most { return false }
+    room := room * 2 + 1024
+    if most != none and room > most { room := most }
+    alloc bigger := bytes_repeat(0, room + BEHIND)
+    bytes_copy(z.out, 0, bigger, 0, z.op)
+    z.out := bigger
+    return true
+}
+
+# The numbers in a list as a list of bytes, which most of them are already.
+proc bytes_of(b: [Int]): Bytes {
+    try { bytes_copy(b, 0, b, 0, 0) } except { return to_bytes(b) }
+    return b
+}
+
+# The whole stream that begins at src[pos]: [its Stream, where it ends]. `how` is DONE, or
+# NEED when it is cut short, BAD, or FULL when it has more than `most` bytes. `hint` is how
+# many are expected, 0 when that is not known. `forgives`: see Stream.
+proc whole(src: Bytes, pos: Int, hint: Int, most: Int?, forgives: Bool := false): List {
+    alloc there := pos < length(src) ? length(src) - pos : 0
+    # Nothing can become more than 1032 times as large, whatever a file says about itself.
+    alloc room := hint > 0 and hint >> 10 <= there ? hint : there > 0x40_0000 ? 0x100_0000 : there * 4 + 1024
+    if most != none and room > most { room := most }
+    alloc z := Stream(room)
+    z.forgives := forgives
+    alloc p := pos
+    loop true {
+        p := run(z, src, p, length(src))
+        if z.how != FULL or not grow(z, most) { return [z, p - z.over()] }
+    }
+}
+
+# What came out, when it is all there is.
+proc result(z: Stream): Bytes {
+    if z.op < length(z.out) // 2 { return z.out[:z.op] }
+    list_truncate(z.out, z.op)
+    return z.out
+}
+
+# Unpacks with a window that moves along, for streams of any length.
+#
+#     p := w.feed(bytes, p)        # as far as they go; then look at w.z.how
+#     w.flush()
+#
+# give(out, from, to) gets what came out, now and then, and all of it at the latest from
+# flush(). `out` is written to again afterwards. This one gives it to nobody: see below.
+class Window {
+    # `room`: how many bytes there are at most in the window, which are WINDOW and more.
+    # `add_sum`: one of the procs in sums.omg, or none, and `first` where the sum begins.
+    proc init(room: Int, add_sum: Proc?, first: Int) {
+        self.z := Stream(room < 1024 ? room : 1024)
+        self.room := room
+        self.add_sum := add_sum
+        self.first := first
+        self.sum := first              # of what came out, and
+        self.size := 0                 # how much that was
+        self.kept := 0                 # so much at the start of z.out was given away
+    }
+
+    proc feed(src: Bytes, p: Int): Int {
+        alloc z := self.z
+        loop true {
+            p := run(z, src, p, length(src))
+            if z.how != FULL { return p }
+            if length(z.out) - BEHIND < self.room {
+                grow(z, self.room)
+                continue
+            }
+            self.flush()
+            bytes_copy(z.out, z.op - WINDOW, z.out, 0, WINDOW)
+            z.op := WINDOW
+            self.kept := WINDOW
+        }
+    }
+
+    proc flush() {
+        alloc from := self.kept
+        alloc to := self.z.op
+        if to == from { return none }
+        self.kept := to
+        self.size += to - from
+        alloc add_sum := self.add_sum
+        if add_sum != none { self.sum := add_sum(self.sum, self.z.out, from, to) }
+        self.give(self.z.out, from, to)
+        return none
+    }
+
+    proc give(out: Bytes, from: Int, to: Int) { }
+
+    # Begin another stream that knows nothing of this one. flush() comes before it.
+    proc restart() {
+        self.z.again()
+        self.z.op := 0
+        self.kept := 0
+        self.sum := self.first
+        self.size := 0
+        return none
+    }
+}
+
+# Hands it to take(out, from, to).
+class Taking extends Window {
+    proc init(room: Int, add_sum: Proc?, first: Int, take: Proc) {
+        super.init(room, add_sum, first)
+        self.take := take
+    }
+    proc give(out: Bytes, from: Int, to: Int) {
+        self.take(out, from, to)
+        return none
+    }
+}
+
+# Keeps it until somebody asks, and stops after `most` bytes. `name` is what errors begin with.
+class Keeping extends Window {
+    proc init(add_sum: Proc?, first: Int, most: Int?, name: String) {
+        super.init(3 * WINDOW, add_sum, first)
+        self.parts := []
+        self.most := most
+        self.left := most ?? 0
+        self.name := name
+        self.wrong := ""
+    }
+    proc give(out: Bytes, from: Int, to: Int) {
+        if self.most != none {
+            if to - from > self.left { self.fail(f"more than {self.most} bytes come out of it") }
+            self.left -= to - from
+        }
+        append(self.parts, out[from:to])
+        return none
+    }
+    # What came out since the last time.
+    proc got(): Bytes {
+        alloc parts := self.parts
+        self.parts := []
+        return together(parts)
+    }
+    # There is no way on from here: every other call says the same again.
+    proc fail(text: String) {
+        self.wrong := f"{self.name}: {text}"
+        self.parts := []
+        raise("ValueError", self.wrong)
+    }
+    proc check() {
+        if self.wrong != "" { raise("ValueError", self.wrong) }
+        return none
+    }
+}
+
+# Lists of bytes as one.
+proc together(parts: List): Bytes {
+    if length(parts) == 1 { return parts[0] }
+    alloc n := 0
+    for b in parts { n += length(b) }
+    alloc out := bytes_repeat(0, n)
+    alloc at := 0
+    for b in parts {
+        bytes_copy(b, 0, out, at, length(b))
+        at += length(b)
+    }
+    return out
+}
