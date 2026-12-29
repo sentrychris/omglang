@@ -655,11 +655,12 @@ static void omg_emit_traceback(const char *fullmsg) {
 }
 
 /* === Exception handling ===================================================
- * try/except is implemented with setjmp/longjmp: each SETUP_EXCEPT
- * heap-allocates an OmgBlock, captures the current operand-stack depth,
- * setjmp's into the block's jmp_buf, and pushes the block onto a global
- * block stack. RAISE / runtime panics longjmp to the most recent block.
- * POP_BLOCK pops on clean exit.
+ * try/except is implemented with setjmp/longjmp. A proc with a `try` calls
+ * setjmp once, at its start. Each SETUP_EXCEPT puts an OmgBlock on the block
+ * stack, with the number of the `try` in its proc and the current depth of
+ * the operand stack; POP_BLOCK takes it away on clean exit. RAISE and runtime
+ * panics take the most recent block and longjmp to its proc, where a switch
+ * over the number goes on to the handler.
  *
  * longjmp leaves the C frames in between as they are, and with them what
  * their variables and temporaries own. So in a program with a `try` a proc
@@ -701,41 +702,47 @@ static Value *omg_args = NULL;          /* the arguments of the last call by val
 #define OMG_ROW_END() (omg_rows = omg_row - OMG_ROW_HEAD)
 
 typedef struct OmgBlock {
+    jmp_buf *jb;           /* of the proc with the `try` */
+    int number;            /* of the `try` in its proc, from 1 on */
     int saved_sp;
     Value *saved_rows;     /* omg_rows at try-entry */
     Value *row;            /* omg_row of the proc with the `try`, or NULL */
     int saved_frame_top;   /* depth of omg_frame_stack at try-entry */
     int saved_frame_dropped; /* omg_frame_dropped at try-entry */
-    jmp_buf jb;
 } OmgBlock;
 
-static OmgBlock **omg_block_stack = NULL;   /* as long as it has to be */
+static OmgBlock *omg_block_stack = NULL;    /* as long as it has to be */
 static int omg_block_max = 0;
 static int omg_block_top = 0;
 
 /* Heap-allocated string carrying the panic's "Display" form. The except
- * handler reads this off the stack — it's pushed there by the SETUP_EXCEPT
- * trampoline immediately after longjmp returns. */
+ * handler reads this off the stack — it's pushed there at the start of the
+ * proc, immediately after longjmp returns. */
 static Value omg_pending_error;
+static int omg_caught;                 /* the `number` of its block */
+static int omg_caught_sp;              /* and its `saved_sp` */
 
-static void omg_block_push(OmgBlock *b) {
+static void omg_block_open(jmp_buf *jb, int number, int sp, Value *row) {
     if (omg_block_top == omg_block_max) {
         int more = omg_block_max ? omg_block_max * 2 : 64;
-        OmgBlock **blocks = (OmgBlock **)realloc(omg_block_stack, (size_t)more * sizeof *blocks);
+        OmgBlock *blocks = (OmgBlock *)realloc(omg_block_stack, (size_t)more * sizeof *blocks);
         if (!blocks) { fprintf(stderr, "out of memory\n"); exit(1); }
         omg_block_stack = blocks;
         omg_block_max = more;
     }
-    b->saved_frame_dropped = omg_frame_dropped;
+    OmgBlock *b = &omg_block_stack[omg_block_top++];
+    b->jb = jb;
+    b->number = number;
+    b->saved_sp = sp;
     b->saved_rows = omg_rows;
-    omg_block_stack[omg_block_top++] = b;
+    b->row = row;
+    b->saved_frame_top = omg_frame_top;
+    b->saved_frame_dropped = omg_frame_dropped;
 }
 
-/* POP_BLOCK / handler-exit path pops the topmost block and returns the
- * pointer so the caller can free it. */
-static OmgBlock *omg_block_take(void) {
-    if (omg_block_top > 0) return omg_block_stack[--omg_block_top];
-    return NULL;
+/* POP_BLOCK: the `try` ended without an error. */
+static void omg_block_close(void) {
+    omg_block_top--;
 }
 
 /* Build "<prefix>: <msg>" as an OmgStr on the heap. */
@@ -760,7 +767,7 @@ static void omg_give_back(OmgBlock *b);
 OMG_NORETURN static void omg_throw(OmgStr *full) {
     if (omg_block_top > 0) {
         omg_pending_error = omg_str_from_obj(full);
-        OmgBlock *b = omg_block_stack[--omg_block_top];
+        OmgBlock *b = &omg_block_stack[--omg_block_top];
         omg_trail_note(full, b->saved_frame_top);
         omg_give_back(b);
         omg_again = 0;
@@ -771,7 +778,9 @@ OMG_NORETURN static void omg_throw(OmgStr *full) {
             omg_frame_top = b->saved_frame_top;
         }
         omg_frame_dropped = b->saved_frame_dropped;
-        longjmp(b->jb, 1);
+        omg_caught = b->number;
+        omg_caught_sp = b->saved_sp;
+        longjmp(*b->jb, 1);
     }
     /* Uncaught — emit a traceback if we have any source map info to
      * work with, otherwise fall back to the bare "Kind: msg" line so
@@ -11598,12 +11607,9 @@ static void omg_ffi_cb_invoke(
     memcpy(arg_kinds, slot->arg_kinds, 6);
     omg_inc(fn_keep);
 
-    OmgBlock cb_block;
-    cb_block.saved_sp = 0;
-    cb_block.row = NULL;
-    cb_block.saved_frame_top = omg_frame_top;
-    omg_block_push(&cb_block);
-    if (setjmp(cb_block.jb) != 0) {
+    jmp_buf cb_jb;
+    omg_block_open(&cb_jb, 0, 0, NULL);
+    if (setjmp(cb_jb) != 0) {
         omg_dec(fn_keep);
         if (omg_ffi_call_depth > 0) {
             if (!omg_ffi_cb_has_err) {
@@ -11617,7 +11623,7 @@ static void omg_ffi_cb_invoke(
     }
     omg_ffi_cb_exec_inner(slot_idx, fn_keep, ret_kind, argc, arg_kinds,
                           in_args, out_gp, out_f64, out_f32);
-    (void)omg_block_take();
+    omg_block_close();
     omg_dec(fn_keep);
 }
 
