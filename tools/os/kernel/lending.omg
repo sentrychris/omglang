@@ -1,0 +1,386 @@
+# tools/os/kernel/lending.omg
+#
+# Locks that lend (raw-mode x86-64). A thread that has such a lock is as urgent
+# (urgent.omg) as the most urgent one of those who wait for it. Otherwise it could happen
+# that one that has to run at once waits for one that never gets its turn, because of
+# others in between. Programs call them locks with priority inheritance: LOCK_PI and
+# what belongs to it in futex.
+#
+# The word says whose lock it is: 0, or the PID of a thread. A thread that finds a 0 there
+# writes its own into it, and the other way round, and the kernel hears nothing of it. It
+# is asked when the lock is somebody's, and by the owner when the word says that somebody
+# waits. Then it is the kernel that writes into the word who is next: the most urgent
+# one, or of those equally urgent the one that came first. So nobody can take the lock in
+# between, unlike with an ordinary futex.
+#
+# Those who wait are in the list of the word, as in futex.omg. Each knows the owner, and the
+# owner has a list of all who wait for its locks (P_LENDERS). Who waits can have locks as
+# well, for which others wait: what it is lent it lends on. They cannot wait for each
+# other in a circle. Whoever would close one gets EDEADLK instead.
+#
+# If the owner ends without giving the lock back, the next one gets it with a mark in the
+# word (FUTEX_OWNER_DIED). It writes that itself when it wakes: the word is in its memory, and
+# may not be in that of the other one.
+#
+# With WAIT_REQUEUE_PI a thread waits at an ordinary word, a condition, and says for which
+# lock it is going to ask next. CMP_REQUEUE_PI moves those who do to that lock, or gives it
+# to the first one, and none has to wake only to wait again.
+#
+# All of this is as on Linux, also which mistakes of programs are noticed. Interrupts are off
+# in all procs that say nothing else.
+
+alloc WAITS_LOCK       := 1               # Sleeper.kind: it waits for a lock that `owner` has. Of
+                                          # all who do, `beside` is the next one
+alloc WAITS_MOVE       := 2               # it waits to be moved to the lock (lock_of, lock_at)
+# Sleeper.left: 1, it has the lock, and has to write that into the word. Until then it stays in the
+# list, for others to see who has it.
+
+alloc LENDERS_CLOSED   := -1              # P_LENDERS: this thread has ended, and has no locks any more
+
+# How urgent a thread is follows from what it asked for, and from who waits for its locks. If
+# that is new, it has another place where it waits itself, and lends something else there.
+proc lending_look(t) {
+    loop t != 0 {
+        alloc slot := __peek64(t + P_SLOT)
+        alloc urgent := __peek64(sched_slot_ptr(slot) + TASK_OWN)
+        alloc z := Sleeper(__peek64(t + P_LENDERS))
+        if z == LENDERS_CLOSED { z := 0 }
+        loop z != 0 {
+            urgent := max2(urgent, urgent_of(__peek64(z.who + P_SLOT)))
+            z := z.beside
+        }
+        if urgent == urgent_of(slot) { return 0 }
+        urgent_become(slot, urgent)
+        z := t + P_SLEEPER
+        t := lock_owner(z)
+        if t != 0 {
+            alloc of := z.of
+            futex_leave(z)
+            futex_join(z, of, z.at)
+        }
+    }
+    return 0
+}
+
+# Who has the lock that this one waits for, or 0 if it waits for none.
+proc lock_owner(z) {
+    z := Sleeper(z)
+    return z.of != 0 and z.kind == WAITS_LOCK and z.left == 0 ? z.owner : 0
+}
+
+# Whether `t` would wait for itself if it waited for `owner`.
+proc lock_circle(t, owner) {
+    loop owner != 0 {
+        if owner == t { return 1 }
+        owner := lock_owner(owner + P_SLEEPER)
+    }
+    return 0
+}
+
+# One begins to wait for a lock of `owner` at the word (of, at).
+proc lock_wait_begin(z, of, at, owner) {
+    z := Sleeper(z)
+    z.kind := WAITS_LOCK
+    z.left := 0
+    z.owner := owner
+    z.beside := __peek64(owner + P_LENDERS)
+    __poke64(owner + P_LENDERS, z)
+    futex_join(z, of, at)
+    return lending_look(owner)
+}
+
+# It gives up.
+proc lock_wait_end(z) {
+    z := Sleeper(z)
+    futex_leave(z)
+    alloc y := Sleeper(__peek64(z.owner + P_LENDERS))
+    if y == z {
+        __poke64(z.owner + P_LENDERS, z.beside)
+    } else {
+        loop y.beside != z { y := y.beside }
+        y.beside := z.beside
+    }
+    return lending_look(z.owner)
+}
+
+# The first that waits for the lock at this word, or 0.
+proc lock_first(of, at) {
+    alloc z := Sleeper(futex_first(of, at))
+    loop z != 0 and z.kind != WAITS_LOCK { z := futex_next(z.next, of, at) }
+    return z
+}
+
+# The lock for which `z` waits is its own from now on: the others wait for that one.
+proc lock_pass(z) {
+    z := Sleeper(z)
+    alloc owner := z.owner
+    alloc kept := Sleeper(0)
+    alloc y := Sleeper(__peek64(owner + P_LENDERS))
+    loop y != 0 {
+        alloc next := y.beside
+        if y.of != z.of or y.at != z.at {
+            y.beside := kept
+            kept := y
+        } elif y != z {
+            y.owner := z.who
+            y.beside := __peek64(z.who + P_LENDERS)
+            __poke64(z.who + P_LENDERS, y)
+        }
+        y := next
+    }
+    __poke64(owner + P_LENDERS, kept)
+    z.owner := z.who
+    return 0
+}
+
+# === Taking and Giving Back =================================================
+
+alloc lock_has         := 0               # a result of lock_claim: who has the lock
+
+# Thread `t` asks for the lock at the word (of, at), which the kernel has at `word`. Returns 0
+# when it has it, 1 when it has to wait for the thread lock_has, or an error. With `more`
+# others will ask for it soon.
+proc lock_claim(t, word, of, at, more) {
+    alloc mine := __peek64(t + P_PID)
+    alloc first := Sleeper(futex_first(of, at))
+    loop 1 {
+        alloc was := __peek32(word)
+        alloc pid := was & FUTEX_OWNER
+        alloc new := was | FUTEX_HAS_WAITERS
+        if pid == mine { return 0 - EDEADLK }
+        if first != 0 {
+            if first.kind != WAITS_LOCK { return 0 - EINVAL }
+            lock_has := first.owner
+            # Whoever has to write into the word that the lock is its own is right, and not the word.
+            if first.left == 0 and pid != __peek64(lock_has + P_PID) and (pid != 0 or (was & FUTEX_OWNER_DIED) == 0) {
+                return 0 - EINVAL
+            }
+        } elif pid == 0 {
+            new := (was & FUTEX_OWNER_DIED) | mine
+            if more != 0 { new := new | FUTEX_HAS_WAITERS }
+        }
+        if cpu_cmpxchg32(word, was, new) == was {
+            if first != 0 { return 1 }
+            if pid == 0 { return 0 }
+            lock_has := thread_find(pid)
+            if lock_has == 0 { return 0 - ESRCH }
+            return __peek64(lock_has + P_LENDERS) == LENDERS_CLOSED ? 0 - ESRCH : 1
+        }
+    }
+    return 0
+}
+
+# Take the lock at `at`, or wait for it until `end_ns`, by the time of day if `real` is not 0.
+# With `attempt` do not wait. Interrupts are on.
+proc lock_take(p, at, end_ns, real, attempt) {
+    alloc word := futex_word(__peek64(p + P_AS), at, UVM_WRITE)
+    if word == 0 {
+        return 0 - EFAULT
+    }
+    alloc of := futex_of
+    alloc place := futex_at
+    alloc r := lock_claim(p, word, of, place, 0)
+    if r == 1 and attempt != 0 {
+        r := 0 - EAGAIN
+    } elif r == 1 and lock_circle(p, lock_has) != 0 {
+        r := 0 - EDEADLK
+    }
+    if r != 1 {
+        hal_irq_on()
+        return r
+    }
+    alloc z := Sleeper(p + P_SLEEPER)
+    z.who := p
+    lock_wait_begin(z, of, place, lock_has)
+    return lock_wait(p, at, end_ns, real)
+}
+
+# Wait until this thread has the lock at `at`. Interrupts are on afterwards.
+proc lock_wait(p, at, end_ns, real) {
+    alloc z := Sleeper(p + P_SLEEPER)
+    alloc moves := z.kind == WAITS_MOVE
+    alloc r := 0
+    loop z.of != 0 and z.left == 0 and r == 0 {
+        # One that has been moved cannot begin again: the condition is no longer its own.
+        r := futex_sleep(p, end_ns, real, moves and z.kind == WAITS_LOCK ? 0 - EAGAIN : CALL_AGAIN_ALWAYS)
+    }
+    if z.left != 0 {
+        hal_irq_on()
+        return lock_inherit(p, at)
+    }
+    if z.of == 0 {
+        r := 0
+    } elif z.kind == WAITS_LOCK {
+        lock_wait_end(z)
+    } else {
+        futex_leave(z)
+    }
+    hal_irq_on()
+    return r
+}
+
+# The owner has ended, and the lock is this thread's now: write that into the word. Interrupts
+# are on.
+proc lock_inherit(p, at) {
+    alloc word := futex_word(__peek64(p + P_AS), at, UVM_WRITE)
+    alloc r := 0
+    if word == 0 {
+        hal_irq_off()
+        r := 0 - EFAULT
+    } else {
+        alloc new := __peek64(p + P_PID) | FUTEX_HAS_WAITERS | FUTEX_OWNER_DIED
+        loop 1 {
+            alloc was := __peek32(word)
+            if cpu_cmpxchg32(word, was, new) == was { break }
+        }
+    }
+    alloc z := Sleeper(p + P_SLEEPER)
+    z.left := 0
+    futex_leave(z)
+    hal_irq_on()
+    return r
+}
+
+# Give back the lock at `at`. Interrupts are on.
+proc lock_give(p, at) {
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    alloc mine := __peek64(p + P_PID)
+    if copy_from_user(space, buf, at, 4) == 0 { return 0 - EFAULT }
+    if (__peek32(buf) & FUTEX_OWNER) != mine { return 0 - EPERM }
+    if futex_place(at) != 0 { return futex_place(at) }
+    alloc word := futex_word(space, at, UVM_WRITE)
+    if word == 0 {
+        return 0 - EFAULT
+    }
+    alloc first := Sleeper(futex_first(futex_of, futex_at))
+    alloc r := 0
+    alloc new := 0
+    if first != 0 {
+        new := __peek64(first.who + P_PID) | FUTEX_HAS_WAITERS
+        if first.kind != WAITS_LOCK or first.owner != p { r := 0 - EINVAL }
+    }
+    loop r == 0 {
+        alloc was := __peek32(word)
+        if (was & FUTEX_OWNER) != mine {
+            r := 0 - EPERM
+        } elif cpu_cmpxchg32(word, was, new) == was {
+            break
+        }
+    }
+    if r == 0 and first != 0 {
+        lock_pass(first)
+        futex_rouse(first)
+        lending_look(first.who)
+        lending_look(p)
+    }
+    hal_irq_on()
+    return r
+}
+
+# A thread ends, or its program becomes another one: whoever is next gets its locks. Interrupts
+# can be on.
+proc locks_leave(p) {
+    alloc flags := hal_irq_save()
+    loop __peek64(p + P_LENDERS) != 0 and __peek64(p + P_LENDERS) != LENDERS_CLOSED {
+        alloc any := Sleeper(__peek64(p + P_LENDERS))
+        alloc z := Sleeper(lock_first(any.of, any.at))
+        z.left := 1
+        lock_pass(z)
+        lending_look(z.who)
+        sched_wake_slot(__peek64(z.who + P_SLOT))
+    }
+    __poke64(p + P_LENDERS, LENDERS_CLOSED)
+    lending_look(p)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# === From a Condition to a Lock =============================================
+
+# Sleep while the word at `at` is `value`, until somebody moves this thread to the lock at
+# `at2`, and then until it has that. Interrupts are on.
+proc lock_wait_moved(p, at, value, end_ns, real, at2) {
+    if at == at2 {
+        return 0 - EINVAL
+    }
+    alloc space := __peek64(p + P_AS)
+    if futex_word(space, at2, UVM_WRITE) == 0 {
+        return 0 - EFAULT
+    }
+    alloc z := Sleeper(p + P_SLEEPER)
+    z.who := p
+    z.bits := FUTEX_ALL_BITS
+    z.kind := WAITS_MOVE
+    z.left := 0
+    z.lock_of := futex_of
+    z.lock_at := futex_at
+    hal_irq_on()
+    alloc word := futex_word(space, at, UVM_READ)
+    if word == 0 {
+        return 0 - EFAULT
+    }
+    alloc r := 0
+    if __peek32(word) != (value & 0xFFFFFFFF) {
+        r := 0 - EAGAIN
+    } elif futex_of == z.lock_of and futex_at == z.lock_at {
+        r := 0 - EINVAL
+    }
+    if r != 0 {
+        hal_irq_on()
+        return r
+    }
+    futex_join(z, futex_of, futex_at)
+    return lock_wait(p, at2, end_ns, real)
+}
+
+# If the word at `at` is `value`, let one of those who wait there have the lock at `at2`, or wait
+# for it, and `more` others wait for it as well. Returns how many. Interrupts are on.
+proc lock_move(p, at, wake, more, at2, value) {
+    if wake != 1 or more < 0 or at == at2 {
+        return 0 - EINVAL
+    }
+    alloc space := __peek64(p + P_AS)
+    alloc word := 0
+    alloc cond := 0
+    loop cond == 0 {                            # both at once
+        if futex_word(space, at, UVM_READ) == 0 { return 0 - EFAULT }
+        hal_irq_on()
+        word := futex_word(space, at2, UVM_WRITE)
+        if word == 0 { return 0 - EFAULT }
+        cond := uvm_there(space, at, UVM_READ)
+        if cond == 0 { hal_irq_on() }
+    }
+    alloc lock_of := futex_of
+    alloc lock_at := futex_at
+    futex_key(space, at)
+    alloc r := 0
+    if futex_of == lock_of and futex_at == lock_at {
+        r := 0 - EINVAL
+    } elif __peek32(cond + (at & 4095)) != value {
+        r := 0 - EAGAIN
+    }
+    alloc count := 0
+    loop r == 0 and count <= more {
+        alloc z := Sleeper(futex_first(futex_of, futex_at))
+        if z == 0 { break }
+        if z.kind != WAITS_MOVE or z.lock_of != lock_of or z.lock_at != lock_at {
+            r := 0 - EINVAL
+            break
+        }
+        r := lock_claim(z.who, word, lock_of, lock_at, more)
+        if r == 0 {
+            futex_rouse(z)
+        } elif r == 1 {
+            r := 0 - EDEADLK
+            if lock_circle(z.who, lock_has) == 0 {
+                r := 0
+                futex_leave(z)
+                lock_wait_begin(z, lock_of, lock_at, lock_has)
+            }
+        }
+        count += 1
+    }
+    hal_irq_on()
+    return r != 0 ? r : count
+}
