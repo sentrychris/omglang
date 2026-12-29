@@ -661,3 +661,35 @@ sum_pid=$!
 while kill -0 $sum_pid 2>/dev/null && [ $((SECONDS - sum_from)) -lt 30 ]; do sleep 0.2; done
 kill $sum_pid 2>/dev/null
 assert_stdout "a sum of 45,000 terms is compiled soon" "45000" "$OMG_NATIVE" --vm "$TMPDIR_TEST/long_sum.omgb"
+
+# More items than any memory has room for: sizes went round in 32 or 64 bits, and the
+# program had an empty list, wrote where nothing was, or never came back. In JavaScript
+# it was told that it had called too deeply, and could go on.
+section "Regression: more items than there is room for"
+no_room() {
+    local what=$1 out rc
+    shift
+    out=$(within 60 "$@" 2>&1)
+    rc=$?
+    assert_eq "$what" "out of memory, 1" "$out, $rc"
+}
+at=0
+for items in 'list_repeat(1, 1 << 50)' 'list_repeat(1, 1 << 60)' 'bytes_repeat(1, 1 << 50)' 'bytes_repeat(1, (1 << 62) + 5)'; do
+    at=$((at + 1))
+    cat > "$TMPDIR_TEST/no_room$at.omg" <<EOF
+;;;omg
+try { emit length($items) } except e { emit e }
+emit "on"
+EOF
+    no_room "$items on the VM" "$OMG_NATIVE" --vm "$TMPDIR_TEST/no_room$at.omg"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/no_room$at.omg" "$TMPDIR_TEST/no_room$at" >/dev/null 2>&1
+    no_room "... in a build" "$TMPDIR_TEST/no_room$at"
+    if [ -n "$(omg_c_compiler)" ]; then
+        "$OMG_NATIVE" --build "$TMPDIR_TEST/no_room$at.omg" "$TMPDIR_TEST/no_room_c$at" --target c >/dev/null 2>&1
+        no_room "... through C" "$TMPDIR_TEST/no_room_c$at"
+    fi
+    if command -v node >/dev/null 2>&1; then
+        "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/no_room$at.omg" "$TMPDIR_TEST/no_room$at.js" >/dev/null
+        no_room "... as JavaScript" node "$TMPDIR_TEST/no_room$at.js"
+    fi
+done
