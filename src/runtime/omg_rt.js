@@ -140,6 +140,58 @@ function omg_bytes_copy(src, from, dst, to, count) {
     return null;
 }
 
+// bytes_find(b, what), bytes_find(b, what, from): where a byte, some bytes or a text
+// stand first, or -1. As in the other runtimes: the first byte is looked for, and
+// when that has been in vain too often, one byte after the other.
+function omg_bytes_find(b, what, from) {
+    if (!(b instanceof OmgBytes) || !(from === undefined || omg_is_int(from)) ||
+        !(omg_is_int(what) || typeof what === 'string' || what instanceof OmgBytes)) {
+        omg_panic('TypeError', 'bytes_find() expects (byte list, int, str or byte list[, int])');
+    }
+    let at = from === undefined ? 0 : Number(from);
+    if (at < 0) at = Math.max(at + b.n, 0);
+    if (omg_is_int(what)) {
+        if (what < 0 || what > 255) omg_panic('ValueError', 'bytes_find(): a byte is 0 to 255, got ' + what);
+        return at < b.n ? b.a.subarray(0, b.n).indexOf(Number(what), at) : -1;
+    }
+    const sub = typeof what === 'string' ? new TextEncoder().encode(what) : what.a.subarray(0, what.n);
+    const m = sub.length, all = b.a.subarray(0, b.n);
+    if (at > b.n) return -1;
+    if (m === 0) return at;
+    let work = 0;
+    const start = at;
+    while (at <= b.n - m) {
+        at = all.indexOf(sub[0], at);
+        if (at < 0 || at > b.n - m) return -1;
+        let k = 1;
+        while (k < m && all[at + k] === sub[k]) k++;
+        if (k === m) return at;
+        at++;
+        work += k;
+        if (work > 4096 + 4 * (at - start)) return _omg_find_slowly(all, at, sub);
+    }
+    return -1;
+}
+
+// `back[i]` says how many bytes at the front of `sub` are also the last ones of its
+// first i + 1. So no byte of `all` is looked at from the front again (Knuth, Morris, Pratt).
+function _omg_find_slowly(all, at, sub) {
+    const m = sub.length, back = new Int32Array(m);
+    let k = 0;
+    for (let i = 1; i < m; i++) {
+        while (k > 0 && sub[k] !== sub[i]) k = back[k - 1];
+        if (sub[k] === sub[i]) k++;
+        back[i] = k;
+    }
+    k = 0;
+    for (; at < all.length; at++) {
+        while (k > 0 && sub[k] !== all[at]) k = back[k - 1];
+        if (sub[k] === all[at]) k++;
+        if (k === m) return at - m + 1;
+    }
+    return -1;
+}
+
 function omg_to_bytes(x) {
     if (x instanceof OmgBytes) return new OmgBytes(x.a.slice(0, x.n), x.n);
     if (typeof x === 'string') return omg_bytes_from(new TextEncoder().encode(x));
@@ -2826,6 +2878,7 @@ const _omg_builtins = {
     list_pop: omg_list_pop,
     list_truncate: omg_list_truncate,
     str_find: omg_str_find,
+    bytes_find: omg_bytes_find,
     list_join: omg_list_join,
     chmod: omg_chmod,
     string_bytes: omg_string_bytes,
@@ -3438,7 +3491,7 @@ _omg_builtins.call_builtin = omg_call_builtin;
 const _omg_builtins_spare = new Map([
     ['binary', 1], ['bytes_to_value', 1], ['co_make', 1], ['co_run', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
     ['file_set_times', 1], ['list_pop', 1], ['process_limit', 2], ['process_nice', 1],
-    ['signal_action', 1], ['str_find', 1], ['tcp_connect', 1], ['tcp_write', 1],
+    ['signal_action', 1], ['str_find', 1], ['bytes_find', 1], ['tcp_connect', 1], ['tcp_write', 1],
     ['terminal_group', 1], ['terminal_settings', 1], ['umask', 1], ['value_to_bytes', 1]
 ]);
 

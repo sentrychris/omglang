@@ -3085,6 +3085,68 @@ static Value omg_builtin_bytes_copy(Value src, Value from, Value dst, Value to, 
     return omg_none();
 }
 
+/* Where the `m` bytes at `sub` stand first in the `n` bytes at `data`, from `pos` on, or -1.
+ * The first byte is looked for and then the others compared. When that has been in vain
+ * too often ("aaaaaaab" in a long row of "a"), the second way takes no more than a few
+ * steps for each byte, whatever they are (Knuth, Morris, Pratt). */
+static int64_t omg_find_slowly(const uint8_t *data, int64_t n, int64_t pos, const uint8_t *sub, int64_t m) {
+    /* back[i]: how many bytes at the front of `sub` are also the last ones of its first i + 1. */
+    int64_t *back = (int64_t *)malloc((size_t)m * sizeof(int64_t));
+    if (!back) { fprintf(stderr, "out of memory\n"); exit(1); }
+    int64_t k = 0, found = -1;
+    back[0] = 0;
+    for (int64_t i = 1; i < m; i++) {
+        while (k > 0 && sub[k] != sub[i]) k = back[k - 1];
+        if (sub[k] == sub[i]) k++;
+        back[i] = k;
+    }
+    k = 0;
+    for (; pos < n; pos++) {
+        while (k > 0 && sub[k] != data[pos]) k = back[k - 1];
+        if (sub[k] == data[pos]) k++;
+        if (k == m) { found = pos - m + 1; break; }
+    }
+    free(back);
+    return found;
+}
+
+static int64_t omg_find_bytes(const uint8_t *data, int64_t n, int64_t pos, const uint8_t *sub, int64_t m) {
+    if (m == 0) return pos;
+    int64_t start = pos, work = 0;
+    while (pos <= n - m) {
+        const uint8_t *at = (const uint8_t *)memchr(data + pos, sub[0], (size_t)(n - m - pos + 1));
+        if (!at) return -1;
+        pos = at - data;
+        if (m == 1 || (at[1] == sub[1] && memcmp(at, sub, (size_t)m) == 0)) return pos;
+        pos++;
+        if (at[1] == sub[1]) work += m;
+        if (work > 4096 + 4 * (pos - start)) return omg_find_slowly(data, n, pos, sub, m);
+    }
+    return -1;
+}
+
+/* bytes_find(b, what[, from]): where a byte, some bytes or a text stand first, or -1. */
+static Value omg_builtin_bytes_find3(Value b, Value what, Value from) {
+    if (b.tag != OMG_BYTES || from.tag != OMG_INT ||
+        (what.tag != OMG_INT && what.tag != OMG_STR && what.tag != OMG_BYTES)) {
+        omg_panic("TypeError", "bytes_find() expects (byte list, int, str or byte list[, int])");
+    }
+    int64_t n = b.v.y->len, at = from.v.i;
+    if (at < 0) at += n;
+    if (at < 0) at = 0;
+    if (what.tag == OMG_INT) {
+        if (what.v.i < 0 || what.v.i > 255) {
+            omg_panicf("ValueError", "bytes_find(): a byte is 0 to 255, got %lld", (long long)what.v.i);
+        }
+        uint8_t one = (uint8_t)what.v.i;
+        return omg_int(omg_find_bytes(b.v.y->data, n, at, &one, 1));
+    }
+    if (at > n) return omg_int(-1);
+    if (what.tag == OMG_STR) return omg_int(omg_find_bytes(b.v.y->data, n, at, (const uint8_t *)what.v.s->data, (int64_t)what.v.s->len));
+    return omg_int(omg_find_bytes(b.v.y->data, n, at, what.v.y->data, what.v.y->len));
+}
+static Value omg_builtin_bytes_find2(Value b, Value what) { return omg_builtin_bytes_find3(b, what, omg_int(0)); }
+
 /* === Dicts ===============================================================
  * Entries in insertion order, and a hash index over them once there are
  * more than OMG_DICT_SCAN_MAX: the same design as the x86-64 runtime's
@@ -14010,6 +14072,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "list_truncate") == 0) return omg_builtin_list_truncate(a[0], a[1]);
         if (strcmp(n, "dict_delete") == 0) return omg_builtin_dict_delete(a[0], a[1]);
         if (strcmp(n, "str_find") == 0)   return omg_builtin_str_find2(a[0], a[1]);
+        if (strcmp(n, "bytes_find") == 0) return omg_builtin_bytes_find2(a[0], a[1]);
         if (strcmp(n, "list_join") == 0)  return omg_builtin_list_join(a[0], a[1]);
         if (strcmp(n, "chmod") == 0)      return omg_builtin_chmod(a[0], a[1]);
         if (strcmp(n, "file_rename") == 0) return omg_builtin_file_rename(a[0], a[1]);
@@ -14066,6 +14129,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "audio_write") == 0) return omg_builtin_audio_write(a[0], a[1], a[2]);
         if (strcmp(n, "file_open") == 0)   return omg_builtin_file_open3(a[0], a[1], a[2]);
         if (strcmp(n, "str_find") == 0)    return omg_builtin_str_find3(a[0], a[1], a[2]);
+        if (strcmp(n, "bytes_find") == 0)  return omg_builtin_bytes_find3(a[0], a[1], a[2]);
         if (strcmp(n, "ffi_call") == 0)    return omg_builtin_ffi_call(a[0], a[1], a[2]);
         if (strcmp(n, "ffi_read") == 0)    return omg_builtin_ffi_read(a[0], a[1], a[2]);
         if (strcmp(n, "file_set_owner") == 0) return omg_builtin_file_set_owner(a[0], a[1], a[2]);
