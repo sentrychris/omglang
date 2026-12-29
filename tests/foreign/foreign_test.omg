@@ -30,6 +30,11 @@
 #   keys IMAGE SEED N     opens that n times, each time with other bytes in the list of keys changed
 #   nodes IMAGE SEED N    reads a btrfs n times, each time with other bytes in its trees changed, and
 #                         the sums made right again
+#   apfs IMAGE SEED N [SECRET]
+#                         the same with an APFS
+#   mac IMAGE             small things that go wrong on an APFS
+#   hfs IMAGE CRASHED     small things that go wrong on an HFS+, and in the journal of one that was not ejected
+#   unpacked              what Apple's own program has packed (LZFSE and LZVN)
 #   sums IMAGE SEED N     the same with the inodes, the directories, the trees and the log of an XFS
 #
 # See tests/foreign.sh and tests/foreign/make.sh.
@@ -38,11 +43,14 @@ import "std/bytes" as bytes
 import "std/crypto" as crypto
 import "std/list" as lists
 import "std/str" as str
+import "../../tools/os/foreign/apfs.omg" as apfs
 import "../../tools/os/foreign/bitlocker.omg" as bitlocker
 import "../../tools/os/foreign/btrfs.omg" as btrfs
 import "../../tools/os/foreign/disk.omg" as disk
 import "../../tools/os/foreign/ext4.omg" as ext4
 import "../../tools/os/foreign/fat.omg" as fat
+import "../../tools/os/foreign/hfs.omg" as hfs
+import "../../tools/os/foreign/hfs_log.omg" as hfs_log
 import "../../tools/os/foreign/luks.omg" as luks
 import "../../tools/os/foreign/lvm.omg" as lvm
 import "../../tools/os/foreign/ntfs.omg" as ntfs
@@ -50,6 +58,8 @@ import "../../tools/os/foreign/open.omg" as opening
 import "../../tools/os/foreign/serve.omg" as serve
 import "../../tools/os/foreign/xfs.omg" as xfs
 import "../../tools/os/crypt/luks.omg" as ours
+import "../../tools/lib/lzfse.omg" as lzfse
+import "../../tools/lib/xts.omg" as xts
 
 alloc SPECIAL := {"4096": "pipe", "8192": "char", "24576": "block", "49152": "socket"}
 alloc u32 := disk.u32
@@ -587,6 +597,86 @@ proc nodes(path, times) {
     return none
 }
 
+# The same for what Core Storage has written about a disk. Those blocks are encrypted, with a key for everybody.
+proc of_core(path, secret, times) {
+    alloc b := file_read(file_open(path, "rb"))
+    alloc key := {**xts.key(b[176:192] + b[304:320]), sector: 8192}
+    alloc r := Reader()
+    alloc places := []
+    # tests/foreign/core.omg has put both copies there.
+    for from in [17, 17 + 48] {
+        for i in 0..24 {
+            alloc at := from * 4096 + i * 8192
+            if b[at:at + 16] != bytes_repeat(0, 16) { append(places, [at, i]) }
+        }
+    }
+    alloc half := length(places) // 2
+    for t in 0..times {
+        alloc was := []
+        for k in 0..1 + rnd(3) {
+            alloc one := rnd(half)
+            alloc [where, how] := [rnd(2) == 0 ? 64 + rnd(160) : 8 + rnd(8184), rnd(5)]
+            for [at, i] in [places[one], places[one + half]] {
+                append(was, [at, b[at:at + 8192]])
+                xts.open(key, b, at, 8192, i)
+                b[at + where] := [255, b[at + where] ^ (1 << (t & 7)), 0, b[at + where] + 1 & 255, t & 255][how]
+                disk.put32(b, at, disk.crc32c(u32(b, at + 4), b, at + 8, 8184))
+                xts.seal(key, b, at, 8192, i)
+            }
+        }
+        r.left := 200
+        try {
+            alloc fs := open_disk(of_bytes(b), secret)
+            r.walk(fs, fs.root, 0)
+        } except e { r.note(e) }
+        for i in 0..length(was) {
+            alloc [at, old] := was[length(was) - 1 - i]
+            bytes_copy(old, 0, b, at, length(old))
+        }
+    }
+    for e in r.strange { emit f"not looked at: {e}" }
+    emit length(places) > 12 and r.files > 0 and r.errors > 0 and length(r.strange) == 0 ? "only errors" : f"{length(places)} places, {r.files} files, {r.errors} errors"
+    return none
+}
+
+# The same for an APFS, where every block of its trees has its sum in front.
+proc of_apfs(path, secret, times) {
+    alloc b := file_read(file_open(path, "rb"))
+    alloc found := []
+    for i in 0..length(b) // 4096 { if b[i * 4096 + 24] != 0 and b[i * 4096 + 25] == 0 and b[i * 4096 + 26] == 0 and apfs.is_right(b[i * 4096:i * 4096 + 4096]) { append(found, i * 4096) } }
+    alloc r := Reader()
+    alloc worst := 0
+    for t in 0..times {
+        alloc was := []
+        for k in 0..1 + rnd(12) {
+            alloc at := found[rnd(length(found))]
+            append(was, [at, b[at:at + 4096]])
+            for i in 0..1 + rnd(3) {
+                # In its head, in the table of a node, or in an item.
+                alloc where := [8 + rnd(56), 56 + rnd(200), 8 + rnd(4088)][rnd(3)]
+                b[at + where] := [rnd(256), b[at + where] ^ (1 << rnd(8)), 255, 0, b[at + where] + 1 & 255][rnd(5)]
+            }
+            for i, n in apfs.sum_of(b[at:at + 4096]) { disk.put32(b, at + i * 4, n) }
+        }
+        alloc began := time_ms()
+        r.left := 3000
+        try {
+            alloc fs := open_disk(of_bytes(b), secret)
+            r.walk(fs, fs.root, 0)
+        } except e { r.note(e) }
+        alloc took := time_ms() - began
+        if took > worst { worst := took }
+        for i in 0..length(was) {
+            alloc [at, old] := was[length(was) - 1 - i]
+            bytes_copy(old, 0, b, at, length(old))
+        }
+    }
+    for e in r.strange { emit f"not looked at: {e}" }
+    if worst > 5000 { emit f"one of them took {worst} ms" }
+    emit length(found) > 10 and r.files > 0 and r.errors > 0 and length(r.strange) == 0 ? "only errors" : f"{length(found)} blocks, {r.files} files, {r.errors} errors"
+    return none
+}
+
 # Where the three copies of the list of keys are.
 proc copies(b) { return [disk.u64(b, (b[3] == 77 ? 440 : 176) + i * 8) for i in 0..3] }
 
@@ -863,6 +953,239 @@ proc of_xfs(path, crashed) {
     return none
 }
 
+# Small things that go wrong on an APFS. Every change has the sums that belong to it.
+proc of_mac(path) {
+    alloc b := file_read(file_open(path, "rb"))
+    alloc block := u32(b, 36)
+    alloc whole := []
+    alloc fs := open_disk(of_bytes(b), none)
+    _all(fs, fs.root, "", whole)
+    alloc seen := proc(b) {
+        alloc out := []
+        alloc fs := open_disk(of_bytes(b), none)
+        _all(fs, fs.root, "", out)
+        return out
+    }
+    alloc says := proc(b) {
+        try {
+            alloc fs := open_disk(of_bytes(b), none)
+            return length(fs.notes) > 0 ? fs.notes[0] : "nothing"
+        } except e { return disk.reason(e) }
+    }
+    # Its first blocks, with the newest in front, and the newest blocks with the volume
+    alloc of_kind := proc(kind) {
+        alloc found := []
+        for i in 0..length(b) // block {
+            alloc at := i * block
+            if u32(b, at + 24) & 0xFFFF == kind and apfs.is_right(b[at:at + block]) { append(found, at) }
+        }
+        alloc out := []
+        loop length(found) > 0 {
+            alloc best := 0
+            for i, at in found { if disk.u64(b, at + 16) > disk.u64(b, found[best] + 16) { best := i } }
+            append(out, found[best])
+            found := found[:best] + found[best + 1:]
+        }
+        return out
+    }
+    alloc with := proc(what, places, at, n, wide) {
+        alloc was := [[p, b[p:p + block]] for p in places]
+        for p in places {
+            put(b, p + at, n, wide)
+            for i, sum in apfs.sum_of(b[p:p + block]) { disk.put32(b, p + i * 4, sum) }
+        }
+        emit f"{what}: {says(b)}"
+        for [p, old] in was { bytes_copy(old, 0, b, p, block) }
+        return none
+    }
+    alloc firsts := of_kind(1)
+    alloc volumes := of_kind(13)
+    with("as it is", [], 0, 0, 1)
+    with("on two disks", firsts, 64, 0x102, 8)
+    with("something new", firsts, 64, 0x1002, 8)
+    with("the first version", firsts, 64, 0, 8)
+    with("too large", firsts, 40, 1 << 40, 8)
+    with("blocks", [0], 36, 5000, 4)
+    with("in pieces", [0], 104, 0x8000_0010, 4)
+    with("a volume with something new", volumes, 56, disk.u64(b, volumes[0] + 56) | 0x100, 8)
+    with("that a Mac is restoring", volumes, 56, disk.u64(b, volumes[0] + 56) | 0x10, 8)
+    with("that belongs to one Mac", volumes, 264, 0, 8)
+    with("without a volume", firsts, 184, 0, 8)
+    with("a snapshot that is not there", volumes, 160, 5, 8)
+    # One wrong bit in each, without the sum that belongs to it
+    b[firsts[0] + 2000] := b[firsts[0] + 2000] ^ 1
+    emit f"the newest of its first blocks is wrong: {says(b)}, {seen(b) == whole}"
+    b[firsts[0] + 2000] := b[firsts[0] + 2000] ^ 1
+    for at in firsts { b[at + 2000] := b[at + 2000] ^ 1 }
+    emit f"all are: {says(b)}"
+    for at in firsts { b[at + 2000] := b[at + 2000] ^ 1 }
+    for at in volumes { b[at + 2000] := b[at + 2000] ^ 1 }
+    emit f"the volume is: {says(b)}"
+    for at in volumes { b[at + 2000] := b[at + 2000] ^ 1 }
+    emit f"and now: {seen(b) == whole}"
+
+    # Older states, all of which are the present one here. In the tree that says which there are is nothing yet.
+    alloc signed := proc(at) {
+        for i, sum in apfs.sum_of(b[at:at + block]) { disk.put32(b, at + i * 4, sum) }
+        return none
+    }
+    alloc at := disk.u64(b, volumes[0] + 152) * block
+    alloc now := disk.u64(b, volumes[0] + 16)
+    alloc begins := at + 56 + disk.u16(b, at + 40) + disk.u16(b, at + 42)
+    alloc back := 40
+    alloc add := proc(i, then, name, flags) {
+        alloc size := 50 + length(name) + 1
+        back += size
+        for k, n in [i * 8, 8, back - 40, size] { put(b, at + 56 + i * 8 + k * 2, n, 2) }
+        put(b, begins + i * 8, then | (1 << 60), 8)
+        alloc value := at + block - back
+        put(b, value + 8, volumes[0] // block, 8)
+        put(b, value + 16, 1_700_000_000 * 1_000_000_000, 8)
+        put(b, value + 44, flags, 4)
+        put(b, value + 48, length(name) + 1, 2)
+        bytes_copy(string_bytes(name), 0, b, value + 50, length(name))
+        put(b, at + 36, i + 1, 4)
+        return signed(at)
+    }
+    for i, one in [["com.apple.TimeMachine.2026-12-24-101500.backup", 0], ["com.apple.TimeMachine.2026-12-24-101500.local", 0], ["by hand/1", 0], ["..", 0], ["half deleted", 2]] { add(i, now + i, one[0], one[1]) }
+    fs := open_disk(of_bytes(b), none)
+    emit fs.notes
+    alloc folder := fs.look(fs.root, ".snapshots")
+    emit f"{[e[0] for e in fs.list(folder)]}, in a list: {".snapshots" in [e[0] for e in fs.list(fs.root)]}"
+    for name in ["2026-12-24-101500", "by hand:1"] {
+        alloc there := []
+        _all(fs, fs.look(folder, name), "", there)
+        emit f"{name}: {there == whole}"
+    }
+    alloc numbers := {}
+    for e in fs.list(folder) { for f in fs.list(e[1]) { numbers[f"{f[1]}"] := true } }
+    for f in fs.list(fs.root) { numbers[f"{f[1]}"] := true }
+    emit f"each file has its number: {length(dict_keys(numbers)) == 5 * length(fs.list(fs.root))}"
+    emit f"nothing else: {fs.look(folder, "2026")}, {error_of(proc() { return fs.read(folder, 0, 1) })}, {error_of(proc() { return fs.info(9 << 44) })}"
+    for v in volumes {
+        put(b, v + 964, 384, 2)
+        signed(v)
+    }
+    fs := open_disk(of_bytes(b), none)
+    emit f"{fs.notes}, in a list: {"Time Machine" in [e[0] for e in fs.list(fs.root)]}, {length(fs.list(fs.look(fs.root, "Time Machine")))}"
+    put(b, at + 60, 5000, 2)
+    signed(at)
+    emit f"damaged: {says(b)}"
+    return none
+}
+
+proc _all(fs, nr, path, out) {
+    for [name, child, kind] in fs.list(nr) {
+        alloc i := fs.info(child)
+        append(out, f"{path}/{name} {kind} {i.size} {kind == "file" ? crypto.sha256_hex(fs.read(child, 0, i.size)) : ""}")
+        if kind == "dir" { _all(fs, child, f"{path}/{name}", out) }
+    }
+    return none
+}
+
+proc of_hfs(path, crashed) {
+    alloc b := file_read(file_open(path, "rb"))
+    alloc big := proc(at, n, size) { for i in 0..size { b[at + i] := (n >> ((size - 1 - i) * 8)) & 255 } }
+    alloc said := proc(b) {
+        try {
+            alloc fs := hfs.open(of_bytes(b))
+            return length(fs.notes) > 0 ? fs.notes[0] : "nothing"
+        } except e { return disk.reason(e) }
+    }
+    alloc all := proc(b) {
+        alloc out := []
+        alloc fs := hfs.open(of_bytes(b))
+        _all(fs, fs.root, "", out)
+        return out
+    }
+    alloc first := proc(what, at, n, wide) {
+        alloc was := b[1024:1536]
+        big(1024 + at, n, wide)
+        emit f"{what}: {said(b)}"
+        bytes_copy(was, 0, b, 1024, 512)
+        return none
+    }
+    alloc flags := disk.be32(b, 1028)
+    alloc journaled := 1 << 13
+    alloc closed := 1 << 8
+    first("as it is", 4, flags, 4)
+    first("without a journal, and not ejected", 4, flags & ~(journaled | closed), 4)
+    first("ejected", 4, flags & ~journaled | closed, 4)
+    first("too large", 44, 1 << 30, 4)
+    first("blocks", 40, 3000, 4)
+    first("the first is none of it", 0, 0, 2)
+    # The journal
+    alloc block := disk.be32(b, 1024 + 40)
+    alloc about := disk.be32(b, 1024 + 12) * block
+    for [what, at, bytes] in [["on another disk", about, to_bytes([0, 0, 0, 2])], ["never used", about, to_bytes([0, 0, 0, 5])], ["damaged", disk.be32(b, about + 40) + 9, to_bytes([1])]] {
+        alloc was := b[at:at + length(bytes)]
+        bytes_copy(bytes, 0, b, at, length(bytes))
+        big(1028, flags | closed, 4)
+        alloc one := said(b)
+        big(1028, flags & ~closed, 4)
+        emit f"the journal is {what}: {one}, and if it was not ejected: {said(b)}"
+        bytes_copy(was, 0, b, at, length(was))
+        big(1028, flags, 4)
+    }
+    # As Mac OS 8 and 9 have made it: inside of what was there before HFS+
+    alloc outer := bytes_repeat(0, 16384)
+    bytes_copy(to_bytes([0x42, 0x44]), 0, outer, 1024, 2)
+    outer[1024 + 22] := 16                              # blocks of 4096 bytes
+    outer[1024 + 29] := 16                              # the first is behind 16 sectors
+    outer[1024 + 36] := 3
+    emit f"what was there before: {said(outer + b)}"
+    bytes_copy(string_bytes("H+") + to_bytes([0, 2, 1, 0]), 0, outer, 1024 + 124, 6)
+    emit f"with an HFS+ in it: {all(outer + b) == all(b)}"
+
+    # One that was not ejected: without its journal, and with one that has more than its first sector knows of
+    b := file_read(file_open(crashed, "rb"))
+    alloc whole := all(b)
+    about := disk.be32(b, 1024 + 12) * disk.be32(b, 1024 + 40)
+    alloc at := disk.be32(b, about + 40)
+    alloc [start, end] := [u32(b, at + 8), u32(b, at + 16)]
+    alloc ends := proc(n) {
+        disk.put32(b, at + 16, n)
+        return disk.put32(b, at + 36, hfs_log._sum(b, at, 44, 36))
+    }
+    # Where each list of blocks begins
+    alloc lists := [start]
+    alloc size := u32(b, at + 24)
+    loop lists[length(lists) - 1] != end {
+        alloc next := lists[length(lists) - 1] + u32(b, at + lists[length(lists) - 1] + 4)
+        append(lists, next >= size ? next - size + 512 : next)
+    }
+    emit f"after a crash: {said(b)}"
+    ends(start)
+    emit f"when nobody knew of the newest changes: {all(b) == whole}"
+    ends(lists[1])
+    emit f"or only of the first: {all(b) == whole}"
+    alloc last := lists[length(lists) - 2]
+    alloc place := at + last + u32(b, at + 32) + 77
+    if place >= at + size { place -= size - 512 }
+    b[place] := b[place] ^ 1
+    alloc less := all(b)
+    emit f"the last of them is damaged: {said(b)}, {less == whole ? "the same" : "older"}"
+    b[place] := b[place] ^ 1
+    ends(end)
+    b[at + lists[1] + 9] := b[at + lists[1] + 9] ^ 1
+    emit f"in the middle: {said(b)}"
+    return none
+}
+
+# Among these is one with nothing but the same letter again and again, for which the packed data is empty.
+proc unpacked() {
+    alloc again := proc(what, n) { return bytes_repeat(0, 0) + string_bytes(list_join([what for i in 0..n], "")) }
+    for [text, plain] in [
+        ["YnZ4MiBOAAAEAAAAAAoAcAAAAAAAFwAwgwAAADS8wA7PwWQCAAAATAAAAAB4Ed6ZFwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB49AEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADL/P////+///u//+v/B2J2eCQ=", again("a", 20_000)],
+        ["YnZ4bmYAAAAlAAAA52hlbGxvLCA4B/noIHdvcmxkLiA4IvAm5GxkLiAGAAAAAAAAAGJ2eCQ=", again("hello, hello, hello, hello world. ", 3)],
+        ["YnZ4MuuAAAAMAEAAABAAcBNpN6dSIgAQjQAAAD3wYA7PwWAwAAAAYAAAAADAk/C4HB4eAgAAAAAAAAAAAAAAAAAAPDoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/yU/yPQAAAAAAfA/fw08CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADSugAAAAAAAAAAAEBC/v////u//9P/eyX5///////+/3/+vwJidngk", string_bytes("abc") + again("ab", 9000) + again("xyz", 5000)]
+    ] {
+        alloc b := bytes.base64_decode(text)
+        emit f"{length(b)} bytes: {lzfse.unpack(b, length(plain)) == plain}, and one more: {error_of(proc() { return length(lzfse.unpack(b, length(plain) + 1)) })}"
+    }
+    return none
+}
+
 # Random changes in an XFS, with sums that are right for them.
 proc sums(path, times) {
     alloc b := file_read(file_open(path, "rb"))
@@ -937,7 +1260,7 @@ proc file_of(path) {
 }
 
 alloc what := args[1]
-if what in ["change", "ask", "keys", "nodes", "sums"] { st.seed := int(args[3]) }
+if what in ["change", "ask", "keys", "nodes", "sums", "apfs", "core"] { st.seed := int(args[3]) }
 if what == "tree" { tree(args[2], "", proc(l) { emit l }) }
 if what == "mounts" { mounts(args[2], args[3:]) }
 if what == "media" { media(args[2:]) }
@@ -958,7 +1281,12 @@ if what == "windows" { windows(args[2]) }
 if what == "exfat" { exfat(args[2]) }
 if what == "btrfs" { of_btrfs(args[2]) }
 if what == "nodes" { nodes(args[2], int(args[4])) }
+if what == "apfs" { of_apfs(args[2], length(args) > 5 ? args[5] : none, int(args[4])) }
+if what == "core" { of_core(args[2], args[5], int(args[4])) }
 if what == "xfs" { of_xfs(args[2], args[3]) }
+if what == "mac" { of_mac(args[2]) }
+if what == "hfs" { of_hfs(args[2], args[3]) }
+if what == "unpacked" { unpacked() }
 if what == "sums" { sums(args[2], int(args[4])) }
 if what == "locked" { locked(args[2]) }
 if what == "keys" { keys(args[2], length(args) > 5 ? args[5] : none, int(args[4])) }
