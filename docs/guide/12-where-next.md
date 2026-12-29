@@ -82,7 +82,7 @@ browser. The [playground](https://versyx.digital/omglang/playground/) is made th
 | [The language tour](../03-language-tour.md) | All of the language on one page, with the finer points |
 | [The exact rules](../agents/language.md) | What is an error, and what comes out, in every case |
 | [Traps](../agents/pitfalls.md) | What surprises people who know other languages |
-| [`examples/`](../../examples) | Small programs, and games for the terminal |
+| [`examples/`](../../examples/README.md) | Programs of a hundred lines that do something useful, small ones for one thing each, and games for the terminal |
 | [`tools/`](../../tools) | Large ones: a web server, a database, a spreadsheet, an editor, an operating system |
 | [How OMG works inside](../02-architecture.md) | It is written in itself, and is not large: a good way to learn how languages are made |
 
