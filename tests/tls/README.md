@@ -14,7 +14,8 @@ certificates have files and tests of their own, and so have the curves
   way, or before it is sealed and signed, so that the other side opens it and
   has to notice. The suite does 1,500 cases. `noise.omg 21 50000
   tests/tls/pki all` does more, and says how they ended; `641-` in place of
-  the count repeats case 641.
+  the count repeats case 641. `noise.omg each 1 tests/tls/pki` changes every
+  byte of a handshake in turn, and none of those may succeed.
 - **`lines_test.omg PKI`** is about connections: much data, `waiting()`, time
   limits, a line that is cut, strangers who say nothing.
 - **`serve.omg`** and **`ask.omg`** are a server and a client for the programs
