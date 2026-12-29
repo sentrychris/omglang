@@ -330,7 +330,7 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps ufull; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps ufull; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
@@ -2977,6 +2977,7 @@ osb_last() {
         urest) echo "rest done" ;;
         ulimits) echo "limits done" ;;
         ufifo) echo "fifo done" ;;
+        uholes) echo "holes done" ;;
         unotify) echo "notify done" ;;
         ushares) echo "shares done" ;;
         ucpu) echo "cpu done" ;;
@@ -3053,6 +3054,7 @@ wait
 (osb_same names_two unames 2 -M q35 -smp 2 -m 64M) &
 (osb_same fds_two ufds 2 -cpu max -smp 2) &
 (osb_same fifo_two ufifo 2 -M q35 -smp 2) &
+(osb_same holes_one uholes 2) &
 (osb_same notify_one unotify 2) &
 wait
 (osb_same limits_two ulimits 2 -smp 2) &
@@ -3086,7 +3088,7 @@ wait
 (osb_same full_four ufull 2 -M q35 -smp 4) &
 wait
 local osb_p
-for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo unotify ulimits userve uasync ucopy uareas utrace useccomp uipc uowntime ufull; do
+for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync ucopy uareas utrace useccomp uipc uowntime ufull; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
 done
 osb_as_linux uepoll epoll_two:2
@@ -3111,6 +3113,7 @@ osb_as_linux urest rest_one:2
 osb_as_linux unames names_one:2 names_two:2
 osb_as_linux ufds fds_two:2
 osb_as_linux ufifo fifo_two:2
+osb_as_linux uholes holes_one:2
 osb_as_linux unotify notify_one:2
 osb_as_linux ulimits limits_two:2
 osb_as_linux userve serve_two:2
