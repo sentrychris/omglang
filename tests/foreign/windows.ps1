@@ -212,6 +212,8 @@ if ($Packed) {
   foreach ($k in 0..9000) { $some[$k % 500000] = $k % 256; $large.Write($some, 0, 500000) }
   $large.Close()
   compact /c /exe:xpress16k X:\large | Out-Null
+  $said = compact X:\large | Out-String
+  if ($said -notmatch "\b1 are compressed") { Wrong "the large file is not packed" $said }
   Same "many" "$dir\many.vhd"
   "wrong: $script:wrong"
   exit $script:wrong
