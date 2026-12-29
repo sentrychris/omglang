@@ -104,6 +104,9 @@ else
     assert_eq "parts of the picture get to their places on the screen" "$(printf '[0, 0]\n0')" \
         "$("$OMG_NATIVE" tests/desktop/presents.omg "$DT/shown" 2>&1)"
 
+    assert_contains "what a window shows that covers all of the screen, among others at random" "PASS [newest]" \
+        "$("$OMG_NATIVE" tests/desktop/newest.omg 2>&1)"
+
     # this one waits most of the time
     dt_run silent "$DT/server" &
     dt_run user "$DT/server"
