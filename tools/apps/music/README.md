@@ -81,8 +81,10 @@ search, 0.16 seconds for the page with the albums. Looking through 88 files took
 
 ## Limits
 
-- The upper half of HE-AAC is not there: such files play, but dull. No WMA,
-  no MP2, no music from the network and no CDs.
+- Songs in HE-AAC sound dull, unless there is a program called `omg-sound-heaac` beside the player or in `PATH`. It makes
+  the upper half of their pitches, and OMG does not come with it because of [patents](../../../docs/10-video.md#patents):
+  `bin/omg --build tools/audio/heaac.omg omg-sound-heaac`.
+- No WMA, no MP2, no music from the network and no CDs.
 - What files say of themselves cannot be changed here.
 - Loudness is taken from the files, not measured.
 - There is no equaliser, and songs are not faded into each other.
