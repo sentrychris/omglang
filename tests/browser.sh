@@ -553,6 +553,10 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-has-changes.txt)" "$(br_page tests/browser/pages/js/has-changes.html)"
     assert_eq ":has() and trees in the shadow" \
         "$(tr -d '\r' < tests/browser/want/js-has-shadow.txt)" "$(br_page tests/browser/pages/js/has-shadow.html)"
+    assert_eq "styles while the page changes" \
+        "$(tr -d '\r' < tests/browser/want/js-style-changes.txt)" "$(br_page tests/browser/pages/js/style-changes.html)"
+    assert_eq "what content comes to, for scripts" \
+        "$(tr -d '\r' < tests/browser/want/js-content-told.txt)" "$(br_page tests/browser/pages/js/content-told.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
