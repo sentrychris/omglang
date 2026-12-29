@@ -676,11 +676,14 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   (`mg_div_const`, and `rw_div_magic` in raw mode).
 - **Keys of dicts are found by code written by hand** (`gen_lookup`): `.find`
   for the runtime (`__dict_find`), `.index` and `.has` for `a[b]` and
-  `has_key()` in programs. They leave the registers of variables alone, and
+  `has_key()` in programs, `.get` for `a[b] ?? c`, `.store` for `a[b] := c`
+  where the key is there. They leave the registers of variables alone, and
   what is rare they hand to the procs of `core.omg` that can do all of it
   (`rt_index`, `bi_has_key`): both have to agree on what a dict looks like. How
   wide the numbers in an index are is in two masks of the dict (`rt_index_put`), so
   that this code need not ask.
+- **`a[b] ?? c` with a key in a variable is one search** (`mg_get_or`), though the bytecode
+  asks first and takes then: `.get` says `TAG_ABSENT` where there is nothing.
 - **A dict that is written out**, `{"x": 1, "y": f()}`, is made in one step from a
   pattern that its place keeps after the first time (`rt_dict_made`): the room, the
   index, and the hashes of the keys are known then. It gets room for an eighth more
