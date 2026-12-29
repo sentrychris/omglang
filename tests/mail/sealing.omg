@@ -1,0 +1,624 @@
+;;;omg
+
+# tests/mail/sealing.omg FOLDER OMG-KEYS [PICTURES]: signed and encrypted mails in the window of the mail
+# program, with a server that server.py plays. Ada sits at the window; Bob is another folder with keys,
+# and lib/vault.omg does his part here.
+
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "../../tools/apps/documents/signatures.omg" as signatures
+import "../../tools/draw/canvas.omg" as canvas
+import "../../tools/keys/ask.omg" as keys
+import "../../tools/mail/desk.omg" as desk
+import "../../tools/mail/keybox.omg" as keybox
+import "../../tools/mail/lib/accounts.omg" as accounts
+import "../../tools/mail/lib/imap.omg" as imap
+import "../../tools/mail/lib/message.omg" as message
+import "../../tools/mail/lib/post.omg" as post
+import "../../tools/mail/lib/store.omg" as store
+import "../../tools/mail/lib/vault.omg" as vault
+import "../../tools/mail/lib/write.omg" as write
+import "../../tools/print/lib/trust.omg" as known
+import "../../tools/ui/core.omg" as core
+import "../../tools/ui/ui.omg" as ui
+
+if args[1] == "--post" {
+    post.Postman(accounts.one(args[2]), {wait: 5000, connect: 5000}).run()
+    exit(0)
+}
+if args[1] == "--vault" {
+    vault.serve()
+    exit(0)
+}
+
+alloc dir := args[1]
+alloc keyring := args[2]
+alloc pictures := length(args) > 3 ? args[3] : ""
+alloc ports := json.parse(read_file(dir + "/ports"))
+alloc password := str.trim(read_file(dir + "/pw"))
+proc now() { return time_ms() }     # time of day: the dates of mails and keys
+
+alloc st := {right: 0, wrong: 0}
+proc same(what, want, got) {
+    if want == got {
+        st.right += 1
+        return true
+    }
+    st.wrong += 1
+    emit f"wrong: {what}\n  wanted {json.stringify(want)}\n  got    {json.stringify(got)}"
+    return false
+}
+proc yes(what, is_so) { return same(what, true, is_so) }
+
+# === somebody at the window ==================================================
+
+alloc windows := []
+proc turn() {
+    for w in windows[:] {
+        if w.ended { continue }
+        w.listen()
+        w.tick()
+    }
+    return none
+}
+proc until(what, ms, fn) {
+    alloc end := clock_ms() + ms
+    loop clock_ms() < end {
+        turn()
+        if fn() { return yes(what, true) }
+        sleep_ms(5)
+    }
+    for w in windows { if not w.ended { emit w.outline() } }
+    yes(what, false)
+    if st.wrong > 3 {
+        emit "too much is wrong to go on"
+        exit(1)
+    }
+    return false
+}
+proc rest(ms) {
+    alloc end := clock_ms() + ms
+    loop clock_ms() < end {
+        turn()
+        sleep_ms(5)
+    }
+    return none
+}
+proc find(d, role, name) {
+    alloc best := none
+    for k in d.kids {
+        alloc f := find(k, role, name)
+        if f != none { best := f }
+    }
+    if best != none { return best }
+    return str.starts_with(d.role, role) and d.name == name ? d : none
+}
+proc there(win, role, name) { return find(win.describe(), role, name) != none }
+proc click(win, role, name) {
+    alloc d := find(win.describe(), role, name)
+    if d == none {
+        emit win.outline()
+        return yes(f"there is a {role} {name}", false)
+    }
+    alloc x := d.rect[0] + d.rect[2] // 2
+    alloc y := d.rect[1] + d.rect[3] // 2
+    win.handle(["down", x, y, 1])
+    win.handle(["up", x, y, 1])
+    win.tick()
+    return true
+}
+proc keys_of(win, list) {
+    for k in list { win.handle(["key", k == " " ? "space" : k, 0]) }
+    win.tick()
+    return none
+}
+proc type(win, name, text) {
+    if not click(win, "textbox", name) { return false }
+    win.handle(["key", "a", core.CTRL])
+    keys_of(win, ["backspace"])
+    return keys_of(win, [c for c in text])
+}
+proc held(win, k, with) {
+    win.handle(["key", k, with])
+    win.tick()
+    return none
+}
+proc said(win, text) { return str.contains(win.outline(), text) }
+proc look(win, name) {
+    if pictures == "" { return none }
+    win.tick()
+    alloc before := canvas.target(win.pic)
+    canvas.save_png(f"{pictures}/{name}.png")
+    canvas.target(before)
+    return none
+}
+proc choose(win, name) {
+    for i, r in d.mails.rows {
+        if r[1] == name {
+            d.mails.choose(i, 0)
+            d.mails.show_row(i)
+            return turn()
+        }
+    }
+    return yes(f"there is a mail {name}", false)
+}
+proc rows() { return [r[1] for r in d.mails.rows] }
+
+# === Bob =====================================================================
+
+alloc NOTHING := to_bytes([])
+alloc bobs := vault.Keeper(dir + "/bob", proc() { return now() // 1000 })
+proc bob(what, b) {
+    alloc [a, back] := bobs.work(what, b)
+    if has_key(a, "why") { yes(f"Bob can {what["do"]}: {a.why}", false) }
+    return [a, back]
+}
+alloc his := bob({"do": "make", name: "Bob Miller", mail: "bob@example.org", password: "bobs password", keeps: false}, NOTHING)[0].one
+alloc server := imap.Imap({host: "localhost", port: ports.plain, secure: "plain"}, {})
+server.login("ada", password)
+alloc bobs_box := imap.Imap({host: "localhost", port: ports.plain, secure: "plain"}, {})
+bobs_box.login("bob", password)
+alloc n := [0]
+# how: none for a plain one, or {sign, to}
+proc from_bob(subject, text, how, more) {
+    n[0] += 1
+    alloc b := write.mail({
+        from: {name: "Bob Miller", address: "bob@example.org"}, to: [{name: "Ada", address: "ada@example.org"}], subject: subject, text: text, moment: now() - 3_600_000 + n[0] * 60_000, id: f"{n[0]}@example.org",
+        key: bob({"do": "public", print: his.print}, NOTHING)[1], **more
+    }, false)
+    if how != none { b := bob({"do": "seal", how: "pgp", sign: how.sign ? his.print : "", to: how.to, me: "bob@example.org"}, b)[1] }
+    server.put("INBOX", b, [])
+    return b
+}
+# The newest mail that Bob has got, as he sees it.
+proc bob_reads(subject) {
+    alloc end := clock_ms() + 9000
+    alloc b := none
+    loop clock_ms() < end {
+        turn()
+        bobs_box.select("INBOX", false)
+        alloc all := bobs_box.search(["ALL"])
+        if length(all) > seen.n {
+            b := bobs_box.whole(all[-1])
+            seen.n := length(all)
+            break
+        }
+        sleep_ms(20)
+    }
+    if b == none { return yes("Bob has got a mail", false) }
+    alloc [a, back] := bob({"do": "open", meets: true}, b)
+    alloc m := message.read(back)
+    alloc c := message.content(m)
+    if same("what Bob got", subject, message.said(m, "Subject")) == false { emit bytes_to_string(b) }
+    return {v: a.found, text: message.text(c.shown[0].plain), files: [message.name_of(f) for f in c.files], raw: bytes_to_string(b)}
+}
+alloc seen := {n: 0}
+
+# === the world ===============================================================
+
+known.change(proc(t) { for port in [ports.imaps, ports.smtps] { t[known.name_of("localhost", port)] := {sha256: ports.sum} } })
+accounts.put({
+    id: "ada", name: "Ada Lovelace", address: "ada@example.org", also: [], user: "ada", signature: "", sent: "copy", sign: false, locks: false, ahead: 30, rule: [],
+    imap: {host: "localhost", port: ports.imaps, secure: "tls"}, smtp: {host: "localhost", port: ports.smtps, secure: "tls"}
+})
+from_bob("Hello", "Here is my key, it comes along.\n", none, {})
+from_bob("Signed", "I have signed this.\n", {sign: true, to: none}, {})
+
+alloc win := ui.Window("Mail", 1080, 700)
+append(windows, win)
+alloc d := desk.Desk(win, {args: args, now: proc() { return now() }, hours: "24", open: proc(w) { append(windows, w) return w }, call: post.call})
+win.show(d.root)
+win.layout()
+d.begin()
+proc log_in() {
+    until("the password is asked for", 9000, proc() { return there(win, "textbox", "Password") })
+    type(win, "Password", password)
+    keys_of(win, ["enter"])
+    return until("the mails are there", 9000, proc() { return "Signed" in rows() })
+}
+log_in()
+
+# === what comes, without a key of one's own ==================================
+
+choose(win, "Hello")
+until("a mail that is not signed", 9000, proc() { return said(win, "Here is my key") })
+rest(300)
+yes("says nothing about it", not said(win, "Signed with") and not there(win, "button", "Details…"))
+choose(win, "Signed")
+until("a signed one says so", 9000, proc() { return said(win, "Signed with the key that Bob Miller has used since ") })
+look(win, "signed")
+click(win, "button", "Details…")
+yes("everything about it", said(win, "The signature is right: what was signed has not changed.") and said(win, signatures.number(his.print)) and said(win, "You have not compared its number yet."))
+look(win, "details")
+click(win, "button", "Compare the number…")
+yes("the number to compare", said(win, "Is this their key?") and said(win, signatures.number(his.print)))
+look(win, "compare")
+click(win, "button", "It is the same")
+until("then it is sure", 3000, proc() { return said(win, "\"Signed by Bob Miller.\"") })
+look(win, "sure")
+d.write("")
+alloc w := windows[-1]
+yes("without a key of one's own nothing is said while writing", not there(w, "checkbox", "Sign") and not there(w, "checkbox", "Encrypt"))
+w.shut_by_user()
+
+# === a key of one's own ======================================================
+
+d.keys_of(accounts.all()[0])
+until("there is none", 3000, proc() { return said(win, "dialog \"Your keys\"") })
+yes("so what it is good for is said", said(win, "With a key of your own"))
+look(win, "no-keys")
+click(win, "button", "Make one…")
+yes("the name is there", said(win, "textbox \"Your name\" = Ada Lovelace") and said(win, "ada@example.org"))
+type(win, "Password", "short")
+type(win, "Password again", "other")
+click(win, "button", "Make it")
+yes("a short password is not taken", said(win, "At least 8 characters, please.") and said(win, "The two are not the same."))
+look(win, "make")
+type(win, "Password", "Adas password")
+type(win, "Password again", "Adas password")
+click(win, "button", "Make it")
+until("it is made", 20000, proc() { return there(win, "checkbox", "Sign all mails") })
+look(win, "keys")
+click(win, "checkbox", "Sign all mails")
+same("signing is kept for this account", [true, false], [accounts.all()[0].sign, accounts.all()[0].locks])
+click(win, "button", "Close")
+rest(100)
+alloc mine := vault.Keeper(signatures.folder(), proc() { return now() // 1000 })
+alloc hers := mine.work({"do": "own"}, NOTHING)[0].own
+same("the key", [1, "pgp", ["ada@example.org"], ""], [length(hers), hers[0].how, hers[0].mails, hers[0].state])
+
+# === writing =================================================================
+
+proc new_window(name) {
+    alloc x := windows[-1]
+    until(f"a window: {name}", 9000, proc() { return there(x, "checkbox", "Sign") })
+    return x
+}
+proc gone(x) { return x.ended or not x.open }
+d.write("")
+w := new_window("a new mail")
+yes("it is signed because all are", said(w, "checkbox \"Sign\" [checked]") and said(w, "checkbox \"Encrypt\" [unchecked]"))
+type(w, "To", "bob@example.org")
+until("there is a key of Bob", 3000, proc() { return said(w, "There are keys of all who get it.") })
+look(w, "write")
+type(w, "Subject", "Plain but signed")
+click(w, "textbox", "The mail")
+keys_of(w, [c for c in "I am Ada."])
+click(w, "button", "Send")
+until("it is sent", 9000, proc() { return gone(w) })
+alloc got := bob_reads("Plain but signed")
+same("Bob sees the signature, and her key came along", [false, true, "I am Ada.", ["right"], [hers[0].print], ["new"]], [got.v.locked, got.v.opened, str.trim(got.text), [x.state for x in got.v.signs], [x.print for x in got.v.signs], [x.trust for x in got.v.signs]])
+
+d.write("")
+w := new_window("another one")
+type(w, "To", "bob@example.org, carol@example.org")
+click(w, "checkbox", "Encrypt")
+until("somebody without a key is named", 3000, proc() { return said(w, "There is no key of carol@example.org.") })
+look(w, "missing")
+type(w, "Subject", "The secret plan")
+click(w, "textbox", "The mail")
+keys_of(w, [c for c in "Meet me at noon."])
+click(w, "button", "Send")
+until("it is not sent", 3000, proc() { return said(w, "It cannot be encrypted for everybody") })
+look(w, "not-everybody")
+click(w, "button", "Cancel")
+type(w, "To", "Bob <bob@example.org>")
+until("only Bob", 3000, proc() { return said(w, "Only those who get it can read it.") })
+look(w, "encrypt")
+proc everything_in(folder) {
+    alloc out := []
+    for name in read_dir(folder) {
+        alloc p := path.join(folder, name)
+        # the door of the postman is no file
+        if is_dir(p) { out := out + everything_in(p) } elif name != "door" { append(out, [p, store.whole(p)]) }
+    }
+    return out
+}
+proc in_files(folder, word) {
+    alloc out := []
+    for [p, b] in everything_in(folder) { if str.contains(bytes_to_string(to_bytes([c < 128 ? c : 63 for c in b])), word) { append(out, p) } }
+    return out
+}
+alloc place := path.dirname(d.posts["ada"].box.dir)
+proc sealed_ones() { return length([p for [p, b] in everything_in(place) if str.ends_with(p, "text.sealed")]) }
+until("what is being written is noted", 9000, proc() { return sealed_ones() == 1 })
+same("on the disk it is only encrypted", [[], []], [in_files(place, "Meet me at noon"), in_files(place, "secret plan")])
+click(w, "button", "Send")
+until("it is sent, too", 9000, proc() { return gone(w) })
+got := bob_reads("The secret plan")
+same("Bob can read it", [true, true, "Meet me at noon.", ["right"], [true]], [got.v.locked, got.v.opened, str.trim(got.text), [x.state for x in got.v.signs], [x.fits for x in got.v.signs]])
+yes("nobody else sees what it is about", not str.contains(got.raw, "secret plan") and not str.contains(got.raw, "Meet me"))
+until("a copy is among those sent", 9000, proc() {
+    server.select("Sent", false)
+    return length(server.search(["ALL"])) == 2
+})
+alloc copy := bytes_to_string(server.whole(server.search(["ALL"])[-1]))
+yes("encrypted as well", str.contains(copy, "multipart/encrypted") and not str.contains(copy, "secret plan"))
+same("nothing of it is left on the disk", [], in_files(place, "Meet me at noon"))
+
+# === reading what is encrypted ===============================================
+
+from_bob("Secrets", "The number is 4711.\n", {sign: true, to: ["ada@example.org"]}, {files: [{name: "map.txt", kind: "text/plain", data: string_bytes("here\n")}]})
+until("it is there", 9000, proc() { return "Encrypted mail" in rows() })
+choose(win, "Encrypted mail")
+until("it opens by itself, the key is open already", 9000, proc() { return said(win, "The number is 4711.") })
+yes("with its real subject", said(win, "Secrets") and said(win, "This mail was encrypted. Signed by Bob Miller.") and there(win, "button", "map.txt  (5 bytes)"))
+look(win, "opened")
+# as if the program had just been started
+d.vault.end()
+choose(win, "Hello")
+rest(200)
+choose(win, "Encrypted mail")
+until("its password is needed", 9000, proc() { return said(win, "This mail is encrypted. It opens with the password of your key.") })
+yes("nothing of it is shown", not said(win, "4711") and not said(win, "encrypted.asc") and not said(win, "Secrets"))
+look(win, "locked")
+click(win, "button", "Open it…")
+yes("it is asked for", said(win, "The password of your key for Ada Lovelace <ada@example.org>:"))
+type(win, "Password", "wrong password")
+click(win, "button", "Open")
+until("a wrong one is told", 9000, proc() { return said(win, "That is not the password.") })
+look(win, "wrong-password")
+type(win, "Password", "Adas password")
+click(win, "button", "Open")
+until("the right one opens it", 9000, proc() { return said(win, "The number is 4711.") and not said(win, "dialog") })
+
+# === answering it ============================================================
+
+click(win, "button", "Reply")
+w := new_window("an answer")
+yes("what was secret stays it", said(w, "checkbox \"Encrypt\" [checked]") and said(w, "checkbox \"Sign\" [checked]") and w.title == "Re: Secrets" and said(w, "> The number is 4711."))
+look(w, "answer")
+click(w, "checkbox", "Encrypt")
+click(w, "button", "Send")
+until("without encryption it asks first", 9000, proc() { return said(w, "Send it without encryption?") })
+look(w, "without")
+click(w, "button", "Cancel")
+click(w, "checkbox", "Encrypt")
+# a draft of it
+click(w, "button", "Keep as a draft")
+until("it is a draft", 9000, proc() { return gone(w) })
+proc in_drafts() {
+    server.select("Drafts", false)
+    return server.search(["ALL"])
+}
+until("on the server", 9000, proc() { return length(in_drafts()) == 1 })
+alloc draft := bytes_to_string(server.whole(in_drafts()[0]))
+yes("which cannot read it", str.contains(draft, "multipart/encrypted") and not str.contains(draft, "Secrets") and not str.contains(draft, "4711"))
+click(win, "option", "Drafts")
+until("it is among the drafts", 9000, proc() { return length(d.mails.rows) == 1 })
+d.mails.choose(0, 0)
+until("and opens here", 9000, proc() { return said(win, "> The number is 4711.") })
+d.open_it()
+w := new_window("the draft")
+yes("as it was", said(w, "checkbox \"Encrypt\" [checked]") and w.title == "Re: Secrets" and said(w, "textbox \"To\" = Bob Miller <bob@example.org>"))
+click(w, "textbox", "The mail")
+keys_of(w, [c for c in "Thank you!"])
+until("it is noted", 9000, proc() { return sealed_ones() == 1 })
+
+# === what was being written when the program ended ===========================
+
+alloc lies := path.join(d.posts["ada"].box.dir, "writing")
+alloc were := everything_in(lies)
+held(w, "w", core.CTRL)
+click(w, "button", "Throw away")
+until("it is thrown away", 3000, proc() { return gone(w) })
+for [p, b] in were {
+    store.make_all(path.dirname(p))
+    store.save(p, b)
+}
+d.vault.end()
+alloc many := length(windows)
+d.recover()
+until("its password is asked for", 9000, proc() { return said(win, "The password of your key for") })
+click(win, "button", "Cancel")
+rest(200)
+yes("without it nothing is lost", length(windows) == many and length(read_dir(lies)) == 1)
+d.recover()
+until("it is asked for again", 9000, proc() { return said(win, "The password of your key for") })
+type(win, "Password", "Adas password")
+keys_of(win, ["enter"])
+until("what was written is there again", 9000, proc() { return length(windows) > many and said(windows[-1], "Thank you!") })
+w := windows[-1]
+click(w, "button", "Send")
+until("and can be sent", 9000, proc() { return gone(w) })
+got := bob_reads("Re: Secrets")
+same("Bob reads it", [true, ["right"], true], [got.v.locked, [x.state for x in got.v.signs], str.contains(got.text, "Thank you!")])
+until("the draft is gone", 9000, proc() { return in_drafts() == [] })
+
+# === somebody else with the name of Bob ======================================
+
+click(win, "option", "Inbox")
+bobs.close()
+bobs := vault.Keeper(dir + "/other", proc() { return now() // 1000 })
+alloc first := his
+his := bob({"do": "make", name: "Bob Miller", mail: "bob@example.org", password: "another password", keeps: false}, NOTHING)[0].one
+from_bob("New number", "Take this one from now on.\n", {sign: true, to: none}, {})
+until("another mail", 9000, proc() { return "New number" in rows() })
+choose(win, "New number")
+until("another key is told", 9000, proc() { return said(win, "but not with the key that bob@example.org had before") })
+look(win, "other")
+click(win, "button", "Details…")
+look(win, "other-details")
+click(win, "button", "Take the new key…")
+yes("it says what that means", said(win, "Take the new key?") and said(win, "Ask them first"))
+click(win, "button", "Cancel")
+alloc all := mine.work({"do": "known"}, NOTHING)[0].known
+same("the first one is still the one that counts", [[first.print], [his.print]], [[k.print for k in all], [k.other.print for k in all]])
+keybox.others(win, d.vault)
+until("the list of keys", 3000, proc() { return said(win, "option \"Bob Miller <bob@example.org>\" [selected]") and there(win, "button", "Take the new key…") })
+look(win, "others")
+click(win, "button", "Take the new key…")
+yes("the new number is compared", said(win, "Is this their key?") and said(win, signatures.number(his.print)))
+click(win, "button", "It is the same")
+until("it is taken", 3000, proc() { return said(win, "option \"Bob Miller <bob@example.org>\" [selected]") and not there(win, "button", "Take the new key…") })
+click(win, "button", "Close")
+all := mine.work({"do": "known"}, NOTHING)[0].known
+same("in place of the first one", [[his.print], [none]], [[k.print for k in all], [k.other for k in all]])
+
+# === keys in files ===========================================================
+
+alloc carol := vault.Keeper(dir + "/carol", proc() { return now() // 1000 })
+alloc cs := carol.work({"do": "make", name: "Carol", mail: "carol@example.org", password: "carols password", keeps: false}, NOTHING)[0].one
+from_bob("The key of Carol", "It is here.\n", none, {files: [{name: "carol.asc", kind: "application/pgp-keys", data: carol.work({"do": "public", print: cs.print}, NOTHING)[1]}]})
+until("a mail with a key as a file", 9000, proc() { return "The key of Carol" in rows() })
+choose(win, "The key of Carol")
+until("is read", 9000, proc() { return said(win, "It is here.") })
+alloc file := [f for f in d.reading.c.files if message.name_of(f) == "carol.asc"][0]
+d.take_file(win, file, true)
+until("it is asked whether to take it", 3000, proc() { return said(win, "Take this key?") and said(win, "Carol <carol@example.org>") and said(win, signatures.number(cs.print)) })
+look(win, "take")
+click(win, "button", "Take it")
+until("it is kept", 3000, proc() { return said(win, "The key is kept") })
+click(win, "button", "OK")
+same("among those of others", ["bob@example.org", "carol@example.org"], [k.address for k in mine.work({"do": "known"}, NOTHING)[0].known])
+# to both, and one of them in secret
+d.write("")
+w := new_window("to several")
+click(w, "button", "Copies…")
+type(w, "To", "carol@example.org")
+type(w, "Hidden copy to", "bob@example.org")
+type(w, "Subject", "For both")
+click(w, "checkbox", "Encrypt")
+click(w, "button", "Send")
+until("the server does not know Carol", 9000, proc() { return said(win, "was not sent, the server refused it: carol@example.org") })
+look(win, "refused")
+keys_of(win, ["escape"])
+click(win, "option", "Waiting to be sent")
+until("it waits, and its subject is not said", 3000, proc() { return length(d.mails.rows) == 1 and str.starts_with(d.mails.rows[0][1], "Encrypted mail") })
+d.mails.choose(0, 0)
+until("but here it can be read", 3000, proc() { return said(win, "For both") })
+look(win, "waits")
+d.open_it()
+w := new_window("what waits")
+yes("it is as it was", w.title == "For both" and said(w, "checkbox \"Encrypt\" [checked]") and said(w, "textbox \"Hidden copy to\" = bob@example.org"))
+type(w, "To", "ada@example.org")
+type(w, "Subject", "Not for Carol")
+click(w, "button", "Send")
+until("without her it goes", 9000, proc() { return gone(w) })
+got := bob_reads("Not for Carol")
+yes("Bob in secret", got.v.opened and not str.contains(got.raw, "Bcc") and str.contains(got.raw, "ada@example.org"))
+got := none
+until("and Ada", 9000, proc() {
+    server.select("INBOX", false)
+    return length(server.search(["ALL"])) == 6
+})
+alloc to_ada := server.whole(server.search(["ALL"])[-1])
+alloc [verdict, inside] := mine.work({"do": "open", meets: false}, to_ada)
+same("whose mail does not tell of him", ["locked", false], [verdict.found.why, str.contains(bytes_to_string(to_ada), "bob@example.org")])
+
+# === all mails encrypted, and the keyring ====================================
+
+alloc service := process_start([keyring, "--serve"], {stdin: "pipe"})
+tcp_write(service.stdin, json.stringify({password: "first"}) + "\n")
+until("the keyring runs", 9000, proc() { return keys.state() == "open" })
+d.keys_of(accounts.all()[0])
+until("her keys", 3000, proc() { return there(win, "checkbox", "Encrypt whenever there is a key of everybody who gets the mail") })
+click(win, "checkbox", "Encrypt whenever there is a key of everybody who gets the mail")
+same("both are kept", [true, true], [accounts.all()[0].sign, accounts.all()[0].locks])
+click(win, "button", "Remove…")
+yes("what that means is said", said(win, "Remove this key?") and said(win, "can never be read again on this computer"))
+look(win, "remove")
+click(win, "button", "Cancel")
+rest(100)
+d.keys_of(accounts.all()[0])
+until("her keys again", 3000, proc() { return there(win, "button", "Make one…") })
+click(win, "button", "Make one…")
+yes("nobody has to think of a password", not there(win, "textbox", "Password") and said(win, "the keyring opens it"))
+look(win, "make-kept")
+click(win, "button", "Make it")
+until("a second one", 9000, proc() { return length(mine.work({"do": "own"}, NOTHING)[0].own) == 2 })
+until("is in the list", 9000, proc() { return there(win, "button", "Close") })
+click(win, "button", "Close")
+alloc second := [k for k in mine.work({"do": "own"}, NOTHING)[0].own if k.print != hers[0].print][0]
+yes("and its password in the keyring", length(keys.get("signature/" + second.print) ?? "") == 32)
+d.write("mailto:bob@example.org")
+w := new_window("for Bob")
+until("it is encrypted by itself", 3000, proc() { return said(w, "checkbox \"Encrypt\" [checked]") })
+type(w, "To", "bob@example.org, nobody@example.org")
+until("not when somebody has no key", 3000, proc() { return said(w, "checkbox \"Encrypt\" [unchecked]") })
+# sent before anybody has looked for the key
+type(w, "To", "bob@example.org")
+type(w, "Subject", "Quick")
+held(w, "enter", core.CTRL)
+until("it is sent", 20000, proc() { return gone(w) or said(w, "The password of your key") or said(win, "The password of your key") })
+if not gone(w) {
+    type(w, "Password", "Adas password")
+    keys_of(w, ["enter"])
+    until("with its password", 9000, proc() { return gone(w) })
+}
+got := bob_reads("Quick")
+same("encrypted, although nobody has waited for that", true, got.v.locked)
+
+
+# a mail in a window of its own has its real subject there, and does without the first one
+click(win, "option", "Inbox")
+until("the inbox again", 3000, proc() { return "Signed" in rows() })
+choose(win, "Signed")
+rest(200)
+d.open_apart()
+alloc apart := windows[-1]
+until("a mail in a window of its own", 9000, proc() { return apart.title == "Signed" and there(apart, "button", "Details…") })
+apart.shut_by_user()
+d.write("mailto:bob@example.org")
+w := new_window("the last one")
+until("it is encrypted, too", 3000, proc() { return said(w, "checkbox \"Encrypt\" [checked]") })
+win.shut_by_user()
+d.vault.end()
+type(w, "Subject", "All alone")
+click(w, "button", "Send")
+until("a mail can be sent when the first window is gone", 9000, proc() { return gone(w) })
+got := bob_reads("All alone")
+same("encrypted", true, got.v.locked)
+
+# === the command =============================================================
+
+alloc mail := path.join(path.dirname(executable_path()), "mail")
+proc run(words, input) {
+    alloc p := process_start([mail, *words], {stdin: "pipe", stdout: "pipe", stderr: "pipe"})
+    tcp_write(p.stdin, input)
+    tcp_close(p.stdin)
+    alloc out := []
+    for h in [p.stdout, p.stderr] {
+        alloc whole := to_bytes([])
+        loop true {
+            alloc more := tcp_read(h, 65536)
+            if length(more) == 0 { break }
+            whole := whole + more
+        }
+        tcp_close(h)
+        append(out, bytes_to_string(whole))
+    }
+    return [process_wait(p.process, -1), *out]
+}
+alloc uid := [k for k in d.posts["ada"].box.list("INBOX").names() if d.posts["ada"].box.list("INBOX").get(k).b == "[...]"][0]
+alloc r := run([uid], "")
+yes("a script cannot open it without the password", r[0] == 1 and str.contains(r[2], "the password of your key is not in the keyring") and not str.contains(r[1] + r[2], "4711"))
+# her newest key signs
+alloc known_by_it := keys.get("signature/" + second.print)
+keys.drop("signature/" + second.print)
+r := run(["-s", "Locked", "bob@example.org"], "It is late.\n")
+yes("nor sign with it", r[0] == 1 and str.contains(r[2], "with -P it is not signed"))
+keys.put("signature/" + second.print, known_by_it, "Key of ada@example.org")
+keys.put("signature/" + hers[0].print, "Adas password", "Key of ada@example.org")
+r := run([uid], "")
+same("with the keyring it reads", [0, ""], [r[0], r[2]])
+yes("what it says", str.contains(r[1], "Subject: Secrets\n") and str.contains(r[1], "\nSecurity: This mail was encrypted. Signed with the name Bob Miller, but not with the key that bob@example.org had before. Ask them whether they have a new one.\n\nThe number is 4711.\n"))
+r := run(["-E", "-s", "From a script", "bob@example.org"], "It is late.\n")
+same("it sends encrypted", [0, "", ""], r)
+got := bob_reads("From a script")
+same("which Bob reads, and it is the newest key", [true, ["right"], [second.print], "It is late."], [got.v.locked, [x.state for x in got.v.signs], [x.print for x in got.v.signs], str.trim(got.text)])
+r := run(["-P", "-s", "As a postcard", "bob@example.org"], "Hello.\n")
+got := bob_reads("As a postcard")
+same("or as everybody can read it", [0, false, []], [r[0], got.v.locked, got.v.signs])
+r := run(["-E", "-s", "To nobody", "nobody@example.org"], "Hello.\n")
+same("without a key nothing goes", [1, "mail: there is no key of nobody@example.org, so nothing was sent\n"], [r[0], r[2]])
+same("nothing waits", [], [o.subject for o in d.posts["ada"].box.out() if not o.locks])
+
+d.end()
+tcp_close(service.stdin)
+process_wait(service.process, 5000)
+bobs.close()
+carol.close()
+mine.close()
+emit f"{st.right} right, {st.wrong} wrong"
