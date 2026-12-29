@@ -59,12 +59,16 @@ second. One that has to wait for something returns `pending()` and answers later
 | [`body_text`](#body_text) | The body as text. |
 | [`body_json`](#body_json) | The value that was sent as JSON. |
 | [`form`](#form) | The fields of a form that a page has sent with POST. |
+| [`form_all`](#form_all) | The same with all the values of each field, for boxes to tick and lists to choose several from. |
+| [`files`](#files) | The files that a page has sent in a form with `enctype="multipart/form-data"`, each as `{field, name, type, body}`: the field of the form, the name that the file has there, what it is said to be, and its bytes. |
 | [`cookies`](#cookies) | The cookies that came with the request. |
+| [`set_cookie`](#set_cookie) | Gives a cookie along with an answer, and gives the answer back. |
 | [`get`](#get) | `d[key]`, or `other` when there is no such key: for `req.query` and forms. |
 | [`html_escape`](#html_escape) | Text so that it means nothing in HTML, also between quotes of either kind. |
 | [`url_decode`](#url_decode) | `%20` and the like back into what they stand for. |
 | [`url_encode_path`](#url_encode_path) | A path so that it can stand in an address. |
 | [`parse_query`](#parse_query) | What stands behind the `?` of an address, as a dict. |
+| [`parse_query_all`](#parse_query_all) | The same with all the values of each name. |
 | [`http_date`](#http_date) | A time as headers have it, from milliseconds since 1970. |
 | [`parse_http_date`](#parse_http_date) | The other way, in seconds since 1970; -1 when it is no such date. |
 | [`reason`](#reason) | What a status is called. |
@@ -85,7 +89,7 @@ second. One that has to wait for something returns `pending()` and answers later
 | [`Server.listen`](#serverlisten) | Serves until the server is stopped: by `stop`, by Ctrl-C or by SIGTERM. |
 | [`Server.start`](#serverstart) | For programs that do something else as well: `start()` begins to listen, and each `poll(ms)` serves for up to so long. |
 | [`Server.poll`](#serverpoll) | Serves for up to `ms`, see `start`. |
-| [`Server.stop`](#serverstop) | Ends the server in good order: nobody new comes in, connections without a request are closed, and requests that are being answered have `within_ms` (the option `shutdown_timeout_ms`) to finish. |
+| [`Server.stop`](#serverstop) | Ends the server in good order: nobody new comes in, connections without a request are closed, and requests that have come in by now have `within_ms` (the option `shutdown_timeout_ms`) to be answered. |
 | [`Server.running`](#serverrunning) | Is it running? |
 | [`Server.port`](#serverport) | The port, which is the real one after `start()` also with the option `port: 0`. |
 | [`Server.respond`](#serverrespond) | The answer to a request whose handler has returned `pending()`. |
@@ -275,21 +279,21 @@ The body as text.
 http.body_text({body: string_bytes("hello")})      # "hello"
 ```
 
+When it is no UTF-8 this raises a `BadRequest`. In a handler nobody has to catch that: the client
+gets a 400 that says so. The same goes for the procs below, and for every
+`raise("BadRequest", "what is wrong")` of your own.
+
 ## body_json
 
 ```omg
 http.body_json(req: Dict)
 ```
 
-The value that was sent as JSON.
+The value that was sent as JSON. What is no JSON is a `BadRequest`.
 
 ```omg
 http.body_json({body: string_bytes("[1, 2]")})      # [1, 2]
 ```
-
-When it is no JSON this raises a `BadRequest`. In a handler nobody has to catch that: the client
-gets a 400 that says so. The same goes for every `raise("BadRequest", "what is wrong")` of your
-own.
 
 ## form
 
@@ -303,8 +307,45 @@ The fields of a form that a page has sent with POST.
 http.form({body: string_bytes("name=Ada+L&x=%26")})      # {name: "Ada L", x: "&"}
 ```
 
-Anybody can leave a field out, so ask with `has_key` or `get`. Forms with files in them
-(`multipart/form-data`) are not read.
+Anybody can leave a field out, so ask with `has_key` or `get`. Of a field that was sent twice this
+has the last value. Forms with files in them (`multipart/form-data`) are read as well, and `files`
+has the files.
+
+## form_all
+
+```omg
+http.form_all(req: Dict): {[String]}
+```
+
+The same with all the values of each field, for boxes to tick and lists to choose several from.
+
+```omg
+http.form_all({body: string_bytes("day=mon&day=fri")})      # {day: ["mon", "fri"]}
+```
+
+## files
+
+```omg
+http.files(req: Dict): [Dict]
+```
+
+The files that a page has sent in a form with `enctype="multipart/form-data"`, each as `{field,
+name, type, body}`: the field of the form, the name that the file has there, what it is
+said to be, and its bytes.
+
+```omg
+app.post("/pictures", proc(req) {
+    for file in http.files(req) {
+        if file.field == "picture" { files.write_bytes(f"pictures/{new_number()}.jpg", file.body) }
+    }
+    return http.redirect(303, "/pictures")
+})
+```
+
+The name and the type are what the sender says. The name never has a folder in it, but it can be
+that of a file which you have already, so better give files names of your own. All of the request is
+in memory, and `max_body_bytes` says how much that may be: the usual megabyte is little for
+pictures.
 
 ## cookies
 
@@ -317,6 +358,31 @@ The cookies that came with the request.
 ```omg
 http.cookies({headers: {cookie: "sid=31; theme=dark"}})      # {sid: "31", theme: "dark"}
 ```
+
+## set_cookie
+
+```omg
+http.set_cookie(res: Dict, name: String, value: String, options: Dict := {}): Dict
+```
+
+Gives a cookie along with an answer, and gives the answer back.
+
+```omg
+alloc r := http.set_cookie(http.text(200, "hello\n"), "sid", "31", {max_age: 3600, secure: true})
+r.headers["Set-Cookie"]      # "sid=31; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Lax"
+```
+
+| | | |
+| --- | --- | --- |
+| `max_age` | `none` | Seconds to keep it; `none`: until the browser is closed; 0: throw it away. |
+| `secure` | `false` | Only by HTTPS. Set it on every site that has HTTPS. |
+| `http_only` | `true` | Scripts of the page do not see it. |
+| `same_site` | `"Lax"` | Pages of other sites send it only along with a link that was followed. `"Strict"`: never, `"None"`: always. |
+| `path` | `"/"` | Below which path. |
+| `domain` | `""` | Also for the names below this one; `""`: for this host alone. |
+
+Anybody can change the cookies that they send. What must not be changed has to be a
+number that nobody can guess (`crypto.random_bytes`) and that your side knows, or signed.
 
 ## get
 
@@ -379,6 +445,18 @@ What stands behind the `?` of an address, as a dict. A name given twice keeps it
 
 ```omg
 http.parse_query("a=1&b=two+words")      # {a: "1", b: "two words"}
+```
+
+## parse_query_all
+
+```omg
+http.parse_query_all(s: String): {[String]}
+```
+
+The same with all the values of each name.
+
+```omg
+http.parse_query_all("tag=a&tag=b")      # {tag: ["a", "b"]}
 ```
 
 ## http_date
@@ -447,7 +525,7 @@ not is a ValueError.
 | `shutdown_timeout_ms` | `10000` | How long a stop waits for requests that are being answered. |
 | `handle_signals` | `true` | Stop in good order on Ctrl-C and SIGTERM. |
 | `server_name` | `"omg-http"` | The header `Server`; `""`: none. |
-| `log` | `true` | A line for each request on the terminal; `false`: none; or a `proc(line)`. |
+| `log` | `true` | A line for each request on the terminal; `false`: none; or a `proc(line)`. What goes wrong in the program itself is written to the error output with `true` and with `false`. |
 
 With `compress` answers of 1000 bytes and more go out packed to clients that can unpack them, if
 they are of a kind that shrinks: text, not pictures. Leave it off for pages that hold a secret
@@ -585,9 +663,11 @@ Answers for paths that no route has.
 on_error(handler: Proc): Bool
 ```
 
-Is told when a handler fails, `proc(req, err)`, and may give the answer. Without it an error is
-written to the terminal and the visitor gets a 500 that says nothing about it, and a
-`BadRequest` is a 400 with its text.
+Is told when a handler fails, `proc(req, err)`, and may give the answer. Without it the visitor
+gets a 500 that says nothing about the error, and a `BadRequest` is a 400 with its text.
+`traceback()` in it says where the error comes from. An error is also written to the log,
+or to the error output, with the lines of the program that it went through; a
+`BadRequest` is not.
 
 ## Server.listen
 
@@ -626,8 +706,8 @@ stop(within_ms: Int? := none): Bool
 ```
 
 Ends the server in good order: nobody new comes in, connections without a request are
-closed, and requests that are being answered have `within_ms` (the option
-`shutdown_timeout_ms`) to finish. A second call ends it at once.
+closed, and requests that have come in by now have `within_ms` (the option
+`shutdown_timeout_ms`) to be answered. A second call ends it at once.
 
 ## Server.running
 
