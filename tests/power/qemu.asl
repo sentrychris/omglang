@@ -7,6 +7,9 @@
  *   COM2, port 0x2FF    how full the battery is, in per cent
  *   COM3, port 0x3EF    1: the lid is closed, 2: there is no cable
  *
+ * And its first processor says that it can sleep deeply. QEMU's own cannot, but the kernel
+ * believes it with the option idle=any.
+ *
  * What says that something has moved is QEMU's event for a card that is plugged in: into
  * slot 4 or 6 for the lid (device_add ...,addr=4), and slot 5 for the cable. Each slot
  * can say it once.
@@ -19,6 +22,18 @@ DefinitionBlock ("qemu.aml", "SSDT", 2, "OMG", "QEMU", 1)
     External (\_SB.PCI0.S20, DeviceObj)
     External (\_SB.PCI0.S28, DeviceObj)
     External (\_SB.PCI0.S30, DeviceObj)
+    External (\_SB.CPUS.C000, ProcessorObj)
+
+    Scope (\_SB.CPUS.C000)
+    {
+        Name (_CST, Package ()
+        {
+            3,
+            Package () { ResourceTemplate () { Register (FFixedHW, 1, 2, 0x01, 1) }, 1, 1, 1000 },
+            Package () { ResourceTemplate () { Register (FFixedHW, 1, 2, 0x20, 3) }, 2, 127, 200 },
+            Package () { ResourceTemplate () { Register (FFixedHW, 1, 2, 0x60, 3) }, 3, 1048, 60 }
+        })
+    }
 
     Scope (\_SB)
     {

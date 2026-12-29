@@ -4,6 +4,10 @@
 #
 #   omg-power             how they are now
 #   omg-power sleep       have the computer rest, as root
+#   omg-power processor [SECONDS]     how deeply the processor sleeps, how fast it runs, how
+#                         hot it is, and for root how much power it takes: over 5 seconds
+#   omg-power compare [MINUTES]       as root: whether that helps on this computer. A quarter
+#                         of the time each without and with it, twice, 8 minutes in all
 #   omg-power --service   look after them: run by the first program, as root
 #             --every 10  so many seconds are between two looks at the battery, which does
 #                         not always say when it has changed; while the computer rests
@@ -29,6 +33,9 @@
 #   {"do": "touchpads"}   what the tables say about touchpads: for root. See pointing.omg
 #   {"do": "wireless", "place": "0000:00:14.3"}
 #                         and about how strongly that card may send. See wireless.omg
+#   {"do": "processor", "idle": "hlt", "speed": "fixed"}
+#                         as if the settings below said so, until this program hangs up or
+#                         says it without them: for root
 #
 # The computer rests when its lid is closed or somebody presses the button for that. The
 # power button switches it off, and so does this program just before the battery is empty.
@@ -36,6 +43,16 @@
 #
 #   lid = "sleep"         or "nothing"
 #   button = "off"        or "sleep" or "nothing"
+#   idle = "deep"         how deeply the processor may sleep while it has nothing to do: as
+#                         the tables say, "light" (C1), or "hlt", as without this program
+#   speed = "auto"        how it chooses its speed: with less power on the battery than at
+#                         the mains, "quick", "saving", "fixed" as when it started, or
+#                         "firmware", which leaves it as the firmware wanted
+#
+# A processor that does not wake up from a deep sleep stops the computer. So the first two
+# minutes of it after each start are a try, noted in /var/lib/power: after two that did not
+# end well, it only sleeps lightly, until the file is gone, the system is another one, or
+# the settings say "deep" themselves.
 
 import "std/dict" as dict
 import "std/json" as json
@@ -43,23 +60,31 @@ import "std/str" as str
 import "std/toml" as toml
 import "../init/control.omg" as control
 import "aml.omg" as aml
+import "compare.omg" as compare
 import "hardware.omg" as hardware
 import "machine.omg" as machine
+import "measure.omg" as measure
 import "pointing.omg" as pointing
+import "processor.omg" as processor
 import "sleep.omg" as sleep
 import "supplies.omg" as supplies
+import "trial.omg" as trial
 import "wireless.omg" as wireless
 
 alloc SOCKET           := "/run/power"
 alloc EVENTS           := "/dev/acpi"
 alloc SETTINGS         := "/etc/power.toml"
-alloc CHOICES          := {lid: ["sleep", "nothing"], button: ["off", "sleep", "nothing"]}
+alloc CHOICES          := {
+    lid: ["sleep", "nothing"], button: ["off", "sleep", "nothing"],
+    idle: ["deep", "light", "hlt"], speed: ["auto", "quick", "saving", "fixed", "firmware"]
+}
+alloc IDLE             := "/proc/idle"
 alloc EMPTY            := 2               # per cent: so little that it has to be switched off
 alloc LOW              := 10              # and so little that it is looked at more often
 alloc MOST             := 32              # programs that listen
 alloc LONGEST          := 1000            # characters in what one of them says
 
-alloc st := {every: 10, listeners: [], said: "", known: "", full_enough: false, leaving: false}
+alloc st := {every: 10, listeners: [], said: "", known: "", full_enough: false, leaving: false, wisher: none}
 
 # === The Service ============================================================
 
@@ -72,17 +97,34 @@ proc now() {
 }
 
 # What somebody has written into the file, or what we would do.
-proc wanted(name) {
-    alloc choices := CHOICES[name]
-    if not file_exists(SETTINGS) { return choices[0] }
+proc wanted(name) { return written(name) ?? CHOICES[name][0] }
+
+# The same, or none when nobody has written it.
+proc written(name) {
+    if not file_exists(SETTINGS) { return none }
     try {
         alloc h := file_open(SETTINGS, "r")
-        alloc v := choices[0]
-        try { v := dict.get(toml.parse(file_read(h)), name, v) } finally { file_close(h) }
-        if v in choices { return v }
-        emit f"{SETTINGS}: {name} can be {choices}"
-    } except e { emit f"{SETTINGS}: {e}" }
-    return choices[0]
+        alloc v := none
+        try { v := dict.get(toml.parse(file_read(h)), name, none) } finally { file_close(h) }
+        if v == none or v in CHOICES[name] { return v }
+        machine.say(f"{SETTINGS}: {name} can be {CHOICES[name]}")
+    } except e { machine.say(f"{SETTINGS}: {e}") }
+    return none
+}
+
+# How deeply it may sleep, when some have tried and did not come back.
+proc wanted_processor(name) {
+    if name == "idle" and written(name) == none and trial.failed() { return "light" }
+    return wanted(name)
+}
+
+proc look_at_processor() {
+    try { return measure.look(slurp(IDLE)) } except e { return measure.look("") }
+}
+
+proc slurp(path) {
+    alloc h := file_open(path, "r")
+    try { return file_read(h) } finally { file_close(h) }
 }
 
 # To everybody who listens. Who does not read is let go.
@@ -116,7 +158,7 @@ proc heard(what, value) {
     } elif what == "lid" {
         emit f"the lid is {value}"
         sleep.lid(value, wanted("lid") == "sleep")
-    } elif what == "button" { pressed(value) }
+    } elif what == "button" { pressed(value) } elif what == "changed" { processor.heard(value) }
     return none
 }
 
@@ -199,16 +241,25 @@ proc serve(every) {
     machine.start({**hardware.new(events), often: every * 1000}, heard)
     for path, kind in machine.st.kinds { emit f"{path}: {NAMES[kind]}" }
     if machine.st.ec_node != none { emit f"{aml.path_of(machine.st.ec_node)}: the controller, event {machine.st.ec_event}" }
+    signal_action("TERM", "count")
+    trial.start(machine.say)
+    processor.start({tell: kernel, wanted: wanted_processor, say: machine.say, deep: trial.begin},
+        machine.st.hw.tables(), look_at_processor().gear != "none")
     if file_exists(SOCKET) { file_remove(SOCKET) }
     alloc door := tcp_listen("unix:" + SOCKET, 0)
     chmod(SOCKET, 0o666)
     loop true {
+        if "TERM" in signals_seen() {
+            trial.ended()
+            return none
+        }
+        processor.turn(machine.st.mains)
         # Without a device to look at, only somebody who says something is waited for.
-        alloc wait := -1
-        if sleep.phase() != "resting" and machine.st.kinds != {} { wait := machine.turn() }
+        alloc wait := trial.left()
+        if sleep.phase() != "resting" and machine.st.kinds != {} { wait := sooner(wait, machine.turn()) }
         changes()
         alloc then := sleep.turn()
-        if sleep.phase() == "resting" { wait := -1 } elif then >= 0 and (wait < 0 or then < wait) { wait := then }
+        wait := sleep.phase() == "resting" ? -1 : sooner(wait, then)
         # It did not rest, and that has to be told.
         if st.said == "" { changes() }
         alloc [ready, _] := tcp_poll([events, door, *[l.h for l in st.listeners]], [], wait)
@@ -223,6 +274,9 @@ proc serve(every) {
         }
     }
 }
+
+# Two times to wait, where -1 is for ever.
+proc sooner(a, b) { return a < 0 or (b >= 0 and b < a) ? b : a }
 
 alloc NAMES := {PNP0C0A: "a battery", ACPI0003: "the cable", PNP0C0D: "the lid", PNP0C0C: "the power button", PNP0C0E: "the sleep button"}
 
@@ -252,6 +306,7 @@ proc welcome(h) {
 proc hang_up(l) {
     st.listeners := [x for x in st.listeners if x.h != l.h]
     sleep.ready(l.h)
+    if st.wisher == l.h { wish(none, {}) }
     tcp_close(l.h)
     return none
 }
@@ -276,12 +331,24 @@ proc request(l, m) {
         tcp_write(l.h, json.stringify(l.root ? {ok: true} : {ok: false, why: "only root can have the computer rest"}) + "\n")
         if l.root { sleep.want("asked") }
     }
-    if dict.get(m, "do", "") in ["touchpads", "wireless"] {
+    if dict.get(m, "do", "") in ["touchpads", "wireless", "processor"] {
         alloc answer := {ok: false, why: "only root can ask for that"}
-        if l.root { answer := m.do == "touchpads" ? pointing.found() : wireless.limits(dict.get(m, "place", "")) }
+        if l.root and m.do == "touchpads" { answer := pointing.found() }
+        if l.root and m.do == "wireless" { answer := wireless.limits(dict.get(m, "place", "")) }
+        if l.root and m.do == "processor" { answer := wish(l.h, {name: m[name] for name in ["idle", "speed"] if has_key(m, name)}) }
         tcp_write(l.h, json.stringify(answer) + "\n")
     }
     return none
+}
+
+# Somebody tries another way, for as long as they stay.
+proc wish(who, w) {
+    for name, v in w { if not (v in CHOICES[name]) { return {ok: false, why: f"{name} can be {CHOICES[name]}"} } }
+    if who != none and st.wisher != none and st.wisher != who { return {ok: false, why: "somebody else is trying that"} }
+    st.wisher := w == {} ? none : who
+    processor.wish(w)
+    processor.turn(machine.st.mains)
+    return {ok: true}
 }
 
 # === The Command ============================================================
@@ -326,16 +393,42 @@ proc show() {
     return none
 }
 
+# What the processor does in so many seconds. This program sleeps meanwhile, and does not
+# count as something to do.
+proc show_processor(seconds) {
+    alloc [a, at] := [look_at_processor(), clock_us()]
+    if a.cores == [] { exit_with_error("omg-power: nobody can say that for this processor") }
+    sleep_ms(seconds * 1000)
+    alloc d := measure.between(a, look_at_processor(), (clock_us() - at) // 1000)
+    emit "it can sleep as deeply as: " + str.join(a.states, ", ")
+    emit "it chooses its speed: " + dict.get({"none": "no", "firmware": "as the firmware wants", "fixed": "no, it is fixed"}, a.gear, f"{a.gear}, where 0 is quick and 255 saves power")
+    emit measure.words(d)
+    alloc gives := measure.battery_watts("/sys/class/power_supply")
+    if gives != none { emit f"The battery gives {gives:.1f} W." }
+    if a.energy == none { emit "Only root sees how much power it takes." }
+    return none
+}
+
+proc number(given, other, most) {
+    if length(given) == 1 { return other }
+    alloc n := 0
+    try { n := int(given[1]) } except e { }
+    if n < 1 or n > most { exit_with_error(f"omg-power: {given[0]} takes a number from 1 to {most}") }
+    return n
+}
+
 proc main() {
     alloc given := args[1:]
     if given == [] { return show() }
     if given == ["sleep"] { return rest() }
+    if given[0] == "processor" and length(given) <= 2 { return show_processor(number(given, 5, 3600)) }
+    if given[0] == "compare" and length(given) <= 2 { return compare.run(connect(), wait_for, look_at_processor, number(given, 8, 600)) }
     alloc every := 10
     if length(given) == 3 and given[1] == "--every" {
         try { every := int(given[2]) } except e { every := 0 }
         given := given[:1]
     }
-    if given != ["--service"] or every < 1 { exit_with_error("usage: omg-power [sleep | --service [--every SECONDS]]") }
+    if given != ["--service"] or every < 1 { exit_with_error("usage: omg-power [sleep | processor [SECONDS] | compare [MINUTES] | --service [--every SECONDS]]") }
     return serve(every)
 }
 
