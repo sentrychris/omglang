@@ -57,6 +57,13 @@ Then:
   `reference.omg` says it prints, with the same exit code and the same
   kind of error at the end.
 
+What the language is about to get is written only if you ask for it with
+`--with`, so that programs for the present toolchain stay what they are:
+`operators` (classes whose objects can be added, compared, indexed, shown, ADR 80),
+`defer` (ADR 85) and `parts` (kinds of errors with a dot in them, ADR 93). The
+reference knows all of them from the text of the decisions. Whoever finishes one
+of them takes its name out of `gn_with` in `generate.omg`.
+
 `reference.omg` is a small interpreter that walks the syntax tree. The
 four back ends share one compiler, so comparing them with each other
 cannot show a mistake in it: they would all be wrong together. The
