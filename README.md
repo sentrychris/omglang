@@ -1361,14 +1361,15 @@ bin/omg --build tools/lsp/lsp.omg omg-lsp
 
 ### Debugger
 
-[`tools/debugger`](tools/debugger/README.md) goes through a program line by line, on Linux and
-OMG OS on x86-64: breakpoints, steps, variables and expressions, and it stops where an error is
-raised. VS Code uses it through the extension. It is a command, and with `--dap` the debugger of any
+[`tools/debugger`](tools/debugger/README.md) goes through a program line by line: breakpoints,
+steps, variables and expressions, and it stops where an error is raised. On Linux and OMG OS on
+x86-64 the program runs as machine code, on Windows, macOS and ARM in the bytecode interpreter.
+VS Code uses it through the extension. It is a command, and with `--dap` the debugger of any
 editor:
 
 ```sh
 bin/omg --build tools/debugger/debug.omg omg-debug
-bin/omg --build --raw tools/debugger/raw/trace.omg omg-trace
+bin/omg --build --raw tools/debugger/raw/trace.omg omg-trace    # Linux on x86-64 only
 ./omg-debug hello.omg
 ```
 

@@ -80,6 +80,7 @@ replaced it.
 | [81](0081-packages-for-everybody.md) | Packages for everybody: Git repositories, and a list that needs no server | accepted; built, tested; the list is not set up |
 | [85](0085-defer.md) | `defer` does something when the block ends, whichever way | accepted; built, tested |
 | [91](0091-one-language-server.md) | One language server for every editor; VS Code carries it as JavaScript | accepted; built, tested in VS Code and Neovim |
+| [92](0092-the-debugger-on-every-system.md) | The debugger on every system: where machine code cannot be held, the bytecode interpreter runs the program | accepted; built, tested on Linux on x86-64, in Wine and in QEMU for ARM |
 | [93](0093-kinds-of-errors-have-parts.md) | A kind of error can have parts, and errors of the system say what they are | accepted; the compiler has it, the runtimes follow |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,

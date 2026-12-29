@@ -14,7 +14,7 @@ problems second.
 | The same program another way | `omg foo.omg` against `omg --build foo.omg`, `--target c`, `--emit-js` |
 | C source      | `omg --emit-c foo.omg foo.c`                         |
 | JS source     | `omg --emit-js foo.omg foo.js`                       |
-| Line by line | F5 in VS Code, or `omg-debug foo.omg` (Linux and OMG OS) |
+| Line by line | F5 in VS Code, or `omg-debug foo.omg`                |
 | Native binary | `omg --build --debug`, then gdb or perf; strace      |
 | Where the time goes | `omg --profile foo.omg`                        |
 
@@ -88,12 +88,12 @@ left open, judging by how the lines are indented.
 ### Going through a program line by line
 
 `omg-debug` runs a program and stops where you say
-([tools/debugger](../tools/debugger/README.md)). It is there on OMG OS; on Linux on x86-64
+([tools/debugger](../tools/debugger/README.md)). It is there on OMG OS; elsewhere
 build it once:
 
 ```sh
 omg --build tools/debugger/debug.omg omg-debug
-omg --build --raw tools/debugger/raw/trace.omg omg-trace     # has to lie beside it, or in PATH
+omg --build --raw tools/debugger/raw/trace.omg omg-trace     # Linux on x86-64 only: beside it, or in PATH
 ```
 
 ```
@@ -121,6 +121,12 @@ where that happens, with all variables still there. `help` lists the rest, and s
 In VS Code, with [the extension](../vscode/README.md#debugging), it is F9 for a breakpoint and
 F5 to start. The extension looks for `omg-debug` beside `omg`; in this repository it finds the
 source, and nothing has to be built. Other editors use the same through `omg-debug --dap`.
+
+On Linux on x86-64 and on OMG OS the program runs as machine code. On Windows, macOS and Linux
+on ARM the bytecode interpreter runs it, with the same commands and the same stops; it is slower then,
+some hundred times where it only computes. `--vm` asks for that anywhere, and is worth it for a condition
+that is worked out very often, for calling a proc of the program while it stands
+(`basket.total()`), and for giving a variable a new list or text.
 
 ### Disassembling bytecode
 
