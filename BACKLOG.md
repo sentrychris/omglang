@@ -43,7 +43,7 @@ What is being done in each lane, and what to take if nobody has it:
 | I | | I13, pictures of programs in sources. I9 needs a person: no update can be published without a key |
 | T | T28: the browser runs what strangers write with all rights of the user | T30: a page with 50 pictures waits for each |
 
-**Numbers.** New items take the next free one: L51, K62, D8, G60, I14, T36, P2.
+**Numbers.** New items take the next free one: L51, K63, D8, G60, I14, T36, P2.
 Those below them that are not in this list are given out. New decisions: 50, or
 the next free one when the pull request goes in.
 

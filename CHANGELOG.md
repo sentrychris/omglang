@@ -42,6 +42,9 @@ and its console alone. A stick for a real PC is built from the source
   write a tree that is wrong in memory. A search looks at each key against all
   blocks above it, and cleaning up after a restart keeps its work on the disk
   when it cannot read the tree.
+- K62. Several programs that write much to one terminal at the same time, as
+  `make -j` does, could stop the computer after 20 seconds. It has been like that in
+  every version before.
 - K50. Heavy traffic in both directions no longer stops Wi-Fi until its service is
   started again; that was so in 0.2.0 too. Leaving a network right after choosing it
   no longer ends the service, and an access point that claims a channel that does not
