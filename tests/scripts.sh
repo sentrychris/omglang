@@ -3,7 +3,7 @@
 section "Which systems CI tests a change on (scripts/ci-systems.sh)"
 
 ci_some='ubuntu-latest 1/3, ubuntu-latest 2/3, ubuntu-latest 3/3, windows-latest 1/3, windows-latest 2/3, windows-latest 3/3'
-ci_all="$ci_some, ubuntu-24.04-arm 1/2, ubuntu-24.04-arm 2/2, macos-latest 1/3, macos-latest 2/3, macos-latest 3/3"
+ci_all="$ci_some, ubuntu-24.04-arm 1/2, ubuntu-24.04-arm 2/2, macos-latest 1/2, macos-latest 2/2"
 ci_short() { sed -e 's/^\[{"os": "//' -e 's/"}\]$//' -e 's/"}, {"os": "/, /g' -e 's/", "part": "/ /g'; }
 ci_systems() { printf '%s\n' "$@" | "$REPO_ROOT/scripts/ci-systems.sh" | ci_short; }
 
@@ -18,7 +18,7 @@ assert_eq "so does a change with no files"    "$ci_all"  "$(ci_systems)"
 assert_eq "what is left out and the others are all" "$ci_all" "$ci_some, $("$REPO_ROOT/scripts/ci-systems.sh" --rest | ci_short)"
 for ci_os in ubuntu-latest windows-latest ubuntu-24.04-arm macos-latest; do
     ci_parts=$(tr ',' '\n' <<< "$ci_all" | sed -n "s/^ *$ci_os //p")
-    assert_eq "$ci_os does every part" "$(seq -s ' ' "${ci_parts##*/}")" "$(echo $(sed 's,/.*,,' <<< "$ci_parts"))"
+    assert_eq "$ci_os does every part" "$(echo $(seq "${ci_parts##*/}"))" "$(echo $(sed 's,/.*,,' <<< "$ci_parts"))"
 done
 
 section "Files that were tested before (scripts/ci-tested.sh)"
@@ -32,11 +32,11 @@ cat > "$TMPDIR_TEST/gh/gh" <<'EOF'
 name=${2##*name=}
 while read -r mark expired home; do
     [ "$mark" = "$name" ] || continue
-    printf '{"artifacts": [{"name": "%s", "expired": %s, "workflow_run": {"repository_id": 1, "head_repository_id": %s}}]}' "$mark" "$expired" "$home" | jq -r "$4"
+    printf '{"artifacts": [{"name": "%s", "expired": %s, "workflow_run": {"repository_id": 1, "head_repository_id": %s}}]}' "$mark" "$expired" "$home" | jq -r "$4" | tr -d '\r'
 done <<< "$CI_MARKS"
 EOF
 chmod +x "$TMPDIR_TEST/gh/gh"
-ci_tested() { CI_MARKS="$1" GITHUB_REPOSITORY=a/b PATH="$TMPDIR_TEST/gh:$PATH" "$REPO_ROOT/scripts/ci-tested.sh" "${2-$ci_tree}" | tr -d '\r'; }
+ci_tested() { CI_MARKS="$1" GITHUB_REPOSITORY=a/b PATH="$(in_path "$TMPDIR_TEST/gh"):$PATH" "$REPO_ROOT/scripts/ci-tested.sh" "${2-$ci_tree}" | tr -d '\r'; }
 if command -v jq > /dev/null; then
     assert_eq "on every system" "all" "$(ci_tested "tested-some-$ci_tree false 1
 tested-all-$ci_tree false 1")"
@@ -45,6 +45,57 @@ tested-all-$ci_tree false 1")"
     assert_eq "a mark that has gone does not count" "no" "$(ci_tested "tested-all-$ci_tree true 1")"
     assert_eq "nor does one from a fork" "no" "$(ci_tested "tested-all-$ci_tree false 2")"
     assert_eq "nobody can tell" "no no" "$(ci_tested broken) $(ci_tested "tested-all- false 1" "")"
+else
+    echo "  (skipped: jq not installed)"
+fi
+
+section "Runs that had no machine (scripts/ci-again.sh)"
+
+mkdir -p "$TMPDIR_TEST/gh-again"
+cat > "$TMPDIR_TEST/gh-again/gh" <<'EOF'
+#!/bin/bash
+# gh api PATH --jq FILTER, with $CI_TRIES and $CI_JOBS: lines "id conclusion steps why name"
+case "$*" in
+    "api -X POST repos/a/b/actions/runs/5/rerun-failed-jobs") echo started >> "$CI_STARTED"; exit ;;
+    "api repos/a/b/actions/runs/5 "*) said="{\"run_attempt\": $CI_TRIES}" ;;
+    "api repos/a/b/actions/runs/5/jobs?"*)
+        said=$(while read -r id how steps why name; do
+            printf '{"id": %s, "conclusion": "%s", "name": "%s", "steps": %s}\n' "$id" "$how" "$name" "$steps"
+        done <<< "$CI_JOBS" | jq -s '{jobs: map(.steps |= [range(.)])}') ;;
+    "api repos/a/b/check-runs/"*)
+        id=${2#*check-runs/}
+        said=$(grep "^${id%%/*} " <<< "$CI_JOBS" | while read -r id how steps why name; do
+            [ "$why" = none ] && echo '[{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]' || echo '[]'
+        done) ;;
+    *) exit 1 ;;
+esac
+jq -r "${@: -1}" <<< "$said" | tr -d '\r'
+EOF
+chmod +x "$TMPDIR_TEST/gh-again/gh"
+# ci_again TRIES JOBS: what it says, and how often it has started them
+ci_again() {
+    : > "$TMPDIR_TEST/ci-started"
+    CI_TRIES="$1" CI_JOBS="$2" CI_STARTED="$TMPDIR_TEST/ci-started" GITHUB_REPOSITORY=a/b PATH="$(in_path "$TMPDIR_TEST/gh-again"):$PATH" \
+        "$REPO_ROOT/scripts/ci-again.sh" 5 2>&1 | tr -d '\r'
+    grep -c started "$TMPDIR_TEST/ci-started"
+}
+if command -v jq > /dev/null; then
+    assert_eq "what had no machine is started again" "again, because there was no machine: macOS (1/2), macOS (2/2)
+1" "$(ci_again 1 "1 success 9 - Ubuntu
+2 cancelled 0 none macOS (1/2)
+3 cancelled 0 none macOS (2/2)
+4 skipped 0 - Everything passed")"
+    assert_eq "not when a test has failed" "not again: Windows (failure)
+0" "$(ci_again 1 "2 cancelled 0 none macOS
+3 failure 9 - Windows")"
+    assert_eq "nor when a newer run took its place" "not again: macOS (cancelled)
+0" "$(ci_again 1 "2 cancelled 0 replaced macOS")"
+    assert_eq "nor when it was stopped in the middle" "not again: macOS (cancelled)
+0" "$(ci_again 1 "2 cancelled 3 none macOS")"
+    assert_eq "nor for ever" "tried 4 times, that is enough
+0" "$(ci_again 4 "2 cancelled 0 none macOS")"
+    assert_eq "nothing to do" "nothing is missing
+0" "$(ci_again 1 "1 success 9 - Ubuntu")"
 else
     echo "  (skipped: jq not installed)"
 fi
@@ -65,7 +116,7 @@ done
 ci_machines=$(grep '^os-' <<< "$ci_suites" | sed 's,^,machines/,')
 ci_boot=$(sed -n 's/^OSB_PARTS="${OS_BOOT:-\(.*\)}"$/\1/p' "$REPO_ROOT/tests/os-boot.sh" | tr ' ' '\n' | sed 's,^,os-boot/,')
 assert_eq "every name in tests/seconds.txt is one that there is" "" \
-    "$(sed '/^#/d; s/^[0-9]* //' "$REPO_ROOT/tests/seconds.txt" | tr -d '\r' | grep -vxF "$ci_suites
+    "$(sed '/^#/d; s/^[0-9]* //; s,^windows/,,; s,^macos/,,' "$REPO_ROOT/tests/seconds.txt" | tr -d '\r' | grep -vxF "$ci_suites
 $ci_machines
 $ci_boot")"
 

@@ -485,8 +485,6 @@ printf '#!/bin/sh\necho usual\n' > "$PKG_W/usual/shapes"
 chmod +x "$PKG_W/usual/shapes"
 cp "$PKG_W/usual/shapes" "$PKG_W/usual/shapes.exe"
 pkg_path="$PATH"
-# in_path DIR: as it stands in PATH, where the bash of Windows wants /c/dir and not C:/dir
-in_path() { if [ -n "$OMG_WINDOWS" ]; then cygpath -u "$1"; else echo "$1"; fi; }
 PATH="$(in_path "$PKG_BIN"):$(in_path "$PKG_W/usual"):$pkg_path"
 pkg w/net install shapes
 bad "a program does not take the place of another one unasked" "--instead installs it"

@@ -35,8 +35,7 @@ esac
 
 # Suites that can run beside each other. They write only to their own
 # $TMPDIR_TEST and to files nobody else uses, and each listens on ports
-# of its own. The ones that take longest come first, so that they do not
-# start last.
+# of its own. Those that take longest, by tests/seconds.txt, are started first.
 BESIDE=(
     browser
     apps
@@ -197,14 +196,16 @@ fi
 # counters are initialised exactly once.
 source tests/lib.sh
 
+prefix="${OMG_OS_REQUIRE_QEMU:+machines/}"
 if [ -n "$PART" ]; then
-    mine=" $(part_of "$PART" "${OMG_OS_REQUIRE_QEMU:+machines/}" ${BESIDE[@]+"${BESIDE[@]}"} ${ALONE[@]+"${ALONE[@]}"} | tr '\n' ' ')"
+    mine=" $(part_of "$PART" "$prefix" ${BESIDE[@]+"${BESIDE[@]}"} ${ALONE[@]+"${ALONE[@]}"} | tr '\n' ' ')"
     beside=() alone=()
     for suite in ${BESIDE[@]+"${BESIDE[@]}"}; do case "$mine" in *" $suite "*) beside+=("$suite") ;; esac; done
     for suite in ${ALONE[@]+"${ALONE[@]}"}; do case "$mine" in *" $suite "*) alone+=("$suite") ;; esac; done
     BESIDE=(${beside[@]+"${beside[@]}"})
     ALONE=(${alone[@]+"${alone[@]}"})
 fi
+[ ${#BESIDE[@]} -lt 2 ] || BESIDE=($(longest_first "$prefix" "${BESIDE[@]}"))
 if [ -n "$LIST" ]; then
     printf '%s\n' ${BESIDE[@]+"${BESIDE[@]}"} ${ALONE[@]+"${ALONE[@]}"}
     rm -rf "$TMPDIR_TEST"
