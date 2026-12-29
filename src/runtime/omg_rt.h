@@ -1501,10 +1501,16 @@ static int omg_is_full(int e) {
     return e == ENOSPC || e == EFBIG;
 }
 
+#ifndef _WIN32
+static void omg_out_unread(void);
+#endif
+
 static void omg_out_failed(void) {
     int e = errno;
     clearerr(stdout);
-#ifdef _WIN32
+#ifndef _WIN32
+    if (e == EPIPE) omg_out_unread();
+#else
     /* Nobody reads it any longer, as in `prog | head -1`: other systems end a
      * program by a signal then. */
     if (e == EPIPE || (e == EINVAL && (_doserrno == ERROR_NO_DATA || _doserrno == ERROR_PIPE_NOT_CONNECTED))) exit(1);
@@ -7116,12 +7122,30 @@ static int omg_sig_change(int sig, int how) {
         omg_sig[sig].start = omg_sig[sig].how = sa.sa_handler == SIG_IGN ? OMG_SIG_IGNORE : OMG_SIG_USUAL;
     }
     int former = omg_sig[sig].how;
-    if (how < 0 || how == former) return former;
+    if (how < 0) return former;
+    if (how == former) {
+        omg_sig[sig].touched = 1;           /* the program wants it so */
+        return former;
+    }
     if (how == OMG_SIG_COUNT && omg_sig_pipe[0] < 0) omg_sig_pipe_make();
     if (omg_sig_act(sig, (OmgSigHow)how) != 0) return -1;
     omg_sig[sig].how = (unsigned char)how;
     omg_sig[sig].touched = 1;
     return former;
+}
+
+/* Nobody reads the output any longer, as in `prog | head -1`, and the signal
+ * that ends a program then did not: who started it has it ignored, as
+ * systemd does for services. A program that would write for ever must end all the
+ * same, unless it was the one that asked for that. */
+static void omg_out_unread(void) {
+    if (omg_sig[SIGPIPE].touched) return;
+    omg_sig_act(SIGPIPE, OMG_SIG_USUAL);
+    sigset_t only;
+    sigemptyset(&only);
+    sigaddset(&only, SIGPIPE);
+    sigprocmask(SIG_UNBLOCK, &only, NULL);
+    kill(getpid(), SIGPIPE);
 }
 
 /* In a child about to become another program: every signal is what it was
