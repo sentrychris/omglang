@@ -9,6 +9,8 @@
 #   batteries.expected    Linux 6.8 in QEMU, from the uevent files in /sys/class/power_supply
 #   notebook.expected     written by the test and read by a person: nobody has this notebook
 #   sleeping.expected     the same
+#   processors.expected   the same: three tables that were made up, and what Linux 7.3 would take
+#                         from them by its drivers/acpi/processor_idle.c and intel_idle.c
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -41,7 +43,7 @@ pw_same() {
     fi
 }
 
-for pw_t in run batteries notebook hurt sleeping; do pw_build $pw_t; done
+for pw_t in run batteries notebook hurt sleeping processors; do pw_build $pw_t; done
 
 pw_same "the machine language of the tables, as Intel's interpreter has it" \
     tests/power/language.expected "$PW_W/run" --strict tests/power/language.aml
@@ -55,3 +57,5 @@ assert_eq "1,000 damaged tables do no harm" "1000 rounds" \
     "$("$PW_W/hurt" tests/power/notebook.aml 0 1000 2>&1 | tr -d '\r' | head -n 20)"
 pw_same "when the computer rests, who is waited for before, and when it goes on" \
     tests/power/sleeping.expected "$PW_W/sleeping"
+pw_same "how deeply processors can sleep, and what becomes of one that does not come back" \
+    tests/power/processors.expected "$PW_W/processors" tests/power/processors.aml tests/power/depths.aml tests/power/older.aml

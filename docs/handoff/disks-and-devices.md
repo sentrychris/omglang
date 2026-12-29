@@ -49,7 +49,7 @@ report is on the stick in `\REPORT\NNN\`. Reading one:
   same folder after another start without switching off.
 - `2-LOG.TXT` without `3-WORKS.TXT`: the desktop did not come up. The end of the log says where.
 - `4-FOUND.TXT` lists the devices, and `not used` marks those without a driver.
-- Options for `\OMGOS\OPTIONS.TXT`: `disks=off net=off sound=off cpus=1 selftest=none
+- Options for `\OMGOS\OPTIONS.TXT`: `disks=off net=off sound=off cpus=1 idle=hlt selftest=none
   lines=screen trial=SECONDS`.
 
 Nobody but the owner of a stick writes to it, and it is not a release: both were decided.
@@ -69,7 +69,7 @@ with Secure Boot off. What its owner said in the window "First try", and what th
 | Wi-Fi | Intel Wireless-AC 9461 (kind 351): joined a phone's hotspot (2.4 GHz) and a building's network (5 GHz, channel 52), both with WPA2. The speed was not measured |
 | Clock | 360 days slow after the start, right once the network was there |
 | Sound | Left and right heard, codec 10EC0897 |
-| Battery, cable | Read, and followed for 18 minutes. It lost 6% in 8 minutes in which nothing much ran: see K48 |
+| Battery, cable | Read, and followed for 18 minutes. It lost 6% in 8 minutes in which nothing much ran. What was written against that ([K48](kernel.md#how-deeply-the-processor-sleeps-k48)) has not run there yet |
 | USB | The stick; the camera and Bluetooth are seen and have no driver |
 | Disk | An NVMe disk (Intel SSDPEKNU512GZ) and its partitions are read. From the stick of the first tries nothing is written to it. It is what the system was installed on, see below |
 | Switching off | Works. Sleep and the lid were not tried |
