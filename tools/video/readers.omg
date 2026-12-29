@@ -1,0 +1,445 @@
+;;;omg
+
+# tools/video/readers.omg
+#
+# Decodes a film on several processors when only one can read it.
+#
+#     import "readers.omg" as readers
+#     alloc t := readers.Team(craft, config, many)     # if team.can(); config may be none
+#     alloc pic := t.give(packet)               # as Stream.decode, but the picture is still to come
+#     alloc wrong := t.finish(pic)              # wait for it; "" or what is wrong with it
+#     t.release(pic)
+#     t.again()                                 # forget everything, all pictures too, as before a jump
+#     t.close()
+#
+# It is used like team.omg, which does the same for H.264, but the work is shared in another way. In H.264 each copy of the
+# program decodes pictures of its own. In AV1 and VP9 the chances with which a picture begins are those with which another
+# one ended, so its bits cannot be read before those of the other are. But reading them is only a small part of the work. The
+# one who leads does it, for all pictures, and writes into memory that all see what it finds: the blocks, their
+# vectors, and the numbers of their transforms. `many` copies of the program (fork) build the pictures of it, in
+# bands of 64 or 128 rows that go to them in turn. av1.omg and vp9.omg say how ("several copies of the program").
+#
+# Each two of them have a socket on which they tell each other how far they are. Such a message is also what
+# makes sure that the other sees what was written before it.
+#
+# `craft` is what the decoder has to do for that; av1team.omg and vp9team.omg have one:
+#
+#     craft.name                                # for errors
+#     craft.size(data, config)                  # [w, h, whether such a film can be shown], or false: they do not say it
+#     craft.share(w, h, ahead)                  # make memory that all see, before there are any copies
+#     craft.join(role, crew, me, many)          # this one READS, or it is the builder `me` of so many
+#     craft.alone()                             # and now there is only one again
+#     craft.afresh(n)                           # nobody works on anything; the last picture had the number n
+#     craft.number()                            # of the picture that is being decoded
+#     craft.begun()                             # whether its number was given out before an error came
+#     craft.outgrown()                          # the error is that there was not room enough
+#     craft.film(config, crew)                  # a Stream for the one who leads
+#     craft.stream(config)                      # and one for a builder, whose
+#     craft.build(stream, n, data)              # share this is of a packet
+
+# The roles.
+alloc ALONE := 0
+alloc READS := 1
+alloc BUILDS := 2
+# What the builders tell each other: how far the blocks of a band are, how far its edges are done, that it stays as it is.
+alloc SQUARES := 0
+alloc EDGES := 1
+alloc FINAL := 2
+# How far somebody is, as a number that only grows: the picture, the band, and how many squares of it.
+proc place_of(number, band, squares) { return number << 32 | band << 12 | squares }
+alloc ALL_BANDS := 0xFFFFFFFF
+
+alloc AHEAD := [4]                     # pictures that can be on their way
+
+# Orders of the one who leads: what, how many bytes follow, and a number.
+alloc PACKET := 1                      # decode it; the number of the room for the picture
+alloc ANEW := 2                        # forget everything
+alloc READ := 3                        # so far is the reader: a place as av1.place_of gives it
+alloc FAILED := 4                      # it could not read the picture with this number
+
+proc put(b, p, n, v) {
+    for i in 0..n { b[p + i] := v >> 8 * i & 255 }
+    return none
+}
+proc number(b, p, n) {
+    alloc v := 0
+    for i in 0..n { v := v | b[p + i] << 8 * i }
+    return v
+}
+proc send(h, b) {
+    alloc at := 0
+    loop at < length(b) { at += tcp_write(h, b, at) }
+    return none
+}
+
+proc send_or_end(h, b) {
+    try { send(h, b) } except e { exit(0) }
+    return none
+}
+
+# --- a copy that builds -------------------------------------------------------------------
+
+# What it hears from one of the others.
+class Ear {
+    proc init(handle) {
+        self.handle := handle
+        self.at := [-1, -1, -1]        # how far that one is with squares, with edges, and with rows that stay as they are
+        self.rest := to_bytes([])
+    }
+    proc hear() {
+        alloc b := to_bytes([])
+        try { b := tcp_read(self.handle, 4096) } except e { }
+        # Without the others there is no more work. The one who leads sees that this copy has ended, too.
+        if length(b) == 0 { exit(0) }
+        if length(self.rest) > 0 { b := self.rest + b }
+        alloc p := 0
+        loop p + 8 <= length(b) {
+            alloc v := number(b, p, 8)
+            self.at[v & 3] := v >> 2
+            p += 8
+        }
+        self.rest := b[p:]
+        return none
+    }
+}
+
+class Builder {
+    proc init(craft, me, orders, others, flag, turn, packets) {
+        self.craft := craft
+        self.me := me
+        self.orders := orders          # the socket of the one who leads
+        self.ears := others            # an Ear for each builder, false for itself
+        self.all := [orders, *[e.handle for e in others if e != false]]
+        self.next := others[(me + 1) % length(others)]
+        self.flag := flag              # shared: how often everything began anew
+        self.turn := turn              # what it was at the last order to begin anew
+        self.buffer := to_bytes([])
+        self.read_to := -1             # how far the reader is
+        self.failed := -1              # the last picture that it could not read
+        self.packets := packets        # that it was given
+        self.wrong := ""
+    }
+
+    # --- called by the decoder
+
+    proc may_begin(n) { return none }
+    proc wait(kind, who, place) {
+        alloc e := self.ears[who]
+        if e == false { return none }
+        loop e.at[kind] < place { self.listen(-1) }
+        return none
+    }
+    proc wait_for_reader(place) {
+        loop self.read_to < place { self.listen(-1) }
+        return none
+    }
+    proc tell(kind, place) {
+        alloc b := bytes_repeat(0, 8)
+        put(b, 0, 8, place << 2 | kind)
+        if kind == FINAL { for e in self.ears { if e != false { send_or_end(e.handle, b) } } } elif self.next != false { send_or_end(self.next.handle, b) }
+        if kind != SQUARES { self.listen(0) }
+        return none
+    }
+    # Go on when all have come here.
+    proc together() {
+        alloc here := self.craft.number() << 32 | 0xFFFFF000
+        self.tell(FINAL, here)
+        for who in 0..length(self.ears) { self.wait(FINAL, who, here) }
+        return none
+    }
+    # This copy is done with a picture.
+    proc built() { return self.report(self.packets - 1, "") }
+    # It failed, or was told to stop. Nobody may wait for what does not come any more. All go on as if the picture were whole.
+    proc hurt(why) {
+        for kind in 0..3 { self.tell_all(kind, self.craft.number() << 32 | ALL_BANDS) }
+        self.wrong := why
+        return none
+    }
+
+    # ---
+
+    proc tell_all(kind, place) {
+        alloc b := bytes_repeat(0, 8)
+        put(b, 0, 8, place << 2 | kind)
+        for e in self.ears { if e != false { send_or_end(e.handle, b) } }
+        return none
+    }
+    proc report(packets, wrong) {
+        alloc b := bytes_repeat(0, 20)
+        put(b, 0, 8, self.craft.number())
+        put(b, 8, 8, packets)
+        alloc text := string_bytes(wrong)
+        put(b, 16, 4, length(text))
+        return send_or_end(self.orders, b + text)
+    }
+    # Everybody is heard while it waits, so nobody waits for room to tell something.
+    proc listen(ms) {
+        self.go_on()
+        for h in tcp_poll(self.all, [], ms)[0] {
+            if h == self.orders { self.hear_orders() }
+            for e in self.ears { if e != false and e.handle == h { e.hear() } }
+        }
+        return self.go_on()
+    }
+    proc go_on() {
+        if self.flag[0] != self.turn { raise("not wanted any more") }
+        if self.failed == self.craft.number() { raise("the reader failed") }
+        return none
+    }
+    proc hear_orders() {
+        alloc b := tcp_read(self.orders, 1 << 20)
+        if length(b) == 0 { exit(0) }
+        self.buffer := length(self.buffer) == 0 ? b : self.buffer + b
+        return self.news()
+    }
+    # Take what the reader says about itself from the front of what it sent.
+    proc news() {
+        alloc b := self.buffer
+        alloc p := 0
+        loop p + 16 <= length(b) {
+            alloc what := number(b, p, 4)
+            if what == READ { self.read_to := number(b, p + 8, 8) } elif what == FAILED { self.failed := number(b, p + 8, 8) } else { break }
+            p += 16
+        }
+        if p > 0 { self.buffer := b[p:] }
+        return none
+    }
+    # The next order: [what, number, bytes].
+    proc order() {
+        loop true {
+            self.news()
+            alloc b := self.buffer
+            if length(b) >= 16 {
+                alloc end := 16 + number(b, 4, 4)
+                if length(b) >= end {
+                    self.buffer := b[end:]
+                    self.news()
+                    return [number(b, 0, 4), number(b, 8, 8), b[16:end]]
+                }
+            }
+            # the others are heard meanwhile too
+            for h in tcp_poll(self.all, [], -1)[0] {
+                if h == self.orders { self.hear_orders() }
+                for e in self.ears { if e != false and e.handle == h { e.hear() } }
+            }
+        }
+    }
+    proc work(config) {
+        alloc stream := self.craft.stream(config)
+        loop true {
+            alloc [what, n, data] := self.order()
+            self.packets += 1
+            self.wrong := ""
+            if what == PACKET {
+                try { self.craft.build(stream, n, data) } except e { if self.wrong == "" { self.wrong := f"{e}" } }
+            } else {
+                self.turn := (self.turn + 1) & 255
+                stream.close()
+                self.craft.afresh(n)
+                stream := self.craft.stream(config)
+            }
+            self.report(self.packets, self.wrong)
+        }
+    }
+}
+
+# --- the one who leads, and reads ----------------------------------------------------------
+
+class Team {
+    alloc gone := false
+
+    proc init(craft, config, many) {
+        self.craft := craft
+        self.config := config
+        self.many := many
+        self.ahead := AHEAD[0]
+        self.deep := self.ahead + 1    # how many packets to give before the first picture is waited for
+        self.flag := bytes_shared(1)
+        self.copies := []              # a socket for each
+        self.rests := []               # what has come of a message
+        self.pictures := []            # the last picture that each is done with,
+        self.packets := []             # and the last packet
+        self.given := 0                # packets
+        self.room := [0, 0]            # how large pictures can be
+        self.wrong := {}               # what was wrong with some
+        self.film := false
+        self.processes := []
+    }
+
+    # The copies are made when the first packet is there: it says how large the pictures are, which not every file does.
+    proc begin(data) {
+        alloc before := self.given - 1
+        alloc turn := int(self.flag[0])
+        alloc size := self.craft.size(data, self.config)
+        if size == false { raise(self.craft.name + ": the film does not say what it is") }
+        alloc [w, h, fine] := size
+        if not fine { raise(self.craft.name + ": films with more colours than 4:2:0 cannot be shown") }
+        self.room := [w, h]
+        self.copies := []
+        self.rests := []
+        self.pictures := []
+        self.packets := []
+        self.craft.share(w, h, self.ahead)
+        alloc many := self.many
+        alloc between := [[false for b in 0..many] for a in 0..many]
+        for a in 0..many {
+            for b in a + 1..many {
+                alloc [x, y] := tcp_pair()
+                between[a][b] := x
+                between[b][a] := y
+            }
+        }
+        alloc theirs := []
+        for a in 0..many {
+            alloc [x, y] := tcp_pair()
+            append(self.copies, x)
+            append(theirs, y)
+            append(self.rests, to_bytes([]))
+            append(self.pictures, 0)
+            append(self.packets, before)
+        }
+        self.processes := []
+        for me in 0..many {
+            alloc process := fork()
+            if process > 0 {
+                append(self.processes, process)
+                continue
+            }
+            try {
+                for a in 0..many {
+                    tcp_close(self.copies[a])
+                    if a != me { tcp_close(theirs[a]) }
+                    for b in 0..many { if a != me and between[a][b] != false { tcp_close(between[a][b]) } }
+                }
+                alloc c := Builder(self.craft, me, theirs[me], [h == false ? false : Ear(h) for h in between[me]], self.flag, turn, before)
+                self.craft.join(BUILDS, c, me, many)
+                c.work(self.config)
+            } except e { }
+            exit(0)
+        }
+        for a in 0..many {
+            tcp_close(theirs[a])
+            for b in 0..many { if between[a][b] != false { tcp_close(between[a][b]) } }
+        }
+        self.craft.join(READS, self, 0, many)
+        self.film := self.craft.film(self.config, self)
+        return none
+    }
+    # --- called by the decoder
+
+    proc packet(room, data) { return self.order(PACKET, room, data) }
+    proc has_read(place) { return self.order(READ, place, NOTHING) }
+    # Not before the places of this picture are free again.
+    proc may_begin(n) {
+        for k in 0..self.many { loop self.pictures[k] < n - self.ahead and not self.gone { self.hear(k) } }
+        if self.gone { raise(self.craft.name + ": a copy of the program has ended") }
+        return none
+    }
+
+    # ---
+
+    proc order(what, n, data) {
+        alloc head := bytes_repeat(0, 16)
+        put(head, 0, 4, what)
+        put(head, 4, 4, length(data))
+        put(head, 8, 8, n)
+        try {
+            for h in self.copies {
+                send(h, head)
+                if length(data) > 0 { send(h, data) }
+            }
+        } except e { self.gone := true }
+        return none
+    }
+
+    proc give(data) {
+        self.given += 1
+        if self.film != false {
+            # Larger ones than before? They come with a new beginning.
+            alloc size := self.craft.size(data, none)
+            if size != false {
+                if size[0] > self.room[0] or size[1] > self.room[1] {
+                    self.wait(self.given - 1)
+                    self.close()
+                    self.gone := false
+                    self.film := false
+                }
+            }
+        }
+        if self.film == false { self.begin(data) }
+        alloc done := false
+        try {
+            alloc pic := self.film.decode(data)
+            done := true
+            if pic != false { pic.packet := self.given }
+            return pic
+        } finally {
+            if not done {
+                # the others stop where they are, and nobody writes to that picture any more
+                if self.craft.begun() { self.order(FAILED, self.craft.number(), NOTHING) }
+                self.wait(self.given)
+            }
+        }
+    }
+
+    # Wait until all are done with this packet.
+    proc wait(packet) {
+        for k in 0..self.many { loop self.packets[k] < packet and not self.gone { self.hear(k) } }
+        return none
+    }
+    proc hear(k) {
+        alloc b := to_bytes([])
+        try { b := tcp_read(self.copies[k], 4096) } except e { }
+        if length(b) == 0 { self.gone := true }
+        b := self.rests[k] + b
+        alloc p := 0
+        loop length(b) >= p + 20 {
+            alloc size := number(b, p + 16, 4)
+            if length(b) < p + 20 + size { break }
+            self.pictures[k] := number(b, p, 8)
+            self.packets[k] := number(b, p + 8, 8)
+            if size > 0 { self.wrong[f"{self.packets[k]}"] := bytes_to_string(b[p + 20:p + 20 + size]) }
+            p += 20 + size
+        }
+        self.rests[k] := b[p:]
+        return none
+    }
+
+    proc finish(pic) {
+        self.wait(pic.packet)
+        alloc no := f"{pic.packet}"
+        if not has_key(self.wrong, no) { return "" }
+        alloc why := self.wrong[no]
+        dict_delete(self.wrong, no)
+        return why
+    }
+    proc info() { return self.film.info() }
+    proc release(pic) { return self.film.release(pic) }
+    proc droppable(data) { return self.film != false and self.film.droppable(data) }
+    proc outgrown() { return self.craft.outgrown() }
+
+    proc again() {
+        if self.film == false or self.gone { return none }
+        self.flag[0] := (self.flag[0] + 1) & 255
+        self.given += 1
+        self.order(ANEW, self.craft.number(), NOTHING)
+        # what comes next may use the places that they are writing to
+        self.wait(self.given)
+        self.wrong := {}
+        self.film.close()
+        self.craft.afresh(self.craft.number())
+        self.film := self.craft.film(self.config, self)
+        return none
+    }
+
+    # They stop at the next rows, and end by themselves.
+    proc close() {
+        self.flag[0] := (self.flag[0] + 1) & 255
+        for h in self.copies { tcp_close(h) }
+        self.copies := []
+        self.gone := true
+        self.craft.alone()
+        return none
+    }
+}
+alloc NOTHING := to_bytes([])
