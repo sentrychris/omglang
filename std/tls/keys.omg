@@ -1,0 +1,183 @@
+;;;omg
+
+# std/tls/keys.omg: the secret half of a certificate: reading it from a file and signing with
+# it as TLS does (RFC 8446, 4.2.3). A part of std/tls.
+#
+#     alloc key := keys.read(read_file("key.pem"))      # or a ValueError that says why not
+#     key.kind                                          # "rsa", "p256", "p384", "p521" or "ed25519"
+#     keys.sign(key, 0x0403, message)                   # bytes: one of P-256 with SHA-256
+#     keys.written(keys.new_p256())                     # PEM
+#
+# What is read: PKCS #8 ("PRIVATE KEY", what openssl and certbot write), the older forms for just
+# one kind ("RSA PRIVATE KEY", "EC PRIVATE KEY"), and PKCS #8 locked with a password. The sums with
+# the secret are done in p256.omg and its relatives, which take the same steps for every key.
+
+import "../crypto.omg" as crypto
+import "curve25519.omg" as curve25519
+import "der.omg" as der
+import "locked.omg" as locked
+import "p256.omg" as p256
+import "pem.omg" as pem
+import "rsa.omg" as rsa
+import "x509.omg" as x509
+
+alloc _SIZES := {p256: 32, p384: 48, p521: 66}
+alloc _CURVES := {"1.2.840.10045.3.1.7": "p256", "1.3.132.0.34": "p384", "1.3.132.0.35": "p521"}
+
+alloc _RSA := "1.2.840.113549.1.1.1"
+alloc _RSA_PSS := "1.2.840.113549.1.1.10"
+alloc _EC := "1.2.840.10045.2.1"
+alloc _ED25519 := "1.3.101.112"
+
+# Whether this is the label of a secret key, of whatever kind.
+proc is_label(label: String): Bool { return str_find(label, "PRIVATE KEY") >= 0 }
+
+# The first secret key in a PEM text.
+proc read(text: String, password: String? := none): Dict {
+    for [label, from, to] in pem.blocks(text) {
+        if not is_label(label) { continue }
+        alloc body := text[from:to]
+        if str_find(body, "Proc-Type:") >= 0 { raise("ValueError", "it is locked with a password in the old way of openssl, which is weak (openssl pkcs8 -topk8 -in OLD -out NEW writes it anew)") }
+        alloc b := pem.unbase64(string_bytes(body))
+        match label {
+            case "PRIVATE KEY" { return _whole(_pkcs8, b) }
+            case "RSA PRIVATE KEY" { return _whole(proc(b) { return _pkcs1(b, false) }, b) }
+            case "EC PRIVATE KEY" { return _whole(proc(b) { return _sec1(b, "") }, b) }
+            case "ENCRYPTED PRIVATE KEY" {
+                if password == none { raise("ValueError", "it is locked with a password, and none is given") }
+                return _whole(_pkcs8, _whole(proc(b) { return locked.open(b, password) }, b))
+            }
+            else { raise("ValueError", f"it is a key of a kind that TLS does not use ({label})") }
+        }
+    }
+    raise("ValueError", "there is no secret key in it")
+}
+
+# Whatever is wrong with the bytes is a ValueError with a sentence.
+proc _whole(reader, b) {
+    try {
+        return reader(b)
+    } except e: ValueError {
+        raise("ValueError", str_find(e, "broken DER") >= 0 ? "the key is damaged" : x509.split(e, "ValueError: ")[1])
+    } except _: IndexError | TypeError | KeyError {
+        raise("ValueError", "the key is damaged")
+    }
+}
+
+proc _number(b, t: [Int]): [Int] {
+    alloc out := der.whole(b, t)
+    return length(out) > 1 and out[0] == 0 ? out[1:] : out
+}
+
+proc _pkcs8(b): Dict {
+    alloc all := der.inside(b, der.only(b, 0x30), 0x30)
+    alloc kind := der.inside(b, all[1], 0x30)
+    alloc id := der.oid(b, kind[0][1], kind[0][2])
+    if all[0][0] != 2 or all[2][0] != 4 { der.broken() }
+    alloc body := b[all[2][1]:all[2][2]]
+    if id == _RSA or id == _RSA_PSS { return _pkcs1(body, id == _RSA_PSS) }
+    if id == _EC { return _sec1(body, length(kind) > 1 ? _curve(b, kind[1]) : "") }
+    if id == _ED25519 {
+        alloc t := der.only(body, 4)
+        if t[2] - t[1] != 32 { der.broken() }
+        alloc seed := body[t[1]:t[2]]
+        return {kind: "ed25519", secret: seed, public: curve25519.public_key(seed)}
+    }
+    raise("ValueError", f"it is a key of a kind that is not known here ({id}); RSA, P-256, P-384, P-521 and Ed25519 are")
+}
+
+proc _curve(b, t: [Int]): String {
+    alloc id := t[0] == 6 ? der.oid(b, t[1], t[2]) : "one that is described and not named"
+    if not has_key(_CURVES, id) { raise("ValueError", f"it is on a curve that TLS does not use ({id})") }
+    return _CURVES[id]
+}
+
+proc _pkcs1(b, pss: Bool): Dict {
+    alloc parts := der.inside(b, der.only(b, 0x30), 0x30)
+    if length(parts) != 9 { der.broken() }
+    alloc numbers := {}
+    for i, name in ["version", "n", "e", "d", "p", "q", "dp", "dq", "qi"] { numbers[name] := _number(b, parts[i]) }
+    alloc secret := rsa.secret_key(numbers)
+    if secret.bits < 2048 { raise("ValueError", f"it has {secret.bits} bits, and nobody accepts fewer than 2048 for RSA") }
+    return {kind: "rsa", secret: secret, public: numbers.n, e: numbers.e, pss: pss}
+}
+
+# `curve` is "" when the key itself has to say it.
+proc _sec1(b, curve: String): Dict {
+    alloc parts := der.inside(b, der.only(b, 0x30), 0x30)
+    if parts[1][0] != 4 { der.broken() }
+    for part in parts[2:] { if part[0] == 0xA0 and curve == "" { curve := _curve(b, der.tlv(b, part[1], part[2])) } }
+    if curve == "" { raise("ValueError", "it does not say on which curve it is") }
+    alloc secret := b[parts[1][1]:parts[1][2]]
+    alloc size := _SIZES[curve]
+    # some programs leave out zeros in front
+    loop length(secret) > size and secret[0] == 0 { secret := secret[1:] }
+    if length(secret) > size { der.broken() }
+    secret := bytes_repeat(0, size - length(secret)) + secret
+    return {kind: curve, secret: secret, public: x509.curve_of(curve).public_key(secret)}
+}
+
+# Whether the certificate c (see x509.parse) is for this key.
+proc is_of(key: Dict, c: Dict): Bool {
+    if key.kind == "rsa" {
+        return c.key_alg == "rsa" and _bare(c.rsa_n) == key.public and _bare(c.rsa_e) == key.e and (c.pss != "" or not key.pss)
+    }
+    return (c.key_alg == "ec" ? c.curve : c.key_alg) == key.kind and c.key == key.public
+}
+proc _bare(b): [Int] { return length(b) > 1 and b[0] == 0 ? b[1:] : b }
+
+# --- signing ------------------------------------------------------------------------------------
+
+alloc _SCHEMES := {
+    # PKCS #1 last: it is only for TLS 1.2
+    rsa: [0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601], pss: [0x0809, 0x080A, 0x080B],
+    p256: [0x0403], p384: [0x0503], p521: [0x0603], ed25519: [0x0807]
+}
+
+# The ways in which this key can sign for its certificate c, by the numbers of TLS, the best first.
+proc schemes(key: Dict, c: Dict): [Int] {
+    if key.kind != "rsa" { return _SCHEMES[key.kind][:] }
+    if c.pss == "" { return _SCHEMES["rsa"][:] }
+    return [_SCHEMES["pss"][i] for i, hash in ["sha256", "sha384", "sha512"] if c.pss == "any" or c.pss == hash]
+}
+
+# The signature of `message` in one of these ways.
+proc sign(key: Dict, scheme: Int, message: [Int]): [Int] {
+    alloc low := scheme & 0xFF
+    alloc high := scheme >> 8
+    if key.kind == "ed25519" and scheme == 0x0807 { return curve25519.sign(key.secret, message, key.public) }
+    # what the hash is stands in the one byte or the other
+    alloc place := high == 8 ? (low >= 9 ? low - 9 : low - 4) : high - 4
+    alloc name := place >= 0 and place <= 2 ? ["sha256", "sha384", "sha512"][place] : ""
+    if name == "" { _no_way(scheme) }
+    alloc digest := crypto.hash(name, message)
+    if key.kind == "rsa" {
+        if high == 8 { return rsa.sign_pss(key.secret, proc(b) { return crypto.hash(name, b) }, digest) }
+        if low == 1 { return rsa.sign_pkcs1(key.secret, digest) }
+    } elif has_key(_SIZES, key.kind) and low == 3 {
+        alloc both := x509.curve_of(key.kind).sign(key.secret, digest)
+        alloc size := _SIZES[key.kind]
+        return der.sequence([der.number(both[:size]), der.number(both[size:])])
+    }
+    _no_way(scheme)
+}
+proc _no_way(scheme: Int) { raise("ValueError", f"tls: this key does not sign in the way {scheme}") }
+
+# --- new keys -----------------------------------------------------------------------------------
+
+proc new_p256(): Dict {
+    alloc [secret, public] := p256.pair()
+    return {kind: "p256", secret: secret, public: public}
+}
+
+# What a key of P-256 is, for a certificate and for its file.
+proc _kind_p256(): [Int] { return der.sequence([der.oid_of(_EC), der.oid_of("1.2.840.10045.3.1.7")]) }
+
+# The public half of a key of P-256 as a certificate has it.
+proc public_part(key: Dict): [Int] { return der.sequence([_kind_p256(), der.bits(key.public)]) }
+
+# A key of P-256 as text (PKCS #8 in PEM).
+proc written(key: Dict): String {
+    alloc inner := der.sequence([der.number([1]), der.octets(key.secret), der.element(0xA1, der.bits(key.public))])
+    return pem.written("PRIVATE KEY", der.sequence([der.number([0]), _kind_p256(), der.octets(inner)]))
+}
