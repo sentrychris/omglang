@@ -243,6 +243,13 @@ to be silent (`tests/types.sh`); the fuzzer, whose reference interpreter complai
 when one of `failing_nodes()` goes well; and, by hand, a VM that notes the
 lines that run, against the lines that were never read here.
 
+### `src/outdated.omg`: what will go away?
+
+`omg --check` also names the lines that use something with a comment
+`# Outdated since 0.4.0: use list.min(xs).` above it ([ADR 83](../adr/0083-what-stays.md#how-outdated-things-are-marked)).
+The compiler notes every `module.name` while it checks (`cc_members_used`), so shadowed names are
+no trouble; this file reads the comments and picks those that are marked.
+
 ## The bytecode (`.omgb`)
 
 Defined three times, in `src/compiler.omg` (writer), `src/vm.omg`
