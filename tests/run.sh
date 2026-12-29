@@ -149,6 +149,7 @@ BESIDE=(
     scripts
     docs
     manual
+    spec
     release
     install
 )
