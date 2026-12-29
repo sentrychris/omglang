@@ -83,7 +83,7 @@ assert_eq "no such system, nothing that could be anything else" "2 2" \
 section "The two groups of suites (tests/run.sh)"
 
 ci_programs=$(sed -n '/^PROGRAMS="/,/"$/p' "$REPO_ROOT/tests/run.sh" | tr -d '"' | sed 's/^PROGRAMS=//' | tr -s ' ' '\n' | grep .)
-assert_eq "what is called a program there is a suite" "" "$(for ci_suite in $ci_programs; do "$REPO_ROOT/tests/run.sh" --list | grep -qx -- "$ci_suite" || echo "$ci_suite"; done)"
+assert_eq "what is called a program there is a suite" "" "$(grep -vxF "$("$REPO_ROOT/tests/run.sh" --list)" <<< "$ci_programs")"
 assert_eq "each suite is in one group" "$("$REPO_ROOT/tests/run.sh" --list | sort)" "$( ("$REPO_ROOT/tests/run.sh" --list language; "$REPO_ROOT/tests/run.sh" --list programs) | sort)"
 assert_eq "one that nobody has thought of tests the language" "language programs" "$("$REPO_ROOT/tests/run.sh" --group something-new) $("$REPO_ROOT/tests/run.sh" --group mail)"
 
