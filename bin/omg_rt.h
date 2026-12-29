@@ -39,7 +39,8 @@
  * Windows walks the stack with the system unwinder, which is meant for
  * C++ and SEH frames and is not reliable through generated code like
  * this (it can end the process silently). There is nothing to unwind
- * here, so ask for the plain register-restoring kind. */
+ * here, so ask for the plain register-restoring kind. (On x86-64 it is
+ * not asked for but written below.) */
 #ifndef __USE_MINGW_SETJMP_NON_SEH
 #define __USE_MINGW_SETJMP_NON_SEH 1
 #endif
@@ -57,10 +58,58 @@
 #include <string.h>
 #include <math.h>
 #include <setjmp.h>
-#if defined(_WIN32) && defined(__x86_64__) && defined(__SEH__)
-/* Headers older than the switch above: same effect by hand. */
+#if defined(_WIN32) && defined(__x86_64__)
+/* The same two by hand. Windows on ARM runs programs for x86-64 too, and its
+ * longjmp walks the stack there whatever it is asked for: a program ended at the
+ * first error that it caught. A jmp_buf has the 256 bytes. */
+__attribute__((returns_twice)) int omg_jump_here(void *buf);
+__attribute__((noreturn)) void omg_jump_back(void *buf, int n);
+#define OMG_JUMP_FLOATS(DO) \
+    DO("6", "96") DO("7", "112") DO("8", "128") DO("9", "144") DO("10", "160") \
+    DO("11", "176") DO("12", "192") DO("13", "208") DO("14", "224") DO("15", "240")
+#define OMG_JUMP_KEEP(REG, AT) "movups %xmm" REG ", " AT "(%rcx)\n"
+#define OMG_JUMP_TAKE(REG, AT) "movups " AT "(%rcx), %xmm" REG "\n"
+__asm__(
+    ".text\n"
+    ".globl omg_jump_here\n"
+    "omg_jump_here:\n"
+    "movq (%rsp), %rax\n"            /* where it returns to, */
+    "movq %rax, (%rcx)\n"
+    "leaq 8(%rsp), %rax\n"           /* and the stack there */
+    "movq %rax, 8(%rcx)\n"
+    "movq %rbx, 16(%rcx)\n"
+    "movq %rbp, 24(%rcx)\n"
+    "movq %rsi, 32(%rcx)\n"
+    "movq %rdi, 40(%rcx)\n"
+    "movq %r12, 48(%rcx)\n"
+    "movq %r13, 56(%rcx)\n"
+    "movq %r14, 64(%rcx)\n"
+    "movq %r15, 72(%rcx)\n"
+    "stmxcsr 80(%rcx)\n"
+    "fnstcw 84(%rcx)\n"
+    OMG_JUMP_FLOATS(OMG_JUMP_KEEP)
+    "xorl %eax, %eax\n"
+    "ret\n"
+    ".globl omg_jump_back\n"
+    "omg_jump_back:\n"
+    "movq 16(%rcx), %rbx\n"
+    "movq 24(%rcx), %rbp\n"
+    "movq 32(%rcx), %rsi\n"
+    "movq 40(%rcx), %rdi\n"
+    "movq 48(%rcx), %r12\n"
+    "movq 56(%rcx), %r13\n"
+    "movq 64(%rcx), %r14\n"
+    "movq 72(%rcx), %r15\n"
+    "ldmxcsr 80(%rcx)\n"
+    "fldcw 84(%rcx)\n"
+    OMG_JUMP_FLOATS(OMG_JUMP_TAKE)
+    "movl %edx, %eax\n"
+    "movq 8(%rcx), %rsp\n"
+    "jmpq *(%rcx)\n");
 #undef setjmp
-#define setjmp(BUF) _setjmp((BUF), NULL)
+#undef longjmp
+#define setjmp(BUF) omg_jump_here(BUF)
+#define longjmp(BUF, N) omg_jump_back((BUF), (N))
 #endif
 #include <stdarg.h>
 #include <errno.h>
@@ -410,9 +459,11 @@ static int64_t omg_search_ms = 0;           /* when the last search was, */
 static int omg_search_poor = 0;             /* and whether it found little */
 
 OMG_NOINLINE static void omg_nodes_grow(void) {
+    /* They are counted with 32 bits, which is enough for 100 GB of the smallest. */
+    int many = omg_nodes_cap >= 1u << 31;
     omg_nodes_cap = omg_nodes_cap ? omg_nodes_cap * 2 : 1024;
-    omg_nodes = (uintptr_t *)realloc(omg_nodes, omg_nodes_cap * sizeof(uintptr_t));
-    if (!omg_nodes) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!many) omg_nodes = (uintptr_t *)realloc(omg_nodes, omg_nodes_cap * sizeof(uintptr_t));
+    if (many || !omg_nodes) { fprintf(stderr, "out of memory\n"); exit(1); }
 }
 
 /* There are as many nodes as the last search set for the next. When that
@@ -2412,6 +2463,21 @@ static int omg_room(int64_t n) {
     return n < 0 ? 0 : (int)n;
 }
 
+/* A program asks for n items of `size` bytes each at once. The number may have come
+ * from anywhere, so what cannot be had is an error, not the end of the program. Large
+ * blocks are asked for and given back, which takes a thousandth of the time it takes to
+ * fill them. */
+static void omg_no_room(const char *what, int64_t n) {
+    omg_panicf("SystemError.Limit", "%s(): there is no memory for %lld items", what, (long long)n);
+}
+static void omg_ask_room(const char *what, int64_t n, size_t size) {
+    if (n > INT32_MAX || (uint64_t)n > SIZE_MAX / size) omg_no_room(what, n);
+    if ((size_t)n * size < 16777216) return;
+    void *volatile p = malloc((size_t)n * size);        /* volatile: or no compiler would ask */
+    if (!p) omg_no_room(what, n);
+    free(p);
+}
+
 /* Twice as much, or as much as there can be. */
 static int omg_room_more(int cap, int least) {
     if (cap == INT32_MAX) omg_room((int64_t)cap + 1);
@@ -2481,7 +2547,8 @@ static Value omg_list_repeat(Value item, Value count) {
                    "list_repeat() count must be non-negative, got %lld",
                    (long long)count.v.i);
     }
-    int n = omg_room(count.v.i);
+    omg_ask_room("list_repeat", count.v.i, sizeof(Value));
+    int n = (int)count.v.i;
     Value v;
     v.tag = OMG_LIST;
     v.v.l = omg_list_alloc(n);
@@ -2687,19 +2754,19 @@ static int omg_bytes_len(OmgBytes *b) { return b ? b->len : 0; }
 /* Bytes that copies of the program have together (bytes_shared) have the
  * number of bytes of their pages, less than 0, as `cap`. They cannot move, or
  * the others would not see them any more, so there can never be more or fewer
- * of them. */
+ * of them. NULL: there is not so much memory. */
 static OmgBytes *omg_bytes_shared(int len) {
-    OmgBytes *b = omg_bytes_alloc(0);
     int size = len > INT32_MAX - 4095 ? INT32_MAX : (len + 4095) & -4096;
     if (size == 0) size = 4096;
 #ifdef _WIN32
-    b->data = (unsigned char *)calloc((size_t)size, 1);   /* there are no copies here */
-    if (!b->data) { fprintf(stderr, "out of memory\n"); exit(1); }
+    void *p = calloc((size_t)size, 1);   /* there are no copies here */
+    if (!p) return NULL;
 #else
     void *p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED | OMG_MAP_ANON, -1, 0);
-    if (p == MAP_FAILED) { fprintf(stderr, "out of memory\n"); exit(1); }
-    b->data = (unsigned char *)p;
+    if (p == MAP_FAILED) return NULL;
 #endif
+    OmgBytes *b = omg_bytes_alloc(0);
+    b->data = (unsigned char *)p;
     b->len = len;
     b->cap = -size;
     omg_block(0, (size_t)size);
@@ -2864,6 +2931,7 @@ static Value omg_builtin_bytes_repeat(Value item, Value count) {
                    (long long)count.v.i);
     }
     unsigned char c = omg_byte_check(item);
+    omg_ask_room("bytes_repeat", count.v.i, 1);
     Value v;
     v.tag = OMG_BYTES;
     v.v.y = omg_bytes_alloc(count.v.i);
@@ -2883,10 +2951,11 @@ static Value omg_builtin_bytes_shared(Value count) {
                    "bytes_shared() count must be non-negative, got %lld",
                    (long long)count.v.i);
     }
-    if (count.v.i > INT32_MAX) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (count.v.i > INT32_MAX) omg_no_room("bytes_shared", count.v.i);
     Value v;
     v.tag = OMG_BYTES;
     v.v.y = omg_bytes_shared((int)count.v.i);
+    if (!v.v.y) omg_no_room("bytes_shared", count.v.i);
     return v;
 }
 
@@ -3045,7 +3114,9 @@ typedef struct OmgDict {
     uint32_t *index;    /* NULL while the dict is small enough to scan */
     uint32_t mask;
     uint8_t frozen;
+    uint8_t types;      /* whether stores are tested: OMG_TYPED and the like */
     uint8_t has_class;  /* a key "__class__" has been stored: perhaps an object */
+    struct OmgDict *tests;  /* what is stored has to fit this: `__types__` of its class, or its own */
 } OmgDict;
 
 /* The hash of a key. A text that is a whole number, written as `"" + n`
@@ -3104,6 +3175,8 @@ static OmgDict *omg_dict_alloc(void) {
     d->index = NULL;
     d->mask = 0;
     d->frozen = 0;
+    d->types = 0;
+    d->tests = NULL;
     d->has_class = 0;
     return d;
 }
@@ -3438,9 +3511,9 @@ static void omg_dict_refit(OmgDict *d) {
         n++;
     }
     d->used = n;
-    int cap = 4;
-    while (cap < n * 2) cap *= 2;
-    OmgDictEntry *entries = (OmgDictEntry *)realloc(d->entries, (size_t)cap * sizeof(OmgDictEntry));
+    int cap = 4, many = n > 1 << 29;        /* as many as there can be, see omg_room */
+    while (!many && cap < n * 2) cap *= 2;
+    OmgDictEntry *entries = many ? NULL : (OmgDictEntry *)realloc(d->entries, (size_t)cap * sizeof(OmgDictEntry));
     if (!entries) { fprintf(stderr, "out of memory\n"); exit(1); }
     omg_block((size_t)d->cap * sizeof(OmgDictEntry), (size_t)cap * sizeof(OmgDictEntry));
     d->entries = entries;
@@ -3456,8 +3529,20 @@ static void omg_dict_refit(OmgDict *d) {
     for (int i = 0; i < n; i++) omg_dict_index_add(d, i);
 }
 
+/* Fields with types. A class that has some has a frozen dict `__types__`: name -> a
+ * list of [kinds, classes, "Dog.legs must be Int"], which a value has to fit all of. For
+ * its own fields there is `__static_types__`. */
+/* Such a dict stays where it is: an object holds its class, which cannot let go of it. So
+ * d->tests of the object needs no reference of its own. */
+#define OMG_TYPED       1   /* an object of such a class */
+#define OMG_OWN_TYPED   2   /* a class with types for its own fields */
+#define OMG_GIVES_TYPES 4   /* a class with types for those of its objects */
+OMG_NOINLINE static void omg_types_store(OmgDict *d, const char *key, size_t klen, uint64_t h, Value v);
+
 /* Store under a key whose entry is number idx, or -1 for a new one. */
 static void omg_dict_put(OmgDict *d, int idx, const char *key, size_t klen, uint64_t h, Value v) {
+    if (__builtin_expect(d->types || (v.tag == OMG_DICT && (v.v.d->types | v.v.d->frozen)), 0) && !d->frozen)
+        omg_types_store(d, key, klen, h, v);
     if (idx >= 0) {
         if (d->frozen) {
             omg_panic("FrozenWriteError", "Imported modules are read-only");
@@ -3515,17 +3600,38 @@ static void omg_dict_set_val(OmgDict *d, Value key, Value v) {
 }
 
 /* A dict from n keys and values that follow each other. It takes the
- * values over and lets go of the keys. */
+ * values over and lets go of the keys. When one does not fit the types of the class
+ * that is among them, omg_refuse() throws all of it away. */
+static struct { Value dict; Value *rest, *end; } omg_in_work;
+
 OMG_NOINLINE static Value omg_dict_build(Value *kv, int n) {
     OMG_MAY_SEARCH();
     Value d;
     d.tag = OMG_DICT;
     d.v.d = omg_dict_alloc();
-    for (int i = 0; i < n; i++) {
-        omg_dict_set_val(d.v.d, kv[2 * i], kv[2 * i + 1]);
-        omg_dec(kv[2 * i]);
+    for (Value *end = kv + 2 * n; kv < end; kv += 2) {
+        if (d.v.d->types | (kv[1].tag == OMG_DICT && kv[1].v.d->types)) {
+            omg_in_work.dict = d;
+            omg_in_work.rest = kv;
+            omg_in_work.end = end;
+        }
+        omg_dict_set_val(d.v.d, kv[0], kv[1]);
+        omg_in_work.end = NULL;
+        omg_dec(kv[0]);
     }
     return d;
+}
+
+/* A value does not fit where it was to go, or a class wants to go. */
+OMG_NORETURN static void omg_refuse(const char *fmt, const char *a, const char *b) {
+    char text[512];
+    snprintf(text, sizeof(text), fmt, a, b);
+    if (omg_in_work.end) {
+        for (Value *v = omg_in_work.rest; v < omg_in_work.end; v++) omg_dec(*v);
+        omg_in_work.end = NULL;
+        omg_dec(omg_in_work.dict);
+    }
+    omg_panic("TypeError", text);
 }
 
 /* === Classes ===
@@ -3560,6 +3666,150 @@ static const char *omg_class_name(OmgDict *d) {
     d = d->entries[i].val.v.d;
     i = omg_dict_find_n(d, "__name__", 8);
     return i >= 0 && d->entries[i].val.tag == OMG_STR ? d->entries[i].val.v.s->data : NULL;
+}
+
+/* The dict that d has under a name, or NULL. */
+static OmgDict *omg_dict_in(OmgDict *d, const char *key) {
+    int i = omg_dict_find_n(d, key, strlen(key));
+    return i >= 0 && d->entries[i].val.tag == OMG_DICT ? d->entries[i].val.v.d : NULL;
+}
+
+/* Is `up` the class c, or one below it? */
+static int omg_is_below(OmgDict *up, OmgDict *c) {
+    int id = omg_dict_find_n(c, "__id__", 6);
+    for (int steps = 0; up && steps < 100000; up = omg_dict_in(up, "__parent__"), steps++) {
+        if (up == c) return 1;
+        int its = omg_dict_find_n(up, "__id__", 6);
+        if (id >= 0 && its >= 0 && c->entries[id].val.tag == OMG_INT && up->entries[its].val.tag == OMG_INT
+            && c->entries[id].val.v.i == up->entries[its].val.v.i) return 1;
+    }
+    return 0;
+}
+
+/* Is the value of this type? The bits of `kinds` are the numbers of type_of(), 256 is
+ * a list of bytes, 512 what can be called and is no proc. */
+static int omg_fits(Value v, int64_t kinds, const OmgList *classes) {
+    static const unsigned char kind[] = {
+        [OMG_NONE] = 0, [OMG_BOOL] = 1, [OMG_INT] = 2, [OMG_FLOAT] = 3, [OMG_STR] = 4,
+        [OMG_LIST] = 5, [OMG_BYTES] = 5, [OMG_DICT] = 6, [OMG_CLOSURE] = 7
+    };
+    if ((kinds >> kind[v.tag]) & 1) return 1;
+    if (v.tag == OMG_BYTES) return (kinds & 256) != 0;
+    if (v.tag != OMG_DICT) return 0;
+    if (kinds & 512) {
+        if (omg_dict_find_nh(v.v.d, "__call__", 8, OMG_HASH_CALL) >= 0 || omg_method_of(v.v.d, "__call__", 8, OMG_HASH_CALL)) return 1;
+        if (omg_dict_find_n(v.v.d, "__omg_class__", 13) >= 0) return 1;
+    }
+    for (int i = 0; i < classes->len; i++) {
+        if (classes->items[i].tag != OMG_DICT) continue;
+        OmgDict *c = classes->items[i].v.d;
+        if (omg_is_below(omg_dict_in(v.v.d, "__class__"), c)) return 1;
+    }
+    return 0;
+}
+
+/* The text of what this value does not fit, or NULL. */
+static const char *omg_misfit(OmgDict *types, const char *name, size_t klen, uint64_t h, Value v) {
+    int i = types ? omg_dict_find_nh(types, name, klen, h) : -1;
+    if (i < 0 || types->entries[i].val.tag != OMG_LIST) return NULL;
+    const OmgList *tests = types->entries[i].val.v.l;
+    for (int k = 0; k < tests->len; k++) {
+        if (tests->items[k].tag != OMG_LIST || tests->items[k].v.l->len != 3) return NULL;
+        const Value *one = tests->items[k].v.l->items;
+        if (one[0].tag != OMG_INT || one[1].tag != OMG_LIST || one[2].tag != OMG_STR) return NULL;
+        if (!omg_fits(v, one[0].v.i, one[1].v.l)) return one[2].v.s->data;
+    }
+    return NULL;
+}
+
+static void omg_misfit_error(const char *what, Value v) {
+    static const char *names[] = {
+        [OMG_NONE] = "None", [OMG_BOOL] = "Bool", [OMG_INT] = "Int", [OMG_FLOAT] = "Float", [OMG_STR] = "String",
+        [OMG_LIST] = "List", [OMG_BYTES] = "List", [OMG_DICT] = "Dict", [OMG_CLOSURE] = "Proc"
+    };
+    const char *name = v.tag == OMG_DICT ? omg_class_name(v.v.d) : NULL;
+    omg_refuse("%s, not %s", what, name ? name : names[v.tag]);
+}
+
+/* What d has that does not fit the types of the class c: the text of the type, or NULL. */
+static const char *omg_types_bad(OmgDict *d, OmgDict *c, Value *found) {
+    OmgDict *types = omg_dict_in(c, "__types__");
+    for (int i = 0; types && i < types->used; i++) {
+        const OmgDictEntry *t = &types->entries[i];
+        int at = t->key ? omg_dict_find_nh(d, t->key, t->klen, t->hash) : -1;
+        const char *what = at >= 0 ? omg_misfit(types, t->key, t->klen, t->hash, d->entries[at].val) : NULL;
+        if (what) {
+            *found = d->entries[at].val;
+            return what;
+        }
+    }
+    return NULL;
+}
+
+/* Does the class c ask all of its fields that `old` asks? One that extends it does. One that got its
+ * `__parent__` by hand has types of its own, or none. */
+static int omg_types_cover(OmgDict *c, OmgDict *old) {
+    OmgDict *types = omg_dict_in(old, "__types__"), *its = omg_dict_in(c, "__types__");
+    for (int i = 0; types && types != its && i < types->used; i++) {
+        const OmgDictEntry *t = &types->entries[i];
+        if (!t->key || t->val.tag != OMG_LIST) continue;
+        int at = its ? omg_dict_find_nh(its, t->key, t->klen, t->hash) : -1;
+        if (at < 0 || its->entries[at].val.tag != OMG_LIST) return 0;
+        const OmgList *tests = t->val.v.l, *more = its->entries[at].val.v.l;
+        if (more->len < tests->len) return 0;
+        for (int k = 0; k < tests->len; k++) {
+            if (tests->items[k].tag != OMG_LIST || more->items[k].tag != OMG_LIST || tests->items[k].v.l->len != 3 || more->items[k].v.l->len != 3) return 0;
+            const Value *a = tests->items[k].v.l->items, *b = more->items[k].v.l->items;
+            if (!omg_values_equal(a[0], b[0]) || !omg_values_equal(a[2], b[2])) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Who has a Dog goes by the types of its fields. So it cannot become something else. */
+static void omg_stays_error(OmgDict *d) {
+    const char *name = omg_class_name(d);
+    omg_refuse("a %s stays a %s, because its fields have types", name ? name : "Dict", name ? name : "Dict");
+}
+
+static void omg_types_stay(void) {
+    omg_refuse("a class keeps the types of its fields", NULL, NULL);
+}
+
+/* While a value is made from its bytes, what does not fit is not an error yet. */
+static int omg_types_later = 0;
+
+/* v goes into d under this key, and one of the two has to do with types. */
+OMG_NOINLINE static void omg_types_store(OmgDict *d, const char *key, size_t klen, uint64_t h, Value v) {
+    if (d->tests && !omg_types_later) {
+        const char *what = omg_misfit(d->tests, key, klen, h, v);
+        /* A class that is an object of such a class as well. */
+        if (!what && d->types & OMG_TYPED && d->types & OMG_OWN_TYPED) what = omg_misfit(omg_dict_in(d, "__static_types__"), key, klen, h, v);
+        if (what) omg_misfit_error(what, v);
+    }
+    if (klen < 9 || key[0] != '_' || key[1] != '_' || h >= OMG_HASH_NUMBER) return;
+    int is_class = klen == 9 && memcmp(key, "__class__", 9) == 0;
+    if (is_class && d->types & OMG_TYPED && !omg_types_later) {
+        OmgDict *c = omg_dict_in(d, "__class__");
+        if (c && !(v.tag == OMG_DICT && omg_is_below(v.v.d, c) && omg_types_cover(v.v.d, c))) omg_stays_error(d);
+    }
+    int is_types = klen == 9 && memcmp(key, "__types__", 9) == 0;
+    int is_own = klen == 16 && memcmp(key, "__static_types__", 16) == 0;
+    if ((is_types && d->types & OMG_GIVES_TYPES) || (is_own && d->types & OMG_OWN_TYPED)) omg_types_stay();
+    if (v.tag != OMG_DICT) return;
+    if (is_class && v.v.d->types & OMG_GIVES_TYPES) {
+        Value found = omg_none();
+        /* What d has must fit before it is an object of this class. */
+        const char *what = omg_types_later ? NULL : omg_types_bad(d, v.v.d, &found);
+        if (what) omg_misfit_error(what, found);
+        d->types |= OMG_TYPED;
+        d->tests = omg_dict_in(v.v.d, "__types__");
+    }
+    if (v.v.d->frozen && is_types) d->types |= OMG_GIVES_TYPES;
+    if (v.v.d->frozen && is_own) {
+        d->types |= OMG_OWN_TYPED;
+        if (!d->tests) d->tests = v.v.d;
+    }
 }
 
 /* The code of a bound method: `captured` is the object and the method. */
@@ -3865,6 +4115,11 @@ static Value omg_builtin_dict_delete(Value d, Value k) {
         return omg_bool(0);
     }
     OmgDictEntry *e = &dict->entries[idx];
+    if (dict->types && e->klen >= 9 && e->hash < OMG_HASH_NUMBER) {
+        if (dict->types & OMG_TYPED && e->klen == 9 && memcmp(e->key, "__class__", 9) == 0) omg_stays_error(dict);
+        if (dict->types & OMG_GIVES_TYPES && e->klen == 9 && memcmp(e->key, "__types__", 9) == 0) omg_types_stay();
+        if (dict->types & OMG_OWN_TYPED && e->klen == 16 && memcmp(e->key, "__static_types__", 16) == 0) omg_types_stay();
+    }
     Value old_val = e->val;
     free(e->key);
     dict->len--;
@@ -5840,6 +6095,11 @@ static Value omg_pk_get(OmgUnpack *u, int depth) {
                 u->p += size;
                 omg_dict_set_n(out.v.d, key, size, omg_pk_get(u, depth + 1));
             }
+            if (out.v.d->types & OMG_TYPED && !u->broken) {
+                Value found;
+                OmgDict *c = omg_dict_in(out.v.d, "__class__");
+                if (c && omg_types_bad(out.v.d, c, &found)) u->broken = 1;
+            }
             out.v.d->frozen = what == 9;
             return out;
     }
@@ -5852,7 +6112,9 @@ static Value omg_pk_read(Value v, const OmgList *known) {
     if (v.tag == OMG_LIST) held = omg_builtin_to_bytes(v);     /* a plain list of bytes does as well */
     else if (v.tag != OMG_BYTES) omg_panic("TypeError", "bytes_to_value() expects a byte list");
     OmgUnpack u = { held.v.y->data, held.v.y->data + held.v.y->len, known, 0 };
+    omg_types_later = 1;
     Value out = omg_pk_get(&u, 0);
+    omg_types_later = 0;
     if (u.p != u.end) u.broken = 1;
     if (v.tag == OMG_LIST) omg_dec(held);
     if (u.broken) {
@@ -9387,7 +9649,8 @@ static Value omg_builtin_tcp_read(Value h, Value maxbytes) {
     if (maxbytes.tag != OMG_INT) omg_panic("TypeError", "tcp_read() expects an integer max_bytes");
     if (maxbytes.v.i < 0) omg_panic("ValueError", "tcp_read: max_bytes must be non-negative");
     OmgTcpEntry e = omg_stream_get(h.v.i, OMG_H_WRITE, "tcp_read");
-    size_t cap = (size_t)maxbytes.v.i;
+    /* No system hands out more than this in one go, whatever a program says it would take. */
+    size_t cap = maxbytes.v.i > 16777216 ? 16777216 : (size_t)maxbytes.v.i;
     if (cap == 0) return omg_bytes_from("", 0);
     unsigned char *buf = (unsigned char *)malloc(cap);
     if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
@@ -11671,7 +11934,11 @@ static Value omg_send_signal(int64_t n, int sig, const char *who) {
     if (p) {
         /* One that has ended is still there while somebody holds a handle. */
         if (WaitForSingleObject(p, 0) == WAIT_OBJECT_0) there = 0;
-        else if (sig != 0 && !TerminateProcess(p, 128 + (UINT)sig)) e = GetLastError();
+        else if (sig != 0 && !TerminateProcess(p, 128 + (UINT)sig)) {
+            /* It could be opened for this, so access denied means that it is just ending. */
+            e = GetLastError();
+            if (e == ERROR_ACCESS_DENIED) e = 0;
+        }
         CloseHandle(p);
     }
     if (e) omg_fail_win("ProcessError", e, "%s", who);

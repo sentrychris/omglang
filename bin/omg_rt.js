@@ -90,14 +90,26 @@ function omg_bytes_to_list(b) {
     return Array.from(b.a.subarray(0, b.n));
 }
 
+// What a program asks for at once, or an error when there is no memory for it: the
+// number may have come from anywhere. The engines say so with a RangeError. `most` is
+// for lists: Node ends without an error on the way to one that is too long for it.
+function _omg_ask_room(what, count, most, make) {
+    try {
+        if (count <= most) return make(Number(count));
+    } catch (e) {
+        if (!(e instanceof RangeError)) throw e;
+    }
+    return omg_panic('SystemError.Limit', what + '(): there is no memory for ' + count + ' items');
+}
+
 function omg_bytes_repeat(item, count) {
     if (!omg_is_int(count)) omg_panic('TypeError', 'bytes_repeat() expects (int, int)');
     if (count < 0) omg_panic('ValueError', 'bytes_repeat() count must be non-negative, got ' + count);
     const c = omg_byte_check(item);
-    const n = Number(count);
-    const a = new Uint8Array(n);
-    if (c !== 0) a.fill(c);
-    return new OmgBytes(a, n);
+    return new OmgBytes(_omg_ask_room('bytes_repeat', count, Infinity, (n) => {
+        const a = new Uint8Array(n);
+        return c === 0 ? a : a.fill(c);
+    }), Number(count));
 }
 
 // `count` zeros that copies of the program have together. No program can copy
@@ -105,7 +117,7 @@ function omg_bytes_repeat(item, count) {
 function omg_bytes_shared(count) {
     if (!omg_is_int(count)) omg_panic('TypeError', 'bytes_shared() expects an int');
     if (count < 0) omg_panic('ValueError', 'bytes_shared() count must be non-negative, got ' + count);
-    const b = omg_bytes_repeat(0, count);
+    const b = new OmgBytes(_omg_ask_room('bytes_shared', count, Infinity, (n) => new Uint8Array(n)), Number(count));
     b.fixed = true;
     return b;
 }
@@ -209,7 +221,7 @@ function omg_value_to_bytes(value, classes) {
             for (const x of v) put(x, depth + 1);
             return;
         }
-        byte(v.__omg_frozen ? 9 : 8);
+        byte(v.__omg_frozen === true ? 9 : 8);
         num(v.size);
         for (const [k, x] of v) { str(k); put(x, depth + 1); }
     }
@@ -274,6 +286,8 @@ function omg_bytes_to_value(v, classes) {
         }
         const d = new Map();
         while (n-- > 0) { const k = str(); d.set(k, get(depth + 1)); }
+        if (d.has('__class__') && !_omg_types_made(d)) broken();
+        for (const k of ['__types__', '__static_types__']) if (d.has(k)) _omg_marks(d, k, d.get(k));
         if (what === 9) d.__omg_frozen = true;
         return d;
     }
@@ -297,19 +311,21 @@ function omg_overflow(what) { omg_panic('ValueError', 'integer overflow in ' + w
 // A letter beyond U+FFFF takes two places in a text of JavaScript. This is
 // null for a text without any, whose places are its letters; otherwise a
 // list of its letters. A loop over a text asks once for each letter, so the
-// answer for the last two long texts is kept.
+// answer for the last two long texts is kept. Two equal texts can be two strings, which
+// are compared letter by letter: the one that was asked for last stays, as it comes again.
 const _OMG_SURROGATE_RE = /[\uD800-\uDFFF]/;
 const _omg_letters_of = [{ text: '', letters: null }, { text: '', letters: null }];
 
 function _omg_letters(s) {
     if (s.length < 32) return _OMG_SURROGATE_RE.test(s) ? Array.from(s) : null;
     let k = _omg_letters_of[0];
-    if (k.text === s) return k.letters;
-    k = _omg_letters_of[1];
-    if (k.text !== s) {
+    if (k.text === s) {
         k.text = s;
-        k.letters = _OMG_SURROGATE_RE.test(s) ? Array.from(s) : null;
+        return k.letters;
     }
+    k = _omg_letters_of[1];
+    if (k.text !== s) k.letters = _OMG_SURROGATE_RE.test(s) ? Array.from(s) : null;
+    k.text = s;
     _omg_letters_of[1] = _omg_letters_of[0];
     _omg_letters_of[0] = k;
     return k.letters;
@@ -703,22 +719,42 @@ function omg_print(v) {
     return null;
 }
 
-// Writing to a pipe in node returns before the pipe has taken everything,
-// and process.exit throws the rest away. Make a write wait instead, so
-// that a slow reader gets all a program said before it ended.
-if (typeof process !== 'undefined') {
-    for (const stream of [process.stdout, process.stderr]) {
+// In Node the output goes straight to the system. The streams of Node say that a disk is
+// full when no `try` is there any more, and process.exit throws away what a pipe has not
+// taken yet. Only a terminal has the stream: it is never full, and on Windows it takes
+// letters in a way of its own.
+let _omg_out = null;                    // writes a Buffer, whole
+if (typeof process !== 'undefined' && typeof require !== 'undefined') {
+    try {
+        const fs = require('fs');
+        if (!require('tty').isatty(1)) _omg_out = (data) => _omg_write_out(fs, data);
+    } catch (_e) { /* another engine */ }
+    if (_omg_out) {
+        _omg_write = (s) => { _omg_out(Buffer.from(s + '\n', 'utf8')); };
+        _omg_print_raw = (s) => { _omg_out(Buffer.from(s, 'utf8')); };
+    }
+    for (const stream of _omg_out ? [process.stderr] : [process.stdout, process.stderr]) {
         const handle = stream && stream._handle;
         if (handle && typeof handle.setBlocking === 'function') handle.setBlocking(true);
     }
-    // Output that does not fit where it should go is no success. Node
-    // tells of it later, so this is not an error that a program can catch.
-    if (process.stdout && typeof process.stdout.on === 'function') {
-        process.stdout.on('error', (e) => {
-            if (process.exitCode || !['ENOSPC', 'EDQUOT', 'EFBIG'].includes(e && e.code)) return;
-            process.exitCode = 1;
-            process.stderr.write('FileError.Full: cannot write the output: ' + e.message + '\n');
-        });
+}
+
+function _omg_write_out(fs, data) {
+    let at = 0;
+    while (at < data.length) {
+        try {
+            at += fs.writeSync(1, data, at);
+        } catch (e) {
+            if (e.code === 'EAGAIN') {
+                // Somebody has told the pipe not to wait: a millisecond, then again.
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+                continue;
+            }
+            if (_omg_parts[e.code] === 'Full') _omg_refused('FileError', 'cannot write the output', e);
+            // Nobody reads it any longer. That ends other programs with a signal, which Node does not get.
+            if (e.code === 'EPIPE' || e.code === 'EOF') process.exit(process.platform === 'win32' ? 1 : 141);
+            return;                     // no output at all is no error, as in every back end
+        }
     }
 }
 
@@ -1226,7 +1262,7 @@ function _omg_index_set_others(base, idx, val) {
     }
     if (base instanceof Map) {
         const key = (typeof idx === 'string') ? idx : omg_to_string(idx);
-        if (base.__omg_frozen) omg_panic('FrozenWriteError', 'Imported modules are read-only');
+        if (base.__omg_frozen !== undefined || key.charCodeAt(0) === 95) _omg_guard(base, key, val);
         base.set(key, val);
         return;
     }
@@ -1358,9 +1394,144 @@ function omg_attr(base, name) {
     omg_panic('TypeError', _omg_a_kind(base) + " has no field or method '" + name + "'");
 }
 
+// Fields with types. A class that has some has a frozen dict `__types__`: name -> a list of
+// [kinds, classes, "Dog.legs must be Int"], which a value has to fit all of. For its own fields
+// there is `__static_types__`. __omg_gives of a class is the first of them. __omg_frozen of a
+// dict is `true`, or the one that whatever is stored into it has to fit.
+
+// Is `up` the class c, or one below it?
+function _omg_is_below(up, c) {
+    for (let steps = 0; up instanceof Map && steps < 100000; up = up.get('__parent__'), steps++) {
+        if (up === c || up.has('__id__') && up.get('__id__') === c.get('__id__')) return true;
+    }
+    return false;
+}
+
+// Is the value of this type? The bits of `kinds` are the numbers of type_of(), 256 is a list of
+// bytes, 512 what can be called and is no proc.
+function _omg_fits(v, kinds, classes) {
+    if ((kinds >> omg_type_of(v)) & 1) return true;
+    if (v instanceof OmgBytes) return (kinds & 256) !== 0;
+    if (!(v instanceof Map)) return false;
+    if (kinds & 512 && (omg_has_key(v, '__call__') || v.has('__omg_class__'))) return true;
+    for (const c of classes) {
+        if (c instanceof Map && _omg_is_below(v.get('__class__'), c)) return true;
+    }
+    return false;
+}
+
+// The text of what this value does not fit, or null.
+function _omg_misfit(types, name, v) {
+    const tests = types.get(name);
+    if (!Array.isArray(tests)) return null;
+    for (let i = 0; i < tests.length; i++) {
+        const one = tests[i];
+        if (!Array.isArray(one) || one.length !== 3 || typeof one[0] !== 'number' || !Array.isArray(one[1]) || typeof one[2] !== 'string') return null;
+        if (!_omg_fits(v, one[0], one[1])) return one[2];
+    }
+    return null;
+}
+
+function _omg_misfit_error(what, v) {
+    const c = v instanceof Map ? v.get('__class__') : null;
+    const name = c instanceof Map ? c.get('__name__') : null;
+    omg_panic('TypeError', what + ', not ' + (typeof name === 'string' ? name : _omg_kinds[omg_type_of(v)]));
+}
+
+// Who has a Dog goes by the types of its fields. So it cannot become something else.
+function _omg_stays_error(d) {
+    const name = d.get('__class__').get('__name__');
+    omg_panic('TypeError', 'a ' + name + ' stays a ' + name + ', because its fields have types');
+}
+
+// Does the class c ask all of its fields that `old` asks? One that extends it does. One that got its
+// `__parent__` by hand has types of its own, or none.
+function _omg_types_cover(c, old) {
+    const types = old.__omg_gives, its = c.get('__types__');
+    if (types === its) return true;
+    for (const [name, tests] of types) {
+        const more = its instanceof Map ? its.get(name) : undefined;
+        if (!Array.isArray(tests)) continue;
+        if (!Array.isArray(more) || !tests.every((one, k) => more[k] !== undefined && one[0] === more[k][0] && one[2] === more[k][2])) return false;
+    }
+    return true;
+}
+
+// What d has that does not fit the types of its class c: [the text of the type, the value], or null.
+function _omg_types_bad(d, c) {
+    const types = c.get('__types__');
+    if (types instanceof Map) {
+        for (const name of types.keys()) {
+            const what = d.has(name) ? _omg_misfit(types, name, d.get(name)) : null;
+            if (what !== null) return [what, d.get(name)];
+        }
+    }
+    return null;
+}
+
+// d was filled without looking at types. Does it fit its class?
+function _omg_types_made(d) {
+    const c = d.get('__class__');
+    if (!(c instanceof Map) || c.__omg_gives === undefined) return true;
+    if (_omg_types_bad(d, c) !== null) return false;
+    _omg_marks(d, '__class__', c);
+    return true;
+}
+
+// v is stored in d under a name that means something: what has to fit from here on?
+function _omg_marks(d, name, v) {
+    if (!(v instanceof Map)) return;
+    if (name === '__types__' && v.__omg_frozen === true) d.__omg_gives = v;
+    const own = name === '__static_types__' ? v : d.get('__static_types__');
+    const c = name === '__class__' ? v : d.get('__class__');
+    let tests = c instanceof Map ? c.__omg_gives : undefined;
+    if (own instanceof Map && own.__omg_frozen === true) {
+        if (tests !== undefined) {
+            // A class that is an object of such a class as well.
+            const both = new Map(tests);
+            for (const [k, more] of own) both.set(k, both.has(k) ? both.get(k).concat(more) : more);
+            tests = both;
+        } else tests = own;
+    }
+    if (tests !== undefined) d.__omg_frozen = tests;
+}
+
+// Who has a Dog goes by the types of its fields: what says so cannot go.
+function _omg_may_go(d, name) {
+    if (name === '__class__') {
+        const c = d.get(name);
+        if (c instanceof Map && c.__omg_gives !== undefined) _omg_stays_error(d);
+    } else if (name === '__types__' && d.__omg_gives !== undefined || name === '__static_types__' && d.__omg_frozen !== undefined && d.has(name)) {
+        omg_panic('TypeError', 'a class keeps the types of its fields');
+    }
+}
+
+// v goes into d under this name. d is frozen or has types, or the name begins with "_".
+function _omg_guard(d, name, v) {
+    const tests = d.__omg_frozen;
+    if (tests === true) omg_panic('FrozenWriteError', 'Imported modules are read-only');
+    if (tests !== undefined) {
+        const what = _omg_misfit(tests, name, v);
+        if (what !== null) _omg_misfit_error(what, v);
+    }
+    if (name.charCodeAt(0) !== 95 || name !== '__class__' && name !== '__types__' && name !== '__static_types__') return;
+    if (name !== '__class__') {
+        _omg_may_go(d, name);
+    } else if (tests !== undefined) {
+        const c = d.get(name);
+        if (c instanceof Map && c.__omg_gives !== undefined && !(_omg_is_below(v, c) && _omg_types_cover(v, c))) _omg_stays_error(d);
+    }
+    if (name === '__class__' && v instanceof Map && v.__omg_gives !== undefined) {
+        // What d has must fit before it is an object of this class.
+        const bad = _omg_types_bad(d, v);
+        if (bad !== null) _omg_misfit_error(bad[0], bad[1]);
+    }
+    _omg_marks(d, name, v);
+}
+
 function omg_attr_set(base, name, val) {
     if (base instanceof Map) {
-        if (base.__omg_frozen) omg_panic('FrozenWriteError', 'Imported modules are read-only');
+        if (base.__omg_frozen !== undefined || name.charCodeAt(0) === 95) _omg_guard(base, name, val);
         base.set(name, val);
         return;
     }
@@ -1486,6 +1657,7 @@ function omg_binary(n, w) {
 function omg_freeze(d) {
     if (!(d instanceof Map)) omg_panic('TypeError', 'freeze() expects a dict');
     const out = new Map(d);
+    out.__omg_gives = d.__omg_gives;
     out.__omg_frozen = true;
     return out;
 }
@@ -1526,10 +1698,11 @@ function omg_dict_delete(d, k) {
     if (!(d instanceof Map)) {
         omg_panic('TypeError', 'dict_delete() expects a dict');
     }
-    if (d.__omg_frozen) {
+    if (d.__omg_frozen === true) {
         omg_panic('FrozenWriteError', 'cannot delete from a frozen dict');
     }
     const key = (typeof k === 'string') ? k : omg_to_string(k);
+    if (d.__omg_frozen !== undefined || d.__omg_gives !== undefined) _omg_may_go(d, key);
     return d.delete(key);
 }
 
@@ -1542,9 +1715,8 @@ function omg_dict_delete(d, k) {
 function omg_list_repeat(item, count) {
     if (!omg_is_int(count)) omg_panic('TypeError', 'list_repeat() count must be an int');
     if (count < 0) omg_panic('ValueError', 'list_repeat() count must be non-negative, got ' + count);
-    const n = Number(count);
-    const out = new Array(n);
-    for (let i = 0; i < n; i++) out[i] = item;
+    const out = _omg_ask_room('list_repeat', count, 1 << 27, (n) => new Array(n));
+    for (let i = 0; i < out.length; i++) out[i] = item;
     return out;
 }
 
@@ -1697,7 +1869,7 @@ function omg_string_bytes(s) {
     return omg_bytes_from(new TextEncoder().encode(s));
 }
 function omg_bytes_to_string(bs) {
-    if (bs instanceof OmgBytes) return new TextDecoder().decode(bs.a.subarray(0, bs.n));
+    if (bs instanceof OmgBytes) return new TextDecoder('utf-8', { ignoreBOM: true }).decode(bs.a.subarray(0, bs.n));
     if (!Array.isArray(bs)) omg_panic('TypeError', 'bytes_to_string() expects a list of bytes');
     const buf = new Uint8Array(bs.length);
     for (let i = 0; i < bs.length; i++) {
@@ -1705,7 +1877,7 @@ function omg_bytes_to_string(bs) {
         if (!omg_is_int(b) || b < 0 || b > 255) omg_panic('TypeError', 'bytes_to_string() expects a list of bytes (0-255)');
         buf[i] = Number(b);
     }
-    return new TextDecoder().decode(buf);
+    return new TextDecoder('utf-8', { ignoreBOM: true }).decode(buf);
 }
 
 function omg_float_bits(s) {
@@ -1944,7 +2116,14 @@ function omg_file_remove(path) {
 }
 
 function omg_remove_dir(path) {
-    return _omg_remove(path, 'remove_dir', arguments.length, (fs, p) => fs.rmdirSync(_omg_no_link(p)));
+    return _omg_remove(path, 'remove_dir', arguments.length, (fs, p) => {
+        try { fs.rmdirSync(_omg_no_link(p)); }
+        catch (e) {
+            // Node says so on Windows of a file as well.
+            if (e && e.code === 'ENOENT' && _omg_is_there(p.at)) throw _omg_no('ENOTDIR', 'not a directory');
+            throw e;
+        }
+    });
 }
 
 function _omg_remove(path, what, argc, remove) {
@@ -2378,6 +2557,7 @@ function omg_file_write(handle, data) {
     }
     if (h.mode.startsWith('r')) _omg_refused('FileError', 'file_write', _omg_no('EBADF', 'it was not opened for that'));
     if (h.own > 2) _omg_fs.writeSync(h.own, chunk);
+    else if (h.own === 1 && _omg_out) _omg_out(chunk);
     else (h.own === 1 ? process.stdout : process.stderr).write(chunk);
     h.pos += chunk.length;
     return chunk.length;
@@ -2422,21 +2602,19 @@ function omg_disk_sync() {
     omg_panic('FileError.Unsupported', 'disk_sync is not supported in the JS runtime');
 }
 
-// What was opened to append may only append on Windows. So the file is opened once more
-// by its name, if that still leads to the same one.
-function _omg_truncate_named(h, size) {
-    let other;
-    try {
-        other = _omg_fs.openSync(h.path, 'r+');
-        const a = _omg_fs.fstatSync(other, { bigint: true }), b = _omg_fs.fstatSync(h.made, { bigint: true });
-        if (a.ino !== b.ino || a.dev !== b.dev) return false;
-        _omg_fs.ftruncateSync(other, size);
-        return true;
-    } catch (e) {
-        return false;
-    } finally {
-        if (other !== undefined) _omg_fs.closeSync(other);
+// Windows lets a handle that was opened to append do that and nothing else.
+// The same file is opened once more there, to cut it.
+function _omg_cut(fd, size, h) {
+    if (!_omg_on_windows || h.own !== undefined || !h.mode.startsWith('a')) {
+        _omg_fs.ftruncateSync(fd, size);
+        return;
     }
+    const again = _omg_fs.openSync(h.path, 'r+');
+    try {
+        const [a, b] = [fd, again].map((f) => _omg_fs.fstatSync(f, { bigint: true }));
+        if (a.ino !== b.ino || a.dev !== b.dev) throw new Error('another file has its name now');
+        _omg_fs.ftruncateSync(again, size);
+    } finally { _omg_fs.closeSync(again); }
 }
 
 // file_truncate(handle, size): cut a file to that length, or make it that
@@ -2447,11 +2625,8 @@ function omg_file_truncate(handle, size) {
     }
     if (size < 0) omg_panic('ValueError', 'file_truncate: a file has no negative length');
     const h = _omg_opened_to(handle, 'file_truncate', true);
-    try { _omg_fs.ftruncateSync(h.own !== undefined ? h.own : h.made, Number(size)); }
-    catch (e) {
-        if (_omg_on_windows && h.mode.startsWith('a') && _omg_truncate_named(h, Number(size))) return null;
-        _omg_refused('FileError', 'file_truncate', e);
-    }
+    try { _omg_cut(h.own !== undefined ? h.own : h.made, Number(size), h); }
+    catch (e) { _omg_refused('FileError', 'file_truncate', e); }
     return null;
 }
 
@@ -3312,7 +3487,11 @@ function omg_method3(base, name, a, b, c) {
 // A dict of keys and values, one after the other.
 function omg_dict(items) {
     const d = new Map();
-    for (let i = 0; i < items.length; i += 2) d.set(items[i], items[i + 1]);
+    for (let i = 0; i < items.length; i += 2) {
+        const name = items[i];
+        if (d.__omg_frozen !== undefined || name.charCodeAt(0) === 95) _omg_guard(d, name, items[i + 1]);
+        d.set(name, items[i + 1]);
+    }
     return d;
 }
 

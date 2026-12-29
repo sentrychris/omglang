@@ -114,6 +114,22 @@ proc f(n: Int := "two") { return n }
 f()                             # TypeError
 ```
 
+**[types.fields]** A type behind the name of a field, `static` or not, is tested at every store, whoever makes it and however. What does not fit is a TypeError, and the object stays as it was. Without a value the field is not there until something is stored. In a class that
+extends another the types of both hold. An object of such a class keeps its class: only one that extends it can take its place.
+
+```omg
+;;;omg
+class Dog {
+    alloc name: String
+    alloc legs: Int := 4
+}
+alloc d := Dog()
+try { emit d.name } except err: KeyError { emit "no name yet" }     # no name yet
+d.name := "Rex"
+try { d["legs"] := "four" } except err: TypeError { emit d.legs }   # 4
+d.__class__ := none             # TypeError
+```
+
 **[types.check]** `omg --check` finds more without running the program. What it finds changes with versions, and it is no part of these rules.
 
 Not tested: it says nothing of what a program does.

@@ -48,7 +48,7 @@ What stands between today and 1.0, the most important first. The number is the i
 | - | ------------------- | -------------- | ----- |
 | **1.0** | Whatever text it gets, it ends soon with a program or with an error that has a place. It never crashes | `syntax`, damaged programs in `fuzz` | yes |
 | **1.0** | What it makes is right | Random programs give the same as an interpreter that shares no code with it. Before a release, 100,000 of them since the last change of `src/`, on each way | partly: some hundred in every run, thousands by hand, nobody counts them for a release |
-| **1.0** | A mistake that can be known before the program runs is told before it runs, with line, column, and what was probably meant | `syntax`, `places`; [ADR 95](adr/0095-a-name-that-nothing-declares.md) | partly: names, but not yet the number of arguments of builtins and of procs of other files |
+| **1.0** | A mistake that can be known before the program runs is told before it runs, with line, column, and what was probably meant | `syntax`, `places`; [ADR 95](adr/0095-a-name-that-nothing-declares.md), [ADR 107](adr/0107-a-wrong-number-of-values.md) | yes for names and the number of arguments. Kinds of values are told by `omg --check` |
 | **1.0** | A mistake that shows while it runs names the file, line and column of every call on the way | `places` on all four ways; [ADR 90](adr/0090-a-place-is-a-line-and-a-column.md) | yes |
 | **1.0** | A large program compiles, or is told which limit it has reached | `spec`: 20,000 variables in one proc, 5,000 blocks in each other; the browser | partly: macOS interprets programs of more than about 4 MB without a word (L56) |
 | | The same source gives the same bytes on every computer, and the compiler can be built from its source without trusting its authors | `rebuild`, `scripts/check-bin.sh` in CI; [ADR 39](adr/0039-binaries-anybody-can-check.md) | yes |
@@ -148,9 +148,6 @@ and of `tests/kept` do.
 | `type_of()` gives numbers | Names, as in types: `"Int"` | open |
 | `file_mtime`, `time_ms` count in ms, `file_info` has more; two ways to ask the same | One | open |
 | `0 ** -1` is `inf` and `(-8) ** 0.5` is `nan`, but `1 / 0` and `sqrt(-8)` are errors | A ZeroDivisionError and a ValueError | open |
-| A file whose first import was passed over (`if`, `try`) does not run at the next one, whose names are then not there | It runs where an import of it is first reached | open |
 | `return`, `break` and `continue` in `finally` make an error disappear | A SyntaxError, as they are in `defer` already | open |
-| A call of a built-in function with a wrong number of values fails when the line is reached, one of the file's own procs before the program runs | Before it runs, both | open |
 | `ascii("ab")` and `bytes_to_string([300])` are a TypeError, `to_bytes([300])` a ValueError | A ValueError: the kind is right | open |
-| `if false { import "nothing" }` runs, while a name that nothing declares is an error there | An error | open |
 

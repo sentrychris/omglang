@@ -91,6 +91,9 @@ bad_program "nested proc reads a later local with the name of a builtin" \
 bad_program "nested proc calls a later sibling" \
     'proc outer() {\n  proc a() {\n    return b()\n  }\n  proc b() {\n    return 1\n  }\n  return a()\n}\n' \
     "'b' is used in a nested proc before the enclosing proc declares it on line 4"
+bad_program "a later local with the name of a builtin" \
+    'proc outer() {\n  proc get() { return hex }\n  alloc hex := 3\n  return get()\n}\n' \
+    "'hex' is used in a nested proc before the enclosing proc declares it on line 3"
 bad_program "nested proc called with the wrong argument count" \
     'proc outer() {\n  proc f(a) {\n    return f(1, 2)\n  }\n  return f(1)\n}\n' \
     "function 'f' expects 1 argument, got 2"
@@ -528,6 +531,13 @@ UndefinedIdentError: gone_e on line 3 in FILE
 UndefinedIdentError: gone_f on line 4 in FILE
   4:16 | emit false and gone_f
        |                ^^^^^^"
+names "of a module, in what is never compiled" 'import "std/str" as str\nif false { emit str.gone_a }\nproc f() { return true ? 1 : str.gone_b(1) }\nemit str.gone_c ?? str.gone_d ?? 1\n' \
+"UndefinedIdentError: str.gone_a on line 2 in FILE
+  2:21 | if false { emit str.gone_a }
+       |                     ^^^^^^
+UndefinedIdentError: str.gone_b on line 3 in FILE
+  3:34 | proc f() { return true ? 1 : str.gone_b(1) }
+       |                                  ^^^^^^"
 names "beside a name that looks like one of raw mode" 'emit 1\n__typo(3)\nemit totel\n' \
 "UndefinedIdentError: __typo on line 2 in FILE
   2:1 | __typo(3)
@@ -586,6 +596,37 @@ UndefinedIdentError: m.other on line 4 in FILE
   4:16 | emit m.ovr + m.other
        |                ^^^^^"
 
+# A wrong number of arguments, of the file's own procs, a module's, builtins and raise: all of them at
+# once with the names, each once, also where nothing ever runs. In a proc that takes a name from a module
+# as a value it is not known.
+names "calls with a wrong number of arguments" 'import "std/str" as str\nproc one(a) { return a }\nproc some(a, b := 2) { return one(a, b) }\nemit [one(1, 2), one(),\n    str.trim("a", 2) + totel, length()]\nif false { one(1, 2) str_find("a") }\nproc f(str, g) { return str.trim(1, 2) + g() }\nproc over() { proc inner() { return inner(1) } return some() }\nraise("a", "b", "c")\n' \
+"SyntaxError: function 'one' expects 1 argument, got 2 on line 3 in FILE
+  3:31 | proc some(a, b := 2) { return one(a, b) }
+       |                               ^^^ and on 2 more lines
+SyntaxError: function 'one' expects 1 argument, got 0 on line 4 in FILE
+  4:18 | emit [one(1, 2), one(),
+       |                  ^^^
+SyntaxError: function 'str.trim' expects 1 argument, got 2 on line 5 in FILE
+  5:9 |     str.trim(\"a\", 2) + totel, length()]
+      |         ^^^^
+UndefinedIdentError: totel on line 5 in FILE
+  5:24 |     str.trim(\"a\", 2) + totel, length()]
+       |                        ^^^^^
+SyntaxError: function 'length' expects 1 argument, got 0 on line 5 in FILE
+  5:31 |     str.trim(\"a\", 2) + totel, length()]
+       |                               ^^^^^^
+SyntaxError: function 'str_find' expects 2 to 3 arguments, got 1 on line 6 in FILE
+  6:22 | if false { one(1, 2) str_find(\"a\") }
+       |                      ^^^^^^^^
+SyntaxError: function 'inner' expects 0 arguments, got 1 on line 8 in FILE
+  8:37 | proc over() { proc inner() { return inner(1) } return some() }
+       |                                     ^^^^^
+SyntaxError: function 'some' expects 1 to 2 arguments, got 0 on line 8 in FILE
+  8:55 | proc over() { proc inner() { return inner(1) } return some() }
+       |                                                       ^^^^
+SyntaxError: function 'raise' expects 0 to 2 arguments, got 3 on line 9 in FILE
+  9:1 | raise(\"a\", \"b\", \"c\")
+      | ^^^^^"
 names "a builtin that is not called" 'try { emit 1 / 0 } except e {\n    raise\n}\nproc f(raise) { raise }\nexit\n' \
 "UndefinedIdentError: raise (it is called like a proc: 'raise(\"ValueError\", \"what went wrong\")', or 'raise()' for the same error once more) on line 2 in FILE
   2:5 |     raise
@@ -631,6 +672,8 @@ json (missing: import \"std/json.omg\" as json)
 secret (only 'inside' has a variable of that name)
 and 2 more" \
     "$("$OMG_NATIVE" "$TMPDIR_TEST/meant_names.omg" 2>&1 | tr -d '\r' | sed -n 's/^UndefinedIdentError: \(.*\) on line [0-9]* in .*/\1/p; /^and/p')"
+assert_eq "the hint about a missing import knows each module" "$(cd std && for f in *.omg; do echo "${f%.omg}"; done | sort | tr '\n' ' ')" \
+    "$(sed -n '/^alloc CC_STD := /,/]/p' src/compiler.omg | grep -o '"[a-z]*"' | tr -d '"' | sort | tr '\n' ' ')"
 assert_eq "and of the last two" "let (a variable is made with 'alloc name := value')
 Shpe (did you mean 'Shape'?)" \
     "$({ sed -n 1,7p "$TMPDIR_TEST/meant_names.omg"; tail -n 3 "$TMPDIR_TEST/meant_names.omg"; } | sed '/widht\|wide\|twice\|aera/d' > "$TMPDIR_TEST/meant_last.omg"

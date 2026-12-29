@@ -1,7 +1,8 @@
 # 11. A program with a window
 
 Not everything belongs in a terminal. [`std/ui`](../std/ui.md) makes windows that look and work
-the same on Linux, macOS and Windows, and needs nothing that is not there already.
+the same on Linux, macOS and Windows. On Linux and Windows they need nothing that is not there
+already; on a Mac install [XQuartz](https://www.xquartz.org) first.
 
 ## Sharing a bill
 

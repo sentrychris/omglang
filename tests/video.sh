@@ -548,6 +548,5 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 if [ -n "$sound_pid" ]; then
-    kill "$sound_pid" 2>/dev/null
-    wait "$sound_pid" 2>/dev/null
+    stop_program "$sound_pid"
 fi

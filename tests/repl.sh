@@ -137,25 +137,6 @@ assert_eq "an operator in front, in parentheses" "3" \
     + 2)
 quit')"
 
-# What an error leaves behind is not there in the next line.
-printf ';;;omg\ntype T := Int | String\n' > "$TMPDIR_TEST/kinds_of_mine.omg"
-assert_eq "a type of an imported file, in a later line" "1" \
-    "$(run_repl "import \"$TMPDIR_TEST/kinds_of_mine.omg\" as n
-alloc x: n.T := 1
-emit x
-quit")"
-assert_eq "a type that was made of itself can be made anew" "3" \
-    "$(run_repl 'type P := P
-type P := Int
-alloc x: P := 3
-emit x
-quit' | tail -n 1)"
-assert_contains "columns behind an error in an f-string" "line 1, column 3, in" \
-    "$(run_repl 'alloc xs := [1, 2]
-emit f"{1 $ 2}"
-xs[7]
-quit')"
-
 # Brackets and quotes in a comment open nothing.
 assert_eq "a comment opens nothing" "1
 2
@@ -214,6 +195,25 @@ n := 4
 emit n
 quit')"
 
+echo ';;;omg
+type T := Int | String' > "$TMPDIR_TEST/repl_types.omg"
+assert_eq "a type of a file is there on later lines, and one that was wrong can be written again" "1
+SyntaxError
+2" \
+    "$(run_repl 'import "'"$TMPDIR_TEST"'/repl_types.omg" as n
+alloc x: n.T := 1
+emit x
+type P := P
+type P := Int
+alloc y: P := 2
+emit y
+quit' | sed 's/^\(SyntaxError\):.*/\1/;/^ /d')"
+
+assert_eq "an f-string with an error does not move the columns of later lines" '  File "<repl>", line 1, column 3, in <top-level>' \
+    "$(run_repl 'alloc xs := [1, 2]
+emit f"{1 $ 2}"
+xs[7]
+quit' | grep '^  File' | tail -n 1)"
 # A proc may use what a later line declares, but a line with only the name of a builtin does nothing.
 assert_eq "the name of a builtin alone, in a proc" "UndefinedIdentError: raise (it is called like a proc: 'raise(\"ValueError\", \"what went wrong\")', or 'raise()' for the same error once more) on line 1 in <repl>
   1:39 | proc again() { try { f() } except e { raise } }

@@ -23,7 +23,8 @@ worth keeping. The rest of this page is for when you know what you are looking f
 | ...read music files: MP3, FLAC, Ogg, Opus, M4A     | [tools/audio](../tools/audio/README.md) |
 | ...browse the web, or see how a browser works      | [11-browser.md](11-browser.md) |
 | ...write code with nothing under it, or a kernel   | [12-raw-mode.md](12-raw-mode.md) |
-| ...use other people's modules, or install programs | [13-packages.md](13-packages.md) |
+| ...use other people's modules, install programs, or give yours to others | [13-packages.md](13-packages.md) |
+| ...keep a public list of packages                  | [14-keeping-a-list.md](14-keeping-a-list.md) |
 
 ## To work on OMG itself
 

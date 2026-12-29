@@ -21,6 +21,6 @@ int main(int argc, char **argv) {
         sum = (sum * 31 + xs[i]) & 0xffffffff;
     }
     char answer[32];
-    sprintf(answer, "%ld", (long)sum);
+    sprintf(answer, "%lld", (long long)sum);
     finish(answer);
 }

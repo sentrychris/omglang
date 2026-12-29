@@ -1,0 +1,328 @@
+;;;omg
+
+# tools/pkg/reach.omg
+#
+# What the code of a package can reach outside of the program: files, the
+# network, other programs. In OMG only builtins get there, a builtin is
+# always called by its name, and `call_builtin`, the one way around that,
+# is a builtin, too. So reading the source is enough to know for certain
+# what it does NOT do: a package of which nothing is found here can work
+# with what it is given, and nothing else.
+#
+# That holds only when nothing is left out. So the name of a builtin counts
+# wherever it stands, called or not; every file counts that the compiler
+# could get to, whatever it is called; and what cannot be followed counts as
+# able to do anything.
+#
+# It says too much rather than too little. What it finds may be for a case
+# that never comes, or belong to a proc that nobody calls.
+#
+# The source is read with the compiler's own tokenizer, so that there is
+# nothing that this sees in another way than the compiler does.
+
+import "std/str" as str
+import "std/path" as path
+import "../../src/compiler.omg" as cc
+import "disk.omg" as disk
+import "names.omg" as names
+
+alloc FILES := "files"
+alloc NETWORK := "network"
+alloc PROGRAMS := "programs"
+alloc ENVIRONMENT := "environment"
+alloc CLIPBOARD := "clipboard"
+alloc HANDLES := "handles"
+alloc ANYTHING := "anything"
+
+# In this order they are written down.
+alloc ALL := [ANYTHING, PROGRAMS, NETWORK, FILES, ENVIRONMENT, CLIPBOARD, HANDLES]
+
+# For people: "shapes can read and write files".
+alloc WORDS := freeze({
+    anything: "do anything that a program can",
+    programs: "start and stop programs",
+    network: "use the network",
+    files: "read and write files",
+    environment: "read the environment, where passwords can be",
+    clipboard: "read and change the clipboard",
+    handles: "use files and connections that the program has opened"
+})
+
+alloc BY := freeze({
+    files: [
+        "read_file", "file_open", "file_size", "file_mtime", "file_set_mtime", "file_set_times", "file_truncate", "file_exists",
+        "file_info", "file_set_owner", "file_remove", "file_rename", "is_dir", "read_dir", "make_dir", "remove_dir", "open_dir",
+        "chmod", "umask", "make_hard_link", "make_fifo", "link_target", "make_link", "disk_space", "disk_sync"
+    ],
+    network: [
+        "tcp_listen", "tcp_accept", "tcp_connect", "udp_open", "udp_send", "udp_recv", "dns_lookup"
+    ],
+    programs: [
+        "subprocess", "process_start", "process_exec", "process_stop", "process_kill", "process_signal", "process_nice", "pty_spawn", "fork",
+        "shared_open", "shared_remove", "time_set", "clock_adjust"
+    ],
+    environment: ["env_get"],
+    clipboard: ["clipboard_get", "clipboard_set"],
+    # A handle is a number, and one can be guessed.
+    handles: [
+        "file_read", "file_write", "file_close", "file_seek", "file_tell", "file_sync",
+        "stdin_readline", "stdin_read", "stdin_read_bytes", "stdin_set_raw", "stdin_read_key",
+        "tcp_read", "tcp_write", "tcp_close", "tcp_nonblocking", "tcp_peer", "tcp_local", "tcp_peer_user", "tcp_finish", "udp_set",
+        "pty_read", "pty_write", "pty_close", "pty_resize"
+    ],
+    anything: ["ffi_open", "ffi_sym", "ffi_call", "ffi_alloc", "ffi_read", "ffi_write", "ffi_callback", "ffi_close", "ffi_free", "ffi_callback_free"]
+})
+
+# Builtins that reach nothing outside, or only what belongs to the program,
+# such as its window and its sound. Every builtin has
+# to be here or above; tests/pkg/parts.omg looks whether one is missing,
+# and one that is in neither counts as anything.
+alloc HARMLESS := [
+    "chr", "ascii", "hex", "binary", "length", "freeze", "string_bytes", "int", "float", "floor", "ceil", "round", "abs", "sqrt", "pow", "log",
+    "sin", "cos", "tan", "float_bits", "bits_to_float", "bytes_to_string", "dict_keys", "has_key", "dict_delete", "list_repeat", "list_pop",
+    "list_truncate", "list_join", "bytes_repeat", "bytes_shared", "shared_make", "to_bytes", "bytes_copy", "str_find", "value_to_bytes",
+    "bytes_to_value", "append", "exit_with_error", "exit", "getpid", "user_ids", "print", "type_of", "random_bytes", "executable_path",
+    "process_wait", "process_event", "process_limit", "process_confine", "signal_action", "signals_seen", "terminal_group", "interrupted",
+    "terminal_size", "terminal_settings",
+    "time_ms", "time_zone", "clock_ms", "time_us", "clock_us", "sleep_ms",
+    "traceback", "same", "co_make", "co_run", "co_fail", "co_value", "co_rest", "co_wait",
+    "tcp_pair", "tcp_poll", "udp_error",
+    "window_open", "window_draw", "window_poll", "window_close", "window_title", "window_cursor",
+    "audio_open", "audio_write", "audio_played", "audio_pause", "audio_close"
+]
+
+proc _table() {
+    alloc out := {}
+    for name in HARMLESS { out[name] := "" }
+    for k in dict_keys(BY) {
+        for name in BY[k] { out[name] := k }
+    }
+    return freeze(out)
+}
+alloc OF := _table()
+
+# What a call of the builtin `name` reaches: one of ALL, or "".
+proc of_builtin(name) { return has_key(OF, name) ? OF[name] : ANYTHING }
+
+# --- one file ---------------------------------------------------------------------------------------
+
+# {reach: {...: true}, imports: [path, ...]} of the text of a file. Panics
+# when it cannot be read as OMG.
+proc of_text(text, where) {
+    alloc out := {reach: {}, imports: []}
+    _look(cc.tokenize(text, where), where, out)
+    return out
+}
+
+# A name counts unless it is a field of something: `x.read_file`. There are
+# more ways to call a builtin than NAME(...): (NAME)(...) and x |> NAME.
+proc _look(tokens, where, out) {
+    alloc n := length(tokens)
+    for i, t in tokens {
+        alloc before := i > 0 ? tokens[i - 1][0] : ""
+        if t[0] == "FSTR" {
+            _inside(t[1], where, out)
+        } elif t[0] == "IMPORT" {
+            alloc j := _next(tokens, i)
+            if j < n and tokens[j][0] == "STR" { append(out.imports, tokens[j][1]) }
+        } elif t[0] == "ID" and before != "DOT" {
+            if t[1] == "call_builtin" {
+                # with the name as it is there, or with one that is worked out
+                alloc a := _next(tokens, i)
+                alloc b := _next(tokens, a)
+                alloc c := _next(tokens, b)
+                alloc plain := c < n and tokens[a][0] == "LPAREN" and tokens[b][0] == "STR" and tokens[c][0] == "COMMA"
+                _add(out, plain ? _named(tokens[b][1]) : ANYTHING)
+            } elif cc.cc_is_builtin(t[1]) {
+                _add(out, of_builtin(t[1]))
+            }
+        }
+    }
+    return true
+}
+
+# The place of the next token that is no end of a line.
+proc _next(tokens, i) {
+    i += 1
+    loop i < length(tokens) and tokens[i][0] == "NL" { i += 1 }
+    return i
+}
+
+proc _named(name) { return name == "call_builtin" ? ANYTHING : of_builtin(name) }
+
+proc _add(out, what) {
+    if what != "" { out.reach[what] := true }
+    return true
+}
+
+# The expressions between the braces of an f-string, wherever they are in
+# what the tokenizer makes of it.
+proc _inside(x, where, out) {
+    if type_of(x) != 5 { return true }
+    if length(x) > 1 and type_of(x[0]) == 4 and x[0] == "expr" { _look(cc.tokenize(x[1], where), where, out) }
+    for y in x { _inside(y, where, out) }
+    return true
+}
+
+# --- a package ----------------------------------------------------------------------------------------
+
+# Files that nobody gets who imports the package or builds its programs. So
+# nobody else may import them, and they count only when the package itself
+# gets to them.
+proc _is_aside(f) {
+    alloc small := names.lower(f)
+    return str.starts_with(small, "tests/") or str.starts_with(small, "examples/")
+}
+
+# Of the files {name: bytes} of the package with the manifest m, all of
+# them: {reach, faults, broken, code}. `code` are those that were read, `reach` is
+# what its code can reach, as a list in the order of ALL; what only its tests
+# and examples do is not counted. `faults` are imports that lead out of the
+# package, for which it should not be taken, and `broken` what cannot work.
+# A file that cannot be read may be for a newer omg, so it counts as able to
+# do anything, and so does an import of a file that is not there. Programs in raw mode
+# talk to the kernel without builtins. `std`: the folder with the standard
+# library, whose modules reach what they reach.
+proc of_files(files, m, std) {
+    alloc out := {reach: {}, faults: [], broken: []}
+    # Some systems take Lib/A.omg and lib/a.omg for the same file.
+    alloc by := {}
+    for f in dict_keys(files) { by[names.lower(f)] := f }
+    alloc todo := []
+    alloc seen := {}
+    proc read(f) {
+        if not has_key(seen, f) { append(todo, f) }
+        seen[f] := true
+        return true
+    }
+    for small in dict_keys(by) {
+        if str.ends_with(small, ".omg") and not _is_aside(small) { read(by[small]) }
+    }
+    for n in dict_keys(m.programs) {
+        alloc file := names.lower(m.programs[n].file)
+        if m.programs[n].raw { _add(out, ANYTHING) }
+        if has_key(by, file) { read(by[file]) }
+    }
+    loop length(todo) > 0 {
+        alloc f := list_pop(todo)
+        alloc one := none
+        try { one := of_text(bytes_to_string(files[f]), f) } except e {
+            append(out.broken, f"{f} cannot be read: {disk.why(e)}")
+            _add(out, ANYTHING)
+            continue
+        }
+        for k in dict_keys(one.reach) { _add(out, k) }
+        for p in one.imports {
+            alloc to := _led_to(f, p, m, by)
+            match to[0] {
+                case "own" { read(by[to[1]]) }
+                case "std" {
+                    for k in of_std(p, std) { _add(out, k) }
+                }
+                case "other" { }                    # what that one can do is said of it
+                case "missing" {
+                    append(out.broken, f"{f} imports \"{names.printable(p)}\", which is not in the package")
+                    _add(out, ANYTHING)
+                }
+                else {
+                    append(out.faults, f"{f} imports \"{names.printable(p)}\", {to[1]}")
+                    _add(out, ANYTHING)
+                }
+            }
+        }
+    }
+    return {reach: in_order(out.reach), faults: out.faults, broken: out.broken, code: dict_keys(seen)}
+}
+
+# Who can open files or connections needs nobody else's.
+proc in_order(set) {
+    alloc more := length([k for k in [ANYTHING, PROGRAMS, NETWORK, FILES] if has_key(set, k)]) > 0
+    return [k for k in ALL if has_key(set, k) and not (k == HANDLES and more)]
+}
+
+alloc OUTSIDE := ["fault", "which is outside of the package"]
+
+# What an import of `p` in the file `f` gets, by the rules of the compiler
+# (cc_resolve_import_path): ["own", its name in `by`], ["std"], ["other"] for
+# another package, ["missing"], or ["fault", why].
+proc _led_to(f, p, m, by) {
+    if p == "" or p[0] == "/" or str.contains(p, "\\") or str.contains(p, ":") { return OUTSIDE }
+    alloc parts := str.split(p, "/")
+    alloc dir := str.contains(f, "/") ? str.split(path.dirname(f), "/") : []
+    alloc plain := names.path_fault(p) == ""
+    # What lies beside the file comes first, also for std/ and packages/.
+    if parts[0] == "std" and length(parts) > 1 {
+        if not plain { return OUTSIDE }
+        alloc own := names.lower(str.join([*dir, _with_ending(p)], "/"))
+        return has_key(by, own) ? ["own", own] : ["std"]
+    }
+    alloc at := dir
+    for x in parts {
+        if x == "" or x == "." { continue }
+        if x == ".." {
+            if length(at) == 0 { return OUTSIDE }
+            at := at[:length(at) - 1]
+        } else { at := [*at, x] }
+    }
+    alloc beside := names.lower(str.join(at, "/"))
+    if has_key(by, beside) { return ["own", beside] }
+    if parts[0] != "packages" or length(parts) < 2 { return names.path_fault(beside) == "" ? ["missing"] : OUTSIDE }
+    if not plain { return OUTSIDE }
+    alloc name := parts[1]
+    if name == m.name {
+        alloc own := names.lower(_with_ending(length(parts) == 2 ? name : str.join(parts[2:], "/")))
+        return has_key(by, own) ? ["own", own] : ["missing"]
+    }
+    if not names.is_package(name) { return OUTSIDE }
+    if not has_key(m.needs, name) { return ["fault", f"and {name} is not in [needs]"] }
+    if _is_aside(str.join(parts[2:], "/")) { return ["fault", f"which {name} has for itself: its tests and examples are not for others"] }
+    return ["other"]
+}
+
+proc _with_ending(p) { return str.ends_with(p, ".omg") ? p : p + ".omg" }
+
+alloc _known := {}
+
+# What a module of the standard library reaches, with all that it imports.
+# One that is not there counts as able to do anything.
+proc of_std(p, std) {
+    alloc start := _with_ending(p)[4:]
+    alloc key := f"{std} {start}"
+    if has_key(_known, key) { return _known[key] }
+    alloc out := {reach: {}}
+    alloc todo := [start]
+    alloc seen := {}
+    loop length(todo) > 0 {
+        alloc name := list_pop(todo)
+        if has_key(seen, name) { continue }
+        seen[name] := true
+        alloc text := std == "" or str.contains(name, "..") ? none : disk.text(f"{std}/{name}")
+        if text == none {
+            _add(out, ANYTHING)
+            continue
+        }
+        alloc one := of_text(text, name)
+        for k in dict_keys(one.reach) { _add(out, k) }
+        for q in one.imports { append(todo, _with_ending(str.starts_with(q, "std/") ? q[4:] : q)) }
+    }
+    _known[key] := in_order(out.reach)
+    return _known[key]
+}
+
+# The standard library of the toolchain `omg`, or "" when it is not found.
+proc std_of(omg) {
+    if omg == "" { return "" }
+    alloc dir := path.dirname(str.replace_all(omg, "\\", "/"))
+    for d in [f"{dir}/std", f"{path.dirname(dir)}/std"] {
+        if disk.is_file(f"{d}/str.omg") { return d }
+    }
+    return ""
+}
+
+# "read and write files, and use the network", or "" for nothing.
+proc words(list) {
+    alloc out := [WORDS[k] for k in list if has_key(WORDS, k)]
+    if ANYTHING in list { return WORDS.anything }
+    if length(out) < 2 { return str.join(out, "") }
+    return str.join(out[:length(out) - 1], ", ") + " and " + out[length(out) - 1]
+}

@@ -25,7 +25,8 @@ Nobody has to approve a design or a plan.
    it. Add a [decision record](docs/adr/README.md) when later work has
    to live with your choice.
 4. Open a pull request when it is finished, not before: every push takes
-   twenty machines for a quarter of an hour. Say in its description what
+   twenty machines for a quarter of an hour. Before that, `scripts/try.sh`
+   tests a branch on Windows, ARM and macOS. Say in its description what
    changed for the changelog and the ratings in `STATUS.md`.
 5. **Pull requests go in by their number, lowest first.** When yours is
    the lowest open one, rebase it on main, and merge it once somebody
@@ -33,6 +34,11 @@ Nobody has to approve a design or a plan.
    for a decision record at this last rebase. If it is the lowest and has
    to wait, put `waits: ` before its title, and the next one may pass.
    Then take the next item.
+6. A pull request that touches only the language (`src/`, `bin/`, `std/`,
+   `docs/` and their tests) runs fewer tests before the merge, and `main`
+   runs the rest right after it ([ADR 94](docs/adr/0094-the-language-is-tested-first.md)).
+   So keep changes to the language and to programs apart. **When `main`
+   is red, merge nothing but the repair.**
 
 Never claim more than you tested. Ask a person only for what an agent
 cannot do: secrets, money, accounts, real hardware, and steps outside
@@ -122,9 +128,11 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
    a `bin/` that cannot rebuild the `src/` beside it.
 5. **Tests compare error kinds, never wording.** The text after
    `ValueError:` differs between back ends on purpose.
-6. **Leave the VS Code extension (`vscode/`) alone** unless the task is
-   about it, except for the two lists a new builtin must be added to
-   ([below](docs/agents/changing-omg.md#a-new-builtin)).
+6. **The VS Code extension (`vscode/`) knows nothing about OMG** but the
+   colours in its grammar. All the rest is `tools/lsp`, which it carries as
+   JavaScript, and `tools/debugger`
+   ([ADR 91](docs/adr/0091-one-language-server.md)). A new builtin goes into
+   `tools/lsp/words.omg` and the grammar ([below](docs/agents/changing-omg.md#a-new-builtin)).
 7. **Not to bring back:** the `omgc`, `omgcc` and `omgjs` binaries,
    `package.sh`, the `omglang-native` repository, committed web
    bundles. Their jobs are `omg --compile`, `--emit-c`, `--emit-js` and
@@ -154,6 +162,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `tools/os/` | OMG OS: kernel and drivers in raw mode, builder, installer |
 | `tools/desktop/`, `tools/ui/`, `tools/draw/`, `tools/apps/`, `tools/speech/`, `tools/typing/` | Its desktop: window server, shell, sound server, screen reader; the toolkit; the drawing library; the applications; the voice; Chinese, Japanese and Korean from the keyboard |
 | `tools/init/`, `tools/login/`, `tools/shell/`, `tools/unix/`, `tools/backup/`, `tools/power/` | Its first program, users and passwords, the command shell, commands, backups, batteries and lids |
+| `tools/lsp/`, `tools/debugger/` | For who writes programs in OMG: the language server and the debugger, for editors and as commands |
 | `tools/usb/` | Files of cameras and phones on USB |
 | `tools/camera/` | Webcams: the driver as a program, the command `camera` and the window |
 | `tools/touchpad/` | Touchpads of notebooks on I2C, as a program: the controller, HID over I2C, what fingers mean |
@@ -163,7 +172,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `benchmarks/` | Two runners, 14 programs and a set of micro-benchmarks, and results worth keeping |
 | `ROADMAP.md`, `BACKLOG.md`, `STATUS.md`, `ARCHITECTURE.md`, `CHANGELOG.md` | The [engineering records](docs/adr/0001-engineering-records.md) |
 | `rust/` | Frozen Rust runtime. Do not touch |
-| `vscode/` | VS Code extension (TypeScript) |
+| `vscode/` | VS Code extension: the colours, the themes, and what starts the language server and the debugger (TypeScript) |
 | `web/` | Two pages that forward to the playground on the product site |
 
 ## Read next

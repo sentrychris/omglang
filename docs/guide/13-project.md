@@ -71,10 +71,11 @@ class Trip {
     proc payments(): [Dict] {
         alloc open := self.balances()
         alloc result := []
+        if length(self.people) == 0 { return result }
         loop true {
             alloc from := list.min_on(self.people, proc(name) { return open[name] })
             alloc to := list.max_on(self.people, proc(name) { return open[name] })
-            if from == none or open[from] == 0 { return result }
+            if open[from] == 0 { return result }
             alloc amount := math.min(-open[from], open[to])
             append(result, {from: from, to: to, amount: amount})
             open[from] += amount

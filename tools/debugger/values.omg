@@ -1,0 +1,347 @@
+;;;omg
+
+# tools/debugger/values.omg
+#
+# Values of a program that is being debugged. One is a list of two: what it is about
+# (`payload`) and its kind (`tag`, below). What the payload is only the engine knows that
+# runs the program: here it is a word of its memory (Memory), in guest.omg it is the
+# value itself (objects.omg). Nothing in this file changes the program.
+#
+#     alloc r := values.Memory(machine, pid)
+#     r.at(address)                 the value there
+#     r.short(v, 80)                in one line, as the language writes it
+#     r.many(v), r.parts(v, 0, 100) what is in it
+
+import "machine.omg" as machine
+
+alloc INT := 0
+alloc FLOAT := 1
+alloc BOOL := 2
+alloc NONE := 3
+alloc UNSET := 4
+alloc STR := 8
+alloc LIST := 9
+alloc DICT := 10
+alloc CLOSURE := 11
+alloc CELL := 12
+alloc BYTES := 13
+
+alloc KINDS := {"0": "Int", "1": "Float", "2": "Bool", "3": "none", "4": "", "8": "String", "9": "List", "10": "Dict", "11": "Proc", "13": "Bytes"}
+
+alloc MOST_TEXT := 1048576       # no name and no text on show is longer
+alloc UNREADABLE := "<not readable>"
+
+# A part of a list, a dict or an object.
+class Part {
+    proc init(name, value, place) {
+        self.name := name
+        self.value := value
+        self.place := place      # where its two words are, 0: nowhere
+    }
+}
+
+# How a value reads for a person. An engine says how to get at one:
+#
+#   at(place)                 the value that is there; "place" is whatever its `put` takes, 0 is nowhere
+#   plain(v)                  a number, a text, true, false or none as a value of our own
+#   text_of(v, most)          the beginning of a text and how many characters all of it has, -1: cannot be read
+#   proc_name(v)
+#   many(v)                   how many parts it has: items, keys (but for `__class__`), characters; -1: none
+#   parts(v, from, count)     some of them, each a Part
+#   under(v, key)             the Part of a dict with this key, or none
+#   class_value(v)            the class of an object, a value, or none
+#   same(a, b)                is it one and the same dict?
+class Reading {
+    alloc is_here := false           # is the payload the value itself?
+
+    # --- one line ---
+
+    # What `v` looks like, in about `most` characters.
+    proc short(v: List, most: Int): String {
+        alloc [text, _] := self.line(v, most, 0)
+        return text
+    }
+
+    # The text and how many characters it took.
+    proc line(v: List, most: Int, depth: Int): List {
+        alloc out := ""
+        alloc tag := v[1]
+        if tag < STR { out := tag == NONE ? "none" : (tag == UNSET ? "not set yet" : "" + self.plain(v)) }
+        elif tag == STR { out := self.short_text(v, most) }
+        elif tag == BYTES or tag == LIST { out := self.short_list(v, most, depth) }
+        elif tag == DICT { out := self.short_dict(v, most, depth) }
+        elif tag == CLOSURE { out := f"<proc {self.proc_name(v)}>" }
+        else { out := UNREADABLE }
+        return [out, length(out)]
+    }
+
+    proc short_text(v: List, most: Int): String {
+        if most < 8 { most := 8 }
+        alloc [s, n] := self.text_of(v, most * 4)
+        if n < 0 { return UNREADABLE }
+        if length(s) <= most and length(s) == n { return quoted(s) }
+        return quoted(s[:most - 3]) + "..."
+    }
+
+    proc short_list(v: List, most: Int, depth: Int): String {
+        alloc n := self.many(v)
+        if n < 0 { return UNREADABLE }
+        if n == 0 { return "[]" }
+        if depth > 3 or most < 12 { return f"[{n} {n == 1 ? "item" : "items"}]" }
+        alloc out := []
+        alloc left := most - 2
+        for i, part in self.parts(v, 0, n < 100 ? n : 100) {
+            if left < 6 { break }
+            alloc [text, size] := self.line(part.value, left, depth + 1)
+            if i > 0 and size > left { break }
+            append(out, text)
+            left -= size + 2
+        }
+        return "[" + joined(out) + (length(out) < n ? f", ... {n} in all]" : "]")
+    }
+
+    proc short_dict(v: List, most: Int, depth: Int): String {
+        alloc n := self.many(v)
+        if n < 0 { return UNREADABLE }
+        alloc parts := self.parts(v, 0, n < 60 ? n : 60)
+        for part in parts {
+            if part.name == "__name__" and part.value[1] == STR and self.is_class(v) {
+                return f"<class {self.text_of(part.value, 200)[0]}>"
+            }
+        }
+        alloc name := self.class_of(v)
+        if name != "" { name += " " }
+        if n == 0 { return name + "{}" }
+        if depth > 3 or most < 16 { return name == "" ? "{" + f"{n} {n == 1 ? "key" : "keys"}" + "}" : name + "{...}" }
+        alloc out := []
+        alloc left := most - 2 - length(name)
+        for i, part in parts {
+            if left < 6 { break }
+            alloc key := (is_name(part.name) ? part.name : quoted(part.name)) + ": "
+            alloc [text, size] := self.line(part.value, left - length(key), depth + 1)
+            if i > 0 and size + length(key) > left { break }
+            append(out, key + text)
+            left -= size + length(key) + 2
+        }
+        return name + "{" + joined(out) + (length(out) < n ? f", ... {n} in all" : "") + "}"
+    }
+
+    # --- classes and objects ---
+
+    # What `v.key` is: what is under the key, or a method of its class or of one above.
+    proc member(v: List, key: String) {
+        alloc part := self.under(v, key)
+        alloc now := part == none ? self.class_value(v) ?? (self.under(v, "__methods__") != none ? v : none) : none
+        loop now != none and now[1] == DICT {
+            alloc methods := self.under(now, "__methods__")
+            part := methods == none ? none : self.under(methods.value, key)
+            if part != none { return part }
+            alloc above := self.under(now, "__parent__")
+            now := above == none ? none : above.value
+        }
+        return part
+    }
+
+    # The name of the class, or "".
+    proc class_of(v: List): String {
+        alloc c := self.class_value(v)
+        if c == none { return "" }
+        alloc name := self.under(c, "__name__")
+        return name == none or name.value[1] != STR ? "Object" : self.text_of(name.value, 200)[0]
+    }
+    proc is_class(v: List): Bool { return v[1] == DICT and self.under(v, "__methods__") != none }
+
+    # What kind of value it is, for people.
+    proc kind(v: List): String {
+        if v[1] == DICT {
+            if self.is_class(v) { return "Class" }
+            alloc name := self.class_of(v)
+            if name != "" { return name }
+        }
+        return has_key(KINDS, "" + v[1]) ? KINDS["" + v[1]] : ""
+    }
+}
+
+# Those in the memory of a program that is held, as src/runtime/x64/core.omg lays them out:
+# the payload is a number, or the address of what the value is about.
+class Memory extends Reading {
+    proc init(m, pid) {
+        self.m := m
+        self.pid := pid
+    }
+
+    proc word(at: Int): Int { return self.m.word(self.pid, at) }
+
+    proc at(place: Int): List {
+        alloc b: Bytes := self.m.read(self.pid, place, 16)
+        if length(b) < 16 { return [0, UNSET] }
+        alloc v := [machine.get64(b, 0), b[8] | b[9] << 8 | b[10] << 16 | b[11] << 24]
+        # A variable that a closure has as well is in a cell.
+        return v[1] == CELL ? self.at(v[0] + 8) : v
+    }
+    # Where a variable's value is, when it may be in a cell. 0: it is not set yet.
+    proc place_of(place: Int, boxed: Bool): Int {
+        if not boxed { return place }
+        alloc b: Bytes := self.m.read(self.pid, place, 16)
+        if length(b) < 16 or b[8] != CELL { return 0 }
+        return machine.get64(b, 0) + 8
+    }
+
+    proc plain(v: List) {
+        alloc tag := v[1]
+        if tag == INT { return v[0] }
+        if tag == FLOAT { return bits_to_float(v[0]) }
+        if tag == BOOL { return v[0] & 0xFF != 0 }
+        return tag == STR ? self.text(v[0], 64 * 1048576) : none
+    }
+    proc same(a: List, b: List): Bool { return a[0] == b[0] }
+
+    # --- texts ---
+
+    # The text whose object is at `p`; `most` bytes of it. "" for what is none.
+    proc text(p: Int, most: Int): String {
+        alloc n := self.word(p + 16)
+        if n <= 0 { return "" }
+        alloc b: Bytes := self.m.read(self.pid, p + 32, n < most ? n : most)
+        alloc end := length(b)
+        if end < n {                             # not in the middle of a character
+            loop end > 0 and b[end - 1] & 0xC0 == 0x80 { end -= 1 }
+            if end > 0 and b[end - 1] >= 0xC0 { end -= 1 }
+        }
+        try { return bytes_to_string(b[:end]) } except err: ValueError { return "" }
+    }
+    proc text_of(v: List, most: Int): List {
+        alloc n := self.word(v[0] + 8)
+        return n < 0 ? ["", -1] : [self.text(v[0], most), n]
+    }
+    proc proc_name(v: List): String { return self.text(self.word(v[0] + 16), 200) }
+
+    # --- what is in it ---
+
+    # How many parts `v` has: items, keys (but for `__class__`), characters of a text. -1: it
+    # has none.
+    proc many(v: List): Int {
+        alloc tag := v[1]
+        if tag != LIST and tag != DICT and tag != BYTES and tag != STR { return -1 }
+        alloc n := self.word(v[0] + 8)
+        if n < 0 or n > 1 << 40 { return -1 }
+        return tag == DICT and self.class_of(v) != "" ? n - 1 : n
+    }
+
+    # Parts of a list or a dict, `count` of them from the one with the number `from` on.
+    proc parts(v: List, from: Int, count: Int): List {
+        alloc out := []
+        alloc n := self.many(v)
+        if from + count > n { count := n - from }
+        if count <= 0 or v[1] == STR { return out }
+        alloc room := self.word(v[0] + 24)
+        if v[1] == BYTES {
+            for i, x in self.m.read(self.pid, room + from, count) { append(out, Part("" + (from + i), [x, INT], 0)) }
+        } elif v[1] == LIST {
+            self.m.fetch(self.pid, [room + 16 * from, 16 * count])
+            for i in from..from + count { append(out, Part("" + i, self.at(room + 16 * i), room + 16 * i)) }
+            self.make_ready(out)
+        } elif v[1] == DICT {
+            alloc used := self.word(v[0] + 56)
+            alloc seen := 0
+            alloc i := 0
+            loop i < used and length(out) < count {
+                alloc some := used - i < 128 ? used - i : 128
+                alloc b: Bytes := self.m.read(self.pid, room + 32 * i, 32 * some)
+                if length(b) < 32 * some { break }
+                alloc keys := []
+                alloc wanted := []
+                for k in 0..some {
+                    alloc key := machine.get64(b, 32 * k)
+                    append(keys, key)
+                    if key != 0 { append(wanted, key) append(wanted, 64) }
+                }
+                self.m.fetch(self.pid, wanted)
+                for k in 0..some {
+                    if keys[k] == 0 { continue }         # it was deleted
+                    alloc place := room + 32 * (i + k) + 16
+                    alloc value := self.at(place)
+                    alloc name := self.text(keys[k], MOST_TEXT)
+                    if name == "__class__" and value[1] == DICT { continue }
+                    if seen >= from and length(out) < count { append(out, Part(name, value, place)) }
+                    seen += 1
+                }
+                i += some
+            }
+            self.make_ready(out)
+        }
+        return out
+    }
+
+    # Gets the heads of all these values in one trip.
+    proc make_ready(parts: List) {
+        alloc wanted := []
+        for part in parts { if part.value[1] >= STR { append(wanted, part.value[0]) append(wanted, 64) } }
+        self.m.fetch(self.pid, wanted)
+    }
+
+    # The value under a key, or none.
+    proc under(v: List, key: String) {
+        alloc used := self.word(v[0] + 56)
+        alloc room := self.word(v[0] + 24)
+        if v[1] != DICT or used < 0 or used > 1 << 32 { return none }
+        alloc size := length(string_bytes(key))
+        for i in 0..used {
+            alloc k := self.word(room + 32 * i)
+            if k != 0 and self.word(k + 16) == size and self.text(k, size) == key {
+                return Part(key, self.at(room + 32 * i + 16), room + 32 * i + 16)
+            }
+        }
+        return none
+    }
+    # The class of an object, a value, or none. `__class__` is the first key that it gets.
+    proc class_value(v: List) {
+        if v[1] != DICT { return none }
+        if self.word(v[0] + 48) >> 32 == 0 or self.word(v[0] + 56) <= 0 { return none }
+        alloc room := self.word(v[0] + 24)
+        alloc key := self.word(room)
+        if key == 0 or self.word(key + 16) != 9 or self.text(key, 9) != "__class__" {
+            # Somebody has made it out of another one.
+            alloc part := self.under(v, "__class__")
+            return part == none or part.value[1] != DICT ? none : part.value
+        }
+        alloc value := self.at(room + 16)
+        return value[1] == DICT ? value : none
+    }
+}
+
+proc is_number(s: String): Bool {
+    for c in string_bytes(s) { if c < 48 or c > 57 { return false } }
+    return s != "" and length(s) < 16
+}
+proc is_name(s: String): Bool {
+    if s == "" { return false }
+    for i, c in string_bytes(s) {
+        alloc letter := c >= 97 and c <= 122 or c >= 65 and c <= 90 or c == 95 or c >= 128
+        if not letter and (i == 0 or c < 48 or c > 57) { return false }
+    }
+    return true
+}
+
+proc joined(xs: List): String {
+    alloc out := ""
+    for i, x in xs { out += i > 0 ? ", " + x : x }
+    return out
+}
+
+alloc DIGITS := "0123456789abcdef"
+# As the language has it in a program.
+proc quoted(s: String): String {
+    alloc out := "\""
+    for c in s {
+        alloc n := ascii(c)
+        if c == "\n" { out += "\\n" }
+        elif c == "\t" { out += "\\t" }
+        elif c == "\r" { out += "\\r" }
+        elif c == "\"" { out += "\\\"" }
+        elif c == "\\" { out += "\\\\" }
+        elif n < 32 or n == 127 { out += "\\x" + DIGITS[n >> 4] + DIGITS[n & 15] }
+        else { out += c }
+    }
+    return out + "\""
+}

@@ -16,6 +16,7 @@ last: what is there, traps, what nobody has tried, what comes next.
 | [Languages and accessibility](languages-and-accessibility.md) | Translations, input methods, right to left, screen reader, Braille, help, packages |
 | [Browser](browser.md) | Layout, the JavaScript engine, TLS, what it remembers |
 | [Media](media.md) | Films, music, sound, pictures, fonts |
+| [Tools for programmers](developer-tools.md) | The language server and the debugger |
 | [Emulators](emulators.md) | Game Boy, Color, Advance |
 | [Handheld](handheld.md) | OMG OS on the Anbernic RG35XXSP |
 | [Website](website.md) | The pages on versyx.digital and the programs in them |

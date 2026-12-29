@@ -177,7 +177,7 @@ Exact numbers with digits behind the point, for money and everything else that i
 - [`to_int(): Int`](decimal.md#decimalto_int): The same number as an Int.
 - [`to_float(): Float`](decimal.md#decimalto_float): The Float that is nearest to it.
 - [`decimal.of(value: String | Int | Decimal): Decimal`](decimal.md#of): The number that a text, an Int or another Decimal stands for.
-- [`decimal.from_float(value: Float): Decimal`](decimal.md#from_float): The number that a Float is shown as, with the fewest digits that mean this Float.
+- [`decimal.from_float(value: Float | Int): Decimal`](decimal.md#from_float): The number that a Float is shown as, with the fewest digits that mean this Float.
 - [`decimal.share(amount: String | Int | Decimal, weights: List, places: Int): [Decimal]`](decimal.md#share): An amount in parts that are as large as `weights` say, each with so many places, without losing or winning anything: together they are the amount.
 
 ## std/random
@@ -289,7 +289,7 @@ Letters of all scripts. [More](unicode.md)
 
 Reading and writing files, and folders with everything in them. [More](files.md)
 
-- [`files.walk(dir: String): [String]`](files.md#walk): The path of everything below the folder `dir`, each folder before what is in it, by name.
+- [`files.walk(dir: String, leave_out: Bool := false): [String]`](files.md#walk): The path of everything below the folder `dir`, each folder before what is in it, by name.
 - [`files.remove_tree(path: String)`](files.md#remove_tree): Remove whatever is at `path`: a file, a link, or a folder with everything in it.
 - [`files.save(path: String, data: List | String)`](files.md#save): Write a whole file: a text, or a byte list.
 - [`files.add_to(path: String, data: List | String)`](files.md#add_to): Add a text or bytes to the end of a file.
@@ -364,7 +364,7 @@ Colours, tables and questions in a terminal. [More](term.md)
 
 - [`term.is_terminal(stream: Int := 1): Bool`](term.md#is_terminal): Is this stream a terminal, and not a file or a pipe?
 - [`term.size(): Dict`](term.md#size): How many rows and columns of text fit into the terminal: 24 and 80 where there is none.
-- [`term.colours(on: Bool? := none): Bool`](term.md#colours): Does `paint` give colours?
+- [`term.use_color(on: Bool? := none): Bool`](term.md#use_color): Does `paint` give colours?
 - [`term.paint(text: String, how: String): String`](term.md#paint): A text in a colour.
 - [`term.plain(text: String): String`](term.md#plain): A text without colours and other commands for the terminal.
 - [`term.width(text: String): Int`](term.md#width): How many columns a text takes in a terminal.
@@ -482,6 +482,29 @@ Reading and writing JSON (RFC 8259). [More](json.md)
 - [`json.stringify(val): String`](json.md#stringify): A value as JSON on one line, without blanks: to send, or for a file with one value on each line.
 - [`json.pretty(val, indent_spaces: Int := 2): String`](json.md#pretty): A value as JSON that people like to read: each thing on a line of its own, `indent_spaces` further in for each level.
 
+## std/yaml
+
+The settings of many other programs, and any data that people should be able to read (YAML 1.2). [More](yaml.md)
+
+- [`yaml.parse(text: String, options: Dict := {})`](yaml.md#parse): The value in a text.
+- [`yaml.parse_all(text: String, options: Dict := {}): List`](yaml.md#parse_all): A list with the value of each document in a text.
+- [`yaml.stringify(value): String`](yaml.md#stringify): The text for a value: a line for each key and each item, in their order, with two spaces for each level.
+- [`yaml.stringify_all(values: List): String`](yaml.md#stringify_all): The text for several documents, each behind a line `---`.
+
+## std/toml
+
+Settings that people write by hand (TOML 1.0). [More](toml.md)
+
+- [`toml.parse(text: String): Dict`](toml.md#parse): The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`.
+- [`toml.stringify(tbl): String`](toml.md#stringify): A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list.
+
+## std/ini
+
+Settings in lines with `name = value` below `[section]`, as many programs have them. [More](ini.md)
+
+- [`ini.parse(text: String, options: Dict := {}): Dict`](ini.md#parse): The settings: names above the first section stand in the dict itself, and each section is a dict in it.
+- [`ini.stringify(settings: Dict): String`](ini.md#stringify): The text for settings: first what stands in the dict itself, then a section for each dict in it.
+
 ## std/csv
 
 Tables as text, as spreadsheets save and open them (CSV, RFC 4180). [More](csv.md)
@@ -499,20 +522,6 @@ Tables as text, as spreadsheets save and open them (CSV, RFC 4180). [More](csv.m
 - [`csv.parse_with_delim(text: String, delim: String): [[String]]`](csv.md#parse_with_delim): The rows of a table with `delim` between the fields.
 - [`csv.parse_dicts_with_delim(text: String, delim: String): [{String}]`](csv.md#parse_dicts_with_delim): As `parse_dicts`, with `delim` between the fields.
 - [`csv.stringify_with_delim(rows: [List], delim: String): String`](csv.md#stringify_with_delim): As `stringify`, with `delim` between the fields.
-
-## std/toml
-
-Settings that people write by hand (TOML 1.0). [More](toml.md)
-
-- [`toml.parse(text: String): Dict`](toml.md#parse): The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`.
-- [`toml.stringify(tbl): String`](toml.md#stringify): A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list.
-
-## std/ini
-
-Settings in lines with `name = value` below `[section]`, as many programs have them. [More](ini.md)
-
-- [`ini.parse(text: String, options: Dict := {}): Dict`](ini.md#parse): The settings: names above the first section stand in the dict itself, and each section is a dict in it.
-- [`ini.stringify(settings: Dict): String`](ini.md#stringify): The text for settings: first what stands in the dict itself, then a section for each dict in it.
 
 ## std/url
 

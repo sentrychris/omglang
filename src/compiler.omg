@@ -3312,12 +3312,13 @@ alloc cc_current_file := ""
 alloc cc_top_level_declared := {}
 
 # Cache of compiled imports: dict mapping resolved_path ->
-# [prefix, exports, func_exports_dict, all_exports_dict]
+# [prefix, exports, func_exports_dict, all_exports_dict, where it has run, its code]
 # where `exports` is a list of [name, kind] pairs. Subsequent imports of
 # the same module reuse the cached prefix and exports without re-inlining
 # the module body — matching the Rust compiler's behaviour and keeping
 # bytecode size proportional to the number of *distinct* modules rather
-# than the number of import sites.
+# than the number of import sites. The last two are for modules that are imported in
+# a block, see cc_reach_module.
 alloc cc_loaded_modules := {}
 
 # Direct-call arity table: dict mapping mangled_name -> param_count.
@@ -3579,28 +3580,38 @@ proc cc_builtin_takes(name: String, n: Int): Bool {
     return n == 1
 }
 
-# A call of the builtin `name`. A call with a number of arguments that
-# it does not take becomes `call_builtin(name, [args])`, which raises
-# the TypeError when, and only when, the call is reached. The back ends
-# need to know nothing about it.
+# A call of the builtin `name`.
 proc compile_builtin_call(name: String, args: [List]): Bool {
     alloc n := length(args)
-    alloc fits := cc_builtin_takes(name, n)
-    if fits == false {
-        cc_emit(["PUSH_STR", name])
+    if cc_builtin_takes(name, n) == false {
+        cc_note_count(name, cc_counts_text(cc_counts_of(name)), n, cc_current_line)
+        return cc_compile_for_names(args)
     }
-    alloc i := 0
-    loop i < n {
-        compile_expr(args[i])
-        i := i + 1
-    }
-    if fits {
-        cc_emit(["BUILTIN", cc_asks and has_key(CC_ASKING_BUILTINS, name) ? [name, n, CC_ASKING_BUILTINS[name]] : [name, n]])
-    } else {
-        cc_emit(["BUILD_LIST", n])
-        cc_emit(["BUILTIN", ["call_builtin", 2]])
-    }
+    for arg in args { compile_expr(arg) }
+    cc_emit(["BUILTIN", cc_asks and has_key(CC_ASKING_BUILTINS, name) ? [name, n, CC_ASKING_BUILTINS[name]] : [name, n]])
     return false
+}
+
+proc cc_counts_of(name: String): [Int] { return has_key(cc_builtin_counts, name) ? cc_builtin_counts[name] : [1] }
+
+# How many arguments the call of a builtin, of a proc and of a module's proc needs is known before the
+# program runs (docs/adr/0107). Those with a wrong number are told together with the names that
+# nothing declares, all at once.
+proc cc_note_count(name: String, wanted: String, got: Int, place: Int) {
+    append(cc_unknown, ["function '" + name + "' expects " + wanted + ", got " + got, "COUNT", cc_current_file, place, name, false, cc_tree])
+}
+
+# The arguments of such a call, of which nothing will run: there may be more to say about them.
+proc cc_compile_for_names(args: [List]): Bool {
+    for arg in args { compile_expr(arg) }
+    cc_emit(["BUILD_LIST", length(args)])
+    return false
+}
+
+# "1 argument", "2 to 3 arguments", "1 or 3 arguments"
+proc cc_counts_text(counts: [Int]): String {
+    if length(counts) == 1 { return counts[0] + " argument" + (counts[0] == 1 ? "" : "s") }
+    return counts[0] + (counts[1] == counts[0] + 1 ? " to " : " or ") + counts[length(counts) - 1] + " arguments"
 }
 
 # RAISE-helper names map to ErrorKind codes.
@@ -3643,7 +3654,10 @@ proc compile_raise(name: String, kind: Int, args: [List]): Bool {
         return false
     }
     if length(args) > 1 {
-        return compile_builtin_call(name, args)
+        cc_note_count(name, cc_counts_text(name == "raise" ? [0, 1, 2] : [0, 1]), length(args), cc_current_line)
+        cc_compile_for_names(args)
+        cc_emit(["RAISE", kind])
+        return false
     }
     if length(args) == 1 {
         compile_expr(args[0])
@@ -3895,7 +3909,8 @@ proc cc_collect_declared(node: List, acc: Dict): Dict {
 # it is in or false, the statements of the file]
 alloc cc_unknown := []
 # The same for a name of a module: [module, name, file, place, the names it has]
-# is in there too, with "MEMBER" in the place of the second.
+# is in there too, with "MEMBER" in the place of the second, and calls with a wrong number of
+# arguments: [what to say, "COUNT", file, place, the name, false, the statements].
 alloc cc_names_open := false
 alloc cc_tree := []            # the statements of the file that is compiled
 alloc cc_class_now: Bool | List := false
@@ -3968,7 +3983,7 @@ proc cc_check_type(type: Bool | List) {
 proc cc_check_class_name(node: List) {
     alloc outer := cc_current_line
     cc_current_line := cc_node_line(node)
-    if node[0] == "id" and cc_in_function_scope(node[1]) == false { cc_check_declared(node[1], "LOAD") }
+    if node[0] == "id" and cc_in_function_scope(node[1]) == false and cc_lookup_comp_var(node[1]) == false { cc_check_declared(node[1], "LOAD") }
     if node[0] == "dot" {
         cc_check_member(node)
         cc_check_class_name(node[1])
@@ -3999,7 +4014,7 @@ proc cc_has_a_name(node: Any): Bool {
 # an error or none by what can be worked out before.
 proc cc_check_left_out(block: List) {
     if cc_names_can_come() or cc_has_a_name(block) == false { return none }
-    alloc saved := [chk_scopes, chk_file_top_names, chk_static_imports, chk_noting]
+    alloc saved := [chk_scopes, chk_file_top_names, chk_static_imports, chk_noting, chk_left_out_names]
     # At the top level a name that is declared further down is there, only without a value.
     # (The first of the scopes is the file's own; a name in the others hides that of a module.)
     chk_scopes := [{**cc_file_top_names, **cc_local_scopes[0]}] + [{**scope} for scope in cc_local_scopes[1:]]
@@ -4008,11 +4023,14 @@ proc cc_check_left_out(block: List) {
     chk_file_top_names := cc_file_top_names
     chk_static_imports := cc_static_imports
     chk_noting := true
+    chk_left_out_names := {**chk_left_out_names}
+    cc_collect_declared(block, chk_left_out_names)
     chk_block(block)
     chk_scopes := saved[0]
     chk_file_top_names := saved[1]
     chk_static_imports := saved[2]
     chk_noting := saved[3]
+    chk_left_out_names := saved[4]
 }
 
 # Ends the compile when there are such names. The error is about the first; unknown_names() has
@@ -4022,15 +4040,18 @@ proc cc_refuse_unknown() {
     # Only programs in raw mode call such a name, and what builds one knows more about it.
     for entry in cc_unknown {
         alloc name: String := entry[0]
-        if entry[1] == "CALL" and (cc_raw_names == none ? length(name) > 2 and name[0:2] == "__" : has_key(cc_raw_names, name)) { return none }
+        if entry[1] == "CALL" and (cc_raw_names == none ? length(name) > 2 and name[0:2] == "__" : has_key(cc_raw_names, name)) {
+            cc_unknown := [e for e in cc_unknown if e[1] == "COUNT"]
+            if length(cc_unknown) == 0 { return none }
+            break
+        }
     }
-    alloc first := unknown_names()[0]
-    panic("UndefinedIdentError: " + first[0] + " on line " + line_in(first[2]) + " in " + first[1])
+    panic(unknown_names()[0][5])
 }
 
-# The names that nothing declares, of the compile that has just failed for them, as
-# [what to say, file, place, length of the name, on how many more lines it is]: file by file,
-# each name once in a file, in the order of the text.
+# The names that nothing declares and the calls with a wrong number of arguments, of the compile that has
+# just failed for them, as [what to say, file, place, length of the name, on how many more lines
+# it is, the whole message]: file by file, each once in a file, in the order of the text.
 proc unknown_names(): [List] {
     alloc files := []
     alloc of_file := {}
@@ -4060,7 +4081,7 @@ proc unknown_names(): [List] {
                 continue
             }
             alloc said := key
-            if length(out) < CC_MANY_UNKNOWN {
+            if length(out) < CC_MANY_UNKNOWN and how != "COUNT" {
                 if how == "MEMBER" {
                     alloc other := cc_nearest(name, [dict_keys(there)])
                     if other != "" { said := key + " (did you mean '" + inside + "." + other + "'?)" }
@@ -4068,13 +4089,17 @@ proc unknown_names(): [List] {
                     said := key + cc_hint_for(name, how, there, inside, tree)
                 }
             }
-            first[key] := [said, file, place, length(name), 0]
+            first[key] := [said, file, place, how == "COUNT" ? cc_last_name(there) : length(name), 0,
+                (how == "COUNT" ? "SyntaxError: " : "UndefinedIdentError: ") + said + " on line " + line_in(place) + " in " + file]
             lines[key] := line_in(place)
             append(out, first[key])
         }
     }
     return out
 }
+
+# How long the last name in "str.trim" is, which is where a call of it is marked.
+proc cc_last_name(name: String): Int { return length(name) - (str_find(name, ".") + 1) }
 
 # In the order of their places. There are never many.
 proc cc_in_order(entries: [List]): [List] {
@@ -4676,6 +4701,8 @@ proc type_after(op: String, a: Int, b: Int): Int {
     if op == "add" and (a == 16 or b == 16) {
         return 16
     }
+    # The class of an object says what the other operators give.
+    if (a | b) & TY_DICT != 0 { return TY_ANY }
     if op == "add" and a & ~TY_LISTS == 0 and b & ~TY_LISTS == 0 {
         return a | b
     }
@@ -7490,8 +7517,8 @@ proc compile_node(node: List): Bool {
                 # is one of these; its argument count is known, so check
                 # it here.
                 alloc nested_key := cc_enclosing_nested_key(cname)
-                if nested_key != false {
-                    cc_check_direct_call_arity(cname, nested_key, length(args), cc_current_line)
+                if nested_key != false and cc_is_wrong_count(cname, nested_key, length(args)) {
+                    return cc_compile_for_names(args)
                 }
                 cc_check_waiting(cname)
                 if cc_is_value_binding(cname) == false { cc_check_declared(cname, "CALL") }
@@ -7507,7 +7534,7 @@ proc compile_node(node: List): Bool {
             cc_check_waiting(cname)
             cc_check_declared(cname, "CALL")
             alloc resolved_call_name := cc_resolve_call_name(cname)
-            cc_check_direct_call_arity(cname, resolved_call_name, length(args), cc_current_line)
+            if cc_is_wrong_count(cname, resolved_call_name, length(args)) { return cc_compile_for_names(args) }
             alloc target := cc_compile_args(args, resolved_call_name)
             cc_emit(["CALL", target])
             return false
@@ -7613,6 +7640,13 @@ proc compile_node(node: List): Bool {
 }
 
 alloc cc_open_blocks := 0      # blocks around what is being compiled
+alloc cc_blocks := []          # a name for each of them, that of the top level first
+alloc cc_block_count := 0
+
+proc cc_enter_block() {
+    cc_block_count := cc_block_count + 1
+    append(cc_blocks, "" + cc_block_count)
+}
 
 proc compile_block_node(block: List): Bool {
     if block[0] == "block" {
@@ -7620,12 +7654,16 @@ proc compile_block_node(block: List): Bool {
         alloc i := 0
         alloc n := length(stmts)
         cc_open_blocks := cc_open_blocks + 1
+        cc_enter_block()
         append(cc_ahead, cc_classes_of(stmts))
+        alloc loads := cc_block_imports and length(cc_local_scopes) == 1 and cc_for_depth == 0 and length(cc_loop_starts) == 0
         loop i < n {
+            if loads { cc_load_for_procs(stmts[i], cc_many) }
             compile_stmt(stmts[i])
             i := i + 1
         }
         list_pop(cc_ahead)
+        list_pop(cc_blocks)
         cc_open_blocks := cc_open_blocks - 1
         return false
     }
@@ -7979,13 +8017,15 @@ proc cc_lookup_proc_arity(mangled: String): Int {
     return -1
 }
 
-# Reject a direct CALL/TCALL whose argument count doesn't match the
-# callee's declared parameter count. Mirrors the Rust compiler's
-# `check_direct_call_arity` so both frontends produce identical errors.
-proc cc_check_direct_call_arity(bare_name: String, resolved: String, got: Int, line: Int): Bool {
+# Does the proc `resolved`, which the call names `name`, take another number of arguments? It is
+# noted then.
+proc cc_is_wrong_count(name: String, resolved: String, got: Int): Bool {
     if cc_lookup_proc_arity(resolved) == -1 or cc_takes(resolved, got) { return false }
-    panic("SyntaxError: function '" + bare_name + "' expects " + cc_expected(resolved) + ", got " + got + " on line " + line_in(line) + " in " + cc_current_file)
+    cc_note_count(name, cc_expected(resolved), got, cc_current_line)
+    return true
 }
+
+proc cc_takes_or_unknown(mangled: String, got: Int): Bool { return cc_lookup_proc_arity(mangled) == -1 or cc_takes(mangled, got) }
 
 # Can the proc be called with this many arguments?
 proc cc_takes(mangled: String, got: Int): Bool {
@@ -7996,10 +8036,8 @@ proc cc_takes(mangled: String, got: Int): Bool {
 # "2 arguments", "1 to 3 arguments"
 proc cc_expected(mangled: String): String {
     alloc most := cc_proc_arity[mangled]
-    if has_key(cc_proc_defaults, mangled) {
-        return (most - length(cc_proc_defaults[mangled])) + " to " + most + " arguments"
-    }
-    return most + " argument" + (most == 1 ? "" : "s")
+    if has_key(cc_proc_defaults, mangled) == false { return cc_counts_text([most]) }
+    return (most - length(cc_proc_defaults[mangled])) + " to " + most + " arguments"
 }
 
 proc cc_find_loaded(resolved: String): Bool | List {
@@ -8752,10 +8790,8 @@ proc cc_resolve_static_import_call(callee: List, argc: Int): Bool | String {
         return false
     }
     alloc mangled := info[0] + member
-    if cc_lookup_proc_arity(mangled) == -1 or cc_takes(mangled, argc) == false {
-        return false
-    }
-    return mangled
+    if cc_lookup_proc_arity(mangled) == -1 { return false }
+    return cc_is_wrong_count(alias + "." + member, mangled, argc) ? false : mangled
 }
 
 proc cc_is_std_import(p: String): Bool {
@@ -8891,9 +8927,9 @@ proc cc_resolve_import_path(raw_path: String, from_file: String): String {
 }
 
 # A module's own code runs once, at the top level, where its variables are
-# globals. That is where the first import of it stands, unless that is in
-# a proc or a loop: then it runs before the statement at the top level which
-# has the proc or loop. So this comes before each of those. `inside`: is
+# globals. That is where the first import of it is reached, unless that is in
+# a proc or a loop: then it runs before the statement which has the proc or
+# loop. So this comes before each statement that is in none. `inside`: is
 # `node`, a piece of the tree, part of a proc or a loop?
 proc cc_load_for_procs(node, inside: Bool) {
     if type_of(node) != 5 or length(node) == 0 {
@@ -8903,12 +8939,12 @@ proc cc_load_for_procs(node, inside: Bool) {
         if node[0] == "import" and length(node) == 4 {
             if inside {
                 alloc resolved := cc_resolve_import_path(node[1], cc_current_file)
-                if cc_is_loading(resolved) == false and cc_find_loaded(resolved) == false {
-                    cc_load_module(node[1], resolved, node[3])
-                }
+                if cc_is_loading(resolved) == false { cc_reach_module(node[1], resolved, node[3]) }
             }
             return false
         }
+        # The statements in it get their own turn.
+        if node[0] == "block" and inside == false { return false }
         if node[0] == "func" or node[0] == "anon_func" or node[0] == "class" or node[0] == "loop" or node[0] == "for" {
             inside := true
         }
@@ -8920,10 +8956,104 @@ proc cc_load_for_procs(node, inside: Bool) {
     }
 }
 
-# Compile an `import "path" as alias`.  Each distinct module is inlined
-# at most once across the whole compilation; subsequent imports of the
-# same path reuse the cached prefix and exports to emit only the
-# alias-binding namespace dict.
+# --- Files whose import may be passed over -----------------------------------
+#
+# An import in a block (`if`, `match`, `try`) may never be reached, or only after another one
+# further down has been. The code of a file whose first import stands in one is made once
+# and kept. It is put in at each import before which it has perhaps not run, behind a test
+# of a variable that says whether it has. So a file runs where an import of it is first
+# reached, and if it ends with an error, the next import runs it from its beginning.
+#
+# For each such file there are the blocks in which it has run for certain from here on (entry 4: the
+# names of the blocks): in what stands around them it may not have. In the code that is kept there is
+# an instruction ["REACH", [file, blocks]] where that file imports another one: what has run
+# already is another thing at each place where the code is put.
+
+alloc cc_apart := false        # do we make code that is kept?
+alloc cc_ran_flags := []       # the variables that say whether a file has run
+
+# From here on the code of this file has run.
+proc cc_reach_module(path: String, resolved: String, line: Int) {
+    if cc_find_loaded(resolved) == false {
+        if cc_apart == false and length(cc_blocks) == 1 {
+            cc_load_module(path, resolved, line)
+            cc_loaded_modules[resolved][4][cc_blocks[0]] := true
+            return none
+        }
+        cc_load_apart(path, resolved, line)
+    }
+    cc_current_line := line
+    if cc_apart { cc_emit(["REACH", [resolved, cc_blocks[:]]]) } else { cc_put_module(resolved, cc_blocks) }
+}
+
+proc cc_load_apart(path: String, resolved: String, line: Int) {
+    alloc saved := [cc_code, cc_lines, cc_blocks, cc_open_blocks, cc_apart]
+    cc_code := []
+    cc_lines := []
+    cc_blocks := []
+    cc_open_blocks := 0
+    cc_apart := true
+    cc_load_module(path, resolved, line)
+    cc_loaded_modules[resolved][5] := [cc_code, cc_lines, "__omg_ran" + cc_loaded_modules[resolved][0]]
+    cc_code := saved[0]
+    cc_lines := saved[1]
+    cc_blocks := saved[2]
+    cc_open_blocks := saved[3]
+    cc_apart := saved[4]
+}
+
+# Put the code of a file here, in these blocks, unless it has run in one of them.
+proc cc_put_module(resolved: String, blocks: [String]) {
+    alloc entry: List := cc_find_loaded(resolved)
+    for block in blocks { if has_key(entry[4], block) { return none } }
+    entry[4][blocks[-1]] := true
+    alloc [code, lines, flag] := entry[5]
+    if (flag in cc_ran_flags) == false { append(cc_ran_flags, flag) }
+    cc_emit(["LOAD", flag])
+    alloc not_yet := cc_placeholder("JUMP_IF_FALSE")
+    alloc over := cc_placeholder("JUMP")
+    cc_patch(not_yet, length(cc_code))
+    cc_block_count := cc_block_count + 1
+    alloc here := "" + cc_block_count + ":"      # its blocks are other ones at each place
+    alloc at := list_repeat(0, length(code) + 1)
+    alloc jumps := []
+    for i, instr in code {
+        at[i] := length(cc_code)
+        if instr[0] == "REACH" {
+            cc_put_module(instr[1][0], blocks + [here + block for block in instr[1][1]])
+            continue
+        }
+        if instr[0] == "JUMP" or instr[0] == "JUMP_IF_FALSE" or instr[0] == "SETUP_EXCEPT" { append(jumps, length(cc_code)) }
+        append(cc_code, instr)
+        append(cc_lines, lines[i])
+    }
+    at[length(code)] := length(cc_code)
+    for jump in jumps { cc_patch(jump, at[cc_code[jump][1]]) }
+    cc_emit(["PUSH_BOOL", true])
+    cc_emit(["STORE_LOCAL", flag])
+    cc_patch(over, length(cc_code))
+}
+
+# An import that is never compiled, as in `if false { ... }`: the file is read as at any
+# other import, so what is wrong with it is an error here too, and nothing of it is kept.
+proc cc_check_import(path: String, line: Int) {
+    alloc resolved := cc_resolve_import_path(path, cc_current_file)
+    if cc_is_loading(resolved) { cc_import_error("recursive import of '" + resolved + "'", line) }
+    if cc_find_loaded(resolved) != false { return none }
+    alloc loaded := {**cc_loaded_modules}
+    alloc procs := length(cc_pending_funcs)
+    alloc points := length(cc_cover_points)
+    alloc place := cc_current_line
+    cc_load_apart(path, resolved, line)
+    cc_current_line := place
+    cc_loaded_modules := loaded
+    cc_pending_funcs := cc_pending_funcs[:procs]
+    cc_cover_points := cc_cover_points[:points]
+}
+
+# Compile an `import "path" as alias`.  Each distinct module is compiled
+# once; subsequent imports of the same path reuse the cached prefix and
+# exports to emit only the alias-binding namespace dict.
 proc compile_import(path: String, alias: String, line: Int) {
     alloc resolved := cc_resolve_import_path(path, cc_current_file)
 
@@ -8931,14 +9061,9 @@ proc compile_import(path: String, alias: String, line: Int) {
         cc_import_error("recursive import of '" + resolved + "'", line)
     }
 
-    # No re-inlining: the procs of a module that is loaded are already in
-    # the function table and its `alloc`s already executed.
+    # In a proc it has run already, see cc_load_for_procs.
+    if length(cc_local_scopes) == 1 { cc_reach_module(path, resolved, line) }
     alloc cached := cc_find_loaded(resolved)
-    alloc first := cached == false
-    if first {
-        cc_load_module(path, resolved, line)
-        cached := cc_find_loaded(resolved)
-    }
     alloc prefix := cached[0]
     alloc exports := cached[1]
     alloc func_exports := cached[2]
@@ -8953,14 +9078,6 @@ proc compile_import(path: String, alias: String, line: Int) {
     # import site so each alias gets its own frozen-dict binding.
     alloc i := 0
     alloc ne := length(exports)
-    if cached[4] and first == false {
-        # The code of the module stands in a block that may not have run. Its
-        # procs are here all the same.
-        for ex in exports {
-            if ex[1] == "func" { cc_emit(["MAKE_FUNC", prefix + ex[0]]) }
-            if ex[1] == "given" { cc_make_if_unset(prefix + ex[0]) }
-        }
-    }
     loop i < ne {
         alloc ex := exports[i]
         cc_emit(["PUSH_STR", ex[0]])
@@ -8974,20 +9091,6 @@ proc compile_import(path: String, alias: String, line: Int) {
     if length(cc_local_scopes) == 1 and has_key(cc_safe_aliases, alias) {
         cc_static_imports[alias] := [prefix, func_exports, cc_safe_aliases[alias], cached[3]]
     }
-}
-
-# A proc whose name is given another value somewhere has perhaps got that one already,
-# if the code of its module has run. So it is made only when nothing is there.
-proc cc_make_if_unset(name: String) {
-    alloc unset := cc_placeholder("SETUP_EXCEPT")
-    cc_emit(["LOAD", name])
-    cc_emit_simple("POP")
-    cc_emit_simple("POP_BLOCK")
-    alloc there := cc_placeholder("JUMP")
-    cc_patch(unset, length(cc_code))
-    cc_emit_simple("POP")
-    cc_emit(["MAKE_FUNC", name])
-    cc_patch(there, length(cc_code))
 }
 
 proc cc_tree_of(resolved: String): [List] {
@@ -9168,7 +9271,7 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
     alloc all_exports := ed[1]
     # Insert into the cache *before* recursing so a cycle sees the
     # partially-built entry rather than re-inlining.
-    cc_loaded_modules[resolved] := [prefix, exports, func_exports, all_exports, cc_open_blocks > 0]
+    cc_loaded_modules[resolved] := [prefix, exports, func_exports, all_exports, {}, false]
     append(cc_loading, resolved)
     # Compile the imported module's top-level statements inline at
     # this import site, with all globals prefixed. The file_idx swap
@@ -9520,6 +9623,7 @@ alloc cc_open_defers := []
 proc cc_close_defers() {
     loop length(cc_open_defers) > 0 {
         alloc [setup, last, line, imported] := list_pop(cc_open_defers)
+        list_pop(cc_blocks)
         cc_static_imports := imported
         cc_try_depth := cc_try_depth - 1
         cc_finish_finally(setup, last, [false], cc_local_scopes[-1], line)
@@ -10012,7 +10116,8 @@ proc cc_class_is_there(name: String) {
 # Give the class its `__types__` or `__static_types__`, if there are any.
 proc cc_emit_field_types(cls_name: String, fields: [List], methods: [List], parent_var: Bool | String, key: String) {
     alloc typed := [f for f in fields if length(f) > 3]
-    if length(typed) == 0 and (parent_var == false or cc_typed_fields == false) { return none }
+    # In the REPL the class above can be of an earlier line.
+    if length(typed) == 0 and (parent_var == false or cc_typed_fields == false and cc_in_repl == false) { return none }
     alloc line := cc_current_line
     alloc made := []
     for f in typed {
@@ -10337,7 +10442,7 @@ proc cc_compile_class(stmt: List): Bool {
             ["decl", "__inst", ["sys_call", "__omg_instantiate", [["id", "__t_cls", init_line]], init_line], init_line],
             ["expr_stmt", ["call", ["id", init_raw_var, init_line], init_call_args, init_line], init_line],
             ["return", ["id", "__inst", init_line], init_line]
-        ], init_line]
+            ], init_line]
         cc_current_line := init_line
         cc_emit(["LOAD", cc_resolve_load(cls_name)])
         alloc maker := cc_compile_named_closure(cls_procs + "_n$" + cls_name + "$new", new_params, new_body, init_line, false, "")
@@ -10358,7 +10463,7 @@ proc cc_compile_class(stmt: List): Bool {
     } else {
         alloc new_body0 := ["block", [
             ["return", ["sys_call", "__omg_instantiate", [["id", "__t_cls", line]], line], line]
-        ], line]
+            ], line]
         cc_current_line := line
         cc_emit(["LOAD", cc_resolve_load(cls_name)])
         cc_compile_named_closure(cls_procs + "_n$" + cls_name + "$new", ["__t_cls"], new_body0, line, false, "")
@@ -10893,6 +10998,7 @@ proc compile_stmt(stmt: List): Bool {
         alloc try_line := stmt[-1]
         if is_open_try(stmt) {
             append(cc_open_defers, [cc_placeholder("SETUP_EXCEPT"), fin_body, try_line, {**cc_static_imports}])
+            cc_enter_block()        # what follows may not be reached before the block runs
             cc_try_depth := cc_try_depth + 1
             return false
         }
@@ -11035,14 +11141,8 @@ proc compile_stmt(stmt: List): Bool {
         if expr[0] == "call" and expr[1][0] == "id" {
             alloc cname := expr[1][1]
             alloc rk := cc_raise_kind(cname)
-            if rk != -1 {
-                compile_raise(cname, rk, expr[2])
-                if length(expr[2]) > (cname == "raise" ? 2 : 1) {
-                    cc_emit_simple("RET")
-                }
-                return false
-            }
-            if cname != "_omg_traceback_of" and cc_calls_builtin(cname) == false and cc_calls_value(cname) == false and cc_lookup_comp_var(cname) == false and cc_try_depth == 0 and length(cc_finally_stack) == 0 and cc_result_fits(cc_resolve_call_name(cname), true) {
+            if rk != -1 { return compile_raise(cname, rk, expr[2]) }
+            if cname != "_omg_traceback_of" and cc_calls_builtin(cname) == false and cc_calls_value(cname) == false and cc_lookup_comp_var(cname) == false and cc_try_depth == 0 and length(cc_finally_stack) == 0 and cc_result_fits(cc_resolve_call_name(cname), true) and cc_takes_or_unknown(cc_resolve_call_name(cname), length(expr[2])) {
                 # Direct tail call of a top-level proc. Not inside a
                 # `try` block: a tail call gives up the current frame,
                 # and with it the handler, so an error raised by the
@@ -11050,7 +11150,6 @@ proc compile_stmt(stmt: List): Bool {
                 alloc args := expr[2]
                 cc_check_declared(cname, "CALL")
                 alloc resolved_tcall_name := cc_resolve_call_name(cname)
-                cc_check_direct_call_arity(cname, resolved_tcall_name, length(args), cc_current_line)
                 alloc target := cc_compile_args(args, resolved_tcall_name)
                 # Drain any open SETUP_EXCEPT blocks before transferring
                 # control out of this function.
@@ -11671,6 +11770,10 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     cc_current_line := 0
     cc_loaded_modules := {}
     cc_open_blocks := 0
+    cc_blocks := ["0"]
+    cc_block_count := 0
+    cc_apart := false
+    cc_ran_flags := []
     cc_loading := []
     cc_made_early := {}
     cc_proc_arity := {}
@@ -11759,6 +11862,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
             pre_code := pre_code + [["PUSH_INT", 0], ["STORE_LOCAL", "__omg_cls_id_seq"]]
         }
     }
+    for flag in cc_ran_flags { pre_code := pre_code + [["PUSH_BOOL", false], ["STORE_LOCAL", flag]] }
     if cc_cover_file != "" { pre_code := cc_make_cover() + pre_code }
     if length(pre_code) > 0 {
         cc_code := pre_code + cc_rebase(cc_code, length(pre_code))
@@ -12185,8 +12289,9 @@ alloc CC_OTHER_WORDS := freeze({
     "global": "a proc can change a variable of its file as it is: 'x := 5'", "nonlocal": "a proc can change a variable of its file as it is: 'x := 5'",
     "del": "a key is taken out by dict_delete(d, key)", "delete": "a key is taken out by dict_delete(d, key)"
 })
-alloc CC_STD := ["bytes", "cli", "crypto", "csv", "dict", "ffi", "files", "heap", "json", "list", "math", "path",
-    "process", "random", "regex", "set", "str", "term", "test", "time", "toml", "ui", "url", "workers", "zones"]
+alloc CC_STD := ["bytes", "cli", "config", "crypto", "csv", "decimal", "dict", "errors", "ffi", "files", "heap", "html",
+    "ini", "io", "json", "list", "log", "math", "path", "process", "random", "regex", "set", "sqlite", "str", "template",
+    "term", "test", "text", "time", "toml", "ui", "unicode", "url", "workers", "yaml", "zones"]
 
 # Is `a` the word `b` with one letter too many, too few or wrong, or two
 # that have changed places?
@@ -12327,6 +12432,7 @@ proc compile_reset() {
     parse_deferred := false
     cc_block_depth := 0
     cc_block_imports := false
+    cc_typed_fields := false
     cc_many := false
     cc_many_trees := {}
     cc_typed_files := {}
@@ -12360,6 +12466,10 @@ proc compile_reset() {
     cc_current_file := ""
     cc_loaded_modules := {}
     cc_open_blocks := 0
+    cc_blocks := ["0"]
+    cc_block_count := 0
+    cc_apart := false
+    cc_ran_flags := []
     cc_loading := []
     cc_try_depth := 0
     cc_loop_try_depth := []
@@ -12482,6 +12592,26 @@ alloc chk_noting := false
 alloc chk_tree := []
 
 # The same for a name that nothing defines, with what was probably meant.
+# In what is never compiled: is it a call with a wrong number of arguments? The rest of the
+# program is asked while its code is made.
+proc chk_count(name: String, got: Int, line: Int) {
+    if chk_noting == false or chk_in_function_scope(name) or has_key(chk_left_out_names, name) { return none }
+    if name == "raise" or name == "panic" {
+        if got > (name == "raise" ? 2 : 1) { cc_note_count(name, cc_counts_text(name == "raise" ? [0, 1, 2] : [0, 1]), got, line) }
+    } elif cc_calls_builtin(name) {
+        if cc_builtin_takes(name, got) == false { cc_note_count(name, cc_counts_text(cc_counts_of(name)), got, line) }
+    } elif cc_calls_value(name) == false {
+        chk_proc_count(name, cc_resolve_call_name(name), got, line)
+    }
+}
+
+proc chk_proc_count(name: String, mangled: String, got: Int, line: Int) {
+    if cc_takes_or_unknown(mangled, got) == false { cc_note_count(name, cc_expected(mangled), got, line) }
+}
+
+# What a block that never runs declares itself: a proc in there may take the place of another one.
+alloc chk_left_out_names := {}
+
 proc chk_undefined(what: String, name: String, line: Int, stored: Bool) {
     alloc there := chk_scopes[::-1] + [chk_file_top_names]
     alloc how := what == "function" ? "CALL" : what == "command" ? "ALONE" : stored ? "STORE" : "LOAD"
@@ -12515,12 +12645,17 @@ proc chk_defaults(node: List, at: Int) {
     }
 }
 
+# As a value the name of a builtin is there. It is no class.
+proc chk_class_name(node: List) {
+    if node[0] == "id" and chk_is_defined(node[1]) == false { chk_undefined("identifier", node[1], node[2], false) } else { chk_expr(node) }
+}
+
 # The classes that a type names, also those of what is in a list or a dict. A
 # program tests only what it is about itself, so nothing else finds a wrong one.
 proc chk_type(type: Bool | List) {
     if type == false { return none }
     for c in type[1] {
-        if cc_declared_type(c, type[7]) == false { chk_expr(c) }
+        if cc_declared_type(c, type[7]) == false { chk_class_name(c) }
     }
     chk_type(type[2])
     chk_type(type[3])
@@ -12720,6 +12855,7 @@ proc chk_expr(node: List): Bool {
         }
         if callee[0] == "id" {
             alloc cname := callee[1]
+            if cname != "_omg_traceback_of" { chk_count(cname, n, line) }
             if cc_is_builtin(cname) or cc_raise_kind(cname) != -1 or cname == "_omg_traceback_of" or chk_is_defined(cname) {
                 return false
             }
@@ -12739,12 +12875,7 @@ proc chk_expr(node: List): Bool {
                     chk_no_export(alias, member, info[3], line)
                     return false
                 }
-                if has_key(info[1], member) {
-                    alloc target := info[0] + member
-                    if chk_noting == false and cc_lookup_proc_arity(target) != -1 and cc_takes(target, n) == false {
-                        chk_error(line, "'" + alias + "." + member + "' expects " + cc_expected(target) + ", got " + n)
-                    }
-                }
+                if chk_noting and has_key(info[1], member) { chk_proc_count(alias + "." + member, info[0] + member, n, line) }
             }
             return false
         }
@@ -12862,6 +12993,7 @@ proc chk_stmt(stmt: List): Bool {
         return false
     }
     if kind == "import" {
+        if chk_noting { cc_check_import(stmt[1], stmt[3]) }
         chk_declare(stmt[2])
         return false
     }
@@ -13075,6 +13207,11 @@ proc check_file(in_path: String): [String] {
         alloc u := cc_parsed_units[i]
         chk_unit(u[0], u[1])
         i := i + 1
+    }
+    # Calls with a wrong number of arguments were noted while the code was made.
+    for unit in [[abs_path]] + cc_parsed_units {
+        chk_file := unit[0]
+        for entry in cc_in_order([e for e in cc_unknown if e[1] == "COUNT" and e[2] == chk_file]) { chk_error(entry[3], entry[0]) }
     }
     chk_units := [[abs_path, ast]] + cc_parsed_units
     cc_parsed_units := []

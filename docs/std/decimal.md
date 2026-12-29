@@ -39,6 +39,9 @@ places somebody gets to see you say where you show it, with `fixed`.
 f"{d("1.50")} or {d("1.50").fixed(2)}"     # "1.5 or 1.50"
 ```
 
+`fixed` gives a text, and a text can have a width: `f"{price.fixed(2):>10}"`. A Decimal by itself cannot stand in front of
+a `:` there.
+
 ## Ways to round
 
 | `way` | What it does | 2.5 | -2.5 | 2.6 |
@@ -214,7 +217,7 @@ decimal.of("12,50")                        # ValueError
 ## from_float
 
 ```omg
-decimal.from_float(value: Float): Decimal
+decimal.from_float(value: Float | Int): Decimal
 ```
 
 The number that a Float is shown as, with the fewest digits that mean this Float. `inf` and `nan` are a ValueError.

@@ -84,6 +84,9 @@ if [ "$KIND" = c ]; then
     [ "$(uname -s)" != Linux ] || LIBS=-ldl
     # shellcheck disable=SC2086
     if out=$(cc -O3 -w omg.c -o bin/omg -lm $LIBS 2>&1); then ok "omg.c compiles"; else bad "omg.c compiles" "$out"; fi
+    # Without -O1, which takes minutes: this looks whether it works, not how fast.
+    # shellcheck disable=SC2086
+    if out=$(cc -O0 -w omg-debug.c -o bin/omg-debug -lm $LIBS 2>&1); then ok "omg-debug.c compiles"; else bad "omg-debug.c compiles" "$out"; fi
 fi
 PATH="$PWD/bin:$PATH"
 same "omg --version" "omg $VERSION" "$(omg --version 2>&1 | tr -d '\r')"
@@ -130,6 +133,43 @@ ui.save_picture(win, "window.png")
 emit f"{win.w > 100} {win.h > 40} {file_exists("window.png")}"
 OMG
 same "a program with a window, and the fonts for it" "true true true" "$(OMG_SCALE=1 omg window.omg 2>&1 | tr -d '\r')"
+# A package from a folder, which needs nothing from outside.
+export XDG_CONFIG_HOME="$WORK/config" XDG_CACHE_HOME="$WORK/cache" APPDATA="$WORK/config" LOCALAPPDATA="$WORK/cache"
+if out=$(omg-pkg new greeter 2>&1 && omg-pkg new --program party 2>&1 && cd party && omg-pkg add --path ../greeter 2>&1); then
+    printf ';;;omg\nimport "packages/greeter" as greeter\nemit greeter.hello("Ada")\n' > party/main.omg
+    same "omg-pkg makes packages, and uses them" "Hello, Ada" "$(cd party && omg main.omg 2>&1 | tr -d '\r')"
+else
+    bad "omg-pkg makes packages, and uses them" "$out"
+fi
+# The language server answers an editor, and knows the standard library beside it.
+cat > ask.omg <<'OMG'
+;;;omg
+import "std/json" as json
+import "std/process" as process
+proc message(m: Dict): String {
+    alloc text := json.stringify({jsonrpc: "2.0", **m})
+    return f"Content-Length: {length(to_bytes(text))}\r\n\r\n{text}"
+}
+alloc doc := {uri: "file:///nowhere/a.omg", languageId: "omg", version: 1, text: ";;;omg\nimport \"std/list\" as list\nemit list.reverse([1, 2])\n"}
+alloc said := process.run(args[1:], {timeout_ms: 60000, input: message({id: 1, method: "initialize", params: {rootUri: none, capabilities: {}}}) +
+    message({method: "initialized", params: {}}) + message({method: "textDocument/didOpen", params: {textDocument: doc}}) +
+    message({id: 2, method: "textDocument/hover", params: {textDocument: doc, position: {line: 2, character: 12}}}) +
+    message({id: 3, method: "shutdown"}) + message({method: "exit"})})
+emit f"{said.code} {str_find(said.stdout, "proc reverse(") > 0}"
+OMG
+same "omg-lsp tells an editor what a name is" "0 true" "$(omg ask.omg omg-lsp 2>&1 | tr -d '\r')"
+printf ';;;omg\nproc twice(amount) {\n    return amount * 2\n}\nemit twice(21)\n' > steps.omg
+steps() { # steps WHAT [OPTION]
+    local out
+    out=$(omg-debug ${2:-} --go -b twice -c amount -c go steps.omg 2>&1 </dev/null)
+    case "$out" in
+        *"does not let this user"*) echo "  (omg-debug: no program may hold another one here)" ;;
+        *21*42*) ok "omg-debug stops in a proc and shows a variable$1" ;;
+        *) bad "omg-debug stops in a proc and shows a variable$1" "$out" ;;
+    esac
+}
+steps ""
+[ "$KIND" != linux-x64 ] || steps ", in the interpreter" --vm
 if omg examples/hello_world.omg >example.log 2>&1; then ok "examples/hello_world.omg runs"; else bad "examples/hello_world.omg runs" "$(cat example.log)"; fi
 
 # The rest is the same on every system, so it is enough where the tools

@@ -367,7 +367,7 @@ assert_eq "no header: the error is reported on line 5 (built)" "1" "$actual"
 # === An import that is not reached ========================================
 section "Regression: a module whose first import is not reached"
 UNREACHED="$REPO_ROOT/tests/regression/unreached_import.omg"
-EXPECTED=$'2\n5\n[half, quarter]'
+EXPECTED=$'halves\n2\n5\n[half, quarter]'
 assert_eq "its procs are there for the next import (run)" "$EXPECTED" "$("$OMG_NATIVE" "$UNREACHED" 2>&1)"
 assert_eq "its procs are there for the next import (VM)" "$EXPECTED" "$("$OMG_NATIVE" --vm "$UNREACHED" 2>&1)"
 
@@ -603,6 +603,22 @@ assert_eq "a list and a text grow in place, in builds" "1320000 true" "$("$TMPDI
 if [ -n "$(omg_c_compiler)" ]; then
     "$OMG_NATIVE" --build "$TMPDIR_TEST/grow.omg" "$TMPDIR_TEST/grow_c" --target c >/dev/null 2>&1
     assert_eq "a list and a text grow in place, in C builds" "1320000 true" "$("$TMPDIR_TEST/grow_c" 2>&1 | tr -d '\r' | tr '\n' ' ' | sed 's/ $//')"
+fi
+
+# Two texts that are equal and not the same one: JavaScript compared all of both for each
+# letter, which took this loop 20 seconds.
+if command -v node >/dev/null 2>&1; then
+    cat > "$TMPDIR_TEST/equal_texts.omg" <<'OMG_EOF'
+proc filled(n) { alloc parts := [] for i in 0..n { append(parts, "aΣ'") } return list_join(parts, "") }
+alloc [a, b] := [filled(160000), filled(160000)]
+alloc t := time_ms()
+alloc k := length(a)
+for i in 0..length(b) { if b[i] == "a" { k += 1 } }
+emit k
+emit time_ms() - t < 5000
+OMG_EOF
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/equal_texts.omg" "$TMPDIR_TEST/equal_texts.js" >/dev/null 2>&1
+    assert_eq "going through one of two equal texts, in JavaScript" "640000 true" "$(node "$TMPDIR_TEST/equal_texts.js" 2>&1 | tr '\n' ' ' | sed 's/ $//')"
 fi
 
 BROKEN="$REPO_ROOT/tests/regression/broken_text.omg"

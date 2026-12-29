@@ -1,0 +1,771 @@
+;;;omg
+
+# tools/debugger/guest.omg
+#
+# The process in which the bytecode interpreter runs a program that is debugged.
+# interpreter.omg starts it, says when to stop, and asks what is in the variables.
+#
+#     alloc g := guest.Guest(link, about, args)
+#     exit(g.run())
+#
+# The interpreter knows nothing of breakpoints. Where the program has to be looked at
+# there is another instruction, VM_LOOK, with the one that belongs there in it
+# (vm_watch in src/vm.omg): at breakpoints, at the statements where a step can end, and
+# for good at the builtins that wait for something, so that the program can be stopped
+# while it waits. All others run as ever. Now and then, after some thousand
+# instructions, it is looked whether the debugger has said something.
+#
+# A program must not come to harm by being looked at, nor do any to the debugger: the
+# builtins that would show it something of the debugger are done here too (see
+# `builtin`).
+
+import "../../src/vm.omg" as vm
+import "../../src/compiler.omg" as compiler
+import "engine.omg" as engine
+import "code.omg" as code
+import "objects.omg" as objects
+import "values.omg" as values
+import "express.omg" as express
+import "wire.omg" as wire
+
+alloc LOOK := vm.VM_LOOK
+alloc MARKED := 1
+alloc WATCHING := 2
+alloc PATIENCE := 10000                  # so many ms a proc may take that an expression calls
+
+# A fault, or a signal that nothing but the end of a program is meant by.
+alloc FATAL := freeze({ILL: 1, ABRT: 1, BUS: 1, FPE: 1, SEGV: 1, SYS: 1})
+
+# Ctrl-C stops the program, and does not end it, also where whoever started us has it ignored.
+# Called before the debugger knows of us. Returns what would happen without a debugger.
+proc count_interrupts(): String {
+    if env_get("SystemRoot") != none {
+        interrupted()
+        return "default"
+    }
+    alloc before := signal_action("INT")
+    signal_action("INT", "count")
+    return before
+}
+
+# What `over`, `into` and `out` have begun.
+class Step {
+    proc init(kind, frame, back, rows) {
+        self.kind := kind
+        self.routine := frame.routine
+        self.depth := frame.base         # so many procs were called, this one with them
+        self.back := back                # where it goes back to, -1: to nowhere
+        self.rows := rows                # where a statement of the proc begins
+        self.further := none             # what counts as well when there is no way back to stop at
+    }
+}
+
+class Guest extends engine.Engine {
+    # `about`: `program` (a .omgb file), `source` (its path as the program knows it), `files`
+    # (whole paths), `omg` (what would run it otherwise).
+    proc init(link, about, args, on_interrupt) {
+        super.init(about.program, code.Tables(about.program))
+        self.tables.files := about.files
+        self.link := link
+        self.omg := about.omg
+        self.reading := objects.Objects()
+        self.step := none
+        self.marks := []                 # where to stop, or to see whether to
+        self.why := bytes_repeat(0, length(self.tables.code))    # for each instruction: MARKED, WATCHING
+        self.turns := []                 # where a loop goes back
+        self.calling := 0                # until when a proc runs that an expression has called
+        self.position := 0               # the instruction that it stands at
+        self.kept_frames := none
+        self.refs := []                  # the values and the places that the debugger knows by number
+        self.places := []
+        self.stands := false
+        self.pauses := false             # is it to stop as soon as it can?
+        self.free := false
+        self.batch := 1000               # so many instructions until the next glance
+        self.unread := to_bytes([])      # what has come on stdin, and how much of it is used
+        self.used := 0
+        self.input := none               # stdin, once it was read here
+        self.input_ends := false
+        self.unwaiting := {}             # sockets that do not wait
+        self.signals := []               # that the program counts and has not asked for
+        self.interrupts := 0             # those that it counts with interrupted()
+        self.counts := false             # does it?
+        self.on_interrupt := on_interrupt    # what it thinks happens on Ctrl-C
+        self.windows := env_get("SystemRoot") != none
+        self.load(args, about.source)
+    }
+
+    proc load(args: List, source: String) {
+        alloc t := self.tables
+        vm.vm_reset()
+        vm.vm_extend_code([instr[0] == "PUSH_FLOAT_BITS" ? ["PUSH_FLOAT", bits_to_float(instr[1])] : instr for instr in t.code])
+        vm.vm_set_funcs(t.funcs)
+        vm.vm_set_src_map(t.files, t.lines)
+        vm.vm_set_helpers(none, compiler.cc_nearest)
+        vm.vm_seed_global("args", [source, *args])
+        vm.vm_seed_global("module_file", source)
+        vm.vm_seed_global("current_dir", current_dir)
+        vm.vm_set_pc(0)
+        self.code := vm.vm_state().code
+        for i, instr in t.code {
+            if instr[0] == "BUILTIN" and has_key(WATCHED, instr[1][0]) {
+                self.why[i] := WATCHING
+                self.plant(i)
+            }
+            if instr[0] == "JUMP" and instr[1] < i { append(self.turns, i) }
+        }
+        vm.vm_watch(proc(at) { return self.look(at) }, proc(text) { self.at_error(text) })
+    }
+
+    # --- the whole way ---
+
+    # Returns the exit code of the program.
+    proc run(): Int {
+        self.stand(none)
+        loop true {
+            alloc from := clock_ms()
+            vm.vm_run_for(self.batch)
+            if vm.vm_state().halted or vm.vm_state().pc >= length(self.code) { break }
+            alloc took := clock_ms() - from
+            if took > 20 { self.batch := self.batch // 4 + 1 } elif took < 4 and self.batch < 100000 { self.batch *= 2 }
+            self.position := vm.vm_state().pc
+            if self.free { continue }
+            self.glance()
+            if self.pauses { self.pause_here() }
+        }
+        alloc err := vm.vm_get_pending_error()
+        self.link.say(["ending", err == "" ? 0 : 1])
+        if err != "" { exit_with_error(err) }
+        return 0
+    }
+
+    # What the debugger has said while the program runs.
+    proc glance() {
+        self.see_signals()
+        loop true {
+            alloc m := self.link.hear(0)
+            if m == none { break }
+            self.obey(m)
+        }
+        if self.link.gone { self.stop_all() }
+    }
+    proc obey(m: List) {
+        match m[0] {
+            case "pause" { self.pauses := not self.stands }
+            case "plan" { self.take_plan(m[1]) }
+            case "end" { self.stop_all() }
+            else { }
+        }
+    }
+    # Nobody looks at it any more, and nobody has said that it should run by itself.
+    proc stop_all() { process_kill(getpid(), true) }
+
+    proc see_signals() {
+        if self.windows {
+            if interrupted() > self.interrupts {
+                self.interrupts := interrupted()
+                self.pauses := true
+            }
+            return none
+        }
+        for name in signals_seen() {
+            if name == "INT" { self.pauses := true } elif not (name in self.signals) { append(self.signals, name) }
+            if name == "TERM" { self.interrupts += 1 }
+        }
+    }
+
+    proc pause_here() {
+        self.pauses := false
+        self.stand(engine.stopped_event("pause"))
+    }
+
+    # The program stands still until the debugger says that it goes on. `e` says why, or is
+    # none before its first instruction.
+    proc stand(e) {
+        if self.free { return none }
+        self.stands := true
+        self.pauses := false
+        self.kept_frames := none
+        self.refs := []
+        self.places := []
+        self.step := none
+        self.error := e != none and e.why == "error" ? e.text : ""
+        # What it has written comes before that.
+        tcp_poll([], [], 0)
+        if e != none { self.link.say(["stopped", {why: e.why, text: e.text, breaks: e.breaks, passing: e.passing, result: e.result == none ? none : self.given(e.result), **self.counted()}]) }
+        loop self.stands {
+            alloc m := self.link.hear(-1)
+            if m == none {
+                if self.link.gone { self.stop_all() }
+                # Ctrl-C, while it stands already.
+                self.see_signals()
+                self.pauses := false
+                continue
+            }
+            if m[0] == "ask" { self.link.say(self.answer(m[1], m[2:])) }
+            elif m[0] == "go" {
+                if m[1] != "go" { self.step := self.new_step(m[1], self.frame_with(m[2])) }
+                self.stands := false
+            } elif m[0] == "free" {
+                self.run_free()
+                self.stands := false
+            } else { self.obey(m) }
+        }
+        self.refs := []
+        self.places := []
+        self.set_marks()
+        self.kept_frames := none
+    }
+
+    # The rest without a debugger.
+    proc run_free() {
+        self.free := true
+        self.step := none
+        self.breaks := []
+        self.set_marks()
+        for at, why in self.why { if why != 0 { self.unplant(at) } }
+        vm.vm_watch(none, none)
+        self.link.close()
+        if not self.windows and signal_action("INT") == "count" { signal_action("INT", self.on_interrupt) }
+    }
+
+    # --- where to look ---
+
+    proc plant(at: Int) { if self.code[at][0] != LOOK { self.code[at] := [LOOK, self.code[at]] } }
+    proc unplant(at: Int) { if self.code[at][0] == LOOK { self.code[at] := self.code[at][1] } }
+
+    proc take_plan(plan: Dict) {
+        self.errors := plan.errors
+        self.everywhere := plan.everywhere
+        self.root := plan.root
+        alloc before := {}
+        for b in self.breaks { before[b.id] := b }
+        self.breaks := []
+        for p in plan.breaks {
+            alloc b := has_key(before, p.id) ? before[p.id] : engine.Break(p.number, p.file, p.line)
+            for k, v in p { b[k] := v }
+            append(self.breaks, b)
+        }
+        self.told := [b.id for b in self.breaks]
+        if not self.stands { self.set_marks() }
+    }
+    alloc told := []
+
+    proc counted(): Dict {
+        alloc left := [b.id for b in self.breaks]
+        return {seen: [[b.id, b.seen] for b in self.breaks if b.seen > 0], gone: [id for id in self.told if not (id in left)]}
+    }
+
+    proc set_marks() {
+        alloc wanted := []
+        for b in self.breaks { if b.on { for at in b.at { append(wanted, at) } } }
+        alloc step := self.step
+        loop step != none {
+            if step.kind != "out" { for at in step.rows { append(wanted, at) } }
+            if step.kind == "into" { for at in self.entries() { append(wanted, at) } }
+            if step.back >= 0 { append(wanted, step.back) }
+            step := step.further
+        }
+        alloc why: Bytes := self.why
+        for at in self.marks { why[at] := why[at] & ~MARKED }
+        for at in wanted { why[at] := why[at] | MARKED }
+        for at in self.marks { if why[at] == 0 { self.unplant(at) } }
+        for at in wanted { self.plant(at) }
+        self.marks := wanted
+    }
+
+    proc new_step(kind: String, frame): Step {
+        alloc st := vm.vm_state()
+        alloc back := frame.base > 0 ? st.returns[frame.base - 1] : -1
+        alloc step := Step(kind, frame, back, self.rows_for(frame.routine))
+        if back < 0 and frame.base > 0 {
+            # C has called it. What it goes back to is the call of C, further out.
+            alloc next := self.next_own(frame.base)
+            if next != none { step.further := self.new_step(kind == "into" ? "into" : "over", next) }
+        }
+        return step
+    }
+    # The nearest frame further out than `base` that is the person's own.
+    proc next_own(base: Int) {
+        for f in self.frames(1000000) { if f.base < base and f.line > 0 and not self.is_maker(f.routine) and self.is_own(f.file) { return f } }
+        return none
+    }
+    proc frame_with(base: Int) {
+        for f in self.frames(1000000) { if f.base == base { return f } }
+        raise("ValueError", "there is no such call any more")
+    }
+
+    # The interpreter has come to one of them. Returns whether the instruction is done already.
+    proc look(at: Int): Bool {
+        if self.calling > 0 {
+            if clock_ms() > self.calling { raise("RuntimeError", f"it took longer than {PATIENCE // 1000} seconds") }
+        } elif self.why[at] & MARKED != 0 {
+            self.position := at
+            self.at_mark(at)
+        }
+        if self.why[at] & WATCHING != 0 and not self.free {
+            self.position := at
+            return self.builtin(at)
+        }
+        if self.why[at] == 0 and self.calling == 0 { self.unplant(at) }
+        return false
+    }
+
+    proc at_mark(here: Int) {
+        alloc step := self.step
+        alloc depth := vm.vm_state().depth
+        self.kept_frames := none
+        if step != none and here == step.back and depth == step.depth - 1 {
+            if self.came_back(here, step) { return none }
+        }
+        alloc [hit, trouble, log] := self.hits_at(here)
+        if log != none {
+            alloc e := self.log_event(log, here)
+            self.link.say(["log", {text: e.text, file: e.file, line: e.line, **self.counted()}])
+        }
+        if length(hit) > 0 { return self.stand(self.break_event(hit, trouble)) }
+        loop step != none {
+            if step.kind == "into" and (self.is_entry(here) or depth == step.depth and here == self.first_of(step.routine)) {
+                return self.stand(engine.stopped_event("step"))
+            }
+            if step.kind != "out" and depth == step.depth and engine.list_has(step.rows, here) { return self.stand(engine.stopped_event("step")) }
+            step := step.further
+        }
+        self.kept_frames := none
+    }
+
+    # The proc of the step is done, and what it gave lies on the stack. Returns whether the
+    # program stood there.
+    proc came_back(here: Int, step): Bool {
+        # It still is where the call is.
+        self.position := here - 1
+        alloc all := self.frames(1)
+        alloc next := length(all) > 0 ? all[0] : none
+        if next != none and next.base == step.depth - 1 and next.line > 0 and not self.is_maker(next.routine) and (self.is_own(next.file) or not self.is_own(step.routine.file)) {
+            alloc st := vm.vm_state()
+            alloc e := engine.stopped_event("step")
+            e.result := objects.tagged(st.stack[st.top - 1])
+            self.stand(e)
+            self.position := here
+            return true
+        }
+        # Whoever called it is not on show, such as sorting with a proc of the program: on to
+        # the next statement of the one that is.
+        next := self.next_own(step.depth)
+        self.position := here
+        self.kept_frames := none
+        self.step := next == none ? none : self.new_step(step.kind == "into" ? "into" : "over", next)
+        self.set_marks()
+        return false
+    }
+
+    # --- errors ---
+
+    # Before an error leaves the place where it happened.
+    proc at_error(text: String) {
+        if self.calling > 0 or self.free { return none }
+        alloc st := vm.vm_state()
+        self.position := st.err_pc
+        self.kept_frames := none
+        alloc active := {}
+        for block in st.blocks { active[block[4]] := (has_key(active, block[4]) ? active[block[4]] : 0) + 1 }
+        # An error that a `finally` lets pass, or that is raised again, was seen before.
+        if not st.again and self.errors != "none" and (self.errors == "all" or not self.will_be_caught(text, active)) {
+            alloc e := engine.stopped_event("error")
+            e.text := text
+            self.stand(e)
+        }
+        # It is caught further out than where the step began.
+        if self.step != none and length(st.blocks) > 0 and st.blocks[-1][4] < self.step.depth {
+            self.step := self.new_step(self.step.kind == "into" ? "into" : "over", self.frame_with(st.blocks[-1][4]))
+            self.set_marks()
+        }
+        self.kept_frames := none
+    }
+
+    # --- frames and variables ---
+
+    # The procs that are running, the innermost first, up to `most` of them.
+    proc frames(most: Int): List {
+        if self.kept_frames != none and (self.kept_frames[1] >= most or self.kept_frames[2]) {
+            return length(self.kept_frames[0]) > most ? self.kept_frames[0][:most] : self.kept_frames[0]
+        }
+        alloc t := self.tables
+        alloc st := vm.vm_state()
+        alloc out := []
+        alloc at := self.position
+        alloc base := st.depth
+        loop base >= 0 and length(out) < most {
+            alloc p := t.proc_at(at)
+            if p != none {
+                alloc f := engine.Frame(p, at, base, 0)
+                f.innermost := base == st.depth
+                f.names := f.innermost ? st.env : st.envs[base]
+                alloc place := f.innermost ? self.stands_at(at) : t.place_at(at)
+                if place != none {
+                    f.file := place[0]
+                    f.line := place[1]
+                }
+                if p.file >= 0 and (f.line > 0 or p.line > 0) {
+                    if f.line <= 0 { f.line := p.line }
+                    append(out, f)
+                }
+            }
+            base -= 1
+            if base >= 0 { at := st.frames[base][1] }
+        }
+        self.kept_frames := [out, most, base < 0]
+        return out
+    }
+
+    # As in session.omg: [name, value, place].
+    proc locals(frame): List { return self.variables(frame.routine.variables, frame.names, true) }
+    proc globals(file: Int): List {
+        return self.variables([v for v in self.tables.globals if v.file == file], vm.vm_state().globals, false)
+    }
+    proc variables(all: List, there: Dict, in_cells: Bool): List {
+        alloc out := []
+        for v in all {
+            alloc name := engine.shown_name(v.name)
+            if name == "" { continue }
+            alloc place := not has_key(there, v.key) ? 0 : (in_cells ? [there[v.key], 0] : [there, v.key])
+            append(out, [name, place == 0 ? [0, values.UNSET] : self.reading.at(place), place])
+        }
+        return out
+    }
+
+    proc put(place, value) {
+        if place == 0 { raise("ValueError", "this has no place where another value could be put") }
+        alloc real := self.real(value)
+        try { place[0][place[1]] := real } except err { raise("ValueError", "this cannot be changed: " + err) }
+        self.kept_frames := none
+    }
+    # What an expression has given, as the program would have it.
+    proc real(x) {
+        if type_of(x) == 6 and x is express.Module { raise("ValueError", "a file that is imported is no value here") }
+        if type_of(x) == 6 and x is express.Code { return self.proc_value(x.routine) }
+        if type_of(x) == 5 { return [self.real(y) for y in x] }
+        return express.near(self, x)
+    }
+    proc proc_value(routine) {
+        alloc globals := vm.vm_state().globals
+        return has_key(globals, routine.key) ? globals[routine.key] : vm.make_closure(routine.key, none)
+    }
+
+    # An expression calls a proc of the program: it runs here and now, and nothing stops it.
+    proc call_here(at, called: List, args: List) {
+        alloc what := none
+        if called[0] == "dot" {
+            alloc x := at.value(called[3])
+            # So that a method gets its object.
+            if express.is_far(x) and x.value[1] == values.DICT and has_key(x.value[0], called[4][3]) { what := x.value[0][called[4][3]] }
+            else { what := self.real(at.member(x, called[4][3])) }
+        } else { what := self.real(at.value(called)) }
+        if type_of(what) < 6 { raise("ValueError", "this is no proc") }
+        for a in args { if a[0] == "spread" { raise("ValueError", "a debugger cannot work out this kind of call") } }
+        alloc given := [self.real(at.value(a)) for a in args]
+        if self.calling > 0 { return self.called(what, given) }
+        alloc planted := [i for i in self.turns if self.code[i][0] != LOOK]
+        for i in planted { self.plant(i) }
+        self.calling := clock_ms() + PATIENCE
+        try { return self.called(what, given) } finally {
+            self.calling := 0
+            for i in planted { self.unplant(i) }
+        }
+    }
+    proc called(what, given: List) {
+        try { return self.reading.taken(vm.vm_invoke_callback(what, given)) } except err {
+            alloc text := vm.vm_error_text(err)
+            alloc end := str_find(text, ": ")
+            raise(text[:end], text[end + 2:])
+        }
+    }
+
+    # --- what the debugger asks ---
+
+    proc answer(what: String, a: List): List {
+        try { return ["told", true, self.answer_to(what, a)] } except err { return ["told", false, err] }
+    }
+    proc answer_to(what: String, a: List) {
+        alloc r := self.reading
+        match what {
+            case "frames" { return [[f.routine.from, f.address, f.base, f.file, f.line, f.innermost] for f in self.frames(a[0])] }
+            case "locals" { return self.given_all(self.locals(self.frame_with(a[0]))) }
+            case "globals" { return self.given_all(self.globals(a[0])) }
+            case "evaluate" { return self.packed(self.evaluate(a[0], a[1] < 0 ? none : self.frame_with(a[1]))) }
+            case "offers" { return self.offers(self.frame_with(a[0]), a[1], a[2]) }
+            case "put" { return self.put(self.place_with(a[0]), self.unpacked(a[1])) }
+            case "at" { return self.given(r.at(self.place_with(a[0]))) }
+            case "short" { return r.short(self.value_with(a[0]), a[1]) }
+            case "kind" { return r.kind(self.value_with(a[0])) }
+            case "many" { return r.many(self.value_with(a[0])) }
+            case "parts" { return [[p.name, self.given(p.value), self.numbered(p.place)] for p in r.parts(self.value_with(a[0]), a[1], a[2])] }
+            else { raise("ValueError", f"nobody knows what {what} is") }
+        }
+    }
+
+    # Values go over as they are when they are small; the others stay here and have a number.
+    proc given(v: List): List {
+        if v[1] < values.STR or v[1] == values.STR and length(v[0]) <= 500 { return v }
+        append(self.refs, v)
+        return [length(self.refs), v[1]]
+    }
+    proc given_all(all: List): List { return [[name, self.given(value), self.numbered(place)] for [name, value, place] in all] }
+    proc numbered(place): Int {
+        if place == 0 { return 0 }
+        append(self.places, place)
+        return length(self.places)
+    }
+    proc value_with(v: List): List {
+        if v[1] < values.STR or type_of(v[0]) == 4 { return v }
+        if v[0] < 1 or v[0] > length(self.refs) { raise("ValueError", "this is not there any more") }
+        return self.refs[v[0] - 1]
+    }
+    proc place_with(n: Int) {
+        if n == 0 { return 0 }
+        if n < 0 or n > length(self.places) { raise("ValueError", "this is not there any more") }
+        return self.places[n - 1]
+    }
+    # The same for what an expression gives (express.omg).
+    proc packed(x) {
+        if type_of(x) == 5 { return [self.packed(y) for y in x] }
+        if type_of(x) != 6 { return x }
+        if x is express.Far { return express.Far(self.given(x.value), self.numbered(x.place)) }
+        if x is express.Code { return express.Code(x.routine.from) }
+        if x is express.Module { return x }
+        alloc out := {}
+        for k, y in x { out[k] := self.packed(y) }
+        return out
+    }
+    proc unpacked(x) {
+        if type_of(x) == 5 { return [self.unpacked(y) for y in x] }
+        if type_of(x) != 6 { return x }
+        if x is express.Far { return express.Far(self.value_with(x.value), 0) }
+        if x is express.Code { return express.Code(self.tables.proc_at(x.routine)) }
+        if x is express.Module { return x }
+        alloc out := {}
+        for k, y in x { out[k] := self.unpacked(y) }
+        return out
+    }
+
+    # --- builtins that are done here ---
+
+    # The builtin at this instruction. Returns whether it was done; else the interpreter does it.
+    proc builtin(at: Int): Bool {
+        alloc st := vm.vm_state()
+        alloc [name, count] := self.code[at][0] == LOOK ? self.code[at][1][1] : self.code[at][1]
+        alloc given := [st.stack[st.top - count + i] for i in 0..count]
+        if name == "call_builtin" {
+            if count != 2 or type_of(given[0]) != 4 or type_of(given[1]) != 5 or not has_key(WATCHED, given[0]) { return false }
+            name := given[0]
+            given := given[1]
+        }
+        alloc out := self.done(name, given)
+        if type_of(out) == 4 and out == LEFT { return false }
+        vm.vm_pop_n(count)
+        vm.vm_push(out)
+        return true
+    }
+
+    # What the builtin gives, or LEFT when the interpreter is to do it: also when something is
+    # wrong with what it was given.
+    proc done(name: String, a: List) {
+        alloc n := length(a)
+        if n > 0 and a[0] == self.link.handle and name[:4] == "tcp_" and name != "tcp_poll" { raise("ValueError", name + ": invalid tcp handle") }
+        match name {
+            case "sleep_ms" {
+                if n != 1 or type_of(a[0]) != 2 { return LEFT }
+                self.wait([], [], a[0])
+                return call_builtin("sleep_ms", [0])
+            }
+            case "tcp_poll" {
+                if n != 3 or type_of(a[0]) != 5 or type_of(a[1]) != 5 or type_of(a[2]) != 2 { return LEFT }
+                if self.link.handle in a[0] or self.link.handle in a[1] { raise("ValueError", "tcp_poll: invalid tcp handle") }
+                return self.wait(a[0], a[1], a[2])
+            }
+            case "tcp_read", "tcp_accept" {
+                if n > 0 and type_of(a[0]) == 2 and not has_key(self.unwaiting, a[0]) and self.calling == 0 {
+                    try { self.wait([a[0]], [], -1) } except _ { }
+                }
+                return LEFT
+            }
+            case "tcp_nonblocking" {
+                if n == 2 and type_of(a[0]) == 2 { if a[1] { self.unwaiting[a[0]] := true } elif has_key(self.unwaiting, a[0]) { dict_delete(self.unwaiting, a[0]) } }
+                return LEFT
+            }
+            case "tcp_close" {
+                if n == 1 and has_key(self.unwaiting, a[0]) { dict_delete(self.unwaiting, a[0]) }
+                return LEFT
+            }
+            case "process_start" {
+                alloc p := self.starting(name, a)
+                # A terminal starts out not waiting.
+                if type_of(p) == 6 and has_key(p, "pty") and type_of(p.pty) == 2 { self.unwaiting[p.pty] := true }
+                return p
+            }
+            case "udp_recv" {
+                if n != 2 or type_of(a[0]) != 2 or type_of(a[1]) != 2 or a[1] == 0 { return LEFT }
+                try { self.wait([a[0]], [], a[1]) } except _ { return LEFT }
+                return call_builtin(name, [a[0], 0])
+            }
+            case "process_wait", "process_event" {
+                if n != 2 or type_of(a[1]) != 2 { return LEFT }
+                alloc until := clock_ms() + a[1]
+                alloc ms := 5
+                loop true {
+                    alloc left := a[1] < 0 ? ms : until - clock_ms()
+                    alloc r := call_builtin(name, [a[0], left < 0 ? 0 : (left < ms ? left : ms)])
+                    if r != none or left <= 0 { return r }
+                    if ms < 50 { ms += 5 }
+                    self.look_up()
+                }
+            }
+            case "stdin_readline", "stdin_read", "stdin_read_bytes" { return n > 0 ? LEFT : self.read_input(name) }
+            case "exit", "exit_with_error" {
+                if n == 0 or type_of(a[0]) != (name == "exit" ? 2 : 4) { return LEFT }
+                self.link.say(["ending", name == "exit" ? a[0] & 255 : 1])
+                return LEFT
+            }
+            case "fork" {
+                alloc pid := call_builtin(name, a)
+                # The other one is not looked at.
+                if pid == 0 { self.run_free() }
+                return pid
+            }
+            case "process_exec" {
+                self.link.say(["becoming"])
+                try { return self.starting(name, a) } finally { self.link.say(["stayed"]) }
+            }
+            case "process_signal" {
+                if n != 2 or a[0] != getpid() or type_of(a[1]) != 4 or self.windows { return LEFT }
+                if a[1] == "INT" and self.on_interrupt != "ignore" {
+                    self.pause_here()
+                    return true
+                }
+                if has_key(FATAL, a[1]) {
+                    alloc e := engine.stopped_event("signal")
+                    e.text := "SIG" + a[1]
+                    self.stand(e)
+                    if a[1] == "ABRT" or a[1] == "SYS" { if signal_action(a[1]) != "default" { return LEFT } }
+                    self.link.say(["ending", 128 + FATAL_NUMBERS[a[1]]])
+                }
+                return LEFT
+            }
+            case "signal_action" {
+                if n == 0 or a[0] != "INT" or self.windows or n > 1 and not (a[1] in ["default", "ignore", "count"]) { return LEFT }
+                alloc before := self.on_interrupt
+                if n > 1 { self.on_interrupt := a[1] }
+                return before
+            }
+            case "signals_seen" {
+                if self.windows { return LEFT }
+                self.see_signals()
+                alloc out := self.signals
+                self.signals := []
+                return out
+            }
+            case "interrupted" {
+                if self.windows { return 0 }
+                if not self.counts {
+                    self.counts := true
+                    self.interrupts := 0
+                    signal_action("TERM", "count")
+                    self.on_interrupt := "count"
+                }
+                self.see_signals()
+                return self.interrupts
+            }
+            # What it would be when `omg --vm` ran it.
+            case "executable_path" { return self.omg }
+            else { return LEFT }
+        }
+    }
+
+    # Another program ignores Ctrl-C if this one thinks that it does.
+    proc starting(name: String, a: List) {
+        if self.windows or self.on_interrupt != "ignore" { return call_builtin(name, a) }
+        signal_action("INT", "ignore")
+        try { return call_builtin(name, a) } finally { signal_action("INT", "count") }
+    }
+
+    # As tcp_poll. The program can be stopped meanwhile.
+    proc wait(reads: List, writes: List, ms: Int): List {
+        alloc until := clock_ms() + ms
+        if self.calling > 0 { return tcp_poll(reads, writes, ms) }
+        loop true {
+            # What came with the message before would wake nobody.
+            if self.link.has_more() { self.look_up() }
+            if self.free { return tcp_poll(reads, writes, ms < 0 ? -1 : (until > clock_ms() ? until - clock_ms() : 0)) }
+            alloc left := ms < 0 ? -1 : until - clock_ms()
+            alloc ready := tcp_poll([*reads, self.link.handle], writes, ms >= 0 and left < 0 ? 0 : left)
+            alloc out := [[h for h in ready[0] if h != self.link.handle], ready[1]]
+            # First what the debugger says: a breakpoint may be meant for what comes now.
+            self.look_up()
+            if length(out[0]) + length(out[1]) > 0 or ms >= 0 and clock_ms() >= until { return out }
+            # One that the program counts ends the waiting.
+            if length(self.signals) > 0 { return out }
+        }
+    }
+    # The program waits: is there something for us?
+    proc look_up() {
+        if self.free or self.calling > 0 { return none }
+        self.glance()
+        if self.pauses { self.pause_here() }
+    }
+
+    # --- stdin ---
+
+    # What the runtime reads from there cannot be waited for from outside, so it is read here.
+    proc read_input(name: String) {
+        if self.input == none { self.input := file_open("/dev/stdin", "rb") }
+        if name == "stdin_readline" {
+            alloc end := self.used
+            loop true {
+                alloc b: Bytes := self.unread
+                loop end < length(b) and b[end] != 10 { end += 1 }
+                if end < length(b) or self.input_ends { break }
+                end -= self.used
+                self.more_input()
+            }
+            alloc line := self.unread[self.used:end]
+            if end == length(self.unread) {
+                # At a terminal the end is only the end of what was typed until then.
+                self.input_ends := false
+                if length(line) == 0 { return false }
+            }
+            self.used := end < length(self.unread) ? end + 1 : end
+            if length(line) > 0 and line[-1] == 13 { line := line[:-1] }
+            return bytes_to_string(line)
+        }
+        alloc pieces := []
+        loop true {
+            append(pieces, self.unread[self.used:])
+            self.used := length(self.unread)
+            if self.input_ends { break }
+            self.more_input()
+        }
+        self.input_ends := false
+        loop length(pieces) > 1 { pieces := [2 * i + 1 < length(pieces) ? pieces[2 * i] + pieces[2 * i + 1] : pieces[2 * i] for i in 0..(length(pieces) + 1) // 2] }
+        return name == "stdin_read" ? bytes_to_string(pieces[0]) : pieces[0]
+    }
+    proc more_input() {
+        alloc some := []
+        try {
+            self.wait([self.input], [], -1)
+            some := tcp_read(self.input, 65536)
+        } except _: NetError { }
+        if length(some) == 0 { self.input_ends := true }
+        self.unread := self.unread[self.used:] + to_bytes(some)
+        self.used := 0
+    }
+}
+
+alloc LEFT := "\x00 the interpreter does it"
+alloc FATAL_NUMBERS := freeze({ILL: 4, ABRT: 6, BUS: 7, FPE: 8, SEGV: 11, SYS: 31})
+
+# The builtins that wait, that could show the program the debugger or end it unseen, and
+# `call_builtin`, which can be any of them.
+alloc WATCHED := freeze({call_builtin: 1, sleep_ms: 1, tcp_poll: 1, tcp_read: 1, tcp_write: 1, tcp_accept: 1, tcp_nonblocking: 1, tcp_close: 1,
+    tcp_finish: 1, tcp_peer: 1, tcp_local: 1, tcp_peer_user: 1, udp_recv: 1, process_start: 1, process_wait: 1, process_event: 1, process_exec: 1,
+    process_signal: 1, stdin_readline: 1, stdin_read: 1, stdin_read_bytes: 1, "exit": 1, exit_with_error: 1, fork: 1, signal_action: 1,
+    signals_seen: 1, interrupted: 1, executable_path: 1})

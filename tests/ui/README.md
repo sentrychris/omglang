@@ -26,6 +26,7 @@ pixels in `Window.pic`.
 - The contrast of every pair of colours that text is drawn in is worked
   out for both themes.
 - The programs in the guide are put together and run.
+- `std_ui.omg` uses the toolkit under the names of std/ui.
 - `windows.omg` opens real windows, three of them, where there is a
   display: on Windows, and on Linux with Xvfb.
 

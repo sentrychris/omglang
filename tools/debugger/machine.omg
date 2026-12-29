@@ -1,0 +1,290 @@
+;;;omg
+
+# tools/debugger/machine.omg
+#
+# A program that is held: its registers, its memory, going on and stopping.
+# The holding itself does a small program in raw mode, raw/trace.omg, which
+# this one starts; they talk through a socket.
+#
+#     alloc m := machine.Machine(tracer, {argv: ["./a"], pty: true})
+#     alloc n := m.next(-1)         [pid, status, more], what has happened
+#     m.registers(pid)[machine.RIP]
+#     m.read(pid, address, 16)      bytes; fewer where there is no memory
+#     m.go_on(pid, 0)
+#
+# Memory that was read is kept until the program goes on, page by page.
+
+# Places in the list of registers, as Linux has them (user_regs_struct).
+alloc RBP := 4
+alloc RBX := 5
+alloc RAX := 10
+alloc RDX := 12
+alloc ORIG_RAX := 15
+alloc RIP := 16
+alloc FLAGS := 18
+alloc RSP := 19
+
+alloc REGISTERS := 1
+alloc SET_REGISTERS := 2
+alloc READ := 3
+alloc WRITE := 4
+alloc GO_ON := 5
+alloc GO_PAST := 6
+alloc SIGNAL := 7
+alloc LET_GO := 8
+alloc ONE := 9
+
+alloc HEAD := 40
+alloc PAGE := 4096
+
+# What has happened, from the number that wait4() gives.
+class What {
+    proc init(status: Int) {
+        alloc low := status & 127
+        self.ended := low == 0
+        self.killed := low != 0 and low != 127
+        self.stopped := low == 127
+        self.code := status >> 8 & 255
+        self.signal := self.stopped ? self.code : low
+        self.event := status >> 16           # 1 fork, 2 vfork, 4 exec
+    }
+}
+
+alloc SIGNALS := {"1": "SIGHUP", "2": "SIGINT", "3": "SIGQUIT", "4": "SIGILL", "5": "SIGTRAP", "6": "SIGABRT", "7": "SIGBUS",
+    "8": "SIGFPE", "9": "SIGKILL", "10": "SIGUSR1", "11": "SIGSEGV", "12": "SIGUSR2", "13": "SIGPIPE", "14": "SIGALRM",
+    "15": "SIGTERM", "17": "SIGCHLD", "18": "SIGCONT", "19": "SIGSTOP", "20": "SIGTSTP", "21": "SIGTTIN", "22": "SIGTTOU",
+    "24": "SIGXCPU", "25": "SIGXFSZ", "28": "SIGWINCH", "31": "SIGSYS"}
+proc signal_name(n: Int): String { return has_key(SIGNALS, "" + n) ? SIGNALS["" + n] : f"signal {n}" }
+
+proc least(a: Int, b: Int): Int { return a < b ? a : b }
+proc greatest(a: Int, b: Int): Int { return a > b ? a : b }
+
+proc put64(b: Bytes, at: Int, x: Int) { for i in 0..8 { b[at + i] := x >> 8 * i & 255 } }
+proc get64(b: Bytes, at: Int): Int {
+    return b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24 | b[at + 4] << 32 | b[at + 5] << 40 | b[at + 6] << 48 | b[at + 7] << 56
+}
+
+class Machine {
+    # `how`: `argv` of the program, or `pid` of one that runs. With `argv` also what
+    # process_start takes: `dir`, `env`, `stdin`, `stdout`, `stderr`, `pty`. Or `link`, a socket
+    # to a tracer that somebody else has started.
+    proc init(tracer, how) {
+        self.pid := 0                        # of the program, once it is there
+        self.gone := false                   # is there nobody any more who holds it?
+        self.out := to_bytes([])             # on the way to the tracer
+        self.in_ := to_bytes([])             # from it, not yet a whole record
+        self.answers := []
+        self.waiting := 0                    # answers that have not come yet
+        self.news := []
+        self.pages := {}                     # what is kept of the memory: number of the page -> bytes
+        self.pages_of := 0                   # and whose memory that is
+        self.helper := none                  # the process of the tracer, if it was started here
+        self.link := 0                       # to it; for tcp_poll and Window.hear
+        self.stdin := none                   # the program's, as process_start gives them
+        self.stdout := none
+        self.stderr := none
+        self.pty := none
+        if has_key(how, "link") { self.link := how.link } else {
+            alloc ends := tcp_pair()
+            self.link := ends[0]
+            alloc options := {}
+            for k, v in how { if k != "argv" and k != "pid" { options[k] := v } }
+            options.fds := {"3": ends[1]}
+            alloc argv := has_key(how, "pid") ? [tracer, "3", "--pid", "" + how.pid] : [tracer, "3", *how.argv]
+            alloc p := none
+            try { p := process_start(argv, options) } finally {
+                tcp_close(ends[1])
+                if p == none { tcp_close(ends[0]) }
+            }
+            self.helper := p.process
+            self.stdin := p.stdin
+            self.stdout := p.stdout
+            self.stderr := p.stderr
+            if has_key(p, "pty") { self.pty := p.pty }
+        }
+        tcp_nonblocking(self.link, true)
+    }
+
+    # --- the line to the tracer ---
+
+    # Writes what waits and reads what is there. Waits up to `ms` for something to read.
+    proc carry(ms: Int) {
+        if self.gone { return none }
+        alloc [readable, writable] := tcp_poll([self.link], length(self.out) > 0 ? [self.link] : [], ms)
+        try {
+            if length(writable) > 0 {
+                alloc n := tcp_write(self.link, self.out)
+                self.out := self.out[n:]
+            }
+            if length(readable) > 0 {
+                alloc more := tcp_read(self.link, 1048576)
+                if more == false { return none }
+                if length(more) == 0 { self.gone := true }
+                self.in_ := length(self.in_) == 0 ? to_bytes(more) : self.in_ + to_bytes(more)
+            }
+        } except err: NetError { self.gone := true }
+        alloc b: Bytes := self.in_
+        alloc at := 0
+        loop length(b) - at >= HEAD {
+            alloc n := get64(b, at)
+            if length(b) - at < HEAD + n { break }
+            alloc what := get64(b, at + 8)
+            if what == 0 { append(self.news, [get64(b, at + 16), get64(b, at + 24), get64(b, at + 32)]) }
+            else {
+                append(self.answers, [get64(b, at + 24), b[at + HEAD:at + HEAD + n]])
+                self.waiting -= 1
+            }
+            at += HEAD + n
+        }
+        if at > 0 { self.in_ := b[at:] }
+    }
+
+    proc send(what: Int, pid: Int, a: Int, b: Int, more) {
+        alloc record := bytes_repeat(0, HEAD)
+        put64(record, 0, length(more))
+        put64(record, 8, what)
+        put64(record, 16, pid)
+        put64(record, 24, a)
+        put64(record, 32, b)
+        self.out := self.out + record + more
+        self.waiting += 1
+    }
+
+    # All answers to what was sent, [result, bytes] each.
+    proc all_answers(): List {
+        loop self.waiting > 0 and not self.gone { self.carry(-1) }
+        alloc out := self.answers
+        self.answers := []
+        # The program has gone, and who held it too.
+        for _ in 0..self.waiting { append(out, [-3, to_bytes([])]) }
+        self.waiting := 0
+        return out
+    }
+    proc ask(what: Int, pid: Int, a: Int, b: Int, more): List {
+        self.send(what, pid, a, b, more)
+        return self.all_answers()[0]
+    }
+
+    # What has happened next, [pid, status, more], or none when nothing does for `ms`.
+    # Negative waits for ever. [0, 0, 0] says that the program and its holder are gone.
+    proc next(ms: Int): List? {
+        alloc until := clock_ms() + ms
+        loop length(self.news) == 0 {
+            if self.gone { return [0, 0, 0] }
+            alloc left := ms < 0 ? -1 : until - clock_ms()
+            if ms >= 0 and left < 0 { return none }
+            self.carry(left)
+        }
+        alloc out := self.news[0]
+        self.news := self.news[1:]
+        return out
+    }
+
+    # --- memory ---
+
+    proc forget() { self.pages := {} }
+
+    # Has the pages with these places ready: [address, how many bytes, ...]. One trip for all.
+    proc fetch(pid: Int, wanted: List) {
+        if pid != self.pages_of {
+            self.pages := {}
+            self.pages_of := pid
+        }
+        alloc asked := []
+        for i in 0..length(wanted) // 2 {
+            if wanted[2 * i + 1] <= 0 or wanted[2 * i] < 0 { continue }
+            for page in wanted[2 * i] // PAGE..(wanted[2 * i] + wanted[2 * i + 1] - 1) // PAGE + 1 {
+                if has_key(self.pages, page) { continue }
+                self.pages[page] := none
+                append(asked, page)
+                self.send(READ, pid, page * PAGE, PAGE, to_bytes([]))
+            }
+        }
+        if length(asked) == 0 { return none }
+        for i, a in self.all_answers() { self.pages[asked[i]] := a[1] }
+    }
+
+    # `n` bytes at `at`, or fewer where the memory ends.
+    proc read(pid: Int, at: Int, n: Int): Bytes {
+        if n <= 0 or at < 0 { return to_bytes([]) }
+        if n > 16 * PAGE {
+            alloc out := to_bytes([])
+            loop length(out) < n {
+                alloc part := self.ask(READ, pid, at + length(out), least(n - length(out), 1048576), to_bytes([]))[1]
+                if length(part) == 0 { break }
+                out := out + part
+            }
+            return out
+        }
+        self.fetch(pid, [at, n])
+        alloc out := none
+        alloc left := n
+        loop left > 0 {
+            alloc page := self.pages[at // PAGE]
+            alloc from := at % PAGE
+            alloc part := page[from:least(from + left, length(page))]
+            out := out == none ? part : out + part
+            if length(part) < least(left, PAGE - from) { break }
+            at += length(part)
+            left -= length(part)
+        }
+        return out
+    }
+    # A word of 64 bits; 0 where there is no memory.
+    proc word(pid: Int, at: Int): Int {
+        alloc b := self.read(pid, at, 8)
+        return length(b) == 8 ? get64(b, 0) : 0
+    }
+
+    # Returns whether all of it is there now.
+    proc write(pid: Int, at: Int, b): Bool {
+        self.forget()
+        return self.ask(WRITE, pid, at, 0, to_bytes(b))[0] == length(b)
+    }
+
+    # --- the program ---
+
+    # 27 numbers, or none when it is gone.
+    proc registers(pid: Int): List? {
+        alloc [r, b] := self.ask(REGISTERS, pid, 0, 0, to_bytes([]))
+        return r < 0 ? none : [get64(b, 8 * i) for i in 0..27]
+    }
+    proc set_registers(pid: Int, regs: List): Bool {
+        alloc b := bytes_repeat(0, 216)
+        for i in 0..27 { put64(b, 8 * i, regs[i]) }
+        return self.ask(SET_REGISTERS, pid, 0, 0, b)[0] >= 0
+    }
+    proc go_on(pid: Int, signal: Int): Bool {
+        self.forget()
+        return self.ask(GO_ON, pid, signal, 0, to_bytes([]))[0] >= 0
+    }
+    # Past the breakpoint at `at`, under which the byte `byte` belongs. 0, or what happened.
+    proc go_past(pid: Int, at: Int, byte: Int): Int {
+        self.forget()
+        return self.ask(GO_PAST, pid, at, 0, to_bytes([byte]))[0]
+    }
+    proc one(pid: Int): Int {
+        self.forget()
+        return self.ask(ONE, pid, 0, 0, to_bytes([]))[0]
+    }
+    proc signal(pid: Int, n: Int): Bool { return self.ask(SIGNAL, pid, n, 0, to_bytes([]))[0] >= 0 }
+    proc let_go(pid: Int): Bool { return self.ask(LET_GO, pid, 0, 0, to_bytes([]))[0] >= 0 }
+
+    # Ends the holder, and with it a program that was started here.
+    proc close() {
+        if self.link == none { return none }
+        tcp_close(self.link)
+        self.link := none
+        self.gone := true
+        if self.helper != none { process_wait(self.helper, 5000) }
+    }
+}
+
+# By how much the program is moved in memory: where it begins to run is known.
+proc moved_by(pid: Int, entry: Int): Int {
+    alloc file := file_open(f"/proc/{pid}/auxv", "rb")
+    alloc b := to_bytes([])
+    try { b := to_bytes(file_read(file)) } finally { file_close(file) }
+    for i in 0..length(b) // 16 { if get64(b, 16 * i) == 9 { return get64(b, 16 * i + 8) - entry } }
+    raise("ValueError", "where the program is in memory is not known")
+}

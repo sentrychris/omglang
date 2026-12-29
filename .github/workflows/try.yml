@@ -1,0 +1,170 @@
+name: Try
+
+# The tests on GitHub's machines for a branch that has no pull request yet: Windows, ARM and
+# macOS are where nobody works. scripts/try.sh asks for it and shows what failed; it is described
+# in docs/agents/changing-omg.md. This leaves no mark and allows nothing to be merged.
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch or commit to test
+        required: true
+      systems:
+        description: Any of linux, windows, arm, intel-mac, mac
+        default: windows arm
+      suites:
+        description: Suites of tests/run.sh, or language, programs, everything
+        default: language
+
+run-name: "Try ${{ inputs.branch }} on ${{ inputs.systems }}: ${{ inputs.suites }}"
+
+# Asking again for the same takes the place of the run before it.
+concurrency:
+  group: try-${{ inputs.branch }}-${{ inputs.systems }}-${{ inputs.suites }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # What to run, and bin/ from the source of the branch for all systems. Both in one job: when all
+  # machines are busy each job waits for its own.
+  pick:
+    name: What to run, and omg for it
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.pick.outputs.list }}
+      commit: ${{ steps.pick.outputs.commit }}
+      line: ${{ steps.pick.outputs.line }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.branch }}
+          SYSTEMS: ${{ inputs.systems }}
+          SUITES: ${{ inputs.suites }}
+        run: |
+          [[ "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "no such branch"; exit 1; }
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$BRANCH" --jq .sha)
+          list=$(scripts/ci-try.sh "$SYSTEMS" "$SUITES")
+          echo "$commit: $list" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$list" != "[]" ]
+          { echo "list=$list"; echo "commit=$commit"; echo "line=, line $((GITHUB_RUN_NUMBER % 3 + 1))"; } >> "$GITHUB_OUTPUT"
+
+      # An omg that does not know Intel Macs yet gives them C, and to build bin/ with
+      # that would take them a quarter of an hour.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.pick.outputs.commit }}
+          persist-credentials: false
+      - run: |
+          scripts/build.sh
+          bin/omg --build src/omg.omg bin/omg-Linux-ARM64 --target linux-arm64
+          bin/omg --build src/omg.omg bin/omg-macOS-ARM64 --target macos-arm64
+          if [[ "$(bin/omg --help)" == *macos-x64* ]]; then
+            bin/omg --build src/omg.omg bin/omg-macOS-X64 --target macos-x64
+          else
+            bin/omg --emit-c src/omg.omg bin/omg-macOS-X64.c
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin
+          path: bin
+          retention-days: 3
+
+  try:
+    name: ${{ matrix.os }}, ${{ matrix.what }} ${{ matrix.part }}
+    needs: pick
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    # GitHub gives us twenty machines at a time, and few Macs. What is to be merged needs them as
+    # well, so all that is tried shares one Mac of each kind, and three machines of each other
+    # system (for a part: 1/2 and 2/2 of `language`, 1/1 of single suites). The others wait here.
+    concurrency:
+      group: try-${{ matrix.os }}-${{ matrix.part }}${{ !startsWith(matrix.os, 'macos') && needs.pick.outputs.line || '' }}
+      queue: max
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.pick.outputs.list) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.pick.outputs.commit }}
+          persist-credentials: false
+
+      - run: rm -rf bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin
+          path: bin
+
+      - name: omg for this system
+        id: omg
+        run: |
+          mkdir kept
+          if [ -f "bin/omg-$RUNNER_OS-$RUNNER_ARCH" ]; then
+            mv "bin/omg-$RUNNER_OS-$RUNNER_ARCH" bin/omg
+          elif [ -f "bin/omg-$RUNNER_OS-$RUNNER_ARCH.c" ]; then
+            mv "bin/omg-$RUNNER_OS-$RUNNER_ARCH.c" kept/omg.c
+            echo "c=yes" >> "$GITHUB_OUTPUT"
+          fi
+          chmod +x bin/omg
+          rm -f bin/omg-*-ARM64 bin/omg-macOS-*
+          if [ "$RUNNER_OS" = macOS ]; then
+            mkdir -p "$RUNNER_TEMP/cc-kept"
+            echo "OMG_CC_CACHE=$RUNNER_TEMP/cc-kept" >> "$GITHUB_ENV"
+            echo "$PWD/scripts/cc-cache" >> "$GITHUB_PATH"
+          fi
+
+      # Five minutes for the C compiler. Nothing is kept for the next time: what is tried here is
+      # any branch, and what this workflow kept on main could be read by the checks of main.
+      - name: omg for an Intel Mac
+        if: steps.omg.outputs.c != ''
+        run: |
+          cc -O1 -w -I bin kept/omg.c -o kept/omg -lm
+          cp kept/omg bin/omg
+
+      - run: |
+          rm -rf kept
+          if [ "$RUNNER_OS" = Windows ]; then bin/omg.exe --version; else bin/omg --version; fi
+
+      - name: gdb and qemu for ARM, for the checks that use them
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq --no-install-recommends gdb gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user gdb-multiarch || true
+
+      - name: Tests
+        env:
+          SUITES: ${{ matrix.suites }}
+        run: |
+          set -o pipefail
+          names=()
+          for suite in $SUITES; do
+            if [ -f "tests/$suite.sh" ]; then names+=("$suite"); else echo "no suite $suite in this commit"; fi
+          done
+          if [ ${#names[@]} = 0 ]; then echo "nothing to do"; exit 1; fi
+          OMG_TEST_TIMES="$RUNNER_TEMP/times" OMG_TEST_LOGS="$RUNNER_TEMP/logs" tests/run.sh "${names[@]}" 2>&1 | tee "$RUNNER_TEMP/tests.log"
+
+      # The end of the log, for scripts/try.sh and for whoever looks at the page.
+      - name: What failed
+        if: failure()
+        run: |
+          [ -f "$RUNNER_TEMP/tests.log" ] || exit 0
+          { echo '```'; sed -n '/tests failed/,$p' "$RUNNER_TEMP/tests.log" | head -n 100; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: logs-${{ matrix.os }}-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/tests.log
+            ${{ runner.temp }}/logs
+          retention-days: 7

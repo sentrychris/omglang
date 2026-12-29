@@ -2,18 +2,19 @@
 
 `tests/lsp.sh` builds [`tools/lsp/`](../../tools/lsp/README.md) and
 `lsp_test.omg`, which starts the server as an editor does and talks to it
-through pipes. All of it takes about half a minute.
+through pipes. Its parts run beside each other, about a quarter of a minute.
 
 | File | What it asks |
 | ---- | ------------ |
 | `lsp_test.omg` | Runs the others |
 | `client.omg` | The editor: sends, waits for answers, remembers problems. Texts are written with the cursor at <code>&#124;</code> |
-| `features_test.omg` | Hover, completion, signatures, definitions, uses, new names, outline, folding, links, colours, formatting, imports from `std/` and from packages. Nearly all cases come from `vscode/test/features.test.ts` |
+| `features_test.omg` | Hover, completion, signatures, definitions, uses, new names, outline, folding, links, colours, formatting, imports from `std/` and from packages. |
 | `problems_test.omg` | Every problem with its place, the texts of the messages, repairs, settings, kinds of values, and files that cannot be read |
 | `protocol_test.omg` | Messages in pieces, wrong ones, cancelled ones, what a position counts, editors that can do less, files that change on the disk, and every way to end |
 | `random_test.omg` | What nobody would think of, see below |
-| `words_test.omg` | Whether `tools/lsp/words.omg` is what `make_words.mjs` makes from the extension's words, and whether every builtin of the compiler is in it |
-| `compare.mjs` | Not part of the suite: compares the answers with those of the server of the VS Code extension |
+| `words_test.omg` | `tools/lsp/words.omg`: is every builtin and keyword of the compiler in it, with all its parameters; does every example run and print what it says; does the grammar of VS Code colour the same names |
+| `corpus_test.omg` | Every program of the repository: no errors in any, and no warnings outside of `tests/` |
+| `neovim.sh`, `neovim.lua` | Not part of the suite: the server in a real Neovim, with the configuration from `tools/lsp/README.md` |
 
 ## At random
 
@@ -45,21 +46,15 @@ mkdir -p /tmp/lsp && /tmp/lsp_test /tmp/omg-lsp /tmp/lsp --seed 7 --minutes 10
 
 A text that shows a mistake is left in the folder.
 
-## Beside the TypeScript server
-
-The extension's server was the model for this one. `compare.mjs` puts the same
-questions to both, on many files and at random places, and shows where the
-answers differ. It needs Node and the packages of the extension (`npm ci` in
-`vscode/`).
+## In real editors
 
 ```sh
-bin/omg --build tools/lsp/lsp.omg /tmp/omg-lsp
-node tests/lsp/compare.mjs /tmp/omg-lsp --files 60 --places 25 --seed 5   # all kinds of requests
-node tests/lsp/compare.mjs /tmp/omg-lsp --only problems                    # problems of every file
-node tests/lsp/compare.mjs /tmp/omg-lsp --broken --seed 5                  # on files with something broken
+tests/lsp/neovim.sh                          # needs nvim, 2 seconds
+cd vscode && npm run package && npm run try  # downloads VS Code, 40 seconds
 ```
 
-Differences that are meant are taken out before (`meant()` in that file says
-which and why). The ones that are left should be answers that say more here;
-[the README of the server](../../tools/lsp/README.md#beside-the-server-of-the-vs-code-extension)
-names them.
+[`vscode/test/real/try.mjs`](../../vscode/test/real/try.mjs) uses the extension by keys and
+reads what is on the screen, the debugger too.
+
+The server inside the extension runs in Node. `npm test` in `vscode/` puts it through this
+suite; by hand it is `lsp_test vscode/out/server.js FOLDER`.

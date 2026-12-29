@@ -1,0 +1,550 @@
+;;;omg
+# omg-trace: holds a program that is being debugged, for tools/debugger/machine.omg
+#
+#   omg-trace 3 PROGRAM [ARGUMENT...]     starts it; it stands before its first instruction
+#   omg-trace 3 --pid PID                 takes hold of one that runs
+#
+# A program in raw mode (docs/12-raw-mode.md), because the language has no name for ptrace. A
+# debugger starts it, not a person. The program that it starts has its streams, its folder and
+# its environment. What the debugger wants comes in through descriptor 3, a socket, in records
+# of five words of 64 bits, little endian, and bytes behind them:
+#
+#   how many bytes follow, what, pid, a, b
+#
+#   what                 a              b          bytes
+#    1 registers
+#    2 set registers                               27 words, as Linux has them (user_regs_struct)
+#    3 read              address        how many
+#    4 write             address                   what goes there, also into code
+#    5 go on             a signal or 0
+#    6 go past           address                   the byte that belongs there: the program stands
+#                                                  at a breakpoint, does the one instruction that
+#                                                  is under it, and the breakpoint is there again
+#    7 signal            a signal                  also while it runs
+#    8 let go            a signal or 0
+#    9 one instruction
+#
+# For each there is one answer, in the same order: how many bytes follow, what, pid, the result
+# and 0. The result is -errno, or how many bytes, or for 6 and 9 the status when something else
+# has happened (0: all went well). In between come the news, with 0 as `what`: pid, the status
+# as wait4() gives it, and for a program that has started another one the pid of that.
+#
+# When the debugger goes, the program that was started here ends, and one that ran already
+# goes on by itself: without the breakpoints and the other things that the debugger has put
+# into it. So this program remembers what was there before.
+
+alloc STR_DATA         := 32              # where the bytes of a text begin
+
+alloc REGISTERS        := 1
+alloc SET_REGISTERS    := 2
+alloc READ             := 3
+alloc WRITE            := 4
+alloc GO_ON            := 5
+alloc GO_PAST          := 6
+alloc SIGNAL           := 7
+alloc LET_GO           := 8
+alloc ONE              := 9
+
+# Numbers of Linux
+alloc SYS_READ         := 0
+alloc SYS_WRITE        := 1
+alloc SYS_OPEN         := 2
+alloc SYS_CLOSE        := 3
+alloc SYS_POLL         := 7
+alloc SYS_MMAP         := 9
+alloc SYS_SIGPROCMASK  := 14
+alloc SYS_PREAD        := 17
+alloc SYS_PWRITE       := 18
+alloc SYS_FORK         := 57
+alloc SYS_EXECVE       := 59
+alloc SYS_EXIT         := 60
+alloc SYS_WAIT4        := 61
+alloc SYS_KILL         := 62
+alloc SYS_MUNMAP       := 11
+alloc SYS_FCNTL        := 72
+alloc SYS_SIGACTION    := 13
+alloc SYS_PTRACE       := 101
+alloc SYS_SIGNALFD     := 289
+alloc EINTR            := 4
+alloc EIO              := 5
+alloc O_RDWR           := 2
+alloc O_CLOEXEC        := 0x80000
+alloc SIGINT           := 2
+alloc SIGQUIT          := 3
+alloc SIGTRAP          := 5
+alloc SIGHUP           := 1
+alloc SIGSEGV          := 11
+alloc SIGPIPE          := 13
+alloc SIGTERM          := 15
+alloc SIGCHLD          := 17
+alloc SIGSTOP          := 19
+alloc SIGTSTP          := 20
+alloc SIGTTIN          := 21
+alloc SIGTTOU          := 22
+alloc PT_TRACEME       := 0
+alloc PT_CONT          := 7
+alloc PT_STEP          := 9
+alloc PT_GETREGS       := 12
+alloc PT_SETREGS       := 13
+alloc PT_ATTACH        := 16
+alloc PT_DETACH        := 17
+alloc PT_SETOPTIONS    := 0x4200
+alloc PT_GETEVENTMSG   := 0x4201
+alloc OPTIONS          := 0x16            # tell of fork, vfork and exec
+alloc END_WITH_ME      := 0x100000        # and end the program when this one ends
+alloc ALL_CHILDREN     := 0x40000000      # __WALL
+alloc AT_ONCE          := 1               # WNOHANG
+
+alloc HEAD             := 40
+alloc REGS             := 216
+alloc MOST             := 1048576         # bytes that a record can have
+
+alloc room             := 0               # for a record that comes in, with its head
+alloc out              := 0               # for one that goes out
+alloc small            := 0               # for what a call leaves
+alloc link             := 3
+alloc got              := 0               # how much of the record is here
+alloc started          := 0               # is it a program that was started here?
+alloc fresh            := 0               # the pid of one that has not said a word yet
+alloc memory           := -1              # its memory as a file,
+alloc memory_of        := 0               # and whose that is
+
+# What has to be undone in a program that was not started here.
+alloc INT3             := 0xCC            # what a breakpoint is
+alloc TRAP             := 0x7FFFFFFFF010  # stands on the stack for where a proc goes back to, see session.omg
+alloc AROUND           := 4096            # how far a proc that ends with a call can move that
+alloc RIP              := 16 * 8          # in the registers
+alloc RSP              := 19 * 8
+alloc PLACES           := 1048576         # a power of two
+alloc held             := 0               # its pid
+alloc planted          := 0               # a table: address, the byte that was there and 256 while a breakpoint is there
+alloc many             := 0               # how many places it has
+alloc traps            := 0               # place on the stack, what was there: two of them
+alloc traps_n          := 0
+alloc ran              := 0               # has it gone on since those were set?
+alloc last             := 0               # the signal with which it has stopped, 0 once the debugger has dealt with it
+
+proc ptrace(what, pid, at, data) { return __syscall(SYS_PTRACE, what, pid, at, data, 0, 0) }
+
+proc send(n) {
+    alloc done := 0
+    loop done < HEAD + n {
+        alloc r := __syscall(SYS_WRITE, link, out + done, HEAD + n - done, 0, 0, 0)
+        if r == 0 - EINTR { continue }
+        if r <= 0 { return 0 }
+        done += r
+    }
+    return 1
+}
+
+proc say(what, pid, result, more, n) {
+    __poke64(out, n)
+    __poke64(out + 8, what)
+    __poke64(out + 16, pid)
+    __poke64(out + 24, result)
+    __poke64(out + 32, more)
+    return send(n)
+}
+
+# --- The memory of the program ---
+
+proc put_digits(at, n) {
+    if n >= 10 { at := put_digits(at, n // 10) }
+    __poke8(at, 48 + n % 10)
+    return at + 1
+}
+
+proc forget_memory() {
+    if memory >= 0 { __syscall(SYS_CLOSE, memory, 0, 0, 0, 0, 0) }
+    memory := -1
+    return 0
+}
+
+proc memory_file(pid) {
+    if memory >= 0 and memory_of == pid { return memory }
+    forget_memory()
+    __memcpy(small, "/proc/" + STR_DATA, 6)
+    __memcpy(put_digits(small + 6, pid), "/mem" + STR_DATA, 5)
+    memory := __syscall(SYS_OPEN, small, O_RDWR | O_CLOEXEC, 0, 0, 0, 0)
+    memory_of := pid
+    return memory
+}
+
+# Up to `n` bytes at `at` into or out of `buf`. Returns how many it were: what comes after a
+# hole in the memory is not there.
+proc move(call, pid, at, buf, n) {
+    alloc file := memory_file(pid)
+    if file < 0 { return file }
+    alloc done := 0
+    loop done < n {
+        alloc r := __syscall(call, file, buf + done, n - done, at + done, 0, 0)
+        if r == 0 - EINTR { continue }
+        if r <= 0 { return done > 0 or r == 0 ? done : r }
+        done += r
+    }
+    return done
+}
+
+# --- What was there before ---
+
+proc new_table() {
+    if planted != 0 { __syscall(SYS_MUNMAP, planted, 16 * PLACES, 0, 0, 0, 0) }
+    planted := __syscall(SYS_MMAP, 0, 16 * PLACES, 3, 0x22, -1, 0)
+    many := 0
+    traps_n := 0
+    return planted > 0 or planted < -4096
+}
+
+# Where in the table this address is, or belongs.
+proc entry_of(at) {
+    alloc i := (at ^ __lsr(at, 15)) * 40503 & PLACES - 1
+    loop __peek64(planted + 16 * i) != 0 and __peek64(planted + 16 * i) != at { i := i + 1 & PLACES - 1 }
+    return planted + 16 * i
+}
+
+# The debugger is about to write these bytes.
+proc remember(pid, at, bytes, n) {
+    if pid != held or held == 0 or at == 0 { return 0 }
+    alloc was := small + 96
+    if n == 1 {
+        alloc e := entry_of(at)
+        if __peek8(bytes) != INT3 {
+            if __peek64(e) == at { __poke64(e + 8, __peek64(e + 8) & 0xFF) }
+            return 0
+        }
+        if __peek64(e) == at and (__peek64(e + 8) & 256) != 0 { return 0 }
+        if __peek64(e) == 0 {
+            if many >= PLACES // 2 { return 0 }
+            many += 1
+        }
+        if move(SYS_PREAD, pid, at, was, 1) != 1 { return 0 }
+        __poke64(e, at)
+        __poke64(e + 8, __peek8(was) | 256)
+        return 0
+    }
+    if n == 8 and __peek64(bytes) == TRAP {
+        if ran != 0 { traps_n := 0 }
+        ran := 0
+        if traps_n < 2 and move(SYS_PREAD, pid, at, was, 8) == 8 {
+            __poke64(traps + 16 * traps_n, at)
+            __poke64(traps + 16 * traps_n + 8, __peek64(was))
+            traps_n += 1
+        }
+    }
+    return 0
+}
+
+# Everything as it was, in a program that stands. Its registers are at `regs`.
+proc undo(regs) {
+    alloc i := 0
+    loop i < PLACES and many > 0 {
+        alloc e := planted + 16 * i
+        if __peek64(e) != 0 {
+            many -= 1
+            if (__peek64(e + 8) & 256) != 0 { move(SYS_PWRITE, held, __peek64(e), e + 8, 1) }
+        }
+        i += 1
+    }
+    alloc sp := __peek64(regs + RSP)
+    if __peek64(regs + RIP) == TRAP {
+        # It has just gone back to where the debugger waited for it.
+        alloc best := 0
+        i := 0
+        loop i < traps_n {
+            alloc t := traps + 16 * i
+            if __peek64(t) < sp and (best == 0 or __peek64(t) > __peek64(best)) { best := t }
+            i += 1
+        }
+        if best != 0 { __poke64(regs + RIP, __peek64(best + 8)) }
+    }
+    # Only the first can have moved, and not as far as the second: see session.omg.
+    i := 0
+    loop i < traps_n {
+        alloc place := __peek64(traps + 16 * i)
+        alloc from := place - AROUND
+        alloc to := place + AROUND
+        if from < sp { from := sp & -8 }
+        if i == 0 and traps_n > 1 and to > __peek64(traps + 16) { to := __peek64(traps + 16) }
+        if i > 0 {
+            from := place
+            to := place + 8
+        }
+        loop from < to {
+            if move(SYS_PREAD, held, from, small + 96, 8) == 8 and __peek64(small + 96) == TRAP {
+                move(SYS_PWRITE, held, from, traps + 16 * i + 8, 8)
+            }
+            from += 8
+        }
+        i += 1
+    }
+    traps_n := 0
+    return 0
+}
+
+# The debugger has gone. A program that ran before it came goes on without it.
+proc leave() {
+    if held == 0 { return 0 }
+    alloc regs := out + HEAD
+    alloc asked := 0
+    if ptrace(PT_GETREGS, held, 0, regs) < 0 {
+        __syscall(SYS_KILL, held, SIGSTOP, 0, 0, 0, 0)
+        asked := 1
+    }
+    loop 1 {
+        # One that stands can have stopped just now, and nobody has heard yet why.
+        alloc stands := ptrace(PT_GETREGS, held, 0, regs) >= 0
+        alloc r := __syscall(SYS_WAIT4, held, small, stands ? ALL_CHILDREN | AT_ONCE : ALL_CHILDREN, 0, 0, 0)
+        if r == 0 - EINTR { continue }
+        if r < 0 { return 0 }
+        if r > 0 {
+            alloc status := __peek32(small)
+            if (status & 0xFF) != 0x7F { return 0 }     # it has ended
+            last := __lsr(status, 16) != 0 ? 0 : (status >> 8) & 0xFF
+            if ptrace(PT_GETREGS, held, 0, regs) < 0 { return 0 }
+        }
+        if last == SIGTRAP {
+            alloc e := entry_of(__peek64(regs + RIP) - 1)
+            if __peek64(e) != 0 and (__peek64(e + 8) & 256) != 0 { __poke64(regs + RIP, __peek64(regs + RIP) - 1) }
+        }
+        if last == SIGSEGV and __peek64(regs + RIP) == TRAP { last := 0 }
+        undo(regs)
+        ptrace(PT_SETREGS, held, 0, regs)
+        if last == SIGSTOP { asked := 0 }
+        if last == SIGTRAP or last == SIGSTOP or last == SIGINT { last := 0 }
+        if asked == 0 {
+            ptrace(PT_DETACH, held, 0, last)
+            return 0
+        }
+        # Our own signal is still to come.
+        ptrace(PT_CONT, held, 0, last)
+    }
+    return 0
+}
+
+# --- What the debugger wants ---
+
+# The program does one instruction. Signals that come meanwhile wait: they are sent to it
+# once more afterwards, so that none of its handlers runs in between. Returns 0, or the
+# status when the instruction itself came to nothing.
+proc one(pid) {
+    alloc waiting := 0
+    alloc status := 0
+    alloc tries := 0
+    loop tries < 64 {
+        tries += 1
+        alloc err := ptrace(PT_STEP, pid, 0, 0)
+        if err < 0 { return err }
+        alloc r := 0 - EINTR
+        loop r == 0 - EINTR { r := __syscall(SYS_WAIT4, pid, small, ALL_CHILDREN, 0, 0, 0) }
+        if r < 0 { return r }
+        status := __peek32(small)
+        if (status & 0xFF) != 0x7F { break }        # it has ended
+        if __lsr(status, 8) == SIGTRAP {
+            status := 0
+            break
+        }
+        # A fault is about the instruction. Anything else has nothing to do with it.
+        alloc sig := (status >> 8) & 0xFF
+        if sig == 11 or sig == 7 or sig == 8 or sig == 4 or sig == SIGTRAP { break }
+        waiting := waiting | 1 << sig
+        status := 0
+    }
+    alloc sig := 1
+    loop waiting != 0 and sig < 63 {
+        if (waiting & 1 << sig) != 0 { __syscall(SYS_KILL, pid, sig, 0, 0, 0, 0) }
+        sig += 1
+    }
+    return status
+}
+
+proc go_past(pid, at, byte) {
+    __poke8(small + 64, byte)
+    alloc r := move(SYS_PWRITE, pid, at, small + 64, 1)
+    if r != 1 { return r < 0 ? r : 0 - EIO }
+    r := one(pid)
+    __poke8(small + 64, 0xCC)
+    move(SYS_PWRITE, pid, at, small + 64, 1)
+    return r
+}
+
+proc answer(n) {
+    alloc what := __peek64(room + 8)
+    alloc pid := __peek64(room + 16)
+    alloc a := __peek64(room + 24)
+    alloc b := __peek64(room + 32)
+    alloc bytes := room + HEAD
+    if what == REGISTERS {
+        alloc r := ptrace(PT_GETREGS, pid, 0, out + HEAD)
+        return say(what, pid, r, 0, r < 0 ? 0 : REGS)
+    }
+    if what == READ {
+        if b < 0 or b > MOST { b := 0 }
+        alloc r := move(SYS_PREAD, pid, a, out + HEAD, b)
+        return say(what, pid, r, 0, r < 0 ? 0 : r)
+    }
+    alloc r := 0 - EIO
+    if what == SET_REGISTERS and n == REGS { r := ptrace(PT_SETREGS, pid, 0, bytes) }
+    if what == WRITE {
+        remember(pid, a, bytes, n)
+        r := move(SYS_PWRITE, pid, a, bytes, n)
+    }
+    if pid == held and (what == SET_REGISTERS or what == GO_ON or what == GO_PAST or what == ONE) { last := 0 }
+    if what == GO_ON {
+        ran := 1
+        r := ptrace(PT_CONT, pid, 0, a)
+    }
+    if what == GO_PAST and n == 1 { r := go_past(pid, a, __peek8(bytes)) }
+    if what == SIGNAL { r := __syscall(SYS_KILL, pid, a, 0, 0, 0, 0) }
+    if what == LET_GO {
+        r := ptrace(PT_DETACH, pid, 0, a)
+        if pid == held { held := 0 }
+    }
+    if what == ONE { r := one(pid) }
+    return say(what, pid, r, 0, 0)
+}
+
+# Reads more of what the debugger says, and does it. 0 when it has gone.
+proc hear() {
+    alloc r := __syscall(SYS_READ, link, room + got, HEAD + MOST - got, 0, 0, 0)
+    if r == 0 - EINTR { return 1 }
+    if r <= 0 { return 0 }
+    got += r
+    loop got >= HEAD {
+        alloc n := __peek64(room)
+        if n < 0 or n > MOST { return 0 }
+        if got < HEAD + n { return 1 }
+        if answer(n) == 0 { return 0 }
+        got -= HEAD + n
+        # The next one goes to the start; it can lie over the one that it follows.
+        alloc i := 0
+        loop i < got {
+            __poke8(room + i, __peek8(room + HEAD + n + i))
+            i += 1
+        }
+    }
+    return 1
+}
+
+# Whatever has happened to the program and to those that it has started.
+proc tell_news() {
+    loop 1 {
+        alloc pid := __syscall(SYS_WAIT4, -1, small, ALL_CHILDREN | AT_ONCE, 0, 0, 0)
+        if pid == 0 - EINTR { continue }
+        if pid <= 0 { return 1 }
+        alloc status := __peek32(small)
+        alloc more := 0
+        alloc event := __lsr(status, 16)
+        if pid == fresh and (status & 0xFF) == 0x7F {
+            fresh := 0
+            ptrace(PT_SETOPTIONS, pid, 0, started != 0 ? OPTIONS | END_WITH_ME : OPTIONS)
+        } elif event != 0 {
+            ptrace(PT_GETEVENTMSG, pid, 0, small + 8)
+            more := __peek64(small + 8)
+            if event == 4 {                         # it has become another program
+                forget_memory()
+                if pid == held { new_table() }
+            }
+        }
+        if pid == held {
+            last := event != 0 ? 0 : (status >> 8) & 0xFF
+            if (status & 0xFF) != 0x7F { held := 0 }
+        }
+        if say(0, pid, status, more, 0) == 0 { return 0 }
+    }
+    return 1
+}
+
+# --- The start ---
+
+proc number_of(text) {
+    alloc n := 0
+    loop __peek8(text) >= 48 and __peek8(text) <= 57 {
+        n := n * 10 + __peek8(text) - 48
+        text += 1
+    }
+    return n
+}
+
+proc ignore(sig) {
+    __memset(small, 0, 32)
+    __poke64(small, 1)
+    return __syscall(SYS_SIGACTION, sig, small, 0, 8, 0, 0)
+}
+
+proc main(stack) {
+    alloc argc := __peek64(stack)
+    alloc argv := stack + 8
+    alloc envp := argv + argc * 8 + 8
+    if argc < 3 { return 2 }
+    room := __syscall(SYS_MMAP, 0, 2 * (HEAD + MOST) + 8192, 3, 0x22, -1, 0)
+    if room < 0 and room > -4096 { return 1 }
+    out := room + HEAD + MOST
+    small := out + HEAD + MOST + 4096 & -4096
+    link := number_of(__peek64(argv + 8))
+    __syscall(SYS_FCNTL, link, 2, 1, 0, 0, 0)       # the program does not get it
+
+    alloc name := __peek64(argv + 16)
+    alloc pid := 0
+    if argc == 4 and __memcmp(name, "--pid" + STR_DATA, 6) == 0 {
+        pid := number_of(__peek64(argv + 24))
+        alloc err := ptrace(PT_ATTACH, pid, 0, 0)
+        if err < 0 {
+            say(0, 0, err, 0, 0)
+            return 1
+        }
+        traps := small + 3072
+        if new_table() != 0 { held := pid }
+    } else {
+        pid := __syscall(SYS_FORK, 0, 0, 0, 0, 0, 0)
+        if pid == 0 {
+            ptrace(PT_TRACEME, 0, 0, 0)
+            alloc err := __syscall(SYS_EXECVE, name, argv + 16, envp, 0, 0, 0)
+            __syscall(SYS_EXIT, 127, 0, 0, 0, 0, 0)
+        }
+        if pid < 0 {
+            say(0, 0, pid, 0, 0)
+            return 1
+        }
+        started := 1
+    }
+    fresh := pid
+    # What somebody types in the terminal of the program is for the program.
+    ignore(SIGINT)
+    ignore(SIGQUIT)
+    ignore(SIGTSTP)
+    ignore(SIGTTIN)
+    ignore(SIGTTOU)
+    # It hears from the link that the debugger has gone, and has something to do then.
+    ignore(SIGPIPE)
+    alloc heard := 1 << SIGCHLD - 1
+    if held != 0 {
+        ignore(SIGHUP)
+        heard := heard | 1 << SIGTERM - 1
+    }
+    __poke64(small, heard)
+    __syscall(SYS_SIGPROCMASK, 0, small, 0, 8, 0, 0)
+    alloc news := __syscall(SYS_SIGNALFD, -1, small, 8, O_CLOEXEC | 0x800, 0, 0)
+    if news < 0 { return 1 }
+    if tell_news() == 0 { return leave() }          # what came before there was the descriptor
+    loop 1 {
+        alloc wait := small + 128
+        __poke32(wait, link)
+        __poke32(wait + 4, 1)
+        __poke32(wait + 8, news)
+        __poke32(wait + 12, 1)
+        alloc r := __syscall(SYS_POLL, wait, 2, -1, 0, 0, 0)
+        if r < 0 { continue }
+        if __peek16(wait + 14) != 0 {
+            alloc read := __syscall(SYS_READ, news, small, 1024, 0, 0, 0)
+            loop read >= 128 {
+                read -= 128
+                if __peek32(small + read) == SIGTERM { return leave() }
+            }
+            if tell_news() == 0 { return leave() }
+        }
+        if __peek16(wait + 6) != 0 {
+            if hear() == 0 { return leave() }
+        }
+    }
+    return 0
+}

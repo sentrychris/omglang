@@ -55,8 +55,8 @@ only runs after a compile has failed. It tokenizes again with
 `keep_places(true)`, calls `parse_stmt` from one statement to the next,
 and catches what they raise; the compiler itself has no `try`. The first
 line of each error is the compiler's message word for word: the editor's
-problem matcher and `vscode/test/corpus.test.ts` read it. If explaining
-fails, the plain message is printed; `OMG_DEBUG_DIAGNOSTICS=1` shows why.
+problem matchers (`vscode/test/problems.test.ts`) and the `lsp` suite
+read it. If explaining fails, the plain message is printed; `OMG_DEBUG_DIAGNOSTICS=1` shows why.
 
 An error of the lexer goes through `lex_error(msg, at, line, file)` and
 one of the parser through `syntax_error(msg, i)`, which keep the place.
@@ -415,6 +415,14 @@ needs `rt_bi_add` in the x64 runtime to work under `omg --vm f.omg`. For
 re-entrant callback wrapper that invokes the VM interpreter on each
 native C call-in (supporting `qsort`, Win32 `WndProc`, `EnumWindows`,
 and C event hooks).
+
+The debugger works with it on systems where it cannot hold machine code
+(`tools/debugger/guest.omg`). `VM_LOOK` (256, so it is in no file) stands in
+`vm_code` where the debugger wants to be asked, with the instruction that
+belongs there inside it; `vm_watch` says who is asked. `vm_state` hands out
+the machine's own lists, `vm_run_for` is `run` for so many instructions, and
+`vm_at_error` hears of an error before anything is taken off the stacks.
+Nothing of that costs a program that is not debugged anything.
 
 ## The back ends
 

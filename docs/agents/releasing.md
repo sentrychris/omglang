@@ -15,13 +15,13 @@ only when the maintainer has said so for this version.
 
 | File | For |
 | ---- | --- |
-| `omg-VERSION-linux-x64.tar.gz` | Linux x86-64: `bin/omg`, the runtime and standard library it needs beside it, the examples |
+| `omg-VERSION-linux-x64.tar.gz` | Linux x86-64: `bin/omg`, [`omg-pkg`](../13-packages.md), [`omg-lsp`](../../tools/lsp/README.md) for editors, [`omg-debug`](../../tools/debugger/README.md), the runtime and standard library they need beside them, the examples |
 | `omg-VERSION-linux-arm64.tar.gz` | Linux on 64-bit ARM: the same |
 | `omg-VERSION-macos-arm64.tar.gz` | macOS on Apple's processors: the same |
 | `omg-VERSION-macos-x64.tar.gz` | macOS on Intel's processors: the same |
 | `omg-VERSION-windows-x64.zip` | Windows x86-64: the same with `bin/omg.exe` |
 | `omg-VERSION-windows-arm64.zip` | the same for Windows on 64-bit ARM |
-| `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile |
+| `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile, and `omg-debug.c`, another one for who wants the debugger. `omg-pkg` and `omg-lsp` are bytecode there, started by scripts |
 | `omglang_VERSION_{amd64,arm64}.deb` | Debian, Ubuntu and what is made from them: the archive for Linux as a package |
 | `omglang-VERSION.{x86_64,aarch64}.rpm` | Fedora, openSUSE and the like: the same |
 | `omg-os-VERSION.zip` | OMG OS with its desktop and programs: `omgos.vhd` and the scripts that start it in QEMU and VirtualBox. 180 MB, and 768 unpacked |
@@ -38,6 +38,13 @@ its own pace.
 In the repository `std/ui` finds the files that it is made of in `tools/`. In a release they lie
 in `bin/tools/`, picked out by `scripts/imports.omg`, with those fonts of `tools/draw/fonts` that
 windows are written in. So `bin/std/ui.omg` is in a release and not in the `bin/` of the repository.
+
+`beside` in the script puts a program into the archives, and says for which systems.
+
+Beside `omg-pkg` lies `packages.toml`, the public lists of packages that it
+knows without being told. It comes from `tools/pkg/packages.toml`, and
+holds only a comment until there is a list
+([how one is set up](../14-keeping-a-list.md)).
 
 The script builds a clean export of the last commit in a fixed folder,
 so the same commit gives the same bytes on any Linux x86-64 machine with

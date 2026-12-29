@@ -43,7 +43,8 @@ library_log() {
         assert_eq "std/log, $way: a file that was moved away" "INFO  one / INFO  last /" \
             "$(head -n 1 "$TMPDIR_TEST/moved.old") / $(tail -n 1 "$TMPDIR_TEST/moved.log") /$(cat "$TMPDIR_TEST/moved.said")"
     fi
-    if [ -c /dev/full ]; then
+    # Git Bash has one that no Windows program sees.
+    if [ -c /dev/full ] && [ -z "$OMG_WINDOWS" ]; then
         said=$("$@" plain /dev/full 2>"$TMPDIR_TEST/full.said")
         assert_eq "std/log, $way: a full disk" "went on, 1" "$said, $(grep -c '^std/log: .*Full' "$TMPDIR_TEST/full.said")"
     fi
@@ -53,6 +54,23 @@ library_log vm "$OMG_NATIVE" --vm "$TMPDIR_TEST/log.omg"
 if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/log.omg" "$TMPDIR_TEST/log.js"
     library_log js node "$TMPDIR_TEST/log.js"
+fi
+
+# When nobody reads any more, the program goes on.
+if [ -z "$OMG_WINDOWS" ]; then
+    cat > "$TMPDIR_TEST/pipe.omg" <<'EOF'
+;;;omg
+import "std/log" as log
+for i in 0..4 {
+    log.info("line", {n: i})
+    sleep_ms(50)
+}
+print("went on, " + signal_action("PIPE"))
+EOF
+    for library_vm in "" --vm; do
+        "$OMG_NATIVE" $library_vm "$TMPDIR_TEST/pipe.omg" 2>&1 > "$TMPDIR_TEST/pipe.said" | head -n 1 > /dev/null
+        assert_eq "std/log: whoever reads the log has ended${library_vm:+ ($library_vm)}" "went on, default" "$(cat "$TMPDIR_TEST/pipe.said")"
+    done
 fi
 
 # Four programs that write to one file at once: each line stays whole.

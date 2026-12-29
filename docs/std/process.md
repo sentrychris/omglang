@@ -42,9 +42,10 @@ process_wait(p.process, -1)                # 0
 | `user` | who the programs run as: `{uid, gid, groups}` (only root may) |
 | `timeout_ms` | end the programs when they take longer than this |
 | `group` | `true`: the time limit also ends all that the programs have started themselves, such as the compilers of a `make`. Ctrl-C in the terminal then no longer reaches them. Not on Windows |
+| `most` | how many bytes of output and errors are kept at most. When there are more, the programs are ended and there is a ProcessError.Limit. A program that never stops to write would otherwise fill the memory |
 | `bytes` | `true`: `stdout` and `stderr` as lists of bytes, not as text |
 
-None of them has to be there. The result is a dict: `code` (of the last program, 0 when
+None of them has to be there, and one that is `none` counts as left out. The result is a dict: `code` (of the last program, 0 when
 all went well), `codes` (of each), `stdout`, `stderr` (`""` for what was not kept) and
 `timed_out`.
 

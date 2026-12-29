@@ -34,6 +34,8 @@ import "archive.omg" as archive
 import "source.omg" as source
 import "resolve.omg" as resolve
 import "project.omg" as project
+import "repos.omg" as repos
+import "reach.omg" as reach
 
 alloc FORMAT := 1
 alloc RECORD := "record.toml"
@@ -82,14 +84,19 @@ proc _read_record(file) {
         alloc v := version.parse(all.version)
         return v == none ? none : {
             name: all.name, version: v, source: all.source, url: all.url, key: all.key, sha256: all.sha256, title: all.title,
-            description: all.description, programs: all.programs, files: all.files
+            description: all.description, programs: all.programs, files: all.files,
+            # those that omg-pkg before 0.4 wrote do not have these
+            git: has_key(all, "git") ? all.git : "", author: has_key(all, "author") ? all.author : "",
+            authors: has_key(all, "authors") and type_of(all.authors) == 6 ? all.authors : {}, reach: has_key(all, "reach") ? all.reach : none
         }
     } except { return none }
 }
 
 proc _write_record(file, r) {
     alloc out := ["# Written by omg-pkg.", f"format = {FORMAT}", f"name = \"{r.name}\"", f"version = \"{version.text(r.version)}\""]
-    for k in ["source", "url", "key", "sha256", "title", "description"] { append(out, f"{k} = {manifest.quoted(r[k])}") }
+    for k in ["source", "url", "key", "git", "sha256", "author", "title", "description"] { append(out, f"{k} = {manifest.quoted(r[k])}") }
+    if r.reach != none { append(out, f"reach = {source.reach_text(r.reach)}") }
+    if length(dict_keys(r.authors)) > 0 { append(out, f"authors = {{ {str.join([f"{n} = {manifest.quoted(r.authors[n])}" for n in archive.by_name(dict_keys(r.authors))], ", ")} }}") }
     append(out, f"programs = [{str.join([f"\"{x}\"" for x in r.programs], ", ")}]")
     append(out, "")
     append(out, "[files]")
@@ -327,16 +334,21 @@ proc shared(m, list) {
 }
 
 # Install the package that lies in `dir` with everything it needs.
-# `from`: {source, url, key, sha256}, where it comes from, `apart`, whether
-# it is built like by `build_apart`, and `instead`, which
-# is given a list of what would no longer be found, because this has the
+# `from`: {source, url, key, git, sha256, author, reach}, where it comes from
+# and what is known about it. `options`: omg, the program; `apart`, whether
+# it is built like by `build_apart`; `new_author`, whether somebody else may
+# have signed it than the one before; and `instead`, which is given a list of what would no longer be found, because this has the
 # same name and comes first, and says whether that is all right. `say` is
-# called with what is being done. Gives {programs, kept}.
-proc _install(to, dir, m, list, from, omg, say) {
+# called with what is being done. Gives {programs, kept, news}, the last as
+# from project.news.
+proc _install(to, dir, m, list, from, options, say) {
     if length(dict_keys(m.programs)) == 0 { panic(f"{m.name} has no programs to install. It is for use in other programs: omg-pkg add {m.name}") }
     alloc before := record(to, m.name)
+    if before != none and before.author != "" and before.author != from.author and not options.new_author {
+        panic(f"{m.name} {version.text(m.version)} is {from.author == "" ? "signed by nobody" : "signed by somebody else"}, and {version.text(before.version)}, which is installed, by the owner of the key {before.author}. Somebody may have taken over the package. If you know that this is all right, say --new-author")
+    }
     alloc ending := disk.WINDOWS ? ".exe" : ""
-    alloc r := {name: m.name, version: m.version, source: from.source, url: from.url, key: from.key, sha256: from.sha256, title: source.printable(m.title), description: source.printable(m.description), programs: archive.by_name(dict_keys(m.programs)), files: {}}
+    alloc r := {name: m.name, version: m.version, source: from.source, url: from.url, key: from.key, git: from.git, sha256: from.sha256, author: from.author, authors: from.authors, reach: from.reach, title: source.printable(m.title), description: source.printable(m.description), programs: archive.by_name(dict_keys(m.programs)), files: {}}
     alloc share := shared(m, list)
     for f in [*[f"bin/{p}{ending}" for p in r.programs], *share] {
         if file_info(_full(to, f)) != none and (before == none or not has_key(before.files, f)) {
@@ -350,7 +362,7 @@ proc _install(to, dir, m, list, from, omg, say) {
         alloc other := str.starts_with(f, "bin/") ? instead_of(to, f[4:]) : entry_like(to, f)
         if other != "" { append(clashes, str.starts_with(f, "bin/") ? lang.fill("the command {1} starts {2}", [f[4:], other]) : lang.fill("the menu of the desktop shows {1}", [other])) }
     }
-    if length(clashes) > 0 and not from.instead(clashes) { panic(lang.of("nothing was installed")) }
+    if length(clashes) > 0 and not options.instead(clashes) { panic(lang.of("nothing was installed")) }
     alloc new := f"{disk.directory(_records(to))}/.new-{m.name}-{getpid()}"
     files.remove_tree(new)
     alloc ready := false
@@ -359,7 +371,7 @@ proc _install(to, dir, m, list, from, omg, say) {
         for p in r.programs {
             say(lang.fill("building {1}", [p]))
             alloc out := f"{new}/bin/{p}{ending}"
-            if from.apart { build_apart(omg, dir, p, m.programs[p], out) } else { build(omg, dir, p, m.programs[p], out, {}) }
+            if options.apart { build_apart(options.omg, dir, p, m.programs[p], out) } else { build(options.omg, dir, p, m.programs[p], out, {}) }
             r.files[f"bin/{p}{ending}"] := _hash(out)
         }
         for f in share {
@@ -374,14 +386,14 @@ proc _install(to, dir, m, list, from, omg, say) {
     } finally {
         if not ready { files.remove_tree(new) }
     }
-    return {programs: r.programs, kept: _finish(to, new)}
+    return {programs: r.programs, kept: _finish(to, new), news: project.news(from.reach, before)}
 }
 
 # The entry x of the source s, whose list is `list`, and those that it
 # needs, by name. `omg_version`: they have to be for this omg.
 proc with_needs(s, list, x, omg_version) {
     alloc needs := {}
-    needs[x.name] := {version: x.version, from: s.name, path: ""}
+    needs[x.name] := {version: x.version, from: s.name, path: "", git: ""}
     alloc lists := {}
     lists[s.name] := list.packages
     if x.withdrawn != "" { panic(lang.fill("{1} was withdrawn: {2}", [f"{x.name} {version.text(x.version)}", x.withdrawn])) }
@@ -391,9 +403,33 @@ proc with_needs(s, list, x, omg_version) {
 }
 
 # Install the entry x of the source s, whose list is `list`. `options`:
-# offline, instead, apart, omg (the program), version (of it).
+# offline, instead, apart, new_author, omg (the program), version (of it).
 proc install(to, s, list, x, options, say) {
     alloc chosen := with_needs(s, list, x, options.version)
+    return _get_and_install(to, x, chosen, proc(y) { return source.archive_of(s, y, options.offline) }, {source: s.name, url: s.url, key: s.key, git: ""}, options, say)
+}
+
+# The same for the entry x of a Git repository. `known`: {sources, lists},
+# where that may be what it needs without saying from where.
+proc install_repo(to, x, known, options, say) {
+    alloc needs := {}
+    needs[x.name] := {version: x.version, from: "", path: "", git: x.git}
+    alloc look := repos.looker(options.offline)
+    alloc others := look.versions
+    look.versions := proc(url, name) { return url == x.git ? [x] : others(url, name) }
+    alloc chosen := resolve.resolve(needs, known.lists, {}, look)
+    for n in dict_keys(chosen) { project.check_omg(f"{n} needs", chosen[n].omg, options.version) }
+    alloc get := proc(y) { return y.git != "" ? repos.archive_of(y, options.offline) : source.archive_of(known.sources[y.source], y, options.offline) }
+    return _get_and_install(to, x, chosen, get, {source: "", url: x.git, key: "", git: x.git}, options, say)
+}
+
+proc _get_and_install(to, x, chosen, get, from, options, say) {
+    alloc std := reach.std_of(options.omg)
+    alloc can := {}
+    proc look(y, o) {
+        for k in project.reach_of(y, o, std) { can[k] := true }
+        return ""
+    }
     # Always the same place: a program knows the names of its files, for
     # when it has to say where it failed.
     alloc work := f"{disk.directory(disk.cache())}/build/{x.name}-{version.text(x.version)}"
@@ -401,19 +437,33 @@ proc install(to, s, list, x, options, say) {
     try {
         alloc full := f"{x.name} {version.text(x.version)}"
         say(source.st.fetched == "" ? lang.fill("fetching {1}", [full]) : lang.fill("checking {1}", [full]))
-        alloc o := project.opened(x, source.archive_of(s, x, options.offline))
+        alloc o := project.opened(x, get(x))
+        look(x, o)
         disk.directory(work)
         archive.unpack(o, work)
         dict_delete(chosen, x.name)
-        project.fill({dir: work}, chosen, proc(y) { return source.archive_of(s, y, options.offline) })
-        return _install(to, work, o.manifest, [f[0] for f in o.files], {source: s.name, url: s.url, key: s.key, sha256: x.sha256, instead: options.instead, apart: options.apart}, options.omg, say)
+        project.fill({dir: work}, chosen, get, look)
+        from.sha256 := project.hash_of(x)
+        from.author := x.author
+        from.authors := {}
+        alloc before := record(to, x.name)
+        for n in dict_keys(chosen) {
+            alloc now := chosen[n].author
+            alloc old := before != none and has_key(before.authors, n) ? before.authors[n] : ""
+            if old != "" and old != now and not options.new_author {
+                panic(f"{full} needs {n}, which {now == "" ? "nobody" : "somebody else"} has signed now, and the owner of the key {old} when {x.name} was installed. Somebody may have taken over the package. If you know that this is all right, say --new-author")
+            }
+            if now != "" { from.authors[n] := now }
+        }
+        from.reach := reach.in_order(can)
+        return _install(to, work, o.manifest, [f[0] for f in o.files], from, options, say)
     } finally { files.remove_tree(work) }
 }
 
 # Install the package in the project p, whose packages are fetched.
 proc install_here(to, p, options, say) {
     alloc m := manifest.check_package(p.manifest)
-    return _install(to, p.dir, m, archive.members(p.dir, m), {source: "", url: p.dir, key: "", sha256: "", instead: options.instead, apart: false}, options.omg, say)
+    return _install(to, p.dir, m, archive.members(p.dir, m), {source: "", url: p.dir, key: "", git: "", sha256: "", author: "", authors: {}, reach: none}, {instead: options.instead, apart: false, new_author: true, omg: options.omg}, say)
 }
 
 # Take a package away. Gives the files that stay because somebody changed them.

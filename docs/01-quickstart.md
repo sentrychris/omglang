@@ -313,6 +313,9 @@ cc -O3 -w omg.c -o bin/omg -lm           # on the other system
 scripts/build.sh                         # from now on it rebuilds itself
 ```
 
+The second line takes about a quarter of an hour with gcc 13. With `-O1` it
+is done in a third of the time, and `omg` is about a tenth slower.
+
 The file has no dependencies beyond the C library. CI tries exactly
 this on macOS, and keeps the `omg.c` it wrote as an artifact
 (`omg-c`) of every run.

@@ -562,8 +562,13 @@ assert_contains "without a name it says which there are" "first, second, third" 
 assert_exit_code "and that is an error" 1 "$MANY/all" fourth
 "$OMG_NATIVE" --build "$MANY/first.omg" "$MANY/one" >/dev/null 2>&1
 many_size() { wc -c < "$1" 2>/dev/null || wc -c < "$1.exe"; }
-many_sizes=$(($(many_size "$MANY/one") * 3 / 2 - $(many_size "$MANY/all")))
-[ $many_sizes -gt 0 ] && pass "what they share is in it once" || fail "what they share is in it once" "$many_sizes"
+# (Without that it would be three times as large as one of them. On ARM the parts of a file begin
+# at every 64 KB, so it can be such a step larger.)
+many_sizes=$(($(many_size "$MANY/one") * 2 - $(many_size "$MANY/all")))
+# (Through C a program holds only what it uses of the runtime, so one alone is much smaller.)
+if [ "$(omg_default_target)" != c ]; then
+    [ $many_sizes -gt 0 ] && pass "what they share is in it once" || fail "what they share is in it once" "$many_sizes"
+fi
 if [ -n "$(omg_c_compiler)" ]; then
     "$OMG_NATIVE" --build --many "$MANY/list" "$MANY/viac" --target c >/dev/null 2>&1
     assert_eq "the same through a C compiler" "$many_wanted" "$(many_sorted "$MANY/viac")"
@@ -645,6 +650,24 @@ assert_eq "a .omgb that was cut off" "cut.omgb' is damaged, or no bytecode that 
     "$("$OMG_NATIVE" "$TMPDIR_TEST/cut.omgb" 2>&1 | tr -d '\r' | sed "s|^omg: '.*/||")"
 if [ -c /dev/full ] && [ -z "$OMG_WINDOWS" ]; then
     one_line "omg --build, disk full" "omg: cannot write '/dev/full'" --build "$TMPDIR_TEST/fixture.omg" /dev/full
+fi
+
+# A program that runs is built again, and an old one stays when the new one does not fit.
+if [ -z "$OMG_WINDOWS" ]; then
+    mkdir -p "$TMPDIR_TEST/anew"
+    printf ';;;omg\nemit "old"\nstdin_read()\n' > "$TMPDIR_TEST/anew.omg"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew/p" > /dev/null
+    mkfifo "$TMPDIR_TEST/anew.in"
+    "$TMPDIR_TEST/anew/p" < "$TMPDIR_TEST/anew.in" > "$TMPDIR_TEST/anew.out" &
+    exec 9> "$TMPDIR_TEST/anew.in"
+    printf ';;;omg\nemit "new"\n' > "$TMPDIR_TEST/anew.omg"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew/p" > /dev/null
+    assert_eq "a program that runs can be built again" "new" "$("$TMPDIR_TEST/anew/p" 2>&1)"
+    exec 9>&-
+    wait $!
+    assert_eq "and goes on as it was" "0 old" "$? $(cat "$TMPDIR_TEST/anew.out")"
+    (trap '' XFSZ; ulimit -f 4; "$OMG_NATIVE" --build "$REPO_ROOT/examples/hello_world.omg" "$TMPDIR_TEST/anew/p") > /dev/null 2>&1
+    assert_eq "without room for the new one, the old one stays" "1 new p" "$? $("$TMPDIR_TEST/anew/p" 2>&1) $(ls -A "$TMPDIR_TEST/anew")"
 fi
 
 # === What a program that is made for later calls its files =============
