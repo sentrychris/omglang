@@ -1,0 +1,364 @@
+;;;omg
+# Tasks (std/tasks) that wait for connections, packets, names and other programs, all in one
+# program. What needs none of these is in tests/conformance/tasks.omg. Run like process_test, which
+# says how; the command also starts the other programs that it needs:
+#
+#   tasks_test DIR COMMAND...
+
+import "std/tasks" as tasks
+import "std/process" as process
+import "std/workers" as workers
+
+alloc ON_WINDOWS := length(current_dir) > 1 and current_dir[1] == ":"
+alloc failed := []
+
+proc check(what, got, want) {
+    if got == want {
+        emit "ok: " + what
+    } else {
+        emit f"NOT OK: {what}: got {got}, want {want}"
+        append(failed, what)
+    }
+}
+
+proc kind_of(run) {
+    try { run() } except e { return e[0:str_find(e, ":")] }
+    return "no error"
+}
+
+proc port_of(h) { return int(tcp_local(h)[length("127.0.0.1:"):]) }
+
+# Two ends of a connection.
+proc pair() {
+    alloc l := tcp_listen("127.0.0.1", 0)
+    alloc a := tcp_connect("127.0.0.1", port_of(l))
+    alloc b := tcp_accept(l)
+    tcp_close(l)
+    return [a, b]
+}
+
+# So many bytes, however they come.
+proc take(c, n) {
+    alloc out := to_bytes([])
+    loop length(out) < n {
+        alloc some := tcp_read(c, n - length(out))
+        if length(some) == 0 { break }
+        out := out + some
+    }
+    return bytes_to_string(out)
+}
+
+# This program once more, to do something else: see the end.
+proc other(words) { return args[2:] + words }
+
+proc test_server() {
+    alloc errors := []
+    alloc open := 0
+    alloc sum := 0
+    tasks.group(proc(g) {
+        alloc l := tcp_listen("127.0.0.1", 0)
+        alloc port := port_of(l)
+        alloc server := g.start(proc() {
+            tasks.serve(l, proc(c) {
+                open += 1
+                defer open -= 1
+                loop true {
+                    alloc got := tcp_read(c, 1000)
+                    if length(got) == 0 { break }
+                    alloc text := bytes_to_string(got)
+                    if text == "bad" { raise("NotThis", "one") }
+                    tcp_write(c, text)
+                }
+            }, {failed: proc(err, c) { append(errors, err) }})
+            return "returned"
+        })
+        tasks.map([i for i in 0..200], proc(i) {
+            alloc c := tcp_connect("127.0.0.1", port)
+            for k in 0..3 {
+                alloc text := f"hello {i} {k}"
+                tcp_write(c, text)
+                if take(c, length(text)) == text { sum += 1 }
+            }
+            tcp_close(c)
+        }, 40)
+        check("200 clients, three questions each", sum, 600)
+        alloc c := tcp_connect("127.0.0.1", port)
+        tcp_write(c, "bad")
+        check("an error ends its connection", length(tcp_read(c, 10)), 0)
+        tcp_close(c)
+        check("and is told", errors, ["NotThis: one"])
+        alloc still := tcp_connect("127.0.0.1", port)
+        tcp_write(still, "a")
+        check("the others go on", take(still, 1), "a")
+        tcp_close(l)
+        sleep_ms(1)
+        check("the last connection stays when the listener is closed", [server.done, open], [false, 1])
+        tcp_write(still, "last")
+        check("and works", take(still, 4), "last")
+        tcp_close(still)
+        check("then serve() returns", [server.result(), open], ["returned", 0])
+    })
+}
+
+proc test_most() {
+    alloc now := 0
+    alloc top := 0
+    tasks.group(proc(g) {
+        alloc l := tcp_listen("127.0.0.1", 0)
+        alloc server := g.start(proc() {
+            tasks.serve(l, proc(c) {
+                now += 1
+                top := top > now ? top : now
+                sleep_ms(2)
+                tcp_write(c, "x")
+                now -= 1
+            }, {most: 2})
+        })
+        alloc got := tasks.map([i for i in 0..10], proc(i) {
+            alloc c := tcp_connect("127.0.0.1", port_of(l))
+            defer tcp_close(c)
+            return take(c, 1)
+        })
+        check("ten at a server that takes two at a time", [list_join(got, ""), top], ["xxxxxxxxxx", 2])
+        server.cancel()
+        kind_of(proc() { server.result() })
+        check("a server that is cancelled", [server.done, server.cancelled], [true, true])
+        tcp_close(l)
+    })
+}
+
+# No new connections, those that have nothing to do end at once, and the others first do that.
+proc test_ending_in_order() {
+    tasks.group(proc(g) {
+        alloc l := tcp_listen("127.0.0.1", 0)
+        alloc idle := {}
+        alloc server := g.start(proc() {
+            tasks.serve(l, proc(c) {
+                loop true {
+                    idle[c] := tasks.current()
+                    try { if length(tcp_read(c, 1)) == 0 { break } } finally { dict_delete(idle, c) }
+                    sleep_ms(5)
+                    tcp_write(c, "done")
+                }
+            })
+        })
+        alloc busy := tcp_connect("127.0.0.1", port_of(l))
+        alloc other := tcp_connect("127.0.0.1", port_of(l))
+        tcp_write(busy, "x")
+        loop length(idle) != 1 { sleep_ms(1) }
+        tcp_close(l)
+        for c in dict_keys(idle) { idle[c].cancel() }
+        check("one that has nothing to do is closed", length(tcp_read(other, 1)), 0)
+        check("the other gets its answer", take(busy, 4), "done")
+        tcp_close(busy)
+        server.result()
+        check("and then the server has ended", server.done, true)
+        tcp_close(other)
+    })
+    check("outside of tasks there is none", tasks.current(), none)
+    check("serve() says what it does not know", kind_of(proc() { tasks.serve(0, print, {room: 5}) }), "ValueError")
+}
+
+# When this program may not open more files, whoever comes has to wait.
+proc test_too_many_files() {
+    if ON_WINDOWS or executable_path() == false { return none }
+    alloc limit := process_limit("open_files")
+    process_limit("open_files", 60, limit[1])
+    alloc told := []
+    alloc files := []
+    tasks.group(proc(g) {
+        alloc l := tcp_listen("127.0.0.1", 0)
+        g.start(proc() { tasks.serve(l, proc(c) { tcp_write(c, "x") }, {failed: proc(err, c) { append(told, c) }}) })
+        alloc p := process_start(other(["client", "" + port_of(l), "5"]), {stdout: "pipe"})
+        loop true { try { append(files, file_open(module_file, "r")) } except _ { break } }
+        loop length(told) == 0 { sleep_ms(2) }
+        for f in files { file_close(f) }
+        check("the clients come in when there is room again", process_wait(p.process, 20000), 0)
+        check("the server says so once, without a connection", told[0], none)
+        tcp_close(p.stdout)
+        g.cancel()
+        tcp_close(l)
+    })
+    process_limit("open_files", limit[0], limit[1])
+}
+
+proc test_closing() {
+    alloc [a, b] := pair()
+    alloc l := tcp_listen("127.0.0.1", 0)
+    alloc u := udp_open("127.0.0.1", 0)
+    alloc said := {}
+    tasks.group(proc(g) {
+        g.start(proc() { said.read := kind_of(proc() { tcp_read(a, 10) }) })
+        g.start(proc() { said.again := kind_of(proc() { tcp_read(a, 10) }) })
+        g.start(proc() { said.accept := kind_of(proc() { tcp_accept(l) }) })
+        g.start(proc() { said.packet := kind_of(proc() { udp_recv(u, 20000) }) })
+        g.start(proc() { said.poll := tcp_poll([a], [], 20000)[0] == [a] })
+        sleep_ms(5)
+        tcp_close(a)
+        tcp_close(l)
+        tcp_close(u)
+    })
+    check("closed while somebody waits", said, {read: "ValueError", again: "ValueError", poll: true, accept: "ValueError", packet: "ValueError"})
+    check("the other end sees it", length(tcp_read(b, 10)), 0)
+    tcp_close(b)
+    # Its number is not that of the next one.
+    alloc more := [pair() for i in 0..50]
+    check("a closed handle stays closed", kind_of(proc() { tcp_write(a, "x") }), "ValueError")
+    for p in more { for h in p { tcp_close(h) } }
+}
+
+proc test_giving_up() {
+    alloc [a, b] := pair()
+    check("a read with a limit", kind_of(proc() { tasks.within(5, proc() { tcp_read(a, 10) }) }), "TimeoutError")
+    tcp_write(b, "later")
+    check("nothing is lost by that", take(a, 5), "later")
+    # (Windows takes one piece whole, however large it is, and the next one not.)
+    check("a write that nobody reads", kind_of(proc() { tasks.within(20, proc() { loop true { tcp_write(a, bytes_repeat(1, 10000000)) } }) }), "TimeoutError")
+    tcp_close(a)
+    tcp_close(b)
+    alloc l := tcp_listen("127.0.0.1", 0)
+    check("accept with a limit", kind_of(proc() { tasks.within(5, proc() { tcp_accept(l) }) }), "TimeoutError")
+    alloc c := tcp_connect("127.0.0.1", port_of(l))
+    check("and the next one comes", tcp_accept(l) != false, true)
+    alloc u := udp_open("127.0.0.1", 0)
+    check("a packet with a limit", kind_of(proc() { tasks.within(5, proc() { udp_recv(u, 20000) }) }), "TimeoutError")
+    check("a limit of its own is no error", tasks.within(20000, proc() { return udp_recv(u, 5) }), none)
+    check("nor is that of tcp_poll", tasks.within(20000, proc() { return tcp_poll([u], [], 5) }), [[], []])
+    alloc p := process_start(other(["sleep", "20000"]), {})
+    check("a program with a limit", kind_of(proc() { tasks.within(5, proc() { process_wait(p.process, -1) }) }), "TimeoutError")
+    check("it runs on", process_wait(p.process, 0), none)
+    process_stop(p.process, true)
+    check("until it is stopped", tasks.within(20000, proc() { return process_wait(p.process, -1) }) == none, false)
+}
+
+proc test_both_ways() {
+    tasks.group(proc(g) {
+        alloc [a, b] := pair()
+        g.start(proc() { check("all of a large text is sent", tcp_write(a, bytes_repeat(7, 5000000)), 5000000) tcp_finish(a) })
+        g.start(proc() { check("while the same connection reads", take(a, 5), "hello") })
+        alloc n := 0
+        loop true {
+            alloc some := tcp_read(b, 100000)
+            if length(some) == 0 { break }
+            if n == 0 { tcp_write(b, "hello") }
+            n += length(some)
+        }
+        check("and all of it comes", n, 5000000)
+        tcp_close(b)
+    })
+    tasks.group(proc(g) {
+        alloc [a, b] := pair()
+        alloc got := []
+        for i in 0..2 { g.start(proc() { append(got, take(a, 1)) if length(got) == 2 { check("two that read from one", got, ["x", "y"]) } }) }
+        sleep_ms(2)
+        tcp_write(b, "xy")
+    })
+    tasks.group(proc(g) {
+        alloc [a, b] := pair()
+        alloc watched := [a]
+        g.start(proc() { check("a list that is changed meanwhile", tcp_poll(watched, [], 20000), [[a], []]) })
+        sleep_ms(2)
+        list_truncate(watched, 0)
+        for i in 0..100 { append(watched, "text " + i) }
+        list_truncate(watched, 0)
+        tcp_write(b, "x")
+    })
+    tasks.group(proc(g) {
+        alloc a := udp_open("127.0.0.1", 0)
+        alloc b := udp_open("127.0.0.1", 0)
+        g.start(proc() { check("a packet", bytes_to_string(udp_recv(a, 20000)[0]), "packet") })
+        sleep_ms(2)
+        udp_send(b, "packet", "127.0.0.1", port_of(a))
+    })
+}
+
+proc test_names() {
+    check("nobody listens there", kind_of(proc() { tasks.group(proc(g) { return tcp_connect("127.0.0.1", 1) }) }), "NetError.Refused")
+    check("a name", "127.0.0.1" in tasks.group(proc(g) { return dns_lookup("localhost") }), true)
+    tasks.group(proc(g) {
+        alloc l := tcp_listen("127.0.0.1", 0)
+        alloc both := tasks.map([1, 2], proc(i) { return tcp_connect("localhost", port_of(l)) })
+        check("two connections to a name at once", length(both), 2)
+    })
+}
+
+proc test_programs() {
+    alloc order := []
+    tasks.group(proc(g) {
+        g.start(proc() { append(order, process.run(other(["say", "slow", "1000"]), {}).stdout) })
+        g.start(proc() { append(order, process.run(other(["say", "fast", "0"]), {}).stdout) })
+        append(order, "meanwhile")
+    })
+    check("two programs at once", order, ["meanwhile", "fast", "slow"])
+    alloc beats := 0
+    tasks.group(proc(g) {
+        g.start(proc() { loop true { sleep_ms(1) beats += 1 } })
+        alloc p := process_start(other(["sleep", "50"]), {})
+        check("a program is waited for", process_wait(p.process, -1), 0)
+        g.cancel()
+    })
+    check("while the clock goes on", beats > 2, true)
+    tasks.group(proc(g) {
+        alloc p := process_start(other(["sleep", "20"]), {})
+        proc wait() { try { return process_wait(p.process, -1) } except err: ValueError { return "told" } }
+        alloc said := [g.start(wait), g.start(wait)]
+        alloc next := [process_start(other(["sleep", "0"]), {}) for i in 0..3]
+        said := [one.result() for one in said]
+        check("two wait for one program", 0 in said and "told" in said, true)
+        check("and it is not another", [process_wait(one.process, -1) for one in next], [0, 0, 0])
+    })
+    beats := 0
+    tasks.group(proc(g) {
+        g.start(proc() { loop true { sleep_ms(1) beats += 1 } })
+        alloc counted := workers.map([400000, 400004, 400008, 400012], proc(n) { alloc s := 0 for i in 0..n { s += i & 3 } return s })
+        check("work on other processors", counted, [600000, 600006, 600012, 600018])
+        g.cancel()
+    })
+}
+
+# In a copy of the program only the task that has made it goes on.
+proc test_copy() {
+    alloc [a, b] := pair()
+    alloc beats := 0
+    tasks.group(proc(g) {
+        g.start(proc() { loop true { sleep_ms(1) beats += 1 } })
+        g.start(proc() { tcp_read(b, 1) })
+        alloc copy := g.start(proc() {
+            sleep_ms(3)
+            alloc pid := fork()
+            if pid != 0 { return pid }
+            alloc before := beats
+            sleep_ms(20)
+            tasks.group(proc(h) { h.start(proc() { sleep_ms(1) tcp_write(b, f"{beats - before} beats in the copy, ") }) })
+            proc deep(n) { return n == 0 ? 0 : 1 + deep(n - 1) }
+            tcp_write(b, f"{deep(2000)} deep, " + kind_of(proc() { tasks.Channel().receive() }) + ".")
+        })
+        copy.result()
+        check("a copy of one task", take(a, length("0 beats in the copy, 2000 deep, RuntimeError.")), "0 beats in the copy, 2000 deep, RuntimeError.")
+        alloc before := beats
+        sleep_ms(20)
+        check("and the first program goes on as before", beats > before, true)
+        g.cancel()
+    })
+}
+
+if length(args) > 2 and args[-2] == "sleep" { sleep_ms(int(args[-1])) exit(0) }
+if length(args) > 3 and args[-3] == "say" { sleep_ms(int(args[-1])) print(args[-2]) exit(0) }
+if length(args) > 3 and args[-3] == "client" {
+    alloc open := [tcp_connect("127.0.0.1", int(args[-2])) for i in 0..int(args[-1])]
+    exit(length([c for c in open if take(c, 1) == "x"]) == length(open) ? 0 : 1)
+}
+
+test_server()
+test_most()
+test_ending_in_order()
+test_too_many_files()
+test_closing()
+test_giving_up()
+test_both_ways()
+test_names()
+test_programs()
+alloc copies := true            # none through C on Windows, where there is no tcp_pair() either
+if ON_WINDOWS { try { for h in tcp_pair() { tcp_close(h) } } except e { copies := false } }
+if copies { test_copy() }
+emit length(failed) == 0 ? "all passed" : f"{length(failed)} failed: {failed}"
