@@ -183,6 +183,35 @@ Worth a second look:
 - `[["", *names]]` would be a list with one list in it: `*` puts the items of `names` into
   that one, behind the `""`. The names here are the months, made ten letters wide.
 
+## Lines that are no table
+
+Logs, and what other programs print, have a form of their own. A pattern says what a line looks
+like, with parentheses around what you want of it, and [`std/regex`](../std/regex.md) takes the
+line apart:
+
+```omg
+;;;omg
+import "std/regex" as regex
+
+alloc log := ["09:14 GET /start 12 ms", "restarted", "09:17 POST /login 895 ms"]
+
+alloc line := regex.compile("(\\S+) (GET|POST) (\\S+) (\\d+) ms")
+for text in log {
+    alloc m := regex.whole(line, text)
+    if m == none { continue }                   # some other line
+    alloc [at, _, page, ms] := m.groups
+    if int(ms) > 500 { emit f"{page} took {ms} ms at {at}" }
+}
+```
+
+```output
+/login took 895 ms at 09:17
+```
+
+`\S+` is one or more signs without a blank, `\d+` a number, `GET|POST` one or the other.
+Each `\` is written twice in a program. [`examples/access_log.omg`](../../examples/access_log.omg)
+makes a report of the log of a web server that way.
+
 ## Dates
 
 A moment is a number, the milliseconds since the beginning of 1970. That is good for
