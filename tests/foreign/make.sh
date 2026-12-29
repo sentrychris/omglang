@@ -188,6 +188,73 @@ btrfs_disk() {
     awk '$1 == "/home/before" { t = $7 } $1 == "/home/before/inner" { sub($7, t) } { print }' "$here/disks/$name.txt" > "$W/list"
     cp "$W/list" "$here/disks/$name.txt"
 }
+# btrfs_crash NAME SIZE NAMES mkfs.btrfs options: a disk whose last changes are only in its logs, one for
+# each of two subvolumes. What nobody has asked to be safe is not there.
+btrfs_crash() {
+    local name=$1 size=$2 names=$3 began
+    shift 3
+    truncate -s "$size" "$W/$name.img"
+    mkfs.btrfs -q -L "Linux files" "$@" "$W/$name.img"
+    mount -o loop,commit=1000 "$W/$name.img" "$D"
+    began=$(date +%s)
+    (
+        cd "$D"
+        fill "$names"
+        fill_linux
+        btrfs -q subvolume create home
+        mkdir home/ada
+        seq 20000 > home/ada/letters
+        for i in 1 2 3 4 5 6; do echo "$i" > "home/ada/file $i"; done
+        ln home/ada/letters "home/ada/one more name"
+        sync -f .
+        # New ones, and in a new directory.
+        mkdir a/new
+        for i in $(seq 20); do echo "new $i" > "a/new/file $i"; done
+        ln -s "$(printf 'far%.0s' $(seq 100))" a/new/link
+        yes last | head -c 400000 > a/new/last
+        sync a/new
+        sync a/new/last
+        # In the middle, at the end, and less than before.
+        printf middle | dd of=a/numbers bs=1 seek=9000 conv=notrunc status=none
+        sync a/numbers
+        printf end >> many/last
+        sync many/last
+        truncate -s 5000 home/ada/letters
+        fallocate -p -o 0 -l 4096 home/ada/letters
+        sync home/ada/letters
+        # Other names, and none.
+        rm many/*3
+        sync many
+        mv "home/ada/file 1" "home/ada/another name"
+        sync "home/ada/another name"
+        mv "home/ada/file 2" "home/ada/file 3"
+        sync "home/ada/file 3"
+        rm "home/ada/file 4"
+        echo again > "home/ada/file 4"
+        sync "home/ada/file 4"
+        ln "home/ada/file 5" home/five
+        sync "home/ada/file 5"
+        # Nobody has asked for these.
+        echo lost > lost
+        rm "home/ada/file 6"
+        echo more >> tiny
+    )
+    cp "$W/$name.img" "$W/now.img"
+    umount "$D"
+    mv "$W/now.img" "$W/$name.img"
+    btrfs inspect-internal dump-super "$W/$name.img" | grep -q "^log_root[^_]*[1-9]" || { echo "$name: nothing is in the log" >&2; exit 1; }
+    [ $(($(date +%s) - began)) -lt 25 ] || { echo "$name: that took too long" >&2; exit 1; }
+    cp "$W/$name.img" "$W/repaired.img"
+    sleep 2
+    began=$(date +%s)
+    mount -o loop "$W/repaired.img" "$D"
+    finished "$name"
+    # For directories in which Linux has just removed a name it says "now".
+    "$W/foreign_test" list "$W/$name.img" > "$W/ours"
+    awk -v now="${began}000" 'NR == FNR { for (i = 2; $i != "dir" && i < NF; i++); if ($i == "dir") t[substr($0, 1, index($0, " dir "))] = $NF; next }
+        { k = substr($0, 1, index($0, " dir ")); if (k != "" && k in t && $NF + 0 >= now + 0) sub($NF, t[k]); print }' "$W/ours" "$here/disks/$name.txt" > "$W/list"
+    cp "$W/list" "$here/disks/$name.txt"
+}
 # windows NAME SIZE NAMES mkfs.ntfs options
 windows() {
     local name=$1 size=$2 names=$3
@@ -307,7 +374,7 @@ volumes() {
 }
 
 mkdir -p disks
-for name in ${*:-ext4 inline ext2 crash clusters btrfs btrfs-old xfs xfs-crash xfs-old ntfs asleep fat12 fat16 fat32 exfat exfat-4k lvm}; do
+for name in ${*:-ext4 inline ext2 crash clusters btrfs btrfs-old btrfs-crash xfs xfs-crash xfs-old ntfs asleep fat12 fat16 fat32 exfat exfat-4k lvm}; do
     case $name in
         ext4) linux ext4 12M 400 -b 4096 -J size=4 ;;
         inline) linux inline 6M 150 -b 1024 -I 256 -O ^metadata_csum,^has_journal,inline_data,meta_bg,^resize_inode ;;
@@ -316,6 +383,7 @@ for name in ${*:-ext4 inline ext2 crash clusters btrfs btrfs-old xfs xfs-crash x
         clusters) crash clusters 6M -O bigalloc -C 4096 ;;
         btrfs) btrfs_disk btrfs 48M 200 -m single ;;
         btrfs-old) btrfs_disk btrfs-old 48M 60 --mixed --csum xxhash -O ^no-holes,^skinny-metadata,^extref,^free-space-tree ;;
+        btrfs-crash) btrfs_crash btrfs-crash 48M 60 --mixed ;;
         xfs) xfs_disk xfs 32M 400 -d agcount=2 ;;
         xfs-crash) xfs_crash xfs-crash 32M 150 -d agcount=1 -l size=13m -b size=1024 -n size=4096 ;;
         xfs-old) xfs_crash xfs-old 32M 150 -m crc=0,finobt=0 -i size=256 -b size=512 -n size=4096 -d agcount=2 -l version=1,size=4m ;;
