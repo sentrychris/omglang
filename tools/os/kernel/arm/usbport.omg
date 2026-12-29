@@ -1,0 +1,170 @@
+# tools/os/kernel/arm/usbport.omg
+#
+# The handheld's USB-C socket. It charges, and with an adapter for sticks, keyboards and
+# game pads (OTG) it is the other way round: the handheld is the computer and gives power.
+#
+# With an adapter a pin of the chip goes up. Then the parts that carry the bits are switched from
+# the controller for the one direction to those for the other, an EHCI for fast devices with
+# an OHCI for slow ones beside it, and 5 V go out. All of that is as in Linux:
+# phy-sun4i-usb.c with ROCKNIX's 0151-phy-fix-OTG-host-mode.patch, ccu-sun50i-h616.c for the
+# clocks, and sun50i-h700-anbernic-rg35xx-2024.dts with 0152-rg35xx-2024-enable-usb-otg.patch
+# for the pins and the voltage.
+#
+# Until the first adapter is plugged in nothing of this runs, so that it uses no power.
+
+alloc UP_PIN_ID        := 4               # on PIN_I. High: an adapter is there
+alloc UP_PIN_POWER     := 16              # on PIN_I. High: 5 V go out
+
+alloc UP_STATE         := 0x00            # "phy_ctrl"
+alloc UP_TUNE          := 0x10
+alloc UP_ROUTE         := 0x20
+alloc UP_ROUTE_DEVICE  := 1               # to the controller that makes a device of us
+
+alloc UP_ASLEEP        := 0x08            # in UP_TUNE, and in the same place of a "pmu"
+alloc UP_POWER_THERE   := 0x20
+alloc UP_THROUGH       := 0x0701          # in a "pmu": to EHCI and OHCI
+
+alloc UP_ID_FORCED     := 0xC000          # in UP_STATE
+alloc UP_ID_COMPUTER   := 0x8000
+alloc UP_ID_DEVICE     := 0xC000
+alloc UP_POWER_FORCED  := 0x3000          # whether there is power from outside
+alloc UP_POWER_NONE    := 0x2000
+
+alloc port_at          := 0               # the connector's registers, or 0
+alloc port_pmu         := 0
+alloc port_other       := 0               # of the third connector, which leads nowhere here
+alloc port_hosts       := 0               # its controllers have been started
+alloc port_open        := 0               # they have the socket, and power goes out
+alloc port_seen        := 0               # what the pin said the last time
+alloc port_refused     := 0               # it did not work, so not again with this adapter
+
+proc port_init() {
+    pin_use(PIN_I, UP_PIN_ID, PIN_IN)
+    pin_pull_up(PIN_I, UP_PIN_ID)
+    port_at := vmm_map_device(0x05100400, 0x100)
+    port_pmu := vmm_map_device(0x05101800, 0x100)
+    alloc other := vmm_map_device(0x05310800, 0x100)
+    if port_at == 0 or port_pmu == 0 or other == 0 or bus_init() == 0 {
+        port_at := 0
+        return 0
+    }
+    port_other := other
+    return 1
+}
+
+# The clocks, and the parts that carry the bits. The first connector works only when the
+# third one is awake as well.
+proc port_wake() {
+    ccu_open(0xA8C, 0)                          # OHCI
+    ccu_open(0xA8C, 4)                          # EHCI
+    reg_change(ccu_at + 0xA70, 0x03000000, 0x80000000)          # 12 MHz for OHCI
+    reg_change(ccu_at + 0xA78, 0x03000000, 0)
+    reg_change(ccu_at + 0xA70, 0, 0x20000000)
+    reg_change(ccu_at + 0xA70, 0, 0x40000000)
+    reg_change(ccu_at + 0xA78, 0, 0x20000000)
+    reg_change(ccu_at + 0xA78, 0, 0x40000000)
+    udelay(10)
+    reg_change(ccu_at + 0xA8C, 0, 1 << 6)       # only to reach the next register
+    udelay(2)
+    reg_change(port_other + UP_TUNE, UP_ASLEEP, 0)
+    reg_change(ccu_at + 0xA8C, 1 << 6, 0)
+    reg_change(port_pmu + UP_TUNE, UP_ASLEEP, 0)
+    reg_change(port_at + UP_TUNE, UP_ASLEEP, UP_POWER_THERE)
+    reg_change(port_at + UP_STATE, 0, 0x30000)
+    return 0
+}
+
+# 5 V from the battery (BOOST): between 5.0 and 5.2 V, in steps of 64 mV from 4.55 V on. What
+# the chip has by itself is in that range, and stays.
+proc port_power(on) {
+    if on == 0 { pin_put(PIN_I, UP_PIN_POWER, 0) }
+    alloc switches := axp_read(0x19)
+    alloc volts := axp_read(0x1E)
+    if switches < 0 or volts < 0 { return 0 }
+    alloc step := __lsr(volts, 4)
+    if on != 0 and (step < 8 or step > 10) and axp_write(0x1E, (volts & 15) | 0x80) == 0 { return 0 }
+    if axp_write(0x19, on != 0 ? switches | 0x10 : switches & ~0x10) == 0 { return 0 }
+    if on != 0 { pin_put(PIN_I, UP_PIN_POWER, 1) }
+    return 1
+}
+
+proc port_say(what) {
+    ser_puts("[OMG-OS] USB socket: ")
+    ser_puts(what)
+    return ser_nl()
+}
+
+proc port_begin() {
+    if port_hosts == 0 {
+        port_wake()
+        pci_table := kcalloc(PCI_MAX_DEVS * PCI_ENTRY_SIZE)
+        if pci_table == 0 { return 0 }
+        port_record(0, 0x05101000, 0x20)
+        port_record(1, 0x05101400, 0x10)
+    }
+    reg_change(port_at + UP_STATE, UP_ID_FORCED | UP_POWER_FORCED, UP_ID_COMPUTER | UP_POWER_NONE)
+    reg_change(port_pmu, 0, UP_THROUGH)
+    reg_change(port_at + UP_ROUTE, UP_ROUTE_DEVICE, 0)
+    if port_hosts == 0 {
+        port_hosts := 1
+        uo_init()
+        # That a slow device is handed on is not up to what EHCI says it has beside it.
+        alloc hc := xhci_first
+        loop hc != 0 {
+            alloc own := OldHost(__peek64(hc + HC_OWN))
+            if __peek64(hc + HC_KIND) == UO_EHCI { own.small := 1 }
+            hc := __peek64(hc + HC_NEXT)
+        }
+        usb_say_controllers()
+    }
+    if port_power(1) == 0 {
+        port_say("the power chip gives nothing out")
+        return 0
+    }
+    port_open := 1
+    return port_say("gives power, there is an adapter")
+}
+
+proc port_end(why) {
+    port_open := 0
+    port_power(0)
+    reg_change(port_at + UP_STATE, UP_ID_FORCED, UP_ID_DEVICE)
+    reg_change(port_pmu, UP_THROUGH, 0)
+    reg_change(port_at + UP_ROUTE, 0, UP_ROUTE_DEVICE)
+    return port_say(why)
+}
+
+# What a controller on PCI would say about itself.
+proc port_record(dev, regs, progif) {
+    alloc way := kcalloc(256)
+    if way == 0 { return 0 }
+    __poke32(way, 0x06161F3A)
+    __poke32(way + 0x08, (0x0C0300 | progif) << 8)
+    __poke32(way + PCI_REG_BAR0, regs)
+    return pci_record(0, way, 0, dev, 0, 0x06161F3A)
+}
+
+# Four times a second (usb_task). A pin that is just being pulled can say anything, so it has
+# to say the same twice. No power goes out while some comes in.
+proc port_look() {
+    if port_at == 0 { return 0 }
+    alloc there := (pins_get(PIN_I) >> UP_PIN_ID) & 1
+    alloc steady := there == port_seen
+    port_seen := there
+    if steady == 0 { return 0 }
+    if there != 0 and port_open == 0 {
+        if port_refused != 0 or (axp_read(AXP_STATE) & 0x20) != 0 { return 0 }
+        if port_begin() == 0 { port_refused := 1 }
+    } elif there == 0 {
+        port_refused := 0
+        if port_open != 0 { port_end("the adapter is gone") }
+    } elif port_open != 0 and (axp_read(AXP_STATE) & 0x20) != 0 {
+        port_end("gives no power, as some comes in")
+    }
+    return 1
+}
+
+proc usb_round() {
+    port_look()
+    return shared__usb_round()
+}
