@@ -6406,7 +6406,12 @@ static Value omg_builtin_signal_action2(Value name, Value how) {
  * last call, each of them once, however often it came. */
 static Value omg_builtin_signals_seen(void) {
     Value out = omg_list_new();
-#ifndef _WIN32
+#ifdef _WIN32
+    static LONG told = 0;               /* Ctrl-C is the only one that is counted */
+    LONG count = omg_interrupt_count;
+    if (count != told) omg_list_push(out.v.l, omg_str("INT"));
+    told = count;
+#else
     omg_sig_collect();
     for (int sig = 1; sig < OMG_SIGNALS; sig++) {
         if (!omg_sig_came[sig]) continue;

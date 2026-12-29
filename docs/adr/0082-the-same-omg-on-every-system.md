@@ -27,6 +27,7 @@ that can be caught. What that means for what programs can see now:
   is 3, Ctrl-D 4, Ctrl-Z 26, Tab 9 and Backspace 127, and none of them ends or stops the program in raw mode.
   Outside of it Ctrl-C ends the program (or is counted by `interrupted()`), and the end of the input is Ctrl-D, on Windows
   Ctrl-Z and Enter.
+- *Ctrl-C has a name on Windows too*: `signals_seen()` says `"INT"` when `interrupted()` has counted one.
 - *A program in a terminal of its own hears Ctrl-C* also when the one that started it does not. Windows would
   hand that on.
 - *`executable_path()`* is the file at the end of a link on every system, so a program finds what lies

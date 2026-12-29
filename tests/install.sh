@@ -125,7 +125,7 @@ in_windows() {
     out=$(in_run -From "$IN_W/damaged" -NoPath)
     assert_contains "$shell: a damaged archive is refused" "is not what SHA256SUMS says" "$out"
     # While it runs its file cannot be deleted, but another can take its place.
-    "$to/bin/omg.exe" -e 'sleep_ms(20000)' &
+    "$to/bin/omg.exe" -e 'sleep_ms(600000)' &
     local busy=$!
     sleep 1
     out=$(in_run -From "$IN_W/release-9.1.0" -NoPath)
