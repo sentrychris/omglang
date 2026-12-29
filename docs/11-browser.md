@@ -398,7 +398,8 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `selectors.omg` | 440 | Selectors as texts: is one right, how is it written. |
 | `rules.omg` | 500 | A style sheet as a list of rules, and their texts. |
 | `styles.omg`, `sheets.omg` | 1,020 | What scripts can do with these: `element.style`, `document.styleSheets`, rules, `new CSSStyleSheet()`. |
-| `queries.omg` | 400 | Media queries: reading them, whether they hold, how they are written. |
+| `queries.omg` | 410 | Media queries: reading them, whether they hold, how they are written. |
+| `containers.omg` | 160 | Container queries: the same for the box around an element. |
 | `sums.omg` | 610 | `calc()` and the other functions that count, and the units. |
 | `computed.omg` | 630 | What scripts are told about the style of an element. |
 | `moves.omg` | 290 | What `transform` and its relatives do to a box. |
@@ -809,9 +810,11 @@ styles nothing.
 and ranges such as `(400px <= width < 900px)`; `queries.omg`), `@supports`, `@import`
 (with `layer()` and `supports()`), `@namespace`, `@layer`, `@counter-style`, and
 `@property`, whose `syntax` is not checked. `@import` and `@namespace` count
-only at the top of a sheet.
+only at the top of a sheet. `@container` asks how large the box around an element
+is (`containers.omg`), or what a custom property holds there (`style()`): the page is laid
+out, and what is in a container that has another size than before is styled and laid out again.
 
-**Values**: `px`, `em`, `rem`, `ch`, `ex`, `%`, `vw`, `vh`, `pt` and the other
+**Values**: `px`, `em`, `rem`, `ch`, `ex`, `cap`, `lh`, `rlh`, `%`, `vw`, `vh`, `cqw`, `cqh`, `pt` and the other
 absolute units, `calc()` with `min()`, `max()`, `clamp()`, `round()`,
 `sin()`, `sqrt()` and the others that count, for lengths and for plain
 numbers and angles, `var()` with custom properties, `env()` (a window
@@ -1972,9 +1975,8 @@ Chromium's answer beside them.
   `view()`, `animation-range`); a transition to or from `auto`
   (`interpolate-size`) and `overlay` are not there; two pictures as backgrounds change in the middle and do not fade into one another.
   `offset-path` moves nothing.
-- **In CSS**: no `@container` and `@scope`; no `word-spacing`, `tab-size`, `caret-color`, `zoom`, colour or
-  style of a line under text; not the units `lh`, `cap` and `cqw` and their
-  relatives; no perspective; what is scaled up is enlarged as a
+- **In CSS**: no `@scope`; no `word-spacing`, `tab-size`, `caret-color`, `zoom`, colour or
+  style of a line under text; in `@container` no `scroll-state()`; no perspective; what is scaled up is enlarged as a
   picture, letters too; no `border-image`; a background with `fixed` moves with its box; no
   `subgrid`, no text in columns (`column-count`), no vertical writing;
   `scroll-behavior`, `scroll-snap-type` and `scroll-margin` change
