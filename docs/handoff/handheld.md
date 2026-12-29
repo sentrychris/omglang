@@ -1,4 +1,4 @@
-# OMG OS on the Anbernic RG35XXSP: handoff, 2026-12-26
+# OMG OS on the Anbernic RG35XXSP: handoff, 2026-12-29
 
 What is where: [`tools/rg35xxsp/README.md`](../../tools/rg35xxsp/README.md) describes the card,
 the program and the controls, [`tools/os/kernel/arm`](../../tools/os/kernel/arm) is what the
@@ -8,19 +8,20 @@ kernel has of its own on ARM. This page has what those two do not say.
 
 - A card starts the handheld by itself, without Anbernic's system. It has two starts with the
   same program and the same games and saves: a small Linux (the normal one), and OMG OS's own
-  kernel (SELECT held while switching on, or `own=1` in `omgos/choose.txt`).
-- Both have run on **one** real RG35XXSP, the own kernel for ten minutes at a time without a
-  crash. Pokemon Emerald takes 2.73 ms a picture with either, Gold 2.09; there are 16.7. Fast
-  forward with the first good version was 5.6 to 7 times normal speed in Emerald, 10 to 16 in
-  Gold and Red.
+  kernel (SELECT held while switching on, or chosen on the page SYSTEM, which writes
+  `omgos/choose.txt`).
+- Both have run on **one** real RG35XXSP, the own kernel for two hours in the list of games and
+  ten minutes at a time in games, without a crash. Pokemon Emerald takes 2.98 ms a picture,
+  Gold 2.08; there are 16.7. Fast forward is 5.7 times normal speed in Emerald and 9 to 18
+  in Blue and Yellow. In 8 starts from 26 to 29 December one picture came late: the first
+  after the lid had been closed.
 - In the emulated handheld a save was whole at each of 1,247 moments at which the power was cut,
   the card was pulled out and put back in a game, and the own kernel was stopped in several
   ways: the small Linux came each time and wrote down why.
-- The next version is written and tested in the emulated handheld, but has never been on a real
-  one: going back with L2, settings that stay, brightness with MENU and the volume keys, colors
-  of a Game Boy Color for old games, mixing of what flickers, patches and cheats. It needs the
-  newer emulators (`tools/gb/history.omg`, `blend.omg`, `patch.omg`, `cheats.omg`). If
-  `tools/rg35xxsp/omgos_sp.omg` has a proc `back_show`, it is in.
+- Tested in the emulated handheld and not yet seen on the real one: going back with L2,
+  settings that stay, brightness with MENU and the volume keys, colors of a Game Boy Color
+  for old games, mixing of what flickers, patches and cheats, and that it gets dark when
+  nobody presses a button for ten minutes and switches off after ten more.
 
 ## Build the card, and update one
 
@@ -88,11 +89,11 @@ What is saved after that is on the card and whole.
 - The other memory and the other screen, any other H700 handheld, and HDMI.
 - Charging from empty to full: the log covers about a minute, 69 % and 36 to 44 degrees.
 - Hours of playing with the own kernel, which is why it is on trial and not the normal start.
-- The version of the program with the repaired speed, at the time of writing.
+- What the list under "State" says of the version from 29 December.
 
 ## What is missing, in the order that seems best
 
-1. Try the next version on the real one, and read `start-NNN-program.txt` afterwards.
+1. Read `start-NNN-program.txt` of the version from 29 December once it was on the real one.
 2. Sleep with the lid closed. Neither start has it: the screen is dark, the game stands still, and
    it switches off after ten minutes.
 3. Make the own kernel the normal start once it has run for hours.
