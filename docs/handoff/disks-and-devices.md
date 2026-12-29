@@ -217,8 +217,8 @@ out of memory does not use up those retries.
 - Disks of Macs are made by macOS on GitHub: a temporary branch with a workflow that runs
   `tests/foreign/mac.sh` and keeps what it has made (such machines are few, so ask who else needs one). There
   `sudo` asks nothing. Images are attached with
-  `hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage`. Core Storage can only be made by macOS
-  itself; [`core.omg`](../../tests/foreign/core.omg) puts one around any other disk, whole or damaged.
+  `hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage`. macOS 15 cannot make Core Storage
+  any more, nor can a program there make snapshots; [`core.omg`](../../tests/foreign/core.omg) puts a Core Storage around any other disk, whole or damaged.
 - cryptsetup, exfatprogs, dosfstools, mtools, sleuthkit and ntfs-3g judge our disks. Without them
   those checks are skipped.
 
