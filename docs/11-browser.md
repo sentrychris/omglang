@@ -19,8 +19,8 @@ parsers, layout, the reading of TrueType fonts and the drawing of
 their letters, the PNG, JPEG, GIF and WebP decoders, the drawing of SVG,
 and the JavaScript engine with the document it shows to scripts. No library is linked in
 and no program of others is started. `browser` is one executable of about
-33 MB, and `--target windows-x64` gives the same thing for Windows
-from Linux. The source is some 119,000 lines in 143 files, 25,000 of
+35 MB, and `--target windows-x64` gives the same thing for Windows
+from Linux. The source is some 130,000 lines in 157 files, 25,000 of
 them the JavaScript engine.
 
 - [Using it](#using-it)
@@ -153,6 +153,24 @@ over, but not copied.
 For who hears the page with the [screen
 reader](../tools/desktop/reader/README.md), going to a heading of the list
 puts the caret there, and the arrows read on line by line.
+
+## Writing on pages
+
+Some pages can be written on themselves: mails and articles are written in such places
+(`contenteditable`). A click, Tab or the page's script puts the caret there.
+
+| Key | What it does |
+| --- | ------------ |
+| Letters, Enter, Shift+Enter | Write; a new paragraph; a new line in the same one. In a list Enter makes the next point, and in an empty one it ends the list. |
+| Backspace, Delete | Take away the letter before or after, or what is selected; with Ctrl the word. |
+| Arrows, Home, End, PageUp, PageDown | Go, with Shift select, with Ctrl by words and to the beginning and the end. |
+| Ctrl+B, Ctrl+I, Ctrl+U | Bold, slanted, underlined, and back. |
+| Ctrl+Z, Ctrl+Y | Take back, and do it again. |
+| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut and paste: the text alone, without its look. |
+
+Pictures, and parts that cannot be written on inside of one that can, are one thing: a click selects a picture, Backspace takes
+it away. [Input methods](../tools/typing/README.md) work here too. The buttons above such a place belong to the
+page; [for scripts](#writing-for-scripts) it says what they can ask for, and which editors have been tried.
 
 ## Windows
 
@@ -328,7 +346,8 @@ Neither can read the other. The shop does not learn what is typed into the bank'
   a script writes into. What a script does to an object of the other page is done there, by that page's process, and the browser carries it over after it has
   compared the origins ([ADR 63](adr/0063-scripts-reach-into-frames.md)). Nodes can be moved from one page to the other and stay the same objects. Such pages
   take turns, so that no script sees another one half done. A step costs about 0.1 ms: some thousands are fine, millions are not.
-  Editors that work in a frame (CKEditor 4, TinyMCE 5 and 7) start and carry out their commands; typing in them has to wait for `contenteditable`.
+  Editors that work in a frame (CKEditor 4, TinyMCE 5 and 7) start and carry out their commands. [Writing](#writing-on-pages) in a frame goes the
+  same way as on the page itself, but was tried with these editors only outside of a frame.
 - **Cookies and storage**: in the page of another site a frame gets only cookies with `SameSite=None; Secure`, and what it keeps
   is kept for this pair of sites. A site that is in many pages cannot follow somebody through them with its storage. With its cookies it can,
   as in Chromium.
@@ -364,11 +383,12 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `pane.omg`, `confine.omg` | 170 | The page's end of the line, its picture; giving up the rights. |
 | `own.omg` | 40 | The pages of the browser itself, and when something goes wrong. |
 | `reach.omg` | 320 | A page without a mouse: the order of Tab, and where a text stands. |
-| `chosen.omg` | 1,030 | The text of a page as one can select it: which letter is under the mouse, where the words and lines are, what is copied. |
-| `ranges.omg` | 970 | The same for scripts: `Selection` and `Range`. |
+| `chosen.omg` | 1,360 | The text of a page as one can select it: which letter is under the mouse, where the words and lines are, what is copied. |
+| `ranges.omg` | 1,050 | The same for scripts: `Selection` and `Range`. |
+| `writing.omg` | 2,700 | [Writing on a page](#writing-for-scripts): what keys, pastes and `execCommand()` do to the document, and how it is undone. |
 | `typed.omg` | 270 | What a key does in a field. |
 | `aloud.omg` | 440 | A page in words, for the [screen reader](../tools/desktop/reader/README.md): what each thing is called and what it is; the list of headings. |
-| `compose.omg` | 95 | Chinese, Japanese and Korean from the keyboard, and emoji by their names, by the [input methods](../tools/typing/README.md) of the desktop. |
+| `compose.omg` | 125 | Chinese, Japanese and Korean from the keyboard, and emoji by their names, by the [input methods](../tools/typing/README.md) of the desktop. |
 | `url.omg` | 660 | Addresses: taking them apart, resolving a relative one, changing a part, percent escapes. |
 | `hosts.omg` | 570 | The names and numbers of servers, each written in one way: letters of all alphabets, IPv4, IPv6. |
 | `letters.omg`, `letter_tables.omg` | 340 | What is known about the letters of all alphabets: normal forms, marks, which way they run; the tables, from Unicode 17 (generated by `mkletters.omg`). |
@@ -1479,8 +1499,7 @@ What the user has selected is there as `getSelection()`, with ranges
 changes, and in a field as `selectionStart` and `selectionEnd`; scripts can
 select, and hear of it (`selectstart`, `selectionchange`, `select`). Of
 what is typed and pasted they hear before (`beforeinput`, `copy`, `cut`,
-`paste`), and can do something else instead. There is no
-`contenteditable`.
+`paste`), and can do something else instead.
 
 The browser does one thing at a time. A request a script makes with
 `fetch` or `XMLHttpRequest` is carried out when the script has
@@ -1490,6 +1509,38 @@ out again before the next thing that needs the layout (drawing, a
 click, a script asking for a size), not after every change: only the
 styles of the changed elements and what is below them are worked out
 again.
+
+### Writing, for scripts
+
+A part of the page with `contenteditable` can be [written on](#writing-on-pages). `writing.omg` knows nothing of keys and windows: it gets a place, which is a node and an offset, and a
+command. It sees the document as paragraphs with characters and
+pictures, whatever elements stand around these, changes it through five procs that write down how each
+change is undone, and lets the same code serve keys, pastes and `document.execCommand()`.
+
+- **Commands**: `insertText`, `insertHTML`, `insertParagraph`, `insertLineBreak`, `insertImage`, `insertHorizontalRule`,
+  the lists, `delete`, `forwardDelete`, `bold` and its relatives, `foreColor`, `backColor`, `hiliteColor`, `fontName`, `fontSize`,
+  `subscript`, `superscript`, `createLink`, `unlink`, `removeFormat`, `formatBlock`, `indent`, `outdent`, `justify...`, `undo`, `redo`, `selectAll`, `styleWithCSS`,
+  `defaultParagraphSeparator`; `queryCommandState()`, `queryCommandValue()` and the others of this family say how it stands at the caret.
+- **Events**: `beforeinput` with `inputType`, `data` and `getTargetRanges()` before each change, and nothing happens when a script says no;
+  `input` after it. Text from an input method comes with `compositionstart`, `compositionupdate`
+  and `compositionend`, and is in the document while it is still being chosen.
+- **What a page may do meanwhile**: anything. When a script changes the document in the middle of a change, takes away what is
+  written on, or calls `execCommand()` from inside of one, the rest is left out or refused; it is never done to a node that is gone.
+- **Safety**: pasted text goes in as text. `insertHTML` is a script's own HTML and may bring along what it likes, as `innerHTML` may.
+
+The outcome is meant to be Chromium's, to the last `<br>`. On purpose it is another one here in these cases:
+
+- A list takes the place of the paragraph that it is made from, where Chromium puts it inside; a list in a list stands in the point before
+  it; what leaves a list becomes a `<div>`. `formatBlock` makes one block of each line, also in a list.
+- `outdent` keeps the `<p>`. A block that is bold by itself stays so when its text gets another look.
+- Backspace behind a table selects it first. Up and Down go to the cell above and below, and from behind a table into it.
+- Links are never put into links. An empty `<div>` around others is not taken away.
+- Spaces and new lines that nobody can see go away where one writes; new lines in kept text (`pre`) become `<br>`.
+
+**Editors.** CKEditor 4.22, TinyMCE 5.10 and TinyMCE 7.6 were loaded in both browsers, directly on the page, and
+the same 26 keys pressed: text, Enter, bold, slanted, selecting, erasing and taking back. What the editors gave out
+after every key was the same for CKEditor; TinyMCE once has two `<em>` side by side here where it has one there. CKEditor 4
+asks for the name of the browser and refuses to start under ours; for this test the page gave it Chromium's.
 
 ### Drawing on a `<canvas>`
 
@@ -1906,6 +1957,10 @@ Chromium's answer beside them.
   was taken out are empty; elsewhere they live on. "Back" does not undo what was
   followed inside of a frame. Ctrl+F, the list of headings and the caret of F7 are for the page around only.
   A frame that is turned shows upright, one that is enlarged is less sharp, and `filter` does not change it.
+- **On pages that can be written on**: `document.designMode` stays "off". Text is copied and pasted without its look. `contenteditable="plaintext-only"` takes Ctrl+B all the same, and
+  makes paragraphs where Chromium makes lines. Text that an input method has not finished is not underlined. A new look for
+  a thousand separate pieces of text at once takes two seconds, and longer when they stand in many elements inside of one another.
+  Spelling is not looked at.
 - **AVIF pictures.** Animated GIFs and WebPs stand still. `sizes="auto"` counts
   as not said, and the posters of videos are not shown. No video or
   sound.
