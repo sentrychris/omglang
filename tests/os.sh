@@ -1164,6 +1164,35 @@ else
         "all is as it should be" "$(tail -n 3 <<< "$fuse_out")"
 fi
 
+# === The Network ============================================================
+section "OMG-OS: the network and strangers"
+
+# The kernel's own code for the network, without a card. What the settings of /proc/sys have
+# to do with other things is left out.
+kernel_net() {
+    cat tests/raw/lib.omg
+    sed -n '/^# === String & Number Utilities/,/^# === Kernel Command Line/p' tools/os/kernel/hal.omg
+    sed '/^# === The Files/,$d' tools/os/kernel/text.omg
+    sed -e '/knob_one("unix\//,/knob_add("kernel\/domainname"/d' -e '/^# The setting that the file is about/,$d' tools/os/kernel/sysctl.omg
+    for file in checksum ifaces routes routes6 rules net ip sockets counters icmp rawip bpf packet packet_ring ip6 nd \
+        groups frag tcp tcp_memory tcp_cookie tcp_loss tcp_rate tcp_pace tcp_speed tcp_bbr tcp_info tcp_urgent \
+        tcp_stamps dns dhcp netcfg firewall; do
+        cat "tools/os/kernel/$file.omg"
+    done
+    sed -n '/^alloc fenced /,/^# === Memory ===/p' tests/os/around.omg
+    cat tests/os/net_around.omg tests/os/net.omg
+}
+kernel_net > "$OS_W/net.omg"
+net_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/net.omg" "$OS_W/net" 2>&1)
+if [ "$(file_magic "$OS_W/net")" != 7f454c46 ]; then
+    fail "tests/os/net.omg builds" "$net_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/net.omg builds (not run here)"
+else
+    net_out=$("$OS_W/net" 2>&1)
+    assert_contains "what packets of a stranger could once do they cannot any more" "ok what was possible once" "$net_out"
+fi
+
 # === Custom --kernel Mode ====================================================
 section "OMG-OS: Custom --kernel mode"
 
