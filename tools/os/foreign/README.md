@@ -49,6 +49,7 @@ DISK can be a file with a partition in it. It runs on Linux too, with FUSE.
 | **APFS that is encrypted** | A volume that a Mac has encrypted on a stick or an external disk, or with FileVault on a built-in one without a chip for that. The password of any of its users opens it, or its recovery key. If others on the disk are not encrypted, an empty password shows those alone |
 | **Older states of an APFS** | macOS keeps some of the last day (snapshots), and the backups of Time Machine since 2020 are nothing else. On a disk of Time Machine they are in the directory `Time Machine`, one for each backup, named after its time. On others they are in `/.snapshots`, which no list shows, because whoever copies all of a disk does not want its files thirty times: `ls /media/NAME/.snapshots`. A note says so |
 | **HFS+** | What Macs had from 1998 until 2017, and what is still on many of their older disks, on most of Time Machine's from before 2020, and in disk images. "Mac OS Extended", with and without a journal, with large and small letters the same or not. What the journal says has to be done after a crash is done in memory. Files with several names, also directories with several, as Time Machine makes them, and what macOS has compressed. There are no checksums on such a disk: damage is only seen when something makes no sense |
+| **What Macs encrypted before APFS** | FileVault 2 and Core Storage, of 2011 to 2017: sticks, external disks and those of Time Machine. The password opens them. Of a disk that the Mac itself starts from, what opens it is on another partition ("Recovery HD"), and that is not supported |
 | **LVM** | Volumes that lie on this disk, in one or many pieces. If only one has files, they are shown, otherwise each is a directory. A note names those that it cannot read |
 | **NTFS** | Clusters of 512 bytes to 2 MiB, sectors of 512 to 4096, files in many pieces, compressed files, files with holes, several names of one file, symbolic links, junctions, and the links of Linux in Windows (WSL) |
 | **A Windows that is only asleep** | That is what "Shut down" does since Windows 8. The files are shown, with a note, because the latest changes are only in the memory that Windows has saved |
@@ -115,7 +116,7 @@ What cannot be done there: pipes, sockets and devices, changing the mode of a fi
 | [`ntfs_bits.omg`](ntfs_bits.omg), [`ntfs_tree.omg`](ntfs_tree.omg), [`ntfs_rights.omg`](ntfs_rights.omg) | Which clusters are free, the sorted names of directories, and who may do what with a new file |
 | [`ext4_write.omg`](ext4_write.omg) | Changes ext4 and the older two. What it stands on: [`ext4_space.omg`](ext4_space.omg) (what is in use, and how changes get to the disk), [`ext4_files.omg`](ext4_files.omg), [`ext4_dirs.omg`](ext4_dirs.omg), [`ext4_log.omg`](ext4_log.omg) (the journal), [`ext4_hash.omg`](ext4_hash.omg) (how names in large directories are sorted) |
 | [`fat.omg`](fat.omg) | Reads FAT and exFAT |
-| [`bitlocker.omg`](bitlocker.omg), [`luks.omg`](luks.omg), [`lvm.omg`](lvm.omg) | Make a disk out of what is inside of one. The first and the last can also write |
+| [`bitlocker.omg`](bitlocker.omg), [`luks.omg`](luks.omg), [`corestorage.omg`](corestorage.omg), [`lvm.omg`](lvm.omg) | Make a disk out of what is inside of one. The first and the last can also write |
 | [`open.omg`](open.omg) | Finds out what is on a disk, and what is in that, and asks for a key |
 | [`disk.omg`](disk.omg) | Reads pieces of a disk, never beyond its end, and keeps the last ones. Numbers and checksums |
 
@@ -175,4 +176,4 @@ None of these came from a computer that somebody works with.
 - XFS with its log or its files on a second disk. On one that was made with `mkfs.xfs -n version=ci` large and small letters are the same for Linux, but here names are only found as they are written.
 - Writing to APFS. A Fusion drive, whose files are on two disks. Backups that Time Machine has made on another computer or a NAS: those are in a disk image there (`.sparsebundle`).
 - The built-in disk of a Mac with a T2 chip or with a processor of Apple: the chip encrypts it with a key that never leaves it. No other computer can read that.
-- Writing to HFS+. Volumes of Core Storage, with which macOS encrypted disks (FileVault 2) and joined two into a Fusion drive before there was APFS. The HFS that Macs had until 1998.
+- Writing to HFS+. Core Storage on a disk that a Mac starts from when that is encrypted (FileVault 2), on two disks (Fusion), or with several volumes. The HFS that Macs had until 1998.
