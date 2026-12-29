@@ -814,7 +814,7 @@ every module, with its parameters, their types and one sentence. Each module has
 - `errors` (the kind and the words of an error that a program holds)
 - `time` (dates and zones; a moment is an Int, the milliseconds of `time_ms()`)
 - `json`, `csv`, `toml`, `url`, `crypto`
-- `ui` (programs with windows), `workers` (the same work on all processors), `ffi` (libraries in C)
+- `ui` (programs with windows), `tasks` (waiting for many things at once), `workers` (the same work on all processors), `ffi` (libraries in C)
 
 These pages are made from the comments in `std/`
 ([how](../../tools/doc/README.md)). A new proc needs a comment there, and no line here.
@@ -1102,7 +1102,7 @@ file_close(home)
 | `process_kill(pid, force)` | the same for any process, by its number, or for the process group g with `-g` (not on Windows). `true`, or `false` when there is no such process; one that this user may not end: ProcessError.Denied |
 | `process_event(p, ms)`, `process_signal(pid, name)`, `signal_action(name[, how])`, `signals_seen()`, `terminal_group([group])` | [signals and job control](#signals-and-job-control) |
 | `user_ids()` | `{uid, gid, groups}` this program runs as (the effective ones); SystemError.Unsupported on Windows |
-| `fork()` | Unix fork: 0 in the copy, its number in the program. On Windows the program starts itself anew and takes over the memory, which takes as long as starting a program; ProcessError.Unsupported there after `ffi_open` or `ffi_alloc`, and through C. One process too many: ProcessError.Limit |
+| `fork()`, `fork(keep)` | Unix fork: 0 in the copy, its number in the program. With a list of handles only these of the sockets and pipes are open in the copy; the others are closed there, so that a connection still ends when the program closes it. In a task (`std/tasks`) only that one goes on in the copy, which ends with it. On Windows the program starts itself anew and takes over the memory, which takes as long as starting a program; ProcessError.Unsupported there after `ffi_open` or `ffi_alloc`, and through C. One process too many: ProcessError.Limit |
 | `pty_spawn(argv)`, `pty_read(h)`, `pty_write(h, s)`, `pty_resize(h, rows, cols)`, `pty_close(h)` | pseudo-terminals (not in JS; on Windows from 10 1809 on, and what is read is the screen in Windows' words, not the bytes the program wrote). `pty_read` gives `""` when there is nothing new and `false` at the end; `pty_write` how much was taken, 0 when the program takes no more for now. `pty_resize` also takes every terminal that `terminal_size` does. `tcp_poll`, `tcp_read` (`[]` at the end), `tcp_write` and `tcp_close` take the handle too. With a directory, an environment or a size: `process_start` with `pty`. On macOS a program does not end before what it wrote there has been read, or the terminal is closed: read to the end, then `process_wait` |
 | `terminal_size(t)` | `[rows, columns]` of a terminal: the one behind stdin (0), stdout (1) or stderr (2), one from `pty`, or a path such as `"/dev/tty"`; `none` when it is no terminal |
 | `terminal_settings(t)` | its settings as the system has them (`man termios`), `{input, output, control, local, chars}`: four Ints with a bit for each setting, and the keys with a meaning as a byte list; `none` when it is no terminal. The bits differ between Linux and macOS |
@@ -1114,7 +1114,7 @@ file_close(home)
 | `random_bytes(n)` | `n` unpredictable bytes from the system, as a byte list |
 | `call_builtin(name, args)` | call a builtin by name with a list of up to 5 arguments |
 
-The builtins `co_make`, `co_run`, `co_fail`, `co_value`, `co_rest` and `co_wait` are for the standard
+The builtins `co_make`, `co_run`, `co_fail`, `co_value`, `co_rest`, `co_wait` and `co_ready` are for the standard
 library only ([decision 76](../adr/0076-tasks.md)): they may change with any version.
 
 #### Signals and job control

@@ -27,6 +27,7 @@
 #include <signal.h>
 #include <termios.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <time.h>
 #include <netdb.h>
 #include <dlfcn.h>
@@ -416,13 +417,77 @@ FN(clock_gettime) { USED; return ret(clock_gettime(clock_of(a), (struct timespec
 FN(clock_settime) { USED; return ret((clock_of(a), errno = EPERM, -1)); }
 FN(nanosleep) { USED; return ret(nanosleep((struct timespec *)a, (struct timespec *)b)); }
 FN(poll) { USED; return ret(poll((struct pollfd *)a, (nfds_t)(uint32_t)b, (int)c)); }
+
+/* kqueue by epoll. A descriptor there has one registration for reading and one for writing, here
+ * one for both. The copy that fork() makes does not have the kqueue. */
+struct mac_kevent {
+    uintptr_t ident;
+    int16_t filter;
+    uint16_t flags;
+    uint32_t fflags;
+    intptr_t data;
+    void *udata;
+};
+#define KQ_FILES 65536
+static int kq_only = -1;
+static unsigned char kq_has[KQ_FILES];
+FN(kqueue) {
+    USED;
+    if (kq_only >= 0) stop("a second kqueue");
+    memset(kq_has, 0, sizeof kq_has);
+    return ret(kq_only = epoll_create1(0));
+}
+FN(kevent) {
+    USED;
+    if ((int)a != kq_only) return ret((errno = EBADF, -1));
+    if ((int)c == 1 && (int)e == 0) {
+        struct mac_kevent *k = (void *)b;
+        if (k->flags != 0x21) stop("kevent with flags %x", k->flags); /* EV_ADD | EV_CLEAR */
+        if (k->filter != -1 && k->filter != -2) stop("kevent with filter %d", k->filter);
+        if (k->fflags || k->data) stop("kevent with fflags or data");
+        if (k->ident >= KQ_FILES) return ret((errno = EBADF, -1));
+        unsigned what = k->filter == -1 ? EPOLLIN | EPOLLRDHUP : EPOLLOUT;
+        struct epoll_event x = {what | EPOLLET, {.u64 = k->ident}};
+        if (epoll_ctl(kq_only, EPOLL_CTL_ADD, (int)k->ident, &x) == 0) {
+            kq_has[k->ident] = -k->filter;
+            return ret(0);
+        }
+        if (errno != EEXIST) return ret(-1);
+        kq_has[k->ident] |= -k->filter;
+        x.events = (kq_has[k->ident] & 1 ? EPOLLIN | EPOLLRDHUP : 0) | (kq_has[k->ident] & 2 ? EPOLLOUT : 0) | EPOLLET;
+        return ret(epoll_ctl(kq_only, EPOLL_CTL_MOD, (int)k->ident, &x));
+    }
+    if ((int)c != 0 || (int)e < 2) stop("kevent with %d changes and room for %d", (int)c, (int)e);
+    struct timespec *t = (void *)f;
+    struct mac_kevent *out = (void *)d;
+    struct epoll_event got[64];
+    int most = (int)e / 2 < 64 ? (int)e / 2 : 64, m = 0;
+    int n = epoll_wait(kq_only, got, most, t ? (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1);
+    if (n < 0) return ret(-1);
+    for (int i = 0; i < n; i++) {
+        int fd = (int)got[i].data.u64, over = (got[i].events & (EPOLLHUP | EPOLLERR)) != 0;
+        if ((kq_has[fd] & 1) && (over || (got[i].events & (EPOLLIN | EPOLLRDHUP))))
+            out[m++] = (struct mac_kevent){fd, -1, 0x21 | (over || (got[i].events & EPOLLRDHUP) ? 0x8000 : 0), 0, 0, NULL};
+        if ((kq_has[fd] & 2) && (over || (got[i].events & EPOLLOUT)))
+            out[m++] = (struct mac_kevent){fd, -2, 0x21 | (over ? 0x8000 : 0), 0, 0, NULL};
+    }
+    return ret(m);
+}
 FN(getentropy) { USED; if (b > 256) return ret((errno = EIO, -1)); return ret(getentropy((void *)a, b)); }
 
 /* --- processes --- */
 FN(getpid) { USED; return ret(getpid()); }
 FN(_exit) { USED; _exit((int)a); }
 FN(exit) { USED; exit((int)a); }
-FN(fork) { USED; return ret(fork()); }
+FN(fork) {
+    USED;
+    pid_t pid = fork();
+    if (pid == 0 && kq_only >= 0) {
+        close(kq_only);
+        kq_only = -1;
+    }
+    return ret(pid);
+}
 FN(execve) { USED; return ret(execve((char *)a, (char **)b, (char **)c)); }
 static int status_to_mac(int s) {
     if (s == 0xFFFF) return M_SIGCONT << 8 | 0x7F;
@@ -817,7 +882,7 @@ static const struct { const char *name; L (*fn)(A);
                 T(closedir) T(mkdirat) T(mkfifo) T(unlinkat) T(renameat) T(linkat) T(symlinkat) T(readlinkat)
                     T(fchmod) T(fchmodat) T(fchown) T(fchownat) T(utimensat) T(getcwd) T(chdir) T(fchdir) T(realpath)
                         T(_NSGetExecutablePath) T(tcgetattr) T(tcsetattr) T(ioctl) T(grantpt) T(unlockpt) T(ptsname)
-                            T(if_nametoindex) T(clock_gettime) T(clock_settime) T(nanosleep) T(poll) T(getentropy)
+                            T(if_nametoindex) T(clock_gettime) T(clock_settime) T(nanosleep) T(poll) T(kqueue) T(kevent) T(getentropy)
                                 T(getpid) T(_exit) T(exit) T(fork) T(execve) T(wait4) T(waitid) T(kill) T(setpgid)
                                     T(getpgid) T(setsid) T(getuid) T(geteuid) T(getegid) T(setuid) T(setgid)
                                         T(getgroups) T(setgroups) T(getpriority) T(setpriority) T(getrlimit)
