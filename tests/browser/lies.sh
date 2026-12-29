@@ -27,8 +27,15 @@ else
     assert_contains "on Windows nobody claims that a page is locked in" "the page is not locked in" "$br_locked"
 fi
 assert_eq "nor does the browser get it a file" "$(cat $BR_LIES/files.expected)" "$(br_lies http://one.test/page/lies/files.html)"
+# (one that opens a file which is there: Windows has no /etc/passwd)
+br_c=/etc/passwd
+if [ -n "$OMG_WINDOWS" ]; then
+    br_c=/$BR_W/passwd
+    echo "nobody's" > "$BR_W/passwd"
+fi
+sed "s|/etc/passwd|$br_c|" $BR_LIES/files.html > "$BR_W/files.html"
 assert_eq "... not even a page that is one, when it is not a picture or the like" "$(sed 's/ 0 error pages from .*/ 0 error this file is nothing that a page is made of {} []/
-    /^data/s/this file .* of {/scripts have no way to the files of this computer {/' $BR_LIES/files.expected)" "$(br_lies $BR_LIES/files.html)"
+    /^data/s/this file .* of {/scripts have no way to the files of this computer {/' $BR_LIES/files.expected)" "$(br_lies "$BR_W/files.html" | sed "s|$br_c|/etc/passwd|")"
 curl -s -m 5 "$BR_AT/heard" > /dev/null 2>&1
 assert_eq "it hears nothing from another site that this does not want, and cannot ask as somebody else" "$(cat $BR_LIES/others.expected)" "$(br_lies http://one.test/page/lies/others.html)"
 assert_eq "it cannot call itself another site, and leads only where a link could" "$(cat $BR_LIES/moves.expected)" "$(br_lies http://one.test/page/lies/moves.html)"
