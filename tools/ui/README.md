@@ -73,6 +73,7 @@ same as when the user chooses.
 | --- | --- |
 | `Button(text, fn)` | nothing. `primary` (Enter pushes it), `danger`, `flat`, `icon`, `icon_size`, `upright` (the icon stands above the text) |
 | `Check(text, on, fn)`, `Switch(text, on, fn)` | whether it is on |
+| `Toggle(text, on, fn)` | the same, as a button of a tool bar that stays down while it is on |
 | `Radio(name, options, at, fn)`, `Choice(name, options, at, fn)` | the number of the one chosen, from 0. `set_options(texts)` of a radio gives them other words. A `Choice` with `enter_opens: false` leaves Enter to the button in colour |
 | `Slider(name, low, high, at, fn)` | the value. `step`, `shows` (value to text) |
 | `Field(name, text, fn)` | the field; `text()`, `set_text(s)`. `hint`, `icon`, `limit`, `secret`, `readonly`, `set_bad(s)` (what is wrong with the text, "" for nothing), `on_enter` |
@@ -93,6 +94,12 @@ proc: `message(win, title, text, kind)`,
 `confirm(win, title, text, yes, danger, fn)`,
 `prompt(win, title, name, start, yes, fn)`, and
 `dialog(win, title, widget, buttons, on_cancel)` for anything else.
+
+Colours: `choose_color(win, [x, y, w, h], now, none_text, fn)` opens a
+table of them beside that place, with a way to any other one. They are
+numbers like `0xD9302C`, and -1 is none, which can be chosen when
+`none_text` says what that means ("Automatic"). Each has a name for those
+who do not see it: `colors.name_of(c)`.
 
 Files: `open_file(win, options, fn)`, `save_file(win, options, fn)` and
 `choose_folder(win, options, fn)` give `fn` a path. The options are a
@@ -370,6 +377,7 @@ again. [`drag.omg`](drag.omg) says the rest.
 | [`drag.omg`](drag.omg), [`xdnd.omg`](xdnd.omg) | what is dragged from one widget to another, and from one program to another |
 | [`menus.omg`](menus.omg), [`dialogs.omg`](dialogs.omg) | menus, choices, dialogs |
 | [`files.omg`](files.omg) | a table that shows a folder; asking for a file |
+| [`colors.omg`](colors.omg) | asking for a colour |
 | [`screen.omg`](screen.omg), [`xwindow.omg`](xwindow.omg) | where a window is shown: in one of the runtime, or on an X server |
 | [`gallery/`](gallery/gallery.omg) | everything in one window |
 
