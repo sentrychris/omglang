@@ -54,6 +54,8 @@ bad_program "unterminated string"       'emit "abc\n'                 "Untermina
 bad_program "int literal out of range"  'emit 9223372036854775808\n'  "Invalid integer literal"
 bad_program "non-ASCII identifier"      'alloc caf\xc3\xa9 := 1\n'    "Unexpected character"
 bad_program "duplicate top-level alloc" 'alloc x := 1\nalloc x := 2\n' "already declared"
+bad_program "two parameters of one name" 'proc f(a, b, a) { return a }\n' "Two parameters are called 'a'"
+bad_program "the same in a nested proc"   'proc f() { return proc(x: Int, x := 2) { return x } }\n' "Two parameters are called 'x'"
 # Elements need commas.
 bad_program "list without commas"       'emit [1 2 3]\n'              "Expected ']'"
 bad_program "dict without commas"       'emit {a: 1 b: 2}\n'          "Expected '}'"
