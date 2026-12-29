@@ -19,6 +19,7 @@ frames-talk|scripts of pages in frames find one another and talk, as in Chromium
 frames-load|frames load when they should, and say so
 frames-lead|links, forms and scripts lead frames and the page around them
 frames-rules|what the rules of a page, of its frames and of servers allow in frames
+frames-draw|pictures, their pixels and matrices go to a page of another site and back, as in Chromium
 EOF
 assert_eq "... and the same while memory is collected at every chance" "$(cat "$BR_W/frames-talk.txt" | sort)" \
     "$(br_frames frames-talk --collect-always > /dev/null; sort "$BR_W/frames-talk.txt")"
