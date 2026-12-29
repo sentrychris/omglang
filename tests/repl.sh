@@ -225,6 +225,24 @@ proc more() { return 3 }
 emit later()
 quit')"
 
+# So does an interface, until it is typed again.
+assert_eq "an interface holds on later lines" "true false true
+true
+false
+Traceback (most recent call last):
+  File \"<repl>\", line 1, column 7, in <top-level>
+TypeError: s must be Shape, not Dog, which has no 'size'" \
+    "$(run_repl 'interface Shape { alloc legs: Int }
+type Some := Shape | None
+class Dog { alloc legs := 4 }
+alloc dog := Dog()
+emit "" + (dog is Shape) + " " + (5 is Shape) + " " + (none is Some)
+dog is Some
+interface Shape { alloc size: Int }
+dog is Shape
+alloc s: Shape := dog
+quit')"
+
 # Compile errors don't kill the REPL either.
 assert_contains "syntax error keeps REPL alive" "ok" \
     "$(run_repl 'this is not valid OMG

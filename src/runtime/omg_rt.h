@@ -3689,6 +3689,18 @@ static int omg_is_below(OmgDict *up, OmgDict *c) {
 
 /* Is the value of this type? The bits of `kinds` are the numbers of type_of(), 256 is
  * a list of bytes, 512 what can be called and is no proc. */
+/* Has the dict all these names, itself or as methods? */
+static int omg_has_all(OmgDict *d, const OmgList *names) {
+    for (int i = 0; i < names->len; i++) {
+        if (names->items[i].tag != OMG_STR) return 0;
+        const OmgStr *s = names->items[i].v.s;
+        uint64_t h = omg_str_hash_n(s->data, s->len);
+        if (omg_dict_find_nh(d, s->data, s->len, h) < 0 && !omg_method_of(d, s->data, s->len, h)) return 0;
+    }
+    return 1;
+}
+
+/* In `classes` stand classes, and for an interface a list with the names that it asks for. */
 static int omg_fits(Value v, int64_t kinds, const OmgList *classes) {
     static const unsigned char kind[] = {
         [OMG_NONE] = 0, [OMG_BOOL] = 1, [OMG_INT] = 2, [OMG_FLOAT] = 3, [OMG_STR] = 4,
@@ -3701,12 +3713,40 @@ static int omg_fits(Value v, int64_t kinds, const OmgList *classes) {
         if (omg_dict_find_nh(v.v.d, "__call__", 8, OMG_HASH_CALL) >= 0 || omg_method_of(v.v.d, "__call__", 8, OMG_HASH_CALL)) return 1;
         if (omg_dict_find_n(v.v.d, "__omg_class__", 13) >= 0) return 1;
     }
-    for (int i = 0; i < classes->len; i++) {
-        if (classes->items[i].tag != OMG_DICT) continue;
-        OmgDict *c = classes->items[i].v.d;
-        if (omg_is_below(omg_dict_in(v.v.d, "__class__"), c)) return 1;
+    for (int i = 0; classes && i < classes->len; i++) {
+        Value c = classes->items[i];
+        if (c.tag == OMG_DICT ? omg_is_below(omg_dict_in(v.v.d, "__class__"), c.v.d) : c.tag == OMG_LIST && omg_has_all(v.v.d, c.v.l)) return 1;
     }
     return 0;
+}
+
+/* What stands where a class has to: 0, or an error if it is none. */
+static int omg_need_class(Value c) {
+    if (c.tag == OMG_DICT) {
+        int i = omg_dict_find_n(c.v.d, "__omg_class__", 13);
+        if (i >= 0 && c.v.d->entries[i].val.tag == OMG_BOOL && c.v.d->entries[i].val.v.b) return 0;
+    }
+    omg_panic("TypeError", "is operator right-hand side must be a class");
+    return 0;
+}
+
+/* Is v of a type? `classes` is a class, a list, or none. With 1024 in `kinds` this is
+ * `v is classes`, which needs a class there whatever v is. */
+static Value omg_builtin_omg_fits(Value v, Value kinds, Value classes) {
+    Value r;
+    r.tag = OMG_BOOL;
+    int is = (kinds.v.i & 1024) != 0;
+    if (classes.tag == OMG_LIST) {
+        r.v.b = omg_fits(v, kinds.v.i, classes.v.l);
+        for (int i = 0; !r.v.b && v.tag == OMG_DICT && i < classes.v.l->len; i++) {
+            if (classes.v.l->items[i].tag != OMG_LIST) omg_need_class(classes.v.l->items[i]);
+        }
+        return r;
+    }
+    if (!is && omg_fits(v, kinds.v.i, NULL)) r.v.b = 1;
+    else if (classes.tag == OMG_DICT && v.tag == OMG_DICT && omg_is_below(omg_dict_in(v.v.d, "__class__"), classes.v.d)) r.v.b = 1;
+    else r.v.b = is || classes.tag != OMG_NONE ? omg_need_class(classes) : 0;
+    return r;
 }
 
 /* The text of what this value does not fit, or NULL. */
@@ -14719,6 +14759,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "co_fail") == 0) return omg_builtin_co_fail(a[0], a[1]);
     }
     if (argc == 3) {
+        if (strcmp(n, "_omg_fits") == 0) return omg_builtin_omg_fits(a[0], a[1], a[2]);
         if (strcmp(n, "pty_resize") == 0) return omg_builtin_pty_resize(a[0], a[1], a[2]);
         if (strcmp(n, "tcp_write") == 0)  return omg_builtin_tcp_write3(a[0], a[1], a[2]);
         if (strcmp(n, "tcp_connect") == 0) return omg_builtin_tcp_connect3(a[0], a[1], a[2]);
