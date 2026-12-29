@@ -2,76 +2,100 @@
 W=$1 OUT=$2 here=$(cd "$(dirname "$0")" && pwd)
 set -x
 attach() { hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$1" | head -1 | awk '{print $1}'; }
+drop() { hdiutil detach "$1" || { sleep 2; hdiutil detach -force "$1"; }; }
+list() { sudo "$W/ft" tree "$1" > "$OUT/$2.txt" 2> "$OUT/$2.err"; wc -l "$OUT/$2.txt"; }
+save() { gzip -9 -n < "$W/$1.img" > "$OUT/$1.img.gz"; }
+quiet() { sudo mkdir -p .fseventsd; sudo touch .fseventsd/no_log; }
+# small enough for the repository
 fill() {
-    mkdir -p a/b/c "with space" many
-    echo hello > a/hello.txt
-    seq 6000 > a/numbers
-    ln a/numbers a/b/linked
-    : > a/empty
-    echo x > "größe.txt"; echo y > "漢字"; echo z > "😀 smile"; echo q > "with space/a file"
+    mkdir -p a/b/c "with space" many packed
+    echo hello > a/hello.txt; seq 6000 > a/numbers; ln a/numbers a/b/linked; : > a/empty
+    echo x > "größe.txt"; echo y > "漢字"; echo z > "😀 smile"; echo q > "with space/a file"; echo c > "a:colon"
     echo long > "$(printf 'n%.0s' $(seq 255))"
-    for i in $(seq 400); do echo "$i" > "many/file $i"; done
-    ln -s a/hello.txt link
-    ln -s "$(printf 'far/%.0s' $(seq 250))" far
-    mkfile -n 9m a/hole; echo middle | dd of=a/hole bs=1 seek=5000000 conv=notrunc
-    cp -c a/numbers a/clone; echo changed | dd of=a/clone bs=1 seek=9000 conv=notrunc
-    xattr -w test value a/hello.txt
+    for i in $(seq 150); do echo "$i" > "many/file $i"; done
+    ln -s a/hello.txt link; ln -s "$(printf 'far/%.0s' $(seq 250))" far
+    mkfile -n 3m a/hole; echo middle | dd of=a/hole bs=1 seek=2000000 conv=notrunc
+    cp -c a/numbers a/clone || cp a/numbers a/clone; echo changed | dd of=a/clone bs=1 seek=9000 conv=notrunc
+    xattr -w test value a/hello.txt; xattr -w large "$(seq 3000)" a/hello.txt
     chmod 640 a/hello.txt; chmod 4755 a/numbers; chflags hidden a/empty
-    mkfifo pipe; sudo mknod device b 7 9; sudo chown 501:12 a/empty
-    mkdir packed; seq 40000 > packed/big; seq 300 > packed/small; head -c 200000 /dev/urandom > packed/noise
+    mkfifo pipe; sudo mknod device b 1 3; sudo chown 501:12 a/empty
+    seq 40000 > packed/big; seq 300 > packed/small; { head -c 5000 /dev/urandom; } > packed/noise
     for i in big small noise; do ditto --hfsCompression packed/$i packed/zlib-$i; done
     for k in 3 7 9 11; do cp packed/small packed/$k-small; "$W/pack" $k packed/$k-small; done
     for k in 8 10 12; do for i in big small noise; do cp packed/$i packed/$k-$i; "$W/pack" $k packed/$k-$i; done; done
     for i in packed/*; do cmp "$i" packed/$(echo "$i" | sed 's/.*-//; s/.*\///'); done
-    ls -lO packed; xattr -l packed/* | cut -c1-120 | head -60
-    touch -t 196901020304.05 a/b/c; touch -t 210001020304.05 a/b/linked
+    ls -lO packed
+    python3 - <<'END'
+import os
+# files in many pieces: each grows a little in turn, and what is between them goes
+f=[open("pieces%d"%i,"wb") for i in range(3)]
+for k in range(40):
+    for i in range(3): f[i].write(b"%d %d\n"%(i,k)*700); f[i].flush(); os.fsync(f[i].fileno())
+    with open("between%d"%k,"wb") as b: b.write(b"b"*5000); b.flush(); os.fsync(b.fileno())
+for k in range(0,40,2): os.unlink("between%d"%k)
+END
+    touch -t 196901020304.05 a/b/c; touch -t 203901020304.05 a/hello.txt; touch -t 210001020304.05 a/b/linked
 }
-list() { "$W/ft" tree "$1" > "$OUT/$2.txt" 2> "$OUT/$2.err"; wc -l "$OUT/$2.txt"; }
-save() { gzip -9 < "$W/$1.img" > "$OUT/$1.img.gz"; }
+part() { diskutil apfs list | grep -o "disk[0-9]*s1" | tail -1; }
 # one NAME SIZE newfs options: a container that is all of the disk
 one() {
-    local name=$1 size=$2 dev vol; shift 2
+    local name=$1 size=$2 dev vol i; shift 2
     mkfile -n "$size" "$W/$name.img"; dev=$(attach "$W/$name.img")
     newfs_apfs "$@" "$dev" || return 1
-    sleep 2; diskutil list
-    vol=$(diskutil apfs list | grep -o "disk[0-9]*s1" | tail -1)
-    mkdir -p "$W/m"; sudo mount_apfs "/dev/$vol" "$W/m" || diskutil mount -mountPoint "$W/m" "$vol"
-    mount | tail -2; sudo chown "$(id -u)" "$W/m"
-    (cd "$W/m" && eval "$work"); [ -n "$crash" ] && sleep $((RANDOM % 4)) || sync
-    [ -z "$crash" ] || { cp "$W/$name.img" "$W/$name-crash.img"; }
-    list "$W/m" "$name"; sudo umount "$W/m" || diskutil unmount force "$W/m"; hdiutil detach "$dev" || hdiutil detach -force "$dev"
-    save "$name"
+    sleep 2; vol=$(part); mkdir -p "$W/m"; sudo mount_apfs "/dev/$vol" "$W/m"; mount | tail -1; sudo chown "$(id -u)" "$W/m"
+    (cd "$W/m" && quiet)
+    if [ -n "$crash" ]; then
+        (cd "$W/m" && eval "$work") & for i in 1 2 3; do sleep 2; cp -c "$W/$name.img" "$W/$name-crash$i.img"; done; wait $!
+    else (cd "$W/m" && eval "$work"); fi
+    sync; list "$W/m" "$name"; sudo umount "$W/m" || diskutil unmount force "$W/m"; drop "$dev"; save "$name"
     [ -n "$crash" ] || return 0
-    # What a Mac makes of the copy that was taken while it was in use
-    save "$name-crash"; dev=$(attach "$W/$name-crash.img"); sleep 2; vol=$(diskutil apfs list | grep -o "disk[0-9]*s1" | tail -1)
-    sudo mount_apfs -o rdonly "/dev/$vol" "$W/m"; list "$W/m" "$name-crash"; sudo umount "$W/m"; hdiutil detach "$dev" || hdiutil detach -force "$dev"
+    for i in 1 2 3; do
+        save "$name-crash$i"; dev=$(attach "$W/$name-crash$i.img"); sleep 1; vol=$(part)
+        sudo mount_apfs -o rdonly "/dev/$vol" "$W/m" && { list "$W/m" "$name-crash$i"; sudo umount "$W/m"; }; drop "$dev"
+    done
+}
+# old NAME SIZE newfs_hfs options: the same with HFS+
+old() {
+    local name=$1 size=$2 dev i; shift 2
+    mkfile -n "$size" "$W/$name.img"; dev=$(attach "$W/$name.img"); newfs_hfs "$@" "$dev" || return 1
+    mkdir -p "$W/m"; sudo mount_hfs "$dev" "$W/m"; mount | tail -1; sudo chown "$(id -u)" "$W/m"; (cd "$W/m" && quiet)
+    if [ -n "$crash" ]; then
+        (cd "$W/m" && eval "$work") & for i in 1 2 3 4 5 6; do sleep 1.3; cp -c "$W/$name.img" "$W/$name-crash$i.img"; done; wait $!
+    else (cd "$W/m" && eval "$work"); fi
+    sync; list "$W/m" "$name"; sudo umount "$W/m" || diskutil unmount force "$W/m"; drop "$dev"; save "$name"
+    [ -n "$crash" ] || return 0
+    for i in 1 2 3 4 5 6; do
+        save "$name-crash$i"; dev=$(attach "$W/$name-crash$i.img")
+        sudo mount_hfs "$dev" "$W/m" && { list "$W/m" "$name-crash$i"; sudo umount "$W/m"; }; drop "$dev"
+    done
+}
+links() {
+    fill; mkdir -p backup/first/files/deep backup/second; echo one > backup/first/files/one; echo two > backup/first/files/deep/two
+    sudo "$W/hln" backup/first/files backup/second/files; "$W/hln" backup/first/files backup/second/files; ls -laiR backup
 }
 crash= work=fill
-one plain 60m -v "Mac files"
-one sensitive 60m -e -v Sensitive
-one large-blocks 100m -b 16384 -v Large
+one mac 40m -v "Mac files"
+one mac-exact 60m -e -b 16384 -v "Exact files"
+work=links; old hfs 40m -J 512k -v "Old Mac"
+work=links; old hfsx 40m -s -b 512 -v "Old exact"
 crash=1
-for s in 1 2 3 4 5 6; do work="python3 $here/play.py $s 600 ."; one "random$s" 80m -v "Random $s"; done
+for s in 1 2 3 4; do work="python3 $here/play.py $s 900 ."; one "random$s" 90m -v "Random $s"; done
+n=0; for o in "-J 512k" "-J 1m -s" "-J 8m -b 1024" "-J 512k -b 8192"; do n=$((n+1)); work="python3 $here/play.py $n 900 ."; old "oldrandom$n" 90m $o -v "Old $n"; done
 crash=
 # several volumes, one of them encrypted, as Disk Utility makes them
-mkfile -n 200m "$W/several.img"; dev=$(attach "$W/several.img"); diskutil partitionDisk "$dev" GPT APFS One 100%
+mkfile -n 1600m "$W/several.img"; dev=$(attach "$W/several.img"); diskutil partitionDisk "$dev" GPT APFS One 100%
 sleep 2; c=$(diskutil list "$dev" | grep -o "Container disk[0-9]*" | awk '{print $2}'); diskutil apfs list
-diskutil apfs addVolume "$c" APFS Two; diskutil apfs addVolume "$c" APFSX Secret -passphrase "größe 1"; diskutil apfs list
-for v in One Two Secret; do (cd "/Volumes/$v" && if [ $v = Two ]; then python3 "$here/play.py" 9 200 .; else fill; fi); sync; list "/Volumes/$v" "several-$v"; done
-diskutil apfs listCryptoUsers "$c"; diskutil apfs listUsers "$c"; hdiutil detach "$dev" || hdiutil detach -force "$dev"; save several
-# HFS+
-mkfile -n 60m "$W/hfs.img"; dev=$(attach "$W/hfs.img"); newfs_hfs -J 1m -v "Old Mac" "$dev"; mkdir -p "$W/m"; sudo mount_hfs "$dev" "$W/m"; sudo chown "$(id -u)" "$W/m"
-(cd "$W/m" && fill); sync; list "$W/m" hfs; cp "$W/hfs.img" "$W/hfs-open.img"; sudo umount "$W/m"; hdiutil detach "$dev"; save hfs; save hfs-open
-# what the system itself has: only to compare, not to keep
-work='mkdir s; for f in /usr/bin/perl /usr/share/dict/words /bin/ls /usr/lib/zsh /System/Library/Fonts/Helvetica.ttc "/System/Library/Fonts/Supplemental/Arial.ttf" /usr/share/man/man1/zshall.1 /usr/bin/log; do ditto "$f" "s/$(basename "$f")"; done; ls -lRO s | head -80'
-one system 150m -v System
-sudo ls -lO /usr/bin | grep -c compressed; man newfs_apfs | cat | head -80
+diskutil apfs addVolume "$c" APFS Two; diskutil apfs addVolume "$c" APFSX Secret -passphrase "größe 1" -passphraseHint "how large"; diskutil apfs list
+for v in One Two Secret; do sudo diskutil enableOwnership "/Volumes/$v"; (cd "/Volumes/$v" && quiet; if [ $v = Two ]; then python3 "$here/play.py" 9 120 .; else fill; fi); sync; list "/Volumes/$v" "several-$v"; done > "$OUT/several.log" 2>&1
+diskutil apfs listCryptoUsers "$c"; diskutil unmountDisk "$dev"; diskutil unmountDisk force "$c"; drop "$dev"; save several
 
 # the disk of this Mac itself, read by us beside what it says: only counts and names are kept
 csrutil status; diskutil apfs list
 store=$(diskutil info -plist / | plutil -extract APFSPhysicalStores.0.APFSPhysicalStore raw -)
 size=$(diskutil info -plist "$store" | plutil -extract Size raw -)
+data=$(diskutil info -plist /System/Volumes/Data | plutil -extract VolumeName raw -)
+name=$(diskutil info -plist / | plutil -extract VolumeName raw -)
 sudo "$W/system" volumes "/dev/$store" "$size"
-for what in "/bin" "/usr/bin" "/usr/lib" "/sbin" "/System/Library/Fonts" "/System/Library/CoreServices"; do sudo "$W/system" compare "/dev/$store" "$size" "$(diskutil info -plist / | plutil -extract VolumeName raw -)" "$what" "" ; done
-sudo "$W/system" compare "/dev/$store" "$size" "$(diskutil info -plist /System/Volumes/Data | plutil -extract VolumeName raw -)" "/usr/local" /System/Volumes/Data
-sudo "$W/system" compare "/dev/$store" "$size" "$(diskutil info -plist /System/Volumes/Data | plutil -extract VolumeName raw -)" "/Applications" /System/Volumes/Data
+sudo "$W/system" probe "/dev/$store" "$size" "$name"
+for what in /bin /usr/bin /usr/lib /sbin /System/Library/Fonts /System/Library/CoreServices /usr/share; do sudo "$W/system" compare "/dev/$store" "$size" "$name" "$what" "" ; done
+for what in /usr/local /Applications /Library /Users; do sudo "$W/system" compare "/dev/$store" "$size" "$data" "$what" /System/Volumes/Data; done
