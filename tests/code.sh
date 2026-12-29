@@ -47,6 +47,7 @@ co_test() {
         runs) what="building, running and terminals" ;;
         steps) what="breakpoints, steps, variables and errors in the debugger" ;;
         commits) what="commits, branches and what has changed" ;;
+        losses) what="nothing is lost, and no folder starts a program" ;;
         looks) what="small windows, large letters, dark, from right to left" ;;
         random) what="a user who does things at random" words=(random "${OMG_TEST_SEED:-1}" "$CO_STEPS") ;;
     esac
@@ -86,11 +87,11 @@ else
     ln -s "$(cd "$(dirname "$OMG_NATIVE")" && pwd)/$(basename "$OMG_NATIVE")" "$CO_P/omg"
     side_by_side co_builds omg-code code_test git omg-lsp omg-debug omg-pkg omg-trace
     CO_STEPS=400
-    CO_TESTS=(steps random words runs commits shelves looks parts)
+    CO_TESTS=(steps random words runs commits losses shelves looks parts)
     printf ';;;omg\nemit 1\n' > "$CO_W/first/first.omg"
     if [[ "$("$CO_P/omg-debug" -c go "$CO_W/first/first.omg" 2>&1 < /dev/null)" == *"the system does not let this user"* ]]; then
         echo "  (without the debugger: no program may hold another one here)"
-        CO_TESTS=(words runs commits shelves looks parts)
+        CO_TESTS=(words runs commits losses shelves looks parts)
     fi
     side_by_side co_test "${CO_TESTS[@]}"
     with_display co_window
