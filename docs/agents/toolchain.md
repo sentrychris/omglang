@@ -32,7 +32,7 @@ starts another program (`cc`).
 | `omg f.omgb` | `run_omgb` |
 | `omg -e` / `--eval` | `run_source_text(code, "<eval>", args)` |
 | `omg --fmt [--check]` | `fmt_files` → `fmt_source` (4-space brace/bracket/paren-aware formatter; `--check` exits 1 if any file differs) |
-| `omg --test [--only TEXT] [--all] [path...]` | `run_tests` → `test_collect_files` finds the `*_test.omg` files, `test_names` their procs `test_*`. A file that has some runs in a process of its own through `omg -e` and `test_program`, a few lines that call `run` of `std/test`; any other file runs as it is and counts as one test |
+| `omg --test [--only TEXT] [--all] [path...]` | `run_tests` → `test_collect_files` finds the `*_test.omg` files, `test_names` their procs `test_*`. A file that has some runs in a process of its own through `omg -e` and `test_program`, a few lines that call `run` of `std/test`; any other file runs as it is and counts as one test. `--cover`: [below](#srccoveromg-which-statements-ran) |
 | REPL | `run_repl`, `repl_compile_and_run` (globals persist: `compile_source_with_globals`) |
 | `--compile` | `compile_only` |
 | `--check` | `check_only` → `cc.check_file` (static undefined-name and static-module export/arity checks), then `flow.check_all` |
@@ -74,6 +74,14 @@ runtime's globals or allocate. `watch` in the first process adds up what
 arrives and prints `report`. Every proc has a frame, and so do the slow
 halves of the stubs in `gen_stubs`: a new stub that calls something needs
 one too, or the proc it was called from is missing from the stack.
+
+## `src/cover.omg`: which statements ran
+
+`omg --cover` starts itself again as `omg --covered BASE file...`, and `omg --test --cover` does with each test. That
+process calls `cc.cover_into(BASE.ran, std)` before it compiles. The parser notes the place of each statement it reads
+(`noted`), and `cc_cover`, called by `compile_stmt`, puts `if __omg_ran_left[N] { __omg_ran(N) }` in front of each of
+them, in bytecode; `cc_make_cover` makes the proc, which writes N to the file, and the list. The table of places goes to `BASE.points`. The first
+process adds both up (`add`) and prints `report`. See [decision 100](../adr/0100-which-statements-ran.md).
 
 ## `src/compiler.omg`: source to bytecode
 
