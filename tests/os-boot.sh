@@ -2221,11 +2221,12 @@ nowrite; 1, 1 2 0 0 40; 0=5,1,2,0,0,40 nowrite
 nothing; none, 1 0 0 0 0; 0=5,1,0,0,0,0 empty1 empty2
 noread; 1, *; 0=5,1,2,0,0,40 noread
 menu; 2, 1 2 0 0 40; 0=5,1,2,0,0,40 menu
+menu1; 2, 1 2 1 0 40; 0=5,1,2,1,0,40 menu
 EOS
 cp "$OSB_W/choose/table" "$OSB_W/choose/all"
 for osb_how in bios ${osb_ovmf:+uefi large}; do
     # Only what reads or writes something else is tried with large sectors.
-    [ "$osb_how" != large ] || grep '^\(second\|hurt\|trial\|gone\|nowrite\|noread\|menu\);' "$OSB_W/choose/all" > "$OSB_W/choose/table"
+    [ "$osb_how" != large ] || grep '^\(second\|hurt\|trial\|gone\|nowrite\|noread\|menu\|menu1\);' "$OSB_W/choose/all" > "$OSB_W/choose/table"
     for osb_half in 0 1; do
         awk -v half="$osb_half" 'NR % 2 == half' "$OSB_W/choose/table" > "$OSB_W/choose/$osb_half"
         while IFS=';' read -r osb_name _ osb_words <&3; do
@@ -2242,6 +2243,9 @@ for osb_how in bios ${osb_ovmf:+uefi large}; do
             fail "$osb_how, $osb_name:$osb_want" "$osb_got $(osb_tail "$OSB_W/choose-$osb_how-$osb_name.log")"
         fi
     done < "$OSB_W/choose/table"
+    # The menu marks what starts when nobody asks: the new one, until it has been tried.
+    assert_eq "$osb_how: the menu says which one starts by itself" "2 1" \
+        "$(for osb_name in menu menu1; do tr -d '\r' < "$OSB_W/choose-$osb_how-$osb_name.log" | sed -n 's/^  \([12]\)  .*, starts by itself$/\1/p'; done | xargs)"
 done
 }
 

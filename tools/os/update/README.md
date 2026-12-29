@@ -12,7 +12,7 @@ In the desktop, open the file in the file manager, or "Updates" in the launcher.
 
 ```
 $ admin omg-update new.update
-OMG OS, 2026-12-25, made 2026-12-25, signed by mine
+OMG OS 2026-12-25 14:30, made 2026-12-25, signed by mine
 Reading 10% 20% ... 100%
 Removing
 Copying 10% 20% ... 100%
@@ -34,6 +34,14 @@ Restart whenever it suits. Files in `/home` and `/etc` are the same for both sys
 `--older` allows an update that is older than the running system, and `--wait SECONDS` changes how long a new system has to prove itself (300 without it, at least 60).
 
 **To choose by hand** which system starts, hold a key, the space bar for example, while the computer starts: a menu shows both, and 1 or 2 starts one of them this once.
+
+```
+Press 1 or 2 to start this system once:
+  1  OMG OS 2026-12-25 14:30
+  2  OMG OS 2026-12-29 10:05, starts by itself
+```
+
+A system is named after the day and the time (UTC) at which it was made. The menu belongs to the disk and not to the system, and only a repair replaces it: a disk that was installed before 2026-12-29 does not say which one starts by itself until then.
 
 **A system proves itself** when every service that came with it (`/usr/lib/services`) has run for 20 seconds, or has ended as it should. The service `update` looks at that, once a second. The desktop only counts as running while somebody can use it: the login screen, or the desktop of whoever is logged in, has been there for five seconds without ending (`/run/login/up`). A service that you added yourself in `/etc/services` does not count: it may have been broken before.
 

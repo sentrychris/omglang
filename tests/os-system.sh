@@ -43,7 +43,7 @@ cat > "$OSS_W/small.toml" <<'EOF'
 [files]
 "etc/readme" = "tools/init/README.md"
 EOF
-oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list "$OSS_W/small.toml" --size 24 \
+oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list "$OSS_W/small.toml" --size 24 --when 1798535220 \
     --add tests/unix/files.sh=extra "$OSS_W/small" 2>&1)
 assert_eq "a disk is built from a list" "0" "$?"
 assert_eq "it is as large as it should be" "$((24 * 1048576))" "$(wc -c < "$OSS_W/small.img" | tr -d ' ')"
@@ -52,6 +52,9 @@ for path in bin/one tools/init tools/service etc/readme extra usr/lib/os-release
     oss_image get "$OSS_W/small.img" "$path" "$OSS_W/got" > /dev/null 2>&1 || echo "$path is missing"
 done > "$OSS_W/missing"
 assert_eq "everything from the list is on it" "" "$(cat "$OSS_W/missing")"
+# The menu of an installed disk has room for a name of 23 bytes (tools/os/update/slots.omg).
+oss_image get "$OSS_W/small.img" usr/lib/os-release "$OSS_W/got" > /dev/null 2>&1
+assert_eq "it is named after the minute in which it was made" "PRETTY_NAME=\"OMG OS 2026-12-29 09:07\"" "$(grep PRETTY_NAME "$OSS_W/got")"
 assert_contains "links too" "two -> one" "$(oss_image ls "$OSS_W/small.img" bin 2>&1)"
 
 echo 'emit (' > "$OSS_W/bad.omg"

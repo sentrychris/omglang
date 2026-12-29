@@ -25,7 +25,7 @@ On a disk that has something else on it there is one more question: whether OMG 
 
 A stick that was plugged in while the system runs is in use, because its files are in `/media`. `umount` it first. The disk needs room for the system twice, because an [update](../update/README.md) goes beside it, and about 150 MB more. `--name`, `--zone`, `--password` with `--keyboard`, and `--plain` answer the others in advance. Nothing answers the last one: there is no option that erases a disk without asking. The program `Install OMG OS` in the desktop asks the same in a [window](../../apps/installer/README.md). `--list` shows the disks and ends.
 
-What is copied is `/bin` and `/usr`, the directories that are the system's, and all of it belongs to root. Files that people made stay where they are, so do the example programs of the small image. `/etc/hostname`, `/etc/timezone` and `/etc/localtime` keep the answers. There is no question about people: a system that was just installed asks who uses it when it starts for the first time.
+What is copied is `/bin` and `/usr`, the directories that are the system's, and all of it belongs to root. Files that people made stay where they are, so do the example programs of the small image. `/etc/hostname`, `/etc/timezone` and `/etc/localtime` keep the answers. The login screen begins with the keyboard that was chosen for the password of the disk, and without one with the keyboard in use here (`--keyboard` names another): a password that somebody makes up there is typed on the keys that they see. There is no question about people: a system that was just installed asks who uses it when it starts for the first time.
 
 ## Beside another system
 
@@ -67,6 +67,8 @@ To get rid of OMG OS again, delete its three partitions with the tools of the ot
 
 It refuses a disk whose files are damaged, because a repair would write to them, and one that something else has been put on since: other partitions, or another filesystem over its beginning. It cannot bring back files. The EFI partition is made anew unless it is exactly as the installer left it, so files that somebody else put there are lost.
 
+A repair also puts OMG OS on the [list of the firmware](../firmware/README.md) again, in front of the others, as installing does. Some computers start nothing from a built-in disk that is not on it, and other systems like to put themselves first. For how many seconds the others are shown stays as it was. A disk that can be pulled out is not put there.
+
 ## On Linux, macOS and Windows
 
 There it makes an image, for a virtual machine or to be written to a disk later:
@@ -76,7 +78,7 @@ bin/omg --build tools/os/install/install.omg omg-install
 ./omg-install --from omgos.img --image disk.img --size 4G
 ```
 
-With `--beside` it goes into the free space of an image that is there and keeps the rest. With `--password FILE` the files in it are encrypted, with the first line of FILE for a password, which is typed on an American keyboard unless `--keyboard` names another one. The file takes up only what is in it, not all of its size. A file that is there already is only written to after `erase disk.img`, and never when it is the one that is installed from.
+With `--beside` it goes into the free space of an image that is there and keeps the rest. With `--password FILE` the files in it are encrypted, with the first line of FILE for a password, which is typed on an American keyboard unless `--keyboard` names another one. The login screen begins with that one, too. The file takes up only what is in it, not all of its size. A file that is there already is only written to after `erase disk.img`, and never when it is the one that is installed from.
 
 ## What keeps other disks safe
 
