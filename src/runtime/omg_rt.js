@@ -2904,11 +2904,11 @@ function omg_type_of(v) {
 }
 
 // A type that is written in the program: v has to be of one of the kinds,
-// which are bits with the numbers of type_of.
+// which are bits with the numbers of type_of. 256 is a byte list.
 const _omg_kinds = ['None', 'Bool', 'Int', 'Float', 'String', 'List', 'Dict', 'Proc'];
 function omg_expect(v, kinds, what) {
     const kind = omg_type_of(v);
-    if (((kinds >> kind) & 1) === 0) omg_panic('TypeError', what + ', not ' + _omg_kinds[kind]);
+    if (((kinds >> kind) & 1) === 0 && !((kinds & 256) !== 0 && v instanceof OmgBytes)) omg_panic('TypeError', what + ', not ' + _omg_kinds[kind]);
     return v;
 }
 

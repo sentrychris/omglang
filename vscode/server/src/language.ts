@@ -457,6 +457,7 @@ export const TYPE_OTHER_NAMES: Record<string, string> = {
     float: 'Float', double: 'Float', Double: 'Float',
     str: 'String', string: 'String', Str: 'String', Text: 'String',
     list: 'List', array: 'List', Array: 'List',
+    bytes: 'Bytes', bytearray: 'Bytes', ByteArray: 'Bytes',
     dict: 'Dict', map: 'Dict', Map: 'Dict',
     func: 'Proc', Function: 'Proc', any: 'Any'
 };

@@ -72,7 +72,7 @@ const AUG_OPS: Partial<Record<TokKind, string>> = {
 type R<T> = [T, number];
 
 /** The names of the kinds of value in a type. Any other name is a class. */
-export const TYPE_KINDS = ['None', 'Bool', 'Int', 'Float', 'String', 'List', 'Dict', 'Proc', 'Any'];
+export const TYPE_KINDS = ['None', 'Bool', 'Int', 'Float', 'String', 'List', 'Bytes', 'Dict', 'Proc', 'Any'];
 
 export function parse(lex: LexResult): ParseResult {
     const res = runParser(lex.tokens, 'program');
