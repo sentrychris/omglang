@@ -74,6 +74,7 @@ replaced it.
 | [75](0075-types-for-whole-programs.md) | Types for whole programs: names, procs, fields, interfaces, type parameters | accepted; names, procs, patterns and `for` are built |
 | [77](0077-one-style-for-the-library.md) | One style for the standard library | accepted |
 | [78](0078-databases.md) | Databases: SQLite through its own library, PostgreSQL by its protocol | accepted; SQLite is built, tested on Linux |
+| [79](0079-the-network-in-the-library.md) | HTTP, TLS, WebSockets and compression are in the standard library | accepted |
 | [85](0085-defer.md) | `defer` does something when the block ends, whichever way | accepted; built, tested |
 | [90](0090-a-place-is-a-line-and-a-column.md) | A place is a line and a column in one number, and each instruction has the place of what fails in it | accepted; built |
 | [93](0093-kinds-of-errors-have-parts.md) | A kind of error can have parts, and errors of the system say what they are | accepted; the compiler has it, the runtimes follow |
