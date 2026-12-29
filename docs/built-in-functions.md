@@ -301,7 +301,7 @@ them.
 | `stdin_read_key()` | the next byte that a key has sent, or `false` if none was pressed. It does not wait |
 | `terminal_size(t)` | `[rows, columns]` of the terminal behind stdin (0), stdout (1) or stderr (2), or `none` when it is no terminal |
 | `terminal_settings(t)`, `terminal_settings(t, changes)` | how it treats keys and output, as the system has it (Unix) |
-| `pty_spawn(argv)`, `pty_read(p)`, `pty_write(p, text)`, `pty_resize(p, rows, columns)`, `pty_close(p)` | a program in a terminal of its own, as in a terminal window (not on Windows; [more](03-language-tour.md#starting-programs)) |
+| `pty_spawn(argv)`, `pty_read(p)`, `pty_write(p, text)`, `pty_resize(p, rows, columns)`, `pty_close(p)` | a program in a terminal of its own, as in a terminal window ([more](03-language-tour.md#starting-programs)) |
 
 `examples/games/` has games that use the first two.
 
