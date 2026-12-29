@@ -11,7 +11,7 @@ git config --global core.autocrlf false
 git config --global commit.gpgsign false
 mkdir -p "$PKG_W/git"
 "$OMG_NATIVE" --build tests/pkg/gitserver.omg "$PKG_W/bin/gitserver" > /dev/null 2>&1
-"$PKG_W/bin/gitserver" $GIT_PORT "$(in_path "$PKG_W/git" 2>/dev/null || echo "$PKG_W/git")" > "$PKG_W/gitserver.log" 2>&1 &
+"$PKG_W/bin/gitserver" $GIT_PORT "$PKG_W/git" > "$PKG_W/gitserver.log" 2>&1 &
 PKG_GIT=$!
 trap 'kill $PKG_SERVER $PKG_GIT 2>/dev/null' EXIT
 at_git=http://127.0.0.1:$GIT_PORT

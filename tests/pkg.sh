@@ -517,6 +517,19 @@ pkg w/app add colors --from web
 pkg w/app publish ../../src
 bad "nor published" "app cannot be built"
 
+# --- what was published once ------------------------------------------------
+
+# tests/pkg/site was made on 2026-12-29, and its key was thrown away. What is
+# in it has to be readable for good, whatever is added to the format.
+sample_key=RWQt4JW7D6teljO3rDYRwrpK9KYCND96c2VYyePsaxExESNk0idWafuJ
+pkg w/net source add sample "$REPO_ROOT/tests/pkg/site" --key $sample_key
+good "a list of 2026" "sample is known now: 2 packages, as of 2026-12-29T19:23:34Z"
+pkg w/net install wheels --from sample
+good "its packages can still be installed" "wheels 2.0.0 is installed: wheels"
+same "and work" "$("$PKG_BIN/wheels" four | tr -d '\r')" "(oooo)"
+pkg w/net uninstall wheels
+pkg w/net source remove sample
+
 # --- Git repositories --------------------------------------------------------
 
 if command -v git >/dev/null 2>&1; then

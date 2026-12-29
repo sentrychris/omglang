@@ -18,7 +18,7 @@ index() {
 
 as keeper
 some_commit=$(printf 'ab%.0s' $(seq 20))
-out=$(cd "$PKG_W" && "$OMG_NATIVE" "$(in_path "$REPO_ROOT" 2>/dev/null || echo "$REPO_ROOT")/tools/pkg/index.omg" new list public ada/omg-packages --toolchain $some_commit 2>&1); rc=$?
+out=$(cd "$PKG_W" && "$OMG_NATIVE" "$REPO_ROOT/tools/pkg/index.omg" new list public ada/omg-packages --toolchain $some_commit 2>&1); rc=$?
 out=$(printf '%s' "$out" | tr -d '\r')
 good "the files for a list" "is ready. The key of the list is"
 same "are all there" "$(cd "$PKG_W/list" && find . -type f | sort | tr '\n' ' ')" "./.gitattributes ./.github/workflows/check.yml ./.github/workflows/publish.yml ./README.md ./list.toml ./releases/.gitkeep ./site/key.pub ./site/signer.signed "
@@ -122,7 +122,7 @@ pkg git/evil publish
 bad "a package of somebody else" "was signed with another key than yours"
 # So Mallory writes the file by hand, with keys and a list of their own.
 as keeper
-(cd "$PKG_W" && "$OMG_NATIVE" "$(in_path "$REPO_ROOT" 2>/dev/null || echo "$REPO_ROOT")/tools/pkg/index.omg" new list2 empty mallory/list --toolchain $some_commit > /dev/null 2>&1)
+(cd "$PKG_W" && "$OMG_NATIVE" "$REPO_ROOT/tools/pkg/index.omg" new list2 empty mallory/list --toolchain $some_commit > /dev/null 2>&1)
 index sign list2 site2 --key "$XDG_CONFIG_HOME/omg/keys/empty-signer-1.sec"
 as mallory
 pkg w/net source add empty ../../site2 --key "$(sed -n 2p "$PKG_W/list2/site/key.pub" | tr -d '\r')"
@@ -159,8 +159,8 @@ good "a second package, which needs the first" "belongs into public"
 as mallory
 cat > "$PKG_W/forge.omg" <<X
 ;;;omg
-import "$(in_path "$REPO_ROOT" 2>/dev/null || echo "$REPO_ROOT")/tools/pkg/author.omg" as author
-import "$(in_path "$REPO_ROOT" 2>/dev/null || echo "$REPO_ROOT")/tools/pkg/signify.omg" as signify
+import "$REPO_ROOT/tools/pkg/author.omg" as author
+import "$REPO_ROOT/tools/pkg/signify.omg" as signify
 alloc h := file_open(args[1], "r")
 alloc x := author.read(file_read(h), "it")
 file_close(h)
