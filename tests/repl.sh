@@ -255,6 +255,16 @@ proc count(n, k) { if n == 0 { return k } return count(n - 1, k + 1) }
 emit count(300000, 0)
 quit')"
 
+assert_eq "a line with an error leaves nothing behind" "UndefinedIdentError
+8" \
+    "$(run_repl 'proc f(a, b := zz ? 1 : b) { return a }
+proc h() { return b }
+try { h() } except e { emit e[:19] }
+proc k(x: [Int]) { return x }
+class Dict { proc init() { self.a := 8 } }
+emit Dict().a
+quit' | grep -v 'default value\|^ ')"
+
 section "REPL: the rest is in the next line"
 
 assert_eq "try and except, a question and its answers" "got ZeroDivisionError
