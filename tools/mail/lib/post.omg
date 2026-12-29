@@ -1,0 +1,588 @@
+;;;omg
+
+# tools/mail/lib/post.omg: the postman, a program without a window for each account. He is the
+# only one who talks to the servers. Windows and commands talk to him, through a socket in the
+# folder of the account, in lines of JSON (talk.omg), and find the mails on the disk (store.omg).
+#
+# What he is told:
+#     {do: "password", password}     for this session; it is only in his memory
+#     {do: "trust", host, port, sum} the certificate of a server is the right one
+#     {do: "now"}                    look for new mails, and send what waits
+#     {do: "look", folder}           somebody looks at this folder
+#     {do: "get", folder, uid}       fetch this mail
+#     {do: "search", folder, words, id}
+#     {do: "folder", how: "make" | "rename" | "remove", path, to, id}
+#     {do: "act"}                    there is something new to do in the store
+#     {do: "end"}                    all is over, for example because the account is removed
+#
+# What he says, to all who listen:
+#     {state: "online" | "works" | "offline" | "password" | "certificate", why, ...}
+#     {changed: folder}              the list of this folder is another one now
+#     {folders: true}                and that of the folders
+#     {got: [folder, uid], why}      a mail is on the disk; with `why` it could not be had
+#     {far: [folder, uid], have, of} so many bytes of it
+#     {found: id, uids, why}  {folder: id, why}
+#     {new: [{folder, uid, from, subject}]}
+#     {sent: name}  {out: name}      a mail is sent; the state of one that waits is another one
+#     {failed: what, why}            the server refused something that was asked for
+#
+# He leaves when nobody has listened for a while and nothing is left to do.
+
+import "../../lib/own.omg" as own
+import "imap.omg" as imap
+import "line.omg" as line
+import "message.omg" as message
+import "smtp.omg" as smtp
+import "store.omg" as store
+import "talk.omg" as talk
+import "std/files" as files
+import "std/path" as path
+import "std/str" as str
+
+alloc BATCH := 200                      # mails asked for at once
+alloc LONGEST := 540000                 # ms to wait in one go: routers forget lines after ten minutes or so
+alloc ROUND := 300000                   # ms between two looks at all folders,
+alloc SHOWN := 60000                    # and at the one that somebody looks at
+alloc FLAGS := 5000                     # mails whose flags are asked for, when a server does not say what has changed
+alloc LEAVES := 3000                    # ms after which he goes when nobody listens
+alloc AHEAD := 3000000                  # bytes: larger ones are not fetched before they are opened
+
+proc door_of(id) { return "unix:" + path.join(store.place(), id + "/door") }
+
+# === for those who talk to him ===============================================
+
+# A talk with the postman of this account, who is called when he is not there. `args` are those
+# of the program, which has to know "--post ID" (serve()).
+proc call(id, args) {
+    alloc t := knock(id)
+    if t != none { return t }
+    alloc me := own.again(args)
+    if me == none { raise("this program cannot start itself") }
+    process_start([*me, "--post", id], {stdin: "null", stdout: "null", stderr: "null", session: true})
+    alloc start := clock_ms()
+    loop clock_ms() - start < 10000 {
+        t := knock(id)
+        if t != none { return t }
+        sleep_ms(20)
+    }
+    raise("the program that fetches the mails does not start")
+}
+proc knock(id) {
+    try { return talk.Talk(tcp_connect(door_of(id), 0, 2000)) } except e { return none }
+}
+
+# === the postman =============================================================
+
+# none when there is one already.
+proc open_door(id) {
+    alloc at := door_of(id)
+    for attempt in 0..5 {
+        try { return tcp_listen(at, 0) } except e { }
+        alloc t := knock(id)
+        if t != none {
+            t.close()
+            return none
+        }
+        try { file_remove(at[5:]) } except e { }
+    }
+    return none
+}
+
+class Postman {
+    # `options` go to the connections (line.omg).
+    proc init(account, options) {
+        self.a := account
+        self.box := store.Box(account.id)
+        self.door := open_door(account.id)
+        if self.door != none { tcp_nonblocking(self.door, true) }
+        self.talks := []
+        self.alone := clock_ms()        # since when nobody listens
+        self.options := {**options, look: proc() { return self.listen() }}
+        self.i := none                  # the connections
+        self.password := none
+        self.strange := none            # a certificate that somebody has to look at
+        self.state := {state: "offline", why: ""}
+        self.gets := []                 # [folder, uid], what somebody waits for
+        self.asks := []                 # other questions
+        self.shown := ""                # the folder that somebody looks at,
+        self.shown_at := 0              # and when it was looked through
+        self.round_at := none           # the same for all of them
+        self.now := true                # somebody wants to know what is new
+        self.act := true
+        self.over := false
+        self.quiet := true              # the first time nothing is new
+        self.gmail := false
+    }
+
+    proc say(what) {
+        for t in self.talks { t.say(what) }
+        return none
+    }
+    proc turn(state, more) {
+        alloc now := {state: state, why: "", **more}
+        if now != self.state { self.say(now) }
+        self.state := now
+        return none
+    }
+
+    # Hears what others want. It is called again and again while a server is waited for, and
+    # does no more than writing it down. False when he should let go of everything.
+    proc listen() {
+        loop length(self.talks) < 50 and length(tcp_poll([self.door], [], 0)[0]) > 0 {
+            alloc h := none
+            try { h := tcp_accept(self.door) } except e { break }
+            if h < 0 { break }
+            tcp_nonblocking(h, true)
+            alloc who := none
+            try { who := tcp_peer_user(h) } except e { }
+            if who != none and who.uid != user_ids().uid and who.uid != 0 {
+                tcp_close(h)
+                continue
+            }
+            alloc t := talk.Talk(h)
+            t.say(self.state)
+            append(self.talks, t)
+        }
+        for t in self.talks { for m in t.hear() ?? [] { if type_of(m) == type_of({}) and has_key(m, "do") { try { self.told(m) } except e: KeyError { } } } }
+        self.talks := [t for t in self.talks if t.h != none]
+        if self.talks != [] { self.alone := clock_ms() }
+        return not self.over
+    }
+    proc told(m) {
+        match m["do"] {
+            case "password" { self.password := m.password }
+            case "trust" {
+                line.trust(m.host, m.port, m.sum)
+                self.now := true
+            }
+            case "now" { self.now := true }
+            case "act" { self.act := true }
+            case "look" {
+                self.shown := m.folder
+                self.shown_at := 0
+            }
+            # the newest wish first: who clicks through a list wants the last one
+            case "get" { self.gets := [[m.folder, m.uid], *[g for g in self.gets if g != [m.folder, m.uid]]] }
+            case "end" { self.over := true }
+            else { append(self.asks, m) }
+        }
+        return none
+    }
+    # Is there something that should not wait?
+    proc wanted() { return self.over or self.gets != [] or self.asks != [] or self.act or self.now or self.shown != "" and self.shown_at == 0 }
+    proc is_alone() { return self.talks == [] and clock_ms() - self.alone > LEAVES }
+
+    # === his day =============================================================
+
+    proc run() {
+        if self.door == none { return none }
+        # what was being handed over when somebody pulled the plug
+        for o in self.box.out() { if o.state == "goes" { self.box.out_state(o.name, "unsure", "") } }
+        alloc wait := 5000
+        loop self.listen() and not self.is_alone() {
+            if self.password == none {
+                self.pause(1000, proc() { return self.password != none })
+                if self.password == none and self.state.state != "password" { self.turn("password", {}) }
+                continue
+            }
+            self.now := false
+            self.act := false
+            alloc began := clock_ms()
+            try {
+                self.turn("works", {})
+                self.day()
+            } except e {
+                alloc parts := split_error(e)
+                self.hang_up()
+                if self.over { break }
+                if parts[0] == "MailLogin" {
+                    self.password := none
+                    self.turn("password", {why: parts[1]})
+                    continue
+                }
+                if parts[0] == "MailCertificate" and self.strange != none {
+                    self.turn("certificate", {why: parts[1], **self.strange})
+                    self.pause(3_600_000, proc() { return self.now })
+                    continue
+                }
+                if clock_ms() - began > 60000 { wait := 5000 }
+                self.turn("offline", {why: parts[1]})
+                # who waits for a mail has to know that it does not come
+                for g in self.gets { self.say({got: g, why: parts[1]}) }
+                self.gets := []
+                for q in self.asks { self.answer(q, {why: parts[1]}) }
+                self.asks := []
+                self.pause(wait, proc() { return self.now or self.gets != [] or self.asks != [] or self.act })
+                wait := wait < 300_000 ? wait * 2 : wait
+            }
+        }
+        self.over := false
+        self.hang_up()
+        self.box.close()
+        for t in self.talks { t.close() }
+        tcp_close(self.door)
+        try { file_remove(door_of(self.a.id)[5:]) } except e { }
+        return none
+    }
+    proc pause(ms, until) {
+        alloc start := clock_ms()
+        loop clock_ms() - start < ms and self.listen() and not until() and not self.is_alone() {
+            tcp_poll([self.door, *[t.h for t in self.talks if t.h != none]], [], 500)
+        }
+        return none
+    }
+    proc hang_up() {
+        if self.i != none { self.i.close() }
+        self.i := none
+        return none
+    }
+
+    # Connects, and stays as long as there is something to do or somebody who listens.
+    proc day() {
+        self.strange := none
+        self.i := imap.Imap(self.a.imap, {**self.options, strange: proc(x) { self.strange := {host: self.a.imap.host, port: self.a.imap.port, **x} }})
+        self.i.login(self.a.user, self.password)
+        self.gmail := self.i.has("X-GM-EXT-1")
+        self.folders()
+        self.round_at := none
+        self.act := true
+        loop not self.over {
+            self.urgent()
+            alloc inbox := self.box.used_as("inbox")
+            if self.round_at == none or clock_ms() - self.round_at > ROUND or self.now {
+                self.now := false
+                self.turn("works", {})
+                if self.round_at != none { self.folders() }
+                if inbox != none { self.sync(inbox.path) }
+                self.round()
+                self.round_at := clock_ms()
+                self.quiet := false
+                if inbox != none { self.ahead(inbox.path) }
+            }
+            if self.shown != "" and (self.shown_at == 0 or clock_ms() - self.shown_at > SHOWN) {
+                self.shown_at := clock_ms()
+                self.sync(self.shown)
+            }
+            self.turn("online", {})
+            if self.is_alone() { return none }
+            if self.wanted() or inbox == none {
+                if inbox == none { self.pause(1000, proc() { return self.wanted() }) }
+                continue
+            }
+            self.open(inbox.path)
+            alloc left := ROUND - (clock_ms() - self.round_at)
+            if self.shown != "" and self.shown != inbox.path and left > SHOWN { left := SHOWN }
+            if self.i.wait(left < 1000 ? 1000 : (left > LONGEST ? LONGEST : left), proc() {
+                self.listen()
+                return self.wanted() or self.is_alone()
+            }) { self.sync(inbox.path) }
+        }
+        return none
+    }
+
+    # What somebody waits for, between two steps of something long.
+    proc urgent() {
+        if self.over { raise("MailLine", "it is over") }
+        self.listen()
+        loop self.gets != [] {
+            alloc g := self.gets[0]
+            self.gets := self.gets[1:]
+            self.get(g[0], g[1])
+            self.listen()
+        }
+        if self.act {
+            self.act := false
+            self.do_tasks()
+            self.send_all()
+        }
+        loop self.asks != [] {
+            alloc q := self.asks[0]
+            self.asks := self.asks[1:]
+            self.question(q)
+        }
+        return none
+    }
+
+    # === folders =============================================================
+
+    proc folders() {
+        alloc before := self.box.folders()
+        self.box.take_folders(self.i.folders())
+        if self.box.folders() != before { self.say({folders: true}) }
+        return none
+    }
+
+    # Opens a folder of the server, if it is not the one that is open.
+    proc open(p) {
+        if self.i.here != none and self.i.here.path == p { return self.i.here }
+        return self.i.select(p, false)
+    }
+
+    # Looks into all folders whether something is new there, and through those where it is.
+    proc round() {
+        for f in self.box.folders() {
+            if not f.may_open or f.use == "inbox" { continue }
+            self.urgent()
+            alloc s := none
+            try { s := self.i.status(f.path) } except e: MailRefused { continue }
+            if f.all and s.valid == f.valid and s.next == f.next and s.count == length(self.box.list(f.path).names()) and s.unseen == f.unseen { continue }
+            self.sync(f.path)
+        }
+        return none
+    }
+
+    # Brings what is known of a folder up to date, the newest mails first.
+    proc sync(p) {
+        alloc f := self.box.folder(p)
+        if f == none or not f.may_open { return none }
+        alloc s := none
+        # what was told while it was open may have changed other numbers, so it is opened anew
+        try { s := self.i.select(p, false) } except e: MailRefused { return none }
+        if f.valid != s.valid {
+            # the server has made it anew: the old numbers mean other mails now, or none
+            if f.valid != 0 { self.box.forget(p) }
+            self.box.note(p, {valid: s.valid, changed: none, all: false, next: 0})
+            f := self.box.folder(p)
+        }
+        alloc l := self.box.list(p)
+        l.look()
+        alloc changed := false
+
+        # those that are here: flags, and which ones are gone
+        alloc here := {}
+        for k in l.names() { here[k] := true }
+        alloc fresh := []
+        if f.all and s.next != none and length(dict_keys(here)) + (s.next - f.next) == s.count {
+            # none is gone, or as many as there are holes in the numbers behind
+            fresh := s.next > f.next ? [m for m in f.next..s.next] : []
+        } else {
+            alloc there := {}
+            for u in self.i.search(["ALL"]) {
+                there[f"{u}"] := true
+                if not has_key(here, f"{u}") { append(fresh, u) }
+            }
+            for k in l.names() {
+                if has_key(there, k) { continue }
+                l.drop(k)
+                self.box.remove(p, int(k))
+                changed := true
+            }
+        }
+        if dict_keys(here) != [] and (s.changed == none or f.changed == none or s.changed != f.changed) {
+            # what the server has not been told yet is right here
+            alloc ours := {}
+            for t in self.box.open_tasks() { if t[1]["do"] == "mark" and t[1].folder == p { for u in t[1].uids { ours[f"{u}"] := true } } }
+            alloc since := s.changed != none and f.changed != none ? f.changed : none
+            alloc old := store.sorted([int(k) for k in l.names()])
+            alloc now := self.i.flags(since != none ? "1:*" : imap.set_of(old[-FLAGS:]), since)
+            for k, flags in now {
+                alloc e := l.get(k)
+                if e == none or has_key(ours, k) or same_flags(e.f, flags) { continue }
+                l.put(k, {**e, f: flags})
+                changed := true
+            }
+        }
+        if changed {
+            l.save()
+            self.box.count(p)
+            self.say({changed: p})
+        }
+
+        # new ones
+        fresh := store.sorted(fresh)
+        alloc news := []
+        loop fresh != [] {
+            alloc some := fresh[-BATCH:]
+            fresh := fresh[:-BATCH]
+            alloc wanted := {}
+            for u in some { wanted[f"{u}"] := true }
+            self.i.fetch(imap.set_of(some), imap.SHORT, proc(m) {
+                if not has_key(wanted, f"{m.uid}") or not has_key(m, "head") or not has_key(m, "flags") or not has_key(m, "size") { return none }
+                alloc e := store.entry_of(m)
+                l.put(f"{m.uid}", e)
+                if not ("\\Seen" in e.f) and m.uid >= f.next { append(news, {folder: p, uid: m.uid, from: e.w, subject: e.b}) }
+            })
+            l.save()
+            self.box.count(p)
+            self.say({changed: p, left: length(fresh)})
+            self.urgent()
+            self.open(p)
+        }
+        self.box.note(p, {changed: s.changed, all: true, next: s.next ?? f.next})
+        if news != [] and f.use == "inbox" and not self.quiet { self.say({new: news}) }
+        return none
+    }
+
+    # Mails that somebody will want to read are fetched before they are opened, so that they
+    # can be read on a train as well.
+    proc ahead(p) {
+        if self.a.ahead <= 0 { return none }
+        alloc l := self.box.list(p)
+        alloc since := time_ms() - self.a.ahead * 86_400_000      # time of day: the date of a mail
+        alloc uids := store.sorted([int(k) for k in l.names()])
+        alloc i := length(uids) - 1
+        loop i >= 0 {
+            alloc u := uids[i]
+            i -= 1
+            alloc e := l.get(f"{u}")
+            if e == none or e.d < since or e.s > AHEAD or self.box.has(p, u) { continue }
+            self.urgent()
+            if self.now or self.is_alone() { return none }
+            self.open(p)
+            alloc b := self.i.whole(u)
+            if b != none { self.box.put(p, u, b) }
+        }
+        return none
+    }
+
+    proc get(p, uid) {
+        if self.box.has(p, uid) {
+            self.say({got: [p, uid], why: ""})
+            return none
+        }
+        try {
+            self.open(p)
+            alloc l := self.box.list(p)
+            l.look()
+            alloc of := (l.get(f"{uid}") ?? {s: 0}).s
+            alloc last := clock_ms()
+            self.i.tell := of < 200_000 ? none : proc(have) {
+                if clock_ms() - last < 100 { return none }
+                last := clock_ms()
+                self.say({far: [p, uid], have: have, of: of})
+            }
+            alloc b := none
+            try { b := self.i.whole(uid) } finally { self.i.tell := none }
+            if b != none { self.box.put(p, uid, b) }
+            self.say({got: [p, uid], why: b == none ? "gone" : ""})
+        } except e: MailRefused { self.say({got: [p, uid], why: split_error(e)[1]}) }
+        return none
+    }
+
+    # === what others want ====================================================
+
+    proc answer(q, more) {
+        if not has_key(q, "id") { return none }
+        self.say(q["do"] == "search" ? {found: q.id, uids: [], why: "", **more} : {folder: q.id, why: "", **more})
+        return none
+    }
+    proc question(q) {
+        try {
+            if q["do"] == "search" {
+                self.open(q.folder)
+                self.answer(q, {uids: self.i.search(["TEXT ", imap.word(q.words)])})
+            } elif q["do"] == "folder" {
+                if q.how == "make" { self.i.create(q.path) }
+                if q.how == "rename" { self.i.rename(q.path, q.to) }
+                if q.how == "remove" { self.i.remove(q.path) }
+                self.i.here := none
+                self.folders()
+                self.answer(q, {})
+            }
+        } except e: MailRefused { self.answer(q, {why: split_error(e)[1]}) }
+        return none
+    }
+
+    # What was written down for the server, in its order.
+    proc do_tasks() {
+        for t in self.box.open_tasks() {
+            alloc w := t[1]
+            try { self.do_task(w) } except e: MailRefused {
+                self.say({failed: w["do"], why: split_error(e)[1]})
+                # the list here was changed already: it has to be looked through again
+                if has_key(w, "folder") and self.box.folder(w.folder) != none { self.box.note(w.folder, {changed: none, all: false}) }
+                self.shown_at := 0
+            }
+            self.box.done(t[0])
+        }
+        return none
+    }
+    proc do_task(w) {
+        if w["do"] == "put" {
+            alloc file := path.join(self.box.dir, "out/" + path.basename(w.file))
+            if not file_exists(file) { return none }
+            self.i.put(w.folder, store.whole(file), w.flags)
+            file_remove(file)
+            self.look_again(w.folder)
+            return none
+        }
+        if w.uids == [] or self.box.folder(w.folder) == none { return none }
+        self.open(w.folder)
+        if w["do"] == "mark" { self.i.mark(w.uids, w.flags, w.on) }
+        if w["do"] == "drop" {
+            self.i.drop(w.uids)
+            for u in w.uids { self.box.remove(w.folder, u) }
+        }
+        if w["do"] == "move" {
+            alloc there := self.i.move(w.uids, w.to)
+            for n, u in store.sorted(w.uids) {
+                # what was fetched once need not be fetched again
+                alloc b := length(there) == length(w.uids) ? self.box.mail(w.folder, u) : none
+                if b != none { self.box.put(w.to, there[n], b) }
+                self.box.remove(w.folder, u)
+            }
+            self.look_again(w.to)
+        }
+        return none
+    }
+    # Something came into this folder.
+    proc look_again(p) {
+        if p == self.shown { self.shown_at := 0 } else { self.round_at := none }
+        return none
+    }
+
+    # === sending =============================================================
+
+    proc send_all() {
+        alloc s := none
+        alloc e := none
+        try {
+            for o in self.box.out() {
+                if o.state != "waits" or not self.box.out_claim(o.name) { continue }
+                self.say({out: o.name})
+                try {
+                    if s == none {
+                        s := smtp.Smtp(self.a.smtp, {**self.options, strange: proc(x) { self.strange := {host: self.a.smtp.host, port: self.a.smtp.port, **x} }})
+                        s.login(self.a.user, self.password)
+                    }
+                    s.send(o.from, o.to, self.box.out_mail(o.name, false))
+                } except err {
+                    e := split_error(err)
+                    self.box.out_state(o.name, e[0] == "MailRefused" ? "refused" : (e[0] == "MailUnsure" ? "unsure" : "waits"), e[1])
+                    self.say({out: o.name})
+                    if e[0] == "MailRefused" and s != none and s.l.h != none { continue }
+                    # nobody comes through now, or the password is wrong here
+                    if e[0] == "MailRefused" or e[0] == "MailUnsure" {
+                        s := none
+                        continue
+                    }
+                    raise(e[0], e[1])
+                }
+                self.is_sent(o)
+            }
+        } finally { if s != none { s.close() } }
+        return none
+    }
+    # What is to be done when a mail has gone out. Written down first, and done with the rest.
+    proc is_sent(o) {
+        alloc sent := self.box.used_as("sent")
+        alloc keeps := self.a.sent == "copy" and not self.gmail and sent != none
+        if keeps { self.box.ask({"do": "put", folder: sent.path, file: o.name + ".copy", flags: ["\\Seen"]}) }
+        for w in has_key(o, "then") ? o.then : [] { self.box.ask(w) }
+        self.box.out_gone(o.name, not keeps)
+        self.say({sent: o.name})
+        self.do_tasks()
+        return none
+    }
+}
+
+# ["MailLine", "it is dead"]
+proc split_error(e) {
+    alloc at := str.index_of(e, ": ")
+    return at < 0 ? ["", e] : [e[:at], e[at + 2:]]
+}
+proc same_flags(a, b) {
+    if length(a) != length(b) { return false }
+    for f in a { if not (f in b) { return false } }
+    return true
+}

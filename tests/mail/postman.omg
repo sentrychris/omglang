@@ -1,0 +1,201 @@
+;;;omg
+
+# tests/mail/postman.omg FOLDER: the postman (post.omg) with a server that server.py plays, as
+# the window sees him. Everything he writes is in FOLDER as well.
+#     tests/mail/postman.omg --post ID      what he is started as
+
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "../../tools/mail/lib/accounts.omg" as accounts
+import "../../tools/mail/lib/imap.omg" as imap
+import "../../tools/mail/lib/message.omg" as message
+import "../../tools/mail/lib/post.omg" as post
+import "../../tools/mail/lib/store.omg" as store
+import "../../tools/mail/lib/write.omg" as write
+
+if args[1] == "--post" {
+    post.Postman(accounts.one(args[2]), {wait: 5000, connect: 5000}).run()
+    exit(0)
+}
+
+alloc dir := args[1]
+alloc ports := json.parse(read_file(dir + "/ports"))
+alloc password := str.trim(read_file(dir + "/pw"))
+
+alloc st := {right: 0, wrong: 0}
+proc same(what, want, got) {
+    if want == got {
+        st.right += 1
+        return true
+    }
+    st.wrong += 1
+    emit f"wrong: {what}\n  wanted {json.stringify(want)}\n  got    {json.stringify(got)}"
+    return false
+}
+proc yes(what, is_so) { return same(what, true, is_so) }
+
+# what somebody else does at the server, through a connection of their own
+alloc other := imap.Imap({host: "localhost", port: ports.plain, secure: "plain"}, {})
+other.login("ada", password)
+proc mail(n, more) {
+    return write.mail({from: {name: "Bob", address: "bob@example.org"}, to: [{name: "Ada", address: "ada@example.org"}], subject: f"Grüße {n}", text: f"Number {n}\n", moment: time_ms() - 60000 * (1000 - n), id: f"{n}@example.org", **more}, false)      # time of day: the date of a mail
+}
+for n in 0..450 { other.put("INBOX", mail(n, n == 3 ? {files: [{name: "x.bin", kind: "", data: bytes_repeat(7, 300_000)}]} : {}), n < 400 ? ["\\Seen"] : []) }
+
+alloc id := "test"
+alloc mine := {
+    id: id, name: "Ada", address: "ada@example.org", user: "ada", signature: "", sent: "copy", ahead: 0,
+    imap: {host: "localhost", port: ports.imap, secure: "starttls"}, smtp: {host: "localhost", port: ports.smtps, secure: "tls"}
+}
+accounts.put(mine)
+same("the account is written and read", mine, accounts.one(id))
+
+alloc t := post.call(id, args)
+alloc heard := []
+# waits until `is_it` says true about something that he says
+proc hear(what, ms, is_it) {
+    alloc start := clock_ms()
+    loop clock_ms() - start < ms {
+        alloc some := t.hear()
+        if some == none { break }
+        for m in some { append(heard, m) }
+        for i in 0..length(heard) {
+            if is_it(heard[i]) {
+                alloc m := heard[i]
+                heard := heard[i + 1:]
+                yes(what, true)
+                return m
+            }
+        }
+        tcp_poll([t.h], [], 50)
+    }
+    emit f"heard: {json.stringify(heard)[:1500]}"
+    heard := []
+    yes(what, false)
+    return none
+}
+proc state(what, name) { return hear(what, 8000, proc(m) { return has_key(m, "state") and m.state == name }) }
+
+# strangers
+state("he asks for the password", "password")
+t.say({"do": "password", password: "wrong"})
+alloc c := state("a certificate that nobody signed is shown", "certificate")
+same("with its sum", ports.sum, c.sum)
+t.say({"do": "trust", host: c.host, port: c.port, sum: c.sum})
+yes("a wrong password is told", state("and asks for the password again", "password").why != "")
+t.say({"do": "password", password: password})
+hear("the folders are there", 8000, proc(m) { return has_key(m, "folders") })
+state("he is there", "online")
+
+alloc b := store.Box(id)
+same("the folders", ["Drafts", "INBOX", "Junk", "Sent", "Trash"], store.sorted([f.name for f in b.folders()]))
+alloc inbox := b.folder("INBOX")
+same("how many mails", [450, 50, true], [inbox.count, inbox.unseen, inbox.all])
+alloc l := b.list("INBOX")
+same("all of them are listed", 450, length(l.names()))
+alloc e := l.get("4")
+same("what is known of one", ["Grüße 3", [["Bob", "bob@example.org"]], "3@example.org", ["\\Seen"], true], [e.b, e.w, e.i, e.f, e.a])
+
+# one is opened
+yes("it is not here", not b.has("INBOX", 4))
+t.say({"do": "get", folder: "INBOX", uid: 4})
+hear("a mail comes", 5000, proc(m) { return has_key(m, "got") and m.got == ["INBOX", 4] and m.why == "" })
+same("as it was", "Number 3\n", str.replace_all(message.text(message.content(message.read(b.mail("INBOX", 4))).shown[0].plain), "\r\n", "\n"))
+t.say({"do": "get", folder: "INBOX", uid: 9999})
+hear("one that is not there is told", 5000, proc(m) { return has_key(m, "got") and m.got == ["INBOX", 9999] and m.why == "gone" })
+
+# things happen at the server
+other.put("INBOX", mail(500, {}), [])
+alloc n := hear("a new mail is told", 5000, proc(m) { return has_key(m, "new") })
+same("with who wrote it", ["Grüße 500", [["Bob", "bob@example.org"]]], [n.new[0].subject, n.new[0].from])
+other.select("INBOX", false)
+other.mark([1, 2], ["\\Flagged"], true)
+hear("marks of others are told", 5000, proc(m) { return has_key(m, "changed") and m.changed == "INBOX" })
+l.look()
+yes("and are here", "\\Flagged" in l.get("1").f and "\\Flagged" in l.get("2").f and not ("\\Flagged" in l.get("3").f))
+other.drop([5, 6])
+hear("mails that others remove are told", 5000, proc(m) { return has_key(m, "changed") and m.changed == "INBOX" })
+l.look()
+yes("and are gone", l.get("5") == none and l.get("6") == none and length(l.names()) == 449)
+
+# and here
+b.ask({"do": "mark", folder: "INBOX", uids: [450], flags: ["\\Seen"], on: true})
+same("a mark counts here at once", [448 + 1, 50], [b.folder("INBOX").count, b.folder("INBOX").unseen])
+b.ask({"do": "move", folder: "INBOX", uids: [4, 8], to: "Trash"})
+b.ask({"do": "drop", folder: "INBOX", uids: [9]})
+same("so do others", 446, length(b.list("INBOX").names()))
+t.say({"do": "act"})
+hear("the other folder changes", 8000, proc(m) { return has_key(m, "changed") and m.changed == "Trash" })
+other.select("INBOX", false)
+same("the server has them", [[], [450]], [other.search(["DELETED"]), [u for u in other.search(["SEEN"]) if u == 450]])
+same("and lost them", 446, other.here.count)
+same("two are in the other folder", 2, other.status("Trash").count)
+alloc moved := b.list("Trash")
+moved.look()
+same("as here", ["Grüße 3", "Grüße 7"], store.sorted([moved.get(k).b for k in moved.names()]))
+yes("what was fetched need not be fetched again", b.has("Trash", 1) and not b.has("INBOX", 4))
+same("nothing is left to be told", [], b.open_tasks())
+
+# something that the server does not want
+b.ask({"do": "move", folder: "INBOX", uids: [10], to: "Nowhere"})
+t.say({"do": "act"})
+hear("a refusal is told", 5000, proc(m) { return has_key(m, "failed") and m.failed == "move" })
+t.say({"do": "now"})
+hear("and the mail is back", 5000, proc(m) {
+    l.look()
+    return l.get("10") != none
+})
+
+# searching, folders
+t.say({"do": "search", id: 7, folder: "INBOX", words: "Number 44"})
+same("found", 11, length(hear("words are searched", 5000, proc(m) { return has_key(m, "found") and m.found == 7 }).uids))
+t.say({"do": "folder", id: 8, how: "make", path: imap.to_wire("Größe")})
+hear("a folder is made", 5000, proc(m) { return has_key(m, "folder") and m.folder == 8 and m.why == "" })
+yes("and is here", "Größe" in [f.name for f in b.folders()])
+t.say({"do": "folder", id: 9, how: "make", path: "Trash"})
+yes("a second one is refused", hear("the same again", 5000, proc(m) { return has_key(m, "folder") and m.folder == 9 }).why != "")
+t.say({"do": "folder", id: 10, how: "remove", path: imap.to_wire("Größe")})
+hear("it is removed", 5000, proc(m) { return has_key(m, "folder") and m.folder == 10 and m.why == "" })
+
+# sending
+proc letter(to, subject) { return {from: {name: "Ada", address: "ada@example.org"}, to: [{name: "", address: to}], bcc: [{name: "", address: "ada@example.org"}], subject: subject, text: "Hello\n"} }
+proc send(to, subject) {
+    alloc m := {**letter(to, subject), id: write.fresh_id("ada@example.org")}
+    alloc name := b.send("ada@example.org", [to, "ada@example.org"], write.mail(m, false), write.mail(m, true), {then: [{"do": "mark", folder: "INBOX", uids: [11], flags: ["\\Answered"], on: true}]})
+    t.say({"do": "act"})
+    return name
+}
+alloc first := send("bob@example.org", "one")
+c := state("the other server has to be known too", "certificate")
+same("it is the one that sends", ports.smtps, c.port)
+t.say({"do": "trust", host: c.host, port: c.port, sum: c.sum})
+hear("it is sent", 9000, proc(m) { return has_key(m, "sent") and m.sent == first })
+hear("it comes", 9000, proc(m) { return has_key(m, "new") and m.new[0].subject == "one" })
+l.look()
+yes("the one that it answers has a mark", "\\Answered" in l.get("11").f)
+same("nothing waits any more", [[], 0], [b.out(), length([f for f in read_dir(path.join(b.dir, "out"))])])
+other.select("Sent", false)
+alloc copy := other.whole(1)
+yes("a copy is kept, with those who got it in secret", copy != none and str.contains(bytes_to_string(copy), "Bcc: ada@example.org"))
+alloc second := send("nobody@example.org", "two")
+hear("a refusal is told", 9000, proc(m) { return has_key(m, "out") and m.out == second and b.out_one(second).state == "refused" })
+yes("with a reason", str.contains(b.out_one(second).why, "nobody@example.org"))
+
+# without a server
+alloc stop := file_open(dir + "/stop", "w")
+file_close(stop)
+state("he says when the line is dead", "offline")
+b.ask({"do": "mark", folder: "INBOX", uids: [12], flags: ["\\Flagged"], on: true})
+t.say({"do": "act"})
+sleep_ms(500)
+same("what cannot be told now is not forgotten", 1, length(b.open_tasks()))
+
+# he leaves when nobody listens
+t.close()
+alloc start := clock_ms()
+alloc door := post.door_of(id)[5:]
+loop file_exists(door) and clock_ms() - start < 8000 { sleep_ms(50) }
+yes("he goes when nobody is there", not file_exists(door) and clock_ms() - start > 2000)
+emit f"{st.right} right, {st.wrong} wrong"
+exit(st.wrong == 0 ? 0 : 1)
