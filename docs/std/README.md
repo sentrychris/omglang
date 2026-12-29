@@ -77,6 +77,7 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | Module | What it is for |
 | --- | --- |
 | [`std/fetch`](fetch.md) | Asking web servers for something, and sending them something (HTTP and HTTPS). |
+| [`std/websocket`](websocket.md) | Connections over which both sides send messages at any time, as web pages have them (WebSockets, RFC 6455). |
 | [`std/net`](net.md) | Connections to other programs, on this computer and on others (TCP). |
 | [`std/url`](url.md) | Addresses of the web, taken apart and put together. |
 
