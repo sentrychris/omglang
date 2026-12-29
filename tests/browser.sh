@@ -327,6 +327,10 @@ if [ "$(br fonts)" = "found" ]; then
         --screenshot "$BR_W/rolled.png" >/dev/null 2>&1
     assert_eq "boxes that scroll, stick and stay look as in Chromium" "49 parts, 0 differ" \
         "$(br alike "$BR_W/rolled.png" tests/browser/shown/rolled.png 133 103 1.5)"
+    # ... and with the older word for "no bars"
+    sed 's/^\* { scrollbar-width: none }/::-webkit-scrollbar { display: none }/' tests/browser/shown/rolled.html > "$BR_W/bare.html"
+    "$BR_W/browser" "$BR_W/bare.html" --page-only --size 800x721 --screenshot "$BR_W/bare.png" >/dev/null 2>&1
+    assert_eq "::-webkit-scrollbar { display: none } leaves out the bars" "$(br sum "$BR_W/rolled.png")" "$(br sum "$BR_W/bare.png")"
 
     # and things that are larger than any screen, of which a part is seen
     "$BR_W/browser" tests/browser/shown/large.html --page-only --size 800x412 \
