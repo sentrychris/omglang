@@ -20,7 +20,7 @@ mkdir -p "$FG_W"
 FG_DISKS=$PWD/tests/foreign/disks
 
 assert_eq "omg --check finds nothing wrong with them" "" "$("$OMG_NATIVE" --check tools/os/foreign/mount.omg 2>&1)"
-for fg_pair in "tests/foreign/foreign_test.omg test" "tests/foreign/lock.omg lock" "tests/foreign/linux.omg linux" "tools/os/foreign/mount.omg omg-mount"; do
+for fg_pair in "tests/foreign/foreign_test.omg test" "tests/foreign/lock.omg lock" "tests/foreign/linux.omg linux" "tests/foreign/ntfs_test.omg ntfs" "tools/os/foreign/mount.omg omg-mount"; do
     read -r fg_file fg_name <<< "$fg_pair"
     if build_for_test "$fg_file" "$FG_W/$fg_name" > /dev/null 2>&1; then
         pass "$fg_file builds"
@@ -286,6 +286,31 @@ for fg_name in ext4 btrfs ntfs fat32 exfat; do
     assert_eq "$fg_name: questions with nonsense in them" "answers and errors" "$(tr -d '\r' < "$FG_W/$fg_name.asked")"
 done
 
+# --- writing to an NTFS ---
+
+# Changes at random, and after every 50 a look at all files and at the disk itself.
+for fg_seed in 1 2 3 4; do
+    cp "$FG_W/ntfs.img" "$FG_W/random-$fg_seed.img"
+    "$FG_W/ntfs" random "$FG_W/random-$fg_seed.img" $((fg_seed + ${OMG_FOREIGN_SEED:-0} * 100)) 400 > "$FG_W/random-$fg_seed.said" 2>&1 &
+done
+"$FG_W/ntfs" hurt "$FG_W/ntfs.img" "${OMG_FOREIGN_SEED:-1}" "${OMG_FOREIGN_TIMES:-300}" > "$FG_W/hurt.said" 2>&1 &
+wait
+for fg_seed in 1 2 3 4; do
+    assert_eq "an NTFS after 400 random changes ($fg_seed)" "400 changes" "$(tr -d '\r' < "$FG_W/random-$fg_seed.said" | sed '1s/^\(400 changes\): .*/\1/' | head -20)"
+done
+assert_eq "changing damaged ones gives errors and nothing worse" "changes and errors" "$(tr -d '\r' < "$FG_W/hurt.said")"
+if command -v ntfsfix > /dev/null; then
+    assert_eq "ntfs-3g finds nothing wrong with one, either" "0" "$(ntfsfix -n "$FG_W/random-1.img" > /dev/null 2>&1; echo $?)"
+fi
+# Windows itself looks at some, and changes them, too. That needs an administrator and a letter for
+# the disk, so only machines of CI do it.
+if [ -n "$OMG_WINDOWS" ] && [ -n "${CI:-}" ]; then
+    mkdir "$FG_W/windows"
+    fg_said=$(pwsh -NoProfile -File tests/foreign/windows.ps1 "$(cygpath -w "$FG_W/ntfs")" "$(cygpath -w "$FG_W/windows")" 3 300 2>&1 | tr -d '\r')
+    assert_eq "chkdsk of Windows finds nothing wrong, and Windows goes on with what we have made" "wrong: 0" "$(tail -1 <<< "$fg_said")"
+    [ "$(tail -1 <<< "$fg_said")" = "wrong: 0" ] || echo "$fg_said" | head -100
+fi
+
 # --- as ordinary files, through the real Linux ---
 
 # As root where that is to be had: here, or on a machine of CI's.
@@ -350,6 +375,63 @@ $fg_root "$FG_W/omg-mount" "$FG_W/harm.img" "$fg_dir"
 $fg_root readlink "$fg_dir/long" > /dev/null
 assert_eq "a link that is too long harms nobody else" "tiny" "$($fg_root cat "$fg_dir/tiny" 2>&1)"
 $fg_root umount "$fg_dir"
+
+# An NTFS that can be written to.
+cp "$FG_W/ntfs.img" "$FG_W/write.img"
+assert_eq "--write: nothing has to be said" "" "$($fg_root "$FG_W/omg-mount" --write "$FG_W/write.img" "$fg_dir" 2>&1)"
+assert_eq "one that is written to cannot be mounted a second time" "omg-mount: This disk is in use already." "$($fg_root "$FG_W/omg-mount" --write "$FG_W/write.img" /mnt 2>&1)"
+$fg_root cp -r tools/os/foreign "$fg_dir/ours"
+assert_eq "files are the same when they are read again" "" "$($fg_root diff -r tools/os/foreign "$fg_dir/ours" 2>&1 | head -5)"
+$fg_root mv "$fg_dir/ours/README.md" "$fg_dir/ours/readme.md"
+$fg_root chmod a-w "$fg_dir/ours/readme.md"
+$fg_root touch -d "2001-02-03 04:05:06.789 UTC" "$fg_dir/ours/readme.md"
+assert_eq "a name in other letters, its time, and that nobody may write to it" "981173106 444" "$($fg_root stat -c '%Y %a' "$fg_dir/ours/readme.md")"
+assert_eq "what cannot be done there" "1 1 1" "$(for fg_what in "ln -s x $fg_dir/link" "chown 1:1 $fg_dir/ours" "touch $fg_dir/a:b"; do $fg_root $fg_what 2>&1 | grep -c "not permitted\|Invalid argument"; done | tr '\n' ' ' | sed 's/ $//')"
+if fg_calls=$(cat tests/fixtures/os/rawlib.omg <(tail -n +2 tests/folders/calls.omg)) && [ "$(uname -m)" = x86_64 ]; then
+    echo "$fg_calls" > "$FG_W/calls.omg"
+    "$OMG_NATIVE" --build --raw "$FG_W/calls.omg" "$FG_W/calls" > /dev/null 2>&1
+    mkdir "$FG_W/calls.d"
+    $fg_root mkdir "$fg_dir/calls"
+    assert_eq "random calls give the same as on an ordinary disk" "" \
+        "$(diff <(cd "$FG_W/calls.d" && "$FG_W/calls" 11 4000 simple 2>&1) <($fg_root sh -c "cd $fg_dir/calls && $FG_W/calls 11 4000 simple" 2>&1) | head -6)"
+fi
+$fg_root umount "$fg_dir"
+fg_gone "$FG_W/write.img"
+assert_eq "and afterwards nothing is wrong with the disk" "all is well" "$("$FG_W/ntfs" check "$FG_W/write.img")"
+# As after a power cut: the mark that it is being changed stays, and only Windows can look at it.
+$fg_root "$FG_W/omg-mount" --write "$FG_W/write.img" "$fg_dir"
+$fg_root sh -c "echo cut > $fg_dir/cut"
+$fg_root pkill -9 -f -- "--serve $FG_W/write.img"
+$fg_root umount "$fg_dir"
+assert_eq "after a power cut it is only read" "This disk was pulled out while something was written to it. Its latest files can be damaged.
+Windows has to check this disk before something can be changed on it. Attach it to a computer with Windows once.
+cut
+1" "$($fg_root "$FG_W/omg-mount" --write "$FG_W/write.img" "$fg_dir" 2>&1; $fg_root cat "$fg_dir/cut"; $fg_root touch "$fg_dir/new" 2>&1 | grep -ci read-only)"
+$fg_root umount "$fg_dir"
+# Whoever switches the computer off ends all programs first.
+cp "$FG_W/ntfs.img" "$FG_W/ended.img"
+$fg_root "$FG_W/omg-mount" --write "$FG_W/ended.img" "$fg_dir"
+$fg_root sh -c "echo end > $fg_dir/end"
+$fg_root pkill -f -- "--serve $FG_W/ended.img"
+$fg_root umount "$fg_dir"
+fg_gone "$FG_W/ended.img"
+assert_eq "when the program is told to end, it leaves all in order" "all is well" "$("$FG_W/ntfs" check "$FG_W/ended.img")"
+for fg_pair in "asleep Windows is only asleep" "ext4 Files on this disk can only be read here."; do
+    read -r fg_name fg_text <<< "$fg_pair"
+    fg_said=$($fg_root "$FG_W/omg-mount" --write "$FG_W/$fg_name.img" "$fg_dir" 2>&1)
+    assert_eq "$fg_name is only read, and it says why" "$fg_text 1" "${fg_said%%,*} $($fg_root touch "$fg_dir/new" 2>&1 | grep -ci read-only)"
+    $fg_root umount "$fg_dir"
+done
+# A disk, and not a file with one: Linux waits until all is written, and nobody else can mount it.
+cp "$FG_W/ntfs.img" "$FG_W/loop.img"
+if fg_loop=$($fg_root losetup -f --show "$FG_W/loop.img" 2> /dev/null); then
+    $fg_root "$FG_W/omg-mount" --write "$fg_loop" "$fg_dir"
+    $fg_root cp -r tools/os/foreign "$fg_dir/ours"
+    $fg_root umount "$fg_dir"
+    cp "$FG_W/loop.img" "$FG_W/loop-after.img"
+    assert_eq "umount of a disk comes back when all is written" "all is well" "$("$FG_W/ntfs" check "$FG_W/loop-after.img")"
+    $fg_root losetup -d "$fg_loop"
+fi
 
 # What the kernel of OMG OS has to do as Linux does it: tests/os-boot.sh has the other half.
 # They are x86-64 programs.

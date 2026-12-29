@@ -4386,8 +4386,11 @@ done
 "$OMG_NATIVE" --build --raw tools/unix/raw/mount.omg "$osb_d/mount" >/dev/null 2>&1
 "$OMG_NATIVE" --build tools/os/foreign/mount.omg "$osb_d/omg-mount" >/dev/null 2>&1
 "$OMG_NATIVE" --build tests/foreign/foreign_test.omg "$osb_d/uforeign" >/dev/null 2>&1
+{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/folders/calls.omg; } > "$osb_d/calls.omg"
+"$OMG_NATIVE" --build --raw "$osb_d/calls.omg" "$osb_d/calls" >/dev/null 2>&1
+"$OMG_NATIVE" --build tests/foreign/ntfs_test.omg "$osb_d/ntfs" >/dev/null 2>&1
 osb_add=(--add "$osb_d/mount=bin/umount")
-for osb_p in ufuse ufwrite mount omg-mount uforeign; do osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p"); done
+for osb_p in ufuse ufwrite mount omg-mount uforeign calls; do osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p"); done
 for osb_p in ext4 inline ext2 crash clusters ntfs asleep btrfs; do
     gzip -dc "tests/foreign/disks/$osb_p.img.gz" > "$osb_d/$osb_p.img"
     # Users and groups have 16 bits here. Who does not fit in there is nobody.
@@ -4412,7 +4415,8 @@ done
 "$osb_d/linux" "$osb_d/lvm.img" "$osb_d/luks.img" 2 aes-xts-plain64 64 sha256 argon2id 512 secret
 osb_add+=(--add "$osb_d/key.BEK=want/key" --add tests/foreign/disks/exfat.txt=want/exfat)
 osb_build=$("$OSB_W/build_os" --size 40 "${osb_add[@]}" "$osb_d/os" 2>&1)
-assert_contains "an image with programs for that" "26 files" "$osb_build"
+assert_contains "an image with programs for that" "27 files" "$osb_build"
+cp "$osb_d/ntfs.img" "$osb_d/changed.img"
 
 # A stick with FAT, which the kernel mounts by itself, beside them.
 osb_fat=()
@@ -4433,7 +4437,8 @@ osb_start foreign "$osb_d/os.img" -M q35 -smp 2 -nic none -fw_cfg "name=opt/omgo
     -drive "if=none,id=d10,format=raw,snapshot=on,file=$osb_d/bit.img" -device virtio-blk-pci,drive=d10 \
     -drive "if=none,id=d11,format=raw,snapshot=on,file=$osb_d/togo.img" -device usb-storage,id=st3,drive=d11,bus=usb.0 \
     -drive "if=none,id=d12,format=raw,snapshot=on,file=$osb_d/luks.img" -device virtio-blk-pci,drive=d12 \
-    -drive "if=none,id=d13,format=raw,snapshot=on,file=$osb_d/btrfs.img" -device virtio-blk-pci,drive=d13
+    -drive "if=none,id=d13,format=raw,snapshot=on,file=$osb_d/btrfs.img" -device virtio-blk-pci,drive=d13 \
+    -drive "if=none,id=d14,format=raw,file=$osb_d/changed.img" -device virtio-blk-pci,drive=d14
 osb_wait '^\[OMG-OS\] Console ready'
 
 # osb_printed <command> <last line>: run it, and show what it has printed on the terminal
@@ -4467,6 +4472,15 @@ assert_eq "without saying where, they are in /media, each of them once" "$(cat t
     "$(osb_printed "uforeign media vda vdb" "media done" | grep -v PLAIN)"
 [ "${#osb_fat[@]}" -eq 0 ] ||
     assert_eq "and a stick of the kernel's own beside them" "2" "$(grep -c '^\[TERM\] /dev/sdh /media/PLAIN vfat rw' "$OSB_LOG")"
+
+# An NTFS that is written to, by the same calls as an ordinary disk here. umount comes back when
+# nothing is left to do, so the disk is copied at once.
+mkdir "$osb_d/ordinary"
+assert_eq "random calls give the same on an NTFS as on an ordinary disk" "umount: , 0 left" \
+    "$(osb_printed "uforeign calls vdf /mnt 7 1500 simple" "umount: " | diff <(cd "$osb_d/ordinary" && "$osb_d/calls" 7 1500 simple 2>&1 | sed 's/Größe 語/Gr??e ?/g') - | sed -n '/^[0-9]/d; s/^> //; 1,8p')"
+cp "$osb_d/changed.img" "$osb_d/after.img"
+assert_eq "after umount everything is on the disk, and nothing is wrong with it" "the same
+all is well" "$("$osb_d/ntfs" same "$osb_d/after.img" x "$osb_d/ordinary" 2>&1; "$osb_d/ntfs" check "$osb_d/after.img" 2>&1)"
 
 osb_type "omg-mount /dev/sdg /mnt"
 osb_type "uforeign there /mnt"

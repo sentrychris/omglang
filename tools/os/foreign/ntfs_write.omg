@@ -1,0 +1,1664 @@
+;;;omg
+
+# tools/os/foreign/ntfs_write.omg
+#
+# Changes the filesystem of Windows. What reads it is ntfs.omg, and this is the same object with
+# more in it: files can be made, written, cut, renamed and removed.
+#
+# What keeps the files of others whole:
+#
+# - Nothing is changed unless Windows has closed the disk, and finds nothing wrong with it. While
+#   Windows is asleep it remembers what was on the disk, and would write over it.
+# - Before the first change the disk is marked as "to be checked", and when all is written that
+#   mark goes away, some seconds later. If the power fails between those, Windows checks the disk
+#   before it uses it. Until then nothing is changed here either.
+# - The journal of Windows ($LogFile) is emptied then: what it says is older than our changes. The
+#   list of changes that programs such as a search or a backup read ($UsnJrnl) gets a new number,
+#   which tells them that they have missed some, and have to look at all files again.
+# - When something goes wrong in the middle of a change, there are no more changes, and the mark
+#   stays.
+#
+# A file is changed in memory, in the form that `_load` gives it, and then `store` writes its
+# records anew. So what is on the disk is always all of it, but for the sizes and times that
+# are in directories, too. Those are put right when the file is closed.
+
+import "disk.omg" as disk
+import "ntfs.omg" as ntfs
+import "ntfs_bits.omg" as bits
+import "ntfs_rights.omg" as rights
+import "ntfs_tree.omg" as tree
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc u48 := disk.u48
+alloc u64 := disk.u64
+alloc put16 := disk.put16
+alloc put32 := disk.put32
+alloc put64 := disk.put64
+alloc damaged := disk.damaged
+alloc refuse := disk.refuse
+
+alloc STANDARD := ntfs.STANDARD
+alloc LIST := ntfs.LIST
+alloc FILE_NAME := ntfs.FILE_NAME
+alloc OBJECT_ID := 0x40
+alloc RIGHTS := 0x50
+alloc VOLUME_INFO := ntfs.VOLUME_INFO
+alloc DATA := ntfs.DATA
+alloc INDEX_ROOT := ntfs.INDEX_ROOT
+alloc BITMAP := ntfs.BITMAP
+alloc REPARSE := ntfs.REPARSE
+alloc END := ntfs.END
+# What may move out of the record of a file into clusters when there is too much in it.
+alloc MOVABLE := [RIGHTS, DATA, BITMAP, REPARSE, 0xE0, 0x100]
+
+alloc RECORD := ntfs.RECORD
+alloc ROOT := ntfs.ROOT
+alloc FILE_VOLUME := 3
+alloc FILE_SECURE := 9
+alloc FILE_EXTEND := 11
+
+alloc EPERM := 1
+alloc ENOENT := 2
+alloc EIO := 5
+alloc EACCES := 13
+alloc EEXIST := 17
+alloc ENOTDIR := 20
+alloc EISDIR := 21
+alloc EINVAL := 22
+alloc EFBIG := 27
+alloc ENOSPC := 28
+alloc EROFS := 30
+alloc ENAMETOOLONG := 36
+alloc ENOTEMPTY := 39
+alloc EOPNOTSUPP := 95
+
+alloc IS_COMPRESSED := 0x00FF           # flags of an attribute
+alloc IS_SPARSE := 0x8000
+alloc AT_READONLY := ntfs.AT_READONLY   # and of a file
+alloc AT_ARCHIVE := 0x20                # to be saved by the next backup
+alloc AT_ENCRYPTED := 0x4000
+alloc AT_DIR := 0x1000_0000
+alloc IN_USE := 1                       # of a record
+alloc IS_DIR := 2
+
+alloc DIRTY := 1                        # of a disk: to be checked
+alloc KNOWN := 0x8081                   # its flags that are no reason to leave it alone
+alloc NAMES := ntfs.NAMES
+alloc LONGEST := 255                    # units in a name
+alloc SPARE := 24                       # clusters that a change may need for lists and names
+alloc MOST_LOADED := 256
+alloc AT_ONCE := 1_048_576
+alloc SINCE_1601 := ntfs.SINCE_1601
+
+proc now() { return (time_us() + SINCE_1601 * 1_000_000) * 10 }
+
+# --- names -------------------------------------------------------------------------------
+
+# From UTF-8 to the units of UTF-16, or none when it is no text.
+proc wide(text) {
+    alloc [b, out, i] := [string_bytes(text), [], 0]
+    loop i < length(b) {
+        alloc c := b[i]
+        alloc more := c < 0x80 ? 0 : (c >= 0xC2 and c < 0xE0 ? 1 : (c >= 0xE0 and c < 0xF0 ? 2 : (c >= 0xF0 and c < 0xF5 ? 3 : -1)))
+        if more < 0 or i + more >= length(b) { return none }
+        if more > 0 { c := c & (0x3F >> more) }
+        for k in 1..more + 1 {
+            if b[i + k] & 0xC0 != 0x80 { return none }
+            c := (c << 6) | (b[i + k] & 63)
+        }
+        if more == 2 and c < 0x800 or more == 3 and (c < 0x10000 or c > 0x10FFFF) { return none }
+        i += more + 1
+        if c < 0x10000 { append(out, c) } else {
+            append(out, 0xD800 + ((c - 0x10000) >> 10))
+            append(out, 0xDC00 + ((c - 0x10000) & 0x3FF))
+        }
+    }
+    return out
+}
+proc _packed(units) {
+    alloc b := bytes_repeat(0, length(units) * 2)
+    for i, c in units { put16(b, i * 2, c) }
+    return b
+}
+
+# What Windows takes for a device wherever it stands: a file with such a name could not be opened
+# there, nor removed.
+alloc DEVICES := ["CON", "PRN", "AUX", "NUL"]
+proc _is_device(units) {
+    alloc word := ""
+    for c in units {
+        if c == 46 or c == 58 { break }
+        if c > 0xFF { return false }
+        word += chr(c >= 97 and c <= 122 ? c - 32 : c)
+    }
+    loop length(word) > 0 and word[-1] == " " { word := word[:-1] }
+    if word in DEVICES { return true }
+    if length(word) != 4 or not (word[:3] in ["COM", "LPT"]) { return false }
+    return word[3] in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "\u{B9}", "\u{B2}", "\u{B3}"]
+}
+
+# The units of a name that Windows can use as well.
+proc checked(name) {
+    alloc units := wide(name)
+    if units == none or length(units) == 0 { refuse(EINVAL) }
+    if length(units) > LONGEST { refuse(ENAMETOOLONG) }
+    for c in units { if c < 32 or c in [34, 42, 47, 58, 60, 62, 63, 92, 124] { refuse(EINVAL) } }
+    if units[-1] in [32, 46] or _is_device(units) { refuse(EINVAL) }
+    return units
+}
+
+# --- where a file is -----------------------------------------------------------------------
+
+# How many bytes a number with a sign needs.
+proc _width(n) {
+    alloc k := 1
+    loop n >= 1 << (8 * k - 1) or n < 0 - (1 << (8 * k - 1)) { k += 1 }
+    return k
+}
+
+# Runs as they are written in a record, from number `i` on, at most `room` bytes. And the number of
+# the first one that did not fit.
+proc _coded(runs, i, room) {
+    alloc [out, before] := [to_bytes([]), 0]
+    loop i < length(runs) {
+        alloc [first, where, count] := runs[i]
+        alloc n := _width(count)
+        alloc by := where - before
+        alloc m := where < 0 ? 0 : _width(by)
+        if length(out) + 1 + n + m + 1 > room { break }
+        append(out, m << 4 | n)
+        for k in 0..n { append(out, (count >> (8 * k)) & 255) }
+        for k in 0..m { append(out, (by >> (8 * k)) & 255) }
+        if where >= 0 { before := where }
+        i += 1
+    }
+    append(out, 0)
+    return [out, i]
+}
+
+proc _end_of(runs) { return length(runs) == 0 ? 0 : runs[-1][0] + runs[-1][2] }
+
+# Puts [where, count] behind the others, as one with the last if it goes on there.
+proc _join(runs, where, count) {
+    if length(runs) > 0 {
+        alloc last := runs[-1]
+        if where < 0 and last[1] < 0 or where >= 0 and last[1] >= 0 and last[1] + last[2] == where {
+            runs[-1] := [last[0], last[1], last[2] + count]
+            return none
+        }
+    }
+    append(runs, [_end_of(runs), where, count])
+    return none
+}
+
+proc _upto(n, by) { return (n + by - 1) // by * by }
+
+class Writer extends ntfs.Ntfs {
+    proc init(d) {
+        super.init(d)
+        self.files := {}                # those that were changed or are about to be, by number
+        self.open := {}                 # open files: how often, and whether they have no name any more
+        self.stale := {}                # files whose directories have old sizes and times
+        self.marked := false            # the disk says that it has to be checked
+        self.ready := false
+        self.broken := false
+        self.touched := false           # something of the change that is being made is on the disk
+        self.zeros := bytes_repeat(0, AT_ONCE)
+        self.wide_enough := self.record >= 1024 and self.record <= 4096
+    }
+
+    # Why nothing can be changed here, as a word: "asleep", "check", "old", "strange", "damaged". Or none.
+    proc why_not() {
+        if self._is_asleep() or not self._is_closed() { return "asleep" }
+        for a in self._parts_of(FILE_VOLUME) {
+            if a.type != VOLUME_INFO { continue }
+            if a.far or length(a.value) < 12 { return "damaged" }
+            alloc flags := u16(a.value, 10)
+            if flags & DIRTY != 0 { return "check" }
+            if a.value[8] != 3 or not (a.value[9] in [0, 1]) { return "old" }
+            if flags & ~KNOWN != 0 or not self.wide_enough { return "strange" }
+        }
+        try { self._look_first() } except e { return "damaged" }
+        return none
+    }
+
+    # What has to be right before the first change. Nothing is written here.
+    proc _look_first() {
+        # The first files are there twice.
+        alloc b := self.d.read(0, 512)
+        self.copy := u64(b, 0x38) * self.cluster
+        self.copies := self.cluster > 4 * self.record ? self.cluster // self.record : 4
+        for k in 0..4 {
+            alloc one := self._stretch(self.table, k * self.record, self.record)
+            alloc two := self.d.read(self.copy + k * self.record, self.record)
+            if self._fixed(one, "FILE") != self._fixed(two, "FILE") { damaged("the second copy of the first files") }
+        }
+        alloc up := self._stream(self._parts_of(10), DATA, "")
+        if up == none or up.size != 131072 { damaged("the list of capital letters") }
+        alloc t := self._stretch(up, 0, 131072)
+        self.up := [u16(t, i * 2) for i in 0..65536]
+        self.by_name := tree.by_name(self.up)
+        alloc used := self._stream(self._parts_of(6), DATA, "")
+        if used == none or "value" in used or used.valid < (self.count + 7) // 8 { damaged("what is in use on the disk") }
+        self.space := bits.Bits(self.count, proc(at, n) { return self._stretch(used, at, n) }, proc(at, p) { return self._put_runs(used.runs, at, p) })
+        self.numbers := self._numbers()
+        return none
+    }
+
+    # Which records of the list of files are in use.
+    proc _numbers() {
+        alloc used := self._stream(self._parts_of(0), BITMAP, "")
+        alloc count := self.table.valid // self.record
+        if used == none or used.valid < (count + 7) // 8 { damaged("the list of files") }
+        if "value" in used {
+            # Only on a disk that is very small and new. The list has to be in clusters to grow.
+            damaged("the list of files")
+        }
+        return bits.Bits(count, proc(at, n) { return self._stretch(used, at, n) }, proc(at, p) { return self._put_runs(used.runs, at, p) })
+    }
+
+    # --- the mark -----------------------------------------------------------------------------
+
+    # Makes a change: act() does it, and says no with disk.refuse before anything is different.
+    proc _change(act) {
+        if self.broken { refuse(EROFS) }
+        if self.d.put == none { refuse(EROFS) }
+        if length(self.files) > MOST_LOADED { self.files := {} }
+        self.touched := false
+        try {
+            if not self.marked {
+                self._begin()
+                self.touched := false
+            }
+            return act()
+        } except e {
+            if self.touched or disk.refused(e) == 0 { self.broken := true }
+            self.files := {}
+            self._forget_all()
+            panic(disk.refused(e) != 0 and self.broken ? f"refused: {EIO} {e}" : disk.reason(e))
+        }
+    }
+
+    proc _begin() {
+        if not self.ready {
+            if self.why_not() != none { refuse(EROFS) }
+            self.left := self.space.free_count()
+            self.records_left := self.numbers.free_count()
+            for k in 0..ntfs.FIRST_USER { if not self.numbers.is_set(k) { self.records_left -= 1 } }
+            self.place := 0
+            self.next := ntfs.FIRST_USER
+        }
+        self._mark(true)
+        self.d.sync()
+        if not self.ready {
+            self._empty_log()
+            self._new_journal()
+            self.ready := true
+        }
+        return none
+    }
+
+    proc _mark(on) {
+        alloc f := self._load(FILE_VOLUME)
+        alloc a := self.part(f, VOLUME_INFO, "")
+        alloc flags := u16(a.value, 10)
+        put16(a.value, 10, on ? flags | DIRTY : flags & ~DIRTY)
+        self.store(f)
+        self.marked := on
+        return none
+    }
+
+    # All bits set: that is a journal in which nothing has ever been written.
+    proc _empty_log() {
+        alloc log := self._stream(self._parts_of(2), DATA, "")
+        if log == none or "value" in log { damaged("the journal") }
+        if self._stretch(log, 0, 16384) == bytes_repeat(255, 16384) { return none }
+        alloc full := bytes_repeat(255, AT_ONCE)
+        alloc at := 0
+        loop at < log.size {
+            alloc n := log.size - at < AT_ONCE ? log.size - at : AT_ONCE
+            self._put_runs(log.runs, at, n == AT_ONCE ? full : full[:n])
+            at += n
+        }
+        return none
+    }
+
+    # Whoever follows the list of changes gets told that this is a new one, which begins now. Windows
+    # gives everything in front of that back, and chkdsk wants the rest to begin with a whole page,
+    # and to be whole units of 16 clusters. No entry goes over the end of a page, so zeros up to one are
+    # nothing new.
+    proc _new_journal() {
+        alloc there := self.look(FILE_EXTEND, "$UsnJrnl")
+        if there == none { return none }
+        alloc f := self._load(there)
+        alloc [head, all] := [self.part(f, DATA, "$Max"), self.part(f, DATA, "$J")]
+        if head == none or head.far or length(head.value) < 32 or all == none { return none }
+        alloc unit := self.cluster * 16
+        if unit < 4096 { unit := 4096 }
+        if unit > 65536 { unit := 65536 }
+        alloc size := _upto(all.size, unit)
+        if size > all.size and all.valid == all.size and size <= _end_of(all.runs) * self.cluster {
+            self._put_runs(all.runs, all.size, bytes_repeat(0, size - all.size))
+            all.size := size
+            all.valid := size
+        }
+        put64(head.value, 16, now())
+        put64(head.value, 24, all.size)
+        return self.store(f)
+    }
+
+    # Writes everything that waits, and takes the mark away. Whoever calls this has seen that nothing
+    # was changed for some seconds.
+    proc settle() {
+        if not self.marked or self.broken { return none }
+        self._change(proc() {
+            self._put_right()
+            # A file without a name that somebody still reads would be lost space on the disk.
+            for k, one in self.open { if one.gone { return none } }
+            self.d.sync()
+            self._mark(false)
+            return self.d.sync()
+        })
+        return none
+    }
+    # The same for a program that wants to be sure (fsync), but the mark stays.
+    proc keep() {
+        if not self.marked { return none }
+        return self._change(proc() {
+            self._put_right()
+            return self.d.sync()
+        })
+    }
+    proc _put_right() {
+        for k in dict_keys(self.stale) {
+            if length(self.files) > MOST_LOADED { self.files := {} }
+            self._tell_names(int(k))
+        }
+        self.stale := {}
+        self.space.save()
+        self.numbers.save()
+        return none
+    }
+
+    # --- the parts of a file --------------------------------------------------------------------
+
+    # A file as it is changed: {nr, k, seq, flags, links, parts, records, list}. `k` is the number of
+    # its first record, `records` are all of them, {k, seq, mark, log}, and `list` the runs of its
+    # list of attributes, if that is in clusters. A part is {type, name, flags, far} with `value` and
+    # `indexed`, or `runs`, `size`, `valid` and `unit`.
+    proc _load(nr) {
+        alloc k := nr & RECORD
+        if k in self.files { return self.files[k] }
+        alloc b := self._record(nr)
+        if u48(b, 0x20) != 0 { damaged(f"file {k} is a part of another one") }
+        alloc f := {nr: k | (u16(b, 0x10) & 0x7FFF) << 48, k: k, flags: u16(b, 0x16), links: u16(b, 0x12), parts: [], records: [self._about(k, b)], list: [], tree: {}}
+        alloc here := self._attributes(b, nr)
+        alloc list := [a for a in here if a.type == LIST]
+        if length(list) > 0 {
+            if list[0].far { f.list := self._stream(here, LIST, "").runs }
+            alloc l := list[0].far ? self._whole(self._stream(here, LIST, "")) : list[0].value
+            alloc at := 0
+            loop at + 26 <= length(l) {
+                alloc other := u48(l, at + 16)
+                if length([r for r in f.records if r.k == other]) == 0 { append(f.records, self._about(other, self._record(other))) }
+                at += u16(l, at + 4)
+            }
+        }
+        alloc all := self._all(nr, b)
+        for a in all {
+            if not a.far {
+                append(f.parts, {type: a.type, name: a.name, flags: a.flags, far: false, value: a.value, indexed: a.indexed, size: length(a.value)})
+                continue
+            }
+            if a.first != 0 { continue }
+            alloc s := self._stream(all, a.type, a.name)
+            append(f.parts, {type: a.type, name: a.name, flags: a.flags, far: true, runs: s.runs, size: s.size, valid: s.valid, unit: s.unit})
+        }
+        self.files[k] := f
+        return f
+    }
+    proc _about(k, b) { return {k: k, seq: u16(b, 0x10), mark: u16(b, u16(b, 4)), log: b[8:16]} }
+
+    proc part(f, type, name) {
+        for a in f.parts { if a.type == type and a.name == name { return a } }
+        return none
+    }
+    proc add_part(f, type, name, value) {
+        alloc a := {type: type, name: name, flags: 0, far: false, value: value, indexed: type == FILE_NAME ? 1 : 0, size: length(value)}
+        append(f.parts, a)
+        return a
+    }
+    proc add_far(f, type, name) {
+        alloc a := {type: type, name: name, flags: 0, far: true, runs: [], size: 0, valid: 0, unit: 0}
+        append(f.parts, a)
+        return a
+    }
+    proc drop_part(f, a) {
+        if a.far { self._free_runs(a.runs) }
+        f.parts := [x for x in f.parts if not (x.type == a.type and x.name == a.name and (x.type != FILE_NAME or x.value == a.value))]
+        return none
+    }
+    proc set_value(f, a, value) {
+        a.value := value
+        a.size := length(value)
+        return none
+    }
+    proc get_part(a, at, n) {
+        if at < 0 or n < 0 or at + n > a.size { damaged("something lies behind the end of a file") }
+        return a.far ? self._stretch(a, at, n) : a.value[at:at + n]
+    }
+    proc put_part(f, a, at, b) {
+        if at < 0 or at + length(b) > a.size { damaged("something lies behind the end of a file") }
+        if a.far { return self._put_runs(a.runs, at, b) }
+        bytes_copy(b, 0, a.value, at, length(b))
+        return none
+    }
+    # Makes one larger, with zeros. For lists of the filesystem, not for contents of files.
+    proc grow_part(f, a, size) {
+        if not a.far {
+            a.value := a.value + bytes_repeat(0, size - a.size)
+            a.size := size
+            return none
+        }
+        self._more(a, size)
+        alloc from := a.size
+        a.size := size
+        self._put_zeros(a.runs, from, size)
+        a.valid := size
+        return none
+    }
+    proc _more(a, size) {
+        alloc need := (size + self.cluster - 1) // self.cluster - _end_of(a.runs)
+        if need <= 0 { return none }
+        alloc near := length(a.runs) > 0 and a.runs[-1][1] >= 0 ? a.runs[-1][1] + a.runs[-1][2] : -1
+        for [where, count] in self._take(need, near) { _join(a.runs, where, count) }
+        return none
+    }
+
+    # --- clusters ------------------------------------------------------------------------------
+
+    # Says no when the disk has not so many left, and some more for lists. Also sees to it that there
+    # are some records that nobody uses.
+    proc _need(clusters) {
+        if clusters + SPARE > self.left { refuse(ENOSPC) }
+        return self._need_records(8)
+    }
+    proc _need_records(n) {
+        if self.records_left >= n { return none }
+        # That is a change of its own, which is all there when it is done.
+        alloc before := self.touched
+        loop self.records_left < n { self._more_records() }
+        self.touched := before
+        return none
+    }
+
+    # n clusters, as [where, count], if they can be had right behind `near`, or in few pieces.
+    proc _take(n, near) {
+        if n > self.left { refuse(ENOSPC) }
+        alloc [all, before] := [n, self.touched]
+        alloc out := []
+        alloc space := self.space
+        if near >= 0 and near < self.count {
+            alloc many := space.free_there(near, near + n < self.count ? near + n : self.count)
+            if many > 0 {
+                self._use(out, near, many)
+                n -= many
+            }
+        }
+        # Behind the list of files there has to be room for it to grow: that is taken last.
+        alloc wall := self.table.runs[-1][1] + self.table.runs[-1][2]
+        alloc behind := self.count // 8 < 209_715_200 // self.cluster ? self.count // 8 : 209_715_200 // self.cluster
+        alloc end := wall + behind < self.count ? wall + behind : self.count
+        for round in 0..3 {
+            if n == 0 { break }
+            # Large pieces first.
+            alloc least := round == 0 ? (n < 256 ? n : 256) : 1
+            alloc from := self.place
+            alloc ways := [[from, self.count], [0, from]]
+            for [low, high] in round == 2 ? [[0, self.count]] : [*ways] {
+                loop n > 0 and low < high {
+                    if round < 2 and low >= wall and low < end { low := end }
+                    alloc at := space.free_from(low, high)
+                    if at >= high { break }
+                    if round < 2 and at >= wall and at < end {
+                        low := end
+                        continue
+                    }
+                    alloc most := round < 2 and at < wall and wall < high ? wall : high
+                    alloc many := space.free_there(at, at + n < most ? at + n : most)
+                    if many >= least or many >= n {
+                        self._use(out, at, many)
+                        n -= many
+                        self.place := at + many < self.count ? at + many : 0
+                    }
+                    low := at + many
+                }
+            }
+        }
+        if n > 0 { damaged("what is in use on the disk") }
+        if length(out) > 200 and self.records_left < length(out) // 100 + 8 {
+            # So many pieces need records to say where they are.
+            for [at, many] in out {
+                space.mark(at, many, false)
+                self.left += many
+            }
+            self.touched := before
+            self._need_records(length(out) // 100 + 8)
+            return self._take(all, near)
+        }
+        return out
+    }
+    proc _use(out, at, n) {
+        self.space.mark(at, n, true)
+        self.touched := true
+        self.left -= n
+        self.free := self.left * self.cluster
+        append(out, [at, n])
+        return none
+    }
+    proc _free_runs(runs) {
+        for [first, where, count] in runs {
+            if where < 0 { continue }
+            self.space.mark(where, count, false)
+            self.touched := true
+            self.left += count
+        }
+        self.free := self.left * self.cluster
+        return none
+    }
+
+    # Writes into clusters, from byte `at` of what the runs describe.
+    proc _put_runs(runs, at, b) {
+        alloc [done, end] := [0, length(b)]
+        if end == 0 { return none }
+        alloc low := ntfs._run_at(runs, at // self.cluster)
+        self.touched := true
+        loop done < end {
+            if low >= length(runs) { damaged("a piece of a file is missing") }
+            alloc [first, where, count] := runs[low]
+            alloc skip := at + done - first * self.cluster
+            alloc n := count * self.cluster - skip
+            if n > end - done { n := end - done }
+            if where < 0 { damaged("a piece of a file is missing") }
+            self.d.write(where * self.cluster + skip, done == 0 and n == end ? b : b[done:done + n])
+            done += n
+            low += 1
+        }
+        return none
+    }
+    # Zeros from byte `at` to `end`, where there are clusters. Holes are zeros already.
+    proc _put_zeros(runs, at, end) {
+        if at >= end { return none }
+        for i in ntfs._run_at(runs, at // self.cluster)..length(runs) {
+            alloc [first, where, count] := runs[i]
+            alloc low := first * self.cluster
+            if low >= end { break }
+            alloc high := low + count * self.cluster
+            alloc start := at > low ? at : low
+            alloc stop := end < high ? end : high
+            loop where >= 0 and start < stop {
+                alloc n := stop - start < AT_ONCE ? stop - start : AT_ONCE
+                self.touched := true
+                self.d.write(where * self.cluster + start - low, n == AT_ONCE ? self.zeros : self.zeros[:n])
+                start += n
+            }
+        }
+        return none
+    }
+
+    # --- records -------------------------------------------------------------------------------
+
+    # Puts a number at the end of every 512 bytes and what was there in front, and says which.
+    proc seal(b, at, mark) {
+        mark := mark >= 0xFFFE ? 1 : mark + 1
+        alloc n := length(b) // 512
+        put16(b, 4, at)
+        put16(b, 6, n + 1)
+        put16(b, at, mark)
+        for i in 1..n + 1 {
+            bytes_copy(b, i * 512 - 2, b, at + i * 2, 2)
+            put16(b, i * 512 - 2, mark)
+        }
+        return mark
+    }
+
+    # Writes a record, and the first ones a second time.
+    proc _put_record(r, b) {
+        bytes_copy(r.log, 0, b, 8, 8)
+        r.mark := self.seal(b, 0x30, r.mark)
+        self._put_runs(self.table.runs, r.k * self.record, b)
+        if r.k < self.copies { self.d.write(self.copy + r.k * self.record, b) }
+        return none
+    }
+
+    # A record that nobody uses.
+    proc _new_record() {
+        alloc n := self.numbers
+        alloc k := n.free_from(self.next, n.count)
+        if k >= n.count { k := n.free_from(ntfs.FIRST_USER, n.count) }
+        if k >= n.count {
+            k := n.count
+            self._more_records()
+            n := self.numbers
+        }
+        alloc r := {k: k, seq: 1, mark: 0, log: bytes_repeat(0, 8)}
+        alloc b := self._stretch(self.table, k * self.record, self.record)
+        if b[:4] == string_bytes("FILE") {
+            b := self._fixed(b, "FILE")
+            if u16(b, 0x16) & IN_USE != 0 { damaged("the list of files") }
+            r := self._about(k, b)
+            if r.seq == 0 { r.seq := 1 }
+        }
+        n.mark(k, 1, true)
+        self.records_left -= 1
+        self.touched := true
+        self.next := k + 1
+        return r
+    }
+    proc _free_record(k) {
+        alloc b := self._record(k)
+        alloc r := self._about(k, b)
+        put16(b, 0x16, u16(b, 0x16) & ~IN_USE)
+        put16(b, 0x10, r.seq == 0xFFFF ? 1 : r.seq + 1)
+        self._put_record(r, b)
+        self.numbers.mark(k, 1, false)
+        self.records_left += 1
+        if k < self.next { self.next := k }
+        if k in self.files { dict_delete(self.files, k) }
+        return self._forget(k)
+    }
+
+    # The list of files gets longer.
+    proc _more_records() {
+        alloc f := self._load(0)
+        if length(f.records) > 1 { refuse(ENOSPC) }
+        alloc a := self.part(f, DATA, "")
+        alloc now := self.numbers.count
+        alloc more := now // 64
+        if more < 64 { more := 64 }
+        if more > 4096 { more := 4096 }
+        alloc size := _upto((now + more) * self.record, self.cluster)
+        more := size // self.record - now
+        # Its runs have to fit into the first record, or nobody would find the others.
+        if self._size_with(f, a) + 32 > self.record - self._begin_of() - 8 { refuse(ENOSPC) }
+        if size // self.cluster - _end_of(a.runs) + SPARE > self.left { refuse(ENOSPC) }
+        self._more(a, size)
+        if self._size_with(f, a) > self.record - self._begin_of() - 8 { damaged("the list of files is in too many pieces") }
+        alloc table := {**self.table, runs: a.runs, size: size, valid: size}
+        for i in 0..more {
+            alloc b := bytes_repeat(0, self.record)
+            self._put_head(b, now + i, 1, 0, 0, 0, self._begin_of() + 8, 0)
+            put32(b, self._begin_of(), END)
+            self.seal(b, 0x30, 0)
+            self._put_runs(a.runs, (now + i) * self.record, b)
+        }
+        a.size := size
+        a.valid := size
+        alloc used := self.part(f, BITMAP, "")
+        alloc want := _upto((now + more + 7) // 8, 8)
+        self.numbers.save()
+        if want > used.size { self.grow_part(f, used, want) }
+        self.table := table
+        self.store(f)
+        self.numbers := self._numbers()
+        self.records_left += more
+        return none
+    }
+    proc _size_with(f, a) {
+        alloc n := 0
+        for x in f.parts { n += self._length_of(x) }
+        return n
+    }
+
+    proc _put_head(b, k, seq, links, flags, base, used, next) {
+        bytes_copy(string_bytes("FILE"), 0, b, 0, 4)
+        put16(b, 0x10, seq)
+        put16(b, 0x12, links)
+        put16(b, 0x14, self._begin_of())
+        put16(b, 0x16, flags)
+        put32(b, 0x18, used)
+        put32(b, 0x1C, self.record)
+        put64(b, 0x20, base)
+        put16(b, 0x28, next)
+        put32(b, 0x2C, k)
+        return none
+    }
+    proc _begin_of() { return _upto(0x30 + (self.record // 512 + 1) * 2, 8) }
+
+    # --- a file goes into its records -------------------------------------------------------------
+
+    # How long a part is in a record.
+    proc _length_of(a) {
+        alloc name := length(wide(a.name)) * 2
+        if not a.far { return _upto(_upto(24 + name, 8) + length(a.value), 8) }
+        return _upto(_upto(self._head_of(a) + name, 8) + length(_coded(a.runs, 0, 1 << 40)[0]), 8)
+    }
+    proc _head_of(a) { return a.flags & (IS_COMPRESSED | IS_SPARSE) != 0 ? 72 : 64 }
+
+    # How long the value of one that stays in the record can be, if all others stay as they are.
+    proc room_for(f, a) {
+        if length(f.records) > 1 { return 256 }
+        alloc n := self.record - self._begin_of() - 8 - _upto(24 + length(wide(a.name)) * 2, 8)
+        for x in f.parts { if x.type != a.type or x.name != a.name { n -= self._length_of(x) } }
+        return n < 256 ? 256 : n // 8 * 8
+    }
+
+    # The bytes of a part, without its number. Of one that is in clusters, those of its runs from
+    # number `i` on that fit into `room` bytes, and the number of the next.
+    proc _bytes_of(a, i, room) {
+        alloc name := _packed(wide(a.name))
+        if not a.far {
+            alloc at := _upto(24 + length(name), 8)
+            alloc b := bytes_repeat(0, _upto(at + length(a.value), 8))
+            put16(b, 10, 24)
+            bytes_copy(name, 0, b, 24, length(name))
+            put32(b, 16, length(a.value))
+            put16(b, 20, at)
+            b[22] := a.indexed
+            bytes_copy(a.value, 0, b, at, length(a.value))
+            return [_with_head(b, a, name), 0]
+        }
+        alloc head := i == 0 ? self._head_of(a) : 64
+        alloc at := _upto(head + length(name), 8)
+        alloc [map, next] := _coded(a.runs, i, (room // 8 * 8) - at)
+        alloc b := bytes_repeat(0, _upto(at + length(map), 8))
+        b[8] := 1
+        put16(b, 10, head)
+        bytes_copy(name, 0, b, head, length(name))
+        put16(b, 32, at)
+        bytes_copy(map, 0, b, at, length(map))
+        put64(b, 16, i == 0 ? 0 : a.runs[i][0])
+        put64(b, 24, (next == 0 ? 0 : a.runs[next - 1][0] + a.runs[next - 1][2]) - 1)
+        if i == 0 {
+            b[34] := a.unit
+            put64(b, 40, _end_of(a.runs) * self.cluster)
+            put64(b, 48, a.size)
+            put64(b, 56, a.valid)
+            if head == 72 {
+                alloc n := 0
+                for [first, where, count] in a.runs { if where >= 0 { n += count } }
+                put64(b, 64, n * self.cluster)
+            }
+        }
+        return [_with_head(b, a, name), next]
+    }
+
+    proc store(f) {
+        self._sort(f)
+        alloc most := self.record - self._begin_of() - 8
+        alloc sum := 0
+        for a in f.parts { sum += self._length_of(a) }
+        # What is large goes into clusters.
+        loop sum > most and f.k > 0 {
+            alloc best := none
+            for a in f.parts {
+                if a.far or not (a.type in MOVABLE) or length(a.value) < 80 { continue }
+                if best == none or length(a.value) > length(best.value) { best := a }
+            }
+            if best == none { break }
+            sum -= self._length_of(best)
+            self._go_far(best)
+            sum += self._length_of(best)
+            self.stale[f.k] := true
+        }
+        if sum <= most { self._store_in_one(f) } else {
+            if f.k < ntfs.FIRST_USER { damaged("there is too much in the first files") }
+            self._store_in_many(f, most)
+        }
+        return self._forget(f.k)
+    }
+
+    # In the order in which they have to be in a record: by kind, then by name.
+    proc _sort(f) {
+        alloc list := f.parts
+        for i in 1..length(list) {
+            alloc [a, k] := [list[i], i]
+            loop k > 0 and self._is_before(a, list[k - 1]) {
+                list[k] := list[k - 1]
+                k -= 1
+            }
+            list[k] := a
+        }
+        return none
+    }
+    proc _is_before(a, b) {
+        if a.type != b.type { return a.type < b.type }
+        if a.name == b.name { return false }
+        alloc [x, y] := [wide(a.name), wide(b.name)]
+        for i in 0..(length(x) < length(y) ? length(x) : length(y)) {
+            if self.up[x[i]] != self.up[y[i]] { return self.up[x[i]] < self.up[y[i]] }
+        }
+        return length(x) < length(y)
+    }
+
+    # A value that was in the record gets clusters.
+    proc _go_far(a) {
+        alloc value := a.value
+        dict_delete(a, "value")
+        dict_delete(a, "indexed")
+        a.far := true
+        a.runs := []
+        a.unit := a.flags & (IS_COMPRESSED | IS_SPARSE) != 0 and self.cluster <= 4096 ? 4 : 0
+        a.size := length(value)
+        a.valid := length(value)
+        self._more(a, _upto(length(value), self.cluster << a.unit))
+        self._put_runs(a.runs, 0, value)
+        self._put_zeros(a.runs, length(value), _end_of(a.runs) * self.cluster)
+        return none
+    }
+
+    proc _record_of(f, r, all, flags, links, base) {
+        alloc b := bytes_repeat(0, self.record)
+        alloc at := self._begin_of()
+        for i, one in all {
+            put16(one, 14, i)
+            bytes_copy(one, 0, b, at, length(one))
+            at += length(one)
+        }
+        put32(b, at, END)
+        self._put_head(b, r.k, r.seq, links, flags, base, at + 8, length(all))
+        return self._put_record(r, b)
+    }
+
+    proc _store_in_one(f) {
+        alloc all := [self._bytes_of(a, 0, self.record)[0] for a in f.parts]
+        self._record_of(f, f.records[0], all, f.flags, f.links, 0)
+        alloc rest := f.records[1:]
+        f.records := f.records[:1]
+        for r in rest { self._free_record(r.k) }
+        if length(f.list) > 0 { self._free_runs(f.list) }
+        f.list := []
+        return none
+    }
+
+    # With a list that says what is in which record.
+    proc _store_in_many(f, most) {
+        # The names of a directory first, because they always have to be in one piece.
+        alloc order := [a for a in f.parts if a.type == INDEX_ROOT] + [a for a in f.parts if a.type != INDEX_ROOT and a.type != STANDARD]
+        alloc standard := [a for a in f.parts if a.type == STANDARD]
+        if length(standard) != 1 { damaged(f"file {f.k}") }
+        alloc want := 24 + 32 * (length(f.parts) + 2)
+        if want > most // 3 { want := 96 }
+        alloc [places, list, far] := [none, none, false]
+        loop true {
+            alloc first := self._bytes_of(standard[0], 0, most)[0]
+            # A place is [part, bytes, first cluster].
+            places := [[[standard[0], first, 0]]]
+            alloc rooms := [most - length(first) - want]
+            for a in order {
+                alloc n := self._length_of(a)
+                alloc last := length(rooms) - 1
+                if n <= rooms[0] or n <= rooms[last] {
+                    alloc to := n <= rooms[0] ? 0 : last
+                    append(places[to], [a, self._bytes_of(a, 0, self.record)[0], 0])
+                    rooms[to] -= n
+                    continue
+                }
+                alloc i := 0
+                loop true {
+                    append(places, [])
+                    append(rooms, most)
+                    alloc [b, next] := self._bytes_of(a, i, most)
+                    append(places[-1], [a, b, i == 0 ? 0 : a.runs[i][0]])
+                    rooms[-1] -= length(b)
+                    if rooms[-1] < 0 or a.far and next == i and next < length(a.runs) { damaged(f"file {f.k}") }
+                    if not a.far or next >= length(a.runs) { break }
+                    i := next
+                }
+            }
+            list := 0
+            for p in places { for [a, b, at] in p { list += _upto(26 + length(wide(a.name)) * 2, 8) } }
+            far := 24 + list > want
+            if not far or want >= 96 and far and want < 24 + list and want == 96 { break }
+            want := 96
+        }
+        # As many records as that needs.
+        loop length(f.records) < length(places) { append(f.records, self._new_record()) }
+        alloc rest := f.records[length(places):]
+        f.records := f.records[:length(places)]
+        # The list, in the order of the parts, and pieces of one by where they begin.
+        alloc lines := []
+        for i, p in places {
+            _sort_places(p, self)
+            for id, one in p { append(lines, [one[0], one[2], i, id]) }
+        }
+        alloc l := to_bytes([])
+        for a in f.parts {
+            alloc mine := [x for x in lines if x[0].type == a.type and x[0].name == a.name and (a.type != FILE_NAME or x[0].value == a.value)]
+            for [x, at, i, id] in mine {
+                alloc name := _packed(wide(a.name))
+                alloc e := bytes_repeat(0, _upto(26 + length(name), 8))
+                put32(e, 0, a.type)
+                put16(e, 4, length(e))
+                e[6] := length(name) // 2
+                e[7] := 26
+                put64(e, 8, at)
+                alloc r := f.records[i]
+                put64(e, 16, r.k | r.seq << 48)
+                put16(e, 24, id + (i == 0 and id > 0 ? 1 : 0))
+                bytes_copy(name, 0, e, 26, length(name))
+                l := l + e
+            }
+        }
+        alloc part := {type: LIST, name: "", flags: 0, far: false, value: l, indexed: 0, size: length(l)}
+        if far {
+            alloc runs := f.list
+            part := {type: LIST, name: "", flags: 0, far: true, runs: runs, size: length(l), valid: length(l), unit: 0}
+            self._more(part, length(l))
+            self._put_runs(part.runs, 0, l)
+            self._put_zeros(part.runs, length(l), _end_of(part.runs) * self.cluster)
+            f.list := part.runs
+        } elif length(f.list) > 0 {
+            self._free_runs(f.list)
+            f.list := []
+        }
+        # The first record last: until then all is as it was before.
+        alloc base := f.k | f.records[0].seq << 48
+        alloc i := length(places) - 1
+        loop i > 0 {
+            self._record_of(f, f.records[i], [one[1] for one in places[i]], IN_USE, 0, base)
+            i -= 1
+        }
+        alloc head := [one[1] for one in places[0]]
+        alloc bytes := self._bytes_of(part, 0, most)
+        if far and bytes[1] < length(part.runs) { damaged("a list is in too many pieces") }
+        self._record_of(f, f.records[0], [head[0], bytes[0], *head[1:]], f.flags, f.links, 0)
+        for r in rest { self._free_record(r.k) }
+        return none
+    }
+
+    # What was read of a file before is not so any more.
+    proc _forget(k) {
+        for known in [self.nodes, self.parts, self.streams] {
+            known.drop(k)
+            known.drop(self._full(k))
+        }
+        self.units := disk.Memory(16)
+        return none
+    }
+    proc _forget_all() {
+        self.nodes := disk.Memory(1024)
+        self.dirs := disk.Names(disk.KEPT_NAMES)
+        self.parts := disk.Memory(64)
+        self.streams := disk.Memory(64)
+        self.units := disk.Memory(16)
+        return none
+    }
+    proc _full(k) { return k in self.files ? self.files[k].nr : k }
+
+    # --- directories -------------------------------------------------------------------------------
+
+    proc _tree_of(f, name, order) {
+        if not (name in f.tree) { f.tree[name] := tree.Tree(self, f, name, order) }
+        return f.tree[name]
+    }
+    proc _names_of(f) {
+        if f.flags & IS_DIR == 0 { refuse(ENOTDIR) }
+        return self._tree_of(f, NAMES, self.by_name)
+    }
+    proc _key(units) { return {raw: units, up: [self.up[c] for c in units]} }
+    # The key of an item, for a tree that has to put it in again.
+    proc key_of(t, item) {
+        if t.name == NAMES { return self._key(_units(item, 16)) }
+        return [u32(item, 16 + i * 4) for i in 0..u16(item, 10) // 4]
+    }
+
+    proc look(nr, name) {
+        if not ("up" in self) { return super.look(nr, name) }
+        alloc units := wide(name)
+        if units == none or length(units) > LONGEST { return none }
+        if self._node(nr).kind != "dir" { panic("this is no directory") }
+        alloc item := self._names_of(self._load(nr)).find(self._key(units))
+        # Not those that DOS had, and at the top not the files of the filesystem.
+        if item == none or item[16 + 0x41] == 2 or nr & RECORD == ROOT and u48(item, 0) < ntfs.FIRST_USER { return none }
+        return ntfs._reference(item, 0)
+    }
+
+    # Whether there is something that Windows would take for the same name.
+    proc _is_taken(f, units, but) {
+        alloc key := {raw: [], up: [self.up[c] for c in units]}
+        alloc item := self._names_of(f).find_from(key)
+        if item == none { return false }
+        alloc there := _units(item, 16)
+        if length(there) != length(units) { return false }
+        for i, c in there { if self.up[c] != key.up[i] { return false } }
+        return u48(item, 0) != but
+    }
+
+    # --- files are made and removed ------------------------------------------------------------------
+
+    proc _is_ours(nr) {
+        if nr & RECORD < ntfs.FIRST_USER and nr & RECORD != ROOT { refuse(EPERM) }
+        return none
+    }
+
+    proc make(dir, name, is_dir) {
+        return self._change(proc() {
+            alloc units := checked(name)
+            alloc d := self._load_dir(dir)
+            if self._is_taken(d, units, -1) { refuse(EEXIST) }
+            alloc standard := u32(self.part(d, STANDARD, "").value, 0x20)
+            # Whoever puts something there expects that it gets encrypted.
+            if standard & AT_ENCRYPTED != 0 { refuse(EACCES) }
+            self._need(8)
+            alloc who := self._rights_in(d, is_dir)
+            alloc r := self._new_record()
+            alloc f := {nr: r.k | (r.seq & 0x7FFF) << 48, k: r.k, flags: is_dir ? IN_USE | IS_DIR : IN_USE, links: 1, parts: [], records: [r], list: [], tree: {}}
+            alloc t := now()
+            alloc v := bytes_repeat(0, type_of(who) == 2 ? 72 : 48)
+            for at in [0, 8, 16, 24] { put64(v, at, t) }
+            put32(v, 0x20, is_dir ? 0 : AT_ARCHIVE)
+            if type_of(who) == 2 { put32(v, 0x34, who) }
+            self.add_part(f, STANDARD, "", v)
+            if type_of(who) != 2 { self.add_part(f, RIGHTS, "", who) }
+            self.add_part(f, FILE_NAME, "", self._name_for(f, d, units))
+            if is_dir {
+                alloc top := bytes_repeat(0, 48)
+                put32(top, 0, FILE_NAME)
+                put32(top, 4, 1)
+                put32(top, 8, self.index)
+                top[12] := self.index >= self.cluster ? self.index // self.cluster : self.index // 512
+                put32(top, 16, 16)
+                put32(top, 20, 32)
+                put32(top, 24, 32)
+                put16(top, 40, 16)
+                put16(top, 44, 2)
+                self.add_part(f, INDEX_ROOT, NAMES, top)
+            } else { self.add_part(f, DATA, "", to_bytes([])) }
+            self.files[f.k] := f
+            self.store(f)
+            self._link(d, f, self.part(f, FILE_NAME, "").value)
+            self._changed(d, t)
+            return f.nr
+        })
+    }
+
+    proc _load_dir(nr) {
+        self._is_ours(nr)
+        if self._node(nr).kind != "dir" { refuse(ENOTDIR) }
+        return self._load(nr)
+    }
+
+    # The attribute with the name of a file in the directory d.
+    proc _name_for(f, d, units) {
+        alloc v := bytes_repeat(0, 0x42 + 2 * length(units))
+        put64(v, 0, d.k | d.records[0].seq << 48)
+        v[0x40] := length(units)
+        for i, c in units { put16(v, 0x42 + i * 2, c) }
+        self._put_facts(f, v)
+        return v
+    }
+    # What is known of a file is there with each of its names once more.
+    proc _put_facts(f, v) {
+        alloc standard := self.part(f, STANDARD, "").value
+        bytes_copy(standard, 0, v, 8, 32)
+        alloc [data, link] := [self.part(f, DATA, ""), self.part(f, REPARSE, "")]
+        alloc is_dir := f.flags & IS_DIR != 0
+        put64(v, 40, is_dir or data == none ? 0 : (data.far ? self._room_of(data) : _upto(data.size, 8)))
+        put64(v, 48, is_dir or data == none ? 0 : data.size)
+        put32(v, 56, u32(standard, 0x20) & 0x0FFF_FFFF | (is_dir ? AT_DIR : 0))
+        put32(v, 60, link != none and not link.far ? u32(link.value, 0) : 0)
+        return none
+    }
+    # The bytes that it takes on the disk.
+    proc _room_of(a) {
+        if a.flags & (IS_COMPRESSED | IS_SPARSE) == 0 { return _end_of(a.runs) * self.cluster }
+        alloc n := 0
+        for [first, where, count] in a.runs { if where >= 0 { n += count } }
+        return n * self.cluster
+    }
+
+    proc _link(d, f, v) {
+        alloc item := bytes_repeat(0, _upto(16 + length(v), 8))
+        put64(item, 0, f.k | f.records[0].seq << 48)
+        put16(item, 8, length(item))
+        put16(item, 10, length(v))
+        bytes_copy(v, 0, item, 16, length(v))
+        alloc t := self._names_of(d)
+        t.add(item, self._key(_units(v, 0)))
+        return t.save()
+    }
+    proc _unlink(d, v) {
+        alloc t := self._names_of(d)
+        t.remove(self._key(_units(v, 0)))
+        return t.save()
+    }
+    # Something in a directory is different.
+    proc _changed(d, t) {
+        alloc v := self.part(d, STANDARD, "").value
+        put64(v, 8, t)
+        put64(v, 16, t)
+        self.store(d)
+        self.dirs.drop(d.nr)
+        self.dirs.drop(d.k)
+        self.stale[d.k] := true
+        return none
+    }
+
+    # In the directories where a file has a name, its sizes and times are put right.
+    proc _tell_names(k) {
+        if k < ntfs.FIRST_USER { return none }
+        # It may have been removed.
+        if not self.numbers.is_set(k) { return none }
+        alloc f := self._load(k)
+        alloc different := false
+        for a in f.parts {
+            if a.type != FILE_NAME { continue }
+            alloc old := a.value[8:0x40]
+            self._put_facts(f, a.value)
+            if a.value[8:0x40] == old { continue }
+            different := true
+            alloc d := self._load(ntfs._reference(a.value, 0))
+            alloc t := self._names_of(d)
+            alloc key := self._key(_units(a.value, 0))
+            alloc item := t.find(key)
+            if item == none { damaged("a name is missing in its directory") }
+            item := item[:]
+            bytes_copy(a.value, 0, item, 16, length(a.value))
+            t.change(item, key)
+            t.save()
+            self.store(d)
+        }
+        return different ? self.store(f) : none
+    }
+
+    # The name of a file in a directory, as an attribute, and that which DOS had for it.
+    proc _names_in(f, d, units) {
+        alloc out := []
+        alloc dos := false
+        for a in f.parts {
+            if a.type != FILE_NAME or u48(a.value, 0) != d.k { continue }
+            if _units(a.value, 0) == units and a.value[0x41] != 2 {
+                append(out, a)
+                dos := a.value[0x41] == 1
+            }
+        }
+        if length(out) == 0 { damaged("a name in a directory belongs to another file") }
+        if dos { for a in f.parts { if a.type == FILE_NAME and u48(a.value, 0) == d.k and a.value[0x41] == 2 { append(out, a) } } }
+        return out
+    }
+
+    # Whether a directory has nothing in it.
+    proc _is_empty(f) { return self._names_of(f).is_empty() }
+
+    proc remove(dir, name, is_dir) {
+        return self._change(proc() {
+            alloc d := self._load_dir(dir)
+            alloc nr := self.look(dir, name)
+            if nr == none { refuse(ENOENT) }
+            self._may_go(nr, is_dir)
+            self._take_name(d, self._load(nr), wide(name), now())
+            return none
+        })
+    }
+    # Says no if something cannot be removed.
+    proc _may_go(nr, is_dir) {
+        self._is_ours(nr)
+        alloc kind := self._node(nr).kind
+        if is_dir and kind != "dir" { refuse(ENOTDIR) }
+        if not is_dir and kind == "dir" { refuse(EISDIR) }
+        alloc f := self._load(nr)
+        if f.flags & IS_DIR != 0 and not self._is_empty(f) { refuse(ENOTEMPTY) }
+        return none
+    }
+    # A file loses one of its names, and is gone when that was the last.
+    proc _take_name(d, f, units, t) {
+        for a in self._names_in(f, d, units) {
+            self._unlink(d, a.value)
+            self.drop_part(f, a)
+            f.links -= 1
+        }
+        self._changed(d, t)
+        put64(self.part(f, STANDARD, "").value, 16, t)
+        if self.part(f, FILE_NAME, "") != none {
+            self.stale[f.k] := true
+            return self.store(f)
+        }
+        f.links := 0
+        if f.k in self.open {
+            self.open[f.k].gone := true
+            return self.store(f)
+        }
+        return self._destroy(f)
+    }
+    proc _destroy(f) {
+        # Two lists of the filesystem name files by something else.
+        alloc id := self.part(f, OBJECT_ID, "")
+        if id != none and not id.far and length(id.value) >= 16 { self._take_from("$ObjId", "$O", [u32(id.value, i * 4) for i in 0..4]) }
+        alloc link := self.part(f, REPARSE, "")
+        if link != none {
+            alloc tag := u32(self.get_part(link, 0, 4), 0)
+            self._take_from("$Reparse", "$R", [tag, f.k & 0xFFFF_FFFF, f.k >> 32 | f.records[0].seq << 16])
+        }
+        for a in f.parts { if a.far { self._free_runs(a.runs) } }
+        self._free_runs(f.list)
+        for r in f.records { self._free_record(r.k) }
+        if f.k in self.stale { dict_delete(self.stale, f.k) }
+        return none
+    }
+    proc _take_from(file, name, key) {
+        alloc nr := self.look(FILE_EXTEND, file)
+        if nr == none { return none }
+        alloc f := self._load(nr)
+        if self.part(f, INDEX_ROOT, name) == none { return none }
+        alloc t := self._tree_of(f, name, tree.by_numbers)
+        if t.find(key) == none { return none }
+        t.remove(key)
+        t.save()
+        return self.store(f)
+    }
+
+    # Gives something another name, also in another directory. What has that name already goes away,
+    # unless `keep`.
+    proc rename(dir, name, to_dir, to_name, keep) {
+        return self._change(proc() {
+            alloc [d, to] := [self._load_dir(dir), self._load_dir(to_dir)]
+            alloc nr := self.look(dir, name)
+            if nr == none { refuse(ENOENT) }
+            self._is_ours(nr)
+            alloc units := checked(to_name)
+            alloc f := self._load(nr)
+            alloc is_dir := self._node(nr).kind == "dir"
+            alloc there := self.look(to_dir, to_name)
+            if there == nr and d.k == to.k and name == to_name { return none }
+            if there != none and keep { refuse(EEXIST) }
+            if there == none and self._is_taken(to, units, d.k == to.k and self._key(wide(name)).up == self._key(units).up ? f.k : -1) { refuse(EEXIST) }
+            if is_dir and d.k != to.k and self._is_below(to, f.k) { refuse(EINVAL) }
+            if there != none and there != nr {
+                if is_dir and self._node(there).kind != "dir" { refuse(ENOTDIR) }
+                self._may_go(there, is_dir)
+            }
+            self._need(16)
+            alloc t := now()
+            # Two names of one file: then only the old one goes.
+            if there == nr { return self._take_name(d, f, wide(name), t) }
+            if there != none { self._take_name(to, self._load(there), units, t) }
+            for a in self._names_in(f, d, wide(name)) {
+                self._unlink(d, a.value)
+                self.drop_part(f, a)
+                f.links -= 1
+            }
+            put64(self.part(f, STANDARD, "").value, 16, t)
+            alloc v := self._name_for(f, to, units)
+            self.add_part(f, FILE_NAME, "", v)
+            f.links += 1
+            self.store(f)
+            self._link(to, f, v)
+            self._changed(d, t)
+            if to.k != d.k { self._changed(to, t) }
+            return none
+        })
+    }
+    # Whether a directory is the one with number k, or somewhere in it.
+    proc _is_below(d, k) {
+        for i in 0..4096 {
+            if d.k == k { return true }
+            if d.k == ROOT { return false }
+            alloc name := self.part(d, FILE_NAME, "")
+            if name == none { damaged("a directory without a name") }
+            d := self._load(ntfs._reference(name.value, 0))
+        }
+        damaged("directories are inside of each other")
+        return true
+    }
+
+    # --- who may use a new file on Windows ---------------------------------------------------------
+
+    # What a new file in the directory d gets from it: the number of a description that the disk
+    # has already, or a description.
+    proc _rights_in(d, is_dir) {
+        alloc key := is_dir ? "for a directory" : "for a file"
+        if key in d { return d[key] }
+        alloc mine := self._rights_of(d)
+        alloc out := rights.inherited(mine, is_dir)
+        alloc nr := self._known_rights(out)
+        d[key] := nr ?? out
+        return d[key]
+    }
+    proc _rights_of(f) {
+        alloc a := self.part(f, RIGHTS, "")
+        if a != none { return self.get_part(a, 0, a.size) }
+        alloc v := self.part(f, STANDARD, "").value
+        if length(v) < 72 { return none }
+        try {
+            alloc s := self._load(FILE_SECURE)
+            alloc item := self._tree_of(s, "$SII", tree.by_numbers).find([u32(v, 0x34)])
+            return item == none ? none : self._described(s, item)
+        } except e { return none }
+    }
+    # A description out of the list of them, from an item of one of the two trees that say where it is.
+    proc _described(s, item) {
+        alloc at := u16(item, 0)
+        alloc [from, n] := [u64(item, at + 8), u32(item, at + 16)]
+        if n < 20 + 20 or n > 65536 { damaged("who may use a file") }
+        return self.get_part(self.part(s, DATA, "$SDS"), from + 20, n - 20)
+    }
+    proc _known_rights(b) {
+        alloc h := 0
+        for i in 0..length(b) // 4 { h := (u32(b, i * 4) + ((h << 3) & 0xFFFF_FFFF | h >> 29)) & 0xFFFF_FFFF }
+        try {
+            alloc s := self._load(FILE_SECURE)
+            alloc t := self._tree_of(s, "$SDH", tree.by_numbers)
+            alloc from := 0
+            for i in 0..16 {
+                alloc item := t.find_from([h, from])
+                if item == none or u32(item, 16) != h { return none }
+                if self._described(s, item) == b { return u32(item, 20) }
+                from := u32(item, 20) + 1
+            }
+        } except e { }
+        return none
+    }
+
+    # --- contents ----------------------------------------------------------------------------------
+
+    # A file whose contents can be changed.
+    proc _load_file(nr) {
+        self._is_ours(nr)
+        alloc node := self._node(nr)
+        if node.kind == "dir" { refuse(EISDIR) }
+        if node.kind != "file" or node.reparse != 0 { refuse(EOPNOTSUPP) }
+        alloc f := self._load(nr)
+        alloc a := self.part(f, DATA, "")
+        if a != none and a.flags & ntfs.IS_ENCRYPTED != 0 { refuse(EACCES) }
+        if a != none and a.flags & IS_COMPRESSED > 1 { refuse(EOPNOTSUPP) }
+        return f
+    }
+
+    # Says no if the contents of a file cannot be changed.
+    proc may_write(nr) {
+        self._load_file(nr)
+        return none
+    }
+
+    # What a writer has changed: also a time, and that a backup has to save it.
+    proc _written(f) {
+        alloc v := self.part(f, STANDARD, "").value
+        alloc t := now()
+        put64(v, 8, t)
+        put64(v, 16, t)
+        put32(v, 0x20, u32(v, 0x20) | AT_ARCHIVE)
+        self.stale[f.k] := true
+        return self.store(f)
+    }
+
+    proc write(nr, at, b) {
+        return self._change(proc() {
+            alloc f := self._load_file(nr)
+            alloc end := at + length(b)
+            if at < 0 or end > 1 << 44 { refuse(EFBIG) }
+            if length(b) == 0 { return none }
+            alloc a := self.part(f, DATA, "")
+            if a == none { a := self.add_part(f, DATA, "", to_bytes([])) }
+            if not a.far {
+                alloc size := end > a.size ? end : a.size
+                if size <= self.record and self._fits(f, a, size) {
+                    if size > a.size { a.value := a.value + bytes_repeat(0, size - a.size) }
+                    a.size := size
+                    bytes_copy(b, 0, a.value, at, length(b))
+                    return self._written(f)
+                }
+                self._need(self._clusters(end) + 32)
+                self._go_far(a)
+            }
+            if a.flags & IS_COMPRESSED != 0 { self._write_packed(nr, f, a, at, b) } else { self._write_plain(f, a, at, b) }
+            return self._written(f)
+        })
+    }
+    proc _clusters(bytes) { return (bytes + self.cluster - 1) // self.cluster }
+
+    proc _fits(f, a, size) {
+        if length(f.records) > 1 { return size <= a.size }
+        alloc sum := 0 - self._length_of(a)
+        for x in f.parts { sum += self._length_of(x) }
+        return sum + _upto(24 + size, 8) <= self.record - self._begin_of() - 8
+    }
+
+    proc _write_plain(f, a, at, b) {
+        alloc end := at + length(b)
+        alloc have := _end_of(a.runs)
+        alloc sparse := a.flags & IS_SPARSE != 0
+        alloc unit := sparse ? 1 << a.unit : 1
+        if sparse {
+            # Only where something is written it gets clusters, in pieces of `unit`.
+            alloc low := at // self.cluster // unit * unit
+            alloc high := _upto(self._clusters(end), unit)
+            self._need(high - low + 64)
+            if have < high { _join(a.runs, -1, high - have) }
+            self._fill_holes(a, low, high)
+        } else {
+            self._need(self._clusters(end) - have)
+            self._more(a, end)
+        }
+        # What lies behind `valid` was never written.
+        if at > a.valid { self._put_zeros(a.runs, a.valid, at) }
+        self._put_runs(a.runs, at, b)
+        if end > a.valid { a.valid := end }
+        if end > a.size { a.size := end }
+        return none
+    }
+
+    # Clusters for the holes from cluster `low` to `high`, with zeros in them.
+    proc _fill_holes(a, low, high) {
+        alloc runs := []
+        alloc near := -1
+        for [first, where, count] in a.runs {
+            alloc end := first + count
+            if where >= 0 or end <= low or first >= high {
+                _join(runs, where, count)
+                if where >= 0 { near := where + count }
+                continue
+            }
+            alloc from := first > low ? first : low
+            alloc to := end < high ? end : high
+            if from > first { _join(runs, -1, from - first) }
+            for [w, n] in self._take(to - from, near) {
+                self._put_zeros([[0, w, n]], 0, n * self.cluster)
+                _join(runs, w, n)
+                near := w + n
+            }
+            if end > to { _join(runs, -1, end - to) }
+        }
+        a.runs := runs
+        return none
+    }
+
+    # Compressed files are changed in units of 16 clusters. What is written here is not compressed,
+    # which NTFS allows for each unit: it then has all of its clusters.
+    proc _write_packed(nr, f, a, at, b) {
+        alloc end := at + length(b)
+        alloc unit := self.cluster << a.unit
+        alloc many := 1 << a.unit
+        alloc [low, high] := [at // unit, (end + unit - 1) // unit]
+        self._need((high - low) * many + 64)
+        # What was never written in the unit where that begins is zeros from now on.
+        alloc [valid, first] := [a.valid, low]
+        if at > valid and valid % unit != 0 and valid // unit < low { first := valid // unit }
+        alloc have := _end_of(a.runs)
+        if have < high * many { _join(a.runs, -1, high * many - have) }
+        alloc s := {runs: a.runs, size: a.size, valid: valid, room: 0, unit: a.unit, flags: a.flags}
+        for k in first..high {
+            if k > first and k < low { continue }
+            alloc from := k * unit
+            alloc p := from < valid ? self._unit(nr, s, k, unit)[:] : bytes_repeat(0, unit)
+            if from < valid and valid < from + unit { bytes_copy(self.zeros, 0, p, valid - from, from + unit - valid) }
+            alloc start := at > from ? at : from
+            alloc stop := end < from + unit ? end : from + unit
+            if stop > start { bytes_copy(b, start - at, p, start - from, stop - start) }
+            self._whole_unit(a, k * many, many)
+            self._put_runs(a.runs, from, p)
+        }
+        self.units := disk.Memory(16)
+        if end > a.valid { a.valid := end }
+        if end > a.size { a.size := end }
+        return none
+    }
+    # All clusters for the unit that begins with cluster `low`. Those that it had are given back if
+    # they were not all.
+    proc _whole_unit(a, low, many) {
+        alloc [there, mine] := [0, []]
+        for [first, where, count] in a.runs {
+            alloc from := first > low ? first : low
+            alloc to := first + count < low + many ? first + count : low + many
+            if from < to and where >= 0 {
+                there += to - from
+                append(mine, [0, where + from - first, to - from])
+            }
+        }
+        if there == many { return none }
+        alloc runs := []
+        for [first, where, count] in a.runs {
+            alloc end := first + count
+            if end <= low or first >= low + many {
+                if first >= low + many and _end_of(runs) == low { self._join_new(runs, many) }
+                _join(runs, where, count)
+                continue
+            }
+            if first < low { _join(runs, where, low - first) }
+            if end > low + many {
+                if _end_of(runs) == low { self._join_new(runs, many) }
+                _join(runs, where < 0 ? -1 : where + low + many - first, end - low - many)
+            }
+        }
+        if _end_of(runs) == low { self._join_new(runs, many) }
+        a.runs := runs
+        return self._free_runs(mine)
+    }
+    proc _join_new(runs, n) {
+        alloc near := length(runs) > 0 and runs[-1][1] >= 0 ? runs[-1][1] + runs[-1][2] : -1
+        for [where, count] in self._take(n, near) { _join(runs, where, count) }
+        return none
+    }
+
+    # Makes a file shorter, or longer with zeros.
+    proc cut(nr, size) {
+        return self._change(proc() {
+            alloc f := self._load_file(nr)
+            if size < 0 or size > 1 << 44 { refuse(EFBIG) }
+            alloc a := self.part(f, DATA, "")
+            if a == none { a := self.add_part(f, DATA, "", to_bytes([])) }
+            if size == a.size { return self._written(f) }
+            if not a.far {
+                if size < a.size { self.set_value(f, a, a.value[:size]) } elif size <= self.record and self._fits(f, a, size) {
+                    self.set_value(f, a, a.value + bytes_repeat(0, size - a.size))
+                } else {
+                    self._need(self._clusters(size) + 32)
+                    self._go_far(a)
+                }
+                if not a.far { return self._written(f) }
+            }
+            alloc holes := a.flags & (IS_COMPRESSED | IS_SPARSE) != 0
+            alloc want := _upto(self._clusters(size), holes ? 1 << a.unit : 1)
+            if size < a.size {
+                if a.flags & IS_COMPRESSED != 0 and size % (self.cluster << a.unit) != 0 and size < a.valid {
+                    # What stays of the last unit must be zeros behind the end, when the file grows again.
+                    alloc unit := self.cluster << a.unit
+                    alloc from := size // unit * unit
+                    alloc s := {runs: a.runs, size: a.size, valid: a.valid, room: 0, unit: a.unit, flags: a.flags}
+                    alloc p := self._unit(nr, s, size // unit, unit)[:]
+                    self._need(1 << a.unit)
+                    bytes_copy(self.zeros, 0, p, size - from, unit - (size - from))
+                    self._whole_unit(a, from // self.cluster, 1 << a.unit)
+                    self._put_runs(a.runs, from, p)
+                    self.units := disk.Memory(16)
+                }
+                alloc [keep, gone] := [[], []]
+                for [first, where, count] in a.runs {
+                    if first + count <= want { append(keep, [first, where, count]) } elif first >= want { append(gone, [first, where, count]) } else {
+                        append(keep, [first, where, want - first])
+                        append(gone, [want, where < 0 ? -1 : where + want - first, first + count - want])
+                    }
+                }
+                a.runs := keep
+                self._free_runs(gone)
+                a.size := size
+                if a.valid > size { a.valid := size }
+            } else {
+                alloc have := _end_of(a.runs)
+                if holes {
+                    if want > have { _join(a.runs, -1, want - have) }
+                } else {
+                    self._need(want - have)
+                    self._more(a, size)
+                }
+                a.size := size
+            }
+            if size == 0 and not holes {
+                dict_delete(a, "runs")
+                a.far := false
+                a.value := to_bytes([])
+                a.indexed := 0
+            }
+            return self._written(f)
+        })
+    }
+
+    # Times in ns since 1970, and whether it may only be read. What is none stays as it is.
+    proc set(nr, mtime, atime, readonly) {
+        return self._change(proc() {
+            self._is_ours(nr)
+            alloc f := self._load(nr)
+            alloc v := self.part(f, STANDARD, "").value
+            alloc t := now()
+            if mtime != none { put64(v, 8, mtime // 100 + SINCE_1601 * 10_000_000) }
+            if atime != none { put64(v, 24, atime // 100 + SINCE_1601 * 10_000_000) }
+            if readonly != none { put32(v, 0x20, readonly ? u32(v, 0x20) | AT_READONLY : u32(v, 0x20) & ~AT_READONLY) }
+            put64(v, 16, t)
+            self.stale[f.k] := true
+            return self.store(f)
+        })
+    }
+
+    # --- open files -----------------------------------------------------------------------------------
+
+    proc hold(nr) {
+        alloc k := nr & RECORD
+        if k in self.open { self.open[k].count += 1 } else { self.open[k] := {count: 1, gone: false} }
+        return none
+    }
+    # Nobody has it open any more: then one without a name goes away.
+    proc release(nr) {
+        alloc k := nr & RECORD
+        if not (k in self.open) { return none }
+        self.open[k].count -= 1
+        if self.open[k].count > 0 { return none }
+        alloc gone := self.open[k].gone
+        dict_delete(self.open, k)
+        if gone { return self._change(proc() { return self._destroy(self._load(k)) }) }
+        # Now the directory gets to know how large it is.
+        if k in self.stale {
+            return self._change(proc() {
+                self._tell_names(k)
+                dict_delete(self.stale, k)
+                return none
+            })
+        }
+        return none
+    }
+}
+
+proc _with_head(b, a, name) {
+    put32(b, 0, a.type)
+    put32(b, 4, length(b))
+    b[9] := length(name) // 2
+    put16(b, 12, a.flags)
+    return b
+}
+
+# The units of a name in an attribute that begins at `at`.
+proc _units(b, at) { return [u16(b, at + 0x42 + i * 2) for i in 0..b[at + 0x40]] }
+
+proc _sort_places(p, w) {
+    for i in 1..length(p) {
+        alloc [one, k] := [p[i], i]
+        loop k > 0 and w._is_before(one[0], p[k - 1][0]) {
+            p[k] := p[k - 1]
+            k -= 1
+        }
+        p[k] := one
+    }
+    return none
+}
+
+proc open(d) { return Writer(d) }
