@@ -722,7 +722,7 @@ section "OMG-OS: programs that use USB devices themselves"
     grep -h '^alloc \(E[A-Z]*\|FD_\(FLAGS\|POS\|FILE\)\|O_ACCMODE\|O_RDONLY\|POLL_\(OUT\|ERROR\|HANG_UP\)\) *:=' \
         tools/os/kernel/fs.omg tools/os/kernel/icmp.omg tools/os/kernel/proc.omg tools/os/kernel/syscall.omg
     sed -nE '/^proc (ring_[a-z]*|trb_put)\(/,/^}/p' tools/os/kernel/xhci.omg
-    sed -nE '/^proc usb_(sleep|endpoint_command|endpoint_clear|control|control_now|descriptor|context|input_[a-z]*|exponent|open|address_again)\(/,/^}/p' \
+    sed -nE '/^proc usb_(sleep|endpoint_command|endpoint_clear|control|control_now|descriptor|context|input_[a-z]*|exponent|more|burst|open|open_at|start_over|address_again)\(/,/^}/p' \
         tools/os/kernel/usb.omg
     sed -nE '/^proc cstr_eq(_omg)?\(/,/^}/p' tools/os/kernel/hal.omg
     sed -n '/^proc hid_is_of(/,/^}/p' tools/os/kernel/usb_hid.omg
@@ -786,6 +786,29 @@ else
     hub_out=$("$OS_W/usb_hub" 20000 1 2>&1)
     assert_contains "every device that works is there once, whatever is pulled out meanwhile" \
         "rounds 20000 faults 0" "$hub_out"
+fi
+
+# === Disks on USB ===========================================================
+section "OMG-OS: disks on USB"
+
+# A disk is imitated that takes several commands at a time (UASP), or one, or both ways.
+{
+    cat tests/raw/lib.omg tests/os/usb_around.omg
+    grep -h '^alloc \(U[DR]_\|USB_\|HC_\|XH_CPARAMS\|XR_\|TRB_\|CC_\|CHAN_USB\)' \
+        tools/os/kernel/usb.omg tools/os/kernel/xhci.omg tools/os/kernel/usb_files.omg
+    sed -nE '/^proc (ring_[a-z]*|trb_put)\(/,/^}/p' tools/os/kernel/xhci.omg
+    sed -nE '/^proc usb_(burst|more|put_data)\(/,/^}/p' tools/os/kernel/usb.omg
+    cat tools/os/kernel/usb_disk.omg tools/os/kernel/usb_uas.omg tests/os/usb_uas.omg
+} > "$OS_W/usb_uas.omg"
+uas_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/usb_uas.omg" "$OS_W/usb_uas" 2>&1)
+if [ "$(file_magic "$OS_W/usb_uas")" != 7f454c46 ]; then
+    fail "tests/os/usb_uas.omg builds" "$uas_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/usb_uas.omg builds (not run here)"
+else
+    uas_out=$("$OS_W/usb_uas" 10000 1 2>&1)
+    assert_contains "what is read is what was written, and one mistake of the disk alone does no harm" \
+        "rounds 10000 faults 0" "$uas_out"
 fi
 
 # === Disks behind Intel's VMD ===============================================
