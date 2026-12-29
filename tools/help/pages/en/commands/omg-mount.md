@@ -51,6 +51,10 @@ If a disk of a Mac has several volumes, each is a directory. Some can be encrypt
 empty password you only see the others. The disk inside of a newer Mac (since about 2018) can only be read by
 that Mac.
 
+The backups on a disk of Time Machine are in its directory `Time Machine`, one for each time. Macs also keep
+some older states of their own files. They are in `.snapshots`, which `ls` and the file manager only show when you
+type its name, for example `/media/Macintosh HD/.snapshots`.
+
 ## Examples
 
     admin omg-mount /dev/sda3
