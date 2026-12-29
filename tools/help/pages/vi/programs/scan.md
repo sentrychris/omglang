@@ -1,4 +1,4 @@
-<!-- Translated from English page ef7e0d4e. -->
+<!-- Translated from English page 79096dbc. -->
 
 # Quét
 
@@ -26,6 +26,20 @@ Trong PDF tất cả các trang nằm trong một tệp. Với JPEG hoặc PNG m
 được đánh số. Bạn chọn điều đó ở chỗ ghi tên.
 
 `Escape` dừng máy quét. Khi máy không quét, phím này đóng cửa sổ, và hỏi trước nếu có những trang bạn chưa lưu.
+
+## Bản sao
+
+“In…” hoặc `Ctrl+P` chuyển các trang sang cửa sổ [in](print.md). Ở đó bạn chọn máy in và số bản. Những trang đã quét
+hai mặt được in hai mặt, nếu máy in làm được. Không cần lưu các trang để làm việc đó.
+
+## Máy quét yêu cầu mật khẩu
+
+Khi đó một hộp thoại sẽ hỏi mật khẩu. Nhiều máy quét chỉ cần mật khẩu, không cần tên. Cửa sổ quên mật khẩu khi bạn đóng
+nó, và mật khẩu không được ghi lại ở đâu cả. Nếu hộp thoại nói rằng người khác có thể đọc được mật khẩu, thì máy quét
+không mã hóa những gì được gửi đến nó. Khi đó hãy dùng một mật khẩu không mở được thứ gì khác.
+
+Nếu cửa sổ hỏi một máy quét có còn là máy cũ không, thì máy đó đưa ra chứng chỉ khác với trước đây. Điều đó là đúng nếu
+máy đã được cài đặt lại. Nếu không ai làm việc đó, hãy hỏi người phụ trách mạng.
 
 ## Khi không tìm thấy máy quét
 

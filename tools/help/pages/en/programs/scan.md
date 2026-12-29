@@ -28,6 +28,23 @@ several get numbers. You choose that where you write the name.
 `Escape` stops the scanner. When it does not scan, it closes the window, and asks first if
 there are pages that you have not saved.
 
+## Copies
+
+"Print…" or `Ctrl+P` hands the pages to the window that [prints](print.md). There you choose the
+printer and how many copies. Pages that were scanned on both sides are printed on both sides,
+if the printer can. The pages need not be saved for that.
+
+## A scanner that wants a password
+
+Then a dialog asks for it. Many scanners want only a password and no name. The window
+forgets it when you close it, and it is written down nowhere. If the dialog says that others
+could read the password, the scanner does not encrypt what is sent to it. Use one then that
+opens nothing else.
+
+If the window asks whether a scanner is still the same one, it shows another certificate than
+before. That is right after it was set up anew. If nobody has done that, ask who looks after
+the network.
+
 ## When no scanner is found
 
 It works with scanners that have "AirPrint" or "Mopria" on their box, as many printers with a

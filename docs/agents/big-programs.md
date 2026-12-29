@@ -622,6 +622,12 @@ Scanning ([`tools/scan/`](../../tools/scan/README.md)):
 - Scanners give the same answer for different things (409, 500, 503 and 404 can each mean
   "later"), so `Job.next` looks at the state of the job before it believes one.
 - A page stays the JPEG file that came. Do not unpack it to save it.
+- A second process meets the scanner that wants a password, and only the window can ask. So what goes
+  wrong brings `at {host, port, open}` with it (`with_place` in `lib/dialog.omg`), and the
+  window gives the next process the password in `escl.st.logins`, which `fork` hands on.
+- `web.omg` believes a certificate that no authority has signed only if `st.knows` says so.
+  For printers and scanners that is `tools/print/lib/trust.omg`; do not use it for anything
+  outside the house.
 - New oddities of real scanners belong into `tests/scan/scanner.omg` as a mood first.
 - Suite: `tests/run.sh scan`. No real scanner was ever near it.
 

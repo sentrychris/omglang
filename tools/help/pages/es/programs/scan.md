@@ -1,4 +1,4 @@
-<!-- Translated from English page ef7e0d4e. -->
+<!-- Translated from English page 79096dbc. -->
 
 # Escanear
 
@@ -30,6 +30,21 @@ imagen, y varias reciben números. Eso se elige donde se escribe el nombre.
 
 `Escape` detiene el escáner. Cuando no está escaneando, cierra la ventana, y antes pregunta si hay
 páginas que no ha guardado.
+
+## Copias
+
+«Imprimir…» o `Ctrl+P` pasa las páginas a la ventana que [imprime](print.md). Allí elige la impresora
+y cuántas copias quiere. Las páginas escaneadas por las dos caras se imprimen por las dos caras, si la
+impresora puede. Para eso no hace falta guardar las páginas.
+
+## Un escáner que pide una contraseña
+
+Entonces la pide un diálogo. Muchos escáneres solo quieren una contraseña y ningún nombre. La ventana la
+olvida cuando usted la cierra, y no se escribe en ningún sitio. Si el diálogo dice que otros podrían
+leer la contraseña, el escáner no cifra lo que se le envía. Use entonces una que no abra nada más.
+
+Si la ventana pregunta si un escáner sigue siendo el mismo, es que muestra un certificado distinto del
+de antes. Es correcto si se configuró de nuevo. Si nadie lo ha hecho, pregunte a quien se ocupa de la red.
 
 ## Cuando no se encuentra ningún escáner
 

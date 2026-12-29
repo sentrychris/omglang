@@ -27,7 +27,7 @@ Also there, or in the pull requests that are open on 2026-12-26:
 | Sound over USB, volume keys, `/dev/bus/usb` | [tools/os](../../tools/os/README.md) |
 | Files of cameras (PTP) and phones (MTP), also in the file manager | [tools/usb](../../tools/usb/README.md), [folders](../../tools/folders/README.md), [file manager](../../tools/apps/files/README.md) |
 | Printers on USB without a driver (IPP over USB) | [tools/print](../../tools/print/README.md) |
-| Scanning on the network and on USB (eSCL), item G44 | [tools/scan](../../tools/scan/README.md) |
+| Scanning on the network and on USB (eSCL), passwords, copies; certificates that printers and scanners sign themselves | [tools/scan](../../tools/scan/README.md) |
 
 No camera, phone, printer or scanner was ever near the last three. The imitated ones behave oddly in
 the ways that libmtp, libgphoto2, ipp-usb and sane-airscan make allowances for. When a real one
@@ -220,6 +220,8 @@ out of memory does not use up those retries.
 4. Updates from the network. A real VMD: the first laptop has one, switched off in
    its settings. A [stick for a try](../../tools/os/stick/README.md) writes nothing to the disks, so it
    can say what the driver finds there with VMD switched on.
-5. Scanners that want a password, copying (scan, then print), old printers that need a driver.
+5. Old printers and scanners that need a driver, and printers that want a password (D7). A job
+   waits in the background, where nobody can be asked, so the second needs a place for passwords
+   first. Scanners ask each time.
 6. Left out on purpose: writing to NTFS and to disks of Linux, shrinking partitions of others,
    installing beside another system on an MBR disk.

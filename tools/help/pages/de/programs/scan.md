@@ -1,4 +1,4 @@
-<!-- Translated from English page ef7e0d4e. -->
+<!-- Translated from English page 79096dbc. -->
 
 # Scannen
 
@@ -30,6 +30,23 @@ mehrere bekommen Nummern. Das wählen Sie dort, wo Sie den Namen schreiben.
 
 `Escape` hält den Scanner an. Wenn er nicht scannt, schließt es das Fenster und fragt vorher, falls
 es Seiten gibt, die Sie nicht gespeichert haben.
+
+## Kopien
+
+„Drucken …“ oder `Ctrl+P` gibt die Seiten an das Fenster, das [druckt](print.md). Dort wählen Sie den
+Drucker und wie viele Kopien es werden. Seiten, die auf beiden Seiten gescannt wurden, werden auch
+auf beiden Seiten gedruckt, wenn der Drucker das kann. Die Seiten müssen dafür nicht gespeichert sein.
+
+## Ein Scanner, der ein Passwort verlangt
+
+Dann fragt ein Dialog danach. Viele Scanner wollen nur ein Passwort und keinen Namen. Das Fenster
+vergisst es, wenn Sie es schließen, und es wird nirgends aufgeschrieben. Wenn der Dialog sagt, dass
+andere das Passwort lesen könnten, verschlüsselt der Scanner nicht, was man ihm schickt. Nehmen Sie
+dann eines, das sonst nichts öffnet.
+
+Wenn das Fenster fragt, ob ein Scanner noch derselbe ist, zeigt er ein anderes Zertifikat als bisher.
+Das ist richtig, wenn er neu eingerichtet wurde. Hat das niemand getan, fragen Sie, wer sich um das
+Netzwerk kümmert.
 
 ## Wenn kein Scanner gefunden wird
 

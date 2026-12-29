@@ -1,4 +1,4 @@
-<!-- Translated from English page ef7e0d4e. -->
+<!-- Translated from English page 79096dbc. -->
 
 # Skanowanie
 
@@ -29,6 +29,21 @@ kilka, dostają numery. Wybierasz to tam, gdzie wpisujesz nazwę.
 
 `Escape` zatrzymuje skaner. Gdy nie skanuje, klawisz ten zamyka okno, a przedtem pyta, jeśli są strony, które
 nie zostały zapisane.
+
+## Kopie
+
+„Drukuj…” lub `Ctrl+P` przekazuje strony do okna, które [drukuje](print.md). Tam wybierasz drukarkę i liczbę
+kopii. Strony zeskanowane z obu stron są drukowane z obu stron, jeśli drukarka to potrafi. Nie trzeba ich
+do tego zapisywać.
+
+## Skaner, który wymaga hasła
+
+Wtedy pyta o nie okno dialogowe. Wiele skanerów chce tylko hasła, bez nazwy. Okno zapomina je, gdy je
+zamkniesz, i nigdzie nie jest ono zapisywane. Jeśli okno mówi, że inni mogliby przeczytać hasło, skaner nie
+szyfruje tego, co się do niego wysyła. Użyj wtedy takiego, które nie otwiera niczego innego.
+
+Jeśli okno pyta, czy skaner jest nadal ten sam, to pokazuje on inny certyfikat niż wcześniej. To w porządku,
+jeśli skonfigurowano go od nowa. Jeśli nikt tego nie zrobił, zapytaj osobę, która dba o sieć.
 
 ## Gdy nie znaleziono skanera
 

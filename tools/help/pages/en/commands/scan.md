@@ -22,9 +22,20 @@ If there is paper in the feeder, all of it is scanned. Otherwise it is what lies
 - `-f`: overwrites files that are there already. Without it they stay, and pictures whose
   numbers are taken get a name like `letter 2-1.jpg`
 - `-q`: says nothing but errors
+- `-c`: copies: the pages are printed. They are only saved if there is a `FILE` too
+- `-P PRINTER`: copies on this printer, and not on the usual one
+- `-n COPIES`: so many copies
+
+A scanner that wants a password asks for it on the terminal each time.
 
 `Ctrl+C` stops the scanner. If something goes wrong, the pages before that are saved.
 If they cannot be saved, for example because the disk is full, it says where they are.
+
+## Examples
+
+    scan letter.pdf
+    scan -c -n 3
+    scan -c -s both -P office contract.pdf
 
 [scanners](scanners.md) says which scanners there are. There is a [window](../programs/scan.md)
 too, where you see the pages before you save them.

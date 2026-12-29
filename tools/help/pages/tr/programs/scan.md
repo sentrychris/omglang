@@ -1,4 +1,4 @@
-<!-- Translated from English page ef7e0d4e. -->
+<!-- Translated from English page 79096dbc. -->
 
 # Tarama
 
@@ -27,6 +27,21 @@ PDF'de bütün sayfalar tek dosyadadır. JPEG ya da PNG olarak her sayfa bir res
 Bunu adı yazdığınız yerde seçersiniz.
 
 `Escape` tarayıcıyı durdurur. Tarama yapılmıyorken pencereyi kapatır, kaydetmediğiniz sayfalar varsa önce sorar.
+
+## Kopyalar
+
+“Yazdır…” veya `Ctrl+P`, sayfaları [yazdıran](print.md) pencereye verir. Yazıcıyı ve kaç kopya olacağını orada
+seçersiniz. İki yüzü taranan sayfalar, yazıcı yapabiliyorsa iki yüze yazdırılır. Bunun için sayfaların
+kaydedilmesi gerekmez.
+
+## Parola isteyen bir tarayıcı
+
+O zaman bir iletişim kutusu parolayı sorar. Birçok tarayıcı yalnızca parola ister, ad istemez. Pencere, siz onu
+kapatınca parolayı unutur; parola hiçbir yere yazılmaz. Kutu, parolayı başkalarının okuyabileceğini söylüyorsa
+tarayıcı kendisine gönderilenleri şifrelemiyordur. O zaman başka hiçbir şeyi açmayan bir parola kullanın.
+
+Pencere bir tarayıcının hâlâ aynı olup olmadığını soruyorsa tarayıcı öncekinden farklı bir sertifika
+gösteriyordur. Yeniden kurulduysa bu doğrudur. Bunu kimse yapmadıysa ağla ilgilenen kişiye sorun.
 
 ## Tarayıcı bulunamadığında
 

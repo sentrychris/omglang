@@ -15,6 +15,11 @@ A star stands before the usual one.
 - `add ADDRESS NAME`: one that is not found by itself, such as
   `scanners add 192.168.1.20 Office`
 - `remove NAME`: not in the list any more
+- `trust NAME`: this scanner has a new certificate, and that is right
+
+Some scanners speak TLS and have signed their certificates themselves. The first one is
+believed and written down in `~/.config/omg/certificates.toml`. If a scanner shows another one
+later, nothing is sent to it until you say `trust`.
 
 Your scanners are in `~/.config/omg/scanners.toml`, and those for everybody on this
 computer in `/etc/scanners.toml`.

@@ -1,4 +1,4 @@
-<!-- Translated from English page ef7e0d4e. -->
+<!-- Translated from English page 79096dbc. -->
 
 # Scannen
 
@@ -30,6 +30,21 @@ afbeeldingen krijgen nummers. Dat kiest u waar u de naam schrijft.
 
 `Escape` stopt de scanner. Als die niet scant, sluit het het venster, en vraagt eerst of er pagina’s zijn
 die u niet hebt opgeslagen.
+
+## Kopieën
+
+‘Afdrukken…’ of `Ctrl+P` geeft de pagina’s aan het venster dat [afdrukt](print.md). Daar kiest u de
+printer en hoeveel kopieën het worden. Pagina’s die aan twee kanten zijn gescand, worden aan twee kanten
+afgedrukt, als de printer dat kan. De pagina’s hoeven daarvoor niet te zijn opgeslagen.
+
+## Een scanner die een wachtwoord wil
+
+Dan vraagt een dialoog erom. Veel scanners willen alleen een wachtwoord en geen naam. Het venster vergeet
+het als u het sluit, en het wordt nergens opgeschreven. Zegt de dialoog dat anderen het wachtwoord zouden
+kunnen lezen, dan versleutelt de scanner niet wat hem gestuurd wordt. Neem er dan een dat verder niets opent.
+
+Als het venster vraagt of een scanner nog dezelfde is, toont die een ander certificaat dan eerst. Dat klopt
+als hij opnieuw is ingesteld. Heeft niemand dat gedaan, vraag het dan aan wie voor het netwerk zorgt.
 
 ## Als er geen scanner gevonden wordt
 

@@ -1,4 +1,4 @@
-<!-- Translated from English page ef7e0d4e. -->
+<!-- Translated from English page 79096dbc. -->
 
 # Numériser
 
@@ -30,6 +30,22 @@ image, et plusieurs reçoivent des numéros. Cela se choisit là où vous écriv
 
 `Escape` arrête le scanner. Quand il ne numérise pas, cette touche ferme la fenêtre, et demande
 d’abord s’il y a des pages que vous n’avez pas enregistrées.
+
+## Copies
+
+«Imprimer…» ou `Ctrl+P` donne les pages à la fenêtre qui [imprime](print.md). Vous y choisissez
+l’imprimante et le nombre de copies. Les pages numérisées des deux côtés sont imprimées des deux côtés, si
+l’imprimante en est capable. Il n’est pas nécessaire d’enregistrer les pages pour cela.
+
+## Un scanner qui demande un mot de passe
+
+Une boîte de dialogue le demande alors. Beaucoup de scanners ne veulent qu’un mot de passe, sans nom. La
+fenêtre l’oublie quand vous la fermez, et il n’est écrit nulle part. Si la boîte de dialogue dit que
+d’autres pourraient lire le mot de passe, le scanner ne chiffre pas ce qu’on lui envoie. Prenez-en alors
+un qui n’ouvre rien d’autre.
+
+Si la fenêtre demande si un scanner est toujours le même, c’est qu’il présente un autre certificat
+qu’avant. C’est normal s’il a été réinstallé. Si personne ne l’a fait, demandez à qui s’occupe du réseau.
 
 ## Quand aucun scanner n’est trouvé
 

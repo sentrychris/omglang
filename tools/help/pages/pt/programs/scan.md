@@ -1,4 +1,4 @@
-<!-- Translated from English page ef7e0d4e. -->
+<!-- Translated from English page 79096dbc. -->
 
 # Digitalizar
 
@@ -29,6 +29,21 @@ várias recebem números. Isso se escolhe onde se escreve o nome.
 
 `Escape` para o scanner. Quando ele não está digitalizando, fecha a janela, e antes pergunta se há
 páginas que você não salvou.
+
+## Cópias
+
+“Imprimir…” ou `Ctrl+P` passa as páginas para a janela que [imprime](print.md). Lá você escolhe a
+impressora e quantas cópias quer. Páginas digitalizadas dos dois lados são impressas dos dois lados, se a
+impressora puder. Para isso não é preciso salvar as páginas.
+
+## Um scanner que pede uma senha
+
+Então uma caixa de diálogo pergunta por ela. Muitos scanners querem só uma senha e nenhum nome. A janela a
+esquece quando você a fecha, e ela não é escrita em lugar nenhum. Se o diálogo disser que outros poderiam
+ler a senha, o scanner não criptografa o que lhe é enviado. Use então uma que não abra mais nada.
+
+Se a janela perguntar se um scanner ainda é o mesmo, ele mostra um certificado diferente do anterior. Isso
+está certo se ele foi configurado de novo. Se ninguém fez isso, pergunte a quem cuida da rede.
 
 ## Quando nenhum scanner é encontrado
 
