@@ -469,6 +469,22 @@ bin/omg --build tools/desktop/shell/shell.omg omg-shell
   ([how](../../tests/reader/README.md)).
 - Suites: `tests/run.sh desktop desktop-shell reader`.
 
+## Reading scans: `tools/ocr/`
+
+What makes text out of pictures of text ([its README](../../tools/ocr/README.md)).
+
+- The networks in `models/` are those of Tesseract, byte for byte, without the lists of words. They are
+  not ours to change; their licence lies beside them.
+- `net.omg` counts like Tesseract, in whole numbers. When the network itself seems to be wrong, give the
+  same strip to `tesseract --psm 13` before you look for a mistake there: nearly always it is
+  the line (`layout.omg`) or its height (`_even_out`).
+- A rule in `layout.omg` that helps one page harms another one. Real pages decide, many of them, and some that
+  nobody has looked at while writing the rule. Their collections are not in the repository, because
+  not everybody may pass them on; the README says where they come from.
+- `found`, what reading a page gives, goes between processes as JSON. Only plain values belong
+  into it.
+- Suite: `tests/run.sh ocr`. Its pages are made by `tests/ocr/page.omg`.
+
 ## The voice: `tools/speech/`
 
 What the screen reader speaks with
@@ -709,6 +725,8 @@ Scanning ([`tools/scan/`](../../tools/scan/README.md)):
 - `web.omg` believes a certificate that no authority has signed only if `st.knows` says so.
   For printers and scanners that is `tools/print/lib/trust.omg`; do not use it for anything
   outside the house.
+- The words on a page are read by `tools/ocr/apart.omg`, which starts the program again as
+  `PROGRAM --words`. A program that uses it calls `apart.serve(args)` first of all.
 - New oddities of real scanners belong into `tests/scan/scanner.omg` as a mood first.
 - Suite: `tests/run.sh scan`. No real scanner was ever near it.
 
