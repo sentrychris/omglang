@@ -67,7 +67,7 @@ OS_BOOT_PART=1/2 tests/run.sh os-boot    # the same for the parts of os-boot
 [`seconds.txt`](seconds.txt) says about how long each suite takes; the longest are given out first,
 each to whoever has the least to do. A new suite needs no line there, only one that takes minutes
 does. Each run shows at its end how long the longest took, and `OMG_TEST_TIMES=FILE` keeps
-all of them. How many machines there are for each system stands in `scripts/ci-systems.sh`.
+all of them. A check that took 20 seconds says so, and with `OMG_TEST_LONG=2` one that took two. How many machines there are for each system stands in `scripts/ci-systems.sh`.
 
 ### Tests of OMG OS on a crowded computer
 
@@ -135,6 +135,9 @@ has stopped a pull request at least once.
   `file_info(...).mode` has no permissions for others. With Wine much of it can be seen here:
   `omg --build X.omg X.exe --target windows-x64`, then
   `env -i HOME=$HOME PATH=/usr/bin:/bin WINEDEBUG=-all wine X.exe`.
+- **macOS** has the bash of 2007: no `wait -n`, no `mapfile`, no `${x,,}`. Its `seq -s ' '` ends with a
+  space, and its `sed` knows no `\|`. All programs together have 4 MB of the memory that
+  `shared_make` gives, and one program eight pieces of it.
 
 ## Who is the referee?
 
