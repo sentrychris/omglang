@@ -19,31 +19,55 @@ import "../store.omg" as store
 import "../talking.omg" as talking
 
 # Finds the repository: the folder itself, the .git in it, or with ".git"
-# behind its name.
-proc enter(path, strict) {
-    if path[:1] == "~" { path := config.spread(path) }
-    alloc whole := repo.whole(path)
+# behind its name. none if there is none.
+proc find(path, strict) {
+    alloc whole := repo.whole(path[:1] == "~" ? config.spread(path) : path)
     for end in strict ? [""] : ["/.git", "", ".git/.git", ".git"] {
         alloc dir := whole + end
         if not file_exists(dir) { continue }
         if not is_dir(dir) { dir := repo.led_by(dir) }
-        if not repo.is_repository(dir) { continue }
-        repo.check_owner(dir, none)
-        repo.st.cwd := dir
-        repo.open(dir, none)
-        repo.st.bare := true
-        return none
+        if repo.is_repository(dir) { return dir }
     }
-    say.die(f"'{path}' does not appear to be a git repository")
+    return none
 }
 
-# Standard input and output as a connection.
-proc here() {
+proc enter(path, strict) {
+    alloc dir := find(path, strict)
+    if dir == none { say.die(f"'{path}' does not appear to be a git repository") }
+    repo.check_owner(dir, none)
+    repo.st.cwd := dir
+    repo.open(dir, none)
+    repo.st.bare := true
+}
+
+# Standard input and output as a connection. With `patience`, in seconds, it ends when
+# the other side sends or takes nothing for so long.
+proc here(patience) {
     alloc h := file_open("/dev/fd/0", "rb")
-    alloc line := talking.Line(proc() { return tcp_read(h, 262_144) }, proc(b) {
+    alloc write := proc(b) {
         cmd.put(b)
         cmd.flush()
-    }, none)
+    }
+    if patience > 0 {
+        cmd.flush()
+        alloc out := say.output()
+        write := proc(b) {
+            alloc at := 0
+            loop at < length(b) {
+                # so much can always be taken once there is room, and this one does not hang
+                alloc end := at + 4096 < length(b) ? at + 4096 : length(b)
+                if length(tcp_poll([], [out], patience * 1000)[1]) == 0 { say.die("timed out") }
+                alloc part := b[at:end]
+                alloc done := 0
+                loop done < length(part) { done += tcp_write(out, part, done) }
+                at := end
+            }
+        }
+    }
+    alloc line := talking.Line(proc() {
+        if patience > 0 { if length(tcp_poll([h], [], patience * 1000)[0]) == 0 { say.die("timed out") } }
+        return tcp_read(h, 262_144)
+    }, write, none)
     line.waits := proc() { return length(tcp_poll([h], [], 0)[0]) == 0 }
     return line
 }
@@ -54,8 +78,9 @@ alloc UPLOAD := "git-upload-pack [--[no-]strict] [--timeout=<n>] [--stateless-rp
 proc upload_pack(words) {
     alloc o := options.read(words, "strict timeout= stateless-rpc advertise-refs http-backend-info-refs", UPLOAD)
     if length(o.rest) != 1 { say.usage(options.shown(UPLOAD)) }
+    alloc patience := type_of(o.timeout) == 4 ? options.number(o.timeout, "timeout") : 0
     enter(o.rest[0], o.strict == true)
-    alloc line := here()
+    alloc line := here(patience)
     try {
         serving.serve(line, {stateless: o.stateless_rpc == true, advertise: o.advertise_refs == true or o.http_backend_info_refs == true, version: serving.version()})
     } except e { say.die(cmd.why(e)) }
@@ -67,7 +92,7 @@ proc receive_pack(words) {
     alloc o := options.read(words, "q,quiet stateless-rpc advertise-refs http-backend-info-refs skip-connectivity-check reject-thin-pack-for-testing", RECEIVE)
     if length(o.rest) != 1 { say.usage(options.shown(RECEIVE)) }
     enter(o.rest[0], false)
-    alloc line := here()
+    alloc line := here(0)
     try {
         receiving.receive(line, {stateless: o.stateless_rpc == true, advertise: o.advertise_refs == true or o.http_backend_info_refs == true, version: serving.version()})
     } except e { say.die(cmd.why(e)) }
@@ -118,7 +143,7 @@ proc backend(words) {
         alloc name := allowed(out.service)
         begin(f"{NEVER}Content-Type: application/x-git-{name}-advertisement\r\n")
         if serving.version() != 2 {
-            alloc line := here()
+            alloc line := here(0)
             line.put(f"# service=git-{name}\n")
             line.flush()
             line.send()
