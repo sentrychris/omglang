@@ -61,8 +61,8 @@ lands in all four in one change, with a test that runs on all four.
    other procs of the program can run belongs in `RUNS_PROCS` of
    `backend.omg`, and never in `MG_LOOKING` of `native-x64.omg`. A `bi_*`
    proc may not store into its parameters: the caller gives them back.
-9. The editors: an entry in `tools/lsp/words.omg`, with an example that
-   runs, and the name in the builtin list of
+9. `omg --doc` and the editors: an entry in `src/words.omg` (part of omg, so build it
+   again), with an example that runs, and the name in the builtin list of
    `vscode/syntaxes/omg.tmLanguage.json`. The `lsp` suite fails until both
    match `cc_builtins`, and until the example prints what it says.
 10. Docs: a line in [the built-in functions](../built-in-functions.md), the page that

@@ -47,7 +47,7 @@ The editor that uses them is `tools/apps/code` ([README](../../tools/apps/code/R
 - The protocol's places count UTF-16 units. In `tools/lsp` all places are bytes until `rpc.omg`
   and `render.omg` turn them round.
 
-- What is said about a builtin or a keyword is in `tools/lsp/words.omg`, by hand, and nowhere else.
+- What is said about a builtin or a keyword is in `src/words.omg`, by hand, and nowhere else.
 - All waiting and writing of `omg-lsp` goes through `tools/lsp/pipes.omg`. A `tcp_poll` or `tcp_read`
   anywhere else works as a program and hangs in the extension. `npm test` in `vscode/` runs the suite
   against the one in the extension.
