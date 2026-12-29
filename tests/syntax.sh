@@ -259,6 +259,29 @@ shown "a proc in both branches" 'proc f(a: {Int}): {Int} { alloc sep := 1 return
        |               ^^^
   3:10 |     proc sep() { return 1 }
        |          ^^^ it is declared here first"
+printf ';;;omg\nproc f() { return 1 }\n' > "$TMPDIR_TEST/part.omg"
+# An import that cannot be read says which one it is.
+mkdir -p "$TMPDIR_TEST/folder"
+shown "an import with an empty path" 'import "part.omg" as a import "" as b\n' \
+"ModuleImportError: the path of an import is empty on line 1 in FILE
+  1:31 | import \"part.omg\" as a import \"\" as b
+       |                               ^^"
+shown "a file that is not there" 'proc f() {\n    import "folder/part.omg" as a\n}\n' \
+"ModuleImportError: cannot import 'folder/part.omg': there is no '$TMPDIR_TEST/folder/part.omg' on line 2 in FILE
+  2:12 |     import \"folder/part.omg\" as a
+       |            ^^^^^^^^^^^^^^^^^"
+shown "a folder is no file" 'import "folder" as a\n' \
+"ModuleImportError: cannot import 'folder': '$TMPDIR_TEST/folder' is a directory on line 1 in FILE
+  1:8 | import \"folder\" as a
+      |        ^^^^^^^^"
+shown "a library that is not there" 'emit 1\nimport "std/nothing" as a\n' \
+"ModuleImportError: cannot import 'std/nothing': there is no '$TMPDIR_TEST/std/nothing.omg', and no such file in the standard library on line 2 in FILE
+  2:8 | import \"std/nothing\" as a
+      |        ^^^^^^^^^^^^^"
+shown "a file that imports itself" 'import "shown.omg" as a\n' \
+"ModuleImportError: recursive import of '$TMPDIR_TEST/shown.omg' on line 1 in FILE
+  1:8 | import \"shown.omg\" as a
+      |        ^^^^^^^^^^^"
 shown "words of other languages" 'while true {\n    emit 1\n}\nfunction f(x) {\n}\nretrun 5\n' \
 "SyntaxError: Unexpected token 'true' on line 1 in FILE
   1:7 | while true {
