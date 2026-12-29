@@ -122,6 +122,9 @@ emit nickname == none           # true
 emit nickname ?? "no nickname"  # no nickname
 ```
 
+You will meet it again with [lists and dicts](04-lists-and-dicts.md), where it helps out when a
+place is empty.
+
 ## Variables
 
 `alloc` makes a variable. From then on `:=` alone gives it another value:

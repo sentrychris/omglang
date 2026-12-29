@@ -189,7 +189,7 @@ emit 2 ** 3 ** 2                   # 512   ← 2 ** (3 ** 2)
 emit 9.0 ** 0.5                    # 3.0
 
 # Ternary conditional (`?:`) & nullish coalescing (`??`)
-alloc [score, configured_port] := [75, none]
+alloc [score, configured_port, options] := [75, none, {size: 10}]
 alloc label := score >= 70 ? "pass" : "retry"
 alloc port := configured_port ?? 8080   # only `none` triggers fallback (`0`, `false`, `""` kept)
 alloc color := options.color ?? "red"   # also when options has no such key

@@ -77,15 +77,17 @@ emit length(stock)                      # 4
 is not a single word, or that is itself in a variable: `stock[fruit]`. Keys are always texts,
 and stay in the order in which they came.
 
-A key that is not there is an error. [`dict.get`](../std/dict.md#get) asks first:
+A key that is not there is an error, and so is a place behind the end of a list. When it is all
+right that nothing is there, say behind `??` what to take instead:
 
 ```omg
 ;;;omg
-import "std/dict" as dict
-
 alloc stock := {apples: 12}
-emit dict.get(stock, "kiwis") == none   # true
-emit dict.get(stock, "kiwis", 0)        # 0
+emit stock.kiwis ?? 0                   # 0
+emit stock.apples ?? 0                  # 12
+
+alloc queue := ["Ada", "Bo"]
+emit queue[2] ?? "nobody"               # nobody
 ```
 
 With two names, `for` goes through the keys and what belongs to them:
@@ -112,7 +114,7 @@ import "std/str" as str
 alloc text := "the cat and the dog and the bird"
 alloc counts := {}
 for word in str.words(text) {
-    counts[word] := dict.get(counts, word, 0) + 1
+    counts[word] := (counts[word] ?? 0) + 1
 }
 for word, n in dict.sort(counts, proc(word, n) { return -n }) {
     if n > 1 { emit f"{word:<6}{n}" }
