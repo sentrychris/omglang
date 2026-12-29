@@ -24,9 +24,10 @@ Um pen drive aparece um momento depois de conectado: Arquivos o mostra à esquer
 arquivos estão em `/media`. Antes de tirá-lo, clique ali no nome dele com o botão direito e
 escolha “Ejetar”: uma mensagem diz quando tudo está gravado.
 
-Pen drives e cartões de memória têm FAT32 ou exFAT, que são lidos e escritos. Arquivos do
-Windows (NTFS) e do Linux (ext4, btrfs) só podem ser lidos. Se um pen drive está criptografado,
-a área de trabalho pede a senha dele.
+Pen drives e cartões de memória têm FAT32 ou exFAT, que são lidos e escritos. Arquivos do Windows
+(NTFS) e do Linux (ext4, btrfs) só podem ser lidos. Os do Windows podem ser alterados depois de
+escolher “Permitir alterações...” no mesmo menu de “Ejetar”. Se um pen drive está criptografado, a
+área de trabalho pede a senha dele.
 
 [Pendrives](../programs/sticks.md) apaga um pen drive e o criptografa.
 
