@@ -13,7 +13,14 @@
 # these and `[!a]` none of these. A pattern stands for the whole path, so "*.ts" is not for "lib/a.ts", and there is no way to take the
 # meaning of a sign away. In paths `\` counts as `/`.
 #
-# options: ignore_case
+# options: ignore_case; folders: true, when something is to be left out: then "**/x/**" is also the folder x itself.
+#
+# What is hidden, with patterns that begin with "!" and bring something back (never what belongs to git and its like):
+#
+#     alloc rules := glob.Rules(wb.settings.get("files.exclude"), {folders: true})
+#     rules.find("lib/a.js", proc(name) { return name in names })                    # the pattern that hides it, or none
+#
+# What ripgrep and .gitignore mean by the same signs is something else: ../search/ignore.omg.
 
 import "std/regex" as regex
 import "std/str" as str
@@ -121,8 +128,17 @@ proc trimmed(s: String): String { return ends(s, "/") ? s[:length(s) - 1] : s }
 
 # {kind: "end" | "name" | "tail" | "whole" | "any" | "never", text} where no regular expression is needed, or {kind: "regex", regex}.
 # Most patterns are of the first two kinds.
-proc read(pattern: String, ignore_case: Bool): Dict {
+proc read(pattern: String, ignore_case: Bool, folders: Bool := false): Dict {
     pattern := str.trim(pattern)
+    if folders and ends(pattern, "/**") {
+        # when it is no name after all, it is read as it stands
+        alloc short := read(pattern[:length(pattern) - 3], ignore_case)
+        if short.kind in ["name", "tail", "whole"] { return short }
+    }
+    if folders and pattern[:4] == "{**/" and pattern[-1:] == "}" and str.count(pattern, "{") == 1 and str.count(pattern, "}") == 1 and str_find(pattern, "/**") >= 0 {
+        alloc all := [read(p, ignore_case, true) for p in str.split(pattern[1:length(pattern) - 1], ",")]
+        if length([m for m in all if not (m.kind in ["name", "end"])]) == 0 { return {kind: "many", all: all} }
+    }
     if pattern == "" { return {kind: "never"} }
     if pattern[:4] == "**/*" and pattern[4:5] == "." and is_name(pattern[5:]) { return {kind: "end", text: pattern[4:]} }
     if pattern[:3] == "**/" and is_name(trimmed(pattern[3:])) { return {kind: "name", text: trimmed(pattern[3:])} }
@@ -147,6 +163,9 @@ proc holds(m: Dict, p: String, name: String): Bool {
         case "tail" { return p == m.text or ends(p, "/" + m.text) }
         case "whole" { return p == m.text }
         case "regex" { return regex.is_match(m.regex, p) }
+        case "many" {
+            for each in m.all { if holds(each, p, name) { return true } }
+        }
     }
     return false
 }
@@ -168,12 +187,13 @@ proc matcher(pattern: String | Dict, options: Dict): Proc {
             return inner(str.trim_prefix(rest, "/"))
         }
     }
-    alloc key := (small ? "i" : "c") + pattern
+    alloc folders := options.folders ?? false
+    alloc key := (small ? "i" : "c") + (folders ? "f" : "") + pattern
     if has_key(known, key) { return known[key] }
-    alloc m := read(small ? str.lower(pattern) : pattern, small)
+    alloc m := read(small ? str.lower(pattern) : pattern, small, folders)
     alloc fn := proc(p) {
         if small { p := str.lower(p) }
-        return holds(m, p, m.kind == "name" ? name_of(p) : "")
+        return holds(m, p, m.kind == "name" or m.kind == "many" ? name_of(p) : "")
     }
     known[key] := fn
     return fn
@@ -193,7 +213,7 @@ proc among(what: List | Dict, options: Dict): Proc {
     for pattern in what {
         alloc value := type_of(what) == 6 ? what[pattern] : true
         if value == false or value == none { continue }
-        alloc m := type_of(pattern) == 6 ? {kind: "fn", fn: matcher(pattern, options)} : read(small ? str.lower(pattern) : pattern, small)
+        alloc m := type_of(pattern) == 6 ? {kind: "fn", fn: matcher(pattern, options)} : read(small ? str.lower(pattern) : pattern, small, options.folders ?? false)
         if type_of(value) == 6 and type_of(value.when ?? none) == 4 { append(asking, [m, value.when]) } elif m.kind == "name" { names[m.text] := true } elif m.kind != "never" { append(others, m) }
     }
     return proc(p, beside) {
@@ -214,6 +234,109 @@ proc among(what: List | Dict, options: Dict): Proc {
                 if beside(str.replace(when, "$(basename)", at > 0 ? own[:at] : own, 1)) { return true }
             }
         }
+        return false
+    }
+}
+
+# --- what is hidden ---------------------------------------------------------------------------
+
+alloc FOLDERS_OF_TOOLS := [".git", ".svn", ".hg", ".jj"]         # what "!" cannot bring back
+
+# "a/{b,c}/d" -> ["a/b/d", "a/c/d"]
+proc spread(pattern: String): [String] {
+    alloc a := str_find(pattern, "{")
+    alloc z := a < 0 ? -1 : str_find(pattern, "}", a)
+    if z < 0 { return [pattern] }
+    alloc list := cut(pattern[a + 1:z], ",")
+    if length(list) == 0 { list := [""] }
+    alloc rest := spread(pattern[z + 1:])
+    alloc out := []
+    for one in list { for r in rest { append(out, pattern[:a] + one + r) } }
+    return out
+}
+
+# "a.test.js" -> "a.test"
+proc bare_name(name: String): String {
+    alloc i := length(name) - 1
+    loop i > 0 and name[i] != "." { i -= 1 }
+    return i > 0 ? name[:i] : name
+}
+
+# Many patterns at once: a dict {pattern: true, false or {when: "$(basename).ts"}}, as in files.exclude.
+class Rules {
+    alloc rules := []                  # [[fn, when or "", pattern], ...]
+    alloc back := []                   # what "!" says: procs
+    alloc beneath := []                # the same patterns, a list of procs for each, one for every name in a path; none is "**"
+    alloc never_back := []
+    alloc names := {}                  # "**/name" of all: one look instead of many
+    proc init(patterns: Dict, how: Dict := {}) {
+        self.how := how
+        self.small := how.ignore_case ?? false
+        alloc back := []
+        for pattern, v in patterns {
+            if v == false or v == none { continue }
+            alloc p := str.trim(pattern)
+            if p[:1] == "!" {
+                p := str.trim(p[1:])
+                if p[:1] == "/" { p := p[1:] }
+                if v == true and p != "" { append(back, p) }
+                continue
+            }
+            alloc when := type_of(v) == 6 and type_of(v.when ?? none) == 4 ? v.when : ""
+            if when == "" and p[:3] == "**/" and is_name(p[3:]) { self.names[self.small ? str.lower(p[3:]) : p[3:]] := pattern } else {
+                append(self.rules, [matcher(pattern, how), when, pattern])
+            }
+        }
+        for b in back {
+            append(self.back, matcher(b, {ignore_case: self.small}))
+            append(self.back, matcher(b + "/**", {ignore_case: self.small}))
+            append(self.beneath, [part == "**" or str_find(part, "/") >= 0 ? none : matcher(part, {ignore_case: self.small}) for part in cut(b, "/")])
+        }
+        alloc said := {}
+        for b2 in back { for one in spread(b2) { for part2 in cut(one, "/") { said[part2] := true } } }
+        self.never_back := [f for f in FOLDERS_OF_TOOLS if not has_key(said, f)]
+    }
+    proc is_empty(): Bool { return length(self.rules) == 0 and length(self.names) == 0 }
+    # The pattern that hides this path, or none. siblings: proc(name) -> is there a file of that name in the same folder; none when nobody knows.
+    proc find(path: String, siblings: Proc?): String? {
+        alloc out := none
+        if length(self.names) > 0 {
+            alloc base := name_of(path)
+            out := self.names[self.small ? str.lower(base) : base] ?? none
+        }
+        if out == none {
+            for r in self.rules {
+                alloc fn := r[0]
+                if r[1] != "" and siblings == none or not fn(path) { continue }
+                if r[1] != "" {
+                    alloc at := str_find(r[1], "$(basename)")
+                    if not siblings(at < 0 ? r[1] : r[1][:at] + bare_name(name_of(path)) + r[1][at + 11:]) { continue }
+                }
+                out := r[2]
+                break
+            }
+        }
+        return out != none and length(self.back) > 0 and self.is_back(path) ? none : out
+    }
+    proc has(path: String, siblings: Proc? := none): Bool { return self.find(path, siblings) != none }
+    proc is_back(path: String): Bool {
+        for part in cut(path, "/") { if part in self.never_back { return false } }
+        for fn in self.back { if fn(path) { return true } }
+        return false
+    }
+    # Something in this folder, which is hidden, may be brought back by a "!": then one has to look into it.
+    proc may_be_back(folder: String): Bool {
+        if length(self.beneath) == 0 { return false }
+        alloc parts := cut(folder, "/")
+        for part in parts { if part in self.never_back { return false } }
+        proc begins(tests, i, k) {
+            if k == length(parts) { return true }
+            if i == length(tests) { return false }
+            alloc fn := tests[i]
+            if fn == none { return begins(tests, i + 1, k) or begins(tests, i, k + 1) }
+            return fn(parts[k]) and begins(tests, i + 1, k + 1)
+        }
+        for tests in self.beneath { if begins(tests, 0, 0) { return true } }
         return false
     }
 }

@@ -2,92 +2,702 @@
 
 # tools/code/base/fuzzy.omg
 #
-# Finding by a few letters: "wfs" finds "workbench.files.save". The letters have to come in this order; those at the start of a word, or
-# beside each other, count more.
+# Finding by a few letters, with the same points, the same marks and so the same order as in VS Code. It has three ways, and so have we:
+#
+# FILES (quick open), by name and folder:
+#     alloc q := fuzzy.query("conf main")                          # a blank between pieces; "in quotes" for letters beside each other
+#     fuzzy.file(q, "main.conf", "etc/app", "etc/app/main.conf")   # {points, name: [[from, to], ...], folder: [...]}, or none when it does not fit
+#     fuzzy.files_in_order(q, [{name, folder, path}, ...])         # those that fit, the best first
+# SYMBOLS, suggestions and all else where one letter counts by what is before it ("wfs" finds "workbench.files.save"):
+#     fuzzy.letters("wfs", "workbench.files.save", {})             # {points, marks}, or none. how: {weak, full, typos, from}
+#     fuzzy.pieces(fuzzy.query("save files"), "workbench.files.save")        # the same for several pieces, in any order
+# WORDS (the command palette), where the letters have to begin words:
+#     fuzzy.command("clo ed", "View: Close Editor")                # marks, or none
+#
+# Marks are [from, to] in characters.
 
-proc kind(c) { return c >= 97 and c <= 122 ? 1 : (c >= 65 and c <= 90 ? 2 : (c >= 48 and c <= 57 ? 3 : (c > 127 ? 1 : 0))) }
-proc low(c) { return c >= 65 and c <= 90 ? c + 32 : c }
+import "../../browser/classes.omg" as classes
+import "../../browser/letters.omg" as other_letters
+import "order.omg" as order
 
-# {points, marks: [[from, to], ...]} in code points, or none when it does not fit.
-proc score(wanted: String, text: String): Dict? {
-    alloc w := [ascii(c) for c in wanted if c != " "]
-    alloc t := [ascii(c) for c in text]
-    if length(w) == 0 { return {points: 0, marks: []} }
-    if length(w) > length(t) { return none }
-    alloc i := 0
-    for c in t { if i < length(w) and low(c) == low(w[i]) { i += 1 } }
-    if i < length(w) { return none }
-    alloc bonus := []
-    alloc last := 0
-    for k, c2 in t {
-        alloc now := kind(c2)
-        append(bonus, k == 0 ? 10 : (last == 0 and now != 0 ? 8 : (last == 1 and now == 2 ? 7 : 0)))
-        last := now
+# --- letters as bytes ----------------------------------------------------------------------
+#
+# All below goes through bytes, one for each character. What is not ASCII and is in the text that is looked for gets a number of its own from 128 on
+# (from 192 on when it is a capital); all else that is not ASCII is OTHER, or EMOJI.
+
+alloc OTHER := 254
+alloc OTHER_CAPITAL := 255
+alloc EMOJI := 253
+
+proc small(c) { return c < 128 ? (c >= 65 and c <= 90 ? c + 32 : c) : classes.lower(c) }
+proc lower(s: String): String {
+    alloc b: Bytes := string_bytes(s)
+    alloc plain := true
+    for i, c in b {
+        if c >= 65 and c <= 90 { b[i] := c + 32 }
+        if c > 127 { plain := false }
     }
-    # best[j]: the most points with the letters so far where the last one is at j; run[j]: how many stand together there
-    alloc n := length(t)
-    alloc from := []                   # for each letter, where the one before it was
-    alloc before := list_repeat(0, n)
-    alloc none_yet := -1000000
-    for a, c3 in w {
-        alloc best := list_repeat(none_yet, n)
-        alloc back := list_repeat(-1, n)
-        alloc top := none_yet
-        alloc top_at := -1
-        for j in a..n {
-            if a > 0 and j > 0 and before[j - 1] > none_yet and before[j - 1] - 0 > top {
-                top := before[j - 1]
-                top_at := j - 1
+    if plain { return bytes_to_string(b) }
+    return list_join([chr(small(ascii(ch))) for ch in s], "")
+}
+proc is_emoji(c) { return c >= 0x1F1E6 and c <= 0x1F1FF or c == 8986 or c == 8987 or c == 9200 or c == 9203 or c >= 9728 and c <= 10175 or c == 11088 or c == 11093 or c >= 127744 and c <= 128591 or c >= 128640 and c <= 128764 or c >= 128992 and c <= 129008 or c >= 129280 and c <= 129535 or c >= 129648 and c <= 129782 }
+# The characters of a text that are not ASCII, small ones.
+proc strange(s: String): [Int] {
+    alloc out := []
+    if length(s) == length(string_bytes(s)) { return out }
+    for ch in s {
+        alloc c := small(ascii(ch))
+        if c > 127 and not (c in out) and length(out) < 60 { append(out, c) }
+    }
+    return out
+}
+# [the bytes, the bytes as small letters]
+proc bytes_of(s: String, known: [Int]): List {
+    alloc b: Bytes := string_bytes(s)
+    alloc n := length(b)
+    if length(s) != n {
+        b := bytes_repeat(0, length(s))
+        alloc low := bytes_repeat(0, length(s))
+        for i, ch in s {
+            alloc c := ascii(ch)
+            alloc l := small(c)
+            alloc [x, y] := [c, l]
+            if l > 127 {
+                [x, y] := is_emoji(c) ? [EMOJI, EMOJI] : (c == l ? [OTHER, OTHER] : [OTHER_CAPITAL, OTHER])
+                for k, o in known { if o == l { [x, y] := [c == l ? 128 + k : 192 + k, 128 + k] } }
             }
-            if low(t[j]) != low(c3) { continue }
-            alloc p := 1 + bonus[j] + (t[j] == c3 ? 1 : 0)
-            if a == 0 {
-                best[j] := p - (j > 5 ? 5 : j)
-                continue
-            }
-            if top > none_yet {
-                best[j] := top + p - 1
-                back[j] := top_at
-            }
-            if before[j - 1] > none_yet and before[j - 1] + p + 5 > best[j] {
-                best[j] := before[j - 1] + p + 5
-                back[j] := j - 1
-            }
+            b[i] := x
+            low[i] := y
         }
-        append(from, back)
-        before := best
+        return [b, low]
     }
-    alloc end := -1
-    for j2 in 0..n { if before[j2] > none_yet and (end < 0 or before[j2] > before[end]) { end := j2 } }
-    if end < 0 { return none }
-    alloc points := before[end] * 4 - n // 8
-    alloc marks := []
-    alloc a2 := length(w) - 1
-    loop a2 >= 0 {
-        if length(marks) > 0 and marks[-1][0] == end + 1 { marks[-1][0] := end } else { append(marks, [end, end + 1]) }
-        end := from[a2][end]
-        a2 -= 1
+    alloc low2: Bytes := b[:]
+    alloc i2 := 0
+    loop i2 < n {
+        alloc c2 := low2[i2]
+        if c2 >= 65 and c2 <= 90 { low2[i2] := c2 + 32 }
+        i2 += 1
     }
-    return {points: points, marks: marks[::-1]}
+    return [b, low2]
+}
+proc marks_of(places: [Int]): List {
+    alloc out := []
+    for p in places { if length(out) > 0 and out[-1][1] == p { out[-1][1] := p + 1 } else { append(out, [p, p + 1]) } }
+    return out
+}
+# In order, with those that overlap or touch as one.
+proc joined(marks: List): List {
+    alloc out := []
+    for m in order.sorted(marks, proc(a, b) { return a[0] - b[0] }) {
+        if length(out) > 0 and out[-1][1] >= m[0] { out[-1][1] := out[-1][1] > m[1] ? out[-1][1] : m[1] } else { append(out, m[:]) }
+    }
+    return out
 }
 
-# Rows [number, number, ...] in the order of their first two.
-proc sorted(rows: List): List {
-    if length(rows) < 2 { return rows }
-    alloc mid := length(rows) // 2
-    alloc a := sorted(rows[:mid])
-    alloc b := sorted(rows[mid:])
-    alloc out := []
-    alloc i := 0
-    alloc j := 0
-    loop i < length(a) and j < length(b) {
-        if b[j][0] < a[i][0] or b[j][0] == a[i][0] and b[j][1] < a[i][1] {
-            append(out, b[j])
+# --- what is looked for ---------------------------------------------------------------------
+
+alloc BLANKS := " \t\n\r\u{b}\u{c}\u{a0}\u{1680}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}"
+proc piece(text: String): Dict {
+    alloc path := ""
+    alloc plain := ""
+    for ch in text {
+        if ch == "\\" { ch := "/" }
+        path += ch
+        if ch != "*" and ch != "…" and ch != "\"" and not (ch in BLANKS) and not (ascii(ch) >= 0x2000 and ascii(ch) <= 0x200a) { plain += ch }
+    }
+    # what language servers take as a sign of their own
+    if length(plain) > 1 and plain[-1] == "#" { plain := plain[:length(plain) - 1] }
+    alloc known := strange(plain)
+    alloc [b, low] := bytes_of(plain, known)
+    return {text: text, path: path, plain: plain, small: lower(plain), b: b, low: low, known: known, exact: length(text) > 0 and text[0] == "\"" and text[-1] == "\""}
+}
+# {text, path, plain: what counts of it, pieces: [those between blanks], folders: is there a "/" in it?}
+proc query(text: String): Dict {
+    alloc q := piece(text)
+    alloc pieces := []
+    if str_find(text, " ") >= 0 {
+        alloc from := 0
+        alloc all := text + " "
+        loop from < length(all) {
+            alloc at := str_find(all, " ", from)
+            alloc p := piece(all[from:at])
+            if p.plain != "" { append(pieces, p) }
+            from := at + 1
+        }
+    }
+    return {**q, pieces: length(pieces) > 1 ? pieces : [q], folders: str_find(q.path, "/") >= 0}
+}
+
+# --- files ----------------------------------------------------------------------------------
+
+alloc SAME_PATH := 1 << 18             # nothing comes before the file whose path was written
+alloc BEGINS := 1 << 17                # then come names that begin so,
+alloc IN_NAME := 1 << 16               # then those that have the letters in the name, then all else
+
+alloc points: [Int] := list_repeat(0, 1 << 16)       # a row for each letter that is looked for: the most points up to here,
+alloc runs: [Int] := list_repeat(0, 1 << 16)         # and how many letters stand together that end here
+alloc first: [Int] := list_repeat(0, 1024)           # for each letter: where it can be at the earliest
+alloc last: [Int] := list_repeat(0, 1024)            # and at the latest
+
+# How well the letters of q fit into the bytes from `from` to `to`: 0 when they do not. loose: they need not stand together.
+# The places are had from places() directly afterwards.
+proc fit(q: Dict, b: Bytes, low: Bytes, from: Int, to: Int, loose: Bool): Int {
+    alloc want: Bytes := q.b
+    alloc small: Bytes := q.low
+    alloc m := length(want)
+    alloc n := to - from
+    if m == 0 or n < m or m > 1000 { return 0 }
+    alloc i := from
+    alloc k := 0
+    loop i < to and k < m {
+        alloc c := low[i]
+        alloc w := small[k]
+        if c == w or w == 47 and c == 92 {
+            first[k] := i - from
+            k += 1
+        }
+        i += 1
+    }
+    if k < m { return 0 }
+    k := m - 1
+    i := to - 1
+    loop k >= 0 {
+        alloc c2 := low[i]
+        alloc w2 := small[k]
+        if c2 == w2 or w2 == 47 and c2 == 92 {
+            last[k] := i - from
+            k -= 1
+        }
+        i -= 1
+    }
+    if m * n > length(points) {
+        points := list_repeat(0, m * n * 2)
+        runs := list_repeat(0, m * n * 2)
+    }
+    alloc a: [Int] := points
+    alloc r: [Int] := runs
+    alloc h := 0
+    loop h < m {
+        alloc w3 := small[h]
+        alloc own := want[h]
+        alloc row := h * n
+        alloc j := first[h]
+        alloc end := h + 1 < m ? last[h + 1] : last[h] + 1
+        alloc left := 0
+        loop j < end {
+            alloc c3 := low[from + j]
+            alloc now := left
+            alloc run := 0
+            if c3 == w3 or w3 == 47 and c3 == 92 {
+                alloc [before, stand] := [0, 0]
+                if h > 0 and j > first[h - 1] {
+                    before := a[row - n + j - 1]
+                    stand := r[row - n + j - 1]
+                }
+                if h == 0 or before > 0 {
+                    alloc p := 1
+                    if stand > 0 { p += stand < 4 ? stand * 6 : 18 + (stand - 3) * 3 }
+                    alloc real := b[from + j]
+                    if own == real { p += 1 }
+                    if j == 0 { p += 8 } else {
+                        alloc prior := b[from + j - 1]
+                        if prior == 47 or prior == 92 { p += 5 } elif prior == 95 or prior == 45 or prior == 46 or prior == 32 or prior == 39 or prior == 34 or prior == 58 { p += 4 } elif real >= 65 and real <= 90 and stand == 0 {
+                            p += 2
+                        }
+                    }
+                    if before + p >= left and (loose or h > 0 or begins_at(small, low, from + j, to)) {
+                        now := before + p
+                        run := stand + 1
+                    }
+                }
+            }
+            a[row + j] := now
+            r[row + j] := run
+            left := now
             j += 1
-        } else {
-            append(out, a[i])
+        }
+        h += 1
+    }
+    return a[(m - 1) * n + last[m - 1]]
+}
+proc begins_at(small: Bytes, low: Bytes, at: Int, to: Int): Bool {
+    if at + length(small) > to { return false }
+    for k, c in small { if low[at + k] != c { return false } }
+    return true
+}
+# Where the letters are that fit() has counted, with n = to - from.
+proc places(m: Int, n: Int): [Int] {
+    alloc out := []
+    alloc h := m - 1
+    alloc j := last[m - 1]
+    loop h >= 0 and j >= 0 {
+        if j >= first[h] and runs[h * n + j] > 0 {
+            append(out, j)
+            h -= 1
+        }
+        j -= 1
+    }
+    return out[::-1]
+}
+proc is_beginning(q: Dict, low: Bytes, from: Int, to: Int): Bool {
+    alloc small: Bytes := q.low
+    return begins_at(small, low, from, to)
+}
+
+# One piece. b: the folder, "/" and the name; `at` is where the name begins, 0 without a folder. in_name: look into the name first.
+# Returns the points, 0 when it does not fit. With `marks`, a list, the places go into it: marks of the name, marks of the folder.
+proc piece_points(q: Dict, b: Bytes, low: Bytes, at: Int, in_name: Bool, loose: Bool, marks: List?): Int {
+    alloc n := length(b)
+    loose := loose and not q.exact
+    alloc m := length(q.b)
+    if in_name or at == 0 {
+        alloc p := fit(q, b, low, at, n, loose)
+        if p > 0 {
+            if is_beginning(q, low, at, n) {
+                if marks != none { append(marks, [[[0, m]], []]) }
+                return BEGINS + floor(m * 100.0 / (n - at) + 0.5) + p
+            }
+            if marks != none { append(marks, [marks_of(places(m, n - at)), []]) }
+            return IN_NAME + p
+        }
+    }
+    if at == 0 { return 0 }
+    alloc p2 := fit(q, b, low, 0, n, loose)
+    if p2 > 0 and marks != none {
+        alloc [name, folder] := [[], []]
+        for each in marks_of(places(m, n)) {
+            if each[1] <= at { append(folder, each) } elif each[0] >= at { append(name, [each[0] - at, each[1] - at]) } else {
+                append(name, [0, each[1] - at])
+                append(folder, [each[0], at])
+            }
+        }
+        append(marks, [name, folder])
+    }
+    return p2
+}
+# All pieces. path: the file's whole path ("" when there is none), to be compared with what was written.
+proc file_points(q: Dict, b: Bytes, low: Bytes, at: Int, path: String, loose: Bool, marks: List?): Int {
+    if path != "" and q.path == path {
+        if marks != none { append(marks, [[[0, length(b) - at]], at > 0 ? [[0, at - 1]] : []]) }
+        return SAME_PATH
+    }
+    alloc in_name := path == "" or not q.folders
+    alloc sum := 0
+    for p in q.pieces {
+        alloc n := piece_points(p, b, low, at, in_name, loose, marks)
+        if n == 0 { return 0 }
+        sum += n
+    }
+    return sum
+}
+# how: {tight: true} for letters that stand together, as the history is searched.
+proc file(q: Dict, name: String, folder: String, path: String, how: Dict := {}): Dict? {
+    if name == "" or q.plain == "" { return none }
+    alloc known := q.known
+    alloc all := folder == "" ? name : folder + "/" + name
+    alloc [b, low] := bytes_of(all, known)
+    alloc marks := []
+    alloc n := file_points(q, b, low, folder == "" ? 0 : length(folder) + 1, path, not (how.tight ?? false), marks)
+    if n == 0 { return none }
+    if length(marks) == 1 { return {points: n, name: marks[0][0], folder: marks[0][1]} }
+    alloc [names, folders] := [[], []]
+    for m in marks {
+        names := [*names, *m[0]]
+        folders := [*folders, *m[1]]
+    }
+    return {points: n, name: joined(names), folder: joined(folders)}
+}
+
+proc span(marks: List): Int { return marks[-1][1] - marks[0][0] }
+proc sign_of(n) { return n < 0 ? -1 : (n > 0 ? 1 : 0) }
+# Which of two files comes first. a, b: {name, folder, path}; x, y: what file() says of them.
+proc before(q: Dict, a: Dict, b: Dict, x: Dict?, y: Dict?): Int {
+    alloc [p, r] := [x == none ? 0 : x.points, y == none ? 0 : y.points]
+    if p != r { return p > r ? -1 : 1 }
+    if p == SAME_PATH { return 0 }
+    if p > IN_NAME {
+        if p < BEGINS and length(x.name) > 0 and length(y.name) > 0 {
+            alloc c := span(x.name) - span(y.name)
+            if c != 0 { return sign_of(c) }
+        }
+        if length(a.name) != length(b.name) { return sign_of(length(a.name) - length(b.name)) }
+    }
+    alloc [in_a, in_b] := [x != none and length(x.name) > 0, y != none and length(y.name) > 0]
+    if in_a != in_b { return in_a ? -1 : 1 }
+    # the shorter way from the first letter to the last
+    alloc [da, db] := [distance(a, x), distance(b, y)]
+    if da != 0 and db != 0 and da != db { return da < db ? -1 : 1 }
+    return as_names(a, b, q.plain)      # capitals never fit here, in VS Code too
+}
+proc distance(a, x) {
+    if x == none { return 0 }
+    alloc [from, to] := [-1, -1]
+    if length(x.folder) > 0 { from := x.folder[0][0] } elif length(x.name) > 0 { from := x.name[0][0] }
+    if length(x.name) > 0 {
+        to := x.name[-1][1]
+        if length(x.folder) > 0 { to += length(a.folder) }
+    } elif length(x.folder) > 0 { to := x.folder[-1][1] }
+    return to - from
+}
+proc as_names(a, b, wanted) {
+    alloc [na, nb] := [length(a.name) + length(a.folder), length(b.name) + length(b.folder)]
+    if na != nb { return na - nb }
+    if a.path != "" and b.path != "" and length(a.path) != length(b.path) { return length(a.path) - length(b.path) }
+    if a.name != b.name { return as_text(a.name, b.name, wanted) }
+    if a.folder != "" and b.folder != "" and a.folder != b.folder { return as_text(a.folder, b.folder, wanted) }
+    return a.path != "" and b.path != "" and a.path != b.path ? as_text(a.path, b.path, wanted) : 0
+}
+proc as_text(one, other, wanted) {
+    alloc [a, b] := [lower(one), lower(other)]
+    alloc n := length(wanted)
+    alloc [x, y] := [a[:n] == wanted, b[:n] == wanted]
+    if x != y { return x ? -1 : 1 }
+    if x and length(a) != length(b) { return length(a) < length(b) ? -1 : 1 }
+    x := length(a) >= n and a[length(a) - n:] == wanted
+    y := length(b) >= n and b[length(b) - n:] == wanted
+    if x != y { return x ? -1 : 1 }
+    return order.names(a, b)
+}
+# items: dicts with name, folder and path. Returns [[item, what file() says of it], ...]
+proc files_in_order(q: Dict, items: [Dict], how: Dict := {}): List {
+    alloc fine := []
+    for it in items {
+        alloc x := file(q, it.name, it.folder, it.path, how)
+        if x != none { append(fine, [it, x]) }
+    }
+    return order.sorted(fine, proc(a, b) { return before(q, a[0], b[0], a[1], b[1]) })
+}
+
+# --- symbols and suggestions ----------------------------------------------------------------
+
+alloc MOST := 128                      # so many characters are looked at
+alloc WIDE := 129
+alloc table: [Int] := list_repeat(0, 129 * 129)
+alloc ways: [Int] := list_repeat(0, 129 * 129)       # 1: both go on, 2: from the left, 3: from two to the left
+alloc diag: [Int] := list_repeat(0, 129 * 129)
+alloc PARTS := make_parts()            # 1: a sign between words, 2: a blank as well, 4: only a blank (a tab)
+proc make_parts(): Bytes {
+    alloc b := bytes_repeat(0, 256)
+    for c in string_bytes("_-./\\'\":$<>()[]{}") { b[c] := 1 }
+    b[32] := 3
+    b[9] := 2
+    b[EMOJI] := 1
+    return b
+}
+# [points, place, place, ...], the last letter first, or none. From `at` on in what is looked for, from `from` on in the text.
+proc fitted(want: Bytes, want_low: Bytes, at: Int, b: Bytes, low: Bytes, from: Int, weak: Bool, full: Bool): List? {
+    alloc m := length(want) > MOST ? MOST : length(want)
+    alloc n := length(b) > MOST ? MOST : length(b)
+    if at >= m or from >= n or m - at > n - from { return none }
+    alloc k := at
+    alloc i := from
+    loop k < m and i < n {
+        if want_low[k] == low[i] {
+            first[k] := i
+            k += 1
+        }
+        i += 1
+    }
+    if k < m { return none }
+    k := m - 1
+    i := n - 1
+    loop k >= at and i >= from {
+        if want_low[k] == low[i] {
+            last[k] := i
+            k -= 1
+        }
+        i -= 1
+    }
+    alloc [t, w, d, parts: Bytes] := [table, ways, diag, PARTS]
+    alloc strong := false
+    alloc row := 1
+    alloc col := 1
+    k := at
+    loop k < m {
+        alloc least := first[k]
+        alloc most := last[k]
+        alloc end := k + 1 < m ? last[k + 1] : n
+        alloc here := row * WIDE
+        alloc c := want_low[k]
+        col := least - from + 1
+        i := least
+        loop i < end {
+            alloc fits := false
+            alloc over := 0
+            if i <= most and c == low[i] {
+                fits := true
+                alloc p := 1
+                alloc gap := false
+                alloc capital := b[i] != low[i]
+                alloc sign := (parts[low[i]] & 1) != 0
+                alloc prior := i > 0 ? parts[low[i - 1]] : 0
+                if i == k - at { p := want[k] == b[i] ? 7 : 5 } elif capital and (i == 0 or b[i - 1] == low[i - 1]) {
+                    p := want[k] == b[i] ? 7 : 5
+                    gap := true
+                } elif sign and (i == 0 or (prior & 1) == 0) { p := 5 } elif prior != 0 {
+                    p := 5
+                    gap := true
+                }
+                if p > 1 and k == at { strong := true }
+                if not gap { gap := capital or prior != 0 }
+                if k == at { if i > from { p -= gap ? 3 : 5 } } elif d[here - WIDE + col - 1] == 0 { p += gap ? 2 : 0 } else { p += gap ? 0 : 1 }
+                if i + 1 == n { p -= gap ? 3 : 5 }
+                over := p + t[here - WIDE + col - 1]
+            }
+            alloc left := i > least
+            alloc by_left := left ? t[here + col - 1] + (d[here + col - 1] > 0 ? -5 : 0) : 0
+            alloc two := i > least + 1 and d[here + col - 1] > 0
+            alloc by_two := two ? t[here + col - 2] + (d[here + col - 2] > 0 ? -5 : 0) : 0
+            if two and (not left or by_two >= by_left) and (not fits or by_two >= over) {
+                t[here + col] := by_two
+                w[here + col] := 3
+                d[here + col] := 0
+            } elif left and (not fits or by_left >= over) {
+                t[here + col] := by_left
+                w[here + col] := 2
+                d[here + col] := 0
+            } else {
+                t[here + col] := over
+                w[here + col] := 1
+                d[here + col] := d[here - WIDE + col - 1] + 1
+            }
+            col += 1
             i += 1
         }
+        row += 1
+        k += 1
     }
-    return [*out, *a[i:], *b[j:]]
+    if not strong and not weak { return none }
+    row -= 1
+    col -= 1
+    alloc out := [t[row * WIDE + col]]
+    alloc back := 0
+    alloc end_at := 0
+    loop row >= 1 {
+        alloc to := col
+        loop to >= 1 {
+            alloc way := w[row * WIDE + to]
+            if way == 3 { to -= 2 } elif way == 2 { to -= 1 } else { break }
+        }
+        # letters that stand together, seen from the end, are better than what was found from the beginning
+        if back > 1 and want_low[at + row - 1] == low[from + col - 1] and b[to + from - 1] == low[to + from - 1] and back + 1 > d[row * WIDE + to] { to := col }
+        if to == col { back += 1 } else { back := 1 }
+        if end_at == 0 { end_at := to }
+        row -= 1
+        col := to - 1
+        append(out, col + from)
+    }
+    if n - from == m and full { out[0] += 2 }
+    out[0] -= end_at - m
+    return out
 }
+# what: what was written. how: {weak: the first letter may be anywhere (true), full: more for the whole word (true), typos: two letters may have changed
+# places (false), from: where the word begins in the text (0), at: where to begin in `what`}.
+proc letters(what: String, text: String, how: Dict := {}): Dict? {
+    alloc known := strange(what)
+    alloc [want, want_low] := bytes_of(what, known)
+    alloc [b, low] := bytes_of(text, known)
+    return letters_in(want, want_low, b, low, how)
+}
+proc letters_in(want: Bytes, want_low: Bytes, b: Bytes, low: Bytes, how: Dict): Dict? {
+    alloc [weak, full, from, at] := [how.weak ?? true, how.full ?? true, how.from ?? 0, how.at ?? 0]
+    alloc best := fitted(want, want_low, at, b, low, from, weak, full)
+    alloc n := length(want)
+    if (how.typos ?? false) and n >= 3 {
+        alloc tries := n - 1 < 7 ? n - 1 : 7
+        for k in at + 1..tries {
+            if k + 1 >= n or want[k] == want[k + 1] { continue }
+            alloc [x, y] := [want[:], want_low[:]]
+            x[k] := want[k + 1]
+            x[k + 1] := want[k]
+            y[k] := want_low[k + 1]
+            y[k + 1] := want_low[k]
+            alloc other := fitted(x, y, at, b, low, from, weak, full)
+            if other != none {
+                other[0] -= 3
+                if best == none or other[0] > best[0] { best := other }
+            }
+        }
+    }
+    if best == none { return none }
+    return {points: best[0], marks: marks_of(best[1:][::-1])}
+}
+# All pieces of a query() have to be in it.
+proc pieces(q: Dict, text: String): Dict? {
+    alloc [b, low] := bytes_of(text, q.known)
+    alloc sum := 0
+    alloc marks := []
+    for p in q.pieces {
+        alloc [x, y] := length(q.pieces) == 1 ? [b, low] : bytes_of(text, p.known)
+        alloc r := letters_in(p.b, p.low, x, y, {})
+        if r == none { return none }
+        if length(q.pieces) == 1 { return r }
+        sum += r.points
+        marks := [*marks, *r.marks]
+    }
+    return {points: sum, marks: joined(marks)}
+}
+
+# --- words -----------------------------------------------------------------------------------
+
+alloc BETWEEN := "()[]{}<>`'\"-/;:,.?! \t\n\r"
+proc is_between(c) { return c < 128 and chr(c) in BETWEEN }
+# As code points, small, and without accents when that leaves as many as there were.
+proc bare(s: String): [Int] {
+    alloc cps := [ascii(ch) for ch in s]
+    if length(cps) != length(string_bytes(s)) {
+        alloc plain := [c for c in other_letters.normal(cps, false, false) if c < 0x300 or c > 0x36F]
+        if length(plain) == length(cps) { cps := plain }
+    }
+    return [small(c) for c in cps]
+}
+# The letters of `what` in order, each at the beginning of a word or behind the one before. whole: only beginnings of words that stand
+# side by side, "pul" for "Git: Pull" but not "gp".
+proc words(what: String, text: String, whole: Bool := false): List? {
+    alloc w := bare(what)
+    alloc t := bare(text)
+    alloc n := length(t)
+    alloc failed := {}
+    proc next_word(i) {
+        loop i < n {
+            if is_between(t[i]) or i > 0 and is_between(t[i - 1]) { return i }
+            i += 1
+        }
+        return n
+    }
+    proc go(i, k) {
+        if i == length(w) { return [] }
+        if k >= n { return none }
+        if w[i] != t[k] and not (is_between(w[i]) and is_between(t[k])) { return none }
+        alloc key := i * (n + 1) + k
+        if has_key(failed, key) { return none }
+        alloc r := go(i + 1, k + 1)
+        alloc to := k + 1
+        if not whole {
+            loop r == none {
+                to := next_word(to)
+                if to >= n { break }
+                r := go(i + 1, to)
+                to += 1
+            }
+        }
+        if r == none {
+            failed[key] := true
+            return none
+        }
+        # a sign that stands for another one fits, but is not marked
+        return w[i] == t[k] ? [k, *r] : r
+    }
+    alloc k := 0
+    loop k < n {
+        alloc r := go(0, k)
+        if r != none { return marks_of(r) }
+        k := next_word(k + 1)
+    }
+    return none
+}
+proc begins(what: String, text: String): List? {
+    alloc n := length(what)
+    if length(text) < n or lower(text[:n]) != lower(what) { return none }
+    return n > 0 ? [[0, n]] : []
+}
+proc somewhere(what: String, text: String): List? {
+    if what == "" { return [[0, 0]] }
+    alloc at := str_find(lower(text), lower(what))
+    return at < 0 ? none : [[at, at + length(what)]]
+}
+# As the command palette looks for its commands.
+proc command(what: String, text: String): List? {
+    return begins(what, text) ?? words(what, text) ?? somewhere(what, text)
+}
+
+# "gBU" finds "getBackgroundUri": only for texts that look like that.
+proc is_capital(c) { return c >= 65 and c <= 90 }
+proc is_digit(c) { return c >= 48 and c <= 57 }
+proc is_alnum(c) { return is_capital(c) or is_digit(c) or c >= 97 and c <= 122 }
+proc capitals(what: String, text: String): List? {
+    alloc t := [ascii(ch) for ch in text]
+    loop length(t) > 0 and t[0] <= 32 { t := t[1:] }
+    loop length(t) > 0 and t[-1] <= 32 { t := t[:length(t) - 1] }
+    alloc w := [ascii(ch) for ch in what]
+    if length(t) == 0 { return none }
+    alloc [up, low, blank] := [0, 0, 0]
+    for c in w {
+        if is_capital(c) { up += 1 }
+        if c >= 97 and c <= 122 { low += 1 }
+        if c == 32 or c == 9 or c == 10 or c == 13 { blank += 1 }
+    }
+    if (up == 0 or low == 0) and blank == 0 { if length(w) > 30 { return none } } elif up > 5 { return none }
+    if length(t) > 60 { t := t[:60] }
+    alloc n := length(t)
+    alloc [upper, lowers, alnum, digits] := [0, 0, 0, 0]
+    for c2 in t {
+        if is_capital(c2) { upper += 1 }
+        if c2 >= 97 and c2 <= 122 { lowers += 1 }
+        if is_alnum(c2) { alnum += 1 }
+        if is_digit(c2) { digits += 1 }
+    }
+    if not (lowers * 1.0 / n > 0.2 and upper * 1.0 / n < 0.8 and alnum * 1.0 / n > 0.6 and digits * 1.0 / n < 0.2) {
+        if not (lowers == 0 and upper * 1.0 / n > 0.6) { return none }
+        t := [small(c3) for c3 in t]
+    }
+    w := [small(c4) for c4 in w]
+    proc anchor(i) {
+        loop i < n {
+            if is_capital(t[i]) or is_digit(t[i]) or i > 0 and not is_alnum(t[i - 1]) { return i }
+            i += 1
+        }
+        return n
+    }
+    alloc failed := {}
+    proc go(i, k) {
+        if i == length(w) { return [] }
+        if k >= n or w[i] != small(t[k]) or has_key(failed, i * 64 + k) { return none }
+        alloc r := go(i + 1, k + 1)
+        alloc to := k + 1
+        loop r == none {
+            to := anchor(to)
+            if to >= n { break }
+            r := go(i + 1, to)
+            to += 1
+        }
+        if r == none {
+            failed[i * 64 + k] := true
+            return none
+        }
+        return [k, *r]
+    }
+    alloc k := 0
+    loop k < n {
+        alloc r2 := go(0, k)
+        if r2 != none { return marks_of(r2) }
+        k := anchor(k + 1)
+    }
+    return none
+}
+# What filters lists and pickers that have no other way of their own ("*" is anything).
+proc plain(what: String, text: String): List? {
+    if what == "" { return [[0, 0]] }
+    if str_find(what, "*") >= 0 {
+        alloc at := 0
+        alloc start := -1
+        alloc low := lower(text)
+        for part in order.parts_of(replaced(lower(what), "*", "/")) {
+            alloc i := str_find(low, part, at)
+            if i < 0 { return begins(what, text) ?? capitals(what, text) }
+            if start < 0 { start := i }
+            at := i + length(part)
+        }
+        return [[start, at]]
+    }
+    return somewhere(what, text) ?? capitals(what, text)
+}
+proc replaced(s, a, b) { return list_join([ch == a ? b : ch for ch in s], "") }
+
+# --- the first list that was here: points and marks for any text --------------------------------
+
+proc score(wanted: String, text: String): Dict? {
+    if wanted == "" { return {points: 0, marks: []} }
+    return pieces(query(wanted), text)
+}
+proc sorted(rows: List): List { return order.sorted(rows, proc(a, b) { return a[0] != b[0] ? sign_of(a[0] - b[0]) : sign_of(a[1] - b[1]) }) }
