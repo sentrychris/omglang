@@ -101,12 +101,13 @@ What is saved after that is on the card and whole.
    which Linux does and the own kernel does not; that is the largest difference left between
    the registers of both (traced with `-d unimp`).
 3. Make the own kernel the normal start once it has run for hours.
-4. For ARM: `usercopy.omg` (`usercopy_can` returns 0); USB; accesses that are ordered only where the kernel needs it; `clone3` and `rseq`,
+4. For ARM: USB; accesses that are ordered only where the kernel needs it; `clone3` and `rseq`,
    which x86-64 does not have either (C libraries do without).
 
 ## Debuggers, filters and core files on ARM
 
-`kernel/arm/debug.omg` has all of it. It is not in the version on the card.
+`kernel/arm/debug.omg` has all of it, and `kernel/arm/copy.omg` the copying from and to programs.
+They are not in the version on the card.
 
 - `tests/os-arm/trace.c`, `filters.c` and `cores.c` say what they find, and the `.expected` beside
   each is what Linux 7.3.5 for ARM said in the same machine of QEMU. `tests/os-arm/record.sh`
