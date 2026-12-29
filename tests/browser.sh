@@ -605,6 +605,10 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-table-lines.txt)" "$(br_page tests/browser/pages/js/table-lines.html)"
     assert_eq "any text is a colour in old attributes" \
         "$(tr -d '\r' < tests/browser/want/js-old-colours.txt)" "$(br_page tests/browser/pages/js/old-colours.html)"
+    assert_eq "tabs are as wide as tab-size says" \
+        "$(tr -d '\r' < tests/browser/want/js-tab-size.txt)" "$(br_page tests/browser/pages/js/tab-size.html)"
+    assert_eq "room between letters in hundredths, and what may be selected" \
+        "$(tr -d '\r' < tests/browser/want/js-letters-apart.txt)" "$(br_page tests/browser/pages/js/letters-apart.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \

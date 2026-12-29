@@ -839,8 +839,8 @@ comes out a little different from other browsers.
 
 | | |
 | - | - |
-| Boxes | `display` (block, inline, inline-block, list-item, none, flex, inline-flex, grid, the table values, contents), `position` (static, relative, absolute, fixed, sticky), `float`, `clear`, `width`, `height`, their `min-` and `max-`, `box-sizing`, `margin`, `padding`, `border` and its parts, `inset` and `top` to `left`, `z-index`, `overflow`, `overscroll-behavior`, `scrollbar-width`, `visibility`, `aspect-ratio`, `clip-path` (`inset()`, `circle()`, `ellipse()`, `polygon()`, `rect()`, `xywh()`), `clip`, `pointer-events` |
-| Text | `font` and its parts (`font-variant` changes nothing), `font-stretch`, `font-synthesis`, `font-optical-sizing`, `font-variation-settings`, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration` with its style, colour and thickness, `text-underline-offset`, `text-underline-position`, `text-decoration-skip-ink`, `text-transform`, `letter-spacing`, `word-spacing`, `direction`, `unicode-bidi`, `white-space`, `text-wrap`, `word-break`, `line-break`, `overflow-wrap`, `hyphens` (`auto` is as `manual`), `text-overflow`, `-webkit-line-clamp`, `vertical-align` |
+| Boxes | `display` (block, inline, inline-block, list-item, none, flex, inline-flex, grid, the table values, contents), `position` (static, relative, absolute, fixed, sticky), `float`, `clear`, `width`, `height`, their `min-` and `max-`, `box-sizing`, `margin`, `padding`, `border` and its parts, `inset` and `top` to `left`, `z-index`, `overflow`, `overscroll-behavior`, `scrollbar-width`, `scrollbar-color`, `visibility`, `aspect-ratio`, `clip-path` (`inset()`, `circle()`, `ellipse()`, `polygon()`, `rect()`, `xywh()`), `clip`, `pointer-events` |
+| Text | `font` and its parts (`font-variant` changes nothing), `font-stretch`, `font-synthesis`, `font-optical-sizing`, `font-variation-settings`, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration` with its style, colour and thickness, `text-underline-offset`, `text-underline-position`, `text-decoration-skip-ink`, `text-transform`, `letter-spacing`, `word-spacing`, `tab-size` (a tab behind the place where a line was cut between words counts from where the text began), `caret-color`, `user-select`, `direction`, `unicode-bidi`, `white-space`, `text-wrap`, `word-break`, `line-break`, `overflow-wrap`, `hyphens` (`auto` is as `manual`), `text-overflow`, `-webkit-line-clamp`, `vertical-align` |
 | Paint | `background` and `mask` with any number of layers and all their parts (pictures; `linear-`, `radial-` and `conic-gradient()`, repeating ones too, mixed `in` any space; `background-clip: text`; `mask-composite`), `border-radius` (each corner, also as an ellipse), `outline`, `box-shadow`, `text-shadow`, `filter` and `backdrop-filter` (every function but `url()`), `opacity`, `object-fit`, `object-position`, `image-rendering` |
 | Moves | `transform` (every function; what turns a box out of the page is seen from straight ahead, without perspective), `translate`, `rotate`, `scale`, `transform-origin`, `backface-visibility` |
 | Drawings | what SVG adds: `fill`, `stroke` and its parts, `clip-path: url()`, `mask`, `filter: url()`, `marker` and the others, from attributes and from style sheets |
@@ -1996,7 +1996,7 @@ Chromium's answer beside them.
   `view()`, `animation-range`); a transition to or from `auto`
   (`interpolate-size`) and `overlay` are not there; two pictures as backgrounds change in the middle and do not fade into one another.
   `offset-path` moves nothing.
-- **In CSS**: no `tab-size`, `zoom`;
+- **In CSS**: no `zoom`;
   in `@container` no `scroll-state()`; no perspective; what is scaled up is enlarged as a
   picture, letters too; no `border-image`; a background with `fixed` moves with its box; no
   `subgrid`, no text in columns (`column-count`), no vertical writing;
