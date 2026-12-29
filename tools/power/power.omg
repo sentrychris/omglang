@@ -4,6 +4,7 @@
 #
 #   omg-power             how they are now
 #   omg-power sleep       have the computer rest, as root
+#   omg-power light 60    how bright the screen is, from 1 to 100, as root
 #   omg-power processor [SECONDS]     how deeply the processor sleeps, how fast it runs, how
 #                         hot it is, and for root how much power it takes: over 5 seconds
 #   omg-power compare [MINUTES]       as root: whether that helps on this computer. A quarter
@@ -33,6 +34,10 @@
 #   {"do": "touchpads"}   what the tables say about touchpads: for root. See pointing.omg
 #   {"do": "wireless", "place": "0000:00:14.3"}
 #                         and about how strongly that card may send. See wireless.omg
+#   {"do": "light", "to": 60}
+#                         how bright the screen is, from 1 to 100, or "by": 1 for a step up and
+#                         -1 for one down, or "dark": true for no light at all, until this
+#                         program hangs up or says false: for root. See light.omg
 #   {"do": "processor", "idle": "hlt", "speed": "fixed"}
 #                         as if the settings below said so, until this program hangs up or
 #                         says it without them: for root
@@ -62,6 +67,7 @@ import "../init/control.omg" as control
 import "aml.omg" as aml
 import "compare.omg" as compare
 import "hardware.omg" as hardware
+import "light.omg" as light
 import "machine.omg" as machine
 import "measure.omg" as measure
 import "pointing.omg" as pointing
@@ -90,10 +96,13 @@ alloc st := {every: 10, listeners: [], said: "", known: "", full_enough: false, 
 
 proc now() {
     alloc b := supplies.together(machine.st.batteries)
-    return {
+    alloc n := {
         mains: machine.st.mains, lid: machine.st.lid,
         percent: b == none ? none : b.percent, used: b == none ? false : b.used
     }
+    # Only where there is one that can be changed.
+    if light.now() != none { n.light := light.now() }
+    return n
 }
 
 # What somebody has written into the file, or what we would do.
@@ -157,8 +166,11 @@ proc heard(what, value) {
         try { machine.st.hw.tell(f"supply {value[0]}\n{value[1]}") } except e { machine.say(f"{value[0]}: {e}") }
     } elif what == "lid" {
         emit f"the lid is {value}"
+        light.dark("lid", value == "closed")
         sleep.lid(value, wanted("lid") == "sleep")
-    } elif what == "button" { pressed(value) } elif what == "changed" { processor.heard(value) }
+    } elif what == "button" { pressed(value) } elif what == "changed" {
+        processor.heard(value)
+    } elif what == "display" and light.is_display(value[0]) { light.key(value[1]) }
     return none
 }
 
@@ -245,11 +257,13 @@ proc serve(every) {
     trial.start(machine.say)
     processor.start({tell: kernel, wanted: wanted_processor, say: machine.say, deep: trial.begin},
         machine.st.hw.tables(), look_at_processor().gear != "none")
+    light.start(machine.st.hw, machine.say)
     if file_exists(SOCKET) { file_remove(SOCKET) }
     alloc door := tcp_listen("unix:" + SOCKET, 0)
     chmod(SOCKET, 0o666)
     loop true {
         if "TERM" in signals_seen() {
+            light.ended()
             trial.ended()
             return none
         }
@@ -260,6 +274,8 @@ proc serve(every) {
         changes()
         alloc then := sleep.turn()
         wait := sleep.phase() == "resting" ? -1 : sooner(wait, then)
+        light.dark("rest", sleep.phase() == "resting")
+        if sleep.phase() != "resting" { wait := sooner(wait, light.turn()) }
         # It did not rest, and that has to be told.
         if st.said == "" { changes() }
         alloc [ready, _] := tcp_poll([events, door, *[l.h for l in st.listeners]], [], wait)
@@ -307,6 +323,7 @@ proc hang_up(l) {
     st.listeners := [x for x in st.listeners if x.h != l.h]
     sleep.ready(l.h)
     if st.wisher == l.h { wish(none, {}) }
+    light.dark(f"{l.h}", false)
     tcp_close(l.h)
     return none
 }
@@ -331,14 +348,24 @@ proc request(l, m) {
         tcp_write(l.h, json.stringify(l.root ? {ok: true} : {ok: false, why: "only root can have the computer rest"}) + "\n")
         if l.root { sleep.want("asked") }
     }
-    if dict.get(m, "do", "") in ["touchpads", "wireless", "processor"] {
+    if dict.get(m, "do", "") in ["touchpads", "wireless", "processor", "light"] {
         alloc answer := {ok: false, why: "only root can ask for that"}
         if l.root and m.do == "touchpads" { answer := pointing.found() }
         if l.root and m.do == "wireless" { answer := wireless.limits(dict.get(m, "place", "")) }
         if l.root and m.do == "processor" { answer := wish(l.h, {name: m[name] for name in ["idle", "speed"] if has_key(m, name)}) }
+        if l.root and m.do == "light" { answer := brighter(l.h, m) }
         tcp_write(l.h, json.stringify(answer) + "\n")
     }
     return none
+}
+
+proc brighter(who, m) {
+    if light.now() == none { return {ok: false, why: "nobody knows how to change the light of this screen"} }
+    alloc [to, by, dark] := [dict.get(m, "to", none), dict.get(m, "by", none), dict.get(m, "dark", none)]
+    if type_of(to) == 2 and to >= 1 and to <= 100 { light.set(to) } elif by == 1 or by == -1 { light.key(by == 1 ? light.MORE : light.LESS) } elif type_of(dark) == 1 { light.dark(f"{who}", dark) } else {
+        return {ok: false, why: "that has \"to\" from 1 to 100, \"by\" 1 or -1, or \"dark\""}
+    }
+    return {ok: true}
 }
 
 # Somebody tries another way, for as long as they stay.
@@ -390,6 +417,15 @@ proc show() {
     if n.percent != none { emit f"battery: {n.percent}%" + (n.used ? ", in use" : "") }
     if n.mains != none { emit "mains: " + (n.mains ? "connected" : "not connected") }
     if n.lid != none { emit "lid: " + n.lid }
+    if has_key(n, "light") { emit f"light of the screen: {n.light}%" }
+    return none
+}
+
+proc set_light(percent) {
+    alloc c := connect()
+    tcp_write(c.h, json.stringify({"do": "light", to: percent}) + "\n")
+    alloc answer := wait_for(c, "ok")
+    if not answer.ok { exit_with_error("omg-power: " + answer.why) }
     return none
 }
 
@@ -423,12 +459,13 @@ proc main() {
     if given == ["sleep"] { return rest() }
     if given[0] == "processor" and length(given) <= 2 { return show_processor(number(given, 5, 3600)) }
     if given[0] == "compare" and length(given) <= 2 { return compare.run(connect(), wait_for, look_at_processor, number(given, 8, 600)) }
+    if given[0] == "light" and length(given) == 2 { return set_light(number(given, 1, 100)) }
     alloc every := 10
     if length(given) == 3 and given[1] == "--every" {
         try { every := int(given[2]) } except e { every := 0 }
         given := given[:1]
     }
-    if given != ["--service"] or every < 1 { exit_with_error("usage: omg-power [sleep | processor [SECONDS] | compare [MINUTES] | --service [--every SECONDS]]") }
+    if given != ["--service"] or every < 1 { exit_with_error("usage: omg-power [sleep | light PERCENT | processor [SECONDS] | compare [MINUTES] | --service [--every SECONDS]]") }
     return serve(every)
 }
 
