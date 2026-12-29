@@ -56,7 +56,12 @@ long: ""
 zero: ""
 .: ""
 fifo: "", after a second
-0 left behind' "$("$CR/bin/theirs" "$CR/files" 2>&1)"
+a zone Europe/Berlin: "Europe/Berlin", 0 faults
+a zone that is a pipe: "", 1 faults
+a zone that is a pipe: "", 1 faults
+a zone that is a pipe: "", 1 faults
+a zone /dev/zero: "", 1 faults
+0 left behind' "$(timeout 60 "$CR/bin/theirs" "$CR/files" 2>&1)"
 
 mkdir "$CR/service"
 env -i PATH="$PATH" LC_ALL=C bash tests/cron/service.sh "$CR/bin" "$CR/service" > "$CR/service.out" 2>&1 < /dev/null
