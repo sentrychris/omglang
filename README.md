@@ -1495,9 +1495,10 @@ Some interesting starting points:
 - [`tools/desktop/`](tools/desktop/): the **desktop** of OMG OS: a window
   server, a shell with a bar, a launcher and messages, a sound server. It
   also runs in a window on Linux. The [applications](tools/apps/README.md)
-  are an editor, a word processor, a spreadsheet, a terminal, a file manager, a system
-  monitor, a picture viewer, a calculator, one that shows what takes room
-  on a disk, and the settings. See
+  are an editor, one for projects in OMG with a debugger and git, a word
+  processor, a spreadsheet, a terminal, a file manager, a system monitor,
+  a picture viewer, a calculator, one that shows what takes room on a disk,
+  and the settings. See
   [`tools/desktop/README.md`](tools/desktop/README.md).
 - [`tools/doom/`](tools/doom/): **OMG-DOOM: Neon Citadel** — a pure-OMG
   3D textured raycaster FPS engine with OOP enemies, multi-floor levels,
