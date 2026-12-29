@@ -26,6 +26,7 @@
 #define F_SIZE      320
 
 #define FLAG_IRQS   9                   /* the bit that says that interrupts are on */
+#define FLAG_STEP   21                  /* as in SPSR_EL1: SS */
 #define USER_CS     0x23
 #define KERNEL_CS   0x08
 
@@ -55,6 +56,15 @@ _start: b       start
         mov     x0, #0x33ff
         msr     cptr_el2, x0
         msr     hstr_el2, xzr
+        mrs     x0, id_aa64dfr0_el1             /* debugging and counting are ours, all counters */
+        ubfx    x0, x0, #8, #4
+        sub     x1, x0, #1
+        cmp     x1, #14
+        mov     x0, xzr
+        b.hs    1f
+        mrs     x0, pmcr_el0
+        ubfx    x0, x0, #11, #5
+1:      msr     mdcr_el2, x0
         msr     vttbr_el2, xzr
         mrs     x0, midr_el1
         msr     vpidr_el2, x0
@@ -79,6 +89,10 @@ _start: b       start
         msr     cpacr_el1, x0
         mov     x0, #2                          /* and programs may read the clock */
         msr     cntkctl_el1, x0
+        msr     mdscr_el1, xzr                  /* nobody debugs yet, but it would be possible */
+        msr     osdlr_el1, xzr
+        msr     oslar_el1, xzr
+        isb
         .endm
 
 /* How far it got: last.omg. Only where the loader has left the stage before. */
@@ -284,6 +298,8 @@ isr_common:
         stp     x30, x3, [sp, #F_LR]
         mrs     x4, spsr_el1
         and     x5, x4, #0xf0000000             /* the four conditions */
+        ubfx    x6, x4, #FLAG_STEP, #1          /* a debugger wants one instruction, and it is not done */
+        orr     x5, x5, x6, lsl #FLAG_STEP
         mvn     x4, x4
         ubfx    x4, x4, #7, #1
         orr     x5, x5, x4, lsl #FLAG_IRQS
@@ -298,6 +314,8 @@ isr_common:
         mov     sp, x0
         ldp     x2, x3, [sp, #F_FLAGS]
         and     x4, x2, #0xf0000000
+        and     x5, x2, #1 << FLAG_STEP
+        orr     x4, x4, x5
         orr     x4, x4, #0x300                  /* debugging, errors and fast interrupts stay off */
         orr     x4, x4, #0x40
         tbz     x2, #FLAG_IRQS, 1f
@@ -353,7 +371,7 @@ isr_common:
 
 /* === For __icall ======================================================== */
 
-        .globl  arm_cmpxchg32, arm_fpu_save, arm_fpu_load, arm_smc
+        .globl  arm_cmpxchg32, arm_fpu_save, arm_fpu_load, arm_smc, arm_debug_load
 
 /* (at, old, new): what was there */
 arm_cmpxchg32:
@@ -364,6 +382,31 @@ arm_cmpxchg32:
         cbnz    w4, 1b
 2:      dmb     ish
         mov     w0, w3
+        ret
+
+/* (16 breakpoints, 16 watchpoints), each an address and what of it: debug.omg. This one
+ * has some of the first and some of the others. */
+arm_debug_load:
+        mrs     x1, id_aa64dfr0_el1
+        ubfx    x2, x1, #12, #4                 /* how many there are, less one */
+        ubfx    x3, x1, #20, #4
+        .irp    n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+        ldp     x4, x5, [x0, #16 * \n]
+        msr     dbgbvr\n\()_el1, x4
+        msr     dbgbcr\n\()_el1, x5
+        cbz     x2, 1f
+        sub     x2, x2, #1
+        .endr
+1:      add     x0, x0, #256
+        .irp    n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+        ldp     x4, x5, [x0, #16 * \n]
+        msr     dbgwvr\n\()_el1, x4
+        msr     dbgwcr\n\()_el1, x5
+        cbz     x3, 2f
+        sub     x3, x3, #1
+        .endr
+2:      isb
+        mov     x0, xzr
         ret
 
         .arch_extension fp

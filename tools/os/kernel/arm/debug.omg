@@ -1,0 +1,433 @@
+# tools/os/kernel/arm/debug.omg
+#
+# The registers of a program as debuggers, filters of system calls and core files
+# know them on 64-bit ARM (../trace.omg, ../ptrace.omg, ../seccomp.omg,
+# ../coredump.omg).
+#
+# Three things are not as on x86-64. The numbers of system calls that the kernel
+# works with are not those that a program sees: call_told and call_known translate.
+# A call has its first argument where its result will be, in x0. And of a call that
+# a signal has cut short, a debugger never sees that: it finds the program in front
+# of the call, which it makes again unless a handler comes in between.
+
+# === Numbers of System Calls ================================================
+
+alloc SC_ARCH          := 0xC000_00B7       # AUDIT_ARCH_AARCH64
+
+# Behind the numbers of the kernel are those that it does not know, as they are; and
+# this is a program's -1.
+alloc CALL_STRANGE     := 0x1000
+alloc CALL_NOTHING     := 0xFFF
+alloc CALLS_ALIKE      := 424               # from here on both have the same numbers
+
+alloc call_names       := 0                 # for each number of the kernel that of ARM, or 0xFFFF
+
+proc calls_turn() {
+    call_names := kmalloc(FILTER_CALLS * 2)
+    __memset(call_names, 0xFF, FILTER_CALLS * 2)
+    alloc i := 0
+    loop i < CALLS_LISTED {
+        alloc nr := __peek16(call_table + i * 2)
+        if nr != CALL_NONE { __poke16(call_names + nr * 2, i) }
+        i += 1
+    }
+    i := CALLS_ALIKE
+    loop i < FILTER_CALLS {
+        __poke16(call_names + i * 2, i)
+        i += 1
+    }
+    return 0
+}
+
+# The kernel's number for the call that programs know as `nr`, which has 32 bits.
+proc call_known(nr) {
+    if __ult(nr, CALLS_LISTED) {
+        alloc known := __peek16(call_table + nr * 2)
+        if known != CALL_NONE { return known }
+    } elif nr >= CALLS_ALIKE and nr < FILTER_CALLS {
+        return nr
+    }
+    return nr < 0x7FFF_0000 ? CALL_STRANGE + nr : CALL_NOTHING
+}
+
+proc call_told(nr) {
+    if nr < 0 or nr == CALL_NOTHING { return -1 }
+    if nr >= CALL_STRANGE { return nr - CALL_STRANGE }
+    if nr >= FILTER_CALLS { return -1 }
+    alloc told := __peek16(call_names + nr * 2)
+    return told == 0xFFFF ? -1 : told
+}
+
+proc call_undone(frame, nr) { return __poke64(frame + IFRAME_RAX, __peek64(frame + IFRAME_RDI)) }
+
+# x0 still has the first argument when a call begins.
+proc trace_call_seen(frame, nr) {
+    return __poke64(frame + IFRAME_RAX, call_told(nr) < 0 ? 0 - ENOSYS : __peek64(frame + IFRAME_RDI))
+}
+
+# === What a Debugger Has Put There ==========================================
+#
+# Behind each Trace: whether the program makes one step at a time, what became of a
+# call that was cut short, and the breakpoints and watchpoints, 16 bytes each: the
+# address, and what of it, as in the registers DBGBCR and DBGWCR.
+
+alloc ARM_STEPS        := 0
+alloc ARM_CUT          := 8                 # P_AGAIN, before trace_shown has undone the call
+alloc ARM_CUT_AT       := 16                # where that has left the program,
+alloc ARM_CUT_RESULT   := 24                # and what it had in x0
+alloc ARM_BREAKS       := 32
+alloc ARM_WATCHES      := 288
+alloc ARM_HARD_MOST    := 16                # of each kind; most processors have fewer
+alloc DEBUG_SIZE       := 544
+
+alloc FLAG_TF          := 0x200000          # PSTATE.SS: one more instruction, and then it stops
+
+alloc MDSCR_STEPS      := 1
+alloc MDSCR_WATCHES    := 0x8000
+
+# How many breakpoints this processor has, or watchpoints.
+proc hard_count(type) {
+    return (__lsr(__mrs("id_aa64dfr0_el1"), type == NT_ARM_HW_BREAK ? 12 : 20) & 15) + 1
+}
+
+# Debugging does not reach into the kernel itself: MDSCR_EL1.KDE is 0.
+proc debug_load(row, debug) {
+    __poke64(row + CO_DEBUG, debug != 0)
+    if debug == 0 { return __msr("mdscr_el1", 0) }
+    alloc how := __peek64(debug + ARM_STEPS) != 0 ? MDSCR_STEPS : 0
+    if hard_used(debug) {
+        __icall1(__sym("arm_debug_load"), debug + ARM_BREAKS)
+        how := how | MDSCR_WATCHES
+    }
+    return __msr("mdscr_el1", how)
+}
+
+proc hard_used(debug) {
+    alloc i := 0
+    loop i < 2 * ARM_HARD_MOST {
+        if (__peek64(debug + ARM_BREAKS + i * 16 + 8) & 1) != 0 { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+# Something of that has changed, for a thread that does not run now, or for this one.
+proc debug_changed(tr) {
+    tr := Trace(tr)
+    alloc debug := tr + TRACE_DEBUG
+    alloc slot := __peek64(tr.thread + P_SLOT)
+    alloc now := __peek64(debug + ARM_STEPS) != 0 or hard_used(debug) ? debug : 0
+    __poke64(sched_slot_ptr(slot) + TASK_DEBUG, now)
+    if slot == sched_self() { debug_load(core_here(), now) }
+    return 0
+}
+
+proc step_begin(tr, frame) {
+    tr := Trace(tr)
+    __poke64(frame + IFRAME_RFLAGS, __peek64(frame + IFRAME_RFLAGS) | FLAG_TF)
+    tr.stepping := 1
+    __poke64(tr + TRACE_DEBUG + ARM_STEPS, 1)
+    return debug_changed(tr)
+}
+
+proc step_end(tr, frame) {
+    tr := Trace(tr)
+    if tr.stepping == 0 { return 0 }
+    __poke64(frame + IFRAME_RFLAGS, __peek64(frame + IFRAME_RFLAGS) & (-1 ^ FLAG_TF))
+    tr.stepping := 0
+    __poke64(tr + TRACE_DEBUG + ARM_STEPS, 0)
+    return debug_changed(tr)
+}
+
+# Linux says no more about it here.
+proc step_told(p, frame) { return signal_thread(p, SIGTRAP, SI_USER, 0, 0, 0) }
+
+# Why the processor has stopped p: IFRAME_ERR has ESR_EL1.
+alloc ESR_BREAK        := 0x30
+alloc ESR_STEP         := 0x32
+alloc ESR_WATCH        := 0x34
+
+proc debug_code(p, frame) {
+    return __lsr(__peek64(frame + IFRAME_ERR), 26) == ESR_STEP ? 2 : 4      # TRAP_TRACE, TRAP_HWBKPT
+}
+
+proc fault_place(frame, vec, cr2) {
+    if vec == VEC_PF { return cr2 }
+    if vec == VEC_DB and __lsr(__peek64(frame + IFRAME_ERR), 26) == ESR_WATCH { return cr2 }
+    return __peek64(frame + IFRAME_RIP)
+}
+
+# === A Call That Was Cut Short ==============================================
+
+alloc CUT_IS_HIDDEN    := 1
+
+proc trace_shown(p, frame, tr, place) {
+    if place != AT_SIGNAL and place != AT_TRAP { return 0 }
+    tr := Trace(tr)
+    alloc debug := tr + TRACE_DEBUG
+    if __peek64(frame + IFRAME_VEC) == VEC_SYSCALL and __peek64(p + P_AGAIN) != 0 {
+        __poke64(debug + ARM_CUT, __peek64(p + P_AGAIN))
+        __poke64(debug + ARM_CUT_RESULT, __peek64(frame + IFRAME_RAX))
+        frame_call_again(frame, 0)
+        __poke64(debug + ARM_CUT_AT, __peek64(frame + IFRAME_RIP))
+        __poke64(p + P_AGAIN, 0)
+    } elif tr.call >= 0 or __peek64(frame + IFRAME_VEC) != VEC_SYSCALL {
+        __poke64(debug + ARM_CUT, 0)            # that was an earlier call
+    }
+    tr.call := -1
+    return 0
+}
+
+# Whether it is made again is up to the handler, unless the debugger has moved the program.
+proc trace_shown_no_more(p, frame, tr) {
+    alloc debug := tr + TRACE_DEBUG
+    alloc cut := __peek64(debug + ARM_CUT)
+    __poke64(debug + ARM_CUT, 0)
+    if cut == 0 or __peek64(frame + IFRAME_VEC) != VEC_SYSCALL { return 0 }
+    if __peek64(frame + IFRAME_RIP) != __peek64(debug + ARM_CUT_AT) { return 0 }
+    __poke64(frame + IFRAME_RAX, __peek64(debug + ARM_CUT_RESULT))
+    __poke64(frame + IFRAME_RIP, __peek64(frame + IFRAME_RIP) + 4)
+    return __poke64(p + P_AGAIN, cut)
+}
+
+# === Registers ==============================================================
+
+alloc PT_REGS          := 34                # struct user_pt_regs: x0 to x30,
+alloc PT_SP            := 31
+alloc PT_RIP           := 32
+alloc PT_FLAGS         := 33                # and PSTATE
+
+alloc NT_ARM_TLS       := 0x401
+alloc NT_ARM_HW_BREAK  := 0x402
+alloc NT_ARM_HW_WATCH  := 0x403
+alloc NT_ARM_CALL      := 0x404             # the number of the system call that it is in
+
+alloc FP_REGS          := 528               # struct user_fpsimd_state
+alloc HARD_REGS        := 264               # struct user_hwdebug_state
+
+proc pt_place(i) {
+    if i == PT_SP { return IFRAME_RSP }
+    if i == PT_RIP { return IFRAME_RIP }
+    return i == PT_FLAGS ? IFRAME_RFLAGS : i * 8
+}
+
+# Where a call begins and ends, x7 says which of the two it is.
+proc pt_get(t, i) {
+    alloc tr := Trace(__peek64(t + P_TRACE))
+    if i == 7 and tr.place == AT_ENTRY { return 0 }
+    if i == 7 and tr.place == AT_EXIT { return 1 }
+    alloc value := __peek64(tr.frame + pt_place(i))
+    if i != PT_FLAGS { return value }
+    # After a step Linux has made the flag ready for the next one.
+    alloc info := tr + TRACE_INFO
+    alloc stepped := tr.place == AT_SIGNAL and __peek32(info) == SIGTRAP and __peek32(info + 8) == 2
+    return (value & FLAGS_FREE) | (stepped ? FLAG_TF : 0)
+}
+
+# Any address can go into a register: a program that goes on there gets a signal. But PSTATE
+# has to be one of a program.
+proc pt_can(i, value) { return i != PT_FLAGS or (value & 0x3DF) == 0 }
+
+proc pt_set(t, i, value) {
+    alloc tr := Trace(__peek64(t + P_TRACE))
+    alloc at := tr.frame + pt_place(i)
+    if i == 7 and (tr.place == AT_ENTRY or tr.place == AT_EXIT) { return 0 }
+    if i == PT_FLAGS { value := (__peek64(at) & (-1 ^ FLAGS_FREE)) | (value & FLAGS_FREE) }
+    __poke64(at, value)
+    if i == 0 { pt_argument_too(tr) }
+    return 0
+}
+
+# As long as the call has not been made, what is in x0 is its first argument.
+proc pt_argument_too(tr) {
+    tr := Trace(tr)
+    if tr.call < 0 or tr.place == AT_EXIT { return 0 }
+    return __poke64(tr.frame + IFRAME_RDI, __peek64(tr.frame + IFRAME_RAX))
+}
+
+proc pt_argument(t, i) {
+    return i == 0 ? __peek64(Trace(__peek64(t + P_TRACE)).frame + IFRAME_RDI) : pt_get(t, i)
+}
+proc pt_stack(t) { return pt_get(t, PT_SP) }
+proc pt_result(t) { return pt_get(t, 0) }
+
+# One that no longer stands where its call was is not to wait until that would have been over.
+proc pt_changed(t) {
+    alloc tr := Trace(__peek64(t + P_TRACE))
+    alloc debug := tr + TRACE_DEBUG
+    if __peek64(debug + ARM_CUT) != 0 and __peek64(tr.frame + IFRAME_RIP) != __peek64(debug + ARM_CUT_AT) {
+        __poke64(t + P_UNTIL, 0)
+    }
+    return 0
+}
+
+proc pt_set_all(t, at, n) {
+    if n == PT_REGS * 8 {
+        if pt_can(PT_FLAGS, __peek64(at + PT_FLAGS * 8)) == 0 { return 0 - EINVAL }
+    }
+    return shared__pt_set_all(t, at, n)
+}
+
+proc regset_size(type) {
+    if type == NT_PRSTATUS { return PT_REGS * 8 }
+    if type == NT_PRFPREG { return FP_REGS }
+    if type == NT_ARM_TLS { return 16 }
+    if type == NT_ARM_HW_BREAK or type == NT_ARM_HW_WATCH { return HARD_REGS }
+    return type == NT_ARM_CALL ? 4 : 0 - EINVAL
+}
+
+proc regset_unit(type) { return type == NT_PRSTATUS or type == NT_ARM_TLS ? 8 : 4 }
+
+proc regset_get(t, type, at) {
+    if type == NT_PRSTATUS { return pt_get_all(t, at) }
+    if type == NT_PRFPREG {
+        __memcpy(at, __peek64(t + P_FX), FP_REGS)
+        return FP_REGS
+    }
+    if type == NT_ARM_TLS {
+        __poke64(at, __peek64(sched_slot_ptr(__peek64(t + P_SLOT)) + TASK_FS))
+        __poke64(at + 8, 0)                     # TPIDR2_EL0, which only newer ones have
+        return 16
+    }
+    if type == NT_ARM_CALL {
+        __poke32(at, call_told(Trace(__peek64(t + P_TRACE)).call))
+        return 4
+    }
+    return hard_get(__peek64(t + P_TRACE), type, at)
+}
+
+proc regset_set(t, type, at, n) {
+    if type == NT_PRSTATUS { return pt_set_all(t, at, n) }
+    if type == NT_PRFPREG {
+        __memcpy(__peek64(t + P_FX), at, n)
+        return 0
+    }
+    if type == NT_ARM_TLS {
+        if n >= 8 { __poke64(sched_slot_ptr(__peek64(t + P_SLOT)) + TASK_FS, __peek64(at)) }
+        return 0
+    }
+    alloc tr := Trace(__peek64(t + P_TRACE))
+    if type == NT_ARM_CALL {
+        if n < 4 { return 0 }
+        tr.call := to_int(__peek32(at)) == -1 ? -1 : call_known(__peek32(at))
+        return pt_argument_too(tr)
+    }
+    return hard_set(tr, type, at, n)
+}
+
+# === Breakpoints and Watchpoints of the Processor ===========================
+
+# tr can be 0, for a thread that nobody looks into.
+proc hard_get(tr, type, at) {
+    __memset(at, 0, HARD_REGS)
+    __poke32(at, ((__mrs("id_aa64dfr0_el1") & 15) << 8) | hard_count(type))
+    if tr == 0 { return HARD_REGS }
+    alloc from := tr + TRACE_DEBUG + (type == NT_ARM_HW_BREAK ? ARM_BREAKS : ARM_WATCHES)
+    __memcpy(at + 8, from, ARM_HARD_MOST * 16)
+    return HARD_REGS
+}
+
+proc hard_set(tr, type, at, n) {
+    alloc to := tr + TRACE_DEBUG + (type == NT_ARM_HW_BREAK ? ARM_BREAKS : ARM_WATCHES)
+    alloc i := 0
+    alloc r := 0
+    # Behind the first 8 bytes, which only tell. An address without the rest is possible.
+    loop i < ARM_HARD_MOST and 8 + i * 16 < n and r == 0 {
+        alloc from := at + 8 + i * 16
+        alloc how := __peek64(to + i * 16 + 8)
+        if 8 + i * 16 + 8 < n { how := __peek32(from + 8) }
+        r := i < hard_count(type) ? hard_put(to + i * 16, type == NT_ARM_HW_WATCH, __peek64(from), how) : 0 - ENOSPC
+        i += 1
+    }
+    debug_changed(tr)
+    return r
+}
+
+# One of them: `how` has 1 when it counts, from bit 3 on 1 for reading and 2 for writing, and
+# from bit 5 on which of the 8 bytes from the address on, all in one piece.
+proc hard_put(to, watches, at, how) {
+    alloc kept := __peek64(to + 8)
+    if at < 0 or at >= USER_END { return 0 - EINVAL }
+    alloc within := watches ? 7 : 3
+    if (how & 1) == 0 {
+        if kept == 0 { kept := watches ? 0x1FC : 0x1E4 }
+        __poke64(to, at & (-1 ^ within))
+        __poke64(to + 8, kept & (-2))
+        return 0
+    }
+    alloc type := (how >> 3) & 3
+    alloc bytes := (how >> 5) & 255
+    if bytes == 0 or (type != 0) != watches { return 0 - EINVAL }
+    loop (bytes & 1) == 0 {
+        bytes := bytes >> 1
+        at += 1
+    }
+    if (bytes & (bytes + 1)) != 0 { return 0 - EINVAL }
+    if watches == 0 { bytes := 15 }
+    bytes := bytes << (at & within)
+    if bytes > 255 { return 0 - EINVAL }
+    __poke64(to, at & (-1 ^ within))
+    __poke64(to + 8, (bytes << 5) | (type << 3) | 5)        # 4: what the program does, not the kernel
+    return 0
+}
+
+# === Requests ===============================================================
+
+# There is only PTRACE_GETREGSET and what came after it.
+alloc OLD_SET_OPTIONS  := -1
+proc trace_old_brings(what) { return 0 }
+proc trace_do_old(t, what, addr, data, buf) { return 0 - EIO }
+
+# === When the Kernel Stops ==================================================
+
+proc fault_dump(tag, frame) {
+    alloc i := 0
+    loop i < 31 {
+        if i % 6 == 0 {
+            if i != 0 { ser_nl() }
+            ser_puts(tag)
+            ser_puts(" ")
+        }
+        ser_puts(" x")
+        ser_dec(i)
+        fault_reg("=", __peek64(frame + pt_place(i)))
+        i += 1
+    }
+    ser_nl()
+    ser_puts(tag)
+    fault_reg("  sp=", __peek64(frame + IFRAME_RSP))
+    fault_reg(" from=", __peek64(frame + IFRAME_CS) & 3)            # 3: a program
+    fault_reg(" flags=", __peek64(frame + IFRAME_RFLAGS))
+    fault_reg(" err=", __peek64(frame + IFRAME_ERR))
+    ser_nl()
+    ser_puts(tag)
+    return callers_say(__peek64(frame + IFRAME_RBP))
+}
+
+# === Core Files =============================================================
+
+alloc FRAME_WORDS      := 40
+
+proc dump_register(k, i) {
+    alloc value := __peek64(k + Kept.frame + pt_place(i))
+    return i == PT_FLAGS ? value & FLAGS_FREE : value
+}
+
+proc dump_note_others(t, k) {
+    k := Kept(k)
+    alloc q := k.thread
+    alloc at := dump_note(t, "CORE", NT_PRFPREG, FP_REGS)
+    if at != 0 { regset_get(q, NT_PRFPREG, at) }
+    at := dump_note(t, "LINUX", NT_ARM_TLS, 16)
+    if at != 0 { regset_get(q, NT_ARM_TLS, at) }
+    alloc type := NT_ARM_HW_BREAK
+    loop type <= NT_ARM_HW_WATCH {
+        at := dump_note(t, "LINUX", type, HARD_REGS)
+        if at != 0 { hard_get(__peek64(q + P_TRACE), type, at) }
+        type += 1
+    }
+    # A program that ends is no longer in a call, says Linux, even if a filter has ended it there.
+    at := dump_note(t, "LINUX", NT_ARM_CALL, 4)
+    if at != 0 { __poke32(at, -1) }
+    return 0
+}
