@@ -1,100 +1,28 @@
-// The bundled language server, spoken to over stdio the way an editor does.
+// The language server of the extension in node, spoken to the way an editor does.
+//
+// What it answers is tested in OMG (tests/lsp of the repository, which has the same
+// server as a program). Those tests run here once more, against this one.
 
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
-import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { pathToUri } from '../server/src/workspace';
+import { Client, Published, uriOf } from './client';
 
 const SERVER = path.resolve(__dirname, '..', 'server.js');
-
-class Client {
-    private buffer = Buffer.alloc(0);
-    private nextId = 1;
-    private readonly waiting = new Map<number, (result: unknown) => void>();
-    private readonly notified: { method: string; params: unknown }[] = [];
-    private readonly listeners: (() => void)[] = [];
-
-    constructor(private readonly proc: ChildProcessWithoutNullStreams) {
-        proc.stdout.on('data', (chunk: Buffer) => {
-            this.buffer = Buffer.concat([this.buffer, chunk]);
-            for (;;) {
-                const head = this.buffer.indexOf('\r\n\r\n');
-                if (head < 0) return;
-                const m = /Content-Length: (\d+)/i.exec(this.buffer.subarray(0, head).toString());
-                if (!m) throw new Error('bad header');
-                const end = head + 4 + Number(m[1]);
-                if (this.buffer.length < end) return;
-                const msg = JSON.parse(this.buffer.subarray(head + 4, end).toString());
-                this.buffer = this.buffer.subarray(end);
-                if (msg.id !== undefined && msg.method === undefined) {
-                    this.waiting.get(msg.id)?.(msg.error !== undefined ? msg.error : msg.result);
-                    this.waiting.delete(msg.id);
-                } else if (msg.id !== undefined) {
-                    // A request from the server (configuration, capability registration).
-                    this.write({ jsonrpc: '2.0', id: msg.id, result: msg.method === 'workspace/configuration' ? [null] : null });
-                } else {
-                    this.notified.push({ method: msg.method, params: msg.params });
-                    for (const l of this.listeners.splice(0)) l();
-                }
-            }
-        });
-    }
-
-    private write(msg: unknown): void {
-        const body = Buffer.from(JSON.stringify(msg));
-        this.proc.stdin.write('Content-Length: ' + body.length + '\r\n\r\n');
-        this.proc.stdin.write(body);
-    }
-
-    request<T>(method: string, params: unknown): Promise<T> {
-        const id = this.nextId++;
-        return new Promise((resolve) => {
-            this.waiting.set(id, resolve as (r: unknown) => void);
-            this.write({ jsonrpc: '2.0', id, method, params });
-        });
-    }
-
-    notify(method: string, params: unknown): void {
-        this.write({ jsonrpc: '2.0', method, params });
-    }
-
-    /** The next notification that passes the test, among those already in and those to come. */
-    async until<T>(method: string, pass: (params: T) => boolean): Promise<T> {
-        const deadline = Date.now() + 10000;
-        for (;;) {
-            const i = this.notified.findIndex((n) => n.method === method && pass(n.params as T));
-            if (i >= 0) return this.notified.splice(i, 1)[0].params as T;
-            if (Date.now() > deadline) throw new Error('timed out waiting for ' + method);
-            await new Promise<void>((resolve) => {
-                const t = setTimeout(resolve, 200);
-                this.listeners.push(() => { clearTimeout(t); resolve(); });
-            });
-        }
-    }
-}
-
-interface Published {
-    uri: string;
-    diagnostics: { message: string; code: string; range: { start: { line: number } } }[];
-}
+const REPO = path.resolve(__dirname, '..', '..', '..');
+const OMG = process.env.OMG || path.join(REPO, 'bin', process.platform === 'win32' ? 'omg.exe' : 'omg');
 
 test('the bundled server starts, checks a file and answers requests', async () => {
     assert.ok(fs.existsSync(SERVER), 'out/server.js is not built');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omg-lsp-stdio-'));
-    const proc = spawn(process.execPath, [SERVER, '--stdio'], { stdio: ['pipe', 'pipe', 'pipe'] });
-    const client = new Client(proc);
+    const client = new Client(SERVER);
     try {
-        const init = await client.request<{ capabilities: Record<string, unknown>; serverInfo: { name: string } }>('initialize', {
-            processId: process.pid,
-            rootUri: pathToUri(dir),
-            workspaceFolders: [{ uri: pathToUri(dir), name: 'test' }],
-            capabilities: { workspace: { configuration: true } }
-        });
-        assert.equal(init.serverInfo.name, 'omg-language-server');
+        const init = await client.begin<{ capabilities: Record<string, unknown>; serverInfo: { name: string } }>(dir);
+        assert.equal(init.serverInfo.name, 'omg-lsp');
         for (const cap of [
             'hoverProvider', 'completionProvider', 'signatureHelpProvider', 'definitionProvider', 'referencesProvider',
             'renameProvider', 'documentSymbolProvider', 'documentFormattingProvider', 'semanticTokensProvider',
@@ -102,9 +30,8 @@ test('the bundled server starts, checks a file and answers requests', async () =
         ]) {
             assert.ok(init.capabilities[cap], cap);
         }
-        client.notify('initialized', {});
 
-        const uri = pathToUri(path.join(dir, 'a.omg'));
+        const uri = uriOf(path.join(dir, 'a.omg'));
         const text = ';;;omg\nproc double(n) {\n    return n * 2\n}\nemit double(1, 2)\nemit length("abc")\n';
         client.notify('textDocument/didOpen', { textDocument: { uri, languageId: 'omg', version: 1, text } });
         const first = await client.until<Published>('textDocument/publishDiagnostics', (p) => p.uri === uri && p.diagnostics.length > 0);
@@ -140,16 +67,55 @@ test('the bundled server starts, checks a file and answers requests', async () =
 
         // A request about a file the server has never seen must not hurt it.
         const nothing = await client.request('textDocument/hover', {
-            textDocument: { uri: pathToUri(path.join(dir, 'missing.omg')) }, position: { line: 0, character: 0 }
+            textDocument: { uri: uriOf(path.join(dir, 'missing.omg')) }, position: { line: 0, character: 0 }
         });
         assert.equal(nothing, null);
 
-        await client.request('shutdown', null);
-        client.notify('exit', null);
-        const code = await new Promise<number | null>((resolve) => proc.on('exit', resolve));
-        assert.equal(code, 0);
+        assert.equal(await client.end(), 0);
     } finally {
-        proc.kill();
+        client.proc.kill();
         fs.rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test('without an omg it has the standard library with it, and with one that of the omg', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omg-lsp-std-'));
+    const [project, bin] = [path.join(dir, 'project'), path.join(dir, 'omg', 'bin')];
+    fs.mkdirSync(project);
+    fs.mkdirSync(path.join(bin, 'std'), { recursive: true });
+    fs.writeFileSync(path.join(bin, 'std', 'only_here.omg'), ';;;omg\nproc hello() { return 1 }\n');
+    const imported = async (args: string[], name: string): Promise<string[]> => {
+        const client = new Client(SERVER, args);
+        try {
+            await client.begin(project);
+            const uri = uriOf(path.join(project, 'a.omg'));
+            const text = `;;;omg\nimport "${name}" as it\nemit length(it)\n`;
+            client.notify('textDocument/didOpen', { textDocument: { uri, languageId: 'omg', version: 1, text } });
+            const said = await client.until<Published>('textDocument/publishDiagnostics', (p) => p.uri === uri);
+            return said.diagnostics.map((d) => d.code);
+        } finally {
+            client.proc.kill();
+        }
+    };
+    try {
+        assert.deepEqual(await imported([], 'std/list'), []);
+        assert.equal((await imported([], 'std/only_here')).length, 1);
+        assert.deepEqual(await imported(['--omg', path.join(bin, 'omg')], 'std/only_here'), []);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('it passes the tests of tests/lsp', { concurrency: true }, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omg-lsp-suite-'));
+    const program = path.join(dir, process.platform === 'win32' ? 'lsp_test.exe' : 'lsp_test');
+    execFileSync(OMG, ['--build', 'tests/lsp/lsp_test.omg', program], { cwd: REPO, stdio: ['ignore', 'ignore', 'inherit'] });
+    await Promise.all(['asked', 'keys', 'random'].map((part) => t.test(part, async () => {
+        fs.mkdirSync(path.join(dir, part));
+        const said = await new Promise<string>((resolve) => {
+            execFile(program, [SERVER, path.join(dir, part), '--quick', '--only', part], { cwd: REPO }, (_err, stdout, stderr) => resolve(stdout + stderr));
+        });
+        assert.match(said, /^PASS \[lsp\]: \d+\/\d+ checks passed\s*$/);
+    })));
+    fs.rmSync(dir, { recursive: true, force: true });
 });
