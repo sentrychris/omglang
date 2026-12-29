@@ -1,0 +1,268 @@
+;;;omg
+
+# tools/pgp/ciphers.omg
+#
+# How OpenPGP uses AES: in its own feedback mode (CFB), which stands in every message that older
+# programs can read, and in the offset codebook mode (OCB, RFC 7253), which GnuPG and newer
+# programs use. And keys that are made from a password.
+
+import "../browser/aead.omg" as aead
+import "../browser/ciphers.omg" as aes
+import "../lib/argon2.omg" as argon2
+import "../lib/digests.omg" as digests
+import "packets.omg" as packets
+
+# number: bytes of the key
+alloc KEYS := {"7": 16, "8": 24, "9": 32}
+alloc HASHES := {"2": "sha1", "8": "sha256", "9": "sha384", "10": "sha512", "11": "sha224"}
+
+proc key_size(alg) { return has_key(KEYS, f"{alg}") ? KEYS[f"{alg}"] : 0 }
+proc hash_name(n) { return has_key(HASHES, f"{n}") ? HASHES[f"{n}"] : "" }
+
+proc hash(alg, parts) {
+    alloc s := digests.of(alg)
+    for p in parts { s.add(p, 0, length(p)) }
+    return s.end()
+}
+
+# --- feedback mode ----------------------------------------------------------------------------
+
+proc cfb(key, iv, b: Bytes, sealing) {
+    alloc rk := aead.aes_keys(key)
+    alloc n: Int := length(b)
+    alloc full := (n + 15) // 16 * 16
+    # whole blocks, and what is too much is cut off at the end
+    alloc from: Bytes := full == n ? b : b + bytes_repeat(0, full - n)
+    alloc out: Bytes := bytes_repeat(0, full)
+    alloc x := [0, 0, 0, 0]
+    alloc [a, c, d, e] := aes.words_of(iv, 0)
+    alloc i: Int := 0
+    loop i < full {
+        aead.aes_block(rk, a, c, d, e, x)
+        alloc p0 := aes.word(from, i)
+        alloc p1 := aes.word(from, i + 4)
+        alloc p2 := aes.word(from, i + 8)
+        alloc p3 := aes.word(from, i + 12)
+        alloc q0 := p0 ^ x[0]
+        alloc q1 := p1 ^ x[1]
+        alloc q2 := p2 ^ x[2]
+        alloc q3 := p3 ^ x[3]
+        aes.put_word(out, i, q0)
+        aes.put_word(out, i + 4, q1)
+        aes.put_word(out, i + 8, q2)
+        aes.put_word(out, i + 12, q3)
+        # the next block depends on what is encrypted of this one
+        a := sealing ? q0 : p0
+        c := sealing ? q1 : p1
+        d := sealing ? q2 : p2
+        e := sealing ? q3 : p3
+        i += 16
+    }
+    return full == n ? out : out[:n]
+}
+
+# --- offset codebook mode ------------------------------------------------------------------------
+
+proc _twice(w) {
+    alloc carry := (w[0] >> 31) * 0x87
+    return [((w[0] << 1) | (w[1] >> 31)) & 0xFFFFFFFF, ((w[1] << 1) | (w[2] >> 31)) & 0xFFFFFFFF, ((w[2] << 1) | (w[3] >> 31)) & 0xFFFFFFFF, ((w[3] << 1) & 0xFFFFFFFF) ^ carry]
+}
+proc _mixed(a, b) { return [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]] }
+proc _zeros(n) {
+    alloc c := 0
+    loop (n & 1) == 0 {
+        n >>= 1
+        c += 1
+    }
+    return c
+}
+proc _block(rk, w) {
+    alloc out := [0, 0, 0, 0]
+    aead.aes_block(rk, w[0], w[1], w[2], w[3], out)
+    return out
+}
+proc _padded(b, at) { return aes.words_of(b[at:] + to_bytes([0x80]) + bytes_repeat(0, 15), 0) }
+
+# A key for many pieces.
+class Ocb {
+    proc init(key) {
+        self.rk := aead.aes_keys(key)
+        self.dk := aes.back_keys(self.rk)
+        self.star := _block(self.rk, [0, 0, 0, 0])
+        self.dollar := _twice(self.star)
+        self.l := [_twice(self.dollar)]
+        for i in 0..40 { append(self.l, _twice(self.l[i])) }
+    }
+    # What is mixed into the proof besides the text.
+    proc _more(b) {
+        alloc sum := [0, 0, 0, 0]
+        alloc off := [0, 0, 0, 0]
+        alloc blocks := length(b) // 16
+        for i in 0..blocks {
+            off := _mixed(off, self.l[_zeros(i + 1)])
+            sum := _mixed(sum, _block(self.rk, _mixed(aes.words_of(b, i * 16), off)))
+        }
+        if length(b) % 16 != 0 { sum := _mixed(sum, _block(self.rk, _mixed(_padded(b, blocks * 16), _mixed(off, self.star)))) }
+        return sum
+    }
+    # Where it begins: from a number of 15 bytes that is used only once.
+    proc _begin(once) {
+        alloc w := to_bytes([1]) + once
+        alloc bottom := w[15] & 63
+        w[15] := w[15] & 0xC0
+        alloc top := _block(self.rk, aes.words_of(w, 0))
+        alloc long := [*top, top[0] ^ (((top[0] << 8) | (top[1] >> 24)) & 0xFFFFFFFF), top[1] ^ (((top[1] << 8) | (top[2] >> 24)) & 0xFFFFFFFF), 0]
+        alloc skip := bottom >> 5
+        alloc by := bottom & 31
+        return [((long[skip + i] << by) | (long[skip + i + 1] >> (32 - by))) & 0xFFFFFFFF for i in 0..4]
+    }
+    # b[from:to] is written to out[at:], and the proof comes back.
+    proc run(once, more, b, from, to, out, at, sealing) {
+        alloc off := self._begin(once)
+        alloc [o0, o1, o2, o3] := off
+        alloc [s0, s1, s2, s3] := [0, 0, 0, 0]
+        alloc blocks := (to - from) // 16
+        alloc x := [0, 0, 0, 0]
+        alloc rk := self.rk
+        alloc dk := self.dk
+        for i in 0..blocks {
+            alloc l := self.l[(i & 1) == 0 ? 0 : _zeros(i + 1)]
+            o0 ^= l[0]
+            o1 ^= l[1]
+            o2 ^= l[2]
+            o3 ^= l[3]
+            alloc a0 := aes.word(b, from)
+            alloc a1 := aes.word(b, from + 4)
+            alloc a2 := aes.word(b, from + 8)
+            alloc a3 := aes.word(b, from + 12)
+            if sealing { aead.aes_block(rk, a0 ^ o0, a1 ^ o1, a2 ^ o2, a3 ^ o3, x) } else { aes.from_block(dk, a0 ^ o0, a1 ^ o1, a2 ^ o2, a3 ^ o3, x) }
+            alloc c0 := x[0] ^ o0
+            alloc c1 := x[1] ^ o1
+            alloc c2 := x[2] ^ o2
+            alloc c3 := x[3] ^ o3
+            s0 ^= sealing ? a0 : c0
+            s1 ^= sealing ? a1 : c1
+            s2 ^= sealing ? a2 : c2
+            s3 ^= sealing ? a3 : c3
+            aes.put_word(out, at, c0)
+            aes.put_word(out, at + 4, c1)
+            aes.put_word(out, at + 8, c2)
+            aes.put_word(out, at + 12, c3)
+            from += 16
+            at += 16
+        }
+        off := [o0, o1, o2, o3]
+        alloc sum := [s0, s1, s2, s3]
+        if from < to {
+            off := _mixed(off, self.star)
+            alloc pad := bytes_repeat(0, 16)
+            alloc w := _block(self.rk, off)
+            for i in 0..4 { aes.put_word(pad, i * 4, w[i]) }
+            alloc plain := bytes_repeat(0, to - from)
+            for i in 0..to - from {
+                alloc c := b[from + i] ^ pad[i]
+                plain[i] := sealing ? b[from + i] : c
+                out[at + i] := c
+            }
+            sum := _mixed(sum, _padded(plain, 0))
+        }
+        alloc t := _mixed(_block(self.rk, _mixed(_mixed(sum, off), self.dollar)), self._more(more))
+        alloc tag := bytes_repeat(0, 16)
+        for i in 0..4 { aes.put_word(tag, i * 4, t[i]) }
+        return tag
+    }
+}
+
+# --- pieces with a proof for each -----------------------------------------------------------------
+
+# A text that was cut into pieces of `chunk` bytes, each with its proof, and one more behind them
+# all that says how much there was. The text, or false when somebody changed it.
+# once(i): the number of the piece i, more(i): what its proof is also for; for the last one, more(-1).
+proc open_pieces(way, key, b, chunk, once, more) {
+    alloc n := length(b) - 16
+    if n < 0 { return false }
+    alloc pieces := (n + chunk + 15) // (chunk + 16)
+    alloc size := n - pieces * 16
+    if size < 0 { return false }
+    alloc out := bytes_repeat(0, size)
+    alloc o := way == 2 ? Ocb(key) : none
+    alloc at := 0
+    alloc to := 0
+    alloc good := true
+    for i in 0..pieces {
+        alloc long := size - to < chunk ? size - to : chunk
+        alloc tag := b[at + long:at + long + 16]
+        if o != none {
+            if not aes.same(o.run(once(i), more(i), b, at, at + long, out, to, false), tag) { return false }
+        } else {
+            alloc text := aes.gcm_open(key, once(i), more(i), b[at:at + long + 16], 16)
+            if text == false { return false }
+            bytes_copy(text, 0, out, to, long)
+        }
+        at += long + 16
+        to += long
+    }
+    alloc last := more(-1) + packets.big(size, 8)
+    alloc end := o != none ? o.run(once(pieces), last, b, 0, 0, out, 0, false) : aes.gcm_seal(key, once(pieces), last, to_bytes([]), 16)
+    return aes.same(end, b[length(b) - 16:]) ? out : false
+}
+
+# One piece with its proof behind it: the text, or false. way: 2 for OCB, 3 for GCM.
+proc open_one(way, key, once, more, b) {
+    if length(b) < 16 or not way in [2, 3] { return false }
+    if way == 3 { return aes.gcm_open(key, once, more, b, 16) }
+    alloc n := length(b) - 16
+    alloc out := bytes_repeat(0, n)
+    return aes.same(Ocb(key).run(once, more, b, 0, n, out, 0, false), b[n:]) ? out : false
+}
+
+# --- keys from passwords ----------------------------------------------------------------------------
+
+alloc MOST_MEMORY := 21               # a key may want 2 GB to be made, but not more
+
+# How it is made stands at `at`: [{kind, ...}, what follows].
+proc read_way(b, at) {
+    alloc kind := packets.number(b, at, 1)
+    if kind == 4 {
+        alloc [salt, next] := packets.piece(b, at + 1, 16)
+        return [{kind: 4, salt: salt, passes: packets.number(b, next, 1), lanes: packets.number(b, next + 1, 1), memory: packets.number(b, next + 2, 1)}, next + 3]
+    }
+    alloc alg := hash_name(packets.number(b, at + 1, 1))
+    if kind == 0 { return [{kind: 0, alg: alg, salt: to_bytes([]), count: 0}, at + 2] }
+    if kind != 1 and kind != 3 { return [{kind: kind}, length(b)] }
+    alloc [salt, next] := packets.piece(b, at + 2, 8)
+    if kind == 1 { return [{kind: 1, alg: alg, salt: salt, count: 0}, next] }
+    alloc c := packets.number(b, next, 1)
+    return [{kind: 3, alg: alg, salt: salt, count: (16 + (c & 15)) << ((c >> 4) + 6)}, next + 1]
+}
+# none when it is a way that nobody knows here
+proc from_password(way, password, size) {
+    if way.kind == 4 {
+        if way.memory > MOST_MEMORY or way.passes == 0 or way.lanes == 0 { return none }
+        return argon2.id(password, way.salt, way.passes, 1 << way.memory, way.lanes, size)
+    }
+    if not way.kind in [0, 1, 3] or way.alg == "" { return none }
+    alloc one := way.salt + password
+    alloc out := to_bytes([])
+    alloc round := 0
+    # the same again and again: many of them in one piece
+    alloc many := one
+    alloc copies := 1
+    loop length(many) < 65536 and way.count > length(many) {
+        many := many + many
+        copies *= 2
+    }
+    loop length(out) < size {
+        alloc s := digests.of(way.alg)
+        if round > 0 { s.add(bytes_repeat(0, round), 0, round) }
+        alloc left := way.count < length(one) ? length(one) : way.count
+        loop left > 0 {
+            alloc n := left < length(many) ? left : length(many)
+            s.add(many, 0, n)
+            left -= n
+        }
+        out += s.end()
+        round += 1
+    }
+    return out[:size]
+}
