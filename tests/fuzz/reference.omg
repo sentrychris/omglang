@@ -196,6 +196,8 @@ proc add_types(stmt, types) {
         for inner in stmt[1] {
             add_types(inner, types)
         }
+    } elif kind == "defer" {
+        add_types(stmt[1], types)
     } elif kind in ["if", "loop", "for", "try"] {
         for inner in stmt[2:5] {
             add_types(inner, types)
@@ -255,6 +257,17 @@ proc test_store(frame, name, value) {
     }
 }
 
+# Is `kind` one of `kinds`, or a part of one? "FileError.NotFound" is a "FileError"
+# (ADR 93).
+proc is_one_of(kind, kinds) {
+    for k in kinds {
+        if kind == k or starts_with(kind, k + ".") {
+            return true
+        }
+    }
+    return false
+}
+
 # The `except` blocks for some kinds only: [name or false, kinds, block].
 proc arms_of(stmt) {
     return length(stmt) > 6 ? stmt[5] : []
@@ -293,6 +306,8 @@ proc add_declared(stmt, names) {
         for inner in stmt[1] {
             add_declared(inner, names)
         }
+    } elif kind == "defer" {
+        add_declared(stmt[1], names)
     } elif kind == "if" or kind == "loop" {
         for inner in stmt[2:] {
             add_declared(inner, names)
@@ -391,10 +406,18 @@ proc mark_names(node, above) {
             mark_names(pair[1], above)
         }
     } else {
+        # What `defer` puts off comes behind all the others of its block.
         for part in node {
-            mark_names(part, above)
+            if is_defer(part) == false { mark_names(part, above) }
+        }
+        for part in node {
+            if is_defer(part) { mark_names(part[1], above) }
         }
     }
+}
+
+proc is_defer(node) {
+    return type_of(node) == 5 and length(node) == 3 and type_of(node[0]) == 4 and node[0] == "defer"
 }
 
 # In place of the variable when it has no value (yet).
@@ -792,6 +815,156 @@ proc same_object(a, b) {
     return a["__call__"] == b["__call__"]
 }
 
+# === Operators of classes (ADR 80) ========================================
+#
+# A class can have methods that say what `+`, `==`, `[ ]`, `for` and so on do
+# with its objects. Only methods count, whoever inherited them; a field with
+# such a name means nothing.
+
+alloc SIDES := freeze({
+    add: ["__add__", "__radd__"], sub: ["__sub__", "__rsub__"], mul: ["__mul__", "__rmul__"],
+    div: ["__truediv__", "__rtruediv__"], floor_div: ["__floordiv__", "__rfloordiv__"],
+    mod: ["__mod__", "__rmod__"], pow: ["__pow__", "__rpow__"],
+    band: ["__and__", "__rand__"], bor: ["__or__", "__ror__"], bxor: ["__xor__", "__rxor__"],
+    shl: ["__lshift__", "__rlshift__"], shr: ["__rshift__", "__rrshift__"]})
+
+proc answers(v, name) {
+    return is_object(v) and has_key(methods_of(v), name)
+}
+
+proc ask(v, name, argv) {
+    return methods_of(v)[name]([v] + argv)
+}
+
+# What the method gives, which has to be of kind `t`.
+proc ask_for(t, v, name, argv) {
+    alloc got := ask(v, name, argv)
+    if type_of(got) != t {
+        type_error(name + " gave something else")
+    }
+    return got
+}
+
+# Below, at or above 0: how a stands to b by the `__cmp__` of one of them.
+# `none`: neither. False when no class says anything.
+proc compared(a, b) {
+    alloc left := answers(a, "__cmp__")
+    if left == false and answers(b, "__cmp__") == false {
+        return false
+    }
+    alloc r := left ? ask(a, "__cmp__", [b]) : ask(b, "__cmp__", [a])
+    if type_of(r) == 0 {
+        return none
+    }
+    if type_of(r) != 2 and type_of(r) != 3 {
+        type_error("__cmp__ gave something else")
+    }
+    return left ? [r, 0] : [0, r]
+}
+
+# Does a class say whether a and b are equal? True, false, or none when none does.
+proc equal_by_class(a, b) {
+    if type_of(a) == 0 or type_of(b) == 0 {
+        return none
+    }
+    if is_object(a) and is_object(b) and is_same(a, b) {
+        return true
+    }
+    for pair in [[a, b], [b, a]] {
+        if answers(pair[0], "__eq__") {
+            return ask_for(1, pair[0], "__eq__", [pair[1]])
+        }
+        if answers(pair[0], "__cmp__") {
+            alloc r := compared(pair[0], pair[1])
+            return type_of(r) != 0 and r[0] == r[1]
+        }
+    }
+    return none
+}
+
+# Are these two the same object, and not only equal ones? What is written into one
+# is in the other then.
+proc is_same(a, b) {
+    a["__rf_mark__"] := true
+    alloc yes := has_key(b, "__rf_mark__")
+    dict_delete(a, "__rf_mark__")
+    return yes
+}
+
+# What stands for v in a text: an object with `__str__` is what that gives, also
+# inside of lists and dicts.
+proc shown(v) {
+    if says_text(v, 0) == false {
+        needs_text(v)
+        return v
+    }
+    alloc t := type_of(v)
+    if answers(v, "__str__") {
+        return ask_for(4, v, "__str__", [])
+    }
+    if is_object(v) or is_class(v) {
+        needs_text(v)
+    }
+    if rf_depth > 100 {
+        give_up("the text of something very deep")
+    }
+    rf_depth += 1
+    alloc parts := []
+    if t == 5 {
+        # A list may get longer or shorter while its items are asked.
+        alloc i := 0
+        loop i < length(v) {
+            append(parts, "" + shown(v[i]))
+            i += 1
+        }
+    } else {
+        for k in dict_keys(v) {
+            append(parts, k + ": " + shown(v[k]))
+        }
+    }
+    rf_depth -= 1
+    alloc text := list_join(parts, ", ")
+    return t == 5 ? "[" + text + "]" : "{" + text + "}"
+}
+
+# Is there an object with `__str__` in v?
+proc says_text(v, depth) {
+    if answers(v, "__str__") {
+        return true
+    }
+    alloc t := type_of(v)
+    if depth > 40 or is_object(v) or is_class(v) {
+        return false
+    }
+    if t == 5 {
+        for item in v {
+            if says_text(item, depth + 1) {
+                return true
+            }
+        }
+    } elif t == 6 {
+        for k, item in v {
+            if says_text(item, depth + 1) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+# What `for` goes through instead of v.
+proc through(v) {
+    alloc hops := 0
+    loop answers(v, "__iter__") {
+        hops += 1
+        if hops > 100 {
+            type_error("__iter__ never ends")
+        }
+        v := ask(v, "__iter__", [])
+    }
+    return v
+}
+
 # === Operations ===========================================================
 
 proc truthy(v) {
@@ -850,6 +1023,10 @@ proc equal_inside(a, b, depth) {
         give_up("comparing something very deep")
     }
     step()
+    alloc by_class := equal_by_class(a, b)
+    if by_class != none {
+        return by_class
+    }
     alloc t := type_of(a)
     if t != type_of(b) {
         return a == b
@@ -866,8 +1043,9 @@ proc equal_inside(a, b, depth) {
         if length(a) != length(b) {
             return false
         }
-        for i, item in a {
-            if equal_inside(item, b[i], depth + 1) == false {
+        for i, item in a[:] {
+            # A method that is asked may have changed the lists.
+            if i >= length(b) or equal_inside(item, b[i], depth + 1) == false {
                 return false
             }
         }
@@ -891,7 +1069,7 @@ proc equal_inside(a, b, depth) {
 }
 
 proc equal(a, b) {
-    if holds_object(a, 0) and holds_object(b, 0) {
+    if holds_object(a, 0) or holds_object(b, 0) {
         return equal_inside(a, b, 0)
     }
     return a == b
@@ -909,14 +1087,21 @@ proc power(a, b) {
 }
 
 proc binary_op(op, a, b) {
-    if op == "add" {
-        if type_of(a) == 4 {
-            needs_text(b)
-        } elif type_of(b) == 4 {
-            needs_text(a)
-        }
-        return check_size(a + b)
+    if op == "add" and (type_of(a) == 4 or type_of(b) == 4) {
+        return check_size(shown(a) + shown(b))
     }
+    if has_key(SIDES, op) {
+        if answers(a, SIDES[op][0]) { return ask(a, SIDES[op][0], [b]) }
+        if answers(b, SIDES[op][1]) { return ask(b, SIDES[op][1], [a]) }
+    } elif op == "lt" or op == "le" or op == "gt" or op == "ge" {
+        alloc r := compared(a, b)
+        if type_of(r) == 0 { return false }
+        if r != false {
+            a := r[0]
+            b := r[1]
+        }
+    }
+    if op == "add"       { return check_size(a + b) }
     if op == "sub"       { return a - b }
     if op == "mul"       { return a * b }
     if op == "div"       { return a / b }
@@ -938,6 +1123,9 @@ proc binary_op(op, a, b) {
 }
 
 proc index_of(base, i) {
+    if answers(base, "__getitem__") {
+        return ask(base, "__getitem__", [i])
+    }
     if type_of(base) == 6 {
         if type_of(i) == 4 {
             return lookup(base, i)
@@ -987,6 +1175,10 @@ proc int_range(lo, hi, inclusive) {
 }
 
 proc contains(needle, hay) {
+    if answers(hay, "__contains__") {
+        return ask_for(1, hay, "__contains__", [needle])
+    }
+    hay := through(hay)
     alloc t := type_of(hay)
     if t == 6 {
         if type_of(needle) != 4 {
@@ -1119,7 +1311,7 @@ proc iterate(frame, node, pairs) {
         }
         return next_int
     }
-    alloc seq := eval(frame, node)
+    alloc seq := through(eval(frame, node))
     alloc keys := false
     alloc t := type_of(seq)
     if t == 6 {
@@ -1185,15 +1377,13 @@ proc eval_call(frame, node) {
                 if name == "raise" and length(frame.handling) > 0 { reraise(frame.handling[-1]) }
                 raise("")
             }
+            argv := [shown(v) for v in argv]
             if name == "raise" and length(argv) == 2 {
-                needs_text(argv[0])
-                needs_text(argv[1])
                 raise(argv[0], argv[1])
             }
             if length(argv) > 1 {
                 type_error("wrong number of arguments")
             }
-            needs_text(argv[0])
             if has_key(RAISERS, name) {
                 reraise(RAISERS[name] + ": " + argv[0])
             }
@@ -1237,6 +1427,9 @@ proc call_builtin_checked(name, argv) {
     }
     if name == "has_key" and count == 2 {
         return has_name(argv[0], argv[1])
+    }
+    if name == "length" and count == 1 and answers(argv[0], "__len__") {
+        return ask_for(2, argv[0], "__len__", [])
     }
     if name == "dict_delete" and count == 2 and type_of(argv[1]) != 4 {
         needs_text(argv[1])
@@ -1357,8 +1550,7 @@ proc eval_node(frame, node) {
         alloc text := ""
         for part in node[1] {
             alloc v := eval(frame, part)
-            needs_text(v)
-            text := check_size(text + v)
+            text := check_size(text + shown(v))
         }
         return text
     }
@@ -1366,8 +1558,7 @@ proc eval_node(frame, node) {
         alloc v := eval(frame, node[1][0])
         alloc width := eval(frame, node[1][1])
         alloc digits := eval(frame, node[1][2])
-        needs_text(v)
-        return formatted(v, width, digits, node[2])
+        return formatted(shown(v), width, digits, node[2])
     }
     if kind == "bin" {
         if node[1] == "and" {
@@ -1389,8 +1580,8 @@ proc eval_node(frame, node) {
     if kind == "unary" {
         alloc v := eval(frame, node[2])
         if node[1] == "not"  { return truthy(v) == false }
-        if node[1] == "neg"  { return -v }
-        if node[1] == "bnot" { return ~v }
+        if node[1] == "neg"  { return answers(v, "__neg__") ? ask(v, "__neg__", []) : -v }
+        if node[1] == "bnot" { return answers(v, "__invert__") ? ask(v, "__invert__", []) : ~v }
         return v
     }
     if kind == "ternary" {
@@ -1487,7 +1678,7 @@ proc eval_node(frame, node) {
         alloc xs := []
         for item in node[1] {
             if item[0] == "spread" {
-                alloc more := eval(frame, item[1])
+                alloc more := through(eval(frame, item[1]))
                 if type_of(more) != 5 {
                     type_error("only a list can be spread in a list")
                 }
@@ -1690,14 +1881,32 @@ proc to_places(size, digits) {
 # exec gives false when the statement simply ended, or how it left:
 # ["break"], ["continue"], ["return", value].
 
+#
+# What `defer` puts off is done when the block ends, whatever ends it, and the last
+# one first (ADR 85). An error in it takes the place of what was on its way.
 proc exec_block(frame, block) {
+    alloc waiting := []
+    alloc done := false
     for stmt in block[1] {
-        alloc done := exec(frame, stmt)
+        if stmt[0] == "defer" {
+            append(waiting, stmt[1])
+            continue
+        }
+        done := waiting == [] ? exec(frame, stmt) : attempt(frame, ["block", [stmt], 0])
         if done != false {
-            return done
+            break
         }
     }
-    return false
+    loop waiting != [] {
+        alloc last := attempt(frame, list_pop(waiting))
+        if last != false {
+            done := last
+        }
+    }
+    if done != false and done[0] == "error" {
+        reraise(done[1])
+    }
+    return done
 }
 
 # One pass through a loop's body: "go on", "stop", or how to leave.
@@ -1714,6 +1923,10 @@ proc exec_body(frame, body) {
 }
 
 proc set_index(base, i, value) {
+    if answers(base, "__setitem__") {
+        ask(base, "__setitem__", [i, value])
+        return false
+    }
     if type_of(base) == 6 {
         if type_of(i) != 4 {
             needs_text(i)
@@ -1744,12 +1957,17 @@ proc set_attr(base, name, value) {
 
 # Run a block and turn an error into ["error", text].
 proc attempt(frame, block) {
+    proc go_on() { return exec_block(frame, block) }
+    return attempt_this(frame, go_on)
+}
+
+proc attempt_this(frame, work) {
     alloc done := false
     alloc depth := length(frame.comps)
     alloc call_depth := rf_depth
     alloc from := at_home()
     try {
-        done := exec_block(frame, block)
+        done := work()
     } except err {
         if rf_abort != "" {
             raise(err)
@@ -1832,9 +2050,7 @@ proc exec_statement(frame, stmt) {
         return false
     }
     if kind == "emit" {
-        alloc v := eval(frame, stmt[1])
-        needs_text(v)
-        append(rf_out, "" + v)
+        append(rf_out, "" + shown(eval(frame, stmt[1])))
         return false
     }
     if kind == "expr_stmt" {
@@ -1914,7 +2130,7 @@ proc exec_statement(frame, stmt) {
         if done != false and done[0] == "error" {
             alloc handler := stmt[3] == false ? false : [stmt[2], [], stmt[3]]
             for arm in arms_of(stmt) {
-                if kind_of(done[1]) in arm[1] {
+                if is_one_of(kind_of(done[1]), arm[1]) {
                     handler := arm
                     break
                 }
@@ -2053,9 +2269,38 @@ proc run_file(statements) {
     alloc frame := new_frame({}, {}, {})
     frame.top := true
     know_names(statements)
+    # As in exec_block, but what is declared here is seen by other files.
+    alloc waiting := []
+    alloc done := false
     for stmt in statements {
-        run_for_procs(stmt, false)
-        exec(frame, stmt)
+        if stmt[0] == "defer" {
+            append(waiting, stmt[1])
+            continue
+        }
+        if waiting == [] {
+            run_for_procs(stmt, false)
+            exec(frame, stmt)
+            continue
+        }
+        proc go_on() {
+            run_for_procs(stmt, false)
+            exec(frame, stmt)
+        }
+        done := attempt_this(frame, go_on)
+        if type_of(done) != 5 {
+            done := false
+        } else {
+            break
+        }
+    }
+    loop waiting != [] {
+        alloc last := attempt(frame, list_pop(waiting))
+        if last != false {
+            done := last
+        }
+    }
+    if done != false and done[0] == "error" {
+        reraise(done[1])
     }
 }
 
