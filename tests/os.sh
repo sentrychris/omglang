@@ -814,7 +814,8 @@ section "OMG-OS: disks on USB"
         tools/os/kernel/usb.omg tools/os/kernel/xhci.omg tools/os/kernel/usb_files.omg
     sed -nE '/^proc (ring_[a-z]*|trb_put)\(/,/^}/p' tools/os/kernel/xhci.omg
     sed -nE '/^proc usb_(burst|more|put_data)\(/,/^}/p' tools/os/kernel/usb.omg
-    cat tools/os/kernel/usb_disk.omg tools/os/kernel/usb_uas.omg tests/os/usb_uas.omg
+    sed 's/^proc uas_going(/proc uas_going_now(/' tools/os/kernel/usb_disk.omg tools/os/kernel/usb_uas.omg
+    cat tests/os/usb_uas.omg
 } > "$OS_W/usb_uas.omg"
 uas_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/usb_uas.omg" "$OS_W/usb_uas" 2>&1)
 if [ "$(file_magic "$OS_W/usb_uas")" != 7f454c46 ]; then
