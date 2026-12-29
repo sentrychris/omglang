@@ -308,6 +308,7 @@ oss_keys ctrl-a ctrl-c ctrl-v
 oss_check copied "it copies a file"
 oss_keys ctrl-z
 oss_check back "and takes it back"
+oss_check grown "it sees at once that a file grows"
 oss_keys ctrl-q
 oss_check terminal "a terminal opens"
 oss_keys a d m i n ret

@@ -34,7 +34,13 @@ if [ -d /dev/shm ] && [ -w /dev/shm ]; then
 else
     echo "  (moving between two disks skipped: there is only one here)"
 fi
-fm_out=$(fm "$FM_W/files_test" "$FM_W/here" ${fm_other:+"$fm_other"} $QUICK)
+# The program that tells of changes in a folder asks Linux for them.
+fm_watch=""
+if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+    fm_watch="$FM_W/omg-watch"
+    assert_contains "omg-watch builds" "built" "$("$OMG_NATIVE" --build --raw tools/apps/files/raw/watch.omg "$fm_watch" 2>&1)"
+fi
+fm_out=$(OMG_TEST_WATCH="$fm_watch" fm "$FM_W/files_test" "$FM_W/here" ${fm_other:+"$fm_other"} $QUICK)
 if [ -n "$fm_other" ]; then rm -rf "$fm_other"; fi
 fm_summary=$(printf '%s\n' "$fm_out" | sed -n 's/^PASS \[files\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p')
 if [ -n "$fm_summary" ]; then

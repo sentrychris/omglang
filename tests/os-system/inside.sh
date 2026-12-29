@@ -184,7 +184,7 @@ say closed
 
 # The file manager copies a file, which a second process does, and takes it back.
 ada /bin/sh -c 'mkdir /home/ada/Letters; echo "Dear Bob" > "/home/ada/Letters/to Bob.txt"'
-ada /bin/files /home/ada/Letters &
+ada /bin/env OMG_OUTLINE=/tmp/said /bin/files /home/ada/Letters &
 until_said 'button "Letters.*\[open\]'
 say letters
 until [ -s "/home/ada/Letters/to Bob (2).txt" ]; do sleep 0.2; done
@@ -196,6 +196,12 @@ say copied
 until [ ! -e "/home/ada/Letters/to Bob (2).txt" ]; do sleep 0.2; done
 ls -A /home/ada/Letters >> /check/letters
 say back
+# Another program writes on in a file there. The time of the folder says nothing of it, so
+# only the kernel can have told.
+until grep -q 'cell "9 B"' /tmp/said-files 2> /dev/null; do sleep 0.2; done
+ada /bin/sh -c 'echo "I am well" >> "/home/ada/Letters/to Bob.txt"'
+until grep -q 'cell "19 B"' /tmp/said-files 2> /dev/null; do sleep 0.2; done
+say grown
 while ps -e -o comm= | grep -q -x files; do sleep 0.2; done
 
 # In a terminal Ada becomes root, with her password, and stops a program there.
