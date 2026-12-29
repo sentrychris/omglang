@@ -2,8 +2,7 @@
 
 # tools/os/foreign/bitlocker.omg
 #
-# Disks that Windows has encrypted (BitLocker, "device encryption", BitLocker To Go), for
-# reading. The key of the disk is on it several times, each time encrypted with something else:
+# Disks that Windows has encrypted (BitLocker, "device encryption", BitLocker To Go). The key of the disk is on it several times, each time encrypted with something else:
 # the recovery key, a password, a key in a file, or the chip in the computer. The last way is
 # not for us.
 #
@@ -31,6 +30,7 @@ alloc M32 := 0xFFFF_FFFF
 alloc SIGNED := "-FVE-FS-"
 alloc FINISHED := "4967d63b-2e29-4ad8-8399-f6a339e3d001"
 alloc BEGUN := "92a84d3b-dd80-4d0e-9e4e-b1e3284eaed8"       # what is in use is encrypted, bit by bit
+alloc ENCRYPTED := 4                    # the state of such a disk when nothing is being changed about that
 alloc AREA := 65536                     # what each of the three copies of the metadata takes
 alloc TIMES := 0x10_0000                # how often a password is hashed
 
@@ -159,7 +159,7 @@ proc _metadata(d, at, sector, strict) {
     alloc method := f"{u16(b, 100)}"
     if not (method in METHODS) { panic(f"not supported: way {method} of BitLocker to encrypt") }
     alloc v := {
-        disk: d, sector: sector, b: b, id: _guid(b, 80), method: METHODS[method],
+        disk: d, sector: sector, b: b, state: [u16(b, 12), u16(b, 14)], id: _guid(b, 80), method: METHODS[method],
         encrypted: u64(b, 16),                          # so many bytes, and the rest is not
         header: {at: u64(b, 56), size: u32(b, 28) * sector},
         areas: [u64(b, 32), u64(b, 40), u64(b, 48)],
@@ -184,6 +184,19 @@ proc _metadata(d, at, sector, strict) {
         if at > d.size - n { disk.damaged("something of BitLocker lies behind the end of the disk") }
     }
     return v
+}
+
+# Whether nothing is wrong with it or on its way, so that its sectors can be changed: Windows has
+# encrypted all of it, and says the same in all three places.
+proc _is_settled(v, size) {
+    if v.encrypted < size or v.state != [ENCRYPTED, ENCRYPTED] or length(v.notes) > 0 { return false }
+    for a in v.areas {
+        try {
+            alloc other := _metadata(v.disk, a, v.sector, true)
+            if other.id != v.id or other.areas != v.areas or other.header != v.header or other.encrypted != v.encrypted or other.state != v.state { return false }
+        } except e { return false }
+    }
+    return true
 }
 
 # --- keys ---------------------------------------------------------------------------------
@@ -366,7 +379,7 @@ proc unlock(v, secret) {
 
 # --- the sectors --------------------------------------------------------------------------
 
-# The disk as it was before it was encrypted.
+# The disk as it was before it was encrypted. What is written to it is encrypted like the rest.
 class Plain {
     proc init(v, key) {
         alloc [n, how] := [v.method.key, v.method.how]
@@ -390,7 +403,17 @@ class Plain {
         self.size := v.disk.size // v.sector * v.sector
     }
 
-    proc disk() { return disk.Disk(proc(at, n) { return self.read(at, n) }, self.size) }
+    proc disk() {
+        alloc d := disk.Disk(proc(at, n) { return self.read(at, n) }, self.size)
+        if self.d.put != none and _is_settled(self.v, self.size) {
+            d.put := proc(at, b) { return self.write(at, b) }
+            d.settle := self.d.settle
+            d.taken := self._own()
+        }
+        return d
+    }
+    # [where, how much] of what BitLocker has put there for itself.
+    proc _own() { return [[self.v.header.at, self.v.header.size], *[[a, AREA] for a in self.v.areas]] }
 
     # What is at `at`: {from, end, what}. The first sectors are somewhere else, and where they and the
     # lists of keys are, Windows sees zeros.
@@ -398,7 +421,7 @@ class Plain {
         alloc v := self.v
         if at < v.header.size { return {from: 0, end: v.header.size, what: "header"} }
         alloc end := self.size
-        for [from, n] in [[v.header.at, v.header.size], *[[a, AREA] for a in v.areas]] {
+        for [from, n] in self._own() {
             if at >= from and at < from + n { return {from: from, end: from + n, what: "nothing"} }
             if from > at and from < end { end := from }
         }
@@ -426,13 +449,48 @@ class Plain {
         return first == at and last == at + n ? out : out[at - first:at - first + n]
     }
 
+    # Whole sectors: the rest of the first and of the last one stays as it is.
+    proc write(at, b) {
+        alloc first := at // self.sector * self.sector
+        alloc end := at + length(b)
+        alloc last := (end + self.sector - 1) // self.sector * self.sector
+        alloc now := first
+        loop now < last {
+            alloc p := self._part(now)
+            if p.what != "sectors" and p.what != "header" { disk.damaged("something is where only BitLocker may write") }
+            alloc many := (p.end < last ? p.end : last) - now
+            alloc piece := bytes_repeat(0, many)
+            if now < at { bytes_copy(self.read(now, self.sector), 0, piece, 0, self.sector) }
+            if now + many > end { bytes_copy(self.read(now + many - self.sector, self.sector), 0, piece, many - self.sector, self.sector) }
+            alloc from := now > at ? now : at
+            bytes_copy(b, from - at, piece, from - now, (now + many < end ? now + many : end) - from)
+            alloc where := p.what == "header" ? self.v.header.at + now : now
+            self._seal(piece, many, where)
+            self.d.write(where, piece)
+            now += many
+        }
+        return none
+    }
+
+    # Encrypts what will be at `where`.
+    proc _seal(b, n, where) {
+        if self.how == "xts" { return xts.seal(self.k, b, 0, n, where // self.sector) }
+        alloc at := 0
+        loop at < n {
+            if self.diffuse != none { _mix(self.diffuse, b, at, self.sector, where + at) }
+            cbc.seal(self.k.there, b, at, self.sector, _start(self.k, where + at))
+            at += self.sector
+        }
+        return none
+    }
+
     # Decrypts what was read from `where`.
     proc _open(b, n, where) {
         if self.how == "xts" { return xts.open(self.k, b, 0, n, where // self.sector) }
         alloc at := 0
         alloc sector := self.sector
         loop at < n {
-            _cbc(self.k, b, at, sector, where + at)
+            cbc.open(self.k.back, b, at, sector, _start(self.k, where + at))
             if self.diffuse != none { _diffuse(self.diffuse, b, at, sector, where + at) }
             at += sector
         }
@@ -440,11 +498,11 @@ class Plain {
     }
 }
 
-# One sector in the mode CBC, which begins with its place on the disk, encrypted.
-proc _cbc(k, b, at, n, where) {
+# In the mode CBC each sector begins with its place on the disk, encrypted.
+proc _start(k, where) {
     alloc start := [0, 0, 0, 0]
     aes.block(k.there, where & M32, where >> 32, 0, 0, true, start)
-    return cbc.open(k.back, b, at, n, start)
+    return start
 }
 
 # Undoes what Windows Vista and 7 do before CBC, so that one changed bit changes all of a sector:
@@ -480,5 +538,37 @@ proc _diffuse(k, b, at, n, where) {
         cbc.put(b, at + i * 4, w[i] ^ (i & 4 == 0 ? one[i & 3] : two[i & 3]))
         i += 1
     }
+    return none
+}
+
+# And does it again. Each step takes back the last one of _diffuse, so both go from the last word to
+# the first.
+proc _mix(k, b, at, n, where) {
+    alloc many := n // 4
+    alloc last := many - 1
+    alloc one := [0, 0, 0, 0]
+    alloc two := [0, 0, 0, 0]
+    aes.block(k, where & M32, where >> 32, 0, 0, true, one)
+    aes.block(k, where & M32, where >> 32, 0, 0x8000_0000, true, two)
+    alloc w := [_word(b, at + i * 4) ^ (i & 4 == 0 ? one[i & 3] : two[i & 3]) for i in 0..many]
+    for turn in 0..5 {
+        alloc i := last
+        loop i >= 0 {
+            alloc x := w[(i - 5) & last]
+            alloc by := i & 1 == 1 ? 0 : (i & 2 == 0 ? 9 : 13)
+            w[i] := (w[i] - (w[(i - 2) & last] ^ (((x << by) | (x >> (32 - by))) & M32))) & M32
+            i -= 1
+        }
+    }
+    for turn in 0..3 {
+        alloc i := last
+        loop i >= 0 {
+            alloc x := w[(i + 5) & last]
+            alloc by := i & 1 == 0 ? 0 : (i & 2 == 0 ? 10 : 25)
+            w[i] := (w[i] - (w[(i + 2) & last] ^ (((x << by) | (x >> (32 - by))) & M32))) & M32
+            i -= 1
+        }
+    }
+    for i in 0..many { cbc.put(b, at + i * 4, w[i]) }
     return none
 }
