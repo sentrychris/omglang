@@ -2,11 +2,12 @@
 
 # tools/debugger/values.omg
 #
-# Values of a program that is held, as src/runtime/x64/core.omg lays them out:
-# two words, what it is about (`payload`) and its kind (`tag`). Here one is a
-# list of these two. Nothing in this file changes the program.
+# Values of a program that is being debugged. One is a list of two: what it is about
+# (`payload`) and its kind (`tag`, below). What the payload is only the engine knows that
+# runs the program: here it is a word of its memory (Memory), in guest.omg it is the
+# value itself (objects.omg). Nothing in this file changes the program.
 #
-#     alloc r := values.Reading(machine, pid)
+#     alloc r := values.Memory(machine, pid)
 #     r.at(address)                 the value there
 #     r.short(v, 80)                in one line, as the language writes it
 #     r.many(v), r.parts(v, 0, 100) what is in it
@@ -39,43 +40,19 @@ class Part {
     }
 }
 
+# How a value reads for a person. An engine says how to get at one:
+#
+#   at(place)                 the value that is there; "place" is whatever its `put` takes, 0 is nowhere
+#   plain(v)                  a number, a text, true, false or none as a value of our own
+#   text_of(v, most)          the beginning of a text and how many characters all of it has, -1: cannot be read
+#   proc_name(v)
+#   many(v)                   how many parts it has: items, keys (but for `__class__`), characters; -1: none
+#   parts(v, from, count)     some of them, each a Part
+#   under(v, key)             the Part of a dict with this key, or none
+#   class_value(v)            the class of an object, a value, or none
+#   same(a, b)                is it one and the same dict?
 class Reading {
-    proc init(m, pid) {
-        self.m := m
-        self.pid := pid
-    }
-
-    proc word(at: Int): Int { return self.m.word(self.pid, at) }
-
-    proc at(place: Int): List {
-        alloc b: Bytes := self.m.read(self.pid, place, 16)
-        if length(b) < 16 { return [0, UNSET] }
-        alloc v := [machine.get64(b, 0), b[8] | b[9] << 8 | b[10] << 16 | b[11] << 24]
-        # A variable that a closure has as well is in a cell.
-        return v[1] == CELL ? self.at(v[0] + 8) : v
-    }
-    # Where a variable's value is, when it may be in a cell. 0: it is not set yet.
-    proc place_of(place: Int, boxed: Bool): Int {
-        if not boxed { return place }
-        alloc b: Bytes := self.m.read(self.pid, place, 16)
-        if length(b) < 16 or b[8] != CELL { return 0 }
-        return machine.get64(b, 0) + 8
-    }
-
-    # --- texts ---
-
-    # The text whose object is at `p`; `most` bytes of it. "" for what is none.
-    proc text(p: Int, most: Int): String {
-        alloc n := self.word(p + 16)
-        if n <= 0 { return "" }
-        alloc b: Bytes := self.m.read(self.pid, p + 32, n < most ? n : most)
-        alloc end := length(b)
-        if end < n {                             # not in the middle of a character
-            loop end > 0 and b[end - 1] & 0xC0 == 0x80 { end -= 1 }
-            if end > 0 and b[end - 1] >= 0xC0 { end -= 1 }
-        }
-        try { return bytes_to_string(b[:end]) } except err: ValueError { return "" }
-    }
+    alloc is_here := false           # is the payload the value itself?
 
     # --- one line ---
 
@@ -89,26 +66,19 @@ class Reading {
     proc line(v: List, most: Int, depth: Int): List {
         alloc out := ""
         alloc tag := v[1]
-        alloc p := v[0]
-        if tag == INT { out := "" + p }
-        elif tag == FLOAT { out := "" + bits_to_float(p) }
-        elif tag == BOOL { out := p & 0xFF != 0 ? "true" : "false" }
-        elif tag == NONE { out := "none" }
-        elif tag == UNSET { out := "not set yet" }
-        elif tag == STR { out := self.short_text(p, most) }
+        if tag < STR { out := tag == NONE ? "none" : (tag == UNSET ? "not set yet" : "" + self.plain(v)) }
+        elif tag == STR { out := self.short_text(v, most) }
         elif tag == BYTES or tag == LIST { out := self.short_list(v, most, depth) }
         elif tag == DICT { out := self.short_dict(v, most, depth) }
-        elif tag == CLOSURE { out := f"<proc {self.text(self.word(p + 16), 200)}>" }
-        elif tag == CELL { return self.line(self.at(p + 8), most, depth) }
+        elif tag == CLOSURE { out := f"<proc {self.proc_name(v)}>" }
         else { out := UNREADABLE }
         return [out, length(out)]
     }
 
-    proc short_text(p: Int, most: Int): String {
-        alloc n := self.word(p + 8)
-        if n < 0 { return UNREADABLE }
+    proc short_text(v: List, most: Int): String {
         if most < 8 { most := 8 }
-        alloc s := self.text(p, most * 4)
+        alloc [s, n] := self.text_of(v, most * 4)
+        if n < 0 { return UNREADABLE }
         if length(s) <= most and length(s) == n { return quoted(s) }
         return quoted(s[:most - 3]) + "..."
     }
@@ -136,7 +106,7 @@ class Reading {
         alloc parts := self.parts(v, 0, n < 60 ? n : 60)
         for part in parts {
             if part.name == "__name__" and part.value[1] == STR and self.is_class(v) {
-                return f"<class {self.text(part.value[0], 200)}>"
+                return f"<class {self.text_of(part.value, 200)[0]}>"
             }
         }
         alloc name := self.class_of(v)
@@ -155,6 +125,96 @@ class Reading {
         }
         return name + "{" + joined(out) + (length(out) < n ? f", ... {n} in all" : "") + "}"
     }
+
+    # --- classes and objects ---
+
+    # What `v.key` is: what is under the key, or a method of its class or of one above.
+    proc member(v: List, key: String) {
+        alloc part := self.under(v, key)
+        alloc now := part == none ? self.class_value(v) ?? (self.under(v, "__methods__") != none ? v : none) : none
+        loop now != none and now[1] == DICT {
+            alloc methods := self.under(now, "__methods__")
+            part := methods == none ? none : self.under(methods.value, key)
+            if part != none { return part }
+            alloc above := self.under(now, "__parent__")
+            now := above == none ? none : above.value
+        }
+        return part
+    }
+
+    # The name of the class, or "".
+    proc class_of(v: List): String {
+        alloc c := self.class_value(v)
+        if c == none { return "" }
+        alloc name := self.under(c, "__name__")
+        return name == none or name.value[1] != STR ? "Object" : self.text_of(name.value, 200)[0]
+    }
+    proc is_class(v: List): Bool { return v[1] == DICT and self.under(v, "__methods__") != none }
+
+    # What kind of value it is, for people.
+    proc kind(v: List): String {
+        if v[1] == DICT {
+            if self.is_class(v) { return "Class" }
+            alloc name := self.class_of(v)
+            if name != "" { return name }
+        }
+        return has_key(KINDS, "" + v[1]) ? KINDS["" + v[1]] : ""
+    }
+}
+
+# Those in the memory of a program that is held, as src/runtime/x64/core.omg lays them out:
+# the payload is a number, or the address of what the value is about.
+class Memory extends Reading {
+    proc init(m, pid) {
+        self.m := m
+        self.pid := pid
+    }
+
+    proc word(at: Int): Int { return self.m.word(self.pid, at) }
+
+    proc at(place: Int): List {
+        alloc b: Bytes := self.m.read(self.pid, place, 16)
+        if length(b) < 16 { return [0, UNSET] }
+        alloc v := [machine.get64(b, 0), b[8] | b[9] << 8 | b[10] << 16 | b[11] << 24]
+        # A variable that a closure has as well is in a cell.
+        return v[1] == CELL ? self.at(v[0] + 8) : v
+    }
+    # Where a variable's value is, when it may be in a cell. 0: it is not set yet.
+    proc place_of(place: Int, boxed: Bool): Int {
+        if not boxed { return place }
+        alloc b: Bytes := self.m.read(self.pid, place, 16)
+        if length(b) < 16 or b[8] != CELL { return 0 }
+        return machine.get64(b, 0) + 8
+    }
+
+    proc plain(v: List) {
+        alloc tag := v[1]
+        if tag == INT { return v[0] }
+        if tag == FLOAT { return bits_to_float(v[0]) }
+        if tag == BOOL { return v[0] & 0xFF != 0 }
+        return tag == STR ? self.text(v[0], 64 * 1048576) : none
+    }
+    proc same(a: List, b: List): Bool { return a[0] == b[0] }
+
+    # --- texts ---
+
+    # The text whose object is at `p`; `most` bytes of it. "" for what is none.
+    proc text(p: Int, most: Int): String {
+        alloc n := self.word(p + 16)
+        if n <= 0 { return "" }
+        alloc b: Bytes := self.m.read(self.pid, p + 32, n < most ? n : most)
+        alloc end := length(b)
+        if end < n {                             # not in the middle of a character
+            loop end > 0 and b[end - 1] & 0xC0 == 0x80 { end -= 1 }
+            if end > 0 and b[end - 1] >= 0xC0 { end -= 1 }
+        }
+        try { return bytes_to_string(b[:end]) } except err: ValueError { return "" }
+    }
+    proc text_of(v: List, most: Int): List {
+        alloc n := self.word(v[0] + 8)
+        return n < 0 ? ["", -1] : [self.text(v[0], most), n]
+    }
+    proc proc_name(v: List): String { return self.text(self.word(v[0] + 16), 200) }
 
     # --- what is in it ---
 
@@ -234,21 +294,6 @@ class Reading {
         }
         return none
     }
-
-    # The same, or a method of its class or of one above.
-    proc member(v: List, key: String) {
-        alloc part := self.under(v, key)
-        alloc now := part == none ? self.class_value(v) ?? (self.under(v, "__methods__") != none ? v : none) : none
-        loop now != none and now[1] == DICT {
-            alloc methods := self.under(now, "__methods__")
-            part := methods == none ? none : self.under(methods.value, key)
-            if part != none { return part }
-            alloc above := self.under(now, "__parent__")
-            now := above == none ? none : above.value
-        }
-        return part
-    }
-
     # The class of an object, a value, or none. `__class__` is the first key that it gets.
     proc class_value(v: List) {
         if v[1] != DICT { return none }
@@ -262,24 +307,6 @@ class Reading {
         }
         alloc value := self.at(room + 16)
         return value[1] == DICT ? value : none
-    }
-    # The name of the class, or "".
-    proc class_of(v: List): String {
-        alloc c := self.class_value(v)
-        if c == none { return "" }
-        alloc name := self.under(c, "__name__")
-        return name == none or name.value[1] != STR ? "Object" : self.text(name.value[0], 200)
-    }
-    proc is_class(v: List): Bool { return v[1] == DICT and self.under(v, "__methods__") != none }
-
-    # What kind of value it is, for people.
-    proc kind(v: List): String {
-        if v[1] == DICT {
-            if self.is_class(v) { return "Class" }
-            alloc name := self.class_of(v)
-            if name != "" { return name }
-        }
-        return has_key(KINDS, "" + v[1]) ? KINDS["" + v[1]] : ""
     }
 }
 
