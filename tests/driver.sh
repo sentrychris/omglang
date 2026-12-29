@@ -486,6 +486,103 @@ assert_eq "unknown --target exits 1" "1" "$bad_target_rc"
 assert_exit_code "--target with no name exits 1" 1 \
     "$OMG_NATIVE" --build "$TMPDIR_TEST/fixture.omg" --target
 
+# === omg --build --many ================================================
+section "Driver: omg --build --many"
+
+MANY="$TMPDIR_TEST/many"
+mkdir -p "$MANY/lib"
+cat > "$MANY/lib/shared.omg" <<'EOF'
+emit "shared begins"
+alloc table := {one: 1, two: 2}
+alloc calls := []
+proc count(what) { append(calls, what) return length(calls) }
+class Box { proc init(v) { self.v := v } proc get() { return self.v } }
+EOF
+cat > "$MANY/first.omg" <<'EOF'
+import "lib/shared.omg" as shared
+alloc label := "first"
+proc main() { return [label, shared.table["two"], shared.count(label), shared.Box(7).get()] }
+emit main() + args[1:]
+EOF
+cat > "$MANY/second.omg" <<'EOF'
+alloc label := "second"
+if length(args) > 0 {
+    import "lib/own.omg" as own
+    emit own.name
+}
+import "lib/shared.omg" as shared
+proc late() { return after }
+try { emit late() } except err: UndefinedIdentError { emit "not yet" }
+alloc after := [label, shared.count(label), length(args)]
+emit late()
+exit(3)
+EOF
+cat > "$MANY/third.omg" <<'EOF'
+emit "third"
+emit [1, 2][length(args) + 5]
+EOF
+cat > "$MANY/lib/own.omg" <<'EOF'
+alloc name := "of the second"
+emit "own begins"
+EOF
+printf '# a name and a file on each line\nfirst first.omg\n\n  second \t second.omg\nthird third.omg\r\n' > "$MANY/list"
+# many_says HOW...: what each of the three programs says
+many_says() {
+    local name
+    for name in first second third; do
+        "$@" $name x 2>&1
+        echo "exit $?"
+    done | tr -d '\r'
+}
+many_wanted='shared begins
+[first, 2, 1, 7, x]
+exit 0
+own begins
+shared begins
+of the second
+not yet
+[second, 1, 2]
+exit 3
+third
+Traceback (most recent call last):
+  File "third.omg", line 2, in <top-level>
+IndexError: List index out of bounds!
+exit 1'
+"$OMG_NATIVE" --build --many "$MANY/list" "$MANY/all" >/dev/null 2>&1
+# What a file imports in a block runs before that, and what others import, too, may
+# run earlier than in a program of its own.
+many_sorted() { many_says "$@" | sed 's/IndexError.*/IndexError/' | sort; }
+many_wanted=$(sed 's/IndexError.*/IndexError/' <<< "$many_wanted" | sort)
+assert_eq "each program in it does what it does, and nothing of the others" "$many_wanted" "$(many_sorted "$MANY/all")"
+if [ -z "$OMG_WINDOWS" ] && [ -z "${OMG_NATIVE_WRAPPED:-}" ]; then
+    ln -s all "$MANY/first"
+    ln -s all "$MANY/second"
+    assert_eq "a link to it is the program whose name that has" "[first, 2, 1, 7, a]" "$("$MANY/first" a | tail -n 1)"
+    assert_eq "with the arguments it would have" "[second, 1, 1]" "$("$MANY/second" | tail -n 1)"
+fi
+assert_contains "without a name it says which there are" "first, second, third" "$("$MANY/all" 2>&1)"
+assert_exit_code "and that is an error" 1 "$MANY/all" fourth
+"$OMG_NATIVE" --build "$MANY/first.omg" "$MANY/one" >/dev/null 2>&1
+many_size() { wc -c < "$1" 2>/dev/null || wc -c < "$1.exe"; }
+many_sizes=$(($(many_size "$MANY/one") * 3 / 2 - $(many_size "$MANY/all")))
+[ $many_sizes -gt 0 ] && pass "what they share is in it once" || fail "what they share is in it once" "$many_sizes"
+if [ -n "$(omg_c_compiler)" ]; then
+    "$OMG_NATIVE" --build --many "$MANY/list" "$MANY/viac" --target c >/dev/null 2>&1
+    assert_eq "the same through a C compiler" "$many_wanted" "$(many_sorted "$MANY/viac")"
+fi
+many_error() {
+    printf "$1" > "$MANY/bad"
+    assert_contains "$2" "$3" "$("$OMG_NATIVE" --build --many "$MANY/bad" "$MANY/bad.out" 2>&1)"
+}
+many_error 'first first.omg\nfirst second.omg\n' "a name that comes twice" "line 2: there is another program with the name first"
+many_error 'first\n' "a name without a file" "line 1: expected a name and the file"
+many_error 'first none.omg\n' "a file that is not there" "line 1: there is no file"
+many_error '# nothing\n' "a list with nothing in it" "names no program"
+printf 'alloc x := (\n' > "$MANY/broken.omg"
+many_error 'broken broken.omg\n' "a mistake in a program is shown where it is" "broken.omg"
+assert_contains "no file to write is an error, not the list" "usage: omg --build --many" "$("$OMG_NATIVE" --build --many "$MANY/list" 2>&1)"
+assert_eq "which is as it was" "first first.omg" "$(sed -n 2p "$MANY/list")"
+
 # === Mode 5: --help / no args ==========================================
 section "Driver: --help / unknown args"
 
