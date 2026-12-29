@@ -140,6 +140,194 @@ function omg_bytes_copy(src, from, dst, to, count) {
     return null;
 }
 
+// ---- Digests -----------------------------------------------------------
+//
+// _omg_digest(what, state, data, from, count), for std/crypto: whole blocks of `data` go
+// into `state`. src/runtime/x64/ciphers.omg says what `what` is; 256 means nothing here.
+
+// The first 64 bits behind the point of the cube roots of the first 80 primes, as an upper and a
+// lower half each. SHA-256 takes the upper ones.
+const _OMG_ROOTS = _omg_words32(
+    '428a2f98d728ae227137449123ef65cdb5c0fbcfec4d3b2fe9b5dba58189dbbc3956c25bf348b53859f111f1b605d019923f82a4af194f9bab1c5ed5da6d8118' +
+    'd807aa98a303024212835b0145706fbe243185be4ee4b28c550c7dc3d5ffb4e272be5d74f27b896f80deb1fe3b1696b19bdc06a725c71235c19bf174cf692694' +
+    'e49b69c19ef14ad2efbe4786384f25e30fc19dc68b8cd5b5240ca1cc77ac9c652de92c6f592b02754a7484aa6ea6e4835cb0a9dcbd41fbd476f988da831153b5' +
+    '983e5152ee66dfaba831c66d2db43210b00327c898fb213fbf597fc7beef0ee4c6e00bf33da88fc2d5a79147930aa72506ca6351e003826f142929670a0e6e70' +
+    '27b70a8546d22ffc2e1b21385c26c9264d2c6dfc5ac42aed53380d139d95b3df650a73548baf63de766a0abb3c77b2a881c2c92e47edaee692722c851482353b' +
+    'a2bfe8a14cf10364a81a664bbc423001c24b8b70d0f89791c76c51a30654be30d192e819d6ef5218d69906245565a910f40e35855771202a106aa07032bbd1b8' +
+    '19a4c116b8d2d0c81e376c085141ab532748774cdf8eeb9934b0bcb5e19b48a8391c0cb3c5c95a634ed8aa4ae3418acb5b9cca4f7763e373682e6ff3d6b2b8a3' +
+    '748f82ee5defb2fc78a5636f43172f6084c87814a1f0ab728cc702081a6439ec90befffa23631e28a4506cebde82bde9bef9a3f7b2c67915c67178f2e372532b' +
+    'ca273eceea26619cd186b8c721c0c207eada7dd6cde0eb1ef57d4f7fee6ed17806f067aa72176fba0a637dc5a2c898a6113f9804bef90dae1b710b35131c471b' +
+    '28db77f523047d8432caab7b40c724933c9ebe0a15c9bebc431d67c49c100d4c4cc5d4becb3e42b6597f299cfc657e2a5fcb6fab3ad6faec6c44198c4a475817');
+// floor(2 ** 32 * |sin(i + 1)|)
+const _OMG_SINES = _omg_words32(
+    'd76aa478e8c7b756242070dbc1bdceeef57c0faf4787c62aa8304613fd469501698098d88b44f7afffff5bb1895cd7be6b901122fd987193a679438e49b40821' +
+    'f61e2562c040b340265e5a51e9b6c7aad62f105d02441453d8a1e681e7d3fbc821e1cde6c33707d6f4d50d87455a14eda9e3e905fcefa3f8676f02d98d2a4c8a' +
+    'fffa39428771f6816d9d6122fde5380ca4beea444bdecfa9f6bb4b60bebfbc70289b7ec6eaa127fad4ef308504881d05d9d4d039e6db99e51fa27cf8c4ac5665' +
+    'f4292244432aff97ab9423a7fc93a039655b59c38f0ccc92ffeff47d85845dd16fa87e4ffe2ce6e0a30143144e0811a1f7537e82bd3af2352ad7d2bbeb86d391');
+
+function _omg_words32(hex) {
+    const out = new Int32Array(hex.length / 8);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(8 * i, 8), 16);
+    return out;
+}
+
+function _omg_md5(h, b, p, count) {
+    const k = _OMG_SINES, w = new Int32Array(16);
+    let [h0, h1, h2, h3] = h;
+    for (; count > 0; count--, p += 64) {
+        for (let i = 0, q = p; i < 16; i++, q += 4) w[i] = b[q] | b[q + 1] << 8 | b[q + 2] << 16 | b[q + 3] << 24;
+        let a = h0, c = h1, d = h2, e = h3;            // a b c d of RFC 1321
+        for (let i = 0; i < 64; i++) {
+            let f, g, s;
+            if (i < 16) { f = e ^ (c & (d ^ e)); g = i; s = 0x16110C07; }
+            else if (i < 32) { f = d ^ (e & (c ^ d)); g = 5 * i + 1; s = 0x140E0905; }
+            else if (i < 48) { f = c ^ d ^ e; g = 3 * i + 5; s = 0x17100B04; }
+            else { f = d ^ (c | ~e); g = 7 * i; s = 0x150F0A06; }
+            s = s >>> ((i & 3) << 3) & 31;
+            const t = a + f + k[i] + w[g & 15] | 0;
+            a = e; e = d; d = c;
+            c = c + (t << s | t >>> 32 - s) | 0;
+        }
+        h0 = h0 + a | 0; h1 = h1 + c | 0; h2 = h2 + d | 0; h3 = h3 + e | 0;
+    }
+    h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3;
+}
+
+function _omg_sha1(h, b, p, count) {
+    const w = new Int32Array(80);
+    let [h0, h1, h2, h3, h4] = h;
+    for (; count > 0; count--, p += 64) {
+        for (let i = 0, q = p; i < 16; i++, q += 4) w[i] = b[q] << 24 | b[q + 1] << 16 | b[q + 2] << 8 | b[q + 3];
+        for (let i = 16; i < 80; i++) {
+            const t = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+            w[i] = t << 1 | t >>> 31;
+        }
+        let a = h0, c = h1, d = h2, e = h3, f = h4;     // a b c d e of FIPS 180-4
+        for (let i = 0; i < 80; i++) {
+            const g = i < 20 ? (e ^ (c & (d ^ e))) + 0x5A827999 : i < 40 ? (c ^ d ^ e) + 0x6ED9EBA1 :
+                i < 60 ? (c & d | e & (c | d)) - 0x70E44324 : (c ^ d ^ e) - 0x359D3E2A;
+            const t = (a << 5 | a >>> 27) + g + f + w[i] | 0;
+            f = e; e = d; d = c << 30 | c >>> 2; c = a; a = t;
+        }
+        h0 = h0 + a | 0; h1 = h1 + c | 0; h2 = h2 + d | 0; h3 = h3 + e | 0; h4 = h4 + f | 0;
+    }
+    h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3; h[4] = h4;
+}
+
+function _omg_sha256(h, b, p, count) {
+    const k = _OMG_ROOTS, w = new Int32Array(64);
+    let [h0, h1, h2, h3, h4, h5, h6, h7] = h;
+    for (; count > 0; count--, p += 64) {
+        for (let i = 0, q = p; i < 16; i++, q += 4) w[i] = b[q] << 24 | b[q + 1] << 16 | b[q + 2] << 8 | b[q + 3];
+        for (let i = 16; i < 64; i++) {
+            const x = w[i - 15], y = w[i - 2];
+            w[i] = w[i - 16] + w[i - 7] + ((x >>> 7 | x << 25) ^ (x >>> 18 | x << 14) ^ x >>> 3) +
+                ((y >>> 17 | y << 15) ^ (y >>> 19 | y << 13) ^ y >>> 10) | 0;
+        }
+        let a = h0, c = h1, d = h2, e = h3, f = h4, g = h5, m = h6, n = h7;     // a to h
+        for (let i = 0; i < 64; i++) {
+            const t = n + ((f >>> 6 | f << 26) ^ (f >>> 11 | f << 21) ^ (f >>> 25 | f << 7)) + (m ^ f & (g ^ m)) + k[2 * i] + w[i] | 0;
+            const u = ((a >>> 2 | a << 30) ^ (a >>> 13 | a << 19) ^ (a >>> 22 | a << 10)) + (a & c | d & (a | c)) | 0;
+            n = m; m = g; g = f; f = e + t | 0; e = d; d = c; c = a; a = t + u | 0;
+        }
+        h0 = h0 + a | 0; h1 = h1 + c | 0; h2 = h2 + d | 0; h3 = h3 + e | 0;
+        h4 = h4 + f | 0; h5 = h5 + g | 0; h6 = h6 + m | 0; h7 = h7 + n | 0;
+    }
+    h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3; h[4] = h4; h[5] = h5; h[6] = h6; h[7] = h7;
+}
+
+// Words of 64 bits as an upper half and a lower one. The lower halves are added as numbers that
+// can be larger than 32 bits, and what is over goes into the upper sum.
+function _omg_sha512(h, b, p, count) {
+    const k = _OMG_ROOTS, w = new Int32Array(160);
+    const T = 4294967296;
+    for (; count > 0; count--, p += 128) {
+        for (let i = 0, q = p; i < 32; i++, q += 4) w[i] = b[q] << 24 | b[q + 1] << 16 | b[q + 2] << 8 | b[q + 3];
+        for (let i = 32; i < 160; i += 2) {
+            const xh = w[i - 30], xl = w[i - 29], yh = w[i - 4], yl = w[i - 3];
+            const l = (w[i - 31] >>> 0) + (w[i - 13] >>> 0) +
+                (((xl >>> 1 | xh << 31) ^ (xl >>> 8 | xh << 24) ^ (xl >>> 7 | xh << 25)) >>> 0) +
+                (((yl >>> 19 | yh << 13) ^ (yh >>> 29 | yl << 3) ^ (yl >>> 6 | yh << 26)) >>> 0);
+            w[i + 1] = l;
+            w[i] = w[i - 32] + w[i - 14] + ((xh >>> 1 | xl << 31) ^ (xh >>> 8 | xl << 24) ^ xh >>> 7) +
+                ((yh >>> 19 | yl << 13) ^ (yl >>> 29 | yh << 3) ^ yh >>> 6) + (l / T | 0);
+        }
+        let ah = h[0], al = h[1], bh = h[2], bl = h[3], ch = h[4], cl = h[5], dh = h[6], dl = h[7];
+        let eh = h[8], el = h[9], fh = h[10], fl = h[11], gh = h[12], gl = h[13], hh = h[14], hl = h[15];
+        for (let i = 0; i < 160; i += 2) {
+            const tl = (hl >>> 0) + (((el >>> 14 | eh << 18) ^ (el >>> 18 | eh << 14) ^ (eh >>> 9 | el << 23)) >>> 0) +
+                ((gl ^ el & (fl ^ gl)) >>> 0) + (k[i + 1] >>> 0) + (w[i + 1] >>> 0);
+            const th = hh + ((eh >>> 14 | el << 18) ^ (eh >>> 18 | el << 14) ^ (el >>> 9 | eh << 23)) +
+                (gh ^ eh & (fh ^ gh)) + k[i] + w[i] + (tl / T | 0) | 0;
+            const ul = (((al >>> 28 | ah << 4) ^ (ah >>> 2 | al << 30) ^ (ah >>> 7 | al << 25)) >>> 0) +
+                ((al & bl | cl & (al | bl)) >>> 0);
+            const uh = ((ah >>> 28 | al << 4) ^ (al >>> 2 | ah << 30) ^ (al >>> 7 | ah << 25)) + (ah & bh | ch & (ah | bh)) + (ul / T | 0) | 0;
+            hh = gh; hl = gl; gh = fh; gl = fl; fh = eh; fl = el;
+            const el2 = (dl >>> 0) + ((tl | 0) >>> 0);
+            el = el2 | 0; eh = dh + th + (el2 / T | 0) | 0;
+            dh = ch; dl = cl; ch = bh; cl = bl; bh = ah; bl = al;
+            const a = ((tl | 0) >>> 0) + ((ul | 0) >>> 0);
+            al = a | 0; ah = th + uh + (a / T | 0) | 0;
+        }
+        const s = [ah, al, bh, bl, ch, cl, dh, dl, eh, el, fh, fl, gh, gl, hh, hl];
+        for (let i = 0; i < 16; i += 2) {
+            const l = (h[i + 1] >>> 0) + (s[i + 1] >>> 0);
+            h[i] = h[i] + s[i] + (l / T | 0);
+            h[i + 1] = l;
+        }
+    }
+}
+
+// The bytes of a state as words, and back. Only MD5 has the lowest byte of a word first.
+function _omg_state(b, from, size, little) {
+    const h = new Int32Array(size / 4);
+    for (let i = 0, p = from; i < h.length; i++, p += 4) {
+        h[i] = little ? b[p] | b[p + 1] << 8 | b[p + 2] << 16 | b[p + 3] << 24 : b[p] << 24 | b[p + 1] << 16 | b[p + 2] << 8 | b[p + 3];
+    }
+    return h;
+}
+function _omg_state_out(h, b, to, size, little) {
+    for (let i = 0; i < size; i++) b[to + i] = h[i >> 2] >>> 8 * (little ? i & 3 : 3 - (i & 3));
+}
+
+function omg__omg_digest(what, state, data, from, count) {
+    if (!omg_is_int(what) || !(state instanceof OmgBytes) || !(data instanceof OmgBytes) || !omg_is_int(from) || !omg_is_int(count)) {
+        omg_panic('TypeError', '_omg_digest() expects (int, byte list, byte list, int, int)');
+    }
+    const kind = Number(what) & 15, turns = Number(what) & 16;
+    const size = [0, 16, 20, 32, 64][kind], block = kind === 4 ? 128 : 64, n = data.n;
+    if (!size || count < 0 || state.n !== (turns ? 2 * size : size) ||
+        (turns ? from != 0 || n & 7 || n === 0 || n > 2 * size : from < 0 || from > n || count > Math.floor((n - Number(from)) / block))) {
+        omg_panic('ValueError', '_omg_digest(): this does not fit together');
+    }
+    const run = [null, _omg_md5, _omg_sha1, _omg_sha256, _omg_sha512][kind], little = kind === 1;
+    if (!turns) {
+        const h = _omg_state(state.a, 0, size, little);
+        run(h, data.a, Number(from), Number(count));
+        _omg_state_out(h, state.a, 0, size, little);
+        return null;
+    }
+    // The block for the inner digest and the one for the outer: each takes the bytes that
+    // came before and has the same end every time.
+    const half = n / 2, b = new Uint8Array(block), bits = 8 * (block + half);
+    const inner = _omg_state(state.a, 0, size, little), outer = _omg_state(state.a, size, size, little), h = new Int32Array(size / 4);
+    b.set(data.a.subarray(0, half));
+    b[half] = 0x80;
+    if (little) { b[block - 8] = bits; b[block - 7] = bits >> 8; } else { b[block - 1] = bits; b[block - 2] = bits >> 8; }
+    const sum = data.a.subarray(half, n);
+    for (let i = Number(count); i > 0; i--) {
+        h.set(inner);
+        run(h, b, 0, 1);
+        _omg_state_out(h, b, 0, half, little);
+        h.set(outer);
+        run(h, b, 0, 1);
+        _omg_state_out(h, b, 0, half, little);
+        for (let j = 0; j < half; j++) sum[j] ^= b[j];
+    }
+    data.a.set(b.subarray(0, half));
+    return null;
+}
+
 // bytes_find(b, what), bytes_find(b, what, from): where a byte, some bytes or a text
 // stand first, or -1. As in the other runtimes: the first byte is looked for, and
 // when that has been in vain too often, one byte after the other.
@@ -2877,6 +3065,7 @@ const _omg_builtins = {
     shared_remove: omg_shared_remove,
     to_bytes: omg_to_bytes,
     bytes_copy: omg_bytes_copy,
+    _omg_digest: omg__omg_digest,
     append: omg_append,
     list_pop: omg_list_pop,
     list_truncate: omg_list_truncate,
