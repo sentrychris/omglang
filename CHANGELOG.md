@@ -47,9 +47,18 @@ larger changes are listed; the pull requests have the rest.
 - G54. OMG Films plays AV1 on several processors, two and a half to three times
   as fast on four, and leaves out pictures that no other one needs when it falls
   behind.
-- G53. The Game Boy app, First try, the notice about full memory and the faults
-  of Wi-Fi speak all 18 languages. Nobody who speaks them every day has read the
-  texts.
+- G52. "Planned tasks" is a window for reminders and commands at set times. It shows
+  what `crontab` and `at` have planned too, and how the last time went. The file
+  manager shows at once what other programs change in a folder, also a file that
+  grows. Counting in Disk space and the last step of an archive no longer hold up
+  their windows. `sort`, `tee`, `dd`, `split` and everything that goes to a file with
+  `>` say it when a disk turns out to be full only as the file is closed. An idle
+  terminal wakes 2 to 3 times a second in place of 127.
+- G53. The question for the password of an encrypted disk, the faults of the
+  installer, what printers and scanners report, the Game Boy app, First try, the
+  notice about full memory and the faults of Wi-Fi are shown in the user's language,
+  one of 18 besides English. So are all guides and the pages of all programs in the
+  help. Nobody who speaks them every day has read the texts.
 - L48. A program can give up its rights: after `process_confine()` it uses what it
   has open, and nothing else ([ADR 45](docs/adr/0045-a-program-gives-up-its-rights.md)).
   Not on Windows.
