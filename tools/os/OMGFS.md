@@ -208,7 +208,8 @@ For a second name (kind 6), what is hashed are the 16 bytes of its contents.
 
 The names of extended attributes have 1 to 255 bytes, any but zero, and begin with `user.`,
 `trusted.` or `security.` when programs make them. A value has up to 16384 bytes, and all
-names of one file together, each with a zero, up to 65536.
+names of one file together, each with a zero, up to 65536. The kernel makes no more than
+524288 bytes of items for the attributes of one file.
 
 What does not fit in one item is in several. Each has the whole name and its own number. An
 item of 2004 bytes, the most that there can be, has another one after it, which may be
