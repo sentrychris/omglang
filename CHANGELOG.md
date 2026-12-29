@@ -12,7 +12,7 @@ larger changes are listed; the pull requests have the rest.
   ends, whether at its last line, with `return`, `break` or `continue`, or by an error; the last one is
   done first ([ADR 85](docs/adr/0085-defer.md)).
 - L71, first part. Kinds of errors can have parts: `raise("FileError.NotFound", text)`, and
-  `except err: FileError` takes them all. No builtin raises such a kind yet
+  `except err: FileError` takes them all
   ([ADR 93](docs/adr/0093-kinds-of-errors-have-parts.md)).
 - **`int("x")` and `float("x")` raise a ValueError, no longer a TypeError.**
 - L60, first part. The REPL shows the value of an expression, and a line can be edited: arrow keys, the
@@ -134,6 +134,59 @@ larger changes are listed; the pull requests have the rest.
 - An imported file, or an import, can be called `args` without taking the program's arguments away.
 - `iconv` knows its long options, `git COMMAND -h` works outside of a repository, and `omg --fmt` leaves a
   comment under the one that it goes on with.
+- L71. **What the system refuses is a FileError, NetError, ProcessError or SystemError, no longer a ValueError**, with a second
+  name that says what went wrong: `FileError.NotFound`, `NetError.Refused`, `SystemError.Limit`. `except e: FileError` takes
+  all of its parts, `except e: ValueError | FileError` works before and after. `read_file` no longer raises a
+  ModuleImportError. `std/errors` takes an error apart ([ADR 93](docs/adr/0093-kinds-of-errors-have-parts.md)).
+- L78. **A call with a wrong number of values is an error before the program runs**, also of a built-in function or a proc
+  in another file, wherever it stands ([ADR 107](docs/adr/0107-a-wrong-number-of-values.md)).
+- L78. **A file runs where an import of it is first reached.** When its first import was passed over, as in an `if`, it never
+  ran, and later ones had only its procs. `if false { import "nothing" }` is an error
+  ([ADR 108](docs/adr/0108-an-import-runs-where-it-is-reached.md)).
+- L65, second part. A class can say what `+`, `==`, `<`, `a[k]`, `for`, `length` and a text do with its objects, with
+  methods called `__add__`, `__eq__`, `__cmp__`, `__getitem__`, `__iter__`, `__len__`, `__str__` and so on. `same(a, b)`
+  says whether two things are one and the same. **A method whose name begins and ends with `__` and that no operator asks is a
+  SyntaxError. An object is shown as `P {x: 1}` and a class as `<class P>`** ([ADR 80](docs/adr/0080-operators-for-classes.md)).
+- L61, second part. Fields of classes can have types: `alloc legs: Int := 4`, `alloc owner: Person?`. Every store into them
+  is tested, and `omg --check` and the language server know them.
+- L74. `omg --test` runs each proc whose name begins with `test_`, and says which failed, where, and with which values;
+  `--only TEXT` runs some of them ([ADR 99](docs/adr/0099-tests-are-procs.md)).
+- L75. `omg --cover FILE` runs a program and says which of its statements never ran. `omg --test --cover` does it for tests,
+  `--lcov` writes a file for editors and web sites, `--at-least N` fails below N percent
+  ([ADR 100](docs/adr/0100-which-statements-ran.md)).
+- L68. The rules of the language are [written down](docs/spec/README.md), each with an example that the tests run on every
+  back end; what stays from version to version ([ADR 83](docs/adr/0083-what-stays.md)); and
+  [what production grade means and what is missing](docs/production.md).
+- L67. OMG installs with one line on Linux, macOS and Windows ([how](docs/01-quickstart.md)). A release has packages for
+  Debian, Fedora, Arch Linux, winget, Homebrew and Scoop. **They are not in the lists of these yet.**
+- L67. An action for GitHub puts omg on the PATH of a job on Linux, Windows and macOS: `uses: sentrychris/omglang@main`
+  ([how](docs/01-quickstart.md)). It uses the same scripts as the line for a person's own computer.
+- L67. omg runs on Windows on ARM without translation, and makes programs for it: `--target windows-arm64`.
+- L67. Windows: programs can give others a terminal (`pty_spawn` and its kin), and `omg --build --window` makes a program without an
+  empty terminal beside it. **Enter is `"\n"` in raw mode, no longer `"\r"`, and `executable_path()` is the file at the end of a
+  link.** macOS: windows, sound, and `--debug` for lldb.
+- L60. `traceback()` gives the calls and lines where the error came from that was caught last. The guide has pages about
+  classes and about a project of several files with tests. About 110 more hints: procs of the library without their import, and
+  methods of other languages such as `xs.forEach` and `s.join(xs)`. `omg --helo` says what was probably meant.
+- L62, first step: every back end has coroutines, of which tasks and generators are being made
+  ([ADR 76](docs/adr/0076-tasks.md)). **An `except` that names no kinds does not take a `CancelledError`.**
+- C libraries (`ffi_*`) work with `omg --vm`, with `--profile` and in the REPL on Linux too.
+- **`x is C` asks for the class itself; a copy of a class no longer counts.** More items than there is memory for are a
+  `SystemError.Limit` that can be caught. `time.format(ms, "YYYY-MM-DD")` is a ValueError that says how it is written.
+- Repaired in machine code: `a.n += h()` wrote into the wrong place when `h` gave `a` another dict. In raw mode
+  `alloc X := A ? 1 : 2` was always 2.
+- Repaired: long programs compile by their length. A list of 40,000 items took 2,341 ms and takes 97, a dict with as many keys
+  8,949 and 213, a `match` with 10,000 texts 7,048 and 163 (Linux x86-64, one run each). Through C a proc with 80
+  `try` took gcc more than 100 s and takes 4.
+- Repaired in `omg --build`: it replaces a program that is running, nobody can start a half-written one, and a full disk leaves
+  the old one.
+- Repaired in the compiler: an `import` in `finally` or `defer`; a program with a method called `call` or `id`, or with a proc of
+  its own called `length`; a second error for a `defer` behind a syntax error; the REPL after an error in a line. A program
+  that begins with a byte order mark runs. `omg --check` no longer refuses `a.x ?? b.y ?? z`.
+- Repaired in JavaScript: a program whose output goes to one that stops reading (`prog | head`) ends; `emit` says when the
+  disk is full; `bytes_to_string` keeps a byte order mark.
+- std/json reads with 28 % and writes with 34 % fewer instructions, and `a[b] ?? c` is one search: a program that counts
+  words needs 193 instructions for each and not 370 (counted, Linux x86-64).
 - G63. A word processor, `omg-writer`: text with styles, lists, tables, pictures, notes, headers,
   columns and pages, with undo, printing and PDF. It opens and saves `.docx` and `.odt`; what a
   document has and it cannot keep (drawings, charts, formulas) it
