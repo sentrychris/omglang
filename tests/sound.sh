@@ -56,7 +56,7 @@ fi
 
 section "Sound: the server, and programs that play"
 
-for prog in "$SOUND/soundd.omg" "$SOUND/volume.omg" tests/sound/pattern.omg tests/sound/rude.omg tests/video/audio-play.omg; do
+for prog in "$SOUND/soundd.omg" "$SOUND/volume.omg" "$SOUND/record.omg" tests/sound/pattern.omg tests/sound/rude.omg tests/video/audio-play.omg; do
     "$OMG_NATIVE" --build "$prog" "$WORK/$(basename "$prog" .omg)" >/dev/null 2>&1 \
         || fail "$(basename "$prog") builds"
 done
@@ -367,6 +367,125 @@ stop_sound $server
 card_out 3
 start_cards
 assert_eq "also when it was pulled out while the server did not run" $'* built-in-hd-audio\tmuted\tBuilt-in sound' "$(cards_when built-in)"
+stop_sound $server
+
+section "Sound: microphones"
+
+# A pretended one is a file that counts, 48,000 moments a second. With the clock of the
+# server, that is exactly what a recording must have.
+MICS="$WORK/mics"
+mkdir -p "$MICS/dev" "$MICS/proc/asound" "$MICS/run/login"
+: > "$MICS/dev/dsp"
+: > "$MICS/dev/dsp1"
+: > "$MICS/dev/dsp2"
+"$WORK/pattern" counting "$MICS/dev/dsp1.mic" 4000000
+cp "$MICS/dev/dsp1.mic" "$MICS/dev/dsp2.mic"
+
+# mics_are LINE...: which cards there are, two lines for each
+mics_are() {
+    local i
+    for ((i = 1; i < $#; i += 2)); do printf ' %s\n                      %s\n' "${!i}" "${@:i+1:1}"; done > "$MICS/proc/asound/new"
+    mv "$MICS/proc/asound/new" "$MICS/proc/asound/cards"
+}
+# the microphones as the server has them, once this one is listened to
+mics_when() {
+    local i now=""
+    for ((i = 0; i < 100; i++)); do
+        now=$(at mics "$WORK/volume" mics 2>&1)
+        case "$now" in *"* $1"*) break ;; esac
+        sleep 0.05
+    done
+    printf '%s\n' "$now"
+}
+start_mics() { start_sound mics --out "cards:$MICS" --state "$MICS/state" "$@"; }
+# whether the microphone N is switched on, which here means that its file is open
+mic_on() { [ -n "$(find "/proc/$server/fd" -lname "$MICS/dev/dsp$1.mic" 2>/dev/null)" ] && echo on || echo off; }
+plain=("0 [HDA-Intel      ]: HDA-Intel - HD Audio" "48000 Hz, 16 bits, 2 channels")
+desk=("1 [USB            ]: USB-Audio - Desk Microphone" "only a microphone, 48000 Hz, 16 bits, 1 channel")
+headset=("2 [USB            ]: USB-Audio - Test Headset" "with a microphone, 48000 Hz, 16 bits, 2 channels")
+
+mics_are "${plain[@]}"
+start_mics
+assert_eq "without a microphone" "No microphone, record: there is no microphone, volume: there is no microphone" \
+    "$(at mics "$WORK/volume" mics), $(at mics "$WORK/record" "$WORK/none.wav" 2>&1), $(at mics "$WORK/volume" mic 50 2>&1)"
+[ ! -e "$WORK/none.wav" ] && pass "there is no recording then" || fail "there is no recording then"
+mics_are "${plain[@]}" "${desk[@]}"
+assert_eq "one that is plugged in is listened to" $'* desk-microphone\t100 %\tDesk Microphone' "$(mics_when desk)"
+assert_eq "and is not among the cards that play" $'* built-in-hd-audio\t100 %\tBuilt-in sound' "$(at mics "$WORK/volume" cards)"
+
+start_at mics rec1.txt "$WORK/record" --time 2 "$WORK/rec1.wav"
+p_rec1=$!
+start_at mics rec2.txt "$WORK/record" --quiet --rate 16000 --channels 1 "$WORK/rec2.wav"
+p_rec2=$!
+at mics "$WORK/rude" fuzz "$WORK/mics.sock" 1000 "${OMG_FUZZ_SEED:-1}" > "$WORK/rec-fuzz.txt" 2>&1 &
+p_fuzz=$!
+sleep 1
+assert_contains "who records is on a list" "record records: $WORK/rec2.wav" "$(at mics "$WORK/volume" mics)"
+assert_eq "it is on while somebody records" "on" "$(mic_on 1)"
+wait $p_rec1
+kill -INT $p_rec2
+wait $p_rec2
+assert_eq "Ctrl+C ends a recording well" "0, " "$?, $(cat "$WORK/rec2.txt")"
+wait $p_fuzz
+assert_eq "1,000 damaged conversations meanwhile" "most were answered: true, few cut off early: true" "$(cat "$WORK/rec-fuzz.txt")"
+assert_eq "a recording has every moment, once" "96000 moments, 0 breaks, 0 times another right side" "$("$WORK/pattern" counts "$WORK/rec1.wav" 2>&1)"
+assert_contains "and the command says what it was" "rec1.wav: 2.0 seconds, too loud in places" "$(cat "$WORK/rec1.txt")"
+size=$(wc -c < "$WORK/rec2.wav")
+[ "$size" -gt 40000 ] && [ "$size" -lt 160000 ] && pass "another one, at another rate, has its length" \
+    || fail "another one, at another rate, has its length" "$size bytes"
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ "$(mic_on 1)" = off ] && break; sleep 0.1; done
+assert_eq "it is off when nobody records" "off" "$(mic_on 1)"
+
+assert_eq "what programs get that record" "$(cat "$REPO_ROOT/tests/sound/listeners.want")" \
+    "$("$WORK/rude" listeners "$WORK/mics.sock" 2>&1)"
+
+# A headset is plugged in while somebody records, and pulled out.
+start_at mics rec3.txt "$WORK/record" "$WORK/rec3.wav"
+p_rec3=$!
+mics_are "${plain[@]}" "${desk[@]}" "${headset[@]}"
+assert_eq "that of a new headset comes first" $'  desk-microphone\t100 %\tDesk Microphone\n* test-headset\t100 %\tTest Headset\nrecord records: '"$WORK/rec3.wav" \
+    "$(mics_when test-headset)"
+at mics "$WORK/volume" mic +50
+sleep 0.3
+assert_eq "the recording goes on with it" "off, on" "$(mic_on 1), $(mic_on 2)"
+mics_are "${plain[@]}" "${desk[@]}"
+assert_contains "and with the next one when it is pulled out" "* desk-microphone" "$(mics_when desk)"
+at mics "$WORK/volume" mic mute
+sleep 0.3
+kill -INT $p_rec3
+wait $p_rec3
+assert_eq "without a word about it" "0, 2" "$?, $(wc -l < "$WORK/rec3.txt" | tr -d ' ')"
+assert_eq "silence when it is muted" "0" "$(tail -c 2000 "$WORK/rec3.wav" | tr -d '\0' | wc -c | tr -d ' ')"
+mics_are "${plain[@]}" "${desk[@]}" "${headset[@]}"
+mics_when test-headset > /dev/null
+at mics "$WORK/volume" mic "Desk Microphone"
+assert_eq "a microphone that is not there" "volume: no microphone is called Nothing" "$(at mics "$WORK/volume" mic Nothing 2>&1)"
+stop_sound $server
+start_mics
+assert_eq "the choice and the volumes are still so when the server starts again" \
+    $'* desk-microphone\tmuted\tDesk Microphone\n  test-headset\t150 %\tTest Headset' "$(mics_when desk)"
+at mics "$WORK/volume" mic unmute
+stop_sound $server
+
+# On OMG OS all who may play can open the socket. Who has logged in from elsewhere must not
+# hear what is said beside the computer.
+start_mics --shared
+as_other=()
+if [ "$(id -u)" = 0 ] && command -v setpriv >/dev/null 2>&1; then
+    chmod g+x "$TMPDIR_TEST" "$WORK"
+    as_other=(setpriv --reuid=65534 "--regid=$(id -g)" --clear-groups)
+fi
+if [ "$(id -u)" != 0 ] || [ ${#as_other[@]} -gt 0 ]; then
+    other=$( [ "$(id -u)" = 0 ] && echo 65534 || id -u )
+    assert_eq "only who sits at the computer may record" "record: only who sits at the computer may do that" \
+        "$(at mics "${as_other[@]}" "$WORK/record" --time 1 - 2>&1)"
+    mkdir "$MICS/run/login/$other"
+    assert_eq "and does" "192000" "$(at mics "${as_other[@]}" "$WORK/record" --time 1 - 2>/dev/null | wc -c | tr -d ' ')"
+fi
+if command -v parec >/dev/null 2>&1; then
+    at mics timeout -s INT 2 parecord --format=s16le --rate=48000 --channels=2 "$WORK/parecord.wav" 2>/dev/null
+    assert_contains "PulseAudio's parecord records here, too" " 0 breaks, 0 times another right side" "$("$WORK/pattern" counts "$WORK/parecord.wav" 2>&1)"
+fi
 stop_sound $server
 
 section "Sound: the command"
