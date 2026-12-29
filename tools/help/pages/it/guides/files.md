@@ -26,8 +26,9 @@ suoi file sono in `/media`. Prima di toglierla, faccia clic lì sul suo nome con
 destro e scelga «Espelli»: un messaggio dice quando tutto è scritto.
 
 Le chiavette e le schede di memoria hanno FAT32 o exFAT, che vengono letti e scritti. I file di
-Windows (NTFS) e Linux (ext4, btrfs) si possono solo leggere. Se una chiavetta è cifrata, il
-desktop chiede la sua password.
+Windows (NTFS) e Linux (ext4, btrfs) si possono solo leggere. Quelli di Windows si possono
+modificare dopo aver scelto «Consenti modifiche...» nello stesso menu di «Espelli». Se una chiavetta
+è cifrata, il desktop chiede la sua password.
 
 [Chiavette USB](../programs/sticks.md) cancella una chiavetta e la cifra.
 

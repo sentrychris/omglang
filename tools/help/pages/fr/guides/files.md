@@ -27,9 +27,10 @@ Une clé USB apparaît un instant après avoir été branchée : Fichiers la mon
 fichiers sont dans `/media`. Avant de la retirer, cliquez là sur son nom avec le bouton droit
 et choisissez « Éjecter » : un message dit quand tout est écrit.
 
-Les clés et les cartes mémoire sont en FAT32 ou en exFAT, que le système sait lire et écrire.
-Les fichiers de Windows (NTFS) et de Linux (ext4, btrfs) ne peuvent qu’être lus. Si une clé est
-chiffrée, le bureau demande son mot de passe.
+Les clés et les cartes mémoire sont en FAT32 ou en exFAT, que le système sait lire et écrire. Les
+fichiers de Windows (NTFS) et de Linux (ext4, btrfs) ne peuvent qu’être lus. Ceux de Windows peuvent
+être modifiés après un clic sur « Autoriser les modifications... », dans le même menu que
+« Éjecter ». Si une clé est chiffrée, le bureau demande son mot de passe.
 
 [Clés USB](../programs/sticks.md) efface une clé et la chiffre.
 
