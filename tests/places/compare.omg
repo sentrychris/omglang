@@ -1,11 +1,17 @@
 ;;;omg
 # compare SOURCE NAME COMMAND...
+# compare --lines SOURCE NAME COMMAND...
 #
 # Runs every case of tests/places/errors.omg (SOURCE) with each of these commands, which the
 # shell gets with the number of the case behind them. The error has to be where a "^" is in the source, each "^" has to be
 # met by some case, and the calls in the traceback have to be the same with all commands.
+#
+# With --lines it is tests/places/memory.omg: which part of a line has to do without memory is not
+# always the same, so only the lines have to be. Each case says which it is behind a "here", "begin" is all
+# that it may have written, and "out of memory" is the last that is said.
 import "std/str" as str
 import "std/process" as process
+import "std/ffi" as ffi
 
 # [line, column] of every "^". A line that has nothing else belongs to the one above it.
 proc marks_of(source: String): [String] {
@@ -18,48 +24,93 @@ proc marks_of(source: String): [String] {
     return marks
 }
 
+# The lines for each case, [["3:9", ...], ...].
+proc lines_of(source: String, many: Int): [[String]] {
+    alloc out := [[] for i in 0..many]
+    for i, line in str.split(source, "\n") {
+        alloc at := str_find(line, "# here ")
+        if at < 0 { continue }
+        for n in str.split(str.trim(line[at + 7:]), " ") { append(out[int(n)], "" + (i + 1)) }
+    }
+    return out
+}
+
+# On Windows a program cannot limit its own memory with what OMG has. It can with a "job", and so
+# those that it starts have the same limit.
+proc limit_memory(bytes: Int) {
+    if not file_exists("C:\\Windows\\System32\\kernel32.dll") { return none }
+    alloc windows := ffi.open("kernel32.dll")
+    alloc job := windows.bind("CreateJobObjectW", "ptr:ptr,ptr")(none, none)
+    alloc limits := bytes_repeat(0, 144)                   # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    limits[17] := 1                                        # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+    for i in 0..8 { limits[112 + i] := bytes >> 8 * i & 255 }
+    alloc set := windows.bind("SetInformationJobObject", "i32:ptr,i32,ptr,u32")(job, 9, limits, 144)
+    alloc here := windows.bind("GetCurrentProcess", "ptr:")()
+    if set == 0 or windows.bind("AssignProcessToJobObject", "i32:ptr,ptr")(job, here) == 0 { emit "no limit for the memory" }
+}
+
 # The calls in a traceback, without the folders, and what the lines of the source say.
-proc calls_of(text: String): [String] {
+proc calls_of(text: String, lines: Bool): [String] {
     alloc out := []
     for line in str.split_lines(text) {
         if line[:8] != "  File \"" { continue }
         alloc parts := str.split(line[8:], "/")
-        append(out, parts[length(parts) - 1])
+        alloc call := parts[length(parts) - 1]
+        if lines { call := call[:str_find(call, ", column")] + call[str_find(call, ", in "):] }
+        append(out, call)
     }
     return out
 }
 # LINE:COLUMN of the innermost call that is in the file itself.
-proc place_of(calls: [String]): String {
+proc place_of(calls: [String], file: String): String {
     alloc found := "nowhere"
     for call in calls {
-        if call[:11] != "errors.omg\"" { continue }
+        if call[:length(file) + 1] != file + "\"" { continue }
         alloc words := str.split(call, " ")
-        found := words[2][:-1] + ":" + (words[3] == "column" ? words[4][:-1] : "none")
+        found := words[2][:-1] + (words[3] == "column" ? ":" + words[4][:-1] : "")
     }
     return found
 }
 
 proc main(): Int {
-    alloc marks := marks_of(read_file(args[1]))
-    alloc ways := [[args[i], args[i + 1]] for i in 2..length(args) if i % 2 == 0]
+    alloc lines := args[1] == "--lines"
+    alloc given := lines ? args[2:] : args[1:]
+    alloc source := read_file(given[0])
+    alloc file := str.split(given[0], "/")[-1]
+    alloc marks := lines ? [] : marks_of(source)
+    alloc ways := [[given[i], given[i + 1]] for i in 1..length(given) if i % 2 == 1]
     alloc many := int(str.trim(process.run(["sh", "-c", ways[0][1]], {}).stdout))
+    if lines { limit_memory(200000000) }
+    alloc allowed := lines ? lines_of(source, many) : [marks for i in 0..many]
     alloc met := {}
     alloc bad := 0
+    alloc left := 0
     for k in 0..many {
-        alloc first := []
-        for i, [name, command] in ways {
+        alloc first := none
+        for [name, command] in ways {
             alloc r := process.run(["sh", "-c", f"{command} {k}"], {})
-            alloc calls := calls_of(r.stderr)
-            alloc at := place_of(calls)
+            if lines and r.stdout == "not here\n" and r.code == 0 {
+                left += 1
+                continue
+            }
+            alloc calls := calls_of(r.stderr, lines)
+            alloc at := place_of(calls, file)
             met[at] := true
-            if (at in marks) and (i == 0 or calls == first) and r.code == 1 { if i == 0 { first := calls } continue }
+            alloc right := (at in allowed[k]) and r.code == 1 and (not lines or r.stdout == "begin\n" and r.stderr[-15:] == "\nout of memory\n")
+            # What std/ was doing then can differ, so can the part of the last line, and whether that
+            # was still in one more call.
+            if lines { loop length(calls) > 0 and list_pop(calls)[:length(file)] != file { } }
+            if first == none { first := calls }
+            alloc n := length(calls) < length(first) ? length(calls) : length(first)
+            alloc same := lines ? calls[:n] == first[:n] : calls == first
+            if right and same { continue }
             bad += 1
-            emit f"case {k}, {name}: {at}, exit {r.code}" + (i > 0 and calls != first ? ", not as " + ways[0][0] : "") + "\n" + r.stderr
-            if i == 0 { first := calls }
+            emit f"case {k}, {name}: {at}, exit {r.code}" + (same ? "" : ", not as " + ways[0][0]) + "\n" + r.stdout + r.stderr
         }
     }
     for m in marks { if not (m in met) { bad += 1 emit f"no case ends at {m}" } }
-    emit f"{many} errors in {length(marks)} places, {length(ways)} ways: {bad} wrong"
+    alloc at_marks := lines ? "" : f" in {length(marks)} places"
+    emit f"{many} errors{at_marks}, {length(ways)} ways" + (left > 0 ? f", {left} not possible" : "") + f": {bad} wrong"
     return bad > 0 ? 1 : 0
 }
 exit(main())
