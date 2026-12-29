@@ -1489,7 +1489,7 @@ function _omg_marks(d, name, v) {
         if (tests !== undefined) {
             // A class that is an object of such a class as well.
             const both = new Map(tests);
-            for (const [k, more] of own) both.set(k, both.has(k) ? both.get(k).concat(more) : more);
+            for (const [k, more] of own) if (Array.isArray(more)) both.set(k, Array.isArray(both.get(k)) ? both.get(k).concat(more) : more);
             tests = both;
         } else tests = own;
     }
@@ -3440,6 +3440,7 @@ function omg_arity_error(f, got) {
 // the one that takes most arguments first, and `itself` says whether they
 // get the value as their first argument.
 function omg_call_shorter(f, args) {
+    if (f.fn === null) omg_panic('TypeError', 'a coroutine is not called: co_run() goes on with it');
     const all = f.fn.shorter;
     const missing = f.count - args.length;
     if (missing < 1 || !all || missing > all.length) omg_arity_error(f, args.length);
