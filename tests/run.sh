@@ -142,6 +142,7 @@ BESIDE=(
     web
     scripts
     docs
+    manual
     release
 )
 
