@@ -2284,10 +2284,12 @@ static OmgBytes *omg_bytes_shared(int len) {
 #endif
     b->len = len;
     b->cap = -size;
+    omg_block(0, (size_t)size);
     return b;
 }
 /* Let go of them. */
 static void omg_unshare(OmgBytes *b) {
+    omg_block((size_t)-(int64_t)b->cap, 0);
 #ifdef _WIN32
     free(b->data);
 #else
@@ -2443,6 +2445,7 @@ static Value omg_segment(int id, size_t n, const char *what) {
     v.v.y->data = (unsigned char *)p;
     v.v.y->len = (int)n;
     v.v.y->cap = -((int)(n + 4095) & -4096);
+    omg_block(0, (size_t)-(int64_t)v.v.y->cap);
     return v;
 }
 /* The most that has a number of pages an int can hold. */
