@@ -92,6 +92,9 @@ runtime finds out what it has to:
 - A program that cannot be started is a ProcessError. The folder it should start in, and the files for its streams,
   are FileErrors.
 - Pipes and terminals go through `tcp_read` and `tcp_write` as sockets do, and have the same group: NetError.
+- `list_repeat`, `bytes_repeat` and `bytes_shared` raise `SystemError.Limit` when there is no memory for what they
+  are asked for. The number may have come from anywhere, and nothing was taken yet. Where a program grows bit by bit until
+  nothing is left, there is no memory for a handler either: it ends with "out of memory", as before.
 
 macOS has the names of Linux with other numbers above 34 (and 11 for 35 and 35 for 11), and gives EPERM for a folder that its privacy settings
 guard. Looking up a host has numbers of its own on each system. In JavaScript what is not there at all raises
