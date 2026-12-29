@@ -210,6 +210,7 @@ the others. A suite for a new program also goes into the list `PROGRAMS` there.
 | `os-boot`, `os-net` | OMG-OS in an emulated machine, alone and on a network (needs `qemu-system-x86_64`) |
 | `ui` | the toolkit: widgets driven by events with no window, pictures of the gallery at two scales, a random user |
 | `edit` | the text editor: files, colours, finding, drafts, running programs, a random user, its window |
+| `fmt` | the formatter: what it makes of what, programs with other spaces come out the same |
 | `lsp` | the language server: what an editor asks for, the protocol, problems compared with the compiler on broken files, random typing, the text about every builtin, no false alarm in any program of the repository |
 | `debugger` | `omg-debug` with both engines, machine code and the interpreter: written-down sessions, an editor, programs at random gone through line by line. Notices a change to the layout of values, the names of the runtime, or how `vm.omg` calls procs and handles errors |
 | `code` | the code editor with the language server, the debugger and git behind it |
