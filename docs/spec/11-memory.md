@@ -38,6 +38,6 @@ try { endless(1) } except _: RuntimeError { emit "too deep" }   # too deep
 
 Not tested: it takes more memory than the machines have on which the tests run.
 
-**[memory.compile]** Expressions and blocks can stand in each other at least 5,000 deep, and a proc can have 3,000 parameters and 20,000 variables. Where the compiler gives up, that is a SyntaxError, and never a wrong program.
+**[memory.compile]** Expressions and blocks can stand in each other at least 5,000 deep, and a proc can have 3,000 parameters and 20,000 variables. Where the compiler gives up, that is a SyntaxError with its line, and never a wrong program.
 
 Tested with `tests/spec/limits.omg`.
