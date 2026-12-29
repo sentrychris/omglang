@@ -4383,6 +4383,7 @@ done
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/folders/calls.omg; } > "$osb_d/calls.omg"
 "$OMG_NATIVE" --build --raw "$osb_d/calls.omg" "$osb_d/calls" >/dev/null 2>&1
 "$OMG_NATIVE" --build tests/foreign/ntfs_test.omg "$osb_d/ntfs" >/dev/null 2>&1
+"$OMG_NATIVE" --build tests/foreign/ext4_test.omg "$osb_d/ext" >/dev/null 2>&1
 osb_add=(--add "$osb_d/mount=bin/umount")
 for osb_p in ufuse ufwrite mount omg-mount uforeign calls; do osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p"); done
 for osb_p in ext4 inline ext2 crash clusters ntfs asleep btrfs xfs-crash; do
@@ -4411,6 +4412,7 @@ osb_add+=(--add "$osb_d/key.BEK=want/key" --add tests/foreign/disks/exfat.txt=wa
 osb_build=$("$OSB_W/build_os" --size 40 "${osb_add[@]}" "$osb_d/os" 2>&1)
 assert_contains "an image with programs for that" "28 files" "$osb_build"
 cp "$osb_d/ntfs.img" "$osb_d/changed.img"
+cp "$osb_d/ext4.img" "$osb_d/changed4.img"
 
 # A stick with FAT, which the kernel mounts by itself, beside them.
 osb_fat=()
@@ -4433,7 +4435,8 @@ osb_start foreign "$osb_d/os.img" -M q35 -smp 2 -nic none -fw_cfg "name=opt/omgo
     -drive "if=none,id=d12,format=raw,snapshot=on,file=$osb_d/luks.img" -device virtio-blk-pci,drive=d12 \
     -drive "if=none,id=d13,format=raw,snapshot=on,file=$osb_d/btrfs.img" -device virtio-blk-pci,drive=d13 \
     -drive "if=none,id=d14,format=raw,file=$osb_d/changed.img" -device virtio-blk-pci,drive=d14 \
-    -drive "if=none,id=d15,format=raw,snapshot=on,file=$osb_d/xfs-crash.img" -device virtio-blk-pci,drive=d15
+    -drive "if=none,id=d15,format=raw,snapshot=on,file=$osb_d/xfs-crash.img" -device virtio-blk-pci,drive=d15 \
+    -drive "if=none,id=d16,format=raw,file=$osb_d/changed4.img" -device virtio-blk-pci,drive=d16
 osb_wait '^\[OMG-OS\] Console ready'
 
 # osb_printed <command> <last line>: run it, and show what it has printed on the terminal
@@ -4478,6 +4481,13 @@ assert_eq "random calls give the same on an NTFS as on an ordinary disk" "umount
 cp "$osb_d/changed.img" "$osb_d/after.img"
 assert_eq "after umount everything is on the disk, and nothing is wrong with it" "the same
 all is well" "$("$osb_d/ntfs" same "$osb_d/after.img" x "$osb_d/ordinary" 2>&1; "$osb_d/ntfs" check "$osb_d/after.img" 2>&1)"
+# And an ext4, which can do all that an ordinary disk can.
+mkdir "$osb_d/ordinary4"
+assert_eq "random calls give the same on an ext4 as on an ordinary disk" "umount: , 0 left" \
+    "$(osb_printed "uforeign calls vdh /mnt 8 1500" "umount: " | diff <(cd "$osb_d/ordinary4" && "$osb_d/calls" 8 1500 2>&1 | sed 's/Größe 語/Gr??e ?/g') - | sed -n '/^[0-9]/d; s/^> //; 1,8p')"
+cp "$osb_d/changed4.img" "$osb_d/after4.img"
+assert_eq "and nothing is wrong with it either" "the same
+well" "$("$osb_d/ext" same "$osb_d/after4.img" x "$osb_d/ordinary4" 2>&1; ! command -v e2fsck >/dev/null || e2fsck -fn "$osb_d/after4.img" >"$osb_d/e2fsck.out" 2>&1 && echo well || head -8 "$osb_d/e2fsck.out")"
 
 osb_type "omg-mount /dev/sdg /mnt"
 osb_type "uforeign there /mnt"
