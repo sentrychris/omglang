@@ -55,6 +55,7 @@ another signature counts as something else, and that is said as a warning.
 - The arithmetic with keys does not take the same time for every key. Somebody who
   can measure very exactly while a person signs could learn something of it.
   Signing needs a click for each document, which leaves little to measure.
-- No time stamps are fetched. A signature that has one is read, and it is said who
-  has confirmed the time. That name is believed by the same rule.
+- A signature that has a time stamp is read, and it is said who has confirmed the
+  time. That name is believed by the same rule. None were fetched at first; [decision
+  60](0060-pages-of-documents.md) says how it is done now.
 - Nobody has tried it with a card or a stick that holds a key; those are not read.
