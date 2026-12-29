@@ -328,6 +328,49 @@ wait_for_all
 assert_eq "and nobody stays behind" "" "$(ls "$OMG_PRINT_STATE" | grep sender)"
 assert_eq "all questions to the printers were good" "" "$(cat "$W"/{office,photo,pdf,driver,trouble}/log | grep "WRONG\|broken")"
 
+# TLS, with a certificate that the printer has made itself.
+if command -v openssl > /dev/null && command -v python3 > /dev/null; then
+    for name in old new; do
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3 -subj "/CN=Made Up $name" -keyout "$W/$name.key" -out "$W/$name.pem" 2> /dev/null
+    done
+    # tls_start <certificate> [port]: sets TLS_PORT and TLS_PID
+    tls_start() {
+        local try
+        for try in 1 2 3 4 5; do
+            TLS_PORT=${2:-$((20000 + RANDOM % 12000))}
+            python3 tests/scan/tls.py "$PDF_PORT" "$W/$1.pem" "$W/$1.key" "$TLS_PORT" > "$W/tls.out" 2>&1 &
+            TLS_PID=$!
+            wait_for . cat "$W/tls.out"
+            [ "$(cat "$W/tls.out")" = ready ] && break
+            kill "$TLS_PID" 2> /dev/null
+        done
+    }
+    sum_of() { openssl x509 -in "$W/$1.pem" -noout -fingerprint -sha256 | sed 's/.*=//' | tr A-F a-f; }
+    tls_start old
+    assert_eq "a printer that speaks TLS" "Safe: ipps://127.0.0.1:$TLS_PORT/ipp/print" "$("$PRINTERS" add "ipps://127.0.0.1:$TLS_PORT/ipp/print" Safe 2>&1)"
+    BEFORE=$(grep -c "it has all" "$W/pdf/log")
+    tls_id="$("$LP" -d safe "$W/one.txt" 2>&1 | sed 's/.*Safe-\([0-9]*\) .*/\1/')"
+    wait_for "done" state "$tls_id"
+    assert_eq "prints" "done  1" "$(state "$tls_id") $(($(grep -c "it has all" "$W/pdf/log") - BEFORE))"
+    kill "$TLS_PID"
+    wait "$TLS_PID" 2> /dev/null
+    tls_start new "$TLS_PORT"
+    tls_id="$("$LP" -d safe "$W/one.txt" 2>&1 | sed 's/.*Safe-\([0-9]*\) .*/\1/')"
+    wait_for "certificate" state "$tls_id"
+    assert_eq "another certificate at the same place: it waits, and says why" "waiting the printer shows another certificate than before, so nothing is sent to it" "$(state "$tls_id")"
+    assert_contains "so does lpstat" "printer Safe does not answer: the printer shows another certificate" "$("$LPSTAT" -p safe)"
+    assert_eq "and nothing was sent" "1" "$(($(grep -c "it has all" "$W/pdf/log") - BEFORE))"
+    assert_eq "until somebody says that it is right" "Safe is the one with the certificate $(sum_of new)" "$("$PRINTERS" trust safe 2>&1)"
+    "$LPSTAT" > /dev/null
+    wait_for "done" state "$tls_id"
+    assert_eq "then it is printed" "done " "$(state "$tls_id")"
+    assert_eq "one without TLS has nothing to trust" "Archive does not show a certificate, or one that an authority has signed" "$("$PRINTERS" trust archive 2>&1)"
+    kill "$TLS_PID"
+    "$PRINTERS" remove Safe
+else
+    echo "  - TLS is not tested: that needs openssl and python3"
+fi
+
 # === On USB =================================================================
 section "Printing: on USB"
 # usb_ways <moods>: a printer that is odd in these ways, with everything of its own
