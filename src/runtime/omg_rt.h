@@ -8062,6 +8062,15 @@ static int omg_unix_addr(Value host, OmgUnixAddr *sa, const char *what) {
 #define OMG_REFUSED()     (errno == ECONNREFUSED)
 #endif
 
+#ifdef _WIN32
+static int omg_win_there(const char *path) {
+    wchar_t *w = omg_os_wide(path);
+    int there = w && GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES;
+    free(w);
+    return there;
+}
+#endif
+
 /* A socket's file stays when its server ends. When nobody answers there,
  * it is one of those and makes way; any other file is not ours. */
 static int omg_unix_left_over(const OmgUnixAddr *sa) {
@@ -8152,6 +8161,15 @@ static Value omg_unix_listen(const OmgUnixAddr *sa, const char *host) {
         else errno = EADDRINUSE;
 #endif
     }
+#ifdef _WIN32
+    if (r != 0) {
+        /* Without the folder it is a "network that is down". */
+        char folder[sizeof(sa->path) + 4];
+        int e = WSAGetLastError();
+        snprintf(folder, sizeof(folder), "%s/..", sa->path);
+        WSASetLastError(omg_win_there(folder) ? e : ERROR_PATH_NOT_FOUND);
+    }
+#endif
     if (r == 0) r = listen(fd, 511);
 #ifndef _WIN32
     int e = errno;
@@ -8172,6 +8190,10 @@ static Value omg_unix_connect(const OmgUnixAddr *sa, const char *host) {
     if (connect(fd, (const struct sockaddr *)sa, OMG_UNIX_LEN) != 0) {
         int why = OMG_SOCK_ERROR();
         omg_sock_close(fd);
+#ifdef _WIN32
+        /* It says "refused" when there is no such file. */
+        if (!omg_win_there(sa->path)) why = ERROR_FILE_NOT_FOUND;
+#endif
         omg_fail_sock("NetError", why, "tcp_connect: cannot connect to '%s'", host);
     }
     omg_sock_prepare(fd);
@@ -10202,8 +10224,10 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
         if (!wcmd || !CreateProcessW(NULL, wcmd, NULL, NULL, TRUE,
                                        opt->group ? CREATE_NEW_PROCESS_GROUP : 0, NULL, wdir, &si, &pi)) {
             err->code = (long)GetLastError();
-            err->what = err->code == ERROR_DIRECTORY ? "cannot enter" : "cannot start";
-            err->name = err->code == ERROR_DIRECTORY ? dir : l->items[0].v.s->data;
+            /* ERROR_DIRECTORY, or what a name gives that cannot be one */
+            int there = !wdir || (err->code != ERROR_DIRECTORY && GetFileAttributesW(wdir) != INVALID_FILE_ATTRIBUTES);
+            err->what = there ? "cannot start" : "cannot enter";
+            err->name = there ? l->items[0].v.s->data : dir;
             ok = 0;
         } else {
             CloseHandle(pi.hThread);
