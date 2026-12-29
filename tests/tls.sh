@@ -91,6 +91,7 @@ ts_n=$!
 wait $ts_n
 assert_eq "damage in 1,500 handshakes is noticed, and nothing else happens" "750 cases, wrong: 0
 750 cases, wrong: 0" "$(cat "$TS_W/noise1.txt" "$TS_W/noise2.txt" | tr -d '\r')"
+assert_eq "no handshake succeeds in which one byte was another one" "wrong: 0" "$("$TS_W/noise" each 29 "$TS_PKI" 2>&1 | tr -d '\r' | sed 's/^[0-9]* bytes, //')"
 
 wait $TS_VM
 ts_right "two engines on the interpreter" engines cat "$TS_W/vm.txt"
@@ -146,7 +147,7 @@ ollah" "$("$TS_W/ask" site.test@127.0.0.1 22007 "{\"ca\":\"$TS_PKI/ca.pem\"}" ha
         local options="$1" host="$2"
         shift 2
         ts_start "$TS_W/s_server.log" ACCEPT openssl s_server -accept 127.0.0.1:22001 -naccept 1 -rev "$@" || return
-        within 10 "$TS_W/ask" "$host@127.0.0.1" 22001 "{\"ca\":\"$TS_PKI/ca.pem\"$options}" hallo 2>&1 | tr '\n' ' ' | sed 's/ *$//'
+        within 10 "$TS_W/ask" "$host@127.0.0.1" 22001 "{\"ca\":\"$TS_PKI/ca.pem\"$options}" hallo 2>&1 | tr '\n' ' ' | sed 's/ *$//; s/its certificate is for .*/its certificate is for another name/'
         echo
         ts_stop
     }
