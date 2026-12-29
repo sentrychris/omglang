@@ -7,7 +7,7 @@
 #     proc primes_below(n) {
 #         return length([p for p in 2..n if length([d for d in 2..p if p % d == 0]) == 0])
 #     }
-#     workers.map([10, 100, 200], primes_below)  # [4, 25, 46]
+#     workers.map(primes_below, [10, 100, 200])  # [4, 25, 46]
 #
 # `map` gives what `[primes_below(x) for x in list]` gives, in the same
 # order. It starts copies of this program, one for each processor (fork),
@@ -25,20 +25,14 @@
 # in `work` is an error of `map`: a RuntimeError with the number of the
 # item and what was wrong, for the first item that has one.
 #
-# `crew` starts copies that stay, for work that comes one piece after the other. `copies` is for servers: each
-# copy answers connections, and another one takes the place of one that crashes.
-#
 # Where programs cannot copy themselves (JavaScript, through C on Windows,
 # and on Windows after `ffi_open`), and with one worker, the work is done here,
 # one item after the other, with the same result.
 
-import "std/tasks" as tasks
-
 # In a copy, more copies would only be in each other's way.
 alloc _is_copy := false
 
-# How many processors this program may use. In a container that may use so much of them, such as 1.5, it is
-# that number, rounded up.
+# How many processors this program may use.
 proc count(): Int {
     if file_exists("/proc/self/status") {
         # Cpus_allowed_list:  0-3,8
@@ -46,10 +40,7 @@ proc count(): Int {
         for line in _lines(_text_of("/proc/self/status")) {
             if line[0:18] == "Cpus_allowed_list:" { n := _count_ranges(line[18:]) }
         }
-        if n > 0 {
-            alloc most := _most_time("/sys/fs/cgroup", "/proc/self/cgroup")
-            return most > 0 and most < n ? most : n
-        }
+        if n > 0 { return n }
     }
     if file_exists("/usr/sbin/sysctl") {
         try {
@@ -62,49 +53,6 @@ proc count(): Int {
     }
     alloc told := env_get("NUMBER_OF_PROCESSORS")
     return told == none or _digits(told) < 1 ? 1 : _digits(told)
-}
-
-# What the groups of processes that this one is in may use together, in whole processors, or 0 without a limit.
-# There is one tree of groups with cpu.max in each folder, `50000 100000` for a half or `max`, or an older
-# one for the processors alone. In a container its own group is mostly the top of what can be seen.
-proc _most_time(root, mine) {
-    if file_exists(mine) == false { return 0 }
-    alloc most := 0
-    for line in _lines(_text_of(mine)) {
-        # 0::/system.slice/shop.service, or 4:cpu,cpuacct:/shop
-        alloc first := str_find(line, ":")
-        alloc rest := line[first + 1:]
-        alloc second := str_find(rest, ":")
-        if first < 0 or second < 0 { continue }
-        alloc which := rest[:second]
-        alloc path := rest[second + 1:]
-        if which != "" and str_find("," + which + ",", ",cpu,") < 0 { continue }
-        alloc top := which == "" ? root : root + "/cpu"
-        loop true {
-            alloc limit := 0
-            alloc each := 0
-            try {
-                if which == "" {
-                    alloc text := _text_of(top + path + "/cpu.max")
-                    alloc blank := str_find(text, " ")
-                    limit := _digits(text[:blank])
-                    each := _digits(text[blank + 1:])
-                } else {
-                    limit := _digits(_text_of(top + path + "/cpu.cfs_quota_us"))         # -1: none
-                    each := _digits(_text_of(top + path + "/cpu.cfs_period_us"))
-                }
-            } except _ { }                  # not in this folder, or it cannot be seen from here
-            if limit > 0 and each > 0 {
-                alloc whole := (limit + each - 1) // each
-                if most == 0 or whole < most { most := whole }
-            }
-            if path == "" { break }
-            alloc end := length(path) - 1
-            loop end > 0 and path[end:end + 1] != "/" { end -= 1 }
-            path := path[:end > 0 ? end : 0]
-        }
-    }
-    return most
 }
 
 proc _text_of(path) {
@@ -157,22 +105,15 @@ proc _count_ranges(text) {
 
 # What `work` makes of each item, in their order.
 #
-#     workers.map([1, 2, 3], proc(n) { return n * n })  # [1, 4, 9]
-#
-# Up to OMG 0.3 the work came first and the items after it. That still works, here and in
-# `map_with`.
-proc map(items: List | Proc | Dict, work: Proc | Dict | List): List { return map_with(items, work, {}) }
+#     workers.map(proc(n) { return n * n }, [1, 2, 3])  # [1, 4, 9]
+proc map(work: Proc | Dict, items: List): List { return map_with(work, items, {}) }
 
 # The same with options: `workers`, how many copies, at most one for each item, and
 # `classes`, those of the objects in the results.
 #
 #     class Point { proc init(x) { self.x := x } }
-#     workers.map_with([1, 2], Point, {workers: 2, classes: [Point]})[1].x  # 2
-proc map_with(items: List | Proc | Dict, work: Proc | Dict | List, options: Dict): List {
-    return type_of(items) == 5 ? _map(items, work, options) : _map(work, items, options)
-}
-
-proc _map(items: List, work: Proc | Dict, options): List {
+#     workers.map_with(Point, [1, 2], {workers: 2, classes: [Point]})[1].x  # 2
+proc map_with(work: Proc | Dict, items: List, options: Dict): List {
     for name in dict_keys(options) {
         if name != "workers" and name != "classes" { raise("ValueError", f"workers: there is no option '{name}'") }
     }
@@ -221,312 +162,6 @@ proc _do(work, items, from, to, classes) {
         }
     }
     return value_to_bytes({results: [], error: f"item {at}: {why}", at: at})
-}
-
-# --- copies that stay -----------------------------------------------------------
-
-# Copies of this program that stay and wait for work: one for each processor, or `copies` of them. They see
-# everything the program has now. Each piece costs a message there and back, some hundredths of a
-# millisecond, and not a start.
-#
-#     alloc c := workers.crew(proc(n) { return length([d for d in 2..n if n % d == 0]) == 0 })
-#     c.ask(97)                                  # true
-#     c.map([97, 98, 99])                        # [true, false, false]
-#     c.close()
-#
-# While a task (`std/tasks`) waits for an answer, the others go on. `classes` are those of the objects that
-# are sent there and back.
-proc crew(work: Proc | Dict, copies: Int? := none, classes: List := []): Dict { return Crew(work, copies, classes) }
-
-# What `crew` gives.
-class Crew {
-    alloc closed := false
-
-    proc init(work: Proc | Dict, copies: Int? := none, classes: List := []) {
-        if copies == none { copies := _is_copy ? 1 : count() }
-        if copies < 1 { raise("ValueError", "workers.crew: at least one copy") }
-        self.copies := copies
-        self._work := work
-        self._classes := classes
-        self._turn := tasks.Lock(copies)
-        self._idle := []       # those that wait for work
-        for _ in 0..copies {
-            alloc one := self._hire()
-            if one == none { break }
-            append(self._idle, one)
-        }
-        self._here := length(self._idle) == 0
-    }
-
-    # What `work(item)` returns, done by one of the copies; waits until one is free. An error of `work`
-    # is raised here. If the task is cancelled or its time is up, the copy is stopped in the middle of its
-    # work, and another one takes its place. It sees what the program has then, but for
-    # connections. A RuntimeError if the copy ends by itself.
-    proc ask(item) {
-        if self.closed { raise("ValueError", "workers: this crew is closed") }
-        # The item and the result are copies here too, as they are elsewhere.
-        alloc order := value_to_bytes(item, self._classes)
-        alloc did := self._here ? _piece(self._work, order, self._classes) : self._turn.hold(proc() { return self._ask(order) })
-        did := bytes_to_value(did, self._classes)
-        if did.error != none {
-            alloc i := str_find(did.error, ": ")
-            raise(did.error[:i], did.error[i + 2:])
-        }
-        return did.result
-    }
-
-    # What `work` makes of each item, in their order. The first error ends the rest and is raised.
-    proc map(items: List): List {
-        return self._here ? [self.ask(item) for item in items] : tasks.map(items, proc(item) { return self.ask(item) }, self.copies)
-    }
-
-    # The copies end; those that work do so when they are ready.
-    proc close() {
-        self.closed := true
-        for one in self._idle { tcp_close(one.socket) }
-        self._idle := []
-    }
-
-    proc _hire() {
-        alloc pair := none
-        alloc pid := -1
-        try {
-            pair := tcp_pair()
-            pid := fork([pair[1]])
-        } except _ { }
-        if pid == 0 {
-            _is_copy := true
-            tasks._apart(proc() {
-                try {
-                    loop true {
-                        alloc order := _read_piece(pair[1])
-                        if order == none { break }
-                        _write_piece(pair[1], _piece(self._work, order, self._classes))
-                    }
-                } finally {
-                    exit(0)
-                }
-            })
-        }
-        if pair != none { tcp_close(pair[1]) }
-        if pid < 0 {
-            if pair != none { tcp_close(pair[0]) }
-            return none
-        }
-        return {socket: pair[0], pid: pid}
-    }
-
-    proc _ask(order) {
-        alloc one := none
-        loop one == none and length(self._idle) > 0 {
-            one := list_pop(self._idle)
-            # Nothing is to be read from one that waits for work, unless it has ended.
-            if length(tcp_poll([one.socket], [], 0)[0]) > 0 {
-                tcp_close(one.socket)
-                one := none
-            }
-        }
-        if one == none { one := self._hire() }
-        if one == none { raise("RuntimeError", "workers: the system starts no more copies") }
-        alloc did := none
-        alloc ended := false
-        try {
-            try {
-                _write_piece(one.socket, order)
-                did := _read_piece(one.socket)
-            } except _ { }
-            ended := did == none
-        } finally {
-            if did != none and self.closed == false {
-                append(self._idle, one)
-            } else {
-                tcp_close(one.socket)
-                if did == none and ended == false { try { process_kill(one.pid, true) } except _ { } }
-            }
-        }
-        if ended { raise("RuntimeError", "workers: the copy that worked on this has ended") }
-        return did
-    }
-}
-
-# What `work` makes of one item. Both are bytes.
-proc _piece(work, order, classes) {
-    alloc why := none
-    try {
-        return value_to_bytes({result: work(bytes_to_value(order, classes)), error: none}, classes)
-    } except err { why := err }
-    return value_to_bytes({result: none, error: why})
-}
-
-# A piece is its length, 8 bytes, and what it is.
-proc _write_piece(h, data) {
-    alloc size := bytes_repeat(0, 8)
-    _put32(size, 0, length(data) & 4294967295)
-    _put32(size, 4, length(data) >> 32)
-    if length(data) < 65536 {
-        tcp_write(h, size + data)
-    } else {
-        tcp_write(h, size)
-        tcp_write(h, data)
-    }
-}
-
-proc _read_piece(h) {
-    alloc size := _read_all(h, 8)
-    return size == none ? none : _read_all(h, _get32(size, 0) | _get32(size, 4) << 32)
-}
-
-# --- servers --------------------------------------------------------------------
-
-alloc _QUICK_MS := 1000                 # a copy that ends sooner has not really begun
-alloc _QUICK_ENDS := 5                  # so many of those in a row are too many
-alloc _LAST_MS := 10000                 # so long they have to end
-
-# Does `work(i)` in several copies of this program at once, with 0, 1, 2 and so on for `i`: one for each
-# processor, or `n` of them. For servers, which share a listening socket:
-#
-#     # (not run)
-#     alloc listener := tcp_listen("0.0.0.0", 8080)
-#     workers.copies(proc(i) { tasks.serve(listener, talk) })
-#
-# The system gives each connection to one of them. What they work with is their own; they share
-# nothing else.
-#
-# Returns when `work` has returned in all of them. When a copy crashes or ends with an error, that
-# is said on standard error, and another one takes its place; one that does not even last a
-# second, five times in a row, ends all, with a RuntimeError.
-#
-# When the program is asked to end (Ctrl-C, or by the system), `work` is cancelled in all copies where it waits, as
-# by `std/tasks`, and `copies` returns when they have ended, after ten seconds at most. They also end when this program is no longer there.
-proc copies(work: Proc | Dict, n: Int? := none) {
-    if n == none { n := count() }
-    if n < 1 { raise("ValueError", "workers.copies: at least one copy") }
-    alloc all := [{number: i, socket: -1, pid: 0, began: 0, quick: 0, again: 0, said: ""} for i in 0..n]
-    alloc before := interrupted()
-    for one in all {
-        if _begin(one, all, work) == false {
-            if one.number > 0 { break }
-            work(0)                     # there are no copies on this system
-            return none
-        }
-    }
-    alloc last := -1                    # when those that are left are ended by force
-    try {
-        loop length([one for one in all if one.socket >= 0 or (last < 0 and one.again > 0)]) > 0 {
-            alloc now := clock_ms()
-            if last < 0 and interrupted() > before {
-                last := now + _LAST_MS
-                _tell_to_end(all)
-            }
-            if last >= 0 and now > last { break }
-            for one in all {
-                if last < 0 and one.again > 0 and one.again <= now and _begin(one, all, work) == false { one.again := now + 1000 }
-            }
-            alloc ready := tcp_poll([one.socket for one in all if one.socket >= 0], [], 100)[0]
-            for one in all {
-                if one.socket in ready { _hear(one, last < 0) }
-            }
-        }
-    } finally {
-        if length([one for one in all if one.socket >= 0]) > 0 {
-            if last < 0 {
-                _tell_to_end(all)
-                tasks.shielded(_LAST_MS, proc() {
-                    alloc until := clock_ms() + _LAST_MS - 500
-                    loop length([one for one in all if one.socket >= 0]) > 0 and clock_ms() < until {
-                        alloc ready := tcp_poll([one.socket for one in all if one.socket >= 0], [], 100)[0]
-                        for one in all {
-                            if one.socket in ready { _hear(one, false) }
-                        }
-                    }
-                })
-            }
-            for one in all {
-                if one.socket < 0 { continue }
-                tcp_close(one.socket)
-                try { process_kill(one.pid, true) } except _ { }
-            }
-        }
-    }
-    return none
-}
-
-proc _tell_to_end(all) {
-    for one in all {
-        if one.socket >= 0 { try { tcp_finish(one.socket) } except _ { } }
-    }
-}
-
-# Read what a copy says: at its end a letter, and with an "e" its error. Without a word it has crashed.
-proc _hear(one, more) {
-    alloc part := to_bytes([])
-    try { part := tcp_read(one.socket, 65536) } except _ { }
-    if length(part) > 0 {
-        one.said += bytes_to_string(part)
-        return none
-    }
-    tcp_close(one.socket)
-    one.socket := -1
-    one.again := 0
-    if one.said == "r" { return none }
-    alloc why := one.said == "" ? "it crashed, was ended by force, or called exit()" : one.said[1:]
-    if one.said == "" { try { why += f" (exit code {process_wait(one.pid, 1000)})" } except _: ValueError | ProcessError { } }
-    one.quick := clock_ms() - one.began < _QUICK_MS ? one.quick + 1 : 0
-    _say(f"workers.copies: copy {one.number} has ended: {why}")
-    if more {
-        if one.quick == _QUICK_ENDS { raise("RuntimeError", f"workers.copies: copy {one.number} ended {_QUICK_ENDS} times as soon as it had begun: {why}") }
-        one.again := clock_ms() + (one.quick == 0 ? 1 : 50 << one.quick)
-    }
-}
-
-# Starts it. False when the system does not.
-proc _begin(one, all, work) {
-    alloc pair := none
-    alloc pid := -1
-    try {
-        pair := tcp_pair()
-        pid := fork()
-    } except _ { }
-    if pid == 0 {
-        _is_copy := true
-        tasks._apart(proc() {
-            alloc said := "r"
-            try {
-                tcp_close(pair[0])
-                for other in all { if other.socket >= 0 { tcp_close(other.socket) } }
-                tasks.group(proc(g) {
-                    # The other side says nothing. When it can be read, this is to end, or the program has.
-                    g.start(proc() {
-                        tcp_poll([pair[1]], [], -1)
-                        g.cancel()
-                    })
-                    work(one.number)
-                    g.cancel()
-                })
-            } except err {
-                said := "e" + err
-            } finally {
-                try { tcp_write(pair[1], said) } finally { exit(said == "r" ? 0 : 1) }
-            }
-        })
-    }
-    if pair != none { tcp_close(pair[1]) }
-    if pid < 0 {
-        if pair != none { tcp_close(pair[0]) }
-        return false
-    }
-    one.socket := pair[0]
-    one.pid := pid
-    one.began := clock_ms()
-    one.again := 0
-    one.said := ""
-    return true
-}
-
-proc _say(text: String) {
-    alloc err := file_open("/dev/stderr", "a")
-    file_write(err, text + "\n")
-    file_close(err)
 }
 
 # --- the copies ---------------------------------------------------------------

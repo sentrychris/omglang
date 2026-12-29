@@ -108,9 +108,6 @@ alloc SYS_READLINKAT := 267
 alloc SYS_FCHMODAT := 268
 alloc SYS_PPOLL := 271
 alloc SYS_UTIMENSAT := 280
-alloc SYS_EPOLL_CTL := 233
-alloc SYS_EPOLL_PWAIT := 281
-alloc SYS_EPOLL_CREATE1 := 291
 alloc SYS_ACCEPT4 := 288
 alloc SYS_SIGNALFD4 := 289
 alloc SYS_DUP3 := 292
@@ -120,7 +117,6 @@ alloc SYS_SECCOMP := 317
 alloc SYS_GETRANDOM := 318
 alloc SYS_MEMFD_CREATE := 319
 alloc SYS_EXECVEAT := 322
-alloc SYS_PIDFD_OPEN := 434
 alloc SYS_FCHMODAT2 := 452
 
 alloc EPERM := 1
@@ -338,15 +334,6 @@ proc os_alloc(size) {
     return p
 }
 
-# Whether os_alloc would get so much.
-proc os_has_room(size) {
-    alloc p := os_pages(size)
-    if os_failed(p) and rt_spare_empty() { p := os_pages(size) }
-    if os_failed(p) { return false }
-    os_free(p, size)
-    return true
-}
-
 proc os_pages(size) {
     # PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
     return __syscall(SYS_MMAP, 0, size, 3, 34, -1, 0)
@@ -380,12 +367,15 @@ proc os_heap(size) {
 }
 
 # The same for memory that copies of the program (fork) have together: what one
-# writes here, the others see. 0: there is not so much.
+# writes here, the others see.
 proc os_share(size) {
     # PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS
     alloc p := __syscall(SYS_MMAP, 0, size, 3, 33, -1, 0)
     if os_failed(p) and rt_spare_empty() { p := __syscall(SYS_MMAP, 0, size, 3, 33, -1, 0) }
-    return os_failed(p) ? 0 : p
+    if os_failed(p) {
+        os_die("out of memory\n")
+    }
+    return p
 }
 
 # The same pages and more behind them, perhaps somewhere else, or 0. `large`: with
@@ -678,11 +668,6 @@ proc os_own_stream(which, kind) {
 }
 
 proc os_close(fd) {
-    if OS_MAC {
-        if rt_watched_n > 0 { rt_watch_over(fd, 1) }
-    } elif fd < os_known_room and fd >= 0 {
-        os_known_over(fd)
-    }
     return os_sys1(SYS_CLOSE, fd)
 }
 
@@ -1084,16 +1069,13 @@ proc os_getpid() {
     return os_sys1(SYS_GETPID, 0)
 }
 
-# The path of the running program, or 0. One that os_exec_image() started is no
-# file; the system calls it "/memfd:NAME (deleted)", and NAME is the path of omg.
+# The path of the running program, or 0.
 proc os_exe_path() {
     if OS_MAC { return mac_exe_path() }
     alloc buf := rt_alloc(4096)
     alloc n := __syscall(SYS_READLINKAT, OS_HERE, "/proc/self/exe" + S_DATA, buf, 4095, 0, 0)
     alloc s := 0
-    if n > 18 and __peek64(buf) == __peek64("/memfd:/" + S_DATA) {
-        s := rt_str_from(buf + 7, n - 17)
-    } elif n > 0 {
+    if n > 0 {
         s := rt_str_from(buf, n)
     }
     rt_free(buf, 4096)
@@ -1214,13 +1196,9 @@ proc os_cstr_len(p) {
 }
 
 # Become the program whose ELF file these n bytes are, with the arguments
-# and the environment of this one. `name` is what os_exe_path() says there. The
-# system takes 249 bytes. Returns only on failure.
-proc os_exec_image(p, n, name) {
-    alloc fd := os_sys2(SYS_MEMFD_CREATE, name, 1)     # closed by the exec
-    if fd == 0 - EINVAL {
-        fd := os_sys2(SYS_MEMFD_CREATE, "omg program" + S_DATA, 1)
-    }
+# and the environment of this one. Returns only on failure.
+proc os_exec_image(p, n) {
+    alloc fd := os_sys2(SYS_MEMFD_CREATE, "omg program" + S_DATA, 1)     # closed by the exec
     if fd < 0 {
         return fd
     }
@@ -1354,27 +1332,47 @@ proc os_exit_code(status) {
     return code
 }
 
-# Has this copy ended? Then `out` gets what os_process_wait gives. Asking clears it away. (Telling
-# the system to do that by itself would also lose the exit codes of processes that are waited for.)
-proc os_kid_over(p, out) {
-    alloc r := __syscall(SYS_WAIT4, p, out, 1, 0, 0, 0)
-    if r == p {
-        os_wait_status(__peek32(out), out)
-        return 1
+# The children fork() made. A program does not wait for them, so the
+# ones that have ended are cleared away here, each time it makes another.
+# (Telling the system to do that would also lose the exit codes of
+# processes that are waited for.)
+alloc os_kids := 0
+alloc os_kids_n := 0
+alloc os_kids_cap := 0
+
+proc os_kids_clear() {
+    alloc i := 0
+    loop i < os_kids_n {
+        if __syscall(SYS_WAIT4, __peek64(os_kids + i * 8), 0, 1, 0, 0, 0) != 0 {
+            os_kids_n := os_kids_n - 1
+            __poke64(os_kids + i * 8, __peek64(os_kids + os_kids_n * 8))
+        } else {
+            i := i + 1
+        }
     }
-    if r == 0 or r == 0 - EINTR { return 0 }
-    __poke64(out, HAS_ENDED)               # somebody else has seen it
-    __poke64(out + 8, 255)
-    return 1
+    return 0
 }
 
 # fork(): 0 in the child, the child's id in the parent.
 proc os_fork() {
-    rt_kids_clear()
+    os_kids_clear()
+    if os_kids_n == os_kids_cap {
+        alloc cap := os_kids_cap * 2 + 16
+        alloc bigger := rt_alloc(cap * 8)
+        __memcpy(bigger, os_kids, os_kids_n * 8)
+        if os_kids != 0 {
+            rt_free(os_kids, os_kids_cap * 8)
+        }
+        os_kids := bigger
+        os_kids_cap := cap
+    }
     alloc pid := os_clone()
-    if pid > 0 { rt_kid_add(pid, pid) }
+    if pid > 0 {
+        __poke64(os_kids + os_kids_n * 8, pid)
+        os_kids_n := os_kids_n + 1
+    }
     if pid == 0 {
-        rt_kids_n := 0
+        os_kids_n := 0
         if os_sigfd > 0 {
             # That one is the parent's: what is changed here would be changed
             # for both.
@@ -1943,12 +1941,6 @@ proc os_filter_call(at, x64, arm) {
 # with what os_wait_status says at `out`, 0 when nothing happened, or a
 # negative errno.
 proc os_process_wait(p, timeout, out, all) {
-    if rt_co_task != 0 and timeout != 0 {
-        # Looking now and then is not needed where the system tells of the end of a process.
-        alloc r := all ? 0 : os_process_told(p, timeout)
-        if r < 0 { return r }
-        if r != 0 { timeout := 0 } elif timeout < 0 { timeout := FAR_AWAY }
-    }
     alloc look := timeout >= 0             # 1: WNOHANG
     alloc how := all ? look | WAIT_EVERYTHING : look
     alloc nap := 1
@@ -1970,7 +1962,7 @@ proc os_process_wait(p, timeout, out, all) {
             if nap > timeout {
                 nap := timeout
             }
-            if rt_nap(nap) == 0 - E_STOPPED { return 0 - E_STOPPED }
+            os_sleep_ms(nap)
             # By the clock: a nap can take much longer than it should.
             timeout := until - os_clock_ms()
             if timeout < 0 { timeout := 0 }
@@ -1980,23 +1972,6 @@ proc os_process_wait(p, timeout, out, all) {
         }
     }
     return 0
-}
-
-alloc FAR_AWAY := 1000000000000000
-
-# Stand still until process p, a child, has ended. 1: it has, or the time is up. 0: the
-# system cannot tell.
-proc os_process_told(p, timeout) {
-    if OS_MAC { return 0 }
-    alloc fd := os_sys2(SYS_PIDFD_OPEN, p, 0)
-    if fd < 0 { return 0 }
-    alloc cell := rt_alloc(8)
-    os_poll_set(cell, 0, fd, 1, 0)
-    alloc r := 0 - EINTR
-    loop r == 0 - EINTR { r := rt_poll(cell, 1, timeout) }
-    rt_free(cell, 8)
-    os_close(fd)
-    return r < 0 ? r : 1
 }
 
 # Ask process p to end (SIGTERM), or end it (SIGKILL).
@@ -2984,8 +2959,6 @@ proc os_dns_ask(server, host, family, port) {
                 p := p + 1 + len
             }
             start := i + 1
-        } elif __peek8(host + S_DATA + i) == 58 {
-            bad := 1                             # half an address: not every server answers to that
         }
         i := i + 1
     }
@@ -3017,7 +2990,7 @@ proc os_dns_ask(server, host, family, port) {
             __poke32(pfd, s)
             __poke16(pfd + 4, POLLIN)
             __poke16(pfd + 6, 0)
-            alloc r := rt_poll(pfd, 1, left)
+            alloc r := os_poll(pfd, 1, left)
             if r == 0 - EINTR {
                 continue
             }
@@ -3137,15 +3110,6 @@ proc os_dns_lookup(host, family, port) {
     return said
 }
 
-proc os_has_colon(p, n) {
-    alloc i := 0
-    loop i < n {
-        if __peek8(p + i) == 58 { return 1 }
-        i := i + 1
-    }
-    return 0
-}
-
 # Collect the addresses of a host in os_addrs. Returns 1 when its IPv6
 # addresses were not asked for: they are only wanted when there is no
 # connection to one of the others, and asking takes time.
@@ -3163,11 +3127,6 @@ proc os_find_host(host, port) {
         return 0
     }
     if os_addr_literal(host + S_DATA, n, port) {
-        return 0
-    }
-    if OS_MAC == 0 and os_has_colon(host + S_DATA, n) {
-        # A wrong address, as "::1::". No name has a colon in it, so no server has to
-        # say so, which can take it longer than anybody waits.
         return 0
     }
     if rt_str_eq(host, "localhost") {
@@ -3381,7 +3340,7 @@ proc os_connected(s, ms) {
         __poke32(cell, s)
         __poke16(cell + 4, POLLOUT)
         __poke16(cell + 6, 0)
-        r := rt_poll(cell, 1, ms)
+        r := os_poll(cell, 1, ms)
         if r != 0 - EINTR {
             break
         }
@@ -3447,14 +3406,14 @@ proc os_connect_to(a, ms) {
     if s < 0 {
         return s
     }
-    if ms >= 0 or rt_co_task != 0 {
+    if ms >= 0 {
         os_tcp_nonblocking(s, 1)
     }
     alloc r := os_sys3(SYS_CONNECT, s, a, __peek32(a + ADDR_LEN))
     if r == 0 - EINPROGRESS {
         r := os_connected(s, ms)
     }
-    if ms >= 0 or rt_co_task != 0 {
+    if ms >= 0 {
         os_tcp_nonblocking(s, 0)
     }
     if r < 0 {
@@ -3829,19 +3788,12 @@ proc os_poll_wait(arr, n, timeout) {
     } elif timeout > 2147483647 {
         timeout := 2147483647
     }
-    alloc r := rt_poll(arr, count, timeout)
+    alloc r := os_poll(arr, count, timeout)
     if r == 0 - EINTR {
         return 0
     }
     return r
 }
-
-# What was put into entry i, and where it is. os_poll_lost: its file is not there any more.
-proc os_poll_entry(arr, i) { return arr + i * 8 }
-proc os_poll_fd(arr, i, n) { return __peek32(arr + i * 8) }
-proc os_poll_want(arr, i) { return __peek16(arr + i * 8 + 4) == POLLIN ? 1 : 2 }
-proc os_poll_sock(arr, i) { return 1 }
-proc os_poll_lost(entry) { return __poke32(entry, 2147483647) }
 
 # Did a signal that the program counts end this wait?
 proc os_poll_signalled(arr, n) {
@@ -3860,138 +3812,6 @@ proc os_poll_got(arr, i) {
         return 1
     }
     return 2
-}
-
-# --- waiting for the files of many tasks (coroutines.omg) ---------------------------
-#
-# Each descriptor that a task has waited for is told to the system once (epoll), and it
-# speaks up when something changes there: EPOLLET. That is enough because everybody
-# tries first, and waits only when the system has said that there is nothing. A
-# report too many does no harm: whoever is woken tries again.
-#
-# os_known has three words for each descriptor: the first and the last Wait of those that
-# wait for it, and whether the system knows it. (On macOS epoll is kqueue: macos.omg.)
-
-alloc os_known := 0
-alloc os_known_room := 0       # so many descriptors
-alloc KNOWN_SIZE := 24
-alloc os_ep := -1
-alloc os_ep_events := 0
-alloc EP_EVENTS := 256
-alloc EP_EVENT := OS_ARM64 ? 16 : 12       # struct epoll_event: what happened, 32 bits, and our word
-alloc EP_DATA := OS_ARM64 ? 8 : 4
-
-proc os_watches() { return 1 }
-
-# The addresses that a name was found to have are in one place, and a task that waits for a
-# connection needs its own until then.
-proc os_names_aside(c) {
-    c := Co(c)
-    c.names := os_addrs
-    c.names_n := os_addrs_n
-    os_addrs := 0
-    return 0
-}
-
-proc os_names_back(c) {
-    if os_addrs != 0 { rt_free(os_addrs, ADDRS_MAX * ADDR_SIZE) }
-    os_addrs := Co(c).names
-    os_addrs_n := Co(c).names_n
-    return 0
-}
-
-# This one waits. 0 when the system says that its file never makes anybody wait.
-proc os_watch(w) {
-    w := Wait(w)
-    if w.fd >= os_known_room {
-        alloc room := os_known_room * 2 + 256
-        loop room <= w.fd { room := room * 2 }
-        alloc more := rt_alloc(room * KNOWN_SIZE)
-        __memset(more, 0, room * KNOWN_SIZE)
-        if os_known_room > 0 {
-            __memcpy(more, os_known, os_known_room * KNOWN_SIZE)
-            rt_free(os_known, os_known_room * KNOWN_SIZE)
-        }
-        os_known := more
-        os_known_room := room
-    }
-    if os_ep < 0 {
-        os_ep := os_sys1(SYS_EPOLL_CREATE1, O_CLOEXEC)
-        if os_ep < 0 { return 0 }
-        if os_ep_events == 0 { os_ep_events := rt_alloc(EP_EVENTS * EP_EVENT) }
-    }
-    alloc at := os_known + w.fd * KNOWN_SIZE
-    if __peek64(at + 16) == 0 {
-        __poke32(os_ep_events, 0x80002005)                  # EPOLLET, EPOLLRDHUP, EPOLLIN, EPOLLOUT
-        __poke64(os_ep_events + EP_DATA, w.fd)
-        alloc r := __syscall(SYS_EPOLL_CTL, os_ep, 1, w.fd, os_ep_events, 0, 0)
-        if r < 0 and r != 0 - EEXIST { return 0 }
-        __poke64(at + 16, 1)
-    }
-    alloc last := Wait(__peek64(at + 8))
-    w.before := last
-    w.next := 0
-    if last == 0 { __poke64(at, w) } else { last.next := w }
-    __poke64(at + 8, w)
-    return 1
-}
-
-proc os_unwatch(w) {
-    w := Wait(w)
-    alloc at := os_known + w.fd * KNOWN_SIZE
-    if w.before == 0 { __poke64(at, w.next) } else { w.before.next := w.next }
-    if w.next == 0 { __poke64(at + 8, w.before) } else { w.next.before := w.before }
-    return 0
-}
-
-# Wait up to `ms` milliseconds for all of them, and tell rt_co_can() of those that can go on.
-proc os_watched(ms) {
-    if ms > 2147483647 { ms := 2147483647 }
-    alloc n := __syscall(SYS_EPOLL_PWAIT, os_ep, os_ep_events, EP_EVENTS, ms, 0, 8)
-    alloc i := 0
-    loop i < n {
-        alloc event := os_ep_events + i * EP_EVENT
-        alloc got := __peek32(event)
-        alloc can := got & 0x2019 != 0                     # IN, ERR, HUP, RDHUP
-        if got & 0x1C { can := can | 2 }                   # OUT, ERR, HUP
-        alloc at := os_known + __peek64(event + EP_DATA) * KNOWN_SIZE
-        alloc w := Wait(__peek64(at))
-        loop w != 0 {
-            if w.want & can {
-                rt_co_can(w.task)                          # which takes all its Waits away
-                w := Wait(__peek64(at))
-            } else {
-                w := w.next
-            }
-        }
-        i := i + 1
-    }
-    return 0
-}
-
-# This descriptor is closed, so whoever waits for it finds that out.
-proc os_known_over(fd) {
-    alloc at := os_known + fd * KNOWN_SIZE
-    __poke64(at + 16, 0)
-    loop __peek64(at) != 0 { rt_co_closed(__peek64(at)) }
-    return 0
-}
-
-# In a copy of the program: what the system knows is what the first program waits for.
-proc os_known_forget() {
-    if os_ep < 0 { return 0 }
-    alloc fd := 0
-    loop fd < os_known_room {
-        loop __peek64(os_known + fd * KNOWN_SIZE) != 0 { rt_co_let_wait(Wait(__peek64(os_known + fd * KNOWN_SIZE)).task) }
-        fd := fd + 1
-    }
-    alloc ep := os_ep
-    os_ep := -1
-    os_close(ep)
-    alloc room := os_known_room
-    os_known_room := 0
-    rt_free(os_known, room * KNOWN_SIZE)
-    return 0
 }
 
 # --- a window -------------------------------------------------------------------
@@ -5716,9 +5536,9 @@ proc os_snd_close() {
 # --- native C FFI ------------------------------------------------------------
 # A program that uses ffi_open or ffi_sym was started by the system's dynamic
 # linker (see "Shared libraries" in native-x64.omg), which left the addresses
-# of these procs of the C library in __sym("libraries"). omg itself becomes such a
-# program when what it interprets asks for that (start_with_libraries() in omg.omg).
-# In every other program they are 0: -1 then tells the caller to say so. Raw heap allocation works directly via rt_alloc with a 16-byte size header
+# of these procs of the C library in __sym("libraries"). In every other
+# program, omg itself and its interpreter among them, they are 0: -1 then
+# tells the caller to say so. Raw heap allocation works directly via rt_alloc with a 16-byte size header
 # to preserve 16-byte alignment for C structs.
 
 alloc LIBC_DLOPEN := 0
@@ -5726,10 +5546,6 @@ alloc LIBC_DLSYM := 1
 alloc LIBC_DLCLOSE := 2
 alloc LIBC_DLERROR := 3
 alloc LIBC_EXIT := 4
-
-proc os_c_library_there() {
-    return OS_MAC or __peek64(__sym("libraries")) != 0 ? 1 : 0
-}
 
 # Call one of them with two words. -1 when there is no C library here.
 proc os_libc(which, a, b) {
