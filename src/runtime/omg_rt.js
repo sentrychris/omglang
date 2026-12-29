@@ -2251,7 +2251,8 @@ function omg_file_open(path, mode, allowed) {
         catch (e) {
             // A hidden file of Windows cannot be made again, only be emptied.
             if (!_omg_on_windows || e.code !== 'EPERM' || !(how & c.O_TRUNC) || _omg_there(path) !== 'other') throw e;
-            made = _omg_fs.openSync(path, how & ~c.O_CREAT);
+            made = _omg_fs.openSync(path, how & ~(c.O_CREAT | c.O_TRUNC));
+            _omg_fs.ftruncateSync(made, 0);
         }
         st = _omg_fs.fstatSync(made);
         if (st.isDirectory()) {
