@@ -36,6 +36,7 @@ five that give it sound, then the video tools built on them.
 - [Decoding H.265](#decoding-h265)
 - [Colours](#colours)
 - [Decoding AAC](#decoding-aac)
+- [Decoding HE-AAC](#decoding-he-aac)
 - [How fast it is](#how-fast-it-is)
 - [How it is tested](#how-it-is-tested)
 - [Patents](#patents)
@@ -1016,6 +1017,47 @@ last bit of a sample. This one uses only `+ - * /` and `sqrt`, which
 every processor rounds the same way, and works out its own sines for
 the tables, so it gives the same samples through every back end.
 
+## Decoding HE-AAC
+
+HE-AAC is for files that have little room for sound: radio on the web, long films, speech. The AAC in it has half the sampling rate and
+so only the lower half of the pitches. Beside it stand a few hundred bytes a second that say how to make the upper half. Version 2
+goes on in the same way: there is one channel, and a few numbers say how to make two of it.
+
+`aac.omg` plays the AAC inside and steps over the rest, so such a file sounds dull. `tools/video/heaac.omg` makes all of it.
+**Nothing else in OMG or OMG OS needs this decoder or comes with it built**, because owners of [patents](#patents) sell licences for such
+programs ([decision 69](adr/0069-the-high-tones-of-he-aac-are-left-out-of-builds.md)). OMG Music and OMG Films start a
+program called `omg-sound-heaac` for these files if there is one beside them or in `PATH`. To have it:
+
+```sh
+bin/omg --build tools/audio/heaac.omg omg-sound-heaac
+```
+
+The decoder is used as `aac.omg` is, and gives 2048 moments for a sample, always for two channels:
+
+```omg
+import "heaac.omg" as heaac
+
+heaac.set_config(esds_bytes)
+alloc about := heaac.info()             # {rate, channels, out_channels, block}
+alloc pcm := heaac.decode(sample)
+```
+
+What happens to a block, after `aac.omg` has made its 1024 moments:
+
+1. **Bands.** A bank of filters cuts the sound into 32 bands of pitches, and each band into 32 slots in time.
+2. **Copies** (`sbr.omg`). The upper bands become copies of lower ones; the file says which. What is a clear tone below is
+   mostly hiss above, so each copy is made less tonal, as much as the file wants.
+3. **Loudness.** For a few parts of the block and for each group of upper bands, the file says how loud it was in the original. The copies are
+   brought to that, and get noise and single tones where the original had some that the copies lack.
+4. **Two channels of one** (`ps.omg`, version 2). For 10, 20 or 34 groups of pitches the file says how much louder it is on one side,
+   and how alike the two sides are. What is not alike is taken from an echo of the sound, made with a chain of filters.
+5. **Back to a wave.** A bank with 64 bands makes sound of all of them, at twice the sampling rate of the AAC, or at the same rate if the file
+   says so.
+
+A block of 43 ms takes about 1 ms on one core of a cloud machine, with version 2 or without. After a jump the sound is right from the
+second block on if the file is of version 1; the echo of version 2 needs up to five. A block that is damaged is silent above, or has
+the same sound on both sides, until the file has said again what it needs. Blocks with 960 moments, which digital radio (DAB+) uses, are not decoded.
+
 ## How fast it is
 
 Built with `omg --build`, on one core of a cloud machine with a 2.1 GHz Xeon, in
@@ -1221,6 +1263,12 @@ JavaScript all reproduce those exactly. Not met in any of those files:
 noise substitution in a band that is also coded as sum and difference,
 and a channel layout described inside the stream.
 
+HE-AAC was compared with ffmpeg 6.1 and with Fraunhofer's own decoder (fdk-aac 2.0.2): 71 files of the standard's conformance set, 12 of
+Fraunhofer's encoder, and about 1,000 [made at random](../tests/video/README.md#he-aac), which use everything the format allows. ffmpeg had to be
+changed in twelve places first, because it differs from the standard or from Fraunhofer's decoder there. Then all files came out the same but for a dozen of
+the random ones, which make a band without any sound up to 100,000 times louder, and the rounding of ffmpeg's numbers with it.
+36 small ones are checked in.
+
 The sound builtins are tested like the window: with PulseAudio
 installed, the tests start a server of their own that plays into
 nothing, and a program writes two seconds of sound, watches the count
@@ -1248,7 +1296,8 @@ before you sell or give away a product with these decoders.
 | H.265 | Several groups of owners sell licences. One of them, [Access Advance](https://accessadvance.com/licensing-programs/hevc-advance/), [writes](https://www.businesswire.com/news/home/20260121430948/en) of more than 29,000 patents. By [its overview](https://accessadvance.com/wp-content/uploads/2025/07/HEVC-Advance-Program-Overview-July-2026.pdf) of July 2026 it licenses decoders in "devices, software or through Cloud Based Services", and a program that is sold costs up to 1.33 dollars each. We found nothing there about programs that are given away. So neither OMG nor OMG OS comes with this decoder built |
 | VP8, VP9 | Google, which made them, [gives its own patents away](https://www.webmproject.org/license/additional/) for the programs that Google distributes. OMG's decoders are other programs. [Sisvel](https://sisvel.com/licensing-programmes/audio-and-video-coding-decoding/video-coding-platform) sells licences for patents of 18 other owners that it says VP9 needs |
 | AV1 | The [companies that made it](https://aomedia.org/license/patent-license/) give their patents free of charge to everybody who gives his own in return, does not sue over AV1, and puts the text of that licence beside the program. So [it lies beside OMG's decoder](../tools/video/AV1-PATENTS.txt), unchanged, and is on every disk of OMG OS. Give it away too with any program that has this decoder in it. Sisvel sells [licences for AV1](https://sisvel.com/licensing-programmes/audio-and-video-coding-decoding/video-coding-platform-av1) too, for patents of others, for products that are sold to people |
-| AAC | Via LA sells licences for it too. By [Wikipedia](https://en.wikipedia.org/wiki/Advanced_Audio_Coding#Licensing_and_patents) those who make decoders need one, and the last patent on its list for the plain format ends in 2028. Others say that the patents for AAC-LC, the only kind that is decoded here, have [ended in the United States](https://en.wikipedia.org/wiki/Fraunhofer_FDK_AAC) |
+| AAC | [Via LA](https://www.via-la.com/licensing-programs/aac/) sells licences for it too. By [Wikipedia](https://en.wikipedia.org/wiki/Advanced_Audio_Coding#Licensing_and_patents) those who make decoders need one, and the last patent on its list for the plain format ends in 2028. Others say that the patents for AAC-LC, the only kind that is decoded here by default, have [ended in the United States](https://en.wikipedia.org/wiki/Fraunhofer_FDK_AAC) |
+| HE-AAC | The same licence of [Via LA](https://www.via-la.com/licensing-programs/aac/) is for both versions of it. It is needed by "manufacturers or developers of end-user encoder and/or decoder products", and costs up to 0.98 dollars each. A [volunteer sorted its list](https://forum.doom9.org/showthread.php?p=2027886) in February 2026 by the day on which the patents end, as far as they may be about version 1: the last ones of the United States in December 2028, one in Brazil in 2035. We checked neither that nor which of them a decoder needs. Ubuntu's copy of Fraunhofer's library refuses HE-AAC. So neither OMG nor OMG OS comes with [this decoder](#decoding-he-aac) built |
 | AC-3, E-AC-3 | The last patents are reported to have ended in [March 2017](https://gigazine.net/gsc_news/en/20170321-ac-3-patent-expired) and in [January 2026](https://www.phoronix.com/news/Dolby-Digital-Plus-E-AC3-2026) |
 | MP3 | Its owners [stopped selling licences](https://www.iis.fraunhofer.de/en/ff/amm/consumer-electronics/mp3.html) in April 2017 |
 
@@ -1272,8 +1321,8 @@ of its graphics drivers in 2022. Each decoder here is a few files of its own, an
 - **Other sound.** DTS tracks are named and not played, and `play` knows
   only AAC. Of AAC, the Main, SSR and LTP profiles are refused by name. HE-AAC,
   which low bit rate files use, carries its top octave in an extra
-  layer that is not decoded: such a file plays, at half its sampling
-  rate, sounding dull.
+  layer that is decoded only if somebody has [built the program for it](#decoding-he-aac). Otherwise such a
+  file plays at half its sampling rate, sounding dull; `play` always plays it so.
 - **Sound without a sound server.** On Linux the runtime speaks to
   PulseAudio or PipeWire; a machine with neither (bare ALSA) plays
   the pictures only.

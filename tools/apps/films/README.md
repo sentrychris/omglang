@@ -20,6 +20,9 @@ bin/omg --build tools/apps/films/films.omg omg-films
 - **Sound** in AAC, AC-3 and E-AC-3 (Dolby Digital), MP3, Opus, Vorbis, FLAC, Apple
   Lossless or not packed at all. More than two channels are mixed to two.
   The button with three lines has the other sound tracks of a film.
+- **The high tones of HE-AAC**, which films with little room for sound have, only if somebody
+  has built the program for them, for the same reason as with H.265:
+  `bin/omg --build tools/audio/heaac.omg omg-sound-heaac`. Without it such films sound dull.
 - **Subtitles** in the film, and those in files beside it that begin with its
   name: for `Holiday.mkv` the files `Holiday.srt`, `Holiday.en.srt`,
   `Holiday.de.ass`, `Holiday.vtt`. They are shown by themselves if the film
@@ -136,7 +139,7 @@ that costs nothing.
 - Films in VP9 with more colour than half as much each way (its profiles 1 and 3).
 - VP8 and H.265 on more than one processor, and AV1 in 1920x1080 at full speed on fewer than three or
   four: see [how fast they are](../../../docs/10-video.md#how-fast-it-is).
-- DTS, which some films from discs have for sound; the upper half of HE-AAC.
+- DTS, which some films from discs have for sound.
 - Subtitles that are pictures from television (DVB, in `.ts` files); the movements and shapes
   that SubStation can draw.
 - Matroska files whose chapters say that parts of the film are played in another order: they are played
