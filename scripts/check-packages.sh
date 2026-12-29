@@ -69,8 +69,8 @@ with_apt() {
     if [ -e /usr/lib/omglang ]; then bad "nothing is left" "$(ls -R /usr/lib/omglang)"; else ok "nothing is left"; fi
 }
 
-# The same three lines in a container, whose system is another.
-IN_CONTAINER='set -e; cd /tmp; cp /work/hello.omg .; omg --version; omg hello.omg; omg --build hello.omg hello >/dev/null; ./hello'
+# The same in a container, whose system is another.
+IN_CONTAINER='cd /tmp && cp /work/hello.omg . && omg --version && omg hello.omg && omg --build hello.omg hello >/dev/null && ./hello'
 
 with_dnf() {
     try "dnf installs the .rpm in Fedora, and omg works" \
@@ -81,7 +81,7 @@ with_dnf() {
 with_makepkg() {
     try "makepkg makes the package of Arch Linux, .SRCINFO fits, and omg works" \
         docker run --rm --network host -v "$WORK:/work:ro" archlinux:latest sh -c \
-        'pacman -Sy --noconfirm --needed fakeroot debugedit binutils >/dev/null && useradd -m maker && cp -r /work/files/publish/aur /home/maker/aur &&
+        'pacman -Sy --noconfirm --needed fakeroot debugedit binutils diffutils >/dev/null && useradd -m maker && cp -r /work/files/publish/aur /home/maker/aur &&
         chown -R maker /home/maker/aur && cd /home/maker/aur && su maker -c "makepkg --printsrcinfo > made && diff made .SRCINFO && makepkg" &&
         pacman -U --noconfirm omglang-bin-*.pkg.tar* && '"$IN_CONTAINER"
 }
