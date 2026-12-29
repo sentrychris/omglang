@@ -312,6 +312,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/usercopy.omg`](kernel/usercopy.omg) | Copying between the kernel and the program that has called it, straight at the program's addresses and without a lock |
 | [`tools/os/kernel/images.omg`](kernel/images.omg) | Which files the memory of a program came from, for `/proc/N/maps` and core files |
 | [`tools/os/kernel/maps.omg`](kernel/maps.omg) | Files in the memory of programs, and memory that programs share: reading a page when it is touched, telling the file which pages have changed, taking pages back when memory is short or the file ends earlier, and the system calls for memory |
+| [`tools/os/kernel/memfile.omg`](kernel/memfile.omg) | Files in memory that have no name (`memfd_create`), their mode and owner, and seals: what programs that share one promise not to do with it any more |
 | [`tools/os/kernel/pinned.omg`](kernel/pinned.omg) | Memory that has to stay: `mlock`, `mlockall` and their opposites, how much a program may have of that, and `VmLck` in `/proc` |
 | [`tools/os/kernel/proc.omg`](kernel/proc.omg) | Programs: the ELF loader, starting (`fork` and `execve` too), ending and killing them, their descriptors, and what goes between them and the console |
 | [`tools/os/kernel/threads.omg`](kernel/threads.omg) | Threads: what they share and what each has for itself, starting one, ending one or all, and `execve` in the middle of it |
@@ -375,6 +376,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/net_cmds.omg`](kernel/net_cmds.omg) | The console's network commands, each run as a task so that the console goes on while it waits |
 | [`tools/os/kernel/linux.omg`](kernel/linux.omg) | System calls that programs of other compilers make (`brk`, `clone`, `openat`, `writev`, ...) |
 | [`tools/os/kernel/linux_rest.omg`](kernel/linux_rest.omg) | Linux calls that programs seldom make, or that have little to do here: `statx`, `close_range`, extended attributes (there are none), wishes about memory and processor time |
+| [`tools/os/kernel/linux_more.omg`](kernel/linux_more.omg) | More of those: starting a program that is open already (`execveat`), `reboot`, the kernel's log by `syslog`, an open file of another program (`pidfd_getfd`), whether two programs share something (`kcmp`), and `ioprio_set`, which is kept and has no effect |
 | [`tools/os/kernel/copying.omg`](kernel/copying.omg) | From one open file to another in one call: `sendfile`, `copy_file_range` |
 | [`tools/os/kernel/ipc.omg`](kernel/ipc.omg) | What shared memory, semaphores and messages of System V have in common: keys, numbers, owners, and `/proc/sysvipc` |
 | [`tools/os/kernel/segments.omg`](kernel/segments.omg) | Shared memory of the old kind: `shmget`, `shmat`, `shmdt`, `shmctl` |

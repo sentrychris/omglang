@@ -608,6 +608,7 @@ proc sys_fallocate(p, fd, mode, off, n) {
         alloc from := off >> 12
         alloc need := of_holes(f, from, (end + FS_BLOCK - 1) >> 12)
         if need < 0 { r := need }
+        if end > __peek64(f + OF_LEN) and (__peek64(f + OF_SEALS) & SEAL_GROW) != 0 { r := 0 - EPERM }
         loop r == 0 and need > 0 and fs_room(v) - FS_SPARE < need {
             if fs_make_room(v) == 0 { r := 0 - ENOSPC }
         }
@@ -1011,9 +1012,10 @@ proc file_stat(p, d, ustat) {
     }
     alloc r := 0
     if idx < 0 {
-        # Deleted since it was opened.
+        # Deleted since it was opened, or one that never had a name.
+        alloc made := __peek64(f + OF_MODE)
         __poke64(p + P_NAMES, -1)
-        stat_fill(p, S_IFREG | (user_owner(p) << 16), len, time_now(), 1, number_made(f))
+        stat_fill(p, made != 0 ? made : S_IFREG | (user_owner(p) << 16), len, made != 0 ? __peek64(f + OF_WHEN) : time_now(), 1, number_made(f))
         if __peek64(f + OF_KEEP) != 0 { __poke64(__peek64(p + P_BUF) + 64, __peek64(f + OF_DIRTY) * FS_BLOCK_SECTORS) }
         r := stat_give(p, ustat)
     } else {
@@ -1031,7 +1033,8 @@ alloc DIRENT_NAME      := 19
 # Returns its length, or 0 when that is more than `room`.
 proc dirent_put(p, ubuf, room, ino, next, type) {
     alloc ent := __peek64(p + P_BUF)
-    alloc size := (DIRENT_NAME + cstr_len(ent + DIRENT_NAME) + 1 + 7) & (-8)
+    alloc len := cstr_len(ent + DIRENT_NAME)
+    alloc size := (DIRENT_NAME + len + 1 + 7) & (-8)
     if size > room {
         return 0
     }
@@ -1039,10 +1042,27 @@ proc dirent_put(p, ubuf, room, ino, next, type) {
     __poke64(ent + 8, next)
     __poke16(ent + 16, size)
     __poke8(ent + 18, type)
+    if __peek64(p + P_FORM) == FORM_OLD_NAMES {
+        # The struct of the first Linux: the type is behind the name, in the last byte.
+        alloc i := 0
+        loop i < len {
+            __poke8(ent + 18 + i, __peek8(ent + DIRENT_NAME + i))
+            i += 1
+        }
+        __memset(ent + 18 + len, 0, size - 18 - len)
+        __poke8(ent + size - 1, type)
+    }
     if copy_to_user(__peek64(p + P_AS), ubuf, ent, size) == 0 {
         return 0 - EFAULT
     }
     return size
+}
+
+proc sys_getdents(p, fd, ubuf, n) {
+    __poke64(p + P_FORM, FORM_OLD_NAMES)
+    alloc r := sys_getdents64(p, fd, ubuf, n)
+    __poke64(p + P_FORM, 0)
+    return r
 }
 
 proc sys_getdents64(p, fd, ubuf, n) {
@@ -1234,7 +1254,11 @@ proc sys_fchmod(p, fd, mode) {
         fs_enter()
         alloc node := fd_node(d)
         alloc r := 0                            # nobody sees that of a deleted file
-        if node >= 0 { r := fs_chmod_entry(node, mode) }
+        if node >= 0 {
+            r := fs_chmod_entry(node, mode)
+        } elif __peek64(file + OF_MODE) != 0 {
+            r := memfile_chmod(p, file, mode)
+        }
         fs_leave()
         return r
     }
@@ -2188,6 +2212,7 @@ proc sys_fcntl(p, fd, command, arg) {
         alloc pipe := __peek64(d + FD_FILE)
         return command == 1032 ? pipe_room(pipe) : pipe_resize(p, pipe, arg & 0xFFFFFFFF)
     }
+    if command == 1033 or command == 1034 { return sys_seals(d, command == 1033, arg) }
     return 0 - EINVAL
 }
 
@@ -2363,7 +2388,12 @@ proc poll_until(p, buf, n, end_ns) {
 # === Programs ===============================================================
 
 proc sys_execve(p, frame, upath, uargv, uenv) {
-    alloc path := path_get(p, upath)
+    return exec_path(p, frame, path_get(p, upath), uargv, uenv, 0, 0)
+}
+
+# `path` is what path_get gave. A script hears that it is `called` something else, if that is not
+# 0. When it is `hidden`, its interpreter could not open it.
+proc exec_path(p, frame, path, uargv, uenv, called, hidden) {
     if path < 0 {
         return path
     }
@@ -2385,6 +2415,8 @@ proc sys_execve(p, frame, upath, uargv, uenv) {
     }
     if r >= 0 {
         __poke64(a + ARGS_ENV, r)
+        __poke64(a + ARGS_CALLED, called)
+        __poke64(a + ARGS_HIDDEN, hidden)
         r := proc_exec_any(p, frame, path, a)
     }
     args_free(a)
@@ -2436,6 +2468,7 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 57  { return proc_fork(p, frame) }
     if nr == 58  { return proc_fork_with(p, frame, 0, 1) }      # vfork
     if nr == 59  { return sys_execve(p, frame, a, b, c) }
+    if nr == 322 { return sys_execveat(p, frame, a, b, c, r10, r8) }
     if nr == 60  { return thread_exit((a & 255) << 8) }
     if nr == 61  { return sys_wait4(p, a, b, c, r10) }
     if nr == 62  { return sys_kill(p, a, b) }
