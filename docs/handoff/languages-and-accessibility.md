@@ -45,10 +45,12 @@ what the guides do not say.
   commands; the guides about the network, programming and the system; the page
   about the film player; the installer without a window; the report that "First try" writes on a stick,
   because it goes to whoever works on OMG OS; what is wrong with a Wi-Fi adapter where only its
-  driver's author can do something about it (the window says that it is English); the screen that asks for the password of an
-  encrypted disk when the computer starts (`tools/os/unlock`, which has only
-  4 MiB on the disk and so draws its few letters itself; it is not read aloud
-  either); errors inside TLS.
+  driver's author can do something about it (the window says that it is English); the
+  two menus at the start that choose between systems (they show only when somebody holds a key, and the one of the BIOS
+  has no letters but those of ASCII); errors inside TLS.
+- The screen that asks for the password of an encrypted disk speaks all languages
+  ([how](../../tools/os/crypt/README.md#the-parts)), but nothing reads it aloud, and no Braille display works there. Letters
+  of a typed password that Inter does not have, such as Hebrew ones, are boxes when somebody has them shown.
 - Bluetooth displays, and those with a protocol of their own. Braille displays
   on USB that speak HID work on Linux and on OMG OS, at the login screen too; `tests/os-system.sh`
   plugs an imitated one into QEMU.

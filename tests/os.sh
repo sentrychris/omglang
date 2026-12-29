@@ -872,6 +872,10 @@ for os_p in unlock/unlock crypt/disk; do
     assert_eq "tools/os/$os_p.omg builds" "0" \
         "$("$OMG_NATIVE" --build "tools/os/$os_p.omg" "$OS_W/$(basename "$os_p")" >/dev/null 2>&1; echo $?)"
 done
+# The screen that asks, in every language: its letters are put in place when the system is built.
+"$OMG_NATIVE" tools/os/unlock/make_texts.omg "$OS_W/texts" 2>&1
+assert_contains "everything that asks for the password is there in every language, and fits" "PASS [texts of unlock]" \
+    "$("$OMG_NATIVE" tests/crypt/texts_test.omg "$OS_W/texts" 2>&1 | tail -n 25)"
 assert_contains "omg-disk is for OMG OS only" "for a computer that runs OMG OS" "$("$OS_W/disk" 2>&1)"
 
 # Linux's own program for such disks, where it is installed. It works on a file here.

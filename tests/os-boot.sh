@@ -4065,12 +4065,24 @@ osb_password() {
     osb_type "$2"
 }
 
-# The programs that both parts need, in $osb_d.
+# The programs that both parts need, in $osb_d, and in $osb_asks what goes with a system to
+# ask for the password.
 osb_crypt_tools() {
     osb_d="$OSB_W/$1"
     mkdir -p "$osb_d"
     "$OMG_NATIVE" --build tools/os/unlock/unlock.omg "$osb_d/unlock"
     "$OMG_NATIVE" --build tests/fixtures/os/locked.omg "$osb_d/locked"
+    "$OMG_NATIVE" --build tests/crypt/texts_test.omg "$osb_d/texts_test"
+    "$OMG_NATIVE" tools/os/unlock/make_texts.omg "$osb_d/texts"
+    osb_asks=(--asks "$osb_d/unlock=bin/init" --asks tools/draw/fonts/Inter-Regular.ttf=usr/share/fonts/Inter-Regular.ttf)
+    local code
+    for code in "$osb_d"/texts/*; do osb_asks+=(--asks "$code=usr/share/unlock/${code##*/}"); done
+}
+
+# osb_card <name> <language> <keyboard>: is the question on the screen, in this language?
+osb_card() {
+    osb_picture "$1"
+    "$osb_d/texts_test" "$osb_d/texts" on "$OSB_W/$1.ppm" "$2" "$3" 2>&1
 }
 
 # A whole system with /bin/init and services on an encrypted disk: a new password, an
@@ -4080,11 +4092,10 @@ osb_part_cryptupdate() {
     osb_crypt_tools cryptupdate > /dev/null
     local d="$osb_d/whole.img" res="$OSB_W/crypt-update.res"
     osb_updaters "$osb_d/up"
-    local asks=(--asks "$osb_d/unlock=bin/init" --asks tools/draw/fonts/Inter-Regular.ttf=usr/share/fonts/Inter-Regular.ttf)
     osb_build=$({
-        osb_system one 1800000000 ticks --add "$OSB_U/disk=bin/omg-disk" "${asks[@]}"
+        osb_system one 1800000000 ticks --add "$OSB_U/disk=bin/omg-disk" "${osb_asks[@]}"
         osb_system bare 1800000050 ticks
-        osb_system new 1800000100 ticks --add "$OSB_U/install=bin/omg-install" "${asks[@]}"
+        osb_system new 1800000100 ticks --add "$OSB_U/install=bin/omg-install" "${osb_asks[@]}"
         "$osb_d/locked" install "$OSB_U/one.img" "$d" "first word"
         "$osb_d/locked" put "$d" "first word" "$OSB_U/bare.update" bare.update
         "$osb_d/locked" put "$d" "first word" "$OSB_U/new.update" new.update
@@ -4101,11 +4112,16 @@ osb_part_cryptupdate() {
         osb_wait 'What is the new password' 2 && osb_type "second words"
         osb_wait 'Once more:' && osb_type "second words"
         osb_seen "the password is changed" '^\[TERM\] The password is changed'
+        osb_expect "so is the language" "omg-disk --language ar" '^\[TERM\] When the computer starts, it asks for the password in '
         osb_expect "an update that cannot ask for it is refused" "omg-update bare.update" '^\[TERM\] omg-update: this disk is encrypted, and the update has'
         osb_expect "one that can is installed" "omg-update new.update &" "$osb_updated"
         osb_type "reboot"
         osb_comes "the new system is on trial" '^\[OMG-OS\] This is system 2, on trial for 300 seconds'
-        osb_password 2 "first word"
+        osb_until 'unlock: asking for the password' 2
+        osb_build=$(osb_card crypt-ar ar German)
+        [ "$osb_build" = "it is there" ] && printf 'ok\t' || printf 'no\t'
+        echo "which is Arabic now: $osb_build"
+        osb_type "first word"
         osb_comes "the old password does not count any more" 'unlock: that is not the password'
         osb_type "second words"
         osb_comes "the new one does, and the new system stays" '^\[OMG-OS\] The new system works'
@@ -4136,7 +4152,7 @@ osb_part_cryptupdate() {
         echo "while init runs, the kernel's terminal takes no commands"
         osb_stop
     } > "$res"
-    osb_report crypt-update 12
+    osb_report crypt-update 14
     assert_contains "nothing is wrong with its files" "0 problems" "$("$osb_d/locked" check "$d" "second words" 2>&1)"
     assert_eq "and what is in front of them is there twice again" "LUKS SKUL" \
         "$(dd if="$d" bs=512 skip=198656 count=1 status=none | head -c 4) $(dd if="$d" bs=512 skip=198688 count=1 status=none | head -c 4)"
@@ -4161,8 +4177,7 @@ osb_build=$({
     printf 'kept in a safe\n' > "$osb_d/inside.txt"
     mcopy -i "$osb_d/fat.img" "$osb_d/inside.txt" ::
     "$osb_d/locked" wrap "$osb_d/fat.img" "$osb_d/second.img" "other" > "$osb_d/key"
-    "$OSB_W/build_os" --size 32 --add "$osb_d/ucrypt=bin/ucrypt" --add "$osb_d/key=usr/key" --asks "$osb_d/unlock=bin/init" \
-        --asks tools/draw/fonts/Inter-Regular.ttf=usr/share/fonts/Inter-Regular.ttf "$osb_d/from"
+    "$OSB_W/build_os" --size 32 --add "$osb_d/ucrypt=bin/ucrypt" --add "$osb_d/key=usr/key" "${osb_asks[@]}" "$osb_d/from"
     "$osb_d/locked" install "$osb_d/from.img" "$osb_d/disk.img" "Zebra 42 yy"
 } 2>&1)
 assert_contains "a system is put on an encrypted disk" "0 problems" "$("$osb_d/locked" check "$osb_d/disk.img" "Zebra 42 yy" 2>&1)$osb_build"
@@ -4179,6 +4194,7 @@ osb_start crypt "$osb_d/disk.img" -M q35 -m 256M -cpu qemu64 -smp 2 "${osb_full[
     -drive "if=none,id=second,format=raw,file=$osb_d/second.img" -device ide-hd,drive=second,bus=ide.1
 osb_wait '^\[TERM\] unlock: asking for the password of sda3'
 assert_eq "it asks for the password" "0" "$?"
+assert_eq "in the language of the installation" "it is there" "$(osb_card crypt-de de German)"
 osb_type "Yebra 42"
 osb_wait '^\[TERM\] unlock: that is not the password'
 assert_eq "and not every one will do" "0" "$?"

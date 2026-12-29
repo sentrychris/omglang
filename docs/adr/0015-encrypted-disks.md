@@ -41,7 +41,8 @@ it and is tried with it. An update without one is refused on such a disk.
 
 **It types like the desktop.** The keyboard is noted in the header, where
 anybody can read it, and the layouts are those of the window server. A
-password that this keyboard cannot write is refused when it is chosen.
+password that this keyboard cannot write is refused when it is chosen. The
+language in which the screen asks is noted there too.
 
 ## What it protects from, and what not
 

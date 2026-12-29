@@ -128,6 +128,16 @@ echo "\$USER \$*" >> "$LG/service/sticks"
 cat > /dev/null
 EOF
 
+# The disk of this system is encrypted. Of one that is not, it says nothing (the guest below).
+for name in service guest; do
+    mkdir -p "$LG/$name/bin" "$LG/$name/root/proc"
+    lg_wrapper "$LG/$name" omg-disk <<EOF
+echo "\$*" >> "$LG/$name/disk"
+EOF
+done
+echo "crypt0 sda3 32768 409600" > "$LG/service/root/proc/crypt"
+: > "$LG/guest/root/proc/crypt"
+
 # --- a system from a stick, for a try (tools/os/stick) ---
 
 mkdir -p "$LG/guest/bin" "$LG/guest/root/proc"
@@ -218,8 +228,10 @@ assert_eq "and the files of Windows and Linux on the computer's own disks" \
 7 of them closed again' "$("$LG/bin/users_test" disks 2>&1)"
 assert_eq "it finds the sticks that are plugged in" '[/media/MY STICK, /media/back\slash, /media/LARGE]' "$("$LG/bin/users_test" sticks 2>&1)"
 lg_same service "the service does what it may do, and nothing else"
-assert_eq "and writes the files that it was asked to" "$(printf 'address 10.0.0.5/24\nlayout = "fr"\nlayout = "fr"')" \
+assert_eq "and writes the files that it was asked to" "$(printf 'address 10.0.0.5/24\nlayout = "fr"\nlanguage = ""\nlayout = "fr"')" \
     "$(cd "$LG/service/root" && cat etc/network etc/login/omg/desktop.toml home/ada/.config/omg/desktop.toml)"
+assert_eq "what asks for the password of the disk is told the language, once for each" "--language ar
+--language en" "$(cat "$LG/service/disk" "$LG/guest/disk" 2>/dev/null)"
 assert_eq "somebody restarts the computer" '{"do":"reboot"}' "$(cat "$LG/service/init" 2>&1)"
 assert_eq "and the firmware starts Windows then, once" "07 00 00 00 01 00" \
     "$(od -An -tx1 "$LG/service/root/sys/firmware/efi/efivars/BootNext-8be4df61-93ca-11d2-aa0d-00e098032b8c" | sed 's/^ *//')"
