@@ -64,6 +64,7 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/toml`](toml.md) | Settings that people write by hand (TOML 1.0). |
 | [`std/url`](url.md) | Addresses of the web, taken apart and put together. |
 | [`std/crypto`](crypto.md) | Checksums, and proof that a message is from somebody who knows a secret. |
+| [`std/html`](html.md) | HTML, read as a browser reads it. |
 
 ## Windows
 
