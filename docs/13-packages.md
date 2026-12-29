@@ -129,7 +129,7 @@ A package can bring more than programs, in a directory `share/`:
 | -------------- | ----------------- |
 | `share/shapes/...` | data of the program; it finds them from `executable_path()`, in `../share/shapes` |
 | `share/applications/shapes.desktop` | so that the desktop shows the program. `Exec=shapes %f` is written with the whole path when it is installed |
-| `share/icons/...`, `share/man/...` | files that are called like the package or one of its programs |
+| `share/icons/...`, `share/man/...` | files that are called like the package or one of its programs. A PNG in `share/icons/hicolor/128x128/apps/` is also what people see before they install it |
 
 `omg-pkg` keeps a list of what it put where. It never replaces a file
 that something else put there. When you changed an installed file, an
@@ -193,6 +193,16 @@ omg-pkg withdraw ~/omg-source shapes 1.2.0 "loses files"
 
 while projects whose `omg.lock` names it still do.
 
+`publish` also takes the picture of the program out of the package, for
+the [window](../tools/apps/software/README.md) in which people choose. It
+is a file in `icons/`, called by its SHA-256, and the signed list says
+which one belongs to which package. It has to be a PNG in `share/icons/`
+with at most 512 pixels on each side and 64 KB; of several, the smallest
+with 96 pixels or more is taken. If your source is from before `omg-pkg`
+did this, publish the same version once more, and it gets its picture.
+The window fetches the pictures of all programs of a source, so the
+source does not learn at which ones somebody looks.
+
 ### Keys
 
 `source new` makes a pair of keys. The public one is `key.pub` in the
@@ -224,7 +234,7 @@ sha256sum packages/*.tar.gz                # and compare with packages.toml
 
 | Somebody who | can | cannot |
 | ------------ | --- | ------ |
-| controls the connection or the web server | keep you from getting anything, or hold back a newer list; `omg-pkg source list` shows of when yours is | change a package or the list, or go back to a list that is older than the last one you saw |
+| controls the connection or the web server | keep you from getting anything, or hold back a newer list; `omg-pkg source list` shows of when yours is | change a package, a picture or the list, or go back to a list that is older than the last one you saw |
 | runs another source that you know | offer a package of the same name; then you are asked which one you mean | slip it into a project that uses yours, or bring a new version of a program that came from yours |
 | wrote a package | run anything once you run the program or import the module | do anything while it is fetched, unpacked, built or installed, or get a file into a program that only root can read, when root installs it for everybody |
 | has the secret key | everything | change what is in your `omg.lock`: the hashes there are checked, too |
