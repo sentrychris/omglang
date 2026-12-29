@@ -272,7 +272,14 @@ Bool against an Int and raises TypeError.
 - **Nullish coalescing (`a ?? b`)**: evaluates `a` once; if `a == none`,
   evaluates and returns `b`, otherwise returns `a` without evaluating `b`.
   Only `none` triggers the fallback (`false`, `0`, `0.0`, `""`, `[]`,
-  and `{}` are all kept).
+  and `{}` are all kept). **What is not there counts as `none`** when the
+  last step of `a` is `[key]` or `.name`: a key or field that a dict or an
+  object does not have, an index outside a list, a byte list or a text
+  (`d["port"] ?? 8080`, `opts.color ?? "red"`, `args[1] ?? "."`,
+  `counts[w] := (counts[w] ?? 0) + 1`). Everything else is an error as
+  before: a missing step further left (`d.x.y ?? 0` without `d.x`), an error
+  while the key is worked out, `none["x"] ?? 0`, `xs["a"] ?? 0`. In
+  `a ?? b ?? c`, however it is bracketed, all but the last may be missing.
 - **Pipe (`x |> f`, `x |> f(a, b)`)**: feeds `x` as the first argument
   to the right-hand callable. `x |> f` calls `f(x)`, and `x |> f(a, b)`
   calls `f(x, a, b)`. Works with top-level procs, builtins (`"hi" |>
@@ -375,7 +382,8 @@ Bool against an Int and raises TypeError.
   empty value of the same kind.
 - Strings cannot be assigned into (`s[0] := "z"` is a TypeError).
 - Dicts: `d["k"]` and `d.k` are the same. A missing key raises
-  KeyError; test with `has_key(d, "k")`. A non-string index is turned
+  KeyError; test with `has_key(d, "k")`, or give another value for it with
+  `d["k"] ?? 0`. A non-string index is turned
   into text: `d[1]` is `d["1"]`. Remove a key in place with
   `dict_delete(d, "k")`.
 

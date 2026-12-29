@@ -183,6 +183,8 @@ emit 9.0 ** 0.5                    # 3.0
 # Ternary conditional (`?:`) & nullish coalescing (`??`)
 alloc label := score >= 70 ? "pass" : "retry"
 alloc port := configured_port ?? 8080   # only `none` triggers fallback (`0`, `false`, `""` kept)
+alloc color := options.color ?? "red"   # also when options has no such key
+alloc folder := args[1] ?? "."          # or the list is too short
 
 # Pipe operator (`|>`): feeds the left value as the first argument on the right
 proc dbl(x) { return x * 2 }
@@ -192,7 +194,10 @@ emit ["a", "b", "c"] |> list_join("-")  # a-b-c
 ```
 
 `??` short-circuits (its right-hand side is evaluated only when the left
-is `none`). `|>` works with procs, builtins, static module calls
+is `none`). A key, a field or an item that is not there counts as `none`, so
+counting is `counts[word] := (counts[word] ?? 0) + 1`. That is only so for the
+last step: `options.window.width ?? 80` raises a KeyError when there is no
+`window`; `(options.window ?? {}).width ?? 80` does not. `|>` works with procs, builtins, static module calls
 (`data |> json.pretty(2)`), closures, anonymous procs, classes, and
 callable objects.
 

@@ -337,6 +337,9 @@ them under "Adding a new builtin".
 You did `dict["foo"]` (or `dict.foo`) on a dict that doesn't have that key. For an
 object it is `KeyError: Shape has no field or method 'foo'`.
 
+When it is all right that the key is missing, say what to take then:
+`dict["foo"] ?? 0`. Only the last step may be missing.
+
 If this happens during *code generation* (`omg --build` or `--emit-c`
 errors out with this), it usually means the back end doesn't recognize
 an instruction or builtin in the bytecode. Run `--disasm` to see what's
