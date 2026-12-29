@@ -713,6 +713,10 @@ OMG ships 21 zero-dependency pure-OMG standard library modules:
   output).
 - `current_dir`: directory `omg` was started from.
 
+An imported file can have a variable, import, class or proc with one of these
+names at its top level. It is its own then; the program and its other files still
+have theirs. In the file that is run, `alloc args := ...` is what all files see.
+
 ## Builtins
 
 Always available, no import. Calls to them compile
