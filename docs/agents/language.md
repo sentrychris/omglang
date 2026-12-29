@@ -470,8 +470,10 @@ class Dog { proc speak(times: Int): String { return "woof" + times } }
   is one. `b[i] | b[i + 1] << 8 | ...` is one load then, and
   `b[i] := v & 255`, `b[i + 1] := v >> 8 & 255`, ... one store.
 - `omg --check` finds lines that cannot be right without running them,
-  also where no types are written (`length(5)`, `"-" * 20`). It says
-  nothing when it does not know.
+  also where no types are written: it follows values through the whole program,
+  so it knows a misspelt field, a key that nothing puts into a dict, and a proc
+  that gets too few arguments through a variable. It says nothing when it does
+  not know, and nothing about a proc that nothing calls.
 - The fields of a class cannot have a type, names in
   `alloc [a, b] := ...`, `for` and `except` neither. Raw mode has no
   types.
