@@ -621,10 +621,10 @@ text/html,application/xhtml+xml,image/webp,*/*;q=0.8 | gzip, deflate" \
         "$(tr -d '\r' < tests/browser/want/js-heard.txt)" "$(br_page tests/browser/pages/js/heard.html)"
     assert_eq "what the observers of sizes and views can be given and say, and when, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-sights.txt)" \
-        "$(br_page --wait 9000 --page-only --size 1280x720 tests/browser/pages/js/sights.html)"
+        "$(br_page --page-only --size 1280x720 tests/browser/pages/js/sights.html)"
     assert_eq "what they see of six pages that change and scroll at random, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-views.txt)" \
-        "$(br_page --wait 9000 --page-only --size 1280x720 tests/browser/pages/js/views.html)"
+        "$(br_page --page-only --size 1280x720 tests/browser/pages/js/views.html)"
     assert_eq "each kind of event: what it carries and what it can be made with, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-kinds.txt)" "$(br_page tests/browser/pages/js/kinds.html)"
     assert_eq "events that are sent twice, stopped, cancelled, and window.event, as in Chromium" \
