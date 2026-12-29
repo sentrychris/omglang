@@ -1,0 +1,465 @@
+;;;omg
+
+# tests/foreign/ntfs_test.omg
+#
+# Changes an NTFS at random, and looks after every few changes whether all is as it should be:
+# the names, times and contents that a reader finds, and the disk itself (ntfs_check.omg).
+#
+#     ntfs_test random DISK SEED ROUNDS     on a file with an NTFS, which is changed
+#     ntfs_test hurt DISK SEED ROUNDS       changes it ROUNDS times, each time with other bytes in it damaged
+#     ntfs_test check DISK                  what is wrong with one
+#     ntfs_test tree DISK                   every file with its size and a sum of its contents
+#     ntfs_test same DISK PATH DIR          whether what is at PATH on it is as in an ordinary directory
+#     ntfs_test chkdsk DISK                 what Windows' chkdsk has written there about its last repair:
+#                                           more than it says to whoever has started it
+#
+# DISK can also be the image of a whole disk with one partition, as Windows attaches them (.vhd).
+
+import "../../tools/os/foreign/disk.omg" as disk
+import "../../tools/os/foreign/ntfs.omg" as ntfs
+import "../../tools/os/foreign/ntfs_write.omg" as writing
+import "ntfs_check.omg" as check
+import "std/list" as lists
+
+alloc EVERY := 50
+alloc OWN := ["System Volume Information", "$RECYCLE.BIN"]     # what Windows keeps for itself
+
+proc opened(path, to_write) {
+    alloc size := disk.size_of(path)
+    alloc d := to_write ? disk.open_both(file_open(path, "rb"), file_open(path, "rb+"), size) : disk.open_file(path)
+    alloc b := d.read(0, 512)
+    return b[3:7] == string_bytes("NTFS") ? d : disk.part_of(d, disk.u32(b, 446 + 8) * 512, disk.u32(b, 446 + 12) * 512)
+}
+
+# --- numbers that look random ----------------------------------------------------------------
+
+alloc dice := {n: 1}
+proc roll(n) {
+    dice.n := (dice.n * 1_103_515_245 + 12345) & 0x7FFF_FFFF
+    return (dice.n >> 8) % n
+}
+proc some_bytes(n) {
+    alloc b := bytes_repeat(0, n)
+    if roll(4) == 0 { return b }
+    alloc [a, c] := [roll(251) + 1, roll(255)]
+    for i in 0..n { b[i] := (i * a + c + (i >> 8)) & 255 }
+    return b
+}
+
+alloc LETTERS := ["a", "b", "C", "D", "e", "é", "ß", "Ω", "я", "字", "😀", " x", "-", "_1", "2", ".t"]
+proc some_name() {
+    alloc out := ""
+    alloc n := roll(10) == 0 ? 60 + roll(60) : 1 + roll(8)
+    for i in 0..n { out += LETTERS[roll(length(LETTERS))] }
+    return out + ["", ".txt", ".c", "z"][roll(4)]
+}
+proc some_size() {
+    return [0, roll(20), roll(700), roll(5000), roll(70_000), roll(400_000)][roll(6)]
+}
+
+# --- what should be there -------------------------------------------------------------------------
+
+# What a change gives: {fault, value}. Everything but a refusal is a mistake, and ends the test.
+proc asked(act) {
+    try { return {fault: 0, value: act()} } except e {
+        alloc n := disk.refused(e)
+        if n == 0 or n == 5 { panic(e) }
+        return {fault: n, value: none}
+    }
+}
+proc expect(got, want, what) {
+    if got.fault != want { panic(f"{what}: {got.fault} instead of {want}") }
+    return f"{what} ({want})"
+}
+proc folded(fs, name) { return [fs.up[c] for c in writing.wide(name)] }
+
+# The files as they should be: {nr, kind, data, names: {name: node}, open}. A file with two names
+# is there twice, and `gone` is one without a name that is still open.
+class World {
+    proc init(fs) {
+        self.fs := fs
+        self.nodes := {}
+        self.root := self._read(fs.root, "dir")
+        self.held := []
+        self.full := 0
+    }
+    proc _read(nr, kind) {
+        if nr in self.nodes { return self.nodes[nr] }
+        alloc node := {nr: nr, kind: kind, data: none, names: {}}
+        self.nodes[nr] := node
+        alloc i := self.fs.info(nr)
+        node.kind := i.kind
+        if i.kind == "dir" { for [name, child, k] in self.fs.list(nr) { node.names[name] := self._read(child, k) } }
+        if i.size > 20_000_000 { node.kind := "odd" }
+        if node.kind == "file" { try { node.data := self.fs.read(nr, 0, i.size) } except e { node.kind := "odd" } }
+        return node
+    }
+
+    # All directories, or all else as [directory, name].
+    proc dirs() {
+        alloc [out, i] := [[self.root], 0]
+        loop i < length(out) {
+            for name, n in out[i].names { if n.kind == "dir" and not (i == 0 and name in OWN) { append(out, n) } }
+            i += 1
+        }
+        return out
+    }
+    proc things(kind) {
+        alloc out := []
+        for d in self.dirs() { for name, n in d.names { if (kind == "" or n.kind == kind) and not (d.nr == self.root.nr and name in OWN) { append(out, [d, name]) } } }
+        return out
+    }
+    proc one_of(list) { return list[roll(length(list))] }
+    # A name in d that Windows would take for this one, or none.
+    proc twin(d, name) {
+        alloc f := folded(self.fs, name)
+        for n in dict_keys(d.names) { if folded(self.fs, n) == f { return n } }
+        return none
+    }
+    proc is_below(d, top) {
+        if d.nr == top.nr { return true }
+        for name, n in top.names { if n.kind == "dir" and self.is_below(d, n) { return true } }
+        return false
+    }
+
+    # One change. Gives what it was, for whoever looks for a mistake.
+    proc turn() {
+        alloc [fs, what] := [self.fs, roll(100)]
+        alloc d := self.one_of(self.dirs())
+        alloc files := self.things("file")
+        if what < 30 {
+            alloc [name, is_dir] := [some_name(), what < 5]
+            alloc got := asked(proc() { return fs.make(d.nr, name, is_dir) })
+            if self.twin(d, name) != none { return expect(got, 17, f"make {name}") }
+            if got.fault == 28 { return self._is_full("make") }
+            expect(got, 0, f"make {name}")
+            alloc node := {nr: got.value, kind: is_dir ? "dir" : "file", data: is_dir ? none : to_bytes([]), names: {}}
+            d.names[name] := node
+            self.nodes[node.nr] := node
+            return is_dir ? f"make directory {name}" : f"make {name} in {d.nr & 0xFFFFFF}, " + self.write(node, 0, some_bytes(some_size()))
+        }
+        if what < 35 and length(files) > 0 {
+            # Many small ones, one after the other, and most of them go again.
+            alloc [n, new] := [20 + roll(150), []]
+            for i in 0..n {
+                alloc name := f"file {roll(2) == 0 ? "number " : ""}{i} {roll(1000)}.txt"
+                if self.twin(d, name) != none { continue }
+                alloc got := asked(proc() { return fs.make(d.nr, name, false) })
+                if got.fault == 28 { return self._is_full("many") }
+                expect(got, 0, f"make {name}")
+                alloc node := {nr: got.value, kind: "file", data: to_bytes([]), names: {}}
+                d.names[name] := node
+                self.nodes[node.nr] := node
+                append(new, name)
+            }
+            alloc keep := roll(3)
+            for name in new { if roll(3) > keep { self._remove(d, name) } }
+            return f"{n} files in {d.nr & 0xFFFFFF}"
+        }
+        if what < 50 and length(files) > 0 {
+            alloc [where, name] := self.one_of(files)
+            alloc node := where.names[name]
+            alloc at := [0, length(node.data), roll(length(node.data) + 1), length(node.data) + roll(200_000)][roll(4)]
+            return f"{name}: " + self.write(node, at, some_bytes(some_size()))
+        }
+        if what < 60 and length(files) > 0 {
+            alloc [where, name] := self.one_of(files)
+            alloc node := where.names[name]
+            alloc size := [0, some_size(), roll(length(node.data) + 1), length(node.data) + roll(300_000)][roll(4)]
+            alloc got := asked(proc() { return fs.cut(node.nr, size) })
+            if got.fault == 28 { return self._is_full("cut") }
+            expect(got, 0, f"cut {name}")
+            node.mtime := none
+            node.data := size <= length(node.data) ? node.data[:size] : node.data + bytes_repeat(0, size - length(node.data))
+            return f"cut {name} to {size}"
+        }
+        if what < 78 {
+            alloc all := self.things("")
+            if length(all) == 0 { return "nothing" }
+            alloc [where, name] := self.one_of(all)
+            return self._remove(where, name)
+        }
+        if what < 92 {
+            alloc all := self.things("")
+            if length(all) == 0 { return "nothing" }
+            alloc [where, name] := self.one_of(all)
+            alloc others := dict_keys(d.names)
+            alloc to := [some_name(), length(others) > 0 ? self.one_of(others) : some_name(), name, _other_case(name)][roll(4)]
+            if roll(3) == 0 { d := where }
+            return self._rename(where, name, d, to, roll(4) == 0)
+        }
+        if what < 95 and length(files) > 0 {
+            alloc [where, name] := self.one_of(files)
+            alloc node := where.names[name]
+            alloc t := (1_000_000_000 + roll(1 << 30)) * 1_000_000_000 + roll(1000) * 100
+            expect(asked(proc() { return fs.set(node.nr, t, none, none) }), 0, f"time of {name}")
+            node.mtime := t
+            return f"time of {name}"
+        }
+        if length(self.held) > 0 and roll(2) == 0 {
+            alloc node := list_pop(self.held, roll(length(self.held)))
+            if fs.read(node.nr, 0, length(node.data) + 1) != node.data { panic("a file that was open is different") }
+            expect(asked(proc() { return fs.release(node.nr) }), 0, "close")
+            return f"close {node.nr & 0xFFFFFF}"
+        }
+        if length(files) == 0 { return "nothing" }
+        alloc [where, name] := self.one_of(files)
+        fs.hold(where.names[name].nr)
+        append(self.held, where.names[name])
+        return f"open {name}"
+    }
+
+    proc _is_full(what) {
+        self.full += 1
+        return f"{what}: the disk is full"
+    }
+    proc write(node, at, b) {
+        alloc got := asked(proc() { return self.fs.write(node.nr, at, b) })
+        if got.fault == 28 { return self._is_full("write") }
+        expect(got, 0, "write")
+        if length(b) > 0 {
+            alloc size := at + length(b) > length(node.data) ? at + length(b) : length(node.data)
+            alloc now := node.data + bytes_repeat(0, size - length(node.data))
+            bytes_copy(b, 0, now, at, length(b))
+            node.data := now
+            node.mtime := none
+        }
+        return f"write {length(b)} at {at}"
+    }
+    proc _remove(d, name) {
+        alloc node := d.names[name]
+        alloc got := asked(proc() { return self.fs.remove(d.nr, name, node.kind == "dir") })
+        if node.kind == "dir" and length(node.names) > 0 { return expect(got, 39, f"remove {name}") }
+        expect(got, 0, f"remove {name}")
+        dict_delete(d.names, name)
+        return f"remove {name} of {d.nr & 0xFFFFFF}"
+    }
+    proc _rename(d, name, to, new, keep) {
+        alloc node := d.names[name]
+        alloc got := asked(proc() { return self.fs.rename(d.nr, name, to.nr, new, keep) })
+        alloc text := f"{name} to {new} from {d.nr & 0xFFFFFF} to {to.nr & 0xFFFFFF}"
+        alloc there := new in to.names ? to.names[new] : none
+        if d.nr == to.nr and name == new { return expect(got, 0, text) }
+        if there != none and keep { return expect(got, 17, text) }
+        alloc twin := self.twin(to, new)
+        if there == none and twin != none and not (d.nr == to.nr and twin == name) { return expect(got, 17, text) }
+        if node.kind == "dir" and d.nr != to.nr and self.is_below(to, node) { return expect(got, 22, text) }
+        if there != none and there.nr != node.nr {
+            if node.kind == "dir" and there.kind != "dir" { return expect(got, 20, text) }
+            if node.kind != "dir" and there.kind == "dir" { return expect(got, 21, text) }
+            if there.kind == "dir" and length(there.names) > 0 { return expect(got, 39, text) }
+        }
+        if got.fault == 28 { return self._is_full("rename") }
+        expect(got, 0, text)
+        dict_delete(d.names, name)
+        to.names[new] := node
+        return text
+    }
+
+    # Whether a reader finds the same, from its topmost directory on.
+    proc compare(fs, node, path) {
+        if node.kind == "odd" { return none }
+        if node.kind == "file" {
+            alloc i := fs.info(node.nr)
+            if i.size != length(node.data) { panic(f"{path} has {i.size} bytes, and should have {length(node.data)}") }
+            if fs.read(node.nr, 0, i.size) != node.data { panic(f"{path} has something else in it") }
+            if "mtime" in node and node.mtime != none and node.mtime != i.mtime { panic(f"{path} has another time") }
+        }
+        if node.kind != "dir" { return none }
+        alloc there := fs.list(node.nr)
+        if length(there) != length(node.names) { panic(f"{path} has {length(there)} names, and should have {length(node.names)}") }
+        for [name, nr, kind] in there {
+            if not (name in node.names) { panic(f"{path} has {name}") }
+            if node.names[name].nr != nr { panic(f"{path}{name} is file {nr}, and should be {node.names[name].nr}") }
+            if fs.look(node.nr, name) != nr { panic(f"{path}{name} is not found") }
+            self.compare(fs, node.names[name], f"{path}{name}/")
+        }
+        return none
+    }
+}
+proc _other_case(name) {
+    alloc out := ""
+    for c in name { out += c == "a" ? "A" : (c == "C" ? "c" : (c == "é" ? "É" : c)) }
+    return out
+}
+
+proc random(path, seed, rounds) {
+    dice.n := seed * 7919 + 1
+    alloc fs := writing.open(opened(path, true))
+    if fs.why_not() != none { panic(f"it cannot be changed: {fs.why_not()}") }
+    alloc before := check.open(opened(path, false), none)
+    if length(before.all()) > 0 { panic(before.wrong[0]) }
+    alloc world := World(fs)
+    alloc log := []
+    for i in 0..rounds {
+        try {
+            append(log, world.turn())
+            if i % EVERY == EVERY - 1 or i == rounds - 1 {
+                if i == rounds - 1 { for node in world.held { fs.release(node.nr) } }
+                fs.keep()
+                world.compare(fs, world.root, "/")
+                if i == rounds - 1 or length(world.held) == 0 {
+                    fs.settle()
+                    alloc wrong := check.look(opened(path, false), before.found)
+                    if length(wrong) > 0 { panic(list_join(wrong, "\n    ")) }
+                }
+                world.compare(ntfs.open(opened(path, false)), world.root, "/")
+            }
+        } except e {
+            emit f"seed {seed}, change {i}: {e}"
+            for l in log[-EVERY:] { emit f"    {l}" }
+            exit(1)
+        }
+    }
+    emit f"{rounds} changes: {length(world.dirs())} directories, {length(world.things("file"))} files, {world.full} times full"
+    return none
+}
+
+# --- damaged disks --------------------------------------------------------------------------------
+
+alloc WORDS := ["damaged: ", "not supported: ", "not here: ", "encrypted: ", "refused: "]
+proc is_ours(e) {
+    if str_find(e, "RuntimeError: ") != 0 { return false }
+    for w in WORDS { if str_find(e, w) == 14 { return true } }
+    return false
+}
+
+# Somebody who uses such a disk: whatever can be done with it is done, and what cannot gives an error.
+class User {
+    alloc done := 0
+    alloc errors := 0
+    proc init() { self.strange := {} }
+    proc attempt(act) {
+        try {
+            act()
+            self.done += 1
+        } except e {
+            self.errors += 1
+            if not is_ours(e) { self.strange[f"{e}"] := true }
+        }
+        return none
+    }
+    # A directory that can be reached, and a name in it, or none.
+    proc _some(fs) {
+        alloc [nr, found] := [fs.root, none]
+        for i in 0..1 + roll(4) {
+            alloc all := fs.list(nr)
+            if length(all) == 0 { break }
+            found := [nr, *all[roll(length(all))]]
+            if found[3] != "dir" { break }
+            nr := found[2]
+        }
+        return found
+    }
+    proc change(fs) {
+        alloc one := self._some(fs)
+        if one == none { return none }
+        alloc [dir, name, nr, kind] := one
+        alloc what := roll(8)
+        if what < 2 {
+            alloc new := fs.make(dir, some_name(), what == 0)
+            if what == 1 { fs.write(new, 0, some_bytes(some_size())) }
+        }
+        if what == 2 and kind == "file" { fs.write(nr, roll(100_000), some_bytes(some_size())) }
+        if what == 3 and kind == "file" { fs.cut(nr, some_size()) }
+        if what == 4 or what == 5 { fs.remove(dir, name, kind == "dir") }
+        if what == 6 { fs.rename(dir, name, self._some(fs)[0], some_name(), false) }
+        if what == 7 { for i in 0..60 { fs.make(dir, f"one of many {i} {roll(1000)}", false) } }
+        return none
+    }
+}
+
+proc hurt(path, seed, rounds) {
+    dice.n := seed * 7919 + 1
+    alloc whole := file_read(file_open(path, "rb"))
+    alloc size := length(whole)
+    # Where there is something, and mostly where it says what files there are.
+    alloc [full, records] := [[], []]
+    for k in 0..size // 64 {
+        alloc at := k * 64
+        if disk.u32(whole, at) != 0 or disk.u32(whole, at + 32) != 0 { append(full, at) }
+        if k % 16 == 0 and at + 1024 <= size and whole[at:at + 4] in [string_bytes("FILE"), string_bytes("INDX")] { append(records, at) }
+    }
+    alloc [user, worst, put_back] := [User(), 0, proc(one) { return bytes_copy(one[1], 0, whole, one[0], length(one[1])) }]
+    for t in 0..rounds {
+        alloc before := []
+        alloc put := proc(at, b) {
+            append(before, [at, whole[at:at + length(b)]])
+            return bytes_copy(b, 0, whole, at, length(b))
+        }
+        for k in 0..1 + roll(12) {
+            alloc at := roll(4) == 0 ? full[roll(length(full))] + roll(64) : records[roll(length(records))] + roll(1024)
+            put(at, to_bytes([[roll(256), whole[at] ^ (1 << roll(8)), 255, 0][roll(4)]]))
+        }
+        alloc began := time_ms()
+        user.attempt(proc() {
+            alloc d := disk.Disk(proc(at, n) { return whole[at:at + n] }, size)
+            d.put := put
+            alloc fs := writing.open(d)
+            if fs.why_not() != none { return none }
+            for i in 0..20 { user.attempt(proc() { return user.change(fs) }) }
+            fs.settle()
+            return none
+        })
+        alloc took := time_ms() - began
+        if took > worst { worst := took }
+        for i in 0..length(before) { put_back(before[length(before) - 1 - i]) }
+    }
+    for e in user.strange { emit f"not looked at: {e}" }
+    if worst > 10_000 { emit f"one of them took {worst} ms" }
+    emit user.done > 0 and user.errors > 0 and length(user.strange) == 0 ? "changes and errors" : f"{user.done} changes, {user.errors} errors"
+    return none
+}
+
+proc tree(fs, nr, path) {
+    alloc names := {}
+    for [name, child, kind] in fs.list(nr) { names[name] := child }
+    for name in lists.sort(dict_keys(names)) {
+        alloc i := fs.info(names[name])
+        alloc sum := 0
+        if i.kind == "file" { try { for v in fs.read(names[name], 0, i.size) { sum := (sum * 31 + v) & 0xFFFF_FFFF } } except e { sum := -1 } }
+        emit f"{path}{name} {i.kind} {i.kind == "dir" ? 0 : i.size} {sum}"
+        if i.kind == "dir" { tree(fs, names[name], f"{path}{name}/") }
+    }
+    return none
+}
+
+# What is different below directory nr and below `dir`.
+proc same(fs, nr, dir) {
+    alloc out := []
+    alloc names := {}
+    for [name, child, kind] in fs.list(nr) { names[name] := child }
+    for name in read_dir(dir) { if not (name in names) { append(out, f"{dir}/{name} is missing") } }
+    for name, child in names {
+        alloc [path, i] := [f"{dir}/{name}", fs.info(child)]
+        alloc want := file_info(path)
+        if want == none or want.kind != i.kind { append(out, f"{path} is a {i.kind}") } elif i.kind == "dir" { out := out + same(fs, child, path) } else {
+            alloc h := file_open(path, "rb")
+            alloc b := file_read(h, want.size + 1)
+            file_close(h)
+            if b != fs.read(child, 0, i.size) { append(out, f"{path} has something else in it") }
+        }
+    }
+    return out
+}
+
+proc repaired(fs) {
+    alloc dir := fs.look(fs.look(fs.root, OWN[0]), "Chkdsk")
+    alloc logs := lists.sort([name for [name, nr, kind] in fs.list(dir)])
+    alloc nr := fs.look(dir, logs[-1])
+    alloc [b, text] := [fs.read(nr, 0, fs.info(nr).size), ""]
+    for i in 0..length(b) // 2 { if b[2 * i + 1] == 0 and b[2 * i] != 0 and b[2 * i] != 13 { text += chr(b[2 * i]) } }
+    return text
+}
+
+proc said(wrong, well) { emit length(wrong) == 0 ? well : list_join(wrong, "\n") }
+
+alloc [what, fs] := [args[1], none]
+if what == "random" { random(args[2], int(args[3]), int(args[4])) } elif what == "hurt" { hurt(args[2], int(args[3]), int(args[4])) } else { fs := ntfs.open(opened(args[2], false)) }
+if what == "tree" { tree(fs, fs.root, "/") }
+if what == "chkdsk" { emit repaired(fs) }
+if what == "check" { said(check.look(opened(args[2], false), length(args) > 3 ? {} : none), "all is well") }
+if what == "same" {
+    alloc nr := fs.look(fs.root, args[3])
+    said(nr == none ? ["it is not there"] : same(fs, nr, args[4]), "the same")
+}
