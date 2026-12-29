@@ -25,7 +25,7 @@ What stands between today and 1.0, the most important first. The number is the i
    `std/` (L64).
 5. **A large program whose values hold each other stands still for up to a second** (L52): 300,000 sessions that
    know their users, and users that know their sessions.
-6. **Types stop at the fields of a class** and at what is in a list (L61). Large programs need them there.
+6. **Types have no interfaces and no parameters** (L61). Large programs need them.
 7. **Packages have no public place** (L66).
 8. **Nobody outside has reviewed the cryptography** (K29), and there is no address for reports of security faults.
 9. **The debugger and the editors work best on Linux** (L70, L57).
@@ -93,7 +93,7 @@ What stands between today and 1.0, the most important first. The number is the i
 | **1.0** | Every change to the language passes its suites on Linux and Windows on x86-64, Linux on ARM and macOS on ARM, on real machines, before it goes in | CI | yes |
 | **1.0** | What does not work on one of them raises `Unsupported` and is in [known issues](agents/known-issues.md) | `system_errors`; the page | partly |
 | **1.0** | It is installed with one line, and taken away with another | The release run does it on each system; [ADR 82](adr/README.md) | partly |
-| | macOS on Intel's processors and Windows on ARM get machine code | CI | partly: written for Intel Macs, being tried on them; Windows on ARM runs the programs for x86-64 |
+| | macOS on Intel's processors and Windows on ARM get machine code | CI | yes; on Windows on ARM `--profile` and C libraries were tried in Wine only |
 
 ## Packages
 
