@@ -1408,9 +1408,8 @@ EOF
         full_out_check "through C" "$each" "$TMPDIR_TEST/full_out_c"
     fi
     if command -v node >/dev/null 2>&1; then
-        # Node says it only after the program.
         "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/full_out.omg" "$TMPDIR_TEST/full_out.js" >/dev/null 2>&1
-        full_out_check "JavaScript" "nothing nothing nothing nothing " node "$TMPDIR_TEST/full_out.js"
+        full_out_check "JavaScript" "$each" node "$TMPDIR_TEST/full_out.js"
     fi
 fi
 # A folder of another computer or device may take a file as a whole, and say only
