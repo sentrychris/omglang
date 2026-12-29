@@ -1,0 +1,316 @@
+;;;omg
+# tools/power/light.omg
+#
+# How bright the screen of a notebook is. Its light takes more from the battery than anything
+# else in a computer that does nothing, so it is also off while the computer rests.
+#
+#     light.start(hw, say)     after machine.start: find out how it is done here, and make it as
+#                              bright as it was the last time
+#     light.now()              1 to 100, or none where nobody knows how. That of the user, also
+#                              while the light is off
+#     light.set(percent)
+#     light.key(v)             what a display has said (0x85 to 0x89): somebody has pressed a key
+#     light.dark(why, yes)     off for a while, as long as one of those who wanted it still does
+#     light.turn()             now and then: ms until it wants to be called again, or -1
+#     light.ended()            this program ends: with the light on, whatever was
+#
+# There are two ways. Most notebooks since 2012 leave it to the driver of the graphics card,
+# and their tables only pass on what the keys say. With Intel's graphics it is a wave on a
+# wire, made by the board, that is on for a part of the time: two numbers in the registers of
+# the card, how long the wave is and how long it is on. Where these registers are has changed
+# twice, and the board's bridge says which kind it is. Older notebooks have a list of levels in
+# their tables and a method that sets one (_BCL, _BCM), and do the rest themselves.
+#
+# Not here: screens that are told over their data line how bright to be (AUX), as many OLEDs
+# are, and the graphics of others than Intel. A screen of the first kind does nothing when the
+# numbers change, and nobody can see that from here. How little light a maker allows is not
+# looked up either: 1 is two per cent of the wave.
+
+import "std/dict" as dict
+import "std/math" as math
+import "std/str" as str
+import "aml.omg" as aml
+import "machine.omg" as machine
+import "values.omg" as val
+
+alloc GRAPHICS         := "0000:00:02.0"  # Intel's are always there,
+alloc BRIDGE           := "0000:00:1f.0"  # and so is what says which board this is
+alloc INTEL            := 0x8086
+
+# The boards by the upper nine bits of their bridge's number, as Linux's intel_pch.c has them.
+alloc OLD              := [0x3B00, 0x1C00, 0x1E00]                                       # 2010 to 2013
+alloc MIDDLE           := [0x8C00, 0x9C00, 0x8C80, 0x9C80, 0xA100, 0x9D00, 0xA280, 0xA380]    # to 2019
+alloc FIRST            := [0x8C00, 0x9C00, 0x8C80, 0x9C80]    # of those, where the processor may still do it
+alloc NEW              := [0xA300, 0x9D80, 0x0280, 0x0680, 0x3480, 0x3880, 0x4B00, 0xA080, 0x4380, 0x4D80, 0x7A80, 0x5180, 0x7A00, 0x5480]
+
+alloc ON               := 1 << 31
+alloc ENABLE           := 0xC8250
+alloc OWN              := 1 << 30         # in there: the board makes the wave, not the processor
+alloc BOTH             := 0xC8254         # until 2019: how long the wave is, in the upper half, and
+                                          # how long it is on, in the lower half. But when the
+alloc PART             := 0x48254         # processor makes it, that is in the lower half of this,
+alloc PART_ENABLE      := 0x48250         # which has a switch of its own
+alloc LONG             := 0xC8254         # since then a register for each,
+alloc SHORT            := 0xC8258
+alloc SECOND           := 0x100           # and all of it twice
+
+alloc LEAST            := 0.02            # of the wave: less than that is dark on some screens
+alloc STEP             := 10
+alloc FINE             := 5               # where a step of ten would be too much
+alloc FILE             := "/var/lib/power/light"
+alloc LATER            := 2000            # ms until it is written down: a key can be held
+
+# From the ACPI specification, B.7: what a display says when a key was pressed.
+alloc AROUND := 0x85
+alloc MORE   := 0x86
+alloc LESS   := 0x87
+alloc MINIMUM := 0x88
+alloc NONE_AT_ALL := 0x89
+
+alloc st := {}
+
+proc start(hw, say, file := FILE) {
+    for k, v in {hw: hw, say: say, file: file, way: none, percent: none, dark: {}, write: -1, levels: [], node: none, base: 0, at: 0, whole: 0, off: false} { st[k] := v }
+    ready_keys()
+    if not with_registers() { with_tables() }
+    if st.way == none { return none }
+    alloc before := read_file()
+    if before != none { set(before) } else { st.percent := from_way() }
+    # Whoever was here before may have ended while it was dark.
+    if st.percent == none or st.percent < 1 { set(100) }
+    st.write := -1
+    return none
+}
+
+proc now() { return st.way == none ? none : st.percent }
+
+proc set(percent) {
+    if st.way == none { return none }
+    st.percent := math.max(1, math.min(100, percent))
+    st.write := st.hw.now() + LATER
+    return show()
+}
+
+proc key(v) {
+    if st.way == none { return none }
+    if v == NONE_AT_ALL { return dark("key", not has_key(st.dark, "key")) }
+    # Whoever has switched it off and presses another of these keys wants to see something.
+    if v >= AROUND and v < NONE_AT_ALL { dark("key", false) }
+    if v == MORE { return set(more(st.percent)) }
+    if v == LESS { return set(less(st.percent)) }
+    if v == AROUND { return set(st.percent >= 100 ? 1 : more(st.percent)) }
+    if v == MINIMUM { return set(1) }
+    return none
+}
+
+# The next one on the way up and down: 1, 5, 10, 15, 20, 30, ... 100. With few levels it is
+# the next of them, so that no key does nothing.
+proc more(p) {
+    if few() { return share(level_of(p) + 1) }
+    return p < 5 ? 5 : p < 20 ? (p // FINE + 1) * FINE : (p // STEP + 1) * STEP
+}
+
+proc less(p) {
+    if few() { return share(level_of(p) - 1) }
+    return p <= 5 ? 1 : p <= 20 ? (p - 1) // FINE * FINE : (p - 1) // STEP * STEP
+}
+
+proc few() { return st.way == "tables" and length(st.levels) <= 20 }
+
+# Which of the levels that is, and what each stands for.
+proc level_of(percent) { return floor(percent * (length(st.levels) - 1) / 100 + 0.5) }
+proc share(level) { return math.max(1, floor(level * 100 / (length(st.levels) - 1) + 0.5)) }
+
+proc dark(why, yes) {
+    if st.way == none { return none }
+    if has_key(st.dark, why) == yes { return none }
+    if yes { st.dark[why] := true } else { st.dark := dict.omit(st.dark, [why]) }
+    return (st.dark != {}) == st.off ? none : show()
+}
+
+# Make it so.
+proc show() {
+    alloc off := st.dark != {}
+    st.off := off
+    try {
+        if st.way == "registers" { set_wave(off ? 0 : math.max(1, floor(st.whole * (LEAST + (1 - LEAST) * st.percent / 100) + 0.5))) }
+        if st.way == "tables" { set_level(off ? 0 : st.percent) }
+    } except e { st.say(f"the light of the screen: {e}") }
+    return none
+}
+
+proc turn() {
+    if st.way == none or st.write == -1 { return -1 }
+    alloc left := st.write - st.hw.now()
+    if left > 0 { return left }
+    write_file()
+    return -1
+}
+
+proc ended() {
+    if st.way == none { return none }
+    if st.write != -1 { write_file() }
+    st.dark := {}
+    return show()
+}
+
+# === Written Down ===========================================================
+
+proc read_file() {
+    if not file_exists(st.file) { return none }
+    try {
+        alloc h := file_open(st.file, "r")
+        alloc n := 0
+        try { n := int(str.trim(file_read(h))) } finally { file_close(h) }
+        return n >= 1 and n <= 100 ? n : none
+    } except { return none }
+}
+
+proc write_file() {
+    st.write := -1
+    try {
+        make_dir(str.join(str.split(st.file, "/")[:-1], "/"))
+        alloc h := file_open(st.file + ".new", "w")
+        try { file_write(h, f"{st.percent}\n") } finally { file_close(h) }
+        file_rename(st.file + ".new", st.file)
+    } except e { st.say(f"{st.file}: {e}") }
+    return none
+}
+
+# === Registers of Intel's Graphics ==========================================
+
+proc get(at) { return st.hw.mem_read(st.base + at, 4) }
+proc put(at, v) { return st.hw.mem_write(st.base + at, 4, v) }
+
+proc with_registers() {
+    if st.hw.pci_read(GRAPHICS, 0, 2) != INTEL or st.hw.pci_read(GRAPHICS, 11, 1) != 3 or st.hw.pci_read(BRIDGE, 0, 2) != INTEL { return false }
+    alloc board := st.hw.pci_read(BRIDGE, 2, 2)
+    alloc family := board & 0xFF80
+    alloc kind := family in NEW ? "new" : (family in MIDDLE ? "middle" : (family in OLD ? "old" : none))
+    if kind == none {
+        st.say(f"the light of the screen: nobody knows the board {hex(board)}")
+        return false
+    }
+    # Its registers have to be somewhere, and the card has to listen (bit 1).
+    alloc low := st.hw.pci_read(GRAPHICS, 0x10, 4)
+    st.base := low & ~15
+    if (low & 6) == 4 { st.base := st.base | (st.hw.pci_read(GRAPHICS, 0x14, 4) << 32) }
+    if st.base == 0 or (st.hw.pci_read(GRAPHICS, 4, 2) & 2) == 0 { return false }
+    st.kind := kind
+    st.at := 0
+    try {
+        if kind == "new" and (get(ENABLE) & ON) == 0 and (get(ENABLE + SECOND) & ON) != 0 { st.at := SECOND }
+        alloc enabled := get(ENABLE + st.at)
+        if kind == "middle" and (enabled & OWN) == 0 and family in FIRST and (get(PART_ENABLE) & ON) != 0 { st.kind := "old" }
+        if kind == "old" { enabled := enabled & get(PART_ENABLE) }
+        st.whole := kind == "new" ? get(LONG + st.at) : get(BOTH) >> 16
+        alloc on := wave()
+        st.say(f"the light of the screen: {on} of {st.whole}, board {hex(board)}" + ((enabled & ON) == 0 ? ", and it is off" : ""))
+        # Without a screen of its own, a computer has none of it.
+        if (enabled & ON) == 0 or enabled == 0xFFFFFFFF or st.whole < 100 or on > st.whole { return false }
+    } except e {
+        st.say(f"the light of the screen: {e}")
+        return false
+    }
+    st.way := "registers"
+    return true
+}
+
+proc hex(n) {
+    alloc out := ""
+    for i in 0..4 { out += "0123456789ABCDEF"[(n >> (12 - i * 4)) & 15] }
+    return out
+}
+
+proc wave() {
+    if st.kind == "new" { return get(SHORT + st.at) }
+    return get(st.kind == "old" ? PART : BOTH) & 0xFFFF
+}
+
+proc set_wave(on) {
+    if st.kind == "new" { return put(SHORT + st.at, on) }
+    alloc at := st.kind == "old" ? PART : BOTH
+    return put(at, (get(at) & 0xFFFF0000) | on)
+}
+
+# === Levels in the Tables ===================================================
+
+proc with_tables() {
+    # Tables that know Windows 8 or later leave it to a driver, and their method does nothing.
+    if aml.was_asked_for("Windows 2012") { return false }
+    for n in aml.devices() {
+        if not has_key(n.kids, "_BCL") or not has_key(n.kids, "_BCM") { continue }
+        alloc v := machine.ask(n, "_BCL")
+        if val.kind(v) != val.PACKAGE { continue }
+        # The first two are what it wants with the cable and without.
+        alloc levels := []
+        for x in v.items[2:] { if type_of(x) == 2 and x >= 0 and not (x in levels) { append(levels, x) } }
+        if length(levels) < 2 { continue }
+        st.levels := sorted(levels)
+        st.node := n
+        st.way := "tables"
+        st.say(f"the light of the screen: {length(levels)} levels, {aml.path_of(n)}")
+        return true
+    }
+    return false
+}
+
+proc sorted(list) {
+    alloc out := []
+    for x in list {
+        alloc at := 0
+        loop at < length(out) and out[at] < x { at += 1 }
+        out := [*out[:at], x, *out[at:]]
+    }
+    return out
+}
+
+proc set_level(percent) {
+    return machine.ask(st.node, "_BCM", [st.levels[level_of(percent)]])
+}
+
+proc from_way() {
+    if st.way == "registers" { return floor(math.max(0, wave() / st.whole - LEAST) / (1 - LEAST) * 100 + 0.5) }
+    alloc v := has_key(st.node.kids, "_BQC") ? machine.ask(st.node, "_BQC") : none
+    if not (v in st.levels) { return 100 }
+    for i in 0..length(st.levels) { if st.levels[i] == v { return share(i) } }
+    return 100
+}
+
+# === The Keys ===============================================================
+
+# A display says that a key was pressed only when the tables have been asked which displays there
+# are. Those of Intel's graphics want to be told by the driver first: in the memory that both share (the
+# "OpRegion", whose place is in the card's register 0xFC) there is a list, and nobody has filled it.
+alloc SHARED           := 0xFC
+alloc DISPLAYS         := 0x120           # the list, a zero is its end
+alloc INSIDE           := 0x400           # the first screen that is part of the computer
+alloc SIGNATURE        := "IntelGraphicsMem"
+
+proc ready_keys() {
+    alloc outputs := [n for n in aml.devices() if has_key(n.kids, "_DOD")]
+    if outputs == [] { return none }
+    if st.hw.pci_read(GRAPHICS, 0, 2) == INTEL { tell_displays() }
+    for n in outputs {
+        machine.ask(n, "_DOD")
+        for name, kid in n.kids { if has_key(kid.kids, "_ADR") { machine.ask(kid, "_ADR") } }
+    }
+    return none
+}
+
+proc tell_displays() {
+    alloc at := st.hw.pci_read(GRAPHICS, SHARED, 4)
+    if at == 0 or at == 0xFFFFFFFF { return none }
+    try {
+        for i in 0..length(SIGNATURE) { if st.hw.mem_read(at + i, 1) != ascii(SIGNATURE[i]) { return none } }
+        if st.hw.mem_read(at + DISPLAYS, 4) == 0 { st.hw.mem_write(at + DISPLAYS, 4, INSIDE) }
+    } except e { st.say(f"the memory of the graphics card: {e}") }
+    return none
+}
+
+# Is this a display, so that 0x86 from it means a key?
+proc is_display(path) {
+    alloc n := aml.find(path)
+    if n == none or val.kind(n) != val.DEVICE { return false }
+    return has_key(n.kids, "_BCM") or (n.up != none and has_key(n.up.kids, "_DOD"))
+}
