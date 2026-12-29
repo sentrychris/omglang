@@ -1,0 +1,382 @@
+;;;omg
+
+# tools/calendar/store.omg: calendars and address books as they are kept on this computer
+#
+#     for s in store.all("calendars") { emit s.name }      # or "contacts"
+#     alloc s := store.make("calendars", {name: "Work", color: "#3584e4"})
+#     s.look()                                  # the names of what others have changed since
+#     s.items["9f31.ics"].cal                   # each file is one event, or one person
+#     s.put("9f31.ics", ical.write(cal))
+#     s.remove("9f31.ics")
+#
+# In ~/.local/share/omg/calendars/<folder>/ and ~/.local/share/omg/contacts/<folder>/:
+#
+#     about.toml           name, color, and where it comes from (sync.omg)
+#     NAME.ics, NAME.vcf   one event, or one person, as RFC 4791 and 6352 have them on servers
+#     .server/             what the server had when both were the same (sync.omg)
+#     .gone/               what a server has removed, for 30 days
+#
+# This is how other programs keep them as well (vdirsyncer, khal, khard), so nothing is locked in
+# here, and a file that somebody copies into the folder is there. Several programs work with it at
+# the same time: a file is written as a whole or not at all, and whoever looks finds what is new
+# by the times of the files.
+
+import "../lib/keep.omg" as keep
+import "../lib/utf8.omg" as utf8
+import "card.omg" as card
+import "event.omg" as event
+import "ical.omg" as ical
+import "merge.omg" as merge
+import "zone.omg" as zone
+import "std/crypto" as crypto
+import "std/files" as files
+import "std/path" as path
+import "std/str" as str
+import "std/toml" as toml
+
+alloc ENDS := {calendars: ".ics", contacts: ".vcf"}
+alloc LARGEST := 32 << 20                  # bytes of one file that is looked at
+alloc KEPT := 30 * 86_400_000             # ms for which what a server has removed is still there
+alloc COLORS := ["#3584e4", "#2ec27e", "#e5a50a", "#e66100", "#c01c28", "#9141ac", "#865e3c", "#1a9b9b"]
+
+proc place(kind) {
+    alloc own := env_get("OMG_CALENDARS") ?? ""
+    if own != "" { return path.join(own, kind) }
+    alloc base := env_get("XDG_DATA_HOME") ?? ""
+    if base != "" { return path.join(base, "omg/" + kind) }
+    alloc home := env_get("HOME") ?? ""
+    return home == "" ? "" : path.join(home, ".local/share/omg/" + kind)
+}
+
+# Folders that only their owner can look into.
+proc make_all(dir) {
+    if dir == "" or dir == "/" or is_dir(dir) { return none }
+    make_all(path.dirname(dir))
+    try { keep.in_private(proc() { make_dir(dir) }) } except e { if not is_dir(dir) { raise() } }
+    return none
+}
+# While many files are written, the disk is only waited for at the end.
+alloc st := {many: false}
+proc in_one_go(work) {
+    if st.many { return work() }
+    st.many := true
+    try { return work() } finally {
+        st.many := false
+        disk_sync()
+    }
+}
+proc save(file, data) {
+    keep.in_private(proc() {
+        if not st.many { return files.save(file, data) }
+        alloc new := path.join(path.dirname(file), f".{path.basename(file)}.{getpid()}.new")
+        alloc h := file_open(new, "wb")
+        try { file_write(h, type_of(data) == 4 ? string_bytes(data) : data) } except e {
+            file_close(h)
+            file_remove(new)
+            raise()
+        }
+        file_close(h)
+        return file_rename(new, file)
+    })
+    return none
+}
+proc whole(file) {
+    alloc h := file_open(file, "rb")
+    try { return file_read(h, LARGEST) } finally { file_close(h) }
+}
+
+# A name for the file of somebody or something with this UID, which anybody may have made up.
+proc file_name(uid, kind) {
+    alloc good := uid != "" and length(uid) <= 100 and uid[0] != "."
+    for c in good ? uid : "" { if not (c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c in "-_@.") { good := false } }
+    return (good ? uid : crypto.sha256_hex(uid == "" ? event.new_uid() : uid)[:32]) + ENDS[kind]
+}
+# Can this be the name of a file in the folder, also when a server has given it?
+proc is_name(name, kind) {
+    if length(name) > 200 or name == "" or name[0] == "." or not str.ends_with(name, ENDS[kind]) { return false }
+    for c in name { if c == "/" or c == "\\" or c < " " { return false } }
+    return true
+}
+
+class Shelf {
+    proc init(kind, dir) {
+        self.kind := kind
+        self.dir := dir
+        self.id := path.basename(dir)
+        self.items := {}                   # name -> {name, text, cal or card, event, trouble}
+        self.seen := {}                    # name -> what the file was like: its time, size and number
+        self.when := none                  # and the folder
+        self.checked := -(1 << 40)
+        self.about := {}
+        self.look_about()
+    }
+    proc look_about() {
+        alloc file := path.join(self.dir, "about.toml")
+        alloc about := {}
+        try { about := toml.parse(utf8.clean(whole(file))) } except e { }
+        self.about := about
+        self.name := text(about, "name", self.id)
+        self.color := is_color(text(about, "color", "")) ? about.color : COLORS[sum_of(self.id) % length(COLORS)]
+        self.readonly := has_key(about, "readonly") and about.readonly == true
+        self.account := text(about, "account", "")
+        self.hidden := has_key(about, "hidden") and about.hidden == true
+        return none
+    }
+    # Where it comes from, "" for one that is only here; and one that the server has no more.
+    proc address() { return text(self.about, "address", "") }
+    proc is_lost() { return has_key(self.about, "lost") and self.about.lost == true }
+
+    # Changes what is known about the whole of it: {name: "Work"}. none takes something away.
+    proc set_about(what) {
+        self.look_about()
+        alloc about := {**self.about}
+        for k, v in what { if v == none { if has_key(about, k) { dict_delete(about, k) } } else { about[k] := v } }
+        make_all(self.dir)
+        save(path.join(self.dir, "about.toml"), toml.stringify(about))
+        return self.look_about()
+    }
+
+    # The names of the files that are new, changed or gone since the last time.
+    proc look() {
+        alloc folder := none
+        try { folder := file_info(self.dir, true) } except e { }
+        if folder == none or folder.kind != "dir" {
+            alloc gone := dict_keys(self.items)
+            self.items := {}
+            self.seen := {}
+            return gone
+        }
+        # Every change makes a new file or takes one away, and the folder has its time. In the
+        # same millisecond there can be two of them, and other programs write into a file.
+        alloc now := clock_ms()
+        if folder.mtime == self.when and now - self.checked < 30000 and time_ms() - folder.mtime > 2000 { return [] }
+        self.when := folder.mtime
+        self.checked := now
+        alloc out := []
+        alloc there := {}
+        for name in read_dir(self.dir) {
+            if not is_name(name, self.kind) { continue }
+            alloc info := none
+            try { info := file_info(path.join(self.dir, name), true) } except e { }
+            if info == none or info.kind != "file" or info.size > LARGEST { continue }
+            there[name] := true
+            alloc mark := [info.mtime, info.size, info.inode]
+            if has_key(self.seen, name) and self.seen[name] == mark { continue }
+            alloc b := none
+            try { b := whole(path.join(self.dir, name)) } except e { continue }
+            self.seen[name] := mark
+            alloc said := utf8.clean(b)
+            if has_key(self.items, name) and self.items[name].text == said { continue }
+            self.items[name] := item(self.kind, name, said, b)
+            append(out, name)
+        }
+        for name in dict_keys(self.items) {
+            if not has_key(there, name) {
+                dict_delete(self.items, name)
+                if has_key(self.seen, name) { dict_delete(self.seen, name) }
+                append(out, name)
+            }
+        }
+        return out
+    }
+
+    # The item with this UID, or none.
+    proc by_uid(uid) {
+        for name, i in self.items { if i.uid == uid and uid != "" { return i } }
+        return none
+    }
+    # Writes one. With "" as its name it takes the place of what has the same UID, or gets a new
+    # file. Returns the name.
+    proc put(name, said) {
+        alloc new := item(self.kind, name, said, string_bytes(said))
+        if new.trouble { raise("ValueError", "there is no event and no person in it") }
+        if name == "" {
+            alloc old := self.by_uid(new.uid)
+            name := old != none ? old.name : file_name(new.uid, self.kind)
+            new.name := name
+        }
+        if not is_name(name, self.kind) { raise("ValueError", f"no name for a file here: {name}") }
+        make_all(self.dir)
+        save(path.join(self.dir, name), said)
+        self.items[name] := new
+        self.mark(name)
+        return name
+    }
+    proc remove(name) {
+        if not is_name(name, self.kind) { return none }
+        alloc file := path.join(self.dir, name)
+        if file_info(file) != none { file_remove(file) }
+        if has_key(self.items, name) { dict_delete(self.items, name) }
+        if has_key(self.seen, name) { dict_delete(self.seen, name) }
+        return none
+    }
+    # Writes what somebody has made of `was`, when it may have changed in the meantime.
+    proc put_over(name, was, said) {
+        self.look()
+        alloc now := has_key(self.items, name) ? self.items[name].text : was
+        return self.put(name, now == was ? said : merge.both(self.kind, was, said, now))
+    }
+    # Takes one away that somebody else has removed. For a month it can still be found in .gone/.
+    proc put_away(name) {
+        if not is_name(name, self.kind) or file_info(path.join(self.dir, name)) == none { return self.remove(name) }
+        alloc dir := path.join(self.dir, ".gone")
+        make_all(dir)
+        for old in read_dir(dir) {
+            alloc info := file_info(path.join(dir, old))
+            if info != none and info.kind == "file" and time_ms() - info.ctime > KEPT { file_remove(path.join(dir, old)) }
+        }
+        file_rename(path.join(self.dir, name), path.join(dir, name))
+        return self.remove(name)
+    }
+    proc mark(name) {
+        alloc info := file_info(path.join(self.dir, name), true)
+        if info != none { self.seen[name] := [info.mtime, info.size, info.inode] }
+        return none
+    }
+}
+
+proc item(kind, name, said, b) {
+    alloc out := {name: name, text: said, uid: "", cal: none, event: none, card: none, trouble: false}
+    try {
+        if kind == "contacts" {
+            alloc cards := card.read(b)
+            if length(cards) == 0 { return {**out, trouble: true} }
+            return {**out, card: cards[0], uid: card.uid(cards[0])}
+        }
+        for cal in ical.read(b) {
+            if cal.name != "VCALENDAR" { continue }
+            alloc e := event.open(cal)
+            alloc uid := ""
+            for c in cal.kids { if c.name != "VTIMEZONE" and uid == "" { uid := ical.value(c, "UID", "") } }
+            # tasks and notes have no event, and are kept all the same
+            return {**out, cal: cal, event: e, uid: uid}
+        }
+    } except e { }
+    return {**out, trouble: true}
+}
+
+proc text(d, name, usual) { return has_key(d, name) and type_of(d[name]) == 4 ? d[name] : usual }
+proc is_color(s) {
+    if length(s) != 7 or s[0] != "#" { return false }
+    for c in str.to_lower(s[1:]) { if not (c >= "0" and c <= "9" or c >= "a" and c <= "f") { return false } }
+    return true
+}
+proc sum_of(s) {
+    alloc n := 0
+    for b in string_bytes(s) { n := (n * 31 + b) % 65536 }
+    return n
+}
+
+# All of them, in the order of their names. Nothing in them is read yet: that is look().
+proc all(kind) {
+    alloc dir := place(kind)
+    alloc out := []
+    if dir == "" or not is_dir(dir) { return out }
+    for name in read_dir(dir) { if name[0] != "." and is_dir(path.join(dir, name)) { append(out, Shelf(kind, path.join(dir, name))) } }
+    return out
+}
+proc one(kind, id) { return id == "" or id[0] == "." or str.contains(id, "/") or not is_dir(path.join(place(kind), id)) ? none : Shelf(kind, path.join(place(kind), id)) }
+
+# A new one. `about` has at least a name.
+proc make(kind, about) {
+    alloc dir := place(kind)
+    if dir == "" { raise("ValueError", "there is no place for it, because HOME is not set") }
+    alloc letters := list_join([c for c in str.to_lower(about.name) if c >= "a" and c <= "z" or c >= "0" and c <= "9"], "")[:24]
+    if letters == "" { letters := kind == "calendars" ? "calendar" : "people" }
+    alloc id := letters
+    alloc n := 2
+    loop file_info(path.join(dir, id)) != none {
+        id := f"{letters}-{n}"
+        n += 1
+    }
+    make_all(path.join(dir, id))
+    alloc s := Shelf(kind, path.join(dir, id))
+    alloc used := [o.color for o in all(kind) if o.id != id]
+    if not has_key(about, "color") { about := {**about, color: COLORS[length(used) % length(COLORS)]} }
+    s.set_about(about)
+    return s
+}
+# Takes away all of it, for good.
+proc destroy(s) {
+    if s.dir == "" or path.dirname(s.dir) != place(s.kind) { return none }
+    files.remove_tree(s.dir)
+    return none
+}
+
+# The first one that can be written to; there is always one afterwards.
+proc usual(kind, name) {
+    for s in all(kind) { if not s.readonly { return s } }
+    return make(kind, {name: name})
+}
+
+# === Files with many of them ================================================
+
+# The events of a file, each with all that belongs to it: [{uid, text}]. Some files, such as
+# those from Google, have a whole calendar in one.
+proc events_in(data) {
+    alloc out := []
+    for cal in ical.read(data) {
+        if cal.name != "VCALENDAR" { continue }
+        alloc by := {}
+        for c in cal.kids {
+            if not (c.name in ["VEVENT", "VTODO", "VJOURNAL"]) { continue }
+            alloc uid := ical.value(c, "UID", "")
+            if uid == "" {
+                # the same file read twice must not give two of them
+                uid := crypto.sha256_hex(ical.write(c))[:32]
+                append(c.props, {group: "", name: "UID", params: {}, value: uid})
+            }
+            if has_key(by, uid) { append(by[uid], c) } else { by[uid] := [c] }
+        }
+        alloc zones := [c for c in cal.kids if c.name == "VTIMEZONE"]
+        for uid, list in by {
+            alloc own := event.empty_calendar()
+            own.kids := [*zones, *list]
+            append(out, {uid: uid, text: ical.write(ical.add_zones(own))})
+        }
+    }
+    return out
+}
+proc people_in(data) {
+    alloc out := []
+    for c in card.read(data) {
+        if card.uid(c) == "" { append(c.props, {group: "", name: "UID", params: {}, value: crypto.sha256_hex(card.write(c))[:32]}) }
+        append(out, {uid: card.uid(c), text: card.write(c)})
+    }
+    return out
+}
+# Puts all of a file into a shelf. {new, changed, same}: how many of each.
+proc take_in(s, data) {
+    s.look()
+    alloc out := {new: 0, changed: 0, same: 0}
+    alloc names := {}
+    for name, i in s.items { names[i.uid] := name }
+    in_one_go(proc() {
+        for x in s.kind == "calendars" ? events_in(data) : people_in(data) {
+            alloc name := has_key(names, x.uid) ? names[x.uid] : ""
+            if name != "" and s.items[name].text == x.text { out.same += 1 continue }
+            names[x.uid] := s.put(name == "" ? file_name(x.uid, s.kind) : name, x.text)
+            if name == "" { out.new += 1 } else { out.changed += 1 }
+        }
+        return none
+    })
+    return out
+}
+# All of a shelf as one file.
+proc give_out(s) {
+    s.look()
+    if s.kind == "contacts" { return list_join([i.text for name, i in s.items if i.card != none], "") }
+    alloc cal := event.empty_calendar()
+    append(cal.props, {group: "", name: "X-WR-CALNAME", params: {}, value: ical.text_out(s.name)})
+    alloc zones := {}
+    alloc rest := []
+    for name, i in s.items {
+        for c in i.cal == none ? [] : i.cal.kids {
+            # the zones that we know are described anew, from the first event on
+            if c.name != "VTIMEZONE" { append(rest, c) }
+            elif zone.known(ical.value(c, "TZID", ""), none) == "" { zones[ical.value(c, "TZID", "")] := c }
+        }
+    }
+    cal.kids := [*[c for id, c in zones], *rest]
+    return ical.write(ical.add_zones(cal))
+}
