@@ -284,6 +284,7 @@ Strings are `u32 len + UTF-8` inline; there is no constant pool.
 | 45 | POP_BLOCK | | | 54 | PUSH_FLOAT | f64 bits |
 | 46 | RAISE | u8 kind | | 55 | FLOOR_DIV | |
 | 57 | EXPECT | str what, u32 kinds | | 56 | CALL_METHOD | str name, u32 argc |
+| 60 | HAS_OBJECT | u32 how | | | | |
 
 47 to 51 are unused. RAISE kinds: 0 generic (RuntimeError), 1 syntax,
 2 type, 3 undefined identifier, 4 value, 5 module import, 6 an error that
@@ -327,6 +328,15 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   sees that the value fits. A type with a class in it is tested by a proc
   that the compiler adds, `__omg_expect`; procs the compiler adds have
   line 0, and tracebacks leave such lines out.
+- HAS_OBJECT looks at the values on top of the stack, leaves them there and
+  pushes a Bool: is there an object among them, or a list or dict that could
+  have one in it? `how` says which operands count and what is asked (`CC_OBJECT`
+  and the others in `compiler.omg`). It stands in front of operators, with a
+  JUMP_IF_FALSE and a CALL of a proc `__omg_op_add` and the like, which asks the
+  class for its method, and only when a class of the program has a method for that
+  operator (`cc_ask_objects`, ADR 80): the back ends know nothing of operators of
+  classes. `asks.omg` takes out the questions that are always answered with no
+  before a back end sees the program.
 - `omg --build --many` (ADR 72) is the compiler's: `compile_many()` in
   `compiler.omg` compiles a small start that looks at the name, and the
   programs behind it like imported files. The code of each file at the top level is
