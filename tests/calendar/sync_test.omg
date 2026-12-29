@@ -1,0 +1,289 @@
+;;;omg
+
+# tests/calendar/sync_test.omg: two computers and a server with calendars and address books
+#
+#     sync_test FOLDER ADDRESS USER PASSWORD                      what happens between them
+#     sync_test FOLDER ADDRESS USER PASSWORD --random SEED STEPS  at random
+#
+# The suite calendar runs it with a made-up server (server.py). It can be any other one that you
+# run yourself, such as Radicale or SabreDAV: it makes a calendar and an address book there,
+# and takes them away at the end.
+
+import "std/files" as files
+import "std/list" as lists
+import "std/math" as math
+import "std/path" as path
+import "std/str" as str
+import "std/test" as test
+import "../../tools/calendar/card.omg" as card
+import "../../tools/calendar/dav.omg" as dav
+import "../../tools/calendar/event.omg" as event
+import "../../tools/calendar/ical.omg" as ical
+import "../../tools/calendar/store.omg" as store
+import "../../tools/calendar/sync.omg" as sync
+
+alloc t := test.suite("sync")
+proc same(what, got, want) { return t.eq(got, want, what) }
+proc holds(what, yes) { return t.check(yes, what) }
+
+alloc W := args[1]
+alloc ADDRESS := args[2]
+proc login() { return dav.Dav({user: args[3], password: args[4]}) }
+
+# --- one event and one person, as a dict ---
+
+alloc FIELDS := {calendars: ["title", "place", "notes", "start"], contacts: ["name", "job", "notes", "phone"]}
+proc start_of(n) { return {wall: 1800000000 + n * 3600, zone: "Europe/Berlin", day: false} }
+proc fresh(kind, v) {
+    if kind == "contacts" { return card.write(card.fresh({name: v.name, job: v.job, notes: v.notes, phones: [{kind: "home", value: v.phone, at: -1, label: ""}]})) }
+    return ical.write(event.fresh({title: v.title, place: v.place, notes: v.notes, start: start_of(v.start), end: start_of(v.start + 1)}))
+}
+proc view(i) {
+    if i.card != none {
+        alloc f := card.fields(i.card)
+        return {name: f.name, job: f.job, notes: f.notes, phone: list_join([p.value for p in f.phones], "|")}
+    }
+    alloc c := i.event.main
+    return {title: ical.words(c, "SUMMARY", ""), place: ical.words(c, "LOCATION", ""), notes: ical.words(c, "DESCRIPTION", ""), start: (i.event.start.wall - 1800000000) // 3600}
+}
+proc edit(s, name, what) {
+    alloc i := s.items[name]
+    alloc said := ""
+    if s.kind == "contacts" {
+        alloc f := {}
+        for k, v in what { if k == "phone" { f.phones := [{**card.fields(i.card).phones[0], value: v}] } else { f[k] := v } }
+        said := card.write(card.with(i.card, f))
+    } else {
+        alloc w := {}
+        for k, v in what { if k == "start" { w.start := start_of(v) w.end := start_of(v + 1) } else { w[k] := v } }
+        said := ical.write(event.change(i.event, w))
+    }
+    s.put(name, said)
+    return none
+}
+proc value(field, n) { return field == "start" ? n : field == "phone" ? f"+49 30 {n}" : f"{field} {n}, für „Zoë”; \\ 会議\nzwei" }
+proc one_line(field, n) { return field in ["name", "title", "place", "job"] ? str.replace_all(value(field, n), "\n", " ") : value(field, n) }
+proc all_of(kind, n) { return {f: one_line(f, n) for f in FIELDS[kind]} }
+
+proc only(k, v) {
+    alloc out := {}
+    out[k] := v
+    return out
+}
+
+proc now(s) {
+    s.look()
+    return {i.uid: view(i) for name, i in s.items}
+}
+# What the server itself has.
+proc there(s) {
+    alloc d := login()
+    alloc out := {}
+    alloc list := d.changes(s.address(), "", "").changed
+    for href, g in d.fetch(s.address(), s.kind, [x.href for x in list]) {
+        alloc i := store.item(s.kind, "", g.text, string_bytes(g.text))
+        out[i.uid] := view(i)
+    }
+    return out
+}
+proc sorted(d) { return {k: d[k] for k in lists.sort(dict_keys(d))} }
+proc quiet(label, s) {
+    alloc r := sync.shelf(s, login())
+    return same(f"{label}: nothing is left to do", [r.down, r.up, r.trouble], [0, 0, []])
+}
+
+proc computer(name, kind, url) {
+    alloc dir := path.join(W, name + "-" + kind)
+    if is_dir(dir) { files.remove_tree(dir) }
+    alloc s := store.Shelf(kind, dir)
+    s.set_about({name: name, address: url, account: "test"})
+    return s
+}
+proc go(s) { return sync.shelf(s, login()) }
+
+# --- the usual, one after the other ---
+
+proc usual(kind, url) {
+    alloc a := computer("a", kind, url)
+    alloc b := computer("b", kind, url)
+    alloc field := kind == "calendars" ? "title" : "name"
+    for n in 0..3 { a.put("", fresh(kind, all_of(kind, n))) }
+    alloc r := go(a)
+    same(f"{kind}: three go up", [r.up, r.trouble], [3, []])
+    quiet(kind, a)
+    r := go(b)
+    same(f"{kind}: and come down elsewhere", [r.down, r.up, r.trouble], [3, 0, []])
+    same(f"{kind}: as they were", sorted(now(b)), sorted(now(a)))
+    same(f"{kind}: also on the server", sorted(there(a)), sorted(now(a)))
+    quiet(kind, b)
+
+    alloc uids := dict_keys(now(a))
+    alloc at := proc(s, n) { return s.by_uid(uids[n]).name }
+    edit(a, at(a, 0), only(field, "new"))
+    go(a)
+    r := go(b)
+    same(f"{kind}: a change", [r.down, now(b)[uids[0]][field]], [1, "new"])
+
+    # both change the same one, and different things in it
+    alloc other := FIELDS[kind][3]
+    edit(a, at(a, 1), {notes: "from a"})
+    edit(b, at(b, 1), only(other, one_line(other, 77)))
+    go(a)
+    go(b)
+    go(a)
+    same(f"{kind}: two changes of one are put together", now(a)[uids[1]], {**all_of(kind, 1), notes: "from a", **only(other, one_line(other, 77))})
+    same(f"{kind}: in both places", sorted(now(b)), sorted(now(a)))
+
+    # one takes it away, the other changes it
+    a.remove(at(a, 2))
+    edit(b, at(b, 2), {notes: "still needed"})
+    go(b)
+    go(a)
+    same(f"{kind}: what is removed here and changed there comes back", now(a)[uids[2]].notes, "still needed")
+    a.remove(at(a, 2))
+    go(a)
+    edit(b, at(b, 2), {notes: "needed again"})
+    go(b)
+    go(a)
+    same(f"{kind}: and the other way round", now(a)[uids[2]].notes, "needed again")
+
+    b.remove(at(b, 0))
+    go(b)
+    alloc name := at(a, 0)
+    go(a)
+    same(f"{kind}: what is removed is gone", [lists.sort(dict_keys(now(a))), length(there(a))], [lists.sort([uids[1], uids[2]]), 2])
+    holds(f"{kind}: and kept for a while", file_exists(path.join(a.dir, ".gone/" + name)))
+
+    # the plug is pulled after something went up, before that was written down
+    alloc new := a.put("", fresh(kind, all_of(kind, 9)))
+    alloc state := store.whole(path.join(a.dir, ".server/state.json"))
+    go(a)
+    store.save(path.join(a.dir, ".server/state.json"), state)
+    file_remove(path.join(a.dir, ".server/" + new))
+    r := go(a)
+    same(f"{kind}: nothing is there twice when the state was lost", [r.trouble, length(there(a)), length(now(a))], [[], 3, 3])
+    files.remove_tree(path.join(a.dir, ".server"))
+    go(a)
+    same(f"{kind}: also when all of it was", [length(there(a)), length(now(a))], [3, 3])
+    quiet(kind, a)
+
+    # a folder that cannot be written to
+    go(b)
+    b.set_about({readonly: true})
+    edit(b, at(b, 1), {notes: "not allowed"})
+    b.remove(at(b, 2))
+    go(b)
+    same(f"{kind}: what may only be read is as on the server again", sorted(now(b)), sorted(there(a)))
+    b.set_about({readonly: none})
+
+    # nothing that we can read, in the folder and on the server
+    store.save(path.join(a.dir, "broken" + store.ENDS[kind]), "nonsense")
+    r := go(a)
+    same(f"{kind}: a broken file stays where it is", [r.up, r.trouble, length(there(a))], [0, [], 3])
+
+    # more than fits into one question
+    for n in 0..95 { a.put("", fresh(kind, all_of(kind, 100 + n))) }
+    r := go(a)
+    same(f"{kind}: many go up", [r.up, r.trouble], [95, []])
+    r := go(b)
+    same(f"{kind}: and come down", [r.down, length(now(b))], [95, 98])
+    for name in dict_keys(a.items) { a.remove(name) }
+    go(a)
+    go(b)
+    same(f"{kind}: all are taken away", [length(now(b)), length(there(a))], [0, 0])
+    quiet(kind, b)
+    return none
+}
+
+# --- at random ---
+
+# What the server and each computer have, as this test thinks. After each meeting every field has
+# to have the value of the one who changed it, and where both did, one of the two.
+proc random_changes(kind, url, seed, steps) {
+    alloc rng := math.make_rng(seed)
+    alloc on := [computer("x", kind, url), computer("y", kind, url)]
+    alloc own := [{}, {}]
+    alloc base := [{}, {}]
+    alloc server := {}
+    alloc count := 0
+    for step in 0..steps {
+        alloc k := rng.int_range(0, 2)
+        alloc s := on[k]
+        alloc what := rng.choice(["new", "edit", "edit", "edit", "remove", "meet", "meet"])
+        alloc uids := dict_keys(own[k])
+        if step >= steps - 4 {
+            what := "meet"
+            k := step % 2
+            s := on[k]
+        }
+        alloc label := f"{kind}, seed {seed}, step {step}, {what}"
+        if what == "new" {
+            count += 1
+            alloc name := s.put("", fresh(kind, all_of(kind, count)))
+            own[k][s.items[name].uid] := all_of(kind, count)
+        } elif what == "edit" and length(uids) > 0 {
+            alloc uid := rng.choice(uids)
+            alloc new := {}
+            for i in 0..rng.int_range(1, 3) {
+                count += 1
+                alloc f := rng.choice(FIELDS[kind])
+                new[f] := one_line(f, count)
+            }
+            edit(s, s.by_uid(uid).name, new)
+            own[k][uid] := {**own[k][uid], **new}
+        } elif what == "remove" and length(uids) > 0 {
+            alloc uid := rng.choice(uids)
+            s.remove(s.by_uid(uid).name)
+            dict_delete(own[k], uid)
+        } elif what == "meet" {
+            alloc r := sync.shelf(s, login())
+            if length(r.trouble) > 0 { same(label, r.trouble, []) }
+            alloc got := now(s)
+            alloc right := true
+            for uid in lists.unique([*dict_keys(own[k]), *dict_keys(server), *dict_keys(base[k])]) {
+                alloc w := has_key(base[k], uid) ? base[k][uid] : none
+                alloc o := has_key(own[k], uid) ? own[k][uid] : none
+                alloc v := has_key(server, uid) ? server[uid] : none
+                alloc g := has_key(got, uid) ? got[uid] : none
+                alloc wants := []
+                if o == w { wants := [v] } elif v == w { wants := [o] } elif o == none { wants := [v] } elif v == none { wants := [o] }
+                if wants != [] {
+                    if g != wants[0] { right := false same(f"{label}: {uid}", g, wants[0]) }
+                } else {
+                    for f in FIELDS[kind] {
+                        alloc may := o[f] == w[f] ? [v[f]] : v[f] == w[f] ? [o[f]] : [o[f], v[f]]
+                        # of two new numbers both are kept
+                        if f == "phone" and length(may) == 2 { may := lists.unique([*str.split(o[f], "|"), *str.split(v[f], "|"), g == none ? "" : g[f]]) }
+                        if g == none or not (g[f] in may) or f == "phone" and lists.any(str.split(g[f], "|"), proc(p) { return not (p in str.split(o[f] + "|" + v[f], "|")) }) { right := false same(f"{label}: {f} of {uid}", g == none ? none : g[f], may) }
+                    }
+                }
+            }
+            if right { holds(label, true) }
+            own[k] := {u: {**v} for u, v in got}
+            base[k] := {u: {**v} for u, v in got}
+            server := {u: {**v} for u, v in got}
+        }
+    }
+    same(f"{kind}, seed {seed}: the server has the same", sorted(there(on[0])), sorted(own[0]))
+    same(f"{kind}, seed {seed}: and both computers", sorted(own[1]), sorted(own[0]))
+    return none
+}
+
+# --- from the beginning ---
+
+alloc d := login()
+alloc found := d.find(ADDRESS)
+for kind in ["calendars", "contacts"] {
+    alloc name := kind == "calendars" ? "Büro & Test" : "Leute & Test"
+    alloc id := list_join([f"{x:02x}" for x in random_bytes(6)], "")
+    alloc url := found.homes[kind] + id + "/"
+    d.make(url, kind, name, kind == "calendars" ? "#2ec27e" : "")
+    alloc mine := [x for x in login().find(ADDRESS)[kind] if dav.same_place(x.url, url)]
+    same(f"{kind}: a new one is there", [[x.name, x.kind, x.readonly] for x in mine], [[name, kind, false]])
+    if kind == "calendars" and mine != [] { same("with its color", mine[0].color, "#2ec27e") }
+    try {
+        if length(args) == 8 { random_changes(kind, url, int(args[6]), int(args[7])) } else { usual(kind, url) }
+    } finally { d.remove(url, "") }
+    same(f"{kind}: and gone", length([x for x in login().find(ADDRESS)[kind] if dav.same_place(x.url, url)]), 0)
+}
+t.finish()
