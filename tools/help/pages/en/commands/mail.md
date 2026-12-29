@@ -28,12 +28,20 @@ command or a file.
 - `-c ADDRESS`, `--copy=ADDRESS`: this one gets a copy
 - `-b ADDRESS`, `--hidden=ADDRESS`: gets a copy, and the others do not see that
 - `-a FILE`, `--attach=FILE`: with this file. It can be given several times
+- `-S`, `--sign`: signed with your key
+- `-E`, `--encrypt`: so that only those who get it can read it, and signed. This needs a key of your own
+  and one of everybody who gets it. Otherwise it says what is missing and sends nothing
+- `-P`, `--plain`: neither signed nor encrypted. Without these three it does what you have chosen with
+  your keys in the window
 
 The mail is put to those that wait and is sent in the background, also later when there is no
 network. If the server refuses it, that is said in the window.
 
+A mail that is signed or encrypted has a line "Security:" above its text, with what is known about
+it. The keys are those of the window, where you also make one.
+
 The password has to be in the keyring: check "Keep the password" in the window. Otherwise the command
-asks for it, but only on a terminal.
+asks for it, but only on a terminal. The same holds for the password of your key.
 
 ## Examples
 
