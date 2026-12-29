@@ -289,7 +289,7 @@ them.
 | `fork()`, `fork(keep)` | make a copy of this program, which goes on from here as well: 0 in the copy, and the number of the copy in the one that called it, which `process_wait`, `process_event` and `process_stop` take (for the last 256 that ended; nobody has to wait for one); with a list of handles, the copy has only these of the sockets and pipes that are open; on Windows it takes as long as [starting a program](08-windows.md) ([`std/workers`](std/workers.md) is easier) |
 | `signal_action(name[, how])` | what happens when a signal comes, `"default"`, `"ignore"` or `"count"`; with `how`, change it |
 | `signals_seen()` | the names of the counted signals that came since the last call |
-| `interrupted()` | how many times the program has been asked to stop (Ctrl-C, SIGTERM); from the first call on, those are counted instead of ending it |
+| `interrupted()` | how many times the program has been asked to stop (Ctrl-C, SIGTERM; on Windows also when its console is closed or the user logs off, and then it has five seconds); from the first call on, those are counted instead of ending it |
 | `terminal_group([group])` | the process group that has the terminal, or `none`; with `group`, give it to that one |
 | `user_ids()` | who the program runs as: a dict with `uid`, `gid` and `groups` (not on Windows) |
 | `getpid()` | the number of this process |
