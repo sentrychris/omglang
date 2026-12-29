@@ -139,7 +139,8 @@ proc sys_open(p, upath, flags, mode) {
     }
     if (flags & O_PATH) != 0 { return named_open(p, path, flags) }
     if list_find(path) != 0 {
-        return list_open(p, path, flags)
+        alloc shut := land_open_made(p, path, LAND_LIST)
+        return shut != 0 ? shut : list_open(p, path, flags)
     }
     alloc open := procfd_of(path)
     if open >= 0 {
@@ -154,7 +155,8 @@ proc sys_open(p, upath, flags, mode) {
             return 0 - ENOTDIR
         }
         if dev > 0 {
-            return dev_open(p, dev, flags)
+            alloc shut := land_open_made(p, path, land_wants(flags, 0))
+            return shut != 0 ? shut : dev_open(p, dev, flags)
         }
         return dev
     }
@@ -176,6 +178,7 @@ proc sys_open(p, upath, flags, mode) {
     if r > 0 { r := open_pipe(p, d, r, flags) }
     if r == 0 - ENOENT {
         r := text_open(p, d, path, flags)
+        if r == 0 { r := land_open_made(p, path, land_wants(flags, 0)) }
     }
     if r < 0 {
         fd_drop(p, fd)
@@ -219,11 +222,11 @@ proc sys_open_look(p, d, path, flags) {
     if idx < 0 {
         return (flags & O_DIRECTORY) != 0 ? idx : OPEN_GO_ON
     }
-    return sys_open_node(d, idx, flags)
+    return sys_open_node(d, idx, fs_found_in, flags)
 }
 
-# The same for what is at a node.
-proc sys_open_node(d, idx, flags) {
+# The same for what is at a node, found in directory `by`.
+proc sys_open_node(d, idx, by, flags) {
     alloc writing := (flags & (O_ACCMODE | O_TRUNC)) != 0
     if fs_is_dir(idx) {
         if writing or (flags & O_CREAT) != 0 {
@@ -235,6 +238,7 @@ proc sys_open_node(d, idx, flags) {
         if (flags & O_NOATIME) != 0 and fs_owns(idx) == 0 {
             return 0 - EPERM
         }
+        if land_open(d, idx, by, flags, 0) != 0 { return 0 - EACCES }
         __poke64(d + FD_FILE, fs_hold(idx))
         __poke64(d + FD_KIND, FD_DIR)
         notify_open(d, NEWS_OPEN)
@@ -252,6 +256,7 @@ proc sys_open_node(d, idx, flags) {
     if (flags & O_NOATIME) != 0 and fs_owns(idx) == 0 {
         return 0 - EPERM
     }
+    if land_open(d, idx, by, flags, 0) != 0 { return 0 - EACCES }
     if (fs_mode(idx) & MODE_TYPE) == MODE_PIPE {
         alloc named := of_get(fs_vol_of(idx), idx & NODE_MASK)
         return named < 0 ? named : fifo_hold(named)
@@ -260,7 +265,8 @@ proc sys_open_node(d, idx, flags) {
 }
 
 proc sys_open_locked(p, d, path, flags, mode) {
-    if fuse_mine() < 0 {
+    alloc again := fuse_mine() >= 0
+    if again == 0 {
         alloc r := sys_open_look(p, d, path, flags)
         if r != OPEN_GO_ON { return r }
     }
@@ -268,7 +274,17 @@ proc sys_open_locked(p, d, path, flags, mode) {
     fuse_how := flags
     alloc f := of_open_as(cwd, path, (flags & O_CREAT) != 0, mode)
     fuse_how := 0
-    return f < 0 ? f : sys_open_file(d, f, flags, of_made)
+    if f < 0 { return f }
+    alloc made := of_made
+    if made != 0 or again {
+        # As on Linux, a new file stays if the program may make it and not open it.
+        alloc r := land_open(d, fs_node(__peek64(f + OF_VOL), __peek64(f + OF_ENT)), -1, flags, made)
+        if r != 0 {
+            of_put(f)
+            return r
+        }
+    }
+    return sys_open_file(d, f, flags, made)
 }
 
 # File f, which is the caller's to give away, becomes open file d. `made` is 1 if it is new.
@@ -408,7 +424,7 @@ proc sys_read(p, fd, ubuf, n) {
 
 # Whether nobody can ever read from such an open file, or write to it.
 proc fd_never(kind, writes) {
-    if kind == FD_EPOLL or kind == FD_PROGRAM { return 1 }
+    if kind == FD_EPOLL or kind == FD_PROGRAM or kind == FD_LAND { return 1 }
     return writes != 0 and (kind == FD_TIMER or kind == FD_SIGNAL)
 }
 
@@ -1038,7 +1054,7 @@ proc file_stat(p, d, ustat) {
         }
         if fd_is_pipe(kind) { mode := S_IFIFO }
         if kind == FD_SOCKET or kind == FD_LOCAL { mode := S_IFSOCK }
-        if kind == FD_SIGNAL or kind == FD_EPOLL or kind == FD_COUNT or kind == FD_TIMER or kind == FD_NOTIFY or kind == FD_PROGRAM { mode := 0x180 }
+        if kind == FD_SIGNAL or kind == FD_EPOLL or kind == FD_COUNT or kind == FD_TIMER or kind == FD_NOTIFY or kind == FD_PROGRAM or kind == FD_LAND { mode := 0x180 }
         if kind == FD_QUEUE { return mq_stat(p, __peek64(d + FD_FILE), ustat) }
         alloc dev := file_dev(d)
         __poke64(p + P_RDEV, dev_number(dev))
@@ -1404,7 +1420,7 @@ proc two_names(p, old_dir, uold, new_dir, unew, how) {
 alloc MS_OTHERS        := 0x1E3000        # to show or move what is mounted already, which is not here
 
 proc sys_mount(p, usource, utarget, utype, flags, udata) {
-    if user_is_root(p) == 0 {
+    if user_is_root(p) == 0 or land_may_mount(p) == 0 {
         return 0 - EPERM
     }
     if (flags & MS_REMOUNT) != 0 {
@@ -1464,6 +1480,10 @@ proc sys_umount(p, utarget, flags) {
         return 0 - EINVAL
     }
     alloc dir := __peek64(p + P_CWD)
+    if land_may_mount(p) == 0 {
+        alloc there := path_made_up(path) ? 0 : fs_find(dir, path)
+        return there < 0 ? there : 0 - EPERM
+    }
     if (flags & UMOUNT_NOFOLLOW) != 0 {
         alloc node := fs_find_as(dir, path, 0)
         if node >= 0 and fs_node_kind(node) == ENT_LINK { return 0 - EINVAL }
@@ -1597,7 +1617,9 @@ proc file_cut(p, cwd, path, len) {
     alloc r := 0
     if fuse_mine() < 0 {
         r := fs_find(cwd, path)
-        if r >= 0 and fs_is_dir(r) == 0 and fs_may(r, MAY_WRITE) == 0 { r := 0 - EACCES }
+        if r >= 0 and fs_is_dir(r) == 0 {
+            if fs_may(r, MAY_WRITE) == 0 or land_may(r, fs_found_in, LAND_CUT) != 0 { r := 0 - EACCES }
+        }
     }
     if r >= 0 { r := of_open(cwd, path, 0) }
     fs_leave()
@@ -1621,6 +1643,7 @@ proc sys_truncate_fd(p, fd, len) {
     if limit_length(p, len) != 0 {
         return 0 - EFBIG
     }
+    if __peek64(d + FD_WHOLE) != 0 { return 0 - EACCES }
     return file_set_len(p, __peek64(d + FD_FILE), len)
 }
 
