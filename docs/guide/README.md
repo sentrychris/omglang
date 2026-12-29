@@ -1,0 +1,33 @@
+# Learn OMG
+
+This guide takes you from the first line to programs that are worth keeping: a tool for the
+command line, a report from a folder of files, a window. You need no other
+language for it. If you know one, you will be quick, and
+[coming from Python](coming-from-python.md) or
+[coming from JavaScript](coming-from-javascript.md) tells you in ten minutes what is
+different here.
+
+| | |
+| --- | --- |
+| [1. First steps](01-first-steps.md) | Get OMG, run a program, make a mistake and read what it says |
+| [2. Values and names](02-values.md) | Numbers, texts, true and false, and what can be done with them |
+| [3. Decisions and loops](03-decisions-and-loops.md) | `if`, `match`, `for` and `loop` |
+| [4. Lists and dicts](04-lists-and-dicts.md) | Many values in one |
+| [5. Procs and modules](05-procs-and-modules.md) | Naming what a program does, and using what others have written |
+| [6. When things go wrong](06-when-things-go-wrong.md) | Errors, checks and tests |
+| [7. A tool for the command line](07-command-line-tool.md) | A list of things to do, with options and a help text |
+| [8. Files and data](08-files-and-data.md) | Read a folder of bank statements and add them up |
+| 9 and 10 | A web service, and data from other computers: these pages come with `std/http` and `std/fetch`, which are being made. Until then, [the HTTP server](../09-http-server.md) |
+| [11. A program with a window](11-window.md) | Buttons, fields and a picture that you draw |
+| [12. Where next](12-where-next.md) | Classes, speed, packages, and the rest of the manual |
+
+Every program in here is complete, and the tests of OMG run each of them, so what a page
+says is what you get. Type them in rather than copy them: that is how they stay with you.
+At the end of each page is something to try, with an answer to look at afterwards.
+
+Without installing anything you can try most of the first six pages in the
+[playground](https://versyx.digital/omglang/playground/).
+
+When you look for something: [every module of the library](../std/README.md),
+[the language on one long page](../03-language-tour.md), and
+[the exact rules](../agents/language.md).
