@@ -23,6 +23,11 @@ cd "$REPO_ROOT"
 # the system's.
 export OMG_FONTS=tools/draw/fonts
 
+# And the same clock, unless a test says otherwise. (The settings of a desktop come before
+# this variable, so they are looked for in a folder that is empty.)
+export TZ=UTC
+export XDG_CONFIG_HOME="$TMPDIR_TEST/no-settings"
+
 BR_W="$TMPDIR_TEST/browser"
 BR_PORT=19971
 BR_TLS_PORT=19972
@@ -839,6 +844,15 @@ $(br_page --page-only --size 2176x1436 --zoom 2 tests/browser/pages/js/events.ht
         "$(tr -d '\r' < tests/browser/want/js-intl-duration.txt)" "$(br_page tests/browser/pages/js/intl-duration.html)"
     assert_eq "scripts write numbers, prices, lists and names in many languages, and find the form of a word, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-intl-numbers.txt)" "$(br_page tests/browser/pages/js/intl-numbers.html)"
+    # what is right in one place can be wrong in another: the answers of several, one after the other
+    br_dates=""
+    for br_zone in UTC America/New_York Europe/London Asia/Kolkata Australia/Lord_Howe America/Sao_Paulo; do
+        br_dates="$br_dates== $br_zone
+$(TZ=$br_zone br_page tests/browser/pages/js/dates-clock.html)
+"
+    done
+    assert_eq "Date in six time zones: hours that are left out or there twice, and texts that are read as dates, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-dates-clock.txt)" "${br_dates%?}"
     assert_eq "innerText of 157 small pages and 795 made up at random, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-inner.txt)" "$(br_page tests/browser/pages/js/inner.html)"
     assert_eq "URL, links and location, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-addresses.txt)" \
