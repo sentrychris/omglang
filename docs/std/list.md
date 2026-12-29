@@ -445,7 +445,7 @@ The item for which `key_fn` gives the least. Of several the first; of an empty l
 `none`.
 
 ```omg
-list.min_on(["pear", "fig", "apple"], proc(w) { return length(w) })      # "fig"
+list.min_on(["pear", "fig", "apple"], length)      # "fig"
 ```
 
 ## max_on
@@ -457,7 +457,7 @@ list.max_on(xs: List, key_fn: Proc | Dict)
 The item for which `key_fn` gives the most.
 
 ```omg
-list.max_on(["pear", "fig", "apple"], proc(w) { return length(w) })      # "apple"
+list.max_on(["pear", "fig", "apple"], length)      # "apple"
 ```
 
 ## sort
