@@ -1,0 +1,207 @@
+# tools/os/kernel/usage.omg
+#
+# What programs have used besides time (raw-mode x86-64): how often a page of memory had to
+# be brought, how much of it they had at most, what was read from and written to disks for
+# them, how often they waited and how often others were given their turn. getrusage and
+# wait4 tell it, and /proc/N/stat, status and io.
+#
+# Each thread counts for itself, in its own object, so nobody else writes there and it takes
+# no lock. What a thread has counted goes to its program when it ends (usage_join), and
+# what a program has counted to its parent when that has waited for it.
+
+alloc USED_FAULTS      := 0               # a page was brought without reading a disk,
+alloc USED_FAULTS_READ := 8               # and with
+alloc USED_READ        := 16              # bytes from disks,
+alloc USED_WROTE       := 24              # and those of files that changed in memory: they go
+                                          # to the disk later, when the kernel sees fit
+alloc USED_GAVE        := 32              # it stopped by itself, to wait for something,
+alloc USED_TAKEN       := 40              # and it did not, but another one had its turn
+alloc USED_IN          := 48              # what read gave it, from wherever, and write took,
+alloc USED_OUT         := 56
+alloc USED_READS       := 64              # and how many such calls there were
+alloc USED_WRITES      := 72
+alloc USED_COUNTS      := 80              # up to here they are added up
+alloc USED_PEAK        := 80              # pages at most: of the memory that it had before execve
+
+alloc RUSAGE_SIZE      := 144
+alloc USAGE_ALL        := 0               # what getrusage and wait4 can ask about: the program,
+alloc USAGE_CHILDREN   := -1              # all that it has waited for,
+alloc USAGE_THREAD     := 1               # this thread,
+alloc USAGE_BOTH       := -2              # the program and all that it has waited for
+
+proc used(p, what, n) {
+    return __poke64(p + P_USED + what, __peek64(p + P_USED + what) + n)
+}
+
+# The same for the program that this is done for, if there is one.
+proc used_here(what, n) {
+    alloc p := proc_current()
+    return p == 0 ? 0 : used(p, what, n)
+}
+
+# A call that moves bytes has given back `r`. With no open file it was none.
+proc used_moving(p, r, bytes, calls) {
+    if r > 0 { used(p, bytes, r) }
+    if r != 0 - EBADF { used(p, calls, 1) }
+    return r
+}
+
+# How many page faults there were in all programs, without and with reading a disk.
+alloc used_faults      := 0
+alloc used_faults_read := 0
+
+# A page fault has brought a page. `before` is what USED_READ was then. Interrupts are off.
+proc used_fault(p, before) {
+    if __peek64(p + P_USED + USED_READ) == before {
+        used_faults += 1
+        return used(p, USED_FAULTS, 1)
+    }
+    used_faults_read += 1
+    return used(p, USED_FAULTS_READ, 1)
+}
+
+# Another task has its turn now instead of the one in `slot`.
+proc used_turn(slot) {
+    alloc p := __peek64(slot + TASK_PROC)
+    if p == 0 { return 0 }
+    return used(p, __peek64(slot + TASK_STATE) == TASK_READY ? USED_TAKEN : USED_GAVE, 1)
+}
+
+# === How Much Memory ========================================================
+
+# The memory of a program is about to get less, or somebody asks: remember what it was.
+proc peak_note(space) {
+    alloc pages := __peek64(space + AS_PAGES) - __peek64(space + AS_TAKEN)
+    if pages > __peek64(space + AS_PEAK) { __poke64(space + AS_PEAK, pages) }
+    if __peek64(space + AS_BYTES) > __peek64(space + AS_PEAK_BYTES) { __poke64(space + AS_PEAK_BYTES, __peek64(space + AS_BYTES)) }
+    return __peek64(space + AS_PEAK)
+}
+
+# The first thread of a program is about to have other memory than this, or none.
+proc peak_keep(lead, space) {
+    return used_most(lead + P_USED_GONE, peak_note(space))
+}
+
+proc used_most(at, pages) {
+    if pages > __peek64(at + USED_PEAK) { __poke64(at + USED_PEAK, pages) }
+    return 0
+}
+
+# === Adding Up ==============================================================
+
+proc used_add(to, from) {
+    alloc i := 0
+    loop i < USED_COUNTS {
+        __poke64(to + i, __peek64(to + i) + __peek64(from + i))
+        i += 8
+    }
+    return used_most(to, __peek64(from + USED_PEAK))
+}
+
+# A thread has ended. Interrupts are off.
+proc usage_join(lead, thread) {
+    used_add(lead + P_USED_GONE, thread + P_USED)
+    return __memset(thread + P_USED, 0, USED_SIZE)
+}
+
+# A program has waited for its child, which has ended. Interrupts are off.
+proc usage_child(lead, child) {
+    usage_sum(lead + P_USED_CHILD, child)
+    return used_add(lead + P_USED_CHILD, child + P_USED_CHILD)
+}
+
+# Add to `at` what program `q` has used, with all its threads. Interrupts are off.
+proc usage_sum(at, q) {
+    alloc lead := __peek64(q + P_LEAD)
+    used_add(at, lead + P_USED_GONE)
+    if __peek64(lead + P_AS) != 0 { used_most(at, peak_note(__peek64(lead + P_AS))) }
+    alloc t := lead
+    loop t != 0 {
+        used_add(at, t + P_USED)
+        t := __peek64(t + P_NEXT_THREAD)
+    }
+    return 0
+}
+
+# One of these numbers of a whole program. Interrupts are off.
+proc usage_of(q, what) {
+    alloc lead := __peek64(q + P_LEAD)
+    alloc n := __peek64(lead + P_USED_GONE + what)
+    alloc t := lead
+    loop t != 0 {
+        n += __peek64(t + P_USED + what)
+        t := __peek64(t + P_NEXT_THREAD)
+    }
+    return n
+}
+
+# === Telling ================================================================
+
+# A struct rusage at `at`, in the kernel's memory. Interrupts are off.
+proc rusage_make(at, q, who) {
+    alloc sums := at + RUSAGE_SIZE - USED_SIZE              # made where they are not in the way
+    __memset(at, 0, RUSAGE_SIZE)
+    alloc lead := __peek64(q + P_LEAD)
+    alloc user := 0
+    alloc system := 0
+    if who == USAGE_THREAD {
+        user := thread_time(q, CPU_USER)
+        system := thread_time(q, CPU_SYSTEM)
+        used_add(sums, q + P_USED)
+        used_most(sums, peak_note(__peek64(q + P_AS)))
+    }
+    if who == USAGE_ALL or who == USAGE_BOTH {
+        user := proc_time(q, CPU_USER)
+        system := proc_time(q, CPU_SYSTEM)
+        usage_sum(sums, q)
+    }
+    if who == USAGE_CHILDREN or who == USAGE_BOTH {
+        user += __peek64(lead + P_CHILD_USER)
+        system += __peek64(lead + P_CHILD_SYSTEM)
+        used_add(sums, lead + P_USED_CHILD)
+    }
+    alloc faults := __peek64(sums + USED_FAULTS)
+    alloc faults_read := __peek64(sums + USED_FAULTS_READ)
+    alloc read := __peek64(sums + USED_READ)
+    alloc wrote := __peek64(sums + USED_WROTE)
+    alloc gave := __peek64(sums + USED_GAVE)
+    alloc taken := __peek64(sums + USED_TAKEN)
+    alloc peak := __peek64(sums + USED_PEAK)
+    __memset(at, 0, RUSAGE_SIZE)
+    timeval_put(at, user)
+    timeval_put(at + 16, system)
+    __poke64(at + 32, peak * 4)                 # in KiB
+    __poke64(at + 64, faults)
+    __poke64(at + 72, faults_read)
+    __poke64(at + 88, read >> 9)
+    __poke64(at + 96, wrote >> 9)
+    __poke64(at + 128, gave)
+    return __poke64(at + 136, taken)
+}
+
+proc sys_getrusage(p, who, uat) {
+    who := to_int(who)
+    if who != USAGE_ALL and who != USAGE_CHILDREN and who != USAGE_THREAD { return 0 - EINVAL }
+    alloc buf := __peek64(p + P_BUF)
+    alloc flags := hal_irq_save()
+    rusage_make(buf, p, who)
+    hal_irq_restore(flags)
+    return copy_to_user(__peek64(p + P_AS), uat, buf, RUSAGE_SIZE) == 0 ? 0 - EFAULT : 0
+}
+
+# /proc/N/io. Interrupts are off.
+proc usage_text(t, q) {
+    usage_line(t, "rchar: ", usage_of(q, USED_IN))
+    usage_line(t, "wchar: ", usage_of(q, USED_OUT))
+    usage_line(t, "syscr: ", usage_of(q, USED_READS))
+    usage_line(t, "syscw: ", usage_of(q, USED_WRITES))
+    usage_line(t, "read_bytes: ", usage_of(q, USED_READ))
+    usage_line(t, "write_bytes: ", usage_of(q, USED_WROTE))
+    return usage_line(t, "cancelled_write_bytes: ", 0)
+}
+
+proc usage_line(t, name, n) {
+    text_say(t, name)
+    text_dec(t, n)
+    return text_char(t, 10)
+}
