@@ -2197,11 +2197,27 @@ function _omg_windows_rename(was, path) {
     if (what === 'dir' && _omg_there(path) === 'other') throw _omg_no('ENOTDIR', 'not a directory');
     try { _omg_fs.renameSync(was, path); }
     catch (e) {
-        if (!what || !['EPERM', 'EACCES', 'EEXIST'].includes(e.code) || _omg_there(path) !== 'dir') throw e;
+        const there = _omg_there(path);
+        if (!what || !['EPERM', 'EACCES', 'EEXIST'].includes(e.code) || !there) throw e;
+        if (there !== 'dir') return _omg_windows_replace(was, path, e);
         if (what !== 'dir') throw _omg_no('EISDIR', 'is a directory');
         _omg_fs.rmdirSync(path);
         _omg_fs.renameSync(was, path);
     }
+}
+
+// Put a file where there is one that somebody has open, or that may not be
+// written. Windows can do that at once, but Node cannot ask for it: so the
+// old file gets another name first, and has it back when that was in vain.
+function _omg_windows_replace(was, path, why) {
+    const aside = path + '.' + process.pid + '-' + Date.now() + '.old';
+    try { _omg_fs.renameSync(path, aside); } catch (e) { throw why; }
+    try { _omg_fs.renameSync(was, path); }
+    catch (e) {
+        _omg_fs.renameSync(aside, path);
+        throw why;
+    }
+    _omg_fs.unlinkSync(aside);
 }
 
 function omg_file_rename(old_path, new_path) {
@@ -2262,7 +2278,13 @@ function omg_file_open(path, mode, allowed) {
             if (there && mode.startsWith('x')) throw _omg_no('EEXIST', 'it is there already');
             if (there && p.held && there.isSymbolicLink()) throw _omg_no('ELOOP', 'it is a link');
         }
-        made = _omg_fs.openSync(path, how | (p.held ? c.O_NOFOLLOW | 0 : 0), perms);
+        try { made = _omg_fs.openSync(path, how | (p.held ? c.O_NOFOLLOW | 0 : 0), perms); }
+        catch (e) {
+            // A hidden file of Windows cannot be made again, only be emptied.
+            if (!_omg_on_windows || e.code !== 'EPERM' || !(how & c.O_TRUNC) || _omg_there(path) !== 'other') throw e;
+            made = _omg_fs.openSync(path, how & ~(c.O_CREAT | c.O_TRUNC));
+            _omg_fs.ftruncateSync(made, 0);
+        }
         st = _omg_fs.fstatSync(made);
         if (st.isDirectory()) {
             _omg_fs.closeSync(made);
