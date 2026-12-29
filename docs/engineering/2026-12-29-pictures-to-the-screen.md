@@ -160,6 +160,36 @@ Pictures shown in a second, the best of two or three runs, the versions taking t
 What a picture costs at 3840x2160, in ms of processor time: the program 18 to 27 before and 10 to 11
 now, the server 19 to 21 before and 8 to 9 now.
 
+## Late all the time
+
+The best of a few runs hides how far they lie apart: the first film above showed between 50 and 96 of 96
+pictures in four seconds on a screen of 1920x1080. When one run shows half as many as the next, the
+decoder was not too slow. It made 24 pictures a second, but was 200 to 330 ms late with all of them, for as long as
+the film went on. They came four at a time, all late, and the window rightly shows only the last of those.
+
+- With helpers a picture needs some 300 ms from its packet to the window, although one comes every
+  40. The decoder left out what was too late when its packet was given to a helper. None was, then. Now it
+  looks at how late the last four came out, and leaves out the next one that no other needs, until that is
+  made up for.
+- A film began when its first picture was there, with none behind it. Now the clock waits until there are
+  three more, or for 300 ms.
+- At exactly half the size each pixel has a colour of its own. A loop for that takes 11 ms for a
+  picture of 3840x2160 on one processor, in place of 19.
+
+Pictures shown of all in four seconds, the mean of four runs (six in the second line), taking turns:
+
+| Film | Screen | Before | Now |
+| --- | --- | --- | --- |
+| 3840x2160, 24 a second | 1920x1080 | 74 of 97 (50 to 96) | 91 of 97 (75 to 97) |
+| 3840x2160, 24 a second | 3840x2160 | 66 of 97 (52 to 84) | 78 of 97 (65 to 91) |
+| 3840x2160, 60 a second | 1920x1080 | 72 of 221 | 77 of 214 |
+| 1920x1080, 60 a second | 3840x2160 | 133 of 241 | 135 of 241 |
+
+The last two are too much for four processors either way, and the difference is within what runs differ by.
+`test_late` in [`films_test.omg`](../../tests/films/films_test.omg) has a decoder made for the purpose that shows the same
+without a clock: one that is a fifth too slow was up to 472 ms late, and is now at most 136 ms, with 48 pictures of 400 left out
+in place of 41.
+
 ## What follows
 
 - A film with 60 pictures a second still loses half of them at 3840x2160. The decoder, the
