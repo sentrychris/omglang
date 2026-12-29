@@ -74,7 +74,8 @@ order, each only if it is wanted:
 | `.2` | digits behind the point, for an Int too; for a String the most characters it may have |
 | `x` `X` `b` `o` | an Int in base 16, 2 or 8 (`-ff` for -255). `f` changes nothing, but alone it means `.6` |
 
-`f"{7:02}"` is `07`, `f"{2.5:8.2}"` is `    2.50`, `f"{n:,}"` is
+`0` goes with neither a side nor a comma, and `x`, `X`, `b` and `o` with
+neither a comma nor digits (a SyntaxError). `f"{7:02}"` is `07`, `f"{2.5:8.2}"` is `    2.50`, `f"{n:,}"` is
 `1,234,567`, `f"{255:08b}"` is `11111111`, `f"{name:<{width}}"` takes the
 width from an expression, and so may the digits. The digits are those of
 the exact value, rounded to the nearest and from the middle to the even one
@@ -307,8 +308,9 @@ Bool against an Int and raises TypeError.
     targets (`{k: v for [k, v] in pairs}`).
   - Works on lists, byte lists, strings, dicts, and zero-allocation
     `a..b` / `a..=b` ranges. Loop variable(s) are scoped to the
-    comprehension (they do not leak or overwrite outer variables, and
-    closures created inside capture each iteration's own value).
+    comprehension (they do not leak or overwrite outer variables). In a
+    proc, closures created inside capture each iteration's own value; at the
+    top level they share one variable and see the last, as in a loop there.
 
 ### Arithmetic
 
@@ -383,8 +385,8 @@ Bool against an Int and raises TypeError.
   `alloc` still mean the enclosing proc's variable, so
   `alloc i := i` makes a copy of it.
 - Procs can be passed around as values (`alloc f := add`,
-  `[add, sub]`, `{run: run}`), and so can a string that names a
-  proc: `alloc g := "add"  g(1, 2)` works. Builtins cannot be used as
+  `[add, sub]`, `{run: run}`). A string that names a proc is not one:
+  `alloc g := "add"  g(1, 2)` is a TypeError. Builtins cannot be used as
   values (`alloc f := length` raises UndefinedIdentError); wrap one in
   a proc.
 - Anonymous inline procs work in any expression position:
@@ -573,7 +575,9 @@ Rules and semantics:
 - **Statics**: `static alloc name := expr` and `static proc name(...)`
   live on the class object (`Animal.count`, `Animal.kingdom()`). Subclasses
   inherit parent static procs and may override them or declare their own
-  `static alloc` fields.
+  `static alloc` fields. They have the parent's static fields too, but as a
+  copy from when the class was made: `Animal.count += 1` leaves `Dog.count`
+  as it is.
 - **First-class & local classes**: classes are runtime values — they can
   be assigned to variables, returned from procs, passed to functions,
   used with `|>`, or declared inside procs (capturing enclosing locals,
