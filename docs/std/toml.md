@@ -75,3 +75,5 @@ A dict as TOML, that `parse` makes the same dict of: first what is simple, then 
 toml.stringify({title: "My site", server: {port: 8080}})
     # "title = \"My site\"\n\n[server]\nport = 8080\n"
 ```
+
+An object is written as what its `to_data()` gives, as in std/json.

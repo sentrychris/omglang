@@ -85,6 +85,8 @@ The options:
   text, a list or a dict, and gives what stands there instead. Without it a tag that YAML does not know is a ValueError.
 - `most`: how many values names may bring in (`*name`). Usually it is 100,000, and 10 more for each byte of the text.
   A text of a few lines could otherwise stand for a billion.
+- `numbers`: a proc that makes a number of a text, such as `decimal.of`, for amounts that have to stay exact. It is
+  called for each number with a point or an exponent, and for each whole one that does not fit into an Int. All others are Ints.
 
 ```omg
 yaml.parse("queue: !Ref jobs", {tags: proc(tag, value) { return tag + " " + value }})    # {queue: "!Ref jobs"}
@@ -120,7 +122,7 @@ yaml.stringify({country: "no", at: "12:30", start: "cd /app\n./shop\n"})
 `parse` gives the same value back, and so do other readers, those of version 1.1 too: a String that one of them would take
 for something else stands in quotes. A byte list is a list of numbers, as in std/json.
 
-A proc or an object is a TypeError. More than 128 levels are a ValueError, and so is a list or a dict that is inside of
+An object is written as what its `to_data()` gives, a Decimal as its text; without that proc it is a TypeError, as a proc is. More than 128 levels are a ValueError, and so is a list or a dict that is inside of
 itself.
 
 ## stringify_all

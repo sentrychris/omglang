@@ -175,6 +175,7 @@ Exact numbers with digits behind the point, for money and everything else that i
 - [`abs(): Decimal`](decimal.md#decimalabs): The same number without its sign.
 - [`sign(): Int`](decimal.md#decimalsign): -1 for a number below 0, 1 for one above, and 0 for 0.
 - [`to_int(): Int`](decimal.md#decimalto_int): The same number as an Int.
+- [`to_data(): String`](decimal.md#decimalto_data): Its text, which is what JSON, YAML and others write for it.
 - [`to_float(): Float`](decimal.md#decimalto_float): The Float that is nearest to it.
 - [`decimal.of(value: String | Int | Decimal): Decimal`](decimal.md#of): The number that a text, an Int or another Decimal stands for.
 - [`decimal.from_float(value: Float | Int): Decimal`](decimal.md#from_float): The number that a Float is shown as, with the fewest digits that mean this Float.
@@ -478,7 +479,7 @@ The rules of the world's time zones, for `std/time`. [More](zones.md)
 
 Reading and writing JSON (RFC 8259). [More](json.md)
 
-- [`json.parse(text: String)`](json.md#parse): The value that a text in JSON stands for.
+- [`json.parse(text: String, options: Dict := {})`](json.md#parse): The value that a text in JSON stands for.
 - [`json.stringify(val): String`](json.md#stringify): A value as JSON on one line, without blanks: to send, or for a file with one value on each line.
 - [`json.pretty(val, indent_spaces: Int := 2): String`](json.md#pretty): A value as JSON that people like to read: each thing on a line of its own, `indent_spaces` further in for each level.
 
