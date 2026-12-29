@@ -64,10 +64,10 @@ conf_run() {
     esac
 }
 
-# The interpreter and JavaScript have no coroutines so far, and say so.
+# The interpreter has no coroutines so far, and says so.
 lacks_coroutines() {
     case "$1" in
-        vm|js) ;;
+        vm) ;;
         run) [ "$(omg_default_target)" = c ] || return 1 ;;
         *) return 1 ;;
     esac
