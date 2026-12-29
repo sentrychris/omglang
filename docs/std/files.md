@@ -52,8 +52,8 @@ files.walk("trip")                         # ["trip/photos", "trip/plan.txt"]
 files.remove_tree(path: String)
 ```
 
-Remove whatever is at `path`: a file, a link, or a folder with everything in it.
-Nothing there is fine. Below `path` every name is looked up in the folder that is open
+Remove whatever is at `path`: a file, a link, or a folder with everything in it. It does
+not ask, and there is no way back. Nothing there is fine. Below `path` every name is looked up in the folder that is open
 for it, so nobody who puts a link in the way meanwhile can have something elsewhere
 removed.
 
@@ -114,7 +114,8 @@ files.each_line(path: String, fn: Proc | Dict)
 ```
 
 Give `fn` one line after the other. The file is never in memory as a whole, so it may
-have any size. When `fn` returns false, that was the last one.
+have any size; only a single line has to fit. When `fn` returns false, that was the last
+one.
 
 ```omg
 alloc longest := ""
@@ -144,8 +145,14 @@ files.read_bytes("dot.bin")                # [1, 2, 255]
 files.copy(from: String, to: String)
 ```
 
-Copy a file, or a folder with everything in it. A file that is there already is
-replaced. Permissions and links are copied, owners and times are not.
+Copy a file, or a folder with everything in it. A file that is there already is replaced as
+a whole, and what a folder has besides stays.
+
+Permissions are copied, but not those that lend somebody's rights to a program (set-user-ID).
+Owners and times are not. Until all is there, only this user can look into new folders.
+Links in a folder stay links, and none that is in the way is followed: a file replaces it,
+and for a folder it is an error. Of `from` and `to` themselves it is what they lead to that
+counts.
 
 ```omg
 files.save("a.txt", "hello")
