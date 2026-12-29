@@ -21,6 +21,8 @@ bin/omg --build tests/fuzz/fuzz.omg /tmp/fuzz
 /tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --typed 3
 # only coroutines, which generators and tasks are made of
 /tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --coroutines 1
+# only files that import each other from everywhere
+/tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --imports 4
 # damaged programs, for ten minutes
 /tmp/fuzz syntax tests/conformance/*.omg std/*.omg tools/*/*.omg \
     --seed $RANDOM$RANDOM --count 1000000 --seconds 600
@@ -65,16 +67,19 @@ others take fields away or put something of another kind there.
 that store into fields with the same names in all the ways there are, of objects of
 several classes and of plain dicts. It writes them as text, which `parse` reads: easier to
 extend than trees, where a new sort needs no expressions from `generate.omg`.
+In three programs of ten the classes come from two files, one with the parents and one with
+procs that make a class from a parent they get, imported in either order: whichever comes first
+is compiled before anybody has read the other. Most of the others have interfaces, which stand in types
+and behind `is`, also while fields are taken away.
 `coroutines.omg` writes a sixth sort, as text too (`--coroutines 1`): procs that stand
 still between the parts of a list, in an argument, in `finally`, in a method or in an
 operator of a class, and somebody who goes from one to the other, ends some early and lets
 go of others. The reference does this with coroutines of its own, so a mistake that machine
 code makes there may be made twice. The other ways show it.
+`imports.omg` writes a seventh sort (`--imports 4`): files that import each other from
+branches, loops, procs, classes, `finally` and `defer`. Each says when it runs, and some fail
+the first times.
 Then:
-In three programs of ten the classes come from two files, one with the parents and one with
-procs that make a class from a parent they get, imported in either order: whichever comes first
-is compiled before anybody has read the other. Most of the others have interfaces, which stand in types
-and behind `is`, also while fields are taken away.
 
 - the text parses to the same tree again;
 - `omg --check` has nothing to say about it;
@@ -175,6 +180,7 @@ test the area again.
 | `fields.omg` | writes procs that take several fields of a dict in a row |
 | `typed.omg` | writes classes whose fields have types, and what stores into them |
 | `coroutines.omg` | writes procs that stand still and go on later, and who runs them |
+| `imports.omg` | writes files that import each other from everywhere |
 | `damage.omg` | breaks real programs |
 | `mistakes.omg`, `mistakes.txt` | puts mistakes into the toolchain to see whether the fuzzer finds them |
 | `prelude.omg` | a few procs at the top of every random program, which print values in a way that shows their types |

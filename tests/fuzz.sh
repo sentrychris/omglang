@@ -89,6 +89,7 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
     fuzz_start typed programs --seed 1 --count 60 --typed 3 --ways "$FUZZ_WAYS"
     fuzz_start coroutines programs --seed 1 --count 60 --coroutines 1 --ways "$FUZZ_WAYS"
     fuzz_start newer programs --seed 1 --count 60 --with operators,generators,keys,names --ways "$FUZZ_WAYS"
+    fuzz_start imports programs --seed 1 --count 60 --imports 4 --ways "$FUZZ_WAYS"
     fuzz_result corpus "the reference gives the corpus's stated answers"
     if [ -n "$FUZZ_C" ]; then
         fuzz_start through_c programs --seed 1001 --count 12 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
@@ -98,6 +99,7 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
         fuzz_start typed_c programs --seed 1001 --count 8 --typed 3 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
         fuzz_start coroutines_c programs --seed 1001 --count 8 --coroutines 1 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
         fuzz_start newer_c programs --seed 1001 --count 8 --with operators,generators,keys,names --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
+        fuzz_start imports_c programs --seed 1001 --count 8 --imports 4 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
     fi
     fuzz_result damaged "damaged programs get a proper error, never a crash"
     fuzz_start known known --ways "$FUZZ_KNOWN" --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
@@ -108,6 +110,7 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
     fuzz_result typed "random programs with types of fields: $FUZZ_WAYS agree with the reference"
     fuzz_result coroutines "random programs with coroutines: $FUZZ_WAYS agree with the reference"
     fuzz_result newer "random programs with operators, generators and arguments with names: $FUZZ_WAYS agree with the reference"
+    fuzz_result imports "random files that import each other: $FUZZ_WAYS agree with the reference"
     if [ -n "$FUZZ_C" ]; then
         fuzz_result through_c "random programs through C, the same"
         fuzz_result loops_c "random loops through C, the same"
@@ -116,6 +119,7 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
         fuzz_result typed_c "programs with types of fields through C, the same"
         fuzz_result coroutines_c "programs with coroutines through C, the same"
         fuzz_result newer_c "programs with operators, generators and arguments with names through C, the same"
+        fuzz_result imports_c "files that import each other through C, the same"
     else
         echo "  (through C skipped: no C compiler installed)"
     fi
