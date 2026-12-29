@@ -1,0 +1,467 @@
+;;;omg
+# Keyboards and mice on Bluetooth that do not exist: they have an adapter of air.omg each, and say through it what
+# such devices say. For tests, and for a machine in QEMU (stick.omg).
+#
+#     alloc k := things.Classic(air, "66:77:88:99:AA:BB", "Old keyboard", how, on)
+#     alloc m := things.Le(air, "C4:55:66:77:88:99", "Small mouse", how, on)
+#     k.type([[4, 0]])            the key A
+#     k.person(123456)            what somebody types on it, or whether they push "yes"
+#
+# `how` has {able: what it can do for a person, 0 shows, 1 shows and asks, 2 has keys, 3 nothing; wrong: it does this
+# wrong}, for Le also {curve: whether it knows Secure Connections, moves: whether its address changes}. `on` has asked(way,
+# number), which is what a person sees on the device, note(text), and lights(b).
+
+import "std/bytes" as bytes
+import "std/dict" as dict
+import "../../tools/bluetooth/lib/hci.omg" as hci
+import "../../tools/bluetooth/lib/l2cap.omg" as l2cap
+import "../../tools/bluetooth/lib/sdp.omg" as sdp
+import "../../tools/bluetooth/lib/secrets.omg" as secrets
+
+# What they say about their messages: 1 is eight keys and six more, and three lights that it takes; 2 one key for
+# music and the like; 3 a mouse with three buttons, 12 bits for each way and two wheels.
+alloc KEYBOARD := "05010906a1018501050719e029e71500250175019508810295017508810195057501050819012905910295017503910195067508150025650507190029658100c0"
+alloc MUSIC := "050c0901a1018502150026ff0319002aff03751095018100c0"
+alloc MOUSE := "05010902a10185030901a100050919012903150025019503750181029501750581010501093009311601f826ff07750c9502810609381581257f750895018106050c0a380295018106c0c0"
+
+# --- what both have ---------------------------------------------------------------------------------------
+
+class Thing {
+    proc init(air, address, name, how, on) {
+        self.jobs := air.jobs
+        self.name := name
+        self.how := {able: 3, wrong: "", curve: true, moves: false, **how}
+        self.on := on
+        self.adapter := air.adapter(address, {event: proc(b) { return self.hci.event(b) }, data: proc(b) { return self.hci.data(b) }})
+        self.key := none                # of the computer that it knows
+        self.peer := none               # its address
+        self.power_on()
+    }
+    proc power_on() {
+        self.hci := hci.Hci(self.adapter, self, self.jobs)
+        self.hci.has_room(8, 1021, 6, 251)
+        self.handle := -1
+        self.channels := none
+        self.safe := false
+        self.open := {}                 # classic: the channels,
+        self.told := {}                 # LE: which values the computer wants to hear of
+        self.smp := none
+        self.wants := none              # what to do with what a person says
+        return none
+    }
+    proc broken(why) { return self.on.note(f"broken: {why}") }
+    proc person(what) {
+        alloc then := self.wants
+        self.wants := none
+        return then == none ? none : then(what)
+    }
+    proc _ask(way, number, then) {
+        self.wants := then
+        return self.on.asked(way, number)
+    }
+    # Pulled out of reach, or its battery.
+    proc vanish() { return self.adapter.vanish() }
+    proc come_back() {
+        self.adapter.over := false
+        self.power_on()
+        return self.begin()
+    }
+    # Keys by their number in HID: [key, held], where `held` has the bits for Shift and the like.
+    proc type(keys) {
+        for [key, held] in keys {
+            self.message(1, to_bytes([held, 0, key, 0, 0, 0, 0, 0]))
+            self.message(1, bytes_repeat(0, 8))
+        }
+        return none
+    }
+    proc press(keys, held := 0) { return self.message(1, to_bytes([held, 0]) + to_bytes(keys) + bytes_repeat(0, 6 - length(keys))) }
+    proc move(dx, dy, buttons := 0, wheel := 0, side := 0) {
+        return self.message(3, to_bytes([buttons, dx & 255, (dx >> 8 & 15) | (dy & 15) << 4, dy >> 4 & 255, wheel & 255, side & 255]))
+    }
+}
+
+# --- classic -----------------------------------------------------------------------------------------------------
+
+class Classic extends Thing {
+    proc init(air, address, name, how, on) {
+        super.init(air, address, name, how, on)
+        self.found := true              # whether others can find it now
+        self.begin()
+    }
+    proc begin() {
+        alloc h := self.hci
+        h.ask(hci.RESET, to_bytes([]))
+        h.ask(hci.NAME, string_bytes(self.name) + bytes_repeat(0, 248 - length(string_bytes(self.name))))
+        h.ask(hci.CLASS, to_bytes([dict.get(self.how, "look", 0x40), 0x25, 0]))
+        if self.how.wrong != "old" { h.ask(hci.SIMPLE_PAIRING, to_bytes([1])) }
+        return h.ask(hci.LISTEN, to_bytes([self.found ? 3 : 2]))
+    }
+    # It calls the computer itself, as they do when a key wakes them up.
+    proc call() { return self.hci.ask(hci.CONNECT, self.peer + bytes.u16_le(0xCC18) + bytes_repeat(0, 4) + to_bytes([1])) }
+
+    proc event(code, b) {
+        alloc h := self.hci
+        match code {
+            case hci.E_WANTS {
+                self.peer := b[:6]
+                return h.ask(self.how.wrong == "refuses" ? hci.REJECT : hci.ACCEPT, b[:6] + to_bytes([self.how.wrong == "refuses" ? 0x0F : 1]))
+            }
+            case hci.E_CONNECTED {
+                if b[0] != 0 { return self.on.note(f"nobody answers ({b[0]})") }
+                self.handle := bytes.read_u16_le(b, 1)
+                self.called := self.adapter.air.link(self.adapter, self.handle).a == self.adapter
+                self.channels := l2cap.Channels(h.open(self.handle, false, proc(n, b) { return self.channels.heard(n, b) }), false, self.jobs)
+                self.channels.serve(l2cap.SDP, sdp.server([self._record()]))
+                self.channels.serve(0x11, proc(ch) { return self._channel("control") })
+                self.channels.serve(0x13, proc(ch) { return self._channel("messages") })
+                if self.how.wrong == "early" { self.channels.connect(0x13, self._channel("messages")) }
+                return self.called ? h.ask(hci.AUTHENTICATE, b[1:3]) : none
+            }
+            case hci.E_AUTHENTICATED { return b[0] == 0 ? h.ask(hci.ENCRYPT, b[1:3] + to_bytes([1])) : self.on.note(f"not trusted ({b[0]})") }
+            case hci.E_GONE {
+                self.open := {}
+                self.safe := false
+                h.close(self.handle)
+                if self.channels != none { self.channels.end("gone") }
+                self.handle := -1
+                return none
+            }
+            case hci.E_WANTS_KEY { return self.key == none ? h.ask(hci.NO_KEY, b[:6]) : h.ask(hci.KEY_IS, b[:6] + self.key) }
+            case hci.E_WANTS_ABILITY { return h.ask(hci.ABILITY_IS, b[:6] + to_bytes([self.how.able, 0, self.how.able == 3 ? 2 : 3])) }
+            case hci.E_COMPARE {
+                if self.how.able == 3 { return h.ask(hci.CONFIRM, b[:6]) }
+                return self._ask("compare", bytes.read_u32_le(b, 6), proc(yes) { return h.ask(yes == true ? hci.CONFIRM : hci.NOT_CONFIRM, b[:6]) })
+            }
+            case hci.E_WANTS_PASSKEY { return self._ask("type", 0, proc(n) { return h.ask(hci.PASSKEY_IS, b[:6] + bytes.u32_le(n)) }) }
+            case hci.E_PASSKEY { return self.on.asked("show", bytes.read_u32_le(b, 6)) }
+            case hci.E_PIN {
+                return self._ask("pin", 0, proc(n) {
+                    alloc pin := string_bytes(f"{n}")
+                    return h.ask(hci.PIN_IS, b[:6] + to_bytes([length(pin)]) + pin + bytes_repeat(0, 16 - length(pin)))
+                })
+            }
+            case hci.E_NEW_KEY {
+                self.key := b[6:22]
+                return none
+            }
+            case hci.E_ENCRYPTED {
+                if b[0] != 0 or b[3] == 0 { return none }
+                self.safe := true
+                self.channels.settle(true)
+                if self.called { self.channels.connect(0x11, self._channel("control")) }
+                return none
+            }
+            else { return none }
+        }
+    }
+    proc _record() {
+        return {
+            "0": sdp.wide(0x10001, 4), "1": [sdp.uuid(0x1124)], "4": [[sdp.uuid(0x100), sdp.wide(0x11, 2)], [sdp.uuid(0x11)]], "9": [[sdp.uuid(0x1124), sdp.wide(0x101, 2)]],
+            "518": [[sdp.wide(34, 1), self.how.wrong == "strange" ? random_bytes(200) : bytes.from_hex(KEYBOARD + MUSIC + MOUSE)]],
+        }
+    }
+    proc _channel(name) {
+        return {
+            open: proc(ch) {
+                self.open[name] := ch
+                if self.called and name == "control" { self.channels.connect(0x13, self._channel("messages")) }
+                return name == "messages" ? self.on.note("works") : none
+            },
+            heard: proc(b) { return length(b) > 1 and b[0] == 0xA2 ? self.on.lights(b[1:]) : none },
+            closed: proc(why) {
+                self.open := {k: v for k, v in self.open if k != name}
+                return none
+            },
+        }
+    }
+    proc message(number, b) { return has_key(self.open, "messages") ? self.open.messages.send(to_bytes([0xA1, number]) + b) : none }
+}
+
+# --- LE ----------------------------------------------------------------------------------------------------------
+
+alloc SERVICE := 0x2800
+alloc VALUE := 0x2803
+alloc TELLS := 0x2902
+alloc WHICH := 0x2908
+
+class Le extends Thing {
+    proc init(air, address, name, how, on) {
+        super.init(air, address, name, how, on)
+        self.stays := hci.address_bytes(address)
+        self.irk := random_bytes(16)
+        self.level := 87
+        self.table := []                # [kind, value], the first one has the number 1
+        self.at := {}                   # where the messages are in it, by their number
+        self._fill()
+        self.random := hci.address_bytes(address)
+        self.begin()
+    }
+    proc _add(kind, v) {
+        append(self.table, [kind, v])
+        return length(self.table)
+    }
+    proc _value(kind, does, v) {
+        self._add(VALUE, to_bytes([does]) + bytes.u16_le(length(self.table) + 2) + bytes.u16_le(kind))
+        return self._add(kind, v)
+    }
+    proc _fill() {
+        self._add(SERVICE, bytes.u16_le(0x1800))
+        self._value(0x2A00, 2, string_bytes(self.name))
+        self._add(SERVICE, bytes.u16_le(0x180F))
+        self.battery := self._value(0x2A19, 0x12, to_bytes([self.level]))
+        self._add(TELLS, to_bytes([0, 0]))
+        self._add(SERVICE, bytes.u16_le(0x1812))
+        self._value(0x2A4A, 2, to_bytes([0x11, 1, 0, 2]))
+        self._value(0x2A4B, 2, bytes.from_hex(KEYBOARD + MUSIC + MOUSE))
+        for [number, n] in [[1, 8], [2, 2], [3, 6]] {
+            self.at[f"{number}"] := self._value(0x2A4D, 0x12, bytes_repeat(0, n))
+            self._add(TELLS, to_bytes([0, 0]))
+            self._add(WHICH, to_bytes([number, 1]))
+        }
+        self.lights := self._value(0x2A4D, 0x0E, to_bytes([0]))
+        self._add(WHICH, to_bytes([1, 2]))
+        self._value(0x2A4C, 4, to_bytes([0]))
+        return none
+    }
+
+    proc begin() {
+        alloc h := self.hci
+        h.ask(hci.RESET, to_bytes([]))
+        # An address that only those know who have the key for it: a number with its first two bits 01, and what comes of it.
+        if self.how.moves {
+            alloc r := random_bytes(3)
+            r[0] := r[0] & 0x3F | 0x40
+            self.random := secrets.turned(r + secrets.ah(self.irk, r))
+        }
+        h.ask(0x2005, self.random)
+        return self._be_there()
+    }
+    proc _be_there() {
+        alloc h := self.hci
+        alloc name := string_bytes(self.name)[:20]
+        h.ask(0x2006, bytes.u16_le(32) + bytes.u16_le(48) + to_bytes([0, 1]) + bytes_repeat(0, 7) + to_bytes([7, 0]))
+        alloc b := to_bytes([2, 1, 6, 3, 0x19, self.how.wrong == "mouse" ? 0xC2 : 0xC1, 3, 3, 3, 0x12, 0x18])
+        h.ask(0x2008, to_bytes([length(b)]) + b + bytes_repeat(0, 31 - length(b)))
+        alloc more := to_bytes([length(name) + 1, 9]) + name
+        h.ask(0x2009, to_bytes([length(more)]) + more + bytes_repeat(0, 31 - length(more)))
+        return h.ask(0x200A, to_bytes([1]))
+    }
+
+    proc event(code, b) {
+        alloc h := self.hci
+        if code == hci.E_GONE {
+            h.close(self.handle)
+            self.handle := -1
+            self.safe := false
+            self.smp := none
+            self.told := {}
+            return self._be_there()
+        }
+        if code == hci.E_ENCRYPTED and b[0] == 0 {
+            self.safe := true
+            return self.smp == none ? none : self.smp.encrypted()
+        }
+        if code != hci.E_LE { return none }
+        if b[0] == hci.L_CONNECTED and b[1] == 0 {
+            self.handle := bytes.read_u16_le(b, 2)
+            self.peer := [b[5] & 1, b[6:12]]
+            self.smp := none
+            alloc pipe := h.open(self.handle, true, proc(n, b) { return self.channels.heard(n, b) })
+            self.channels := l2cap.Channels(pipe, true, self.jobs)
+            self.channels.fixed(4, proc(b) { return self._asked(b) })
+            self.channels.fixed(6, proc(b) {
+                if b[0] == 1 { self.smp := Answerer(proc(b) { return self.channels.send(6, b) }, self) }
+                return self.smp == none ? none : self.smp.heard(b)
+            })
+        }
+        if b[0] == hci.L_WANTS_KEY {
+            alloc key := self.smp != none and self.smp.short != none ? self.smp.short : (self.key == none ? none : self.key[0])
+            if key != none and self.smp == none and not bytes.equal(b[3:13], self.key[1]) { key := none }
+            return h.ask(key == none ? hci.LE_NO_KEY : hci.LE_KEY_IS, b[1:3] + (key == none ? to_bytes([]) : key))
+        }
+        return none
+    }
+    proc paired(key, sort) {
+        self.key := [key, sort]
+        return self.on.note("knows the computer")
+    }
+
+    # --- its table ---
+
+    proc _say(b) { return self.channels.send(4, b) }
+    proc _wrong(what, at, why) { return self._say(to_bytes([1, what]) + bytes.u16_le(at) + to_bytes([why])) }
+    proc _asked(b) {
+        alloc what := b[0]
+        if what == 2 { return self._say(to_bytes([3]) + bytes.u16_le(self.how.wrong == "small" ? 23 : 185)) }
+        alloc most := self.how.wrong == "small" ? 22 : 184
+        if what == 0x1E or what == 0xD2 { return none }
+        alloc at := length(b) >= 3 ? bytes.read_u16_le(b, 1) : 0
+        if what in [4, 8, 0x10] {
+            alloc to := bytes.read_u16_le(b, 3)
+            alloc kind := what == 4 ? 0 : bytes.read_u16_le(b, 5)
+            alloc [parts, size] := [[], 0]
+            for n in at..length(self.table) + 1 {
+                if n < 1 or n > to { continue }
+                alloc [k, v] := self.table[n - 1]
+                if what != 4 and k != kind { continue }
+                alloc p := what == 4 ? bytes.u16_le(n) + bytes.u16_le(k) : bytes.u16_le(n) + (what == 0x10 ? bytes.u16_le(self._end(n)) : to_bytes([])) + v[:most - 6]
+                if size != 0 and length(p) != size or (length(parts) + 1) * length(p) + 2 > most { break }
+                size := length(p)
+                append(parts, p)
+            }
+            if parts == [] { return self._wrong(what, at, 0x0A) }
+            return self._say(to_bytes([what + 1, what == 4 ? 1 : size]) + bytes.concat(parts))
+        }
+        if at < 1 or at > length(self.table) { return self._wrong(what, at, 1) }
+        alloc [kind, v] := self.table[at - 1]
+        # What is behind the keys is only for somebody who is known.
+        if not self.safe and kind >= 0x2A00 and kind != 0x2A00 { return self._wrong(what, at, 0x0F) }
+        if what == 0x0A { return self._say(to_bytes([0x0B]) + v[:most]) }
+        if what == 0x0C {
+            alloc from := bytes.read_u16_le(b, 3)
+            return from > length(v) ? self._wrong(what, at, 7) : self._say(to_bytes([0x0D]) + v[from:from + most])
+        }
+        if what == 0x12 or what == 0x52 {
+            if what == 0x12 { self._say(to_bytes([0x13])) }
+            if kind == TELLS { self.told[f"{at - 1}"] := b[3] != 0 }
+            if kind == TELLS and at - 1 == self.at["3"] { self.on.note("works") }
+            return at == self.lights ? self.on.lights(b[3:]) : none
+        }
+        return self._wrong(what, at, 6)
+    }
+    proc _end(n) {
+        loop n < length(self.table) and self.table[n][0] != SERVICE { n += 1 }
+        return n
+    }
+    proc tell(at, b) { return dict.get(self.told, f"{at}", false) ? self._say(to_bytes([0x1B]) + bytes.u16_le(at) + b) : none }
+    proc message(number, b) { return self.tell(self.at[f"{number}"], b) }
+    proc drain(level) { return self.tell(self.battery, to_bytes([level])) }
+}
+
+# The other half of tools/bluetooth/lib/smp.omg: that of the device.
+class Answerer {
+    proc init(send, thing) {
+        self.send := send
+        self.thing := thing
+        self.short := none              # the key for now, as it goes to the adapter
+        self.round := 0
+        self.secret := none
+        self.promise := none
+        self.wait := none               # a promise that has come before the person has typed the number
+    }
+    proc _say(what, b) { return self.send(to_bytes([what]) + b) }
+    # What has been damaged on the way, or comes at the wrong time, ends it, as in a real one.
+    proc heard(b) {
+        try { return self._heard(b) } except e: IndexError | KeyError | TypeError { return self._fail(8) }
+    }
+    proc _heard(b) {
+        match b[0] {
+            case 1 {
+                alloc how := self.thing.how
+                self.request := b
+                self.curve := how.curve and (b[3] & 8) != 0
+                self.gives := self.curve ? 2 : 3
+                self.response := to_bytes([2, how.able, 0, 5 | (how.curve ? 8 : 0), how.wrong == "short" ? 7 : 16, 0, self.gives])
+                self.way := how.able == 3 ? "none" : (how.able == 2 ? "type" : (how.able == 1 and self.curve ? "compare" : "show"))
+                self.send(self.response)
+                if self.way == "show" {
+                    self.secret := bytes.read_u32_le(random_bytes(4), 0) % 1000000
+                    self.thing.on.asked("show", self.secret)
+                } elif self.way == "type" {
+                    self.thing._ask("type", 0, proc(n) {
+                        self.secret := n
+                        alloc late := self.wait
+                        self.wait := none
+                        return late == none ? none : self.heard(late)
+                    })
+                }
+                return none
+            }
+            case 3 {
+                if self.way == "type" and self.secret == none {
+                    self.wait := b
+                    return none
+                }
+                self.promise := secrets.turned(b[1:])
+                self.mine := random_bytes(16)
+                return self._say(3, secrets.turned(self.curve ? secrets.f4(self.pair.x, self.x, self.mine, self._bit()) : self._old(self.mine)))
+            }
+            case 4 { return self._number(secrets.turned(b[1:])) }
+            case 0x0C {
+                self.pair := secrets.pair()
+                self.x := secrets.turned(b[1:33])
+                self.shared := secrets.shared(self.pair.secret, self.x, secrets.turned(b[33:]))
+                if self.thing.how.wrong == "mirror" { return self.send(b) }
+                self._say(0x0C, secrets.turned(self.pair.x) + secrets.turned(self.pair.y))
+                if self.way in ["show", "type"] { return none }
+                self.mine := random_bytes(16)
+                return self._say(3, secrets.turned(secrets.f4(self.pair.x, self.x, self.mine, 0)))
+            }
+            case 0x0D { return self._proof(secrets.turned(b[1:])) }
+            case 5 { return self.thing.on.note(f"pairing has failed ({b[1]})") }
+            else { return none }
+        }
+    }
+    proc _bit() { return 0x80 | (self.secret >> self.round & 1) }
+    proc _tk() {
+        alloc k := bytes_repeat(0, 16)
+        if self.secret != none { bytes.write_u32_be(k, 12, self.secret) }
+        return k
+    }
+    proc _us() { return [1, secrets.turned(self.thing.random)] }
+    proc _them() { return [self.thing.peer[0], secrets.turned(self.thing.peer[1])] }
+    proc _old(r) {
+        return secrets.c1(self._tk(), r, secrets.turned(self.request), secrets.turned(self.response), self._them()[0], self._them()[1], self._us()[0], self._us()[1])
+    }
+    proc _fail(why) { return self._say(5, to_bytes([why])) }
+    proc _number(theirs) {
+        if not self.curve {
+            if not bytes.equal(self._old(theirs), self.promise) { return self._fail(4) }
+            self.short := secrets.turned(secrets.s1(self._tk(), self.mine, theirs))
+            return self._say(4, secrets.turned(self.mine))
+        }
+        self.theirs := theirs
+        if self.way in ["show", "type"] {
+            if not bytes.equal(secrets.f4(self.x, self.pair.x, theirs, self._bit()), self.promise) { return self._fail(4) }
+            self.round += 1
+        }
+        self._say(4, secrets.turned(self.thing.how.wrong == "liar" ? random_bytes(16) : self.mine))
+        if self.way != "compare" { return none }
+        self.sure := false
+        return self.thing._ask("compare", secrets.g2(self.x, self.pair.x, theirs, self.mine), proc(yes) {
+            self.sure := yes == true
+            if yes != true { return self._fail(12) }
+            alloc late := self.wait
+            self.wait := none
+            return late == none ? none : self._proof(late)
+        })
+    }
+    proc _proof(theirs) {
+        if self.way == "compare" and not self.sure {
+            self.wait := theirs
+            return none
+        }
+        alloc a := to_bytes([self._them()[0]]) + self._them()[1]
+        alloc b := to_bytes([self._us()[0]]) + self._us()[1]
+        alloc [proof, key] := secrets.f5(self.shared, self.theirs, self.mine, a, b)
+        alloc r := self.way in ["show", "type"] ? self._tk() : bytes_repeat(0, 16)
+        if not bytes.equal(theirs, secrets.f6(proof, self.theirs, self.mine, r, secrets.turned(self.request[1:4]), a, b)) { return self._fail(11) }
+        self.short := secrets.turned(key)
+        return self._say(0x0D, secrets.turned(secrets.f6(proof, self.mine, self.theirs, r, secrets.turned(self.response[1:4]), b, a)))
+    }
+    proc encrypted() {
+        if self.short == none { return none }
+        alloc [key, sort] := [self.short, bytes_repeat(0, 10)]
+        self.short := none
+        if not self.curve {
+            key := random_bytes(16)
+            sort := random_bytes(10)
+            self._say(6, key)
+            # The number that says which key it is comes in front here, and behind the random one with the adapter.
+            self._say(7, sort[8:] + sort[:8])
+        }
+        self._say(8, secrets.turned(self.thing.irk))
+        self._say(9, to_bytes([1]) + self.thing.stays)
+        return self.thing.paired(key, sort)
+    }
+}
