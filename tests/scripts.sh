@@ -59,10 +59,12 @@ assert_eq "what stands for what" " all>all all>some all>language some>some langu
 
 section "Machines for a branch that somebody tries (scripts/ci-try.sh)"
 
-ci_try() { "$REPO_ROOT/scripts/ci-try.sh" "$@" 2>&1; }
+ci_try() { GITHUB_RUN_NUMBER="${ci_run:-3}" "$REPO_ROOT/scripts/ci-try.sh" "$@" 2>&1; }
 assert_eq "a branch that is tried, on systems that somebody names" \
-    '[{"os": "windows-latest", "what": "kinds repl", "part": "1/1", "suites": "kinds repl"},{"os": "macos-latest", "what": "kinds repl", "part": "1/1", "suites": "kinds repl"}]' "$(ci_try "windows mac" "kinds repl")"
-assert_eq "a suite that only that branch has" '[{"os": "ubuntu-24.04-arm", "what": "something-new", "part": "1/1", "suites": "something-new"}]' "$(ci_try arm something-new)"
+    '[{"os": "windows-latest", "what": "kinds repl", "part": "1/1", "line": "1/1, line 1", "suites": "kinds repl"},{"os": "macos-latest", "what": "kinds repl", "part": "1/1", "line": "1/1", "suites": "kinds repl"}]' "$(ci_try "windows mac" "kinds repl")"
+assert_eq "Intel Macs of two kinds, by turns" "macos-15-intel macos-26-intel" "$(for ci_run in 7 8; do ci_try intel-mac repl | cut -d '"' -f 4; done | xargs)"
+assert_eq "Windows on ARM" '[{"os": "windows-11-arm", "what": "ffi", "part": "1/1", "line": "1/1, line 3", "suites": "ffi"}]' "$(ci_run=5 ci_try windows-arm ffi)"
+assert_eq "a suite that only that branch has" '[{"os": "ubuntu-24.04-arm", "what": "something-new", "part": "1/1", "line": "short", "suites": "something-new"}]' "$(ci_try arm something-new)"
 assert_eq "all that a group has, on two machines" "$("$REPO_ROOT/tests/run.sh" --list language | sort)" \
     "$(ci_try windows language | grep -o '"suites": "[^"]*"' | cut -d '"' -f 4 | tr ' ' '\n' | sort)"
 assert_eq "no such system, nothing that could be anything else" "2 2" \
