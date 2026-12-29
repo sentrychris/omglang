@@ -404,54 +404,40 @@ fi
 
 # === Memory of strings ====================================================
 # Strings, conversions, dict keys and the messages of caught errors. Built
-# through C, every one of them used to stay until the program ended. Some
-# lines are left out there: what the failing expression was working with
-# is not freed in a C build (docs/agents/known-issues.md). Where omg itself
-# is built through C, as on macOS, that is every error on the VM too.
+# through C, every one of them used to stay until the program ended.
 section "Regression: strings are freed"
 STR="$REPO_ROOT/tests/regression/string_memory.omg"
 strings_freed() {
-    local label="$1" but="$2"
-    shift 2
-    assert_eq "$label" \
-        "$(printf '%s: freed\n' joined converted keys raised "runtime error" closure sometimes | grep -Ev "^($but):")" \
-        "$("$@" 2>&1 | grep -Ev "^($but):")"
+    local label="$1"
+    shift
+    assert_eq "$label" "$(printf '%s: freed\n' joined converted keys raised "runtime error" closure sometimes)" "$("$@" 2>&1)"
 }
-vm_but=none
-built_but=none
-if [ "$(omg_default_target)" = c ]; then
-    vm_but="raised|runtime error|sometimes"
-    built_but="runtime error"
-fi
-strings_freed "strings are freed on the VM" "$vm_but" "$OMG_NATIVE" --vm "$STR"
+strings_freed "strings are freed on the VM" "$OMG_NATIVE" --vm "$STR"
 "$OMG_NATIVE" --build "$STR" "$TMPDIR_TEST/string_memory" >/dev/null 2>&1
-strings_freed "strings are freed in builds" "$built_but" "$TMPDIR_TEST/string_memory"
+strings_freed "strings are freed in builds" "$TMPDIR_TEST/string_memory"
 if [ -n "$(omg_c_compiler)" ]; then
     "$OMG_NATIVE" --build "$STR" "$TMPDIR_TEST/string_memory_c" --target c >/dev/null 2>&1
-    strings_freed "strings are freed in C builds" "runtime error" "$TMPDIR_TEST/string_memory_c"
+    strings_freed "strings are freed in C builds" "$TMPDIR_TEST/string_memory_c"
 fi
 
 # === Memory of what an error interrupts ===================================
-# The values that an expression was working with, in every proc between the
-# error and the `try`. Nobody else's may go with them, so the ways without
-# the figures run on every back end; through C these values still stay.
+# The values that an expression was working with, and the variables, in every
+# proc between the error and the `try`. Nobody else's may go with them.
 section "Regression: what an error interrupts is freed"
 ERR="$REPO_ROOT/tests/regression/error_memory.omg"
 err_ways="text index list dict argument twelve overflow unknown type no_proc no_method method"
-err_ways+=" constructor key deep again file rename loop_"
+err_ways+=" constructor key deep again file rename count many bound called handler finally_ captured"
+err_ways+=" bytes byte frozen loop_"
 err_end="the others are as they were"
-if [ "$(omg_default_target)" != c ]; then
-    "$OMG_NATIVE" --build "$ERR" "$TMPDIR_TEST/error_memory" >/dev/null 2>&1
-    assert_eq "an error leaves nothing in x86-64 builds" \
-        "$(printf '%s: freed\n' $err_ways)"$'\n'"$err_end" "$("$TMPDIR_TEST/error_memory" 2>&1)"
+err_freed="$(printf '%s: freed\n' $err_ways)"$'\n'"$err_end"
+"$OMG_NATIVE" --build "$ERR" "$TMPDIR_TEST/error_memory" >/dev/null 2>&1
+assert_eq "an error leaves nothing in builds" "$err_freed" "$("$TMPDIR_TEST/error_memory" 2>&1)"
+if [ -n "$(omg_c_compiler)" ] && [ "$(omg_default_target)" != c ]; then
+    "$OMG_NATIVE" --build "$ERR" "$TMPDIR_TEST/error_memory_c" --target c >/dev/null 2>&1
+    assert_eq "nor in C builds" "$err_freed" "$("$TMPDIR_TEST/error_memory_c" 2>&1)"
 fi
 assert_eq "nor takes what others hold, on the VM" \
     "$(printf '%s\n' $err_ways)"$'\n'"$err_end" "$("$OMG_NATIVE" --vm "$ERR" 2000 2>&1)"
-if [ -n "$(omg_c_compiler)" ]; then
-    "$OMG_NATIVE" --build "$ERR" "$TMPDIR_TEST/error_memory_c" --target c >/dev/null 2>&1
-    assert_eq "nor in C builds" \
-        "$(printf '%s\n' $err_ways)"$'\n'"$err_end" "$("$TMPDIR_TEST/error_memory_c" 2000 2>&1)"
-fi
 
 # === Programs that share a log =============================================
 # What is said about an error was several writes, and the lines of two
@@ -573,6 +559,20 @@ assert_stdout "... in a build" "45000150000" "$TMPDIR_TEST/last_call"
 if [ -n "$(omg_c_compiler)" ]; then
     "$OMG_NATIVE" --build "$TMPDIR_TEST/last_call.omg" "$TMPDIR_TEST/last_call_c" --target c >/dev/null 2>&1
     assert_stdout "... in a C build" "45000150000" "$TMPDIR_TEST/last_call_c"
+    # A program with a `try` has a second stack there, for what an error frees.
+    cat > "$TMPDIR_TEST/second_stack.omg" <<'OMG_EOF'
+proc after(n, xs) {
+    if n == 0 { return xs }
+    return after(n - 1, [n, xs[0]])
+}
+emit after(300000, ["a"])
+proc without_end(n) { return [n, without_end([n])] }
+for _ in 0..3 { try { emit without_end(0) } except e { emit e } }
+OMG_EOF
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/second_stack.omg" "$TMPDIR_TEST/second_stack" --target c >/dev/null 2>&1
+    assert_eq "... in one with a try, which also has an end" \
+        "[1, 2] $(printf 'RuntimeError: maximum recursion depth exceeded %.0s' 1 2 3)" \
+        "$("$TMPDIR_TEST/second_stack" 2>&1 | tr -d '\r' | tr '\n' ' ')"
 fi
 if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/last_call.omg" "$TMPDIR_TEST/last_call.js" >/dev/null
