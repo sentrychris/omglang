@@ -182,6 +182,67 @@ test('types', () => {
     hasNot('emit ok ? f(x) : Int', 'Int', 'support.type');
 });
 
+test('types of procs, in brackets, and names for types', () => {
+    const src = 'proc first(xs: [Int], fits: proc(at: Int, String): (Bool | None), n: Int := 3): (proc(): Dog)? { return none }';
+    for (const name of ['xs', 'fits', 'at', 'n']) has(src, name, 'variable.parameter');
+    has(src, 'proc', 'storage.type.function', 2);
+    has(src, 'String', 'support.type');
+    has(src, 'Bool', 'support.type');
+    has(src, 'None', 'support.type');
+    has(src, 'proc', 'storage.type.function', 3);
+    has(src, 'Dog', 'entity.name.type');
+    has(src, 'return', 'keyword.control');
+    has('proc f(): {Int} { return {a: 1} }', 'a', 'meta.object-literal.key');
+    has('alloc f: (proc(): zoo.Dog)? := none', 'Dog', 'entity.name.type');
+    has('alloc f: (proc(): zoo.Dog)? := none', 'none', 'constant.language');
+
+    const names = 'type Json := None | [Json] |   # so far\n    {Json} | (\n    proc(at: Int): Pet\n)?\nJson := Pet';
+    has(names, 'type', 'storage.type');
+    has(names, 'Json', 'entity.name.type');
+    has(names, 'None', 'support.type');
+    has(names, 'Json', 'entity.name.type', 2);
+    has(names, ' so far', 'comment.line');
+    has(names, 'Json', 'entity.name.type', 3);
+    has(names, 'at', 'variable.parameter');
+    has(names, 'Pet', 'entity.name.type');
+    has(names, 'Json', 'variable.other.readwrite', 4);
+    has(names, 'Pet', 'variable.other.readwrite', 2);
+    has('type A :=\nalloc b := 1', 'alloc', 'storage.type.variable');
+});
+
+test('types in patterns, loops and comprehensions', () => {
+    const pattern = 'alloc [a: Int, [b: Pet?, _]] := [Int, 2]';
+    has(pattern, 'alloc', 'storage.type.variable');
+    has(pattern, 'a', 'variable.other.readwrite');
+    has(pattern, 'Int', 'support.type');
+    has(pattern, 'Pet', 'entity.name.type');
+    has(pattern, ':=', 'keyword.operator.assignment');
+    hasNot(pattern, 'Int', 'support.type', 2);
+    for (const src of ['for k: String, v: Int in f(Int) { emit k }', 'emit {k: v for k: String, v: Int in f(Int)}']) {
+        has(src, 'for', 'keyword.control.loop');
+        has(src, 'String', 'support.type');
+        has(src, 'Int', 'support.type');
+        has(src, 'in', 'keyword.control.loop');
+        has(src, 'f', 'entity.name.function.call');
+        hasNot(src, 'Int', 'support.type', 2);
+    }
+    has('emit [x for [x: Int, y] in xs if y]', 'Int', 'support.type');
+    has('emit [x for x: Int in xs]', 'xs', 'variable.other.readwrite');
+});
+
+test('words that are names everywhere else', () => {
+    for (const word of ['type', 'defer']) {
+        for (const src of ['alloc W := 5', 'W := W + 1', 'if W { f() }', 'emit W', 'emit a.W', 'emit f(W, 1)', 'emit [W]', 'if W in xs { f() }', 'if not W and a { f() }', 'if W is none { f() }', 'for W in xs { f() }']) {
+            hasNot(src.replace(/W/g, word), word, 'storage.type');
+            hasNot(src.replace(/W/g, word), word, 'keyword');
+        }
+        has('emit {W: 1}'.replace('W', word), word, 'meta.object-literal.key');
+    }
+    for (const src of ['defer file_close(f)', 'defer { f() }', 'defer emit 1', 'proc f() { defer g() }', 'if a { defer self.close() }']) {
+        has(src, 'defer', 'keyword.control');
+    }
+});
+
 test('kinds of errors', () => {
     const src = 'try { f() } except err: KeyError | Lost | FileError.NotFound { emit {a: err} } except { raise() }';
     has(src, 'FileError.NotFound', 'entity.name.type');
