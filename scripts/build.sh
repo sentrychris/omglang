@@ -171,6 +171,9 @@ if [ -d "std" ]; then
     rm -rf "$BIN_DIR/std"
     mkdir -p "$BIN_DIR/std"
     cp std/*.omg "$BIN_DIR/std/"
+    # Its toolkit is in tools/, which is found from std/ and not from bin/std/.
+    # (`omg` looks in both; in a release bin/tools/ is there: scripts/release.sh.)
+    rm "$BIN_DIR/std/ui.omg"
 fi
 
 if [ "$TARGET" = c ]; then
