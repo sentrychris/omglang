@@ -150,6 +150,7 @@ BESIDE=(
     docs
     manual
     spec
+    long
     release
     install
 )
