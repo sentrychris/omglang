@@ -1,0 +1,610 @@
+;;;omg
+
+# tools/video/drawn.omg
+#
+# Subtitles that are pictures, as discs have them: those of Blu-ray (PGS) and of DVD
+# (VobSub), in a film or in files beside it (.sup, and .idx with .sub).
+#
+#     alloc r := drawn.Reader(track)       # a track of film.omg whose format is in FORMATS
+#     r.take(packet)                       # its packets, one after the other
+#     r.lost(us)                           # the film jumps: what came after `us` was not read
+#     r.cues.at(us)                        # what to show then: a list of none or one
+#
+#     for t in drawn.inside("film.idx") { emit t.language }        # what is in a file
+#     alloc cues := drawn.read("film.idx", 0)                      # one of those; false: none
+#
+# A cue is a dict as those of words.omg, and has `drawn`: {w, h, pieces}, the size of
+# the screen for which it was drawn and the pictures on it: {x, y, w, h, ...}, of which
+# drawn.pixels(piece) makes a list with a number for each pixel: blue, green, red and how
+# much it covers, 16 bits each from below on, the colours as if they lay on black.
+#
+# The pictures stay as they are packed until somebody wants to see them: a film has
+# more than a thousand.
+
+import "std/str" as str
+
+alloc FORMATS := ["pgs", "vobsub"]
+alloc ENDS := ["idx", "sup"]
+alloc MOST := 1 << 27                  # bytes of a file that are read
+alloc FAR := 1 << 60                   # nobody has said yet when it ends
+alloc LARGEST := 1 << 24               # pixels of a picture
+
+proc u16(b, p) { return b[p] << 8 | b[p + 1] }
+proc u32(b, p) { return u16(b, p) << 16 | u16(b, p + 2) }
+
+proc joined(parts) {
+    if length(parts) == 1 { return parts[0] }
+    alloc size := 0
+    for each in parts { size += length(each) }
+    alloc out := bytes_repeat(0, size)
+    alloc at := 0
+    for each in parts {
+        bytes_copy(each, 0, out, at, length(each))
+        at += length(each)
+    }
+    return out
+}
+
+# --- what is shown when -----------------------------------------------------------------
+
+# Each shows until the next one, or until the file says that there is nothing any more.
+class Cues {
+    proc init() { self.list := [] }
+    proc behind(us) {
+        alloc low := 0
+        alloc high := length(self.list)
+        loop low < high {
+            alloc middle := (low + high) // 2
+            if self.list[middle].at <= us { low := middle + 1 } else { high := middle }
+        }
+        return low
+    }
+    proc at(us) {
+        alloc i := self.behind(us) - 1
+        return i >= 0 and self.list[i].end > us ? [self.list[i]] : []
+    }
+    # It may be there already, when a part of the film is read once more.
+    proc add(cue) {
+        alloc i := self.behind(cue.at)
+        if i > 0 and self.list[i - 1].at == cue.at { self.list[i - 1] := cue }
+        elif i == length(self.list) { append(self.list, cue) }
+        else { self.list := self.list[:i] + [cue] + self.list[i:] }
+        return cue
+    }
+}
+
+class Reader {
+    proc init(track) {
+        self.cues := Cues()
+        self.name := f"{track.id}"
+        self.open := none              # the one that nothing has ended yet
+        self.maker := track.format == "pgs" ? Bluray() : Dvd(track.config)
+    }
+
+    proc take(packet) {
+        for each in self.maker.take(packet.data) {
+            alloc at := packet.at + each.after
+            self.close(at)
+            if length(each.pieces) == 0 or each.w <= 0 or each.h <= 0 { continue }
+            alloc end := each.long > 0 ? at + each.long : packet.long > 0 ? packet.at + packet.long - packet.skip : FAR
+            if end <= at { continue }
+            self.open := self.cues.add({
+                at: at, end: end, text: f"picture {at} of {self.name}", parts: [], place: 2, spot: false,
+                drawn: {w: each.w, h: each.h, pieces: each.pieces}
+            })
+        }
+        return none
+    }
+    # Something else begins, or nothing is shown any more.
+    proc close(at) {
+        if self.open != none and self.open.at < at and self.open.end > at { self.open.end := at }
+        self.open := none
+        return none
+    }
+    proc lost(us) {
+        if self.open != none and self.open.end == FAR { self.open.end := us > self.open.at ? us : self.open.at }
+        self.open := none
+        self.maker.forget()
+        return none
+    }
+}
+
+# --- Blu-ray ---------------------------------------------------------------------------------
+
+# A packet is a row of segments: colours (0x14), pictures (0x15), what is on the
+# screen (0x16), and the end (0x80). What a segment does not say again stays as it was.
+class Bluray {
+    proc init() { self.forget() }
+    proc forget() {
+        self.pictures := {}
+        self.colours := {}
+        self.half := none              # a picture that comes in several segments
+        self.screen := none
+        return none
+    }
+    proc take(b) {
+        alloc out := []
+        alloc p := 0
+        loop p + 3 <= length(b) {
+            alloc end := p + 3 + u16(b, p + 1)
+            if end > length(b) { break }
+            alloc s := b[p + 3:end]
+            if b[p] == 0x14 { self.palette(s) }
+            elif b[p] == 0x15 { self.picture(s) }
+            elif b[p] == 0x16 { self.compose(s) }
+            elif b[p] == 0x80 and self.screen != none {
+                append(out, self.shown())
+                self.screen := none
+            }
+            p := end
+        }
+        if self.screen != none {
+            append(out, self.shown())
+            self.screen := none
+        }
+        return out
+    }
+    proc palette(s) {
+        if length(s) < 2 { return none }
+        alloc key := f"{s[0]}"
+        # others may still use the one from before
+        alloc all := has_key(self.colours, key) ? self.colours[key][:] : list_repeat(0, 256)
+        alloc p := 2
+        loop p + 5 <= length(s) {
+            all[s[p]] := [s[p + 1], s[p + 3], s[p + 2], s[p + 4]]
+            p += 5
+        }
+        self.colours[key] := all
+        return none
+    }
+    proc picture(s) {
+        if length(s) < 4 { return none }
+        alloc id := f"{u16(s, 0)}"
+        if s[3] & 0x80 != 0 {
+            if length(s) < 11 { return none }
+            self.half := {id: id, w: u16(s, 7), h: u16(s, 9), parts: [s[11:]]}
+        } elif self.half != none and self.half.id == id {
+            append(self.half.parts, s[4:])
+        }
+        if s[3] & 0x40 != 0 and self.half != none {
+            alloc data := joined(self.half.parts)
+            self.pictures[id] := {w: self.half.w, h: self.half.h, data: data}
+            self.half := none
+        }
+        return none
+    }
+    proc compose(s) {
+        if length(s) < 11 { return none }
+        # 0x80 begins a new part, and at 0x40 all is said again for who begins there; 0 and
+        # 0xC0 (the next file of the same part) go on with what was sent
+        alloc state := s[7] & 0xC0
+        if state == 0x80 or state == 0x40 {
+            self.pictures := {}
+            self.colours := {}
+        }
+        self.screen := {w: u16(s, 0), h: u16(s, 2), colours: f"{s[9]}", places: []}
+        alloc p := 11
+        for i in 0..s[10] {
+            if p + 8 > length(s) { break }
+            alloc place := {id: f"{u16(s, p)}", x: u16(s, p + 4), y: u16(s, p + 6), part: none}
+            alloc cut := s[p + 3] & 0x80 != 0
+            p += 8
+            if cut {
+                if p + 8 > length(s) { break }
+                place.part := [u16(s, p), u16(s, p + 2), u16(s, p + 4), u16(s, p + 6)]
+                p += 8
+            }
+            append(self.screen.places, place)
+        }
+        return none
+    }
+    proc shown() {
+        alloc c := self.screen
+        alloc pieces := []
+        for place in c.places {
+            if not has_key(self.pictures, place.id) or not has_key(self.colours, c.colours) { continue }
+            alloc pic := self.pictures[place.id]
+            if pic.w * pic.h == 0 or pic.w * pic.h > LARGEST { continue }
+            alloc part := place.part == none ? [0, 0, pic.w, pic.h] : place.part
+            if part[0] + part[2] > pic.w or part[1] + part[3] > pic.h or part[2] * part[3] == 0 { part := [0, 0, pic.w, pic.h] }
+            append(pieces, {
+                kind: "pgs", x: place.x, y: place.y, w: part[2], h: part[3], part: part, whole: [pic.w, pic.h], data: pic.data,
+                colours: self.colours[c.colours], hd: c.h > 576
+            })
+        }
+        return {after: 0, long: 0, w: c.w, h: c.h, pieces: pieces}
+    }
+}
+
+# The number of the colour of each pixel.
+proc unpack_bluray(b, w, h) {
+    alloc out := bytes_repeat(0, w * h)
+    alloc p := 0
+    alloc end := length(b)
+    alloc y := 0
+    alloc x := 0
+    loop p < end and y < h {
+        alloc c := b[p]
+        alloc n := 1
+        p += 1
+        if c == 0 {
+            if p >= end { break }
+            alloc f := b[p]
+            p += 1
+            if f == 0 {
+                y += 1
+                x := 0
+                continue
+            }
+            n := f & 63
+            if f & 64 != 0 {
+                if p >= end { break }
+                n := n << 8 | b[p]
+                p += 1
+            }
+            if f & 128 != 0 {
+                if p >= end { break }
+                c := b[p]
+                p += 1
+            }
+        }
+        if n > w - x { n := w - x }
+        alloc o := y * w + x
+        for i in o..o + n { out[i] := c }
+        x += n
+    }
+    return out
+}
+
+# --- DVD -----------------------------------------------------------------------------------------
+
+# A packet is a picture of four colours, its two fields one after the other, and then
+# what to do with it when. The sixteen colours of the film are in a text for all of them,
+# the .idx file.
+alloc GRAYS := [0x000000, 0xFFFFFF, 0x808080, 0xC0C0C0, 0x000000, 0xFFFFFF, 0x808080, 0xC0C0C0, 0x000000, 0xFFFFFF, 0x808080, 0xC0C0C0, 0x000000, 0xFFFFFF, 0x808080, 0xC0C0C0]
+
+class Dvd {
+    proc init(config) {
+        self.w := 720
+        self.h := 576
+        self.colours := GRAYS
+        for line in str.split(bytes_to_string(config), "\n") {
+            line := str.trim(line)
+            if str.starts_with(line, "size:") {
+                alloc size := str.split(str.trim(line[5:]), "x")
+                if length(size) == 2 and str.is_digit(size[0]) and str.is_digit(size[1]) and length(size[0]) < 5 and length(size[1]) < 5 {
+                    self.w := int(size[0])
+                    self.h := int(size[1])
+                }
+            } elif str.starts_with(line, "palette:") {
+                alloc all := [colour_of(str.trim(c)) for c in str.split(line[8:], ",")]
+                if length(all) >= 16 and not -1 in all { self.colours := all[:16] }
+            }
+        }
+    }
+    proc forget() { return none }
+    proc take(b) {
+        alloc nothing := {after: 0, long: 0, w: self.w, h: self.h, pieces: []}
+        if length(b) < 4 { return [nothing] }
+        alloc p := u16(b, 2)
+        alloc begins := -1
+        alloc ends := -1
+        alloc colours := [0, 0, 0, 0]
+        alloc covers := [0, 0, 0, 0]
+        alloc box := none
+        alloc fields := none
+        # each part of the list says when, and where the next part is
+        for turn in 0..64 {
+            if p + 4 > length(b) { break }
+            alloc when := u16(b, p) * 1024 * 100 // 9
+            alloc next := u16(b, p + 2)
+            alloc q := p + 4
+            loop q < length(b) and b[q] != 0xFF {
+                alloc what := b[q]
+                alloc more := what == 3 or what == 4 ? 2 : what == 5 ? 6 : what == 6 ? 4 : what < 3 ? 0 : -1
+                if more < 0 or q + 1 + more > length(b) { break }
+                if what < 2 { if begins < 0 { begins := when } } elif what == 2 { ends := when } elif what == 3 {
+                    colours := [b[q + 2] & 15, b[q + 2] >> 4, b[q + 1] & 15, b[q + 1] >> 4]
+                } elif what == 4 {
+                    # one that fades away was seen before
+                    alloc now := [b[q + 2] & 15, b[q + 2] >> 4, b[q + 1] & 15, b[q + 1] >> 4]
+                    if now != [0, 0, 0, 0] { covers := now }
+                } elif what == 5 {
+                    box := [b[q + 1] << 4 | b[q + 2] >> 4, b[q + 4] << 4 | b[q + 5] >> 4, (b[q + 2] & 15) << 8 | b[q + 3], (b[q + 5] & 15) << 8 | b[q + 6]]
+                } elif what == 6 { fields := [u16(b, q + 1), u16(b, q + 3)] }
+                q += 1 + more
+            }
+            if next <= p { break }
+            p := next
+        }
+        if begins < 0 { begins := 0 }
+        if box == none or fields == none or box[2] < box[0] or box[3] < box[1] { return [{**nothing, after: begins}] }
+        alloc piece := {
+            kind: "vobsub", x: box[0], y: box[1], w: box[2] - box[0] + 1, h: box[3] - box[1] + 1, data: b, fields: fields,
+            colours: [self.colours[c] for c in colours], covers: covers
+        }
+        return [{after: begins, long: ends > begins ? ends - begins : 0, w: self.w, h: self.h, pieces: [piece]}]
+    }
+}
+
+# "e0A03f", or -1
+proc colour_of(s) {
+    if length(s) != 6 { return -1 }
+    alloc v := 0
+    for c in string_bytes(s) {
+        alloc d := c >= 48 and c <= 57 ? c - 48 : c | 32 >= 97 and c | 32 <= 102 ? (c | 32) - 87 : -1
+        if d < 0 { return -1 }
+        v := v << 4 | d
+    }
+    return v
+}
+
+# Four bits at a time: how often, and which of the four. One to four such pieces make a
+# number, and what begins with fourteen zeros goes to the end of the row.
+proc unpack_dvd(b, fields, w, h) {
+    alloc out := bytes_repeat(0, w * h)
+    for field in 0..2 {
+        alloc p := fields[field] * 2
+        alloc end := length(b) * 2
+        alloc y := field
+        loop y < h {
+            alloc x := 0
+            loop x < w {
+                alloc v := 0
+                alloc least := 4
+                alloc i := 0
+                loop i < 4 {
+                    if p >= end { return out }
+                    v := v << 4 | (p & 1 == 0 ? b[p >> 1] >> 4 : b[p >> 1] & 15)
+                    p += 1
+                    i += 1
+                    if v >= least { break }
+                    least := least << 2
+                }
+                alloc n := v >> 2
+                if n == 0 or n > w - x { n := w - x }
+                if v & 3 != 0 {
+                    alloc o := y * w + x
+                    for k in o..o + n { out[k] := v & 3 }
+                }
+                x += n
+            }
+            p := p + 1 & ~1
+            y += 2
+        }
+    }
+    return out
+}
+
+# --- pixels ------------------------------------------------------------------------------------------
+
+# Blue, green, red and how much it covers, as the numbers of pixels() are.
+proc packed(r, g, b, a) { return (b * a + 127) // 255 | (g * a + 127) // 255 << 16 | (r * a + 127) // 255 << 32 | a << 48 }
+proc fit(v) { return v < 0 ? 0 : v > 255 ? 255 : floor(v + 0.5) }
+
+proc pixels(piece) {
+    alloc table := list_repeat(0, 256)
+    if piece.kind == "vobsub" {
+        for i, c in piece.colours { table[i] := packed(c >> 16, c >> 8 & 255, c & 255, piece.covers[i] * 17) }
+        alloc of := unpack_dvd(piece.data, piece.fields, piece.w, piece.h)
+        return [table[c] for c in of]
+    }
+    # those of HD are BT.709, others BT.601; black is 16 and white 235
+    alloc [kr, kb] := piece.hd ? [0.2126, 0.0722] : [0.299, 0.114]
+    alloc kg := 1.0 - kr - kb
+    for i, c in piece.colours {
+        if c == 0 { continue }
+        alloc y := (c[0] - 16) * 255.0 / 219.0
+        alloc u := (c[1] - 128) * 255.0 / 224.0
+        alloc v := (c[2] - 128) * 255.0 / 224.0
+        table[i] := packed(fit(y + 2.0 * (1.0 - kr) * v), fit(y - 2.0 * kb * (1.0 - kb) / kg * u - 2.0 * kr * (1.0 - kr) / kg * v), fit(y + 2.0 * (1.0 - kb) * u), c[3])
+    }
+    alloc of := unpack_bluray(piece.data, piece.whole[0], piece.whole[1])
+    alloc [x, y, w, h] := piece.part
+    if [x, y, w, h] == [0, 0, *piece.whole] { return [table[c] for c in of] }
+    alloc out := []
+    for row in y..y + h { for c in of[row * piece.whole[0] + x:row * piece.whole[0] + x + w] { append(out, table[c]) } }
+    return out
+}
+
+# The pixels of a picture in another size: each is the mean of those that it covers, or
+# between those around it.
+proc resized(px, w, h, dw, dh) {
+    if dw == w and dh == h { return px }
+    alloc across := shares(w, dw)
+    alloc down := shares(h, dh)
+    alloc rows := []
+    for y in 0..h {
+        alloc o := y * w
+        for x in 0..dw {
+            alloc from := o + across[x][0]
+            alloc sum := HALF
+            for i, part in across[x][1] { sum += px[from + i] * part }
+            append(rows, sum >> 7 & LANES)
+        }
+    }
+    alloc out := []
+    for y in 0..dh {
+        alloc from := down[y][0] * dw
+        alloc parts := down[y][1]
+        for x in 0..dw {
+            alloc sum := HALF
+            for i, part in parts { sum += rows[from + i * dw + x] * part }
+            append(out, sum >> 7 & LANES)
+        }
+    }
+    return out
+}
+alloc LANES := 0x00FF00FF00FF00FF
+alloc HALF := 0x0040004000400040
+
+# For each of `to` places the first of the `from` ones that count for it, and how much each
+# of those does, of 128.
+proc shares(from, to) {
+    alloc out := []
+    alloc step := from * 1.0 / to
+    alloc wide := step > 1.0 ? step : 1.0
+    for i in 0..to {
+        alloc middle := (i + 0.5) * step
+        alloc first := floor(middle - wide + 0.5)
+        alloc last := floor(middle + wide - 0.5)
+        if first < 0 { first := 0 }
+        if last > from - 1 { last := from - 1 }
+        if last < first { last := first }
+        alloc parts := []
+        alloc all := 0.0
+        for k in first..last + 1 {
+            alloc away := abs(k + 0.5 - middle) / wide
+            alloc v := away < 1.0 ? 1.0 - away : 0.0
+            append(parts, v)
+            all += v
+        }
+        # whole numbers that make 128 together
+        alloc sum := 0.0
+        alloc done := 0
+        alloc whole := []
+        for v in parts {
+            sum += all > 0.0 ? v / all : 1.0 / length(parts)
+            alloc upto := floor(sum * 128.0 + 0.5)
+            append(whole, upto - done)
+            done := upto
+        }
+        append(out, [first, whole])
+    }
+    return out
+}
+
+# --- files beside a film -------------------------------------------------------------------------------
+
+proc bytes_of(path) {
+    if file_size(path) > MOST { raise(f"{path} is too large") }
+    alloc f := file_open(path, "rb")
+    try { return file_read(f, MOST) } finally { file_close(f) }
+}
+
+# What is in a file: a dict for each language, with which (its number) and language.
+proc inside(path) {
+    if str.ends_with(str.to_lower(path), ".sup") { return [{which: 0, language: ""}] }
+    alloc out := []
+    try {
+        for line in str.split(bytes_to_string(bytes_of(path)), "\n") {
+            line := str.trim(line)
+            if not str.starts_with(line, "id:") { continue }
+            alloc language := str.trim(str.split(line[3:], ",")[0])
+            append(out, {which: length(out), language: language == "--" ? "" : language})
+        }
+    } except e { }
+    return out
+}
+
+# The cues in a file, or false if there are none.
+proc read(path, which) {
+    alloc cues := false
+    try { cues := str.ends_with(str.to_lower(path), ".sup") ? read_sup(bytes_of(path)) : read_idx(path, which) } except e { }
+    return cues != false and length(cues.list) > 0 ? cues : false
+}
+
+# The packets of Blu-ray, each segment with "PG" and its time in front.
+proc read_sup(b) {
+    alloc r := Reader({id: "sup", format: "pgs", config: to_bytes([])})
+    alloc p := 0
+    alloc parts := []
+    alloc at := 0
+    loop p + 13 <= length(b) and b[p] == 0x50 and b[p + 1] == 0x47 {
+        alloc end := p + 13 + u16(b, p + 11)
+        if length(parts) == 0 { at := u32(b, p + 2) * 100 // 9 }
+        append(parts, b[p + 10:end < length(b) ? end : length(b)])
+        if b[p + 10] == 0x80 {
+            r.take({at: at, long: 0, skip: 0, data: joined(parts)})
+            parts := []
+        }
+        p := end
+    }
+    return r.cues
+}
+
+# A text with the times and with where in the other file the pictures are.
+proc read_idx(path, which) {
+    alloc text := bytes_of(path)
+    alloc r := Reader({id: f"idx {which}", format: "vobsub", config: text})
+    alloc sub := path[:length(path) - 3] + (path[length(path) - 3:] == "IDX" ? "SUB" : "sub")
+    alloc b := bytes_of(sub)
+    alloc now := -1
+    alloc later := 0
+    alloc number := 0
+    for line in str.split(bytes_to_string(text), "\n") {
+        line := str.trim(line)
+        if str.starts_with(line, "id:") {
+            now += 1
+            later := 0
+            number := now
+            alloc at := str_find(line, "index:")
+            if at >= 0 and str.is_digit(str.trim(line[at + 6:])) { number := int(str.trim(line[at + 6:])) & 31 }
+        } elif str.starts_with(line, "delay:") {
+            later += time_of(str.trim(line[6:]))
+        } elif str.starts_with(line, "timestamp:") and now == which {
+            alloc at := str_find(line, "filepos:")
+            if at < 0 { continue }
+            alloc from := whole_of(str.trim(line[at + 8:]))
+            alloc data := from_program(b, from, 0x20 | number)
+            if length(data) > 0 { r.take({at: time_of(str.trim(str.split(line[10:], ",")[0])) + later, long: 0, skip: 0, data: data}) }
+        }
+    }
+    return r.cues
+}
+
+# "-00:01:02:345", hours to thousandths, in microseconds
+proc time_of(s) {
+    alloc less := str.starts_with(s, "-")
+    alloc parts := str.split(less ? s[1:] : s, ":")
+    if length(parts) != 4 { return 0 }
+    alloc v := 0
+    for i, p in parts {
+        if not str.is_digit(p) or length(p) > 4 { return 0 }
+        v := v * (i == 3 ? 1000 : 60) + int(p)
+    }
+    return (less ? 0 - v : v) * 1000
+}
+proc whole_of(s) {
+    alloc v := 0
+    for c in string_bytes(s) {
+        alloc d := c >= 48 and c <= 57 ? c - 48 : c | 32 >= 97 and c | 32 <= 102 ? (c | 32) - 87 : -1
+        if d < 0 or v >= 1 << 50 { break }
+        v := v << 4 | d
+    }
+    return v
+}
+
+# One picture out of the packets of a DVD that begin at `p`: those of `stream`.
+proc from_program(b, p, stream) {
+    alloc parts := []
+    alloc got := 0
+    alloc want := -1
+    loop p + 9 <= length(b) and (want < 0 or got < want) {
+        if b[p] != 0 or b[p + 1] != 0 or b[p + 2] != 1 { break }
+        if b[p + 3] == 0xBA {
+            # the head of a pack, in the way of MPEG-2 or MPEG-1
+            p += b[p + 4] >> 6 == 1 ? (p + 13 < length(b) ? 14 + (b[p + 13] & 7) : 14) : 12
+            continue
+        }
+        if b[p + 3] < 0xBB { break }
+        alloc end := p + 6 + u16(b, p + 4)
+        if end > length(b) { end := length(b) }
+        if b[p + 3] == 0xBD {
+            alloc from := p + 9 + b[p + 8]
+            if from < end and b[from] == stream {
+                alloc part := b[from + 1:end]
+                if want < 0 {
+                    if length(part) < 2 { break }
+                    want := u16(part, 0)
+                }
+                append(parts, part)
+                got += length(part)
+            }
+        }
+        p := end
+    }
+    if want < 0 { return to_bytes([]) }
+    alloc all := joined(parts)
+    return length(all) > want ? all[:want] : all
+}

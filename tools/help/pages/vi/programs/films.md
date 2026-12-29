@@ -1,4 +1,4 @@
-<!-- Translated from English page 2cb938b2. -->
+<!-- Translated from English page b3a687d9. -->
 
 # Phim
 
@@ -14,13 +14,20 @@ cho đến khi bạn di chuyển chuột.
 
 Nút phụ đề có những phụ đề nằm trong phim, và những phụ đề trong các tệp bên cạnh có tên bắt đầu bằng tên phim, như
 `Holiday.en.srt` cho `Holiday.mkv`. Chúng tự hiện khi phim nói ngôn ngữ khác với bạn. Có thể thả các tệp phụ đề khác
-vào cửa sổ. Menu đó cũng có cỡ chữ.
+vào cửa sổ. Menu đó cũng có cỡ chữ. Phụ đề là hình ảnh, như trên đĩa DVD và Blu-ray, cũng được hiển thị, kể cả từ tệp
+`.sup`, hoặc `.idx` cùng với `.sub`.
+
+## Chương
+
+Nhiều phim có các chương. Những khoảng trống trên đường kẻ dưới hình cho biết chúng bắt đầu ở đâu; `PageDown` đến
+chương sau, `PageUp` về chương trước, và menu có tất cả các chương cùng với tên.
 
 ## Phím
 
 - `Space`: dừng phim, và phát tiếp
 - `Left`, `Right`: lùi năm giây, tiến năm giây; với `Shift` là một phút
 - `J`, `L`: lùi mười giây, tiến mười giây
+- `PageDown`, `PageUp`: chương sau, chương trước
 - `Up`, `Down`: to hơn, nhỏ hơn
 - `M`: không có tiếng
 - `F`: toàn màn hình, và trở lại; `Escape` cũng trở lại
@@ -30,5 +37,5 @@ vào cửa sổ. Menu đó cũng có cỡ chữ.
 - `Home`: chỗ bắt đầu
 - `Q`: đóng cửa sổ
 
-Chương trình biết hình ảnh H.264, VP8 và VP9, và âm thanh AAC, AC-3, MP3, Opus, Vorbis và FLAC. Bài hát thì dành cho
+Chương trình biết hình ảnh H.264, VP8, VP9 và AV1, và âm thanh AAC, AC-3, MP3, Opus, Vorbis và FLAC. Bài hát thì dành cho
 [Nhạc](music.md).

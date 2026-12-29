@@ -1,7 +1,7 @@
 # OMG Films
 
 Plays the films on your disk: MP4, MOV, Matroska (`.mkv`) and WebM files, with
-sound and subtitles.
+sound, subtitles and chapters.
 
 ```sh
 bin/omg --build tools/apps/films/films.omg omg-films
@@ -26,6 +26,14 @@ bin/omg --build tools/apps/films/films.omg omg-films
   speaks another language than the user and they are in the user's. Any other
   file can be dropped on the window. Bold, italic and coloured letters and places
   on the screen are kept, and there are four sizes.
+- **Subtitles that are pictures**, as Blu-ray discs (PGS) and DVDs (VobSub) have them, in
+  the film or beside it: `Holiday.sup`, `Holiday.idx` with `Holiday.sub`. They lie where
+  the disc has them, also when the black borders of the film have been cut off, and go up
+  when the buttons lie over the film. The four sizes are for them too, the colour is
+  theirs.
+- **Chapters** of Matroska and MP4 files: gaps in the time line, a menu with their names
+  in the user's language if the film has it, and two keys. While the knob is dragged, the
+  name of the chapter below it is shown.
 - **The time line**: drag the knob to look for a place. The picture that is shown
   while you do is the last one before it that needs no others; let go, and the
   film goes on exactly there.
@@ -37,6 +45,7 @@ bin/omg --build tools/apps/films/films.omg omg-films
 | Space, K, a click | hold the film, and go on |
 | Left, Right | five seconds back or on; with Shift a minute |
 | J, L | ten seconds back or on |
+| PageDown, PageUp | the next chapter, the one before; in the first three seconds of one PageUp goes to the one before it, later to its own beginning |
 | Up, Down, the wheel | louder, quieter |
 | M | mute |
 | F, F11, two clicks | all of the screen, and back; Escape too |
@@ -87,7 +96,7 @@ Several processes, all of them this program:
 | `films.omg` | the program |
 | `pages.omg` | the window: buttons, menus, keys, all of the screen |
 | `stage.omg` | the picture and the time line as widgets. A new picture goes to the window at once, not through the picture that the window keeps of itself |
-| `letters.omg` | draws subtitles over a picture |
+| `letters.omg` | draws subtitles over a picture: letters, and pictures from discs |
 | `engine.omg` | playing, without a window |
 | `painters.omg` | from a decoded picture to the pixels on the screen, on several processors |
 | `decode.omg` | the process that decodes, and the window's end of the pipe |
@@ -128,9 +137,11 @@ that costs nothing.
 - VP8, VP9 and H.265 on more than one processor, and AV1 in 1920x1080 at full speed on fewer than three or
   four: see [how fast they are](../../../docs/10-video.md#how-fast-it-is).
 - DTS, which some films from discs have for sound; the upper half of HE-AAC.
-- Subtitles that are pictures (those of DVD and Blu-ray); the movements and shapes
+- Subtitles that are pictures from television (DVB, in `.ts` files); the movements and shapes
   that SubStation can draw.
-- Chapters, playlists, films from the network, discs.
+- Matroska files whose chapters say that parts of the film are played in another order: they are played
+  from front to back. Chapters inside of chapters stand in one row with the others.
+- Playlists, films from the network, discs.
 - Decoding by the graphics card. On Windows, decoding on more than one processor.
 - On Windows the window cannot fill the screen, and nobody has tried it there.
 
