@@ -307,6 +307,8 @@ test('diagnostics: syntax errors read as the compiler writes them', () => {
 
 test('diagnostics: mistakes the compiler leaves for run time', () => {
     assert.deepEqual(problems(';;;omg\nproc f(a) {\n    return a\n}\nemit f(1, 2)\n'), ['5 arity 1']);
+    // The name of a proc that is given another value: nobody knows what a call needs.
+    assert.deepEqual(problems(';;;omg\nproc f(a) {\n    return a\n}\nf := proc(a, b) { return a + b }\nemit f(1, 2)\n'), []);
     assert.deepEqual(problems(';;;omg\nalloc x := 1\nalloc x := 2\nemit x\n'), ['3 duplicate-alloc 1']);
     assert.deepEqual(problems(';;;omg\nreturn 1\n'), ['2 return-outside-proc 1']);
     assert.deepEqual(problems(';;;omg\nbreak\n'), ['2 break-outside-loop 1']);
