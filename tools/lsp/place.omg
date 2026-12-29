@@ -1,0 +1,285 @@
+;;;omg
+
+# tools/lsp/place.omg
+#
+# What is at one place of a file: the token, the name, the string or the
+# comment there, the proc and the class around it, and which names can be
+# used. Whoever writes in an editor stands in the middle of something that is
+# not finished, so the questions are answered from the tokens as far as the
+# tree does not know better.
+#
+# Places are bytes. `at` and all that comes out of here count from the start of
+# the chunk (tree.omg) that the place is in; a chunk is a whole statement of the
+# file, so nothing that surrounds the place is outside of it.
+
+import "analysis.omg" as analysis
+import "lexer.omg" as lexer
+import "words.omg" as words
+
+# The tokens of a piece of text, side by side as in lexer.omg.
+class Tokens {
+    proc init(text: Bytes, zero: Int, from: Int, to: Int, cut: Int) {
+        lexer.begin(text, zero, from, to)
+        if cut >= 0 { lexer.cut_at(cut) }
+        alloc [kinds, names, starts, ends] := lexer.tokens()
+        loop length(kinds) == 0 or kinds[-1] != "EOF" { lexer.more() }
+        self.kinds := kinds
+        self.words := names
+        self.starts := starts
+        self.ends := ends
+        self.parts := lexer.parts_now()
+    }
+    # The number of the token that `at` is in, or -1.
+    proc on(at: Int): Int {
+        alloc i := self.before(at + 1)
+        return i >= 0 and at < self.ends[i] ? i : -1
+    }
+    # The number of the last token that starts before `at`, or -1.
+    proc before(at: Int): Int {
+        alloc starts := self.starts
+        alloc low := 0
+        alloc high := length(starts)
+        loop low < high {
+            alloc middle := (low + high) // 2
+            if starts[middle] < at { low := middle + 1 } else { high := middle }
+        }
+        return low - 1
+    }
+}
+
+# What the trees know of a place.
+class Spot {
+    proc init(file, place: Int) {
+        alloc chunk := file.doc.chunk_at(place)
+        self.file := file
+        self.chunk := chunk
+        self.at := place - chunk.start
+        self.text := file.doc.b
+        self.zero := chunk.start
+    }
+
+    proc byte(at: Int): Int { return self.text[at + self.zero] }
+    proc said(from: Int, to: Int): String { return bytes_to_string(self.text[from + self.zero:to + self.zero]) }
+
+    # Is it in a comment? Behind the end of a line of comment one is still in it.
+    proc in_comment(): Bool {
+        for c in self.chunk.comments {
+            if c[0] >= self.at { break }
+            if self.at <= c[1] {
+                if not c[2] { return true }
+                alloc closed := c[1] - c[0] >= 4 and self.said(c[1] - 2, c[1]) == "*/"
+                return not closed or self.at < c[1]
+            }
+        }
+        return false
+    }
+    # Is it in the first line `;;;omg`? Before it one is not.
+    proc in_header(): Bool {
+        alloc header := self.file.doc.header
+        alloc place := self.at + self.zero
+        return header != none and place >= header[0] and place <= header[1]
+    }
+
+    # What the name here stands for: an entry of `targets` in analysis.omg, or none.
+    # The end of a name still counts, because that is where one is who has just typed it.
+    proc name() {
+        alloc targets := self.file.found(self.chunk).targets
+        alloc low := 0
+        alloc high := length(targets)
+        loop low < high {
+            alloc middle := (low + high) // 2
+            if targets[middle][1] < self.at { low := middle + 1 } else { high := middle }
+        }
+        return low < length(targets) and targets[low][0] <= self.at ? targets[low] : none
+    }
+
+    # The class whose `self` can be used here: [members, does `super` work too?], or none.
+    proc self_class(): List? {
+        alloc at := self.at
+        alloc best := none
+        for c in self.file.found(self.chunk).classes {
+            if at >= c.node[1] and at <= c.node[2] and (best == none or c.node[1] >= best.node[1]) { best := c }
+        }
+        if best == none { return none }
+        for m in best.node[5] {
+            if m[-1] { continue }
+            if m[0] == "method" and at >= m[6][1] and at <= m[6][2] { return [best, best.node[4] != none] }
+            if m[0] == "field" and at >= m[4][1] and at <= m[4][2] { return [best, false] }
+        }
+        return none
+    }
+
+    # The names of the procs and comprehensions around, the innermost first: dicts
+    # {name: Sym}.
+    proc around(): [Dict] {
+        alloc at := self.at
+        alloc found := self.file.found(self.chunk)
+        alloc best := none
+        for p in found.procs {
+            if at >= p.node[1] and at <= p.node[2] and (best == none or p.node[1] >= best.node[1]) { best := p }
+        }
+        alloc out := []
+        loop best != none {
+            append(out, [best.node[1], best.locals])
+            best := best.parent
+        }
+        for [node, names, list] in found.lists {
+            if at >= node[1] and at <= node[2] and not (at >= list[1] and at <= list[2]) {
+                alloc i := 0
+                loop i < length(out) and out[i][0] > node[1] { i += 1 }
+                out := [*out[:i], [node[1], names], *out[i:]]
+            }
+        }
+        return [one[1] for one in out]
+    }
+
+    # What `name` means here, in code of which there is no tree: a target.
+    proc lookup(name: String): List {
+        for names in self.around() { if has_key(names, name) { return ["sym", names[name]] } }
+        return has_key(self.file.globals, name) ? ["global", name] : analysis.free(name)
+    }
+
+    # Every name that can be used here: {name: Sym}
+    proc visible(): Dict {
+        alloc out := {}
+        for names in self.around() { for name in names { if not has_key(out, name) { out[name] := names[name] } } }
+        alloc globals := self.file.globals
+        for name in globals { if not has_key(out, name) { out[name] := globals[name].sym } }
+        return out
+    }
+}
+
+# And the tokens around it.
+class Place extends Spot {
+    alloc tokens := none        # of the chunk, or of the expression in an f-string around
+    alloc in_text := false      # between the quotes of a string, or in the text of an f-string?
+    alloc in_expression := false    # in a `{...}` of an f-string?
+
+    proc init(file, place: Int) {
+        super.init(file, place)
+        alloc chunk := self.chunk
+        alloc header := file.doc.header
+        alloc from := chunk.start == 0 and header != none ? header[2] : chunk.start
+        self.tokens := Tokens(self.text, chunk.start, from, chunk.end, chunk.cut)
+        self.all := self.tokens
+        self.enter()
+    }
+
+    # If the place is in an expression of an f-string, its tokens are the ones that count.
+    proc enter() {
+        alloc at := self.at
+        loop true {
+            alloc t := self.tokens
+            alloc i := t.before(at)
+            if i < 0 { return none }
+            alloc [kind, start, end] := [t.kinds[i], t.starts[i], t.ends[i]]
+            if kind != "STR" and kind != "FSTR" { return none }
+            alloc closed := end - start >= (kind == "STR" ? 2 : 3) and self.byte(end - 1) == 34
+            if not (at < end or not closed and at <= end) { return none }
+            if kind == "STR" {
+                self.in_text := true
+                return none
+            }
+            alloc inside := none
+            for part in t.parts["" + start] { if part[0] == "expr" and at >= part[1] and at <= part[2] { inside := part } }
+            if inside == none {
+                self.in_text := true
+                return none
+            }
+            self.in_expression := true
+            self.tokens := Tokens(self.text, self.zero, inside[1] + self.zero, inside[2] + self.zero, -1)
+        }
+    }
+
+    # The names of `a.b.c` (or `self.a`, `super.m`) that ends with token `i`, or
+    # none if it is something else than names.
+    proc chain(i: Int): [String]? {
+        alloc t := self.tokens
+        alloc names := [t.words[i]]
+        alloc j := i - 1
+        loop j >= 1 and t.kinds[j] == "DOT" {
+            alloc kind := t.kinds[j - 1]
+            if kind != "ID" and kind != "SELF" and kind != "SUPER" { return none }
+            names := [t.words[j - 1], *names]
+            if kind != "ID" { break }
+            j -= 2
+        }
+        return names
+    }
+    # What such a chain stands for, and what it holds: [meaning, value] as in infer.omg.
+    proc follow(infer, names: [String]): List {
+        alloc meaning := none
+        alloc value := none
+        alloc next := 1
+        if names[0] == "self" or names[0] == "super" {
+            alloc own := self.self_class()
+            if own == none { return [none, none] }
+            if names[0] == "self" {
+                value := {k: "instance", members: own[0]}
+            } else {
+                if not own[1] or length(names) < 2 { return [none, none] }
+                meaning := infer.super_member(own[0], names[1], 0)
+                value := infer.value_of(meaning)
+                next := 2
+            }
+        } else {
+            meaning := infer.meaning(self.chunk, self.lookup(names[0]))
+            value := infer.value_of(meaning)
+        }
+        for name in names[next:] {
+            meaning := infer.member(value, name)
+            value := infer.value_of(meaning)
+        }
+        return [meaning, value]
+    }
+}
+
+# --- places as the protocol has them ---
+
+# Lines and characters, both from 0. A character is a byte ("utf-8"), a code
+# point ("utf-32") or a unit of UTF-16 ("utf-16"), whichever has been agreed on.
+alloc encoding := "utf-16"
+proc count_in(what: String) { encoding := what }
+proc encoding_now(): String { return encoding }
+
+# How many characters the bytes from `from` to `to` are.
+proc width(b: Bytes, from: Int, to: Int): Int {
+    if encoding == "utf-8" { return to - from }
+    alloc n := 0
+    alloc wide := encoding == "utf-16"
+    alloc i := from
+    loop i < to {
+        alloc c := b[i]
+        if c & 0xC0 != 0x80 { n += 1 }
+        if wide and c >= 0xF0 { n += 1 }
+        i += 1
+    }
+    return n
+}
+proc position(file, place: Int): Dict {
+    alloc doc := file.doc
+    alloc line := doc.line_of(place)
+    return {line: line, character: width(doc.b, doc.starts[line], place)}
+}
+proc range(file, from: Int, to: Int): Dict { return {start: position(file, from), end: position(file, to)} }
+
+# The byte for a position. One behind the end of a line means its end, and one
+# in the middle of a character its start.
+proc byte_at(doc, line: Int, character: Int): Int {
+    if line < 0 { return 0 }
+    if line >= length(doc.starts) { return length(doc.b) }
+    alloc b: Bytes := doc.b
+    alloc at := doc.starts[line]
+    alloc end := line + 1 < length(doc.starts) ? doc.starts[line + 1] - 1 : length(b)
+    if end > at and line + 1 < length(doc.starts) and b[end - 1] == 13 { end -= 1 }
+    alloc left := character
+    loop left > 0 and at < end {
+        alloc c := b[at]
+        alloc size := c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4))
+        alloc wide := encoding == "utf-8" ? size : (encoding == "utf-16" and size == 4 ? 2 : 1)
+        if wide > left { break }
+        left -= wide
+        at += size
+    }
+    return at < end ? at : end
+}
