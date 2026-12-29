@@ -75,6 +75,10 @@ all of them. A check that took 20 seconds says so, and with `OMG_TEST_LONG=2` on
 How many machines there are for each system stands in `scripts/ci-systems.sh`, which also decides what a pull request
 is tested with ([ADR 94](../docs/adr/0094-the-language-is-tested-first.md)).
 
+The suites that put hundreds of programs through the C compiler (conformance, builtins, ffi, regression) do so with
+`-O0`, which takes less than half the time. `OMG_TEST_C=full` gives them the `-O3` that people get. CI does that on Linux
+with x86-64 and on macOS; all other suites use `-O3` everywhere.
+
 ### Tests of OMG OS on a crowded computer
 
 The runners of CI are shared, and a machine in QEMU can stand still there for
