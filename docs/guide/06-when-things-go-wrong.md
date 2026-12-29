@@ -67,6 +67,7 @@ Kinds that you meet often:
 | `TypeError` | A value of the wrong kind: `length(5)` |
 | `KeyError` | A dict has no such key |
 | `IndexError` | A list or a text has no such place |
+| `ModuleImportError` | A file to import is not there, or one for `read_file` |
 | `UndefinedIdentError` | A name that has no value yet. One that is misspelt is found before the program begins |
 
 `finally` is for what has to be done in any case, whether it went well or not:

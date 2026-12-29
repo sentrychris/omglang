@@ -388,10 +388,12 @@ str.lower(s: String): String
 ```
 
 `s` in small letters, whatever alphabet it is written in. To compare two names no
-matter how they are written, compare what this makes of them.
+matter how they are written, compare `lower(upper(name))` of both: capitals make one of
+"\u{df}" and "ss", and small letters alone do not.
 
 ```omg
 str.lower("\u{c4}RGER")         # "\u{e4}rger"
+str.lower(str.upper("Stra\u{df}e")) == str.lower(str.upper("STRASSE"))     # true
 ```
 
 ## repeat

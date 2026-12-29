@@ -16,8 +16,8 @@ win.show(ui.set(ui.Column([ui.labelled(name), greet]), {pad: 16, gap: 12}))
 win.run()
 ```
 
-A window looks the same on Linux, macOS and Windows and needs nothing else on the
-computer. It can be used from the keyboard alone.
+A window looks the same on Linux, macOS and Windows. Linux and Windows need nothing else
+for it, a Mac needs an X server such as XQuartz. It can be used from the keyboard alone.
 
 A window shows one widget, and that holds others: a `Column` or a `Row` of buttons,
 fields and texts. `ui.set(widget, {...})` changes how a widget is and gives it back.

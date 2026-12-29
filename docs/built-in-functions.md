@@ -172,11 +172,12 @@ For a whole file:
 ```omg
 import "std/files" as files
 
-files.save("notes.txt", "first\nsecond\n")
-emit read_file("notes.txt")
-emit file_size("notes.txt")         # 13
-file_remove("notes.txt")
-emit file_exists("notes.txt")       # false
+alloc notes := files.temp_dir() + "/notes.txt"
+files.save(notes, "first\nsecond\n")
+emit read_file(notes)
+emit file_size(notes)               # 13
+file_remove(notes)
+emit file_exists(notes)             # false
 ```
 
 For folders:
@@ -207,10 +208,12 @@ A file piece by piece:
 | `file_seek(handle, position)`, `file_tell(handle)` | go to a byte of the file, and say at which one it is |
 
 ```omg
-alloc h := file_open("log.txt", "a")
+import "std/files" as files
+
+alloc log := files.temp_dir() + "/log.txt"
+alloc h := file_open(log, "a")
 file_write(h, "started\n")
 file_close(h)
-file_remove("log.txt")
 ```
 
 And the rest:
@@ -235,7 +238,8 @@ And the rest:
   The folder that the program was started in is `"."`, and its whole path is in `current_dir`.
 - What cannot be done is a `ValueError`, also when there is no more room: `file_write`,
   `file_close`, `emit` and `print` raise one when the disk is full. (In JavaScript `emit` cannot
-  raise it. The program ends there with a message and exit code 1.)
+  raise it. The program ends there with a message and exit code 1.) Only `read_file` is
+  different: of a file that is not there it raises a `ModuleImportError`.
 - Wherever a path stands, `[folder, name]` may stand too, with a `folder` from `open_dir`.
 
 ## Time and chance
