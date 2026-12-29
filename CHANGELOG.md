@@ -6,6 +6,18 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- `d["port"] ?? 8080`, `opts.color ?? "red"` and `args[1] ?? "."` give the second value when the key, the field
+  or the index is not there. **`??` no longer raises a KeyError or an IndexError for its last step.**
+- L65, first part. `defer file_close(f)` or `defer { ... }` does something when the block it stands in
+  ends, whether at its last line, with `return`, `break` or `continue`, or by an error; the last one is
+  done first ([ADR 85](docs/adr/0085-defer.md)).
+- L71, first part. Kinds of errors can have parts: `raise("FileError.NotFound", text)`, and
+  `except err: FileError` takes them all. No builtin raises such a kind yet
+  ([ADR 93](docs/adr/0093-kinds-of-errors-have-parts.md)).
+- **`int("x")` and `float("x")` raise a ValueError, no longer a TypeError.**
+- L60, first part. The REPL shows the value of an expression, and a line can be edited: arrow keys, the
+  lines typed before, and Tab for names. `omg --version` says `omg 0.3.1`. There are hints for `const`,
+  `let`, `var`, `elseif`, `pass` and backticks.
 - L54. `omg --check` follows values through the whole program, also where no types are written: a
   field that no object there has, a key that nothing puts into a dict, too few arguments for a proc
   that is called through a variable, an operator for kinds that it does not take. It says only what
