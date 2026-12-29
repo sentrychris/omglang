@@ -1,10 +1,10 @@
-<!-- Translated from English page 02e088d9. -->
+<!-- Translated from English page 241e4f17. -->
 
 # 列印
 
 列印文字、圖片和文件，並顯示印表機以及等待列印的內容。
 
-「列印…」在[文字編輯器](edit.md)、[圖片](pictures.md)和[文件](documents.md)的「檔案」選單中，按`Ctrl+P`也可以開啟。視窗會按印表機輸出的樣子顯示每一頁。
+「列印…」在[文字編輯器](edit.md)、[文書處理](writer.md)、[圖片](pictures.md)和[文件](documents.md)的「檔案」選單中，按`Ctrl+P`也可以開啟。視窗會按印表機輸出的樣子顯示每一頁。
 
 - 「印表機」: 列印到哪裡。「另存為 PDF」則會寫成一個檔案，任何電腦都能開啟和列印
 - 「頁面」: 全部，或您填寫的頁面，例如`1-3, 5`
