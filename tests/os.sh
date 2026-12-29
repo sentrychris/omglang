@@ -657,10 +657,16 @@ elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
 else
     codec_out=$("$OS_W/codec" 2>&1)
     for codec_case in "mixers behind the converters" "a selector and a mixer" "a shared selector, digital first" \
-        "lists with ranges" "only HDMI" "a circle"; do
+        "lists with ranges" "only HDMI" "a circle" \
+        "a laptop" "headphones in" "they stay in" "headphones out" "in again" "no answer" "answers again" \
+        "a socket that must be told" "told" "told of the end" "it was in there before" \
+        "one question is enough" "no wire for it" "nobody knows" \
+        "no sense for it" "nobody can know" "a desktop PC" "something at the back" "and at the front" \
+        "only the front" "nothing"; do
         assert_contains "HD Audio codec: $codec_case" "$codec_case: ok" "$codec_out"
     done
     assert_contains "the microphone stays out, a pin without a socket is left alone" "1 0 192" "$codec_out"
+    assert_contains "HD Audio codec: a socket where nothing changes costs one question" "1 question" "$codec_out"
 fi
 
 # The same for what a sound card on USB says about itself: first each card that
