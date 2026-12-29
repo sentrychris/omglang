@@ -44,7 +44,8 @@ one for that pair of sites. Two sites could otherwise tell each other who the us
 - **Pages of one site in one process**, as others have it. Their scripts could then reach into each other, which
   some sites use (`contentDocument`, an empty frame that a script writes into). It needs an engine with several
   global objects, several documents in every table of [dom.omg](../../tools/browser/dom.omg), and a decision for each of them which
-  one is meant. That is a separate piece of work (T38); without it nothing here would be different.
+  one is meant. Those sites have since got what they need in another way ([ADR 63](0063-scripts-reach-into-frames.md)): the scripts ask
+  the other page's process.
 - **The browser finds out what a click is for.** It would have to know the boxes of all pages. The page around
   could lie about them as well, and what it can do with a click it can also do by laying the frame elsewhere. Against that
   servers have `frame-ancestors` and `X-Frame-Options`, which we heed.
@@ -56,7 +57,8 @@ one for that pair of sites. Two sites could otherwise tell each other who the us
 - A frame costs 5 ms and 6 MB. A window has at most 60, eight inside of one another, and 150 million pixels for all of them.
 - Whatever one page is to know of another needs a message, an answer to "what does somebody get who asks for the
   worst?" and a lie in [the tests](../../tests/browser/lies.sh). Questions of scripts about others are answered while they wait,
-  so they must not need the other page: that can be busy, or wait for this one.
+  so they must not need the other page: that can be busy, or wait for this one. (Pages of the same origin may need each other since
+  [ADR 63](0063-scripts-reach-into-frames.md), which says how that ends well.)
 - What several pages do at the same time has no order. Tests compare each page by itself.
 - The user goes back and forward in the page of the window only. What a frame has gone through is not in the history.
 - A page that is shown larger or smaller by `transform` is drawn at its own size and then stretched: letters are less sharp

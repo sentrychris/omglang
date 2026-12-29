@@ -20,15 +20,34 @@ frames-load|frames load when they should, and say so
 frames-lead|links, forms and scripts lead frames and the page around them
 frames-rules|what the rules of a page, of its frames and of servers allow in frames
 frames-draw|pictures, their pixels and matrices go to a page of another site and back, as in Chromium
+frames-near|scripts do with what is in a frame of their own site what they like, as in Chromium: read, write, call, make, inherit from it
+frames-near-more|... in both directions and through three pages, with prototypes, proxies, symbols, generators and errors
+frames-near-move|... nodes go from one page to the other and stay the same objects; events and observers find them there
+frames-near-borrow|... built-in functions of one page take objects of the other: nodes, ranges, forms, canvases, buffers
+frames-near-focus|... the focus goes from one page to the other at once, and both hear of it
+frames-near-focused|... with the events of the elements in Chromium's order
+frames-near-keep|... what may not stand in the other page stays where it was, what moves keeps all that was done to it, pictures of other sites cannot be read, and who watches can stop when the frame has gone
+frames-near-loads|... what is done with a page that still loads is there when it has loaded
+frames-near-empty|empty frames are there at once, and scripts write into them; "javascript:" addresses; frames whose own scripts are off
+frames-near-race|four pages that reach into one another at the same time see no script half done, and end while others wait for them
 EOF
-assert_eq "... and the same while memory is collected at every chance" "$(cat "$BR_W/frames-talk.txt" | sort)" \
-    "$(br_frames frames-talk --collect-always > /dev/null; sort "$BR_W/frames-talk.txt")"
+for br_again in frames-talk frames-near-more frames-near-move frames-near-race; do
+    br_before=$(sort "$BR_W/$br_again.txt")
+    assert_eq "... and the same while memory is collected at every chance ($br_again)" "$br_before" "$(br_frames $br_again --collect-always > /dev/null; sort "$BR_W/$br_again.txt")"
+done
 
 br_page --collect-always --verbose tests/browser/pages/js/frames-come.html > "$BR_W/frames-come.txt"
 assert_eq "frames come and go before the page is loaded, and what is left of them is freed" "40 rounds, all closed, loaded meanwhile
 the same number of objects" "$(grep '^40 rounds' "$BR_W/frames-come.txt"
     sed -n 's/^collected in .* \([0-9]*\) left$/\1/p' "$BR_W/frames-come.txt" | awk 'NR == 10 { first = $1 } { last = $1 } END {
         print (NR > 30 && last < first + 30 ? "the same number of objects" : first " objects, then " last " after " NR) }')"
+
+br_page --collect-always --verbose --proxy "http://127.0.0.1:$BR_PORT" http://one.test/page/frames-near-hold.html > "$BR_W/frames-hold.txt"
+assert_eq "objects of several pages that hold one another are freed when no script reaches them, and only then" "40 rounds 1 2 mine b true
+400 circles, none is left" "$(grep '^40 rounds' "$BR_W/frames-hold.txt"
+    sed -n 's/^collected in .* \([0-9]*\) left$/\1/p' "$BR_W/frames-hold.txt" | awk 'NR == 1 { first = $1 } { last[NR % 6] = $1 } END {
+        for (i in last) if (last[i] > most) most = last[i]
+        print (NR > 40 && most < first + 300 ? "400 circles, none is left" : first " objects, then " most " after " NR) }')"
 
 # `br_file_in ATTRIBUTES HOST PAGE`: what is saved when a frame with these leads there
 br_file_in() {
