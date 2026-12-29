@@ -74,6 +74,7 @@ replaced it.
 | [71](0071-copies-on-windows.md) | Copies of a program on Windows: started anew, with the memory of the first | accepted; built, tested in Wine |
 | [72](0072-several-programs-in-one-file.md) | Several programs in one file, which looks at its name | accepted; built, tested |
 | [68](0068-bluetooth-in-two-programs.md) | Bluetooth is two programs, and the one that listens to strangers does not keep a key | accepted; built, tried with imitated adapters and Bumble only |
+| [63](0063-scripts-reach-into-frames.md) | Scripts that reach into a frame of their own site ask its process, and take turns | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

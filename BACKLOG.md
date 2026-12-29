@@ -41,7 +41,7 @@ What is being done in each lane, and what to take if nobody has it:
 | D | Wi-Fi (K50), Bluetooth (D8) | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
 | G | G49, G54, G62, G66, G67, G68 | G61, G65, G69 and G70: what PDF documents, mail, the calendar and the word processor still lack |
 | I | | I9 needs a person: no update can be published without a key |
-| T | T29, T30, T31, T38 | T39 |
+| T | T29, T30, T31, T40 | T39 |
 
 **Numbers.** New items take the next free one: L60, K67, D9, G72, I14, T40, P3.
 Those below them that are not in this list are given out. New decisions: 73, or
@@ -127,5 +127,5 @@ Only I9 is open, and needs a person (above).
 | T29 | M | taken | **`Intl` for scripts**, half done on the branch `claude/project-thread-2auooj`, whose guide says what is missing ([browser](docs/handoff/browser.md)). Without it nodejs.org and archive.org stop |
 | T30 | S | taken | **Several requests at once.** A page with 50 pictures waits for each |
 | T31 | M | taken | **What else pages ask for**: workers, animations, `BigInt`, HTTP/2 |
-| T38 | M | taken | **Scripts reach into frames of their own site**: `contentDocument`, `frameElement`, an empty frame that a script writes into. Pages of one site then share a process ([ADR 53](docs/adr/0053-a-page-in-a-frame-is-a-page-of-its-own.md)), and the engine needs several global objects |
 | T39 | S | open | **A limit for the memory of a page's process** in the browser: a page can have as much as the computer gives ([browser](docs/handoff/browser.md)) |
+| T40 | M | taken | **Typing on pages where they can be written on** (`contenteditable`, `designMode`): the caret in rich text, `beforeinput` and `input`, `execCommand` as Chromium does it. The editors of mail and of blogs (CKEditor, TinyMCE) start and carry out their commands since scripts reach into frames, but nobody can type in them. Done when a user at a window writes, corrects and formats a text in both, as in Chromium |
