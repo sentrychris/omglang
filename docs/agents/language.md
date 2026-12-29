@@ -427,7 +427,8 @@ Bool against an Int and raises TypeError.
 - The name of a builtin, and `panic` and `raise`, is a value too where it
   means nothing else: `list.map(words, length)`. It is a proc that takes
   what the builtin takes, and the same one everywhere (`length == length`
-  is `true`).
+  is `true`). As a statement of its own (`raise`, `exit`) it is an
+  UndefinedIdentError before the program begins, because it would do nothing.
 - Anonymous inline procs work in any expression position:
   `alloc double := proc(x) { return x * 2 }`, or passed directly as a
   callback. They capture enclosing locals by reference under the same
