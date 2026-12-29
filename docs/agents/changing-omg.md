@@ -248,10 +248,15 @@ fixed ports (19876 to 19882): do not run two copies at once.
   `NAME.expected`.
 - `tests/conformance/fail/NAME.omg` has a `# expect: Kind` line, must
   print `NAME.expected` and then die with that error kind. An optional
-  `NAME.traceback` lists the `File "...", line N, in PROC` frames it
+  `NAME.traceback` lists the `File "...", line N, column M, in PROC` frames it
   must show, and `  ... N more calls ...` where it leaves some out (leave
   the file out when tail calls are involved).
 - Only error kinds are compared, never wording.
+- Where an error is belongs to the language: `tests/places/errors.omg` has
+  small programs that fail at a letter that is marked in them, and every
+  back end has to name that line and column. New syntax that can fail at run
+  time gets a case there, and one in `tests/places/cases.omg` for the places
+  of its instructions.
 - The driver is `tests/conformance/check.sh`, sourced by
   `tests/conformance.sh`. Write `.expected` by hand from what the
   program must print, not by copying a run.
