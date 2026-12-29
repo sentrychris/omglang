@@ -331,7 +331,7 @@ need.
 ffi.open(path: String): Library
 ```
 
-Load a library: a name that the system finds, or a path. SystemError.NotFound if there is none.
+Load a library: a name that the system finds, or a path. SystemError if there is none.
 
 ```omg
 alloc z := ffi.open("libz.so.1")
