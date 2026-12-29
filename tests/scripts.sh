@@ -21,6 +21,24 @@ for ci_os in ubuntu-latest windows-latest ubuntu-24.04-arm macos-latest; do
     assert_eq "$ci_os does every part" "$(echo $(seq "${ci_parts##*/}"))" "$(echo $(sed 's,/.*,,' <<< "$ci_parts"))"
 done
 
+section "Machines for a branch that somebody tries (scripts/ci-try.sh)"
+
+ci_try() { "$REPO_ROOT/scripts/ci-try.sh" "$@" 2>&1; }
+assert_eq "a branch that is tried, on systems that somebody names" \
+    '[{"os": "windows-latest", "what": "kinds repl", "part": "1/1", "suites": "kinds repl"},{"os": "macos-latest", "what": "kinds repl", "part": "1/1", "suites": "kinds repl"}]' "$(ci_try "windows mac" "kinds repl")"
+assert_eq "a suite that only that branch has" '[{"os": "ubuntu-24.04-arm", "what": "something-new", "part": "1/1", "suites": "something-new"}]' "$(ci_try arm something-new)"
+assert_eq "all that a group has, on two machines" "$("$REPO_ROOT/tests/run.sh" --list language | sort)" \
+    "$(ci_try windows language | grep -o '"suites": "[^"]*"' | cut -d '"' -f 4 | tr ' ' '\n' | sort)"
+assert_eq "no such system, nothing that could be anything else" "2 2" \
+    "$("$REPO_ROOT/scripts/ci-try.sh" beos repl > /dev/null 2>&1; echo $?) $("$REPO_ROOT/scripts/ci-try.sh" arm 'repl"; echo' > /dev/null 2>&1; echo $?)"
+
+section "The two groups of suites (tests/run.sh)"
+
+ci_programs=$(sed -n '/^PROGRAMS="/,/"$/p' "$REPO_ROOT/tests/run.sh" | tr -d '"' | sed 's/^PROGRAMS=//' | tr -s ' ' '\n' | grep .)
+assert_eq "what is called a program there is a suite" "" "$(for ci_suite in $ci_programs; do "$REPO_ROOT/tests/run.sh" --list | grep -qx -- "$ci_suite" || echo "$ci_suite"; done)"
+assert_eq "each suite is in one group" "$("$REPO_ROOT/tests/run.sh" --list | sort)" "$( ("$REPO_ROOT/tests/run.sh" --list language; "$REPO_ROOT/tests/run.sh" --list programs) | sort)"
+assert_eq "one that nobody has thought of tests the language" "language programs" "$("$REPO_ROOT/tests/run.sh" --group something-new) $("$REPO_ROOT/tests/run.sh" --group mail)"
+
 section "Files that were tested before (scripts/ci-tested.sh)"
 
 ci_tree=57fdf6231801d125a0ce000212c1d9d8ff8bf49b
