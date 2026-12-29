@@ -364,7 +364,22 @@ alloc [width: Int, height: Int] := [80, 24]
 
 `type` stands at the top level of a file, and other files write `shapes.Json` for one of a file
 that they import as `shapes`. As the lines above show, the names of a `for` and those that take a
-list apart can have types too.
+list apart can have types too. So can the fields of a class:
+
+```omg
+class Account {
+    alloc owner: String                 # no value to begin with
+    alloc cents: Int := 0
+    proc init(owner) { self.owner := owner }
+    proc pay(amount: Int) { self.cents += amount }
+}
+alloc account := Account("Ada")
+account.pay(500)
+emit account.cents                      # 500
+```
+
+Such a field holds what it says for as long as the object is there. Each store is tested, in the methods and
+from outside, so `account.cents := "all of it"` is a TypeError that says `Account.cents must be Int, not String`.
 
 Types are never needed, but what is written holds. This raises a
 TypeError that names the parameter, at the call and not three calls later:
@@ -382,7 +397,7 @@ items included. It also knows what operators and builtins take, so it
 finds `length(5)` in a program that has no types at all.
 
 Two decision records say why it is this way: [the first types](adr/0013-optional-types.md) and
-[types for whole programs](adr/0075-types-for-whole-programs.md), of which the first step is built.
+[types for whole programs](adr/0075-types-for-whole-programs.md), of which the first two steps are built.
 
 ## Classes & inheritance
 
