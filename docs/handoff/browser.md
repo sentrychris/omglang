@@ -74,8 +74,9 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 
 ## Small things that are known and left
 
-- The dialogs for a password (`asking.omg`) and for files (`picker.omg`) speak
-  English in every language and have fixed light colours.
+- The dialogs for a password (`asking.omg`) and for files (`picker.omg`) are those of the
+  toolkit since December 2026 (`panel.omg`). What was chosen of the files is read at once and held in
+  memory, 512 MB of each at most.
 - Right to left: `<caption>`, how far a box scrolls (`scrollLeft` is below 0 in
   Chromium), equally strong borders that meet in a table.
 - With a page enlarged (Ctrl +) background pictures without a size keep their own, and
