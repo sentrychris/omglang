@@ -1045,7 +1045,7 @@ import "std/files" as files
 alloc d := files.temp_dir()
 proc at(name) { return d + "/" + name }
 proc mode(name) { return f"{file_info(at(name)).mode:o}" }
-proc err(fn) { try { fn() } except e { return str_find(e, " is there, and is no ") > 0 ? "in the way" : e[:10] } return "fine" }
+proc err(fn) { try { fn() } except e { return str_find(e, " is there, and is no ") > 0 ? "in the way" : e[:str_find(e, ":")] } return "fine" }
 proc put(name, text) { files.save(at(name), text) }
 
 make_dir(at("su"))
@@ -1116,7 +1116,7 @@ chmod(at("there"), 0o777)
 
 # While it copies: a pipe in the place of a file that is read, so that it has to wait.
 make_fifo(at("pipe"), 0o600)
-try { files.copy(at("pipe"), at("x")) } except e { emit e[:11] }
+try { files.copy(at("pipe"), at("x")) } except e { emit e[:str_find(e, ":")] }
 make_fifo(at("private/in/pipe"), 0o600)
 try { files.copy(at("private"), at("public")) } except e { emit e[-20:] }
 emit file_exists(at("public"))
@@ -1134,12 +1134,12 @@ if [ -z "$OMG_WINDOWS" ]; then
 [in the way, precious, 700]
 [newer, file, new, precious]
 [two, 444, x, [link, more, x]]
-[in the way, ValueError]
-[file, link, ValueError]
+[in the way, FileError.Exists]
+[file, link, FileError.NotFound]
 [link, three, [now, sub, x]]
 deep" yes
     for way in "" --vm; do
-        assert_eq "files.copy: private folders stay private ($way)" "ValueError:
+        assert_eq "files.copy: private folders stay private ($way)" "FileError.WrongKind
 /in/pipe' is no file
 false
  and is no file
@@ -1162,15 +1162,15 @@ chmod(d + "/closed", 0)
 proc short(paths) { return [str.replace(p, d + "/", "") for p in paths] }
 emit short(files.matching(d, "*.csv"))
 emit short(files.walk(d, true))
-try { files.walk(d) } except e: ValueError { emit str_find(e, "closed") > 0 }
-try { files.walk(d + "/closed", true) } except e: ValueError { emit "ValueError" }
+try { files.walk(d) } except e: FileError { emit str_find(e, "closed") > 0 }
+try { files.walk(d + "/closed", true) } except e: FileError { emit "FileError" }
 chmod(d + "/closed", 0o700)
 files.remove_tree(d)
 EOF
     assert_eq "files.matching leaves out closed folders, files.walk only when it is told to" "[a/x.csv, z/x.csv]
 [a, a/x.csv, closed, z, z/x.csv]
 true
-ValueError" "$("$OMG_NATIVE" "$TMPDIR_TEST/closed.omg" 2>&1)"
+FileError" "$("$OMG_NATIVE" "$TMPDIR_TEST/closed.omg" 2>&1)"
 fi
 
 # A password as somebody types it, in a terminal: arrows and other keys that send
