@@ -418,8 +418,22 @@ while IFS= read -r written && IFS= read -r told; do
 done < tests/fixtures/hints.txt > "$TMPDIR_TEST/hints.txt"
 assert_eq "each says how it is written here" "" "$(diff tests/fixtures/hints.txt "$TMPDIR_TEST/hints.txt")"
 
-# What they say of the library is there.
-hints_std=$(sed -n '/^alloc CC_IN_STD := /,/^})/p' src/compiler.omg | grep -o '"[a-z]*\.[a-z_]*"' | tr -d '"' | sort -u)
+# What other languages have as a method of a value: the interpreter says of each what machine code does.
+hints_vm='import "src/vm.omg" as vm
+for name, ways in {LIST: vm.VM_LIST_WAYS, TEXT: vm.VM_TEXT_WAYS, DICT: vm.VM_DICT_WAYS, NUMBER: vm.VM_NUMBER_WAYS} {
+    for method, how in ways { emit f"{name} {method}={how}" }
+}'
+hints_ways=$(for name in LIST TEXT DICT NUMBER; do
+    sed -n "s/^alloc ${name}_WAYS := \"\(.*\)\"\$/\1/p" src/runtime/x64/core.omg | tr ';' '\n' | sed -e '/^$/d' -e "s/^/$name /" -e 's/\\"/"/g'
+done)
+assert_eq "methods of other languages: the interpreter and machine code say the same" "$hints_ways" \
+    "$("$OMG_NATIVE" -e "$hints_vm" 2>&1 | tr -d '\r')"
+assert_contains "and they are said" "a List has no field or method 'forEach' (it is written for x in xs { ... })" \
+    "$("$OMG_NATIVE" -e '[1].forEach(length)' 2>&1)"
+
+# What all of these say of the library is there.
+hints_std=$({ sed -n '/^alloc CC_IN_STD := /,/^})/p' src/compiler.omg | grep -o '"[a-z]*\.[a-z_]*"' | tr -d '"'
+    printf '%s\n' "$hints_ways" | sed -n 's/^.*=\([a-z]*\.[a-z_]*\)(.*, from std\/[a-z]*$/\1/p'; } | sort -u)
 assert_eq "the library has what the hints say" "" "$(for one in ${hints_std:-none.at_all}; do
     grep -q "^proc ${one#*.}(" "std/${one%%.*}.omg" || echo "$one"
 done)"
