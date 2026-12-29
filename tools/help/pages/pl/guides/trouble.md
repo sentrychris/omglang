@@ -45,13 +45,14 @@ Strona „Sieć” w ustawieniach mówi, co wie komputer. W terminalu:
 - Strona nie otwiera się po nazwie, ale inne tak: nie działa serwer, a nie twoja sieć.
 - Inni nie mogą się połączyć z programem tutaj: potrzebuje reguły, zobacz [Sieć](network.md).
 
-## Klawiatura lub mysz z Bluetooth nie łączy się
+## Urządzenie z Bluetooth nie łączy się
 
 Przytrzymaj jej przycisk Bluetooth albo włącznik, aż zacznie migać lampka: dopiero wtedy inni mogą
 ją znaleźć. Potem naciśnij „Szukaj urządzeń” na stronie „Bluetooth” w ustawieniach. Ta sama strona
 mówi, czy adapter komputera nie działa i dlaczego. Jeśli urządzenie było potem połączone z innym
 komputerem, wybierz „Zapomnij…” i połącz je od nowa. O hasło zaszyfrowanego dysku komputer pyta,
 zanim Bluetooth zacznie działać: do tego potrzebna jest klawiatura komputera albo taka z kablem.
+Słuchawki połączone z telefonem często nie odpowiadają nikomu innemu: najpierw rozłącz je tam.
 
 ## Brak dźwięku
 
