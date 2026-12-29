@@ -427,8 +427,8 @@ every run, so the back ends leave out the tests that it answers.
   variables and two instructions that only back ends know. `SWITCH` stands
   for a row of tests that compare one variable with four numbers or more, when
   it certainly holds an Int, or with four texts or more, whatever it holds
-  (`rows.omg` does not look for a shape: it follows the program once for
-  each of them). `JOIN` and `SPLIT` stand for 2, 4 or 8 items of a byte list
+  (`find` in `rows.omg` does not look for a shape: it follows the program once
+  for each of them). `JOIN` and `SPLIT` stand for 2, 4 or 8 items of a byte list
   that are put together into a number or made of one. Every instruction stays
   where it was, and what nothing leads to any more becomes `NOP`.
 
@@ -546,6 +546,12 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
     has to read it before it stores into it (`mg_live_at`). Only a jump back
     where nobody knows what it holds tests it. In a loop that is often in its
     careful version one of these promises may be wrong: print `mg_loop_soft`.
+  - `mg_tree` makes one jump through a table out of a tree of tests of a variable
+    that is known to hold an Int there, as an interpreter written with
+    `if op < 16 { if op < 8 {` has it. `tree` in `rows.omg` follows the program for
+    ranges of numbers until it does something else. Only the fast version has the
+    jump; the careful one still tests. What only the tests led to is left out
+    (`mg_tests`), and where they lead becomes a label, also if it had none.
   - `mg_guess_kinds` guesses for a whole proc what is a Float and what
     an Int: forward from constants and operations, then backward from
     what a value is used for. A guess may be wrong; it is tested where
