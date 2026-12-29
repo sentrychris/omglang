@@ -503,6 +503,7 @@ proc count(what) { append(calls, what) return length(calls) }
 class Box { proc init(v) { self.v := v } proc get() { return self.v } }
 EOF
 cat > "$MANY/first.omg" <<'EOF'
+defer emit label + " ends"
 import "lib/shared.omg" as shared
 alloc label := "first"
 proc main() { return [label, shared.table["two"], shared.count(label), shared.Box(7).get()] }
@@ -540,6 +541,7 @@ many_says() {
 }
 many_wanted='shared begins
 [first, 2, 1, 7, x]
+first ends
 exit 0
 own begins
 shared begins
@@ -561,7 +563,7 @@ assert_eq "each program in it does what it does, and nothing of the others" "$ma
 if [ -z "$OMG_WINDOWS" ] && [ -z "${OMG_NATIVE_WRAPPED:-}" ]; then
     ln -s all "$MANY/first"
     ln -s all "$MANY/second"
-    assert_eq "a link to it is the program whose name that has" "[first, 2, 1, 7, a]" "$("$MANY/first" a | tail -n 1)"
+    assert_eq "a link to it is the program whose name that has" "[first, 2, 1, 7, a]" "$("$MANY/first" a | grep 7)"
     assert_eq "with the arguments it would have" "[second, 1, 1]" "$("$MANY/second" | tail -n 1)"
 fi
 assert_contains "without a name it says which there are" "first, second, third" "$("$MANY/all" 2>&1)"
