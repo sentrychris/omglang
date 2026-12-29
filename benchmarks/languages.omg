@@ -1,0 +1,387 @@
+;;;omg
+# The same programs in OMG and in other languages, side by side. From the
+# repository root:
+#
+#     bin/omg benchmarks/languages.omg                       everything
+#     bin/omg benchmarks/languages.omg sieve sort            chosen programs
+#     bin/omg benchmarks/languages.omg --languages c,node    beside OMG only these
+#     bin/omg benchmarks/languages.omg --runs 1              a quick look
+#
+# It prints tables in Markdown. README.md beside this file says what they
+# mean. A language whose compiler is not installed is left out.
+
+import "std/cli" as cli
+import "std/json" as json
+import "std/str" as str
+import "std/list" as list
+import "std/path" as path
+
+alloc HERE := "benchmarks/languages"
+alloc STARTS := 20
+
+# How each language builds a program and starts it. SOURCE is the program,
+# LIB what the programs of that language share, OUT the finished program
+# (for Java a folder of classes, and CLASS the one to start).
+# The options are the ones its own guide gives for a release, and no more.
+alloc LANGUAGES := [
+    {name: "OMG", key: "omg", ext: ".omg", needs: "", build: ["OMG", "--build", "SOURCE", "OUT"], start: ["OUT"], version: ["OMG", "--version"]},
+    {name: "C", key: "c", ext: ".c", lib: "bench.h", needs: "gcc", build: ["gcc", "-O2", "-o", "OUT", "SOURCE", "-lm"], start: ["OUT"], version: ["gcc", "--version"]},
+    {name: "Rust", key: "rust", ext: ".rs", lib: "bench.rs", needs: "rustc", build: ["rustc", "--edition", "2021", "-C", "opt-level=3", "-o", "OUT", "SOURCE"], start: ["OUT"], version: ["rustc", "--version"]},
+    {name: "Go", key: "go", ext: ".go", lib: "bench.go", needs: "go", build: ["go", "build", "-o", "OUT", "LIB", "SOURCE"], start: ["OUT"], version: ["go", "version"]},
+    {name: "Java", key: "java", ext: ".java", lib: "Bench.java", needs: "javac", build: ["javac", "-d", "OUT", "LIB", "SOURCE"], start: ["java", "-cp", "OUT", "CLASS"], version: ["java", "--version"]},
+    {name: "Node", key: "node", ext: ".js", lib: "bench.js", needs: "node", build: [], start: ["node", "SOURCE"], version: ["node", "--version"]},
+    {name: "Python", key: "python", ext: ".py", lib: "bench.py", needs: "python3", build: [], start: ["python3", "SOURCE"], version: ["python3", "--version"]},
+    {name: "Ruby", key: "ruby", ext: ".rb", lib: "bench.rb", needs: "ruby", build: [], start: ["ruby", "SOURCE"], version: ["ruby", "--version"]}
+]
+
+# The proxies of some machines set these, and then `java` says so with a
+# line of its own in what the program prints. And Python leaves no files here.
+alloc CLEAN := "unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS; export PYTHONDONTWRITEBYTECODE=1; "
+
+alloc work := ""
+alloc failures := 0
+
+proc quote(s) {
+    return "'" + str.replace_all(s, "'", "'\\''") + "'"
+}
+
+proc command_of(argv) {
+    return list_join([quote(word) for word in argv], " ")
+}
+
+# Run a line of the shell with what it says in a file. Gives how long it
+# took in microseconds and its exit code.
+proc timed(line, out_file) {
+    alloc start := clock_us()
+    alloc code := subprocess(["sh", "-c", CLEAN + line + " > " + quote(out_file) + " 2>&1"])
+    return [clock_us() - start, code]
+}
+
+proc have(program) {
+    return program == "" or subprocess(["sh", "-c", "command -v " + program + " >/dev/null 2>&1"]) == 0
+}
+
+proc temp_dir() {
+    for name in ["TMPDIR", "TEMP"] {
+        alloc dir := env_get(name)
+        if dir != none and dir != "" {
+            return str.replace_all(dir, "\\", "/")
+        }
+    }
+    return "/tmp"
+}
+
+# Where the finished program goes.
+proc target_of(l, name) {
+    alloc windows := str.ends_with(str.to_lower(executable_path()), ".exe")
+    return path.join(work, name + "." + l.key + (windows and l.key != "java" ? ".exe" : ""))
+}
+
+# A class of Java begins with a capital letter, and so does its file.
+proc class_of(name) {
+    return str.to_upper(name[0]) + name[1:]
+}
+
+proc source_of(l, name) {
+    alloc source := path.join(HERE, (l.key == "java" ? class_of(name) : name) + l.ext)
+    if l.key == "omg" and not file_exists(source) {
+        return path.join("benchmarks/runtime", name + ".omg")
+    }
+    return source
+}
+
+proc filled(argv, l, name) {
+    alloc places := {OMG: executable_path(), SOURCE: source_of(l, name), CLASS: class_of(name), OUT: target_of(l, name)}
+    if has_key(l, "lib") {
+        places["LIB"] := path.join(HERE, l.lib)
+    }
+    return [(has_key(places, word) ? places[word] : word) for word in argv]
+}
+
+proc fail(what) {
+    failures += 1
+    emit f"FAILED  {what}"
+    return none
+}
+
+# Build one program. Gives what the builder took and the size of what it
+# made, or `none` when there is no such program or it does not build.
+proc build(l, name) {
+    if not file_exists(source_of(l, name)) {
+        return none
+    }
+    if length(l.build) == 0 {
+        return {us: none, bytes: file_size(source_of(l, name))}
+    }
+    alloc log := path.join(work, "build.log")
+    alloc target := target_of(l, name)
+    if l.key == "java" and not is_dir(target) {
+        make_dir(target)
+    }
+    alloc result := timed(command_of(filled(l.build, l, name)), log)
+    if result[1] != 0 {
+        return fail(f"{name} in {l.name} does not build: {read_file(log)}")
+    }
+    alloc bytes := 0
+    if is_dir(target) {
+        for file in read_dir(target) {
+            bytes += file_size(path.join(target, file))
+        }
+    } else {
+        bytes := file_size(target)
+    }
+    return {us: result[0], bytes: bytes}
+}
+
+# Every language runs the program once, then all again: a machine that
+# slows down half way slows all of them down.
+proc measure(languages, job, runs) {
+    alloc out := path.join(work, "out.txt")
+    alloc rss := path.join(work, "rss.txt")
+    alloc row := {name: job.name, size: job.size, built: {}, us: {}, kib: {}}
+    alloc answer := none
+    alloc taking := []
+    for l in languages {
+        alloc made := build(l, job.name)
+        if made != none {
+            row.built[l.key] := made
+            append(taking, l)
+        }
+    }
+    for run in 0..runs {
+        for l in taking {
+            alloc line := "OMG_BENCH_RSS=" + quote(rss) + " " + command_of([*filled(l.start, l, job.name), "" + job.size])
+            alloc result := timed(line, out)
+            alloc said := str.trim(read_file(out))
+            answer := answer == none ? said : answer
+            if result[1] != 0 or said != answer {
+                fail(f"{job.name} in {l.name}: exit {result[1]}, printed '{said}', wanted '{answer}'")
+                return none
+            }
+            if not has_key(row.us, l.key) or result[0] < row.us[l.key] {
+                row.us[l.key] := result[0]
+            }
+            if file_exists(rss) {
+                alloc kib := int(str.trim(read_file(rss)))
+                row.kib[l.key] := has_key(row.kib, l.key) and row.kib[l.key] < kib ? row.kib[l.key] : kib
+                file_remove(rss)
+            }
+        }
+    }
+    return row
+}
+
+# How long a program takes that only says hello: many in a row, since one
+# start is shorter than what else goes on in a machine. That includes what
+# the shell needs to start any program.
+proc measure_start(languages, runs) {
+    alloc out := path.join(work, "out.txt")
+    alloc row := {built: {}, us: {}}
+    for turn in 0..runs {
+        for l in languages {
+            alloc made := build(l, "hello")
+            if made == none {
+                return fail(f"hello in {l.name}")
+            }
+            if turn == 0 or (made.us != none and made.us < row.built[l.key].us) {
+                row.built[l.key] := made
+            }
+            alloc many := f"i=0; while [ $i -lt {STARTS} ]; do " + command_of(filled(l.start, l, "hello")) + "; i=$((i+1)); done"
+            alloc result := timed("{ " + many + "; }", out)
+            if result[1] != 0 or str.trim(read_file(out)) != list_join(["Hello, world" for i in 0..STARTS], "\n") {
+                return fail(f"hello in {l.name}: exit {result[1]}")
+            }
+            alloc one := result[0] // STARTS
+            if turn == 0 or one < row.us[l.key] {
+                row.us[l.key] := one
+            }
+        }
+    }
+    return row
+}
+
+# Every number as a record of its own, for whoever makes something of them.
+proc records(languages, versions, rows, start) {
+    alloc all := []
+    for row in rows {
+        for l in languages {
+            if has_key(row.us, l.key) {
+                alloc made := row.built[l.key]
+                append(all, {language: l.name, version: versions[l.key], program: row.name, size: row.size,
+                    ms: row.us[l.key] / 1000, peak_kib: has_key(row.kib, l.key) ? row.kib[l.key] : none,
+                    build_ms: made.us == none ? none : made.us / 1000, bytes: made.bytes})
+            }
+        }
+    }
+    if start != none {
+        for l in languages {
+            alloc made := start.built[l.key]
+            append(all, {language: l.name, version: versions[l.key], program: "hello", size: none,
+                ms: start.us[l.key] / 1000, peak_kib: none,
+                build_ms: made.us == none ? none : made.us / 1000, bytes: made.bytes})
+        }
+    }
+    return all
+}
+
+# --- the tables -----------------------------------------------------------
+
+proc fixed(x, digits) {
+    alloc scale := 10 ** digits
+    alloc n := round(x * scale)
+    return digits == 0 ? f"{n}" : f"{n // scale}." + str.pad_left("" + (n % scale), digits, "0")
+}
+
+# With as many digits as mean something.
+proc short(x) {
+    return fixed(x, x < 10 ? 1 : 0)
+}
+
+proc bytes_text(n) {
+    if n < 1000 {
+        return f"{n} B"
+    }
+    return n < 1000000 ? short(n / 1000) + " kB" : fixed(n / 1000000, 1) + " MB"
+}
+
+proc table(titles, rows) {
+    alloc widths := [length(t) for t in titles]
+    for row in rows {
+        for i, cell in row {
+            widths[i] := widths[i] < length(cell) ? length(cell) : widths[i]
+        }
+    }
+    alloc rule := []
+    for i, w in widths {
+        append(rule, i == 0 ? str.repeat("-", w) : str.repeat("-", w - 1) + ":")
+    }
+    emit ""
+    for row in [titles, rule, *rows] {
+        alloc cells := []
+        for i, cell in row {
+            append(cells, i == 0 ? str.pad_right(cell, widths[i], " ") : str.pad_left(cell, widths[i], " "))
+        }
+        emit "| " + list_join(cells, " | ") + " |"
+    }
+    return none
+}
+
+# One line for each program, and the mean of how many times what OMG needs
+# each language needs, over the programs that both have. A mean of ratios
+# has to be the geometric one, or it depends on who is written below.
+proc compare(title, languages, rows, key, text) {
+    alloc lines := []
+    alloc logs := {}
+    alloc counts := {}
+    for row in rows {
+        alloc line := [row.name]
+        for l in languages {
+            alloc has := has_key(row[key], l.key)
+            append(line, has ? text(row[key][l.key]) : "")
+            if has and has_key(row[key], "omg") {
+                logs[l.key] := (has_key(logs, l.key) ? logs[l.key] : 0.0) + log(row[key][l.key] / row[key].omg)
+                counts[l.key] := (has_key(counts, l.key) ? counts[l.key] : 0) + 1
+            }
+        }
+        append(lines, line)
+    }
+    if length(rows) > 1 {
+        alloc last := ["mean, OMG = 1"]
+        for l in languages {
+            append(last, has_key(logs, l.key) ? fixed(2.718281828459045 ** (logs[l.key] / counts[l.key]), 2) : "")
+        }
+        append(lines, last)
+    }
+    table([title, *[l.name for l in languages]], lines)
+    return none
+}
+
+proc first_line(argv) {
+    alloc out := path.join(work, "out.txt")
+    timed(command_of(argv), out)
+    return str.trim(str.split(read_file(out), "\n")[0])
+}
+
+proc processor() {
+    if file_exists("/proc/cpuinfo") {
+        for line in str.split(read_file("/proc/cpuinfo"), "\n") {
+            if str.starts_with(line, "model name") {
+                return str.trim(str.split(line, ":")[1])
+            }
+        }
+    }
+    return first_line(["uname", "-m"])
+}
+
+proc main() {
+    alloc p := cli.make_parser("languages.omg", "Run the same programs in OMG and in other languages")
+    p.option("runs", "n", "int", 5, "how often to run each program; the best counts")
+    p.option("languages", "", "str", "", "beside OMG only these: " + list_join([l.key for l in LANGUAGES[1:]], ","))
+    p.option("save", "", "str", "", "also write every number to this JSON file")
+    alloc parsed := p.parse(args[1:])
+    if parsed.help {
+        emit p.help_text()
+        return 0
+    }
+    if not parsed.ok {
+        exit_with_error(parsed.error)
+    }
+    alloc o := parsed["values"]
+    work := path.join(temp_dir(), f"omg-languages-{getpid()}")
+    make_dir(work)
+    alloc chosen := o.languages == "" ? [] : str.split(o.languages, ",")
+    alloc languages := []
+    for l in LANGUAGES {
+        if l.key == "omg" or length(chosen) == 0 or l.key in chosen {
+            if not file_exists(source_of(l, "hello")) {
+                emit f"({l.name}: no programs)"
+            } elif not have(l.needs) {
+                emit f"({l.name}: there is no {l.needs} here)"
+            } else {
+                append(languages, l)
+            }
+        }
+    }
+    alloc machine := processor()
+    emit f"On {machine}:"
+    emit ""
+    alloc versions := {}
+    for l in languages {
+        versions[l.key] := first_line(filled(l.version, l, "hello"))
+        emit f"- {l.name}: {versions[l.key]}"
+    }
+
+    alloc rows := []
+    for job in json.parse(read_file(path.join(HERE, "programs.json"))) {
+        if length(parsed["args"]) == 0 or job.name in parsed["args"] {
+            alloc row := measure(languages, job, o.runs)
+            if row != none {
+                append(rows, row)
+            }
+        }
+    }
+    alloc start := length(parsed["args"]) == 0 ? measure_start(languages, o.runs) : none
+    if length(rows) > 0 {
+        compare("milliseconds", languages, rows, "us", proc(us) { return short(us / 1000) })
+        compare("most memory, MB", languages, rows, "kib", proc(kib) { return short(kib * 1024 / 1000000) })
+    }
+    if start != none {
+        table(["a program that says hello", *[l.name for l in languages]], [
+            ["start to end, ms", *[short(start.us[l.key] / 1000) for l in languages]],
+            ["building it, ms", *[(start.built[l.key].us == none ? "" : short(start.built[l.key].us / 1000)) for l in languages]],
+            ["its size", *[bytes_text(start.built[l.key].bytes) for l in languages]]
+        ])
+    }
+    subprocess(["rm", "-r", work])
+    if o.save != "" {
+        alloc h := file_open(o.save, "w")
+        file_write(h, json.pretty({machine: machine, runs: o.runs, results: records(languages, versions, rows, start)}, 1) + "\n")
+        file_close(h)
+    }
+    if failures > 0 {
+        exit_with_error(f"{failures} failed")
+    }
+    return 0
+}
+
+main()
