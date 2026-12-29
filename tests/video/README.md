@@ -68,6 +68,51 @@ same as a border for "less than nothing"), and some are in what x264 never write
 The same can be done after a large change of the decoder: make many clips, compare all
 of them, and see which mistakes nobody would notice.
 
+## Pictures made of two fields
+
+`fields/` has 17 raw H.264 films as camcorders and television make them. The eleven whose names begin with `fld`
+come from `fields/make.py FOLDER FROM TO`, which writes films at random: pictures of one field, of two, and those
+that mix both, in any order, every way to cut a square, references to fields and frames of all kinds in lists that are
+put in another order, long-term ones, weights, all kinds of direct prediction. No encoder at hand writes single
+fields. The six with an `x` are interlaced films of libx264 with settings picked at random; they have what
+the others leave out, the numbers of the transform and the arithmetic coder.
+
+1,200 and 237 of them were the same as from ffmpeg 6.1.1, with two things to know:
+
+- **`ffmpeg -threads 1`**: with several threads it gives other pictures for some of these films, and not always the same ones;
+- in the second field of a B picture that is built from the first, it reads for direct prediction what lay there before.
+  `make.py` leaves that out.
+
+Of 600 small mistakes in the lines that are new for fields, 436 changed one of 260 films, and these 17 notice all of them.
+The others are mostly in what is only for damaged films or for several processors, or only make a buffer larger.
+
+## MPEG-2 and MPEG-1
+
+`mpeg2/make.py OUT SEED [old]` writes a film at random that uses what the standard allows for 4:2:0: pictures of one and of
+two fields, all kinds of motion, both scans and both tables of codes, matrices, vectors that hide errors. `old` is
+MPEG-1. 14 are checked in (`2-SEED.pk`, `1-SEED.pk`: each picture with its length in front), and `sums.txt` has the Adler-32
+of each picture, all three planes one after the other. The standard leaves open how exactly the transform is
+rounded. This decoder has the result of ffmpeg's `-idct faani`, which calculates with fractions; 1,000 random
+films were the same, sample for sample, once that rounds to the nearest number. Of 500 small mistakes in the
+decoder, 399 changed one of 181 films, or stopped it, and these 14 notice all of those. `mpeg2_test.omg` also decodes damaged films twice, with
+others in between: the same must come out.
+
+## Recordings
+
+`ts/` has five recordings made with ffmpeg, and beside each what a reader has to find in it: how long it is, its tracks, all
+packets with their times, length and sum, and the sums of the pictures.
+
+| File | What it is |
+| ---- | ---------- |
+| `camera.m2ts` | as from a camcorder: pieces of 192 bytes, interlaced H.264, AC-3 |
+| `wrap.ts` | interlaced MPEG-2 and MP2 in German; the clock starts anew in the middle, as it does every 26 hours |
+| `joined.ts` | two recordings one behind the other, so the clock jumps by five minutes; H.264 and AAC |
+| `latm.ts` | AAC packed as European stations do (LATM) |
+| `subtitles.ts` | MPEG-2 with the subtitles of television |
+
+`ts_test.omg FOLDER` compares them, jumps in them, and reads 60 of which pieces are lost, wrong or too many. `--make FILE`
+writes what it finds, which was compared with ffprobe and ffmpeg.
+
 ## VP8
 
 `vp8/` has 27 tiny films, 1 to 40 pixels wide and high, and `sums.txt` the Adler-32 of
@@ -323,6 +368,14 @@ things in another way, and `make.py` has switches to leave them out (`CUT`, `UNN
 The eleven were chosen from 80 as above: of 869 mistakes in `drawn.omg`, 559 changed one of the 80, and the eleven
 notice all of those. The others change nothing, or only for damaged files, or are in what makes a picture smaller and
 larger; for that `films_test.omg` has checks of its own.
+
+Television sends subtitles as pictures too. `drawn/television.py FOLDER FROM TO` makes films with those (DVB, by ETSI
+EN 300 743) and what has to be seen when: regions, objects used several times, all ways to pack rows, colours that change.
+3,400 came out as expected, 1,120 pictures of 300 films were the same as from ffmpeg 6.1.1, and so were the 66 of a real
+recording. With `FFMPEG=1` it leaves out what ffmpeg does in another way: a colour that "changes nothing" shifts what follows, a
+last short colour is ignored, and an object that no region shows ends the packet. Pictures packed as in PNG
+(`object_coding_method` 2) are only in our own films; ffmpeg does not read them. `drawn/television/` has eleven,
+chosen as above: of 569 small mistakes 485 were noticed by any film, and these eleven notice all of those.
 
 ## Sound
 
