@@ -50,14 +50,12 @@ eight places. It refuses 4:2:2, 4:4:4, screen content and photos over 50 million
 
 ## AV1
 
-[The guide](../10-video.md#decoding-av1) says what it can do. 120 films of three encoders are the same as from dav1d.
+[The guide](../10-video.md#decoding-av1) says what it can do. 120 films of three encoders and 23,500 made at random are the same as from dav1d.
 Since 29 December [several processors](../10-video.md#av1-on-several-processors) share a film, and pictures that no other one needs
 are left out when it falls behind. What it lacks, most useful first:
 
-1. **Films made at random**, which found nearly all mistakes in the other decoders. The parts that no film
-   went through are listed in [tests/video/README.md](../../tests/video/README.md#av1).
-2. **AVIF photos**: a picture of AV1 in a box like that of HEIC.
-3. **Speed.** On one processor two thirds of the time is in the filters and in moving blocks. Where many share a
+1. **AVIF photos**: a picture of AV1 in a box like that of HEIC.
+2. **Speed.** On one processor two thirds of the time is in the filters and in moving blocks. Where many share a
    film, the reader is the limit: 18 to 40 ms a picture for real films of 1920x1080. A picture with several tiles could be read by
    several, one tile each; few films have them.
 
