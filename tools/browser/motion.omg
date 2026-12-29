@@ -1,0 +1,1424 @@
+;;;omg
+
+# tools/browser/motion.omg
+#
+# Transitions and animations: which of them run on which element, how far they are, and
+# what the styles of the page are because of it. CSS Transitions and CSS Animations,
+# Level 2, and Web Animations, as Chromium does them. players.omg is what scripts see.
+#
+#     motion.begin()                    # a page has been loaded
+#     css.lend_mover(motion.mover)      # css.omg asks it about every element (once a page
+#                                       # has said anything about transitions or animations)
+#     motion.step(now)                  # once for each picture: time goes on
+#     if motion.is_due() { motion.show(...) }      # write what it comes to into the styles
+#     motion.wait(false, now)           # how long nothing happens
+#
+# An animation is a dict:
+#
+#     no             which of all it is, by its age
+#     kind           "" of a script, "animation" and "transition" of a style sheet
+#     effect         what it changes, or none; see below
+#     start, hold    when it began by the clock of the page, or where it stands; none
+#     rate, wanted   how fast it plays, and how fast it is to play soon (none: the same)
+#     clocked        does it go with the clock at all?
+#     asks           "play" or "pause", which happens with the next picture
+#     before         where it was when it was last looked at
+#     done, over     has it said that it has finished? was that ever so, and not taken back?
+#     owes           is the promise "finished" still to be kept?
+#     phase, turn    where it was for events; "" for nowhere
+#     name, rule     of @keyframes; for a transition `name` is the property, and from,
+#                    to, back and factor what it goes between and how it was turned round
+#     gone           has it been replaced by others? (see "replace state")
+#     h              what scripts have for it, 0 for nothing
+#
+# and an effect:
+#
+#     node, part     whose style: the element (0), or its ::before (1), ::after (2),
+#                    ::marker (3); node none for no element
+#     timing         of tempo.omg, and `auto`: is how long it takes not said?
+#     frames         [{at, easing, how, says: declarations of css.omg}], by their place
+#     how            "replace", "add" or "accumulate"
+#     values         what the frames come to for the element: property -> [[place, easing,
+#                    value, how] ...], or none when that is to be worked out
+#
+# What moves on one element, or a part of it, is a "mover" in MOVERS. It has what css.omg
+# needs to work out the style again without looking for rules (`made`), and `base`, the
+# style as it would be if nothing moved. Nodes know only its number, so there are no rings.
+#
+# While opacity, transform and the like move, the style has "-live": the box is a pile of its
+# own all the time then, and the page is painted again but not laid out again. A style with
+# "-shines" has another background, border or shadow from picture to picture. Both hold the
+# key of the mover, by which paint.omg knows what to write anew (see stir() there).
+
+import "std/list" as lists
+import "css.omg" as css
+import "flat.omg" as flat
+import "shorts.omg" as shorts
+import "tempo.omg" as tempo
+import "tokens.omg" as tokens
+import "tweens.omg" as tweens
+import "util.omg" as u
+
+alloc ENDLESS := tempo.ENDLESS
+# properties that a moving element is not laid out again for
+alloc LIGHT := ["transform", "translate", "rotate", "scale", "opacity", "filter", "backdrop-filter", "clip-path", "transform-origin"]
+alloc TURNS := ["transform", "translate", "rotate", "scale", "filter", "backdrop-filter"]
+# These change nothing but how a box itself looks, and not what is in it.
+alloc SHELL := {**{name: 1 for name in ["background-color", "background-position", "background-position-x", "background-position-y", "background-size", "background-image", "background-repeat", "background-origin", "background-clip", "background-attachment", "box-shadow",
+    "border-top-color", "border-right-color", "border-bottom-color", "border-left-color", "outline-color", "outline-offset", "outline-style", "outline-width"]}}
+
+alloc MOVERS := {**{}}
+alloc ALL := []                # the animations that may still change something, the oldest first
+alloc MADE := 0                # how many there have been
+alloc NAMED := 0               # and nodes with a number
+alloc TIME := 0.0              # what the clock of the page showed when this turn began
+alloc PASS := 0                # grows with each picture
+alloc ROUND := 0               # grows with each style that sets something going
+alloc DUE := false             # is a style not as it should be now?
+alloc HEARD := []              # events that nobody has been told of: [when, order, effect or animation, name, more]
+alloc TELL := none             # of players.omg: tell(animation, what has happened to it)
+alloc COVERS := false          # has an animation of a script finished that may hide older ones?
+alloc CHANGED := true          # may NEXT be wrong?
+alloc NEXT := [-1.0, -1.0]     # when something happens next, for a window and for a picture; -1 never
+
+proc max(a, b) { return a > b ? a : b }
+proc min(a, b) { return a < b ? a : b }
+
+proc begin() {
+    MOVERS := {**{}}
+    ALL := []
+    TIME := 0.0
+    DUE := false
+    HEARD := []
+    TELL := none
+    CHANGED := true
+}
+
+proc lend(tell) { TELL := tell }
+proc told(a, what) { if TELL != none and a.h != 0 { TELL(a, what) } }
+
+proc time() { return TIME }
+# Within one turn of the page's scripts the clock stands still.
+proc set_time(now) { TIME := max(TIME, now * 1.0) }
+
+# Is the window put away? Then there are no pictures.
+alloc ASLEEP := false
+
+proc sleep(to) {
+    ASLEEP := to
+    CHANGED := true
+}
+
+proc is_asleep() { return ASLEEP }
+
+proc is_due() { return DUE }
+proc is_moving() { return length(ALL) > 0 }
+proc all() { return ALL }
+
+# --- one animation in time: Web Animations, "Timing model" ------------------------------------------
+
+proc new_animation(kind, effect) {
+    MADE += 1
+    return {no: MADE, kind: kind, effect: effect, start: none, hold: none, rate: 1.0, wanted: none, clocked: true, asks: "", before: none, done: false, over: false, owes: false,
+        order: 0, pass: 0, phase: "", turn: none, last_active: 0.0, shown: none, name: "", rule: 0, by_script: false, gone: "active", h: 0}
+}
+
+proc speed(a) { return a.wanted ?? a.rate }
+proc end_of(a) { return a.effect == none ? 0.0 : tempo.end_of(a.effect.timing) }
+
+proc current(a) {
+    return a.hold != none ? a.hold : a.start == none or not a.clocked ? none : (TIME - a.start) * a.rate
+}
+
+proc play_state(a) {
+    alloc at := current(a)
+    if at == none and a.start == none and a.asks == "" {
+        return "idle"
+    }
+    if a.asks == "pause" or a.start == none and a.asks != "play" {
+        return "paused"
+    }
+    alloc by := speed(a)
+    return at != none and (by > 0 and at >= end_of(a) or by < 0 and at <= 0) ? "finished" : "running"
+}
+
+# Something about it is another way now.
+proc touch(a) {
+    CHANGED := true
+    alloc m := a.effect == none ? none : mover_of(a.effect)
+    if m != none {
+        m.due := true
+        DUE := true
+    }
+}
+
+# The same, if that makes another picture.
+proc mark(a) {
+    alloc now := [state_of(a), play_state(a) == "running"]
+    if now != a.shown {
+        a.shown := now
+        touch(a)
+    }
+}
+
+proc enlist(a) {
+    if length([1 for one in ALL if one.no == a.no]) == 0 {
+        append(ALL, a)
+        join(a)
+    }
+}
+
+proc use_speed(a) {
+    a.rate := a.wanted ?? a.rate
+    a.wanted := none
+}
+
+# "Update an animation's finished state"
+proc settle(a, jumped, at_once) {
+    alloc at := jumped ? current(a) : a.start != none and a.clocked ? (TIME - a.start) * a.rate : a.hold
+    alloc end := end_of(a)
+    if at != none and a.start != none and a.asks == "" {
+        if a.rate > 0 and at >= end {
+            a.hold := jumped ? at : a.before == none ? end : max(a.before, end)
+        } elif a.rate < 0 and at <= 0 {
+            a.hold := jumped ? at : a.before == none ? 0.0 : min(a.before, 0.0)
+        } elif a.rate != 0 {
+            if jumped and a.hold != none {
+                a.start := TIME - a.hold / a.rate
+            }
+            a.hold := none
+        }
+    }
+    a.before := current(a)
+    if play_state(a) == "finished" {
+        if not a.done or at_once and a.owes {
+            a.done := true
+            a.over := true
+            COVERS := COVERS or a.kind == ""
+            told(a, at_once ? "finished now" : "finished")
+        }
+    } elif a.over {
+        a.done := false
+        a.over := false
+        told(a, "goes on")
+    }
+    enlist(a)
+    mark(a)
+}
+
+# false when it would have to begin at an end that there is not.
+proc play(a, again) {
+    alloc stopped := a.asks == "pause"
+    alloc by := speed(a)
+    alloc at := current(a)
+    alloc end := end_of(a)
+    alloc jump := none
+    if again and by > 0 and (at == none or at < 0 or at >= end) or at == none and by == 0 {
+        jump := 0.0
+    } elif again and by < 0 and (at == none or at <= 0 or at > end) {
+        if end >= ENDLESS {
+            return false
+        }
+        jump := end
+    }
+    if jump != none {
+        a.hold := jump
+        a.start := none
+    } elif a.hold != none {
+        a.start := none
+    }
+    if a.hold == none and not stopped and a.wanted == none {
+        return true
+    }
+    if a.asks == "" {
+        told(a, "waits")
+    }
+    a.asks := "play"
+    a.done := false
+    settle(a, false, false)
+    return true
+}
+
+proc pause(a) {
+    if a.asks == "pause" or play_state(a) == "paused" {
+        return true
+    }
+    if current(a) == none {
+        if speed(a) < 0 and end_of(a) >= ENDLESS {
+            return false
+        }
+        a.hold := speed(a) < 0 ? end_of(a) : 0.0
+    }
+    if a.asks == "" {
+        told(a, "waits")
+    }
+    a.asks := "pause"
+    settle(a, false, false)
+    return true
+}
+
+# Does it go with the clock of the page from now on, or with none?
+proc set_clocked(a, to) {
+    if a.clocked != to {
+        a.clocked := to
+        if a.start != none {
+            a.hold := none
+        }
+        settle(a, false, false)
+        touch(a)
+    }
+}
+
+# What was asked for happens. `word`: "ready", or "ready soon" when that is told after all that
+# follows from it
+proc answer(a, word) {
+    if a.asks == "play" {
+        if a.hold != none {
+            use_speed(a)
+            a.start := a.rate == 0 ? TIME : TIME - a.hold / a.rate
+            if a.rate != 0 {
+                a.hold := none
+            }
+        } elif a.start != none and a.wanted != none {
+            alloc at := (TIME - a.start) * a.rate
+            use_speed(a)
+            a.start := a.rate == 0 ? TIME : TIME - at / a.rate
+            a.hold := a.rate == 0 ? at : none
+        }
+    } elif a.asks == "pause" {
+        if a.start != none and a.hold == none {
+            a.hold := (TIME - a.start) * a.rate
+        }
+        use_speed(a)
+        a.start := none
+    }
+    a.asks := ""
+    told(a, word)
+    settle(a, false, false)
+}
+
+proc no_longer_asks(a) {
+    if a.asks != "" {
+        a.asks := ""
+        told(a, "ready")
+    }
+}
+
+proc jump_silently(a, to) {
+    if a.hold != none or a.start == none or not a.clocked or a.rate == 0 {
+        a.hold := to
+    } else {
+        a.start := TIME - to / a.rate
+    }
+    if not a.clocked {
+        a.start := none
+    }
+    a.before := none
+}
+
+proc set_current(a, to) {
+    jump_silently(a, to)
+    if a.asks == "pause" {
+        a.hold := to
+        use_speed(a)
+        a.start := none
+        no_longer_asks(a)
+    }
+    settle(a, true, false)
+}
+
+proc set_start(a, to) {
+    if not a.clocked and to != none {
+        a.hold := none
+    }
+    alloc at := current(a)
+    use_speed(a)
+    a.start := to
+    if to != none {
+        if a.rate != 0 {
+            a.hold := none
+        }
+    } else {
+        a.hold := at
+    }
+    no_longer_asks(a)
+    settle(a, true, false)
+}
+
+proc set_speed(a, to) {
+    alloc at := current(a)
+    a.wanted := none
+    a.rate := to
+    if at != none {
+        set_current(a, at)
+    } else {
+        touch(a)
+    }
+}
+
+proc change_speed(a, to) {
+    alloc state := play_state(a)
+    a.wanted := to
+    if a.asks != "" {
+        return none
+    }
+    if state == "idle" or state == "paused" {
+        use_speed(a)
+    } elif state == "finished" {
+        alloc at := a.start == none or not a.clocked ? a.hold : (TIME - a.start) * a.rate
+        a.start := to == 0 ? TIME : at == none ? none : TIME - at / to
+        use_speed(a)
+        settle(a, false, false)
+    } else {
+        play(a, false)
+    }
+    touch(a)
+}
+
+proc finish(a) {
+    alloc by := speed(a)
+    if by == 0 or by > 0 and end_of(a) >= ENDLESS {
+        return false
+    }
+    use_speed(a)
+    alloc limit := by > 0 ? end_of(a) : 0.0
+    jump_silently(a, limit)
+    if a.start == none and a.clocked {
+        a.start := TIME - limit / a.rate
+    }
+    if a.asks == "pause" and a.start != none {
+        a.hold := none
+    }
+    if a.start != none {
+        no_longer_asks(a)
+    }
+    settle(a, true, true)
+    return true
+}
+
+proc cancel(a) {
+    if play_state(a) != "idle" {
+        touch(a)
+        told(a, a.asks != "" ? "cancelled before it began" : "cancelled")
+        a.asks := ""
+        use_speed(a)
+    }
+    a.hold := none
+    a.start := none
+    a.before := none
+    a.done := false
+    a.owes := false
+    look(a, false)
+    drop(a)
+    if a.kind != "animation" {
+        leave(a)
+    }
+}
+
+proc drop(a) {
+    ALL := [one for one in ALL if one.no != a.no]
+    CHANGED := true
+}
+
+# Where its effect stands: [phase, turn, progress] of tempo.omg
+proc state_of(a) { return a.effect == none ? ["", none, none] : tempo.state(a.effect.timing, current(a), a.rate) }
+
+# --- events -----------------------------------------------------------------------------------------------
+
+# Has the effect of a style sheet's animation come into another phase or turn?
+proc look(a, is_new) {
+    if a.kind == "" or a.effect == none {
+        return none
+    }
+    alloc t := a.effect.timing
+    alloc [phase, turn, _] := state_of(a)
+    alloc was := a.phase
+    alloc whole := tempo.active_time(t)
+    alloc begins := min(max(-t.delay, 0.0), whole)
+    alloc say := proc(name, much, at) { hear(a, a.kind + name, much, at) }
+    if a.kind == "transition" {
+        if was == "" and phase != "" {
+            say("run", begins, 0.0)
+        }
+        if (was == "" or was == "before") and phase in ["active", "after"] {
+            say("start", begins, t.delay)
+        }
+        if phase == "after" and was != "after" {
+            say("end", whole, t.delay + whole)
+        } elif phase == "before" and (was == "active" or was == "after") {
+            say(was == "after" ? "start" : "end", was == "after" ? whole : 0.0, 0.0)
+        } elif phase == "active" and was == "after" {
+            say("start", whole, t.delay + whole)
+        }
+    } else {
+        if (was == "" or was == "before") and phase in ["active", "after"] or was == "after" and phase in ["active", "before"] {
+            say("start", was == "after" ? whole : begins, was == "after" ? t.delay + whole : t.delay)
+        }
+        if phase == "active" and was == "active" and turn != a.turn {
+            say("iteration", t.long * (turn > a.turn ? turn : a.turn) - t.long * t["from"], t.delay + t.long * turn)
+        }
+        if phase == "after" and was != "after" or phase == "before" and was in ["active", "after"] {
+            say("end", phase == "after" ? whole : 0.0, phase == "after" ? t.delay + whole : 0.0)
+        }
+    }
+    if phase == "" and (was == "before" or was == "active") {
+        say("cancel", max(0.0, min(whole, a.last_active)), none)
+    }
+    a.phase := phase
+    a.turn := turn
+    if phase != "" {
+        a.last_active := phase == "before" ? 0.0 : phase == "after" ? whole : current(a) - t.delay
+    }
+}
+
+# `at` is a time of the animation; by it events are put in order.
+proc hear(a, name, much, at) {
+    if TELL == none {
+        return none
+    }
+    alloc when := at == none or a.start == none or a.rate == 0 ? TIME : a.start + at / a.rate
+    append(HEARD, [when, a.no, a, name, much / 1000])
+}
+
+proc say_later(a, name, much) { append(HEARD, [much == none ? TIME : TIME, a.no, a, name, much]) }
+
+proc has_news() { return length(HEARD) > 0 }
+
+# What has happened since the last time, in the order in which it is to be told
+proc take_events() {
+    alloc out := []
+    for one in HEARD {
+        alloc i := length(out)
+        loop i > 0 and (out[i - 1][0] > one[0] or out[i - 1][0] == one[0] and rank(out[i - 1]) > rank(one)) {
+            i -= 1
+        }
+        out := out[:i] + [one] + out[i:]
+    }
+    HEARD := []
+    return out
+}
+
+# Transitions come before animations of style sheets, and those before others.
+proc rank(one) {
+    alloc kind := one[2].kind
+    return (one[3] == "remove" ? 1 << 42 : kind == "transition" ? 0 : kind == "animation" ? 1 << 40 : 1 << 41) + one[2].no
+}
+
+# --- time goes on --------------------------------------------------------------------------------------------
+
+# For the next picture: what was asked for happens, and what is over is over.
+proc step(now) {
+    set_time(now)
+    PASS += 1
+    begin_asked()
+    for a in ALL[:] {
+        if a.clocked {
+            settle(a, false, false)
+        }
+        look(a, false)
+        if a.done and a.asks == "" or play_state(a) == "idle" {
+            rest(a)
+        }
+    }
+    if COVERS {
+        COVERS := false
+        for _, m in MOVERS {
+            if m.base != none and length(m.own) > 1 {
+                remove_covered(m)
+            }
+        }
+    }
+    sweep()
+    CHANGED := true
+}
+
+proc begin_asked() {
+    for a in ALL[:] {
+        if a.asks != "" and a.clocked {
+            answer(a, "ready soon")
+        }
+    }
+}
+
+# An animation of a script that is over, but goes on to hold what it has come to, is taken away
+# when younger ones hold all that it does. (Without this a page that animates something with
+# "forwards" at each touch would have thousands in the end.)
+proc remove_covered(m) {
+    alloc covered := {**{}}
+    for a in m.own[::-1] {
+        if a.kind != "" or not a.done or a.asks != "" or state_of(a)[2] == none {
+            continue
+        }
+        alloc names := values_of(a.effect, m)
+        if a.gone == "active" and length(covered) > 0 and length([1 for name in names if not has_key(covered, name)]) == 0 {
+            a.gone := "removed"
+            told(a, "removed")
+            leave(a)
+            drop(a)
+        }
+        for name in names {
+            covered[name] := true
+        }
+    }
+}
+
+# Only `a` and what is older counts for a moment (`back` none), and then all again.
+proc set_aside(a, back) {
+    alloc m := mover_of(a.effect)
+    alloc was := m == none ? none : m.own
+    if m != none {
+        m.own := back ?? [one for one in m.own if one.no < a.no] + (a.kind == "" ? [a] : [])
+        touch(a)
+    }
+    return was
+}
+
+# It has come to its end: does it still hold anything?
+proc rest(a) {
+    alloc m := a.effect == none ? none : mover_of(a.effect)
+    if a.kind == "transition" {
+        if m != none and has_key(m.moves, a.name) and m.moves[a.name].no == a.no {
+            dict_delete(m.moves, a.name)
+            m.due := true
+            DUE := true
+        }
+        drop(a)
+    } elif state_of(a)[2] == none or m == none {
+        if m != none {
+            m.own := [one for one in m.own if one.no != a.no]
+            m.due := true
+            DUE := true
+        }
+        drop(a)
+    }
+}
+
+# Parts of elements that are not there any more take what moved on them with them.
+proc sweep() {
+    for key in MOVERS {
+        alloc m := MOVERS[key]
+        if not m.seen {
+            end_mover(m)
+        } elif length(m.css) == 0 and length(m.own) == 0 and length(m.moves) == 0 and not m.due {
+            dict_delete(MOVERS, key)
+        }
+    }
+}
+
+# How long it is until something happens, in ms from `now` on; 0 for the next picture, -1 when
+# nothing will. For a picture of the page (`still`) only what comes to an end counts.
+proc wait(still, now) {
+    if ASLEEP {
+        return -1
+    }
+    if length(HEARD) > 0 {
+        return 0
+    }
+    if CHANGED {
+        CHANGED := false
+        NEXT := [-1.0, -1.0]
+        for a in ALL {
+            alloc at := next_of(a)
+            if at >= 0 {
+                NEXT[0] := NEXT[0] < 0 ? at : min(NEXT[0], at)
+                if end_of(a) < ENDLESS or a.asks != "" {
+                    NEXT[1] := NEXT[1] < 0 ? at : min(NEXT[1], at)
+                }
+            }
+        }
+    }
+    alloc at := NEXT[still ? 1 : 0]
+    if at == 0 and not still and REST > 0 and (REST_ALL or NEXT[1] != 0) {
+        return max(0.0, REST - clock_us() / 1000)
+    }
+    return at <= 0 ? at : max(0.0, at - (now - TIME))
+}
+
+# A picture of what moves has taken `ms`. The next one comes after a pause that is as long, so that
+# a page that is slow to draw leaves half of the time for everything else. When the window
+# looks as before, then what never ends may wait a little, too, but nothing that has an end does (`for_all`).
+alloc REST := 0
+alloc REST_ALL := false
+proc breathe(ms, for_all) {
+    REST := ms > 16 ? clock_us() / 1000 + ms : 0
+    REST_ALL := for_all
+}
+
+# After how many ms from TIME on it wants to be looked at, or -1
+proc next_of(a) {
+    if a.asks != "" {
+        return a.clocked ? 0.0 : -1.0
+    }
+    if a.effect == none or a.start == none or not a.clocked or a.rate == 0 or a.done {
+        # (one that takes no time is over before anybody has heard that it began)
+        return a.done and a.kind != "" and a.effect != none and state_of(a)[0] != a.phase ? 0.0 : -1.0
+    }
+    alloc [phase, _, _] := state_of(a)
+    alloc at := current(a)
+    if phase == "before" and a.rate > 0 and a.effect.timing.delay > at {
+        return (a.effect.timing.delay - at) / a.rate
+    }
+    alloc m := phase == "active" ? mover_of(a.effect) : none
+    if m != none and m.hidden {
+        # nobody sees it: only the end matters
+        return a.rate < 0 ? at / (0 - a.rate) : end_of(a) < ENDLESS ? (end_of(a) - at) / a.rate : -1.0
+    }
+    return 0.0
+}
+
+# When all is over that ends, in ms from now: a picture of a page without scripts is taken
+# as it is then. No later than `most`.
+proc rest_time(most) {
+    alloc long := 0.0
+    for a in ALL {
+        alloc end := end_of(a)
+        if a.rate > 0 and end < ENDLESS and play_state(a) == "running" {
+            long := max(long, min(most, (end - (current(a) ?? 0.0)) / a.rate))
+        }
+    }
+    return long
+}
+
+# --- movers -----------------------------------------------------------------------------------------------------
+
+proc key_of(node, part) { return has_key(node, "mover") ? f"{node.mover}:{part}" : "" }
+
+proc mover_at(node, part) {
+    alloc key := node == none ? "" : key_of(node, part)
+    return key != "" and has_key(MOVERS, key) ? MOVERS[key] : none
+}
+
+proc mover_of(effect) { return mover_at(effect.node, effect.part) }
+
+proc movers() { return [m for _, m in MOVERS] }
+
+# All that runs on one, what weighs least first
+proc on(m) { return [a for _, a in m.moves] + m.css + m.own }
+
+# Does it still change something, or will it?
+proc is_relevant(a) {
+    alloc [phase, _, progress] := state_of(a)
+    return progress != none or phase == "active" or phase == "before" and a.rate > 0 or phase == "after" and a.rate < 0
+}
+
+# The properties that an effect is about
+proc names_of_effect(a) {
+    alloc m := mover_of(a.effect)
+    if m != none and m.base != none {
+        return [name for name in values_of(a.effect, m)]
+    }
+    return [name for name in said_in(a.effect.frames)]
+}
+
+proc new_mover(node, part) {
+    if not has_key(node, "mover") {
+        NAMED += 1
+        node.mover := NAMED
+    }
+    alloc m := {node: node, part: part, made: false, base: none, css: [], moves: {**{}}, own: [], due: false, seen: true, hidden: part_style(node, part) == none}
+    MOVERS[key_of(node, part)] := m
+    return m
+}
+
+# An effect of a script has come to an element or a part of it.
+proc join(a) {
+    alloc e := a.effect
+    if e == none or e.node == none or a.gone == "removed" {
+        return none
+    }
+    css.begin_motion()
+    alloc m := mover_of(e) ?? new_mover(e.node, e.part)
+    # (those of style sheets have a place already, until they are over)
+    if length([1 for one in m.own + m.css + [one for _, one in m.moves] if one.no == a.no]) == 0 {
+        alloc at := length(m.own)
+        loop at > 0 and m.own[at - 1].no > a.no {
+            at -= 1
+        }
+        m.own := m.own[:at] + [a] + m.own[at:]
+    }
+    m.due := true
+    DUE := true
+    return m
+}
+
+# and has left it
+proc leave(a) {
+    alloc m := a.effect == none ? none : mover_of(a.effect)
+    if m != none {
+        m.own := [one for one in m.own if one.no != a.no]
+        m.css := [one for one in m.css if one.no != a.no]
+        if a.kind == "transition" and has_key(m.moves, a.name) and m.moves[a.name].no == a.no {
+            dict_delete(m.moves, a.name)
+        }
+        m.due := true
+        DUE := true
+    }
+}
+
+# The element is not shown any more, or is not in the page.
+proc end_mover(m) {
+    for a in m.css + [a for _, a in m.moves] {
+        cancel(a)
+    }
+    m.css := []
+    m.moves := {**{}}
+    m.base := none
+    m.due := false
+    m.seen := length(m.own) > 0
+    if length(m.own) == 0 {
+        dict_delete(MOVERS, key_of(m.node, m.part))
+    }
+}
+
+# An element and all below it are out of the page, or hidden: their styles of before do not
+# count any more.
+proc gone(node) {
+    if has_key(node, "style") {
+        node.style["-gone"] := true
+    }
+    if has_key(node, "mover") {
+        for part in 0..4 {
+            alloc m := mover_at(node, part)
+            if m != none {
+                end_mover(m)
+                m.hidden := true
+                CHANGED := true
+            }
+        }
+    }
+    for k in flat.kids_of(node) {
+        if k.t == 1 {
+            gone(k)
+        }
+    }
+}
+
+# --- what css.omg asks ----------------------------------------------------------------------------------------------
+
+# The style of an element, or a part of it, has been worked out anew: `st`, as if nothing
+# moved. Here animations and transitions begin and end. The answer is the style that it has.
+proc mover(node, part, made, st) {
+    alloc m := mover_at(node, part)
+    alloc old := part_style(node, part)
+    if part == 0 and has_key(node, "mover") {
+        for other in 1..4 {
+            alloc one := mover_at(node, other)
+            if one != none {
+                one.seen := false
+            }
+        }
+    }
+    alloc shown := css.get(st, "display") != "none"
+    alloc named := has_key(st, "animation-name") and st["animation-name"] != "none"
+    alloc wishes := has_key(st, "transition-duration") or has_key(st, "transition-delay") ? wishes_of(st) : []
+    alloc is_new := old == none
+    if is_new and css.has_beginnings() and length(wishes) > 0 and shown {
+        old := css.first_style(node, part, made)
+        old := css.get(old, "display") == "none" ? none : old
+    }
+    if m == none {
+        if not named and (old == none or length(wishes) == 0) {
+            if not shown and part == 0 and old != none {
+                gone_below(node)
+            }
+            return st
+        }
+        m := new_mover(node, part)
+    }
+    alloc before := old == none or is_new ? old : m.base ?? old
+    m.seen := true
+    if m.base == none or m.base != st {
+        for a in m.css + m.own {
+            if a.effect != none {
+                a.effect.values := none
+            }
+        }
+    }
+    m.made := made
+    m.base := st
+    if named and shown or length(m.css) > 0 {
+        name_animations(m, st, named and shown)
+    }
+    if before != none and (length(wishes) > 0 or length(m.moves) > 0) {
+        move(m, before, st, wishes)
+    }
+    alloc out := with_motion(m)
+    alloc hidden := css.get(out, "display") == "none"
+    if m.hidden != hidden {
+        m.hidden := hidden
+        CHANGED := true
+    }
+    if hidden {
+        if old != none and part == 0 {
+            gone_below(node)
+        }
+        if length(m.css) + length(m.moves) > 0 and not (shown and has_key(names_in(m.css + m.own), "display")) {
+            # what is not shown does not move, but for what a script wants
+            end_mover(m)
+            m.base := st
+            out := with_motion(m)
+        }
+    }
+    m.due := false
+    if length(m.css) == 0 and length(m.own) == 0 and length(m.moves) == 0 {
+        dict_delete(MOVERS, key_of(node, part))
+    }
+    return out
+}
+
+alloc PARTS := ["", "-before", "-after", "-marker"]
+
+# The style that it had until now, or none if it was not shown
+proc part_style(node, part) {
+    if not has_key(node, "style") or has_key(node.style, "-gone") {
+        return none
+    }
+    alloc st := part == 0 ? node.style : has_key(node.style, PARTS[part]) ? node.style[PARTS[part]] : none
+    return st == none or css.get(st, "display") == "none" ? none : st
+}
+
+# The style of a part of an element on which something runs, or none
+proc moving_part(node, part) {
+    alloc m := mover_at(node, part)
+    return m == none or part > 3 or not has_key(node.style, PARTS[part]) ? none : node.style[PARTS[part]]
+}
+
+proc gone_below(node) {
+    for k in flat.kids_of(node) {
+        if k.t == 1 {
+            gone(k)
+        }
+    }
+    for part in 1..4 {
+        alloc m := mover_at(node, part)
+        if m != none {
+            end_mover(m)
+        }
+    }
+}
+
+# --- @keyframes
+
+alloc known_texts := {**{}}          # texts of animation-name and so on, cut and read
+
+proc cut(name, text) {
+    alloc key := name + ":" + text
+    if not has_key(known_texts, key) {
+        if length(known_texts) > 1000 {
+            known_texts := {**{}}
+        }
+        known_texts[key] := [read_one(name, one) for one in shorts.cut(text, ", ")]
+    }
+    return known_texts[key]
+}
+
+proc read_one(name, text) {
+    if u.ends_with(name, "-duration") or u.ends_with(name, "-delay") {
+        return text == "auto" ? none : tempo.milliseconds(text)
+    }
+    if u.ends_with(name, "-function") {
+        return tempo.easing(text)
+    }
+    if name == "animation-iteration-count" {
+        return text == "infinite" ? ENDLESS : u.to_number(text, 1.0) * 1.0
+    }
+    if name == "animation-name" {
+        alloc toks := tokens.tight(tokens.read(text))
+        return text == "none" or length(toks) == 0 ? "" : toks[0][1]
+    }
+    return text
+}
+
+proc says(st, name) { return cut(name, css.get(st, name)) }
+
+proc name_animations(m, st, wanted) {
+    alloc names := wanted ? says(st, "animation-name") : []
+    alloc had := m.css
+    alloc out := []
+    alloc nth := proc(list, i) { return list[i % length(list)] }
+    for i, name in names {
+        alloc rule := name == "" ? none : css.frames_named(name, m.made)
+        if rule == none {
+            continue
+        }
+        alloc long := nth(says(st, "animation-duration"), i)
+        alloc timing := {**tempo.PLAIN, delay: nth(says(st, "animation-delay"), i), long: long ?? 0.0, auto: long == none, turns: nth(says(st, "animation-iteration-count"), i),
+            way: nth(says(st, "animation-direction"), i), fill: nth(says(st, "animation-fill-mode"), i)}
+        alloc easing := nth(says(st, "animation-timing-function"), i)
+        alloc how := nth(says(st, "animation-composition"), i)
+        alloc paused := nth(says(st, "animation-play-state"), i) == "paused"
+        alloc a := none
+        for one in had {
+            if a == none and one.name == name {
+                a := one
+            }
+        }
+        if a == none {
+            a := new_animation("animation", {node: m.node, part: m.part, timing: timing, frames: frames_of(rule, easing), how: how, easing: easing, by_rule: true, values: none})
+            a.name := name
+            append(ALL, a)
+            CHANGED := true
+            if paused {
+                pause(a)
+            } else {
+                play(a, true)
+            }
+        } else {
+            had := [one for one in had if one.no != a.no]
+            # what a script has changed stays as it is
+            if (a.easing != easing or a.rule != rule.no) and not a.by_script {
+                a.effect.frames := frames_of(rule, easing)
+                a.effect.easing := easing
+                a.effect.values := none
+                touch(a)
+            }
+            if a.said != timing and not a.by_script {
+                a.effect.timing := timing
+                settle(a, false, false)
+            }
+            a.effect.how := a.by_script ? a.effect.how : how
+            if paused != a.paused {
+                if paused {
+                    pause(a)
+                } elif play_state(a) == "paused" {
+                    play(a, false)
+                }
+            }
+        }
+        a.easing := easing
+        a.rule := rule.no
+        a.said := timing
+        a.paused := paused
+        a.order := length(out)
+        append(out, a)
+    }
+    m.css := out
+    for a in had {
+        cancel(a)
+    }
+}
+
+# The frames of a rule, by their place
+proc frames_of(rule, easing) {
+    alloc out := []
+    for [places, decls, text] in rule.frames {
+        alloc says := [d for d in decls if not d[2] and not has_key(css.TIMED, d[0])]
+        alloc own := easing
+        alloc how := none
+        for d in decls {
+            if d[0] == "animation-timing-function" and not d[2] and d[3] == 0 {
+                own := tempo.easing(shorts.cut(d[1], ", ")[0])
+                own := own == false ? easing : own
+            } elif d[0] == "animation-composition" and d[3] == 0 {
+                how := d[1]
+            }
+        }
+        for place in places {
+            alloc at := length(out)
+            loop at > 0 and out[at - 1].at > place {
+                at -= 1
+            }
+            if at > 0 and out[at - 1].at == place and out[at - 1].easing == own and out[at - 1].how == how {
+                out[at - 1] := {**out[at - 1], says: out[at - 1].says + says, texts: out[at - 1].texts + [text]}
+            } else {
+                out := out[:at] + [{at: place, easing: own, how: how, says: says, texts: [text]}] + out[at:]
+            }
+        }
+    }
+    # what the first or the last frame does not say comes from a frame that says nothing
+    alloc names := said_in(out)
+    for end in [0.0, 1.0] {
+        alloc there := [frame for frame in out if frame.at == end]
+        if length(there) == 0 or length(said_in(there)) < length(names) and (there[-1].easing != easing or not (there[-1].how in [none, "replace"])) {
+            alloc empty := {at: end, easing: easing, how: none, says: []}
+            out := end == 1 ? out + [empty] : there + [empty] + out[length(there):]
+        }
+    }
+    return out
+}
+
+proc said_in(frames) {
+    alloc out := {**{}}
+    for frame in frames {
+        for d in frame.says {
+            for name in names_of(d) {
+                out[name] := true
+            }
+        }
+    }
+    return out
+}
+
+# --- transitions
+
+alloc known_wishes := {**{}}
+
+# [property or "all", ms, delay, easing, discrete ones too?] of all transitions that a style wants
+# and that take any time
+proc wishes_of(st) {
+    alloc key := list_join([css.get(st, name) for name in shorts.TRANSITION], ";")
+    if not has_key(known_wishes, key) {
+        if length(known_wishes) > 1000 {
+            known_wishes := {**{}}
+        }
+        alloc out := []
+        alloc nth := proc(name, i) {
+            alloc list := says(st, name)
+            return list[i % length(list)]
+        }
+        for i, name in says(st, "transition-property") {
+            if name != "none" {
+                append(out, [name, max(0.0, nth("transition-duration", i)), nth("transition-delay", i), nth("transition-timing-function", i), nth("transition-behavior", i) == "allow-discrete"])
+            }
+        }
+        known_wishes[key] := length([1 for w in out if w[1] + w[2] > 0]) == 0 ? [] : out
+    }
+    return known_wishes[key]
+}
+
+# The properties that a name in transition-property means
+proc longs(name, st) {
+    if name[:2] == "--" {
+        return [name]
+    }
+    if has_key(css.ALIASES, name) {
+        alloc real := css.ALIASES[name]
+        alloc turned := css.is_rtl(st) and has_key(css.SIDEWAYS, name)
+        return [turned and has_key(css.OTHER_SIDE, one) ? css.OTHER_SIDE[one] : one for one in longs(real, st)]
+    }
+    return has_key(css.SHORT, name) ? css.SHORT[name] : has_key(css.PROPS, name) ? [name] : []
+}
+
+proc move(m, before, after, wishes) {
+    ROUND += 1
+    alloc wanted := {**{}}
+    for w in wishes {
+        for name in w[0] == "all" ? changed_between(before, after, m) : longs(w[0], after) {
+            if not has_key(css.TIMED, name) {
+                wanted[has_key(tweens.WHOLES, name) ? tweens.WHOLES[name] : name] := w
+            }
+        }
+    }
+    for name in m.moves {
+        if not has_key(wanted, name) and length([1 for w in wishes if w[0] == "all"]) == 0 {
+            alloc a := m.moves[name]
+            dict_delete(m.moves, name)
+            cancel(a)
+        }
+    }
+    alloc animated := names_in(m.css + m.own)
+    for name in lists.sort([name for name in wanted]) {
+        alloc w := wanted[name]
+        if not has_key(animated, name) {
+            move_one(m, name, value_in(before, name), value_in(after, name), before, after, w)
+        }
+    }
+}
+
+# For "all": what is not the same, and what is on its way. (Custom properties have to be
+# named: Chromium leaves them out here.)
+proc changed_between(old, new, m) {
+    alloc out := [name for name in m.moves if name[:2] != "--"]
+    for name, v in new {
+        if name[0] != "-" and has_key(css.PROPS, name) and css.get(old, name) != v and not has_key(m.moves, name) {
+            append(out, name)
+        }
+    }
+    for name, v in old {
+        if name[0] != "-" and not has_key(new, name) and has_key(css.PROPS, name) and css.PROPS[name][2] != v and not has_key(m.moves, name) {
+            append(out, name)
+        }
+    }
+    return out
+}
+
+proc value_in(st, name) {
+    if name[:2] == "--" {
+        alloc v := css.custom(st["-vars"], name)
+        return v == false ? none : v
+    }
+    return has_key(tweens.HALVES, name) ? [css.get(st, half) for half in tweens.HALVES[name]] : css.get(st, name)
+}
+
+proc move_one(m, name, from, to, before, after, wish) {
+    alloc runs := has_key(m.moves, name) ? m.moves[name] : none
+    if name[:2] == "--" {
+        # "0" and "0px" are the same
+        from := tweens.tidy(name, tweens.loose(name, from, before))
+        to := tweens.tidy(name, tweens.loose(name, to, after))
+    } elif name == "opacity" {
+        from := tweens.base(name, from, before)
+        to := tweens.base(name, to, after)
+    }
+    if runs != none and runs.to == to {
+        return none
+    }
+    alloc back := from
+    alloc factor := 1.0
+    alloc long := wish[1]
+    alloc delay := wish[2]
+    alloc start := none
+    if runs != none {
+        alloc [_, _, progress] := state_of(runs)
+        start := progress == none ? none : tweens.between(name, runs.ends[0], runs.ends[1], progress)
+        from := start == none ? from : tweens.tidy(name, start)
+        if start != none and is_line(name) {
+            from := css.line_width(from)
+            start := from * 1.0
+        }
+        if runs.back == to and progress != none {
+            # it turns round, and takes no longer than it took until here
+            back := runs.to
+            factor := max(0.0, min(1.0, progress * runs.factor + (1 - runs.factor)))
+            long *= factor
+            delay *= delay < 0 ? factor : 1.0
+        } else {
+            back := from
+        }
+        dict_delete(m.moves, name)
+        cancel(runs)
+    }
+    if from == to or long + delay <= 0 {
+        return none
+    }
+    alloc a0 := start ?? tweens.loose(name, from, before)
+    alloc b0 := tweens.loose(name, to, after)
+    if not wish[4] and tweens.mix(name, a0, b0, 0.5, 0.5) == none and not (name == "visibility" and (from == "visible" or to == "visible")) {
+        return none
+    }
+    alloc says := proc(v) { return v == none ? [] : tweens.all_said(name, v, false) }
+    alloc a := new_animation("transition", {node: m.node, part: m.part, timing: {**tempo.PLAIN, delay: delay, long: long, auto: false, fill: "backwards", easing: wish[3]},
+        frames: [{at: 0.0, easing: tempo.LINEAR, how: none, says: says(from)}, {at: 1.0, easing: tempo.LINEAR, how: none, says: says(to)}], how: "replace", easing: tempo.LINEAR, by_rule: true, values: none})
+    a.name := name
+    a.ends := [a0, b0]
+    a["from"] := from
+    a.to := to
+    a.pass := ROUND
+    a.back := back
+    a.factor := factor
+    m.moves[name] := a
+    append(ALL, a)
+    CHANGED := true
+    play(a, true)
+    look(a, true)
+}
+
+# --- what it all comes to ----------------------------------------------------------------------------------------------
+
+# The properties that these change while they have an effect: {name: true}
+proc names_in(list) {
+    alloc out := {**{}}
+    for a in list {
+        if a.effect != none and (state_of(a)[2] != none or play_state(a) == "running") {
+            out := {**out, **said_in(a.effect.frames)}
+        }
+    }
+    return out
+}
+
+proc names_of(d) { return d[3] == 1 or has_key(css.PROPS, d[0]) and not has_key(css.ALIASES, d[0]) ? [d[0]] : longs(d[0], {**{}}) }
+
+# What the frames of an effect come to for its element
+proc values_of(e, m) {
+    if e.values != none {
+        return e.values
+    }
+    alloc made := now_made(m.made)
+    alloc out := {**{}}
+    for frame in e.frames {
+        if length(frame.says) == 0 {
+            continue
+        }
+        alloc st := css.worked_out(m.node, m.part, made, [frame.says, []])
+        for name, left in names_in_frames([frame], st) {
+            if not has_key(out, name) {
+                out[name] := []
+            }
+            append(out[name], [frame.at, frame.easing, tweens.loose(name, unrounded(name, frame.says, st) ?? value_in(st, name), st), left ? "" : frame.how ?? e.how])
+        }
+    }
+    for name in out {
+        alloc list := out[name]
+        # a frame that says nothing of it leaves it as it is without this animation
+        if list[0][0] > 0 {
+            out[name] := [[0.0, e.easing, none, ""]] + list
+        }
+        if list[-1][0] < 1 {
+            append(out[name], [1.0, tempo.LINEAR, none, ""])
+        }
+    }
+    e.values := out
+    return out
+}
+
+# The properties that frames say something of, for an element with this style: is it nothing but
+# "revert-layer", what it is without this animation?
+proc names_in_frames(frames, st) {
+    alloc out := {**{}}
+    for frame in frames {
+        for d in frame.says {
+            for name in d[3] == 3 and css.is_rtl(st) and has_key(css.OTHER_SIDE, d[0]) ? [css.OTHER_SIDE[d[0]]] : names_of(d) {
+                out[name] := d[1] == "revert-layer"
+            }
+        }
+    }
+    return out
+}
+
+# The same two for players.omg
+proc names_said(frames, m) { return names_in_frames(frames, m.base) }
+proc frame_style(m, frame) { return css.worked_out(m.node, m.part, now_made(m.made), [frame.says, []]) }
+
+# Lines are as wide as whole pixels, but what is between two of them is counted from what was said.
+proc unrounded(name, says, st) {
+    if name != "outline-offset" and not is_line(name) {
+        return none
+    }
+    for d in says[::-1] {
+        if d[0] == name and d[3] == 0 and type_of(d[1]) == 5 and length(d[1]) > 1 {
+            alloc l := css.comp_len(d[1], css.get(st, "font-size"))
+            return l[0] != 0 ? none : type_of(css.get(st, name)) == 5 ? l : l[1]
+        }
+    }
+    return none
+}
+
+proc now_made(made) { return [made[0], made[1], made[2], css.style_now(made[3]), made[4], made[5], made[6]] }
+
+alloc NOTHING := {rotate: [["rotate", 0.0, 0.0, 1.0, 0.0]], scale: [["scale", 1.0, 1.0, 1.0]]}      # as others tell it
+
+# `under`: what weaker animations have made of it; `base`: what it is without any
+proc value_at(name, list, p, below, under, base) {
+    alloc i := 0
+    loop i + 2 < length(list) and list[i + 1][0] <= p {
+        i += 1
+    }
+    alloc [from, to] := [list[i], list[i + 1]]
+    alloc value := proc(f) { return f[3] == "" ? under : f[3] == "replace" or under == none ? f[2] : tweens.onto(name, under, f[2], f[3] == "accumulate") }
+    if from[0] == to[0] {
+        return value(p < from[0] ? from : to)
+    }
+    if (from[3] == "" or to[3] == "") and under != base and not has_key(tweens.FULL, name) and tweens.mix(name, under, under, 0.5, 0.5) == none and tweens.mix(name, value(from), value(to), 0.5, 0.5) == none {
+        under := base             # a word that nothing goes to or from does not come through
+    }
+    if has_key(NOTHING, name) and (from[3] == "" or to[3] == "") and (under == [] or under == "none") {
+        under := NOTHING[name]
+    }
+    return tweens.between(name, value(from), value(to), tempo.eased(from[1], (p - from[0]) / (to[0] - from[0]), below))
+}
+
+# The style of a mover's element with all that moves in it. (Should there be a mistake in all
+# this, then nothing moves: the page is not to end for that.)
+proc with_motion(m) {
+    try {
+        return moved(m)
+    } except e {
+        m.names := {**{}}
+        return {**m.base}
+    }
+}
+
+proc moved(m) {
+    alloc over := {**{}}
+    alloc live := {**{}}
+    for a in m.css + m.own {
+        alloc [phase, turn, progress] := state_of(a)
+        if progress == none and play_state(a) != "running" {
+            continue
+        }
+        for name, list in values_of(a.effect, m) {
+            if progress != none {
+                alloc base := tweens.base(name, value_in(m.base, name), m.base)
+                over[name] := value_at(name, list, progress, tempo.comes_from_below(a.effect.timing, phase, turn), has_key(over, name) ? over[name] : base, base)
+            }
+            live[name] := true
+        }
+    }
+    alloc last := []
+    for name, a in m.moves {
+        for half in has_key(tweens.HALVES, name) ? tweens.HALVES[name] : [name] {
+            live[half] := true
+        }
+        alloc progress := state_of(a)[2]
+        if progress != none and not has_key(over, name) {
+            last := last + tweens.all_said(name, tweens.tidy(name, tweens.between(name, a.ends[0], a.ends[1], progress)), true)
+        }
+    }
+    m.names := live
+    if length(over) == 0 and length(last) == 0 and length(live) == 0 {
+        return {**m.base}
+    }
+    alloc acts := [tweens.said(name, tweens.tidy(name, v), false) for name, v in over]
+    alloc st := css.worked_out(m.node, m.part, now_made(m.made), [[d for d in acts if not is_unsaid(d)], [d for d in last if not is_unsaid(d)]])
+    for d in acts + last {
+        if is_unsaid(d) {
+            dict_delete(st, d[0])        # as if nobody had said anything of it
+        }
+    }
+    if length([1 for name in LIGHT if has_key(live, name)]) > 0 and (css.get(st, "display") != "inline" or has_key(st, "-in-line") or has_key(m.node, "ns")) {
+        st["-live"] := key_of(m.node, m.part)
+        st["-context"] := true
+        if length([1 for name in TURNS if has_key(live, name)]) > 0 {
+            st["-holds"] := true
+        }
+    }
+    if length([1 for name in live if has_key(SHELL, name)]) > 0 and not (css.get(st, "display") in ["inline", "contents"]) {
+        st["-shines"] := key_of(m.node, m.part)
+    }
+    return st
+}
+
+# Is it one of those that can be painted alone? Then the key of what is painted is in `st`.
+proc is_light(name, st) { return name in LIGHT and has_key(st, "-live") or has_key(SHELL, name) and has_key(st, "-shines") }
+
+proc is_line(name) { return has_key(css.PROPS, name) and css.PROPS[name][0] == 6 }
+
+proc is_unsaid(d) { return d[1] == "normal" and (d[0] == "row-gap" or d[0] == "column-gap") }
+
+# Do others take what moves here from this element?
+proc spreads(m, st) {
+    for name in m.names {
+        if name[:2] == "--" or name == "display" or name == "text-decoration-line" or css.PROPS[name][1] or name == "opacity" and css.get(st, "display") == "inline" {
+            return true
+        }
+    }
+    return has_key(st, "-lends")
+}
+
+# Write what has changed into the styles of the page: [how much, as css.renew() says it; the
+# elements whose insides have to be worked out, too; the keys of those that have nothing but
+# another opacity, transform, background or the like, or none when there is more to paint].
+proc show() {
+    DUE := false
+    alloc much := 0
+    alloc wide := []
+    alloc light := []
+    for key in MOVERS {
+        alloc m := has_key(MOVERS, key) ? MOVERS[key] : none
+        if m == none or not m.due {
+            continue
+        }
+        m.due := false
+        if m.made == false or m.base == none {
+            # nothing is known of its style yet, or it is not shown
+            if has_key(m.node, "style") and not has_key(m.node.style, "-gone") {
+                append(wide, m.node)
+            }
+            continue
+        }
+        alloc had := has_key(m, "names") ? m.names : {**{}}
+        alloc st := with_motion(m)
+        m.names := {**had, **m.names}
+        alloc now := part_style(m.node, m.part)
+        if now == none or spreads(m, now) or css.get(st, "display") != css.get(now, "display") {
+            append(wide, m.node)
+        } else {
+            alloc here := css.put_style(m.node, m.part, st)
+            much := max(much, here)
+            if here == 1 {
+                light := light != none and length([1 for name in m.names if not is_light(name, st)]) == 0 ? light + [key] : none
+            }
+        }
+    }
+    return [much, wide, light]
+}

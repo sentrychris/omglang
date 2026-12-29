@@ -316,6 +316,12 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "backgrounds, borders, shadows and filters look as in Chromium" "84 parts, 0 differ" \
         "$(br alike "$BR_W/behind.png" tests/browser/shown/behind.png 133 103 1.5)"
 
+    # and boxes on their way from one look to another, each stopped at some time
+    "$BR_W/browser" tests/browser/shown/midway.html --page-only --size 800x618 \
+        --screenshot "$BR_W/midway.png" >/dev/null 2>&1
+    assert_eq "what moves looks as in Chromium half way" "42 parts, 0 differ" \
+        "$(br alike "$BR_W/midway.png" tests/browser/shown/midway.png 133 103 1.5)"
+
     # and boxes that scroll, after a script has scrolled them
     "$BR_W/browser" tests/browser/shown/rolled.html --page-only --size 800x721 \
         --screenshot "$BR_W/rolled.png" >/dev/null 2>&1
@@ -659,6 +665,36 @@ text/html,application/xhtml+xml,image/webp,*/*;q=0.8 | gzip, deflate" \
     assert_eq "what they see of six pages that change and scroll at random, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-views.txt)" \
         "$(br_page --page-only --size 1280x720 tests/browser/pages/js/views.html)"
+    # What moves. The clock does not matter: scripts say which time it is for an animation.
+    assert_eq "what is between two values of 75 properties, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-motion-values.txt)" "$(br_page tests/browser/pages/js/motion-values.html)"
+    assert_eq "what elements have while @keyframes of style sheets run, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-motion-sheets.txt)" "$(br_page tests/browser/pages/js/motion-sheets.html)"
+    assert_eq "transitions: when they begin, turn round and end, and what is between, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-motion-changes.txt)" "$(br_page tests/browser/pages/js/motion-changes.html)"
+    assert_eq "... and with @starting-style, display and dialogs, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-motion-starts.txt)" "$(br_page tests/browser/pages/js/motion-starts.html)"
+    assert_eq "scripts play, pause, turn and seek animations at random, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-motion-calls.txt)" "$(br_page tests/browser/pages/js/motion-calls.html)"
+    assert_eq "animate() takes and refuses what Chromium takes and refuses" \
+        "$(tr -d '\r' < tests/browser/want/js-motion-given.txt)" "$(br_page tests/browser/pages/js/motion-given.html)"
+    assert_eq "scripts change @keyframes, and finished animations are taken away, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-motion-rules.txt)" "$(br_page tests/browser/pages/js/motion-rules.html)"
+    assert_eq "names of @keyframes in shadow trees, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-motion-trees.txt)" "$(br_page tests/browser/pages/js/motion-trees.html)"
+    assert_eq "events of transitions and animations: which, when and in which order, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-motion-events.txt)" "$(br_page tests/browser/pages/js/motion-events.html)"
+    assert_eq "what moves is painted alone, and the page looks as if all of it had been painted" \
+        "nearly all painted in parts, 0 not as they should be" "$(br moving tests/browser/pages/moving.html 800)"
+    # A page is shown as it is when what ends has ended. Nobody waits for what never ends.
+    br_begun=$(date +%s)
+    br_entered() {
+        "$BR_W/browser" --page-only --size 60x60 --wait 20000 --screenshot "$BR_W/entered.png" "tests/browser/pages/$1.html" >/dev/null 2>&1
+        br image "$BR_W/entered.png"
+    }
+    assert_eq "a picture of a page shows the end of what ends, without waiting for it" "$(br_entered entered)" "$(br_entered entering)"
+    assert_eq "... and with scripts when they have heard of it" "$(br_entered entered)" "$(br_entered entering-scripts)"
+    assert_eq "... but nobody waits for what never ends" "yes" "$([ $(($(date +%s) - br_begun)) -lt 15 ] && echo yes)"
     assert_eq "each kind of event: what it carries and what it can be made with, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-kinds.txt)" "$(br_page tests/browser/pages/js/kinds.html)"
     assert_eq "events that are sent twice, stopped, cancelled, and window.event, as in Chromium" \

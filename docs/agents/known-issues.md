@@ -101,4 +101,4 @@ Planned work, with its order and size, is in
 - HTTP server: TLS, HTTP/2, WebSockets, compression, more than one
   core.
 - Video: smooth playback above 640x360, fragmented MP4.
-- Browser: text in SVG, HTTP/2, animations, IPv6; Intl.
+- Browser: text in SVG, HTTP/2, IPv6; `Intl.DateTimeFormat`.

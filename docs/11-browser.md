@@ -402,6 +402,11 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `sums.omg` | 610 | `calc()` and the other functions that count, and the units. |
 | `computed.omg` | 630 | What scripts are told about the style of an element. |
 | `moves.omg` | 290 | What `transform` and its relatives do to a box. |
+| `motion.omg` | 1,430 | What moves: transitions and animations of style sheets and of scripts, what each element has at a time, which events that makes. |
+| `tempo.omg` | 410 | Their time: easing, delays, turns, and how far one is. |
+| `tweens.omg`, `swings.omg`, `poses.omg` | 1,130 | What lies between two values: numbers, lengths, colours, shadows, filters, shapes; lists of `transform`; matrices taken apart. |
+| `syntax.omg` | 120 | The same for the custom properties that `@property` describes. |
+| `players.omg` | 1,120 | Animations for scripts: `element.animate()`, `Animation`, `KeyframeEffect`, `document.timeline`. |
 | `layout.omg` | 5,560 | Where everything goes: blocks, lines, floats, what is placed by position; from the left or from the right. |
 | `flex.omg`, `grid.omg`, `tables.omg` | 3,190 | Flex boxes, grids and tables. |
 | `align.omg`, `tracks.omg` | 620 | How room is shared out; columns, rows and lines of a grid. |
@@ -1164,6 +1169,52 @@ drawn at a point that belongs to a link or a form control. What lies
 outside of a shape, of a box that cuts off or of round corners is not
 met, and neither is what says `pointer-events: none`.
 
+## What moves
+
+`transition` and `animation` with all that belongs to them, `@keyframes`,
+`@starting-style`, and animations that scripts make are one thing here
+(`motion.omg`): an animation has an effect, the keyframes and times of one
+element or of its `::before`, `::after` or `::marker`, and a clock that it
+goes by. Whenever the style of an element is worked out, `motion.omg` sees
+what it was and what it is to be. Transitions and animations begin and end
+there, and what comes back is the style with what moves in it: first
+animations, as declarations before those that are `!important`, then
+transitions, as those that beat all. So `em`, `var()`, `inherit` and what
+children take from their parent come out as they should. While something
+moves, only the elements on which it does have their styles worked out
+again, without looking for rules, and their children when they inherit it.
+
+What lies between two values is known for every property that CSS says can
+be mixed. The figures are those of Chromium to the last digit most of the time,
+because pages compare them: colours in 8 bits, multiplied with how solid they
+are; angles, lists of `transform` pair by pair, and matrices for what does not
+fit; what cannot be mixed changes in the middle. Not the same: colours that
+are not written in the old ways (`oklch()`, `color()`) are mixed in sRGB here.
+
+The clock goes on once for each picture (`frames.omg`). First what is
+over is told (`transitionend`, `animationiteration`, `finish` and the like, in
+the order of Chromium), then come the functions of
+`requestAnimationFrame()`. When nothing moves nobody waits for a picture, and a page
+without any `transition` or `animation` never comes to this code. Pictures come not at all
+when the window is put away (`document.hidden`), and what runs on
+elements that are hidden or out of the page is only looked at when it ends. A
+page whose pictures take longer than a sixtieth of a second gets a pause as
+long after each of them, so that there is time for the user.
+
+Most of what moves on pages is `opacity` or `transform`, or a background.
+For that nothing is laid out, and not even the page painted again: all that
+belongs to such an element is one entry of the display list, `[28, ...]`, which
+alone is written down anew (`stir()` in `paint.omg`), and only the places where
+it was and is are drawn, up to six rectangles. On a page like that of a newspaper
+with one spinner, in a window of 1000x800, that takes 1.1 ms for a picture, 7 % of
+a processor at sixty a second. With everything painted again it was 17 ms, and
+the processor was busy all the time.
+
+`--screenshot` and `--dump` show a page when what has an end has ended: at
+once on a page without scripts, while scripts see the time go by. What never ends is not
+waited for. `prefers-reduced-motion` is `no-preference`, for the desktop has no
+such setting.
+
 ## JavaScript
 
 Pages run their scripts. The engine is in `tools/browser/js/` and
@@ -1381,7 +1432,8 @@ block is kept until the page changes, so that a script can ask a thousand
 links one after another.
 
 Sixty times a second at most, and only when somebody asks for it, the
-page has a turn for the next picture (`frames.omg`): the functions given
+page has a turn for the next picture (`frames.omg`): [what moves](#what-moves)
+goes on and its events are told, the functions given
 to `requestAnimationFrame()` run, then each `ResizeObserver` hears which
 of its elements have another size, then each `IntersectionObserver` which
 of its elements have come into view or left it. For that the page is laid
@@ -1902,7 +1954,7 @@ Chromium's answer beside them.
   as not said, and the posters of videos are not shown. No video or
   sound.
 - **In SVG**: no text, no HTML inside of a drawing (`foreignObject`), no
-  animations; an `<svg>` with `overflow: visible` ends at its box all the
+  `<animate>`; an `<svg>` with `overflow: visible` ends at its box all the
   same. What a mouse points at in a drawing is the whole drawing.
   Scripts can change a drawing by its attributes, not through `baseVal`.
 - **HTTP/2 and HTTP/3.** Every server asked so far still speaks 1.1.
@@ -1912,8 +1964,11 @@ Chromium's answer beside them.
   policies, no session resumption, no client certificates, and arithmetic whose time
   [depends on its secrets](#what-takes-a-time-that-depends-on-secrets).
   IPv6 addresses are not understood.
-- **In CSS**: no `@container` and `@scope`; no animations or
-  transitions; no `word-spacing`, `tab-size`, `caret-color`, `zoom`, colour or
+- **Of what moves**: animations go by the clock only, not by scrolling (`scroll()`,
+  `view()`, `animation-range`); a transition to or from `auto`
+  (`interpolate-size`) and `overlay` are not there; two pictures as backgrounds change in the middle and do not fade into one another.
+  `offset-path` moves nothing.
+- **In CSS**: no `@container` and `@scope`; no `word-spacing`, `tab-size`, `caret-color`, `zoom`, colour or
   style of a line under text; not the units `lh`, `cap` and `cqw` and their
   relatives; no perspective; what is scaled up is enlarged as a
   picture, letters too; no `border-image`; a background with `fixed` moves with its box; no

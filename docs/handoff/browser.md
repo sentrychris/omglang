@@ -34,6 +34,17 @@ What is missing, in this order:
 
 ## What came last, and how far it was checked
 
+**What moves** (2026-12-29): transitions, `@keyframes`, the Web Animations API. How it works stands in
+[the guide](../11-browser.md#what-moves).
+
+- Compared with Chromium, mostly by setting `currentTime` of paused animations and reading `getComputedStyle()`: of
+  what was made up at random, 97 of 100 values between two keyframes are the same to the last digit, 94 of 100 transitions
+  that begin, turn round and end, 87 of 100 style sheets with `@keyframes`, 95 of 100 series of calls on an animation. The pages
+  `tests/browser/pages/js/motion-*.html` say in `LEFT` which ones of theirs differ.
+- What is painted alone was compared with the page painted anew (`check.omg moving`), and 35 boxes half way with a
+  picture by Chromium (`shown/midway.html`).
+- Whoever adds something to `paint.omg` that is kept from one walk over the boxes to the next, has to say in
+  `write_anew()` how it is when only one box is walked over.
 **Pages in frames** (2026-12-29, [53](../adr/0053-a-page-in-a-frame-is-a-page-of-its-own.md)). Each has a process of its own; `family.omg`,
 `hands.omg` and `wires.omg` are the browser's side, `framed.omg`, `others.omg` and `posts.omg` the page's.
 
@@ -171,4 +182,4 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 logins write into an empty frame. 2. A review of `guard.omg`,
 `site.omg`, `net.omg`, `tls.omg`, `cookies.omg` by somebody who did not write them. 3. `Intl` with time zones. 4. Several
 requests at once: a page with 50 pictures waits for each. 5. Rights for a page on Windows: a token without any
-and a job object, which `process_start` cannot give yet. 6. Text in SVG, text in columns, animations.
+and a job object, which `process_start` cannot give yet. 6. Text in SVG, text in columns, animations that go by scrolling.

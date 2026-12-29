@@ -52,3 +52,21 @@ L("b" + 1 + 2, 1 + 2 + "b", "5" - 2, "5" * "2", [] + {}, [1, 2] + [3], null + "x
     for (let i = 0; i < 100000; i++) sum += "<td>" + i;
     console.log(sum.length, sum.slice(-9));
 }
+{
+    // a long text of an outer scope that grows inside of loops with scopes of their own
+    const grown = (words, times) => {
+        let first = 1, second = 2, out = "";
+        const all = () => out + first + second;
+        for (const n of [1, 2, 3]) {
+            for (const word of words) out += (() => word)() + "z".repeat(300);
+            out += n + "y".repeat(300);
+            times.push(() => n);
+        }
+        return all();
+    };
+    const times = [];
+    const text = grown(["a", "b"], times);
+    console.log(text.length, text.slice(-3), text.replace(/z+|y+/g, "-"), times.map(f => f()).join());
+}
+// halves of the last digit, of which some are none in binary, and what is less than nothing
+L([0.546875, 0.765625, 1.45, 8.345, 10.235, 1.0005, 0.000005, -0.546875, -0.2666015625, -1e-10, -0].map(function (x) { return x.toFixed(5) + " " + x.toFixed(2) + " " + x.toFixed(0) }).join(" | "));

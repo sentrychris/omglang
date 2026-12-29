@@ -64,6 +64,7 @@ import "../lib/reads.omg" as reads
 import "chosen.omg" as chosen
 import "dom.omg" as dom
 import "menus.omg" as menus
+import "motion.omg" as motion
 import "rolls.omg" as rolls
 import "../lang/say.omg" as say
 alloc SB := 12                 # the width of the scroll bar
@@ -125,6 +126,7 @@ alloc styled := false          # the whole document has had its styles worked ou
 alloc stale_styles := false    # for the next reflow: the subtrees to do again, or false for all
 alloc layout_stale := false    # styles are up to date (a script asked for one) but the layout is not
 alloc style_fresh := false     # for the next reflow: leave the styles alone
+alloc paint_stale := false     # does the page look another way than it was painted?
 alloc js_stale := false        # scripts changed the page since it was last laid out
 alloc fields_due := false      # the user may have changed what is in a field
 alloc laid_out := 0            # how often a page was laid out: the mouse may be over something else now
@@ -370,9 +372,12 @@ proc draw_popup() {
     return true
 }
 
+# Show the page as it is now. Does the window look different afterwards?
 proc redraw() {
     settle_states()
     dirty := false
+    half_drawn := false
+    paint.no_damage()
     last_draw := clock_ms()
     paint.set_caret(paint_caret())
     # a selection of the page is found again after it was laid out anew
@@ -400,7 +405,7 @@ proc redraw() {
         pane.tell(["glass", false])
     }
     alloc more := framed.any() and (popup != false or note != false or finding != false or walking and focus == false)
-    pane.draw(framed.any() and root != false and framed.place(root, sx, sy, more, draw_all))
+    alloc is_other := pane.draw(framed.any() and root != false and framed.place(root, sx, sy, more, draw_all))
     tell_place()
     if seen {
         tell_spot()
@@ -409,7 +414,7 @@ proc redraw() {
             tell_reader()
         }
     }
-    return true
+    return is_other
 }
 
 # The page and everything of the browser's that is in it.
@@ -619,8 +624,11 @@ proc reflow_inner() {
         styled := true
     }
     stale_styles := false
+    keep_moving()
     fields_again()
     layout_stale := false
+    paint_stale := false
+    stirred := []
     laid_out += 1
     alloc t1 := clock_ms()
     root := lay.build(doc)
@@ -771,6 +779,83 @@ proc way_to(node) {
     return length(way) == 0 ? false : [way, places, false, false]
 }
 
+# What transitions and animations have changed in the styles since those were worked out is
+# written into them. The page has to be laid out again after that (layout_stale), painted again
+# (paint_stale), or neither. Says whether something has changed.
+proc keep_moving() {
+    if not motion.is_due() or styled == false or tripped != "" {
+        return false
+    }
+    alloc [much, wide, light] := motion.show()
+    for way in ways_to([[node, 1] for node in wide]) {
+        much := u.max(much, css.renew(way))
+    }
+    layout_stale := layout_stale or much == 2
+    if much == 1 and length(wide) == 0 and light != none {
+        stirred += light
+    } else {
+        paint_stale := paint_stale or much == 1
+    }
+    return much > 0
+}
+
+# What moves without a layout: "-live" of the styles that have changed since the page was painted,
+# and whether paint.stir() has seen to them, but the window does not show it yet.
+alloc stirred := []
+alloc half_drawn := false
+
+proc stir() {
+    alloc keys := stirred
+    stirred := []
+    alloc done := false
+    if root != false and not chosen.is_set() {
+        try { done := paint.stir(keys) } except e { }
+    }
+    if not done {
+        return repaint()
+    }
+    half_drawn := true
+}
+
+# How many ms the picture has taken that is drawn next, if something moves on it, or else 0
+alloc moved_for := 0
+
+# ... and the page shown as it is then
+proc show_motion() {
+    alloc began := clock_us()
+    try {
+        keep_moving()
+    } except e {
+        trip(e)
+    }
+    if layout_stale or tripped != "" {
+        style_fresh := true
+        reflow()
+        style_fresh := false
+        pictures_due := true
+    } elif paint_stale {
+        repaint()
+    } elif length(stirred) > 0 {
+        stir()
+    } else {
+        return none
+    }
+    moved_for := 0.01 + (clock_us() - began) / 1000
+}
+
+# What moves on a page without scripts; dom.omg does it for the others.
+proc move_on() {
+    if js_on or doc == false or not whole or busy or in_after {
+        return false
+    }
+    alloc now := clock_ms() * 1.0
+    alloc w := motion.wait(false, now)
+    if w == 0 and now - motion.time() >= 16 or motion.is_due() {
+        motion.step(now)
+        show_motion()
+    }
+}
+
 # What is right in fields may have changed with the page: the styles that
 # depend on it are worked out before it is laid out.
 proc fields_again() {
@@ -871,10 +956,17 @@ proc give_up() {
 }
 
 proc repaint() {
+    paint_stale := false
+    stirred := []
     if root != false {
         paint.render(root)
         chosen.forget()
         dirty := true
+        if paint.size() != [doc_w, doc_h] {
+            # something in it has moved over the edge
+            [doc_w, doc_h] := paint.size()
+            clamp_scroll()
+        }
     }
     return true
 }
@@ -943,6 +1035,8 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
     tripped := ""
     js_on := false
     dom.leave()
+    motion.begin()
+    css.lend_mover(motion.mover)
     webfonts.forget()
     sheet_cache := {}
     js_down := false
@@ -4960,6 +5054,14 @@ proc handle(ev) {
             reader := ev[1]
             dirty := true            # it is told when the page is drawn
         }
+        case "sight" {
+            # nothing moves in a window that is put away
+            if motion.is_asleep() == ev[1] {
+                motion.sleep(not ev[1])
+                js_event(doc, "visibilitychange", true, false, {}, "Event")
+                js_after()
+            }
+        }
         case "whole" {
             alloc at := focus == false ? -1 : uid_of(focus)
             pane.tell(["whole", access.packed_whole(doc == false or doc.root == false ? [] : aloud.whole(doc, at, uid_of))])
@@ -5144,9 +5246,9 @@ proc rest(patience) {
         if away or js_on == false or pane.has_more() {
             break                    # (the browser goes on with it afterwards)
         }
-        alloc w := dom.wait_ms()
-        if w < 0 and webfonts.is_waiting() and js_settle() {
-            continue              # (a script waits for a font)
+        alloc w := dom.wait_ms(true)
+        if w < 0 and (webfonts.is_waiting() or css.is_lively()) and js_settle() {
+            continue              # (a script waits for a font, or its change of the page makes something move)
         }
         if w < 0 or clock_ms() + w > until {
             break
@@ -5164,6 +5266,13 @@ proc rest(patience) {
                 pane.wait(w)
             }
         }
+    }
+    if not js_on and styled {
+        # nobody waits here for what moves: it is shown as it ends
+        motion.step(clock_ms())
+        show_motion()
+        motion.step(clock_ms() + motion.rest_time(patience))
+        show_motion()
     }
     if not away {
         js_settle()
@@ -5204,6 +5313,7 @@ proc tick() {
         js_told := false           # it did end
         set_status("")
     }
+    move_on()
     alloc now := clock_ms()
     roll_pick(now)
     if has_caret() {
@@ -5212,22 +5322,60 @@ proc tick() {
             dirty := true
         }
     }
-    if dirty and doc != false and now - last_draw >= 16 {
-        redraw()
+    if (dirty or half_drawn) and doc != false and now - last_draw >= 16 {
+        alloc began := clock_us()
+        alloc is_other := dirty ? none : redraw_half()
+        if is_other == none {
+            is_other := redraw()
+        }
+        if moved_for > 0 {
+            moved_for += (clock_us() - began) / 1000
+            motion.breathe(is_other ? moved_for : 60, is_other)
+            moved_for := 0
+        }
     }
     return true
+}
+
+# Draw what paint.stir() has changed, and nothing else, if nothing of the browser's own lies over the page.
+# Does the window look different afterwards? None if all has to be drawn.
+proc redraw_half() {
+    settle_states()
+    if dirty or tripped != "" or walking or finding != false or popup != false or note != false or inside != none or framed.any() or by_key and focus != false {
+        return none
+    }
+    paint.set_caret(paint_caret())
+    paint.set_ground(0xFFFFFFFF)
+    alloc rows := false
+    try {
+        rows := paint.draw_damage(0, 0, view_w(), view_h(), sx, sy)
+    } except e { }
+    gfx.unclip()
+    if rows == false {
+        return none
+    }
+    half_drawn := false
+    last_draw := clock_ms()
+    alloc is_other := rows[1] > rows[0] and pane.draw_rows(false, rows[0], rows[1])
+    if reader != 0 {
+        tell_reader()
+    }
+    return is_other
 }
 
 proc has_caret() { return finding != false or walking or focus != false and is_text_field(focus) }
 
 # How long nothing is to be done if nothing happens.
 proc spare_time() {
-    if dirty {
+    if (dirty or half_drawn) and doc != false {
         return u.max(0, 16 - (clock_ms() - last_draw))
     }
     alloc ms := has_caret() ? 60 : picking != none or held != false ? 16 : 250
-    alloc w := js_live() ? dom.wait_ms() : -1
-    return w < 0 ? ms : u.min(ms, w)
+    alloc w := js_live() ? dom.wait_ms(false) : js_on or not whole ? -1 : motion.wait(false, clock_ms())
+    if w == 0 and not js_on {
+        w := 16 - (clock_ms() - motion.time())
+    }
+    return w < 0 ? ms : u.min(ms, int(w))
 }
 
 # --- scripts ------------------------------------------------------------------------------------
@@ -5376,12 +5524,10 @@ proc js_refresh() {
         if layout_stale {
             number_details()
             js_title()
-            style_fresh := true
-            reflow()
-            style_fresh := false
-            return true
         }
-        return false
+        alloc is_other := layout_stale or motion.is_due()
+        show_motion()
+        return is_other
     }
     pictures_due := true
     if d[1] and halt == false {
@@ -5407,7 +5553,7 @@ proc js_restyle() {
     }
     alloc d := dom.take_dirty()
     if d[0] == false and d[1] == false {
-        return false
+        return keep_moving()
     }
     pictures_due := true
     if d[1] or d[2] == false {
@@ -5428,6 +5574,7 @@ proc js_restyle() {
         for r in d[2] {
             css.restyle(r)
         }
+        keep_moving()
         fields_again()
         layout_stale := true
     } except e {
