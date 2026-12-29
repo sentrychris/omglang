@@ -223,6 +223,24 @@ Bytes as text (hex, Base64), and numbers in files and packets. [More](bytes.md)
 - [`bytes.find(haystack: List | String, needle: List | String, start: Int := 0): Int`](bytes.md#find): Where `needle` begins in `haystack`, from `start` on: an index, or -1.
 - [`bytes.xor(a: List | String, b: List | String): List`](bytes.md#xor): Each byte of `a` with one of `b` in turn, by exclusive or: doing it twice gives `a` again.
 
+## std/text
+
+Working with whole texts: what changed between two, the words of a command line, an order for names with numbers, the word that was probably meant, sizes and times for people. [More](text.md)
+
+- [`text.changes(old: [String], new: [String]): [Dict]`](text.md#changes): How to make `new` from `old`: a list of pieces in their order, each of which is `{kind, old, new, items}`.
+- [`text.unified(old: String, new: String, options: Dict := {}): String`](text.md#unified): The changes between two texts, line by line, as `diff -u` and git show them and `patch` reads them.
+- [`text.command_words(line: String): [String]`](text.md#command_words): The words of a line as a shell would see them: blanks are between words, and mean nothing in quotes and behind a backslash.
+- [`text.command_line(words: [String]): String`](text.md#command_line): The line that a shell of Linux or macOS takes apart into these words again, for a command that is shown to people or given to `sh -c`.
+- [`text.natural(a: String, b: String): Int`](text.md#natural): The order of names with numbers in them, as people expect it: -1 when `a` comes first, 1 when `b` does, 0 when they are the same.
+- [`text.distance(a: String, b: String): Int`](text.md#distance): How many characters have to be changed, put in, left out or changed with the next one to make `b` of `a`.
+- [`text.nearest(word: String, words: [String]): String?`](text.md#nearest): The one of `words` that somebody probably meant who wrote `word`, or `none` when none is near: more than two characters differ, or more than one of a word with up to three.
+- [`text.indent(s: String, by: String): String`](text.md#indent): Each line that is not empty with `by` in front.
+- [`text.dedent(s: String): String`](text.md#dedent): A text without the blanks that all of its lines have in front.
+- [`text.size(bytes: Int): String`](text.md#size): A number of bytes for people, with three digits at most.
+- [`text.to_size(s: String): Int?`](text.md#to_size): The number of bytes that such a text means, or `none` when it means none.
+- [`text.duration(ms: Int): String`](text.md#duration): A length of time for people: its two largest parts, or milliseconds below a second.
+- [`text.to_duration(s: String): Int?`](text.md#to_duration): The milliseconds that such a text means, or `none` when it means none.
+
 ## std/unicode
 
 Letters of all scripts. [More](unicode.md)
