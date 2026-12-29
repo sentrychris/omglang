@@ -223,7 +223,7 @@ assert_eq "empty.img: what Ada wrote is in there" "secret: a secret" \
 # --- and now they are changed -------------------------------------------------------------
 
 build_for_test tests/foreign/ntfs_test.omg "$OSK_W/ntfs" > /dev/null 2>&1
-cp "$OSK_W/windows.was" "$OSK_W/changed.img"
+gzip -dc tests/foreign/disks/ext4.img.gz > "$OSK_W/changed.img"
 "$OSK_W/lock" "$OSK_W/windows.was" "$OSK_W/built-in.img" 32772 512 password=secret
 OSK_LOG="$OSK_W/os-sticks-again.log"
 : > "$OSK_LOG"
@@ -234,11 +234,15 @@ osk_start
 
 # osk_judge <image> <name> <text> [password]: nothing is wrong with it, and this file is there
 osk_judge() {
-    assert_eq "$1.img: nothing is wrong with it" "all is well" "$("$OSK_W/ntfs" check "$OSK_W/$1.img${4:+#$4}" 2>&1 | head -n 5)"
+    if [ -n "${4:-}" ]; then
+        assert_eq "$1.img: nothing is wrong with it" "all is well" "$("$OSK_W/ntfs" check "$OSK_W/$1.img#$4" 2>&1 | head -n 5)"
+    elif command -v e2fsck > /dev/null; then
+        assert_eq "$1.img: nothing is wrong with it" "0" "$(e2fsck -fn "$OSK_W/$1.img" > "$OSK_W/e2fsck.out" 2>&1; echo $?)"
+    fi
     assert_eq "$1.img: what was written is in there" "$3" "$(echo "${4:-}" | "$OSK_W/mount" --input --get "$OSK_W/$1.img" "$2" "$OSK_W/got" 2>&1; cat "$OSK_W/got")"
 }
 osk_again() {
-    osk_check login "the machine starts again, with a stick and a disk of Windows" || return
+    osk_check login "the machine starts again, with a stick of Linux and a disk of Windows" || return
     osk_keys e n g i n e ret
     osk_check "writing: a stick to be read" "the stick can only be read at first" || return
     osk_keys meta_l
@@ -246,7 +250,7 @@ osk_again() {
     osk_keys f i l e s ret
     osk_check "writing: files" "and the file manager" || return
     osk_keys shift-tab shift-tab end up shift-f10
-    osk_check "writing: a menu" "a stick of Windows has another line in its menu" || return
+    osk_check "writing: a menu" "a stick of another system has one more line in its menu" || return
     osk_keys down ret
     osk_check "writing: a question" "it asks first" || return
     osk_keys ret
