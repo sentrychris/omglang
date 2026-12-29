@@ -12,8 +12,8 @@ Shows the files on a disk of Windows or Linux. Those of Windows can be changed, 
 files are in `/media`, under the name of the disk, and it says where. `admin umount` with the
 directory ends it.
 
-It reads NTFS, ext4, ext3, ext2, btrfs, FAT and exFAT, also on LVM and on disks that BitLocker or
-LUKS have encrypted. For those it asks for the password or the recovery key, each time.
+It reads NTFS, ext4, ext3, ext2, btrfs, XFS, FAT and exFAT, also on LVM and on disks that BitLocker
+or LUKS have encrypted. For those it asks for the password or the recovery key, each time.
 In the desktop, [Files](../programs/files.md) does all this with sticks and disks by itself.
 
 - `--write`: files can be changed, on a disk with NTFS that is not encrypted. If its files are there

@@ -28,7 +28,7 @@ on its name there with the right button and choose "Eject": a message says when 
 written.
 
 Sticks and memory cards have FAT32 or exFAT, which are read and written. Files of Windows (NTFS) and
-Linux (ext4, btrfs) can only be read. Those of Windows can be changed after a click on "Allow
+Linux (ext4, btrfs, XFS) can only be read. Those of Windows can be changed after a click on "Allow
 changes..." in the same menu as "Eject". If a stick is encrypted, the desktop asks for its password.
 
 [USB sticks](../programs/sticks.md) erases a stick and encrypts it.
