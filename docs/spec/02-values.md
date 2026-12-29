@@ -240,7 +240,7 @@ emit [1.0, 0.1, 1 / 3, 1e16, 1e17, 0.0001, 0.00001, 1.5e300]
 ```
 
 **[values.text-list]** A List is shown as `[a, b]` and a Dict as `{key: value, key: value}`, with the same texts in them. So Strings have no quotes there, and `none` leaves nothing between
-two commas. What holds itself is shown as `[...]` or `{...}` where it comes again.
+two commas. What holds itself is shown as `[...]` or `{...}` where it comes again. *This will change before 1.0: texts in quotes, and `none` as a word ([ADR 103](../adr/0103-texts-in-lists-are-in-quotes.md)).*
 
 ```omg
 ;;;omg
