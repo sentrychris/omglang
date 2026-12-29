@@ -5523,11 +5523,62 @@ static int64_t omg_os_ms(struct timespec t) {
 }
 #endif
 
+#ifdef _WIN32
+/* What every way to ask fills in. The one permission of this sort that
+ * Windows keeps is the one to write; the others are always there. */
+static void omg_os_info_put(OmgFileInfo *out, DWORD attributes, int link, int64_t size) {
+    int dir = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out->kind = link ? "link" : dir ? "dir" : "file";
+    out->size = size;
+    out->mode = dir ? 0777 : 0666;
+    if (attributes & FILE_ATTRIBUTE_READONLY) out->mode &= 0555;
+    out->uid = out->gid = 0;    /* it has no numbers for these */
+    out->special = "";
+    out->rdev = 0;
+    out->block_size = 4096;        /* a page: what Windows writes at once */
+}
+
+/* All of it in one call, which Windows has since Windows 11 24H2 and Server
+ * 2025: opening a file to look at it takes four times as long. 0 when the
+ * longer way has to be taken: on older versions, for links and other things
+ * that lead elsewhere, for devices, and when it fails. */
+static int omg_os_info_quick(const wchar_t *w, OmgFileInfo *out) {
+    typedef struct {            /* FILE_STAT_BASIC_INFORMATION, not in every compiler's headers */
+        LARGE_INTEGER id;
+        FILETIME made, read, written, changed;
+        LARGE_INTEGER room, size;
+        ULONG attributes, tag, links, device, traits, reserved;
+        LARGE_INTEGER volume;
+        unsigned char id128[16];
+    } Stat;
+    typedef BOOL(WINAPI *Ask)(const wchar_t *, int, void *, ULONG);
+    static Ask ask = NULL;
+    static int looked = 0;
+    if (!looked) {
+        ask = (Ask)(void *)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "GetFileInformationByName");
+        looked = 1;
+    }
+    Stat s;
+    if (!ask || !ask(w, 3 /* FileStatBasicByNameInfo */, &s, sizeof s)) return 0;
+    if ((s.attributes & FILE_ATTRIBUTE_REPARSE_POINT) || (s.device != 7 && s.device != 36)) return 0;     /* a disk, or one of memory */
+    omg_os_info_put(out, s.attributes, 0, s.size.QuadPart);
+    out->mtime = omg_os_file_ms(s.written);
+    out->atime = omg_os_file_ms(s.read);
+    out->ctime = s.changed.dwLowDateTime || s.changed.dwHighDateTime ? omg_os_file_ms(s.changed) : out->mtime;
+    out->links = (int64_t)s.links;
+    out->dev = (int64_t)s.volume.LowPart;
+    out->inode = s.id.QuadPart;
+    out->blocks = s.room.QuadPart / 512;
+    return 1;
+}
+#endif
+
 static int omg_os_info(int from, const char *path, int follow, OmgFileInfo *out) {
 #ifdef _WIN32
     (void)from;
     wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return -1; }
+    if (omg_os_info_quick(w, out)) { free(w); return 0; }
     WIN32_FILE_ATTRIBUTE_DATA d;
     int ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d), link = 0;
     if (ok && (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
@@ -5567,18 +5618,8 @@ static int omg_os_info(int from, const char *path, int follow, OmgFileInfo *out)
                 e == ERROR_BAD_NETPATH || e == ERROR_BAD_NET_NAME ? ENOENT : EACCES;
         return -1;
     }
-    int dir = (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    out->kind = link ? "link" : dir ? "dir" : "file";
-    out->size = (int64_t)(((uint64_t)d.nFileSizeHigh << 32) | (uint64_t)d.nFileSizeLow);
+    omg_os_info_put(out, d.dwFileAttributes, link, (int64_t)(((uint64_t)d.nFileSizeHigh << 32) | (uint64_t)d.nFileSizeLow));
     out->mtime = omg_os_file_ms(d.ftLastWriteTime);
-    /* The one permission of this sort that Windows keeps is the one to
-     * write; the others are always there. */
-    out->mode = dir ? 0777 : 0666;
-    if (d.dwFileAttributes & FILE_ATTRIBUTE_READONLY) out->mode &= 0555;
-    out->uid = out->gid = 0;    /* it has no numbers for these */
-    out->special = "";
-    out->rdev = 0;
-    out->block_size = 4096;        /* a page: what Windows writes at once */
     out->atime = omg_os_file_ms(d.ftLastAccessTime);
     /* The rest only an open file tells, which here means: opened to look
      * at it, not to read. Where that is refused, this is what is left. */
