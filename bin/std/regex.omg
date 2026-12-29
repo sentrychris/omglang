@@ -1,741 +1,1096 @@
 ;;;omg
 
-# std/regex.omg — Linear-time Thompson-NFA regular expression engine.
+# std/regex.omg: searching texts for a pattern.
 #
-# Pure OMG zero-dependency implementation guaranteeing O(N * M) worst-case
-# matching with zero catastrophic backtracking (e.g. `(a+)+b` on long inputs
-# finishes in microseconds).
+#     import "std/regex" as regex
 #
-# Supported syntax:
-#   - Literals (full Unicode code points)
-#   - `.` (any code point except '\n')
-#   - Anchors: `^` (start of string), `$` (end of string)
-#   - Greedy quantifiers: `*`, `+`, `?` (leftmost-longest match semantics)
-#   - Character classes: `[abc]`, `[a-z0-9_]`, negated `[^0-9]`, escapes `\]`, `\-`
-#   - Shorthands (inside and outside `[...]`): `\d`, `\D`, `\w`, `\W`, `\s`, `\S`
-#   - Escapes: `\.`, `\*`, `\+`, `\?`, `\(`, `\)`, `\[`, `\]`, `\|`, `\^`, `\$`,
-#              `\\`, `\n`, `\t`, `\r`, `\f`, `\v`, `\0`
-#   - Grouping `(...)` and alternation `a|b|c` (arbitrary nesting)
+#     regex.is_match("^[a-z0-9_]+$", "omg_5")            # true
+#     regex.find("[0-9]+", "room 12, floor 3").text      # "12"
+#
+# Parentheses take a text apart:
+#
+#     alloc day := regex.find("(\\d+)-(\\d+)-(\\d+)", "on 2026-12-29 at noon")
+#     day.text                                           # "2026-12-29"
+#     day.groups                                         # ["2026", "12", "29"]
+#
+# In a pattern stand for something, and all else stands for itself:
+#
+# - `.` any character but the end of a line
+# - `[abc]`, `[a-z0-9]` one of these; `[^0-9]` one that is none of these
+# - `\d` a digit, `\w` a letter from a to z or A to Z, a digit or `_`, `\s` a blank, a tab or the
+#   end of a line; `\D`, `\W` and `\S` anything but that
+# - `*` behind something: any number of it, `+` one or more, `?` one or none, `{3}` three,
+#   `{2,4}` two to four, `{2,}` two or more. As many as fit, or as few with one more `?`
+#   behind it: `".*?"` ends at the next quotation mark, `".*"` at the last one of the line
+# - `a|b` one or the other: the first that leads to a match
+# - `(...)` a group: what belongs together, and is found in `groups` afterwards.
+#   `(?<year>\d+)` gives it a name, and `(?:...)` holds together without being a group
+# - `^` the beginning of the text, `$` its end, `\b` where a word begins or ends, `\B` where not
+# - `\n`, `\t`, `\r`, `\f`, `\v`, `\0` as in a text, `\x41` and `\u{1F600}` a character by its number;
+#   `\` before a sign takes its meaning: `\.`
+# - `(?i)` at the beginning: small and capital letters are the same; more in `compile`
+#
+# In a text of a program each `\` is written twice: `"\\d+"`. Patterns mean the same as in
+# other languages. Two things of theirs are left out, looking ahead `(?=...)` and the same text
+# once more `\1`: without them no pattern takes long, whatever the text is. It goes through
+# it once, and never back.
 
-alloc _OP_CHAR         := 1
-alloc _OP_ANY          := 2
-alloc _OP_CLASS        := 3
-alloc _OP_SPLIT        := 4
-alloc _OP_JMP          := 5
-alloc _OP_ANCHOR_START := 6
-alloc _OP_ANCHOR_END   := 7
-alloc _OP_MATCH        := 8
+import "std/list" as list
+import "std/str" as str
 
-alloc _MAX_GROUP_DEPTH := 128
+alloc _SET    := 1      # one character out of a set
+alloc _SPLIT  := 2      # two ways, the better one first
+alloc _SAVE   := 3      # remember the place: a group begins or ends
+alloc _ASSERT := 4      # a condition on the characters around the place
+alloc _MATCH  := 5
 
-proc _decode_utf8(s) {
-    alloc raw := string_bytes(s)
-    alloc n := length(raw)
-    alloc cps := []
-    alloc boffs := []
-    alloc i := 0
-    loop i < n {
-        append(boffs, i)
-        alloc b0 := raw[i]
-        if b0 < 0x80 {
-            append(cps, b0)
-            i += 1
-        } elif (b0 & 0xE0) == 0xC0 and i + 1 < n {
-            append(cps, ((b0 & 0x1F) << 6) | (raw[i + 1] & 0x3F))
-            i += 2
-        } elif (b0 & 0xF0) == 0xE0 and i + 2 < n {
-            append(cps, ((b0 & 0x0F) << 12) | ((raw[i + 1] & 0x3F) << 6) | (raw[i + 2] & 0x3F))
-            i += 3
-        } elif (b0 & 0xF8) == 0xF0 and i + 3 < n {
-            append(cps, ((b0 & 0x07) << 18) | ((raw[i + 1] & 0x3F) << 12) | ((raw[i + 2] & 0x3F) << 6) | (raw[i + 3] & 0x3F))
-            i += 4
+# What a place in the text can be beside, and what `^`, `$` and `\b` ask for.
+alloc _EDGE    := 1
+alloc _NEWLINE := 2
+alloc _WORD    := 4
+
+alloc _TEXT_START := 1
+alloc _TEXT_END   := 2
+alloc _LINE_START := 3
+alloc _LINE_END   := 4
+alloc _AT_WORD    := 5
+alloc _NOT_WORD   := 6
+
+alloc _MAX_DEPTH := 128
+alloc _MAX_COUNT := 1000
+alloc _MAX_CODE  := 50000
+alloc _TOP       := 0x1FFFFF      # more than any character has as its number
+
+# --- Reading a pattern -----------------------------------------------------------
+#
+# It becomes a tree of lists: ["empty"], ["set", number], ["cat", nodes], ["alt", nodes],
+# ["repeat", node, least, most or -1, as many as fit], ["group", node, number], ["assert", kind].
+
+proc _wrong(r, text) {
+    raise("ValueError", f"regex.compile: {text}, at position {r.at} of the pattern")
+}
+
+# Pairs of a first and a last character in order, with those joined that touch.
+proc _in_order(pairs) {
+    alloc n := length(pairs) // 2
+    alloc sorted := true
+    for i in 1..n { if pairs[2 * i] <= pairs[2 * i - 1] + 1 { sorted := false } }
+    if sorted { return pairs }
+    alloc out := []
+    for [low, high] in list.sort([[pairs[2 * i], pairs[2 * i + 1]] for i in 0..n]) {
+        if length(out) > 0 and low <= out[-1] + 1 {
+            if high > out[-1] { out[length(out) - 1] := high }
         } else {
-            append(cps, b0)
-            i += 1
+            append(out, low)
+            append(out, high)
         }
     }
-    append(boffs, n)
-    return {raw: raw, cps: cps, boffs: boffs, len: length(cps)}
+    return out
 }
 
-proc _emit_state(b, op, val, o1, o2, neg, ranges) {
-    alloc id := length(b.ops)
-    append(b.ops, op)
-    append(b.vals, val)
-    append(b.out1, o1)
-    append(b.out2, o2)
-    append(b.cls_neg, neg)
-    append(b.cls_ranges, ranges)
-    return id
+proc _all_but(pairs) {
+    alloc out := []
+    alloc from := 0
+    for i in 0..length(pairs) // 2 {
+        if pairs[2 * i] > from { out += [from, pairs[2 * i] - 1] }
+        from := pairs[2 * i + 1] + 1
+    }
+    if from <= _TOP { out += [from, _TOP] }
+    return out
 }
 
-proc _escape_char_code(c) {
-    if c == 110 {
-        return 10
+# The parts of Unicode that have small and capital letters, without ASCII.
+alloc _WITH_CASES := [[0x80, 0x2FFF], [0xA640, 0xABFF], [0xFF21, 0xFF5A], [0x10400, 0x10FFF], [0x118A0, 0x118DF], [0x16E40, 0x16E7F], [0x1E900, 0x1E943]]
+
+# The same with the capital letters for small ones, and the other way round.
+proc _both_cases(pairs) {
+    alloc out := pairs[:]
+    for i in 0..length(pairs) // 2 {
+        alloc from := pairs[2 * i]
+        alloc to := pairs[2 * i + 1]
+        for [first, last, other] in [[65, 90, 32], [97, 122, -32]] {
+            if from <= last and to >= first { out += [(from > first ? from : first) + other, (to < last ? to : last) + other] }
+        }
+        for [first, last] in _WITH_CASES {
+            if from <= first and to >= last { continue }      # all of them are in
+            for c in (from > first ? from : first)..=(to < last ? to : last) {
+                for other in [str.upper(chr(c)), str.lower(chr(c))] {
+                    if length(other) == 1 and ascii(other) != c { out += [ascii(other), ascii(other)] }
+                }
+            }
+        }
     }
-    if c == 116 {
-        return 9
+    return _in_order(out)
+}
+
+proc _set(r, pairs, negated := false) {
+    pairs := _in_order(pairs)
+    if r.ignore_case { pairs := _both_cases(pairs) }
+    if negated { pairs := _all_but(pairs) }
+    alloc key := f"{pairs}"
+    if key not in r.set_numbers {
+        r.set_numbers[key] := length(r.sets)
+        append(r.sets, pairs)
     }
-    if c == 114 {
-        return 13
+    return ["set", r.set_numbers[key]]
+}
+
+# What `\d` and the like stand for, or none.
+proc _shorthand(c) {
+    match chr(c) {
+        case "d" { return [48, 57] }
+        case "w" { return [48, 57, 65, 90, 95, 95, 97, 122] }
+        case "s" { return [9, 13, 32, 32] }
+        case "D", "W", "S" { return _all_but(_shorthand(c + 32)) }
     }
-    if c == 102 {
-        return 12
+    return none
+}
+
+# The number that `\x41`, `\u0041` or `\u{41}` ends with.
+proc _by_number(r, digits) {
+    alloc hex := ""
+    if r.at < r.count and r.pattern[r.at] == 123 {
+        r.at += 1
+        loop r.at < r.count and r.pattern[r.at] != 125 {
+            hex := hex + chr(r.pattern[r.at])
+            r.at += 1
+        }
+        if r.at == r.count { _wrong(r, "'{' without '}'") }
+        r.at += 1
+    } else {
+        loop length(hex) < digits and r.at < r.count {
+            hex := hex + chr(r.pattern[r.at])
+            r.at += 1
+        }
+        if length(hex) < digits { _wrong(r, f"{digits} hexadecimal digits belong here") }
     }
-    if c == 118 {
-        return 11
+    if hex == "" or length(hex) > 6 { _wrong(r, "no number of a character") }
+    alloc n := 0
+    for c in str.chars(hex) {
+        alloc digit := str_find("0123456789abcdef", str.to_lower(c))
+        if digit < 0 { _wrong(r, f"'{c}' is no hexadecimal digit") }
+        n := n * 16 + digit
     }
-    if c == 48 {
-        return 0
+    if n > 0x10FFFF { _wrong(r, "no number of a character") }
+    return n
+}
+
+# What stands behind a `\`, which is read already, if it is one character.
+proc _escaped(r) {
+    if r.at >= r.count { _wrong(r, "nothing behind the last '\\'") }
+    alloc c := r.pattern[r.at]
+    r.at += 1
+    match chr(c) {
+        case "n" { return 10 }
+        case "t" { return 9 }
+        case "r" { return 13 }
+        case "f" { return 12 }
+        case "v" { return 11 }
+        case "0" { return 0 }
+        case "x" { return _by_number(r, 2) }
+        case "u" { return _by_number(r, 4) }
     }
+    if c >= 49 and c <= 57 {
+        _wrong(r, f"'\\{chr(c)}' for the same text once more is not there")
+    }
+    if str.is_alpha(chr(c)) { _wrong(r, f"'\\{chr(c)}' means nothing") }
     return c
 }
 
-proc _append_shorthand_ranges(ranges, c) {
-    if c == 100 {
-        # \d
-        append(ranges, 48)
-        append(ranges, 57)
-        return true
+# `[...]`, whose `[` is read already.
+proc _read_set(r) {
+    alloc negated := r.at < r.count and r.pattern[r.at] == 94
+    if negated { r.at += 1 }
+    alloc pairs := []
+    alloc first := true
+    loop true {
+        if r.at >= r.count { _wrong(r, "'[' without ']'") }
+        alloc c := r.pattern[r.at]
+        r.at += 1
+        if c == 93 and not first { break }
+        first := false
+        if c == 91 and r.at < r.count and r.pattern[r.at] == 58 { _wrong(r, "[:alpha:] and the like are not there") }
+        if c == 92 {
+            alloc many := r.at < r.count ? _shorthand(r.pattern[r.at]) : none
+            if many != none {
+                r.at += 1
+                pairs += many
+                continue
+            }
+            c := _escaped(r)
+        }
+        alloc last := c
+        if r.at + 1 < r.count and r.pattern[r.at] == 45 and r.pattern[r.at + 1] != 93 {
+            r.at += 1
+            last := r.pattern[r.at]
+            r.at += 1
+            if last == 92 {
+                if r.at < r.count and _shorthand(r.pattern[r.at]) != none { _wrong(r, "a range ends with one character") }
+                last := _escaped(r)
+            }
+            if last < c { _wrong(r, "a range from a later to an earlier character") }
+        }
+        pairs += [c, last]
     }
-    if c == 68 {
-        # \D
-        append(ranges, 0)
-        append(ranges, 47)
-        append(ranges, 58)
-        append(ranges, 0x10FFFF)
-        return true
+    return _set(r, pairs, negated)
+}
+
+# `(...)`, whose `(` is read already.
+proc _read_group(r, depth) {
+    alloc number := -1
+    alloc before := [r.ignore_case, r.lines, r.dot_all]
+    if r.at < r.count and r.pattern[r.at] == 63 {
+        r.at += 1
+        alloc rest := list_join([chr(c) for c in r.pattern[r.at:r.at + 3]], "")
+        if rest[:1] == "=" or rest[:1] == "!" or rest[:2] == "<=" or rest[:2] == "<!" {
+            _wrong(r, "looking ahead and back is not there")
+        }
+        if rest[:1] == "<" or rest[:2] == "P<" {
+            r.at += rest[:1] == "<" ? 1 : 2
+            alloc name := ""
+            loop r.at < r.count and r.pattern[r.at] != 62 {
+                name := name + chr(r.pattern[r.at])
+                r.at += 1
+            }
+            if r.at == r.count { _wrong(r, "the name of a group without '>'") }
+            r.at += 1
+            if name == "" or name in r.names { _wrong(r, name == "" ? "a group without a name" : f"two groups with the name '{name}'") }
+            for c in str.chars(name) { if not str.is_alnum(c) and c != "_" { _wrong(r, f"'{c}' in the name of a group") } }
+            number := r.groups
+            r.names[name] := number
+            r.groups += 1
+        } else {
+            alloc on := true
+            loop true {
+                if r.at >= r.count { _wrong(r, "'(' without ')'") }
+                alloc c := chr(r.pattern[r.at])
+                r.at += 1
+                match c {
+                    case "i" { r.ignore_case := on }
+                    case "m" { r.lines := on }
+                    case "s" { r.dot_all := on }
+                    case "-" { on := false }
+                    case ":" { break }
+                    case ")" { return ["empty"] }         # for what follows in this group
+                    else { _wrong(r, f"'(?{c}' means nothing") }
+                }
+            }
+        }
+    } else {
+        number := r.groups
+        r.groups += 1
     }
-    if c == 119 {
-        # \w
-        append(ranges, 48)
-        append(ranges, 57)
-        append(ranges, 65)
-        append(ranges, 90)
-        append(ranges, 95)
-        append(ranges, 95)
-        append(ranges, 97)
-        append(ranges, 122)
-        return true
+    alloc inside := _read_ways(r, depth + 1)
+    if r.at >= r.count { _wrong(r, "'(' without ')'") }
+    r.at += 1
+    r.ignore_case := before[0]
+    r.lines := before[1]
+    r.dot_all := before[2]
+    return number < 0 ? inside : ["group", inside, number]
+}
+
+# How often: [least, most] of `{2,4}`, or none when the `{` is just a `{`.
+proc _read_count(r) {
+    alloc at := r.at + 1
+    alloc numbers := []
+    loop true {
+        alloc from := at
+        alloc n := 0
+        loop at < r.count and r.pattern[at] >= 48 and r.pattern[at] <= 57 {
+            if n <= _MAX_COUNT { n := n * 10 + r.pattern[at] - 48 }
+            at += 1
+        }
+        append(numbers, at > from ? n : -1)
+        if at >= r.count { return none }
+        if r.pattern[at] == 125 { break }
+        if r.pattern[at] != 44 or length(numbers) == 2 { return none }
+        at += 1
     }
-    if c == 87 {
-        # \W
-        append(ranges, 0)
-        append(ranges, 47)
-        append(ranges, 58)
-        append(ranges, 64)
-        append(ranges, 91)
-        append(ranges, 94)
-        append(ranges, 96)
-        append(ranges, 96)
-        append(ranges, 123)
-        append(ranges, 0x10FFFF)
-        return true
+    if numbers[0] < 0 { return none }
+    r.at := at + 1
+    alloc most := numbers[-1]
+    if numbers[0] > _MAX_COUNT or most > _MAX_COUNT { _wrong(r, f"more than {_MAX_COUNT} times") }
+    if most >= 0 and most < numbers[0] { _wrong(r, "'{' with the larger number first") }
+    return [numbers[0], most]
+}
+
+proc _read_one(r, depth) {
+    alloc c := r.pattern[r.at]
+    r.at += 1
+    match chr(c) {
+        case "(" { return _read_group(r, depth) }
+        case "[" { return _read_set(r) }
+        case "." { return _set(r, r.dot_all ? [0, _TOP] : [0, 9, 11, _TOP]) }
+        case "^" { return ["assert", r.lines ? _LINE_START : _TEXT_START] }
+        case "$" { return ["assert", r.lines ? _LINE_END : _TEXT_END] }
+        case "*", "+", "?" {
+            r.at -= 1
+            _wrong(r, f"'{chr(c)}' with nothing to repeat before it")
+        }
+        case "\\" {
+            if r.at < r.count {
+                alloc kind := {b: _AT_WORD, B: _NOT_WORD, A: _TEXT_START, z: _TEXT_END}[chr(r.pattern[r.at])] ?? 0
+                if kind != 0 {
+                    r.at += 1
+                    return ["assert", kind]
+                }
+                alloc many := _shorthand(r.pattern[r.at])
+                if many != none {
+                    r.at += 1
+                    return _set(r, many)
+                }
+            }
+            c := _escaped(r)
+        }
     }
-    if c == 115 {
-        # \s
-        append(ranges, 9)
-        append(ranges, 13)
-        append(ranges, 32)
-        append(ranges, 32)
-        return true
+    return _set(r, [c, c])
+}
+
+proc _read_way(r, depth) {
+    alloc nodes := []
+    loop r.at < r.count and r.pattern[r.at] != 41 and r.pattern[r.at] != 124 {
+        alloc node := _read_one(r, depth)
+        alloc repeats := 0
+        loop r.at < r.count {
+            alloc often := {"*": [0, -1], "+": [1, -1], "?": [0, 1]}[chr(r.pattern[r.at])] ?? none
+            if often != none { r.at += 1 } elif r.pattern[r.at] == 123 { often := _read_count(r) }
+            if often == none { break }
+            if repeats > 0 {
+                r.at -= 1
+                _wrong(r, "a repetition of a repetition: put parentheses around the first")
+            }
+            repeats += 1
+            alloc many := true
+            if r.at < r.count and r.pattern[r.at] == 63 {
+                many := false
+                r.at += 1
+            }
+            node := ["repeat", node, often[0], often[1], many]
+        }
+        if node[0] != "empty" { append(nodes, node) }
     }
-    if c == 83 {
-        # \S
-        append(ranges, 0)
-        append(ranges, 8)
-        append(ranges, 14)
-        append(ranges, 31)
-        append(ranges, 33)
-        append(ranges, 0x10FFFF)
-        return true
+    if length(nodes) == 0 { return ["empty"] }
+    return length(nodes) == 1 ? nodes[0] : ["cat", nodes]
+}
+
+proc _read_ways(r, depth) {
+    if depth > _MAX_DEPTH { _wrong(r, "too many groups inside each other") }
+    alloc ways := [_read_way(r, depth)]
+    loop r.at < r.count and r.pattern[r.at] == 124 {
+        r.at += 1
+        append(ways, _read_way(r, depth))
+    }
+    return length(ways) == 1 ? ways[0] : ["alt", ways]
+}
+
+# --- The kinds of characters -----------------------------------------------------
+#
+# Characters that no set of the pattern tells apart are one kind: `[a-z]+\d` has three.
+# Everything below asks for the kind of a character only.
+
+proc _kinds(p, sets, with_asserts) {
+    alloc all := sets[:]
+    if with_asserts { all += [[10, 10], [48, 57, 65, 90, 95, 95, 97, 122]] }
+    alloc cuts := {"0": true}
+    for pairs in all {
+        for i in 0..length(pairs) // 2 {
+            cuts[f"{pairs[2 * i]}"] := true
+            cuts[f"{pairs[2 * i + 1] + 1}"] := true
+        }
+    }
+    p.cuts := list.sort([int(c) for c in dict_keys(cuts)])
+    # Which sets has each piece between two cuts? The pieces with the same are one kind.
+    alloc member := [[] for _ in p.cuts]
+    for number, pairs in all {
+        alloc piece := 0
+        for i in 0..length(pairs) // 2 {
+            loop p.cuts[piece] < pairs[2 * i] { piece += 1 }
+            loop piece < length(p.cuts) and p.cuts[piece] <= pairs[2 * i + 1] {
+                append(member[piece], number)
+                piece += 1
+            }
+        }
+    }
+    alloc known := {}
+    alloc of_kind := []
+    p.cut_kinds := []
+    for numbers in member {
+        alloc key := f"{numbers}"
+        if key not in known {
+            known[key] := length(of_kind)
+            append(of_kind, numbers)
+        }
+        append(p.cut_kinds, known[key])
+    }
+    p.end_kind := length(of_kind)               # the end of the text is a kind too
+    p.width := length(of_kind) + 1
+    p.accepts := bytes_repeat(0, length(sets) * p.width)
+    p.beside := list_repeat(0, p.width)
+    for kind, numbers in of_kind {
+        for number in numbers {
+            if number < length(sets) {
+                p.accepts[number * p.width + kind] := 1
+            } else {
+                p.beside[kind] := p.beside[kind] | (number == length(sets) ? _NEWLINE : _WORD)
+            }
+        }
+    }
+    p.beside[p.end_kind] := with_asserts ? _EDGE : 0
+    p.low := []
+    alloc piece := 0
+    for c in 0..256 {
+        loop piece + 1 < length(p.cuts) and p.cuts[piece + 1] <= c { piece += 1 }
+        append(p.low, p.cut_kinds[piece])
+    }
+    return none
+}
+
+# The kind of a character from 256 on.
+proc _kind_of(p, c) {
+    alloc cuts := p.cuts
+    alloc low := 0
+    alloc high := length(cuts)
+    loop high - low > 1 {
+        alloc middle := (low + high) // 2
+        if cuts[middle] <= c { low := middle } else { high := middle }
+    }
+    return p.cut_kinds[low]
+}
+
+# --- From the tree to a program --------------------------------------------------
+#
+# A program is three lists: what an instruction does, which one comes next, and one number
+# more. It is written from its end, so that the next one is always there already.
+
+proc _add(g, op, next, more) {
+    if length(g.ops) >= _MAX_CODE { raise("ValueError", "regex.compile: the pattern is too large") }
+    append(g.ops, op)
+    append(g.next, next)
+    append(g.more, more)
+    return length(g.ops) - 1
+}
+
+proc _can_be_empty(node) {
+    match node[0] {
+        case "set" { return false }
+        case "cat" {
+            for part in node[1] { if not _can_be_empty(part) { return false } }
+            return true
+        }
+        case "alt" {
+            for way in node[1] { if _can_be_empty(way) { return true } }
+            return false
+        }
+        case "group" { return _can_be_empty(node[1]) }
+        case "repeat" { return node[2] == 0 or _can_be_empty(node[1]) }
+    }
+    return true
+}
+
+proc _write(g, node, next) {
+    g.work += 1
+    if g.work > 4 * _MAX_CODE { raise("ValueError", "regex.compile: the pattern is too large") }
+    match node[0] {
+        case "set" { return _add(g, _SET, next, node[1]) }
+        case "assert" { return _add(g, _ASSERT, next, node[1]) }
+        case "cat" {
+            alloc parts := node[1]
+            for i in 0..length(parts) { next := _write(g, parts[g.back ? i : length(parts) - 1 - i], next) }
+            return next
+        }
+        case "alt" {
+            alloc ways := node[1]
+            alloc entry := _write(g, ways[-1], next)
+            for i in 2..=length(ways) { entry := _add(g, _SPLIT, _write(g, ways[length(ways) - i], next), entry) }
+            return entry
+        }
+        case "group" {
+            if not g.groups { return _write(g, node[1], next) }
+            return _add(g, _SAVE, _write(g, node[1], _add(g, _SAVE, next, 2 * node[2] + 1)), 2 * node[2])
+        }
+        case "repeat" { return _write_repeat(g, node, next) }
+    }
+    return next
+}
+
+proc _two_ways(g, body, next, many) {
+    return many ? _add(g, _SPLIT, body, next) : _add(g, _SPLIT, next, body)
+}
+
+proc _write_repeat(g, node, next) {
+    alloc what := node[1]
+    alloc least := node[2]
+    alloc many := node[4]
+    alloc entry := next
+    if node[3] < 0 {
+        # A loop: the test comes behind the body, and is written before it.
+        alloc test := _two_ways(g, 0, next, many)
+        alloc body := _write(g, what, test)
+        if many { g.next[test] := body } else { g.more[test] := body }
+        if least > 0 {
+            least -= 1
+            entry := body
+        } else {
+            # A body that can be empty has to be tried once, or `(a*)*` would find other groups.
+            entry := _can_be_empty(what) ? _two_ways(g, body, next, many) : test
+        }
+    } else {
+        for _ in least..node[3] { entry := _two_ways(g, _write(g, what, entry), next, many) }
+    }
+    for _ in 0..least { entry := _write(g, what, entry) }
+    return entry
+}
+
+# `everywhere`: the match may begin at any place, the first one being the best.
+proc _program(p, tree, back, groups, everywhere) {
+    alloc g := {ops: [], next: [], more: [], back: back, groups: groups, work: 0}
+    alloc entry := _write(g, tree, _add(g, _MATCH, -1, 0))
+    if everywhere {
+        alloc any := _add(g, _SET, 0, p.any_set)
+        entry := _add(g, _SPLIT, entry, any)
+        g.next[any] := entry
+    }
+    g.entry := entry
+    return g
+}
+
+# --- Going through a text --------------------------------------------------------
+#
+# All ways that a pattern can still go at a place, the best one first, are a state. Where a
+# state leads to with a kind of character is worked out once and kept in a table, so most
+# characters of a text cost one look into it. The table is emptied when it gets too large.
+
+alloc _MAX_TABLE := 200000
+
+proc _machine(p, program, longest) {
+    alloc m := {
+        ops: program.ops, next: program.next, more: program.more, entry: program.entry,
+        back: program.back, longest: longest, width: p.width, accepts: p.accepts, beside: p.beside, end_kind: p.end_kind,
+        table: [], ways: [], before: [], numbers: {}, starts: {}, held: 0,
+        seen: list_repeat(0, length(program.ops)), taken: list_repeat(0, length(program.ops)), round: 0, stack: []
+    }
+    _state(m, [], 0)                            # number 0: no way is left
+    return m
+}
+
+# The number of a state, which is where its line in the table begins.
+proc _state(m, ways, before) {
+    alloc key := f"{ways}{before}"
+    if key in m.numbers { return m.numbers[key] }
+    alloc number := length(m.table)
+    m.numbers[key] := number
+    append(m.ways, ways)
+    m.held += length(ways)
+    append(m.before, before)
+    for _ in 0..m.width { append(m.table, -1) }
+    return number
+}
+
+proc _start(m, before) {
+    alloc key := f"{before}"
+    if key not in m.starts { m.starts[key] := _state(m, [m.entry], before) }
+    return m.starts[key]
+}
+
+proc _holds(kind, left, right) {
+    match kind {
+        case 1 { return left & _EDGE != 0 }
+        case 2 { return right & _EDGE != 0 }
+        case 3 { return left & (_EDGE | _NEWLINE) != 0 }
+        case 4 { return right & (_EDGE | _NEWLINE) != 0 }
+        case 5 { return left & _WORD != right & _WORD }
+        case 6 { return left & _WORD == right & _WORD }
     }
     return false
 }
 
-proc _parse_escape_atom(b) {
-    b.pos += 1
-    if b.pos >= b.plen {
-        raise("ValueError", "regex.compile: trailing backslash at end of pattern")
-    }
-    alloc c := b.pat[b.pos]
-    b.pos += 1
-
-    alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
-    if c == 100 {
-        alloc s := _emit_state(b, _OP_CLASS, 0, e, -1, false, [48, 57])
-        return {start: s, end: e}
-    }
-    if c == 68 {
-        alloc s := _emit_state(b, _OP_CLASS, 0, e, -1, true, [48, 57])
-        return {start: s, end: e}
-    }
-    if c == 119 {
-        alloc s := _emit_state(b, _OP_CLASS, 0, e, -1, false, [48, 57, 65, 90, 95, 95, 97, 122])
-        return {start: s, end: e}
-    }
-    if c == 87 {
-        alloc s := _emit_state(b, _OP_CLASS, 0, e, -1, true, [48, 57, 65, 90, 95, 95, 97, 122])
-        return {start: s, end: e}
-    }
-    if c == 115 {
-        alloc s := _emit_state(b, _OP_CLASS, 0, e, -1, false, [9, 13, 32, 32])
-        return {start: s, end: e}
-    }
-    if c == 83 {
-        alloc s := _emit_state(b, _OP_CLASS, 0, e, -1, true, [9, 13, 32, 32])
-        return {start: s, end: e}
-    }
-    alloc lit := _escape_char_code(c)
-    alloc s := _emit_state(b, _OP_CHAR, lit, e, -1, false, none)
-    return {start: s, end: e}
-}
-
-proc _read_class_single(b) {
-    if b.pos >= b.plen {
-        raise("ValueError", "regex.compile: unclosed character class '['")
-    }
-    alloc c := b.pat[b.pos]
-    b.pos += 1
-    if c == 92 {
-        if b.pos >= b.plen {
-            raise("ValueError", "regex.compile: trailing backslash inside character class")
-        }
-        alloc esc := b.pat[b.pos]
-        b.pos += 1
-        if esc == 100 or esc == 68 or esc == 119 or esc == 87 or esc == 115 or esc == 83 {
-            raise("ValueError", "regex.compile: cannot use shorthand class as range endpoint")
-        }
-        return _escape_char_code(esc)
-    }
-    return c
-}
-
-proc _parse_class(b) {
-    b.pos += 1
-    alloc neg := false
-    if b.pos < b.plen and b.pat[b.pos] == 94 {
-        neg := true
-        b.pos += 1
-    }
-
-    alloc ranges := []
-    alloc first := true
-    alloc closed := false
-
-    loop b.pos < b.plen {
-        alloc c := b.pat[b.pos]
-        if not first and c == 93 {
-            b.pos += 1
-            closed := true
-            break
-        }
-        first := false
-
-        if c == 92 {
-            b.pos += 1
-            if b.pos >= b.plen {
-                raise("ValueError", "regex.compile: trailing backslash inside character class")
-            }
-            alloc esc := b.pat[b.pos]
-            b.pos += 1
-            if _append_shorthand_ranges(ranges, esc) {
-                continue
-            }
-            alloc ch1 := _escape_char_code(esc)
-            if b.pos + 1 < b.plen and b.pat[b.pos] == 45 and b.pat[b.pos + 1] != 93 {
-                b.pos += 1
-                alloc ch2 := _read_class_single(b)
-                if ch2 < ch1 {
-                    raise("ValueError", "regex.compile: invalid character range in '[...]'")
+# Where a state leads to with this kind of character: twice the number of the next one, and
+# 1 more when the pattern has ended before the character.
+proc _step(m, state, kind) {
+    alloc ops := m.ops
+    alloc next := m.next
+    alloc more := m.more
+    alloc seen := m.seen
+    alloc taken := m.taken
+    alloc stack := m.stack
+    alloc before := m.before[state // m.width]
+    alloc after := m.beside[kind]
+    alloc left := m.back ? after : before
+    alloc right := m.back ? before : after
+    m.round += 1
+    alloc round := m.round
+    alloc ways := []
+    alloc ended := 0
+    for way in m.ways[state // m.width] {
+        append(stack, way)
+        loop length(stack) > 0 {
+            alloc at := list_pop(stack)
+            if seen[at] == round { continue }
+            seen[at] := round
+            alloc op := ops[at]
+            if op == _SET {
+                if kind != m.end_kind and m.accepts[more[at] * m.width + kind] != 0 and taken[next[at]] != round {
+                    taken[next[at]] := round
+                    append(ways, next[at])
                 }
-                append(ranges, ch1)
-                append(ranges, ch2)
+            } elif op == _SPLIT {
+                append(stack, more[at])
+                append(stack, next[at])
+            } elif op == _SAVE {
+                append(stack, next[at])
+            } elif op == _ASSERT {
+                if _holds(more[at], left, right) { append(stack, next[at]) }
             } else {
-                append(ranges, ch1)
-                append(ranges, ch1)
-            }
-        } else {
-            b.pos += 1
-            alloc ch1 := c
-            if b.pos + 1 < b.plen and b.pat[b.pos] == 45 and b.pat[b.pos + 1] != 93 {
-                b.pos += 1
-                alloc ch2 := _read_class_single(b)
-                if ch2 < ch1 {
-                    raise("ValueError", "regex.compile: invalid character range in '[...]'")
-                }
-                append(ranges, ch1)
-                append(ranges, ch2)
-            } else {
-                append(ranges, ch1)
-                append(ranges, ch1)
+                ended := 1
+                if not m.longest { list_truncate(stack, 0) }
             }
         }
+        if ended == 1 and not m.longest { break }           # the ways behind it are worse
     }
-
-    if not closed {
-        raise("ValueError", "regex.compile: unclosed character class '['")
+    if length(m.table) > _MAX_TABLE or m.held > 2000000 {
+        m.held := 0
+        list_truncate(m.table, 0)
+        list_truncate(m.ways, 0)
+        list_truncate(m.before, 0)
+        m.numbers := {}
+        m.starts := {}
+        _state(m, [], 0)
+        return 2 * _state(m, ways, length(ways) == 0 ? 0 : after) + ended
     }
-
-    alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
-    alloc s := _emit_state(b, _OP_CLASS, 0, e, -1, neg, ranges)
-    return {start: s, end: e}
+    alloc to := 2 * _state(m, ways, length(ways) == 0 ? 0 : after) + ended
+    m.table[state + kind] := to
+    return to
 }
 
-proc _parse_atom(b, depth) {
-    alloc ch := b.pat[b.pos]
-    if ch == 40 {
-        b.pos += 1
-        alloc inner := _parse_alt(b, depth + 1)
-        if b.pos >= b.plen or b.pat[b.pos] != 41 {
-            raise("ValueError", "regex.compile: unclosed '(' group")
+# Where the best match ends that begins at `from` or, with a machine for that, later. -1 if
+# there is none. With `first` any end will do.
+proc _forward(p, m, units, from, n, first) {
+    alloc table := m.table
+    alloc low := p.low
+    alloc last := -1
+    alloc i := from
+    alloc state := _start(m, m.beside[from == 0 ? p.end_kind : _kind(p, units[from - 1])])
+    loop i < n {
+        alloc c := units[i]
+        alloc kind := c < 256 ? low[c] : _kind_of(p, c)
+        alloc to := table[state + kind]
+        if to < 0 { to := _step(m, state, kind) }
+        if to & 1 != 0 {
+            last := i
+            if first { return last }
         }
-        b.pos += 1
-        return inner
+        state := to >> 1
+        if state == 0 { return last }
+        i += 1
     }
-    if ch == 91 {
-        return _parse_class(b)
-    }
-    if ch == 46 {
-        b.pos += 1
-        alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
-        alloc s := _emit_state(b, _OP_ANY, 0, e, -1, false, none)
-        return {start: s, end: e}
-    }
-    if ch == 94 {
-        b.pos += 1
-        alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
-        alloc s := _emit_state(b, _OP_ANCHOR_START, 0, e, -1, false, none)
-        return {start: s, end: e}
-    }
-    if ch == 36 {
-        b.pos += 1
-        alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
-        alloc s := _emit_state(b, _OP_ANCHOR_END, 0, e, -1, false, none)
-        return {start: s, end: e}
-    }
-    if ch == 92 {
-        return _parse_escape_atom(b)
-    }
-    if ch == 42 or ch == 43 or ch == 63 {
-        raise("ValueError", f"regex.compile: nothing to repeat at position {b.pos}")
-    }
-    b.pos += 1
-    alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
-    alloc s := _emit_state(b, _OP_CHAR, ch, e, -1, false, none)
-    return {start: s, end: e}
+    alloc to := table[state + p.end_kind]
+    if to < 0 { to := _step(m, state, p.end_kind) }
+    return to & 1 != 0 ? n : last
 }
 
-proc _parse_quant(b, depth) {
-    alloc atom := _parse_atom(b, depth)
-    if b.pos < b.plen {
-        alloc q := b.pat[b.pos]
-        if q == 42 {
-            b.pos += 1
-            alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
-            alloc s := _emit_state(b, _OP_SPLIT, 0, atom.start, e, false, none)
-            b.out1[atom.end] := s
-            atom := {start: s, end: e}
-        } elif q == 43 {
-            b.pos += 1
-            alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
-            alloc ls := _emit_state(b, _OP_SPLIT, 0, atom.start, e, false, none)
-            b.out1[atom.end] := ls
-            atom := {start: atom.start, end: e}
-        } elif q == 63 {
-            b.pos += 1
-            alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
-            alloc s := _emit_state(b, _OP_SPLIT, 0, atom.start, e, false, none)
-            b.out1[atom.end] := e
-            atom := {start: s, end: e}
-        }
-        if b.pos < b.plen {
-            alloc q2 := b.pat[b.pos]
-            if q2 == 42 or q2 == 43 or q2 == 63 {
-                raise("ValueError", f"regex.compile: invalid consecutive quantifier at position {b.pos}")
-            }
-        }
-    }
-    return atom
+proc _kind(p, c) {
+    return c < 256 ? p.low[c] : _kind_of(p, c)
 }
 
-proc _parse_concat(b, depth) {
-    alloc frag := none
-    loop b.pos < b.plen {
-        alloc ch := b.pat[b.pos]
-        if ch == 41 or ch == 124 {
-            break
-        }
-        alloc item := _parse_quant(b, depth)
-        if frag == none {
-            frag := item
-        } else {
-            b.out1[frag.end] := item.start
-            frag := {start: frag.start, end: item.end}
-        }
+# Where the match begins that ends at `end`: the first place from `from` on.
+proc _backward(p, m, units, from, end, n) {
+    alloc table := m.table
+    alloc low := p.low
+    alloc first := end
+    alloc i := end
+    alloc state := _start(m, m.beside[end == n ? p.end_kind : _kind(p, units[end])])
+    loop i > from {
+        alloc c := units[i - 1]
+        alloc kind := c < 256 ? low[c] : _kind_of(p, c)
+        alloc to := table[state + kind]
+        if to < 0 { to := _step(m, state, kind) }
+        if to & 1 != 0 { first := i }
+        state := to >> 1
+        if state == 0 { return first }
+        i -= 1
     }
-    if frag == none {
-        alloc s := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
-        return {start: s, end: s}
-    }
-    return frag
+    alloc kind := i == 0 ? p.end_kind : _kind(p, units[i - 1])
+    alloc to := table[state + kind]
+    if to < 0 { to := _step(m, state, kind) }
+    return to & 1 != 0 ? i : first
 }
 
-proc _parse_alt(b, depth) {
-    if depth > _MAX_GROUP_DEPTH {
-        raise("ValueError", "regex.compile: maximum group nesting depth exceeded")
-    }
-    alloc left := _parse_concat(b, depth)
-    loop b.pos < b.plen and b.pat[b.pos] == 124 {
-        b.pos += 1
-        alloc right := _parse_concat(b, depth)
-        alloc s := _emit_state(b, _OP_SPLIT, 0, left.start, right.start, false, none)
-        alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
-        b.out1[left.end] := e
-        b.out1[right.end] := e
-        left := {start: s, end: e}
-    }
-    return left
+proc _beside(p, units, i, n) {
+    return p.beside[i < 0 or i >= n ? p.end_kind : _kind(p, units[i])]
 }
 
-# Compile a regular expression pattern string into a reusable Thompson-NFA structure.
-# Raises ValueError on invalid syntax (unmatched parens/brackets,
-# bad ranges, dangling quantifiers, trailing backslash).
-proc compile(pattern: String): Dict {
-    alloc dec := _decode_utf8(pattern)
-    alloc b := {
-        pat: dec.cps,
-        plen: dec.len,
-        pos: 0,
-        ops: [],
-        vals: [],
-        out1: [],
-        out2: [],
-        cls_neg: [],
-        cls_ranges: [],
-    }
-    alloc frag := _parse_alt(b, 0)
-    if b.pos < b.plen {
-        raise("ValueError", f"regex.compile: unexpected ')' at position {b.pos}")
-    }
-    b.ops[frag.end] := _OP_MATCH
-    return freeze({
-        __omg_regex: true,
-        pattern: pattern,
-        start: frag.start,
-        match_state: frag.end,
-        num_states: length(b.ops),
-        ops: b.ops,
-        vals: b.vals,
-        out1: b.out1,
-        out2: b.out2,
-        cls_neg: b.cls_neg,
-        cls_ranges: b.cls_ranges,
-    })
-}
-
-proc _ensure_compiled(pat) {
-    alloc t := type_of(pat)
-    if t == 4 {
-        return compile(pat)
-    }
-    if t == 6 and has_key(pat, "__omg_regex") {
-        return pat
-    }
-    raise("TypeError", "regex: expected a pattern string or compiled regex")
-    return none
-}
-
-proc _match_class(ch, neg, ranges) {
-    alloc matched := false
-    alloc i := 0
-    alloc rlen := length(ranges)
-    loop i < rlen {
-        if ch >= ranges[i] and ch <= ranges[i + 1] {
-            matched := true
-            break
-        }
-        i += 2
-    }
-    if neg {
-        return not matched
-    }
-    return matched
-}
-
-proc _add_eps(state_id, start_pos, at_pos, text_len, gen_arr, start_arr, state_list, gen_id, eps_stack, ops, out1, out2) {
-    list_truncate(eps_stack, 0)
-    append(eps_stack, state_id)
-    loop length(eps_stack) > 0 {
-        alloc s := list_pop(eps_stack)
-        if gen_arr[s] == gen_id {
+# Where the groups begin and end in the match from `from` to `end`: it goes the best way until
+# that fails, and back to the last fork. A fork is taken once at each place, so this ends soon.
+proc _groups(p, units, from, end, n) {
+    if p.apart == none { p.apart := _program(p, p.tree, false, true, false) }
+    alloc g := p.apart
+    alloc size := end - from + 1
+    if length(g.ops) * size > 10000000 { return _groups_of_many(p, g, units, from, end, n) }
+    alloc ops := g.ops
+    alloc next := g.next
+    alloc more := g.more
+    alloc accepts := p.accepts
+    alloc width := p.width
+    alloc low := p.low
+    alloc places := list_repeat(-1, 2 * p.groups)
+    alloc been := bytes_repeat(0, length(ops) * size)
+    alloc stack := [g.entry, from]              # pairs: go on there, or -1 - PLACE and what was in it
+    loop length(stack) > 0 {
+        alloc i := list_pop(stack)
+        alloc at := list_pop(stack)
+        if at < 0 {
+            places[-1 - at] := i
             continue
         }
-        gen_arr[s] := gen_id
-        start_arr[s] := start_pos
-        alloc op := ops[s]
-        if op == _OP_JMP {
-            alloc t := out1[s]
-            if t >= 0 {
-                append(eps_stack, t)
+        loop true {
+            alloc op := ops[at]
+            if op == _SET {
+                if i == end { break }
+                alloc c := units[i]
+                if accepts[more[at] * width + (c < 256 ? low[c] : _kind_of(p, c))] == 0 { break }
+                i += 1
+            } elif op == _SPLIT {
+                alloc mark := at * size + i - from
+                if been[mark] != 0 { break }
+                been[mark] := 1
+                append(stack, more[at])
+                append(stack, i)
+            } elif op == _SAVE {
+                append(stack, -1 - more[at])
+                append(stack, places[more[at]])
+                places[more[at]] := i
+            } elif op == _ASSERT {
+                if not _holds(more[at], _beside(p, units, i - 1, n), _beside(p, units, i, n)) { break }
+            } else {
+                if i == end { return places }
+                break
             }
-        } elif op == _OP_SPLIT {
-            if out2[s] >= 0 {
-                append(eps_stack, out2[s])
+            at := next[at]
+        }
+    }
+    return places
+}
+
+# The same for a match that is so long that remembering every fork would take too much: all
+# ways at once, each with its places as a chain [PLACE, where, the one before].
+proc _groups_of_many(p, g, units, from, end, n) {
+    alloc seen := list_repeat(-1, length(g.ops))
+    alloc ways := [[g.entry, none]]
+    alloc best := none
+    for i in from..=end {
+        alloc kind := i == end ? p.end_kind : _kind(p, units[i])
+        alloc left := _beside(p, units, i - 1, n)
+        alloc right := _beside(p, units, i, n)
+        alloc after := []
+        alloc stack := []
+        for w in 1..=length(ways) { append(stack, ways[length(ways) - w]) }
+        loop length(stack) > 0 {
+            alloc [at, chain] := list_pop(stack)
+            if seen[at] == i { continue }
+            seen[at] := i
+            alloc op := g.ops[at]
+            if op == _SET {
+                if kind != p.end_kind and p.accepts[g.more[at] * p.width + kind] != 0 { append(after, [g.next[at], chain]) }
+            } elif op == _SPLIT {
+                append(stack, [g.more[at], chain])
+                append(stack, [g.next[at], chain])
+            } elif op == _SAVE {
+                append(stack, [g.next[at], [g.more[at], i, chain]])
+            } elif op == _ASSERT {
+                if _holds(g.more[at], left, right) { append(stack, [g.next[at], chain]) }
+            } elif i == end {
+                best := chain
+                break
             }
-            if out1[s] >= 0 {
-                append(eps_stack, out1[s])
-            }
-        } elif op == _OP_ANCHOR_START {
-            if at_pos == 0 and out1[s] >= 0 {
-                append(eps_stack, out1[s])
-            }
-        } elif op == _OP_ANCHOR_END {
-            if at_pos == text_len and out1[s] >= 0 {
-                append(eps_stack, out1[s])
-            }
+        }
+        ways := after
+    }
+    alloc places := list_repeat(-1, 2 * p.groups)
+    loop best != none {
+        if places[best[0]] < 0 { places[best[0]] := best[1] }
+        best := best[2]
+    }
+    return places
+}
+
+# --- Texts -----------------------------------------------------------------------
+
+proc _goes_on(raw, i, more) {
+    if i + more >= length(raw) { return false }
+    for k in 1..=more { if raw[i + k] & 0xC0 != 0x80 { return false } }
+    return true
+}
+
+# A text as the numbers of its characters: its bytes, if it has nothing but ASCII. Then
+# `at` is none, and else it says at which byte each character begins.
+proc _units(text: String): Dict {
+    alloc raw := string_bytes(text)
+    alloc n := length(raw)
+    alloc i := 0
+    loop i < n and raw[i] < 128 { i += 1 }
+    if i == n { return {raw: raw, units: raw, at: none, count: n} }
+    alloc units := []
+    alloc at := []
+    i := 0
+    loop i < n {
+        append(at, i)
+        alloc c := raw[i]
+        if c < 128 {
+            i += 1
+        } elif c & 0xE0 == 0xC0 and _goes_on(raw, i, 1) {
+            c := (c & 0x1F) << 6 | raw[i + 1] & 0x3F
+            i += 2
+        } elif c & 0xF0 == 0xE0 and _goes_on(raw, i, 2) {
+            c := (c & 0x0F) << 12 | (raw[i + 1] & 0x3F) << 6 | raw[i + 2] & 0x3F
+            i += 3
+        } elif c & 0xF8 == 0xF0 and _goes_on(raw, i, 3) {
+            c := (c & 0x07) << 18 | (raw[i + 1] & 0x3F) << 12 | (raw[i + 2] & 0x3F) << 6 | raw[i + 3] & 0x3F
+            i += 4
         } else {
-            append(state_list, s)
+            i += 1                              # no UTF-8: the byte as it is
         }
+        append(units, c)
     }
-    return none
+    append(at, n)
+    return {raw: raw, units: units, at: at, count: length(units)}
 }
 
-# Find the leftmost-longest match starting at or after `search_from` (code-point index).
-# Returns `none` or `[start, end]`. Runs in strictly O(N * M) time.
-proc _search_from(re, cps, n, search_from) {
-    alloc num_states := re.num_states
-    alloc ops := re.ops
-    alloc vals := re.vals
-    alloc out1 := re.out1
-    alloc out2 := re.out2
-    alloc cls_neg := re.cls_neg
-    alloc cls_ranges := re.cls_ranges
-    alloc start_state := re.start
-    alloc match_state := re.match_state
-
-    alloc curr_gen := list_repeat(0, num_states)
-    alloc curr_start := list_repeat(0, num_states)
-    alloc next_gen := list_repeat(0, num_states)
-    alloc next_start := list_repeat(0, num_states)
-    alloc curr_list := []
-    alloc next_list := []
-    alloc eps_stack := []
-
-    alloc gen := 1
-    alloc cur_g := gen
-    alloc best_start := -1
-    alloc best_end := -1
-    alloc pos := search_from
-
-    loop pos <= n {
-        if best_start == -1 {
-            _add_eps(start_state, pos, pos, n, curr_gen, curr_start, curr_list, cur_g, eps_stack, ops, out1, out2)
-        }
-
-        if curr_gen[match_state] == cur_g {
-            alloc ms := curr_start[match_state]
-            if best_start == -1 or ms < best_start or (ms == best_start and pos > best_end) {
-                best_start := ms
-                best_end := pos
-            }
-        }
-
-        if pos == n {
-            break
-        }
-
-        gen += 1
-        alloc nxt_g := gen
-        list_truncate(next_list, 0)
-        alloc ch := cps[pos]
-        alloc clen := length(curr_list)
-        alloc ci := 0
-        loop ci < clen {
-            alloc s := curr_list[ci]
-            alloc st := curr_start[s]
-            if best_start == -1 or st <= best_start {
-                alloc op := ops[s]
-                alloc ok := false
-                if op == _OP_CHAR {
-                    ok := (ch == vals[s])
-                } elif op == _OP_ANY {
-                    ok := (ch != 10)
-                } elif op == _OP_CLASS {
-                    ok := _match_class(ch, cls_neg[s], cls_ranges[s])
-                }
-                if ok {
-                    _add_eps(out1[s], st, pos + 1, n, next_gen, next_start, next_list, nxt_g, eps_stack, ops, out1, out2)
-                }
-            }
-            ci += 1
-        }
-
-        alloc tmp_g := curr_gen
-        curr_gen := next_gen
-        next_gen := tmp_g
-
-        alloc tmp_s := curr_start
-        curr_start := next_start
-        next_start := tmp_s
-
-        alloc tmp_l := curr_list
-        curr_list := next_list
-        next_list := tmp_l
-
-        cur_g := nxt_g
-
-        if best_start != -1 and length(curr_list) == 0 {
-            break
-        }
-
-        pos += 1
-    }
-
-    if best_start < 0 {
-        return none
-    }
-    return [best_start, best_end]
+proc _part(t, from, to) {
+    if from >= to { return "" }
+    return bytes_to_string(t.at == none ? t.raw[from:to] : t.raw[t.at[from]:t.at[to]])
 }
 
-# Return true if `pattern` (a string or compiled regex) matches anywhere in `text`.
+alloc _NO_GROUPS := []
+alloc _NO_NAMES := {}
+
+# The next match from `from` on, or none.
+proc _next(p, t, from) {
+    if p.forward == none {
+        p.forward := _machine(p, _program(p, p.tree, false, false, true), false)
+        p.backward := _machine(p, _program(p, p.tree, true, false, false), true)
+    }
+    alloc end := _forward(p, p.forward, t.units, from, t.count, false)
+    if end < 0 { return none }
+    return [_backward(p, p.backward, t.units, from, end, t.count), end]
+}
+
+proc _match(p, t, from, end) {
+    if p.groups == 0 { return {start: from, end: end, text: _part(t, from, end), groups: [], named: {}} }
+    alloc places := _groups(p, t.units, from, end, t.count)
+    alloc groups := []
+    for i in 0..p.groups { append(groups, places[2 * i + 1] < 0 ? none : _part(t, places[2 * i], places[2 * i + 1])) }
+    alloc named := {}
+    for name, i in p.names { named[name] := groups[i] }
+    return {start: from, end: end, text: _part(t, from, end), groups: groups, named: named}
+}
+
+# --- What programs call ----------------------------------------------------------
+
+# Read a pattern once, for one that is used many times. All procs here take what this gives
+# in place of a text. A ValueError if the pattern makes no sense.
+#
+#     alloc word := regex.compile("[a-z]+")
+#     regex.find(word, "12 apples").text                 # "apples"
+#     regex.compile("(a")                                # ValueError
+#
+# The options, each true or false:
+#
+# - `ignore_case`: small and capital letters are the same, as with `(?i)` in the pattern
+# - `lines`: `^` and `$` are the beginning and the end of each line, as with `(?m)`
+# - `dot_all`: `.` is any character, the end of a line too, as with `(?s)`
+#
+#     regex.is_match(regex.compile("^total", {ignore_case: true, lines: true}), "Sum\nTotal")      # true
+proc compile(pattern: String, options: Dict := {}): Dict {
+    for name in dict_keys(options) {
+        if name not in ["ignore_case", "lines", "dot_all"] { raise("ValueError", f"regex.compile: there is no option '{name}'") }
+    }
+    alloc r := {
+        pattern: _units(pattern).units, at: 0, sets: [], set_numbers: {}, groups: 0, names: {},
+        ignore_case: options.ignore_case ?? false, lines: options.lines ?? false, dot_all: options.dot_all ?? false
+    }
+    r.count := length(r.pattern)
+    alloc tree := _read_ways(r, 0)
+    if r.at < r.count { _wrong(r, "')' without '('") }
+    if _copies(tree) > _MAX_COUNT { raise("ValueError", f"regex.compile: repetitions inside each other come to more than {_MAX_COUNT}") }
+    alloc p := {
+        __omg_regex: true, pattern: pattern, tree: tree, groups: r.groups, names: r.names,
+        any_set: length(r.sets), forward: none, backward: none, whole: none, apart: none
+    }
+    append(r.sets, [0, _TOP])
+    _kinds(p, r.sets, _asks(tree))
+    return p
+}
+
+# How often one character of the pattern is written at most: 6 for `(a{2}b){3}`.
+proc _copies(node) {
+    alloc most := 1
+    match node[0] {
+        case "group" { return _copies(node[1]) }
+        case "cat", "alt" { for part in node[1] { most := list.max([most, _copies(part)]) } }
+        case "repeat" { return _copies(node[1]) * list.max([1, node[2], node[3]]) }
+    }
+    return most
+}
+
+# Are there `^`, `$` or `\b` in it?
+proc _asks(node) {
+    match node[0] {
+        case "assert" { return true }
+        case "group", "repeat" { return _asks(node[1]) }
+        case "cat", "alt" { for part in node[1] { if _asks(part) { return true } } }
+    }
+    return false
+}
+
+# Patterns that were given as texts, for programs that use the same one in a loop.
+alloc _read_before := {}
+
+proc _compiled(pattern) {
+    if type_of(pattern) == 4 {
+        if pattern in _read_before { return _read_before[pattern] }
+        if length(_read_before) >= 100 { _read_before := {} }
+        alloc p := compile(pattern)
+        _read_before[pattern] := p
+        return p
+    }
+    if type_of(pattern) == 6 and has_key(pattern, "__omg_regex") { return pattern }
+    raise("TypeError", "regex: expected a pattern, as a text or from regex.compile")
+}
+
+# Is there a place in the text where the pattern fits? With `^` and `$` around it the whole
+# text has to.
+#
+#     regex.is_match("\\d", "room 12")                   # true
+#     regex.is_match("^\\d+$", "room 12")                # false
 proc is_match(pattern: String | Dict, text: String): Bool {
-    alloc re := _ensure_compiled(pattern)
-    alloc dec := _decode_utf8(text)
-    return _search_from(re, dec.cps, dec.len, 0) != none
-}
-
-# Find the first (leftmost-longest) match of `pattern` in `text`.
-# Returns `none` if no match exists, or `{"start": i, "end": j, "text": text[i:j]}`
-# where `i` and `j` are Unicode code-point indices.
-proc find(pattern: String | Dict, text: String): Dict? {
-    alloc re := _ensure_compiled(pattern)
-    alloc dec := _decode_utf8(text)
-    alloc span := _search_from(re, dec.cps, dec.len, 0)
-    if span == none {
-        return none
+    alloc p := _compiled(pattern)
+    alloc t := _units(text)
+    if p.forward == none {
+        p.forward := _machine(p, _program(p, p.tree, false, false, true), false)
+        p.backward := _machine(p, _program(p, p.tree, true, false, false), true)
     }
-    alloc s := span[0]
-    alloc e := span[1]
-    alloc sub := bytes_to_string(dec.raw[dec.boffs[s]:dec.boffs[e]])
-    return {start: s, end: e, text: sub}
+    return _forward(p, p.forward, t.units, 0, t.count, true) >= 0
 }
 
-# Find all non-overlapping matches of `pattern` in `text`, returning a list of
-# match dicts `{"start": i, "end": j, "text": text[i:j]}`.
-# Zero-width matches advance the search position by 1 code point to prevent infinite loops.
-proc find_all(pattern: String | Dict, text: String): [Dict] {
-    alloc re := _ensure_compiled(pattern)
-    alloc dec := _decode_utf8(text)
-    alloc raw := dec.raw
-    alloc cps := dec.cps
-    alloc boffs := dec.boffs
-    alloc n := dec.len
+# The first place where the pattern fits, or none:
+#
+# - `text`: what is there
+# - `start`, `end`: where it begins, and where the text goes on behind it
+# - `groups`: what each pair of parentheses holds, or none for one that was not needed
+# - `named`: the same for those with a name, as a dict
+#
+#     alloc size := regex.find("(\\d+) ?(mm|cm)", "about 40 cm wide")
+#     size.start                                         # 6
+#     size.groups                                        # ["40", "cm"]
+#     regex.find("(?<hour>\\d+):(?<minute>\\d+)", "at 9:30").named       # {hour: "9", minute: "30"}
+#     regex.find("[0-9]+", "room")                       # none
+#
+# It looks from the place `from` on.
+#
+#     regex.find("[0-9]+", "room 12, floor 3", 7).text   # "3"
+proc find(pattern: String | Dict, text: String, from: Int := 0): Dict? {
+    alloc p := _compiled(pattern)
+    alloc t := _units(text)
+    if from < 0 or from > t.count { return none }
+    alloc span := _next(p, t, from)
+    return span == none ? none : _match(p, t, span[0], span[1])
+}
 
+# The match if the pattern fits the whole text, from its beginning to its end, or none.
+#
+#     regex.whole("(\\w+)@(\\w+\\.\\w+)", "ada@example.org").groups      # ["ada", "example.org"]
+#     regex.whole("\\d+", "12 apples")                   # none
+proc whole(pattern: String | Dict, text: String): Dict? {
+    alloc p := _compiled(pattern)
+    alloc t := _units(text)
+    if p.whole == none { p.whole := _machine(p, _program(p, p.tree, false, false, false), true) }
+    if _forward(p, p.whole, t.units, 0, t.count, false) != t.count { return none }
+    return _match(p, t, 0, t.count)
+}
+
+# All places where the pattern fits, one behind the other.
+#
+#     [m.text for m in regex.find_all("\\w+", "to be, or")]      # ["to", "be", "or"]
+#     [m.groups for m in regex.find_all("(\\w)=(\\d)", "a=1 b=2")]       # [["a", "1"], ["b", "2"]]
+proc find_all(pattern: String | Dict, text: String): [Dict] {
+    alloc p := _compiled(pattern)
+    alloc t := _units(text)
     alloc out := []
-    alloc pos := 0
-    loop pos <= n {
-        alloc span := _search_from(re, cps, n, pos)
-        if span == none {
-            break
-        }
-        alloc s := span[0]
-        alloc e := span[1]
-        alloc sub := bytes_to_string(raw[boffs[s]:boffs[e]])
-        append(out, {start: s, end: e, text: sub})
-        if e > s {
-            pos := e
-        } else {
-            pos := e + 1
-        }
+    alloc at := 0
+    loop at <= t.count {
+        alloc span := _next(p, t, at)
+        if span == none { break }
+        append(out, _match(p, t, span[0], span[1]))
+        at := span[1] > span[0] ? span[1] : span[1] + 1
     }
     return out
 }
 
-# Replace the first match of `pattern` in `text` with `repl`.
-# Returns `text` unchanged if no match is found.
-proc replace(pattern: String | Dict, text: String, repl: String): String {
-    alloc re := _ensure_compiled(pattern)
-    alloc dec := _decode_utf8(text)
-    alloc span := _search_from(re, dec.cps, dec.len, 0)
-    if span == none {
-        return text
-    }
-    alloc raw := dec.raw
-    alloc boffs := dec.boffs
-    alloc head := bytes_to_string(raw[0:boffs[span[0]]])
-    alloc tail := bytes_to_string(raw[boffs[span[1]]:boffs[dec.len]])
-    return head + repl + tail
-}
-
-# Replace all non-overlapping matches of `pattern` in `text` with `repl`.
-proc replace_all(pattern: String | Dict, text: String, repl: String): String {
-    alloc re := _ensure_compiled(pattern)
-    alloc dec := _decode_utf8(text)
-    alloc raw := dec.raw
-    alloc cps := dec.cps
-    alloc boffs := dec.boffs
-    alloc n := dec.len
-
+proc _replaced(pattern, text, by, most) {
+    alloc p := _compiled(pattern)
+    alloc t := _units(text)
     alloc parts := []
     alloc last := 0
-    alloc pos := 0
-    alloc matched_any := false
-
-    loop pos <= n {
-        alloc span := _search_from(re, cps, n, pos)
-        if span == none {
-            break
-        }
-        matched_any := true
-        alloc s := span[0]
-        alloc e := span[1]
-        append(parts, bytes_to_string(raw[boffs[last]:boffs[s]]))
-        append(parts, repl)
-        last := e
-        if e > s {
-            pos := e
-        } else {
-            pos := e + 1
-        }
+    alloc at := 0
+    loop at <= t.count and most != 0 {
+        alloc span := _next(p, t, at)
+        if span == none { break }
+        append(parts, _part(t, last, span[0]))
+        append(parts, type_of(by) == 4 ? by : f"{by(_match(p, t, span[0], span[1]))}")
+        last := span[1]
+        at := span[1] > span[0] ? span[1] : span[1] + 1
+        most -= 1
     }
-
-    if not matched_any {
-        return text
-    }
-    append(parts, bytes_to_string(raw[boffs[last]:boffs[n]]))
+    if length(parts) == 0 { return text }
+    append(parts, _part(t, last, t.count))
     return list_join(parts, "")
 }
 
-# Split `text` into a list of substrings separated by matches of `pattern`.
-proc split(pattern: String | Dict, text: String): [String] {
-    alloc re := _ensure_compiled(pattern)
-    alloc dec := _decode_utf8(text)
-    alloc raw := dec.raw
-    alloc cps := dec.cps
-    alloc boffs := dec.boffs
-    alloc n := dec.len
+# The text with `by` in the first place where the pattern fits.
+#
+#     regex.replace("\\s+", "a   b   c", " ")            # "a b   c"
+proc replace(pattern: String | Dict, text: String, by: String | Proc | Dict): String {
+    return _replaced(pattern, text, by, 1)
+}
 
+# The text with `by` in every place where the pattern fits. `by` is a text, or a proc that is
+# given the match, as from `find`, and gives the text.
+#
+#     regex.replace_all("\\s+", "a   b   c", " ")        # "a b c"
+#     regex.replace_all("\\d+", "2 cups, 3 eggs", proc(m) { return 2 * int(m.text) })       # "4 cups, 6 eggs"
+proc replace_all(pattern: String | Dict, text: String, by: String | Proc | Dict): String {
+    return _replaced(pattern, text, by, -1)
+}
+
+# The parts of the text between the places where the pattern fits. No more than `most` of these
+# places count, if it is given, and the last part has the rest.
+#
+#     regex.split("[,;]\\s*", "a, b;c")                  # ["a", "b", "c"]
+#     regex.split(":\\s*", "time: 9:30", 1)              # ["time", "9:30"]
+proc split(pattern: String | Dict, text: String, most: Int := -1): [String] {
+    alloc p := _compiled(pattern)
+    alloc t := _units(text)
     alloc out := []
     alloc last := 0
-    alloc pos := 0
-
-    loop pos <= n {
-        alloc span := _search_from(re, cps, n, pos)
-        if span == none {
-            break
-        }
-        alloc s := span[0]
-        alloc e := span[1]
-        append(out, bytes_to_string(raw[boffs[last]:boffs[s]]))
-        last := e
-        if e > s {
-            pos := e
-        } else {
-            pos := e + 1
-        }
+    alloc at := 0
+    loop at <= t.count and most != 0 {
+        alloc span := _next(p, t, at)
+        if span == none { break }
+        append(out, _part(t, last, span[0]))
+        last := span[1]
+        at := span[1] > span[0] ? span[1] : span[1] + 1
+        most -= 1
     }
-
-    append(out, bytes_to_string(raw[boffs[last]:boffs[n]]))
+    append(out, _part(t, last, t.count))
     return out
+}
+
+# A pattern that fits this text and nothing else: with a `\` before every sign that means
+# something.
+#
+#     regex.escape("1+1")                                # "1\\+1"
+proc escape(text: String): String {
+    alloc out := []
+    for c in str.chars(text) { append(out, c in "\\.+*?()|[]{}^$" ? "\\" + c : c) }
+    return list_join(out, "")
 }
