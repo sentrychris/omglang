@@ -51,6 +51,7 @@ br_build addresses tests/browser/addresses.omg
 br_build letters tests/browser/letters.omg
 br_build liar tests/browser/liar.omg
 br_build noise tests/browser/noise.omg
+br_build shelves tests/browser/shelves.omg
 
 section "Browser: its parts (tools/browser)"
 
@@ -895,6 +896,8 @@ load" "$(br_page --downloads "$BR_W/broken-off" --proxy 127.0.0.1:$BR_PORT http:
         "$(tr -d '\r' < tests/browser/want/js-indexed-wrong.txt)" "$(br_page tests/browser/pages/js/indexed-wrong.html)"
     assert_eq "... which key stands where, and what comes back, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-indexed-values.txt)" "$(br_page tests/browser/pages/js/indexed-values.html)"
+    assert_eq "... order and values when memory is collected at every chance, too" "$(cat tests/browser/want/js-indexed-{order,values}.txt | tr -d '\r')" \
+        "$(for br_part in order values; do br_page --collect-always tests/browser/pages/js/indexed-$br_part.html; done)"
     assert_eq "handlers in attributes and properties, their turn among listeners, signals, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-handlers.txt)" "$(br_page tests/browser/pages/js/handlers.html)"
     assert_eq "what a page hears of its style sheets, as in Chromium" \

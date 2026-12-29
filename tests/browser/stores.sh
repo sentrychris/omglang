@@ -2,15 +2,19 @@
 # browser is started again, and when somebody kills it. Part of tests/browser.sh: the browser is
 # built, and the server plays every site at $BR_PORT.
 
-BR_SHELF="$BR_W/shelves"
+BR_SHELF="$BR_W/stored"
 # `br_shelf OPTIONS... ADDRESS`: what the page says, with the folder of this test.
 br_shelf() { br_page --wait 20000 --proxy 127.0.0.1:$BR_PORT --profile "$BR_SHELF" "$@"; }
 BR_MADE=http://one.test/page/indexed-random.html
+
+br_built shelves
+assert_contains "rows, transactions that are undone, tapes that are spoiled and pages that say anything, by chance" ": 0 wrong" "$("$BR_W/shelves" "$BR_W/parts" 2>&1)"
 
 assert_eq "160 programs of transactions, cursors, ranges and upgrades by chance, on the disk, as in Chromium" \
     "$(tr -d '\r' < tests/browser/want/js-indexed-random.txt)" "$(br_shelf "$BR_MADE?keep=1")"
 assert_eq "... and what is left of them when the browser is started again, as in Chromium" \
     "$(tr -d '\r' < tests/browser/want/js-indexed-again.txt)" "$(br_shelf "$BR_MADE?again=1")"
+assert_eq "... 15 of them when memory is collected at every chance, too" "$(br_shelf "$BR_MADE?seed=1&count=15")" "$(br_shelf --collect-always "$BR_MADE?seed=1&count=15")"
 br_listed_shelf() { (cd "$BR_SHELF/databases" && find . -name '*.db' -exec cksum {} + | LC_ALL=C sort); }
 br_before=$(br_listed_shelf)
 assert_eq "with --private a page finds nothing of it, and leaves nothing" \
@@ -63,20 +67,33 @@ if [ -z "$OMG_WINDOWS" ]; then
     assert_eq "... and goes a month later" "" "$(cd "$BR_SHELF/databases" && find . -type d ! -name .)"
 fi
 
-# One goes on using a database while another one forgets everything
-br_shelf "$(br_site one.test "" 'const alive = setInterval(() => {}, 50), o = indexedDB.open("d", 1); o.onupgradeneeded = () => o.result.createObjectStore("s")
+# One goes on using a database while another one forgets everything, or while somebody kills the keeper
+br_open=$(br_site one.test "" 'const alive = setInterval(() => {}, 50), o = indexedDB.open("d", 1); o.onupgradeneeded = () => o.result.createObjectStore("s")
 o.onsuccess = () => { const d = o.result; console.log("open"); d.onclose = e => { console.log("close", e.target == d, e.bubbles); try { d.transaction("s") } catch (e) { console.log(e.name) }
-const q = indexedDB.open("d"); q.onupgradeneeded = e => console.log("upgradeneeded", e.oldVersion, e.newVersion); q.onsuccess = () => { console.log(q.result.version, q.result.objectStoreNames.length); clearInterval(alive) } } }')" > "$BR_W/closed" &
-br_pid=$!
-br_tries=0
-while [ $br_tries -lt 50 ] && [ -z "$(find "$BR_SHELF/databases" -name '*.db')" ]; do sleep 0.1; br_tries=$((br_tries + 1)); done
-br_shelf about:forget-everything > /dev/null
-wait $br_pid
+const q = indexedDB.open("d"); q.onupgradeneeded = e => console.log("upgradeneeded", e.oldVersion, e.newVersion); q.onsuccess = () => { console.log(q.result.version, q.result.objectStoreNames.length); clearInterval(alive) } } }')
+# `br_during COMMAND...`: what this page says when the command runs while it has its database open
+br_during() {
+    br_shelf "$br_open" > "$BR_W/closed" &
+    br_pid=$!
+    br_tries=0
+    while [ $br_tries -lt 50 ] && [ -z "$(find "$BR_SHELF/databases" -name '*.db')" ]; do sleep 0.1; br_tries=$((br_tries + 1)); done
+    sleep 0.3
+    "$@" > /dev/null
+    wait $br_pid
+    cat "$BR_W/closed"
+}
 assert_eq "to forget everything closes databases that are open, and leaves nothing of them" "open
 close true false
 InvalidStateError
 upgradeneeded 0 1
-1 0" "$(cat "$BR_W/closed")"
+1 0" "$(br_during br_shelf about:forget-everything)"
+if [ -z "$OMG_WINDOWS" ]; then
+    br_shelf about:forget-everything > /dev/null
+    assert_eq "when the keeper is killed they are closed too, another one comes, and all is there" "open
+close true false
+InvalidStateError
+1 1" "$(br_during pkill -9 -f -- "--databases $BR_SHELF/")"
+fi
 
 # `br_look`: what the last of the transactions left, and whether that is whole
 br_look() { br_shelf http://one.test/page/indexed-killed.html?look; }

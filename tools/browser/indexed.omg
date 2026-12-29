@@ -27,7 +27,7 @@
 #   tx       {no, conn, base, h, mode, sure: "strict" when it is to be on the disk, scope: {number of a store: true} or none for all, names,
 #            state: "waiting", "running", "sealed" (commit() was called), "committing", "aborting", "over",
 #            active: may scripts ask now?, jobs, change (shelf.begin), stores: {number: object}, failed, fault: why, open: the request of a change}
-#   job      {h: the request, run: what is to be done, said: what has come of it, keep: an object that run() needs}
+#   job      {h: the request, run: what is to be done, said: what has come of it, keep: an object that run() needs, or the new cursor}
 #            `said` is [true, proc that makes the result] or [false, name of an error, words]
 
 import "js/core.omg" as c
@@ -58,7 +58,7 @@ alloc CONNS := {}                    # number -> conn
 alloc TXS := []                      # those that are not over, in their order
 alloc FRESH := []                    # those that this piece of script has made
 alloc ASKED := {}                    # number -> who waits for an answer of the browser
-alloc EVENTS := []                   # what is to happen, each a proc
+alloc EVENTS := []                   # what is to happen, each [proc, the object that it is about: until then nobody else may hold it]
 alloc due := false                   # is there something to do now?
 alloc turn := 0                      # the number of the transaction that had the last turn
 
@@ -124,14 +124,14 @@ proc tell(verb, args) {
     return true
 }
 
-proc happens(f) {
-    append(EVENTS, f)
+proc happens(h, f) {
+    append(EVENTS, [f, h])
     due := true
 }
 
 # ... before all others.
-proc next_is(f) {
-    EVENTS := [f, *EVENTS]
+proc next_is(h, f) {
+    EVENTS := [[f, h], *EVENTS]
     due := true
 }
 
@@ -181,7 +181,8 @@ proc do_job(job) {
         X["caught"](e)
         job.said := [false, "UnknownError", "Internal error."]
     }
-    job.keep := 0
+    # (a new cursor has nobody else who holds it until its request is told)
+    if not is_role(job.keep, "cursor") { job.keep := 0 }
     job.run := none
 }
 
@@ -325,7 +326,7 @@ proc complete(tx) {
     send(tx.h, "complete", false, false, {}, "Event")
     if open != 0 {
         H[open][3].tx := 0
-        next_is(proc() { return tx.conn.state == "open" ? answer(open, tx.conn.h) : fails(open, "AbortError", "The connection was closed.") })
+        next_is(open, proc() { return tx.conn.state == "open" ? answer(open, tx.conn.h) : fails(open, "AbortError", "The connection was closed.") })
     }
 }
 
@@ -364,7 +365,7 @@ proc aborted(tx) {
         H[open][3].result := U
         tx.conn.state := "closing"
         closed(tx.conn, "quit")
-        next_is(proc() { return fails(open, "AbortError", "Version change transaction was aborted in upgradeneeded event handler.") })
+        next_is(open, proc() { return fails(open, "AbortError", "Version change transaction was aborted in upgradeneeded event handler.") })
     }
 }
 
@@ -1438,7 +1439,7 @@ proc hear(verb, args) {
         case "upgrade" { is_to_change(args) }
         case "change" {
             alloc [no, old, new] := args
-            happens(proc() {
+            happens(0, proc() {
                 if has_key(CONNS, f"{no}") and CONNS[f"{no}"].state == "open" { version_event(CONNS[f"{no}"].h, "versionchange", old, new) }
                 return tell("heard", [no])
             })
@@ -1448,14 +1449,14 @@ proc hear(verb, args) {
             if has_key(ASKED, f"{no}") {
                 alloc one := ASKED[f"{no}"]
                 one.blocked := true
-                happens(proc() { return version_event(one.h, "blocked", old, new) })
+                happens(one.h, proc() { return version_event(one.h, "blocked", old, new) })
             }
         }
         case "deleted" {
             alloc one := answered(args[0])
             if one != none {
                 if has_key(KEPT, one.name) { dict_delete(KEPT, one.name) }
-                happens(proc() {
+                happens(one.h, proc() {
                     H[one.h][3].ready := true
                     return version_event(one.h, "success", args[1], none)
                 })
@@ -1463,7 +1464,7 @@ proc hear(verb, args) {
         }
         case "failed" {
             alloc one := answered(args[0])
-            if one != none { happens(proc() { return fails(one.h, args[1], args[2]) }) }
+            if one != none { happens(one.h, proc() { return fails(one.h, args[1], args[2]) }) }
         }
         case "list" {
             alloc one := answered(args[0])
@@ -1504,13 +1505,13 @@ proc hear(verb, args) {
                 base.seq := args[1]
                 base.size := args[2]
                 base.left := args[3]
-                happens(proc() { return complete(one.tx) })
+                happens(one.tx.h, proc() { return complete(one.tx) })
             }
         }
         case "refused" {
             alloc one := answered(args[0])
             if one != none {
-                happens(proc() {
+                happens(one.tx.h, proc() {
                     abort(one.tx, D.exception(args[1], args[2]))
                     return none
                 })
@@ -1551,12 +1552,12 @@ proc is_open(args) {
     alloc base := base_from(one, version, seq, id, pieces, size, left)
     if base == none {
         tell("close", [no])
-        happens(proc() { return fails(one.h, "UnknownError", "Internal error opening backing store for indexedDB.open.") })
+        happens(one.h, proc() { return fails(one.h, "UnknownError", "Internal error opening backing store for indexedDB.open.") })
         return none
     }
     alloc conn := new_conn(no, base, version)
     if all { base.rights := "all" }
-    happens(proc() { return conn.state == "open" ? answer(one.h, conn.h) : fails(one.h, "AbortError", "The connection was closed.") })
+    happens(one.h, proc() { return conn.state == "open" ? answer(one.h, conn.h) : fails(one.h, "AbortError", "The connection was closed.") })
     return none
 }
 
@@ -1567,12 +1568,12 @@ proc is_to_change(args) {
     alloc base := base_from(one, old, seq, id, pieces, size, left)
     if base == none {
         tell("quit", [no])
-        happens(proc() { return fails(one.h, "UnknownError", "Internal error opening backing store for indexedDB.open.") })
+        happens(one.h, proc() { return fails(one.h, "UnknownError", "Internal error opening backing store for indexedDB.open.") })
         return none
     }
     alloc conn := new_conn(no, base, new)
     base.rights := "all"
-    happens(proc() {
+    happens(one.h, proc() {
         alloc tx := new_tx(conn, "versionchange", none, [], "default")
         conn.change := tx
         base.db.version := new
@@ -1618,7 +1619,7 @@ proc end_all(base) {
         alloc was := conn.state
         if was == "open" { conn.state := "closing" }
         closed(conn, "close")
-        if was == "open" { happens(proc() { return send(conn.h, "close", false, false, {}, "Event") }) }
+        if was == "open" { happens(conn.h, proc() { return send(conn.h, "close", false, false, {}, "Event") }) }
     }
     if has_key(KEPT, base.name) { dict_delete(KEPT, base.name) }
 }
@@ -1664,7 +1665,7 @@ proc step(ms) {
 
 proc next() {
     if length(EVENTS) > 0 {
-        alloc f := list_pop(EVENTS, 0)
+        alloc f := list_pop(EVENTS, 0)[0]
         f()
         promise.run_microtasks()
         return true
@@ -1712,6 +1713,7 @@ proc wait() {
 proc gc_roots() {
     alloc out := [FACTORY]
     for _, conn in CONNS { append(out, conn.h) }
+    for event in EVENTS { append(out, event[1]) }
     for _, one in ASKED { if one.what != "tx" { append(out, one.h) } }
     for tx in TXS {
         append(out, tx.h)

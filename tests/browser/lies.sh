@@ -76,7 +76,7 @@ assert_eq "a page that ends itself is loaded again for whoever asked for it, not
 GET one.test/say/x Referer=http://two.test/
 GET one.test/say/x Referer=http://two.test/" "$(curl -s -m 5 "$BR_AT/heard" 2>&1 | tr -d '\r')"
 assert_eq "what looks right but is anything at all does no harm" "said all of it said all of it said all of it" \
-    "$(echo $(for br_c in 1 2 3; do br_lies "http://one.test/say/x?h=$(br_quoted "Content-Type: text/html")&b=$(br_quoted "[[\"any\", $br_c, 1500]]")" | grep -m 1 "^said all"; done))"
+    "$(echo $(for br_c in 1 2 3; do br_lies "http://one.test/say/x?h=$(br_quoted "Content-Type: text/html")&b=$(br_quoted "[[\"any\", $br_c, 1500]]")" | grep -a -m 1 "^said all"; done))"   # (-a: some of it is nothing to read)
 
 if declare -F br_at_window > /dev/null; then
     printf '#!/bin/sh\nexec "%s" --profile "%s" --proxy 127.0.0.1:%s "$@"\n' "$BR_W/liar" "$BR_W/lying-kept" "$BR_PORT" > "$BR_W/lying"
