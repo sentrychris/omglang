@@ -450,6 +450,20 @@ made_twice() {
 for target in linux-x64 linux-arm64 macos-arm64 windows-x64; do
     made_twice "$target" "main-$target.exe" --build --target "$target"
 done
+# A conditional jump of ARM reaches a megabyte. The beginning of this one, what is outside of its procs, is
+# longer and has no other jump in it, behind which the compiler would find a place for a longer way.
+awk 'BEGIN {
+    print ";;;omg\nproc more(n) {\n    if n < 0 { return more(n + 2) }\n    return n + 1\n}\nalloc n := 0\nalloc all := []"
+    for (i = 0; i < 3000; i++) { s = "all := ["; for (k = 0; k < 30; k++) s = s "n * " k ", "; print s "more(n)]" }
+    print "emit f\"{length(all)} {all[29]} {all[30]}\"\nemit more(-1)"
+}' > "$TMPDIR_TEST/long.omg"
+for target in linux-arm64 macos-arm64; do
+    assert_eq "$target: a program that begins with more than a megabyte in one piece is built" "" \
+        "$("$OMG_NATIVE" --build "$TMPDIR_TEST/long.omg" "$TMPDIR_TEST/long-$target" --target "$target" 2>&1 | grep -v '^built: ')"
+    [ "$target" != "$default_target" ] ||
+        assert_eq "$target: and runs" "31 0 1
+2" "$("$TMPDIR_TEST/long-$target" 2>&1)"
+done
 made_twice "--compile" main.omgb --compile
 made_twice "--emit-c"  main.c    --emit-c
 made_twice "--emit-js" main.js   --emit-js
