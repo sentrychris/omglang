@@ -1016,19 +1016,24 @@ static const char *omg_win_part(unsigned long e) {
 }
 
 /* e is what GetLastError or WSAGetLastError says. */
+/* What the system says about an error of its own, in UTF-8. */
+static void omg_win_text(unsigned long e, char *text, int size) {
+    wchar_t wtext[256];
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, wtext, 256, NULL);
+    while (n > 0 && (wtext[n - 1] == L'\r' || wtext[n - 1] == L'\n' || wtext[n - 1] == L' ')) n--;
+    if (n == 256) n--;
+    wtext[n] = 0;
+    if (n == 0 || WideCharToMultiByte(CP_UTF8, 0, wtext, -1, text, size, NULL, NULL) <= 0) strcpy(text, "error");
+}
+
 OMG_NORETURN static void omg_fail_win(const char *group, unsigned long e, const char *fmt, ...) {
     char what[512], kind[64], text[512];
-    wchar_t wtext[256];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(what, sizeof(what), fmt, ap);
     va_end(ap);
     snprintf(kind, sizeof(kind), "%s%s", group, omg_win_part(e));
-    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, wtext, 256, NULL);
-    while (n > 0 && (wtext[n - 1] == L'\r' || wtext[n - 1] == L'\n' || wtext[n - 1] == L' ')) n--;
-    if (n == 256) n--;
-    wtext[n] = 0;
-    if (n == 0 || WideCharToMultiByte(CP_UTF8, 0, wtext, -1, text, (int)sizeof(text), NULL, NULL) <= 0) strcpy(text, "error");
+    omg_win_text(e, text, (int)sizeof(text));
     omg_panicf(kind, "%s: %s (os error %lu)", what, text, e);
 }
 #endif
@@ -12320,14 +12325,17 @@ static Value omg_builtin_ffi_open(Value path) {
     }
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(path.v.s->data);
-    if (!w) omg_panic("SystemError.NotFound", "ffi_open: invalid UTF-8 path");
+    if (!w) omg_panic("SystemError", "ffi_open: invalid UTF-8 path");
     void *load[2] = {w, NULL};
     omg_on_first(omg_load, load);
     HMODULE h = (HMODULE)load[1];
     DWORD err = h ? 0 : GetLastError();
     free(w);
     if (!h) {
-        omg_fail_win("SystemError", err, "ffi_open: cannot load '%s'", path.v.s->data);
+        /* Not NotFound: a library that this one needs may be what is missing. */
+        char text[512];
+        omg_win_text(err, text, (int)sizeof(text));
+        omg_panicf("SystemError", "ffi_open: cannot load '%s': %s (os error %lu)", path.v.s->data, text, err);
     }
     return omg_int((int64_t)(uintptr_t)h);
 #else
