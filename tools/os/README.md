@@ -243,6 +243,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/usb.omg`](kernel/usb.omg) | USB devices: the task `sys/usbd` finds them, also behind hubs, gives them an address, asks what they are, and notices when they are unplugged |
 | [`tools/os/kernel/usb_hid.omg`](kernel/usb_hid.omg) | USB keyboards (boot protocol, key repeat, Caps Lock light), mice and tablets, and the keys for volume, playing and the like on keyboards and headsets (from their report descriptors) |
 | [`tools/os/kernel/usb_disk.omg`](kernel/usb_disk.omg) | USB sticks and disks (bulk-only transport, SCSI commands): retries, starting over when the two sides disagree, giving up when it is silent, and being pulled out |
+| [`tools/os/kernel/usb_uas.omg`](kernel/usb_uas.omg) | [USB disks that take several commands at a time](#fast-usb-disks) (UASP), and going back to the older way when one gets into trouble |
 | [`tools/os/kernel/usb_net.omg`](kernel/usb_net.omg) | Network adapters on USB and phones that share their connection: which standard one follows (ECM, NCM or RNDIS), its transfers, news about its cable, and putting right what went wrong |
 | [`tools/os/kernel/usb_rndis.omg`](kernel/usb_rndis.omg) | The messages of RNDIS, which phones want to be set up with |
 | [`tools/os/kernel/usb_sound.omg`](kernel/usb_sound.omg) | Headsets, loudspeakers and adapters on USB (USB Audio 1.0 and 2.0): the way through a device, the best of its settings, its volume, and its own clock |
@@ -719,6 +720,16 @@ qemu-system-x86_64 -M q35 ... -device qemu-xhci,id=x,p2=4,p3=4 -device usb-hub3,
 ```
 
 What runs with every change is [`tests/os/usb_hub.omg`](../../tests/os/usb_hub.omg), where devices come and go between any two requests to a hub of either kind.
+
+#### Fast USB Disks
+
+SSDs in a case for USB 3 and newer adapters for disks usually know two ways to take their commands: one at a time, as every stick does (bulk only), and several at a time (UASP, "USB Attached SCSI"). OMG OS uses the second one when the disk and the controller can do it: it needs xHCI and a disk on USB 3. When a file is read or written, up to three commands of 64 KiB are on their way at once, so the disk does not wait for the next one.
+
+Some of these adapters are known not to do that well. So as soon as one does not answer, or answers something else, it is reset and gets one command at a time until it is plugged in again. The log says `the disk goes on without UASP`, and whoever reads a file has waited for 15 seconds at most. A device that is more than a disk, one with keys for example, is used the older way from the start, because the reset would hit all of it. A disk that has nothing but UASP begins anew with it instead, three times at most when hardly anything works in between.
+
+**Nobody has tried it with a real disk**, nor measured one. QEMU has a disk with nothing but UASP (`-device usb-uas,id=u -device scsi-hd,bus=u.0,drive=...`). There a large file is read in about 13 ms for each MiB, and in 14 ms from a stick; that says how much work it is for the processor, not how fast a disk is. [`tests/os/usb_uas.omg`](../../tests/os/usb_uas.omg) imitates disks with one way or both, which do their commands in any order, refuse, fall silent, stop, or are pulled out, and [`liar.omg`](../../tests/fixtures/os/liar.omg) is one with both ways for QEMU.
+
+Not there: UASP on USB 2, where such a disk gets one command at a time, and more than 128 KiB on the way at once, which is what the file systems ask for.
 
 #### USB Devices for Programs
 
