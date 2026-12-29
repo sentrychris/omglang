@@ -41,6 +41,7 @@ import "av1turn.omg" as turner
 import "av1smooth.omg" as smoother
 import "av1move.omg" as mover
 import "av1grain.omg" as grainer
+import "av1show.omg" as show
 
 alloc LARGEST := 1 << 26       # pixels that a picture may have; a Stream can be told another number, `largest`
 alloc largest := LARGEST
@@ -1123,43 +1124,76 @@ alloc edge_uv := bytes_repeat(0, 0)
 alloc edge_by := bytes_repeat(0, 0)         # steps for the filter of edges plus 64, four for a unit
 alloc cdefs := bytes_repeat(0, 0)           # for each square of 64 samples: which strengths, or 255
 alloc cdef_line := 0
-alloc units := [[], [], []]                 # what restores each part of the picture
+alloc units := [bytes_repeat(0, 0), bytes_repeat(0, 0), bytes_repeat(0, 0)]     # what restores each part of a plane, in 8 bytes
 alloc unit_cols := [0, 0, 0]
 alloc unit_rows := [0, 0, 0]
 
-alloc planes := [bytes_repeat(0, 0), bytes_repeat(0, 0), bytes_repeat(0, 0)]
+alloc planes := [bytes_repeat(0, 0), bytes_repeat(0, 0), bytes_repeat(0, 0)]      # as they are built
 alloc lines := [0, 0, 0]                    # bytes in a row of samples
+alloc finals := [bytes_repeat(0, 0), bytes_repeat(0, 0), bytes_repeat(0, 0)]      # as they are after the filters
+alloc final_lines := [0, 0, 0]
 
-alloc pic_slot := 0                         # where they are kept
+alloc pic_slot := 0                         # where they are kept: while they are built
+alloc final_slot := 0                       # and in the end. The same place if no filter needs both
 proc made(slot, wide, high) {
     alloc small := PLANES > 1 ? (wide >> SSX) * (high >> SSY) : 0
     return [mover.make(slot, 0, wide * high), mover.make(slot, 1, small), mover.make(slot, 2, small)]
+}
+
+# What is only needed until a picture is done: the book (see below), edge_y, edge_uv, edge_by, cdefs, units for each plane, and where
+# each band begins in the book. As many of these as there may be pictures on their way.
+alloc DESK := 9
+alloc desks := [bytes_repeat(0, 0) for i in 0..DESK]
+proc desk(i, size) {
+    alloc o := mover.number % (length(desks) // DESK) * DESK + i
+    if length(desks[o]) < size {
+        if mover.shared { mover.no_room() }
+        desks[o] := bytes_repeat(0, size)
+    }
+    return desks[o]
 }
 
 proc open_picture(h) {
     cols := int(h.cols)
     rows := int(h.rows)
     alloc n := cols * rows
-    info := bytes_repeat(0, n * 8)
-    mvs := bytes_repeat(0, n * 8)
-    parts := bytes_repeat(0, n)
-    edge_y := bytes_repeat(0, n)
-    edge_uv := bytes_repeat(0, n)
-    edge_by := bytes_repeat(64, h.edge_steps ? n * 4 : 0)
+    info := mover.make(final_slot, 3, n * 8)
+    mvs := mover.make(final_slot, 4, n * 8)
+    parts := mover.make(final_slot, 5, n)
+    edge_y := desk(1, n)
+    edge_uv := desk(2, n)
+    edge_by := desk(3, h.edge_steps ? n * 4 : 0)
     cdef_line := (cols + 31 >> 5) * 2
-    cdefs := bytes_repeat(255, cdef_line * (rows + 31 >> 5) * 2)
+    alloc places := cdef_line * (rows + 31 >> 5) * 2
+    cdefs := desk(4, places)
     alloc wide := (cols * 4 + 127 & ~127) * 2
     alloc high := rows * 4 + 127 & ~127
     lines := [wide, wide >> SSX, wide >> SSX]
     planes := made(pic_slot, wide, high)
+    if h.w != h.up_w {
+        wide := (int(h.up_w) + 7 >> 3) * 16
+        final_lines := [wide, wide >> SSX, wide >> SSX]
+    } else { final_lines := lines }
+    finals := made(final_slot, wide, high)
     for i in 0..PLANES {
         alloc size := h.restore_size[i]
         alloc w := i > 0 ? h.up_w + SSX >> SSX : h.up_w
         alloc t := i > 0 ? h.h + SSY >> SSY : h.h
         unit_cols[i] := w + (size >> 1) >= size * 2 ? (w + (size >> 1)) // size : 1
         unit_rows[i] := t + (size >> 1) >= size * 2 ? (t + (size >> 1)) // size : 1
-        units[i] := h.restore[i] > 0 ? [false for j in 0..unit_cols[i] * unit_rows[i]] : []
+        units[i] := desk(5 + i, unit_cols[i] * unit_rows[i] * 8)
+        if role != BUILDS { fill(units[i], 0, h.restore[i] > 0 ? unit_cols[i] * unit_rows[i] * 8 : 0, 0) }
     }
+    band_units := big_squares ? 32 : 16
+    bands := (rows + band_units - 1) // band_units
+    bands_done := 0
+    if role != ALONE { begin_together(h, n) }
+    if role != BUILDS {
+        fill(info, 0, n * 8, 0)
+        fill(cdefs, 0, places, 255)
+        if h.edge_steps { fill(edge_by, 0, n * 4, 64) }
+    }
+    if h.edge[0] + h.edge[1] > 0 and role != READS { smoother.prepare(h, BITS) }
     old_parts := false
     if h.parts and h.before != false {
         if h.before.cols == cols and h.before.rows == rows { old_parts := h.before.parts }
@@ -1200,6 +1234,7 @@ proc read_tile(h, row, col, from, to) {
     b_open(from, to)
     learning := not h.frozen
     levels := list_repeat(0, 40 * 40)       # a damaged picture may have left something there
+    alloc across := length(h.tile_x) - 1
     alloc n := cols + 32
     for i in 0..3 {
         up[i] := bytes_repeat(0, n)
@@ -1213,15 +1248,26 @@ proc read_tile(h, row, col, from, to) {
     alloc size := big_squares ? 32 : 16
     alloc r := ty0
     loop r < ty1 {
+        alloc band := r // size
+        if role == READS { put32(book_index, int((band * across + col) * 4), op) }
         for i in 0..3 { left[i] := bytes_repeat(0, 48) }
         left_same := bytes_repeat(0, 48)
         alloc c := tx0
         loop c < tx1 {
             steps_open := h.steps
-            open_square(r, c, size)
+            if role == ALONE { open_square(r, c, size) }
             if not h.intrabc { read_units(h, r, c, size) }
             split(h, r, c, big_squares ? 15 : 12)
+            if role == READS {              # no more blocks in this one
+                book[op] := 0
+                op += 1
+            }
             c += size
+        }
+        if role == READS { if col == across - 1 { crew.has_read(place_of(band + 1, 0)) } } elif across == 1 and band > 0 {
+            # all blocks that need the samples of the band above as they were are there
+            finish_band(h, band - 1)
+            bands_done := band
         }
         r += size
     }
@@ -1261,27 +1307,27 @@ proc read_units(h, r, c, size) {
         alloc x1 := ((c + size) * by + all - 1) // all
         if y1 > unit_rows[i] { y1 := unit_rows[i] }
         if x1 > unit_cols[i] { x1 := unit_cols[i] }
-        for y in y0..y1 { for x in x0..x1 { units[i][y * unit_cols[i] + x] := read_unit(i, h.restore[i]) } }
+        for y in y0..y1 { for x in x0..x1 { read_unit(i, h.restore[i], units[i], (y * unit_cols[i] + x) * 8) } }
     }
     return none
 }
-proc read_unit(i, kind) {                   # read_lr_unit: [1, six numbers] or [2, which strengths, two numbers]
+# Into eight bytes: 1 and six numbers, or 2, which strengths, and two numbers. 128 is added to each number. Nothing: 0.
+proc read_unit(i, kind, out, o) {           # read_lr_unit
     if kind == 1 { kind := bit(USE_WIENER) } elif kind == 2 { kind := bit(USE_SGR) * 2 } else { kind := few(RESTORE, 8) }
     if kind == 1 {
         alloc near := wiener_near[i]
-        alloc out := [1]
+        out[o] := 1
         for pass in 0..2 {
             for j in 0..3 {
-                if i > 0 and j == 0 {
-                    append(out, 0)
-                    continue
+                alloc v := 0
+                if i == 0 or j > 0 {
+                    v := near_coded([-5, -23, -17][j], [10, 8, 46][j] + 1, j + 1, near[pass * 3 + j])
+                    near[pass * 3 + j] := v
                 }
-                alloc v := near_coded([-5, -23, -17][j], [10, 8, 46][j] + 1, j + 1, near[pass * 3 + j])
-                near[pass * 3 + j] := v
-                append(out, v)
+                out[o + 1 + pass * 3 + j] := v + 128
             }
         }
-        return out
+        return none
     }
     if kind == 2 {
         alloc set := bits(4)
@@ -1295,10 +1341,12 @@ proc read_unit(i, kind) {                   # read_lr_unit: [1, six numbers] or 
                 v := v < low ? low : (v > high ? high : v)
             }
             near[j] := v
+            out[o + 2 + j] := v + 128
         }
-        return [2, set, near[0], near[1]]
+        out[o] := 2
+        out[o + 1] := set + 128
     }
-    return false
+    return none
 }
 
 # --- dividing a square into blocks -------------------------------------------------------------
@@ -1437,7 +1485,7 @@ alloc bright_x := 0                         # how far the bright samples of this
 alloc bright_y := 0
 alloc kinds := bytes_repeat(0, 32 * 32)     # of the transforms in this square
 
-proc block(h, r, c, size) {                 # decode_block
+proc place_block(r, c, size) {
     bsize := size
     brow := r
     bcol := c
@@ -1453,6 +1501,10 @@ proc block(h, r, c, size) {                 # decode_block
     coloured := PLANES > 1 and not (bh == 1 and SSY == 1 and r & 1 == 0) and not (bw == 1 and SSX == 1 and c & 1 == 0)
     have_up_uv := coloured and (SSY == 1 and bh == 1 ? r - 2 >= ty0 : have_up)
     have_left_uv := coloured and (SSX == 1 and bw == 1 ? c - 2 >= tx0 : have_left)
+    return none
+}
+proc block(h, r, c, size) {                 # decode_block
+    place_block(r, c, size)
     skipped := false
     skip_mode := false
     copied := false
@@ -1490,7 +1542,10 @@ proc block(h, r, c, size) {                 # decode_block
         }
     }
     write_down(h)
-    if moved { guess_moved(h) }
+    if role == READS {
+        note_block()
+        if skipped { return none }
+    } elif moved { guess_moved(h) }
     residual(h)
     return none
 }
@@ -1963,6 +2018,10 @@ proc tx_block(h, i, x, y, size) {
     alloc in_w := (cols >> sx) - x
     alloc in_h := (rows >> sy) - y
     if in_w <= 0 or in_h <= 0 { return none }
+    if role == READS {                      # somebody else builds it
+        note_numbers(h, i, x, y, size)
+        return none
+    }
     alloc lw := TWIDE[size]
     alloc lt := THIGH[size]
     alloc w := 1 << lw
@@ -1973,40 +2032,51 @@ proc tx_block(h, i, x, y, size) {
     alloc mask := big_squares ? 31 : 15
     alloc on := there[i]
     alloc cell := (((y << sy) & mask) >> sy) * 36 + (((x << sx) & mask) >> sx) + 37
-    if not moved {
-        alloc x0 := x - (bcol >> sx)
-        alloc y0 := y - (brow >> sy)
-        if i == 0 and listed > 0 { guesser.painted(p, o, line, w * 4, t * 4, colours_y, map_y, y0 * 256 + x0 * 4, 64) } elif i > 0 and listed_uv > 0 { guesser.painted(p, o, line, w * 4, t * 4, i == 1 ? colours_u : colours_v, map_uv, y0 * 256 + x0 * 4, 64) } else {
-            alloc by_bright := i > 0 and mode_uv == 13
-            alloc how := i == 0 ? mode : (by_bright ? 0 : mode_uv)
-            alloc n_up := 0
-            alloc n_side := 0
-            if y0 > 0 or (i == 0 ? have_up : have_up_uv) {
-                n_up := on[cell - 36 + w] == 1 ? w * 8 : w * 4
-                if n_up > in_w * 4 { n_up := in_w * 4 }
-            }
-            if x0 > 0 or (i == 0 ? have_left : have_left_uv) {
-                n_side := on[cell + t * 36 - 1] == 1 ? t * 8 : t * 4
-                if n_side > in_h * 4 { n_side := in_h * 4 }
-            }
-            guesser.alone(p, o, line, lw + 2, lt + 2, n_up, n_side, in_w * 4, in_h * 4, how, i == 0 ? turned : turned_uv, i == 0 ? filter : -1, how >= 1 and how <= 8 and film.intra_edge and smooth_near(i), film.intra_edge, BITS)
-            if by_bright {
-                alloc alpha := i == 1 ? alpha_u : alpha_v
-                if alpha != 0 { guesser.from_bright(p, o, line, planes[0], (y * 4 << sy) * lines[0] + (x * 8 << sx), lines[0], w * 4, t * 4, lw + lt + 4, sx, sy, (bright_x >> sx) - x * 4, (bright_y >> sy) - y * 4, alpha, BITS) }
-            }
-        }
-        if i == 0 {
-            bright_x := (x + w) * 4
-            bright_y := (y + t) * 4
-        }
-    }
+    if not moved { guess_still(i, x, y, lw, lt, in_w, in_h, on, cell) }
     if not skipped {
-        alloc kind := read_numbers(h, i, x, y, size)
+        alloc kind := role == BUILDS ? take_numbers() : read_numbers(h, i, x, y, size)
         if kind >= 0 { turner.add(p, o, line, lw + 2, lt + 2, kind, exact, BITS, sum_of, far_x, far_y) }
     }
     for j in 0..t { fill(on, cell + j * 36, w, 1) }
     alloc sizes := i == 0 ? edge_y : edge_uv
     if i < 2 { for j in 0..(t < in_h ? t : in_h) { fill(sizes, (y + j) * cols + x, w < in_w ? w : in_w, size) } }
+    return none
+}
+
+# Guess the samples of a transform from what is around it.
+proc guess_still(i, x, y, lw, lt, in_w, in_h, on, cell) {
+    alloc sx := i > 0 ? SSX : 0
+    alloc sy := i > 0 ? SSY : 0
+    alloc w := 1 << lw
+    alloc t := 1 << lt
+    alloc p := planes[i]
+    alloc line := lines[i]
+    alloc o := y * 4 * line + x * 8
+    alloc x0 := x - (bcol >> sx)
+    alloc y0 := y - (brow >> sy)
+    if i == 0 and listed > 0 { guesser.painted(p, o, line, w * 4, t * 4, colours_y, map_y, y0 * 256 + x0 * 4, 64) } elif i > 0 and listed_uv > 0 { guesser.painted(p, o, line, w * 4, t * 4, i == 1 ? colours_u : colours_v, map_uv, y0 * 256 + x0 * 4, 64) } else {
+        alloc by_bright := i > 0 and mode_uv == 13
+        alloc how := i == 0 ? mode : (by_bright ? 0 : mode_uv)
+        alloc n_up := 0
+        alloc n_side := 0
+        if y0 > 0 or (i == 0 ? have_up : have_up_uv) {
+            n_up := on[cell - 36 + w] == 1 ? w * 8 : w * 4
+            if n_up > in_w * 4 { n_up := in_w * 4 }
+        }
+        if x0 > 0 or (i == 0 ? have_left : have_left_uv) {
+            n_side := on[cell + t * 36 - 1] == 1 ? t * 8 : t * 4
+            if n_side > in_h * 4 { n_side := in_h * 4 }
+        }
+        guesser.alone(p, o, line, lw + 2, lt + 2, n_up, n_side, in_w * 4, in_h * 4, how, i == 0 ? turned : turned_uv, i == 0 ? filter : -1, how >= 1 and how <= 8 and film.intra_edge and smooth_near(i), film.intra_edge, BITS)
+        if by_bright {
+            alloc alpha := i == 1 ? alpha_u : alpha_v
+            if alpha != 0 { guesser.from_bright(p, o, line, planes[0], (y * 4 << sy) * lines[0] + (x * 8 << sx), lines[0], w * 4, t * 4, lw + lt + 4, sx, sy, (bright_x >> sx) - x * 4, (bright_y >> sy) - y * 4, alpha, BITS) }
+        }
+    }
+    if i == 0 {
+        bright_x := (x + w) * 4
+        bright_y := (y + t) * 4
+    }
     return none
 }
 
@@ -2104,7 +2174,8 @@ proc tx_set(small, longer, few_only) {      # get_tx_set
 alloc sum_of := 0                           # of the numbers of a transform, without their signs
 alloc far_x := 0                            # the last column and row with one that is not 0
 alloc far_y := 0
-# Read the numbers of a transform into turner.co, multiplied with their steps. Gives its kind, or -1 if they are all 0.
+# Read the numbers of a transform into turner.co, multiplied with their steps, or into the book, if another copy of the program is
+# to use them. Gives its kind, or -1 if they are all 0.
 proc read_numbers(h, i, x, y, size) {       # coeffs, and the first part of reconstruct
     alloc lw := TWIDE[size]
     alloc lt := THIGH[size]
@@ -2270,7 +2341,7 @@ proc read_numbers(h, i, x, y, size) {       # coeffs, and the first part of reco
         if by != false { q := q * by[pos] + 16 >> 5 }
         v := (v * q & 0xFFFFFF) >> less
         if v > most { v := below ? most + 1 : most }
-        turner.co[pos] := below ? 0 - v : v
+        if role == READS { put32(book, op, pos | ((below ? 0 - v : v) & 0x3FFFFF) << 10) op += 4 } else { turner.co[pos] := below ? 0 - v : v }
         sum_of += v
         if pos >> sw > far_y { far_y := pos >> sw }
         if pos & cw > far_x { far_x := pos & cw }
@@ -2359,7 +2430,7 @@ proc open_field(h) {                        # motion_field_estimation, and what 
         later_one[i + 1] := d < 0
         turns[i + 1] := h.moves[i + 1] > TRANSLATION ? mover.sheared(h.move[i + 1]) : false
     }
-    if not h.ref_mvs { return none }
+    if not h.ref_mvs or role == BUILDS { return none }
     field := bytes_repeat(0, (rows >> 1) * (cols >> 1) * 8)
     if slots[h.refs[0]].hints[7] != hints[4] { project(h, 1, -1) }
     alloc more := 1
@@ -3279,6 +3350,7 @@ proc guess_from(h, i, x, y, w, t, sx, sy, o) {      # predict_inter, with the ve
         }
         if m != false {
             alloc from := slots[h.refs[ref - 1]]
+            if role == BUILDS { need_warped(from, m, x, y, w, t, sx, sy) }
             mover.warp(k, int(from.slot), i, int(from.lines[i]), (from.up_w + sx >> sx) - 1, (from.h + sy >> sy) - 1, m, x, y, w, t, sx, sy, BITS, not two)
         } else { fetch_for(h, k, i, x, y, w, t, sx, sy, ref, vector_at(o + k * 4), int(info[o + 5]), not two) }
     }
@@ -3303,6 +3375,7 @@ proc by_itself(h, i, x, y, w, t, sx, sy, o) {
     alloc ref := int(info[o + 2])
     if (right_of(v) << 1 >> sx | down_of(v) << 1 >> sy) & 15 != 0 or motion == 2 or is_scaled(h, ref) or (mode == 15 or mode == 23) and turns[ref] != false { return false }
     alloc from := slots[h.refs[ref - 1]]
+    if role == BUILDS { need(from, y + (down_of(v) * 2 >> sy + 4) + t << sy) }
     return mover.copied(int(from.slot), i, int(from.lines[i]), x + (right_of(v) * 2 >> sx + 4), y + (down_of(v) * 2 >> sy + 4), w, t, (from.up_w + sx >> sx) - 1, (from.h + sy >> sy) - 1, planes[i], y * lines[i] + x * 2, lines[i])
 }
 proc fetch_for(h, k, i, x, y, w, t, sx, sy, ref, v, between, only) {
@@ -3313,6 +3386,7 @@ proc fetch_for(h, k, i, x, y, w, t, sx, sy, ref, v, between, only) {
     alloc from := slots[h.refs[ref - 1]]
     alloc by_x := ((from.up_w << 14) + (h.w >> 1)) // h.w
     alloc by_y := ((from.h << 14) + (h.h >> 1)) // h.h
+    if role == BUILDS { need(from, (mover.start(y, down_of(v), sy, by_y) + (t - 1) * (by_y + 8 >> 4) >> 10) + 5 << sy) }
     mover.fetch(k, int(from.slot), i, int(from.lines[i]), (from.up_w + sx >> sx) - 1, (from.h + sy >> sy) - 1, mover.start(x, right_of(v), sx, by_x), mover.start(y, down_of(v), sy, by_y), by_x + 8 >> 4, by_y + 8 >> 4, w, t, between, BITS, only)
     return none
 }
@@ -3438,6 +3512,9 @@ class Shown { proc init() { self.planes := [] } }
 class Stream {
     proc init() {
         self.largest := LARGEST
+        self.show_to := -1                  # the room in av1show.omg for the picture that comes next
+        self.showing := -1                  # the place of the picture that will be given back
+        self.kept := false
         self.film := false
         self.slots := [false, false, false, false, false, false, false, false]
         self.kept_places := []              # of pictures that may still be needed
@@ -3459,6 +3536,7 @@ class Stream {
         slots := self.slots
         largest := int(self.largest)
         self.head := false                  # all of a picture comes in one packet
+        self.showing := -1
         self.tidy()
         alloc shown := false
         alloc o := from
@@ -3531,13 +3609,29 @@ class Stream {
         return self.tiles(to)
     }
     proc begin(h) {
+        self.tidy()
         self.head := h
         self.next := 0
-        pic_slot := mover.take()
-        append(self.kept_places, pic_slot)
+        mover.next_picture()
+        if role == READS { crew.may_begin(mover.number) }
+        final_slot := mover.take()
+        append(self.kept_places, final_slot)
+        pic_slot := final_slot
+        if h.cdef or h.restores or h.w != h.up_w {          # one place to build it, and one for what the filters make of it
+            pic_slot := mover.take()
+            append(working, pic_slot)
+        }
+        shower := false
+        if h.shown and role != READS { shower := self.to_show(h.up_w, h.h, h.up_w == h.w ? (h.cols * 4 + 127 & ~127) : h.up_w + 7 & ~7, h.grain) }
         open_picture(h)
-        if h.before == false { self.chances := first_chances(h.base) } else { self.chances := h.before.chances }
+        self.chances := h.before == false ? (role == BUILDS ? false : first_chances(h.base)) : h.before.chances
         return none
+    }
+    # For a player: its rows go to a room as soon as they are done.
+    proc to_show(w, h, line, grain) {
+        if self.show_to < 0 or SSX != 1 or SSY != 1 { return false }
+        alloc make := show.Shown
+        return make(self.show_to, line, w, h, BITS - 8, PLANES == 1, grain, film.matrix == 0)
     }
     proc tiles(to) {                        # tile_group_obu
         alloc h := self.head
@@ -3560,9 +3654,11 @@ class Stream {
                 o += h.tile_size
             }
             if size > to - o { fail("a part of the picture is missing") }
-            chances := bytes_slice_of(self.chances)
-            read_tile(h, self.next // across, self.next % across, o, o + size)
-            if self.next == h.tile_learn and h.learned { self.kept := rested(chances) }
+            if role != BUILDS {
+                chances := bytes_slice_of(self.chances)
+                read_tile(h, self.next // across, self.next % across, o, o + size)
+                if self.next == h.tile_learn and h.learned { self.kept := rested(chances) }
+            }
             o += size
             self.next += 1
         }
@@ -3571,20 +3667,29 @@ class Stream {
     }
     proc finish(h) {                        # decode_frame_wrapup
         self.head := false
+        if role == BUILDS { build(h) } elif role == ALONE { for band in bands_done..bands { finish_band(h, band) } }
         alloc pic := Picture(h)
         pic.info := info
         pic.mvs := mvs
-        pic.parts := h.parts and not h.part_map ? (old_parts == false ? bytes_repeat(0, cols * rows) : old_parts) : parts
+        pic.parts := parts
+        if h.parts and not h.part_map and role != BUILDS {      # they stay what they were
+            alloc n := cols * rows
+            alloc kept := mover.make(final_slot, 6, n)
+            if old_parts == false { fill(kept, 0, n, 0) } else { bytes_copy(old_parts, 0, kept, 0, n) }
+            pic.parts := kept
+        }
         pic.chances := h.learned ? self.kept : self.chances
-        filtered(h)
-        list_pop(self.kept_places)
-        append(self.kept_places, pic_slot)
+        for s in working { mover.give_back(s) }
         working := []
-        pic.slot := pic_slot
-        pic.planes := [planes[0], planes[1], planes[2]]     # others may do what they want with these lists
-        pic.lines := [lines[0], lines[1], lines[2]]
+        pic.slot := final_slot
+        pic.planes := [finals[0], finals[1], finals[2]]     # others may do what they want with these lists
+        pic.lines := [final_lines[0], final_lines[1], final_lines[2]]
+        pic.bands := bands
+        pic.band_units := band_units
         for i in 0..8 { if h.refresh >> i & 1 == 1 { self.slots[i] := pic } }
-        return h.shown ? self.grained(pic) : false
+        if not h.shown { return false }
+        self.showing := final_slot
+        return self.grained(pic)
     }
     # The places of pictures that nothing refers to any more are free for new ones. What was shown last is among them
     # until the next packet comes.
@@ -3593,7 +3698,7 @@ class Stream {
         working := []
         alloc kept := []
         for s in self.kept_places {
-            alloc needed := self.head != false and s == pic_slot
+            alloc needed := s == self.showing
             for pic in self.slots { if pic != false { if pic.slot == s { needed := true } } }
             if needed { append(kept, s) } else { mover.give_back(s) }
         }
@@ -3602,15 +3707,18 @@ class Stream {
     }
     proc close() {                          # the film is over
         self.head := false
+        self.showing := -1
         self.slots := [false, false, false, false, false, false, false, false]
         self.tidy()
         return none
     }
     # What is to be shown of a picture: with the grain that the film says it had.
     proc grained(pic) {
-        if pic.grain == false { return pic }
+        if pic.grain == false or self.show_to >= 0 { return pic }
+        grainer.prepare(pic.grain, pic.up_w, pic.h, SSX, SSY, BITS, PLANES, film.matrix == 0)
         alloc out := copy_of(pic)
-        out.planes := grainer.over(pic.planes, pic.lines, pic.up_w, pic.h, SSX, SSY, pic.grain, BITS, PLANES, film.matrix == 0)
+        out.planes := [bytes_slice_of(p) for p in pic.planes]
+        for i in 0..PLANES { if grainer.changes(i) { for y in 0..(i > 0 ? pic.h + SSY >> SSY : pic.h) { grainer.row_over(i, y, out.planes[i], y * pic.lines[i], pic.planes[0], pic.lines[0]) } } }
         return out
     }
     proc show(i) {
@@ -3618,6 +3726,19 @@ class Stream {
         if pic == false { fail("a picture that it needs is missing") }
         if pic.bits != BITS or pic.ssx != SSX or pic.ssy != SSY or pic.mono != film.mono { fail("a picture that it needs has other samples") }
         if pic.kind == 0 { for j in 0..8 { self.slots[j] := pic } }
+        self.showing := pic.slot
+        if self.show_to >= 0 and role != READS {
+            shower := self.to_show(pic.up_w, pic.h, pic.lines[0] // 2, pic.grain)
+            if shower != false {
+                alloc high := pic.band_units * 4
+                for band in 0..pic.bands {
+                    if role == BUILDS and band % crew_size != me { continue }
+                    alloc to := band == pic.bands - 1 ? pic.h : (band + 1) * high
+                    if role == BUILDS { need(pic, to) }
+                    shower.rows(pic.slot, pic.lines[0], pic.lines[1], band * high, to)
+                }
+            }
+        }
         return self.grained(pic)
     }
     # What is to be known of the picture that was given last.
@@ -3631,65 +3752,418 @@ proc bytes_slice_of(p) {
     bytes_copy(p, 0, out, 0, length(p))
     return out
 }
-alloc working := []                         # places that the filters have taken: if one fails they are given back later
-proc another() {
-    alloc slot := mover.take()
-    append(working, slot)
-    return slot
+alloc working := []                         # places where pictures are built: if one fails they are given back later
+alloc shower := false                       # takes the rows that are done, for a player
+
+# --- the filters ------------------------------------------------------------------------------------------
+#
+# A picture is filtered in bands, as high as its squares: 64 or 128 rows. When the blocks of the next one are there too,
+# nothing needs the samples of a band as they were any more. After the filter of edges all is as it stays but for the
+# last six rows, which the edges of the next band change again. The others look at most two rows further, so what they make of
+# this band ends eight rows above its end, and begins eight rows above it. That is also where the film divides the picture for the
+# last filter.
+
+alloc band_units := 16                      # how high a band is, in units
+alloc bands := 0
+alloc bands_done := 0
+# A few rows of each plane, between two filters.
+alloc strips := [bytes_repeat(0, 0) for i in 0..9]
+proc strip(which, i, size) {
+    if length(strips[which * 3 + i]) < size { strips[which * 3 + i] := bytes_repeat(0, size) }
+    return strips[which * 3 + i]
 }
-# The four filters, one after the other. Those that need to know what was there before write to another place.
-proc filtered(h) {
-    if h.edge[0] + h.edge[1] > 0 {
-        smoother.prepare(h, BITS)
-        for i in 0..PLANES { smoother.edges(h, planes[i], lines[i], i, i > 0 ? SSX : 0, i > 0 ? SSY : 0, BITS, info, parts, i == 0 ? edge_y : edge_uv, edge_by) }
+alloc CLEAN := 0                            # without what rings
+alloc SPREAD := 1                           # as wide as the picture is
+alloc AS_BEFORE := 2                         # that, but as it was before CDEF
+
+proc finish_band(h, band) {
+    alloc high := band_units * 4
+    alloc last := band == bands - 1
+    alloc end := last ? rows * 4 : (band + 1) * high
+    if role == BUILDS and band > 0 { crew.wait(EDGES, who_ends(band - 1), place_of(band - 1, 0)) }
+    if h.edge[0] + h.edge[1] > 0 { for i in 0..PLANES { smoother.edges(h, planes[i], lines[i], i, i > 0 ? SSX : 0, i > 0 ? SSY : 0, BITS, info, parts, i == 0 ? edge_y : edge_uv, edge_by, band * band_units, end >> 2) } }
+    if role == BUILDS { crew.tell(EDGES, place_of(band, 0)) }
+    alloc y0 := band == 0 ? 0 : band * high - 8
+    alloc y1 := last ? end : end - 8
+    if final_slot != pic_slot { filter_rows(h, int(y0), int(y1)) }
+    if shower != false { shower.rows(final_slot, int(final_lines[0]), int(final_lines[1]), y0, y1) }
+    if role == BUILDS { crew.tell(FINAL, place_of(band, 0)) }
+    return none
+}
+proc filter_rows(h, y0, y1) {
+    alloc spread := h.w != h.up_w
+    alloc now := planes                     # what the next filter reads,
+    alloc less := [0, 0, 0]                 # and how many bytes later that begins than the plane
+    if h.cdef {
+        alloc to := finals
+        if h.restores or spread {
+            to := [strip(CLEAN, i, (band_units * 4 + 8) * lines[i]) for i in 0..3]
+            less := [(i > 0 ? y0 >> SSY : y0) * lines[i] for i in 0..3]
+        }
+        for i in 0..PLANES {
+            alloc sy := i > 0 ? SSY : 0
+            alloc o := (y0 >> sy) * lines[i]
+            bytes_copy(planes[i], o, to[i], o - less[i], (y1 >> sy) * lines[i] - o)
+        }
+        smoother.rings(h, to, less, planes, lines, PLANES, SSX, SSY, BITS, info, cdefs, cdef_line, y0 >> 2, y1 >> 2)
+        now := to
     }
     alloc before := planes                  # what CDEF had to work with
-    alloc spare := []                       # places to be given back
-    if h.cdef {
-        alloc to := another()
-        alloc after := [mover.make(to, i, length(before[i])) for i in 0..3]
-        for i in 0..PLANES { bytes_copy(before[i], 0, after[i], 0, length(before[i])) }
-        smoother.rings(h, after, before, lines, PLANES, SSX, SSY, BITS, info, cdefs, cdef_line)
-        append(spare, pic_slot)
-        pic_slot := to
-        planes := after
-    }
-    if h.w != h.up_w {
-        alloc wide := (int(h.up_w) + 7 >> 3) * 16
-        alloc high := int(h.h) + 7 & ~7
-        alloc to := another()
-        alloc spread := made(to, wide, high)
-        for i in 0..PLANES { widen(h, spread[i], planes[i], i, wide, high) }
-        if h.cdef and h.restores {
-            alloc other := another()
-            alloc old := made(other, wide, high)
-            for i in 0..PLANES { widen(h, old[i], before[i], i, wide, high) }
-            before := old
-            append(spare, other)
-        } else { before := spread }
-        append(spare, pic_slot)
-        pic_slot := to
-        planes := spread
-        lines := [wide, wide >> SSX, wide >> SSX]
-    }
-    if h.restores {
-        alloc to := another()
-        alloc after := [mover.make(to, i, length(planes[i])) for i in 0..3]
-        for i in 0..PLANES {
-            alloc sx := i > 0 ? SSX : 0
-            alloc sy := i > 0 ? SSY : 0
-            if h.restore[i] == 0 { bytes_copy(planes[i], 0, after[i], 0, length(planes[i])) } else { smoother.restored(after[i], planes[i], before[i], lines[i], h.up_w + sx >> sx, h.h + sy >> sy, sy, units[i], unit_cols[i], unit_rows[i], h.restore_size[i], BITS) }
+    alloc less_before := [0, 0, 0]
+    if spread {
+        alloc to := finals
+        alloc less_to := [0, 0, 0]
+        if h.restores {
+            to := [strip(SPREAD, i, (band_units * 4 + 8) * final_lines[i]) for i in 0..3]
+            before := [strip(AS_BEFORE, i, (band_units * 4 + 12) * final_lines[i]) for i in 0..3]
         }
-        append(spare, pic_slot)
-        pic_slot := to
-        planes := after
+        for i in 0..PLANES {
+            alloc sy := i > 0 ? SSY : 0
+            alloc from := y0 >> sy
+            alloc end := smoother.least(y1 >> sy, h.h + sy >> sy)
+            if h.restores {
+                alloc top := from < 2 ? 0 : from - 2
+                less_to[i] := from * final_lines[i]
+                less_before[i] := top * final_lines[i]
+                widen(h, before[i], less_before[i], planes[i], 0, i, top, smoother.least(end + 2, h.h + sy >> sy))
+            }
+            widen(h, to[i], less_to[i], now[i], less[i], i, from, end)
+        }
+        now := to
+        less := less_to
     }
-    for s in spare { mover.give_back(s) }
+    if not h.restores { return none }
+    for i in 0..PLANES {
+        alloc sx := i > 0 ? SSX : 0
+        alloc sy := i > 0 ? SSY : 0
+        alloc end := smoother.least(y1 >> sy, h.h + sy >> sy)
+        alloc line := int(final_lines[i])
+        if h.restore[i] == 0 {
+            alloc o := (y0 >> sy) * line
+            if end * line > o { bytes_copy(now[i], o - less[i], finals[i], o, end * line - o) }
+        } else { smoother.restored(finals[i], now[i], int(less[i]), before[i], int(less_before[i]), line, int(h.up_w + sx >> sx), int(h.h + sy >> sy), y0 >> sy, int(end), sy, units[i], int(unit_cols[i]), int(unit_rows[i]), int(h.restore_size[i]), BITS) }
+    }
     return none
 }
-proc widen(h, to, p, i, wide, high) {
+proc widen(h, to, less_to, p, less, i, from, end) {
     alloc sx := i > 0 ? SSX : 0
-    alloc sy := i > 0 ? SSY : 0
-    smoother.widened(to, p, lines[i], h.w + sx >> sx, (h.cols >> sx) * 4, h.up_w + sx >> sx, h.h + sy >> sy, wide >> sx, high >> sy, BITS)
+    smoother.widened(to, less_to, p, less, lines[i], h.w + sx >> sx, (h.cols >> sx) * 4, h.up_w + sx >> sx, from, end, final_lines[i], BITS)
     return none
+}
+
+# --- several copies of the program ----------------------------------------------------------------------------
+#
+# A film can be decoded by several copies of the program (av1team.omg). One of them reads the bits, as the chances of each
+# picture come from the one before it: so it cannot be done by two. The others build the pictures. They all have the
+# same packets, read the same heads, and keep the same books about places and pictures. What the one who reads writes down
+# about the blocks is seen by all, and what it does not write down for itself comes into a book: for each block what only
+# its samples depend on, and the numbers of its transforms.
+#
+# The bands of a picture go to the builders in turn. Each is built two squares behind the one above it, as its blocks are
+# guessed from what is above them and on the right of that. Whoever has built a band filters the one above. Pictures
+# are begun while the ones before are not done: a block waits until the rows are there that it is guessed from.
+
+alloc ALONE := 0
+alloc READS := 1
+alloc BUILDS := 2
+alloc role := ALONE
+alloc crew := false                         # talks to the others: a Builder or a Reader in av1team.omg
+alloc crew_size := 1                        # how many build
+alloc me := 0                               # which one of them this is
+alloc first_builder := 0                    # who has the first band of this picture
+alloc book := bytes_repeat(0, 0)
+alloc book_index := bytes_repeat(0, 0)      # where each band begins in it, for each column of tiles
+alloc op := 0                               # the next byte
+
+# What the builders tell each other: how far the blocks of a band are, that its edges are done, that it stays as it is.
+alloc SQUARES := 0
+alloc EDGES := 1
+alloc FINAL := 2
+# How far somebody is, as a number that only grows: the picture, the band, and how many squares of it.
+proc place_of(band, squares) { return mover.number << 32 | band << 12 | squares }
+alloc ALL_BANDS := 0xFFFFFFFF
+
+proc who_builds(band) { return (first_builder + band) % crew_size }
+proc who_ends(band) { return who_builds(band + 1 < bands ? band + 1 : band) }
+
+# For each place: which picture is there, how high its bands are and how many, who has the first, how many of them are known to be
+# done, and how many rows that is.
+alloc made_number := list_repeat(0, 256)
+alloc made_high := list_repeat(0, 256)
+alloc made_bands := list_repeat(0, 256)
+alloc made_first := list_repeat(0, 256)
+alloc made_done := list_repeat(0, 256)
+alloc made_rows := list_repeat(0, 256)
+
+proc begin_together(h, n) {
+    book := desk(0, 0)
+    book_index := desk(8, bands * (length(h.tile_x) - 1) * 4)
+    op := 0
+    first_builder := next_builder
+    next_builder := (next_builder + bands) % crew_size
+    made_number[final_slot] := mover.number
+    made_high[final_slot] := band_units * 4
+    made_bands[final_slot] := bands
+    made_first[final_slot] := first_builder
+    made_done[final_slot] := 0
+    made_rows[final_slot] := 0
+    return none
+}
+alloc next_builder := 0
+
+# Wait until so many rows of another picture are there and stay as they are.
+proc need(from, row) {
+    alloc place := int(from.slot)
+    alloc end := row > from.h ? from.h : row
+    loop made_rows[place] < end {
+        alloc band := int(made_done[place])
+        alloc last := band + 1 >= made_bands[place]
+        crew.wait(FINAL, (made_first[place] + (last ? band : band + 1)) % crew_size, made_number[place] << 32 | band << 12)
+        made_done[place] := band + 1
+        made_rows[place] := last ? 1 << 30 : (band + 1) * made_high[place] - 8
+    }
+    return none
+}
+proc need_warped(from, m, x, y, w, t, sx, sy) {     # see plain_warp in av1move.omg
+    alloc most := 0
+    for by in [0, t - 8] {
+        for bx in [0, w - 8] {
+            alloc v := (m[4] * (x + bx + 4 << sx) + m[5] * (y + by + 4 << sy) + m[1] >> sy) >> 16
+            if v > most { most := v }
+        }
+    }
+    return need(from, most + 9 << sy)
+}
+
+proc put32(p, o, v) {
+    p[o] := v & 255
+    p[o + 1] := v >> 8 & 255
+    p[o + 2] := v >> 16 & 255
+    p[o + 3] := v >> 24 & 255
+    return none
+}
+proc get32(p, o) { return p[o] | p[o + 1] << 8 | p[o + 2] << 16 | p[o + 3] << 24 }
+
+# What builds the block needs to know and nobody else.
+proc note_block() {
+    alloc o := op
+    book[o] := 1 | (copied ? 2 : 0) | (inter_intra ? 4 : 0) | mask_kind << 3 | wedge_sign << 4 | motion << 5
+    put32(book, o + 1, brow | bcol << 16)
+    if moved {
+        book[o + 5] := mix | wedge << 4
+        book[o + 6] := ii_mode
+        o += 7
+        if motion == 2 {
+            book[o] := length(samples)
+            o += 1
+            for one in samples { for v in one { put32(book, o, v & 0xFFFFFFFF) o += 4 } }
+        }
+        op := o
+        return none
+    }
+    book[o + 5] := turned + 3 | turned_uv + 3 << 4
+    book[o + 6] := filter + 1
+    book[o + 7] := alpha_u + 16
+    book[o + 8] := alpha_v + 16
+    o += 9
+    if listed > 0 { o := note_colours(o, colours_y, listed) o := note_map(o, map_y, bw * 4, bh * 4) }
+    if listed_uv > 0 {
+        o := note_colours(o, colours_u, listed_uv)
+        o := note_colours(o, colours_v, listed_uv)
+        o := note_map(o, map_uv, bw * 4 >> SSX < 4 ? 4 : bw * 4 >> SSX, bh * 4 >> SSY < 4 ? 4 : bh * 4 >> SSY)
+    }
+    op := o
+    return none
+}
+proc note_colours(o, colours, n) {
+    for i in 0..n {
+        book[o + i * 2] := colours[i] & 255
+        book[o + i * 2 + 1] := colours[i] >> 8
+    }
+    return o + n * 2
+}
+proc note_map(o, map, w, t) {
+    for y in 0..t { bytes_copy(map, y * 64, book, o + y * w, w) }
+    return o + w * t
+}
+proc take_colours(colours, n) {
+    for i in 0..n { colours[i] := book[op + i * 2] | book[op + i * 2 + 1] << 8 }
+    op += n * 2
+    return none
+}
+proc take_map(map, w, t) {
+    for y in 0..t { bytes_copy(book, op + y * w, map, y * 64, w) }
+    op += w * t
+    return none
+}
+
+# The numbers of a transform: its kind, or 255 if there are none; the last column and row with one, how many, and their sum; and each
+# with its place.
+proc note_numbers(h, i, x, y, size) {
+    alloc o := op
+    op := o + 9
+    alloc kind := read_numbers(h, i, x, y, size)
+    if kind < 0 {
+        book[o] := 255
+        op := o + 1
+        return none
+    }
+    book[o] := kind
+    book[o + 1] := far_x
+    book[o + 2] := far_y
+    alloc n := op - o - 9 >> 2
+    book[o + 3] := n & 255
+    book[o + 4] := n >> 8
+    put32(book, o + 5, sum_of)
+    return none
+}
+proc take_numbers() {
+    alloc o := op
+    alloc kind := int(book[o])
+    if kind == 255 {
+        op := o + 1
+        return -1
+    }
+    far_x := int(book[o + 1])
+    far_y := int(book[o + 2])
+    sum_of := book[o + 5] | book[o + 6] << 8 | book[o + 7] << 16 | book[o + 8] << 24
+    alloc end := o + 9 + (book[o + 3] | book[o + 4] << 8) * 4
+    o += 9
+    loop o < end {
+        alloc v := book[o] | book[o + 1] << 8 | book[o + 2] << 16 | book[o + 3] << 24
+        turner.co[v & 1023] := (v >> 10 ^ 0x200000) - 0x200000
+        o += 4
+    }
+    op := end
+    return kind
+}
+
+# Build a block that somebody else has read.
+proc build_block(h) {
+    alloc flags := int(book[op])
+    alloc where := get32(book, op + 1)
+    alloc r := where & 0xFFFF
+    alloc c := where >> 16
+    alloc o := (r * cols + c) * 8
+    place_block(r, c, int(info[o]))
+    mode := int(info[o + 1])
+    ref0 := int(info[o + 2])
+    ref1 := info[o + 3] - 1
+    skipped := info[o + 4] & SKIPPED != 0
+    moved := info[o + 4] & MOVED != 0
+    tx := int(info[o + 6])
+    part := int(parts[o >> 3])
+    exact := h.exact[part]
+    copied := flags & 2 != 0
+    inter_intra := flags & 4 != 0
+    listed := info[o + 7] & 15
+    listed_uv := info[o + 7] >> 4
+    if moved {
+        mask_kind := flags >> 3 & 1
+        wedge_sign := flags >> 4 & 1
+        motion := flags >> 5
+        mv0 := vector_at(o)
+        mix := book[op + 5] & 15
+        wedge := book[op + 5] >> 4
+        ii_mode := int(book[op + 6])
+        op += 7
+        if motion == 2 {
+            samples := []
+            alloc n := int(book[op])
+            op += 1
+            for i in 0..n {
+                append(samples, [(get32(book, op + k * 4) ^ 0x80000000) - 0x80000000 for k in 0..4])
+                op += 16
+            }
+        }
+        guess_moved(h)
+    } else {
+        mode_uv := coloured ? int(info[o + 5]) : 0
+        turned := (book[op + 5] & 15) - 3
+        turned_uv := (book[op + 5] >> 4) - 3
+        filter := book[op + 6] - 1
+        alpha_u := book[op + 7] - 16
+        alpha_v := book[op + 8] - 16
+        op += 9
+        if listed > 0 {
+            take_colours(colours_y, listed)
+            take_map(map_y, bw * 4, bh * 4)
+        }
+        if listed_uv > 0 {
+            take_colours(colours_u, listed_uv)
+            take_colours(colours_v, listed_uv)
+            take_map(map_uv, bw * 4 >> SSX < 4 ? 4 : bw * 4 >> SSX, bh * 4 >> SSY < 4 ? 4 : bh * 4 >> SSY)
+        }
+    }
+    residual(h)
+    return none
+}
+
+# This builder's share of a picture.
+proc build(h) {
+    alloc across := length(h.tile_x) - 1
+    alloc all := (cols + band_units - 1) // band_units         # squares in a band
+    alloc apart := h.intrabc ? 6 : 2        # so many squares the band above has to be ahead
+    for band in 0..bands {
+        if who_builds(band) != me { continue }
+        crew.wait_for_reader(place_of(band + 1, 0))
+        alloc r := int(band * band_units)
+        for i in 0..length(h.tile_y) - 1 {
+            if h.tile_y[i] <= r {
+                ty0 := int(h.tile_y[i])
+                ty1 := int(h.tile_y[i + 1])
+            }
+        }
+        alloc done := 0
+        for col in 0..across {
+            tx0 := int(h.tile_x[col])
+            tx1 := int(h.tile_x[col + 1])
+            op := get32(book_index, int((band * across + col) * 4))
+            alloc c := int(tx0)
+            loop c < tx1 {
+                if band > 0 { crew.wait(SQUARES, who_builds(band - 1), place_of(band - 1, done + apart < all ? done + apart : all)) }
+                open_square(r, c, int(band_units))
+                loop book[op] != 0 { build_block(h) }
+                op += 1
+                c += band_units
+                done += 1
+                if done & 1 == 0 or done == all { crew.tell(SQUARES, place_of(band, done)) }
+            }
+        }
+        if band > 0 { finish_band(h, band - 1) }
+        if band == bands - 1 { finish_band(h, band) }
+    }
+    return none
+}
+
+# Make room that all copies will see, for pictures of up to w x h, before there are any copies. deep: how many pictures can be on
+# their way.
+proc share(w, h, deep) {
+    alone()
+    alloc c := (w + 7 >> 3) * 2
+    alloc r := (h + 7 >> 3) * 2
+    alloc n := c * r
+    alloc bright := (c * 4 + 127 & ~127) * 2 * (r * 4 + 127 & ~127)
+    # eight that the film keeps, those on their way with a place more while the filters are at work, those that were given back
+    # but are still looked at, and the last one
+    mover.share(12 + 2 * deep, [bright, bright // 4, bright // 4, n * 8, n * 8, n, n], deep)
+    alloc parts_of := ((w >> 5) + 2) * ((h >> 5) + 2) * 8
+    desks := []
+    # The book: a sample can need up to 7 bytes, and the smallest blocks and what is said of them 3 more.
+    for i in 0..deep { for size in [n * 160, n, n, n * 4, (c + 31 >> 5) * (r + 31 >> 5) * 4, parts_of, parts_of, parts_of, (r + 15 >> 4) * 64 * 4] { append(desks, bytes_shared(size)) } }
+    return none
+}
+proc join(what, who, which, size) {
+    role := what
+    crew := who
+    me := which
+    crew_size := size
+    next_builder := 0
+    return none
+}
+# From now on there is only this one again.
+proc alone() {
+    mover.alone()
+    desks := [bytes_repeat(0, 0) for i in 0..DESK]
+    return join(ALONE, false, 0, 1)
 }
