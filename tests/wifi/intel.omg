@@ -6,9 +6,11 @@
 
 import "std/bytes" as bytes
 import "std/str" as str
+import "../../tools/wifi/lib/adapter.omg" as adapter
 import "../../tools/wifi/lib/frames.omg" as frames
 import "../../tools/wifi/lib/intel.omg" as intel
 import "../../tools/wifi/lib/jobs.omg" as jobs
+import "../../tools/wifi/lib/known.omg" as known
 import "../../tools/wifi/lib/limits.omg" as limits
 import "../fixtures/os/wifi_air.omg" as wifi
 import "../fixtures/wifi/intel_card.omg" as intel_card
@@ -474,11 +476,158 @@ proc test_trouble() {
     return none
 }
 
+# --- the cipher ---
+
+# Each thing that the access point says only once.
+proc says_once(w, a) {
+    alloc said := []
+    for l in a.log { if not (l in said) { append(said, l) } }
+    a.log := said
+    return says(w, a)
+}
+# What the card has done with frames since: locked them, or got them locked from us, and opened.
+proc works(w, what) {
+    alloc c := w.card.chip
+    alloc was := [c.locked, c.brought, c.opened, w.station.stats.bad]
+    alloc said := what()
+    alloc bad := w.station.stats.bad - was[3]
+    return f"{said}: it locks {c.locked - was[0]} and opens {c.opened - was[2]}, we lock {c.brought - was[1]}{bad == 0 ? "" : f", and {bad} are bad"}"
+}
+proc test_cipher() {
+    for [name, o, point] in [
+        ["WPA2", {}, {}], ["WPA3", {}, {kind: "wpa3"}], ["with the slow rates", {}, {channel: 6, fast: none}], ["with less than it wants to know", {keys: "leaves"}, {}],
+    ] {
+        part(f"the card does the cipher: {name}")
+        alloc [w, a] := inside(o, {channel: 36, fast: BOTH, **point})
+        w.run(300, none)
+        emit f"  {works(w, proc() { return w.flood(300, 1399) })}"
+        emit f"  a frame for everybody: {works(w, proc() {
+            w.got := []
+            a.ethernet(ALL + world.ROUTER + to_bytes([0x88, 0xB5, 1]))
+            w.run(300, none)
+            return length(w.got)
+        })}"
+        emit f"  other traffic: {works(w, proc() {
+            # The kind of traffic is in the head of IP.
+            w.got := []
+            w.station.send(world.ROUTER + world.US + to_bytes([8, 0, 0x45, 0xC0]) + bytes_repeat(9, 60))
+            w.run(300, none)
+            return length(w.got)
+        })}"
+        says_once(w, a)
+    }
+
+    for [name, point] in [["again and again", {}], ["with proofs as well", {kind: "wpa3"}]] {
+        part(f"the card does the cipher: new keys {name}")
+        alloc [w, a] := inside({}, {channel: 36, fast: BOTH, **point})
+        for i in 0..4 {
+            a.renew(i % 2 == 0)
+            emit f"  {works(w, proc() { return w.flood(500, 1400) })}"
+            w.run(4000, none)
+            emit f"  and four seconds later {works(w, proc() { return w.flood(100, 1400) })}"
+        }
+        says_once(w, a)
+    }
+    part("the card does the cipher: three times new ones, one shortly after the other")
+    for ms in [0, 40, 1000] {
+        for i in 0..3 {
+            a.renew(true)
+            w.run(ms, none)
+            a.renew(false)
+            w.run(ms, none)
+        }
+        emit f"  {works(w, proc() { return w.flood(500, 1400) })}"
+        w.run(4000, none)
+        emit f"  and four seconds later {works(w, proc() { return w.flood(100, 1400) })}"
+    }
+    says_once(w, a)
+
+    part("an access point begins with new keys twenty times, and never gives one")
+    alloc [w, a] := inside({}, {channel: 36, fast: BOTH})
+    for i in 0..20 {
+        w.station.renews()
+        w.run(4000, none)
+        if i in [6, 7, 19] { emit f"  after {i + 1}: {works(w, proc() { return w.flood(100, 1400) })}" }
+    }
+    emit f"  the number is below 2^48: {w.station.pair.sent < 1 << 48}"
+    a.renew(true)
+    w.run(5000, none)
+    emit f"  a new one: {works(w, proc() { return w.flood(100, 1400) })}"
+    says_once(w, a)
+
+    part("somebody sends again what was there before")
+    alloc [w, a] := inside({}, {})
+    w.run(300, none)
+    alloc c := a.the_first()
+    alloc e := proc(n) { return world.US + world.ROUTER + to_bytes([0x88, 0xB5, n]) + bytes_repeat(n, 50) }
+    alloc comes := proc(f) {
+        w.got := []
+        # The number of a frame is not protected, only that behind the header.
+        a.air.send(a, a._numbered(f[:]), none)
+        w.run(50, none)
+        return f"[{list_join([f"{x[14]}" for x in w.got], " ")}]"
+    }
+    alloc one := a.several(c, [e(1)])
+    alloc three := a.several(c, [e(2), e(3), e(4)])
+    emit f"  {works(w, proc() { return f"{comes(one)} {comes(one)} {comes(three)} {comes(three)} {comes(one)}" })}"
+    # One that we have opened ourselves, before the card has the key.
+    alloc late := a.several(c, [e(5), e(6)])
+    w.station.renews()
+    w.run(500, none)
+    emit f"  {works(w, proc() { return f"{comes(late)} {comes(late)}" })}"
+    w.run(4000, none)
+    emit f"  {works(w, proc() { return f"{comes(late)} {comes(three)} {comes(a.several(c, [e(7), e(8)]))}" })}"
+    says_once(w, a)
+
+    part("the card has another cipher than the access point")
+    alloc [w, a] := inside({keys: "wrong"}, {channel: 36, fast: BOTH})
+    for i in 0..30 { w.echo(100) w.run(500, none) }
+    emit f"  {works(w, proc() { return w.flood(300, 1400) })}"
+    w.station.leave()
+    w.run(3000, none)
+    w.keeper.join(known.id_of(string_bytes("Home")), HOME.password, false, proc(r) { return none })
+    w.run(20000, proc() { return in_again(w) })
+    w.run(4000, none)
+    emit f"  once more there: {works(w, proc() { return w.flood(300, 1400) })}"
+    says_once(w, a)
+
+    part("a frame to lock, and the key is gone")
+    alloc [w, a] := inside({}, {})
+    w.run(300, none)
+    for [which, sort, b] in [[2, 2, bytes_repeat(1, 16)], [2, 2, none], [3, 2, none], [0, 0, none]] { w.radio.key(which, sort, b, 0, none) }
+    w.run(300, none)
+    emit f"  {w.trouble}, {w.flood(10, 100)}"
+    complaints(w)
+
+    part("the card is not to do it")
+    alloc [w, a] := inside({without: [true, false, false]}, {channel: 36, fast: BOTH})
+    w.run(300, none)
+    emit f"  {works(w, proc() { return w.flood(300, 1400) })}, {fast_now(w)}"
+    says_once(w, a)
+
+    part("the card stops when it gets a key")
+    alloc [w, a] := inside({keys: "stops"}, {channel: 36, fast: BOTH})
+    w.run(3000, none)
+    emit f"  it says: {w.trouble}"
+    says_once(w, a)
+    # What the service does then, as if each of them made it fail again.
+    for locked in [true, false] {
+        alloc failures := [0, 0, 0]
+        for i in 0..8 {
+            alloc [keys, faster, fast] := adapter.without(failures)
+            adapter.count(failures, {locks: locked and not keys, fast: fast ? none : {high: faster ? 0 : 0x3FF}})
+        }
+        emit f"  {locked ? "with a password" : "without one"}: {failures}, {adapter.without(failures)}"
+    }
+    return none
+}
+
 test_which()
 test_files()
 test_inside()
 test_fast()
 test_faster()
+test_cipher()
 test_radio()
 test_limits()
 test_sleep()

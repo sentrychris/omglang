@@ -83,6 +83,21 @@ does.
 802.11ac came on the same day, with up to 433 Mbit/s in the air. Then the cipher can be what is
 slowest on one core, and that is the next reason to give it to the card.
 
+## Later: the cipher in the card
+
+That was done on the same day. Our part of a frame of 1,400 bytes went from 33 to 52
+millionths of a second to 1 for sending and 2 to 3 for receiving, on one core of a server at
+2.3 GHz, and the card can ask for many at a time with WPA3.
+
+The key is in two places now, and what we feared about that is real: a number used twice, or
+frames opened with the wrong one of two keys. So the station remains the one that has the keys
+and decides. It lends them to the card, with numbers far from its own, takes them back
+before a new key can be used, and goes on alone meanwhile. All of it also works
+without the card, which is what happens when nothing comes back, when the card fails twice, and
+with every radio that cannot do it. Linux puts the new key in the place of the old one at
+once and warns that this is not safe. We lose three seconds of the card's help each time
+instead, which is once in an hour or a day.
+
 ## Later: cards inside the computer
 
 On 27 December 2026 Intel's Wireless-AC 9461 was added, for a notebook that has neither a
@@ -96,7 +111,7 @@ only the few lines that make addresses can do that, and none of them reads what 
 
 Such a card does part of the work by itself. It looks for networks on all channels, and stays
 with an access point. The "radio" can say so, and the part above leaves that to it. The
-ciphers stay in the program.
+ciphers stayed in the program at first (see above).
 
 How strongly such a card may send, so close to a person, only the maker of the computer knows,
 and has written it into the tables of the firmware. The service of the battery, `omg-power`,
