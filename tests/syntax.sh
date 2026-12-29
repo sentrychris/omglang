@@ -490,6 +490,14 @@ UndefinedIdentError: m.other on line 4 in FILE
   4:16 | emit m.ovr + m.other
        |                ^^^^^"
 
+names "a builtin that is not called" 'try { emit 1 / 0 } except e {\n    raise\n}\nproc f(raise) { raise }\nexit\n' \
+"UndefinedIdentError: raise (it is called like a proc: 'raise(\"ValueError\", \"what went wrong\")', or 'raise()' for the same error once more) on line 2 in FILE
+  2:5 |     raise
+      |     ^^^^^
+UndefinedIdentError: exit (it is called with parentheses: exit()) on line 5 in FILE
+  5:1 | exit
+      | ^^^^"
+
 # What was probably meant: what is said about each name in a program of its own line.
 cat > "$TMPDIR_TEST/meant_names.omg" <<'EOF'
 class Shape {
