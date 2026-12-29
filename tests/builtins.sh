@@ -1214,6 +1214,7 @@ for p in ["\\a", "C:/a", "C:\\a", "C:a", "C:", ":a", "a\\b/", "\\\\pc\\share\\x"
 }
 emit [path.normalize("C:\\foo\\bar\\..\\baz\\"), path.join("C:\\a", "b\\..\\c"), path.join("C:", "foo"), path.join("d", "one\\"), path.join("d", "\\x"), path.join("d", "..\\x")]
 emit [path.dirname("C:/"), path.basename("C:/"), path.with_ext("a.b\\c", "d"), path.stem("a\\b.c"), path.ext("a.b\\c")]
+emit [path.join_all(p) for p in [["C:", "a"], ["C:a", "..", "b"], ["./C:", "a", "b"], ["a", "C:", "..", "b"], ["C:/", "..", "a"], ["a", "b\\..", "\\c", "d"]]]
 EOF
 assert_eq "std/path on Windows: \\ separates, and there are drives" '["\\a", true, "/a", "/", "a", ["/", "a"]]
 ["C:/a", true, "C:/a", "C:/", "a", ["C:/", "a"]]
@@ -1224,7 +1225,8 @@ assert_eq "std/path on Windows: \\ separates, and there are drives" '["\\a", tru
 ["a\\b/", false, "a/b", "a", "b", ["a", "b"]]
 ["\\\\pc\\share\\x", true, "//pc/share/x", "//pc/share/", "x", ["//pc/share/", "x"]]
 ["C:/foo/baz", "C:/a/c", "C:foo", "d/one", "/x", "x"]
-["C:/", "", "a.b/c.d", "b", ""]' "$(OS=Windows_NT "$OMG_NATIVE" "$TMPDIR_TEST/path_ways.omg" 2>&1 | tr -d '\r')"
+["C:/", "", "a.b/c.d", "b", ""]
+["C:a", "C:b", "C:a/b", "a/b", "C:/a", "/c/d"]' "$(OS=Windows_NT "$OMG_NATIVE" "$TMPDIR_TEST/path_ways.omg" 2>&1 | tr -d '\r')"
 assert_eq "std/path elsewhere: \\ and : are letters of a name" '["\\a", false, "\\a", ".", "\\a", ["\\a"]]
 ["C:/a", false, "C:/a", "C:", "a", ["C:", "a"]]
 ["C:\\a", false, "C:\\a", ".", "C:\\a", ["C:\\a"]]
@@ -1234,7 +1236,8 @@ assert_eq "std/path elsewhere: \\ and : are letters of a name" '["\\a", false, "
 ["a\\b/", false, "a\\b", ".", "a\\b", ["a\\b"]]
 ["\\\\pc\\share\\x", false, "\\\\pc\\share\\x", ".", "\\\\pc\\share\\x", ["\\\\pc\\share\\x"]]
 ["C:\\foo\\bar\\..\\baz\\", "C:\\a/b\\..\\c", "C:/foo", "d/one\\", "d/\\x", "d/..\\x"]
-[".", "C:", "a.d", "a\\b", ".b\\c"]' "$(OS=other "$OMG_NATIVE" "$TMPDIR_TEST/path_ways.omg" 2>&1 | tr -d '\r')"
+[".", "C:", "a.d", "a\\b", ".b\\c"]
+["C:/a", "b", "C:/a/b", "a/b", "a", "a/b\\../\\c/d"]' "$(OS=other "$OMG_NATIVE" "$TMPDIR_TEST/path_ways.omg" 2>&1 | tr -d '\r')"
 
 # Files with such names, found with read_dir, are the ones that std/path and std/files open.
 cat > "$TMPDIR_TEST/path_names.omg" <<'EOF'
