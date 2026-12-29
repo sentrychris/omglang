@@ -923,6 +923,20 @@ present): a `finally` block always executes on normal exit, after
 `except`, before re-raising an uncaught error (preserving its exact
 error kind), and on `return`, `break`, or `continue`.
 
+`defer` does the same without a level more, for what has to be closed when the
+block ends:
+
+```omg
+;;;omg
+
+proc first_line(path) {
+    alloc f := file_open(path, "r")
+    defer file_close(f)         # whether it returns or fails
+    alloc all := file_read(f)
+    return all[:str_find(all, "\n")]
+}
+```
+
 You can raise your own errors with `panic`:
 
 ```omg
