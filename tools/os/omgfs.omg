@@ -381,7 +381,7 @@ proc is_at(where, off, room) {
 }
 
 # The copy of the first block, in the last one of those that a filesystem uses.
-proc _copy(disk, off, room) { return disk.read(off + (fit(room // BLOCK) - 1) * BLOCK, BLOCK) }
+proc _copy(disk, off, room) { return _read_or(disk, off + (fit(room // BLOCK) - 1) * BLOCK, BLOCK) }
 
 # The filesystem at byte `off` of `where`. An error when there is none, or none that is
 # whole.
@@ -391,31 +391,9 @@ proc open(where, off) { return open_in(where, off, 0) }
 # does no harm.
 proc open_in(where, off, room) {
     alloc disk := _disk(where)
-    if disk.size < off + BLOCK {
-        panic("there is no OMGFS 3 filesystem here")
-    }
-    alloc sb := disk.read(off, BLOCK)
-    alloc fault := _super_fault(sb, off, disk.size)
-    alloc copied := false
-    if fault != "" and room >= LEAST * BLOCK and off + room <= disk.size and str_find(fault, "OMGFS 2") < 0 {
-        alloc copy := _copy(disk, off, room)
-        if _super_fault(copy, off, off + room) == "" {
-            sb := copy
-            fault := ""
-            copied := true
-        }
-    }
-    if fault != "" { panic(fault) }
-    alloc states := []
-    alloc first := disk.read(off, (FIXED) * BLOCK)
-    for i in 1..3 {
-        alloc st := first[i * BLOCK:(i + 1) * BLOCK]
-        if st[:8] == string_bytes("OMGSTATE") and get32(st, 4092) == _own_crc(st, 4092) and st[16:24] == sb[24:32] and get64(st, 8) & 1 == i - 1 {
-            append(states, st)
-        }
-    }
+    alloc [sb, copied] := _front(disk, off, room)
+    alloc states := _states(disk, off, sb)
     if length(states) == 0 { panic("both states of the filesystem are damaged") }
-    if length(states) == 2 and get64(states[1], 8) > get64(states[0], 8) { states := [states[1], states[0]] }
     alloc why := ""
     for i, st in states {
         alloc v := _volume(disk, off, get64(sb, 16), sb)
@@ -426,13 +404,55 @@ proc open_in(where, off, room) {
             continue
         }
         v.older := i > 0
-        if copied { v.front_wrong := "the first block is damaged, and this is with its copy at the end" }
-        if v.blocks * BLOCK + off <= disk.size and disk.read(_at(v, v.blocks - 1), 512) != sb[:512] {
-            v.front_wrong := "the copy of the superblock is damaged"
-        }
+        v.front_wrong := _front_fault(v, copied)
         return v
     }
     panic(f"the filesystem is damaged: {why}")
+}
+
+# The first block, or its copy: [block, whether it is the copy]. Behind its checksum are zeros.
+proc _front(disk, off, room) {
+    if disk.size < off + BLOCK {
+        panic("there is no OMGFS 3 filesystem here")
+    }
+    alloc sb := _read_or(disk, off, BLOCK)
+    alloc fault := _super_fault(sb, off, disk.size)
+    if fault == "" { return [sb[:512] + bytes_repeat(0, BLOCK - 512), false] }
+    if room >= LEAST * BLOCK and off + room <= disk.size and str_find(fault, "OMGFS 2") < 0 {
+        alloc copy := _copy(disk, off, room)
+        if _super_fault(copy, off, off + room) == "" { return [copy[:512] + bytes_repeat(0, BLOCK - 512), true] }
+    }
+    panic(fault)
+}
+
+proc _front_fault(v, copied) {
+    if copied { return "the first block is damaged, and this is with its copy at the end" }
+    if v.blocks * BLOCK + v.off > v.disk.size { return "" }
+    if _read_or(v.disk, _at(v, v.blocks - 1), BLOCK) != v.front { return "the copy of the superblock is damaged" }
+    if _read_or(v.disk, _at(v, 0), BLOCK) != v.front { return "something is behind the superblock" }
+    return ""
+}
+
+# The states that are whole, the newest one first.
+proc _states(disk, off, sb) {
+    alloc states := []
+    for i in 1..3 {
+        alloc st := _read_or(disk, off + i * BLOCK, BLOCK)
+        if st[:8] == string_bytes("OMGSTATE") and get32(st, 4092) == _own_crc(st, 4092) and st[16:24] == sb[24:32] and get64(st, 8) & 1 == i - 1 {
+            append(states, st)
+        }
+    }
+    if length(states) == 2 and get64(states[1], 8) > get64(states[0], 8) { states := [states[1], states[0]] }
+    return states
+}
+
+# What the disk cannot read counts as zeros: something else is there instead of it.
+proc _read_or(disk, at, n) {
+    try {
+        return disk.read(at, n)
+    } except e {
+        return bytes_repeat(0, n)
+    }
 }
 
 # === The Tree ===============================================================
@@ -1374,14 +1394,20 @@ proc _check_files(c, wrong) {
 # What is wrong with what the disk knows about free blocks: [group, text] for each, and
 # group -1 for all of them together.
 proc _check_bits(c) {
-    alloc wrong := []
+    alloc wrong := _check_groups(c)
     alloc free := 0
+    for g in 0..c.groups { free += get16(c.descs, g * 8 + 4) }
+    if free != get64(c.state, 48) { append(wrong, [-1, f"{free} blocks are free, not {get64(c.state, 48)}"]) }
+    return wrong
+}
+
+proc _check_groups(c) {
+    alloc wrong := []
+    _settle(c)
     for g in 0..c.groups {
-        free += get16(c.descs, g * 8 + 4)
         alloc fault := _group_fault(c, g)
         if fault != "" { append(wrong, [g, fault]) }
     }
-    if free != get64(c.state, 48) { append(wrong, [-1, f"{free} blocks are free, not {get64(c.state, 48)}"]) }
     return wrong
 }
 
@@ -1400,7 +1426,7 @@ proc _group_fault(c, g) {
     }
     if want != said { return f"group {g} has {want} free blocks, not {said}" }
     if (flags & 2) != 0 { return want == empty ? "" : f"group {g} is in use, and has no bits" }
-    alloc bits := _read(c, _bits_at(c, g) + (flags & 1), 1)
+    alloc bits := _read_or(c.disk, _at(c, _bits_at(c, g) + (flags & 1)), BLOCK)
     if crc32c(bits, 0, BLOCK) != get32(c.descs, g * 8) { return f"the bits of group {g} are damaged" }
     for i in 0..GROUP {
         alloc b := g * GROUP + i
@@ -1425,16 +1451,54 @@ proc check_contents(v) {
         if kind(v, file) == DIR { continue }
         alloc f := v.files[file]
         for run in f.runs {
-            alloc n := length(run[2]) // 4
-            alloc b := _read(v, run[1], n)
-            for i in 0..n {
-                if crc32c(b, i * BLOCK, BLOCK) != get32(run[2], i * 4) {
-                    append(wrong, f"{path} is damaged in its block {run[0] + i}")
-                }
-            }
+            for i in _wrong_in(v, run) { append(wrong, f"{path} is damaged in its block {run[0] + i}") }
         }
+        if _behind(v, file) != 0 { append(wrong, f"{path} has something behind its end") }
     }
     return wrong
+}
+
+# What is behind the end of a file in its last block has to be zeros. If not, this is how long
+# the file would be with all of it, else 0.
+proc _behind(v, file) {
+    alloc f := v.files[file]
+    alloc n := size(v, file)
+    alloc rest := n % BLOCK
+    if rest == 0 or length(f.runs) == 0 { return 0 }
+    alloc run := f.runs[length(f.runs) - 1]
+    alloc i := n // BLOCK - run[0]
+    if i < 0 or i >= length(run[2]) // 4 { return 0 }
+    return _behind_in(v, n, run[1] + i, get32(run[2], i * 4))
+}
+
+proc _behind_in(v, n, block, crc) {
+    _settle(v)
+    alloc rest := n % BLOCK
+    alloc b := _read_or(v.disk, _at(v, block), BLOCK)
+    alloc end := BLOCK
+    loop end > rest and b[end - 1] == 0 { end -= 1 }
+    if end == rest or crc32c(b, 0, BLOCK) != crc { return 0 }
+    return n - rest + end
+}
+
+# Which blocks of a stretch are not what they should be, or cannot be read.
+proc _wrong_in(v, run) {
+    alloc n := length(run[2]) // 4
+    alloc out := []
+    alloc b := none
+    _settle(v)
+    try { b := v.disk.read(_at(v, run[1]), n * BLOCK) } except e { }
+    for i in 0..n {
+        alloc at := i * BLOCK
+        alloc here := b
+        if b == none {
+            # One after the other: the disk does not say which of them it was.
+            at := 0
+            try { here := v.disk.read(_at(v, run[1] + i), BLOCK) } except e { }
+        }
+        if here == none { append(out, i) } elif crc32c(here, at, BLOCK) != get32(run[2], i * 4) { append(out, i) }
+    }
+    return out
 }
 
 proc free_blocks(v) { return v.left }

@@ -1,0 +1,1066 @@
+;;;omg
+
+# tools/os/check/rescue.omg
+#
+# What is left of a damaged OMGFS 3 filesystem (../OMGFS.md), made whole again.
+#
+#   r := look(where, off, room, contents, when, say)
+#                         read all that can still be read, and work out what a whole
+#                         filesystem with it is. Nothing is written
+#   write(r, log)         put that on the disk. What was there counts until all is written.
+#                         With text in `log` it is there afterwards as the file LOG
+#
+# omgfs.omg opens only what is whole, and says what is wrong. This one takes every item of
+# the tree by itself, whatever is wrong with the others. What a damaged block of the tree
+# has had is looked for in older blocks, which stay on the disk until their place is
+# needed (_search). Then it is put in order:
+#
+#   names that lead to nothing       are removed
+#   files that no name leads to      get one in /lost+found, unless they were to be removed
+#   what is known about a file       and does not agree is worked out from the rest
+#   blocks that two files have       stay with the one whose checksums say so
+#   which blocks are free            follows from the files
+#
+# Contents that are damaged stay so: whoever reads them gets an error, and not zeros. Where
+# nobody knows any more what was there, a block is put that counts as damaged.
+#
+# The disk is what it is for omgfs.omg, `room` how many bytes there are for the filesystem.
+# With `contents` everything in the files is read as well. `when` is the time now, in seconds,
+# and say(what, done, all) hears how far it is, in blocks.
+
+import "std/list" as list
+import "../omgfs.omg" as fs
+
+alloc BLOCK := fs.BLOCK
+alloc HOME := "lost+found"
+alloc LOG := "/var/log/fsck.txt"
+alloc AT_ONCE := 256                    # blocks that _search reads in one go
+alloc NUMBER_END := 1 << 48             # of files
+alloc SIZE_MOST := 1 << 44              # bytes in a file, as the kernel has it
+alloc LAST_KEY := [0x7FFF_FFFF_FFFF_FFFF, 0]
+alloc T_DIR := 4                        # types, as in names and records
+alloc T_LINK := 10
+alloc T_FILE := 8
+alloc TYPES := [1, 2, T_DIR, 6, T_FILE, T_LINK, 12]
+
+proc look(where, off, room, contents, when, say) {
+    alloc disk := fs._disk(where)
+    alloc [sb, copied] := fs._front(disk, off, room)
+    alloc v := fs._volume(disk, off, fs.get64(sb, 16), sb)
+    v.front_wrong := fs._front_fault(v, copied)
+    v.seconds := []
+    v.gone := []
+    alloc r := {
+        v: v,
+        when: when,
+        say: say,
+        paths: {},                      # file -> its first name, from the root
+
+        # What was wrong, for whoever wants to know. Files are numbers: see `paths`.
+        nowhere: [],                    # names that were removed: they led to nothing
+        homeless: [],                   # files that are in /lost+found now
+        renamed: [],                    # there were two of that name in the directory
+        fewer: [],                      # directories: [file, how many names are lost]
+        nameless: [],                   # it is not known who they belonged to, and more
+        older: [],                      # some of it may be as it was before
+        damaged: {},                    # file -> how many blocks of it
+        notes: [],                      # everything else, a line each
+        no_root: false,                 # even the root directory was gone
+        before: false,                  # what was changed in the last seconds may be missing
+
+        # For the work itself.
+        never: {},                      # groups in which there has never been anything
+        holes: [],                      # keys that are not known: _ranges_to
+        covered: [],                    # and of which older blocks have said everything
+        unread: 0,                      # blocks of the tree that could not be read
+        seen: {},                       # blocks of the tree
+        again: {},                      # file -> 1: something of it is from an older block
+        searching: false,
+        odd: {},                        # what was wrong, and how often
+        bad: {},                        # file -> {place: 1}: a block that counts as damaged
+        copies: [],                     # [file, place, block, checksum]: it needs its own
+    }
+    alloc states := fs._states(disk, off, sb)
+    alloc st := _best(r, states)
+    # The other one may have been newer. Only a new filesystem has none.
+    r.before := length(states) == 0 or (length(states) == 1 and fs.get64(states[0], 8) > 1)
+    if st == none {
+        append(r.notes, "both states of the filesystem are damaged")
+        r.holes := [[[0, 0], LAST_KEY]]
+        _fresh_descs(v, 0, v.groups)
+    } else {
+        v.serial := fs.get64(st, 8)
+        v.next_file := fs.get64(st, 40)
+        v.marks := fs.get64(st, 80)
+        v.state := st
+        if st != states[0] {
+            r.before := true
+            append(r.notes, "the newest state of the files was damaged, and this is the one before it")
+        }
+        _descs(r, st)
+        _gather(r, fs.get64(st, 24), fs.get32(st, 32), fs.get32(st, 36) - 1, [0, 0], LAST_KEY)
+    }
+    if length(r.holes) > 0 {
+        append(r.notes, r.unread == 0 ? "the whole list of files had to be put together again" : f"{_some(r.unread, "part")} of the list of files could not be read")
+        _search(r)
+    }
+    _records(r)
+    _names(r)
+    _reach(r)
+    _contents(r)
+    _share(r)
+    _lost_contents(r)
+    if contents { _read_all(r) }
+    _sizes(r)
+    _numbers(r)
+    _tell(r)
+    return r
+}
+
+# The newest state whose tree begins as it should.
+proc _best(r, states) {
+    for st in states {
+        alloc levels := fs.get32(st, 36)
+        if levels < 1 or levels > 12 { continue }
+        try {
+            fs._node(r.v, fs.get64(st, 24), fs.get32(st, 32), levels - 1)
+            return st
+        } except e { }
+    }
+    for st in states {
+        if fs.get32(st, 36) >= 1 and fs.get32(st, 36) <= 12 { return st }
+    }
+    return none
+}
+
+proc _some(n, what) { return f"{n} {what}{n == 1 ? "" : "s"}" }
+
+proc _odd(r, what) {
+    r.odd[what] := (what in r.odd ? r.odd[what] : 0) + 1
+    return none
+}
+
+# === Groups =================================================================
+
+# What a new filesystem says about these.
+proc _fresh_descs(v, first, end) {
+    for g in first..end {
+        fs.put32(v.descs, g * 8, 0)
+        fs.put16(v.descs, g * 8 + 4, fs._group_size(v, g) - fs._reserved(v, g))
+        fs.put16(v.descs, g * 8 + 6, 2)
+    }
+    return none
+}
+
+proc _descs(r, st) {
+    alloc v := r.v
+    for i in 0..v.desc_blocks {
+        alloc end := (i + 1) * 512 < v.groups ? (i + 1) * 512 : v.groups
+        alloc b := fs._read_or(v.disk, fs._at(v, fs.FIXED + (v.serial & 1) * v.desc_blocks + i), BLOCK)
+        if fs.crc32c(b, 0, BLOCK) == fs.get32(st, 512 + i * 4) {
+            bytes_copy(b, 0, v.descs, i * BLOCK, BLOCK)
+            for g in i * 512..end {
+                if (fs.get16(v.descs, g * 8 + 6) & 2) != 0 { r.never[g] := 1 }
+            }
+        } else {
+            _odd(r, "what is known about free blocks was damaged")
+            _fresh_descs(v, i * 512, end)
+        }
+    }
+    return none
+}
+
+# === Items ==================================================================
+
+# All that a block of the tree leads to. What cannot be read is a hole.
+proc _gather(r, block, crc, level, low, high) {
+    alloc v := r.v
+    if block in r.seen {
+        _odd(r, "a block of the tree was in use twice")
+        return none
+    }
+    alloc b := none
+    try { b := fs._node(v, block, crc, level) } except e { }
+    if b == none {
+        alloc order := fs._before(low[0], low[1], high[0], high[1])
+        r.holes := order ? _with(r.holes, low, high) : [[[0, 0], LAST_KEY]]
+        r.unread += 1
+        return none
+    }
+    r.seen[block] := 1
+    append(v.tree, [block, 1])
+    if level == 0 { return _leaf(r, b, low, high) }
+    alloc n := fs.get16(b, 30)
+    for i in 0..n {
+        alloc at := fs.HEAD + i * 32
+        alloc from := i == 0 ? low : [fs.get64(b, at), fs.get64(b, at + 8)]
+        alloc to := i == n - 1 ? high : [fs.get64(b, at + 32), fs.get64(b, at + 40)]
+        _gather(r, fs.get64(b, at + 16), fs.get32(b, at + 24), level - 1, from, to)
+    }
+    return none
+}
+
+proc _leaf(r, b, low, high) {
+    alloc n := fs.get16(b, 30)
+    alloc commit := fs.get64(b, 16)
+    alloc last := low
+    alloc order := true
+    for i in 0..n {
+        alloc [file, place, text] := _entry(b, n, i)
+        if text == none {
+            _odd(r, "an entry of the tree made no sense")
+            continue
+        }
+        if fs._before(file, place, last[0], last[1]) or not fs._before(file, place, high[0], high[1]) { order := false }
+        last := [file, place]
+        _item(r, file, place, text, commit)
+    }
+    if not order { _odd(r, "entries of the tree were in the wrong place") }
+    return none
+}
+
+# Entry i of a leaf with n of them: [file, place, bytes], without bytes when it makes no sense.
+proc _entry(b, n, i) {
+    alloc at := fs.HEAD + i * 24
+    alloc from := fs.get16(b, at + 16)
+    alloc len := fs.get16(b, at + 18)
+    alloc file := fs.get64(b, at)
+    alloc place := fs.get64(b, at + 8)
+    if from < fs.HEAD + n * 24 or from + len > BLOCK or file < 0 or place < 0 { return [0, 0, none] }
+    return [file, place, b[from:from + len]]
+}
+
+proc _new(r, file) {
+    alloc f := {rec: none, small: none, runs: [], names: {}, places: {}, rest: [], commit: -1}
+    r.v.files[file] := f
+    return f
+}
+
+# One item. Of two with the same key the newer one counts, which is the first when they come
+# from _search.
+proc _item(r, file, place, b, commit) {
+    alloc v := r.v
+    alloc what := place >> 56 << 56
+    alloc rest := place - what
+    if file == 0 {
+        if what == fs.I_GONE { append(v.gone, rest) } else { _odd(r, "an entry of the tree made no sense") }
+        return none
+    }
+    if r.searching { r.again[file] := 1 }
+    alloc f := file in v.files ? v.files[file] : _new(r, file)
+    if what == fs.I_FILE {
+        if length(b) < 144 or rest != 0 { return _odd(r, "an entry of the tree made no sense") }
+        if f.commit < commit {
+            f.rec := b
+            f.commit := commit
+        }
+    } elif what == fs.I_SMALL {
+        if f.small == none { f.small := b }
+    } elif what == fs.I_STRETCH {
+        alloc n := length(b) >= 16 ? fs.get32(b, 12) : 0
+        alloc start := n > 0 ? fs.get64(b, 0) : 0
+        if n < 1 or n > 256 or length(b) != 16 + n * 4 or start < 1 or start + n > v.blocks {
+            return _odd(r, "an entry of the tree made no sense")
+        }
+        append(f.runs, [rest, start, b[16:], commit])
+    } elif what == fs.I_NAME {
+        alloc n := length(b) > 10 ? b[9] : 0
+        if n == 0 or length(b) != 10 + n { return _odd(r, "an entry of the tree made no sense") }
+        if place in f.places { return none }
+        alloc text := bytes_to_string(b[10:])
+        alloc said := text
+        if text in f.names {
+            if f.names[text].file == fs.get64(b, 0) { return _odd(r, "a name was there twice") }
+            alloc i := 2
+            loop f"{text}~{i}" in f.names { i += 1 }
+            said := f"{text}~{i}"
+            append(r.renamed, [file, said])
+            place := 0
+        } elif rest >> 4 != fs.name_hash(v.key, b[10:]) {
+            _odd(r, "a name was in the wrong place")
+            place := 0
+        }
+        # Without a place it gets one later, when all others are there.
+        f.names[said] := {file: fs.get64(b, 0), place: place, type: b[8]}
+        if place != 0 { f.places[place] := 1 }
+    } elif what == fs.I_SECOND {
+        # They follow from the names.
+        return none
+    } else {
+        append(f.rest, [place, b])
+    }
+    return none
+}
+
+# === Older Blocks ===========================================================
+#
+# A block of the tree is never written over while something leads to it: a change makes a new
+# one. So what a damaged block has had is often still there in the one before it, and if it
+# was a block above others, those are all there. A block says itself which filesystem it is
+# from, which commit wrote it, and whether it is whole.
+
+# Ranges of keys: [low, high] for each, in order, and none reaches into the next one. This is
+# how many of them begin at this key or before it.
+proc _ranges_to(ranges, file, place) {
+    alloc low := 0
+    alloc high := length(ranges)
+    loop low < high {
+        alloc mid := (low + high) // 2
+        alloc from := ranges[mid][0]
+        if fs._before(file, place, from[0], from[1]) { high := mid } else { low := mid + 1 }
+    }
+    return low
+}
+
+proc _is_in(ranges, file, place) {
+    alloc n := _ranges_to(ranges, file, place)
+    if n == 0 { return false }
+    alloc to := ranges[n - 1][1]
+    return fs._before(file, place, to[0], to[1])
+}
+
+# With one more. Returns the new list.
+proc _with(ranges, low, high) {
+    alloc i := _ranges_to(ranges, low[0], low[1])
+    if i > 0 {
+        alloc to := ranges[i - 1][1]
+        if not fs._before(to[0], to[1], low[0], low[1]) {
+            i -= 1
+            low := ranges[i][0]
+        }
+    }
+    alloc k := i
+    loop k < length(ranges) {
+        alloc [from, to] := ranges[k]
+        if fs._before(high[0], high[1], from[0], from[1]) { break }
+        if fs._before(high[0], high[1], to[0], to[1]) { high := to }
+        k += 1
+    }
+    return ranges[:i] + [[low, high]] + ranges[k:]
+}
+
+proc _search(r) {
+    alloc v := r.v
+    alloc found := []                       # [commit, block]
+    alloc at := fs.FIXED
+    loop at < v.blocks {
+        if at // fs.GROUP in r.never {
+            at := (at // fs.GROUP + 1) * fs.GROUP
+            continue
+        }
+        alloc n := fs.GROUP - at % fs.GROUP
+        if n > AT_ONCE { n := AT_ONCE }
+        if n > v.blocks - at { n := v.blocks - at }
+        r.say("search", at, v.blocks)
+        alloc b := none
+        try { b := v.disk.read(fs._at(v, at), n * BLOCK) } except e { }
+        for i in 0..n {
+            alloc from := i * BLOCK
+            alloc here := b
+            if b == none {
+                here := fs._read_or(v.disk, fs._at(v, at + i), BLOCK)
+                from := 0
+            }
+            # "OMGN", and a leaf.
+            if here[from] != 79 or here[from + 1] != 77 or here[from + 2] != 71 or here[from + 3] != 78 or here[from + 28] != 0 { continue }
+            if at + i in r.seen { continue }
+            alloc leaf := here[from:from + BLOCK]
+            alloc count := fs.get16(leaf, 30)
+            alloc commit := fs.get64(leaf, 16)
+            if fs.get64(leaf, 8) != at + i or leaf[24:28] != v.id[:4] or count < 1 or fs.HEAD + count * 24 > BLOCK { continue }
+            if v.serial > 0 and commit > v.serial { continue }
+            if fs._own_crc(leaf, 4) != fs.get32(leaf, 4) { continue }
+            alloc some := false
+            for k in 0..count {
+                if some { break }
+                alloc e := fs.HEAD + k * 24
+                some := _is_in(r.holes, fs.get64(leaf, e), fs.get64(leaf, e + 8))
+            }
+            if some { append(found, [commit, at + i]) }
+        }
+        at += n
+    }
+    found := list.sort_by(found, proc(a, b) { return b[0] - a[0] })
+    r.searching := true
+    alloc items := 0
+    alloc newest := v.serial
+    for [commit, block] in found {
+        alloc b := fs._read_or(v.disk, fs._at(v, block), BLOCK)
+        alloc n := fs.get16(b, 30)
+        alloc first := none
+        alloc last := none
+        if newest < commit { newest := commit }
+        for i in 0..n {
+            alloc [file, place, text] := _entry(b, n, i)
+            if text == none { continue }
+            if first == none { first := [file, place] }
+            last := [file, place + 1]
+            if not _is_in(r.holes, file, place) or _is_in(r.covered, file, place) { continue }
+            _item(r, file, place, text, commit)
+            items += 1
+        }
+        if first == none { continue }
+        r.covered := _with(r.covered, first, last)
+        # What it is made from stays until all of it is somewhere else.
+        r.seen[block] := 1
+        append(v.tree, [block, 1])
+    }
+    r.searching := false
+    if v.serial == 0 { v.serial := newest }
+    append(r.notes, items == 0 ? "nothing of that was found anywhere else" : f"{_some(items, "item")} of the list came from older copies on the disk")
+    return none
+}
+
+# === What Is Known About Files ==============================================
+
+# Every file has a record, and one that makes sense.
+proc _records(r) {
+    alloc v := r.v
+    alloc types := {}                       # what the names say
+    for dir in fs.numbers(v) {
+        alloc all := v.files[dir].names
+        for text in all {
+            if all[text].file in types == false or all[text].type == T_DIR { types[all[text].file] := all[text].type }
+        }
+    }
+    if fs.ROOT in v.files == false { _new(r, fs.ROOT) }
+    for file in fs.numbers(v) {
+        alloc f := v.files[file]
+        if f.rec != none {
+            alloc type := fs.get32(f.rec, 0) >> 12
+            if file == fs.ROOT and type != T_DIR { _type(f, T_DIR) }
+            if type in TYPES == false {
+                _odd(r, "a file was of no type")
+                _type(f, length(f.names) > 0 ? T_DIR : T_FILE)
+            }
+            continue
+        }
+        alloc type := file in types ? types[file] : (length(f.names) > 0 ? T_DIR : T_FILE)
+        if file == fs.ROOT or length(f.names) > 0 { type := T_DIR }
+        alloc some := f.small != none or length(f.runs) > 0
+        if file == fs.ROOT {
+            r.no_root := true
+        } elif (type == T_DIR and length(f.names) == 0) or (type != T_DIR and not some) or type in TYPES == false {
+            # There is nothing left of it.
+            dict_delete(v.files, file)
+            continue
+        } elif file in v.gone == false {
+            append(r.nameless, file)
+        }
+        f.rec := fs._new_file(type == T_DIR ? fs.DIR : (type == T_LINK ? fs.LINK : fs.FILE), file == fs.ROOT ? 0o755 : (type == T_DIR ? 0o700 : (type == T_LINK ? 0o777 : 0o600)), r.when).rec
+        fs.put64(f.rec, 16, f.small != none ? length(f.small) : _end(f) * BLOCK)
+        fs.put64(f.rec, 64, fs.ROOT)
+    }
+    return none
+}
+
+proc _type(f, type) {
+    return fs.put32(f.rec, 0, (fs.get32(f.rec, 0) & 0xFFF) | (type << 12))
+}
+
+# The first place behind everything that is in a file.
+proc _end(f) {
+    alloc end := 0
+    for run in f.runs {
+        if run[0] + length(run[2]) // 4 > end { end := run[0] + length(run[2]) // 4 }
+    }
+    return end
+}
+
+# Every name is one, leads to something, says what that is, and is in its place.
+proc _names(r) {
+    alloc v := r.v
+    alloc moved := {}
+    for file in fs.numbers(v) {
+        if file == fs.ROOT or (file >= 16 and file < NUMBER_END) { continue }
+        # It cannot have that number.
+        loop v.next_file in v.files { v.next_file += 1 }
+        _odd(r, "a file had a number that none can have")
+        v.files[v.next_file] := v.files[file]
+        moved[file] := v.next_file
+        dict_delete(v.files, file)
+        v.next_file += 1
+    }
+    for dir in fs.numbers(v) {
+        alloc d := v.files[dir]
+        if fs.kind(v, dir) != fs.DIR {
+            if length(d.names) > 0 {
+                _odd(r, "there were names in a file that is no directory")
+                d.names := {}
+                d.places := {}
+            }
+            continue
+        }
+        alloc said := fs.size(v, dir)
+        if length(d.names) < said { append(r.fewer, [dir, said - length(d.names)]) }
+        if length(d.names) > said and dir in r.again == false { _odd(r, "a directory had more names than it said") }
+        for text in [k for k in d.names] {
+            alloc name := d.names[text]
+            if name.file in moved { name.file := moved[name.file] }
+            alloc there := name.file in v.files and name.file != fs.ROOT
+            if not there or text == "." or text == ".." or str_find(text, "/") >= 0 or 0 in string_bytes(text) {
+                append(r.nowhere, [dir, text])
+                _drop(d, text)
+                continue
+            }
+            alloc type := fs.get32(v.files[name.file].rec, 0) >> 12
+            if name.type != type {
+                _odd(r, "a name was for something of another type")
+                name.type := type
+            }
+            if name.place == 0 {
+                _drop(d, text)
+                _enter(r, dir, text, name.file)
+            }
+        }
+    }
+    return none
+}
+
+proc _drop(d, text) {
+    alloc place := d.names[text].place
+    if place in d.places { dict_delete(d.places, place) }
+    dict_delete(d.names, text)
+    return none
+}
+
+# A new name. There are not more than 16 with the same hash; if this were one more, the file
+# is one without a name.
+proc _enter(r, dir, text, file) {
+    try { fs._add_name(r.v, dir, text, file) } except e { _odd(r, "there were too many names like one") }
+    return none
+}
+
+# === The Way From the Root ==================================================
+
+# Everything can be reached from the root, and directories in one way only.
+proc _reach(r) {
+    alloc v := r.v
+    alloc links := {}                       # file -> how many names lead to it
+    alloc gone := {file: 1 for file in v.gone}
+    _follow(r, fs.ROOT, "", links)
+    # Directories that nothing in the root leads to: first those that are in no other one.
+    alloc inside := {}
+    alloc left := [file for file in fs.numbers(v) if fs.kind(v, file) == fs.DIR and file in r.paths == false]
+    for dir in left {
+        alloc all := v.files[dir].names
+        for text in all { inside[all[text].file] := 1 }
+    }
+    for round in 0..2 {
+        for dir in left {
+            if dir in r.paths { continue }
+            # In the second round only those are left that are in each other. One name goes.
+            if round == 0 and dir in inside { continue }
+            if (dir in gone or fs.get32(v.files[dir].rec, 4) == 0) and length(v.files[dir].names) == 0 { continue }
+            if round == 1 { _odd(r, "directories were in each other") }
+            if round == 1 { _cut(r, dir) }
+            _take_in(r, dir, links)
+        }
+    }
+    for file in fs.numbers(v) {
+        if file == fs.ROOT or file in links { continue }
+        if file in gone or fs.get32(v.files[file].rec, 4) == 0 {
+            if file in gone == false { _odd(r, "a file was to be removed, and nobody was going to") }
+            gone[file] := 1
+            continue
+        }
+        _take_in(r, file, links)
+    }
+    for file in fs.numbers(v) {
+        if file == fs.ROOT or file in links == false { continue }
+        if fs.get32(v.files[file].rec, 4) != links[file] {
+            if file in r.again == false { _odd(r, "the number of a file's names was wrong") }
+            fs.put32(v.files[file].rec, 4, links[file])
+        }
+    }
+    fs.put32(v.files[fs.ROOT].rec, 4, 1)
+    fs.put64(v.files[fs.ROOT].rec, 64, fs.ROOT)
+    fs.put64(v.files[fs.ROOT].rec, 72, 0)
+    # What was to be removed is, but its blocks are not used for anything before that.
+    r.removed := []
+    for file in gone {
+        file := int(file)
+        if file in links or file in v.files == false or file == fs.ROOT { continue }
+        append(r.removed, v.files[file])
+        dict_delete(v.files, file)
+    }
+    v.gone := []
+    return none
+}
+
+# Give paths to everything in and below a directory. A name for a directory that has one
+# already is removed.
+proc _follow(r, top, path, links) {
+    alloc v := r.v
+    alloc todo := [top]
+    r.paths[top] := path
+    alloc at := 0
+    loop at < length(todo) {
+        alloc dir := todo[at]
+        at += 1
+        alloc d := v.files[dir]
+        for text in [k for k in d.names] {
+            alloc file := d.names[text].file
+            alloc type := fs.kind(v, file)
+            if type == fs.DIR and file in r.paths {
+                append(r.nowhere, [dir, text])
+                _drop(d, text)
+                continue
+            }
+            links[file] := (file in links ? links[file] : 0) + 1
+            if file in r.paths == false { r.paths[file] := f"{r.paths[dir]}/{text}" }
+            if type == fs.DIR { append(todo, file) }
+        }
+    }
+    return none
+}
+
+# Take a directory out of the others.
+proc _cut(r, file) {
+    alloc v := r.v
+    for dir in fs.numbers(v) {
+        alloc all := v.files[dir].names
+        for name in [k for k in all] {
+            if all[name].file == file { _drop(v.files[dir], name) }
+        }
+    }
+    return none
+}
+
+# A name in /lost+found, for a file or for a directory with all that is in it.
+proc _take_in(r, file, links) {
+    alloc v := r.v
+    alloc home := _home(r, links)
+    alloc type := fs.kind(v, file)
+    alloc word := type == fs.DIR ? "directory" : (type == fs.LINK ? "link" : "file")
+    alloc text := f"{word}-{file}"
+    loop text in v.files[home].names { text += "~" }
+    _enter(r, home, text, file)
+    links[file] := 1
+    append(r.homeless, file)
+    if type == fs.DIR { return _follow(r, file, f"/{HOME}/{text}", links) }
+    r.paths[file] := f"/{HOME}/{text}"
+    return none
+}
+
+# The directory for that. If there is a file with its name, it is called something else.
+proc _home(r, links) {
+    if "home" in r { return r.home }
+    alloc v := r.v
+    alloc names := v.files[fs.ROOT].names
+    alloc text := HOME
+    alloc at := -1
+    if text in names {
+        at := names[text].file
+        if fs.kind(v, at) != fs.DIR {
+            at := -1
+            loop text in names { text += "~" }
+        }
+    }
+    if at < 0 {
+        loop v.next_file in v.files { v.next_file += 1 }
+        at := v.next_file
+        v.next_file += 1
+        v.files[at] := fs._new_file(fs.DIR, 0o700, r.when)
+        fs.put64(v.files[at].rec, 64, fs.ROOT)
+        _enter(r, fs.ROOT, text, at)
+        links[at] := 1
+        r.paths[at] := "/" + text
+    }
+    r.home := at
+    return at
+}
+
+# === Contents ===============================================================
+
+# What is in a file is in one way there, in order, and not behind its end.
+proc _contents(r) {
+    alloc v := r.v
+    for file in fs.numbers(v) {
+        alloc f := v.files[file]
+        alloc type := fs.kind(v, file)
+        if type == fs.DIR or type == fs.OTHER {
+            if f.small != none or length(f.runs) > 0 { _odd(r, "there were contents where none can be") }
+            f.small := none
+            f.runs := []
+            continue
+        }
+        alloc size := fs.size(v, file)
+        if f.small != none and length(f.runs) > 0 {
+            _odd(r, "a file had two kinds of contents")
+            if length(f.small) == size { f.runs := [] } else { f.small := none }
+        }
+        if f.small != none {
+            if length(f.small) != size {
+                if file in r.again == false { _odd(r, "the size of a file was wrong") }
+                fs.put64(f.rec, 16, length(f.small))
+            }
+            continue
+        }
+        if length(f.runs) > 1 { _in_order(r, file, f) }
+        alloc end := _end(f)
+        if size < 0 or size > SIZE_MOST or end > (size + BLOCK - 1) // BLOCK {
+            # The kernel leaves nothing behind the end, so that it must have been longer.
+            if file in r.again == false { _odd(r, "the size of a file was wrong") }
+            alloc most := end * BLOCK
+            fs.put64(f.rec, 16, end == 0 ? 0 : most - BLOCK + 1)
+            alloc all := end == 0 ? 0 : fs._behind(v, file)
+            if all != 0 { fs.put64(f.rec, 16, all) }
+        }
+    }
+    return none
+}
+
+# [place, block, checksum] for each block of a file.
+proc _singles(f) {
+    alloc out := []
+    for run in f.runs {
+        for i in 0..length(run[2]) // 4 { append(out, [run[0] + i, run[1] + i, fs.get32(run[2], i * 4)]) }
+    }
+    return out
+}
+
+# And the other way round. They are in order.
+proc _join(singles) {
+    alloc runs := []
+    alloc at := 0
+    loop at < length(singles) {
+        alloc [place, block, crc] := singles[at]
+        alloc n := 1
+        loop at + n < length(singles) and singles[at + n][0] == place + n and singles[at + n][1] == block + n and (place + n) // fs.STRETCH == place // fs.STRETCH {
+            n += 1
+        }
+        alloc crcs := bytes_repeat(0, n * 4)
+        for i in 0..n { fs.put32(crcs, i * 4, singles[at + i][2]) }
+        append(runs, [place, block, crcs])
+        at += n
+    }
+    return runs
+}
+
+proc _in_order(r, file, f) {
+    alloc order := true
+    alloc twice := false
+    for i in 1..length(f.runs) {
+        alloc [before, run] := [f.runs[i - 1], f.runs[i]]
+        if run[0] < before[0] { order := false }
+    }
+    if not order { f.runs := list.sort_by(f.runs, proc(a, b) { return a[0] - b[0] }) }
+    alloc end := 0
+    for run in f.runs {
+        if run[0] < end { twice := true }
+        if run[0] + length(run[2]) // 4 > end { end := run[0] + length(run[2]) // 4 }
+    }
+    if not twice { return none }
+    if file in r.again == false { _odd(r, "a file had two blocks for one place") }
+    # Of each place the newest one that is whole.
+    alloc best := {}
+    for run in list.sort_by(f.runs, proc(a, b) { return a[3] - b[3] }) {
+        for i in 0..length(run[2]) // 4 {
+            alloc one := [run[0] + i, run[1] + i, fs.get32(run[2], i * 4)]
+            if one[0] in best {
+                if one[1:] == best[one[0]][1:] { continue }
+                if not _is_whole(r, one[1], one[2]) and _is_whole(r, best[one[0]][1], best[one[0]][2]) { continue }
+            }
+            best[one[0]] := one
+        }
+    }
+    f.runs := _join([best[place] for place in list.sort([int(k) for k in best])])
+    return none
+}
+
+proc _is_whole(r, block, crc) {
+    alloc b := none
+    try { b := r.v.disk.read(fs._at(r.v, block), BLOCK) } except e { return false }
+    return fs.crc32c(b, 0, BLOCK) == crc
+}
+
+# Which blocks are in use. One that two files have, or a file and the filesystem itself, stays
+# with whom its checksum belongs to.
+proc _share(r) {
+    alloc v := r.v
+    alloc fight := {}                       # block -> who has it: [file, place, checksum]
+    alloc ours := {}
+    for [start, n] in v.tree {
+        _claim(v, start, n)
+        ours[start] := 1
+    }
+    for file in fs.numbers(v) {
+        for run in v.files[file].runs {
+            for block in _claim(v, run[1], length(run[2]) // 4) { fight[block] := [] }
+        }
+    }
+    if length(fight) > 0 {
+        append(r.notes, f"{_some(length(fight), "block")} belonged to two files at the same time")
+        for file in fs.numbers(v) {
+            for run in v.files[file].runs {
+                for i in 0..length(run[2]) // 4 {
+                    if run[1] + i in fight { append(fight[run[1] + i], [file, run[0] + i, fs.get32(run[2], i * 4)]) }
+                }
+            }
+        }
+        alloc losers := {}                  # file -> places that it does not have any more
+        for block in fight {
+            block := int(block)
+            alloc free := _is_for_files(v, block) and block in ours == false
+            for [file, place, crc] in fight[block] {
+                alloc whole := _is_whole(r, block, crc)
+                if whole and free {
+                    free := false
+                    continue
+                }
+                if file in losers == false { losers[file] := {} }
+                losers[file][place] := 1
+                if whole { append(r.copies, [file, place, block, crc]) } else { _mark_bad(r, file, place) }
+            }
+        }
+        for file in losers {
+            alloc f := v.files[int(file)]
+            f.runs := _join([one for one in _singles(f) if one[0] in losers[file] == false])
+        }
+        # Nobody has a block now whose checksum was nobody's.
+        v.used := bytes_repeat(0, 0)
+        v.left := v.blocks - fs.FIXED - 2 * v.desc_blocks - 2 * v.groups - 1
+        for [start, n] in v.tree { _claim(v, start, n) }
+        for file in fs.numbers(v) {
+            for run in v.files[file].runs { _claim(v, run[1], length(run[2]) // 4) }
+        }
+    }
+    # What is removed keeps its blocks until that is on the disk.
+    for f in r.removed {
+        for run in f.runs {
+            for i in 0..length(run[2]) // 4 {
+                if length(_claim(v, run[1] + i, 1)) == 0 { append(v.old, [run[1] + i, 1]) }
+            }
+        }
+    }
+    v.touched := {}                         # as the disk has it: write() looks for what differs
+    return none
+}
+
+# These blocks are in use. Returns those that already were.
+proc _claim(v, start, n) {
+    fs._know_groups(v, (start + n + fs.GROUP - 1) // fs.GROUP)
+    alloc were := []
+    for b in start..start + n {
+        if v.used[b] != 0 { append(were, b) }
+    }
+    fs._use(v, start, n)
+    return were
+}
+
+proc _is_for_files(v, block) {
+    alloc g := block // fs.GROUP
+    return block >= fs._bits_at(v, g) + 2 and block < v.blocks - 1
+}
+
+proc _mark_bad(r, file, place) {
+    if file in r.bad == false { r.bad[file] := {} }
+    r.bad[file][place] := 1
+    r.damaged[file] := (file in r.damaged ? r.damaged[file] : 0) + 1
+    return none
+}
+
+# Where the list of a file's blocks is lost, whoever reads it is to hear of that. How much is
+# missing the file's record says.
+proc _lost_contents(r) {
+    if length(r.holes) == 0 { return none }
+    alloc v := r.v
+    for file in fs.numbers(v) {
+        alloc f := v.files[file]
+        alloc type := fs.kind(v, file)
+        if type == fs.DIR or type == fs.OTHER or f.small != none { continue }
+        alloc size := fs.size(v, file)
+        alloc blocks := (size + BLOCK - 1) // BLOCK
+        if blocks == 0 { continue }
+        alloc have := 0
+        for run in f.runs { have += length(run[2]) // 4 }
+        if have >= fs.get64(f.rec, 24) and (have > 0 or size > 2004) { continue }
+        if have == 0 and fs.get64(f.rec, 24) == 0 {
+            # Small contents, or none but zeros.
+            if _is_in(r.holes, file, fs.I_SMALL) and not _is_in(r.covered, file, fs.I_SMALL) { _mark_bad(r, file, 0) }
+            continue
+        }
+        # The beginning of each gap that is not known.
+        alloc at := 0
+        for run in f.runs + [[blocks, 0, bytes_repeat(0, 0)]] {
+            if run[0] > at {
+                alloc place := at
+                loop place < run[0] {
+                    alloc end := place // 256 * 256 + 256
+                    if _is_in(r.holes, file, fs.I_STRETCH | (place // 256 * 256)) or _is_in(r.holes, file, fs.I_STRETCH | place) {
+                        _mark_bad(r, file, place)
+                        break
+                    }
+                    place := end
+                }
+            }
+            at := run[0] + length(run[2]) // 4
+        }
+    }
+    return none
+}
+
+# Compare all contents with their checksums.
+proc _read_all(r) {
+    alloc v := r.v
+    alloc all := 0
+    alloc done := 0
+    for file in fs.numbers(v) {
+        for run in v.files[file].runs { all += length(run[2]) // 4 }
+    }
+    for file in fs.numbers(v) {
+        for run in v.files[file].runs {
+            r.say("contents", done, all)
+            alloc wrong := length(fs._wrong_in(v, run))
+            if wrong > 0 { r.damaged[file] := (file in r.damaged ? r.damaged[file] : 0) + wrong }
+            done += length(run[2]) // 4
+        }
+        _longer(r, file, fs._behind(v, file))
+    }
+    for [file, place, block, crc] in r.copies {
+        alloc n := fs.size(v, file)
+        if place == n // BLOCK and n % BLOCK != 0 { _longer(r, file, fs._behind_in(v, n, block, crc)) }
+    }
+    r.say("contents", all, all)
+    return none
+}
+
+proc _longer(r, file, size) {
+    if size == 0 { return none }
+    _odd(r, "the size of a file was wrong")
+    return fs.put64(r.v.files[file].rec, 16, size)
+}
+
+# How many blocks each file has. A link without the path that it leads to is nothing.
+proc _sizes(r) {
+    alloc v := r.v
+    alloc copied := {}
+    for one in r.copies { copied[one[0]] := (one[0] in copied ? copied[one[0]] : 0) + 1 }
+    for file in fs.numbers(v) {
+        alloc f := v.files[file]
+        alloc blocks := (file in r.bad ? length(r.bad[file]) : 0) + (file in copied ? copied[file] : 0)
+        for run in f.runs { blocks += length(run[2]) // 4 }
+        alloc said := fs.get64(f.rec, 24)
+        if blocks != said {
+            if file in r.bad == false and file in r.again == false and fs.kind(v, file) != fs.DIR { _odd(r, "the number of a file's blocks was wrong") }
+            fs.put64(f.rec, 24, blocks)
+        }
+        # What this program does not know goes with the file, in order.
+        if length(f.rest) > 1 { f.rest := list.sort_by(f.rest, proc(a, b) { return a[0] - b[0] }) }
+    }
+    alloc broken := {}
+    for file in fs.numbers(v) {
+        if fs.kind(v, file) != fs.LINK { continue }
+        alloc n := fs.size(v, file)
+        alloc f := v.files[file]
+        if n > 0 and n < fs.PATH_MAX and (f.small != none or length(f.runs) > 0) and file in r.bad == false { continue }
+        broken[file] := 1
+    }
+    if length(broken) == 0 { return none }
+    for dir in fs.numbers(v) {
+        alloc d := v.files[dir]
+        for text in [k for k in d.names] {
+            if d.names[text].file in broken {
+                append(r.nowhere, [dir, text])
+                _drop(d, text)
+            }
+        }
+    }
+    for file in broken {
+        file := int(file)
+        for run in v.files[file].runs { append(v.old, [run[1], length(run[2]) // 4]) }
+        for table in [r.bad, r.damaged] { if file in table { dict_delete(table, file) } }
+        dict_delete(v.files, file)
+    }
+    r.copies := [one for one in r.copies if one[0] in broken == false]
+    return none
+}
+
+# The next new file gets a number that none has had.
+proc _numbers(r) {
+    alloc v := r.v
+    alloc most := 15
+    for file in fs.numbers(v) { if file > most { most := file } }
+    if v.next_file <= most {
+        if length(r.holes) == 0 { _odd(r, "the number for the next file was wrong") }
+        v.next_file := most + 1
+    }
+    return none
+}
+
+# === Telling ================================================================
+
+proc _tell(r) {
+    alloc v := r.v
+    if v.front_wrong != "" { append(r.notes, v.front_wrong) }
+    # Otherwise it follows from that.
+    if not can_mend(r) and length(r.odd) == 0 and length(fs._check_bits(v)) > 0 { append(r.notes, "what the disk said about free space was wrong") }
+    for what in r.odd { append(r.notes, r.odd[what] == 1 ? what : f"{what} ({r.odd[what]} times)") }
+    r.nowhere := [f"{dir in r.paths ? r.paths[dir] : "?"}/{text}" for [dir, text] in r.nowhere]
+    r.renamed := [f"{dir in r.paths ? r.paths[dir] : "?"}/{text}" for [dir, text] in r.renamed]
+    r.older := [file for file in _here(r, r.again)]
+    r.nameless := [file for file in r.nameless if file in v.files]
+    return none
+}
+
+proc _here(r, table) { return [int(k) for k in table if int(k) in r.v.files] }
+
+# Whether nothing at all is wrong, and whether there is something that write() changes: it
+# leaves damaged contents as they are.
+proc is_whole(r) { return not can_mend(r) and length(r.damaged) == 0 }
+
+proc can_mend(r) {
+    return r.no_root or length(r.notes) + length(r.nowhere) + length(r.homeless) + length(r.renamed) + length(r.nameless) > 0
+}
+
+# === Writing ================================================================
+
+# Put it on the disk. The mark that something damaged was met stays as long as there is.
+proc write(r, log) {
+    alloc v := r.v
+    if v.only_read { panic("a newer version of OMG OS has written to this filesystem, and it can only be read here") }
+    if v.front_wrong != "" {
+        fs._write(v, v.blocks - 1, v.front)
+        fs._write(v, 0, v.front)
+        v.front_wrong := ""
+    }
+    alloc more := {}                        # file -> [[place, block, checksum], ...]
+    for [file, place, block, crc] in r.copies {
+        alloc to := _free_block(v)
+        fs._write(v, to, v.disk.read(fs._at(v, block), BLOCK))
+        _also(more, file, [place, to, crc])
+    }
+    for file in r.bad {
+        for place in r.bad[file] {
+            # Zeros with the checksum of something else.
+            alloc to := _free_block(v)
+            alloc zeros := bytes_repeat(0, BLOCK)
+            fs._write(v, to, zeros)
+            _also(more, int(file), [int(place), to, fs.crc32c(zeros, 0, BLOCK) ^ 0xFFFF_FFFF])
+        }
+    }
+    for file in more {
+        alloc f := v.files[int(file)]
+        f.runs := _join(list.sort_by(_singles(f) + more[file], proc(a, b) { return a[0] - b[0] }))
+    }
+    for [g, fault] in fs._check_groups(v) {
+        fs._know_groups(v, g + 1)
+        v.touched[g] := 1
+    }
+    if log != "" {
+        # It can do without, if there is no room.
+        alloc b := string_bytes(log)
+        try { fs.write_from(v, LOG, length(b), 0o600, r.when, fs._pieces(b)) } except e { }
+    }
+    v.marks := (v.marks | 1) - (length(r.damaged) > 0 ? 0 : 1)
+    fs.commit(v)
+    return none
+}
+
+proc _also(more, file, one) {
+    if file in more { append(more[file], one) } else { more[file] := [one] }
+    return none
+}
+
+proc _free_block(v) { return fs._take_run(v, 1)[0] }
