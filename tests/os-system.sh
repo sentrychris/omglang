@@ -368,7 +368,9 @@ oss_keys audionext
 oss_check "next song" "a key goes to the next one"
 oss_keys audioplay
 oss_check held "a key holds it"
-oss_keys audioprev
+# twice: a song that was on for more than three seconds begins again at first, and where the
+# computer is slow that is so. The first one stays at its beginning
+oss_keys audioprev audioprev
 oss_check "song before" "a key goes to the one before"
 oss_keys audioplay
 oss_check "plays again" "and it goes on"
