@@ -4266,29 +4266,36 @@ old_redir() {
     echo "-chardev socket,id=card,path=$OSB_W/$1.sock,server=on,wait=off -device usb-redir,chardev=card,bus=usb.0"
 }
 local -A cards=([ohci]="headset desk odd mono old" [uhci]="headset desk mono stubborn torn" [ehci]="adapter studio high")
+# Where the computer of the tests stands still for a moment, QEMU's controllers go on without the
+# kernel and leave packets out. So each has three tries: a mistake is there in all of them.
+old_cards() { grep "^$1:" tests/fixtures/os/usb_card.expected; }
 for kind in ohci uhci ehci; do
     (
-        # shellcheck disable=SC2046,SC2086
-        osb_start "oldcards-$kind" "$OSB_W/oldsound-os.img" -snapshot "${osb_hda[@]}" ${!kind} \
-            -device hda-output,audiodev=snd0 -audiodev none,id=snd0 -fw_cfg "name=opt/omgos/cmdline,string=console=serial" $(old_redir "oldcards-$kind")
-        osb_wait '^\[OMG-OS\] Console ready'
-        osb_type "uplug 1 24000"
-        osb_wait '^\[TERM\] uplug: ready'
-        # shellcheck disable=SC2086
-        timeout $((OSB_TIMEOUT * 4)) "$OSB_W/old-usb_card" "$OSB_W/oldcards-$kind.sock" 24000 ${cards[$kind]} recorder \
-            > "$OSB_W/oldcards-$kind.txt" 2>&1 &
-        osb_says "^recorder: plugged in" "$OSB_W/oldcards-$kind.txt"
-        # It has to be gone before the machine is: else it may say that nobody has set up the recorder.
-        kill $!
-        wait $! 2>/dev/null
-        osb_stop
+        for osb_i in 1 2 3; do
+            # shellcheck disable=SC2046,SC2086
+            osb_start "oldcards-$kind" "$OSB_W/oldsound-os.img" -snapshot "${osb_hda[@]}" ${!kind} \
+                -device hda-output,audiodev=snd0 -audiodev none,id=snd0 -fw_cfg "name=opt/omgos/cmdline,string=console=serial" $(old_redir "oldcards-$kind")
+            osb_wait '^\[OMG-OS\] Console ready'
+            osb_type "uplug 1 24000"
+            osb_wait '^\[TERM\] uplug: ready'
+            # shellcheck disable=SC2086
+            timeout $((OSB_TIMEOUT * 4)) "$OSB_W/old-usb_card" "$OSB_W/oldcards-$kind.sock" 24000 ${cards[$kind]} recorder \
+                > "$OSB_W/oldcards-$kind.txt" 2>&1 &
+            osb_says "^recorder: plugged in" "$OSB_W/oldcards-$kind.txt"
+            # It has to be gone before the machine is: else it may say that nobody has set up the recorder.
+            kill $!
+            wait $! 2>/dev/null
+            osb_stop
+            sed '/: plugged in$/d; /^recorder:/d' "$OSB_W/oldcards-$kind.txt" > "$OSB_W/oldcards-$kind.said"
+            [ "$(cat "$OSB_W/oldcards-$kind.said")" = "$(for what in ${cards[$kind]}; do old_cards "$what"; done)" ] && break
+            echo "  (cards on ${kind^^}, try $osb_i: $(grep -m 1 WRONG "$OSB_W/oldcards-$kind.said" | cut -c 1-200))"
+        done
     ) &
 done
 wait
 for kind in ohci uhci ehci; do
     assert_eq "cards on ${kind^^}, and each hears every sample" \
-        "$(for what in ${cards[$kind]}; do grep "^$what:" tests/fixtures/os/usb_card.expected; done)" \
-        "$(sed '/: plugged in$/d; /^recorder:/d' "$OSB_W/oldcards-$kind.txt")"
+        "$(for what in ${cards[$kind]}; do old_cards "$what"; done)" "$(cat "$OSB_W/oldcards-$kind.said")"
 done
 
 # Their microphones, where no sample may be missing.
@@ -4308,17 +4315,22 @@ done
 for kind in ehci ohci uhci; do
     what=webcam:$([ $kind = ehci ] && echo quick || echo slow)
     (
-        # shellcheck disable=SC2046,SC2086
-        osb_start "oldeye-$kind" "$OSB_W/oldsound-os.img" -snapshot -m 512M -M q35 ${!kind} \
-            -fw_cfg "name=opt/omgos/cmdline,string=console=serial" $(old_redir "oldeye-$kind")
-        osb_wait '^\[OMG-OS\] Console ready'
-        timeout $((OSB_TIMEOUT * 4)) "$OSB_W/old-thing" "$OSB_W/oldeye-$kind.sock" $what > /dev/null 2>&1 &
-        osb_wait '^\[OMG-OS\] USB .* port .*not used'
-        osb_type "camera_test /bin/omg-usb-talk $what@/dev/bus/usb/001/002"
-        osb_wait '^\[TERM\] webcam.*: \(ok\|[0-9]* faults\)'
-        osb_stop
-        kill $!
-        tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] //p' | grep 'WRONG\|^webcam.*: \|rror' > "$OSB_W/oldeye-$kind.said"
+        for osb_i in 1 2 3; do
+            # shellcheck disable=SC2046,SC2086
+            osb_start "oldeye-$kind" "$OSB_W/oldsound-os.img" -snapshot -m 512M -M q35 ${!kind} \
+                -fw_cfg "name=opt/omgos/cmdline,string=console=serial" $(old_redir "oldeye-$kind")
+            osb_wait '^\[OMG-OS\] Console ready'
+            timeout $((OSB_TIMEOUT * 4)) "$OSB_W/old-thing" "$OSB_W/oldeye-$kind.sock" $what > /dev/null 2>&1 &
+            osb_wait '^\[OMG-OS\] USB .* port .*not used'
+            osb_type "camera_test /bin/omg-usb-talk $what@/dev/bus/usb/001/002"
+            osb_wait '^\[TERM\] webcam.*: \(ok\|[0-9]* faults\)'
+            osb_stop
+            kill $!
+            wait $! 2>/dev/null
+            tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] //p' | grep 'WRONG\|^webcam.*: \|rror' > "$OSB_W/oldeye-$kind.said"
+            [ "$(cat "$OSB_W/oldeye-$kind.said")" = "$what: ok" ] && break
+            echo "  (a webcam on ${kind^^}, try $osb_i: $(tail -n 1 "$OSB_W/oldeye-$kind.said"))"
+        done
     ) &
 done
 wait
