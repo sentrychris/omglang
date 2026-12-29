@@ -476,9 +476,12 @@ if [ -n "$(omg_c_compiler)" ]; then log_together c; fi
 # === Several programs, one process ========================================
 section "Regression: a program is compiled the same after another one"
 SEVERAL="tests/raw/memory.omg tests/conformance/indexing.omg tests/conformance/values.omg $(cd "$REPO_ROOT" && ls tests/conformance/*.omg | awk 'NR % 7 == 0') tests/raw/layouts.omg"
+# (built first: on macOS `omg` interprets a program as large as this one, which takes
+# 13 minutes instead of seconds)
 # shellcheck disable=SC2086
 assert_eq "with every back end" "$(echo $SEVERAL | wc -w | tr -d ' ') programs, 0 differences" \
-    "$(cd "$REPO_ROOT" && "$OMG_NATIVE" tests/regression/several_programs.omg $SEVERAL 2>&1 | tail -5 | tr -d '\r')"
+    "$(cd "$REPO_ROOT" && "$OMG_NATIVE" --build tests/regression/several_programs.omg "$TMPDIR_TEST/several_programs" > /dev/null &&
+        "$TMPDIR_TEST/several_programs" $SEVERAL 2>&1 | tail -5 | tr -d '\r')"
 
 # === Every operator with every kind of value ==============================
 # About 50,000 lines. Nothing says what they should be, only that each way
