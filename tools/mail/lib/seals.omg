@@ -1,0 +1,196 @@
+;;;omg
+
+# tools/mail/lib/seals.omg: the user's own keys, for mails that are signed or encrypted
+#
+#     alloc own := seals.Seals(signatures.folder())
+#     for k in own.list(now) { emit k.how, k.print, k.name, k.mails, k.signs, k.reads }
+#     own.unlock(k, password)               # LOCKED is raised when it is not that one
+#     own.secret(k)                         # what it signs and opens with, or none while it is locked
+#     own.make({name, mail}, password, now)
+#
+# There are two kinds. Certificates ("smime") are those that the document viewer signs with, too
+# (tools/apps/documents/signatures.omg): NAME.p12 and NAME.crt. Keys of OpenPGP ("pgp") lie beside them
+# as NAME.asc, as other programs write and read them. Nobody but the user can read the folder, and
+# the secret in each file is locked with a password.
+#
+# Where there is a keyring (tools/keys), a new key gets a password that nobody has to know, and the
+# keyring keeps it. seal_of(print) is its name there.
+
+import "../../apps/documents/signatures.omg" as signatures
+import "../../browser/x509.omg" as x509
+import "../../lib/cms.omg" as cms
+import "../../lib/envelope.omg" as envelope
+import "../../lib/p12.omg" as p12
+import "../../pgp/keys.omg" as pgp
+import "../../pgp/packets.omg" as packets
+import "store.omg" as store
+import "std/path" as path
+import "std/str" as str
+
+alloc LOCKED := "that is not its password"
+alloc NONE := "there is no key in this file"
+alloc BARE := "it has no password"
+alloc LARGE := 1_000_000
+
+proc seal_of(print) { return "signature/" + print }
+
+# Is there any at all? To look costs next to nothing.
+proc are_there(folder) {
+    try { for name in read_dir(folder) { if length(name) > 4 and name[-4:] in [".asc", ".p12"] { return true } } } except e { }
+    return false
+}
+
+class Seals {
+    proc init(folder) {
+        self.folder := folder
+        self.docs := signatures.Store(folder)
+        self.open := {}              # print -> what it is when it is unlocked
+        self.had := {}               # path -> [its size and time, key]: reading them takes some work
+    }
+
+    # Those that can still sign come first, and the newest of them first.
+    proc list(now) {
+        alloc out := []
+        for one in self.docs.own() {
+            alloc c := x509.parse(one.der)
+            if c == false { continue }
+            append(out, {
+                how: "smime", print: one.print, name: one.name, mails: cms.mails(c), since: c.not_before, until: c.not_after, state: now < c.not_before ? "early" : now > c.not_after ? "over" : "",
+                signs: cms.is_for_people(c) and cms.is_valid(c, now), reads: envelope.takes(c), by: c.issuer == c.subject ? "" : signatures.name_of(cms.issuer(c)), file: one.file, key: c
+            })
+        }
+        return in_order(out + self.pgp_only(now))
+    }
+    proc pgp_only(now) {
+        alloc out := []
+        for p in self.docs.list("", [".asc"]) {
+            alloc k := self.key_in(p)
+            if k == none or not pgp.has_secret(k) { continue }
+            alloc reads := false
+            for x in k.parts { if (x.flags & pgp.ENCRYPT) != 0 { reads := true } }
+            append(out, {
+                how: "pgp", print: k.print, name: k.people == [] ? "" : signatures.in_line(k.people[0].name, 80), mails: [x.mail for x in k.people if x.mail != ""], since: k.made, until: k.until, state: pgp.state(k, now),
+                signs: pgp.for_signing(k, now) != none, reads: reads, by: "", file: p, key: k
+            })
+        }
+        return in_order(out)
+    }
+    proc key_in(p) {
+        try {
+            alloc i := file_info(p, true)
+            alloc mark := [i.size, i.mtime]
+            if has_key(self.had, p) and self.had[p][0] == mark { return self.had[p][1] }
+            alloc all := pgp.read(signatures.bytes_in(p))
+            self.had[p] := [mark, all == [] ? none : all[0]]
+            return self.had[p][1]
+        } except e { return none }
+    }
+    proc one(print, now) {
+        for k in self.list(now) { if k.print == print { return k } }
+        return none
+    }
+
+    # {how: "pgp", key} or {how: "smime", key, certs, cert}, or none.
+    proc secret(k) { return has_key(self.open, k.print) ? self.open[k.print] : none }
+    proc unlock(k, password) {
+        if has_key(self.open, k.print) { return none }
+        self.open[k.print] := opened(k.how, signatures.bytes_in(k.file), password)
+        return none
+    }
+
+    # A new one, which others know by its number only: nobody vouches for it.
+    proc make(who, password, now) {
+        alloc k := pgp.make([who], now)
+        return self.keep(k.print, pgp.write(k, password, ""), now)
+    }
+    proc keep(print, b, now) {
+        self.docs.ready("")
+        alloc p := path.join(self.folder, print[:16] + ".asc")
+        store.save(p, packets.armored("PRIVATE KEY BLOCK", b))
+        return self.one(print, now)
+    }
+    # From a file: a .p12, or a key of OpenPGP with its secret. BARE is raised when it is not locked
+    # with anything and `new` is "": then it is asked for a password of its own.
+    proc take(b, password, new, now) {
+        if not is_pgp(b) {
+            alloc one := none
+            try { one := self.docs.take(b, password) } except e { raise(str_find(f"{e}", p12.LOCKED) >= 0 ? LOCKED : why(e)) }
+            return self.one(one.print, now)
+        }
+        alloc found := none
+        for k in pgp.read(b) { if found == none and pgp.has_secret(k) { found := k } }
+        if found == none { raise(NONE) }
+        alloc k := opened("pgp", b, password).key
+        if is_bare(k) {
+            if new == "" { raise(BARE) }
+            return self.keep(k.print, pgp.write(k, new, ""), now)
+        }
+        return self.keep(k.print, pgp.as_it_came(k), now)
+    }
+    # As a file for another computer, or to be put away: locked with this password.
+    proc copy(k, password) {
+        alloc s := self.secret(k)
+        if k.how == "smime" { return p12.make(s.key, s.certs, password, k.name) }
+        return packets.armored("PRIVATE KEY BLOCK", pgp.write(s.key, password, ""))
+    }
+    # What others need, without the secret.
+    proc public(k) {
+        if k.how == "smime" { return k.key.der }
+        return packets.armored("PUBLIC KEY BLOCK", pgp.write(k.key, "", ""))
+    }
+    proc remove(k) {
+        if has_key(self.open, k.print) { dict_delete(self.open, k.print) }
+        file_remove(k.file)
+        return k.how == "smime" ? file_remove(k.file[:-4] + ".crt") : none
+    }
+}
+
+proc is_pgp(b) {
+    if length(b) < 20 { return false }
+    if packets.unarmored(b) != [] { return true }
+    # a .p12 begins with 0x30, and a packet has the highest bit
+    return b[0] >= 128
+}
+proc is_bare(k) {
+    for p in k.parts { if p.key.sealed != none and p.key.sealed.data != none and p.key.sealed.how == 0 { return true } }
+    return false
+}
+proc opened(how, b, password) {
+    if how == "smime" {
+        alloc k := none
+        try { k := p12.read(b, password) } except e { raise(str_find(f"{e}", p12.LOCKED) >= 0 ? LOCKED : why(e)) }
+        return {how: "smime", key: k.key, certs: k.certs, cert: x509.parse(k.certs[0])}
+    }
+    for k in pgp.read(b) {
+        if not pgp.has_secret(k) { continue }
+        try { pgp.unlock(k, password) } except e { raise(str_find(f"{e}", pgp.LOCKED) >= 0 ? LOCKED : why(e)) }
+        return {how: "pgp", key: k}
+    }
+    raise(NONE)
+}
+# What an error says, without its kind, however often it was passed on.
+proc why(e) {
+    alloc t := f"{e}"
+    loop true {
+        alloc was := t
+        for kind in ["RuntimeError: ", "ValueError: "] { if str.starts_with(t, kind) { t := t[length(kind):] } }
+        if t == was { return t }
+    }
+}
+proc in_order(list) {
+    alloc good := [k for k in list if k.signs]
+    return [*store.list_by(good, proc(k) { return 0 - k.since }), *store.list_by([k for k in list if not k.signs], proc(k) { return 0 - k.since })]
+}
+
+# Which of these somebody signs with who writes from this address. A certificate that an authority
+# vouches for is what most programs can check.
+proc signer(list, address, how) {
+    alloc own := [k for k in list if k.signs and is_his(k, address) and (how == "" or k.how == how)]
+    for k in own { if k.how == "smime" and k.by != "" { return k } }
+    for k in own { if k.how == "pgp" { return k } }
+    return own == [] ? none : own[0]
+}
+proc is_his(k, address) {
+    for x in k.mails { if str.to_lower(x) == str.to_lower(address) { return true } }
+    return false
+}
