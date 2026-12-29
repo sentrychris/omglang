@@ -15,6 +15,8 @@ bin/omg --build tests/fuzz/fuzz.omg /tmp/fuzz
 /tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --loops 20
 # only programs in which the kinds of all values can be known
 /tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --sure 1
+# only procs that take several fields of a dict in a row
+/tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --fields 4
 # damaged programs, for ten minutes
 /tmp/fuzz syntax tests/conformance/*.omg std/*.omg tools/*/*.omg \
     --seed $RANDOM$RANDOM --count 1000000 --seconds 600
@@ -47,6 +49,9 @@ length or of a constant (`src/backends/kinds.omg`) hardly happens there. These
 are written the way people write: numbers stay numbers, lists at the top are
 filled and never grow, rows of tests compare one variable with numbers, and
 bytes are put together into words. Here and there one thing is different.
+`fields.omg` writes a fourth sort (`--fields 4`): procs that take several fields of
+the same dict one after the other, which machine code looks up together, while
+others take fields away or put something of another kind there.
 Then:
 
 - the text parses to the same tree again;
@@ -144,6 +149,7 @@ test the area again.
 | `shrink.omg` | makes a failing program smaller |
 | `loops.omg` | writes procs that compute with lists in loops |
 | `sure.omg` | writes programs in which the kinds of all values can be known |
+| `fields.omg` | writes procs that take several fields of a dict in a row |
 | `damage.omg` | breaks real programs |
 | `mistakes.omg`, `mistakes.txt` | puts mistakes into the toolchain to see whether the fuzzer finds them |
 | `prelude.omg` | a few procs at the top of every random program, which print values in a way that shows their types |
