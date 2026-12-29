@@ -1,4 +1,4 @@
-<!-- Translated from English page 42234efd. -->
+<!-- Translated from English page 694a5e80. -->
 
 # Edytor dokumentów
 
@@ -28,8 +28,12 @@ który na każdym komputerze wygląda tak samo.
 - `Ctrl+Shift+V`: wkleja tylko tekst, bez jego wyglądu
 - `F9`: nagłówki z boku. Wybranie jednego przenosi do niego
 - `Ctrl+F10`: znaki odstępów i akapitów
+- `Ctrl+Shift+M`: komentarz do tego, co jest zaznaczone, albo do słowa przy kursorze
+- `Ctrl+Shift+E`: to, co odtąd zmienisz, jest tylko propozycją
+- `F8`, `Shift+F8`: następny komentarz lub propozycja i poprzedni
+- `Shift+F9`: wszystkie komentarze i propozycje z boku
 - `Ctrl++`, `Ctrl+-`: większe, mniejsze
-- `F6`: od tekstu do narzędzi i z powrotem
+- `F6`: od tekstu do tego, co jest wokół niego, po kolei, i z powrotem
 - `Escape`: z powrotem do tekstu, z przypisu albo z góry strony
 
 ## Style
@@ -65,11 +69,26 @@ komórce dodaje wiersz.
 gdzie ma stać: w wierszu jak litera albo obok tekstu. Napisz tam też, co przedstawia, dla czytelników,
 którzy nie mogą go zobaczyć.
 
+## Komentarze i propozycje
+
+„Nowy komentarz…” w menu „Recenzja” mówi coś o tekście, nie zmieniając go. Komentarze są z boku. Można
+na nie odpowiadać, a „Załatwione” jest dla tych, przy których nie ma już nic do zrobienia.
+
+„Proponuj zmiany” w tym samym menu jest dla tekstów, o których decyduje ktoś inny. To, co piszesz, jest
+wtedy podkreślone, to, co usuwasz, jest przekreślone, a kreska na brzegu strony pokazuje, gdzie. Kto
+dostanie dokument, przechodzi od jednej propozycji do następnej klawiszem `F8` i wybiera „Przyjmij” albo
+„Odrzuć”. Działa to dla liter, akapitów i wierszy tabel. Wygląd zmienia się natomiast od razu.
+
+Komentarze nigdy nie są drukowane. Gdy są propozycje, okno pyta, czy mają być widoczne na papierze, czy
+ma on wyglądać tak, jakby wszystkie zostały przyjęte. Propozycje, które inny program ukrył, tutaj widać.
+
+„Twoje imię…” to imię, które przy tym wszystkim widnieje.
+
 ## Dokumenty innych programów
 
-Inne programy umieją rzeczy, których ten nie umie: komentarze, zmiany, które ktoś zaproponował, rysunki. Gdy
-dokument ma coś z tego, mówi o tym wiersz nad stroną, a „Co to jest…” to wylicza. To nadal jest w
-pliku, dopóki go nie zapiszesz.
+Inne programy umieją rzeczy, których ten nie umie: rysunki, wykresy, pola do wypełnienia. Gdy dokument
+ma coś z tego, mówi o tym wiersz nad stroną, a „Co to jest…” to wylicza. To nadal jest w pliku, dopóki
+go nie zapiszesz.
 
 Gdyby coś miało zginąć, okno wymienia to przed zapisaniem. Zapisz wtedy kopię pod inną nazwą, a pierwszy plik
 zostanie taki, jaki jest.
@@ -90,5 +109,4 @@ go zachować.
 
 ## Czego jeszcze nie umie
 
-Nie sprawdza pisowni. Nie ma komentarzy i nie zapisuje, kto co zmienił. Dokumentów sprzed 2007 roku (`.doc`)
-ani dokumentów z hasłem nie można otworzyć.
+Nie sprawdza pisowni. Dokumentów sprzed 2007 roku (`.doc`) ani dokumentów z hasłem nie można otworzyć.

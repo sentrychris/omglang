@@ -1,4 +1,4 @@
-<!-- Translated from English page 42234efd. -->
+<!-- Translated from English page 694a5e80. -->
 
 # Elaboratore di testi
 
@@ -28,8 +28,12 @@ file che ha lo stesso aspetto su ogni computer.
 - `Ctrl+Shift+V`: incolla solo il testo, senza il suo aspetto
 - `F9`: i titoli, a lato. Ne scelga uno per andarci
 - `Ctrl+F10`: segni per spazi e paragrafi
+- `Ctrl+Shift+M`: un commento su ciò che è selezionato, o sulla parola dove sta il cursore
+- `Ctrl+Shift+E`: ciò che cambia da ora in poi è solo un suggerimento
+- `F8`, `Shift+F8`: il commento o suggerimento successivo, e il precedente
+- `Shift+F9`: tutti i commenti e i suggerimenti, a lato
 - `Ctrl++`, `Ctrl+-`: più grande, più piccolo
-- `F6`: dal testo agli strumenti, e ritorno
+- `F6`: dal testo a ciò che gli sta intorno, una cosa dopo l’altra, e ritorno
 - `Escape`: torna al testo, da una nota o dalla parte alta della pagina
 
 ## Stili
@@ -66,11 +70,27 @@ cella aggiunge una riga.
 essa chiedono dove sta: nella riga come una lettera, o accanto al testo. Scriva lì anche che cosa mostra,
 per i lettori che non possono vederla.
 
+## Commenti e suggerimenti
+
+«Nuovo commento…» nel menu «Revisione» dice qualcosa sul testo senza cambiarlo. I commenti stanno a
+lato. Si può rispondere, e «Risolto» è per quelli che non hanno più bisogno di nulla.
+
+«Suggerisci modifiche» nello stesso menu è per i testi su cui decide qualcun altro. Ciò che scrive è
+allora sottolineato, ciò che toglie è barrato, e una linea sul bordo della pagina mostra dove. Chi
+riceve il documento va da un suggerimento all’altro con `F8` e sceglie «Accetta» o «Rifiuta». Vale per
+lettere, paragrafi e righe di tabelle. L’aspetto di qualcosa cambia invece subito.
+
+I commenti non vengono mai stampati. Se ci sono suggerimenti, la finestra chiede se la carta deve
+mostrarli o apparire come se li avesse accettati tutti. I suggerimenti che un altro programma ha
+nascosto qui si vedono.
+
+«Il tuo nome…» è il nome che compare accanto a tutto questo.
+
 ## Documenti di altri programmi
 
-Altri programmi sanno fare cose che questo non sa fare: commenti, modifiche proposte da qualcuno, disegni.
-Quando un documento ne contiene, una riga sopra la pagina lo dice, e «Che cosa sono…» le elenca. Sono
-ancora nel file finché non lo salva.
+Altri programmi sanno fare cose che questo non sa fare: disegni, grafici, campi da compilare. Quando un
+documento ne contiene, una riga sopra la pagina lo dice, e «Che cosa sono…» le elenca. Sono ancora nel
+file finché non lo salva.
 
 Quando qualcosa andrebbe perso, la finestra lo nomina prima di salvare. Salvi allora una copia con un altro
 nome, e il primo file resta com’è.
@@ -91,5 +111,5 @@ vuole tenerlo.
 
 ## Che cosa non sa ancora fare
 
-Non controlla l’ortografia. Non ha commenti, e non annota chi ha cambiato che cosa. I documenti di prima del
-2007 (`.doc`) e i documenti con una password non si possono aprire.
+Non controlla l’ortografia. I documenti di prima del 2007 (`.doc`) e i documenti con una password non si
+possono aprire.

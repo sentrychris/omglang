@@ -14,10 +14,13 @@ import "../../draw/svg.omg" as svg
 import "../../lang/say.omg" as say
 import "../../lib/utf8.omg" as utf8
 import "../../print/lib/paper.omg" as paper
+import "edits.omg" as edits
 import "flow.omg" as flow
 import "fonts.omg" as fonts
 import "lines.omg" as lines
 import "model.omg" as model
+import "people.omg" as people
+import "review.omg" as review
 
 alloc INK := 0xFF000000
 alloc LINK := 0xFF0B57D0
@@ -28,8 +31,11 @@ proc solid(c) { return 0xFF000000 | c }
 proc ink_of(look, behind) {
     if look.color >= 0 { return solid(look.color) }
     if look.link != "" { return LINK }
+    return is_dark(look, behind) ? 0xFFFFFFFF : INK
+}
+proc is_dark(look, behind) {
     if look.back >= 0 { behind := look.back }
-    return behind >= 0 and brightness(behind) < 96 ? 0xFFFFFFFF : INK
+    return behind >= 0 and brightness(behind) < 96
 }
 proc brightness(c) { return ((c >> 16 & 255) * 299 + (c >> 8 & 255) * 587 + (c & 255) * 114) // 1000 }
 
@@ -130,9 +136,94 @@ proc rule(p, x, y, long, edge, down) {
     return none
 }
 
+# --- suggestions -------------------------------------------------------------------------------------
+
+# Who has suggested it, when it is one: the last of those that have. change: {added, gone}
+proc by(change) { return has_key(change, "gone") ? change.gone[0] : has_key(change, "added") ? change.added[0] : none }
+# How letters look then: in the colour of who it was, underlined when they are new, struck out when they are to go.
+proc suggested(look, around, dark) {
+    alloc change := {**around, **review.change_in(look)}
+    if length(change) == 0 { return look }
+    alloc c := people.color(by(change))
+    return {**look, color: dark ? people.light(c) : c, under: has_key(change, "added") and look.under == "none" ? "single" : look.under, strike: look.strike or has_key(change, "gone")}
+}
+# The end of a paragraph has nothing to show it but a sign.
+proc suggested_end(p, l, around, dark) {
+    alloc m := l.box.m
+    alloc line := l.box.lines[l.k]
+    if line.ends != "last" or l.box.p.ends == none { return none }
+    alloc s := length(m.segs) > 0 ? m.segs[-1] : m.mark
+    alloc look := suggested({under: "none", strike: false, **l.box.p.ends}, around, dark)
+    alloc f := paper.letters("sans", s.look.size, false, false)
+    alloc x := l.x + lines.x_of(m, line, line.to, l.w)
+    alloc y := l.y + line.base
+    alloc w := paper.measure(f, "¶")
+    if m.base == 1 { x -= w }
+    alloc c := solid(look.color)
+    p.run(f, "¶", x, y, c, false)
+    return decorate(p, x, y, w, {size: s.look.size, lift: 0.0}, look, c)
+}
+# A picture that is new or is to go has a frame, and in the second case a line across it.
+proc suggested_thing(p, look, x, y, w, h) {
+    alloc change := review.change_in(look)
+    if length(change) == 0 { return none }
+    alloc edge := [1.5, people.color(by(change)), "single", 0.0]
+    rule(p, x, y, w, edge, false)
+    rule(p, x, y + h, w, edge, false)
+    rule(p, x, y, h, edge, true)
+    rule(p, x + w, y, h, edge, true)
+    if has_key(change, "gone") { rule(p, x, y + h / 2, w, edge, false) }
+    return none
+}
+# Rows that somebody has suggested, by the way to them: "story path" -> {added, gone}
+proc marked_rows(all) {
+    alloc out := {}
+    for c in all.cells {
+        alloc change := review.change_in(c.table.rows[c.r])
+        if length(change) > 0 { out[row_key(c.story, c.path[:length(c.path) - 1])] := change }
+    }
+    return out
+}
+proc row_key(story, path) { return story + " " + list_join([f"{n}" for n in path], ",") }
+# What is suggested about the rows that something is in.
+proc around(rows, story, path) {
+    alloc out := {}
+    if length(rows) == 0 { return out }
+    alloc n := 2
+    loop n < length(path) {
+        alloc key := row_key(story, path[:n])
+        if has_key(rows, key) { out := {**out, **rows[key]} }
+        n += 3
+    }
+    return out
+}
+# Is there a suggestion in a line? Then a bar beside the text says so.
+proc has_change(l, change) {
+    if length(change) > 0 { return true }
+    alloc line := l.box.lines[l.k]
+    if line.ends == "last" and l.box.p.ends != none { return true }
+    for s in l.box.m.segs {
+        if s.from >= line.to and s.from > line.from { break }
+        if s.to > line.from and (has_key(s.look, "added") or has_key(s.look, "gone")) { return true }
+    }
+    return false
+}
+alloc BAR := [0.75, 9.0]                         # how wide it is, and how far from the text
+proc bars(p, all, laid, rows) {
+    alloc x := laid.left - BAR[1]
+    if x < 4 { x := 4.0 }
+    for l in all.lines {
+        if has_change(l, around(rows, l.story, l.path)) {
+            alloc line := l.box.lines[l.k]
+            p.fill(x, l.y + line.base - line.up, BAR[0], line.up + line.down, INK)
+        }
+    }
+    return none
+}
+
 # --- text ----------------------------------------------------------------------------------------
 
-proc text_line(p, l, behind) {
+proc text_line(p, l, behind, change) {
     alloc m := l.box.m
     alloc line := l.box.lines[l.k]
     alloc parts := lines.pieces(m, line, l.w)
@@ -146,7 +237,7 @@ proc text_line(p, l, behind) {
         alloc one := parts[k]
         k += 1
         alloc s := one.seg
-        alloc look := s.look
+        alloc look := suggested(s.look, one.kind == "label" ? {} : change, is_dark(s.look, behind))
         alloc x := l.x + one.x
         if one.kind == "none" or one.kind == "end" { continue }
         if one.kind == "tab" {
@@ -156,6 +247,7 @@ proc text_line(p, l, behind) {
         }
         if one.kind == "picture" or one.kind == "other" {
             thing(p, look.thing, x, y - s.lift - look.thing.h)
+            suggested_thing(p, {**change, **review.change_in(look)}, x, y - s.lift - look.thing.h, look.thing.w, look.thing.h)
             continue
         }
         alloc f := paper.letters(s.f, s.size, look.bold, look.italic)
@@ -194,7 +286,7 @@ proc text_line(p, l, behind) {
             decorate(p, x, y, one.w, s, look, color)
         }
     }
-    return none
+    return suggested_end(p, l, change, is_dark(l.box.m.mark.look, behind))
 }
 # Letters with room between them stand each for itself.
 proc spaced(p, f, m, one, x, y, color) {
@@ -283,8 +375,14 @@ proc page(l, laid) {
     for t in all.things { if t.behind { thing(p, t.t, t.x, t.y) } }
     for e in all.edges { if e.shape.shade >= 0 { p.fill(e.x - gap_of(e, "left"), e.y, e.w + gap_of(e, "left") + gap_of(e, "right"), e.high, solid(e.shape.shade)) } }
     for c in all.cells { if c.cell.shade >= 0 { p.fill(c.x, c.y, c.w, c.high, solid(c.cell.shade)) } }
+    alloc rows := marked_rows(all)
+    if length(rows) > 0 { for c in all.cells {
+        alloc change := around(rows, c.story, c.path)
+        if length(change) > 0 and c.cell.shade < 0 { p.fill(c.x, c.y, c.w, c.high, solid(people.pale(people.color(by(change)), 0.88))) }
+    } }
+    bars(p, all, laid, rows)
     for e in all.edges { frame(p, e) }
-    for t in all.lines { text_line(p, t, behind(all, t)) }
+    for t in all.lines { text_line(p, t, behind(all, t), around(rows, t.story, t.path)) }
     for c in all.cells {
         alloc e := c.cell.edges
         # the lines between rows stand in the room of the lower one
@@ -295,7 +393,13 @@ proc page(l, laid) {
     }
     for [x, y, w, h] in all.rules { p.fill(x, y, w, h, INK) }
     for t in all.things { if not t.behind { thing(p, t.t, t.x, t.y) } }
+    for t in all.things { suggested_thing(p, thing_looks(l.doc, t), t.x, t.y, t.t.w, t.t.h) }
     return p
+}
+# How the sign looks that stands in the text for something beside it.
+proc thing_looks(doc, t) {
+    alloc p := edits.block(doc, edits.place(t.story, t.path, t.at))
+    return p == none or p.kind != "para" or t.at >= length(p.text) ? {} : model.looks_at(p, t.at)
 }
 proc gap_of(e, side) { return has_key(e.shape.edges, side) ? e.shape.edges[side][3] + e.shape.edges[side][0] / 2 : 0.0 }
 proc frame(p, e) {
