@@ -254,6 +254,11 @@ should be checked. The kernel says so only in its messages.
 - A disk that the kernel at hand cannot read, such as the older XFS: unpack Ubuntu's packages
   `linux-image` and `linux-modules`, start that kernel in QEMU with its modules `9p` and `xfs`, mount
   the files of the computer over 9p, and run `tests/foreign/make.sh xfs-old` in a chroot there.
+- Disks of Macs are made by macOS on GitHub: a temporary branch with a workflow that runs
+  `tests/foreign/mac.sh` and keeps what it has made (such machines are few, so ask who else needs one). There
+  `sudo` asks nothing. Images are attached with
+  `hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage`. Core Storage can only be made by macOS
+  itself; [`core.omg`](../../tests/foreign/core.omg) puts one around any other disk, whole or damaged.
 - cryptsetup, exfatprogs, dosfstools, mtools, sleuthkit and ntfs-3g judge our disks. Without them
   those checks are skipped.
 
