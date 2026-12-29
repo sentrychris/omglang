@@ -61,7 +61,7 @@ second. One that has to wait for something returns `pending()` and answers later
 | [`form`](#form) | The fields of a form that a page has sent with POST. |
 | [`cookies`](#cookies) | The cookies that came with the request. |
 | [`get`](#get) | `d[key]`, or `other` when there is no such key: for `req.query` and forms. |
-| [`html_escape`](#html_escape) | Text so that it means nothing in HTML, also between quotes. |
+| [`html_escape`](#html_escape) | Text so that it means nothing in HTML, also between quotes of either kind. |
 | [`url_decode`](#url_decode) | `%20` and the like back into what they stand for. |
 | [`url_encode_path`](#url_encode_path) | A path so that it can stand in an address. |
 | [`parse_query`](#parse_query) | What stands behind the `?` of an address, as a dict. |
@@ -339,7 +339,7 @@ This does not get anything from the network: that is `fetch.get` in `std/fetch`.
 http.html_escape(s: String): String
 ```
 
-Text so that it means nothing in HTML, also between quotes.
+Text so that it means nothing in HTML, also between quotes of either kind.
 
 ```omg
 http.html_escape("<b> & \"c\"")      # "&lt;b&gt; &amp; &quot;c&quot;"
