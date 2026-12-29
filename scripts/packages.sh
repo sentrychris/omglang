@@ -154,13 +154,13 @@ lists() {
         [ -n "$found" ] || fail "SHA256SUMS has nothing for $1"
         printf '%s' "$found"
     }
-    for kind in linux-x64.tar.gz linux-arm64.tar.gz macos-arm64.tar.gz macos-x64.tar.gz windows-x64.zip; do
+    for kind in linux-x64.tar.gz linux-arm64.tar.gz macos-arm64.tar.gz macos-x64.tar.gz windows-x64.zip windows-arm64.zip; do
         sum "$kind" >/dev/null
     done
     rm -rf "$out"
     mkdir -p "$out/winget" "$out/aur"
 
-    local id=OMGLang.OMG inside="omg-$version-windows-x64"
+    local id=OMGLang.OMG
     cat > "$out/winget/$id.yaml" <<EOF_VERSION
 # yaml-language-server: \$schema=https://aka.ms/winget-manifest.version.1.10.0.schema.json
 PackageIdentifier: $id
@@ -177,15 +177,20 @@ PackageVersion: $version
 MinimumOSVersion: 10.0.17763.0
 InstallerType: zip
 NestedInstallerType: portable
-NestedInstallerFiles:
-$(printf -- "- RelativeFilePath: ${inside//\\/}\\\\bin\\\\%s.exe\n  PortableCommandAlias: %s\n" $(for c in $COMMANDS; do echo "$c $c"; done))
 Commands:
 $(printf -- '- %s\n' $COMMANDS)
 UpgradeBehavior: uninstallPrevious
 Installers:
-- Architecture: x64
-  InstallerUrl: $AT/$inside.zip
-  InstallerSha256: $(sum windows-x64.zip | tr a-f A-F)
+$(for chip in x64 arm64; do
+    echo "- Architecture: $chip
+  InstallerUrl: $AT/omg-$version-windows-$chip.zip
+  InstallerSha256: $(sum "windows-$chip.zip" | tr a-f A-F)
+  NestedInstallerFiles:"
+    for c in $COMMANDS; do
+        echo "  - RelativeFilePath: omg-$version-windows-$chip\\bin\\$c.exe
+    PortableCommandAlias: $c"
+    done
+done)
 ManifestType: installer
 ManifestVersion: 1.10.0
 EOF_INSTALLER
@@ -222,9 +227,14 @@ EOF_LOCALE
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "$AT/$inside.zip",
+            "url": "$AT/omg-$version-windows-x64.zip",
             "hash": "$(sum windows-x64.zip)",
-            "extract_dir": "$inside"
+            "extract_dir": "omg-$version-windows-x64"
+        },
+        "arm64": {
+            "url": "$AT/omg-$version-windows-arm64.zip",
+            "hash": "$(sum windows-arm64.zip)",
+            "extract_dir": "omg-$version-windows-arm64"
         }
     },
     "env_add_path": "bin",
@@ -234,6 +244,10 @@ EOF_LOCALE
             "64bit": {
                 "url": "$WEB/releases/download/v\$version/omg-\$version-windows-x64.zip",
                 "extract_dir": "omg-\$version-windows-x64"
+            },
+            "arm64": {
+                "url": "$WEB/releases/download/v\$version/omg-\$version-windows-arm64.zip",
+                "extract_dir": "omg-\$version-windows-arm64"
             }
         },
         "hash": { "url": "\$baseurl/SHA256SUMS" }
