@@ -4428,15 +4428,88 @@ static Value omg_builtin_dict_delete(Value d, Value k) {
 }
 
 /* Does a character of the text end at byte `end`, seen from `at`, where
- * one starts? In UTF-8 it does wherever a word was found. */
+ * one starts? In UTF-8 it does wherever a word was found. A few bytes tell:
+ * one that goes on (10xxxxxx) belongs to the last three before it, or is a
+ * character of its own. */
 static int omg_ends_whole(const char *s, size_t n, size_t at, size_t end) {
     if (end >= n || ((unsigned char)s[end] & 0xC0) != 0x80) return 1;
-    while (at < end) at += omg_utf8_advance(s + at, n - at);
-    return at == end;
+    size_t back = end - 1;
+    while (back > at && back + 4 > end && ((unsigned char)s[back] & 0xC0) == 0x80) back--;
+    while (back < end) back += omg_utf8_advance(s + back, n - back);
+    return back == end;
+}
+
+/* Do characters of the text begin at byte `at` and end at `end`? One begins at `begins`. */
+static int omg_is_word(const char *s, size_t n, size_t begins, size_t at, size_t end) {
+    if (((unsigned char)s[at] & 0xC0) == 0x80 && at > begins && !omg_ends_whole(s, n, begins, at)) return 0;
+    return omg_ends_whole(s, n, at, end);
+}
+
+/* Where the last suffix of the m bytes at p begins, in the order of an alphabet, or with
+ * `turned` of the same one backwards, and the period of that. */
+static size_t omg_last_suffix(const unsigned char *p, size_t m, int turned, size_t *period) {
+    size_t best = 0, at = 1, k = 0;
+    *period = 1;
+    while (at + k < m) {
+        unsigned char a = p[at + k], b = p[best + k];
+        if (a == b) {
+            if (++k == *period) {
+                at += *period;
+                k = 0;
+            }
+        } else if (turned ? a > b : a < b) {
+            at += k + 1;
+            k = 0;
+            *period = at - best;
+        } else {
+            best = at++;
+            k = 0;
+            *period = 1;
+        }
+    }
+    return best;
+}
+
+/* The first place from `from` on where the m bytes at `what` stand in the n bytes at s, or -1:
+ * the two-way method (Crochemore and Perrin, 1991), which looks at no byte of the text more than
+ * twice and needs no memory. rt_find_hard in x64/builtins.omg is the same and says how it
+ * goes. `text`: characters have to begin and end there, and one begins at `begins`. */
+static int64_t omg_find_hard(const char *s, size_t n, size_t from, const char *sub, size_t m, int text, size_t begins) {
+    const unsigned char *what = (const unsigned char *)sub;
+    size_t period, turned_period;
+    size_t cut = omg_last_suffix(what, m, 0, &period);
+    size_t turned = omg_last_suffix(what, m, 1, &turned_period);
+    if (turned > cut) {
+        cut = turned;
+        period = turned_period;
+    }
+    int keeps = memcmp(what, what + period, cut) == 0;
+    if (!keeps) period = (cut > m - cut ? cut : m - cut) + 1;
+    size_t known = 0;
+    for (size_t pos = from; pos + m <= n;) {
+        const unsigned char *at = (const unsigned char *)s + pos;
+        size_t i = cut > known ? cut : known;
+        while (i < m && what[i] == at[i]) i++;
+        if (i < m) {
+            pos += i - cut + 1;
+            known = 0;
+            continue;
+        }
+        i = cut;
+        while (i > known && what[i - 1] == at[i - 1]) i--;
+        if (i <= known && (!text || omg_is_word(s, n, begins, pos, pos + m))) return (int64_t)pos;
+        pos += period;
+        if (keeps) known = m - period;
+    }
+    return -1;
 }
 
 /* str_find(s, sub[, start]) — first code-point index of `sub` in `s` at
- * or after `start` (negative from end, clamped to 0), or -1 if not found. */
+ * or after `start` (negative from end, clamped to 0), or -1 if not found.
+ *
+ * Where many places begin like `sub` and go on like it for long, comparing would take the
+ * length of the one times that of the other. As soon as it has cost more than going over the
+ * text twice, omg_find_hard goes on. */
 static Value omg_builtin_str_find3(Value s, Value sub, Value start_v) {
     if (s.tag != OMG_STR || sub.tag != OMG_STR || start_v.tag != OMG_INT) {
         omg_panic("TypeError", "str_find() expects (str, str[, int])");
@@ -4456,32 +4529,39 @@ static Value omg_builtin_str_find3(Value s, Value sub, Value start_v) {
     if (sub_len > slen - start_byte) return omg_int(-1);
     const char *sdata = hay->data;
     const char *subdata = needle->data;
-    char first = subdata[0];
     size_t limit = slen - sub_len;
-    if ((size_t)n == slen) {
-        for (size_t pos = start_byte; pos <= limit; pos++) {
-            if (sdata[pos] == first && (sub_len == 1 || memcmp(sdata + pos, subdata, sub_len) == 0)) {
-                return omg_int((int64_t)pos);
-            }
+    int text = (size_t)n != slen;
+    size_t spent = 0;
+    int64_t found = -1;
+    for (size_t pos = start_byte; pos <= limit; pos++) {
+        const char *next = (const char *)memchr(sdata + pos, subdata[0], limit - pos + 1);
+        if (!next) break;
+        pos = (size_t)(next - sdata);
+        size_t same = 1;
+        while (same < sub_len && next[same] == subdata[same]) same++;
+        if (same == sub_len && (!text || omg_is_word(sdata, slen, start_byte, pos, pos + sub_len))) {
+            found = (int64_t)pos;
+            break;
         }
-        return omg_int(-1);
-    }
-    size_t pos = start_byte;
-    int64_t cp = start;
-    while (pos <= limit) {
-        if (sdata[pos] == first && (sub_len == 1 || memcmp(sdata + pos, subdata, sub_len) == 0)
-            && omg_ends_whole(sdata, slen, pos, pos + sub_len)) {
-            /* What is there will probably be looked at next. */
-            OmgPlace *place = omg_place(hay);
-            place->s = hay;
-            place->idx = cp;
-            place->off = pos;
-            return omg_int(cp);
+        if (same < 8) continue;
+        spent += same;
+        if (spent > (pos - start_byte) * 2 + 1000) {
+            found = omg_find_hard(sdata, slen, pos + 1, subdata, sub_len, text, start_byte);
+            break;
         }
-        pos += omg_utf8_advance(sdata + pos, slen - pos);
-        cp++;
     }
-    return omg_int(-1);
+    if (found < 0 || !text) return omg_int(found);
+    size_t off = start_byte;
+    while (off < (size_t)found) {
+        off += omg_utf8_advance(sdata + off, slen - off);
+        start++;
+    }
+    /* What is there will probably be looked at next. */
+    OmgPlace *place = omg_place(hay);
+    place->s = hay;
+    place->idx = start;
+    place->off = (size_t)found;
+    return omg_int(start);
 }
 
 static Value omg_builtin_str_find2(Value s, Value sub) {
