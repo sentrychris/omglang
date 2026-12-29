@@ -32,6 +32,8 @@
 #                         the sums made right again
 #   apfs IMAGE SEED N [SECRET]
 #                         the same with an APFS
+#   hfs IMAGE CRASHED     small things that go wrong on an HFS+, and in the journal of one that was not ejected
+#   unpacked              what Apple's own program has packed (LZFSE and LZVN)
 #   sums IMAGE SEED N     the same with the inodes, the directories, the trees and the log of an XFS
 #
 # See tests/foreign.sh and tests/foreign/make.sh.
@@ -46,6 +48,8 @@ import "../../tools/os/foreign/btrfs.omg" as btrfs
 import "../../tools/os/foreign/disk.omg" as disk
 import "../../tools/os/foreign/ext4.omg" as ext4
 import "../../tools/os/foreign/fat.omg" as fat
+import "../../tools/os/foreign/hfs.omg" as hfs
+import "../../tools/os/foreign/hfs_log.omg" as hfs_log
 import "../../tools/os/foreign/luks.omg" as luks
 import "../../tools/os/foreign/lvm.omg" as lvm
 import "../../tools/os/foreign/ntfs.omg" as ntfs
@@ -53,6 +57,7 @@ import "../../tools/os/foreign/open.omg" as opening
 import "../../tools/os/foreign/serve.omg" as serve
 import "../../tools/os/foreign/xfs.omg" as xfs
 import "../../tools/os/crypt/luks.omg" as ours
+import "../../tools/lib/lzfse.omg" as lzfse
 
 alloc SPECIAL := {"4096": "pipe", "8192": "char", "24576": "block", "49152": "socket"}
 alloc u32 := disk.u32
@@ -904,6 +909,118 @@ proc of_xfs(path, crashed) {
     return none
 }
 
+proc _all(fs, nr, path, out) {
+    for [name, child, kind] in fs.list(nr) {
+        alloc i := fs.info(child)
+        append(out, f"{path}/{name} {kind} {i.size} {kind == "file" ? crypto.sha256_hex(fs.read(child, 0, i.size)) : ""}")
+        if kind == "dir" { _all(fs, child, f"{path}/{name}", out) }
+    }
+    return none
+}
+
+proc of_hfs(path, crashed) {
+    alloc b := file_read(file_open(path, "rb"))
+    alloc big := proc(at, n, size) { for i in 0..size { b[at + i] := (n >> ((size - 1 - i) * 8)) & 255 } }
+    alloc said := proc(b) {
+        try {
+            alloc fs := hfs.open(of_bytes(b))
+            return length(fs.notes) > 0 ? fs.notes[0] : "nothing"
+        } except e { return disk.reason(e) }
+    }
+    alloc all := proc(b) {
+        alloc out := []
+        alloc fs := hfs.open(of_bytes(b))
+        _all(fs, fs.root, "", out)
+        return out
+    }
+    alloc first := proc(what, at, n, wide) {
+        alloc was := b[1024:1536]
+        big(1024 + at, n, wide)
+        emit f"{what}: {said(b)}"
+        bytes_copy(was, 0, b, 1024, 512)
+        return none
+    }
+    alloc flags := disk.be32(b, 1028)
+    alloc journaled := 1 << 13
+    alloc closed := 1 << 8
+    first("as it is", 4, flags, 4)
+    first("without a journal, and not ejected", 4, flags & ~(journaled | closed), 4)
+    first("ejected", 4, flags & ~journaled | closed, 4)
+    first("too large", 44, 1 << 30, 4)
+    first("blocks", 40, 3000, 4)
+    first("the first is none of it", 0, 0, 2)
+    # The journal
+    alloc block := disk.be32(b, 1024 + 40)
+    alloc about := disk.be32(b, 1024 + 12) * block
+    for [what, at, bytes] in [["on another disk", about, to_bytes([0, 0, 0, 2])], ["never used", about, to_bytes([0, 0, 0, 5])], ["damaged", disk.be32(b, about + 40) + 9, to_bytes([1])]] {
+        alloc was := b[at:at + length(bytes)]
+        bytes_copy(bytes, 0, b, at, length(bytes))
+        big(1028, flags | closed, 4)
+        alloc one := said(b)
+        big(1028, flags & ~closed, 4)
+        emit f"the journal is {what}: {one}, and if it was not ejected: {said(b)}"
+        bytes_copy(was, 0, b, at, length(was))
+        big(1028, flags, 4)
+    }
+    # As Mac OS 8 and 9 have made it: inside of what was there before HFS+
+    alloc outer := bytes_repeat(0, 16384)
+    bytes_copy(to_bytes([0x42, 0x44]), 0, outer, 1024, 2)
+    outer[1024 + 22] := 16                              # blocks of 4096 bytes
+    outer[1024 + 29] := 16                              # the first is behind 16 sectors
+    outer[1024 + 36] := 3
+    emit f"what was there before: {said(outer + b)}"
+    bytes_copy(string_bytes("H+") + to_bytes([0, 2, 1, 0]), 0, outer, 1024 + 124, 6)
+    emit f"with an HFS+ in it: {all(outer + b) == all(b)}"
+
+    # One that was not ejected: without its journal, and with one that has more than its first sector knows of
+    b := file_read(file_open(crashed, "rb"))
+    alloc whole := all(b)
+    about := disk.be32(b, 1024 + 12) * disk.be32(b, 1024 + 40)
+    alloc at := disk.be32(b, about + 40)
+    alloc [start, end] := [u32(b, at + 8), u32(b, at + 16)]
+    alloc ends := proc(n) {
+        disk.put32(b, at + 16, n)
+        return disk.put32(b, at + 36, hfs_log._sum(b, at, 44, 36))
+    }
+    # Where each list of blocks begins
+    alloc lists := [start]
+    alloc size := u32(b, at + 24)
+    loop lists[length(lists) - 1] != end {
+        alloc next := lists[length(lists) - 1] + u32(b, at + lists[length(lists) - 1] + 4)
+        append(lists, next >= size ? next - size + 512 : next)
+    }
+    emit f"after a crash: {said(b)}"
+    ends(start)
+    emit f"when nobody knew of the newest changes: {all(b) == whole}"
+    ends(lists[1])
+    emit f"or only of the first: {all(b) == whole}"
+    alloc last := lists[length(lists) - 2]
+    alloc place := at + last + u32(b, at + 32) + 77
+    if place >= at + size { place -= size - 512 }
+    b[place] := b[place] ^ 1
+    alloc less := all(b)
+    emit f"the last of them is damaged: {said(b)}, {less == whole ? "the same" : "older"}"
+    b[place] := b[place] ^ 1
+    ends(end)
+    b[at + lists[1] + 9] := b[at + lists[1] + 9] ^ 1
+    emit f"in the middle: {said(b)}"
+    return none
+}
+
+# Among these is one with nothing but the same letter again and again, for which the packed data is empty.
+proc unpacked() {
+    alloc again := proc(what, n) { return bytes_repeat(0, 0) + string_bytes(list_join([what for i in 0..n], "")) }
+    for [text, plain] in [
+        ["YnZ4MiBOAAAEAAAAAAoAcAAAAAAAFwAwgwAAADS8wA7PwWQCAAAATAAAAAB4Ed6ZFwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB49AEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADL/P////+///u//+v/B2J2eCQ=", again("a", 20_000)],
+        ["YnZ4bmYAAAAlAAAA52hlbGxvLCA4B/noIHdvcmxkLiA4IvAm5GxkLiAGAAAAAAAAAGJ2eCQ=", again("hello, hello, hello, hello world. ", 3)],
+        ["YnZ4MuuAAAAMAEAAABAAcBNpN6dSIgAQjQAAAD3wYA7PwWAwAAAAYAAAAADAk/C4HB4eAgAAAAAAAAAAAAAAAAAAPDoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/yU/yPQAAAAAAfA/fw08CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADSugAAAAAAAAAAAEBC/v////u//9P/eyX5///////+/3/+vwJidngk", string_bytes("abc") + again("ab", 9000) + again("xyz", 5000)]
+    ] {
+        alloc b := bytes.base64_decode(text)
+        emit f"{length(b)} bytes: {lzfse.unpack(b, length(plain)) == plain}, and one more: {error_of(proc() { return length(lzfse.unpack(b, length(plain) + 1)) })}"
+    }
+    return none
+}
+
 # Random changes in an XFS, with sums that are right for them.
 proc sums(path, times) {
     alloc b := file_read(file_open(path, "rb"))
@@ -1001,6 +1118,8 @@ if what == "btrfs" { of_btrfs(args[2]) }
 if what == "nodes" { nodes(args[2], int(args[4])) }
 if what == "apfs" { of_apfs(args[2], length(args) > 5 ? args[5] : none, int(args[4])) }
 if what == "xfs" { of_xfs(args[2], args[3]) }
+if what == "hfs" { of_hfs(args[2], args[3]) }
+if what == "unpacked" { unpacked() }
 if what == "sums" { sums(args[2], int(args[4])) }
 if what == "locked" { locked(args[2]) }
 if what == "keys" { keys(args[2], length(args) > 5 ? args[5] : none, int(args[4])) }
