@@ -1242,6 +1242,8 @@ proc os_exec_image(p, n, name) {
 # Replace this process with the program argv[0], looked for along PATH
 # when it is not a path itself. Returns only on failure, with the
 # negative errno.
+alloc os_exec_room := 0         # memory for that from who made the child, or 0 (os_quick_begin)
+
 proc os_execvp(argv, envp) {
     alloc file := __peek64(argv)
     alloc flen := os_cstr_len(file)
@@ -1258,7 +1260,7 @@ proc os_execvp(argv, envp) {
         path := "/usr/local/bin:/usr/bin:/bin" + S_DATA
     }
     alloc result := 0 - ENOENT
-    alloc buf := rt_alloc(4096 + flen + 2)
+    alloc buf := os_exec_room != 0 ? os_exec_room : rt_alloc(4096 + flen + 2)
     loop true {
         alloc n := 0
         loop __peek8(path + n) != 0 and __peek8(path + n) != 58 {
@@ -1283,6 +1285,41 @@ proc os_execvp(argv, envp) {
     return result
 }
 
+# A child that only becomes another program does not need a copy of our memory, which takes
+# the longer the more there is of it: 40 ms for a gigabyte. So it borrows ours, and its parent stands still
+# until it is that program or has ended (vfork). It is made by
+#
+#     __syscall(SYS_CLONE, 16657, 0, 0, 0, 0, 0)      # CLONE_VM, CLONE_VFORK, SIGCHLD
+#
+# in the very proc that goes on in both, since the child goes on on our stack: were it a proc of
+# its own, the child would come back from it, and write over the place that we have to go back to.
+#
+# What the child stores is stored for us too. It must not change what we know of our files,
+# keeps no memory, and runs none of our signal handlers: all signals wait from os_quick_begin on until it has
+# put them away (os_quick_child).
+alloc os_quick_mask := 0
+alloc os_quick_envp := 0
+
+proc os_quick_begin(argv) {
+    os_exec_room := rt_alloc(os_cstr_len(__peek64(argv)) + 4098)
+    os_quick_envp := os_envp
+    os_quick_mask := os_sig_block(2, -1)
+    return 0
+}
+
+proc os_quick_child() {
+    os_sig_release(0)
+    return os_sig_block(2, os_quick_mask & (-1 ^ os_sig_mask))
+}
+
+proc os_quick_over(argv) {
+    os_sig_block(2, os_quick_mask)
+    os_envp := os_quick_envp
+    rt_free(os_exec_room, os_cstr_len(__peek64(argv)) + 4098)
+    os_exec_room := 0
+    return 0
+}
+
 # Run argv as a child and wait for it. Returns its exit code (128 + the
 # signal number when a signal ended it, -1 when it cannot be told); when
 # it could not be started, rt_spawn_error is set to the errno.
@@ -1298,7 +1335,15 @@ proc os_subprocess(list, argv) {
     }
     alloc rd := __peek32(mem)
     alloc wr := __peek32(mem + 4)
-    alloc pid := os_clone()
+    alloc pid := 0
+    if OS_MAC {
+        pid := os_clone()
+        if pid == 0 { os_sig_release(0) }
+    } else {
+        os_quick_begin(argv)
+        pid := __syscall(SYS_CLONE, 16657, 0, 0, 0, 0, 0)
+        if pid == 0 { os_quick_child() } else { os_quick_over(argv) }
+    }
     if pid < 0 {
         os_close(rd)
         os_close(wr)
@@ -1307,8 +1352,6 @@ proc os_subprocess(list, argv) {
         return -1
     }
     if pid == 0 {
-        os_close(rd)
-        os_sig_release(0)
         alloc e := os_execvp(argv, os_envp)
         __poke32(mem, 0 - e)
         os_sys3(SYS_WRITE, wr, mem, 4)
@@ -1627,7 +1670,7 @@ proc os_start_program(argv, io, dir, envp, group, fds, user) {
     loop i < nfds {
         alloc rec := fds + FDS_HEAD + i * 16
         if __peek64(rec + 8) < 0 {
-            os_close(__peek64(rec))
+            os_sys1(SYS_CLOSE, __peek64(rec))              # not os_close: see os_quick_begin
         } else {
             os_dup2(__peek64(rec + 8), __peek64(rec))
         }
@@ -1679,6 +1722,7 @@ proc os_start_here(argv, io, dir, envp, group, fds, user, top) {
             os_sys3(SYS_DUP3, fd, number, __peek64(kept + i * 16 + 8))
             os_close(fd)
         }
+        if number < os_known_room { os_known_over(number) }
         i := i + 1
     }
     os_sig_again()
@@ -1755,7 +1799,15 @@ proc os_process_start(list, argv, io, dir, env, group, fds, user) {
         if r == 0 {
             rd := __peek32(mem)
             wr := os_above(__peek32(mem + 4), top)
-            r := os_clone()
+            # One that gets the terminal can be halted before it is the program, and one that becomes
+            # another user opens files first: these have a copy.
+            if OS_MAC or user != 0 or group == 2 or os_start_front {
+                r := os_clone()
+            } else {
+                os_quick_begin(argv)
+                r := __syscall(SYS_CLONE, 16657, 0, 0, 0, 0, 0)
+                if r == 0 { os_quick_child() } else { os_quick_over(argv) }
+            }
         }
         if r == 0 {
             # The child. What goes wrong here is written to the pipe, which
