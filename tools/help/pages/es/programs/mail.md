@@ -1,4 +1,4 @@
-<!-- Translated from English page c6ba4d26. -->
+<!-- Translated from English page 8109f095. -->
 
 # Correo
 
@@ -83,6 +83,27 @@ cuando abra el programa la próxima vez.
 Un correo que el servidor rechaza se queda en «Esperando a ser enviados», con el motivo. Ábralo para
 cambiarlo y envíelo otra vez.
 
+## Correos firmados y cifrados
+
+Un correo firmado muestra de quién es y que nadie lo ha cambiado. Uno cifrado solo lo pueden leer
+quienes lo reciben; cualquier otro lo puede leer todo el que administre un servidor por el camino.
+Para ambas cosas necesita una clave: «Sus claves…», en el menú «Archivo», debajo de su dirección,
+crea una o la trae de un archivo. Puede ser un certificado de su empresa (S/MIME) o una clave de otro
+programa (OpenPGP).
+
+- «Firmar», al escribir un correo: su clave va con él, para que puedan responderle cifrado
+- «Cifrar»: hace falta una clave de todos los que reciben el correo. Llega con un correo que ellos
+  han firmado, o de un archivo, con «Claves de otras personas…» en el menú «Archivo»
+- Encima de un correo firmado pone quién lo ha firmado, o qué es lo que no está bien. «Detalles…»
+  dice más
+- Cualquiera puede crear una clave con cualquier nombre. Para tener la seguridad, pregunte el número
+  a su dueño, por teléfono por ejemplo, y compárelo: «Comparar el número…»
+- «Guardar una copia…», en sus claves: sin su clave nadie puede leer los correos cifrados para usted,
+  ni siquiera usted
+
+Los demás pueden ver de todos modos quién escribe a quién, y cuándo. «Buscar» no encuentra lo que hay
+en los correos cifrados.
+
 ## Lo que no se muestra
 
 - Las imágenes que no están en el correo no se piden nunca: el remitente vería cuándo y dónde lo
@@ -93,7 +114,8 @@ cambiarlo y envíelo otra vez.
   otro que el de la página: lea el de la pregunta
 - Un archivo que podría ser un programa no se abre desde aquí. Puede guardarlo si sabe quién lo ha
   enviado y por qué
-- Los correos cifrados (PGP, S/MIME) no se pueden leer, y las firmas no se comprueban
+- Un correo cifrado que se cambió por el camino no se muestra, y tampoco uno para una clave que usted
+  no tiene. En su lugar se dice eso
 
 ## ¿Es seguro?
 
