@@ -1734,7 +1734,7 @@ these are the better of two runs, with 1.5 s in which the page's scripts could g
 | MDN, "flex" | 10.8 s | 6.1 s | |
 | The Guardian | 15.6 s | 8.6 s | |
 | nasa.gov | 11.2 s | 6.8 s | |
-| bbc.com/news | 10.9 s | 4.2 s | |
+| bbc.com/news | 10.9 s | 4 to 8 s | |
 | python.org | 4.4 s | 2.9 s | |
 | debian.org | 1.9 s | 1.1 s | |
 | gov.uk | 2.0 s | 1.7 s | |
