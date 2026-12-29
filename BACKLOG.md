@@ -103,7 +103,7 @@ server, types and clicks, and compares pictures.
 | G49 | M | open | **The handheld**: sleep with the lid closed; its own kernel as the normal start once it has run for hours; on ARM no `ptrace`, core files, seccomp or USB ([handheld](docs/handoff/handheld.md)) |
 | G61 | M | open | **PDF documents, what is left**: turning, moving, removing and joining pages; time stamps for signatures; keys on cards and sticks; what an author locks with a signature (FieldMDP) ([documents](docs/handoff/desktop-and-commands.md)) |
 | G53 | M | taken | **Texts that are English only**: errors of TLS, the browser's dialogs for passwords and files. The Game Boy app, "First try", the notice about full memory, what is wrong with a Wi-Fi network, the password of an encrypted disk, faults while installing, and what printers and scanners answer are done, and the suite `lang` finds new ones ([languages](docs/handoff/languages-and-accessibility.md)) |
-| G54 | M | taken | **Films**: AV1 films made at random; AVIF photos; VP9 with 10 bits; the upper half of HE-AAC; chapters; subtitles that are pictures ([media](docs/handoff/media.md)) |
+| G54 | M | taken | **Films**: VP9 with 10 bits; the upper half of HE-AAC. Done: AV1 on several processors, AV1 films made at random, AVIF photos, chapters, subtitles that are pictures ([media](docs/handoff/media.md)) |
 | G60 | L | taken | **A mail program**: reading and writing mail over IMAP and SMTP, with TLS, kept apart as the browser's pages are |
 | G27 | S | mostly finished | **`lex`, `yacc` and `m4`**, if somebody misses them |
 
