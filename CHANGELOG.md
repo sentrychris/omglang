@@ -73,6 +73,23 @@ larger changes are listed; the pull requests have the rest.
     computer.
   - Whoever is woken while all cores compute has its turn after 1 ms, not after 10.
   - The filesystem goes on after a disk that could not be read for a moment.
+- The handheld gets dark after ten minutes without a button and switches off after ten more,
+  with the place in the game kept. The page SYSTEM chooses which of the two systems on the
+  card starts.
+- T37. The tests on GitHub run on more machines at once, each with a share of the suites, and
+  the same files are not tested again after a merge
+  ([ADR 57](docs/adr/0057-files-are-tested-once.md)). A pull request took 27 minutes and now takes
+  about 17, when macOS has machines free.
+- Repaired, found by checks that failed now and then:
+  - `ssh`: of two that called a new server at once, one could say that the server had
+    another kind of key than before, and give up.
+  - The browser left 3 MB of shared memory behind when it ended while a page did not do what
+    pages do. macOS has 4 MB for all programs, so after two of these nobody got any.
+  - Films stood still when there was shared memory for some of their pictures only, as on macOS.
+  - Two quick clicks with the right button on the desktop left two menus.
+  - OMG OS: `/proc`, `/sys`, `/dev` and `/dev/pts` have device numbers of their own, so that
+    `find -xdev` and others can tell them apart. Letting go of a stick waits a moment for programs
+    that only look at it.
 
 ## 0.3.0 (2026-12-29)
 
