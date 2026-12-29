@@ -1,0 +1,2700 @@
+;;;omg
+
+# tools/browser/writing.omg
+#
+# Writing on a page: what a key, a paste or document.execCommand() does to the part of a
+# document that can be written on (`contenteditable`).
+#
+# A place is [node, offset] as in a Range. One reads and writes in paragraphs here: what stands
+# in one flow of text between two edges, which are where a block begins or ends, or a <br>. See
+# paragraph(). It gives the characters as they can be seen, one space for many, and the
+# pictures between them; between each two of these the caret can stand once. No box is
+# asked for that, only styles, so that several steps can follow one another before the page is laid out.
+#
+# Every change of the document goes through the five procs under "changes", which write down
+# how it is undone.
+#
+# What comes of all this is meant to be what Chromium makes of it, to the last <br>
+# (tests/browser/pages/js/writing.html and writing-keys.html).
+
+import "../lib/utf8.omg" as utf8
+import "../draw/unicode.omg" as unicode
+import "css.omg" as css
+import "blocks.omg" as blocks
+import "computed.omg" as computed
+import "util.omg" as u
+
+alloc D := {}                  # lent by dom.omg: parent_of, index_in, insert_before, detach, set_words, split_text, copy_node, new_text, new_element, set_attr, remove_attr, style_of, selected, choose, document
+
+proc begin(lent) {
+    D := lent
+    seen := {}
+    undos := []
+    redos := []
+    current := none
+    typing := none
+    held_style := {}
+    held_at := none
+    kept := []
+    with_css := false
+    separator := "div"
+    return none
+}
+
+proc up(node) { return D.parent_of(node) }
+proc index(node) { return D.index_in(up(node), node) }
+proc same(a, b) { return a != false and b != false and a.nid == b.nid }
+proc size(node) { return node.t == 3 ? length(utf8.cps(node.text)) : length(node.kids) }
+proc before_it(node) { return [up(node), index(node)] }
+proc behind_it(node) { return [up(node), index(node) + 1] }
+proc last_of(list) { return list[length(list) - 1] }
+proc is_in(node, other) {
+    loop node != false {
+        if node.nid == other.nid { return true }
+        node := up(node)
+    }
+    return false
+}
+
+# --- what things are ----------------------------------------------------------------------------
+
+alloc seen := {}               # number of an element -> [display, white-space]
+# Something begins: how things look is asked anew, also on a page that nobody has seen yet.
+proc fresh() {
+    seen := {}
+    for k in D.document().kids { if k.t == 1 { D.computed(k, "display") } }
+    return none
+}
+
+proc looks(node) {
+    alloc key := f"{node.nid}"
+    if has_key(seen, key) { return seen[key] }
+    alloc st := D.style_of(node)
+    if st == false { return ["none", "normal"] }
+    seen[key] := [css.get(st, "display"), css.get(st, "white-space")]
+    return seen[key]
+}
+
+alloc INLINE := {"inline": 1, "inline-block": 1, "inline-flex": 1, "inline-grid": 1, "inline-table": 1, "none": 1, "contents": 1, "ruby": 1, "ruby-text": 1}
+alloc ATOMS := {img: 1, video: 1, audio: 1, canvas: 1, iframe: 1, embed: 1, object: 1, input: 1, button: 1, "select": 1, textarea: 1, meter: 1, progress: 1, hr: 1, svg: 1, math: 1}
+
+proc is_el(node, tag) { return node != false and node.t == 1 and node.tag == tag }
+proc is_block(node) { return node.t == 1 and node.tag != "br" and not has_key(INLINE, looks(node)[0]) }
+proc is_cell(node) { return node.t == 1 and node.tag in ["td", "th"] }
+proc is_list(node) { return node != false and node.t == 1 and node.tag in ["ul", "ol", "menu"] }
+
+# May one write in this node? The nearest element that says something about it decides.
+proc can_write(node) {
+    loop node != false {
+        if node.t == 1 and has_key(node.attrs, "contenteditable") {
+            alloc word := u.lower(node.attrs["contenteditable"])
+            if word in ["", "true", "plaintext-only"] { return true }
+            if word == "false" { return false }
+        }
+        node := up(node)
+    }
+    return false
+}
+# The outermost element around a node in which one can write without a gap, or false.
+proc host_of(node) {
+    alloc out := false
+    loop node != false and node.t != 9 and can_write(node) {
+        if node.t == 1 { out := node }
+        if is_el(node, "body") { return node }
+        node := up(node)
+    }
+    return out
+}
+proc is_host(node) { return same(host_of(node), node) }
+
+alloc TEXT := 0
+alloc BREAK := 1
+alloc ATOM := 2
+alloc NOTHING := 3
+alloc BLOCK := 4
+alloc SPAN := 5
+
+proc kind(node) {
+    if node.t == 3 { return TEXT }
+    if node.t != 1 { return NOTHING }
+    if node.tag == "br" { return BREAK }
+    if looks(node)[0] == "none" { return NOTHING }
+    if has_key(ATOMS, node.tag) or not can_write(node) { return ATOM }
+    return is_block(node) ? BLOCK : SPAN
+}
+
+proc is_white(cp) { return cp == 32 or cp == 10 or cp == 9 or cp == 13 }
+# 0: spaces are drawn together, 1: only new lines are kept, 2: all is
+proc keeps(text) {
+    alloc p := up(text)
+    alloc how := p == false or p.t != 1 ? "normal" : looks(p)[1]
+    return how in ["pre", "pre-wrap", "break-spaces"] ? 2 : how == "pre-line" ? 1 : 0
+}
+
+# --- paragraphs -------------------------------------------------------------------------------------
+
+# What stands before a place (way -1) or behind it (1) up to the edge of the paragraph: the leaves, and
+# why it ends there: at a block that begins ("enter") or ends ("leave"), a <br>, a new line that is kept ("line"), or
+# at something that is a line by itself ("atom"). (p, i) is the place of that edge.
+proc scan(node, at, way) {
+    alloc out := []
+    proc over(why, node, p, i) { return {leaves: out, why: why, node: node, p: p, i: i} }
+    # one text from character a to b. The place of a new line in it, or -1
+    proc words(k, a, b) {
+        if keeps(k) > 0 {
+            alloc cps := utf8.cps(k.text)
+            alloc c := way > 0 ? a : b - 1
+            loop c >= a and c < b {
+                if cps[c] == 10 {
+                    if way > 0 { append(out, [TEXT, k, a, c]) } else { append(out, [TEXT, k, c + 1, b]) }
+                    return c
+                }
+                c += way
+            }
+        }
+        if a < b { append(out, [TEXT, k, a, b]) }
+        return -1
+    }
+    alloc p := node
+    alloc i := at
+    if node.t == 3 {
+        alloc c := way > 0 ? words(node, at, size(node)) : words(node, 0, at)
+        if c >= 0 { return over("line", node, node, way > 0 ? c : c + 1) }
+        p := up(node)
+        i := index(node) + (way > 0 ? 1 : 0)
+    }
+    loop true {
+        if way > 0 ? i < length(p.kids) : i > 0 {
+            alloc k := p.kids[way > 0 ? i : i - 1]
+            match kind(k) {
+                case 0 {
+                    alloc c := words(k, 0, size(k))
+                    if c >= 0 { return over("line", k, k, way > 0 ? c : c + 1) }
+                    i += way
+                }
+                case 1 { return over("br", k, p, i) }
+                case 2 {
+                    if is_block(k) { return over("atom", k, p, i) }
+                    append(out, [ATOM, k, -1, -1])
+                    i += way
+                }
+                case 3 { i += way }
+                case 4 { return over("enter", k, p, i) }
+                case 5 {
+                    p := k
+                    i := way > 0 ? 0 : length(k.kids)
+                }
+            }
+        } else {
+            if is_block(p) or up(p) == false or not can_write(up(p)) { return over("leave", p, p, i) }
+            i := index(p) + (way > 0 ? 1 : 0)
+            p := up(p)
+        }
+    }
+}
+
+# The paragraph around a place:
+#   items     what can be seen, one after the other: [node, from, to, character], from is -1 for what is no text
+#   at        how many of them are before the place
+#   back, on  what scan() found on both sides
+#   unseen    spaces that are not drawn, because one is before them or the paragraph ends: [node, from, to, how
+#             many of the items are before them]
+proc paragraph(node, at) {
+    return collected(scan(node, at, -1), scan(node, at, 1))
+}
+proc collected(back, on) {
+    alloc items := []
+    alloc unseen := []
+    alloc here := 0
+    alloc space := true
+    alloc n := length(back.leaves)
+    for i in 0..n + length(on.leaves) {
+        if i == n { here := length(items) }
+        alloc [what, k, a, b] := i < n ? back.leaves[n - 1 - i] : on.leaves[i - n]
+        if what == ATOM {
+            append(items, [k, -1, -1, 0xFFFC])
+            space := false
+            continue
+        }
+        alloc cps := utf8.cps(k.text)
+        alloc kept := keeps(k) == 2
+        for c in a..b {
+            alloc cp := cps[c]
+            if not kept and is_white(cp) {
+                if space {
+                    alloc one := length(unseen) > 0 ? last_of(unseen) : none
+                    if one != none and same(one[0], k) and one[2] == c and one[3] == length(items) { one[2] := c + 1 } else { append(unseen, [k, c, c + 1, length(items)]) }
+                    continue
+                }
+                space := true
+                append(items, [k, c, c + 1, 32])
+            } else {
+                append(items, [k, c, c + 1, cp])
+                space := kept and cp == 32 ? false : false
+            }
+        }
+    }
+    if length(on.leaves) == 0 { here := length(items) }
+    if length(items) > 0 and last_of(items)[3] == 32 and last_of(items)[1] >= 0 and keeps(last_of(items)[0]) != 2 {
+        alloc tail := list_pop(items, length(items) - 1)
+        n := length(items)
+        if here > n { here := n }
+        alloc more := [one for one in unseen if one[3] > n]
+        unseen := [*[one for one in unseen if one[3] <= n], [tail[0], tail[1], tail[2], n]]
+        for one in more { append(unseen, [one[0], one[1], one[2], n]) }
+    }
+    return {items: items, at: here, back: back, on: on, unseen: unseen}
+}
+# Takes away the spaces before some of the items that are not drawn, so that all those that are left there
+# are to be seen. Gives the paragraph again, which has the same items.
+proc clean(para, at_items) {
+    if length(para.unseen) == 0 { return para }
+    # (with all of the spaces that are drawn there)
+    alloc items := para.items
+    for k in [*at_items] {
+        alloc i := k
+        loop i > 0 and items[i - 1][3] == 32 {
+            i -= 1
+            append(at_items, i)
+        }
+        i := k
+        loop i < length(items) and items[i][3] == 32 {
+            i += 1
+            append(at_items, i)
+        }
+    }
+    alloc wanted := {}
+    for k in at_items { wanted[k] := true }
+    alloc gone := [one for one in para.unseen if has_key(wanted, one[3])]
+    if length(gone) == 0 { return para }
+    # the caret, by something that does not go
+    alloc k := para.at > 0 ? para.at - 1 : length(items) > 0 ? 0 : -1
+    alloc by := k < 0 ? none : para.at > 0 ? items[k][2] : items[k][1]
+    # (from the last one on, so that the numbers of the others hold)
+    for [node, a, b, n] in in_reverse(gone) {
+        words(node, a, b - a, "")
+        if k >= 0 and by >= b and same(items[k][0], node) { by -= b - a }
+    }
+    alloc block := block_of(gone[0][0])
+    for [node, a, b, n] in gone { if is_there(node) and size(node) == 0 { prune(node, block) } }
+    alloc at := none
+    if k >= 0 {
+        alloc node := items[k][0]
+        at := by >= 0 ? [node, by] : para.at > 0 ? behind_it(node) : before_it(node)
+    } elif para.on.why in ["br", "enter", "atom"] {
+        at := before_it(para.on.node)
+    } else { at := para.on.why == "line" ? [para.on.p, para.on.i] : [block, length(block.kids)] }
+    return {**around(at), at: para.at}
+}
+proc in_reverse(list) { return [list[length(list) - 1 - i] for i in 0..length(list)] }
+# Something that is a line by itself, as a paragraph: `side` 0 is before it.
+proc by_itself(k, side) {
+    alloc p := up(k)
+    alloc i := index(k)
+    return {items: [[k, -1, -1, 0xFFFC]], at: side, back: {leaves: [], why: "beside", node: k, p: p, i: i}, on: {leaves: [], why: "beside", node: k, p: p, i: i + 1}, unseen: []}
+}
+
+# The paragraph around a place, or what is a line by itself beside it, or an empty one.
+proc beside(p, i) {
+    alloc para := paragraph(p, i)
+    if p.t == 1 and not is_line(para) {
+        if i > 0 and kind(p.kids[i - 1]) == ATOM and is_block(p.kids[i - 1]) { return by_itself(p.kids[i - 1], 1) }
+        if i < length(p.kids) and kind(p.kids[i]) == ATOM and is_block(p.kids[i]) { return by_itself(p.kids[i], 0) }
+    }
+    return para
+}
+
+# The line that the caret stands in when it is at a place, with where it is in there.
+proc around(place) {
+    alloc [p, i] := place
+    alloc here := beside(p, i)
+    if is_line(here) { return here }
+    # no line is there: the next one, or the one before
+    alloc next := beyond(here, 1)
+    if next == none { next := beyond(here, -1) }
+    return next == none ? here : next
+}
+
+# Has an empty block a height all the same? Then the caret can stand in it.
+proc is_open(node) {
+    if is_host(node) or is_cell(node) { return true }
+    alloc st := D.style_of(node)
+    if st == false { return false }
+    if css.get(st, "display") == "list-item" and (css.get(st, "list-style-type") != "none" or css.get(st, "list-style-image") != "none") { return true }
+    for name in ["height", "min-height", "padding-top", "padding-bottom"] {
+        alloc h := css.get(st, name)
+        if type_of(h) == 5 and length(h) > 1 and type_of(h[1]) in [2, 3] and h[1] > 0 { return true }
+    }
+    return css.get(st, "border-top-width") + css.get(st, "border-bottom-width") > 0
+}
+proc is_line(para) {
+    if length(para.items) > 0 or para.on.why in ["br", "line"] { return true }
+    return para.back.why == "leave" and para.on.why == "leave" and is_open(para.on.node)
+}
+
+# The next paragraph that can be seen, or the one before; none in which one can write.
+proc beyond(para, way) {
+    alloc s := way > 0 ? para.on : para.back
+    loop true {
+        alloc at := none
+        match s.why {
+            case "leave" {
+                if is_host(s.node) or up(s.node) == false { return none }
+                at := way > 0 ? behind_it(s.node) : before_it(s.node)
+            }
+            case "enter" { at := [s.node, way > 0 ? 0 : length(s.node.kids)] }
+            case "br" { at := way > 0 ? behind_it(s.node) : before_it(s.node) }
+            case "atom" { return by_itself(s.node, way > 0 ? 0 : 1) }
+            case "line" { at := [s.p, way > 0 ? s.i + 1 : s.i - 1] }
+            case "beside" { at := [s.p, s.i] }
+        }
+        alloc next := paragraph(at[0], at[1])
+        if is_line(next) {
+            next.at := way > 0 ? 0 : length(next.items)
+            return next
+        }
+        s := way > 0 ? next.on : next.back
+    }
+}
+
+# The place before item k of a paragraph, as Chromium says it: behind what is before it, when there is something.
+proc place(para, k) {
+    alloc items := para.items
+    if k > 0 {
+        alloc it := items[k - 1]
+        return it[1] < 0 ? behind_it(it[0]) : [it[0], it[2]]
+    }
+    return front(para, 0)
+}
+# The same place, as close as can be to what comes after it.
+proc front(para, k) {
+    alloc items := para.items
+    if k < length(items) {
+        alloc it := items[k]
+        return it[1] < 0 ? before_it(it[0]) : [it[0], it[1]]
+    }
+    if para.on.why == "br" and (k == 0 or length(items) == 0) { return before_it(para.on.node) }
+    if k > 0 { return place(para, k) }
+    if para.on.why == "line" { return [para.on.p, para.on.i] }
+    return para.on.why == "leave" ? [para.on.node, 0] : [para.on.p, para.on.i]
+}
+
+proc key(para) { return [para.back.why, para.back.p.nid, para.back.i] }
+proc is_same_line(a, b) { return key(a) == key(b) }
+
+# The block that a node is in, itself if it is one; the host at last.
+proc block_of(node) {
+    loop node != false and not is_block(node) and not is_host(node) { node := up(node) }
+    return node
+}
+proc block_at(place) { return block_of(place[0]) }
+
+# --- changes, and how they are undone ------------------------------------------------------------------
+
+alloc undos := []              # what has been done: {name, steps, from, to, open}
+alloc redos := []
+alloc current := none          # what is being done now
+alloc typing := none           # the last one, as long as typing goes on in it
+alloc held_style := {}         # how the next letters are to look: see MARKS
+alloc held_at := none          # as long as this is selected
+alloc MOST := 1000             # that are kept
+alloc MOST_STEPS := 200000     # ... and of their steps
+alloc steps_kept := 0
+
+proc note(step) {
+    if current != none { append(current.steps, step) }
+    return none
+}
+proc insert(p, node, ref) {
+    alloc was := up(node)
+    if was != false { remove(node) }
+    D.insert_before(p, node, ref)
+    note(["came", p, node, ref, D.sibling(node, -1, false)])
+    return node
+}
+proc insert_at(place, node) {
+    alloc [p, i] := place
+    return insert(p, node, i < length(p.kids) ? p.kids[i] : false)
+}
+proc remove(node) {
+    alloc p := up(node)
+    if p == false { return false }
+    alloc i := index(node)
+    alloc next := i + 1 < length(p.kids) ? p.kids[i + 1] : false
+    alloc before := i > 0 ? p.kids[i - 1] : false
+    D.detach(node)
+    note(["went", p, node, next, before])
+    return true
+}
+# In a text, `count` characters from `at` on become `new`.
+proc words(node, at, count, new) {
+    alloc cps := utf8.cps(node.text)
+    alloc old := utf8.encode(cps[at:at + count])
+    if old == new { return node }
+    D.replace_data(node, at, count, new)
+    note(["words", node, at, old, new])
+    return node
+}
+proc attribute(node, name, v) {
+    alloc old := has_key(node.attrs, name) ? node.attrs[name] : none
+    if old == v { return node }
+    if v == none { D.remove_attr(node, name) } else { D.set_attr(node, name, v) }
+    note(["attribute", node, name, old, v])
+    if has_key(seen, f"{node.nid}") { seen := {} }
+    return node
+}
+# Cut a text in two. The first part is the new one, before the other, which is given.
+proc split(node, at) {
+    alloc cps := utf8.cps(node.text)
+    alloc first := D.new_text(utf8.encode(cps[:at]))
+    insert(up(node), first, node)
+    words(node, 0, at, "")
+    for one in kept {
+        if same(one[0], node) {
+            if one[1] >= at { one[1] := one[1] - at } else { one[0] := first }
+        }
+    }
+    return node
+}
+alloc kept := []               # places that go on in the right part when a text is cut in two
+
+proc element(tag) { return D.new_element(tag) }
+proc empty_line() { return element("br") }
+# A new element like this one, with nothing in it.
+proc like(node) {
+    alloc out := D.copy_node(node, false)
+    if has_key(out.attrs, "id") { D.remove_attr(out, "id") }
+    return out
+}
+
+# May a step still change this? Not what a script has put where nobody writes.
+proc is_ours(node) { return not is_there(node) or can_write(node) }
+proc undo_step(step) {
+    if not is_ours(step[1]) { return none }
+    match step[0] {
+        case "came" { if same(up(step[2]), step[1]) { D.detach(step[2]) } }
+        case "went" { put_between(step) }
+        case "words" { put_words(step[1], step[2], step[4], step[3]) }
+        case "attribute" { if step[3] == none { D.remove_attr(step[1], step[2]) } else { D.set_attr(step[1], step[2], step[3]) } }
+    }
+    return none
+}
+proc redo_step(step) {
+    if not is_ours(step[1]) { return none }
+    match step[0] {
+        case "came" { put_between(step) }
+        case "went" { if same(up(step[2]), step[1]) { D.detach(step[2]) } }
+        case "words" { put_words(step[1], step[2], step[3], step[4]) }
+        case "attribute" { if step[4] == none { D.remove_attr(step[1], step[2]) } else { D.set_attr(step[1], step[2], step[4]) } }
+    }
+    return none
+}
+# Between the same two nodes. A script may have changed the document meanwhile: then at one of them, or not at all.
+proc put_between(step) {
+    alloc [what, p, node, next, before] := step
+    # (a script has it somewhere else, or has put one into the other)
+    if up(node) != false or is_in(p, node) { return none }
+    if next != false and same(up(next), p) { return D.insert_before(p, node, next) }
+    if before != false and same(up(before), p) { return D.insert_before(p, node, D.sibling(before, 1, false)) }
+    if length(p.kids) == 0 { D.insert_before(p, node, false) }
+    return none
+}
+# (a script may have changed the text meanwhile: then only as far as it goes)
+proc put_words(node, at, old, new) {
+    alloc n := size(node)
+    alloc count := length(utf8.cps(old))
+    if at > n { return none }
+    D.replace_data(node, at, at + count > n ? n - at : count, new)
+    return none
+}
+
+# --- one thing that is done ----------------------------------------------------------------------------
+
+# What is selected, in order: [from, to], or none, also when it goes over the edge of what can be written in.
+proc chosen() {
+    alloc s := D.selected()
+    if s == none { return none }
+    s := [outside(at) for at in D.in_order(s)]
+    if not same(s[0][0], s[1][0]) {
+        alloc [one, other] := [host_of(s[0][0]), host_of(s[1][0])]
+        if one == false or other == false ? one != other : not same(one, other) { return none }
+    }
+    # a space that is not drawn is nothing
+    return not is_caret(s) and can_write(s[0][0]) and can_write(s[1][0]) and is_nothing(s) ? [s[0], s[0]] : s
+}
+# A place in something that cannot be seen or is one thing (a comment, a picture) is the one before that.
+proc outside(at) {
+    if not can_write(at[0]) { return at }
+    alloc node := at[0]
+    loop node != false and node.t != 9 and not is_host(node) and up(node) != false {
+        if node.t != 3 and kind(node) in [ATOM, NOTHING] { at := before_it(node) }
+        node := up(node)
+    }
+    return at
+}
+proc is_caret(s) { return same(s[0][0], s[1][0]) and s[0][1] == s[1][1] }
+proc same_places(a, b) { return a != none and b != none and same(a[0][0], b[0][0]) and same(a[1][0], b[1][0]) and a[0][1] == b[0][1] and a[1][1] == b[1][1] }
+proc choose(a, b) {
+    D.choose(a, b)
+    return none
+}
+proc stand(place) { return choose(place, place) }
+
+# Does `work` as one step that can be undone. Typing goes on in the step before when nothing else
+# came between: how == "in" for what comes in, "out" for what Backspace erases and "on" for Delete. Backspace
+# does not go into one step with what was typed before it.
+proc do_it(how, work) {
+    alloc from := D.selected()
+    fresh()
+    held()
+    alloc goes_on := how != "" and typing != none and same_places(from, typing.to) and (how != "out" or typing.how == "out")
+    if goes_on {
+        current := typing
+        current.how := how
+    } else {
+        current := {how: how, steps: [], from: from, to: none}
+        if how == "out" or how == "on" { held_style := {} }
+    }
+    alloc before := length(current.steps)
+    alloc out := false
+    try {
+        out := work()
+    } except e {
+        # half a change is worse than none
+        take_back(current, before)
+        current := none
+        typing := none
+        raise(e)
+    }
+    alloc did := current
+    current := none
+    did.to := D.selected()
+    if how == "" and length(did.steps) > before { held_style := {} }
+    held_at := did.to
+    if length(did.steps) > before {
+        redos := []
+        if not goes_on {
+            append(undos, did)
+        }
+        steps_kept += length(did.steps) - (goes_on ? before : 0)
+        loop length(undos) > MOST or steps_kept > MOST_STEPS and length(undos) > 1 { steps_kept -= length(list_pop(undos, 0).steps) }
+        typing := how == "" ? none : did
+    } elif goes_on { typing := did }
+    return out
+}
+# How the next letters are to look.
+proc held() {
+    if length(held_style) > 0 and not same_places(D.selected(), held_at) { held_style := {} }
+    return held_style
+}
+proc take_back(one, down) {
+    loop length(one.steps) > down {
+        undo_step(list_pop(one.steps, length(one.steps) - 1))
+    }
+    return none
+}
+# The user went somewhere else.
+proc moved() {
+    typing := none
+    held_style := {}
+    return none
+}
+
+proc can_undo() { return length(undos) > 0 }
+proc can_redo() { return length(redos) > 0 }
+proc is_there(node) { return D.is_connected(node) }
+proc undo() {
+    if length(undos) == 0 { return false }
+    alloc one := list_pop(undos, length(undos) - 1)
+    for i in 0..length(one.steps) { undo_step(one.steps[length(one.steps) - 1 - i]) }
+    append(redos, one)
+    typing := none
+    back_to(one.from)
+    return true
+}
+proc redo() {
+    if length(redos) == 0 { return false }
+    alloc one := list_pop(redos, length(redos) - 1)
+    for step in one.steps { redo_step(step) }
+    append(undos, one)
+    typing := none
+    back_to(one.to)
+    return true
+}
+proc back_to(s) {
+    if s == none { return none }
+    for i in 0..2 {
+        if not is_there(s[i][0]) or s[i][1] > size(s[i][0]) { return none }
+    }
+    return choose(s[0], s[1])
+}
+
+# --- taking apart ------------------------------------------------------------------------------------------
+
+# Cuts what is around a place in two, up to `top`, and gives the place in `top` that is between
+# the parts. Nothing empty is made.
+proc lift(at, top) {
+    alloc [p, i] := at
+    loop not same(p, top) {
+        if i == 0 {
+            i := index(p)
+            p := up(p)
+        } elif i >= size(p) {
+            i := index(p) + 1
+            p := up(p)
+        } else {
+            if p.t == 3 {
+                split(p, i)
+                i := index(p)
+                p := up(p)
+            } else {
+                alloc twin := D.copy_node(p, false)
+                insert_at(behind_it(p), twin)
+                loop length(p.kids) > i { insert(twin, p.kids[i], false) }
+                i := index(p) + 1
+                p := up(p)
+            }
+        }
+    }
+    return [p, i]
+}
+
+alloc PARTS := {table: 1, thead: 1, tbody: 1, tfoot: 1, tr: 1, td: 1, th: 1, caption: 1, colgroup: 1, col: 1}
+
+# Takes everything away between two places, texts in part. Cells of a table stay when the table does.
+proc clear(a, b) {
+    alloc over := [{}, {}]
+    for i in 0..2 {
+        alloc [node, at] := i == 0 ? a : b
+        over[i][f"{node.nid}"] := [at, false]
+        loop up(node) != false {
+            alloc p := up(node)
+            over[i][f"{p.nid}"] := [index(node), true]
+            node := p
+        }
+    }
+    alloc top := a[0]
+    loop not has_key(over[1], f"{top.nid}") { top := up(top) }
+    proc sweep(node, first, last) {
+        alloc key := f"{node.nid}"
+        alloc [from, in_a] := first ? over[0][key] : [0, false]
+        alloc [to, in_b] := last ? over[1][key] : [size(node), false]
+        if node.t == 3 { return words(node, from, to - from, "") }
+        alloc kids := node.kids[from:in_b ? to + 1 : to]
+        for i in 0..length(kids) {
+            alloc k := kids[i]
+            alloc starts := in_a and i == 0
+            alloc ends := in_b and i == length(kids) - 1
+            if starts or ends { sweep(k, starts, ends) } elif k.t == 1 and k.tag != "table" and has_key(PARTS, k.tag) { sweep(k, false, false) } else { remove(k) }
+        }
+        return none
+    }
+    return sweep(top, true, true)
+}
+
+# Is there nothing in it that is to be seen, not even an empty line?
+proc is_hollow(node) {
+    if node.t == 3 { return length(node.text) == 0 }
+    alloc what := kind(node)
+    if what == NOTHING { return node.t == 1 and length(node.kids) == 0 }
+    if what == ATOM or what == BREAK { return false }
+    # (a space in a span can be one that is seen)
+    for k in node.kids { if not is_hollow(k) and not (what == BLOCK and is_blank(k)) { return false } }
+    return true
+}
+proc is_blank(node) {
+    if node.t != 3 or keeps(node) == 2 { return false }
+    for cp in utf8.cps(node.text) { if not is_white(cp) { return false } }
+    return true
+}
+# Takes away an emptied node, and what is empty around it then, below `stop`. Gives the place where it was.
+proc prune(node, stop) {
+    loop not is_in(stop, node) and is_hollow(node) and not is_host(node) and not is_cell(node) {
+        alloc p := up(node)
+        alloc i := index(node)
+        remove(node)
+        if is_in(stop, p) or not is_hollow(p) or is_host(p) or is_cell(p) { return [p, i] }
+        node := p
+    }
+    return [node, 0]
+}
+
+# The nodes with what stands between a place and the end of its paragraph, all of them kids of its block.
+proc run_from(at) {
+    alloc para := paragraph(at[0], at[1])
+    alloc top := block_at(at)
+    alloc end := [para.on.p, para.on.i]
+    if para.on.why == "leave" { end := [top, length(top.kids)] }
+    # (that may cut the text in which it begins)
+    alloc begin := [at[0], at[1]]
+    append(kept, begin)
+    end := lift(end, top)
+    list_pop(kept)
+    alloc stop := end[1] < length(top.kids) ? top.kids[end[1]] : false
+    alloc start := lift(begin, top)
+    alloc last := stop == false ? length(top.kids) : index(stop)
+    return {top: top, nodes: start[1] < last ? top.kids[start[1]:last] : [], on: para.on, start: start}
+}
+
+# --- how things look, when they go somewhere else ------------------------------------------------------------
+
+alloc LOOKS := ["caret-color", "color", "font-family", "font-size", "font-style", "font-variant-caps", "font-weight", "letter-spacing", "orphans", "text-align", "text-indent", "text-transform", "white-space", "widows", "word-spacing"]
+alloc GO_ALONG := ["color", "font-family", "font-size", "font-style", "font-variant-caps", "font-weight", "letter-spacing", "text-transform", "word-spacing"]
+
+# What text of this block looks like because of what is around the block, not because of the block itself.
+proc brought(block) {
+    alloc out := {}
+    alloc p := up(block)
+    if p == false or p.t != 1 { return out }
+    for name in GO_ALONG {
+        alloc v := D.computed(block, name)
+        if v == D.computed(p, name) { out[name] := v }
+    }
+    return out
+}
+# In a span with that, where it would look different in the new block.
+proc dressed(nodes, look, block) {
+    alloc css_text := ""
+    for name, v in look {
+        if D.computed(block, name) != v { css_text += (css_text == "" ? "" : " ") + f"{name}: {name == "font-weight" and v == "400" ? "normal" : v};" }
+    }
+    if css_text == "" or length(nodes) == 0 { return nodes }
+    alloc span := element("span")
+    D.set_attr(span, "style", css_text)
+    insert(up(nodes[0]), span, nodes[0])
+    for node in nodes { insert(span, node, false) }
+    return [span]
+}
+
+# --- spaces -------------------------------------------------------------------------------------------------
+
+# Spaces beside each other, or at the edge of a paragraph, are not seen unless some of them are such
+# that no line ends there (U+00A0). Puts that right in the text around a place.
+proc spaces_at(node, at) {
+    if node.t != 3 or keeps(node) == 2 { return none }
+    alloc cps := utf8.cps(node.text)
+    proc is_space(cp) { return is_white(cp) or cp == 0xA0 }
+    alloc a := at
+    alloc b := at
+    loop a > 0 and is_space(cps[a - 1]) { a -= 1 }
+    loop b < length(cps) and is_space(cps[b]) { b += 1 }
+    if a == b { return none }
+    alloc starts := a == 0 and is_edge(scan(node, a, -1), -1)
+    alloc ends := b == length(cps) and is_edge(scan(node, b, 1), 1)
+    alloc n := b - a
+    alloc new := []
+    for i in 0..n {
+        append(new, i == n - 1 and ends ? 0xA0 : i % 2 == 1 ? 32 : n > 1 or starts ? 0xA0 : 32)
+    }
+    if cps[a:b] != new { words(node, a, n, utf8.encode(new)) }
+    return none
+}
+# Is there no more in the paragraph, or a space first?
+proc is_edge(found, way) {
+    for [what, k, x, y] in found.leaves {
+        if what == ATOM { return false }
+        if y > x { return keeps(k) != 2 and is_white(utf8.cps(k.text)[way > 0 ? x : y - 1]) }
+    }
+    return true
+}
+proc spaces(at) {
+    alloc [node, i] := at
+    if node.t == 3 { return spaces_at(node, i) }
+    return none
+}
+
+# --- taking away -------------------------------------------------------------------------------------------
+
+# Something for the caret to stand in, when a block is left without anything. Gives the caret.
+proc settle(at) {
+    alloc [p, i] := at
+    if p.t == 3 and size(p) == 0 {
+        i := index(p)
+        alloc gone := p
+        p := up(p)
+        remove(gone)
+    }
+    spaces([p, i])
+    alloc para := p.t == 3 ? paragraph(p, i) : beside(p, i)
+    for [k, a, b, n] in para.unseen {
+        # the space before or behind the caret is to stay one
+        if n == para.at and is_there(k) {
+            spaces_at(k, b)
+            para := p.t == 3 ? paragraph(p, i) : beside(p, i)
+            break
+        }
+    }
+    if length(para.items) > 0 {
+        alloc [q, j] := place(para, para.at)
+        if q.t == 3 { spaces_at(q, j) }
+        return [q, j]
+    }
+    # nothing is left in the line: spans without anything go
+    loop is_hollow(p) and not is_block(p) and not is_host(p) {
+        alloc gone := p
+        i := index(p)
+        p := up(p)
+        remove(gone)
+    }
+    if is_line(para) and para.on.why in ["br", "line"] { return front(para, 0) }
+    if is_host(p) and length([1 for k in p.kids if is_block(k) and kind(k) != NOTHING]) > 0 {
+        # beside blocks nothing is needed
+        alloc next := beyond(para, 1)
+        if next != none { return front(next, 0) }
+    }
+    return before_it(insert_at(p.t == 3 ? apart([p, i]) : [p, i], empty_line()))
+}
+
+proc cell_of(node) {
+    loop node != false and not is_cell(node) and not is_host(node) { node := up(node) }
+    return node
+}
+
+# Takes everything between two places away and joins the lines. Gives the caret.
+proc cut(a, b) {
+    alloc pb := around(b)
+    alloc pa := around(a)
+    if is_same_line(pa, pb) {
+        if pa.at >= pb.at { return place(pa, pa.at) }
+        return cut_items(pa, pb.at)
+    }
+    pb := clean(pb, [pb.at])
+    alloc goal := front(pb, pb.at)
+    alloc long := goal[0].t == 3 ? size(goal[0]) : 0
+    pa := clean(pa, [pa.at])
+    # (both can be in one text)
+    pb := around(goal[0].t == 3 ? [goal[0], goal[1] - (long - size(goal[0]))] : goal)
+    alloc from := place(pa, pa.at)
+    alloc to := front(pb, pb.at)
+    alloc ba := block_at(from)
+    alloc bb := block_at(to)
+    alloc joins := same(cell_of(ba), cell_of(bb))
+    # what is left of the last line, and how it looks
+    alloc rest := pb.at < length(pb.items)
+    alloc mark := rest ? pb.items[pb.at] : none
+    if not joins {
+        clear(from, to)
+        return settle(from)
+    }
+    alloc look := rest ? brought(bb) : {}
+    alloc first := pa.at == 0 and length(pa.items) > 0 ? front(pa, 0) : from
+    clear(first, to)
+    first := drop_empty(first, first)
+    alloc target := lift(first, ba)
+    alloc before := target[1] > 0 ? ba.kids[target[1] - 1] : false
+    alloc brought_in := none
+    if rest {
+        alloc begin := mark[1] < 0 ? before_it(mark[0]) : [mark[0], 0]
+        alloc run := run_from(begin)
+        alloc ref := target[1] < length(ba.kids) ? ba.kids[target[1]] : false
+        if length(run.nodes) > 0 and (ref == false or not same(ref, run.nodes[0])) {
+            for node in run.nodes { insert(ba, node, ref) }
+        }
+        if run.on.why == "br" {
+            alloc p := up(run.on.node)
+            remove(run.on.node)
+            prune(p, block_of(p))
+        }
+        if length(run.nodes) > 0 {
+            brought_in := last_of(dressed(run.nodes, look, ba))
+        }
+    } elif pb.on.why == "br" { remove(pb.on.node) }
+    if not same(bb, ba) and is_there(bb) { prune(bb, ba) }
+    if brought_in != none { close_line(brought_in) }
+    if before == false or not is_there(before) { return settle([ba, target[1] > length(ba.kids) ? length(ba.kids) : before == false ? 0 : target[1] - 1]) }
+    alloc at := end_of(before)
+    if rest { join_texts(at[0]) }
+    return settle(at)
+}
+# Two texts beside each other become one, when the first is here.
+proc join_texts(node) {
+    alloc next := node.t == 3 ? D.sibling(node, 1, false) : false
+    if next != false and next.t == 3 {
+        words(node, size(node), 0, next.text)
+        remove(next)
+    }
+    return none
+}
+# The last place in a node.
+proc end_of(node) {
+    if node.t == 3 { return [node, size(node)] }
+    return node.t == 1 and kind(node) == SPAN ? [node, length(node.kids)] : behind_it(node)
+}
+# What was brought to a line has another one behind it: a <br> between them, if no block ends or begins there.
+proc close_line(node) {
+    alloc para := paragraph(up(node), index(node) + 1)
+    if length(para.on.leaves) > 0 or para.on.why == "br" { insert_at(behind_it(node), empty_line()) }
+    return none
+}
+# ... within one line: the items from the caret up to another
+proc cut_items(para, k) {
+    para := clean(para, [para.at, k])
+    alloc from := front(para, para.at)
+    alloc to := place(para, k)
+    alloc before := para.at > 0 ? place(para, para.at) : none
+    clear(from, to)
+    if before != none {
+        drop_empty(from, to)
+        return settle(before)
+    }
+    alloc at := drop_empty(from, to)
+    return settle(at)
+}
+# Takes texts and spans away that are empty now. Gives a place that is where they were.
+proc drop_empty(from, to) {
+    alloc at := from
+    for [node, i] in [to, from] {
+        if is_there(node) and node.t != 9 {
+            alloc block := block_of(node)
+            # (with the last of two the first can go as well)
+            if node.t == 3 and size(node) == 0 or node.t == 1 and not is_block(node) and is_hollow(node) and not is_host(node) {
+                alloc was := prune(node, block)
+                if not is_there(from[0]) { at := was }
+            }
+        }
+    }
+    return is_there(at[0]) ? at : to
+}
+
+# The character before item k (way -1) or behind it (1), as the user sees one: how many items.
+proc one_letter(para, way) {
+    alloc k := para.at
+    alloc cps := [it[3] for it in para.items]
+    if way < 0 { return k - unicode.erase_from(cps, k) }
+    return unicode.step_on(cps, k) - k
+}
+
+# Backspace (-1) or Delete (1), or by a word or a line. Gives false when there is nothing to do.
+proc erase(way) {
+    alloc s := chosen()
+    if s == none or not can_write(s[0][0]) { return false }
+    if not is_caret(s) {
+        hold(s)
+        only_special(s[0][0])
+        stand(cut(s[0], s[1]))
+        return true
+    }
+    alloc para := around(s[0])
+    if way < 0 ? para.at > 0 : para.at < length(para.items) {
+        alloc n := one_letter(para, way)
+        alloc k := way < 0 ? para.at - n : para.at
+        alloc it := para.items[k]
+        hold_item(it)
+        only_special(it[0])
+        if it[1] < 0 and is_block(it[0]) { return without(it[0]) }
+        stand(cut_items({**para, at: k}, k + n))
+        return true
+    }
+    alloc item := list_item(s[0][0])
+    if way < 0 and length(para.items) == 0 and item != false and is_alone_in(para, item) and first_kid(up(item), item) {
+        stand(leave_list(item))
+        return true
+    }
+    alloc next := beyond(para, way)
+    if next == none {
+        if way < 0 and length(para.items) == 0 and is_line(para) and beyond(para, 1) == none { return bare(para) }
+        return false
+    }
+    alloc here := place(para, para.at)
+    alloc there := way < 0 ? place(next, next.at) : front(next, 0)
+    if not same(cell_of(here[0]), cell_of(there[0])) {
+        alloc table := table_between(here[0], there[0])
+        if table == false { return false }
+        choose(way < 0 ? before_it(table) : here, way < 0 ? here : behind_it(table))
+        return true
+    }
+    if next.back.why == "beside" { return without(next.items[0][0]) }
+    alloc above := way < 0 ? next : para
+    alloc below := way < 0 ? here : there
+    alloc empty := block_at(way < 0 ? there : here)
+    if length(above.items) == 0 and above.on.why == "br" and is_further_in(block_at(below), empty) and (is_host(empty) or is_in(below[0], empty) or is_alone_in(above, empty)) {
+        # an empty line goes, and what is further in stays there
+        alloc p := up(above.on.node)
+        remove(above.on.node)
+        prune(p, host_of(p))
+        stand(front(around(below), 0))
+        return true
+    }
+    if way < 0 { stand(cut(there, here)) } else { stand(cut(here, there)) }
+    return true
+}
+# Does a block stand further from the edge than another, by lists and quotations?
+proc is_further_in(block, other) { return steps_in(block) > steps_in(other) or is_host(other) and not same(block, other) }
+proc steps_in(node) {
+    alloc n := 0
+    loop node != false and not is_host(node) {
+        if is_list(node) or node.t == 1 and node.tag in ["blockquote", "dd", "figure"] { n += 1 }
+        node := up(node)
+    }
+    return n
+}
+# Is nothing that can be seen between these two places?
+proc is_nothing(s) {
+    alloc a := around(s[0])
+    alloc b := around(s[1])
+    return is_same_line(a, b) and a.at == b.at
+}
+proc table_between(here, there) {
+    alloc node := there
+    alloc out := false
+    loop node != false and not is_in(here, node) {
+        if is_el(node, "table") { out := node }
+        node := up(node)
+    }
+    return out
+}
+# A picture that is a line by itself, or an <hr>, goes.
+proc without(node) {
+    alloc s := chosen()
+    alloc at := s[0]
+    if at[0].nid == up(node).nid {
+        alloc i := index(node)
+        remove(node)
+        stand(settle([at[0], i]))
+    } else {
+        remove(node)
+    }
+    return true
+}
+# Backspace in the only line there is, an empty one: the block around it goes.
+proc bare(para) {
+    alloc host := host_of(para.on.p)
+    if host == false or is_cell(host) { return false }
+    alloc block := block_of(para.back.p)
+    if same(block, host) { return false }
+    alloc top := block
+    loop not same(up(top), host) { top := up(top) }
+    alloc at := before_it(top)
+    remove(top)
+    if length(host.kids) > 0 and not is_line(around(at)) { insert_at(at, empty_line()) }
+    stand(at)
+    return true
+}
+
+# --- lists ---------------------------------------------------------------------------------------------------
+
+proc list_item(node) {
+    loop node != false and not is_host(node) {
+        if is_el(node, "li") and is_list(up(node)) { return node }
+        if is_cell(node) { return false }
+        node := up(node)
+    }
+    return false
+}
+# Is this paragraph all that there is in the node?
+proc is_alone_in(para, node) {
+    return is_first_in(para, node) and is_last_in(para, node)
+}
+proc is_first_in(para, node) {
+    if para.back.why != "leave" { return false }
+    alloc k := para.back.node
+    loop not same(k, node) {
+        if not is_in(k, node) or not first_kid(up(k), k) { return false }
+        k := up(k)
+    }
+    return true
+}
+proc is_last_in(para, node) {
+    alloc s := para.on
+    if s.why == "br" {
+        # one at the end of a block is not a line by itself
+        s := scan(up(s.node), index(s.node) + 1, 1)
+        if length(collected(scan(para.on.p, para.on.i, -1), s).on.leaves) > 0 and not only_blank(s.leaves) { return false }
+    }
+    if s.why != "leave" { return false }
+    alloc k := s.node
+    loop not same(k, node) {
+        if not is_in(k, node) or not last_kid(up(k), k) { return false }
+        k := up(k)
+    }
+    return true
+}
+proc only_blank(leaves) {
+    for [what, k, a, b] in leaves {
+        if what == ATOM or not is_blank(k) { return false }
+    }
+    return true
+}
+proc first_kid(p, node) {
+    for k in p.kids {
+        if same(k, node) { return true }
+        if not is_blank(k) and k.t in [1, 3] { return false }
+    }
+    return true
+}
+proc last_kid(p, node) {
+    alloc i := length(p.kids) - 1
+    loop i >= 0 {
+        if same(p.kids[i], node) { return true }
+        if not is_blank(p.kids[i]) and p.kids[i].t in [1, 3] { return false }
+        i -= 1
+    }
+    return true
+}
+
+# An empty item becomes a line behind its list, or between the halves of it; in a list within an item,
+# the next item of the outer one. Gives the caret.
+proc leave_list(item) {
+    alloc list := up(item)
+    alloc outer := up(list)
+    if is_el(outer, "li") and is_list(up(outer)) {
+        # what comes after it in the inner list goes with it
+        alloc after := behind_it(outer)
+        alloc more := list.kids[index(item) + 1:]
+        insert_at(after, item)
+        if length(more) > 0 {
+            alloc twin := D.copy_node(list, false)
+            insert(item, twin, false)
+            for k in more { insert(twin, k, false) }
+        }
+        if is_hollow(list) { remove(list) }
+        return start_of(item)
+    }
+    alloc at := index(item)
+    alloc line := element("div")
+    insert(line, empty_line(), false)
+    alloc spot := lift([list, at], outer)
+    remove(item)
+    if is_there(list) and is_hollow(list) {
+        spot := before_it(list)
+        remove(list)
+    }
+    insert_at(spot, line)
+    # the second half may be empty now
+    alloc next := D.sibling(line, 1, false)
+    if next != false and is_list(next) and is_hollow(next) { remove(next) }
+    return [line, 0]
+}
+# The first place in a node where the caret can stand.
+proc start_of(node) {
+    alloc para := paragraph(node, 0)
+    loop not is_line(para) {
+        alloc next := beyond(para, 1)
+        if next == none { return [node, 0] }
+        para := next
+    }
+    return front(para, 0)
+}
+
+# --- new lines --------------------------------------------------------------------------------------------------
+
+proc is_heading(node) { return node.t == 1 and node.tag in ["h1", "h2", "h3", "h4", "h5", "h6"] }
+
+# What is selected goes first, whatever comes in its place. Gives the caret, or none.
+proc emptied() {
+    alloc s := chosen()
+    if s == none or not can_write(s[0][0]) { return none }
+    if is_caret(s) { return s[0] }
+    hold(s)
+    alloc at := cut(s[0], s[1])
+    stand(at)
+    return at
+}
+
+alloc separator := "div"
+
+# Enter.
+proc new_paragraph() {
+    alloc at := emptied()
+    if at == none { return false }
+    alloc para := around(at)
+    para := clean(para, [para.at])
+    at := place(para, para.at)
+    if para.back.why == "beside" { return line_beside(para) }
+    alloc block := block_at(at)
+    if is_cell(block) or block.tag == "pre" or is_plain(block) { return new_line() }
+    if is_host(block) and not can_hold(block) { return new_line() }
+    alloc item := list_item(at[0])
+    if item != false and length(para.items) == 0 and is_alone_in(para, item) {
+        stand(leave_list(item))
+        return true
+    }
+    alloc first := para.at == 0 and (is_first_in(para, block) or is_host(block) and para.back.why in ["enter", "atom"])
+    alloc last := is_last_in(para, block) and para.at == length(para.items)
+    # of a paragraph in an item, at its edge: the item is what goes on
+    if item != false and not same(item, block) and last and is_last_in(para, item) { block := item }
+    if is_host(block) {
+        alloc line := element(separator)
+        if first and not last {
+            insert(line, empty_line(), false)
+            insert_at(lift(front(para, 0), block), line)
+            return true
+        }
+        if last {
+            if length(para.items) == 0 and length(undos) >= 0 and para.back.why == "leave" {
+                # an empty host: both lines are made
+                alloc before := element(separator)
+                alloc old := para.on.why == "br" ? para.on.node : empty_line()
+                insert(block, before, false)
+                insert(before, old, false)
+            }
+            insert(block, line, false)
+            stand([wrappers(at, line, block), 0])
+            return true
+        }
+        if para.at == 0 and para.back.why in ["br", "line"] {
+            alloc start := front(para, 0)
+            para := around(behind_it(insert_at(start[0].t == 3 ? apart(start) : start, empty_line())))
+        }
+        alloc cut_at := lift(front(para, para.at), block)
+        alloc more := block.kids[cut_at[1]:]
+        insert_at(cut_at, line)
+        for k in more { insert(line, k, false) }
+        return after_split(at, line)
+    }
+    if last {
+        alloc next := is_heading(block) ? element(separator) : D.copy_node(block, false)
+        insert_at(behind_it(block), next)
+        alloc into := next
+        if same(block, item) and not same(block_at(at), item) {
+            # the blocks in the item come again too
+            alloc chain := []
+            alloc b := block_at(at)
+            loop not same(b, item) {
+                append(chain, b)
+                b := up(b)
+            }
+            for i in 0..length(chain) { into := insert(into, D.copy_node(chain[length(chain) - 1 - i], false), false) }
+        }
+        stand([wrappers(at, into, block_at(at)), 0])
+        return true
+    }
+    if first {
+        alloc line := D.copy_node(block, false)
+        insert(line, empty_line(), false)
+        insert_at(before_it(block), line)
+        return true
+    }
+    if para.at == 0 and para.back.why in ["br", "line"] {
+        # what is before it ends with a line of its own
+        alloc start := front(para, 0)
+        para := around(behind_it(insert_at(start[0].t == 3 ? apart(start) : start, empty_line())))
+    }
+    alloc between := lift(front(para, para.at), up(block))
+    return after_split(at, between[0].kids[between[1]])
+}
+# The end of the first part and the start of the second can have spaces that are not seen any more.
+proc after_split(at, second) {
+    keep_first(second, 0)
+    alloc start := start_of(second)
+    alloc before := beyond(around(start), -1)
+    if before != none {
+        alloc end := place(before, length(before.items))
+        for [k, x, y, n] in before.unseen { if n == length(before.items) { end := [k, y] } }
+        if end[0].t == 3 { spaces_at(end[0], end[1]) }
+    }
+    stand(start)
+    return true
+}
+# A space at the start of a line that is new there is to be seen as before.
+proc keep_first(node, at) {
+    for [what, k, x, y] in scan(node, at, 1).leaves {
+        if what == ATOM { return none }
+        if y > x { return spaces_at(k, x) }
+    }
+    return none
+}
+# The spans around a place are made again in a new line, but for links, and a <br> in them. Gives what holds that.
+proc wrappers(at, into, block) {
+    alloc chain := []
+    alloc node := at[0]
+    loop node != false and not same(node, block) and not is_block(node) {
+        if node.t == 1 and node.tag != "a" { append(chain, node) }
+        node := up(node)
+    }
+    for i in 0..length(chain) { into := insert(into, D.copy_node(chain[length(chain) - 1 - i], false), false) }
+    insert(into, empty_line(), false)
+    return into
+}
+# May there be a <div> in it?
+proc can_hold(node) { return not (node.tag in ["p", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "span", "a", "b", "i", "em", "strong", "label"]) }
+# contenteditable="plaintext-only"
+proc is_plain(node) {
+    loop node != false {
+        if node.t == 1 and has_key(node.attrs, "contenteditable") { return u.lower(node.attrs["contenteditable"]) == "plaintext-only" }
+        node := up(node)
+    }
+    return false
+}
+
+# An empty line before or behind something that is a line by itself.
+proc line_beside(para) {
+    alloc k := para.back.node
+    alloc line := element(separator)
+    insert(line, empty_line(), false)
+    insert_at(para.at > 0 ? behind_it(k) : before_it(k), line)
+    if para.at > 0 { stand([line, 0]) }
+    return true
+}
+
+# Shift and Enter.
+proc new_line() {
+    alloc at := emptied()
+    if at == none { return false }
+    alloc para := around(at)
+    para := clean(para, [para.at])
+    at := place(para, para.at)
+    if para.back.why == "beside" {
+        alloc k := para.back.node
+        alloc br := empty_line()
+        insert_at(para.at > 0 ? behind_it(k) : before_it(k), br)
+        stand(para.at > 0 ? before_it(br) : before_it(k))
+        return true
+    }
+    alloc block := block_at(at)
+    alloc ends := para.at == length(para.items)
+    alloc by_letter := block.tag != "pre" and looks(block)[1] in ["pre", "pre-wrap", "break-spaces", "pre-line"]
+    alloc spot := ends or para.at == 0 ? place(para, para.at) : front(para, para.at)
+    if spot[0].t == 3 { spot := apart(spot) }
+    alloc br := by_letter ? D.new_text("\n") : empty_line()
+    insert_at(spot, br)
+    if ends and not (para.on.why in ["br", "line"]) {
+
+        alloc other := by_letter ? D.new_text("\n") : empty_line()
+        insert_at(behind_it(br), other)
+        stand(by_letter ? [other, 0] : before_it(other))
+        return true
+    }
+    keep_first(up(br), index(br) + 1)
+    stand(front(paragraph(up(br), index(br) + 1), 0))
+    return true
+}
+# The place between nodes that is the same as one in a text, which is cut in two if need be.
+proc apart(at) {
+    alloc [node, i] := at
+    if i == 0 { return before_it(node) }
+    if i == size(node) { return behind_it(node) }
+    split(node, i)
+    return before_it(node)
+}
+
+# --- text -------------------------------------------------------------------------------------------------------
+
+# How the text looked that is taken away: what is typed in its place is to look the same.
+proc hold(s) {
+    if s[0][0].t == 3 and s[0][1] > 0 { return hold_item([s[0][0], 0, 0, 0]) }
+    alloc para := around(s[0])
+    if length(para.items) > 0 { hold_item(para.items[para.at < length(para.items) ? para.at : para.at - 1]) }
+    return none
+}
+# What was erased is remembered only as far as it was not as its block is.
+proc only_special(node) {
+    alloc usual := marks_of(block_of(node))
+    held_style := {name: held_style[name] for name in held_style if held_style[name] != usual[name]}
+    return none
+}
+proc hold_item(it) {
+    held_style := {}
+    if it[1] < 0 { return none }
+    held_style := marks_of(up(it[0]))
+    # how links look is not what is meant, nor how much smaller lifted letters are
+    alloc link := link_around(it[0])
+    if link != false { for name in ["ink", "underline"] { held_style[name] := mark_at(up(link), name) } }
+    alloc lifted := outer(it[0], proc(p) { return p.tag in ["sup", "sub"] })
+    if lifted != false { held_style.size := mark_at(up(lifted), "size") }
+    return none
+}
+
+proc link_around(node) {
+    loop node != false and not is_block(node) {
+        if is_el(node, "a") and has_key(node.attrs, "href") { return node }
+        node := up(node)
+    }
+    return false
+}
+
+# Letters, without new lines. Gives false when nobody can write there.
+proc write(text) {
+    alloc s := chosen()
+    if s != none and not is_caret(s) and same(s[0][0], s[1][0]) and s[0][0].t == 3 and can_write(s[0][0]) and is_same_line(around(s[0]), around(s[1])) {
+        # within one text: what comes in its place stays in the same spans, also in a link
+        alloc [node, a] := s[0]
+        alloc para := around(s[0])
+        alloc n := around(s[1]).at - para.at
+        para := clean(para, [para.at, para.at + n])
+        a := para.items[para.at][1]
+        # (with the spaces between that are not drawn)
+        words(node, a, para.items[para.at + n - 1][2] - a, text)
+        n := length(utf8.cps(text))
+        spaces_at(node, a)
+        spaces_at(node, a + n)
+        stand([node, a + n])
+        return true
+    }
+    alloc at := emptied()
+    if at == none { return false }
+    alloc para := around(at)
+    para := clean(para, [para.at])
+    at := place(para, para.at)
+    if para.back.why == "beside" {
+        # a line of its own beside something that is one
+        alloc line := D.new_text(text)
+        insert_at(para.at > 0 ? behind_it(para.back.node) : before_it(para.back.node), line)
+        dress(line, 0, size(line))
+        spaces_at(line, 0)
+        spaces_at(line, size(line))
+        stand([line, size(line)])
+        return true
+    }
+    alloc spot := para.at > 0 ? place(para, para.at) : front(para, 0)
+    if length(para.items) == 0 and not is_line(para) and not is_host(block_at(at)) { return false }
+    # at the edge of a link one writes beside it
+    alloc link := link_around(spot[0])
+    if link != false and length(para.items) == 0 {
+        spot := para.on.why == "br" and is_last_in(para, link) ? behind_it(link) : lift(spot, up(link))
+    } elif link != false {
+        alloc inside := seen_in(link)
+        if para.at > 0 and same(last_of(inside), para.items[para.at - 1][0]) and (para.at == length(para.items) or not is_in(para.items[para.at][0], link)) {
+            spot := behind_it(link)
+        } elif para.at == 0 and same(inside[0], para.items[0][0]) { spot := before_it(link) }
+    }
+    alloc node := spot[0]
+    alloc from := spot[1]
+    if node.t != 3 {
+        node := D.new_text("")
+        insert_at(spot, node)
+        from := 0
+    }
+    alloc n := length(utf8.cps(text))
+    # the <br> that held an empty line open
+    if length(para.items) == 0 and para.on.why == "br" and is_last_in(para, block_at(at)) { remove(para.on.node) }
+    words(node, from, 0, text)
+    dress(node, from, n)
+    if length(para.items) == 0 and para.on.why == "line" and same(para.on.p, node) and size(node) == from + n + 1 and is_edge(scan(node, size(node), 1), 1) { words(node, from + n, 1, "") }
+    # (the text may be in a node of its own now)
+    alloc end := last_dressed == none ? [node, from + n] : last_dressed
+    spaces_at(node, last_dressed == none ? from : 0)
+    spaces_at(end[0], end[1])
+    stand(end)
+    return true
+}
+alloc last_dressed := none
+
+# Gives new letters the look that was asked for.
+proc dress(node, from, n) {
+    last_dressed := none
+    if length(held_style) == 0 or n == 0 { return none }
+    alloc want := held_style
+    held_style := {}
+    alloc differ := {name: v for name, v in want if not looks_so(up(node), name, v)}
+    if length(differ) == 0 { return none }
+    alone(node, from, from + n)
+    for name in MARKS { if has_key(differ, name) { put_on([[node, 0, size(node)]], name, differ[name]) } }
+    last_dressed := [node, size(node)]
+    return none
+}
+
+# --- looks of letters ---------------------------------------------------------------------------------------------
+
+# Every look has a name here, and a value as in CSS:
+#   prop    the property
+#   tags    elements that stand for it. The first is what is made for the value `on`
+#   attr    what <font> has for it
+alloc MARKS := {
+    bold: {prop: "font-weight", tags: ["b", "strong"], on: "bold", off: "normal"},
+    italic: {prop: "font-style", tags: ["i", "em"], on: "italic", off: "normal"},
+    underline: {prop: "text-decoration-line", tags: ["u", "ins"], on: "underline", off: "none"},
+    strike: {prop: "text-decoration-line", tags: ["strike", "s", "del"], on: "line-through", off: "none"},
+    ink: {prop: "color", tags: [], off: "", attr: "color"},
+    paper: {prop: "background-color", tags: [], off: ""},
+    face: {prop: "font-family", tags: [], off: "", attr: "face"},
+    size: {prop: "font-size", tags: [], off: "", attr: "size"},
+    # (the last one is the innermost: what is lifted is smaller than the letters around it)
+    lifted: {prop: "vertical-align", tags: ["sup", "sub"], on: "super", off: "baseline"}
+}
+alloc with_css := false        # execCommand("styleWithCSS")
+
+# What a look is in an element.
+proc mark_at(node, name) {
+    alloc mark := MARKS[name]
+    match name {
+        case "bold" {
+            alloc v := D.computed(node, mark.prop)
+            return v == "" ? "normal" : u.to_int(v, 400) >= 600 ? "bold" : "normal"
+        }
+        case "underline" { return is_drawn(node, mark.on) ? mark.on : "none" }
+        case "strike" { return is_drawn(node, mark.on) ? mark.on : "none" }
+        case "lifted" {
+            loop node != false and node.t == 1 and not is_block(node) {
+                alloc v := D.computed(node, mark.prop)
+                if v in ["super", "sub"] { return v }
+                node := up(node)
+            }
+            return "baseline"
+        }
+        case "paper" {
+            loop node != false and node.t == 1 {
+                alloc v := D.computed(node, mark.prop)
+                if v != "rgba(0, 0, 0, 0)" and v != "" { return v }
+                if is_host(node) { break }
+                node := up(node)
+            }
+            return "rgba(0, 0, 0, 0)"
+        }
+    }
+    return D.computed(node, mark.prop)
+}
+# A line under or through a text is drawn by any element around it.
+proc is_drawn(node, line) {
+    loop node != false and node.t == 1 {
+        if line in u.words(D.computed(node, "text-decoration-line")) { return true }
+        node := up(node)
+    }
+    return false
+}
+proc looks_so(node, name, v) {
+    alloc now := mark_at(node, name)
+    return now == v or name in ["ink", "paper", "face", "size"] and now == meant(name, v)
+}
+# A colour as a number, 0xAARRGGBB, or false
+proc colour(text) {
+    if not css.is_right("color", text) { return false }
+    alloc toks := [t for t in css.tokenize_str(text) if t[0] != 6]
+    alloc c := length(toks) == 1 ? css.color_of(toks[0]) : false
+    return type_of(c) == 2 ? c : false
+}
+# A value as getComputedStyle() says it.
+proc meant(name, v) {
+    if name == "ink" or name == "paper" {
+        alloc c := colour(v)
+        return type_of(c) == 2 ? computed.color(c) : v
+    }
+    return v
+}
+proc marks_of(node) { return {name: mark_at(node, name) for name in MARKS} }
+
+# Cuts a text so that the letters from a to b have a node of their own, which is the one that is given.
+proc alone(node, a, b) {
+    alloc n := size(node)
+    if b < n {
+        alloc rest := D.new_text(utf8.encode(utf8.cps(node.text)[b:]))
+        insert_at(behind_it(node), rest)
+        words(node, b, n - b, "")
+    }
+    if a > 0 { split(node, a) }
+    return node
+}
+
+# All letters and pictures between two places: [node, from, to], from is -1 for a picture.
+# With `lines` also the <br> of the empty lines.
+proc leaves_in(a, b, lines) {
+    alloc out := []
+    alloc last := around(b)
+    alloc para := around(a)
+    alloc start := para.at
+    loop true {
+        alloc same_one := is_same_line(para, last)
+        alloc end := same_one ? last.at : length(para.items)
+        for i in start..end {
+            alloc [k, x, y, cp] := para.items[i]
+            alloc n := length(out)
+            if n > 0 and x >= 0 and same(out[n - 1][0], k) { out[n - 1][2] := y } else { append(out, [k, x, y]) }
+        }
+        if same_one { return out }
+        if lines and length(para.items) == 0 and para.on.why == "br" { append(out, [para.on.node, -1, -1]) }
+        para := beyond(para, 1)
+        if para == none { return out }
+        start := 0
+    }
+}
+
+# Does `work` with every leaf that is selected, each a node of its own, and selects the same letters again.
+proc on_leaves(s, work) {
+    alloc back := not same_places(D.selected(), s)
+    alloc leaves := leaves_in(s[0], s[1], true)
+    for leaf in leaves {
+        if leaf[1] >= 0 {
+            alone(leaf[0], leaf[1], leaf[2])
+            leaf[1] := 0
+            leaf[2] := size(leaf[0])
+        }
+    }
+    work(leaves)
+    if length(leaves) > 0 {
+        alloc first := leaves[0]
+        alloc last := last_of(leaves)
+        alloc a := first[1] < 0 ? before_it(first[0]) : [first[0], 0]
+        alloc b := last[1] < 0 ? (last[0].tag == "br" ? before_it(last[0]) : behind_it(last[0])) : [last[0], size(last[0])]
+        # an end beside what is selected stays where it is
+        if not is_among(s[0][0], leaves) and is_there(s[0][0]) and s[0][0].t == 3 { a := s[0] }
+        if not is_among(s[1][0], leaves) and is_there(s[1][0]) and s[1][0].t == 3 { b := s[1] }
+        if back { choose(b, a) } else { choose(a, b) }
+    }
+    return true
+}
+proc is_among(node, leaves) {
+    for leaf in leaves { if same(leaf[0], node) { return true } }
+    return false
+}
+
+# The style attribute as a list of declarations (see blocks.omg), and back
+proc declared(node) { return has_key(node.attrs, "style") ? blocks.read(node.attrs["style"]) : [] }
+proc declare(node, list) { return attribute(node, "style", length(list) == 0 ? none : blocks.text(list)) }
+
+# Has this very element the look?
+proc carries(node, name) {
+    alloc mark := MARKS[name]
+    if node.tag in mark.tags { return true }
+    if node.tag == "font" and has_key(mark, "attr") and has_key(node.attrs, mark.attr) { return true }
+    alloc v := blocks.value(declared(node), mark.prop)
+    return name == "underline" or name == "strike" ? mark.on in u.words(v) : v != ""
+}
+# Takes the look from an element, and the element away when it was there for nothing else.
+proc strip(node, name) {
+    alloc mark := MARKS[name]
+    if has_key(node.attrs, "style") {
+        alloc list := declared(node)
+        alloc v := blocks.value(list, mark.prop)
+        alloc rest := name == "underline" or name == "strike" ? [w for w in u.words(v) if w != mark.on and w != "none"] : []
+        if blocks.set(list, mark.prop, list_join(rest, " "), false) or length(list) == 0 { declare(node, list) }
+    }
+    if node.tag == "font" and has_key(mark, "attr") { attribute(node, mark.attr, none) }
+    if node.tag in mark.tags {
+        if length(node.attrs) == 0 { return unwrap(node) }
+        # what else it says stays, on a span
+        alloc span := element("span")
+        for key, v in node.attrs { D.set_attr(span, key, v) }
+        insert(up(node), span, node)
+        loop length(node.kids) > 0 { insert(span, node.kids[0], false) }
+        return remove(node)
+    }
+    if node.tag in ["span", "font"] and length(node.attrs) == 0 { return unwrap(node) }
+    return none
+}
+proc unwrap(node) {
+    alloc p := up(node)
+    loop length(node.kids) > 0 { insert(p, node.kids[0], node) }
+    return remove(node)
+}
+
+# The outermost span around a leaf for which `is_it`, or false.
+proc outer(leaf, is_it) {
+    alloc out := false
+    alloc p := up(leaf)
+    loop p != false and p.t == 1 and not is_block(p) and not is_host(p) {
+        if is_it(p) { out := p }
+        p := up(p)
+    }
+    return out
+}
+# Cuts such spans so that they end where the leaves do, and does `work` with those around them.
+proc free(leaves, is_it, work) {
+    for i in 0..length(leaves) {
+        alloc leaf := leaves[i][0]
+        alloc span := outer(leaf, is_it)
+        loop span != false {
+            # as many of the leaves as are in it
+            alloc j := i
+            loop j + 1 < length(leaves) and is_in(leaves[j + 1][0], span) { j += 1 }
+            alloc p := up(span)
+            lift(behind_it(leaves[j][0]), p)
+            alloc a := lift(before_it(leaf), p)
+            work(p.kids[a[1]])
+            span := outer(leaf, is_it)
+        }
+    }
+    return none
+}
+
+# Runs of leaves that stand beside each other: with(first, last), both kids of one node.
+proc each_run(leaves, with) {
+    alloc i := 0
+    loop i < length(leaves) {
+        alloc first := leaves[i][0]
+        alloc last := first
+        alloc p := up(first)
+        alloc j := i + 1
+        loop j < length(leaves) {
+            # the next sibling, when all that is seen of it is in the list
+            alloc k := D.sibling(last, 1, false)
+            if k == false or not is_in(leaves[j][0], k) or k.t == 1 and kind(k) == BLOCK { break }
+            alloc n := length(seen_in(k))
+            alloc m := j
+            loop m < length(leaves) and is_in(leaves[m][0], k) { m += 1 }
+            if m - j < n { break }
+            last := k
+            j := m
+        }
+        with(first, last)
+        i := j
+    }
+    return none
+}
+# The texts and pictures in a node that are to be seen.
+proc seen_in(node) {
+    if node.t == 3 { return length(node.text) > 0 ? [node] : [] }
+    if kind(node) in [ATOM, BREAK] { return [node] }
+    if kind(node) == NOTHING { return [] }
+    alloc out := []
+    for k in node.kids { for it in seen_in(k) { append(out, it) } }
+    return out
+}
+proc wrap(first, last, around_it) {
+    alloc p := up(first)
+    insert(p, around_it, first)
+    loop true {
+        alloc k := D.sibling(around_it, 1, false)
+        insert(around_it, k, false)
+        if same(k, last) { break }
+    }
+    return around_it
+}
+# Joins an element with those beside it that are the same.
+proc join_same(node) {
+    alloc before := D.sibling(node, -1, false)
+    if is_twin(before, node) {
+        loop length(before.kids) > 0 { insert(node, last_of(before.kids), node.kids[0]) }
+        remove(before)
+    }
+    alloc after := D.sibling(node, 1, false)
+    if is_twin(after, node) {
+        loop length(after.kids) > 0 { insert(node, after.kids[0], false) }
+        remove(after)
+    }
+    return node
+}
+proc is_twin(a, b) { return a != false and a.t == 1 and a.tag == b.tag and a.attrs == b.attrs and length(b.kids) > 0 }
+
+# Gives leaves, each a node of its own, a look.
+proc put_on(leaves, name, v) {
+    alloc mark := MARKS[name]
+    free(leaves, proc(p) { return carries(p, name) }, proc(p) { return strip(p, name) })
+    alloc todo := [leaf for leaf in leaves if not looks_so(up(leaf[0]), name, v)]
+    each_run(todo, proc(first, last) {
+        alloc p := up(first)
+        alloc whole := D.sibling(first, -1, false) == false and D.sibling(last, 1, false) == false and p.tag in ["span", "font"]
+        alloc one := same(first, last) and is_el(first, "span") ? first : whole and is_kept(p) ? p : false
+        if not with_css and has_key(mark, "attr") and in_font(name, v) != "" {
+            if one != false and one.tag == "font" { return attribute(one, mark.attr, in_font(name, v)) }
+            alloc font := element("font")
+            D.set_attr(font, mark.attr, in_font(name, v))
+            return join_same(wrap(first, last, font))
+        }
+        if not with_css and length(mark.tags) > 0 and v != mark.off {
+            return join_same(wrap(first, last, element(v == "sub" ? "sub" : mark.tags[0])))
+        }
+        if one != false and (with_css or name == "paper" or v == mark.off) { return declare(one, with_value(declared(one), mark.prop, v)) }
+        alloc span := element("span")
+        D.set_attr(span, "style", f"{mark.prop}: {v};")
+        return join_same(wrap(first, last, span))
+    })
+    return none
+}
+proc is_kept(p) { return not is_block(p) and not is_host(p) }
+proc with_value(list, prop, v) {
+    if prop == "text-decoration-line" {
+        alloc old := blocks.value(list, prop)
+        if old != "" and old != "none" and v != "none" { v := old + " " + v }
+    }
+    blocks.set(list, prop, v, false)
+    return list
+}
+# The value as an attribute of <font>, "" when it cannot say it.
+proc in_font(name, v) {
+    match name {
+        case "ink" {
+            alloc c := colour(v)
+            return type_of(c) != 2 or c >> 24 != 255 ? "" : f"#{c & 0xFFFFFF:06x}"
+        }
+        case "face" { return v }
+        case "size" {
+            for i in 1..8 { if SIZES[i] == v { return f"{i}" } }
+        }
+    }
+    return ""
+}
+alloc SIZES := ["", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"]
+
+# Is all that is selected like this? "some" when only a part is.
+proc has_look(name, v) {
+    if has_key(held(), name) { return held_style[name] == v ? "all" : "none" }
+    alloc s := chosen()
+    if s == none { return "none" }
+    if is_caret(s) {
+        alloc at := around(s[0])
+        alloc spot := at.at > 0 ? place(at, at.at) : front(at, 0)
+        return mark_at(spot[0].t == 3 or spot[0].t == 1 and at.at > 0 ? up_of(spot) : spot[0], name) == v ? "all" : "none"
+    }
+    alloc some := false
+    alloc all := true
+    for leaf in leaves_in(s[0], s[1], false) {
+        if mark_at(up(leaf[0]), name) == v { some := true } else { all := false }
+    }
+    return some and all ? "all" : some ? "some" : "none"
+}
+proc up_of(at) { return at[0].t == 3 ? up(at[0]) : at[0] }
+
+# Bold, italic and so on: on, or off when all of it has it.
+proc switch_look(name, v) {
+    return set_look(name, has_look(name, v) == "all" ? MARKS[name].off : v)
+}
+proc set_look(name, v) {
+    alloc s := chosen()
+    if s == none or not can_write(s[0][0]) { return false }
+    if is_caret(s) {
+        held_style[name] := v
+        return true
+    }
+    return on_leaves(s, proc(leaves) { return put_on(leaves, name, v) })
+}
+
+alloc FORMATS := ["b", "big", "cite", "code", "dfn", "em", "font", "i", "ins", "kbd", "mark", "nobr", "q", "s", "samp", "small", "span", "strike", "strong", "sub", "sup", "tt", "u", "var", "del", "bdo", "acronym"]
+proc no_looks() {
+    alloc s := chosen()
+    if s == none or not can_write(s[0][0]) { return false }
+    if is_caret(s) { return false }
+    return on_leaves(s, proc(leaves) {
+        free(leaves, proc(p) { return p.tag in FORMATS }, unwrap)
+        for leaf in leaves {
+            if is_el(leaf[0], "img") { attribute(leaf[0], "style", none) }
+        }
+        return none
+    })
+}
+
+# --- links ----------------------------------------------------------------------------------------------------------
+
+proc is_link(p) { return p.tag == "a" and has_key(p.attrs, "href") }
+proc make_link(address) {
+    alloc s := chosen()
+    if address == "" or s == none or not can_write(s[0][0]) { return false }
+    if is_caret(s) {
+        # the address itself becomes the text
+        alloc at := around(s[0])
+        alloc spot := place(at, at.at)
+        alloc link := element("a")
+        alloc text := D.new_text(address)
+        D.set_attr(link, "href", address)
+        insert(link, text, false)
+        alloc old := link_around(spot[0])
+        if old != false { spot := lift(spot, up(old)) } elif spot[0].t == 3 { spot := apart(spot) }
+        insert_at(spot, link)
+        if length(at.items) == 0 and at.on.why == "br" and is_last_in(at, block_at(s[0])) { remove(at.on.node) }
+        choose([text, 0], [text, size(text)])
+        return true
+    }
+    return on_leaves(s, proc(leaves) {
+        free(leaves, is_link, unwrap)
+        return each_run(leaves, proc(first, last) {
+            alloc link := element("a")
+            D.set_attr(link, "href", address)
+            return wrap(first, last, link)
+        })
+    })
+}
+proc no_link() {
+    alloc s := chosen()
+    if s == none or not can_write(s[0][0]) { return false }
+    if is_caret(s) {
+        return false
+    }
+    return on_leaves(s, proc(leaves) { return free(leaves, is_link, unwrap) })
+}
+
+# --- blocks -----------------------------------------------------------------------------------------------------------
+
+# The paragraphs that are selected. One of which only the start is, is not.
+proc lines_in(s) {
+    alloc out := []
+    alloc last := around(s[1])
+    alloc para := around(s[0])
+    loop para != none {
+        alloc ends := is_same_line(para, last)
+        if not (ends and length(out) > 0 and last.at == 0 and length(last.items) > 0) { append(out, para) }
+        if ends { break }
+        para := beyond(para, 1)
+    }
+    return out
+}
+proc has_blocks(node) {
+    for k in node.kids { if k.t == 1 and (kind(k) == BLOCK or kind(k) == ATOM and is_block(k) or kind(k) == SPAN and has_blocks(k)) { return true } }
+    return false
+}
+# A block for this paragraph: the one that it stands in, or a new one, when others stand in that too. With
+# `inside` never an item of a list or a cell itself.
+proc own_block(para, inside) {
+    alloc start := front(para, 0)
+    alloc block := block_at(start)
+    if not is_host(block) and not is_cell(block) and not has_blocks(block) and not (inside and block.tag in ["li", "dd", "dt"]) { return block }
+    if is_cell(block) and not inside and not has_blocks(block) { return block }
+    alloc run := run_from(start)
+    alloc line := element(separator)
+    alloc br := run.on.why == "br" ? run.on.node : none
+    if length(run.nodes) > 0 {
+        insert(run.top, line, run.nodes[0])
+        for node in run.nodes { insert(line, node, false) }
+        if br != none { remove(br) }
+    } elif br != none {
+        insert(up(br), line, br)
+        insert(line, br, false)
+    } else {
+        insert_at(run.start, line)
+        insert(line, empty_line(), false)
+    }
+    return line
+}
+alloc STAYING := ["style", "dir", "align"]
+# The same block as another element.
+proc renamed(block, tag) {
+    if block.tag == tag { return block }
+    alloc out := element(tag)
+    for name in STAYING { if has_key(block.attrs, name) { D.set_attr(out, name, block.attrs[name]) } }
+    insert(up(block), out, block)
+    loop length(block.kids) > 0 { insert(out, block.kids[0], false) }
+    remove(block)
+    return out
+}
+
+# Does `work` with every line that is selected, and selects the same again.
+proc on_lines(work) {
+    alloc s := chosen()
+    if s == none or not can_write(s[0][0]) { return false }
+    alloc was := [outside(at) for at in D.selected()]
+    alloc lines := lines_in(s)
+    # places in nodes that may go are said with others
+    alloc ends := []
+    for at in was { append(ends, at[0].t == 3 ? [at[0], at[1]] : firm(at)) }
+    kept := ends
+    if with_breaks(lines) {
+        choose(loose(ends[0]), loose(ends[1]))
+        lines := lines_in(chosen())
+    }
+    for line in lines { work(line) }
+    kept := []
+    if is_there(ends[0][0]) and is_there(ends[1][0]) { choose(loose(ends[0]), loose(ends[1])) }
+    return true
+}
+# Where new lines in a text are kept, the lines can only go into blocks when a <br> is in the place of each that ends
+# one of them. True when there were any. (What is in `kept` goes along.)
+proc with_breaks(lines) {
+    alloc gone := {}               # how many characters each text has lost in front
+    for line in lines {
+        if line.on.why != "line" { continue }
+        alloc node := line.on.p
+        alloc id := node.nid
+        alloc i := line.on.i - (has_key(gone, id) ? gone[id] : 0)
+        gone[id] := line.on.i + 1
+        alloc here := [one for one in kept if same(one[0], node) and one[1] == i]
+        for one in here { one[1] := -1 }
+        if i > 0 { split(node, i) }
+        alloc br := insert(up(node), empty_line(), node)
+        for one in here {
+            one[0] := i > 0 ? D.sibling(br, -1, false) : br
+            if i > 0 { one[1] := i }
+        }
+        words(node, 0, 1, "")
+        alloc is_needed := node.text != ""
+        for one in kept {
+            if same(one[0], node) {
+                one[1] -= 1
+                is_needed := true
+            }
+        }
+        if not is_needed { remove(node) }
+    }
+    return length(gone) > 0
+}
+# A place said with the text or the thing beside it: -1 is before it, -2 behind it.
+proc firm(at) {
+    alloc para := around(at)
+    if para.at > 0 {
+        alloc it := para.items[para.at - 1]
+        return it[1] < 0 ? [it[0], -2] : [it[0], it[2]]
+    }
+    if length(para.items) > 0 {
+        alloc it := para.items[0]
+        return it[1] < 0 ? [it[0], -1] : [it[0], it[1]]
+    }
+    if para.on.why == "br" { return [para.on.node, -1] }
+    return at
+}
+proc loose(at) {
+    if at[1] < 0 { return at[1] == -1 ? before_it(at[0]) : behind_it(at[0]) }
+    return at[1] > size(at[0]) ? [at[0], size(at[0])] : at
+}
+
+alloc BLOCKS := ["address", "article", "aside", "blockquote", "dd", "div", "dl", "dt", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "main", "nav", "p", "pre", "section"]
+proc block_named(v) {
+    alloc tag := u.lower(u.trim(v))
+    if length(tag) > 2 and tag[0] == "<" and tag[length(tag) - 1] == ">" { tag := tag[1:length(tag) - 1] }
+    return tag in BLOCKS ? tag : ""
+}
+proc format_block(v) {
+    alloc tag := block_named(v)
+    if tag == "" { return false }
+    return on_lines(proc(line) { return renamed(own_block(line, true), tag) })
+}
+proc align(way) {
+    return on_lines(proc(line) {
+        alloc block := own_block(line, false)
+        alloc list := declared(block)
+        blocks.set(list, "text-align", way, false)
+        return declare(block, list)
+    })
+}
+proc aligned() {
+    alloc s := chosen()
+    if s == none { return "" }
+    alloc block := block_at(front(around(s[0]), 0))
+    alloc v := D.computed(block, "text-align")
+    if v in ["start", "-webkit-auto", "end"] { return v == "end" ? "right" : D.computed(block, "direction") == "rtl" ? "right" : "left" }
+    return str_find(v, "-webkit-") == 0 ? v[8:] : v
+}
+# The name of the block that all of the selection is in.
+proc block_name() {
+    alloc s := chosen()
+    if s == none { return "" }
+    alloc out := none
+    for at in s {
+        alloc node := at[0]
+        loop node != false and not is_host(node) and not (node.t == 1 and node.tag in BLOCKS) { node := up(node) }
+        if node == false or is_host(node) { return "" }
+        if out != none and not same(out, node) { return "" }
+        out := node
+    }
+    return out.tag
+}
+
+# --- lists and steps to the right -------------------------------------------------------------------------------------
+
+proc next_node(node, way) {
+    alloc k := D.sibling(node, way, false)
+    loop k != false and (k.t == 8 or is_blank(k)) { k := D.sibling(k, way, false) }
+    return k
+}
+# Joins a list with those beside it of the same kind.
+proc join_lists(list) {
+    alloc before := next_node(list, -1)
+    if is_el(before, list.tag) and not is_host(before) {
+        loop length(list.kids) > 0 { insert(before, list.kids[0], false) }
+        remove(list)
+        list := before
+    }
+    alloc after := next_node(list, 1)
+    if is_el(after, list.tag) and not is_host(after) {
+        loop length(after.kids) > 0 { insert(list, after.kids[0], false) }
+        remove(after)
+    }
+    return list
+}
+# An item with its list for itself: the list is cut around it. Gives the list.
+proc list_alone(item) {
+    alloc list := up(item)
+    alloc p := up(list)
+    alloc i := index(item)
+    if i * 2 > length(list.kids) {
+        lift(before_it(item), p)
+    } elif i > 0 {
+        # (the shorter part moves)
+        alloc first := insert(p, D.copy_node(list, false), list)
+        for k in 0..i { insert(first, list.kids[0], false) }
+    }
+    list := up(item)
+    if length(list.kids) > 1 { insert(insert(p, D.copy_node(list, false), list), item, false) }
+    return up(item)
+}
+proc make_list(tag) {
+    if list_state(tag) { return on_lines(proc(line) {
+        alloc item := list_item(front(line, 0)[0])
+        return item == false ? none : release(item)
+    }) }
+    alloc picked := {}             # the items that are selected
+    alloc s := chosen()
+    for line in s == none or not can_write(s[0][0]) ? [] : lines_in(s) {
+        alloc item := list_item(front(line, 0)[0])
+        if item != false { picked[item.nid] := true }
+    }
+    proc is_whole(list) {
+        for k in list.kids { if k.t == 1 and not has_key(picked, k.nid) { return false } }
+        return true
+    }
+    return on_lines(proc(line) {
+        alloc item := list_item(front(line, 0)[0])
+        if item != false {
+            alloc list := up(item)
+            if list.tag != tag { join_lists(renamed(is_whole(list) and not is_host(list) ? list : list_alone(item), tag)) }
+            return none
+        }
+        alloc block := own_block(line, true)
+        alloc list := element(tag)
+        insert(up(block), list, block)
+        alloc li := renamed(block, "li")
+        insert(list, li, false)
+        return join_lists(list)
+    })
+}
+proc list_state(tag) {
+    alloc s := chosen()
+    if s == none { return false }
+    for line in lines_in(s) {
+        alloc item := list_item(front(line, 0)[0])
+        if item == false or up(item).tag != tag { return false }
+    }
+    return true
+}
+# An item goes out of its list: into the one around that, or it becomes a block.
+proc release(item) {
+    alloc list := up(item)
+    alloc outer := up(list)
+    if is_list(outer) or is_el(outer, "li") and is_list(up(outer)) {
+        alloc more := list.kids[index(item) + 1:]
+        alloc after := is_list(outer) ? behind_it(list) : behind_it(outer)
+        insert_at(after, item)
+        if length([k for k in more if k.t == 1]) > 0 {
+            alloc twin := D.copy_node(list, false)
+            if is_list(outer) { insert_at(behind_it(item), twin) } else { insert(item, twin, false) }
+            for k in more { insert(twin, k, false) }
+        }
+        if is_hollow(list) { remove(list) }
+        return item
+    }
+    list := list_alone(item)
+    if has_blocks(item) {
+        # what is not in a block gets one
+        alloc p := up(list)
+        alloc line := none
+        loop length(item.kids) > 0 {
+            alloc k := item.kids[0]
+            alloc is_one := k.t == 1 and is_block(k)
+            if is_one or line == none and is_blank(k) {
+                line := none
+                insert(p, k, list)
+            } else {
+                if line == none { line := insert(p, element(separator), list) }
+                insert(line, k, false)
+            }
+        }
+        return remove(list)
+    }
+    insert(up(list), item, list)
+    remove(list)
+    return renamed(item, separator)
+}
+
+alloc STEP := "margin: 0 0 0 40px; border: none; padding: 0px;"
+proc is_step(node) { return is_el(node, "blockquote") }
+proc indent() {
+    alloc made := {}
+    return on_lines(proc(line) {
+        alloc start := front(line, 0)
+        alloc item := list_item(start[0])
+        if item != false {
+            # one that stands in an item that went there goes with it
+            alloc p := item
+            loop p != false {
+                if has_key(made, f"{p.nid}") { return none }
+                p := up(p)
+            }
+            made[f"{item.nid}"] := true
+            alloc list := up(item)
+            alloc before := next_node(item, -1)
+            if is_el(before, "li") {
+                alloc inner := length(before.kids) > 0 ? last_of(before.kids) : false
+                if inner == false or inner.t != 1 or inner.tag != list.tag { inner := insert(before, D.copy_node(list, false), false) }
+                return insert(inner, item, false)
+            }
+            if is_el(before, list.tag) { return insert(before, item, false) }
+            alloc inner := insert(list, D.copy_node(list, false), item)
+            return insert(inner, item, false)
+        }
+        alloc block := own_block(line, false)
+        if is_cell(block) { block := own_block(line, true) }
+        alloc before := next_node(block, -1)
+        if before != false and has_key(made, f"{before.nid}") { return insert(before, block, false) }
+        alloc quote := element("blockquote")
+        D.set_attr(quote, "style", STEP)
+        made[f"{quote.nid}"] := true
+        insert(up(block), quote, block)
+        return insert(quote, block, false)
+    })
+}
+proc outdent() {
+    return on_lines(proc(line) {
+        alloc start := front(line, 0)
+        alloc item := list_item(start[0])
+        if item != false { return release(item) }
+        alloc quote := start[0]
+        loop quote != false and not is_host(quote) and not is_step(quote) { quote := up(quote) }
+        if quote == false or is_host(quote) { return none }
+        alloc block := own_block(line, false)
+        loop not same(block, quote) and not same(up(block), quote) { block := up(block) }
+        if same(block, quote) { return renamed(quote, separator) }
+        alloc p := up(quote)
+        lift(behind_it(block), p)
+        lift(before_it(block), p)
+        return unwrap(up(block))
+    })
+}
+
+# --- things that are put in --------------------------------------------------------------------------------------------
+
+# A line across.
+proc put_rule(id) {
+    alloc at := emptied()
+    if at == none { return false }
+    alloc rule := element("hr")
+    if id != "" { D.set_attr(rule, "id", id) }
+    alloc spot := open_at(at)
+    insert_at(spot, rule)
+    return stand(behind_it(rule)) == none
+}
+# A place where a block can be put, with what is around it cut in two. A block without anything goes.
+proc open_at(at) {
+    alloc para := around(at)
+    at := place(para, para.at)
+    alloc block := block_at(at)
+    if length(para.items) == 0 and not is_host(block) and not is_cell(block) and is_alone_in(para, block) {
+        alloc spot := before_it(block)
+        remove(block)
+        return spot
+    }
+    if length(para.items) == 0 and para.on.why == "br" {
+        alloc spot := before_it(para.on.node)
+        remove(para.on.node)
+        return spot
+    }
+    alloc top := block
+    if not (is_host(block) or is_cell(block) or block.tag in ["div", "section", "article", "main", "li", "dd"] and can_hold(block)) { top := up(block) }
+    alloc spot := lift(para.at > 0 ? place(para, para.at) : front(para, 0), top)
+    if not same(top, block) {
+        # the two halves are not to lose their spaces
+        for k in [spot[1] > 0 ? top.kids[spot[1] - 1] : false, spot[1] < length(top.kids) ? top.kids[spot[1]] : false] {
+            if k != false and k.t == 1 { edges(k) }
+        }
+    }
+    return spot
+}
+proc edges(node) {
+    alloc a := scan(node, 0, 1).leaves
+    alloc b := scan(node, length(node.kids), -1).leaves
+    if length(a) > 0 and a[0][0] == TEXT { spaces_at(a[0][1], a[0][2]) }
+    if length(b) > 0 and b[0][0] == TEXT { spaces_at(b[0][1], b[0][3]) }
+    return none
+}
+proc put_picture(address) {
+    alloc at := emptied()
+    if at == none { return false }
+    alloc img := element("img")
+    D.set_attr(img, "src", address)
+    alloc para := around(at)
+    alloc spot := para.at > 0 ? place(para, para.at) : front(para, 0)
+    if spot[0].t == 3 { spot := apart(spot) }
+    insert_at(spot, img)
+    if length(para.items) == 0 and para.on.why == "br" and is_last_in(para, block_at(at)) { remove(para.on.node) }
+    return stand(behind_it(img)) == none
+}
+
+alloc BLOCK_TAGS := {address: 1, article: 1, aside: 1, blockquote: 1, center: 1, details: 1, dialog: 1, dd: 1, div: 1, dl: 1, dt: 1, fieldset: 1, figcaption: 1, figure: 1, footer: 1, form: 1, h1: 1, h2: 1, h3: 1, h4: 1, h5: 1, h6: 1, header: 1,
+    hgroup: 1, hr: 1, li: 1, main: 1, menu: 1, nav: 1, ol: 1, p: 1, pre: 1, section: 1, table: 1, ul: 1}
+proc is_block_tag(node) { return node.t == 1 and has_key(BLOCK_TAGS, node.tag) }
+proc blocks_among(nodes) {
+    for k in nodes { if is_block_tag(k) or k.t == 1 and blocks_among(k.kids) { return true } }
+    return false
+}
+# What a user may not bring in from another page: scripts, and what starts them. (What a script writes is its own.)
+proc harmless(nodes) {
+    alloc out := []
+    for k in nodes {
+        if k.t == 1 {
+            if k.tag in ["script", "base", "noscript", "meta", "link", "title", "iframe", "frame", "object", "embed", "applet", "animate", "animatetransform", "animatemotion", "set"] { continue }
+            for name in [n for n in k.attrs] {
+                alloc v := k.attrs[name]
+                if length(name) > 2 and u.lower(name[:2]) == "on" or name == "srcdoc" or name in ["href", "src", "action", "formaction", "xlink:href"] and is_script_address(v) { D.remove_attr(k, name) }
+            }
+            alloc kids := harmless(k.kids)
+            if length(kids) < length(k.kids) {
+                for old in [*k.kids] { if not (old.nid in [x.nid for x in kids]) { D.detach(old) } }
+            }
+        } elif k.t != 3 { continue }
+        append(out, k)
+    }
+    return out
+}
+proc is_script_address(v) {
+    alloc letters := [c for c in utf8.cps(u.lower(v)) if c > 32]
+    alloc word := utf8.cps("javascript:")
+    return length(letters) >= length(word) and letters[:length(word)] == word
+}
+
+proc put_html(text) { return put_parsed(text, false) }
+proc put_parsed(text, foreign) {
+    alloc at := emptied()
+    if at == none { return false }
+    alloc nodes := D.parse(text, block_at(at))
+    if foreign { nodes := harmless(nodes) }
+    if length(nodes) == 0 { return true }
+    return put_nodes(at, nodes)
+}
+proc put_nodes(at, nodes) {
+    alloc para := around(at)
+    para := clean(para, [para.at])
+    at := place(para, para.at)
+    if not blocks_among(nodes) {
+        # only text: beside the spans around the caret, not in them
+        alloc block := block_at(at)
+        alloc spot := lift(para.at > 0 ? place(para, para.at) : front(para, 0), block)
+        for i in 0..length(nodes) { insert_at([spot[0], spot[1] + i], nodes[i]) }
+        if length(para.items) == 0 and para.on.why == "br" and is_last_in(para, block) { remove(para.on.node) }
+        seen := {}
+        alloc last := last_of(nodes)
+        for k in [nodes[0], last] {
+            if k.t == 3 {
+                spaces_at(k, 0)
+                spaces_at(k, size(k))
+            }
+        }
+        stand(end_inside(last))
+        return true
+    }
+    # space between blocks is nothing
+    nodes := [k for k in nodes if k.t != 3 or not only_white(k.text)]
+    alloc item := list_item(at[0])
+    alloc own := block_at(at)
+    alloc before := none
+    alloc after := none
+    alloc spot := none
+    if item != false and length(nodes) == 1 and is_list(nodes[0]) and not is_cell(own) {
+        # items into a list
+        nodes := [k for k in nodes[0].kids if k.t == 1]
+        for k in nodes { D.detach(k) }
+        if length(nodes) == 0 { return true }
+        alloc list := up(item)
+        if length(para.items) == 0 and is_alone_in(para, item) {
+            spot := before_it(item)
+            remove(item)
+        } else { spot := lift(para.at > 0 ? place(para, para.at) : front(para, 0), list) }
+        for i in 0..length(nodes) { insert_at([spot[0], spot[1] + i], nodes[i]) }
+        seen := {}
+        stand(end_inside(last_of(nodes)))
+        return true
+    }
+    # what is left and right of the caret, to be joined with what comes
+    # (nothing is joined with what is a line by itself)
+    alloc by_line := para.on.why != "beside"
+    alloc left := by_line and para.at > 0
+    alloc right := by_line and para.at < length(para.items)
+    alloc own_tag := is_host(own) ? "" : own.tag
+    if not is_host(own) and own.tag in ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "pre"] { nodes := in_blocks(nodes, own.tag == "p" ? "p" : "div") }
+    spot := open_wide(at, para, own)
+    if left { before := spot[0].kids[spot[1] - 1] }
+    if right { after := spot[0].kids[spot[1]] }
+    for k in [before, after] { if k != none and k.t == 1 and is_block(k) { edges(k) } }
+    for i in 0..length(nodes) { insert_at([spot[0], spot[1] + i], nodes[i]) }
+    seen := {}
+    alloc first := nodes[0]
+    alloc last := last_of(nodes)
+    alloc end := end_inside(last)
+    if after != none {
+        if joins_with(last, own_tag) { end := cut(end, start_inside(after)) } elif not is_block(after) and not is_block(last) { insert_at(behind_it(last), empty_line()) }
+    }
+    if before != none and joins_with(first, own_tag) and is_there(first) {
+        alloc one := same(first, last)
+        alloc n := one ? distance(first, end) : none
+        alloc at := cut(end_inside(before), start_inside(first))
+        if one { end := further(at, n) }
+    }
+    stand(end)
+    return true
+}
+# Text beside blocks gets a block too.
+proc in_blocks(nodes, tag) {
+    alloc out := []
+    alloc line := none
+    for k in nodes {
+        if is_block_tag(k) or k.t == 1 and blocks_among(k.kids) {
+            line := none
+            append(out, k)
+        } else {
+            if line == none {
+                line := element(tag)
+                append(out, line)
+            }
+            D.insert_before(line, k, false)
+        }
+    }
+    return out
+}
+proc only_white(text) {
+    for cp in utf8.cps(text) { if not is_white(cp) { return false } }
+    return true
+}
+# Like open_at(), but texts beside the place get no block of their own, and nothing is left of an empty line.
+proc open_wide(at, para, own) {
+    if length(para.items) == 0 { return open_at(at) }
+    alloc top := is_host(own) or is_cell(own) or own.tag in ["li", "dd", "blockquote", "td"] ? own : up(own)
+    return lift(para.at > 0 ? place(para, para.at) : front(para, 0), top)
+}
+# May the first or the last line that comes in go on in the paragraph where the caret is?
+proc joins_with(node, tag) { return not is_block_tag(node) or node.tag in ["p", "div"] and not has_blocks(node) or node.tag == tag and not is_list(node) and tag != "" }
+proc start_inside(node) { return node.t == 3 ? [node, 0] : front(around([node, 0]), 0) }
+proc end_inside(node) {
+    if node.t == 3 { return [node, size(node)] }
+    if kind(node) in [ATOM, BREAK] { return behind_it(node) }
+    alloc para := paragraph(node, length(node.kids))
+    if not is_line(para) { para := beyond(para, -1) ?? para }
+    return place(para, length(para.items))
+}
+# How many items there are from the start of a node to a place, over all lines, and the way back.
+proc distance(node, end) {
+    alloc para := around(start_inside(node))
+    alloc last := around(end)
+    alloc lines := 0
+    loop not is_same_line(para, last) {
+        lines += 1
+        para := beyond(para, 1)
+        if para == none { return [0, 0] }
+    }
+    return [lines, last.at]
+}
+proc further(at, n) {
+    alloc para := around(at)
+    alloc k := n[0] == 0 ? para.at + n[1] : n[1]
+    for i in 0..n[0] {
+        alloc next := beyond(para, 1)
+        if next != none { para := next }
+    }
+    return place(para, k > length(para.items) ? length(para.items) : k)
+}
+
+# Where one begins to write in a host.
+proc first_in(host) {
+    seen := {}
+    return front(around([host, 0]), 0)
+}
+# All that can be written in the same host.
+proc choose_all() {
+    alloc s := chosen()
+    alloc host := s == none ? false : host_of(s[0][0])
+    if host == false { return false }
+    alloc a := around([host, 0])
+    alloc b := around([host, length(host.kids)])
+    choose(front(a, 0), place(b, length(b.items)))
+    return true
+}
+
+# --- by name ------------------------------------------------------------------------------------------------------
+
+proc told(kind_of, data) {
+    alloc s := chosen()
+    alloc host := s == none ? false : host_of(s[0][0])
+    if host != false { D.fire(host, "input", true, false, {inputType: kind_of, data: data, isComposing: kind_of == "insertCompositionText"}, "InputEvent") }
+    return none
+}
+
+# What document.execCommand() can be asked for: name -> [how it goes together with typing, what does it, what the event says]
+alloc COMMANDS := {
+    "delete": ["out", proc(v) { return erase(-1) }, "deleteContentBackward"],
+    forwarddelete: ["on", proc(v) { return erase(1) }, "deleteContentForward"],
+    insertparagraph: ["in", proc(v) { return new_paragraph() }, "insertParagraph"],
+    insertlinebreak: ["in", proc(v) { return new_line() }, "insertLineBreak"],
+    bold: ["", proc(v) { return switch_look("bold", "bold") }, "formatBold"],
+    italic: ["", proc(v) { return switch_look("italic", "italic") }, "formatItalic"],
+    underline: ["", proc(v) { return switch_look("underline", "underline") }, "formatUnderline"],
+    strikethrough: ["", proc(v) { return switch_look("strike", "line-through") }, "formatStrikeThrough"],
+    subscript: ["", proc(v) { return switch_look("lifted", "sub") }, "formatSubscript"],
+    superscript: ["", proc(v) { return switch_look("lifted", "super") }, "formatSuperscript"],
+    forecolor: ["", proc(v) { return in_colour("ink", v) }, ""],
+    backcolor: ["", proc(v) { return in_colour("paper", v) }, ""],
+    hilitecolor: ["", proc(v) { return in_colour("paper", v) }, ""],
+    fontname: ["", proc(v) { return v != "" and set_look("face", v) }, ""],
+    fontsize: ["", proc(v) { return in_size(v) }, ""],
+    removeformat: ["", proc(v) { return no_looks() }, "formatRemove"],
+    createlink: ["", proc(v) { return make_link(v) }, "insertLink"],
+    unlink: ["", proc(v) { return no_link() }, ""],
+    insertunorderedlist: ["", proc(v) { return make_list("ul") }, "insertUnorderedList"],
+    insertorderedlist: ["", proc(v) { return make_list("ol") }, "insertOrderedList"],
+    indent: ["", proc(v) { return indent() }, "formatIndent"],
+    outdent: ["", proc(v) { return outdent() }, "formatOutdent"],
+    formatblock: ["", format_block, ""],
+    justifyleft: ["", proc(v) { return align("left") }, "formatJustifyLeft"],
+    justifycenter: ["", proc(v) { return align("center") }, "formatJustifyCenter"],
+    justifyright: ["", proc(v) { return align("right") }, "formatJustifyRight"],
+    justifyfull: ["", proc(v) { return align("justify") }, "formatJustifyFull"],
+    justifynone: ["", proc(v) { return align("") }, ""],
+    inserthorizontalrule: ["", put_rule, ""],
+    insertimage: ["", proc(v) { return v != "" and put_picture(v) }, ""],
+    inserthtml: ["", put_html, ""]
+}
+proc in_colour(name, v) { return colour(v) != false and set_look(name, v) }
+proc in_size(v) {
+    # as in <font size>: 1 to 7, or steps from 3
+    alloc text := u.trim(v)
+    alloc by := text != "" and text[0] in ["+", "-"]
+    alloc n := u.to_int(by and text[0] == "+" ? text[1:] : text, none)
+    if n == none { return false }
+    if by { n := n + 3 }
+    return set_look("size", SIZES[n < 1 ? 1 : n > 7 ? 7 : n])
+}
+alloc LOOKS_OF := {bold: ["bold", "bold"], italic: ["italic", "italic"], underline: ["underline", "underline"], strikethrough: ["strike", "line-through"], subscript: ["lifted", "sub"], superscript: ["lifted", "super"]}
+alloc VALUES_OF := {forecolor: "ink", backcolor: "paper", hilitecolor: "paper", fontname: "face", fontsize: "size"}
+
+proc is_enabled(name) {
+    fresh()
+    if name == "undo" { return can_undo() }
+    if name == "redo" { return can_redo() }
+    if name in ["stylewithcss", "usecss", "defaultparagraphseparator"] { return true }
+    alloc s := chosen()
+    return s != none and has(name) and can_write(s[0][0]) and can_write(s[1][0]) and (name != "unlink" and name != "removeformat" or not is_caret(s))
+}
+proc state(name) {
+    fresh()
+    if name == "stylewithcss" { return with_css }
+    if has_key(ALIGNED, name) { return is_enabled(name) and aligned() == ALIGNED[name] }
+    if name in ["insertunorderedlist", "insertorderedlist"] { return is_enabled(name) and list_state(name == "insertorderedlist" ? "ol" : "ul") }
+    if not is_enabled(name) or not has_key(LOOKS_OF, name) { return false }
+    return has_look(LOOKS_OF[name][0], LOOKS_OF[name][1]) == "all"
+}
+proc is_mixed(name) {
+    fresh()
+    if not is_enabled(name) or not has_key(LOOKS_OF, name) { return false }
+    return has_look(LOOKS_OF[name][0], LOOKS_OF[name][1]) == "some"
+}
+proc value(name) {
+    fresh()
+    if name == "defaultparagraphseparator" { return separator }
+    if not is_enabled(name) { return "" }
+    if has_key(LOOKS_OF, name) or name in ["insertunorderedlist", "insertorderedlist"] { return state(name) ? "true" : "false" }
+    if has_key(ALIGNED, name) { return aligned() }
+    if name == "formatblock" { return block_name() }
+    if not has_key(VALUES_OF, name) { return "" }
+    alloc what := VALUES_OF[name]
+    if has_key(held(), what) { return meant(what, held_style[what]) }
+    alloc s := chosen()
+    alloc at := around(s[0])
+    alloc spot := is_caret(s) and at.at > 0 ? place(at, at.at) : front(at, at.at)
+    alloc v := mark_at(spot[0].t == 3 ? up(spot[0]) : spot[0], what)
+    return what == "size" ? f"{step_of(v)}" : v
+}
+alloc ALIGNED := {justifyleft: "left", justifycenter: "center", justifyright: "right", justifyfull: "justify"}
+# A size of letters as <font size> counts them: the nearest of its seven.
+proc step_of(v) {
+    alloc px := u.to_number(length(v) > 2 ? v[:length(v) - 2] : "16", 16)
+    alloc best := 1
+    alloc sizes := [css.FONT_SIZES[SIZES[i]] for i in 1..8]
+    for i in 0..7 { if abs(sizes[i] - px) < abs(sizes[best - 1] - px) { best := i + 1 } }
+    return best
+}
+proc has(name) { return has_key(COMMANDS, name) or name in ["undo", "redo", "inserttext", "stylewithcss", "usecss", "defaultparagraphseparator"] }
+proc command(name, value) {
+    if name == "undo" or name == "redo" {
+        if not (name == "undo" ? undo() : redo()) { return false }
+        told(name == "undo" ? "historyUndo" : "historyRedo", 0)
+        return true
+    }
+    if name == "inserttext" {
+        alloc lines := lines_of(value)
+        for i in 0..length(lines) {
+            if i > 0 {
+                if not do_it("in", new_paragraph) { return false }
+                told("insertText", 0)
+            }
+            if lines[i] != "" {
+                if not do_it("in", proc() { return write(lines[i]) }) { return false }
+                told("insertText", lines[i])
+            }
+        }
+        return true
+    }
+    if name == "stylewithcss" or name == "usecss" {
+        with_css := name == "usecss" ? u.lower(value) == "false" : u.lower(value) != "false"
+        return true
+    }
+    if name == "defaultparagraphseparator" {
+        if u.lower(value) in ["div", "p"] { separator := u.lower(value) }
+        return true
+    }
+    alloc [how, does, says] := COMMANDS[name]
+    if not is_enabled(name) { return false }
+    alloc before := length(undos)
+    alloc s := chosen()
+    if s == none or not can_write(s[0][0]) or not is_line(around(s[0])) { return false }
+    alloc range := not is_caret(s)
+    if do_it(how, proc() { return does(value) }) and (range or how != "" or length(undos) > before) { told(says, name == "createlink" ? value : 0) }
+    return true
+}
+
+# --- by the keyboard ----------------------------------------------------------------------------------------------
+
+# What keys and pastes do, by the names that events have for it (inputType): [the command, or what does it, and how it
+# goes together with typing]
+alloc BY_USER := {
+    insertParagraph: "insertparagraph", insertLineBreak: "insertlinebreak", deleteContentBackward: "delete", deleteContentForward: "forwarddelete",
+    formatBold: "bold", formatItalic: "italic", formatUnderline: "underline", historyUndo: "undo", historyRedo: "redo"
+}
+
+# The part of the document that is about to change, in order. `to` is where a deletion goes to from the caret.
+proc target(what, to) {
+    alloc s := D.selected()
+    if s == none { return none }
+    if not is_caret(s) or to == none or not u.starts_with(what, "delete") { return D.in_order(s) }
+    # (nothing is before the first letter)
+    alloc range := D.in_order([s[0], to])
+    return same_places(range, u.ends_with(what, "Backward") ? [to, s[0]] : [s[0], to]) ? range : s
+}
+
+# Does it, after the page had its say. `data` is the text, or [text, HTML or none] of a paste. False when there was nothing to do.
+proc by_user(what, data, to) {
+    fresh()
+    if has_key(BY_USER, what) { return command(BY_USER[what], "") }
+    alloc s := chosen()
+    if s == none or not can_write(s[0][0]) { return false }
+    if what == "insertText" or what == "insertCompositionText" {
+        if not do_it("in", proc() { return write(data) }) { return false }
+        told(what, data)
+        return true
+    }
+    if what == "insertFromPaste" {
+        if not do_it("", proc() { return pasted(data) }) { return false }
+        told(what, 0)
+        return true
+    }
+    if u.starts_with(what, "delete") {
+        alloc back := u.ends_with(what, "Backward")
+        if is_caret(s) and (to == none or same_places([s[0], s[0]], [to, to])) { return false }
+        alloc out := do_it(what == "deleteByCut" ? "" : back ? "out" : "on", proc() {
+            if is_caret(s) {
+                # a word in the next cell is not meant
+                if not same(cell_of(s[0][0]), cell_of(to[0])) { return false }
+                alloc range := D.in_order([s[0], to])
+                choose(range[0], range[1])
+                if erase(back ? -1 : 1) { return true }
+                choose(s[0], s[1])
+                return false
+            }
+            return erase(back ? -1 : 1)
+        })
+        if out { told(what, 0) }
+        return out
+    }
+    return false
+}
+# What comes from the clipboard: its lines become paragraphs, unless it says itself how it looks.
+proc pasted(data) {
+    if data[1] != none and not is_plain_host() { return put_parsed(data[1], true) }
+    alloc lines := lines_of(data[0])
+    for i in 0..length(lines) {
+        if i > 0 and not new_paragraph() { return false }
+        if lines[i] != "" and not write(lines[i]) { return false }
+    }
+    return true
+}
+# May there be text only (contenteditable="plaintext-only")?
+proc is_plain_host() {
+    alloc s := D.selected()
+    alloc host := s == none ? false : host_of(s[0][0])
+    return host != false and has_key(host.attrs, "contenteditable") and u.lower(host.attrs["contenteditable"]) == "plaintext-only"
+}
+
+proc lines_of(text) {
+    alloc out := []
+    alloc cps := utf8.cps(text)
+    alloc a := 0
+    for i in 0..length(cps) {
+        if cps[i] == 10 or cps[i] == 13 {
+            if not (cps[i] == 10 and i > 0 and cps[i - 1] == 13) { append(out, utf8.encode(cps[a:i])) }
+            a := i + 1
+        }
+    }
+    append(out, utf8.encode(cps[a:]))
+    return out
+}

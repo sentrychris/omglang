@@ -201,8 +201,10 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 
 ## What comes next
 
-1. Typing in `contenteditable` ([T40](../../BACKLOG.md)): editors in frames
-start, but nobody can write in them. 2. A review of `guard.omg`,
+1. Writing on pages (`writing.omg`, [T40](../../BACKLOG.md)) works for keys, the mouse, commands and input methods. Missing: copying and
+pasting with the look of the text (`pasted()` takes `[text, html]` already, but nobody fills in the second, and `harmless()`, which takes scripts out
+of it, has not been reviewed for that), `designMode`, `plaintext-only` for Ctrl+B and Enter, a line under text that is still being
+chosen, speed when a thousand pieces get a new look at once. 2. A review of `guard.omg`,
 `site.omg`, `net.omg`, `tls.omg`, `cookies.omg` by somebody who did not write them. 3. `Intl` with time zones. 4. Several
 requests at once: a page with 50 pictures waits for each. 5. Rights for a page on Windows: a token without any
 and a job object, which `process_start` cannot give yet. 6. Text in SVG, text in columns, animations.
