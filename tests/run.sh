@@ -57,6 +57,7 @@ BESIDE=(
     sound
     usb
     wifi
+    bluetooth
     shell
     unix
     ssh

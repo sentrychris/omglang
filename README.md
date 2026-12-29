@@ -150,7 +150,8 @@ Coding agents start with [AGENTS.md](AGENTS.md).
 licence, but under its own, which lies beside it: the fonts, words of some languages, test
 data, and [the files of MediaTek and Intel for Wi-Fi chips](tools/wifi/firmware/README.md)
 ([MediaTek's licence](tools/wifi/firmware/mt7601u-LICENSE.txt),
-[Intel's](tools/wifi/firmware/iwlwifi-LICENSE.txt)).
+[Intel's](tools/wifi/firmware/iwlwifi-LICENSE.txt)), and [Intel's file for Bluetooth](tools/bluetooth/firmware/README.md)
+([its licence](tools/bluetooth/firmware/ibt-LICENSE.txt)).
 
 The AV1 decoder was written for OMG, but the MIT licence says nothing about the patents of
 those who made AV1. They let everybody use them under
