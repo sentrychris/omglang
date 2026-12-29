@@ -308,6 +308,35 @@ What this does not do: a mistake in a reader of certificates or of HTTP is still
 cookies. And a page that has taken over its own process still has what is in this page: what
 you type into it, and what its site lets it ask for.
 
+## Pages inside of a page
+
+`<iframe>` shows another page inside of a page: a login, a payment, a film, a map. Each is **a page of its own,
+with a process of its own** ([ADR 53](adr/0053-a-page-in-a-frame-is-a-page-of-its-own.md)), locked in like the one around it.
+Neither can read the other. The shop does not learn what is typed into the bank's form, even if somebody has taken over its page.
+
+- **The picture** is put together by the browser from those of the pages. What lies above a frame (a menu, a shadow, a round
+  corner) lies above it here too, half see-through or not. `transform` moves, enlarges and shrinks frames.
+- **The mouse and the keys** go to the page under the mouse and to the one that was clicked last.
+  Tab goes into a frame and out of it again, and what is typed goes to one page only. Scrolling goes on in the page around when
+  a frame has come to its end.
+- **Scripts** of two pages talk with `postMessage()` and `MessageChannel`. The browser says from whom a message comes, and delivers
+  it only to the origin that it is for. Apart from that a script can count the frames of another page, ask whether it is closed, and send
+  it to another address, where the standard allows that.
+- **Cookies and storage**: in the page of another site a frame gets only cookies with `SameSite=None; Secure`, and what it keeps
+  is kept for this pair of sites. A site that is in many pages cannot follow somebody through them with its storage. With its cookies it can,
+  as in Chromium.
+- **What a page may refuse**: to be shown inside of another (`X-Frame-Options`, `frame-ancestors`), or to have certain pages inside of it
+  (`frame-src`). The browser says so in the place of the page.
+- **`sandbox`** takes away what it names, for the page and for all inside of it: scripts, forms, windows, downloads, its own origin.
+  A page of another site inside of a frame opens a window, leads the whole window elsewhere or saves a file only after
+  the user has clicked in it.
+- `srcdoc`, `loading="lazy"`, `name` and `target`, `referrerpolicy` and `<frameset>` work.
+
+A frame costs about 5 ms and 6 MB. A window has 60 at most, and eight inside of one another.
+
+A page can put a frame where its reader does not expect it, or lay something over it, and so have them click on something they
+do not see. That is so on the web, and a site that minds has to refuse to be shown in others.
+
 ## The parts
 
 Each is a file in `tools/browser/` that can be imported and used alone;
@@ -316,10 +345,13 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `browser.omg` | 3,060 | The browser: the window with its bar, history, the network, files, dialogs; which page is on show. |
-| `page.omg` | 5,790 | The process of a page: loading what belongs to it, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
-| `pages.omg`, `link.omg`, `door.omg` | 470 | Starting and ending these processes; what the two say to each other, and how it goes over. |
-| `guard.omg` | 330 | What a page may say and what it gets: every question of it is answered here. |
+| `browser.omg` | 3,450 | The browser: the window with its bar, history, the network, files, dialogs; which page is on show. |
+| `family.omg` | 450 | The pages inside of a page: who is in whom, how large, and one picture of them all. |
+| `hands.omg` | 270 | Which of them the mouse and the keys are for. |
+| `wires.omg` | 80 | Where the ends of a `MessageChannel` are that goes from one page to another. |
+| `page.omg` | 6,150 | The process of a page: loading what belongs to it, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
+| `pages.omg`, `link.omg`, `door.omg` | 490 | Starting and ending these processes; what the two say to each other, and how it goes over. |
+| `guard.omg` | 390 | What a page may say and what it gets: every question of it is answered here. |
 | `pane.omg`, `confine.omg` | 170 | The page's end of the line, its picture; giving up the rights. |
 | `own.omg` | 40 | The pages of the browser itself, and when something goes wrong. |
 | `reach.omg` | 320 | A page without a mouse: the order of Tab, and where a text stands. |
@@ -385,7 +417,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `sources.omg` | 190 | Which of several files an `<img>` shows: `srcset`, `sizes`, `<picture>`. |
 | `backdrop.omg` | 320 | What is behind the text of a box: its layers of pictures and gradients, its shadows. |
 | `../draw/gradients.omg`, `shadows.omg`, `filters.omg` | 780 | Colours that run into one another, shadows of boxes, blurring and changing the colours of what is drawn. |
-| `dom.omg` | 9,530 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `dom.omg` | 9,780 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `faces.omg` | 390 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
 | `lists.omg` | 140 | Lists of nodes, most of which follow what happens to the page. |
 | `customs.omg` | 780 | Elements that scripts define (`customElements`): the registry, making them, what they are told and when. |
@@ -400,7 +432,9 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `watch.omg` | 330 | `MutationObserver`: who hears of which change. |
 | `walk.omg` | 370 | `TreeWalker` and `NodeIterator`. |
 | `frames.omg` | 630 | What happens once for each picture that is drawn: `requestAnimationFrame()`, `ResizeObserver`, `IntersectionObserver`. |
-| `posts.omg` | 410 | Values that a page sends, and copies of them: `structuredClone()`, `MessageChannel`, `BroadcastChannel`, `postMessage()`. |
+| `posts.omg` | 760 | Values that a page sends, and copies of them: `structuredClone()`, `MessageChannel`, `BroadcastChannel`, `postMessage()`; the same as bytes for another page. |
+| `framed.omg` | 300 | `<iframe>` and `<frame>` in the page around them: what they load, how large they are, when they are told `load`. |
+| `others.omg` | 180 | The window of another page as a script sees it: `parent`, `top`, `frames[0]`, `contentWindow`. |
 | `happen.omg` | 600 | The kinds of events, what each of them carries, and how a script makes one. |
 | `subtle.omg` | 990 | `crypto.subtle`: the keys of scripts and what they may be used for. |
 | `around.omg` | 690 | What a window has around its document: `navigator`, `screen`, `performance`, `matchMedia()` and more. |
@@ -409,7 +443,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `checks.omg` | 650 | What is wrong with a field: `required`, `pattern`, `min`, dates, addresses. |
 | `forms.omg` | 510 | What a form sends: which fields count, their values, and how all of it is written for the server. |
 | `states.omg` | 160 | Which elements the mouse is over, which has the keyboard, which fields are right: what `:hover` and the like ask. |
-| `mouse.omg` | 250 | What scripts hear of the mouse: pointer events and mouse events, clicks in a row, who has caught it. |
+| `mouse.omg` | 270 | What scripts hear of the mouse: pointer events and mouse events, clicks in a row, who has caught it. |
 | `panel.omg` | 150 | Dialogs of the [toolkit](../tools/ui/README.md) that lie over the page, for the browser's own questions. |
 | `picker.omg` | 70 | The one in which the user chooses files. |
 | `asking.omg` | 40 | The one in which they type a name and a password. |
@@ -514,8 +548,7 @@ not fetched, and `fetch()` refuses them.
 
 What is missing here: rules in a `<meta>` count for the whole page, also
 for what stands before it, and nothing is reported to servers
-(`report-to`). A page that its site shuts in with `sandbox` gets no
-scripts unless it says `allow-scripts allow-same-origin`. The server of a picture that a style sheet asks for hears
+(`report-to`). The server of a picture that a style sheet asks for hears
 of the page, and not of the sheet. A page from the web can still make the browser ask servers
 in the home network, though not read their answers.
 
@@ -1608,6 +1641,10 @@ JavaScript engine. Nothing in it needs the network or a screen.
   that the user has clicked, that it wants a file, a cookie or a window, and things that make no
   sense. The test looks at what it gets, which should be nothing, and whether the browser is still
   there. `noise.omg` makes such messages up. 24 million of them did no harm while this was written.
+- **Pages in frames** (`frames.sh`): what two or three pages say to each other, when frames load, who may lead whom elsewhere,
+  and what is refused, as in Chromium. A user at a window (`frames.script`) clicks, types, scrolls and presses Tab
+  in pages that lie in one another. Pages that lie do it with frames too: they say that a click was for a frame that is elsewhere, take keys
+  that they were not given, and spoil what they send to others.
 - **Sites**: 191 rules about who owns a name and what a page may have
   (`tests/browser/rules.txt`), 151 series of visits that set cookies in
   odd ways (`cookies.txt`), 198 lists of sources from which a page may
@@ -1780,7 +1817,11 @@ suite is under [What has been run](#what-has-been-run).
   `rejectionhandled` event. Requests are carried out one at a
   time while the page waits. There are no `storage` events: a page finds
   what another window has put into `localStorage`, but is not told. Windows cannot
-  reach each other (`opener`, `postMessage`).
+  reach each other (`opener`).
+- **In frames**: a script cannot reach into the document of a frame, not even of its own site or an empty one
+  (`contentDocument` is `null`, `frameElement` too); sites that write into an empty frame go without. "Back" does not undo what was
+  followed inside of a frame. Ctrl+F, the list of headings and the caret of F7 are for the page around only.
+  A frame that is turned shows upright, one that is enlarged is less sharp, and `filter` does not change it.
 - **AVIF pictures.** Animated GIFs and WebPs stand still. `sizes="auto"` counts
   as not said, and the posters of videos are not shown. No video or
   sound.
@@ -1804,7 +1845,7 @@ suite is under [What has been run](#what-has-been-run).
   `scroll-behavior`, `scroll-snap-type` and `scroll-margin` change
   nothing, scripts cannot scroll a text area or the lines of a menu, and
   how far a box was scrolled is forgotten when you leave a page.
-- **In HTML**: no frames or iframes.
+- **In HTML**: no `<object>` and `<embed>`.
 - **In the window**: no tabs, no menu for the right button. What is
   copied is text without its look, and what is selected cannot be pulled
   elsewhere with the mouse. Pages and pictures are not cached on disk.

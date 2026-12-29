@@ -59,6 +59,7 @@ replaced it.
 | [50](0050-what-strangers-send-has-no-rights.md) | What strangers send over Wi-Fi is read by a program without rights | accepted; built |
 | [51](0051-signatures-in-documents.md) | Signatures in documents: the key stays in the window, and a name is believed only when the user says so | accepted; built |
 | [52](0052-writing-to-disks-of-linux.md) | Disks with ext4 can be changed, and its own journal keeps them whole | accepted; built, `e2fsck` and Linux find nothing wrong, no disk of a person tried |
+| [53](0053-a-page-in-a-frame-is-a-page-of-its-own.md) | A page in a frame is a page of its own, and the browser puts pictures, clicks and messages together | accepted; built |
 | [57](0057-files-are-tested-once.md) | The same files are tested once, by several machines | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
