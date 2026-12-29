@@ -37,11 +37,11 @@ What is being done in each lane, and what to take if nobody has it:
 | Lane | Being done | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
 | L | L37, then L46; L51 to L56 beside them | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
-| K | K58, then K52; disks of Macs (K64); holes that an attack finds (K65) | The same |
+| K | K58, then K52; keys for the brightness (K48); disks of Macs (K64); holes that an attack finds (K65) | |
 | D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
-| G | G54 | G61: what the PDF documents still lack |
+| G | G49, G54, G62, G63, G64, G66 | G61 and G65: what PDF documents and mail still lack |
 | I | | I9 needs a person: no update can be published without a key |
-| T | T29, then T30 and T31: `Intl`, several requests at once, what else pages ask for | T38: scripts reach into frames of their own site |
+| T | T29, T30, T31, T38 | |
 
 **Numbers.** New items take the next free one: L57, K66, D8, G68, I14, T39, P3.
 Those below them that are not in this list are given out. New decisions: 67, or
@@ -84,8 +84,8 @@ the next free one when the pull request goes in.
 | K58 | S | taken | **Checking a disk from the running system.** The kernel says that a disk "should be checked", and only `image.omg check` on another computer can. A command for the disk with the system and for others, which says what is wrong, and `mend` for what can be repaired |
 | K51 | S | open, after K52 | **Load, beside Linux, what is left**: fio and pgbench on OMG OS and on Linux in the same machine. stress-ng is done ([how](docs/handoff/kernel.md#how-to-test)) |
 | K52 | M | taken | **Calls that Linux has and OMG OS not**: a few small ones ([list](docs/handoff/kernel.md#what-comes-next-in-this-order)), extended attributes, `io_uring`, landlock, futexes with priority inheritance, seccomp filters that ask another program, times of reading. What programs have used, `/proc`, `/sys`, holes in files and the size of pipes are done |
-| K48 | M | open | **Deep idle states, the processor's frequency, keys for the brightness**, so that a notebook lasts longer. Only worth it with a real one. [The first laptop](docs/handoff/disks-and-devices.md#the-first-laptop) lost 6% of its battery in 8 minutes in which it did next to nothing |
-| K40 | L | taken; reading (XFS came last), and writing to NTFS and ext4, are finished | **Disks of other systems**: those of Windows (NTFS, BitLocker) and with ext4, ext3 and ext2 can be changed ([ADR 48](docs/adr/0048-writing-to-disks-of-windows.md), [ADR 52](docs/adr/0052-writing-to-disks-of-linux.md)), tried with no disk of a person. btrfs is read as Linux would after a crash, and on several disks (RAID0, 1, 10, 5, 6). Left: APFS, writing to btrfs and XFS. Dropped: unlocking BitLocker with the chip in the computer, which gives the key only to the Windows that it was made for |
+| K48 | M | taken | **Longer on the battery.** Deep idle states and the processor's speed are done, on an imitated processor only ([ADR 58](docs/adr/0058-how-deeply-a-processor-sleeps.md)). Left: keys for the brightness, and what a real notebook says: `admin omg-power compare` with the cable out, eight minutes. [The first laptop](docs/handoff/disks-and-devices.md#the-first-laptop) lost 6% of its battery in 8 minutes in which it did next to nothing |
+| K40 | L | taken; reading (XFS came last), and writing to NTFS and ext4, are finished | **Disks of other systems**: those of Windows (NTFS, BitLocker) and with ext4, ext3 and ext2 can be changed ([ADR 48](docs/adr/0048-writing-to-disks-of-windows.md), [ADR 52](docs/adr/0052-writing-to-disks-of-linux.md)), tried with no disk of a person. btrfs is read as Linux would after a crash, and on several disks (RAID0, 1, 10, 5, 6). Left: writing to btrfs and XFS. Dropped: unlocking BitLocker with the chip in the computer, which gives the key only to the Windows that it was made for |
 | K64 | M | taken | **Disks of Macs**: reading APFS and HFS+ |
 | K65 | M | taken | **An attack on the running system**, as somebody with an account or a program without rights would try it. What it finds is repaired, with a test |
 
@@ -109,7 +109,7 @@ server, types and clicks, and compares pictures.
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
 | G41 | M | open | **What the Game Boy emulators still lack**: the exact timing of the Advance's cartridges (232 of mGBA's checks fail, mGBA itself fails 252), two rare cartridges, infrared ([list](tools/gb/ACCURACY.md)) |
-| G49 | M | open | **The handheld**: sleep with the lid closed; its own kernel as the normal start once it has run for hours; on ARM no `ptrace`, core files, seccomp or USB ([handheld](docs/handoff/handheld.md)) |
+| G49 | M | taken | **The handheld**: sleep with the lid closed; its own kernel as the normal start once it has run for hours; on ARM no `ptrace`, core files, seccomp or USB ([handheld](docs/handoff/handheld.md)) |
 | G61 | M | open | **PDF documents, what is left**: keys on cards and sticks for signing (they speak PKCS #15 or PIV over CCID; needs a reader driver), lists of authorities that vouch for people ([documents](docs/handoff/desktop-and-commands.md)) |
 | G54 | M | taken | **Films**: VP9 with 10 bits; the upper half of HE-AAC. Done: AV1 on several processors, AV1 films made at random, AVIF photos, chapters, subtitles that are pictures ([media](docs/handoff/media.md)) |
 | G60 | L | taken | **A mail program**: reading and writing mail over IMAP and SMTP, with TLS, kept apart as the browser's pages are |
@@ -129,10 +129,7 @@ Only I9 is open, and needs a person (above).
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| T29 | M | begun | **`Intl` for scripts**, half done on the branch `claude/project-thread-2auooj`, whose guide says what is missing ([browser](docs/handoff/browser.md)). Without it nodejs.org and archive.org stop |
-| T24 | M | taken | **Frames**: a page inside a page, kept apart as ADR 17 asks. Many logins and all payments use them |
-| T30 | S | open | **Several requests at once.** A page with 50 pictures waits for each |
-| T31 | M | open | **What else pages ask for**: workers, canvas, animations, `BigInt`, HTTP/2 |
-| T36 | M | taken | **`<canvas>`** with its 2D context for scripts |
-| T37 | S | taken | **Shorter test runs on GitHub**, and no checks that fail by chance |
-| T38 | M | open | **Scripts reach into frames of their own site**: `contentDocument`, `frameElement`, an empty frame that a script writes into. Pages of one site then share a process ([ADR 53](docs/adr/0053-a-page-in-a-frame-is-a-page-of-its-own.md)), and the engine needs several global objects |
+| T29 | M | taken | **`Intl` for scripts**, half done on the branch `claude/project-thread-2auooj`, whose guide says what is missing ([browser](docs/handoff/browser.md)). Without it nodejs.org and archive.org stop |
+| T30 | S | taken | **Several requests at once.** A page with 50 pictures waits for each |
+| T31 | M | taken | **What else pages ask for**: workers, animations, `BigInt`, HTTP/2 |
+| T38 | M | taken | **Scripts reach into frames of their own site**: `contentDocument`, `frameElement`, an empty frame that a script writes into. Pages of one site then share a process ([ADR 53](docs/adr/0053-a-page-in-a-frame-is-a-page-of-its-own.md)), and the engine needs several global objects |
