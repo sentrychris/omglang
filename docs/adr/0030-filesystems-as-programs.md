@@ -65,7 +65,8 @@ writes in its memory. We do not, and a program that wants to can do so itself.
   another system would need all of them there, and LVM.
 - **Writing, too.** Microsoft has never described NTFS completely, and the
   people who write to it with other systems took many years. Files can go to
-  Windows and Linux on a stick with exFAT, and both can read that.
+  Windows and Linux on a stick with exFAT, and both can read that. (Since then
+  NTFS can be written to, [decision 48](0048-writing-to-disks-of-windows.md).)
 
 ## Consequences
 
