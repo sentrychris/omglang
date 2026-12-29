@@ -28,7 +28,7 @@ if [ -n "$OMG_WINDOWS" ]; then
     manual_others="$manual_js"
 fi
 # Their commands are for a shell of Unix.
-manual_pages="$(ls docs/guide/*.md) README.md docs/01-quickstart.md docs/03-language-tour.md docs/04-pipeline.md
+manual_pages="$(ls docs/guide/*.md) README.md docs/01-quickstart.md docs/03-language-tour.md docs/04-pipeline.md docs/09-http-server.md
     docs/07-debugging.md docs/12-raw-mode.md docs/13-packages.md docs/built-in-functions.md
     docs/std/README.md docs/agents/language.md docs/agents/pitfalls.md docs/agents/writing-programs.md"
 

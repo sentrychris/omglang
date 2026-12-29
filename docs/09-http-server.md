@@ -337,6 +337,35 @@ alloc app := http.server({
 })
 ```
 
+When the files change, new visitors get the new certificate after at most five seconds. Files that do
+not fit together are told on standard error, and the old certificate stays. To try HTTPS out there is `tls.self_signed(["localhost"])`, which makes a certificate and its key at once:
+
+<!-- file: secure.omg -->
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/files" as files
+import "std/http" as http
+import "std/tls" as tls
+
+alloc me := tls.self_signed(["localhost"])
+files.save("test.pem", me.cert)                  # for those who shall believe it
+alloc app := http.server({port: 8443, tls: tls.server({cert: me.cert, key: me.key})})
+app.get("/", proc(req) { return http.text(200, f"{req.tls.version}\n") })
+app.listen()
+```
+
+<!-- omg: goes on -->
+```console
+$ omg secure.omg
+http: listening on https://127.0.0.1:8443
+```
+
+```console
+$ curl -s --cacert test.pem https://localhost:8443/
+TLS 1.3
+```
+
 **Nobody outside of the project has reviewed this TLS**: what that means stands at the top of
 [std/tls](std/tls.md). A proxy such as nginx or Caddy in front can do HTTPS as well, and then the
 server stays on `127.0.0.1`.
