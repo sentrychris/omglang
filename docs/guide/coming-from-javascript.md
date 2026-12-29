@@ -46,13 +46,16 @@ Take Five: 5.4
 | `null`, `undefined` | `none` |
 | `const [a, b] = pair` | `alloc [a, b] := pair` |
 | `[...a, ...b]`, `{...a, x: 1}` | `[*a, *b]`, `{**a, x: 1}` |
+| `{name, age}` | `{name: name, age: age}` |
 | `throw new Error("no")` | `raise("no")`, or `raise("ValueError", "no")` |
 | `try { } catch (e) { } finally { }` | `try { } except e { } finally { }` |
 | `import * as util from "./util.js"` | `import "util.omg" as util` |
 | `class B extends A { constructor(x) { } }` | `class B extends A { proc init(x) { } }`, with `self` for `this` |
 | `new A(1)` | `A(1)` |
 | `x instanceof A` | `x is A` |
+| `e.stack` | `traceback()` |
 | `process.argv.slice(2)` | `args[1:]` |
+| `test("adds", () => { expect(f(1)).toBe(2) })` | `proc test_adds() { test.eq(f(1), 2) }` of `std/test` |
 | `// ...` | `# ...` |
 
 ## Values have no methods
@@ -65,17 +68,22 @@ Only dicts, objects and modules have something behind a dot:
 | `xs.push(x)`, `xs.pop()` | `append(xs, x)`, `list_pop(xs)` |
 | `xs.map(f)`, `xs.filter(f)` | `[f(x) for x in xs]`, `[x for x in xs if f(x)]` |
 | `xs.reduce(f, 0)`, `xs.find(f)`, `xs.some(f)` | `list.reduce(xs, 0, f)`, `list.find(xs, f)`, `list.any(xs, f)` |
+| `xs.sort((a, b) => a - b)`, `xs.reverse()` | `list.sort(xs)`, `list.reverse(xs)`, which give a new list |
 | `xs.slice(1, 3)`, `xs.at(-1)` | `xs[1:3]`, `xs[-1]` |
 | `xs.includes(x)`, `s.includes(x)`, `k in o` | `x in xs`, `x in s`, `k in o` |
 | `xs.join(", ")`, `s.split(",")` | `list_join(xs, ", ")`, `str.split(s, ",")` |
-| `s.trim()`, `s.toUpperCase()` | `str.trim(s)`, `str.upper(s)` |
+| `s.trim()`, `s.toUpperCase()`, `s.repeat(3)` | `str.trim(s)`, `str.upper(s)`, `str.repeat(s, 3)` |
+| `new Set(xs)`, `new Map()` | `set.from_list(xs)`, `{}` |
 | `Object.keys(o)`, `delete o.k` | `dict_keys(o)`, `dict_delete(o, "k")` |
 | `JSON.parse(t)`, `JSON.stringify(v)` | `json.parse(t)`, `json.stringify(v)` |
+| `JSON.stringify(v, null, 2)` | `json.pretty(v)` |
+| `new Date().toISOString()` | `time.iso(time_ms())` |
 | `parseInt(t)` | `int(t)`, or `str.to_int(t)`, which gives `none` for what is no number |
 | `x.toFixed(2)` | `f"{x:.2}"` |
 | `setTimeout(f, 100)` | `sleep_ms(100)`, and go on |
 
-`str`, `list` and `json` are modules: `import "std/str" as str`.
+`str`, `list`, `set`, `json` and `time` are modules: `import "std/str" as str`. If you forget and
+write `s.toUpperCase()`, the message says how it is written here.
 
 ## What surprises
 
@@ -108,8 +116,8 @@ emit [3, 20, 100] == [100, 20, 3]       # false
 
 - `omg --build program.omg program` makes one file that runs without Node, on a computer that
   has nothing of it.
-- `omg --check` finds misspelt names and wrong calls in the whole program, and types may be
-  written where you want them.
+- A misspelt name is an error before the program begins. `omg --check` finds wrong calls and
+  fields that are not there in the whole program, and types may be written where you want them.
 - One program is everything: `--fmt` is prettier, `--test` a test runner, `--profile` a
   profiler, [`omg-pkg`](../13-packages.md) is npm.
 - `omg --emit-js program.omg program.js` turns your program into JavaScript when you need it in
