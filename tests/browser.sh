@@ -898,6 +898,10 @@ load" "$(br_page --downloads "$BR_W/broken-off" --proxy 127.0.0.1:$BR_PORT http:
         "$(br_page --proxy 127.0.0.1:$BR_PORT "http://www.example.com/page/order.html?from=1000&count=30&most=6" | grep -v '^Could not load the script')"
     assert_eq "what scripts hear of an answer while it comes, and when that is cut off or takes too long, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-arriving.txt)" "$(br_page "$BR_AT/page/arriving.html")"
+    # The page waits for three seconds, and the connection has ended long before: then nobody has anything to do.
+    br_c=$(TIMEFORMAT='%U %S'; { time br_page "$BR_AT/say/waits?h=$(printf 'Connection:close' | od -An -v -tx1 | tr -d ' \n' | sed 's/../%&/g')&h=Content-Type:text/html&b=%3Cscript%3EsetTimeout(()=%3Econsole.log('still%20here'),3000)%3C/script%3E"; } 2>&1)
+    assert_eq "a page that nothing comes for any more takes no time" "still here, for less than a second" \
+        "$(echo "$br_c" | awk 'NR == 1 { said = $0 } END { print said ", for " ($1 + $2 < 1 ? "less than a second" : $1 + $2 " s") }')"
     assert_eq "what a page hears that listens to a server (EventSource), as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-listening.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/listening.html)"

@@ -73,6 +73,17 @@ br_lies --keys f5 "$(br_says two.test "[[\"tell\", \"go\", \"$(br_says one.test 
 assert_eq "a page that ends itself is loaded again for whoever asked for it, not for the user" "GET two.test/say/x
 GET one.test/say/x Referer=http://two.test/
 GET one.test/say/x Referer=http://two.test/" "$(curl -s -m 5 "$BR_AT/heard" 2>&1 | tr -d '\r')"
+# An answer that comes in pieces (flows). Of another site the page hears no more than that it failed, and one that
+# says that it has used what it never got hears nothing else than others.
+br_c='{"kind": "data", "method": "GET", "body": null, "headers": [], "policy": "", "mode": "cors", "credentials": "same-origin", "redirect": "follow", "ask_first": false, "upgrade": "", "integrity": "", "sandbox": [], "source": "", "rules": false, "flows": true, "rank": -5}'
+assert_eq "an answer in pieces goes to nobody who may not read it, and to others in its order" "[answer, 7, {status: 0, error: the server does not say that other sites may read this
+[begins, 9, {status: 200
+[piece, 9, <ours>]
+[ends, 9, ]" "$(br_lies "$(br_says one.test "[[\"tell\", \"ask\", 7, \"fetch\", \"http://two.test/say/z?b=secret\", $br_c], [\"wait\", \"answer\"],
+    [\"tell\", \"ask\", 9, \"fetch\", \"http://one.test/say/z?b=ours\", $br_c], [\"tell\", \"took\", 9, 9000000000000000000], [\"wait\", \"begins\"], [\"wait\", \"piece\"], [\"wait\", \"ends\"]]")" |
+    sed 's/, headers.*//; s/, reason.*//')"
+assert_eq "a page that asks for more at once than any other does has ended" "browser: the page has ended (it wants too much)" \
+    "$(br_lies "$(br_says one.test "[[\"again\", 20000, 0, \"ask\", 7, \"fetch\", \"http://one.test/say/z\", $br_c], [\"wait\", \"nothing\"]]")" | head -n 1)"
 assert_eq "what looks right but is anything at all does no harm" "said all of it said all of it said all of it" \
     "$(echo $(for br_c in 1 2 3; do br_lies "http://one.test/say/x?h=$(br_quoted "Content-Type: text/html")&b=$(br_quoted "[[\"any\", $br_c, 1500]]")" | grep -m 1 "^said all"; done))"
 
