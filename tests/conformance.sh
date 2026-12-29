@@ -137,7 +137,7 @@ case "$out" in
     *" 0 wrong") pass "each error is where it is marked ($out)" ;;
     *) fail "each error is where it is marked" "$(head -n 40 <<< "$out")" ;;
 esac
-=======
+
 # === In a coroutine ===================================================
 # Each program once more, as the body of a proc: called as it is, and in a coroutine
 # that stands still at the start of every proc and block (inside.awk). What it has on

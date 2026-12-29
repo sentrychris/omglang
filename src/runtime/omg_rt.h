@@ -8236,6 +8236,7 @@ static int64_t omg_tcp_alloc(omg_sock_t fd, int kind) {
             omg_tcp_table[i].used = 1;
             omg_tcp_table[i].kind = kind;
             omg_tcp_table[i].times = times;
+            omg_tcp_table[i].nowait = kind == OMG_H_PTY;    /* until somebody says otherwise */
             omg_tcp_low = i + 1;
             if (i >= omg_tcp_high) omg_tcp_high = i + 1;
             return omg_tcp_handle(i);
@@ -9140,9 +9141,7 @@ static int omg_pty_start(OmgPty *e, wchar_t *cmd, const wchar_t *dir, PROCESS_IN
 }
 
 static Value omg_pty_handle(OmgPty *e) {
-    int h = omg_tcp_alloc((omg_sock_t)e->out, OMG_H_PTY);
-    omg_tcp_get(h)->nowait = 1;
-    return omg_int((int64_t)h);
+    return omg_int(omg_tcp_alloc((omg_sock_t)e->out, OMG_H_PTY));
 }
 
 /* Another size: 0, or the error. */
