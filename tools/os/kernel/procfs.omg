@@ -41,6 +41,8 @@ alloc host_both        := 0              # room for it and for the one before
 # The release. C libraries refuse to start when it is less than the oldest Linux
 # they were made for, which is 3.2 for glibc.
 alloc HOST_RELEASE     := "3.2.0-omg2.0"
+alloc HOST_VERSION     := "OMG-OS 2.0"
+alloc HOST_DOMAIN      := "(none)"        # of NIS, which nobody has here
 
 alloc LOAD_ONE         := 2048
 alloc LOAD_TICKS       := 500
@@ -212,7 +214,7 @@ proc link_read(p, path, out) {
         return cstr_copy(out, std, PATH_MAX)
     }
     if cstr_starts_omg(path, "/proc/") == 0 {
-        return cstr_starts_omg(path, "/sys/") != 0 ? ut_link_text(path, out) : 0 - EINVAL
+        return cstr_starts_omg(path, "/sys/") != 0 ? link_read_sys(path, out) : 0 - EINVAL
     }
     alloc name := path + 6
     if cstr_eq_omg(name, "self") != 0 {
@@ -231,7 +233,8 @@ proc link_read(p, path, out) {
         return procfd_read(p, at, out)
     }
     alloc is_exe := cstr_eq_omg(what, "exe")
-    if pid < 0 or (is_exe == 0 and cstr_eq_omg(what, "cwd") == 0) {
+    alloc is_root := cstr_eq_omg(what, "root")
+    if pid < 0 or (is_exe == 0 and is_root == 0 and cstr_eq_omg(what, "cwd") == 0) {
         return 0 - EINVAL
     }
     alloc flags := hal_irq_save()
@@ -248,7 +251,7 @@ proc link_read(p, path, out) {
             return r
         }
         # The directory may be of any depth: not with interrupts off.
-        alloc dir := prog_dir(q)
+        alloc dir := is_root ? max2(__peek64(q + P_ROOT) - 1, 0) : prog_dir(q)
         hal_irq_restore(flags)
         return dir_path(dir, out, PATH_MAX)
     }
@@ -366,13 +369,19 @@ proc link_proc(p, path, last) {
     return r
 }
 
-# Those in /sys are all about USB devices.
+# Those in /sys are about disks and USB devices.
+proc link_read_sys(path, out) {
+    alloc r := blocktree_link_text(path, out)
+    return r == 0 - EINVAL ? ut_link_text(path, out) : r
+}
+
 proc link_sys(path, last) {
     alloc target := kmalloc(PATH_MAX)
     if target == 0 {
         return 0 - ENOMEM
     }
-    alloc r := ut_follow(path, last, target)
+    alloc r := blocktree_follow(path, last, target)
+    if r == 0 { r := ut_follow(path, last, target) }
     kfree(target)
     return r
 }
@@ -402,7 +411,15 @@ proc link_proc_to(p, path, last, target) {
     alloc name := path_rest(path + 6)
     alloc end := name + path_name_len(name, PATH_MAX)
     alloc more := __peek8(end)
-    if end - name != 3 or (last == 0 and more == 0) {
+    if end - name == 3 and cstr_starts_omg(name, "net") {
+        # All programs have the same network.
+        if pid_exists(pid_parse(path + 6)) == 0 { return 0 }
+        cstr_copy_omg(target, "/proc/net", PATH_MAX)
+        cstr_cat(target, end, PATH_MAX)
+        cstr_copy(path, target, PATH_MAX)
+        return 1
+    }
+    if (end - name != 3 and end - name != 4) or (last == 0 and more == 0) {
         return 0
     }
     __poke8(end, 0)
@@ -441,7 +458,7 @@ proc procfs_write(t, name) {
         text_say(t, HOST_RELEASE)
         return text_say(t, "\n")
     }
-    if cstr_eq_omg(name, "mounts")  { return procfs_mounts(t) }
+    if cstr_eq_omg(name, "mounts")  { return procfs_mounts(t, 0) }
     if cstr_eq_omg(name, "cmdline") { return procfs_said(t) }
     if cstr_eq_omg(name, "partitions") { return block_partitions(t) }
     if cstr_eq_omg(name, "crypt") { return crypt_text(t) }
@@ -459,7 +476,7 @@ proc procfs_write(t, name) {
     if cstr_eq_omg(name, "sys/fs/inotify/max_user_watches")   { text_dec(t, notify_watches_most()) return text_char(t, 10) }
     alloc knob := knob_find(name - 6)                       # behind /proc/
     if knob != 0 { return knob_text(t, knob) }
-    return 0 - ENOENT
+    return machine_text(t, name)
 }
 
 # The words from QEMU's command line (boot_opt), and which copy of the system this
@@ -580,6 +597,7 @@ proc procfs_stat(t) {
         stat_line(t, core_time(row, CO_USER), core_time(row, CO_SYSTEM), core_time(row, CO_IDLE))
         c += 1
     }
+    irqs_stat(t)
     text_say(t, "ctxt")
     text_next(t, sched_switches)
     text_say(t, "\nbtime")
@@ -664,7 +682,7 @@ proc procfs_cpuinfo(t) {
     return 0
 }
 
-# The block of one core. They are all the same but for their numbers.
+# The block of one core. They are all the same but for their numbers (cputree.omg).
 proc cpuinfo_core(t, core, family, model, stepping, more_d, more_c, sizes) {
     text_say(t, "processor\t: ")
     text_dec(t, core)
@@ -680,12 +698,14 @@ proc cpuinfo_core(t, core, family, model, stepping, more_d, more_c, sizes) {
     text_dec(t, stepping)
     text_say(t, "\ncpu MHz\t\t: ")
     text_dec(t, tsc_per_us)
-    text_say(t, ".000\nphysical id\t: 0\nsiblings\t: ")
-    text_dec(t, core_count)
+    text_say(t, ".000\nphysical id\t: ")
+    text_dec(t, core_package(core))
+    text_say(t, "\nsiblings\t: ")
+    text_dec(t, bits_set(cores_near(core, topology_bits(1))))
     text_say(t, "\ncore id\t\t: ")
-    text_dec(t, core)
+    text_dec(t, core_number(core))
     text_say(t, "\ncpu cores\t: ")
-    text_dec(t, core_count)
+    text_dec(t, package_cores(core))
     text_say(t, "\napicid\t\t: ")
     text_dec(t, __peek64(core_row(core) + CO_APIC))
     text_say(t, "\ncpuid level\t: ")
@@ -732,37 +752,33 @@ proc procfs_path(t, path) {
     return 0
 }
 
-proc procfs_mounts(t) {
+# What is mounted, one line each. With `info` it is /proc/N/mountinfo, which says as well what
+# lies in what: MOUNT_ID plus the number of a volume is that of its mount.
+alloc MOUNT_ID         := 20
+
+proc procfs_mounts(t, info) {
     alloc path := kcalloc(PATH_MAX)
+    if path == 0 { return 0 - ENOMEM }
     fs_enter()
     alloc i := 0
-    loop i < VOL_MAX and path != 0 {
+    loop i < VOL_MAX {
         alloc v := fs_vol_of(i << NODE_SHIFT)
         if v != 0 {
-            if __peek64(v + V_STORE) != 0 {
-                text_say(t, "tmpfs")
-            } elif __peek64(v + V_FUSE) != 0 {
-                mount_source(v, path)
-                procfs_path(t, path)
-            } elif __peek64(v + V_RAM) == 0 and __peek64(v + V_DEAD) == 0 {
-                mount_source(v, path)
-                text_say(t, "/dev/")
-                text_cstr(t, path)
-            } else {
-                text_say(t, "none")
-            }
-            text_say(t, " ")
+            alloc up := i == 0 ? 0 : __peek64(v + V_UP)
+            if info != 0 { mount_numbers(t, MOUNT_ID + i, up >= 0 and i != 0 ? MOUNT_ID + (up >> NODE_SHIFT) : 1, 1 + i) }
+            if info == 0 { mount_from(t, v, path) }
+            text_char(t, 32)
             fs_path_of(i << NODE_SHIFT, path, PATH_MAX)
             procfs_path(t, path)
-            if __peek64(v + V_STORE) != 0 {
-                text_say(t, " tmpfs")
-            } elif __peek64(v + V_FUSE) != 0 {
-                text_say(t, " ")
-                procfs_path(t, fuse_sort(v))
-            } else {
-                text_cstr(t, Kind(kind_of(v)).title)
+            if info == 0 { mount_kind(t, v) }
+            text_say(t, __peek64(v + V_READONLY) != 0 ? " ro" : " rw")
+            if info != 0 {
+                text_say(t, ",noatime -")
+                mount_kind(t, v)
+                text_char(t, 32)
+                mount_from(t, v, path)
+                text_say(t, __peek64(v + V_READONLY) != 0 ? " ro" : " rw")
             }
-            if __peek64(v + V_READONLY) != 0 { text_say(t, " ro") } else { text_say(t, " rw") }
             if __peek64(v + V_FUSE) != 0 {
                 text_say(t, ",user_id=")
                 text_dec(t, fuse_user(v))
@@ -771,13 +787,60 @@ proc procfs_mounts(t) {
                 if fuse_has_rules(v) != 0 { text_say(t, ",default_permissions") }
                 if fuse_for_all(v) != 0 { text_say(t, ",allow_other") }
             }
-            text_say(t, " 0 0\n")
+            text_say(t, info != 0 ? "\n" : " 0 0\n")
         }
         i += 1
     }
     fs_leave()
     kfree(path)
-    return text_say(t, "proc /proc proc rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n")
+    if info == 0 {
+        return text_say(t, "proc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\ndevpts /dev/pts devpts rw 0 0\n")
+    }
+    mount_made(t, 1, 0, "/proc", "proc")
+    mount_made(t, 2, 0, "/sys", "sysfs")
+    mount_made(t, 3, 0, "/dev", "devtmpfs")
+    return mount_made(t, 4, 3, "/dev/pts", "devpts")
+}
+
+# "20 1 0:1 /": the numbers of the mount and of the one that it is in, the device number of
+# the files there, and which directory of it is shown.
+proc mount_numbers(t, id, up, dev) {
+    text_dec(t, id)
+    text_next(t, up)
+    text_say(t, " 0:")
+    text_dec(t, dev)
+    return text_say(t, " /")
+}
+
+# One of those that the kernel makes, in the root or in one before it.
+proc mount_made(t, i, in_one, at, kind) {
+    mount_numbers(t, MOUNT_ID + VOL_MAX + i, in_one == 0 ? MOUNT_ID : MOUNT_ID + VOL_MAX + in_one, 0)
+    text_char(t, 32)
+    text_say(t, at)
+    text_say(t, " rw,noatime - ")
+    text_say(t, kind)
+    text_char(t, 32)
+    text_say(t, kind)
+    return text_say(t, " rw\n")
+}
+
+proc mount_from(t, v, path) {
+    if __peek64(v + V_STORE) != 0 { return text_say(t, "tmpfs") }
+    if __peek64(v + V_FUSE) != 0 {
+        mount_source(v, path)
+        return procfs_path(t, path)
+    }
+    if __peek64(v + V_RAM) != 0 or __peek64(v + V_DEAD) != 0 { return text_say(t, "none") }
+    mount_source(v, path)
+    text_say(t, "/dev/")
+    return text_cstr(t, path)
+}
+
+proc mount_kind(t, v) {
+    if __peek64(v + V_STORE) != 0 { return text_say(t, " tmpfs") }
+    if __peek64(v + V_FUSE) == 0 { return text_cstr(t, Kind(kind_of(v)).title) }
+    text_char(t, 32)
+    return procfs_path(t, fuse_sort(v))
 }
 
 proc procfs_net_status(t) {
@@ -808,12 +871,16 @@ proc procfs_pid(t, pid, what) {
         return procfs_words(t, pid, WORDS_AUX)
     }
     if cstr_eq_omg(what, "maps") != 0 {
-        return procfs_maps(t, pid)
+        return procfs_maps(t, pid, MAPS_LINES)
     }
+    if cstr_eq_omg(what, "smaps") != 0 { return procfs_maps(t, pid, MAPS_PAGES) }
+    if cstr_eq_omg(what, "smaps_rollup") != 0 { return procfs_maps(t, pid, MAPS_SUM) }
     # What is in it is not a text (mem_open).
     if cstr_eq_omg(what, "mem") != 0 { return proc_find(pid) != 0 ? 0 : 0 - ENOENT }
     # Every program sees the same ones.
-    if cstr_eq_omg(what, "mounts") != 0 and proc_find(pid) != 0 { return procfs_mounts(t) }
+    alloc info := cstr_eq_omg(what, "mountinfo") != 0
+    if (info or cstr_eq_omg(what, "mounts") != 0) and proc_find(pid) != 0 { return procfs_mounts(t, info) }
+    if cstr_starts_omg(what, "fdinfo/") { return procfs_fdinfo(t, pid, pid_parse(what + 7)) }
     alloc flags := hal_irq_save()
     alloc q := proc_find(pid)
     alloc s := 0
@@ -835,6 +902,10 @@ proc procfs_pid(t, pid, what) {
             r := text_char(t, 10)
         } elif cstr_eq_omg(what, "limits") != 0 and q != 0 {
             r := limits_text(t, q)
+        } elif cstr_eq_omg(what, "io") != 0 and q != 0 {
+            # Whoever knows how much a program reads can learn what it reads.
+            alloc reader := __peek64(t + T_READER)
+            r := reader != 0 and user_may_look(reader, q) == 0 ? 0 - EACCES : usage_text(t, q)
         } elif cstr_eq_omg(what, "oom_score_adj") != 0 and q != 0 {
             text_dec(t, __peek64(q + P_SPARE))
             r := text_char(t, 10)
@@ -975,7 +1046,14 @@ proc procfs_pid_stat(t, pid, q, s, all) {
     } else {
         text_say(t, " 0 0 0 -1 2097152")        # 9: a task of the kernel
     }
-    text_say(t, " 0 0 0 0")                     # 10: page faults
+    if q != 0 {                                 # 10: page faults, with and without a disk
+        text_next(t, all != 0 ? usage_of(q, USED_FAULTS) : __peek64(own + P_USED + USED_FAULTS))
+        text_next(t, __peek64(q + P_USED_CHILD + USED_FAULTS))
+        text_next(t, all != 0 ? usage_of(q, USED_FAULTS_READ) : __peek64(own + P_USED + USED_FAULTS_READ))
+        text_next(t, __peek64(q + P_USED_CHILD + USED_FAULTS_READ))
+    } else {
+        text_say(t, " 0 0 0 0")
+    }
     text_next(t, in_ticks(user))                # 14
     text_next(t, in_ticks(system))
     if q != 0 {
@@ -1160,10 +1238,16 @@ proc procfs_pid_status(t, pid, q, s) {
         i += 1
     }
     text_char(t, 10)
-    if __peek64(q + P_AS) != 0 {
+    alloc space := __peek64(q + P_AS)
+    if space != 0 {
+        alloc peak := peak_note(space)
+        text_kib_line(t, "VmPeak:\t", __peek64(space + AS_PEAK_BYTES))
         text_kib_line(t, "VmSize:\t", pid_bytes(q))
-        text_kib_line(t, "VmLck:\t", pinned_bytes(__peek64(q + P_AS)))
+        text_kib_line(t, "VmLck:\t", pinned_bytes(space))
+        text_kib_line(t, "VmHWM:\t", peak * PAGE_SIZE)
         text_kib_line(t, "VmRSS:\t", pid_pages(q) * PAGE_SIZE)
+        text_kib_line(t, "VmStk:\t", stack_bytes(space))
+        text_kib_line(t, "VmSwap:\t", 0)
     }
     text_say(t, "Threads:\t")
     text_dec(t, pid_threads(q))
@@ -1185,8 +1269,20 @@ proc procfs_pid_status(t, pid, q, s) {
     text_say(t, "\nSeccomp_filters:\t")
     text_dec(t, filter_count(q))
     text_char(t, 10)
-    return text_cores(t, __peek64(task_of(q) + TASK_CORES))
+    text_cores(t, __peek64(task_of(q) + TASK_CORES))
+    text_say(t, "voluntary_ctxt_switches:\t")
+    text_dec(t, __peek64(q + P_USED + USED_GAVE))
+    text_say(t, "\nnonvoluntary_ctxt_switches:\t")
+    text_dec(t, __peek64(q + P_USED + USED_TAKEN))
+    return text_char(t, 10)
 }
+
+# How long the area is that its stack is in.
+proc stack_bytes(space) {
+    alloc a := as_find(space, __peek64(space + AS_TOP) - 1)
+    return a == 0 ? 0 : __peek64(a + AREA_END) - __peek64(a + AREA_START)
+}
+
 # The cores that it may run on, 0 for all of them: as a number with a bit for each,
 # and as a list, "0-2,5".
 proc text_cores(t, cores) {
@@ -1194,6 +1290,12 @@ proc text_cores(t, cores) {
     text_say(t, "Cpus_allowed:\t")
     text_hex(t, cores, (core_count + 3) // 4, HEX_LOWER)
     text_say(t, "\nCpus_allowed_list:\t")
+    text_core_list(t, cores)
+    return text_char(t, 10)
+}
+
+# "0-2,5"
+proc text_core_list(t, cores) {
     alloc said := 0
     alloc i := 0
     loop i < core_count {
@@ -1211,7 +1313,7 @@ proc text_cores(t, cores) {
         }
         i += 1
     }
-    return text_char(t, 10)
+    return 0
 }
 
 alloc WORDS_ARGS       := 0

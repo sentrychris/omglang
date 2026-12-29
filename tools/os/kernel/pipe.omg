@@ -1,7 +1,7 @@
 # tools/os/kernel/pipe.omg
 #
 # Pipes (raw-mode x86-64): what is written to one end can be read from the other.
-# A pipe is a ring of PIPE_MAX bytes. Whoever waits for it, waits on its address.
+# A pipe is a ring of PIPE_ROOM bytes. Whoever waits for it, waits on its address.
 
 alloc PIPE_RING        := 0
 alloc PIPE_HEAD        := 8               # bytes ever written
@@ -16,10 +16,11 @@ alloc PIPE_FILE        := 72              # the open file object of its name, or
 alloc PIPE_NEXT        := 80              # the next one with a name
 alloc PIPE_READERS_EVER := 88             # how many have opened it to read, and to write
 alloc PIPE_WRITERS_EVER := 96
-alloc PIPE_SIZE        := 104
+alloc PIPE_ROOM        := 104             # how large the ring is: a power of two
+alloc PIPE_SIZE        := 112
 
-alloc PIPE_MAX         := 65536           # a power of two, as on Linux
-alloc PIPE_PAGES       := 16
+alloc PIPE_USUAL       := 65536           # its size, as on Linux, and what a program can make
+alloc PIPE_LARGEST     := 1048576         # of it that is not allowed more: pipe_resize
 alloc PIPE_ATOMIC      := 4096            # writes up to this are not mixed with others
 
 proc pipe_new() {
@@ -27,12 +28,13 @@ proc pipe_new() {
     if pipe == 0 {
         return 0
     }
-    alloc ring := pmm_alloc_pages(PIPE_PAGES)
+    alloc ring := pmm_alloc_pages(PIPE_USUAL // PAGE_SIZE)
     if ring == 0 {
         kfree(pipe)
         return 0
     }
     __poke64(pipe + PIPE_RING, ring)
+    __poke64(pipe + PIPE_ROOM, PIPE_USUAL)
     __poke64(pipe + PIPE_READERS, 1)
     __poke64(pipe + PIPE_WRITERS, 1)
     __poke64(pipe + PIPE_ENDS, 2)
@@ -42,8 +44,59 @@ proc pipe_new() {
 
 # For one that nobody has got yet.
 proc pipe_drop(pipe) {
-    pmm_free_range(__peek64(pipe + PIPE_RING), PIPE_PAGES)
+    alloc pages := pipe_room(pipe) // PAGE_SIZE
+    pmm_free_range(__peek64(pipe + PIPE_RING), pages)
+    if pages * PAGE_SIZE > PIPE_USUAL { pipe_grown(0 - pages) }
     return kfree(pipe)
+}
+
+proc pipe_room(pipe) {
+    return __peek64(pipe + PIPE_ROOM)
+}
+
+alloc pipe_pages_grown := 0               # pages of all pipes that are larger than usual
+
+proc pipe_grown(by) {
+    alloc flags := hal_irq_save()
+    pipe_pages_grown += by
+    return hal_irq_restore(flags)
+}
+
+# fcntl(F_SETPIPE_SZ): another ring, of `want` bytes or the next power of two. What is in the
+# pipe stays, so it cannot get smaller than that. Returns the size, or an error.
+proc pipe_resize(p, pipe, want) {
+    if want < 0 or want > 0x80000000 { return 0 - EINVAL }
+    alloc room := PAGE_SIZE
+    loop room < want { room := room * 2 }
+    alloc pages := room // PAGE_SIZE
+    alloc extra := room > PIPE_USUAL ? pages : 0
+    if room > pipe_room(pipe) and user_can(p, CAP_SYS_RESOURCE) == 0 {
+        # All pipes together must not take the memory from everybody else.
+        if room > PIPE_LARGEST or pipe_pages_grown + extra > pmm_total_pages // 8 { return 0 - EPERM }
+    }
+    alloc ring := pmm_alloc_pages(pages)
+    if ring == 0 { return 0 - ENOMEM }
+    alloc flags := hal_irq_save()
+    alloc was := pipe_room(pipe)
+    alloc old := __peek64(pipe + PIPE_RING)
+    alloc at := __peek64(pipe + PIPE_TAIL)
+    alloc head := __peek64(pipe + PIPE_HEAD)
+    alloc fits := head - at <= room
+    if fits {
+        loop at < head {
+            alloc part := min2(head - at, min2(was - (at & (was - 1)), room - (at & (room - 1))))
+            mem_copy(ring + (at & (room - 1)), old + (at & (was - 1)), part)
+            at += part
+        }
+        __poke64(pipe + PIPE_RING, ring)
+        __poke64(pipe + PIPE_ROOM, room)
+        pipe_pages_grown += extra - (was > PIPE_USUAL ? was // PAGE_SIZE : 0)
+        sched_wake(pipe)
+        poll_wake_at(pipe)
+    }
+    hal_irq_restore(flags)
+    pmm_free_range(fits ? old : ring, fits ? was // PAGE_SIZE : pages)
+    return fits ? room : 0 - EBUSY
 }
 
 # Nothing more goes in. What is there can still be read.
@@ -141,7 +194,7 @@ proc pipe_used(pipe) {
 
 # As much as poll waits for.
 proc pipe_has_room(pipe) {
-    return PIPE_MAX - pipe_used(pipe) >= PIPE_ATOMIC
+    return pipe_room(pipe) - pipe_used(pipe) >= PIPE_ATOMIC
 }
 
 # What is there, at most n bytes; 0 when nothing is and nobody can write any more.
@@ -202,8 +255,8 @@ proc pipe_take(p, pipe, until, ubuf, n, skip, got) {
     alloc full := pipe_has_room(pipe) == 0
     loop done < n and pipe_used(pipe) > 0 and bad == 0 {
         alloc tail := __peek64(pipe + PIPE_TAIL)
-        alloc at := tail & (PIPE_MAX - 1)
-        alloc part := min2(min2(n - done, pipe_used(pipe)), min2(PIPE_MAX - at, PAGE_SIZE))
+        alloc at := tail & (pipe_room(pipe) - 1)
+        alloc part := min2(min2(n - done, pipe_used(pipe)), min2(pipe_room(pipe) - at, PAGE_SIZE))
         if copy_to_user(space, ubuf + done, __peek64(pipe + PIPE_RING) + at, part) == 0 {
             bad := 1
         } else {
@@ -227,8 +280,8 @@ proc pipe_take(p, pipe, until, ubuf, n, skip, got) {
 proc pipe_look(p, pipe, ubuf, n, skip) {
     alloc done := 0
     loop done < n {
-        alloc at := (__peek64(pipe + PIPE_TAIL) + skip + done) & (PIPE_MAX - 1)
-        alloc part := min2(n - done, min2(PIPE_MAX - at, PAGE_SIZE))
+        alloc at := (__peek64(pipe + PIPE_TAIL) + skip + done) & (pipe_room(pipe) - 1)
+        alloc part := min2(n - done, min2(pipe_room(pipe) - at, PAGE_SIZE))
         if copy_to_user(__peek64(p + P_AS), ubuf + done, __peek64(pipe + PIPE_RING) + at, part) == 0 {
             return 0 - EFAULT
         }
@@ -251,7 +304,7 @@ proc pipe_put(p, pipe, until, space, src, n, noisy, tag) {
     alloc err := 0
     alloc flags := hal_irq_save()
     loop done < n and err == 0 {
-        alloc room := PIPE_MAX - pipe_used(pipe)
+        alloc room := pipe_room(pipe) - pipe_used(pipe)
         if __peek64(pipe + PIPE_READERS) == 0 {
             if noisy != 0 and done == 0 { signal_no_reader(p) }
             err := EPIPE
@@ -274,8 +327,8 @@ proc pipe_put(p, pipe, until, space, src, n, noisy, tag) {
             flags := hal_irq_save()
         } else {
             alloc head := __peek64(pipe + PIPE_HEAD)
-            alloc at := head & (PIPE_MAX - 1)
-            alloc part := min2(min2(n - done, room), min2(PIPE_MAX - at, PAGE_SIZE))
+            alloc at := head & (pipe_room(pipe) - 1)
+            alloc part := min2(min2(n - done, room), min2(pipe_room(pipe) - at, PAGE_SIZE))
             alloc ok := 1
             if space == 0 {
                 mem_copy(__peek64(pipe + PIPE_RING) + at, src + done, part)
