@@ -11,7 +11,8 @@
 # driver has to say where to go on, and put the toggles of all later packets right. The
 # descriptors of an endpoint are a ring here, and one that is not active is the end.
 #
-# Not here: sound (isochronous transfers).
+# With sound and webcams each packet stands in the list for its own millisecond, in front of
+# the queues (old_iso.omg).
 
 # === Registers (I/O, BAR 4) =================================================
 
@@ -59,6 +60,7 @@ alloc TD_BABBLE        := 0x00100000
 alloc TD_TOO_SLOW      := 0x00200000
 alloc TD_STALLED       := 0x00400000
 alloc TD_ACTIVE        := 0x00800000
+alloc TD_TIMED         := 0x02000000      # is done after one try, whatever comes of it
 alloc TD_LOW           := 0x04000000
 alloc TD_TRIES         := 0x18000000
 alloc TD_STOP_SHORT    := 0x20000000
@@ -72,6 +74,8 @@ alloc TD_PID_SETUP     := 0x2D
 alloc UH_SETUPS        := 128
 alloc UH_ROWS          := 1024
 alloc UH_PLACES        := 64
+alloc UH_PLACES_LONG   := 32              # for long packets that have a time
+alloc UH_WHOSE         := 16
 
 alloc UH_TRIES_MOST    := 32              # each of them is three
 alloc UH_WAIT_FRAMES   := 2
@@ -98,19 +102,23 @@ proc uh_poll(hc, reg, mask, want, us) {
 }
 
 proc uh_row(e, place) {
-    return OldEnd(e).rows + place * 16
+    return OldEnd(e).rows + place * OldEnd(e).stride
 }
 
 # === An Endpoint ============================================================
 
 proc uh_open(e) {
     e := OldEnd(e)
-    if e.kind == 1 or e.packet > 64 { return 0 }
-    e.spare := dma_alloc(2 * PAGE_SIZE)
+    if e.packet > 64 { return 0 }
+    e.spare_size := 2 * PAGE_SIZE
+    e.spare := dma_alloc(e.spare_size)
     if e.spare == 0 { return 0 }
     e.hard := e.page
     e.setups := e.page + UH_SETUPS
     e.rows := e.page + UH_ROWS
+    e.stride := 16
+    e.lent := e.spare
+    e.lent_each := 64
     e.places := UH_PLACES
     alloc i := 0
     loop i < UH_PLACES {
@@ -118,6 +126,21 @@ proc uh_open(e) {
         i += 1
     }
     return e.kind != 3 or uo_take_time(e, uo_slow_load(e)) != 0
+}
+
+# Rows of 64 bytes. The last 48 are ours: from UH_WHOSE on where the bytes belong when they
+# are in memory of our own, and the list that the row is in.
+proc uh_open_timed(e) {
+    e := OldEnd(e)
+    e.stride := 64
+    e.places := e.packet > 256 ? UH_PLACES_LONG : UH_PLACES
+    e.lent_each := (e.packet + 15) & ~15
+    e.spare_size := e.places * (e.stride + e.lent_each)
+    e.spare := dma_alloc(e.spare_size)
+    if e.spare == 0 { return 0 }
+    e.rows := e.spare
+    e.lent := e.spare + e.places * e.stride
+    return uo_take_time(e, uo_slow_load(e))
 }
 
 proc uh_aim(e, anew) {
@@ -144,20 +167,61 @@ proc uh_put(e, place, what, inward, toggle, len, quiet) {
     return __poke32(row + TD_STATE, state)
 }
 
+# One packet for the millisecond `when`.
+proc uh_put_timed(e, place, len, when) {
+    e := OldEnd(e)
+    alloc row := uh_row(e, place)
+    alloc from := __peek64(uo_at)
+    alloc part := PAGE_SIZE - (from & (PAGE_SIZE - 1))
+    if len > part and __peek64(uo_at + 8) != from + part { from := uh_lend(e, place, e.inward, len) }
+    __poke32(row + TD_AT, from)
+    __poke32(row + TD_PACKET, (e.inward != 0 ? TD_PID_IN : TD_PID_OUT) | (e.address << 8) | (__lsr(e.number, 1) << 15) | (((len - 1) & 0x7FF) << 21))
+    # 0x7FF: nothing has come yet.
+    __poke32(row + TD_STATE, TD_TIMED | TD_ACTIVE | 0x7FF)
+    return oi_put_in(e, row, when)
+}
+
+proc uh_seen_timed(e, place) {
+    e := OldEnd(e)
+    alloc row := uh_row(e, place)
+    alloc state := __peek32(row + TD_STATE)
+    if (state & TD_ACTIVE) != 0 { return -1 }
+    alloc len := OldPiece(uo_piece(e, place)).len
+    uo_left := len
+    if (state & TD_BABBLE) != 0 { return CC_BABBLE }
+    if (state & TD_TOO_SLOW) != 0 { return CC_BAD_DATA }
+    if (state & (TD_TIMED_OUT | TD_STALLED)) != 0 { return CC_LOST }
+    if e.inward == 0 {
+        uo_left := 0
+        return CC_OK
+    }
+    alloc got := min2((state + 1) & 0x7FF, len)
+    uo_left := len - got
+    if __peek32(row + TD_AT) == virt_to_phys(uh_lent_at(e, place)) and got > 0 { uh_lent(e, place, got, 1) }
+    return CC_OK
+}
+
+proc uh_lent_at(e, place) { return OldEnd(e).lent + place * OldEnd(e).lent_each }
+
+proc uh_whose(e, place) {
+    e := OldEnd(e)
+    return e.kind == 1 ? uh_row(e, place) + UH_WHOSE : e.spare + PAGE_SIZE + place * 16
+}
+
 # A packet that begins on one page and ends on another one, elsewhere: it goes through memory
 # of our own. Behind that is written where it belongs.
 proc uh_lend(e, place, inward, len) {
     e := OldEnd(e)
-    alloc whose := e.spare + PAGE_SIZE + place * 16
+    alloc whose := uh_whose(e, place)
     __poke64(whose, __peek64(uo_at))
     __poke64(whose + 8, __peek64(uo_at + 8))
     if inward == 0 { uh_lent(e, place, len, 0) }
-    return virt_to_phys(e.spare + place * 64)
+    return virt_to_phys(uh_lent_at(e, place))
 }
 
 proc uh_lent(e, place, len, back) {
-    alloc lent := OldEnd(e).spare + place * 64
-    alloc whose := OldEnd(e).spare + PAGE_SIZE + place * 16
+    alloc lent := uh_lent_at(e, place)
+    alloc whose := uh_whose(e, place)
     alloc one := phys_to_virt(__peek64(whose))
     alloc two := phys_to_virt(__peek64(whose + 8))
     alloc part := min2(PAGE_SIZE - (one & (PAGE_SIZE - 1)), len)
@@ -265,15 +329,20 @@ proc uh_unlist(e) {
     }
     if left > 0 { __poke32(before + UQ_LINK, __peek32(e.hard + UQ_LINK)) }
     hal_irq_restore(flags)
-    if left == 0 { return 0 }
-    alloc from := uh_get(e.hc, UH_FRAME)
+    if left == 0 or uh_wait(e.hc) == 0 { return 0 }
+    e.listed := 0
+    return 1
+}
+
+# Wait until the controller cannot be any more where it was.
+proc uh_wait(hc) {
+    alloc from := uh_get(hc, UH_FRAME)
     alloc since := __rdtsc()
     alloc deadline := deadline_us(100_000)
-    loop ((uh_get(e.hc, UH_FRAME) - from) & 0x7FF) < UH_WAIT_FRAMES {
+    loop ((uh_get(hc, UH_FRAME) - from) & 0x7FF) < UH_WAIT_FRAMES {
         if deadline_passed(deadline) != 0 { return 0 }
         poll_relax(since)
     }
-    e.listed := 0
     return 1
 }
 
