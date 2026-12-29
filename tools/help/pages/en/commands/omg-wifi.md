@@ -8,6 +8,7 @@ Shows the wireless networks that are here, and joins one of them.
     omg-wifi known
     omg-wifi forget NAME
     omg-wifi on | off
+    omg-wifi saving battery | always | never
     omg-wifi firmware FILE
 
 Without anything it says how it is, and lists the networks with how strong they are. The
@@ -21,6 +22,11 @@ network it also says how fast it sends and hears in the air. About half of that 
 - `known`: the networks that the computer joins by itself
 - `forget NAME`: not this one any more; its password is forgotten too
 - `off`: the radio stays off until somebody says `omg-wifi on`
+- `saving`: when the radio may sleep between two beacons of the access point, which saves
+  power. Without a word from you it does while the computer runs on its `battery`. What others send
+  to the computer then arrives up to a tenth of a second later. `never` is worth a try when
+  the network only makes trouble without the cable of the computer. Only the cards inside
+  computers can do it, and it was not tried with a real one yet
 - `firmware FILE`: keeps another file of its maker for an adapter, see below
 
 Whoever sits at the computer may do all this, and root. With a cable in the computer,

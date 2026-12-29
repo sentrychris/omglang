@@ -25,6 +25,7 @@ It drives the adapter, speaks IEEE 802.11 with the access points and does the en
 | Inside the computer | Intel Wireless-AC 9461, 9462 and 9560 in notebooks with a processor of the 11th generation ("Tiger Lake", the device 8086:a0f0). 2.4 and 5 GHz. The same device can also be a Wi-Fi 6 AX201, which has another radio and does not work yet: `omg-wifi` says so then |
 | On USB | Sticks with the chip MediaTek MT7601U, which are small and cheap. 2.4 GHz only. When one is plugged in as the system starts, it is used and not the card inside |
 | How fast | Intel's cards with 802.11n: up to 150 Mbit/s in the air on two channels of 5 GHz, 72 on one (one antenna). **That was only tried with an imitated card**; the real one has worked with the older rates so far. The MT7601U with the rates of 802.11g, up to 54 Mbit/s. About half of such a number gets through |
+| Saving power | Intel's cards sleep between beacons while the computer runs on its battery, see [below](#sleeping-between-beacons). **Only tried with an imitated card** |
 | Networks | Open, WPA2 and WPA3 with a password, WPA2 and WPA3 mixed. "WPA/WPA2" as well, where only the frames for everybody use the old cipher. Networks that hide their name |
 | Not | WEP and the first WPA, which protect nobody. Networks that want a name and a password for each person (802.1X, "enterprise"). "Enhanced open" (OWE). Being an access point |
 
@@ -52,6 +53,7 @@ It is kept in `/var/lib/wifi/firmware` and used instead of the other one, also a
 | `omg-wifi known` | The networks that this computer joins by itself |
 | `omg-wifi forget NAME` | Not this one any more, and forget its password |
 | `omg-wifi off`, `on` | The radio stays off, also after a restart |
+| `omg-wifi saving battery`, `always`, `never` | When the radio may sleep between beacons. As long as nobody has said anything: on the battery |
 | `omg-wifi firmware FILE` | The file of the maker, see above |
 
 Root and whoever sits at the computer may use it, without a password of the system: they could plug in a cable as well. Others may only look how it is.
@@ -125,9 +127,17 @@ What is not there:
 
 - 802.11ac, which Intel's cards could do, and more than two channels at once. Two channels on 2.4 GHz are left out on purpose: there they are in the way of nearly everybody.
 - Sending many at a time where management frames are protected, as always with WPA3. The card asks for it by itself, and only our program has the key for the question. So sending is slower there; receiving is not. This is what we expect of a real card; nobody has seen it.
-- Saving power. The card stays awake, which a notebook on its battery will feel. While the computer sleeps it is in no network.
+- Saving power with an adapter on USB. It stays awake. While the computer sleeps it is in no network, whatever the adapter.
 - Other tables of the maker of the computer. `PPAG` would let the card send more than usual, and Linux only follows it on computers of some makers. `EWRD` has more sets of limits for programs that know where the computer lies. Linux also looks for the limits in variables of the firmware, where some newer computers have them; we do not.
 - The file for a card in an Ice Lake (10th generation) does not come with OMG OS, and its device numbers are not in the list, because nobody has asked yet. The driver knows which file that would be.
+
+#### Sleeping between beacons
+
+An access point sends a beacon ten times in a second, and in it says for whom it has kept something. So a radio can tell it that it sleeps, wake up for the beacons, and fetch what is there. The program inside the card does all of that: it only has to know when the beacons come and that it may (`radio.save`). It sleeps when there was nothing to send or to hear for a tenth of a second. What somebody else sends to the computer then arrives up to a tenth of a second later, or three tenths where the access point says so; answers to what the computer has asked do not wait, because the card is awake then. Traffic is as fast as before.
+
+The service lets the card do that while the computer runs on its battery, which [`omg-power`](../power/README.md) tells it, and not with the cable, when a tenth of a second is worth more. `omg-wifi saving` changes that, for a server on a notebook or when somebody suspects that an access point does not get along with it. The log says when it begins and ends. In no network the card sleeps as well.
+
+What the card is told are the same 40 bytes that Linux tells it. Linux does that all the time, not only on the battery. In a quiet minute the imitated card sleeps 95 per cent of the time, and hears every beacon that it wakes up for. How much longer a battery lasts nobody has measured.
 
 When something goes wrong the service begins again, after five seconds at first and then less and less often. `/var/log/wifi.log` is all that somebody far away gets to see, so it has what they would ask for: the kinds of the card and of its radio, how many access points it hears 15 seconds after the start, why a network could not be joined, and for a fault the registers 0, 0x24, 8 and 0x10 of the card, how far its two processors have come, or the numbers that its program leaves behind and the last six orders.
 
@@ -171,7 +181,7 @@ The rates are those of the last frames. `twice` came a second time although we h
 
 `tests/run.sh wifi` takes less than a minute. It checks the ciphers against the numbers in the standards, and sends the station through some twenty situations among access points that are programs: wrong passwords, one that is switched off, goes to another channel or has new keys or another password, somebody who calls theirs the same, up to 70 per cent of all frames lost, a building with fifteen access points of one name and none of the slow rates. A thousand networks are made up at random to see whether anything breaks. [`strangers.omg`](../../tests/wifi/strangers.omg) has the access points and frames that are made for harm: each was a fault once.
 
-The same situations run a second time with the driver for Intel's cards and [a card that a program imitates](../../tests/fixtures/wifi/intel_chip.omg), and then what goes wrong with such a card: the radio is switched off, its program stops or hangs, it is another card or another file. With 802.11n: one and two channels, an access point that changes that, goes to another channel or band, or names two channels that do not belong together, frames that come out of order, late or never, one that acknowledges everything and passes nothing on, and a card that does not send any more. The limits for the transmitter come from [tables of a computer that nobody has built](../../tests/wifi/limits.asl).
+The same situations run a second time with the driver for Intel's cards and [a card that a program imitates](../../tests/fixtures/wifi/intel_chip.omg), and then what goes wrong with such a card: the radio is switched off, its program stops or hangs, it is another card or another file. With 802.11n: one and two channels, an access point that changes that, goes to another channel or band, or names two channels that do not belong together, frames that come out of order, late or never, one that acknowledges everything and passes nothing on, and a card that does not send any more. The imitated card really sleeps when it may: it hears nothing but the beacons that it was told to wake up for. So everything runs once more like that, and frames for us and for everybody have to come in time. The limits for the transmitter come from [tables of a computer that nobody has built](../../tests/wifi/limits.asl).
 
 `tests/run.sh os-net` has a machine with an adapter that [a program imitates](../../tests/fixtures/os/usb_wifi.omg) through QEMU's `usb-redir`, and `tests/run.sh os-system` one where somebody joins a network on the whole system. Linux's own driver for the chip works with that imitation too, which is how we know that it is a fair one.
 
@@ -195,5 +205,7 @@ qemu-system-x86_64 -M q35 ... -device qemu-xhci,addr=14.0,multifunction=on -devi
 In December 2026 this was run with OMG OS and with Linux 7.3.11, whose own driver takes the card for a Wireless-AC 9461 and works with it. What both drivers wrote to it, all orders and registers, was compared, and where ours differed without a reason it was corrected. Linux tells newer cards about networks with newer orders, and this one too. OpenBSD uses the older ones with the same file, and so do we. For the comparison Linux was made to use them as well, by one line (`iwl_mvm_has_mld_api`). With 802.11n both give the same orders in the same order now. The comparison showed one that we had wrong: that many frames come at a time is told to this file with an order of its own (`O_HEAP`), and the older way is for older files.
 
 With `-acpitable file=pci_wifi.aml`, made from [`pci_wifi.asl`](../../tests/fixtures/os/pci_wifi.asl), the computer has limits for the transmitter of this card. Linux and OMG OS tell them to the card with the same 44 and 32 bytes.
+
+Linux's driver also works with this card when it sleeps (`iw dev wlan0 set power_save on`). In both systems the card slept, missed no beacon, and a question of the access point to everybody (`ask`, for `point`) was answered after 100 ms at most.
 
 An imitation knows what its author knew. It cannot tell whether a real card needs something that neither driver says why it does.

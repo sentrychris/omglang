@@ -11,10 +11,14 @@
 # then(true or false) when it is known whether somebody has acknowledged the frame. `rate` is a
 # place in frames.RATES, or one of 802.11n, as ../os/wifi_air.omg writes it down.
 #
+# It really sleeps when it may: then it hears nothing but the beacons it was told to wake up for, if
+# it was told right, and keeps the time in `slept`. `late` is how many ms a beacon may be late.
+#
 # A real one is pickier than this. But it complains (`complaints`, and a line on the log) when
 # a driver does what a real one would not survive, and a test looks for those.
 
 import "std/bytes" as bytes
+import "../../../tools/wifi/lib/jobs.omg" as jobs
 import "../os/wifi_air.omg" as wifi
 
 # Registers.
@@ -53,6 +57,11 @@ alloc I_HEARD := 1 << 31
 
 alloc GONE := 0x55550000            # behind the last packet of a buffer
 
+alloc EARLY := 2                    # ms before a beacon at which it is awake
+alloc GROUPS := 60                  # ms that it waits for what is for groups, after a beacon that says so
+alloc ENOUGH := 5                   # beacons that are missing, one after the other: then it stays awake
+alloc TICKS := 777000000            # its own clock is not that of an access point
+
 alloc CHANNELS := [
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
     36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
@@ -64,7 +73,7 @@ alloc CHANNELS := [
 alloc SIZES := {
     "1.08": 32, "5.08": 32, "1.28": 148, "1.2b": 28, "1.18": 48, "1.19": 4, "5.17": 36, "3.05": 24, "1.0d": 1940, "1.0c": 12,
     "5.0f": 28, "5.16": 16, "1.0e": 8, "1.98": 4, "1.9b": 8, "2.01": 8, "4.04": 20, "1.77": 4, "1.c8": 28, "1.d2": 60, "2.03": 4, "c.00": 4, "c.02": 4, "1.1e": 8,
-    "1.9f": 44, "4.05": 32,
+    "1.9f": 44, "4.05": 32, "1.a9": 40,
 }
 
 proc hex(b) { return bytes.to_hex(b) }
@@ -74,18 +83,21 @@ class Chip {
         self.host := host
         self.clock := clock
         self.air := air
-        self.o := {revision: 0x354, radio: 0x00108000, firmware: none, address: to_bytes([2, 0x94, 0x61, 0, 0, 1]), radio_on: true, stuck: false, fast: true, heaps: 8, registers: false, log: none, **o}
+        self.o := {revision: 0x354, radio: 0x00108000, firmware: none, address: to_bytes([2, 0x94, 0x61, 0, 0, 1]), radio_on: true, stuck: false, fast: true, heaps: 8, registers: false, late: 8, log: none, **o}
         self.complaints := []
         self.csr := bytes_repeat(0, 0x4000)
         self.more := {}
         self.sent := 0
         self.got := 0
         self.life := 0                  # counts resets: what belongs to an earlier life is over
+        self.slept := 0                 # ms,
+        self.missed := 0                # and beacons that did not come when they should have
         self._reset()
     }
 
     proc _reset() {
         self.life += 1
+        self.clocks := none             # an access point, and how far its clock is before ours
         alloc [config, link] := [self.get(CONFIG), self.get(LINK)]
         self.csr := bytes_repeat(0, 0x4000)
         self.put(CONFIG, config)
@@ -120,6 +132,13 @@ class Chip {
         self.mute := false              # it takes frames and says nothing about them
         self.everybody := false
         self.limits := none             # how strongly it may send
+        self.saves := false             # whether it may sleep at all,
+        self.sleeps := none             # and when it did, or none while it is awake: in a network
+        self.looks_up := false          # it is awake for a beacon,
+        self.look := 0                  # the so many-th
+        self.without := 0               # beacons that were missing, one after the other
+        self.moved := 0                 # when there was something to hear or to send
+        self.watches := false
         return none
     }
 
@@ -143,6 +162,7 @@ class Chip {
         if at == INT { return self.pending }
         if at == MORE_OUT { return self._more_read(self.get(MORE_READ)) }
         if at == MEMORY { return 0 }
+        if at == CONTROL and self._dozes() { return self.get(at) & ~1 | 0x10 }
         if n == 4 { return self.get(at) }
         return wifi.from_little(self.csr, at, n)
     }
@@ -194,6 +214,7 @@ class Chip {
         if at >> 24 != 3 { self.complain(f"register {at:x} is asked for one byte, not four") }
         if at >> 20 & 15 != 0 { self.complain(f"register {at & 0xFFFFFF:x}, and an address has 20 bits") }
         if self.get(CONTROL) & 1 == 0 { self.complain(f"register {at & 0xFFFFFF:x} while its clock stands still") }
+        if self._dozes() { self.complain(f"register {at & 0xFFFFFF:x} while it sleeps") }
         return at & 0xFFFFF
     }
     proc _more_read(at) {
@@ -236,6 +257,147 @@ class Chip {
     proc crash() {
         self.running := false
         return self._raise(I_ERROR)
+    }
+
+    # --- sleeping -------------------------------------------------------------------
+
+    # Its own clock, in microseconds.
+    proc _ticks() { return jobs.now() * 1000 + TICKS & 0xFFFFFFFF }
+    # Whether its registers can be reached: whoever holds it (8) keeps it awake.
+    proc _dozes() {
+        if not self.running or not self.ready or self.get(CONTROL) & 8 != 0 or self.scan != none { return false }
+        return self.sleeps != none ? not self.looks_up : self.saves and length(dict_keys(self.bindings)) == 0
+    }
+    # The network that it may sleep in, or none.
+    proc _quiet() {
+        if not self.saves or not self.running or self.scan != none { return none }
+        for k in dict_keys(self.queues) { if self.queues[k].station >= 0 and length(self.queues[k].out) > 0 { return none } }
+        # Whether a real one sleeps when somebody wants the beacons of all networks we do not know.
+        # This one does not.
+        for k in dict_keys(self.macs) { if self.macs[k].in_it and self.macs[k].power != none and self.macs[k].filter & 64 == 0 { return self.macs[k] } }
+        return none
+    }
+    # There was something for us, or from us. After a while without that it sleeps.
+    proc _moves() {
+        self.moved := jobs.now()
+        if self.watches or self._quiet() == none { return none }
+        self.watches := true
+        return self._watch(self._quiet().power.after)
+    }
+    proc _watch(ms) {
+        return self._at(ms, proc() {
+            self.watches := false
+            alloc m := self._quiet()
+            if m == none or self.sleeps != none { return none }
+            alloc left := self.moved + m.power.after - jobs.now()
+            if left > 0 {
+                self.watches := true
+                return self._watch(left)
+            }
+            alloc since := self.moved
+            # The access point has to know, or it goes on sending.
+            return self._says(true, proc(there) {
+                if not there or self.moved != since or self._quiet() != m { return self.sleeps == none ? self._moves() : none }
+                # What was on its way still comes.
+                return self._at(3, proc() {
+                    if self.moved != since or self._quiet() != m or self.sleeps != none { return self.sleeps == none ? self._wakes() : none }
+                    self.sleeps := jobs.now()
+                    self.looks_up := false
+                    self.without := 0
+                    return self._until_beacon(m)
+                })
+            })
+        })
+    }
+    proc _says(sleeps, then) {
+        for k in dict_keys(self.macs) {
+            alloc m := self.macs[k]
+            if not m.in_it { continue }
+            for b in dict_keys(self.bindings) {
+                if self.bindings[b].mac != k { continue }
+                self.sent += 1
+                return self.air.send(self, self.phys[self.bindings[b].phy], self.phys[self.bindings[b].phy] > 14 ? 4 : 0, to_bytes([0x48, sleeps ? 0x11 : 0x01, 0, 0]) + m.network + m.address + m.network + to_bytes([0, 0]), then)
+            }
+        }
+        return none
+    }
+    # Until the next beacon behind which the access point sends what is for groups.
+    proc _until_beacon(m) {
+        self.look += 1
+        alloc look := self.look
+        alloc since := jobs.now() * 1000 - m.beacon.at
+        alloc left := since < 0 ? -since : m.beacon.every - since % m.beacon.every
+        # Not the one that it has just heard.
+        if left < EARLY * 1000 + 3000 { left += m.beacon.every }
+        return self._at(left // 1000 - EARLY, proc() {
+            if look != self.look or self.sleeps == none { return none }
+            self.slept += jobs.now() - self.sleeps
+            self.looks_up := true
+            return self._at(EARLY + self.o.late, proc() {
+                if look != self.look or self.sleeps == none { return none }
+                self.missed += 1
+                self.without += 1
+                if self.without >= ENOUGH {
+                    self.log("the beacons do not come any more")
+                    return self._wakes()
+                }
+                return self._again(m)
+            })
+        })
+    }
+    proc _again(m) {
+        self.sleeps := jobs.now()
+        self.looks_up := false
+        return self._until_beacon(m)
+    }
+    # A beacon that it was awake for: does something wait there?
+    proc _hears_beacon(m, f) {
+        self.without := 0
+        self.look += 1
+        alloc t := element(f, 36, 5)
+        if t == none { return self._again(m) }
+        # We are the first one there.
+        if length(t) > 3 and t[2] & 0xFE == 0 and t[3] & 1 << (m.id & 7) != 0 and m.id < 8 { return self._wakes() }
+        if t[2] & 1 == 0 { return self._again(m) }
+        alloc look := self.look
+        return self._at(GROUPS, proc() { return look == self.look and self.sleeps != none ? self._again(m) : none })
+    }
+    # From now on it is awake, and says so.
+    proc _wakes() {
+        if self.sleeps != none and not self.looks_up { self.slept += jobs.now() - self.sleeps }
+        self.sleeps := none
+        self.looks_up := false
+        self.look += 1
+        alloc tell := {n: 0}
+        tell.go := proc() {
+            tell.n += 1
+            return self._says(false, proc(there) { return there or tell.n > 5 or self.sleeps != none ? none : self._at(5, tell.go) })
+        }
+        tell.go()
+        return self._moves()
+    }
+    # How much it may sleep in a network.
+    proc _power(b) {
+        alloc [key, flags, still] := [f"{b[0]}", bytes.read_u16_le(b, 4), bytes.read_u16_le(b, 6)]
+        if not has_key(self.macs, key) {
+            self.complain("how to sleep in a network that does not exist")
+            return bytes.u32_le(0)
+        }
+        alloc m := self.macs[key]
+        if flags & ~0x1803 != 0 { self.complain(f"ways to sleep that it does not know here: {flags:x}") }
+        if (flags & 1 != 0) != self.saves { self.complain("a network and the card are told different things about sleeping") }
+        if flags == 2 { self.complain("it is to sleep, and may not") }
+        if still < 25 or m.beacon != none and still * 1000000 < 3 * m.beacon.every { self.complain(f"it is to say every {still} s that it is there") }
+        # With less of the receiver, down to a strength.
+        if flags & 0x800 != 0 and (b[24] < 30 or b[24] > 94) { self.complain(f"beacons are to be heard with less of the receiver down to -{b[24]} dBm") }
+        m.power := none
+        if flags & 2 != 0 {
+            alloc [a, c] := [bytes.read_u32_le(b, 8), bytes.read_u32_le(b, 12)]
+            if a < 10000 or c < 10000 { self.complain("it is to sleep at once") }
+            if not m.in_it or m.beacon == none { self.complain("it is to sleep, and does not know when to wake up") } else { m.power := {after: (a > c ? a : c) // 1000} }
+        }
+        if m.power != none { self._moves() } elif self.sleeps != none { self._wakes() }
+        return bytes.u32_le(0)
     }
 
     # --- its firmware ---------------------------------------------------------------
@@ -408,6 +570,8 @@ class Chip {
             if bytes.read_u32_le(b, 0) != 0 or bytes.read_u32_le(b, 28) > 1 { self.complain("limits for some countries that it does not understand") }
         }
         if key == "1.d0" { self.everybody := b[3] == 1 }
+        if key == "1.77" { self.saves := b[0] & 1 != 0 }
+        if key == "1.a9" { return self._power(b) }
         return bytes.u32_le(0)
     }
 
@@ -473,9 +637,27 @@ class Chip {
             for k in dict_keys(self.stations) { if self.stations[k].mac == key { self.complain("a place in a network goes away before its station") } }
             for k in dict_keys(self.bindings) { if self.bindings[k].mac == key { self.complain("a place in a network goes away while it has a channel") } }
             dict_delete(self.macs, key)
+            self.sleeps := none
+            self.look += 1
             return bytes.u32_le(0)
         }
-        self.macs[key] := {address: b[16:22], network: b[24:30], filter: bytes.read_u32_le(b, 52), in_it: bytes.read_u32_le(b, 100) != 0}
+        alloc old := action == 1 or not has_key(self.macs, key) ? none : self.macs[key]
+        alloc m := {address: b[16:22], network: b[24:30], filter: bytes.read_u32_le(b, 52), in_it: bytes.read_u32_le(b, 100) != 0, id: bytes.read_u32_le(b, 136), beacon: none, power: old == none ? none : old.power}
+        self.macs[key] := m
+        if not m.in_it {
+            if m.power != none { self.complain("it is in no network any more, and is to sleep in it") }
+            return bytes.u32_le(0)
+        }
+        # When the next beacon comes that is followed by what is for groups.
+        alloc ago := self._ticks() - bytes.read_u32_le(b, 104) & 0xFFFFFFFF
+        m.beacon := {at: jobs.now() * 1000 - (ago > 0x7FFFFFFF ? ago - 0x100000000 : ago), every: bytes.read_u32_le(b, 124) * 1024}
+        if m.beacon.every == 0 { self.complain("beacons that come all the time") }
+        if m.id == 0 { self.complain("it is in a network, and has no number there") }
+        if self.clocks != none and self.clocks[0] == m.network {
+            alloc far := bytes.read_u64_le(b, 108) - bytes.read_u32_le(b, 104) - self.clocks[1] & 0xFFFFFFFF
+            if far > 3000 and far < 0x100000000 - 3000 { self.complain(f"its clock and that of the access point do not go together: {far}") }
+        }
+        if self.sleeps != none { self._until_beacon(m) }
         return bytes.u32_le(0)
     }
     proc _bind(b) {
@@ -624,6 +806,7 @@ class Chip {
             alloc at := 1132 + 34 * i
             append(names, b[at + 2:at + 2 + b[at + 1]])
         }
+        if self.sleeps != none { self._wakes() }
         self.scan := {uid: b[0:4], left: list, passive: flags & 0x800 != 0, names: names, head: part(0), low: part(1), high: part(2), both: part(4), channel: 0, told: flags & 4 != 0, count: length(list), away: 0, most: bytes.read_u32_le(b, 20), home: bytes.read_u32_le(b, 28)}
         if self._at_home() and self.scan.most == 0 { self.complain("it is to look for networks and may not come back") }
         self._at(1, proc() {
@@ -695,6 +878,7 @@ class Chip {
         if s.told { self._tells(0, 0xB5, s.uid + to_bytes([s.count, how, 0, s.channel]) + bytes_repeat(0, 8)) }
         self._tells(0, 0x0F, s.uid + to_bytes([0, 1, how, 0]) + bytes_repeat(0, 8))
         self._home()
+        self._moves()
         return bytes.u32_le(0)
     }
 
@@ -741,6 +925,8 @@ class Chip {
         if f[1] & 0x40 != 0 and flags & 2 == 0 { self.complain("a key that it does not have") }
         self.sent += 1
         if self.mute { return none }
+        # It says that it is awake before it sends something.
+        if self.sleeps != none { self._wakes() } else { self._moves() }
         alloc own := q.tid < 8
         if own and (f[0] & 0x8C != 0x88 or f[24] & 15 != q.tid) { self.complain(f"a frame of another sort in the queue for {q.tid}") }
         # It knows by its number where a frame is.
@@ -863,7 +1049,9 @@ class Chip {
     # Returns whether it acknowledges the frame.
     proc heard(f, channel, strength, how) {
         if not self.running or not self.ready { return false }
+        if self.sleeps != none and not self.looks_up { return false }
         alloc mine := f[4:10] == self.o.address
+        if mine { self._moves() }
         if (f[0] == 0x84 or how >= wifi.FAST) and mine { return self._heard_fast(f, channel, strength, how) }
         alloc all := f[4] & 1 != 0
         alloc kind := f[0] & 0x0C
@@ -881,6 +1069,13 @@ class Chip {
             }
         }
         if not passes { return mine and on }
+        for k in dict_keys(self.macs) {
+            if f[0] != 0x80 or f[10:16] != self.macs[k].network { continue }
+            self.clocks := [f[10:16], bytes.read_u64_le(f, 24) - self._ticks()]
+            if self.sleeps != none and self.macs[k].power != none { self._hears_beacon(self.macs[k], f) }
+        }
+        # The last one for groups says that it is the last.
+        if self.sleeps != none and all and f[0] & 0x0C == 8 and f[1] & 0x20 == 0 { self._again(self._quiet()) }
         if mine and f[0] == 0xD0 and length(f) >= 33 and f[24] == 3 and f[25] == 1 { self._agreed(f) }
         self._pass(f, channel, strength, channel < 15 ? 0x4000 : 0x4100, 0x7F000000)
         return mine
@@ -939,9 +1134,18 @@ class Chip {
         alloc body := gap ? f[:head] + to_bytes([0, 0]) + f[head:] : f
         alloc status := 3 | (f[1] & 0x40 != 0 ? 7 << 8 : 0)
         alloc about := bytes.u16_le(length(body)) + to_bytes([0, head // 2 | (gap ? 0x20 : 0), 0, 0, 0, channel < 15 ? 0x40 : 0]) + bytes_repeat(0, 4) + bytes.u32_le(status) + bytes.u32_le(order) +
-            bytes_repeat(0, 8) + bytes.u32_le(rate) + to_bytes([-strength, 0, channel, 0]) + bytes_repeat(0, 12)
+            bytes_repeat(0, 8) + bytes.u32_le(rate) + to_bytes([-strength, 0, channel, 0]) + bytes.u32_le(self._ticks()) + bytes_repeat(0, 8)
         return self._tells(0, 0xC1, about + body)
     }
+}
+
+# What of this kind is in a beacon, or none.
+proc element(f, at, kind) {
+    loop at + 2 <= length(f) {
+        if f[at] == kind { return f[at + 2:at + 2 + f[at + 1]] }
+        at += 2 + f[at + 1]
+    }
+    return none
 }
 
 proc number_of(f) { return f[22] >> 4 | f[23] << 4 }
