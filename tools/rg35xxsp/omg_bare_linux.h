@@ -577,6 +577,47 @@ static int bare_mount_card(void) {
     return mine;
 }
 
+/* Sticks and card readers are disks named sda, sdb and so on. What counts is each
+ * partition, or the whole of one that has none; a reader without a card has no size. */
+static void bare_find_sticks(void) {
+    DIR *d = opendir("/sys/block");
+    struct dirent *e;
+    while (d && (e = readdir(d)) != NULL) {
+        char path[300], part[80];
+        if (strncmp(e->d_name, "sd", 2) != 0 || strlen(e->d_name) > 32) continue;
+        snprintf(path, sizeof path, "/sys/block/%s/size", e->d_name);
+        if (bare_number(path) <= 0) continue;
+        int parts = 0;
+        for (int i = 1; i < 16; i++) {
+            snprintf(part, sizeof part, "%s%d", e->d_name, i);
+            snprintf(path, sizeof path, "/sys/block/%s/%s", e->d_name, part);
+            if (access(path, F_OK) == 0) { parts++; bare_stick_seen(part); }
+        }
+        if (!parts) bare_stick_seen(e->d_name);
+    }
+    if (d) closedir(d);
+}
+
+/* For reading only: then a stick can be pulled out at any time. */
+static int bare_stick_open(const char *name, const char *dir) {
+    static const char *const kinds[][2] = { { "vfat", "utf8" }, { "exfat", "" }, { "ntfs3", "" }, { "ext4", "noload" } };
+    char dev[80];
+    snprintf(dev, sizeof dev, "/dev/%s", name);
+    mkdir(BARE_STICKS, 0755);
+    mkdir(dir, 0755);
+    for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++)
+        if (mount(dev, dir, kinds[i][0], MS_RDONLY | MS_NOATIME | MS_NOSUID | MS_NODEV | MS_NOEXEC, kinds[i][1]) == 0) return 1;
+    int why = errno;
+    rmdir(dir);
+    errno = why;
+    return 0;
+}
+
+static void bare_stick_close(const char *dir) {
+    umount2(dir, MNT_DETACH);
+    rmdir(dir);
+}
+
 static void bare_begin(void) {
     mkdir("/dev", 0755); mkdir("/proc", 0755); mkdir("/sys", 0755); mkdir("/tmp", 0777);
     mount("dev", "/dev", "devtmpfs", 0, "");
@@ -585,6 +626,9 @@ static void bare_begin(void) {
     mount("debug", "/sys/kernel/debug", "debugfs", 0, "");
     mount("tmp", "/tmp", "tmpfs", 0, "");
     mount("pstore", "/sys/fs/pstore", "pstore", 0, "");
+    /* Look every two seconds whether a card was put into a reader. */
+    int fd = open("/sys/module/block/parameters/events_dfl_poll_msecs", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) { if (write(fd, "2000", 4) < 0) { } close(fd); }
 }
 
 /* After a crash: does the memory keep what is written to it? All processor

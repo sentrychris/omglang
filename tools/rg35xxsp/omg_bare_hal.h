@@ -251,6 +251,9 @@ static struct {
 
 static struct {
     int fd[BARE_MAX_INPUTS], count;
+    int number[BARE_MAX_INPUTS];                            /* of /dev/input/event */
+    unsigned char down[BARE_MAX_INPUTS][(KEY_MAX + 8) / 8]; /* what is held there, a bit each */
+    int64_t looked;         /* for new ones, when */
     struct { int down; const char *name; } q[BARE_QUEUE];
     int head, len;
     int menu, start, escape, lid;
@@ -295,17 +298,27 @@ static const char *bare_button(int code) {
     return NULL;
 }
 
-static void bare_open_inputs(void) {
-    bare_in.opened = bare_in.touched = bare_us();
+/* A keyboard can be plugged in at any time. */
+static void bare_find_inputs(void) {
     for (int i = 0; i < 32 && bare_in.count < BARE_MAX_INPUTS; i++) {
         char path[32], name[80] = "?";
+        int have = 0;
+        for (int k = 0; k < bare_in.count; k++) have |= bare_in.number[k] == i;
+        if (have) continue;
         snprintf(path, sizeof path, "/dev/input/event%d", i);
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
         ioctl(fd, EVIOCGNAME(sizeof name), name);
         bare_say("input %s: %s", path, name);
+        memset(bare_in.down[bare_in.count], 0, sizeof bare_in.down[0]);
+        bare_in.number[bare_in.count] = i;
         bare_in.fd[bare_in.count++] = fd;
     }
+}
+
+static void bare_open_inputs(void) {
+    bare_in.opened = bare_in.touched = bare_us();
+    bare_find_inputs();
 }
 
 static void bare_push(int down, const char *name) {
@@ -387,17 +400,41 @@ static void bare_key(int code, int down) {
 
 #include "omg_bare_rest.h"
 
+/* What was held on a keyboard that has been pulled out is let go. */
+static void bare_input_gone(int i) {
+    bare_say("input /dev/input/event%d is gone", bare_in.number[i]);
+    for (int code = 0; code <= KEY_MAX; code++)
+        if (bare_in.down[i][code / 8] >> code % 8 & 1) bare_key(code, 0);
+    close(bare_in.fd[i]);
+    int last = --bare_in.count;
+    bare_in.fd[i] = bare_in.fd[last];
+    bare_in.number[i] = bare_in.number[last];
+    memcpy(bare_in.down[i], bare_in.down[last], sizeof bare_in.down[0]);
+}
+
 static void bare_read_inputs(void) {
     int was = bare_in.lid;
+#ifndef OMG_BARE_OS                     /* there all keyboards are one */
+    if (bare_us() - bare_in.looked > 1000000) {
+        bare_in.looked = bare_us();
+        bare_find_inputs();
+    }
+#endif
     for (int i = 0; i < bare_in.count; i++) {
         struct input_event ev[32];
-        ssize_t n;
+        ssize_t n = 0;
         while (bare_in.len < BARE_QUEUE - 40 && (n = read(bare_in.fd[i], ev, sizeof ev)) > 0) {
             for (size_t k = 0; k < (size_t)n / sizeof ev[0]; k++) {
-                if (ev[k].type == EV_KEY && ev[k].value != 2) bare_key(ev[k].code, ev[k].value);
-                if (ev[k].type == EV_SW && ev[k].code == SW_LID) bare_in.lid = ev[k].value;
+                int code = ev[k].code;
+                if (ev[k].type == EV_KEY && ev[k].value != 2 && code <= KEY_MAX) {
+                    unsigned char *at = &bare_in.down[i][code / 8], bit = (unsigned char)(1 << code % 8);
+                    *at = ev[k].value ? *at | bit : *at & ~bit;
+                    bare_key(code, ev[k].value);
+                }
+                if (ev[k].type == EV_SW && code == SW_LID) bare_in.lid = ev[k].value;
             }
         }
+        if (n < 0 && errno == ENODEV) bare_input_gone(i--);
     }
     int alone = bare_in.held == 0 && bare_us() - bare_in.touched > BARE_LEFT_ALONE * 1000000LL;
     /* The program hears of it first: what the game has just saved goes to the card. */
@@ -632,6 +669,17 @@ static Value omg_builtin_audio_close(Value a) {
     bare_snd.open = 0;
     return omg_none();
 }
+
+/* USB sticks: the launcher finds each as a folder in here, and looks there for games. This
+ * runs in the first program, not in the one that plays: finding out what a slow stick
+ * holds must not cost a picture. */
+#define BARE_STICKS "/mnt/usb"
+#define BARE_MAX_STICKS 8
+
+static struct { char name[64]; int there, on; } bare_stick[BARE_MAX_STICKS];
+
+static void bare_stick_seen(const char *name);
+static long bare_number(const char *path);
 
 #ifdef OMG_BARE_OS
 #include "omg_bare_os.h"
