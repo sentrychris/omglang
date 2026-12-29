@@ -90,6 +90,8 @@ alloc OP_PUSH_FLOAT     := 54
 alloc OP_FLOOR_DIV      := 55
 alloc OP_CALL_METHOD    := 56
 alloc OP_EXPECT         := 57
+# No opcode of a file, so it is in no other table: a debugger puts it in place of one (vm_watch).
+alloc VM_LOOK := 256
 
 # Bytecode version: must match what `compiler.rs` / `compiler.omg` emit.
 # Bumped from 0x000101 (257) to 0x000200 (512) when the source-file
@@ -941,6 +943,7 @@ alloc VM_DICT_WAYS := freeze({
 proc vm_say_which(text: String): String {
     if vm_err_pc >= length(vm_code) { return text }
     alloc instr := vm_code[vm_err_pc]
+    if instr[0] == VM_LOOK { instr := instr[1] }
     alloc op := instr[0]
     if vm_meant != none and length(vm_block_stack) == 0 and text[:20] == "UndefinedIdentError:" {
         alloc how := op == OP_LOAD ? "LOAD" : (op == OP_STORE ? "STORE" : (op == OP_CALL or op == OP_TCALL ? "CALL" : ""))
@@ -1361,7 +1364,74 @@ proc step_inner(): Bool {
         return false
     }
 
+    if op == VM_LOOK {
+        vm_look_first()
+        return false
+    }
+
     panic("omg-vm: unhandled opcode '" + op + "'")
+}
+
+# === For a debugger ======================================================
+#
+# tools/debugger/guest.omg looks at a program from inside. Where it wants to
+# look, it has [VM_LOOK, the instruction that belongs there] in vm_code; nothing
+# else is slower for it.
+
+# Called with the number of such an instruction, before it runs. If this returns
+# true the instruction is done already.
+alloc vm_look := none
+# Called with the text of each error, before it leaves the place where it happened.
+alloc vm_at_error := none
+
+proc vm_watch(look: Proc?, at_error: Proc?) {
+    vm_look := look
+    vm_at_error := at_error
+}
+
+proc vm_look_first() {
+    alloc at := vm_pc - 1
+    vm_pc := at
+    if vm_look(at) {
+        vm_pc := at + 1
+        return
+    }
+    alloc instr := vm_code[at]
+    if instr[0] != VM_LOOK {
+        step_inner()
+        return
+    }
+    vm_code[at] := instr[1]
+    try { step_inner() } finally { vm_code[at] := instr }
+}
+
+# Everything that says where the program is. The lists and dicts are the ones that
+# it works with.
+proc vm_state(): Dict {
+    return {
+        code: vm_code, globals: vm_globals, env: vm_env, envs: vm_env_stack, depth: vm_frames_top,
+        frames: vm_frames, returns: vm_ret_stack, blocks: vm_block_stack, stack: vm_stack, top: vm_stack_top,
+        pc: vm_pc, err_pc: vm_err_pc, again: vm_again, halted: vm_halted
+    }
+}
+
+# As run(), but only for the next `most` instructions.
+proc vm_run_for(most: Int) {
+    alloc left := most
+    loop left > 0 and vm_halted == false and vm_pc < length(vm_code) {
+        try {
+            loop left > 0 and vm_halted == false and vm_pc < length(vm_code) {
+                left := left - 1
+                vm_err_pc := vm_pc
+                step_inner()
+            }
+        } except err {
+            vm_pending_error := vm_say_which(vm_error_text(err))
+        }
+        if length(vm_pending_error) > 0 {
+            vm_meet_error()
+        }
+    }
 }
 
 proc unwind_to_block(err: String) {
@@ -1437,23 +1507,29 @@ proc run() {
             vm_pending_error := vm_say_which(vm_error_text(err))
         }
         if length(vm_pending_error) > 0 {
-            alloc err_msg := vm_pending_error
-            vm_pending_error := ""
-            if length(vm_block_stack) > 0 {
-                unwind_to_block(err_msg)
-            } else {
-                vm_halted := true
-                # Wrap the raw error in a Python-style traceback so the
-                # OMG driver surfaces a frame-by-frame call stack
-                # identical to what the Rust runtime produces. Skip
-                # the wrapper when there's no source-map info — bare
-                # bytecode (REPL chunks) stays readable as `Kind: msg`.
-                if length(vm_src_lines) == 0 {
-                    vm_pending_error := err_msg
-                } else {
-                    vm_pending_error := vm_format_traceback(vm_err_pc, err_msg)
-                }
-            }
+            vm_meet_error()
+        }
+    }
+}
+
+# The error in vm_pending_error goes to the `except` around it, or ends the program.
+proc vm_meet_error() {
+    alloc err_msg := vm_pending_error
+    vm_pending_error := ""
+    if vm_at_error != none { vm_at_error(err_msg) }
+    if length(vm_block_stack) > 0 {
+        unwind_to_block(err_msg)
+    } else {
+        vm_halted := true
+        # Wrap the raw error in a Python-style traceback so the
+        # OMG driver surfaces a frame-by-frame call stack
+        # identical to what the Rust runtime produces. Skip
+        # the wrapper when there's no source-map info — bare
+        # bytecode (REPL chunks) stays readable as `Kind: msg`.
+        if length(vm_src_lines) == 0 {
+            vm_pending_error := err_msg
+        } else {
+            vm_pending_error := vm_format_traceback(vm_err_pc, err_msg)
         }
     }
 }
@@ -1584,6 +1660,7 @@ proc vm_invoke_callback(callable, call_args) {
         if length(vm_pending_error) > 0 {
             alloc err_msg := vm_pending_error
             vm_pending_error := ""
+            if vm_at_error != none { vm_at_error(err_msg) }
             if length(vm_block_stack) > 0 {
                 unwind_to_block(err_msg)
             } else {
