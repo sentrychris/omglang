@@ -161,6 +161,7 @@ proc os_is_full(code) {
     return code == ERROR_DISK_FULL or code == ERROR_HANDLE_DISK_FULL
 }
 
+alloc OS_ARM64 := 0                # 1 there
 alloc OS_WINDOW := 0               # 1 in a program made with omg --build --window
 
 # What is said about an error that ends the program. One without a terminal
@@ -355,7 +356,15 @@ proc os_exec_image(p, n, name) {
     return -1
 }
 
+# An ARM processor has to be told that there are new instructions, and on Windows
+# that is for the system to do.
+proc os_new_code(p, size) {
+    if OS_ARM64 { __wincall3(__import("kernel32.dll!FlushInstructionCache"), -1, p, size) }
+    return 0
+}
+
 proc os_make_code(p, size) {
+    os_new_code(p, size)
     # PAGE_EXECUTE_READ
     return os_u32(__wincall4(__import("kernel32.dll!VirtualProtect"), p, size, 32, os_scratch)) != 0
 }
@@ -366,7 +375,7 @@ proc os_init() {
 
     # Windows starts a program with an x87 that rounds everything to 53
     # bits. sin, pow and the like count on all 64.
-    __fninit()
+    if OS_ARM64 == 0 { __fninit() }
 
     # The stack was reserved in one piece when the process started (64
     # MiB, asked for in the header of the executable); the system says
@@ -1355,7 +1364,7 @@ proc os_rename(old_at, old_path, new_at, new_path) {
 # --- the process and the clock ------------------------------------------------
 
 proc os_platform() {
-    return "windows-x64"
+    return OS_ARM64 ? "windows-arm64" : "windows-x64"
 }
 
 proc os_getpid() {
@@ -2125,7 +2134,7 @@ alloc Fork := __layout({
     used: 8,                               # and how much of it is copied,
     kept: 8,                               # to here
     sockets: 8,                            # a WSAPROTOCOL_INFOW for each, in their order
-    r12: 8,                                # what the capture put on the stack
+    called: [8, 3],                        # what the capture put on the stack
     mine: 8,                               # where the copy keeps things until it is one
     std: [8, 3],                           # were the three streams for children before?
     wait: [8, 2],
@@ -2138,6 +2147,16 @@ alloc Fork := __layout({
                                            # program is, and a place for itself
     context: [1, 1248]
 })
+
+# Where the registers are in a CONTEXT, and what says which of them are wanted: all but
+# those for floats. ARM has these in its own (arm64.omg).
+alloc CTX_FLAGS := 48
+alloc CTX_WANTED := 1048579
+alloc CTX_PC := 248
+alloc CTX_STACK := 152
+alloc CTX_FRAME := 160
+alloc CTX_LINK := 0                        # only on ARM: x30
+alloc CTX_CALLED := 216                    # what __wincall keeps our stack in: R12 or x20
 
 alloc os_kids := 0                         # handles of the copies
 alloc os_kids_n := 0
@@ -2345,7 +2364,10 @@ proc os_fork() {
     # before anything else can be written there: it is a register.
     alloc context := (f + Fork.context + 15) & -16
     __wincall1(__import("kernel32.dll!RtlCaptureContext"), context)
-    f.r12 := __peek64(__peek64(context + 216))
+    alloc at := __peek64(context + CTX_CALLED)
+    f.called[0] := __peek64(at)
+    f.called[1] := __peek64(at + 8)
+    f.called[2] := __peek64(at + 16)
     if f.copy {
         return os_fork_began(f)
     }
@@ -2426,10 +2448,10 @@ proc os_fork_ready(f, rows) {
 # may be changed but the stack and the notes: the copy is reading.
 proc os_fork_start(f) {
     f := Fork(f)
-    alloc from := __peek64(((f + Fork.context + 15) & -16) + 216)
+    alloc from := __peek64(((f + Fork.context + 15) & -16) + CTX_CALLED)
     f.used := f.top - from
     __memcpy(f.kept, from, f.used)
-    __poke64(f.kept, f.r12)
+    __memcpy(f.kept, f + Fork.called, 24)
     alloc flags := 4                       # CREATE_SUSPENDED
     if os_u32(__wincall0(__import("kernel32.dll!GetConsoleCP"))) == 0 {
         flags := 134217732                 # and CREATE_NO_WINDOW: this one has none
@@ -2709,16 +2731,27 @@ proc os_interrupts() {
         # PAGE_EXECUTE_READWRITE
         __wincall4(__import("kernel32.dll!VirtualProtect"), page, 4096, 64, os_scratch)
         __poke64(page + 64, 0)
-        __poke8(page, 72)                  # mov rax, <the counter>
-        __poke8(page + 1, 184)
-        __poke64(page + 2, page + 64)
-        __poke8(page + 10, 240)            # lock inc qword [rax]
-        __poke8(page + 11, 72)
-        __poke8(page + 12, 255)
-        __poke8(page + 13, 0)
-        __poke8(page + 14, 184)            # mov eax, 1
-        __poke32(page + 15, 1)
-        __poke8(page + 19, 195)            # ret
+        if OS_ARM64 {
+            __poke32(page, 0x10000209)     # adr x9, <the counter>
+            __poke32(page + 4, 0xC85FFD2A) # again: ldaxr x10, [x9]
+            __poke32(page + 8, 0x9100054A) # add x10, x10, #1
+            __poke32(page + 12, 0xC80BFD2A)    # stlxr w11, x10, [x9]
+            __poke32(page + 16, 0x35FFFFAB)    # cbnz w11, again
+            __poke32(page + 20, 0x52800020)    # mov w0, #1
+            __poke32(page + 24, 0xD65F03C0)    # ret
+            os_new_code(page, 64)
+        } else {
+            __poke8(page, 72)              # mov rax, <the counter>
+            __poke8(page + 1, 184)
+            __poke64(page + 2, page + 64)
+            __poke8(page + 10, 240)        # lock inc qword [rax]
+            __poke8(page + 11, 72)
+            __poke8(page + 12, 255)
+            __poke8(page + 13, 0)
+            __poke8(page + 14, 184)        # mov eax, 1
+            __poke32(page + 15, 1)
+            __poke8(page + 19, 195)        # ret
+        }
         __wincall2(__import("kernel32.dll!SetConsoleCtrlHandler"), page, 1)
         os_ctrl := page + 64
     }
@@ -4975,17 +5008,30 @@ proc os_profile_tick(b) {
             p.looking := 0
             return 0
         }
-        __poke32(context + 48, 1048579)    # CONTEXT_CONTROL | CONTEXT_INTEGER
+        __poke32(context + CTX_FLAGS, CTX_WANTED)    # CONTEXT_CONTROL | CONTEXT_INTEGER
         alloc seen := os_u32(__wincall2(__import("kernel32.dll!GetThreadContext"), p.thread, context))
         alloc n := 4
         if seen != 0 {
-            alloc ip := __peek64(context + 248)
-            alloc sp := __peek64(context + 152)
-            alloc bp := __peek64(context + 160)
+            alloc ip := __peek64(context + CTX_PC)
+            alloc sp := __peek64(context + CTX_STACK)
+            alloc bp := __peek64(context + CTX_FRAME)
             out[2] := ip
-            out[3] := __peek64(sp)
+            out[3] := OS_ARM64 ? __peek64(context + CTX_LINK) : __peek64(sp)
             alloc op := __peek8(ip)
-            if op == 85 or op == 195 {     # push rbp; ret
+            if OS_ARM64 {
+                # In a library x20 can be anything, but `sp` is right there; in the
+                # program it is the other way round, with x20 below it.
+                alloc other := __peek64(context + 256)
+                if sp > other or other - sp >= 67108864 { sp := other }
+                op := __peek32(ip)
+                if op == 0xA9BF7A9D or op == 0xD65F03C0 {      # stp x29, x30, [x20, #-16]!; ret
+                    out[n] := __peek64(context + CTX_LINK)
+                    n := n + 1
+                } elif op == 0xAA1403FD {                      # mov x29, x20
+                    out[n] := __peek64(sp + 8)
+                    n := n + 1
+                }
+            } elif op == 85 or op == 195 { # push rbp; ret
                 out[n] := __peek64(sp)
                 n := n + 1
             } elif op == 72 and __peek16(ip + 1) == 58761 {      # mov rbp, rsp
