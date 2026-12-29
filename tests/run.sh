@@ -161,7 +161,8 @@ ALONE=(
 # tests/sanitize.sh runs only when it is asked for by name.
 
 # The suites that test programs written in OMG, by the word `programs`. All others are
-# `language`, also one that nobody has thought about here.
+# `language`, also one that nobody has thought about here: those are run on every system
+# before the merge when a change is one to the language (scripts/ci-systems.sh).
 PROGRAMS=" archives audio backup braille browser calculator calendar camera crash cron desktop
     desktop-shell documents drag draw edit files films folders foreign gameboy gb gba git h265
     handheld-card handheld-saves heaac help init installer keep keys lang login mail monitor

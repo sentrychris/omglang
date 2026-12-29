@@ -25,7 +25,8 @@ Nobody has to approve a design or a plan.
    it. Add a [decision record](docs/adr/README.md) when later work has
    to live with your choice.
 4. Open a pull request when it is finished, not before: every push takes
-   twenty machines for a quarter of an hour. Say in its description what
+   twenty machines for a quarter of an hour. Before that, `scripts/try.sh`
+   tests a branch on Windows, ARM and macOS. Say in its description what
    changed for the changelog and the ratings in `STATUS.md`.
 5. **Pull requests go in by their number, lowest first.** When yours is
    the lowest open one, rebase it on main, and merge it once somebody
@@ -33,6 +34,11 @@ Nobody has to approve a design or a plan.
    for a decision record at this last rebase. If it is the lowest and has
    to wait, put `waits: ` before its title, and the next one may pass.
    Then take the next item.
+6. A pull request that touches only the language (`src/`, `bin/`, `std/`,
+   `docs/` and their tests) runs fewer tests before the merge, and `main`
+   runs the rest right after it ([ADR 94](docs/adr/0094-the-language-is-tested-first.md)).
+   So keep changes to the language and to programs apart. **When `main`
+   is red, merge nothing but the repair.**
 
 Never claim more than you tested. Ask a person only for what an agent
 cannot do: secrets, money, accounts, real hardware, and steps outside
