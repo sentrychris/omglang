@@ -2159,7 +2159,7 @@ assert_eq "and then no computer starts from half of it" "0 0" \
 #   noread            the kernel in slot 2 cannot be read
 #   menu              somebody holds a key, and then chooses 2
 osb_choose() {
-    local how="$1" name="$2" word d file="disk" i
+    local how="$1" name="$2" word d file="disk" i again=0
     shift 2
     d="$OSB_W/choose/$how-$name"
     mkdir -p "$d"
@@ -2193,10 +2193,19 @@ osb_choose() {
     fi
     osb_start "choose-$how-$name" - "$@"
     if [ "$word" = menu ]; then
-        for ((i = 0; i < OSB_TIMEOUT * 10; i++)); do
+        # The chooser looks for a key for a fifth of a second. A computer that is busy with
+        # other things may have none for it in just that time, and then the machine starts again.
+        cp --sparse=always "$d/disk.img" "$d/before.img"
+        for ((i = 0; i < OSB_TIMEOUT * 20; i++)); do
             grep -q '^Press 1 or 2' "$OSB_LOG" && break
+            if [ "$again" -lt 4 ] && grep -q '^\[OMG-OS\] This is system ' "$OSB_LOG"; then
+                again=$((again + 1))
+                osb_stop
+                cp --sparse=always "$d/before.img" "$d/disk.img"
+                osb_start "choose-$how-$name" - "$@"
+            fi
             osb_monitor "sendkey spc 20"
-            sleep 0.1
+            sleep 0.05
         done
         sleep 0.3
         osb_monitor "sendkey 2 20"
