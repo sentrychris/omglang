@@ -1495,6 +1495,11 @@ static int omg_is_full(int e) {
 static void omg_out_failed(void) {
     int e = errno;
     clearerr(stdout);
+#ifdef _WIN32
+    /* Nobody reads it any longer, as in `prog | head -1`: other systems end a
+     * program by a signal then. */
+    if (e == EPIPE || (e == EINVAL && (_doserrno == ERROR_NO_DATA || _doserrno == ERROR_PIPE_NOT_CONNECTED))) exit(1);
+#endif
     if (omg_is_full(e)) {
         omg_fail("FileError", e, "cannot write the output");
     }
