@@ -55,7 +55,13 @@ if [ -r /proc/sysvipc/shm ]; then
     "$BR_W/liar" --dump about:blank > /dev/null 2>&1 &
     br_pid=$!
     wait $br_pid
-    assert_eq "... and leaves no memory behind" "" "$(awk -v by=$br_pid '$5 == by' /proc/sysvipc/shm)"
+    # the process of the page may end a moment after the browser, and has it until then
+    for br_c in $(seq 50); do
+        br_left=$(awk -v by=$br_pid '$5 == by' /proc/sysvipc/shm)
+        [ -n "$br_left" ] || break
+        sleep 0.1
+    done
+    assert_eq "... and leaves no memory behind" "" "$br_left"
 fi
 # `br_says HOST STEPS`: the address of a page with these
 br_says() { printf 'http://%s/say/x?h=%s&b=%s' "$1" "$(br_quoted "Content-Type: text/html")" "$(br_quoted "$2")"; }
