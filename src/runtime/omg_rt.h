@@ -9938,6 +9938,26 @@ static Value omg_builtin_fork(void) {
 #endif
 }
 
+/* fork(keep): of its sockets and pipes the copy has only those of the list
+ * `keep`; the others are closed there. */
+static Value omg_builtin_fork1(Value keep) {
+    if (keep.tag != OMG_LIST) omg_panic("TypeError", "fork() expects a list of handles");
+    for (size_t i = 0; i < keep.v.l->len; i++) {
+        Value h = keep.v.l->items[i];
+        if (h.tag != OMG_INT) omg_panic("TypeError", "fork() expects a list of handles");
+        if (!omg_tcp_get(h.v.i)) omg_panic("ValueError", "fork: invalid tcp handle");
+    }
+    Value pid = omg_builtin_fork();
+    if (pid.v.i != 0) return pid;
+    for (int k = 0; k < OMG_MAX_TCP; k++) {
+        if (!omg_tcp_table[k].used) continue;
+        int kept = 0;
+        for (size_t i = 0; i < keep.v.l->len && !kept; i++) kept = keep.v.l->items[i].v.i == OMG_SOCK_BASE + k + 1;
+        if (!kept) omg_builtin_tcp_close(omg_int((int64_t)OMG_SOCK_BASE + k + 1));
+    }
+    return pid;
+}
+
 /* === Programs with streams of their own ================================== */
 
 /* Which of the two builtins with these options it is about, in an error. */
@@ -12982,6 +13002,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "window_poll") == 0)     return omg_builtin_window_poll(a[0]);
         if (strcmp(n, "window_close") == 0)    return omg_builtin_window_close(a[0]);
         if (strcmp(n, "clipboard_get") == 0)   return omg_builtin_clipboard_get(a[0]);
+        if (strcmp(n, "fork") == 0)            return omg_builtin_fork1(a[0]);
         if (strcmp(n, "random_bytes") == 0)    return omg_builtin_random_bytes(a[0]);
         if (strcmp(n, "type_of") == 0)         return omg_builtin_type_of(a[0]);
         if (strcmp(n, "method_self") == 0)     return omg_builtin_method_self(a[0]);

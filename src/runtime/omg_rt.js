@@ -3025,7 +3025,7 @@ function omg_ffi_write(_ptr, _kind, _offset, _val) {
 function omg_ffi_callback(_sig, _fn) {
     omg_panic('ValueError', 'ffi_callback is not supported in the JS runtime');
 }
-function omg_fork() {
+function omg_fork(_keep) {
     omg_panic('RuntimeError', 'fork is not supported in the JS runtime');
 }
 function omg_ffi_callback_free(_ptr) {
@@ -3066,7 +3066,7 @@ _omg_builtins.call_builtin = omg_call_builtin;
 // How many of them may be left out, where that is any.
 const _omg_builtins_spare = new Map([
     ['binary', 1], ['bytes_to_value', 1], ['co_make', 1], ['co_run', 1], ['co_value', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
-    ['file_set_times', 1], ['list_pop', 1], ['process_limit', 2], ['process_nice', 1],
+    ['file_set_times', 1], ['fork', 1], ['list_pop', 1], ['process_limit', 2], ['process_nice', 1],
     ['signal_action', 1], ['str_find', 1], ['tcp_connect', 1], ['tcp_write', 1],
     ['terminal_group', 1], ['terminal_settings', 1], ['umask', 1], ['value_to_bytes', 1]
 ]);

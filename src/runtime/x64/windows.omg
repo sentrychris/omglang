@@ -190,6 +190,8 @@ alloc OS_ROOM := 17592186044416    # 16 TiB
 alloc OS_ROOM_END := 70368744177664
 alloc os_room_at := 0              # the next address; -1: none can be chosen
 
+proc os_is_room(p) { return p >= OS_ROOM and p < OS_ROOM_END }
+
 # An address for `size` bytes, or 0.
 proc os_room_next(size) {
     if os_room_at < 0 {
@@ -2130,27 +2132,26 @@ proc os_fork_rows(at, room) {
     alloc mbi := os_scratch + 1024
     alloc base := __wincall1(__import("kernel32.dll!GetModuleHandleW"), 0)
     alloc n := 0
-    alloc whole := 0                       # the row of the last FORK_ROOM
+    alloc whole := 0                       # the row of the last FORK_ROOM,
+    alloc begins := 0                      # and its address
     alloc p := 65536
     loop __wincall3(__import("kernel32.dll!VirtualQuery"), p, mbi, 48) != 0 {
         alloc size := __peek64(mbi + 24)
         alloc state := __peek32(mbi + 32)
         alloc allows := __peek32(mbi + 36)
         alloc kind := __peek32(mbi + 40)
-        if kind == 131072 and state == 4096 and __peek32(mbi + 16) == OS_MARK and allows != OS_MARK {
+        if kind == 131072 and state == 4096 and (__peek32(mbi + 16) == OS_MARK and allows != OS_MARK or os_is_room(__peek64(mbi + 8))) {
             # MEM_PRIVATE, MEM_COMMIT. A page of the system is like this as
             # well, but it stays read-only.
-            if __peek64(mbi) == __peek64(mbi + 8) {
+            if __peek64(mbi + 8) != begins {
+                begins := __peek64(mbi + 8)
                 whole := at + n * FORK_ROW
-                if n < room {
-                    __poke64(whole, FORK_ROOM)
-                    __poke64(whole + 8, p)
-                    __poke64(whole + 16, 0)
-                }
+                os_fork_row(at, room, n, FORK_ROOM, begins, 0, __peek32(mbi + 16))
                 n := n + 1
             }
+            # Of a block of stacks only the ends are there, that of the last one too.
             if at != 0 and n <= room {
-                __poke64(whole + 16, __peek64(whole + 16) + size)
+                __poke64(whole + 16, p + size - begins)
             }
             os_fork_row(at, room, n, FORK_PART, p, size, allows)
             n := n + 1
@@ -2186,10 +2187,30 @@ proc os_fork_row(at, room, n, what, where, size, more) {
 proc os_fork() {
     os_kids_clear()
     alloc teb := os_teb(os_scratch)
-    # The stacks of coroutines are not copied yet.
-    if os_ffi_used or teb == 0 or rt_co_main != 0 {
+    if os_ffi_used or teb == 0 or os_stacks_lost {
         return 0 - ERROR_NOT_SUPPORTED
     }
+    if rt_first_at == 0 { return os_fork_here(teb) }
+    # A coroutine calls. The copy begins on the first stack, as every program, so that is
+    # where the two have to part; then both come back here.
+    os_stack_is(rt_co_main, rt_co_now)
+    __switch(__addr(os_fork_from), __peek64(rt_first_at) - 64 & -16, os_fork_first)
+    if os_forked == 0 { os_thread := os_teb(os_scratch) }
+    os_stack_is(rt_co_now, rt_co_main)
+    return os_forked
+}
+
+alloc os_fork_from := 0                    # the stack pointer of the coroutine
+alloc os_forked := 0
+
+proc os_fork_first() {
+    os_forked := os_fork_here(os_thread)
+    alloc here := 0
+    __switch(__addr(here), os_fork_from, 0)
+    return 0                               # never
+}
+
+proc os_fork_here(teb) {
     alloc rows := os_fork_rows(0, 0) + 32
     # Some more than there is now: what is called from here on.
     alloc used := (__peek64(teb + 8) - __rsp() + 16384) & -16
@@ -2500,14 +2521,15 @@ proc os_fork_row_in(parent, row, cell) {
     alloc size := __peek64(row + 16)
     alloc more := __peek64(row + 24)
     if what == FORK_ROOM {
-        if __wincall4(__import("kernel32.dll!VirtualAlloc"), at, size, 8192, OS_MARK) != at {
+        if __wincall4(__import("kernel32.dll!VirtualAlloc"), at, size, 8192, more) != at {
             return 487
         }
     } elif what == FORK_PART {
         if __wincall4(__import("kernel32.dll!VirtualAlloc"), at, size, 4096, 4) != at {
             return os_last_error()
         }
-        alloc e := os_fork_read(parent, at, at, size)
+        # (PAGE_GUARD: the page below a stack, in which nothing is. Nobody can read it.)
+        alloc e := (more & 256) == 0 ? os_fork_read(parent, at, at, size) : 0
         if e != 0 {
             return e
         }
@@ -4617,12 +4639,16 @@ alloc STACK_ABOVE := 16        # what a new one leaves free at its top
 alloc STACK_READY := 16384     # so much of a new one can be used at once
 alloc os_thread := 0
 alloc os_first_end := 0         # the first stack has another size
+alloc os_stacks_lost := 0       # some are not where os_fork finds them
 
 proc os_stacks(size, n) {
     alloc p := os_room_next(size * n)
-    # PAGE_READWRITE and not OS_MARK: os_fork leaves them alone.
+    # PAGE_READWRITE and not OS_MARK, as they grow with that. os_fork knows them by their addresses.
     if p != 0 { p := __wincall4(__import("kernel32.dll!VirtualAlloc"), p, size * n, 8192, 4) }
-    if p == 0 { p := __wincall4(__import("kernel32.dll!VirtualAlloc"), 0, size * n, 8192, 4) }
+    if p == 0 {
+        p := __wincall4(__import("kernel32.dll!VirtualAlloc"), 0, size * n, 8192, 4)
+        os_stacks_lost := 1
+    }
     if p == 0 { os_die("out of memory\n") }
     alloc i := 1
     loop i <= n {
