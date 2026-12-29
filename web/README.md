@@ -23,11 +23,20 @@ The playground, the explorer and the small desktop come from
 ## Pages made from docs/
 
 `omg web/pages.omg SITE` writes a page for each text in `BOOKS`, at the top of
-that file. A new page is one more line there. In the texts:
+that file. A new page is one more line there. Of the guide and the library
+`docs/guide/README.md` and `docs/std/README.md` say which pages there are: each
+row of their tables that begins with a link is one. In the texts:
 
 - A block of code that begins with `;;;omg` becomes an editor with a Run
   button. `<!-- omg: not on a page -->` above it says that a page cannot run it.
-  Those that open windows or want the network need no such line.
+  Those that open windows or want the network need no such line. The other
+  comments are in [tools/doc/README.md](../tools/doc/README.md#programs-in-pages);
+  the site knows `file`, `input`, `part`, `wrong`, `window` and `goes on`.
+- A program that reads a line asks the reader of the page for it.
+- A block with a name (`<!-- file: money.omg -->`) can be imported or read by the
+  other programs of its page.
+- In the pages of the library, what stands first below a heading is how a thing is
+  called. The examples get a small button, which makes a whole program of each.
 - A block ` ```output ` right behind a program is shown as what it prints, and
   `examples.js` below checks that it does.
 - A link to another file leads to its page, or to GitHub if it has none. One
@@ -46,6 +55,7 @@ at `/omglang/`.
 python3 web/tests/links.py SITE .           # links and anchors, here and there
 node web/tests/pages.js SITE [OUT] [manual/] # every page: too wide, files missing, errors
 node web/tests/examples.js SITE             # every program on every page, with std/
+node web/tests/asks.js SITE [chrome]        # programs that want a line from the reader
 node web/tests/play.js SITE                 # every example of the playground, both engines
 node web/tests/demos.js SITE OUT doom,web   # then consoles,phone and language and gpt
 node web/tests/same.js BASE bin/omg         # does the tour print what omg prints here?
@@ -63,5 +73,5 @@ web/tests/live.sh SITE                      # after publishing: is it what is li
 - `demos.js ... gpt` trains the model to the end, which takes a minute or more.
 - `browsers.js` takes chrome, msedge, firefox, webkit or chromium. Chromium on
   Linux is not enough: Chrome on Windows gives a page less room for deep programs.
-  The workflow "Website in other browsers" on GitHub runs it with the playground
+  The workflow "Website in other browsers" on GitHub runs it and `asks.js` with the playground
   of a branch, also on Windows, and publishes nothing.
