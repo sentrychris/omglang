@@ -53,7 +53,7 @@ lock the screen while a film plays.
 
 ## How it works
 
-Two processes, both of them this program:
+Several processes, all of them this program:
 
 - **One decodes** (`--pictures`, [`decode.omg`](decode.omg)) and sends the pictures
   through a pipe, so that the window goes on while a large one takes its time. From
@@ -70,6 +70,11 @@ Two processes, both of them this program:
   the computer is taken. When nothing comes out for three seconds, the computer may
   only have too much to do: the film waits a moment and goes on with a new stream,
   up to three times, before it goes on without sound.
+- **Up to three paint** (`--paint`, [`painters.omg`](painters.omg)), when the picture on the
+  screen has more than 2.5 million pixels. To enlarge a picture and give it the colours of a
+  screen takes one processor 24 to 36 ms at 3840x2160, and a film leaves 33 or 41 ms for all
+  that there is to do. Each of them works out some rows, in memory that all of them see, and
+  the window does its share. When one of them ends, the window goes on alone.
 
 | File | What is in it |
 | ---- | ------------- |
@@ -78,6 +83,7 @@ Two processes, both of them this program:
 | `stage.omg` | the picture and the time line as widgets. A new picture goes to the window at once, not through the picture that the window keeps of itself |
 | `letters.omg` | draws subtitles over a picture |
 | `engine.omg` | playing, without a window |
+| `painters.omg` | from a decoded picture to the pixels on the screen, on several processors |
 | `decode.omg` | the process that decodes, and the window's end of the pipe |
 | `hevc.omg` | the same process for H.265, as a program of its own |
 | `state.omg` | what is remembered: `films.json` in `~/.local/state/omg/films` |
