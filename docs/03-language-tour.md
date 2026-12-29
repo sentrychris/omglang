@@ -774,6 +774,10 @@ for k, v in d {
 # Spread (`**`) merges dicts into a new mutable dict (later keys win):
 alloc merged := {**d, role: "architect", name: "Ada Lovelace"}
 
+# A key in brackets is worked out:
+alloc field := "email"
+alloc change := {[field]: "ada@example.org", ["old " + field]: none}
+
 # Dict comprehensions:
 alloc squares := {f"n{i}": i * i for i in 1..=3}    # {n1: 1, n2: 4, n3: 9}
 alloc doubled := {k: v * 2 for k, v in {a: 1, b: 2} if v > 1}

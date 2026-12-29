@@ -181,7 +181,7 @@ list       = "[" nl [ item nl { "," nl item nl } [ "," nl ] ] "]"
 item       = [ "*" ] expression ;
 dict       = "{" nl [ entry nl { "," nl entry nl } [ "," nl ] ] "}"
            | "{" nl expression nl ":" nl expression nl comprehension "}" ;
-entry      = ( ID | STR ) nl ":" nl expression | "**" nl expression ;
+entry      = ( ID | STR | "[" nl expression nl "]" ) nl ":" nl expression | "**" nl expression ;
 comprehension = "for" nl loop_name nl [ "," nl loop_name nl ] "in" nl expression nl
                 [ "if" nl expression nl ] ;
 ```

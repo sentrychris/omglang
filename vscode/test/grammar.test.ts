@@ -230,6 +230,12 @@ test('types in patterns, loops and comprehensions', () => {
     has('emit [x for x: Int in xs]', 'xs', 'variable.other.readwrite');
 });
 
+test('keys of dicts that are worked out', () => {
+    has('emit {[name]: 1}', 'name', 'variable.other.readwrite');
+    has('emit {[f(name)]: 1, plain: 2}', 'plain', 'meta.object-literal.key');
+    has('emit {["a" + b]: c}', 'b', 'variable.other.readwrite');
+});
+
 test('words that are names everywhere else', () => {
     for (const word of ['type', 'defer', 'yield']) {
         for (const src of ['alloc W := 5', 'W := W + 1', 'if W { f() }', 'emit W', 'emit a.W', 'emit f(W, 1)', 'emit [W]', 'if W in xs { f() }', 'if not W and a { f() }', 'if W is none { f() }', 'for W in xs { f() }']) {

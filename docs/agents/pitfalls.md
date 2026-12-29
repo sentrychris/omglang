@@ -18,6 +18,7 @@ them are in [language.md](language.md).
 | `a if c else b` | SyntaxError | `c ? a : b` |
 | `lambda x: ...` or `x => x + 1` | SyntaxError | `proc(x) { return ... }` (inline anonymous `proc`) |
 | `{1: "a"}` | SyntaxError (Invalid dict key) | `{"1": "a"}`, or a list |
+| `{name: 1}` for the key that is in `name` | the key is the text `name` | `{[name]: 1}` |
 | `a < b < c` | TypeError (a Bool ordered against a number) | `a < b and b < c` |
 | `"%.2f" % x`, `x.toFixed(2)` | SyntaxError or TypeError | `f"{x:.2}"`; also `{n:02}`, `{n:x}`, `{s:<10}` |
 | `a` and in the next line `+ b` | two statements: the second is `+b` alone | `a +` at the end of the line, or `(a` … `+ b)` |
