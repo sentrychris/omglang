@@ -114,20 +114,63 @@ proc f(n: Int := "two") { return n }
 f()                             # TypeError
 ```
 
-**[types.fields]** A type behind the name of a field, `static` or not, is tested at every store, whoever makes it and however. What does not fit is a TypeError, and the object stays as it was. Without a value the field is not there until something is stored. In a class that
-extends another the types of both hold. An object of such a class keeps its class: only one that extends it can take its place.
+**[types.fields]** A type behind a field of a class, `alloc legs: Int := 4`, is tested whenever something is stored into this field, whoever stores it and however: by name, by index, in place, in a dict that is written with `__class__`, for a `static` one in the class. What a class that extends this one says is tested as well. The value may be left out: then the field is missing until something is stored, and reading it is a KeyError.
 
 ```omg
 ;;;omg
-class Dog {
-    alloc name: String
-    alloc legs: Int := 4
-}
-alloc d := Dog()
-try { emit d.name } except err: KeyError { emit "no name yet" }     # no name yet
-d.name := "Rex"
-try { d["legs"] := "four" } except err: TypeError { emit d.legs }   # 4
-d.__class__ := none             # TypeError
+class Dog { alloc legs: Int := 4  alloc name: String }
+alloc rex := Dog()
+rex.legs -= 1
+emit rex.legs                   # 3
+try { emit rex.name } except err: KeyError { emit "no name yet" }       # no name yet
+rex["legs"] := "four"           # TypeError
+```
+
+**[types.keep]** An object whose class has types for its fields gets another class only when that extends the first one and asks at least the same of each field; anything else is a TypeError. So is a dict that gets a class whose types its values do not fit.
+
+```omg
+;;;omg
+class Dog { alloc legs: Int := 4 }
+class Puppy extends Dog { }
+alloc rex := Dog()
+rex.__class__ := Puppy
+emit rex.legs                   # 4
+rex.__class__ := none           # TypeError
+```
+
+**[types.interfaces]** `interface Shape { alloc name: String  proc area(): Float }` at the top level of a file is a type for whatever has all these names: an object by its fields and methods, a Dict, a class by what is `static`, a module. Nobody declares that they fit. Only the names are tested; the types of what stands behind them are a promise as for items. `interface A extends B, m.C { }` asks for what the others ask for too. It can be used above its declaration and is no value. `interface` is an ordinary name where no name follows it in the line.
+
+```omg
+;;;omg
+proc show(s: Shape): String { return s.name + " " + s.area() }
+interface Named { alloc name: String }
+interface Shape extends Named { proc area(): Float }
+class Square { alloc name := "square"  proc area() { return 4.0 } }
+emit show(Square())             # square 4.0
+emit show({name: "dot", area: proc() { return 0.0 }})   # dot 0.0
+show({name: "line"})            # TypeError
+```
+
+```omg
+;;;omg
+interface Shape { alloc size: Int := 2 }        # SyntaxError
+```
+
+**[types.is]** `x is T` is true when `x` fits `T`, and `x is not T` when it does not. `T` is one name: of a kind of value, a class, a type or an interface, also `module.Name`. A variable, parameter or class of this name that the file or the proc declares comes first, and is a TypeError when it is no class. More than a name is a SyntaxError.
+
+```omg
+;;;omg
+type Id := Int | String
+interface Sized { alloc size: Int }
+emit [5 is Int, 5 is Float, none is None, "x" is Id, true is Id]        # [true, false, true, true, false]
+emit [{size: 1} is Sized, {} is Sized, 5 is not Sized]          # [true, false, true]
+proc f(Int) { return 5 is Int }
+f(5)                            # TypeError
+```
+
+```omg
+;;;omg
+emit 5 is Int | String          # SyntaxError
 ```
 
 **[types.check]** `omg --check` finds more without running the program. What it finds changes with versions, and it is no part of these rules.

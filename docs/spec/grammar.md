@@ -59,7 +59,7 @@ alloc and as break case class continue elif else emit except extends facts false
 import in is loop match none not or proc return self static super true try
 ```
 
-`defer` and `type` are names, and mean something else only at the beginning of a statement
+`defer`, `type` and `interface` are names, and mean something else only at the beginning of a statement
 where the grammar below has them.
 
 The signs:
@@ -95,6 +95,7 @@ begins    = ID | "{" | "self" | "super" | "alloc" | "break" | "class" | "continu
 statement = "alloc" ID [ ":" type ] ":=" expression
           | "alloc" typed_pattern ":=" expression
           | "type" ID ":=" type
+          | "interface" ID [ "extends" nl type_name { "," nl type_name } ] nl "{" nl { asked nl } "}"
           | pattern ":=" expression
           | target assign expression
           | call
@@ -115,14 +116,16 @@ statement = "alloc" ID [ ":" type ] ":=" expression
 target    = ID | ( ID | "self" ) step { step } ;
 step      = "." ID | "[" expression "]" ;
 assign    = ":=" | "+=" | "-=" | "*=" | "/=" | "//=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
-call      = ! ( "defer" begins | "type" ID ) & ( ID | "self" | "super" | "[" ) postfix { "|>" nl or } ;
+call      = ! ( "defer" begins | "type" ID | "interface" ID ) & ( ID | "self" | "super" | "[" ) postfix { "|>" nl or } ;
 
 case      = "case" nl expression nl { "," nl ! "{" expression nl } [ "," nl ] block ;
 except    = "except" [ ID [ ":" nl kind { "|" nl kind } ] ] block ;
 kind      = ID { "." ID } ;
 
-member    = [ "static" ] "alloc" ID ( ":=" expression | ":" type [ ":=" expression ] )
+member    = [ "static" ] "alloc" ID ( ":" type [ ":=" expression ] | ":=" expression )
           | [ "static" ] "proc" ID parameters block ;
+asked     = "alloc" ID ":" type
+          | "proc" ID parameters ;
 
 parameters = "(" nl [ parameter { "," nl parameter } [ "," nl ] ] ")" [ ":" type ] ;
 parameter  = ID nl [ ":" nl type nl ] [ ":=" nl expression nl ] ;
@@ -185,13 +188,14 @@ comprehension = "for" nl loop_name nl [ "," nl loop_name nl ] "in" nl expression
 
 ```grammar
 type     = one_type { "|" nl one_type } ;
-one_type = ( ID [ "." ID ]
+one_type = ( type_name
            | "[" nl type nl "]"
            | "{" nl type nl "}"
            | "(" type ")"
            | "proc" "(" nl [ takes { "," nl takes } [ "," nl ] ] ")" [ ":" nl one_type ! "|" ] )
            ( "?" | ! "?" ) ;
 takes    = [ ID nl ":" nl ] type nl ;
+type_name = ID [ "." ID ] ;
 ```
 
 ## What the grammar does not say
@@ -203,7 +207,7 @@ A text can fit the grammar and be no program all the same. Each of these is a Sy
 | `break` and `continue` outside of a loop, `return` outside of a proc | [statements.jumps](05-statements.md) |
 | `return`, `break` or `continue` that lead out of a `defer` | [statements.defer](05-statements.md) |
 | a name that is declared twice at the top level of a file | [names.once](03-names.md) |
-| two parameters, or two members of a class, with one name | [procs.parameters](06-procs.md), [classes.members](07-classes.md) |
+| two parameters, or two members of a class or an interface, with one name | [procs.parameters](06-procs.md), [classes.members](07-classes.md), [types.interfaces](08-types.md) |
 | a parameter without a default value behind one that has one | [procs.defaults](06-procs.md) |
 | a nested proc that uses what the proc around it declares further down | [names.above](03-names.md) |
 | the wrong number of values for a proc that is known | [procs.count](06-procs.md) |
@@ -211,6 +215,8 @@ A text can fit the grammar and be no program all the same. Each of these is a Sy
 | an `except` behind one that takes every error, or for a kind without a name in front of it | [errors.except](09-errors.md) |
 | `type` in a block, a type with the name of a kind of value, a type for `_` in a pattern, two types for one name | [types.names](08-types.md) |
 | a type used as a value, and a type that is made of itself | [types.names](08-types.md) |
+| an interface in a block, or one that extends itself or something that is no interface | [types.interfaces](08-types.md) |
+| a type behind `is` that is more than one name | [types.is](08-types.md) |
 | an import that is not found, or that leads back to its own file | [modules.path](10-modules.md) |
 | a number that needs more than 64 bits | [source.numbers](01-source.md) |
 
