@@ -54,18 +54,27 @@ proc lock_of(d) {
     return none
 }
 
+# `more` says what the disk is like if somebody could change files on it who opens it for that: "ntfs",
+# "ext", or "" when that is of no use.
 proc open(d, path, ask) {
     alloc fs := _open(d, path, ask, 0)
+    if not has_key(fs, "more") { fs.more := fs.kind == "ntfs" and (ntfs.is_at(d) or bitlocker.is_at(d)) ? "ntfs" : (ext4.is_at(d) ? "ext" : "") }
     if d.put == none { return fs }
-    alloc why := has_key(fs, "why_not") ? fs.why_not() : "kind"
+    alloc why := _why_not(fs)
     fs.writes := why == none
-    # For one that is asleep the filesystem has said it.
-    if why == "check" { append(fs.notes, say.of("Windows has to check this disk before something can be changed on it. Attach it to a computer with Windows once.")) } elif why == "linux" {
-        append(fs.notes, say.of("Linux has to check this disk before something can be changed on it. Attach it to a computer with Linux once."))
-    } elif why != none and why != "asleep" {
-        append(fs.notes, say.of(why == "damaged" ? "Something on this disk is damaged, so nothing can be changed on it here." : "Files on this disk can only be read here."))
-    }
+    if why != none { fs.notes := fs.notes + _said(why) }
     return fs
+}
+
+proc _why_not(fs) { return has_key(fs, "why_not") ? fs.why_not() : "kind" }
+
+# Why nothing can be changed, for the person.
+proc _said(why) {
+    # For one that is asleep the filesystem has said it.
+    if why == "asleep" { return [] }
+    if why == "check" { return [say.of("Windows has to check this disk before something can be changed on it. Attach it to a computer with Windows once.")] }
+    if why == "linux" { return [say.of("Linux has to check this disk before something can be changed on it. Attach it to a computer with Linux once.")] }
+    return [say.of(why == "damaged" ? "Something on this disk is damaged, so nothing can be changed on it here." : "Files on this disk can only be read here.")]
 }
 
 proc _open(d, path, ask, deep) {
@@ -114,11 +123,14 @@ proc _volumes(group, path, ask, deep) {
     alloc found := []
     alloc locked := []
     alloc notes := group.notes
+    alloc more := ""
     for v in group.volumes {
         if v.disk == none {
             append(notes, say.fill("The volume {1} is not shown ({2}).", [v.name, disk.told(v.why)]))
             continue
         }
+        # An installer of Linux has made this, so only what Linux works with is changed.
+        if not ext4.is_at(v.disk) { v.disk.put := none } elif v.plain and deep == 0 { more := "ext" }
         try {
             if _is_plain(v.disk) { append(found, [v.name, _open(v.disk, path, ask, deep + 1)]) } elif lock_of(v.disk) != none { append(locked, v) } elif not _has_no_files(v.disk) {
                 append(notes, say.fill("The volume {1} is not shown ({2}).", [v.name, say.of("what is on it is nothing that omg-mount can read")]))
@@ -133,23 +145,35 @@ proc _volumes(group, path, ask, deep) {
         alloc fs := found[0][1]
         if fs.label == "" { fs.label := group.name }
         fs.notes := notes + fs.notes
+        fs.more := more
         return fs
     }
     if length(found) > MOST {
         append(notes, say.fill("Only {1} of {2} volumes are shown.", [MOST, length(found)]))
         found := found[:MOST]
     }
-    return Several(group.name, found, notes)
+    return Several(group.name, found, notes, more)
 }
 
 alloc ROOT := 1
 alloc BITS := 56                        # of a number in one of them; above that is which one it is,
 alloc LARGE := 64                       # and this, if it needs more and is in a list: some of NTFS do
 
-# `all` are [name, filesystem]. Each is a directory with its name.
+alloc EPERM := 1
+alloc EXDEV := 18
+alloc EROFS := 30
+
+# `all` are [name, filesystem]. Each is a directory with its name. Files can be changed in those that can
+# be changed, as in ext4_write.omg.
 class Several {
-    proc init(label, all, notes) {
+    alloc has_rights := true
+
+    proc init(label, all, notes, more) {
         self.kind := "lvm"
+        self.more := more
+        self.inodes := 0
+        self.nodes_left := 0
+        self.may := [false for one in all]
         self.root := ROOT
         self.label := label
         self.all := all
@@ -222,4 +246,92 @@ class Several {
         alloc [fs, there, i] := self._in(nr)
         return fs.target(there)
     }
+
+    # --- changing them ---
+
+    proc why_not() {
+        alloc said := [_why_not(one[1]) for one in self.all]
+        self.may := [why == none for why in said]
+        if not (true in self.may) { return said[0] }
+        for i, why in said { if why != none { for text in _said(why) { append(self.notes, f"{self.all[i][0]}: {text}") } } }
+        return self._counted(none)
+    }
+    # How much room there is in all of them, after a change.
+    proc _counted(out) {
+        self.free := 0
+        self.inodes := 0
+        self.nodes_left := 0
+        for i, one in self.all {
+            alloc fs := one[1]
+            self.free += fs.free
+            if self.may[i] {
+                self.inodes += fs.inodes
+                self.nodes_left += fs.nodes_left
+            }
+        }
+        return out
+    }
+    # Where something is to be changed. The names of the volumes stay.
+    proc _to(nr) {
+        if nr == ROOT { disk.refuse(EPERM) }
+        alloc at := self._in(nr)
+        if not self.may[at[2]] { disk.refuse(EROFS) }
+        return at
+    }
+    proc make(dir, name, type, mode, who, target) {
+        alloc [fs, there, i] := self._to(dir)
+        return self._counted(self._number(i, fs.make(there, name, type, mode, who, target)))
+    }
+    proc link(nr, dir, name) {
+        alloc [fs, there, i] := self._to(dir)
+        if nr == ROOT { disk.refuse(EPERM) }
+        alloc [_, what, of] := self._in(nr)
+        if of != i { disk.refuse(EXDEV) }
+        return fs.link(what, there, name)
+    }
+    proc remove(dir, name, is_dir) {
+        alloc [fs, there, i] := self._to(dir)
+        return self._counted(fs.remove(there, name, is_dir))
+    }
+    proc rename(dir, name, to_dir, to_name, keep) {
+        alloc [fs, there, i] := self._to(dir)
+        alloc [_, to, other] := self._to(to_dir)
+        if other != i { disk.refuse(EXDEV) }
+        return self._counted(fs.rename(there, name, to, to_name, keep))
+    }
+    proc write(nr, at, b) {
+        alloc [fs, there, i] := self._to(nr)
+        return self._counted(fs.write(there, at, b))
+    }
+    proc cut(nr, size) {
+        alloc [fs, there, i] := self._to(nr)
+        return self._counted(fs.cut(there, size))
+    }
+    proc set(nr, want) {
+        alloc [fs, there, i] := self._to(nr)
+        return fs.set(there, want)
+    }
+    proc may_write(nr) {
+        alloc [fs, there, i] := self._to(nr)
+        return fs.may_write(there)
+    }
+    proc hold(nr) {
+        if nr == ROOT { return none }
+        alloc [fs, there, i] := self._in(nr)
+        return self.may[i] ? fs.hold(there) : none
+    }
+    proc release(nr) {
+        if nr == ROOT { return none }
+        alloc [fs, there, i] := self._in(nr)
+        return self.may[i] ? self._counted(fs.release(there)) : none
+    }
+    # All of them, also when something is wrong with one.
+    proc _each(act) {
+        alloc wrong := none
+        for i, one in self.all { if self.may[i] { try { act(one[1]) } except e { wrong := wrong ?? e } } }
+        if wrong != none { panic(wrong) }
+        return none
+    }
+    proc keep() { return self._each(proc(fs) { return fs.keep() }) }
+    proc settle() { return self._each(proc(fs) { return fs.settle() }) }
 }
