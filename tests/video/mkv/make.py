@@ -7,7 +7,8 @@ each what a reader has to find in it.
 writes FOLDER/N.mkv and FOLDER/N.txt for N from FROM to TO. A line of N.txt is a
 packet: its track, its time in microseconds, how long it is, whether it is a
 key, its bytes and their Adler-32. The packets hold nothing that can be
-decoded, only bytes at random.
+decoded, only bytes at random. Before them stands a line for each chapter that a
+player shows: "chapter", its time and its names.
 """
 import random, struct, sys, zlib
 
@@ -60,6 +61,65 @@ def lacing(parts, how, r):
                 n += 1
             out += ((1 << 7 * n) | d + (1 << 7 * n - 1) - 1).to_bytes(n, "big")
     return out + b"".join(parts)
+
+
+def chapters(r):
+    """Chapters of all sorts, as an element, and what a player shows of them."""
+    editions = []
+    for e in range(r.choice([1, 1, 2, 3])):
+        found = []
+
+        def atoms(many, deep, shown):
+            out = []
+            for i in range(many):
+                at = r.choice([0, r.randrange(1 << 20), r.randrange(1 << 34), r.randrange(1 << 43)])
+                parts = [element("73c4", uint(r.getrandbits(60), r), r), element("91", uint(at, r), r)]
+                if r.random() < 0.5:
+                    parts.append(element("92", uint(at + 1000, r), r))
+                seen = shown
+                if r.random() < 0.2:
+                    hide = r.randrange(2)
+                    parts.append(element("98", uint(hide, r), r))
+                    seen = seen and not hide
+                if r.random() < 0.2:
+                    on = r.randrange(2)
+                    parts.append(element("4598", uint(on, r), r))
+                    seen = seen and on
+                names = []
+                for n in range(r.choice([0, 1, 1, 1, 2, 3])):
+                    name = "".join(r.choice("abc ÄÖ森😀") for k in range(r.randrange(1, 12)))
+                    language = "eng"
+                    show = [element("85", name.encode() + b"\0" * r.choice([0, 0, 3]), r)]
+                    if r.random() < 0.7:
+                        language = r.choice(["ger", "fre", "und"])
+                        show.append(element("437c", language.encode(), r))
+                    if r.random() < 0.3:
+                        language = r.choice(["de-AT", "fr", "zh-Hant"])
+                        show.append(element("437d", language.encode(), r))
+                    r.shuffle(show)
+                    parts.append(element("80", b"".join(show), r))
+                    names.append(f"{language}={name}")
+                if seen:
+                    found.append((at // 1000, names))
+                inside = atoms(r.randrange(1, 4), deep + 1, seen) if deep < 2 and r.random() < 0.2 else []
+                # the names stay in their order
+                k = r.randrange(len(parts) + 1)
+                out.append(element("b6", b"".join(parts[:k] + inside + parts[k:]) + filler(r), r))
+            return out
+
+        body = atoms(r.randrange(0, 9), 0, True)
+        hidden, usual = r.random() < 0.2, r.random() < 0.3
+        body += [element("45bd", uint(int(hidden), r), r)] if hidden or r.random() < 0.3 else []
+        body += [element("45db", uint(int(usual), r), r)] if usual or r.random() < 0.3 else []
+        editions.append((element("45b9", b"".join(body), r), [] if hidden else found, usual))
+    seen = [e for e in editions if e[1]]
+    best = next((e[1] for e in seen if e[2]), seen[0][1] if seen else [])
+    want, before = [], -1
+    for at, names in sorted(best, key=lambda c: c[0]):
+        if at != before:
+            want.append(" ".join(["chapter", str(at), *names]) + "\n")
+        before = at
+    return element("1043a770", b"".join(e[0] for e in editions) + filler(r), r), "".join(want)
 
 
 def make(seed):
@@ -161,6 +221,15 @@ def make(seed):
 
     # the whole; places are counted from the first element of the segment
     front = filler(r) + element("1549a966", b"".join(info), r) + element("1654ae6b", entries, r) + filler(r)
+    # chapters stand in front of the packets, or behind them, and then the front says where
+    c = random.Random(f"chapters {seed}")
+    marks, shown = chapters(c) if c.random() < 0.8 else (b"", "")
+    behind = marks and c.random() < 0.4
+    if behind:
+        pointer = lambda at: b"\x11\x4d\x9b\x74\x95\x4d\xbb\x92\x53\xab\x84\x10\x43\xa7\x70\x53\xac\x88" + at.to_bytes(8, "big")
+        front += pointer(0)
+    else:
+        front += marks
     data = b""
     cues = b""
     for body, time, key, unknown in clusters:
@@ -170,9 +239,12 @@ def make(seed):
         data += element("1f43b675", body, r, unknown)
     if r.random() < 0.5:
         data += element("1c53bb6b", cues, r) + element("1254c367", b"", r)
+    if behind:
+        front = front[:-8] + (len(front) + len(data)).to_bytes(8, "big")
+        data += marks
     head = element("4286", b"\1", r) + element("4282", r.choice([b"matroska", b"webm"]), r) + element("4287", b"\4", r) + element("4285", b"\2", r)
     whole = element("1a45dfa3", head, r) + element("18538067", front + data, r, r.random() < 0.3)
-    return whole, "".join("%d %d %d %d %d %d %d\n" % p for p in want)
+    return whole, shown + "".join("%d %d %d %d %d %d %d\n" % p for p in want)
 
 
 def main():
@@ -180,7 +252,7 @@ def main():
     for seed in range(first, last + 1):
         data, want = make(seed)
         open(f"{folder}/{seed}.mkv", "wb").write(data)
-        open(f"{folder}/{seed}.txt", "w").write(want)
+        open(f"{folder}/{seed}.txt", "w", encoding="utf-8", newline="\n").write(want)
 
 
 main()
