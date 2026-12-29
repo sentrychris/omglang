@@ -551,8 +551,8 @@ The desktop speaks 19 languages ([its README](../../tools/lang/README.md),
 
 ## Mail: `tools/mail/`
 
-The [README](../../tools/mail/README.md) lists the parts, and [ADR 55](../adr/0055-mails-are-read-from-the-disk.md) says why they are cut like that.
-Passwords are in [`tools/keys/`](../../tools/keys/README.md) ([ADR 54](../adr/0054-passwords-that-programs-keep.md)).
+The [README](../../tools/mail/README.md) lists the parts, and [ADR 62](../adr/0062-mails-are-read-from-the-disk.md) says why they are cut like that.
+Passwords are in [`tools/keys/`](../../tools/keys/README.md) ([ADR 61](../adr/0061-passwords-that-programs-keep.md)).
 
 - **Never near an account of a person.** `tests/mail/server.py` is a server for tests, Dovecot and Postfix can run on a
   machine without being installed. What is said about Google, Apple and others in `guess.omg` comes from their help pages:
