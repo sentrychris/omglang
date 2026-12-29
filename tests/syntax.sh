@@ -763,6 +763,21 @@ names "a builtin that is not called" 'try { emit 1 / 0 } except e {\n    raise\n
 UndefinedIdentError: exit (it is called with parentheses: exit()) on line 5 in FILE
   5:1 | exit
       | ^^^^"
+# The same in procs above the import, and below one that stands behind a call; not where the name
+# means something else.
+names "of a module that is imported further down" 'proc f() { return m.sum(1, 2) }\nproc g(m) { return m.nope(1, 2) }\nif false { emit m.nope }\nemit length([])\nimport "std/list" as m\nproc h() { return m.sum(1, 2, 3) + m.smu([1]) }\nproc i() { alloc m := {x: 1}\n return m.x }\n' \
+"SyntaxError: function 'm.sum' expects 1 argument, got 2 on line 1 in FILE
+  1:21 | proc f() { return m.sum(1, 2) }
+       |                     ^^^
+UndefinedIdentError: m.nope on line 3 in FILE
+  3:19 | if false { emit m.nope }
+       |                   ^^^^
+SyntaxError: function 'm.sum' expects 1 argument, got 3 on line 6 in FILE
+  6:21 | proc h() { return m.sum(1, 2, 3) + m.smu([1]) }
+       |                     ^^^
+UndefinedIdentError: m.smu (did you mean 'm.sum'?) on line 6 in FILE
+  6:38 | proc h() { return m.sum(1, 2, 3) + m.smu([1]) }
+       |                                      ^^^"
 
 # What was probably meant: what is said about each name in a program of its own line.
 cat > "$TMPDIR_TEST/meant_names.omg" <<'EOF'

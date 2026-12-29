@@ -4236,9 +4236,33 @@ proc cc_names_there(): [Dict] {
 }
 
 # `alias.name`, where the file imports a module by that alias and never gives it another value.
-proc cc_check_member(node: List) {
-    if cc_is_of_module(node) == false or cc_module_has(node) or cc_names_can_come() { return none }
-    append(cc_unknown, [node[2], "MEMBER", cc_current_file, node[3], cc_static_imports[node[1][1]][3], node[1][1], cc_tree])
+# `got` says how many arguments a call of it has, or is -1. In a proc above the import it cannot be
+# asked before that has been compiled, see compile_import().
+proc cc_check_member(node: List, got: Int) {
+    if cc_is_of_module(node) {
+        cc_ask_member(node, got, cc_current_line)
+    } elif node[0] == "dot" and node[1][0] == "id" and cc_is_hidden(node[1][1]) == false {
+        cc_note_above(node, got, cc_current_line)
+    }
+}
+
+alloc cc_above_import := {}    # {alias: [[node, how many arguments, place]]}
+
+proc cc_note_above(node: List, got: Int, place: Int) {
+    alloc alias: String := node[1][1]
+    if has_key(cc_safe_aliases, alias) == false or has_key(cc_static_imports, alias) { return none }
+    if has_key(cc_above_import, alias) == false { cc_above_import[alias] := [] }
+    append(cc_above_import[alias], [node, got, place])
+}
+
+proc cc_ask_member(node: List, got: Int, place: Int) {
+    alloc alias: String := node[1][1]
+    alloc [prefix, procs, _, names] := cc_static_imports[alias]
+    if has_key(names, node[2]) == false {
+        if cc_names_can_come() == false { append(cc_unknown, [node[2], "MEMBER", cc_current_file, node[3], names, alias, cc_tree]) }
+    } elif got >= 0 and has_key(procs, node[2]) and cc_takes_or_unknown(prefix + node[2], got) == false {
+        cc_note_count(alias + "." + node[2], cc_expected(prefix + node[2]), got, place)
+    }
 }
 
 # The names in types: those of types and of classes. Not all of them are tested while the program
@@ -4261,7 +4285,7 @@ proc cc_check_class_name(node: List) {
     cc_current_line := cc_node_line(node)
     if node[0] == "id" and cc_in_function_scope(node[1]) == false and cc_lookup_comp_var(node[1]) == false { cc_check_declared(node[1], "TYPE") }
     if node[0] == "dot" {
-        cc_check_member(node)
+        cc_check_member(node, -1)
         cc_check_class_name(node[1])
     }
     cc_current_line := outer
@@ -7440,7 +7464,11 @@ proc cc_compile_or_absent(node: List): Int {
     cc_current_line := cc_node_line(node)
     cc_emit(["BUILTIN", cc_asks and node[0] == "index" ? ["_omg_has", 2, "has"] : ["_omg_has", 2]])
     alloc absent := cc_placeholder("JUMP_IF_FALSE")
-    compile_expr([node[0], base, node[0] == "dot" ? node[2] : key, cc_node_line(node)])
+    if node[0] == "dot" {
+        # Not as an expression: a module further down need not have the name.
+        compile_expr(base)
+        cc_emit(["ATTR", node[2]])
+    } else { compile_expr(["index", base, key, cc_node_line(node)]) }
     # An object with `__getitem__` is asked once: its KeyError says that nothing is there.
     if cc_asks and node[0] == "index" and cc_code[-1][0] == "INDEX" { cc_code[length(cc_code) - 1] := ["INDEX", "absent"] }
     return absent
@@ -7448,9 +7476,12 @@ proc cc_compile_or_absent(node: List): Int {
 
 # `name.member`, where name is an import: whether it has the member is known already.
 proc cc_is_of_module(node: List): Bool {
-    if node[0] != "dot" or node[1][0] != "id" or has_key(cc_static_imports, node[1][1]) == false { return false }
-    alloc name := node[1][1]
-    return cc_in_function_scope(name) == false and cc_enclosing_nested_key(name) == false and cc_lookup_comp_var(name) == false and cc_later_name(name) == false
+    return node[0] == "dot" and node[1][0] == "id" and has_key(cc_static_imports, node[1][1]) and cc_is_hidden(node[1][1]) == false
+}
+
+# Is this name something else here than the one of the top level?
+proc cc_is_hidden(name: String): Bool {
+    return cc_in_function_scope(name) or cc_enclosing_nested_key(name) != false or cc_lookup_comp_var(name) != false or cc_later_name(name) != false
 }
 
 proc cc_can_come_twice(node: List): Bool {
@@ -7898,7 +7929,7 @@ proc compile_node(node: List): Bool {
         return cc_compile_slice_step(node)
     }
     if kind == "dot" {
-        cc_check_member(node)
+        cc_check_member(node, -1)
         compile_expr(node[1])
         cc_emit(["ATTR", node[2]])
         return false
@@ -7986,7 +8017,7 @@ proc compile_node(node: List): Bool {
         # needs no value of its own.
         alloc is_method := callee[0] == "dot"
         if is_method {
-            cc_check_member(callee)
+            cc_check_member(callee, length(args))
             compile_expr(callee[1])
         } else {
             compile_expr(callee)
@@ -9236,8 +9267,7 @@ proc cc_build_export_dicts(exports: [[String]]): [Dict] {
 proc cc_resolve_static_import_call(callee: List, argc: Int): Bool | String {
     alloc mangled := cc_static_member(callee)
     if mangled == false or has_key(cc_static_imports[callee[1][1]][1], callee[2]) == false { return false }
-    if cc_lookup_proc_arity(mangled) == -1 { return false }
-    return cc_is_wrong_count(callee[1][1] + "." + callee[2], mangled, argc) ? false : mangled
+    return cc_lookup_proc_arity(mangled) != -1 and cc_takes(mangled, argc) ? mangled : false
 }
 
 # If the expression is `alias.member` and `alias` can only be a file that is imported at the
@@ -9563,7 +9593,9 @@ proc compile_import(path: String, alias: String, line: Int) {
     cc_declare_local(alias)
     cc_emit(["STORE_LOCAL", cc_resolve_store(alias)])
     if length(cc_local_scopes) == 1 and has_key(cc_safe_aliases, alias) {
+        alloc above: [List] := has_key(cc_above_import, alias) ? cc_above_import[alias] : []
         cc_static_imports[alias] := [prefix, func_exports, cc_safe_aliases[alias], cached[3]]
+        for [node, got, place] in above { cc_ask_member(node, got, place) }
     }
 }
 
@@ -9762,6 +9794,7 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
     alloc saved_scopes := cc_local_scopes
     alloc saved_static_imports := cc_static_imports
     alloc saved_safe_aliases := cc_safe_aliases
+    alloc saved_above := cc_above_import
     alloc saved_nested := cc_nested_procs
     alloc saved_later := cc_later_decls
     alloc saved_own := cc_own_names
@@ -9792,6 +9825,7 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
     cc_local_scopes := [{}]
     cc_static_imports := {}
     cc_safe_aliases := cc_find_safe_import_aliases(ast)
+    cc_above_import := {}
     cc_nested_procs := []
     cc_later_decls := []
     cc_own_names := []
@@ -9854,6 +9888,7 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
     cc_own_names := saved_own
     cc_nested_procs := saved_nested
     cc_safe_aliases := saved_safe_aliases
+    cc_above_import := saved_above
     cc_static_imports := saved_static_imports
     cc_local_scopes := saved_scopes
     cc_current_prefix := saved_prefix
@@ -12973,6 +13008,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     cc_add_names(cc_program_names, dict_keys(top_scope))
     cc_add_names(cc_program_names, dict_keys(cc_file_top_names))
     cc_static_imports := {}
+    cc_above_import := {}
     if length(known_globals) == 0 and file != "<repl>" {
         cc_safe_aliases := cc_find_safe_import_aliases(ast)
     } else {
@@ -14118,6 +14154,8 @@ proc chk_expr(node: List): Bool {
                 if has_key(info[3], member) == false {
                     chk_no_export(alias, member, info[3], line)
                 }
+            } elif chk_noting and chk_in_function_scope(alias) == false and has_key(chk_left_out_names, alias) == false {
+                cc_note_above(node, -1, line)
             }
             return false
         }
@@ -14233,6 +14271,8 @@ proc chk_expr(node: List): Bool {
                     if has_key(info[1], member) { chk_proc_count(alias + "." + member, info[0] + member, args, line) }
                     cc_note_object_made(alias + "." + member, cc_class_named(callee), args, line)
                 }
+            } elif chk_noting and chk_in_function_scope(alias) == false and has_key(chk_left_out_names, alias) == false {
+                cc_note_above(callee, n, line)
             }
             return false
         }
