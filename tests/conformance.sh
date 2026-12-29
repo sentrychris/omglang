@@ -137,7 +137,7 @@ case "$out" in
     *" 0 wrong") pass "each error is where it is marked ($out)" ;;
     *) fail "each error is where it is marked" "$(head -n 40 <<< "$out")" ;;
 esac
-=======
+
 # === In a coroutine ===================================================
 # Each program once more, as the body of a proc: called as it is, and in a coroutine
 # that stands still at the start of every proc and block (inside.awk). What it has on
@@ -152,6 +152,8 @@ INSIDE_WAYS="run vm aot_c js"
 command -v node >/dev/null 2>&1 || INSIDE_WAYS="${INSIDE_WAYS% js}"
 inside_a_coroutine() {
     local name way
+    # In a task co_rest() is an error.
+    if grep -q '^import "std/tasks"' "$1"; then return; fi
     CONF_DIR="$TMPDIR_TEST" name="$(basename "$1" .omg)"
     ln -s "$REPO_ROOT/tests/conformance/modules" "$CONF_DIR/modules" 2>/dev/null
     [ -e "$CONF_DIR/modules/util.omg" ] || cp -r tests/conformance/modules "$CONF_DIR/"
