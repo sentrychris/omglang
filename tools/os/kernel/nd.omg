@@ -431,12 +431,8 @@ proc r6_set(a, rank, until, from) {
     }
     alloc new := e == 0
     if new {
-        e := r6_table
-        alloc end := e + R6_MAX * R6_SIZE
-        loop e < end and __peek64(e + R6_UNTIL) != 0 {
-            e += R6_SIZE
-        }
-        if e == end {
+        e := r6_place()
+        if e == 0 {
             return 0
         }
         __memset(e, 0, R6_SIZE)
@@ -447,6 +443,25 @@ proc r6_set(a, rank, until, from) {
     __poke64(e + R6_FROM, from)
     if new { tell_found6(rt6_of_router(e), RTM_ROUTE) }
     return 0
+}
+
+# A place for one more: a free one, that of a router whose time is over, or else that of one
+# that does not answer. Or a few packets from routers that do not exist would be enough, and
+# the one that does would never get in.
+proc r6_place() {
+    alloc silent := 0
+    alloc e := r6_table
+    alloc end := e + R6_MAX * R6_SIZE
+    loop e < end {
+        if __peek64(e + R6_UNTIL) != 0 and __peek64(e + R6_UNTIL) <= net_life() { r6_drop(e) }
+        if __peek64(e + R6_UNTIL) == 0 {
+            return e
+        }
+        if __peek64(e + R6_FROM) == FROM_ROUTER and pit_ticks < __peek64(e + R6_DEAD) { silent := e }
+        e += R6_SIZE
+    }
+    if silent != 0 { r6_drop(silent) }
+    return silent
 }
 
 proc r6_drop(e) {
@@ -562,7 +577,8 @@ proc nd_on_router(h, p, len) {
         if kind == 25 and size >= 24 {
             alloc i := o + 8
             loop i + 16 <= o + size {
-                ip6_dns_set(i, nd_until(get_be32(o + 4)))
+                # Only what the file says is for ever, and stays in another network.
+                ip6_dns_set(i, min2(nd_until(get_be32(o + 4)), ND_FOREVER - 1))
                 i += 16
             }
         }
@@ -619,6 +635,7 @@ proc nd_on_network(o) {
 alloc DNS6_MAX          := 4
 alloc ip6_dns           := 0               # their addresses, 16 bytes each
 alloc ip6_dns_until     := 0
+alloc ip6_dns_heard     := 0               # and when they were named last
 alloc ip6_dns_count     := 0
 
 proc ip6_dns_set(a, until) {
@@ -632,14 +649,40 @@ proc ip6_dns_set(a, until) {
         }
         return 0
     }
-    if i == DNS6_MAX or addr_is_none(a) or addr_is_v4(a) or __peek8(a) == 0xFF {
+    if addr_is_none(a) or addr_is_v4(a) or __peek8(a) == 0xFF {
         return 0
+    }
+    if i == DNS6_MAX {
+        # Routers name theirs again and again. The one that nobody has named for the longest
+        # time has to go, or four that do not exist would keep out those that do.
+        i := ip6_dns_oldest()
+        if i < 0 {
+            return 0
+        }
+        ip6_dns_drop(i)
+        i := ip6_dns_count
     }
     if i == ip6_dns_count {
         addr_copy(ip6_dns + i * 16, a)
         ip6_dns_count += 1
     }
+    __poke64(ip6_dns_heard + i * 8, pit_ticks)
     return __poke64(ip6_dns_until + i * 8, until)
+}
+
+# Of those that the file does not name. -1: all have been named just now.
+proc ip6_dns_oldest() {
+    alloc oldest := -1
+    alloc when := pit_ticks
+    alloc i := 0
+    loop i < ip6_dns_count {
+        if __peek64(ip6_dns_heard + i * 8) < when and __peek64(ip6_dns_until + i * 8) != ND_FOREVER {
+            oldest := i
+            when := __peek64(ip6_dns_heard + i * 8)
+        }
+        i += 1
+    }
+    return oldest
 }
 
 proc ip6_dns_drop(i) {
@@ -647,6 +690,7 @@ proc ip6_dns_drop(i) {
     loop i < ip6_dns_count {
         addr_copy(ip6_dns + i * 16, ip6_dns + i * 16 + 16)
         __poke64(ip6_dns_until + i * 8, __peek64(ip6_dns_until + i * 8 + 8))
+        __poke64(ip6_dns_heard + i * 8, __peek64(ip6_dns_heard + i * 8 + 8))
         i += 1
     }
     return 0
@@ -1325,6 +1369,7 @@ proc nd_init() {
     nd_group := m + 64
     ip6_dns := m + 96                       # DNS6_MAX addresses and then times
     ip6_dns_until := m + 160
+    ip6_dns_heard := m + 192
     alloc i := 0
     loop i < 3 {
         put_be16(m + i * 16, 0xFF02)
