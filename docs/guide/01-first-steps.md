@@ -181,9 +181,21 @@ On Windows it is `hello.exe`, and you can make that one on Linux too:
 
 ## An editor
 
-For VS Code there is an extension with colours, completion and errors while you type: it is
-in [`vscode/`](../../vscode/README.md), with how to install it. In any other editor, choose
-the colours of Python for `.omg` files to begin with.
+Colours, completion, and mistakes that show while you type make a language much easier to
+learn. For **VS Code** there is an extension: take `omg-language-support-….vsix` from the
+[releases](https://github.com/sentrychris/omglang/releases), and then
+
+<!-- omg: not tested -->
+```sh
+code --install-extension omg-language-support-0.3.0.vsix
+```
+
+with the number that yours has, or in VS Code: Extensions, `…`, Install from VSIX.
+[Its page](../../vscode/README.md) shows what it can do; Ctrl+F5 runs the file that is open.
+
+For **Neovim**, **Emacs**, **Vim**, **Helix** and others that know language servers there is
+`omg-lsp`, [with the few lines that each of them needs](../../tools/lsp/README.md#editors).
+In any other editor, choose the colours of Python for `.omg` files to begin with.
 
 `omg --fmt FILE` tidies up a file: indentation, blanks and line ends.
 
