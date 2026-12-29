@@ -33,7 +33,9 @@
 #     [3] x          what the class keeps: an array's items, a
 #                    function's code, a date's time
 #     [4] flags      1: props holds lists; 2: frozen; 4: every property
-#                    is hidden from for-in; 8: not extensible
+#                    is hidden from for-in; 8: not extensible;
+#                    16: HOST_WATCH hears of changes; 32: sealed (no
+#                    property can be deleted)
 #     [5] hidden     a dict of the keys for-in does not see, or false
 #     [6] count      arrays only: how many items of [3] are in use (OMG
 #                    lists cannot shrink)
@@ -480,33 +482,126 @@ proc num_key(f) {
     return num_to_str(f)
 }
 
-proc is_space_byte(c) {
-    return c == 32 or (c >= 9 and c <= 13) or c == 160
+# How many bytes of b, which is UTF-8, the white space at i takes; 0 if there is
+# something else. White space is what the language takes for it, with the lines
+# and spaces of Unicode.
+proc space_at(b, i) {
+    alloc n := length(b)
+    if i < 0 or i >= n {
+        return 0
+    }
+    alloc c := b[i]
+    if c == 32 or (c >= 9 and c <= 13) {
+        return 1
+    }
+    if c < 194 or i + 1 >= n {
+        return 0
+    }
+    if c == 194 {
+        return b[i + 1] == 160 ? 2 : 0
+    }
+    if i + 2 >= n {
+        return 0
+    }
+    alloc rest := (b[i + 1] << 8) | b[i + 2]
+    if c == 226 {
+        return (rest >= 0x8080 and rest <= 0x808A) or rest == 0x80A8 or rest == 0x80A9 or rest == 0x80AF or rest == 0x819F ? 3 : 0
+    }
+    return (c == 239 and rest == 0xBBBF) or (c == 225 and rest == 0x9A80) or (c == 227 and rest == 0x8080) ? 3 : 0
+}
+
+# Where the white space at the beginning of b ends.
+proc after_space(b) {
+    alloc i := 0
+    alloc k := space_at(b, 0)
+    loop k > 0 {
+        i += k
+        k := space_at(b, i)
+    }
+    return i
+}
+
+proc digit_of(c) {
+    if c >= 48 and c <= 57 {
+        return c - 48
+    }
+    alloc l := c | 32
+    if l >= 97 and l <= 122 {
+        return l - 87
+    }
+    return 99
+}
+
+# The whole number that the digits b[i:to] make in this radix, as the float next
+# to it. Outside of 10 and the powers of two other engines take some digits at a
+# time and round after each part; it is the same here.
+proc digits_to_num(b, i, to, radix) {
+    if radix == 10 {
+        alloc text := bytes_to_string(b[i:to])
+        return to - i < 16 ? int(text) * 1.0 : float(text)
+    }
+    if (radix & (radix - 1)) == 0 {
+        alloc bits := 1
+        loop (1 << bits) < radix {
+            bits += 1
+        }
+        # The first 57 bits and more, and in the last bit whether anything comes
+        # after them: that is enough to round once.
+        alloc top := 0
+        loop i < to and top < 144115188075855872 {
+            top := (top << bits) | digit_of(b[i])
+            i += 1
+        }
+        alloc more := (to - i) * bits
+        loop i < to {
+            if b[i] != 48 {
+                top := top | 1
+                break
+            }
+            i += 1
+        }
+        return more > 1100 ? (top == 0 ? 0.0 : INF) : ldexp(top * 1.0, more)
+    }
+    loop i < to and b[i] == 48 {
+        i += 1
+    }
+    alloc v := 0.0
+    loop i < to {
+        alloc part := 0
+        alloc times := 1
+        loop i < to and times * radix <= 119304647 {
+            part := part * radix + digit_of(b[i])
+            times := times * radix
+            i += 1
+        }
+        v := v * times + part
+    }
+    return v
+}
+
+# x times 2 to the power n, n being 0 or more.
+proc ldexp(x, n) {
+    loop n >= 60 {
+        x := x * 1152921504606846976.0
+        n -= 60
+    }
+    return x * (1 << n)
 }
 
 # What a string is as a number; NaN when it is none.
 proc str_to_num(s) {
     alloc b := string_bytes(s)
     alloc n := length(b)
-    alloc i := 0
-    loop i < n {
-        alloc c := b[i]
-        if c == 32 or (c >= 9 and c <= 13) {
-            i := i + 1
-        } elif c == 194 and i + 1 < n and b[i + 1] == 160 {
-            i := i + 2
-        } elif c == 239 and i + 2 < n and b[i + 1] == 187 and b[i + 2] == 191 {
-            i := i + 3
-        } else {
-            break
-        }
-    }
+    alloc i := after_space(b)
     loop n > i {
-        alloc c2 := b[n - 1]
-        if c2 == 32 or (c2 >= 9 and c2 <= 13) {
-            n := n - 1
-        } elif c2 == 160 and n - 2 >= i and b[n - 2] == 194 {
-            n := n - 2
+        if space_at(b, n - 1) == 1 {
+            n -= 1
+        } elif b[n - 1] < 128 {
+            break
+        } elif space_at(b, n - 2) == 2 {
+            n -= 2
+        } elif space_at(b, n - 3) == 3 {
+            n -= 3
         } else {
             break
         }
@@ -545,26 +640,17 @@ proc str_to_num(s) {
             base := 2
         }
         if base > 0 {
-            alloc v := 0.0
             alloc j := i + 2
             if j >= n {
                 return NAN
             }
             loop j < n {
-                alloc d := b[j]
-                alloc h := -1
-                if d >= 48 and d <= 57 {
-                    h := d - 48
-                } elif (d | 32) >= 97 and (d | 32) <= 102 {
-                    h := (d | 32) - 87
-                }
-                if h < 0 or h >= base {
+                if digit_of(b[j]) >= base {
                     return NAN
                 }
-                v := v * base + h
-                j := j + 1
+                j += 1
             }
-            return v
+            return digits_to_num(b, i + 2, n, base)
         }
     }
     # digits [. digits] [e [+-] digits]
@@ -1429,12 +1515,15 @@ proc put_r(h, k, v, recv) {
                 if n < 0.0 or n > 4294967295.0 or n != floor_f(n) {
                     throw_range("Invalid array length")
                 }
+                if (fl & 2) != 0 or (fl & 32) != 0 and n < o[6] {
+                    return false
+                }
                 arr_set_length(o, to_integer(n))
                 return true
             }
             alloc i := index_of_key(k)
             if i >= 0 {
-                if (fl & 2) != 0 {
+                if (fl & 2) != 0 or (fl & 8) != 0 and i >= o[6] {
                     return false
                 }
                 arr_set(o, i, v)
@@ -1455,6 +1544,8 @@ proc put_r(h, k, v, recv) {
             return false
         } elif c == 2 and is_proxied(o) {
             return proxy_set(o, k, v, recv)
+        } elif c == 6 and has_own(h, k) {
+            return false                   # a letter of a string, or its length
         } elif c == 2 and (k == "name" or k == "length") {
             return false
         }
@@ -1696,7 +1787,7 @@ proc delete_prop(h, k) {
     if is_proxy(o) {
         return proxy_delete(o, k)
     }
-    if (o[4] & 2) != 0 {
+    if (o[4] & 34) != 0 {
         return not has_own(h, k)
     }
     if (o[4] & 1) != 0 and has_key(p, k) and type_of(p[k]) == 5 and length(p[k]) == 4 and p[k][3] == false {
@@ -2412,27 +2503,31 @@ proc proxy_keys(o, all) {
         return own_keys(x[0], all)
     }
     alloc out := []
-    for kv in array_like_list(call(t, x[1], [x[0]])) {
-        if type_of(kv) == 4 and (all or is_open(o, kv)) {
-            append(out, kv)
+    alloc said := array_like_list(call(t, x[1], [x[0]]))
+    # Of what the proxy names, for-in and its like see what is there and not
+    # hidden, as the proxy describes it or as it is.
+    alloc tells := all ? false : trap_of(o, "getOwnPropertyDescriptor")
+    alloc seen := {}
+    if not all and tells == false {
+        for k in own_keys(x[0], false) {
+            seen[k] := 1
         }
     }
+    for kv in said {
+        if type_of(kv) != 4 {
+            continue
+        }
+        if tells != false {
+            alloc d := call(tells, x[1], [x[0], kv])
+            if type_of(d) != 2 or d == 0 or not to_bool(get_r(d, "enumerable", d)) {
+                continue
+            }
+        } elif not all and not has_key(seen, kv) {
+            continue
+        }
+        append(out, kv)
+    }
     return out
-}
-
-# Does a loop over the proxy o come to this key?
-proc is_open(o, k) {
-    alloc x := proxied(o)
-    alloc t := trap_of(o, "getOwnPropertyDescriptor")
-    if t != false {
-        alloc about := call(t, x[1], [x[0], k])
-        return is_obj(about) and to_bool(get(about, "enumerable"))
-    }
-    if is_proxy(H[x[0]]) {
-        return is_open(H[x[0]], k)
-    }
-    alloc hid := H[x[0]][5]
-    return has_own(x[0], k) and not (hid != false and has_key(hid, k) and hid[k] == 1) and (H[x[0]][0] == 0 or index_of_key(k) >= 0 or has_key(H[x[0]][2], k))
 }
 
 # v, or what it is a proxy of in the end.
@@ -3278,12 +3373,13 @@ proc pow_f(a, b) {
         return NAN
     }
     if a == 0.0 and b < 0.0 {
-        return INF
+        # -0 to the power -3 is below 0
+        return is_neg_zero(a) and b == floor_f(b) and floor_f(b / 2.0) * 2.0 != b ? NEG_INF : INF
     }
     if b == 2.0 {
         return a * a
     }
-    if a < 0.0 and b != floor_f(b) {
+    if a < 0.0 and a != NEG_INF and b != floor_f(b) {
         return NAN
     }
     alloc r := NAN
@@ -3590,11 +3686,21 @@ proc iter_leave(it) {
     }
     it[3] := true
     if it[0] == 6 {
-        iter_close(it[1])
-        return U
+        alloc inner := it[1]
+        if inner[0] == 2 and is_nullish(get_r(inner[1], "return", inner[1])) or inner[0] != 2 and inner[0] != 5 {
+            return false
+        }
+        iter_close(inner)
+        alloc p := PROMISE_NEW()
+        PROMISE_THEN(U, sync_value, [p, true, inner])
+        return p
     }
     alloc back := get_r(it[1], "return", it[1])
-    return is_nullish(back) ? U : call(back, it[1], [])
+    if is_nullish(back) {
+        return U
+    }
+    alloc said := call(back, it[1], [])
+    return type_of(said) == 0 ? false : said
 }
 
 # Call fn for iterator `it`, which is left when that fails.
@@ -3772,10 +3878,16 @@ proc iter_step(it) {
     }
     if k == 3 {
         alloc i3 := it[2]
-        if i3 < length(it[1]) {
-            it[2] := i3 + 1
-            return it[1][i3]
+        loop i3 < length(it[1]) {
+            alloc key := it[1][i3]
+            i3 += 1
+            # What was deleted since the loop began is passed over.
+            if it[3] == 0 or has_prop(it[3], key) {
+                it[2] := i3
+                return key
+            }
         }
+        it[2] := i3
         return DONE
     }
     if k == 1 {
@@ -4282,7 +4394,9 @@ proc copy_props(target, src, except_keys) {
     if t == 4 {
         alloc i := 0
         loop i < length(src) {
-            define(target, "" + i, src[i])
+            if length(except_keys) == 0 or not ("" + i in except_keys) {
+                define(target, "" + i, src[i])
+            }
             i := i + 1
         }
         return true
@@ -4308,7 +4422,7 @@ proc copy_props(target, src, except_keys) {
     if length(p) > 0 {
         for k2, v in p {
             if length(k2) > 2 and k2[0] == "@" and k2[1] == "@" {
-                if type_of(v) != 5 {
+                if type_of(v) != 5 and (skip == false or not has_key(skip, k2)) {
                     H[target][2][k2] := v
                 }
             }
@@ -4355,7 +4469,8 @@ proc delete_elem(o, key) {
         if is_nullish(o) {
             throw_type("Cannot convert undefined or null to object")
         }
-        return true
+        # the letters of a string, and its length, stay
+        return type_of(o) != 4 or not has_own(to_object(o), to_key(key))
     }
     return delete_prop(o, to_key(key))
 }
@@ -4841,7 +4956,7 @@ proc exec(base) {
                                     done := false
                                     if type_of(b) == 3 and type_of(a) == 2 and a != 0 {
                                         o := H[a]
-                                        if o[0] == 1 and b >= 0.0 and b < 4294967295.0 and (o[4] & 2) == 0 {
+                                        if o[0] == 1 and b >= 0.0 and b < 4294967295.0 and (o[4] & 10) == 0 {
                                             i := int(b)
                                             if i == b {
                                                 if i < o[6] {
@@ -5008,7 +5123,7 @@ proc exec(base) {
                                 sp := sp - 1
                                 a := S[sp - 1]
                                 b := S[sp]
-                                if type_of(a) == 3 and type_of(b) == 3 and a >= 0.0 and b > 0.0 and b < 9000000000000000.0 and a < 9000000000000000.0 {
+                                if type_of(a) == 3 and type_of(b) == 3 and a > 0.0 and b > 0.0 and b < 9000000000000000.0 and a < 9000000000000000.0 {
                                     S[sp - 1] := a % b
                                 } else {
                                     SP := sp
@@ -5578,7 +5693,8 @@ proc exec(base) {
                                 } else {
                                     # 83 FORIN       [o] -> [iterator over its keys]
                                     SP := sp
-                                    S[sp - 1] := [3, enum_keys(S[sp - 1]), 0]
+                                    a := S[sp - 1]
+                                    S[sp - 1] := [3, enum_keys(a), 0, type_of(a) == 2 and a != 0 and H[a][0] < 30 ? a : 0]
                                     pc := pc + 1
                                 }
                             }
@@ -5623,10 +5739,16 @@ proc exec(base) {
                                     }
                                 } else {
                                     if op < 88 {
-                                        # 87 OBJREST k   [o] -> [o rest], rest being o less the keys K[k]
+                                        # 87 OBJREST k   [o] -> [o rest], rest being o less the keys K[k][0]
+                                        #                and those in the registers K[k][1]
                                         SP := sp
                                         a := new_obj(0, OBJECT_PROTO)
-                                        copy_props(a, S[sp - 1], K[code[pc + 1]])
+                                        e := K[code[pc + 1]]
+                                        r := e[0]
+                                        if length(e[1]) > 0 {
+                                            r := r + [to_key(R[i]) for i in e[1]]
+                                        }
+                                        copy_props(a, S[sp - 1], r)
                                         S[sp] := a
                                         sp := sp + 1
                                         pc := pc + 2
@@ -6053,8 +6175,8 @@ proc exec(base) {
                                                         pc := pc + 3
                                                     }
                                                 } else {
-                                                    # 141 ACLOSE r m     [] -> [what return() of the iterator gave]; m is 1
-                                                    # when an error is why
+                                                    # 141 ACLOSE r m     [] -> [what is to be waited for, or undefined]; m is
+                                                    # 1 when an error is why
                                                     if code[pc + 2] == 0 {
                                                         f[13] := f[13] - 1
                                                     }
@@ -6771,7 +6893,7 @@ proc exports() {
         new_target: new_target, native_fn: native_fn, nan: nan, inf: inf, is_obj: is_obj,
         is_nullish: is_nullish, is_callable: is_callable, is_array: is_array,
         class_of: class_of, num_to_str: num_to_str, num_key: num_key,
-        is_space_byte: is_space_byte, str_to_num: str_to_num, typeof_str: typeof_str,
+        after_space: after_space, digit_of: digit_of, digits_to_num: digits_to_num, str_to_num: str_to_num, typeof_str: typeof_str,
         to_bool: to_bool, to_num: to_num, to_str: to_str, to_key: to_key,
         to_integer: to_integer, wrap32: wrap32, to_int32: to_int32, to_uint32: to_uint32,
         floor_f: floor_f, trunc_f: trunc_f, rel_index: rel_index, line_of: line_of,
