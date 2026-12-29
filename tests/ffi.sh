@@ -1595,9 +1595,8 @@ alloc task := co_make(proc() {
 emit [co_run(task), co_value(task)]
 emit [co_run(task, "went on"), co_value(task)]
 EOF
+        # ("run" interprets where there is no machine code)
         for ffi_way in run "$(omg_default_target)" c; do
-            # (where there is no machine code, "run" interprets)
-            [ "$ffi_way $(omg_default_target)" != "run c" ] || continue
             ffi_co() { "$OMG_NATIVE" "$TMPDIR_TEST/ffi_coroutines.omg" "$FFI_CBLIB_PATH"; }
             if [ "$ffi_way" != run ]; then
                 "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_coroutines.omg" "$TMPDIR_TEST/ffi_coroutines_$ffi_way" --target "$ffi_way" >/dev/null 2>&1

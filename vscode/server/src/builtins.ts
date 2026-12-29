@@ -46,7 +46,6 @@ function b(doc: BuiltinDoc): BuiltinDoc {
 }
 
 const NOT_PROMISED = 'For the standard library only: it may change with any version.';
-const ONLY_MACHINE_CODE = 'In machine code only so far: a RuntimeError in programs built through C, in JavaScript and with `--vm`.';
 
 export const BUILTINS: readonly BuiltinDoc[] = [
     // --- Strings and characters ------------------------------------------
@@ -1702,7 +1701,6 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returns: 'The coroutine, which has not begun yet.',
         returnType: 'proc',
         raises: ['TypeError: `work` is no proc or has parameters.'],
-        platform: ONLY_MACHINE_CODE,
         example: 'alloc c := co_make(proc() { co_rest(1) return 2 })\nemit co_run(c)   # → true\nemit co_value(c) # → 1',
         see: ['co_run', 'co_value']
     }),
@@ -1720,7 +1718,6 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returns: 'true when it stands still, false when it has ended.',
         returnType: 'bool',
         raises: ['ValueError: it has ended already. RuntimeError: it runs.'],
-        platform: ONLY_MACHINE_CODE,
         example: 'alloc c := co_make(proc() { return 2 })\nemit co_run(c)   # → false\nemit co_value(c) # → 2',
         see: ['co_make', 'co_fail']
     }),
@@ -1738,7 +1735,6 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returns: 'true when it stands still again, false when it has ended.',
         returnType: 'bool',
         raises: ['ValueError: it has ended already. RuntimeError: it runs.'],
-        platform: ONLY_MACHINE_CODE,
         example: 'alloc c := co_make(proc() { try { co_rest(1) } finally { emit "tidied up" } })\nco_run(c)\nemit co_fail(c, "OwnError: stop") # → false',
         see: ['co_run']
     }),
@@ -1755,7 +1751,6 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returns: 'That value.',
         returnType: 'any',
         raises: ['The error that ended it, each time. RuntimeError: it runs.'],
-        platform: ONLY_MACHINE_CODE,
         example: 'alloc c := co_make(proc() { co_rest("half") return "whole" })\nco_run(c)\nemit co_value(c) # → half',
         see: ['co_run', 'co_rest']
     }),
@@ -1772,7 +1767,6 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returns: 'The value of the next co_run().',
         returnType: 'any',
         raises: ['RuntimeError: not in a coroutine, or in a proc that C or the runtime has called.'],
-        platform: ONLY_MACHINE_CODE,
         example: 'alloc c := co_make(proc() { emit co_rest(1) })\nco_run(c)\nco_run(c, "again") # → again',
         see: ['co_run']
     }),
@@ -1789,7 +1783,6 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returns: 'The value of the next co_run() of the task.',
         returnType: 'any',
         raises: ['RuntimeError: not in a task, or in a proc that C or the runtime has called.'],
-        platform: ONLY_MACHINE_CODE,
         example: 'alloc t := co_make(proc() { emit co_wait(1) }, "owner")\nco_run(t)\nco_run(t, "again") # → again',
         see: ['co_make', 'co_rest']
     }),
