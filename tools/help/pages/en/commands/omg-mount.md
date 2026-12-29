@@ -12,8 +12,8 @@ Shows the files on a disk of Windows, Linux or a Mac. On many they can be change
 files are in `/media`, under the name of the disk, and it says where. `admin umount` with the
 directory ends it.
 
-It reads NTFS, ext4, ext3, ext2, btrfs, XFS, APFS, FAT and exFAT, also on LVM and on disks that BitLocker,
-LUKS or a Mac have encrypted. For those it asks for the password or the recovery key, each time.
+It reads NTFS, ext4, ext3, ext2, btrfs, XFS, APFS, HFS+, FAT and exFAT, also on LVM and on disks that
+BitLocker, LUKS or a Mac have encrypted. For those it asks for the password or the recovery key, each time.
 In the desktop, [Files](../programs/files.md) does all this with sticks and disks by itself.
 
 - `--write`: files can be changed, on a disk with NTFS, also inside of BitLocker, and on one with ext4,
@@ -50,6 +50,10 @@ Linux. It says how many disks are there.
 If a disk of a Mac has several volumes, each is a directory. Some can be encrypted and others not: with an
 empty password you only see the others. The disk inside of a newer Mac (since about 2018) can only be read by
 that Mac.
+
+The backups on a disk of Time Machine are in its directory `Time Machine`, one for each time. Macs also keep
+some older states of their own files. They are in `.snapshots`, which `ls` and the file manager only show when you
+type its name, for example `/media/Macintosh HD/.snapshots`.
 
 ## Examples
 

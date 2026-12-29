@@ -1,9 +1,9 @@
 #!/bin/bash
-# Disks of Linux (ext4, ext3, ext2, btrfs, XFS) and Windows (NTFS, FAT, exFAT, BitLocker), which
-# tools/os/foreign reads.
+# Disks of Linux (ext4, ext3, ext2, btrfs, XFS), Windows (NTFS, FAT, exFAT, BitLocker) and Macs
+# (APFS, HFS+), which tools/os/foreign reads.
 #
 # The disks in tests/foreign/disks were made by the real Linux, ntfs-3g, exfat-fuse and mtools, with
-# tests/foreign/make.sh, and the lists beside them are what those say is on them. BitLocker is
+# tests/foreign/make.sh, and those of Macs by macOS on GitHub, with tests/foreign/mac.sh. The lists beside them are what those say is on them. BitLocker is
 # put around some of them by tests/foreign/lock.omg. Where
 # there is a root and FUSE, omg-mount shows them as ordinary files to the real Linux as well.
 
@@ -13,7 +13,7 @@ require_native_toolchain
 
 cd "$REPO_ROOT"
 
-section "Disks of Linux and Windows (tools/os/foreign)"
+section "Disks of Linux, Windows and Macs (tools/os/foreign)"
 
 FG_W="$TMPDIR_TEST/foreign"
 mkdir -p "$FG_W"
@@ -42,6 +42,12 @@ fg_what() {
         xfs) echo "an XFS as Linux makes it today" ;;
         xfs-crash) echo "an XFS after a crash, with changes that are only in its log" ;;
         xfs-old) echo "the same of the kind from before 2014, without checksums" ;;
+        apfs) echo "an APFS as macOS makes it today" ;;
+        apfs-exact) echo "an APFS with larger blocks, where large and small letters are different" ;;
+        apfs-crash) echo "an APFS after a crash" ;;
+        hfs) echo "an HFS+ as Macs had it before 2017" ;;
+        hfsx) echo "an HFS+ with small blocks, where large and small letters are different" ;;
+        hfs-crash) echo "an HFS+ after a crash, with changes that are only in its journal" ;;
         ntfs) echo "an NTFS" ;;
         asleep) echo "an NTFS with clusters of 512 bytes, whose Windows is asleep" ;;
         fat12) echo "a floppy disk with FAT12" ;;
@@ -51,7 +57,7 @@ fg_what() {
         exfat-4k) echo "an exFAT on a disk with sectors of 4096 bytes" ;;
     esac
 }
-FG_ALL="ext4 inline ext2 crash clusters btrfs btrfs-old btrfs-crash xfs xfs-crash xfs-old ntfs asleep fat12 fat16 fat32 exfat exfat-4k"
+FG_ALL="ext4 inline ext2 crash clusters btrfs btrfs-old btrfs-crash xfs xfs-crash xfs-old apfs apfs-exact apfs-crash hfs hfsx hfs-crash ntfs asleep fat12 fat16 fat32 exfat exfat-4k"
 for fg_name in $FG_ALL; do
     gzip -dc "$FG_DISKS/$fg_name.img.gz" > "$FG_W/$fg_name.img"
     "$FG_W/test" list "$FG_W/$fg_name.img" 2>&1 | tr -d '\r' > "$FG_W/$fg_name.got" &
@@ -143,6 +149,50 @@ the first that is needed: [Linux was not shut down, and its journal ends in the 
 records: true
 with more in it than there is: [Linux was not shut down, and its journal is damaged. Its latest changes are missing here.]" \
     "$("$FG_W/test" xfs "$FG_W/xfs.img" "$FG_W/xfs-crash.img" 2>&1 | tr -d '\r')"
+assert_eq "what is wrong or strange on an APFS" "as it is: nothing
+on two disks: not supported: this is a Fusion drive, whose files are on two disks
+something new: not supported: this APFS is of a kind that is not known here (0x1002)
+the first version: not supported: this APFS is of a kind that is not known here (0x0)
+too large: damaged: none of its first blocks is whole
+blocks: damaged: the size of a block
+in pieces: not supported: the first blocks of this APFS are in pieces
+a volume with something new: not supported: this volume has something new in it that is not known here (0x100)
+that a Mac is restoring: A Mac has not finished restoring the files on this volume. Some may be missing.
+that belongs to one Mac: encrypted: only the Mac that this disk belongs to can open it
+without a volume: not supported: there is no volume on this disk
+a snapshot that is not there: damaged: a snapshot is missing
+the newest of its first blocks is wrong: nothing, true
+all are: damaged: none of its first blocks is whole
+the volume is: damaged: one of its volumes
+and now: true
+[Older states of these files are in the folder .snapshots, which lists do not show.]
+[8, by hand:1, 2026-12-24-101500, com.apple.TimeMachine.2026-12-24-101500.backup], in a list: false
+2026-12-24-101500: true
+by hand:1: true
+each file has its number: true
+nothing else: , this is a directory, damaged: the number of a file
+[The backups of Time Machine are in the folder Time Machine.], in a list: true, 4
+damaged: What this volume keeps of earlier times cannot be read." "$("$FG_W/test" mac "$FG_W/apfs.img" 2>&1 | tr -d '\r')"
+assert_eq "what is wrong or strange on an HFS+" "as it is: nothing
+without a journal, and not ejected: This disk was not ejected on the Mac. Some files may be damaged.
+ejected: nothing
+too large: damaged: it is larger than the disk
+blocks: damaged: the size of a block
+the first is none of it: damaged: its first block
+the journal is on another disk: nothing, and if it was not ejected: This disk was not ejected on the Mac, and its journal cannot be used. The latest changes are missing here.
+the journal is never used: nothing, and if it was not ejected: nothing
+the journal is damaged: nothing, and if it was not ejected: This disk was not ejected on the Mac, and its journal cannot be used. The latest changes are missing here.
+what was there before: not supported: this disk has the HFS that Macs used before 1998
+with an HFS+ in it: true
+after a crash: nothing
+when nobody knew of the newest changes: true
+or only of the first: true
+the last of them is damaged: nothing, older
+in the middle: This disk was not ejected on the Mac, and its journal cannot be used. The latest changes are missing here." \
+    "$("$FG_W/test" hfs "$FG_W/hfs.img" "$FG_W/hfs-crash.img" 2>&1 | tr -d '\r')"
+assert_eq "what Apple's own program has packed is unpacked" "158 bytes: true, and one more: damaged: compressed data
+53 bytes: true, and one more: damaged: compressed data
+183 bytes: true, and one more: damaged: compressed data" "$("$FG_W/test" unpacked 2>&1 | tr -d '\r')"
 assert_eq "what is wrong or strange on an NTFS" "notes: 0
 Windows is only asleep or was not shut down properly
 closed: 0
@@ -355,9 +405,16 @@ wait
 for fg_name in xfs xfs-crash; do
     assert_eq "$fg_name: wrong inodes, directories and a wrong log with sums that are right" "only errors" "$(tr -d '\r' < "$FG_W/$fg_name.sums")"
 done
-for fg_name in ext4 btrfs xfs ntfs fat32 exfat; do "$FG_W/test" ask "$FG_W/$fg_name.img" 1 20000 > "$FG_W/$fg_name.asked" 2>&1 & done
+for fg_name in apfs apfs-crash; do
+    "$FG_W/test" apfs "$FG_W/$fg_name.img" "${OMG_FOREIGN_SEED:-1}" "${OMG_FOREIGN_TIMES:-300}" > "$FG_W/$fg_name.sums" 2>&1 &
+done
 wait
-for fg_name in ext4 btrfs xfs ntfs fat32 exfat; do
+for fg_name in apfs apfs-crash; do
+    assert_eq "$fg_name: wrong trees with sums that are right" "only errors" "$(tr -d '\r' < "$FG_W/$fg_name.sums")"
+done
+for fg_name in ext4 btrfs xfs apfs hfs ntfs fat32 exfat; do "$FG_W/test" ask "$FG_W/$fg_name.img" 1 20000 > "$FG_W/$fg_name.asked" 2>&1 & done
+wait
+for fg_name in ext4 btrfs xfs apfs hfs ntfs fat32 exfat; do
     assert_eq "$fg_name: questions with nonsense in them" "answers and errors" "$(tr -d '\r' < "$FG_W/$fg_name.asked")"
 done
 
@@ -482,7 +539,7 @@ fg_gone() {
     return 1
 }
 
-for fg_name in ext4 crash btrfs btrfs-crash xfs-crash asleep; do
+for fg_name in ext4 crash btrfs btrfs-crash xfs-crash apfs hfs-crash asleep; do
     fg_said=$($fg_root "$FG_W/omg-mount" "$FG_W/$fg_name.img" "$fg_dir" 2>&1)
     assert_eq "$fg_name is mounted" "$([ "$fg_name" = asleep ] && echo "Windows is only asleep" || :)" "${fg_said%%,*}"
     # Links of Windows are where the disk is. The kernel counts the length of a link itself.
