@@ -49,6 +49,8 @@ br_build server tests/browser/server.omg
 br_build pour tests/browser/pour.omg
 br_build addresses tests/browser/addresses.omg
 br_build letters tests/browser/letters.omg
+br_build liar tests/browser/liar.omg
+br_build noise tests/browser/noise.omg
 
 section "Browser: its parts (tools/browser)"
 
@@ -809,6 +811,23 @@ load" "$(br_page --downloads "$BR_W/broken-off" --proxy 127.0.0.1:$BR_PORT http:
         "$(tr -d '\r' < tests/browser/want/js-arrive.txt)" "$(br_page "$BR_AT/page/arrive.html")"
     assert_eq "a page that is read while its scripts run, document.write(), as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-read.txt)" "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/read.html)"
+    assert_eq "pages that send the reader on and on are followed five times" "0 1 2 3 4 5" \
+        "$(echo $(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/led.html))"
+    assert_eq "a page saved by another browser has its style sheets and scripts, whatever they are called, and nothing else" \
+        "a script beside the page
+rgb(1, 2, 3) rgb(0, 0, 0)" "$(br_page tests/browser/pages/js/saved.html)"
+    if [ -z "$OMG_WINDOWS" ]; then
+        # a link can be called a.css and lead to anything that the user has
+        mkdir -p "$BR_W/linked/page_files" && echo 'p { color: rgb(1, 1, 1) }' | tee "$BR_W/linked/notes.txt" > "$BR_W/linked/real.css"
+        ln -s notes.txt "$BR_W/linked/a.css"; ln -s real.css "$BR_W/linked/b.css"; ln -s ../notes.txt "$BR_W/linked/page_files/css"
+        for br_c in a.css page_files/css b.css; do
+            echo "<link rel=stylesheet href=$br_c><p>x<script>console.log(getComputedStyle(document.querySelector('p')).color)</script>" > "$BR_W/linked/page.html"
+            br_page "$BR_W/linked/page.html"
+        done > "$BR_W/linked/said"
+        assert_eq "... nor what a link leads to that has another name" "rgb(0, 0, 0)
+rgb(0, 0, 0)
+rgb(1, 1, 1)" "$(cat "$BR_W/linked/said")"
+    fi
     # elements and listeners that scripts hold in every way there is,
     # while timers make and drop thousands of others
     assert_eq "what scripts still hold is there after timers made garbage" \
@@ -835,6 +854,9 @@ $(br_page --collect-always "$BR_AT/page/net.html")"
 
     section "Browser: files that it saves, and windows"
     source tests/browser/saving.sh
+
+    section "Browser: pages that lie to it"
+    source tests/browser/lies.sh
 
     section "Browser: bookmarks"
     source tests/browser/bookmarks.sh
