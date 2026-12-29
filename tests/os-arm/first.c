@@ -7,14 +7,18 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/rseq.h>
 #include <sys/sem.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -189,6 +193,103 @@ static void semaphores(void) {
     semctl(id, 0, IPC_RMID);
 }
 
+/* Pieces of code that begin again when their thread had to leave the processor. The C
+ * library has told the kernel about the place for it, one in each thread. */
+static struct rseq *place(void) {
+    return (struct rseq *)((char *)__builtin_thread_pointer() + __rseq_offset);
+}
+
+#define PIECE() \
+    ".pushsection .data.rel.ro, \"aw\"\n .balign 32\n 3: .long 0, 0\n .quad 1f, 2f - 1f, 4f\n .popsection\n" \
+    "5: adrp x9, 3b\n add x9, x9, :lo12:3b\n str x9, [%[at], #8]\n 1:\n"
+#define PIECE_ENDS(sign) "2: b 6f\n .inst " #sign "\n"
+
+static volatile long rounds, goes_on, was_at, was_in;
+
+/* It never ends, unless it is left. */
+static int spin(struct rseq *at) {
+    long where;
+    __asm__ volatile(
+        "adr %[where], 4f\n str %[where], %[goes]\n" PIECE()
+        "7: ldr x10, %[rounds]\n add x10, x10, #1\n str x10, %[rounds]\n b 7b\n"
+        PIECE_ENDS(0xd428bc00) "4: \n 6:\n"
+        : [where] "=&r" (where), [rounds] "+m" (rounds), [goes] "=m" (goes_on)
+        : [at] "r" (at) : "x9", "x10", "memory");
+    return 7;
+}
+
+/* Where it goes on is not signed as the kernel was told. */
+static void spin_unsigned(struct rseq *at) {
+    __asm__ volatile(PIECE() "7: b 7b\n" PIECE_ENDS(0xd428bc01) "4: \n 6:\n"
+        : : [at] "r" (at) : "x9", "memory");
+}
+
+static long counters[64][8];
+
+static void add_here(struct rseq *at) {
+    __asm__ volatile(PIECE()
+        "ldr w10, [%[at]]\n add x10, %[counters], x10, lsl #6\n ldr x11, [x10]\n add x11, x11, #1\n"
+        "mov w12, #50\n 7: subs w12, w12, #1\n b.ne 7b\n str x11, [x10]\n"
+        PIECE_ENDS(0xd428bc00) "4: b 5b\n 6:\n"
+        : : [at] "r" (at), [counters] "r" (counters) : "x9", "x10", "x11", "x12", "cc", "memory");
+}
+
+static void *add_often(void *from) {
+    for (int i = 0; i < 100000; i++) add_here(place());
+    return from;
+}
+
+static void sees(int sig, siginfo_t *info, void *context) {
+    (void)info;
+    was_at = ((ucontext_t *)context)->uc_mcontext.pc;
+    was_in = place()->rseq_cs;
+    got = sig;
+}
+
+static void pieces(void) {
+    struct rseq *at = place();
+    cpu_set_t one, all;
+    is("the C library has a place for pieces", __rseq_size != 0 && at->cpu_id == (unsigned)sched_getcpu());
+    sched_getaffinity(0, sizeof all, &all);
+    CPU_ZERO(&one);
+    CPU_SET(0, &one);
+    sched_setaffinity(0, sizeof one, &one);
+    pid_t p = fork();
+    if (p == 0) for (;;) rounds++;
+    is("a piece is left when another has its turn", spin(at) == 7 && rounds > 0 && at->rseq_cs == 0 && at->cpu_id == 0);
+    kill(p, SIGKILL);
+    waitpid(p, 0, 0);
+
+    struct sigaction a = { .sa_sigaction = sees, .sa_flags = SA_SIGINFO };
+    struct itimerval often = { { 0, 20000 }, { 0, 20000 } }, never = { { 0, 0 }, { 0, 0 } };
+    sigaction(SIGALRM, &a, 0);
+    got = 0;
+    setitimer(ITIMER_REAL, &often, 0);
+    while (!got) spin(at);
+    setitimer(ITIMER_REAL, &never, 0);
+    is("a handler sees where it goes on", was_at == goes_on && was_in == 0);
+
+    int status = 0;
+    p = fork();
+    if (p == 0) {
+        setitimer(ITIMER_REAL, &often, 0);
+        spin_unsigned(at);
+        _exit(1);
+    }
+    waitpid(p, &status, 0);
+    is("not without the sign", WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+    sched_setaffinity(0, sizeof all, &all);
+
+    pthread_t t[4];
+    long sum = 0;
+    for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, add_often, 0);
+    for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
+    for (int i = 0; i < 64; i++) sum += counters[i][0];
+    is("counters for each processor, without a lock", sum == 400000);
+    is("barriers for those pieces", syscall(SYS_membarrier, 128, 0, 0) == -1 && syscall(SYS_membarrier, 256, 0, 0) == 0
+        && syscall(SYS_membarrier, 128, 0, 0) == 0);
+}
+
 int main(int argc, char **argv) {
     struct utsname u;
     if (argc == 1) {
@@ -198,6 +299,7 @@ int main(int argc, char **argv) {
         signals();
         threads();
         semaphores();
+        pieces();
         execl(argv[0], argv[0], "again", "a b", (char *)0);
     }
     is("a program starts another in its place", argc == 3 && strcmp(argv[2], "a b") == 0);
