@@ -182,7 +182,7 @@ for in_chip in x64 arm64; do
     rm -r "${IN_W:?}/$in_name"
 done
 in_n=1
-for in_name in linux-x64.tar.gz linux-arm64.tar.gz macos-arm64.tar.gz macos-x64.tar.gz windows-x64.zip c.tar.gz; do
+for in_name in linux-x64.tar.gz linux-arm64.tar.gz macos-arm64.tar.gz macos-x64.tar.gz windows-x64.zip windows-arm64.zip c.tar.gz; do
     printf '%064d  omg-%s-%s\n' "$in_n" "$in_version" "$in_name"
     in_n=$((in_n + 1))
 done > "$in_dist/SHA256SUMS"
@@ -191,8 +191,8 @@ bash scripts/packages.sh lists "$in_dist" >/dev/null
 in_lists="$in_dist/publish"
 # Each address stands before the checksum of what it names.
 in_pairs() { tr -d "'()\",\r" < "$1" | tr 'A-F' 'a-f' | grep -Eo 'omg-9[^ ]*-(linux|macos|windows)-[a-z0-9]*\.(tar\.gz|zip)|\b[0-9]{64}\b' | sed 's/^0*//; s/^omg-9.4.0-beta.1-//' | tr '\n' ' ' | sed 's/ $//'; }
-assert_eq "winget: address and checksum" "windows-x64.zip 5" "$(in_pairs "$in_lists/winget/OMGLang.OMG.installer.yaml")"
-assert_eq "Scoop: the same" "windows-x64.zip 5" "$(sed '/autoupdate/,$d' "$in_lists/omglang.json" > "$IN_W/scoop"; in_pairs "$IN_W/scoop")"
+assert_eq "winget: address and checksum" "windows-x64.zip 5 windows-arm64.zip 6" "$(in_pairs "$in_lists/winget/OMGLang.OMG.installer.yaml")"
+assert_eq "Scoop: the same" "windows-x64.zip 5 windows-arm64.zip 6" "$(sed '/autoupdate/,$d' "$in_lists/omglang.json" > "$IN_W/scoop"; in_pairs "$IN_W/scoop")"
 assert_eq "Homebrew: each system has its own" "macos-arm64.tar.gz 3 macos-x64.tar.gz 4 linux-arm64.tar.gz 2 linux-x64.tar.gz 1" "$(in_pairs "$in_lists/omglang.rb")"
 assert_eq "Arch Linux: too" "linux-x64.tar.gz linux-arm64.tar.gz 1 2" "$(in_pairs "$in_lists/aur/PKGBUILD")"
 assert_eq "Arch Linux: and its .SRCINFO" "linux-x64.tar.gz 1 linux-arm64.tar.gz 2" "$(in_pairs "$in_lists/aur/.SRCINFO")"
