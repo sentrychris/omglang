@@ -8439,6 +8439,12 @@ static OmgPty *omg_pty_make(void) {
  * then it takes those of its console. Without STARTF_USESTDHANDLES it would
  * get ours if those are files or pipes. */
 static int omg_pty_start(OmgPty *e, wchar_t *cmd, const wchar_t *dir, PROCESS_INFORMATION *pi) {
+    /* That we do not hear Ctrl-C, because whoever started us said so, would go
+     * on to the program. In a terminal of its own it is to hear it. Windows keeps
+     * this in the parameters of a process: PEB.ProcessParameters->ConsoleFlags. */
+    typedef char *(NTAPI *Peb)(void);
+    Peb peb = (Peb)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetCurrentPeb");
+    int deaf = peb && (*(DWORD *)(*(char **)(peb() + 32) + 24) & 1);
     STARTUPINFOEXW si;
     SIZE_T size = 0;
     memset(&si, 0, sizeof(si));
@@ -8453,9 +8459,11 @@ static int omg_pty_start(OmgPty *e, wchar_t *cmd, const wchar_t *dir, PROCESS_IN
         why = GetLastError();
     } else {
         /* 0x20016 is PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE. */
+        if (deaf) SetConsoleCtrlHandler(NULL, FALSE);
         ok = UpdateProcThreadAttribute(si.lpAttributeList, 0, 0x20016, e->console, sizeof(void *), NULL, NULL) &&
              CreateProcessW(NULL, cmd, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT, NULL, dir, &si.StartupInfo, pi);
         if (!ok) why = GetLastError();
+        if (deaf) SetConsoleCtrlHandler(NULL, TRUE);
         DeleteProcThreadAttributeList(si.lpAttributeList);
     }
     free(si.lpAttributeList);
