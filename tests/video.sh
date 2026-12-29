@@ -319,7 +319,7 @@ if [ "$target" = "windows-x64" ]; then
     # nothing to open; one with a card plays the two seconds.
     out=$("$TMPDIR_TEST/audio-play-built" 2>&1 | tr -d '\r')
     case "$out" in
-        "no device: ValueError: audio_open: Windows has no device to play sound on")
+        "no device: SystemError: audio_open: Windows has no device to play sound on")
             pass "without a sound device, audio_open says so" ;;
         *)
             assert_eq "sound is written, counted, held and let go (built)" "$audio_play_want" "$out" ;;
@@ -330,7 +330,7 @@ elif omg_linux; then
     unset PULSE_SERVER PULSE_RUNTIME_PATH PULSE_COOKIE
     export XDG_RUNTIME_DIR="$TMPDIR_TEST/no-sound-here"
     assert_eq "without a sound server, audio_open says what is missing" \
-        'ValueError: audio_open: no sound server answers (PulseAudio or PipeWire, at $XDG_RUNTIME_DIR/pulse/native or $PULSE_SERVER)' \
+        'SystemError: audio_open: no sound server answers (PulseAudio or PipeWire, at $XDG_RUNTIME_DIR/pulse/native or $PULSE_SERVER)' \
         "$("$OMG_NATIVE" "$TMPDIR_TEST/audio-none.omg" 2>&1)"
     # A sound server of our own is started that plays into nothing, and
     # the builtins are tried for real against it: PulseAudio where it is
@@ -513,7 +513,7 @@ window_checks() {
 
 if omg_linux; then
     assert_eq "without DISPLAY, window_open says what is missing" \
-        "ValueError: window_open: DISPLAY is not set, so there is no X server to show a window on" \
+        "SystemError: window_open: DISPLAY is not set, so there is no X server to show a window on" \
         "$(env -u DISPLAY "$OMG_NATIVE" "$TMPDIR_TEST/window-none.omg" 2>&1)"
 fi
 with_display window_checks
@@ -523,13 +523,13 @@ with_display window_checks
 if [ -n "$(omg_c_compiler)" ]; then
     "$OMG_NATIVE" --build "$TMPDIR_TEST/window-none.omg" "$TMPDIR_TEST/window-none-c" --target c >/dev/null 2>&1
     assert_contains "through C, window_open raises an error that can be caught" \
-        "ValueError: window_open is not available in a program built through C" \
+        "SystemError.Unsupported: window_open is not available in a program built through C" \
         "$("$TMPDIR_TEST/window-none-c" 2>&1)"
 fi
 if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/window-none.omg" "$TMPDIR_TEST/window-none.js" >/dev/null 2>&1
     assert_contains "as JavaScript, window_open raises an error that can be caught" \
-        "ValueError: window_open is not supported in the JS runtime" \
+        "SystemError.Unsupported: window_open is not supported in the JS runtime" \
         "$(node "$TMPDIR_TEST/window-none.js" 2>&1)"
 fi
 
@@ -537,13 +537,13 @@ fi
 if [ -n "$(omg_c_compiler)" ]; then
     "$OMG_NATIVE" --build "$TMPDIR_TEST/audio-none.omg" "$TMPDIR_TEST/audio-none-c" --target c >/dev/null 2>&1
     assert_contains "through C, audio_open raises an error that can be caught" \
-        "ValueError: audio_open is not available in a program built through C" \
+        "SystemError.Unsupported: audio_open is not available in a program built through C" \
         "$("$TMPDIR_TEST/audio-none-c" 2>&1)"
 fi
 if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/audio-none.omg" "$TMPDIR_TEST/audio-none.js" >/dev/null 2>&1
     assert_contains "as JavaScript, audio_open raises an error that can be caught" \
-        "ValueError: audio_open is not supported in the JS runtime" \
+        "SystemError.Unsupported: audio_open is not supported in the JS runtime" \
         "$(node "$TMPDIR_TEST/audio-none.js" 2>&1)"
 fi
 
