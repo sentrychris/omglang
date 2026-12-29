@@ -5365,11 +5365,52 @@ static int64_t omg_os_time_ms(void) {
     return omg_os_time_us() / 1000;
 }
 
+#ifdef _WIN32
+static HANDLE omg_nap_timer = NULL;     /* INVALID_HANDLE_VALUE where there is none of this kind */
+static int omg_ticks_asked = 0;         /* was Windows asked for short ticks? */
+
+/* Sleep for some milliseconds. Sleep() counts in ticks, which are 15.6 ms
+ * long, so a short time takes a timer of high resolution, which Windows has
+ * since version 1803 of Windows 10. */
+static void omg_nap(DWORD ms) {
+    if (ms > 0 && ms < 1000 && !omg_nap_timer) {
+        typedef HANDLE(WINAPI *Make)(void *, const wchar_t *, DWORD, DWORD);
+        Make make = (Make)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CreateWaitableTimerExW");
+        /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS */
+        if (make) omg_nap_timer = make(NULL, NULL, 2, 0x1F0003);
+        if (!omg_nap_timer) omg_nap_timer = INVALID_HANDLE_VALUE;
+    }
+    if (ms == 0 || ms >= 1000 || omg_nap_timer == INVALID_HANDLE_VALUE) { Sleep(ms); return; }
+    LARGE_INTEGER rate, now, due;
+    QueryPerformanceFrequency(&rate);
+    QueryPerformanceCounter(&now);
+    /* It may be a moment too early. */
+    int64_t until = now.QuadPart + (int64_t)ms * rate.QuadPart / 1000;
+    while (now.QuadPart < until) {
+        due.QuadPart = -((until - now.QuadPart) * 10000000 / rate.QuadPart + 1);        /* from now on, in 100 ns */
+        SetWaitableTimer(omg_nap_timer, &due, 0, NULL, NULL, FALSE);
+        WaitForSingleObject(omg_nap_timer, INFINITE);
+        QueryPerformanceCounter(&now);
+    }
+}
+
+/* The calls that wait for sockets count in ticks as well, but these can be
+ * made 1 ms long, until the program ends. */
+static void omg_short_ticks(int64_t wait) {
+    if (wait <= 0 || wait >= 50 || omg_ticks_asked) return;
+    omg_ticks_asked = 1;
+    HMODULE winmm = LoadLibraryW(L"winmm.dll");
+    typedef UINT(WINAPI *Begin)(UINT);
+    Begin begin = winmm ? (Begin)(void *)GetProcAddress(winmm, "timeBeginPeriod") : NULL;
+    if (begin) begin(1);
+}
+#endif
+
 static void omg_os_sleep_ms(int64_t n) {
 #ifdef _WIN32
     while (n > 0) {
         DWORD step = n > 0x7fffffff ? 0x7fffffff : (DWORD)n;
-        Sleep(step);
+        omg_nap(step);
         n -= step;
     }
 #else
@@ -9364,8 +9405,9 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
             if (nap < 10) nap++;
         }
         if (n == others) {
-            Sleep((DWORD)(step < 0 ? 3600000 : step));
+            omg_nap((DWORD)(step < 0 ? 3600000 : step));
         } else {
+            omg_short_ticks(step);
             rs->fd_count = 0; ws->fd_count = 0; es->fd_count = 0;
             for (int i = 0; i < n; i++) {
                 if (other[i]) continue;
@@ -9849,6 +9891,7 @@ static Value omg_builtin_udp_recv(Value h, Value timeout) {
         one.fd = e->fd;
         one.events = POLLRDNORM;
         one.revents = 0;
+        omg_short_ticks(step);
         int got = WSAPoll(&one, 1, step < 0 ? -1 : (int)step);
         if (got != 0) {
             n = recvfrom(e->fd, (char *)buf, (int)most, 0, (struct sockaddr *)&from, &from_len);
