@@ -161,6 +161,7 @@ bad_program "bad static in class body"   'class A { static emit 1 }\n'          
 bad_program "a type that is not there"   'proc f(x: ) { return x }\n'          "Expected a type"
 bad_program "a type for a result"        'proc f(x): { return x }\n'           "Expected a type"
 bad_program "a type from elsewhere"      'proc f(x: string) { return x }\n'     "It is called 'String'"
+bad_program "another one, for bytes"     'proc f(x: bytes) { return x }\n'      "It is called 'Bytes'"
 bad_program "a field with a type"        'class A { alloc n: Int := 1 }\n'      "The fields of a class cannot have types"
 bad_program "a list type left open"      'alloc x: [Int := []\n'                "Expected"
 bad_program "is missing rhs"             'emit 1 is\n'                          "Unexpected token"
