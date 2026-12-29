@@ -137,7 +137,7 @@ class Tops {
     alloc given := {}           # does `f := x` in here mean the `f` of the file? What was asked, see gives()
     alloc direct := {}          # what is not in a block, for who imports the file
     alloc typed := {}           # variables with a type: [it, where the name is]
-    alloc idle := {}            # what is declared in blocks that never run
+    alloc left_out := {}        # names that are declared only where nothing ever runs
 }
 
 # What the file knows of one of its names.
@@ -253,6 +253,7 @@ class Scope {
 }
 alloc scopes := []              # of the procs around, the innermost last
 alloc never := 0                # blocks around that never run
+alloc put_off := 0              # `defer` around: what is declared further down has its value by then
 alloc lists := []               # comprehensions around: [names, how many scopes there were]
 alloc nested := []              # procs around that are in others: [name, symbol, how many scopes]
 alloc allow_self := false
@@ -269,11 +270,9 @@ proc mark(start: Int, end: Int, target: List, call: Bool, decl: Bool, write: Boo
     append(found.targets, [start, end, target, call, decl, write])
 }
 
-alloc IDLE := -1
-
 # The answers to a question about a name of the file, as one number.
-proc answer(g, at: Int): Int {
-    if g == none { return 0 }
+proc answer(g, unset: Bool, at: Int): Int {
+    if g == none { return unset ? -1 : 0 }
     alloc out := KIND_NUMBERS[g.sym.kind]
     if g.declared >= 0 and g.declared < at { out += 8 }
     if g.allocated >= 0 and g.allocated < at { out += 16 }
@@ -297,12 +296,11 @@ proc answer(g, at: Int): Int {
 # What the file knows of a name, or none.
 proc global(name: String) {
     alloc g := has_key(globals, name) ? globals[name] : none
-    if not has_key(found.asked, name) { found.asked[name] := g == none and is_idle(name) ? IDLE : answer(g, number) }
+    if not has_key(found.asked, name) { found.asked[name] := answer(g, is_left_out(name), number) }
     return g
 }
-# Is a name that the file does not have declared in a block that never runs? For the compiler
-# it is there, and has no value: who reads it gets an UndefinedIdentError when the line runs.
-proc is_idle(name: String): Bool { return has_key(file.idle, name) and not has_key(globals, name) }
+# Is it declared, but only where nothing ever runs?
+proc is_left_out(name: String): Bool { return has_key(file.left_out, name) and not has_key(globals, name) }
 # Has it got its value above?
 proc is_declared(g): Bool { return g != none and (g.declared >= 0 and g.declared < number or has_key(declared_here, g.sym.name)) }
 proc is_allocated(g): Bool { return g != none and (g.allocated >= 0 and g.allocated < number or has_key(allocated_here, g.sym.name)) }
@@ -351,12 +349,10 @@ proc predeclare(statements: List, all: Dict, owner, direct: Bool, into) {
             if sym.from == s[1] { sym.path := s[3] }
         } elif tag == "if" {
             # What never runs is not in the program, so it declares nothing for the file.
-            alloc how := into == none ? -1 : tree.holds(s[3])
-            if how == 0 { set_aside(s[4][3], into) } else { predeclare(s[4][3], all, owner, false, into) }
-            if s[5] != none {
-                alloc other := s[5][0] == "block" ? s[5][3] : [s[5]]
-                if how == 1 { set_aside(other, into) } else { predeclare(other, all, owner, false, into) }
-            }
+            alloc holds := into == none ? -1 : tree.holds(s[3])
+            alloc other := s[5] == none ? [] : (s[5][0] == "block" ? s[5][3] : [s[5]])
+            if holds == 0 { left_out(s[4][3], into) } else { predeclare(s[4][3], all, owner, false, into) }
+            if holds == 1 { left_out(other, into) } else { predeclare(other, all, owner, false, into) }
         } elif tag == "for" {
             for i in 0..2 {
                 alloc target := s[3 + i]
@@ -391,14 +387,18 @@ proc predeclare(statements: List, all: Dict, owner, direct: Bool, into) {
     }
 }
 
-# The names in a block of the file that never runs.
-proc set_aside(statements: List, into) {
-    alloc others := Tops()
-    alloc before := typed
-    typed := others.typed
-    predeclare(statements, others.syms, none, false, others)
-    typed := before
-    for names in [others.syms, others.idle] { for name in names { into.idle[name] := true } }
+# The compiler knows these names, but they never have a value.
+proc left_out(statements: List, into) { for name in own_names(statements) { into.left_out[name] := true } }
+# What a body declares, without a word about what is wrong with it.
+proc own_names(statements: List): Dict {
+    alloc own := {}
+    alloc before := [local, typed, found]
+    local := []
+    typed := {}
+    found := Found()
+    predeclare(statements, own, none, false, none)
+    [local, typed, found] := before
+    return own
 }
 
 # Does something in `node` give the name of the file another value? What procs declare
@@ -411,14 +411,7 @@ proc gives(node: List, name: String): Bool {
     if tag == "func" or tag == "method" or tag == "anon_func" {
         for p in tree.params_of(node) { if p[5] != none and gives(p[5], name) { return true } }
         for p in tree.params_of(node) { if p[3] == name { return false } }
-        alloc own := {}
-        alloc before := [local, typed]
-        local := []
-        typed := {}
-        predeclare(tree.body_of(node)[3], own, none, false, none)
-        local := before[0]
-        typed := before[1]
-        return not has_key(own, name) and gives(tree.body_of(node)[3], name)
+        return not has_key(own_names(tree.body_of(node)[3]), name) and gives(tree.body_of(node)[3], name)
     }
     for part in node { if type_of(part) == 5 and gives(part, name) { return true } }
     return false
@@ -595,7 +588,7 @@ proc resolve(name: List, is_call: Bool): List {
     alloc g := global(text)
     # `cc_check_declared`: a proc inside another uses a name that the
     # one around it declares further down.
-    if g == none and depth > 1 and not has_key(words.RESERVED, text) {
+    if g == none and depth > 1 and not has_key(words.RESERVED, text) and not is_left_out(text) {
         for k in 0..depth - 1 {
             if has_key(scopes[k].all, text) {
                 alloc later := scopes[k].all[text]
@@ -610,15 +603,17 @@ proc resolve(name: List, is_call: Bool): List {
             problem("error", "type-as-value", f"SyntaxError: '{text}' is a type, not a value", name[1], name[2])
             return ["global", text]
         }
-        if depth == 0 and not is_call and g.sym.kind != "proc" and not is_declared(g) and not (may_wait and g.sym.kind == "class") {
+        if depth == 0 and not is_declared(g) and has_key(words.RESERVED, text) { return ["reserved", text] }
+        if depth == 0 and put_off == 0 and not is_call and g.sym.kind != "proc" and not is_declared(g) and not (may_wait and g.sym.kind == "class") {
             problem("warning", "used-before-alloc", [f"'{text}' is used before its `alloc` on line ", ["global", text], " has run."], name[1], name[2])
         }
         return ["global", text]
     }
     if depth > 0 and has_key(scopes[-1].all, text) {
         alloc own := scopes[-1].all[text]
+        if raw and is_call { return free(text) }
         if may_wait and has_key(ahead, text) { return ["sym", own] }
-        problem("warning", "used-before-alloc", [f"'{text}' is used before its `alloc` on line ", own, ". At this point the name does not exist yet."], name[1], name[2])
+        if put_off == 0 { problem("warning", "used-before-alloc", [f"'{text}' is used before its `alloc` on line ", own, ". At this point the name does not exist yet."], name[1], name[2]) }
         return ["sym", own]
     }
     alloc free_name := free(text)
@@ -639,18 +634,17 @@ proc is_symbol(target: List): Bool { return target[0] == "sym" or target[0] == "
 proc undeclared_store(name: List, target: List, change: Bool) {
     if raw or target[0] == "reserved" or target[0] == "raw" { return none }
     alloc text := name[3]
-    if is_idle(text) { return without_value(name) }
     alloc what := change ? f"'{text}' is not defined. Declare it with `alloc {text} := ...` first." :
     f"'{text}' has not been declared. Write `alloc {text} := ...` to create it."
     if target[0] == "builtin" or target[0] == "raiser" { what := f"'{text}' is a builtin, not a variable. Declare your own with `alloc`." }
-    alloc p := problem("error", "undeclared-assignment", what, name[1], name[2])
+    alloc p := problem(is_left_out(text) ? "warning" : "error", "undeclared-assignment", what, name[1], name[2])
     if target[0] == "unresolved" and not change { p.fix := "declare" }
 }
 
 # The value of an expression that stands alone is thrown away.
 proc no_effect(e: List) {
     if e[0] == "call" or e[0] == "super_call" { return none }
-    if e[0] == "id" and has_key(words.FOREIGN, e[3]) and (e[4] == none or e[4][0] == "unresolved") and not is_idle(e[3]) {
+    if e[0] == "id" and has_key(words.FOREIGN, e[3]) and (e[4] == none or e[4][0] == "unresolved") {
         found.problems := [p for p in found.problems if p.code != "undefined-name" or p.start != e[1]]
         return problem("error", "foreign-keyword", f"`{e[3]}` is not an OMG keyword. {words.FOREIGN[e[3]]}", e[1], e[2])
     }
@@ -811,7 +805,9 @@ proc statement(s: List) {
         }
         if s[5] != none { block(s[5][3]) }
     } elif tag == "defer" {
+        put_off += 1
         block(s[3][3])
+        put_off -= 1
     } elif tag == "destr_decl" {
         alloc names := pattern_names(s[3])
         for name in names { allocate(name, DROP) }
@@ -892,7 +888,10 @@ proc body(node: List, sym) {
     append(scopes, scope)
     for p in tree.params_of(node) { written_type(p[4]) }
     written_type(tree.result_of(node))
+    alloc outside := put_off
+    put_off := 0
     block(statements)
+    put_off := outside
     list_pop(scopes)
     return info
 }
@@ -1165,16 +1164,12 @@ proc comprehension(e: List, first: List, second: List?, list: List, cond: List?,
 }
 
 proc undefined(name: List, what: String, is_call: Bool) {
-    if is_idle(name[3]) { return without_value(name) }
+    if is_left_out(name[3]) {
+        return problem("warning", "undefined-name", f"'{name[3]}' is declared only where nothing ever runs, so it has no value. This raises an UndefinedIdentError.", name[1], name[2])
+    }
     alloc p := problem("error", "undefined-name", what, name[1], name[2])
     # The names in reach are asked for a similar one when this is shown.
     p.near := [name[3], is_call, [s.all for s in scopes]]
-}
-
-# The compiler takes it, and in a block that never runs either it is no fault at all.
-proc without_value(name: List) {
-    if never > 0 { return none }
-    problem("warning", "undefined-name", f"'{name[3]}' has no value: only a block that never runs declares it. This raises an UndefinedIdentError when it runs.", name[1], name[2])
 }
 
 proc call(e: List) {
@@ -1227,7 +1222,7 @@ proc call(e: List) {
                     e[7] := true
                     check_arity(e, name, arity(g.proc_node[4]))
                 }
-            } elif not raw and length(scopes) == 0 and g.sym.kind != "type" {
+            } elif not raw and length(scopes) == 0 and put_off == 0 and g.sym.kind != "type" {
                 e[7] := true
                 problem("warning", "call-before-alloc", [f"'{name}' is called before its `alloc` on line ", ["global", name], " has run."], callee[1], callee[2])
             }
@@ -1283,6 +1278,14 @@ proc enclosing(name: String) {
 }
 
 # --- the whole ---
+
+# Is it an import that stands in no proc and no block? What such a module lacks the
+# compiler finds before the program runs (`cc_is_of_module`).
+proc is_module(sym): Bool {
+    if sym.kind != "import" { return false }
+    for s in sym.chunk.statements { if s[0] == "import" and s[1] == sym.from { return true } }
+    return false
+}
 
 # In the order of the text. The walk goes to a value before the name that it
 # is for, and otherwise in that order, so there are few pieces to merge.
@@ -1361,6 +1364,7 @@ proc walk(f, c, at: Int) {
     allocated_here := {}
     scopes := []
     never := 0
+    put_off := 0
     lists := []
     nested := []
     local := []
@@ -1397,7 +1401,7 @@ proc walk(f, c, at: Int) {
 
 class File {
     alloc globals := {}
-    alloc idle := {}            # names in blocks that never run, some of which are in `globals` too
+    alloc left_out := {}        # names that only what never runs declares
     alloc raw := false
     alloc typed := false        # is a type written anywhere in it?
     alloc complete := false     # has every chunk been walked?
@@ -1423,7 +1427,7 @@ class File {
         self.complete := false
         self.stores := {}
         alloc globals := {}
-        alloc idle := {}
+        alloc unset := {}
         alloc is_raw := false
         alloc has_types := false
         for i, c in self.doc.chunks {
@@ -1438,7 +1442,6 @@ class File {
                 c.file := self
             }
             alloc t := c.tops
-            for name in t.idle { idle[name] := true }
             for name in t.syms {
                 if not has_key(globals, name) { globals[name] := Global(t.syms[name], i) }
                 alloc g := globals[name]
@@ -1448,6 +1451,7 @@ class File {
                 if g.exported == none and has_key(t.direct, name) { g.exported := t.direct[name] }
                 if g.typ == "" and has_key(t.typed, name) { g.typ := t.typed[name][0] }
             }
+            for name in t.left_out { unset[name] := true }
             for s in t.procs {
                 alloc g := globals[s[3][3]]
                 if g.proc_at < 0 {
@@ -1463,7 +1467,7 @@ class File {
         }
         for name in globals { if globals[name].proc_at >= 0 and globals[name].declared >= 0 { globals[name].given := true } }
         self.globals := globals
-        self.idle := idle
+        self.left_out := unset
         if is_raw != self.raw {
             self.raw := is_raw
             for c in self.doc.chunks { c.found := none }
@@ -1479,10 +1483,10 @@ class File {
     proc is_stale(c): Bool {
         if c.found == none { return true }
         alloc globals := self.globals
-        alloc idle := self.idle
         alloc asked := c.found.asked
         for name in asked {
-            if asked[name] != (has_key(globals, name) ? answer(globals[name], c.number) : has_key(idle, name) ? IDLE : 0) { return true }
+            alloc g := has_key(globals, name) ? globals[name] : none
+            if asked[name] != answer(g, g == none and has_key(self.left_out, name), c.number) { return true }
         }
         return false
     }
