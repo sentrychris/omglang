@@ -90,14 +90,26 @@ function omg_bytes_to_list(b) {
     return Array.from(b.a.subarray(0, b.n));
 }
 
+// What a program asks for at once, or an error when there is no memory for it: the
+// number may have come from anywhere. The engines say so with a RangeError. `most` is
+// for lists: Node ends without an error on the way to one that is too long for it.
+function _omg_ask_room(what, count, most, make) {
+    try {
+        if (count <= most) return make(Number(count));
+    } catch (e) {
+        if (!(e instanceof RangeError)) throw e;
+    }
+    return omg_panic('SystemError.Limit', what + '(): there is no memory for ' + count + ' items');
+}
+
 function omg_bytes_repeat(item, count) {
     if (!omg_is_int(count)) omg_panic('TypeError', 'bytes_repeat() expects (int, int)');
     if (count < 0) omg_panic('ValueError', 'bytes_repeat() count must be non-negative, got ' + count);
     const c = omg_byte_check(item);
-    const n = Number(count);
-    const a = new Uint8Array(n);
-    if (c !== 0) a.fill(c);
-    return new OmgBytes(a, n);
+    return new OmgBytes(_omg_ask_room('bytes_repeat', count, Infinity, (n) => {
+        const a = new Uint8Array(n);
+        return c === 0 ? a : a.fill(c);
+    }), Number(count));
 }
 
 // `count` zeros that copies of the program have together. No program can copy
@@ -105,7 +117,7 @@ function omg_bytes_repeat(item, count) {
 function omg_bytes_shared(count) {
     if (!omg_is_int(count)) omg_panic('TypeError', 'bytes_shared() expects an int');
     if (count < 0) omg_panic('ValueError', 'bytes_shared() count must be non-negative, got ' + count);
-    const b = omg_bytes_repeat(0, count);
+    const b = new OmgBytes(_omg_ask_room('bytes_shared', count, Infinity, (n) => new Uint8Array(n)), Number(count));
     b.fixed = true;
     return b;
 }
@@ -1542,9 +1554,8 @@ function omg_dict_delete(d, k) {
 function omg_list_repeat(item, count) {
     if (!omg_is_int(count)) omg_panic('TypeError', 'list_repeat() count must be an int');
     if (count < 0) omg_panic('ValueError', 'list_repeat() count must be non-negative, got ' + count);
-    const n = Number(count);
-    const out = new Array(n);
-    for (let i = 0; i < n; i++) out[i] = item;
+    const out = _omg_ask_room('list_repeat', count, 1 << 27, (n) => new Array(n));
+    for (let i = 0; i < out.length; i++) out[i] = item;
     return out;
 }
 

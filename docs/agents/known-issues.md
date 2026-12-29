@@ -25,8 +25,9 @@ and so behaves like the x86-64 column. Two things differ:
 
 Through C the holders of one value are counted with 32 bits: a program with 34 GB
 of lists that all hold the same list goes wrong. Nothing looks for that.
-More items than there is room for end a program with "out of memory" and
-exit code 1, which cannot be caught.
+`list_repeat`, `bytes_repeat` and `bytes_shared` raise SystemError.Limit when
+there is no room for what they are asked for. Everywhere else a program without
+memory ends with "out of memory" and exit code 1, which cannot be caught.
 Deep recursion fails cleanly everywhere with a catchable RuntimeError,
 and so does comparing two values that contain themselves.
 The text after the error kind differs between back ends; tests compare

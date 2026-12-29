@@ -73,7 +73,7 @@ More of them, and chance: [`std/math`](std/math.md) and [`std/random`](std/rando
 | `append(list, item)` | put `item` at the end of this list. It gives nothing back |
 | `list_pop(list)` / `list_pop(list, index)` | take the last item out of the list, or the one at `index`, and give it |
 | `list_truncate(list, n)` | keep the first `n` items |
-| `list_repeat(item, n)` | a new list with `item` in it `n` times |
+| `list_repeat(item, n)` | a new list with `item` in it `n` times; SystemError.Limit when there is not so much memory |
 | `dict_keys(d)` | the keys, in the order in which they were put in |
 | `has_key(d, k)` | is there such a key? The same as `k in d` |
 | `dict_delete(d, k)` | take a key out; `true` if it was there |
@@ -99,7 +99,7 @@ A [byte list](03-language-tour.md#byte-lists) holds numbers from 0 to 255 in one
 | | |
 | --- | --- |
 | `to_bytes(x)` | a new byte list from a list of integers 0–255, from the UTF-8 bytes of a string, or a copy of a byte list |
-| `bytes_repeat(value, n)` | a new byte list holding `value` (0–255) `n` times |
+| `bytes_repeat(value, n)` | a new byte list holding `value` (0–255) `n` times; SystemError.Limit when there is not so much memory |
 | `bytes_copy(src, from, dst, to, count)` | copy `count` bytes of byte list `src`, from index `from`, into byte list `dst` at index `to` |
 | `value_to_bytes(v)` | any value as a byte list, to send or keep it; objects need `value_to_bytes(v, [Class, ...])` |
 | `bytes_to_value(b)` | the value again; `bytes_to_value(b, [Class, ...])` with the same classes |
