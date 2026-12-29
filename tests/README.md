@@ -72,7 +72,8 @@ OS_BOOT_PART=1/2 tests/run.sh os-boot    # the same for the parts of os-boot
 each to whoever has the least to do. A new suite needs no line there, only one that takes minutes
 does. Each run shows at its end how long the longest took, and `OMG_TEST_TIMES=FILE` keeps
 all of them. A check that took 20 seconds says so, and with `OMG_TEST_LONG=2` one that took two.
-How many machines there are for each system stands in `scripts/ci-systems.sh`.
+How many machines there are for each system stands in `scripts/ci-systems.sh`, which also decides what a pull request
+is tested with ([ADR 94](../docs/adr/0094-the-language-is-tested-first.md)).
 
 ### Tests of OMG OS on a crowded computer
 
@@ -262,7 +263,7 @@ take its place:
 | `tests/os-check.sh`    | `fsck` on OMG OS, in QEMU: the disk of the running system is checked while others write to it, taken from them and given back; then disks whose lists, contents and maps of free room are damaged are checked, repaired and used again, also the one that the machine runs from. Skipped like `os-boot` |
 | `tests/os-backup.sh`   | `omg-backup` on OMG OS, in QEMU, with two USB sticks: one is pulled out while a version is written and plugged in again, the other one has too little room. Then `fsck` looks at both and `recover.py` gets the files out. Skipped like `os-boot`, and without dosfstools, mtools, exfatprogs and sleuthkit |
 | `tests/web.sh`         | The browser bundles: built by `scripts/build-web.sh`, then loaded and run the way the site's playground loads them (`tests/web-bundles.mjs`): the playground bundle, every stage of the explorer bundle, and the JavaScript the explorer generates, linked with the runtime. Needs `node` |
-| `tests/scripts.sh`     | `scripts/ci-systems.sh`, which decides when a pull request can do without macOS, and `scripts/ci-tested.sh`, which finds out whether the same files were tested before; that each suite is in one part of `run.sh --part`; and that `side_by_side` adds up counts and notices a suite that stops early; and that `scripts/cc-cache/cc`, which keeps what the C compiler made on the macOS machines of CI, compiles whatever is new and nothing twice; and that `scripts/check-bin.sh` finds binaries that are not from the source, also one that copies itself |
+| `tests/scripts.sh`     | `scripts/ci-systems.sh`, which decides what a pull request is tested with, and `scripts/ci-tested.sh`, which finds out whether the same files were tested before; that each suite is in one part of `run.sh --part`; and that `side_by_side` adds up counts and notices a suite that stops early; and that `scripts/cc-cache/cc`, which keeps what the C compiler made on the macOS machines of CI, compiles whatever is new and nothing twice; and that `scripts/check-bin.sh` finds binaries that are not from the source, also one that copies itself |
 | `tests/docs.sh`        | The Markdown pages: every relative link and heading exists, and no page holds a template tag that would stop the website from building (`tests/docs/check.omg`) |
 | `tests/process.sh`     | Programs that a program starts: `process_start`, `process_wait`, `process_stop`, `process_kill`, `process_event` and the signals, with pipes, files, a directory, an environment and a process group of their own, `std/process`, `fork` beside them; sockets that are a file on this machine; `tcp_poll` with pipes and files. On the VM, built, and through C (`tests/process/*.omg`) |
 | `tests/release.sh`     | The notes that `scripts/release-notes.omg` takes out of the changelog. The files of a release are built and tried by the Release workflow instead (`docs/agents/releasing.md`) |

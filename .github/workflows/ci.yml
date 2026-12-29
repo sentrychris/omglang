@@ -88,8 +88,8 @@ jobs:
         run: scripts/check-bin.sh --since "$BEFORE"
 
   # What there is to do. Everything, with two exceptions:
-  #   - A pull request that cannot change anything on macOS does not wait
-  #     for one of its machines; scripts/ci-systems.sh has the rule.
+  #   - A pull request that changes only the language, or only OMG OS or pages, is
+  #     tested without some of it; scripts/ci-systems.sh has the rules.
   #   - A push to main whose files a pull request has just been tested with,
   #     every byte of them, is not tested again; scripts/ci-tested.sh finds
   #     that out. What the pull request left out is done now. It is the same
@@ -103,8 +103,10 @@ jobs:
       actions: read
     outputs:
       list: ${{ steps.pick.outputs.list }}
+      boots: ${{ steps.pick.outputs.boots }}
       others: ${{ steps.pick.outputs.others }}
-      mark: ${{ steps.pick.outputs.mark }}
+      level: ${{ steps.pick.outputs.level }}
+      tree: ${{ steps.pick.outputs.tree }}
     steps:
       # For a pull request this is a merge commit: its first parent is
       # main, so the difference between the two is the change.
@@ -120,28 +122,23 @@ jobs:
         run: |
           set -o pipefail
           tree=$(git rev-parse 'HEAD^{tree}')
-          tested=$(scripts/ci-tested.sh "$tree")
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            list=$(git diff --name-only HEAD^1 HEAD | scripts/ci-systems.sh)
+            needs=$(git diff --name-only HEAD^1 HEAD | scripts/ci-systems.sh)
           else
-            list=$(scripts/ci-systems.sh < /dev/null)
+            needs=$(scripts/ci-systems.sh < /dev/null)
           fi
-          how=all
-          [ "$list" = "$(scripts/ci-systems.sh < /dev/null)" ] || how=some
-          case "$tested" in
-            all) list='[]' ;;
-            some) [ $how = all ] && list=$(scripts/ci-systems.sh --rest) || list='[]' ;;
-          esac
-          echo "these files, $tree, were tested before: $tested"
-          echo "$list"
+          level=$(sed -n 's/^level=//p' <<< "$needs")
+          tested=$(scripts/ci-tested.sh "$tree")
+          if scripts/ci-systems.sh --covers "$tested" "$level"; then
+            level=$tested needs=$(scripts/ci-systems.sh --rest all)
+          elif [ "$level" = all ]; then
+            needs=$(scripts/ci-systems.sh --rest "$tested")
+          fi
           {
-            echo "list=$list"
-            echo "others=$([ "$tested" = no ] && echo true || echo false)"
-            echo "mark=tested-$how-$tree"
-          } >> "$GITHUB_OUTPUT"
-          if [ "$tested" != no ]; then
-            echo "A pull request was tested with exactly these files ($tested systems), so that is not done again." >> "$GITHUB_STEP_SUMMARY"
-          fi
+            echo "These files, $tree, need: $level. A pull request was tested with exactly these files: $tested."
+            echo "What such a word means is in scripts/ci-systems.sh. What is not done now is done on main, before any release."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          { sed "s/^level=.*/level=$level/" <<< "$needs"; echo "tree=$tree"; } | tee -a "$GITHUB_OUTPUT"
 
   # The native toolchain, built and tested on all systems. It writes
   # machine code itself (OMG -> bytecode -> x86-64 or ARM), and this is a
@@ -151,7 +148,7 @@ jobs:
   # suite also puts the conformance corpus and the examples through
   # `--build --target c` wherever a C compiler is installed.
   native:
-    name: Native toolchain (${{ matrix.os }}, ${{ matrix.part }})
+    name: Native toolchain (${{ matrix.os }}, ${{ matrix.suites }}, ${{ matrix.part }})
     needs: [seed-c, systems]
     if: needs.systems.outputs.list != '[]'
     runs-on: ${{ matrix.os }}
@@ -230,9 +227,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/cc-kept
-          key: cc-macos-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: cc-macos-${{ matrix.suites }}-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            cc-macos-${{ matrix.part }}-
+            cc-macos-${{ matrix.suites }}-${{ matrix.part }}-
             cc-macos-
 
       # The bootstrap on a system with no omg for it: one C file, one
@@ -327,7 +324,7 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends samba || true
 
       - name: Run end-to-end test suite
-        run: tests/run.sh --part ${{ matrix.part }} 2>&1 | tee tests.log
+        run: tests/run.sh ${{ matrix.suites }} --part ${{ matrix.part }} 2>&1 | tee tests.log
 
       # The cross-backend regression program, interpreted by the
       # native driver and built to an executable.
@@ -362,7 +359,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/cc-kept
-          key: cc-macos-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: cc-macos-${{ matrix.suites }}-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Summarise failure
         if: failure()
@@ -370,7 +367,7 @@ jobs:
           for f in check-bin.log native-build.log native-rebuild.log tests.log regressions.log; do
             [ -f "$f" ] || continue
             {
-              echo "### ${{ matrix.os }}, ${{ matrix.part }}: tail of $f"
+              echo "### ${{ matrix.os }}, ${{ matrix.suites }} ${{ matrix.part }}: tail of $f"
               echo '```'
               tail -n 60 "$f"
               echo '```'
@@ -381,7 +378,7 @@ jobs:
           last=$(ls -t native-build.log native-rebuild.log tests.log regressions.log 2>/dev/null | head -n 1 || true)
           if [ -n "$last" ]; then
             msg=$(tail -n 60 "$last" | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-            echo "::error title=${{ matrix.os }}, ${{ matrix.part }} $last::$msg"
+            echo "::error title=${{ matrix.os }}, ${{ matrix.suites }} ${{ matrix.part }} $last::$msg"
           fi
 
   # OMG-OS (tools/os/), booted. The other jobs check the disk image byte
@@ -391,32 +388,16 @@ jobs:
   # it is installed here, and the suite must not skip itself. The kernel for
   # 64-bit ARM starts here too (os-arm), which needs a compiler for it.
   #
-  # Four computers share the work. Some of the hosted runners are half as
-  # fast as others, and one of those did not get through all of it when there
-  # were two.
+  # scripts/ci-systems.sh shares the work among computers.
   os-boot:
     name: ${{ matrix.name }}
     needs: systems
-    if: needs.systems.outputs.others == 'true'
+    if: needs.systems.outputs.boots != '[]'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: OMG-OS boots (QEMU), 1/2
-            logs: os-boot-1
-            boot: 1/2
-            suites: os-boot
-          - name: OMG-OS boots (QEMU), 2/2
-            logs: os-boot-2
-            boot: 2/2
-            suites: os os-boot
-          - name: OMG OS with its programs (QEMU), 1/2
-            logs: os-programs-1
-            suites: --part 1/2 handheld-card os-arm os-system os-unix os-install os-sticks os-stick os-backup os-check os-self os-net os-ssh os-processors
-          - name: OMG OS with its programs (QEMU), 2/2
-            logs: os-programs-2
-            suites: --part 2/2 handheld-card os-arm os-system os-unix os-install os-sticks os-stick os-backup os-check os-self os-net os-ssh os-processors
+        include: ${{ fromJSON(needs.systems.outputs.boots) }}
     permissions:
       contents: read
     steps:
@@ -615,7 +596,7 @@ jobs:
       - name: Leave the mark
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ needs.systems.outputs.mark }}
+          name: tested-${{ needs.systems.outputs.level }}-${{ needs.systems.outputs.tree }}
           path: tested.txt
           retention-days: 14
           overwrite: true

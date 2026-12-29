@@ -212,7 +212,7 @@ the others. A suite for a new program also goes into the list `PROGRAMS` there.
 | `keep` | `tools/lib/keep.omg`: a store cut off, damaged, and shared by several programs at once |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
 | `macos` | machine code for macOS on Linux: the corpus, `tests/process` and `omg` itself in a stand-in for macOS (needs `gcc-aarch64-linux-gnu` and `qemu-user`); on a Mac the signature |
-| `scripts` | the rule for when a pull request can skip macOS; the runner's way of running tests side by side; the compile cache of the macOS job |
+| `scripts` | the rule for what a pull request is tested with; the runner's way of running tests side by side; the compile cache of the macOS job |
 | `docs` | links, headings and template tags in the Markdown pages |
 | `release` | the notes of a release, taken out of the changelog |
 | `conformance` | the corpus on the VM, x64, C and JS; x64-only strictness checks |
@@ -290,6 +290,11 @@ again. Pull requests start with what earlier runs compiled; runs on main
 start from nothing. To see on Linux what a change does on a system without
 machine code, build `omg` with `scripts/build.sh --target c` (and do not
 commit it), with clang as `cc`, and run `tests/run.sh`.
+
+A pull request that touches only the language, `std/`, pages and their tests runs the suites for the language on every
+system, those for programs on Linux, and OMG OS. `main` runs the rest right after the merge
+([ADR 94](../adr/0094-the-language-is-tested-first.md)). So keep a change to the language and one to a program apart; the
+rules are in `scripts/ci-systems.sh`.
 
 No job installs Rust. `codeql.yml` scans the code, Rust included; leave
 it alone.
