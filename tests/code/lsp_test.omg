@@ -1,0 +1,276 @@
+;;;omg
+
+# tests/code/lsp_test.omg: language servers, with one that is made up (made_up_server.omg) and can be slow, wrong and dying, and with omg-lsp.
+
+import "std/json" as json
+import "user.omg" as user
+import "../../tools/code/app.omg" as app
+import "../../tools/code/base/uri.omg" as uris
+
+alloc t := user.suite("lsp")
+alloc dir := user.folder("lsp")
+make_dir(dir + "/state")
+alloc OMG := env_get("OMG") ?? "bin/omg"
+alloc HERE := current_dir
+
+# A window with a made-up server for the language "made".
+proc begin(name, orders) {
+    alloc place := user.folder("lsp/" + name)
+    alloc log := place + "-log"
+    alloc wb := app.make([place], {state: "", size: [1100, 700]})
+    wb.languages.add({id: "made", aliases: ["Made"], extensions: [".made"]})
+    alloc u := user.User(wb)
+    u.dir := place
+    u.log := log
+    u.orders := orders
+    wb.servers.add({id: "made", name: "Made Server", languages: ["made"], argv: [OMG, HERE + "/tests/code/made_up_server.omg", log], settings: ["made"], init: proc(c) { return u.orders }})
+    return u
+}
+proc said(u) {
+    if not file_exists(u.log) { return [] }
+    alloc out := []
+    alloc h := file_open(u.log, "r")
+    alloc lines := file_read(h)
+    file_close(h)
+    alloc from := 0
+    loop true {
+        alloc at := str_find(lines, "\n", from)
+        if at < 0 { return out }
+        append(out, json.parse(lines[from:at]))
+        from := at + 1
+    }
+}
+proc heard(u, method) { return [m for m in said(u) if (m.method ?? "") == method] }
+proc client_of(u) { return u.wb.servers.clients.made }
+proc runs(u): Bool { return has_key(u.wb.servers.clients, "made") and client_of(u).state == "running" }
+# What the server thinks the text is.
+proc its_text(u, uri): String {
+    alloc out := [none]
+    client_of(u).ask("test/text", {uri: uri}, proc(v, e) { out[0] := [v] })
+    u.wait("the text of the server", proc() { return out[0] != none })
+    return out[0] == none ? "" : out[0][0]
+}
+
+# --- start, texts, changes ---
+
+alloc seed := [7]
+proc some(n: Int): Int {
+    seed[0] := (seed[0] * 1103515245 + 12345) & 0x7fffffff
+    return (seed[0] >> 8) % n
+}
+alloc BITS := ["a", "ä", "字", "😀", "\n", "", "xyz", "é\nb", "\n\n", "😀😀"]
+proc border(b, at) {
+    alloc out := at
+    loop out > 0 and out < length(b) and (b[out] & 0xc0) == 0x80 { out -= 1 }
+    return out
+}
+proc in_step(encoding) {
+    alloc u := begin("sync-" + encoding, {offers: {positionEncoding: encoding, textDocumentSync: {openClose: true, change: 2, save: {includeText: true}}}, says: {}})
+    user.put(u.dir + "/a.made", "one ä 字 😀 two\nthree\n😀é\n")
+    u.open(u.dir + "/a.made")
+    t.check(u.wait("the server runs", proc() { return runs(u) }), f"{encoding}: it is started for its language")
+    alloc m := u.editor().model
+    t.eq(client_of(u).encoding, encoding, "the positions that it wants")
+    for i in 0..60 {
+        alloc edits := []
+        alloc line := some(m.line_count())
+        alloc text := m.line(line)
+        # one or two ranges in one step, at the borders of characters
+        alloc a := border(text, some(length(text) + 1))
+        alloc b := border(text, some(length(text) + 1))
+        if a > b { [a, b] := [b, a] }
+        append(edits, {range: [line, a, line, b], text: BITS[some(length(BITS))]})
+        if line + 2 < m.line_count() and some(2) == 0 { append(edits, {range: [line + 1, 0, line + 2, 0], text: BITS[some(length(BITS))]}) }
+        m.edit(edits, {})
+        if i % 7 == 0 { m.undo() }
+        if i % 20 == 0 { t.eq(its_text(u, m.uri), m.text(), f"{encoding}: after change {i} it knows the text") }
+    }
+    t.eq(its_text(u, m.uri), m.text(), f"{encoding}: at the end, too")
+    u.command("workbench.action.files.save", none)
+    u.wait("saved", proc() { return length(heard(u, "textDocument/didSave")) > 0 })
+    t.eq(heard(u, "textDocument/didSave")[0].params.text, m.text(), "what is saved is said with its text, when it wants that")
+    u.wb.servers.quit()
+}
+for encoding in ["utf-16", "utf-8", "utf-32"] { in_step(encoding) }
+
+# --- dying, slow, hanging, wrong ---
+
+alloc BASIC := {textDocumentSync: {openClose: true, change: 2, save: true}, hoverProvider: true}
+alloc u := begin("dying", {offers: BASIC, says: {"textDocument/hover": {"$die": true}}})
+user.put(u.dir + "/a.made", "hello\n")
+u.open(u.dir + "/a.made")
+u.wait("the server runs", proc() { return runs(u) })
+alloc m := u.editor().model
+m.edit([{range: [0, 0, 0, 0], text: "x"}], {})
+alloc answers := []
+u.wb.languages.ask_first("hover", m, {at: [0, 1]}, proc(v, p) { append(answers, v) })
+u.wait("an answer", proc() { return length(answers) > 0 })
+t.eq(answers, [none], "who has asked a server that dies hears that there is nothing")
+t.check(u.wait("it runs again", proc() { return runs(u) }), "it is started again")
+t.eq(its_text(u, m.uri), "xhello\n", "and hears of the text as it is now")
+for i in 0..3 {
+    alloc turn := client_of(u).turn
+    client_of(u).ask("textDocument/hover", {}, proc(v, e) { })
+    u.wait("dead", proc() { return client_of(u).turn > turn })
+    u.wait("it runs again", proc() { return runs(u) })
+}
+t.eq(length(heard(u, "initialize")), 5, "four times it is started again")
+client_of(u).ask("textDocument/hover", {}, proc(v, e) { })
+u.wait("failed", proc() { return client_of(u).state == "failed" })
+u.rest(700)
+t.eq([client_of(u).state, length(heard(u, "initialize"))], ["failed", 5], "after the fifth time in three minutes it is left alone")
+t.check(u.find("", "The Made Server server crashed 5 times in the last 3 minutes.*") != none, "and the user hears of it")
+u.wb.servers.quit()
+
+u := begin("slow", {offers: BASIC, says: {"textDocument/hover": {"$wait": 60, result: {contents: "slow"}}, "textDocument/definition": {"$hang": true}, "shutdown": {"$hang": true}}})
+user.put(u.dir + "/a.made", "hello\n")
+u.open(u.dir + "/a.made")
+m := u.editor().model
+answers := []
+alloc stop := u.wb.languages.ask_first("hover", m, {at: [0, 1]}, proc(v, p) { append(answers, v) })
+u.wait("the server runs", proc() { return runs(u) })
+stop := u.wb.languages.ask_first("hover", m, {at: [0, 1]}, proc(v, p) { append(answers, v) })
+u.rest(20)
+stop()
+u.wait("cancelled", proc() { return length(heard(u, "$/cancelRequest")) > 0 })
+u.rest(100)
+t.eq(length([a for a in answers if a != none]), 0, "an answer that nobody waits for any more is cancelled and not given")
+alloc t0 := clock_ms()
+client_of(u).ask("textDocument/definition", {}, proc(v, e) { })
+u.write("typed")
+t.check(clock_ms() - t0 < 200, "a server that hangs stops nobody from typing")
+u.wb.servers.restart("")
+t.check(u.wait("it runs again", proc() { return runs(u) and length(heard(u, "initialize")) == 2 }), "one that hangs can be started again")
+t.eq(its_text(u, m.uri), "typedhello\n", "and knows all")
+u.wb.servers.quit()
+
+u := begin("wrong", {offers: BASIC, says: {initialize: {"$error": {code: -32603, message: "no way"}}}})
+user.put(u.dir + "/a.made", "hello\n")
+u.open(u.dir + "/a.made")
+u.wait("failed", proc() { return has_key(u.wb.servers.clients, "made") and client_of(u).state == "failed" })
+t.eq([client_of(u).state, client_of(u).why], ["failed", "no way"], "one that refuses to begin is left alone")
+u.wb.servers.quit()
+
+# answers that make no sense must not stop the editor
+u := begin("nonsense", {offers: {textDocumentSync: 2, hoverProvider: true, completionProvider: {triggerCharacters: ["."]}, definitionProvider: {}, documentSymbolProvider: true, codeActionProvider: true, foldingRangeProvider: true, inlayHintProvider: true,
+    semanticTokensProvider: {legend: {tokenTypes: ["class"], tokenModifiers: []}, full: true}, referencesProvider: true, documentHighlightProvider: true, codeLensProvider: {}, documentLinkProvider: {}, colorProvider: true, selectionRangeProvider: true, signatureHelpProvider: {}, renameProvider: {prepareProvider: true}, documentFormattingProvider: true}, says: {}})
+user.put(u.dir + "/a.made", "hello\nthere\n")
+u.open(u.dir + "/a.made")
+u.wait("the server runs", proc() { return runs(u) })
+m := u.editor().model
+alloc METHODS := {hover: "hover", completion: "completion", definition: "definition", symbols: "documentSymbol", actions: "codeAction", folding: "foldingRange", inlay: "inlayHint", semantic: "semanticTokens/full", references: "references",
+    highlights: "documentHighlight", lens: "codeLens", links: "documentLink", colors: "documentColor", selection: "selectionRange", signature: "signatureHelp", format: "formatting"}
+for nonsense in [none, [], {}, 5, "text", [5], [none], [{}], {items: [{}]}, [{range: {start: {line: 99, character: 99}, end: {line: -1, character: 2}}}], {contents: [{}, none]}, {data: [1, 2]}] {
+    alloc says := {}
+    for _, method in METHODS { says["textDocument/" + method] := {result: nonsense} }
+    alloc told := [false]
+    client_of(u).ask("test/orders", {says: says}, proc(v, e) { told[0] := true })
+    u.wait("told", proc() { return told[0] })
+    for kind in METHODS {
+        told[0] := false
+        u.wb.languages.ask_all(kind, m, {at: [0, 1], range: [0, 0, 1, 0], places: [[0, 1]], new_name: "x", why: "auto", trigger: "", problems: []}, proc(v) { told[0] := true })
+        u.wait(f"an answer about {kind} from nonsense", proc() { return told[0] })
+    }
+}
+t.check(runs(u) and client_of(u).nonsense > 50, "nonsense from a server stops nothing")
+u.wb.servers.quit()
+
+# --- what a server can ask for ---
+
+u := begin("asking", {offers: BASIC, says: {}, after: [
+    {id: 1, method: "workspace/configuration", params: {items: [{section: "made.deep"}, {section: "made"}, {section: "nobody"}, {scopeUri: uris.of_path(dir + "/lsp"), section: "made.deep.er"}]}},
+    {id: 2, method: "workspace/workspaceFolders"},
+    {id: 3, method: "client/registerCapability", params: {registrations: [
+        {id: "w", method: "workspace/didChangeWatchedFiles", registerOptions: {watchers: [{globPattern: "**/*.json"}]}},
+        {id: "f", method: "textDocument/formatting", registerOptions: {documentSelector: [{language: "made"}]}},
+        {id: "g", method: "textDocument/definition", registerOptions: {documentSelector: [{language: "other"}]}}]}},
+    {id: 4, method: "made/unknown", params: {}},
+    {method: "made/unknown"}, {method: "window/logMessage", params: {"type": 3, message: "log this"}}
+]})
+u.wb.settings.define("made.deep.er", {type: "number", default: 3, description: "x"})
+u.wb.settings.define("made.flat", {type: "boolean", default: true, description: "x"})
+user.put(u.dir + "/a.made", "one two\nthree\n")
+user.put(u.dir + "/b.made", "one b\n")
+user.put(u.dir + "/c.made", "one c\n")
+u.open(u.dir + "/a.made")
+u.wait("the server runs", proc() { return runs(u) })
+m := u.editor().model
+proc answer_to(id) { return [a for a in said(u) if (a.id ?? none) == id and not has_key(a, "method")] }
+u.wait("answers", proc() { return length(answer_to(4)) > 0 })
+t.eq(answer_to(1)[0].result, [{er: 3}, {deep: {er: 3}, flat: true}, none, 3], "it asks for settings")
+t.eq(answer_to(2)[0].result, [{uri: uris.of_path(u.dir), name: "asking"}], "and for folders")
+t.eq(answer_to(4)[0].error.code, -32601, "what nobody knows is refused")
+u.wait("registered", proc() { return u.wb.languages.has("format", m) })
+t.eq([u.wb.languages.has("format", m), u.wb.languages.has("definition", m), u.wb.languages.has("hover", m)], [true, false, true], "what it can do besides is known later")
+t.check(str_find(u.wb.output.channel("Made Server").text(), "log this") >= 0, "what it logs is in its channel")
+u.wb.files.on_disk.fire({created: [u.dir + "/x.json", u.dir + "/x.txt"], changed: [], deleted: []})
+u.wait("a file", proc() { return length(heard(u, "workspace/didChangeWatchedFiles")) > 0 })
+t.eq(heard(u, "workspace/didChangeWatchedFiles")[0].params.changes, [{uri: uris.of_path(u.dir + "/x.json"), "type": 1}], "files that it watches")
+u.wb.settings.use_file("user", u.dir + "-settings.json")
+u.wb.settings.take("user", "{\"made.flat\": false}")
+u.wait("settings", proc() { return length(heard(u, "workspace/didChangeConfiguration")) > 1 })
+t.eq(heard(u, "workspace/didChangeConfiguration")[-1].params.settings, {made: {deep: {er: 3}, flat: false}}, "settings that change are told")
+answers := []
+proc ask_it(messages) { client_of(u).ask("test/send", {messages: messages}, proc(v, e) { }) }
+ask_it([{id: 9, method: "window/showMessageRequest", params: {"type": 3, message: "Do it?", actions: [{title: "Yes", more: 1}, {title: "No"}]}}])
+u.wait("the question", proc() { return u.has("button", "Yes") })
+u.click("button", "Yes")
+u.wait("the answer", proc() { return length(answer_to(9)) > 0 })
+t.eq(answer_to(9)[0].result, {title: "Yes", more: 1}, "it asks the user")
+
+# changes to several files: one step
+proc uri(n) { return uris.of_path(u.dir + "/" + n) }
+proc first_word(new) { return [{range: {start: {line: 0, character: 0}, end: {line: 0, character: 3}}, newText: new}] }
+proc on_disk(n) { return bytes_to_string(file_bytes(u.dir + "/" + n)) }
+proc file_bytes(p) {
+    alloc h := file_open(p, "rb")
+    alloc out := file_read(h)
+    file_close(h)
+    return to_bytes(out)
+}
+ask_it([{id: 10, method: "workspace/applyEdit", params: {label: "Rename", edit: {documentChanges: [
+    {textDocument: {uri: uri("a.made"), version: m.version}, edits: first_word("eins")}, {textDocument: {uri: uri("b.made"), version: none}, edits: first_word("eins")}, {kind: "create", uri: uri("new.made")},
+    {textDocument: {uri: uri("new.made"), version: none}, edits: [{range: {start: {line: 0, character: 0}, end: {line: 0, character: 0}}, newText: "new"}]}, {kind: "rename", oldUri: uri("c.made"), newUri: uri("d.made")}]}}}])
+u.wait("the answer", proc() { return length(answer_to(10)) > 0 })
+t.eq(answer_to(10)[0].result, {applied: true}, "it changes files")
+t.eq([m.text(), on_disk("d.made"), file_exists(u.dir + "/c.made")], ["eins two\nthree\n", "one c\n", false], "an open one and one that moves")
+u.wait("they are saved", proc() { return on_disk("b.made") == "eins b\n" and on_disk("new.made") == "new" })
+t.eq([on_disk("b.made"), on_disk("new.made"), length(u.wb.editors.pages())], ["eins b\n", "new", 1], "and those that are not open")
+u.command("undo", none)
+t.check(u.has("button", "Undo in 3 Files"), "Undo asks whether it is meant for all files")
+u.click("button", "Undo in 3 Files")
+u.wait("all back", proc() { return on_disk("b.made") == "one b\n" })
+t.eq([m.text(), on_disk("b.made"), on_disk("new.made")], ["one two\nthree\n", "one b\n", ""], "and takes it back in all of them")
+u.command("redo", none)
+u.click("button", "Redo in 3 Files")
+u.wait("all again", proc() { return on_disk("b.made") == "eins b\n" })
+t.eq([m.text(), on_disk("b.made")], ["eins two\nthree\n", "eins b\n"], "Redo, too")
+ask_it([{id: 11, method: "workspace/applyEdit", params: {edit: {changes: {n[0]: n[1] for n in [[uri("a.made"), first_word("zwei")], [uri("gone.made"), first_word("zwei")]]}}}}])
+u.wait("the answer", proc() { return length(answer_to(11)) > 0 })
+t.eq([answer_to(11)[0].result.applied, m.text()], [false, "eins two\nthree\n"], "all of it or nothing")
+t.eq(client_of(u).nonsense, 0, "all was understood")
+u.wb.servers.quit()
+
+# --- the real one, which is in the editor itself ---
+
+alloc own := user.folder("lsp/omg")
+user.put(own + "/a.omg", ";;;omg\n\n# Says hello.\nproc greet(name) {\n    return \"Hello, \" + name\n}\nemit greet(\"Ada\")\nemit gret(1)\n")
+alloc wb := app.make([own], {state: "", size: [1100, 700]})
+u := user.User(wb)
+u.open(own + "/a.omg")
+m := u.editor().model
+t.check(u.wait("problems", proc() { return length(wb.markers.of(m.uri)) > 0 }), "omg-lsp is there without being installed")
+t.eq([wb.markers.of(m.uri)[0].range[0], wb.markers.of(m.uri)[0].severity], [7, "error"], "and finds what is wrong")
+proc first(kind, how) {
+    alloc out := []
+    wb.languages.ask_first(kind, m, how, proc(v, p) { append(out, v) })
+    u.wait(kind, proc() { return length(out) > 0 })
+    return length(out) == 0 ? none : out[0]
+}
+t.eq(first("definition", {at: [6, 6]})[0].range[:2], [3, 5], "where something is written")
+t.check(str_find(first("hover", {at: [6, 6]}).text, "Says hello.") > 0, "what is said about it")
+t.eq([s.name for s in first("symbols", {})], ["greet"], "what is in a file")
+t.check("greet" in [i.label for i in first("completion", {at: [7, 7]}).items], "suggestions")
+t.eq(wb.servers.clients["omg-lsp"].nonsense, 0, "all was understood")
+wb.servers.quit()
+t.finish()

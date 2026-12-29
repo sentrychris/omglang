@@ -1,0 +1,103 @@
+;;;omg
+
+# tests/code/made_up_server.omg
+#
+# A language server that does what a test wants: slow, wrong, dying, or as good as can be. It is started as `omg made_up_server.omg LOG`, takes
+# its orders from initializationOptions, and writes every message that it gets to the file LOG, one line of JSON each.
+#
+#     {offers: {...}               its capabilities
+#      says: {method: result}      what it answers; {"$wait": ms, "$die": true, "$hang": true, "$error": {...}, "$first": [messages], result: ...}
+#                                  does something else before
+#      after: [messages]}          what it sends when it has heard "initialized"
+#
+# It knows the texts, changed as the editor says, in the positions that were agreed upon ("test/text" gives one back), and answers "words" for
+# completion with those that begin with what is before the caret, when nothing else is said.
+
+import "std/json" as json
+import "../../tools/lsp/rpc.omg" as rpc
+import "../../tools/code/lang/units.omg" as units
+import "../../tools/code/text/buffer.omg" as buffer
+
+try { signal_action("PIPE", "ignore") } except { }
+alloc wire := rpc.Wire(file_open("/dev/stdin", "rb"), file_open("/dev/stdout", "wb"))
+alloc log := file_open(args[1], "ab")
+alloc orders := {offers: {}, says: {}, after: []}
+alloc encoding := "utf-16"
+alloc texts := {}
+alloc waiting := []            # [when, message]
+
+proc send(m) { return wire.send(json.stringify({jsonrpc: "2.0", **m})) }
+proc change(b, c) {
+    if not has_key(c, "range") { return buffer.Buffer(string_bytes(c.text)) }
+    alloc lines := units.Lines(b)
+    alloc r := units.range(lines, c.range, encoding)
+    b.replace(r[0], r[1], r[2], r[3], string_bytes(c.text))
+    return b
+}
+proc carry_out(m, s) {
+    alloc result := s
+    if type_of(s) == 6 and (has_key(s, "$wait") or has_key(s, "$first") or has_key(s, "$die") or has_key(s, "$hang") or has_key(s, "$error") or has_key(s, "result")) {
+        for f in s["$first"] ?? [] { send(f) }
+        if has_key(s, "$die") {
+            sleep_ms(s["$wait"] ?? 0)
+            exit(3)
+        }
+        if has_key(s, "$hang") { return none }
+        if has_key(s, "$wait") {
+            append(waiting, [clock_ms() + s["$wait"], {id: m.id, result: s.result ?? none}])
+            return none
+        }
+        if has_key(s, "$error") { return send({id: m.id, error: s["$error"]}) }
+        result := s.result ?? none
+    }
+    return send({id: m.id, result: result})
+}
+proc handle(m) {
+    file_write(log, string_bytes(json.stringify(m) + "\n"))
+    if not has_key(m, "method") { return none }
+    alloc p := m.params ?? {}
+    if m.method == "initialize" {
+        orders := {offers: {}, says: {}, after: [], **(p.initializationOptions ?? {})}
+        encoding := orders.offers.positionEncoding ?? "utf-16"
+        if has_key(orders.says, "initialize") { return carry_out(m, orders.says.initialize) }
+        return send({id: m.id, result: {capabilities: orders.offers, serverInfo: {name: "made up", version: "0.1"}}})
+    }
+    if m.method == "initialized" {
+        for one in orders.after { send(one) }
+        return none
+    }
+    if m.method == "shutdown" { return send({id: m.id, result: none}) }
+    if m.method == "exit" { return exit(0) }
+    if m.method == "textDocument/didOpen" { texts[p.textDocument.uri] := buffer.Buffer(string_bytes(p.textDocument.text)) }
+    if m.method == "textDocument/didChange" { for c in p.contentChanges { texts[p.textDocument.uri] := change(texts[p.textDocument.uri], c) } }
+    if m.method == "textDocument/didClose" { dict_delete(texts, p.textDocument.uri) }
+    if m.method == "$/cancelRequest" {
+        for w in waiting { if w[1].id == p.id { send({id: p.id, error: {code: -32800, message: "cancelled"}}) } }
+        waiting := [w for w in waiting if w[1].id != p.id]
+    }
+    if not has_key(m, "id") { return none }
+    if m.method == "test/text" { return send({id: m.id, result: has_key(texts, p.uri) ? bytes_to_string(texts[p.uri].bytes()) : none}) }
+    if m.method == "test/send" {
+        for one in p.messages { send(one) }
+        return send({id: m.id, result: none})
+    }
+    if m.method == "test/orders" {
+        orders := {**orders, **p, says: {**orders.says, **(p.says ?? {})}}
+        return send({id: m.id, result: none})
+    }
+    if has_key(orders.says, m.method) { return carry_out(m, orders.says[m.method]) }
+    return send({id: m.id, error: {code: -32601, message: f"no {m.method}"}})
+}
+loop true {
+    alloc now := clock_ms()
+    for w in waiting { if w[0] <= now { send(w[1]) } }
+    waiting := [w for w in waiting if w[0] > now]
+    alloc b := wire.next()
+    if b == none {
+        if not wire.open { exit(1) }
+        wire.fill(length(waiting) > 0 ? 3 : 1000)
+        continue
+    }
+    alloc m := rpc.parsed(b)
+    if m != none { handle(m) }
+}

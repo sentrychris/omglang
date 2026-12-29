@@ -1,0 +1,487 @@
+;;;omg
+
+# tools/code/lang/client.omg
+#
+# One language server, as the Language Server Protocol 3.17 has it: starting and ending it, what it can do, the texts it knows, questions and
+# answers. What the answers mean for the editor is in features.omg, and which server is for which language in servers.omg.
+#
+#     alloc c := client.Client(wb, spec, [folder, ...])
+#     c.start()
+#     c.open(model)                          # tells it of the text, and of every change from now on
+#     alloc stop := c.ask("textDocument/hover", params, proc(result, error) { ... })
+#     c.leave()
+#
+# The window never waits for it. A server that dies is started again and told everything anew, unless it has died five times in three minutes.
+# One that hangs hurts nobody: whoever asked can stop asking, and at the end it is killed.
+
+import "std/json" as json
+import "std/path" as path
+import "../base/event.omg" as event
+import "../base/run.omg" as run
+import "../base/uri.omg" as uris
+import "../text/buffer.omg" as buffer
+import "capabilities.omg" as capabilities
+import "units.omg" as units
+
+alloc REST := 10                       # ms: changes that come close to each other go together
+alloc TOO_LONG := 60000                # ms after which a server that has not answered the first question is said to hang
+alloc GOODBYE := 2000                  # ms that it has to answer "shutdown"
+alloc CRASHES := 5                     # when it has died so often within
+alloc WITHIN := 180000                 # so many ms, it is left alone
+alloc BIG := 50 << 20                  # texts of more bytes are kept from servers, as in VS Code
+alloc CANCELLED := -32800
+alloc MODIFIED := -32801
+
+# spec: {id, name, argv, languages: [...], settings: [names of sections], init: a dict or a proc(client), env, ids: {our language: theirs}}
+class Client {
+    alloc state := "stopped"           # "starting", "running", "stopped" (for now or by the user) or "failed" (for good)
+    alloc program := none
+    alloc offers := {}                 # its capabilities
+    alloc later := {}                  # and those it registered later: id -> {method, options}
+    alloc encoding := "utf-16"
+    alloc info := {}                   # {name, version}, as it says
+    alloc last := 0                    # the number of the last question
+    alloc asked := {}                  # number -> {method, fn, since}
+    alloc docs := {}                   # uri -> {model, shadow, changes, stop}
+    alloc held := []                   # what waits until it is ready
+    alloc crashes := []                # when it died
+    alloc timer := 0
+    alloc why := ""                    # what went wrong last
+    alloc work := {}                   # token -> {title, text, part, stop}
+    alloc trace := "off"
+
+    proc init(wb, spec: Dict, folders: [String]) {
+        self.wb := wb
+        self.spec := spec
+        self.folders := folders
+        self.name := spec.name
+        self.on_state := event.Event()         # the client: it runs, or does not any more
+        self.on_offers := event.Event()        # the methods that are there or gone since a moment ago: [method, ...]
+        self.on_work := event.Event()          # the client: something that it does has begun, gone on or ended
+        self.hears := {}                       # method -> proc(params): notices that it sends
+        self.answers := {}                     # method -> proc(params, answer(result), refuse(text)): what it can ask us
+        self.on_tell := event.Event()          # [method, params]: what others have to say to it is said now ("didSave" ...), for features.omg
+        self.log := wb.output.channel(spec.name)
+        capabilities.answer_all(self)
+    }
+    proc works(): Bool { return self.state == "running" }
+    proc root(): String { return length(self.folders) > 0 ? self.folders[0] : "" }
+
+    # --- its life ---
+
+    proc start() {
+        if self.state == "starting" or self.state == "running" { return none }
+        self.state := "starting"
+        self.why := ""
+        self.trace := self.wb.settings.get(f"{self.spec.id}.trace.server") ?? "off"
+        if self.trace != "messages" and self.trace != "verbose" and self.trace != "compact" { self.trace := "off" }
+        alloc mine := [0]
+        alloc options := {speaks: "messages", env: {**(self.spec.env ?? {})}}
+        if self.root() != "" and is_dir(self.root()) { options.dir := self.root() }
+        try {
+            self.program := run.Program(self.wb.win, self.spec.argv, options, {
+                hear: proc(m) { if mine[0] == self.turn { self.take(m) } }, complain: proc(text) { self.log.write(text) }, ended: proc(code) { if mine[0] == self.turn { self.ended(code) } }
+            })
+        } except e {
+            self.program := none
+            self.state := "failed"
+            self.why := e
+            self.log.line(f"[Error - {stamp()}] Couldn't start {self.name} ({list_join(self.spec.argv, " ")}): {e}")
+            self.on_state.fire(self)
+            return none
+        }
+        self.turn += 1
+        mine[0] := self.turn
+        self.log.line(f"[Info  - {stamp()}] Starting {self.name}: {list_join(self.spec.argv, " ")}")
+        alloc root := self.root()
+        alloc wants := self.spec.init ?? none
+        self.last += 1
+        alloc number := self.last
+        self.asked[number + ""] := {method: "initialize", since: clock_ms(), fn: proc(result, error) { self.begun(result, error) }}
+        self.write({jsonrpc: "2.0", id: number, method: "initialize", params: {
+            processId: getpid(), clientInfo: {name: "OMG Code", version: "1.0"}, locale: "en", rootPath: root == "" ? none : root, rootUri: root == "" ? none : uris.of_path(root),
+            capabilities: capabilities.of_client(self.spec), initializationOptions: type_of(wants) == 7 ? wants(self) : wants, trace: self.trace == "compact" ? "messages" : self.trace,
+            workspaceFolders: root == "" ? none : [folder_said(f) for f in self.folders]
+        }})
+        alloc turn := self.turn
+        self.wb.win.after(TOO_LONG, proc() {
+            if self.turn == turn and self.state == "starting" { self.log.line(f"[Error - {stamp()}] {self.name} has not answered for {TOO_LONG // 1000} seconds. It may still come; 'Restart' starts it again.") }
+        })
+        self.on_state.fire(self)
+        return none
+    }
+    alloc turn := 0                    # which start this is: what comes from the one before means nothing any more
+
+    proc begun(result, error) {
+        if type_of(result) != 6 {
+            self.why := error == none ? "it gave no answer" : (error.message ?? "")
+            self.log.line(f"[Error - {stamp()}] {self.name} client: couldn't create connection to server. {self.why}")
+            self.state := "failed"
+            self.program.stop()
+            return self.on_state.fire(self)
+        }
+        self.offers := result.capabilities ?? {}
+        if self.offers == none { self.offers := {} }
+        self.info := result.serverInfo ?? {}
+        self.encoding := self.offers.positionEncoding ?? "utf-16"
+        if self.encoding not in ["utf-8", "utf-16", "utf-32"] { self.encoding := "utf-16" }
+        self.state := "running"
+        self.tell("initialized", {})
+        self.on_tell.fire(["initialized", none])
+        for uri, d in self.docs { self.say_open(d) }
+        self.on_offers.fire([])
+        alloc rest := self.held
+        self.held := []
+        for m in rest { if not has_key(m, "id") or has_key(self.asked, m.id + "") { self.write(m) } }
+        return self.on_state.fire(self)
+    }
+    # It is gone, and nobody has asked for that.
+    proc ended(code) {
+        alloc was := self.state
+        self.forget()
+        if was == "failed" {
+            self.state := "failed"
+            return none
+        }
+        alloc now := clock_ms()
+        append(self.crashes, now)
+        self.log.line(f"[Error - {stamp()}] The {self.name} server has ended (code {code}).")
+        if length(self.crashes) >= CRASHES {
+            if now - self.crashes[0] <= WITHIN {
+                self.state := "failed"
+                self.why := f"The {self.name} server crashed {CRASHES} times in the last 3 minutes. The server will not be restarted. See the output for more information."
+                self.crashes := []
+                self.log.line(f"[Error - {stamp()}] {self.why}")
+                self.wb.notify.error(self.why, [{title: "Go to output", run: proc() { self.log.show(false) }}, {title: "Restart", run: proc() { self.start() }}])
+                return self.on_state.fire(self)
+            }
+            self.crashes := self.crashes[1:]
+        }
+        self.state := "stopped"
+        self.on_state.fire(self)
+        # one that dies before it has said anything will do so again: a little more time each time
+        return self.wb.win.after(100 * length(self.crashes), proc() { if self.state == "stopped" and not self.unwanted { self.start() } })
+    }
+    alloc unwanted := false            # it was stopped on purpose
+    # What was known of the one that is gone; who waits for answers is told that there are none.
+    proc forget() {
+        self.turn += 1
+        self.program := none
+        self.state := "stopped"
+        self.offers := {}
+        self.later := {}
+        self.work := {}
+        self.held := []
+        alloc open := self.asked
+        self.asked := {}
+        for id, q in open {
+            alloc fn := q.fn
+            if q.method != "initialize" { fn(none, {code: CANCELLED, message: "the server has ended"}) }
+        }
+        self.on_offers.fire([])
+        return self.on_work.fire(self)
+    }
+    # End it in good order: "shutdown", its answer, "exit", and by force when it does not go.
+    proc stop() {
+        self.unwanted := true
+        alloc p := self.program
+        if p == none { return none }
+        alloc was := self.state
+        self.flush()
+        if was == "running" {
+            alloc done := [false]
+            alloc turn := self.turn
+            proc over() {
+                if done[0] { return none }
+                done[0] := true
+                p.send({jsonrpc: "2.0", method: "exit"})
+                return p.stop()
+            }
+            self.write({jsonrpc: "2.0", id: "bye", method: "shutdown"})
+            self.bye := over
+            self.wb.win.after(GOODBYE, over)
+        } else { p.kill() }
+        self.forget()
+        return self.on_state.fire(self)
+    }
+    alloc bye := none
+    # The window is about to go: say it, and do not wait. finish() waits, a moment.
+    proc leave() {
+        self.unwanted := true
+        if self.program == none { return none }
+        if self.state == "running" {
+            self.flush()
+            self.write({jsonrpc: "2.0", id: "bye", method: "shutdown"})
+            self.write({jsonrpc: "2.0", method: "exit"})
+        }
+        return none
+    }
+    proc finish() {
+        if self.program == none { return none }
+        self.turn += 1
+        self.program.leave()
+        self.program := none
+        self.state := "stopped"
+        return none
+    }
+    proc restart() {
+        self.crashes := []
+        self.stop()
+        self.unwanted := false
+        return self.start()
+    }
+
+    # --- messages ---
+
+    proc write(m: Dict) {
+        if self.program == none { return none }
+        if self.trace != "off" { self.trace_out(m) }
+        return self.program.send(m)
+    }
+    # Say something that has no answer.
+    proc tell(method: String, params) {
+        alloc m := {jsonrpc: "2.0", method: method, params: params}
+        if self.state == "running" { self.write(m) } elif self.state == "starting" { append(self.held, m) }
+        return none
+    }
+    # Ask something. fn(result, error) is called once, unless the proc that this gives was called before. error: none or {code, message, data}.
+    proc ask(method: String, params, fn: Proc): Proc {
+        if self.state != "running" and self.state != "starting" {
+            fn(none, {code: CANCELLED, message: "the server does not run"})
+            return proc() { }
+        }
+        self.flush()
+        self.last += 1
+        alloc id := self.last
+        self.asked[id + ""] := {method: method, fn: fn, since: clock_ms()}
+        alloc m := {jsonrpc: "2.0", id: id, method: method, params: params}
+        if params == none { dict_delete(m, "params") }
+        if self.state == "running" { self.write(m) } else { append(self.held, m) }
+        return proc() {
+            if has_key(self.asked, id + "") {
+                dict_delete(self.asked, id + "")
+                if self.state == "running" { self.tell("$/cancelRequest", {id: id}) }
+            }
+        }
+    }
+    proc take(m: Dict) {
+        if self.trace != "off" { self.trace_in(m) }
+        if not has_key(m, "method") {
+            alloc id := (m.id ?? none) + ""
+            if id == "bye" {
+                if self.bye != none { self.bye() }
+                return none
+            }
+            if not has_key(self.asked, id) { return none }
+            alloc q := self.asked[id]
+            dict_delete(self.asked, id)
+            alloc fn := q.fn
+            if has_key(m, "error") and type_of(m.error) == 6 {
+                alloc code := m.error.code ?? 0
+                if code != CANCELLED and code != MODIFIED and code != -32802 and q.method != "initialize" { self.log.line(f"[Error - {stamp()}] Request {q.method} failed.\n  Message: {m.error.message ?? ""}\n  Code: {code}") }
+                return fn(none, {code: code, message: m.error.message ?? "", data: m.error.data ?? none})
+            }
+            return fn(m.result ?? none, none)
+        }
+        alloc params := m.params ?? none
+        if has_key(m, "id") {
+            alloc id2 := m.id
+            alloc told := [false]
+            proc answer(result) {
+                if told[0] { return none }
+                told[0] := true
+                return self.write({jsonrpc: "2.0", id: id2, result: result})
+            }
+            proc refuse(text) {
+                if told[0] { return none }
+                told[0] := true
+                return self.write({jsonrpc: "2.0", id: id2, error: {code: -32603, message: text}})
+            }
+            alloc fn2 := self.answers[m.method] ?? none
+            if fn2 == none { return self.write({jsonrpc: "2.0", id: id2, error: {code: -32601, message: f"Unhandled method {m.method}"}}) }
+            if self.sense(m.method, proc() {
+                fn2(params, answer, refuse)
+                return true
+            }) != true { refuse("this makes no sense") }
+            return none
+        }
+        alloc fn3 := self.hears[m.method] ?? none
+        if fn3 != none { self.sense(m.method, proc() { return fn3(params) }) }
+        return none
+    }
+    # What fn makes of a message, or none when that cannot be done, because the message is not as the protocol has it: that must stop nobody.
+    proc sense(what: String, fn: Proc) {
+        try { return fn() } except e {
+            self.nonsense += 1
+            self.log.line(f"[Error - {stamp()}] {what}: this could not be understood: {e}")
+            if env_get("OMG_CODE_TRACE") != none { raise() }
+        }
+        return none
+    }
+    alloc nonsense := 0                # how often that was so
+    alloc pull_later := proc(doc, ms) { return none }      # features.omg puts its own here: ask what is wrong with a text, so soon
+    alloc health := none               # what rust-analyzer says about itself
+
+    # --- what it can do ---
+
+    # The options that it has for a method and a text (a dict, {} for none in particular), or none when it cannot. model: none for the whole folder.
+    proc offer(method: String, model) {
+        alloc at := capabilities.OFFERS[method] ?? none
+        if at != none {
+            alloc v := self.offers
+            for k in at { v := type_of(v) == 6 ? (v[k] ?? none) : none }
+            if v != none and v != false {
+                alloc options := type_of(v) == 6 ? v : {}
+                if model == none or self.fits(options.documentSelector ?? none, model) { return options }
+            }
+        }
+        for _, r in self.later {
+            if r.method == method and (model == none or self.fits(r.options.documentSelector ?? none, model)) { return r.options }
+        }
+        return none
+    }
+    # All options for a method, of the start and later ones: triggers of several have to be put together.
+    proc offers_of(method: String, model): [Dict] {
+        alloc out := []
+        alloc first := self.offer(method, model)
+        if first != none { append(out, first) }
+        for _, r in self.later { if r.method == method and (model == none or self.fits(r.options.documentSelector ?? none, model)) and r.options != first { append(out, r.options) } }
+        return out
+    }
+    proc fits(selector, model): Bool {
+        if type_of(selector) != 5 { return self.knows(model) }
+        for f in selector {
+            if type_of(f) == 4 {
+                if f == self.their_language(model) { return true }
+                continue
+            }
+            if (f.language ?? none) != none and f.language != "*" and f.language != self.their_language(model) { continue }
+            if (f.scheme ?? none) != none and f.scheme != "*" and f.scheme != uris.scheme(model.uri) { continue }
+            if (f.pattern ?? none) != none and not capabilities.matches(f.pattern, model.path, self.folders) { continue }
+            return true
+        }
+        return false
+    }
+    proc knows(model): Bool { return has_key(self.docs, model.uri) }
+    proc their_language(model): String { return (self.spec.ids ?? {})[model.language] ?? model.language }
+    proc add_offer(r: Dict) {
+        self.later[r.id] := {method: r.method, options: type_of(r.registerOptions ?? none) == 6 ? r.registerOptions : {}}
+        return none
+    }
+
+    # --- the texts that are open ---
+
+    proc open(model) {
+        if has_key(self.docs, model.uri) or model.buffer.size > BIG { return none }
+        alloc d := {model: model, uri: model.uri, shadow: model.buffer.snapshot(), changes: [], stop: none, version: model.version, language: model.language}
+        d.stop := model.on_change.on(proc(e) { self.changed(d, e) })
+        self.docs[model.uri] := d
+        if self.state == "running" { self.say_open(d) }
+        return none
+    }
+    proc sync(): Dict {
+        alloc s := self.offers.textDocumentSync ?? none
+        if type_of(s) == 2 { return {openClose: s != 0, change: s, save: s != 0 ? {} : none} }
+        return type_of(s) == 6 ? s : {openClose: false, change: 0}
+    }
+    proc say_open(d) {
+        d.changes := []
+        d.shadow := d.model.buffer.snapshot()
+        d.version := d.model.version
+        if not (self.sync().openClose ?? false) and self.offer("textDocument/didOpen", d.model) == none { return none }
+        return self.tell("textDocument/didOpen", {textDocument: {uri: d.uri, languageId: self.their_language(d.model), version: d.version, text: with_ends(d.model, d.model.bytes())}})
+    }
+    proc close(model) { return self.close_uri(model.uri) }
+    proc close_uri(uri: String) {
+        alloc d := self.docs[uri] ?? none
+        if d == none { return none }
+        self.flush()
+        d.stop()
+        dict_delete(self.docs, uri)
+        if self.state == "running" and (self.sync().openClose ?? false) { self.tell("textDocument/didClose", {textDocument: {uri: uri}}) }
+        return none
+    }
+    # The changes are said a moment later, but always before a question.
+    proc changed(d, e) {
+        alloc now := e.model.buffer.snapshot()
+        if self.state == "running" {
+            alloc kind := self.sync().change ?? 0
+            if kind == 2 {
+                alloc lines := units.Lines(d.shadow)
+                for c in e.changes { append(d.changes, {range: units.span(lines, c.range, self.encoding), text: with_ends(d.model, c.text)}) }
+            } elif kind == 1 { d.changes := ["all"] }
+            if self.timer == 0 and kind != 0 {
+                self.timer := self.wb.win.after(REST, proc() {
+                    self.timer := 0
+                    self.flush()
+                })
+            }
+        }
+        d.shadow := now
+        d.version := e.version
+        return none
+    }
+    proc flush() {
+        if self.state != "running" { return none }
+        for uri, d in self.docs {
+            if length(d.changes) == 0 { continue }
+            alloc list := d.changes
+            d.changes := []
+            if list[0] == "all" { list := [{text: with_ends(d.model, d.model.bytes())}] }
+            self.tell("textDocument/didChange", {textDocument: {uri: uri, version: d.version}, contentChanges: list})
+        }
+        return none
+    }
+    # The text as the server knows it by now, to look up what its columns mean. It does not change any more.
+    proc lines_of(model) { return units.Lines(has_key(self.docs, model.uri) ? self.docs[model.uri].shadow : model) }
+    proc saved(model) {
+        if self.state != "running" or not self.knows(model) { return none }
+        self.flush()
+        alloc save := self.sync().save ?? none
+        if save == none or save == false { save := self.offer("textDocument/didSave", model) }
+        if save == none { return none }
+        return self.tell("textDocument/didSave", {textDocument: {uri: model.uri}, **(type_of(save) == 6 and (save.includeText ?? false) ? {text: with_ends(model, model.bytes())} : {})})
+    }
+
+    # --- the log ---
+
+    proc trace_out(m) {
+        alloc id := m.id ?? none
+        if has_key(m, "method") { return self.note(id == none ? f"Sending notification '{m.method}'." : f"Sending request '{m.method} - ({id})'.", m.params ?? none, "Params") }
+        return self.note(f"Sending response '({id})'.", m.result ?? m.error ?? none, "Result")
+    }
+    proc trace_in(m) {
+        alloc id := m.id ?? none
+        if has_key(m, "method") { return self.note(id == none ? f"Received notification '{m.method}'." : f"Received request '{m.method} - ({id})'.", m.params ?? none, "Params") }
+        alloc q := self.asked[id + ""] ?? none
+        return self.note(q == none ? f"Received response '({id})'." : f"Received response '{q.method} - ({id})' in {clock_ms() - q.since}ms.", m.result ?? m.error ?? none, "Result")
+    }
+    proc note(text, what, title) {
+        self.log.line(f"[Trace - {stamp()}] {text}")
+        if self.trace == "verbose" { self.log.line(f"{title}: {what == none ? "null" : json.pretty(what, 4)}\n\n") }
+        return none
+    }
+}
+
+proc folder_said(f: String): Dict { return {uri: uris.of_path(f), name: path.basename(f)} }
+# Bytes as a text with the ends of lines that the file has.
+proc with_ends(model, b: Bytes): String {
+    if model.eol == "\n" { return bytes_to_string(b) }
+    alloc n := buffer.newlines(b, 0, length(b))
+    if n == 0 { return bytes_to_string(b) }
+    alloc out := bytes_repeat(0, length(b) + n)
+    alloc at := 0
+    for c in b {
+        if c == 10 {
+            out[at] := 13
+            at += 1
+        }
+        out[at] := c
+        at += 1
+    }
+    return bytes_to_string(out)
+}
+proc stamp(): String {
+    alloc t := time_ms() // 1000 % 86400
+    return f"{t // 3600:02}:{t // 60 % 60:02}:{t % 60:02}"
+}

@@ -1,0 +1,401 @@
+;;;omg
+
+# tools/code/lang/servers.omg
+#
+# Which language server is for which text: they are started when the first text of their language is opened, one for the whole window, told about
+# files, folders and settings, and ended with the window.
+#
+#     wb.servers.add({id: "my-server", name: "Mine", languages: ["mine"], argv: ["mine-server", "--stdio"], settings: ["mine"]})     # as in table.omg
+#     wb.servers.of(model)             # the clients (client.omg) that know this text
+#     wb.servers.when_ready(model, fn)
+
+import "std/path" as path
+import "../base/event.omg" as event
+import "../base/run.omg" as run
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "capabilities.omg" as capabilities
+import "client.omg" as client
+import "features.omg" as features
+import "settings.omg" as settings
+import "table.omg" as table
+
+# Where a program is, by its name: on the path, in the folders that are open (what npm and Python put there), and where those who install servers
+# without a system's help put them. "" when it is nowhere.
+proc find_program(name: String, folders: [String]): String {
+    if name == "" { return "" }
+    if path.is_abs(name) { return file_exists(name) and not is_dir(name) ? name : "" }
+    alloc home := env_get("HOME") ?? env_get("USERPROFILE") ?? ""
+    alloc dirs := []
+    for f in folders { dirs := [*dirs, f + "/node_modules/.bin", f + "/.venv/bin", f + "/venv/bin", f + "/.venv/Scripts", f + "/vendor/bin"] }
+    dirs := [*dirs, *split(env_get("PATH") ?? "", util.WINDOWS ? ";" : ":")]
+    if env_get("GOBIN") != none { append(dirs, env_get("GOBIN")) }
+    if env_get("GOPATH") != none { append(dirs, env_get("GOPATH") + "/bin") }
+    if home != "" { dirs := [*dirs, home + "/.local/bin", home + "/.cargo/bin", home + "/go/bin", home + "/.npm-global/bin", home + "/.dotnet/tools", home + "/.ghcup/bin", home + "/.nimble/bin", home + "/.local/share/coursier/bin"] }
+    if not util.WINDOWS { dirs := [*dirs, "/usr/local/bin", "/opt/homebrew/bin", "/usr/local/go/bin"] }
+    for d in dirs {
+        if d == "" { continue }
+        for end in util.WINDOWS ? [".exe", ".cmd", ".bat"] : [""] { if file_exists(d + "/" + name + end) and not is_dir(d + "/" + name + end) { return d + "/" + name + end } }
+    }
+    return ""
+}
+proc split(s: String, by: String): [String] {
+    alloc out := []
+    alloc from := 0
+    loop true {
+        alloc at := str_find(s, by, from)
+        if at < 0 { break }
+        append(out, s[from:at])
+        from := at + length(by)
+    }
+    append(out, s[from:])
+    return out
+}
+# The nearest folder above a file with one of these files in it, or "".
+proc root_of(p: String, names: [String]): String {
+    alloc d := path.dirname(p)
+    loop d != "" {
+        for n in names { if file_exists(d + "/" + n) { return d } }
+        alloc up := path.dirname(d)
+        if up == d or up == "." { break }
+        d := up
+    }
+    return ""
+}
+
+class Servers {
+    alloc specs := []
+    alloc clients := {}                # id -> Client
+    alloc known := {}                  # id of a model -> {model, uri, language, clients, bag}
+    alloc missing := {}                # language -> the servers that would be for it
+    alloc asked := {}                  # languages for which the user was asked in this window
+    alloc found := {}                  # the name of a program -> where it is
+    proc init(wb) {
+        self.wb := wb
+        self.on_change := event.Event()        # a client has another state, or does something
+        self.specs := table.LIST[:]
+        self.bag := event.Bag()
+    }
+    # A server that is not in the table, or another idea about one that is.
+    proc add(spec: Dict) {
+        alloc old := none
+        for s in self.specs { if s.id == spec.id { old := s } }
+        alloc made := {name: spec.id, languages: [], settings: [], **(old ?? {}), **spec}
+        self.specs := [made, *[s for s in self.specs if s.id != spec.id]]
+        self.again([spec.id])
+        return proc() {
+            self.specs := [s for s in self.specs if s.id != spec.id]
+            if old != none { append(self.specs, old) }
+            self.end(spec.id)
+        }
+    }
+    # The table, as the user has changed it with "omg.languageServers": {"id": false} or {"id": {command: [...], settings: {...}, ...}}.
+    proc live(): [Dict] {
+        alloc wishes := self.wb.settings.get("omg.languageServers") ?? {}
+        alloc out := []
+        alloc rest := {**wishes}
+        for s in self.specs {
+            alloc w := wishes[s.id] ?? none
+            dict_delete(rest, s.id)
+            if w == false or type_of(w) == 6 and (w.enabled ?? true) == false { continue }
+            append(out, type_of(w) == 6 ? changed(s, w) : s)
+        }
+        for id, w2 in rest { if type_of(w2) == 6 and has_key(w2, "command") and (w2.enabled ?? true) { append(out, changed({id: id, name: id, languages: [], settings: [id], argv: [], roots: []}, w2)) } }
+        # who is named by the user comes before those that are only there
+        return [*[s for s in out if s.first ?? false], *[s for s in out if not (s.first ?? false)]]
+    }
+    # Which ones are for this text: [[spec with its program found, or none], ...]
+    proc for_model(model): [Dict] {
+        alloc out := []
+        alloc roles := {}
+        alloc wanting := []
+        for s in self.live() {
+            if model.language not in s.languages or length(s.argv) == 0 { continue }
+            alloc role := s.role ?? ""
+            if has_key(roles, role) { continue }
+            if has_key(s, "needs") and not self.is_wanted(s, model) { continue }
+            alloc argv := self.argv_of(s, model)
+            if argv == none {
+                if role == "" and (s.ask ?? true) and has_key(s, "install") { append(wanting, s) }
+                continue
+            }
+            roles[role] := true
+            append(out, {**s, argv: argv})
+        }
+        self.missing[model.language] := has_key(roles, "") ? [] : wanting
+        return out
+    }
+    proc is_wanted(s, model): Bool {
+        if (s.first ?? false) and has_key(s, "asked") { return true }
+        for n in s.needs { for f in self.wb.folders { if file_exists(f + "/" + n) { return true } } }
+        return model.path != "" and root_of(model.path, s.needs) != ""
+    }
+    proc argv_of(s, model) {
+        if has_key(s, "own") and s.argv == [s.own] { return run.own(s.own) }
+        alloc name := s.argv[0]
+        if not has_key(self.found, name) or self.found[name] == "" or not file_exists(self.found[name]) { self.found[name] := find_program(name, [*self.wb.folders, *(model.path == "" ? [] : [root_of(model.path, [".venv", "venv", "node_modules"])])]) }
+        return self.found[name] == "" ? none : [self.found[name], *s.argv[1:]]
+    }
+
+    # --- texts come and go ---
+
+    proc opened(model) {
+        if has_key(self.known, model.id + "") { return none }
+        alloc k := {model: model, uri: model.uri, language: model.language, clients: [], bag: event.Bag()}
+        self.known[model.id + ""] := k
+        k.bag.add(model.on_state.on(proc(what) {
+            if what == "language" or what == "name" or model.uri != k.uri or model.language != k.language { self.moved(k) }
+        }))
+        self.connect(k)
+        return none
+    }
+    proc moved(k) {
+        if k.uri == k.model.uri and k.language == k.model.language { return none }
+        for c in k.clients { c.close_uri(k.uri) }
+        for owner in [c.spec.id for c in k.clients] { for o in [owner, owner + " "] { self.wb.markers.set(o, k.uri, []) } }
+        k.uri := k.model.uri
+        k.language := k.model.language
+        return self.connect(k)
+    }
+    # Begin, with the text in it, whatever is for its language.
+    proc connect(k) {
+        k.clients := []
+        alloc m := k.model
+        if m.buffer.size > client.BIG or uris.scheme(m.uri) not in ["file", "untitled"] { return none }
+        for s in self.for_model(m) {
+            alloc c := self.clients[s.id] ?? none
+            if c == none {
+                c := self.make(s, m)
+                self.clients[s.id] := c
+            }
+            append(k.clients, c)
+            c.open(m)
+            if c.state == "stopped" and not c.unwanted { c.start() } elif c.state == "running" { self.greeted(c, m) }
+        }
+        self.on_change.fire(none)
+        if length(k.clients) == 0 { self.offer_help(m) }
+        return none
+    }
+    # The server hears of a text while it runs: what is shown of it has to be asked for.
+    proc greeted(c, m) {
+        c.on_offers.fire([])
+        c.pull_later(c.docs[m.uri], 0)
+        return none
+    }
+    proc closed(model) {
+        alloc k := self.known[model.id + ""] ?? none
+        if k == none { return none }
+        dict_delete(self.known, model.id + "")
+        k.bag.empty()
+        for c in k.clients { c.close_uri(k.uri) }
+        return none
+    }
+    proc make(s, model) {
+        alloc folders := self.wb.folders[:]
+        if length(folders) == 0 and model.path != "" {
+            alloc r := root_of(model.path, s.roots ?? [])
+            folders := [r == "" ? path.dirname(model.path) : r]
+        }
+        alloc spec := {settings: [], **s}
+        if not has_key(spec, "init") and has_key(table.STARTS, s.id) { spec.init := table.STARTS[s.id] }
+        if s.id == "rust-analyzer" and not has_key(spec, "experimental") { spec.experimental := {serverStatusNotification: true} }
+        alloc c := client.Client(self.wb, spec, folders)
+        features.attach(c)
+        c.on_state.on(proc(x) {
+            if c.state == "running" { self.tell_settings(c) }
+            self.on_change.fire(c)
+        })
+        c.on_work.on(proc(x) { self.on_change.fire(c) })
+        return c
+    }
+
+    # --- what they are told ---
+
+    proc saved(model) {
+        for c in self.of(model) {
+            c.saved(model)
+            if has_key(c.docs, model.uri) { c.pull_later(c.docs[model.uri], 50) }
+        }
+        return none
+    }
+    # The disk has changed: {created, changed, deleted}, paths.
+    proc disk(e) {
+        for _, c in self.clients {
+            if c.state != "running" { continue }
+            alloc list := []
+            for what, number in {created: 1, changed: 2, deleted: 3} {
+                for p in e[what] ?? [] { if self.watches(c, p, number) { append(list, {uri: uris.of_path(p), "type": number}) } }
+            }
+            if length(list) > 0 { c.tell("workspace/didChangeWatchedFiles", {changes: list}) }
+        }
+        return none
+    }
+    proc watches(c, p, number): Bool {
+        alloc bit := number == 1 ? 1 : (number == 2 ? 2 : 4)
+        for _, r in c.later {
+            if r.method != "workspace/didChangeWatchedFiles" { continue }
+            for w in r.options.watchers ?? [] { if ((w.kind ?? 7) & bit) != 0 and capabilities.matches(w.globPattern, p, c.folders) { return true } }
+        }
+        return false
+    }
+    proc tell_settings(c) {
+        alloc all := {}
+        for s in c.spec.settings {
+            alloc v := settings.section(self.wb, s, c.root())
+            if v != none { settings.put(all, settings.split(s), v) }
+        }
+        return c.tell("workspace/didChangeConfiguration", {settings: all})
+    }
+    proc settings_changed(e) {
+        if e.affects("omg.languageServers") {
+            self.found := {}
+            alloc live := {s.id: s for s in self.live()}
+            for id in dict_keys(self.clients) { if not has_key(live, id) or differs(self.clients[id].spec, live[id]) { self.end(id) } }
+            for _, k in self.known { self.reconnect(k) }
+            return none
+        }
+        for _, c in self.clients { for s in c.spec.settings { if e.affects(s) {
+            self.tell_settings(c)
+            break
+        } } }
+        return none
+    }
+    proc folders_changed() {
+        for id, c in self.clients {
+            alloc added := [f for f in self.wb.folders if f not in c.folders]
+            alloc gone := [f for f in c.folders if f not in self.wb.folders]
+            if length(added) + length(gone) == 0 { continue }
+            alloc can := ((c.offers.workspace ?? {}).workspaceFolders ?? {})
+            alloc was_empty := length(c.folders) == 0
+            c.folders := self.wb.folders[:]
+            if c.state != "running" { continue }
+            if not was_empty and type_of(can) == 6 and (can.supported ?? false) {
+                c.tell("workspace/didChangeWorkspaceFolders", {event: {added: [client.folder_said(f) for f in added], removed: [client.folder_said(f) for f in gone]}})
+            } else { c.restart() }
+        }
+        return none
+    }
+
+    # --- for others ---
+
+    proc of(model): List { return model == none or not has_key(self.known, model.id + "") ? [] : self.known[model.id + ""].clients }
+    # Call fn when the servers of a text run, or when nothing more is to be expected.
+    proc when_ready(model, fn: Proc) {
+        proc open() { return length([c for c in self.of(model) if c.state == "starting" or c.state == "stopped" and not c.unwanted]) > 0 }
+        if not open() { return fn() }
+        alloc stop := none
+        stop := self.on_change.on(proc(c) {
+            if open() { return none }
+            stop()
+            fn()
+        })
+        return none
+    }
+    proc again(ids) {
+        for _, k in self.known { for s in self.specs { if s.id in ids and k.language in s.languages { self.reconnect(k) } } }
+        return none
+    }
+    proc reconnect(k) {
+        alloc want := [s.id for s in self.for_model(k.model)]
+        if want == [c.spec.id for c in k.clients] { return none }
+        for c in k.clients { if c.spec.id not in want { c.close_uri(k.uri) } }
+        return self.connect(k)
+    }
+    # Stop one for good, or until something is opened that wants it again.
+    proc end(id: String) {
+        alloc c := self.clients[id] ?? none
+        if c == none { return none }
+        c.stop()
+        dict_delete(self.clients, id)
+        for _, k in self.known { k.clients := [o for o in k.clients if o.spec.id != id] }
+        return self.on_change.fire(none)
+    }
+    proc restart(id: String) {
+        for i, c in self.clients { if id == "" or i == id { c.restart() } }
+        return none
+    }
+    proc quit() {
+        for _, c in self.clients { c.leave() }
+        for _, c2 in self.clients { c2.finish() }
+        return none
+    }
+
+    # --- one that is missing ---
+
+    # Tell once how to get it, unless the user said never.
+    proc offer_help(m) {
+        alloc list := self.missing[m.language] ?? []
+        alloc wb := self.wb
+        if length(list) == 0 or has_key(self.asked, m.language) or wb.settings.get("omg.languageServers.suggest") == false or m.language in wb.storage.get("languages.never", []) { return none }
+        # a text that was only opened by the editor itself, to change it, is no reason
+        if (wb.files.holders[m.uri] ?? 0) == 0 {
+            wb.win.after(300, proc() { if has_key(self.known, m.id + "") and (wb.files.holders[m.uri] ?? 0) > 0 and length(self.of(m)) == 0 { self.offer_help(m) } })
+            return none
+        }
+        self.asked[m.language] := true
+        alloc title := wb.languages.title(m.language)
+        wb.notify.info(f"Suggestions, problems and more for {title} come from a language server. {list[0].name} is not installed.", [
+            {title: "How to Install", run: proc() { return self.explain(m.language) }}, {title: "Not Now", run: proc() { }},
+            {title: f"Never for {title}", run: proc() { return wb.storage.set("languages.never", [*wb.storage.get("languages.never", []), m.language]) }}
+        ])
+        return none
+    }
+    proc explain(language: String) {
+        alloc wb := self.wb
+        alloc list := [s for s in self.specs if language in s.languages and has_key(s, "install")]
+        return wb.quick.pick([{text: s.name, detail: s.install, icon: "cloud-download", spec: s} for s in list], {hint: f"A language server for {wb.languages.title(language)}: Enter puts the command into a terminal"}, proc(it) {
+            if it == none { return none }
+            alloc how := it.spec.install
+            if how[:4] == "see " or how[:10] == "comes with" {
+                alloc page := it.spec.page ?? how[str_find(how, "http"):]
+                return wb.commands.run("vscode.open", page)
+            }
+            if has_key(wb, "terminals") and wb.commands.has("workbench.action.terminal.new") {
+                alloc t := wb.terminals.create({name: it.spec.name, focus: true})
+                return t.send(how, false)
+            }
+            wb.win.copy(how)
+            wb.notify.info(f"The command is on the clipboard: {how}", [])
+            return none
+        })
+    }
+}
+# An entry of the setting put into one of the table.
+proc changed(s: Dict, w: Dict): Dict {
+    alloc out := {**s}
+    if has_key(w, "command") { out.argv := type_of(w.command) == 5 ? w.command : [w.command, *(w.args ?? [])] }
+    if has_key(w, "command") or (w.enabled ?? false) == true {
+        # it was asked for, so it comes before others
+        out.first := true
+        out.asked := true
+    }
+    for k, name in {languages: "languages", name: "name", env: "env", roots: "roots", initializationOptions: "init", ids: "ids", role: "role", sections: "settings", experimental: "experimental"} { if has_key(w, k) { out[name] := w[k] } }
+    return out
+}
+proc differs(a: Dict, b: Dict): Bool { return a.argv[1:] != b.argv[1:] or path.basename(a.argv[0]) != path.basename(b.argv[0]) and not has_key(b, "own") or (a.env ?? none) != (b.env ?? none) }
+
+proc start(wb) {
+    alloc s := Servers(wb)
+    wb.servers := s
+    table.define(wb)
+    wb.settings.define("omg.languageServers", {type: "object", default: {}, description: "Language servers: by the name of each, false for one that is not wanted, or an object with command (a list), languages, initializationOptions, env and roots. A new name with a command and languages adds one.", additionalProperties: {type: ["boolean", "object"], properties: {command: {type: "array", items: {type: "string"}}, languages: {type: "array", items: {type: "string"}}, initializationOptions: {type: "object"}, env: {type: "object"}, roots: {type: "array", items: {type: "string"}}, enabled: {type: "boolean"}}}})
+    wb.settings.define("omg.languageServers.suggest", {type: "boolean", default: true, description: "Say how to get a language server when there is none for a file that is opened."})
+    wb.files.on_open.on(proc(m) { s.opened(m) })
+    wb.files.on_close.on(proc(m) { s.closed(m) })
+    wb.files.on_save.on(proc(m) { s.saved(m) })
+    wb.files.on_disk.on(proc(e) { s.disk(e) })
+    wb.settings.on_change.on(proc(e) { s.settings_changed(e) })
+    wb.on_folders.on(proc(e) { s.folders_changed() })
+    wb.on_quit.on(proc(w) { s.quit() })
+    # what a server wants done: a command of its own, or one of ours
+    wb.commands.add("_languages.run", {run: proc(a) {
+        alloc c := a.client
+        alloc offered := (c.offer("workspace/executeCommand", none) ?? {}).commands ?? []
+        for o in c.offers_of("workspace/executeCommand", none) { offered := [*offered, *(o.commands ?? [])] }
+        if a.command not in offered and wb.commands.has(a.command) { return wb.commands.run(a.command, a.args) }
+        return c.ask("workspace/executeCommand", {command: a.command, arguments: a.args}, proc(v, error) {
+            if error != none and error.code != client.CANCELLED { wb.notify.error(f"{c.name}: {error.message}", []) }
+        })
+    }})
+    return none
+}

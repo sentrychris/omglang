@@ -1,0 +1,807 @@
+;;;omg
+
+# tools/code/lang/features.omg
+#
+# What a language server knows, as providers of the editor (work/languages.omg): its answers in the words of the editor, with columns in bytes.
+# DESIGN.md, "Languages", says what each kind gives. Items keep what the server said in `raw`, for the questions that follow.
+#
+# An answer about a text that has changed since is thrown away, but for suggestions: the user goes on typing while they are on their way.
+
+import "../base/uri.omg" as uris
+import "../text/model.omg" as models
+import "../../apps/edit/files.omg" as old
+import "kinds.omg" as kinds
+import "units.omg" as units
+
+alloc TOKEN_TYPES := [
+    "namespace", "type", "class", "enum", "interface", "struct", "typeParameter", "parameter", "variable", "property", "enumMember", "event", "function", "method", "macro", "keyword",
+    "modifier", "comment", "string", "number", "regexp", "operator", "decorator", "label"
+]
+alloc TOKEN_MODIFIERS := ["declaration", "definition", "readonly", "static", "deprecated", "abstract", "async", "modification", "documentation", "defaultLibrary"]
+alloc SEVERITY := ["error", "error", "warning", "info", "hint"]        # by the number of the protocol
+alloc TAGS := {"1": "unnecessary", "2": "deprecated"}
+
+# --- texts -------------------------------------------------------------------------------
+
+# The lines of a text that a server speaks of: as it knows them if it is open, else from the disk. The last files stay for a moment.
+alloc read := {list: []}
+proc lines_at(c, uri: String) {
+    if has_key(c.docs, uri) { return units.Lines(c.docs[uri].shadow) }
+    alloc open := c.wb.files.get(uri)
+    if open != none { return units.Lines(open) }
+    alloc p := uris.to_path(uri)
+    if p == "" or not file_exists(p) or is_dir(p) { return none }
+    alloc time := file_mtime(p)
+    for e in read.list { if e.path == p and e.time == time { return e.lines } }
+    alloc lines := none
+    try { lines := units.Lines(old.read_bytes(p)) } except { return none }
+    read.list := [{path: p, time: time, lines: lines}, *read.list[:15]]
+    return lines
+}
+# The address of a file as the editor writes it: servers write the same one in several ways.
+proc uri_of(uri: String): String {
+    alloc p := uris.to_path(uri)
+    return p == "" ? uri : uris.of_path(p)
+}
+proc plain(r: Dict): [Int] { return [r.start.line, r.start.character, r.end.line, r.end.character] }
+proc range_in(c, uri: String, r: Dict): [Int] {
+    alloc lines := c.encoding == "utf-8" and not has_key(c.docs, uri) ? none : lines_at(c, uri)
+    return lines == none ? plain(r) : units.range(lines, r, c.encoding)
+}
+
+# A text in Markdown that says these words and nothing else.
+proc escaped(text: String): String {
+    alloc out := []
+    alloc start := true
+    for ch in text {
+        if ch == "\n" {
+            append(out, "\n\n")
+            start := true
+            continue
+        }
+        if start and (ch == " " or ch == "\t") {
+            append(out, ch == " " ? "&nbsp;" : "&nbsp;&nbsp;&nbsp;&nbsp;")
+            continue
+        }
+        start := false
+        append(out, str_find("\\`*_{}[]()#+-!~<>|", ch) >= 0 ? "\\" + ch : ch)
+    }
+    return list_join(out, "")
+}
+# MarkupContent, MarkedString, a list of them, or a text, as Markdown.
+proc markdown(v): String {
+    alloc t := type_of(v)
+    if t == 4 { return v }
+    if t == 5 { return list_join([s for s in [markdown(x) for x in v] if s != ""], "\n\n---\n\n") }
+    if t != 6 { return "" }
+    if has_key(v, "language") { return f"```{v.language}\n{v.value}\n```" }
+    alloc s := v.value ?? ""
+    if type_of(s) != 4 { return "" }
+    return (v.kind ?? "markdown") == "plaintext" ? escaped(s) : s
+}
+proc words(v): String { return v == none ? "" : (type_of(v) == 4 ? v : v + "") }
+
+# --- edits -------------------------------------------------------------------------------
+
+proc edits_in(c, uri: String, list): [Dict] {
+    if type_of(list) != 5 { return [] }
+    alloc lines := lines_at(c, uri)
+    return [{range: lines == none ? plain(e.range) : units.range(lines, e.range, c.encoding), text: e.newText ?? "", **((e.annotationId ?? none) != none ? {note: e.annotationId} : {})} for e in list]
+}
+# A WorkspaceEdit as {changes, notes}. notes: {id: {label, detail, ask}}, what the server says about groups of changes.
+proc edit_of(c, e): Dict {
+    alloc out := []
+    if type_of(e) != 6 { return {changes: out} }
+    if (e.documentChanges ?? none) != none {
+        for d in e.documentChanges {
+            alloc kind := d.kind ?? ""
+            alloc how := d.options ?? {}
+            if how == none { how := {} }
+            alloc note := (d.annotationId ?? none) == none ? {} : {note: d.annotationId}
+            if kind == "create" { append(out, {create: uri_of(d.uri), overwrite: how.overwrite ?? false, ignore: how.ignoreIfExists ?? false, **note}) } elif kind == "delete" {
+                append(out, {delete: uri_of(d.uri), ignore: how.ignoreIfNotExists ?? false, deep: how.recursive ?? false, **note})
+            } elif kind == "rename" { append(out, {rename: uri_of(d.oldUri), to: uri_of(d.newUri), overwrite: how.overwrite ?? false, ignore: how.ignoreIfExists ?? false, **note}) } else {
+                alloc uri := uri_of(d.textDocument.uri)
+                append(out, {uri: uri, edits: edits_in(c, uri, d.edits), version: d.textDocument.version ?? none})
+            }
+        }
+    } elif type_of(e.changes ?? none) == 6 {
+        for uri2, list in e.changes { append(out, {uri: uri_of(uri2), edits: edits_in(c, uri_of(uri2), list)}) }
+    }
+    alloc notes := {}
+    if type_of(e.changeAnnotations ?? none) == 6 { for id, n in e.changeAnnotations { notes[id] := {label: n.label ?? "", detail: n.description ?? "", ask: n.needsConfirmation ?? false} } }
+    return {changes: out, notes: notes}
+}
+
+# --- what is wrong -----------------------------------------------------------------------
+
+proc problems_in(c, uri: String, list): [Dict] {
+    alloc lines := lines_at(c, uri)
+    alloc out := []
+    for d in list ?? [] {
+        alloc code := d.code ?? none
+        alloc related := []
+        if type_of(d.relatedInformation ?? none) == 5 {
+            for r in d.relatedInformation {
+                alloc u := uri_of(r.location.uri)
+                append(related, {uri: u, range: range_in(c, u, r.location.range), text: words(r.message)})
+            }
+        }
+        append(out, {
+            range: lines == none ? plain(d.range) : units.range(lines, d.range, c.encoding), severity: SEVERITY[d.severity ?? 1] ?? "error", text: type_of(d.message ?? "") == 6 ? markdown(d.message) : words(d.message ?? ""),
+            source: words(d.source ?? none), code: words(code), link: type_of(d.codeDescription ?? none) == 6 ? words(d.codeDescription.href ?? none) : "", related: related,
+            tags: type_of(d.tags ?? none) == 5 ? [TAGS[t + ""] for t in d.tags if has_key(TAGS, t + "")] : [], raw: d
+        })
+    }
+    return out
+}
+
+# --- suggestions --------------------------------------------------------------------------
+
+proc command_of(c, v) { return type_of(v) == 6 and type_of(v.command ?? none) == 4 ? {title: v.title ?? "", command: "_languages.run", args: {client: c, command: v.command, args: v.arguments ?? []}} : none }
+
+proc suggestions(c, model, lines, answer): Dict? {
+    alloc list := answer
+    alloc partial := false
+    alloc usual := {}
+    if type_of(answer) == 6 {
+        list := answer.items ?? []
+        partial := answer.isIncomplete ?? false
+        usual := answer.itemDefaults ?? {}
+        if usual == none { usual := {} }
+    }
+    if type_of(list) != 5 { return none }
+    # nearly all have the same range, so the last one is kept
+    alloc last := none
+    alloc last_range := none
+    proc range(r) {
+        if last != none and last.start.character == r.start.character and last.end.character == r.end.character and last.start.line == r.start.line and last.end.line == r.end.line { return last_range }
+        last := r
+        last_range := units.range(lines, r, c.encoding)
+        return last_range
+    }
+    alloc items := []
+    for v in list {
+        alloc label := v.label ?? ""
+        alloc it := {label: label, kind: kinds.completion(v.kind ?? 0), insert: v.insertText ?? label, raw: v}
+        if it.insert == none { it.insert := label }
+        if (v.kind ?? 0) == 0 { it.kind := "property" }
+        alloc e := v.textEdit ?? none
+        if e != none {
+            it.insert := e.newText
+            if has_key(e, "range") { it.range := range(e.range) } else {
+                it.range := range(e.insert)
+                it.replace := range(e.replace)
+            }
+        } elif (usual.editRange ?? none) != none {
+            if (v.textEditText ?? none) != none { it.insert := v.textEditText }
+            if has_key(usual.editRange, "start") { it.range := range(usual.editRange) } else {
+                it.range := range(usual.editRange.insert)
+                it.replace := range(usual.editRange.replace)
+            }
+        }
+        if (v.insertTextFormat ?? usual.insertTextFormat ?? 1) == 2 { it.snippet := true }
+        if (v.insertTextMode ?? usual.insertTextMode ?? 2) == 1 { it.keep_blanks := true }
+        if (v.filterText ?? none) != none { it.filter := v.filterText }
+        if (v.sortText ?? none) != none { it.sort := v.sortText }
+        if v.preselect ?? false { it.preselect := true }
+        if (v.deprecated ?? false) == true or type_of(v.tags ?? none) == 5 and 1 in v.tags { it.deprecated := true }
+        alloc commit := v.commitCharacters ?? usual.commitCharacters ?? none
+        if commit != none { it.commit := commit }
+        more_of(c, model, it, v)
+        alloc d := v.labelDetails ?? none
+        if d != none {
+            # behind the name, and at the end of the row
+            if (d.detail ?? none) != none { it.label_detail := d.detail }
+            if (d.description ?? none) != none { it.description := d.description }
+        }
+        if not has_key(v, "data") and has_key(usual, "data") { v.data := usual.data }
+        append(items, it)
+    }
+    return {items: items, partial: partial == true}
+}
+# What can also come later, from "completionItem/resolve".
+proc more_of(c, model, it, v) {
+    if (v.detail ?? none) != none { it.detail := v.detail }
+    if (v.documentation ?? none) != none { it.docs := markdown(v.documentation) }
+    if type_of(v.additionalTextEdits ?? none) == 5 and length(v.additionalTextEdits) > 0 { it.edits := edits_in(c, model.uri, v.additionalTextEdits) }
+    if (v.command ?? none) != none { it.command := command_of(c, v.command) }
+    return none
+}
+
+# --- places ------------------------------------------------------------------------------
+
+# Location, LocationLink, or a list of them.
+proc places(c, model, v) {
+    if v == none { return none }
+    alloc out := []
+    for p in type_of(v) == 5 ? v : [v] {
+        if has_key(p, "targetUri") {
+            alloc u := uri_of(p.targetUri)
+            append(out, {uri: u, range: range_in(c, u, p.targetSelectionRange ?? p.targetRange), target: range_in(c, u, p.targetRange), **((p.originSelectionRange ?? none) == none ? {} : {origin: range_in(c, model.uri, p.originSelectionRange)})})
+        } elif has_key(p, "uri") {
+            alloc u2 := uri_of(p.uri)
+            append(out, {uri: u2, range: range_in(c, u2, p.range)})
+        }
+    }
+    return out
+}
+
+proc symbols(c, uri: String, list) {
+    if type_of(list) != 5 { return none }
+    alloc lines := lines_at(c, uri)
+    proc range(r) { return lines == none ? plain(r) : units.range(lines, r, c.encoding) }
+    proc one(s) {
+        return {
+            name: s.name, detail: words(s.detail ?? none), kind: kinds.symbol(s.kind), range: range(s.range), selection: range(s.selectionRange), kids: type_of(s.children ?? none) == 5 ? in_order([one(k) for k in s.children]) : [],
+            deprecated: (s.deprecated ?? false) == true or type_of(s.tags ?? none) == 5 and 1 in s.tags
+        }
+    }
+    if length(list) > 0 and has_key(list[0], "location") {
+        # a flat list: what lies in another one belongs to it
+        alloc flat := in_order([{name: s.name, detail: "", kind: kinds.symbol(s.kind), range: range(s.location.range), selection: range(s.location.range), kids: [], deprecated: (s.deprecated ?? false) == true} for s in list])
+        alloc roots := []
+        alloc open := []
+        for s2 in flat {
+            loop length(open) > 0 and not (within(s2.range, open[-1].range) and s2.range != open[-1].range) { list_pop(open) }
+            append(length(open) == 0 ? roots : open[-1].kids, s2)
+            append(open, s2)
+        }
+        return roots
+    }
+    return in_order([one(s3) for s3 in list])
+}
+proc within(a: [Int], b: [Int]): Bool { return not models.before([a[0], a[1]], [b[0], b[1]]) and not models.before([b[2], b[3]], [a[2], a[3]]) }
+# By where they begin, and the longer first.
+proc in_order(list: [Dict]): [Dict] {
+    proc less(a, b) {
+        alloc [p, q] := [a.range, b.range]
+        return p[0] != q[0] ? p[0] < q[0] : (p[1] != q[1] ? p[1] < q[1] : models.before([q[2], q[3]], [p[2], p[3]]))
+    }
+    return merged(list, less)
+}
+# Sorted by less(a, b); those that are the same stay in their order.
+proc merged(list: List, less: Proc): List {
+    alloc fine := true
+    for i in 1..length(list) { if less(list[i], list[i - 1]) { fine := false } }
+    if fine { return list }
+    alloc m := length(list) // 2
+    alloc a := merged(list[:m], less)
+    alloc b := merged(list[m:], less)
+    alloc out := []
+    alloc [i2, j] := [0, 0]
+    loop i2 < length(a) and j < length(b) {
+        if less(b[j], a[i2]) {
+            append(out, b[j])
+            j += 1
+        } else {
+            append(out, a[i2])
+            i2 += 1
+        }
+    }
+    return [*out, *a[i2:], *b[j:]]
+}
+proc hierarchy_item(c, v): Dict {
+    alloc u := uri_of(v.uri)
+    return {name: v.name, detail: words(v.detail ?? none), kind: kinds.symbol(v.kind), uri: u, range: range_in(c, u, v.range), selection: range_in(c, u, v.selectionRange), deprecated: type_of(v.tags ?? none) == 5 and 1 in v.tags, raw: v}
+}
+
+# --- all of it, as providers -----------------------------------------------------------------
+
+# Tell the editor what this server can answer, now and whenever that changes.
+proc attach(c) {
+    alloc wb := c.wb
+    alloc L := wb.languages
+    alloc kinds_of := {}               # method -> kinds of providers
+    alloc stops := []
+    proc add(kind, method, how) {
+        if not has_key(kinds_of, method) { kinds_of[method] := [] }
+        append(kinds_of[method], kind)
+        append(stops, L.provide(kind, c.spec.languages, {client: c, name: c.name, applies: proc(model) { return c.state == "running" and (model == none ? c.offer(method, none) != none : c.knows(model) and c.offer(method, model) != none) }, **how}))
+        return none
+    }
+    proc text(model) { return {uri: model.uri} }
+    proc at(model, p) { return {textDocument: {uri: model.uri}, position: units.position(c.lines_of(model), p, c.encoding)} }
+    proc span(model, r) { return units.span(c.lines_of(model), r, c.encoding) }
+    # Ask, and give what `fn` makes of the answer, unless the text is another one by then.
+    proc ask(model, method, params, give, fn) {
+        alloc version := model == none ? 0 : model.version
+        return c.ask(method, params, proc(v, error) {
+            if v == none or model != none and (model.version != version or model.closed) { return give(none) }
+            return give(c.sense(method, proc() { return fn(v) }))
+        })
+    }
+
+    # --- suggestions ---
+    alloc commits := {}
+    add("completion", "textDocument/completion", {
+        ask: proc(model, how, give) {
+            alloc params := at(model, how.at)
+            alloc trigger := how.trigger ?? ""
+            params.context := trigger != "" ? {triggerKind: 2, triggerCharacter: trigger} : {triggerKind: (how.kind ?? "") == "partial" ? 3 : 1}
+            c.flush()
+            alloc lines := c.lines_of(model)
+            return c.ask("textDocument/completion", params, proc(v, error) { return give(c.sense("textDocument/completion", proc() { return suggestions(c, model, lines, v) })) })
+        },
+        triggers: proc(model) {
+            alloc out := []
+            for o in c.offers_of("textDocument/completion", model) { for ch in o.triggerCharacters ?? [] { if ch not in out { append(out, ch) } } }
+            return out
+        },
+        commits: proc(model) { return (c.offer("textDocument/completion", model) ?? {}).allCommitCharacters ?? [] },
+        can_resolve: proc(model) { return (c.offer("textDocument/completion", model) ?? {}).resolveProvider ?? false },
+        resolve: proc(model, item, give) {
+            if not ((c.offer("textDocument/completion", model) ?? {}).resolveProvider ?? false) {
+                give(item)
+                return none
+            }
+            return c.ask("completionItem/resolve", item.raw, proc(v, error) {
+                if type_of(v) == 6 { c.sense("completionItem/resolve", proc() { return more_of(c, model, item, v) }) }
+                return give(item)
+            })
+        }
+    })
+    add("inline", "textDocument/inlineCompletion", {
+        ask: proc(model, how, give) {
+            return ask(model, "textDocument/inlineCompletion", {**at(model, how.at), context: {triggerKind: (how.auto ?? true) ? 2 : 1}}, give, proc(v) {
+                alloc lines := c.lines_of(model)
+                return [{text: markdown(i.insertText), snippet: type_of(i.insertText) == 6, range: (i.range ?? none) == none ? [*how.at, *how.at] : units.range(lines, i.range, c.encoding), filter: i.filterText ?? none, command: command_of(c, i.command ?? none)} for i in type_of(v) == 6 ? v.items : v]
+            })
+        }
+    })
+
+    # --- words about something ---
+    add("hover", "textDocument/hover", {ask: proc(model, how, give) {
+        return ask(model, "textDocument/hover", at(model, how.at), give, proc(v) {
+            alloc says := markdown(v.contents ?? none)
+            if says == "" { return none }
+            return {text: says, range: (v.range ?? none) == none ? none : range_in(c, model.uri, v.range)}
+        })
+    }})
+    add("signature", "textDocument/signatureHelp", {
+        triggers: proc(model) { return (c.offer("textDocument/signatureHelp", model) ?? {}).triggerCharacters ?? [] },
+        again: proc(model) { return (c.offer("textDocument/signatureHelp", model) ?? {}).retriggerCharacters ?? [] },
+        ask: proc(model, how, give) {
+            alloc trigger := how.trigger ?? ""
+            alloc context := {triggerKind: trigger != "" ? 2 : ((how.kind ?? "") == "change" ? 3 : 1), isRetrigger: how.again ?? false}
+            if trigger != "" { context.triggerCharacter := trigger }
+            if (how.now ?? none) != none { context.activeSignatureHelp := how.now }
+            return ask(model, "textDocument/signatureHelp", {**at(model, how.at), context: context}, give, proc(v) {
+                alloc list := v.signatures ?? []
+                if type_of(list) != 5 or length(list) == 0 { return none }
+                alloc made := []
+                for s in list {
+                    alloc from := 0
+                    alloc params := []
+                    for p in (s.parameters ?? none) == none ? [] : s.parameters {
+                        alloc l := p.label
+                        alloc span2 := [0, 0]
+                        if type_of(l) == 5 { span2 := in_text(s.label, l[0], l[1]) } else {
+                            alloc where := word_in(s.label, l, from)
+                            if where >= 0 {
+                                span2 := [where, where + length(l)]
+                                from := where + length(l)
+                            }
+                        }
+                        append(params, {label: span2, docs: markdown(p.documentation ?? none)})
+                    }
+                    append(made, {label: s.label, docs: markdown(s.documentation ?? none), params: params, param: s.activeParameter ?? none})
+                }
+                return {signatures: made, active: v.activeSignature ?? 0, param: v.activeParameter ?? 0, raw: v}
+            })
+        }
+    })
+    add("highlight", "textDocument/documentHighlight", {ask: proc(model, how, give) {
+        return ask(model, "textDocument/documentHighlight", at(model, how.at), give, proc(v) {
+            alloc lines := c.lines_of(model)
+            return [{range: units.range(lines, h.range, c.encoding), kind: ["text", "text", "read", "write"][h.kind ?? 1] ?? "text"} for h in v]
+        })
+    }})
+
+    # --- where something is ---
+    for kind, method in {definition: "textDocument/definition", declaration: "textDocument/declaration", type_definition: "textDocument/typeDefinition", implementation: "textDocument/implementation"} {
+        add(kind, method, {ask: proc(model, how, give) { return ask(model, method, at(model, how.at), give, proc(v) { return places(c, model, v) }) }})
+    }
+    add("references", "textDocument/references", {ask: proc(model, how, give) {
+        return ask(model, "textDocument/references", {**at(model, how.at), context: {includeDeclaration: how.declaration ?? true}}, give, proc(v) { return places(c, model, v) })
+    }})
+    add("symbols", "textDocument/documentSymbol", {ask: proc(model, how, give) {
+        return ask(model, "textDocument/documentSymbol", {textDocument: text(model)}, give, proc(v) { return symbols(c, model.uri, v) })
+    }})
+    add("workspace_symbols", "workspace/symbol", {
+        ask: proc(model, how, give) {
+            return ask(none, "workspace/symbol", {query: how.query}, give, proc(v) {
+                return [{
+                    name: s.name, detail: words(s.containerName ?? none), kind: kinds.symbol(s.kind), uri: uri_of(s.location.uri), deprecated: type_of(s.tags ?? none) == 5 and 1 in s.tags, raw: s,
+                    range: has_key(s.location, "range") ? plain(s.location.range) : none
+                } for s in v]
+            })
+        },
+        # a list of thousands would have to read thousands of files for columns that nobody looks at: they are worked out for the one that is chosen
+        resolve: proc(model, item, give) {
+            proc placed(s) {
+                item.range := range_in(c, item.uri, s.location.range)
+                return item
+            }
+            if has_key(item.raw.location, "range") {
+                give(placed(item.raw))
+                return none
+            }
+            return c.ask("workspaceSymbol/resolve", item.raw, proc(v, error) { return give(v == none ? none : c.sense("workspaceSymbol/resolve", proc() { return placed(v) })) })
+        }
+    })
+    for kind2, m in {calls: ["textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls"], types: ["textDocument/prepareTypeHierarchy", "typeHierarchy/supertypes", "typeHierarchy/subtypes"]} {
+        add(kind2, m[0], {ask: proc(model, how, give) {
+            if not has_key(how, "item") { return ask(model, m[0], at(model, how.at), give, proc(v) { return [hierarchy_item(c, i) for i in v] }) }
+            alloc inward := how.way == "in" or how.way == "up"
+            return ask(none, inward ? m[1] : m[2], {item: how.item.raw}, give, proc(v) {
+                if kind2 == "types" { return [hierarchy_item(c, i2) for i2 in v] }
+                alloc out := []
+                for call in v {
+                    alloc it := hierarchy_item(c, inward ? call["from"] : call["to"])
+                    # where the calls are: in the one that calls
+                    it.places := [range_in(c, inward ? it.uri : how.item.uri, r) for r in call.fromRanges ?? []]
+                    append(out, it)
+                }
+                return out
+            })
+        }})
+    }
+
+    # --- changing things ---
+    add("actions", "textDocument/codeAction", {
+        kinds: proc(model) { return (c.offer("textDocument/codeAction", model) ?? {}).codeActionKinds ?? none },
+        ask: proc(model, how, give) {
+            alloc context := {diagnostics: [p.raw for p in how.problems ?? [] if has_key(p, "raw") and (p.owner ?? c.spec.id) == c.spec.id], triggerKind: (how.auto ?? false) ? 2 : 1}
+            if (how.only ?? "") != "" { context.only := type_of(how.only) == 5 ? how.only : [how.only] }
+            return ask(model, "textDocument/codeAction", {textDocument: text(model), range: span(model, how.range), context: context}, give, proc(v) {
+                alloc out := []
+                for a in v {
+                    # a command alone, or an action
+                    if type_of(a.command ?? none) == 4 {
+                        append(out, {title: a.title, kind: "", preferred: false, edit: none, run: command_of(c, a), disabled: "", raw: a, client: c})
+                        continue
+                    }
+                    append(out, {
+                        title: a.title, kind: a.kind ?? "", preferred: a.isPreferred ?? false, edit: (a.edit ?? none) == none ? none : edit_of(c, a.edit), run: command_of(c, a.command ?? none),
+                        disabled: type_of(a.disabled ?? none) == 6 ? words(a.disabled.reason ?? "") : "", raw: a, client: c, problems: [r for r in a.diagnostics ?? [] if r != none]
+                    })
+                }
+                return out
+            })
+        },
+        resolve: proc(model, item, give) {
+            if item.edit != none or not ((c.offer("textDocument/codeAction", model) ?? {}).resolveProvider ?? false) or type_of(item.raw.command ?? none) == 4 {
+                give(item)
+                return none
+            }
+            return c.ask("codeAction/resolve", item.raw, proc(v, error) {
+                if type_of(v) == 6 {
+                    c.sense("codeAction/resolve", proc() {
+                        if (v.edit ?? none) != none { item.edit := edit_of(c, v.edit) }
+                        if (v.command ?? none) != none { item.run := command_of(c, v.command) }
+                    })
+                } elif error != none { item.error := error.message }
+                return give(item)
+            })
+        }
+    })
+    proc options(how) {
+        return {
+            tabSize: how.tab_size ?? 4, insertSpaces: how.spaces ?? true, trimTrailingWhitespace: wb.settings.get("files.trimTrailingWhitespace") ?? false,
+            insertFinalNewline: wb.settings.get("files.insertFinalNewline") ?? false, trimFinalNewlines: wb.settings.get("files.trimFinalNewlines") ?? false
+        }
+    }
+    proc edits(model, v) { return edits_in(c, model.uri, v) }
+    add("format", "textDocument/formatting", {id: c.spec.id, ask: proc(model, how, give) { return ask(model, "textDocument/formatting", {textDocument: text(model), options: options(how)}, give, proc(v) { return edits(model, v) }) }})
+    add("format_range", "textDocument/rangeFormatting", {id: c.spec.id, ask: proc(model, how, give) {
+        return ask(model, "textDocument/rangeFormatting", {textDocument: text(model), range: span(model, how.range), options: options(how)}, give, proc(v) { return edits(model, v) })
+    }})
+    add("format_type", "textDocument/onTypeFormatting", {
+        triggers: proc(model) {
+            alloc o := c.offer("textDocument/onTypeFormatting", model) ?? {}
+            return has_key(o, "firstTriggerCharacter") ? [o.firstTriggerCharacter, *(type_of(o.moreTriggerCharacter ?? none) == 5 ? o.moreTriggerCharacter : [])] : []
+        },
+        ask: proc(model, how, give) { return ask(model, "textDocument/onTypeFormatting", {**at(model, how.at), ch: how.typed, options: options(how)}, give, proc(v) { return edits(model, v) }) }
+    })
+    add("rename", "textDocument/rename", {
+        ask: proc(model, how, give) {
+            return c.ask("textDocument/rename", {**at(model, how.at), newName: how.name}, proc(v, error) {
+                if error != none { return give({error: error.message}) }
+                return give(v == none ? none : c.sense("textDocument/rename", proc() { return edit_of(c, v) }))
+            })
+        },
+        prepare: proc(model, place, give) {
+            if not ((c.offer("textDocument/rename", model) ?? {}).prepareProvider ?? false) {
+                give({usual: true})
+                return none
+            }
+            return c.ask("textDocument/prepareRename", at(model, place), proc(v, error) {
+                if error != none { return give({error: error.message}) }
+                if v == none { return give({error: "The element can't be renamed."}) }
+                return give(c.sense("textDocument/prepareRename", proc() {
+                    if v.defaultBehavior ?? false { return {usual: true} }
+                    alloc r := range_in(c, model.uri, has_key(v, "range") ? v.range : v)
+                    return {range: r, text: v.placeholder ?? model.text_in(r)}
+                }) ?? {usual: true})
+            })
+        }
+    })
+    add("linked", "textDocument/linkedEditingRange", {ask: proc(model, how, give) {
+        return ask(model, "textDocument/linkedEditingRange", at(model, how.at), give, proc(v) {
+            alloc lines := c.lines_of(model)
+            return {ranges: [units.range(lines, r, c.encoding) for r in v.ranges], pattern: v.wordPattern ?? none}
+        })
+    }})
+
+    # --- what is shown in the text ---
+    add("lens", "textDocument/codeLens", {
+        ask: proc(model, how, give) {
+            return ask(model, "textDocument/codeLens", {textDocument: text(model)}, give, proc(v) {
+                alloc lines := c.lines_of(model)
+                return [{range: units.range(lines, l.range, c.encoding), title: (l.command ?? none) == none ? "" : l.command.title, run: command_of(c, l.command ?? none), raw: l} for l in v]
+            })
+        },
+        resolve: proc(model, item, give) {
+            if item.run != none or not ((c.offer("textDocument/codeLens", model) ?? {}).resolveProvider ?? false) {
+                give(item)
+                return none
+            }
+            return c.ask("codeLens/resolve", item.raw, proc(v, error) {
+                if type_of(v) == 6 and type_of(v.command ?? none) == 6 {
+                    item.title := words(v.command.title ?? none)
+                    item.run := command_of(c, v.command)
+                }
+                return give(item)
+            })
+        }
+    })
+    add("links", "textDocument/documentLink", {
+        ask: proc(model, how, give) {
+            return ask(model, "textDocument/documentLink", {textDocument: text(model)}, give, proc(v) {
+                alloc lines := c.lines_of(model)
+                return [{range: units.range(lines, l.range, c.encoding), target: words(l.target ?? none), tip: words(l.tooltip ?? none), raw: l} for l in v]
+            })
+        },
+        resolve: proc(model, item, give) {
+            if item.target != "" {
+                give(item)
+                return none
+            }
+            return c.ask("documentLink/resolve", item.raw, proc(v, error) {
+                if type_of(v) == 6 { item.target := words(v.target ?? none) }
+                return give(item)
+            })
+        }
+    })
+    add("colors", "textDocument/documentColor", {
+        ask: proc(model, how, give) {
+            return ask(model, "textDocument/documentColor", {textDocument: text(model)}, give, proc(v) {
+                alloc lines := c.lines_of(model)
+                return [{range: units.range(lines, k.range, c.encoding), color: argb(k.color), raw: k} for k in v]
+            })
+        },
+        # the ways to write a colour (0xAARRGGBB) there: [{label, range, text, edits}]
+        forms: proc(model, item, color, give) {
+            return c.ask("textDocument/colorPresentation", {textDocument: text(model), color: {red: (color >> 16 & 255) / 255, green: (color >> 8 & 255) / 255, blue: (color & 255) / 255, alpha: (color >> 24 & 255) / 255}, range: item.raw.range}, proc(v, error) {
+                if type_of(v) != 5 { return give([]) }
+                return give(c.sense("textDocument/colorPresentation", proc() { return [{label: f.label, range: (f.textEdit ?? none) == none ? item.range : range_in(c, model.uri, f.textEdit.range), text: (f.textEdit ?? none) == none ? f.label : f.textEdit.newText, edits: edits_in(c, model.uri, f.additionalTextEdits ?? [])} for f in v] }) ?? [])
+            })
+        }
+    })
+    add("folding", "textDocument/foldingRange", {ask: proc(model, how, give) {
+        return ask(model, "textDocument/foldingRange", {textDocument: text(model)}, give, proc(v) { return [{"from": r.startLine, "to": r.endLine, kind: words(r.kind ?? none)} for r in v if r.endLine > r.startLine] })
+    }})
+    add("selection", "textDocument/selectionRange", {ask: proc(model, how, give) {
+        alloc lines := c.lines_of(model)
+        return ask(model, "textDocument/selectionRange", {textDocument: text(model), positions: [units.position(lines, how.at, c.encoding)]}, give, proc(v) {
+            alloc out := []
+            alloc r := type_of(v) == 5 and length(v) > 0 ? v[0] : none
+            loop r != none and length(out) < 1000 {
+                append(out, units.range(lines, r.range, c.encoding))
+                r := r.parent ?? none
+            }
+            return out
+        })
+    }})
+    add("inlay", "textDocument/inlayHint", {
+        ask: proc(model, how, give) {
+            return ask(model, "textDocument/inlayHint", {textDocument: text(model), range: span(model, how.range)}, give, proc(v) {
+                alloc lines := c.lines_of(model)
+                alloc out := []
+                for h in v {
+                    alloc parts := type_of(h.label) == 5 ? [{text: words(p.value ?? ""), tip: markdown(p.tooltip ?? none), place: (p.location ?? none) == none ? none : p.location, run: command_of(c, p.command ?? none)} for p in h.label] : [{text: h.label, tip: "", place: none, run: none}]
+                    append(out, {
+                        at: units.place(lines, h.position, c.encoding), text: list_join([p2.text for p2 in parts], ""), parts: parts, kind: (h.kind ?? 0) == 1 ? "type" : ((h.kind ?? 0) == 2 ? "parameter" : ""),
+                        tip: markdown(h.tooltip ?? none), before: h.paddingLeft ?? false, after: h.paddingRight ?? false, edits: type_of(h.textEdits ?? none) == 5 ? [{range: units.range(lines, e.range, c.encoding), text: e.newText} for e in h.textEdits] : [], raw: h, client: c
+                    })
+                }
+                return out
+            })
+        },
+        resolve: proc(model, item, give) {
+            if not ((c.offer("textDocument/inlayHint", model) ?? {}).resolveProvider ?? false) or (item.resolved ?? false) {
+                give(item)
+                return none
+            }
+            return c.ask("inlayHint/resolve", item.raw, proc(v, error) {
+                if type_of(v) == 6 {
+                    c.sense("inlayHint/resolve", proc() {
+                        item.resolved := true
+                        item.tip := markdown(v.tooltip ?? none)
+                        if type_of(v.textEdits ?? none) == 5 { item.edits := edits_in(c, model.uri, v.textEdits) }
+                        if type_of(v.label) == 5 { item.parts := [{text: words(p.value ?? ""), tip: markdown(p.tooltip ?? none), place: p.location ?? none, run: command_of(c, p.command ?? none)} for p in v.label] }
+                    })
+                }
+                return give(item)
+            })
+        }
+    })
+    alloc known_tokens := {}           # uri -> {id, data}: what "delta" is about
+    add("semantic", "textDocument/semanticTokens", {
+        # flat, for speed: {types, modifiers, data: [line, from, to, type, modifiers (bits), ...]}
+        ask: proc(model, how, give) {
+            alloc o := c.offer("textDocument/semanticTokens", model) ?? {}
+            alloc legend := o.legend ?? {tokenTypes: [], tokenModifiers: []}
+            alloc full := o.full ?? false
+            alloc r := how.range ?? none
+            proc made(v) { return {types: legend.tokenTypes, modifiers: legend.tokenModifiers, data: tokens(c.lines_of(model), v, c.encoding)} }
+            if r != none and (o.range ?? false) != false {
+                return ask(model, "textDocument/semanticTokens/range", {textDocument: text(model), range: span(model, r)}, give, proc(v) { return made(v.data ?? []) })
+            }
+            if full == false {
+                give(none)
+                return none
+            }
+            alloc had := known_tokens[model.uri] ?? none
+            if type_of(full) == 6 and (full.delta ?? false) and had != none and had.id != "" {
+                return ask(model, "textDocument/semanticTokens/full/delta", {textDocument: text(model), previousResultId: had.id}, give, proc(v) {
+                    alloc data := has_key(v, "edits") ? patched(had.data, v.edits) : v.data ?? []
+                    known_tokens[model.uri] := {id: words(v.resultId ?? none), data: data}
+                    return made(data)
+                })
+            }
+            return ask(model, "textDocument/semanticTokens/full", {textDocument: text(model)}, give, proc(v) {
+                known_tokens[model.uri] := {id: words(v.resultId ?? none), data: v.data ?? []}
+                return made(v.data ?? [])
+            })
+        }
+    })
+
+    append(stops, c.on_offers.on(proc(methods) {
+        alloc told := {}
+        for m2 in length(methods) == 0 ? dict_keys(kinds_of) : methods { for k in kinds_of[m2] ?? [] { told[k] := true } }
+        if length(methods) == 0 { for u in dict_keys(known_tokens) { dict_delete(known_tokens, u) } }
+        for k2 in told { L.on_change.fire(k2) }
+    }))
+
+    # --- what is wrong ---
+    alloc owner := c.spec.id
+    alloc pulled := {}                 # uri -> {id, timer, stop}
+    c.hears["textDocument/publishDiagnostics"] := proc(params) {
+        alloc uri := uri_of(params.uri)
+        # about a text that has changed since: there will be others
+        if has_key(c.docs, uri) and (params.version ?? none) != none and params.version < c.docs[uri].version { return none }
+        return wb.markers.set(owner, uri, problems_in(c, uri, params.diagnostics))
+    }
+    alloc later := none
+    proc take_report(uri, v, fresh) {
+        if has_key(pulled, uri) { pulled[uri].id := words(v.resultId ?? none) }
+        if v.kind == "unchanged" or not fresh { return none }
+        return wb.markers.set(owner + " ", uri, problems_in(c, uri, v.items))
+    }
+    proc pull(d) {
+        if c.state != "running" or not has_key(c.docs, d.uri) { return none }
+        alloc o := c.offer("textDocument/diagnostic", d.model)
+        if o == none { return none }
+        alloc p := pulled[d.uri]
+        if (p.stop ?? none) != none { p.stop() }
+        alloc version := d.version
+        p.stop := c.ask("textDocument/diagnostic", {textDocument: {uri: d.uri}, identifier: o.identifier ?? none, previousResultId: p.id == "" ? none : p.id}, proc(v, error) {
+            p.stop := none
+            if v == none {
+                if error != none and type_of(error.data) == 6 and (error.data.retriggerRequest ?? false) { later(d, 500) }
+                return none
+            }
+            if not has_key(c.docs, d.uri) { return none }
+            return c.sense("textDocument/diagnostic", proc() {
+                take_report(d.uri, v, d.version == version)
+                if type_of(v.relatedDocuments ?? none) == 6 { for u, r in v.relatedDocuments { take_report(uri_of(u), r, true) } }
+            })
+        })
+        return none
+    }
+    later := proc(d, ms) {
+        if not has_key(pulled, d.uri) { pulled[d.uri] := {id: "", timer: 0, stop: none} }
+        alloc p2 := pulled[d.uri]
+        if p2.timer != 0 { wb.win.cancel(p2.timer) }
+        p2.timer := wb.win.after(ms, proc() {
+            p2.timer := 0
+            pull(d)
+        })
+        return none
+    }
+    c.pull_later := proc(d, ms) { return c.offer("textDocument/diagnostic", d.model) == none ? none : later(d, ms) }
+    append(stops, c.on_tell.on(proc(what) { if what[0] == "refresh-problems" { for _, d2 in c.docs { later(d2, 50) } } }))
+    append(stops, c.on_state.on(proc(x) {
+        if c.state != "running" {
+            wb.markers.clear(owner)
+            wb.markers.clear(owner + " ")
+            for u3 in dict_keys(pulled) { dict_delete(pulled, u3) }
+        } else { for _, d3 in c.docs { c.pull_later(d3, 0) } }
+    }))
+    return proc() { for s in stops { s() } }
+}
+
+# --- small things ---------------------------------------------------------------------------
+
+proc argb(k): Int {
+    proc part(x) {
+        alloc n := floor(x * 255 + 0.5)
+        return n < 0 ? 0 : (n > 255 ? 255 : n)
+    }
+    return part(k.alpha ?? 1) << 24 | part(k.red) << 16 | part(k.green) << 8 | part(k.blue)
+}
+# A piece of a label, from units of UTF-16 (whatever the texts are counted in) to characters.
+proc in_text(s: String, from: Int, to: Int): [Int] {
+    alloc b := to_bytes(string_bytes(s))
+    if length(b) == length(s) { return [from, to] }
+    proc chars(n) { return length(bytes_to_string(b[:units.to_bytes_at(b, n, "utf-16")])) }
+    return [chars(from), chars(to)]
+}
+# Where a parameter is in the label: as a word of its own, if it can be.
+proc word_in(s: String, w: String, from: Int): Int {
+    if w == "" { return -1 }
+    proc letter(ch) { return ch >= "a" and ch <= "z" or ch >= "A" and ch <= "Z" or ch >= "0" and ch <= "9" or ch == "_" }
+    alloc at := str_find(s, w, from)
+    loop at >= 0 {
+        if (at == 0 or not letter(s[at - 1]) or not letter(w[0])) and (at + length(w) >= length(s) or not letter(s[at + length(w)]) or not letter(w[-1])) { return at }
+        at := str_find(s, w, at + 1)
+    }
+    return from > 0 ? word_in(s, w, 0) : str_find(s, w)
+}
+# The five numbers of each token (lines and columns counted from the one before) as [line, from, to, type, modifiers, ...].
+proc tokens(lines, data: List, encoding: String): [Int] {
+    alloc out := []
+    alloc line := 0
+    alloc col := 0
+    alloc seen := -1
+    alloc b := bytes_repeat(0, 0)
+    alloc plain := true
+    alloc i := 0
+    alloc n := length(data) - 4
+    loop i < n {
+        if data[i] != 0 {
+            line += data[i]
+            col := 0
+        }
+        col += data[i + 1]
+        if line >= lines.count { break }
+        if encoding != "utf-8" and line != seen {
+            seen := line
+            b := lines.line(line)
+            plain := is_ascii(b)
+        }
+        append(out, line)
+        if plain {
+            append(out, col)
+            append(out, col + data[i + 2])
+        } else {
+            append(out, units.to_bytes_at(b, col, encoding))
+            append(out, units.to_bytes_at(b, col + data[i + 2], encoding))
+        }
+        append(out, data[i + 3])
+        append(out, data[i + 4])
+        i += 5
+    }
+    return out
+}
+proc is_ascii(b: Bytes): Bool {
+    for c in b { if c >= 128 { return false } }
+    return true
+}
+proc patched(data: List, edits: List): List {
+    # from the last to the first, so that places stay right
+    for e in merged(edits, proc(a, b) { return a.start > b.start }) { data := [*data[:e.start], *(type_of(e.data ?? none) == 5 ? e.data : []), *data[e.start + e.deleteCount:]] }
+    return data
+}

@@ -1,0 +1,221 @@
+;;;omg
+
+# tools/code/lang/edits.omg
+#
+# Changes to several texts at once: a new name for something, what a language server offers to repair. Either all of them are made or none, and
+# "Undo" takes them back in all files.
+#
+#     wb.languages.apply(edit, {label: "Rename a to b", save: true}, proc(ok) { ... })
+#
+# edit: {changes: [{uri, edits: [{range, text, note}], version} | {create | delete | rename, to, note}], notes: {id: {label, detail, ask}}}. label: what it is, for people. save: true: a
+# refactoring; files are saved when it is more than one and "files.refactoring.autoSave" is on. ask: true shows it first ("Refactor Preview").
+
+import "std/path" as path
+import "std/files" as std_files
+import "../../apps/edit/files.omg" as old
+import "../base/uri.omg" as uris
+import "../text/model.omg" as models
+import "asking.omg" as asking
+
+alloc last := [0]
+
+# What several changes say about one text, together: [{uri, edits}, ...]; files that come, go or move stand between them.
+proc joined(changes: [Dict]): [Dict] {
+    alloc out := []
+    alloc open := {}
+    for c in changes {
+        if not has_key(c, "edits") {
+            append(out, c)
+            open := {}
+            continue
+        }
+        if length(c.edits) == 0 { continue }
+        if has_key(open, c.uri) { open[c.uri].edits := [*open[c.uri].edits, *c.edits] } else {
+            alloc made := {**c}
+            open[c.uri] := made
+            append(out, made)
+        }
+    }
+    return out
+}
+# Two that say the same at the same place are one: servers send such.
+proc cleaned(edits: [Dict]): [Dict] {
+    alloc list := models.sorted(edits)
+    alloc out := []
+    for e in list { if length(out) == 0 or out[-1].range != e.range or out[-1].text != e.text or e.range[:2] == e.range[2:] { append(out, e) } }
+    return out
+}
+
+proc start(wb) {
+    alloc L := wb.languages
+    wb.settings.define("files.refactoring.autoSave", {type: "boolean", default: true, description: "Save the files that a refactoring has changed, when there are several."})
+
+    proc file_step(c) {
+        if has_key(c, "create") {
+            alloc p := uris.to_path(c.create)
+            if file_exists(p) and not (c.overwrite ?? false) {
+                if c.ignore ?? false { return none }
+                raise("EditError", f"{path.basename(p)} is there already")
+            }
+            make_dir(path.dirname(p))
+            std_files.save(p, to_bytes([]))
+            return wb.files.on_disk.fire({created: [p], changed: [], deleted: []})
+        }
+        if has_key(c, "delete") {
+            alloc p2 := uris.to_path(c["delete"])
+            if not file_exists(p2) {
+                if c.ignore ?? false { return none }
+                raise("EditError", f"{path.basename(p2)} is not there")
+            }
+            if is_dir(p2) { std_files.remove_tree(p2) } else { file_remove(p2) }
+            for page in wb.editors.pages() { if page.uri == c["delete"] { wb.editors.drop(page) } }
+            return wb.files.on_disk.fire({created: [], changed: [], deleted: [p2]})
+        }
+        alloc a := uris.to_path(c.rename)
+        alloc b := uris.to_path(c.to)
+        if file_exists(b) and not (c.overwrite ?? false) {
+            if c.ignore ?? false { return none }
+            raise("EditError", f"{path.basename(b)} is there already")
+        }
+        make_dir(path.dirname(b))
+        file_rename(a, b)
+        alloc m := wb.files.get(c.rename)
+        if m != none { wb.files.move(m, c.to) }
+        return wb.files.on_disk.fire({created: [b], changed: [], deleted: [a]})
+    }
+    # Carry it out. how: see above.
+    proc carry_out(edit, how) {
+        alloc steps := []              # [{uri, model or none, path, before, after}, ...]: for "Undo"
+        alloc changes := joined(edit.changes)
+        # look before anything is changed whether all of it can be done
+        for c in changes {
+            if has_key(c, "edits") {
+                alloc m := wb.files.get(c.uri)
+                alloc p := uris.to_path(c.uri)
+                if m == none and not file_exists(p) and length([o for o in changes if (o.create ?? "") == c.uri or (o.to ?? "") == c.uri]) == 0 { raise("EditError", f"{path.basename(p)} is not there") }
+                if m != none and m.readonly { raise("EditError", f"{path.basename(p)} is read-only") }
+                if m != none and (c.version ?? none) != none and c.version != m.version { raise("EditError", f"{path.basename(p)} has changed in the meantime") }
+            }
+        }
+        last[0] += 1
+        alloc group := {id: last[0], label: how.label ?? "", parts: steps}
+        for c2 in changes {
+            if has_key(c2, "edits") {
+                alloc uri := c2.uri
+                alloc m2 := wb.files.get(uri)
+                alloc open := m2 != none
+                if not open {
+                    m2 := wb.files.open(uri)
+                    wb.files.hold(m2)
+                }
+                alloc from := m2.state
+                alloc was := m2.buffer.snapshot()
+                alloc list := cleaned(c2.edits)
+                alloc e := none
+                for g in wb.editors.pages() { if g.editor != none and g.editor.model != none and g.editor.model.id == m2.id { e := g.editor } }
+                m2.stop()
+                m2.edit(list, {before: e == none ? none : e.selections, reason: "refactor"})
+                if e != none { m2.set_after(e.selections) }
+                m2.stop()
+                m2.past[-1].group := group
+                append(steps, {uri: uri, "from": from, to: m2.state, model: m2, open: open, before: was, after: m2.buffer.snapshot()})
+            } else { file_step(c2) }
+        }
+        return group
+    }
+
+    proc apply_now(edit, how, fn) {
+        alloc group := none
+        try { group := carry_out(edit, how) } except e {
+            if env_get("OMG_CODE_STRICT") != none and e[:9] != "EditError" and e[:10] != "ValueError" { raise() }
+            wb.notify.error(f"The changes could not be made: {e[str_find(e, ": ") + 2:]}", [])
+            return fn(false)
+        }
+        alloc models_of := [s.model for s in group.parts]
+        alloc save := (how.save ?? false) and length(models_of) > 1 and wb.settings.get("files.refactoring.autoSave") != false
+        group.saved := save
+        for s2 in group.parts {
+            alloc m := s2.model
+            alloc open := s2.open
+            proc done(ok) {
+                if open { return none }
+                # nobody shows it, but it has changes that are nowhere else: it gets a tab
+                if not ok or m.is_dirty() { wb.editors.open(m.uri, {focus: false}) }
+                return wb.files.let_go(m)
+            }
+            if save or not open and not wb.settings.get("files.refactoring.autoSave") == false { wb.files.save(m, {reason: "refactoring"}, done) } else { done(false) }
+        }
+        return fn(true)
+    }
+    # All of it, or nothing: fn(ok). What went wrong is told to the user.
+    proc apply(edit, how, fn) {
+        if edit == none or length(edit.changes) == 0 { return fn(true) }
+        alloc wants := false
+        for _, n in edit.notes ?? {} { if n.ask { wants := true } }
+        if ((how.ask ?? false) or wants) and L.preview != none {
+            return L.preview(edit, how, proc(chosen) {
+                if chosen == none { return fn(false) }
+                return apply_now(chosen, how, fn)
+            })
+        }
+        return apply_now(edit, how, fn)
+    }
+    L.apply := apply
+    wb.commands.add("_applyEdit", {run: proc(edit) {
+        alloc ok := [true]
+        apply(edit, {label: edit.label ?? "", save: edit.save ?? false, ask: edit.ask ?? false}, proc(yes) { ok[0] := yes })
+        return ok[0]
+    }})
+
+    # --- Undo and Redo ---
+
+    proc take_back(g, p, way) {
+        alloc m := wb.files.get(p.uri)
+        alloc open := m != none
+        if not open {
+            m := wb.files.open(p.uri)
+            wb.files.hold(m)
+        }
+        alloc steps := way == "undo" ? m.past : m.future
+        if length(steps) > 0 and (steps[-1].group ?? none) != none { if way == "undo" { m.undo() } else { m.redo() } } else {
+            # it was closed since, and its steps are gone: the texts from before and after are not
+            m.set_text((way == "undo" ? p.before : p.after).bytes(), {reason: way})
+        }
+        if not open { wb.files.save(m, {reason: "refactoring"}, proc(ok) { wb.files.let_go(m) }) } elif g.saved and wb.settings.get("files.refactoring.autoSave") != false { wb.files.save(m, {reason: "refactoring"}, proc(ok) { }) }
+        return none
+    }
+    # When what comes next for Undo was one step in several files, ask whether to take it back everywhere. way: "undo" or "redo"
+    proc everywhere(model, way, usual) {
+        alloc list := way == "undo" ? model.past : model.future
+        alloc g := length(list) == 0 ? none : (list[-1].group ?? none)
+        if g == none or length(g.parts) < 2 { return usual() }
+        proc ready(p) {
+            alloc m := wb.files.get(p.uri)
+            alloc file := uris.to_path(p.uri)
+            if m == none { return file_exists(file) and models.plain_lines(old.read_bytes(file))[0] == (way == "undo" ? p.after : p.before).bytes() }
+            alloc next := way == "undo" ? m.past : m.future
+            return length(next) > 0 and (next[-1].group ?? none) != none and next[-1].group.id == g.id or m.buffer.size == (way == "undo" ? p.after : p.before).size and m.bytes() == (way == "undo" ? p.after : p.before).bytes()
+        }
+        alloc fit := [p for p in g.parts if ready(p)]
+        if length(fit) < length(g.parts) { return usual() }
+        alloc word := way == "undo" ? "Undo" : "Redo"
+        alloc label := g.label == "" ? "the change" : f"'{g.label}'"
+        return asking.ask(wb, f"Would you like to {way} {label} across all files?", "", [f"{word} in {length(g.parts)} Files", f"{word} this File"], proc(at) {
+            if at == 1 { return usual() }
+            if at != 0 { return none }
+            for p2 in g.parts { take_back(g, p2, way) }
+            for page in wb.editors.pages() { if page.editor != none and page.editor.model != none and page.editor.model.id == model.id { page.editor.reveal_caret() } }
+            return none
+        })
+    }
+    for way in ["undo", "redo"] {
+        alloc before := wb.commands.get(way)
+        if before == none { continue }
+        wb.commands.add(way, {**before, run: proc(args) {
+            alloc e := wb.editor()
+            if e == none or e.model == none { return before.run(args) }
+            return everywhere(e.model, way, proc() { return before.run(args) })
+        }})
+    }
+    return none
+}
