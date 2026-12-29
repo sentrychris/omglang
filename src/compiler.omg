@@ -9968,6 +9968,7 @@ proc write_bytecode(code: [List], funcs: [List], src_files: [String], src_lines:
 # of bytes. Nothing is written to disk.
 proc compile_file(in_path: String): [Int] {
     alloc compiled := compile_file_parts(in_path)
+    say_what_was_meant(compiled[0], compiled[1])
     return write_bytecode(compiled[0], compiled[1], names_for_others(compiled[2]), compiled[3])
 }
 
@@ -10042,6 +10043,240 @@ proc compile_source_with_globals(text: String, file_path: String, known_globals:
     # the caller alongside the code/funcs so the OMG-native driver
     # can build the same traceback the Rust runtime does.
     return [cc_decode_floats(compiled[0]), compiled[1], compiled[2], compiled[3]]
+}
+
+# === What was probably meant ================================================
+#
+# A name that nothing defines is an UndefinedIdentError when the program comes
+# to it, and not before. What says "did you mean 'length'?" there is part of the
+# name: say_what_was_meant writes it into the finished code, where it is known
+# what else there is. So it costs a running program nothing, and every back end
+# has it. Not for the REPL, where a later line can define the name, and not for
+# raw mode, whose own procs look like names that nobody has defined.
+
+# What people write who know another language. As a variable:
+alloc CC_OTHER_NAMES := freeze({
+    "null": "none", "NULL": "none", "Null": "none", "nil": "none", "None": "none", "undefined": "none",
+    "True": "true", "TRUE": "true", "False": "false", "FALSE": "false", "this": "self", "argv": "args"
+})
+# and as a proc:
+alloc CC_OTHER_PROCS := freeze({
+    "len": "length", "size": "length", "count": "length", "strlen": "length", "to_int": "int", "parseInt": "int",
+    "Number": "float", "to_float": "float", "parseFloat": "float", "typeof": "type_of", "type": "type_of",
+    "ord": "ascii", "push": "append", "add": "append", "keys": "dict_keys", "has": "has_key",
+    "open": "file_open", "input": "stdin_readline", "readline": "stdin_readline", "join": "list_join",
+    "find": "str_find", "indexOf": "str_find", "pop": "list_pop", "sleep": "sleep_ms", "getenv": "env_get",
+    "println": "emit", "printf": "emit", "puts": "emit", "echo": "emit", "bin": "binary", "listdir": "read_dir"
+})
+alloc CC_OTHER_WAYS := freeze({
+    "str": "text is made with \"\" + value", "String": "text is made with \"\" + value",
+    "string": "text is made with \"\" + value", "to_string": "text is made with \"\" + value",
+    "toString": "text is made with \"\" + value", "range": "a range is written 0..10",
+    "contains": "it is written 'x in xs'", "includes": "it is written 'x in xs'",
+    "throw": "an error is raised with raise(\"what went wrong\")", "error": "an error is raised with raise(\"what went wrong\")",
+    "assert": "it is written 'facts CONDITION'", "sum": "the module std/list.omg has a sum",
+    "sorted": "the module std/list.omg has a sort", "sort": "the module std/list.omg has a sort"
+})
+alloc CC_STD := ["bytes", "cli", "crypto", "csv", "dict", "ffi", "files", "heap", "json", "list", "math", "path",
+    "process", "regex", "set", "str", "test", "time", "toml", "url", "workers", "zones"]
+
+# Is `a` the word `b` with one letter too many, too few or wrong, or two
+# that have changed places?
+proc nearly(a: String, b: String): Bool {
+    alloc i := 0
+    loop i < length(a) and i < length(b) and a[i] == b[i] { i += 1 }
+    alloc more := length(a) - length(b)
+    if more == 1 { return a[i + 1:] == b[i:] }
+    if more == -1 { return a[i:] == b[i + 1:] }
+    if more != 0 or i == length(a) { return false }
+    return a[i + 1:] == b[i + 1:] or a[i:i + 2] == b[i + 1:i + 2] + b[i:i + 1] and a[i + 2:] == b[i + 2:]
+}
+
+# The name without what is only a way of writing it: myList, my_list and MYLIST.
+proc cc_plain_name(name: String): String {
+    alloc out := []
+    for c in string_bytes(name) {
+        if c >= 65 and c <= 90 { append(out, c + 32) } elif c != 95 { append(out, c) }
+    }
+    return bytes_to_string(out)
+}
+
+# The one of these names that `name` probably should have been, or "": one that is
+# only written another way, or else has one mistake. (rt_near in the runtime of
+# machine code is the same.)
+proc cc_nearest(name: String, lists: [[String]]): String {
+    alloc plain := cc_plain_name(name)
+    if plain == "" { return "" }
+    for names in lists {
+        for other in names { if other != name and cc_plain_name(other) == plain { return other } }
+    }
+    # Of a name with one or two letters every other one is near.
+    if length(name) < 3 { return "" }
+    for names in lists {
+        for other in names { if length(other) > 2 and nearly(name, other) { return other } }
+    }
+    return ""
+}
+
+# " (did you mean 'x'?)" for a name that nothing defines, or "". `called`: is it
+# called, as a proc?
+proc cc_meant(name: String, lists: [[String]], called: Bool): String {
+    alloc known := called ? lists + [cc_builtins] : lists
+    alloc other := ""
+    alloc plain := cc_plain_name(name)
+    for names in known {
+        for one in names { if other == "" and one != name and cc_plain_name(one) == plain { other := one } }
+    }
+    if other == "" {
+        if called and has_key(CC_OTHER_WAYS, name) { return " (" + CC_OTHER_WAYS[name] + ")" }
+        if called and has_key(CC_OTHER_PROCS, name) { other := CC_OTHER_PROCS[name] }
+        elif has_key(CC_OTHER_NAMES, name) { other := CC_OTHER_NAMES[name] }
+        elif called == false and name in CC_STD {
+            return " (missing: import \"std/" + name + ".omg\" as " + name + ")"
+        } else { other := cc_nearest(name, known) }
+    }
+    return other == "" ? "" : " (did you mean '" + other + "'?)"
+}
+
+# The same for one that is used by a LOAD, STORE or CALL. For the REPL.
+proc meant_by(name: String, names: [String], op: String): String {
+    alloc hint := cc_meant(name, [names], op == "CALL")
+    return hint == "" and op == "STORE" ? " (a new variable is made with alloc " + name + " := ...)" : hint
+}
+
+# What the name of a proc or variable of a module has before the one that is in the
+# file: "__mod_3__". Otherwise "".
+proc cc_module_part(name: String): String {
+    if name[:6] != "__mod_" { return "" }
+    alloc i := 6
+    loop i < length(name) and name[i] >= "0" and name[i] <= "9" { i += 1 }
+    return i > 6 and name[i:i + 2] == "__" ? name[:i + 2] : ""
+}
+
+# "__cls_4_" of a proc that belongs to a class, or "".
+proc cc_class_part(name: String): String {
+    alloc bare := name[length(cc_module_part(name)):]
+    if bare[:6] != "__cls_" { return "" }
+    alloc end := str_find(bare, "_", 6)
+    return end < 0 ? "" : bare[:end + 1]
+}
+
+# The names of these that belong to the file with this prefix, without it. What the
+# compiler has named begins with "__".
+proc cc_names_of(names: [String], prefix: String): [String] {
+    alloc out := []
+    for name in names {
+        alloc bare := name[length(prefix):]
+        if name[:length(prefix)] == prefix and bare[:2] != "__" {
+            alloc end := str_find(bare, "$")
+            append(out, end < 0 ? bare : bare[:end])
+        }
+    }
+    return out
+}
+
+# The fields and methods of the class that the proc `name` belongs to.
+proc cc_members_of(name: String, code: [List], funcs: [List]): {Bool} {
+    alloc out := {}
+    if cc_class_part(name) == "" { return out }
+    alloc part := cc_module_part(name) + cc_class_part(name)
+    for f in funcs {
+        if f[0][:length(part)] == part {
+            # __cls_4_m$Class$method
+            alloc class_at := str_find(f[0], "$")
+            alloc method_at := class_at < 0 ? -1 : str_find(f[0], "$", class_at + 1)
+            if method_at > 0 { out[f[0][method_at + 1:]] := true }
+            alloc i := f[2]
+            loop i < length(code) and code[i][0] != "RET" {
+                if code[i][0] == "STORE_ATTR" { out[code[i][1]] := true }
+                i += 1
+            }
+        }
+    }
+    return out
+}
+
+# What to say about a name that proc number `at` uses and that neither it nor the
+# program has: " (did you mean 'x'?)" or the like, or "". See say_what_was_meant.
+proc cc_hint_for(name: String, op: String, at: Int, code: [List], funcs: [List], own: [{Bool}], made_in: [Int]): String {
+    alloc prefix := cc_module_part(name)
+    alloc bare := name[length(prefix):]
+    # What the compiler has named is none of these.
+    if bare == "" or bare[:2] == "__" or str_find(bare, "$") >= 0 { return "" }
+    if at != 0 and made_in[at] != 0 {
+        # In a proc that is made in another one the name may be from there. The
+        # program must not change by this, so it is only certain where no proc has it.
+        for its in own { if has_key(its, name) { return "" } }
+    }
+    alloc lists := []
+    alloc i := at
+    loop i > 0 {
+        append(lists, cc_names_of(dict_keys(own[i]), ""))
+        if has_key(cc_members_of(funcs[i - 1][0], code, funcs), bare) { return " (did you mean 'self." + bare + "'?)" }
+        i := made_in[i]
+    }
+    alloc names := dict_keys(own[0])
+    for f in funcs { append(names, f[0]) }
+    append(lists, cc_names_of(names, prefix))
+    alloc hint := cc_meant(bare, lists, op == "CALL" or op == "TCALL")
+    if hint != "" { return hint }
+    for j in 1..length(own) {
+        if has_key(own[j], bare) {
+            alloc its := cc_names_of([funcs[j - 1][0]], prefix)
+            if length(its) > 0 { return " (only '" + its[0] + "' has a variable of that name)" }
+        }
+    }
+    return op == "STORE" ? " (a new variable is made with alloc " + bare + " := ...)" : ""
+}
+
+# Give the names in this finished program that nothing defines what was probably
+# meant. `funcs` is a list of [name, params, address, file].
+proc say_what_was_meant(code: [List], funcs: [List]) {
+    # What each proc has of its own, and in which one it is made. Number 0 is the
+    # program outside of all procs.
+    alloc own := [{args: true, module_file: true, current_dir: true}]
+    alloc made_in := [0]
+    alloc number := {}
+    alloc begins := list_repeat(0, length(code) + 1)
+    for f in funcs {
+        number[f[0]] := length(own)
+        begins[f[2]] := length(own)
+        alloc its := {}
+        cc_add_names(its, f[1])
+        append(own, its)
+        append(made_in, -1)
+    }
+    alloc at := 0
+    for i in 0..length(code) {
+        if begins[i] != 0 { at := begins[i] }
+        alloc op := code[i][0]
+        if op == "STORE_LOCAL" { own[at][code[i][1]] := true }
+        elif op == "MAKE_FUNC" {
+            alloc name := code[i][1]
+            own[at][name] := true
+            # A nested proc has its own name where it is made.
+            own[at][name[length(cc_module_part(name)):]] := true
+            if has_key(number, name) { made_in[number[name]] := at }
+        }
+    }
+    for f in funcs {
+        # f$1, which gives f the arguments that a call leaves out, is made nowhere.
+        alloc end := length(f[0]) - 1
+        loop end > 0 and f[0][end] >= "0" and f[0][end] <= "9" { end -= 1 }
+        if end > 0 and f[0][end] == "$" and has_key(number, f[0][:end]) { made_in[number[f[0]]] := made_in[number[f[0][:end]]] }
+    }
+    at := 0
+    for i in 0..length(code) {
+        if begins[i] != 0 { at := begins[i] }
+        alloc op := code[i][0]
+        if op == "LOAD" or op == "STORE" or op == "CALL" or op == "TCALL" {
+            alloc name := code[i][1]
+            if has_key(own[at], name) == false and has_key(own[0], name) == false and has_key(number, name) == false {
+                alloc hint := cc_hint_for(name, op, at, code, funcs, own, made_in)
+                if hint != "" { code[i] := [op, name + hint] }
+            }
+        }
+    }
 }
 
 proc cc_decode_floats(code: [List]): [List] {
@@ -10196,6 +10431,25 @@ proc chk_declare(name: String) {
     top[name] := true
 }
 
+# The same for a name that nothing defines, with what was probably meant.
+proc chk_undefined(what: String, name: String, line: Int, stored: Bool) {
+    alloc lists := []
+    alloc i := length(chk_scopes) - 1
+    loop i >= 0 {
+        append(lists, cc_names_of(dict_keys(chk_scopes[i]), ""))
+        i -= 1
+    }
+    append(lists, cc_names_of(dict_keys(chk_file_top_names), ""))
+    alloc hint := cc_meant(name, lists, what == "function")
+    if hint == "" and stored { hint := " (a new variable is made with alloc " + name + " := ...)" }
+    chk_error(line, "undefined " + what + " '" + name + "'" + hint)
+}
+
+proc chk_no_export(alias: String, member: String, exports: Dict, line: Int) {
+    alloc other := cc_nearest(member, [dict_keys(exports)])
+    chk_error(line, "module '" + alias + "' has no export '" + member + "'" + (other == "" ? "" : " (did you mean '" + other + "'?)"))
+}
+
 # The default values of a proc, whose types and default values are at `at`.
 proc chk_defaults(node: List, at: Int) {
     if length(node) > at {
@@ -10237,7 +10491,7 @@ proc chk_expr(node: List): Bool {
     if kind == "id" {
         alloc name := node[1]
         if chk_is_defined(name) == false {
-            chk_error(node[2], "undefined identifier '" + name + "'")
+            chk_undefined("identifier", name, node[2], false)
         }
         return false
     }
@@ -10298,13 +10552,13 @@ proc chk_expr(node: List): Bool {
         if target[0] == "id" {
             alloc alias := target[1]
             if chk_is_defined(alias) == false {
-                chk_error(target[2], "undefined identifier '" + alias + "'")
+                chk_undefined("identifier", alias, target[2], false)
                 return false
             }
             if has_key(chk_static_imports, alias) and chk_in_function_scope(alias) == false {
                 alloc info := chk_static_imports[alias]
                 if has_key(info[2], member) == false {
-                    chk_error(line, "module '" + alias + "' has no export '" + member + "'")
+                    chk_no_export(alias, member, info[2], line)
                 }
             }
             return false
@@ -10387,20 +10641,20 @@ proc chk_expr(node: List): Bool {
             if cc_is_builtin(cname) or cc_raise_kind(cname) != -1 or chk_is_defined(cname) {
                 return false
             }
-            chk_error(line, "undefined function '" + cname + "'")
+            chk_undefined("function", cname, line, false)
             return false
         }
         if callee[0] == "dot" and callee[1][0] == "id" {
             alloc alias := callee[1][1]
             alloc member := callee[2]
             if chk_is_defined(alias) == false {
-                chk_error(callee[1][2], "undefined identifier '" + alias + "'")
+                chk_undefined("identifier", alias, callee[1][2], false)
                 return false
             }
             if has_key(chk_static_imports, alias) and chk_in_function_scope(alias) == false {
                 alloc info := chk_static_imports[alias]
                 if has_key(info[2], member) == false {
-                    chk_error(line, "module '" + alias + "' has no export '" + member + "'")
+                    chk_no_export(alias, member, info[2], line)
                     return false
                 }
                 if has_key(info[1], member) {
@@ -10459,7 +10713,7 @@ proc chk_stmt(stmt: List): Bool {
         loop pi < pn {
             alloc pname := pnames[pi][0]
             if chk_is_defined(pname) == false {
-                chk_error(pnames[pi][1], "undefined identifier '" + pname + "'")
+                chk_undefined("identifier", pname, pnames[pi][1], true)
             }
             pi := pi + 1
         }
@@ -10468,7 +10722,7 @@ proc chk_stmt(stmt: List): Bool {
     if kind == "assign" {
         chk_expr(stmt[2])
         if chk_is_defined(stmt[1]) == false {
-            chk_error(stmt[3], "undefined identifier '" + stmt[1] + "'")
+            chk_undefined("identifier", stmt[1], stmt[3], true)
         }
         return false
     }
@@ -10486,7 +10740,7 @@ proc chk_stmt(stmt: List): Bool {
     if kind == "aug_assign" {
         chk_expr(stmt[3])
         if chk_is_defined(stmt[1]) == false {
-            chk_error(stmt[4], "undefined identifier '" + stmt[1] + "'")
+            chk_undefined("identifier", stmt[1], stmt[4], false)
         }
         return false
     }
