@@ -4,26 +4,102 @@
 #
 # From something written to a mail that waits to be sent, and the postman told. The window,
 # the command and `omg-mail --send` (hand.omg) all come through here.
+#
+#     outbox.put(box, account, m, then)                         # as it is
+#     outbox.put_sealed(box, account, m, then, how, ask, done)  # signed, encrypted or both
+#
+# how: {how: "pgp" or "smime", sign: number of a key or "", locks}. ask(what, bytes, fn) is that of a
+# vault (vault.omg), and done(why, answer) hears "" when the mail waits to be sent.
 
 import "../../lang/say.omg" as say
+import "../../apps/documents/signatures.omg" as signatures
+import "../../pgp/keys.omg" as pgp
 import "accounts.omg" as accounts
 import "post.omg" as post
+import "seals.omg" as seals
 import "store.omg" as store
 import "write.omg" as write
 
 # `m` is what write.mail() takes, without `from`. `box` is a store.Box of the account, `then`
 # what is to be done once it is gone (see store.ask). The name of the mail that waits.
 proc put(box, account, m, then) {
-    alloc all := {**m, from: {name: account.name, address: account.address}, id: write.fresh_id(account.address), moment: time_ms()}     # time of day: when it was written
+    alloc all := complete(account, m)
+    return box.send(write.plain_address(account.address), whom(m, ["to", "cc", "bcc"]), write.mail(all, false), write.mail(all, true), {subject: write.has(m, "subject") ? m.subject : "", then: then})
+}
+proc complete(account, m) {
+    if whom(m, ["to", "cc", "bcc"]) == [] { raise(say.of("nobody is named who should get it")) }
+    alloc out := {**m, from: {name: account.name, address: account.address}, id: write.fresh_id(account.address), moment: time_ms()}     # time of day: when it was written
+    alloc key := own_key(account.address)
+    if key != none { out.key := key }
+    return out
+}
+proc whom(m, fields) {
     alloc to := []
-    for field in ["to", "cc", "bcc"] {
+    for field in fields {
         for p in write.has(m, field) ? m[field] : [] {
             alloc address := write.plain_address(p.address)
             if not (address in to) { append(to, address) }
         }
     }
-    if to == [] { raise(say.of("nobody is named who should get it")) }
-    return box.send(write.plain_address(account.address), to, write.mail(all, false), write.mail(all, true), {subject: write.has(m, "subject") ? m.subject : "", then: then})
+    return to
+}
+# The key of OpenPGP that others can write to this address with. It goes along with every mail, so
+# that nobody has to ask for it (Autocrypt).
+proc own_key(address) {
+    try {
+        alloc now := time_ms() // 1000                 # time of day: keys have an end
+        for k in seals.Seals(signatures.folder()).pgp_only(now) { if k.reads and k.state == "" and seals.is_his(k, address) { return pgp.write(k.key, "", address) } }
+    } except e { }
+    return none
+}
+
+# How to encrypt for these addresses. `mine`: the user's keys for the address that it is sent from, `can`:
+# address in small letters -> what vault.can() says, `first`: what to try first. Gives {how, missing: [those
+# who have no key]}, for the kind of key that most of them have, or none when the user has none that a copy
+# for themselves could be encrypted for.
+proc way(mine, can, to, first) {
+    alloc best := none
+    for how in [first, first == "pgp" ? "smime" : "pgp"] {
+        if [k for k in mine if k.how == how and k.reads and k.state == ""] == [] { continue }
+        alloc missing := [x for x in to if not has_key(can, x) or can[x][how] != ""]
+        if best == none or length(missing) < length(best.missing) { best := {how: how, missing: missing} }
+    }
+    return best
+}
+
+# Who gets it in secret must not be seen by the others: neither in the header, nor by the keys that
+# it is encrypted for. So each of them gets a mail of their own.
+proc put_sealed(box, account, m, then, how, ask, done) {
+    alloc all := complete(account, m)
+    if how.how == "smime" and how.locks { all.twice := true }
+    alloc open := whom(m, ["to", "cc"])
+    alloc secret := [x for x in whom(m, ["bcc"]) if not (x in open)]
+    alloc from := write.plain_address(account.address)
+    alloc shown := write.mail(all, false)
+    alloc work := []                     # [whom it is encrypted for, the mail]
+    if not how.locks {
+        append(work, [open + secret, shown])
+    } else {
+        if open != [] { append(work, [open, shown]) }
+        for x in secret { append(work, [[x], shown]) }
+    }
+    alloc n := length(work)
+    append(work, [[], write.mail(all, true)])         # one's own copy
+    alloc got := []
+    proc next() {
+        if length(got) == length(work) {
+            alloc others := [[work[i][0], got[i]] for i in 1..n]
+            box.send(from, work[0][0], got[0], got[n], {subject: how.locks ? "" : write.has(m, "subject") ? m.subject : "", locks: how.locks, then: then, others: others})
+            return done("", none)
+        }
+        alloc [to, b] := work[length(got)]
+        return ask({"do": "seal", how: how.how, sign: how.sign, to: how.locks ? to : none, me: from}, b, proc(a, back) {
+            if has_key(a, "why") { return done(a.why, a) }
+            append(got, back)
+            try { return next() } except e { return done(seals.why(e), {}) }
+        })
+    }
+    return next()
 }
 
 # What hand.omg gives.
