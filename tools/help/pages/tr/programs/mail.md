@@ -1,0 +1,82 @@
+<!-- Translated from English page 93abe6ba. -->
+
+# E-posta
+
+Bir sağlayıcıda ya da kendi sunucunuzda bulunan hesabınızla e-posta okur ve yazar.
+
+## Hesabınız
+
+İlk seferde adınızı, adresinizi ve parolanızı sorar, adrese ait sunucuları arar. Parolayı oraya göndermeden önce
+sunucuların adlarını gösterir. Bulamazsa, sağlayıcınız yardım sayfalarında adlarını söyler: “IMAP” ve “SMTP” diye
+arayın.
+
+- Birçok sağlayıcı yalnızca bir e-posta programı için oluşturulmuş bir parola, yani bir “uygulama şifresi” ister. Onu
+  sağlayıcının sayfasında, parolanızı değiştirdiğiniz yerde oluşturursunuz. Google, Apple, Yahoo ve Fastmail böyle yapar
+- Outlook.com ve Hotmail artık kimseyi parolayla içeri almaz, Proton Mail ise yalnızca kendi programıyla alır. Burada
+  çalışmazlar
+- “Parolayı sakla”: şifrelenmiş olarak saklanır ve siz parolanızla oturum açınca açılır. Bu olmadan her seferinde
+  sorulur
+
+“Dosya” menüsünde her hesabın ayarları ve “Başka bir hesap…” bulunur.
+
+## Okumak
+
+Solda, okumadığınız e-postaların sayısıyla birlikte klasörler vardır. Seçtiğiniz e-posta listenin altında gösterilir ve bir
+saniye sonra okunmuş sayılır.
+
+- `Up`, `Down`: başka bir e-posta; `Enter` onu kendi penceresinde açar
+- `Ctrl+J`: sonraki okunmamış
+- `Ctrl+M`: okunmadı ya da okundu olarak işaretler
+- `Ctrl+D`: yıldız verir ya da yıldızı kaldırır
+- `Ctrl+E`: sağlayıcınızda varsa arşive
+- `Delete`: çöp kutusuna. Orada silinen bir daha geri gelmez
+- `Shift` ya da `Ctrl` ile tıklamak birkaçını seçer. Onları bir klasöre sürükleyebilirsiniz
+- `F5`: yeni e-postalara bakar. Kendiliklerinden de gelirler
+
+“Ara”, siz yazarken adları, adresleri ve konuları bulur. `Enter` ile sunucu e-postaların metinlerine de bakar.
+
+Açtığınız e-postalar ve son 30 günün e-postaları bu bilgisayardadır ve ağ olmadan okunabilir. Bu arada onlarla yaptıklarınız
+daha sonra sunucuda da yapılır.
+
+## Davetler
+
+Davet içeren bir e-posta bunun ne için, ne zaman ve nerede olduğunu gösterir ve “Evet”, “Belki” ya da “Hayır” diye sorar. Yanıtınız
+sizi davet edene gönderilir; evet ya da belki derseniz etkinlik takviminizde yer alır. Yanıtınızı daha sonra aynı e-postada
+değiştirebilirsiniz. Bir düğmeye basmadığınız sürece hiçbir şey yazılmaz ve onu okuduğunuzu kimse öğrenmez.
+
+Bir şey iptal edildiğinde ya da biri sizin davetinizi yanıtladığında, tek bir düğme takviminizi günceller. E-posta davetin sahibinden
+başka birinden geliyorsa, bu düğmelerin üstünde yazar.
+
+## Yazmak
+
+`Ctrl+N` bir e-posta başlatır, `Ctrl+R` gösterileni yanıtlar, `Ctrl+Shift+R` onu alan herkesi yanıtlar, `Ctrl+L` ise iletir. Bir ad
+yazarken size kişilerinizden ve e-posta aldığınız ya da yazdığınız insanlardan öneriler gelir: `Down` ve `Enter` birini seçer. “E-posta”
+menüsündeki “Göndereni kişilere ekle” birini saklar.
+
+- `Ctrl+Enter`: gönderir. Ağ yoksa bekler ve ağ gelir gelmez gönderilir
+- `Ctrl+S`: taslaklarınızla birlikte saklar. Devam etmek için onu orada açın
+- “Dosya ekle…”: dosyaları pencereye de sürükleyebilirsiniz
+- “Kopyalar…”: onu alacak başkaları. “Gizli kopya” alanındaki adları kimse görmez
+
+Yazdıklarınız siz yazarken kaydedilir. Bilgisayar kapanırsa, programı bir sonraki açışınızda pencere yine oradadır.
+
+Sunucunun reddettiği bir e-posta, nedeniyle birlikte “Gönderilmeyi bekliyor” içinde kalır. Değiştirmek için açın ve yeniden gönderin.
+
+## Gösterilmeyenler
+
+- E-postanın içinde olmayan resimler hiçbir zaman alınmaz: gönderen onu ne zaman ve nerede okuduğunuzu görürdü
+- Bir e-postadaki hiçbir şey çalıştırılmaz; sayfa gibi tasarlanmış olanı başka hiçbir şey yapamayan bir süreç çizer
+- Bir bağlantı nereye götürdüğünü söyler ve tarayıcıyı açmadan önce sorar. Metindeki ad sayfanınkinden başka olabilir: sorudakini
+  okuyun
+- Program olabilecek bir dosya buradan açılmaz. Kimin neden gönderdiğini biliyorsanız kaydedebilirsiniz
+- Şifrelenmiş e-postalar (PGP, S/MIME) okunamaz ve imzalar denetlenmez
+
+## Güvenli mi?
+
+Sunucularınıza gidenler şifrelidir ve bir sunucu kim olduğunu göstermek zorundadır. Gösteremezse size sorulur. Yalnızca o sunucuyu kendiniz
+işletiyorsanız ya da işleten kişi size aynı sayıları söylediyse devam edin.
+
+Ama bu program ve şifrelemesi OMG’nin bir parçası olarak yapıldı ve projenin dışından kimse onları incelemedi. Ne pahasına olursa olsun
+gizli kalması gereken şeyler için kullanmayın.
+
+Terminalde [mail](../commands/mail.md) komutu vardır.
