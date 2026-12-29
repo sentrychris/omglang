@@ -1,6 +1,6 @@
 # omg-mount
 
-Shows the files on a disk of Windows or Linux. On many they can be changed as well, if you want that.
+Shows the files on a disk of Windows, Linux or a Mac. On many they can be changed as well, if you want that.
 
     admin omg-mount [OPTION]... DISK [DIRECTORY]
     admin omg-mount --write DISK [DIRECTORY]
@@ -12,8 +12,8 @@ Shows the files on a disk of Windows or Linux. On many they can be changed as we
 files are in `/media`, under the name of the disk, and it says where. `admin umount` with the
 directory ends it.
 
-It reads NTFS, ext4, ext3, ext2, btrfs, XFS, FAT and exFAT, also on LVM and on disks that BitLocker
-or LUKS have encrypted. For those it asks for the password or the recovery key, each time.
+It reads NTFS, ext4, ext3, ext2, btrfs, XFS, APFS, FAT and exFAT, also on LVM and on disks that BitLocker,
+LUKS or a Mac have encrypted. For those it asks for the password or the recovery key, each time.
 In the desktop, [Files](../programs/files.md) does all this with sticks and disks by itself.
 
 - `--write`: files can be changed, on a disk with NTFS, also inside of BitLocker, and on one with ext4,
@@ -46,6 +46,10 @@ ended without an error.
 
 If a disk of a btrfs with RAID1, RAID10, RAID5 or RAID6 is missing, all files can still be read, as with
 Linux. It says how many disks are there.
+
+If a disk of a Mac has several volumes, each is a directory. Some can be encrypted and others not: with an
+empty password you only see the others. The disk inside of a newer Mac (since about 2018) can only be read by
+that Mac.
 
 ## Examples
 
