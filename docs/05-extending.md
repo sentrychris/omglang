@@ -398,6 +398,12 @@ step: it compares the builtin list with `cc_builtins`, runs every
 documented example, and checks that broken programs get the same first
 syntax error from the language server as from `omg --compile`.
 
+The language server for all other editors, [`tools/lsp`](../tools/lsp/README.md),
+is written in OMG and has a lexer and a tree of its own, which keep the exact place
+of everything (`lexer.omg`, `tree.omg`). `tests/run.sh lsp` says what is out of
+step there. Its words about builtins and keywords are made from the ones of
+the extension: `node tools/lsp/make_words.mjs`.
+
 ### Step E — Verify
 
 ```sh

@@ -60,7 +60,9 @@ lands in all four in one change, with a test that runs on all four.
    it is given must be said there, as `ffi_callback` is.
 9. The editor: an entry in `vscode/server/src/builtins.ts` and the name
    in the builtin list of `vscode/syntaxes/omg.tmLanguage.json`. CI's
-   *VS Code extension* job fails until both match `cc_builtins`.
+   *VS Code extension* job fails until both match `cc_builtins`. Then
+   `node tools/lsp/make_words.mjs` brings it to the language server in OMG;
+   the `lsp` suite fails until that is done.
 10. Docs: the README's builtin table, and the builtin tables in
    [language.md](language.md).
 11. A test: a line in a `tests/conformance/*.omg` program and its
@@ -90,7 +92,9 @@ lands in all four in one change, with a test that runs on all four.
 ### New syntax
 
 `src/compiler.omg` only (lexer, parser, code generator), lowered to
-existing opcodes where possible. Then the editor grammar in
+existing opcodes where possible. Then the language server in OMG
+(`tools/lsp/tree.omg`, also `lexer.omg` or `analysis.omg`; the `lsp` suite
+compares it with the compiler), the editor grammar in
 `vscode/syntaxes/`, the docs ([language.md](language.md), the README,
 `docs/03-language-tour.md`), and conformance cases, including a
 `tests/syntax.sh` check if it adds a new syntax error. Words that people
@@ -189,6 +193,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `os-boot`, `os-net` | OMG-OS in an emulated machine, alone and on a network (needs `qemu-system-x86_64`) |
 | `ui` | the toolkit: widgets driven by events with no window, pictures of the gallery at two scales, a random user |
 | `edit` | the text editor: files, colours, finding, drafts, running programs, a random user, its window |
+| `lsp` | the language server: what an editor asks for, the protocol, problems compared with the compiler on broken files, random typing |
 | `term` | the terminal: compared with tmux, keys, pictures, `nano.omg` in it, a random program and user, its window |
 | `settings` | the settings window: every page, the files it writes, the table of time zones |
 | `zones` | `std/time` where a computer's time zone comes from: `TZ`, damaged and made-up zone files, a computer with none; the names in the table against the system's |
