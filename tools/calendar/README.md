@@ -41,18 +41,24 @@ The command is in the help: [omg-agenda](../help/pages/en/commands/omg-agenda.md
 ## Rules to keep
 
 - **What we do not understand stays.** Files come from other programs. Properties, parameters and components that
-  mean nothing to us are written again as they were, also on the way to a server and back.
-- **Files can come from anybody.** A rule is looked through for a limited number of steps, however it is written, and one
-  for more than 1,440 times a day is none. An event lasts at most 4 million days, a time zone is read up to its 200th
+  mean nothing to us are written again as they were, also on the way to a server and back. Of a second note, title or firm of
+  a person only the one changes that somebody has typed something else for.
+- **Files can come from anybody.** A rule is looked through for a limited number of steps, however it is written, the end of one
+  with a `COUNT` is only looked for once, and one that finds nothing in all of its steps is not looked through again. One that names more than 1,440 times of a day is none. An event lasts at most 4 million days, a time zone is read up to its 200th
   part. A broken event costs only itself; nothing in a file is ever run or fetched.
 - **Nothing is overwritten that somebody else has changed.** Whoever writes looks at the file first, and a server is told
   which version is meant (`If-Match`). Two changes to one event are put together; where both changed the same thing, the
   later one counts. A file that is there and that nobody can read goes to `.gone/` first.
-- **What a server has removed is kept here for 30 days**, in `.gone/`. A calendar that is not there any more stays here, and the
+- **One file, one of them.** A file with several events or people, copied into a folder, becomes one for each (`Shelf.part`).
+- **An older version replaces no newer one**, neither from a file nor from a mail: the higher `SEQUENCE` counts, then the later
+  `LAST-MODIFIED`, `REV` or `DTSTAMP`. Which answer of a guest is in the calendar is in `X-OMG-SAID` beside it.
+- **What a server, a published calendar or a file has removed or replaced is kept here for 30 days**, in `.gone/`, also what
+  was changed in a calendar that may only be read. A calendar that is not there any more stays here, and the
   window says so. When a calendar is taken away here while a server is asked, its events stay on the server.
-- No password is in a file or in an argument. They are in the [keyring](../keys/README.md), or only in the memory of
+- No password is in a file, an argument or an address that is kept. They are in the [keyring](../keys/README.md), or only in the memory of
   `omg-agenda` until the session ends.
-- Without encryption it talks to this computer only (`localhost`), and to other servers with `https`. A certificate that
+- Without encryption it talks to this computer only (`localhost`), and to other servers with `https`, also when a server sends
+  it on, and for published calendars too (`http://` in what is typed becomes `https://`). A certificate that
   nobody knows is shown with its SHA-256, and a yes counts for this one only.
 - **The password goes to the server that was typed**, and to others of the same owner (the part of a name that somebody
   registers). SRV records can be forged by whoever sits on the line. When they name a stranger, nothing is sent there and
