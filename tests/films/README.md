@@ -24,7 +24,10 @@ server.
   takes its time to open, a decoding process that is killed.
 - **Somebody who does anything** to the engine, 400 times: picture, sound and
   subtitles must be those of the moment.
-- **Subtitles** of all formats, files beside the film, languages.
+- **Subtitles** of all formats, files beside the film, languages. Those that are pictures:
+  films made at random ([`../video/drawn/make.py`](../video/drawn/make.py)) with what should be
+  shown when, jumps in them, damaged files, and where they lie over the picture.
+- **Chapters**: of Matroska files at random, of MP4 files, the keys, the menu, the time line.
 - **Colours**, beside the formulas of the standards.
 - **Several processors.** `crew_test.omg` gives the same orders to a decoding process
   that works alone and to one with helpers, and compares every picture: whole films,
@@ -47,6 +50,7 @@ export OMG_FONTS=tools/draw/fonts
 ./films_test FOLDER --broken SEED FILES
 ./films_test FOLDER --leftovers SEED FILES
 python3 tests/video/mkv/make.py MANY 1 2000; ./films_test FOLDER --matroska MANY/
+python3 tests/video/drawn/make.py DRAWN 1 2000; ./films_test FOLDER --drawn DRAWN/
 OMG_FILMS_CREW=3 ./films_test FOLDER --engine SEED STEPS     # three processes decode
 bin/omg --build tests/films/crew_test.omg crew_test
 ./crew_test FOLDER ROUNDS SEED

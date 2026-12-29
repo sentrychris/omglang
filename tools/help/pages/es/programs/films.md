@@ -1,4 +1,4 @@
-<!-- Translated from English page 2cb938b2. -->
+<!-- Translated from English page b3a687d9. -->
 
 # Películas
 
@@ -13,16 +13,23 @@ imagen llenan la pantalla; allí los botones desaparecen hasta que mueva el rat�
 
 ## Subtítulos
 
-El botón de los subtítulos tiene los que están en la película, y los de archivos que hay a su
-lado y empiezan por su nombre, como `Holiday.en.srt` para `Holiday.mkv`. Se muestran solos cuando
-la película habla otro idioma que usted. Otros archivos con subtítulos se pueden soltar sobre la
-ventana. El mismo menú tiene el tamaño de las letras.
+El botón de los subtítulos tiene los que están en la película, y los de archivos que hay a su lado y
+empiezan por su nombre, como `Holiday.en.srt` para `Holiday.mkv`. Se muestran solos cuando la película
+habla otro idioma que usted. Otros archivos con subtítulos se pueden soltar sobre la ventana. El mismo
+menú tiene el tamaño de las letras. También se muestran los subtítulos que son imágenes, como los de
+los DVD y los discos Blu-ray, incluso desde archivos `.sup`, o `.idx` con `.sub`.
+
+## Capítulos
+
+Muchas películas tienen capítulos. Los huecos en la línea que hay bajo la imagen muestran dónde
+empiezan; `PageDown` va al siguiente, `PageUp` al anterior, y el menú los tiene todos con sus nombres.
 
 ## Teclas
 
 - `Space`: detiene la película, y continúa
 - `Left`, `Right`: cinco segundos atrás, cinco segundos adelante; con `Shift`, un minuto
 - `J`, `L`: diez segundos atrás, diez segundos adelante
+- `PageDown`, `PageUp`: el capítulo siguiente, el anterior
 - `Up`, `Down`: más alto, más bajo
 - `M`: sin sonido
 - `F`: toda la pantalla, y vuelta; `Escape` también vuelve
@@ -32,5 +39,5 @@ ventana. El mismo menú tiene el tamaño de las letras.
 - `Home`: el principio
 - `Q`: cierra la ventana
 
-Conoce imágenes en H.264, VP8 y VP9, y sonido en AAC, AC-3, MP3, Opus, Vorbis y FLAC. Las canciones
+Conoce imágenes en H.264, VP8, VP9 y AV1, y sonido en AAC, AC-3, MP3, Opus, Vorbis y FLAC. Las canciones
 son para [Música](music.md).

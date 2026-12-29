@@ -1,4 +1,4 @@
-<!-- Translated from English page 2cb938b2. -->
+<!-- Translated from English page b3a687d9. -->
 
 # Filmler
 
@@ -14,13 +14,21 @@ fareyi oynatana kadar düğmeler orada kaybolur.
 
 Altyazı düğmesinde filmin içindekiler ve yanındaki, adı onun adıyla başlayan dosyalardakiler bulunur; örneğin
 `Holiday.mkv` için `Holiday.en.srt`. Film sizinkinden başka bir dil konuşuyorsa kendiliğinden görünürler. Başka
-altyazı dosyaları pencerenin üstüne bırakılabilir. Aynı menüde harflerin boyutu da vardır.
+altyazı dosyaları pencerenin üstüne bırakılabilir. Aynı menüde harflerin boyutu da vardır. DVD ve Blu-ray
+disklerindeki gibi resim olan altyazılar da gösterilir; `.sup` dosyalarından ve `.sub` ile birlikte `.idx`
+dosyalarından da.
+
+## Bölümler
+
+Pek çok filmin bölümleri vardır. Resmin altındaki çizgide boşluklar bölümlerin başladığı yerleri gösterir;
+`PageDown` sonrakine, `PageUp` öncekine gider, menüde de hepsi adlarıyla bulunur.
 
 ## Tuşlar
 
 - `Space`: filmi durdurur, sürdürür
 - `Left`, `Right`: beş saniye geri, beş saniye ileri; `Shift` ile bir dakika
 - `J`, `L`: on saniye geri, on saniye ileri
+- `PageDown`, `PageUp`: sonraki bölüm, önceki bölüm
 - `Up`, `Down`: daha yüksek, daha alçak
 - `M`: sessiz
 - `F`: bütün ekran, sonra geri; `Escape` de geri döner
@@ -30,5 +38,5 @@ altyazı dosyaları pencerenin üstüne bırakılabilir. Aynı menüde harflerin
 - `Home`: başı
 - `Q`: pencereyi kapatır
 
-H.264, VP8 ve VP9 görüntülerini, AAC, AC-3, MP3, Opus, Vorbis ve FLAC seslerini bilir. Şarkılar
+H.264, VP8, VP9 ve AV1 görüntülerini, AAC, AC-3, MP3, Opus, Vorbis ve FLAC seslerini bilir. Şarkılar
 [Müzik](music.md) içindir.

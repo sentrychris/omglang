@@ -504,12 +504,46 @@ d.close()
 | `film.omg` | the first of the two. Its first lines list what a track and a packet hold |
 | `mkv.omg` | Matroska and WebM: a tree of elements, in which the packets of all tracks lie one after the other. It is read from front to back, and a jump uses the list of places that most files have |
 | `words.omg` | subtitles: SubRip, WebVTT, SubStation, and those of MP4 files; from a file or a track |
+| `drawn.omg` | [subtitles that are pictures](#subtitles-that-are-pictures): those of Blu-ray and DVD, from a file or a track |
 | [`tools/audio/packets.omg`](../tools/audio/README.md) | the sound of a track: AAC, MP3, Opus, Vorbis, FLAC, Apple Lossless, AC-3 and E-AC-3, and samples that are not packed |
+
+`f.chapters` lists where the chapters begin, `{at, names}` with a name for each language,
+and `f.called(chapter, "de", "DE")` gives the one to show. Matroska has them in an element
+of its own, in several ways to divide a film if it wants to; MP4 in a track of texts that
+another one names, in the list that Nero invented, or both, and then the longer one counts.
 
 Times are in microseconds and begin where the film does, whatever the file counts
 from. What lies before 0 is only needed by what comes after it. No reader believes
 a file: sizes are held against what is there, and a broken file is read as far as
 it makes sense or refused with an error.
+
+### Subtitles that are pictures
+
+```omg
+import "drawn.omg" as drawn
+
+alloc r := drawn.Reader(track)      # track.format is "pgs" or "vobsub"
+r.take(p)                           # its packets, one after the other
+for cue in r.cues.at(60000000) {    # after a minute
+    for piece in cue.drawn.pieces { emit f"{piece.w} x {piece.h} at {piece.x}, {piece.y}" }
+}
+alloc cues := drawn.read("holiday.idx", 0)      # or of a file: .sup, .idx with .sub
+```
+
+- **Blu-ray** (PGS) sends colours, up to 256 with how much each covers, pictures, and what of
+  them is where on the screen. What is not said again stays as it was, so a jump goes
+  to a place where all is said again.
+- **DVD** (VobSub) has four colours of the sixteen in the head of the file, rows of runs, first
+  the even rows and then the odd ones, and a list of orders with the times at which it comes
+  and goes. The size of the screen and the sixteen colours are lines of text, as in an
+  `.idx` file.
+
+A picture stays packed until it is shown: `drawn.pixels(piece)` unpacks it into one Int for
+each pixel, with 16 bits each for blue, green, red and how much it covers, the colours
+already multiplied by that. So `drawn.resized` can add up all four at once, and nothing of
+the colour below a transparent pixel gets into its neighbours.
+
+How it was compared is in the [guide to its tests](../tests/video/README.md#subtitles-that-are-pictures).
 
 ## Decoding H.264
 

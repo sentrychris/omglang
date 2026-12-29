@@ -1,4 +1,4 @@
-<!-- Translated from English page 2cb938b2. -->
+<!-- Translated from English page b3a687d9. -->
 
 # Filmy
 
@@ -13,15 +13,22 @@ ekran; przyciski znikają tam, dopóki nie poruszysz myszą.
 
 ## Napisy
 
-Przycisk napisów ma te, które są w filmie, i te z plików obok niego, które zaczynają się od jego nazwy, jak
-`Holiday.en.srt` dla `Holiday.mkv`. Pokazują się same, gdy film mówi w innym języku niż Ty. Inne pliki z
-napisami można upuścić na okno. W tym samym menu jest wielkość liter.
+Przycisk napisów ma te, które są w filmie, i te z plików obok niego, które zaczynają się od jego
+nazwy, jak `Holiday.en.srt` dla `Holiday.mkv`. Pokazują się same, gdy film mówi w innym języku niż Ty.
+Inne pliki z napisami można upuścić na okno. W tym samym menu jest wielkość liter. Pokazywane są też
+napisy, które są obrazami, jak na płytach DVD i Blu-ray, także z plików `.sup` oraz `.idx` z `.sub`.
+
+## Rozdziały
+
+Wiele filmów ma rozdziały. Przerwy na linii pod obrazem pokazują, gdzie się zaczynają; `PageDown`
+przechodzi do następnego, `PageUp` do poprzedniego, a w menu są wszystkie z nazwami.
 
 ## Klawisze
 
 - `Space`: zatrzymuje film i puszcza go dalej
 - `Left`, `Right`: pięć sekund wstecz, pięć sekund dalej; z `Shift` minuta
 - `J`, `L`: dziesięć sekund wstecz, dziesięć sekund dalej
+- `PageDown`, `PageUp`: następny rozdział, poprzedni
 - `Up`, `Down`: głośniej, ciszej
 - `M`: bez dźwięku
 - `F`: cały ekran i z powrotem; `Escape` też wraca
@@ -31,5 +38,5 @@ napisami można upuścić na okno. W tym samym menu jest wielkość liter.
 - `Home`: początek
 - `Q`: zamyka okno
 
-Zna obraz w H.264, VP8 i VP9 oraz dźwięk w AAC, AC-3, MP3, Opus, Vorbis i FLAC. Do piosenek służy
+Zna obraz w H.264, VP8, VP9 i AV1 oraz dźwięk w AAC, AC-3, MP3, Opus, Vorbis i FLAC. Do piosenek służy
 [Muzyka](music.md).
