@@ -1,10 +1,10 @@
-<!-- Translated from English page 02e088d9. -->
+<!-- Translated from English page 241e4f17. -->
 
 # 인쇄
 
 글, 그림, 문서를 인쇄하고, 프린터와 그 앞에서 기다리는 것을 보여 줍니다.
 
-“인쇄…”는 [텍스트 편집기](edit.md), [사진](pictures.md), [문서](documents.md)의 “파일” 메뉴에 있고, `Ctrl+P`로도 열립니다. 창은
+“인쇄…”는 [텍스트 편집기](edit.md), [워드 프로세서](writer.md), [사진](pictures.md), [문서](documents.md)의 “파일” 메뉴에 있고, `Ctrl+P`로도 열립니다. 창은
 페이지마다 프린터에서 나올 모습 그대로 보여 줍니다.
 
 - “프린터”: 어디에 인쇄할지입니다. “PDF로 저장”은 그 대신 어느 컴퓨터에서나 열고 인쇄할 수 있는 파일을 씁니다
