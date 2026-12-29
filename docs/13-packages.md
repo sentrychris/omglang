@@ -183,6 +183,12 @@ and shows it; tell them the key in another way, so that they can compare.
 They can also give it themselves with `--key`, and over plain `http` they
 must. After that every list has to be signed with it.
 
+A source that is added with `https://` stays there: when the server says
+that a file is now at an address without `https`, it is not fetched.
+Certificates are checked like in the browser of OMG. A school or a company
+with a certificate authority of its own puts its certificate into
+`/etc/ca.pem`, or names a file in the variable `SSL_CERT_FILE`.
+
 The files have the format of OpenBSD's `signify`, so the check can be
 done without `omg-pkg`:
 
