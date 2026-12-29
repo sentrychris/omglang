@@ -5,7 +5,8 @@
 - **A debugger.** F5 on an OMG file: breakpoints, also with conditions,
   steps, variables, expressions in the Debug Console, and a stop where an
   error happens that nothing catches. It needs `omg-debug`, which belongs to
-  OMG and works on Linux on x86-64.
+  OMG. On Linux on x86-64 the program runs as machine code, on Windows, macOS
+  and ARM in the interpreter of OMG, which is slower.
 - **Another language server**, the one that OMG has for all editors, written
   in OMG. The extension carries it and still needs nothing installed.
   - Several syntax errors at once, each with its place.
