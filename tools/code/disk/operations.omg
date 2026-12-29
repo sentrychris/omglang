@@ -1,0 +1,335 @@
+;;;omg
+
+# tools/code/disk/operations.omg
+#
+# Files and folders: create, rename, move, copy, delete, with a way back.
+#
+#     wb.files.operate([{create: uri, dir: true}, {rename: uri, to: uri}, {copy: uri, to: uri}, {delete: uri, trash: true}], {label: "Rename a.omg"}, proc(error) { ... "" when it is done })
+#     wb.files.undo_operation(fn)    redo_operation(fn)    last_operation() -> {label} or none    next_operation()
+#
+# create: text (or bytes) may say what is in it. overwrite: true throws away what is at the new place, ignore: true leaves it and does nothing. trash:
+# left out, the setting files.enableTrash says it. When there is no trash for this place, wb.files.failed is "trash" and nothing is deleted: ask, and try again
+# with trash: false. What went to the trash comes back with Undo, and so does a file that was deleted for good, up to 10 MB of it.
+#
+# Texts that are open go along when their file or a folder above it moves, with all that is not saved. Files that are deleted lose their
+# tab, unless there are changes in them.
+#
+# wb.files.on_operation {changes, label, undo} tells it afterwards, on_disk too. Who has to know before, to change imports in other files say, adds itself:
+#     append(wb.files.before_operation, proc(changes, done) { ... done() })          # within files.participants.timeout
+
+import "std/path" as path
+import "std/files" as std_files
+import "../../apps/files/bin.omg" as bin
+import "../../apps/files/sys.omg" as sys
+import "../base/run.omg" as run
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+
+alloc MOST_BACK := 10 << 20            # a file up to this size that is deleted for good can be brought back while the window is open
+alloc MOST_STEPS := 100                # so many operations can be undone
+alloc QUICK := 4 << 20                 # what is larger is copied by another process
+
+proc is_there(p: String): Bool { return file_info(p) != none }
+proc is_dir_itself(p: String): Bool {
+    alloc i := file_info(p)
+    return i != none and i.kind == "dir"
+}
+proc inside(p: String, folder: String): Bool { return p == folder or p[:length(folder) + 1] == folder + "/" }
+# Two names for one file: "A.omg" and "a.omg" where the system takes them for the same.
+proc is_same(a: String, b: String): Bool {
+    alloc x := file_info(a)
+    alloc y := file_info(b)
+    return x != none and y != none and x.inode == y.inode and x.dev == y.dev and x.inode != 0
+}
+
+class Operations {
+    alloc past := []                   # [{label, back: [step, ...]}, ...]
+    alloc future := []
+    alloc is_busy := false
+    alloc queue := []
+    alloc trash := none
+    proc init(wb) {
+        self.wb := wb
+        self.files := wb.files
+    }
+    proc the_bin() {
+        if self.trash == none { self.trash := bin.Bin(bin.home_bin()) }
+        return self.trash
+    }
+
+    # --- from the top ---
+
+    proc operate(steps: List, how: Dict, fn: Proc) {
+        return self.enqueue(proc(done) {
+            self.ask_others(steps, proc() {
+                self.go(steps, proc(error, back) {
+                    if length(back) > 0 {
+                        append(self.past, {label: how.label ?? "", back: back})
+                        if length(self.past) > MOST_STEPS { self.past := self.past[1:] }
+                        self.future := []
+                    }
+                    self.tell(steps, how.label ?? "", false, length(back) > 0)
+                    done()
+                    fn(error)
+                })
+            })
+        })
+    }
+    proc back(from: List, to: List, fn: Proc) {
+        if length(from) == 0 { return fn("") }
+        return self.enqueue(proc(done) {
+            if length(from) == 0 {
+                done()
+                return fn("")
+            }
+            alloc one := list_pop(from)
+            self.go(one.back, proc(error, back) {
+                if length(back) > 0 { append(to, {label: one.label, back: back}) }
+                self.tell(one.back, one.label, true, length(back) > 0)
+                done()
+                fn(error)
+            })
+        })
+    }
+    # One after the other.
+    proc enqueue(job: Proc) {
+        append(self.queue, job)
+        if not self.is_busy { self.next_job() }
+        return none
+    }
+    proc next_job() {
+        if length(self.queue) == 0 {
+            self.is_busy := false
+            return none
+        }
+        self.is_busy := true
+        alloc job := list_pop(self.queue, 0)
+        return job(proc() { self.next_job() })
+    }
+    proc ask_others(steps, fn: Proc) {
+        alloc all := self.files.before_operation
+        alloc wait := self.wb.settings.get("files.participants.timeout") ?? 60000
+        if length(all) == 0 or wait == 0 { return fn() }
+        alloc left := length(all)
+        alloc over := false
+        alloc timer := 0
+        proc end() {
+            if over { return none }
+            over := true
+            self.wb.win.cancel(timer)
+            return fn()
+        }
+        timer := self.wb.win.after(wait, end)
+        for one in all {
+            alloc said := false
+            one(steps, proc() {
+                if said { return none }
+                said := true
+                left -= 1
+                if left == 0 { end() }
+                return none
+            })
+        }
+        return none
+    }
+
+    # Do these steps. done(error, what undoes those that worked)
+    proc go(steps: List, done: Proc) {
+        alloc back := []
+        alloc rest := steps[:]
+        proc next(error, undo) {
+            back := [*undo, *back]
+            if error != "" or length(rest) == 0 { return done(error, back) }
+            alloc s := rest[0]
+            rest := rest[1:]
+            return self.one(s, next)
+        }
+        self.files.failed := ""
+        return next("", [])
+    }
+    proc one(s: Dict, done: Proc) {
+        try {
+            if has_key(s, "create") { return self.create(s, done) }
+            if has_key(s, "delete") { return self.remove(s, done) }
+            if has_key(s, "rename") { return self.move(s, done) }
+            if has_key(s, "copy") { return self.copy(s, done) }
+            if has_key(s, "restore") { return self.restore(s, done) }
+        } except e {
+            return done(sys.told(e), [])
+        }
+        return done(f"nobody knows this step: {s}", [])
+    }
+
+    # What is at a place where something else is to go: [go on?, error, undo]
+    proc clear(p: String, s: Dict): List {
+        if not is_there(p) { return [true, "", []] }
+        if s.ignore ?? false { return [false, "", []] }
+        if not (s.overwrite ?? false) { return [false, f"A file or folder {path.basename(p)} already exists at this location. Please choose a different name.", []] }
+        return [true, "", self.throw_away(p, none)]
+    }
+    # Into the trash, or for good. Returns the steps that bring it back. trash: none asks the setting.
+    proc throw_away(p: String, trash: Bool?): [Dict] {
+        if trash ?? (self.wb.settings.get("files.enableTrash") != false) {
+            try { return [{restore: self.the_bin().put(p), uri: uris.of_path(p)}] } except e {
+                self.files.failed := "trash"
+                raise(sys.told(e))
+            }
+        }
+        alloc info := file_info(p)
+        alloc back := []
+        if info.kind == "file" and info.size <= MOST_BACK { back := [{create: uris.of_path(p), bytes: std_files.read_bytes(p), mode: info.mode}] }
+        std_files.remove_tree(p)
+        return back
+    }
+
+    proc create(s: Dict, done: Proc) {
+        alloc p := uris.to_path(s.create)
+        alloc [on, error, undo] := self.clear(p, s)
+        if not on { return done(error, undo) }
+        if s.dir ?? false { make_dir(p) } else {
+            make_dir(path.dirname(p))
+            alloc h := file_open(p, "xb")
+            try { file_write(h, s.bytes ?? to_bytes(string_bytes(s.text ?? ""))) } finally { file_close(h) }
+            if has_key(s, "mode") { chmod(p, s["mode"]) }
+        }
+        return done("", [{delete: s.create}, *undo])
+    }
+    proc remove(s: Dict, done: Proc) {
+        alloc p := uris.to_path(s["delete"])
+        if not is_there(p) { return done((s.ignore ?? false) ? "" : f"{path.basename(p)} is not there any more", []) }
+        return done("", self.throw_away(p, s.trash ?? none))
+    }
+    proc restore(s: Dict, done: Proc) {
+        alloc p := uris.to_path(s.uri)
+        if is_there(p) { return done(f"A file or folder {path.basename(p)} already exists at this location.", []) }
+        self.the_bin().back(s.restore)
+        return done("", [{delete: s.uri, trash: true}])
+    }
+    proc move(s: Dict, done: Proc) {
+        alloc a := uris.to_path(s.rename)
+        alloc b := uris.to_path(s.to)
+        if not is_there(a) { return done(f"{path.basename(a)} is not there any more", []) }
+        if a == b { return done("", []) }
+        if inside(b, a) { return done(f"{path.basename(a)} cannot be moved into itself", []) }
+        alloc undo := []
+        if not is_same(a, b) {
+            alloc on := false
+            alloc error := ""
+            [on, error, undo] := self.clear(b, s)
+            if not on { return done(error, undo) }
+        }
+        make_dir(path.dirname(b))
+        proc over() {
+            self.follow(a, b)
+            return done("", [{rename: s.to, to: s.rename}, *undo])
+        }
+        try { file_rename(a, b) } except e {
+            if not sys.is_far(e) { raise() }
+            # another disk
+            return self.duplicate(a, b, proc(error) {
+                if error != "" { return done(error, undo) }
+                try { std_files.remove_tree(a) } except e2 { return done(sys.told(e2), undo) }
+                return over()
+            })
+        }
+        return over()
+    }
+    proc copy(s: Dict, done: Proc) {
+        alloc a := uris.to_path(s.copy)
+        alloc b := uris.to_path(s.to)
+        if not is_there(a) { return done(f"{path.basename(a)} is not there any more", []) }
+        if a == b { return done("", []) }
+        if inside(b, a) and is_dir_itself(a) { return done(f"{path.basename(a)} cannot be copied into itself", []) }
+        alloc [on, error, undo] := self.clear(b, s)
+        if not on { return done(error, undo) }
+        make_dir(path.dirname(b))
+        return self.duplicate(a, b, proc(error) { return done(error, error == "" ? [{delete: s.to}, *undo] : undo) })
+    }
+    # Copy it, without holding up the window when it is much.
+    proc duplicate(a: String, b: String, done: Proc) {
+        alloc info := file_info(a, true)
+        if info != none and info.kind == "file" and info.size <= QUICK {
+            std_files.copy(a, b)
+            return done("")
+        }
+        run.all(self.wb.win, [*run.own("copy"), a, b], {}, proc(r) { done(r.code == 0 ? "" : (r.stderr != "" ? r.stderr : f"{path.basename(a)} could not be copied")) })
+        return none
+    }
+
+    # --- who has it open ---
+
+    # What was at a is at b now.
+    proc follow(a: String, b: String) {
+        alloc wb := self.wb
+        for m in self.files.all() {
+            if m.path != "" and inside(m.path, a) {
+                alloc to := uris.of_path(b + m.path[length(a):])
+                alloc there := self.files.get(to)
+                if there != none and there != m { continue }
+                self.files.move(m, to)
+            }
+        }
+        for g in wb.editors.groups() {
+            for i, page in g.pages[:] {
+                alloc p := uris.to_path(page.uri)
+                if p == "" or not inside(p, a) or has_key(page, "model") { continue }
+                alloc active := g.active == page
+                wb.editors.open(uris.of_path(b + p[length(a):]), {group: g, at: i, focus: false, behind: not active, pinned: page.pinned, state: page.state()})
+                wb.editors.drop(page)
+            }
+        }
+        if wb.history != none { self.move_history(a, b) }
+        return none
+    }
+    proc move_history(a: String, b: String) {
+        alloc h := self.wb.history
+        if not is_dir_itself(b) { return h.moved(uris.of_path(a), uris.of_path(b)) }
+        for f in h.files() {
+            alloc p := uris.to_path(f[0])
+            if inside(p, a) { h.moved(f[0], uris.of_path(b + p[length(a):])) }
+        }
+        return none
+    }
+    proc tell(steps: List, label: String, undo: Bool, any: Bool) {
+        if not any { return none }
+        alloc e := {created: [], changed: [], deleted: []}
+        for s in steps {
+            if has_key(s, "create") { append(e.created, uris.to_path(s.create)) } elif has_key(s, "restore") { append(e.created, uris.to_path(s.uri)) } elif has_key(s, "delete") { append(e.deleted, uris.to_path(s["delete"])) } else {
+                append(e.created, uris.to_path(s.to))
+                if has_key(s, "rename") { append(e.deleted, uris.to_path(s.rename)) }
+            }
+        }
+        for p in e.deleted {
+            if is_there(p) { continue }
+            for page in self.wb.editors.pages() {
+                alloc at := uris.to_path(page.uri)
+                if at != "" and inside(at, p) and not page.is_dirty() { self.wb.editors.drop(page) }
+            }
+        }
+        self.files.on_operation.fire({changes: steps, label: label, undo: undo})
+        return self.files.on_disk.fire(e)
+    }
+}
+
+proc start(wb) {
+    wb.settings.define("files.enableTrash", {type: "boolean", default: true, description: "Files and folders that are deleted go to the trash of the system. Without it they are gone for good."})
+    wb.settings.define("files.participants.timeout", {type: "number", default: 60000, minimum: 0, description: "So many milliseconds language servers and extensions may take to say what else has to change before files are created, renamed or deleted. 0 does not ask them."})
+    alloc f := wb.files
+    f.operations := Operations(wb)
+    # Files that others delete keep their tab, crossed out, unless the user wants them to go.
+    f.on_open.on(proc(m) {
+        m.on_state.on(proc(what) {
+            if what != "gone" or not m.gone or m.is_dirty() or wb.settings.get("workbench.editor.closeOnFileDelete") != true { return none }
+            for page in wb.editors.pages() { if page.uri == m.uri { wb.win.after(0, proc() { if page.group != none { wb.editors.drop(page) } }) } }
+            return none
+        })
+        return none
+    })
+    return none
+}
+
+# omg-code --part copy FROM TO
+proc serve(more: List) {
+    try { std_files.copy(more[0], more[1]) } except e { exit_with_error(sys.told(e)) }
+    return none
+}

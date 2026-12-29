@@ -5,27 +5,51 @@
 # The texts that are open, each once, whoever shows it, and the way to and from the disk.
 #
 #     alloc m := wb.files.open(uri.of_path("/home/ada/a.omg"))      # the model, read now if it is not there yet; raises when it cannot be read
+#     wb.files.trouble(uri)                                         # why it should not be shown as a text (it is none, it is not there ...), or none
 #     wb.files.save(m, {reason: "explicit"}, proc(ok) { ... })
 #
-# Who has to do something with a text before it goes to the disk (format it, take blanks away) adds itself to `savers`:
-#     append(wb.files.savers, proc(model, how, done) { ...  done() })
+# Who has to do something with a text before it goes to the disk (format it, take blanks away) adds itself, with a number for the order. VS Code's
+# order is 10 blanks at the ends of lines, 20 code actions, 30 formatting, 40 the last line, 50 empty lines after it, 60 extensions:
+#     wb.files.add_saver(30, proc(model, how, done) { ...  done() })          # how.reason: "explicit", "afterDelay", "focusOut", or another word
 # Texts that are on no disk (`git:`, `untitled:` ...) come from who adds a reader for the first part of their URI:
 #     wb.files.readers["git"] := proc(uri) { return {bytes, readonly: true, language: ""} }
+#     wb.files.renew("git:/a.omg?HEAD")          # ask it again: what it stands for is another text now
+#
+# WHEN OTHERS WRITE TO A FILE that is open, a text without changes of its own follows at once, with Undo. One with changes stays as it is, and
+# saving it says that the file is newer. Whoever hears that the disk has changed fires `on_disk`; besides, the files that are open are
+# looked at once a second while the window is in use.
+#
+# The rest of what there is to say about files is in ../disk: settings, commands, auto save, what is unsaved after a crash, old versions, and
+# creating, moving and deleting.
 
 import "std/path" as path
-import "std/files" as std_files
-import "../../apps/edit/files.omg" as old
-import "../../lib/utf8.omg" as utf8
 import "../base/event.omg" as event
 import "../base/uri.omg" as uris
 import "../text/model.omg" as models
+import "../text/encodings.omg" as encodings
+import "../text/scan.omg" as scan
+
+alloc AUTO := ["afterDelay", "focusOut"]           # reasons for which the user has not asked
+alloc SUMMED := 16 << 20               # files up to so many bytes are told apart by what is in them, larger ones by size and time
+alloc KEPT := 60                       # so many closed texts keep what can be undone
+alloc BLINK := 100                     # ms after which a file that went away has gone: others save by putting a new one in its place
 
 class Files {
     alloc open_ones := {}              # uri -> model
     alloc holders := {}                # uri -> how many show it
     alloc readers := {}
-    alloc savers := []
+    alloc savers := []                 # [[order, fn], ...]
     alloc last := 0
+    alloc busy := {}                   # id of a model that is being saved -> what waits for that
+    alloc kept := {}                   # uri -> what could be undone in a text that was closed
+    alloc backup := none               # ../disk/backups.omg: proc(uri) -> what was not saved the last time, or none
+    alloc rights := none               # ../disk/readonly.omg: proc(uri, info) -> why it may not be changed, or ""
+    alloc elevator := none             # another way to more rights than that of the system, as arguments before a command: for tests
+    alloc operations := none           # ../disk/operations.omg
+    alloc before_operation := []       # procs that hear of files before they are created, moved or deleted
+    alloc failed := ""                 # "trash": the last operation found no trash for its files
+    alloc on_trouble := none           # ../disk/troubles.omg: proc(model, trouble, how, done), when saving does not work
+
     proc init(wb) {
         self.wb := wb
         self.on_open := event.Event()      # a model that is new
@@ -33,27 +57,89 @@ class Files {
         self.on_dirty := event.Event()     # a model that is saved or not, as it was not before
         self.on_close := event.Event()
         self.on_disk := event.Event()      # {created: [path], changed: [path], deleted: [path]}: the disk has changed, through us or others
+        self.on_moved := event.Event()     # {model, from: the uri that it had}
+        self.on_operation := event.Event() # {changes, label, undo}: files were created, moved, copied or deleted by the user
+        self.on_saved := event.Event()     # {model, how}: the same as on_save, with what save() was told
         self.readers["untitled"] := proc(uri) { return {bytes: to_bytes([]), readonly: false} }
+        self.on_disk.on(proc(e) { self.follow([*(e.created ?? []), *(e.changed ?? []), *(e.deleted ?? [])]) })
     }
     proc get(uri: String) { return self.open_ones[uri] ?? none }
     proc all(): List { return [m for _, m in self.open_ones] }
     proc dirty(): List { return [m for _, m in self.open_ones if m.is_dirty()] }
+    proc add_saver(order: Int, fn: Proc) {
+        alloc at := 0
+        loop at < length(self.savers) and self.savers[at][0] <= order { at += 1 }
+        self.savers := [*self.savers[:at], [order, fn], *self.savers[at:]]
+        return none
+    }
 
-    proc open(uri: String) {
+    # --- opening ---
+
+    # What stands in the way of showing it as a text: {kind: "gone", "dir", "binary", "large" or "denied", size}, or none.
+    proc trouble(uri: String): Dict? {
+        if has_key(self.open_ones, uri) { return none }
+        alloc p := uris.to_path(uri)
+        if p == "" or self.backup != none and self.has_backup(uri) { return none }
+        alloc info := file_info(p, true)
+        if info == none { return {kind: "gone", size: 0} }
+        if info.kind == "dir" { return {kind: "dir", size: 0} }
+        alloc most := self.wb.settings.get("workbench.editorLargeFileConfirmation") ?? 1024
+        if info.size > most * 1048576 { return {kind: "large", size: info.size} }
+        alloc b := to_bytes([])
+        try {
+            alloc h := file_open(p, "rb")
+            try { b := file_read(h, encodings.FIRST) } finally { file_close(h) }
+        } except e: ValueError { return {kind: "denied", size: info.size, text: e} }
+        return encodings.detect(b, {}).binary ? {kind: "binary", size: info.size} : none
+    }
+    proc has_backup(uri: String): Bool {
+        alloc fn := self.backup
+        return fn(uri, true) != none
+    }
+
+    # how: {encoding: read it as that}
+    proc open(uri: String, how: Dict := {}) {
         if has_key(self.open_ones, uri) { return self.open_ones[uri] }
         alloc p := uris.to_path(uri)
-        alloc how := p != "" ? self.read(p, "") : self.readers[uris.scheme(uri)](uri)
-        alloc m := models.Model(how.bytes, {uri: uri, path: p, readonly: how.readonly ?? false, encoding: how.encoding ?? "utf8", bom: how.bom ?? false})
-        m.time := how.time ?? 0
-        m.untitled := uris.scheme(uri) == "untitled"
-        m.language := (how.language ?? "") != "" ? how.language : self.wb.languages.language_of(p == "" ? uri : p, m.line_text(0))
+        alloc old := none
+        if self.backup != none {
+            alloc fn := self.backup
+            old := fn(uri, false)
+        }
+        alloc scheme := uris.scheme(uri)
+        if p == "" and old == none and not has_key(self.readers, scheme) { raise("ValueError", f"nobody knows how to read {scheme}:") }
+        alloc read := scheme == "" ? none : (self.readers[scheme] ?? none)
+        alloc it := old ?? (p != "" ? self.read(p, how.encoding ?? "") : read(uri))
+        alloc m := models.Model(it.bytes, {uri: uri, path: p, encoding: it.encoding ?? (scheme == "untitled" ? self.usual_encoding() : "utf8"), disk: it.disk ?? none, eol: self.usual_eol(uri), untitled: scheme == "untitled"})
+        if old != none and (old.eol ?? "") != "" { m.eol := old.eol }
+        m.readonly_why := (it.readonly ?? false) ? "it cannot be written" : ""
+        m.asked_encoding := how.encoding ?? ""
+        m.language := (it.language ?? "") != "" ? it.language : self.language_of(m)
         self.open_ones[uri] := m
         self.holders[uri] := 0
-        m.on_state.on(proc(what) { if what == "dirty" { self.on_dirty.fire(m) } })
+        m.on_state.on(proc(what) { if what == "dirty" { self.check_dirty(m) } })
         m.on_change.on(proc(e) { self.check_dirty(m) })
         m.was_dirty := false
+        if old != none {
+            m.mark_unsaved()
+            m.was_dirty := true
+            m.gone := p != "" and not file_exists(p)
+        } else { self.remember(m) }
+        self.check_rights(m)
         self.on_open.fire(m)
+        if old != none { self.on_dirty.fire(m) }
         return m
+    }
+    proc language_of(m): String { return self.wb.languages.language_of(m.path == "" ? m.uri : m.path, bytes_to_string(m.line(0)[:1000])) }
+    # How lines end in a text that has only one.
+    proc usual_eol(uri: String): String {
+        alloc e := self.wb.settings.get("files.eol") ?? "auto"
+        return e == "\r\n" or e == "\n" ? e : (env_get("OS") == "Windows_NT" ? "\r\n" : "\n")
+    }
+    # That of a new text.
+    proc usual_encoding(): String {
+        alloc id := self.wb.settings.get("files.encoding") ?? "utf8"
+        return encodings.is_known(id) ? id : "utf8"
     }
     proc check_dirty(m) {
         if m.is_dirty() != m.was_dirty {
@@ -62,18 +148,43 @@ class Files {
         }
         return none
     }
+    # May it be changed? Asked again when settings, permissions or the wish of the user are others now.
+    proc check_rights(m) {
+        alloc why := m.readonly_why
+        if self.rights != none and m.path != "" {
+            alloc fn := self.rights
+            why := fn(m.uri, file_info(m.path, true))
+        }
+        alloc yes := why != ""
+        m.why_readonly := why
+        if yes == m.readonly { return none }
+        m.readonly := yes
+        m.on_state.fire("readonly")
+        return none
+    }
     # A new text that is nowhere yet.
     proc untitled(text: String, language: String) {
         loop true {
             self.last += 1
-            if not has_key(self.open_ones, f"untitled:Untitled-{self.last}") { break }
+            alloc u := f"untitled:Untitled-{self.last}"
+            if not has_key(self.open_ones, u) and not (self.backup != none and self.has_backup(u)) { break }
         }
         alloc m := self.open(f"untitled:Untitled-{self.last}")
         if text != "" {
             m.edit([{range: [0, 0, 0, 0], text: text}], {})
         }
-        if language != "" { m.set_language(language) }
+        if language != "" { m.set_language(language) } else { self.wish_language(m) }
         return m
+    }
+    # files.defaultLanguage
+    proc wish_language(m) {
+        alloc id := self.wb.settings.get("files.defaultLanguage") ?? ""
+        if id == "${activeEditorLanguage}" {
+            alloc e := self.wb.editors.editor()
+            id := e == none or e.model == none ? "" : e.model.language
+        }
+        if id != "" { m.set_language(id) }
+        return none
     }
     # Who shows a text holds it; when nobody does any more and it is saved, it goes.
     proc hold(m) {
@@ -83,75 +194,344 @@ class Files {
     proc let_go(m) {
         self.holders[m.uri] := (self.holders[m.uri] ?? 1) - 1
         if self.holders[m.uri] > 0 { return none }
+        self.keep(m)
         dict_delete(self.open_ones, m.uri)
         dict_delete(self.holders, m.uri)
         self.on_close.fire(m)
         m.close()
         return none
     }
+    # What could be undone comes back when the file is opened again and is still the same.
+    proc keep(m) {
+        dict_delete(self.kept, m.uri)
+        if m.path == "" or m.is_dirty() or m.disk == none or m.disk.sum < 0 or length(m.past) + length(m.future) == 0 { return none }
+        if self.wb.settings.get("files.restoreUndoStack") == false { return none }
+        self.kept[m.uri] := {past: m.past, future: m.future, state: m.state, disk: m.disk, encoding: m.encoding}
+        if length(self.kept) > KEPT { dict_delete(self.kept, dict_keys(self.kept)[0]) }
+        return none
+    }
+    proc remember(m) {
+        alloc k := self.kept[m.uri] ?? none
+        if k == none { return none }
+        dict_delete(self.kept, m.uri)
+        if m.disk == none or m.disk.sum != k.disk.sum or m.disk.size != k.disk.size or m.encoding != k.encoding { return none }
+        m.past := k.past
+        m.future := k.future
+        m.state := k.state
+        m.saved := k.state
+        return none
+    }
 
-    # --- the disk ---
+    # --- from the disk ---
 
-    # {bytes in UTF-8, encoding, bom, time, readonly}. encoding "": find out.
+    # {bytes in UTF-8, encoding, disk: {time, size, sum}}. encoding "": what the file says, or else the settings.
     proc read(p: String, encoding: String): Dict {
-        alloc b := old.read_bytes(p)
-        alloc time := file_mtime(p)
-        if length(b) >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF { return {bytes: b[3:], encoding: "utf8", bom: true, time: time} }
-        return {bytes: b, encoding: "utf8", bom: false, time: time}
-    }
-    # how: {reason: "explicit" | "afterDelay" | "focusOut", path: another place, over: true to write over what others have changed}
-    proc save(m, how: Dict, done: Proc) {
-        alloc p := how.path ?? m.path
-        if p == "" {
-            return self.wb.commands.run("workbench.action.files.saveAs", {model: m, done: done})
-        }
-        alloc rest := self.savers[:]
-        proc step() {
-            if length(rest) > 0 {
-                alloc one := rest[0]
-                rest := rest[1:]
-                return one(m, how, step)
+        alloc info := file_info(p, true)
+        alloc h := file_open(p, "rb")
+        alloc b := to_bytes([])
+        try { b := file_read(h) } finally { file_close(h) }
+        alloc s := self.wb.settings
+        alloc language := self.wb.languages.language_of(p, "")
+        alloc e := encodings.detect(b, {
+            guess: encoding == "" and s.get_for("files.autoGuessEncoding", language) == true, candidates: s.get_for("files.candidateGuessEncodings", language) ?? [],
+            otherwise: s.get_for("files.encoding", language) ?? "utf8"
+        })
+        alloc id := e.id
+        alloc mark := e.mark
+        if encoding != "" and encoding != id {
+            # whoever asks for UTF-8 keeps the mark that the file has
+            if not (encoding == "utf8" and id == "utf8bom") {
+                id := encoding
+                mark := 0
             }
-            try {
-                alloc b := m.file_bytes()
-                std_files.save(p, m.bom ? to_bytes([0xEF, 0xBB, 0xBF, *b]) : b)
-                m.time := file_mtime(p)
-            } except e {
-                self.wb.notify.error(f"Failed to save '{path.basename(p)}': {e}", [])
-                return done(false)
-            }
-            if p != m.path { self.move(m, uris.of_path(p)) }
-            m.mark_saved()
-            self.check_dirty(m)
-            self.on_save.fire(m)
-            self.on_disk.fire({created: [], changed: [p], deleted: []})
-            return done(true)
         }
-        return step()
+        alloc disk := {time: info.mtime, size: length(b), sum: length(b) <= SUMMED ? scan.sum(b) : -1}
+        return {bytes: encodings.decode(mark > 0 ? b[mark:] : b, id), encoding: id, disk: disk}
     }
-    # The text has another name from now on.
-    proc move(m, uri: String) {
-        alloc n := self.holders[m.uri] ?? 0
-        dict_delete(self.open_ones, m.uri)
-        dict_delete(self.holders, m.uri)
-        m.uri := uri
-        m.path := uris.to_path(uri)
-        m.untitled := false
-        self.open_ones[uri] := m
-        self.holders[uri] := n
-        m.set_language(self.wb.languages.language_of(m.path, m.line_text(0)))
-        m.on_state.fire("name")
+    # Has somebody else written to the file since it was read or written here?
+    proc is_newer(m, info: Dict): Bool {
+        alloc d := m.disk
+        if d == none { return true }
+        if info.size != d.size { return true }
+        if info.mtime == d.time { return false }
+        if d.sum < 0 { return true }
+        # the same bytes once more are nothing new
+        try {
+            alloc h := file_open(m.path, "rb")
+            alloc b := to_bytes([])
+            try { b := file_read(h) } finally { file_close(h) }
+            if scan.sum(b) != d.sum { return true }
+        } except { return true }
+        m.disk := {**d, time: info.mtime}
+        return false
+    }
+    # These paths have changed on the disk; those below a folder too.
+    proc follow(paths: [String]) {
+        alloc some := {}
+        for p in paths { some[p] := true }
+        for m in self.all() {
+            if m.path == "" { continue }
+            alloc p := m.path
+            alloc hit := has_key(some, p)
+            loop not hit {
+                alloc up := path.dirname(p)
+                if up == p or up == "." or up == "" { break }
+                p := up
+                hit := has_key(some, p)
+            }
+            if hit { self.look(m) }
+        }
+        return none
+    }
+    proc look_at_all() {
+        for m in self.all() { if m.path != "" { self.look(m) } }
+        return none
+    }
+    # Is the file still what it was?
+    proc look(m) {
+        if m.closed or has_key(self.busy, m.id) { return none }
+        alloc info := none
+        try { info := file_info(m.path, true) } except { }
+        if info == none or info.kind == "dir" {
+            if m.gone or (m.waits ?? false) { return none }
+            m.waits := true
+            self.wb.win.after(BLINK, proc() {
+                m.waits := false
+                if not m.closed and not m.gone and m.path != "" and not file_exists(m.path) { self.is_gone(m, true) }
+            })
+            return none
+        }
+        if m.gone { self.is_gone(m, false) }
+        if m.disk != none and info.mtime == m.disk.time and info.size == m.disk.size { return none }
+        if not self.is_newer(m, info) { return none }
+        # what is unsaved stays; whoever saves it will hear that the file is newer
+        if m.is_dirty() { return none }
+        return self.reload(m)
+    }
+    proc is_gone(m, yes: Bool) {
+        m.gone := yes
+        m.on_state.fire("gone")
+        return none
+    }
+    # Take what is on the disk, with as few changes as can be: carets, folds and marks stay.
+    proc reload(m) {
+        alloc it := none
+        try { it := self.read(m.path, m.asked_encoding) } except { return false }
+        alloc other := it.encoding != m.encoding
+        m.encoding := it.encoding
+        m.set_text(it.bytes, {reason: "disk"})
+        self.take_eol(m, it.bytes)
+        m.disk := it.disk
+        m.conflict := false
+        m.failed := false
+        m.mark_saved()
+        self.check_dirty(m)
+        if m.gone { self.is_gone(m, false) }
+        if other { m.on_state.fire("encoding") }
+        self.check_rights(m)
+        return true
+    }
+    proc take_eol(m, b: Bytes) {
+        alloc n := scan.next(b, 10, 0, length(b))
+        alloc eol := n < 0 ? m.eol : (n > 0 and b[n - 1] == 13 ? "\r\n" : "\n")
+        if eol != m.eol {
+            m.eol := eol
+            m.on_state.fire("eol")
+        }
+        return none
+    }
+    # Ask the reader of a text that is on no disk again.
+    proc renew(uri: String) {
+        alloc m := self.get(uri)
+        if m == none or m.path != "" { return none }
+        alloc read := self.readers[uris.scheme(uri)]
+        alloc it := read(uri)
+        m.set_text(it.bytes, {reason: "disk"})
+        m.mark_saved()
         return none
     }
     # Forget what was changed and take what is on the disk.
     proc revert(m) {
-        if m.path != "" and file_exists(m.path) {
-            alloc how := self.read(m.path, m.encoding)
-            m.set_text(how.bytes, {reason: "disk"})
-            m.time := how.time
-        }
+        if m.path != "" and file_exists(m.path) and self.reload(m) { return none }
+        m.conflict := false
+        m.failed := false
         m.mark_saved()
         self.check_dirty(m)
         return none
     }
+    # Read the file as if it had another encoding. false: there are changes, which would be lost.
+    proc read_as(m, id: String): Bool {
+        if m.is_dirty() or m.path == "" { return false }
+        m.asked_encoding := id
+        self.reload(m)
+        return true
+    }
+
+    # --- to the disk ---
+
+    # how: {reason: "explicit" | "afterDelay" | "focusOut" | ..., path: another place, over: true to write over what others have changed, encoding: from
+    # now on, plain: true to change nothing in the text before, unlock: true to write to a file that is write-protected, lossy: true when letters
+    # may be lost}. done(whether it is on the disk)
+    proc save(m, how: Dict, done: Proc) {
+        alloc reason := how.reason ?? "explicit"
+        alloc p := how.path ?? m.path
+        if p == "" {
+            if reason in AUTO { return done(false) }
+            return self.wb.commands.run("workbench.action.files.saveAs", {model: m, done: done})
+        }
+        if p == m.path and m.readonly { return done(false) }
+        # nobody has asked for it, and it did not work the last time: the user has been told
+        if reason in AUTO and (m.conflict or m.failed or not m.is_dirty()) { return done(false) }
+        if has_key(self.busy, m.id) {
+            append(self.busy[m.id], proc() { self.save(m, how, done) })
+            return none
+        }
+        self.busy[m.id] := []
+        proc over(ok) {
+            alloc next := self.busy[m.id]
+            dict_delete(self.busy, m.id)
+            done(ok)
+            for fn in next { fn() }
+            return none
+        }
+        alloc rest := (how.plain ?? false) ? [] : [s[1] for s in self.savers]
+        proc step() {
+            if length(rest) > 0 {
+                alloc one := rest[0]
+                rest := rest[1:]
+                return one(m, {**how, reason: reason}, step)
+            }
+            return self.write(m, p, how, over)
+        }
+        return step()
+    }
+    proc write(m, p: String, how: Dict, over: Proc) {
+        alloc id := how.encoding ?? m.encoding
+        alloc no := none
+        alloc made := false
+        try {
+            alloc info := file_info(p, true)
+            made := info == none
+            if info != none and p == m.path and not (how.over ?? false) and self.prevents(m) and self.is_newer(m, info) and not m.gone { no := {kind: "newer", text: ""} } elif info != none and info.kind == "dir" {
+                no := {kind: "other", text: "there is a folder with this name"}
+            } elif info != none and not may_write(info) and not (how.unlock ?? false) { no := {kind: "locked", text: ""} } else {
+                alloc out := encodings.encode(m.file_bytes(), id)
+                if out.lost > 0 and not (how.lossy ?? false) { no := {kind: "lost", text: "", lost: out.lost, encoding: id} } else {
+                    alloc mark := encodings.mark(id)
+                    if info != none and not may_write(info) { chmod(p, info.mode | 128) }
+                    m.disk := put(p, mark, out.bytes, not (how.reason in AUTO))
+                }
+            }
+        } except e: ValueError { no := {kind: is_denied(e) ? "denied" : "other", text: reason_of(e)} }
+        if no != none {
+            if no.kind == "newer" { m.conflict := true } else { m.failed := true }
+            over(false)
+            if no.kind == "newer" { m.on_state.fire("conflict") }
+            alloc tell := self.on_trouble
+            if tell != none { return tell(m, no, how) }
+            return self.wb.notify.error(f"Failed to save '{path.basename(p)}': {no.kind == "newer" ? "The content of the file is newer." : no.text}", [])
+        }
+        alloc was := m.conflict
+        m.conflict := false
+        m.failed := false
+        if id != m.encoding {
+            m.encoding := id
+            m.on_state.fire("encoding")
+        }
+        if (how.encoding ?? "") != "" { m.asked_encoding := id }
+        if was { m.on_state.fire("conflict") }
+        if p != m.path {
+            alloc there := self.get(uris.of_path(p))
+            if there != none {
+                # somebody shows that file already: it has this text now
+                self.reload(there)
+                self.on_moved.fire({model: m, from: m.uri, there: there})
+                self.saved_now(m, there, p, how, made)
+                return over(true)
+            }
+            self.move(m, uris.of_path(p))
+        }
+        if m.gone { self.is_gone(m, false) }
+        self.saved_now(m, m, p, how, made)
+        return over(true)
+    }
+    proc saved_now(m, there, p, how, made) {
+        m.mark_saved()
+        self.check_dirty(m)
+        self.on_save.fire(there)
+        self.on_saved.fire({model: there, how: how})
+        self.on_disk.fire({created: made ? [p] : [], changed: made ? [] : [p], deleted: []})
+        return none
+    }
+    # Somebody else has written it for us, as it was when `state` was its state.
+    proc written(m, state: Int, p: String) {
+        alloc it := self.read(p, m.encoding)
+        m.disk := it.disk
+        m.conflict := false
+        m.failed := false
+        if m.state == state { return self.saved_now(m, m, p, {reason: "explicit"}, false) }
+        m.saved := state
+        self.on_disk.fire({created: [], changed: [p], deleted: []})
+        return none
+    }
+    proc prevents(m): Bool { return self.wb.settings.get_for("files.saveConflictResolution", m.language) != "overwriteFileOnDisk" }
+
+    # The text has another name from now on.
+    proc move(m, uri: String) {
+        alloc from := m.uri
+        if uri == from { return none }
+        alloc n := self.holders[from] ?? 0
+        dict_delete(self.open_ones, from)
+        dict_delete(self.holders, from)
+        m.uri := uri
+        m.path := uris.to_path(uri)
+        m.untitled := uris.scheme(uri) == "untitled"
+        m.asked_encoding := m.path == "" ? "" : m.asked_encoding
+        self.open_ones[uri] := m
+        self.holders[uri] := n
+        alloc language := self.language_of(m)
+        # what the user has chosen for a new text stays, when the new name says nothing
+        if language != "plaintext" { m.set_language(language) }
+        m.on_state.fire("name")
+        self.on_moved.fire({model: m, from: from})
+        self.check_rights(m)
+        return none
+    }
+
+    # --- creating, moving, deleting: see ../disk/operations.omg ---
+
+    proc operate(steps: List, how: Dict, fn: Proc) { return self.operations.operate(steps, how, fn) }
+    proc undo_operation(fn: Proc) { return self.operations.back(self.operations.past, self.operations.future, fn) }
+    proc redo_operation(fn: Proc) { return self.operations.back(self.operations.future, self.operations.past, fn) }
+    # {label} of what undo_operation and redo_operation would do, or none
+    proc last_operation(): Dict? { return length(self.operations.past) == 0 ? none : {label: self.operations.past[-1].label} }
+    proc next_operation(): Dict? { return length(self.operations.future) == 0 ? none : {label: self.operations.future[-1].label} }
+}
+
+proc may_write(info: Dict): Bool { return (info.mode & 128) != 0 or info.kind == "other" }        # by its owner
+# What the system says when something does not go: "cannot open '/a': Permission denied (os error 13)"
+proc is_denied(e: String): Bool { return "(os error 13)" in e or "(os error 1)" in e or "(os error 5)" in e or "denied" in e or "not permitted" in e }
+proc reason_of(e: String): String {
+    alloc text := e
+    alloc at := str_find(text, "': ")
+    if at >= 0 { text := text[at + 3:] } elif text[:12] == "ValueError: " { text := text[12:] }
+    alloc n := str_find(text, " (os error")
+    return n > 0 ? text[:n] : text
+}
+# The bytes go into the file that is there, as in VS Code: its owner, permissions, other names and who watches it stay, and of a link what it leads to is
+# written. What is there is only shortened when all of the new text is in it. Returns {time, size, sum}.
+proc put(p: String, mark: Bytes, b: Bytes, surely: Bool): Dict {
+    alloc folder := path.dirname(p)
+    if not file_exists(folder) { make_dir(folder) }
+    alloc h := file_open(p, file_exists(p) ? "rb+" : "wb")
+    alloc size := length(mark) + length(b)
+    try {
+        if length(mark) > 0 { file_write(h, mark) }
+        file_write(h, b)
+        file_truncate(h, size)
+        if surely { file_sync(h) }
+    } finally { file_close(h) }
+    alloc sum := -1
+    if size <= SUMMED { sum := scan.sum(length(mark) > 0 ? mark + b : b) }
+    return {time: file_mtime(p), size: size, sum: sum}
 }

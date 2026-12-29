@@ -1,0 +1,327 @@
+;;;omg
+
+# tools/code/disk/history.omg
+#
+# Local history: older versions of files, kept on every save, with or without Git. The Timeline shows them.
+#
+#     wb.history.of(uri)                 # [{id, time, source, file, uri}, ...], the oldest first
+#     wb.history.add(uri, "File Saved")  # what is on the disk now becomes a version
+#     wb.history.on_change.on(proc(uri) { ... })
+#     wb.history.uri_of(entry)           # to show it: "vscode-local-history:/home/ada/a.omg?ID"
+#
+# state/history/NUMBER/entries.json says which file a folder is about and what is in it; the versions lie beside it, as copies of the file.
+
+import "std/path" as path
+import "std/json" as json
+import "std/str" as str
+import "std/time" as time
+import "std/files" as std_files
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../work/files.omg" as service
+import "globs.omg" as globs
+
+alloc SAVED := "File Saved"
+alloc SCHEME := "vscode-local-history"
+
+class History {
+    alloc known := {}                  # uri -> {folder, entries} as far as they were read
+    alloc chosen := none               # the entry that "Select for Compare" was used on
+    proc init(wb) {
+        self.wb := wb
+        self.on_change := event.Event()        # the uri whose versions are others now, or none for all
+        alloc where := wb.storage.where
+        self.base := where == "" ? "" : path.join(where, "history")
+        self.never := globs.Globs(wb, "workbench.localHistory.exclude")
+        wb.files.readers[SCHEME] := proc(uri) {
+            alloc e := self.find(uri)
+            if e == none { raise("ValueError", "this version is not there any more") }
+            alloc it := wb.files.read(e.file, "")
+            return {bytes: it.bytes, encoding: it.encoding, readonly: true, language: wb.languages.language_of(uris.to_path(e.uri), "")}
+        }
+        wb.files.on_saved.on(proc(e) { self.add(e.model.uri, e.how.source ?? SAVED) })
+    }
+    proc folder_of(uri: String): String {
+        alloc h := 5381
+        for b in string_bytes(uri) { h := h * 33 + b & 0xFFFFFFFFFFFF }
+        return path.join(self.base, f"{h}")
+    }
+    proc store(uri: String): Dict {
+        if has_key(self.known, uri) { return self.known[uri] }
+        alloc s := {folder: self.base == "" ? "" : self.folder_of(uri), entries: []}
+        if s.folder != "" {
+            try {
+                alloc v := json.parse(read_file(path.join(s.folder, "entries.json")))
+                if v.resource == uri { for e in v.entries { if file_exists(path.join(s.folder, e.id)) { append(s.entries, {id: e.id, time: e.timestamp, source: e.source ?? SAVED, file: path.join(s.folder, e.id), uri: uri}) } } }
+            } except { }
+        }
+        self.known[uri] := s
+        return s
+    }
+    proc of(uri: String): [Dict] { return self.store(uri).entries }
+    proc write(uri: String) {
+        alloc s := self.store(uri)
+        if s.folder == "" { return none }
+        if length(s.entries) == 0 {
+            try { std_files.remove_tree(s.folder) } except { }
+        } else {
+            make_private(s.folder)
+            std_files.save(path.join(s.folder, "entries.json"), json.stringify({version: 1, resource: uri, entries: [{id: e.id, timestamp: e.time, source: e.source} for e in s.entries]}))
+        }
+        return self.on_change.fire(uri)
+    }
+
+    proc is_wanted(uri: String): Bool {
+        alloc p := uris.to_path(uri)
+        alloc s := self.wb.settings
+        if self.base == "" or p == "" or s.get("workbench.localHistory.enabled") == false or self.never.has(p) { return false }
+        alloc info := file_info(p, true)
+        return info != none and info.kind == "file" and info.size <= (s.get("workbench.localHistory.maxFileSize") ?? 256) * 1024
+    }
+    # Keep the file as it is now. The last version goes when it was made for the same reason a moment ago.
+    proc add(uri: String, source: String) {
+        if not self.is_wanted(uri) { return none }
+        alloc s := self.wb.settings
+        alloc st := self.store(uri)
+        alloc now := time_ms()
+        alloc e := none
+        try {
+            make_private(st.folder)
+            alloc n := 0
+            alloc id := ""
+            alloc ending := path.ext(uris.to_path(uri))
+            loop true {
+                id := f"{now}{n == 0 ? "" : f"-{n}"}{ending}"
+                if not file_exists(path.join(st.folder, id)) { break }
+                n += 1
+            }
+            alloc h := file_open(path.join(st.folder, id), "xb", 0o600)
+            try { file_write(h, std_files.read_bytes(uris.to_path(uri))) } finally { file_close(h) }
+            e := {id: id, time: now, source: source, file: path.join(st.folder, id), uri: uri}
+        } except err {
+            return none                    # no room for old versions is no reason to disturb anybody
+        }
+        alloc near := (s.get("workbench.localHistory.mergeWindow") ?? 10) * 1000
+        alloc last := length(st.entries) > 0 ? st.entries[-1] : none
+        if last != none and last.source == source and now - last.time <= near and near > 0 { self.rub_out(st, last) }
+        append(st.entries, e)
+        alloc most := s.get("workbench.localHistory.maxFileEntries") ?? 50
+        loop length(st.entries) > most and length(st.entries) > 1 { self.rub_out(st, st.entries[0]) }
+        self.write(uri)
+        return e
+    }
+    proc rub_out(st, e) {
+        try { file_remove(e.file) } except { }
+        st.entries := [o for o in st.entries if o.id != e.id]
+        return none
+    }
+    proc remove(e: Dict) {
+        self.rub_out(self.store(e.uri), e)
+        return self.write(e.uri)
+    }
+    proc rename(e: Dict, name: String) {
+        for o in self.store(e.uri).entries { if o.id == e.id { o.source := name } }
+        return self.write(e.uri)
+    }
+    proc remove_all() {
+        if self.base != "" { try { std_files.remove_tree(self.base) } except { } }
+        self.known := {}
+        return self.on_change.fire(none)
+    }
+    # A file has another name now, and its versions go with it. A version of its own says so.
+    proc moved(from: String, to: String) {
+        if self.base == "" or length(self.of(from)) == 0 { return none }
+        alloc a := self.store(from)
+        alloc b := self.store(to)
+        try {
+            make_private(b.folder)
+            for e in a.entries {
+                alloc file := path.join(b.folder, e.id)
+                file_rename(e.file, file)
+                append(b.entries, {**e, file: file, uri: to})
+            }
+        } except { }
+        alloc list := b.entries
+        b.entries := []
+        for e2 in list {
+            alloc at := length(b.entries)
+            loop at > 0 and b.entries[at - 1].time > e2.time { at -= 1 }
+            b.entries := [*b.entries[:at], e2, *b.entries[at:]]
+        }
+        a.entries := []
+        self.write(from)
+        self.write(to)
+        return self.add(to, path.dirname(uris.to_path(from)) == path.dirname(uris.to_path(to)) ? "File Renamed" : "File Moved")
+    }
+
+    proc uri_of(e: Dict): String { return SCHEME + ":" + uris.encode(uris.to_path(e.uri)) + "?" + uris.encode(e.id) }
+    proc find(uri: String): Dict? {
+        alloc at := str_find(uri, "?")
+        if at < 0 or uri[:length(SCHEME) + 1] != SCHEME + ":" { return none }
+        alloc id := uris.decode(uri[at + 1:])
+        for e in self.of(uris.of_path(uris.decode(uri[length(SCHEME) + 1:at]))) { if e.id == id { return e } }
+        return none
+    }
+    # Every file that has versions: [[uri, time of the last one], ...], the newest first.
+    proc files(): List {
+        alloc out := []
+        alloc names := []
+        if self.base != "" { try { names := read_dir(self.base) } except { } }
+        for n in names {
+            try {
+                alloc v := json.parse(read_file(path.join_all([self.base, n, "entries.json"])))
+                if length(v.entries) > 0 { append(out, [v.resource, v.entries[-1].timestamp]) }
+            } except { }
+        }
+        return by_time(out)
+    }
+}
+proc by_time(list: List): List {
+    if length(list) < 2 { return list }
+    alloc m := length(list) // 2
+    alloc a := by_time(list[:m])
+    alloc b := by_time(list[m:])
+    alloc out := []
+    alloc i := 0
+    alloc j := 0
+    loop i < length(a) or j < length(b) {
+        if j == length(b) or i < length(a) and a[i][1] >= b[j][1] {
+            append(out, a[i])
+            i += 1
+        } else {
+            append(out, b[j])
+            j += 1
+        }
+    }
+    return out
+}
+proc make_private(dir: String) {
+    if is_dir(dir) { return none }
+    make_dir(dir)
+    try { chmod(dir, 0o700) } except { }
+    return none
+}
+
+# "now", "5 minutes ago", "3 days ago", or the date
+proc ago(ms: Int, now: Int): String {
+    alloc s := (now - ms) // 1000
+    if s < 30 { return "now" }
+    for [size, name] in [[31536000, "year"], [2592000, "month"], [604800, "week"], [86400, "day"], [3600, "hour"], [60, "minute"], [1, "second"]] {
+        if s >= size { return f"{s // size} {name}{s // size == 1 ? "" : "s"} ago" }
+    }
+    return "now"
+}
+
+proc start(wb) {
+    alloc s := wb.settings
+    s.define("workbench.localHistory.enabled", {type: "boolean", default: true, description: "Keep a version of a file whenever it is saved, to look at or to go back to. The Timeline shows them. Versions that are there stay when this is turned off."})
+    s.define("workbench.localHistory.maxFileSize", {type: "number", default: 256, minimum: 1, description: "Larger files (in KB) get no local history."})
+    s.define("workbench.localHistory.maxFileEntries", {type: "number", default: 50, minimum: 0, description: "So many versions of a file are kept; the oldest ones go."})
+    s.define("workbench.localHistory.exclude", {type: "object", default: {}, description: "Files without local history, by patterns that count from the open folder, or by whole paths."})
+    s.define("workbench.localHistory.mergeWindow", {type: "number", default: 10, minimum: 1, description: "A version replaces the last one when that is not older than so many seconds and was made for the same reason: with auto save there would be too many."})
+    alloc h := History(wb)
+    wb.history := h
+
+    proc name(e) { return path.basename(uris.to_path(e.uri)) }
+    proc date(e) { return time.format(e.time, "%b %-d, %H:%M:%S") }
+    proc one(args) {
+        # what the Timeline gives, or an entry, or its address
+        if type_of(args) == 4 { return h.find(args) }
+        if type_of(args) == 6 and has_key(args, "entry") { return args.entry }
+        if type_of(args) == 6 and has_key(args, "uri") and not has_key(args, "id") { return h.find(args.uri) }
+        return type_of(args) == 6 and has_key(args, "id") ? args : none
+    }
+    proc cmd(id, title, more, run) { return wb.commands.add("workbench.action.localHistory." + id, {title: title, category: "Local History", run: run, **more}) }
+    # For the menu of an entry only: the palette does not have them.
+    proc on_entry(id, title, fn) {
+        wb.menus.add("commandPalette", {command: "workbench.action.localHistory." + id, when: "false"})
+        return wb.commands.add("workbench.action.localHistory." + id, {title: title, category: "Local History", run: proc(args) {
+            alloc e := one(args)
+            return e == none ? none : fn(e)
+        }})
+    }
+    proc diff(a, b, title) { return wb.commands.run("vscode.diff", [a, b, title, {}]) }
+    on_entry("compareWithFile", "Compare with File", proc(e) { return diff(h.uri_of(e), e.uri, f"{name(e)} ({e.source} • {date(e)}) ↔ {name(e)}") })
+    on_entry("compareWithPrevious", "Compare with Previous", proc(e) {
+        alloc all := h.of(e.uri)
+        alloc at := 0
+        for i, o in all { if o.id == e.id { at := i } }
+        if at == 0 { return wb.editors.open(h.uri_of(e), {}) }
+        alloc b := all[at - 1]
+        return diff(h.uri_of(b), h.uri_of(e), f"{name(b)} ({b.source} • {date(b)}) ↔ {name(e)} ({e.source} • {date(e)})")
+    })
+    on_entry("selectForCompare", "Select for Compare", proc(e) {
+        h.chosen := e
+        return wb.context.set("localHistoryItemSelectedForCompare", true)
+    })
+    on_entry("compareWithSelected", "Compare with Selected", proc(e) {
+        alloc a := h.chosen
+        if a == none { return none }
+        return diff(h.uri_of(a), h.uri_of(e), f"{name(a)} ({a.source} • {date(a)}) ↔ {name(e)} ({e.source} • {date(e)})")
+    })
+    on_entry("open", "Show Contents", proc(e) { return wb.editors.open(h.uri_of(e), {}) })
+    proc restore(e) {
+        alloc p := uris.to_path(e.uri)
+        return wb.ask(f"Do you want to restore the contents of '{name(e)}'?", "Restoring will discard any unsaved changes.", ["Restore"], proc(title) {
+            if title == none { return none }
+            alloc m := wb.files.get(e.uri)
+            try {
+                alloc b := std_files.read_bytes(e.file)
+                # what is there now stays as a version, too: that can cost the oldest one its place, so read first
+                if m == none and file_exists(p) or m != none and not m.is_dirty() { h.add(e.uri, "File Saved") }
+                service.put(p, to_bytes([]), b, true)
+            } except err {
+                return wb.notify.error(f"Unable to restore '{name(e)}': {err}", [])
+            }
+            if m != none { wb.files.revert(m) }
+            wb.files.on_disk.fire({created: [], changed: [p], deleted: []})
+            h.add(e.uri, "File Restored")
+            return wb.editors.open(e.uri, {})
+        }, {kind: "warning"})
+    }
+    on_entry("restore", "Restore Contents", restore)
+    cmd("restoreViaEditor", "Restore Contents", {icon: "discard"}, proc(args) {
+        alloc p := wb.editors.active
+        alloc e := one(args) ?? (p == none ? none : h.find(p.uri))
+        return e == none ? none : restore(e)
+    })
+    wb.menus.add("commandPalette", {command: "workbench.action.localHistory.restoreViaEditor", when: "false"})
+    on_entry("rename", "Rename", proc(e) {
+        return wb.quick.input({title: "Rename Local History Entry", hint: "Enter the new name of the local history entry", value: e.source, says: f"{name(e)} • {date(e)}"}, proc(text) {
+            if text != none and str.trim(text) != "" { h.rename(e, str.trim(text)) }
+        })
+    })
+    on_entry("delete", "Delete", proc(e) {
+        return wb.ask(f"Do you want to delete the local history entry of '{name(e)}' from {date(e)}?", "This action is irreversible!", ["Delete"], proc(title) { if title != none { h.remove(e) } }, {kind: "warning", danger: true})
+    })
+    cmd("deleteAll", "Delete All", {when: "config.workbench.localHistory.enabled"}, proc(args) {
+        return wb.ask("Do you want to delete all entries of all files in local history?", "This action is irreversible!", ["Delete All"], proc(title) { if title != none { h.remove_all() } }, {kind: "warning", danger: true})
+    })
+    cmd("create", "Create Entry", {when: "activeEditor && config.workbench.localHistory.enabled"}, proc(args) {
+        alloc p := wb.editors.active
+        if p == none or uris.to_path(p.uri) == "" { return none }
+        alloc uri := p.uri
+        return wb.quick.input({title: "Create Local History Entry", hint: "Enter the new name of the local history entry", says: path.basename(uris.to_path(uri))}, proc(text) {
+            if text != none and str.trim(text) != "" { h.add(uri, str.trim(text)) }
+        })
+    })
+    cmd("restoreViaPicker", "Find Entry to Restore", {when: "config.workbench.localHistory.enabled"}, proc(args) {
+        alloc now := time_ms()
+        proc entries(uri) {
+            alloc rows := [{text: e.source, detail: f"{date(e)}, {ago(e.time, now)}", icon: "circle-outline", entry: e} for e in h.of(uri)[::-1]]
+            return wb.quick.pick(rows, {hint: f"Select the local history entry to open of {path.basename(uris.to_path(uri))}", match_detail: true, sort: false}, proc(it) { if it != none { wb.editors.open(h.uri_of(it.entry), {}) } })
+        }
+        alloc all := [{text: path.basename(uris.to_path(f[0])), detail: path.dirname(uris.to_path(f[0])), icon: "file", uri: f[0]} for f in h.files()]
+        if length(all) == 0 { return wb.notify.info("There are no entries in local history.", []) }
+        return wb.quick.pick(all, {hint: "Select the file to show local history for", match_detail: true, sort: false}, proc(it) { if it != none { entries(it.uri) } })
+    })
+    alloc m := "timeline/item/context"
+    alloc here := "timelineItem == 'localHistory:item'"
+    for [id, group, when] in [
+        ["compareWithFile", "1_compare@1", ""], ["compareWithPrevious", "1_compare@2", ""], ["selectForCompare", "2_compare_with@2", ""],
+        ["compareWithSelected", "2_compare_with@1", "localHistoryItemSelectedForCompare && "], ["open", "3_contents@1", ""], ["restore", "3_contents@2", ""],
+        ["rename", "5_edit@1", ""], ["delete", "5_edit@2", ""]
+    ] { wb.menus.add(m, {command: "workbench.action.localHistory." + id, group: group, when: when + here}) }
+    wb.menus.add("editor/title", {command: "workbench.action.localHistory.restoreViaEditor", title: "Restore Contents", icon: "discard", group: "navigation@-10", when: "resourceScheme == '" + SCHEME + "'"})
+    return none
+}

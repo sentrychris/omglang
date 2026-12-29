@@ -1,0 +1,111 @@
+;;;omg
+
+# tools/code/disk/troubles.omg
+#
+# When a text does not get to the disk: what the user is told and what can be done about it, as in VS Code.
+
+import "std/path" as path
+import "std/str" as str
+import "../base/run.omg" as run
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../text/encodings.omg" as encodings
+
+proc start(wb) {
+    alloc told := {}                       # id of a model -> the note about it: there is one at a time
+    proc close(m) {
+        if has_key(told, m.id) {
+            alloc n := told[m.id]
+            dict_delete(told, m.id)
+            n.close()
+        }
+        return none
+    }
+    wb.files.on_saved.on(proc(e) { close(e.model) })
+    wb.files.on_close.on(proc(m) { close(m) })
+    # A conflict that is over, by saving or by taking the other text.
+    wb.files.on_open.on(proc(m) {
+        m.on_state.on(proc(what) { if (what == "dirty" or what == "conflict") and not m.conflict and not m.failed { close(m) } })
+        return none
+    })
+    proc nothing(ok) { return none }
+    wb.files.on_trouble := proc(m, no, how) {
+        alloc p := how.path ?? m.path
+        alloc name := path.basename(p)
+        alloc files := wb.files
+        proc again(more) { return proc() { files.save(m, {**how, reason: "explicit", plain: true, **more}, nothing) } }
+        close(m)
+        alloc save_as := {title: "Save As...", run: proc() { wb.commands.run("workbench.action.files.saveAs", {model: m}) }}
+        alloc back := {title: "Revert", run: proc() { files.revert(m) }}
+        if no.kind == "newer" {
+            # the editor that shows both texts has buttons of its own
+            if wb.context.holds("saveConflictResolutionContext") {
+                told[m.id] := wb.notify.show("info", "Use the actions in the editor tool bar to either undo your changes or overwrite the content of the file with your changes.", [], 8000)
+                return none
+            }
+            told[m.id] := wb.notify.show("error", f"Failed to save '{name}': The content of the file is newer. Please compare your version with the file contents or overwrite the content of the file with your changes.",
+                [{title: "Compare", run: proc() { wb.commands.run("workbench.files.action.compareWithSaved", {model: m, resolve: true}) }}, {title: "Overwrite", run: again({over: true})}], 0)
+            return none
+        }
+        if no.kind == "lost" {
+            alloc n := no.lost
+            told[m.id] := wb.notify.show("warning", f"'{name}' has {n} {n == 1 ? "character" : "characters"} that {encodings.title(no.encoding)} does not have. They would be written as question marks.",
+                [{title: "Save as UTF-8", run: again({encoding: "utf8"})}, {title: "Save Anyway", run: again({lossy: true})}], 0)
+            return none
+        }
+        alloc sudo := files.elevator ?? elevator()
+        alloc word := util.WINDOWS ? "Admin" : "Sudo"
+        alloc person := util.WINDOWS ? "administrator" : "superuser"
+        proc by_force() { return lift(wb, m, p, sudo) }
+        if no.kind == "denied" and sudo != none {
+            told[m.id] := wb.notify.show("error", f"Failed to save '{name}': Insufficient permissions. Select 'Retry as {word}' to retry as {person}.", [{title: f"Retry as {word}...", run: by_force}, save_as, back], 0)
+        } elif no.kind == "locked" {
+            told[m.id] := wb.notify.show("error", f"Failed to save '{name}': File is read-only. Select 'Overwrite' to attempt to make it writeable.", [{title: "Overwrite", run: again({unlock: true})}, save_as, back], 0)
+        } else {
+            alloc why := no.kind == "denied" ? "Insufficient permissions" : no.text
+            told[m.id] := wb.notify.show("error", f"Failed to save '{name}': {why}", [{title: "Retry", run: again({})}, save_as, back], 0)
+        }
+        return none
+    }
+    return none
+}
+
+# The program of the system that asks for the password and then does something as root, as arguments to put before a command; none when there is none.
+proc elevator(): List? {
+    if util.WINDOWS { return ["powershell"] }
+    if util.MAC { return ["osascript"] }
+    for d in ["/usr/bin/", "/bin/", "/usr/local/bin/"] { if file_exists(d + "pkexec") { return [d + "pkexec"] } }
+    return none
+}
+# For a shell: 'it'\''s'. For PowerShell: 'it''s'.
+proc quoted(s: String): String { return "'" + str.replace_all(s, "'", util.WINDOWS ? "''" : "'\\''") + "'" }
+# Write the text to a file of our own, and let somebody with more rights copy it into the one that is there: its owner and permissions stay.
+proc lift(wb, m, p: String, sudo: List) {
+    alloc folder := env_get("TMPDIR") ?? (env_get("TEMP") ?? "/tmp")
+    alloc from := path.join(folder, f"omg-code-{getpid()}-{m.id}-{clock_us()}")
+    alloc out := encodings.encode(m.file_bytes(), m.encoding)
+    # nobody else may read it meanwhile
+    alloc h := file_open(from, "xb", 0o600)
+    try {
+        file_write(h, encodings.mark(m.encoding))
+        file_write(h, out.bytes)
+    } finally { file_close(h) }
+    alloc argv := [*sudo, "cp", "--", from, p]
+    if sudo[0] == "powershell" {
+        argv := ["powershell", "-NoProfile", "-Command", f"$p = Start-Process -Verb RunAs -Wait -PassThru -WindowStyle Hidden cmd -ArgumentList {quoted(f"/c copy /b /y \"{from}\" \"{p}\"")}; exit $p.ExitCode"]
+    } elif sudo[0] == "osascript" {
+        alloc line := f"cp -- {quoted(from)} {quoted(p)}"
+        alloc said := ""
+        for c in line { said += c == "\"" or c == "\\" ? "\\" + c : c }
+        argv := ["osascript", "-e", f"do shell script \"{said}\" with administrator privileges"]
+    }
+    alloc state := m.state
+    return run.all(wb.win, argv, {}, proc(r) {
+        try { file_remove(from) } except { }
+        if r.code != 0 {
+            wb.notify.error(f"Failed to save '{path.basename(p)}': {r.stderr != "" ? r.stderr : "Insufficient permissions"}", [])
+            return none
+        }
+        return wb.files.written(m, state, p)
+    })
+}

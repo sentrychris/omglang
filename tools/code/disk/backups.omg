@@ -1,0 +1,228 @@
+;;;omg
+
+# tools/code/disk/backups.omg
+#
+# files.hotExit: texts with changes are written down a moment after every change, not into their files but into the folder where the editor keeps its
+# state. After the window was closed, or the program or the computer has gone down, they are there again, with their changes, and new texts
+# without a name too.
+#
+# Every window has a folder of its own, state/backups/FOLDER/PID-TIME, with a file for each text: a line of JSON about it, then the text. A
+# window that starts takes over what windows of the same folder have left behind that do not run any more.
+
+import "std/path" as path
+import "std/json" as json
+import "std/files" as std_files
+import "../base/uri.omg" as uris
+
+alloc DELAY := 1000                    # ms after the last change
+alloc ours := {}                       # the folders of the windows of this very process
+alloc BIG := 8 << 20                   # above that it takes a while to write a text: wait longer
+
+class Backups {
+    alloc mine := ""                   # the folder of this window
+    alloc timers := {}                 # id of a model -> its timer
+    alloc written := {}                # uri -> [file, state of the model]
+    alloc left := {}                   # uri -> file: what others have left behind, and nobody has taken yet
+    alloc serial := 0
+    proc init(wb) {
+        self.wb := wb
+        alloc where := wb.storage.where
+        self.base := where == "" ? "" : path.join_all([where, "backups", name_of(length(wb.folders) > 0 ? wb.folders[0] : "")])
+        if self.base != "" {
+            self.mine := path.join(self.base, f"{getpid()}-{time_ms()}")
+            ours[self.mine] := true
+            self.look_for_old()
+        }
+        wb.files.backup := proc(uri, only_look) { return self.take(uri, only_look) }
+        wb.files.on_dirty.on(proc(m) { self.changed(m) })
+        wb.files.on_open.on(proc(m) {
+            m.on_change.on(proc(e) { self.changed(m) })
+            m.on_state.on(proc(what) { if what in ["eol", "encoding", "language"] { self.changed(m) } })
+            return none
+        })
+        wb.files.on_close.on(proc(m) { self.drop(m) })
+        wb.files.on_moved.on(proc(e) {
+            self.forget(e["from"])
+            self.changed(e.model)
+        })
+    }
+    proc is_on(): Bool { return self.base != "" and self.wb.settings.get("files.hotExit") != "off" }
+
+    proc look_for_old() {
+        alloc folders := []
+        try { folders := read_dir(self.base) } except { return none }
+        for f in sorted(folders) {
+            alloc dir := path.join(self.base, f)
+            alloc dash := str_find(f, "-")
+            if has_key(ours, dir) or dash > 0 and is_running(f[:dash]) { continue }
+            for n in read_dir(dir) {
+                alloc file := path.join(dir, n)
+                alloc about := head_of(file)
+                if about == none { continue }
+                # the newer one counts
+                self.left[about.uri] := file
+            }
+            if length(read_dir(dir)) == 0 { remove_dir(dir) }
+        }
+        return none
+    }
+    # What was not saved of this text: as files.read() gives it, or none.
+    proc take(uri: String, only_look: Bool) {
+        if not has_key(self.left, uri) { return none }
+        alloc file := self.left[uri]
+        if only_look { return file }
+        dict_delete(self.left, uri)
+        alloc it := none
+        try { it := read_all(file) } except { return none }
+        self.written[uri] := [file, -1]
+        return it
+    }
+    # The texts that nobody has taken yet.
+    proc waiting(): [String] { return dict_keys(self.left) }
+
+    proc changed(m) {
+        if has_key(self.timers, m.id) {
+            self.wb.win.cancel(self.timers[m.id])
+            dict_delete(self.timers, m.id)
+        }
+        if self.base == "" or m.closed { return none }
+        if not m.is_dirty() { return self.drop(m) }
+        self.timers[m.id] := self.wb.win.after(m.buffer.size > BIG ? DELAY * 5 : DELAY, proc() {
+            dict_delete(self.timers, m.id)
+            if m.is_dirty() and not m.closed { self.write(m, false) }
+        })
+        return none
+    }
+    proc write(m, surely: Bool) {
+        alloc was := self.written[m.uri] ?? none
+        if was != none and was[1] == m.state { return true }
+        try {
+            if not is_dir(self.mine) { make_private(self.mine) }
+            self.serial += 1
+            alloc file := path.join(self.mine, f"{self.serial}")
+            alloc about := {uri: m.uri, encoding: m.encoding, eol: m.eol, language: m.language, disk: m.disk, time: time_ms()}
+            # under another name until all of it is there
+            alloc h := file_open(file + ".new", "wb", 0o600)
+            try {
+                file_write(h, to_bytes(string_bytes(json.stringify(about) + "\n")))
+                for c in m.buffer.chunks { file_write(h, c.b) }
+                if surely { file_sync(h) }
+            } finally { file_close(h) }
+            file_rename(file + ".new", file)
+            if was != none { rub_out(was[0]) }
+            self.written[m.uri] := [file, m.state]
+        } except { return false }
+        return true
+    }
+    proc drop(m) {
+        if has_key(self.timers, m.id) {
+            self.wb.win.cancel(self.timers[m.id])
+            dict_delete(self.timers, m.id)
+        }
+        return self.forget(m.uri)
+    }
+    proc forget(uri: String) {
+        if not has_key(self.written, uri) { return none }
+        rub_out(self.written[uri][0])
+        dict_delete(self.written, uri)
+        return none
+    }
+    # The window goes. Are all changes in good hands?
+    proc keep_all(): Bool {
+        if not self.is_on() { return false }
+        for m in self.wb.files.dirty() { if not self.write(m, true) { return false } }
+        return true
+    }
+    proc leave() {
+        if self.mine == "" { return none }
+        # hot exit is off: what is dirty now was thrown away by the user
+        if not self.is_on() { for uri in dict_keys(self.written) { self.forget(uri) } }
+        try { if is_dir(self.mine) and length(read_dir(self.mine)) == 0 { remove_dir(self.mine) } } except { }
+        try { if length(read_dir(self.base)) == 0 { remove_dir(self.base) } } except { }
+        return none
+    }
+}
+
+proc name_of(folder: String): String {
+    if folder == "" { return "none" }
+    alloc h := 5381
+    for b in string_bytes(folder) { h := h * 33 + b & 0xFFFFFFFFFFFF }
+    return f"{path.basename(folder)}-{h}"
+}
+proc sorted(names: [String]): [String] {
+    alloc out := []
+    for n in names {
+        alloc t := time_of(n)
+        alloc at := 0
+        loop at < length(out) and time_of(out[at]) <= t { at += 1 }
+        out := [*out[:at], n, *out[at:]]
+    }
+    return out
+}
+proc time_of(name: String): Int {
+    alloc dash := str_find(name, "-")
+    try { return int(name[dash + 1:]) } except { return 0 }
+}
+# Is the window that had this number still there? Another program can have the number by now, where the system says which one it is.
+proc is_running(pid: String): Bool {
+    try {
+        if int(pid) == getpid() or not process_signal(int(pid), "0") { return false }
+        alloc says := f"/proc/{pid}/cmdline"
+        return not file_exists(says) or "omg" in read_file(says) or "code" in read_file(says)
+    } except { return false }
+}
+proc make_private(dir: String) {
+    make_dir(dir)
+    try { chmod(dir, 0o700) } except { }
+    return none
+}
+proc rub_out(file: String) {
+    try { file_remove(file) } except { }
+    # the folder of a window that is not there any more
+    try { if length(read_dir(path.dirname(file))) == 0 { remove_dir(path.dirname(file)) } } except { }
+    return none
+}
+proc head_of(file: String): Dict? {
+    if file[length(file) - 4:] == ".new" {
+        try { file_remove(file) } except { }
+        return none
+    }
+    try {
+        alloc h := file_open(file, "rb")
+        alloc b := to_bytes([])
+        try { b := file_read(h, 65536) } finally { file_close(h) }
+        alloc about := json.parse(bytes_to_string(b[:line_end(b)]))
+        return type_of(about) == 6 and has_key(about, "uri") ? about : none
+    } except { return none }
+}
+proc line_end(b: Bytes): Int {
+    for i, c in b { if c == 10 { return i } }
+    return length(b)
+}
+proc read_all(file: String): Dict {
+    alloc b := std_files.read_bytes(file)
+    alloc at := line_end(b)
+    alloc about := json.parse(bytes_to_string(b[:at]))
+    return {**about, bytes: b[at + 1:]}
+}
+
+proc start(wb) {
+    wb.settings.define("files.hotExit", {type: "string", default: "onExit", enum: ["off", "onExit", "onExitAndWindowClose"], enumDescriptions: [
+        "Closing the window asks what is to become of texts with changes.", "Texts with changes are kept until the next time, and nobody is asked.",
+        "The same: here every window is a program of its own."
+    ], description: "Keep texts with changes when the window is closed, and bring them back with it. After a crash they come back in any case."})
+    alloc b := Backups(wb)
+    wb.backups := b
+    wb.on_quit.on(proc(x) { b.leave() })
+    # Those with changes come back, whether other editors do or not.
+    wb.on_start.on(proc(x) {
+        wb.win.after(0, proc() {
+            for uri in b.waiting() {
+                if uris.to_path(uri) == "" and uris.scheme(uri) != "untitled" { continue }
+                wb.editors.open(uri, {focus: wb.editors.active == none, behind: wb.editors.active != none})
+            }
+        })
+        return none
+    })
+    return none
+}
