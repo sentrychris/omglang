@@ -383,7 +383,8 @@ shown "the string that is not closed" 'emit "one\nemit "two"\n' \
 shown "inside of an f-string" 'emit f"a {f"{1 +}"} b"\n' \
 "SyntaxError: Unexpected token '<eof>' on line 1 in FILE
   1:17 | emit f\"a {f\"{1 +}\"} b\"
-       |                 ^"
+       |                 ^
+  hint: between { and } stands one whole value; a brace itself is written {{"
 shown "a name the compiler finds later" 'alloc count := 1\nproc f(a) { return a }\nalloc count := f(1, 2)\n' \
 "SyntaxError: 'count' is already declared at the top level on line 3 in FILE
   3:7 | alloc count := f(1, 2)
@@ -803,6 +804,12 @@ UndefinedIdentError: m.smu (did you mean 'm.sum'?) on line 6 in FILE
 SyntaxError: function 'c.Shape' expects 1 argument, got 2 on line 9 in FILE
   9:21 | proc j() { return c.Shape(1, 2) }
        |                     ^^^^^"
+names "values for a text, as in Python" 'alloc name := "Ada"\nemit "Hello %%s" %% name\nproc f(a) { return "%%d of %%d" %% [a, 2] }\nemit 5 %% 3 + "%%"\n' \
+"SyntaxError: values stand in the text itself, as in f\"{name} is {age}\", and '%' does not put them there on line 2 in FILE
+  2:17 | emit \"Hello %s\" % name
+       |                 ^ and on 1 more line"
+printf 'class A { proc __rmod__(text) { return text + "!" } }\nemit "50 %%" %% A()\n' > "$TMPDIR_TEST/rmod.omg"
+assert_eq "an object can make something of it" "50 %!" "$("$OMG_NATIVE" "$TMPDIR_TEST/rmod.omg" 2>&1 | tr -d '\r'; "$OMG_NATIVE" --check "$TMPDIR_TEST/rmod.omg" 2>&1)"
 
 # What was probably meant: what is said about each name in a program of its own line.
 cat > "$TMPDIR_TEST/meant_names.omg" <<'EOF'
