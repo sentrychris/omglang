@@ -410,9 +410,11 @@ static int64_t omg_search_ms = 0;           /* when the last search was, */
 static int omg_search_poor = 0;             /* and whether it found little */
 
 OMG_NOINLINE static void omg_nodes_grow(void) {
+    /* They are counted with 32 bits, which is enough for 100 GB of the smallest. */
+    int many = omg_nodes_cap >= 1u << 31;
     omg_nodes_cap = omg_nodes_cap ? omg_nodes_cap * 2 : 1024;
-    omg_nodes = (uintptr_t *)realloc(omg_nodes, omg_nodes_cap * sizeof(uintptr_t));
-    if (!omg_nodes) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!many) omg_nodes = (uintptr_t *)realloc(omg_nodes, omg_nodes_cap * sizeof(uintptr_t));
+    if (many || !omg_nodes) { fprintf(stderr, "out of memory\n"); exit(1); }
 }
 
 /* There are as many nodes as the last search set for the next. When that
@@ -3438,9 +3440,9 @@ static void omg_dict_refit(OmgDict *d) {
         n++;
     }
     d->used = n;
-    int cap = 4;
-    while (cap < n * 2) cap *= 2;
-    OmgDictEntry *entries = (OmgDictEntry *)realloc(d->entries, (size_t)cap * sizeof(OmgDictEntry));
+    int cap = 4, many = n > 1 << 29;        /* as many as there can be, see omg_room */
+    while (!many && cap < n * 2) cap *= 2;
+    OmgDictEntry *entries = many ? NULL : (OmgDictEntry *)realloc(d->entries, (size_t)cap * sizeof(OmgDictEntry));
     if (!entries) { fprintf(stderr, "out of memory\n"); exit(1); }
     omg_block((size_t)d->cap * sizeof(OmgDictEntry), (size_t)cap * sizeof(OmgDictEntry));
     d->entries = entries;
