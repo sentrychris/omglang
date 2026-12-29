@@ -1,7 +1,7 @@
 #!/bin/bash
 # Types that are written in a program, and what `omg --check` finds out
-# about kinds of values without running it (src/types.omg). What a type
-# does while a program runs is in tests/conformance/types.omg.
+# about kinds of values without running it (src/types.omg, src/flow.omg).
+# What a type does while a program runs is in tests/conformance/types.omg.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -11,22 +11,37 @@ cd "$REPO_ROOT"
 
 section "Types: omg --check"
 
-# Each line of wrong.omg that is marked is reported, in the words beside
-# it, and no other line.
-types_said=$("$OMG_NATIVE" --check tests/types/wrong.omg 2>&1 | tr -d '\r' \
-    | sed 's/^File .*", line \([0-9]*\): /\1 /' | sort -n -u)
-types_want=$(tr -d '\r' < tests/types/wrong.omg | grep -n '    # ' | grep -v '# nothing: ' \
-    | sed 's/^\([0-9]*\):.*    # /\1 /')
-assert_eq "every mistake in tests/types/wrong.omg, and nothing else" "$types_want" "$types_said"
+# types_marks PROGRAM FILES: each line that is marked in one of them is
+# reported, in the words beside it, and no other line.
+types_marks() {
+    local said want="" file
+    said=$("$OMG_NATIVE" --check "tests/types/$1" 2>&1 | tr -d '\r' \
+        | sed 's/^File ".*[\/]\([a-z]*\)\.omg", line \([0-9]*\): /\1 \2 /' | sort -u)
+    for file in ${2//.omg/}; do
+        want+=$(tr -d '\r' < "tests/types/$file.omg" | grep -n '    # ' | grep -v '# nothing: ' \
+            | sed "s/^\([0-9]*\):.*    # /$file \1 /")$'\n'
+    done
+    assert_eq "every mistake in tests/types/$1, and nothing else" "$(printf '%s' "$want" | sort -u)" "$said"
+}
+types_marks wrong.omg wrong.omg
+types_marks flow.omg "flow.omg garage.omg"
 "$OMG_NATIVE" --check tests/types/wrong.omg >/dev/null 2>&1
 assert_eq "a wrong type makes --check fail" 1 $?
 
-# Real programs are right, so there is nothing to say about them.
-types_said=""
-for types_file in src/omg.omg tools/browser/browser.omg std/*.omg examples/*.omg \
+# Real programs are right, so there is nothing to say about them. Those of the
+# tests use the rest of tools/ with other values than the programs do; the ones in
+# tests/process ask the system for what is wrong on purpose.
+types_check() {
+    "$OMG_NATIVE" --check "$1" 2>&1 | head -3 >"$TMPDIR_TEST/check-${1//\//-}"
+}
+for types_file in src/omg.omg tools/browser/browser.omg std/*.omg examples/*.omg tests/*/*_test.omg \
     $(find tools -name '*.omg' -not -path 'tools/os/kernel/*' -exec grep -lE '^main\(' {} +); do
-    types_said+=$("$OMG_NATIVE" --check "$types_file" 2>&1 | head -3)
+    case "$types_file" in tests/process/*) continue ;; esac
+    while [ "$(jobs -rp | wc -l)" -ge "${OMG_TEST_JOBS:-4}" ]; do wait -n; done
+    types_check "$types_file" &
 done
+wait
+types_said=$(cat "$TMPDIR_TEST"/check-*)
 assert_eq "nothing about the programs in this repository" "" "$types_said"
 
 section "Types: the tables behind it"

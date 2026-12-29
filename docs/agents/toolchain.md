@@ -35,7 +35,7 @@ starts another program (`cc`).
 | `omg --test [path...]` | `run_tests` → `test_collect_files` + `test_run_one` (discovers and runs `*_test.omg` files with timing & pass/fail summary) |
 | REPL | `run_repl`, `repl_compile_and_run` (globals persist: `compile_source_with_globals`) |
 | `--compile` | `compile_only` |
-| `--check` | `check_only` → `cc.check_file` (static undefined-name and static-module export/arity checks), then `types.check` |
+| `--check` | `check_only` → `cc.check_file` (static undefined-name and static-module export/arity checks), then `flow.check_all` |
 | `--build` | `build_aot` → `build_native` (runtime from `machine_runtime(target)`, then `nx.generate`) or the C route through `run_c_compiler` |
 | `--emit-c`, `--emit-js` | `c_source` or, with `--raw`, `raw_c_source`; `emit_js` (accept `.omg` or `.omgb`: `bytecode_for`) |
 | `--disasm` | `disasm`, `disasm_op_name` |
@@ -179,7 +179,8 @@ imported module without changing normal runtime semantics.
 
 ### `src/types.omg`: which kinds of value can there be?
 
-`check_only` in `omg.omg` hands it the trees that `check_file` read.
+`flow.check_all` hands it the trees that `check_file` read. It looks at each
+proc by itself: a parameter without a type can be anything.
 A type in there is a list: a mask of kinds (one bit for each number that
 `type_of` gives), the classes of an object, the type of the items, of the
 values, and what is known of a proc or class. Every variable, proc result
@@ -195,6 +196,36 @@ fuzzer's reference interpreter complains when one of them goes well.
 `operator_kinds` and `BUILTINS` are the tables of what operators and
 builtins take and give; `tests/types/tables.omg` tries every entry with
 values of all kinds, both ways.
+
+### `src/flow.omg`: which values get there?
+
+The same question for the whole program, with what the callers give. The head of
+the file says how: *things* (what a line of the program makes: a list, a dict, a
+class and its objects, a proc), *types* (numbers, each a set of kinds and
+things), *cells* (what holds a value) and *units* (a proc, the top level of a
+file). `settle()` reads units again while anything that they have read grows, and
+`report()` reads each once more and says what fails for all that can be there.
+
+What a change there has to keep to:
+
+- A type may hold too much, never too little. Whatever hands a value on has to
+  say so: a new builtin that keeps or returns what it is given, a new kind of
+  statement. What goes where nobody can follow it is opened (`open()`): it can
+  hold anything from then on, and its procs may be called with anything.
+- A type only grows while `settle()` runs, or it never ends. So does what is
+  worked out from types: the answer to "is this branch dead?" may go from yes to
+  no and not back.
+- A set of more than `MOST` things becomes one thing for them all.
+- Several rules only keep it quiet, and are there because of programs that were
+  right: a missing key is only reported when no line of the program uses its name
+  for something it stores, less is said about imported files (`is_ours`), and
+  nothing about a member that is missing inside `try`.
+
+Four things show mistakes in it: `tests/types/flow.omg`, where each marked line
+must be reported and no other; the programs of the repository, about which it has
+to be silent (`tests/types.sh`); the fuzzer, whose reference interpreter complains
+when one of `failing_nodes()` goes well; and, by hand, a VM that notes the
+lines that run, against the lines that were never read here.
 
 ## The bytecode (`.omgb`)
 
