@@ -79,7 +79,7 @@ same as when the user chooses.
 | `Field(name, text, fn)` | the field; `text()`, `set_text(s)`. `hint`, `icon`, `limit`, `secret`, `readonly`, `set_bad(s)` (what is wrong with the text, "" for nothing), `on_enter` |
 | `Number(name, low, high, at, fn)` | the number. `step` |
 | `Area(name, text, fn)` | the area, for many lines. `wrap`, `numbers`, `tabs`, `kind`; `inks` (colours for parts of a line), `marks` (colours behind them), `sign` (a line that something is wrong with), `way: "left"` for lines that all begin at the left, whatever they are written in, `framed: false` where it fills a window |
-| `List(name, items, fn)` | the list; `at` is the row chosen, `many` allows several (`picks()`), `on_open` is for two clicks or Enter |
+| `List(name, items, fn)` | the list; `at` is the row chosen, `many` allows several (`picks()`), `on_open` is for two clicks or Enter, `on_remove` for the key Delete |
 | `Table(name, columns, rows, fn)` | the same, with heads that sort: numbers as they are, texts as a dictionary does; see `column()`. `main` is the column that says what a row is (0), the others are grey; `set_columns(columns)` for others, and rows that fit them right after |
 | `MenuBar([["File", items], ...])` | nothing |
 
