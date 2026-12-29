@@ -702,7 +702,7 @@ pure OMG under [`std/`](../std/). Import any module with
 | `std/set` | Insertion-ordered, cross-type-safe hash set `make`, `from_list`, `union`, `intersect`, `diff`, `sym_diff`, subset/superset/disjoint |
 | `std/url` | RFC 3986 `parse`, `format`, `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query` |
 | `std/time` | Dates and time zones: `fields`, `moment`, `date`, `format`, `iso`, `parse`, `parse_as`, `add`, `days_between`, `start_of`, `week_of`, `is_zone`, `zone_names` ([below](#dates-and-time-zones)) |
-| `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, `[[arrays]]`, dotted keys, multiline strings, radix ints) |
+| `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, `[[arrays]]`, dotted keys, multiline strings, radix ints; no dates and times) |
 | `std/process` | `run(argv, options)` and `pipeline(commands, options)`: run other programs, feed them, and keep what they print ([Starting programs](#starting-programs)) |
 | `std/workers` | `map(work, items)`: the same work for many items, on all processors ([below](#work-on-several-processors)) |
 
