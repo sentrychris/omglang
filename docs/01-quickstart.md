@@ -159,7 +159,7 @@ omg foo.omg [args...]
 
 # Build an executable (for this system, or name another)
 omg --build foo.omg [out_name]
-omg --build foo.omg [out_name] --target windows-x64     # or linux-x64, linux-arm64, macos-arm64
+omg --build foo.omg [out_name] --target windows-x64     # or linux-x64, linux-arm64, macos-arm64, macos-x64
 omg --build --many list out     # several programs in one file (below)
 
 # Just compile to bytecode (skip execution)
@@ -225,18 +225,19 @@ have pages of 4, 16 or 64 KB.
 
 ## macOS
 
-On a Mac with one of Apple's processors (M1 and later, macOS 11 or later) it
-is the same: take `omg-VERSION-macos-arm64.tar.gz` of a release, or make one
-wherever `omg` runs.
+On a Mac it is the same: take `omg-VERSION-macos-arm64.tar.gz` of a release for one of
+Apple's processors (M1 and later, macOS 11 or later), `omg-VERSION-macos-x64.tar.gz` for
+one of Intel's (macOS 10.15 or later), or make one wherever `omg` runs.
 
 ```sh
-bin/omg --build src/omg.omg omg-mac --target macos-arm64
+bin/omg --build src/omg.omg omg-mac --target macos-arm64     # or macos-x64
 ```
 
 As `bin/omg` it does all that it does on Linux but show windows and play sound,
 and `scripts/build.sh` rebuilds it. No Xcode and no C compiler are needed. What
 it builds is signed as Apple's linker signs a program, without a name, and
-runs on any such Mac.
+runs on any such Mac. A Mac with an Apple processor also runs what was built
+for Intel's, through Rosetta.
 
 macOS stops a program without a name that a *browser* has downloaded, `omg`
 from a release as well. This tells it that you want this one:
@@ -245,12 +246,10 @@ from a release as well. This tells it that you want this one:
 xattr -d com.apple.quarantine bin/omg
 ```
 
-A Mac with an Intel processor is one of the other systems.
-
 ## Other systems
 
-The machine-code back end covers Linux on x86-64 and 64-bit ARM, Windows on
-x86-64, and macOS on 64-bit ARM. Anywhere else `omg` is built through C, and `--build`
+The machine-code back end covers Linux and macOS on x86-64 and 64-bit ARM, and
+Windows on x86-64. Anywhere else `omg` is built through C, and `--build`
 there goes through the C compiler too. You need a first `omg` to start
 from, and there are two ways to get one.
 
