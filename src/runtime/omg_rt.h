@@ -1614,11 +1614,15 @@ static const char *omg_a_kind(Value v) {
     }
 }
 
-/* Coerce `v` to int64. Mirrors `Value::as_int` in rust/src/value.rs:
- * accept ints, bools, finite in-range floats (truncated toward zero),
- * and numeric strings (parsed). Reject lists, dicts, closures, none,
- * and non-numeric strings with a TypeError so a downstream arithmetic
- * op doesn't silently treat a heap pointer as an integer. */
+static void omg_no_number(Value v) {
+    omg_panicf("TypeError", "%s is not a number%s", omg_a_kind(v),
+               v.tag == OMG_STR ? ": int() and float() make one of it" : "");
+}
+
+/* Coerce `v` to int64: ints, bools and finite in-range floats (truncated
+ * toward zero). Everything else is a TypeError, also a text with a number in
+ * it (docs/adr/0106), so a downstream arithmetic op doesn't silently treat a
+ * heap pointer as an integer. */
 static inline int64_t omg_as_int(Value v) {
     switch (v.tag) {
         case OMG_INT: return v.v.i;
@@ -1635,41 +1639,21 @@ static inline int64_t omg_as_int(Value v) {
             }
             return (int64_t)f;   /* truncation toward zero */
         }
-        case OMG_STR: {
-            const char *s = v.v.s->data;
-            size_t slen = v.v.s->len;
-            int64_t n;
-            if (!omg_parse_int(s, slen, &n)) {
-                omg_panicf("TypeError", "cannot make an Int of '%.*s'", (int)slen, s);
-            }
-            return n;
-        }
         default:
-            omg_panicf("TypeError", "%s is not a number", omg_a_kind(v));
+            omg_no_number(v);
     }
     return 0; /* unreachable */
 }
 
 /* Coerce `v` to double. Same shape as omg_as_int but produces a
- * double; numeric strings (with optional decimal/exponent) parse via
- * strtod. Used by `+ - * / %` and the math builtins. */
+ * double. Used by `+ - * / %` and the math builtins. */
 OMG_NOINLINE static double omg_as_double_slow(Value v) {
     switch (v.tag) {
         case OMG_INT: return (double)v.v.i;
         case OMG_FLOAT: return v.v.f;
         case OMG_BOOL: return v.v.b ? 1.0 : 0.0;
-        case OMG_STR: {
-            const char *s = v.v.s->data;
-            size_t slen = v.v.s->len;
-            double d;
-            if (!omg_parse_float(s, slen, &d)) {
-                omg_panicf("TypeError",
-                           "cannot make a Float of '%.*s'", (int)slen, s);
-            }
-            return d;
-        }
         default:
-            omg_panicf("TypeError", "%s is not a number", omg_a_kind(v));
+            omg_no_number(v);
     }
     return 0.0; /* unreachable */
 }
@@ -5011,7 +4995,6 @@ static inline Value omg_add_onto(Value a, Value b, const Value *slot) {
 
 /* int(x) — truncate float toward zero, parse string, pass-through int. */
 static Value omg_builtin_int(Value v) {
-    if (v.tag == OMG_NONE) return omg_int(0);
     /* A text is the right kind for int(), and not for an operator: what it says is wrong. */
     if (v.tag == OMG_STR) {
         int64_t n;
@@ -5025,7 +5008,6 @@ static Value omg_builtin_int(Value v) {
 
 /* float(x) — widen int, parse string, pass-through float. */
 static Value omg_builtin_float(Value v) {
-    if (v.tag == OMG_NONE) return omg_float(0.0);
     if (v.tag == OMG_STR) {
         double d;
         if (!omg_parse_float(v.v.s->data, v.v.s->len, &d)) {
