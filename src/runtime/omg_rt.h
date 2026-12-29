@@ -3377,6 +3377,23 @@ static Value omg_has_key(Value v, Value k) {
     return r;
 }
 
+/* What `??` asks before it looks: false when v[k] would be a KeyError of a dict or an
+ * IndexError. For what cannot be looked into it says true, and looking raises the error. */
+static Value omg_has_item(Value v, Value k) {
+    if (v.tag == OMG_DICT) return omg_has_key(v, k);
+    Value r;
+    r.tag = OMG_BOOL;
+    r.v.b = 1;
+    if (k.tag != OMG_INT) return r;
+    int64_t n;
+    if (v.tag == OMG_LIST) n = v.v.l->len;
+    else if (v.tag == OMG_BYTES) n = v.v.y->len;
+    else if (v.tag == OMG_STR) n = (int64_t)omg_str_char_count(v.v.s);
+    else return r;
+    r.v.b = k.v.i < n && k.v.i >= -n;
+    return r;
+}
+
 static Value omg_dict_keys(Value v) {
     if (v.tag != OMG_DICT) {
         omg_panic("TypeError", "dict_keys() expects a dict");
@@ -12235,6 +12252,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "pow") == 0)        return omg_builtin_pow(a[0], a[1]);
         if (strcmp(n, "binary") == 0)     return omg_builtin_binary2(a[0], a[1]);
         if (strcmp(n, "has_key") == 0)    return omg_has_key(a[0], a[1]);
+        if (strcmp(n, "_omg_has") == 0)   return omg_has_item(a[0], a[1]);
         if (strcmp(n, "list_repeat") == 0) return omg_list_repeat(a[0], a[1]);
         if (strcmp(n, "bytes_repeat") == 0) return omg_builtin_bytes_repeat(a[0], a[1]);
         if (strcmp(n, "append") == 0)     return omg_builtin_append(a[0], a[1]);
