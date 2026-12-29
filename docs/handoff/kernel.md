@@ -1,4 +1,4 @@
-# The kernel of OMG OS: handoff, 2026-12-26
+# The kernel of OMG OS: handoff, 2026-12-29
 
 [`tools/os/README.md`](../../tools/os/README.md) says what the kernel does and what each file is
 for. This page has what it does not say: the rules inside, how mistakes were found, what nobody
@@ -56,6 +56,20 @@ Memory
 - The pages 0x812 and 0x813 stay empty with UEFI: newer firmware reads them after a restart
   (`firm_claim` in `pmm.omg`).
 
+What programs have used, and `/proc` (K52)
+- `usage.omg` counts for each thread; a program that ends gives its numbers to its parent when that
+  waits. A new way to read or write goes through `used_moving`, and one to wait through the counters
+  in `mem_sched.omg`, or `/proc/N/io` and `getrusage` are wrong without anybody noticing.
+- A text of `/proc` or `/sys` is one branch in `text_write` and one entry in `listed_all`. The format
+  is Linux's, to the space. A number that the kernel does not keep is 0 where the format needs one,
+  otherwise the line is missing. Nothing is there that is not true: no control groups, no namespaces.
+- Who calls `sched_new_pid` gets a number that no program, thread, group or session has.
+
+Ending a program
+- `proc_let_go` takes away everything that still leads to the program: timers, locks of files,
+  semaphores, the parent that waits after `vfork`. All three ways to end use it, also the one for a
+  program in whose work the kernel itself faulted. What can lead to a program goes in there.
+
 Files of the kernel
 - All share one name space, and the compiler does not report two procs of one name in two files: the
   later one counts for both. The suite `os` finds them. A new file goes into `DEFAULT_KERNEL_PARTS` (`build_os.omg`) and the
@@ -73,6 +87,13 @@ Files of the kernel
 - **Compare with Linux.** `tests/os/beside-linux.sh KERNEL FIXTURE...` runs programs of
   `tests/fixtures/os` as root on a Linux kernel and on OMG OS and shows the differences. A new call
   gets a fixture first; Linux says what is right, `NAME.expected` keeps it.
+- **Ubuntu's own programs** on both kernels, with the same shell script, and then `diff`: `lsof`,
+  `lscpu` or `pmap -X` read more of `/proc` than any fixture. `strace -f` on Linux says which calls
+  and files a program asks for. For K52 that was done for 84 programs.
+- **stress-ng beside Linux** (K51), one of its 326 stressors after the other, a few seconds each, with 1
+  and 2 cores: first whether the computer lives, then what fails here and not there, then the rounds
+  in a second. It found a timer that outlived its program, a wait of up to 10 ms for who was woken,
+  and most of the missing calls.
 - For `os-boot`, use a Linux host where the fixtures can make their system calls. A container's
   seccomp filter can return `EPERM` when `ulocal` asks for an unknown socket family. The host
   may use swap. `uinfo` checks the figures on Linux and expects zero swap on OMG OS.
@@ -107,6 +128,10 @@ Files of the kernel
 - Not there: io_uring, landlock, extended attributes, SCHED_DEADLINE, futexes with priority
   inheritance, seccomp filters that ask another program, hardware watchdogs, `reboot` as a call
   (programs write to `/proc/sysrq-trigger`), `splice`, access times.
+- `fallocate` sets no blocks aside (ZFS answers the same way), so a disk can still become full while
+  a program writes where it has asked for room.
+- The third number of `/proc/N/statm` (`SHR` in `top`) is 0, `/proc/diskstats` has the counts of
+  partitions as 0, and `F_GETFL` does not show `O_LARGEFILE`, which Linux adds by itself.
 - Spectre 1 is open everywhere. AMD's processors before Zen 4 are not protected against Spectre 2
   inside the kernel; that needs help from the compiler.
 - The installer flushes the disk 501 times, once for each write to `/dev/sdX`.
@@ -141,10 +166,11 @@ Files of the kernel
 
 1. On [the first laptop](disks-and-devices.md#the-first-laptop), which runs it: the last words and
    sleep.
-2. stress-ng beside Linux: the lists and runners were ready, the runs on OMG OS were not made. Then
-   fio and pgbench.
-3. Small calls that are missing: 78 getdents, 153 to 156, 163, 167 to 171, 216, 236 to 239, 251,
-   252, 275, 276, 278, 303, 304, 312, 322, 438, 449. Then io_uring and landlock.
+2. fio and pgbench beside Linux. stress-ng is done (K51).
+3. Calls that are missing (K52, begun). What stress-ng and 84 programs of Ubuntu ask for: 103, 169,
+   251, 252, 272, 275, 276, 278, 303, 304, 312, 322, 438, 440, 448, 449, seals of `memfd_create`.
+   Hardly anybody asks for 78, 153 to 156, 163, 167, 168, 171, 216, 236 to 239, 308 and 451. Then
+   extended attributes, futexes with priority inheritance, landlock, io_uring.
 4. `(deleted)` in `/proc/N/exe` and `cwd`; a core file for those who set `ulimit -c` while
    `omg-crash` is the reader; a help page for `omg-crash`.
 5. K48: deeper idle states, the processor's frequency, the keys for the brightness.
