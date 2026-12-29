@@ -672,6 +672,8 @@ json (missing: import \"std/json.omg\" as json)
 secret (only 'inside' has a variable of that name)
 and 2 more" \
     "$("$OMG_NATIVE" "$TMPDIR_TEST/meant_names.omg" 2>&1 | tr -d '\r' | sed -n 's/^UndefinedIdentError: \(.*\) on line [0-9]* in .*/\1/p; /^and/p')"
+assert_eq "the hint about a missing import knows each module" "$(cd std && for f in *.omg; do echo "${f%.omg}"; done | sort | tr '\n' ' ')" \
+    "$(sed -n '/^alloc CC_STD := /,/]/p' src/compiler.omg | grep -o '"[a-z]*"' | tr -d '"' | sort | tr '\n' ' ')"
 assert_eq "and of the last two" "let (a variable is made with 'alloc name := value')
 Shpe (did you mean 'Shape'?)" \
     "$({ sed -n 1,7p "$TMPDIR_TEST/meant_names.omg"; tail -n 3 "$TMPDIR_TEST/meant_names.omg"; } | sed '/widht\|wide\|twice\|aera/d' > "$TMPDIR_TEST/meant_last.omg"
