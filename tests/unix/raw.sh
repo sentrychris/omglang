@@ -35,6 +35,7 @@ printf '\326\320\316\304\n' | iconv -f GBK; printf '\244\244\244\345\n' | iconv 
 printf '\346\227\245\346\234\254\n' | iconv -t ISO-2022-JP | o; printf '\360\237\230\200\n' | iconv -t GB18030 | o
 printf 'ab\377cd\n' | iconv -t LATIN1; echo "= $?"; printf 'ab\377cd\n' | iconv -c -t LATIN1; printf 'ab\303' | iconv -t LATIN1; echo "= $?"
 printf '\342\200\234caf\303\251\342\200\235 \342\200\246\n' | iconv -t ASCII//TRANSLIT; t iconv -f nothing utf8; t iconv nothing; t iconv -t LATIN1 -o out bytes; ls out
+t iconv --from-code=UTF-8 --to-code UTF-16LE utf8 | o; t iconv --to-code=UTF-16BE --output=out utf8; o < out
 echo "-- file"
 mkdir folder; ln -s bytes link; ln -s nowhere broken; printf '#!/bin/sh\necho\n' > script; printf '#!/usr/bin/env python3\n' > snake
 printf '{"a": [1, 2]}\n' > json; printf '<!DOCTYPE html>\n<p>x\n' > page; printf 'a\r\nb\r\n' > dos; printf 'caf\351\n' > latin
