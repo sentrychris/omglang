@@ -29,6 +29,7 @@ omg-pkg add shapes
 of everything that it needs, puts them into `packages/`, and writes
 `omg.lock`. From then on every file of the project can import it:
 
+<!-- omg: part -->
 ```omg
 ;;;omg
 import "packages/shapes" as shapes          # packages/shapes/shapes.omg
