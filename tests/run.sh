@@ -106,6 +106,7 @@ BESIDE=(
     crash
     archives
     keep
+    kept
     parts
     keys
     lang
