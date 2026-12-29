@@ -31,7 +31,8 @@ For a gentler tour with more prose, see
 - Keywords (cannot be names): `alloc emit if elif else loop for in
   break continue proc return match case try except finally class
   extends super self static is facts import as not and or true false
-  none`.
+  none`. `defer` is a word only in front of a statement, and a name
+  everywhere else.
 
 ## Values
 
@@ -179,6 +180,13 @@ try { emit load(path) } except _: KeyError | IndexError {   # for these kinds on
 }
 try { emit work() } finally { cleanup() }   # `except` is optional when `finally` is present
 
+proc first_line(path) {
+    alloc f := file_open(path, "r")
+    defer file_close(f)          # when the block ends: here after the `return`, or by an error
+    alloc all := file_read(f)
+    return all[:str_find(all, "\n")]
+}
+
 facts x > 0             # assertion: AssertionError when false
 # import "lib/util.omg" as util     # path relative to this file
 # import "std/json" as json         # standard library module (`.omg` optional)
@@ -215,6 +223,18 @@ Rules:
   preserving its exact error kind), or transfers control via `return`,
   `break`, or `continue`. A `return` or error inside `finally` overrides
   any pending return value or error.
+- `defer STATEMENT` or `defer { ... }` is carried out when the block that it
+  stands in ends: at its end, by `return`, `break` or `continue`, or by an
+  error, and only if the program got as far as the `defer`. It is `try { the
+  rest of the block } finally { STATEMENT }`. So the last one comes first, the
+  statement is worked out at the end with what its variables hold then, a
+  value to return is worked out before, and `exit()` carries out none. In a
+  loop it is done at the end of each turn, and at the top level of a file when
+  the file ends. Unlike in Go it belongs to the block, not to the proc: a
+  `defer` with nothing behind it in its block is a SyntaxError (`if f != none
+  { defer file_close(f) }`; write `defer { if f != none { file_close(f) } }`).
+  `return`, `break` and `continue` cannot lead out of it, and `alloc`,
+  `proc`, `class`, `import` and `defer` cannot stand directly behind it.
 - `return` outside a proc is a SyntaxError. Bare `return` (followed by a
   newline, `}`, or EOF) returns `none`.
 - `match` evaluates its subject once, tests comma-separated `case`
