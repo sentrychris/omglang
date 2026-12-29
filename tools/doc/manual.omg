@@ -1,0 +1,244 @@
+;;;omg
+
+# Runs the programs in a page of Markdown, in the order of the page and in one folder,
+# and compares what they print with what the page says. How blocks are marked:
+# README.md in this folder.
+
+import "std/files" as files
+import "std/path" as path
+import "std/process" as process
+import "std/str" as str
+import "examples.omg" as examples
+
+# How many programs, values and commands were right, or -1 if one was not.
+proc test(command: [String], dir: String, page: String): Int {
+    make_dir(dir)
+    alloc tools := dir + ".bin"
+    make_dir(tools)
+    files.save(tools + "/omg", "#!/bin/sh\nexec " + list_join([_for_shell(c) for c in command], " ") + " \"$@\"\n")
+    chmod(tools + "/omg", 0o755)
+    alloc run := {
+        command: command,
+        dir: dir,
+        page: page,
+        env: {PATH: tools + ":" + (env_get("PATH") ?? ""), TMPDIR: dir + ".tmp"},
+        right: 0,
+        wrong: 0,
+        said: none,
+        started: []
+    }
+    try {
+        for block in blocks(read_file(page)) { _try(run, block) }
+    } finally {
+        for p in run.started {
+            process_stop(p.process, true)
+            process_wait(p.process, -1)
+            tcp_close(p.stdout)
+        }
+    }
+    return run.wrong > 0 ? -1 : run.right
+}
+
+# [{line, language, text, marks, file}] of a page. A mark is an HTML comment above the
+# block: `<!-- omg: part -->`, `<!-- file: notes.txt -->`, `<!-- input: Ada -->`.
+proc blocks(text: String): [Dict] {
+    alloc out := []
+    alloc marks := []
+    alloc file := none
+    alloc input := []
+    alloc block := none
+    alloc n := 0
+    for line in str.split_lines(text) {
+        n += 1
+        if block != none {
+            if str.trim(line) == "```" {
+                append(out, block)
+                block := none
+            } else {
+                append(block.text, line[(length(line) < block.indent ? length(line) : block.indent):])
+            }
+            continue
+        }
+        alloc short := str.trim(line)
+        if str.starts_with(short, "```") {
+            block := {line: n, language: short[3:], text: [], marks: marks, file: file, input: input, indent: str_find(line, "```")}
+            marks := []
+            file := none
+            input := []
+        } elif str.starts_with(short, "<!--") and str.ends_with(short, "-->") {
+            alloc said := str.trim(short[4:-3])
+            if str.starts_with(said, "omg: ") { append(marks, said[5:]) }
+            if str.starts_with(said, "file: ") { file := said[6:] }
+            if str.starts_with(said, "input: ") { append(input, said[7:]) }
+        } elif short != "" {
+            marks := []
+            file := none
+            input := []
+        }
+    }
+    return out
+}
+
+proc _fault(run, line, text) {
+    run.wrong += 1
+    emit f"{run.page}:{line}: {text}"
+}
+
+proc _try(run, block) {
+    for mark in block.marks {
+        if mark not in ["part", "wrong", "not on a page", "goes on", "not tested"] { _fault(run, block.line, f"unknown mark 'omg: {mark}'") }
+    }
+    if "not tested" in block.marks { return none }
+    alloc text := list_join(block.text, "\n") + "\n"
+    if block.file != none {
+        make_dir(path.dirname(path.join(run.dir, block.file)))
+        files.save(path.join(run.dir, block.file), text)
+    }
+    match block.language {
+        case "omg" { _program(run, block, text) }
+        case "console" { _session(run, block) }
+        case "output" {
+            if run.said == none { _fault(run, block.line, "no program before this output") } else { _compare(run, block.line, run.said, text) }
+        }
+        else { }
+    }
+}
+
+proc _start(run, words, input) {
+    alloc r := process.run(run.command + words, {dir: run.dir, env: run.env, input: input, stderr: "stdout", timeout_ms: 60000})
+    return {code: r.code, text: r.timed_out ? r.stdout + "(it did not end within a minute)\n" : r.stdout}
+}
+
+proc _program(run, block, text) {
+    alloc name := block.file ?? "program.omg"
+    if block.file == none { files.save(path.join(run.dir, name), text) }
+    run.said := none
+    if "part" in block.marks {
+        # Names that it does not have are no mistake in a part; a text that is no OMG is.
+        alloc r := _start(run, ["--fmt", name], "")
+        if r.code != 0 { return _fault(run, block.line, r.text) }
+        run.right += 1
+        return none
+    }
+    if "wrong" not in block.marks {
+        alloc r := _start(run, ["--check", name], "")
+        if r.code != 0 or r.text != "" { return _fault(run, block.line, "omg --check says:\n" + r.text) }
+    }
+    if "not on a page" in block.marks {
+        run.right += 1
+        return none
+    }
+    alloc input := length(block.input) == 0 ? "" : list_join(block.input, "\n") + "\n"
+    alloc r := _start(run, [name], input)
+    if (r.code == 0) == ("wrong" in block.marks) { return _fault(run, block.line, f"ends with {r.code}:\n{r.text}") }
+    run.said := r.text
+    run.right += 1
+    _values(run, block, input)
+}
+
+alloc _MARK := "\u{1}"
+
+# `emit EXPR   # VALUE`: is that what this line prints first? The program runs once more,
+# with a line in front of each of these that says which one comes.
+proc _values(run, block, input) {
+    alloc wanted := {}
+    alloc lines := []
+    alloc depth := 0
+    for i in 0..length(block.text) {
+        alloc line := block.text[i]
+        alloc [code, value, open] := examples.parts(line, depth)
+        if str.starts_with(str.trim(code), "emit ") and value != none and open == depth {
+            wanted["" + i] := value
+            append(lines, f"print(\"\\u{{1}}{i}\\u{{1}}\")")
+        }
+        append(lines, line)
+        depth := open
+    }
+    if length(wanted) == 0 { return none }
+    files.save(path.join(run.dir, "values.omg"), list_join(lines, "\n") + "\n")
+    alloc r := _start(run, ["values.omg"], input)
+    alloc pieces := str.split(r.text, _MARK)
+    alloc seen := {}
+    for k in 1..length(pieces) {
+        if k % 2 == 0 or has_key(seen, pieces[k]) or not has_key(wanted, pieces[k]) { continue }
+        seen[pieces[k]] := true
+        alloc value := wanted[pieces[k]]
+        if str.starts_with(pieces[k + 1], value + "\n") {
+            run.right += 1
+        } else {
+            _fault(run, block.line + 1 + int(pieces[k]), f"prints {str.trim_right(pieces[k + 1])}, and not {value}")
+        }
+    }
+    for i, value in wanted { if not has_key(seen, i) { _fault(run, block.line + 1 + int(i), "this line is never reached") } }
+}
+
+# Commands in a shell: a line with "$ " in front, and below it what it says.
+proc _session(run, block) {
+    alloc commands := []
+    for i in 0..length(block.text) {
+        alloc line := block.text[i]
+        if str.starts_with(line, "$ ") {
+            append(commands, {line: block.line + 1 + i, text: line[2:], said: ""})
+        } elif length(commands) == 0 {
+            return _fault(run, block.line, "a session begins with a command: $ ...")
+        } elif str.ends_with(commands[-1].text, "\\") and commands[-1].said == "" {
+            commands[-1].text := commands[-1].text + "\n" + line
+        } else {
+            commands[-1].said := commands[-1].said + line + "\n"
+        }
+    }
+    run.said := none
+    for c in commands {
+        if "goes on" in block.marks {
+            _begin(run, c)
+            continue
+        }
+        alloc want := c.said
+        # What was typed stands in the page, but a program does not print it.
+        for typed in block.input { want := str.replace(want, typed + "\n", "", 1) }
+        alloc r := process.run(["sh", "-c", c.text], {
+            dir: run.dir,
+            env: run.env,
+            input: length(block.input) == 0 ? "" : list_join(block.input, "\n") + "\n",
+            stderr: "stdout",
+            timeout_ms: 60000
+        })
+        _compare(run, c.line, r.stdout, want)
+    }
+}
+
+# A program that does not end by itself: it is left running once it has said what stands
+# in the page, and stopped at the end of the page.
+proc _begin(run, c) {
+    alloc p := process_start(["sh", "-c", "exec " + c.text], {dir: run.dir, env: run.env, stdin: "null", stdout: "pipe", stderr: "stdout"})
+    append(run.started, p)
+    alloc text := ""
+    alloc until := clock_ms() + 20000
+    loop not fits(text, c.said) and clock_ms() < until {
+        if length(tcp_poll([p.stdout], [], until - clock_ms())[0]) == 0 { break }
+        alloc more := tcp_read(p.stdout, 65536)
+        if length(more) == 0 { break }
+        text := text + bytes_to_string(more)
+    }
+    _compare(run, c.line, text, c.said)
+}
+
+proc _compare(run, line, got, want) {
+    if fits(got, want) { run.right += 1 } else { _fault(run, line, f"the page says\n{want}and it is\n{got}") }
+}
+
+# Is `got` what the page says, where "..." stands for anything?
+proc fits(got: String, want: String): Bool {
+    alloc parts := str.split(want, "...")
+    if length(parts) == 1 { return got == want }
+    if not str.starts_with(got, parts[0]) { return false }
+    alloc at := length(parts[0])
+    for part in parts[1:-1] {
+        alloc next := str_find(got, part, at)
+        if next < 0 { return false }
+        at := next + length(part)
+    }
+    return length(got) - length(parts[-1]) >= at and str.ends_with(got, parts[-1])
+}
+
+proc _for_shell(text) { return "'" + str.replace(text, "'", "'\\''") + "'" }
