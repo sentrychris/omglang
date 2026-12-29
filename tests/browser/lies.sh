@@ -46,6 +46,14 @@ while IFS= read -r br_c; do
     printf '%s: %s\n' "$br_c" "$(br_lie "$br_c")"
 done < $BR_LIES/nonsense.txt > "$BR_W/nonsense"
 assert_eq "what makes no sense is the end of the page, and not of the browser" "$(cat $BR_LIES/nonsense.expected)" "$(cat "$BR_W/nonsense")"
+# Memory for its picture is there until somebody says that nobody needs it any more, and
+# macOS has 4 MB for all programs. A page says so itself, but this one does not.
+if [ -r /proc/sysvipc/shm ]; then
+    "$BR_W/liar" --dump about:blank > /dev/null 2>&1 &
+    br_pid=$!
+    wait $br_pid
+    assert_eq "... and leaves no memory behind" "" "$(awk -v by=$br_pid '$5 == by' /proc/sysvipc/shm)"
+fi
 # `br_says HOST STEPS`: the address of a page with these
 br_says() { printf 'http://%s/say/x?h=%s&b=%s' "$1" "$(br_quoted "Content-Type: text/html")" "$(br_quoted "$2")"; }
 # `br_wish KIND RULES`: how a page asks for something
