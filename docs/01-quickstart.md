@@ -145,7 +145,7 @@ emit {msg: "hello", sha256: digest[:16]} |> json.pretty(2)
 # Evaluate an inline snippet
 omg -e 'emit [x ** 2 for x in 1..=5]'
 
-# Static-check without running (undefined names, static-module exports/arity)
+# Check without running (fields, kinds of values, numbers of arguments)
 omg --check foo.omg
 
 # Format source files (add --check to verify without modifying)
