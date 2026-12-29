@@ -1,0 +1,215 @@
+;;;omg
+
+# tools/mail/lib/guess.omg
+#
+# Which servers an address belongs to. Nobody but the provider is asked, and what is asked is
+# its domain, never the address:
+#
+#   1. the few that are known here, because they have to be told something about them;
+#   2. what the provider says itself: https://autoconfig.DOMAIN/mail/config-v1.1.xml or
+#      https://DOMAIN/.well-known/autoconfig/mail/config-v1.1.xml, as many of them have it for
+#      other programs. Only encrypted, and nothing that is not encrypted is taken from there;
+#   3. entries in the names of the domain (RFC 6186, RFC 8314), and the computers that get its mail,
+#      when they belong to one of 1;
+#   4. imap.DOMAIN, mail.DOMAIN and the like, if a mail server is there that can show its name.
+#
+#     alloc g := guess.guess("example.org", guess.real(proc(host) { emit "asking {host}" }))
+#     g.imap, g.smtp         # {host, port, secure}, or none: nothing was found
+#     g.user                 # "%address%" or "%name%", what is before the @
+#     g.elsewhere            # the servers have names of another domain, and nobody proves that this is right
+#     g.hint, g.cannot       # words for the user: a password of its own is needed; it does not work
+
+import "../../lang/say.omg" as say
+import "../../names/message.omg" as dns
+import "../../scan/lib/xml.omg" as xml
+import "../../unix/lib/names.omg" as names
+import "../../unix/lib/web.omg" as web
+import "imap.omg" as imap
+import "smtp.omg" as smtp
+import "std/bytes" as bytes
+import "std/str" as str
+
+# What these say in their own help pages (looked up in December 2026).
+# say: "Google wants a password that is made for one program (an “app password”): https://myaccount.google.com/apppasswords"
+# say: "Apple wants a password that is made for one program: https://account.apple.com, under “App-Specific Passwords”."
+# say: "Yahoo wants a password that is made for one program (an “app password”), from the page about the safety of your account."
+# say: "Fastmail wants a password that is made for one program (an “app password”), from its settings."
+# say: "GMX lets other programs in only after you have allowed it in its settings, under POP3 and IMAP."
+# say: "Microsoft lets programs in only through a page of its own to log in, which this program does not have."
+# say: "Proton encrypts mails so that only its own programs can read them."
+alloc GOOGLE := {imap: ["imap.gmail.com", 993, "tls"], smtp: ["smtp.gmail.com", 465, "tls"], hint: "Google wants a password that is made for one program (an “app password”): https://myaccount.google.com/apppasswords"}
+alloc APPLE := {imap: ["imap.mail.me.com", 993, "tls"], smtp: ["smtp.mail.me.com", 587, "starttls"], hint: "Apple wants a password that is made for one program: https://account.apple.com, under “App-Specific Passwords”."}
+alloc YAHOO := {imap: ["imap.mail.yahoo.com", 993, "tls"], smtp: ["smtp.mail.yahoo.com", 465, "tls"], hint: "Yahoo wants a password that is made for one program (an “app password”), from the page about the safety of your account."}
+alloc FASTMAIL := {imap: ["imap.fastmail.com", 993, "tls"], smtp: ["smtp.fastmail.com", 465, "tls"], hint: "Fastmail wants a password that is made for one program (an “app password”), from its settings."}
+alloc GMX := {imap: ["imap.gmx.net", 993, "tls"], smtp: ["mail.gmx.net", 465, "tls"], hint: "GMX lets other programs in only after you have allowed it in its settings, under POP3 and IMAP."}
+alloc GMX_COM := {imap: ["imap.gmx.com", 993, "tls"], smtp: ["mail.gmx.com", 465, "tls"], hint: "GMX lets other programs in only after you have allowed it in its settings, under POP3 and IMAP."}
+alloc MICROSOFT := {cannot: "Microsoft lets programs in only through a page of its own to log in, which this program does not have."}
+alloc PROTON := {cannot: "Proton encrypts mails so that only its own programs can read them."}
+
+alloc KNOWN := {
+    "gmail.com": GOOGLE, "googlemail.com": GOOGLE, "icloud.com": APPLE, "me.com": APPLE, "mac.com": APPLE,
+    "yahoo.com": YAHOO, "ymail.com": YAHOO, "yahoo.co.uk": YAHOO, "yahoo.de": YAHOO, "yahoo.fr": YAHOO, "yahoo.es": YAHOO, "yahoo.it": YAHOO,
+    "fastmail.com": FASTMAIL, "fastmail.fm": FASTMAIL, "gmx.de": GMX, "gmx.net": GMX, "gmx.at": GMX, "gmx.ch": GMX, "gmx.com": GMX_COM,
+    "outlook.com": MICROSOFT, "hotmail.com": MICROSOFT, "live.com": MICROSOFT, "msn.com": MICROSOFT, "outlook.de": MICROSOFT, "hotmail.de": MICROSOFT, "hotmail.co.uk": MICROSOFT, "hotmail.fr": MICROSOFT,
+    "proton.me": PROTON, "protonmail.com": PROTON, "pm.me": PROTON
+}
+# Those of them that take the mail of other domains, by the names of the computers that get it.
+alloc GETS := [[".google.com", GOOGLE], [".googlemail.com", GOOGLE], [".messagingengine.com", FASTMAIL], [".mail.icloud.com", APPLE],
+    [".mail.protection.outlook.com", MICROSOFT], [".protonmail.ch", PROTON]]
+
+alloc NAMES_IMAP := [["imap.", 993, "tls"], ["mail.", 993, "tls"], ["", 993, "tls"], ["imap.", 143, "starttls"], ["mail.", 143, "starttls"]]
+alloc NAMES_SMTP := [["smtp.", 465, "tls"], ["smtp.", 587, "starttls"], ["mail.", 465, "tls"], ["mail.", 587, "starttls"], ["", 465, "tls"], ["", 587, "starttls"]]
+
+proc place(l) { return {host: l[0], port: l[1], secure: l[2]} }
+proc found(known) {
+    alloc cannot := has_key(known, "cannot") ? say.of(known.cannot) : ""
+    return {imap: cannot == "" ? place(known.imap) : none, smtp: cannot == "" ? place(known.smtp) : none, user: "%address%", elsewhere: false, hint: has_key(known, "hint") ? say.of(known.hint) : "", cannot: cannot}
+}
+
+# `way` is how the world is asked, see real(); tests have one of their own.
+proc guess(domain, way) {
+    domain := str.to_lower(domain)
+    if has_key(KNOWN, domain) { return found(KNOWN[domain]) }
+    alloc said := none
+    for address in [f"https://autoconfig.{domain}/mail/config-v1.1.xml", f"https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml"] {
+        if said == none {
+            alloc b := way.get(address)
+            if b != none { said := of_page(b) }
+        }
+    }
+    if said != none { return said }
+
+    alloc imaps := by_name(way, domain, [["_imaps._tcp.", "tls"], ["_imap._tcp.", "starttls"]])
+    alloc smtps := by_name(way, domain, [["_submissions._tcp.", "tls"], ["_submission._tcp.", "starttls"]])
+    if imaps != none and smtps != none {
+        return {imap: imaps, smtp: smtps, user: "%address%", elsewhere: not is_of(imaps.host, domain) or not is_of(smtps.host, domain), hint: "", cannot: ""}
+    }
+    # (only to one of those that are known: nobody can lead anybody elsewhere with that)
+    for r in way.names(domain, "MX") { for [end, known] in GETS { if str.ends_with("." + str.to_lower(r.host), end) { return found(known) } } }
+
+    alloc i := none
+    alloc s := none
+    for [before, port, secure] in NAMES_IMAP { if i == none and way.is_there("imap", {host: before + domain, port: port, secure: secure}) { i := {host: before + domain, port: port, secure: secure} } }
+    if i != none { for [before, port, secure] in NAMES_SMTP { if s == none and way.is_there("smtp", {host: before + domain, port: port, secure: secure}) { s := {host: before + domain, port: port, secure: secure} } } }
+    return {imap: i, smtp: s, user: "%address%", elsewhere: false, hint: "", cannot: ""}
+}
+
+# Is it a name in this domain?
+proc is_of(host, domain) { return host == domain or str.ends_with(host, "." + domain) }
+
+# The first of these entries that there is. One that leads to "." says that there is none.
+proc by_name(way, domain, kinds) {
+    for [before, secure] in kinds {
+        alloc best := none
+        for r in way.names(before + domain, "SRV") { if is_name(r.host) and r.port > 0 and (best == none or r.first < best.first) { best := r } }
+        if best != none { return {host: str.to_lower(best.host), port: best.port, secure: secure} }
+    }
+    return none
+}
+
+# The name of a computer, and nothing else: it is shown and asked.
+proc is_name(t) {
+    if t == "" or length(t) > 253 or str_find(t, ".") < 0 { return false }
+    for c in str.to_lower(t) { if not (c >= "a" and c <= "z" or c >= "0" and c <= "9" or c == "-" or c == ".") { return false } }
+    return true
+}
+
+# What a provider writes for programs. None when there is nothing in it that is of use.
+proc of_page(b) {
+    alloc top := none
+    try { top := xml.read(b) } except e { return none }
+    alloc at := xml.one(top, ["emailProvider"])
+    if at == none { return none }
+    alloc i := server_in(at, "incomingServer", "imap", {SSL: 993, STARTTLS: 143})
+    alloc s := server_in(at, "outgoingServer", "smtp", {SSL: 465, STARTTLS: 587})
+    if i == none or s == none { return none }
+    alloc user := i.user
+    dict_delete(i, "user")
+    dict_delete(s, "user")
+    return {imap: i, smtp: s, user: user, elsewhere: false, hint: "", cannot: ""}
+}
+proc server_in(at, name, kind, ports) {
+    for sort in ["SSL", "STARTTLS"] {
+        for e in xml.all(at, name) {
+            alloc host := str.trim(xml.text(e, ["hostname"], ""))
+            if not has_key(e.notes, "type") or e.notes["type"] != kind or str.to_upper(str.trim(xml.text(e, ["socketType"], ""))) != sort or not is_name(host) { continue }
+            alloc port := xml.number(e, ["port"], ports[sort])
+            if port < 1 or port > 65535 { continue }
+            return {host: str.to_lower(host), port: port, secure: sort == "SSL" ? "tls" : "starttls", user: str.contains(xml.text(e, ["username"], ""), "%EMAILLOCALPART%") ? "%name%" : "%address%"}
+        }
+    }
+    return none
+}
+
+# --- the world as it is ---------------------------------------------------------------------
+
+# `tell` hears which computer is asked.
+proc real(tell) {
+    return {
+        get: proc(address) {
+            tell(web.plain_host(web.address(address)))
+            return page_at(address)
+        },
+        names: proc(name, kind) { return entries(name, kind) },
+        is_there: proc(kind, at) {
+            tell(at.host)
+            return answers(kind, at)
+        }
+    }
+}
+
+# A small page, or none.
+proc page_at(address) {
+    web.st.until := clock_ms() + 8000
+    try {
+        for turn in 0..4 {
+            alloc p := web.address(address)
+            if p.scheme != "https" { return none }
+            alloc a := web.ask(web.question("GET", p))
+            if a.status in web.MOVED and a.header("location") != none {
+                a.done()
+                address := web.text_of(web.led_to(p, a.header("location")))
+                continue
+            }
+            if a.status != 200 {
+                a.done()
+                return none
+            }
+            alloc all := []
+            alloc n := [0]
+            web.each_piece(a, false, proc(b, from, to) {
+                n[0] += to - from
+                if n[0] > 200_000 { raise("it is too long") }
+                append(all, b[from:to])
+            })
+            a.done()
+            return bytes.concat(all)
+        }
+    } except e { } finally { web.st.until := none }
+    return none
+}
+
+# [{host, port, first}], what the names say.
+proc entries(name, kind) {
+    alloc out := []
+    for server in names.settings().servers[:2] {
+        alloc m := none
+        try { m := names.ask(server, name, names.kind_of(kind), {port: 53, wait: 2000, tries: 2, stream: false, recursive: true}) } except e { }
+        if m == none { continue }
+        for r in m.answers {
+            if r.kind != names.kind_of(kind) { continue }
+            try { append(out, {host: dns.name_in(r), port: kind == "SRV" ? dns.half(r.data, 4) : 0, first: dns.half(r.data, 0)}) } except e { }
+        }
+        return out
+    }
+    return out
+}
+
+# Is a server for this there that can show its name? Nothing is told to it.
+proc answers(kind, at) {
+    try {
+        alloc c := kind == "imap" ? imap.Imap(at, {connect: 4000, wait: 6000}) : smtp.Smtp(at, {connect: 4000, wait: 6000})
+        c.close()
+        return true
+    } except e { return false }
+}
