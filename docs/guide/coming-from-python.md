@@ -71,7 +71,7 @@ procs here, of the language or of a module:
 | `", ".join(xs)` | `list_join(xs, ", ")` |
 | `s.strip()`, `s.upper()`, `s.replace(a, b)` | `str.trim(s)`, `str.upper(s)`, `str.replace(s, a, b)` |
 | `s.startswith(x)`, `s.find(x)` | `str.starts_with(s, x)`, `str_find(s, x)` |
-| `d.get(k)`, `d.get(k, 0)` | `dict.get(d, k)`, `dict.get(d, k, 0)` |
+| `d.get(k)`, `d.get(k, 0)` | `d[k] ?? none`, `d[k] ?? 0` |
 | `list(d)`, `del d[k]` | `dict_keys(d)`, `dict_delete(d, k)` |
 | `Counter(xs)` | `list.tally(xs)` |
 
@@ -103,7 +103,8 @@ emit "ab" in ["ab", "cd"]       # true
   `total := 1` changes the `total` of the file; there is no `global`.
 - A line ends a statement, unless it ends with an operator or a parenthesis is open.
 - There are no tuples (use lists: `alloc [a, b] := pair()`), no sets as `{1, 2}`
-  ([`std/set`](../std/set.md)), no decorators, and no `with`.
+  ([`std/set`](../std/set.md)), and no decorators. For `with` there is `defer`:
+  `defer file_close(f)` behind the line that opens `f`.
 
 ## And what is better
 
