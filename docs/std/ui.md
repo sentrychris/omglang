@@ -72,12 +72,12 @@ programs that are run or built, but not as JavaScript or through C.
 | [`Area`](#area) | Many lines to type into, otherwise as a `Field`. |
 | [`List`](#list) | A list of texts of which one can be chosen; with `many` several. |
 | [`Table`](#table) | Rows of values below the names of columns, which are made with `column`. |
-| [`column`](#column) | A column of a `Table`: its name, and how wide it is, 0 for what is left over. |
+| [`column`](#column-1) | A column of a `Table`: its name, and how wide it is, 0 for what is left over. |
 | [`MenuBar`](#menubar) | The menus at the top of a window: `ui.MenuBar([["File", items], ["Help", items]])`. |
 | [`item`](#item) | Something in a menu: its text, a key that does the same, such as "Ctrl+S" or "" for none, and what it does. |
 | [`tick`](#tick) | Something in a menu that is on or off. |
 | [`more`](#more) | A menu in a menu. |
-| [`line`](#line) | A line between the items of a menu. |
+| [`line`](#line-1) | A line between the items of a menu. |
 | [`message`](#message) | Tell something in a dialog. |
 | [`confirm`](#confirm) | Ask whether to do something. |
 | [`prompt`](#prompt) | Ask for a line of text. |

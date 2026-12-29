@@ -711,7 +711,7 @@ every module, with its parameters, their types and one sentence. Each module has
 - `files`, `path`, `cli`, `term` (colours, tables and questions), `process`, `test`
 - `time` (dates and zones; a moment is an Int, the milliseconds of `time_ms()`)
 - `json`, `csv`, `toml`, `url`, `crypto`
-- `ui` (programs with windows), `workers` (the same work on all processors), `ffi` (libraries in C)
+- `ui` (programs with windows), `tasks` (waiting for many things at once), `workers` (the same work on all processors), `ffi` (libraries in C)
 
 These pages are made from the comments in `std/`
 ([how](../../tools/doc/README.md)). A new proc needs a comment there, and no line here.
@@ -949,7 +949,7 @@ file_close(home)
 | `random_bytes(n)` | `n` unpredictable bytes from the system, as a byte list |
 | `call_builtin(name, args)` | call a builtin by name with a list of up to 5 arguments |
 
-The builtins `co_make`, `co_run`, `co_fail`, `co_value`, `co_rest` and `co_wait` are for the standard
+The builtins `co_make`, `co_run`, `co_fail`, `co_value`, `co_rest`, `co_wait` and `co_ready` are for the standard
 library only ([decision 76](../adr/0076-tasks.md)): they may change with any version.
 
 #### Signals and job control

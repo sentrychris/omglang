@@ -382,9 +382,10 @@ change with any version ([decision 76](adr/0076-tasks.md)):
 | `co_make(work)` | a coroutine: `work` on a stack of its own, not begun yet |
 | `co_run(co, value)` | begins it or lets it go on until it rests, and gives `true` while it is not over |
 | `co_fail(co, error)` | lets it go on with an error |
-| `co_value(co)` | what it gave when it rested or ended |
+| `co_value(co)`, `co_value(co, more)` | what it gave when it rested or ended; if it ended with an error, raises that, with `more` behind its text |
 | `co_rest(value)`, `co_wait(value)` | stand still until the next `co_run`, in a generator and in a task |
-| `error_taken(error, bare)` | stands at the start of every `except` that a program writes |
+| `co_ready(ms)` | waits until tasks can go on that wait for connections and the like, and gives what they were made with |
+| `error_taken(error)` | stands at the start of every `except` that a program writes |
 
 Every program also has three names that it did not make:
 

@@ -1741,11 +1741,12 @@ export const BUILTINS: readonly BuiltinDoc[] = [
     b({
         name: 'co_value',
         category: 'Coroutines',
-        signatures: ['co_value(c)'],
+        signatures: ['co_value(c)', 'co_value(c, more)'],
         params: [
-            { name: 'c', doc: 'What co_make() gave.' }
+            { name: 'c', doc: 'What co_make() gave.' },
+            { name: 'more', doc: 'A text that is put behind that of the error, if there is one.' }
         ],
-        minArgs: 1, maxArgs: 1,
+        minArgs: 1, maxArgs: 2,
         summary: 'What a coroutine handed out when it stood still, or what its proc returned.',
         details: NOT_PROMISED,
         returns: 'That value.',
@@ -1785,6 +1786,22 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         raises: ['RuntimeError: not in a task, or in a proc that C or the runtime has called.'],
         example: 'alloc t := co_make(proc() { emit co_wait(1) }, "owner")\nco_run(t)\nco_run(t, "again") # → again',
         see: ['co_make', 'co_rest']
+    }),
+    b({
+        name: 'co_ready',
+        category: 'Coroutines',
+        signatures: ['co_ready(ms)'],
+        params: [
+            { name: 'ms', doc: 'How long to wait at most; below 0 there is no limit.' }
+        ],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Waits until a task can go on that stands still in tcp_read() or another builtin that waits.',
+        details: NOT_PROMISED,
+        returns: 'The owners of those that can go on, or none when no task waits for anything and there is no limit.',
+        returnType: 'any',
+        raises: ['RuntimeError: called in a task.'],
+        example: 'alloc t := co_make(proc() { sleep_ms(5) }, "the task")\nco_run(t)\nemit co_ready(0) # → []',
+        see: ['co_wait', 'co_run']
     }),
     b({
         name: 'fork',

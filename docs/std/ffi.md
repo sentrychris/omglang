@@ -52,12 +52,12 @@ the interpreter and through C on 64-bit systems, and not in JavaScript.
 | [`Callback`](#callback) | A proc that C can call, at the address `ptr`: what `ffi.callback` gives. |
 | [`Callback.free`](#callbackfree) | C may not call it any more. |
 | [`open`](#open) | Load a library: a name that the system finds, or a path. |
-| [`buffer`](#buffer) | Memory of so many bytes, all zero. |
+| [`buffer`](#buffer-1) | Memory of so many bytes, all zero. |
 | [`from_bytes`](#from_bytes) | Memory with these bytes in it. |
 | [`from_cstr`](#from_cstr) | Memory with a text in it as C has them, with a zero byte at its end. |
 | [`from_wstr`](#from_wstr) | Memory with a text in it as functions of Windows want them whose names end with `W`. |
 | [`struct_def`](#struct_def) | A `struct`, from a list of its fields in their order: `[name, kind]`, or `[name, kind, count]` for an array. |
-| [`callback`](#callback) | A proc for a function that wants the address of one. |
+| [`callback`](#callback-1) | A proc for a function that wants the address of one. |
 | [`is_windows`](#is_windows) | Is this Windows? |
 | [`libc`](#libc) | The C library of the system: `msvcrt.dll` on Windows, and what every program is linked with elsewhere. |
 
