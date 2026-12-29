@@ -985,7 +985,9 @@ function omg_compare(x, y) {
     const a = x instanceof OmgFloat ? x.v : x;
     const b = y instanceof OmgFloat ? y.v : y;
     if (omg_is_int(a) && omg_is_int(b)) return a < b ? -1 : a > b ? 1 : a == b ? 0 : NaN;
-    omg_panic('TypeError', _omg_a_kind(x) + ' and ' + _omg_a_kind(y) + ' have no order');
+    // `a < b < c` compares what `a < b` gives with `c`.
+    const chain = typeof x === 'boolean' && omg_is_int(b) ? ': a < b < c is written a < b and b < c' : '';
+    omg_panic('TypeError', _omg_a_kind(x) + ' and ' + _omg_a_kind(y) + ' have no order' + chain);
 }
 
 function omg_lt(a, b) {
