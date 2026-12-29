@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Random VP9 films that use all of the format (profile 0).
+"""Random VP9 films that use all of the format (profiles 0 and 2).
 
-    python3 make.py FOLDER SEED HOW_MANY [LARGEST SIDE]
+    python3 make.py FOLDER SEED HOW_MANY [LARGEST SIDE] [BITS]
 
-writes IVF files. Every bit of the two heads of a picture is chosen here. The
+writes IVF files, whose samples have 8, 10 or 12 bits. Every bit of the two heads of a picture is chosen here. The
 blocks are random bytes: whatever the bytes are, they mean something, and the
 chances in the heads say how often each thing comes. So one film has all sizes of
 blocks, all kinds of guesses, vectors far outside of the picture, pictures of
@@ -116,7 +116,8 @@ def chance(p):
 
 
 class Film:
-    def __init__(self, largest):
+    def __init__(self, largest, bits=8):
+        self.bits = bits
         self.wide = chance(0.1)                     # enough for two columns of tiles, and a few four
         self.largest = largest
         self.sets = [None] * 4                      # sets of chances, None where a decoder learned them
@@ -142,7 +143,7 @@ class Film:
     def picture(self, key, shown):
         e = BitWriter()
         e.bits(2, 2)
-        e.bits(2, 0)
+        e.bits(2, 0 if self.bits == 8 else 1)       # the profile, its lower bit first
         have = [i for i in range(8) if self.kept[i]]
         if shown and have and chance(0.04):
             e.flag(1)
@@ -155,8 +156,7 @@ class Film:
         alone, reset = key, 0
         if key:
             e.bits(24, 0x498342)
-            e.bits(3, R.randrange(7))
-            e.flag(chance(0.3))
+            self.write_colours(e)
             renew = 255
             if chance(0.3):
                 self.size = self.some_size()
@@ -170,6 +170,8 @@ class Film:
             renew = R.choice([0, 1, 1, 1 << R.randrange(8), R.randrange(256)])
             if alone:
                 e.bits(24, 0x498342)
+                if self.bits > 8:
+                    self.write_colours(e)
                 e.bits(8, renew)
                 if chance(0.05 if self.calm else 0.3):
                     self.size = self.some_size()
@@ -280,6 +282,12 @@ class Film:
                 part = bytes([R.randrange(128)]) + R.randbytes(50 + 9000 * high * ((squares >> across) + 1))
                 out += part if last else struct.pack(">I", len(part)) + part
         return out
+
+    def write_colours(self, e):
+        if self.bits > 8:
+            e.flag(self.bits == 12)
+        e.bits(3, R.randrange(7))
+        e.flag(chance(0.3))
 
     def write_size(self, e):
         e.bits(16, self.size[0] - 1)
@@ -420,8 +428,8 @@ def packet(pictures):
     return b"".join(pictures) + mark + b"".join(struct.pack("<I", len(p))[:wide] for p in pictures) + mark
 
 
-def film(largest, many):
-    f = Film(largest)
+def film(largest, many, bits):
+    f = Film(largest, bits)
     packets = []
     for i in range(many):
         pictures = []
@@ -439,11 +447,12 @@ def film(largest, many):
 def main():
     folder, seed, many = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
     largest = int(sys.argv[4]) if len(sys.argv) > 4 else 100
+    bits = int(sys.argv[5]) if len(sys.argv) > 5 else 8
     os.makedirs(folder, exist_ok=True)
     for i in range(many):
         R.seed(seed * 1000003 + i)
         with open(os.path.join(folder, f"{seed}-{i}.ivf"), "wb") as f:
-            f.write(film(largest, R.randint(3, 10)))
+            f.write(film(largest, R.randint(3, 10), bits))
 
 
 if __name__ == "__main__":
