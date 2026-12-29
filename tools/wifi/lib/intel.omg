@@ -62,8 +62,8 @@
 # its own: ../firmware/README.md. They do much by themselves. They look for networks on all
 # channels, also while we are in one, they know what is allowed in which country, and they send
 # a frame again until it has arrived. The driver tells them what to do with orders, in one queue
-# in the memory of the computer, and gives them frames in another. They could also do the
-# ciphers, but here station.omg does those, as for any other chip.
+# in the memory of the computer, and gives them frames in another. They do the cipher too, once
+# station.omg has given them the keys: until then, and while keys change, it does that itself.
 #
 # One real card has been tried, a 9461 (../README.md). All else was tried with one that is
 # imitated (tests/fixtures/wifi/intel_chip.omg), which Linux's own driver takes for a real one.
@@ -198,6 +198,7 @@ alloc O_REGIONS := [4, 0x05]
 alloc O_RECEIVER := [5, 0x08]
 alloc O_RATES := [5, 0x0F]
 alloc O_HEAP := [5, 0x16]
+alloc O_KEY := [5, 0x18]
 alloc O_QUEUE := [5, 0x17]
 alloc O_READ := [12, 0x00]
 alloc O_ABOUT := [12, 0x02]
@@ -346,8 +347,12 @@ class Radio {
         self.net := none
         self.place := none              # our place in a network
         self.able := none               # what it can do with 802.11n and 802.11ac (frames.says)
-        self.less := 0                  # whoever has made us wants to do without the second (1),
-                                        # or without both (2)
+        self.locks := false             # whether it can do the cipher
+        self.keys := {}                 # and the keys that it has for that, with what they are for,
+        self.given := {}                # or has had since we are in this network
+        self.to_lock := 0               # frames that it has still to lock and send
+        self.without := [false, false, false]   # what whoever has made us does not want: that it
+                                        # does the cipher, 802.11ac, and 802.11n at all
         self.limits := none             # how strongly it may send in this computer (limits.omg)
         self.works := false             # whether it is ready for that
         self.queue := none
@@ -687,9 +692,10 @@ class Radio {
         self.sorts := bytes.read_u32_le(b, 8)
         self.asks := b[20] != 0
         # 65535 bytes at once, with 4 us between two frames of them.
-        if self.sorts & 4 != 0 and self.less < 2 {
-            self.able := {wide: [], four: [], high: self.sorts & 8 != 0 and self.less == 0 ? 0x3FF : 0, code: true, heap: 3, gap: 5}
+        if self.sorts & 4 != 0 and not self.without[2] {
+            self.able := {wide: [], four: [], high: self.sorts & 8 != 0 and not self.without[1] ? 0x3FF : 0, code: true, heap: 3, gap: 5}
         }
+        self.locks := not self.without[0]
         # Until it knows the country it uses no more than two channels.
         self._allowed(b, 24, self.asks ? 0 : 8)
         self.address := self._own_address()
@@ -1019,6 +1025,7 @@ class Radio {
         if net == none { return none }
         self.net := net
         self.beacon := none
+        self.given := {}
         alloc p := {net: net, channel: net.channel, side: 0, wide: 0, inside: false, id: 0, fast: none}
         self._call(proc() {
             self.place := p
@@ -1172,6 +1179,35 @@ class Radio {
             })
         })
     }
+    # The cipher. The key with the number `which` is for: 0 the access point and us, 1 the same and
+    # also frames about the connection, 2 everybody, 3 proofs. What the card locks with it has
+    # numbers from `first` on. Without `b` it is to forget that key.
+    proc key(which, sort, b, first, then) {
+        if then == none { then := proc(there) { return none } }
+        return self._call(proc() {
+            alloc p := self.place
+            if p == none or not p.inside or b == none and not has_key(self.keys, f"{which}") { return then(false) }
+            if b == none {
+                # Not before everything has gone that is to be locked with it.
+                if sort < 2 { self._until(proc() { return self.to_lock == 0 and length(self.early) == 0 }, QUIET, proc() { return none }) }
+                return self._call(proc() { return self._forget(which) })
+            }
+            # It has room for one key for proofs. The station looks at those itself as well, so
+            # nothing is lost with the old one.
+            if sort == 3 { for k in dict_keys(self.keys) { if self.keys[k] == 0x62 { self._forget(int(k)) } } }
+            alloc about := [2, 0x22, 0x42, 0x62][sort]
+            self.keys[f"{which}"] := about
+            self.given[f"{which}"] := true
+            return self._order(O_KEY, bytes.u32_le(ADD) + bytes.u32_le(1) + bytes.u32_le(which) + bytes.u32_le(about) + b + bytes_repeat(0, 40) + bytes.u64_le(first), proc(_) { return then(true) })
+        })
+    }
+    proc _forget(which) {
+        if not has_key(self.keys, f"{which}") { return none }
+        alloc about := self.keys[f"{which}"]
+        dict_delete(self.keys, f"{which}")
+        return self._order(O_KEY, bytes.u32_le(REMOVE) + bytes.u32_le(1) + bytes.u32_le(which) + bytes.u32_le(about) + bytes_repeat(0, 64), none)
+    }
+
     proc _no_heap(sort) {
         self.heaps := [s for s in self.heaps if s != sort]
         return self._order(O_HEAP, bytes.u32_le(2) + bytes.u32_le(1) + bytes.u32_le(sort) + bytes_repeat(0, 4), none)
@@ -1180,7 +1216,7 @@ class Radio {
     proc _send_early() {
         alloc all := self.early
         self.early := []
-        for f in all { self._put(f[0], f[1], f[2]) }
+        for f in all { self._put(f[0], f[1], f[2], f[3]) }
         return none
     }
 
@@ -1208,6 +1244,7 @@ class Radio {
                 if self.saves > 0 { self._sleeps(p) }
                 self._member(p, CHANGE)
             }
+            for which in dict_keys(self.keys) { self._forget(int(which)) }
             if self.stays { self._order(O_STAY, bytes.u32_le(0) + bytes.u32_le(REMOVE) + bytes_repeat(0, 16), none) }
             for sort in many ? [0, ALL_SORTS] : [ALL_SORTS] { self._order(O_QUEUE, bytes.u32_le(1) + bytes.u32_le(1) + bytes.u32_le(sort) + bytes_repeat(0, 24), none) }
             self._order(O_STATION_GONE, bytes.u32_le(0), none)
@@ -1302,17 +1339,19 @@ class Radio {
 
     # --- frames that go out ---------------------------------------------------------
 
-    proc send(f, rate, then) {
+    proc send(f, rate, then, locks := false) {
         if then == none { then := proc(there) { return none } }
         if self.over { return then(false) }
         if self.net == none or length(f) > LONGEST {
             self._call(proc() { return then(false) })
             return none
         }
-        if self.queue == none or self.settling or length(self.early) > 0 { return append(self.early, [f, rate, then]) }
-        return self._put(f, rate, then)
+        if self.queue == none or self.settling or length(self.early) > 0 { return append(self.early, [f, rate, then, locks]) }
+        return self._put(f, rate, then, locks)
     }
-    proc _put(f, rate, then) {
+    proc _put(f, rate, then, locks) {
+        # Rather not at all than as anybody can read it.
+        if locks and not has_key(self.keys, "0") { return then(false) }
         alloc head := frames.header(f)
         alloc q := self.queue
         # Ordinary traffic goes the fast way. There the number of a frame has to be that of its
@@ -1332,8 +1371,9 @@ class Radio {
         bytes.write_u16_le(b, 2, q.id << 8 | at)
         bytes.write_u16_le(b, 4, length(f))
         bytes.write_u16_le(b, 6, head // 2 << 8 | (gap > 0 ? 0x2000 : 0))
-        # Without a key of its own, and at the rate that we say, or that it finds best.
-        bytes.write_u32_le(b, 8, rate == none ? 2 : 3)
+        # At the rate that we say, or that it finds best, and locked by it or not: then it puts the
+        # number behind the header, and the proof at the end.
+        bytes.write_u32_le(b, 8, (rate == none ? 0 : 1) | (locks ? 0 : 2))
         if rate != none { bytes.write_u32_le(b, 20, 1 << 14 + self.antenna | (rate < 4 ? rate : 0x100 | rate - 4)) }
         b := gap == 0 ? b + f : b + f[:head] + bytes_repeat(0, gap) + f[head:]
         alloc sizes := [20, 4 + head + gap]
@@ -1342,7 +1382,11 @@ class Radio {
         self._describe(q.frames + 256 * at, q.says + PIECE * at, sizes)
         # How many words the frame has, and how many times 64 bytes describe it, less one.
         self.card.put(q.counts + 2 * at, bytes.u16_le((length(f) + 3) // 4 | (2 + 10 * length(sizes) + 63) // 64 - 1 << 12))
-        q.waits[f"{at}"] := then
+        if locks { self.to_lock += 1 }
+        q.waits[f"{at}"] := not locks ? then : proc(there) {
+            self.to_lock -= 1
+            return then(there)
+        }
         if q.out == 0 { q.moved := jobs.now() }
         q.out += 1
         self._watch(q)
@@ -1400,23 +1444,35 @@ class Radio {
         alloc n := bytes.read_u16_le(b, 0)
         # Damaged, or a part is missing.
         if b[12] & 3 != 3 or 48 + n > length(b) { return none }
-        alloc f := b[48:48 + n]
+        # Something can be left of the proof and of the sum behind the frame, which it has looked at.
+        alloc f := b[48:48 + n - (b[2] >> 4) * 2]
+        # Whether it has opened it, with a key that it has from us. It can have given that back
+        # since: what comes before its answer to that waits in the same list.
+        alloc opened := 0
+        alloc head := frames.header(f)
+        if head > 0 and b[13] & 7 == 2 and b[12] & 0x40 != 0 and f[1] & frames.PROTECTED != 0 and length(f) >= head + 8 {
+            if has_key(self.given, f[4] & 1 == 0 ? "0" : f"{f[head + 3] >> 6}") { opened := 1 }
+        }
         if b[3] & 0x20 != 0 {
-            alloc head := frames.header(f)
-            if head == 0 or n < head + 2 { return none }
+            # The gap comes after the number then.
+            if opened > 0 { head += 8 }
+            if head == 0 or length(f) < head + 2 { return none }
             f := f[:head] + f[head + 2:]
         }
         alloc strength := -100
         for v in [b[32], b[33]] { if v != 0 and -v > strength { strength := -v } }
-        # It takes apart what holds several, if nobody has locked it, and leaves the mark that
-        # says so. They have one number, so those after the first are not the same once again.
-        if b[3] & 0x40 != 0 and f[1] & frames.PROTECTED == 0 and f[0] & 0x8C == 0x88 and length(f) >= 26 {
+        # It takes apart what holds several, if it could read that, and leaves the mark that says
+        # so. They have one number, so those after the first are not the same once again.
+        if b[3] & 0x40 != 0 and (opened > 0 or f[1] & frames.PROTECTED == 0) and f[0] & 0x8C == 0x88 and length(f) >= 26 {
             f[24] := f[24] & 0x7F
-            if b[4] & 0x7F != 0 { f[1] := f[1] & ~frames.AGAIN }
+            if b[4] & 0x7F != 0 {
+                f[1] := f[1] & ~frames.AGAIN
+                if opened > 0 { opened += b[4] & 0x7F }
+            }
         }
         if f[0] & 0x0C == 8 and f[4:10] == self.address { self.hears_at := speed(bytes.read_u32_le(b, 28)) }
         if f[0] == frames.BEACON and self.place != none and f[10:16] == self.place.net.address { self._beacon(f, bytes.read_u32_le(b, 36), speed(bytes.read_u32_le(b, 28))) }
-        return self.on.heard(f, b[34], strength)
+        return self.on.heard(f, b[34], strength, opened)
     }
     # When the access point next sends what is for groups: it wants to know that.
     proc _beacon(f, at, pace) {
