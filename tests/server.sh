@@ -48,8 +48,12 @@ sv_same "what comes of them" tests/server/requests.expected "$OMG_NATIVE" tests/
 sv_same "the same, interpreted" tests/server/requests.expected "$OMG_NATIVE" --vm tests/server/requests.omg
 
 section "The web server: answers, files, packing"
-sv_same "what is answered" tests/server/answers.expected "$OMG_NATIVE" tests/server/answers.omg "$(sv_folder answers)"
-sv_same "the same, interpreted" tests/server/answers.expected "$OMG_NATIVE" --vm tests/server/answers.omg "$(sv_folder answers-vm)"
+if [ -z "$OMG_WINDOWS" ]; then
+    sv_same "what is answered" tests/server/answers.expected "$OMG_NATIVE" tests/server/answers.omg "$(sv_folder answers)"
+    sv_same "the same, interpreted" tests/server/answers.expected "$OMG_NATIVE" --vm tests/server/answers.omg "$(sv_folder answers-vm)"
+else
+    echo "  (skipped: it makes links, and files whose names Windows does not take)"
+fi
 
 section "The web server: connections, engines of TLS, stopping"
 sv_same "how they begin, wait and end" tests/server/running.expected "$OMG_NATIVE" tests/server/running.omg "$(sv_folder running)"
