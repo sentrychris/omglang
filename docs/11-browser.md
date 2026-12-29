@@ -1049,7 +1049,7 @@ In the place of a picture that cannot be had stand a small sign and its words
 boxes, piles by `z-index`; what has the same place in that goes by the
 order of the tree) and writes a display list: fill this rectangle, draw this
 run of text here, this picture there. `canvas.omg` carries the list out
-into one int per pixel and hands that to `window_draw`. Scrolling
+into the bytes of a picture and hands that to `window_draw`. Scrolling
 carries out the same list at another offset, with nothing laid out
 again, and entries above or below the window are passed over. That holds
 for boxes that scroll inside of the page too: the list says "from here on
