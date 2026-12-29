@@ -20,8 +20,8 @@ and so behaves like the x86-64 column. Two things differ:
 | Items of a list or byte list | what memory holds | what memory holds | 2,147,483,647 | 4,294,967,295 in a list |
 | Tail calls (`return f(...)`) | top-level and static-import procs outside `try` | yes | top-level and static-import procs outside `try` | only a proc that calls itself |
 | Sockets, pty | yes | yes | yes | no (raise) |
-| Window, sound | yes (when `omg` is x64-built) | yes | no (ValueError) | no (raise) |
-| Native C FFI (`ffi_*`) | full on Windows and macOS and where omg was built through C; on Linux `ffi_open` and `ffi_sym` raise ValueError | full; on Linux with the C library of the system | full (all 10 builtins on Windows, Linux, macOS; `-ldl` on POSIX), except that on Windows `ffi_callback` with fractions knows only the usual signatures, and 8 at once of each | no (ValueError) |
+| Window, sound | yes (when `omg` is x64-built) | yes | no (raise) | no (raise) |
+| Native C FFI (`ffi_*`) | full on Windows and macOS and where omg was built through C; on Linux `ffi_open` and `ffi_sym` raise | full; on Linux with the C library of the system | full (all 10 builtins on Windows, Linux, macOS; `-ldl` on POSIX), except that on Windows `ffi_callback` with fractions knows only the usual signatures, and 8 at once of each | no (raise) |
 
 More items than there is room for end a program with "out of memory" and
 exit code 1, which cannot be caught.
@@ -60,7 +60,7 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 ## Windows
 
-- `pty_*` and `terminal_settings` raise ValueError, and through C `fork` and `tcp_pair` as
+- `pty_*` and `terminal_settings` raise `Unsupported` of their group, and through C `fork` and `tcp_pair` as
   well. As machine code `fork` raises it after `ffi_open` or `ffi_alloc`. A copy has no
   locks of files, no window and no sound of the program's
   ([ADR 71](../adr/0071-copies-on-windows.md)).
@@ -73,7 +73,7 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 ## macOS
 
 - Windows and sound are not there: `window_open` and `audio_open` raise
-  ValueError.
+  SystemError.Unsupported.
 - `omg --build --debug` and `--steps` are for Linux and Windows, raw programs
   for Linux.
 - What browsers download has to be let through by hand
@@ -86,7 +86,7 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   expressible.
 - A wrong number of arguments for a proc of a module fails only when the
   line is reached (`omg --check` finds it without running).
-- `subprocess` of a program that cannot be started raises ValueError
+- `subprocess` of a program that cannot be started raises a ProcessError
   everywhere.
 - Module exports are value snapshots.
 
