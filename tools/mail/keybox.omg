@@ -1,0 +1,341 @@
+;;;omg
+
+# tools/mail/keybox.omg
+#
+# The windows about keys for signed and encrypted mails: the user's own ones, those of other people,
+# and the questions that have to be answered on the way. The vault (lib/vault.omg) does what is said
+# here, and only it sees the secrets.
+#
+#     keybox.unlock(win, vault, key, fn)          # asks for its password; fn() when it is open
+#     keybox.own(win, vault, {account, change})   # make one, bring one, put one away
+#     keybox.others(win, vault)
+#     keybox.take(win, vault, bytes, fn)          # a file with a key
+
+import "../apps/documents/signatures.omg" as signatures
+import "../lang/errors.omg" as errors
+import "../lang/say.omg" as say
+import "../lib/clock.omg" as clock
+import "../keys/ask.omg" as keys
+import "../ui/dialogs.omg" as dialogs
+import "../ui/ui.omg" as ui
+import "asking.omg" as asking
+import "lib/seals.omg" as seals
+import "lib/store.omg" as store
+import "std/path" as path
+import "std/str" as str
+
+alloc NOTHING := to_bytes([])
+alloc SHORT := 8                     # letters of a password
+alloc KINDS := [[say.of("Keys and certificates"), [".asc", ".gpg", ".pgp", ".key", ".p12", ".pfx", ".crt", ".cer", ".pem"]], [say.of("All files"), []]]
+
+# say: "that is not its password", "there is no key in this file", "it has no password"
+proc failed(win, a) { return ui.message(win, "That did not work", say.of(a.why), "error") }
+proc called(k) { return k.mails == [] ? k.name : k.name == "" ? k.mails[0] : f"{k.name} <{k.mails[0]}>" }
+proc day(sec) { return say.date(clock.local(sec * 1000), "long") }
+
+# --- passwords -----------------------------------------------------------------------------------
+
+# fn() when it is open, given_up() when nobody says the password.
+proc unlock(win, vault, key, fn, given_up := none) {
+    alloc s := asking.secret(win)
+    alloc kids := [ui.set(ui.paragraph(say.fill("The password of your key for {1}:", [called(key)])), {as_is: true}), s.field, s.all]
+    alloc state := {layer: none, over: false}
+    proc stop() {
+        if state.over { return none }
+        state.over := true
+        return given_up == none ? none : given_up()
+    }
+    proc shut() {
+        state.over := true
+        return win.take_layer(state.layer)
+    }
+    state.layer := ui.dialog(win, "Your key", ui.set(ui.Column(kids), {gap: 10, width: 400}), [["Cancel", stop, ""], ["Open", proc() {
+        vault.ask({"do": "unlock", print: key.print, password: s.field.text(), keeps: s.keeps.on}, NOTHING, proc(a, b) {
+            if state.over { return none }
+            if has_key(a, "why") {
+                if a.why == seals.LOCKED {
+                    s.field.set_bad("That is not the password.")
+                    return win.set_focus(s.field)
+                }
+                shut()
+                failed(win, a)
+                return given_up == none ? none : given_up()
+            }
+            shut()
+            return fn()
+        })
+        return false
+    }, "primary"]], stop)
+    return win.set_focus(s.field)
+}
+# Two fields for a new one.
+proc two_fields() {
+    alloc word := ui.set(ui.Field("Password", "", none), {secret: true, width: 320})
+    alloc again := ui.set(ui.Field("Password again", "", none), {secret: true, width: 320})
+    return {word: word, again: again, fits: proc() {
+        word.set_bad(length(word.text()) < SHORT ? "At least 8 characters, please." : "")
+        again.set_bad(again.text() != word.text() ? "The two are not the same." : "")
+        return word.bad == "" and again.bad == ""
+    }}
+}
+
+# --- one's own -----------------------------------------------------------------------------------
+
+# o: {account, change: proc(account), done: proc()}: `account` is the one that keys are for.
+proc own(win, vault, o) {
+    return vault.ask({"do": "own"}, NOTHING, proc(a, b) { return has_key(a, "why") ? failed(win, a) : own_of(win, vault, o, a.own) })
+}
+proc own_of(win, vault, o, list) {
+    alloc state := {layer: none, at: 0}
+    # those for this address first
+    list := [*[k for k in list if seals.is_his(k, o.account.address)], *[k for k in list if not seals.is_his(k, o.account.address)]]
+    proc again() { return own(win, vault, o) }
+    proc leave(fn) {
+        return proc() {
+            win.take_layer(state.layer)
+            return fn()
+        }
+    }
+    alloc about := ui.set(ui.paragraph(""), {as_is: true, width: 440, color: "muted"})
+    alloc number := ui.set(ui.paragraph(""), {as_is: true, width: 440, name: say.of("Number")})
+    proc tell() {
+        if list == [] { return none }
+        alloc k := list[state.at]
+        about.set_text(what_it_is(k))
+        return number.set_text(say.about(say.of("Number"), signatures.number(k.print)))
+    }
+    alloc choice := ui.set(ui.Choice("Your keys", [called(k) for k in list], 0, proc(at) {
+        state.at := at
+        return tell()
+    }), {width: 440})
+    tell()
+    alloc some := list != []
+    alloc rows := ui.set(ui.Flow([
+        ui.set(ui.Button("Make one…", leave(proc() { return make(win, vault, o.account, again) })), {primary: not some}),
+        ui.Button("From a file…", leave(proc() { return from_file(win, vault, again) }))
+    ]), {gap: 6, width: 440})
+    alloc parts := []
+    if some {
+        for b in [
+            ui.Button("Save it for others…", proc() { return save_public(win, vault, list[state.at]) }), ui.Button("Save a copy…", leave(proc() { return copy(win, vault, list[state.at], again) })),
+            ui.Button("Remove…", leave(proc() { return remove(win, vault, list[state.at], again) }))
+        ] { rows.add(b) }
+        parts := [choice, about, number, ui.set(ui.paragraph("Others can compare this number with the one that they see in a mail that you have signed. Your key goes along with every mail that you send, so that they can write back encrypted."), {width: 440, color: "muted"}), rows]
+        alloc a := o.account
+        alloc signs := ui.Check("Sign all mails", a.sign, none)
+        alloc locks := ui.Check("Encrypt whenever there is a key of everybody who gets the mail", a.locks, none)
+        for box in [signs, locks] { box.fn := proc(on) { return o.change({**a, sign: signs.on, locks: locks.on}) } }
+        parts := [*parts, ui.Line(), ui.set(ui.paragraph(say.fill("When you write from {1}:", [a.address])), {as_is: true, width: 440}), signs, locks]
+    } else {
+        parts := [ui.set(ui.paragraph("With a key of your own, others can see that a mail comes from you and that nobody has changed it, and they can write to you so that only you can read it. You can make one here, or bring one from another computer or from an authority."), {width: 440}), rows]
+    }
+    state.layer := ui.dialog(win, "Your keys", ui.set(ui.Column(parts), {gap: 10, width: 440}), [["Close", none, some ? "primary" : ""]], none)
+    return none
+}
+proc what_it_is(k) {
+    # say: "Certificate (S/MIME)", "Key of OpenPGP"
+    alloc out := [k.how == "smime" ? k.by == "" ? say.of("A certificate (S/MIME) that nobody vouches for.") : say.fill("A certificate (S/MIME). {1} vouches for it.", [k.by]) : say.of("A key of OpenPGP.")]
+    match k.state {
+        case "over" { append(out, say.fill("It was valid until {1}: with it you can only read old mails.", [day(k.until)])) }
+        case "gone" { append(out, say.of("It was taken back: with it you can only read old mails.")) }
+        case "early" { append(out, say.fill("It is valid from {1}.", [day(k.since)])) }
+        else { append(out, k.until == 0 ? say.fill("It was made on {1}.", [day(k.since)]) : say.fill("It is valid from {1} to {2}.", [day(k.since), day(k.until)])) }
+    }
+    if k.state == "" and not k.reads { append(out, say.of("Mails can be signed with it, but not encrypted.")) }
+    if length(k.mails) > 1 { append(out, say.about(say.of("Mail"), list_join(k.mails, ", "))) }
+    return say.together(out)
+}
+
+# A new key. With a keyring nobody has to think of a password.
+proc make(win, vault, account, then) {
+    alloc name := ui.set(ui.Field("Your name", account.name, none), {width: 340})
+    alloc kept := keys.state() == "open"
+    alloc two := two_fields()
+    alloc kids := [ui.labelled(name), ui.set(ui.paragraph(say.about(say.of("Mail address"), account.address)), {as_is: true})]
+    if kept {
+        append(kids, ui.set(ui.paragraph("The key is locked, and the keyring opens it, which has the password that you log in with. Save a copy of it afterwards: without the key nobody can read the mails again that were encrypted for you, not even you."), {width: 380, color: "muted"}))
+    } else {
+        kids := [*kids, ui.labelled(two.word), ui.labelled(two.again), ui.set(ui.paragraph("Without this password nobody can read the mails again that were encrypted for you, not even you. Nobody can give it back to you."), {width: 380, color: "muted"})]
+    }
+    alloc state := {layer: none, busy: false}
+    state.layer := ui.dialog(win, "Make a key", ui.set(ui.Column(kids), {gap: 10, width: 380}), [["Cancel", none, ""], ["Make it", proc() {
+        if state.busy { return false }
+        name.set_bad(str.trim(name.text()) == "" ? "A key needs a name." : "")
+        if name.bad != "" or not kept and not two.fits() { return false }
+        state.busy := true
+        vault.ask({"do": "make", name: str.trim(name.text()), mail: account.address, password: kept ? "" : two.word.text(), keeps: false}, NOTHING, proc(a, b) {
+            win.take_layer(state.layer)
+            return has_key(a, "why") ? failed(win, a) : then()
+        })
+        return false
+    }, "primary"]], none)
+    return win.set_focus(name.text() == "" or kept ? name : two.word)
+}
+
+# Is this file of a mail one with keys? What stands between dashes can also be a signature or a text.
+proc is_key(name, kind, b) {
+    if kind in ["application/pgp-keys", "application/x-pkcs12", "application/x-x509-ca-cert", "application/x-x509-user-cert", "application/pkix-cert"] { return true }
+    alloc end := str.to_lower(name[str.last_index_of(name, ".") + 1:])
+    if end in ["p12", "pfx", "crt", "cer"] { return true }
+    if not end in ["asc", "gpg", "pgp", "pem", "key"] or length(b) > 1_000_000 { return false }
+    alloc text := bytes_to_string(to_bytes([c < 128 ? c : 63 for c in b]))
+    return str.contains(text, " KEY BLOCK-----") or str.contains(text, "-----BEGIN CERTIFICATE-----")
+}
+proc from_file(win, vault, then) {
+    return ui.open_file(win, {title: say.of("A file with a key"), folder: env_get("HOME") ?? current_dir, kinds: KINDS}, proc(p) {
+        alloc b := none
+        try { b := store.whole(p) } except e { return ui.message(win, "The file cannot be read", errors.sentence(e), "error") }
+        return take(win, vault, b, then)
+    })
+}
+proc take(win, vault, b, then) { return take_with(win, vault, b, "", "", false, then) }
+# Without a password first: keys of others have none.
+proc take_with(win, vault, b, password, new, keeps, then) {
+    return vault.ask({"do": "take", password: password, new: new, keeps: keeps}, b, proc(a, back) {
+        if has_key(a, "people") { return theirs(win, vault, a.people, b, then) }
+        if has_key(a, "one") { return then() }
+        if a.why == seals.BARE { return new_password(win, vault, b, then) }
+        if a.why == seals.LOCKED { return its_password(win, vault, b, password != "", then) }
+        return failed(win, a)
+    })
+}
+proc its_password(win, vault, b, wrong, then) {
+    alloc s := asking.secret(win)
+    if wrong { s.field.set_bad("That is not the password.") }
+    ui.dialog(win, "Your key", ui.set(ui.Column([ui.set(ui.paragraph("This file has a secret key in it, which is locked with a password."), {width: 380}), s.field, s.all]), {gap: 10, width: 400}), [["Cancel", none, ""], ["Take it", proc() {
+        if s.field.text() == "" {
+            s.field.set_bad("The password is missing")
+            return false
+        }
+        take_with(win, vault, b, s.field.text(), "", s.keeps.on, then)
+        return true
+    }, "primary"]], none)
+    return win.set_focus(s.field)
+}
+proc new_password(win, vault, b, then) {
+    alloc two := two_fields()
+    ui.dialog(win, "Your key", ui.set(ui.Column([ui.set(ui.paragraph("The secret key in this file has no password. Give it one, so that nobody can use it who gets at the file."), {width: 380}), ui.labelled(two.word), ui.labelled(two.again)]), {gap: 10, width: 400}), [["Cancel", none, ""], ["Take it", proc() {
+        if not two.fits() { return false }
+        take_with(win, vault, b, "", two.word.text(), false, then)
+        return true
+    }, "primary"]], none)
+    return win.set_focus(two.word)
+}
+
+proc save(win, name, title, b) {
+    return ui.save_file(win, {title: title, folder: env_get("HOME") ?? current_dir, name: name, kinds: KINDS}, proc(to) {
+        try { store.save(to, b) } except e { ui.message(win, "The file could not be saved", errors.sentence(e), "error") }
+        return none
+    })
+}
+proc save_public(win, vault, k) {
+    return vault.ask({"do": "public", print: k.print}, NOTHING, proc(a, b) {
+        return has_key(a, "why") ? failed(win, a) : save(win, (k.mails == [] ? "key" : k.mails[0]) + (k.how == "pgp" ? ".asc" : ".crt"), "Save it for others", b)
+    })
+}
+# With its secret, for another computer or a drawer.
+proc copy(win, vault, k, then) {
+    alloc two := two_fields()
+    alloc state := {layer: none}
+    alloc says := ui.set(ui.paragraph("The file has your secret in it. Whoever has the file and this password can read your mails and sign in your name."), {width: 380})
+    state.layer := ui.dialog(win, "Save a copy of your key", ui.set(ui.Column([says, ui.labelled(two.word), ui.labelled(two.again)]), {gap: 10, width: 400}), [["Cancel", none, ""], ["Save…", proc() {
+        if not two.fits() { return false }
+        proc go() {
+            return vault.ask({"do": "copy", print: k.print, password: two.word.text()}, NOTHING, proc(a, b) {
+                if has_key(a, "why") { return a.why == "locked" ? unlock(win, vault, k, go) : failed(win, a) }
+                return save(win, (k.mails == [] ? "key" : k.mails[0]) + (k.how == "pgp" ? "-secret.asc" : ".p12"), "Save a copy of your key", b)
+            })
+        }
+        go()
+        return true
+    }, "primary"]], none)
+    return win.set_focus(two.word)
+}
+proc remove(win, vault, k, then) {
+    return ui.confirm(win, "Remove this key?", say.fill("Mails that were encrypted for {1} with it can never be read again on this computer. Only do that when you have a copy of it, or when you never need those mails again.", [called(k)]), "Remove", true, proc() {
+        return vault.ask({"do": "drop", print: k.print}, NOTHING, proc(a, b) { return has_key(a, "why") ? failed(win, a) : then() })
+    })
+}
+
+# --- those of others ------------------------------------------------------------------------------
+
+# k: {address, name, how, print}. The user has asked the other one.
+proc compare(win, k, fn) {
+    alloc says := ui.set(ui.paragraph(say.fill("Anybody can make a key with the name {1}. Ask them for the number of theirs, by telephone for example, and compare it with this one:", [k.name == "" ? k.address : k.name])), {as_is: true, width: 420})
+    alloc number := ui.set(ui.paragraph(signatures.number(k.print)), {as_is: true, width: 420, name: say.of("Number"), kind: "strong"})
+    return ui.dialog(win, "Is this their key?", ui.set(ui.Column([says, number]), {gap: 12}), [["Cancel", none, ""], ["It is the same", proc() {
+        fn()
+        return true
+    }, "primary"]], none)
+}
+# Keys that somebody has sent as a file.
+proc theirs(win, vault, people, b, then) {
+    alloc list := []
+    for k in people { for x in k.mails { append(list, {**k, address: str.to_lower(x)}) } }
+    if list == [] { return ui.message(win, "This key has no mail address", "So nobody can say whose mails it is for.", "info") }
+    alloc says := list_join([f"{k.name == "" ? k.address : f"{k.name} <{k.address}>"}\n{signatures.number(k.print)}" for k in list[:10]], "\n\n")
+    return ui.dialog(win, say.many(length(list), "Take this key?", "Take these keys?", []), ui.set(ui.Column([
+        ui.set(ui.paragraph(says), {as_is: true, width: 420}), ui.set(ui.paragraph("Mails to this address can be encrypted with it then. A key that came from there before is replaced."), {width: 420, color: "muted"})
+    ]), {gap: 12}), [["Cancel", none, ""], ["Take it", proc() {
+        alloc left := {n: length(list)}
+        for k in list {
+            vault.ask({"do": "keep", address: k.address, how: k.how}, b, proc(a, back) {
+                left.n -= 1
+                if has_key(a, "why") { return failed(win, a) }
+                return left.n == 0 ? then() : none
+            })
+        }
+        return true
+    }, "primary"]], none)
+}
+
+# say these
+alloc STATES := {over: "not valid any more", gone: "taken back by its owner", early: "not valid yet", other: "cannot be used here"}
+
+proc others(win, vault) {
+    return vault.ask({"do": "known"}, NOTHING, proc(a, b) { return has_key(a, "why") ? failed(win, a) : others_of(win, vault, a.known) })
+}
+proc others_of(win, vault, all) {
+    alloc state := {layer: none}
+    proc again() { return others(win, vault) }
+    proc leave(fn) {
+        return proc() {
+            win.take_layer(state.layer)
+            return fn()
+        }
+    }
+    proc told(k) {
+        # say: "compared", "since {1}"
+        alloc what := k.state != "" ? say.of(STATES[k.state]) : k.other != none ? say.of("another one came since then") : k.sure ? say.of("compared") : say.fill("since {1}", [day(k.since)])
+        return {text: k.name == "" or k.name == k.address ? k.address : f"{k.name} <{k.address}>", note: f"{k.how == "smime" ? "S/MIME" : "OpenPGP"}, {what}", icon: k.other != none or k.state != "" ? "warning" : k.sure ? "check" : "lock"}
+    }
+    alloc list := ui.set(ui.List("Keys of others", [told(k) for k in all], none), {rows_high: 9, width: 520})
+    alloc about := ui.set(ui.paragraph(""), {as_is: true, width: 520, name: say.of("Number"), color: "muted"})
+    proc one() { return list.at >= 0 and list.at < length(all) ? all[list.at] : none }
+    proc ask(what) { return vault.ask(what, NOTHING, proc(a, b) { return has_key(a, "why") ? failed(win, a) : again() }) }
+    alloc compares := ui.Button("Compare the number…", leave(proc() {
+        alloc k := one()
+        return compare(win, k, proc() { return ask({"do": "confirm", address: k.address, how: k.how, print: k.print, yes: true}) })
+    }))
+    alloc changes := ui.Button("Take the new key…", leave(proc() {
+        alloc k := one()
+        return compare(win, {**k, print: k.other.print, name: k.other.name}, proc() { return ask({"do": "change", address: k.address, how: k.how}) })
+    }))
+    alloc drops := ui.Button("Remove", leave(proc() {
+        alloc k := one()
+        return ask({"do": "forget", address: k.address, how: k.how, print: k.print})
+    }))
+    proc fit() {
+        alloc k := one()
+        for b in [compares, drops] { b.enable(k != none) }
+        changes.show(k != none and k.other != none)
+        return about.set_text(k == none ? "" : say.about(say.of("Number"), signatures.number(k.print)))
+    }
+    list.fn := proc(l) { return fit() }
+    list.set_at(all == [] ? -1 : 0)
+    fit()
+    alloc rows := ui.set(ui.Flow([ui.Button("From a file…", leave(proc() { return from_file(win, vault, again) })), compares, changes, drops]), {gap: 6, width: 520})
+    alloc says := ui.set(ui.paragraph("Keys are kept here when they come with a mail. When another one comes from the same address later, you are told."), {width: 520, color: "muted"})
+    state.layer := ui.dialog(win, "Keys of others", ui.set(ui.Column(all == [] ? [ui.paragraph("There is none yet."), says, rows] : [says, list, about, rows]), {gap: 10, width: 520}), [["Close", none, "primary"]], none)
+    return win.set_focus(all == [] ? none : list)
+}
