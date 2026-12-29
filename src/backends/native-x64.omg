@@ -1636,7 +1636,6 @@ alloc gen_f64s := {}           # IEEE-754 bits -> data offset of the 8-byte doub
 alloc gen_syms := {}           # name -> [base, disp] or ["label", label]
 alloc gen_os := "linux"
 alloc gen_symtab := []         # code offset, name, ... for every proc emitted
-alloc gen_names := true        # do they go into the file? Not when it only runs once
 alloc gen_raw := false         # is the program itself in raw mode?
 alloc gen_lines := []          # debug information in raw mode: flat, code offset, file, line
 alloc gen_procs := []          # debug information: [name, code offset, variables, file, line]
@@ -12497,9 +12496,16 @@ alloc ELF_BASE := 0
 # addresses into the five words of __sym("libraries") before the first
 # instruction runs; in every other program they stay 0. Nothing else is
 # taken from the C library, and all other programs stay static.
+alloc ELF_TABLES := [6, 3, 2]       # PT_PHDR, from which the linker learns where the program is, PT_INTERP and PT_DYNAMIC
 alloc ELF_LIBC := ["dlopen", "dlsym", "dlclose", "dlerror", "exit"]
 alloc elf_libraries := false       # is it such a program?
 alloc elf_linker := "/lib64/ld-linux-x86-64.so.2"
+
+# omg itself needs none of it, but a program that it interprets or profiles may.
+# So the same tables are in its file, marked as unused: Linux starts it alone,
+# without the linker. with_libraries() marks them as used.
+alloc elf_sleeping := false
+alloc ELF_LINKER_ROOM := 64
 
 # Does this program (parsed bytecode) load shared libraries?
 proc uses_libraries(program: List): Bool {
@@ -12523,6 +12529,7 @@ proc set_linker(path: String?) {
 proc elf_dynamic(at: Int, slots: Int): List {
     alloc out := string_bytes(elf_linker)
     append(out, 0)
+    if elf_sleeping { img_pad(out, ELF_LINKER_ROOM) }
     alloc names := to_bytes([0])
     # In a C library since 2021 the second is empty. In musl's both names
     # mean the linker itself, which is the whole library there.
@@ -12584,6 +12591,26 @@ proc elf_dynamic(at: Int, slots: Int): List {
     return [out, table_at, parts]
 }
 
+# The number of four bytes at `at`. No place in our files is further away.
+proc elf_number(image: [Int], at: Int): Int {
+    return image[at] | image[at + 1] << 8 | image[at + 2] << 16 | image[at + 3] << 24
+}
+
+# Of the file of omg itself, `image`, make one that the dynamic linker at the path
+# `linker` starts, so that ffi_open works in it. False if it is no such file.
+proc with_libraries(image: [Int], linker: String): Bool {
+    alloc path := string_bytes(linker)
+    if length(image) < 416 or image[0:4] != [127, 69, 76, 70] or image[56] != 6 or length(path) >= ELF_LINKER_ROOM { return false }
+    for i in 0..3 {
+        if image[64 + i * 56:68 + i * 56] != [0, 0, 0, 0] { return false }
+    }
+    alloc at := elf_number(image, 64 + 56 + 8)
+    if elf_number(image, 64 + 56 + 32) != ELF_LINKER_ROOM or at + ELF_LINKER_ROOM > length(image) { return false }
+    for i in 0..3 { image[64 + i * 56] := ELF_TABLES[i] }
+    for i in 0..ELF_LINKER_ROOM { image[at + i] := i < length(path) ? path[i] : 0 }
+    return true
+}
+
 # `kind` is 3 (ET_DYN) for a program that can be loaded anywhere, 2 (ET_EXEC)
 # for what has its place, a kernel.
 proc elf_header(entry: Int, segments: Int, kind: Int): [Int] {
@@ -12621,7 +12648,9 @@ proc elf_image(entry_label: Int): [Int] {
     alloc code_len := length(x_code)
     x_data_align(8)
     # The ELF header and the program headers, padded: see x_align.
-    alloc headers := elf_libraries ? 416 : 256
+    elf_sleeping := gen_raw == false and elf_libraries == false and gen_os == "linux" and gen_is_host()
+    alloc tabled := elf_libraries or elf_sleeping
+    alloc headers := tabled ? 416 : 256
     # Linux for ARM can have pages of 64 KB.
     alloc page := x_arm ? 65536 : 4096
     alloc data_off := pe_align(headers + code_len, page)
@@ -12629,19 +12658,18 @@ proc elf_image(entry_label: Int): [Int] {
     alloc data_addr := ELF_BASE + data_off
     alloc tables_at := length(x_data)
     alloc tables := false
-    if elf_libraries {
+    if tabled {
         tables := elf_dynamic(data_addr + tables_at, data_addr + gen_syms["libraries"][1])
         x_data := x_data + tables[0]
     }
     alloc data_len := length(x_data)
     x_link(code_addr, data_addr, data_addr + data_len)
-    alloc out := elf_header(code_addr + x_label_pos(entry_label), elf_libraries ? 6 : 3, 3)
-    if elf_libraries {
-        # PT_PHDR, from which the linker learns where the program is, then
-        # PT_INTERP and PT_DYNAMIC.
-        elf_segment(out, 6, 64, ELF_BASE + 64, 6 * 56, 8)
-        elf_segment(out, 3, data_off + tables_at, data_addr + tables_at, length(string_bytes(elf_linker)) + 1, 1)
-        elf_segment(out, 2, data_off + tables_at + tables[1], data_addr + tables_at + tables[1], length(tables[0]) - tables[1], 8)
+    alloc out := elf_header(code_addr + x_label_pos(entry_label), tabled ? 6 : 3, 3)
+    if tabled {
+        alloc room := elf_sleeping ? ELF_LINKER_ROOM : length(string_bytes(elf_linker)) + 1
+        elf_segment(out, elf_sleeping ? 0 : ELF_TABLES[0], 64, ELF_BASE + 64, 6 * 56, 8)
+        elf_segment(out, elf_sleeping ? 0 : ELF_TABLES[1], data_off + tables_at, data_addr + tables_at, room, 1)
+        elf_segment(out, elf_sleeping ? 0 : ELF_TABLES[2], data_off + tables_at + tables[1], data_addr + tables_at + tables[1], length(tables[0]) - tables[1], 8)
     }
     # Code.
     img_u32(out, 1)
@@ -12674,10 +12702,7 @@ proc elf_image(entry_label: Int): [Int] {
     out := out + x_code
     img_pad(out, data_off)
     out := out + x_data
-    if gen_names or x_debug {
-        return elf_with_sections(out, headers, code_addr, data_off, data_addr, elf_libraries ? [tables_at, tables[2]] : [data_len, []])
-    }
-    return out
+    return elf_with_sections(out, headers, code_addr, data_off, data_addr, elf_libraries ? [tables_at, tables[2]] : [data_len, []])
 }
 
 # --- Debug information ---
@@ -14437,14 +14462,7 @@ proc gen_program(program: List, argv: [String]): Int {
 # `program` and `runtime` are parsed bytecode; `target` is a system
 # and a processor: "linux-arm64". Returns the executable as a list of bytes.
 proc generate(program: List, runtime: List, target: String, source_path: String): String | [Int] | None {
-    return generate_with(program, runtime, target, source_path, [])
-}
-
-# The same with `argv`: what comes before the program's arguments, when that
-# is not the path of the executable.
-proc generate_with(program: List, runtime: List, target: String, source_path: String, argv: List): String | [Int] | None {
     gen_reset(target)
-    gen_names := length(argv) == 0
     debug_source := source_path
     elf_libraries := gen_os == "linux" and uses_libraries(program)
     rw_setup(runtime)
@@ -14452,7 +14470,7 @@ proc generate_with(program: List, runtime: List, target: String, source_path: St
         rw_labels[name] := x_new_label()
         rw_nparams[name] := 0
     }
-    alloc entry := gen_program(program, argv)
+    alloc entry := gen_program(program, [])
     rw_emit_init()
     rw_emit_pending()
     if gen_ffi_cb_tramp >= 0 {
@@ -14598,7 +14616,6 @@ proc hosted_map(at: Int, host: List): String {
 proc generate_raw(parsed, target) {
     gen_reset(target)
     gen_raw := true
-    gen_names := true
     debug_source := length(parsed[2]) > 0 ? parsed[2][0] : ""
     rw_setup(parsed)
     if has_key(rw_funcs, "main") == false or length(rw_funcs["main"][0]) > 1 {

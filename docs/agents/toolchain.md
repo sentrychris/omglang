@@ -698,9 +698,12 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   `ffi_open` or `ffi_sym` in its bytecode (`uses_libraries`) becomes a
   dynamic one instead (`elf_dynamic`): the dynamic linker writes the
   addresses of `dlopen`, `dlsym`, `dlclose`, `dlerror` and `exit` into
-  `__sym("libraries")` before `_start`, and `os_ffi_*` call those. `omg
-  foo.omg` cannot run such a program in its own process, so
-  `run_with_libraries` builds it in memory and `native_exec` becomes it.
+  `__sym("libraries")` before `_start`, and `os_ffi_*` call those. omg
+  itself is static too, but has the same tables in its file, marked as unused.
+  For such a program (run, interpreted or profiled) and for the REPL
+  `start_with_libraries` marks them as used in a copy in memory, and `native_exec`
+  becomes that: omg once more, with the same arguments. `executable_path()` is
+  still the path of omg there.
   Windows: imports only the kernel32 and ws2_32 functions the program
   reaches (including `LoadLibraryW`, `GetProcAddress`, `FreeLibrary`,
   `HeapAlloc`, and `HeapFree` for full C FFI across all 10 builtins).
