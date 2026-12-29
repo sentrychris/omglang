@@ -73,6 +73,24 @@ Memory
 - The pages 0x812 and 0x813 stay empty with UEFI: newer firmware reads them after a restart
   (`firm_claim` in `pmm.omg`).
 
+Files and descriptors (K52)
+- `fd_ptr` says 0 for a descriptor that only names a file (`O_PATH`), so a call that does not think
+  of them says EBADF, as on Linux. Those that take one ask `fd_any`.
+- A file without a name (`O_TMPFILE`) is in the tree among those that are to be removed. It leaves
+  that list only after the commit with its name was good (`Ent.nameless`).
+- The way that `openat2` allows is in `P_WAYS` during the call. `fs_walk_names` keeps to it on
+  disks, `ways_link` and `ways_allow` for `/dev`, `/proc` and `/sys`: a new place that follows a
+  link has to ask, too.
+- The fields of FAT volumes (`FV_*`) begin where those of all volumes (`V_*`) end. A new one of these
+  moves them.
+
+Pieces that begin again (`rseq.omg`)
+- `P_RSEQ_SEEN` is how often others had their turn when the kernel wrote there last. Who wants a
+  thread to leave its piece makes it -1 and has its processor interrupted.
+- What is missing of the program's memory is brought by a fault at address 0: `P_RSEQ_BACK` is where
+  it really was. `proc_on_return` and `proc_on_fault` put that back before anything else looks at
+  the frame.
+
 What programs have used, and `/proc` (K52)
 - `usage.omg` counts for each thread; a program that ends gives its numbers to its parent when that
   waits. A new way to read or write goes through `used_moving`, and one to wait through the counters
@@ -226,11 +244,13 @@ Files of the kernel
 1. On [the first laptop](disks-and-devices.md#the-first-laptop), which runs it: the last words and
    sleep.
 2. fio and pgbench beside Linux. stress-ng is done (K51).
-3. Calls that are missing (K52). Next: 303 and
-   304 (`name_to_handle_at`), `rseq`, landlock, io_uring. Then `clone` with `CLONE_VM` alone, and
+3. Calls that are missing (K52). Next: landlock, io_uring, filters that ask another program
+   (`SECCOMP_RET_USER_NOTIF`). Then `clone` with `CLONE_VM` alone, and
    `/proc/N/pagemap`. Hardly anybody asks for 153 to 156, 163, 167, 168, 171, 216, 236 to 239, 308
-   and 451. Known small differences: `KCMP_EPOLL_TFD`, `syslog` 6 to 8, and `openat2` say that they
-   are not there.
+   and 451. Known small differences: `KCMP_EPOLL_TFD` and `syslog` 6 to 8 say that they are not
+   there, `RENAME_WHITEOUT` is refused, disks that programs look after (FUSE), FAT and exFAT have no
+   `O_TMPFILE`, no `RENAME_EXCHANGE` and no numbers for `open_by_handle_at`, and a pipe or a socket
+   without a name cannot be had by its link in `/proc/N/fd` with `O_PATH`.
 4. `(deleted)` in `/proc/N/exe` and `cwd`; a core file for those who set `ulimit -c` while
    `omg-crash` is the reader; a help page for `omg-crash`.
 5. K48: what [the first laptop](disks-and-devices.md#the-first-laptop) says about the deeper idle
