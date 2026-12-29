@@ -1960,11 +1960,9 @@ Chromium's answer beside them.
   followed inside of a frame. Ctrl+F, the list of headings and the caret of F7 are for the page around only.
   A frame that is turned shows upright, one that is enlarged is less sharp, and `filter` does not change it.
 - **AVIF pictures.** Animated GIFs and WebPs stand still. `sizes="auto"` counts
-  as not said, and the posters of videos are not shown. No video or
-  sound.
+  as not said. No video or sound: of a video its poster is shown.
 - **In SVG**: no HTML inside of a drawing (`foreignObject`), no
-  `<animate>`, no text from top to bottom; an `<svg>` with `overflow: visible` ends at its box all the
-  same. What a mouse points at in a drawing is the whole drawing.
+  `<animate>`, no text from top to bottom. What a mouse points at in a drawing is the whole drawing.
   `animVal` says the same as `baseVal`.
 - **HTTP/2 and HTTP/3.** Every server asked so far still speaks 1.1.
   Pictures are fetched one at a time over one connection.

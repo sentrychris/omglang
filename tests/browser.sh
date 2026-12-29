@@ -874,6 +874,9 @@ $(br_page --page-only --size 2176x1436 --zoom 2 tests/browser/pages/js/events.ht
         "$(tr -d '\r' < tests/browser/want/js-inner.txt)" "$(br_page tests/browser/pages/js/inner.html)"
     assert_eq "URL, links and location, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-addresses.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/addresses.html)"
+    "$BR_W/browser" --proxy 127.0.0.1:$BR_PORT --page-only --size 800x412 --screenshot "$BR_W/icons.png" http://one.test/shown/icons.html >/dev/null 2>&1
+    assert_eq "drawings with parts from other files, what reaches out of them, and posters of videos look as in Chromium" "28 parts, 0 differ" \
+        "$(br alike "$BR_W/icons.png" tests/browser/shown/icons.png 133 103 1.5)"
     assert_eq "XMLHttpRequest: its events, its answers and its mistakes, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-older.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/older.html)"
     assert_eq "logins that a server asks for (Basic and Digest): who hears them, and when, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-logins.txt)" \
