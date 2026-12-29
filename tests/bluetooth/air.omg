@@ -11,7 +11,11 @@
 # proofs, no frequencies and no time that would be lost.
 #
 # a.mood has what it does wrong: "deaf" answers no command, "noevents:N" says nothing more after N events,
-# "small" takes few and short packets, "old" knows no simple pairing (Bluetooth 2.0), "nole" and "noclassic".
+# "small" takes few and short packets, "clash" lets nobody want what the other side wants already, "old" knows no simple
+# pairing (Bluetooth 2.0), "nole" and "noclassic". "full" takes one command, and the next only after a while, "noscan:N" does
+# not want to listen for the first N times, "silent" forgets to say that a call was ended, "lost:N" loses the first N connections
+# at once, "late" says that a connection is encrypted after what has come through it, "shortkey" has let somebody talk it into a
+# short key, "nokeysize" does not say how long that is, although it can, and "olderkeysize" cannot.
 
 import "std/bytes" as bytes
 import "std/dict" as dict
@@ -78,7 +82,10 @@ class Adapter {
         self.class_of := to_bytes([0, 0, 0])
         self.simple := false
         self.looks := false
-        self.calls := none              # what it is trying to call
+        self.calls := none              # what it is trying to call: classic,
+        self.le_calls := none           # and LE
+        self.full := false
+        self.counts := {}               # how often something has happened, for those that do it so many times
         self.says := {on: false, kind: 0, own: 0, b: to_bytes([]), more: to_bytes([])}
         self.sets := false              # it uses the newer commands for that
         self.scans := {on: false, active: false, newer: false}
@@ -99,12 +106,28 @@ class Adapter {
         return self.on.event(to_bytes([code, length(b)]) + b)
     }
     proc le_event(code, b) { return self.event(hci.E_LE, to_bytes([code]) + b) }
-    proc done(code, b) { return self.event(hci.E_DONE, to_bytes([1]) + bytes.u16_le(code) + b) }
-    proc status(code, s) { return self.event(hci.E_STATUS, to_bytes([s, 1]) + bytes.u16_le(code)) }
+    proc done(code, b) { return self.event(hci.E_DONE, to_bytes([self._room()]) + bytes.u16_le(code) + b) }
+    proc status(code, s) { return self.event(hci.E_STATUS, to_bytes([s, self._room()]) + bytes.u16_le(code)) }
+    proc _room() {
+        if self.mood != "full" { return 1 }
+        self.full := true
+        self.air.jobs.at(20, proc() {
+            self.full := false
+            return self.event(hci.E_DONE, to_bytes([1, 0, 0]))
+        })
+        return 0
+    }
+    # Whether this is one of the first N times, in "what:N".
+    proc _still(what) {
+        if not str.starts_with(self.mood, what + ":") { return false }
+        self.counts[what] := dict.get(self.counts, what, 0) + 1
+        return self.counts[what] <= int(self.mood[length(what) + 1:])
+    }
 
     proc command(all) {
         if self.over or self.mood == "deaf" { return none }
         alloc code := u16(all, 0)
+        if self.full { raise(f"nobody has asked for the command {code:04x} yet") }
         return self.air.soon(proc() { return self._do(code, all[3:]) })
     }
     proc _random(kind) { return (kind & 1) == 1 ? self.random : self.address }
@@ -118,7 +141,7 @@ class Adapter {
                 return self.done(code, OK)
             }
             case hci.READ_VERSION { return self.done(code, OK + to_bytes([9, 0, 0, 9, 0xFF, 0xFF, 0, 0])) }
-            case hci.READ_COMMANDS { return self.done(code, OK + to_bytes([i < 29 ? 255 : 0 for i in 0..64])) }
+            case hci.READ_COMMANDS { return self.done(code, OK + to_bytes([i == 20 and self.mood == "olderkeysize" ? 0xEF : (i < 29 ? 255 : 0) for i in 0..64])) }
             case hci.READ_FEATURES { return self.done(code, OK + self._features()) }
             case 0x1004 { return self.done(code, OK + to_bytes([b[0], 0]) + (b[0] == 0 ? self._features() : bytes_repeat(0, 8))) }
             case hci.READ_ADDRESS { return self.done(code, OK + self.address) }
@@ -179,12 +202,15 @@ class Adapter {
             case hci.CONNECT {
                 alloc id := hci.address_of(b, 0)
                 if air.between(self, id, false) != none { return self.status(code, 0x0B) }
+                if self.calls != none { return self.status(code, 0x0C) }
                 self.status(code, 0)
                 alloc x := self._other(b, 2)
                 self.calls := id
                 if x == none or self.over {
-                    return air.jobs.at(300, proc() {
-                        if self.calls != id { return none }
+                    self.turn += 1
+                    alloc turn := self.turn
+                    return air.jobs.at(5120, proc() {
+                        if self.calls != id or self.turn != turn { return none }
                         self.calls := none
                         return self.event(hci.E_CONNECTED, to_bytes([4, 0, 0]) + b[:6] + to_bytes([1, 0]))
                     })
@@ -197,7 +223,7 @@ class Adapter {
                 if self.calls != id { return self.done(code, to_bytes([2]) + b[:6]) }
                 self.calls := none
                 self.done(code, OK + b[:6])
-                return self.event(hci.E_CONNECTED, to_bytes([2, 0, 0]) + b[:6] + to_bytes([1, 0]))
+                return self.mood == "silent" ? none : self.event(hci.E_CONNECTED, to_bytes([2, 0, 0]) + b[:6] + to_bytes([1, 0]))
             }
             case hci.ACCEPT, hci.REJECT {
                 alloc l := air.between(self, hci.address_of(b, 0), false)
@@ -225,6 +251,10 @@ class Adapter {
                 if l == none { return none }
                 # Both can ask at the same time. The answer is the same for both then.
                 if l.asker != none {
+                    if self.mood == "clash" {
+                        l.clashes := true
+                        return self.event(hci.E_AUTHENTICATED, to_bytes([0x23]) + b[:2])
+                    }
                     l.other := self
                     return none
                 }
@@ -271,10 +301,15 @@ class Adapter {
                 alloc l := air.link(self, u16(b, 0))
                 self.status(code, l == none ? 2 : 0)
                 if l == none { return none }
+                if l.clashes { self._theirs(l).event(hci.E_ENCRYPTED, to_bytes([0x2A]) + bytes.u16_le(l.a == self ? l.hb : l.ha) + to_bytes([0])) }
+                l.clashes := false
                 for [x, h] in [[l.a, l.ha], [l.b, l.hb]] { x.event(hci.E_ENCRYPTED, to_bytes([l.key == none ? 6 : 0]) + bytes.u16_le(h) + to_bytes([l.key == none ? 0 : 1])) }
                 return none
             }
-            case hci.READ_KEY_SIZE { return self.done(code, OK + b[:2] + to_bytes([self.mood == "shortkey" ? 1 : 16])) }
+            case hci.READ_KEY_SIZE {
+                if self.mood == "nokeysize" or self.mood == "olderkeysize" { return self.done(code, to_bytes([self.mood == "nokeysize" ? 0x1F : 1]) + b[:2] + OK) }
+                return self.done(code, OK + b[:2] + to_bytes([self.mood == "shortkey" ? 1 : 16]))
+            }
 
             # --- LE ---
             case 0x2005 {
@@ -301,20 +336,21 @@ class Adapter {
                 return self.done(code, to_bytes([self.scans.on ? 0x0C : 0]))
             }
             case hci.LE_SCAN {
+                if b[0] == 1 and self._still("noscan") { return self.done(code, to_bytes([0x0C])) }
                 self.scans.on := b[0] == 1
                 return self.done(code, OK)
             }
             case hci.LE_CONNECT {
-                if self.calls != none { return self.status(code, 0x0C) }
+                if self.le_calls != none { return self.status(code, 0x0C) }
                 self.status(code, 0)
-                self.calls := {id: hci.address_of(b, 6), own: b[12]}
+                self.le_calls := {id: hci.address_of(b, 6), own: b[12]}
                 return none
             }
             case hci.LE_CONNECT_CANCEL {
-                self.done(code, to_bytes([self.calls == none ? 0x0C : 0]))
-                if self.calls == none { return none }
-                self.calls := none
-                return self.le_event(hci.L_CONNECTED, to_bytes([2]) + bytes_repeat(0, 17))
+                self.done(code, to_bytes([self.le_calls == none ? 0x0C : 0]))
+                if self.le_calls == none { return none }
+                self.le_calls := none
+                return self.mood == "silent" ? none : self.le_event(hci.L_CONNECTED, to_bytes([2]) + bytes_repeat(0, 17))
             }
             case hci.LE_UPDATE {
                 alloc l := air.link(self, u16(b, 0))
@@ -337,7 +373,11 @@ class Adapter {
                 if l == none { return none }
                 if code == hci.LE_NO_KEY { return l.a.event(hci.E_ENCRYPTED, to_bytes([6]) + bytes.u16_le(l.ha) + OK) }
                 if not bytes.equal(l.key, b[2:18]) { return air.cut(l, 0x3D, 0x3D) }
-                for [x, h] in [[l.a, l.ha], [l.b, l.hb]] { x.event(l.safe ? hci.E_KEY_AGAIN : hci.E_ENCRYPTED, OK + bytes.u16_le(h) + (l.safe ? to_bytes([]) : to_bytes([1]))) }
+                for [x, h] in [[l.a, l.ha], [l.b, l.hb]] {
+                    alloc says := l.safe ? [hci.E_KEY_AGAIN, OK + bytes.u16_le(h)] : [hci.E_ENCRYPTED, OK + bytes.u16_le(h) + to_bytes([1])]
+                    # Events and data have ways of their own from the adapter to the computer.
+                    if x.mood == "late" { air.jobs.at(30, proc() { return x.event(says[0], says[1]) }) } else { x.event(says[0], says[1]) }
+                }
                 l.safe := true
                 return none
             }
@@ -403,7 +443,9 @@ class Adapter {
         for x in [l.a, l.b] {
             alloc theirs := x._theirs(l).address
             if l.a.simple and l.b.simple { x.event(hci.E_PAIRED, to_bytes([status]) + theirs) }
-            if status == 0 { x.event(hci.E_NEW_KEY, theirs + l.key + to_bytes([l.typed ? 5 : 4])) }
+            # 0 is the old way, 4 that nobody has looked, and 5 that somebody has compared or typed a number.
+            alloc sort := not (l.a.simple and l.b.simple) ? 0 : (l.typed or l.able[l.a.id] == 1 and l.able[l.b.id] == 1 ? 5 : 4)
+            if status == 0 { x.event(hci.E_NEW_KEY, theirs + l.key + to_bytes([sort])) }
         }
         return self._known(l, status)
     }
@@ -423,18 +465,19 @@ class Adapter {
         alloc id := hci.address_of(own, 0)
         for x in self.air.all {
             if x == self or x.over { continue }
-            if x.calls != none and type_of(x.calls) == type_of({}) and x.calls.id == id {
-                alloc theirs := x._random(x.calls.own)
+            if x.le_calls != none and x.le_calls.id == id {
+                alloc theirs := x._random(x.le_calls.own)
                 alloc l := _link(self.air, x, self, hci.address_of(theirs, 0), id, true)
                 l.up := true
                 append(self.air.links, l)
-                alloc own_kind := x.calls.own & 1
-                x.calls := none
+                alloc own_kind := x.le_calls.own & 1
+                x.le_calls := none
                 self.says.on := false
                 x.le_event(hci.L_CONNECTED, OK + bytes.u16_le(l.ha) + to_bytes([0, self.says.own & 1]) + own + bytes.u16_le(24) + bytes.u16_le(0) + bytes.u16_le(500) + OK)
+                if x._still("lost") { self.air.jobs.at(1, proc() { return self.air.cut(l, 0x3E, 0x3E) }) }
                 return self.le_event(hci.L_CONNECTED, OK + bytes.u16_le(l.hb) + to_bytes([1, own_kind]) + theirs + bytes.u16_le(24) + bytes.u16_le(0) + bytes.u16_le(500) + OK)
             }
-            if not x.scans.on { continue }
+            if not x.scans.on or self.over { continue }
             alloc head := to_bytes([self.says.own & 1]) + own
             x.le_event(hci.L_FOUND, to_bytes([1, self.says.kind]) + head + to_bytes([length(self.says.b)]) + self.says.b + to_bytes([(256 + self.strength) & 255]))
             if x.scans.active and self.says.kind in [0, 2] { x.le_event(hci.L_FOUND, to_bytes([1, 4]) + head + to_bytes([length(self.says.more)]) + self.says.more + to_bytes([(256 + self.strength) & 255])) }
@@ -460,7 +503,7 @@ class Adapter {
 }
 proc _link(air, a, b, id_a, id_b, le) {
     return {
-        a: a, b: b, id_a: id_a, id_b: id_b, ha: air.handle(), hb: air.handle(), le: le, up: false, asker: none, other: none, keys: {}, able: {}, said: {},
+        a: a, b: b, id_a: id_a, id_b: id_b, ha: air.handle(), hb: air.handle(), le: le, up: false, asker: none, other: none, clashes: false, keys: {}, able: {}, said: {},
         number: 0, typed: false, key: none, safe: false, every: 24,
     }
 }
