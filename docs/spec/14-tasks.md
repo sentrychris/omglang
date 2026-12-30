@@ -16,7 +16,7 @@ tasks.group(proc(g) {
 emit n                          # 3000
 ```
 
-**[tasks.waits]** These functions wait: `sleep_ms`, `tcp_accept`, `tcp_connect`, `tcp_read`, `tcp_write`, `tcp_poll`, `udp_recv`, `dns_lookup`, `process_wait`, `process_event`, `stdin_readline`, and what `std/tasks` calls waiting. When there is nothing to wait for they may go on at once, and `sleep_ms(0)` and `tasks.pause()` let every other task go on that can. All other functions hold up all tasks until they return, files, `subprocess` and libraries in C among them. [Where more of them do](13-differences.md) differs.
+**[tasks.waits]** These functions wait: `sleep_ms`, `tcp_accept`, `tcp_connect`, `tcp_read`, `tcp_write`, `tcp_poll`, `udp_recv`, `dns_lookup`, `process_wait`, `process_event`, `stdin_readline`, and what `std/tasks` calls waiting. When there is nothing to wait for they may go on at once, and `sleep_ms(0)`, or with less, and `tasks.pause()` let every other task go on that can. All other functions hold up all tasks until they return, files, `subprocess` and libraries in C among them. [Where more of them do](13-differences.md) differs.
 
 ```omg
 ;;;omg

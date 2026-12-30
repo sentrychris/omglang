@@ -8005,17 +8005,18 @@ static Value omg_builtin_clock_adjust(Value changes) {
 #endif
 }
 
-/* sleep_ms(n): pause this process for n ms. Negative / zero is a no-op. */
+/* sleep_ms(n): pause this process for n ms. Negative / zero is a no-op, but in a task it
+ * lets the others go on. */
 #ifdef OMG_COROUTINES
 static int omg_co_sleeps(int64_t ms);
 #endif
 static Value omg_builtin_sleep_ms(Value v) {
     if (v.tag != OMG_INT) omg_panic("TypeError", "sleep_ms() expects an int");
     int64_t n = v.v.i;
-    if (n <= 0) return omg_none();
 #ifdef OMG_COROUTINES
     if (omg_co_sleeps(n)) return omg_none();
 #endif
+    if (n <= 0) return omg_none();
     omg_os_sleep_ms(n);
     return omg_none();
 }
@@ -16287,7 +16288,7 @@ static void omg_co_forked(void) {
 /* In a task others go on while it sleeps. */
 static int omg_co_sleeps(int64_t ms) {
     if (!omg_co_task) return 0;
-    omg_dec(omg_builtin_co_wait(omg_int(omg_builtin_clock_ms().v.i + ms)));
+    omg_dec(omg_builtin_co_wait(omg_int(ms > 0 ? omg_builtin_clock_ms().v.i + ms : 0)));
     return 1;
 }
 
