@@ -1,9 +1,10 @@
 # The network in the library
 
 `std/net`, `std/fetch`, `std/http`, `std/websocket`, `std/tls`, and `std/deflate`, `zlib`, `gzip` and `zstd`. Why
-they are as they are: [ADR 79](../adr/0079-the-network-in-the-library.md). State: complete, on
-connections that hold up the whole program while they wait. The browser, mail, git, ssh, curl, wget
-and the packages use the same code.
+they are as they are: [ADR 79](../adr/0079-the-network-in-the-library.md), and
+[ADR 122](../adr/0122-handlers-may-wait.md) for handlers that wait. State: complete. In a task every wait lets
+the others go on. The browser, mail, git, ssh, curl, wget and the packages use the same code. Another agent, who had not
+written it, attacked all of it on 2026-12-29 and 30; what was found is repaired.
 
 ## Where it is
 
@@ -16,7 +17,8 @@ and the packages use the same code.
 | `std/tls/trust.omg` | Whom to believe: authorities, names, revoked certificates |
 | `std/tls/numbers.omg`, `fields/`, `p256.omg` and so on | Curves and RSA. `fields/` is written by `tools/dev/mkfields.omg` |
 | `std/fetch/wire.omg` | HTTP from the side of a client, `std/http/reading.omg` and `loop.omg` from that of a server |
-| `std/websocket/engine.omg` | Frames, without a network |
+| `Loop` in `std/http/loop.omg` | The server. `turn` is one turn of it, `serve` all of them with tasks. `_dispatch` makes a job of a request, `_start_hand` and `_work_off` give the jobs to tasks, `_work_for` does one, `_give_away` hands a connection to a WebSocket |
+| `std/websocket/engine.omg` | Frames, without a network. `opening.omg` the request before them |
 | `tools/lib/http.omg`, `inflate.omg`, `tools/browser/tls.omg` and others | Only hand on the old names |
 
 Suites: `pack`, `curves`, `trust`, `tls`, `fetch`, `http`, `server`, `websocket`, and the cases `std_*` in
@@ -37,6 +39,13 @@ leave that part out where it is not installed.
 
 - `bin/std` is what programs import, and only `scripts/build.sh` copies it. Copy `std/` there by hand to
   test, and do not commit that.
+- `tcp_poll` and `tcp_accept` raise a ValueError for a handle that somebody has closed. For the server that means: leave
+  (`_leave`), because `std/workers` closes the listening socket of a version that is to go.
+- What a handler writes while the loop sleeps in `tcp_poll` needs `_ring`, or it goes out only at the next event.
+- With the option `log` as a proc, that proc runs in a task (`_write_lines`), not where `log` is called.
+- Tests that open thousands of connections run out of ports on macOS. Windows waits up to 16 ms in each short poll, and two seconds
+  for a connection that is refused.
+- Go 1.24 to 1.26 leave X25519MLKEM768 out in a program without go.mod, unless `GODEBUG=tlsmlkem=1`.
 - `std/tls/trust.omg` with its list of names costs 0.7 seconds of compiling, `std/fetch` 0.3 to 0.5. A program
   with TLS has 2.8 MB.
 - Through C the curves take minutes with `-O3`. The tests use `-O0` or leave it out.
@@ -46,7 +55,8 @@ leave that part out where it is not installed.
 
 - HTTP/2, HTTP/3, early data of TLS 1.3, coming back in TLS 1.2, asking the authority about a certificate
   on the way (OCSP is read when the server sends it).
-- TLS 1.2 without "extended master secret" is accepted. Every fault of a certificate sends alert 42. The
+- TLS 1.2 without "extended master secret" is accepted, a server of 1.2 that does not say that it starts over safely (RFC 5746) is not.
+  Every fault of a certificate sends alert 42. The
   keys of tickets are for one process.
 - 512 connections that send half a request can fill a server for 10 seconds
   (`max_connections`, `header_timeout_ms`).
@@ -60,7 +70,7 @@ leave that part out where it is not installed.
 
 ## What comes next
 
-1. Tasks ([ADR 76](../adr/0076-tasks.md)): one task for each visitor, a handler that may wait, and
-   WebSockets at the port of the server.
-2. HTTP/2, for both sides.
-3. The multiplication with two halves as a builtin (ADR 101) in `fields/`, and what else makes TLS faster.
+1. HTTP/2, for both sides, below the same calls (ADR 125).
+2. Keys of tickets that the copies of a server share, so that a visitor can come back to any of them.
+3. Bodies of requests in pieces: now all of one is in memory before the handler runs (`max_body_bytes`).
+4. The certificates that Windows and macOS trust, `system_authorities()` (ADR 120), in `std/tls/trust.omg`.

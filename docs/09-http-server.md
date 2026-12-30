@@ -367,7 +367,7 @@ app.get("/chat", proc(req) {
         loop true {
             alloc message := w.receive()
             if message == none { break }           # the visitor has closed it
-            for x in everybody { x.send(message) }
+            for x in everybody[:] { try { x.send(message) } except _: NetError { } }    # (who has just left)
         }
     })
 })
