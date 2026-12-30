@@ -160,7 +160,7 @@ def main():
             want.append(known(m, crlf))
         got = []
         for i in range(0, many, 200):
-            done = subprocess.run([show, "show", *files[i:i + 200]], capture_output=True, text=True)
+            done = subprocess.run([show, "show", *files[i:i + 200]], capture_output=True, text=True, encoding="utf-8")
             if done.returncode:
                 print(done.stderr[-1500:])
             got += done.stdout.splitlines()

@@ -176,7 +176,7 @@ def main():
         mails = [made(random.Random(seed + i)) for i in range(many)]
         with open(d + "/list", "w") as f:
             f.writelines(json.dumps({k: v for k, v in m.items() if k[0] != "_"}) + "\n" for m in mails)
-        done = subprocess.run([write, "write", d + "/list", d], capture_output=True, text=True)
+        done = subprocess.run([write, "write", d + "/list", d], capture_output=True, text=True, encoding="utf-8")
         if done.returncode:
             print(done.stderr[-1500:])
         for i, m in enumerate(mails):
