@@ -1,0 +1,544 @@
+;;;omg
+
+# tools/code/pages/image.omg
+#
+# Pictures: as large as the page at first, or at a scale from 10% to 2000%, with a pattern of squares behind what is see-through.
+#
+#     alloc v := image.Viewer()
+#     v.load(win, file, proc(ok) { ... })          # or v.show_bytes(win, bytes, fn)
+#     v.set_scale("fit" or 1.5)    v.zoom_in()    v.on_change          # Event: another scale, or the picture has come
+#
+# A click makes it larger, with Ctrl smaller, Ctrl and the wheel in small steps, as in VS Code; dragging moves it. GIFs move.
+
+import "std/bytes" as bytes
+import "std/path" as path
+import "std/str" as str
+import "../../draw/canvas.omg" as canvas
+import "../../draw/image.omg" as image
+import "../../draw/png.omg" as png
+import "../../draw/svg.omg" as svg
+import "../../lang/say.omg" as say
+import "../../ui/core.omg" as core
+import "../../ui/scroll.omg" as scroll
+import "../../ui/theme.omg" as theme
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../work/groups.omg" as groups
+import "../work/look.omg" as look
+import "../work/nopage.omg" as nopage
+import "raster.omg" as raster
+
+alloc KIND := "imagePreview.previewEditor"
+alloc ENDS := ["jpg", "jpe", "jpeg", "png", "bmp", "gif", "ico", "webp", "avif", "svg"]
+alloc STEPS := [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.5, 2, 3, 5, 7, 10, 15, 20]
+alloc CHOICES := [10, 5, 2, 1, 0.5, 0.2, "fit"]
+alloc SHARP := 3                       # from this scale on each pixel is a square
+alloc PATIENCE := 60                   # ms that reading a picture may take in the window
+alloc MUCH := 2_000_000                # pixels to look at and to make from which on a rough picture comes first and the fine one a moment later
+alloc WHOLE := 12_000_000              # pixels up to which the picture is kept at the size it is shown at; beyond only what is in sight
+alloc SQUARE := 8
+
+proc is_picture(uri: String): Bool { return str.to_lower(path.ext(uris.to_path(uri)))[1:] in ENDS }
+proc said_scale(scale): String { return scale == "fit" ? say.of("Whole Image") : f"{floor(scale * 100 + 0.5)}%" }
+
+class Viewer extends scroll.Rolling {
+    alloc role := "image"
+    alloc focusable := true
+    alloc clips := true
+    alloc scale := "fit"
+    alloc size := none                 # [w, h] in its own pixels, or none while there is no picture
+    proc init() {
+        super.init()
+        self.on_change := event.Event()
+        self.name := "Image Preview"
+        self.context := {imageViewerFocus: true}
+        self.im := none                # [w, h, bytes] as large as it is
+        self.kept := []                # the same at other sizes: {key, im, x, y}
+        self.seen := false             # is it on the screen? Only then a GIF moves.
+        self.turn := 0                 # counts what was loaded: answers for an older one are thrown away
+    }
+    proc wide() { return [theme.px(60), theme.px(400)] }
+    proc tall(w) { return [theme.px(60), theme.px(300)] }
+
+    # --- what is shown ---
+
+    proc load(win, file: String, fn: Proc) {
+        alloc head := none
+        alloc all := 0
+        self.turn += 1
+        alloc turn := self.turn
+        try {
+            all := file_size(file)
+            alloc h := file_open(file, "rb")
+            try { head := raster.read_head(file_read(h, 300_000)) } finally { file_close(h) }
+        } except e { }
+        if head == none or raster.cost(head, all) <= PATIENCE {
+            alloc b := to_bytes([])
+            try { b := raster.read_all(file) } except e2 { }
+            return self.show_bytes(win, b, fn)
+        }
+        self.name := "Image Preview"
+        raster.start(win, file, 0, 0, proc(im) {
+            if turn != self.turn { return none }
+            return self.take_in(win, head, im == false ? none : im, to_bytes([]), fn)
+        })
+        return none
+    }
+    proc show_bytes(win, b: Bytes, fn: Proc) {
+        self.turn += 1
+        alloc head := raster.read_head(b)
+        alloc im := none
+        if head != none and head.kind != "SVG" {
+            im := raster.pixels(b, 0, 0)
+            if im == false { im := none }
+        }
+        return self.take_in(win, head, im, b, fn)
+    }
+    proc take_in(win, head, im, b, fn) {
+        self.im := im
+        self.kept := []
+        self.film := none
+        self.doc := none
+        self.clear := true
+        if head != none and head.kind == "SVG" and im == none {
+            try { self.doc := svg.read(b) } except e { self.doc := none }
+            if self.doc == false { self.doc := none }
+        }
+        self.size := head != none and (im != none or self.doc != none) ? [head.w, head.h] : none
+        if im != none and head.kind == "JPEG" { self.clear := false }
+        if im != none and head.kind == "GIF" {
+            try {
+                alloc film := image.Film(b)
+                if film.frames > 1 and film.next() {
+                    self.film := film
+                    self.shows := 1
+                    self.im := [film.w, film.h, film.data]
+                    self.next_frame(win, self.turn)
+                }
+            } except e2 { }
+        }
+        if self.size == none { self.scale := "fit" }
+        self.arrange()
+        self.damage()
+        fn(self.size != none)
+        self.on_change.fire(self)
+        return none
+    }
+    # The frames of a GIF, one after another, as often as it wants that.
+    alloc shows := 1
+    proc next_frame(win, turn) {
+        alloc film := self.film
+        win.after(film.delay < 20 ? 100 : film.delay, proc() {
+            if turn != self.turn or self.film == none { return none }
+            if not self.seen or not self.shown { return self.next_frame(win, turn) }
+            if not film.next() {
+                if film.loops != 0 and self.shows >= film.loops { return none }
+                self.shows += 1
+                film.restart()
+                if not film.next() { return none }
+            }
+            self.im := [film.w, film.h, film.data]
+            self.kept := []
+            self.damage()
+            return self.next_frame(win, turn)
+        })
+        return none
+    }
+    proc stop() {
+        self.turn += 1
+        self.film := none
+        self.im := none
+        self.kept := []
+        return none
+    }
+
+    # --- how large ---
+
+    # Pixels of the screen for a pixel of the picture, when that is all to be seen: never larger than it is.
+    proc fitting(): Float {
+        alloc by := float(theme.now.scale)
+        if self.size == none { return by }
+        alloc room := [self.w - theme.px(20), self.h - theme.px(20)]
+        for i in 0..2 { if self.size[i] * by > room[i] { by := float(core.most_of(1, room[i])) / self.size[i] } }
+        return by
+    }
+    # The scale as a number, 1 for a pixel of the picture on each pixel (of a screen at 100%)
+    proc number(): Float { return self.scale == "fit" ? self.fitting() / theme.now.scale : float(self.scale) }
+    # [w, h] on the screen
+    proc drawn(): [Int] {
+        if self.size == none { return [0, 0] }
+        alloc by := self.scale == "fit" ? self.fitting() : self.scale * theme.now.scale
+        return [core.most_of(1, floor(self.size[0] * by + 0.5)), core.most_of(1, floor(self.size[1] * by + 0.5))]
+    }
+    proc full_h() { return self.scale == "fit" ? 0 : self.drawn()[1] }
+    proc full_w() { return self.scale == "fit" ? 0 : self.drawn()[0] }
+    # Unlike a list it has no frame.
+    proc view() {
+        alloc b := theme.px(scroll.BAR)
+        return [self.x, self.y, self.w - (self.bar.shown ? b : 0), self.h - (self.bar_x.shown ? b : 0)]
+    }
+    # What was in the middle stays there.
+    proc set_scale(to) {
+        if self.size == none { return none }
+        if to != "fit" { to := to < STEPS[0] ? STEPS[0] : (to > STEPS[-1] ? STEPS[-1] : to) }
+        alloc v := self.view()
+        alloc was := self.drawn()
+        alloc mid := [self.scale == "fit" or was[0] <= v[2] ? 0.5 : (self.left + v[2] / 2.0) / was[0], self.scale == "fit" or was[1] <= v[3] ? 0.5 : (self.top + v[3] / 2.0) / was[1]]
+        self.scale := to
+        self.arrange()
+        alloc now := self.drawn()
+        v := self.view()
+        self.roll_x(floor(now[0] * mid[0] - v[2] / 2.0 + 0.5))
+        self.roll_to(floor(now[1] * mid[1] - v[3] / 2.0 + 0.5))
+        self.damage()
+        return self.on_change.fire(self)
+    }
+    proc zoom_in() {
+        alloc now := self.number() + 0.000001
+        for s in STEPS { if s > now { return self.set_scale(s) } }
+        return self.set_scale(STEPS[-1])
+    }
+    proc zoom_out() {
+        alloc now := self.number() - 0.000001
+        alloc to := STEPS[0]
+        for s in STEPS { if s < now { to := s } }
+        return self.set_scale(to)
+    }
+    proc state(): Dict { return {scale: self.scale, left: self.left / float(theme.now.scale), top: self.top / float(theme.now.scale)} }
+    proc come_back(s: Dict) {
+        self.scale := s.scale ?? "fit"
+        self.arrange()
+        self.roll_x(floor((s.left ?? 0) * theme.now.scale))
+        self.roll_to(floor((s.top ?? 0) * theme.now.scale))
+        self.damage()
+        return self.on_change.fire(self)
+    }
+
+    # --- painting ---
+
+    alloc film := none
+    alloc doc := none
+    alloc clear := true                # may something behind it be seen?
+    alloc waits := false
+    # Where it lies on the screen
+    proc place(): [Int] {
+        alloc [w, h] := self.drawn()
+        alloc v := self.view()
+        return [w > v[2] ? v[0] - self.left : v[0] + (v[2] - w) // 2, h > v[3] ? v[1] - self.top : v[1] + (v[3] - h) // 2, w, h]
+    }
+    proc paint() {
+        alloc c := look.c
+        canvas.fill(self.x, self.y, self.w, self.h, c["editor.background"])
+        if self.size == none { return none }
+        alloc v := self.view()
+        alloc clip := scroll.clip_to(v[0], v[1], v[2], v[3])
+        if clip == none { return none }
+        alloc p := self.place()
+        if self.clear { squares(p, canvas.get_clip(), look.now.type[:2] == "da" or look.now.type == "hcDark" ? 0xFF141414 : 0xFFE6E6E6) }
+        self.paint_picture(p, v)
+        scroll.clip_back(clip)
+        return none
+    }
+    proc paint_picture(p, v) {
+        alloc [w, h] := [p[2], p[3]]
+        alloc im := self.im
+        if im != none and (im[0] == w and im[1] == h or self.number() >= SHARP and w >= im[0]) { return canvas.image(im[2], im[0], im[1], p[0], p[1], w, h) }
+        # what is to be seen of it, on its own scale; a little more, for scrolling
+        alloc part := none
+        alloc key := f"{w}x{h}"
+        if w * h > WHOLE and im != none {
+            alloc more := theme.px(100)
+            alloc x0 := core.most_of(0, (v[0] - p[0] - more) * im[0] // w)
+            alloc y0 := core.most_of(0, (v[1] - p[1] - more) * im[1] // h)
+            alloc x1 := core.least_of(im[0], (v[0] + v[2] - p[0] + more) * im[0] // w + 2)
+            alloc y1 := core.least_of(im[1], (v[1] + v[3] - p[1] + more) * im[1] // h + 2)
+            for k in self.kept { if k.key == key and k.part != none and k.part[0] <= (v[0] - p[0]) * im[0] // w and k.part[1] <= (v[1] - p[1]) * im[1] // h and k.part[2] >= core.least_of(im[0], (v[0] + v[2] - p[0]) * im[0] // w + 1) and k.part[3] >= core.least_of(im[1], (v[1] + v[3] - p[1]) * im[1] // h + 1) { return self.lay(k, p) } }
+            part := [x0, y0, x1, y1]
+        } else { for k2 in self.kept { if k2.key == key { return self.lay(k2, p) } } }
+        # pixels to look at, and to make
+        alloc from := im == none ? 0 : (part != none ? (part[2] - part[0]) * (part[3] - part[1]) * (1 + w // im[0]) : im[0] * im[1] + w * h)
+        alloc rough := self.film != none ? from > MUCH : from > MUCH and self.painted
+        self.painted := true
+        if rough {
+            canvas.image(im[2], im[0], im[1], p[0], p[1], w, h)
+            if self.film == none { self.fine_soon(key) }
+            return none
+        }
+        alloc k3 := self.made(key, part, w, h)
+        if k3 != none { self.lay(k3, p) }
+        return none
+    }
+    alloc painted := false             # the first one is a fine one
+    proc lay(k, p) { return canvas.image(k.im[2], k.im[0], k.im[1], p[0] + k.x, p[1] + k.y, k.w, k.h) }
+    # The picture, or a part of it, at another size.
+    proc made(key, part, w, h) {
+        alloc k := none
+        if self.im == none {
+            # drawn anew at each size, up to what is reasonable
+            alloc by := 1.0
+            if w * h > WHOLE { by := sqrt(float(WHOLE) / (float(w) * h)) }
+            alloc im := false
+            try { im := svg.picture(self.doc, core.most_of(1, floor(w * by)), core.most_of(1, floor(h * by))) } except e { }
+            if im == false { return none }
+            k := {key: key, part: none, im: im, x: 0, y: 0, w: w, h: h}
+        } elif part == none { k := {key: key, part: none, im: image.resize(self.im, w, h), x: 0, y: 0, w: w, h: h} } else {
+            alloc x := part[0] * w // self.im[0]
+            alloc y := part[1] * h // self.im[1]
+            alloc size := [part[2] * w // self.im[0] - x, part[3] * h // self.im[1] - y]
+            k := {key: key, part: part, im: image.resize(image.crop(self.im, part[0], part[1], part[2] - part[0], part[3] - part[1]), size[0], size[1]), x: x, y: y, w: size[0], h: size[1]}
+        }
+        self.kept := [k, *self.kept[:1]]
+        return k
+    }
+    proc fine_soon(key) {
+        if self.waits { return none }
+        self.waits := true
+        alloc turn := self.turn
+        self.win.after(60, proc() {
+            self.waits := false
+            if turn != self.turn or self.win == none or self.im == none { return none }
+            alloc p := self.place()
+            if f"{p[2]}x{p[3]}" != key { return self.damage() }
+            self.painted := false
+            return self.damage()
+        })
+        return none
+    }
+
+    # --- the mouse ---
+
+    alloc came := none
+    proc focus() {
+        self.came := self.win.clicks
+        return super.focus()
+    }
+    proc press(x, y, button, clicks, held) {
+        if button != 1 and button != 2 { return false }
+        # the click that gives it the keyboard does nothing else
+        self.down := {x: x, y: y, left: self.left, top: self.top, first: button != 1 or self.came == self.win.clicks, held: held, moved: false}
+        return true
+    }
+    alloc down := none
+    proc drag(x, y) {
+        alloc d := self.down
+        if d == none { return none }
+        if abs(x - d.x) + abs(y - d.y) > theme.px(4) { d.moved := true }
+        if d.moved {
+            self.roll_x(d.left + d.x - x)
+            self.roll_to(d.top + d.y - y)
+        }
+        return none
+    }
+    proc release(x, y, button) {
+        alloc d := self.down
+        self.down := none
+        if d == none or d.moved or d.first or self.size == none { return none }
+        return (d.held & core.CTRL) != 0 ? self.zoom_out() : self.zoom_in()
+    }
+    proc pointer(x, y) { return self.down != none and self.down.moved ? "move" : "arrow" }
+    proc wheel(turn, x, y) {
+        if (self.win.wheel_held & core.CTRL) != 0 {
+            if self.size != none and turn != 0 { self.set_scale(self.number() * (turn > 0 ? 1.075 : 0.925)) }
+            return true
+        }
+        return super.wheel(turn, x, y)
+    }
+    alloc menu := none                 # proc() -> the entries for the right button
+    proc menu_at(x, y) {
+        if self.size == none or self.menu == none { return none }
+        alloc fn := self.menu
+        return fn()
+    }
+
+    # --- the keyboard ---
+
+    proc key(name, held) {
+        if held != 0 and not (held == core.SHIFT and name == "+") or self.size == none { return false }
+        alloc by := theme.px(40)
+        alloc v := self.view()
+        match name {
+            case "+", "=" { self.zoom_in() }
+            case "-" { self.zoom_out() }
+            case "0" { self.set_scale("fit") }
+            case "1" { self.set_scale(1) }
+            case "up" { self.roll_to(self.top - by) }
+            case "down" { self.roll_to(self.top + by) }
+            case "left" { self.roll_x(self.left - by) }
+            case "right" { self.roll_x(self.left + by) }
+            case "pageup" { self.roll_to(self.top - v[3] + by) }
+            case "pagedown" { self.roll_to(self.top + v[3] - by) }
+            case "home" { self.roll_to(0) }
+            case "end" { self.roll_to(self.full_h()) }
+            else { return false }
+        }
+        return true
+    }
+    # The picture on the clipboard, at its own size
+    proc copy_picture() {
+        if self.size == none { return none }
+        alloc im := self.im
+        if im == none { try { im := svg.picture(self.doc, self.size[0], self.size[1]) } except e { return none } }
+        return self.win.copy_picture(png.encode(im))
+    }
+    proc value() { return self.size == none ? "" : f"{self.size[0]}x{self.size[1]}, {said_scale(self.scale)}" }
+}
+
+# Squares in two colours: the darker ones, over what is there. p: the place of the picture, clip: what is painted now
+proc squares(p, clip, color) {
+    alloc s := theme.px(SQUARE)
+    alloc y := core.most_of(p[1], p[1] + (clip[1] - p[1]) // s * s)
+    loop y < core.least_of(clip[3], p[1] + p[3]) {
+        alloc x := core.most_of(p[0], p[0] + (clip[0] - p[0]) // s * s)
+        if ((x - p[0]) // s + (y - p[1]) // s) % 2 == 0 { x += s }
+        loop x < core.least_of(clip[2], p[0] + p[2]) {
+            canvas.fill(x, y, core.least_of(s, p[0] + p[2] - x), core.least_of(s, p[1] + p[3] - y), color)
+            x += s * 2
+        }
+        y += s
+    }
+    return none
+}
+
+# A file as a picture, or what is wrong with it.
+class ImagePage extends groups.Page {
+    alloc bytes := -1
+    alloc waits := 0
+    alloc wanted := none               # what restore() said, until the picture is there
+    proc init(wb, uri: String, how: Dict) {
+        super.init(wb)
+        self.uri := uri
+        self.file := uris.to_path(uri)
+        self.view := Viewer()
+        self.view.name := f"{say.of("Image Preview")}: {path.basename(self.file)}"
+        self.view.menu := proc() { return wb.menus.items("ImageViewerContext", {}, self.view) }
+        self.widget := Frame(self.view)
+        self.on_info := event.Event()  # its size, its scale or the picture is another one
+        self.bag := event.Bag()
+        self.bag.add(self.view.on_change.on(proc(v) { return self.on_info.fire(self) }))
+        self.bag.add(wb.files.on_disk.on(proc(e) { if self.file in [*e.changed, *e.created] { self.soon() } }))
+        self.load()
+    }
+    proc soon() {
+        if self.waits != 0 { self.wb.win.cancel(self.waits) }
+        self.waits := self.wb.win.after(100, proc() {
+            self.waits := 0
+            return self.load()
+        })
+        return none
+    }
+    proc load() {
+        self.bytes := -1
+        try { self.bytes := file_size(self.file) } except e { }
+        if self.bytes < 0 and self.view.size != none { return none }          # it has gone: what is there stays, as in VS Code
+        alloc was := self.wanted ?? (self.view.size == none ? none : self.view.state())
+        self.view.load(self.wb.win, self.file, proc(ok) {
+            if ok and was != none {
+                self.wanted := none
+                self.view.come_back(was)
+            }
+            self.widget.say(ok ? none : self.trouble())
+            return self.on_info.fire(self)
+        })
+        return none
+    }
+    proc trouble() {
+        alloc words := say.of("An error occurred while loading the image.")
+        try { if self.bytes > 0 and self.bytes <= 1024 and str.starts_with(bytes_to_string(raster.read_all(self.file)), "version https://git-lfs.github.com/spec/v1") { words := say.of("The image is stored with Git LFS and is not available for preview.") } } except e { }
+        return nopage.Notice("error", words, [["Open in Text Editor", proc() { self.wb.win.after(0, proc() { self.wb.editors.reopen_as(self, "text", {force: true}) }) }]])
+    }
+    proc focus() { return self.wb.focus_on(self.widget.note == none ? self.view : self.widget.note.buttons[0]) }
+    proc shown_now(yes) {
+        self.view.seen := yes
+        return none
+    }
+    proc close() {
+        self.bag.empty()
+        if self.waits != 0 { self.wb.win.cancel(self.waits) }
+        return self.view.stop()
+    }
+    proc state() { return self.wanted ?? self.view.state() }
+    proc restore(state) {
+        if self.view.size == none { self.wanted := state } else { self.view.come_back(state) }
+        return none
+    }
+    proc twin() {
+        alloc t := ImagePage(self.wb, self.uri, {})
+        t.kind := self.kind
+        t.restore(self.state())
+        return t
+    }
+}
+class Frame extends core.Widget {
+    alloc note := none
+    proc init(view) {
+        super.init()
+        self.view := view
+        self.kids := [view]
+    }
+    proc arrange() {
+        self.view.put(self.x, self.y, self.w, self.h)
+        if self.note != none { self.note.put(self.x, self.y, self.w, self.h) }
+        return none
+    }
+    proc say(note) {
+        if self.note != none { self.take(self.note) }
+        self.note := note
+        self.view.shown := note == none
+        if note != none { self.add(note) }
+        self.arrange()
+        return self.damage()
+    }
+}
+
+proc start(wb) {
+    alloc area := wb.editors
+    alloc c := wb.commands
+    alloc OURS := "activeEditor == 'workbench.editor.imagePreview' && resourceExtname == '.svg'"
+    alloc TEXT := "!hasCustomImagePreview && activeEditor == 'workbench.editors.files.textFileEditor' && resourceExtname == '.svg'"
+    area.register(KIND, {title: "Image Preview", id: "workbench.editor.imagePreview", icon: "file-media", glob: "*.{" + list_join(ENDS, ",") + "}", test: proc(uri) { return uris.scheme(uri) == "file" and is_picture(uri) ? 10 : 0 }, make: ImagePage})
+    proc current(args) {
+        if args != none and type_of(args) == 6 and has_key(args, "zoom_in") { return args }
+        alloc k := wb.win == none ? none : wb.win.focused
+        if k != none and has_key(k, "zoom_in") and has_key(k, "set_scale") { return k }
+        return area.active != none and area.active.kind == KIND ? area.active.view : none
+    }
+    proc cmd(id, title, how, fn) {
+        return c.add("imagePreview." + id, {title: title, category: "Image Preview", when: "activeImagePreview", **how, run: proc(args) {
+            alloc v := current(args)
+            return v == none ? none : fn(v)
+        }})
+    }
+    cmd("zoomIn", "Zoom In", {}, proc(v) { return v.zoom_in() })
+    cmd("zoomOut", "Zoom Out", {}, proc(v) { return v.zoom_out() })
+    cmd("copyImage", "", {}, proc(v) { return v.copy_picture() })
+    cmd("selectZoomLevel", "Select Zoom Level", {}, proc(v) {
+        return wb.quick.pick([{text: said_scale(s), scale: s} for s in CHOICES], {hint: "Select zoom level"}, proc(row) { return row == none ? none : v.set_scale(row.scale) })
+    })
+    c.add("imagePreview.reopenAsText", {title: "Reopen as Source Text", category: "Image Preview", icon: "go-to-file", when: OURS, run: proc(args) { return area.reopen_as(area.active, "text", {}) }})
+    c.add("imagePreview.reopenAsPreview", {title: "Reopen as Image Preview", category: "Image Preview", icon: "preview", when: TEXT, run: proc(args) { return area.reopen_as(area.active, KIND, {}) }})
+    wb.menus.add("editor/title", {command: "imagePreview.reopenAsText", title: "Reopen as Source Text", icon: "go-to-file", when: OURS, group: "navigation"})
+    wb.menus.add("editor/title", {command: "imagePreview.reopenAsPreview", title: "Reopen as Image Preview", icon: "preview", when: TEXT, group: "navigation"})
+    wb.menus.add("ImageViewerContext", {command: "imagePreview.copyImage", title: "Copy", group: "navigation@10"})
+
+    # The scale, the size and the bytes in the bar at the bottom
+    alloc spots := [wb.status.add({id: "status.imagePreview.zoom", name: "Image Zoom", side: "right", priority: 102, tip: "Select Zoom Level", command: "imagePreview.selectZoomLevel"}),
+        wb.status.add({id: "status.imagePreview.dimensions", name: "Image Dimensions", side: "right", priority: 101}), wb.status.add({id: "status.mediaPreview.fileSize", name: "Media File Size", side: "right", priority: 100})]
+    alloc ears := event.Bag()
+    proc tell(p) {
+        alloc ours := p != none and p.kind == KIND
+        alloc v := ours ? p.view : none
+        alloc there := ours and v.size != none
+        spots[0].update({text: there ? said_scale(v.scale) : ""})
+        spots[1].update({text: there ? f"{v.size[0]}x{v.size[1]}" : ""})
+        spots[2].update({text: ours and p.bytes >= 0 ? nopage.size_of(p.bytes) : ""})
+        return none
+    }
+    area.on_active.on(proc(p) {
+        ears.empty()
+        alloc ours := p != none and p.kind == KIND
+        wb.context.set("activeImagePreview", ours)
+        if ours { ears.add(p.on_info.on(proc(now) { return tell(p) })) }
+        return tell(p)
+    })
+    return none
+}
