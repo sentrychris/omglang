@@ -10,6 +10,8 @@
 #   - random programs every way, each held to the reference, and with them
 #     programs that are nothing but loops over lists, and some in which the
 #     kinds of all values are certain
+#   - random programs of tasks, which say by themselves whether what std/tasks
+#     promises has held
 #   - the differences in tests/fuzz/known: a fixed one has to be deleted
 
 set -u
@@ -91,6 +93,15 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
     fuzz_start newer programs --seed 1 --count 60 --with operators,generators,keys,names,cases --ways "$FUZZ_WAYS"
     fuzz_start imports programs --seed 1 --count 60 --imports 4 --ways "$FUZZ_WAYS"
     fuzz_start small programs --seed 1 --count 60 --small 1 --ways "$FUZZ_WAYS"
+    # These need no reference: they look at each group, channel and time limit themselves.
+    FUZZ_TASKS="--vm"
+    ! command -v node >/dev/null 2>&1 || FUZZ_TASKS="--vm --js"
+    mkdir -p "$FUZZ_DIR/tasks"
+    (
+        "$OMG_NATIVE" tests/fuzz/tasks.omg "$OMG_NATIVE" "$FUZZ_DIR/tasks" 1 60 $FUZZ_TASKS >"$FUZZ_DIR/tasks.log" 2>&1
+        echo $? >"$FUZZ_DIR/tasks.rc"
+    ) &
+    FUZZ_PID_tasks=$!
     fuzz_result corpus "the reference gives the corpus's stated answers"
     if [ -n "$FUZZ_C" ]; then
         fuzz_start through_c programs --seed 1001 --count 12 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
@@ -102,6 +113,7 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
         fuzz_start newer_c programs --seed 1001 --count 8 --with operators,generators,keys,names,cases --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
         fuzz_start imports_c programs --seed 1001 --count 8 --imports 4 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
     fi
+    fuzz_result tasks "random programs of tasks: what std/tasks promises has held"
     fuzz_result damaged "damaged programs get a proper error, never a crash"
     fuzz_start known known --ways "$FUZZ_KNOWN" --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
     fuzz_result random "random programs: $FUZZ_WAYS agree with the reference"

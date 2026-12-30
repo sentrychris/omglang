@@ -1,0 +1,227 @@
+;;;omg
+
+# The beginning of every program that tests/fuzz/tasks.omg makes. Groups, tasks, channels and locks go
+# through these procs, and what std/tasks promises is looked at each time: whatever a program does, there
+# must be no line with WRONG.
+
+import "./tasks_clock.omg" as tasks
+import "std/str" as str
+
+alloc turns := 0
+proc turn() {
+    turns += 1
+    if turns > 20000 { raise("StopError", "too many") }
+    return turns
+}
+
+alloc lines := 0
+proc say(x) {
+    lines += 1
+    if lines > 3000 { raise("StopError", "too many lines") }
+    emit f"{lines} {tasks.clock()} {[x]}"
+}
+
+alloc bad := 0
+proc wrong(text) {
+    bad += 1
+    emit "WRONG: " + text
+}
+
+# Each error has a number in its text, #1# and so on, so that none can be lost.
+alloc errors := 0
+proc oops(kind) {
+    errors += 1
+    raise(kind, f"#{errors}#")
+}
+proc numbers_in(text) {
+    alloc out := []
+    for i, part in str.split(text, "#") { if i % 2 == 1 { append(out, part) } }
+    return out
+}
+
+# From here on a time limit can be exceeded: in what is shielded, or does something after it was cancelled.
+alloc extras := 0
+proc more_time() { extras += 1 }
+
+# What a task does, or the proc of a group. `where` holds the scope that is over when it was cancelled.
+proc body(all, where, work) {
+    all.begun += 1
+    if all.closed { wrong("a task begins after the end of its group") }
+    try {
+        return work()
+    } except err: CancelledError {
+        # One that nobody has asked for is an error like any other.
+        if tasks._is_over(where[0]) == false { append(all.errors, err) }
+        raise()
+    } except err {
+        append(all.errors, err)
+        raise()
+    } finally {
+        all.ended += 1
+        if all.closed { wrong("a task ends after its group") }
+    }
+}
+
+proc group(work) {
+    alloc all := {begun: 0, ended: 0, closed: false, errors: [], tasks: []}
+    alloc told := ""
+    try {
+        return tasks.group(proc(g) {
+            return body(all, [g._scope], proc() { return work({g: g, all: all}) })
+        })
+    } except err: CancelledError {
+        told := err
+        raise()
+    } except err {
+        told := err
+        raise()
+    } finally {
+        all.closed := true
+        if all.begun != all.ended { wrong(f"{all.begun} have begun, and {all.ended} have ended") }
+        for one in all.tasks { if one.task.done == false { wrong("a group has ended, and a task of it has not") } }
+        # Of more than ten only the number is told.
+        if str_find(told, " more") < 0 {
+            for err in all.errors {
+                for n in numbers_in(err) {
+                    if str_find(told, "#" + n + "#") < 0 { wrong(f"error {n} is lost, there is only '{told}'") }
+                }
+            }
+        }
+    }
+}
+
+proc start(g, work) {
+    alloc one := {task: none, value: none, has: false}
+    alloc where := [none]
+    one.task := g.g.start(proc() {
+        return body(g.all, where, proc() {
+            one.value := work()
+            one.has := true
+            return one.value
+        })
+    })
+    where[0] := one.task._all
+    append(g.all.tasks, one)
+    return one
+}
+
+proc result(one) {
+    alloc value := one.task.result()
+    if one.task.done == false or one.has == false or [value] != [one.value] { wrong("this is not what the task has returned") }
+    return value
+}
+
+proc sleep(ms) {
+    alloc from := tasks.clock()
+    tasks.nap(ms)
+    if tasks.clock() < from + ms { wrong(f"to sleep for {ms} ms took {tasks.clock() - from}") }
+}
+
+proc within(ms, work) {
+    alloc from := tasks.clock()
+    alloc before := extras
+    alloc mine := f"TimeoutError: tasks: this took longer than {ms} ms"
+    try {
+        return tasks.within(ms, proc() {
+            try {
+                return work()
+            } except err: TimeoutError {
+                if err == mine { mine := "" }           # that of another one
+                raise()
+            }
+        })
+    } except err: TimeoutError {
+        if err == mine and tasks.clock() < from + ms { wrong("a TimeoutError before the time") }
+        raise()
+    } finally {
+        if extras == before and tasks.clock() > from + ms + 6 { wrong(f"within({ms}) took {tasks.clock() - from} ms") }
+    }
+}
+
+proc shielded(ms, work) {
+    more_time()
+    alloc begun := false
+    try {
+        return tasks.shielded(ms, proc() {
+            begun := true
+            return work()
+        })
+    } finally {
+        if begun == false { wrong("what is shielded did not begin") }
+    }
+}
+
+# Values are the numbers 1, 2, 3 ... of each channel.
+alloc channels := []
+proc channel(room) {
+    alloc c := {c: tasks.Channel(room), room: room, last: 0, sent: {}, not_sent: {}, on_its_way: {}, got: {}, last_got: 0}
+    append(channels, c)
+    return c
+}
+proc send(c) {
+    c.last += 1
+    alloc k := c.last
+    c.on_its_way[k] := true
+    alloc is_in := false
+    try {
+        c.c.send(k)
+        is_in := true
+    } finally {
+        dict_delete(c.on_its_way, k)
+        if is_in { c.sent[k] := true } else { c.not_sent[k] := true }
+    }
+}
+proc receive(c) {
+    alloc k := c.c.receive()
+    if k <= c.last_got { wrong(f"{k} comes after {c.last_got}") }
+    c.last_got := k
+    c.got[k] := true
+    return k
+}
+
+alloc locks := []
+proc lock(most) {
+    alloc l := {l: tasks.Lock(most), most: most, inside: 0}
+    append(locks, l)
+    return l
+}
+proc hold(l, work) {
+    return l.l.hold(proc() {
+        l.inside += 1
+        if l.inside > l.most { wrong("too many hold a lock") }
+        try { return work() } finally { l.inside -= 1 }
+    })
+}
+
+proc all_of(row) { return [row.at(i) for i in 0..row.count()] }
+
+# When all of them wait and nothing can wake them: is that so?
+tasks.when_nobody_can[0] := proc() {
+    for c in channels {
+        for turn in all_of(c.c._receivers) {
+            if turn[1] and (c.c.closed or c.c._items.count() > 0) { wrong("somebody waits for a value that is there") }
+        }
+        for item in all_of(c.c._items) {
+            if item[1] < c.c._taken + c.room and has_key(c.on_its_way, item[0]) and item[2]._waits { wrong("somebody waits to send what is in") }
+        }
+    }
+    for l in locks {
+        for turn in all_of(l.l._row) {
+            if turn[1] == 0 and (l.l._free > 0 or l.inside == 0) { wrong("somebody waits for a lock that nobody holds") }
+        }
+    }
+}
+
+# When all tasks have ended.
+proc look() {
+    for c in channels {
+        alloc inside := {}
+        for item in all_of(c.c._items) { inside[item[0]] := true }
+        for k in c.sent { if k not in c.got and k not in inside { wrong(f"{k} was sent and is lost") } }
+        for k in c.not_sent { if k in c.got or k in inside { wrong(f"{k} was not sent and is there") } }
+        if length(inside) > c.room { wrong("there is more in a channel than fits") }
+    }
+    for l in locks { if l.inside != 0 or l.l._free != l.most { wrong("a lock is not free") } }
+    channels := []
+    locks := []
+}

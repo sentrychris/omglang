@@ -25,6 +25,8 @@ bin/omg --build tests/fuzz/fuzz.omg /tmp/fuzz
 /tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --imports 4
 # only small procs that call each other
 /tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --small 1
+# only tasks: groups, channels, locks, time limits. A program of its own, without the reference
+bin/omg tests/fuzz/tasks.omg bin/omg /tmp/tasks $RANDOM 1000 --vm --js
 # damaged programs, for ten minutes
 /tmp/fuzz syntax tests/conformance/*.omg std/*.omg tools/*/*.omg \
     --seed $RANDOM$RANDOM --count 1000000 --seconds 600
@@ -85,6 +87,7 @@ the first times.
 and are called from loops, whose code machine code puts where the call was
 (`src/backends/small.omg`). They change what they were given and what is global, end in
 several ways, and other values wait meanwhile.
+
 Then:
 
 - the text parses to the same tree again;
@@ -96,6 +99,13 @@ Then:
   kind of error at the end;
 - when it ends with an error, all of them name the same calls in the
   traceback, with the same lines and columns.
+
+`tasks.omg` stands beside all this. All ways to run a program share `std/tasks`, so to compare them
+says nothing about it, and what has to come out depends on who goes on first. Its programs look at
+what is promised whatever the order is (`tasks_rules.txt`): no task outlives its group, no error is
+lost, what was sent and not received is still in the channel, nobody waits for what is there, no
+sleep is too short and no time limit is exceeded. They have a clock of their own, which goes on when
+all sleep, so they do the same each time.
 
 What the language is about to get is written only if you ask for it with
 `--with`, so that programs for the present toolchain stay what they are:
@@ -189,6 +199,7 @@ test the area again.
 | `coroutines.omg` | writes procs that stand still and go on later, and who runs them |
 | `imports.omg` | writes files that import each other from everywhere |
 | `small.omg` | writes small procs that call each other, whose code machine code puts in place of the calls |
+| `tasks.omg`, `tasks_rules.txt` | writes and runs programs of tasks, which look at themselves |
 | `damage.omg` | breaks real programs |
 | `mistakes.omg`, `mistakes.txt` | puts mistakes into the toolchain to see whether the fuzzer finds them |
 | `prelude.omg` | a few procs at the top of every random program, which print values in a way that shows their types |
