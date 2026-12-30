@@ -671,6 +671,28 @@ Texts with places to fill in, for web pages, mails and configuration files. [Mor
 - [`load(name: String): Template`](template.md#loaderload): The same, and a ValueError when there is none.
 - [`render(name: String, data: Dict := {}): String`](template.md#loaderrender): Load a template and fill it in.
 
+## std/tar
+
+Archives as tar makes them: folders and files in one file, for backups, packages and containers. [More](tar.md)
+
+- [`tar.Entry(name: String, about: Dict := {})`](tar.md#entry): One thing in an archive.
+- [`tar.Reader(source: String | List | Int | Dict, options: Dict := {})`](tar.md#reader): Goes through an archive.
+- [`next(): Entry?`](tar.md#readernext): Go to the next entry, and give it.
+- [`read(most: Int := 65536): Bytes`](tar.md#readerread): What is in the entry, at most `most` bytes at once, and nothing at its end.
+- [`rest(most: Int? := none): Bytes`](tar.md#readerrest): All that is left in the entry.
+- [`text(most: Int? := none): String`](tar.md#readertext): The same as a text.
+- [`close()`](tar.md#readerclose): Closes what is read from, too.
+- [`tar.entries(source: String | List | Int | Dict): [Entry]`](tar.md#entries): All entries of an archive, without what is in them.
+- [`tar.unpack(source: String | List | Int | Dict, folder: String, options: Dict := {}): Int`](tar.md#unpack): Take everything out of an archive and put it below `folder`, which is made if it is not there.
+- [`tar.Writer(target: String | List | Int | Dict | None := none, options: Dict := {})`](tar.md#writer): Makes an archive.
+- [`add(path: String, name: String? := none)`](tar.md#writeradd): Add what is at `path` on the disk: a file, a link, or a folder with everything in it.
+- [`save(name: String, data: String | List, about: Dict := {})`](tar.md#writersave): Add a file that is not on the disk: a text, or bytes.
+- [`put(entry: Entry, source: List | Int | Dict | None := none)`](tar.md#writerput): Add an entry as it is.
+- [`flush()`](tar.md#writerflush): Pass on what was written so far.
+- [`bytes(): Bytes`](tar.md#writerbytes): The archive, when it is made in memory.
+- [`close()`](tar.md#writerclose): Write the end, and close what is written to.
+- [`tar.pack(from: String | [String], to: String | List | Int | Dict, options: Dict := {})`](tar.md#pack): Make an archive out of a file, a folder with everything in it, or a list of such paths.
+
 ## std/gzip
 
 Files made smaller as gzip does it (RFC 1952), which every system and every web server understands. [More](gzip.md)
@@ -771,7 +793,7 @@ A web server: pages, files and services for other programs. [More](http.md)
 - [`http.error_page(status: Int, detail: String := ""): Dict`](http.md#error_page): The small page that the server itself sends for an error.
 - [`http.send_file(req: Dict, path: String, options: Dict := {}): Dict`](http.md#send_file): A file from the disk, with all that `app.files` does for one: its type, 304, parts of it.
 - [`http.pending(): Dict`](http.md#pending): "The answer comes later." Keep the request, and give the answer to `app.respond`.
-- [`http.stream(status: Int, headers: Dict := {}, work: Proc? := none): Dict`](http.md#stream): An answer in pieces, for what is too large for the memory or comes bit by bit.
+- [`http.stream(status: Int, headers: Dict := {}): Dict`](http.md#stream): An answer in pieces: the head goes out now, `app.send` sends a piece, and `app.finish` ends it.
 - [`http.header(req: Dict, name: String): String`](http.md#header): A header by its name in any case, or `""` when it was not sent.
 - [`http.body_text(req: Dict): String`](http.md#body_text): The body as text.
 - [`http.body_json(req: Dict)`](http.md#body_json): The value that was sent as JSON.
@@ -831,7 +853,6 @@ Connections over which both sides send messages at any time, as web pages have t
 - [`close(code: Int := 1000, reason: String := "")`](websocket.md#socketclose): Ends it.
 - [`websocket.connect(address: String, options: Dict := {}): Socket`](websocket.md#connect): Opens a WebSocket at an address that begins with ws:// or wss://, which is the one over TLS.
 - [`websocket.handshake(request: Dict, options: Dict := {}): Dict`](websocket.md#handshake): Says whether a request may become a WebSocket, and what to answer: the server's side of the beginning without a connection, for servers that read requests themselves.
-- [`websocket.answer(req: Dict, work: Proc, options: Dict := {}): Dict`](websocket.md#answer): The answer of a server on [std/http](http.md) to a request for a WebSocket.
 - [`websocket.accept(c, request: Dict? := none, options: Dict := {}): Socket`](websocket.md#accept): The server's side: makes a WebSocket of a connection that came.
 
 ## std/tls
@@ -849,7 +870,6 @@ Connections that nobody on the way can read or change (TLS 1.3 and 1.2). [More](
 - [`tls.connect(host: String, port: Int, options: Dict := {}): Connection`](tls.md#connect): A connection to a port of a host, once it is secure.
 - [`tls.Server(options: Dict)`](tls.md#server): What a server needs for all its connections, with the files read.
 - [`engine(): servers.Server`](tls.md#serverengine): The engine for one client, for programs that move the bytes themselves.
-- [`over(c, engine): Connection`](tls.md#serverover): The connection for an engine whose handshake is done, on top of the one that its bytes came from.
 - [`start(c): Connection`](tls.md#serverstart): The secure connection to a client that came.
 - [`tls.server(options: Dict): Server`](tls.md#server-1): The settings of a server.
 - [`tls.self_signed(names: [String] := ["localhost", "127.0.0.1", "::1"], days: Int := 365): Dict`](tls.md#self_signed): A certificate for these names and addresses, and its key, to try things out with.
