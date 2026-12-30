@@ -130,6 +130,12 @@ unlink_all() {
     done
 }
 
+# At the end, however it comes: the same version as before is back if the new one is not there.
+clean() {
+    if [ -d "$work/before" ] && [ ! -e "$ROOT/$folder" ]; then mv "$work/before" "$ROOT/$folder"; fi
+    rm -rf "$work"
+}
+
 uninstall() {
     [ -e "$ROOT/installed-by-script" ] || fail "there is nothing in $ROOT that this script has put there"
     unlink_all
@@ -180,7 +186,7 @@ main() {
     mkdir -p "$ROOT" "$BIN"
     [ -e "$ROOT/installed-by-script" ] || : > "$ROOT/installed-by-script"
     work=$(mktemp -d "$ROOT/new.XXXXXX")
-    trap 'rm -rf "$work"' EXIT
+    trap clean EXIT
     trap 'exit 1' HUP INT TERM
 
     # SHA256SUMS names the files, and with them the version.

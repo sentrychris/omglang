@@ -67,12 +67,29 @@ param(
         New-Item -ItemType Directory -Path $path | Out-Null
         $path
     }
-    # Away with what an earlier run has put there, and only that. While omg runs,
-    # its file cannot be deleted, but it can move, and the program goes on.
+    # What has just run or been unpacked may still be held by what looks for viruses.
+    function Move-Patiently([string]$path, [string]$to) {
+        for ($try = 1; ; $try++) {
+            try { Move-Item -LiteralPath $path -Destination $to; return }
+            catch { if ($try -eq 20) { throw }; Start-Sleep -Milliseconds 250 }
+        }
+    }
+    function Move-Back([string]$from) {
+        foreach ($item in @(Get-ChildItem -LiteralPath $from -Force)) { Move-Patiently $item.FullName $root }
+    }
+    # Away with what an earlier run has put there, and only that: with all of it or, if
+    # something holds a part, with nothing. While omg runs, its file cannot be deleted, but
+    # it can move, and the program goes on.
     function Move-Installed([string]$to) {
-        foreach ($name in 'bin', 'examples', 'README.md', 'LICENSE', 'CHANGELOG.md') {
-            $path = Join-Path $root $name
-            if (Test-Path -LiteralPath $path) { Move-Item -LiteralPath $path -Destination $to }
+        try {
+            foreach ($name in 'bin', 'examples', 'README.md', 'LICENSE', 'CHANGELOG.md') {
+                $path = Join-Path $root $name
+                if (Test-Path -LiteralPath $path) { Move-Item -LiteralPath $path -Destination $to }
+            }
+        } catch {
+            $why = $_
+            Move-Back $to
+            throw "Something in $root is in use. Close it (an editor, a terminal, a program), and try again. ($why)"
         }
     }
     # Those of earlier runs too, whose omg has ended by now.
@@ -83,7 +100,7 @@ param(
 
     if ($Uninstall) {
         if (-not (Test-Path -LiteralPath $mark)) { throw "There is nothing in $root that this script has put there." }
-        try { Move-Installed (New-WorkFolder) } catch { throw "Something in $root is in use. Close what runs omg, and try again. ($_)" }
+        Move-Installed (New-WorkFolder)
         Remove-WorkFolders
         $left = @(Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -ne 'installed-by-script' })
         if ($left.Count -eq 0) { Remove-Item -LiteralPath $root -Recurse -Force }
@@ -151,18 +168,21 @@ param(
         $says = & (Join-Path $new 'bin\omg.exe') --version
         if ($LASTEXITCODE -ne 0) { throw "The omg.exe of $name does not run here." }
 
-        # The folder of the version before moves away as a whole, bin first. If
-        # something holds it, all is still as it was.
+        # The version before moves away, and if the new one cannot take its place, back again.
         $before = Join-Path $work 'before'
         New-Item -ItemType Directory -Path $before | Out-Null
-        try { Move-Installed $before }
-        catch { throw "Something in $root is in use. Close it (an editor, a terminal), and try again. ($_)" }
-        foreach ($item in Get-ChildItem -LiteralPath $new -Force) {
-            # The omg.exe that has just run may still be held by what looks for viruses.
-            for ($try = 1; ; $try++) {
-                try { Move-Item -LiteralPath $item.FullName -Destination $root; break }
-                catch { if ($try -eq 20) { throw }; Start-Sleep -Milliseconds 250 }
+        Move-Installed $before
+        $came = @()
+        try {
+            foreach ($item in @(Get-ChildItem -LiteralPath $new -Force)) {
+                Move-Patiently $item.FullName $root
+                $came += Join-Path $root $item.Name
             }
+        } catch {
+            $why = $_
+            foreach ($path in $came) { Move-Patiently $path $new }
+            Move-Back $before
+            throw "The new version cannot take its place in $root. ($why)"
         }
     } finally {
         # What is still running stays there until the next time.

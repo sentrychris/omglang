@@ -35,6 +35,8 @@ in_release() {
     mkdir "$IN_W/$name/examples"
     cp examples/hello_world.omg "$IN_W/$name/examples/"
     cp LICENSE "$IN_W/$name/"
+    # A file that no version had before.
+    if [ "$1" = 9.3.0 ]; then echo new > "$IN_W/$name/NEWS.md"; fi
     if [ -n "$OMG_WINDOWS" ]; then
         file="$name.zip"
         (cd "$IN_W" && powershell.exe -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath 'release-$1/$file'") >/dev/null
@@ -130,6 +132,17 @@ omg-9.2.0-$IN_KIND" "$(ls "$home/.omg")"
     assert_eq "$sh: the files of the shell are the same afterwards" "same same" \
         "$(cmp -s "$home/before" "$home/.bashrc" && echo same) $(cmp -s "$home/before" "$home/.bash_profile" && echo same)"
 
+    # The same version again, when the new one cannot take the place of the one that is there:
+    # a "mv" that fails the second time.
+    in_run --from "$IN_W/release-9.1.0" >/dev/null
+    mkdir -p "$IN_W/second"
+    printf '#!/bin/sh\ncase "$1" in */new.*/omg-*) exit 1 ;; esac\nexec /bin/mv "$@"\n' > "$IN_W/second/mv"
+    chmod +x "$IN_W/second/mv"
+    out=$(env -i HOME="$home" SHELL=/bin/bash PATH="$IN_W/second:/usr/bin:/bin" "$sh" scripts/install.sh --from "$IN_W/release-9.1.0" 2>&1; echo "$?")
+    assert_eq "$sh: what cannot take its place leaves the old one there" "1 $IN_SAYS installed-by-script omg-9.1.0-$IN_KIND" \
+        "$(echo "$out" | tail -n 1) $(in_new_shell 'omg --version') $(ls "$home/.omg" | tr '\n' ' ' | sed 's/ $//')"
+    in_run --uninstall >/dev/null
+
     # On a Mac bash reads only one of its files. It is said to be one here, and `uname` is all it asks.
     mkdir -p "$IN_W/mac"
     printf '#!/bin/sh\n[ "$*" = -m ] && echo %s || echo Darwin\n' "$(uname -m)" > "$IN_W/mac/uname"
@@ -176,6 +189,25 @@ in_windows() {
     stop_program "$busy" 2>/dev/null || kill "$busy" 2>/dev/null
     wait "$busy" 2>/dev/null
     assert_eq "$shell: the new one works" "Hello, World!" "$("$to/bin/omg.exe" "$to/examples/hello_world.omg" | tr -d '\r')"
+    # A terminal that stands in a folder holds it, and a file that the person has put there
+    # is in the way of one that is new. Both times all is as it was.
+    in_there() { LC_ALL=C ls "$to" | tr '\n' ' '; "$to/bin/omg.exe" "$to/examples/hello_world.omg" | tr -d '\r'; }
+    (cd "$to/examples" && exec "$to/bin/omg.exe" -e 'sleep_ms(600000)') &
+    busy=$!
+    sleep 1
+    out=$(in_run -From "$IN_W/release-9.2.0" -NoPath)
+    assert_contains "$shell: an update is refused while something holds a folder" "is in use. Close it" "$out"
+    assert_eq "$shell: the version before is still there" "LICENSE bin examples installed-by-script Hello, World!" "$(in_there)"
+    out=$(in_run -Uninstall)
+    assert_contains "$shell: nor does it go then" "is in use. Close it" "$out"
+    assert_contains "$shell: and works on" "Hello, World!" "$(in_there)"
+    stop_program "$busy" 2>/dev/null || kill "$busy" 2>/dev/null
+    wait "$busy" 2>/dev/null
+    echo mine > "$to/NEWS.md"
+    out=$(in_run -From "$IN_W/release-9.3.0" -NoPath)
+    assert_contains "$shell: an update is refused when a file is in its way" "The new version cannot take its place" "$out"
+    assert_eq "$shell: that file and the version before are still there" "LICENSE NEWS.md bin examples installed-by-script Hello, World! mine" "$(in_there) $(cat "$to/NEWS.md")"
+    rm "$to/NEWS.md"
     out=$(in_run -Uninstall)
     assert_contains "$shell: it takes all away" "omg is gone." "$out"
     assert_eq "$shell: the folder too, and the PATH is as it was" "gone $before" "$([ -e "$to" ] && ls "$to" || echo gone) $(in_user_path)"
@@ -198,6 +230,7 @@ cp -R "$IN_W/release-9.1.0" "$IN_W/damaged"
 for in_file in "$IN_W/damaged"/omg-*; do echo x >> "$in_file"; done
 
 if [ -n "$OMG_WINDOWS" ]; then
+    in_release 9.3.0
     for in_shell in powershell.exe pwsh.exe; do
         if command -v "$in_shell" >/dev/null 2>&1; then in_windows "${in_shell%.exe}"; else echo "  ($in_shell skipped: not installed)"; fi
     done
