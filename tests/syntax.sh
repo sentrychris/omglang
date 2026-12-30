@@ -602,10 +602,10 @@ done
 
 # What all of these say of the library is there.
 hints_std=$({ sed -n '/^alloc CC_IN_STD := /,/^})/p' src/compiler.omg | grep -o '"[a-z]*\.[a-z_]*"' | tr -d '"'
-    sed -n '/^alloc CC_OTHER_MEMBERS := /,/^})/p' src/compiler.omg | grep -oE '\b(json|csv|random|time|math|str|list|dict|regex|files|path|process|crypto|bytes|test)\.[a-z0-9_]+' 
+    sed -n '/^alloc CC_OTHER_MEMBERS := /,/^})/p' src/compiler.omg | grep -oE '\b[a-z]+\.[a-zA-Z0-9_]+\(' | tr -d '('
     printf '%s\n' "$hints_ways" | sed -n 's/^.*=\([a-z]*\.[a-z_]*\)(.*, from std\/[a-z]*$/\1/p'; } | sort -u)
 assert_eq "the library has what the hints say" "" "$(for one in ${hints_std:-none.at_all}; do
-    grep -qE "^(proc|class) ${one#*.}\\b" "std/${one%%.*}.omg" || echo "$one"
+    [ "$one" = db.run ] || [ "$one" = db.query ] || [ "$one" = g.start ] || grep -qE "^(proc|class) ${one#*.}\\b" "std/${one%%.*}.omg" || echo "$one"
 done)"
 # What is called there without a module is built in.
 assert_eq "and what they call without a module is built in" "" "$("$OMG_NATIVE" -e 'import "src/compiler.omg" as cc

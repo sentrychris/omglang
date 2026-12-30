@@ -667,7 +667,7 @@ doc_own.Box(many)
   import "doc_own.omg" as doc_own        # line 13' "$(cd "$TMPDIR_TEST" && { "$OMG_NATIVE" --doc doc_own.omg; "$OMG_NATIVE" --doc doc_own.omg size; "$OMG_NATIVE" --doc doc_own.omg Box; } | tr -d '\r')"
 assert_eq "--doc: one that is found by its last name" "random.shuffle(xs: List): List" "$("$OMG_NATIVE" --doc shuffle | head -1 | tr -d '\r')"
 assert_contains "--doc: a word that is in several names" "list.sort_by" "$("$OMG_NATIVE" --doc sort)"
-assert_contains "--doc: a word that is only in what is said" "crypto  Checksums, and proof" "$("$OMG_NATIVE" --doc checksum)"
+assert_contains "--doc: a word that is only in what is said" "crypto  Secrets kept, checksums, and proof" "$("$OMG_NATIVE" --doc checksum)"
 assert_eq "--doc: what there is not" "omg --doc: nothing here is called 'qwertz'; 'omg --doc' lists all there is
 omg --doc: nothing here is called 'substring' (a part is written x[2:5])
 omg --doc: json has no 'load' (it is written json.parse(read_file(path)))
