@@ -1,0 +1,434 @@
+;;;omg
+# std/tar: what is packed comes out as it was, what others write is read, and an archive that
+# means harm does none. tar.sh compares with GNU tar and with Python.
+
+import "std/files" as files
+import "std/io" as io
+import "std/random" as random
+import "std/str" as str
+import "std/tar" as tar
+import "std/test" as test
+
+alloc t := test.suite("tar")
+alloc dice := random.Source(20261229)
+alloc windows := env_get("OS") == "Windows_NT"
+# As root, everything can be read. Windows has no permission bits, and links only for some.
+alloc linked := true
+try {
+    make_link("nowhere", "probe")
+    file_remove("probe")
+} except _ { linked := false }
+
+proc told(f: Proc) {
+    try { return f() } except e { return e[:str_find(e, " (") < 0 ? str_find(e, ":") : str_find(e, " (")] }
+}
+proc kind_of(f: Proc) {
+    try { f() } except e { return e[:str_find(e, ":")] }
+    return "nothing"
+}
+proc islink(p: String): Bool { return file_info(p).kind == "link" }
+proc read(path: String) { return read_file(path) }
+
+# Gives its bytes in pieces of 1 to `most_at_once`.
+class Drip {
+    alloc closed := 0
+    proc init(data: Bytes, most_at_once: Int) {
+        self.data := data
+        self.most_at_once := most_at_once
+        self.from := 0
+    }
+    proc read(most: Int): Bytes {
+        alloc n := dice.between(1, self.most_at_once)
+        if n > most { n := most }
+        alloc out := self.data[self.from:self.from + n]
+        self.from += length(out)
+        return out
+    }
+    proc close() { self.closed += 1 }
+}
+
+proc archive(entries: List): Bytes {
+    alloc w := tar.Writer()
+    for one in entries {
+        alloc about := one[1]
+        alloc data := to_bytes(length(one) > 2 ? one[2] : "")
+        w.put(tar.Entry(one[0], {size: length(data), **about}), data)
+    }
+    return w.bytes()
+}
+
+# --- What goes in comes out ---------------------------------------------------------
+
+make_dir("in/a/empty")
+make_dir("in/b")
+files.save("in/one.txt", "one\n")
+files.save("in/a/none", "")
+files.save("in/a/block", str.repeat("x", 512))
+files.save("in/a/more", str.repeat("y", 513))
+files.save("in/b/späť ☃.txt", "snow")
+alloc deep := "in/" + str.repeat("long-name-of-a-folder/", 6)
+make_dir(deep)
+files.save(deep + str.repeat("n", 120), "far down")
+file_set_mtime("in/one.txt", 1735084800000)
+file_set_mtime("in/a/none", 1000)
+file_set_mtime("in/a", 946684800000)
+
+tar.pack("in", "out.tar")
+t.eq([[e.name, e.kind, e.size] for e in tar.entries("out.tar")][:6], [["in", "dir", 0], ["in/a", "dir", 0], ["in/a/block", "file", 512], ["in/a/empty", "dir", 0], ["in/a/more", "file", 513], ["in/a/none", "file", 0]], "entries")
+t.eq(tar.unpack("out.tar", "there"), length(tar.entries("out.tar")), "how many came out")
+alloc before := [p[3:] for p in files.walk("in")]
+t.eq([p[9:] for p in files.walk("there/in")], before, "the same names")
+for p in before {
+    if is_dir("in/" + p) { continue }
+    t.eq(read("there/in/" + p), read("in/" + p), p)
+}
+t.eq(file_info("there/in/one.txt").mtime, 1735084800000, "the time of a file")
+t.eq(file_info("there/in/a/none").mtime, 1000, "an old one")
+t.eq(file_info("there/in/a").mtime, 946684800000, "the time of a folder, after all is in it")
+t.eq([p for p in read_dir(".") if str.ends_with(p, ".new")], [], "nothing left over")
+
+# in pieces of any size
+alloc whole := files.read_bytes("out.tar")
+for most in [1, 7, 600, 100000] {
+    alloc drip := Drip(whole, most)
+    alloc dripping := tar.Reader(drip)
+    alloc sum := 0
+    alloc last := ""
+    loop dripping.next() != none {
+        sum += dice.between(0, 1) == 0 ? dripping.entry.size : length(dripping.rest())
+        last := dripping.entry.name
+    }
+    dripping.close()
+    t.eq([sum, last, drip.closed], [512 + 513 + 4 + 4 + 8, "in/one.txt", 1], f"in pieces of {most}")
+}
+
+# names and options
+tar.pack("in/a", "named.tar", {name: "x/y"})
+t.eq([e.name for e in tar.entries("named.tar")], ["x/y", "x/y/block", "x/y/empty", "x/y/more", "x/y/none"], "another name")
+tar.pack("in/a", "named.tar", {name: ""})
+t.eq([e.name for e in tar.entries("named.tar")], ["block", "empty", "more", "none"], "only what is in it")
+tar.pack(["in/one.txt", "in/b"], "named.tar", {only: proc(p) { return not str.ends_with(p, ".md") }})
+t.eq([e.name for e in tar.entries("named.tar")], ["in/one.txt", "in/b", "in/b/späť ☃.txt"], "several")
+tar.pack("in", "named.tar", {only: proc(p) { return p != "in/a" and not str.starts_with(p, "in/long") }})
+t.eq([e.name for e in tar.entries("named.tar")], ["in", "in/b", "in/b/späť ☃.txt", "in/one.txt"], "a folder left out")
+tar.pack("in", "same1.tar", {mtime: 86400000, owner: false})
+file_set_mtime("in/one.txt", 5000)
+tar.pack("in", "same2.tar", {mtime: 86400000, owner: false})
+t.check(files.read_bytes("same1.tar") == files.read_bytes("same2.tar"), "the same files give the same bytes")
+t.eq([[e.mtime, e.uid, e.gid, e.user] for e in tar.entries("same1.tar")][0], [86400000, 0, 0, ""], "nothing of the owner")
+make_dir("self")
+files.save("self/a", "1")
+tar.pack("self", "self/me.tar")
+tar.pack("self", "self/me.tar")
+t.eq([e.name for e in tar.entries("self/me.tar")], ["self", "self/a"], "not itself")
+alloc missed := []
+tar.pack(["in/one.txt", "not there"], "named.tar", {wrong: proc(p, e) { append(missed, [p, e[:18]]) }})
+t.eq([missed, length(tar.entries("named.tar"))], [[["not there", "FileError.NotFound"]], 1], "one that is not there")
+t.eq(kind_of(proc() { tar.pack("not there", "named.tar") }), "FileError.NotFound", "is an error")
+t.eq(length(tar.entries("named.tar")), 1, "and the old archive stays")
+t.eq(kind_of(proc() { tar.pack("in", "named.tar", {level: 3}) }), "ValueError", "an unknown option")
+t.eq(kind_of(proc() { tar.pack(["in", "self"], "named.tar", {name: "a"}) }), "ValueError", "one name for two")
+
+# --- Entries by hand ----------------------------------------------------------------
+
+alloc big := str.repeat("ab", 60)
+alloc strange := [
+    ["file", {mode: 0o4751, mtime: 1735084800000, uid: 1000, gid: 100, user: "ada", group: "users"}, "text"],
+    ["dir", {kind: "dir", mode: 0o1777, mtime: -5000}],
+    ["link", {kind: "link", to: "file"}],
+    ["hard", {kind: "hard", to: "file"}],
+    ["tty", {kind: "char", major: 4, minor: 64}],
+    ["disk", {kind: "block", major: 8, minor: 1}],
+    ["pipe", {kind: "pipe"}],
+    [big, {uid: 3_000_000_000, gid: 2_097_152, user: big, group: "gruppe-é-" + big, mtime: 8_589_934_592_000}, "long"],
+    [big + "/" + big, {}, "cut in two"],
+    [str.repeat(big + "/", 5) + "é", {kind: "link", to: "../" + str.repeat(big + "/", 3)}],
+    ["a\nb=c", {user: "with\nline"}, "a line"]
+]
+alloc r := tar.Reader(archive(strange))
+for one in strange {
+    alloc want := tar.Entry(one[0], one[1])
+    if length(one) > 2 { want.size := length(string_bytes(one[2])) }
+    t.eq(r.next(), want, one[0][:20])
+    if length(one) > 2 { t.eq(r.text(), one[2]) }
+    t.eq(length(r.read()), 0, "and nothing more")
+}
+t.eq([r.next(), r.next(), length(r.read())], [none, none, 0], "the end stays the end")
+
+# from one archive into another
+alloc w := tar.Writer()
+alloc from := tar.Reader(archive(strange))
+loop from.next() != none { w.put(from.entry, from) }
+t.check(w.bytes() == archive(strange), "copied")
+t.eq(length(w.bytes()) % 10240, 0, "a multiple of 10 KB")
+t.eq(tar.entries(tar.Writer().bytes()), [], "an empty archive")
+t.eq(tar.entries(to_bytes([])), [], "nothing at all")
+
+for bad in [["", {}], ["a", {kind: "house"}], ["a", {size: -1}], ["a", {size: 5}], ["a\0b", {}]] {
+    t.eq(kind_of(proc() { tar.Writer().put(tar.Entry(bad[0], bad[1])) }), "ValueError", f"put {bad}")
+}
+for bad in ["", "/a", "a/", "../a", "a/../b"] {
+    t.eq(kind_of(proc() { tar.Writer().save(bad, "") }), "ValueError", f"save '{bad}'")
+}
+t.eq(kind_of(proc() { tar.Entry("a", {length: 5}) }), "ValueError", "no such field")
+w := tar.Writer()
+t.eq(kind_of(proc() { w.put(tar.Entry("short", {size: 700}), to_bytes("abc")) }), "ValueError", "less than its size")
+w.save("next", "fine", {mtime: 0})
+t.eq([[e.name, e.size] for e in tar.entries(w.bytes())], [["short", 700], ["next", 4]], "and the archive stays one")
+t.eq(kind_of(proc() { w.save("late", "") }), "ValueError", "closed")
+w.close()
+
+# A target that breaks: nothing is written after it, and the error is its own.
+class Breaks {
+    alloc got := 0
+    proc init(most: Int) { self.most := most }
+    proc write(b) {
+        if self.got >= self.most { raise("FileError.Full", "no space") }
+        self.got += length(b)
+    }
+}
+make_dir("many")
+for i in 0..4 { files.save(f"many/{i}", str.repeat("z", 300000)) }
+alloc skipped := []
+t.eq(kind_of(proc() { tar.pack("many", Breaks(400000), {wrong: proc(p, e) { append(skipped, p) }}) }), "FileError.Full", "a full disk ends it")
+t.eq(skipped, [], "and is no fault of a file")
+
+# --- Archives of others -------------------------------------------------------------
+
+# A block with a header, field by field, and its right sum.
+proc block(fields: Dict): Bytes {
+    alloc b := bytes_repeat(0, 512)
+    alloc at := {name: 0, mode: 100, uid: 108, gid: 116, size: 124, mtime: 136, letter: 156, to: 157, magic: 257, user: 265, group: 297, prefix: 345, sparse: 386, more: 482, real: 483, tail: 508}
+    for key, value in {name: "x", mode: "0000644\0", size: "00000000000\0", letter: "0", magic: "ustar\000", **fields} {
+        alloc v := to_bytes(value)
+        bytes_copy(v, 0, b, at[key], length(v))
+    }
+    return summed(b)
+}
+proc summed(b: Bytes): Bytes {
+    alloc sum := 256
+    for i in 0..512 { if i < 148 or i >= 156 { sum += b[i] } }
+    alloc digits := ""
+    for i in 0..6 {
+        digits := f"{sum & 7}" + digits
+        sum := sum >> 3
+    }
+    bytes_copy(to_bytes(digits + "\0 "), 0, b, 148, 8)
+    return b
+}
+proc filled(text: String | Bytes): Bytes {
+    alloc b := to_bytes(text)
+    return b + bytes_repeat(0, (512 - length(b) % 512) % 512)
+}
+proc octal(n: Int): String {
+    alloc out := ""
+    for i in 0..11 {
+        out := f"{n & 7}" + out
+        n := n >> 3
+    }
+    return out + "\0"
+}
+proc line(text: String): String {
+    alloc n := length(string_bytes(text)) + 2
+    loop length(f"{n}") + 2 + length(string_bytes(text)) != n { n += 1 }
+    return f"{n} {text}\n"
+}
+# A pax header with these lines, for the next entry or, as "g", for all.
+proc pax(lines: List, letter: String := "x"): Bytes {
+    alloc text := ""
+    for one in lines { text += line(one) }
+    return block({letter: letter, size: octal(length(string_bytes(text)))}) + filled(text)
+}
+proc all(b: Bytes): List {
+    alloc out := []
+    alloc r := tar.Reader(b, {most: 1_000_000})
+    loop r.next() != none { append(out, [r.entry.name, r.entry.kind, r.entry.size, r.text()]) }
+    return out
+}
+proc head(b: Bytes) { return tar.entries(b)[0] }
+
+t.eq(all(block({name: "old/", letter: "\0", magic: ""}) + block({name: "old/a", letter: "\0", magic: "", size: octal(3)}) + filled("abc")),
+    [["old", "dir", 0, ""], ["old/a", "file", 3, "abc"]], "the oldest format")
+t.eq(all(block({name: "ab/", size: octal(3)}) + filled("abc") + block({})), [["ab", "dir", 0, ""], ["x", "file", 0, ""]], "a folder with something in it")
+t.eq(head(block({name: "b", prefix: "a"})).name, "a/b", "a name in two parts")
+t.eq(head(block({name: "b", prefix: "a", magic: "ustar  \0"})).name, "a/b", "the same from a program that mixed two formats")
+t.eq(head(block({name: "b", prefix: "14744640000\00014744640000\0", magic: "ustar  \0"})).name, "b", "no name but two times")
+t.eq(head(block({mtime: [128, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0]})).mtime, 8589934592000, "a binary number")
+t.eq(head(block({mtime: [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]})).mtime, -1000, "a negative one")
+t.eq(head(block({uid: "   1750 ", gid: "\0"})).uid, 1000, "blanks in front")
+t.eq(all(block({name: "n", letter: "Z", size: octal(2)}) + filled("hm")), [["n", "file", 2, "hm"]], "a kind nobody knows")
+t.eq(all(block({letter: "V", name: "backup"}) + block({name: "a"})), [["a", "file", 0, ""]], "the name of a volume")
+t.eq(all(block({letter: "L", size: octal(4)}) + filled("abc\0") + block({letter: "K", size: octal(3)}) + filled("def") + block({letter: "2"}))[0][:2], ["abc", "link"], "names of GNU")
+t.eq(head(block({letter: "K", size: octal(3)}) + filled("def") + block({letter: "2"})).to, "def", "where a link leads")
+alloc both := pax(["path=über/x", "mtime=1.25", "uid=77", "comment=has = and\nlines", "size=3", "uname="]) + block({user: "root", size: octal(9)}) + filled("abc") + block({name: "b"})
+t.eq([[e.name, e.mtime, e.uid, e.size, e.user] for e in tar.entries(both)], [["über/x", 1250, 77, 3, "root"], ["b", 0, 0, 0, ""]], "pax, for one entry only")
+both := pax(["uname=all", "mtime=5"], "g") + pax(["mtime=-1.5"]) + block({}) + block({}) + pax(["uname="], "g") + block({user: "own"})
+t.eq([[e.mtime, e.user] for e in tar.entries(both)], [[-1500, "all"], [5000, "all"], [5000, "own"]], "pax, for all")
+
+# Files with holes, in four formats: "ab" at 3, "c" at 8, 10 in all.
+alloc holes := "\0\0\0ab\0\0\0c\0"
+proc spots(list: List): Bytes {
+    alloc out := to_bytes([])
+    for n in list { out := out + to_bytes(octal(n)) }
+    return out
+}
+t.eq(all(block({letter: "S", size: octal(3), sparse: spots([3, 2, 8, 1, 10, 0]), real: octal(10), magic: "ustar  \0"}) + filled("abc")), [["x", "file", 10, holes]], "old GNU")
+t.eq(all(block({letter: "S", size: octal(3), sparse: spots([3, 1, 4, 1, 5, 0, 5, 0]), more: [1], real: octal(10), magic: "ustar  \0"}) + filled(spots([8, 1, 10, 0])) + filled("abc")), [["x", "file", 10, holes]], "with more of its map behind")
+t.eq(all(pax(["GNU.sparse.size=10", "GNU.sparse.numblocks=2", "GNU.sparse.offset=3", "GNU.sparse.numbytes=2", "GNU.sparse.offset=8", "GNU.sparse.numbytes=1"]) + block({size: octal(3)}) + filled("abc")), [["x", "file", 10, holes]], "0.0")
+t.eq(all(pax(["GNU.sparse.size=10", "GNU.sparse.name=real", "GNU.sparse.map=3,2,8,1"]) + block({size: octal(3)}) + filled("abc")), [["real", "file", 10, holes]], "0.1")
+t.eq(all(pax(["GNU.sparse.major=1", "GNU.sparse.minor=0", "GNU.sparse.realsize=10", "GNU.sparse.name=real"]) + block({size: octal(515)}) + filled("2\n3\n2\n8\n1\n") + filled("abc")), [["real", "file", 10, holes]], "1.0")
+alloc wide := pax(["GNU.sparse.size=5000000000000", "GNU.sparse.map=4999999999999,1"]) + block({name: "wide", size: octal(1)}) + filled("!")
+t.eq(head(wide).size, 5000000000000, "5 TB of nothing are passed over at once")
+t.eq(kind_of(proc() { tar.unpack(wide, "wide", {most: 1000000}) }), "ValueError", "and too many when most is said")
+
+# --- Damaged ones -------------------------------------------------------------------
+
+for one in [
+    ["no archive", to_bytes(str.repeat("no archive", 60))],
+    ["cut in a header", block({})[:300]],
+    ["cut in a file", block({size: octal(600)}) + filled("abc")],
+    ["a size with letters", block({size: "12x"})],
+    ["a size below zero", block({size: [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]})],
+    ["names of a gigabyte", block({letter: "L", size: octal(1 << 30)})],
+    ["the length of a line", block({letter: "x", size: octal(9)}) + filled("99 a=bcd\n") + block({})],
+    ["a line without =", pax(["abc"]) + block({})],
+    ["a line that does not end", block({letter: "x", size: octal(6)}) + filled("6 a=bc") + block({})],
+    ["a size with letters in pax", pax(["size=0x5"]) + block({})],
+    ["a header and nothing after it", pax(["path=a"])],
+    ["one of several parts", block({letter: "M"})],
+    ["a map that goes back", pax(["GNU.sparse.size=10", "GNU.sparse.map=5,2,3,1"]) + block({size: octal(3)}) + filled("abc")],
+    ["a map beyond the end", pax(["GNU.sparse.size=10", "GNU.sparse.map=9,2"]) + block({size: octal(2)}) + filled("ab")],
+    ["a map of more than there is", pax(["GNU.sparse.size=99", "GNU.sparse.map=0,50"]) + block({size: octal(2)}) + filled("ab")],
+    ["an odd map", pax(["GNU.sparse.size=99", "GNU.sparse.map=0,5,7"]) + block({size: octal(5)}) + filled("abcde")],
+    ["usual values without end", pax([f"path={str.repeat("p", 40000)}"], "g") + block({})]
+] {
+    t.eq(kind_of(proc() { tar.entries(one[1]) }), "ValueError", one[0])
+}
+t.eq(kind_of(proc() { tar.entries("not there") }), "FileError.NotFound", "no file")
+t.eq(kind_of(proc() { all(archive([["a", {}, "abcdef"]] )) }), "nothing")
+r := tar.Reader(archive([["a", {}, "abcdef"]]))
+r.next()
+t.eq(kind_of(proc() { r.rest(5) }), "ValueError", "more than asked for")
+
+# Whatever single bytes are changed: an error of its kind, or an archive.
+alloc kinds := {}
+alloc some := archive(strange)[:5120]
+for turn in 0..120 {
+    alloc b := to_bytes(some)
+    for i in 0..dice.between(1, 4) { b[dice.between(0, length(b) - 1)] := dice.between(0, 255) }
+    kinds[kind_of(proc() { all(b[:dice.between(1, 3) == 1 ? dice.between(0, length(b)) : length(b)]) })] := true
+}
+t.eq([k for k in kinds if k != "ValueError" and k != "nothing"], [], "damaged at random")
+
+# --- Unpacking what means harm ------------------------------------------------------
+
+files.save("outside.txt", "untouched")
+make_dir("outside")
+alloc places := 0
+# Every one alone, in a folder of its own. Gives the error, and what is in the folder.
+proc bad(entries: List, options: Dict := {}) {
+    places += 1
+    alloc why := kind_of(proc() { tar.unpack(archive(entries), f"p{places}/in", options) })
+    return [why, [p[length(f"p{places}/"):] for p in files.walk(f"p{places}")]]
+}
+t.eq(bad([["../a", {}, "x"]]), ["ValueError", ["in"]], "..")
+t.eq(bad([["a/../../b", {}, "x"]]), ["ValueError", ["in"]], ".. behind a name")
+t.eq(bad([["a/../b", {}, "x"]]), ["ValueError", ["in"]], ".. that would stay inside is refused as well")
+t.eq(bad([["..", {kind: "dir"}]]), ["ValueError", ["in"]], ".. alone")
+t.eq(bad([["/etc/a", {}, "x"]]), ["nothing", ["in", "in/etc", "in/etc/a"]], "a name from the root counts from the folder")
+t.eq(bad([["//./a//b", {}, "x"]]), ["nothing", ["in", "in/a", "in/a/b"]], "what means nothing")
+t.eq(bad([["./", {}, "x"]]), ["nothing", ["in"]], "the folder itself")
+t.eq(bad([[".", {}, "x"]]), ["ValueError", ["in"]], "no name")
+t.eq(bad([["hard", {kind: "hard", to: "../../outside.txt"}]])[0], "ValueError", "the same as a file outside")
+t.eq(bad([["hard", {kind: "hard", to: "no"}]])[0], "ValueError", "the same as nothing")
+t.eq(bad([["d", {kind: "dir"}], ["hard", {kind: "hard", to: "d"}]])[0], "ValueError", "the same as a folder")
+t.eq(bad([["tty", {kind: "char", major: 5}]])[0], "ValueError", "a device")
+t.eq(bad([["pipe", {kind: "pipe"}]])[0], "ValueError", "a pipe")
+t.eq(bad([["a", {}, "x"], ["a/b", {}, "y"]]), ["FileError.WrongKind", ["in", "in/a"]], "below a file")
+t.eq(bad([["a/b", {}, "x"], ["a", {}, "y"]]), ["FileError.WrongKind", ["in", "in/a", "in/a/b"]], "a file in place of a folder")
+t.eq(bad([["a", {}, str.repeat("x", 5000)]], {most: 5000}), ["ValueError", ["in"]], "too much")
+t.eq(bad([["a", {}, str.repeat("x", 5000)]], {most: 6000})[0], "nothing", "not too much")
+t.eq(kind_of(proc() { tar.unpack(whole, "none", {strip: -1}) }), "ValueError", "a strip of -1")
+t.eq(file_exists("none"), false)
+if windows {
+    for name in ["CON", "nul.txt", "a:b", "C:/a", "a\\..\\..\\b", "a.", "a ", "a?"] { t.eq(bad([[name, {}, "x"]])[0], "ValueError", name) }
+} else {
+    t.eq(bad([["a\\b", {}, "x"]]), ["nothing", ["in", "in/a\\b"]], "a name like any other")
+}
+if linked {
+    for to in ["/etc", "..", "../..", "a/../..", "a/..", "./../a", "/"] {
+        t.eq(bad([["l", {kind: "link", to: to}]]), ["ValueError", ["in"]], f"a link to {to}")
+    }
+    t.eq(bad([["a/l", {kind: "link", to: "../b"}], ["b", {}, "x"]]), ["nothing", ["in", "in/a", "in/a/l", "in/b"]], "a link that stays inside")
+    t.eq(bad([["a/b/l", {kind: "link", to: "../../.."}]])[0], "ValueError", "a link one step too far")
+    # in several steps: d leads to where the folder is, and a link below d would count wrongly
+    t.eq(bad([["d", {kind: "link", to: "."}], ["d/l", {kind: "link", to: "../a"}]])[0], "ValueError", "a link below a link")
+    t.eq(bad([["d", {kind: "dir"}], ["l", {kind: "link", to: "d"}], ["l/a", {}, "x"]])[0], "ValueError", "a file through a link of the archive")
+    t.eq(bad([["l", {kind: "link", to: "a"}], ["l", {}, "x"]]), ["nothing", ["in", "in/l"]], "a file in place of a link")
+    t.eq(read(f"p{places}/in/l"), "x")
+    t.eq(islink(f"p{places}/in/l"), false, "it is no link any more")
+    t.eq(bad([["l", {kind: "link", to: "a"}], ["h", {kind: "hard", to: "l"}]])[0], "nothing", "a second name of a link")
+    t.eq(link_target(f"p{places}/in/h"), "a")
+    t.eq(bad([["a/b/l", {kind: "link", to: "../.."}], ["h", {kind: "hard", to: "a/b/l"}]])[0], "ValueError", "which means something else elsewhere")
+    t.eq(bad([["d/f", {}, "x"], ["l", {kind: "link", to: "d"}], ["h", {kind: "hard", to: "l/f"}]])[0], "ValueError", "a second name through a link")
+    # a folder that becomes a link, and gets its rights at the end
+    t.eq(bad([["d", {kind: "dir", mode: 0}], ["d", {kind: "link", to: "e"}], ["e", {kind: "dir", mode: 0o700}]])[0], "FileError.WrongKind", "a link in place of a folder")
+    # with `trusted` links lead where they will, but nothing is written through them
+    t.eq(bad([["l", {kind: "link", to: "../../outside"}]], {trusted: true})[0], "nothing", "trusted")
+    t.eq(bad([["l", {kind: "link", to: "../../outside"}], ["l/a", {}, "x"]], {trusted: true})[0], "ValueError", "trusted, and through it")
+    # what somebody has made before is theirs, and is used
+    make_dir("mine/in")
+    make_link("../../outside", "mine/in/l")
+    tar.unpack(archive([["l", {kind: "dir"}], ["l/a", {}, "x"]]), "mine/in")
+    t.eq([islink("mine/in/l"), read("outside/a")], [true, "x"], "a link that was there before")
+    t.eq(kind_of(proc() { tar.unpack(archive([["l/b", {kind: "link", to: "../a"}]]), "mine/in") }), "ValueError", "behind it, no link leads up")
+    # packing a link keeps it one
+    make_link("one.txt", "in/link")
+    tar.pack("in/link", "link.tar")
+    t.eq([[e.kind, e.to] for e in tar.entries("link.tar")], [["link", "one.txt"]], "packed as a link")
+}
+t.eq([read("outside.txt"), [p for p in read_dir(".") if p == "a" or p == "b" or p == "hard"]], ["untouched", []], "nothing outside")
+
+# A file with several names is there once, and one that is in the way is not written into.
+make_dir("pair")
+files.save("pair/a", "both")
+alloc hard := true
+try { make_hard_link("pair/a", "pair/b") } except _ { hard := false }
+if hard {
+    tar.pack("pair", "pair.tar")
+    t.eq([[e.name, e.kind, e.to] for e in tar.entries("pair.tar")], [["pair", "dir", ""], ["pair/a", "file", ""], ["pair/b", "hard", "pair/a"]], "packed once")
+    tar.unpack("pair.tar", "pairs")
+    t.eq([read("pairs/pair/b"), file_info("pairs/pair/a").links], ["both", 2], "and two names again")
+    tar.unpack(archive([["a", {}, "new"]]), "pair")
+    t.eq([read("pair/a"), read("pair/b")], ["new", "both"], "the other name keeps what it had")
+}
+
+# --- What unpack can be told --------------------------------------------------------
+
+alloc tool := archive([["tool-1/", {kind: "dir", mode: 0o755}], ["tool-1/bin/run", {mode: 0o4755}, "run"], ["tool-1/README", {mode: 0}, "read me"], ["LICENSE", {}, "free"]])
+t.eq(tar.unpack(tool, "tool", {strip: 1}), 2, "strip")
+t.eq(files.walk("tool"), ["tool/README", "tool/bin", "tool/bin/run"], "without the first folder")
+t.eq(tar.unpack(tool, "some", {only: proc(e) {
+    if e.name != "LICENSE" { return false }
+    e.name := "licenses/tool"
+    return true
+}}), 1, "only")
+t.eq(files.walk("some"), ["some/licenses", "some/licenses/tool"], "under another name")
+files.save("some/licenses/tool", "mine")
+t.eq(tar.unpack(archive([["licenses/tool", {}, "theirs"], ["new", {}, "new"]]), "some", {keep: true}), 1, "keep")
+t.eq(read("some/licenses/tool"), "mine")
+alloc refused := []
+t.eq(tar.unpack(archive([["../a", {}, "abc"], ["b", {}, "fine"], ["tty", {kind: "char"}], ["b/c", {}, "x"]]), "rest", {wrong: proc(e, why) { append(refused, [e.name, why[:str_find(why, ":")]]) }}), 1, "wrong")
+t.eq([refused, read("rest/b")], [[["../a", "ValueError"], ["tty", "ValueError"], ["b/c", "FileError.WrongKind"]], "fine"], "the rest is there")
+t.eq(kind_of(proc() { tar.unpack(archive([["a", {}, str.repeat("x", 3000)]])[:2000], "cut", {wrong: proc(e, why) { t.check(false, "not asked") }}) }), "ValueError", "a damaged archive ends it")
+t.eq(files.walk("cut"), [], "and no half file stays")
+t.eq(kind_of(proc() { tar.unpack(tool, "some", {safe: true}) }), "ValueError", "an unknown option")
+if not windows {
+    alloc mask := umask()
+    t.eq([file_info("tool/bin/run").mode, file_info("tool/README").mode], [0o755 & ~mask, 0o600], "no other rights than usual ones, and its owner can use it")
+    tar.unpack(tool, "trust", {trusted: true})
+    t.eq([file_info("trust/tool-1/bin/run").mode, file_info("trust/tool-1/README").mode], [0o4755, 0], "trusted: as they were")
+    tar.unpack(archive([["d", {kind: "dir", mode: 0o555}], ["d/a", {}, "x"]]), "shut")
+    t.eq([file_info("shut/d").mode & 0o200, read("shut/d/a")], [0o200, "x"], "a folder nobody may write into gets its files")
+}
+t.finish()

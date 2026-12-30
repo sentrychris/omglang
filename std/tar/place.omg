@@ -1,0 +1,337 @@
+;;;omg
+
+# std/tar/place.omg: what comes out of an archive goes on the disk, below one folder and nowhere
+# else. For std/tar and std/zip.
+#
+# Whoever made an archive has chosen the names in it, and an archive can come from anybody. So
+#
+# - a name that leads out of the folder is refused, and one that begins with "/" counts from it;
+# - nothing is written through a link that came with the archive;
+# - such a link itself is refused when it leads out of the folder. ".." may stand at the beginning
+#   of its way only: behind a name, which can be another link, it could mean any place;
+# - a file that is in the way is removed and not written into: it can have other names elsewhere;
+# - files are closed to others until they are whole, and get their rights at the end, folders when
+#   everything is in them.
+#
+# With `trusted`, links may lead anywhere, and rights are as the archive has them. The rest holds.
+
+import "std/str" as str
+
+alloc _WINDOWS := env_get("OS") == "Windows_NT"
+alloc _PIECE := 262144
+alloc _LONGEST := 32768                # of a name. No system has longer paths
+alloc _DEVICES := ["CON", "PRN", "AUX", "NUL"]
+
+proc _info(path, follow := false) {
+    try { return file_info(path, follow) } except _: FileError { }
+    return none
+}
+
+# What Windows takes for something else than a plain name.
+proc is_strange(part: String): Bool {
+    for c in string_bytes(part) {
+        if c < 32 or c in [34, 42, 58, 60, 62, 63, 92, 124] { return true }      # "*:<>?\|
+    }
+    if part[-1:] == "." or part[-1:] == " " { return true }
+    alloc dot := str_find(part, ".")
+    alloc stem := str.to_upper(str.trim(dot < 0 ? part : part[:dot]))
+    if stem in _DEVICES { return true }
+    return length(stem) == 4 and stem[:3] in ["COM", "LPT"] and str_find("123456789", stem[3]) >= 0
+}
+
+proc below(folder: String, name: String): String {
+    if folder == "" or folder == "." { return name }
+    return folder[-1:] == "/" ? folder + name : folder + "/" + name
+}
+
+# Would a link lead out of the folder, when it is so many folders below it?
+proc _leads_out(to, deep) {
+    if to[:1] == "/" or _WINDOWS and (str_find(to, "\\") >= 0 or str_find(to, ":") >= 0) { return true }
+    alloc up := 0
+    alloc down := false
+    for part in str.split(to, "/") {
+        if part == "" or part == "." { continue }
+        if part != ".." {
+            down := true
+            continue
+        }
+        up += 1
+        if down or up > deep { return true }
+    }
+    return false
+}
+
+class Place {
+    # `o`: keep, trusted, owner, strip, wrong. `who` begins the errors.
+    proc init(folder: String, o: Dict, who: String) {
+        self._root := folder
+        self._o := o
+        self._who := who
+        self._mask := umask()
+        # The links that came with this archive, by their numbers on the disk: where a disk takes
+        # A and a for the same, names would not do.
+        self._links := {}
+        # Folders that are known to be there: false for those that lie behind a link that was
+        # there before.
+        self._made := {}
+        self._ours := {}               # those that were not there before
+        self._late := []               # [path, entry, its number on the disk]: what they get at the end
+        self._entry := none
+        self._reading := false         # an error of the archive is not one of this entry
+        if not is_dir(folder) {
+            make_dir(folder)
+            self._ours[folder] := true
+        }
+        self._made[folder] := true
+    }
+
+    # Put an entry there. What is in a file comes from `from.read(most)`. `hole`, if there is one,
+    # says how many zeros come next, and passes over them. False when it was left out.
+    proc put(e: Dict, from: Dict, hole: Proc | None := none): Bool {
+        if self._o.wrong == none { return self._put(e, from, hole) }
+        try { return self._put(e, from, hole) } except x {
+            # When the disk is full, or the archive damaged, the next one is no better.
+            alloc its := str.starts_with(x, "ValueError") or str.starts_with(x, "FileError")
+            if self._reading or not its or str.starts_with(x, "FileError.Full") { raise() }
+            self._o.wrong(e, x)
+        }
+        return false
+    }
+
+    proc _no(text) { raise("ValueError", f"{self._who} ('{self._entry.name}'): {text}") }
+
+    # The parts of a name, without what means nothing in it.
+    proc _parts(name) {
+        if length(name) > _LONGEST { self._no("a name longer than any path") }
+        alloc out := []
+        for part in str.split(name, "/") {
+            if part == "" or part == "." { continue }
+            if part == ".." { self._no("a name with '..' in it, which leads out of the folder") }
+            if _WINDOWS and is_strange(part) { self._no("Windows has no such names") }
+            append(out, part)
+        }
+        return self._o.strip > 0 ? out[self._o.strip:] : out
+    }
+
+    # Is this a link from the archive?
+    proc _came(at) {
+        alloc it := _info(at)
+        return it != none and it.kind == "link" and has_key(self._links, f"{it.dev}:{it.inode}")
+    }
+
+    # The folder in which something goes, made if it is not there.
+    proc _folder(parts) {
+        alloc at := self._root
+        alloc plain := true
+        for i in 0..length(parts) - 1 {
+            alloc above := at
+            at := below(at, parts[i])
+            if has_key(self._made, at) {
+                plain := self._made[at]
+                continue
+            }
+            if self._came(at) { self._no(f"it would go through '{at}', a link that came with the archive") }
+            alloc there := _info(at)
+            if there == none {
+                make_dir(at)
+                self._ours[at] := true
+            } elif there.kind != "dir" {
+                # a link that was there before is the user's own
+                if there.kind != "link" or not is_dir(at) { raise("FileError.WrongKind", f"{self._who} ('{self._entry.name}'): '{at}' is not a folder") }
+                plain := false
+            }
+            self._made[at] := plain
+        }
+        return at
+    }
+
+    # Nothing is in the way any more at `at`.
+    proc _free(at) {
+        alloc there := _info(at)
+        if there == none { return none }
+        if there.kind != "dir" { return file_remove(at) }
+        # An empty one can go: nothing is lost with it.
+        if has_key(self._made, at) or length(read_dir(at)) > 0 { raise("FileError.WrongKind", f"{self._who} ('{self._entry.name}'): '{at}' is a folder") }
+        remove_dir(at)
+        # It may have been made under this name in other letters, where a disk takes both for the
+        # same: a link can be there next.
+        self._made := {}
+        self._made[self._root] := true
+    }
+
+    proc _put(e, from, hole) {
+        self._entry := e
+        self._reading := false
+        alloc parts := self._parts(e.name)
+        alloc kind := e.kind
+        if length(parts) == 0 {
+            if kind != "dir" {
+                if self._o.strip > 0 { return false }
+                self._no("it has no name")
+            }
+            if self._o.strip == 0 { self._later(self._root, e) }
+            return false
+        }
+        alloc folder := self._folder(parts)
+        alloc at := below(folder, parts[-1])
+        if kind == "dir" { return self._dir(e, at, self._made[folder]) }
+        if self._o.keep and _info(at) != none { return false }
+        if kind == "file" { return self._file(e, at, from, hole) }
+        if kind == "link" { return self._link(e, at, e.to, length(parts) - 1, self._made[folder]) }
+        if kind == "hard" { return self._hard(e, at, length(parts) - 1, self._made[folder]) }
+        if kind == "pipe" and self._o.trusted {
+            self._free(at)
+            make_fifo(at, 384)
+            self._finish(at, e)
+            return true
+        }
+        self._no(f"it is no file, folder or link, but '{kind}'")
+    }
+
+    proc _file(e, at, from, hole) {
+        self._free(at)
+        alloc h := file_open(at, "xb", 384)
+        alloc good := false
+        try {
+            alloc pos := 0
+            alloc gap := false
+            loop true {
+                if hole != none {
+                    alloc n := hole()
+                    if n > 0 {
+                        pos += n
+                        file_seek(h, pos)
+                        gap := true
+                    }
+                }
+                self._reading := true
+                alloc b := from.read(_PIECE)
+                self._reading := false
+                if length(b) == 0 { break }
+                file_write(h, b)
+                pos += length(b)
+                gap := false
+            }
+            if gap { file_truncate(h, pos) }
+            alloc open := h
+            h := none
+            file_close(open)
+            self._finish(at, e)
+            good := true
+        } finally {
+            if h != none { try { file_close(h) } except _ { } }
+            if not good { try { file_remove(at) } except _ { } }
+        }
+        return true
+    }
+
+    # Owner, rights and time.
+    proc _finish(at, e) {
+        if self._o.owner and e.uid >= 0 { file_set_owner(at, e.uid, e.gid) }
+        alloc dir := e.kind == "dir"
+        # with nothing said, what a new file or folder gets
+        alloc mode := (dir ? 511 : 438) & ~self._mask
+        if e.mode != none { mode := self._o.trusted ? e.mode & 4095 : (e.mode & 511 & ~self._mask) | (dir ? 448 : 384) }
+        chmod(at, mode)
+        if e.mtime != none { file_set_mtime(at, e.mtime) }
+    }
+
+    proc _dir(e, at, plain) {
+        alloc there := _info(at)
+        if there != none and there.kind != "dir" {
+            # A link to a folder that somebody has made before stays.
+            if there.kind == "link" and is_dir(at) and not self._came(at) {
+                self._made[at] := false
+                return true
+            }
+            if self._o.keep { return false }
+            self._free(at)
+            there := none
+        }
+        if there == none {
+            make_dir(at)
+            chmod(at, 448)
+            self._ours[at] := true
+        }
+        self._made[at] := plain
+        self._later(at, e)
+        return true
+    }
+
+    # What a folder gets when all is in it. One that was there before stays as it is.
+    proc _later(at, e) {
+        if not has_key(self._ours, at) { return none }
+        alloc it := _info(at)
+        append(self._late, [at, e, f"{it.dev}:{it.inode}"])
+    }
+
+    proc _link(e, at, to, deep, plain) {
+        if not self._o.trusted and _leads_out(to, plain ? deep : 0) { self._no(f"a link to '{to}', which leads out of the folder") }
+        self._free(at)
+        make_link(to, at)
+        alloc it := _info(at)
+        if it != none { self._links[f"{it.dev}:{it.inode}"] := true }
+        if self._o.owner and e.uid >= 0 { file_set_owner(at, e.uid, e.gid) }
+        return true
+    }
+
+    # Another name of a file that came before, or a copy where the disk has no second names.
+    proc _hard(e, at, deep, plain) {
+        alloc parts := self._parts(e.to)
+        alloc from := self._root
+        for part in parts {
+            alloc it := from == self._root ? none : _info(from)
+            if it != none and it.kind == "link" { self._no(f"it is the same as '{e.to}', which is behind a link") }
+            from := below(from, part)
+        }
+        alloc there := length(parts) == 0 ? none : _info(from)
+        if there == none { self._no(f"it is the same as '{e.to}', which is not there") }
+        # A link means something else in another folder.
+        if there.kind == "link" { return self._link(e, at, link_target(from), deep, plain) }
+        if there.kind != "file" { self._no(f"it is the same as '{e.to}', which is no file") }
+        if at == from { return true }
+        self._free(at)
+        try {
+            make_hard_link(from, at)
+            return true
+        } except _: FileError { }
+        alloc h := file_open(from, "rb")
+        try { return self._file(e, at, {read: proc(most) { return file_read(h, most) }}, none) } finally { file_close(h) }
+    }
+
+    # What folders get, the inner ones first: a time that was set for one would not outlast the
+    # next file in it. `quiet`: after an error, when what goes wrong here is not the first thing.
+    proc end(quiet: Bool := false) {
+        alloc seen := {}
+        loop length(self._late) > 0 {
+            alloc [at, e, number] := list_pop(self._late)
+            if has_key(seen, number) { continue }
+            seen[number] := true
+            # Something else can be there by now, such as a link to a folder elsewhere.
+            alloc it := _info(at)
+            if it == none or it.kind != "dir" or f"{it.dev}:{it.inode}" != number { continue }
+            self._entry := e
+            try { self._finish(at, e) } except x {
+                if quiet { continue }
+                if self._o.wrong == none { raise() }
+                self._o.wrong(e, x)
+            }
+        }
+    }
+}
+
+# Calls `fn` with a path beside `to`, and gives what was written there its name when all went well.
+# Anything else than a path is handed on as it is.
+proc whole(to: String | List | Int | Dict, fn: Proc) {
+    if type_of(to) != 4 { return fn(to) }
+    if is_dir(to) { raise("FileError.WrongKind", f"'{to}' is a folder") }
+    alloc at := length(to)
+    loop at > 0 and to[at - 1] != "/" and not (_WINDOWS and to[at - 1] == "\\") { at -= 1 }
+    alloc new := f"{to[:at]}.{to[at:]}.{getpid()}.new"
+    alloc good := false
+    try {
+        fn(new)
+        file_rename(new, to)
+        good := true
+    } finally { if not good { try { file_remove(new) } except _ { } } }
+}
