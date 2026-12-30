@@ -1,0 +1,1102 @@
+;;;omg
+
+# tools/code/grammar/pattern.omg
+#
+# Reads regular expressions, for onig.omg: those of TextMate's grammars, written for the library Oniguruma, and those of JavaScript, which people
+# type into the fields for searching (always as with JavaScript's flag "u").
+#
+#     alloc r := pattern.read("(?<!\\w)(if|else)\\b", {})
+#     r.tree      a tree of the nodes below       r.groups    how many groups, the whole not counted
+#     r.names     {name: numbers of the groups}   r.wrong     "" or what is wrong with it   r.nodes     the node of each group
+
+import "../../browser/classes.omg" as classes
+import "../../browser/class_tables.omg" as tables
+import "std/list" as lists
+import "../../lib/utf8.omg" as utf8
+
+# A node: [kind, a, b, c, d, ...]; what is behind that belongs to onig.omg.
+alloc EMPTY := 0
+alloc CHAR := 1                # a: the character
+alloc SET := 2                 # a: a set of characters, b: the small letter that it is in both cases, or 0, c: was it "."?
+alloc CAT := 3                 # a: nodes, one behind the other
+alloc ALT := 4                 # a: nodes, one of them
+alloc GROUP := 5               # a: node, b: its number
+alloc REP := 6                 # a: node, b: least, c: most or -1, d: GREEDY, LAZY, POSSESSIVE
+alloc LOOK := 7                # a: node, b: behind?, c: must it not be there?
+alloc ATOM := 8                # a: node: the first way that fits, and no other
+alloc AGAIN := 9               # a: numbers of groups, b: small and capital letters are the same
+alloc CALL := 10               # a: number of a group
+alloc PEEK := 11               # a: a set in which the next character is, or (b) the one before
+alloc BOUND := 12              # a: \B?, b: only letters of ASCII?, c: and the two that are one of them in the other case
+alloc BOS := 13
+alloc GPOS := 14
+alloc KEEP := 15
+alloc IF := 16                 # a: numbers of groups, b: yes, c: no
+alloc NEVER := 17
+
+alloc GREEDY := 0
+alloc LAZY := 1
+alloc POSSESSIVE := 2
+
+proc node(kind, a, b, c, d) { return [kind, a, b, c, d, none, none, 0, -1] }
+
+# --- sets of characters --------------------------------------------------------------------------------------
+#
+# [characters 0 to 63 as bits, 64 to 127, the others, ends]. The others: a row of numbers, from and to of each stretch, or
+# something that is only worked out when a text has such characters: ["p", name], ["or", x, y], ["and", x, y], ["not", x].
+# ends: 1: the end of the text (or, behind, its beginning) fits as well; 2: the end when a "\n" is before it.
+
+alloc HIGH := [128, 0x10FFFF]
+
+proc set_none(): List { return [0, 0, [], 0] }
+proc bits(from: Int, to: Int): Int {
+    # from..=to, both 0 to 63
+    alloc all := to - from == 63 ? -1 : ~(-1 << to - from + 1)
+    return all << from
+}
+proc set_range(a: Int, b: Int): List {
+    alloc lo := a < 64 ? bits(a, b < 63 ? b : 63) : 0
+    alloc hi := b >= 64 and a < 128 ? bits(a > 64 ? a - 64 : 0, b < 127 ? b - 64 : 63) : 0
+    return [lo, hi, b >= 128 ? [a > 128 ? a : 128, b] : [], 0]
+}
+proc set_of(text: String): List {
+    alloc out := set_none()
+    for c in string_bytes(text) { if c < 64 { out[0] := out[0] | 1 << c } else { out[1] := out[1] | 1 << c - 64 } }
+    return out
+}
+proc is_row(h): Bool { return length(h) == 0 or type_of(h[0]) == 2 }
+proc high_not(h) {
+    if is_row(h) { return classes.in_both(classes.others(h), HIGH) }
+    return h[0] == "not" ? h[1] : ["not", h]
+}
+proc high_or(a, b) {
+    if length(a) == 0 { return b }
+    if length(b) == 0 { return a }
+    if is_row(a) and a[0] == 128 and a[1] == 0x10FFFF { return a }
+    if is_row(b) and b[0] == 128 and b[1] == 0x10FFFF { return b }
+    if is_row(a) and is_row(b) { return classes.set_of([*a, *b]) }
+    return a == b ? a : ["or", a, b]
+}
+proc high_and(a, b) {
+    if length(a) == 0 or length(b) == 0 { return [] }
+    if is_row(a) and a[0] == 128 and a[1] == 0x10FFFF { return b }
+    if is_row(b) and b[0] == 128 and b[1] == 0x10FFFF { return a }
+    if is_row(a) and is_row(b) { return classes.in_both(a, b) }
+    return a == b ? a : ["and", a, b]
+}
+proc set_or(a: List, b: List): List { return [a[0] | b[0], a[1] | b[1], high_or(a[2], b[2]), a[3] | b[3]] }
+proc set_and(a: List, b: List): List { return [a[0] & b[0], a[1] & b[1], high_and(a[2], b[2]), a[3] & b[3]] }
+proc set_not(a: List): List { return [~a[0], ~a[1], high_not(a[2]), 0] }
+
+# The others as a row of numbers.
+proc high_row(h): List {
+    if is_row(h) { return h }
+    match h[0] {
+        case "p" { return classes.in_both(whole(h[1]), HIGH) }
+        case "or" { return classes.together(high_row(h[1]), high_row(h[2])) }
+        case "and" { return classes.in_both(high_row(h[1]), high_row(h[2])) }
+        else { return classes.in_both(classes.others(high_row(h[1])), HIGH) }
+    }
+}
+
+# Kinds of characters by the names that Oniguruma has, small and without "_": those of ASCII among them are known here, the tables of
+# Unicode are only unpacked when somebody needs the others.
+alloc LOW := {
+    word: "az AZ 09 __", alpha: "az AZ", alnum: "az AZ 09", upper: "AZ", lower: "az", digit: "09", xdigit: "09 AF af", ascii: "\0\x7f",
+    any: "\0\x7f", space: "\t\r   ", blank: "\t\t   ", cntrl: "\0\x1f \x7f\x7f", graph: "!~", print: " ~", punct: "!/ :@ [` {~",
+    l: "AZ az", letter: "AZ az", lc: "AZ az", casedletter: "AZ az", lu: "AZ", uppercaseletter: "AZ", ll: "az", lowercaseletter: "az", lt: "", lm: "", lo: "",
+    m: "", mn: "", mc: "", me: "", n: "09", nd: "09", decimalnumber: "09", number: "09", nl: "", no: "",
+    p: "!# %* ,/ :; ?@ [] __ {{ }}", pc: "__", pd: "--", ps: "(( [[ {{", pe: ")) ]] }}", pi: "", pf: "", po: "!# %' ** ,, ./ :; ?@ \\\\",
+    s: "$$ ++ <> ^^ `` || ~~", sm: "++ <> || ~~", sc: "$$", sk: "^^ ``", so: "", z: "   ", zs: "   ", zl: "", zp: "", alphabetic: "az AZ", uppercase: "AZ",
+    lowercase: "az", whitespace: "\t\r   "
+}
+proc low_of(text: String): List {
+    alloc out := set_none()
+    alloc b := string_bytes(text)
+    alloc i := 0
+    loop i + 1 < length(b) {
+        out := set_or(out, set_range(b[i], b[i + 1]))
+        i += 3
+    }
+    return out
+}
+proc plain_name(name: String): String {
+    alloc out := ""
+    for c in name { if c not in " _-" { out += c >= "A" and c <= "Z" ? chr(ascii(c) + 32) : c } }
+    return out
+}
+
+alloc known := {}              # {plain name: [which table, the name there]}, once somebody asks
+proc known_names(): Dict {
+    if length(known) > 0 { return known }
+    for [which, list] in [["kind", tables.kind_names()], ["script", tables.script_names()], ["has", tables.names()]] {
+        alloc word := ""
+        for c in list + " " {
+            if c == " " or c == "/" {
+                alloc plain := plain_name(word)
+                if not has_key(known, plain) { known[plain] := [which, word] }
+                word := ""
+            } else { word += c }
+        }
+    }
+    for each in ["L", "Letter", "M", "Mark", "N", "Number", "P", "Punctuation", "S", "Symbol", "Z", "Separator", "C", "Other", "LC", "Cased_Letter", "Cn", "Unassigned"] { known[plain_name(each)] := ["kind", each] }
+    return known
+}
+alloc wholes := {}
+# All characters of a kind, as a row of numbers, or none.
+proc whole(name: String): List? {
+    if has_key(wholes, name) { return wholes[name] }
+    alloc out := none
+    match name {
+        case "word" { out := classes.union([classes.having("Alphabetic"), classes.of_kind("M"), classes.of_kind("Nd"), classes.of_kind("Pc")]) }
+        case "alpha" { out := classes.having("Alphabetic") }
+        case "alnum" { out := classes.together(classes.having("Alphabetic"), classes.of_kind("Nd")) }
+        case "upper" { out := classes.having("Uppercase") }
+        case "lower" { out := classes.having("Lowercase") }
+        case "digit" { out := classes.of_kind("Nd") }
+        case "xdigit" { out := [48, 57, 65, 70, 97, 102] }
+        case "ascii" { out := [0, 127] }
+        case "any" { out := [0, 0x10FFFF] }
+        case "space" { out := [9, 13, 32, 32, 0x85, 0x85, 0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029, 0x202F, 0x202F, 0x205F, 0x205F, 0x3000, 0x3000] }
+        case "jsspace" { out := [9, 13, 32, 32, 0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029, 0x202F, 0x202F, 0x205F, 0x205F, 0x3000, 0x3000, 0xFEFF, 0xFEFF] }
+        case "blank" { out := classes.together([9, 9], classes.of_kind("Zs")) }
+        case "cntrl" { out := classes.of_kind("Cc") }
+        case "punct" { out := classes.set_of([*classes.of_kind("P"), 36, 36, 43, 43, 60, 62, 94, 94, 96, 96, 124, 124, 126, 126]) }
+        case "graph", "print" {
+            alloc no := classes.union([classes.of_kind("Cc"), classes.of_kind("Cn"), classes.of_kind("Cs"), name == "graph" ? classes.together(classes.of_kind("Z"), [9, 13]) : []])
+            out := classes.others(no)
+        }
+        else {
+            alloc names := known_names()
+            if has_key(names, name) {
+                alloc [which, its] := names[name]
+                out := which == "kind" ? classes.of_kind(its) : (which == "script" ? classes.of_script(its, false) : classes.having(its))
+            }
+        }
+    }
+    wholes[name] := out
+    return out
+}
+# Rows that are short enough to be there at once.
+alloc SPACE := [0x85, 0x85, 0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029, 0x202F, 0x202F, 0x205F, 0x205F, 0x3000, 0x3000]
+alloc JS_SPACE := [0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029, 0x202F, 0x202F, 0x205F, 0x205F, 0x3000, 0x3000, 0xFEFF, 0xFEFF]
+alloc named := {}
+# The set of a kind, or none when there is no such name.
+proc set_named(name: String): List? {
+    if has_key(named, name) { return named[name] }
+    alloc out := none
+    if has_key(LOW, name) {
+        out := low_of(LOW[name])
+        out[2] := name == "space" or name == "whitespace" ? SPACE : (name == "ascii" or name == "xdigit" ? [] : (name == "any" ? HIGH : ["p", name]))
+    } elif name == "jsspace" { out := [*low_of(LOW.space)[:2], JS_SPACE, 0] } else {
+        alloc all := whole(name)
+        if all != none {
+            out := set_none()
+            alloc i := 0
+            loop i < length(all) and all[i] < 128 {
+                out := set_or(out, set_range(all[i], all[i + 1] < 127 ? all[i + 1] : 127))
+                i += 2
+            }
+            out[2] := classes.in_both(all, HIGH)
+        }
+    }
+    named[name] := out
+    return out
+}
+
+# Kinds that only have letters of one case.
+proc one_case(high): Bool {
+    if is_row(high) { return false }
+    if high[0] == "p" { return high[1] in ["lu", "ll", "lt", "upper", "lower", "uppercase", "lowercase", "uppercaseletter", "lowercaseletter"] }
+    return one_case(high[1]) or high[0] != "not" and one_case(high[2])
+}
+# The same with every letter in both cases.
+proc both_cases(s: List): List {
+    if one_case(s[2]) { s := [s[0], s[1], high_row(s[2]), s[3]] }
+    alloc up := s[1] & 0x7FFFFFE
+    alloc low := s[1] >> 32 & 0x7FFFFFE
+    alloc out := [s[0], s[1] | up << 32 | low, s[2], s[3]]
+    if not is_row(s[2]) { return out }
+    if (out[1] & 1 << 11) != 0 { out[2] := high_or(out[2], [0x212A, 0x212A]) }
+    if (out[1] & 1 << 19) != 0 { out[2] := high_or(out[2], [0x17F, 0x17F]) }
+    if length(s[2]) == 0 or s[2][0] == 128 and s[2][1] == 0x10FFFF { return out }
+    alloc all := partners()
+    alloc row: List := s[2]
+    alloc more := []
+    alloc at := 0
+    alloc i := 0
+    loop i < length(all) {
+        loop at < length(row) and row[at + 1] < all[i] { at += 2 }
+        if at >= length(row) { break }
+        if row[at] <= all[i] {
+            alloc c: Int := all[i + 1]
+            if c < 128 { out := set_or(out, set_range(c, c)) } else {
+                append(more, c)
+                append(more, c)
+            }
+        }
+        i += 2
+    }
+    if length(more) > 0 { out[2] := classes.together(out[2], more) }
+    return out
+}
+# All characters from 128 with another that is the same but for its case, in their order: [character, the other, character, the other, ...].
+alloc PARTNERS := []
+proc partners(): List {
+    if length(PARTNERS) == 0 {
+        alloc both := []
+        for key, those in classes.alike(true) {
+            alloc c := int(key)
+            if c >= 128 { for o in those { if o != c { append(both, c << 32 | o) } } }
+        }
+        for x in lists.sort(both) {
+            append(PARTNERS, x >> 32)
+            append(PARTNERS, x & 0xFFFFFFFF)
+        }
+    }
+    return PARTNERS
+}
+proc one_of(c: Int): List { return set_range(c, c) }
+
+# --- the reader ----------------------------------------------------------------------------------------------
+
+alloc F_CASE := 1              # small and capital letters are the same
+alloc F_DOT := 2               # "." is also "\n"
+alloc F_SPACED := 4            # blanks and comments mean nothing
+alloc F_LINES := 8             # JavaScript: "^" and "$" at every line
+alloc F_ASCII := 16            # (?W), (?D), (?S), (?P): only characters of ASCII are letters, digits, blanks
+
+alloc S := []                  # the pattern, as characters
+alloc I := 0                   # where the reader is
+alloc N := 0
+alloc FL := 0
+alloc JS := false
+alloc GROUPS := 0
+alloc NODES := []              # the node of each group, by its number
+alloc NAMES := {}
+alloc CALLS := []              # nodes that call a group by its name, and the numbers to look up
+alloc WRONG := ""
+alloc DEEP := 0
+
+proc wrong(text) {
+    if WRONG == "" { WRONG := text }
+    I := N
+    return none
+}
+proc hex_of(c) { return c >= 48 and c <= 57 ? c - 48 : (c >= 97 and c <= 102 ? c - 87 : (c >= 65 and c <= 70 ? c - 55 : -1)) }
+# At most `most` digits; -1 when there is none.
+proc hex_digits(most) {
+    alloc v := -1
+    loop most > 0 and I < N and hex_of(S[I]) >= 0 {
+        v := (v < 0 ? 0 : v) * 16 + hex_of(S[I])
+        I += 1
+        most -= 1
+    }
+    return v
+}
+proc octal_digits(most) {
+    alloc v := 0
+    loop most > 0 and I < N and S[I] >= 48 and S[I] <= 55 {
+        v := v * 8 + S[I] - 48
+        I += 1
+        most -= 1
+    }
+    return v
+}
+proc number() {
+    alloc v := -1
+    loop I < N and S[I] >= 48 and S[I] <= 57 and v < 100000 {
+        v := (v < 0 ? 0 : v) * 10 + S[I] - 48
+        I += 1
+    }
+    return v
+}
+proc next_is(text: String): Bool {
+    alloc b := string_bytes(text)
+    if I + length(b) > N { return false }
+    for k in 0..length(b) { if S[I + k] != b[k] { return false } }
+    return true
+}
+
+proc one(c) {
+    if (FL & F_CASE) == 0 { return node(CHAR, c, none, none, none) }
+    if c < 128 {
+        alloc low := c >= 65 and c <= 90 ? c + 32 : c
+        if low < 97 or low > 122 { return node(CHAR, c, none, none, none) }
+        return node(SET, both_cases(one_of(c)), low, none, none)
+    }
+    alloc all := classes.alike(true)
+    if not has_key(all, c) { return node(CHAR, c, none, none, none) }
+    alloc set := set_none()
+    for each in all[c] { set := set_or(set, one_of(each)) }
+    return node(SET, set, 0, none, none)
+}
+proc of_set(set) { return node(SET, set, 0, none, none) }
+proc peek(set, behind) { return node(PEEK, set, behind, none, none) }
+
+# What \w and its like are, or none for another letter.
+proc letter_set(c) {
+    alloc name := none
+    match c | 32 {
+        case 119 { name := "word" }
+        case 100 { name := "digit" }
+        case 115 { name := JS ? "jsspace" : "space" }
+        case 104 { if not JS { name := "xdigit" } }
+    }
+    if name == none { return none }
+    alloc set := set_named(name)
+    if JS and name != "jsspace" { set := [set[0], set[1], (FL & F_CASE) != 0 and name == "word" ? [0x17F, 0x17F, 0x212A, 0x212A] : [], 0] }
+    if (FL & F_ASCII) != 0 { set := [set[0], set[1], [], 0] }
+    return (c & 32) == 0 ? set_not(set) : set
+}
+
+# "{Name}" behind \p or \P.
+proc property(not_it) {
+    if I >= N or S[I] != 123 { return JS ? wrong("Invalid property name") : one(not_it ? 80 : 112) }
+    alloc end := I
+    loop end < N and S[end] != 125 { end += 1 }
+    if end >= N { return wrong("invalid character property name {p}") }
+    alloc name := ""
+    for c in S[I + 1:end] { name += chr(c) }
+    I := end + 1
+    if name[:1] == "^" and not JS {
+        name := name[1:]
+        not_it := not not_it
+    }
+    alloc set := none
+    if JS {
+        alloc at := str_find(name, "=")
+        alloc row := at < 0 ? classes.property(name, none) : classes.property(name[:at], name[at + 1:])
+        if row != none {
+            set := set_none()
+            for i in 0..length(row) // 2 {
+                if row[2 * i] >= 128 { break }
+                set := set_or(set, set_range(row[2 * i], row[2 * i + 1] < 127 ? row[2 * i + 1] : 127))
+            }
+            set[2] := classes.in_both(row, HIGH)
+        }
+    } else { set := set_named(plain_name(name)) }
+    if set == none { return wrong(JS ? "Invalid property name" : "invalid character property name {" + name + "}") }
+    if not_it { set := set_not(set) }
+    return of_set(JS and (FL & F_CASE) != 0 ? both_cases(set) : set)
+}
+
+# A character that is written with a backslash, behind it: its number, or -1 when it is none of these.
+proc special_char(in_class) {
+    alloc c := S[I]
+    I += 1
+    match c {
+        case 110 { return 10 }
+        case 116 { return 9 }
+        case 114 { return 13 }
+        case 102 { return 12 }
+        case 118 { return 11 }
+        case 97 { if not JS { return 7 } }
+        case 101 { if not JS { return 27 } }
+        case 98 { if in_class { return 8 } }
+        case 120 {
+            if not JS and I < N and S[I] == 123 {
+                alloc from := I
+                I += 1
+                alloc v := hex_digits(8)
+                if v >= 0 and I < N and S[I] == 125 {
+                    I += 1
+                    return v > 0x10FFFF ? 0x10FFFF : v
+                }
+                I := from
+                return 120
+            }
+            alloc v := hex_digits(2)
+            if JS and (v < 0 or hex_of(S[I - 2]) < 0) { return wrong("Invalid escape") ?? 0 }
+            return v < 0 ? (JS ? 120 : 0) : v
+        }
+        case 117 {
+            if JS and I < N and S[I] == 123 {
+                I += 1
+                alloc v := hex_digits(8)
+                if v < 0 or v > 0x10FFFF or I >= N or S[I] != 125 { return wrong("Invalid Unicode escape") ?? 0 }
+                I += 1
+                return v
+            }
+            alloc from := I
+            alloc v := hex_digits(4)
+            if I - from < 4 {
+                if JS { return wrong("Invalid Unicode escape") ?? 0 }
+                wrong("too short digit string")
+                return 0
+            }
+            if JS and v >= 0xD800 and v < 0xDC00 and next_is("\\u") {
+                alloc back := I
+                I += 2
+                alloc low := hex_digits(4)
+                if low >= 0xDC00 and low < 0xE000 { return 0x10000 + (v - 0xD800 << 10) + low - 0xDC00 }
+                I := back
+            }
+            return v
+        }
+        case 111 {
+            if not JS and I < N and S[I] == 123 {
+                I += 1
+                alloc v := octal_digits(11)
+                if I < N and S[I] == 125 { I += 1 }
+                return v
+            }
+        }
+        case 99 {
+            if I < N {
+                alloc v := S[I]
+                I += 1
+                if JS and not ((v | 32) >= 97 and (v | 32) <= 122) { return wrong("Invalid unicode escape") ?? 0 }
+                return v == 63 ? 127 : v & 31
+            }
+            return wrong("\\c at end of pattern") ?? 0
+        }
+        case 67 {
+            if not JS and next_is("-") and I + 1 < N {
+                I += 2
+                return S[I - 1] & 31
+            }
+        }
+        case 77 {
+            if not JS and next_is("-") and I + 1 < N {
+                I += 2
+                return S[I - 1] & 255 | 128
+            }
+        }
+        case 48 {
+            if JS {
+                if I < N and S[I] >= 48 and S[I] <= 57 { return wrong("Invalid decimal escape") ?? 0 }
+                return 0
+            }
+            return octal_digits(2)
+        }
+    }
+    I -= 1
+    return -1
+}
+proc is_syntax(c, in_class) { return c < 128 and c >= 33 and str_find("^$\\.*+?()[]{}|/" + (in_class ? "-" : ""), chr(c)) >= 0 }
+
+# "[...]", behind the "[".
+proc char_class(): List {
+    alloc not_it := false
+    if I < N and S[I] == 94 {
+        not_it := true
+        I += 1
+    }
+    DEEP += 1
+    if DEEP > 200 { wrong("too deep nest level in character class") }
+    alloc set := set_none()
+    alloc all := none                    # what the parts before "&&" have in common
+    alloc first := true
+    alloc last := -1                     # a character that can begin a range
+    loop true {
+        if I >= N {
+            wrong(JS ? "Unterminated character class" : "premature end of char-class")
+            break
+        }
+        alloc c := S[I]
+        alloc one := -1
+        alloc many := none
+        if c == 93 and (not first or JS or not closes_later(I + 1)) {
+            I += 1
+            if first and not JS { wrong("empty char-class") }
+            break
+        }
+        I += 1
+        if c == 91 and not JS {
+            many := I < N and S[I] == 58 ? posix() : none
+            if many == none { many := char_class() }
+        } elif c == 38 and not JS and I < N and S[I] == 38 {
+            I += 1
+            all := all == none ? set : set_and(all, set)
+            set := set_none()
+            last := -1
+            first := false
+            continue
+        } elif c == 92 {
+            if I >= N {
+                wrong("end pattern at escape")
+                break
+            }
+            [one, many] := class_escape()
+        } else { one := c }
+        first := false
+        # a range?
+        if one >= 0 and I + 1 < N and S[I] == 45 and S[I + 1] != 93 {
+            alloc from := I
+            I += 1
+            alloc to := S[I]
+            alloc set_there := none
+            if not JS and (to == 91 or to == 38 and I + 1 < N and S[I + 1] == 38) {
+                I := from                # "-" for itself
+                set := set_or(set, one_of(one))
+                I += 1
+                set := set_or(set, one_of(45))
+                continue
+            }
+            I += 1
+            if to == 92 and I < N { [to, set_there] := class_escape() }
+            if set_there != none {
+                if JS { wrong("Invalid character class") }
+                set := set_or(set_or(set, one_of(one)), set_or(one_of(45), set_there))
+                continue
+            }
+            if to < one {
+                wrong(JS ? "Range out of order in character class" : "empty range in char class")
+                break
+            }
+            set := set_or(set, set_range(one, to))
+            continue
+        }
+        if many != none {
+            if JS and I + 1 < N and S[I] == 45 and S[I + 1] != 93 { wrong("Invalid character class") }
+            set := set_or(set, many)
+        } elif one >= 0 { set := set_or(set, one_of(one)) }
+    }
+    DEEP -= 1
+    if all != none { set := set_and(all, set) }
+    if (FL & F_CASE) != 0 { set := both_cases(set) }
+    return not_it ? set_not(set) : set
+}
+# Is there a "]" from here on, so that one at the beginning of a class is just a character?
+proc closes_later(at) {
+    alloc escaped := false
+    loop at < N {
+        if escaped { escaped := false } elif S[at] == 92 { escaped := true } elif S[at] == 93 { return true }
+        at += 1
+    }
+    return false
+}
+# [a character or -1, a set or none]
+proc class_escape(): List {
+    alloc c := S[I]
+    alloc set := letter_set(c)
+    if set != none {
+        I += 1
+        return [-1, set]
+    }
+    if c == 112 or c == 80 {
+        I += 1
+        if not JS and (I >= N or S[I] != 123) { return [c, none] }
+        alloc p := property(c == 80)
+        return [-1, p == none ? set_none() : p[1]]
+    }
+    if not JS and c == 82 {
+        I += 1
+        return [82, none]
+    }
+    if not JS and c >= 48 and c <= 55 { return [octal_digits(3), none] }
+    alloc v := special_char(true)
+    if v >= 0 { return [v, none] }
+    I += 1
+    if JS and not is_syntax(c, true) { wrong("Invalid escape") }
+    return [c, none]
+}
+# "[:name:]", behind the "[": its set, or none when it is no such thing.
+proc posix() {
+    alloc at := I + 1
+    alloc not_it := at < N and S[at] == 94
+    if not_it { at += 1 }
+    alloc name := ""
+    loop at < N and S[at] >= 97 and S[at] <= 122 and length(name) < 10 {
+        name += chr(S[at])
+        at += 1
+    }
+    if at + 1 >= N or S[at] != 58 or S[at + 1] != 93 { return none }
+    if name not in ["alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "xdigit", "word"] { return none }
+    I := at + 2
+    alloc set := set_named(name)
+    if (FL & F_ASCII) != 0 { set := [set[0], set[1], [], 0] }
+    return not_it ? set_not(set) : set
+}
+
+# "<name>" or "'name'": the name, and I is behind it.
+proc name_in(): String? {
+    if I >= N { return none }
+    alloc end := S[I] == 60 ? 62 : 39
+    alloc from := I + 1
+    I += 1
+    loop I < N and S[I] != end { I += 1 }
+    if I >= N {
+        wrong("invalid group name <>")
+        return none
+    }
+    I += 1
+    alloc name := ""
+    for c in S[from:I - 1] { name += chr(c) }
+    if name == "" { wrong("group name is empty") }
+    return name
+}
+proc is_number(name: String): Bool {
+    alloc from := name[:1] == "-" or name[:1] == "+" ? 1 : 0
+    if length(name) == from { return false }
+    for c in name[from:] { if c < "0" or c > "9" { return false } }
+    return true
+}
+
+proc escape() {
+    if I >= N { return wrong(JS ? "\\ at end of pattern" : "end pattern at escape") }
+    alloc c := S[I]
+    alloc set := letter_set(c)
+    if set != none {
+        I += 1
+        return of_set(set)
+    }
+    match c {
+        case 98, 66 {
+            I += 1
+            return node(BOUND, c == 66, JS or (FL & F_ASCII) != 0, (FL & F_CASE) != 0 and JS, none)
+        }
+        case 112, 80 {
+            I += 1
+            return property(c == 80)
+        }
+        case 107 {
+            I += 1
+            if I < N and (S[I] == 60 or S[I] == 39 and not JS) {
+                alloc name := name_in()
+                alloc level := name == none ? -1 : max_of(str_find(name, "+", 1), str_find(name, "-", 1))
+                alloc n := node(AGAIN, level > 0 ? name[:level] : name, (FL & F_CASE) != 0, none, none)
+                if is_number(n[1] ?? "") { n[1] := [relative(n[1])] } else { append(CALLS, n) }
+                return n
+            }
+            return JS ? wrong("Invalid named reference") : one(107)
+        }
+    }
+    if c >= 49 and c <= 57 {
+        alloc from := I
+        alloc n := number()
+        if JS or n <= 9 or n <= GROUPS { return node(AGAIN, [n], (FL & F_CASE) != 0, none, none) }
+        I := from
+        if c >= 56 {
+            I += 1
+            return one(c)
+        }
+        return one(octal_digits(3))
+    }
+    if not JS {
+        match c {
+            case 65 {
+                I += 1
+                return node(BOS, none, none, none, none)
+            }
+            case 71 {
+                I += 1
+                return node(GPOS, none, none, none, none)
+            }
+            case 122 {
+                I += 1
+                return peek([0, 0, [], 3], false)
+            }
+            case 90 {
+                I += 1
+                return node(LOOK, node(ALT, [node(CAT, [one(10), peek([0, 0, [], 3], false)], none, none, none), peek([0, 0, [], 3], false)], none, none, none), false, false, none)
+            }
+            case 75 {
+                I += 1
+                return node(KEEP, none, none, none, none)
+            }
+            case 78 {
+                I += 1
+                return node(SET, set_not(one_of(10)), 0, true, none)
+            }
+            case 79 {
+                I += 1
+                return of_set(set_named("any"))
+            }
+            case 82 {
+                I += 1
+                alloc two := node(CAT, [node(CHAR, 13, none, none, none), node(CHAR, 10, none, none, none)], none, none, none)
+                return node(ATOM, node(ALT, [two, of_set([bits(10, 13), 0, [0x85, 0x85, 0x2028, 0x2029], 0])], none, none, none), none, none, none)
+            }
+            case 88 {
+                # a character with what belongs to it: near enough, those that join the one before
+                I += 1
+                alloc marks := set_or([0, 0, ["p", "m"], 0], [0, 0, [0x200D, 0x200D, 0xFE00, 0xFE0F, 0x1F3FB, 0x1F3FF], 0])
+                alloc joined := node(CAT, [node(CHAR, 0x200D, none, none, none), of_set(set_named("any"))], none, none, none)
+                return node(ATOM, node(CAT, [of_set(set_named("any")), node(REP, node(ALT, [joined, of_set(marks)], none, none, none), 0, -1, GREEDY)], none, none, none), none, none, none)
+            }
+            case 103 {
+                I += 1
+                if I < N and (S[I] == 60 or S[I] == 39) {
+                    alloc n := node(CALL, name_in(), none, none, none)
+                    if is_number(n[1] ?? "") { n[1] := relative(n[1]) } else { append(CALLS, n) }
+                    return n
+                }
+                return one(103)
+            }
+        }
+    }
+    alloc v := special_char(false)
+    if v >= 0 { return one(v) }
+    I += 1
+    if JS and not is_syntax(c, false) { return wrong("Invalid escape") }
+    return one(c)
+}
+proc max_of(a, b) { return a > b ? a : b }
+proc relative(name: String): Int {
+    if name[0] == "-" { return GROUPS + 1 - int(name[1:]) }
+    return name[0] == "+" ? GROUPS + int(name[1:]) : int(name)
+}
+
+# Options behind "(?": true when they were read, and FL is changed.
+proc options(): Bool {
+    alloc on := true
+    alloc any := false
+    loop I < N {
+        alloc bit := 0
+        match S[I] {
+            case 45 { on := false }
+            case 105 { bit := F_CASE }
+            case 109 { bit := JS ? F_LINES : F_DOT }
+            case 115 { bit := JS ? F_DOT : -1 }
+            case 120 { bit := JS ? -1 : F_SPACED }
+            case 87, 68, 83, 80 { bit := JS ? -1 : F_ASCII }
+            else { return any }
+        }
+        if bit == -1 { return false }
+        if bit != 0 { FL := on ? FL | bit : FL & ~bit }
+        any := true
+        I += 1
+    }
+    return false
+}
+
+# "(", behind it.
+proc group() {
+    alloc was := FL
+    if I >= N or S[I] != 63 {
+        GROUPS += 1
+        append(NODES, node(GROUP, none, GROUPS, none, none))
+        return closed(NODES[GROUPS], was)
+    }
+    I += 1
+    if I >= N { return wrong(JS ? "Invalid group" : "end pattern in group") }
+    alloc c := S[I]
+    alloc c2 := I + 1 < N ? S[I + 1] : 0
+    match c {
+        case 58 {
+            I += 1
+            return closed(none, was)
+        }
+        case 61, 33 {
+            I += 1
+            return closed(node(LOOK, none, false, c == 33, none), was)
+        }
+        case 60 {
+            if c2 == 61 or c2 == 33 {
+                I += 2
+                return closed(node(LOOK, none, true, c2 == 33, none), was)
+            }
+            return named_group(was)
+        }
+    }
+    if not JS {
+        match c {
+            case 62 {
+                I += 1
+                return closed(node(ATOM, none, none, none, none), was)
+            }
+            case 39 { return named_group(was) }
+            case 35 {
+                loop I < N and S[I] != 41 { I += S[I] == 92 ? 2 : 1 }
+                if I >= N { return wrong("end pattern in group") }
+                I += 1
+                return node(EMPTY, none, none, none, none)
+            }
+            case 126 {
+                # What does not hold it: as many characters as there are before the next place where it begins.
+                I += 1
+                alloc body := closed(none, was)
+                if WRONG != "" { return none }
+                alloc each := node(CAT, [node(LOOK, body, false, true, none), of_set(set_named("any"))], none, none, none)
+                return node(REP, each, 0, -1, GREEDY)
+            }
+            case 40 {
+                alloc from := I
+                I += 1
+                alloc which := none
+                if I < N and (S[I] == 60 or S[I] == 39) {
+                    which := name_in()
+                    if I < N and S[I] == 41 { I += 1 } else { wrong("invalid if-else syntax") }
+                } elif I < N and S[I] >= 48 and S[I] <= 57 {
+                    which := "" + number()
+                    if I < N and S[I] == 41 { I += 1 } else { wrong("invalid if-else syntax") }
+                } else {
+                    # a condition that is a pattern: (?(?=a)b|c) and the like
+                    I := from + 1
+                    alloc test := closed(none, was)
+                    if WRONG != "" { return none }
+                    alloc rest := closed(none, was)
+                    if WRONG != "" { return none }
+                    alloc [yes, no] := two_ways(rest)
+                    return node(ALT, [node(CAT, [test, yes], none, none, none), node(CAT, [node(LOOK, test, false, true, none), no], none, none, none)], none, none, none)
+                }
+                alloc n := node(IF, which, none, none, none)
+                if is_number(which ?? "") { n[1] := [relative(which)] } else { append(CALLS, n) }
+                alloc body := closed(none, was)
+                if WRONG != "" { return none }
+                alloc [yes, no] := two_ways(body)
+                n[2] := yes
+                n[3] := no
+                return n
+            }
+        }
+    }
+    if options() and I < N {
+        if S[I] == 58 {
+            I += 1
+            return closed(none, was)
+        }
+        if S[I] == 41 and not JS {
+            # for all that comes before the next ")", also behind "|"
+            I += 1
+            alloc body := ways()
+            FL := was
+            return body
+        }
+    }
+    return wrong(JS ? "Invalid group" : "undefined group option")
+}
+proc two_ways(body) {
+    if body[0] == ALT { return [body[1][0], length(body[1]) == 2 ? body[1][1] : node(ALT, body[1][1:], none, none, none)] }
+    return [body, node(EMPTY, none, none, none, none)]
+}
+proc named_group(was) {
+    alloc name := name_in()
+    if name == none or WRONG != "" { return none }
+    GROUPS += 1
+    if has_key(NAMES, name) {
+        if JS { return wrong("Duplicate capture group name") }
+        append(NAMES[name], GROUPS)
+    } else { NAMES[name] := [GROUPS] }
+    append(NODES, node(GROUP, none, GROUPS, none, none))
+    return closed(NODES[GROUPS], was)
+}
+# What is in a group, up to its ")": put into `n` (none: a group that only holds together).
+proc closed(n, was) {
+    DEEP += 1
+    alloc body := DEEP > 250 ? wrong("too deep nest level") : ways()
+    DEEP -= 1
+    if WRONG != "" { return none }
+    if I >= N { return wrong(JS ? "Unterminated group" : "end pattern with unmatched parenthesis") }
+    I += 1
+    FL := was
+    if n == none { return body }
+    n[1] := body
+    if n[0] == LOOK {
+        alloc set := as_peek(body, n[2])
+        if set != none { return peek(n[3] ? [~set[0], ~set[1], high_not(set[2]), 3 & ~set[3]] : set, n[2]) }
+    }
+    return n
+}
+# What a look looks for is one character, or an end: the set of these. Otherwise none.
+proc as_peek(n, behind) {
+    match n[0] {
+        case CHAR { return n[1] == 10 and behind ? [1 << 10, 0, [], 2] : one_of(n[1]) }
+        case SET { return behind and (n[1][0] >> 10 & 1) != 0 ? [n[1][0], n[1][1], n[1][2], 2] : n[1] }
+        case PEEK { return n[2] == behind ? n[1] : none }
+        case ALT {
+            alloc out := set_none()
+            for each in n[1] {
+                alloc s := as_peek(each, behind)
+                if s == none { return none }
+                out := set_or(out, s)
+            }
+            return out
+        }
+        else { return none }
+    }
+}
+
+# [least, most, how] when a sign for "so many times" is here, or none.
+proc times() {
+    if I >= N { return none }
+    alloc c := S[I]
+    alloc out := none
+    alloc fixed := false
+    if c == 42 { out := [0, -1, GREEDY] } elif c == 43 { out := [1, -1, GREEDY] } elif c == 63 { out := [0, 1, GREEDY] } elif c == 123 {
+        alloc from := I
+        I += 1
+        alloc least := number()
+        alloc most := least
+        if I < N and S[I] == 44 {
+            I += 1
+            most := number()
+            if least < 0 and (most < 0 or JS) { least := -2 } elif least < 0 { least := 0 }
+        } elif least < 0 { least := -2 } else { fixed := true }
+        if least == -2 or I >= N or S[I] != 125 {
+            I := from
+            if JS { wrong("Incomplete quantifier") }
+            return none
+        }
+        I += 1
+        if most >= 0 and most < least {
+            if JS { return wrong("numbers out of order in {} quantifier") }
+            return [most, least, POSSESSIVE]
+        }
+        if I < N and S[I] == 63 and (JS or not fixed) {
+            I += 1
+            return [least, most, LAZY]
+        }
+        return [least, most, GREEDY]
+    } else { return none }
+    I += 1
+    if I < N and S[I] == 63 {
+        I += 1
+        out[2] := LAZY
+    } elif I < N and S[I] == 43 and not JS {
+        I += 1
+        out[2] := POSSESSIVE
+    }
+    return out
+}
+
+# One piece without what says how often, or none when there is none here.
+proc piece() {
+    alloc c := S[I]
+    I += 1
+    match c {
+        case 92 { return escape() }
+        case 91 {
+            alloc set := char_class()
+            return of_set(set)
+        }
+        case 40 { return group() }
+        case 46 {
+            if (FL & F_DOT) != 0 { return of_set(set_named("any")) }
+            return JS ? of_set([~(1 << 10 | 1 << 13), -1, [128, 0x2027, 0x202A, 0x10FFFF], 0]) : node(SET, [~(1 << 10), -1, HIGH, 0], 0, true, none)
+        }
+        case 94 {
+            if JS { return peek((FL & F_LINES) != 0 ? [1 << 10 | 1 << 13, 0, [0x2028, 0x2029], 3] : [0, 0, [], 1], true) }
+            return peek([1 << 10, 0, [], 1], true)
+        }
+        case 36 {
+            if JS { return peek((FL & F_LINES) != 0 ? [1 << 10 | 1 << 13, 0, [0x2028, 0x2029], 3] : [0, 0, [], 3], false) }
+            return peek([1 << 10, 0, [], 3], false)
+        }
+        case 42, 43, 63 { return wrong(JS ? "Nothing to repeat" : "target of repeat operator is not specified") }
+        case 123 { if JS { return wrong("Nothing to repeat") } }
+        case 93, 125 { if JS { return wrong("Lone quantifier brackets") } }
+    }
+    return one(c)
+}
+
+proc row_of(items) {
+    if length(items) == 1 { return items[0] }
+    if length(items) == 0 { return node(EMPTY, none, none, none, none) }
+    return node(CAT, items, none, none, none)
+}
+# Everything up to a ")" that closes, or the end.
+proc ways() {
+    alloc branches := []
+    alloc items := []
+    loop I < N {
+        alloc c := S[I]
+        if c == 41 {
+            if DEEP == 0 { wrong(JS ? "Unmatched ')'" : "unmatched close parenthesis") }
+            break
+        }
+        if c == 124 {
+            I += 1
+            append(branches, row_of(items))
+            items := []
+            continue
+        }
+        if (FL & F_SPACED) != 0 {
+            if c == 32 or c >= 9 and c <= 13 {
+                I += 1
+                continue
+            }
+            if c == 35 {
+                loop I < N and S[I] != 10 { I += 1 }
+                continue
+            }
+        }
+        alloc from := I
+        alloc n := piece()
+        if n == none { return none }
+        loop true {
+            if (FL & F_SPACED) != 0 { loop I < N and (S[I] == 32 or S[I] >= 9 and S[I] <= 13) { I += 1 } }
+            alloc t := times()
+            if t == none { break }
+            if JS and is_condition(from) { return wrong("Nothing to repeat") }
+            n := repeated(n, t)
+            if JS { break }
+        }
+        if WRONG != "" { return none }
+        if n[0] == CAT { for each in n[1] { append(items, each) } } elif n[0] != EMPTY { append(items, n) }
+    }
+    if WRONG != "" { return none }
+    if length(branches) == 0 { return row_of(items) }
+    append(branches, row_of(items))
+    return one_way_of(branches)
+}
+# Is what the pattern has at this place no characters, but something that has to be so there?
+proc is_condition(at) {
+    if S[at] == 94 or S[at] == 36 { return true }
+    if S[at] == 92 { return S[at + 1] == 98 or S[at + 1] == 66 }
+    if S[at] != 40 or S[at + 1] != 63 { return false }
+    return S[at + 2] == 61 or S[at + 2] == 33 or S[at + 2] == 60 and (S[at + 3] == 61 or S[at + 3] == 33)
+}
+proc repeated(n, t) {
+    if t[0] == 1 and t[1] == 1 { return n }
+    if t[1] == 0 { return node(EMPTY, none, none, none, none) }
+    # (a*)* and the like, without a group between: once is enough
+    if n[0] == REP and n[2] == 0 and n[3] == -1 and n[4] == GREEDY and t[1] == -1 and t[2] == GREEDY { return n }
+    return node(REP, n, t[0], t[1], t[2])
+}
+# Several ways, where characters alone are one set.
+proc one_way_of(branches) {
+    alloc set := set_none()
+    for b in branches {
+        if b[0] != CHAR and b[0] != SET {
+            set := none
+            break
+        }
+        set := set_or(set, b[0] == CHAR ? one_of(b[1]) : b[1])
+    }
+    return set == none ? node(ALT, branches, none, none, none) : of_set(set)
+}
+
+# how: js: JavaScript's syntax; ignore_case, dot_all, multiline (for "^" and "$" in JavaScript).
+proc read(source: String | List, how: Dict): Dict {
+    S := type_of(source) == 4 ? utf8.cps(source) : source
+    N := length(S)
+    I := 0
+    JS := how.js ?? false
+    FL := ((how.ignore_case ?? false) ? F_CASE : 0) | ((how.dot_all ?? false) ? F_DOT : 0) | ((how.multiline ?? false) ? F_LINES : 0) | ((how.spaced ?? false) ? F_SPACED : 0)
+    GROUPS := 0
+    NODES := [none]
+    NAMES := {}
+    CALLS := []
+    WRONG := ""
+    DEEP := 0
+    alloc tree := ways()
+    for n in CALLS {
+        if WRONG != "" { break }
+        if not has_key(NAMES, n[1] ?? "") { wrong(JS ? "Invalid named capture referenced" : f"undefined name <{n[1]}> reference") } elif n[0] == CALL {
+            if length(NAMES[n[1]]) > 1 { wrong(f"multiplex definition name <{n[1]}> call") }
+            n[1] := NAMES[n[1]][0]
+        } else { n[1] := NAMES[n[1]] }
+    }
+    if WRONG == "" { check(tree) }
+    alloc out := {tree: WRONG == "" ? tree : node(NEVER, none, none, none, none), groups: GROUPS, nodes: NODES, names: NAMES, wrong: WRONG}
+    S := []
+    CALLS := []
+    return out
+}
+# Numbers of groups that are not there.
+proc check(n) {
+    match n[0] {
+        case CAT, ALT { for each in n[1] { check(each) } }
+        case GROUP, REP, LOOK, ATOM { check(n[1]) }
+        case AGAIN { for g in n[1] { if g > GROUPS or g < 0 { wrong(JS ? "Invalid escape" : "invalid backref number/name") } } }
+        case CALL { if n[1] > GROUPS or n[1] < 0 { wrong("undefined group reference") } }
+        case IF {
+            check(n[2])
+            check(n[3])
+        }
+    }
+    return none
+}
