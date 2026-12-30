@@ -221,6 +221,8 @@ alloc OS_ROOM := 17592186044416    # 16 TiB
 alloc OS_ROOM_END := 70368744177664
 alloc os_room_at := 0              # the next address; -1: none can be chosen
 
+proc os_is_room(p) { return p >= OS_ROOM and p < OS_ROOM_END }
+
 # An address for `size` bytes, or 0.
 proc os_room_next(size) {
     if os_room_at < 0 {
@@ -1925,6 +1927,17 @@ proc os_process_start(list, argv, io, dir, env, group, fds, user) {
 # without limit). Returns 1 with its exit code at `out`, 0 when it is
 # still running, or minus the error code.
 proc os_process_wait(p, timeout, out, all) {
+    if rt_co_task != 0 {
+        # In a task: a look now and then.
+        alloc until := timeout < 0 ? 0 : os_clock_ms() + timeout
+        alloc nap := 1
+        loop os_u32(__wincall2(__import("kernel32.dll!WaitForSingleObject"), p, 0)) == 258 {
+            if timeout >= 0 and os_clock_ms() >= until { break }
+            if rt_nap(nap) == 0 - E_STOPPED { return 0 - E_STOPPED }
+            if nap < 10 { nap := nap + 1 }
+        }
+        timeout := 0
+    }
     alloc limit := timeout
     if timeout < 0 {
         limit := 4294967295                # INFINITE
@@ -2053,6 +2066,7 @@ proc os_pipe_write(h, p, n, nowait) {
 }
 
 proc os_pipe_close(h) {
+    if rt_watched_n > 0 { rt_watch_over(h, 0) }
     if os_pty_find(h) != 0 {
         return os_pty_close(h)
     }
@@ -2160,42 +2174,9 @@ alloc CTX_FRAME := 160
 alloc CTX_LINK := 0                        # only on ARM: x30
 alloc CTX_CALLED := 216                    # what __wincall keeps our stack in: R12 or x20
 
-alloc os_kids := 0                         # handles of the copies
-alloc os_kids_n := 0
-alloc os_kids_cap := 0
-
-# As on Linux: a program does not wait for its copies, so what Windows still
-# knows about those that have ended goes when it makes another.
-proc os_kids_clear() {
-    alloc i := 0
-    loop i < os_kids_n {
-        alloc at := os_kids + i * 8
-        if os_u32(__wincall2(__import("kernel32.dll!WaitForSingleObject"), __peek64(at), 0)) == 0 {
-            __wincall1(__import("kernel32.dll!CloseHandle"), __peek64(at))
-            os_kids_n := os_kids_n - 1
-            __poke64(at, __peek64(os_kids + os_kids_n * 8))
-        } else {
-            i := i + 1
-        }
-    }
-    return 0
-}
-
-proc os_kids_add(h) {
-    if os_kids_n == os_kids_cap {
-        alloc cap := os_kids_cap * 2 + 16
-        alloc bigger := rt_alloc(cap * 8)
-        __memcpy(bigger, os_kids, os_kids_n * 8)
-        if os_kids != 0 {
-            rt_free(os_kids, os_kids_cap * 8)
-        }
-        os_kids := bigger
-        os_kids_cap := cap
-    }
-    __poke64(os_kids + os_kids_n * 8, h)
-    os_kids_n := os_kids_n + 1
-    return 0
-}
+# Has this copy ended? Then `out` gets what os_process_wait gives. Its handle stays open, so that
+# no other process gets its id as long as somebody may ask for it.
+proc os_kid_over(p, out) { return os_process_wait(p, 0, out, 0) == 1 }
 
 # Where Windows keeps what it knows about this thread. The bounds of its stack
 # are there: the end at 8, how far down it is in use at 16, and how far it
@@ -2217,9 +2198,9 @@ proc os_fork_handles(on) {
         i := i + 1
     }
     i := 0
-    loop i < SOCKS_MAX and rt_socks != 0 {
-        if __peek64(rt_socks + i * 16) != 0 and rt_is_sock(__peek64(rt_socks + i * 16 + 8)) == 0 {
-            os_inherit(__peek64(rt_socks + i * 16) - 1, on)
+    loop i < rt_socks_room {
+        if __peek64(rt_socks + i * SOCK_SIZE) != 0 and rt_is_sock(__peek64(rt_socks + i * SOCK_SIZE + 8)) == 0 {
+            os_inherit(__peek64(rt_socks + i * SOCK_SIZE) - 1, on)
         }
         i := i + 1
     }
@@ -2243,8 +2224,8 @@ proc os_fork_handles(on) {
 proc os_fork_sockets(f, pid) {
     alloc n := 0
     alloc i := 0
-    loop i < SOCKS_MAX and rt_socks != 0 {
-        alloc e := rt_socks + i * 16
+    loop i < rt_socks_room {
+        alloc e := rt_socks + i * SOCK_SIZE
         if __peek64(e) != 0 and rt_is_sock(__peek64(e + 8)) {
             if f != 0 {
                 alloc info := Fork(f).sockets + n * FORK_SOCKET
@@ -2285,27 +2266,26 @@ proc os_fork_rows(at, room) {
     alloc mbi := os_scratch + 1024
     alloc base := __wincall1(__import("kernel32.dll!GetModuleHandleW"), 0)
     alloc n := 0
-    alloc whole := 0                       # the row of the last FORK_ROOM
+    alloc whole := 0                       # the row of the last FORK_ROOM,
+    alloc begins := 0                      # and its address
     alloc p := 65536
     loop __wincall3(__import("kernel32.dll!VirtualQuery"), p, mbi, 48) != 0 {
         alloc size := __peek64(mbi + 24)
         alloc state := __peek32(mbi + 32)
         alloc allows := __peek32(mbi + 36)
         alloc kind := __peek32(mbi + 40)
-        if kind == 131072 and state == 4096 and __peek32(mbi + 16) == OS_MARK and allows != OS_MARK {
+        if kind == 131072 and state == 4096 and (__peek32(mbi + 16) == OS_MARK and allows != OS_MARK or os_is_room(__peek64(mbi + 8))) {
             # MEM_PRIVATE, MEM_COMMIT. A page of the system is like this as
             # well, but it stays read-only.
-            if __peek64(mbi) == __peek64(mbi + 8) {
+            if __peek64(mbi + 8) != begins {
+                begins := __peek64(mbi + 8)
                 whole := at + n * FORK_ROW
-                if n < room {
-                    __poke64(whole, FORK_ROOM)
-                    __poke64(whole + 8, p)
-                    __poke64(whole + 16, 0)
-                }
+                os_fork_row(at, room, n, FORK_ROOM, begins, 0, __peek32(mbi + 16))
                 n := n + 1
             }
+            # Of a block of stacks only the ends are there, that of the last one too.
             if at != 0 and n <= room {
-                __poke64(whole + 16, __peek64(whole + 16) + size)
+                __poke64(whole + 16, p + size - begins)
             }
             os_fork_row(at, room, n, FORK_PART, p, size, allows)
             n := n + 1
@@ -2339,12 +2319,37 @@ proc os_fork_row(at, room, n, what, where, size, more) {
 
 # fork(): 0 in the copy, its id in the program.
 proc os_fork() {
-    os_kids_clear()
+    rt_kids_clear()
     alloc teb := os_teb(os_scratch)
-    # The stacks of coroutines are not copied yet.
-    if os_ffi_used or teb == 0 or rt_co_main != 0 {
+    if os_ffi_used or teb == 0 or os_stacks_lost {
         return 0 - ERROR_NOT_SUPPORTED
     }
+    if rt_first_at == 0 {
+        alloc pid := os_fork_here(teb)
+        # The copy has a thread of its own.
+        if pid == 0 and os_thread != 0 { os_thread := os_teb(os_scratch) }
+        return pid
+    }
+    # A coroutine calls. The copy begins on the first stack, as every program, so that is
+    # where the two have to part; then both come back here.
+    os_stack_is(rt_co_main, rt_co_now)
+    __switch(__addr(os_fork_from), __peek64(rt_first_at) - 64 & -16, os_fork_first)
+    if os_forked == 0 { os_thread := os_teb(os_scratch) }
+    os_stack_is(rt_co_now, rt_co_main)
+    return os_forked
+}
+
+alloc os_fork_from := 0                    # the stack pointer of the coroutine
+alloc os_forked := 0
+
+proc os_fork_first() {
+    os_forked := os_fork_here(os_thread)
+    alloc here := 0
+    __switch(__addr(here), os_fork_from, 0)
+    return 0                               # never
+}
+
+proc os_fork_here(teb) {
     alloc rows := os_fork_rows(0, 0) + 32
     # Some more than there is now: what is called from here on.
     alloc used := (__peek64(teb + 8) - __rsp() + 16384) & -16
@@ -2491,9 +2496,7 @@ proc os_fork_start(f) {
         }
     }
     os_fork_done(f)
-    if h != 0 {
-        os_kids_add(h)
-    }
+    if h != 0 { rt_kid_add(h, r) }
     return r
 }
 
@@ -2525,10 +2528,11 @@ proc os_fork_began(f) {
     os_fork_done(f)
     os_free(mine, 0)
     # The other copies are the program's.
-    os_kids_n := 0
+    rt_kids_n := 0
     # It put the console into its state and puts it back.
     os_saved_cp := 0
     os_con_have := 0
+    os_con_asked := 0
     # The thread of --profile stayed there: see os_profile_over().
     __poke64(rt_entry_rsp + 16, 0)
     if os_ctrl != 0 {
@@ -2658,14 +2662,15 @@ proc os_fork_row_in(parent, row, cell) {
     alloc size := __peek64(row + 16)
     alloc more := __peek64(row + 24)
     if what == FORK_ROOM {
-        if __wincall4(__import("kernel32.dll!VirtualAlloc"), at, size, 8192, OS_MARK) != at {
+        if __wincall4(__import("kernel32.dll!VirtualAlloc"), at, size, 8192, more) != at {
             return 487
         }
     } elif what == FORK_PART {
         if __wincall4(__import("kernel32.dll!VirtualAlloc"), at, size, 4096, 4) != at {
             return os_last_error()
         }
-        alloc e := os_fork_read(parent, at, at, size)
+        # (PAGE_GUARD: the page below a stack, in which nothing is. Nobody can read it.)
+        alloc e := (more & 256) == 0 ? os_fork_read(parent, at, at, size) : 0
         if e != 0 {
             return e
         }
@@ -2806,6 +2811,7 @@ proc os_set_raw(on) {
         return -6
     }
     alloc mode := __peek32(os_scratch)
+    if on and os_con_asked != 0 { os_con_take_back(h) }
     # ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT
     alloc cooked := 7
     if on {
@@ -2905,13 +2911,28 @@ proc os_con_read(h, p, n) {
         return 0
     }
     loop os_con_len == 0 {
-        alloc units := os_tmp(CON_UNITS * 2)
-        alloc cell := os_scratch + 16
-        __poke32(cell, 0)
-        __wincall1(__import("kernel32.dll!SetLastError"), 0)
-        alloc ok := os_u32(__wincall5(__import("kernel32.dll!ReadConsoleW"), h, units, CON_UNITS, cell, 0))
-        alloc e := os_u32(__wincall0(__import("kernel32.dll!GetLastError")))
-        alloc got := __peek32(cell)
+        alloc units := 0
+        alloc ok := 0
+        alloc e := 0
+        alloc got := 0
+        # A thread has the line already, or is about to: os_in_wait().
+        alloc asked := os_con_asked
+        if asked != 0 {
+            loop asked.over == 0 { os_take_answers(100) }
+            os_con_asked := 0
+            units := asked.name
+            ok := __peek32(asked.hints + 4)
+            e := asked.said
+            got := __peek32(asked.hints)
+        } else {
+            units := os_tmp(CON_UNITS * 2)
+            alloc cell := os_scratch + 16
+            __poke32(cell, 0)
+            __wincall1(__import("kernel32.dll!SetLastError"), 0)
+            ok := os_u32(__wincall5(__import("kernel32.dll!ReadConsoleW"), h, units, CON_UNITS, cell, 0))
+            e := os_u32(__wincall0(__import("kernel32.dll!GetLastError")))
+            got := __peek32(cell)
+        }
         alloc first := __peek16(units)
         # The end is asked for only where the line begins and only when lines
         # are read as a whole.
@@ -2927,7 +2948,7 @@ proc os_con_read(h, p, n) {
         if got > 0 {
             os_con_line := __peek16(units + (got - 1) * 2) == 10
         }
-        os_tmp_free(units)
+        if asked != 0 { rt_free(asked, asked.size) } else { os_tmp_free(units) }
         if ok == 0 {
             return 0 - (e == 0 ? 1 : e)
         }
@@ -2946,6 +2967,88 @@ proc os_con_read(h, p, n) {
 }
 
 alloc os_con_line := 1                 # the next that is typed begins a line
+
+# In a task, before standard input is read: until a line has been typed at the console. 1 when it is there or has to be waited
+# for in os_con_read(), 0 when there is no console that gives lines, below 0 when the task is to end.
+#
+# ReadConsoleW comes back with a whole line, and what is typed is shown only while it runs. So a thread calls it, from the
+# first key on. If the task is told to end meanwhile, the thread stays there, and the line is for who reads next.
+alloc os_con_asked := Errand(0)
+
+proc os_in_wait() {
+    loop os_con_len == 0 {
+        alloc h := os_handle(0)
+        if os_raw_on or os_u32(__wincall2(__import("kernel32.dll!GetConsoleMode"), h, os_scratch)) == 0 { return 0 }
+        alloc e := os_con_asked
+        if e == 0 {
+            if rt_co_held_here() { return 1 }
+            alloc r := rt_in_told()
+            if r < 0 { return r }
+            # Another task may have been quicker.
+            if os_con_asked != 0 or os_con_len > 0 { continue }
+            alloc size := __sizeof(Errand) + CON_UNITS * 2
+            e := Errand(rt_alloc(size))
+            __memset(e, 0, size)
+            e.size := size
+            e.typed := 1
+            e.service := h
+            e.name := e + __sizeof(Errand)
+            if os_errand_out(e) == 0 {
+                rt_free(e, size)
+                return 1
+            }
+            rt_errand_sent(e)
+            os_con_asked := e
+        }
+        if e.over {
+            if __peek32(e.hints) != 0 or e.said != 995 { return 1 }
+            # Ctrl-C ended the call, and not what is typed.
+            os_con_asked := 0
+            rt_free(e, e.size)
+        } elif e.task != 0 {
+            rt_co_polled(0, 0, 5)
+            if Co(rt_co_task).fail != 0 { return 0 - E_STOPPED }
+        } elif rt_errand_wait(e) < 0 {
+            return 0 - E_STOPPED
+        }
+    }
+    return 1
+}
+
+# Raw mode wants every key, and a thread reads a line still. An Enter of ours ends that, and what was typed of
+# it comes as keys.
+proc os_con_take_back(h) {
+    alloc e := os_con_asked
+    alloc ours := e.over == 0
+    if ours {
+        alloc key := os_scratch + 64
+        __memset(key, 0, 20)
+        __poke16(key, 1)                   # KEY_EVENT
+        __poke32(key + 4, 1)               # down
+        __poke16(key + 8, 1)               # once
+        __poke16(key + 10, 13)
+        __poke16(key + 12, 28)
+        __poke16(key + 14, 13)
+        __wincall4(__import("kernel32.dll!WriteConsoleInputW"), h, key, 1, os_scratch)
+        alloc tries := 0
+        loop e.over == 0 and tries < 20 {
+            os_take_answers(50)
+            tries := tries + 1
+        }
+        if e.over == 0 { return 0 }
+    }
+    alloc n := __peek32(e.hints)
+    if ours and n > 0 and __peek16(e.name + n * 2 - 2) == 10 { n := n - 1 }
+    if ours and n > 0 and __peek16(e.name + n * 2 - 2) == 13 { n := n - 1 }
+    alloc i := 0
+    loop i < n {
+        if __peek16(e.name + i * 2) != 13 { os_con_push_utf16(__peek16(e.name + i * 2)) }
+        i := i + 1
+    }
+    os_con_line := 1
+    os_con_asked := 0
+    return rt_free(e, e.size)
+}
 
 # What follows ESC in the sequence a VT terminal sends for a
 # navigation key, or 0.
@@ -3334,23 +3437,47 @@ proc os_resolve(host, port, passive) {
         host := "0.0.0.0"
     }
     os_wsa_start()
-    alloc hints := os_tmp(64)
-    __memset(hints, 0, 64)
-    if passive {
-        __poke32(hints, 1)                 # AI_PASSIVE
-    }
-    __poke32(hints + 8, 1)                 # SOCK_STREAM
     alloc service := rt_int_to_str(port)
-    alloc cell := os_scratch + 56
-    __poke64(cell, 0)
-    alloc r := os_u32(__wincall4(__import("ws2_32.dll!getaddrinfo"), host + S_DATA, service + S_DATA, hints, cell))
+    alloc e := Errand(rt_errand_new(host, service))
     rt_drop(T_STR, service)
-    os_tmp_free(hints)
-    if r != 0 {
-        os_no_host := r
-        return 0
+    __poke32(e.hints + 8, 1)               # SOCK_STREAM
+    alloc back := 0
+    if rt_co_task != 0 {
+        # Others go on meanwhile, but not for what is an address already: AI_NUMERICHOST.
+        __poke32(e.hints, 4 | passive)
+        os_errand(e)
+        back := e.said == 0 ? 1 : __icall1(rt_co_errand, e)
+        if back < 0 {
+            os_no_host := E_STOPPED
+            return 0
+        }
     }
-    return __peek64(cell)
+    if back == 0 {
+        __poke32(e.hints, passive)         # AI_PASSIVE
+        os_errand(e)
+    }
+    if e.said != 0 { os_no_host := e.said }
+    alloc list := e.said == 0 ? e.list : 0
+    rt_free(e, e.size)
+    return list
+}
+
+# What a thread does with an Errand (coroutines.omg), by way of gen_errand_stub in native-x64.omg. All that
+# it may touch is the Errand.
+proc os_errand(p) {
+    alloc e := Errand(p)
+    e.list := 0
+    if e.typed {
+        # What was given back is behind the number of letters.
+        __wincall1(__import("kernel32.dll!SetLastError"), 0)
+        __poke32(e.hints + 4, os_u32(__wincall5(__import("kernel32.dll!ReadConsoleW"), e.service, e.name, CON_UNITS, e.hints, 0)))
+        e.said := os_u32(__wincall0(__import("kernel32.dll!GetLastError")))
+    } else {
+        e.said := os_u32(__wincall4(__import("ws2_32.dll!getaddrinfo"), e.name, e.service, e.hints, p + Errand.list))
+    }
+    # 1 says that it is not the answer to a Question.
+    if e.queue != 0 { __wincall4(__import("kernel32.dll!PostQueuedCompletionStatus"), e.queue, 0, 1, p) }
+    return 0
 }
 
 # The next address in such a list from ai on, IPv4 (want 1) or any other
@@ -3470,6 +3597,9 @@ proc os_bind_error() {
     alloc e := os_sock_error()
     return e == -10013 ? 0 - E_ADDR_IN_USE : e
 }
+
+# No program is handed a socket here (see `fds`).
+proc os_given_socket(fd, listens) { return -1 }
 
 proc os_tcp_listen(host, port) {
     alloc res := os_resolve(host, port, 1)
@@ -3619,8 +3749,8 @@ proc os_pair_over(r) {
 proc os_hang_up() {
     if os_wsa_on and rt_socks != 0 {
         alloc h := 0
-        loop h < SOCKS_MAX {
-            alloc e := rt_socks + h * 16
+        loop h < rt_socks_room {
+            alloc e := rt_socks + h * SOCK_SIZE
             if __peek64(e) != 0 and rt_is_sock(__peek64(e + 8)) {
                 __wincall1(__import("ws2_32.dll!closesocket"), __peek64(e) - 1)
             }
@@ -3647,6 +3777,20 @@ proc os_tcp_accept(s) {
 # connection. 0, or minus the error code. (WSAPoll of older systems does
 # not tell about a connection that failed; select does.)
 proc os_connected(s, ms) {
+    if rt_co_task == 0 { return os_connected_in(s, ms) }
+    # In a task: a look now and then.
+    alloc until := os_clock_ms() + ms
+    alloc nap := 1
+    loop true {
+        alloc r := os_connected_in(s, 0)
+        if r != -10060 or (ms >= 0 and os_clock_ms() >= until) { return r }
+        if rt_nap(nap) == 0 - E_STOPPED { return 0 - E_STOPPED }
+        if nap < 10 { nap := nap + 1 }
+    }
+    return 0
+}
+
+proc os_connected_in(s, ms) {
     alloc sets := os_tmp(1056)             # two fd_sets of 520 bytes and a timeval
     __poke64(sets, 1)
     __poke64(sets + 8, s)
@@ -3698,14 +3842,15 @@ proc os_tcp_connect(host, port, ms) {
             result := os_sock_error()
         } else {
             result := s
-            if ms >= 0 {
+            alloc limited := ms >= 0 or rt_co_task != 0
+            if limited {
                 os_tcp_nonblocking(s, 1)
             }
             if os_u32(__wincall3(__import("ws2_32.dll!connect"), s, __peek64(ai + 32), __peek64(ai + 16))) != 0 {
                 result := os_sock_error()
-                if ms >= 0 and os_would_block(result) {
-                    alloc left := end - os_clock_ms()
-                    if left < 0 {
+                if limited and os_would_block(result) {
+                    alloc left := ms < 0 ? -1 : end - os_clock_ms()
+                    if left < 0 and ms >= 0 {
                         left := 0
                     }
                     result := os_connected(s, left)
@@ -3715,7 +3860,7 @@ proc os_tcp_connect(host, port, ms) {
                 }
             }
             if result == s {
-                if ms >= 0 {
+                if limited {
                     os_tcp_nonblocking(s, 0)
                 }
                 os_tcp_tune(s)
@@ -3766,6 +3911,8 @@ proc os_tcp_write(s, p, n) {
 }
 
 proc os_tcp_close(s) {
+    if rt_watched_n > 0 { rt_watch_over(s, 1) }
+    if s >> 2 < os_known_room and s >= 0 { os_known_over(s) }
     __wincall1(__import("ws2_32.dll!closesocket"), s)
     return 0
 }
@@ -3893,12 +4040,20 @@ proc os_udp_open(host, port, icmp) {
     return e != 0 ? e : s
 }
 
-# Send the n bytes at p as one packet: 0, or minus the error code.
-proc os_udp_send(s, host, port, p, n) {
+# Find where a packet is to go, before anything else about it is looked at: others can go on
+# meanwhile. 0, or minus the error code.
+alloc os_udp_there := 0
+
+proc os_udp_find(host, port) {
     alloc res := os_resolve(host, port, 0)
-    if res == 0 {
-        return 0 - os_no_host
-    }
+    if os_udp_there != 0 { __wincall1(__import("ws2_32.dll!freeaddrinfo"), os_udp_there) }
+    os_udp_there := res
+    return res == 0 ? 0 - os_no_host : 0
+}
+
+# Send the n bytes at p there as one packet: 0, or minus the error code.
+proc os_udp_send(s, p, n) {
+    alloc res := os_udp_there
     alloc sa := os_tmp(40)
     __memset(sa, 0, 40)
     __poke32(sa + 32, 28)
@@ -3927,6 +4082,7 @@ proc os_udp_send(s, host, port, p, n) {
     }
     os_tmp_free(sa)
     __wincall1(__import("ws2_32.dll!freeaddrinfo"), res)
+    os_udp_there := 0
     return r
 }
 
@@ -4016,13 +4172,11 @@ proc os_host_addresses(host) {
 alloc POLLRDNORM := 256
 alloc POLLWRNORM := 16
 alloc POLL_TROUBLE := 7        # POLLERR | POLLHUP | POLLNVAL
-alloc os_poll_others := 0      # where the second array starts
-alloc os_poll_socks := 0       # how many of the entries are sockets
+alloc os_poll_others := 0      # where the second array starts, of the one that is being filled
 
 # Bytes for an array of n entries.
 proc os_poll_size(n) {
     os_poll_others := (n + 1) * 16
-    os_poll_socks := 0
     return (n + 1) * 24
 }
 
@@ -4030,12 +4184,11 @@ proc os_poll_size(n) {
 # (2); `sock` says if it is a socket.
 proc os_poll_set(arr, i, s, want, sock) {
     alloc other := -1
-    if sock {
-        os_poll_socks := os_poll_socks + 1
-    } else {
+    if sock == 0 {
         other := s
         s := -1
     }
+    # What it is stays behind what happened, for os_poll_sock().
     __poke64(arr + os_poll_others + i * 8, other)
     __poke64(arr + i * 16, s)
     __poke64(arr + i * 16 + 8, 0)
@@ -4044,16 +4197,28 @@ proc os_poll_set(arr, i, s, want, sock) {
     } else {
         __poke16(arr + i * 16 + 8, POLLWRNORM)
     }
+    __poke16(arr + i * 16 + 12, sock)
     return 0
 }
 
-# Look at the entries that are not sockets: how many are ready.
+# What was put into entry i of n, and where it is. os_poll_lost: its file is not there any more.
+proc os_poll_entry(arr, i) { return arr + i * 16 }
+proc os_poll_fd(arr, i, n) { return __peek64(os_poll_sock(arr, i) ? arr + i * 16 : arr + (n + 1) * 16 + i * 8) }
+proc os_poll_want(arr, i) { return __peek16(arr + i * 16 + 8) == POLLRDNORM ? 1 : 2 }
+proc os_poll_sock(arr, i) { return __peek16(arr + i * 16 + 12) != 0 }
+proc os_poll_lost(entry) { return __poke16(entry + 14, 1) }
+
+# Look at the entries that are not sockets, or were lost: how many are ready.
 proc os_poll_look(arr, n) {
+    alloc others := arr + (n + 1) * 16
     alloc ready := 0
     alloc i := 0
     loop i < n {
-        alloc h := __peek64(arr + os_poll_others + i * 8)
-        if h != -1 {
+        alloc h := __peek64(others + i * 8)
+        if __peek16(arr + i * 16 + 14) != 0 {
+            __poke16(arr + i * 16 + 10, 4)         # POLLNVAL
+            ready := ready + 1
+        } elif h != -1 {
             alloc got := 0
             if __peek16(arr + i * 16 + 8) == POLLWRNORM {
                 got := POLLWRNORM
@@ -4092,8 +4257,17 @@ proc os_poll_look(arr, n) {
 # wait is taken in steps of a tenth of a second with a look at the
 # counter between them. WSAPoll also refuses an empty array, which
 # here is simply a sleep.
-proc os_poll_wait(arr, n, timeout) {
+proc os_poll_wait(arr, n, timeout) { return rt_poll(arr, n, timeout) }
+
+proc os_poll(arr, n, timeout) {
     alloc left := timeout
+    alloc socks := 0
+    alloc i := 0
+    loop i < n {
+        if __peek16(arr + i * 16 + 14) != 0 { __poke64(arr + i * 16, -1) }
+        socks := socks + (__peek64(arr + i * 16) != -1)
+        i := i + 1
+    }
     if left > 2147483647 {
         left := 2147483647
     }
@@ -4109,7 +4283,7 @@ proc os_poll_wait(arr, n, timeout) {
             step := 100
         }
         alloc others := 0
-        if os_poll_socks < n {
+        if socks < n {
             others := os_poll_look(arr, n)
             if others > 0 {
                 step := 0
@@ -4121,7 +4295,7 @@ proc os_poll_wait(arr, n, timeout) {
             }
         }
         alloc r := 0
-        if os_poll_socks == 0 {
+        if socks == 0 {
             if step < 0 {
                 step := 3600000
             }
@@ -4132,7 +4306,7 @@ proc os_poll_wait(arr, n, timeout) {
                 return os_sock_error()
             }
             # WSAPoll has written into the entries of the others, too.
-            if os_poll_socks < n {
+            if socks < n {
                 others := os_poll_look(arr, n)
             }
         }
@@ -5071,6 +5245,328 @@ proc os_profile_tick(b) {
     }
 }
 
+# --- waiting for the files of many tasks (coroutines.omg) ----------------------------
+#
+# WSAPoll looks at all sockets each time, which takes long when there are thousands and
+# few of them say anything. What it asks underneath, the driver of all sockets (AFD), can also
+# be asked about one socket: that question stays open until something happens there, and its answer comes to
+# a queue (a completion port), where one wait serves for all. Windows documents neither this question nor its
+# numbers, but Node, Go's rivals in Rust and others are built on it, and so is WSAPoll itself.
+#
+# A Known is a socket that a task has waited for, with one Question for reading and one for writing.
+# The system writes into a question that is open, so its memory stays until the answer has come,
+# also when the socket has long been closed. A question that nobody waits for any more
+# stays open too, and is there for the next one who asks the same. An answer too many does no harm: whoever is
+# woken tries again.
+#
+# Pipes, consoles and files have nothing of the kind: rt_watched_all() looks at those.
+
+alloc Question := __layout({
+    status: 8,                 # IO_STATUS_BLOCK. Its address is what comes to the queue
+    bytes: 8,
+    until: 8,                  # AFD_POLL_INFO: how long it may stay open, how many sockets, not for us alone,
+    n: 4,
+    alone: 4,
+    socket: 8,                 # the socket, what is asked, and then what has happened
+    events: 4,
+    trouble: 4,
+    open: 8,                   # not answered yet
+    known: 8                   # whose it is
+})
+
+alloc Known := __layout({
+    first: "Wait",             # of those that wait for it
+    last: "Wait",
+    base: 8,                   # the socket as the driver knows it
+    slot: 8,                   # where it is in os_known, or -1 when it was closed
+    unix: 8,                   # is it one for this machine only?
+    read: Question,
+    write: Question
+})
+
+alloc os_known := 0            # a Known for each socket, at its number divided by 4, or 0
+alloc os_known_room := 0
+alloc os_known_waits := 0      # so many Waits stand in them
+alloc os_queue := 0            # the completion port, or -1 when the system has nothing of this kind
+alloc os_drivers := 0          # handles of the driver, one for 32 sockets: with more of them it gets slow
+alloc os_drivers_n := 0
+alloc os_answers := 0
+alloc ANSWERS := 256
+alloc AFD_READ := 0x1B9        # RECEIVE, DISCONNECT, ABORT, LOCAL_CLOSE, ACCEPT, CONNECT_FAIL
+alloc AFD_WRITE := 0x134       # SEND, ABORT, LOCAL_CLOSE, CONNECT_FAIL
+
+proc os_watches() { return 1 }
+
+# The handle of the driver for this place in os_known. 0 when there is none.
+proc os_driver(slot) {
+    alloc at := slot >> 5
+    if at >= os_drivers_n {
+        alloc n := at * 2 + 16
+        alloc more := rt_alloc(n * 8)
+        __memset(more, 0, n * 8)
+        if os_drivers_n > 0 {
+            __memcpy(more, os_drivers, os_drivers_n * 8)
+            rt_free(os_drivers, os_drivers_n * 8)
+        }
+        os_drivers := more
+        os_drivers_n := n
+    }
+    alloc h := __peek64(os_drivers + at * 8)
+    if h != 0 { return h }
+    alloc name := os_wide("\\Device\\Afd\\Omg" + S_DATA)
+    alloc m := os_tmp(96)
+    __memset(m, 0, 96)
+    # A UNICODE_STRING, the OBJECT_ATTRIBUTES behind it, an IO_STATUS_BLOCK, the handle.
+    __poke16(m, 30)
+    __poke16(m + 2, 32)
+    __poke64(m + 8, name)
+    __poke32(m + 16, 48)
+    __poke64(m + 32, m)
+    # SYNCHRONIZE; others may read and write; it is to be there.
+    alloc r := os_u32(__wincall11(__import("ntdll.dll!NtCreateFile"), m + 80, 1048576, m + 16, m + 64, 0, 0, 3, 1, 0, 0, 0))
+    h := __peek64(m + 80)
+    os_tmp_free(m)
+    os_tmp_free(name)
+    if r != 0 { return 0 }
+    if __wincall4(__import("kernel32.dll!CreateIoCompletionPort"), h, os_queue, 0, 0) == 0 {
+        __wincall1(__import("kernel32.dll!CloseHandle"), h)
+        return 0
+    }
+    __wincall2(__import("kernel32.dll!SetFileCompletionNotificationModes"), h, 2)       # no event for each answer
+    __poke64(os_drivers + at * 8, h)
+    return h
+}
+
+proc os_known_new(s, slot) {
+    alloc k := Known(rt_alloc(__sizeof(Known)))
+    __memset(k, 0, __sizeof(Known))
+    k.slot := slot
+    k.base := s
+    # Other programs can put themselves between a socket and the driver: SIO_BASE_HANDLE.
+    alloc m := os_tmp(144)
+    if os_u32(__wincall9(__import("ws2_32.dll!WSAIoctl"), s, 1207959586, 0, 0, m, 8, m + 8, 0, 0)) == 0 { k.base := __peek64(m) }
+    __poke32(m, 128)
+    if os_u32(__wincall3(__import("ws2_32.dll!getsockname"), s, m + 8, m)) == 0 { k.unix := __peek16(m + 8) == 1 }
+    os_tmp_free(m)
+    k.read.known := k
+    k.write.known := k
+    __poke64(os_known + slot * 8, k)
+    return k
+}
+
+# Ask, if that is not asked already. 0 when it cannot be asked.
+proc os_ask(q, events) {
+    q := Question(q)
+    if q.open { return 1 }
+    alloc h := os_driver(Known(q.known).slot)
+    if h == 0 { return 0 }
+    q.status := 259                                   # STATUS_PENDING
+    q.bytes := 0
+    q.until := 9223372036854775807
+    q.n := 1
+    q.alone := 0
+    q.socket := Known(q.known).base
+    q.events := events
+    q.trouble := 0
+    alloc info := q + 16
+    alloc r := os_u32(__wincall10(__import("ntdll.dll!NtDeviceIoControlFile"), h, 0, 0, q, q, 73764, info, 32, info, 32))      # IOCTL_AFD_POLL
+    if r != 259 and r != 0 { return 0 }
+    q.open := 1                                       # also when it was answered at once: the answer is in the queue
+    return 1
+}
+
+proc os_queue_there() {
+    if os_queue == 0 {
+        os_queue := __wincall4(__import("kernel32.dll!CreateIoCompletionPort"), -1, 0, 0, 1)
+        if os_queue == 0 { os_queue := -1 }
+        os_answers := rt_alloc(ANSWERS * 32)
+    }
+    return os_queue != -1
+}
+
+# A thread with an Errand (coroutines.omg), which says in the same queue that it is back.
+proc os_errand_way() { return rt_errand }
+
+proc os_errand_out(e) {
+    e := Errand(e)
+    if os_queue_there() == 0 { return 0 }
+    __poke32(e.hints, __peek32(e.hints) & 1)              # now names too
+    e.queue := os_queue
+    alloc thread := __wincall6(__import("kernel32.dll!CreateThread"), 0, 0, __sym("errand"), e, 0, 0)
+    if thread == 0 {
+        e.queue := 0
+        return 0
+    }
+    __wincall1(__import("kernel32.dll!CloseHandle"), thread)
+    return 1
+}
+
+proc os_errand_list_over(list) { return __wincall1(__import("ws2_32.dll!freeaddrinfo"), list) }
+
+# This one waits. 0 when the system cannot say anything about its file.
+proc os_watch(w) {
+    w := Wait(w)
+    w.known := 0
+    if w.sock == 0 { return rt_watch(w) }
+    alloc slot := w.fd >> 2
+    if os_queue_there() == 0 or slot < 0 or slot > 4194304 { return rt_watch(w) }
+    if slot >= os_known_room {
+        alloc room := os_known_room * 2 + 256
+        loop room <= slot { room := room * 2 }
+        alloc more := rt_alloc(room * 8)
+        __memset(more, 0, room * 8)
+        if os_known_room > 0 {
+            __memcpy(more, os_known, os_known_room * 8)
+            rt_free(os_known, os_known_room * 8)
+        }
+        os_known := more
+        os_known_room := room
+    }
+    alloc k := Known(__peek64(os_known + slot * 8))
+    if k == 0 { k := os_known_new(w.fd, slot) }
+    alloc asked := w.want == 1 ? os_ask(k.read, AFD_READ) : os_ask(k.write, AFD_WRITE)
+    if asked == 0 { return rt_watch(w) }
+    w.known := k
+    w.next := 0
+    w.before := k.last
+    if k.last == 0 { k.first := w } else { k.last.next := w }
+    k.last := w
+    os_known_waits := os_known_waits + 1
+    return 1
+}
+
+proc os_unwatch(w) {
+    w := Wait(w)
+    alloc k := Known(w.known)
+    if k == 0 { return rt_unwatch(w) }
+    if w.before == 0 { k.first := w.next } else { w.before.next := w.next }
+    if w.next == 0 { k.last := w.before } else { w.next.before := w.before }
+    os_known_waits := os_known_waits - 1
+    return 0
+}
+
+# Wait up to `ms` milliseconds for answers. How many there were.
+proc os_take_answers(ms) {
+    __poke32(os_scratch, 0)
+    if os_u32(__wincall6(__import("kernel32.dll!GetQueuedCompletionStatusEx"), os_queue, os_answers, ANSWERS, os_scratch, ms, 0)) == 0 { return 0 }
+    alloc n := __peek32(os_scratch)
+    alloc i := 0
+    loop i < n {
+        alloc q := Question(__peek64(os_answers + i * 32 + 8))
+        if __peek64(os_answers + i * 32) != 0 {
+            rt_errand_back(q)
+            i := i + 1
+            continue
+        }
+        alloc k := Known(q.known)
+        q.open := 0
+        if k.slot < 0 {
+            os_known_free(k)
+        } else {
+            alloc want := q == k.read ? 1 : 2
+            alloc w := k.first
+            loop w != 0 {
+                if w.want == want {
+                    rt_co_can(w.task)                     # which takes all its Waits away
+                    w := k.first
+                } else {
+                    w := w.next
+                }
+            }
+        }
+        i := i + 1
+    }
+    return n
+}
+
+# Its socket is closed. The memory goes when nothing is asked any more.
+proc os_known_free(k) {
+    k := Known(k)
+    if k.read.open or k.write.open { return 0 }
+    return rt_free(k, __sizeof(Known))
+}
+
+# Take a question back. Its answer comes all the same, and says so.
+proc os_take_back(k, q) {
+    if Question(q).open == 0 { return 0 }
+    return __wincall3(__import("ntdll.dll!NtCancelIoFileEx"), os_driver(Known(k).slot), q, os_scratch)
+}
+
+# Wait up to `ms` milliseconds for all of them (below 0: for ever), and tell rt_co_can() of those that can go on.
+proc os_watched(ms) {
+    if os_known_waits == 0 and rt_errands_n == 0 { return rt_watched_all(ms) }
+    alloc until := ms < 0 ? -1 : os_clock_ms() + ms
+    alloc seen := os_ctrl != 0 ? __peek64(os_ctrl) : 0
+    alloc nap := 1
+    alloc quiet := 0
+    loop true {
+        alloc left := until < 0 ? 100 : until - os_clock_ms()
+        if left < 0 { left := 0 }
+        if left > 100 { left := 100 }                     # nothing here wakes up for Ctrl-C
+        if rt_watched_n > 0 {
+            rt_watched_all(0)
+            if rt_co_list != 0 { left := 0 } elif left > nap { left := nap }
+            if nap < 10 { nap := nap + 1 }
+        }
+        if os_take_answers(left) > 0 or rt_co_list != 0 { return 0 }
+        if os_ctrl != 0 and __peek64(os_ctrl) != seen { return 0 }
+        if until >= 0 and os_clock_ms() >= until { return 0 }
+        quiet := quiet + left
+        if quiet >= 200 {
+            os_ask_unix_again()
+            quiet := 0
+        }
+    }
+}
+
+# Windows does not always tell somebody who waits already that the other end of a socket for this machine has closed
+# (os_unix_read). So those are asked again now and then: whoever waits for one is woken and tries.
+proc os_ask_unix_again() {
+    alloc i := 0
+    loop i < os_known_room {
+        alloc k := Known(__peek64(os_known + i * 8))
+        if k != 0 {
+            if k.unix and k.first != 0 { os_take_back(k, k.read) }
+        }
+        i := i + 1
+    }
+    return 0
+}
+
+# This socket is about to be closed, so whoever waits for it finds that out.
+proc os_known_over(s) {
+    alloc k := Known(__peek64(os_known + (s >> 2) * 8))
+    if k == 0 { return 0 }
+    loop k.first != 0 { rt_co_closed(k.first) }
+    # A copy of the program can still have it, and then nothing happens to the questions by itself.
+    os_take_back(k, k.read)
+    os_take_back(k, k.write)
+    __poke64(os_known + k.slot * 8, 0)
+    k.slot := -1
+    return os_known_free(k)
+}
+
+# In a copy of the program: the questions are those of the first one, and nothing of theirs is valid here.
+proc os_known_forget() {
+    alloc i := 0
+    loop i < os_known_room {
+        alloc k := Known(__peek64(os_known + i * 8))
+        if k != 0 {
+            loop k.first != 0 { rt_co_let_wait(k.first.task) }
+            __poke64(os_known + i * 8, 0)
+            rt_free(k, __sizeof(Known))
+        }
+        i := i + 1
+    }
+    if os_queue > 0 { rt_free(os_answers, ANSWERS * 32) }
+    if os_drivers_n > 0 { __memset(os_drivers, 0, os_drivers_n * 8) }
+    os_queue := 0
+    return 0
+}
+
+proc os_names_aside(c) { return 0 }
+proc os_names_back(c) { return 0 }
+
 # --- stacks for coroutines (coroutines.omg) ------------------------------------
 #
 # Windows keeps for each thread where its stack is, how far down that is in use, and how far
@@ -5082,12 +5578,16 @@ alloc STACK_READY := 16384     # so much of a new one can be used at once
 alloc os_thread := 0
 alloc os_first_end := 0         # the first stack has another size
 alloc os_stack_near := 0
+alloc os_stacks_lost := 0       # some are not where os_fork finds them
 
 proc os_stacks(size, n) {
     alloc p := os_room_next(size * n)
-    # PAGE_READWRITE and not OS_MARK: os_fork leaves them alone.
+    # PAGE_READWRITE and not OS_MARK, as they grow with that. os_fork knows them by their addresses.
     if p != 0 { p := __wincall4(__import("kernel32.dll!VirtualAlloc"), p, size * n, 8192, 4) }
-    if p == 0 { p := __wincall4(__import("kernel32.dll!VirtualAlloc"), 0, size * n, 8192, 4) }
+    if p == 0 {
+        p := __wincall4(__import("kernel32.dll!VirtualAlloc"), 0, size * n, 8192, 4)
+        os_stacks_lost := 1
+    }
     if p == 0 { os_die("out of memory\n") }
     alloc i := 1
     loop i <= n {
