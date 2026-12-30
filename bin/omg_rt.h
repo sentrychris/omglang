@@ -307,14 +307,29 @@ static inline size_t omg_str_len(Value v) { return v.v.s->len; }
  * (omg_collect). */
 #define OMG_BIG_BLOCK 4096
 #define OMG_BIG_FIRST ((int64_t)8 << 20)
-static int omg_cycles_due = 0;      /* look at the next place where it may be done */
+static int omg_cycles_due = 0;      /* look at the next place where it may be done: */
+enum {
+    OMG_DUE_YOUNG = 1,              /* a search of the young */
+    OMG_DUE_ALL = 2,                /* one of all, in steps */
+    OMG_DUE_GROWN = 4,              /* that too, if one of the young did not bring enough */
+    OMG_DUE_STEP = 8                /* the next step */
+};
+static int omg_step_kind = 0;       /* what the search in steps is doing now, or 0 */
+static int64_t omg_step_left = 0;   /* how much there is still to do in this step */
+static int64_t omg_step_due = 0;    /* larger blocks that were asked for since its last step */
 static int64_t omg_big_bytes = 0;
 static int64_t omg_big_limit = OMG_BIG_FIRST;
+
+/* There is no memory left: the program ends, and says where it was. */
+OMG_NORETURN static void omg_no_memory(void);
 
 /* A block that had `was` bytes, or 0, has `now` bytes, or 0. */
 static inline void omg_block(size_t was, size_t now) {
     if (was >= OMG_BIG_BLOCK) omg_big_bytes -= (int64_t)was;
-    if (now >= OMG_BIG_BLOCK && (omg_big_bytes += (int64_t)now) >= omg_big_limit) omg_cycles_due = 1;
+    if (now >= OMG_BIG_BLOCK) {
+        if ((omg_big_bytes += (int64_t)now) >= omg_big_limit) omg_cycles_due |= OMG_DUE_GROWN;
+        if (omg_step_kind) omg_step_due += (int64_t)now;
+    }
 }
 
 /* The size of the block with the text of s (see omg_str_extend). */
@@ -326,7 +341,7 @@ static inline size_t omg_str_block(const OmgStr *s) {
 static OmgStr *omg_str_alloc_raw(size_t len, size_t chars, char **out_buf) {
     omg_block(0, len);
     OmgStr *s = (OmgStr *)malloc(sizeof(OmgStr) + len + 1);
-    if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!s) omg_no_memory();
     char *buf = (char *)(s + 1);
     buf[len] = '\0';
     s->rc = 1;
@@ -359,7 +374,7 @@ static Value omg_str_n_chars(const char *data, size_t len, size_t chars) {
 static Value omg_str_take(const char *data, size_t len) {
     omg_block(0, len);
     OmgStr *s = (OmgStr *)malloc(sizeof(OmgStr));
-    if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!s) omg_no_memory();
     s->rc = 1;
     s->room = 0;
     s->len = len;
@@ -457,43 +472,88 @@ static int64_t omg_ticks(void) {
 
 /* Every list, dict and closure, for omg_collect: its address, with what it
  * is in the low bits. A node knows its place here, so that it can be taken
- * out when it is freed: the last one takes that place. */
-enum { OMG_NODE_LIST, OMG_NODE_DICT, OMG_NODE_CLOSURE, OMG_NODE_BITS = 3 };
-#define OMG_NODES_FIRST 40000
+ * out when it is freed. The old ones come first, up to omg_old, and never
+ * move: a place there that is free again has OMG_NODE_NONE and says which is
+ * the next free one. After them come the young, and when one of these is
+ * freed, the last one takes its place. */
+enum { OMG_NODE_LIST, OMG_NODE_DICT, OMG_NODE_CLOSURE, OMG_NODE_NONE, OMG_NODE_BITS = 3 };
 /* A node's place: in each kind it follows the count, which is first. */
 #define OMG_AT(node) (((uint32_t *)((node) & ~(uintptr_t)OMG_NODE_BITS))[1])
+#ifdef OMG_SEARCH_EVERY     /* for tests: at every so many chances, due or not */
+static unsigned omg_chances = 0;
+#define OMG_YOUNG_MOST 500
+#else
+#define OMG_YOUNG_MOST 16384        /* search the young after so many more */
+#endif
+#define OMG_OLD_FIRST 65536         /* and all when so many of the old may be garbage */
 static uintptr_t *omg_nodes = NULL;
 static uint32_t omg_nodes_len = 0, omg_nodes_cap = 0;
-static uint32_t omg_nodes_limit = OMG_NODES_FIRST;
-static uint32_t omg_nodes_most = 1u << 20;  /* search whether there was time or not */
-static int64_t omg_search_ms = 0;           /* when the last search was, */
-static int omg_search_poor = 0;             /* and whether it found little */
+static uint32_t omg_nodes_limit = OMG_YOUNG_MOST;
+static uint32_t omg_old = 0;                /* where the young begin, */
+static uint32_t omg_old_free = 0;           /* 1 more than a free place before that, */
+static uint32_t omg_old_used = 0;           /* how many are not free, */
+static uint32_t omg_old_limit = OMG_OLD_FIRST;
+static uint32_t omg_old_most = OMG_OLD_FIRST * 4;   /* and never more without a search */
+static uint32_t omg_seen = 0;               /* the young before this were in a search */
+static int64_t omg_whole_ms = 0;            /* when the last search of all was over, */
+static int omg_whole_poor = 0;              /* and whether it found little */
+static int omg_search_poor = 0;             /* how many of the young found little, up to 3, */
+static int omg_search_skip = 0;             /* and how many to leave out for that */
 
 OMG_NOINLINE static void omg_nodes_grow(void) {
-    /* They are counted with 32 bits, which is enough for 100 GB of the smallest. */
-    int many = omg_nodes_cap >= 1u << 31;
+    /* They are counted with 31 bits, which is enough for 100 GB of the smallest. */
+    int many = omg_nodes_cap >= 1u << 30;
     omg_nodes_cap = omg_nodes_cap ? omg_nodes_cap * 2 : 1024;
     if (!many) omg_nodes = (uintptr_t *)realloc(omg_nodes, omg_nodes_cap * sizeof(uintptr_t));
-    if (many || !omg_nodes) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (many || !omg_nodes) omg_no_memory();
 }
 
-/* There are as many nodes as the last search set for the next. When that
- * one found little, there must also have been time enough: a search takes
- * 60 to 100 ns for a node, and it waits 1 us for each of them, so that all
- * the searches in vain cost no more than a tenth of the time. */
+/* There is more that is old than there should be without a search of all. When
+ * the last of these found little, there must also have been ten times as much
+ * time as it takes, so that a program that only grows does not spend much on
+ * them. But 4 times as much as the last one left is never without a search. */
+static void omg_old_due(void) {
+    int64_t passed = omg_whole_poor ? omg_ticks() - omg_whole_ms : 0;
+    if (omg_whole_poor && passed >= 0 && passed < omg_old_used >> 10 && omg_old_used < omg_old_most)
+        omg_old_limit = omg_old_used + omg_old_used / 4;
+    else
+        omg_cycles_due |= OMG_DUE_ALL;
+}
+
+static inline void omg_node_to(uint32_t at, uintptr_t node) {
+    omg_nodes[at] = node;
+    OMG_AT(node) = at;
+}
+
+/* The young before `end` are old from now on. They fill the free places, and
+ * others of the young the ones that they leave. */
+static void omg_nodes_age(uint32_t end) {
+    omg_old_used += end - omg_old;
+    while (omg_old_free && end > omg_old) {
+        uint32_t at = omg_old_free - 1;
+        omg_old_free = (uint32_t)(omg_nodes[at] >> 2);
+        omg_node_to(at, omg_nodes[--end]);
+        if (--omg_nodes_len != end) omg_node_to(end, omg_nodes[omg_nodes_len]);
+    }
+    omg_old = end;
+    omg_seen = omg_nodes_len;
+    omg_nodes_limit = omg_nodes_len + OMG_YOUNG_MOST;
+    if (omg_old_used > omg_old_limit) omg_old_due();
+}
+
 OMG_NOINLINE static void omg_nodes_many(void) {
-    int64_t passed = omg_search_poor ? omg_ticks() - omg_search_ms : 0;
-    if (omg_search_poor && passed >= 0 && passed < omg_nodes_len >> 10 && omg_nodes_len < omg_nodes_most) {
-        omg_nodes_limit += omg_nodes_limit / 4;
-        if (omg_nodes_limit > omg_nodes_most) omg_nodes_limit = omg_nodes_most;
+    if (omg_search_skip > 0) {
+        omg_search_skip--;
+        omg_nodes_age(omg_nodes_len);
     } else {
-        omg_cycles_due = 1;
+        omg_cycles_due |= OMG_DUE_YOUNG;
+        omg_nodes_limit = UINT32_MAX;       /* until it was done */
     }
 }
 
 static inline uint32_t omg_node_add(const void *node, int kind) {
-    if (omg_nodes_len == omg_nodes_cap) omg_nodes_grow();
     if (omg_nodes_len >= omg_nodes_limit) omg_nodes_many();
+    if (omg_nodes_len == omg_nodes_cap) omg_nodes_grow();
     omg_nodes[omg_nodes_len] = (uintptr_t)node | (uintptr_t)kind;
     return omg_nodes_len++;
 }
@@ -505,6 +565,7 @@ static inline uint32_t omg_node_add(const void *node, int kind) {
  * slot doesn't bump it, but copying it (LOAD, etc.) does. */
 static inline Value omg_closure(OmgFn fn, const char *name, int nparams, Value *captured, int cap_count) {
     OmgClosure *c = (OmgClosure *)malloc(sizeof(OmgClosure));
+    if (!c) omg_no_memory();
     c->rc = 1;
     c->at = omg_node_add(c, OMG_NODE_CLOSURE);
     c->fn = fn;
@@ -589,7 +650,7 @@ __attribute__((cold, noinline)) static void omg_frames_more(void) {
     if (omg_frame_max == OMG_MAX_FRAMES) return;
     int more = omg_frame_max * 4;
     OmgFrame *frames = (OmgFrame *)realloc(omg_frame_stack, (size_t)more * sizeof *frames);
-    if (!frames) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!frames) omg_no_memory();
     omg_frame_stack = frames;
     omg_frame_max = more;
 }
@@ -634,12 +695,21 @@ static inline const char *omg_lookup_file(uint32_t fi) {
 /* What is said about an error is collected and then is one write: programs
  * that share a log would take the lines of each other apart. */
 static struct { char *p; size_t len, cap; } omg_err;
+/* Unless there is no memory left. Then it goes through this, piece by piece. */
+static char omg_last_room[8192];
 
 static void omg_err_put(const char *p, size_t n) {
-    if (omg_err.cap - omg_err.len < n) {
+    if (omg_err.p == omg_last_room && omg_err.cap - omg_err.len < n) {
+        fwrite(omg_err.p, 1, omg_err.len, stderr);
+        omg_err.len = 0;
+        if (n > omg_err.cap) {
+            fwrite(p, 1, n, stderr);
+            return;
+        }
+    } else if (omg_err.cap - omg_err.len < n) {
         size_t cap = omg_err.cap * 2 + n + 256;
         char *more = (char *)realloc(omg_err.p, cap);
-        if (!more) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!more) omg_no_memory();
         omg_err.p = more;
         omg_err.cap = cap;
     }
@@ -718,29 +788,43 @@ static void omg_trail_note(const OmgStr *full, int depth) {
 
 #define OMG_TRACEBACK_HEAD "Traceback (most recent call last):\n"
 
-static void omg_emit_traceback(const char *fullmsg) {
-    omg_err_text(OMG_TRACEBACK_HEAD);
-    /* Top-level entry: where main called the outermost frame from. */
-    if (omg_frame_top > 0) {
-        const OmgFrame *first = &omg_frame_stack[0];
-        omg_trace_line(first->call_file_idx, first->call_line, "<top-level>");
-    }
+/* The calls in `frames`, but for the first. `here`: how many places come after them. */
+static void omg_trace_calls(const OmgFrame *frames, int top, int dropped, int here) {
     /* Each intermediate frame's call site sits inside the previous
      * frame's function; name it accordingly. */
     /* The calls that were too deep to be recorded are the innermost. */
-    int tail = omg_frame_top;
-    if (omg_frame_dropped == 0) tail -= OMG_TRACE_ENDS - (omg_again == 1 ? 0 : 1);
-    for (int i = 1; i < omg_frame_top; i++) {
-        const OmgFrame *f = &omg_frame_stack[i];
+    int tail = top;
+    if (dropped == 0) tail -= OMG_TRACE_ENDS - here;
+    for (int i = 1; i < top; i++) {
+        const OmgFrame *f = &frames[i];
         if (i < OMG_TRACE_ENDS || i >= tail) {
-            omg_trace_line(f->call_file_idx, f->call_line, omg_frame_stack[i - 1].name);
+            omg_trace_line(f->call_file_idx, f->call_line, frames[i - 1].name);
         } else if (i == OMG_TRACE_ENDS) {
-            int more = tail - OMG_TRACE_ENDS + omg_frame_dropped;
+            int more = tail - OMG_TRACE_ENDS + dropped;
             char text[48];
             snprintf(text, sizeof(text), "  ... %d more call%s ...\n", more, more == 1 ? "" : "s");
             omg_err_text(text);
         }
     }
+}
+
+#ifdef OMG_COROUTINES
+static int omg_trace_outer(void);
+#endif
+
+static void omg_emit_traceback(const char *fullmsg) {
+    omg_err_text(OMG_TRACEBACK_HEAD);
+#ifdef OMG_COROUTINES
+    int outer = omg_trace_outer();
+#else
+    int outer = 0;
+#endif
+    /* Top-level entry: where main called the outermost frame from. */
+    if (omg_frame_top > 0 && !outer) {
+        const OmgFrame *first = &omg_frame_stack[0];
+        omg_trace_line(first->call_file_idx, first->call_line, "<top-level>");
+    }
+    omg_trace_calls(omg_frame_stack, omg_frame_top, omg_frame_dropped, omg_again == 1 ? 0 : 1);
     /* Error site: pc -> omg_current_*, function is whichever frame
      * we're currently inside (or top-level for zero-frame errors). */
     if (omg_again != 1) {
@@ -751,6 +835,27 @@ static void omg_emit_traceback(const char *fullmsg) {
         omg_trace_line(f->call_file_idx, f->call_line, f->name);
     }
     omg_err_line(fullmsg, strlen(fullmsg));
+}
+
+/* Says it for a program inside of this one (at_no_memory). */
+static void (*omg_where_else)(void) = NULL;
+
+/* No `except` takes this: there would be no memory for what it does either. */
+OMG_NORETURN static void omg_no_memory(void) {
+    static const char text[] = "out of memory";
+    fflush(stdout);
+    omg_err.p = omg_last_room;
+    omg_err.cap = sizeof(omg_last_room);
+    omg_err.len = 0;
+    omg_again = 0;
+    if (omg_where_else) {
+        void (*ask)(void) = omg_where_else;
+        omg_where_else = NULL;
+        ask();
+    }
+    if (omg_src_files != NULL) omg_emit_traceback(text);
+    else omg_err_line(text, sizeof(text) - 1);
+    exit(1);
 }
 
 /* === Exception handling ===================================================
@@ -834,7 +939,7 @@ static void omg_block_open(jmp_buf *jb, int number, int sp, Value *row) {
     if (omg_block_top == omg_block_max) {
         int more = omg_block_max ? omg_block_max * 2 : 64;
         OmgBlock *blocks = (OmgBlock *)realloc(omg_block_stack, (size_t)more * sizeof *blocks);
-        if (!blocks) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!blocks) omg_no_memory();
         omg_block_stack = blocks;
         omg_block_max = more;
     }
@@ -1122,7 +1227,7 @@ static void omg_rows_start(int most) {
     size_t spare = omg_rows_spare = ((size_t)most + OMG_ROW_HEAD) * 24;
     size_t n = (size_t)64 * 1024 * 1024 / sizeof(Value);
     while (!(omg_rows = (Value *)malloc((n + spare) * sizeof(Value)))) {
-        if (n < 4096) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (n < 4096) omg_no_memory();
         n /= 2;
     }
     omg_rows_end = omg_rows + n;
@@ -1538,7 +1643,7 @@ static void omg_emit(Value v) {
             putchar('\n');
             break;
         case OMG_BOOL:    puts(v.v.b ? "true" : "false"); break;
-        case OMG_NONE:    putchar('\n'); break;
+        case OMG_NONE:    puts("none"); break;
         case OMG_CLOSURE: printf("<proc>\n"); break;
         case OMG_LIST:
         case OMG_DICT:
@@ -1639,11 +1744,15 @@ static const char *omg_a_kind(Value v) {
     }
 }
 
-/* Coerce `v` to int64. Mirrors `Value::as_int` in rust/src/value.rs:
- * accept ints, bools, finite in-range floats (truncated toward zero),
- * and numeric strings (parsed). Reject lists, dicts, closures, none,
- * and non-numeric strings with a TypeError so a downstream arithmetic
- * op doesn't silently treat a heap pointer as an integer. */
+static void omg_no_number(Value v) {
+    omg_panicf("TypeError", "%s is not a number%s", omg_a_kind(v),
+               v.tag == OMG_STR ? ": int() and float() make one of it" : "");
+}
+
+/* Coerce `v` to int64: ints, bools and finite in-range floats (truncated
+ * toward zero). Everything else is a TypeError, also a text with a number in
+ * it (docs/adr/0106), so a downstream arithmetic op doesn't silently treat a
+ * heap pointer as an integer. */
 static inline int64_t omg_as_int(Value v) {
     switch (v.tag) {
         case OMG_INT: return v.v.i;
@@ -1660,41 +1769,21 @@ static inline int64_t omg_as_int(Value v) {
             }
             return (int64_t)f;   /* truncation toward zero */
         }
-        case OMG_STR: {
-            const char *s = v.v.s->data;
-            size_t slen = v.v.s->len;
-            int64_t n;
-            if (!omg_parse_int(s, slen, &n)) {
-                omg_panicf("TypeError", "cannot make an Int of '%.*s'", (int)slen, s);
-            }
-            return n;
-        }
         default:
-            omg_panicf("TypeError", "%s is not a number", omg_a_kind(v));
+            omg_no_number(v);
     }
     return 0; /* unreachable */
 }
 
 /* Coerce `v` to double. Same shape as omg_as_int but produces a
- * double; numeric strings (with optional decimal/exponent) parse via
- * strtod. Used by `+ - * / %` and the math builtins. */
+ * double. Used by `+ - * / %` and the math builtins. */
 OMG_NOINLINE static double omg_as_double_slow(Value v) {
     switch (v.tag) {
         case OMG_INT: return (double)v.v.i;
         case OMG_FLOAT: return v.v.f;
         case OMG_BOOL: return v.v.b ? 1.0 : 0.0;
-        case OMG_STR: {
-            const char *s = v.v.s->data;
-            size_t slen = v.v.s->len;
-            double d;
-            if (!omg_parse_float(s, slen, &d)) {
-                omg_panicf("TypeError",
-                           "cannot make a Float of '%.*s'", (int)slen, s);
-            }
-            return d;
-        }
         default:
-            omg_panicf("TypeError", "%s is not a number", omg_a_kind(v));
+            omg_no_number(v);
     }
     return 0.0; /* unreachable */
 }
@@ -1854,6 +1943,16 @@ static inline double omg_log_f64(double x, int ln) {
         omg_panic_ln(ln, "ValueError", "log() requires a positive number");
     }
     return log(x);
+}
+
+static inline double omg_pow_f64(double x, double y, int ln) {
+    if (__builtin_expect(x <= 0.0, 0)) {
+        if (x == 0.0 && y < 0.0) omg_panic_ln(ln, "ZeroDivisionError", "0 to a power below 0");
+        if (x < 0.0 && isfinite(x) && isfinite(y) && y != floor(y)) {
+            omg_panic_ln(ln, "ValueError", "a number below 0 to a power that is not whole");
+        }
+    }
+    return pow(x, y);
 }
 
 OMG_NORETURN static void omg_f64_to_i64_fail(double f, const char *what, int ln) {
@@ -2261,7 +2360,7 @@ static const char *omg_value_to_bytes(Value v, char *buf, size_t bufsize, size_t
             if (v.v.b) { *out_len = 4; return "true"; }
             *out_len = 5; return "false";
         case OMG_NONE:
-            *out_len = 0; return "";
+            *out_len = 4; return "none";
         case OMG_CLOSURE:
             *out_len = 6; return "<proc>";
         case OMG_LIST:
@@ -2483,8 +2582,7 @@ typedef struct OmgList {
 } OmgList;
 
 static void omg_collect(void);
-#ifdef OMG_SEARCH_EVERY     /* for tests: at every so many chances, due or not */
-static unsigned omg_chances = 0;
+#ifdef OMG_SEARCH_EVERY
 #define OMG_MAY_SEARCH() do { if (++omg_chances % OMG_SEARCH_EVERY == 0) omg_collect(); } while (0)
 #else
 #define OMG_MAY_SEARCH() do { if (omg_cycles_due) omg_collect(); } while (0)
@@ -2493,7 +2591,7 @@ static unsigned omg_chances = 0;
 /* The room for n items or bytes. A list counts them with an int here, and more than that is
  * more than there is: machine code goes on beyond it. */
 static int omg_room(int64_t n) {
-    if (n > INT32_MAX) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (n > INT32_MAX) omg_no_memory();
     return n < 0 ? 0 : (int)n;
 }
 
@@ -2521,14 +2619,14 @@ static int omg_room_more(int cap, int least) {
 static OmgList *omg_list_alloc(int64_t room) {
     int cap = omg_room(room);
     OmgList *l = (OmgList *)malloc(sizeof(OmgList));
-    if (!l) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!l) omg_no_memory();
     l->rc = 1;
     l->at = omg_node_add(l, OMG_NODE_LIST);
     l->len = 0;
     l->cap = cap;
     omg_block(0, (size_t)l->cap * sizeof(Value));
     l->items = l->cap > 0 ? (Value *)malloc(l->cap * sizeof(Value)) : NULL;
-    if (l->cap > 0 && !l->items) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (l->cap > 0 && !l->items) omg_no_memory();
     return l;
 }
 
@@ -2538,10 +2636,23 @@ static void omg_list_push(OmgList *l, Value v) {
     if (l->len == l->cap) {
         int newcap = omg_room_more(l->cap, 4);
         Value *items = (Value *)realloc(l->items, newcap * sizeof(Value));
-        if (!items) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!items) omg_no_memory();
         omg_block((size_t)l->cap * sizeof(Value), (size_t)newcap * sizeof(Value));
         l->items = items;
         l->cap = newcap;
+    }
+    l->items[l->len++] = v;
+}
+
+/* For a program that knows that this is right: only the place can be missing, should
+ * there be no memory left. */
+static void omg_list_push_at(OmgList *l, Value v, uint32_t line) {
+    if (l->len == l->cap) {
+        uint32_t was = omg_current_line;
+        omg_current_line = line;
+        omg_list_push(l, v);
+        omg_current_line = was;
+        return;
     }
     l->items[l->len++] = v;
 }
@@ -2645,6 +2756,7 @@ static void omg_cell_set(Value cell, Value v) {
  * the callee; drop it so the error is reported at the call, as on the
  * VMs. */
 static void omg_drop_args(int argc) {
+    argc &= 65535;
     if (omg_block_top > 0) for (int i = 0; i < argc; i++) omg_dec(omg_args[i]);
 }
 
@@ -2654,13 +2766,45 @@ OMG_NORETURN static void omg_arity_error(const char *name, int least, int most, 
         omg_panicf("TypeError", "function '%s' expects %d to %d arguments, got %d",
                    name, least, most, got);
     }
-    omg_panicf("TypeError", "function '%s' expects %d arguments, got %d",
-               name, most, got);
+    omg_panicf("TypeError", "function '%s' expects %d argument%s, got %d",
+               name, most, most == 1 ? "" : "s", got);
+}
+
+/* Calls with names (docs/adr/0086): above the 16 lowest bits of argc stands the number of the names
+ * that the last arguments have, "width,height". */
+static const char *const *omg_call_names;
+
+static const char *omg_nth_name(const char *names, int i, int *len) {
+    for (; i > 0 && *names; i--) { names += strcspn(names, ","); if (*names) names++; }
+    *len = (int)strcspn(names, ",");
+    return *len ? names : NULL;
+}
+
+/* A call that no version of the proc takes. The compiler says the same about a proc that it knows. */
+OMG_NORETURN static void omg_names_error(const char *name, const char *params, int hidden, int least, int argc) {
+    const char *names = omg_call_names[argc >> 16], *one, *other;
+    int count = 0, given = 0, len, plen, at, i;
+    omg_frame_pop();
+    while (omg_nth_name(names, given, &len)) given++;
+    while (omg_nth_name(params, count, &len)) count++;
+    int by_place = (argc & 65535) - given;
+    for (i = 0; (one = omg_nth_name(names, i, &len)) != NULL; i++) {
+        for (at = 0; (other = omg_nth_name(params, at, &plen)) != NULL && !(plen == len && memcmp(one, other, len) == 0); at++) { }
+        if (!other || at < hidden) omg_panicf("TypeError", "'%s' has no parameter '%.*s'", name, len, one);
+        if (at < by_place) omg_panicf("TypeError", "'%s' gets two values for '%.*s', the first one by its place", name, len, one);
+    }
+    if (by_place > count) omg_panicf("TypeError", "'%s' gets more arguments than it has parameters", name);
+    for (at = by_place; at < least; at++) {
+        other = omg_nth_name(params, at, &plen);
+        for (i = 0; (one = omg_nth_name(names, i, &len)) != NULL && !(plen == len && memcmp(one, other, len) == 0); i++) { }
+        if (!one) omg_panicf("TypeError", "'%s' gets no value for '%.*s'", name, plen, other);
+    }
+    omg_panicf("TypeError", "'%s' takes its arguments by their place", name);
 }
 
 /* A LOAD or STORE of a name that nothing has been stored into yet. */
 OMG_NORETURN static void omg_undefined(const char *name) {
-    omg_panic("UndefinedIdentError", name);
+    omg_panicf("UndefinedIdentError", "%s has no value yet", name);
 }
 
 /* LOAD / STORE through a variable slot that holds a cell. The slot is
@@ -2686,7 +2830,7 @@ static Value omg_closure_self(OmgFn fn, const char *name, int nparams, Value *ca
     Value *cap = NULL;
     if (cap_count > 0) {
         cap = (Value *)malloc((size_t)cap_count * sizeof(Value));
-        if (!cap) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!cap) omg_no_memory();
         for (int i = 0; i < cap_count; i++) {
             cap[i] = captured[i];
             omg_inc(cap[i]);
@@ -2763,13 +2907,13 @@ typedef struct OmgBytes {
 static OmgBytes *omg_bytes_alloc(int64_t room) {
     int cap = omg_room(room);
     OmgBytes *b = (OmgBytes *)malloc(sizeof(OmgBytes));
-    if (!b) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!b) omg_no_memory();
     b->rc = 1;
     b->len = 0;
     b->cap = cap;
     omg_block(0, (size_t)b->cap);
     b->data = b->cap > 0 ? (unsigned char *)malloc((size_t)b->cap) : NULL;
-    if (b->cap > 0 && !b->data) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (b->cap > 0 && !b->data) omg_no_memory();
     return b;
 }
 
@@ -2914,7 +3058,7 @@ static void omg_bytes_push(OmgBytes *b, unsigned char c) {
     if (b->len == b->cap) {
         int newcap = omg_room_more(b->cap, 16);
         unsigned char *data = (unsigned char *)realloc(b->data, (size_t)newcap);
-        if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!data) omg_no_memory();
         omg_block((size_t)b->cap, (size_t)newcap);
         b->data = data;
         b->cap = newcap;
@@ -3132,6 +3276,837 @@ static Value omg_builtin_bytes_copy(Value src, Value from, Value dst, Value to, 
     return omg_none();
 }
 
+/* --- Digests ------------------------------------------------------------------
+ *
+ * _omg_digest(what, state, data, from, count), for std/crypto: whole blocks of `data` go
+ * into `state`. src/runtime/x64/ciphers.omg says what `what` is; 256 means nothing here. */
+
+/* The first 64 bits behind the point of the cube roots of the first 80 primes. SHA-256
+ * takes the upper halves. */
+static const uint64_t omg_roots[80] = {
+    0x428a2f98d728ae22u, 0x7137449123ef65cdu, 0xb5c0fbcfec4d3b2fu, 0xe9b5dba58189dbbcu,
+    0x3956c25bf348b538u, 0x59f111f1b605d019u, 0x923f82a4af194f9bu, 0xab1c5ed5da6d8118u,
+    0xd807aa98a3030242u, 0x12835b0145706fbeu, 0x243185be4ee4b28cu, 0x550c7dc3d5ffb4e2u,
+    0x72be5d74f27b896fu, 0x80deb1fe3b1696b1u, 0x9bdc06a725c71235u, 0xc19bf174cf692694u,
+    0xe49b69c19ef14ad2u, 0xefbe4786384f25e3u, 0x0fc19dc68b8cd5b5u, 0x240ca1cc77ac9c65u,
+    0x2de92c6f592b0275u, 0x4a7484aa6ea6e483u, 0x5cb0a9dcbd41fbd4u, 0x76f988da831153b5u,
+    0x983e5152ee66dfabu, 0xa831c66d2db43210u, 0xb00327c898fb213fu, 0xbf597fc7beef0ee4u,
+    0xc6e00bf33da88fc2u, 0xd5a79147930aa725u, 0x06ca6351e003826fu, 0x142929670a0e6e70u,
+    0x27b70a8546d22ffcu, 0x2e1b21385c26c926u, 0x4d2c6dfc5ac42aedu, 0x53380d139d95b3dfu,
+    0x650a73548baf63deu, 0x766a0abb3c77b2a8u, 0x81c2c92e47edaee6u, 0x92722c851482353bu,
+    0xa2bfe8a14cf10364u, 0xa81a664bbc423001u, 0xc24b8b70d0f89791u, 0xc76c51a30654be30u,
+    0xd192e819d6ef5218u, 0xd69906245565a910u, 0xf40e35855771202au, 0x106aa07032bbd1b8u,
+    0x19a4c116b8d2d0c8u, 0x1e376c085141ab53u, 0x2748774cdf8eeb99u, 0x34b0bcb5e19b48a8u,
+    0x391c0cb3c5c95a63u, 0x4ed8aa4ae3418acbu, 0x5b9cca4f7763e373u, 0x682e6ff3d6b2b8a3u,
+    0x748f82ee5defb2fcu, 0x78a5636f43172f60u, 0x84c87814a1f0ab72u, 0x8cc702081a6439ecu,
+    0x90befffa23631e28u, 0xa4506cebde82bde9u, 0xbef9a3f7b2c67915u, 0xc67178f2e372532bu,
+    0xca273eceea26619cu, 0xd186b8c721c0c207u, 0xeada7dd6cde0eb1eu, 0xf57d4f7fee6ed178u,
+    0x06f067aa72176fbau, 0x0a637dc5a2c898a6u, 0x113f9804bef90daeu, 0x1b710b35131c471bu,
+    0x28db77f523047d84u, 0x32caab7b40c72493u, 0x3c9ebe0a15c9bebcu, 0x431d67c49c100d4cu,
+    0x4cc5d4becb3e42b6u, 0x597f299cfc657e2au, 0x5fcb6fab3ad6faecu, 0x6c44198c4a475817u
+};
+
+static inline uint32_t omg_ror32(uint32_t x, int n) { return x >> n | x << (32 - n); }
+static inline uint64_t omg_ror64(uint64_t x, int n) { return x >> n | x << (64 - n); }
+static inline uint32_t omg_be32(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static inline uint64_t omg_be64(const uint8_t *p) { return (uint64_t)omg_be32(p) << 32 | omg_be32(p + 4); }
+static inline uint32_t omg_le32(const uint8_t *p) {
+    return (uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0];
+}
+static inline void omg_put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+static inline void omg_put_be64(uint8_t *p, uint64_t v) {
+    omg_put_be32(p, (uint32_t)(v >> 32));
+    omg_put_be32(p + 4, (uint32_t)v);
+}
+static inline void omg_put_le32(uint8_t *p, uint32_t v) {
+    p[3] = (uint8_t)(v >> 24); p[2] = (uint8_t)(v >> 16); p[1] = (uint8_t)(v >> 8); p[0] = (uint8_t)v;
+}
+
+static void omg_md5_blocks(uint8_t *state, const uint8_t *p, int64_t count) {
+    /* floor(2 ** 32 * |sin(i + 1)|) */
+    static const uint32_t k[64] = {
+        0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu,
+        0xf57c0fafu, 0x4787c62au, 0xa8304613u, 0xfd469501u,
+        0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu,
+        0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u,
+        0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
+        0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
+        0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu,
+        0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au,
+        0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu,
+        0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+        0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u,
+        0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
+        0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u,
+        0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
+        0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
+        0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u
+    };
+    static const uint8_t turns[4][4] = {{7, 12, 17, 22}, {5, 9, 14, 20}, {4, 11, 16, 23}, {6, 10, 15, 21}};
+    uint32_t h[4], w[16];
+    for (int i = 0; i < 4; i++) h[i] = omg_le32(state + 4 * i);
+    for (; count > 0; count--, p += 64) {
+        for (int i = 0; i < 16; i++) w[i] = omg_le32(p + 4 * i);
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+        for (int i = 0; i < 64; i++) {
+            uint32_t f;
+            int g;
+            if (i < 16) { f = d ^ (b & (c ^ d)); g = i; }
+            else if (i < 32) { f = c ^ (d & (b ^ c)); g = 5 * i + 1; }
+            else if (i < 48) { f = b ^ c ^ d; g = 3 * i + 5; }
+            else { f = c ^ (b | ~d); g = 7 * i; }
+            f += a + k[i] + w[g & 15];
+            a = d; d = c; c = b;
+            b += omg_ror32(f, 32 - turns[i >> 4][i & 3]);
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    }
+    for (int i = 0; i < 4; i++) omg_put_le32(state + 4 * i, h[i]);
+}
+
+static void omg_sha1_blocks(uint8_t *state, const uint8_t *p, int64_t count) {
+    uint32_t h[5], w[80];
+    for (int i = 0; i < 5; i++) h[i] = omg_be32(state + 4 * i);
+    for (; count > 0; count--, p += 64) {
+        for (int i = 0; i < 16; i++) w[i] = omg_be32(p + 4 * i);
+        for (int i = 16; i < 80; i++) w[i] = omg_ror32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 31);
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; i++) {
+            uint32_t f = i < 20 ? (d ^ (b & (c ^ d))) + 0x5A827999u : i < 40 ? (b ^ c ^ d) + 0x6ED9EBA1u :
+                i < 60 ? ((b & c) | (d & (b | c))) + 0x8F1BBCDCu : (b ^ c ^ d) + 0xCA62C1D6u;
+            uint32_t t = omg_ror32(a, 27) + f + e + w[i];
+            e = d; d = c; c = omg_ror32(b, 2); b = a; a = t;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+    }
+    for (int i = 0; i < 5; i++) omg_put_be32(state + 4 * i, h[i]);
+}
+
+/* SHA-256 and SHA-512 are the same but for the size of a word and the numbers. */
+#define OMG_SHA2(name, word, ror, get, rounds, root, E1, E2, E3, A1, A2, A3, X1, X2, X3, Y1, Y2, Y3) \
+    static void name(uint8_t *state, const uint8_t *p, int64_t count) { \
+        const int size = (int)sizeof(word); \
+        word h[8], w[rounds]; \
+        for (int i = 0; i < 8; i++) h[i] = get(state + size * i); \
+        for (; count > 0; count--, p += 16 * size) { \
+            for (int i = 0; i < 16; i++) w[i] = get(p + size * i); \
+            for (int i = 16; i < rounds; i++) { \
+                word x = w[i - 15], y = w[i - 2]; \
+                w[i] = w[i - 16] + w[i - 7] + (ror(x, X1) ^ ror(x, X2) ^ x >> X3) + (ror(y, Y1) ^ ror(y, Y2) ^ y >> Y3); \
+            } \
+            word a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], z = h[7]; \
+            for (int i = 0; i < rounds; i++) { \
+                word t = z + (ror(e, E1) ^ ror(e, E2) ^ ror(e, E3)) + (g ^ (e & (f ^ g))) + (word)(root) + w[i]; \
+                word u = (ror(a, A1) ^ ror(a, A2) ^ ror(a, A3)) + ((a & b) | (c & (a | b))); \
+                z = g; g = f; f = e; e = d + t; d = c; c = b; b = a; a = t + u; \
+            } \
+            h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += z; \
+        } \
+        for (int i = 0; i < 8 * size; i++) state[i] = (uint8_t)(h[i / size] >> 8 * (size - 1 - i % size)); \
+    }
+OMG_SHA2(omg_sha256_blocks, uint32_t, omg_ror32, omg_be32, 64, omg_roots[i] >> 32, 6, 11, 25, 2, 13, 22, 7, 18, 3, 17, 19, 10)
+OMG_SHA2(omg_sha512_blocks, uint64_t, omg_ror64, omg_be64, 80, omg_roots[i], 14, 18, 41, 28, 34, 39, 1, 8, 7, 19, 61, 6)
+
+static Value omg_builtin_digest(Value what, Value state, Value data, Value from, Value count) {
+    if (what.tag != OMG_INT || state.tag != OMG_BYTES || data.tag != OMG_BYTES || from.tag != OMG_INT || count.tag != OMG_INT) {
+        omg_panic("TypeError", "_omg_digest() expects (int, byte list, byte list, int, int)");
+    }
+    static void (*const runs[5])(uint8_t *, const uint8_t *, int64_t) = {
+        NULL, omg_md5_blocks, omg_sha1_blocks, omg_sha256_blocks, omg_sha512_blocks
+    };
+    static const int sizes[5] = {0, 16, 20, 32, 64};
+    int kind = (int)(what.v.i & 15), turns = (int)(what.v.i & 16), size = kind <= 4 ? sizes[kind] : 0;
+    int64_t block = kind == 4 ? 128 : 64, n = data.v.y->len, f = from.v.i, c = count.v.i;
+    uint8_t *h = state.v.y->data, *p = data.v.y->data;
+    if (size == 0 || c < 0 || state.v.y->len != (turns ? 2 * size : size) ||
+        (turns ? f != 0 || (n & 7) || n == 0 || n > 2 * size : f < 0 || f > n || c > (n - f) / block)) {
+        omg_panic("ValueError", "_omg_digest(): this does not fit together");
+    }
+    void (*run)(uint8_t *, const uint8_t *, int64_t) = runs[kind];
+    if (c == 0) return omg_none();
+    if (!turns) {
+        run(h, p + f, c);
+        return omg_none();
+    }
+    /* The block for the inner digest and the one for the outer: each takes the bytes that
+     * came before and has the same end every time. */
+    uint8_t b[128] = {0}, work[64];
+    int half = (int)(n / 2), bits = 8 * ((int)block + half);
+    memcpy(b, p, (size_t)half);
+    b[half] = 0x80;
+    if (kind == 1) { b[block - 8] = (uint8_t)bits; b[block - 7] = (uint8_t)(bits >> 8); }
+    else { b[block - 1] = (uint8_t)bits; b[block - 2] = (uint8_t)(bits >> 8); }
+    for (; c > 0; c--) {
+        memcpy(work, h, (size_t)size);
+        run(work, b, 1);
+        memcpy(b, work, (size_t)half);
+        memcpy(work, h + size, (size_t)size);
+        run(work, b, 1);
+        memcpy(b, work, (size_t)half);
+        for (int i = 0; i < half; i++) p[half + i] ^= b[i];
+    }
+    memcpy(p, b, (size_t)half);
+    return omg_none();
+}
+
+/* --- Ciphers -------------------------------------------------------------------
+ *
+ * _omg_cipher(what, context, data, from, count), for std/crypto: `count` bytes of `data` are
+ * enciphered, deciphered, sealed or opened in place. src/runtime/x64/ciphers.omg says what
+ * `what` is and what the first 32 bytes of the context are; 256 means nothing here.
+ *
+ * AES is worked out here with steps of logic, for four blocks at once, whose bits with the same
+ * number lie in one word: a table would have to be looked into at places that depend on
+ * the key. The order of the bits is that of BearSSL's aes_ct64 (Thomas Pornin), the steps are
+ * those of Boyar and Peralta (2009). */
+
+enum {
+    OMG_CTX_COUNT = 0, OMG_CTX_CHAIN = 16, OMG_CTX_ROUNDS = 32, OMG_CTX_KEYS = 48, OMG_CTX_HASH = 1968,
+    OMG_CTX_EXTRA = 1984, OMG_AES_CTX = 1992
+};
+
+/* The table of AES without the xor with 0x63 at its end: that is in the keys. */
+static void omg_aes_table(uint64_t *q) {
+    uint64_t x0 = q[7], x1 = q[6], x2 = q[5], x3 = q[4], x4 = q[3], x5 = q[2], x6 = q[1], x7 = q[0];
+    uint64_t y14 = x3 ^ x5, y13 = x0 ^ x6, y9 = x0 ^ x3, y8 = x0 ^ x5, t0 = x1 ^ x2, y1 = t0 ^ x7;
+    uint64_t y4 = y1 ^ x3, y12 = y13 ^ y14, y2 = y1 ^ x0, y5 = y1 ^ x6, y3 = y5 ^ y8, t1 = x4 ^ y12;
+    uint64_t y15 = t1 ^ x5, y20 = t1 ^ x1, y6 = y15 ^ x7, y10 = y15 ^ t0, y11 = y20 ^ y9, y7 = x7 ^ y11;
+    uint64_t y17 = y10 ^ y11, y19 = y10 ^ y8, y16 = t0 ^ y11, y21 = y13 ^ y16, y18 = x0 ^ y16;
+    uint64_t t2 = y12 & y15, t4 = (y3 & y6) ^ t2, t6 = (y4 & x7) ^ t2, t7 = y13 & y16, t9 = (y5 & y1) ^ t7;
+    uint64_t t11 = (y2 & y7) ^ t7, t12 = y9 & y11, t14 = (y14 & y17) ^ t12, t16 = (y8 & y10) ^ t12;
+    uint64_t t21 = (t4 ^ t14) ^ y20, t22 = (t6 ^ t16) ^ y19, t23 = (t9 ^ t14) ^ y21, t24 = (t11 ^ t16) ^ y18;
+    uint64_t t25 = t21 ^ t22, t26 = t21 & t23, t27 = t24 ^ t26, t29 = (t25 & t27) ^ t22, t30 = t23 ^ t24;
+    uint64_t t31 = t22 ^ t26, t33 = (t31 & t30) ^ t24, t34 = t23 ^ t33, t35 = t27 ^ t33, t36 = t24 & t35;
+    uint64_t t37 = t36 ^ t34, t38 = t27 ^ t36, t40 = t25 ^ (t29 & t38), t41 = t40 ^ t37, t42 = t29 ^ t33;
+    uint64_t t43 = t29 ^ t40, t44 = t33 ^ t37, t45 = t42 ^ t41, z0 = t44 & y15, z1 = t37 & y6, z2 = t33 & x7;
+    uint64_t z3 = t43 & y16, z4 = t40 & y1, z5 = t29 & y7, z6 = t42 & y11, z7 = t45 & y17, z8 = t41 & y10;
+    uint64_t z9 = t44 & y12, z10 = t37 & y3, z11 = t33 & y4, z12 = t43 & y13, z13 = t40 & y5, z14 = t29 & y2;
+    uint64_t z15 = t42 & y9, z16 = t45 & y14, z17 = t41 & y8, t46 = z15 ^ z16, t47 = z10 ^ z11;
+    uint64_t t48 = z5 ^ z13, t49 = z9 ^ z10, t50 = z2 ^ z12, t51 = z2 ^ z5, t52 = z7 ^ z8, t53 = z0 ^ z3;
+    uint64_t t54 = z6 ^ z7, t55 = z16 ^ z17, t56 = z12 ^ t48, t57 = t50 ^ t53, t58 = z4 ^ t46;
+    uint64_t t59 = z3 ^ t54, t60 = t46 ^ t57, t61 = z14 ^ t57, t62 = t52 ^ t58, t63 = t49 ^ t58;
+    uint64_t t64 = z4 ^ t59, t65 = t61 ^ t62, t66 = z1 ^ t63, s0 = t59 ^ t63, s6 = t56 ^ t62, s7 = t48 ^ t60;
+    uint64_t t67 = t64 ^ t65, s3 = t53 ^ t66, s4 = t51 ^ t66, s5 = t47 ^ t65, s1 = t64 ^ s3, s2 = t55 ^ t67;
+    q[0] = s7; q[1] = s6; q[2] = s5; q[3] = s4; q[4] = s3; q[5] = s2; q[6] = s1; q[7] = s0;
+}
+
+static void omg_aes_table_back(uint64_t *q) {
+    for (int turn = 0; turn < 2; turn++) {
+        uint64_t a[8];
+        memcpy(a, q, sizeof a);
+        for (int i = 0; i < 8; i++) q[i] = a[(i + 7) & 7] ^ a[(i + 5) & 7] ^ a[(i + 2) & 7];
+        if (turn == 0) omg_aes_table(q);
+    }
+}
+
+static void omg_aes_shift(uint64_t *q, int back) {
+    int one = back ? 4 : 12, three = 16 - one;
+    for (int i = 0; i < 8; i++) {
+        uint64_t x = q[i], v = x & 0xFFFFu, r = x >> 16 & 0xFFFFu;
+        v |= ((r << one | r >> three) & 0xFFFFu) << 16;
+        r = x >> 32 & 0xFFFFu;
+        v |= ((r << 8 | r >> 8) & 0xFFFFu) << 32;
+        r = x >> 48;
+        q[i] = v | (r << three | r >> one) << 48;
+    }
+}
+
+static void omg_aes_mix(uint64_t *q, int back) {
+    uint64_t next[8], both[8];
+    if (back) {                                  /* a small step before, and it is the same as forwards */
+        uint64_t d[8];
+        for (int i = 0; i < 8; i++) d[i] = q[i] ^ omg_ror64(q[i], 32);
+        q[0] ^= d[6]; q[1] ^= d[6] ^ d[7]; q[2] ^= d[0] ^ d[7]; q[3] ^= d[1] ^ d[6];
+        q[4] ^= d[2] ^ d[6] ^ d[7]; q[5] ^= d[3] ^ d[7]; q[6] ^= d[4]; q[7] ^= d[5];
+    }
+    for (int i = 0; i < 8; i++) { next[i] = omg_ror64(q[i], 16); both[i] = q[i] ^ next[i]; }
+    for (int i = 0; i < 8; i++) q[i] = both[(i + 7) & 7] ^ next[i] ^ omg_ror64(both[i], 32);
+    q[1] ^= both[7]; q[3] ^= both[7]; q[4] ^= both[7];
+}
+
+/* Eight words of four blocks <-> eight with a bit of each of their bytes. */
+static void omg_aes_places(uint64_t *q) {
+    static const uint64_t masks[3] = {0x5555555555555555u, 0x3333333333333333u, 0x0F0F0F0F0F0F0F0Fu};
+    for (int s = 0; s < 3; s++) {
+        int step = 1 << s;
+        for (int i = 0; i < 8; i++) {
+            if (i & step) continue;
+            uint64_t t = ((q[i] >> step) ^ q[i + step]) & masks[s];
+            q[i + step] ^= t;
+            q[i] ^= t << step;
+        }
+    }
+}
+
+static void omg_aes_in(uint64_t *q, const uint8_t *p) {
+    for (int i = 0; i < 4; i++) {
+        uint64_t x[4];
+        for (int k = 0; k < 4; k++) {
+            uint64_t w = omg_le32(p + 16 * i + 4 * k);
+            w = (w | w << 16) & 0x0000FFFF0000FFFFu;
+            x[k] = (w | w << 8) & 0x00FF00FF00FF00FFu;
+        }
+        q[i] = x[0] | x[2] << 8;
+        q[i + 4] = x[1] | x[3] << 8;
+    }
+    omg_aes_places(q);
+}
+
+static void omg_aes_out(uint8_t *p, uint64_t *q) {
+    omg_aes_places(q);
+    for (int i = 0; i < 4; i++) {
+        uint64_t x[4] = {q[i], q[i + 4], q[i] >> 8, q[i + 4] >> 8};
+        for (int k = 0; k < 4; k++) {
+            uint64_t w = x[k] & 0x00FF00FF00FF00FFu;
+            w = (w | w >> 8) & 0x0000FFFF0000FFFFu;
+            omg_put_le32(p + 16 * i + 4 * k, (uint32_t)(w | w >> 16));
+        }
+    }
+}
+
+/* Four blocks at once; `keys` has eight words for each round. */
+static void omg_aes_four(const uint64_t *keys, int rounds, uint8_t *p, int back) {
+    uint64_t q[8];
+    int way = back ? -8 : 8;
+    const uint64_t *k = keys + (back ? 8 * rounds : 0);
+    omg_aes_in(q, p);
+    for (int i = 0; i < 8; i++) q[i] ^= k[i];
+    for (int r = 1; r <= rounds; r++) {
+        k += way;
+        omg_aes_shift(q, back);
+        if (back) omg_aes_table_back(q); else omg_aes_table(q);
+        if (!back && r < rounds) omg_aes_mix(q, 0);
+        for (int i = 0; i < 8; i++) q[i] ^= k[i];
+        if (back && r < rounds) omg_aes_mix(q, 1);
+    }
+    omg_aes_out(p, q);
+}
+
+static void omg_wipe(void *p, size_t n) {
+    volatile uint8_t *b = (volatile uint8_t *)p;
+    while (n--) *b++ = 0;
+}
+
+static void omg_aes_blocks(const uint8_t *c, uint8_t *p, int64_t n, int back) {
+    uint64_t keys[120];
+    uint8_t work[64];
+    int rounds = c[OMG_CTX_ROUNDS];
+    memcpy(keys, c + OMG_CTX_KEYS, sizeof keys);
+    for (; n >= 4; n -= 4, p += 64) omg_aes_four(keys, rounds, p, back);
+    if (n > 0) {
+        memset(work, 0, sizeof work);
+        memcpy(work, p, (size_t)n * 16);
+        omg_aes_four(keys, rounds, work, back);
+        memcpy(p, work, (size_t)n * 16);
+        omg_wipe(work, sizeof work);
+    }
+    omg_wipe(keys, sizeof keys);
+}
+
+static uint32_t omg_aes_word(uint32_t w) {
+    uint64_t q[8];
+    uint8_t b[64] = {0};
+    omg_put_le32(b, w);
+    omg_aes_in(q, b);
+    omg_aes_table(q);
+    omg_aes_out(b, q);
+    return omg_le32(b) ^ 0x63636363u;
+}
+
+static void omg_aes_key(uint8_t *c, const uint8_t *key, int count) {
+    uint32_t w[60];
+    uint8_t b[64];
+    int words = count / 4, rounds = words + 6;
+    uint32_t more = 1;
+    for (int i = 0; i < words; i++) w[i] = omg_le32(key + 4 * i);
+    for (int i = words; i < 4 * (rounds + 1); i++) {
+        uint32_t v = w[i - 1];
+        if (i % words == 0) {
+            v = omg_aes_word(omg_ror32(v, 8)) ^ more;
+            more = more << 1 ^ (more >> 7) * 0x11Bu;
+        } else if (words == 8 && i % words == 4) {
+            v = omg_aes_word(v);
+        }
+        w[i] = w[i - words] ^ v;
+    }
+    memset(c, 0, OMG_AES_CTX);
+    c[OMG_CTX_ROUNDS] = (uint8_t)rounds;
+    for (int r = 0; r <= rounds; r++) {
+        uint64_t q[8];
+        for (int i = 0; i < 16; i++) omg_put_le32(b + 4 * i, w[4 * r + (i & 3)]);
+        omg_aes_in(q, b);
+        for (int i = 0; i < 8; i++) if (r > 0 && (0x63 >> i & 1)) q[i] = ~q[i];
+        memcpy(c + OMG_CTX_KEYS + 64 * r, q, sizeof q);
+    }
+    /* The key of GCM's hash is 16 zeros, enciphered. */
+    omg_aes_blocks(c, c + OMG_CTX_HASH, 1, 0);
+    omg_wipe(w, sizeof w);
+    omg_wipe(b, sizeof b);
+}
+
+static inline void omg_xor_bytes(uint8_t *to, const uint8_t *from, int64_t n) {
+    for (int64_t i = 0; i < n; i++) to[i] ^= from[i];
+}
+
+/* The enciphered count over the bytes. All 128 bits count. */
+static void omg_aes_count(uint8_t *c, uint8_t *p, int64_t count) {
+    uint8_t work[512];
+    uint64_t high = omg_be64(c + OMG_CTX_COUNT), low = omg_be64(c + OMG_CTX_COUNT + 8);
+    while (count > 0) {
+        int64_t some = count < 512 ? count : 512, n = (some + 15) / 16;
+        for (int64_t i = 0; i < n; i++) {
+            omg_put_be64(work + 16 * i, high);
+            omg_put_be64(work + 16 * i + 8, low);
+            if (++low == 0) high++;
+        }
+        omg_aes_blocks(c, work, n, 0);
+        omg_xor_bytes(p, work, some);
+        p += some;
+        count -= some;
+    }
+    omg_put_be64(c + OMG_CTX_COUNT, high);
+    omg_put_be64(c + OMG_CTX_COUNT + 8, low);
+    omg_wipe(work, sizeof work);
+}
+
+static void omg_aes_chain(uint8_t *c, uint8_t *p, int64_t n, int write) {
+    for (; n > 0; n--, p += 16) {
+        omg_xor_bytes(c + OMG_CTX_CHAIN, p, 16);
+        omg_aes_blocks(c, c + OMG_CTX_CHAIN, 1, 0);
+        if (write) memcpy(p, c + OMG_CTX_CHAIN, 16);
+    }
+}
+
+static void omg_aes_unchain(uint8_t *c, uint8_t *p, int64_t n) {
+    uint8_t kept[528];
+    memcpy(kept, c + OMG_CTX_CHAIN, 16);
+    while (n > 0) {
+        int64_t some = n < 32 ? n : 32;
+        memcpy(kept + 16, p, (size_t)some * 16);
+        omg_aes_blocks(c, p, some, 1);
+        omg_xor_bytes(p, kept, some * 16);
+        memcpy(kept, kept + some * 16, 16);
+        p += some * 16;
+        n -= some;
+    }
+    memcpy(c + OMG_CTX_CHAIN, kept, 16);
+}
+
+static void omg_aes_xts(uint8_t *c, uint8_t *p, int64_t n, int back) {
+    uint8_t tweaks[512], *t = c + OMG_CTX_COUNT;
+    while (n > 0) {
+        int64_t some = n < 32 ? n : 32;
+        for (int64_t i = 0; i < some; i++) {
+            memcpy(tweaks + 16 * i, t, 16);
+            uint8_t over = t[15] >> 7;
+            for (int k = 15; k > 0; k--) t[k] = (uint8_t)(t[k] << 1 | t[k - 1] >> 7);
+            t[0] = (uint8_t)(t[0] << 1 ^ over * 0x87);
+        }
+        omg_xor_bytes(p, tweaks, some * 16);
+        omg_aes_blocks(c, p, some, back);
+        omg_xor_bytes(p, tweaks, some * 16);
+        p += some * 16;
+        n -= some;
+    }
+    omg_wipe(tweaks, sizeof tweaks);
+}
+
+/* The lower half of a product without carries. In each part of the numbers only every fourth bit is
+ * used, so no carry gets to the next one that counts. The upper half is the lower one of both
+ * turned round. (As in BearSSL's ghash_ctmul64.) */
+static uint64_t omg_product_low(uint64_t a, uint64_t b) {
+    uint64_t out = 0, m[4], x[4], y[4];
+    for (int i = 0; i < 4; i++) {
+        m[i] = 0x1111111111111111u << i;
+        x[i] = a & m[i];
+        y[i] = b & m[i];
+    }
+    for (int i = 0; i < 4; i++) {
+        out |= (x[0] * y[i] ^ x[1] * y[(i + 3) & 3] ^ x[2] * y[(i + 2) & 3] ^ x[3] * y[(i + 1) & 3]) & m[i];
+    }
+    return out;
+}
+
+static uint64_t omg_bits_back(uint64_t v) {
+    uint8_t b[8];
+    v = (v & 0x5555555555555555u) << 1 | (v >> 1 & 0x5555555555555555u);
+    v = (v & 0x3333333333333333u) << 2 | (v >> 2 & 0x3333333333333333u);
+    v = (v & 0x0F0F0F0F0F0F0F0Fu) << 4 | (v >> 4 & 0x0F0F0F0F0F0F0F0Fu);
+    omg_put_be64(b, v);
+    return (uint64_t)omg_le32(b + 4) << 32 | omg_le32(b);
+}
+
+/* GCM's hash: the bytes go into the sum, with zeros behind them up to a whole block. */
+static void omg_ghash(uint8_t *c, const uint8_t *p, int64_t count) {
+    uint64_t y1 = omg_be64(c + OMG_CTX_CHAIN), y0 = omg_be64(c + OMG_CTX_CHAIN + 8);
+    uint64_t h1 = omg_be64(c + OMG_CTX_HASH), h0 = omg_be64(c + OMG_CTX_HASH + 8);
+    uint64_t h0r = omg_bits_back(h0), h1r = omg_bits_back(h1);
+    uint8_t last[16] = {0};
+    for (; count > 0; count -= 16, p += 16) {
+        if (count < 16) {
+            memcpy(last, p, (size_t)count);
+            p = last;
+        }
+        y1 ^= omg_be64(p);
+        y0 ^= omg_be64(p + 8);
+        uint64_t y0r = omg_bits_back(y0), y1r = omg_bits_back(y1);
+        uint64_t low = omg_product_low(y0, h0), high = omg_product_low(y1, h1);
+        uint64_t mid = omg_product_low(y0 ^ y1, h0 ^ h1) ^ low ^ high;
+        uint64_t low_r = omg_product_low(y0r, h0r), high_r = omg_product_low(y1r, h1r);
+        uint64_t mid_r = omg_product_low(y0r ^ y1r, h0r ^ h1r) ^ low_r ^ high_r;
+        uint64_t v0 = low, v1 = omg_bits_back(low_r) >> 1 ^ mid;
+        uint64_t v2 = high ^ omg_bits_back(mid_r) >> 1, v3 = omg_bits_back(high_r) >> 1;
+        v3 = v3 << 1 | v2 >> 63;
+        v2 = v2 << 1 | v1 >> 63;
+        v1 = v1 << 1 | v0 >> 63;
+        v0 <<= 1;
+        v2 ^= v0 ^ v0 >> 1 ^ v0 >> 2 ^ v0 >> 7;
+        v1 ^= v0 << 63 ^ v0 << 62 ^ v0 << 57;
+        v3 ^= v1 ^ v1 >> 1 ^ v1 >> 2 ^ v1 >> 7;
+        v2 ^= v1 << 63 ^ v1 << 62 ^ v1 << 57;
+        y0 = v2;
+        y1 = v3;
+        if (count < 16) break;
+    }
+    omg_put_be64(c + OMG_CTX_CHAIN, y1);
+    omg_put_be64(c + OMG_CTX_CHAIN + 8, y0);
+}
+
+static void omg_gcm_tag(uint8_t *c, int64_t count) {
+    uint8_t work[16];
+    uint64_t extra;
+    memcpy(&extra, c + OMG_CTX_EXTRA, 8);
+    omg_put_be64(work, extra << 3);
+    omg_put_be64(work + 8, (uint64_t)count << 3);
+    omg_ghash(c, work, 16);
+    omg_put_be32(c + OMG_CTX_COUNT + 12, 1);
+    memcpy(work, c + OMG_CTX_COUNT, 16);
+    omg_aes_blocks(c, work, 1, 0);
+    omg_xor_bytes(c + OMG_CTX_CHAIN, work, 16);
+    omg_wipe(work, sizeof work);
+}
+
+/* ChaCha20 and Poly1305 (RFC 8439). In the context: the key, how many bytes were only proved,
+ * and for the tag the sum, the first half of the key for it (both in five parts of 26 bits)
+ * and the second. */
+enum { OMG_CTX_SECRET = 32, OMG_CTX_PROVED = 64, OMG_CTX_POLY = 72, OMG_CHACHA_CTX = 128 };
+
+/* `OMG_LANES` blocks at once: each step is done for all of them, which compilers know how to join. */
+#define OMG_LANES 4
+#define OMG_CHACHA_STEP(a, b, d, bits) \
+    for (int i = 0; i < OMG_LANES; i++) x[a][i] += x[b][i]; \
+    for (int i = 0; i < OMG_LANES; i++) x[d][i] ^= x[a][i]; \
+    for (int i = 0; i < OMG_LANES; i++) x[d][i] = x[d][i] << bits | x[d][i] >> (32 - bits);
+#define OMG_CHACHA_QUARTER(a, b, c, d) \
+    OMG_CHACHA_STEP(a, b, d, 16) OMG_CHACHA_STEP(c, d, b, 12) OMG_CHACHA_STEP(a, b, d, 8) OMG_CHACHA_STEP(c, d, b, 7)
+
+/* What four blocks become. `add`: with what they began with, as always but for HChaCha20. */
+static void omg_chacha_blocks(const uint8_t *c, uint32_t number, uint8_t *out, int add) {
+    uint32_t x[16][OMG_LANES], first[16][OMG_LANES];
+    for (int w = 0; w < 16; w++) {
+        uint32_t v = w < 4 ? omg_le32((const uint8_t *)"expand 32-byte k" + 4 * w)
+                   : w < 12 ? omg_le32(c + OMG_CTX_SECRET + 4 * (w - 4))
+                   : w == 12 ? number : omg_le32(c + OMG_CTX_COUNT + 4 * (w - 12));
+        for (int i = 0; i < OMG_LANES; i++) first[w][i] = v + (w == 12 ? (uint32_t)i : 0);
+    }
+    memcpy(x, first, sizeof x);
+    for (int round = 0; round < 10; round++) {
+        OMG_CHACHA_QUARTER(0, 4, 8, 12) OMG_CHACHA_QUARTER(1, 5, 9, 13)
+        OMG_CHACHA_QUARTER(2, 6, 10, 14) OMG_CHACHA_QUARTER(3, 7, 11, 15)
+        OMG_CHACHA_QUARTER(0, 5, 10, 15) OMG_CHACHA_QUARTER(1, 6, 11, 12)
+        OMG_CHACHA_QUARTER(2, 7, 8, 13) OMG_CHACHA_QUARTER(3, 4, 9, 14)
+    }
+    for (int i = 0; i < OMG_LANES; i++) {
+        for (int w = 0; w < 16; w++) omg_put_le32(out + 64 * i + 4 * w, x[w][i] + (add ? first[w][i] : 0));
+    }
+    omg_wipe(x, sizeof x);
+    omg_wipe(first, sizeof first);
+}
+
+static void omg_chacha_over(uint8_t *c, uint8_t *p, int64_t count) {
+    uint8_t made[64 * OMG_LANES];
+    uint32_t number = omg_le32(c + OMG_CTX_COUNT);
+    for (int64_t left = count; left > 0; left -= (int64_t)sizeof made, p += sizeof made) {
+        int64_t some = left < (int64_t)sizeof made ? left : (int64_t)sizeof made;
+        omg_chacha_blocks(c, number, made, 1);
+        omg_xor_bytes(p, made, some);
+        number += (uint32_t)((some + 63) / 64);
+    }
+    omg_put_le32(c + OMG_CTX_COUNT, number);
+    omg_wipe(made, sizeof made);
+}
+
+static void omg_poly_begin(uint8_t *c, const uint8_t *key) {
+    uint32_t poly[10] = {0}, *r = poly + 5;
+    r[0] = omg_le32(key) & 0x3FFFFFF;
+    r[1] = omg_le32(key + 3) >> 2 & 0x3FFFF03;
+    r[2] = omg_le32(key + 6) >> 4 & 0x3FFC0FF;
+    r[3] = omg_le32(key + 9) >> 6 & 0x3F03FFF;
+    r[4] = omg_le32(key + 12) >> 8 & 0x00FFFFF;
+    memcpy(c + OMG_CTX_POLY, poly, 40);
+    memcpy(c + OMG_CTX_POLY + 40, key + 16, 16);
+    omg_wipe(poly, sizeof poly);
+}
+
+/* `n` blocks more; `above` is the 1 that stands above each, or 0 for one that has it in it. */
+static void omg_poly_blocks(uint8_t *c, const uint8_t *p, int64_t n, uint32_t above) {
+    const uint32_t low = 0x3FFFFFF;
+    uint32_t h[5], r[5], more[5];
+    memcpy(h, c + OMG_CTX_POLY, 20);
+    memcpy(r, c + OMG_CTX_POLY + 20, 20);
+    /* What is above 130 bits counts five times. */
+    for (int i = 0; i < 5; i++) more[i] = r[i] * 5;
+    for (; n > 0; n--, p += 16) {
+        uint64_t h0 = h[0] + (omg_le32(p) & low), h1 = h[1] + (omg_le32(p + 3) >> 2 & low);
+        uint64_t h2 = h[2] + (omg_le32(p + 6) >> 4 & low), h3 = h[3] + (omg_le32(p + 9) >> 6);
+        uint64_t h4 = h[4] + (omg_le32(p + 12) >> 8 | above << 24);
+        uint64_t d0 = h0 * r[0] + h1 * more[4] + h2 * more[3] + h3 * more[2] + h4 * more[1];
+        uint64_t d1 = h0 * r[1] + h1 * r[0] + h2 * more[4] + h3 * more[3] + h4 * more[2];
+        uint64_t d2 = h0 * r[2] + h1 * r[1] + h2 * r[0] + h3 * more[4] + h4 * more[3];
+        uint64_t d3 = h0 * r[3] + h1 * r[2] + h2 * r[1] + h3 * r[0] + h4 * more[4];
+        uint64_t d4 = h0 * r[4] + h1 * r[3] + h2 * r[2] + h3 * r[1] + h4 * r[0];
+        d1 += d0 >> 26; d2 += d1 >> 26; d3 += d2 >> 26; d4 += d3 >> 26;
+        d0 = (d0 & low) + (d4 >> 26) * 5;
+        h[0] = (uint32_t)d0 & low;
+        h[1] = ((uint32_t)d1 & low) + (uint32_t)(d0 >> 26);
+        h[2] = (uint32_t)d2 & low;
+        h[3] = (uint32_t)d3 & low;
+        h[4] = (uint32_t)d4 & low;
+    }
+    memcpy(c + OMG_CTX_POLY, h, 20);
+    omg_wipe(h, sizeof h);
+    omg_wipe(r, sizeof r);
+    omg_wipe(more, sizeof more);
+}
+
+/* The bytes with zeros behind them up to a whole block; or, for `one`, with a 1 first. */
+static void omg_poly_bytes(uint8_t *c, const uint8_t *p, int64_t count, int one) {
+    omg_poly_blocks(c, p, count / 16, 1);
+    if (count % 16) {
+        uint8_t last[17] = {0};
+        memcpy(last, p + count / 16 * 16, (size_t)(count % 16));
+        if (one) last[count % 16] = 1;
+        omg_poly_blocks(c, last, 1, !one);
+        omg_wipe(last, sizeof last);
+    }
+}
+
+static void omg_poly_end(uint8_t *c) {
+    const uint32_t low = 0x3FFFFFF;
+    uint32_t h[5], g[5], over = 0;
+    memcpy(h, c + OMG_CTX_POLY, 20);
+    for (int turn = 0; turn < 2; turn++) {
+        for (int i = 0; i < 5; i++) { h[i] += over; over = h[i] >> 26; h[i] &= low; }
+        over *= 5;
+    }
+    h[0] += over;
+    /* Five more: is it 2 ** 130 then, that is it, without what is above. */
+    over = 5;
+    for (int i = 0; i < 5; i++) { g[i] = h[i] + over; over = g[i] >> 26; g[i] &= low; }
+    for (int i = 0; i < 5; i++) h[i] ^= (h[i] ^ g[i]) & (0 - over);
+    uint32_t words[4] = {h[0] | h[1] << 26, h[1] >> 6 | h[2] << 20, h[2] >> 12 | h[3] << 14, h[3] >> 18 | h[4] << 8};
+    uint64_t sum = 0;
+    for (int i = 0; i < 4; i++) {
+        sum = (sum >> 32) + words[i] + omg_le32(c + OMG_CTX_POLY + 40 + 4 * i);
+        omg_put_le32(c + OMG_CTX_CHAIN + 4 * i, (uint32_t)sum);
+    }
+    omg_wipe(c + OMG_CTX_POLY, 56);
+    omg_wipe(h, sizeof h);
+    omg_wipe(g, sizeof g);
+    omg_wipe(words, sizeof words);
+}
+
+static void omg_chacha_tag(uint8_t *c, int64_t count) {
+    uint8_t sizes[16];
+    uint64_t proved;
+    memcpy(&proved, c + OMG_CTX_PROVED, 8);
+    for (int i = 0; i < 8; i++) {
+        sizes[i] = (uint8_t)(proved >> 8 * i);
+        sizes[8 + i] = (uint8_t)((uint64_t)count >> 8 * i);
+    }
+    omg_poly_blocks(c, sizes, 1, 1);
+    omg_poly_end(c);
+}
+
+static int omg_other_tag(const uint8_t *c, const uint8_t *tag) {
+    uint8_t differs = 0;
+    for (int i = 0; i < 16; i++) differs |= tag[i] ^ c[OMG_CTX_CHAIN + i];
+    return differs != 0;
+}
+
+static Value omg_chacha(int64_t op, OmgBytes *state, OmgBytes *data, int64_t f, int64_t size) {
+    int64_t n = data->len;
+    uint8_t *c = state->data, *p;
+    int fits = state->len == OMG_CHACHA_CTX && f >= 0 && size >= 0 && f <= n && size <= n - f && op <= 26;
+    if (fits) {
+        if (op == 20) fits = size == 32;
+        /* The number of a block has 32 bits. */
+        if (op == 21) fits = size / 64 + (size % 64 != 0) <= 0x100000000 - (int64_t)omg_le32(c);
+        if (op == 23 || op == 24) fits = n - f - size >= 16 && size <= 0x3FFFFFFFC0;
+    }
+    if (!fits) omg_panic("ValueError", "_omg_cipher(): this does not fit together");
+    p = data->data + f;
+    switch (op) {
+        case 20:
+            memset(c, 0, OMG_CHACHA_CTX);
+            memcpy(c + OMG_CTX_SECRET, p, 32);
+            break;
+        case 21: omg_chacha_over(c, p, size); break;
+        case 22: {
+            /* The key for the tag is the block with the number 0. */
+            uint8_t made[64 * OMG_LANES];
+            uint64_t proved = (uint64_t)size;
+            omg_chacha_blocks(c, 0, made, 1);
+            omg_poly_begin(c, made);
+            omg_wipe(made, sizeof made);
+            memcpy(c + OMG_CTX_PROVED, &proved, 8);
+            omg_poly_bytes(c, p, size, 0);
+            break;
+        }
+        case 23:
+            omg_put_le32(c, 1);
+            omg_chacha_over(c, p, size);
+            omg_poly_bytes(c, p, size, 0);
+            omg_chacha_tag(c, size);
+            memcpy(p + size, c + OMG_CTX_CHAIN, 16);
+            break;
+        case 24:
+            omg_poly_bytes(c, p, size, 0);
+            omg_chacha_tag(c, size);
+            if (omg_other_tag(c, p + size)) return omg_int(0);
+            omg_put_le32(c, 1);
+            omg_chacha_over(c, p, size);
+            break;
+        case 25:
+            omg_poly_begin(c, c + OMG_CTX_SECRET);
+            omg_poly_bytes(c, p, size, 1);
+            omg_poly_end(c);
+            break;
+        default: {
+            uint8_t made[64 * OMG_LANES];
+            omg_chacha_blocks(c, omg_le32(c), made, 0);
+            memcpy(c + OMG_CTX_SECRET, made, 16);
+            memcpy(c + OMG_CTX_SECRET + 16, made + 48, 16);
+            omg_wipe(made, sizeof made);
+        }
+    }
+    return omg_int(1);
+}
+
+static Value omg_builtin_cipher(Value what, Value state, Value data, Value from, Value count) {
+    if (what.tag != OMG_INT || state.tag != OMG_BYTES || data.tag != OMG_BYTES || from.tag != OMG_INT || count.tag != OMG_INT) {
+        omg_panic("TypeError", "_omg_cipher() expects (int, byte list, byte list, int, int)");
+    }
+    int64_t n = data.v.y->len, f = from.v.i, size = count.v.i, op = what.v.i & 255;
+    if (op >= 20) return omg_chacha(op, state.v.y, data.v.y, f, size);
+    uint8_t *c = state.v.y->data, *p;
+    int fits = state.v.y->len == OMG_AES_CTX && f >= 0 && size >= 0 && f <= n && size <= n - f;
+    if (fits) {
+        int rounds = c[OMG_CTX_ROUNDS];
+        if (op == 1) fits = size == 16 || size == 24 || size == 32;
+        else if (rounds != 10 && rounds != 12 && rounds != 14) fits = 0;
+        else if (op == 11 || op == 12) fits = n - f - size >= 16;
+        else if (op != 4 && op != 10) fits = (size & 15) == 0 && op >= 2 && op <= 9;
+    }
+    if (!fits) omg_panic("ValueError", "_omg_cipher(): this does not fit together");
+    p = data.v.y->data + f;
+    switch (op) {
+        case 1: omg_aes_key(c, p, (int)size); break;
+        case 2: case 3: omg_aes_blocks(c, p, size / 16, op == 3); break;
+        case 4: omg_aes_count(c, p, size); break;
+        case 5: case 7: omg_aes_chain(c, p, size / 16, op == 5); break;
+        case 6: omg_aes_unchain(c, p, size / 16); break;
+        case 8: case 9: omg_aes_xts(c, p, size / 16, op == 9); break;
+        case 10: {
+            uint64_t extra = (uint64_t)size;
+            memset(c + OMG_CTX_CHAIN, 0, 16);
+            memcpy(c + OMG_CTX_EXTRA, &extra, 8);
+            omg_ghash(c, p, size);
+            break;
+        }
+        case 11:
+            omg_put_be32(c + OMG_CTX_COUNT + 12, 2);
+            omg_aes_count(c, p, size);
+            omg_ghash(c, p, size);
+            omg_gcm_tag(c, size);
+            memcpy(p + size, c + OMG_CTX_CHAIN, 16);
+            break;
+        default:
+            omg_ghash(c, p, size);
+            omg_gcm_tag(c, size);
+            if (omg_other_tag(c, p + size)) return omg_int(0);
+            omg_put_be32(c + OMG_CTX_COUNT + 12, 2);
+            omg_aes_count(c, p, size);
+    }
+    return omg_int(1);
+}
+
+/* Where the `m` bytes at `sub` stand first in the `n` bytes at `data`, from `pos` on, or -1.
+ * The first byte is looked for and then the others compared. When that has been in vain
+ * too often ("aaaaaaab" in a long row of "a"), the second way takes no more than a few
+ * steps for each byte, whatever they are (Knuth, Morris, Pratt). */
+static int64_t omg_find_slowly(const uint8_t *data, int64_t n, int64_t pos, const uint8_t *sub, int64_t m) {
+    /* back[i]: how many bytes at the front of `sub` are also the last ones of its first i + 1. */
+    int64_t *back = (int64_t *)malloc((size_t)m * sizeof(int64_t));
+    if (!back) { fprintf(stderr, "out of memory\n"); exit(1); }
+    int64_t k = 0, found = -1;
+    back[0] = 0;
+    for (int64_t i = 1; i < m; i++) {
+        while (k > 0 && sub[k] != sub[i]) k = back[k - 1];
+        if (sub[k] == sub[i]) k++;
+        back[i] = k;
+    }
+    k = 0;
+    for (; pos < n; pos++) {
+        while (k > 0 && sub[k] != data[pos]) k = back[k - 1];
+        if (sub[k] == data[pos]) k++;
+        if (k == m) { found = pos - m + 1; break; }
+    }
+    free(back);
+    return found;
+}
+
+static int64_t omg_find_bytes(const uint8_t *data, int64_t n, int64_t pos, const uint8_t *sub, int64_t m) {
+    if (m == 0) return pos;
+    int64_t start = pos, work = 0;
+    while (pos <= n - m) {
+        const uint8_t *at = (const uint8_t *)memchr(data + pos, sub[0], (size_t)(n - m - pos + 1));
+        if (!at) return -1;
+        pos = at - data;
+        if (m == 1 || (at[1] == sub[1] && memcmp(at, sub, (size_t)m) == 0)) return pos;
+        pos++;
+        if (at[1] == sub[1]) work += m;
+        if (work > 4096 + 4 * (pos - start)) return omg_find_slowly(data, n, pos, sub, m);
+    }
+    return -1;
+}
+
+/* bytes_find(b, what[, from]): where a byte, some bytes or a text stand first, or -1. */
+static Value omg_builtin_bytes_find3(Value b, Value what, Value from) {
+    if (b.tag != OMG_BYTES || from.tag != OMG_INT ||
+        (what.tag != OMG_INT && what.tag != OMG_STR && what.tag != OMG_BYTES)) {
+        omg_panic("TypeError", "bytes_find() expects (byte list, int, str or byte list[, int])");
+    }
+    int64_t n = b.v.y->len, at = from.v.i;
+    if (at < 0) at += n;
+    if (at < 0) at = 0;
+    if (what.tag == OMG_INT) {
+        if (what.v.i < 0 || what.v.i > 255) {
+            omg_panicf("ValueError", "bytes_find(): a byte is 0 to 255, got %lld", (long long)what.v.i);
+        }
+        uint8_t one = (uint8_t)what.v.i;
+        return omg_int(omg_find_bytes(b.v.y->data, n, at, &one, 1));
+    }
+    if (at > n) return omg_int(-1);
+    if (what.tag == OMG_STR) return omg_int(omg_find_bytes(b.v.y->data, n, at, (const uint8_t *)what.v.s->data, (int64_t)what.v.s->len));
+    return omg_int(omg_find_bytes(b.v.y->data, n, at, what.v.y->data, what.v.y->len));
+}
+static Value omg_builtin_bytes_find2(Value b, Value what) { return omg_builtin_bytes_find3(b, what, omg_int(0)); }
+
 /* === Dicts ===============================================================
  * Entries in insertion order, and a hash index over them once there are
  * more than OMG_DICT_SCAN_MAX: the same design as the x86-64 runtime's
@@ -3212,7 +4187,7 @@ static inline uint64_t omg_str_hash_n(const char *s, size_t len) {
 
 static OmgDict *omg_dict_alloc(void) {
     OmgDict *d = (OmgDict *)malloc(sizeof(OmgDict));
-    if (!d) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!d) omg_no_memory();
     d->rc = 1;
     d->at = omg_node_add(d, OMG_NODE_DICT);
     d->len = 0;
@@ -3253,17 +4228,21 @@ static void omg_free_later(Value v) {
     if (omg_dying_len == omg_dying_cap) {
         omg_dying_cap = omg_dying_cap ? omg_dying_cap * 2 : 256;
         omg_dying = (Value *)realloc(omg_dying, omg_dying_cap * sizeof(Value));
-        if (!omg_dying) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!omg_dying) omg_no_memory();
     }
     omg_dying[omg_dying_len++] = v;
 }
 
 /* Take a node out of omg_nodes. */
 static inline void omg_node_gone(uint32_t at) {
+    if (at < omg_old) {
+        omg_nodes[at] = (uintptr_t)omg_old_free << 2 | OMG_NODE_NONE;
+        omg_old_free = at + 1;
+        omg_old_used--;
+        return;
+    }
     uintptr_t last = omg_nodes[--omg_nodes_len];
-    if (at == omg_nodes_len) return;
-    omg_nodes[at] = last;
-    OMG_AT(last) = at;
+    if (at != omg_nodes_len) omg_node_to(at, last);
 }
 
 /* Free an object without references, and drop what it holds. */
@@ -3324,23 +4303,40 @@ OMG_NOINLINE static void omg_free_object(Value v) {
 /* === Values that hold each other ==========================================
  * Two objects that hold each other keep a count of 1 each when nobody else
  * holds them any more. omg_collect finds them, as rt_collect does in
- * x64/core.omg, where it is explained:
- *
- *   1. From the count of each node it takes away what other nodes hold.
- *      What is left is held from outside. A node that holds no other is
- *      marked as a leaf: there is nothing to follow.
- *   2. From each node with something left it follows what that holds, marks
- *      all it comes to, and gives back the counts on the way.
- *   3. What has no mark is freed.
+ * x64/core.omg, where it is explained: the young nodes often and in one go,
+ * and all of them seldom, in small steps with the program going on in between
+ * (docs/adr/0110-the-search-goes-in-small-steps.md).
  *
  * It runs only where generated code is about to make a list, a dict or a
  * cell, when omg_cycles_due says so: there no function of the runtime is in
- * the middle of changing one. */
+ * the middle of changing one, and all that holds a value has a count for it. */
 #define OMG_MARKED (1 << 30)
-#define OMG_LEAF   (1u << 31)       /* in a node's `at`, which follows its count */
+#define OMG_LEAF   (1u << 31)       /* in a node's `at`, which follows its count, */
+#define OMG_GARBAGE UINT32_MAX      /* and this, when it is about to be freed */
+
+#ifdef OMG_SEARCH_EVERY             /* everything is large sooner */
+#define OMG_LARGE_NODE 20
+#define OMG_STEP_ITEMS 3
+#define OMG_RING_ITEMS 2
+#define OMG_RING_SMALL 5
+#define OMG_TOGETHER_MOST (omg_chances % 3 == 0 ? OMG_TOGETHER : 1u)
+#else
+#define OMG_LARGE_NODE 1000         /* one with more items is not looked into by a search of the young */
+#define OMG_STEP_ITEMS 1000         /* so many items of a node at a time, */
+#define OMG_RING_ITEMS 50           /* and so many while rings are looked for */
+#define OMG_RING_SMALL 1000u
+#define OMG_TOGETHER_MOST OMG_TOGETHER
+#endif
+#define OMG_TOGETHER 1000u
+#define OMG_TOGETHER_UNITS 8000
+#define OMG_STEP_EVERY 300          /* a step comes each time that so many nodes were made, */
+#define OMG_STEP_UNITS 30000        /* with so many units of 10 ns, */
+#define OMG_STEP_MOST 60000         /* and up to so many when large blocks were asked for */
+
+static int *omg_node_count(uintptr_t node) { return (int *)(node & ~(uintptr_t)OMG_NODE_BITS); }
 
 /* The values that a node holds: a row of them, `step` bytes apart. */
-static Value *omg_node_holds(uintptr_t node, int *n, size_t *step) {
+static inline Value *omg_node_holds(uintptr_t node, int *n, size_t *step) {
     void *p = (void *)(node & ~(uintptr_t)OMG_NODE_BITS);
     *step = sizeof(Value);
     switch (node & OMG_NODE_BITS) {
@@ -3351,14 +4347,23 @@ static Value *omg_node_holds(uintptr_t node, int *n, size_t *step) {
             *n = ((OmgDict *)p)->used;
             *step = sizeof(OmgDictEntry);
             return *n ? &((OmgDict *)p)->entries[0].val : NULL;
-        default:
+        case OMG_NODE_CLOSURE:
             *n = ((OmgClosure *)p)->cap_count;
             return ((OmgClosure *)p)->captured;
+        default:
+            *n = 0;
+            return NULL;
     }
 }
 
 static inline int omg_is_node(Value v) {
     return v.tag == OMG_LIST || v.tag == OMG_DICT || v.tag == OMG_CLOSURE;
+}
+
+static int omg_is_large(uintptr_t node) {
+    int n; size_t step;
+    omg_node_holds(node, &n, &step);
+    return n > OMG_LARGE_NODE;
 }
 
 #define OMG_EACH_HELD(node, held) \
@@ -3368,53 +4373,131 @@ static inline int omg_is_node(Value v) {
 
 /* Nearly all the time of a search is spent waiting for memory, so ask for
  * it some nodes ahead: first for a node, then for what it holds. */
-static inline void omg_node_soon(uint32_t i) {
-    if (i + 16 >= omg_nodes_len) return;
+static inline void omg_node_soon(uint32_t i, uint32_t end) {
+    if (i + 16 >= end) return;
     __builtin_prefetch((void *)omg_nodes[i + 16]);
-    uintptr_t node = omg_nodes[i + 8];
     int n; size_t step;
-    __builtin_prefetch(omg_node_holds(node, &n, &step));
+    __builtin_prefetch(omg_node_holds(omg_nodes[i + 8], &n, &step));
 }
 
-/* Add `by` for everything that nodes hold, and say which are leaves.
+/* Something holds a node and has no count for it. Then nothing can be told from
+ * the counts: never look again. */
+static int omg_miscounted = 0;
+static void omg_search_no_more(void) {
+#ifdef OMG_SEARCH_EVERY
+    fprintf(stderr, "a count is too small\n");
+    abort();
+#endif
+    omg_miscounted = 1;
+    omg_old_limit = omg_nodes_limit = UINT32_MAX;
+    omg_big_limit = INT64_MAX;
+}
+
+/* --- The young ones, in one go -------------------------------------------
+ *
+ *   1. From the count of each node it takes away what other young nodes
+ *      hold. What is left is held from outside. A node that holds no other is
+ *      marked as a leaf: there is nothing to follow. A large one is not looked
+ *      into, and counts as held from outside.
+ *   2. From each node with something left it follows what that holds, marks
+ *      all it comes to, and gives back the counts on the way.
+ *   3. What has no mark is freed. */
+
+/* Add `by` for everything that young nodes hold, and say which are leaves.
  * Returns whether each count was large enough. */
-static int omg_recount_all(int by) {
+static int omg_recount_young(int by) {
     int right = 1;
-    for (uint32_t i = 0; i < omg_nodes_len; i++) {
+    for (uint32_t i = omg_old; i < omg_nodes_len; i++) {
         uint32_t leaf = OMG_LEAF;
-        omg_node_soon(i);
+        omg_node_soon(i, omg_nodes_len);
+        if (omg_is_large(omg_nodes[i])) {
+            *omg_node_count(omg_nodes[i]) += by < 0 ? OMG_MARKED : -OMG_MARKED;
+            continue;
+        }
         OMG_EACH_HELD(omg_nodes[i], held) {
-            if (!omg_is_node(*held)) continue;
+            if (!omg_is_node(*held) || OMG_AT((uintptr_t)held->v.rc) < omg_old) continue;
             leaf = 0;
             if ((*held->v.rc += by) < 0) right = 0;
         }
-        OMG_AT(omg_nodes[i]) = i | leaf;
+        OMG_AT(omg_nodes[i]) = by < 0 ? i | leaf : i;
     }
     return right;
 }
 
-OMG_NOINLINE static void omg_collect(void) {
-    omg_cycles_due = 0;
-    int64_t big = omg_big_bytes;
-    if (!omg_recount_all(-1)) {
-        /* Something holds a node and has no count for it. Then nothing can
-         * be told from the counts: put them back, and never look again. */
-#ifdef OMG_SEARCH_EVERY
-        fprintf(stderr, "a count is too small\n");
-        abort();
-#endif
-        omg_recount_all(1);
-        for (uint32_t i = 0; i < omg_nodes_len; i++) OMG_AT(omg_nodes[i]) = i;
-        omg_nodes_limit = UINT32_MAX;
-        omg_big_limit = INT64_MAX;
+/* Take apart a node that nobody holds any more, but for the node itself.
+ * `young`: it is one of those that omg_search_young has found. */
+static void omg_node_empty(uintptr_t node, int young) {
+    void *p = (void *)(node & ~(uintptr_t)OMG_NODE_BITS);
+    {
+        int n; size_t step;
+        omg_node_holds(node, &n, &step);
+        omg_step_left -= 10 + (int64_t)n * 5;
+    }
+    {
+        /* The others that go with it are all taken apart too, and those that stay
+         * have no count for it any more. */
+        OMG_EACH_HELD(node, held) {
+            if (!young || held->tag == OMG_STR || held->tag == OMG_BYTES ||
+                (omg_is_node(*held) && OMG_AT((uintptr_t)held->v.rc) < omg_old)) omg_dec(*held);
+        }
+    }
+    switch (node & OMG_NODE_BITS) {
+        case OMG_NODE_LIST: {
+            OmgList *l = (OmgList *)p;
+            omg_block((size_t)l->cap * sizeof(Value), 0);
+            if (l->cap > 0) free(l->items);
+            l->len = l->cap = 0;
+            l->items = NULL;
+            break;
+        }
+        case OMG_NODE_DICT: {
+            OmgDict *d = (OmgDict *)p;
+            for (int k = 0; k < d->used; k++) free(d->entries[k].key);
+            omg_block((size_t)d->cap * sizeof(OmgDictEntry), 0);
+            free(d->entries);
+            free(d->index);
+            d->len = d->used = d->cap = 0;
+            d->entries = NULL;
+            d->index = NULL;
+            d->mask = 0;
+            break;
+        }
+        default: {
+            OmgClosure *c = (OmgClosure *)p;
+            omg_captured_free(c);
+            c->captured = NULL;
+            c->cap_count = 0;
+            break;
+        }
+    }
+}
+
+/* The C library may put off the work on small blocks that are freed until somebody asks
+ * for a larger one, and then do it for all of them at once: half a second for some
+ * millions. So one is asked for after each step. */
+static void omg_blocks_settle(void) {
+    void *volatile block = malloc(2048);
+    free(block);
+}
+
+/* `usual`: it is done because of the nodes that were made. */
+static void omg_search_young(int usual) {
+    if (omg_seen > omg_nodes_len) omg_seen = omg_nodes_len;
+    if (omg_seen < omg_old) omg_seen = omg_old;
+    uint32_t n = omg_nodes_len, first = omg_old;
+    uintptr_t *wait = (uintptr_t *)malloc((size_t)(n - first) * sizeof(uintptr_t) + 1);
+    if (!wait) {                            /* The program goes on without a search. */
+        omg_nodes_limit = n + OMG_YOUNG_MOST;
         return;
     }
-    uint32_t n = omg_nodes_len;
-    uintptr_t *wait = (uintptr_t *)malloc((size_t)n * sizeof(uintptr_t) + 1);
-    if (!wait) { fprintf(stderr, "out of memory\n"); exit(1); }
-    for (uint32_t i = 0; i < n; i++) {
-        /* The count comes first in every node. */
-        int *rc = (int *)(omg_nodes[i] & ~(uintptr_t)OMG_NODE_BITS);
+    if (!omg_recount_young(-1)) {
+        omg_recount_young(1);
+        free(wait);
+        omg_search_no_more();
+        return;
+    }
+    for (uint32_t i = first; i < n; i++) {
+        int *rc = omg_node_count(omg_nodes[i]);
         if (*rc == 0 || *rc >= OMG_MARKED) continue;
         *rc += OMG_MARKED;
         if (OMG_AT(omg_nodes[i]) & OMG_LEAF) continue;
@@ -3423,7 +4506,7 @@ OMG_NOINLINE static void omg_collect(void) {
         while (top > 0) {
             uintptr_t node = wait[--top];
             OMG_EACH_HELD(node, held) {
-                if (!omg_is_node(*held)) continue;
+                if (!omg_is_node(*held) || OMG_AT((uintptr_t)held->v.rc) < first) continue;
                 if (++*held->v.rc >= OMG_MARKED) continue;
                 *held->v.rc += OMG_MARKED;
                 if (OMG_AT((uintptr_t)held->v.rc) & OMG_LEAF) continue;
@@ -3433,59 +4516,588 @@ OMG_NOINLINE static void omg_collect(void) {
         }
     }
     /* What to free goes to `wait`, and the others move together. */
-    uint32_t kept = 0, gone = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        void *p = (void *)(omg_nodes[i] & ~(uintptr_t)OMG_NODE_BITS);
-        if (*(int *)p < OMG_MARKED) { wait[gone++] = omg_nodes[i]; continue; }
-        *(int *)p -= OMG_MARKED;
-        OMG_AT(omg_nodes[i]) = kept;
-        omg_nodes[kept++] = omg_nodes[i];
+    uint32_t kept = first, gone = 0, seen = first;
+    for (uint32_t i = first; i < n; i++) {
+        uintptr_t node = omg_nodes[i];
+        int *rc = omg_node_count(node);
+        if (*rc < OMG_MARKED) {
+            OMG_AT(node) = OMG_GARBAGE;
+            wait[gone++] = node;
+            continue;
+        }
+        *rc -= OMG_MARKED;
+        omg_node_to(kept++, node);
+        if (i < omg_seen) seen = kept;
     }
     omg_nodes_len = kept;
-    for (uint32_t i = 0; i < gone; i++) {
-        void *p = (void *)(wait[i] & ~(uintptr_t)OMG_NODE_BITS);
-        {
-            /* What is no node goes; the nodes are all in `wait` too, or stay. */
-            OMG_EACH_HELD(wait[i], held) {
-                if (held->tag == OMG_STR || held->tag == OMG_BYTES) omg_dec(*held);
-            }
-        }
-        switch (wait[i] & OMG_NODE_BITS) {
-            case OMG_NODE_LIST:
-                omg_block((size_t)((OmgList *)p)->cap * sizeof(Value), 0);
-                if (((OmgList *)p)->cap > 0) free(((OmgList *)p)->items);
-                break;
-            case OMG_NODE_DICT: {
-                OmgDict *d = (OmgDict *)p;
-                for (int k = 0; k < d->used; k++) free(d->entries[k].key);
-                omg_block((size_t)d->cap * sizeof(OmgDictEntry), 0);
-                free(d->entries);
-                free(d->index);
-                break;
-            }
-            default:
-                omg_captured_free((OmgClosure *)p);
-                break;
-        }
-        free(p);
-    }
+    omg_seen = seen;
+    kept -= first;
+    /* An old one can go with them, and take some of the young with it. */
+    for (uint32_t i = 0; i < gone; i++) omg_node_empty(wait[i], 1);
+    for (uint32_t i = 0; i < gone; i++) free((void *)(wait[i] & ~(uintptr_t)OMG_NODE_BITS));
     free(wait);
-    /* The next search comes when there are twice as many nodes as now (see
-     * omg_nodes_many), and at most 8 times, or 8 million more. */
-    omg_search_poor = gone <= kept / 8;
-    if (omg_search_poor) omg_search_ms = omg_ticks();
-    uint64_t limit = kept < OMG_NODES_FIRST ? OMG_NODES_FIRST + (uint64_t)kept : (uint64_t)kept * 2;
-    uint64_t most = kept < (8u << 20) / 7 ? (uint64_t)kept * 8 : (uint64_t)kept + (8u << 20);
-    if (most < limit) most = limit;
-    if (most < 1u << 20) most = 1u << 20;
-    omg_nodes_limit = limit > UINT32_MAX ? UINT32_MAX : (uint32_t)limit;
-    omg_nodes_most = most > UINT32_MAX ? UINT32_MAX : (uint32_t)most;
+    if (gone) omg_blocks_settle();
+    if (usual && gone > kept) {
+        omg_search_poor = omg_search_skip = 0;
+    } else if (usual) {
+        if (omg_search_poor < 3) omg_search_poor++;
+        omg_search_skip = (1 << omg_search_poor) - 1;
+    }
+    omg_nodes_age(omg_seen < omg_nodes_len ? omg_seen : omg_nodes_len);
+}
+
+/* --- All of them, in steps ------------------------------------------------
+ *
+ * What the steps have read may be wrong a moment later, so they only make a
+ * guess. But garbage stays garbage, and stays as it is: all that was garbage
+ * when they began is in the guess. A few nodes that hold each other are then
+ * tested in one go, right before they are freed.
+ *
+ * GATHER is not needed here: the places in omg_nodes are the numbers of the
+ * nodes, and `omg_side` has 32 bits for each. */
+enum {
+    OMG_STEP_NONE, OMG_STEP_COUNT, OMG_STEP_FOLLOW, OMG_STEP_GROUPS, OMG_STEP_SIZE,
+    OMG_STEP_LIST, OMG_STEP_RINGS, OMG_STEP_FREE, OMG_STEP_TIDY
+};
+#define OMG_SIDE_LEAF (1u << 31)
+#define OMG_SIDE_LIVE 0x7fffffffu
+#define OMG_SIDE_GONE 0x7ffffffeu
+#define OMG_SIDE_LEFT (1u << 30)    /* it is garbage maybe, and not freed yet */
+static int omg_step_wait = 0;       /* how many nodes are made before the next step */
+static uint32_t omg_step_at = 0;    /* the node whose turn it is, */
+static int omg_step_item = 0;       /* how many of its items are done, */
+static int omg_step_more = 0;       /* whether there are others, */
+static int omg_step_any = 0;        /* and whether it held a node */
+static int64_t omg_step_big = 0;    /* omg_big_bytes at the beginning */
+static uint32_t omg_step_live = 0, omg_step_dead = 0;
+static uint32_t *omg_side = NULL;
+static uint32_t omg_side_len = 0;
+static uint32_t *omg_stack = NULL;  /* those that wait to be followed */
+static uint32_t omg_stack_top = 0;
+static uint32_t omg_step_now = 0;   /* 1 more than the one that is followed */
+
+static int64_t omg_step_units(void) {
+    int64_t units = (omg_step_due >> 3) * 15;
+    omg_step_due = 0;
+#ifdef OMG_SEARCH_EVERY
+    if (units < OMG_STEP_UNITS) return omg_chances % 5 == 0 ? 3000 : omg_chances * 7919 % 60 + 1;
+#endif
+    return units < OMG_STEP_UNITS ? OMG_STEP_UNITS : units > OMG_STEP_MOST ? OMG_STEP_MOST : units;
+}
+
+/* On with the next kind of step, from the first node. */
+static void omg_step_next(int kind) {
+    omg_step_kind = omg_miscounted ? OMG_STEP_TIDY : kind;
+    omg_step_at = 0;
+    omg_step_item = 0;
+}
+
+/* There is no memory for the search. The program goes on without. */
+static void omg_step_give_up(void) {
+    omg_step_live = omg_old_used;
+    omg_step_next(OMG_STEP_TIDY);
+}
+
+/* The first step comes right after a search of the young. `big` is omg_big_bytes before it. */
+static void omg_step_first(int64_t big) {
+    if (omg_miscounted) return;
+    omg_old_limit = UINT32_MAX;
+    omg_nodes_age(omg_nodes_len);
+    omg_cycles_due = 0;
+    omg_side = omg_old ? (uint32_t *)calloc(omg_old, sizeof(uint32_t)) : NULL;
+    if (!omg_side) {
+        omg_old_limit = omg_old_used * 2 + OMG_OLD_FIRST;
+        omg_big_limit = omg_big_bytes * 2 + OMG_BIG_FIRST;
+        return;
+    }
+    omg_big_limit = INT64_MAX;
+    omg_side_len = omg_old;
+    omg_step_big = big;
+    omg_step_live = omg_step_dead = 0;
+    omg_step_due = 0;
+    omg_step_wait = 0;
+    omg_cycles_due = OMG_DUE_STEP;
+    omg_step_next(OMG_STEP_COUNT);
+}
+
+#ifdef OMG_COROUTINES
+static Value *omg_co_all(OmgClosure *c, int *n);
+#endif
+
+/* The next `most` items of a node at most, from omg_step_item on. */
+static inline Value *omg_step_holds(uintptr_t node, int *n, size_t *step, int most) {
+    Value *held = omg_node_holds(node, n, step);
+#ifdef OMG_COROUTINES
+    if ((node & OMG_NODE_BITS) == OMG_NODE_CLOSURE) held = omg_co_all((OmgClosure *)(node - OMG_NODE_CLOSURE), n);
+#endif
+    omg_step_more = 0;
+    if (*n > most) {
+        *n = *n > omg_step_item ? *n - omg_step_item : 0;
+        held = (Value *)((char *)held + *step * (size_t)omg_step_item);
+        if (*n > most) {
+            *n = most;
+            omg_step_item += most;
+            omg_step_more = 1;
+        }
+    }
+    omg_step_left -= 2 + *n / 2;
+    return held;
+}
+
+/* The place of a value that is a node, if it has a side, or UINT32_MAX. With many in a
+ * row one that comes later is asked for from memory. */
+static inline uint32_t omg_step_place(const Value *held, int n, size_t step) {
+    if (n > 12) __builtin_prefetch(((const Value *)((const char *)held + step * 12))->v.rc);
+    if (!omg_is_node(*held)) return UINT32_MAX;
+    omg_step_left--;
+    uint32_t at = OMG_AT((uintptr_t)held->v.rc);
+    return at < omg_side_len ? at : UINT32_MAX;
+}
+#define OMG_EACH_STEP(node, most, at) \
+    int n_; size_t step_; uint32_t at; \
+    Value *held_ = omg_step_holds(node, &n_, &step_, most); \
+    for (; n_ > 0; n_--, held_ = (Value *)((char *)held_ + step_)) \
+        if ((at = omg_step_place(held_, n_, step_)) != UINT32_MAX)
+
+/* To the side of each node goes its count, and 1 less for each node that holds it. */
+static void omg_step_count(void) {
+    while (omg_step_at < omg_side_len) {
+        if (omg_step_left <= 0) return;
+        uint32_t i = omg_step_at;
+        uintptr_t node = omg_nodes[i];
+        omg_node_soon(i, omg_side_len);
+        if ((node & OMG_NODE_BITS) == OMG_NODE_NONE) {
+            omg_side[i] += OMG_SIDE_LEFT;       /* any but 0 */
+            omg_step_left--;
+            omg_step_item = 0;
+            omg_step_at++;
+            continue;
+        }
+        if (omg_step_item == 0) {
+            omg_side[i] += (uint32_t)*omg_node_count(node);
+            omg_step_any = 0;
+        }
+        OMG_EACH_STEP(node, OMG_STEP_ITEMS, at) {
+            omg_side[at]--;
+            omg_step_any = 1;
+        }
+        if (omg_step_more) continue;
+        if (!omg_step_any) omg_side[i] += OMG_SIDE_LEAF;
+        omg_step_item = 0;
+        omg_step_at++;
+    }
+    omg_stack = (uint32_t *)malloc((size_t)omg_side_len * sizeof(uint32_t));
+    if (!omg_stack) { omg_step_give_up(); return; }
+    omg_stack_top = 0;
+    omg_step_now = 0;
+    omg_step_next(OMG_STEP_FOLLOW);
+}
+
+/* What is not 0 is held from outside. All that can be reached from there is in use. */
+static void omg_step_follow(void) {
+    while (omg_step_left > 0) {
+        if (!omg_step_now && omg_stack_top) omg_step_now = omg_stack[--omg_stack_top];
+        while (!omg_step_now && omg_step_at < omg_side_len) {
+            uint32_t i = omg_step_at++, side = omg_side[i];
+            if ((i & 7) == 0 && --omg_step_left <= 0) { omg_step_at--; return; }
+            if (side != 0 && side < OMG_SIDE_LIVE) {
+                omg_side[i] = OMG_SIDE_LIVE;
+                omg_step_now = i + 1;
+            }
+        }
+        if (!omg_step_now) {
+            free(omg_stack);
+            omg_stack = NULL;
+            omg_step_next(OMG_STEP_GROUPS);
+            return;
+        }
+        if (omg_stack_top > 1) __builtin_prefetch((void *)omg_nodes[omg_stack[omg_stack_top - 2] - 1]);
+        OMG_EACH_STEP(omg_nodes[omg_step_now - 1], OMG_STEP_ITEMS, at) {
+            if (omg_side[at] == 0) {
+                omg_side[at] = OMG_SIDE_LIVE;
+                omg_stack[omg_stack_top++] = at + 1;
+            } else if (omg_side[at] == OMG_SIDE_LEAF) {
+                omg_side[at] = OMG_SIDE_LEAF + OMG_SIDE_LIVE;
+            }
+        }
+        if (!omg_step_more) {
+            omg_step_now = 0;
+            omg_step_item = 0;
+        }
+    }
+}
+
+/* Free nodes that hold each other and that nobody else holds. Each is kept until all
+ * of them are empty. */
+#define OMG_NODES_FREE(n, AT) do { \
+    for (uint32_t k_ = 0; k_ < (n); k_++) ++*omg_node_count(omg_nodes[AT(k_)]); \
+    for (uint32_t k_ = 0; k_ < (n); k_++) omg_node_empty(omg_nodes[AT(k_)], 0); \
+    for (uint32_t k_ = 0; k_ < (n); k_++) { \
+        uint32_t at_ = AT(k_); \
+        void *p_ = (void *)omg_node_count(omg_nodes[at_]); \
+        omg_side[at_] = OMG_SIDE_GONE; \
+        omg_node_gone(at_); \
+        free(p_); \
+    } \
+} while (0)
+
+/* Most rings are small, and most garbage hangs on one that is. So first each node with 0
+ * is taken together with all others that can be reached from it, and these are read and
+ * tested in one go. In their sides is 1 more than how often others of them hold them. */
+static uint32_t omg_group[OMG_TOGETHER];
+
+static void omg_group_test(uint32_t first) {
+    uint32_t n = 1, most = OMG_TOGETHER_MOST;
+    int64_t least = omg_step_left - OMG_TOGETHER_UNITS;
+    int left = (omg_nodes[first] & OMG_NODE_BITS) == OMG_NODE_NONE;
+    omg_group[0] = first;
+    omg_side[first] = 1;
+    for (uint32_t k = 0; k < n && !left; k++) {
+        if (k + 3 < n) {
+            int count; size_t step;
+            __builtin_prefetch(omg_node_holds(omg_nodes[omg_group[k + 3]], &count, &step));
+        }
+        omg_step_item = 0;
+        OMG_EACH_STEP(omg_nodes[omg_group[k]], OMG_STEP_ITEMS, at) {
+            uint32_t side = omg_side[at];
+            if (side == 0) {
+                if (n == most) { left = 1; break; }
+                omg_side[at] = 2;
+                omg_group[n++] = at;
+                __builtin_prefetch((void *)omg_nodes[at]);
+            } else if (side < OMG_SIDE_LEFT) {
+                omg_side[at]++;
+            }
+        }
+        if (omg_step_more || omg_step_left < least) left = 1;
+    }
+    omg_step_item = 0;
+    for (uint32_t k = 0; k < n && !left; k++) {
+        int64_t more = (int64_t)*omg_node_count(omg_nodes[omg_group[k]]) + 1 - omg_side[omg_group[k]];
+        if (more < 0) omg_search_no_more();
+        if (more != 0) left = 1;
+    }
+    if (left) {
+        for (uint32_t k = 0; k < n; k++) omg_side[omg_group[k]] = OMG_SIDE_LEFT;
+        return;
+    }
+#define OMG_GROUP_AT(k) omg_group[k]
+    OMG_NODES_FREE(n, OMG_GROUP_AT);
+}
+
+static void omg_step_groups(void) {
+    while (omg_step_at < omg_side_len) {
+        if ((omg_step_at & 7) == 0) omg_step_left--;
+        if (omg_step_left <= 0) return;
+        if (omg_side[omg_step_at] == 0) omg_group_test(omg_step_at);
+        omg_step_at++;
+    }
+    omg_step_next(OMG_STEP_SIZE);
+}
+
+/* The guess: what is left of the garbage, or was none. */
+typedef struct { uint32_t at, order, low; } OmgGuess;   /* order and low as in Tarjan's algorithm */
+typedef struct { uint32_t guess; int item, itself; } OmgPath;
+static OmgGuess *omg_guess = NULL;
+static uint32_t *omg_guess_rings = NULL;    /* from the front the nodes that are in no ring yet, from
+                                             * the end the rings; the first of each has OMG_RING_FIRST */
+static OmgPath *omg_guess_path = NULL;
+static uint32_t omg_guess_room = 0, omg_guess_n = 0;
+#define OMG_RING_FIRST (1u << 31)
+#define OMG_GUESS_DONE UINT32_MAX           /* in `order`: this, or any number from OMG_RING_FIRST on */
+
+static uint32_t omg_ring_next, omg_ring_marks, omg_ring_open, omg_ring_path, omg_ring_from, omg_ring_top;
+static uint32_t omg_ring_a, omg_ring_b, omg_ring_at, omg_ring_pass;
+static int omg_ring_state;
+enum { OMG_RING_NONE, OMG_RING_TRY, OMG_RING_TEST, OMG_RING_EMPTY, OMG_RING_DROP, OMG_RING_GONE };
+enum { OMG_RING_LATER, OMG_RING_FREE, OMG_RING_HELD };
+
+static void omg_step_size(void) {
+    while (omg_step_at < omg_side_len) {
+        if ((omg_step_at & 7) == 0) omg_step_left--;
+        if (omg_step_left <= 0) return;
+        uint32_t side = omg_side[omg_step_at];
+        if (side == OMG_SIDE_GONE || side == OMG_SIDE_LEAF) omg_step_dead++;
+        else if ((omg_nodes[omg_step_at] & OMG_NODE_BITS) == OMG_NODE_NONE) { }
+        else if (side == OMG_SIDE_LEFT) omg_guess_room++;
+        else omg_step_live++;
+        omg_step_at++;
+    }
+    omg_step_dead += omg_guess_room;
+    if (omg_guess_room == 0) { omg_step_next(OMG_STEP_TIDY); return; }
+    omg_guess = (OmgGuess *)calloc(omg_guess_room, sizeof(OmgGuess));
+    omg_guess_rings = (uint32_t *)malloc((size_t)omg_guess_room * sizeof(uint32_t));
+    omg_guess_path = (OmgPath *)malloc((size_t)omg_guess_room * sizeof(OmgPath));
+    if (!omg_guess || !omg_guess_rings || !omg_guess_path) { omg_step_give_up(); return; }
+    omg_step_next(OMG_STEP_LIST);
+}
+
+static void omg_step_list(void) {
+    while (omg_step_at < omg_side_len) {
+        if ((omg_step_at & 7) == 0) omg_step_left--;
+        if (omg_step_left <= 0) return;
+        uint32_t i = omg_step_at++;
+        if (omg_side[i] != OMG_SIDE_LEFT) continue;
+        if ((omg_nodes[i] & OMG_NODE_BITS) == OMG_NODE_NONE || omg_guess_n == omg_guess_room) {
+            omg_side[i] = OMG_SIDE_GONE;
+            continue;
+        }
+        omg_side[i] = omg_guess_n;
+        omg_guess[omg_guess_n++].at = i;
+        omg_step_left--;
+    }
+    omg_ring_next = omg_ring_marks = omg_ring_open = omg_ring_path = omg_ring_top = 0;
+    omg_ring_from = omg_guess_room;
+    omg_ring_state = OMG_RING_NONE;
+    omg_step_next(OMG_STEP_RINGS);
+}
+
+static void omg_ring_visit(uint32_t g) {
+    omg_guess[g].order = omg_guess[g].low = ++omg_ring_marks;
+    omg_guess_rings[omg_ring_open++] = g;
+    omg_guess_path[omg_ring_path++] = (OmgPath){g, 0, 0};
+    omg_step_left -= 2;
+}
+
+/* Go on with the node at the end of the path: to the first that it holds and that was
+ * not visited yet, or back. */
+static void omg_ring_look(void) {
+    OmgPath *place = &omg_guess_path[omg_ring_path - 1];
+    uint32_t i = place->guess;
+    OmgGuess *g = &omg_guess[i];
+    omg_step_item = place->item;
+    {
+        OMG_EACH_STEP(omg_nodes[g->at], OMG_RING_ITEMS, at) {
+            uint32_t to = omg_side[at];
+            if (to >= omg_guess_n) continue;
+            /* The same items are read again after it. */
+            if (omg_guess[to].order == 0) { omg_ring_visit(to); return; }
+            if (omg_guess[to].order < g->low) g->low = omg_guess[to].order;
+            if (to == i) place->itself = 1;
+        }
+    }
+    place->item = omg_step_item;
+    if (omg_step_more) return;
+    omg_ring_path--;
+    if (g->low != g->order) {
+        /* It is in the ring of one before it. */
+        OmgGuess *before = &omg_guess[place[-1].guess];
+        if (g->low < before->low) before->low = g->low;
+    } else if (omg_guess_rings[omg_ring_open - 1] == i && !place->itself) {
+        /* Alone. It goes when the ring goes that holds it. */
+        omg_ring_open--;
+        g->order = OMG_GUESS_DONE;
+    } else {
+        omg_ring_top = i + 1;
+    }
+}
+
+static void omg_ring_to(int state) {
+    omg_ring_state = state;
+    omg_ring_pass = 0;
+    omg_ring_at = omg_ring_a;
+    omg_step_item = 0;
+}
+
+static uint32_t omg_ring_node(uint32_t k) { return omg_guess[omg_guess_rings[k] & ~OMG_RING_FIRST].at; }
+
+/* The ring that begins at a has its turn. A large one is tested in steps first. That proves
+ * nothing, but when it fails there is no need for the test in one go. */
+static void omg_ring_first(uint32_t a) {
+    uint32_t b = a + 1;
+    while (b < omg_guess_room && omg_guess_rings[b] < OMG_RING_FIRST) b++;
+    omg_ring_a = a;
+    omg_ring_b = b;
+    int large = b - a > OMG_RING_SMALL;
+    for (uint32_t k = a; k < b && !large; k++) large = omg_is_large(omg_nodes[omg_ring_node(k)]);
+    omg_ring_to(large ? OMG_RING_TRY : OMG_RING_TEST);
+}
+
+/* Is the ring garbage? It is if the count of each of its nodes is as large as the
+ * number of times that nodes of the ring hold it. All of this has to be read in one go;
+ * with `steps` it is not, and the answer is only a guess. */
+static int omg_ring_test(int steps) {
+    uint32_t mark = omg_ring_a + OMG_RING_FIRST;        /* above all that omg_ring_visit() gives */
+    for (; omg_ring_pass < 3; omg_ring_pass++, omg_ring_at = omg_ring_a) {
+        while (omg_ring_at < omg_ring_b) {
+            if (steps && omg_step_left <= 0) return OMG_RING_LATER;
+            OmgGuess *g = &omg_guess[omg_guess_rings[omg_ring_at] & ~OMG_RING_FIRST];
+            uintptr_t node = omg_nodes[g->at];
+            if ((node & OMG_NODE_BITS) == OMG_NODE_NONE) return OMG_RING_HELD;
+            if (omg_ring_pass == 0) {
+                g->order = mark;
+                g->low = 0;
+                omg_step_left--;
+            } else if (omg_ring_pass == 1) {
+                OMG_EACH_STEP(node, OMG_STEP_ITEMS, at) {
+                    uint32_t to = omg_side[at];
+                    if (to < omg_guess_n && omg_guess[to].order == mark) omg_guess[to].low++;
+                }
+                if (omg_step_more) continue;
+                omg_step_item = 0;
+            } else {
+                int64_t count = *omg_node_count(node);
+                if (count < g->low && !steps) omg_search_no_more();
+                if (count != g->low) return OMG_RING_HELD;
+                omg_step_left--;
+            }
+            omg_ring_at++;
+        }
+    }
+    return OMG_RING_FREE;
+}
+
+static void omg_ring_go(void) {
+    if (omg_ring_state == OMG_RING_TRY) {
+        int said = omg_ring_test(1);
+        if (said != OMG_RING_LATER) omg_ring_to(said == OMG_RING_FREE ? OMG_RING_TEST : OMG_RING_NONE);
+        return;
+    }
+    if (omg_ring_state == OMG_RING_TEST) {
+        if (omg_ring_test(0) != OMG_RING_FREE) { omg_ring_to(OMG_RING_NONE); return; }
+        /* It is garbage. We hold its nodes and empty them, and then they go. */
+        for (uint32_t k = omg_ring_a; k < omg_ring_b; k++) ++*omg_node_count(omg_nodes[omg_ring_node(k)]);
+        omg_ring_to(OMG_RING_EMPTY);
+        return;
+    }
+    while (omg_step_left > 0 && omg_ring_at < omg_ring_b) {
+        uint32_t at = omg_ring_node(omg_ring_at++);
+        omg_step_left -= 4;
+        if (omg_ring_state == OMG_RING_EMPTY) {
+            omg_node_empty(omg_nodes[at], 0);
+        } else {
+            void *p = (void *)omg_node_count(omg_nodes[at]);
+            omg_side[at] = OMG_SIDE_GONE;
+            omg_node_gone(at);
+            free(p);
+        }
+    }
+    if (omg_ring_at < omg_ring_b) return;
+    omg_ring_to(omg_ring_state == OMG_RING_EMPTY ? OMG_RING_DROP : OMG_RING_GONE);
+}
+
+/* Tarjan's algorithm finds the rings among the guess: sets of nodes in which each can be
+ * reached from each other one. */
+static void omg_step_rings(void) {
+    while (omg_step_left > 0) {
+        if (omg_ring_state != OMG_RING_NONE) {
+            omg_ring_go();
+            /* What is gone need not be written down. */
+            if (omg_ring_state == OMG_RING_GONE) {
+                omg_ring_state = OMG_RING_NONE;
+                omg_ring_from = omg_ring_b;
+            }
+        } else if (omg_ring_top) {
+            /* The nodes after it that are in no ring yet are in this one. */
+            uint32_t i = omg_guess_rings[--omg_ring_open];
+            omg_guess[i].order = OMG_GUESS_DONE;
+            omg_step_left--;
+            omg_guess_rings[--omg_ring_from] = i;
+            if (i == omg_ring_top - 1) {
+                omg_guess_rings[omg_ring_from] |= OMG_RING_FIRST;
+                omg_ring_top = 0;
+                /* If the path goes on, a node on it holds the ring. */
+                if (omg_ring_path == 0) omg_ring_first(omg_ring_from);
+            }
+        } else if (omg_ring_path == 0) {
+            while (omg_ring_next < omg_guess_n && omg_guess[omg_ring_next].order != 0) {
+                if ((++omg_ring_next & 7) == 0 && --omg_step_left <= 0) return;
+            }
+            if (omg_ring_next == omg_guess_n) {
+                omg_ring_b = omg_ring_from;
+                omg_step_next(OMG_STEP_FREE);
+                return;
+            }
+            omg_ring_visit(omg_ring_next);
+        } else {
+            omg_ring_look();
+        }
+    }
+}
+
+/* A ring that was held by others of the guess is tested once more, when those are gone. A
+ * ring is found after all that it holds, so they were written down from the end. */
+static void omg_step_free(void) {
+    while (omg_step_left > 0) {
+        if (omg_ring_state != OMG_RING_NONE && omg_ring_state != OMG_RING_GONE) {
+            omg_ring_go();
+        } else if (omg_ring_b == omg_guess_room) {
+            omg_step_next(OMG_STEP_TIDY);
+            return;
+        } else {
+            omg_ring_first(omg_ring_b);
+        }
+    }
+}
+
+/* What the search has taken goes back, and it is said when the next one comes. */
+static void omg_step_tidy(void) {
+    free(omg_side);
+    free(omg_stack);
+    free(omg_guess);
+    free(omg_guess_rings);
+    free(omg_guess_path);
+    omg_side = omg_stack = omg_guess_rings = NULL;
+    omg_guess = NULL;
+    omg_guess_path = NULL;
+    omg_side_len = omg_guess_room = omg_guess_n = 0;
+    omg_step_kind = OMG_STEP_NONE;
+    if (omg_miscounted) return;
+    uint64_t live = omg_step_live, more = live < OMG_OLD_FIRST ? OMG_OLD_FIRST : live;
+    omg_whole_poor = omg_step_dead <= live / 16;
+    omg_whole_ms = omg_ticks();
+    omg_old_limit = live + more > UINT32_MAX ? UINT32_MAX : (uint32_t)(live + more);
+    omg_old_most = more * 4 > UINT32_MAX ? UINT32_MAX : (uint32_t)(more * 4);
     /* A few nodes can hold much memory, so there is also a search when there
      * is twice as much as now; or 8 times, but no more than 1 GiB on top of
      * it, when this search did not find an eighth of it. */
-    int64_t more = omg_big_bytes, gib = (int64_t)1 << 30;
-    if ((big - omg_big_bytes) * 8 <= big && more < gib) more = more * 7 > gib ? gib : more * 7;
-    omg_big_limit = omg_big_bytes + (more < OMG_BIG_FIRST ? OMG_BIG_FIRST : more);
+    int64_t big = omg_big_bytes, gib = (int64_t)1 << 30;
+    if ((omg_step_big - omg_big_bytes) * 8 <= omg_step_big && big < gib) big = big * 7 > gib ? gib : big * 7;
+    omg_big_limit = omg_big_bytes + (big < OMG_BIG_FIRST ? OMG_BIG_FIRST : big);
+}
+
+static void omg_search_step(int64_t units) {
+    omg_step_left = units;
+    while (omg_step_left > 0 && omg_step_kind != OMG_STEP_NONE) {
+        switch (omg_step_kind) {
+            case OMG_STEP_COUNT: omg_step_count(); break;
+            case OMG_STEP_FOLLOW: omg_step_follow(); break;
+            case OMG_STEP_GROUPS: omg_step_groups(); break;
+            case OMG_STEP_SIZE: omg_step_size(); break;
+            case OMG_STEP_LIST: omg_step_list(); break;
+            case OMG_STEP_RINGS: omg_step_rings(); break;
+            case OMG_STEP_FREE: omg_step_free(); break;
+            default: omg_step_tidy(); break;
+        }
+    }
+    omg_blocks_settle();
+}
+
+OMG_NOINLINE static void omg_collect(void) {
+#ifdef OMG_SEARCH_EVERY
+    omg_cycles_due = omg_chances / OMG_SEARCH_EVERY % 4 == 0 ? OMG_DUE_YOUNG : OMG_DUE_ALL;
+    omg_step_wait = 0;
+#endif
+    if (omg_step_wait > 0 && omg_step_due < 32768) { omg_step_wait--; return; }
+    int due = omg_cycles_due;
+    omg_cycles_due = 0;
+    if (omg_miscounted) return;
+    if (omg_step_kind != OMG_STEP_NONE) {
+        /* One thing at a time. */
+        if (due & OMG_DUE_YOUNG) omg_search_young(1);
+        else omg_search_step(omg_step_units());
+        if (omg_step_kind != OMG_STEP_NONE) {
+            omg_cycles_due |= OMG_DUE_STEP;
+            omg_step_wait = OMG_STEP_EVERY;
+        }
+        return;
+    }
+    int64_t big = omg_big_bytes;
+    omg_search_young(due & OMG_DUE_YOUNG);
+    /* Have the larger blocks grown because of values that are gone now? Then
+     * there is no need to look at the old ones. */
+    if (due & OMG_DUE_ALL || omg_cycles_due & OMG_DUE_ALL ||
+        (due & OMG_DUE_GROWN && omg_big_bytes > omg_big_limit - OMG_BIG_FIRST / 2)) omg_step_first(big);
 }
 
 /* Is the key of an entry this one? For a number the hash says it all, and
@@ -3524,8 +5136,9 @@ static int omg_dict_find_n(OmgDict *d, const char *key, size_t klen) {
     return omg_dict_find_nh(d, key, klen, omg_str_hash_n(key, klen));
 }
 
-/* The same for a key of any kind. */
+/* The same for a key of any kind. Nothing is kept under `none`. */
 static int omg_dict_find_val(OmgDict *d, Value key) {
+    if (key.tag == OMG_NONE) return -1;
     uint64_t h = key.tag == OMG_INT ? omg_number_hash(key.v.i) : 0;
     if (h) return omg_dict_find_nh(d, NULL, 0, h);
     char buf[64];
@@ -3561,7 +5174,7 @@ static void omg_dict_refit(OmgDict *d) {
     int cap = 4, many = n > 1 << 29;        /* as many as there can be, see omg_room */
     while (!many && cap < n * 2) cap *= 2;
     OmgDictEntry *entries = many ? NULL : (OmgDictEntry *)realloc(d->entries, (size_t)cap * sizeof(OmgDictEntry));
-    if (!entries) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!entries) omg_no_memory();
     omg_block((size_t)d->cap * sizeof(OmgDictEntry), (size_t)cap * sizeof(OmgDictEntry));
     d->entries = entries;
     d->cap = cap;
@@ -3571,7 +5184,7 @@ static void omg_dict_refit(OmgDict *d) {
     uint32_t size = 32;
     while (size < (uint32_t)cap * 2) size *= 2;
     d->index = (uint32_t *)calloc(size, sizeof(uint32_t));
-    if (!d->index) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!d->index) omg_no_memory();
     d->mask = size - 1;
     for (int i = 0; i < n; i++) omg_dict_index_add(d, i);
 }
@@ -3604,7 +5217,7 @@ static void omg_dict_put(OmgDict *d, int idx, const char *key, size_t klen, uint
     if (d->used == d->cap) omg_dict_refit(d);
     /* keys are owned: copy so caller's storage can be temporary. */
     char *kc = (char *)malloc(klen + 1);
-    if (!kc) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!kc) omg_no_memory();
     if (klen > 0) memcpy(kc, key, klen);
     kc[klen] = '\0';
     OmgDictEntry *e = &d->entries[d->used];
@@ -3641,6 +5254,7 @@ static void omg_dict_set_val(OmgDict *d, Value key, Value v) {
         return;
     }
     if (d->frozen) omg_panic("FrozenWriteError", "Imported modules are read-only");
+    if (key.tag == OMG_NONE) omg_panic("TypeError", "none is no key");
     const char *k = omg_value_to_bytes(key, buf, sizeof(buf), &klen);
     omg_dict_set_n(d, k, klen, v);
     omg_bytes_done(key, k);
@@ -3906,10 +5520,24 @@ static Value omg_bound_call(Value *captured, int cap_count, int argc,
                             Value a0, Value a1, Value a2, Value a3, Value a4, Value a5 OMG_MORE_PARAMS) {
     (void)cap_count;
     OmgClosure *m = captured[1].v.c;
-    if (__builtin_expect(argc >= m->nparams || argc < m->nparams - 1 - m->optional, 0)) {
+    if (__builtin_expect((argc >= m->nparams && argc < 65536) || argc < m->nparams - 1 - m->optional, 0)) {
         /* Here, where omg_args has what there is to give back. */
         omg_drop_args(argc);
         omg_arity_error(m->name, m->nparams - 1 - m->optional, m->nparams - 1, argc);
+    }
+    if (argc > 65535 && omg_args) {
+        /* Whether the names fit is asked in the proc, which gives the object back too when they do not. */
+        static Value *row = NULL;
+        static int room = 0;
+        int n = argc & 65535;
+        if (n >= room) {
+            room = 2 * n + 8;
+            row = (Value *)realloc(row, (size_t)room * sizeof(Value));
+            if (!row) { fprintf(stderr, "out of memory\n"); exit(1); }
+        }
+        row[0] = captured[0];
+        memcpy(row + 1, omg_args, (size_t)n * sizeof(Value));
+        omg_args = row;
     }
     omg_inc(captured[0]);
     return m->fn(m->captured, m->cap_count, argc + 1, captured[0],
@@ -3924,7 +5552,7 @@ static int omg_same_method(OmgClosure *a, OmgClosure *b) {
 /* The method m of the object d as a value. */
 static Value omg_bind(OmgDict *d, OmgClosure *m) {
     Value *cap = (Value *)malloc(2 * sizeof(Value));
-    if (!cap) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!cap) omg_no_memory();
     cap[0].tag = OMG_DICT;
     cap[0].v.d = d;
     cap[1].tag = OMG_CLOSURE;
@@ -3932,6 +5560,40 @@ static Value omg_bind(OmgDict *d, OmgClosure *m) {
     omg_inc(cap[0]);
     omg_inc(cap[1]);
     return omg_with_optional(omg_closure(omg_bound_call, m->name, m->nparams - 1, cap, 2), m->optional);
+}
+
+/* at_no_memory(f): when there is no memory left, the program ends with the text
+ * that f() gives. Only for the interpreter: it knows where the program is that
+ * it runs, and nobody wants to know where it was itself. None: no more. */
+static Value omg_where_proc;
+static char *omg_where_room = NULL;     /* what f() has to do it with */
+
+OMG_NOINLINE static void omg_ask_where(void) {
+    Value n = omg_none();
+    free(omg_where_room);
+    omg_block_top = 0;                  /* no `try` of the interpreter is meant */
+    Value *const omg_row = OMG_ROW_NEW();
+    omg_row[0] = omg_where_proc;
+    OMG_ROW(1, 0, 0);
+    OmgClosure *c = omg_where_proc.v.c;
+    omg_args = &n;
+    omg_frame_push(c->name, omg_current_file_idx, omg_current_line);
+    Value v = c->fn(c->captured, c->cap_count, 0, n, n, n, n, n, n OMG_MORE_NONE);
+    if (v.tag != OMG_STR) return;
+    omg_err_line(v.v.s->data, v.v.s->len);
+    exit(1);
+}
+
+static Value omg_builtin_at_no_memory(Value f) {
+    if (f.tag != OMG_CLOSURE) {
+        omg_where_else = NULL;
+        return omg_none();
+    }
+    omg_inc(f);
+    omg_where_proc = f;
+    omg_where_else = omg_ask_where;
+    if (!omg_where_room) omg_where_room = (char *)malloc(65536);
+    return omg_none();
 }
 
 /* method_self(p): the object of a method that was taken from one, or
@@ -4049,6 +5711,7 @@ static Value omg_has_key(Value v, Value k) {
         r.v.b = omg_dict_find_val(v.v.d, k) >= 0;
         if (r.v.b || !v.v.d->has_class) return r;
     }
+    if (k.tag == OMG_NONE) { r.v.b = 0; return r; }
     char kbuf[64];
     size_t klen = 0;
     const char *ks = omg_value_to_bytes(k, kbuf, sizeof(kbuf), &klen);
@@ -4227,15 +5890,88 @@ static Value omg_builtin_dict_delete(Value d, Value k) {
 }
 
 /* Does a character of the text end at byte `end`, seen from `at`, where
- * one starts? In UTF-8 it does wherever a word was found. */
+ * one starts? In UTF-8 it does wherever a word was found. A few bytes tell:
+ * one that goes on (10xxxxxx) belongs to the last three before it, or is a
+ * character of its own. */
 static int omg_ends_whole(const char *s, size_t n, size_t at, size_t end) {
     if (end >= n || ((unsigned char)s[end] & 0xC0) != 0x80) return 1;
-    while (at < end) at += omg_utf8_advance(s + at, n - at);
-    return at == end;
+    size_t back = end - 1;
+    while (back > at && back + 4 > end && ((unsigned char)s[back] & 0xC0) == 0x80) back--;
+    while (back < end) back += omg_utf8_advance(s + back, n - back);
+    return back == end;
+}
+
+/* Do characters of the text begin at byte `at` and end at `end`? One begins at `begins`. */
+static int omg_is_word(const char *s, size_t n, size_t begins, size_t at, size_t end) {
+    if (((unsigned char)s[at] & 0xC0) == 0x80 && at > begins && !omg_ends_whole(s, n, begins, at)) return 0;
+    return omg_ends_whole(s, n, at, end);
+}
+
+/* Where the last suffix of the m bytes at p begins, in the order of an alphabet, or with
+ * `turned` of the same one backwards, and the period of that. */
+static size_t omg_last_suffix(const unsigned char *p, size_t m, int turned, size_t *period) {
+    size_t best = 0, at = 1, k = 0;
+    *period = 1;
+    while (at + k < m) {
+        unsigned char a = p[at + k], b = p[best + k];
+        if (a == b) {
+            if (++k == *period) {
+                at += *period;
+                k = 0;
+            }
+        } else if (turned ? a > b : a < b) {
+            at += k + 1;
+            k = 0;
+            *period = at - best;
+        } else {
+            best = at++;
+            k = 0;
+            *period = 1;
+        }
+    }
+    return best;
+}
+
+/* The first place from `from` on where the m bytes at `what` stand in the n bytes at s, or -1:
+ * the two-way method (Crochemore and Perrin, 1991), which looks at no byte of the text more than
+ * twice and needs no memory. rt_find_hard in x64/builtins.omg is the same and says how it
+ * goes. `text`: characters have to begin and end there, and one begins at `begins`. */
+static int64_t omg_find_hard(const char *s, size_t n, size_t from, const char *sub, size_t m, int text, size_t begins) {
+    const unsigned char *what = (const unsigned char *)sub;
+    size_t period, turned_period;
+    size_t cut = omg_last_suffix(what, m, 0, &period);
+    size_t turned = omg_last_suffix(what, m, 1, &turned_period);
+    if (turned > cut) {
+        cut = turned;
+        period = turned_period;
+    }
+    int keeps = memcmp(what, what + period, cut) == 0;
+    if (!keeps) period = (cut > m - cut ? cut : m - cut) + 1;
+    size_t known = 0;
+    for (size_t pos = from; pos + m <= n;) {
+        const unsigned char *at = (const unsigned char *)s + pos;
+        size_t i = cut > known ? cut : known;
+        while (i < m && what[i] == at[i]) i++;
+        if (i < m) {
+            pos += i - cut + 1;
+            known = 0;
+            continue;
+        }
+        i = cut;
+        while (i > known && what[i - 1] == at[i - 1]) i--;
+        if (i <= known && (!text || omg_is_word(s, n, begins, pos, pos + m))) return (int64_t)pos;
+        pos += period;
+        if (keeps) known = m - period;
+    }
+    return -1;
 }
 
 /* str_find(s, sub[, start]) — first code-point index of `sub` in `s` at
- * or after `start` (negative from end, clamped to 0), or -1 if not found. */
+ * or after `start` (negative from end, clamped to 0), or -1 if not found.
+ *
+ * Where many places begin like `sub` and go on like it for long, comparing would take the
+ * length of the one times that of the other. As soon as it has cost more than going over the
+ * text twice, omg_find_hard goes on. */
 static Value omg_builtin_str_find3(Value s, Value sub, Value start_v) {
     if (s.tag != OMG_STR || sub.tag != OMG_STR || start_v.tag != OMG_INT) {
         omg_panic("TypeError", "str_find() expects (str, str[, int])");
@@ -4255,32 +5991,39 @@ static Value omg_builtin_str_find3(Value s, Value sub, Value start_v) {
     if (sub_len > slen - start_byte) return omg_int(-1);
     const char *sdata = hay->data;
     const char *subdata = needle->data;
-    char first = subdata[0];
     size_t limit = slen - sub_len;
-    if ((size_t)n == slen) {
-        for (size_t pos = start_byte; pos <= limit; pos++) {
-            if (sdata[pos] == first && (sub_len == 1 || memcmp(sdata + pos, subdata, sub_len) == 0)) {
-                return omg_int((int64_t)pos);
-            }
+    int text = (size_t)n != slen;
+    size_t spent = 0;
+    int64_t found = -1;
+    for (size_t pos = start_byte; pos <= limit; pos++) {
+        const char *next = (const char *)memchr(sdata + pos, subdata[0], limit - pos + 1);
+        if (!next) break;
+        pos = (size_t)(next - sdata);
+        size_t same = 1;
+        while (same < sub_len && next[same] == subdata[same]) same++;
+        if (same == sub_len && (!text || omg_is_word(sdata, slen, start_byte, pos, pos + sub_len))) {
+            found = (int64_t)pos;
+            break;
         }
-        return omg_int(-1);
-    }
-    size_t pos = start_byte;
-    int64_t cp = start;
-    while (pos <= limit) {
-        if (sdata[pos] == first && (sub_len == 1 || memcmp(sdata + pos, subdata, sub_len) == 0)
-            && omg_ends_whole(sdata, slen, pos, pos + sub_len)) {
-            /* What is there will probably be looked at next. */
-            OmgPlace *place = omg_place(hay);
-            place->s = hay;
-            place->idx = cp;
-            place->off = pos;
-            return omg_int(cp);
+        if (same < 8) continue;
+        spent += same;
+        if (spent > (pos - start_byte) * 2 + 1000) {
+            found = omg_find_hard(sdata, slen, pos + 1, subdata, sub_len, text, start_byte);
+            break;
         }
-        pos += omg_utf8_advance(sdata + pos, slen - pos);
-        cp++;
     }
-    return omg_int(-1);
+    if (found < 0 || !text) return omg_int(found);
+    size_t off = start_byte;
+    while (off < (size_t)found) {
+        off += omg_utf8_advance(sdata + off, slen - off);
+        start++;
+    }
+    /* What is there will probably be looked at next. */
+    OmgPlace *place = omg_place(hay);
+    place->s = hay;
+    place->idx = start;
+    place->off = (size_t)found;
+    return omg_int(start);
 }
 
 static Value omg_builtin_str_find2(Value s, Value sub) {
@@ -4373,7 +6116,7 @@ static void omg_out_write(OmgOut *o, const char *s, size_t n) {
         size_t cap = o->cap ? o->cap : 64;
         while (o->len + n + 1 > cap) cap *= 2;
         char *np = (char *)realloc(o->p, cap);
-        if (!np) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!np) omg_no_memory();
         o->p = np;
         o->cap = cap;
     }
@@ -4427,7 +6170,6 @@ static void omg_out_value(OmgOut *out, Value v);
 /* What a List or Dict holds: as it is written in a program (ADR 103). */
 static void omg_out_inside(OmgOut *out, Value v) {
     if (v.tag == OMG_STR) omg_out_quoted(out, v.v.s->data, v.v.s->len);
-    else if (v.tag == OMG_NONE) omg_out_write(out, "none", 4);
     else omg_out_value(out, v);
 }
 
@@ -4440,7 +6182,7 @@ static void omg_out_value(OmgOut *out, Value v) {
         case OMG_FLOAT:   omg_out_puts(out, omg_float_format(v.v.f, buf, sizeof(buf))); break;
         case OMG_STR:     omg_out_write(out, v.v.s->data, v.v.s->len); break;
         case OMG_BOOL:    omg_out_puts(out, v.v.b ? "true" : "false"); break;
-        case OMG_NONE:    break;
+        case OMG_NONE:    omg_out_puts(out, "none"); break;
         case OMG_CLOSURE: omg_out_puts(out, "<proc>"); break;
         case OMG_LIST: {
             if (!omg_print_enter(v.v.l)) { omg_out_puts(out, "[...]"); break; }
@@ -4838,6 +6580,7 @@ OMG_NOINLINE static Value omg_index_slow(Value base, Value idx) {
                 return base.v.d->entries[at].val;
             }
         }
+        if (idx.tag == OMG_NONE) omg_panic("KeyError", "none is no key");
         const char *k = omg_value_to_bytes(idx, buf, sizeof(buf), &klen);
         uint64_t h = omg_str_hash_n(k, klen);
         if (omg_dict_find_nh(base.v.d, k, klen, h) < 0 && !omg_method_of(base.v.d, k, klen, h)) {
@@ -5048,7 +6791,7 @@ static void omg_str_extend(OmgStr *a, Value b) {
         while (((size_t)1 << room) <= a->len + n) room++;
         char *old = a->data == (const char *)(a + 1) ? NULL : (char *)a->data;
         char *data = (char *)realloc(old, (size_t)1 << room);
-        if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!data) omg_no_memory();
         if (!old) memcpy(data, a->data, a->len);
         omg_block(omg_str_block(a), (size_t)1 << room);
         a->data = data;
@@ -5078,7 +6821,7 @@ static void omg_list_extend(OmgList *a, OmgList *b) {
         int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap, need = omg_room((int64_t)a->len + n);
         if (cap < need) cap = need;
         Value *items = (Value *)realloc(a->items, (size_t)cap * sizeof(Value));
-        if (!items) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!items) omg_no_memory();
         omg_block((size_t)a->cap * sizeof(Value), (size_t)cap * sizeof(Value));
         a->items = items;
         a->cap = cap;
@@ -5096,7 +6839,7 @@ static void omg_bytes_extend(OmgBytes *a, OmgBytes *b) {
         int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap, need = omg_room((int64_t)a->len + n);
         if (cap < need) cap = need;
         unsigned char *data = (unsigned char *)realloc(a->data, (size_t)cap);
-        if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!data) omg_no_memory();
         omg_block((size_t)a->cap, (size_t)cap);
         a->data = data;
         a->cap = cap;
@@ -5145,7 +6888,6 @@ static inline Value omg_add_onto(Value a, Value b, const Value *slot) {
 
 /* int(x) — truncate float toward zero, parse string, pass-through int. */
 static Value omg_builtin_int(Value v) {
-    if (v.tag == OMG_NONE) return omg_int(0);
     /* A text is the right kind for int(), and not for an operator: what it says is wrong. */
     if (v.tag == OMG_STR) {
         int64_t n;
@@ -5159,7 +6901,6 @@ static Value omg_builtin_int(Value v) {
 
 /* float(x) — widen int, parse string, pass-through float. */
 static Value omg_builtin_float(Value v) {
-    if (v.tag == OMG_NONE) return omg_float(0.0);
     if (v.tag == OMG_STR) {
         double d;
         if (!omg_parse_float(v.v.s->data, v.v.s->len, &d)) {
@@ -5253,7 +6994,8 @@ static Value omg_builtin_pow(Value a, Value b) {
         }
         return omg_int(result);
     }
-    return omg_float(pow(omg_as_double(a), omg_as_double(b)));
+    double x = omg_as_double(a), y = omg_as_double(b);
+    return omg_float(omg_pow_f64(x, y, omg_current_line));
 }
 static Value omg_builtin_log(Value v) {
     double x = omg_as_double(v);
@@ -5387,6 +7129,30 @@ static Value omg_builtin_float_bits(Value v) {
     memcpy(&bits, &f, sizeof(double));
     return omg_int(bits);
 }
+
+/* Whole numbers that wrap round, as registers do. mul_high: the upper 64 bits of the
+ * product of both without a sign. */
+static inline int64_t omg_add_wrap(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+static inline int64_t omg_sub_wrap(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+static inline int64_t omg_mul_wrap(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+static inline int64_t omg_mul_high(int64_t a, int64_t b) {
+#ifdef __SIZEOF_INT128__
+    return (int64_t)(uint64_t)(((unsigned __int128)(uint64_t)a * (uint64_t)b) >> 64);
+#else
+    uint64_t al = (uint32_t)a, ah = (uint64_t)a >> 32, bl = (uint32_t)b, bh = (uint64_t)b >> 32;
+    uint64_t low = al * bl, one = ah * bl + (low >> 32), two = al * bh + (uint32_t)one;
+    return (int64_t)(ah * bh + (one >> 32) + (two >> 32));
+#endif
+}
+#define OMG_WRAPS(name) \
+    static Value omg_builtin_##name(Value a, Value b) { \
+        if (a.tag != OMG_INT || b.tag != OMG_INT) omg_panic("TypeError", #name "() expects two integers"); \
+        return omg_int(omg_##name(a.v.i, b.v.i)); \
+    }
+OMG_WRAPS(add_wrap)
+OMG_WRAPS(sub_wrap)
+OMG_WRAPS(mul_wrap)
+OMG_WRAPS(mul_high)
 
 /* bits_to_float(i64) -> f64. */
 static Value omg_builtin_bits_to_float(Value v) {
@@ -6153,7 +7919,7 @@ static int omg_in_more(void) {
     if (omg_in.cap - omg_in.end < 32768) {
         omg_in.cap = omg_in.cap * 2 + 65536;
         omg_in.p = (char *)realloc(omg_in.p, omg_in.cap);
-        if (!omg_in.p) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!omg_in.p) omg_no_memory();
     }
 #ifdef _WIN32
     if (omg_con_typed()) {
@@ -6229,7 +7995,7 @@ static unsigned char *omg_pk_room(OmgPacked *b, size_t n) {
     if (b->len + n > b->cap) {
         while (b->len + n > b->cap) b->cap = b->cap ? b->cap * 2 : 64;
         b->p = (unsigned char *)realloc(b->p, b->cap);
-        if (!b->p) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!b->p) omg_no_memory();
     }
     return b->p + b->len;
 }
@@ -6462,13 +8228,13 @@ static Value omg_builtin_bytes_to_value2(Value v, Value known) { return omg_pk_r
 static Value omg_builtin_stdin_read(void) {
     size_t cap = 4096, len = 0;
     char *buf = (char *)malloc(cap);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     int c;
     while ((c = omg_stdin_byte()) != EOF) {
         if (len + 1 >= cap) {
             cap *= 2;
             char *nb = (char *)realloc(buf, cap);
-            if (!nb) { free(buf); fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!nb) { free(buf); omg_no_memory(); }
             buf = nb;
         }
         buf[len++] = (char)c;
@@ -6974,7 +8740,7 @@ static char **omg_argv_of(Value v, const char *what) {
     }
     if (l->len == 0) omg_panicf("ValueError", "%s() needs at least the command", what);
     char **argv = (char **)malloc(((size_t)l->len + 1) * sizeof(char *));
-    if (!argv) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!argv) omg_no_memory();
     for (int i = 0; i < l->len; i++) argv[i] = (char *)l->items[i].v.s->data;
     argv[l->len] = NULL;
     return argv;
@@ -7368,7 +9134,7 @@ static void omg_cmd_put(OmgCmdBuf *b, char c) {
     if (b->len + 1 >= b->cap) {
         b->cap = b->cap ? b->cap * 2 : 256;
         char *np = (char *)realloc(b->p, b->cap);
-        if (!np) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!np) omg_no_memory();
         b->p = np;
     }
     b->p[b->len++] = c;
@@ -7544,7 +9310,7 @@ static const char *omg_resolve_path(const char *p) {
     static int next = 0;
     free(kept[next]);
     char *buf = kept[next] = (char *)malloc(lb + 2 + lp);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     next = (next + 1) % 8;
     memcpy(buf, omg_cwd_str, lb);
     if (lb > 0 && omg_cwd_str[lb - 1] != '/' && omg_cwd_str[lb - 1] != '\\') {
@@ -7661,7 +9427,7 @@ static const char *omg_os_in_folder(HANDLE folder, const char *name) {
     if (!dir) omg_panic("FileError.NotFound", "[folder, name]: the system does not know the place of the folder");
     size_t len = strlen(dir);
     char *all = (char *)realloc(dir, len + strlen(name) + 2);
-    if (!all) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!all) omg_no_memory();
     /* A path of this sort, which begins with \\?\, is taken as it stands:
      * "." would be a name like any other. */
     if (strcmp(name, ".") != 0) {
@@ -7817,12 +9583,12 @@ static int omg_slurp_file(FILE *fp, char **out_buf, size_t *out_len) {
     if (left >= 65536 && (uint64_t)left < SIZE_MAX) cap = (size_t)left + 1;
     char *buf = (char *)malloc(cap);
     if (!buf && cap > 65536) { cap = 65536; buf = (char *)malloc(cap); }
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     for (;;) {
         if (len == cap) {
             cap *= 2;
             char *nb = (char *)realloc(buf, cap);
-            if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!nb) omg_no_memory();
             buf = nb;
         }
         int64_t got = omg_os_read(fp, buf + len, cap - len);
@@ -7836,7 +9602,7 @@ static int omg_slurp_file(FILE *fp, char **out_buf, size_t *out_len) {
     }
     /* Trim and terminate; some callers want a NUL-terminated string. */
     char *nb = (char *)realloc(buf, len + 1);
-    if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!nb) omg_no_memory();
     nb[len] = 0;
     *out_buf = nb;
     *out_len = len;
@@ -7871,7 +9637,7 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
             cap = (len + step) * 2 < want ? (len + step) * 2 + 1 : want + 1;
             if (len == 0) cap = step + 1;
             char *nb = (char *)realloc(buf, cap);
-            if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!nb) omg_no_memory();
             buf = nb;
         }
         int64_t got = omg_os_read(e->fp, buf + len, step);
@@ -7886,7 +9652,7 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
     if (len + 1 < cap / 2 || !buf) {
         cap = len + 1;
         char *nb = (char *)realloc(buf, cap);
-        if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!nb) omg_no_memory();
         buf = nb;
     }
     if (e->binary) return omg_bytes_take(buf, len, cap);
@@ -8031,7 +9797,7 @@ static Value omg_builtin_make_link(Value target, Value path) {
         for (size_t i = 0; full[i]; i++) if (full[i] == '/' || full[i] == '\\') dir = i + 1;
     }
     char *whole = (char *)malloc(dir + strlen(to) + 1);
-    if (!whole) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!whole) omg_no_memory();
     memcpy(whole, full, dir);
     strcpy(whole + dir, to);
     DWORD flags = 2 | (omg_os_is_dir(OMG_HERE, whole) ? 1 : 0);   /* ..._ALLOW_UNPRIVILEGED_CREATE */
@@ -8271,7 +10037,7 @@ static Value omg_builtin_user_ids(void) {
     int n = getgroups(0, NULL);
     if (n < 0) n = 0;
     gid_t *groups = (gid_t *)malloc(((size_t)n + 1) * sizeof(gid_t));
-    if (!groups) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!groups) omg_no_memory();
     n = getgroups(n, groups);
     Value list = omg_list_new();
     for (int i = 0; i < n; i++) omg_list_push(list.v.l, omg_int((int64_t)groups[i]));
@@ -8349,7 +10115,7 @@ static Value omg_builtin_file_write(Value h, Value data) {
         unsigned char *buf = NULL;
         if (l->len > 0) {
             buf = (unsigned char *)malloc(l->len);
-            if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!buf) omg_no_memory();
             for (int i = 0; i < l->len; i++) {
                 if (l->items[i].tag != OMG_INT || l->items[i].v.i < 0 || l->items[i].v.i > 255) {
                     free(buf);
@@ -8543,7 +10309,7 @@ static Value omg_builtin_read_dir(Value path) {
     /* FindFirstFile wants a pattern: "<dir>\*". */
     size_t flen = strlen(full);
     char *pattern = (char *)malloc(flen + 3);
-    if (!pattern) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!pattern) omg_no_memory();
     memcpy(pattern, full, flen);
     if (flen > 0 && full[flen - 1] != '/' && full[flen - 1] != '\\') pattern[flen++] = '\\';
     pattern[flen++] = '*';
@@ -8563,7 +10329,7 @@ static Value omg_builtin_read_dir(Value path) {
     do {
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
         char *copy = omg_os_utf8(fd.cFileName);
-        if (!copy) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!copy) omg_no_memory();
         omg_list_push(out.v.l, omg_str_take(copy, strlen(copy)));
     } while (FindNextFileW(find, &fd));
     FindClose(find);
@@ -8595,7 +10361,7 @@ static Value omg_builtin_make_dir(Value path) {
     size_t len = strlen(full);
     if (len == 0) omg_fail("FileError", ENOENT, "cannot create directory");
     char *buf = (char *)malloc(len + 1);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     memcpy(buf, full, len + 1);
     while (len > 0 && omg_is_mark(buf[len - 1])) {
         buf[--len] = 0;
@@ -8813,7 +10579,7 @@ static Value omg_builtin_env_get(Value name) {
     }
     for (;;) {
         wchar_t *wval = (wchar_t *)malloc(((size_t)n + 1) * sizeof(wchar_t));
-        if (!wval) { free(wname); fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!wval) { free(wname); omg_no_memory(); }
         wval[0] = 0;
         SetLastError(0);
         DWORD got = GetEnvironmentVariableW(wname, wval, n);
@@ -9869,7 +11635,7 @@ static int omg_pty_start(OmgPty *e, wchar_t *cmd, const wchar_t *dir, PROCESS_IN
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     InitializeProcThreadAttributeList(NULL, 1, 0, &size);
     si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(size + 16);
-    if (!si.lpAttributeList) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!si.lpAttributeList) omg_no_memory();
     int ok = 0;
     DWORD why = 0;
     if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size)) {
@@ -10312,7 +12078,7 @@ again:;
         e = *omg_tcp_get(h.v.i);
     }
     unsigned char *buf = (unsigned char *)malloc(cap);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     int64_t n;
     if (e.kind != OMG_H_CONN) {
         n = omg_pipe_read(&e, buf, cap);
@@ -10387,7 +12153,7 @@ static Value omg_tcp_send(Value h, Value data, Value offset, OmgTcpEntry *how) {
         len = (size_t)l->len - (size_t)off;
         if (len > 0) {
             owned = (unsigned char *)malloc(len);
-            if (!owned) { fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!owned) omg_no_memory();
             for (int64_t i = off; i < (int64_t)l->len; i++) {
                 if (l->items[i].tag != OMG_INT || l->items[i].v.i < 0 || l->items[i].v.i > 255) {
                     free(owned);
@@ -10548,7 +12314,7 @@ static Value omg_builtin_tcp_peer_user(Value h) {
  * zeros, as the x86-64 runtime writes it. */
 static char *omg_sock_name(const struct sockaddr_storage *ss) {
     char *out = (char *)malloc(64);
-    if (!out) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!out) omg_no_memory();
     if (ss->ss_family == AF_UNIX) return strcpy(out, "unix");
     const unsigned char *v4 = NULL;
     int port = 0;
@@ -10766,6 +12532,186 @@ static Value omg_builtin_random_bytes(Value n) {
     return out;
 }
 
+/* system_authorities(): the certificates that the system trusts for servers of
+ * TLS, and those that it refuses, as {trusted, refused}. std/tls asks. The
+ * libraries are loaded when somebody does, and their headers are not needed. */
+#ifdef _WIN32
+typedef struct { DWORD encoding; BYTE *data; DWORD size; void *info; void *store; } OmgWinCert;
+typedef struct { DWORD count; char **uses; } OmgWinUses;
+typedef const OmgWinCert *(WINAPI *OmgCertNext)(void *, const OmgWinCert *);
+typedef void *(WINAPI *OmgCertOpen)(const char *, DWORD, void *, DWORD, const void *);
+typedef BOOL (WINAPI *OmgCertClose)(void *, DWORD);
+typedef BOOL (WINAPI *OmgCertProperty)(const OmgWinCert *, DWORD, void *, DWORD *);
+typedef BOOL (WINAPI *OmgCertUsage)(const OmgWinCert *, DWORD, OmgWinUses *, DWORD *);
+
+/* Whether the certificate may be what servers of TLS are believed for, without
+ * a condition. An error is a no. */
+static int omg_win_for_servers(HMODULE lib, const OmgWinCert *cert) {
+    OmgCertProperty property = (OmgCertProperty)(void *)GetProcAddress(lib, "CertGetCertificateContextProperty");
+    OmgCertUsage usage = (OmgCertUsage)(void *)GetProcAddress(lib, "CertGetEnhancedKeyUsage");
+    /* Microsoft believes in it only for certificates from before some day:
+     * CERT_DISALLOWED_FILETIME_PROP_ID and CERT_NOT_BEFORE_FILETIME_PROP_ID. */
+    DWORD size = 0;
+    if (property(cert, 104, NULL, &size)) return 0;
+    size = 0;
+    if (property(cert, 126, NULL, &size)) return 0;
+    /* What it may be used for, by itself and by what the administrator has set. */
+    size = 0;
+    if (!usage(cert, 0, NULL, &size)) return 0;
+    size += sizeof(OmgWinUses);
+    OmgWinUses *uses = (OmgWinUses *)calloc(1, size);
+    if (!uses) { fprintf(stderr, "out of memory\n"); exit(1); }
+    int yes = 0;
+    if (usage(cert, 0, uses, &size)) {
+        /* None is written down: for everything (CRYPT_E_NOT_FOUND) or for nothing (0). */
+        if (uses->count == 0) yes = GetLastError() == 0x80092004;
+        for (DWORD i = 0; i < uses->count; i++) {
+            if (strcmp(uses->uses[i], "1.3.6.1.5.5.7.3.1") == 0 || strcmp(uses->uses[i], "2.5.29.37.0") == 0) yes = 1;
+        }
+    }
+    free(uses);
+    return yes;
+}
+
+/* Put the certificates of one store into `list`. What the user sees in a store of
+ * theirs has those of the computer, of its group policy and of the company in it. */
+static void omg_win_certificates(HMODULE lib, const wchar_t *name, OmgList *list, int for_servers) {
+    /* CERT_STORE_PROV_SYSTEM_W; the store of the user, to read. One of a user who has none yet
+     * shows those of the computer, so CERT_STORE_OPEN_EXISTING_FLAG would be wrong. */
+    OmgCertOpen open = (OmgCertOpen)(void *)GetProcAddress(lib, "CertOpenStore");
+    OmgCertNext next = (OmgCertNext)(void *)GetProcAddress(lib, "CertEnumCertificatesInStore");
+    OmgCertClose shut = (OmgCertClose)(void *)GetProcAddress(lib, "CertCloseStore");
+    void *store = open((const char *)10, 0, NULL, 0x10000 | 0x8000, name);
+    if (!store) omg_fail_win("SystemError", GetLastError(), "system_authorities");
+    const OmgWinCert *cert = NULL;
+    while ((cert = next(store, cert)) != NULL) {        /* which frees the one before */
+        if (!for_servers || omg_win_for_servers(lib, cert)) omg_list_push(list, omg_bytes_from(cert->data, cert->size));
+    }
+    shut(store, 0);
+}
+
+static void omg_authorities(OmgList *trusted, OmgList *refused) {
+    HMODULE lib = LoadLibraryExW(L"crypt32.dll", NULL, 0x800);        /* from the folder of the system */
+    if (!lib) omg_fail_win("SystemError", GetLastError(), "system_authorities");
+    omg_win_certificates(lib, L"ROOT", trusted, 1);
+    omg_win_certificates(lib, L"Disallowed", refused, 0);
+    FreeLibrary(lib);
+}
+#elif defined(__APPLE__)
+/* What the person and the administrator have set for certificates. A setting is a
+ * dict of the system (CFDictionary). */
+typedef const void *OmgCF;
+#define OMG_CF(result, name, takes) ((result (*) takes)dlsym(RTLD_DEFAULT, #name))
+enum { OMG_CERT_SAYS_NOTHING, OMG_CERT_TRUSTED, OMG_CERT_REFUSED };
+
+static void omg_cf_release(OmgCF what) { if (what) OMG_CF(void, CFRelease, (OmgCF))(what); }
+static int omg_cf_equal(OmgCF a, OmgCF b) { return OMG_CF(unsigned char, CFEqual, (OmgCF, OmgCF))(a, b) != 0; }
+
+/* What a CFDictionary has for a key, or NULL. */
+static OmgCF omg_cf_field(OmgCF dict, const char *name) {
+    OmgCF key = OMG_CF(OmgCF, CFStringCreateWithCString, (OmgCF, const char *, uint32_t))(NULL, name, 0x08000100);     /* UTF-8 */
+    OmgCF value = OMG_CF(OmgCF, CFDictionaryGetValue, (OmgCF, OmgCF))(dict, key);
+    omg_cf_release(key);
+    return value;
+}
+
+static int omg_mac_setting_says(OmgCF setting, int own) {
+    /* For one program or one name of a server only: that is no answer for all. */
+    if (omg_cf_field(setting, "kSecTrustSettingsApplication")) return OMG_CERT_SAYS_NOTHING;
+    if (omg_cf_field(setting, "kSecTrustSettingsPolicyString")) return OMG_CERT_SAYS_NOTHING;
+    OmgCF policy = omg_cf_field(setting, "kSecTrustSettingsPolicy");
+    if (policy) {
+        OmgCF about = OMG_CF(OmgCF, SecPolicyCopyProperties, (OmgCF))(policy);
+        if (!about) return OMG_CERT_SAYS_NOTHING;
+        OmgCF oid = OMG_CF(OmgCF, CFDictionaryGetValue, (OmgCF, OmgCF))(about, *(OmgCF *)dlsym(RTLD_DEFAULT, "kSecPolicyOid"));
+        int same = oid && omg_cf_equal(oid, *(OmgCF *)dlsym(RTLD_DEFAULT, "kSecPolicyAppleSSL"));
+        omg_cf_release(about);
+        if (!same) return OMG_CERT_SAYS_NOTHING;
+    }
+    int32_t result = 1;                                 /* what it means when it is not there */
+    OmgCF number = omg_cf_field(setting, "kSecTrustSettingsResult");
+    if (number) {
+        result = 0;
+        OMG_CF(unsigned char, CFNumberGetValue, (OmgCF, long, void *))(number, 3, &result);      /* kCFNumberSInt32Type */
+    }
+    if (result == 3) return OMG_CERT_REFUSED;
+    if (result == 2 || (result == 1 && own)) return OMG_CERT_TRUSTED;      /* as a root; a root */
+    return OMG_CERT_SAYS_NOTHING;
+}
+
+/* Whether who signed the certificate has the same name as whom it is for. */
+static int omg_mac_signs_itself(OmgCF cert) {
+    OmgCF by = OMG_CF(OmgCF, SecCertificateCopyNormalizedIssuerSequence, (OmgCF))(cert);
+    OmgCF whom = OMG_CF(OmgCF, SecCertificateCopyNormalizedSubjectSequence, (OmgCF))(cert);
+    int same = by && whom && omg_cf_equal(by, whom);
+    omg_cf_release(by);
+    omg_cf_release(whom);
+    return same;
+}
+
+/* What the settings of a domain say about a certificate, for servers of TLS: the
+ * first of them that says anything. */
+static int omg_mac_cert_says(OmgCF cert, int32_t domain) {
+    OmgCF settings = NULL;
+    int32_t r = OMG_CF(int32_t, SecTrustSettingsCopyTrustSettings, (OmgCF, int32_t, OmgCF *))(cert, domain, &settings);
+    if (r != 0 || !settings) return OMG_CERT_SAYS_NOTHING;
+    int own = omg_mac_signs_itself(cert);
+    long n = OMG_CF(long, CFArrayGetCount, (OmgCF))(settings);
+    /* No setting at all is "always trust this certificate". */
+    int says = n == 0 && own ? OMG_CERT_TRUSTED : OMG_CERT_SAYS_NOTHING;
+    for (long i = 0; i < n && says == OMG_CERT_SAYS_NOTHING; i++) {
+        says = omg_mac_setting_says(OMG_CF(OmgCF, CFArrayGetValueAtIndex, (OmgCF, long))(settings, i), own);
+    }
+    omg_cf_release(settings);
+    return says;
+}
+
+static void omg_authorities(OmgList *trusted, OmgList *refused) {
+    if (!dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW | RTLD_GLOBAL)) {
+        omg_fail("SystemError", ENOENT, "system_authorities");
+    }
+    void *pool = OMG_CF(void *, objc_autoreleasePoolPush, (void))();
+    int32_t failed = 0;
+    for (int32_t domain = 0; domain < 2; domain++) {     /* of the person, then of the administrator */
+        OmgCF certs = NULL;
+        int32_t r = OMG_CF(int32_t, SecTrustSettingsCopyCertificates, (int32_t, OmgCF *))(domain, &certs);
+        if (r != 0 && r != -25263) failed = r;           /* errSecNoTrustSettings: nobody has set anything */
+        long n = r == 0 && certs ? OMG_CF(long, CFArrayGetCount, (OmgCF))(certs) : 0;
+        for (long i = 0; i < n; i++) {
+            OmgCF cert = OMG_CF(OmgCF, CFArrayGetValueAtIndex, (OmgCF, long))(certs, i);
+            int says = omg_mac_cert_says(cert, 0);
+            /* The person's word goes first, and has been counted. */
+            if (domain == 1) says = says != OMG_CERT_SAYS_NOTHING ? OMG_CERT_SAYS_NOTHING : omg_mac_cert_says(cert, 1);
+            if (says == OMG_CERT_SAYS_NOTHING) continue;
+            OmgCF data = OMG_CF(OmgCF, SecCertificateCopyData, (OmgCF))(cert);
+            if (!data) continue;
+            omg_list_push(says == OMG_CERT_TRUSTED ? trusted : refused,
+                          omg_bytes_from(OMG_CF(const void *, CFDataGetBytePtr, (OmgCF))(data), (size_t)OMG_CF(long, CFDataGetLength, (OmgCF))(data)));
+            omg_cf_release(data);
+        }
+        omg_cf_release(certs);
+    }
+    OMG_CF(void, objc_autoreleasePoolPop, (void *))(pool);
+    if (failed) omg_fail("SystemError", EIO, "system_authorities");
+}
+#else
+static void omg_authorities(OmgList *trusted, OmgList *refused) {
+    (void)trusted; (void)refused;
+    omg_panic("SystemError.Unsupported", "system_authorities: this system has its list in a file");
+}
+#endif
+
+static Value omg_builtin_system_authorities(void) {
+    Value trusted = omg_list_new(), refused = omg_list_new();
+    omg_authorities(trusted.v.l, refused.v.l);
+    Value d;
+    d.tag = OMG_DICT;
+    d.v.d = omg_dict_alloc();
+    omg_dict_set(d.v.d, "trusted", trusted);
+    omg_dict_set(d.v.d, "refused", refused);
+    return d;
+}
+
 /* audio_open / audio_write / audio_played / audio_pause / audio_close:
  * sound, like the window, comes from OMG's own runtime, which speaks
  * to the sound server itself. A program built through C has none. */
@@ -10804,7 +12750,7 @@ static int omg_poll_many(const omg_sock_t *socks, const char *other, const char 
 #ifdef _WIN32
     (void)signals;
     WSAPOLLFD *fds = (WSAPOLLFD *)calloc((size_t)n + 1, sizeof(WSAPOLLFD));
-    if (!fds) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!fds) omg_no_memory();
     LONG seen = omg_interrupt_count;
     int others = 0, nap = 1;
     for (int i = 0; i < n; i++) {
@@ -10863,7 +12809,7 @@ static int omg_poll_many(const omg_sock_t *socks, const char *other, const char 
     (void)other;
     struct pollfd some[8], *fds = some;
     if (n > 7) fds = (struct pollfd *)malloc(((size_t)n + 1) * sizeof(struct pollfd));
-    if (!fds) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!fds) omg_no_memory();
     for (int i = 0; i < n; i++) {
         fds[i].fd = socks[i];
         fds[i].events = want[i] == 1 ? POLLIN : POLLOUT;
@@ -10903,7 +12849,7 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
     size_t room = (size_t)n + 1;
     /* With the handles themselves: another task can change the lists meanwhile. */
     int64_t *handles = (int64_t *)calloc(room, sizeof(int64_t) + sizeof(omg_sock_t) + 3);
-    if (!handles) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!handles) omg_no_memory();
     omg_sock_t *socks = (omg_sock_t *)(handles + room);
     char *other = (char *)(socks + room);               /* not a socket */
     char *want = other + room, *ready = want + room;
@@ -11118,7 +13064,7 @@ static Value omg_builtin_udp_send(Value h, Value data, Value host, Value port) {
     } else {
         len = (size_t)data.v.l->len;
         buf = owned = (char *)malloc(len + 1);
-        if (!owned) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!owned) omg_no_memory();
         for (size_t i = 0; i < len; i++) {
             Value b = data.v.l->items[i];
             if (b.tag != OMG_INT || b.v.i < 0 || b.v.i > 255) {
@@ -11283,7 +13229,7 @@ static int64_t omg_udp_take(int fd, unsigned char *buf, size_t most, struct sock
 static unsigned char *omg_packet_room(void) {
     static unsigned char *buf = NULL;
     if (!buf) buf = (unsigned char *)malloc(OMG_PACKET_MAX);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     return buf;
 }
 
@@ -11516,7 +13462,7 @@ static Value omg_builtin_fork(void) {
     if (omg_kids_n == omg_kids_cap) {
         omg_kids_cap = omg_kids_cap * 2 + 16;
         OmgKid *more = (OmgKid *)realloc(omg_kids, omg_kids_cap * sizeof(OmgKid));
-        if (!more) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!more) omg_no_memory();
         omg_kids = more;
     }
     pid_t pid = fork();
@@ -11647,7 +13593,7 @@ static OmgGiven *omg_fds_option(Value v, int *count) {
     OmgDict *d = v.v.d;
     OmgGiven *out = (OmgGiven *)malloc(((size_t)d->used + 1) * sizeof(OmgGiven));
     omg_left_fds = out;
-    if (!out) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!out) omg_no_memory();
     int n = 0;
     for (int i = 0; i < d->used; i++) {
         OmgDictEntry *e = &d->entries[i];
@@ -11720,7 +13666,7 @@ static void omg_user_option(OmgUser *u, OmgDict *d) {
     int n = groups ? groups->len : 0;
     for (int i = 0; i < n; i++) omg_id_number(groups->items[i]);
     omg_left_groups = u->groups = (uint32_t *)malloc(((size_t)n + 1) * sizeof(uint32_t));
-    if (!u->groups) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!u->groups) omg_no_memory();
     for (int i = 0; i < n; i++) u->groups[i] = omg_id_number(groups->items[i]);
     u->n = n;
     u->set = 1;
@@ -11766,7 +13712,7 @@ static void omg_env_swap(OmgDict *env, wchar_t **old, int back) {
             DWORD n = GetEnvironmentVariableW(name, NULL, 0);
             if (n > 0) {
                 old[i] = (wchar_t *)malloc(sizeof(wchar_t) * (n + 1));
-                if (!old[i]) { fprintf(stderr, "out of memory\n"); exit(1); }
+                if (!old[i]) omg_no_memory();
                 GetEnvironmentVariableW(name, old[i], n + 1);
             }
             wchar_t *val = e->val.tag == OMG_STR ? omg_os_wide(e->val.v.s->data) : NULL;
@@ -11929,7 +13875,7 @@ static char **omg_env_with(const OmgDict *env) {
         bytes += strlen(e->key) + strlen(e->val.v.s->data) + 2;
     }
     char **out = (char **)malloc(names * sizeof(char *) + bytes);
-    if (!out) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!out) omg_no_memory();
     char *text = (char *)(out + names);
     for (char **e = environ; e && *e; e++) {
         size_t len = strcspn(*e, "=");
@@ -12050,7 +13996,7 @@ static void omg_start_here(char **argv, OmgIo *io, const OmgStartOptions *opt, i
     int *kept = (int *)malloc((size_t)n * 2 * sizeof(int));
     static struct sigaction signals[OMG_SIGNALS];
     struct termios settings;
-    if (!kept) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!kept) omg_no_memory();
     for (int i = 0; i < n; i++) {
         int number = i < 3 ? i : opt->fds[i - 3].number;
         kept[2 * i + 1] = fcntl(number, F_GETFD);
@@ -12126,7 +14072,7 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
         }
     }
     char **argv = (char **)malloc(((size_t)l->len + 1) * sizeof(char *));
-    if (!argv) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!argv) omg_no_memory();
     for (int i = 0; i < l->len; i++) argv[i] = (char *)l->items[i].v.s->data;
     argv[l->len] = NULL;
     err->what = "cannot start"; err->name = argv[0];
@@ -14177,6 +16123,7 @@ typedef struct OmgCo {
     Value holds[OMG_CO_HOLDS];  /* its proc, its owner, and the value that goes in or out */
     OmgSpot spot;
     struct OmgCo *back;         /* who ran it */
+    uint32_t ran_file, ran_line;    /* and where */
     struct OmgCo *inner;        /* of a task that waits: the coroutine in it that does */
     struct OmgCo *outer;        /* of a task that runs: the one around it */
     struct OmgCo *next;         /* of those to give back */
@@ -14209,13 +16156,33 @@ static OmgCo omg_co_main;               /* the program itself */
 static OmgCo *omg_co_now = NULL;        /* the one that runs; NULL before the first co_make() */
 static OmgCo *omg_co_task = NULL;       /* the task that runs */
 
+/* The traceback of an error that ends the program while the coroutine c runs: who ran it,
+ * on the stack of its own where that one stands. */
+static void omg_trace_who_ran(const OmgCo *c) {
+    const OmgCo *back = c->back;
+    if (back->back) omg_trace_who_ran(back);
+    else if (back->frame_top > 0) omg_trace_line(back->frames[0].call_file_idx, back->frames[0].call_line, "<top-level>");
+    omg_trace_calls(back->frames, back->frame_top, back->frame_dropped, 1);
+    omg_trace_line(c->ran_file, c->ran_line, back->frame_top > 0 ? back->frames[back->frame_top - 1].name : "<top-level>");
+}
+
+static int omg_trace_outer(void) {
+    if (!omg_co_now || !omg_co_now->back) return 0;
+    omg_trace_who_ran(omg_co_now);
+    return 1;
+}
+
 /* --- stacks ---
  * Each is a piece of addresses that has memory where it was used: the rows, which grow
  * upwards, and behind them the stack, which grows down. Free ones are kept; the first word
  * has the next. On Windows the stack is that of a fiber, which goes on with the next
- * coroutine when it has ended one. */
+ * coroutine when it has ended one. Without -O a proc takes several times the stack:
+ * CFLAGS="-O0 -DOMG_CO_STACK=4194304" gives each more. */
+#ifndef OMG_CO_STACK
 #define OMG_CO_STACK ((size_t)1 << (sizeof(void *) == 8 ? 21 : 20))
+#endif
 #define OMG_CO_STACK_KEPT ((size_t)1 << 18)     /* at its end, for functions that do not look */
+#define OMG_CO_COUNTED 12288                    /* what each counts for in omg_big_bytes: three pages at least */
 #define OMG_CO_WARM ((size_t)1 << 15)
 static char *omg_stacks = NULL;
 
@@ -14258,13 +16225,13 @@ static void omg_stack_new(OmgCo *c) {
         low = (char *)VirtualAlloc(NULL, omg_co_rows(), MEM_RESERVE, PAGE_READWRITE);
         LPVOID fiber = CreateFiberEx(0, OMG_CO_STACK, FIBER_FLAG_FLOAT_SWITCH, omg_co_fiber, NULL);
         if (!low || !fiber || !VirtualAlloc(low, ready, MEM_COMMIT, PAGE_READWRITE)) {
-            fprintf(stderr, "out of memory\n");
-            exit(1);
+            omg_no_memory();
         }
         ((LPVOID *)low)[1] = fiber;
         ((Value **)low)[2] = (Value *)(low + ready) - omg_rows_spare;
         ((uintptr_t *)low)[3] = 0;
     }
+    omg_block(0, OMG_CO_COUNTED);
     c->low = low;
     c->rows = (Value *)(low + OMG_CO_HEAD);
     c->rows_end = ((Value **)low)[2];
@@ -14274,6 +16241,7 @@ static void omg_stack_new(OmgCo *c) {
 
 static void omg_stack_free(OmgCo *c) {
     char *low = c->low;
+    omg_block(OMG_CO_COUNTED, 0);
     if (c->left) {
         DeleteFiber(((LPVOID *)low)[1]);
         VirtualFree(low, 0, MEM_RELEASE);
@@ -14298,7 +16266,7 @@ static void omg_stack_new(OmgCo *c) {
         flags |= MAP_NORESERVE;
 #endif
         char *p = (char *)mmap(NULL, size * n, PROT_READ | PROT_WRITE, flags, -1, 0);
-        if (p == (char *)MAP_FAILED) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (p == (char *)MAP_FAILED) omg_no_memory();
 #ifdef MADV_NOHUGEPAGE
         madvise(p, size * n, MADV_NOHUGEPAGE);  /* the first word would cost 2 MiB */
 #endif
@@ -14313,6 +16281,7 @@ static void omg_stack_new(OmgCo *c) {
     }
     char *low = omg_stacks, *top = low + size;
     omg_stacks = *(char **)low;
+    omg_block(0, OMG_CO_COUNTED);
     c->low = low;
     c->rows = (Value *)(low + OMG_CO_HEAD);
     c->rows_end = (Value *)(low + rows) - omg_rows_spare;
@@ -14342,6 +16311,7 @@ static void omg_stack_new(OmgCo *c) {
  * wrote are 0. */
 static void omg_stack_free(OmgCo *c) {
     char *low = c->low;
+    omg_block(OMG_CO_COUNTED, 0);
 #ifdef __linux__
     size_t rows = omg_co_rows();
     uint64_t used = 0, *at = (uint64_t *)(low + rows + OMG_CO_STACK - OMG_CO_WARM);
@@ -14484,7 +16454,7 @@ static Value omg_co_make(Value work, Value owner, int is_task) {
     }
     OMG_MAY_SEARCH();
     OmgCo *c = (OmgCo *)calloc(1, sizeof(OmgCo));
-    if (!c) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!c) omg_no_memory();
     omg_inc(work);
     omg_inc(owner);
     c->holds[OMG_CO_WORK] = work;
@@ -14524,7 +16494,7 @@ static Value omg_co_run(OmgCo *c, Value value, OmgStr *fail) {
         omg_stack_new(c);
         c->frame_max = 16;
         c->frames = (OmgFrame *)malloc((size_t)c->frame_max * sizeof(OmgFrame));
-        if (!c->frames) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!c->frames) omg_no_memory();
     }
     Value shell;
     shell.tag = OMG_CLOSURE;
@@ -14534,6 +16504,8 @@ static Value omg_co_run(OmgCo *c, Value value, OmgStr *fail) {
     c->fail = fail;
     c->state = OMG_CO_RUNS;
     c->back = omg_co_now;
+    c->ran_file = omg_current_file_idx;
+    c->ran_line = omg_current_line;
     OmgCo *to = c;
     if (c->is_task) {
         c->outer = omg_co_task;
@@ -14778,7 +16750,7 @@ static Value omg_builtin_co_ready(Value ms) {
             room = omg_waiting_n * 2 + 64;
             free(socks);
             socks = (omg_sock_t *)malloc((size_t)room * (sizeof(omg_sock_t) + 3));
-            if (!socks) { fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!socks) omg_no_memory();
             other = (char *)(socks + room);
             want = other + room;
             ready = want + room;
@@ -14808,6 +16780,65 @@ static Value omg_builtin_co_ready(Value ms) {
     Value out = omg_co_can_go.tag == OMG_LIST ? omg_co_can_go : omg_list_new();
     omg_co_can_go = omg_none();
     return out;
+}
+
+/* --- what it holds, for a search ---
+ * An object often holds a coroutine that knows the object, by a variable of the proc that it
+ * runs. So a search of everything has to see all that omg_co_gone() would give back. Only
+ * what stands still is asked: what a proc works with that runs, counts as held from
+ * outside. So does what is on a stack that is deep: it has to be read in one go. */
+#define OMG_CO_SEEN 4096                    /* in values */
+static Value *omg_co_row = NULL;
+static size_t omg_co_row_max = 0;
+
+/* As omg_rows_drop(), but the values are written behind `to`. */
+static Value *omg_rows_copy(const Value *row, const Value *end, Value *to) {
+    while (row < end) {
+        row += OMG_ROW_HEAD;
+        OmgRow head = ((const OmgRow *)row)[-1];
+        uint32_t temps = head.temps & ~OMG_ROW_COUNTS;
+        for (uint32_t i = 0; i < head.vars; i++) *to++ = row[i];
+        row += head.vars;
+        for (uint32_t i = 0; i < temps && head.held; i++) {
+            if (head.temps & OMG_ROW_COUNTS) {
+                if (i == head.held) break;
+                *to++ = row[i];
+            } else {
+                if (head.held & 1) *to++ = row[i];
+                head.held >>= 1;
+            }
+        }
+        row += temps;
+    }
+    return to;
+}
+
+/* What a closure holds: what it has captured, and when it is a coroutine, all else too. */
+static Value *omg_co_all(OmgClosure *closure, int *n) {
+    OmgCo *c = (OmgCo *)closure->captured;
+    if (closure->fn != omg_co_called || c->state != OMG_CO_RESTS) return closure->captured;
+    size_t room = OMG_CO_HOLDS;
+    OmgCo *at = c->inner ? c->inner : c;
+    for (;; at = at->back) {
+        size_t rows = (size_t)(at->rows - (Value *)(at->low + OMG_CO_HEAD));
+        if (rows <= OMG_CO_SEEN) room += rows;
+        if (at == c) break;
+    }
+    if (room > omg_co_row_max) {
+        Value *row = (Value *)realloc(omg_co_row, room * 2 * sizeof(Value));
+        if (!row) return closure->captured;
+        omg_co_row = row;
+        omg_co_row_max = room * 2;
+    }
+    Value *to = omg_co_row;
+    for (int i = 0; i < OMG_CO_HOLDS; i++) *to++ = c->holds[i];
+    for (at = c->inner ? c->inner : c;; at = at->back) {
+        Value *first = (Value *)(at->low + OMG_CO_HEAD);
+        if (at->rows - first <= OMG_CO_SEEN) to = omg_rows_copy(first, at->rows, to);
+        if (at == c) break;
+    }
+    *n = (int)(to - omg_co_row);
+    return omg_co_row;
 }
 
 /* --- nobody holds it any more --- */
@@ -14961,6 +16992,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "random_bytes") == 0)    return omg_builtin_random_bytes(a[0]);
         if (strcmp(n, "type_of") == 0)         return omg_builtin_type_of(a[0]);
         if (strcmp(n, "method_self") == 0)     return omg_builtin_method_self(a[0]);
+        if (strcmp(n, "at_no_memory") == 0)     return omg_builtin_at_no_memory(a[0]);
         if (strcmp(n, "audio_played") == 0)    return omg_builtin_audio_played(a[0]);
         if (strcmp(n, "audio_close") == 0)     return omg_builtin_audio_close(a[0]);
         if (strcmp(n, "file_size") == 0)       return omg_builtin_file_size(a[0]);
@@ -14992,6 +17024,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "signals_seen") == 0)      return omg_builtin_signals_seen();
         if (strcmp(n, "terminal_group") == 0)    return omg_builtin_terminal_group();
         if (strcmp(n, "user_ids") == 0)          return omg_builtin_user_ids();
+        if (strcmp(n, "system_authorities") == 0) return omg_builtin_system_authorities();
         if (strcmp(n, "stdin_readline") == 0)    return omg_builtin_stdin_readline();
         if (strcmp(n, "stdin_read") == 0)        return omg_builtin_stdin_read();
         if (strcmp(n, "stdin_read_bytes") == 0)  return omg_builtin_stdin_read_bytes();
@@ -15021,6 +17054,10 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "ffi_callback_free") == 0) return omg_builtin_ffi_callback_free(a[0]);
     }
     if (argc == 2) {
+        if (strcmp(n, "add_wrap") == 0)        return omg_builtin_add_wrap(a[0], a[1]);
+        if (strcmp(n, "sub_wrap") == 0)        return omg_builtin_sub_wrap(a[0], a[1]);
+        if (strcmp(n, "mul_wrap") == 0)        return omg_builtin_mul_wrap(a[0], a[1]);
+        if (strcmp(n, "mul_high") == 0)        return omg_builtin_mul_high(a[0], a[1]);
         if (strcmp(n, "pow") == 0)        return omg_builtin_pow(a[0], a[1]);
         if (strcmp(n, "binary") == 0)     return omg_builtin_binary2(a[0], a[1]);
         if (strcmp(n, "has_key") == 0)    return omg_has_key(a[0], a[1]);
@@ -15033,6 +17070,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "list_truncate") == 0) return omg_builtin_list_truncate(a[0], a[1]);
         if (strcmp(n, "dict_delete") == 0) return omg_builtin_dict_delete(a[0], a[1]);
         if (strcmp(n, "str_find") == 0)   return omg_builtin_str_find2(a[0], a[1]);
+        if (strcmp(n, "bytes_find") == 0) return omg_builtin_bytes_find2(a[0], a[1]);
         if (strcmp(n, "list_join") == 0)  return omg_builtin_list_join(a[0], a[1]);
         if (strcmp(n, "chmod") == 0)      return omg_builtin_chmod(a[0], a[1]);
         if (strcmp(n, "file_rename") == 0) return omg_builtin_file_rename(a[0], a[1]);
@@ -15091,6 +17129,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "audio_write") == 0) return omg_builtin_audio_write(a[0], a[1], a[2]);
         if (strcmp(n, "file_open") == 0)   return omg_builtin_file_open3(a[0], a[1], a[2]);
         if (strcmp(n, "str_find") == 0)    return omg_builtin_str_find3(a[0], a[1], a[2]);
+        if (strcmp(n, "bytes_find") == 0)  return omg_builtin_bytes_find3(a[0], a[1], a[2]);
         if (strcmp(n, "ffi_call") == 0)    return omg_builtin_ffi_call(a[0], a[1], a[2]);
         if (strcmp(n, "ffi_read") == 0)    return omg_builtin_ffi_read(a[0], a[1], a[2]);
         if (strcmp(n, "file_set_owner") == 0) return omg_builtin_file_set_owner(a[0], a[1], a[2]);
@@ -15104,6 +17143,8 @@ static Value omg_call_builtin(Value name, Value args) {
     }
     if (argc == 5) {
         if (strcmp(n, "bytes_copy") == 0) return omg_builtin_bytes_copy(a[0], a[1], a[2], a[3], a[4]);
+        if (strcmp(n, "_omg_digest") == 0) return omg_builtin_digest(a[0], a[1], a[2], a[3], a[4]);
+        if (strcmp(n, "_omg_cipher") == 0) return omg_builtin_cipher(a[0], a[1], a[2], a[3], a[4]);
     }
     omg_panicf("TypeError", "there is no builtin %s that takes %d argument(s)", n, argc);
     return omg_none(); /* unreachable */

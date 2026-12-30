@@ -1,0 +1,723 @@
+;;;omg
+
+# std/tls/x509.omg: certificates (RFC 5280): reading them, checking one certificate's
+# signature with another's key, and what the names in them cover. A part of std/tls.
+#
+# Whether a chain of them leads to somebody who is trusted is the work of chains.omg.
+# Certificate policies are not checked.
+
+import "../crypto.omg" as crypto
+import "der.omg" as der
+import "curve25519.omg" as curve25519
+import "names.omg" as names
+import "p256.omg" as p256
+import "p384.omg" as p384
+import "p521.omg" as p521
+import "rsa.omg" as rsa
+
+# --- text ------------------------------------------------------------------------------
+
+proc lower(s: String): String {
+    alloc b := string_bytes(s)
+    alloc changed := false
+    for i, c in b {
+        if c >= 65 and c <= 90 {
+            b[i] := c + 32
+            changed := true
+        }
+    }
+    return changed ? bytes_to_string(b) : s
+}
+proc _begins(s: String, with: String): Bool { return s[:length(with)] == with }
+# Every kind of blank as a plain one.
+proc _spaces(s: String): String {
+    alloc b := string_bytes(s)
+    for i, c in b { if c >= 9 and c <= 13 { b[i] := 32 } }
+    return bytes_to_string(b)
+}
+proc _ends(s: String, with: String): Bool { return length(s) >= length(with) and s[length(s) - length(with):] == with }
+proc split(s: String, by: String): [String] {
+    alloc out := []
+    alloc from := 0
+    loop true {
+        alloc at := str_find(s, by, from)
+        if at < 0 {
+            append(out, s[from:])
+            return out
+        }
+        append(out, s[from:at])
+        from := at + length(by)
+    }
+}
+
+# --- one certificate ------------------------------------------------------------------
+
+# The name a signature method's identifier stands for: [kind, hash],
+# kind "rsa", "pss", "ecdsa" or "ed25519"; none for the ones not accepted
+# (among them everything on MD5 and SHA-1).
+proc sig_method(id: String): [String]? {
+    if id == "1.2.840.113549.1.1.11" {
+        return ["rsa", "sha256"]
+    }
+    if id == "1.2.840.113549.1.1.12" {
+        return ["rsa", "sha384"]
+    }
+    if id == "1.2.840.113549.1.1.13" {
+        return ["rsa", "sha512"]
+    }
+    if id == "1.2.840.10045.4.3.2" {
+        return ["ecdsa", "sha256"]
+    }
+    if id == "1.2.840.10045.4.3.3" {
+        return ["ecdsa", "sha384"]
+    }
+    if id == "1.2.840.10045.4.3.4" {
+        return ["ecdsa", "sha512"]
+    }
+    if id == "1.2.840.113549.1.1.10" {
+        return ["pss", ""]
+    }
+    if id == "1.3.101.112" {
+        return ["ed25519", ""]
+    }
+    return none
+}
+
+proc hash_name(id: String): String {
+    if id == "2.16.840.1.101.3.4.2.1" {
+        return "sha256"
+    }
+    if id == "2.16.840.1.101.3.4.2.2" {
+        return "sha384"
+    }
+    if id == "2.16.840.1.101.3.4.2.3" {
+        return "sha512"
+    }
+    return ""
+}
+
+# [kind, hash] of the signature method (an "algorithm identifier") in
+# element t, both "" for one that is not accepted.
+proc method_at(b, t: [Int]): [String] {
+    alloc parts := der.elements(b, t[1], t[2])
+    alloc method := sig_method(der.oid(b, parts[0][1], parts[0][2]))
+    if method == none {
+        return ["", ""]
+    }
+    if method[0] == "pss" and length(parts) > 1 {
+        # the hash is the first of the parameters: [0] { algorithm }
+        alloc ps := der.elements(b, parts[1][1], parts[1][2])
+        if length(ps) > 0 and ps[0][0] == 0xA0 {
+            alloc ha := der.elements(b, ps[0][1], ps[0][2])
+            alloc hid := der.elements(b, ha[0][1], ha[0][2])
+            method[1] := hash_name(der.oid(b, hid[0][1], hid[0][2]))
+        }
+    }
+    return method
+}
+
+# The most readable part of a name: its common name, or failing that
+# its organisation.
+proc name_text(b, from: Int, to: Int): String {
+    alloc best := ""
+    for set in der.elements(b, from, to) {
+        for pair in der.elements(b, set[1], set[2]) {
+            alloc kv := der.elements(b, pair[1], pair[2])
+            if length(kv) >= 2 {
+                alloc id := der.oid(b, kv[0][1], kv[0][2])
+                if id == "2.5.4.3" or (id == "2.5.4.10" and best == "") {
+                    try {
+                        best := bytes_to_string(b[kv[1][1]:kv[1][2]])
+                    } except e {
+                        best := ""
+                    }
+                }
+            }
+        }
+    }
+    return best
+}
+
+# The names an authority may vouch for: {allowed, forbidden}, each a
+# list of [the kind of name, the top of the tree of names it stands for],
+# and how many bytes it took to say so.
+proc name_limits(b, from: Int, to: Int): Dict {
+    alloc out := {allowed: [], forbidden: [], size: to - from}
+    alloc nc := der.tlv(b, from, to)
+    for part in der.elements(b, nc[1], nc[2]) {
+        if part[0] != 0xA0 and part[0] != 0xA1 {
+            der.broken()
+        }
+        alloc trees := der.elements(b, part[1], part[2])
+        if length(trees) == 0 {
+            # must not pass for no limit
+            raise("ValueError", "a limit that says nothing")
+        }
+        for tree in trees {
+            alloc t := der.elements(b, tree[1], tree[2])
+            # there may be a smallest depth, which has to be 0, and no
+            # largest one
+            if length(t) > 2 or (length(t) == 2 and b[t[1][3]:t[1][2]] != to_bytes([0x80, 1, 0])) {
+                der.broken()
+            }
+            alloc top := [t[0][0], b[t[0][1]:t[0][2]]]
+            if top[0] == 0x82 {
+                top[1] := lower(bytes_to_string(top[1]))
+            } elif top[0] == 0x87 and length(top[1]) != 8 and length(top[1]) != 32 {
+                der.broken()
+            }
+            append(part[0] == 0xA0 ? out.allowed : out.forbidden, top)
+        }
+    }
+    if out.allowed == [] and out.forbidden == [] {
+        raise("ValueError", "a limit that says nothing")
+    }
+    return out
+}
+
+# The http: addresses in the names (of a list of revoked certificates)
+# between `from` and `to`.
+proc web_names(b, from: Int, to: Int): [String] {
+    alloc out := []
+    for nm in der.elements(b, from, to) {
+        if nm[0] == 0x86 {
+            alloc text := bytes_to_string(b[nm[1]:nm[2]])
+            if _begins(lower(text), "http://") {
+                append(out, text)
+            }
+        }
+    }
+    return out
+}
+
+# Where the lists are that a certificate would stand on once it was
+# revoked: [addresses, whether that is all it says]. Left out are lists
+# kept by somebody else than its issuer, and lists for only some of the
+# reasons there may be; no public authority has such.
+proc list_addresses(b, from: Int, to: Int): List {
+    alloc out := []
+    alloc all := true
+    alloc points := der.tlv(b, from, to)
+    for point in der.elements(b, points[1], points[2]) {
+        alloc parts := der.elements(b, point[1], point[2])
+        alloc names := []
+        if length(parts) == 1 and parts[0][0] == 0xA0 {
+            alloc name := der.tlv(b, parts[0][1], parts[0][2])
+            if name[0] == 0xA0 {
+                names := web_names(b, name[1], name[2])
+            }
+        }
+        for name in names {
+            append(out, name)
+        }
+        all := all and length(names) > 0
+    }
+    return [out, all]
+}
+
+# Extensions about the policies a certificate was issued under. This
+# browser asks for none, so there is nothing in them to check.
+alloc _POLICIES := ["2.5.29.32", "2.5.29.33", "2.5.29.36", "2.5.29.54"]
+
+# What a string of bits holds that are whole bytes. In front stands how many are not used, 0.
+proc _whole_bytes(b, t: [Int]): [Int] {
+    if t[0] != 0x03 or t[2] <= t[1] or b[t[1]] != 0 { der.broken() }
+    return b[t[1] + 1:t[2]]
+}
+
+# What a certificate says: der (all of it), tbs (what is signed), sig, sig_kind and sig_hash; issuer and
+# subject (DER) with issuer_text and subject_text; not_before and not_after (seconds since 1970);
+# key_alg ("rsa", "ec", "ed25519" or a number), curve, key (what its bits hold), rsa_n, rsa_e and pss (""
+# for most keys of RSA, else it is for RSA-PSS and nothing else, with "any" hash or the one named); names (of servers), ips, dirs and others (tags) it is for; usage (the
+# first byte, or -1), eku (what else it is for, or false), limits (to names, or false), basic,
+# ca and path_len; lists (of revoked ones), must_staple, serial, old (no version 3), and unknown: it
+# sets a condition that is not known here.
+proc _parsed(b): Dict? {
+    alloc n := length(b)
+    alloc top := der.tlv(b, 0, n)
+    if top == none or top[0] != 0x30 or top[2] != n {
+        return none
+    }
+    alloc parts := der.elements(b, top[1], top[2])
+    if length(parts) != 3 or parts[0][0] != 0x30 or parts[2][0] != 0x03 {
+        return none
+    }
+    alloc tbs := parts[0]
+    alloc c := {
+        der: b, tbs: b[tbs[3]:tbs[2]], sig: _whole_bytes(b, parts[2]),
+        sig_kind: "", sig_hash: "", issuer: false, subject: false, issuer_text: "", subject_text: "",
+        not_before: 0, not_after: 0, key_alg: "", curve: "", key: false, rsa_n: false, rsa_e: false, pss: "", ready: none,
+        old: false, basic: false, ca: false, path_len: -1, names: [], ips: [], dirs: [], others: [], usage: -1, eku: false,
+        limits: false, unknown: false, serial: false, lists: [], must_staple: false
+    }
+    alloc method := method_at(b, parts[1])
+    c.sig_kind := method[0]
+    c.sig_hash := method[1]
+    alloc f := der.elements(b, tbs[1], tbs[2])
+    alloc i := 0
+    # versions 1 and 2 are from before there were extensions
+    c.old := true
+    if f[0][0] == 0xA0 {
+        i := 1
+        alloc version := der.tlv(b, f[0][1], f[0][2])
+        c.old := der.small(b, version[1], version[2]) != 2
+    }
+    # serial, signature method, issuer, validity, subject, key
+    if b[f[i + 1][3]:f[i + 1][2]] != b[parts[1][3]:parts[1][2]] {
+        raise("ValueError", "the part that is signed names another method")
+    }
+    c.serial := b[f[i][1]:f[i][2]]
+    alloc issuer := f[i + 2]
+    alloc dates := der.elements(b, f[i + 3][1], f[i + 3][2])
+    alloc subject := f[i + 4]
+    alloc spki := der.elements(b, f[i + 5][1], f[i + 5][2])
+    c.issuer := b[issuer[3]:issuer[2]]
+    c.subject := b[subject[3]:subject[2]]
+    c.issuer_text := name_text(b, issuer[1], issuer[2])
+    c.subject_text := name_text(b, subject[1], subject[2])
+    c.not_before := der.time_of(b, dates[0])
+    c.not_after := der.time_of(b, dates[1])
+    alloc kalg := der.elements(b, spki[0][1], spki[0][2])
+    c.key_alg := der.oid(b, kalg[0][1], kalg[0][2])
+    c.key := _whole_bytes(b, spki[1])
+    if c.key_alg == "1.2.840.113549.1.1.1" or c.key_alg == "1.2.840.113549.1.1.10" {
+        alloc kt := der.tlv(c.key, 0, length(c.key))
+        alloc ne := der.elements(c.key, kt[1], kt[2])
+        if c.key_alg != "1.2.840.113549.1.1.1" {
+            # for RSA-PSS and nothing else, perhaps with only one hash
+            alloc hash := length(kalg) > 1 ? method_at(b, spki[0])[1] : "any"
+            c.pss := hash == "" ? "none" : hash
+        }
+        c.rsa_n := der.whole(c.key, ne[0])
+        c.rsa_e := der.whole(c.key, ne[1])
+        c.key_alg := "rsa"
+    } elif c.key_alg == "1.3.101.112" and length(c.key) == 32 {
+        c.key_alg := "ed25519"
+    } elif c.key_alg == "1.2.840.10045.2.1" {
+        c.key_alg := "ec"
+        # a curve that is described and not named stays without a name
+        if length(kalg) > 1 and kalg[1][0] == 0x06 {
+            alloc cid := der.oid(b, kalg[1][1], kalg[1][2])
+            if cid == "1.2.840.10045.3.1.7" {
+                c.curve := "p256"
+            } elif cid == "1.3.132.0.34" {
+                c.curve := "p384"
+            } elif cid == "1.3.132.0.35" {
+                c.curve := "p521"
+            }
+        }
+    }
+    i += 6
+    loop i < length(f) {
+        if f[i][0] == 0xA3 {
+            if c.old {
+                raise("ValueError", "extensions, and a version without them")
+            }
+            alloc seq := der.tlv(b, f[i][1], f[i][2])
+            alloc seen := {}
+            for ext in der.elements(b, seq[1], seq[2]) {
+                alloc e := der.elements(b, ext[1], ext[2])
+                alloc id := der.oid(b, e[0][1], e[0][2])
+                if has_key(seen, id) {
+                    raise("ValueError", "the same extension twice")
+                }
+                seen[id] := true
+                alloc v := e[length(e) - 1]
+                alloc critical := length(e) > 2 and b[e[1][1]] != 0
+                if id == "2.5.29.19" {
+                    c.basic := true
+                    alloc bc := der.tlv(b, v[1], v[2])
+                    for item in der.elements(b, bc[1], bc[2]) {
+                        if item[0] == 1 {
+                            c.ca := b[item[1]] != 0
+                        } elif item[0] == 2 {
+                            c.path_len := der.small(b, item[1], item[2])
+                        }
+                    }
+                } elif id == "2.5.29.15" {
+                    c.usage := 0
+                    alloc ku := der.tlv(b, v[1], v[2])
+                    if ku[2] - ku[1] >= 2 {
+                        c.usage := b[ku[1] + 1]
+                    }
+                } elif id == "2.5.29.17" {
+                    alloc san := der.tlv(b, v[1], v[2])
+                    for nm in der.elements(b, san[1], san[2]) {
+                        if nm[0] == 0x82 {
+                            append(c.names, lower(bytes_to_string(b[nm[1]:nm[2]])))
+                        } elif nm[0] == 0x87 {
+                            append(c.ips, b[nm[1]:nm[2]])
+                        } elif nm[0] == 0xA4 {
+                            append(c.dirs, b[nm[1]:nm[2]])
+                        } elif not (nm[0] in c.others) {
+                            append(c.others, nm[0])
+                        }
+                    }
+                } elif id == "2.5.29.37" {
+                    alloc eku := der.tlv(b, v[1], v[2])
+                    alloc ids := []
+                    for item2 in der.elements(b, eku[1], eku[2]) {
+                        append(ids, der.oid(b, item2[1], item2[2]))
+                    }
+                    c.eku := ids
+                } elif id == "2.5.29.30" {
+                    c.limits := name_limits(b, v[1], v[2])
+                } elif id == "2.5.29.31" {
+                    alloc lists := list_addresses(b, v[1], v[2])
+                    c.lists := lists[0]
+                    if critical and not lists[1] {
+                        c.unknown := true
+                    }
+                } elif id == "1.3.6.1.5.5.7.1.24" {
+                    # what a server with this certificate has to do in TLS:
+                    # 5 is to send along proof that it was not revoked
+                    alloc features := der.tlv(b, v[1], v[2])
+                    for feature in der.elements(b, features[1], features[2]) {
+                        if der.small(b, feature[1], feature[2]) == 5 {
+                            c.must_staple := true
+                        } elif critical {
+                            c.unknown := true
+                        }
+                    }
+                } elif critical and not (id in _POLICIES) {
+                    # marked critical: who does not know it must refuse the
+                    # certificate
+                    c.unknown := true
+                }
+            }
+        }
+        i += 1
+    }
+    return c
+}
+
+# A certificate from its DER bytes, as a dict, or none when the bytes are not one.
+proc parse(b): Dict? {
+    try {
+        return _parsed(b)
+    } except _ {
+        # a length that leads out of a list, a text that is none: whatever it is, it is no certificate
+        return none
+    }
+}
+
+# --- signatures ----------------------------------------------------------------------------
+
+proc curve_of(name: String) { return name == "p256" ? p256 : name == "p384" ? p384 : p521 }
+
+# The two numbers of an ECDSA signature: a sequence of just those, and
+# nothing after it. The same numbers written in any other way than DER's
+# are not a signature.
+proc ecdsa_numbers(sig): [List] {
+    alloc top := der.only(sig, 0x30)
+    alloc rs := der.elements(sig, top[1], top[2], 2)
+    if length(rs) != 2 { der.broken() }
+    return [der.whole(sig, rs[0]), der.whole(sig, rs[1])]
+}
+
+# Such a signature as std/tls/curve.omg has it: both numbers as long as the curve wants them.
+proc _plain_signature(size: Int, sig): [Int]? {
+    alloc out := to_bytes([])
+    for b in ecdsa_numbers(sig) {
+        alloc from := 0
+        loop from < length(b) and b[from] == 0 { from += 1 }
+        if length(b) - from > size { return none }
+        out := out + bytes_repeat(0, size - length(b) + from) + b[from:]
+    }
+    return out
+}
+
+# The RSA key of certificate c, or none if it is none that we take. Making it ready costs
+# more than using it, so it is kept.
+proc _rsa_key(c: Dict): Dict? {
+    if has_key(c, "ready") and c.ready != none { return c.ready }
+    try { c["ready"] := rsa.public_key(c.rsa_n, c.rsa_e) } except _: ValueError { return none }
+    return c["ready"]
+}
+
+# Whether `sig` is the signature of `msg` by the key in certificate
+# c. kind is "rsa" (PKCS #1 v1.5), "pss", "ecdsa" or "ed25519"; alg the hash. The salt of PSS has
+# to be as long as the hash: TLS 1.3 allows no other, and neither does Mozilla in the
+# certificates of the authorities on its list.
+proc verify(c: Dict, kind: String, alg: String, msg, sig): Bool {
+    try {
+        if kind == "ed25519" { return c.key_alg == "ed25519" and curve25519.verify(c.key, msg, sig) }
+        if alg != "sha256" and alg != "sha384" and alg != "sha512" { return false }
+        alloc digest := crypto.hash(alg, msg)
+        if kind == "ecdsa" {
+            if c.key_alg != "ec" or c.curve == "" { return false }
+            alloc plain := _plain_signature(c.curve == "p256" ? 32 : c.curve == "p384" ? 48 : 66, sig)
+            return plain != none and curve_of(c.curve).verify(c.key, digest, plain)
+        }
+        if c.key_alg != "rsa" { return false }
+        alloc only := has_key(c, "pss") ? c.pss : ""
+        if only != "" and (kind != "pss" or only != "any" and only != alg) { return false }
+        alloc key := _rsa_key(c)
+        if key == none { return false }
+        if kind == "rsa" { return rsa.verify_pkcs1(key, digest, sig) }
+        if kind == "pss" { return rsa.verify_pss(key, proc(b) { return crypto.hash(alg, b) }, digest, sig) }
+    } except _ {
+        return false
+    }
+    return false
+}
+
+# Whether certificate c was signed by the key of certificate `by`.
+proc signed_by(c: Dict, by: Dict): Bool {
+    return c.sig_kind != "" and verify(by, c.sig_kind, c.sig_hash, c.tbs, c.sig)
+}
+
+# --- what it is good for ---------------------------------------------------------------
+
+# Whether the certificate's name pattern covers the host. A "*"
+# stands for exactly one label, and only the first. "*.co.uk" stands for
+# nothing: the names below "co.uk" belong to thousands of others.
+proc name_matches(pattern: String, host: String): Bool {
+    if pattern == host { return true }
+    if _begins(pattern, "*.") {
+        alloc dot := str_find(host, ".")
+        if dot > 0 and host[dot:] == pattern[1:] and str_find(pattern[2:], ".") >= 0 { return not names.is_public(pattern[2:]) }
+    }
+    return false
+}
+
+# The four bytes of "1.2.3.4", or none when host is not such an address.
+proc ipv4(host: String): [Int]? {
+    alloc parts := split(host, ".")
+    if length(parts) != 4 { return none }
+    alloc out := bytes_repeat(0, 4)
+    for i, part in parts {
+        alloc v := _decimal(part)
+        if v < 0 or v > 255 { return none }
+        out[i] := v
+    }
+    return out
+}
+
+# The number in up to three digits, or -1. "01" is none.
+proc _decimal(s: String): Int {
+    alloc b := string_bytes(s)
+    if length(b) == 0 or length(b) > 3 or length(b) > 1 and b[0] == 48 { return -1 }
+    alloc v := 0
+    for c in b {
+        if c < 48 or c > 57 { return -1 }
+        v := v * 10 + c - 48
+    }
+    return v
+}
+
+# The sixteen bytes of "2001:db8::1", also with four of them as "::ffff:1.2.3.4", or none.
+proc ipv6(host: String): [Int]? {
+    if length(host) > 45 or str_find(host, ":") < 0 { return none }
+    alloc gap := str_find(host, "::")
+    alloc sides := gap < 0 ? [host] : [host[:gap], host[gap + 2:]]
+    alloc halves := []
+    for i, side in sides {
+        alloc out := to_bytes([])
+        alloc parts := side == "" ? [] : split(side, ":")
+        for j, part in parts {
+            if j == length(parts) - 1 and i == length(sides) - 1 and str_find(part, ".") >= 0 {
+                alloc four := ipv4(part)
+                if four == none { return none }
+                out := out + four
+                continue
+            }
+            alloc v := 0
+            alloc b := string_bytes(lower(part))
+            if length(b) == 0 or length(b) > 4 { return none }
+            for c in b {
+                if not (c >= 48 and c <= 57 or c >= 97 and c <= 102) { return none }
+                v := v * 16 + (c < 58 ? c - 48 : c - 87)
+            }
+            append(out, v >> 8)
+            append(out, v & 255)
+        }
+        append(halves, out)
+    }
+    if gap < 0 { return length(halves[0]) == 16 ? halves[0] : none }
+    alloc zeros := 16 - length(halves[0]) - length(halves[1])
+    return zeros < 2 ? none : halves[0] + bytes_repeat(0, zeros) + halves[1]
+}
+
+# The bytes of an address of either kind, "[...]" around the second or not; none for a name.
+proc address(host: String): [Int]? {
+    if length(host) > 2 and host[0] == "[" and host[length(host) - 1] == "]" { host := host[1:length(host) - 1] }
+    return str_find(host, ":") >= 0 ? ipv6(host) : ipv4(host)
+}
+
+# An address as people write it: "10.0.0.1", "2001:db8:0:0:0:0:0:1".
+proc address_text(ip): String {
+    if length(ip) == 4 { return f"{ip[0]}.{ip[1]}.{ip[2]}.{ip[3]}" }
+    return list_join([hex(ip[2 * i] << 8 | ip[2 * i + 1]) for i in 0..length(ip) // 2], ":")
+}
+
+# Whether certificate c is for this server: a name, or a number, which has to stand among the
+# numbers of the certificate. The common name does not count, as nowhere since 2017.
+proc covers(c: Dict, host: String): Bool {
+    host := lower(host)
+    if _ends(host, ".") { host := host[:length(host) - 1] }
+    alloc ip := address(host)
+    if ip != none { return length([a for a in c.ips if a == ip]) > 0 }
+    if str_find(host, ":") >= 0 { return false }
+    for nm in c.names {
+        if name_matches(nm, host) { return true }
+    }
+    return false
+}
+
+alloc SERVERS := "1.3.6.1.5.5.7.3.1"
+alloc CLIENTS := "1.3.6.1.5.5.7.3.2"
+
+# Whether the certificate may be used for this (SERVERS or CLIENTS), or for the
+# certificates of such.
+proc is_for(c: Dict, use: String): Bool {
+    if c.eku == false {
+        return true
+    }
+    for id in c.eku {
+        if id == use or id == "2.5.29.37.0" {
+            return true
+        }
+    }
+    return false
+}
+
+# Whether the certificate has an RSA key of less than 2048 bits, which
+# no public authority has signed since 2014. 1024 bits are within reach
+# of whoever has the money.
+proc short_key(c: Dict): Bool {
+    return c.key_alg == "rsa" and (length(c.rsa_n) < 256 or (length(c.rsa_n) == 256 and c.rsa_n[0] < 0x80))
+}
+
+# --- limits to certain names
+
+# Whether text is written the way names of servers are, perhaps with a
+# star in front. What is not could mean different things to different
+# readers.
+proc is_dns_name(text: String): Bool {
+    if _begins(text, "*.") {
+        text := text[2:]
+    }
+    for label in split(text, ".") {
+        if label == "" {
+            return false
+        }
+        for ch in label {
+            if not ((ch >= "a" and ch <= "z") or (ch >= "0" and ch <= "9") or ch == "-" or ch == "_") {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+# Whether the name of a server lies in the tree of names under `top`:
+# "b.org" holds itself and "a.b.org", ".b.org" only the second.
+proc dns_within(name: String, top: String): Bool {
+    if top == "" or name == top {
+        return true
+    }
+    if _begins(top, ".") {
+        return _ends(name, top)
+    }
+    return _ends(name, "." + top)
+}
+
+# Whether an address lies in a network, given as address and mask.
+proc ip_within(ip, net): Bool {
+    alloc n := length(ip)
+    if length(net) != 2 * n {
+        return false
+    }
+    alloc i := 0
+    loop i < n {
+        if (ip[i] & net[n + i]) != (net[i] & net[n + i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+# One value in a name, so that it can be compared: how it is stored,
+# capitals and extra spaces make no difference. An error for what is not
+# text, so that nothing passes for different that is only written so.
+proc _plain_value(b, t: [Int]): String {
+    alloc kind := t[0]
+    alloc text := ""
+    if kind == 0x0C or kind == 0x12 or kind == 0x13 or kind == 0x16 or kind == 0x1A {
+        # UTF-8, digits, and three kinds of ASCII
+        text := bytes_to_string(b[t[1]:t[2]])
+    } else {
+        # one byte for a character (T.61, read as Latin-1), two or four
+        alloc wide := 0
+        if kind == 0x14 {
+            wide := 1
+        } elif kind == 0x1E {
+            wide := 2
+        } elif kind == 0x1C {
+            wide := 4
+        } else {
+            raise("ValueError", "not a text")
+        }
+        alloc cps := []
+        alloc p := t[1]
+        loop p + wide <= t[2] {
+            append(cps, der.small(b, p, p + wide))
+            p += wide
+        }
+        text := list_join([chr(n) for n in cps], "")
+    }
+    return list_join([w for w in split(_spaces(lower(text)), " ") if w != ""], " ")
+}
+
+# Whether the name (of a person or an organisation, in DER) begins
+# with all the parts of `top`.
+proc directory_within(name, top): Bool {
+    alloc nt := der.tlv(name, 0, length(name))
+    alloc tt := der.tlv(top, 0, length(top))
+    alloc ns := der.elements(name, nt[1], nt[2])
+    alloc ts := der.elements(top, tt[1], tt[2])
+    if length(ns) < length(ts) {
+        return false
+    }
+    alloc i := 0
+    loop i < length(ts) {
+        alloc a := der.elements(name, ns[i][1], ns[i][2])
+        alloc b := der.elements(top, ts[i][1], ts[i][2])
+        if length(a) != length(b) {
+            return false
+        }
+        alloc j := 0
+        loop j < length(a) {
+            alloc av := der.elements(name, a[j][1], a[j][2])
+            alloc bv := der.elements(top, b[j][1], b[j][2])
+            if name[av[0][1]:av[0][2]] != top[bv[0][1]:bv[0][2]] or _plain_value(name, av[1]) != _plain_value(top, bv[1]) {
+                return false
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+proc within(kind: Int, name, top): Bool {
+    if kind == 0x82 {
+        return dns_within(name, top)
+    }
+    if kind == 0x87 {
+        return ip_within(name, top)
+    }
+    return directory_within(name, top)
+}
+
+# Whether the pattern "*.b.org" also stands for the one name `top`,
+# as it does for "a.b.org" and does not for "a.a.b.org".
+proc star_covers(pattern: String, top: String): Bool {
+    if not _begins(pattern, "*.") or not _ends(top, pattern[1:]) {
+        return false
+    }
+    alloc label := top[:length(top) - length(pattern) + 1]
+    return label != "" and str_find(label, ".") < 0
+}
