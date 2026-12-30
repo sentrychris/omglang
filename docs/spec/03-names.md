@@ -142,6 +142,7 @@ emit f(false)                   # UndefinedIdentError
 
 **[names.builtin]** The names of [built-in functions](12-builtins.md) can be declared like others. Where one is, it means what was declared, whether it is read
 or called. In the text of a proc before a variable of its own is declared, and at the top level before one of the file is, it means the function.
+`raise`, `panic` and `traceback` are such names too, and no words of the language.
 
 ```omg
 ;;;omg
