@@ -34,6 +34,8 @@ esac
 # Programs with windows speak the language of whoever starts them; the
 # tests read English.
 export OMG_LANGUAGE=en
+# And they do not depend on the scale that is set for the screen here.
+export OMG_SCREEN_SCALE=1
 
 # Per-suite tempdir. Cleaned up by the runner; tests just write into it.
 TMPDIR_TEST="${TMPDIR_TEST:-/tmp/omg-tests-$$}"

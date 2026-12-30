@@ -142,25 +142,6 @@ picture of the new size whenever a `"resize"` comes. While a button is
 held, the pointer is followed outside the window as well, so a drag
 that leaves the window still ends with its `"up"`.
 
-<a id="sharp-on-every-screen"></a>**Sharp on every screen.** The screens of many notebooks have more pixels than are
-needed to read, and the system is set to 125, 150 or 200 %. There Windows and macOS enlarge the windows of a program
-that says nothing about it: they have the right size, but one pixel of the picture is several of the screen, and letters
-look blurred or coarse. A program that wants all the pixels says so, and draws that many times larger:
-
-```omg
-alloc scale := window_scale()
-alloc win := window_open("Sharp", int(400 * scale), int(300 * scale), {sharp: true})
-```
-
-Everything about such a window is in the pixels of the screen: its size, the places of the pointer, and the picture, which
-is not enlarged when it is as large as the window. When the user moves it to another screen or changes the setting,
-`window_poll` tells `["scale", s]`. The window keeps the size that it has for the eye, so
-mostly a `["resize", width, height]` comes right after it, and that is when to draw the picture again. `std/ui` does all of this by itself.
-
-On Linux `window_scale` is what the desktop tells its programs (`Xft.dpi`, a setting that all desktops write), and nothing
-is enlarged there, also not a window without `sharp`. Windows before Windows 10 1607 cannot do it for one window
-alone: `window_scale` is 1.0 there and all windows are enlarged.
-
 **The clipboard.** `clipboard_set` puts a text where the system's
 paste finds it, and `clipboard_get` returns what another program (or
 this one) copied. On Linux the text stays with the program that copied
@@ -211,6 +192,27 @@ was started by a service or over ssh, and nobody is at the screen).
 On a Mac the Command key counts as Ctrl, and Ctrl with a click is the right button, as
 people expect of it there. On a Retina screen each pixel of a picture is four small ones, unless the window is
 [sharp](#sharp-on-every-screen).
+
+### Sharp on every screen
+
+The screens of many notebooks have more pixels than are
+needed to read, and the system is set to 125, 150 or 200 %. There Windows and macOS enlarge the windows of a program
+that says nothing about it: they have the right size, but one pixel of the picture is several of the screen, and letters
+look blurred or coarse. A program that wants all the pixels says so, and draws that many times larger:
+
+```omg
+alloc scale := window_scale()
+alloc win := window_open("Sharp", int(400 * scale), int(300 * scale), {sharp: true})
+```
+
+Everything about such a window is in the pixels of the screen: its size, the places of the pointer, and the picture, which
+is not enlarged when it is as large as the window. When the user moves it to another screen or changes the setting,
+`window_poll` tells `["scale", s]`. The window keeps the size that it has for the eye, so
+mostly a `["resize", width, height]` comes right after it, and that is when to draw the picture again. `std/ui` does all of this by itself.
+
+On Linux `window_scale` is what the desktop tells its programs (`Xft.dpi`, a setting that all desktops write), and nothing
+is enlarged there, also not a window without `sharp`. Windows before Windows 10 1607 cannot do it for one window
+alone: `window_scale` is 1.0 there and all windows are enlarged.
 
 ## How the window gets on the screen
 
