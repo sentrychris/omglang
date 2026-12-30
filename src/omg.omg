@@ -11,7 +11,7 @@
 #   omg --profile <file> [args...]     Run, and say where the time went
 #   omg --cover <file> [args...]       Run, and say which statements never ran
 #   omg -e | --eval <code> [args...]   Evaluate an inline OMG snippet
-#   omg --fmt [--check] <file.omg>...  Format OMG source files
+#   omg --fmt [--check] <file.omg | folder>...  Format OMG source files
 #   omg --test [--only TEXT] [--all] [path...]   Run the tests in *_test.omg files
 #   omg --compile <in.omg> <out.omgb>  Compile to bytecode (no run)
 #   omg --check <file.omg>             Static-check without running
@@ -44,9 +44,12 @@
 
 import "compiler.omg" as cc
 import "diagnostics.omg" as dg
+import "doc.omg" as doc
 import "flow.omg" as flow
+import "outdated.omg" as outdated
 import "vm.omg" as vm
 import "bytecode.omg" as bc
+import "format.omg" as format
 import "profile.omg" as prof
 import "cover.omg" as cover
 import "backends/needed.omg" as needed
@@ -59,7 +62,7 @@ import "backends/native-x64.omg" as nx
 # Human-facing version string, printed by --version and the REPL
 # banner. (The frozen Rust runtime has its own copy in rust/Cargo.toml,
 # which stays at the version it was frozen at.)
-alloc VERSION := "0.3.0"
+alloc VERSION := "0.3.1"
 
 # Where somebody reads on who has nothing but the program.
 alloc GUIDE := "https://github.com/sentrychris/omglang/tree/main/docs/guide"
@@ -118,6 +121,16 @@ proc strip_omg(path: String): String {
     }
     return path
 }
+
+# What a program on the VM does while one of its tasks waits: src/vm.omg does not name these builtins itself.
+# (`co_ready` by a text: a binary from before it builds this file.)
+vm.vm_use_tasks({
+    make: proc(work, owner) { return co_make(work, owner) },
+    run: proc(co) { return co_run(co) },
+    fail: proc(co, err) { return co_fail(co, err) },
+    value: proc(co) { return co_value(co) },
+    ready: proc(ms) { return call_builtin("co_ready", [ms]) }
+})
 
 # Drop args[0..keep] and return the remaining tail.
 proc args_tail(keep: Int): [String] {
@@ -261,17 +274,46 @@ proc write_out(path: String, mode: String, what: String | [Int]) {
     or_say("write", path, step)
 }
 
+# Where a path leads that may be a link, or a link to one.
+proc behind_links(path: String): String {
+    for _ in 0..40 {
+        alloc there := file_info(path)
+        if there == none or there.kind != "link" { return path }
+        alloc to := link_target(path)
+        path := to[:1] == "/" or on_windows() and to[1:2] == ":" ? to : folder_of(path) + to
+    }
+    return path
+}
+
+# "a/b/" of "a/b/c", "" of "c".
+proc folder_of(path: String): String {
+    alloc cut := length(path)
+    loop cut > 0 and path[cut - 1] != "/" and (path[cut - 1] != "\\" or not on_windows()) { cut := cut - 1 }
+    return path[:cut]
+}
+
+# What is made must not go over the program that it is made of.
+proc not_over_source(command: String, source: String, path: String) {
+    alloc there := file_info(path, true)
+    if there == none { return none }
+    alloc from := file_info(source, true)
+    if from == none { return none }
+    alloc same := from.inode != 0 and from.inode == there.inode and from.dev == there.dev
+    if same or absolute_normalised(source) == absolute_normalised(path) {
+        exit_with_error(f"omg {command}: '{path}' is the program itself, so the result needs another name")
+    }
+}
+
 # The same for a program, which may be running: the new one is written beside it and then
 # takes its name. So who starts it meanwhile gets the old one or the new one and never a
-# half, and the old one stays when the disk is full. What a link leads to, a device, and a
-# file in a folder where we may not make one are written themselves.
-proc write_program(path: String, what: List) {
+# half, and the old one stays when the disk is full. For a link that is what it leads to. A
+# device, and a file in a folder where we may not make one, are written themselves.
+proc write_program(name: String, what: List) {
+    alloc path := behind_links(name)
     alloc there := file_info(path)
     alloc new := path
     if there == none or there.kind == "file" {
-        alloc cut := length(path)
-        loop cut > 0 and path[cut - 1] != "/" and (path[cut - 1] != "\\" or not on_windows()) { cut := cut - 1 }
-        new := f"{path[:cut]}.omg-{getpid()}.new"
+        new := f"{folder_of(path)}.omg-{getpid()}.new"
         try { file_close(file_open(new, "xb")) } except err { new := path }
     }
     proc step() {
@@ -283,7 +325,7 @@ proc write_program(path: String, what: List) {
             try { file_write(h, what) } finally { file_close(h) }
             # rwxr-xr-x, for both systems: Wine and WSL want it on an .exe as
             # well. Nothing to do when the file is written on Windows.
-            try { chmod(new, 493) } except err { }
+            if there == none or there.kind == "file" { try { chmod(new, 493) } except err { } }
             if new != path { file_rename(new, path) }
         } except err {
             if new != path { try { file_remove(new) } except again { } }
@@ -470,6 +512,15 @@ proc in_name(c: String): Bool {
     return c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c == "_"
 }
 
+# A line to the error output, for whoever sits there. Nothing depends on it.
+proc say_aside(text: String) {
+    try {
+        alloc out := file_open("/dev/stderr", "a")
+        file_write(out, text + "\n")
+        file_close(out)
+    } except _: FileError { }
+}
+
 # Compile OMG source text in-process and run it. `file_label` is used for
 # tracebacks, `module_file`, and `args[0]`; `forward_args` becomes the
 # hosted program's `args[1..]`.
@@ -482,6 +533,7 @@ proc run_source_text(src: String, file_label: String, forward_args: [String]) {
     if cover_to != "" {
         cover.write_points(cover_to, [[file, cc.line_in(place), cc.column_in(place)] for [file, place] in cc.covered_points()])
     }
+    if cc.cc_only_a_main() { say_aside("omg: main() does not start by itself: call it below, in a line of its own") }
     alloc parsed := bc.from_compiler(compiled)
     no_raw_mode(parsed, file_label)
     if use_vm == false {
@@ -556,6 +608,8 @@ proc check_only(in_path: String) {
         return length(diags) > 0 ? diags : flow.check_all(cc.checked_units())
     }
     alloc diags := compile_guarded(step, in_path, none)
+    # No mistakes, so they go where a program writes, and the exit code is that of the rest.
+    for line in outdated.notes(absolute_normalised(in_path)) { emit line }
     if length(diags) > 0 {
         alloc out := ""
         alloc i := 0
@@ -806,11 +860,8 @@ proc default_target(): String {
 # source in some files, compiled here as one unit each time: that takes about
 # a tenth of a second and leaves no second copy to fall out of date.
 proc machine_runtime(target: String): List {
-    alloc parts := ["core", "float", "builtins", "coroutines", starts_with(target, "windows-") ? "windows" : "linux"]
-    if ends_with(target, "-arm64") { append(parts, "elementary") }
-    if target == "macos-arm64" or target == "macos-x64" { append(parts, "macos") }
     alloc text := ""
-    for part in parts {
+    for part in nx.runtime_parts(target) {
         text := text + read_runtime("x64/" + part + ".omg")
     }
     alloc name := "<runtime for " + target + ">"
@@ -1072,7 +1123,7 @@ proc disasm_escape(s: String): String {
 
 # Format a single ["TAG", payload] instruction in the same shape Rust's
 # auto-derived Debug for the `Instr` enum produces.
-proc disasm_instr(instr: List): String {
+proc disasm_instr(instr: List, funcs: {List}): String {
     alloc tag := instr[0]
     alloc arg := instr[1]
     alloc op := disasm_op_name(tag)
@@ -1101,6 +1152,12 @@ proc disasm_instr(instr: List): String {
     if tag == "STORE_ATTR"  { is_str_op := true }
     if is_str_op {
         return op + "(\"" + disasm_escape(arg) + "\")"
+    }
+    # A call with names has their number above the number of the arguments (docs/adr/0086).
+    if (tag == "CALL_VALUE" and arg > 65535) or (tag == "CALL_METHOD" and arg[1] > 65535) {
+        alloc said: Int := tag == "CALL_VALUE" ? arg : arg[1]
+        alloc names := (funcs["__omg_names_" + (said >> 16)] ?? [[]])[0]
+        return op + "(" + (tag == "CALL_VALUE" ? "" : "\"" + disasm_escape(arg[0]) + "\", ") + (said & 65535) + ", \"" + list_join(names, ", ") + "\")"
     }
     if tag == "BUILTIN" or tag == "CALL_METHOD" or tag == "EXPECT" {
         # arg is [name, argc]; format as `CallBuiltin("name", argc)`.
@@ -1204,7 +1261,7 @@ proc disasm(file: String) {
         loop length(pc) < 4 {
             pc := "0" + pc
         }
-        emit pc + "  " + disasm_instr(code[c])
+        emit pc + "  " + disasm_instr(code[c], funcs)
         c := c + 1
     }
 }
@@ -1275,47 +1332,10 @@ proc repl_is_value(source: String): List {
     }
 }
 
-# A value as it is written in a program, so that "1" and 1 can be told apart. Lists that
-# hold themselves end at a depth that nobody reads.
-proc repl_shown(value, depth: Int): String {
-    alloc kind := type_of(value)
-    if kind == 0 { return "none" }
-    if kind == 4 { return repl_quoted(value) }
-    if kind != 5 and kind != 6 { return "" + value }
-    if kind == 6 and has_key(value, "__new__") { return "<class " + value.__name__ + ">" }
-    if depth > 8 { return "..." }
-    if kind == 6 and has_key(value, "__class__") {
-        return value.__class__.__name__ + " " + repl_shown({k: v for k, v in value if k != "__class__"}, depth)
-    }
-    if kind == 5 { return "[" + list_join([repl_shown(v, depth + 1) for v in value], ", ") + "]" }
-    return "{" + list_join([(repl_is_name(k) ? k : repl_quoted(k)) + ": " + repl_shown(v, depth + 1) for k, v in value], ", ") + "}"
-}
-
-# Is it an object whose class says what it is as a text?
-proc repl_says_itself(value): Bool {
-    return type_of(value) == 6 and has_key(value, "__class__") and type_of(value.__class__) == 6 and
-        has_key(value.__class__, "__methods__") and has_key(value.__class__.__methods__, "__str__")
-}
-
 proc repl_is_name(text: String): Bool {
     if text == "" or text[0] in "0123456789" { return false }
     for c in text { if not (c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c == "_") { return false } }
     return true
-}
-
-proc repl_quoted(text: String): String {
-    alloc out := []
-    for c in text {
-        match c {
-            case "\"" { append(out, "\\\"") }
-            case "\\" { append(out, "\\\\") }
-            case "\n" { append(out, "\\n") }
-            case "\t" { append(out, "\\t") }
-            case "\r" { append(out, "\\r") }
-            else { append(out, c < " " or c == "\x7f" ? "\\x" + (ascii(c) < 16 ? "0" : "") + hex(ascii(c)) : c) }
-        }
-    }
-    return "\"" + list_join(out, "") + "\""
 }
 
 # What stands before an expression to make a statement of it.
@@ -1380,10 +1400,12 @@ proc repl_compile_and_run(source: String, can_go_on: Bool): Bool {
         vm.vm_clear_pending_error()
     } elif is_value {
         alloc value := vm.vm_global("__value")
-        if repl_says_itself(value) {
-            repl_compile_and_run("emit __value", false)
+        if type_of(value) == 4 {
+            # As it is shown inside of a list: in quotes.
+            emit ("" + [value])[1:-1]
         } elif value != none {
-            emit repl_shown(value, 0)
+            # By the program: its classes may say what their objects are as a text.
+            repl_compile_and_run("emit __value", false)
         }
         vm.vm_take_global("__value")
     }
@@ -1422,11 +1444,21 @@ proc repl_help(at_terminal: Bool) {
     emit "  alloc name := \"Ada\"          `name` is there from now on"
     emit "  import \"std/str\" as str      a module of the library"
     emit "  for i in 0..3 {              goes on until the bracket is closed"
+    emit "`help length`, `help for`, `help list` and `help list.sort` say more about one thing."
     if at_terminal {
         emit "The arrow up brings back the line before, Tab completes a name, and Ctrl-C"
         emit "forgets what was begun."
     }
     emit "`exit` leaves. The guide is at " + GUIDE
+}
+
+# The name in `help NAME`, `help(NAME)` or `? NAME`, or none if this is a line to run.
+proc repl_asked(line: String): String? {
+    alloc rest := line[:1] == "?" ? line[1:] : line[:5] == "help " or line[:5] == "help(" ? line[4:] : ""
+    loop rest[:1] == " " { rest := rest[1:] }
+    if rest[:1] == "(" and rest[-1] == ")" { rest := rest[1:-1] }
+    if length(rest) > 1 and rest[0] == "\"" and rest[-1] == "\"" { rest := rest[1:-1] }
+    return rest == "" or line[0] == "h" and "help" in vm.vm_global_names() ? none : rest
 }
 
 proc run_repl() {
@@ -1472,436 +1504,95 @@ proc run_repl() {
             repl_help(at_terminal)
             continue
         }
+        alloc asked := multiline ? none : repl_asked(trimmed)
+        if asked != none {
+            alloc [_, text] := doc.about(doc.split(asked, " "), "help ")
+            emit text
+            continue
+        }
         buffer := buffer + line + "\n"
         multiline := not repl_input_complete(buffer, trimmed == "") or not repl_compile_and_run(buffer, trimmed != "")
         if not multiline { buffer := "" }
     }
 }
 
-# === --fmt (deterministic source formatter) ==============================
+# === --fmt (one way to write a program) ==================================
 #
-# Formats OMG source with 4-space indentation, LF line endings, no
-# trailing spaces outside multi-line string literals, and a single
-# trailing newline. Lexes strings, nested f-strings (`f"...{...}..."`),
-# `#` line comments, and `/* ... */` block comments on raw UTF-8 bytes so
-# formatting is linear-time, semantically lossless, and 100% idempotent.
+# The formatter is src/format.omg (ADR 104). Here is what the command does
+# with files: a file is only written when it is a program and stays the same one.
 
-alloc FMT_STR   := 0
-alloc FMT_FSTR  := 1
-alloc FMT_FEXPR := 2
-
-proc fmt_is_alnum(c: Int): Bool {
-    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95
+# What `text` looks like in the one style. A syntax error ends in `fails`, which
+# gets what there is to say about it, and the outcome is then none.
+proc fmt_text(text: String, name: String, fails: Proc): String? {
+    alloc failure := ""
+    cc.compile_reset()
+    cc.leave_names_open()
+    try { cc.parse_program(name, cc.tokenize(text, name)) } except err { failure := "" + err }
+    if failure != "" {
+        alloc clean := compile_diagnostic(failure)
+        fails(clean == false ? failure : dg.explain(clean, name, text))
+        return none
+    }
+    alloc out := format.formatted(string_bytes(text), "    ")
+    if out == none or not format.same_program(text, out) {
+        fails(f"omg --fmt: '{name}' would not be the same program any more, so it stays as it is. That is a mistake in omg, please report it")
+        return none
+    }
+    return out
 }
 
-proc fmt_is_space(c: Int): Bool {
-    return c == 32 or c == 9
-}
-
-proc fmt_is_hex(c: Int): Bool {
-    return (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
-}
-
-proc fmt_indent_spaces(level: Int): String {
-    if level <= 0 {
-        return ""
+# The programs in a folder and in the folders in it.
+proc fmt_files_in(dir: String, out: [String]) {
+    for name in disasm_sort_names(or_say("read", dir, proc() { return read_dir(dir) })) {
+        alloc full := test_join_path(dir, name)
+        if is_dir(full) {
+            if not test_skip_dir(name) { fmt_files_in(full, out) }
+        } elif ends_with(name, ".omg") { append(out, full) }
     }
-    return list_join(list_repeat("    ", level), "")
-}
-
-# True if `open_stack` already has an unclosed delimiter from `line_no`
-# that contributed +1 indent level (so `freeze({` indents by 1 level, not 2).
-proc fmt_has_line_indent(open_stack: List, line_no: Int): Bool {
-    alloc k := length(open_stack) - 1
-    loop k >= 0 {
-        alloc entry := open_stack[k]
-        if entry[1] != line_no {
-            return false
-        }
-        if entry[2] == 1 {
-            return true
-        }
-        k := k - 1
-    }
-    return false
-}
-
-# Pop a matching delimiter from `open_stack` and return its indent delta.
-proc fmt_pop_closer(open_stack: List, close_byte: Int): Int {
-    alloc n := length(open_stack)
-    if n == 0 {
-        return 0
-    }
-    if open_stack[n - 1][0] == close_byte {
-        alloc top := list_pop(open_stack)
-        return top[2]
-    }
-    return 0
-}
-
-# The lines that carry on the expression of a line above, which ends with an
-# operator, and the comments before them: {number: true}. A text that cannot
-# be read has none.
-proc fmt_carried_lines(src): Dict {
-    alloc tokens := []
-    try {
-        tokens := cc.tokenize(src, "")
-    } except err {
-        return {}
-    }
-    alloc carried := {}
-    alloc before := ""
-    alloc line := 1
-    for t in tokens {
-        if t[0] != "NL" {
-            if cc.carries_on(before) {
-                for n in line + 1..cc.line_in(t[2]) + 1 { carried["" + n] := true }
-            }
-            before := t[0]
-            line := cc.line_in(t[2])
-        }
-    }
-    return carried
-}
-
-# How many characters there are in these bytes.
-proc fmt_width(raw, from: Int, to: Int): Int {
-    alloc count := 0
-    for i in from..to { if (raw[i] & 0xC0) != 0x80 { count += 1 } }
-    return count
-}
-
-proc fmt_source(src): String {
-    alloc raw := string_bytes(src)
-    alloc n := length(raw)
-    if n == 0 {
-        return ""
-    }
-
-    # Split raw bytes into [lo, hi) line slices, stripping trailing `\r`.
-    alloc lines := []
-    alloc pos := 0
-    loop pos < n {
-        alloc start := pos
-        loop pos < n and raw[pos] != 10 {
-            pos := pos + 1
-        }
-        alloc end := pos
-        if end > start and raw[end - 1] == 13 {
-            end := end - 1
-        }
-        append(lines, [start, end])
-        if pos < n {
-            pos := pos + 1
-        }
-    }
-
-    alloc open_stack := []
-    alloc str_stack := []
-    alloc fexpr_depths := []
-    alloc in_block_comment := false
-    alloc indent := 0
-    alloc out_lines := []
-    alloc carried := fmt_carried_lines(src)
-    alloc statement_indent := 0          # where the statement began that is carried on
-    alloc note_was := -1                 # a comment behind code: the column where it
-    alloc note_is := 0                   # began, and where it does now
-
-    alloc line_no := 0
-    alloc nl := length(lines)
-    loop line_no < nl {
-        alloc span := lines[line_no]
-        alloc lo := span[0]
-        alloc hi := span[1]
-
-        alloc started_in_str := length(str_stack) > 0
-        alloc started_in_bcomment := in_block_comment
-        alloc indent_before := indent
-
-        alloc trim_lo := lo
-        loop trim_lo < hi and fmt_is_space(raw[trim_lo]) {
-            trim_lo := trim_lo + 1
-        }
-        alloc rtrim_hi := hi
-        loop rtrim_hi > lo and fmt_is_space(raw[rtrim_hi - 1]) {
-            rtrim_hi := rtrim_hi - 1
-        }
-
-        if started_in_str == false and started_in_bcomment == false and trim_lo == hi {
-            append(out_lines, "")
-            note_was := -1
-            line_no := line_no + 1
-            continue
-        }
-
-        alloc comment := -1
-        alloc leading_dedent := 0
-        alloc in_leading := started_in_str == false and started_in_bcomment == false
-        alloc i := lo
-        if in_leading {
-            i := trim_lo
-        }
-
-        loop i < hi {
-            if in_block_comment {
-                in_leading := false
-                if i + 1 < hi and raw[i] == 42 and raw[i + 1] == 47 {
-                    in_block_comment := false
-                    i := i + 2
-                } else {
-                    i := i + 1
-                }
-            } elif length(str_stack) > 0 {
-                in_leading := false
-                alloc st := str_stack[length(str_stack) - 1]
-                if st == FMT_STR {
-                    if raw[i] == 92 {
-                        i := i + 2
-                    } elif raw[i] == 34 {
-                        list_pop(str_stack)
-                        i := i + 1
-                    } else {
-                        i := i + 1
-                    }
-                } elif st == FMT_FSTR {
-                    if raw[i] == 92 {
-                        if i + 2 < hi and raw[i + 1] == 117 and raw[i + 2] == 123 {
-                            i := i + 3
-                            loop i < hi and fmt_is_hex(raw[i]) {
-                                i := i + 1
-                            }
-                            if i < hi and raw[i] == 125 {
-                                i := i + 1
-                            }
-                        } else {
-                            i := i + 2
-                        }
-                    } elif raw[i] == 123 {
-                        if i + 1 < hi and raw[i + 1] == 123 {
-                            i := i + 2
-                        } else {
-                            append(str_stack, FMT_FEXPR)
-                            append(fexpr_depths, [0, 0, 0])
-                            i := i + 1
-                        }
-                    } elif raw[i] == 125 {
-                        if i + 1 < hi and raw[i + 1] == 125 {
-                            i := i + 2
-                        } else {
-                            i := i + 1
-                        }
-                    } elif raw[i] == 34 {
-                        list_pop(str_stack)
-                        i := i + 1
-                    } else {
-                        i := i + 1
-                    }
-                } else {
-                    # FMT_FEXPR: expression inside `{...}` of an f-string.
-                    alloc ch := raw[i]
-                    alloc fd := fexpr_depths[length(fexpr_depths) - 1]
-                    if ch == 35 {
-                        i := hi
-                    } elif ch == 47 and i + 1 < hi and raw[i + 1] == 42 {
-                        in_block_comment := true
-                        i := i + 2
-                    } elif ch == 102 and i + 1 < hi and raw[i + 1] == 34 and (i == lo or fmt_is_alnum(raw[i - 1]) == false) {
-                        append(str_stack, FMT_FSTR)
-                        i := i + 2
-                    } elif ch == 34 {
-                        append(str_stack, FMT_STR)
-                        i := i + 1
-                    } elif ch == 123 {
-                        fd[0] := fd[0] + 1
-                        i := i + 1
-                    } elif ch == 125 {
-                        if fd[0] == 0 and fd[1] == 0 and fd[2] == 0 {
-                            list_pop(str_stack)
-                            list_pop(fexpr_depths)
-                        } elif fd[0] > 0 {
-                            fd[0] := fd[0] - 1
-                        }
-                        i := i + 1
-                    } elif ch == 40 {
-                        fd[1] := fd[1] + 1
-                        i := i + 1
-                    } elif ch == 41 {
-                        if fd[1] > 0 {
-                            fd[1] := fd[1] - 1
-                        }
-                        i := i + 1
-                    } elif ch == 91 {
-                        fd[2] := fd[2] + 1
-                        i := i + 1
-                    } elif ch == 93 {
-                        if fd[2] > 0 {
-                            fd[2] := fd[2] - 1
-                        }
-                        i := i + 1
-                    } else {
-                        i := i + 1
-                    }
-                }
-            } else {
-                alloc ch := raw[i]
-                if ch == 35 {
-                    in_leading := false
-                    comment := i
-                    i := hi
-                } elif ch == 47 and i + 1 < hi and raw[i + 1] == 42 {
-                    in_leading := false
-                    in_block_comment := true
-                    i := i + 2
-                } elif ch == 102 and i + 1 < hi and raw[i + 1] == 34 and (i == lo or fmt_is_alnum(raw[i - 1]) == false) {
-                    in_leading := false
-                    append(str_stack, FMT_FSTR)
-                    i := i + 2
-                } elif ch == 34 {
-                    in_leading := false
-                    append(str_stack, FMT_STR)
-                    i := i + 1
-                } elif ch == 123 or ch == 40 or ch == 91 {
-                    in_leading := false
-                    alloc closer := 125
-                    if ch == 40 {
-                        closer := 41
-                    } elif ch == 91 {
-                        closer := 93
-                    }
-                    alloc delta := 1
-                    if fmt_has_line_indent(open_stack, line_no) {
-                        delta := 0
-                    }
-                    append(open_stack, [closer, line_no, delta])
-                    indent := indent + delta
-                    i := i + 1
-                } elif ch == 125 or ch == 41 or ch == 93 {
-                    alloc popped := fmt_pop_closer(open_stack, ch)
-                    indent := indent - popped
-                    if indent < 0 {
-                        indent := 0
-                    }
-                    if in_leading {
-                        leading_dedent := leading_dedent + popped
-                    }
-                    i := i + 1
-                } elif fmt_is_space(ch) {
-                    i := i + 1
-                } else {
-                    in_leading := false
-                    i := i + 1
-                }
-            }
-        }
-
-        alloc ended_in_str_lit := false
-        if length(str_stack) > 0 {
-            if str_stack[length(str_stack) - 1] != FMT_FEXPR {
-                ended_in_str_lit := true
-            }
-        }
-
-        alloc end_pos := rtrim_hi
-        if ended_in_str_lit {
-            end_pos := hi
-        }
-
-        if started_in_str or started_in_bcomment {
-            append(out_lines, bytes_to_string(raw[lo:end_pos]))
-            note_was := -1
-        } else {
-            alloc line_indent := indent_before - leading_dedent
-            if line_indent < 0 {
-                line_indent := 0
-            }
-            if not has_key(carried, "" + (line_no + 1)) {
-                statement_indent := line_indent
-            } elif indent_before == statement_indent {
-                line_indent += 1             # no bracket indents it already
-            }
-            if end_pos < trim_lo {
-                end_pos := trim_lo
-            }
-            alloc before := fmt_indent_spaces(line_indent)
-            if comment == trim_lo and fmt_width(raw, lo, trim_lo) == note_was {
-                # It goes on with the comment behind the code above.
-                before := list_join(list_repeat(" ", note_is), "")
-            } elif comment > trim_lo {
-                note_was := fmt_width(raw, lo, comment)
-                note_is := 4 * line_indent + fmt_width(raw, trim_lo, comment)
-            } else {
-                note_was := -1
-            }
-            append(out_lines, before + bytes_to_string(raw[trim_lo:end_pos]))
-        }
-
-        line_no := line_no + 1
-    }
-
-    # Trim trailing blank lines outside unclosed strings so output ends
-    # with a single `\n`.
-    if length(str_stack) == 0 {
-        loop length(out_lines) > 0 and out_lines[length(out_lines) - 1] == "" {
-            list_pop(out_lines)
-        }
-    }
-    if length(out_lines) == 0 {
-        return ""
-    }
-    return list_join(out_lines, "\n") + "\n"
 }
 
 proc fmt_files(argv: [String]) {
+    alloc usage_text := "usage: omg --fmt [--check] <file.omg | folder>...\n       omg --fmt -            # from stdin to stdout"
     alloc check_mode := false
+    alloc names := []
+    for a in argv {
+        if a == "--check" { check_mode := true }
+        elif starts_with(a, "--") { exit_with_error("omg --fmt: unknown option '" + a + "'") }
+        else { append(names, a) }
+    }
+    if length(names) == 0 or "-" in names and length(names) > 1 { exit_with_error(usage_text) }
+    alloc failed := false
+    proc fails(why: String) {
+        failed := true
+        alloc h := file_open("/dev/stderr", "a")
+        file_write(h, why + "\n")
+        file_close(h)
+    }
+    if names[0] == "-" {
+        alloc text := stdin_read()
+        alloc out := fmt_text(text, "<stdin>", fails)
+        if check_mode and out != none and out != text {
+            emit "needs formatting: <stdin>"
+            failed := true
+        } elif not check_mode and out != none { print(out) }
+        if failed { exit(1) }
+        return none
+    }
     alloc files := []
-    alloc ai := 0
-    alloc n := length(argv)
-    loop ai < n {
-        alloc a := argv[ai]
-        if a == "--check" {
-            check_mode := true
-        } elif starts_with(a, "--") {
-            exit_with_error("omg --fmt: unknown option '" + a + "'")
+    for name in names { if is_dir(name) { fmt_files_in(name, files) } else { append(files, name) } }
+    for file in files {
+        alloc text := source_text(file)
+        alloc out := fmt_text(text, file, fails)
+        if out == none or out == text { continue }
+        if check_mode {
+            emit "needs formatting: " + file
+            failed := true
         } else {
-            append(files, a)
+            rewrite(file, out, text)
+            emit "formatted: " + file
         }
-        ai := ai + 1
     }
-    if length(files) == 0 {
-        exit_with_error("usage: omg --fmt [--check] <file.omg>...")
-    }
-    alloc needs_fmt := 0
-    alloc fi := 0
-    alloc nf := length(files)
-    loop fi < nf {
-        alloc p := files[fi]
-        if file_exists(p) == false or is_dir(p) {
-            exit_with_error("omg --fmt: cannot read '" + p + "'")
-        }
-        alloc orig := false
-        try {
-            orig := read_file(p)
-        } except err {
-            exit_with_error("omg --fmt: cannot read '" + p + "'")
-        }
-        if orig == false {
-            exit_with_error("omg --fmt: cannot read '" + p + "'")
-        }
-        alloc formatted := fmt_source(orig)
-        if formatted != orig {
-            if check_mode {
-                emit "needs formatting: " + p
-                needs_fmt := needs_fmt + 1
-            } else {
-                rewrite(p, formatted, orig)
-                emit "formatted: " + p
-            }
-        }
-        fi := fi + 1
-    }
-    if check_mode and needs_fmt > 0 {
-        exit(1)
-    }
+    if failed { exit(1) }
 }
 
 # === --cover (which statements ran) ======================================
@@ -1939,12 +1630,14 @@ proc covered_args(base: String): [String] {
 # The report. Gives the exit code: `code`, or 1 when less ran than was asked for.
 proc cover_report(code: Int, tests: Bool, show: Proc): Int {
     if length(cover.files) == 0 { return code }
-    alloc [lines, percent] := cover.report(current_dir, tests)
+    # The files are named as the compiler writes them: with "/", on Windows too.
+    alloc here := cc.path_normalize(current_dir)
+    alloc [lines, percent] := cover.report(here, tests)
     for line in lines { show(line) }
     if cover_lcov != "" {
         proc step() {
             alloc h := file_open(cover_lcov, "w")
-            file_write(h, cover.lcov(current_dir, tests))
+            file_write(h, cover.lcov(here, tests))
             file_close(h)
         }
         or_say("write", cover_lcov, step)
@@ -2091,44 +1784,89 @@ proc test_quoted(text: String): String {
 }
 
 # The program that runs the tests of a file, and leaves in `told` how many passed, failed and
-# were skipped.
-proc test_program(test_file: String, only: String, all: Bool, told: String): String {
+# were skipped, and behind that the one that runs: a test can end the program, or never end.
+# `names`: those that are tests; what the file calls itself is none.
+proc test_program(test_file: String, names: [String], all: Bool, told: String): String {
     return list_join([
         ";;;omg",
         "import \"std/test\" as test",
         "import " + test_quoted(absolute_normalised(test_file)) + " as it",
-        "alloc r := test.run(it, " + test_quoted(only) + ", " + all + ")",
-        "alloc h := file_open(" + test_quoted(told) + ", \"w\")",
-        "file_write(h, \"\" + r.passed + \" \" + r.failed + \" \" + r.skipped)",
-        "file_close(h)",
+        "proc tell(r, name) {",
+        "    alloc h := file_open(" + test_quoted(absolute_normalised(told)) + ", \"w\")",
+        "    file_write(h, \"\" + r.passed + \" \" + r.failed + \" \" + r.skipped + \" \" + name)",
+        "    file_close(h)",
+        "}",
+        "alloc r := test.run({" + list_join([name + ": it." + name for name in names], ", ") + "}, \"\", " + all + ", tell)",
+        "tell(r, \"\")",
         "if r.failed > 0 { exit(1) }",
         ""
-        ], "\n")
+    ], "\n")
 }
 
-# What the program above has left there: [passed, failed, skipped], or none.
+# What the program above has left there: [passed, failed, skipped, the test that runs or ""], or
+# none. It may be writing just now.
 proc test_counts(told: String): List? {
-    if file_exists(told) == false { return none }
-    alloc text := read_file(told)
-    file_remove(told)
+    alloc text := ""
+    try { text := read_file(told) } except err { return none }
     alloc a := str_find(text, " ")
     alloc b := str_find(text, " ", a + 1)
-    if a < 0 or b < 0 { return none }
-    return [int(text[:a]), int(text[a + 1:b]), int(text[b + 1:])]
+    alloc c := str_find(text, " ", b + 1)
+    if a < 0 or b < 0 or c < 0 { return none }
+    return [int(text[:a]), int(text[a + 1:b]), int(text[b + 1:c]), text[c + 1:]]
 }
 
-# Run a file with tests. `args_for_it`: what omg is started with for it.
-proc test_run_one(runner_cmd: Bool | List, test_file, args_for_it: [String]): Bool {
+# After so many seconds it is said which test runs.
+alloc TEST_IS_LONG := 10
+
+# Start `argv`, and give its exit code, or -1 when one test in it took more than `limit` seconds
+# (0: as long as it likes). `it` is what is said to run where the program leaves no name in `told`.
+proc test_wait(argv: [String], told: String, limit: Int, it: String): Int {
+    alloc p := none
+    try { p := process_start(argv, {}) } except err {
+        # Under node there is only the one that waits.
+        if str_find(err, "Unsupported") < 0 { raise() }
+        return subprocess(argv)
+    }
+    alloc running := none
+    alloc since := clock_ms()
+    alloc said := false
+    loop true {
+        alloc code := process_wait(p.process, 200)
+        if code != none { return code }
+        alloc now := test_counts(told)
+        if now != running {
+            running := now
+            since := clock_ms()
+            said := false
+        }
+        alloc name := now == none or now[3] == "" ? it : now[3]
+        if limit > 0 and clock_ms() - since >= limit * 1000 {
+            process_kill(p.pid, true)
+            process_wait(p.process, 5000)
+            emit "  FAIL  " + name + ": it was not done after " + limit + " s and was stopped (--timeout <seconds>)"
+            return -1
+        }
+        if said == false and clock_ms() - since >= TEST_IS_LONG * 1000 {
+            said := true
+            emit "  ....  " + name + " has been running for " + TEST_IS_LONG + " s"
+        }
+    }
+}
+
+# Run a file with tests, and give the exit code. `args_for_it`: what omg is started with for it.
+proc test_run_one(runner_cmd: Bool | List, test_file, args_for_it: [String], told: String, limit: Int): Int {
     if runner_cmd != false {
-        alloc rc := 1
         try {
-            rc := subprocess(runner_cmd + args_for_it)
+            return test_wait(runner_cmd + args_for_it, told, limit, test_file)
         } except err {
             emit err
-            return false
+            return 1
         }
-        return rc == 0
     }
+    return test_run_here(test_file, args_for_it) ? 0 : 1
+}
+
+proc test_run_here(test_file, args_for_it: [String]): Bool {
     # Where executable_path() is not known it runs in this process.
     alloc whole := length(args_for_it) == 1
     alloc src := ""
@@ -2167,15 +1905,20 @@ proc test_run_one(runner_cmd: Bool | List, test_file, args_for_it: [String]): Bo
     return true
 }
 
-# omg --test [--only TEXT] [--all] [--cover and its options] [path...]
+# omg --test [--only TEXT] [--all] [--timeout SECONDS] [--cover and its options] [path...]
 proc run_tests(given: [String]) {
     alloc covered := false
     alloc only := ""
     alloc all := false
+    alloc limit := 600
     alloc paths := []
     alloc i := 0
     loop i < length(given) {
-        if given[i] == "--all" {
+        if given[i] == "--timeout" and i + 1 < length(given) {
+            i := i + 1
+            try { limit := int(given[i]) } except err { limit := -1 }
+            if limit < 0 { exit_with_error("omg --test: --timeout takes whole seconds, or 0 for no limit, not '" + given[i] + "'") }
+        } elif given[i] == "--all" {
             all := true
         } elif given[i] == "--only" and i + 1 < length(given) {
             i := i + 1
@@ -2185,7 +1928,7 @@ proc run_tests(given: [String]) {
         } elif covered and cover_option(given, i) > 0 {
             i := i + cover_option(given, i) - 1
         } elif given[i][:2] == "--" {
-            exit_with_error("usage: omg --test [--only TEXT] [--all] [--cover [--std] [--lcov <out>] [--at-least <percent>]] [path...]")
+            exit_with_error("usage: omg --test [--only TEXT] [--all] [--timeout <seconds>] [--cover [--std] [--lcov <out>] [--at-least <percent>]] [path...]")
         } else {
             append(paths, given[i])
         }
@@ -2211,14 +1954,27 @@ proc run_tests(given: [String]) {
         alloc names := [name for name in test_names(text, f) if str_find(name, only) >= 0]
         if length(names) == 0 and str_find(f, only) < 0 { continue }
         alloc began := time_ms()
-        alloc what := length(names) == 0 ? [f] : ["-e", test_program(f, only, all, told)]
-        alloc ok := test_run_one(runner_cmd, f, covered ? covered_args(told) + what : what)
+        alloc what := length(names) == 0 ? [f] : ["-e", test_program(f, names, all, told)]
+        alloc code := test_run_one(runner_cmd, f, covered ? covered_args(told) + what : what, told, limit)
+        alloc ok := code == 0
         if covered { cover.add(told) }
         alloc ms := time_ms() - began
         if ms < 0 { ms := 0 }
         total_ms := total_ms + ms
         alloc counts := length(names) == 0 ? none : test_counts(told)
+        if file_exists(told) { file_remove(told) }
         alloc many := ""
+        if counts != none and counts[3] != "" {
+            # The program is not there any more, and this test had not come to its end.
+            ok := false
+            if code >= 0 { emit "  FAIL  " + counts[3] + ": it ended the program, with exit code " + code }
+            counts[1] := counts[1] + 1
+            alloc left := length(names) - counts[0] - counts[1] - counts[2]
+            if left > 0 { emit "        " + left + (left == 1 ? " test" : " tests") + " after it did not run" }
+        } elif counts == none and length(names) > 0 and ok {
+            ok := false
+            emit "  FAIL  " + f + ": the program ended with exit code 0 before its tests began"
+        }
         if counts != none {
             many := counts[0] + counts[1] + counts[2]
             many := "" + many + (many == 1 ? " test, " : " tests, ")
@@ -2257,10 +2013,13 @@ proc usage() {
     emit "      [--at-least <percent>]          fail when less of the program ran"
     emit "      [--std]                         tell of the standard library too"
     emit "  omg -e | --eval <code> [args...]    Evaluate an inline OMG snippet"
-    emit "  omg --fmt [--check] <file.omg>...   Format OMG source files"
+    emit "  omg --fmt [--check] <file | dir>... Format OMG source files (- is stdin)"
+    emit "  omg --doc [<name>]                  Say what something does: length, for, list,"
+    emit "                                      list.sort_on, or a file and what is in it"
     emit "  omg --test [path...]                Run the tests in *_test.omg files: procs whose"
     emit "      [--only <text>] [--all]         names begin with test_. Only those with this text"
     emit "                                      in their names; say what passed too"
+    emit "      [--timeout <seconds>]           stop a test that takes longer (600; 0 for never)"
     emit "      [--cover]                       and say which statements no test ran. The"
     emit "                                      options of --cover may follow"
     emit "  omg --compile <in.omg> <out.omgb>   Compile to bytecode (no run)"
@@ -2295,9 +2054,10 @@ proc usage() {
 alloc OTHER_COMMANDS := {
     help: "--help", version: "--version", eval: "-e", build: "--build", compile: "--compile", test: "--test",
     check: "--check", fmt: "--fmt", format: "--fmt", profile: "--profile", cover: "--cover", coverage: "--cover", disasm: "--disasm",
+    doc: "--doc", docs: "--doc", man: "--doc",
     "-c": "-e", "-V": "--version", "-?": "--help", "-help": "--help", "-version": "--version", "/?": "--help"
 }
-alloc OPTIONS := ["--vm", "--profile", "--stacks", "--cover", "--eval", "--fmt", "--test", "--compile", "--check", "--build", "--emit-c",
+alloc OPTIONS := ["--vm", "--profile", "--stacks", "--cover", "--eval", "--fmt", "--doc", "--test", "--compile", "--check", "--build", "--emit-c",
     "--emit-js", "--disasm", "--version", "--help"]
 
 # The message for a first word that is neither a program nor an option.
@@ -2387,12 +2147,17 @@ if cmd == "-h" or cmd == "--help" {
     run_source_text(args[2], "<eval>", args_tail(3))
 } elif cmd == "--fmt" {
     fmt_files(args_tail(2))
+} elif cmd == "--doc" {
+    alloc [known, text] := doc.about(args_tail(2))
+    if not known { exit_with_error("omg --doc: " + text) }
+    emit text
 } elif cmd == "--test" {
     run_tests(args_tail(2))
 } elif cmd == "--compile" {
     if length(args) < 4 {
         exit_with_error("usage: omg --compile <in.omg> <out.omgb>")
     }
+    not_over_source("--compile", args[2], args[3])
     compile_only(args[2], args[3])
 } elif cmd == "--check" {
     if length(args) < 3 {
@@ -2446,6 +2211,7 @@ if cmd == "-h" or cmd == "--help" {
     if several and (raw or length(paths) < 2) {
         exit_with_error("usage: omg --build --many <list> <out> [--target " + list_join(MACHINES, " | ") + " | c] [--debug | --steps] [--window]")
     }
+    if length(paths) == 2 { not_over_source("--build", in_path, out_path) }
     if raw {
         if window { exit_with_error("omg --build: --raw and --window do not go together") }
         if target == "c" {
@@ -2477,11 +2243,13 @@ if cmd == "-h" or cmd == "--help" {
     if length(args) < 4 {
         exit_with_error("usage: omg --emit-c [--raw] <in.omg | in.omgb> <out.c>")
     }
+    not_over_source("--emit-c", args[2], args[3])
     write_out(args[3], "w", as_raw ? raw_c_source("--emit-c", args[2]) : c_source(args[2]))
 } elif cmd == "--emit-js" {
     if length(args) < 4 {
         exit_with_error("usage: omg --emit-js <in.omg | in.omgb> <out.js>")
     }
+    not_over_source("--emit-js", args[2], args[3])
     emit_js(args[2], args[3])
 } elif cmd == "--disasm" {
     if length(args) < 3 {

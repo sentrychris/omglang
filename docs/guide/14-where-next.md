@@ -19,7 +19,13 @@ list inside a loop (use a dict or [`std/set`](../std/set.md)), and a text that g
 letter (put the pieces into a list, and `list_join` them at the end).
 
 For work that can be shared out, [`std/workers`](../std/workers.md) uses all processors of the
-computer: `workers.map(work, items)`.
+computer: `workers.map(items, work)`.
+
+## Several things at once
+
+Tasks do more than [ask many servers](10-from-the-web.md#many-at-once): they wait for programs beside
+each other, end what takes too long, and hand values on. [`std/tasks`](../std/tasks.md) has all of it; [the language tour](../03-language-tour.md#several-things-at-once)
+shows how.
 
 ## Programs of others, in C
 
@@ -40,7 +46,7 @@ browser. The [playground](https://versyx.digital/omglang/playground/) is made th
 
 | | |
 | --- | --- |
-| [The library](../std/README.md) | Every module, with examples |
+| [The library](../std/README.md) | Every module, with examples. `omg --doc list.sort` shows one of them in the terminal, `omg --doc sort` finds what has to do with a word |
 | [The language tour](../03-language-tour.md) | All of the language on one page, with the finer points |
 | [The exact rules](../agents/language.md) | What is an error, and what comes out, in every case |
 | [Traps](../agents/pitfalls.md) | What surprises people who know other languages |

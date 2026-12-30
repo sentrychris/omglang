@@ -91,7 +91,7 @@ emit xs                             # [1, 2]
 alloc ages := {ada: 36, grace: 45}
 emit has_key(ages, "ada")           # true
 dict_delete(ages, "ada")
-emit dict_keys(ages)                # [grace]
+emit dict_keys(ages)                # ["grace"]
 ```
 
 Sorting, searching and the rest: [`std/list`](std/list.md), [`std/dict`](std/dict.md),
@@ -231,7 +231,7 @@ And the rest:
 | `file_info(path, true)` | the same for what a link leads to |
 | `file_set_mtime(path, ms)` | say when it was last changed |
 | `file_set_times(path, read, written)` | set when it was read and written last; `none` leaves one of the two |
-| `chmod(path, mode)` | set a file's permission bits (`0o755`, or `493`, is `rwxr-xr-x`); on Windows it only checks the file exists |
+| `chmod(path, mode)` | set a file's permission bits (`0o755`, or `493`, is `rwxr-xr-x`); Windows keeps one of them, whether a file may be written |
 | `umask()`, `umask(mask)` | the permission bits that new files do not get; with an argument, sets them and returns the ones before |
 | `file_set_owner(path, uid, gid)` | whom a file belongs to; `-1` leaves the user or the group as it is (not on Windows) |
 | `make_link(target, path)` | make a link at `path` that leads to `target`, which is kept as it is written and need not exist |
@@ -261,6 +261,7 @@ And the rest:
 | `time_set(ms)` | sets the clock of the machine; only its administrator may |
 | `clock_adjust(changes)` | how the system steers its clock, for a program that keeps the time; `{}` only asks. Linux only |
 | `random_bytes(n)` | `n` bytes that nobody can guess |
+| `system_authorities()` | the certificates that Windows or macOS trusts for servers, and those it refuses: `{trusted, refused}`, each a list of byte lists (DER). Most programs want `std/tls`, not this (not on Linux) |
 
 ```omg
 alloc before := clock_ms()
@@ -290,10 +291,10 @@ them.
 | `process_nice(pid[, nice])` | how much a process gives way to others, -20 to 19; with `nice`, change it (not on Windows) |
 | `process_limit(name[, now, most])` | how much of something (`"open_files"`, `"memory"`, ...) this program may have: `[now, most]`; with both, change it (not on Windows) |
 | `process_confine()` | from now on this program can only use what it has open (not on Windows) |
-| `fork()` | make a copy of this program, which goes on from here as well: 0 in the copy, and the number of the copy in the one that called it. On Windows it takes as long as [starting a program](08-windows.md) ([`std/workers`](std/workers.md) is easier) |
+| `fork()`, `fork(keep)` | make a copy of this program, which goes on from here as well: 0 in the copy, and the number of the copy in the one that called it, which `process_wait`, `process_event` and `process_stop` take (for the last 256 that ended; nobody has to wait for one); with a list of handles, the copy has only these of the sockets and pipes that are open; on Windows it takes as long as [starting a program](08-windows.md) ([`std/workers`](std/workers.md) is easier) |
 | `signal_action(name[, how])` | what happens when a signal comes, `"default"`, `"ignore"` or `"count"`; with `how`, change it |
 | `signals_seen()` | the names of the counted signals that came since the last call |
-| `interrupted()` | how many times the program has been asked to stop (Ctrl-C, SIGTERM); from the first call on, those are counted instead of ending it |
+| `interrupted()` | how many times the program has been asked to stop (Ctrl-C, SIGTERM; on Windows also when its console is closed or the user logs off, and then it has five seconds); from the first call on, those are counted instead of ending it |
 | `terminal_group([group])` | the process group that has the terminal, or `none`; with `group`, give it to that one |
 | `user_ids()` | who the program runs as: a dict with `uid`, `gid` and `groups` (not on Windows) |
 | `getpid()` | the number of this process |
@@ -308,7 +309,7 @@ them.
 | `stdin_read_key()` | the next byte that a key has sent, or `false` if none was pressed. It does not wait |
 | `terminal_size(t)` | `[rows, columns]` of the terminal behind stdin (0), stdout (1) or stderr (2), or `none` when it is no terminal |
 | `terminal_settings(t)`, `terminal_settings(t, changes)` | how it treats keys and output, as the system has it (Unix) |
-| `pty_spawn(argv)`, `pty_read(p)`, `pty_write(p, text)`, `pty_resize(p, rows, columns)`, `pty_close(p)` | a program in a terminal of its own, as in a terminal window (not on Windows; [more](03-language-tour.md#starting-programs)) |
+| `pty_spawn(argv)`, `pty_read(p)`, `pty_write(p, text)`, `pty_resize(p, rows, columns)`, `pty_close(p)` | a program in a terminal of its own, as in a terminal window ([more](03-language-tour.md#starting-programs)) |
 
 `examples/games/` has games that use the first two.
 
@@ -316,13 +317,13 @@ them.
 
 | | |
 | --- | --- |
-| `tcp_listen(host, port)` | a listening TCP socket at an IPv4 or IPv6 address, with the port 0 at one that is free; with the host `"unix:<path>"`, one that is a file on this machine |
+| `tcp_listen(host, port)` | a listening TCP socket at an IPv4 or IPv6 address, with the port 0 at one that is free; with the host `"unix:<path>"`, one that is a file on this machine; with `"fd:3"`, the one that whoever started this program has [handed to it](09-http-server.md#sockets-that-somebody-hands-over) (not on Windows) |
 | `tcp_accept(listener)` | the next connection to it |
-| `tcp_connect(host, port)`, `tcp_connect(host, port, ms)` | a connection to somewhere else; with `ms`, an error when nobody has answered by then |
-| `tcp_pair()` | two sockets that are connected with each other, for a program that forks. Not on Windows |
+| `tcp_connect(host, port)`, `tcp_connect(host, port, ms)` | a connection to somewhere else; with `ms`, an error when nobody has answered by then. `"fd:3"` is a connection that was handed to this program |
+| `tcp_pair()` | two sockets that are connected with each other, for a program that forks. Not through C on Windows |
 | `tcp_read(h, max)` | up to `max` bytes as a byte list; empty once the other side has closed |
 | `tcp_write(h, data)` / `tcp_write(h, data, offset)` | send a string, a byte list or a list of bytes (from `offset` on); returns the number of bytes sent |
-| `tcp_close(h)` | close a socket |
+| `tcp_close(h)` | close a socket. The number `h` is not given to another one later, so handles can be large: keep what belongs to connections in a dict and not in a list |
 | `tcp_peer(h)` | the other end's address, as `"203.0.113.9:53012"` |
 | `tcp_local(h)` | the address of this end, also of a listening socket |
 | `tcp_peer_user(h)` | who is at the other end of a local socket: a dict with `pid`, `uid` and `gid`; `none` for one over a network |
@@ -394,9 +395,10 @@ change with any version ([decision 76](adr/0076-tasks.md)):
 | `co_make(work)` | a coroutine: `work` on a stack of its own, not begun yet |
 | `co_run(co, value)` | begins it or lets it go on until it rests, and gives `true` while it is not over |
 | `co_fail(co, error)` | lets it go on with an error |
-| `co_value(co)` | what it gave when it rested or ended |
+| `co_value(co)`, `co_value(co, more)` | what it gave when it rested or ended; if it ended with an error, raises that, with `more` behind its text |
 | `co_rest(value)`, `co_wait(value)` | stand still until the next `co_run`, in a generator and in a task |
-| `error_taken(error, bare)` | stands at the start of every `except` that a program writes |
+| `co_ready(ms)` | waits until tasks can go on that wait for connections and the like, and gives what they were made with |
+| `error_taken(error)` | stands at the start of every `except` that a program writes |
 
 Every program also has three names that it did not make:
 

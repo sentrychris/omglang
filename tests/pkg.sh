@@ -21,17 +21,14 @@ mkdir -p "$PKG_W/home" "$PKG_W/bin" "$PKG_W/parts"
 
 # --- the modules -----------------------------------------------------------
 
-# Where `omg --build` goes through a C compiler (macOS) this one would take
-# a minute, so there it runs on the VM.
-if [ "$(omg_default_target)" = c ]; then
-    "$OMG_NATIVE" --compile tools/pkg/pkg.omg "$PKG_W/bin/omg-pkg.omgb" > "$PKG_W/build.log" 2>&1
-    printf '#!/bin/bash\nexec "%s" "%s" "$@"\n' "$OMG_NATIVE" "$PKG_W/bin/omg-pkg.omgb" > "$PKG_W/bin/omg-pkg"
-    chmod +x "$PKG_W/bin/omg-pkg"
-else
-    "$OMG_NATIVE" --build tools/pkg/pkg.omg "$PKG_W/bin/omg-pkg" > "$PKG_W/build.log" 2>&1
-fi
-# (built first: on macOS `omg` interprets a program as large as this one)
-"$OMG_NATIVE" --build tests/pkg/parts.omg "$PKG_W/bin/pkg-parts" > /dev/null 2>&1
+# All that this suite needs, one beside the other. Where omg goes through a C
+# compiler (older Macs) that takes a minute. Interpreted there, each look at
+# a signature would take fifteen seconds, and there are hundreds.
+build_for_test tools/pkg/pkg.omg "$PKG_W/bin/omg-pkg" > "$PKG_W/build.log" 2>&1 &
+build_for_test tests/pkg/parts.omg "$PKG_W/bin/pkg-parts" > /dev/null 2>&1 &
+build_for_test tools/pkg/index.omg "$PKG_W/bin/omg-index" > "$PKG_W/index.log" 2>&1 &
+build_for_test tests/pkg/gitserver.omg "$PKG_W/bin/gitserver" > /dev/null 2>&1 &
+wait
 out=$(env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME HOME="$PKG_W/parts/home" LOCALAPPDATA="$PKG_W/parts/home" OMG="$OMG_NATIVE" \
     "$PKG_W/bin/pkg-parts" "$PKG_W/parts" 2>&1 | tr -d '\r')
 case "$out" in

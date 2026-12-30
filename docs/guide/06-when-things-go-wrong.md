@@ -181,8 +181,9 @@ emit file_exists("no such file")        # false
 ## Finding a mistake
 
 - Read the message from below, and look at the line it names.
-- `omg --check program.omg` finds calls with too few values or too many, fields that an object
-  does not have and values of the wrong kind, without running anything.
+- A misspelt name and a call with too few values or too many are found before the first line runs.
+  `omg --check program.omg` also finds fields that an object does not have and values of the wrong kind,
+  without running anything.
 - Put `emit f"here: {width}"` where you want to know what a variable holds.
 - `facts width > 0` ends the program with an AssertionError when it is not so. It says what
   you take for granted, and shows when you are wrong about it.
@@ -272,7 +273,12 @@ $ omg --test .
 2 test(s): 1 passed, 1 failed (... ms)
 ```
 
-With many tests, `omg --test --only longest .` runs those with "longest" in their names.
+With many tests, `omg --test --only longest .` runs those with "longest" in their names. And
+`omg --test --cover .` says which lines of your programs no test ever ran; there is an example
+[on the page about a project](13-project.md#its-tests).
+
+A test that ends the whole program, with `exit(0)` say, has failed: what comes after it did not run. One that never
+ends is stopped after ten minutes, or after five seconds with `omg --test --timeout 5 .`
 
 ## Try it yourself
 

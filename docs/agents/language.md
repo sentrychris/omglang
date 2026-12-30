@@ -38,14 +38,14 @@ For a gentler tour with more prose, see
 
 | Kind | Literals and notes | `type_of` |
 | ---- | ------------------ | --------- |
-| none | `none`. Also the value of a proc that ends without `return`. Prints as nothing | 0 |
+| none | `none`. Also the value of a proc that ends without `return`. Shown as `none`; no key of a dict | 0 |
 | Bool | `true`, `false` | 1 |
 | Int | `42`, `-7`, `0xff`, `0o755`, `0b1010`, `1_000_000`. Signed 64-bit. Decimal, hex (`0x`/`0X`), octal (`0o`/`0O`) and binary (`0b`/`0B`); internal `_` digit separators allowed. A literal of 2^63 or more is a SyntaxError | 2 |
 | Float | `1.5`, `1e3`, `2.5e-10`, `3.141_592`. IEEE double. Needs a digit after `.`; internal `_` digit separators allowed | 3 |
-| String | `"double quotes only"`, `f"hi {name}"`, may span lines. UTF-8, indexed by code point on all back ends; embedded NUL (`\0` / `chr(0)`) is preserved everywhere. Immutable | 4 |
+| String | `"double quotes only"`, `f"hi {name}"`, may span lines. UTF-8, indexed by code point on all back ends (a source file that is not UTF-8 is a SyntaxError; `bytes_to_string` checks nothing); embedded NUL (`\0` / `chr(0)`) is preserved everywhere. Immutable | 4 |
 | List | `[1, "a", [2]]`, spread `[*a, *b]`, trailing comma allowed. Shared by reference | 5 |
 | Byte list | No literal: `bytes_repeat(0, n)`, `to_bytes(x)`. A list that holds only Ints 0..255, one byte each | 5 |
-| Dict | `{name: 1, "two words": 2}`, spread `{**d1, **d2}`. Keys are identifiers or string literals, always strings at run time. Insertion ordered. Shared by reference. Classes and class instances are dicts (a dict carrying `"__call__"` is callable) | 6 |
+| Dict | `{name: 1, "two words": 2}`, spread `{**d1, **d2}`. Keys are identifiers, words of the language (`{if: 1}`), string literals or, in brackets, any expression, as in `{[name]: 1}`; always strings at run time. (In a comprehension the key is an expression anyway: `{k: v for ...}`, and `[k]` a list.) Insertion ordered. Shared by reference. Classes and class instances are dicts (a dict carrying `"__call__"` is callable) | 6 |
 | Frozen dict | `freeze(d)`: read only, shallowly | 6 |
 | Proc | A top-level, nested, or anonymous `proc(...) { ... }`, or a closure | 7 |
 
@@ -86,8 +86,11 @@ there is no `e`, `%` or `_`. The fill character cannot be a bracket, a
 quote or `#`. An unknown format is a SyntaxError; a value that does not fit
 (`f"{"a":x}"`) a TypeError, and a negative width a ValueError.
 
-How values print with `emit`: strings without quotes, also inside
-lists (`[1, a, [2], {k: v}]`); none as nothing; an object as its class and
+How values print with `emit`, and what text `+` and f-strings make of them:
+strings as they are and none as `none`, but inside a list, dict or object as
+they are written in a program (`[1, "a", none, {k: "v", "two words": 2}]`, with
+`\"`, `\\`, `\n`, `\t`, `\r` and `\xNN` in the quotes). `"" + [x]` is the way to a
+quoted text, `list_join(xs, ", ")` to one without quotes. An object is its class and
 fields (`P {x: 1}`) or what its `__str__` gives, a class as `<class P>`, a proc
 as `<proc>`; floats with the fewest
 digits that read back as the same number, in plain decimal from `0.0001`
@@ -123,6 +126,7 @@ proc near(a, b := 10, c := a + b) {   # default values, for the last parameters
     return [a, b, c]    # worked out by each call that leaves them out
 }
 near(1)                 # [1, 10, 11]; near(1, 2) gives [1, 2, 3]
+near(1, c: 5)           # [1, 10, 5]: arguments with names come last, in any order
 proc third(_, _, a) { return a }      # `_` for what is not used; other names only once
 
 if x < 2 {
@@ -173,7 +177,7 @@ try {
 } except err {          # err is a string "Kind: message"; newline before except ok
     emit err
 } finally {             # always runs on normal exit, except, re-raise, return, break, continue
-    emit "cleanup"
+    emit "cleanup"      # no return, break or continue leads out of here: SyntaxError
 }
 try { emit d.missing } except { }   # the name may be left out
 try { emit load(path) } except _: KeyError | IndexError {   # for these kinds only
@@ -198,10 +202,12 @@ facts x > 0             # assertion: AssertionError when false
 Rules:
 
 - At the top level of a file each name is declared once, by `alloc`,
-  `proc`, `class` or `import`. Anything else is a SyntaxError, also in the
-  two branches of an `if`. Put the `if` into the proc, or give the two
-  different names. Inside a proc, `alloc` again just rebinds, and each
-  branch can have a proc of its own.
+  `proc`, `class` or `import`. Anything else is a SyntaxError. Only `alloc`
+  may stand again in a block that is neither around the first one nor in it,
+  as in the two branches of an `if` or in the next loop: it is the same
+  variable. For a proc put the `if` into it, or give the two different
+  names. Inside a proc, `alloc` again just rebinds, and each branch can
+  have a proc of its own.
 - A proc of the top level can be called above the place where it stands, and
   its name can be used as a value there: `alloc table := {add: do_add}` may
   come before `proc do_add`. (Classes and variables are there only below
@@ -225,8 +231,9 @@ Rules:
   changed by that. A `finally` block always executes whether the `try` or
   `except` exits normally, raises an uncaught error (which is re-raised
   preserving its exact error kind), or transfers control via `return`,
-  `break`, or `continue`. A `return` or error inside `finally` overrides
-  any pending return value or error.
+  `break`, or `continue`. An error raised inside `finally` takes the
+  place of a pending return value or error; `return`, `break` and `continue` that
+  lead out of it are a SyntaxError.
 - `defer STATEMENT` or `defer { ... }` is carried out when the block that it
   stands in ends: at its end, by `return`, `break` or `continue`, or by an
   error, and only if the program got as far as the `defer`. It is `try { the
@@ -246,10 +253,15 @@ Rules:
   match), and runs the optional `else` block if none matched. `break`,
   `continue` and `return` work inside `match` arms.
 - A call with the wrong number of arguments is a SyntaxError before the
-  program begins where the call names what it calls: a proc of the file, a
-  builtin, or `module.name` of a file that is imported at the top level
-  (decision 107). Through a value (a closure, a parameter, an item of a list)
+  program begins where the call names what it calls: a proc or class of the
+  file, a builtin, `super.init`, or `module.name` of a file that is imported
+  at the top level (decision 107). Through a value (a closure, a parameter, an item of a list)
   and for `call_builtin` it is a TypeError at run time.
+- `f(1, width: 3)` names a parameter (decision 86). The values are worked out as they stand,
+  then the default values of what is missing. It works for procs, methods, classes (names of
+  `init`), `super.m(...)`, `x |> f(b: 1)` and procs in variables. A wrong, double or missing name
+  is the same error as a wrong number of arguments. Builtins take no names, and a
+  parameter that begins with `_` has none for callers.
 - `module.name` where the module has no such name is an
   UndefinedIdentError before the program begins, too, when the file imports
   the module at its top level; for an `import` inside of a proc, when the
@@ -314,7 +326,8 @@ Bool against an Int and raises TypeError.
 - **Exponentiation (`a ** b`)**: same semantics as `pow(a, b)` — returns
   an Int when both operands are Ints and `b >= 0` (raising `ValueError`
   on 64-bit signed overflow), else a Float (`2 ** -1` is `0.5`,
-  `9.0 ** 0.5` is `3.0`). Right-associative (`2 ** 3 ** 2` is `512`).
+  `9.0 ** 0.5` is `3.0`). `0 ** -1` is a ZeroDivisionError, `(-8) ** 0.5`
+  a ValueError. Right-associative (`2 ** 3 ** 2` is `512`).
 - **Ranges (`a..b` / `a..=b`)**: `a..b` is half-open `[a, b)` and
   `a..=b` is closed `[a, b]`. Both bounds must be Ints (`TypeError`
   otherwise); empty ranges yield `[]`; ranges cannot be chained
@@ -356,8 +369,9 @@ Bool against an Int and raises TypeError.
 - `+`: if either side is a string, both are turned into text and
   joined (`"a" + 1` is `a1`, `"x" + [1]` is `x[1]`). Two lists (or byte
   lists) are joined into a new one. Otherwise numeric.
-- `- * // %` and the bit operators coerce their operands to numbers:
-  `"5" - 2` is `3`, `true + 1` is `2`, `"a" * 3` is a TypeError.
+- `- * / // % **`, the bit operators, `+x` and `-x` want numbers, and a Bool
+  counts as 1 or 0. A string is none, whatever is in it:
+  `"5" - 2` is a TypeError (`int("5") - 2` is `3`), `true + 1` is `2`.
   `none` and lists raise TypeError in arithmetic everywhere (`none + 1`,
   `[1] + 1`), and `floor`/`ceil`/`round` reject non-numbers such as
   Bool or String with TypeError. There is no string or list repetition;
@@ -453,6 +467,44 @@ Bool against an Int and raises TypeError.
   tail call in the VM, machine code and C (unbounded depth); not in
   JavaScript, and not when the file gives `f` another value somewhere.
 
+### Generators
+
+A proc with a `yield` in it is a generator proc. A call runs nothing of its
+body (but tests the types of its arguments and works out default values): it gives an object of the class
+`Generator`, and `for` runs the body from one `yield` to the next.
+
+```omg
+proc evens(to) {
+    for i in 0..to { if i % 2 == 0 { yield i } }
+}
+for x in evens(7) { emit x }            # 0, 2, 4, 6
+emit [x * x for x in evens(7)]          # [0, 4, 16, 36]
+alloc g := evens(4)
+emit [g.next(), g.next(), g.next(), g.next("over")]     # [0, 2, none, "over"]
+```
+
+- `yield VALUE` is a statement and gives nothing back. It belongs to the nearest proc
+  around it. At the top level and in `init` it is a SyntaxError, and so is `return VALUE` in the
+  same proc; a plain `return` ends the generator.
+- `for x in g` and `for i, x in g` (`i` counts from 0). When the loop ends in any way
+  (`break`, `return`, an error), the generator ends too: `CancelledError` is raised at
+  its `yield`, so `finally` and `defer` in it are carried out. An `except` without kinds
+  lets it pass. A `yield` on this way out is a RuntimeError.
+- An error in the generator comes out at the `for`, or at `next()`.
+- `[... for x in g]`, `{... for x in g}` and `[*g]` make a list of all values
+  first. `x in g` stops at the first that is equal. `__iter__` of a class may be a generator proc.
+- Each of these has the generator for good: another loop over it is a
+  ValueError. After some `next()` a loop takes what is left.
+- `g.next()` gives `none` when there is none left, `g.next(v)` gives `v`; `g.close()` ends
+  it. One that is not gone through to its end by a loop and not closed is given back
+  without its `finally`.
+- As a type: `Generator`, which `is` knows too. `length(g)`, `g[0]` and destructuring do not work on it.
+- `yield` is a word only at the beginning of a statement with a value behind
+  it in the same line. In a file that declares something called `yield`, `yield (x)`,
+  `yield [x]`, `yield -x` and `yield +x` go on with that name.
+- A value costs about 100 ns in machine code, and a generator that stands still 5 to
+  6 KB. Hand out blocks rather than bytes, and use a list where there is one anyway.
+
 The closure-object pattern is still widely used across the repository
 for lightweight encapsulation (state in locals, methods as nested procs,
 a frozen dict of them returned):
@@ -508,6 +560,7 @@ for key: String, value: Int in {a: 1} { emit key + value }
 | `proc(Int, String): Bool` | what can be called: a proc, a class, an object with `__call__`. What it takes and gives is for `--check`. Parameters may have names, `proc(line: Int)`; without `: Bool` nothing is said of the result |
 | `(proc(): Int)?` | brackets put a type together. `proc(): Int?` gives an `Int?`; `proc(): Int \| Bool` is a SyntaxError that asks for them |
 | `Json`, `m.Json` | what stands behind `type Json :=` here, or in the file that is imported as `m` |
+| `Shape`, `m.Shape` | what has all that the [interface](#interfaces) asks for |
 | `Any` | everything, the same as no type |
 
 - **What is written holds.** A value of another kind raises a TypeError
@@ -533,7 +586,8 @@ for key: String, value: Int in {a: 1} { emit key + value }
   also where no types are written: it follows values through the whole program,
   so it knows a misspelt field, a key that nothing puts into a dict, and a proc
   that gets too few arguments through a variable. It says nothing when it does
-  not know, and nothing about a proc that nothing calls.
+  not know, and nothing about a proc that nothing calls. It also says when a
+  proc with a type for its result can get to its end without a `return`.
 - The names in `alloc [a: Int, b] := ...`, in `for` and in a comprehension can have
   types, and so can the [fields of a class](#fields-with-types). The name in `except` and names in
   `[a, b] := ...` (declared elsewhere) never. Raw mode has no types.
@@ -574,6 +628,50 @@ rex.owner := Person()
   the same fields write `{k: v for k, v in rex if k != "__class__"}`.
 - Fields that no class wrote down can be stored as ever, and `dict_delete(rex, "legs")` works.
 - A class with such types has `__types__` or `__static_types__`, which belong to the language: replacing them or taking them away is a TypeError.
+
+### Interfaces
+
+```omg
+interface Named { alloc name: String }
+interface Shape extends Named {
+    proc area(): Float
+    proc grow(by: Float)
+}
+
+class Square {
+    alloc name: String := "square"
+    alloc side := 2.0
+    proc area(): Float { return self.side * self.side }
+    proc grow(by: Float) { self.side *= by }
+}
+proc twice(s: Shape): Shape {
+    s.grow(2.0)
+    return s
+}
+emit twice(Square()).area()             # 16.0
+emit {name: "x"} is Named               # true
+emit {name: "x"} is Shape               # false
+```
+
+`twice({name: "dot"})` raises `TypeError: s of twice() must be Shape, not Dict, which has no 'area'`.
+
+- An interface says what an object has: `alloc NAME: TYPE` without a value and `proc NAME(...): TYPE`
+  without a body, nothing else. It `extends` any number of others.
+- **Nobody declares that they fit one.** What has all the names fits: an object, a dict, a class with
+  `static` members, an imported module. `class Square extends Shape` is a SyntaxError.
+- While the program runs only the names are looked for (`has_key` for a dict, methods and fields for an object), so a
+  field that has got no value yet is missing. What the fields hold and how the procs are called is for `omg --check`.
+- It is declared at the top level of a file, before or after it is used, and is a type like those of `type NAME :=`:
+  no value, one of the names that the file declares once, `m.Shape` in another file. `interface` is a word only in
+  front of a name; a variable may be called so.
+
+### Asking with `is`
+
+`x is TYPE` and `x is not TYPE` ask what a parameter of that type would test: `x is Int`, `x is Shape`,
+`x is m.Json`. Behind `is` stands one name. Give anything longer a name first: `type Id := Int | String` and
+`x is Id`; `x is Int | String` and `x is [Int]` are SyntaxErrors that say so. A variable, class or parameter of that
+name comes first, wherever the file or the proc declares it: `alloc Int := 4` makes `x is Int` a TypeError.
+`omg --check` goes by the answer: in `if x is Shape { ... }` it knows that `x` is one.
 
 ## Classes and OOP
 
@@ -688,7 +786,7 @@ Rules and semantics:
   `obj` is an instance of `Cls` or any subclass of `Cls`, and `false`
   for primitives, plain dicts, or classes themselves (`Dog is Animal` is
   `false`). The right-hand operand must be a class (`TypeError`
-  otherwise). `obj is not Cls` is the logical negation of `obj is Cls`.
+  otherwise) or [the name of a type](#asking-with-is). `obj is not Cls` is the logical negation of `obj is Cls`.
 
 ### Operators of a class
 
@@ -815,7 +913,7 @@ every module, with its parameters, their types and one sentence. Each module has
 - `errors` (the kind and the words of an error that a program holds)
 - `time` (dates and zones; a moment is an Int, the milliseconds of `time_ms()`)
 - `json`, `yaml`, `toml`, `csv`, `url`, `crypto`, `mail`
-- `ui` (programs with windows), `workers` (the same work on all processors), `ffi` (libraries in C)
+- `ui` (programs with windows), `tasks` (waiting for many things at once), `workers` (the same work on all processors), `ffi` (libraries in C)
 
 These pages are made from the comments in `std/`
 ([how](../../tools/doc/README.md)). A new proc needs a comment there, and no line here.
@@ -931,10 +1029,10 @@ have theirs. In the file that is run, `alloc args := ...` is what all files see.
 
 Always available, no import. Calls to them compile
 to one `BUILTIN` instruction. The authoritative list is `cc_builtins` in
-`src/compiler.omg`. A proc or class of the program with a builtin's name
+`src/compiler.omg`. What the program declares with a builtin's name
 takes its place where it is in reach (see [pitfalls.md](pitfalls.md)), so
-a program does not break when a later version brings a builtin with the
-name of one of its procs.
+a program does not break when a later version brings a builtin with a
+name that it uses.
 
 ### Text and conversion
 
@@ -946,7 +1044,7 @@ name of one of its procs.
 | `str_find(s, sub)` / `str_find(s, sub, start)` | code-point index of first occurrence of `sub` in `s` at or after `start` (negative counts from end), or `-1`. NUL-safe |
 | `string_bytes(s)` | UTF-8 bytes of `s` as a byte list |
 | `bytes_to_string(b)` | string from a byte list or list of bytes (UTF-8 not validated) |
-| `int(x)` | Int from a Float (truncates), Bool, or a decimal string. `int("0x10")`, `int(" 12 ")` and a number that does not fit are a ValueError, `int([])` is a TypeError |
+| `int(x)` | Int from a Float (truncates), Bool, or a decimal string. `int("0x10")`, `int(" 12 ")` and a number that does not fit are a ValueError, `int([])` and `int(none)` are a TypeError |
 | `float(x)` | Float from an Int or a decimal string: an optional sign, digits with an optional `.`, an optional exponent; or `inf`, `infinity`, `nan` in any case. No blanks, no `_`, no hexadecimal. Too large gives `inf`, too small `0.0` |
 | `hex(n)` | lowercase hex, no prefix; `hex(-255)` is `-ff` |
 | `binary(n)` / `binary(n, w)` | binary digits; with `w`, the low `w` two's-complement bits, zero padded |
@@ -1036,7 +1134,7 @@ the thing called `name` in a folder that `open_dir` has opened. See
 | `disk_space(p)` | `{total, used, free, files, files_free, block_size}` for the disk that a path is on, in bytes; `free` is what this user can still write. `files` is how many files the disk can hold and `files_free` how many more it takes, both 0 where there is no such limit (Windows, some file systems). In JS only with Node 18.15 or later |
 | `umask()`, `umask(mask)` | the permissions that a new file does not get, as an Int; with an argument it sets them and returns the ones before. Always 0 on Windows |
 | `file_set_owner(p, uid, gid)` | whom a file belongs to; `-1` leaves one of them; a link itself, not what it leads to. Returns `none`. On Windows: FileError.Unsupported |
-| `chmod(p, mode)` | permission bits as an Int (`0o755`, or `493`); Windows only checks the file exists |
+| `chmod(p, mode)` | permission bits as an Int (`0o755`, or `493`); Windows keeps one of them, whether a file may be written |
 
 There is no `write_file`: open, write, close. What `file_write` returned
 from is in the file, for every program that looks, before `file_close`
@@ -1106,7 +1204,7 @@ file_close(home)
 | `process_kill(pid, force)` | the same for any process, by its number, or for the process group g with `-g` (not on Windows). `true`, or `false` when there is no such process; one that this user may not end: ProcessError.Denied |
 | `process_event(p, ms)`, `process_signal(pid, name)`, `signal_action(name[, how])`, `signals_seen()`, `terminal_group([group])` | [signals and job control](#signals-and-job-control) |
 | `user_ids()` | `{uid, gid, groups}` this program runs as (the effective ones); SystemError.Unsupported on Windows |
-| `fork()` | Unix fork: 0 in the copy, its number in the program. On Windows the program starts itself anew and takes over the memory, which takes as long as starting a program; ProcessError.Unsupported there after `ffi_open` or `ffi_alloc`, and through C. One process too many: ProcessError.Limit |
+| `fork()`, `fork(keep)` | Unix fork: 0 in the copy, its number in the program. `process_wait`, `process_event` and `process_stop` take that number too. Nobody has to wait for a copy; how the last 256 that ended did is kept. With a list of handles only these of the sockets and pipes are open in the copy; the others are closed there, so that a connection still ends when the program closes it. In a task (`std/tasks`) only that one goes on in the copy, which ends with it. On Windows the program starts itself anew and takes over the memory, which takes as long as starting a program; ProcessError.Unsupported there after `ffi_open` or `ffi_alloc`, and through C. One process too many: ProcessError.Limit |
 | `pty_spawn(argv)`, `pty_read(h)`, `pty_write(h, s)`, `pty_resize(h, rows, cols)`, `pty_close(h)` | pseudo-terminals (not in JS; on Windows from 10 1809 on, and what is read is the screen in Windows' words, not the bytes the program wrote). `pty_read` gives `""` when there is nothing new and `false` at the end; `pty_write` how much was taken, 0 when the program takes no more for now. `pty_resize` also takes every terminal that `terminal_size` does. `tcp_poll`, `tcp_read` (`[]` at the end), `tcp_write` and `tcp_close` take the handle too. With a directory, an environment or a size: `process_start` with `pty`. On macOS a program does not end before what it wrote there has been read, or the terminal is closed: read to the end, then `process_wait` |
 | `terminal_size(t)` | `[rows, columns]` of a terminal: the one behind stdin (0), stdout (1) or stderr (2), one from `pty`, or a path such as `"/dev/tty"`; `none` when it is no terminal |
 | `terminal_settings(t)` | its settings as the system has them (`man termios`), `{input, output, control, local, chars}`: four Ints with a bit for each setting, and the keys with a meaning as a byte list; `none` when it is no terminal. The bits differ between Linux and macOS |
@@ -1114,11 +1212,12 @@ file_close(home)
 | `exit(code)`, `exit_with_error(msg)`, `getpid()` | |
 | `env_get(name)` | value of environment variable `name` as a string, or `none` if unset (or invalid name) |
 | `executable_path()` | path of the running native executable, `false` where there is none |
-| `interrupted()` | count of Ctrl-C / SIGTERM since the first call (which takes them over) |
+| `interrupted()` | count of Ctrl-C / SIGTERM since the first call (which takes them over). On Windows closing the console, logging off and shutting down count too, and the program has five seconds left |
 | `random_bytes(n)` | `n` unpredictable bytes from the system, as a byte list |
+| `system_authorities()` | `{trusted, refused}`: the certificates that Windows and macOS trust as authorities for servers of TLS, and those that they refuse, as lists of byte lists (DER), in no order. What is refused goes before what is trusted. For `std/tls`; most programs want that. SystemError.Unsupported on Linux, where the list is a file, and in JavaScript |
 | `call_builtin(name, args)` | call a builtin by name with a list of up to 5 arguments |
 
-The builtins `co_make`, `co_run`, `co_fail`, `co_value`, `co_rest` and `co_wait` are for the standard
+The builtins `co_make`, `co_run`, `co_fail`, `co_value`, `co_rest`, `co_wait` and `co_ready` are for the standard
 library only ([decision 76](../adr/0076-tasks.md)): they may change with any version.
 
 #### Signals and job control
@@ -1156,7 +1255,9 @@ its number as a text.
 ### Network, window, sound
 
 `tcp_listen(host, port)`, `tcp_accept(l)`, `tcp_connect(host, port[, ms])`
-(with `ms`, NetError.Timeout when nobody answered in that time; looking up a
+(the host `"fd:3"` in both: the socket that whoever started this program gave it as
+descriptor 3, see `fds` of `process_start`; none there: NetError.NotFound; not on Windows;
+with `ms`, NetError.Timeout when nobody answered in that time; looking up a
 name is not counted, and a negative number is no limit),
 `tcp_read(h, max)` (byte list, empty at end), `tcp_write(h, data
 [, offset])` (bytes sent), `tcp_finish(h)` (nothing more will be written:
@@ -1267,8 +1368,7 @@ RAISE instruction. They cannot be used as values either.
 Do not write these; they do not parse or do not exist:
 
 `while` (use `loop`), `!` (use `not`), `;`, single-quoted strings,
-`null`/`nil` (use `none`), variadic parameters, arguments with names
-(`f(b: 1)`), Python-style
+`null`/`nil` (use `none`), variadic parameters, Python-style
 `lambda` or arrow functions (use `proc(x) { ... }`), methods on
 built-in strings or lists (`s.upper()`, `xs.push()` — use `std/str` /
 `std/list` or builtins), `del` statement (use `dict_delete` /

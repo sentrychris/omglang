@@ -638,7 +638,7 @@ ValueError
 [1, 2, 3, 4, 5, 6]
 [9, 8, 0, 0, 0, 0]
 true
-{hdr: 43981, raw: [9, 8, 0, 0, 0, 0], nums: [-10, 20, 300], vec: [0.5, -2.25], label: sensor-A}
+{hdr: 43981, raw: [9, 8, 0, 0, 0, 0], nums: [-10, 20, 300], vec: [0.5, -2.25], label: \"sensor-A\"}
 ValueError
 ValueError
 true
@@ -692,7 +692,7 @@ from C
 after
 SystemError: ffi_open: cannot load 'libnot-there.so': 
 SystemError.NotFound
-[2, one]
+[2, \"one\"]
 the end 3"
     if [ -n "$FFI_LIBRARIES" ]; then
         got=$("$OMG_NATIVE" "$TMPDIR_TEST/ffi_libc.omg" one 2>&1; echo " $?")
@@ -1260,7 +1260,7 @@ ffi_cc_kept="$FFI_CC"
 [ -z "$OMG_WINDOWS" ] || FFI_CC=""
 ffi_assert_native_paths "whole numbers and fractions in any order in a callback, 64 of them at once" \
     "$TMPDIR_TEST/ffi_cb_mixed.omg" \
-    "[-7, 0.5, seven, 1e+100, 255, -2.25]
+    "[-7, 0.5, \"seven\", 1e+100, 255, -2.25]
 5e+99
 [0.25, 4096, 1.5]
 4097.75
@@ -1653,6 +1653,10 @@ emit [co_run(task, "went on"), co_value(task)]
 EOF
         # ("run" interprets where there is no machine code)
         for ffi_way in run "$(omg_default_target)" c; do
+            if [ "$ffi_way" != c ] && [ -n "$FFI_LIBRARIES" ] && [ -z "$FFI_OWN_LIBRARIES" ]; then
+                echo "  skip  C called by coroutines ($ffi_way): the C compiler here is for another processor"
+                continue
+            fi
             ffi_co() { "$OMG_NATIVE" "$TMPDIR_TEST/ffi_coroutines.omg" "$FFI_CBLIB_PATH"; }
             if [ "$ffi_way" != run ]; then
                 "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_coroutines.omg" "$TMPDIR_TEST/ffi_coroutines_$ffi_way" --target "$ffi_way" >/dev/null 2>&1
@@ -1660,7 +1664,7 @@ EOF
             fi
             assert_eq "C that takes seven megabytes of stack, called by coroutines ($ffi_way)" "6
 [6, 7]
-[8, end]
+[8, \"end\"]
 [9]
 9
 [2]
@@ -1669,7 +1673,7 @@ RuntimeError
 RuntimeError
 [true, 5]
 went on
-[false, fine]" "$(ffi_co 2>&1 | tr -d '\r')"
+[false, \"fine\"]" "$(ffi_co 2>&1 | tr -d '\r')"
         done
     fi
 else

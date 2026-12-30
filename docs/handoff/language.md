@@ -110,6 +110,15 @@ looks further. In machine code a place that stores notes the shape of the object
 compares those the next time. A class that is made later in the same block puts itself into the lists that wait for it (`cc_ahead`).
 In `src/flow.omg` what is read out of a field with a type is cut down to that type (`fit_field`), also of an object that anybody may have changed.
 
+The third is interfaces, and types behind `is`. For the runtimes an interface is a list of names: where the list of classes of
+`_omg_fits(value, kinds, classes)` has a class, it can have a list of texts, and a dict fits when it has them all, itself or as methods.
+The compiler makes those lists once, when the program begins (`cc_make_interfaces`), and loads them like variables. `x is TYPE` is the same call; `1024` in
+the kinds stands for `x is y`, where `y` has to be a class. In machine code `rt_fits_one` notes the answer for the shape of the object and what
+was asked in 256 rows. Whatever can change such an answer without another shape (a method that is stored in a class, `__parent__`) has to call `rt_fits_changed`.
+`src/types.omg` compares what is said about members (`misfit`), and `src/flow.omg` what is there for certain (`surely_fits`) and
+what may be (`may_have`): `--check` speaks up only where a name is missing for certain or a promise is broken for certain. An interface that speaks of itself makes
+such questions go round in circles, so they stop at what they are asking already.
+
 `tools/lib` has them too, for what 35 suites give its procs. Where a list of bytes is asked for, the
 type is `[Int]`, because plain lists of numbers work as well. Loops that are worth it take `Bytes`
 and are handed one: `bytes_of` in `std/deflate/unpacking.omg`. That and the types made gzip 19 % faster, md5sum 12 %
@@ -128,7 +137,8 @@ hands on what another proc gives.
 
 1. Of the 1,800 `except` blocks in the repository nearly all take every error. Where one means a
    missing key or a missing file, say so.
-2. Fields of classes cannot have types ([ADR 13](../adr/0013-optional-types.md)).
+2. Interfaces and type parameters ([ADR 75](../adr/0075-types-for-whole-programs.md)); tasks and generators, which are made
+   of the coroutines that every back end has now ([ADR 76](../adr/0076-tasks.md)).
 3. Compression, TLS and HTTP are in `tools/lib`, not in `std/`.
 4. Speed: `rt_index` with a dict and a text, `length(self.x)`, `list_pop` and `has_key` in place,
    growing in place for variables that closures share and for fields. Kernels for ARM
@@ -141,6 +151,16 @@ Smaller things that are known and not repaired:
 - JavaScript says `Infinity` where the others say `inf` in the text of an error.
 - `omg FILE` does not give back a text or a byte list of 256 KiB and more that only the program's end
   frees.
+- An object that holds its own coroutine is never given back once that has begun and not ended: about 6 KB for each in
+  machine code. The search for values that hold each other does not look into a stack that stands still.
+- A chain of files that import the next one in both branches of an `if` doubles the program with each file: 126 MB of
+  bytecode for 18 of them (`cc_put_module`, since ADR 108).
+- `omg --test --only TEXT` that fits no test ends with 0. `omg --build a.omg a.omg` writes over the source, `omg --build` to a
+  device sets its mode, and through a link it cannot replace a program that is running.
+- 1,000 comprehensions in one proc take machine code 20 s, 4,000 `defer` in blocks of one proc the compiler 5 s.
+- `co_fail(c, "")` goes on in the interpreter as `co_run` does, and is an error elsewhere.
+- `install.ps1`: an update that is refused when `bin` has moved already leaves no omg; running it again puts it there.
+  `fish_add_path` stays when omg is uninstalled.
 - `pty_write` to a closed terminal raises in machine code and returns -1 through C.
 - `--check` says of `alloc f := b[name]` and `f()` that an Int cannot be called, where `b: {Int}` is an object
   that has such a method.
@@ -160,7 +180,7 @@ Smaller things that are known and not repaired:
   Windows has no Python, so its test is skipped there. Not tried in a debugger from Microsoft
   (it is DWARF, not PDB).
 - Machine code for macOS and for Linux on ARM runs on GitHub's machines and in emulators, nowhere
-  else. There are no windows and no sound on macOS.
+  else. Windows, sound and lldb on macOS were seen on GitHub's Macs with Intel processors, not on one with ARM.
 - Windows itself is GitHub's Windows Server and Wine. No desktop version was tried by a test.
 
 ## How mistakes were found
@@ -200,5 +220,9 @@ The suites find less than these. Use them after every change to the compiler or 
 - `time_set` and `clock_adjust` change the clock of the machine. Try them only in a virtual one.
 - `omg` from before pull request 158 deletes from the root of the disk when `files.remove_tree`
   gets an empty path. Never run the tests of `std/files` with one.
+- `std/crypto` stands on `_omg_digest` and `_omg_cipher` ([ADR 123](../adr/0123-secrets-in-constant-steps.md)). A loop in
+  `src/backends/ciphers.omg` is written once for x86-64 and ARM with the steps of `kernels.omg`; test it in QEMU
+  with `-cpu max` and `-cpu cortex-a53`, which has none of the special instructions, and compare it with OpenSSL
+  (`CRYPTO_CASES=6000 LIBRARY=crypto tests/run.sh library`).
 - Nothing may put an address into the output of a back end, only distances.
 - CI's Linux machines differ by a factor of 2. A test counts silence, not total time.

@@ -157,7 +157,7 @@ start and the interrupts that are written in assembler. Call
   `__fadd` and the rest.
 - The name of a proc, used as a value, is its address.
 - `for i in a..b` works. Lists, dicts, builtins, closures, `emit`,
-  `try`, `defer`, `raise` and `import` do not exist here and are refused when the
+  `try`, `defer`, `yield`, `raise` and `import` do not exist here and are refused when the
   program is built. `.field` and `[i]` work on an address with a
   [layout](#layouts). A program in several files is joined into one
   before it is compiled, as `build_os.omg` does.

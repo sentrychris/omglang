@@ -33,7 +33,7 @@ windows or sound do not work as JavaScript.
 Keep top-level code small: declare globals, define procs, call
 `main()`. Code inside procs gets fresh variables per call, real tail
 calls and closures that behave; top-level names are globals that every
-proc shares and that cannot be declared twice.
+proc shares.
 
 <!-- omg: part -->
 ```omg
@@ -89,7 +89,7 @@ import "std/str" as str
 
 alloc words := "  alpha, beta, gamma  " |> str.trim |> str.split(", ")
 emit words |> list.reverse |> json.stringify   # ["gamma","beta","alpha"]
-emit list.sort_on(words, length)   # [beta, alpha, gamma]
+emit list.sort_on(words, length)   # ["beta", "alpha", "gamma"]
 ```
 
 A proc passed as an argument (named, or an inline `proc(w) { ... }`) is called like any
@@ -263,7 +263,8 @@ value.
   `name.proc(...)` (with matching arity) directly to `CALL`/`TCALL`
   with no dict-lookup overhead; only dynamic, reassigned, or shadowed
   aliases pay the dict-lookup cost.
-- `bin/omg --fmt [--check] file.omg...` formats source files;
+- `bin/omg --fmt [--check] file.omg...` writes files, or all files in a folder, in the one style there is
+  ([ADR 104](../adr/0104-one-way-to-write-a-program.md)): spaces, indentation, empty lines. Line breaks and columns stay yours;
   `tools/dev/omg-deps.omg` prints an import tree.
 
 ## Checking a program on every back end

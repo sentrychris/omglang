@@ -529,6 +529,22 @@ nobody answers there, and raises `NetError.Busy` when somebody does or
 when the file is not a socket. Of several programs that ask for the same
 path at the same moment, one gets it (not promised on Windows).
 
+#### Sockets that somebody hands over
+
+A program can be started with sockets that are open already. The host `"fd:3"` is the one that it has as descriptor 3: `tcp_listen("fd:3", 0)`
+for one that listens, `tcp_connect("fd:3", 0)` for one that is connected. The port is not looked at. Whoever starts it says which
+handle is to be which descriptor:
+
+<!-- omg: not on a page -->
+```omg
+alloc listener := tcp_listen("0.0.0.0", 443)          # only root may do that
+process_start(["./server"], {fds: {"3": listener}, user: {uid: 1000, gid: 1000, groups: []}})
+```
+
+`systemd` does the same for a service with a `.socket` file. Each of them can be taken once. When there is none, or when it is a
+descriptor that this program has opened itself, it is `NetError.NotFound`. On Windows it is `NetError.Unsupported`.
+[`workers.listen`](std/workers.md) does all this for servers.
+
 `tcp_read`, `tcp_write` and `tcp_poll` take more than sockets: the pipes
 of a program started with
 [`process_start`](03-language-tour.md#starting-programs), the terminal

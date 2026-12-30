@@ -10,7 +10,7 @@ import "std/str" as str
 import "std/list" as list
 
 emit str.pad_left("7", 3, "0")                # 007
-emit list.sort(["pear", "apple", "fig"])      # [apple, fig, pear]
+emit list.sort(["pear", "apple", "fig"])      # ["apple", "fig", "pear"]
 ```
 
 To look for something: [all of it on one page](all.md). What needs no import, such as `length`,
@@ -68,10 +68,10 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | --- | --- |
 | [`std/json`](json.md) | Reading and writing JSON (RFC 8259). |
 | [`std/yaml`](yaml.md) | The settings of many other programs, and any data that people should be able to read (YAML 1.2). |
-| [`std/csv`](csv.md) | Tables as text, as spreadsheets save and open them (CSV, RFC 4180). |
 | [`std/toml`](toml.md) | Settings that people write by hand (TOML 1.0). |
 | [`std/ini`](ini.md) | Settings in lines with `name = value` below `[section]`, as many programs have them. |
-| [`std/crypto`](crypto.md) | Checksums, and proof that a message is from somebody who knows a secret. |
+| [`std/csv`](csv.md) | Tables as text, as spreadsheets save and open them (CSV, RFC 4180). |
+| [`std/crypto`](crypto.md) | Secrets kept, checksums, and proof that a message is from somebody who knows a key. |
 | [`std/html`](html.md) | HTML, read as a browser reads it. |
 | [`std/xml`](xml.md) | XML, read and written: feeds, maps of sites, drawings, answers of older services, and the files inside of documents. |
 | [`std/template`](template.md) | Texts with places to fill in, for web pages, mails and configuration files. |
@@ -114,5 +114,6 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 
 | Module | What it is for |
 | --- | --- |
+| [`std/tasks`](tasks.md) | Do several things at once: answer many connections, wait for several programs, stop what takes too long. |
 | [`std/workers`](workers.md) | Spread work over the processors of the machine. |
 | [`std/ffi`](ffi.md) | Calling libraries that are written in C, and the memory they work with. |

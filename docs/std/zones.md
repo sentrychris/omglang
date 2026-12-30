@@ -9,7 +9,7 @@ import "std/zones" as zones
 ```
 
 Programs use `std/time`. This is for machines without /usr/share/zoneinfo: the clock of
-each place as it is now and will be, as a POSIX rule, and not as it was in the past.
+each place as it is now and will be, as a POSIX rule, and what it was since 1970.
 Written by tools/lib/make_zones.omg from release 2026f of the IANA time zone database,
 which is in the public domain.
 

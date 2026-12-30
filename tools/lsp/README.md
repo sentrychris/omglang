@@ -18,14 +18,14 @@ It never runs the program that is being written.
 
 | In the editor | |
 | ------------- | - |
-| Problems while typing | Syntax errors with the compiler's own words, exact places and hints, several at once; names that nobody has declared, with "Did you mean ...?"; wrong numbers of arguments; what is declared twice, never used or never reached; imports that are not there or go round in a circle; storing into a module |
+| Problems while typing | Syntax errors with the compiler's own words, exact places and hints, several at once; names that nobody has declared, with "Did you mean ...?"; wrong numbers of arguments; what is declared twice, never used or never reached; imports that are not there or go round in a circle; storing into a module; what will go away, struck through |
 | Kinds of values | What `omg --check` finds, when typing rests and after saving, with the text of the editor and not that of the disk |
 | Completion | Behind a dot what a module, a class, an object or a dict has; in the quotes of an import files, `std/` and packages; elsewhere the names that can be used there, builtins, and keywords where they fit |
 | Words about a name | What it is, the comment that is written above it, what a dict or a class has in it; the documentation of builtins, keywords, operators and types; numbers in other notations |
 | The call around the cursor | Its parameters, and which one is next |
 | Going somewhere | To the declaration, to all uses in all files, through the names of the file and of the project |
 | Another name | In all files, unless it would mean something else then |
-| Repairs | The name that was meant, `alloc` where it is missing or too much, words of other languages (`while`, `let`, `null`), imports that nobody uses |
+| Repairs | The name that was meant, the one that takes the place of an outdated one, `alloc` where it is missing or too much, words of other languages (`while`, `let`, `null`), imports that nobody uses |
 | The rest | Outline, folding, links to imported files, colours by meaning, formatting as `omg --fmt` does it, all or some lines |
 
 Files can import by relative paths, from `std/` and from the packages of a
@@ -114,7 +114,7 @@ All of them are `true` when nothing is said:
   the server has looked at. If several changes come at once it looks at the last
   one only.
 - Code of a problem: `problem.code` (`syntax`, `undefined-name`, `arity`,
-  `kinds`, ...). The first line of `message` is what was found, a second one a hint.
+  `outdated`, `kinds`, ...). The first line of `message` is what was found, a second one a hint.
 - Send changes in the order in which they were made. Several in one message are
   as good as one, and faster.
 - After a change ask for `textDocument/semanticTokens/full/delta`, not for all
@@ -156,8 +156,7 @@ completion works in the middle of a line that is not finished.
 | `kinds.omg` | The second process, which looks at kinds of values with `src/types.omg` |
 | `semantic.omg` | Colours by meaning |
 | `render.omg` | What is shown about something, as Markdown |
-| `format.omg` | The formatter, also behind `tools/dev/omg-fmt.omg` |
-| `words.omg` | What is said about builtins, keywords and operators, written by hand |
+| `tables.omg` | What is said about builtins, keywords and operators: the tables of [`src/words.omg`](../../src/words.omg), which is written by hand and which `omg --doc` shows as well |
 
 From the compiler it takes the tables of keywords, builtins and types, how an
 import is resolved, and the hints of `src/diagnostics.omg`. The lexer and the
@@ -165,7 +164,7 @@ parser are its own, since those of the compiler have no places in a line and sto
 first error; the tests hold both to the same first error on thousands of broken
 files.
 
-A new builtin goes into `words.omg`, with an example. The suite runs that, and compares
+A new builtin goes into `src/words.omg`, with an example. The suite runs that, and compares
 what it prints with what stands behind `# →`; an example that needs a network, a terminal or
 the like says `runs: false`. New syntax needs `lexer.omg` and `tree.omg`, and
 usually `analysis.omg`. The suite notices when any of it was forgotten.

@@ -89,10 +89,11 @@ class Talk:
                 while b"\r\n.\r\n" not in self.buffer[-70000:]: self.more()
                 data, self.buffer = self.buffer.split(b"\r\n.\r\n", 1)
                 if self.manner == "breaks": return
-                if self.manner == "slow": time.sleep(1.2)
                 if re.search(rb"(?<!\r)\n|\r(?!\n)", data): self.say("554 5.6.0 a line without its end"); continue
                 data = re.sub(rb"(?m)^\.", b"", data) + b"\r\n"
                 self.keep(sender, to, options, data)
+                if self.manner == "slow": time.sleep(1.2)
+                if self.manner == "leaves": self.sock.sendall(b"250 2.0.0 taken\r\n421 4.4.2 too late\r\n"); return
                 sender, to = None, []
                 self.say("250 2.0.0 taken")
             elif word == "RSET": sender, to = None, []; self.say("250 2.0.0 forgotten")
@@ -125,7 +126,7 @@ def serve(listener, manner):
 
 
 ports = {}
-for manner in ("tls", "starttls", "plain", "inject", "silent", "breaks", "slow"):
+for manner in ("tls", "starttls", "plain", "inject", "silent", "breaks", "slow", "leaves"):
     listener = socket.create_server(("127.0.0.1", 0))
     ports[manner] = listener.getsockname()[1]
     threading.Thread(target=serve, args=(listener, manner), daemon=True).start()

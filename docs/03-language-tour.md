@@ -28,7 +28,7 @@ a file as OMG source (so editors and tools can recognize it).
 | Float   | `3.14`, `1.0e-3`, `3.141_592`       |
 | String  | `"hello"`, `"line\n"`, `f"hi {name}"` |
 | Bool    | `true`, `false`                     |
-| None    | `none`; also produced when a `proc` falls off the end without `return`. `emit` of `none` prints a blank line. |
+| None    | `none`; also produced when a `proc` falls off the end without `return`. `emit none` prints `none`. |
 | List    | `[1, 2, 3]`, `[]`, `["a", 5, true]` |
 | Dict    | `{name: "Ada", age: 36}`            |
 | Closure | from `proc` definitions or inline `proc(x) { ... }` expressions |
@@ -88,9 +88,17 @@ Use `alloc` once per name per scope. Re-declaring inside a loop body is fine
 emit "hello"        # hello   ← and ends the line
 emit 42 + 8         # 50
 emit [1, 2, 3]      # [1, 2, 3]
+emit ["1", 1, none] # ["1", 1, none]
 ```
 
 `emit` is a statement, not a function. It always takes one expression.
+
+A text on its own is shown as it is, and `none` as `none`. Inside a list, a
+dict or an object both are shown as they are written in a program: a text in
+quotes, with `\n` for the end of a line, and `none`. A key of a dict has quotes
+only when it is no word, `{name: "Ada", "two words": 2}`. The same goes for `+`
+and f-strings, which make the same text of a list. To show texts to people,
+put them together: `list_join(names, ", ")`.
 
 ## Long expressions
 
@@ -327,6 +335,37 @@ It works for every kind of proc: methods, `init`, procs without a name
 and procs in a variable. With a type, the value comes behind it:
 `proc wait(seconds: Float := 1.0)`.
 
+### Arguments with names
+
+A call can say which parameter a value is for. Then nobody has to look up what
+the `true` in `resize(photo, 800, none, true)` does, and one can leave out what
+comes before it:
+
+```omg
+proc resize(photo, width := 800, height := width / 2, sharp := true) {
+    return f"{photo}: {width} x {height}, {sharp ? "sharp" : "soft"}"
+}
+emit resize("cat", sharp: false)            # cat: 800 x 400.0, soft
+emit resize("cat", height: 10, width: 20)   # cat: 20 x 10, sharp
+```
+
+- The arguments with names come last, in any order. Their values are worked out in
+  the order in which they stand.
+- Whoever writes the proc does nothing for it. It works for procs, methods,
+  classes (`Point(x: 1, y: 2)`, with the names in `init`), `super.init(name: n)`,
+  `x |> f(b: 1)` and a proc in a variable.
+- A name that the proc does not have, one that gets two values and one that is
+  missing are errors, before the program begins where the compiler knows what is
+  called: `'resize' has no parameter 'widht' (did you mean 'width'?)`.
+- **So the names of parameters belong to what a module offers.** One that begins
+  with `_` has no name for callers: `proc sum(xs, _from := 0)` keeps it for itself.
+- Built-in functions such as `length` have no names for their arguments.
+
+It costs nothing where the compiler knows the proc; the call is the same as without
+names. Otherwise finding the right place costs about as much as calling with fewer
+arguments than there are parameters. The [decision record](adr/0086-arguments-with-names.md)
+says why it is this way.
+
 ### Types, where you want them
 
 You can write down what a parameter, a result or a variable is:
@@ -381,6 +420,39 @@ emit account.cents                      # 500
 Such a field holds what it says for as long as the object is there. Each store is tested, in the methods and
 from outside, so `account.cents := "all of it"` is a TypeError that says `Account.cents must be Int, not String`.
 
+An interface says what something has to have, whatever it is. No class says that it fits one: it fits when the fields
+and methods are there.
+
+```omg
+interface Shape {
+    alloc name: String
+    proc area(): Float
+}
+class Square {
+    alloc name := "square"
+    alloc side := 2.0
+    proc area(): Float { return self.side * self.side }
+}
+proc describe(shape: Shape): String {
+    return f"a {shape.name} of {shape.area()}"
+}
+emit describe(Square())                 # a square of 4.0
+emit describe({name: "dot", area: proc() { return 0.0 }})       # a dot of 0.0
+```
+
+`is` asks whether a value fits a type. Any type that has a name can stand behind it:
+
+```omg
+type Id := Int | String
+interface Named { alloc name: String }
+proc show(x) {
+    if x is Named { return x.name }
+    if x is Id { return f"number {x}" }
+    return x is None ? "nothing" : "something else"
+}
+emit [show({name: "Ada"}), show(7), show(none), show([])]     # ["Ada", "number 7", "nothing", "something else"]
+```
+
 Types are never needed, but what is written holds. This raises a
 TypeError that names the parameter, at the call and not three calls later:
 
@@ -397,7 +469,99 @@ items included. It also knows what operators and builtins take, so it
 finds `length(5)` in a program that has no types at all.
 
 Two decision records say why it is this way: [the first types](adr/0013-optional-types.md) and
-[types for whole programs](adr/0075-types-for-whole-programs.md), of which the first two steps are built.
+[types for whole programs](adr/0075-types-for-whole-programs.md), of which the first three steps are built.
+
+### Generators: one value after the other
+
+A proc with a `yield` in it hands out values one by one, and `for` takes them:
+
+```omg
+proc countdown(n) {
+    emit "begin"
+    loop n > 0 {
+        yield n
+        n -= 1
+    }
+    emit "end"
+}
+for x in countdown(3) { emit x }        # begin, 3, 2, 1, end
+```
+
+A call of such a proc runs nothing of it yet. It gives a `Generator`, and the
+loop runs that from one `yield` to the next. So nothing has to be there before
+it is needed, and the caller can stop at any time. That suits what comes bit by
+bit, what is large, and what has no end:
+
+```omg
+proc pieces(path) {
+    alloc f := file_open(path, "rb")
+    defer file_close(f)
+    loop true {
+        alloc piece := file_read(f, 65536)
+        if length(piece) == 0 { return }
+        yield piece
+    }
+}
+
+proc has_a_zero(path) {
+    for piece in pieces(path) {
+        if 0 in piece { return true }       # the file is closed here, too
+    }
+    return false
+}
+```
+
+- **However the loop ends, the generator ends with it**: at the last value, by
+  `break` or `return`, or by an error. Its `finally` and `defer` are carried out then.
+- `return` without a value ends a generator early. With a value it is a
+  SyntaxError: what it gives is what it yields.
+- One generator is for one loop. A second loop over the same one is a
+  ValueError; call the proc again for another.
+- `[f(x) for x in g]`, `[*g]` and `x in g` take a generator too, and so does
+  `for i, x in g`, where `i` counts from 0. The first two make a list of
+  all the values, so not for one that never ends.
+
+Without a loop, `g.next()` gives the next value, and `none` when there is none
+left, or what stands in the brackets: `g.next("over")`. `g.close()` ends it. Two
+side by side:
+
+```omg
+proc down(n) { loop n > 0 { yield n  n -= 1 } }
+proc letters() { for c in "abc" { yield c } }
+alloc first := down(2)
+alloc second := letters()
+loop true {
+    alloc n := first.next()
+    if n == none { break }
+    emit f"{n}{second.next()}"          # 2a ← and 1b in the second turn
+}
+second.close()
+```
+
+A class whose objects go into `for` writes its [`__iter__`](#operators-for-your-own-classes)
+best with `yield`:
+
+```omg
+class Tree {
+    proc init(value, left := none, right := none) {
+        self.value := value
+        self.left := left
+        self.right := right
+    }
+    proc __iter__() {
+        if self.left != none { for x in self.left { yield x } }
+        yield self.value
+        if self.right != none { for x in self.right { yield x } }
+    }
+}
+emit [*Tree(2, Tree(1), Tree(3))]       # [1, 2, 3]
+```
+
+As a type it is written `Generator`: `proc countdown(n: Int): Generator`. `yield`
+is a word only at the beginning of a statement, with a value behind it. A value
+from a generator costs about 100 ns. Of a list that is there anyway, a loop
+over the list is much faster. The
+[decision record](adr/0084-generators.md) says why it is this way.
 
 ## Classes & inheritance
 
@@ -522,7 +686,7 @@ object is `none`. A method whose name begins and ends with `__` and that is
 not in this table (nor `__call__`) is an error, so that a slip is found at once.
 
 `__iter__` gives a list, a dict or a text to go through, or another object that
-has an `__iter__`:
+has an `__iter__`. It can also [`yield`](#generators-one-value-after-the-other) the values:
 
 ```omg
 class Deck {
@@ -533,7 +697,7 @@ class Deck {
 }
 alloc deck := Deck()
 for card in deck { emit card }         # ace, king, queen
-emit [length(deck), deck[-1], "king" in deck]      # [3, queen, true]
+emit [length(deck), deck[-1], "king" in deck]      # [3, "queen", true]
 ```
 
 The [decision record](adr/0080-operators-for-classes.md) says why it is this way,
@@ -674,7 +838,7 @@ emit d.name                # Ada
 emit d["age"]              # 36
 d.email := "ada@example.com"
 emit dict_delete(d, "age") # true   ← it was there
-emit dict_keys(d)          # [name, email]
+emit dict_keys(d)          # ["name", "email"]
 for k, v in d {
     emit f"{k}: {v}"
 }
@@ -682,12 +846,17 @@ for k, v in d {
 # Spread (`**`) merges dicts into a new mutable dict (later keys win):
 alloc merged := {**d, role: "architect", name: "Ada Lovelace"}
 
+# A key in brackets is worked out:
+alloc field := "email"
+alloc change := {[field]: "ada@example.org", ["old " + field]: none}
+
 # Dict comprehensions:
 alloc squares := {f"n{i}": i * i for i in 1..=3}    # {n1: 1, n2: 4, n3: 9}
 alloc doubled := {k: v * 2 for k, v in {a: 1, b: 2} if v > 1}
 ```
 
-`d.x` and `d["x"]` are interchangeable; the key is always a string.
+`d.x` and `d["x"]` are interchangeable; the key is always a string. In braces a
+key needs quotes only when it is no word: `{if: 1, "two words": 2}`.
 `dict_delete(d, k)` removes a key in place and returns `true` if it was
 present or `false` if absent (`FrozenWriteError` on a frozen dict).
 
@@ -708,7 +877,8 @@ line. `err` is a string with the formatted error: `"<Kind>: <message>"`,
 and `except` is optional when `finally` is present (`try { ... } finally { ... }`).
 A `finally` block always executes on normal exit, after `except`, before
 re-raising an uncaught error (preserving its exact error kind), and on
-`return`, `break`, or `continue`.
+`return`, `break`, or `continue`. No jump leads out of the block itself: it would make an error
+disappear, so that is a SyntaxError.
 
 ### `defer`
 
@@ -982,7 +1152,7 @@ The options of `process_start`, all of them optional:
 | `ignore` | a list of signals that it does not hear, such as `["HUP"]`. Not on Windows |
 | `pty` | `true` or `[rows, columns]` gives it a terminal of its own instead of streams; see below |
 | `user` | `{uid: 1000, gid: 1000, groups: [29, 44]}`: who it runs as. Only root may; see below. Not on Windows |
-| `fds` | a dict of more descriptors for it: numbers from 3 on, written as strings, and the handles it gets under them; `none` closes one that it would inherit. Not on Windows |
+| `fds` | a dict of more descriptors for it: numbers from 3 on, written as strings, and the handles it gets under them; `none` closes one that it would inherit. How the other program finds a socket: [here](09-http-server.md#sockets-that-somebody-hands-over). Not on Windows |
 
 A stream that is not named is the one your program has. A handle is one
 from `file_open`, the pipe of another program or a connection; give the
@@ -1158,7 +1328,7 @@ process_signal(p.pid, "CONT")
 emit process_event(p.process, -1).what          # continued
 process_signal(p.pid, "HUP")
 alloc e := process_event(p.process, -1)
-emit [e.what, e.signal, e.code]                 # [killed, HUP, 129]
+emit [e.what, e.signal, e.code]                 # ["killed", "HUP", 129]
 ```
 
 `process_event(process, timeout_ms)` waits as `process_wait` does, but
@@ -1177,7 +1347,7 @@ and those that come from a fault:
 signal_action("HUP", "ignore")                  # returns what it was
 signal_action("WINCH", "count")
 process_signal(getpid(), "WINCH")
-emit signals_seen()                             # [WINCH]
+emit signals_seen()                             # ["WINCH"]
 signal_action("WINCH", "default")
 ```
 
@@ -1210,6 +1380,74 @@ if e.what == "stopped" {
 The programs of a pipeline belong together: start the first one with
 `foreground: true` and the others with `group: first.pid`.
 
+## Several things at once
+
+A proc that waits holds up the program. With `std/tasks`, the others go on meanwhile:
+
+```omg
+;;;omg
+import "std/tasks" as tasks
+
+alloc words := tasks.group(proc(g) {
+    alloc a := g.start(proc() { sleep_ms(30) return "slow" })
+    alloc b := g.start(proc() { sleep_ms(20) return "faster" })
+    return [a.result(), b.result()]
+})
+emit list_join(words, " and ")    # slow and faster
+```
+
+That takes 30 milliseconds, not 50.
+
+`g.start` makes a **task** of a proc. A proc in a task is written as anywhere else, and may call what it
+likes. Another task can run only while this one waits: in `sleep_ms`, for a connection
+(`tcp_read` and its neighbours), a name, a packet, another program, a typed line, or another
+task. Between two of these nobody else changes what tasks share, so there is nothing to lock.
+
+`group` returns when all its tasks have ended. The first error in one of them ends the others
+where they wait, and is raised by `group`, so none is lost:
+
+```omg
+;;;omg
+import "std/tasks" as tasks
+
+try {
+    tasks.group(proc(g) {
+        g.start(proc() { try { sleep_ms(10000) } finally { emit "tidied up" } })
+        g.start(proc() { raise("NoTea", "the pot is empty") })
+    })
+} except err {
+    emit err
+}
+try {
+    tasks.within(20, proc() { sleep_ms(10000) })
+} except err: TimeoutError {
+    emit "it took too long"
+}
+```
+
+A server that answers all who call, each in a task of its own:
+
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/tasks" as tasks
+
+tasks.serve(tcp_listen("127.0.0.1", 8080), proc(connection) {
+    loop true {
+        alloc some := tcp_read(connection, 65536)
+        if length(some) == 0 { break }
+        tcp_write(connection, some)
+    }
+})
+```
+
+[`std/tasks`](std/tasks.md) also has channels, through which tasks hand each other values, and
+locks, and `map`, which does the same for many items at a time.
+
+**A task is ended with an error**, a `CancelledError`, where it waits. `finally` and `defer` run, but an
+`except` that names no kinds does not take it, because the task would go on. Reading
+and writing files, `emit` and calculations let nobody else run. JavaScript has no connections.
+
 ## Work on several processors
 
 A program uses one processor. When the same work is to be done for many
@@ -1228,20 +1466,69 @@ proc primes_below(n) {
     }
     return found
 }
-emit workers.map(primes_below, [10000, 20000, 30000, 40000])
+emit workers.map([10000, 20000, 30000, 40000], primes_below)
 ```
 
 It gives what `[primes_below(n) for n in ...]` gives, in the same order.
 The work is done by copies of the program, which see everything it has at
 that moment. What `work` changes, it changes in its copy; only what it
 returns comes back. That can be anything but a proc; for objects, name
-their classes: `workers.map_with(work, items, {classes: [Point]})`. An
+their classes: `workers.map_with(items, work, {classes: [Point]})`. An
 error in `work` is an error of `map`, which names the item.
 
 It is worth it when the work takes longer than starting the copies, which
 is about half a millisecond for four. On Windows each copy takes as long as
 starting a program. In JavaScript, and through C on Windows, programs cannot
 copy themselves, and the work is done one item after the other.
+
+When the work does not come all at once, a **crew** stays and gets one piece after the other. A piece costs a message and not a
+start, and while a task waits for the answer, others go on:
+
+```omg
+;;;omg
+import "std/workers" as workers
+
+alloc crew := workers.crew(proc(n) { return n * n }, 2)
+emit crew.ask(12)             # 144
+emit crew.map([1, 2, 3])      # [1, 4, 9]
+crew.close()
+```
+
+A server that should use all processors is a program that runs in copies. They accept from the same
+listener, one that crashes is replaced, and Ctrl-C ends them in order:
+
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/tasks" as tasks
+import "std/workers" as workers
+
+alloc listener := tcp_listen("127.0.0.1", 8080)
+workers.copies(proc(number) {
+    tasks.serve(listener, proc(connection) { tcp_write(connection, f"copy {number} is here\n") })
+})
+```
+
+Such a server can become a newer version of itself while people use it. It listens with `workers.listen`, and says which signal
+means that, and how long a copy may take to finish what it has begun:
+
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/json" as json
+import "std/tasks" as tasks
+import "std/workers" as workers
+
+alloc settings := json.parse(read_file("settings.json"))
+alloc listener := workers.listen("127.0.0.1", 8080)
+workers.copies(proc(number) {
+    tasks.serve(listener, proc(connection) { tcp_write(connection, settings.greeting) })
+}, workers.count(), {renew: "HUP", leave_ms: 10000})
+```
+
+After `kill -HUP` with its number the program is started once more, from its file as it is then, and reads its settings again. It gets
+the listening socket, and only when its own copies are at work do the older ones leave. No connection is refused in between. When the new one
+cannot begin, the old one goes on and says why ([`std/workers`](std/workers.md)). Not on Windows.
 
 The copies send their results with `value_to_bytes(v)`, which makes a
 byte list of any value, and `bytes_to_value(b)`, which gives the value
@@ -1278,8 +1565,8 @@ the last day of February, and a day later it is the same time of day, also
 when the clocks were changed in the night. An hour is always an hour.
 
 The past of a zone is in the files of the system (`/usr/share/zoneinfo`).
-Windows and browsers have none, and there a zone has the rule of today for
-all years. The names of months and days are English.
+Windows and browsers have none, and there the library's own table has it
+since 1970. The names of months and days are English.
 
 ## CLI args
 
@@ -1318,7 +1605,7 @@ import "std/str" as str
 
 alloc data := files.temp_dir() + "/data.txt"
 files.save(data, "first\nsecond\n")
-emit str.split_lines(read_file(data))            # [first, second]
+emit str.split_lines(read_file(data))            # ["first", "second"]
 ```
 
 ### Sort
@@ -1328,7 +1615,7 @@ import "std/list" as list
 
 emit list.sort([3, 1, 2])                        # [1, 2, 3]
 alloc people := [{name: "Linus", age: 21}, {name: "Ada", age: 36}]
-emit [p.name for p in list.sort_on(people, proc(p) { return p.name })]   # [Ada, Linus]
+emit [p.name for p in list.sort_on(people, proc(p) { return p.name })]   # ["Ada", "Linus"]
 ```
 
 ### Map & comprehensions (`std/list` also provides `map`, `filter`, `sort`)

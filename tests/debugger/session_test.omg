@@ -11,6 +11,8 @@ import "std/str" as str
 import "std/path" as path
 import "../../tools/debugger/begin.omg" as begin
 import "../../tools/debugger/express.omg" as express
+import "../../tools/debugger/machine.omg" as machine
+import "../../tools/debugger/session.omg" as session
 import "programs.omg" as programs
 
 alloc bad := 0
@@ -93,11 +95,12 @@ proc shown(s, text: String): String { return express.shown(s, s.evaluate(text, s
 proc where(s): String { return list_join([f.routine.name + ":" + f.line for f in s.frames(10)], " ") }
 proc told(e): String { return e == none ? "nothing" : (e.what == "stopped" ? e.why : e.what + " " + e.code) }
 
-# All that a program has written, once it has ended.
+# All that a program has written, once it has ended. One that stands for ever is a mistake.
 proc rest_of(h): String {
     alloc out := ""
     loop true {
         alloc more := []
+        if length(tcp_poll([h], [], 30000)[0]) == 0 { return out + " (and it is still there)" }
         try { more := tcp_read(h, 65536) } except _: NetError { }
         if length(more) == 0 { return out }
         out += bytes_to_string(more)
@@ -220,6 +223,22 @@ slept
     check("it runs on from there", process_wait(p.process, 5000), 0)
     s.close()
 
+    # A SIGSTOP that is still to come when it is let go, such as one of the debugger's own.
+    for how in ["let go", "closed"] {
+        p := process_start([ready.program], {stdin: "pipe", stdout: "pipe"})
+        sleep_ms(100)
+        s := ready.session()
+        s.start({pid: p.pid})
+        s.set_break(0, 3, {})
+        s.go()
+        tcp_write(p.stdin, to_bytes("all\n"))
+        s.wait(5000)
+        process_signal(p.pid, "STOP")
+        if how == "let go" { s.let_go() } else { s.close() }
+        check(f"{how} with a SIGSTOP on its way", rest_of(p.stdout), "heard all\nslept\n")
+        if process_wait(p.process, 1000) == none { process_kill(p.pid, true) }
+    }
+
     alloc said := ""
     try { ready.session().start({pid: 999999999}) } except err { said := err }
     check("nobody to take hold of", said, "ValueError: there is no such process")
@@ -268,7 +287,141 @@ proc vanishing(seed: Int, rounds: Int) {
         if begun + said != right or code != 0 { append(wrong, f"round {round}: {list_join(done, ", ")}, then {["TERM", "HUP", "closed", "closed"][kind]}: {code} {said}") }
     }
     check(f"{rounds} that lose their debugger end as they should", list_join(wrong, "\n    "), "")
-    check("some of them while they stood, some while they ran", stood > 0 and ran > 0, true)
+    check("most of them were still there then", stood + ran > rounds // 2, true)
+}
+
+# As TAILS, but it waits for a line first and is soon done.
+proc short(): String {
+    alloc text := str.replace(TAILS, "WORK", "20", -1)
+    return str.replace(text, "emit \"begun\"", "emit \"begun\"\nalloc line := stdin_readline()", -1)
+}
+# `n` instructions with the traps set, one by one. Returns whether the way back is in a register now, where
+# a proc that ends with a call has it for a moment.
+proc ahead(s, n: Int): Bool {
+    alloc regs := s.registers
+    for _ in 0..n {
+        if regs[machine.RIP] == session.TRAP or s.machine.one(s.pid) != 0 { break }
+        regs := s.machine.registers(s.pid)
+    }
+    return regs[machine.RCX] == session.TRAP
+}
+proc hold(s) {
+    s.machine.signal(s.pid, 19)
+    s.pausing := true
+    s.running := true
+    s.machine.go_on(s.pid, 0)
+}
+
+# A stop can come between any two instructions, also where a proc ends with a call and there is no way
+# back on the stack: the step goes on from there, and every call is still to be seen.
+proc everywhere() {
+    alloc ready := built("short", short())
+    alloc s := ready.session()
+    s.start({argv: [ready.program], stdin: "null", stdout: "null"})
+    alloc stops := 0
+    alloc between := 0
+    alloc odd := []
+    alloc ends := []
+    alloc e := none
+    loop true {
+        s.set_break(0, 9, {})
+        s.go()
+        e := s.wait(5000)
+        if told(e) != "break" { break }
+        s.breaks := []
+        alloc step := session.Step("out", s.frames(1)[0])
+        s.step := step
+        alloc first := stops
+        loop stops < first + 5000 {
+            s.set_traps()
+            if ahead(s, stops % 13 + 1) { between += 1 }
+            hold(s)
+            e := s.wait(5000)
+            alloc way := where(s)
+            if told(e) != "pause" {
+                append(ends, told(e) + " " + way)
+                break
+            }
+            stops += 1
+            s.step := step
+            if not str.ends_with(way, "<top-level>:29") { append(odd, way) }
+        }
+    }
+    check("it comes back from there", list_join([x for x in ends if x != "step <top-level>:29"], "\n    "), "")
+    check("the calls everywhere on the way", list_join(odd, "\n    "), "")
+    check("some of that was between two procs", length(ends) > 5 and stops > 300 and between > 30, true)
+    check("and it ends", told(e), "ended 0")
+}
+
+# A step from the first and the last instructions of a proc, where RBP is that of its caller.
+proc edges() {
+    alloc ready := built("short", short())
+    alloc wrong := []
+    for place in ["first", "second", "last"] { for kind in ["over", "into", "out"] {
+        alloc s := ready.session()
+        s.start({argv: [ready.program], stdin: "null", stdout: "null"})
+        s.set_break(0, 9, {})
+        s.go()
+        s.wait(5000)
+        s.breaks := []
+        # To deep(), which three() calls.
+        alloc here := none
+        loop here == none or here.name != "deep" { here := further(s) }
+        if place == "second" { here := further(s) }
+        if place == "last" { loop not (s.machine.read(s.pid, s.registers[machine.RIP], 1)[0] in [0xC2, 0xC3]) { here := further(s) } }
+        s.has_stopped()
+        alloc begun := where(s)
+        alloc f := s.frames(1)[0]
+        if kind == "over" { s.over(f) } elif kind == "into" { s.into(f) } else { s.out(f) }
+        alloc e := s.wait(5000)
+        alloc came := told(e) + (e.what == "ended" ? "" : " " + where(s))
+        alloc right := place == "last" ? "step " + begun[str_find(begun, " ") + 1:] : kind == "out" ? "step three:9 <top-level>:29" : "step deep:23 three:9 <top-level>:29"
+        if came != right { append(wrong, f"{kind} from the {place} of {begun}: {came}") }
+        if e.what == "ended" { continue }
+        s.go()
+        e := s.wait(5000)
+        if told(e) != "ended 0" { append(wrong, f"{kind} from the {place}, then {told(e)}") }
+    } }
+    check("steps from the edges of a proc", list_join(wrong, "\n    "), "")
+}
+# One instruction. The proc that it stands in then.
+proc further(s) {
+    s.machine.one(s.pid)
+    s.registers := s.machine.registers(s.pid)
+    return s.tables.proc_at(s.registers[machine.RIP] - s.base)
+}
+
+# The same moments, when the debugger goes.
+proc between() {
+    alloc ready := built("short", short())
+    alloc right := ""
+    alloc wrong := []
+    for i in 0..29 {
+        alloc p := process_start([ready.program], {stdin: "pipe", stdout: "pipe"})
+        alloc begun := bytes_to_string(tcp_read(p.stdout, 6))
+        alloc s := none
+        if i > 0 {
+            s := ready.session()
+            s.start({pid: p.pid})
+            s.set_break(0, 9, {})
+            s.go()
+        }
+        tcp_write(p.stdin, to_bytes("go\n"))
+        if i > 0 {
+            s.wait(5000)
+            s.step := session.Step("out", s.frames(1)[0])
+            s.set_traps()
+            loop not ahead(s, 1) { s.registers := s.machine.registers(s.pid) }
+            s.registers := s.machine.registers(s.pid)
+            ahead(s, i // 2)
+            if i % 2 == 0 { hold(s) }
+            s.close()
+        }
+        alloc said := rest_of(p.stdout)
+        alloc code := process_wait(p.process, 5000)
+        if i == 0 { right := said } elif said != right or code != 0 { append(wrong, f"{i}: {code} {said}") }
+    }
+    check("without a debugger from between two procs", list_join(wrong, "\n    "), "")
 }
 
 proc faults() {
@@ -281,6 +434,11 @@ proc faults() {
     check("where it was", str.ends_with(where(s), "deep:4 <top-level>:7"), true)
     s.go()
     check("and ends it", told(s.wait(5000)), "ended 139")
+}
+
+proc list_has(xs: List, x): Bool {
+    for y in xs { if y == x { return true } }
+    return false
 }
 
 # In a terminal of its own.
@@ -307,9 +465,14 @@ pausing()
 if vm { emit "(attaching left out: the interpreter cannot)" } elif may_attach() {
     attaching()
     alloc rest := args[(vm ? 4 : 3):]
+    between()
     vanishing(length(rest) > 0 ? int(rest[0]) : 1, length(rest) > 1 ? int(rest[1]) : 40)
 } else { emit "(attaching left out: not allowed here)" }
 if env_get("SystemRoot") == none {
+    if not vm {
+        everywhere()
+        edges()
+    }
     faults()
     terminal()
 } else { emit "(faults and a terminal left out: Windows has no signals, and OMG makes no terminals there)" }

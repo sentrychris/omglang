@@ -42,6 +42,7 @@ Working with text. [More](str.md)
 - [`str.center(s: String, width: Int, ch: String := " "): String`](str.md#center): `s` in the middle of `width` characters.
 - [`str.wrap(s: String, width: Int): String`](str.md#wrap): `s` in lines of at most `width` characters, broken between words.
 - [`str.chars(s: String): [String]`](str.md#chars): The characters of a text as a list.
+- [`str.quoted(s: String): String`](str.md#quoted): `s` as it is written in a program: in quotes, with `\n` for the end of a line.
 - [`str.reverse(s: String): String`](str.md#reverse): `s` from its end to its beginning.
 - [`str.index_of(s: String, sub: String): Int`](str.md#index_of): Where `sub` begins in `s`, or -1.
 - [`str.last_index_of(s: String, sub: String): Int`](str.md#last_index_of): Where the last `sub` in `s` begins, or -1.
@@ -124,8 +125,8 @@ Queues in which the most urgent comes first, and the largest few of many. [More]
 - [`heap.make_min_heap(): Dict`](heap.md#make_min_heap): A queue for numbers or texts in which the smallest comes first.
 - [`heap.make_max_heap(): Dict`](heap.md#make_max_heap): A queue for numbers or texts in which the greatest comes first.
 - [`heap.heap_sort(xs: List): List`](heap.md#heap_sort): The items of a list in order, as a new list.
-- [`heap.nlargest(xs: List, k: Int): List`](heap.md#nlargest): The `k` greatest of a list, the greatest first.
-- [`heap.nsmallest(xs: List, k: Int): List`](heap.md#nsmallest): The `k` smallest of a list, the smallest first.
+- [`heap.nlargest(xs: List, k: Int, key_fn: Proc | Dict | None := none): List`](heap.md#nlargest): The `k` greatest of a list, the greatest first: numbers, texts, or lists of those, of which the second counts when the first are equal.
+- [`heap.nsmallest(xs: List, k: Int, key_fn: Proc | Dict | None := none): List`](heap.md#nsmallest): The `k` smallest of a list, the smallest first, or those for which `key_fn` gives the least.
 
 ## std/math
 
@@ -366,7 +367,7 @@ Reading and writing piece by piece. [More](io.md)
 
 Taking paths of files apart and putting them together. [More](path.md)
 
-- [`path.is_abs(p: String): Bool`](path.md#is_abs): Does this path begin at the top, with `/`, `\` or a drive such as `C:/`?
+- [`path.is_abs(p: String): Bool`](path.md#is_abs): Does this path begin at the top, with `/`?
 - [`path.normalize(p: String): String`](path.md#normalize): The same path written in the shortest way: without `.`, `..`, doubled separators and one at the end.
 - [`path.join(a: String, b: String): String`](path.md#join): Two parts of a path put together.
 - [`path.join_all(parts: [String]): String`](path.md#join_all): Any number of parts put together.
@@ -382,6 +383,7 @@ Taking paths of files apart and putting them together. [More](path.md)
 
 What a program is told on the command line. [More](cli.md)
 
+- [`cli.warn(text: String)`](cli.md#warn): A line for the person who started the program: a warning, a mistake, how far it is.
 - [`cli.Program(name: String, about: String := "", version: String? := none)`](cli.md#program): A program, or one of its commands: `cli.Program("tasks", "Keep a list of things to do", "1.0")`.
 - [`flag(name: String, help: String := "", options: Dict := {})`](cli.md#programflag): Something that is switched on by its name: `--loud`.
 - [`option(name: String, help: String := "", options: Dict := {})`](cli.md#programoption): Something with a value: `--port 8080`.
@@ -442,7 +444,7 @@ What a program tells about its work, for whoever runs it. [More](log.md)
 The settings of a program: what is usual, a file, and the environment, which wins. [More](config.md)
 
 - [`config.Value(kind: String | Dict, options: Dict)`](config.md#value): What is known about one setting.
-- [`config.value(kind: String, options: Dict := {}): Value`](config.md#value): One setting of a shape, when its usual value does not say enough.
+- [`config.value(kind: String, options: Dict := {}): Value`](config.md#value-1): One setting of a shape, when its usual value does not say enough.
 - [`config.load(shape: Dict, options: Dict := {}): Dict`](config.md#load): The settings of a program, as a dict that looks like the shape.
 - [`config.show(shape: Dict, settings: Dict): Dict`](config.md#show): The settings with `***` in place of each secret that is not empty, to write them into a log.
 - [`config.describe(shape: Dict, env: String? := none): String`](config.md#describe): A text for people with all settings, one in a line, for `--help`: the name, the variable of the environment when `env` is given, what is needed, what is usual, and `about`.
@@ -468,7 +470,7 @@ Checks for your own programs. [More](test.md)
 - [`test.approx(actual: Int | Float, expected: Int | Float, eps: Int | Float := 0.000000001, label := none)`](test.md#approx): Do two numbers differ by `eps` at most?
 - [`test.raises(fn: Proc | Dict, kind: String := "", label := none): String`](test.md#raises): Does calling `fn` raise an error of this kind, or any if none is named?
 - [`test.skip(why: String)`](test.md#skip): Leave the test that is running, because it cannot be done here.
-- [`test.run(module: Dict, only: String := "", all: Bool := false): Dict`](test.md#run): Run the tests of a module: each proc whose name begins with `test_`, or only those with `only` in their names.
+- [`test.run(module: Dict, only: String := "", all: Bool := false, before: Proc? := none): Dict`](test.md#run): Run the tests of a module: each proc whose name begins with `test_`, or only those with `only` in their names.
 - [`test.suite(name: String): Dict`](test.md#suite): The other way, for a program that is its own test: a set of checks that are counted, and go on after one that does not hold.
 
 ## std/time
@@ -525,6 +527,20 @@ The settings of many other programs, and any data that people should be able to 
 - [`yaml.stringify(value): String`](yaml.md#stringify): The text for a value: a line for each key and each item, in their order, with two spaces for each level.
 - [`yaml.stringify_all(values: List): String`](yaml.md#stringify_all): The text for several documents, each behind a line `---`.
 
+## std/toml
+
+Settings that people write by hand (TOML 1.0). [More](toml.md)
+
+- [`toml.parse(text: String): Dict`](toml.md#parse): The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`.
+- [`toml.stringify(tbl): String`](toml.md#stringify): A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list.
+
+## std/ini
+
+Settings in lines with `name = value` below `[section]`, as many programs have them. [More](ini.md)
+
+- [`ini.parse(text: String, options: Dict := {}): Dict`](ini.md#parse): The settings: names above the first section stand in the dict itself, and each section is a dict in it.
+- [`ini.stringify(settings: Dict): String`](ini.md#stringify): The text for settings: first what stands in the dict itself, then a section for each dict in it.
+
 ## std/csv
 
 Tables as text, as spreadsheets save and open them (CSV, RFC 4180). [More](csv.md)
@@ -543,23 +559,9 @@ Tables as text, as spreadsheets save and open them (CSV, RFC 4180). [More](csv.m
 - [`csv.parse_dicts_with_delim(text: String, delim: String): [{String}]`](csv.md#parse_dicts_with_delim): As `parse_dicts`, with `delim` between the fields.
 - [`csv.stringify_with_delim(rows: [List], delim: String): String`](csv.md#stringify_with_delim): As `stringify`, with `delim` between the fields.
 
-## std/toml
-
-Settings that people write by hand (TOML 1.0). [More](toml.md)
-
-- [`toml.parse(text: String): Dict`](toml.md#parse): The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`.
-- [`toml.stringify(tbl): String`](toml.md#stringify): A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list.
-
-## std/ini
-
-Settings in lines with `name = value` below `[section]`, as many programs have them. [More](ini.md)
-
-- [`ini.parse(text: String, options: Dict := {}): Dict`](ini.md#parse): The settings: names above the first section stand in the dict itself, and each section is a dict in it.
-- [`ini.stringify(settings: Dict): String`](ini.md#stringify): The text for settings: first what stands in the dict itself, then a section for each dict in it.
-
 ## std/crypto
 
-Checksums, and proof that a message is from somebody who knows a secret. [More](crypto.md)
+Secrets kept, checksums, and proof that a message is from somebody who knows a key. [More](crypto.md)
 
 - [`crypto.hash(name: String, data: List | String): Bytes`](crypto.md#hash): The digest `name` of `data`, as bytes.
 - [`crypto.hash_hex(name: String, data: List | String): String`](crypto.md#hash_hex): The same in hexadecimal digits, as `md5sum`, `sha1sum` and the others write it.
@@ -578,6 +580,21 @@ Checksums, and proof that a message is from somebody who knows a secret. [More](
 - [`crypto.hkdf_extract(name: String, salt: List | String, key: List | String): Bytes`](crypto.md#hkdf_extract): The first half of HKDF (RFC 5869): what is by chance in `key`, which may be long and uneven, gathered in one digest named `name`.
 - [`crypto.hkdf_expand(name: String, key: List | String, info: List | String, count: Int): Bytes`](crypto.md#hkdf_expand): The second half of HKDF: `count` bytes made from `key`, which is what `hkdf_extract` gave.
 - [`crypto.pbkdf2(name: String, password: List | String, salt: List | String, turns: Int, count: Int): Bytes`](crypto.md#pbkdf2): PBKDF2 (RFC 8018): a key of `count` bytes from a password, by hashing again and again.
+- [`crypto.password_hash(password: String, turns: Int := _PASSWORD_TURNS): String`](crypto.md#password_hash): What to keep of a password, so that `password_check` can tell later whether somebody knows it.
+- [`crypto.password_check(password: String, kept: String?, turns: Int := _PASSWORD_TURNS): Bool`](crypto.md#password_check): Is it the password of which `password_hash` gave `kept`?
+- [`crypto.password_is_old(kept: String): Bool`](crypto.md#password_is_old): Was `kept` made with fewer turns than `password_hash` takes today, or in an older way?
+- [`crypto.encrypt(key, data: List | String, extra: List | String := ""): Bytes`](crypto.md#encrypt): `data` so that only somebody with the same `key` can read it, and that every change shows.
+- [`crypto.decrypt(key, data: List | String, extra: List | String := ""): Bytes`](crypto.md#decrypt): The data that `encrypt` was given, as bytes.
+- [`crypto.Cipher(name: String, key)`](crypto.md#cipher): A cipher for protocols and files that say themselves what the nonce is.
+- [`encrypt(nonce: List | String, data: List | String, extra: List | String := ""): Bytes`](crypto.md#cipherencrypt): The bytes of `data`, encrypted, and behind them the 16 of the proof.
+- [`decrypt(nonce: List | String, data: List | String, extra: List | String := ""): Bytes`](crypto.md#cipherdecrypt): The bytes that were given to `encrypt`.
+- [`encrypt_in(nonce: List | String, b: Bytes, from: Int, count: Int, extra: List | String := "")`](crypto.md#cipherencrypt_in): The same where the bytes are: `count` of them in `b` from the place `from`, and the proof goes into the 16 behind them.
+- [`decrypt_in(nonce: List | String, b: Bytes, from: Int, count: Int, extra: List | String := ""): Bool`](crypto.md#cipherdecrypt_in): And back: was everything right?
+- [`crypto.Aes(key, mode: String, iv: List | String | None := none)`](crypto.md#aes): AES (FIPS 197) by itself, for formats and protocols that ask for it.
+- [`begin(iv: List | String)`](crypto.md#aesbegin): Begins again with another `iv`, with the same key.
+- [`encrypt(data: List | String): Bytes`](crypto.md#aesencrypt): `data`, encrypted: as many bytes.
+- [`decrypt(data: List | String): Bytes`](crypto.md#aesdecrypt): And back.
+- [`crypto.cmac(key, data: List | String): Bytes`](crypto.md#cmac): CMAC with AES (RFC 4493): 16 bytes that only somebody can make who knows `key`.
 - [`crypto.crc32(data: List | String, sum: Int := 0): Int`](crypto.md#crc32): The CRC-32 of zip, gzip and PNG: a number from 0 to 4294967295.
 - [`crypto.fnv1a_64(data: List | String): Int`](crypto.md#fnv1a_64): FNV-1a with 64 bits, a quick number to sort things into groups by.
 
@@ -645,7 +662,7 @@ XML, read and written: feeds, maps of sites, drawings, answers of older services
 Texts with places to fill in, for web pages, mails and configuration files. [More](template.md)
 
 - [`template.Safe(text: String, sure: Bool := true)`](template.md#safe): HTML that is right as it is: `text` is not escaped. safe() makes one.
-- [`template.safe(text: String): Safe`](template.md#safe): A text that is HTML already, for the data of a template: it is written as it is.
+- [`template.safe(text: String): Safe`](template.md#safe-1): A text that is HTML already, for the data of a template: it is written as it is.
 - [`template.Template(text: String, options: Dict)`](template.md#template): A template that was read. compile() and Loader.load() make them.
 - [`render(data: Dict := {}): String`](template.md#templaterender): The text with everything filled in.
 - [`template.compile(text: String, options: Dict := {}): Template`](template.md#compile): Read a template, to fill it in later and perhaps many times.
@@ -774,7 +791,7 @@ A web server: pages, files and services for other programs. [More](http.md)
 - [`http.parse_http_date(s: String): Int`](http.md#parse_http_date): The other way, in seconds since 1970; -1 when it is no such date.
 - [`http.reason(status: Int): String`](http.md#reason): What a status is called.
 - [`http.server(options: Dict := {}): Server`](http.md#server): A server, which does nothing until `listen()`.
-- [`http.Server(loop_)`](http.md#server): What `server` gives.
+- [`http.Server(loop_)`](http.md#server-1): What `server` gives.
 - [`get(pattern: String, handler: Proc): Bool`](http.md#serverget): Answers GET, and HEAD, for the paths of a pattern.
 - [`post(pattern: String, handler: Proc): Bool`](http.md#serverpost): Answers POST, as `get` does GET.
 - [`put(pattern: String, handler: Proc): Bool`](http.md#serverput): Answers PUT, as `get` does GET.
@@ -861,7 +878,7 @@ Connections that nobody on the way can read or change (TLS 1.3 and 1.2). [More](
 - [`tls.Server(options: Dict)`](tls.md#server): What a server needs for all its connections, with the files read.
 - [`engine(): servers.Server`](tls.md#serverengine): The engine for one client, for programs that move the bytes themselves.
 - [`start(c): Connection`](tls.md#serverstart): The secure connection to a client that came.
-- [`tls.server(options: Dict): Server`](tls.md#server): The settings of a server.
+- [`tls.server(options: Dict): Server`](tls.md#server-1): The settings of a server.
 - [`tls.self_signed(names: [String] := ["localhost", "127.0.0.1", "::1"], days: Int := 365): Dict`](tls.md#self_signed): A certificate for these names and addresses, and its key, to try things out with.
 
 ## std/net
@@ -964,12 +981,12 @@ Programs with windows: buttons, texts, lists, tables, menus and dialogs. [More](
 - [`ui.Area(name: String, text: String := "", fn: Proc? := none)`](ui.md#area): Many lines to type into, otherwise as a `Field`.
 - [`ui.List(name, items := [], fn := none)`](ui.md#list): A list of texts of which one can be chosen; with `many` several.
 - [`ui.Table(name, columns, rows := [], fn := none)`](ui.md#table): Rows of values below the names of columns, which are made with `column`.
-- [`ui.column(title: String, width: Int := 0): Dict`](ui.md#column): A column of a `Table`: its name, and how wide it is, 0 for what is left over.
+- [`ui.column(title: String, width: Int := 0): Dict`](ui.md#column-1): A column of a `Table`: its name, and how wide it is, 0 for what is left over.
 - [`ui.MenuBar(menus: [List])`](ui.md#menubar): The menus at the top of a window: `ui.MenuBar([["File", items], ["Help", items]])`.
 - [`ui.item(text: String, key: String := "", fn: Proc? := none): Dict`](ui.md#item): Something in a menu: its text, a key that does the same, such as "Ctrl+S" or "" for none, and what it does.
 - [`ui.tick(text: String, on: Bool, fn: Proc): Dict`](ui.md#tick): Something in a menu that is on or off.
 - [`ui.more(text: String, items: [Dict] | Proc): Dict`](ui.md#more): A menu in a menu.
-- [`ui.line(): Dict`](ui.md#line): A line between the items of a menu.
+- [`ui.line(): Dict`](ui.md#line-1): A line between the items of a menu.
 - [`ui.message(win, title: String, says: String, kind: String := "info"): Dict`](ui.md#message): Tell something in a dialog.
 - [`ui.confirm(win, title: String, says: String, yes: String, danger: Bool, fn: Proc): Dict`](ui.md#confirm): Ask whether to do something.
 - [`ui.prompt(win, title: String, name: String, start: String, yes: String, fn: Proc): Dict`](ui.md#prompt): Ask for a line of text.
@@ -991,13 +1008,50 @@ Programs with windows: buttons, texts, lists, tables, menus and dialogs. [More](
 - [`ui.use_wishes(): Bool`](ui.md#use_wishes): The scale and the theme from the environment, once more.
 - [`ui.save_picture(win, path: String)`](ui.md#save_picture): Save what a window shows as a picture.
 
+## std/tasks
+
+Do several things at once: answer many connections, wait for several programs, stop what takes too long. [More](tasks.md)
+
+- [`tasks.Task(work, scope, group)`](tasks.md#task): What `start` gives: a task that runs or has ended.
+- [`result()`](tasks.md#taskresult): What its proc has returned.
+- [`cancel()`](tasks.md#taskcancel): Tells it to end: a CancelledError is raised where it waits.
+- [`tasks.Group(owner)`](tasks.md#group): What `group` hands to its proc, to start tasks with.
+- [`start(work: Proc | Dict): Dict`](tasks.md#groupstart): A new task that does `work()`.
+- [`cancel()`](tasks.md#groupcancel): Ends all its tasks, and its proc where that waits the next time.
+- [`tasks.group(work: Proc | Dict)`](tasks.md#group-1): Does `work(g)`, which starts tasks with `g.start`, and returns what that returns, once all the tasks have ended.
+- [`tasks.within(ms: Int, work: Proc | Dict)`](tasks.md#within): Does `work()` and returns what that returns, if it takes at most so many milliseconds.
+- [`tasks.shielded(ms: Int, work: Proc | Dict)`](tasks.md#shielded): The same for what still has to be done after the task was cancelled, such as telling the other side: `work()` can wait once more, for so many milliseconds.
+- [`tasks.pause()`](tasks.md#pause): Lets the others go on that can.
+- [`tasks.current()`](tasks.md#current): The task that runs, or `none` outside of tasks.
+- [`tasks.until_interrupted()`](tasks.md#until_interrupted): Waits until somebody wants the program to end: with Ctrl-C, or the system.
+- [`tasks.map(items: List, work: Proc | Dict, most: Int := 100): List`](tasks.md#map): Does `work(item)` for all of them, at most so many at a time, and returns the results in the order of the items.
+- [`tasks.first(works: List)`](tasks.md#first): Does all of these at once and returns what the first to end returns; the others are cancelled.
+- [`tasks.serve(listener: Int, handler: Proc | Dict, options: Dict := {})`](tasks.md#serve): Accepts connections and does `handler(connection)` in a task for each, for ever; closes the connection when that has ended.
+- [`tasks.Channel(room: Int := 0)`](tasks.md#channel): Hands values from one task to another.
+- [`send(value)`](tasks.md#channelsend): Puts a value in, and waits while there is no room.
+- [`more(): Bool`](tasks.md#channelmore): Is there a value, now or later?
+- [`receive()`](tasks.md#channelreceive): The oldest value; waits until there is one.
+- [`close()`](tasks.md#channelclose): Nothing more will be sent.
+- [`tasks.Lock(most: Int := 1)`](tasks.md#lock): For what only one task may do at a time, or only so many: `l.hold(work)` does `work()` when it is its turn, and lets the next one in when that has ended, also with an error.
+- [`hold(work: Proc | Dict)`](tasks.md#lockhold): Does `work()` when it is its turn, and returns what that returns.
+- [`take()`](tasks.md#locktake): Waits for its turn, and keeps the others out until somebody calls `give()`.
+- [`give()`](tasks.md#lockgive): Lets the next one in.
+
 ## std/workers
 
 Spread work over the processors of the machine. [More](workers.md)
 
 - [`workers.count(): Int`](workers.md#count): How many processors this program may use.
-- [`workers.map(work: Proc | Dict, items: List): List`](workers.md#map): What `work` makes of each item, in their order.
-- [`workers.map_with(work: Proc | Dict, items: List, options: Dict): List`](workers.md#map_with): The same with options: `workers`, how many copies, at most one for each item, and `classes`, those of the objects in the results.
+- [`workers.map(items: List | Proc | Dict, work: Proc | Dict | List): List`](workers.md#map): What `work` makes of each item, in their order.
+- [`workers.map_with(items: List | Proc | Dict, work: Proc | Dict | List, options: Dict): List`](workers.md#map_with): The same with options: `workers`, how many copies, at most one for each item, and `classes`, those of the objects in the results.
+- [`workers.crew(work: Proc | Dict, copies: Int? := none, classes: List := []): Dict`](workers.md#crew): Copies of this program that stay and wait for work: one for each processor, or `copies` of them.
+- [`workers.Crew(work: Proc | Dict, copies: Int? := none, classes: List := [])`](workers.md#crew-1): What `crew` gives.
+- [`ask(item)`](workers.md#crewask): What `work(item)` returns, done by one of the copies; waits until one is free.
+- [`map(items: List): List`](workers.md#crewmap): What `work` makes of each item, in their order.
+- [`close()`](workers.md#crewclose): The copies end; those that work do so when they are ready.
+- [`workers.listen(host: String, port: Int): Int`](workers.md#listen): The listening socket for this address, as `tcp_listen(host, port)` gives it.
+- [`workers.copies(work: Proc | Dict, n: Int? := none, options: Dict := {})`](workers.md#copies): Does `work(i)` in several copies of this program at once, with 0, 1, 2 and so on for `i`: one for each processor, or `n` of them.
+- [`workers.leaving(): Bool`](workers.md#leaving): Is this a copy that is to take no more work, since the program is to end or a later version does the work?
 
 ## std/ffi
 
@@ -1031,11 +1085,11 @@ Calling libraries that are written in C, and the memory they work with. [More](f
 - [`ffi.Callback(sig, fn)`](ffi.md#callback): A proc that C can call, at the address `ptr`: what `ffi.callback` gives.
 - [`free()`](ffi.md#callbackfree): C may not call it any more.
 - [`ffi.open(path: String): Library`](ffi.md#open): Load a library: a name that the system finds, or a path.
-- [`ffi.buffer(size: Int): Buffer`](ffi.md#buffer): Memory of so many bytes, all zero.
+- [`ffi.buffer(size: Int): Buffer`](ffi.md#buffer-1): Memory of so many bytes, all zero.
 - [`ffi.from_bytes(b: List): Buffer`](ffi.md#from_bytes): Memory with these bytes in it.
 - [`ffi.from_cstr(s: String): Buffer`](ffi.md#from_cstr): Memory with a text in it as C has them, with a zero byte at its end.
 - [`ffi.from_wstr(s: String): Buffer`](ffi.md#from_wstr): Memory with a text in it as functions of Windows want them whose names end with `W`.
 - [`ffi.struct_def(fields: List): Struct`](ffi.md#struct_def): A `struct`, from a list of its fields in their order: `[name, kind]`, or `[name, kind, count]` for an array.
-- [`ffi.callback(sig: String, fn: Proc | Dict): Callback`](ffi.md#callback): A proc for a function that wants the address of one.
+- [`ffi.callback(sig: String, fn: Proc | Dict): Callback`](ffi.md#callback-1): A proc for a function that wants the address of one.
 - [`ffi.is_windows(): Bool`](ffi.md#is_windows): Is this Windows?
 - [`ffi.libc(): Library`](ffi.md#libc): The C library of the system: `msvcrt.dll` on Windows, and what every program is linked with elsewhere.

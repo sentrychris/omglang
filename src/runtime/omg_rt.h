@@ -169,7 +169,13 @@ __asm__(
 #ifdef OMG_COROUTINES
 #ifndef _WIN32
 #include <sys/mman.h>
-#include <ucontext.h>     /* for processors that omg_switch() is not written for */
+/* For processors that omg_switch() is not written for. Only there: Apple's
+ * header is an error for a program that does not ask for old rules. */
+#if defined(OMG_UCONTEXT) || !(defined(__aarch64__) || defined(__x86_64__) && !defined(__ILP32__))
+#undef OMG_UCONTEXT
+#define OMG_UCONTEXT 1
+#include <ucontext.h>
+#endif
 #endif
 #ifndef __has_feature
 #define __has_feature(WHAT) 0
@@ -177,6 +183,7 @@ __asm__(
 #if defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)
 #define OMG_ASAN 1
 #include <sanitizer/common_interface_defs.h>
+#include <sanitizer/lsan_interface.h>
 #include <sanitizer/asan_interface.h>
 #endif
 #endif
@@ -304,6 +311,9 @@ static int omg_cycles_due = 0;      /* look at the next place where it may be do
 static int64_t omg_big_bytes = 0;
 static int64_t omg_big_limit = OMG_BIG_FIRST;
 
+/* There is no memory left: the program ends, and says where it was. */
+OMG_NORETURN static void omg_no_memory(void);
+
 /* A block that had `was` bytes, or 0, has `now` bytes, or 0. */
 static inline void omg_block(size_t was, size_t now) {
     if (was >= OMG_BIG_BLOCK) omg_big_bytes -= (int64_t)was;
@@ -319,7 +329,7 @@ static inline size_t omg_str_block(const OmgStr *s) {
 static OmgStr *omg_str_alloc_raw(size_t len, size_t chars, char **out_buf) {
     omg_block(0, len);
     OmgStr *s = (OmgStr *)malloc(sizeof(OmgStr) + len + 1);
-    if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!s) omg_no_memory();
     char *buf = (char *)(s + 1);
     buf[len] = '\0';
     s->rc = 1;
@@ -352,7 +362,7 @@ static Value omg_str_n_chars(const char *data, size_t len, size_t chars) {
 static Value omg_str_take(const char *data, size_t len) {
     omg_block(0, len);
     OmgStr *s = (OmgStr *)malloc(sizeof(OmgStr));
-    if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!s) omg_no_memory();
     s->rc = 1;
     s->room = 0;
     s->len = len;
@@ -436,7 +446,11 @@ static inline Value omg_unset(void) {
 /* Milliseconds on a clock that nobody sets. */
 static int64_t omg_ticks(void) {
 #ifdef _WIN32
-    return (int64_t)GetTickCount64();
+    /* GetTickCount64 moves in steps of about 15 ms. */
+    LARGE_INTEGER rate, now;
+    QueryPerformanceFrequency(&rate);
+    QueryPerformanceCounter(&now);
+    return (int64_t)(now.QuadPart / rate.QuadPart * 1000 + now.QuadPart % rate.QuadPart * 1000 / rate.QuadPart);
 #else
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -463,7 +477,7 @@ OMG_NOINLINE static void omg_nodes_grow(void) {
     int many = omg_nodes_cap >= 1u << 31;
     omg_nodes_cap = omg_nodes_cap ? omg_nodes_cap * 2 : 1024;
     if (!many) omg_nodes = (uintptr_t *)realloc(omg_nodes, omg_nodes_cap * sizeof(uintptr_t));
-    if (many || !omg_nodes) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (many || !omg_nodes) omg_no_memory();
 }
 
 /* There are as many nodes as the last search set for the next. When that
@@ -494,6 +508,7 @@ static inline uint32_t omg_node_add(const void *node, int kind) {
  * slot doesn't bump it, but copying it (LOAD, etc.) does. */
 static inline Value omg_closure(OmgFn fn, const char *name, int nparams, Value *captured, int cap_count) {
     OmgClosure *c = (OmgClosure *)malloc(sizeof(OmgClosure));
+    if (!c) omg_no_memory();
     c->rc = 1;
     c->at = omg_node_add(c, OMG_NODE_CLOSURE);
     c->fn = fn;
@@ -578,7 +593,7 @@ __attribute__((cold, noinline)) static void omg_frames_more(void) {
     if (omg_frame_max == OMG_MAX_FRAMES) return;
     int more = omg_frame_max * 4;
     OmgFrame *frames = (OmgFrame *)realloc(omg_frame_stack, (size_t)more * sizeof *frames);
-    if (!frames) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!frames) omg_no_memory();
     omg_frame_stack = frames;
     omg_frame_max = more;
 }
@@ -623,12 +638,21 @@ static inline const char *omg_lookup_file(uint32_t fi) {
 /* What is said about an error is collected and then is one write: programs
  * that share a log would take the lines of each other apart. */
 static struct { char *p; size_t len, cap; } omg_err;
+/* Unless there is no memory left. Then it goes through this, piece by piece. */
+static char omg_last_room[8192];
 
 static void omg_err_put(const char *p, size_t n) {
-    if (omg_err.cap - omg_err.len < n) {
+    if (omg_err.p == omg_last_room && omg_err.cap - omg_err.len < n) {
+        fwrite(omg_err.p, 1, omg_err.len, stderr);
+        omg_err.len = 0;
+        if (n > omg_err.cap) {
+            fwrite(p, 1, n, stderr);
+            return;
+        }
+    } else if (omg_err.cap - omg_err.len < n) {
         size_t cap = omg_err.cap * 2 + n + 256;
         char *more = (char *)realloc(omg_err.p, cap);
-        if (!more) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!more) omg_no_memory();
         omg_err.p = more;
         omg_err.cap = cap;
     }
@@ -707,29 +731,43 @@ static void omg_trail_note(const OmgStr *full, int depth) {
 
 #define OMG_TRACEBACK_HEAD "Traceback (most recent call last):\n"
 
-static void omg_emit_traceback(const char *fullmsg) {
-    omg_err_text(OMG_TRACEBACK_HEAD);
-    /* Top-level entry: where main called the outermost frame from. */
-    if (omg_frame_top > 0) {
-        const OmgFrame *first = &omg_frame_stack[0];
-        omg_trace_line(first->call_file_idx, first->call_line, "<top-level>");
-    }
+/* The calls in `frames`, but for the first. `here`: how many places come after them. */
+static void omg_trace_calls(const OmgFrame *frames, int top, int dropped, int here) {
     /* Each intermediate frame's call site sits inside the previous
      * frame's function; name it accordingly. */
     /* The calls that were too deep to be recorded are the innermost. */
-    int tail = omg_frame_top;
-    if (omg_frame_dropped == 0) tail -= OMG_TRACE_ENDS - (omg_again == 1 ? 0 : 1);
-    for (int i = 1; i < omg_frame_top; i++) {
-        const OmgFrame *f = &omg_frame_stack[i];
+    int tail = top;
+    if (dropped == 0) tail -= OMG_TRACE_ENDS - here;
+    for (int i = 1; i < top; i++) {
+        const OmgFrame *f = &frames[i];
         if (i < OMG_TRACE_ENDS || i >= tail) {
-            omg_trace_line(f->call_file_idx, f->call_line, omg_frame_stack[i - 1].name);
+            omg_trace_line(f->call_file_idx, f->call_line, frames[i - 1].name);
         } else if (i == OMG_TRACE_ENDS) {
-            int more = tail - OMG_TRACE_ENDS + omg_frame_dropped;
+            int more = tail - OMG_TRACE_ENDS + dropped;
             char text[48];
             snprintf(text, sizeof(text), "  ... %d more call%s ...\n", more, more == 1 ? "" : "s");
             omg_err_text(text);
         }
     }
+}
+
+#ifdef OMG_COROUTINES
+static int omg_trace_outer(void);
+#endif
+
+static void omg_emit_traceback(const char *fullmsg) {
+    omg_err_text(OMG_TRACEBACK_HEAD);
+#ifdef OMG_COROUTINES
+    int outer = omg_trace_outer();
+#else
+    int outer = 0;
+#endif
+    /* Top-level entry: where main called the outermost frame from. */
+    if (omg_frame_top > 0 && !outer) {
+        const OmgFrame *first = &omg_frame_stack[0];
+        omg_trace_line(first->call_file_idx, first->call_line, "<top-level>");
+    }
+    omg_trace_calls(omg_frame_stack, omg_frame_top, omg_frame_dropped, omg_again == 1 ? 0 : 1);
     /* Error site: pc -> omg_current_*, function is whichever frame
      * we're currently inside (or top-level for zero-frame errors). */
     if (omg_again != 1) {
@@ -740,6 +778,27 @@ static void omg_emit_traceback(const char *fullmsg) {
         omg_trace_line(f->call_file_idx, f->call_line, f->name);
     }
     omg_err_line(fullmsg, strlen(fullmsg));
+}
+
+/* Says it for a program inside of this one (at_no_memory). */
+static void (*omg_where_else)(void) = NULL;
+
+/* No `except` takes this: there would be no memory for what it does either. */
+OMG_NORETURN static void omg_no_memory(void) {
+    static const char text[] = "out of memory";
+    fflush(stdout);
+    omg_err.p = omg_last_room;
+    omg_err.cap = sizeof(omg_last_room);
+    omg_err.len = 0;
+    omg_again = 0;
+    if (omg_where_else) {
+        void (*ask)(void) = omg_where_else;
+        omg_where_else = NULL;
+        ask();
+    }
+    if (omg_src_files != NULL) omg_emit_traceback(text);
+    else omg_err_line(text, sizeof(text) - 1);
+    exit(1);
 }
 
 /* === Exception handling ===================================================
@@ -823,7 +882,7 @@ static void omg_block_open(jmp_buf *jb, int number, int sp, Value *row) {
     if (omg_block_top == omg_block_max) {
         int more = omg_block_max ? omg_block_max * 2 : 64;
         OmgBlock *blocks = (OmgBlock *)realloc(omg_block_stack, (size_t)more * sizeof *blocks);
-        if (!blocks) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!blocks) omg_no_memory();
         omg_block_stack = blocks;
         omg_block_max = more;
     }
@@ -1012,19 +1071,24 @@ static const char *omg_win_part(unsigned long e) {
 }
 
 /* e is what GetLastError or WSAGetLastError says. */
+/* What the system says about an error of its own, in UTF-8. */
+static void omg_win_text(unsigned long e, char *text, int size) {
+    wchar_t wtext[256];
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, wtext, 256, NULL);
+    while (n > 0 && (wtext[n - 1] == L'\r' || wtext[n - 1] == L'\n' || wtext[n - 1] == L' ')) n--;
+    if (n == 256) n--;
+    wtext[n] = 0;
+    if (n == 0 || WideCharToMultiByte(CP_UTF8, 0, wtext, -1, text, size, NULL, NULL) <= 0) strcpy(text, "error");
+}
+
 OMG_NORETURN static void omg_fail_win(const char *group, unsigned long e, const char *fmt, ...) {
     char what[512], kind[64], text[512];
-    wchar_t wtext[256];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(what, sizeof(what), fmt, ap);
     va_end(ap);
     snprintf(kind, sizeof(kind), "%s%s", group, omg_win_part(e));
-    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, wtext, 256, NULL);
-    while (n > 0 && (wtext[n - 1] == L'\r' || wtext[n - 1] == L'\n' || wtext[n - 1] == L' ')) n--;
-    if (n == 256) n--;
-    wtext[n] = 0;
-    if (n == 0 || WideCharToMultiByte(CP_UTF8, 0, wtext, -1, text, (int)sizeof(text), NULL, NULL) <= 0) strcpy(text, "error");
+    omg_win_text(e, text, (int)sizeof(text));
     omg_panicf(kind, "%s: %s (os error %lu)", what, text, e);
 }
 #endif
@@ -1106,7 +1170,7 @@ static void omg_rows_start(int most) {
     size_t spare = omg_rows_spare = ((size_t)most + OMG_ROW_HEAD) * 24;
     size_t n = (size_t)64 * 1024 * 1024 / sizeof(Value);
     while (!(omg_rows = (Value *)malloc((n + spare) * sizeof(Value)))) {
-        if (n < 4096) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (n < 4096) omg_no_memory();
         n /= 2;
     }
     omg_rows_end = omg_rows + n;
@@ -1264,9 +1328,7 @@ static void omg_give_back(OmgBlock *b) {
 typedef struct OmgSpot {        /* where somebody left a stack */
 #if defined(_WIN32)
     LPVOID fiber;
-#elif defined(OMG_UCONTEXT) || !(defined(__aarch64__) || defined(__x86_64__) && !defined(__ILP32__))
-#undef OMG_UCONTEXT
-#define OMG_UCONTEXT 1
+#elif defined(OMG_UCONTEXT)
     ucontext_t at;
 #else
     void *sp;
@@ -1489,9 +1551,20 @@ static int omg_is_full(int e) {
     return e == ENOSPC || e == EFBIG;
 }
 
+#ifndef _WIN32
+static void omg_out_unread(void);
+#endif
+
 static void omg_out_failed(void) {
     int e = errno;
     clearerr(stdout);
+#ifndef _WIN32
+    if (e == EPIPE) omg_out_unread();
+#else
+    /* Nobody reads it any longer, as in `prog | head -1`: other systems end a
+     * program by a signal then. */
+    if (e == EPIPE || (e == EINVAL && (_doserrno == ERROR_NO_DATA || _doserrno == ERROR_PIPE_NOT_CONNECTED))) exit(1);
+#endif
     if (omg_is_full(e)) {
         omg_fail("FileError", e, "cannot write the output");
     }
@@ -1513,7 +1586,7 @@ static void omg_emit(Value v) {
             putchar('\n');
             break;
         case OMG_BOOL:    puts(v.v.b ? "true" : "false"); break;
-        case OMG_NONE:    putchar('\n'); break;
+        case OMG_NONE:    puts("none"); break;
         case OMG_CLOSURE: printf("<proc>\n"); break;
         case OMG_LIST:
         case OMG_DICT:
@@ -1614,11 +1687,15 @@ static const char *omg_a_kind(Value v) {
     }
 }
 
-/* Coerce `v` to int64. Mirrors `Value::as_int` in rust/src/value.rs:
- * accept ints, bools, finite in-range floats (truncated toward zero),
- * and numeric strings (parsed). Reject lists, dicts, closures, none,
- * and non-numeric strings with a TypeError so a downstream arithmetic
- * op doesn't silently treat a heap pointer as an integer. */
+static void omg_no_number(Value v) {
+    omg_panicf("TypeError", "%s is not a number%s", omg_a_kind(v),
+               v.tag == OMG_STR ? ": int() and float() make one of it" : "");
+}
+
+/* Coerce `v` to int64: ints, bools and finite in-range floats (truncated
+ * toward zero). Everything else is a TypeError, also a text with a number in
+ * it (docs/adr/0106), so a downstream arithmetic op doesn't silently treat a
+ * heap pointer as an integer. */
 static inline int64_t omg_as_int(Value v) {
     switch (v.tag) {
         case OMG_INT: return v.v.i;
@@ -1635,41 +1712,21 @@ static inline int64_t omg_as_int(Value v) {
             }
             return (int64_t)f;   /* truncation toward zero */
         }
-        case OMG_STR: {
-            const char *s = v.v.s->data;
-            size_t slen = v.v.s->len;
-            int64_t n;
-            if (!omg_parse_int(s, slen, &n)) {
-                omg_panicf("TypeError", "cannot make an Int of '%.*s'", (int)slen, s);
-            }
-            return n;
-        }
         default:
-            omg_panicf("TypeError", "%s is not a number", omg_a_kind(v));
+            omg_no_number(v);
     }
     return 0; /* unreachable */
 }
 
 /* Coerce `v` to double. Same shape as omg_as_int but produces a
- * double; numeric strings (with optional decimal/exponent) parse via
- * strtod. Used by `+ - * / %` and the math builtins. */
+ * double. Used by `+ - * / %` and the math builtins. */
 OMG_NOINLINE static double omg_as_double_slow(Value v) {
     switch (v.tag) {
         case OMG_INT: return (double)v.v.i;
         case OMG_FLOAT: return v.v.f;
         case OMG_BOOL: return v.v.b ? 1.0 : 0.0;
-        case OMG_STR: {
-            const char *s = v.v.s->data;
-            size_t slen = v.v.s->len;
-            double d;
-            if (!omg_parse_float(s, slen, &d)) {
-                omg_panicf("TypeError",
-                           "cannot make a Float of '%.*s'", (int)slen, s);
-            }
-            return d;
-        }
         default:
-            omg_panicf("TypeError", "%s is not a number", omg_a_kind(v));
+            omg_no_number(v);
     }
     return 0.0; /* unreachable */
 }
@@ -1765,6 +1822,13 @@ static inline int64_t omg_shr_i64(int64_t a, int64_t b, int ln) {
  * error kinds and line numbers without touching omg_current_line on the hot
  * path. */
 
+#if defined(_WIN32) && defined(__GNUC__) && defined(__x86_64__)
+/* gcc makes old floating point instructions (fprem) of fmod, which Windows on
+ * ARM translates wrongly: 1.0 // 0.1 was 10.0. So it may not know the function. */
+static double (*volatile omg_fmod)(double, double) = fmod;
+#define fmod(a, b) omg_fmod(a, b)
+#endif
+
 /* a % b: the remainder with the sign of b, exact. A zero is 0.0. */
 static double omg_f64_mod(double a, double b) {
     double r = fmod(a, b);
@@ -1822,6 +1886,16 @@ static inline double omg_log_f64(double x, int ln) {
         omg_panic_ln(ln, "ValueError", "log() requires a positive number");
     }
     return log(x);
+}
+
+static inline double omg_pow_f64(double x, double y, int ln) {
+    if (__builtin_expect(x <= 0.0, 0)) {
+        if (x == 0.0 && y < 0.0) omg_panic_ln(ln, "ZeroDivisionError", "0 to a power below 0");
+        if (x < 0.0 && isfinite(x) && isfinite(y) && y != floor(y)) {
+            omg_panic_ln(ln, "ValueError", "a number below 0 to a power that is not whole");
+        }
+    }
+    return pow(x, y);
 }
 
 OMG_NORETURN static void omg_f64_to_i64_fail(double f, const char *what, int ln) {
@@ -2098,7 +2172,9 @@ OMG_NOINLINE static int omg_compare_slow(Value a, Value b) {
         int c = omg_cmp_int_double(b.v.i, a.v.f);
         return c == OMG_CMP_UNORDERED ? OMG_CMP_UNORDERED : -c;
     }
-    omg_panicf("TypeError", "%s and %s have no order", omg_a_kind(a), omg_a_kind(b));
+    /* `a < b < c` compares what `a < b` gives with `c`. */
+    omg_panicf("TypeError", "%s and %s have no order%s", omg_a_kind(a), omg_a_kind(b),
+               a.tag == OMG_BOOL && (b.tag == OMG_INT || b.tag == OMG_FLOAT) ? ": a < b < c is written a < b and b < c" : "");
     return 0; /* unreachable */
 }
 
@@ -2227,7 +2303,7 @@ static const char *omg_value_to_bytes(Value v, char *buf, size_t bufsize, size_t
             if (v.v.b) { *out_len = 4; return "true"; }
             *out_len = 5; return "false";
         case OMG_NONE:
-            *out_len = 0; return "";
+            *out_len = 4; return "none";
         case OMG_CLOSURE:
             *out_len = 6; return "<proc>";
         case OMG_LIST:
@@ -2459,7 +2535,7 @@ static unsigned omg_chances = 0;
 /* The room for n items or bytes. A list counts them with an int here, and more than that is
  * more than there is: machine code goes on beyond it. */
 static int omg_room(int64_t n) {
-    if (n > INT32_MAX) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (n > INT32_MAX) omg_no_memory();
     return n < 0 ? 0 : (int)n;
 }
 
@@ -2487,14 +2563,14 @@ static int omg_room_more(int cap, int least) {
 static OmgList *omg_list_alloc(int64_t room) {
     int cap = omg_room(room);
     OmgList *l = (OmgList *)malloc(sizeof(OmgList));
-    if (!l) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!l) omg_no_memory();
     l->rc = 1;
     l->at = omg_node_add(l, OMG_NODE_LIST);
     l->len = 0;
     l->cap = cap;
     omg_block(0, (size_t)l->cap * sizeof(Value));
     l->items = l->cap > 0 ? (Value *)malloc(l->cap * sizeof(Value)) : NULL;
-    if (l->cap > 0 && !l->items) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (l->cap > 0 && !l->items) omg_no_memory();
     return l;
 }
 
@@ -2504,10 +2580,23 @@ static void omg_list_push(OmgList *l, Value v) {
     if (l->len == l->cap) {
         int newcap = omg_room_more(l->cap, 4);
         Value *items = (Value *)realloc(l->items, newcap * sizeof(Value));
-        if (!items) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!items) omg_no_memory();
         omg_block((size_t)l->cap * sizeof(Value), (size_t)newcap * sizeof(Value));
         l->items = items;
         l->cap = newcap;
+    }
+    l->items[l->len++] = v;
+}
+
+/* For a program that knows that this is right: only the place can be missing, should
+ * there be no memory left. */
+static void omg_list_push_at(OmgList *l, Value v, uint32_t line) {
+    if (l->len == l->cap) {
+        uint32_t was = omg_current_line;
+        omg_current_line = line;
+        omg_list_push(l, v);
+        omg_current_line = was;
+        return;
     }
     l->items[l->len++] = v;
 }
@@ -2611,6 +2700,7 @@ static void omg_cell_set(Value cell, Value v) {
  * the callee; drop it so the error is reported at the call, as on the
  * VMs. */
 static void omg_drop_args(int argc) {
+    argc &= 65535;
     if (omg_block_top > 0) for (int i = 0; i < argc; i++) omg_dec(omg_args[i]);
 }
 
@@ -2620,13 +2710,45 @@ OMG_NORETURN static void omg_arity_error(const char *name, int least, int most, 
         omg_panicf("TypeError", "function '%s' expects %d to %d arguments, got %d",
                    name, least, most, got);
     }
-    omg_panicf("TypeError", "function '%s' expects %d arguments, got %d",
-               name, most, got);
+    omg_panicf("TypeError", "function '%s' expects %d argument%s, got %d",
+               name, most, most == 1 ? "" : "s", got);
+}
+
+/* Calls with names (docs/adr/0086): above the 16 lowest bits of argc stands the number of the names
+ * that the last arguments have, "width,height". */
+static const char *const *omg_call_names;
+
+static const char *omg_nth_name(const char *names, int i, int *len) {
+    for (; i > 0 && *names; i--) { names += strcspn(names, ","); if (*names) names++; }
+    *len = (int)strcspn(names, ",");
+    return *len ? names : NULL;
+}
+
+/* A call that no version of the proc takes. The compiler says the same about a proc that it knows. */
+OMG_NORETURN static void omg_names_error(const char *name, const char *params, int hidden, int least, int argc) {
+    const char *names = omg_call_names[argc >> 16], *one, *other;
+    int count = 0, given = 0, len, plen, at, i;
+    omg_frame_pop();
+    while (omg_nth_name(names, given, &len)) given++;
+    while (omg_nth_name(params, count, &len)) count++;
+    int by_place = (argc & 65535) - given;
+    for (i = 0; (one = omg_nth_name(names, i, &len)) != NULL; i++) {
+        for (at = 0; (other = omg_nth_name(params, at, &plen)) != NULL && !(plen == len && memcmp(one, other, len) == 0); at++) { }
+        if (!other || at < hidden) omg_panicf("TypeError", "'%s' has no parameter '%.*s'", name, len, one);
+        if (at < by_place) omg_panicf("TypeError", "'%s' gets two values for '%.*s', the first one by its place", name, len, one);
+    }
+    if (by_place > count) omg_panicf("TypeError", "'%s' gets more arguments than it has parameters", name);
+    for (at = by_place; at < least; at++) {
+        other = omg_nth_name(params, at, &plen);
+        for (i = 0; (one = omg_nth_name(names, i, &len)) != NULL && !(plen == len && memcmp(one, other, len) == 0); i++) { }
+        if (!one) omg_panicf("TypeError", "'%s' gets no value for '%.*s'", name, plen, other);
+    }
+    omg_panicf("TypeError", "'%s' takes its arguments by their place", name);
 }
 
 /* A LOAD or STORE of a name that nothing has been stored into yet. */
 OMG_NORETURN static void omg_undefined(const char *name) {
-    omg_panic("UndefinedIdentError", name);
+    omg_panicf("UndefinedIdentError", "%s has no value yet", name);
 }
 
 /* LOAD / STORE through a variable slot that holds a cell. The slot is
@@ -2652,7 +2774,7 @@ static Value omg_closure_self(OmgFn fn, const char *name, int nparams, Value *ca
     Value *cap = NULL;
     if (cap_count > 0) {
         cap = (Value *)malloc((size_t)cap_count * sizeof(Value));
-        if (!cap) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!cap) omg_no_memory();
         for (int i = 0; i < cap_count; i++) {
             cap[i] = captured[i];
             omg_inc(cap[i]);
@@ -2729,13 +2851,13 @@ typedef struct OmgBytes {
 static OmgBytes *omg_bytes_alloc(int64_t room) {
     int cap = omg_room(room);
     OmgBytes *b = (OmgBytes *)malloc(sizeof(OmgBytes));
-    if (!b) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!b) omg_no_memory();
     b->rc = 1;
     b->len = 0;
     b->cap = cap;
     omg_block(0, (size_t)b->cap);
     b->data = b->cap > 0 ? (unsigned char *)malloc((size_t)b->cap) : NULL;
-    if (b->cap > 0 && !b->data) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (b->cap > 0 && !b->data) omg_no_memory();
     return b;
 }
 
@@ -2798,6 +2920,19 @@ static Value omg_bytes_from(const void *p, size_t n) {
     v.v.y = omg_bytes_alloc((int64_t)n);
     if (n > 0) memcpy(v.v.y->data, p, n);
     v.v.y->len = (int)n;
+    return v;
+}
+
+/* The same without copying them: `p` has room for `room` bytes, comes from malloc
+ * and belongs to the list from now on. */
+static Value omg_bytes_take(char *p, size_t n, size_t room) {
+    Value v;
+    v.tag = OMG_BYTES;
+    v.v.y = omg_bytes_alloc(0);
+    omg_block(0, room);
+    v.v.y->data = (unsigned char *)p;
+    v.v.y->len = omg_room((int64_t)n);
+    v.v.y->cap = omg_room((int64_t)room);
     return v;
 }
 
@@ -2867,7 +3002,7 @@ static void omg_bytes_push(OmgBytes *b, unsigned char c) {
     if (b->len == b->cap) {
         int newcap = omg_room_more(b->cap, 16);
         unsigned char *data = (unsigned char *)realloc(b->data, (size_t)newcap);
-        if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!data) omg_no_memory();
         omg_block((size_t)b->cap, (size_t)newcap);
         b->data = data;
         b->cap = newcap;
@@ -3085,6 +3220,775 @@ static Value omg_builtin_bytes_copy(Value src, Value from, Value dst, Value to, 
     return omg_none();
 }
 
+/* --- Digests ------------------------------------------------------------------
+ *
+ * _omg_digest(what, state, data, from, count), for std/crypto: whole blocks of `data` go
+ * into `state`. src/runtime/x64/ciphers.omg says what `what` is; 256 means nothing here. */
+
+/* The first 64 bits behind the point of the cube roots of the first 80 primes. SHA-256
+ * takes the upper halves. */
+static const uint64_t omg_roots[80] = {
+    0x428a2f98d728ae22u, 0x7137449123ef65cdu, 0xb5c0fbcfec4d3b2fu, 0xe9b5dba58189dbbcu,
+    0x3956c25bf348b538u, 0x59f111f1b605d019u, 0x923f82a4af194f9bu, 0xab1c5ed5da6d8118u,
+    0xd807aa98a3030242u, 0x12835b0145706fbeu, 0x243185be4ee4b28cu, 0x550c7dc3d5ffb4e2u,
+    0x72be5d74f27b896fu, 0x80deb1fe3b1696b1u, 0x9bdc06a725c71235u, 0xc19bf174cf692694u,
+    0xe49b69c19ef14ad2u, 0xefbe4786384f25e3u, 0x0fc19dc68b8cd5b5u, 0x240ca1cc77ac9c65u,
+    0x2de92c6f592b0275u, 0x4a7484aa6ea6e483u, 0x5cb0a9dcbd41fbd4u, 0x76f988da831153b5u,
+    0x983e5152ee66dfabu, 0xa831c66d2db43210u, 0xb00327c898fb213fu, 0xbf597fc7beef0ee4u,
+    0xc6e00bf33da88fc2u, 0xd5a79147930aa725u, 0x06ca6351e003826fu, 0x142929670a0e6e70u,
+    0x27b70a8546d22ffcu, 0x2e1b21385c26c926u, 0x4d2c6dfc5ac42aedu, 0x53380d139d95b3dfu,
+    0x650a73548baf63deu, 0x766a0abb3c77b2a8u, 0x81c2c92e47edaee6u, 0x92722c851482353bu,
+    0xa2bfe8a14cf10364u, 0xa81a664bbc423001u, 0xc24b8b70d0f89791u, 0xc76c51a30654be30u,
+    0xd192e819d6ef5218u, 0xd69906245565a910u, 0xf40e35855771202au, 0x106aa07032bbd1b8u,
+    0x19a4c116b8d2d0c8u, 0x1e376c085141ab53u, 0x2748774cdf8eeb99u, 0x34b0bcb5e19b48a8u,
+    0x391c0cb3c5c95a63u, 0x4ed8aa4ae3418acbu, 0x5b9cca4f7763e373u, 0x682e6ff3d6b2b8a3u,
+    0x748f82ee5defb2fcu, 0x78a5636f43172f60u, 0x84c87814a1f0ab72u, 0x8cc702081a6439ecu,
+    0x90befffa23631e28u, 0xa4506cebde82bde9u, 0xbef9a3f7b2c67915u, 0xc67178f2e372532bu,
+    0xca273eceea26619cu, 0xd186b8c721c0c207u, 0xeada7dd6cde0eb1eu, 0xf57d4f7fee6ed178u,
+    0x06f067aa72176fbau, 0x0a637dc5a2c898a6u, 0x113f9804bef90daeu, 0x1b710b35131c471bu,
+    0x28db77f523047d84u, 0x32caab7b40c72493u, 0x3c9ebe0a15c9bebcu, 0x431d67c49c100d4cu,
+    0x4cc5d4becb3e42b6u, 0x597f299cfc657e2au, 0x5fcb6fab3ad6faecu, 0x6c44198c4a475817u
+};
+
+static inline uint32_t omg_ror32(uint32_t x, int n) { return x >> n | x << (32 - n); }
+static inline uint64_t omg_ror64(uint64_t x, int n) { return x >> n | x << (64 - n); }
+static inline uint32_t omg_be32(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static inline uint64_t omg_be64(const uint8_t *p) { return (uint64_t)omg_be32(p) << 32 | omg_be32(p + 4); }
+static inline uint32_t omg_le32(const uint8_t *p) {
+    return (uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0];
+}
+static inline void omg_put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+static inline void omg_put_be64(uint8_t *p, uint64_t v) {
+    omg_put_be32(p, (uint32_t)(v >> 32));
+    omg_put_be32(p + 4, (uint32_t)v);
+}
+static inline void omg_put_le32(uint8_t *p, uint32_t v) {
+    p[3] = (uint8_t)(v >> 24); p[2] = (uint8_t)(v >> 16); p[1] = (uint8_t)(v >> 8); p[0] = (uint8_t)v;
+}
+
+static void omg_md5_blocks(uint8_t *state, const uint8_t *p, int64_t count) {
+    /* floor(2 ** 32 * |sin(i + 1)|) */
+    static const uint32_t k[64] = {
+        0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu,
+        0xf57c0fafu, 0x4787c62au, 0xa8304613u, 0xfd469501u,
+        0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu,
+        0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u,
+        0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
+        0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
+        0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu,
+        0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au,
+        0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu,
+        0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+        0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u,
+        0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
+        0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u,
+        0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
+        0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
+        0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u
+    };
+    static const uint8_t turns[4][4] = {{7, 12, 17, 22}, {5, 9, 14, 20}, {4, 11, 16, 23}, {6, 10, 15, 21}};
+    uint32_t h[4], w[16];
+    for (int i = 0; i < 4; i++) h[i] = omg_le32(state + 4 * i);
+    for (; count > 0; count--, p += 64) {
+        for (int i = 0; i < 16; i++) w[i] = omg_le32(p + 4 * i);
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+        for (int i = 0; i < 64; i++) {
+            uint32_t f;
+            int g;
+            if (i < 16) { f = d ^ (b & (c ^ d)); g = i; }
+            else if (i < 32) { f = c ^ (d & (b ^ c)); g = 5 * i + 1; }
+            else if (i < 48) { f = b ^ c ^ d; g = 3 * i + 5; }
+            else { f = c ^ (b | ~d); g = 7 * i; }
+            f += a + k[i] + w[g & 15];
+            a = d; d = c; c = b;
+            b += omg_ror32(f, 32 - turns[i >> 4][i & 3]);
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    }
+    for (int i = 0; i < 4; i++) omg_put_le32(state + 4 * i, h[i]);
+}
+
+static void omg_sha1_blocks(uint8_t *state, const uint8_t *p, int64_t count) {
+    uint32_t h[5], w[80];
+    for (int i = 0; i < 5; i++) h[i] = omg_be32(state + 4 * i);
+    for (; count > 0; count--, p += 64) {
+        for (int i = 0; i < 16; i++) w[i] = omg_be32(p + 4 * i);
+        for (int i = 16; i < 80; i++) w[i] = omg_ror32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 31);
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; i++) {
+            uint32_t f = i < 20 ? (d ^ (b & (c ^ d))) + 0x5A827999u : i < 40 ? (b ^ c ^ d) + 0x6ED9EBA1u :
+                i < 60 ? ((b & c) | (d & (b | c))) + 0x8F1BBCDCu : (b ^ c ^ d) + 0xCA62C1D6u;
+            uint32_t t = omg_ror32(a, 27) + f + e + w[i];
+            e = d; d = c; c = omg_ror32(b, 2); b = a; a = t;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+    }
+    for (int i = 0; i < 5; i++) omg_put_be32(state + 4 * i, h[i]);
+}
+
+/* SHA-256 and SHA-512 are the same but for the size of a word and the numbers. */
+#define OMG_SHA2(name, word, ror, get, rounds, root, E1, E2, E3, A1, A2, A3, X1, X2, X3, Y1, Y2, Y3) \
+    static void name(uint8_t *state, const uint8_t *p, int64_t count) { \
+        const int size = (int)sizeof(word); \
+        word h[8], w[rounds]; \
+        for (int i = 0; i < 8; i++) h[i] = get(state + size * i); \
+        for (; count > 0; count--, p += 16 * size) { \
+            for (int i = 0; i < 16; i++) w[i] = get(p + size * i); \
+            for (int i = 16; i < rounds; i++) { \
+                word x = w[i - 15], y = w[i - 2]; \
+                w[i] = w[i - 16] + w[i - 7] + (ror(x, X1) ^ ror(x, X2) ^ x >> X3) + (ror(y, Y1) ^ ror(y, Y2) ^ y >> Y3); \
+            } \
+            word a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], z = h[7]; \
+            for (int i = 0; i < rounds; i++) { \
+                word t = z + (ror(e, E1) ^ ror(e, E2) ^ ror(e, E3)) + (g ^ (e & (f ^ g))) + (word)(root) + w[i]; \
+                word u = (ror(a, A1) ^ ror(a, A2) ^ ror(a, A3)) + ((a & b) | (c & (a | b))); \
+                z = g; g = f; f = e; e = d + t; d = c; c = b; b = a; a = t + u; \
+            } \
+            h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += z; \
+        } \
+        for (int i = 0; i < 8 * size; i++) state[i] = (uint8_t)(h[i / size] >> 8 * (size - 1 - i % size)); \
+    }
+OMG_SHA2(omg_sha256_blocks, uint32_t, omg_ror32, omg_be32, 64, omg_roots[i] >> 32, 6, 11, 25, 2, 13, 22, 7, 18, 3, 17, 19, 10)
+OMG_SHA2(omg_sha512_blocks, uint64_t, omg_ror64, omg_be64, 80, omg_roots[i], 14, 18, 41, 28, 34, 39, 1, 8, 7, 19, 61, 6)
+
+static Value omg_builtin_digest(Value what, Value state, Value data, Value from, Value count) {
+    if (what.tag != OMG_INT || state.tag != OMG_BYTES || data.tag != OMG_BYTES || from.tag != OMG_INT || count.tag != OMG_INT) {
+        omg_panic("TypeError", "_omg_digest() expects (int, byte list, byte list, int, int)");
+    }
+    static void (*const runs[5])(uint8_t *, const uint8_t *, int64_t) = {
+        NULL, omg_md5_blocks, omg_sha1_blocks, omg_sha256_blocks, omg_sha512_blocks
+    };
+    static const int sizes[5] = {0, 16, 20, 32, 64};
+    int kind = (int)(what.v.i & 15), turns = (int)(what.v.i & 16), size = kind <= 4 ? sizes[kind] : 0;
+    int64_t block = kind == 4 ? 128 : 64, n = data.v.y->len, f = from.v.i, c = count.v.i;
+    uint8_t *h = state.v.y->data, *p = data.v.y->data;
+    if (size == 0 || c < 0 || state.v.y->len != (turns ? 2 * size : size) ||
+        (turns ? f != 0 || (n & 7) || n == 0 || n > 2 * size : f < 0 || f > n || c > (n - f) / block)) {
+        omg_panic("ValueError", "_omg_digest(): this does not fit together");
+    }
+    void (*run)(uint8_t *, const uint8_t *, int64_t) = runs[kind];
+    if (c == 0) return omg_none();
+    if (!turns) {
+        run(h, p + f, c);
+        return omg_none();
+    }
+    /* The block for the inner digest and the one for the outer: each takes the bytes that
+     * came before and has the same end every time. */
+    uint8_t b[128] = {0}, work[64];
+    int half = (int)(n / 2), bits = 8 * ((int)block + half);
+    memcpy(b, p, (size_t)half);
+    b[half] = 0x80;
+    if (kind == 1) { b[block - 8] = (uint8_t)bits; b[block - 7] = (uint8_t)(bits >> 8); }
+    else { b[block - 1] = (uint8_t)bits; b[block - 2] = (uint8_t)(bits >> 8); }
+    for (; c > 0; c--) {
+        memcpy(work, h, (size_t)size);
+        run(work, b, 1);
+        memcpy(b, work, (size_t)half);
+        memcpy(work, h + size, (size_t)size);
+        run(work, b, 1);
+        memcpy(b, work, (size_t)half);
+        for (int i = 0; i < half; i++) p[half + i] ^= b[i];
+    }
+    memcpy(p, b, (size_t)half);
+    return omg_none();
+}
+
+/* --- Ciphers -------------------------------------------------------------------
+ *
+ * _omg_cipher(what, context, data, from, count), for std/crypto: `count` bytes of `data` are
+ * enciphered, deciphered, sealed or opened in place. src/runtime/x64/ciphers.omg says what
+ * `what` is and what the first 32 bytes of the context are; 256 means nothing here.
+ *
+ * AES is worked out here with steps of logic, for four blocks at once, whose bits with the same
+ * number lie in one word: a table would have to be looked into at places that depend on
+ * the key. The order of the bits is that of BearSSL's aes_ct64 (Thomas Pornin), the steps are
+ * those of Boyar and Peralta (2009). */
+
+enum {
+    OMG_CTX_COUNT = 0, OMG_CTX_CHAIN = 16, OMG_CTX_ROUNDS = 32, OMG_CTX_KEYS = 48, OMG_CTX_HASH = 1968,
+    OMG_CTX_EXTRA = 1984, OMG_AES_CTX = 1992
+};
+
+/* The table of AES without the xor with 0x63 at its end: that is in the keys. */
+static void omg_aes_table(uint64_t *q) {
+    uint64_t x0 = q[7], x1 = q[6], x2 = q[5], x3 = q[4], x4 = q[3], x5 = q[2], x6 = q[1], x7 = q[0];
+    uint64_t y14 = x3 ^ x5, y13 = x0 ^ x6, y9 = x0 ^ x3, y8 = x0 ^ x5, t0 = x1 ^ x2, y1 = t0 ^ x7;
+    uint64_t y4 = y1 ^ x3, y12 = y13 ^ y14, y2 = y1 ^ x0, y5 = y1 ^ x6, y3 = y5 ^ y8, t1 = x4 ^ y12;
+    uint64_t y15 = t1 ^ x5, y20 = t1 ^ x1, y6 = y15 ^ x7, y10 = y15 ^ t0, y11 = y20 ^ y9, y7 = x7 ^ y11;
+    uint64_t y17 = y10 ^ y11, y19 = y10 ^ y8, y16 = t0 ^ y11, y21 = y13 ^ y16, y18 = x0 ^ y16;
+    uint64_t t2 = y12 & y15, t4 = (y3 & y6) ^ t2, t6 = (y4 & x7) ^ t2, t7 = y13 & y16, t9 = (y5 & y1) ^ t7;
+    uint64_t t11 = (y2 & y7) ^ t7, t12 = y9 & y11, t14 = (y14 & y17) ^ t12, t16 = (y8 & y10) ^ t12;
+    uint64_t t21 = (t4 ^ t14) ^ y20, t22 = (t6 ^ t16) ^ y19, t23 = (t9 ^ t14) ^ y21, t24 = (t11 ^ t16) ^ y18;
+    uint64_t t25 = t21 ^ t22, t26 = t21 & t23, t27 = t24 ^ t26, t29 = (t25 & t27) ^ t22, t30 = t23 ^ t24;
+    uint64_t t31 = t22 ^ t26, t33 = (t31 & t30) ^ t24, t34 = t23 ^ t33, t35 = t27 ^ t33, t36 = t24 & t35;
+    uint64_t t37 = t36 ^ t34, t38 = t27 ^ t36, t40 = t25 ^ (t29 & t38), t41 = t40 ^ t37, t42 = t29 ^ t33;
+    uint64_t t43 = t29 ^ t40, t44 = t33 ^ t37, t45 = t42 ^ t41, z0 = t44 & y15, z1 = t37 & y6, z2 = t33 & x7;
+    uint64_t z3 = t43 & y16, z4 = t40 & y1, z5 = t29 & y7, z6 = t42 & y11, z7 = t45 & y17, z8 = t41 & y10;
+    uint64_t z9 = t44 & y12, z10 = t37 & y3, z11 = t33 & y4, z12 = t43 & y13, z13 = t40 & y5, z14 = t29 & y2;
+    uint64_t z15 = t42 & y9, z16 = t45 & y14, z17 = t41 & y8, t46 = z15 ^ z16, t47 = z10 ^ z11;
+    uint64_t t48 = z5 ^ z13, t49 = z9 ^ z10, t50 = z2 ^ z12, t51 = z2 ^ z5, t52 = z7 ^ z8, t53 = z0 ^ z3;
+    uint64_t t54 = z6 ^ z7, t55 = z16 ^ z17, t56 = z12 ^ t48, t57 = t50 ^ t53, t58 = z4 ^ t46;
+    uint64_t t59 = z3 ^ t54, t60 = t46 ^ t57, t61 = z14 ^ t57, t62 = t52 ^ t58, t63 = t49 ^ t58;
+    uint64_t t64 = z4 ^ t59, t65 = t61 ^ t62, t66 = z1 ^ t63, s0 = t59 ^ t63, s6 = t56 ^ t62, s7 = t48 ^ t60;
+    uint64_t t67 = t64 ^ t65, s3 = t53 ^ t66, s4 = t51 ^ t66, s5 = t47 ^ t65, s1 = t64 ^ s3, s2 = t55 ^ t67;
+    q[0] = s7; q[1] = s6; q[2] = s5; q[3] = s4; q[4] = s3; q[5] = s2; q[6] = s1; q[7] = s0;
+}
+
+static void omg_aes_table_back(uint64_t *q) {
+    for (int turn = 0; turn < 2; turn++) {
+        uint64_t a[8];
+        memcpy(a, q, sizeof a);
+        for (int i = 0; i < 8; i++) q[i] = a[(i + 7) & 7] ^ a[(i + 5) & 7] ^ a[(i + 2) & 7];
+        if (turn == 0) omg_aes_table(q);
+    }
+}
+
+static void omg_aes_shift(uint64_t *q, int back) {
+    int one = back ? 4 : 12, three = 16 - one;
+    for (int i = 0; i < 8; i++) {
+        uint64_t x = q[i], v = x & 0xFFFFu, r = x >> 16 & 0xFFFFu;
+        v |= ((r << one | r >> three) & 0xFFFFu) << 16;
+        r = x >> 32 & 0xFFFFu;
+        v |= ((r << 8 | r >> 8) & 0xFFFFu) << 32;
+        r = x >> 48;
+        q[i] = v | (r << three | r >> one) << 48;
+    }
+}
+
+static void omg_aes_mix(uint64_t *q, int back) {
+    uint64_t next[8], both[8];
+    if (back) {                                  /* a small step before, and it is the same as forwards */
+        uint64_t d[8];
+        for (int i = 0; i < 8; i++) d[i] = q[i] ^ omg_ror64(q[i], 32);
+        q[0] ^= d[6]; q[1] ^= d[6] ^ d[7]; q[2] ^= d[0] ^ d[7]; q[3] ^= d[1] ^ d[6];
+        q[4] ^= d[2] ^ d[6] ^ d[7]; q[5] ^= d[3] ^ d[7]; q[6] ^= d[4]; q[7] ^= d[5];
+    }
+    for (int i = 0; i < 8; i++) { next[i] = omg_ror64(q[i], 16); both[i] = q[i] ^ next[i]; }
+    for (int i = 0; i < 8; i++) q[i] = both[(i + 7) & 7] ^ next[i] ^ omg_ror64(both[i], 32);
+    q[1] ^= both[7]; q[3] ^= both[7]; q[4] ^= both[7];
+}
+
+/* Eight words of four blocks <-> eight with a bit of each of their bytes. */
+static void omg_aes_places(uint64_t *q) {
+    static const uint64_t masks[3] = {0x5555555555555555u, 0x3333333333333333u, 0x0F0F0F0F0F0F0F0Fu};
+    for (int s = 0; s < 3; s++) {
+        int step = 1 << s;
+        for (int i = 0; i < 8; i++) {
+            if (i & step) continue;
+            uint64_t t = ((q[i] >> step) ^ q[i + step]) & masks[s];
+            q[i + step] ^= t;
+            q[i] ^= t << step;
+        }
+    }
+}
+
+static void omg_aes_in(uint64_t *q, const uint8_t *p) {
+    for (int i = 0; i < 4; i++) {
+        uint64_t x[4];
+        for (int k = 0; k < 4; k++) {
+            uint64_t w = omg_le32(p + 16 * i + 4 * k);
+            w = (w | w << 16) & 0x0000FFFF0000FFFFu;
+            x[k] = (w | w << 8) & 0x00FF00FF00FF00FFu;
+        }
+        q[i] = x[0] | x[2] << 8;
+        q[i + 4] = x[1] | x[3] << 8;
+    }
+    omg_aes_places(q);
+}
+
+static void omg_aes_out(uint8_t *p, uint64_t *q) {
+    omg_aes_places(q);
+    for (int i = 0; i < 4; i++) {
+        uint64_t x[4] = {q[i], q[i + 4], q[i] >> 8, q[i + 4] >> 8};
+        for (int k = 0; k < 4; k++) {
+            uint64_t w = x[k] & 0x00FF00FF00FF00FFu;
+            w = (w | w >> 8) & 0x0000FFFF0000FFFFu;
+            omg_put_le32(p + 16 * i + 4 * k, (uint32_t)(w | w >> 16));
+        }
+    }
+}
+
+/* Four blocks at once; `keys` has eight words for each round. */
+static void omg_aes_four(const uint64_t *keys, int rounds, uint8_t *p, int back) {
+    uint64_t q[8];
+    int way = back ? -8 : 8;
+    const uint64_t *k = keys + (back ? 8 * rounds : 0);
+    omg_aes_in(q, p);
+    for (int i = 0; i < 8; i++) q[i] ^= k[i];
+    for (int r = 1; r <= rounds; r++) {
+        k += way;
+        omg_aes_shift(q, back);
+        if (back) omg_aes_table_back(q); else omg_aes_table(q);
+        if (!back && r < rounds) omg_aes_mix(q, 0);
+        for (int i = 0; i < 8; i++) q[i] ^= k[i];
+        if (back && r < rounds) omg_aes_mix(q, 1);
+    }
+    omg_aes_out(p, q);
+}
+
+static void omg_wipe(void *p, size_t n) {
+    volatile uint8_t *b = (volatile uint8_t *)p;
+    while (n--) *b++ = 0;
+}
+
+static void omg_aes_blocks(const uint8_t *c, uint8_t *p, int64_t n, int back) {
+    uint64_t keys[120];
+    uint8_t work[64];
+    int rounds = c[OMG_CTX_ROUNDS];
+    memcpy(keys, c + OMG_CTX_KEYS, sizeof keys);
+    for (; n >= 4; n -= 4, p += 64) omg_aes_four(keys, rounds, p, back);
+    if (n > 0) {
+        memset(work, 0, sizeof work);
+        memcpy(work, p, (size_t)n * 16);
+        omg_aes_four(keys, rounds, work, back);
+        memcpy(p, work, (size_t)n * 16);
+        omg_wipe(work, sizeof work);
+    }
+    omg_wipe(keys, sizeof keys);
+}
+
+static uint32_t omg_aes_word(uint32_t w) {
+    uint64_t q[8];
+    uint8_t b[64] = {0};
+    omg_put_le32(b, w);
+    omg_aes_in(q, b);
+    omg_aes_table(q);
+    omg_aes_out(b, q);
+    return omg_le32(b) ^ 0x63636363u;
+}
+
+static void omg_aes_key(uint8_t *c, const uint8_t *key, int count) {
+    uint32_t w[60];
+    uint8_t b[64];
+    int words = count / 4, rounds = words + 6;
+    uint32_t more = 1;
+    for (int i = 0; i < words; i++) w[i] = omg_le32(key + 4 * i);
+    for (int i = words; i < 4 * (rounds + 1); i++) {
+        uint32_t v = w[i - 1];
+        if (i % words == 0) {
+            v = omg_aes_word(omg_ror32(v, 8)) ^ more;
+            more = more << 1 ^ (more >> 7) * 0x11Bu;
+        } else if (words == 8 && i % words == 4) {
+            v = omg_aes_word(v);
+        }
+        w[i] = w[i - words] ^ v;
+    }
+    memset(c, 0, OMG_AES_CTX);
+    c[OMG_CTX_ROUNDS] = (uint8_t)rounds;
+    for (int r = 0; r <= rounds; r++) {
+        uint64_t q[8];
+        for (int i = 0; i < 16; i++) omg_put_le32(b + 4 * i, w[4 * r + (i & 3)]);
+        omg_aes_in(q, b);
+        for (int i = 0; i < 8; i++) if (r > 0 && (0x63 >> i & 1)) q[i] = ~q[i];
+        memcpy(c + OMG_CTX_KEYS + 64 * r, q, sizeof q);
+    }
+    /* The key of GCM's hash is 16 zeros, enciphered. */
+    omg_aes_blocks(c, c + OMG_CTX_HASH, 1, 0);
+    omg_wipe(w, sizeof w);
+    omg_wipe(b, sizeof b);
+}
+
+static inline void omg_xor_bytes(uint8_t *to, const uint8_t *from, int64_t n) {
+    for (int64_t i = 0; i < n; i++) to[i] ^= from[i];
+}
+
+/* The enciphered count over the bytes. All 128 bits count. */
+static void omg_aes_count(uint8_t *c, uint8_t *p, int64_t count) {
+    uint8_t work[512];
+    uint64_t high = omg_be64(c + OMG_CTX_COUNT), low = omg_be64(c + OMG_CTX_COUNT + 8);
+    while (count > 0) {
+        int64_t some = count < 512 ? count : 512, n = (some + 15) / 16;
+        for (int64_t i = 0; i < n; i++) {
+            omg_put_be64(work + 16 * i, high);
+            omg_put_be64(work + 16 * i + 8, low);
+            if (++low == 0) high++;
+        }
+        omg_aes_blocks(c, work, n, 0);
+        omg_xor_bytes(p, work, some);
+        p += some;
+        count -= some;
+    }
+    omg_put_be64(c + OMG_CTX_COUNT, high);
+    omg_put_be64(c + OMG_CTX_COUNT + 8, low);
+    omg_wipe(work, sizeof work);
+}
+
+static void omg_aes_chain(uint8_t *c, uint8_t *p, int64_t n, int write) {
+    for (; n > 0; n--, p += 16) {
+        omg_xor_bytes(c + OMG_CTX_CHAIN, p, 16);
+        omg_aes_blocks(c, c + OMG_CTX_CHAIN, 1, 0);
+        if (write) memcpy(p, c + OMG_CTX_CHAIN, 16);
+    }
+}
+
+static void omg_aes_unchain(uint8_t *c, uint8_t *p, int64_t n) {
+    uint8_t kept[528];
+    memcpy(kept, c + OMG_CTX_CHAIN, 16);
+    while (n > 0) {
+        int64_t some = n < 32 ? n : 32;
+        memcpy(kept + 16, p, (size_t)some * 16);
+        omg_aes_blocks(c, p, some, 1);
+        omg_xor_bytes(p, kept, some * 16);
+        memcpy(kept, kept + some * 16, 16);
+        p += some * 16;
+        n -= some;
+    }
+    memcpy(c + OMG_CTX_CHAIN, kept, 16);
+}
+
+static void omg_aes_xts(uint8_t *c, uint8_t *p, int64_t n, int back) {
+    uint8_t tweaks[512], *t = c + OMG_CTX_COUNT;
+    while (n > 0) {
+        int64_t some = n < 32 ? n : 32;
+        for (int64_t i = 0; i < some; i++) {
+            memcpy(tweaks + 16 * i, t, 16);
+            uint8_t over = t[15] >> 7;
+            for (int k = 15; k > 0; k--) t[k] = (uint8_t)(t[k] << 1 | t[k - 1] >> 7);
+            t[0] = (uint8_t)(t[0] << 1 ^ over * 0x87);
+        }
+        omg_xor_bytes(p, tweaks, some * 16);
+        omg_aes_blocks(c, p, some, back);
+        omg_xor_bytes(p, tweaks, some * 16);
+        p += some * 16;
+        n -= some;
+    }
+    omg_wipe(tweaks, sizeof tweaks);
+}
+
+/* The lower half of a product without carries. In each part of the numbers only every fourth bit is
+ * used, so no carry gets to the next one that counts. The upper half is the lower one of both
+ * turned round. (As in BearSSL's ghash_ctmul64.) */
+static uint64_t omg_product_low(uint64_t a, uint64_t b) {
+    uint64_t out = 0, m[4], x[4], y[4];
+    for (int i = 0; i < 4; i++) {
+        m[i] = 0x1111111111111111u << i;
+        x[i] = a & m[i];
+        y[i] = b & m[i];
+    }
+    for (int i = 0; i < 4; i++) {
+        out |= (x[0] * y[i] ^ x[1] * y[(i + 3) & 3] ^ x[2] * y[(i + 2) & 3] ^ x[3] * y[(i + 1) & 3]) & m[i];
+    }
+    return out;
+}
+
+static uint64_t omg_bits_back(uint64_t v) {
+    uint8_t b[8];
+    v = (v & 0x5555555555555555u) << 1 | (v >> 1 & 0x5555555555555555u);
+    v = (v & 0x3333333333333333u) << 2 | (v >> 2 & 0x3333333333333333u);
+    v = (v & 0x0F0F0F0F0F0F0F0Fu) << 4 | (v >> 4 & 0x0F0F0F0F0F0F0F0Fu);
+    omg_put_be64(b, v);
+    return (uint64_t)omg_le32(b + 4) << 32 | omg_le32(b);
+}
+
+/* GCM's hash: the bytes go into the sum, with zeros behind them up to a whole block. */
+static void omg_ghash(uint8_t *c, const uint8_t *p, int64_t count) {
+    uint64_t y1 = omg_be64(c + OMG_CTX_CHAIN), y0 = omg_be64(c + OMG_CTX_CHAIN + 8);
+    uint64_t h1 = omg_be64(c + OMG_CTX_HASH), h0 = omg_be64(c + OMG_CTX_HASH + 8);
+    uint64_t h0r = omg_bits_back(h0), h1r = omg_bits_back(h1);
+    uint8_t last[16] = {0};
+    for (; count > 0; count -= 16, p += 16) {
+        if (count < 16) {
+            memcpy(last, p, (size_t)count);
+            p = last;
+        }
+        y1 ^= omg_be64(p);
+        y0 ^= omg_be64(p + 8);
+        uint64_t y0r = omg_bits_back(y0), y1r = omg_bits_back(y1);
+        uint64_t low = omg_product_low(y0, h0), high = omg_product_low(y1, h1);
+        uint64_t mid = omg_product_low(y0 ^ y1, h0 ^ h1) ^ low ^ high;
+        uint64_t low_r = omg_product_low(y0r, h0r), high_r = omg_product_low(y1r, h1r);
+        uint64_t mid_r = omg_product_low(y0r ^ y1r, h0r ^ h1r) ^ low_r ^ high_r;
+        uint64_t v0 = low, v1 = omg_bits_back(low_r) >> 1 ^ mid;
+        uint64_t v2 = high ^ omg_bits_back(mid_r) >> 1, v3 = omg_bits_back(high_r) >> 1;
+        v3 = v3 << 1 | v2 >> 63;
+        v2 = v2 << 1 | v1 >> 63;
+        v1 = v1 << 1 | v0 >> 63;
+        v0 <<= 1;
+        v2 ^= v0 ^ v0 >> 1 ^ v0 >> 2 ^ v0 >> 7;
+        v1 ^= v0 << 63 ^ v0 << 62 ^ v0 << 57;
+        v3 ^= v1 ^ v1 >> 1 ^ v1 >> 2 ^ v1 >> 7;
+        v2 ^= v1 << 63 ^ v1 << 62 ^ v1 << 57;
+        y0 = v2;
+        y1 = v3;
+        if (count < 16) break;
+    }
+    omg_put_be64(c + OMG_CTX_CHAIN, y1);
+    omg_put_be64(c + OMG_CTX_CHAIN + 8, y0);
+}
+
+static void omg_gcm_tag(uint8_t *c, int64_t count) {
+    uint8_t work[16];
+    uint64_t extra;
+    memcpy(&extra, c + OMG_CTX_EXTRA, 8);
+    omg_put_be64(work, extra << 3);
+    omg_put_be64(work + 8, (uint64_t)count << 3);
+    omg_ghash(c, work, 16);
+    omg_put_be32(c + OMG_CTX_COUNT + 12, 1);
+    memcpy(work, c + OMG_CTX_COUNT, 16);
+    omg_aes_blocks(c, work, 1, 0);
+    omg_xor_bytes(c + OMG_CTX_CHAIN, work, 16);
+    omg_wipe(work, sizeof work);
+}
+
+/* ChaCha20 and Poly1305 (RFC 8439). In the context: the key, how many bytes were only proved,
+ * and for the tag the sum, the first half of the key for it (both in five parts of 26 bits)
+ * and the second. */
+enum { OMG_CTX_SECRET = 32, OMG_CTX_PROVED = 64, OMG_CTX_POLY = 72, OMG_CHACHA_CTX = 128 };
+
+/* `OMG_LANES` blocks at once: each step is done for all of them, which compilers know how to join. */
+#define OMG_LANES 4
+#define OMG_CHACHA_STEP(a, b, d, bits) \
+    for (int i = 0; i < OMG_LANES; i++) x[a][i] += x[b][i]; \
+    for (int i = 0; i < OMG_LANES; i++) x[d][i] ^= x[a][i]; \
+    for (int i = 0; i < OMG_LANES; i++) x[d][i] = x[d][i] << bits | x[d][i] >> (32 - bits);
+#define OMG_CHACHA_QUARTER(a, b, c, d) \
+    OMG_CHACHA_STEP(a, b, d, 16) OMG_CHACHA_STEP(c, d, b, 12) OMG_CHACHA_STEP(a, b, d, 8) OMG_CHACHA_STEP(c, d, b, 7)
+
+/* What four blocks become. `add`: with what they began with, as always but for HChaCha20. */
+static void omg_chacha_blocks(const uint8_t *c, uint32_t number, uint8_t *out, int add) {
+    uint32_t x[16][OMG_LANES], first[16][OMG_LANES];
+    for (int w = 0; w < 16; w++) {
+        uint32_t v = w < 4 ? omg_le32((const uint8_t *)"expand 32-byte k" + 4 * w)
+                   : w < 12 ? omg_le32(c + OMG_CTX_SECRET + 4 * (w - 4))
+                   : w == 12 ? number : omg_le32(c + OMG_CTX_COUNT + 4 * (w - 12));
+        for (int i = 0; i < OMG_LANES; i++) first[w][i] = v + (w == 12 ? (uint32_t)i : 0);
+    }
+    memcpy(x, first, sizeof x);
+    for (int round = 0; round < 10; round++) {
+        OMG_CHACHA_QUARTER(0, 4, 8, 12) OMG_CHACHA_QUARTER(1, 5, 9, 13)
+        OMG_CHACHA_QUARTER(2, 6, 10, 14) OMG_CHACHA_QUARTER(3, 7, 11, 15)
+        OMG_CHACHA_QUARTER(0, 5, 10, 15) OMG_CHACHA_QUARTER(1, 6, 11, 12)
+        OMG_CHACHA_QUARTER(2, 7, 8, 13) OMG_CHACHA_QUARTER(3, 4, 9, 14)
+    }
+    for (int i = 0; i < OMG_LANES; i++) {
+        for (int w = 0; w < 16; w++) omg_put_le32(out + 64 * i + 4 * w, x[w][i] + (add ? first[w][i] : 0));
+    }
+    omg_wipe(x, sizeof x);
+    omg_wipe(first, sizeof first);
+}
+
+static void omg_chacha_over(uint8_t *c, uint8_t *p, int64_t count) {
+    uint8_t made[64 * OMG_LANES];
+    uint32_t number = omg_le32(c + OMG_CTX_COUNT);
+    for (int64_t left = count; left > 0; left -= (int64_t)sizeof made, p += sizeof made) {
+        int64_t some = left < (int64_t)sizeof made ? left : (int64_t)sizeof made;
+        omg_chacha_blocks(c, number, made, 1);
+        omg_xor_bytes(p, made, some);
+        number += (uint32_t)((some + 63) / 64);
+    }
+    omg_put_le32(c + OMG_CTX_COUNT, number);
+    omg_wipe(made, sizeof made);
+}
+
+static void omg_poly_begin(uint8_t *c, const uint8_t *key) {
+    uint32_t poly[10] = {0}, *r = poly + 5;
+    r[0] = omg_le32(key) & 0x3FFFFFF;
+    r[1] = omg_le32(key + 3) >> 2 & 0x3FFFF03;
+    r[2] = omg_le32(key + 6) >> 4 & 0x3FFC0FF;
+    r[3] = omg_le32(key + 9) >> 6 & 0x3F03FFF;
+    r[4] = omg_le32(key + 12) >> 8 & 0x00FFFFF;
+    memcpy(c + OMG_CTX_POLY, poly, 40);
+    memcpy(c + OMG_CTX_POLY + 40, key + 16, 16);
+    omg_wipe(poly, sizeof poly);
+}
+
+/* `n` blocks more; `above` is the 1 that stands above each, or 0 for one that has it in it. */
+static void omg_poly_blocks(uint8_t *c, const uint8_t *p, int64_t n, uint32_t above) {
+    const uint32_t low = 0x3FFFFFF;
+    uint32_t h[5], r[5], more[5];
+    memcpy(h, c + OMG_CTX_POLY, 20);
+    memcpy(r, c + OMG_CTX_POLY + 20, 20);
+    /* What is above 130 bits counts five times. */
+    for (int i = 0; i < 5; i++) more[i] = r[i] * 5;
+    for (; n > 0; n--, p += 16) {
+        uint64_t h0 = h[0] + (omg_le32(p) & low), h1 = h[1] + (omg_le32(p + 3) >> 2 & low);
+        uint64_t h2 = h[2] + (omg_le32(p + 6) >> 4 & low), h3 = h[3] + (omg_le32(p + 9) >> 6);
+        uint64_t h4 = h[4] + (omg_le32(p + 12) >> 8 | above << 24);
+        uint64_t d0 = h0 * r[0] + h1 * more[4] + h2 * more[3] + h3 * more[2] + h4 * more[1];
+        uint64_t d1 = h0 * r[1] + h1 * r[0] + h2 * more[4] + h3 * more[3] + h4 * more[2];
+        uint64_t d2 = h0 * r[2] + h1 * r[1] + h2 * r[0] + h3 * more[4] + h4 * more[3];
+        uint64_t d3 = h0 * r[3] + h1 * r[2] + h2 * r[1] + h3 * r[0] + h4 * more[4];
+        uint64_t d4 = h0 * r[4] + h1 * r[3] + h2 * r[2] + h3 * r[1] + h4 * r[0];
+        d1 += d0 >> 26; d2 += d1 >> 26; d3 += d2 >> 26; d4 += d3 >> 26;
+        d0 = (d0 & low) + (d4 >> 26) * 5;
+        h[0] = (uint32_t)d0 & low;
+        h[1] = ((uint32_t)d1 & low) + (uint32_t)(d0 >> 26);
+        h[2] = (uint32_t)d2 & low;
+        h[3] = (uint32_t)d3 & low;
+        h[4] = (uint32_t)d4 & low;
+    }
+    memcpy(c + OMG_CTX_POLY, h, 20);
+    omg_wipe(h, sizeof h);
+    omg_wipe(r, sizeof r);
+    omg_wipe(more, sizeof more);
+}
+
+/* The bytes with zeros behind them up to a whole block; or, for `one`, with a 1 first. */
+static void omg_poly_bytes(uint8_t *c, const uint8_t *p, int64_t count, int one) {
+    omg_poly_blocks(c, p, count / 16, 1);
+    if (count % 16) {
+        uint8_t last[17] = {0};
+        memcpy(last, p + count / 16 * 16, (size_t)(count % 16));
+        if (one) last[count % 16] = 1;
+        omg_poly_blocks(c, last, 1, !one);
+        omg_wipe(last, sizeof last);
+    }
+}
+
+static void omg_poly_end(uint8_t *c) {
+    const uint32_t low = 0x3FFFFFF;
+    uint32_t h[5], g[5], over = 0;
+    memcpy(h, c + OMG_CTX_POLY, 20);
+    for (int turn = 0; turn < 2; turn++) {
+        for (int i = 0; i < 5; i++) { h[i] += over; over = h[i] >> 26; h[i] &= low; }
+        over *= 5;
+    }
+    h[0] += over;
+    /* Five more: is it 2 ** 130 then, that is it, without what is above. */
+    over = 5;
+    for (int i = 0; i < 5; i++) { g[i] = h[i] + over; over = g[i] >> 26; g[i] &= low; }
+    for (int i = 0; i < 5; i++) h[i] ^= (h[i] ^ g[i]) & (0 - over);
+    uint32_t words[4] = {h[0] | h[1] << 26, h[1] >> 6 | h[2] << 20, h[2] >> 12 | h[3] << 14, h[3] >> 18 | h[4] << 8};
+    uint64_t sum = 0;
+    for (int i = 0; i < 4; i++) {
+        sum = (sum >> 32) + words[i] + omg_le32(c + OMG_CTX_POLY + 40 + 4 * i);
+        omg_put_le32(c + OMG_CTX_CHAIN + 4 * i, (uint32_t)sum);
+    }
+    omg_wipe(c + OMG_CTX_POLY, 56);
+    omg_wipe(h, sizeof h);
+    omg_wipe(g, sizeof g);
+    omg_wipe(words, sizeof words);
+}
+
+static void omg_chacha_tag(uint8_t *c, int64_t count) {
+    uint8_t sizes[16];
+    uint64_t proved;
+    memcpy(&proved, c + OMG_CTX_PROVED, 8);
+    for (int i = 0; i < 8; i++) {
+        sizes[i] = (uint8_t)(proved >> 8 * i);
+        sizes[8 + i] = (uint8_t)((uint64_t)count >> 8 * i);
+    }
+    omg_poly_blocks(c, sizes, 1, 1);
+    omg_poly_end(c);
+}
+
+static int omg_other_tag(const uint8_t *c, const uint8_t *tag) {
+    uint8_t differs = 0;
+    for (int i = 0; i < 16; i++) differs |= tag[i] ^ c[OMG_CTX_CHAIN + i];
+    return differs != 0;
+}
+
+static Value omg_chacha(int64_t op, OmgBytes *state, OmgBytes *data, int64_t f, int64_t size) {
+    int64_t n = data->len;
+    uint8_t *c = state->data, *p;
+    int fits = state->len == OMG_CHACHA_CTX && f >= 0 && size >= 0 && f <= n && size <= n - f && op <= 26;
+    if (fits) {
+        if (op == 20) fits = size == 32;
+        /* The number of a block has 32 bits. */
+        if (op == 21) fits = size / 64 + (size % 64 != 0) <= 0x100000000 - (int64_t)omg_le32(c);
+        if (op == 23 || op == 24) fits = n - f - size >= 16 && size <= 0x3FFFFFFFC0;
+    }
+    if (!fits) omg_panic("ValueError", "_omg_cipher(): this does not fit together");
+    p = data->data + f;
+    switch (op) {
+        case 20:
+            memset(c, 0, OMG_CHACHA_CTX);
+            memcpy(c + OMG_CTX_SECRET, p, 32);
+            break;
+        case 21: omg_chacha_over(c, p, size); break;
+        case 22: {
+            /* The key for the tag is the block with the number 0. */
+            uint8_t made[64 * OMG_LANES];
+            uint64_t proved = (uint64_t)size;
+            omg_chacha_blocks(c, 0, made, 1);
+            omg_poly_begin(c, made);
+            omg_wipe(made, sizeof made);
+            memcpy(c + OMG_CTX_PROVED, &proved, 8);
+            omg_poly_bytes(c, p, size, 0);
+            break;
+        }
+        case 23:
+            omg_put_le32(c, 1);
+            omg_chacha_over(c, p, size);
+            omg_poly_bytes(c, p, size, 0);
+            omg_chacha_tag(c, size);
+            memcpy(p + size, c + OMG_CTX_CHAIN, 16);
+            break;
+        case 24:
+            omg_poly_bytes(c, p, size, 0);
+            omg_chacha_tag(c, size);
+            if (omg_other_tag(c, p + size)) return omg_int(0);
+            omg_put_le32(c, 1);
+            omg_chacha_over(c, p, size);
+            break;
+        case 25:
+            omg_poly_begin(c, c + OMG_CTX_SECRET);
+            omg_poly_bytes(c, p, size, 1);
+            omg_poly_end(c);
+            break;
+        default: {
+            uint8_t made[64 * OMG_LANES];
+            omg_chacha_blocks(c, omg_le32(c), made, 0);
+            memcpy(c + OMG_CTX_SECRET, made, 16);
+            memcpy(c + OMG_CTX_SECRET + 16, made + 48, 16);
+            omg_wipe(made, sizeof made);
+        }
+    }
+    return omg_int(1);
+}
+
+static Value omg_builtin_cipher(Value what, Value state, Value data, Value from, Value count) {
+    if (what.tag != OMG_INT || state.tag != OMG_BYTES || data.tag != OMG_BYTES || from.tag != OMG_INT || count.tag != OMG_INT) {
+        omg_panic("TypeError", "_omg_cipher() expects (int, byte list, byte list, int, int)");
+    }
+    int64_t n = data.v.y->len, f = from.v.i, size = count.v.i, op = what.v.i & 255;
+    if (op >= 20) return omg_chacha(op, state.v.y, data.v.y, f, size);
+    uint8_t *c = state.v.y->data, *p;
+    int fits = state.v.y->len == OMG_AES_CTX && f >= 0 && size >= 0 && f <= n && size <= n - f;
+    if (fits) {
+        int rounds = c[OMG_CTX_ROUNDS];
+        if (op == 1) fits = size == 16 || size == 24 || size == 32;
+        else if (rounds != 10 && rounds != 12 && rounds != 14) fits = 0;
+        else if (op == 11 || op == 12) fits = n - f - size >= 16;
+        else if (op != 4 && op != 10) fits = (size & 15) == 0 && op >= 2 && op <= 9;
+    }
+    if (!fits) omg_panic("ValueError", "_omg_cipher(): this does not fit together");
+    p = data.v.y->data + f;
+    switch (op) {
+        case 1: omg_aes_key(c, p, (int)size); break;
+        case 2: case 3: omg_aes_blocks(c, p, size / 16, op == 3); break;
+        case 4: omg_aes_count(c, p, size); break;
+        case 5: case 7: omg_aes_chain(c, p, size / 16, op == 5); break;
+        case 6: omg_aes_unchain(c, p, size / 16); break;
+        case 8: case 9: omg_aes_xts(c, p, size / 16, op == 9); break;
+        case 10: {
+            uint64_t extra = (uint64_t)size;
+            memset(c + OMG_CTX_CHAIN, 0, 16);
+            memcpy(c + OMG_CTX_EXTRA, &extra, 8);
+            omg_ghash(c, p, size);
+            break;
+        }
+        case 11:
+            omg_put_be32(c + OMG_CTX_COUNT + 12, 2);
+            omg_aes_count(c, p, size);
+            omg_ghash(c, p, size);
+            omg_gcm_tag(c, size);
+            memcpy(p + size, c + OMG_CTX_CHAIN, 16);
+            break;
+        default:
+            omg_ghash(c, p, size);
+            omg_gcm_tag(c, size);
+            if (omg_other_tag(c, p + size)) return omg_int(0);
+            omg_put_be32(c + OMG_CTX_COUNT + 12, 2);
+            omg_aes_count(c, p, size);
+    }
+    return omg_int(1);
+}
+
 /* Where the `m` bytes at `sub` stand first in the `n` bytes at `data`, from `pos` on, or -1.
  * The first byte is looked for and then the others compared. When that has been in vain
  * too often ("aaaaaaab" in a long row of "a"), the second way takes no more than a few
@@ -3227,7 +4131,7 @@ static inline uint64_t omg_str_hash_n(const char *s, size_t len) {
 
 static OmgDict *omg_dict_alloc(void) {
     OmgDict *d = (OmgDict *)malloc(sizeof(OmgDict));
-    if (!d) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!d) omg_no_memory();
     d->rc = 1;
     d->at = omg_node_add(d, OMG_NODE_DICT);
     d->len = 0;
@@ -3268,7 +4172,7 @@ static void omg_free_later(Value v) {
     if (omg_dying_len == omg_dying_cap) {
         omg_dying_cap = omg_dying_cap ? omg_dying_cap * 2 : 256;
         omg_dying = (Value *)realloc(omg_dying, omg_dying_cap * sizeof(Value));
-        if (!omg_dying) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!omg_dying) omg_no_memory();
     }
     omg_dying[omg_dying_len++] = v;
 }
@@ -3426,7 +4330,7 @@ OMG_NOINLINE static void omg_collect(void) {
     }
     uint32_t n = omg_nodes_len;
     uintptr_t *wait = (uintptr_t *)malloc((size_t)n * sizeof(uintptr_t) + 1);
-    if (!wait) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!wait) omg_no_memory();
     for (uint32_t i = 0; i < n; i++) {
         /* The count comes first in every node. */
         int *rc = (int *)(omg_nodes[i] & ~(uintptr_t)OMG_NODE_BITS);
@@ -3539,8 +4443,9 @@ static int omg_dict_find_n(OmgDict *d, const char *key, size_t klen) {
     return omg_dict_find_nh(d, key, klen, omg_str_hash_n(key, klen));
 }
 
-/* The same for a key of any kind. */
+/* The same for a key of any kind. Nothing is kept under `none`. */
 static int omg_dict_find_val(OmgDict *d, Value key) {
+    if (key.tag == OMG_NONE) return -1;
     uint64_t h = key.tag == OMG_INT ? omg_number_hash(key.v.i) : 0;
     if (h) return omg_dict_find_nh(d, NULL, 0, h);
     char buf[64];
@@ -3576,7 +4481,7 @@ static void omg_dict_refit(OmgDict *d) {
     int cap = 4, many = n > 1 << 29;        /* as many as there can be, see omg_room */
     while (!many && cap < n * 2) cap *= 2;
     OmgDictEntry *entries = many ? NULL : (OmgDictEntry *)realloc(d->entries, (size_t)cap * sizeof(OmgDictEntry));
-    if (!entries) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!entries) omg_no_memory();
     omg_block((size_t)d->cap * sizeof(OmgDictEntry), (size_t)cap * sizeof(OmgDictEntry));
     d->entries = entries;
     d->cap = cap;
@@ -3586,7 +4491,7 @@ static void omg_dict_refit(OmgDict *d) {
     uint32_t size = 32;
     while (size < (uint32_t)cap * 2) size *= 2;
     d->index = (uint32_t *)calloc(size, sizeof(uint32_t));
-    if (!d->index) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!d->index) omg_no_memory();
     d->mask = size - 1;
     for (int i = 0; i < n; i++) omg_dict_index_add(d, i);
 }
@@ -3619,7 +4524,7 @@ static void omg_dict_put(OmgDict *d, int idx, const char *key, size_t klen, uint
     if (d->used == d->cap) omg_dict_refit(d);
     /* keys are owned: copy so caller's storage can be temporary. */
     char *kc = (char *)malloc(klen + 1);
-    if (!kc) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!kc) omg_no_memory();
     if (klen > 0) memcpy(kc, key, klen);
     kc[klen] = '\0';
     OmgDictEntry *e = &d->entries[d->used];
@@ -3656,6 +4561,7 @@ static void omg_dict_set_val(OmgDict *d, Value key, Value v) {
         return;
     }
     if (d->frozen) omg_panic("FrozenWriteError", "Imported modules are read-only");
+    if (key.tag == OMG_NONE) omg_panic("TypeError", "none is no key");
     const char *k = omg_value_to_bytes(key, buf, sizeof(buf), &klen);
     omg_dict_set_n(d, k, klen, v);
     omg_bytes_done(key, k);
@@ -3736,20 +4642,28 @@ static OmgDict *omg_dict_in(OmgDict *d, const char *key) {
     return i >= 0 && d->entries[i].val.tag == OMG_DICT ? d->entries[i].val.v.d : NULL;
 }
 
-/* Is `up` the class c, or one below it? */
+/* Is `up` the class c, or one below it? The class itself counts, not a copy of it. */
 static int omg_is_below(OmgDict *up, OmgDict *c) {
-    int id = omg_dict_find_n(c, "__id__", 6);
     for (int steps = 0; up && steps < 100000; up = omg_dict_in(up, "__parent__"), steps++) {
         if (up == c) return 1;
-        int its = omg_dict_find_n(up, "__id__", 6);
-        if (id >= 0 && its >= 0 && c->entries[id].val.tag == OMG_INT && up->entries[its].val.tag == OMG_INT
-            && c->entries[id].val.v.i == up->entries[its].val.v.i) return 1;
     }
     return 0;
 }
 
 /* Is the value of this type? The bits of `kinds` are the numbers of type_of(), 256 is
  * a list of bytes, 512 what can be called and is no proc. */
+/* Has the dict all these names, itself or as methods? */
+static int omg_has_all(OmgDict *d, const OmgList *names) {
+    for (int i = 0; i < names->len; i++) {
+        if (names->items[i].tag != OMG_STR) return 0;
+        const OmgStr *s = names->items[i].v.s;
+        uint64_t h = omg_str_hash_n(s->data, s->len);
+        if (omg_dict_find_nh(d, s->data, s->len, h) < 0 && !omg_method_of(d, s->data, s->len, h)) return 0;
+    }
+    return 1;
+}
+
+/* In `classes` stand classes, and for an interface a list with the names that it asks for. */
 static int omg_fits(Value v, int64_t kinds, const OmgList *classes) {
     static const unsigned char kind[] = {
         [OMG_NONE] = 0, [OMG_BOOL] = 1, [OMG_INT] = 2, [OMG_FLOAT] = 3, [OMG_STR] = 4,
@@ -3762,12 +4676,40 @@ static int omg_fits(Value v, int64_t kinds, const OmgList *classes) {
         if (omg_dict_find_nh(v.v.d, "__call__", 8, OMG_HASH_CALL) >= 0 || omg_method_of(v.v.d, "__call__", 8, OMG_HASH_CALL)) return 1;
         if (omg_dict_find_n(v.v.d, "__omg_class__", 13) >= 0) return 1;
     }
-    for (int i = 0; i < classes->len; i++) {
-        if (classes->items[i].tag != OMG_DICT) continue;
-        OmgDict *c = classes->items[i].v.d;
-        if (omg_is_below(omg_dict_in(v.v.d, "__class__"), c)) return 1;
+    for (int i = 0; classes && i < classes->len; i++) {
+        Value c = classes->items[i];
+        if (c.tag == OMG_DICT ? omg_is_below(omg_dict_in(v.v.d, "__class__"), c.v.d) : c.tag == OMG_LIST && omg_has_all(v.v.d, c.v.l)) return 1;
     }
     return 0;
+}
+
+/* What stands where a class has to: 0, or an error if it is none. */
+static int omg_need_class(Value c) {
+    if (c.tag == OMG_DICT) {
+        int i = omg_dict_find_n(c.v.d, "__omg_class__", 13);
+        if (i >= 0 && c.v.d->entries[i].val.tag == OMG_BOOL && c.v.d->entries[i].val.v.b) return 0;
+    }
+    omg_panic("TypeError", "is operator right-hand side must be a class");
+    return 0;
+}
+
+/* Is v of a type? `classes` is a class, a list, or none. With 1024 in `kinds` this is
+ * `v is classes`, which needs a class there whatever v is. */
+static Value omg_builtin_omg_fits(Value v, Value kinds, Value classes) {
+    Value r;
+    r.tag = OMG_BOOL;
+    int is = (kinds.v.i & 1024) != 0;
+    if (classes.tag == OMG_LIST) {
+        r.v.b = omg_fits(v, kinds.v.i, classes.v.l);
+        for (int i = 0; !r.v.b && v.tag == OMG_DICT && i < classes.v.l->len; i++) {
+            if (classes.v.l->items[i].tag != OMG_LIST) omg_need_class(classes.v.l->items[i]);
+        }
+        return r;
+    }
+    if (!is && omg_fits(v, kinds.v.i, NULL)) r.v.b = 1;
+    else if (classes.tag == OMG_DICT && v.tag == OMG_DICT && omg_is_below(omg_dict_in(v.v.d, "__class__"), classes.v.d)) r.v.b = 1;
+    else r.v.b = is || classes.tag != OMG_NONE ? omg_need_class(classes) : 0;
+    return r;
 }
 
 /* The text of what this value does not fit, or NULL. */
@@ -3857,6 +4799,12 @@ OMG_NOINLINE static void omg_types_store(OmgDict *d, const char *key, size_t kle
     }
     int is_types = klen == 9 && memcmp(key, "__types__", 9) == 0;
     int is_own = klen == 16 && memcmp(key, "__static_types__", 16) == 0;
+    if (omg_types_later) {
+        /* What is made from bytes can have the same name twice: the first one goes, and its types with it. */
+        d->types &= ~(is_class ? OMG_TYPED : is_types ? OMG_GIVES_TYPES : is_own ? OMG_OWN_TYPED : 0);
+        d->tests = d->types & OMG_TYPED ? omg_dict_in(omg_dict_in(d, "__class__"), "__types__")
+                 : d->types & OMG_OWN_TYPED ? omg_dict_in(d, "__static_types__") : NULL;
+    }
     if ((is_types && d->types & OMG_GIVES_TYPES) || (is_own && d->types & OMG_OWN_TYPED)) omg_types_stay();
     if (v.tag != OMG_DICT) return;
     if (is_class && v.v.d->types & OMG_GIVES_TYPES) {
@@ -3879,10 +4827,24 @@ static Value omg_bound_call(Value *captured, int cap_count, int argc,
                             Value a0, Value a1, Value a2, Value a3, Value a4, Value a5 OMG_MORE_PARAMS) {
     (void)cap_count;
     OmgClosure *m = captured[1].v.c;
-    if (__builtin_expect(argc >= m->nparams || argc < m->nparams - 1 - m->optional, 0)) {
+    if (__builtin_expect((argc >= m->nparams && argc < 65536) || argc < m->nparams - 1 - m->optional, 0)) {
         /* Here, where omg_args has what there is to give back. */
         omg_drop_args(argc);
         omg_arity_error(m->name, m->nparams - 1 - m->optional, m->nparams - 1, argc);
+    }
+    if (argc > 65535 && omg_args) {
+        /* Whether the names fit is asked in the proc, which gives the object back too when they do not. */
+        static Value *row = NULL;
+        static int room = 0;
+        int n = argc & 65535;
+        if (n >= room) {
+            room = 2 * n + 8;
+            row = (Value *)realloc(row, (size_t)room * sizeof(Value));
+            if (!row) { fprintf(stderr, "out of memory\n"); exit(1); }
+        }
+        row[0] = captured[0];
+        memcpy(row + 1, omg_args, (size_t)n * sizeof(Value));
+        omg_args = row;
     }
     omg_inc(captured[0]);
     return m->fn(m->captured, m->cap_count, argc + 1, captured[0],
@@ -3897,7 +4859,7 @@ static int omg_same_method(OmgClosure *a, OmgClosure *b) {
 /* The method m of the object d as a value. */
 static Value omg_bind(OmgDict *d, OmgClosure *m) {
     Value *cap = (Value *)malloc(2 * sizeof(Value));
-    if (!cap) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!cap) omg_no_memory();
     cap[0].tag = OMG_DICT;
     cap[0].v.d = d;
     cap[1].tag = OMG_CLOSURE;
@@ -3905,6 +4867,40 @@ static Value omg_bind(OmgDict *d, OmgClosure *m) {
     omg_inc(cap[0]);
     omg_inc(cap[1]);
     return omg_with_optional(omg_closure(omg_bound_call, m->name, m->nparams - 1, cap, 2), m->optional);
+}
+
+/* at_no_memory(f): when there is no memory left, the program ends with the text
+ * that f() gives. Only for the interpreter: it knows where the program is that
+ * it runs, and nobody wants to know where it was itself. None: no more. */
+static Value omg_where_proc;
+static char *omg_where_room = NULL;     /* what f() has to do it with */
+
+OMG_NOINLINE static void omg_ask_where(void) {
+    Value n = omg_none();
+    free(omg_where_room);
+    omg_block_top = 0;                  /* no `try` of the interpreter is meant */
+    Value *const omg_row = OMG_ROW_NEW();
+    omg_row[0] = omg_where_proc;
+    OMG_ROW(1, 0, 0);
+    OmgClosure *c = omg_where_proc.v.c;
+    omg_args = &n;
+    omg_frame_push(c->name, omg_current_file_idx, omg_current_line);
+    Value v = c->fn(c->captured, c->cap_count, 0, n, n, n, n, n, n OMG_MORE_NONE);
+    if (v.tag != OMG_STR) return;
+    omg_err_line(v.v.s->data, v.v.s->len);
+    exit(1);
+}
+
+static Value omg_builtin_at_no_memory(Value f) {
+    if (f.tag != OMG_CLOSURE) {
+        omg_where_else = NULL;
+        return omg_none();
+    }
+    omg_inc(f);
+    omg_where_proc = f;
+    omg_where_else = omg_ask_where;
+    if (!omg_where_room) omg_where_room = (char *)malloc(65536);
+    return omg_none();
 }
 
 /* method_self(p): the object of a method that was taken from one, or
@@ -4022,6 +5018,7 @@ static Value omg_has_key(Value v, Value k) {
         r.v.b = omg_dict_find_val(v.v.d, k) >= 0;
         if (r.v.b || !v.v.d->has_class) return r;
     }
+    if (k.tag == OMG_NONE) { r.v.b = 0; return r; }
     char kbuf[64];
     size_t klen = 0;
     const char *ks = omg_value_to_bytes(k, kbuf, sizeof(kbuf), &klen);
@@ -4200,15 +5197,88 @@ static Value omg_builtin_dict_delete(Value d, Value k) {
 }
 
 /* Does a character of the text end at byte `end`, seen from `at`, where
- * one starts? In UTF-8 it does wherever a word was found. */
+ * one starts? In UTF-8 it does wherever a word was found. A few bytes tell:
+ * one that goes on (10xxxxxx) belongs to the last three before it, or is a
+ * character of its own. */
 static int omg_ends_whole(const char *s, size_t n, size_t at, size_t end) {
     if (end >= n || ((unsigned char)s[end] & 0xC0) != 0x80) return 1;
-    while (at < end) at += omg_utf8_advance(s + at, n - at);
-    return at == end;
+    size_t back = end - 1;
+    while (back > at && back + 4 > end && ((unsigned char)s[back] & 0xC0) == 0x80) back--;
+    while (back < end) back += omg_utf8_advance(s + back, n - back);
+    return back == end;
+}
+
+/* Do characters of the text begin at byte `at` and end at `end`? One begins at `begins`. */
+static int omg_is_word(const char *s, size_t n, size_t begins, size_t at, size_t end) {
+    if (((unsigned char)s[at] & 0xC0) == 0x80 && at > begins && !omg_ends_whole(s, n, begins, at)) return 0;
+    return omg_ends_whole(s, n, at, end);
+}
+
+/* Where the last suffix of the m bytes at p begins, in the order of an alphabet, or with
+ * `turned` of the same one backwards, and the period of that. */
+static size_t omg_last_suffix(const unsigned char *p, size_t m, int turned, size_t *period) {
+    size_t best = 0, at = 1, k = 0;
+    *period = 1;
+    while (at + k < m) {
+        unsigned char a = p[at + k], b = p[best + k];
+        if (a == b) {
+            if (++k == *period) {
+                at += *period;
+                k = 0;
+            }
+        } else if (turned ? a > b : a < b) {
+            at += k + 1;
+            k = 0;
+            *period = at - best;
+        } else {
+            best = at++;
+            k = 0;
+            *period = 1;
+        }
+    }
+    return best;
+}
+
+/* The first place from `from` on where the m bytes at `what` stand in the n bytes at s, or -1:
+ * the two-way method (Crochemore and Perrin, 1991), which looks at no byte of the text more than
+ * twice and needs no memory. rt_find_hard in x64/builtins.omg is the same and says how it
+ * goes. `text`: characters have to begin and end there, and one begins at `begins`. */
+static int64_t omg_find_hard(const char *s, size_t n, size_t from, const char *sub, size_t m, int text, size_t begins) {
+    const unsigned char *what = (const unsigned char *)sub;
+    size_t period, turned_period;
+    size_t cut = omg_last_suffix(what, m, 0, &period);
+    size_t turned = omg_last_suffix(what, m, 1, &turned_period);
+    if (turned > cut) {
+        cut = turned;
+        period = turned_period;
+    }
+    int keeps = memcmp(what, what + period, cut) == 0;
+    if (!keeps) period = (cut > m - cut ? cut : m - cut) + 1;
+    size_t known = 0;
+    for (size_t pos = from; pos + m <= n;) {
+        const unsigned char *at = (const unsigned char *)s + pos;
+        size_t i = cut > known ? cut : known;
+        while (i < m && what[i] == at[i]) i++;
+        if (i < m) {
+            pos += i - cut + 1;
+            known = 0;
+            continue;
+        }
+        i = cut;
+        while (i > known && what[i - 1] == at[i - 1]) i--;
+        if (i <= known && (!text || omg_is_word(s, n, begins, pos, pos + m))) return (int64_t)pos;
+        pos += period;
+        if (keeps) known = m - period;
+    }
+    return -1;
 }
 
 /* str_find(s, sub[, start]) — first code-point index of `sub` in `s` at
- * or after `start` (negative from end, clamped to 0), or -1 if not found. */
+ * or after `start` (negative from end, clamped to 0), or -1 if not found.
+ *
+ * Where many places begin like `sub` and go on like it for long, comparing would take the
+ * length of the one times that of the other. As soon as it has cost more than going over the
+ * text twice, omg_find_hard goes on. */
 static Value omg_builtin_str_find3(Value s, Value sub, Value start_v) {
     if (s.tag != OMG_STR || sub.tag != OMG_STR || start_v.tag != OMG_INT) {
         omg_panic("TypeError", "str_find() expects (str, str[, int])");
@@ -4228,32 +5298,39 @@ static Value omg_builtin_str_find3(Value s, Value sub, Value start_v) {
     if (sub_len > slen - start_byte) return omg_int(-1);
     const char *sdata = hay->data;
     const char *subdata = needle->data;
-    char first = subdata[0];
     size_t limit = slen - sub_len;
-    if ((size_t)n == slen) {
-        for (size_t pos = start_byte; pos <= limit; pos++) {
-            if (sdata[pos] == first && (sub_len == 1 || memcmp(sdata + pos, subdata, sub_len) == 0)) {
-                return omg_int((int64_t)pos);
-            }
+    int text = (size_t)n != slen;
+    size_t spent = 0;
+    int64_t found = -1;
+    for (size_t pos = start_byte; pos <= limit; pos++) {
+        const char *next = (const char *)memchr(sdata + pos, subdata[0], limit - pos + 1);
+        if (!next) break;
+        pos = (size_t)(next - sdata);
+        size_t same = 1;
+        while (same < sub_len && next[same] == subdata[same]) same++;
+        if (same == sub_len && (!text || omg_is_word(sdata, slen, start_byte, pos, pos + sub_len))) {
+            found = (int64_t)pos;
+            break;
         }
-        return omg_int(-1);
-    }
-    size_t pos = start_byte;
-    int64_t cp = start;
-    while (pos <= limit) {
-        if (sdata[pos] == first && (sub_len == 1 || memcmp(sdata + pos, subdata, sub_len) == 0)
-            && omg_ends_whole(sdata, slen, pos, pos + sub_len)) {
-            /* What is there will probably be looked at next. */
-            OmgPlace *place = omg_place(hay);
-            place->s = hay;
-            place->idx = cp;
-            place->off = pos;
-            return omg_int(cp);
+        if (same < 8) continue;
+        spent += same;
+        if (spent > (pos - start_byte) * 2 + 1000) {
+            found = omg_find_hard(sdata, slen, pos + 1, subdata, sub_len, text, start_byte);
+            break;
         }
-        pos += omg_utf8_advance(sdata + pos, slen - pos);
-        cp++;
     }
-    return omg_int(-1);
+    if (found < 0 || !text) return omg_int(found);
+    size_t off = start_byte;
+    while (off < (size_t)found) {
+        off += omg_utf8_advance(sdata + off, slen - off);
+        start++;
+    }
+    /* What is there will probably be looked at next. */
+    OmgPlace *place = omg_place(hay);
+    place->s = hay;
+    place->idx = start;
+    place->off = (size_t)found;
+    return omg_int(start);
 }
 
 static Value omg_builtin_str_find2(Value s, Value sub) {
@@ -4346,7 +5423,7 @@ static void omg_out_write(OmgOut *o, const char *s, size_t n) {
         size_t cap = o->cap ? o->cap : 64;
         while (o->len + n + 1 > cap) cap *= 2;
         char *np = (char *)realloc(o->p, cap);
-        if (!np) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!np) omg_no_memory();
         o->p = np;
         o->cap = cap;
     }
@@ -4359,6 +5436,50 @@ static void omg_out_puts(OmgOut *o, const char *s) {
     omg_out_write(o, s, strlen(s));
 }
 
+/* A String as it is written in a program. */
+static void omg_out_quoted(OmgOut *out, const char *p, size_t n) {
+    size_t from = 0;            /* not written yet */
+    omg_out_write(out, "\"", 1);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c >= 32 && c != '"' && c != '\\' && c != 127) continue;
+        char as[8];
+        int len = 2;
+        as[0] = '\\';
+        switch (c) {
+            case '\n': as[1] = 'n'; break;
+            case '\t': as[1] = 't'; break;
+            case '\r': as[1] = 'r'; break;
+            case '"': case '\\': as[1] = (char)c; break;
+            default: len = snprintf(as, sizeof(as), "\\x%02x", (unsigned)c); break;
+        }
+        omg_out_write(out, p + from, i - from);
+        omg_out_write(out, as, (size_t)len);
+        from = i + 1;
+    }
+    omg_out_write(out, p + from, n - from);
+    omg_out_write(out, "\"", 1);
+}
+
+/* A key as it can stand in a program: without quotes when it is a word. */
+static void omg_out_key(OmgOut *out, const char *p, size_t n) {
+    int word = n > 0 && !(p[0] >= '0' && p[0] <= '9');
+    for (size_t i = 0; word && i < n; i++) {
+        char c = p[i];
+        word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    }
+    if (word) omg_out_write(out, p, n);
+    else omg_out_quoted(out, p, n);
+}
+
+static void omg_out_value(OmgOut *out, Value v);
+
+/* What a List or Dict holds: as it is written in a program (ADR 103). */
+static void omg_out_inside(OmgOut *out, Value v) {
+    if (v.tag == OMG_STR) omg_out_quoted(out, v.v.s->data, v.v.s->len);
+    else omg_out_value(out, v);
+}
+
 static void omg_out_value(OmgOut *out, Value v) {
     char buf[64];
     switch (v.tag) {
@@ -4368,14 +5489,14 @@ static void omg_out_value(OmgOut *out, Value v) {
         case OMG_FLOAT:   omg_out_puts(out, omg_float_format(v.v.f, buf, sizeof(buf))); break;
         case OMG_STR:     omg_out_write(out, v.v.s->data, v.v.s->len); break;
         case OMG_BOOL:    omg_out_puts(out, v.v.b ? "true" : "false"); break;
-        case OMG_NONE:    break;
+        case OMG_NONE:    omg_out_puts(out, "none"); break;
         case OMG_CLOSURE: omg_out_puts(out, "<proc>"); break;
         case OMG_LIST: {
             if (!omg_print_enter(v.v.l)) { omg_out_puts(out, "[...]"); break; }
             omg_out_write(out, "[", 1);
             for (int i = 0; i < v.v.l->len; i++) {
                 if (i) omg_out_write(out, ", ", 2);
-                omg_out_value(out, v.v.l->items[i]);
+                omg_out_inside(out, v.v.l->items[i]);
             }
             omg_out_write(out, "]", 1);
             omg_print_depth--;
@@ -4411,9 +5532,9 @@ static void omg_out_value(OmgOut *out, Value v) {
                 if (!e->key || (name && e->klen == 9 && memcmp(e->key, "__class__", 9) == 0)) continue;
                 if (!first) omg_out_write(out, ", ", 2);
                 first = 0;
-                omg_out_write(out, e->key, e->klen);
+                omg_out_key(out, e->key, e->klen);
                 omg_out_write(out, ": ", 2);
-                omg_out_value(out, e->val);
+                omg_out_inside(out, e->val);
             }
             omg_out_write(out, "}", 1);
             omg_print_depth--;
@@ -4766,6 +5887,7 @@ OMG_NOINLINE static Value omg_index_slow(Value base, Value idx) {
                 return base.v.d->entries[at].val;
             }
         }
+        if (idx.tag == OMG_NONE) omg_panic("KeyError", "none is no key");
         const char *k = omg_value_to_bytes(idx, buf, sizeof(buf), &klen);
         uint64_t h = omg_str_hash_n(k, klen);
         if (omg_dict_find_nh(base.v.d, k, klen, h) < 0 && !omg_method_of(base.v.d, k, klen, h)) {
@@ -4976,7 +6098,7 @@ static void omg_str_extend(OmgStr *a, Value b) {
         while (((size_t)1 << room) <= a->len + n) room++;
         char *old = a->data == (const char *)(a + 1) ? NULL : (char *)a->data;
         char *data = (char *)realloc(old, (size_t)1 << room);
-        if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!data) omg_no_memory();
         if (!old) memcpy(data, a->data, a->len);
         omg_block(omg_str_block(a), (size_t)1 << room);
         a->data = data;
@@ -5006,7 +6128,7 @@ static void omg_list_extend(OmgList *a, OmgList *b) {
         int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap, need = omg_room((int64_t)a->len + n);
         if (cap < need) cap = need;
         Value *items = (Value *)realloc(a->items, (size_t)cap * sizeof(Value));
-        if (!items) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!items) omg_no_memory();
         omg_block((size_t)a->cap * sizeof(Value), (size_t)cap * sizeof(Value));
         a->items = items;
         a->cap = cap;
@@ -5024,7 +6146,7 @@ static void omg_bytes_extend(OmgBytes *a, OmgBytes *b) {
         int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap, need = omg_room((int64_t)a->len + n);
         if (cap < need) cap = need;
         unsigned char *data = (unsigned char *)realloc(a->data, (size_t)cap);
-        if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!data) omg_no_memory();
         omg_block((size_t)a->cap, (size_t)cap);
         a->data = data;
         a->cap = cap;
@@ -5073,7 +6195,6 @@ static inline Value omg_add_onto(Value a, Value b, const Value *slot) {
 
 /* int(x) — truncate float toward zero, parse string, pass-through int. */
 static Value omg_builtin_int(Value v) {
-    if (v.tag == OMG_NONE) return omg_int(0);
     /* A text is the right kind for int(), and not for an operator: what it says is wrong. */
     if (v.tag == OMG_STR) {
         int64_t n;
@@ -5087,7 +6208,6 @@ static Value omg_builtin_int(Value v) {
 
 /* float(x) — widen int, parse string, pass-through float. */
 static Value omg_builtin_float(Value v) {
-    if (v.tag == OMG_NONE) return omg_float(0.0);
     if (v.tag == OMG_STR) {
         double d;
         if (!omg_parse_float(v.v.s->data, v.v.s->len, &d)) {
@@ -5181,7 +6301,8 @@ static Value omg_builtin_pow(Value a, Value b) {
         }
         return omg_int(result);
     }
-    return omg_float(pow(omg_as_double(a), omg_as_double(b)));
+    double x = omg_as_double(a), y = omg_as_double(b);
+    return omg_float(omg_pow_f64(x, y, omg_current_line));
 }
 static Value omg_builtin_log(Value v) {
     double x = omg_as_double(v);
@@ -5398,6 +6519,28 @@ static wchar_t *omg_os_wide(const char *s) {
     return w;
 }
 
+/* The same for the path of a file or a folder. Windows ends at 260 characters,
+ * and for folders at 248, unless a path says that it may be longer:
+ * \\?\C:\..., from the root on and with nothing in it that has to be worked out. */
+static wchar_t *omg_os_wide_path(const char *s) {
+    wchar_t *w = omg_os_wide(s);
+    if (!w || ((w[0] == '\\' || w[0] == '/' || (w[0] && w[1] == ':')) && wcslen(w) < 245)) return w;
+    DWORD n = GetFullPathNameW(w, 0, NULL, NULL);
+    if (n < 248) return w;
+    wchar_t *to = (wchar_t *)malloc(((size_t)n + 8) * sizeof(wchar_t));
+    if (!to) { free(w); return NULL; }
+    GetFullPathNameW(w, n, to + 4, NULL);
+    if (to[4] == '\\') {
+        if (to[6] == '?' || to[6] == '.') { free(to); return w; }       /* \\?\ or \\.\ already */
+        /* Another computer: \\server\folder is \\?\UNC\server\folder. */
+        GetFullPathNameW(w, n, to + 6, NULL);
+        memcpy(to + 4, L"UNC", 3 * sizeof(wchar_t));
+    }
+    memcpy(to, L"\\\\?\\", 4 * sizeof(wchar_t));
+    free(w);
+    return to;
+}
+
 /* UTF-16 -> UTF-8. Caller owns the result. NULL on failure. */
 static char *omg_os_utf8(const wchar_t *w) {
     int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
@@ -5408,11 +6551,26 @@ static char *omg_os_utf8(const wchar_t *w) {
     return s;
 }
 
+/* Attributes, times and size of what is at a path. Of a file that the system
+ * keeps for itself, such as C:/pagefile.sys, only the folder tells. 0 when
+ * there is nothing, or it may not be known. */
+static int omg_attrs_data(const wchar_t *w, WIN32_FILE_ATTRIBUTE_DATA *d) {
+    if (GetFileAttributesExW(w, GetFileExInfoStandard, d)) return 1;
+    WIN32_FIND_DATAW f;
+    HANDLE h = GetLastError() == ERROR_SHARING_VIOLATION ? FindFirstFileW(w, &f) : INVALID_HANDLE_VALUE;
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    FindClose(h);
+    memcpy(d, &f, sizeof *d);           /* it begins with the same */
+    return 1;
+}
+
 /* Attributes of `path`, or INVALID_FILE_ATTRIBUTES. */
 static DWORD omg_os_attrs(const char *path) {
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     if (!w) return INVALID_FILE_ATTRIBUTES;
     DWORD a = GetFileAttributesW(w);
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (a == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_SHARING_VIOLATION && omg_attrs_data(w, &d)) a = d.dwFileAttributes;
     free(w);
     return a;
 }
@@ -5463,7 +6621,7 @@ static int omg_os_link_there(int at, const char *path) {
     if (at == OMG_HERE) return 0;
     DWORD a = omg_os_attrs(path);
     if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     WIN32_FIND_DATAW f;
     HANDLE h = w ? FindFirstFileW(w, &f) : INVALID_HANDLE_VALUE;
     free(w);
@@ -5474,20 +6632,16 @@ static int omg_os_link_there(int at, const char *path) {
 #endif
 
 #ifdef _WIN32
-/* The C library goes to the end by itself before it writes to a file that was
- * opened to append, and nobody else does: not tcp_write, and no program that
- * gets the handle. With a handle that may do nothing but append, Windows puts
- * everything at the end, also when several programs write. */
-static FILE *omg_os_appending(FILE *fp) {
-    HANDLE only = ReOpenFile((HANDLE)_get_osfhandle(_fileno(fp)), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
-    if (only == INVALID_HANDLE_VALUE) return fp;    /* not a file on a disk */
-    int fd = _open_osfhandle((intptr_t)only, _O_APPEND | _O_BINARY);
-    if (fd < 0) { CloseHandle(only); return fp; }
-    FILE *to = _wfdopen(fd, L"ab");
-    if (!to) { _close(fd); return fp; }
-    fclose(fp);
-    return to;
+/* The errno of the same kind as an error of Windows. */
+static int omg_win_errno(DWORD e) {
+    static const struct { const char *part; int e; } same[] = {
+        { ".NotFound", ENOENT }, { ".Exists", EEXIST }, { ".Denied", EACCES }, { ".WrongKind", ENOTDIR }, { ".Full", ENOSPC },
+        { ".Busy", EBUSY }, { ".Limit", EMFILE }, { ".Damaged", EIO }, { ".Unsupported", ENOSYS },
+    };
+    for (int i = 0; i < (int)(sizeof same / sizeof same[0]); i++) {
+        if (strcmp(same[i].part, omg_win_part(e)) == 0) return same[i].e;
+    }
+    return EINVAL;
 }
 #endif
 
@@ -5496,25 +6650,30 @@ static FILE *omg_os_appending(FILE *fp) {
  * that this makes. */
 static FILE *omg_os_fopen(int at, const char *path, const char *mode, int allowed) {
 #ifdef _WIN32
-    if (omg_os_link_there(at, path)) { errno = mode[0] == 'x' ? EEXIST : EACCES; return NULL; }
-    /* Always binary: text mode would rewrite line endings. */
-    const wchar_t *wm = L"rb";
-    if (mode[0] == 'w') wm = strchr(mode, '+') ? L"wb+" : L"wb";
-    else if (mode[0] == 'a') wm = L"ab";
-    else if (strchr(mode, '+')) wm = L"rb+";
-    wchar_t *w = omg_os_wide(path);
+    if (omg_os_link_there(at, path)) { errno = mode[0] == 'x' ? EEXIST : ELOOP; return NULL; }
+    if (!path[0]) { errno = ENOENT; return NULL; }
+    int plus = strchr(mode, '+') != NULL;
+    DWORD access = mode[0] == 'a' ? FILE_APPEND_DATA : plus ? GENERIC_READ | GENERIC_WRITE : mode[0] == 'r' ? GENERIC_READ : GENERIC_WRITE;
+    DWORD how = mode[0] == 'r' ? OPEN_EXISTING : mode[0] == 'a' ? OPEN_ALWAYS : mode[0] == 'x' ? CREATE_NEW : CREATE_ALWAYS;
+    wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return NULL; }
-    FILE *fp = NULL;
-    if (mode[0] == 'x') {
-        /* Not every C library here knows fopen's own "x". */
-        int plus = strchr(mode, '+') != NULL;
-        int fd = _wopen(w, (plus ? _O_RDWR : _O_WRONLY) | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
-        if (fd >= 0) fp = _wfdopen(fd, plus ? L"wb+" : L"wb");
-    } else {
-        fp = _wfopen(w, wm);
-        if (fp && mode[0] == 'a') fp = omg_os_appending(fp);
+    /* Not _wfopen, because others may remove or replace the file meanwhile, and
+     * a program that this one starts does not get it. */
+    HANDLE h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, how, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD e = GetLastError(), a = h == INVALID_HANDLE_VALUE ? GetFileAttributesW(w) : 0;
+    if (h == INVALID_HANDLE_VALUE && e == ERROR_ACCESS_DENIED && how == CREATE_ALWAYS && a != INVALID_FILE_ATTRIBUTES &&
+        !(a & FILE_ATTRIBUTE_DIRECTORY) && (a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) {
+        /* A hidden file cannot be made again, only be emptied. */
+        h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        e = GetLastError();
     }
     free(w);
+    if (h == INVALID_HANDLE_VALUE) { errno = omg_win_errno(e); return NULL; }
+    /* Always binary: text mode would rewrite line endings. */
+    int fd = _open_osfhandle((intptr_t)h, _O_BINARY | _O_NOINHERIT | (mode[0] == 'a' ? _O_APPEND : 0) | (mode[0] == 'r' && !plus ? _O_RDONLY : 0));
+    if (fd < 0) { CloseHandle(h); errno = EMFILE; return NULL; }
+    FILE *fp = _wfdopen(fd, mode[0] == 'a' ? L"ab" : mode[0] == 'r' ? (plus ? L"rb+" : L"rb") : plus ? L"wb+" : L"wb");
+    if (!fp) _close(fd);
     (void)allowed;
     return fp;
 #else
@@ -5560,12 +6719,13 @@ static int64_t omg_os_file_ms(FILETIME f) {
 static int omg_os_stat(int at, const char *path, int64_t *size, int64_t *mtime_ms) {
 #ifdef _WIN32
     (void)at;
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return -1; }
     WIN32_FILE_ATTRIBUTE_DATA d;
-    BOOL ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d);
+    int ok = omg_attrs_data(w, &d);
+    if (!ok) errno = omg_win_errno(GetLastError());
     free(w);
-    if (!ok) { errno = ENOENT; return -1; }
+    if (!ok) return -1;
     *size = (int64_t)(((uint64_t)d.nFileSizeHigh << 32) | (uint64_t)d.nFileSizeLow);
     *mtime_ms = omg_os_file_ms(d.ftLastWriteTime);
     return 0;
@@ -5596,13 +6756,64 @@ static int64_t omg_os_ms(struct timespec t) {
 }
 #endif
 
+#ifdef _WIN32
+/* What every way to ask fills in. The one permission of this sort that
+ * Windows keeps is the one to write; the others are always there. */
+static void omg_os_info_put(OmgFileInfo *out, DWORD attributes, int link, int64_t size) {
+    int dir = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out->kind = link ? "link" : dir ? "dir" : "file";
+    out->size = size;
+    out->mode = dir ? 0777 : 0666;
+    if (attributes & FILE_ATTRIBUTE_READONLY) out->mode &= 0555;
+    out->uid = out->gid = 0;    /* it has no numbers for these */
+    out->special = "";
+    out->rdev = 0;
+    out->block_size = 4096;        /* a page: what Windows writes at once */
+}
+
+/* All of it in one call, which Windows has since Windows 11 24H2 and Server
+ * 2025: opening a file to look at it takes four times as long. 0 when the
+ * longer way has to be taken: on older versions, for links and other things
+ * that lead elsewhere, for devices, and when it fails. */
+static int omg_os_info_quick(const wchar_t *w, OmgFileInfo *out) {
+    typedef struct {            /* FILE_STAT_BASIC_INFORMATION, not in every compiler's headers */
+        LARGE_INTEGER id;
+        FILETIME made, read, written, changed;
+        LARGE_INTEGER room, size;
+        ULONG attributes, tag, links, device, traits, reserved;
+        LARGE_INTEGER volume;
+        unsigned char id128[16];
+    } Stat;
+    typedef BOOL(WINAPI *Ask)(const wchar_t *, int, void *, ULONG);
+    static Ask ask = NULL;
+    static int looked = 0;
+    if (!looked) {
+        ask = (Ask)(void *)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "GetFileInformationByName");
+        looked = 1;
+    }
+    Stat s;
+    if (!ask || !ask(w, 3 /* FileStatBasicByNameInfo */, &s, sizeof s)) return 0;
+    if ((s.attributes & FILE_ATTRIBUTE_REPARSE_POINT) || (s.device != 7 && s.device != 36)) return 0;     /* a disk, or one of memory */
+    omg_os_info_put(out, s.attributes, 0, s.size.QuadPart);
+    out->mtime = omg_os_file_ms(s.written);
+    out->atime = omg_os_file_ms(s.read);
+    out->ctime = s.changed.dwLowDateTime || s.changed.dwHighDateTime ? omg_os_file_ms(s.changed) : out->mtime;
+    out->links = (int64_t)s.links;
+    out->dev = (int64_t)s.volume.LowPart;
+    out->inode = s.id.QuadPart;
+    out->blocks = s.room.QuadPart / 512;
+    return 1;
+}
+#endif
+
 static int omg_os_info(int from, const char *path, int follow, OmgFileInfo *out) {
 #ifdef _WIN32
     (void)from;
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return -1; }
+    if (omg_os_info_quick(w, out)) { free(w); return 0; }
     WIN32_FILE_ATTRIBUTE_DATA d;
-    int ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d), link = 0;
+    int ok = omg_attrs_data(w, &d), link = 0;
     if (ok && (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
         if (follow) {
             BY_HANDLE_FILE_INFORMATION at;
@@ -5636,22 +6847,11 @@ static int omg_os_info(int from, const char *path, int follow, OmgFileInfo *out)
     DWORD e = GetLastError();
     if (!ok) {
         free(w);
-        errno = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_INVALID_NAME ||
-                e == ERROR_BAD_NETPATH || e == ERROR_BAD_NET_NAME ? ENOENT : EACCES;
+        errno = omg_win_errno(e);
         return -1;
     }
-    int dir = (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    out->kind = link ? "link" : dir ? "dir" : "file";
-    out->size = (int64_t)(((uint64_t)d.nFileSizeHigh << 32) | (uint64_t)d.nFileSizeLow);
+    omg_os_info_put(out, d.dwFileAttributes, link, (int64_t)(((uint64_t)d.nFileSizeHigh << 32) | (uint64_t)d.nFileSizeLow));
     out->mtime = omg_os_file_ms(d.ftLastWriteTime);
-    /* The one permission of this sort that Windows keeps is the one to
-     * write; the others are always there. */
-    out->mode = dir ? 0777 : 0666;
-    if (d.dwFileAttributes & FILE_ATTRIBUTE_READONLY) out->mode &= 0555;
-    out->uid = out->gid = 0;    /* it has no numbers for these */
-    out->special = "";
-    out->rdev = 0;
-    out->block_size = 4096;        /* a page: what Windows writes at once */
     out->atime = omg_os_file_ms(d.ftLastAccessTime);
     /* The rest only an open file tells, which here means: opened to look
      * at it, not to read. Where that is refused, this is what is left. */
@@ -5752,7 +6952,7 @@ static int omg_own_stream(const char *path) {
 /* Create one directory. 0 on success or if it is already there. */
 static int omg_os_mkdir(int at, const char *path) {
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(path);
+    wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return -1; }
     int rc = _wmkdir(w);
     free(w);
@@ -5764,6 +6964,12 @@ static int omg_os_mkdir(int at, const char *path) {
      * path it need not be EEXIST. */
     int saved = errno;
     if (omg_os_is_dir(at, path)) return 0;
+#ifndef _WIN32
+    /* Who gave up its rights on macOS hears that the name is taken, and may
+     * not look by what. */
+    struct stat st;
+    if (saved == EEXIST && fstatat(at, path, &st, 0) != 0 && errno == EPERM) saved = EPERM;
+#endif
     errno = saved;
     return -1;
 }
@@ -5785,6 +6991,22 @@ static int64_t omg_os_tell(FILE *fp) {
 #else
     return (int64_t)lseek(fileno(fp), 0, SEEK_CUR);
 #endif
+}
+
+/* How many bytes there are from where the handle stands to the end, as far as
+ * the system says it before they are read: 0 for a pipe and for files of /proc. */
+static int64_t omg_os_left(FILE *fp) {
+    int64_t size = 0;
+#ifdef _WIN32
+    LARGE_INTEGER whole;
+    if (GetFileSizeEx((HANDLE)_get_osfhandle(_fileno(fp)), &whole)) size = whole.QuadPart;
+#else
+    struct stat st;
+    if (fstat(fileno(fp), &st) == 0 && S_ISREG(st.st_mode)) size = (int64_t)st.st_size;
+#endif
+    if (size <= 0) return 0;
+    int64_t at = omg_os_tell(fp);
+    return at < 0 || at > size ? 0 : size - at;
 }
 
 /* At most n bytes, as the system has them: 0 at the end, -1 for an error. */
@@ -5854,11 +7076,52 @@ static int64_t omg_os_time_ms(void) {
     return omg_os_time_us() / 1000;
 }
 
+#ifdef _WIN32
+static HANDLE omg_nap_timer = NULL;     /* INVALID_HANDLE_VALUE where there is none of this kind */
+static int omg_ticks_asked = 0;         /* was Windows asked for short ticks? */
+
+/* Sleep for some milliseconds. Sleep() counts in ticks, which are 15.6 ms
+ * long, so a short time takes a timer of high resolution, which Windows has
+ * since version 1803 of Windows 10. */
+static void omg_short_sleep(DWORD ms) {
+    if (ms > 0 && ms < 1000 && !omg_nap_timer) {
+        typedef HANDLE(WINAPI *Make)(void *, const wchar_t *, DWORD, DWORD);
+        Make make = (Make)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CreateWaitableTimerExW");
+        /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS */
+        if (make) omg_nap_timer = make(NULL, NULL, 2, 0x1F0003);
+        if (!omg_nap_timer) omg_nap_timer = INVALID_HANDLE_VALUE;
+    }
+    if (ms == 0 || ms >= 1000 || omg_nap_timer == INVALID_HANDLE_VALUE) { Sleep(ms); return; }
+    LARGE_INTEGER rate, now, due;
+    QueryPerformanceFrequency(&rate);
+    QueryPerformanceCounter(&now);
+    /* It may be a moment too early. */
+    int64_t until = now.QuadPart + (int64_t)ms * rate.QuadPart / 1000;
+    while (now.QuadPart < until) {
+        due.QuadPart = -((until - now.QuadPart) * 10000000 / rate.QuadPart + 1);        /* from now on, in 100 ns */
+        SetWaitableTimer(omg_nap_timer, &due, 0, NULL, NULL, FALSE);
+        WaitForSingleObject(omg_nap_timer, INFINITE);
+        QueryPerformanceCounter(&now);
+    }
+}
+
+/* The calls that wait for sockets count in ticks as well, but these can be
+ * made 1 ms long, until the program ends. */
+static void omg_short_ticks(int64_t wait) {
+    if (wait <= 0 || wait >= 50 || omg_ticks_asked) return;
+    omg_ticks_asked = 1;
+    HMODULE winmm = LoadLibraryW(L"winmm.dll");
+    typedef UINT(WINAPI *Begin)(UINT);
+    Begin begin = winmm ? (Begin)(void *)GetProcAddress(winmm, "timeBeginPeriod") : NULL;
+    if (begin) begin(1);
+}
+#endif
+
 static void omg_os_sleep_ms(int64_t n) {
 #ifdef _WIN32
     while (n > 0) {
         DWORD step = n > 0x7fffffff ? 0x7fffffff : (DWORD)n;
-        Sleep(step);
+        omg_short_sleep(step);
         n -= step;
     }
 #else
@@ -5947,50 +7210,83 @@ static int omg_con_typed(void);
 static int omg_con_line_byte(void);
 #endif
 
-/* The next byte of stdin, or EOF. On macOS a program that was stopped while
+/* What was read of the standard input and is unread still. */
+static struct { char *p; size_t at, end, cap; int64_t times; } omg_in;
+
+/* Read some more of it: 0 at the end. On macOS a program that was stopped while
  * it waited for the terminal finds its read broken off when it goes on:
  * that is no end of the input. */
-static int omg_stdin_byte(void) {
+static int omg_in_more(void) {
+    omg_in.times++;
+    if (omg_in.at > 0) {
+        memmove(omg_in.p, omg_in.p + omg_in.at, omg_in.end - omg_in.at);
+        omg_in.end -= omg_in.at;
+        omg_in.at = 0;
+    }
+    if (omg_in.cap - omg_in.end < 32768) {
+        omg_in.cap = omg_in.cap * 2 + 65536;
+        omg_in.p = (char *)realloc(omg_in.p, omg_in.cap);
+        if (!omg_in.p) omg_no_memory();
+    }
 #ifdef _WIN32
-    if (omg_con_typed()) return omg_con_line_byte();
+    if (omg_con_typed()) {
+        int b = omg_con_line_byte();
+        if (b != EOF) omg_in.p[omg_in.end++] = (char)b;
+        return b != EOF;
+    }
 #endif
     for (;;) {
-        errno = 0;
-        int c = fgetc(stdin);
-        if (c != EOF || !ferror(stdin) || errno != EINTR) return c;
-        clearerr(stdin);
+#ifdef _WIN32
+        int got = _read(0, omg_in.p + omg_in.end, (unsigned)(omg_in.cap - omg_in.end));
+#else
+        ssize_t got = read(0, omg_in.p + omg_in.end, omg_in.cap - omg_in.end);
+#endif
+        if (got > 0) omg_in.end += (size_t)got;
+        if (got >= 0 || errno != EINTR) return got > 0;
     }
 }
 
+/* The next byte of stdin, or EOF. */
+static int omg_stdin_byte(void) {
+    if (omg_in.at == omg_in.end && !omg_in_more()) return EOF;
+    return (unsigned char)omg_in.p[omg_in.at++];
+}
+
+#ifdef OMG_COROUTINES
+static void omg_in_wait(void);
+#endif
+
 /* stdin_readline(): read one line from stdin (no trailing newline).
  * Returns `false` on EOF (same convention as read_file). Used by the
- * OMG-native REPL. */
+ * OMG-native REPL. A line is taken out of the buffer when all of it is there, so
+ * nothing is lost if a task is told to end while it waits for the rest. */
 static Value omg_builtin_stdin_readline(void) {
-    /* Grow buffer dynamically. One byte at a time is simple and portable. */
-    size_t cap = 256, len = 0;
-    char *buf = (char *)malloc(cap);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
-    int c;
-    int saw_anything = 0;
-    while ((c = omg_stdin_byte()) != EOF) {
-        saw_anything = 1;
-        if (c == '\n') break;
-        if (len + 1 >= cap) {
-            cap *= 2;
-            char *nb = (char *)realloc(buf, cap);
-            if (!nb) { free(buf); fprintf(stderr, "out of memory\n"); exit(1); }
-            buf = nb;
+    size_t looked = 0, n, over;
+    int64_t times = omg_in.times;
+    for (;;) {
+        char *from = omg_in.p + omg_in.at;
+        n = omg_in.end - omg_in.at;
+        char *end = n > looked ? (char *)memchr(from + looked, '\n', n - looked) : NULL;
+        over = end != NULL;
+        if (end) { n = (size_t)(end - from); break; }
+        looked = n;
+#ifdef OMG_COROUTINES
+        omg_in_wait();
+        if (omg_in.times != times) {            /* somebody else has read meanwhile */
+            times = omg_in.times;
+            looked = 0;
+            continue;
         }
-        buf[len++] = (char)c;
+#endif
+        if (!omg_in_more()) break;
+        times = omg_in.times;
     }
-    if (!saw_anything) {
-        free(buf);
-        return omg_bool(0);
-    }
+    if (n == 0 && !over) return omg_bool(0);
     /* Strip trailing \r if present (Windows line endings). */
-    if (len > 0 && buf[len - 1] == '\r') len--;
-    buf[len] = 0;
-    return omg_str_take(buf, len);
+    size_t len = n > 0 && omg_in.p[omg_in.at + n - 1] == '\r' ? n - 1 : n;
+    Value line = omg_str_n(omg_in.p + omg_in.at, len);
+    omg_in.at += n + over;
+    return line;
 }
 
 /* === Values as bytes ===================================================
@@ -6006,7 +7302,7 @@ static unsigned char *omg_pk_room(OmgPacked *b, size_t n) {
     if (b->len + n > b->cap) {
         while (b->len + n > b->cap) b->cap = b->cap ? b->cap * 2 : 64;
         b->p = (unsigned char *)realloc(b->p, b->cap);
-        if (!b->p) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!b->p) omg_no_memory();
     }
     return b->p + b->len;
 }
@@ -6239,13 +7535,13 @@ static Value omg_builtin_bytes_to_value2(Value v, Value known) { return omg_pk_r
 static Value omg_builtin_stdin_read(void) {
     size_t cap = 4096, len = 0;
     char *buf = (char *)malloc(cap);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     int c;
     while ((c = omg_stdin_byte()) != EOF) {
         if (len + 1 >= cap) {
             cap *= 2;
             char *nb = (char *)realloc(buf, cap);
-            if (!nb) { free(buf); fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!nb) { free(buf); omg_no_memory(); }
             buf = nb;
         }
         buf[len++] = (char)c;
@@ -6363,15 +7659,7 @@ static Value omg_builtin_time_set(Value ms_v) {
 /* clock_ms(): milliseconds on a clock that nobody sets, from a moment that
  * means nothing. */
 static Value omg_builtin_clock_ms(void) {
-#ifdef _WIN32
-    /* omg_ticks moves in steps of about 15 ms here. */
-    LARGE_INTEGER rate, now;
-    QueryPerformanceFrequency(&rate);
-    QueryPerformanceCounter(&now);
-    return omg_int((int64_t)(now.QuadPart / rate.QuadPart * 1000 + now.QuadPart % rate.QuadPart * 1000 / rate.QuadPart));
-#else
     return omg_int(omg_ticks());
-#endif
 }
 
 /* time_us() and clock_us(): the same two in microseconds. */
@@ -6458,10 +7746,16 @@ static Value omg_builtin_clock_adjust(Value changes) {
 }
 
 /* sleep_ms(n): pause this process for n ms. Negative / zero is a no-op. */
+#ifdef OMG_COROUTINES
+static int omg_co_sleeps(int64_t ms);
+#endif
 static Value omg_builtin_sleep_ms(Value v) {
     if (v.tag != OMG_INT) omg_panic("TypeError", "sleep_ms() expects an int");
     int64_t n = v.v.i;
     if (n <= 0) return omg_none();
+#ifdef OMG_COROUTINES
+    if (omg_co_sleeps(n)) return omg_none();
+#endif
     omg_os_sleep_ms(n);
     return omg_none();
 }
@@ -6753,7 +8047,7 @@ static char **omg_argv_of(Value v, const char *what) {
     }
     if (l->len == 0) omg_panicf("ValueError", "%s() needs at least the command", what);
     char **argv = (char **)malloc(((size_t)l->len + 1) * sizeof(char *));
-    if (!argv) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!argv) omg_no_memory();
     for (int i = 0; i < l->len; i++) argv[i] = (char *)l->items[i].v.s->data;
     argv[l->len] = NULL;
     return argv;
@@ -6860,14 +8154,21 @@ static int omg_signal_number(const OmgStr *s, const char *what) {
     return -1;
 }
 
-/* How often the program was asked to stop: Ctrl-C and SIGTERM. */
+/* How often the program was asked to stop: Ctrl-C and SIGTERM, and on Windows
+ * that the console is closed, the user logs off or it shuts down. */
 #ifdef _WIN32
 static volatile LONG omg_interrupt_count = 0;       /* counted on a thread of its own */
 static int omg_interrupt_armed = 0;
 
+static volatile LONG omg_end_count = 0;             /* those of them that were no keys */
+
+/* After Ctrl-C and Ctrl-Break the program goes on. When the console is closed,
+ * the user logs off or Windows shuts down, it is ended as soon as this is
+ * back, so there it waits: the program has five seconds to end by itself. */
 static BOOL WINAPI omg_on_ctrl(DWORD kind) {
-    (void)kind;
+    if (kind > CTRL_BREAK_EVENT) InterlockedIncrement(&omg_end_count);
     InterlockedIncrement(&omg_interrupt_count);
+    if (kind > CTRL_BREAK_EVENT) Sleep(INFINITE);
     return TRUE;
 }
 #else
@@ -6925,12 +8226,30 @@ static int omg_sig_change(int sig, int how) {
         omg_sig[sig].start = omg_sig[sig].how = sa.sa_handler == SIG_IGN ? OMG_SIG_IGNORE : OMG_SIG_USUAL;
     }
     int former = omg_sig[sig].how;
-    if (how < 0 || how == former) return former;
+    if (how < 0) return former;
+    if (how == former) {
+        omg_sig[sig].touched = 1;           /* the program wants it so */
+        return former;
+    }
     if (how == OMG_SIG_COUNT && omg_sig_pipe[0] < 0) omg_sig_pipe_make();
     if (omg_sig_act(sig, (OmgSigHow)how) != 0) return -1;
     omg_sig[sig].how = (unsigned char)how;
     omg_sig[sig].touched = 1;
     return former;
+}
+
+/* Nobody reads the output any longer, as in `prog | head -1`, and the signal
+ * that ends a program then did not: who started it has it ignored, as
+ * systemd does for services. A program that would write for ever must end all the
+ * same, unless it was the one that asked for that. */
+static void omg_out_unread(void) {
+    if (omg_sig[SIGPIPE].touched) return;
+    omg_sig_act(SIGPIPE, OMG_SIG_USUAL);
+    sigset_t only;
+    sigemptyset(&only);
+    sigaddset(&only, SIGPIPE);
+    sigprocmask(SIG_UNBLOCK, &only, NULL);
+    kill(getpid(), SIGPIPE);
 }
 
 /* In a child about to become another program: every signal is what it was
@@ -6949,6 +8268,29 @@ static void omg_sig_release(uint64_t ignore, int fresh) {
         else if (omg_sig[sig].touched) omg_sig_act(sig, (OmgSigHow)omg_sig[sig].start);
         if ((ignore >> (sig - 1)) & 1) omg_sig_act(sig, OMG_SIG_IGNORE);
     }
+}
+
+/* A child that only becomes another program needs no copy of our memory, which takes the longer
+ * the more of it there is. On Linux it borrows ours, and we stand still until it is that program or
+ * has ended. What it stores is stored for us too, so it stores nothing that matters. Nor may it run our
+ * signal handlers: all signals wait until it has put them away (omg_quick_child). */
+#ifdef __linux__
+#define OMG_VFORK vfork
+#else
+#define OMG_VFORK fork
+#endif
+static sigset_t omg_quick_mask;
+
+static void omg_quick_begin(void) {
+    sigset_t all;
+    sigfillset(&all);
+    sigprocmask(SIG_SETMASK, &all, &omg_quick_mask);
+}
+
+static void omg_quick_over(void) {      /* in both of them */
+    int e = errno;
+    sigprocmask(SIG_SETMASK, &omg_quick_mask, NULL);
+    errno = e;
 }
 
 /* Before and after that in a process that wants to become the program itself:
@@ -7023,10 +8365,11 @@ static Value omg_builtin_signal_action2(Value name, Value how) {
 static Value omg_builtin_signals_seen(void) {
     Value out = omg_list_new();
 #ifdef _WIN32
-    static LONG told = 0;               /* Ctrl-C is the only one that is counted */
-    LONG count = omg_interrupt_count;
-    if (count != told) omg_list_push(out.v.l, omg_str("INT"));
-    told = count;
+    static LONG keys_told = 0, ends_told = 0;           /* Ctrl-C, and the end of the console */
+    LONG keys = omg_interrupt_count, ends = omg_end_count;
+    keys -= ends;                       /* for a moment there may seem to be one less */
+    if (keys > keys_told) { keys_told = keys; omg_list_push(out.v.l, omg_str("INT")); }
+    if (ends > ends_told) { ends_told = ends; omg_list_push(out.v.l, omg_str("TERM")); }
 #else
     omg_sig_collect();
     for (int sig = 1; sig < OMG_SIGNALS; sig++) {
@@ -7098,7 +8441,7 @@ static void omg_cmd_put(OmgCmdBuf *b, char c) {
     if (b->len + 1 >= b->cap) {
         b->cap = b->cap ? b->cap * 2 : 256;
         char *np = (char *)realloc(b->p, b->cap);
-        if (!np) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!np) omg_no_memory();
         b->p = np;
     }
     b->p[b->len++] = c;
@@ -7185,7 +8528,9 @@ static Value omg_builtin_subprocess(Value v) {
     fcntl(report[0], F_SETFD, FD_CLOEXEC);
     fcntl(report[1], F_SETFD, FD_CLOEXEC);
 
-    pid_t pid = fork();
+    omg_quick_begin();
+    pid_t pid = OMG_VFORK();
+    if (pid != 0) omg_quick_over();
     if (pid < 0) {
         int e = errno;
         close(report[0]);
@@ -7195,8 +8540,8 @@ static Value omg_builtin_subprocess(Value v) {
     }
     if (pid == 0) {
         /* Child: exec replaces this process. */
-        close(report[0]);
         omg_sig_release(0, 0);
+        omg_quick_over();
         omg_exec(argv);
         int e = errno;
         ssize_t w = write(report[1], &e, sizeof(e));
@@ -7272,7 +8617,7 @@ static const char *omg_resolve_path(const char *p) {
     static int next = 0;
     free(kept[next]);
     char *buf = kept[next] = (char *)malloc(lb + 2 + lp);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     next = (next + 1) % 8;
     memcpy(buf, omg_cwd_str, lb);
     if (lb > 0 && omg_cwd_str[lb - 1] != '/' && omg_cwd_str[lb - 1] != '\\') {
@@ -7389,7 +8734,7 @@ static const char *omg_os_in_folder(HANDLE folder, const char *name) {
     if (!dir) omg_panic("FileError.NotFound", "[folder, name]: the system does not know the place of the folder");
     size_t len = strlen(dir);
     char *all = (char *)realloc(dir, len + strlen(name) + 2);
-    if (!all) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!all) omg_no_memory();
     /* A path of this sort, which begins with \\?\, is taken as it stands:
      * "." would be a name like any other. */
     if (strcmp(name, ".") != 0) {
@@ -7464,7 +8809,7 @@ static Value omg_builtin_file_open3(Value path, Value mode, Value allowed) {
     else if (fm[0] == 'x') errno = EEXIST;
     else fp = omg_os_own_stream(own, fm[0] != 'r');
 #ifdef _WIN32
-    if (!fp && errno == EACCES && omg_os_is_dir(at, full)) errno = EISDIR;
+    if (!fp && errno == EACCES && omg_os_is_dir(at, full)) errno = fm[0] == 'x' ? EEXIST : EISDIR;
 #endif
 #ifndef _WIN32
     /* Unix opens a directory to read, and then cannot read from it. */
@@ -7500,7 +8845,7 @@ static Value omg_builtin_open_dir(Value path) {
     HANDLE folder = INVALID_HANDLE_VALUE;
     errno = omg_os_exists(at, full) ? ENOTDIR : ENOENT;
     if (omg_os_is_dir(at, full)) {
-        wchar_t *w = omg_os_wide(full);
+        wchar_t *w = omg_os_wide_path(full);
         if (w) folder = CreateFileW(w, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                                     FILE_FLAG_BACKUP_SEMANTICS | (at == OMG_HERE ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), NULL);
         free(w);
@@ -7539,13 +8884,18 @@ static Value omg_builtin_file_open(Value path, Value mode) {
  * or the reason why there is not all of it, and then no buffer. */
 static int omg_slurp_file(FILE *fp, char **out_buf, size_t *out_len) {
     size_t cap = 65536, len = 0;
+    /* What is left of the file and one more, so that the end shows without
+     * another block. */
+    int64_t left = omg_os_left(fp);
+    if (left >= 65536 && (uint64_t)left < SIZE_MAX) cap = (size_t)left + 1;
     char *buf = (char *)malloc(cap);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf && cap > 65536) { cap = 65536; buf = (char *)malloc(cap); }
+    if (!buf) omg_no_memory();
     for (;;) {
         if (len == cap) {
             cap *= 2;
             char *nb = (char *)realloc(buf, cap);
-            if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!nb) omg_no_memory();
             buf = nb;
         }
         int64_t got = omg_os_read(fp, buf + len, cap - len);
@@ -7559,7 +8909,7 @@ static int omg_slurp_file(FILE *fp, char **out_buf, size_t *out_len) {
     }
     /* Trim and terminate; some callers want a NUL-terminated string. */
     char *nb = (char *)realloc(buf, len + 1);
-    if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!nb) omg_no_memory();
     nb[len] = 0;
     *out_buf = nb;
     *out_len = len;
@@ -7573,12 +8923,7 @@ static Value omg_builtin_file_read(Value h) {
     size_t len;
     int why = omg_slurp_file(e->fp, &buf, &len);
     if (why) omg_fail("FileError", why, "file_read");
-    if (e->binary) {
-        Value out = omg_bytes_from(buf, len);
-        free(buf);
-        return out;
-    }
-    return omg_str_take(buf, len);
+    return e->binary ? omg_bytes_take(buf, len, len + 1) : omg_str_take(buf, len);
 }
 
 /* file_read(h, max): at most max bytes from where the handle stands;
@@ -7595,9 +8940,11 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
         size_t step = want - len;
         if (step > 65536) step = 65536;
         if (len + step + 1 > cap) {
-            cap = (len + step + 1) * 2;
+            /* As much as is wanted, but not before it is there. */
+            cap = (len + step) * 2 < want ? (len + step) * 2 + 1 : want + 1;
+            if (len == 0) cap = step + 1;
             char *nb = (char *)realloc(buf, cap);
-            if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!nb) omg_no_memory();
             buf = nb;
         }
         int64_t got = omg_os_read(e->fp, buf + len, step);
@@ -7609,15 +8956,13 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
         if (got <= 0) break;        /* after an error the next call tells of it */
         len += (size_t)got;
     }
-    if (e->binary) {
-        Value out = omg_bytes_from(buf, len);
-        free(buf);
-        return out;
+    if (len + 1 < cap / 2 || !buf) {
+        cap = len + 1;
+        char *nb = (char *)realloc(buf, cap);
+        if (!nb) omg_no_memory();
+        buf = nb;
     }
-    if (!buf) {
-        buf = (char *)malloc(1);
-        if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
-    }
+    if (e->binary) return omg_bytes_take(buf, len, cap);
     buf[len] = 0;
     return omg_str_take(buf, len);
 }
@@ -7695,7 +9040,7 @@ static Value omg_builtin_link_target(Value path) {
     int from;
     const char *full = omg_path_arg(path, &from, "link_target() expects a path string");
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(full);
+    wchar_t *w = omg_os_wide_path(full);
     HANDLE h = !w ? INVALID_HANDLE_VALUE
              : CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -7759,12 +9104,12 @@ static Value omg_builtin_make_link(Value target, Value path) {
         for (size_t i = 0; full[i]; i++) if (full[i] == '/' || full[i] == '\\') dir = i + 1;
     }
     char *whole = (char *)malloc(dir + strlen(to) + 1);
-    if (!whole) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!whole) omg_no_memory();
     memcpy(whole, full, dir);
     strcpy(whole + dir, to);
     DWORD flags = 2 | (omg_os_is_dir(OMG_HERE, whole) ? 1 : 0);   /* ..._ALLOW_UNPRIVILEGED_CREATE */
     free(whole);
-    wchar_t *wt = omg_os_wide(to), *w = omg_os_wide(full);
+    wchar_t *wt = omg_os_wide(to), *w = omg_os_wide_path(full);
     for (wchar_t *p = wt; p && *p; p++) if (*p == L'/') *p = L'\\';     /* a link knows only that */
     int ok = wt && w && CreateSymbolicLinkW(w, wt, flags);
     DWORD e = GetLastError();
@@ -7792,7 +9137,7 @@ static void omg_file_time(Value ms, const char *who, const char *expects) {
  * `follow` what a link leads to, but not in a folder. */
 static int omg_os_set_times(int at, const char *full, Value read, Value written, int follow) {
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(full);
+    wchar_t *w = omg_os_wide_path(full);
     HANDLE h = !w ? INVALID_HANDLE_VALUE
              : CreateFileW(w, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                            OPEN_EXISTING,
@@ -7859,6 +9204,30 @@ static Value omg_builtin_file_set_times(Value path, Value read, Value written) {
     return omg_builtin_file_set_times4(path, read, written, omg_bool(1));
 }
 
+#ifdef _WIN32
+/* Is there a folder with this name? A link to one is none. */
+static int omg_real_dir(const char *path) {
+    DWORD a = omg_os_attrs(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY;
+}
+
+/* Why nothing could be made at `path`. Some calls say no more than that
+ * something is wrong when it is a place below a file: that is not there. */
+static DWORD omg_place_why(const char *path, DWORD why) {
+    size_t n = strlen(path);
+    if (why != ERROR_INVALID_PARAMETER) return why;
+    while (n > 0 && path[n - 1] != '/' && path[n - 1] != '\\') n--;
+    if (n < 2) return why;
+    char *folder = (char *)malloc(n);
+    if (!folder) return why;
+    memcpy(folder, path, n - 1);
+    folder[n - 1] = 0;
+    DWORD a = omg_os_attrs(folder);
+    free(folder);
+    return a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY) ? ERROR_PATH_NOT_FOUND : why;
+}
+#endif
+
 /* make_hard_link(old, new): one more name for a file, which is as much its
  * name as the first. For a link: for the link itself. */
 static Value omg_builtin_make_hard_link(Value old, Value path) {
@@ -7866,9 +9235,9 @@ static Value omg_builtin_make_hard_link(Value old, Value path) {
     const char *was = omg_path_arg(old, &from, "make_hard_link() expects (old: str, new: str)");
     const char *full = omg_path_arg(path, &at, "make_hard_link() expects (old: str, new: str)");
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(was), *wn = omg_os_wide(full);
+    wchar_t *w = omg_os_wide_path(was), *wn = omg_os_wide_path(full);
     int ok = w && wn && CreateHardLinkW(wn, w, NULL);
-    DWORD e = GetLastError();
+    DWORD e = ok ? 0 : omg_place_why(full, GetLastError());
     free(w);
     free(wn);
     if (!ok) { SetLastError(e); omg_path_panic("make_hard_link: cannot make", at, full); }
@@ -7906,7 +9275,7 @@ static Value omg_builtin_disk_space(Value path) {
     const char *full = omg_path_arg(path, &from, "disk_space() expects a path string");
     int64_t total, used, left, files = 0, files_left = 0, unit = 0;
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(full);
+    wchar_t *w = omg_os_wide_path(full);
     ULARGE_INTEGER mine, all, all_left;
     int ok = w != NULL;
     if (ok) {
@@ -7975,7 +9344,7 @@ static Value omg_builtin_user_ids(void) {
     int n = getgroups(0, NULL);
     if (n < 0) n = 0;
     gid_t *groups = (gid_t *)malloc(((size_t)n + 1) * sizeof(gid_t));
-    if (!groups) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!groups) omg_no_memory();
     n = getgroups(n, groups);
     Value list = omg_list_new();
     for (int i = 0; i < n; i++) omg_list_push(list.v.l, omg_int((int64_t)groups[i]));
@@ -8053,7 +9422,7 @@ static Value omg_builtin_file_write(Value h, Value data) {
         unsigned char *buf = NULL;
         if (l->len > 0) {
             buf = (unsigned char *)malloc(l->len);
-            if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!buf) omg_no_memory();
             for (int i = 0; i < l->len; i++) {
                 if (l->items[i].tag != OMG_INT || l->items[i].v.i < 0 || l->items[i].v.i > 255) {
                     free(buf);
@@ -8169,16 +9538,15 @@ static Value omg_builtin_file_truncate(Value h, Value size) {
     if (ok) {
         ok = SetEndOfFile(file);
         DWORD why = GetLastError();
-        SetFilePointerEx(file, was, NULL, FILE_BEGIN);
         if (!ok && why == ERROR_ACCESS_DENIED) {
-            /* It was opened to append and may do no more: the same file once more, to write. */
-            HANDLE again = ReOpenFile(file, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
-            if (again != INVALID_HANDLE_VALUE) {
-                ok = SetFilePointerEx(again, end, NULL, FILE_BEGIN) && SetEndOfFile(again);
-                why = GetLastError();
-                CloseHandle(again);
-            }
+            /* A file that was opened to append has the right to do that and no
+             * other, so the same file is opened once more to write. */
+            HANDLE again = ReOpenFile(file, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+            ok = again != INVALID_HANDLE_VALUE && SetFilePointerEx(again, end, NULL, FILE_BEGIN) && SetEndOfFile(again);
+            why = GetLastError();
+            if (again != INVALID_HANDLE_VALUE) CloseHandle(again);
         }
+        SetFilePointerEx(file, was, NULL, FILE_BEGIN);
         SetLastError(why);
     }
     if (!ok) omg_fail_win("FileError", GetLastError(), "file_truncate");
@@ -8248,12 +9616,12 @@ static Value omg_builtin_read_dir(Value path) {
     /* FindFirstFile wants a pattern: "<dir>\*". */
     size_t flen = strlen(full);
     char *pattern = (char *)malloc(flen + 3);
-    if (!pattern) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!pattern) omg_no_memory();
     memcpy(pattern, full, flen);
     if (flen > 0 && full[flen - 1] != '/' && full[flen - 1] != '\\') pattern[flen++] = '\\';
     pattern[flen++] = '*';
     pattern[flen] = 0;
-    wchar_t *wpattern = omg_os_wide(pattern);
+    wchar_t *wpattern = omg_os_wide_path(pattern);
     free(pattern);
     WIN32_FIND_DATAW fd;
     HANDLE find = wpattern ? FindFirstFileW(wpattern, &fd) : INVALID_HANDLE_VALUE;
@@ -8268,7 +9636,7 @@ static Value omg_builtin_read_dir(Value path) {
     do {
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
         char *copy = omg_os_utf8(fd.cFileName);
-        if (!copy) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!copy) omg_no_memory();
         omg_list_push(out.v.l, omg_str_take(copy, strlen(copy)));
     } while (FindNextFileW(find, &fd));
     FindClose(find);
@@ -8300,7 +9668,7 @@ static Value omg_builtin_make_dir(Value path) {
     size_t len = strlen(full);
     if (len == 0) omg_fail("FileError", ENOENT, "cannot create directory");
     char *buf = (char *)malloc(len + 1);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     memcpy(buf, full, len + 1);
     while (len > 0 && omg_is_mark(buf[len - 1])) {
         buf[--len] = 0;
@@ -8324,15 +9692,24 @@ static Value omg_builtin_make_dir(Value path) {
 
 /* chmod(path, mode) — set a file's permission bits (0o755 is 493). The
  * native back end writes executables itself and has to mark them
- * runnable. Windows has no such bits, so there it only checks that the
- * file exists. */
+ * runnable. Windows has one of these bits: may the file be written? A folder
+ * that is read-only means something else there, so it stays as it is. */
 static Value omg_builtin_chmod(Value path, Value mode) {
     if (mode.tag != OMG_INT) omg_panic("TypeError", "chmod() expects (path, int)");
     int at;
     const char *full = omg_path_arg(path, &at, "chmod() expects (path, int)");
 #ifdef _WIN32
-    if (!omg_os_exists(at, full)) {
+    DWORD a = omg_os_attrs(full);
+    if (a == INVALID_FILE_ATTRIBUTES) {
         omg_panicf("FileError.NotFound", "cannot chmod '%s': no such file", full);
+    }
+    DWORD wanted = mode.v.i & 0200 ? a & ~(DWORD)FILE_ATTRIBUTE_READONLY : a | FILE_ATTRIBUTE_READONLY;
+    if (wanted != a && !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+        wchar_t *w = omg_os_wide_path(full);
+        BOOL ok = w && SetFileAttributesW(w, wanted);
+        DWORD err = GetLastError();
+        free(w);
+        if (!ok) omg_fail_win("FileError", err, "cannot chmod '%s'", full);
     }
 #else
 #ifndef __linux__
@@ -8350,6 +9727,58 @@ static Value omg_builtin_chmod(Value path, Value mode) {
     return omg_bool(1);
 }
 
+#ifdef _WIN32
+/* Change a file through a handle that may delete it, whoever has it open and
+ * also when it is read-only: Windows can do that from version 1809 of Windows 10
+ * on, and on its own disks (NTFS). */
+static int omg_change_open(const wchar_t *w, int what, void *data, DWORD size) {
+    HANDLE h = CreateFileW(w, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    BOOL ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)what, data, size);
+    CloseHandle(h);
+    return ok != 0;
+}
+
+/* DeleteFileW, or RemoveDirectoryW for a folder and a link to one. A file that
+ * is read-only goes too, as elsewhere. Returns 0 or the error. */
+static DWORD omg_delete(const wchar_t *w, int folder) {
+    if (folder ? RemoveDirectoryW(w) : DeleteFileW(w)) return 0;
+    DWORD err = GetLastError(), a = GetFileAttributesW(w);
+    if (err != ERROR_ACCESS_DENIED || a == INVALID_FILE_ATTRIBUTES ||
+        (a & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY)) != FILE_ATTRIBUTE_READONLY) return err;
+    ULONG how = 19;                 /* delete it, also when open, also when read-only */
+    if (omg_change_open(w, 21 /* FileDispositionInfoEx */, &how, sizeof how)) return 0;
+    if (!SetFileAttributesW(w, a & ~(DWORD)FILE_ATTRIBUTE_READONLY)) return err;
+    if (DeleteFileW(w)) return 0;
+    SetFileAttributesW(w, a);
+    return err;
+}
+
+/* MoveFileExW, which replaces a file by a file. That is refused when somebody
+ * has the old file open, or when it may not be written; elsewhere neither
+ * matters. Returns 0 or the error. */
+static DWORD omg_move(const wchar_t *wold, const wchar_t *wnew) {
+    if (MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING)) return 0;
+    DWORD err = GetLastError(), there = GetFileAttributesW(wnew);
+    if (err != ERROR_ACCESS_DENIED || there == INVALID_FILE_ATTRIBUTES || (there & FILE_ATTRIBUTE_DIRECTORY)) return err;
+    typedef struct { DWORD how; HANDLE folder; DWORD bytes; wchar_t name[1]; } Rename;     /* FILE_RENAME_INFO */
+    size_t n = wcslen(wnew) * sizeof(wchar_t), size = sizeof(Rename) + n;
+    Rename *r = (Rename *)calloc(1, size);
+    if (!r) return err;
+    r->how = 67;                    /* replace it, also when open, also when read-only */
+    r->bytes = (DWORD)n;
+    memcpy(r->name, wnew, n);
+    int done = omg_change_open(wold, 22 /* FileRenameInfoEx */, r, (DWORD)size);
+    free(r);
+    if (done) return 0;
+    if (!(there & FILE_ATTRIBUTE_READONLY) || !SetFileAttributesW(wnew, there & ~(DWORD)FILE_ATTRIBUTE_READONLY)) return err;
+    if (MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING)) return 0;
+    SetFileAttributesW(wnew, there);
+    return err;
+}
+#endif
+
 /* file_remove(path) takes away a file or a link, whatever that leads
  * to, and remove_dir(path) a directory with nothing in it. */
 static Value omg_remove(Value path, int dir) {
@@ -8357,7 +9786,7 @@ static Value omg_remove(Value path, int dir) {
     const char *full = omg_path_arg(path, &at, dir ? "remove_dir() expects a path" : "file_remove() expects a path");
     if (!full[0]) omg_fail("FileError", ENOENT, "cannot remove");
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide(full);
+    wchar_t *w = omg_os_wide_path(full);
     if (!w) {
         omg_panicf("FileError.NotFound", "cannot remove '%s': invalid path", full);
     }
@@ -8370,10 +9799,9 @@ static Value omg_remove(Value path, int dir) {
         free(w);
         omg_panicf("FileError.WrongKind", "cannot remove '%s': not a directory", full);
     }
-    BOOL ok = dir || dir_link ? RemoveDirectoryW(w) : DeleteFileW(w);
-    DWORD err = ok ? 0 : GetLastError();
+    DWORD err = omg_delete(w, dir || dir_link);
     free(w);
-    if (!ok) {
+    if (err) {
         /* For a folder it says no more than that access is denied. */
         if (err == ERROR_ACCESS_DENIED && !dir && omg_os_is_dir(at, full)) err = 336;
         omg_fail_win("FileError", err, "cannot remove '%s'", full);
@@ -8398,23 +9826,39 @@ static Value omg_builtin_file_rename(Value old_path, Value new_path) {
     const char *full_new = omg_path_arg(new_path, &new_at, "file_rename() expects (old_path, new_path)");
     if (!full_old[0] || !full_new[0]) omg_fail("FileError", ENOENT, "cannot rename");
 #ifdef _WIN32
-    wchar_t *wold = omg_os_wide(full_old);
-    wchar_t *wnew = omg_os_wide(full_new);
+    wchar_t *wold = omg_os_wide_path(full_old);
+    wchar_t *wnew = omg_os_wide_path(full_new);
     if (!wold || !wnew) {
         free(wold);
         free(wnew);
         omg_panicf("FileError.NotFound", "cannot rename '%s': invalid path", full_old);
     }
-    BOOL ok = MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING);
-    DWORD err = ok ? 0 : GetLastError();
+    /* What has the new name already is replaced, as on other systems: a file by a
+     * file and an empty folder by a folder. Windows would also put a folder where
+     * a file is, and no folder where another is. */
+    int folder = omg_real_dir(full_old);
+    DWORD there = folder ? omg_os_attrs(full_new) : INVALID_FILE_ATTRIBUTES;
+    DWORD err = 0;
+    if (there != INVALID_FILE_ATTRIBUTES && !(there & FILE_ATTRIBUTE_DIRECTORY)) err = ERROR_DIRECTORY;
+    else if ((err = omg_move(wold, wnew)) != 0) err = omg_place_why(full_new, err);
+    if ((err == ERROR_ACCESS_DENIED || err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) && omg_real_dir(full_new)) {
+        if (!folder) {
+            if (omg_os_attrs(full_old) != INVALID_FILE_ATTRIBUTES) err = 336;       /* ERROR_DIRECTORY_NOT_SUPPORTED */
+        } else if (!RemoveDirectoryW(wnew)) {
+            if (GetLastError() == ERROR_DIR_NOT_EMPTY) err = ERROR_DIR_NOT_EMPTY;
+        } else {
+            err = MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING) ? 0 : GetLastError();
+        }
+    }
     free(wnew);
     free(wold);
-    if (!ok) {
-        omg_fail_win("FileError", err, "cannot rename '%s'", full_old);
+    if (err) {
+        omg_fail_win("FileError", err, "cannot rename '%s' to '%s'", full_old, full_new);
     }
 #else
     if (renameat(old_at, full_old, new_at, full_new) != 0) {
-        omg_fail("FileError", omg_path_why(old_at, full_old, omg_path_why(new_at, full_new, errno)), "cannot rename '%s'", full_old);
+        omg_fail("FileError", omg_path_why(old_at, full_old, omg_path_why(new_at, full_new, errno)),
+                 "cannot rename '%s' to '%s'", full_old, full_new);
     }
 #endif
     return omg_none();
@@ -8442,7 +9886,7 @@ static Value omg_builtin_env_get(Value name) {
     }
     for (;;) {
         wchar_t *wval = (wchar_t *)malloc(((size_t)n + 1) * sizeof(wchar_t));
-        if (!wval) { free(wname); fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!wval) { free(wname); omg_no_memory(); }
         wval[0] = 0;
         SetLastError(0);
         DWORD got = GetEnvironmentVariableW(wname, wval, n);
@@ -8487,6 +9931,7 @@ static Value omg_builtin_env_get(Value name) {
 #ifdef _WIN32
 typedef SOCKET omg_sock_t;
 #define OMG_SOCK_BAD(fd)            ((fd) == INVALID_SOCKET)
+#define OMG_SOCK_NONE               INVALID_SOCKET
 #define omg_sock_close(fd)          closesocket(fd)
 #define omg_sock_read(fd, buf, n)   recv((fd), (char *)(buf), (int)((n) > 0x40000000 ? 0x40000000 : (n)), 0)
 #define omg_sock_write(fd, buf, n)  send((fd), (const char *)(buf), (int)((n) > 0x40000000 ? 0x40000000 : (n)), 0)
@@ -8515,6 +9960,7 @@ static void omg_sock_init(void) {
 #else
 typedef int omg_sock_t;
 #define OMG_SOCK_BAD(fd)            ((fd) < 0)
+#define OMG_SOCK_NONE               (-1)
 #define omg_sock_close(fd)          close(fd)
 #define omg_sock_read(fd, buf, n)   read((fd), (buf), (n))
 /* send, not write: a connection the other side has closed must be an
@@ -8548,35 +9994,132 @@ typedef struct {
     int finished;   /* tcp_finish was called */
     int hops;       /* udp_recv tells the hops as well, and */
     int errors;     /* errors of what was sent are kept (udp_set) */
+    int tasks;      /* its descriptor never waits, though the handle does: omg_no_waiting() */
+    int64_t times;  /* so often was this entry given away before */
 } OmgTcpEntry;
 
-#define OMG_MAX_TCP 4096
+/* The lower 20 bits of a handle say which entry it is, and above them stands how often that was given
+ * away before. So one that was closed is never another that is open. */
+#define OMG_MAX_TCP 65536
+#define OMG_TCP_PLACES 1048576
 #define OMG_SOCK_BASE 65536
 static OmgTcpEntry omg_tcp_table[OMG_MAX_TCP];
+static int omg_tcp_low = 0, omg_tcp_high = 0;    /* none is free below the first, and none was used from the second on */
 
-static int omg_tcp_alloc(omg_sock_t fd, int kind) {
-    for (int i = 0; i < OMG_MAX_TCP; i++) {
+static int64_t omg_tcp_handle(int i) { return OMG_SOCK_BASE + 1 + i + omg_tcp_table[i].times * OMG_TCP_PLACES; }
+
+static int64_t omg_tcp_alloc(omg_sock_t fd, int kind) {
+    for (int i = omg_tcp_low; i < OMG_MAX_TCP; i++) {
         if (!omg_tcp_table[i].used) {
+            int64_t times = omg_tcp_table[i].times;
             memset(&omg_tcp_table[i], 0, sizeof(omg_tcp_table[i]));
             omg_tcp_table[i].fd = fd;
             omg_tcp_table[i].used = 1;
             omg_tcp_table[i].kind = kind;
-            return OMG_SOCK_BASE + i + 1;
+            omg_tcp_table[i].times = times;
+            omg_tcp_table[i].nowait = kind == OMG_H_PTY;    /* until somebody says otherwise */
+            omg_tcp_low = i + 1;
+            if (i >= omg_tcp_high) omg_tcp_high = i + 1;
+            return omg_tcp_handle(i);
         }
     }
     omg_panic("NetError.Limit", "too many open sockets");
     return -1;
 }
 
+/* This entry of the table is free. */
+static void omg_tcp_give(OmgTcpEntry *e) {
+    int i = (int)(e - omg_tcp_table);
+    e->used = 0;
+    e->times++;
+    if (i < omg_tcp_low) omg_tcp_low = i;
+}
+
 static OmgTcpEntry *omg_tcp_get(int64_t handle) {
     int64_t idx = handle - OMG_SOCK_BASE - 1;
-    if (idx < 0 || idx >= OMG_MAX_TCP || !omg_tcp_table[idx].used) return NULL;
+    int64_t times = idx / OMG_TCP_PLACES;
+    if (idx < 0 || (idx %= OMG_TCP_PLACES) >= OMG_MAX_TCP || !omg_tcp_table[idx].used || omg_tcp_table[idx].times != times) return NULL;
     return &omg_tcp_table[idx];
 }
 
+/* --- waiting, in a task and elsewhere ---
+ *
+ * A task (std/tasks) that would have to wait stands still, and others go on. An error that is to
+ * be raised where it waits is not raised in here, where somebody has memory of his own, but by
+ * omg_co_look(), which every builtin calls that got OMG_STOPPED. */
+#define OMG_STOPPED (-4000)
+static int omg_poll_many(const omg_sock_t *socks, const char *other, const char *want, char *ready, int n, int64_t ms, int signals);
+#ifdef OMG_COROUTINES
+static int omg_in_task(void);
+static void omg_co_look(void);
+static void omg_co_owns(void *memory);
+static int omg_co_awaits(omg_sock_t *socks, const char *other, const char *want, char *ready, int n, int64_t ms);
+static void omg_co_closed(omg_sock_t fd, int other);
+#else
+static int omg_in_task(void) { return 0; }
+static void omg_co_look(void) { }
+static void omg_co_owns(void *memory) { (void)memory; }
+static void omg_co_closed(omg_sock_t fd, int other) { (void)fd; (void)other; }
+#endif
+
+/* Wait up to `ms` milliseconds (below 0: for ever) until one of n descriptors can be read (want 1) or
+ * written (2); `other` are those that are no sockets. Sets their `ready`. 1 when there are some, 0
+ * when the time is up, -1 for an error, or OMG_STOPPED. */
+static int omg_wait_many(omg_sock_t *socks, const char *other, const char *want, char *ready, int n, int64_t ms) {
+#ifdef OMG_COROUTINES
+    if (omg_in_task()) return omg_co_awaits(socks, other, want, ready, n, ms);
+#endif
+    return omg_poll_many(socks, other, want, ready, n, ms, 1);
+}
+
+/* The system said that there is nothing to read from fd, or no room to write: wait until there is, or
+ * raise an error. */
+static void omg_stand_by(omg_sock_t fd, int other, int want) {
+    char o = (char)other, w = (char)want, ready = 0;
+    if (omg_wait_many(&fd, &o, &w, &ready, 1, -1) == OMG_STOPPED) omg_co_look();
+}
+
+/* A nap. OMG_STOPPED when the task is to end. */
+static int omg_nap(int64_t ms) {
+    if (omg_in_task()) return omg_wait_many(NULL, NULL, NULL, NULL, 0, ms) == OMG_STOPPED ? OMG_STOPPED : 0;
+    omg_os_sleep_ms(ms);
+    return 0;
+}
+
+static int omg_sock_set_nonblocking(omg_sock_t fd, int on);
+#ifdef _WIN32
+static HANDLE omg_pipe_in(omg_sock_t fd);
+#endif
+
+/* The handle of this entry waits, but its descriptor must not from now on, as this is a task. For
+ * others omg_stand_by() makes up for that. (Windows looks at a pipe before it reads.) */
+static void omg_no_waiting(OmgTcpEntry *e) {
+    if (!omg_in_task() || e->nowait || e->tasks) return;
+    e->tasks = 1;
+#ifdef _WIN32
+    if (!OMG_IS_SOCK(e->kind)) {
+        DWORD mode = PIPE_NOWAIT;
+        if (e->kind == OMG_H_WRITE || e->kind == OMG_H_PTY) SetNamedPipeHandleState(omg_pipe_in(e->fd), &mode, NULL, NULL);
+        return;
+    }
+#endif
+    omg_sock_set_nonblocking(e->fd, 1);
+}
+
+#ifdef OMG_COROUTINES
+static void omg_in_wait(void) {
+#ifdef _WIN32
+    /* A console tells of every key, and not of lines. */
+    if (omg_in_task() && GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_CHAR) omg_stand_by((omg_sock_t)GetStdHandle(STD_INPUT_HANDLE), 1, 1);
+#else
+    if (omg_in_task()) omg_stand_by(0, 1, 1);
+#endif
+}
+#endif
+
 /* A handle for a socket that is a file on this machine. */
 static Value omg_local_socket(omg_sock_t fd, int kind) {
-    int h = omg_tcp_alloc(fd, kind);
+    int64_t h = omg_tcp_alloc(fd, kind);
     omg_tcp_get(h)->local = 1;
     return omg_int((int64_t)h);
 }
@@ -8589,7 +10132,7 @@ static Value omg_local_socket(omg_sock_t fd, int kind) {
 static void omg_local_wait(const OmgTcpEntry *e) {
 #ifdef _WIN32
     WSAPOLLFD one;
-    if (!e->local || e->nowait) return;
+    if (!e->local || e->nowait || e->tasks) return;
     do {
         one.fd = e->fd;
         one.events = POLLRDNORM;
@@ -8900,11 +10443,51 @@ static Value omg_unix_connect(const OmgUnixAddr *sa, const char *host) {
 #ifdef _WIN32
         /* It says "refused" when there is no such file. */
         if (!omg_win_there(sa->path)) why = ERROR_FILE_NOT_FOUND;
+#elif defined(__APPLE__)
+        /* That is a file that is no socket, which is refused elsewhere. */
+        if (why == ENOTSOCK) why = ECONNREFUSED;
 #endif
         omg_fail_sock("NetError", why, "tcp_connect: cannot connect to '%s'", host);
     }
     omg_sock_prepare(fd);
     return omg_local_socket(fd, OMG_H_CONN);
+}
+
+/* The number in a host of the form "fd:<number>", or -1 for any other host: "fd:3::1" is an address. */
+static int omg_given_number(const OmgStr *host) {
+    size_t n = strlen(host->data);
+    if (n < 4 || n > 8 || n != (size_t)host->len || strncmp(host->data, "fd:", 3) != 0) return -1;
+    return strspn(host->data + 3, "0123456789") == n - 3 ? atoi(host->data + 3) : -1;
+}
+
+/* Take over the socket that whoever started us has left open for us, one that listens or a connection. What
+ * we opened ourselves is closed when we become another program, and is none. */
+static Value omg_given_socket(int fd, int kind, const char *none_there) {
+#ifdef _WIN32
+    (void)fd;
+    (void)kind;
+    omg_panic("NetError.Unsupported", none_there);
+#else
+    union { struct sockaddr any; struct sockaddr_storage room; } sa;
+    socklen_t size = sizeof(sa);
+    int how = fcntl(fd, F_GETFD), found = 0;
+    if (how >= 0 && !(how & FD_CLOEXEC)) {
+        int connected = getpeername(fd, &sa.any, &size) == 0;
+        size = sizeof(sa);
+        if (getsockname(fd, &sa.any, &size) == 0) {
+            int listens = 0;
+            socklen_t len = sizeof(listens);
+            /* macOS does not say it: there it is one without a peer. */
+            if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listens, &len) != 0) listens = errno == ENOPROTOOPT;
+            found = kind == OMG_H_LISTENER ? listens && !connected : connected;
+        }
+    }
+    if (!found) omg_panic("NetError.NotFound", none_there);
+    omg_no_inherit(fd);
+    if (kind == OMG_H_CONN) omg_sock_prepare(fd);
+    if (sa.any.sa_family == AF_UNIX) return omg_local_socket(fd, kind);
+    return omg_int((int64_t)omg_tcp_alloc(fd, kind));
+#endif
 }
 
 static Value omg_builtin_tcp_listen(Value host, Value port) {
@@ -8915,6 +10498,8 @@ static Value omg_builtin_tcp_listen(Value host, Value port) {
         omg_panicf("ValueError", "tcp_listen: port %lld out of range 0..65535",
                    (long long)port.v.i);
     }
+    int given = omg_given_number(host.v.s);
+    if (given >= 0) return omg_given_socket(given, OMG_H_LISTENER, "tcp_listen: this program was started without a listening socket of that number");
     OmgUnixAddr un;
     if (omg_unix_addr(host, &un, "tcp_listen")) return omg_unix_listen(&un, host.v.s->data);
     struct addrinfo *res = omg_has_nul(host.v.s) ? NULL : omg_resolve_addr(host.v.s->data, (int)port.v.i, 1);
@@ -8964,9 +10549,14 @@ static Value omg_builtin_tcp_accept(Value h) {
     socklen_t peer_len = sizeof(peer);
     fflush(stdout);
     omg_sock_t client_fd;
+    omg_no_waiting(e);
     for (;;) {
         client_fd = accept(e->fd, (struct sockaddr *)&peer, &peer_len);
-        if (!OMG_SOCK_BAD(client_fd) || !OMG_SOCK_EINTR()) break;
+        if (!OMG_SOCK_BAD(client_fd)) break;
+        if (OMG_SOCK_WOULD_BLOCK() && !e->nowait) {
+            omg_stand_by(e->fd, 0, 1);
+            e = omg_sock_get(h.v.i, OMG_H_LISTENER, "tcp_accept");
+        } else if (!OMG_SOCK_EINTR()) break;
     }
     if (OMG_SOCK_BAD(client_fd)) {
         /* A non-blocking listener with nobody waiting. */
@@ -9013,8 +10603,8 @@ static int omg_sock_block(omg_sock_t fd, int wait) {
 #endif
 }
 
-/* connect(), but only until the clock says `end`. 0, or -1 with the
- * reason where OMG_SOCK_ERROR finds it. */
+/* connect(), but only until the clock says `end` (below 0: without a limit), and others go on
+ * meanwhile. 0, or -1 with the reason where OMG_SOCK_ERROR finds it, or OMG_STOPPED. */
 static int omg_connect_until(omg_sock_t fd, const struct sockaddr *addr, int len, int64_t end) {
     if (omg_sock_block(fd, 0) != 0) return -1;
     int r = connect(fd, addr, (socklen_t)len);
@@ -9022,15 +10612,23 @@ static int omg_connect_until(omg_sock_t fd, const struct sockaddr *addr, int len
     if (r != 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
         /* WSAPoll of older systems does not tell about a connection that
          * failed; select does. */
-        int64_t left = end - omg_ticks();
-        if (left < 0) left = 0;
         fd_set done, failed;
-        FD_ZERO(&done);
-        FD_ZERO(&failed);
-        FD_SET(fd, &done);
-        FD_SET(fd, &failed);
-        struct timeval tv = { (long)(left / 1000), (long)(left % 1000 * 1000) };
-        int n = select(0, NULL, &done, &failed, &tv), why = 0, size = sizeof(why);
+        int n, why = 0, size = sizeof(why);
+        for (int nap = 1;;) {
+            int64_t left = end < 0 ? 1000 : end - omg_ticks();
+            if (left < 0) left = 0;
+            int64_t step = omg_in_task() ? 0 : left;
+            FD_ZERO(&done);
+            FD_ZERO(&failed);
+            FD_SET(fd, &done);
+            FD_SET(fd, &failed);
+            struct timeval tv = { (long)(step / 1000), (long)(step % 1000 * 1000) };
+            n = select(0, NULL, &done, &failed, &tv);
+            if (n != 0 || left == 0 || (step > 0 && end >= 0)) break;
+            /* In a task: a look now and then. */
+            if (step == 0 && omg_nap(nap) == OMG_STOPPED) return OMG_STOPPED;
+            if (nap < 10) nap++;
+        }
         if (n > 0 && !FD_ISSET(fd, &failed)) r = 0;
         else {
             if (n == 0) why = WSAETIMEDOUT;
@@ -9040,12 +10638,13 @@ static int omg_connect_until(omg_sock_t fd, const struct sockaddr *addr, int len
     }
 #else
     if (r != 0 && (errno == EINPROGRESS || errno == EINTR)) {
-        struct pollfd p = { fd, POLLOUT, 0 };
+        char other = 0, want = 2, ready = 0;
         int n;
         do {
-            int64_t left = end - omg_ticks();
-            n = poll(&p, 1, left < 0 ? 0 : (int)left);
-        } while (n < 0 && errno == EINTR);
+            int64_t left = end < 0 ? -1 : end - omg_ticks();
+            n = omg_wait_many(&fd, &other, &want, &ready, 1, end >= 0 && left < 0 ? 0 : left);
+            if (n == OMG_STOPPED) return n;
+        } while ((n < 0 && errno == EINTR) || (n == 0 && end < 0));
         int why = 0;
         socklen_t size = sizeof(why);
         if (n == 0) why = ETIMEDOUT;
@@ -9069,6 +10668,8 @@ static Value omg_builtin_tcp_connect3(Value host, Value port, Value ms) {
         omg_panicf("ValueError", "tcp_connect: port %lld out of range 0..65535",
                    (long long)port.v.i);
     }
+    int given = omg_given_number(host.v.s);
+    if (given >= 0) return omg_given_socket(given, OMG_H_CONN, "tcp_connect: this program was started without a connection of that number");
     OmgUnixAddr un;
     if (omg_unix_addr(host, &un, "tcp_connect")) return omg_unix_connect(&un, host.v.s->data);
     struct addrinfo *res = omg_has_nul(host.v.s) ? NULL : omg_resolve_addr(host.v.s->data, (int)port.v.i, 0);
@@ -9088,13 +10689,18 @@ static Value omg_builtin_tcp_connect3(Value host, Value port, Value ms) {
         }
         fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (OMG_SOCK_BAD(fd)) { why = OMG_SOCK_ERROR(); continue; }
-        if ((limit < 0 ? connect(fd, p->ai_addr, (int)p->ai_addrlen)
-                       : omg_connect_until(fd, p->ai_addr, (int)p->ai_addrlen, end)) == 0) {
+        int got = limit < 0 && !omg_in_task() ? connect(fd, p->ai_addr, (int)p->ai_addrlen)
+                                              : omg_connect_until(fd, p->ai_addr, (int)p->ai_addrlen, limit < 0 ? -1 : end);
+        if (got == 0) {
             connected = 1;
             break;
         }
         why = OMG_SOCK_ERROR();
         omg_sock_close(fd);
+        if (got == OMG_STOPPED) {
+            freeaddrinfo(res);
+            omg_co_look();
+        }
     }
     freeaddrinfo(res);
     if (!connected) {
@@ -9192,7 +10798,7 @@ static int64_t omg_pipe_waiting(omg_sock_t fd) {
  * 0 at the end, -1 for an error, -2 when it would have to wait. */
 static int64_t omg_pipe_read(const OmgTcpEntry *e, void *buf, size_t n) {
 #ifdef _WIN32
-    if (e->nowait && omg_pipe_waiting(e->fd) == 0) return -2;
+    if ((e->nowait || e->tasks) && omg_pipe_waiting(e->fd) == 0) return -2;
     /* In short steps: nothing but a look tells that the program has ended. */
     while (e->kind == OMG_H_PTY && omg_pipe_waiting(e->fd) == 0) Sleep(5);
     DWORD got = 0;
@@ -9218,14 +10824,13 @@ static int64_t omg_pipe_read(const OmgTcpEntry *e, void *buf, size_t n) {
 static int64_t omg_pipe_write(const OmgTcpEntry *e, const unsigned char *buf, size_t n) {
     size_t sent = 0;
 #ifdef _WIN32
-    OmgPty *own = omg_pty_find(e->fd);
-    HANDLE to = own ? own->in : (HANDLE)e->fd;
+    HANDLE to = omg_pipe_in(e->fd);
     while (sent < n) {
         size_t step = n - sent > 0x40000000 ? 0x40000000 : n - sent;
         DWORD wrote = 0;
         if (!WriteFile(to, buf + sent, (DWORD)step, &wrote, NULL)) return -1;
         sent += wrote;
-        if (e->nowait && wrote < step) break;
+        if ((e->nowait || e->tasks) && wrote < step) break;
     }
 #else
     sigset_t only, before;
@@ -9250,6 +10855,14 @@ static int64_t omg_pipe_write(const OmgTcpEntry *e, const unsigned char *buf, si
 #endif
     return (int64_t)sent;
 }
+
+#ifdef _WIN32
+/* Where to write what goes in there. */
+static HANDLE omg_pipe_in(omg_sock_t fd) {
+    OmgPty *own = omg_pty_find(fd);
+    return own ? own->in : (HANDLE)fd;
+}
+#endif
 
 static void omg_pipe_close(omg_sock_t fd) {
 #ifdef _WIN32
@@ -9329,7 +10942,7 @@ static int omg_pty_start(OmgPty *e, wchar_t *cmd, const wchar_t *dir, PROCESS_IN
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     InitializeProcThreadAttributeList(NULL, 1, 0, &size);
     si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(size + 16);
-    if (!si.lpAttributeList) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!si.lpAttributeList) omg_no_memory();
     int ok = 0;
     DWORD why = 0;
     if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size)) {
@@ -9353,9 +10966,7 @@ static int omg_pty_start(OmgPty *e, wchar_t *cmd, const wchar_t *dir, PROCESS_IN
 }
 
 static Value omg_pty_handle(OmgPty *e) {
-    int h = omg_tcp_alloc((omg_sock_t)e->out, OMG_H_PTY);
-    omg_tcp_get(h)->nowait = 1;
-    return omg_int((int64_t)h);
+    return omg_int(omg_tcp_alloc((omg_sock_t)e->out, OMG_H_PTY));
 }
 
 /* Another size: 0, or the error. */
@@ -9425,8 +11036,9 @@ static Value omg_builtin_pty_close(Value fd_v) {
     if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_close() expects the handle of a terminal");
     OmgTcpEntry *e = omg_pty_entry(fd_v);
     if (e) {
+        omg_co_closed(e->fd, 1);
         omg_pipe_close(e->fd);
-        e->used = 0;
+        omg_tcp_give(e);
     }
     return omg_none();
 }
@@ -9518,8 +11130,9 @@ static Value omg_builtin_pty_close(Value fd_v) {
     if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_close() expects the handle of a terminal");
     if (omg_pty_of(fd_v) >= 0) {
         OmgTcpEntry *e = omg_tcp_get(fd_v.v.i);
+        omg_co_closed(e->fd, 1);
         close(e->fd);
-        e->used = 0;
+        omg_tcp_give(e);
     }
     return omg_none();
 }
@@ -9762,17 +11375,26 @@ static Value omg_builtin_tcp_read(Value h, Value maxbytes) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "tcp_read() expects a handle");
     if (maxbytes.tag != OMG_INT) omg_panic("TypeError", "tcp_read() expects an integer max_bytes");
     if (maxbytes.v.i < 0) omg_panic("ValueError", "tcp_read: max_bytes must be non-negative");
-    OmgTcpEntry e = omg_stream_get(h.v.i, OMG_H_WRITE, "tcp_read");
     /* No system hands out more than this in one go, whatever a program says it would take. */
     size_t cap = maxbytes.v.i > 16777216 ? 16777216 : (size_t)maxbytes.v.i;
+again:;
+    OmgTcpEntry e = omg_stream_get(h.v.i, OMG_H_WRITE, "tcp_read");
     if (cap == 0) return omg_bytes_from("", 0);
+    if (e.kind != OMG_H_FILE && omg_in_task()) {
+        omg_no_waiting(omg_tcp_get(h.v.i));
+        e = *omg_tcp_get(h.v.i);
+    }
     unsigned char *buf = (unsigned char *)malloc(cap);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     int64_t n;
     if (e.kind != OMG_H_CONN) {
         n = omg_pipe_read(&e, buf, cap);
         if (n < 0) {
             free(buf);
+            if (n == -2 && !e.nowait) {
+                omg_stand_by(e.fd, 1, 1);
+                goto again;
+            }
             if (n == -2) return omg_bool(0);
             omg_fail_os("NetError", OMG_OS_ERROR(), "tcp_read");
         }
@@ -9782,10 +11404,16 @@ static Value omg_builtin_tcp_read(Value h, Value maxbytes) {
         if (n >= 0 || !OMG_SOCK_EINTR()) break;
     }
     if (n < 0) {
+        int none_yet = OMG_SOCK_WOULD_BLOCK();
+        int why = OMG_SOCK_ERROR();
         free(buf);
+        if (none_yet && !e.nowait) {
+            omg_stand_by(e.fd, 0, 1);
+            goto again;
+        }
         /* A non-blocking socket with nothing to read yet. */
-        if (OMG_SOCK_WOULD_BLOCK()) return omg_bool(0);
-        omg_fail_sock("NetError", OMG_SOCK_ERROR(), "tcp_read");
+        if (none_yet) return omg_bool(0);
+        omg_fail_sock("NetError", why, "tcp_read");
     }
     Value out = omg_bytes_from(buf, (size_t)n);
     free(buf);
@@ -9796,12 +11424,21 @@ static Value omg_builtin_tcp_read(Value h, Value maxbytes) {
  * list of bytes) from byte `offset` on. Returns how many were sent:
  * all of them on a blocking socket, as many as there was room for
  * (possibly none) on a non-blocking one. */
-static Value omg_builtin_tcp_write3(Value h, Value data, Value offset) {
+static int64_t omg_tcp_length(Value data) {
+    return data.tag == OMG_STR ? (int64_t)data.v.s->len : data.tag == OMG_BYTES ? (int64_t)data.v.y->len : (int64_t)data.v.l->len;
+}
+
+static Value omg_tcp_send(Value h, Value data, Value offset, OmgTcpEntry *how) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "tcp_write() expects a handle");
     if (offset.tag != OMG_INT) {
         omg_panic("TypeError", "tcp_write() expects (handle: int, data: str | [int], offset: int)");
     }
     OmgTcpEntry e = omg_stream_get(h.v.i, OMG_H_READ, "tcp_write");
+    if (e.kind != OMG_H_FILE && omg_in_task()) {
+        omg_no_waiting(omg_tcp_get(h.v.i));
+        e = *omg_tcp_get(h.v.i);
+    }
+    *how = e;
 
     const unsigned char *buf = NULL;
     size_t len = 0;
@@ -9823,7 +11460,7 @@ static Value omg_builtin_tcp_write3(Value h, Value data, Value offset) {
         len = (size_t)l->len - (size_t)off;
         if (len > 0) {
             owned = (unsigned char *)malloc(len);
-            if (!owned) { fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!owned) omg_no_memory();
             for (int64_t i = off; i < (int64_t)l->len; i++) {
                 if (l->items[i].tag != OMG_INT || l->items[i].v.i < 0 || l->items[i].v.i > 255) {
                     free(owned);
@@ -9860,6 +11497,19 @@ static Value omg_builtin_tcp_write3(Value h, Value data, Value offset) {
     return omg_int((int64_t)total);
 }
 
+static Value omg_builtin_tcp_write3(Value h, Value data, Value offset) {
+    OmgTcpEntry e;
+    Value sent = omg_tcp_send(h, data, offset, &e);
+    if (e.kind == OMG_H_FILE || e.nowait) return sent;
+    /* (Who else has the list can make it shorter meanwhile.) */
+    while (sent.v.i < omg_tcp_length(data) - offset.v.i) {
+        omg_stand_by(e.fd, !OMG_IS_SOCK(e.kind), 2);
+        if (offset.v.i + sent.v.i > omg_tcp_length(data)) break;
+        sent.v.i += omg_tcp_send(h, data, omg_int(offset.v.i + sent.v.i), &e).v.i;
+    }
+    return sent;
+}
+
 static Value omg_builtin_tcp_write(Value h, Value data) {
     return omg_builtin_tcp_write3(h, data, omg_int(0));
 }
@@ -9868,9 +11518,10 @@ static Value omg_builtin_tcp_close(Value h) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "tcp_close() expects a handle");
     OmgTcpEntry *e = omg_tcp_get(h.v.i);
     if (!e) omg_panic("ValueError", "invalid tcp handle");
+    omg_co_closed(e->fd, !OMG_IS_SOCK(e->kind));
     if (!OMG_IS_SOCK(e->kind)) omg_pipe_close(e->fd);
     else omg_sock_close(e->fd);
-    e->used = 0;
+    omg_tcp_give(e);
     return omg_none();
 }
 
@@ -9907,6 +11558,7 @@ static Value omg_builtin_tcp_nonblocking(Value h, Value on) {
             omg_fail_os("NetError", OMG_OS_ERROR(), "tcp_nonblocking");
         }
         e->nowait = omg_truthy(on);
+        e->tasks = 0;
         return omg_none();
     }
 #endif
@@ -9914,6 +11566,7 @@ static Value omg_builtin_tcp_nonblocking(Value h, Value on) {
         omg_fail_sock("NetError", OMG_SOCK_ERROR(), "tcp_nonblocking");
     }
     e->nowait = omg_truthy(on);
+    e->tasks = 0;
     return omg_none();
 }
 
@@ -9968,7 +11621,7 @@ static Value omg_builtin_tcp_peer_user(Value h) {
  * zeros, as the x86-64 runtime writes it. */
 static char *omg_sock_name(const struct sockaddr_storage *ss) {
     char *out = (char *)malloc(64);
-    if (!out) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!out) omg_no_memory();
     if (ss->ss_family == AF_UNIX) return strcpy(out, "unix");
     const unsigned char *v4 = NULL;
     int port = 0;
@@ -10186,6 +11839,186 @@ static Value omg_builtin_random_bytes(Value n) {
     return out;
 }
 
+/* system_authorities(): the certificates that the system trusts for servers of
+ * TLS, and those that it refuses, as {trusted, refused}. std/tls asks. The
+ * libraries are loaded when somebody does, and their headers are not needed. */
+#ifdef _WIN32
+typedef struct { DWORD encoding; BYTE *data; DWORD size; void *info; void *store; } OmgWinCert;
+typedef struct { DWORD count; char **uses; } OmgWinUses;
+typedef const OmgWinCert *(WINAPI *OmgCertNext)(void *, const OmgWinCert *);
+typedef void *(WINAPI *OmgCertOpen)(const char *, DWORD, void *, DWORD, const void *);
+typedef BOOL (WINAPI *OmgCertClose)(void *, DWORD);
+typedef BOOL (WINAPI *OmgCertProperty)(const OmgWinCert *, DWORD, void *, DWORD *);
+typedef BOOL (WINAPI *OmgCertUsage)(const OmgWinCert *, DWORD, OmgWinUses *, DWORD *);
+
+/* Whether the certificate may be what servers of TLS are believed for, without
+ * a condition. An error is a no. */
+static int omg_win_for_servers(HMODULE lib, const OmgWinCert *cert) {
+    OmgCertProperty property = (OmgCertProperty)(void *)GetProcAddress(lib, "CertGetCertificateContextProperty");
+    OmgCertUsage usage = (OmgCertUsage)(void *)GetProcAddress(lib, "CertGetEnhancedKeyUsage");
+    /* Microsoft believes in it only for certificates from before some day:
+     * CERT_DISALLOWED_FILETIME_PROP_ID and CERT_NOT_BEFORE_FILETIME_PROP_ID. */
+    DWORD size = 0;
+    if (property(cert, 104, NULL, &size)) return 0;
+    size = 0;
+    if (property(cert, 126, NULL, &size)) return 0;
+    /* What it may be used for, by itself and by what the administrator has set. */
+    size = 0;
+    if (!usage(cert, 0, NULL, &size)) return 0;
+    size += sizeof(OmgWinUses);
+    OmgWinUses *uses = (OmgWinUses *)calloc(1, size);
+    if (!uses) { fprintf(stderr, "out of memory\n"); exit(1); }
+    int yes = 0;
+    if (usage(cert, 0, uses, &size)) {
+        /* None is written down: for everything (CRYPT_E_NOT_FOUND) or for nothing (0). */
+        if (uses->count == 0) yes = GetLastError() == 0x80092004;
+        for (DWORD i = 0; i < uses->count; i++) {
+            if (strcmp(uses->uses[i], "1.3.6.1.5.5.7.3.1") == 0 || strcmp(uses->uses[i], "2.5.29.37.0") == 0) yes = 1;
+        }
+    }
+    free(uses);
+    return yes;
+}
+
+/* Put the certificates of one store into `list`. What the user sees in a store of
+ * theirs has those of the computer, of its group policy and of the company in it. */
+static void omg_win_certificates(HMODULE lib, const wchar_t *name, OmgList *list, int for_servers) {
+    /* CERT_STORE_PROV_SYSTEM_W; the store of the user, to read. One of a user who has none yet
+     * shows those of the computer, so CERT_STORE_OPEN_EXISTING_FLAG would be wrong. */
+    OmgCertOpen open = (OmgCertOpen)(void *)GetProcAddress(lib, "CertOpenStore");
+    OmgCertNext next = (OmgCertNext)(void *)GetProcAddress(lib, "CertEnumCertificatesInStore");
+    OmgCertClose shut = (OmgCertClose)(void *)GetProcAddress(lib, "CertCloseStore");
+    void *store = open((const char *)10, 0, NULL, 0x10000 | 0x8000, name);
+    if (!store) omg_fail_win("SystemError", GetLastError(), "system_authorities");
+    const OmgWinCert *cert = NULL;
+    while ((cert = next(store, cert)) != NULL) {        /* which frees the one before */
+        if (!for_servers || omg_win_for_servers(lib, cert)) omg_list_push(list, omg_bytes_from(cert->data, cert->size));
+    }
+    shut(store, 0);
+}
+
+static void omg_authorities(OmgList *trusted, OmgList *refused) {
+    HMODULE lib = LoadLibraryExW(L"crypt32.dll", NULL, 0x800);        /* from the folder of the system */
+    if (!lib) omg_fail_win("SystemError", GetLastError(), "system_authorities");
+    omg_win_certificates(lib, L"ROOT", trusted, 1);
+    omg_win_certificates(lib, L"Disallowed", refused, 0);
+    FreeLibrary(lib);
+}
+#elif defined(__APPLE__)
+/* What the person and the administrator have set for certificates. A setting is a
+ * dict of the system (CFDictionary). */
+typedef const void *OmgCF;
+#define OMG_CF(result, name, takes) ((result (*) takes)dlsym(RTLD_DEFAULT, #name))
+enum { OMG_CERT_SAYS_NOTHING, OMG_CERT_TRUSTED, OMG_CERT_REFUSED };
+
+static void omg_cf_release(OmgCF what) { if (what) OMG_CF(void, CFRelease, (OmgCF))(what); }
+static int omg_cf_equal(OmgCF a, OmgCF b) { return OMG_CF(unsigned char, CFEqual, (OmgCF, OmgCF))(a, b) != 0; }
+
+/* What a CFDictionary has for a key, or NULL. */
+static OmgCF omg_cf_field(OmgCF dict, const char *name) {
+    OmgCF key = OMG_CF(OmgCF, CFStringCreateWithCString, (OmgCF, const char *, uint32_t))(NULL, name, 0x08000100);     /* UTF-8 */
+    OmgCF value = OMG_CF(OmgCF, CFDictionaryGetValue, (OmgCF, OmgCF))(dict, key);
+    omg_cf_release(key);
+    return value;
+}
+
+static int omg_mac_setting_says(OmgCF setting, int own) {
+    /* For one program or one name of a server only: that is no answer for all. */
+    if (omg_cf_field(setting, "kSecTrustSettingsApplication")) return OMG_CERT_SAYS_NOTHING;
+    if (omg_cf_field(setting, "kSecTrustSettingsPolicyString")) return OMG_CERT_SAYS_NOTHING;
+    OmgCF policy = omg_cf_field(setting, "kSecTrustSettingsPolicy");
+    if (policy) {
+        OmgCF about = OMG_CF(OmgCF, SecPolicyCopyProperties, (OmgCF))(policy);
+        if (!about) return OMG_CERT_SAYS_NOTHING;
+        OmgCF oid = OMG_CF(OmgCF, CFDictionaryGetValue, (OmgCF, OmgCF))(about, *(OmgCF *)dlsym(RTLD_DEFAULT, "kSecPolicyOid"));
+        int same = oid && omg_cf_equal(oid, *(OmgCF *)dlsym(RTLD_DEFAULT, "kSecPolicyAppleSSL"));
+        omg_cf_release(about);
+        if (!same) return OMG_CERT_SAYS_NOTHING;
+    }
+    int32_t result = 1;                                 /* what it means when it is not there */
+    OmgCF number = omg_cf_field(setting, "kSecTrustSettingsResult");
+    if (number) {
+        result = 0;
+        OMG_CF(unsigned char, CFNumberGetValue, (OmgCF, long, void *))(number, 3, &result);      /* kCFNumberSInt32Type */
+    }
+    if (result == 3) return OMG_CERT_REFUSED;
+    if (result == 2 || (result == 1 && own)) return OMG_CERT_TRUSTED;      /* as a root; a root */
+    return OMG_CERT_SAYS_NOTHING;
+}
+
+/* Whether who signed the certificate has the same name as whom it is for. */
+static int omg_mac_signs_itself(OmgCF cert) {
+    OmgCF by = OMG_CF(OmgCF, SecCertificateCopyNormalizedIssuerSequence, (OmgCF))(cert);
+    OmgCF whom = OMG_CF(OmgCF, SecCertificateCopyNormalizedSubjectSequence, (OmgCF))(cert);
+    int same = by && whom && omg_cf_equal(by, whom);
+    omg_cf_release(by);
+    omg_cf_release(whom);
+    return same;
+}
+
+/* What the settings of a domain say about a certificate, for servers of TLS: the
+ * first of them that says anything. */
+static int omg_mac_cert_says(OmgCF cert, int32_t domain) {
+    OmgCF settings = NULL;
+    int32_t r = OMG_CF(int32_t, SecTrustSettingsCopyTrustSettings, (OmgCF, int32_t, OmgCF *))(cert, domain, &settings);
+    if (r != 0 || !settings) return OMG_CERT_SAYS_NOTHING;
+    int own = omg_mac_signs_itself(cert);
+    long n = OMG_CF(long, CFArrayGetCount, (OmgCF))(settings);
+    /* No setting at all is "always trust this certificate". */
+    int says = n == 0 && own ? OMG_CERT_TRUSTED : OMG_CERT_SAYS_NOTHING;
+    for (long i = 0; i < n && says == OMG_CERT_SAYS_NOTHING; i++) {
+        says = omg_mac_setting_says(OMG_CF(OmgCF, CFArrayGetValueAtIndex, (OmgCF, long))(settings, i), own);
+    }
+    omg_cf_release(settings);
+    return says;
+}
+
+static void omg_authorities(OmgList *trusted, OmgList *refused) {
+    if (!dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW | RTLD_GLOBAL)) {
+        omg_fail("SystemError", ENOENT, "system_authorities");
+    }
+    void *pool = OMG_CF(void *, objc_autoreleasePoolPush, (void))();
+    int32_t failed = 0;
+    for (int32_t domain = 0; domain < 2; domain++) {     /* of the person, then of the administrator */
+        OmgCF certs = NULL;
+        int32_t r = OMG_CF(int32_t, SecTrustSettingsCopyCertificates, (int32_t, OmgCF *))(domain, &certs);
+        if (r != 0 && r != -25263) failed = r;           /* errSecNoTrustSettings: nobody has set anything */
+        long n = r == 0 && certs ? OMG_CF(long, CFArrayGetCount, (OmgCF))(certs) : 0;
+        for (long i = 0; i < n; i++) {
+            OmgCF cert = OMG_CF(OmgCF, CFArrayGetValueAtIndex, (OmgCF, long))(certs, i);
+            int says = omg_mac_cert_says(cert, 0);
+            /* The person's word goes first, and has been counted. */
+            if (domain == 1) says = says != OMG_CERT_SAYS_NOTHING ? OMG_CERT_SAYS_NOTHING : omg_mac_cert_says(cert, 1);
+            if (says == OMG_CERT_SAYS_NOTHING) continue;
+            OmgCF data = OMG_CF(OmgCF, SecCertificateCopyData, (OmgCF))(cert);
+            if (!data) continue;
+            omg_list_push(says == OMG_CERT_TRUSTED ? trusted : refused,
+                          omg_bytes_from(OMG_CF(const void *, CFDataGetBytePtr, (OmgCF))(data), (size_t)OMG_CF(long, CFDataGetLength, (OmgCF))(data)));
+            omg_cf_release(data);
+        }
+        omg_cf_release(certs);
+    }
+    OMG_CF(void, objc_autoreleasePoolPop, (void *))(pool);
+    if (failed) omg_fail("SystemError", EIO, "system_authorities");
+}
+#else
+static void omg_authorities(OmgList *trusted, OmgList *refused) {
+    (void)trusted; (void)refused;
+    omg_panic("SystemError.Unsupported", "system_authorities: this system has its list in a file");
+}
+#endif
+
+static Value omg_builtin_system_authorities(void) {
+    Value trusted = omg_list_new(), refused = omg_list_new();
+    omg_authorities(trusted.v.l, refused.v.l);
+    Value d;
+    d.tag = OMG_DICT;
+    d.v.d = omg_dict_alloc();
+    omg_dict_set(d.v.d, "trusted", trusted);
+    omg_dict_set(d.v.d, "refused", refused);
+    return d;
+}
+
 /* audio_open / audio_write / audio_played / audio_pause / audio_close:
  * sound, like the window, comes from OMG's own runtime, which speaks
  * to the sound server itself. A program built through C has none. */
@@ -10214,6 +12047,98 @@ static Value omg_builtin_audio_close(Value a) {
 #include OMG_SDL2_HAL
 #endif
 
+/* omg_wait_many(), but the whole program waits. One that was closed meanwhile (OMG_SOCK_BAD) is
+ * ready: whoever uses it finds out. */
+static int omg_poll_many(const omg_sock_t *socks, const char *other, const char *want, char *ready, int n, int64_t ms, int signals) {
+    int lost = 0, some_ready = 0;
+    for (int i = 0; i < n; i++) lost += ready[i] = OMG_SOCK_BAD(socks[i]);
+    if (lost) return lost;
+    if (ms > 2147483647) ms = 2147483647;
+#ifdef _WIN32
+    (void)signals;
+    WSAPOLLFD *fds = (WSAPOLLFD *)calloc((size_t)n + 1, sizeof(WSAPOLLFD));
+    if (!fds) omg_no_memory();
+    LONG seen = omg_interrupt_count;
+    int others = 0, nap = 1;
+    for (int i = 0; i < n; i++) {
+        others += other[i];
+        fds[i].fd = other[i] ? INVALID_SOCKET : socks[i];   /* which it passes over */
+        fds[i].events = want[i] == 1 ? POLLRDNORM : POLLWRNORM;
+    }
+    int64_t until = ms > 0 ? omg_ticks() + ms : 0;
+    for (;;) {
+        /* Nothing wakes WSAPoll when the user presses Ctrl-C, so once
+         * the program listens for that the wait goes in short steps. */
+        int64_t step = ms;
+        if (omg_interrupt_armed && (step < 0 || step > 100)) step = 100;
+        int got = 0, found = 0;
+        if (others > 0) {
+            /* WSAPoll takes sockets only, and nothing tells when a pipe
+             * has something to read, so the wait goes in short steps. */
+            for (int i = 0; i < n; i++) {
+                if (!other[i]) continue;
+                HANDLE h = (HANDLE)socks[i];
+                DWORD kind = want[i] == 1 ? GetFileType(h) : 0;
+                if (kind == FILE_TYPE_PIPE) ready[i] = omg_pipe_waiting(socks[i]) != 0;
+                else if (kind == FILE_TYPE_CHAR) ready[i] = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+                else ready[i] = 1;
+                found += ready[i];
+            }
+            if (found > 0) step = 0;
+            else if (step < 0 || step > nap) step = nap;
+            if (nap < 10) nap++;
+        }
+        if (n == others) {
+            omg_short_sleep((DWORD)(step < 0 ? 3600000 : step));
+        } else {
+            omg_short_ticks(step);
+            got = WSAPoll(fds, (ULONG)n, step < 0 ? -1 : (int)step);
+            if (got < 0) {
+                int why = WSAGetLastError();
+                free(fds);
+                WSASetLastError(why);
+                return -1;
+            }
+            if (got > 0) {
+                for (int i = 0; i < n; i++) if (!other[i] && fds[i].revents) ready[i] = 1;
+                break;
+            }
+        }
+        if (found > 0) break;
+        if (omg_interrupt_count != seen) break;
+        if (ms >= 0) {
+            ms = until - omg_ticks();         /* a nap can take longer than it should */
+            if (ms <= 0) break;
+        }
+    }
+    free(fds);
+#else
+    (void)other;
+    struct pollfd some[8], *fds = some;
+    if (n > 7) fds = (struct pollfd *)malloc(((size_t)n + 1) * sizeof(struct pollfd));
+    if (!fds) omg_no_memory();
+    for (int i = 0; i < n; i++) {
+        fds[i].fd = socks[i];
+        fds[i].events = want[i] == 1 ? POLLIN : POLLOUT;
+        fds[i].revents = 0;
+    }
+    /* A signal that the program counts ends the wait, but in a program with tasks one task
+     * looks for that, and the others wait on. */
+    fds[n].fd = signals ? omg_sig_pipe[0] : -1;     /* below zero, it is left out */
+    fds[n].events = POLLIN;
+    fds[n].revents = 0;
+    int got = poll(fds, (nfds_t)n + 1, ms < 0 ? -1 : (int)ms), why = errno;
+    for (int i = 0; got > 0 && i < n; i++) {
+        if (fds[i].revents & (fds[i].events | POLLERR | POLLHUP | POLLNVAL)) ready[i] = 1;
+    }
+    if (fds != some) free(fds);
+    errno = why;
+    if (got < 0 && why != EINTR) return -1;
+#endif
+    for (int i = 0; i < n; i++) some_ready += ready[i];
+    return some_ready;
+}
+
 /* tcp_poll(reads, writes, timeout_ms): wait until a handle in `reads`
  * has something to take (data, the end of the stream, or for a
  * listener a connection), or one in `writes` has room to send, or the
@@ -10228,127 +12153,46 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
         omg_panic("TypeError", "tcp_poll() expects (reads: [int], writes: [int], timeout_ms: int)");
     }
     int nr = (int)reads.v.l->len, nw = (int)writes.v.l->len, n = nr + nw;
-    omg_sock_t *socks = (omg_sock_t *)malloc(sizeof(omg_sock_t) * (size_t)(n + 1));
-    char *other = (char *)calloc((size_t)n + 1, 1);     /* not a socket */
-    char *ready = (char *)calloc((size_t)n + 1, 1);
-    if (!socks || !other || !ready) { fprintf(stderr, "out of memory\n"); exit(1); }
+    size_t room = (size_t)n + 1;
+    /* With the handles themselves: another task can change the lists meanwhile. */
+    int64_t *handles = (int64_t *)calloc(room, sizeof(int64_t) + sizeof(omg_sock_t) + 3);
+    if (!handles) omg_no_memory();
+    omg_sock_t *socks = (omg_sock_t *)(handles + room);
+    char *other = (char *)(socks + room);               /* not a socket */
+    char *want = other + room, *ready = want + room;
     for (int i = 0; i < n; i++) {
         Value v = i < nr ? reads.v.l->items[i] : writes.v.l->items[i - nr];
         OmgTcpEntry *e = v.tag == OMG_INT ? omg_tcp_get(v.v.i) : NULL;
+        want[i] = i < nr ? 1 : 2;
         if (!e && v.tag == OMG_INT && omg_file_get(v.v.i)) {
+            handles[i] = v.v.i;
             socks[i] = omg_stream_get(v.v.i, -1, "tcp_poll").fd;
             other[i] = 1;
             continue;
         }
         if (!e) {
-            free(socks); free(other); free(ready);
+            free(handles);
             omg_panic("ValueError", "tcp_poll: invalid tcp handle");
         }
+        handles[i] = v.v.i;
         socks[i] = e->fd;
         other[i] = !OMG_IS_SOCK(e->kind);
     }
     fflush(stdout);
-    int64_t left = timeout.v.i;
-    if (left > 2147483647) left = 2147483647;
-#ifdef _WIN32
-    /* select() with sets sized for this call: an fd_set is a count and
-     * an array, and Winsock reads as many entries as the count says. */
-    size_t set_bytes = sizeof(u_int) * 2 + sizeof(SOCKET) * (size_t)(n + 1);
-    fd_set *rs = (fd_set *)malloc(set_bytes), *ws = (fd_set *)malloc(set_bytes), *es = (fd_set *)malloc(set_bytes);
-    if (!rs || !ws || !es) { fprintf(stderr, "out of memory\n"); exit(1); }
-    LONG seen = omg_interrupt_count;
-    int others = 0, nap = 1;
-    for (int i = 0; i < n; i++) others += other[i];
-    int64_t until = left > 0 ? omg_ticks() + left : 0;
-    for (;;) {
-        /* Nothing wakes select when the user presses Ctrl-C, so once
-         * the program listens for that the wait goes in short steps. */
-        int64_t step = left;
-        if (omg_interrupt_armed && (step < 0 || step > 100)) step = 100;
-        int got = 0, found = 0;
-        if (others > 0) {
-            /* select takes sockets only, and nothing tells when a pipe
-             * has something to read, so the wait goes in short steps. */
-            for (int i = 0; i < n; i++) {
-                if (!other[i]) continue;
-                HANDLE h = (HANDLE)socks[i];
-                DWORD kind = i < nr ? GetFileType(h) : 0;
-                if (kind == FILE_TYPE_PIPE) ready[i] = omg_pipe_waiting(socks[i]) != 0;
-                else if (kind == FILE_TYPE_CHAR) ready[i] = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
-                else ready[i] = 1;
-                found += ready[i];
-            }
-            if (found > 0) step = 0;
-            else if (step < 0 || step > nap) step = nap;
-            if (nap < 10) nap++;
-        }
-        if (n == others) {
-            Sleep((DWORD)(step < 0 ? 3600000 : step));
-        } else {
-            rs->fd_count = 0; ws->fd_count = 0; es->fd_count = 0;
-            for (int i = 0; i < n; i++) {
-                if (other[i]) continue;
-                if (i < nr) rs->fd_array[rs->fd_count++] = socks[i];
-                else ws->fd_array[ws->fd_count++] = socks[i];
-                es->fd_array[es->fd_count++] = socks[i];
-            }
-            struct timeval tv;
-            tv.tv_sec = (long)(step / 1000);
-            tv.tv_usec = (long)((step % 1000) * 1000);
-            got = select(0, rs, ws, es, step < 0 ? NULL : &tv);
-            if (got < 0) {
-                free(rs); free(ws); free(es); free(socks); free(other); free(ready);
-                omg_fail_sock("NetError", OMG_SOCK_ERROR(), "tcp_poll");
-            }
-            if (got > 0) {
-                for (int i = 0; i < n; i++) {
-                    if (other[i]) continue;
-                    fd_set *set = i < nr ? rs : ws;
-                    for (u_int k = 0; k < set->fd_count; k++) if (set->fd_array[k] == socks[i]) ready[i] = 1;
-                    for (u_int k = 0; k < es->fd_count; k++) if (es->fd_array[k] == socks[i]) ready[i] = 1;
-                }
-                break;
-            }
-        }
-        if (found > 0) break;
-        if (omg_interrupt_count != seen) break;
-        if (left >= 0) {
-            left = until - omg_ticks();         /* a nap can take longer than it should */
-            if (left <= 0) break;
-        }
+    omg_co_owns(handles);
+    int got = omg_wait_many(socks, other, want, ready, n, timeout.v.i);
+    omg_co_owns(NULL);
+    if (got < 0) {
+        int why = OMG_SOCK_ERROR();
+        free(handles);
+        if (got == OMG_STOPPED) omg_co_look();
+        omg_fail_sock("NetError", why, "tcp_poll");
     }
-    free(rs); free(ws); free(es);
-#else
-    struct pollfd *fds = (struct pollfd *)calloc((size_t)n + 1, sizeof(struct pollfd));
-    if (!fds) { fprintf(stderr, "out of memory\n"); exit(1); }
-    for (int i = 0; i < n; i++) {
-        fds[i].fd = socks[i];
-        fds[i].events = i < nr ? POLLIN : POLLOUT;
-    }
-    /* A signal that the program counts ends the wait. */
-    fds[n].fd = omg_sig_pipe[0];        /* below zero, it is left out */
-    fds[n].events = POLLIN;
-    int got = poll(fds, (nfds_t)n + 1, left < 0 ? -1 : (int)left);
-    if (got < 0 && errno != EINTR) {
-        free(fds); free(socks); free(other); free(ready);
-        omg_fail("NetError", errno, "tcp_poll");
-    }
-    if (got > 0) {
-        for (int i = 0; i < n; i++) {
-            if (fds[i].revents & (fds[i].events | POLLERR | POLLHUP | POLLNVAL)) ready[i] = 1;
-        }
-    }
-    free(fds);
-#endif
     Value readable, writable, out;
     readable.tag = OMG_LIST; readable.v.l = omg_list_alloc(4);
     writable.tag = OMG_LIST; writable.v.l = omg_list_alloc(4);
-    for (int i = 0; i < n; i++) {
-        if (!ready[i]) continue;
-        if (i < nr) omg_list_push(readable.v.l, reads.v.l->items[i]);
-        else omg_list_push(writable.v.l, writes.v.l->items[i - nr]);
-    }
-    free(socks); free(other); free(ready);
+    for (int i = 0; i < n; i++) if (ready[i]) omg_list_push(i < nr ? readable.v.l : writable.v.l, omg_int(handles[i]));
+    free(handles);
     out.tag = OMG_LIST; out.v.l = omg_list_alloc(2);
     omg_list_push(out.v.l, readable);
     omg_list_push(out.v.l, writable);
@@ -10527,7 +12371,7 @@ static Value omg_builtin_udp_send(Value h, Value data, Value host, Value port) {
     } else {
         len = (size_t)data.v.l->len;
         buf = owned = (char *)malloc(len + 1);
-        if (!owned) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!owned) omg_no_memory();
         for (size_t i = 0; i < len; i++) {
             Value b = data.v.l->items[i];
             if (b.tag != OMG_INT || b.v.i < 0 || b.v.i > 255) {
@@ -10692,7 +12536,7 @@ static int64_t omg_udp_take(int fd, unsigned char *buf, size_t most, struct sock
 static unsigned char *omg_packet_room(void) {
     static unsigned char *buf = NULL;
     if (!buf) buf = (unsigned char *)malloc(OMG_PACKET_MAX);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     return buf;
 }
 
@@ -10763,15 +12607,26 @@ static Value omg_builtin_udp_recv(Value h, Value timeout) {
         int64_t step = left;
         if (omg_interrupt_armed && (step < 0 || step > 100)) step = 100;
         if (step > 2147483647) step = 2147483647;
-        WSAPOLLFD one;
-        one.fd = e->fd;
-        one.events = POLLRDNORM;
-        one.revents = 0;
-        int got = WSAPoll(&one, 1, step < 0 ? -1 : (int)step);
+        int got;
+        if (omg_in_task()) {
+            char other = 0, want = 1, ready = 0;
+            omg_sock_t fd = e->fd;
+            omg_no_waiting(e);
+            got = omg_wait_many(&fd, &other, &want, &ready, 1, left);
+            if (got == OMG_STOPPED) omg_co_look();
+            e = omg_udp_get(h, "udp_recv");
+        } else {
+            WSAPOLLFD one;
+            one.fd = e->fd;
+            one.events = POLLRDNORM;
+            one.revents = 0;
+            omg_short_ticks(step);
+            got = WSAPoll(&one, 1, step < 0 ? -1 : (int)step);
+        }
         if (got != 0) {
             n = recvfrom(e->fd, (char *)buf, (int)most, 0, (struct sockaddr *)&from, &from_len);
-            /* Nobody wanted what this socket sent before. */
-            if (n < 0 && WSAGetLastError() == WSAECONNRESET) got = 0;
+            /* Nobody wanted what this socket sent before, or another task has it. */
+            if (n < 0 && (WSAGetLastError() == WSAECONNRESET || WSAGetLastError() == WSAEWOULDBLOCK)) got = 0;
         }
         if (got == 0) n = -2;
         else if (n < 0) n = -1;
@@ -10785,7 +12640,16 @@ static Value omg_builtin_udp_recv(Value h, Value timeout) {
         while (n < 0 && errno == EINTR);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) n = -2;
         if (n < 0 && e->errors && (n == -1 || woken)) return omg_none();
-        if (n == -2 && left != 0) {
+        if (n == -2 && left != 0 && omg_in_task()) {
+            char other = 0, want = 1, ready = 0;
+            omg_sock_t fd = e->fd;
+            int got = omg_wait_many(&fd, &other, &want, &ready, 1, left);
+            if (got == OMG_STOPPED) omg_co_look();
+            e = omg_udp_get(h, "udp_recv");
+            if (got < 0) omg_fail("NetError", errno, "udp_recv");
+            woken = got > 0;
+            if (woken) continue;
+        } else if (n == -2 && left != 0) {
             struct pollfd fds[2];
             fds[0].fd = e->fd;
             fds[0].events = POLLIN;
@@ -10844,20 +12708,53 @@ static Value omg_builtin_dns_lookup(Value name) {
 
 /* === Process control: fork() ============================================= */
 
+/* What happened to a process, with the number that comes with it: its exit
+ * code, or a signal. */
+typedef enum { OMG_HAS_ENDED, OMG_WAS_KILLED, OMG_HAS_STOPPED, OMG_HAS_CONTINUED } OmgHappened;
+
 #ifndef _WIN32
-/* The children fork() made. A program does not wait for them, so the
- * ones that have ended are cleared away here, each time it makes another.
- * (Ignoring SIGCHLD would also lose the exit codes of processes that are
- * waited for.) */
-static pid_t *omg_kids = NULL;
+static OmgHappened omg_happened(int status, int64_t *number) {
+    if (WIFCONTINUED(status)) { *number = SIGCONT; return OMG_HAS_CONTINUED; }
+    if (WIFSTOPPED(status))   { *number = WSTOPSIG(status); return OMG_HAS_STOPPED; }
+    if (WIFSIGNALED(status))  { *number = WTERMSIG(status); return OMG_WAS_KILLED; }
+    *number = WEXITSTATUS(status);
+    return OMG_HAS_ENDED;
+}
+
+/* The copies that fork() made, the oldest first. Nobody has to wait for them, so each time the
+ * program makes another one, those that have ended are cleared away, and how the last ones of
+ * them ended is kept for process_wait and process_event. (Ignoring SIGCHLD would also lose the
+ * exit codes of processes that are waited for.) */
+#define OMG_KIDS_KEPT 256
+typedef struct { pid_t pid; int over; OmgHappened what; int64_t number; } OmgKid;
+static OmgKid *omg_kids = NULL;
 static size_t omg_kids_n = 0, omg_kids_cap = 0;
 
+static OmgKid *omg_kid(int64_t pid) {
+    for (size_t i = omg_kids_n; i-- > 0;) if (omg_kids[i].pid == pid) return &omg_kids[i];
+    return NULL;
+}
+
+static void omg_kid_forget(OmgKid *k) {
+    if (k) memmove(k, k + 1, (size_t)(omg_kids + --omg_kids_n - k) * sizeof(OmgKid));
+}
+
 static void omg_kids_clear(void) {
-    for (size_t i = 0; i < omg_kids_n;) {
-        if (waitpid(omg_kids[i], NULL, WNOHANG) != 0) omg_kids[i] = omg_kids[--omg_kids_n];
-        else i++;
+    int over = 0;
+    for (size_t i = omg_kids_n; i-- > 0;) {
+        OmgKid *k = &omg_kids[i];
+        int status = 255 << 8;              /* when somebody else has seen it */
+        if (!k->over && waitpid(k->pid, &status, WNOHANG) != 0) {
+            k->over = 1;
+            k->what = omg_happened(status, &k->number);
+        }
+        if (k->over && ++over > OMG_KIDS_KEPT) omg_kid_forget(k);
     }
 }
+#endif
+
+#ifdef OMG_COROUTINES
+static void omg_co_forked(void);
 #endif
 
 /* fork() — POSIX fork. Returns 0 in the child and the child's PID in
@@ -10871,8 +12768,8 @@ static Value omg_builtin_fork(void) {
     omg_kids_clear();
     if (omg_kids_n == omg_kids_cap) {
         omg_kids_cap = omg_kids_cap * 2 + 16;
-        pid_t *more = (pid_t *)realloc(omg_kids, omg_kids_cap * sizeof(pid_t));
-        if (!more) { fprintf(stderr, "out of memory\n"); exit(1); }
+        OmgKid *more = (OmgKid *)realloc(omg_kids, omg_kids_cap * sizeof(OmgKid));
+        if (!more) omg_no_memory();
         omg_kids = more;
     }
     pid_t pid = fork();
@@ -10880,7 +12777,9 @@ static Value omg_builtin_fork(void) {
         omg_fail("ProcessError", errno, "fork");
     }
     if (pid > 0) {
-        omg_kids[omg_kids_n++] = pid;
+        OmgKid *k = &omg_kids[omg_kids_n++];
+        memset(k, 0, sizeof *k);
+        k->pid = pid;
     } else {
         omg_kids_n = 0;
         if (omg_sig_pipe[0] >= 0) {     /* that one tells the parent */
@@ -10889,9 +12788,32 @@ static Value omg_builtin_fork(void) {
             omg_sig_pipe[0] = omg_sig_pipe[1] = -1;
             omg_sig_pipe_make();
         }
+#ifdef OMG_COROUTINES
+        omg_co_forked();
+#endif
     }
     return omg_int((int64_t)pid);
 #endif
+}
+
+/* fork(keep): of its sockets and pipes the copy has only those of the list
+ * `keep`; the others are closed there. */
+static Value omg_builtin_fork1(Value keep) {
+    if (keep.tag != OMG_LIST) omg_panic("TypeError", "fork() expects a list of handles");
+    for (size_t i = 0; i < keep.v.l->len; i++) {
+        Value h = keep.v.l->items[i];
+        if (h.tag != OMG_INT) omg_panic("TypeError", "fork() expects a list of handles");
+        if (!omg_tcp_get(h.v.i)) omg_panic("ValueError", "fork: invalid tcp handle");
+    }
+    Value pid = omg_builtin_fork();
+    if (pid.v.i != 0) return pid;
+    for (int k = 0; k < omg_tcp_high; k++) {
+        if (!omg_tcp_table[k].used) continue;
+        int kept = 0;
+        for (size_t i = 0; i < keep.v.l->len && !kept; i++) kept = keep.v.l->items[i].v.i == omg_tcp_handle(k);
+        if (!kept) omg_builtin_tcp_close(omg_int(omg_tcp_handle(k)));
+    }
+    return pid;
 }
 
 /* === Programs with streams of their own ================================== */
@@ -10920,9 +12842,9 @@ typedef struct {
 } OmgIo;
 
 /* Handle OMG_PROC_BASE + 1 + i is entry i: the process on Windows, its
- * id elsewhere. */
+ * id elsewhere. No system has an id that large: the copies of fork() go by theirs. */
 #define OMG_MAX_PROCS 1024
-#define OMG_PROC_BASE 131072
+#define OMG_PROC_BASE 1099511627776LL
 #ifdef _WIN32
 typedef HANDLE omg_proc_t;
 #else
@@ -10978,7 +12900,7 @@ static OmgGiven *omg_fds_option(Value v, int *count) {
     OmgDict *d = v.v.d;
     OmgGiven *out = (OmgGiven *)malloc(((size_t)d->used + 1) * sizeof(OmgGiven));
     omg_left_fds = out;
-    if (!out) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!out) omg_no_memory();
     int n = 0;
     for (int i = 0; i < d->used; i++) {
         OmgDictEntry *e = &d->entries[i];
@@ -10991,7 +12913,9 @@ static OmgGiven *omg_fds_option(Value v, int *count) {
             omg_panicf("TypeError", "%s: the values of fds are handles or none", omg_start_name);
         }
         out[n].number = number;
-        out[n].fd = e->val.tag == OMG_INT ? (int)omg_stream_get(e->val.v.i, -1, omg_start_name).fd : -1;
+        OmgTcpEntry *any = e->val.tag == OMG_INT ? omg_tcp_get(e->val.v.i) : NULL;     /* a listener too */
+        if (any) out[n].fd = (int)any->fd;
+        else out[n].fd = e->val.tag == OMG_INT ? (int)omg_stream_get(e->val.v.i, -1, omg_start_name).fd : -1;
         n++;
     }
     *count = n;
@@ -11049,7 +12973,7 @@ static void omg_user_option(OmgUser *u, OmgDict *d) {
     int n = groups ? groups->len : 0;
     for (int i = 0; i < n; i++) omg_id_number(groups->items[i]);
     omg_left_groups = u->groups = (uint32_t *)malloc(((size_t)n + 1) * sizeof(uint32_t));
-    if (!u->groups) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!u->groups) omg_no_memory();
     for (int i = 0; i < n; i++) u->groups[i] = omg_id_number(groups->items[i]);
     u->n = n;
     u->set = 1;
@@ -11095,7 +13019,7 @@ static void omg_env_swap(OmgDict *env, wchar_t **old, int back) {
             DWORD n = GetEnvironmentVariableW(name, NULL, 0);
             if (n > 0) {
                 old[i] = (wchar_t *)malloc(sizeof(wchar_t) * (n + 1));
-                if (!old[i]) { fprintf(stderr, "out of memory\n"); exit(1); }
+                if (!old[i]) omg_no_memory();
                 GetEnvironmentVariableW(name, old[i], n + 1);
             }
             wchar_t *val = e->val.tag == OMG_STR ? omg_os_wide(e->val.v.s->data) : NULL;
@@ -11245,6 +13169,40 @@ static int omg_become(const OmgUser *u) {
 #endif
 }
 
+/* Our environment with the changes in `env`, in one piece of memory. setenv() would change it for
+ * ourselves. */
+static char **omg_env_with(const OmgDict *env) {
+    extern char **environ;
+    size_t names = 1, bytes = 0, n = 0;
+    for (char **e = environ; e && *e; e++) names++;
+    for (int i = 0; i < env->used; i++) {
+        const OmgDictEntry *e = &env->entries[i];
+        if (!e->key || e->val.tag != OMG_STR) continue;
+        names++;
+        bytes += strlen(e->key) + strlen(e->val.v.s->data) + 2;
+    }
+    char **out = (char **)malloc(names * sizeof(char *) + bytes);
+    if (!out) omg_no_memory();
+    char *text = (char *)(out + names);
+    for (char **e = environ; e && *e; e++) {
+        size_t len = strcspn(*e, "=");
+        int changed = 0;
+        for (int i = 0; i < env->used && !changed; i++) {
+            const char *key = env->entries[i].key;
+            changed = key && strncmp(key, *e, len) == 0 && key[len] == 0;
+        }
+        if (!changed) out[n++] = *e;
+    }
+    for (int i = 0; i < env->used; i++) {
+        const OmgDictEntry *e = &env->entries[i];
+        if (!e->key || e->val.tag != OMG_STR) continue;
+        out[n++] = text;
+        text += sprintf(text, "%s=%s", e->key, e->val.v.s->data) + 1;
+    }
+    out[n] = NULL;
+    return out;
+}
+
 /* Wait until the child has become its program, which closes the pipe rd: 0.
  * Or until it has written there why it cannot: 1. Ctrl-Z halts a child that
  * has the terminal but is not the program yet: then nothing would ever
@@ -11275,15 +13233,15 @@ static int omg_start_wait(int rd, void *report, size_t size, pid_t child) {
 
 /* In the process that is to become the program: do what the options say, and
  * run it. Comes back only when something went wrong, with errno and what it
- * was about in `report`. */
-static void omg_start_program(char **argv, OmgIo *io, const OmgStartOptions *opt, int *report) {
+ * was about in `report`. A child that is `quick` borrows the memory of its parent. */
+static void omg_start_program(char **argv, OmgIo *io, const OmgStartOptions *opt, int quick, int *report) {
     const char *dir = opt->dir;
     const OmgUser *user = opt->user.set ? &opt->user : NULL;
-    OmgDict *env = opt->env;
     OmgGiven *fds = opt->fds;
     int nfds = opt->nfds;
     report[0] = report[1] = 0;
     omg_sig_release(opt->ignore, opt->group == 2);
+    if (quick) omg_quick_over();
     if (user) {
         /* The terminal belongs to who works at it. */
         if (opt->group == 2 && fchown(io[0].child, user->uid, (gid_t)-1) != 0) errno = 0;
@@ -11328,12 +13286,6 @@ static void omg_start_program(char **argv, OmgIo *io, const OmgStartOptions *opt
         if (fds[i].fd < 0) close(fds[i].number);
         else dup2(fds[i].fd, fds[i].number);
     }
-    for (int i = 0; env && i < env->used; i++) {
-        OmgDictEntry *e = &env->entries[i];
-        if (!e->key) continue;
-        if (e->val.tag == OMG_STR) setenv(e->key, e->val.v.s->data, 1);
-        else unsetenv(e->key);
-    }
     if (dir && chdir(dir) != 0) {
         report[0] = errno;
         report[1] = 1;
@@ -11348,20 +13300,14 @@ static void omg_start_program(char **argv, OmgIo *io, const OmgStartOptions *opt
  * session: nobody can go back to those. */
 static void omg_start_here(char **argv, OmgIo *io, const OmgStartOptions *opt, int top, int *report) {
     int n = 3 + opt->nfds, raw = omg_raw_on;
-    OmgDict *env = opt->env;
     int *kept = (int *)malloc((size_t)n * 2 * sizeof(int));
-    char **former = env ? (char **)calloc((size_t)env->used + 1, sizeof(char *)) : NULL;
     static struct sigaction signals[OMG_SIGNALS];
     struct termios settings;
-    if (!kept || (env && !former)) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!kept) omg_no_memory();
     for (int i = 0; i < n; i++) {
         int number = i < 3 ? i : opt->fds[i - 3].number;
         kept[2 * i + 1] = fcntl(number, F_GETFD);
         kept[2 * i] = fcntl(number, F_DUPFD_CLOEXEC, top + 1);
-    }
-    for (int i = 0; env && i < env->used; i++) {
-        const char *v = env->entries[i].key ? getenv(env->entries[i].key) : NULL;
-        if (v && !(former[i] = strdup(v))) { fprintf(stderr, "out of memory\n"); exit(1); }
     }
     int place = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     omg_sig_keep(signals);
@@ -11369,14 +13315,7 @@ static void omg_start_here(char **argv, OmgIo *io, const OmgStartOptions *opt, i
         tcgetattr(0, &settings);
         omg_raw_leave();
     }
-    omg_start_program(argv, io, opt, report);
-    for (int i = 0; env && i < env->used; i++) {
-        if (!env->entries[i].key) continue;
-        if (former[i]) setenv(env->entries[i].key, former[i], 1);
-        else unsetenv(env->entries[i].key);
-        free(former[i]);
-    }
-    free(former);
+    omg_start_program(argv, io, opt, 0, report);
     if (place >= 0) {
         if (fchdir(place) != 0) errno = 0;
         close(place);
@@ -11440,7 +13379,7 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
         }
     }
     char **argv = (char **)malloc(((size_t)l->len + 1) * sizeof(char *));
-    if (!argv) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!argv) omg_no_memory();
     for (int i = 0; i < l->len; i++) argv[i] = (char *)l->items[i].v.s->data;
     argv[l->len] = NULL;
     err->what = "cannot start"; err->name = argv[0];
@@ -11450,16 +13389,31 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
     int rd = omg_above(ends[0], 2), wr = omg_above(ends[1], top);
     int here[2] = {0, 0};
     pid_t child = -1;
-    if (opt->here) omg_start_here(argv, io, opt, top, here);
-    else child = fork();
+    /* One that gets the terminal can be halted before it is the program, and one that becomes
+     * another user opens files first: these have a copy of our memory. */
+    int quick = !user && opt->group != 2 && !opt->front;
+    extern char **environ;
+    char **usual = environ, **changed = env ? omg_env_with(env) : NULL;
+    if (changed) environ = changed;
+    if (opt->here) {
+        omg_start_here(argv, io, opt, top, here);
+    } else if (quick) {
+        omg_quick_begin();
+        child = OMG_VFORK();
+        if (child != 0) omg_quick_over();
+    } else {
+        child = fork();
+    }
     if (child == 0) {
         int report[2];
-        omg_start_program(argv, io, opt, report);
+        omg_start_program(argv, io, opt, quick, report);
         ssize_t w = write(wr, report, sizeof(report));
         (void)w;
         _exit(127);
     }
     int e = errno;
+    environ = usual;
+    free(changed);
     close(wr);
     free(argv);
     for (int i = 0; i < nfds; i++) if (fds[i].fd >= 0) close(fds[i].fd);
@@ -11917,26 +13871,55 @@ static Value omg_builtin_process_limit3(Value name, Value now, Value most) {
     return omg_limit(name, &now, &most);
 }
 
-static int omg_proc_get(Value h, const char *what) {
-    int64_t i = h.v.i - OMG_PROC_BASE - 1;
-    if (i < 0 || i >= OMG_MAX_PROCS || !omg_proc_table[i].used) {
-        omg_panicf("ValueError", "%s: no such process, or its exit code was already given", what);
-    }
-    return (int)i;
+static void omg_no_proc(const char *what) {
+    omg_panicf("ValueError", "%s: no such process, or its exit code was already given", what);
 }
 
-/* What happened to a process, with the number that comes with it: its exit
- * code, or a signal. */
-typedef enum { OMG_HAS_ENDED, OMG_WAS_KILLED, OMG_HAS_STOPPED, OMG_HAS_CONTINUED } OmgHappened;
+/* The process that such a number stands for: a handle, or what fork() returned. */
+static omg_proc_t omg_proc_get(int64_t h, const char *what) {
+    int64_t i = h - OMG_PROC_BASE - 1;
+    if (i >= 0 && i < OMG_MAX_PROCS && omg_proc_table[i].used) return omg_proc_table[i].p;
+#ifndef _WIN32
+    if (h > 0 && omg_kid(h)) return (pid_t)h;
+#endif
+    omg_no_proc(what);
+    return 0;
+}
 
-/* Wait for that, up to so many milliseconds (negative: without limit; 0
+static int omg_proc_is(int64_t h, omg_proc_t p) {
+#ifndef _WIN32
+    if (h <= OMG_PROC_BASE) return omg_kid(h) != NULL;
+#endif
+    return omg_proc_table[h - OMG_PROC_BASE - 1].used && omg_proc_table[h - OMG_PROC_BASE - 1].p == p;
+}
+
+static void omg_proc_over(int64_t h) {
+#ifndef _WIN32
+    if (h <= OMG_PROC_BASE) { omg_kid_forget(omg_kid(h)); return; }
+#endif
+    omg_proc_table[h - OMG_PROC_BASE - 1].used = 0;
+}
+
+/* Wait until something happened to it, up to so many milliseconds (negative: without limit; 0
  * only looks). With `all` also for a stop and what follows it. 0 when the
  * time is up. A process that is gone also leaves the table. */
-static int omg_proc_wait(int i, int64_t left, int all, OmgHappened *what, int64_t *number, const char *who) {
+static int omg_proc_wait(int64_t h, int64_t left, int all, OmgHappened *what, int64_t *number, const char *who) {
+    omg_proc_t p = omg_proc_get(h, who);
     fflush(stdout);
 #ifdef _WIN32
-    (void)all; (void)who;
-    HANDLE p = omg_proc_table[i].p;
+    (void)all;
+    if (omg_in_task()) {                /* a look now and then, and others go on */
+        int64_t end = left > 0 ? omg_ticks() + left : 0;
+        for (int nap = 1; WaitForSingleObject(p, 0) == WAIT_TIMEOUT;) {
+            if (left == 0) return 0;
+            if (left > 0 && nap > left) nap = (int)left;
+            if (omg_nap(nap) == OMG_STOPPED) omg_co_look();
+            if (!omg_proc_is(h, p)) omg_no_proc(who);
+            if (left > 0) left = end - omg_ticks();
+            if (left < 0 && end > 0) left = 0;
+            if (nap < 8) nap *= 2;
+        }
+    }
     DWORD r = WaitForSingleObject(p, left < 0 ? INFINITE : left > 0xFFFFFFFE ? 0xFFFFFFFE : (DWORD)left);
     if (r == WAIT_TIMEOUT) return 0;
     DWORD got = 0;
@@ -11948,27 +13931,36 @@ static int omg_proc_wait(int i, int64_t left, int all, OmgHappened *what, int64_
     int status = 0;
     /* By the clock: a nap can take much longer than it should. */
     int64_t until = left > 0 ? omg_ticks() + left : 0;
+    int task = omg_in_task();
     for (int nap = 1;;) {
-        pid_t r = waitpid(omg_proc_table[i].p, &status, (left >= 0 ? WNOHANG : 0) | (all ? WUNTRACED | WCONTINUED : 0));
-        if (r == omg_proc_table[i].p) break;
-        if (r < 0 && errno != EINTR) {
-            omg_proc_table[i].used = 0;
-            omg_fail("ProcessError", errno, "%s", who);
+        OmgKid *k = h <= OMG_PROC_BASE ? omg_kid(h) : NULL;
+        if (k && k->over) {             /* it was cleared away, also while this waited */
+            *what = k->what;
+            *number = k->number;
+            omg_kid_forget(k);
+            return 1;
         }
-        if (left < 0) continue;
+        pid_t r = waitpid(p, &status, (left >= 0 || task ? WNOHANG : 0) | (all ? WUNTRACED | WCONTINUED : 0));
+        if (r == p) break;
+        if (r < 0 && errno != EINTR) {
+            int e = errno;
+            omg_proc_over(h);
+            omg_fail("ProcessError", e, "%s", who);
+        }
+        if (left < 0 && !task) continue;
         if (left == 0) return 0;
-        if (nap > left) nap = (int)left;
-        omg_os_sleep_ms(nap);
-        left = until - omg_ticks();
-        if (left < 0) left = 0;
+        if (left > 0 && nap > left) nap = (int)left;
+        if (omg_nap(nap) == OMG_STOPPED) omg_co_look();
+        if (!omg_proc_is(h, p)) omg_no_proc(who);      /* another task was told */
+        if (left > 0) {
+            left = until - omg_ticks();
+            if (left < 0) left = 0;
+        }
         if (nap < 8) nap *= 2;
     }
-    if (WIFCONTINUED(status))     { *what = OMG_HAS_CONTINUED; *number = SIGCONT; }
-    else if (WIFSTOPPED(status))  { *what = OMG_HAS_STOPPED; *number = WSTOPSIG(status); }
-    else if (WIFSIGNALED(status)) { *what = OMG_WAS_KILLED; *number = WTERMSIG(status); }
-    else                          { *what = OMG_HAS_ENDED; *number = WEXITSTATUS(status); }
+    *what = omg_happened(status, number);
 #endif
-    if (*what <= OMG_WAS_KILLED) omg_proc_table[i].used = 0;
+    if (*what <= OMG_WAS_KILLED) omg_proc_over(h);
     return 1;
 }
 
@@ -11981,7 +13973,7 @@ static Value omg_builtin_process_wait(Value h, Value timeout) {
     }
     OmgHappened what;
     int64_t number;
-    if (!omg_proc_wait(omg_proc_get(h, "process_wait"), timeout.v.i, 0, &what, &number, "process_wait")) return omg_none();
+    if (!omg_proc_wait(h.v.i, timeout.v.i, 0, &what, &number, "process_wait")) return omg_none();
     return omg_int(what == OMG_WAS_KILLED ? 128 + number : number);
 }
 
@@ -11996,7 +13988,7 @@ static Value omg_builtin_process_event(Value h, Value timeout) {
     static const char *const names[4] = { "ended", "killed", "stopped", "continued" };
     OmgHappened what;
     int64_t number;
-    if (!omg_proc_wait(omg_proc_get(h, "process_event"), timeout.v.i, 1, &what, &number, "process_event")) return omg_none();
+    if (!omg_proc_wait(h.v.i, timeout.v.i, 1, &what, &number, "process_event")) return omg_none();
     Value out;
     out.tag = OMG_DICT;
     out.v.d = omg_dict_alloc();
@@ -12012,10 +14004,9 @@ static Value omg_builtin_process_event(Value h, Value timeout) {
  * the one it would have on Linux. */
 static Value omg_builtin_process_stop(Value h, Value force) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "process_stop() expects (process: int, force: bool)");
-    int i = omg_proc_get(h, "process_stop");
+    omg_proc_t p = omg_proc_get(h.v.i, "process_stop");
     int hard = omg_truthy(force);
 #ifdef _WIN32
-    HANDLE p = omg_proc_table[i].p;
     if (!TerminateProcess(p, hard ? 137 : 143)) {
         /* A process that has ended, or is just ending, says that access is
          * denied. This program started it, so that is all it can mean. */
@@ -12025,7 +14016,9 @@ static Value omg_builtin_process_stop(Value h, Value force) {
         }
     }
 #else
-    if (kill(omg_proc_table[i].p, hard ? SIGKILL : SIGTERM) != 0) {
+    OmgKid *k = h.v.i <= OMG_PROC_BASE ? omg_kid(h.v.i) : NULL;
+    if (k && k->over) return omg_none();        /* its id may be another's by now */
+    if (kill(p, hard ? SIGKILL : SIGTERM) != 0) {
         omg_fail("ProcessError", errno, "process_stop");
     }
 #endif
@@ -12155,14 +14148,17 @@ static Value omg_builtin_ffi_open(Value path) {
     }
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(path.v.s->data);
-    if (!w) omg_panic("SystemError.NotFound", "ffi_open: invalid UTF-8 path");
+    if (!w) omg_panic("SystemError", "ffi_open: invalid UTF-8 path");
     void *load[2] = {w, NULL};
     omg_on_first(omg_load, load);
     HMODULE h = (HMODULE)load[1];
     DWORD err = h ? 0 : GetLastError();
     free(w);
     if (!h) {
-        omg_fail_win("SystemError", err, "ffi_open: cannot load '%s'", path.v.s->data);
+        /* Not NotFound: a library that this one needs may be what is missing. */
+        char text[512];
+        omg_win_text(err, text, (int)sizeof(text));
+        omg_panicf("SystemError", "ffi_open: cannot load '%s': %s (os error %lu)", path.v.s->data, text, err);
     }
     return omg_int((int64_t)(uintptr_t)h);
 #else
@@ -13434,6 +15430,7 @@ typedef struct OmgCo {
     Value holds[OMG_CO_HOLDS];  /* its proc, its owner, and the value that goes in or out */
     OmgSpot spot;
     struct OmgCo *back;         /* who ran it */
+    uint32_t ran_file, ran_line;    /* and where */
     struct OmgCo *inner;        /* of a task that waits: the coroutine in it that does */
     struct OmgCo *outer;        /* of a task that runs: the one around it */
     struct OmgCo *next;         /* of those to give back */
@@ -13444,6 +15441,12 @@ typedef struct OmgCo {
     int state;
     int left;                   /* it stood still, and will never go on */
     int is_task;
+    /* What it waits for: the arrays of whoever waits, who stands still as long. */
+    omg_sock_t *socks;
+    const char *other, *want;
+    int waits;                  /* so many; 0 when it is not in the list of those that wait */
+    struct OmgCo *wait_next, *wait_before;
+    void *owns;                 /* memory of the builtin that waits, for when it never goes on */
     /* The variables of the runtime that belong to a stack, while another one runs. */
     Value *rows, *rows_end;
     OmgBlock *blocks;
@@ -13460,12 +15463,31 @@ static OmgCo omg_co_main;               /* the program itself */
 static OmgCo *omg_co_now = NULL;        /* the one that runs; NULL before the first co_make() */
 static OmgCo *omg_co_task = NULL;       /* the task that runs */
 
+/* The traceback of an error that ends the program while the coroutine c runs: who ran it,
+ * on the stack of its own where that one stands. */
+static void omg_trace_who_ran(const OmgCo *c) {
+    const OmgCo *back = c->back;
+    if (back->back) omg_trace_who_ran(back);
+    else if (back->frame_top > 0) omg_trace_line(back->frames[0].call_file_idx, back->frames[0].call_line, "<top-level>");
+    omg_trace_calls(back->frames, back->frame_top, back->frame_dropped, 1);
+    omg_trace_line(c->ran_file, c->ran_line, back->frame_top > 0 ? back->frames[back->frame_top - 1].name : "<top-level>");
+}
+
+static int omg_trace_outer(void) {
+    if (!omg_co_now || !omg_co_now->back) return 0;
+    omg_trace_who_ran(omg_co_now);
+    return 1;
+}
+
 /* --- stacks ---
  * Each is a piece of addresses that has memory where it was used: the rows, which grow
  * upwards, and behind them the stack, which grows down. Free ones are kept; the first word
  * has the next. On Windows the stack is that of a fiber, which goes on with the next
- * coroutine when it has ended one. */
-#define OMG_CO_STACK ((size_t)1 << 20)
+ * coroutine when it has ended one. Without -O a proc takes several times the stack:
+ * CFLAGS="-O0 -DOMG_CO_STACK=4194304" gives each more. */
+#ifndef OMG_CO_STACK
+#define OMG_CO_STACK ((size_t)1 << (sizeof(void *) == 8 ? 21 : 20))
+#endif
 #define OMG_CO_STACK_KEPT ((size_t)1 << 18)     /* at its end, for functions that do not look */
 #define OMG_CO_WARM ((size_t)1 << 15)
 static char *omg_stacks = NULL;
@@ -13509,8 +15531,7 @@ static void omg_stack_new(OmgCo *c) {
         low = (char *)VirtualAlloc(NULL, omg_co_rows(), MEM_RESERVE, PAGE_READWRITE);
         LPVOID fiber = CreateFiberEx(0, OMG_CO_STACK, FIBER_FLAG_FLOAT_SWITCH, omg_co_fiber, NULL);
         if (!low || !fiber || !VirtualAlloc(low, ready, MEM_COMMIT, PAGE_READWRITE)) {
-            fprintf(stderr, "out of memory\n");
-            exit(1);
+            omg_no_memory();
         }
         ((LPVOID *)low)[1] = fiber;
         ((Value **)low)[2] = (Value *)(low + ready) - omg_rows_spare;
@@ -13549,9 +15570,13 @@ static void omg_stack_new(OmgCo *c) {
         flags |= MAP_NORESERVE;
 #endif
         char *p = (char *)mmap(NULL, size * n, PROT_READ | PROT_WRITE, flags, -1, 0);
-        if (p == (char *)MAP_FAILED) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (p == (char *)MAP_FAILED) omg_no_memory();
 #ifdef MADV_NOHUGEPAGE
         madvise(p, size * n, MADV_NOHUGEPAGE);  /* the first word would cost 2 MiB */
+#endif
+#if defined(OMG_ASAN) && defined(__linux__)
+        /* What only a coroutine holds that stands still at the end is no leak. */
+        __lsan_register_root_region(p, size * n);
 #endif
         while (n-- > 0) {
             *(char **)(p + n * size) = omg_stacks;
@@ -13731,7 +15756,7 @@ static Value omg_co_make(Value work, Value owner, int is_task) {
     }
     OMG_MAY_SEARCH();
     OmgCo *c = (OmgCo *)calloc(1, sizeof(OmgCo));
-    if (!c) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!c) omg_no_memory();
     omg_inc(work);
     omg_inc(owner);
     c->holds[OMG_CO_WORK] = work;
@@ -13755,6 +15780,8 @@ static OmgCo *omg_co_of(Value v, const char *what) {
     return (OmgCo *)v.v.c->captured;
 }
 
+static OmgClosure *omg_co_copied;    /* after fork(), in the copy, the task that called it */
+
 /* Go on with it, with a value for the co_rest() at which it stands or an error to be
  * raised there; both are given away. True when it stands still once more, false when it
  * has ended. */
@@ -13769,7 +15796,7 @@ static Value omg_co_run(OmgCo *c, Value value, OmgStr *fail) {
         omg_stack_new(c);
         c->frame_max = 16;
         c->frames = (OmgFrame *)malloc((size_t)c->frame_max * sizeof(OmgFrame));
-        if (!c->frames) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!c->frames) omg_no_memory();
     }
     Value shell;
     shell.tag = OMG_CLOSURE;
@@ -13779,6 +15806,8 @@ static Value omg_co_run(OmgCo *c, Value value, OmgStr *fail) {
     c->fail = fail;
     c->state = OMG_CO_RUNS;
     c->back = omg_co_now;
+    c->ran_file = omg_current_file_idx;
+    c->ran_line = omg_current_line;
     OmgCo *to = c;
     if (c->is_task) {
         c->outer = omg_co_task;
@@ -13792,6 +15821,10 @@ static Value omg_co_run(OmgCo *c, Value value, OmgStr *fail) {
     int more = c->state == OMG_CO_RESTS;
     if (!more) omg_stack_free(c);
     omg_dec(shell);
+    if (omg_co_copied == shell.v.c) {
+        omg_co_copied = NULL;
+        return omg_int(more);
+    }
     return omg_bool(more);
 }
 
@@ -13809,12 +15842,18 @@ static Value omg_builtin_co_fail(Value of, Value text) {
     return omg_co_run(c, omg_none(), text.v.s);
 }
 
-static Value omg_builtin_co_value(Value of) {
+static Value omg_builtin_co_value_2(Value of, Value more) {
     OmgCo *c = omg_co_of(of, "co_value");
     Value v = c->holds[OMG_CO_VALUE];
     if (c->state == OMG_CO_RUNS) omg_panic("RuntimeError", "this coroutine runs, and has no value yet");
+    if (more.tag != OMG_STR && more.tag != OMG_NONE) omg_panic("TypeError", "co_value() expects a string");
     omg_inc(v);
     if (c->state == OMG_CO_FAILED) {
+        if (more.tag == OMG_STR) {
+            Value whole = omg_str_concat(v, more);
+            omg_dec(v);
+            v = whole;
+        }
         if (c->trail.tag == OMG_BYTES) {
             omg_builtin_error_trail_back(v, c->trail);
             omg_again = OMG_AGAIN_HERE;
@@ -13823,6 +15862,7 @@ static Value omg_builtin_co_value(Value of) {
     }
     return v;
 }
+static Value omg_builtin_co_value_1(Value of) { return omg_builtin_co_value_2(of, omg_none()); }
 
 /* After standing still: the error that is to be raised here, or the value that co_run()
  * was given. Whoever waited takes over its count. */
@@ -13850,14 +15890,14 @@ static Value omg_builtin_co_rest(Value value) {
     return omg_co_back(c);
 }
 
-/* Can the task that runs be left standing here? */
-static void omg_co_check(void) {
+/* Can the task that runs not be left standing here? */
+static int omg_co_held_here(void) {
     int held = omg_co_held;
     for (OmgCo *c = omg_co_now; !held && c != omg_co_task;) {
         c = c->back;
         held = c->held;
     }
-    if (held) omg_panic("RuntimeError", OMG_CO_HELD_TEXT);
+    return held;
 }
 
 /* The task stands still. `until` is for whoever runs it. */
@@ -13873,9 +15913,175 @@ static OmgCo *omg_co_pause(Value until) {
 
 static Value omg_builtin_co_wait(Value until) {
     if (!omg_co_task) omg_panic("RuntimeError", "co_wait() outside of a task");
-    omg_co_check();
+    if (omg_co_held_here()) omg_panic("RuntimeError", OMG_CO_HELD_TEXT);
     omg_inc(until);
     return omg_co_back(omg_co_pause(until));
+}
+
+/* --- waiting for the system ---
+ * All tasks that wait for files are in one list, and co_ready() asks the system about all
+ * of them. */
+static OmgCo *omg_waiting = NULL, *omg_waiting_last = NULL;
+static int omg_waiting_n = 0;           /* so many things */
+static Value omg_co_can_go = { 0 };     /* the owners of those that can go on, a list, or no list */
+
+static int omg_in_task(void) { return omg_co_task != NULL; }
+static void omg_co_owns(void *memory) { if (omg_co_task) omg_co_task->owns = memory; }
+
+static void omg_co_look(void) {
+    OmgCo *c = omg_co_task;
+    if (!c || !c->fail) return;
+    OmgStr *text = c->fail;
+    c->fail = NULL;
+    omg_throw(text);
+}
+
+static void omg_co_waits_over(OmgCo *c) {
+    if (c->wait_before) c->wait_before->wait_next = c->wait_next; else omg_waiting = c->wait_next;
+    if (c->wait_next) c->wait_next->wait_before = c->wait_before; else omg_waiting_last = c->wait_before;
+    omg_waiting_n -= c->waits;
+    c->waits = 0;
+    Value shell;
+    shell.tag = OMG_CLOSURE;
+    shell.v.c = c->shell;
+    omg_dec(shell);
+}
+
+/* Stand still until one of these can be read or written, or until a moment (below 0: for ever). */
+static int omg_co_stands(omg_sock_t *socks, const char *other, const char *want, int n, int64_t until) {
+    OmgCo *c = omg_co_task;
+    if (omg_co_held_here()) {
+        Value text = omg_str("RuntimeError: " OMG_CO_HELD_TEXT);
+        c->fail = text.v.s;
+        return OMG_STOPPED;
+    }
+    if (n > 0) {
+        c->socks = socks;
+        c->other = other;
+        c->want = want;
+        c->waits = n;
+        c->wait_next = NULL;
+        c->wait_before = omg_waiting_last;
+        if (omg_waiting_last) omg_waiting_last->wait_next = c; else omg_waiting = c;
+        omg_waiting_last = c;
+        omg_waiting_n += n;
+        Value shell;
+        shell.tag = OMG_CLOSURE;
+        shell.v.c = c->shell;
+        omg_inc(shell);                 /* who waits is in use */
+    }
+    omg_co_pause(omg_int(until));
+    if (c->waits) omg_co_waits_over(c);
+    omg_assign(&c->holds[OMG_CO_VALUE], omg_none());
+    return c->fail ? OMG_STOPPED : 0;
+}
+
+/* omg_wait_many() in a task. */
+static int omg_co_awaits(omg_sock_t *socks, const char *other, const char *want, char *ready, int n, int64_t ms) {
+    int r = n > 0 ? omg_poll_many(socks, other, want, ready, n, 0, 0) : 0;
+    if (r != 0 || ms == 0) return r;
+    int64_t until = ms < 0 ? -1 : omg_ticks() + ms;
+    for (;;) {
+        if (omg_co_stands(socks, other, want, n, until) == OMG_STOPPED) return OMG_STOPPED;
+        if (n > 0) r = omg_poll_many(socks, other, want, ready, n, 0, 0);
+        if (r != 0 || (until >= 0 && omg_ticks() >= until)) return r;
+    }
+}
+
+/* Task c can go on. */
+static void omg_co_can(OmgCo *c) {
+    if (omg_co_can_go.tag != OMG_LIST) omg_co_can_go = omg_list_new();
+    omg_inc(c->holds[OMG_CO_OWNER]);
+    omg_list_push(omg_co_can_go.v.l, c->holds[OMG_CO_OWNER]);
+    omg_co_waits_over(c);
+}
+
+/* This one is closed now. Its number can be that of another file soon, and who waits for it
+ * goes on and finds out. */
+static void omg_co_closed(omg_sock_t fd, int other) {
+    for (OmgCo *c = omg_waiting, *next; c; c = next) {
+        int lost = 0;
+        next = c->wait_next;
+        for (int i = 0; i < c->waits; i++) {
+            if (c->socks[i] != fd || c->other[i] != other) continue;
+            c->socks[i] = OMG_SOCK_NONE;
+            lost = 1;
+        }
+        if (lost) omg_co_can(c);
+    }
+}
+
+/* fork() was called in a task, and this is the copy. Nobody else goes on in it, and nobody waits
+ * for them. The task stands still at once, and
+ * co_run() gives 1 instead of true, which tells whoever runs the tasks before the copy does
+ * anything. (On top of a call of C it cannot; then that is so the next time.) */
+static void omg_co_forked(void) {
+    while (omg_waiting) omg_co_waits_over(omg_waiting);
+    omg_dec(omg_co_can_go);
+    omg_co_can_go = omg_none();
+    if (!omg_co_task) return;
+    omg_co_copied = omg_co_task->shell;
+    if (!omg_co_held_here()) omg_dec(omg_co_back(omg_co_pause(omg_int(0))));
+}
+
+/* In a task others go on while it sleeps. */
+static int omg_co_sleeps(int64_t ms) {
+    if (!omg_co_task) return 0;
+    omg_dec(omg_builtin_co_wait(omg_int(omg_builtin_clock_ms().v.i + ms)));
+    return 1;
+}
+
+/* co_ready(ms): waits up to so many milliseconds (below 0: for ever) for what tasks wait
+ * for, and gives the owners of those that can go on; none when nobody waits for anything
+ * and that would be for ever. */
+static Value omg_builtin_co_ready(Value ms) {
+    if (ms.tag != OMG_INT) omg_panic("TypeError", "co_ready() expects milliseconds");
+    if (omg_co_task) omg_panic("RuntimeError", "co_ready() in a task");
+    if (!omg_waiting && omg_co_can_go.tag != OMG_LIST) {
+        if (ms.v.i < 0) return omg_none();
+        fflush(stdout);
+        if (ms.v.i > 0) omg_os_sleep_ms(ms.v.i);
+        return omg_list_new();
+    }
+    if (omg_waiting) {
+        static omg_sock_t *socks = NULL;
+        static char *other, *want, *ready;
+        static int room = 0;
+        int n = 0;
+        if (omg_waiting_n > room) {
+            room = omg_waiting_n * 2 + 64;
+            free(socks);
+            socks = (omg_sock_t *)malloc((size_t)room * (sizeof(omg_sock_t) + 3));
+            if (!socks) omg_no_memory();
+            other = (char *)(socks + room);
+            want = other + room;
+            ready = want + room;
+        }
+        for (OmgCo *c = omg_waiting; c; c = c->wait_next) {
+            memcpy(socks + n, c->socks, (size_t)c->waits * sizeof(omg_sock_t));
+            memcpy(other + n, c->other, (size_t)c->waits);
+            memcpy(want + n, c->want, (size_t)c->waits);
+            n += c->waits;
+        }
+        int wait = omg_co_can_go.tag != OMG_LIST && ms.v.i != 0;
+        if (wait) fflush(stdout);
+        if (omg_poll_many(socks, other, want, ready, n, wait ? ms.v.i : 0, 0) < 0) {
+            /* Each finds out for itself what is wrong. */
+            if (wait) omg_os_sleep_ms(1);
+            memset(ready, 1, (size_t)n);
+        }
+        n = 0;
+        for (OmgCo *c = omg_waiting, *next; c; c = next) {
+            int some = 0;
+            next = c->wait_next;
+            for (int i = 0; i < c->waits; i++) some |= ready[n + i];
+            n += c->waits;
+            if (some) omg_co_can(c);
+        }
+    }
+    Value out = omg_co_can_go.tag == OMG_LIST ? omg_co_can_go : omg_list_new();
+    omg_co_can_go = omg_none();
+    return out;
 }
 
 /* --- nobody holds it any more --- */
@@ -13915,6 +16121,7 @@ static void omg_co_gone(OmgCo *c) {
             omg_co_let_go(c);
         }
         omg_dec(c->trail);
+        free(c->owns);
         free(c);
         c = waiting;
         if (!c) break;
@@ -13940,9 +16147,11 @@ static Value omg_co_none(const char *what) { omg_panicf("TypeError", "%s() expec
 static Value omg_builtin_co_run_1(Value c) { (void)c; return omg_co_none("co_run"); }
 static Value omg_builtin_co_run_2(Value c, Value v) { (void)c; (void)v; return omg_co_none("co_run"); }
 static Value omg_builtin_co_fail(Value c, Value t) { (void)c; (void)t; return omg_co_none("co_fail"); }
-static Value omg_builtin_co_value(Value c) { (void)c; return omg_co_none("co_value"); }
+static Value omg_builtin_co_value_1(Value c) { (void)c; return omg_co_none("co_value"); }
+static Value omg_builtin_co_value_2(Value c, Value v) { (void)c; (void)v; return omg_co_none("co_value"); }
 static Value omg_builtin_co_rest(Value v) { (void)v; omg_panic("RuntimeError", "co_rest() outside of a coroutine"); }
 static Value omg_builtin_co_wait(Value v) { (void)v; omg_panic("RuntimeError", "co_wait() outside of a task"); }
+static Value omg_builtin_co_ready(Value v) { (void)v; omg_panic("RuntimeError", "co_ready() without tasks"); }
 #endif
 
 /* === Reflective dispatch ================================================== */
@@ -13966,9 +16175,10 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "bytes_shared") == 0) return omg_builtin_bytes_shared(a[0]);
         if (strcmp(n, "co_make") == 0) return omg_builtin_co_make_1(a[0]);
         if (strcmp(n, "co_run") == 0) return omg_builtin_co_run_1(a[0]);
-        if (strcmp(n, "co_value") == 0) return omg_builtin_co_value(a[0]);
+        if (strcmp(n, "co_value") == 0) return omg_builtin_co_value_1(a[0]);
         if (strcmp(n, "co_rest") == 0) return omg_builtin_co_rest(a[0]);
         if (strcmp(n, "co_wait") == 0) return omg_builtin_co_wait(a[0]);
+        if (strcmp(n, "co_ready") == 0) return omg_builtin_co_ready(a[0]);
         if (strcmp(n, "shared_make") == 0) return omg_builtin_shared_make(a[0]);
         if (strcmp(n, "shared_open") == 0) return omg_builtin_shared_open(a[0]);
         if (strcmp(n, "shared_remove") == 0) return omg_builtin_shared_remove(a[0]);
@@ -14021,9 +16231,11 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "window_poll") == 0)     return omg_builtin_window_poll(a[0]);
         if (strcmp(n, "window_close") == 0)    return omg_builtin_window_close(a[0]);
         if (strcmp(n, "clipboard_get") == 0)   return omg_builtin_clipboard_get(a[0]);
+        if (strcmp(n, "fork") == 0)            return omg_builtin_fork1(a[0]);
         if (strcmp(n, "random_bytes") == 0)    return omg_builtin_random_bytes(a[0]);
         if (strcmp(n, "type_of") == 0)         return omg_builtin_type_of(a[0]);
         if (strcmp(n, "method_self") == 0)     return omg_builtin_method_self(a[0]);
+        if (strcmp(n, "at_no_memory") == 0)     return omg_builtin_at_no_memory(a[0]);
         if (strcmp(n, "audio_played") == 0)    return omg_builtin_audio_played(a[0]);
         if (strcmp(n, "audio_close") == 0)     return omg_builtin_audio_close(a[0]);
         if (strcmp(n, "file_size") == 0)       return omg_builtin_file_size(a[0]);
@@ -14055,6 +16267,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "signals_seen") == 0)      return omg_builtin_signals_seen();
         if (strcmp(n, "terminal_group") == 0)    return omg_builtin_terminal_group();
         if (strcmp(n, "user_ids") == 0)          return omg_builtin_user_ids();
+        if (strcmp(n, "system_authorities") == 0) return omg_builtin_system_authorities();
         if (strcmp(n, "stdin_readline") == 0)    return omg_builtin_stdin_readline();
         if (strcmp(n, "stdin_read") == 0)        return omg_builtin_stdin_read();
         if (strcmp(n, "stdin_read_bytes") == 0)  return omg_builtin_stdin_read_bytes();
@@ -14145,9 +16358,11 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "ffi_callback") == 0)  return omg_builtin_ffi_callback(a[0], a[1]);
         if (strcmp(n, "co_make") == 0) return omg_builtin_co_make_2(a[0], a[1]);
         if (strcmp(n, "co_run") == 0) return omg_builtin_co_run_2(a[0], a[1]);
+        if (strcmp(n, "co_value") == 0) return omg_builtin_co_value_2(a[0], a[1]);
         if (strcmp(n, "co_fail") == 0) return omg_builtin_co_fail(a[0], a[1]);
     }
     if (argc == 3) {
+        if (strcmp(n, "_omg_fits") == 0) return omg_builtin_omg_fits(a[0], a[1], a[2]);
         if (strcmp(n, "pty_resize") == 0) return omg_builtin_pty_resize(a[0], a[1], a[2]);
         if (strcmp(n, "tcp_write") == 0)  return omg_builtin_tcp_write3(a[0], a[1], a[2]);
         if (strcmp(n, "tcp_connect") == 0) return omg_builtin_tcp_connect3(a[0], a[1], a[2]);
@@ -14171,6 +16386,8 @@ static Value omg_call_builtin(Value name, Value args) {
     }
     if (argc == 5) {
         if (strcmp(n, "bytes_copy") == 0) return omg_builtin_bytes_copy(a[0], a[1], a[2], a[3], a[4]);
+        if (strcmp(n, "_omg_digest") == 0) return omg_builtin_digest(a[0], a[1], a[2], a[3], a[4]);
+        if (strcmp(n, "_omg_cipher") == 0) return omg_builtin_cipher(a[0], a[1], a[2], a[3], a[4]);
     }
     omg_panicf("TypeError", "there is no builtin %s that takes %d argument(s)", n, argc);
     return omg_none(); /* unreachable */

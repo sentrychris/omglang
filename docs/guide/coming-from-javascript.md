@@ -35,6 +35,7 @@ Take Five: 5.4
 | `while (c) { }` | `loop c { }` |
 | `for (let i = 0; i < 5; i++) { }` | `for i in 0..5 { }` |
 | `for (const x of xs) { }` | `for x in xs { }` |
+| `function* f() { yield 1 }`, `g.next().value` | `proc f() { yield 1 }`, `g.next()`, which is `none` at the end |
 | `for (const [k, v] of Object.entries(o)) { }` | `for k, v in o { }` |
 | `switch (x) { case 1: ...; break; default: ... }` | `match x { case 1 { ... } else { ... } }` |
 | `!a`, `a && b`, `a \|\| b` | `not a`, `a and b`, `a or b` |
@@ -43,10 +44,12 @@ Take Five: 5.4
 | `` `Hi ${name}` `` | `f"Hi {name}"` |
 | `'text'` | `"text"` |
 | `console.log(x)` | `emit x` |
+| `console.error(x)` | `cli.warn(text)`, of `std/cli` |
 | `null`, `undefined` | `none` |
 | `const [a, b] = pair` | `alloc [a, b] := pair` |
 | `[...a, ...b]`, `{...a, x: 1}` | `[*a, *b]`, `{**a, x: 1}` |
 | `{name, age}` | `{name: name, age: age}` |
+| `{[key]: 1}` | `{[key]: 1}` |
 | `throw new Error("no")` | `raise("no")`, or `raise("ValueError", "no")` |
 | `try { } catch (e) { } finally { }` | `try { } except e { } finally { }` |
 | `import * as util from "./util.js"` | `import "util.omg" as util` |
@@ -81,6 +84,8 @@ Only dicts, objects and modules have something behind a dot:
 | `parseInt(t)` | `int(t)`, or `str.to_int(t)`, which gives `none` for what is no number |
 | `x.toFixed(2)` | `f"{x:.2}"` |
 | `setTimeout(f, 100)` | `sleep_ms(100)`, and go on |
+| `await (await fetch(url)).json()` | `fetch.get(url).json()`, of [`std/fetch`](10-from-the-web.md) |
+| `await Promise.all(xs.map(f))` | `tasks.map(xs, f)`, of [`std/tasks`](10-from-the-web.md#many-at-once) |
 
 `str`, `list`, `set`, `json` and `time` are modules: `import "std/str" as str`. If you forget and
 write `s.toUpperCase()`, the message says how it is written here.
@@ -102,23 +107,27 @@ emit [3, 20, 100] == [100, 20, 3]       # false
   not `undefined`, and `xs[9]` in a short list is an IndexError. `o.nam ?? "nobody"` and
   `xs[9] ?? 0` take the other value then; only the last step may be missing, as if it were
   `o?.nam`.
+- In place of a last parameter with options there are arguments with names: `resize(photo, sharp: false)` for
+  `proc resize(photo, width := 800, sharp := true)`. A misspelt one is an error.
 - **`==` compares what is inside**, for lists and dicts too, and never turns a text into a
-  number: `1 == "1"` is false.
+  number: `1 == "1"` is false. No operator does: `"6" / 2` is a TypeError, `int("6") / 2` is 3.0.
 - `and` and `or` give `true` or `false`, not one of the values. For a default there is `??`.
 - `[]` and `{}` count as false, like `0`, `""` and `none`.
 - Whole numbers and those with a fraction are two kinds. Whole ones are exact up to 64 bits.
 - Sorting sorts numbers as numbers.
 - **Nothing is asynchronous.** A proc that reads a file or fetches a page returns when it is
-  done, and the next line has the result. No `await`, no callbacks.
+  done, and the next line has the result. No `await`, no callbacks. What should wait beside each
+  other goes into [tasks](10-from-the-web.md#many-at-once).
 - A line ends a statement, unless it ends with an operator or a parenthesis is open.
 
 ## And what is better
 
 - `omg --build program.omg program` makes one file that runs without Node, on a computer that
   has nothing of it.
-- A misspelt name is an error before the program begins. `omg --check` finds wrong calls and
-  fields that are not there in the whole program, and types may be written where you want them.
-- One program is everything: `--fmt` is prettier, `--test` a test runner, `--profile` a
+- A misspelt name, or a call with a wrong number of values, is an error before the program begins. `omg --check`
+  finds fields that are not there and wrong kinds of values in the whole program, and types may be written where
+  you want them. They are tested when the program runs, too.
+- One program is everything: `--fmt` is what gofmt is for Go, `--test` a test runner, `--profile` a
   profiler, [`omg-pkg`](../13-packages.md) is npm.
 - `omg --emit-js program.omg program.js` turns your program into JavaScript when you need it in
   a page.

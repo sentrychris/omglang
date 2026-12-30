@@ -664,6 +664,15 @@ function omg_float_text(v) {
     return v.toExponential().replace(/e([+-])(\d)$/, 'e$10$2');
 }
 
+// What a List or Dict holds, as it is written in a program (ADR 103).
+const OMG_ESCAPED = { '"': '\\"', '\\': '\\\\', '\n': '\\n', '\t': '\\t', '\r': '\\r' };
+function omg_quoted(s) {
+    return '"' + s.replace(/["\\\x00-\x1f\x7f]/g, (c) => OMG_ESCAPED[c] || '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0')) + '"';
+}
+function omg_inside(v, seen) {
+    return v === null ? 'none' : typeof v === 'string' ? omg_quoted(v) : omg_to_string(v, seen);
+}
+
 // Mirrors omg_rt.h's omg_value_to_cstr / omg_print_value. Used by
 // `emit` and by string concatenation when one side is non-string.
 function omg_to_string(v, seen) {
@@ -679,7 +688,7 @@ function omg_to_string(v, seen) {
         if (seen === undefined) seen = new Set();
         if (seen.has(v)) return '[...]';
         seen.add(v);
-        const out = '[' + v.map((x) => omg_to_string(x, seen)).join(', ') + ']';
+        const out = '[' + v.map((x) => omg_inside(x, seen)).join(', ') + ']';
         seen.delete(v);
         return out;
     }
@@ -694,7 +703,7 @@ function omg_to_string(v, seen) {
         if (seen.has(v)) return before + '{...}';
         seen.add(v);
         const parts = [];
-        for (const [k, val] of v) if (!named || k !== '__class__') parts.push(k + ': ' + omg_to_string(val, seen));
+        for (const [k, val] of v) if (!named || k !== '__class__') parts.push((/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? k : omg_quoted(k)) + ': ' + omg_inside(val, seen));
         seen.delete(v);
         return before + '{' + parts.join(', ') + '}';
     }
@@ -976,7 +985,9 @@ function omg_compare(x, y) {
     const a = x instanceof OmgFloat ? x.v : x;
     const b = y instanceof OmgFloat ? y.v : y;
     if (omg_is_int(a) && omg_is_int(b)) return a < b ? -1 : a > b ? 1 : a == b ? 0 : NaN;
-    omg_panic('TypeError', _omg_a_kind(x) + ' and ' + _omg_a_kind(y) + ' have no order');
+    // `a < b < c` compares what `a < b` gives with `c`.
+    const chain = typeof x === 'boolean' && omg_is_int(b) ? ': a < b < c is written a < b and b < c' : '';
+    omg_panic('TypeError', _omg_a_kind(x) + ' and ' + _omg_a_kind(y) + ' have no order' + chain);
 }
 
 function omg_lt(a, b) {
@@ -1399,10 +1410,10 @@ function omg_attr(base, name) {
 // there is `__static_types__`. __omg_gives of a class is the first of them. __omg_frozen of a
 // dict is `true`, or the one that whatever is stored into it has to fit.
 
-// Is `up` the class c, or one below it?
+// Is `up` the class c, or one below it? The class itself counts, not a copy of it.
 function _omg_is_below(up, c) {
     for (let steps = 0; up instanceof Map && steps < 100000; up = up.get('__parent__'), steps++) {
-        if (up === c || up.has('__id__') && up.get('__id__') === c.get('__id__')) return true;
+        if (up === c) return true;
     }
     return false;
 }
@@ -1414,10 +1425,30 @@ function _omg_fits(v, kinds, classes) {
     if (v instanceof OmgBytes) return (kinds & 256) !== 0;
     if (!(v instanceof Map)) return false;
     if (kinds & 512 && (omg_has_key(v, '__call__') || v.has('__omg_class__'))) return true;
+    // Classes, and for an interface a list with the names that it asks for.
     for (const c of classes) {
-        if (c instanceof Map && _omg_is_below(v.get('__class__'), c)) return true;
+        if (c instanceof Map ? _omg_is_below(v.get('__class__'), c) : Array.isArray(c) && c.every(name => omg_has_key(v, name))) return true;
     }
     return false;
+}
+
+// What stands where a class has to: false, or an error if it is none.
+function _omg_need_class(c) {
+    if (!(c instanceof Map) || c.get('__omg_class__') !== true) omg_panic('TypeError', 'is operator right-hand side must be a class');
+    return false;
+}
+
+// Is v of a type? `classes` is a class, a list, or none. With 1024 in `kinds` this is
+// `v is classes`, which needs a class there whatever v is.
+function omg__omg_fits(v, kinds, classes) {
+    if (Array.isArray(classes)) {
+        if (_omg_fits(v, kinds, classes)) return true;
+        if (v instanceof Map) for (const c of classes) if (!Array.isArray(c)) _omg_need_class(c);
+        return false;
+    }
+    if (!(kinds & 1024) && _omg_fits(v, kinds, [])) return true;
+    if (classes instanceof Map && v instanceof Map && _omg_is_below(v.get('__class__'), classes)) return true;
+    return kinds & 1024 || classes !== null ? _omg_need_class(classes) : false;
 }
 
 // The text of what this value does not fit, or null.
@@ -1489,7 +1520,7 @@ function _omg_marks(d, name, v) {
         if (tests !== undefined) {
             // A class that is an object of such a class as well.
             const both = new Map(tests);
-            for (const [k, more] of own) both.set(k, both.has(k) ? both.get(k).concat(more) : more);
+            for (const [k, more] of own) if (Array.isArray(more)) both.set(k, Array.isArray(both.get(k)) ? both.get(k).concat(more) : more);
             tests = both;
         } else tests = own;
     }
@@ -2144,6 +2175,51 @@ function _omg_remove(path, what, argc, remove) {
     return null;
 }
 
+// What is at a path: "dir", "other" (a link too), or "" for nothing.
+function _omg_there(path) {
+    try { return _omg_fs.lstatSync(path).isDirectory() ? 'dir' : 'other'; }
+    catch (e) { return ''; }
+}
+
+// Why nothing could be made at `path`. Windows says no more than that
+// something is wrong when it is a place below a file: that is not there.
+function _omg_place_why(path, e) {
+    if (!_omg_on_windows || e.code !== 'EINVAL') return e;
+    const folder = path.replace(/[^\/\\]*$/, '').slice(0, -1);
+    return folder && _omg_there(folder) !== 'dir' ? _omg_no('ENOENT', 'no such file or directory') : e;
+}
+
+// What has the new name already is replaced, as on other systems: a file by
+// a file and an empty folder by a folder. Windows would also put a folder
+// where a file is, and no folder where another is.
+function _omg_windows_rename(was, path) {
+    const what = _omg_there(was);
+    if (what === 'dir' && _omg_there(path) === 'other') throw _omg_no('ENOTDIR', 'not a directory');
+    try { _omg_fs.renameSync(was, path); }
+    catch (e) {
+        const there = _omg_there(path);
+        if (!what || !['EPERM', 'EACCES', 'EEXIST'].includes(e.code) || !there) throw e;
+        if (there !== 'dir') return _omg_windows_replace(was, path, e);
+        if (what !== 'dir') throw _omg_no('EISDIR', 'is a directory');
+        _omg_fs.rmdirSync(path);
+        _omg_fs.renameSync(was, path);
+    }
+}
+
+// Put a file where there is one that somebody has open, or that may not be
+// written. Windows can do that at once, but Node cannot ask for it: so the
+// old file gets another name first, and has it back when that was in vain.
+function _omg_windows_replace(was, path, why) {
+    const aside = path + '.' + process.pid + '-' + Date.now() + '.old';
+    try { _omg_fs.renameSync(path, aside); } catch (e) { throw why; }
+    try { _omg_fs.renameSync(was, path); }
+    catch (e) {
+        _omg_fs.renameSync(aside, path);
+        throw why;
+    }
+    _omg_fs.unlinkSync(aside);
+}
+
 function omg_file_rename(old_path, new_path) {
     if (arguments.length !== 2) {
         omg_panic('TypeError', 'file_rename() expects 2 arguments');
@@ -2156,8 +2232,8 @@ function omg_file_rename(old_path, new_path) {
     if (typeof _omg_fs === 'undefined' || !_omg_fs || typeof _omg_fs.renameSync !== 'function') {
         omg_panic('FileError.Unsupported', 'file_rename() requires file I/O (node-only)');
     }
-    try { _omg_fs.renameSync(old_path, new_path); }
-    catch (e) { _omg_refused('FileError', "cannot rename '" + old_path + "'", e); }
+    try { (_omg_on_windows ? _omg_windows_rename : _omg_fs.renameSync)(old_path, new_path); }
+    catch (e) { _omg_refused('FileError', "cannot rename '" + old_path + "' to '" + new_path + "'", _omg_place_why(new_path, e)); }
     return null;
 }
 
@@ -2202,7 +2278,13 @@ function omg_file_open(path, mode, allowed) {
             if (there && mode.startsWith('x')) throw _omg_no('EEXIST', 'it is there already');
             if (there && p.held && there.isSymbolicLink()) throw _omg_no('ELOOP', 'it is a link');
         }
-        made = _omg_fs.openSync(path, how | (p.held ? c.O_NOFOLLOW | 0 : 0), perms);
+        try { made = _omg_fs.openSync(path, how | (p.held ? c.O_NOFOLLOW | 0 : 0), perms); }
+        catch (e) {
+            // A hidden file of Windows cannot be made again, only be emptied.
+            if (!_omg_on_windows || e.code !== 'EPERM' || !(how & c.O_TRUNC) || _omg_there(path) !== 'other') throw e;
+            made = _omg_fs.openSync(path, how & ~(c.O_CREAT | c.O_TRUNC));
+            _omg_fs.ftruncateSync(made, 0);
+        }
         st = _omg_fs.fstatSync(made);
         if (st.isDirectory()) {
             _omg_fs.closeSync(made);
@@ -2435,7 +2517,7 @@ function omg_make_hard_link(old, path) {
     const from = _omg_path_arg(old, expects).at;
     const to = _omg_path_arg(path, expects).at;
     try { _omg_fs.linkSync(from, to); }
-    catch (e) { _omg_refused('FileError', "make_hard_link: cannot make '" + to + "'", e); }
+    catch (e) { _omg_refused('FileError', "make_hard_link: cannot make '" + to + "'", _omg_place_why(to, e)); }
     return null;
 }
 
@@ -2765,6 +2847,7 @@ const _omg_builtins = {
     dict_keys: omg_dict_keys,
     has_key: omg_has_key,
     _omg_has: omg__omg_has,
+    _omg_fits: omg__omg_fits,
     dict_delete: omg_dict_delete,
     list_repeat: omg_list_repeat,
     bytes_repeat: omg_bytes_repeat,
@@ -3330,7 +3413,7 @@ function omg_ffi_write(_ptr, _kind, _offset, _val) {
 function omg_ffi_callback(_sig, _fn) {
     omg_panic('SystemError.Unsupported', 'ffi_callback is not supported in the JS runtime');
 }
-function omg_fork() {
+function omg_fork(_keep) {
     omg_panic('ProcessError.Unsupported', 'fork is not supported in the JS runtime');
 }
 function omg_ffi_callback_free(_ptr) {
@@ -3370,8 +3453,8 @@ function omg_call_builtin(name, args) {
 _omg_builtins.call_builtin = omg_call_builtin;
 // How many of them may be left out, where that is any.
 const _omg_builtins_spare = new Map([
-    ['binary', 1], ['bytes_to_value', 1], ['co_make', 1], ['co_run', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
-    ['file_set_times', 1], ['list_pop', 1], ['process_limit', 2], ['process_nice', 1],
+    ['binary', 1], ['bytes_to_value', 1], ['co_make', 1], ['co_run', 1], ['co_value', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
+    ['file_set_times', 1], ['fork', 1], ['list_pop', 1], ['process_limit', 2], ['process_nice', 1],
     ['signal_action', 1], ['str_find', 1], ['tcp_connect', 1], ['tcp_write', 1],
     ['terminal_group', 1], ['terminal_settings', 1], ['umask', 1], ['value_to_bytes', 1]
 ]);
@@ -3411,6 +3494,7 @@ function omg_arity_error(f, got) {
 // the one that takes most arguments first, and `itself` says whether they
 // get the value as their first argument.
 function omg_call_shorter(f, args) {
+    if (f.fn === null) omg_panic('TypeError', 'a coroutine is not called: co_run() goes on with it');
     const all = f.fn.shorter;
     const missing = f.count - args.length;
     if (missing < 1 || !all || missing > all.length) omg_arity_error(f, args.length);
@@ -3716,14 +3800,14 @@ function omg_co_going(c, how) {
 function omg_go_run(c, value = null) { return omg_co_going(c, omg_co_start(omg_co_of(c, 'co_run'), value, null, false)); }
 function omg_go_fail(c, text) { return omg_co_going(c, omg_co_start(omg_co_of(c, 'co_fail'), null, omg_co_failing(text), false)); }
 
-function omg_co_value(c) {
+function omg_co_value(c, more = '') {
     omg_co_of(c, 'co_value');
     if (c.state === OMG_CO_RUNS) omg_panic('RuntimeError', 'this coroutine runs, and has no value yet');
     if (c.state !== OMG_CO_FAILED) return c.value;
-    const e = omg_whole_error(c.value);
+    const e = omg_whole_error(c.value + more);
     if (c.trail !== null) {
         e.trail = [[omg_place, omg_frame_name(omg_depth)], ...c.trail];
-        omg_trail_text = c.value;
+        omg_trail_text = c.value + more;
     }
     throw e;
 }
@@ -3753,6 +3837,30 @@ function omg_go_wait(what) {
     return OMG_WAITS;
 }
 
+// A task that sleeps stands still, for whoever runs it.
+function omg_go_sleep(n) {
+    if (omg_co_task === null || !omg_is_int(n) || n <= 0) {
+        omg_is_gen = false;
+        return omg_sleep_ms(n);
+    }
+    const out = omg_co_slept(omg_go_wait(omg_clock_ms() + Number(n)));
+    omg_is_gen = true;
+    return out;
+}
+function* omg_co_slept(what) {
+    yield what;
+    return null;
+}
+
+// co_ready(ms): nothing here can wait for files.
+function omg_co_ready(ms) {
+    if (!omg_is_int(ms)) omg_panic('TypeError', 'co_ready() expects milliseconds');
+    if (omg_co_task !== null) omg_panic('RuntimeError', 'co_ready() in a task');
+    if (ms < 0) return null;
+    omg_sleep_ms(ms);
+    return [];
+}
+
 function* omg_co_yield(what) { return yield what; }
 function omg_go_builtin(name, args) {
     let out;
@@ -3766,6 +3874,7 @@ function omg_go_builtin(name, args) {
         omg_is_gen = true;
         return out;
     }
+    if (name === 'sleep_ms' && Array.isArray(args) && args.length === 1) return omg_go_sleep(args[0]);
     out = omg_call_builtin(name, args);
     omg_is_gen = false;
     return out;
@@ -3778,4 +3887,5 @@ Object.assign(_omg_builtins, {
     co_value: omg_co_value,
     co_rest: omg_co_rest,
     co_wait: omg_co_wait,
+    co_ready: omg_co_ready,
 });

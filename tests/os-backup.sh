@@ -68,7 +68,7 @@ exec 9> "$OSA_W/monitor"
 osa_said() {
     local i
     for ((i = 0; i < OSA_TIMEOUT * 10; i++)); do
-        if grep -q "test: $1" "$OSA_LOG"; then
+        if whole_lines "$OSA_LOG" | grep -q "test: $1"; then
             sed -n "s/.*test: $1:* *//p" "$OSA_LOG" | head -n 1 | tr -d '\r'
             return 0
         fi

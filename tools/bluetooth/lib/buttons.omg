@@ -1,0 +1,268 @@
+;;;omg
+
+# tools/bluetooth/lib/buttons.omg
+#
+# The buttons on headphones, and how loud they are: the Audio/Video Remote Control Profile, over the
+# Audio/Video Control Transport Protocol. It is optional: the sound goes on without it.
+#
+#     alloc b := buttons.Buttons(channels, on)
+#     b.begin(ours, loud)         when there is sound. `ours` is whether we open the channel, and `loud` whether the device
+#                                 says that somebody else may set its volume
+#     b.loud(50)                  0 to 127, for those that let us
+#     b.plays(yes)                whether somebody plays something, for headphones with one button for both
+#     b.end()
+#
+# `on` has pressed(code, down), with the numbers that Linux has for keys, and volume(v), which is how loud it is: also when
+# somebody has turned it up there, and -1 when that is only its own business.
+#
+# Both sides ask here. The device says which button was pressed and asks what plays; we ask it for its volume. The questions
+# have the form of those for tape recorders on cables (AV/C), with more behind them that is only for Bluetooth.
+
+import "std/bytes" as bytes
+
+alloc PSM := 0x17
+alloc PROFILE := 0x110E
+alloc SIG := 0x001958                   # whose additions these are
+alloc PANEL := 0x48                     # what a button is on
+alloc UNIT := 0xFF
+
+# What a message is: questions, and answers.
+alloc DO := 0
+alloc STATUS := 1
+alloc TELL_ME := 3
+alloc NOT_THERE := 8
+alloc ACCEPTED := 9
+alloc REFUSED := 10
+alloc CHANGED := 13
+alloc IS := 12
+alloc FOR_NOW := 15
+
+# And what it is about.
+alloc MORE := 0x00
+alloc UNIT_INFO := 0x30
+alloc PANEL_INFO := 0x31
+alloc PRESSED := 0x7C
+
+alloc ABILITIES := 0x10
+alloc ABOUT := 0x20
+alloc PLAYS := 0x30
+alloc WATCH := 0x31
+alloc SET_VOLUME := 0x50
+
+alloc PLAYS_NOW := 1                    # what can be watched
+alloc WHICH_ONE := 2
+alloc VOLUME := 13
+
+# The buttons that mean something here, and the keys that are the same: KEY_PLAYCD, KEY_STOPCD, KEY_PAUSECD, KEY_NEXTSONG and so on.
+alloc KEYS := {"65": 115, "66": 114, "67": 113, "68": 200, "69": 166, "70": 201, "75": 163, "76": 165}
+alloc MOST_HELD := 2000                 # ms until a button is up that nobody has said is up: they say so every second while it is held
+alloc PATIENCE := 1500                  # and until we ask again when there was no answer
+alloc THEY_FIRST := 1500
+
+class Buttons {
+    proc init(channels, on) {
+        self.channels := channels
+        self.jobs := channels.jobs
+        self.on := on
+        self.over := false
+        self.ch := none
+        self.opens := false
+        self.may := false               # it says that we may set its volume,
+        self.can := false               # and does it
+        self.last := 0
+        self.volume := -1
+        self.wants := -1                # how loud it shall be
+        self.under_way := none          # what ends the wait for its answer
+        self.held := {}
+        self.playing := false
+        self.watcher := -1              # the number of the question that wants to hear when that is different
+        channels.serve(PSM, proc(ch) { return self.ch == none and not self.over ? self._on() : none })
+    }
+    proc begin(ours, loud) {
+        self.may := loud
+        if self.ch != none { return self._ask_volume() }
+        self.jobs.at(ours ? 0 : THEY_FIRST, proc() {
+            if self.over or self.ch != none or self.opens { return none }
+            self.opens := true
+            return self.channels.connect(PSM, self._on())
+        })
+        return none
+    }
+    proc end() {
+        if self.over { return none }
+        self.over := true
+        self.channels.serve(PSM, proc(ch) { return none })
+        for key in dict_keys(self.held) { self._up(int(key)) }
+        if self.under_way != none { self.jobs.off(self.under_way) }
+        return self.ch == none ? none : self.ch.close()
+    }
+    proc _on() {
+        alloc mine := [none]
+        return {
+            open: proc(ch) {
+                if self.ch != none or self.over { return ch.close() }
+                mine[0] := ch
+                self.ch := ch
+                return self._ask_volume()
+            },
+            heard: proc(b) { return mine[0] != none and mine[0] == self.ch ? self._heard(b) : none },
+            closed: proc(why) {
+                if mine[0] == none or mine[0] != self.ch { return none }
+                self.ch := none
+                self.watcher := -1
+                for key in dict_keys(self.held) { self._up(int(key)) }
+                self.volume := -1
+                self.wants := -1
+                if self.can {
+                    self.can := false
+                    self.on.volume(-1)
+                }
+                return none
+            },
+        }
+    }
+
+    # --- messages ---
+
+    proc _say(number, answer, what, whom, about, b) {
+        if self.ch == none { return none }
+        return self.ch.send(to_bytes([number << 4 | (answer ? 2 : 0), PROFILE >> 8, PROFILE & 255, what, whom, about]) + b)
+    }
+    proc _more(number, answer, what, which, b) {
+        return self._say(number, answer, what, PANEL, MORE, to_bytes([SIG >> 16, SIG >> 8 & 255, SIG & 255, which, 0]) + bytes.u16_be(length(b)) + to_bytes(b))
+    }
+    proc _ask(what, which, b) {
+        self.last := (self.last + 1) % 16
+        return self._more(self.last, false, what, which, b)
+    }
+    proc _heard(b) {
+        if length(b) < 3 or (b[0] >> 2 & 3) != 0 { return none }
+        alloc [number, answer] := [b[0] >> 4, (b[0] & 2) != 0]
+        # Another service in the same channel, which we do not have.
+        if bytes.read_u16_be(b, 1) != PROFILE { return answer ? none : self.ch.send(to_bytes([number << 4 | 3, b[1], b[2]])) }
+        if length(b) < 6 { return none }
+        alloc [what, whom, about, rest] := [b[3] & 15, b[4], b[5], b[6:]]
+        alloc more := none
+        if about == MORE and length(rest) >= 7 and rest[4] == 0 and (rest[0] << 16 | rest[1] << 8 | rest[2]) == SIG {
+            alloc n := bytes.read_u16_be(rest, 5)
+            if length(rest) >= 7 + n { more := rest[7:7 + n] }
+        }
+        if answer { return more == none ? none : self._answered(what, rest[3], more) }
+        match about {
+            case PRESSED {
+                if length(rest) < 1 { return none }
+                alloc key := f"{rest[0] & 127}"
+                alloc knows := what == DO and has_key(KEYS, key)
+                self._say(number, true, knows ? ACCEPTED : NOT_THERE, whom, about, rest)
+                if not knows { return none }
+                return rest[0] < 128 ? self._down(KEYS[key]) : self._up(KEYS[key])
+            }
+            case UNIT_INFO { return self._say(number, true, IS, UNIT, about, to_bytes([7, PANEL, SIG >> 16, SIG >> 8 & 255, SIG & 255])) }
+            case PANEL_INFO { return self._say(number, true, IS, UNIT, about, to_bytes([7, PANEL, 255, 255, 255])) }
+            case MORE { if more != none { return self._asked(number, what, rest[3], more) } }
+            else { }
+        }
+        return self._say(number, true, NOT_THERE, whom, about, rest)
+    }
+
+    # --- what it asks ---
+
+    proc _asked(number, what, which, b) {
+        proc tells(b) { return self._more(number, true, IS, which, b) }
+        proc no(why) { return self._more(number, true, REFUSED, which, [why]) }
+        alloc nobody_knows := [255, 255, 255, 255]
+        alloc plays := self.playing ? 1 : 2
+        match which {
+            case ABILITIES {
+                if length(b) == 1 and b[0] == 2 { return tells([2, 1, SIG >> 16, SIG >> 8 & 255, SIG & 255]) }
+                if length(b) == 1 and b[0] == 3 { return tells([3, 2, PLAYS_NOW, WHICH_ONE]) }
+                return no(1)
+            }
+            # The title, as a text that is empty: programs do not say what they play.
+            case ABOUT { return tells([1, 0, 0, 0, 1, 0, 0x6A, 0, 0]) }
+            case PLAYS { return tells([*nobody_knows, *nobody_knows, plays]) }
+            case WATCH {
+                if length(b) < 1 { return no(1) }
+                if b[0] == PLAYS_NOW {
+                    self.watcher := number
+                    return self._more(number, true, FOR_NOW, which, [PLAYS_NOW, plays])
+                }
+                if b[0] == WHICH_ONE { return self._more(number, true, FOR_NOW, which, [WHICH_ONE, 0, 0, 0, 0, 0, 0, 0, 0]) }
+                return no(1)
+            }
+            else { return no(0) }
+        }
+    }
+    proc plays(yes) {
+        if yes == self.playing { return none }
+        self.playing := yes
+        if self.watcher < 0 { return none }
+        # Whoever wants to hear it again asks again.
+        alloc number := self.watcher
+        self.watcher := -1
+        return self._more(number, true, CHANGED, WATCH, [PLAYS_NOW, yes ? 1 : 2])
+    }
+    proc _down(code) {
+        alloc key := f"{code}"
+        alloc new := not has_key(self.held, key)
+        if not new { self.jobs.off(self.held[key]) }
+        self.held[key] := self.jobs.at(MOST_HELD, proc() { return self._up(code) })
+        return new ? self.on.pressed(code, true) : none
+    }
+    proc _up(code) {
+        alloc key := f"{code}"
+        if not has_key(self.held, key) { return none }
+        self.jobs.off(self.held[key])
+        dict_delete(self.held, key)
+        return self.on.pressed(code, false)
+    }
+
+    # --- how loud it is ---
+
+    proc _ask_volume() { return self.may and self.ch != none ? self._ask(TELL_ME, WATCH, [VOLUME, 0, 0, 0, 0]) : none }
+    proc _answered(what, which, b) {
+        if which == WATCH and length(b) >= 2 and b[0] == VOLUME and what in [FOR_NOW, CHANGED] {
+            alloc v := b[1] & 127
+            # While we set it, it may tell what it was before.
+            if what == CHANGED { self._ask_volume() }
+            if self.under_way != none and self.can { return none }
+            if not self.can {
+                self.can := true
+                self.volume := v
+                self.on.volume(v)
+            }
+            if self.wants >= 0 { return self._next_volume() }
+            return self._is_loud(v)
+        }
+        if which != SET_VOLUME or self.under_way == none { return none }
+        self.jobs.off(self.under_way)
+        self.under_way := none
+        if what == ACCEPTED and length(b) >= 1 {
+            self.volume := b[0] & 127
+        }
+        return self._next_volume()
+    }
+    proc _is_loud(v) {
+        if v == self.volume { return none }
+        self.volume := v
+        return self.on.volume(v)
+    }
+    # The last one counts, however fast somebody turns.
+    proc loud(v) {
+        self.wants := v
+        return self.can and self.under_way == none ? self._next_volume() : none
+    }
+    proc _next_volume(again := false) {
+        alloc v := self.wants
+        self.wants := -1
+        if v < 0 or v == self.volume or not self.can { return none }
+        self._ask(DO, SET_VOLUME, [v])
+        self.under_way := self.jobs.at(PATIENCE, proc() {
+            self.under_way := none
+            if again or self.wants >= 0 { return self._next_volume() }
+            self.wants := v
+            return self._next_volume(true)
+        })
+        return none
+    }
+}

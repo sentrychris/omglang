@@ -1,6 +1,7 @@
 #!/bin/bash
 # Types that are written in a program, and what `omg --check` finds out
-# about kinds of values without running it (src/types.omg, src/flow.omg).
+# about kinds of values without running it (src/types.omg, src/flow.omg), and
+# about what will go away (src/outdated.omg).
 # What a type does while a program runs is in tests/conformance/types.omg.
 
 set -u
@@ -8,6 +9,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 require_native_toolchain
 
 cd "$REPO_ROOT"
+source tests/conformance/check.sh
 
 section "Types: omg --check"
 
@@ -25,33 +27,45 @@ types_marks() {
 }
 types_marks wrong.omg wrong.omg
 types_marks flow.omg "flow.omg garage.omg"
+types_marks ties.omg "ties.omg"
 types_marks right.omg right.omg
 types_marks operators.omg operators.omg
+types_marks generators.omg generators.omg
+types_marks names.omg names.omg
 types_marks copies.omg copies.omg
+types_marks lists.omg lists.omg
+types_marks shapes.omg shapes.omg
+types_marks late.omg late.omg
 "$OMG_NATIVE" --check tests/types/wrong.omg >/dev/null 2>&1
 assert_eq "a wrong type makes --check fail" 1 $?
+types_marks outdated.omg outdated.omg
+"$OMG_NATIVE" --check tests/types/outdated.omg >/dev/null 2>&1
+assert_eq "what is outdated does not" 0 $?
 
 # Real programs are right, so there is nothing to say about them. Those of the
 # tests use the rest of tools/ with other values than the programs do; the ones in
 # tests/process ask the system for what is wrong on purpose.
-types_check() {
-    "$OMG_NATIVE" --check "$1" 2>&1 | head -3 >"$TMPDIR_TEST/check-${1//\//-}"
-}
+types_work="$TMPDIR_TEST/check"
 for types_file in src/omg.omg tools/browser/browser.omg std/*.omg std/tls/*.omg examples/*.omg tests/*/*_test.omg \
     $(find tools -name '*.omg' -not -path 'tools/os/kernel/*' -exec grep -lE '^main\(' {} +); do
     case "$types_file" in tests/process/*) continue ;; esac
-    while [ "$(jobs -rp | wc -l)" -ge "${OMG_TEST_JOBS:-4}" ]; do wait_for_one; done
-    types_check "$types_file" &
+    printf '%s\t%s\t--check\t%s\n' "$types_work/${types_file//\//-}" "$OMG_NATIVE" "$types_file"
+done > "$types_work.list"
+run_many "$types_work.list"
+types_said=""
+for types_file in "$types_work"/*; do
+    run_of "$types_file"
+    conf_text types_one "$types_file/out"
+    conf_text types_more "$types_file/err"
+    [ "$CONF_RC" = 0 ] && [ -z "$types_one$types_more" ] || types_said="$types_said${types_file##*/} ends with $CONF_RC: ${types_one:0:300}${types_more:0:300}"$'\n'
 done
-wait
-types_said=$(cat "$TMPDIR_TEST"/check-*)
 assert_eq "nothing about the programs in this repository" "" "$types_said"
 
 section "Types: the tables behind it"
 
 # What operators and builtins take, against what they do take.
 types_tables="tests/types/tables.omg"
-types_answer="tables: 1641 compared, 0 wrong"
+types_answer="tables: 1642 compared, 0 wrong"
 assert_eq "as machine code" "$types_answer" "$("$OMG_NATIVE" $types_tables README.md 2>&1 | tr -d '\r')"
 assert_eq "on the VM" "$types_answer" "$("$OMG_NATIVE" --vm $types_tables README.md 2>&1 | tr -d '\r')"
 if command -v node >/dev/null 2>&1; then

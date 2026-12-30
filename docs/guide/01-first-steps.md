@@ -43,7 +43,28 @@ Type a line of a program to run it, `help` for more, or `exit` to leave.
 ```
 
 This is the place to find out what something does. The arrow keys bring back what you typed
-before, Tab completes a name, and `exit` leaves.
+before, Tab completes a name, and `exit` leaves. `help round` tells you about `round`, and outside,
+`omg --doc` does:
+
+```console
+$ omg --doc round
+round(x)
+  (built in: Numbers)
+
+  Rounds to the nearest whole number; a half goes to the even one.
+
+  This is banker's rounding: `round(2.5)` is 2 and `round(3.5)` is 4.
+
+  x  A number.
+
+  Gives:  An int.
+
+      emit round(2.4)               # → 2
+      emit round(2.5)               # → 2
+      emit round(3.5)               # → 4
+
+  See also: floor, ceil
+```
 
 ## A program
 
@@ -197,7 +218,8 @@ For **Neovim**, **Emacs**, **Vim**, **Helix** and others that know language serv
 `omg-lsp`, [with the few lines that each of them needs](../../tools/lsp/README.md#editors).
 In any other editor, choose the colours of Python for `.omg` files to begin with.
 
-`omg --fmt FILE` tidies up a file: indentation, blanks and line ends.
+`omg --fmt FILE` writes a file in the one style that OMG has: indentation, spaces and empty
+lines. Where a line ends is up to you, and the program does the same as before.
 
 ## Try it yourself
 

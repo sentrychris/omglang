@@ -21,13 +21,15 @@ and so behaves like the x86-64 column. Two things differ:
 | Tail calls (`return f(...)`) | top-level and static-import procs outside `try` | yes | top-level and static-import procs outside `try` | only a proc that calls itself |
 | Sockets, pty | yes | yes | yes | no (raise) |
 | Window, sound | yes (when `omg` is x64-built) | yes | no (raise) | no (raise) |
-| Native C FFI (`ffi_*`) | full on Windows and macOS and where omg was built through C; on Linux `ffi_open` and `ffi_sym` raise | full; on Linux with the C library of the system | full (all 10 builtins on Windows, Linux, macOS; `-ldl` on POSIX), except that on Windows `ffi_callback` with fractions knows only the usual signatures, and 8 at once of each | no (raise) |
+| Native C FFI (`ffi_*`) | full; on Linux with the C library of the system | full; on Linux with the C library of the system | full (all 10 builtins on Windows, Linux, macOS; `-ldl` on POSIX), except that on Windows `ffi_callback` with fractions knows only the usual signatures, and 8 at once of each | no (raise) |
 
 Through C the holders of one value are counted with 32 bits: a program with 34 GB
 of lists that all hold the same list goes wrong. Nothing looks for that.
 `list_repeat`, `bytes_repeat` and `bytes_shared` raise SystemError.Limit when
 there is no room for what they are asked for. Everywhere else a program without
-memory ends with "out of memory" and exit code 1, which cannot be caught.
+memory ends with "out of memory" and exit code 1, which cannot be caught. The
+traceback above it says where that was. Only Node has the last word itself when
+its memory is used up, and says nothing of the program's lines.
 Deep recursion fails cleanly everywhere with a catchable RuntimeError,
 and so does comparing two values that contain themselves.
 The text after the error kind differs between back ends; tests compare
@@ -42,8 +44,7 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 - A program on Linux that loads shared libraries (`ffi_open`) needs the
   system's C library: it is started by the dynamic linker, which is named
   in the file. One built where there is glibc does not run where there is
-  only musl, and the other way round. `omg --profile` runs such a program
-  without its libraries, so `ffi_open` raises there.
+  only musl, and the other way round.
 - `pow`, `sin`, `cos`, `tan` and `log` use x87 instructions and can
   differ from a C library or a JavaScript engine in the last digit. Tests
   print such results rounded.

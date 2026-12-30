@@ -80,6 +80,24 @@ proc looked at that nothing calls yet, write [types](03-language-tour.md#types-w
 for its parameters. In a file that is imported, a line behind a test may be
 meant for other programs, so less is said there.
 
+A proc that promises a result (`proc place_of(x, all): Int`) has to come to a `return` whatever
+happens. When it can get to its end, as when a loop has found nothing, that is reported too:
+
+```
+File "shop.omg", line 30: the result of place_of() must be Int, but it can end without a return
+```
+
+`--check` knows that `loop true` without a `break` has no end, and which procs only raise an error. Where
+you know better, write what you know at the end: `raise("ValueError", "no such unit")`. After a
+`match` without `else` whose cases all return it says nothing.
+
+It also names the lines that use something which will go away, and what to write
+in its place. That is no mistake: the program works, and `--check` ends with 0.
+
+```
+File "shop.omg", line 9: list.min_val: Outdated since 0.4.0: use list.min(xs).
+```
+
 A syntax error comes with its line, the column (`12:18` is line 12,
 column 18, counted in characters) and often a hint. Errors further down
 are shown as well, so that one run is enough to mend several. When a `}`

@@ -50,6 +50,7 @@ BESIDE=(
     video
     builtins
     driver
+    fmt
     repl
     syntax
     types
@@ -60,6 +61,7 @@ BESIDE=(
     sound
     usb
     wifi
+    bluetooth
     shell
     unix
     ssh
@@ -75,6 +77,7 @@ BESIDE=(
     audio
     ui
     edit
+    code
     lsp
     debugger
     term
@@ -97,6 +100,7 @@ BESIDE=(
     help
     pictures
     documents
+    writer
     pdf
     music
     films
@@ -107,6 +111,7 @@ BESIDE=(
     planned
     tryout
     calculator
+    sheet
     power
     touchpad
     crash
@@ -125,6 +130,7 @@ BESIDE=(
     backup
     print
     scan
+    ocr
     camera
     foreign
     gb
@@ -178,13 +184,13 @@ ALONE=(
 # The suites that test programs written in OMG, by the word `programs`. All others are
 # `language`, also one that nobody has thought about here: those are run on every system
 # before the merge when a change is one to the language (scripts/ci-systems.sh).
-PROGRAMS=" archives audio backup braille browser calculator calendar camera crash cron desktop
-    desktop-shell documents drag draw edit files films folders foreign gameboy gb gba git h265
-    handheld-card handheld-saves heaac help init installer keep keys lang login mail monitor
-    music names os os-arm os-backup os-boot os-check os-install os-net os-processors os-self
-    os-ssh os-stick os-sticks os-system os-unix parts pdf pictures planned power print reader
-    scan settings shell software sound space speech ssh sticks term timed touchpad tryout
-    typing ui unix usb vi video wifi "
+PROGRAMS=" archives audio backup bluetooth braille browser calculator calendar camera code
+    crash cron desktop desktop-shell documents drag draw edit files films folders foreign
+    gameboy gb gba git h265 handheld-card handheld-saves heaac help init installer keep keys
+    lang login mail monitor music names ocr os os-arm os-backup os-boot os-check os-develop
+    os-install os-net os-processors os-self os-ssh os-stick os-sticks os-system os-unix parts
+    pdf pictures planned power print reader scan settings sheet shell software sound space
+    speech ssh sticks term timed touchpad tryout typing ui unix usb vi video wifi writer "
 # group_of <suite>: language or programs
 group_of() { case "$PROGRAMS" in *[[:space:]]"$1"[[:space:]]*) echo programs ;; *) echo language ;; esac; }
 
@@ -283,33 +289,25 @@ echo "  tempdir: $TMPDIR_TEST"
 [ -z "$PART" ] || echo "  part:    $PART"
 
 # These put hundreds of programs through the C compiler, which takes most of their time over the -O3
-# that people get. With -O0 it is a third of that. OMG_TEST_C=full keeps -O3: CI does so on
+# that people get. With -O0 and only the procs that are called (tests/quick.h) it is a fraction of that. OMG_TEST_C=full keeps -O3: CI does so on
 # Linux with x86-64 and on macOS, and all other suites always do.
 QUICK_C=" conformance builtins ffi regression "
 run_suite() {
     CHECK_AT=$SECONDS
-    if [ "${OMG_TEST_C:-}" != full ] && [[ "$QUICK_C" == *" $1 "* ]]; then local -x CFLAGS="${CFLAGS:--O0}"; fi
+    if [ "${OMG_TEST_C:-}" != full ] && [[ "$QUICK_C" == *" $1 "* ]]; then local -x CFLAGS="${CFLAGS:-$QUICK_C_FLAGS}"; fi
     source "tests/$1.sh"
+    own_mistakes "$1"
 }
 
 # What a suite prints is shown when it has finished, in the order above.
-# A suite on its own, or one of ALONE, prints as it goes.
-if [ ${#BESIDE[@]} -eq 1 ]; then
-    run_suite "${BESIDE[0]}"
-elif [ ${#BESIDE[@]} -gt 1 ]; then
-    side_by_side run_suite "${BESIDE[@]}"
-fi
-SUITE_TIMES="$SIDE_TIMES"              # suites use `side_by_side` themselves
-for suite in ${ALONE[@]+"${ALONE[@]}"}; do
-    began=$SECONDS
-    run_suite "$suite"
-    SUITE_TIMES="$SUITE_TIMES$((SECONDS - began)) $suite
-"
-done
-# Where the time goes. OMG_TEST_TIMES=FILE gets all of them.
-if [ $((${#BESIDE[@]} + ${#ALONE[@]})) -gt 1 ]; then
-    show_times suite "$SUITE_TIMES"
-    [ -z "${OMG_TEST_TIMES:-}" ] || printf '%s' "$SUITE_TIMES" | sort -rn > "$OMG_TEST_TIMES"
+# A suite on its own prints as it goes. Those of ALONE are watched by `side_by_side` like all others.
+if [ $((${#BESIDE[@]} + ${#ALONE[@]})) -eq 1 ]; then
+    run_suite ${BESIDE[@]+"${BESIDE[@]}"} ${ALONE[@]+"${ALONE[@]}"}
+else
+    [ ${#BESIDE[@]} -eq 0 ] || side_by_side run_suite "${BESIDE[@]}"
+    for suite in ${ALONE[@]+"${ALONE[@]}"}; do side_by_side run_suite "$suite"; done
+    show_times suite "$SIDE_TIMES"
+    [ -z "${OMG_TEST_TIMES:-}" ] || printf '%s' "$SIDE_TIMES" | sort -rn > "$OMG_TEST_TIMES"
 fi
 # Those of suites that ran side by side are gone, and copied if need be.
 [ "$FAIL_COUNT" = 0 ] || keep_logs "$TMPDIR_TEST" alone

@@ -80,7 +80,7 @@ another system than your own, from any of them.
 - **Errors that help.** The line, what is wrong with it, and what was probably meant. Types are
   yours to write or to leave out. `omg --check` finds wrong ones in both cases.
 - **A library that is there.** Texts, dates, files, JSON, CSV, TOML, regular expressions, the
-  command line, other programs, windows with buttons:
+  web, the command line, other programs, windows with buttons:
   [every module](docs/std/README.md), and [160 functions](docs/built-in-functions.md) that need
   no import. For more there are [packages](docs/13-packages.md).
 - **Fast enough to write the rest in.** Programs become machine code before they start, in
@@ -160,9 +160,12 @@ Coding agents start with [AGENTS.md](AGENTS.md).
 
 [MIT](LICENSE), for all that was written for OMG. What comes from others is not under that
 licence, but under its own, which lies beside it: the fonts, words of some languages, test
-data, and [the files of MediaTek and Intel for Wi-Fi chips](tools/wifi/firmware/README.md)
+data, [the files of MediaTek and Intel for Wi-Fi chips](tools/wifi/firmware/README.md)
 ([MediaTek's licence](tools/wifi/firmware/mt7601u-LICENSE.txt),
-[Intel's](tools/wifi/firmware/iwlwifi-LICENSE.txt)).
+[Intel's](tools/wifi/firmware/iwlwifi-LICENSE.txt)), [Intel's file for Bluetooth](tools/bluetooth/firmware/README.md)
+([its licence](tools/bluetooth/firmware/ibt-LICENSE.txt)), and
+[the networks that read scans](tools/ocr/models/README.md), which come from Tesseract
+([Apache License 2.0](tools/ocr/models/LICENSE.txt)).
 
 The AV1 decoder was written for OMG, but the MIT licence says nothing about the patents of
 those who made AV1. They let everybody use them under

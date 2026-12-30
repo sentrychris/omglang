@@ -1,0 +1,606 @@
+;;;omg
+
+# tools/apps/sheets/entry.omg
+#
+# What is being typed into a cell. There are two places for it, which always have the same
+# text: over the cell itself, and the line above the table. In a formula cells are named by
+# pointing at them, with the mouse or with the arrows.
+#
+# There are two modes. Whoever just begins to type is in "enter": the arrows end it and go on to
+# the next cell. After F2 or a double click it is "edit", where they move in the text.
+
+import "std/str" as str
+import "../../draw/canvas.omg" as canvas
+import "../../draw/font.omg" as letters
+import "../../lang/say.omg" as say
+import "../../lib/utf8.omg" as utf8
+import "../../sheet/book.omg" as book
+import "../../sheet/formula.omg" as formula
+import "../../sheet/looks.omg" as looks
+import "../../sheet/typed.omg" as typed
+import "../../ui/core.omg" as core
+import "../../ui/scroll.omg" as scroll
+import "../../ui/text.omg" as text
+import "../../ui/theme.omg" as theme
+import "cells.omg" as cells
+import "refs.omg" as refs
+import "table.omg" as table
+
+alloc MOST := 8                    # functions in the list
+
+# --- the two places --------------------------------------------------------------------------------
+
+class Place extends text.Area {
+    alloc entry := none
+    alloc kind := "body"
+
+    proc init(name, entry) {
+        super.init(name, "", proc(k) { return entry.typed(k) })
+        self.entry := entry
+        self.inks := proc(line, cps) { return entry.inks_of(self, line) }
+    }
+    proc key(name, held) {
+        if self.entry.key(self, name, held) { return true }
+        alloc was := self.edit.caret
+        alloc taken := super.key(name, held)
+        # a caret that has moved is told as well: a text that has changed tells it itself
+        if taken and self.edit.caret != was { self.entry.caret_moved(self) }
+        return taken
+    }
+    proc key_of_text(name, held) { return super.key(name, held) }
+    proc focus() {
+        self.entry.last := self
+        return super.focus()
+    }
+    proc release(x, y, button) {
+        super.release(x, y, button)
+        return self.entry.caret_moved(self)
+    }
+    # Letters of the text that are before a place, with newlines, and back.
+    proc flat(p) {
+        alloc n := p[1]
+        for i in 0..p[0] { n += length(self.edit.lines[i]) + 1 }
+        return n
+    }
+    proc unflat(n) {
+        for i, l in self.edit.lines {
+            if n <= length(l) { return [i, n] }
+            n -= length(l) + 1
+        }
+        return self.edit.last()
+    }
+    proc caret_at() { return self.flat(self.edit.caret) }
+    proc cps() { return self.edit.cps_in(self.edit.first(), self.edit.last()) }
+    # The text of the other place, with the caret there.
+    proc follow_text(cps, at) {
+        if self.cps() != cps {
+            self.edit.set_cps(cps)
+            self.forget_rows()
+        }
+        self.edit.go(self.unflat(at), false)
+        return self.after_change()
+    }
+}
+
+# Over the cell.
+class Inside extends Place {
+    alloc framed := false
+    alloc pad := 2
+    alloc shown := false
+    alloc f := none
+    proc font() { return self.f ?? theme.font("body") }
+    proc row_h() { return self.font().line }
+    proc paint() {
+        alloc c := theme.color
+        canvas.fill(self.x, self.y, self.w, self.h, c.surface)
+        self.paint_text()
+        return canvas.frame(self.x, self.y, self.w, self.h, theme.px(2), self.bad == "" ? c.accent : c.danger)
+    }
+    proc lift() { return theme.px(2) - self.top }
+    proc full_h() { return self.row_count() * self.row_h() + theme.px(2) }
+    proc wheel(turn, x, y) { return self.bar.shown and super.wheel(turn, x, y) }
+}
+
+# The line above the table.
+class Line extends Place {
+    alloc large := false           # several lines high
+    alloc rows_high := 5
+    proc tall(w) {
+        if not self.large { return [theme.px(28), theme.px(28)] }
+        alloc h := self.row_h() * 5 + theme.px(10)
+        return [h, h]
+    }
+    proc focus() {
+        super.focus()
+        return self.entry.focus_line()
+    }
+    # Escape brings back what was there, also where nothing may be typed.
+    proc key(name, held) {
+        if not self.entry.on and name in ["escape", "enter", "tab"] and held == 0 {
+            self.entry.desk.to_table()
+            return true
+        }
+        return super.key(name, held)
+    }
+    proc arrange() {
+        super.arrange()
+        # for a single line there is no room for a bar
+        if not self.large and self.bar.shown { self.bar.shown := false }
+        return none
+    }
+    proc lift() { return self.large ? super.lift() : (self.h - self.row_h()) // 2 - self.top }
+    proc paint_rows(p) {
+        # without the keyboard it shows what is in the cell from its beginning
+        return super.paint_rows(p)
+    }
+}
+
+# Below what is typed: the functions that begin so, how the one is called that one is in, or what is
+# wrong.
+class Hint extends core.Widget {
+    alloc role := "status"
+    alloc shown := false
+    alloc list := []               # [[name, what it does], ...]
+    alloc at := 0
+    alloc says := ""
+    alloc bad := false
+    alloc news := ""
+
+    proc label() { return length(self.list) > 0 ? f"{self.list[self.at][0]} {self.list[self.at][1]}" : self.says }
+    proc row_h() { return theme.px(24) }
+    proc size() {
+        if length(self.list) == 0 { return [ceil(core.text_width(utf8.cps(self.says), "small")) + theme.px(16), theme.px(24)] }
+        alloc w := theme.px(160)
+        for it in self.list { w := core.most_of(w, ceil(core.text_width(utf8.cps(it[0]), "body") + core.text_width(utf8.cps(it[1]), "small")) + theme.px(34)) }
+        return [w, self.row_h() * length(self.list) + theme.px(8)]
+    }
+    proc press(x, y, button, clicks, held) {
+        if length(self.list) == 0 or button != 1 { return true }
+        alloc i := (y - self.y - theme.px(4)) // self.row_h()
+        if i >= 0 and i < length(self.list) { self.up.desk.entry.take_function(i) }
+        return true
+    }
+    proc paint() {
+        alloc c := theme.color
+        canvas.over(core.shadow(self.w, self.h, theme.px(5)), self.x, self.y + theme.px(2), c.shadow)
+        canvas.round_rect(self.x, self.y, self.w, self.h, theme.px(5), 0, c.surface)
+        canvas.round_rect(self.x, self.y, self.w, self.h, theme.px(5), theme.px(1), self.bad ? c.danger : c.edge)
+        if length(self.list) == 0 { return core.text_in(utf8.cps(self.says), "small", self.x + theme.px(8), self.y, self.w - theme.px(16), self.h, "start", self.bad ? c.danger : c.text) }
+        alloc y := self.y + theme.px(4)
+        for i, it in self.list {
+            alloc h := self.row_h()
+            if i == self.at { core.shade(self.x + theme.px(4), y, self.w - theme.px(8), h, theme.px(4), c.pick) }
+            alloc cps := utf8.cps(it[0])
+            core.text_in(cps, "body", self.x + theme.px(10), y, self.w - theme.px(20), h, "start", c.text)
+            alloc wide := ceil(core.text_width(cps, "body")) + theme.px(14)
+            core.text_in(utf8.cps(it[1]), "small", self.x + theme.px(10) + wide, y, self.w - theme.px(20) - wide, h, "start", c.muted)
+            y += h
+        }
+        return none
+    }
+}
+
+# --- typing ------------------------------------------------------------------------------------------
+
+class Entry {
+    alloc on := false
+    alloc mode := "enter"
+    alloc sheet := 0
+    alloc r := 0
+    alloc c := 0
+    alloc start := ""              # what was in the cell
+    alloc ref := none              # {from, to}: the letters that pointing has written; `a` and `b` are the corners
+    alloc held_only := false       # the place over the cell shows only what an input method has so far
+    alloc wrong := ""
+
+    proc init(desk) {
+        self.desk := desk
+        # say: "Cell", "Content of the cell"
+        self.inside := Inside("Cell", self)
+        self.line := Line("Content of the cell", self)
+        self.hint := Hint()
+        self.last := self.inside
+        self.colors := []
+        self.colors_for := none
+    }
+    proc point_sign() { return typed.point() }
+    proc cps() { return self.line.cps() }
+    # Where the keyboard is while something is typed, or was before somebody pointed at a cell.
+    proc place() { return self.last.id == self.line.id ? self.line : self.inside }
+
+    # Begin with this text, or with none to change what is there.
+    proc begin(text, mode, in_line := false) {
+        if self.on { return true }
+        alloc desk := self.desk
+        alloc t := desk.table
+        self.sheet := t.sheet
+        self.r := t.at[0]
+        self.c := t.at[1]
+        if not desk.may_type() {
+            desk.refuse_typing()
+            return false
+        }
+        self.start := desk.w.text(self.sheet, self.r, self.c)
+        self.on := true
+        self.held_only := false
+        self.mode := mode
+        self.ref := none
+        self.wrong := ""
+        alloc cps := utf8.cps(text ?? self.start)
+        t.see(self.r, self.c)
+        # as the cell looks, but for letters that nobody could read
+        alloc f := t.painter.font(desk.w.look_id(self.sheet, self.r, self.c))
+        self.inside.f := f.px < 9 * theme.now.scale ? none : f
+        self.inside.shown := true
+        for k in [self.line, self.inside] { if not (in_line and k.id == self.line.id) { k.follow_text(cps, length(cps)) } }
+        # what was there can be undone, and nothing before it
+        self.inside.edit.past := []
+        self.line.edit.past := []
+        self.put()
+        self.last := in_line ? self.line : self.inside
+        if not in_line { desk.win.set_focus(self.inside) }
+        self.renew()
+        desk.typing_changed()
+        return true
+    }
+    # Somebody has clicked into the line, or has come there with the keyboard.
+    proc focus_line() {
+        if self.on { return self.renew() }
+        alloc caret := self.line.edit.caret
+        alloc anchor := self.line.edit.anchor
+        if not self.begin(none, "edit", true) { return none }
+        self.line.edit.caret := caret
+        self.line.edit.anchor := anchor
+        return none
+    }
+
+    # One of the two has another text now, or the caret is elsewhere.
+    proc typed(k) {
+        if not self.on { return none }
+        self.ref := none
+        self.wrong := ""
+        alloc other := k.id == self.line.id ? self.inside : self.line
+        other.follow_text(k.cps(), k.caret_at())
+        self.put()
+        self.renew()
+        return none
+    }
+    proc caret_moved(k) {
+        if not self.on { return none }
+        if self.ref != none and k.caret_at() != self.ref.to { self.ref := none }
+        return self.renew()
+    }
+    # Another text from here, with the caret at a place in it.
+    proc set_cps(cps, at) {
+        alloc k := self.place()
+        alloc e := k.edit
+        # as one change, so that it can be undone
+        e.replace(e.first(), e.last(), cps, "")
+        k.forget_rows()
+        k.go(k.unflat(at), false)
+        k.after_change()
+        alloc other := k.id == self.line.id ? self.inside : self.line
+        other.follow_text(cps, at)
+        self.put()
+        return self.renew()
+    }
+
+    # --- pointing ---
+
+    proc points() {
+        if not self.on or self.held_only { return false }
+        if self.ref != none { return true }
+        return refs.can_point(self.cps(), self.place().caret_at(), self.point_sign())
+    }
+    # These cells, in place of those that were pointed at before. `a` and `b` are where that began and
+    # where it is, for the arrows.
+    proc point(area, a := none, b := none) {
+        alloc cps := self.cps()
+        alloc from := self.ref == none ? self.place().caret_at() : self.ref.from
+        alloc to := self.ref == none ? from : self.ref.to
+        alloc t := self.desk.table
+        # one merged cell is called by its first one
+        alloc m := self.desk.w.merge_at(t.sheet, area[0], area[1])
+        alloc name := table.area_name(m == area ? [area[0], area[1], area[0], area[1]] : area)
+        if t.sheet != self.sheet { name := formula.quoted_name(self.desk.w.about_sheet(t.sheet).name, "") + "!" + name }
+        alloc new := utf8.cps(name)
+        self.set_cps([*cps[:from], *new, *cps[to:]], from + length(new))
+        self.ref := {from: from, to: from + length(new), a: a ?? [area[0], area[1]], b: b ?? [area[2], area[3]]}
+        self.renew()
+        return none
+    }
+    # An arrow while a formula is typed: the cell beside the one that was named, or beside this one.
+    proc point_by(name, held) {
+        alloc desk := self.desk
+        alloc t := desk.table
+        alloc extend := (held & core.SHIFT) != 0
+        alloc far := (held & core.CTRL) != 0
+        alloc b := self.ref == none ? (t.sheet == self.sheet ? [self.r, self.c] : t.at) : self.ref.b
+        alloc a := self.ref == none or not extend ? none : self.ref.a
+        alloc dr := name == "down" ? 1 : (name == "up" ? -1 : 0)
+        alloc dc := name == "left" or name == "right" ? ((name == "right") != t.about().from_right ? 1 : -1) : 0
+        alloc to := b
+        if name == "home" { to := far ? [0, 0] : [b[0], 0] } elif name == "end" { to := far ? [desk.used[0] - 1, desk.used[1] - 1] : [b[0], desk.used[1] - 1] } elif name == "pageup" or name == "pagedown" {
+            alloc page := core.most_of(1, t.view()[3] // t.rows.usual - 1)
+            to := [core.most_of(0, core.least_of(b[0] + (name == "pagedown" ? page : 0 - page), book.DOWN)), b[1]]
+        } elif far { to := t.jump(b[0], b[1], dr, dc) } else {
+            to := dr != 0 ? [t.rows.next(b[0], dr, book.DOWN), b[1]] : [b[0], t.columns.next(b[1], dc, book.RIGHT)]
+        }
+        alloc from := a ?? to
+        self.point(t.whole(table.around(from, to)), from, to)
+        t.see(to[0], to[1])
+        return true
+    }
+
+    # --- keys ---
+
+    proc key(k, name, held) {
+        if not self.on { return false }
+        alloc shift := (held & core.SHIFT) != 0
+        alloc ctrl := (held & core.CTRL) != 0
+        alloc alt := (held & core.ALT) != 0
+        alloc list := self.hint.shown and length(self.hint.list) > 0
+        if name == "escape" {
+            if list {
+                self.hint.list := []
+                self.show_hint([], "", false)
+                return true
+            }
+            self.cancel()
+            return true
+        }
+        if list and held == 0 {
+            if name == "up" or name == "down" {
+                alloc n := length(self.hint.list)
+                self.hint.at := (self.hint.at + (name == "down" ? 1 : n - 1)) % n
+                self.hint.news := self.hint.label()
+                self.hint.damage()
+                return true
+            }
+            if name == "tab" { return self.take_function(self.hint.at) }
+        }
+        if name == "enter" {
+            if alt and not ctrl {
+                k.put_in([10], "")
+                return true
+            }
+            if ctrl { return self.commit(shift ? "array" : "all") }
+            if self.commit("one") { self.desk.table.walk(shift ? -1 : 1, 0) }
+            return true
+        }
+        if name == "tab" and not ctrl and not alt {
+            if self.commit("one") { self.desk.table.walk(0, shift ? -1 : 1) }
+            return true
+        }
+        if name == "f2" and held == 0 {
+            self.mode := self.mode == "enter" ? "edit" : "enter"
+            self.ref := none
+            self.desk.typing_changed()
+            return true
+        }
+        if name == "f4" and held == 0 {
+            alloc new := refs.turned(self.cps(), k.caret_at(), self.point_sign())
+            if new != none {
+                alloc was := self.ref
+                self.set_cps(new[0], new[1])
+                if was != none { self.ref := {**was, to: new[1]} }
+            }
+            return true
+        }
+        if name in ["left", "right", "up", "down", "home", "end", "pageup", "pagedown"] {
+            if ctrl and name[:4] == "page" { return self.desk.do(name == "pagedown" ? "next sheet" : "previous sheet") }
+            if self.mode == "edit" {
+                # it is no longer the last thing that was written
+                self.ref := none
+                alloc one := name in ["up", "down", "pageup", "pagedown"] and k.row_count() == 1
+                if one { k.go(name in ["up", "pageup"] ? k.edit.first() : k.edit.last(), shift) } elif not k.key_of_text(name, held) { return false }
+                self.renew()
+                return true
+            }
+            if self.points() { return self.point_by(name, held) }
+            if alt { return false }
+            if self.commit("one") { self.desk.table.key(name, held) }
+            return true
+        }
+        if name == "menu" or name == "f10" { return false }
+        return false
+    }
+
+    # --- the end ---
+
+    # What was typed goes into the cell. `how`: "one", or "all" cells that are selected, or "array",
+    # one formula for all of them. False when it cannot, and typing goes on.
+    proc commit(how := "one") {
+        if not self.on { return true }
+        alloc desk := self.desk
+        alloc s := utf8.encode(self.cps())
+        if self.held_only { return self.cancel() }
+        alloc wrong := desk.type(self.sheet, self.r, self.c, s, how, s == self.start and how == "one")
+        if wrong != "" {
+            self.wrong := wrong
+            alloc k := self.place()
+            if not k.focused() { desk.win.set_focus(self.inside) }
+            self.mode := "edit"
+            self.ref := none
+            self.show_hint([], wrong, true)
+            for p in [self.line, self.inside] { p.set_bad(wrong) }
+            desk.typing_changed()
+            return false
+        }
+        self.leave()
+        return true
+    }
+    proc cancel() {
+        if not self.on { return true }
+        self.leave()
+        return true
+    }
+    proc leave() {
+        alloc desk := self.desk
+        self.on := false
+        self.held_only := false
+        self.ref := none
+        self.colors := []
+        self.colors_for := none
+        self.show_hint([], "", false)
+        for p in [self.line, self.inside] { p.set_bad("") }
+        alloc mine := self.line.focused() or self.inside.focused()
+        desk.table.marks := []
+        if desk.table.sheet != self.sheet { desk.show_sheet(self.sheet) }
+        if mine { desk.win.set_focus(desk.table) }
+        self.inside.show(false)
+        desk.typing_changed()
+        return none
+    }
+
+    # --- how it looks ---
+
+    # Where the place over the cell is: as wide as the text needs, up to the edge of the table.
+    proc put() {
+        alloc t := self.desk.table
+        alloc k := self.inside
+        if not self.on and not self.held_only { return none }
+        if t.w == 0 { return none }
+        if t.sheet != self.sheet { return k.put(t.x, t.y, 0, 0) }
+        alloc a := self.desk.w.merge_at(self.sheet, self.r, self.c) ?? [self.r, self.c, self.r, self.c]
+        alloc [x, y, w, h] := t.rect_of(a)
+        alloc v := t.view()
+        if y + h <= v[1] or y >= v[1] + v[3] or x + w <= v[0] or x >= v[0] + v[2] { return k.put(t.x, t.y, 0, 0) }
+        alloc need := 0.0
+        alloc f := k.font()
+        for l in k.edit.lines {
+            alloc one := letters.measure(f, l, 0, length(l))
+            if one > need { need := one }
+        }
+        alloc o := theme.px(1)
+        alloc room := t.turned ? x + w - v[0] + o : v[0] + v[2] - x + o
+        alloc wide := core.least_of(core.most_of(ceil(need) + theme.px(k.pad) * 2 + theme.px(10), w + o), core.most_of(room, theme.px(60)))
+        alloc x0 := t.turned ? x + w - wide : x - o
+        x0 := core.most_of(core.least_of(x0, v[0] + v[2] - wide), v[0] - o)
+        # how many rows that is
+        if k.w != wide { k.put(x0, core.most_of(y - o, v[1] - o), wide, core.most_of(h + o, 1)) }
+        alloc high := core.most_of(k.row_count() * k.row_h() + theme.px(5), h + o)
+        alloc y0 := core.most_of(y - o, v[1] - o)
+        high := core.least_of(high, core.most_of(v[1] + v[3] - y0, k.row_h() + theme.px(5)))
+        k.put(x0, y0, wide, high)
+        return self.put_hint()
+    }
+    proc put_hint() {
+        if not self.hint.shown { return none }
+        alloc t := self.desk.table
+        alloc [w, h] := self.hint.size()
+        alloc v := t.view()
+        alloc k := self.inside
+        alloc at := [k.x, k.y + k.h + theme.px(3)]
+        # beside the line if that is where the keyboard is, or if the cell is not seen
+        if k.w == 0 or self.line.focused() { at := [self.line.x, t.y + theme.px(3)] } elif at[1] + h > v[1] + v[3] { at := [k.x, k.y - h - theme.px(3)] }
+        w := core.least_of(w, t.w - theme.px(8))
+        return self.hint.put(core.most_of(t.x, core.least_of(at[0], t.x + t.w - w - theme.px(4))), core.most_of(at[1], t.y), w, h)
+    }
+    proc show_hint(list, says, bad) {
+        alloc h := self.hint
+        alloc yes := length(list) > 0 or says != ""
+        if h.shown == yes and h.list == list and h.says == says and h.bad == bad { return yes ? self.put_hint() : none }
+        h.damage()
+        h.list := list
+        h.at := 0
+        h.says := says
+        h.bad := bad
+        h.news := bad ? says : (length(list) > 0 ? h.label() : says)
+        h.role := bad ? "alert" : "status"
+        h.shown := yes
+        if yes {
+            h.w := 0
+            self.put_hint()
+        }
+        h.damage()
+        return none
+    }
+    # Colors, what is pointed at, and the list of functions, after the text or the caret has changed.
+    proc renew() {
+        if not self.on { return none }
+        alloc cps := self.cps()
+        alloc point := self.point_sign()
+        alloc t := self.desk.table
+        if self.colors_for != cps {
+            self.colors_for := cps
+            self.colors := refs.colored(cps, point)
+            self.line.damage()
+            self.inside.damage()
+        }
+        alloc marks := []
+        for m in self.colors {
+            alloc id := m[3] == none ? self.sheet : self.desk.w.book.sheet_named(m[3])
+            if id == t.sheet { append(marks, [m[4], m[2]]) }
+        }
+        if marks != t.marks {
+            t.marks := marks
+            t.damage()
+        }
+        if self.wrong != "" { return none }
+        alloc at := self.place().caret_at()
+        alloc word := self.ref == none ? refs.word_at(cps, at, point) : none
+        alloc list := []
+        if word != none and length(word[1]) > 0 {
+            alloc big := str.to_upper(word[1])
+            for name, _ in formula.numbers { if str.starts_with(name, big) { append(list, name) } }
+            list := self.desk.functions_first(list, big)
+            if length(list) == 1 and list[0] == big { list := [] }
+            list := [[n, self.desk.told_function(n)] for n in list[:MOST]]
+        }
+        alloc says := ""
+        if length(list) == 0 {
+            alloc in_it := refs.function_at(cps, at, point)
+            if in_it != none and has_key(formula.numbers, in_it[0]) { says := self.desk.how_called(in_it[0], in_it[1]) }
+        }
+        return self.show_hint(list, says, false)
+    }
+    # A function of the list goes into the text.
+    proc take_function(i) {
+        alloc k := self.place()
+        alloc at := k.caret_at()
+        alloc cps := self.cps()
+        alloc word := refs.word_at(cps, at, self.point_sign())
+        if word == none { return true }
+        alloc name := utf8.cps(self.hint.list[i][0])
+        alloc open := at < length(cps) and cps[at] == 40
+        self.set_cps([*cps[:word[0]], *name, *(open ? [] : [40]), *cps[at:]], word[0] + length(name) + 1)
+        return true
+    }
+    # The colors of a line of a text: [[from, to, color], ...].
+    proc inks_of(k, line) {
+        if not self.on or length(self.colors) == 0 { return [] }
+        alloc from := k.flat([line, 0])
+        alloc to := from + length(k.edit.lines[line])
+        return [[core.most_of(m[0], from) - from, core.least_of(m[1], to) - from, m[2]] for m in self.colors if m[0] < to and m[1] > from]
+    }
+
+    # --- input methods, while the table has the keyboard ---
+
+    proc hold(cps, caret, parts) {
+        if length(cps) == 0 {
+            if self.held_only {
+                self.held_only := false
+                self.inside.hold([], 0, [])
+                self.inside.show(false)
+            }
+            return true
+        }
+        alloc t := self.desk.table
+        if not self.held_only {
+            self.held_only := true
+            self.sheet := t.sheet
+            self.r := t.at[0]
+            self.c := t.at[1]
+            self.inside.f := none
+            self.inside.edit.set_cps([])
+            self.inside.forget_rows()
+            self.inside.shown := true
+            t.see(self.r, self.c)
+            self.put()
+        }
+        self.inside.hold(cps, caret, parts)
+        self.put()
+        return true
+    }
+}

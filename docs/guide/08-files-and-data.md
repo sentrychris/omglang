@@ -14,7 +14,7 @@ files.save(notes, "milk\nbread\n")
 files.add_to(notes, "tea\n")
 
 emit read_file(notes)
-emit files.lines(notes)                 # [milk, bread, tea]
+emit files.lines(notes)                 # ["milk", "bread", "tea"]
 emit file_exists(notes)                 # true
 files.remove_tree(folder)
 ```
@@ -257,4 +257,4 @@ only the amounts should go into the file as plain numbers, without blanks and co
 
 </details>
 
-Next: [a program with a window](11-window.md)
+Next: [a web service](09-web-service.md)

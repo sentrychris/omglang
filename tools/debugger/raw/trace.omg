@@ -90,6 +90,7 @@ alloc PT_ATTACH        := 16
 alloc PT_DETACH        := 17
 alloc PT_SETOPTIONS    := 0x4200
 alloc PT_GETEVENTMSG   := 0x4201
+alloc PT_PEEKSIGINFO   := 0x4209          # signals that are still to come
 alloc OPTIONS          := 0x16            # tell of fork, vfork and exec
 alloc END_WITH_ME      := 0x100000        # and end the program when this one ends
 alloc ALL_CHILDREN     := 0x40000000      # __WALL
@@ -263,7 +264,7 @@ proc undo(regs) {
         alloc place := __peek64(traps + 16 * i)
         alloc from := place - AROUND
         alloc to := place + AROUND
-        if from < sp { from := sp & -8 }
+        if from < sp and sp < to { from := sp & -8 }
         if i == 0 and traps_n > 1 and to > __peek64(traps + 16) { to := __peek64(traps + 16) }
         if i > 0 {
             from := place
@@ -281,6 +282,81 @@ proc undo(regs) {
     return 0
 }
 
+# How long the instruction at `at` is, when it is one of those with which a proc ends in a call
+# (`mg_tcall` in src/backends/native-x64.omg): 0 for others.
+proc part_of_call(at) {
+    alloc start := __peek32(at) & 0xFFFFFF
+    if start == 0x5D8B4C or start == 0x458948 or start == 0x658D48 { return 4 }     # r11 := [rbp + 0], [rbp + 8 bits] := rax, rsp := rbp + 8 bits
+    if start == 0x858948 or start == 0xA58D48 { return 7 }                          # the same with 32 bits
+    if __peek32(at) == 0x24048B48 or __peek32(at) == 0x240C8948 { return 4 }        # rax := [rsp], [rsp] := rcx
+    if __peek32(at) == 0x24448B48 { return 5 }                                      # rax := [rsp + 8 bits]
+    if __peek32(at) == 0x24848B48 { return 8 }                                      # rax := [rsp + 32 bits]
+    return start == 0xDD894C ? 3 : 0                                                # rbp := r11
+}
+
+# A proc that ends with a call moves the way back to another place on the stack. In between it is only in
+# a register, where neither the debugger nor undo() would look for it, and there is no frame. So a program
+# that a signal has stopped there goes on to the beginning of the other proc first. Returns the
+# status, which is another one when it ended on the way.
+proc settle(pid, status) {
+    alloc sig := (status >> 8) & 0xFF
+    if (status & 0xFF) != 0x7F or __lsr(status, 16) != 0 { return status }
+    if sig == SIGTRAP or sig == SIGSEGV or sig == 7 or sig == 8 or sig == 4 { return status }
+    alloc regs := small + 2048
+    alloc code := small + 2304
+    if ptrace(PT_GETREGS, pid, 0, regs) < 0 { return status }
+    alloc from := __peek64(regs + RIP)
+    alloc here := from
+    alloc steps := 0
+    alloc before := 0                       # the instruction before this one
+    if move(SYS_PREAD, pid, here - 3, code, 8) != 8 { return status }
+    if (__peek32(code) & 0xFFFFFF) == 0xDD894C { before := 3 }
+    loop 1 {
+        __memset(code, 0, 16)
+        if move(SYS_PREAD, pid, here, code, 8) < 5 { return status }
+        if before == 3 and (__peek8(code) == 0xE9 or __peek8(code) == 0xEB) { break }
+        before := part_of_call(code)
+        if before == 0 { return status }
+        here += before
+        steps += 1
+    }
+    # To the other proc, unless there is a breakpoint, which has to be met.
+    alloc to := here + (__peek8(code) == 0xEB ? 2 + (__peek8(code + 1) ^ 0x80) - 0x80 : 5 + (__peek32(code + 1) ^ 0x80000000) - 0x80000000)
+    if move(SYS_PREAD, pid, to, code, 1) == 1 and __peek8(code) != INT3 { steps += 1 }
+    loop steps > 0 {
+        alloc r := one(pid)
+        if r != 0 { return r > 0 and (r & 0xFF) != 0x7F ? r : status }
+        steps -= 1
+    }
+    return status
+}
+
+# A program that is let go would stand for ever if a SIGSTOP that the debugger has sent were still to come.
+# So it comes now. `last` is the signal that the program is to get; returns the one that is left to give.
+proc without_stop(pid, last) {
+    alloc ask := small + 2048               # from which signal on, 1 for those of the whole process, how many
+    alloc i := 0
+    loop i < 64 {
+        __poke64(ask, i)
+        __poke64(ask + 8, 1 | 1 << 32)
+        if ptrace(PT_PEEKSIGINFO, pid, ask, ask + 16) < 1 { return last }
+        i += 1
+        if __peek32(ask + 16) == SIGSTOP {
+            alloc sig := 0
+            loop sig != SIGSTOP {
+                if ptrace(PT_CONT, pid, 0, last) < 0 { return 0 }
+                alloc r := 0 - EINTR
+                loop r == 0 - EINTR { r := __syscall(SYS_WAIT4, pid, small, ALL_CHILDREN, 0, 0, 0) }
+                if r < 0 or __peek8(small) != 0x7F { return 0 }     # it has ended
+                sig := __peek8(small + 1)
+                last := sig == SIGSTOP ? 0 : sig
+            }
+            i := 0
+        }
+    }
+    return last
+}
+
 # The debugger has gone. A program that ran before it came goes on without it.
 proc leave() {
     if held == 0 { return 0 }
@@ -296,10 +372,10 @@ proc leave() {
         alloc r := __syscall(SYS_WAIT4, held, small, stands ? ALL_CHILDREN | AT_ONCE : ALL_CHILDREN, 0, 0, 0)
         if r == 0 - EINTR { continue }
         if r < 0 { return 0 }
-        if r > 0 {
-            alloc status := __peek32(small)
+        if r > 0 or last == 0 {
+            alloc status := settle(held, r > 0 ? __peek32(small) : SIGSTOP << 8 | 0x7F)
             if (status & 0xFF) != 0x7F { return 0 }     # it has ended
-            last := __lsr(status, 16) != 0 ? 0 : (status >> 8) & 0xFF
+            if r > 0 { last := __lsr(status, 16) != 0 ? 0 : (status >> 8) & 0xFF }
             if ptrace(PT_GETREGS, held, 0, regs) < 0 { return 0 }
         }
         if last == SIGTRAP {
@@ -312,6 +388,7 @@ proc leave() {
         if last == SIGSTOP { asked := 0 }
         if last == SIGTRAP or last == SIGSTOP or last == SIGINT { last := 0 }
         if asked == 0 {
+            last := without_stop(held, last)
             ptrace(PT_DETACH, held, 0, last)
             return 0
         }
@@ -396,7 +473,7 @@ proc answer(n) {
     if what == GO_PAST and n == 1 { r := go_past(pid, a, __peek8(bytes)) }
     if what == SIGNAL { r := __syscall(SYS_KILL, pid, a, 0, 0, 0, 0) }
     if what == LET_GO {
-        r := ptrace(PT_DETACH, pid, 0, a)
+        r := ptrace(PT_DETACH, pid, 0, without_stop(pid, a))
         if pid == held { held := 0 }
     }
     if what == ONE { r := one(pid) }
@@ -431,7 +508,7 @@ proc tell_news() {
         alloc pid := __syscall(SYS_WAIT4, -1, small, ALL_CHILDREN | AT_ONCE, 0, 0, 0)
         if pid == 0 - EINTR { continue }
         if pid <= 0 { return 1 }
-        alloc status := __peek32(small)
+        alloc status := settle(pid, __peek32(small))
         alloc more := 0
         alloc event := __lsr(status, 16)
         if pid == fresh and (status & 0xFF) == 0x7F {

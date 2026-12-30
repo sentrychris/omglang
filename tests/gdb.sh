@@ -261,6 +261,26 @@ later = 22
 0
 " "$out"
 
+    # What the compiler adds is of no line, so `step` goes over it.
+    "$OMG_NATIVE" --build --debug tests/gdb/added.omg "$DEBUG_W/added" >/dev/null 2>"$DEBUG_W/log" ||
+        fail "a program with operators of a class and a generator builds" "$(cat "$DEBUG_W/log")"
+    out=$(debug_gdb tests/gdb/added.gdb "$DEBUG_W/added" | sed -E 's/^@ in //; s/@/ADDRESS/g')
+    assert_contains "step goes from line to line, and not into what the compiler added" "14	    alloc sum := a + b
+15	    for x in up(2) {
+up (n=2) at tests/gdb/added.omg:8
+8	proc up(n) {
+both (a=Length {cm: 1}, b=Length {cm: 2}) at tests/gdb/added.omg:15
+15	    for x in up(2) {
+16	        emit x
+0
+16	        emit x
+1
+18	    alloc all := [*up(3)]" "$out"
+    assert_contains "and a breakpoint in a generator" "up () at tests/gdb/added.omg:10
+10	        yield i
+i = 2
+n = 3" "$out"
+
     # Through C the variables have a letter before their name.
     if command -v cc >/dev/null; then
         out=$("$OMG_NATIVE" --emit-c --raw tests/gdb/raw.omg "$DEBUG_W/raw.c" 2>&1 &&

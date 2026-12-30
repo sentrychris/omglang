@@ -83,6 +83,7 @@ bin/omg foo.omg [args...]           # compile to machine code in memory and run
 bin/omg --vm foo.omg [args...]      # run on the bytecode interpreter
 bin/omg --profile foo.omg [args...] # run, and say which procs and lines took the time
 bin/omg --cover foo.omg [args...]   # run, and say which statements never ran (also --test --cover)
+bin/omg --doc list.sort_on          # what a builtin, a keyword, a module or a proc does; --doc sort looks for a word
 bin/omg                             # REPL
 bin/omg --build foo.omg foo         # native executable (ELF here)
 bin/omg --build foo.omg foo.exe --target windows-x64
@@ -132,7 +133,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
    colours in its grammar. All the rest is `tools/lsp`, which it carries as
    JavaScript, and `tools/debugger`
    ([ADR 91](docs/adr/0091-one-language-server.md)). A new builtin goes into
-   `tools/lsp/words.omg` and the grammar ([below](docs/agents/changing-omg.md#a-new-builtin)).
+   `src/words.omg` and the grammar ([below](docs/agents/changing-omg.md#a-new-builtin)).
 7. **Not to bring back:** the `omgc`, `omgcc` and `omgjs` binaries,
    `package.sh`, the `omglang-native` repository, committed web
    bundles. Their jobs are `omg --compile`, `--emit-c`, `--emit-js` and
@@ -146,12 +147,15 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/compiler.omg` | Lexer, parser, code generator, `.omgb` writer. One file, no imports, no `try`, no closures, by design |
 | `src/vm.omg` | The bytecode interpreter behind `omg --vm`, the REPL and every system without x86-64 code |
 | `src/diagnostics.omg` | Shows a syntax error with its line, a marker and a hint, and finds the ones after it |
+| `src/format.omg` | The one style of OMG: `omg --fmt`, the language server and `tools/dev/omg-fmt.omg` ([ADR 104](docs/adr/0104-one-way-to-write-a-program.md)) |
 | `src/types.omg` | Finds wrong kinds of values for `omg --check`, from types that are written and from what is stored where |
 | `src/flow.omg` | The same for the whole program: follows every value from the line that makes it to those that use it |
+| `src/outdated.omg` | What a program uses that will go away, for `omg --check` |
 | `src/profile.omg` | Watches a program for `omg --profile` and writes the report |
 | `src/cover.omg` | Adds up which statements ran for `omg --cover` and writes the report |
+| `src/doc.omg`, `src/words.omg` | What `omg --doc` says: reads the comments of modules (for `docs/std` too); the words about builtins, keywords and operators, which the language server shows as well |
 | `src/bytecode.omg` | Reads `.omgb` back in for the back ends and `--disasm` |
-| `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers) with `arm64.omg` (its instructions for ARM), `native-c.omg`, `native-js.omg`, `raw-c.omg` (raw mode as C, for other processors), `backend.omg` (shared scope analysis), `needed.omg` (leaves out the procs that nothing can reach), `asks.omg` (leaves out the questions if an operator meets an object), `kinds.omg` (what variables and lists can hold, for certain), `sources.omg` (which lists hold bytes, a guess), `homes.omg` (which variables of raw mode get a register), `inline.omg` (small procs of raw mode without a call), `rows.omg` (rows of tests as one jump), `dwarf.omg` (debug information) |
+| `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers) with `arm64.omg` (its instructions for ARM), `native-c.omg`, `native-js.omg`, `raw-c.omg` (raw mode as C, for other processors), `backend.omg` (shared scope analysis), `needed.omg` (leaves out the procs that nothing can reach), `asks.omg` (leaves out the questions if an operator meets an object), `kinds.omg` (what variables and lists can hold, for certain), `sources.omg` (which lists hold bytes, a guess), `homes.omg` (which variables of raw mode get a register), `inline.omg` (small procs of raw mode without a call), `small.omg` (small procs of ordinary programs without a call), `rows.omg` (rows of tests as one jump), `digests.omg` and `ciphers.omg` with `kernels.omg` (the inner loops of `std/crypto`), `dwarf.omg` (debug information) |
 | `src/runtime/` | What a built program carries: `x64/*.omg` (runtime in raw-mode OMG), `omg_rt.h`, `omg_rt.js`, `raw_rt.h` (raw mode through C) |
 | `src/browser/` | Entry points of the two web bundles (playground, explorer) |
 | `bin/` | The built toolchain and installed runtime copies. Generated |
@@ -162,10 +166,12 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `tools/os/` | OMG OS: kernel and drivers in raw mode, builder, installer |
 | `tools/desktop/`, `tools/ui/`, `tools/draw/`, `tools/apps/`, `tools/speech/`, `tools/typing/` | Its desktop: window server, shell, sound server, screen reader; the toolkit; the drawing library; the applications; the voice; Chinese, Japanese and Korean from the keyboard |
 | `tools/init/`, `tools/login/`, `tools/shell/`, `tools/unix/`, `tools/backup/`, `tools/power/` | Its first program, users and passwords, the command shell, commands, backups, batteries and lids |
+| `tools/sheet/` | Books of sheets: cells, 497 functions, undo, `.xlsx`, `.ods` and `.csv`, for the spreadsheet in `tools/apps/sheets/` |
 | `tools/lsp/`, `tools/debugger/` | For who writes programs in OMG: the language server and the debugger, for editors and as commands |
 | `tools/usb/` | Files of cameras and phones on USB |
 | `tools/camera/` | Webcams: the driver as a program, the command `camera` and the window |
 | `tools/touchpad/` | Touchpads of notebooks on I2C, as a program: the controller, HID over I2C, what fingers mean |
+| `tools/bluetooth/` | Keyboards and mice on Bluetooth, as a program: the adapter, HCI, pairing, HID |
 | `tools/wifi/` | Wireless networks, as a program: the adapter, 802.11, WPA2 and WPA3 |
 | `tools/` | Other large programs in OMG: HTTP server, SQL database, video player, readers for music files (`tools/audio`), web browser with its own JavaScript engine and TLS, the `nano` editor |
 | `docs/` | The human manual, numbered `01` to `12`; `docs/spec/` the rules of the language, `docs/adr/` decisions, `docs/engineering/` dated notes |

@@ -14,6 +14,7 @@ if [ "$(omg_default_target)" = c ]; then
 fi
 
 cd "$REPO_ROOT"
+source tests/conformance/check.sh
 MEM_W="$TMPDIR_TEST/memory"
 MEM_EXE="$(basename "$OMG_NATIVE")"
 
@@ -70,23 +71,16 @@ mem_wrong "a value that is counted and not held" \
     "rt_drop_held(t, __peek64(it))" "rt_drop(0, 0)" "nobody holds this value, and it is still there"
 
 section "The language's tests look after their memory"
-mem_one() {
-    local file="$1" want="${1%.omg}.expected" name dir
-    name="$(basename "$file" .omg)"
-    dir="$MEM_W/one/$name"
-    [ -f "$want" ] || return 0
-    mkdir -p "$dir"
-    "$MEM_W/right/$MEM_EXE" --build "$file" "$dir/built" >/dev/null 2>&1
-    (cd "$MEM_W/place" && "$dir/built") > "$dir/out" 2>&1 </dev/null
-    tr -d '\r' < "$dir/out" | cmp -s - "$want" ||
-        { echo "$name: $(grep -a -B1 '^memory: ' "$dir/out" | head -c 300 | tr '\n' ' ')"; }
-    rm -f "$dir/built" "$dir/built.exe"
-}
-export -f mem_one
-export MEM_W MEM_EXE
 corpus_place "$MEM_W/place"
-mem_bad="$(ls tests/conformance/*.omg | xargs -P "${OMG_TEST_JOBS:-$(nproc 2>/dev/null || echo 4)}" -I{} bash -c 'mem_one {}')"
-assert_eq "$(ls tests/conformance/*.expected | wc -l | tr -d ' ') programs of the language's tests, built" "" "$mem_bad"
+mem_exe="${OMG_WINDOWS:+.exe}" mem_t=$'\t' mem_files=""
+for file in tests/conformance/*.omg; do
+    [ -f "${file%.omg}.expected" ] || continue
+    dir=${file##*/} dir="$MEM_W/corpus/${dir%.omg}" mem_files="$mem_files $file"
+    echo "$dir$mem_t$MEM_W/right/$MEM_EXE$mem_t--build$mem_t$file$mem_t$dir/built$mem_exe$mem_t;$mem_t$dir/built$mem_exe"
+done > "$MEM_W/corpus.list"
+run_many "$MEM_W/corpus.list" "$MEM_W/place"
+# shellcheck disable=SC2086
+assert_eq "$(echo $mem_files | wc -w | tr -d ' ') programs of the language's tests, built" "" "$(not_as_expected "$MEM_W/corpus" $mem_files)"
 
 mkdir -p "$MEM_W/one"
 "$MEM_W/right/$MEM_EXE" --build tests/regression/webs_of_values.omg "$MEM_W/one/webs" >/dev/null 2>&1
@@ -128,6 +122,7 @@ mem_ways() {
 }
 assert_eq "it runs programs in its own process" "" "$(mem_ways)"
 assert_eq "and on the VM" "" "$(mem_ways --vm)"
-mem_shown="$("$MEM_W/omg/$MEM_EXE" --check tests/conformance/oop.omg 2>&1; "$MEM_W/omg/$MEM_EXE" --fmt src/bytecode.omg 2>&1;
+cp src/bytecode.omg "$MEM_W/laid_out.omg"       # --fmt writes the file
+mem_shown="$("$MEM_W/omg/$MEM_EXE" --check tests/conformance/oop.omg 2>&1; "$MEM_W/omg/$MEM_EXE" --fmt "$MEM_W/laid_out.omg" 2>&1;
     "$MEM_W/omg/$MEM_EXE" --emit-c src/bytecode.omg "$MEM_W/x.c" 2>&1; "$MEM_W/omg/$MEM_EXE" --emit-js src/bytecode.omg "$MEM_W/x.js" 2>&1)"
 assert_eq "it checks, lays out and translates programs" "" "$(printf '%s' "$mem_shown" | grep -a '^memory: ')"

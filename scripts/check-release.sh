@@ -87,6 +87,10 @@ if [ "$KIND" = c ]; then
     # Without -O1, which takes minutes: this looks whether it works, not how fast.
     # shellcheck disable=SC2086
     if out=$(cc -O0 -w omg-debug.c -o bin/omg-debug -lm $LIBS 2>&1); then ok "omg-debug.c compiles"; else bad "omg-debug.c compiles" "$out"; fi
+    # There is one that omg runs, and this one, which takes its place.
+    case "$(bin/omg-pkg --help 2>&1)" in *"packages for projects"*) ok "omg-pkg runs as it is" ;; *) bad "omg-pkg runs as it is" "$(bin/omg-pkg --help 2>&1)" ;; esac
+    # shellcheck disable=SC2086
+    if out=$(cc -O0 -w omg-pkg.c -o bin/omg-pkg -lm $LIBS 2>&1); then ok "omg-pkg.c compiles"; else bad "omg-pkg.c compiles" "$out"; fi
 fi
 PATH="$PWD/bin:$PATH"
 same "omg --version" "omg $VERSION" "$(omg --version 2>&1 | tr -d '\r')"
@@ -229,7 +233,7 @@ if ls "$DIST"/omg-os-kernel-*.zip >/dev/null 2>&1; then
     echo "== OMG OS"
     boots "omg-os-$version" 512M '^init: desktop: up after' "it boots, its self-test passes, and the desktop comes up"
 
-    same "the licences that have to go with it are there" "AV1-PATENTS.txt iwlwifi-LICENSE.txt mt7601u-LICENSE.txt" "$(ls "$WORK/omg-os-$version/licenses" 2>&1 | xargs)"
+    same "the licences that have to go with it are there" "AV1-PATENTS.txt ibt-LICENSE.txt iwlwifi-LICENSE.txt mt7601u-LICENSE.txt" "$(ls "$WORK/omg-os-$version/licenses" 2>&1 | xargs)"
 
     echo "== The kernel of OMG OS"
     boots "omg-os-kernel-$version" 128M '^\[SELFTEST\] RESULT PASS' "it boots, and its self-test passes"

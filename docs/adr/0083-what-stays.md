@@ -32,8 +32,9 @@ A version is X.Y.Z, as for [packages](0011-packages.md).
 | Part | Promise |
 | ---- | ------- |
 | The language | What [the specification](../spec/README.md) says |
-| Builtins, and the names of `std/` | Names, the order of parameters, default values, what comes back, and the kinds of errors that the documentation names |
+| Builtins, and the names of `std/` | Names, the order of parameters, from 1.0 on their names too ([86](README.md)), default values, what comes back, and the kinds of errors that the documentation names |
 | The command `omg` | Its options, and that it ends with 0 or not. What it prints for people is not promised; `omg --version` has the number |
+| The style of `omg --fmt` ([104](README.md)) | A file that is in it stays in it with every Z. A new Y may change the style, and the changelog says so |
 | Files | What `value_to_bytes` writes can be read by every later version, and so can `omg.toml` and `omg.lock` |
 
 Nothing is promised about these. Whoever uses them has to look at each new version:
@@ -53,11 +54,13 @@ Nothing is promised about these. Whoever uses them has to look at each new versi
 
 1. **What is new was an error before.** New syntax has to be a SyntaxError in the version before. A new
    word is a word only where no name can stand (`type Pet := ...`), so no program loses the name of a
-   variable. A new builtin steps back behind a proc or class of the program with its name, as all do.
+   variable. A new builtin steps back behind whatever the program declares with its name, as all do
+   ([105](0105-a-variable-is-called-by-its-name.md)).
 2. **Nothing changes its meaning without a word.** A line may stop to compile, or raise where it did
    not. It may not go on and do something else. Where the meaning of a form has to change, there is a
    version in between in which it is an error. Only for how a value is shown there can be none: that changes once,
-   before 1.0 and in one version ([80](0080-operators-for-classes.md), [103](0103-texts-in-lists-are-in-quotes.md)).
+   before 1.0 and in one version ([80](0080-operators-for-classes.md), [103](0103-texts-in-lists-are-in-quotes.md),
+   [115](0115-none-is-shown-as-none.md)).
 3. **What goes away is outdated first.** It keeps working, is marked with what to write in its
    place, and `omg --check` names each line that uses it. Before 1.0 it goes away with the next Y at
    the earliest, and what `std/` has marked goes away only with 1.0, all at once. From 1.0 on it stays
@@ -94,8 +97,8 @@ names: `except err: ValueError | FileError`.
 
 ### How outdated things are marked
 
-With a comment in the line above the `proc`, `class`, `alloc` or `type`, in exactly this form. The version
-is the first that has the mark, and the rest says what to write in its place:
+With a comment right above the `proc`, `class`, `alloc` or `type`, in exactly this form. The version
+is the first that has the mark, and the rest, which may go on in the next lines, says what to write in its place:
 
 ```
 # Outdated since 0.4.0: use csv.parse(text, {delim: ";"}).
@@ -103,7 +106,8 @@ proc parse_with_delim(text: String, delim: String): [[String]] { ... }
 ```
 
 `omg --check` and the language server read it, for modules of `std/`, of a package and of the
-program itself. Outdated syntax and builtins are known to the compiler. An outdated thing is no error:
+program itself. They name each line in another file of the program that uses it, not those in `std/`
+and in packages. Outdated syntax and builtins are known to the compiler. An outdated thing is no error:
 `omg --check` still ends with 0.
 
 ### Repairs for older versions
@@ -133,6 +137,10 @@ programs. The maintainer decides whether and when.
   The suite `kept` runs them with the toolchain of today. Whatever comes out differently has to stand in
   a list beside them with the reason, and that list is what the changelog says about breaking programs.
   A release adds its own.
+- **So do the names.** `tests/kept/names.txt` lists the options, the builtins, the kinds of errors and what is public
+  in `std/`, with parameters, defaults and types, as the last version had them. The same suite fails when one is gone or
+  would refuse a call that it took. From the version on that has arguments with names
+  ([86](README.md)), another name of a parameter counts too.
 
 ## Why not something else
 
@@ -148,5 +156,6 @@ programs. The maintainer decides whether and when.
 ## Consequences
 
 - Threads that change what programs see write down whether it can break one, and the changelog has it.
-- `omg --check` has to learn about outdated things (part of L68).
+- `omg --check` reads the marks ([`src/outdated.omg`](../../src/outdated.omg)), at the top level of modules: which class an object has is not
+  known for certain, so methods and fields are not looked at. The language server has to learn it (part of L68).
 - Whoever takes something out of `std/` before 1.0 is wrong, even when nothing in this repository uses it.

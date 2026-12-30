@@ -8,13 +8,14 @@ Taking paths of files apart and putting them together.
 import "std/path" as path
 ```
 
-Works on texts only: nothing here looks at a disk (that is `std/files`). Both `/` and
-`\` separate, and drive letters of Windows (`C:/a`, `C:\a`, `C:a`) are kept, on every
-system. What comes back is written with `/`, which Windows understands too.
+Works on texts only: nothing here looks at a disk (that is `std/files`). `/` separates on
+every system. On Windows `\` does so too, a path can begin with a drive (`C:/a`, `C:a`),
+and what comes back is written with `/`, which Windows understands. On Linux and macOS `\`
+and `:` are letters of a name like others.
 
 | | |
 | --- | --- |
-| [`is_abs`](#is_abs) | Does this path begin at the top, with `/`, `\` or a drive such as `C:/`? |
+| [`is_abs`](#is_abs) | Does this path begin at the top, with `/`? |
 | [`normalize`](#normalize) | The same path written in the shortest way: without `.`, `..`, doubled separators and one at the end. |
 | [`join`](#join) | Two parts of a path put together. |
 | [`join_all`](#join_all) | Any number of parts put together. |
@@ -32,11 +33,10 @@ system. What comes back is written with `/`, which Windows understands too.
 path.is_abs(p: String): Bool
 ```
 
-Does this path begin at the top, with `/`, `\` or a drive such as `C:/`?
+Does this path begin at the top, with `/`? On Windows also with `\` or a drive, `C:/`.
 
 ```omg
 path.is_abs("/etc/hosts")                  # true
-path.is_abs("C:/Users")                    # true
 path.is_abs("notes/a.txt")                 # false
 ```
 
@@ -51,7 +51,7 @@ one at the end. `..` never leads above the top.
 
 ```omg
 path.normalize("a//b/./c/../d/")           # "a/b/d"
-path.normalize("C:\\Users\\ada")           # "C:/Users/ada"
+path.normalize("/home/ada/../eve")         # "/home/eve"
 path.normalize("")                         # "."
 ```
 

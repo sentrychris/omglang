@@ -100,6 +100,48 @@ omg-9.2.0-$IN_KIND" "$(ls "$home/.omg")"
     echo mine > "$home/.local/bin/omg"
     out=$(in_run --from "$IN_W/release-9.2.0")
     assert_eq "$sh: a file of somebody else's stays" "mine omg-9.1.0-$IN_KIND" "$(cat "$home/.local/bin/omg") $(cd "$home/.omg" && ls -d omg-*)"
+    rm "$home/.local/bin/omg"
+    ln -s "../../dev/omg" "$home/.local/bin/omg"
+    out=$(in_run --from "$IN_W/release-9.2.0")
+    assert_contains "$sh: a link of somebody else's, too" "is there and is not from here" "$out"
+    in_run --uninstall >/dev/null
+    assert_eq "$sh: also when omg goes" "../../dev/omg" "$(readlink "$home/.local/bin/omg")"
+    rm "$home/.local/bin/omg"
+
+    # A folder of the person, with names that begin as ours.
+    mkdir -p "$home/src/omg-notes"
+    echo mine > "$home/src/omg-notes/a.omg"
+    in_there() { env -i HOME="$home" SHELL=/bin/bash PATH=/usr/bin:/bin OMG_HOME="$home/src" "$sh" scripts/install.sh "$@" 2>&1; }
+    assert_contains "$sh: a folder that holds other files is refused" "holds files that this script has not put there" "$(in_there --from "$IN_W/release-9.1.0")"
+    mv "$home/src/omg-notes" "$home/omg-notes"
+    in_there --from "$IN_W/release-9.1.0" >/dev/null
+    mv "$home/omg-notes" "$home/src/omg-notes"
+    in_there --from "$IN_W/release-9.2.0" >/dev/null
+    assert_eq "$sh: what is put beside omg later stays" "omg-9.2.0-$IN_KIND omg-notes" "$(cd "$home/src" && ls -d omg-* | tr '\n' ' ' | sed 's/ $//')"
+    in_there --uninstall >/dev/null
+    assert_eq "$sh: also when omg goes from there" "omg-notes" "$(ls "$home/src")"
+
+    # Lines with letters from before UTF-8, and another shell than when it was installed.
+    printf 'export ONE=1\nexport NAME="Ren\351"\nexport TWO=2\n' > "$home/.bashrc"
+    cp "$home/.bashrc" "$home/.bash_profile"
+    cp "$home/.bashrc" "$home/before"
+    in_run --from "$IN_W/release-9.1.0" >/dev/null
+    env -i HOME="$home" SHELL=/bin/zsh LC_ALL=C.UTF-8 PATH=/usr/bin:/bin "$sh" scripts/install.sh --uninstall >/dev/null 2>&1
+    assert_eq "$sh: the files of the shell are the same afterwards" "same same" \
+        "$(cmp -s "$home/before" "$home/.bashrc" && echo same) $(cmp -s "$home/before" "$home/.bash_profile" && echo same)"
+
+    # On a Mac bash reads only one of its files. It is said to be one here, and `uname` is all it asks.
+    mkdir -p "$IN_W/mac"
+    printf '#!/bin/sh\n[ "$*" = -m ] && echo %s || echo Darwin\n' "$(uname -m)" > "$IN_W/mac/uname"
+    chmod +x "$IN_W/mac/uname"
+    rm "$home/.bash_profile"
+    echo 'export FROM_PROFILE=yes' > "$home/.profile"
+    in_mac() { env -i HOME="$home" SHELL=/bin/bash PATH="$IN_W/mac:/usr/bin:/bin" "$sh" -c '. "$1"' sh "$IN_W/shell_file.sh"; }
+    sed -n '/^shell_file()/,/^}/p' scripts/install.sh > "$IN_W/shell_file.sh"
+    echo shell_file >> "$IN_W/shell_file.sh"
+    assert_eq "$sh: on a Mac the file that bash reads already" "$home/.profile" "$(in_mac)"
+    rm "$home/.profile"
+    assert_eq "$sh: or a new one" "$home/.bash_profile" "$(in_mac)"
 }
 
 in_windows() {
@@ -177,6 +219,10 @@ for in_chip in x64 arm64; do
     mkdir -p "$IN_W/$in_name/bin"
     cp -R "${OMG_NATIVE%/*}/std" "${OMG_NATIVE%/*}/x64" "$IN_W/$in_name/bin/"
     cp "$OMG_NATIVE" "$IN_W/$in_name/bin/omg"
+    for in_beside in omg-debug omg-lsp omg-pkg $([ "$in_chip" = arm64 ] || echo omg-trace); do
+        printf '#!/bin/sh\necho %s\n' "$in_beside" > "$IN_W/$in_name/bin/$in_beside"
+        chmod +x "$IN_W/$in_name/bin/$in_beside"
+    done
     cp -R examples LICENSE CHANGELOG.md "$IN_W/$in_name/"
     [ -n "$OMG_WINDOWS" ] || tar -C "$IN_W" -czf "$in_dist/$in_name.tar.gz" "$in_name"
     rm -r "${IN_W:?}/$in_name"
@@ -224,6 +270,8 @@ if [ "$IN_KIND" = linux-x64 ] && command -v dpkg-deb >/dev/null 2>&1 && command 
     dpkg-deb -x "$in_dist/omglang_${in_version}_amd64.deb" "$IN_W/debian"
     assert_eq ".deb: omg finds its files through its link" "Hello, World!" \
         "$("$IN_W/debian/usr/bin/omg" "$IN_W/debian/usr/share/doc/omglang/examples/hello_world.omg" 2>&1)"
+    assert_eq ".deb: and what belongs to it, the debugger's helper beside it" "omg omg-debug omg-lsp omg-pkg omg-trace" \
+        "$(LC_ALL=C ls "$IN_W/debian/usr/bin" | tr '\n' ' ')$("$IN_W/debian/usr/lib/omglang/omg-trace")"
     assert_eq ".deb: it comes before the version itself" "amd64 yes" \
         "$(dpkg-deb -f "$in_dist/omglang_${in_version}_amd64.deb" Architecture) $(dpkg --compare-versions "$(dpkg-deb -f "$in_dist/omglang_${in_version}_amd64.deb" Version)" lt 9.4.0 && echo yes)"
     assert_eq ".deb: nobody may write to it but root" "" "$(dpkg-deb -c "$in_dist/omglang_${in_version}_arm64.deb" | grep -Ev '^(drwxr-xr-x|-rw-r--r--|-rwxr-xr-x|lrwxrwxrwx) root/root')"

@@ -113,9 +113,14 @@ proc all_tokens(b: [Int], starts: [Int], file: String, errors: List): [List]? {
     alloc head := cc.strip_header(b)
     alloc at := head[0]
     alloc line := head[1]
+    alloc letters := true
     loop true {
         alloc bad := none
         try {
+            if letters {
+                letters := false
+                cc.check_utf8(b, file)
+            }
             append_plain(tokens, cc.tokenize_at(b, file, at, line))
         } except err {
             bad := read_error(err)
@@ -242,11 +247,21 @@ alloc DECLARES := ["ALLOC", "FUNC", "CLASS", "AS"]
 # The declaration of the name that comes first, in no proc or class.
 proc first_declared(tokens: [List]?, name: String, before: Int): List? {
     alloc bodies := []         # for each open brace: is it around a proc or class?
+    alloc blocks := []         # and which token it is
+    alloc found := []          # [the name, the open braces around it or [], if it is no `alloc`]
     alloc inside := 0          # how many of those there are
     alloc round := 0           # open parentheses
     alloc waits := -1          # how many there were at a `proc` whose body has not begun
     for i, t in tokens {
-        if t[3] >= before { return none }
+        if t[3] >= before {
+            alloc here := i > 0 and tokens[i - 1][0] in ["FUNC", "CLASS", "AS"] ? [] : blocks
+            # One in another block is not in the way.
+            for [first, there] in found {
+                alloc both := length(there) < length(here) ? length(there) : length(here)
+                if there[:both] == here[:both] { return first }
+            }
+            return none
+        }
         match t[0] {
             case "LPAREN" { round += 1 }
             case "RPAREN" { round -= 1 }
@@ -255,17 +270,23 @@ proc first_declared(tokens: [List]?, name: String, before: Int): List? {
                 # Not that of `proc f(): {Int}`.
                 alloc body := waits == round and not (tokens[i - 1][0] in ["COLON", "PIPE", "LBRACK", "LBRACE"])
                 append(bodies, body)
+                append(blocks, i)
                 if body {
                     waits := -1
                     inside += 1
                 }
             }
-            case "RBRACE" { if length(bodies) > 0 and list_pop(bodies) { inside -= 1 } }
+            case "RBRACE" {
+                if length(bodies) > 0 {
+                    list_pop(blocks)
+                    if list_pop(bodies) { inside -= 1 }
+                }
+            }
             case "ID" {
                 if inside == 0 and t[1] == name and i > 0 {
-                    if tokens[i - 1][0] in DECLARES { return t }
+                    if tokens[i - 1][0] in DECLARES { append(found, [t, tokens[i - 1][0] == "ALLOC" ? blocks[:] : []]) }
                     # `type NAME :=` at the top level, where `type` is a word.
-                    if tokens[i - 1][0] == "ID" and tokens[i - 1][1] == "type" and tokens[i + 1][0] == "ASSIGN" { return t }
+                    if tokens[i - 1][0] == "ID" and tokens[i - 1][1] == "type" and tokens[i + 1][0] == "ASSIGN" { append(found, [t, []]) }
                 }
             }
         }
@@ -327,6 +348,7 @@ alloc WORDS := freeze({
     "switch": "a choice is written 'match VALUE { case 1 { ... } else { ... } }'",
     "catch": "errors are caught with 'try { ... } except e { ... }'",
     "throw": "an error is raised with 'raise(\"what went wrong\")'",
+    "raise": "it is called like a proc: 'raise(\"ValueError\", \"what went wrong\")'",
     "elseif": "it is written 'elif'",
     "elsif": "it is written 'elif'",
     "typedef": "a type gets a name with 'type Name := Int | String'",
@@ -385,6 +407,23 @@ proc has_an_if(tokens: [List]?, j: Int): Bool {
     return false
 }
 
+# Does token `j` stand in a block that begins in its line?
+proc in_a_block(tokens: [List]?, j: Int): Bool {
+    for i in first_in_line(tokens, j)..j { if tokens[i][0] == "LBRACE" { return true } }
+    return false
+}
+
+# Is token `j` an operator between two values that are a statement of their own?
+proc value_alone(tokens: [List]?, j: Int): Bool {
+    if tokens[j][0] not in ["PLUS", "MINUS", "STAR", "SLASH", "DSLASH", "PERCENT", "POW", "EQ", "NE", "LT", "GT", "LE", "GE", "AND", "OR"] { return false }
+    alloc i := j - 1
+    loop i >= 0 and tokens[i][0] not in ["NL", "LBRACE", "RBRACE"] {
+        if tokens[i][0] not in ["ID", "NUM", "STR", "DOT", "LPAREN", "RPAREN", "LBRACK", "RBRACK", "COMMA"] { return false }
+        i -= 1
+    }
+    return i < j - 1
+}
+
 # Is token `j` between the parentheses of a proc's parameters?
 proc in_a_head(tokens: [List]?, j: Int): Bool {
     alloc deep := 0
@@ -400,20 +439,53 @@ proc in_a_head(tokens: [List]?, j: Int): Bool {
     return false
 }
 
+# About a byte that is no UTF-8. Nearly always it is a letter in the encoding that Windows used
+# before, where most of the letters of western Europe have the number that they have in Unicode.
+proc encoding_hint(b: [Int], at: Int): String {
+    alloc c := b[at]
+    alloc d := at + 1 < length(b) ? b[at + 1] : 0
+    if at == 0 and (c == 255 and d == 254 or c == 254 and d == 255) { return "this file is in UTF-16; save it as UTF-8" }
+    if c < 192 or d >= 128 { return "save the file as UTF-8" }
+    alloc letter := bytes_to_string([192 | c >> 6, 128 | c & 63])
+    return f"in Windows-1252 this is '{letter}'; save the file as UTF-8"
+}
+
+# Is token `j` an argument of a call, not deeper inside of one?
+proc in_a_call(tokens: [List]?, j: Int): Bool {
+    alloc deep := 0
+    alloc i := j - 1
+    loop i > 0 {
+        alloc kind := tokens[i][0]
+        if kind in ["RPAREN", "RBRACKET", "RBRACE"] { deep += 1 }
+        if kind in ["LPAREN", "LBRACKET", "LBRACE"] {
+            if deep == 0 { return kind == "LPAREN" and tokens[i - 1][0] in ["ID", "RPAREN", "RBRACKET"] and in_a_head(tokens, j) == false }
+            deep -= 1
+        }
+        i -= 1
+    }
+    return false
+}
+
+# Does token `j` stand behind the first word of an argument, as in `f(1, width = 3)`?
+proc behind_a_name(tokens: [List]?, j: Int): Bool {
+    return j > 1 and tokens[j - 1][0] in ["ID", "STR"] and tokens[j - 2][0] in ["LPAREN", "COMMA", "NL"] and in_a_call(tokens, j)
+}
+
 proc character_hint(b: [Int], at: Int, tokens: [List]?, j: Int): String? {
     alloc c := b[at]
     alloc d := at + 1 < length(b) ? b[at + 1] : 0
     if c == 61 and at > 1 and b[at - 1] == 61 and b[at - 2] == 33 { return "two values are compared with '!='" }
     if c == 61 and at > 0 and b[at - 1] == 61 { return "two values are compared with '=='" }
-    if c == 61 and d != 62 {
+    if c == 61 and d != 62 and not in_a_block(tokens, j) {
         alloc first := first_in_line(tokens, j)
         if tokens[first][0] == "FOR" { return FOR_HINT }
         if tokens[first][0] == "FUNC" {
             return in_a_head(tokens, j) ? "what a parameter is when nothing is given is written 'name := value'" : BODY_HINT
         }
     }
-    if c == 61 and d == 62 and tokens[first_in_line(tokens, j)][0] == "FUNC" { return BODY_HINT }
+    if c == 61 and d == 62 and tokens[first_in_line(tokens, j)][0] == "FUNC" and not in_a_block(tokens, j) { return BODY_HINT }
     if c == 61 and d == 62 { return "a function without a name is written 'proc(x) { return ... }'" }
+    if c == 61 and behind_a_name(tokens, j) { return named_hint(tokens[j - 1][1]) }
     if c == 61 { return "':=' gives a variable a value, '==' compares" }
     if c == 33 { return "it is written 'not'" }
     if c == 39 or c == 96 { return "text goes in double quotes" }
@@ -421,11 +493,16 @@ proc character_hint(b: [Int], at: Int, tokens: [List]?, j: Int): String? {
     return none
 }
 
+proc named_hint(name: String): String { return f"an argument names its parameter with ':', as in 'f({name}: 1)'" }
+
 alloc FOR_HINT := "to count, it is written 'for i in 0..10 { ... }', and for a list 'for x in xs { ... }'"
 alloc BODY_HINT := "what a proc does stands in braces: 'proc name(x) { return ... }'"
+alloc LOOP_HINT := "'loop' needs a condition: 'loop true { ... }'"
+alloc QUOTE_HINT := "a text ends with \", and one inside it is written \\\""
+alloc CHOICE_HINT := "one of two values is written 'CONDITION ? this : other'"
 alloc ELSE_HINT := "what is for all other values is written 'else { ... }'"
 alloc VALUE_HINT := "each key has its value behind it: '{name: name}'"
-alloc KEY_HINT := "a key that is a word of the language goes in quotes"
+alloc WORKED_OUT_HINT := "a key that is worked out stands in brackets: '{[name]: value}'"
 
 # For --check: kinds of errors in an `except` that nothing raises, and that are nearly
 # the name of one that is there. (Another program may raise what this one does not, by a
@@ -460,6 +537,7 @@ alloc TYPES := freeze({
 # A hint for the error `e` at token `j`, or none.
 proc hint_for(e: Dict?, b: [Int], tokens: [List]?, j: Int, open: List?): String? {
     alloc t := tokens[j]
+    if begins(e.what, "The text is not in UTF-8") { return encoding_hint(b, e.at) }
     alloc hint := word_hint(tokens, j)
     if hint != none { return hint }
     if begins(e.what, "Unexpected character") { return character_hint(b, e.at, tokens, j) }
@@ -470,12 +548,18 @@ proc hint_for(e: Dict?, b: [Int], tokens: [List]?, j: Int, open: List?): String?
         return "0 goes with neither a side nor a comma, and x, X, b and o go with neither a comma nor digits"
     }
     if e.at < t[3] or e.at >= t[4] and t[0] != "EOF" { return none }
-    if t[0] == "FSTR" { return none }
+    if t[0] == "FSTR" {
+        return begins(e.what, "Unexpected token '<eof>'") ? "between { and } stands one whole value; a brace itself is written {{" : none
+    }
     if t[0] == "MINUS" and j + 1 < length(tokens) and tokens[j + 1][0] == "GT" and tokens[j + 1][3] == t[4] {
         return "what a proc gives stands behind a colon: 'proc(x: Int): Int'"
     }
     alloc before := j > 0 ? tokens[j - 1] : ["NL", "", 0, 0, 0]
     alloc first := tokens[first_in_line(tokens, j)][0]
+    if before[1] == "yield" and before[0] == "ID" {
+        if t[0] == "STAR" { return "what another one yields is handed on with 'for x in other { yield x }'" }
+        return "'yield' is a statement and has no value: it stands in a line of its own"
+    }
     alloc no_end := begins(e.what, "Expected identifier after '.'") and j > 1 and tokens[j - 2][0] == "NUM"
     if no_end or t[0] == "DOT" and begins(e.what, "Unexpected token") and j + 1 < length(tokens) and tokens[j + 1][0] == "NUM" {
         return "a number has digits on both sides of the point: 0.5"
@@ -489,8 +573,16 @@ proc hint_for(e: Dict?, b: [Int], tokens: [List]?, j: Int, open: List?): String?
         return "it is written without the parentheses: 'for x in xs { ... }'"
     }
     if begins(e.what, "Expected string literal after 'import'") and t[0] == "ID" {
-        alloc from := t[1] in cc.CC_STD ? "std/" + t[1] : t[1] + ".omg"
-        return "a file is imported with 'import \"" + from + "\" as " + t[1] + "'"
+        alloc name := t[1]
+        # `import std/str`
+        if name == "std" and j + 2 < length(tokens) and tokens[j + 1][0] in ["SLASH", "DOT"] and tokens[j + 2][0] == "ID" { name := tokens[j + 2][1] }
+        alloc from := name in cc.CC_STD ? "std/" + name : name + ".omg"
+        alloc called := name
+        for i in j..length(tokens) - 1 {
+            if tokens[i][0] == "NL" { break }
+            if tokens[i][0] == "AS" and tokens[i + 1][0] == "ID" { called := tokens[i + 1][1] }
+        }
+        return "a file is imported with 'import \"" + from + "\" as " + called + "'"
     }
     if begins(e.what, "Expected 'as' but got") and before[0] == "STR" {
         alloc path := before[1] in cc.CC_STD ? "std/" + before[1] : before[1]
@@ -505,22 +597,36 @@ proc hint_for(e: Dict?, b: [Int], tokens: [List]?, j: Int, open: List?): String?
         return t[1] in ["default", "_"] ? ELSE_HINT : "each choice is written 'case VALUE { ... }'"
     }
     if begins(e.what, "Expected 'in' but got") { return FOR_HINT }
-    if begins(e.what, "Expected parameter name") and t[0] in ["STAR", "DOT", "DOTDOT", "POW"] {
+    if begins(e.what, "Expected parameter name") and t[0] == "STARSTAR" { return "for options with any names, let it take a dict" }
+    if begins(e.what, "Expected parameter name") and t[0] in ["STAR", "DOT", "DOTDOT"] {
         return "a proc takes as many values as it names; for more, let it take a list"
+    }
+    if begins(e.what, "Expected parameter name") and t[0] == "SELF" {
+        return "a method has 'self' without naming it: 'proc init(name) { self.name := name }'"
+    }
+    if begins(e.what, "Expected '.' after 'super'") {
+        return "what the class above does is called by its name: 'super.init(x)'"
     }
     if begins(e.what, "Expected ')' but got") {
         if t[0] == "ID" and before[0] == "ID" and has_key(TYPES, before[1]) and in_a_head(tokens, j) {
             return "the type stands behind the name: '" + t[1] + ": " + TYPES[before[1]] + "'"
         }
         if t[0] == "COMMA" { return "several values together are a list: '[1, 2]'" }
+        if t[0] == "ASSIGN" and behind_a_name(tokens, j) { return named_hint(before[1]) }
+        if t[0] == "COLON" and before[0] == "STR" and behind_a_name(tokens, j) {
+            return "the name of a parameter goes without quotes: 'f(" + before[1] + ": 1)'"
+        }
+    }
+    if open != none and open[0] == "LBRACE" and t[0] != "EOF" {
+        alloc k := token_at(tokens, open[3], 0)
+        if k > 0 and tokens[k - 1][0] == "LOOP" { return LOOP_HINT }
     }
     if begins(e.what, "Invalid dict key") {
-        if cc.keyword_kind(t[1]) != "" { return KEY_HINT }
         alloc alone := j + 1 < length(tokens) and tokens[j + 1][0] in ["COMMA", "RBRACE"]
         if alone and t[0] == "ID" { return VALUE_HINT }
         if alone and t[0] in ["NUM", "STR"] { return "a set is made with 'set.from_list([1, 2])', of the module std/set" }
-        if t[0] == "NUM" { return "the keys of a dict are strings" }
-        return none
+        if t[0] == "NUM" { return "the keys of a dict are strings: '\"" + t[1] + "\"'" }
+        return t[0] in ["EOF", "NL", "COMMA"] ? none : WORKED_OUT_HINT
     }
     if begins(e.what, "Expected ':'") and t[0] in ["COMMA", "RBRACE"] and before[0] == "ID" and j > 1 and tokens[j - 2][0] == "COMMA" {
         return VALUE_HINT
@@ -535,7 +641,7 @@ proc hint_for(e: Dict?, b: [Int], tokens: [List]?, j: Int, open: List?): String?
     if begins(e.what, "Expected '{' but got") {
         # `return x if y else z`, or without the `else`.
         if first in ["EMIT", "RETURN", "ALLOC", "ID"] and t[0] in ["ELSE", "NL", "EOF"] and has_an_if(tokens, j) {
-            return t[0] == "ELSE" ? "one of two values is written 'CONDITION ? this : other'" : "the condition goes first: 'if CONDITION { ... }'"
+            return t[0] == "ELSE" ? CHOICE_HINT : "the condition goes first: 'if CONDITION { ... }'"
         }
         if t[0] == "NL" { return "the '{' goes on the same line" }
         if first == "CLASS" and t[0] in ["LPAREN", "COLON", "LT"] {
@@ -543,19 +649,25 @@ proc hint_for(e: Dict?, b: [Int], tokens: [List]?, j: Int, open: List?): String?
             if other[0] == "ID" { return "a class that begins with what another has is written 'class A extends " + other[1] + " { ... }'" }
         }
         if t[0] == "COLON" { return "a block is written in braces: '{ ... }'" }
+        # `if x return y`, and `loop i := 0; i < 5; i += 1 {`
+        alloc i := j
+        loop i > 0 and tokens[i - 1][0] not in ["NL", "LBRACE", "RBRACE"] { i -= 1 }
+        alloc begin := tokens[i][0]
+        if begin in ["IF", "ELIF", "ELSE", "LOOP", "FOR"] and t[0] in ["RETURN", "EMIT", "BREAK", "CONTINUE", "ALLOC", "IF"] {
+            return "also a single statement stands in braces: '{ " + t[1] + (t[0] in ["BREAK", "CONTINUE"] ? " }'" : " ... }'")
+        }
+        if begin == "LOOP" and t[0] == "ASSIGN" { return FOR_HINT }
         if t[1] == "then" { return "it is written without 'then': 'if CONDITION { ... }'" }
         if t[1] == "do" { return "it is written without 'do': 'loop CONDITION { ... }'" }
         if first == "TRY" or before[0] == "EXCEPT" { return "errors are caught with 'try { ... } except e { ... }'" }
         return none
     }
-    if open != none and open[0] == "LBRACE" {
-        alloc k := token_at(tokens, open[3], 0)
-        if k > 0 and tokens[k - 1][0] == "LOOP" { return "'loop' needs a condition: 'loop true { ... }'" }
-        if cc.keyword_kind(t[1]) != "" and j + 1 < length(tokens) and tokens[j + 1][0] == "COLON" { return KEY_HINT }
-    }
     if doubled(tokens, j, "AMP") { return "'and' joins two conditions, '&' is for bits" }
     if doubled(tokens, j, "PIPE") { return "'or' joins two conditions, '|' is for bits" }
     if doubled(tokens, j, "PLUS") { return "one is added with 'x += 1'" }
+    if doubled(tokens, j, "MINUS") and first_in_line(tokens, j) == j and j + 3 < length(tokens) and tokens[j + 2][0] == "ID" and tokens[j + 3][0] not in ["NL", "EOF"] {
+        return "a comment begins with '#'"
+    }
     if doubled(tokens, j, "MINUS") { return "one is taken off with 'x -= 1'" }
     if t[0] == "GT" and before[0] == "LT" and before[4] == t[3] { return "it is written '!='" }
     if t[0] == "STR" and before[4] == t[3] {
@@ -563,15 +675,37 @@ proc hint_for(e: Dict?, b: [Int], tokens: [List]?, j: Int, open: List?): String?
         if before[0] == "ID" and before[1] in ["r", "R"] { return "a backslash in a text is written twice" }
         if before[0] == "ID" and before[1] in ["F", "b", "u"] { return "a text begins with \" or f\"" }
     }
+    if t[0] == "COMMA" and (open == none or open[0] == "LBRACE") and tokens[first_in_line(tokens, j)][1] == "yield" {
+        return "several values together are a list: 'yield [1, 2]'"
+    }
+    if begins(e.what, "Unexpected token") and t[0] == "STR" {
+        # `"she said "yes" to it"` begins as two statements.
+        for i in first_in_line(tokens, j)..j - 1 {
+            if tokens[i][0] == "STR" and tokens[i + 1][0] == "ID" and tokens[i][4] == tokens[i + 1][3] { return QUOTE_HINT }
+        }
+    }
+    if begins(e.what, "Unexpected token") {
+        if t[0] in ["STR", "FSTR"] and before[0] in ["STR", "FSTR"] { return "'+' joins two texts" }
+        if t[0] == "IF" and before[0] not in ["NL", "LBRACE", "RBRACE"] { return CHOICE_HINT }
+        if t[0] in ["ELIF", "ELSE"] and before[0] in ["NL", "LBRACE", "RBRACE"] {
+            return "'" + t[1] + "' goes with an 'if' right above it: 'if CONDITION { ... } " + t[1] + (t[0] == "ELSE" ? "" : " CONDITION") + " { ... }'"
+        }
+        if t[0] in ["EXCEPT", "FINALLY"] { return "'" + t[1] + "' goes with a 'try' right above it: 'try { ... } " + t[1] + (t[0] == "EXCEPT" ? " e" : "") + " { ... }'" }
+    }
     if t[0] == "COMMA" and open == none {
         if first == "EMIT" { return "one value is shown at a time: 'emit f\"{a} {b}\"' puts two into a line" }
         if first == "ID" { return "several at once go in brackets: '[a, b] := [1, 2]'" }
         if first == "ALLOC" { return "several at once go in brackets: 'alloc [a, b] := [1, 2]'" }
     }
+    if begins(e.what, "Unexpected token") and before[0] in ["LPAREN", "COMMA"] and in_a_call(tokens, j) {
+        if t[0] == "STAR" { return "a list stays one argument; its items are given one by one: 'f(xs[0], xs[1])'" }
+        if t[0] == "STARSTAR" { return "a dict stays one argument; its values are given one by one: 'f(width: d.width)'" }
+    }
     if begins(e.what, "Unexpected token") and (t[0] == "ASSIGN" or cc.aug_assign_op(t[0]) != "") {
         return "only a name, a field or an item can get a value: 'x', 'x.name', 'x[i]'"
     }
     if t[0] == "DSLASH" and (j == 0 or tokens[j - 1][0] == "NL") { return "a comment starts with '#'" }
+    if begins(e.what, "Unexpected token") and value_alone(tokens, j) { return "a value alone does nothing: 'return' gives it back, 'emit' shows it" }
     return none
 }
 
@@ -643,7 +777,7 @@ proc describe(e: Dict?, b: [Int], starts: [Int], tokens: [List]?, file: String):
             alloc t := e.text_before
             append(parts, excerpt(b, starts, t[2], t[3], t[4], "does this one lack its closing quote?"))
         }
-    } elif e.at >= 0 and (at_end or begins(e.what, "Expected '") or begins(e.what, "Unexpected token")) {
+    } elif e.at >= 0 and (at_end or begins(e.what, "Expected '") or begins(e.what, "Unexpected token") or begins(e.what, "Invalid dict key")) {
         open := open_bracket(b, starts, tokens, j)
         if open != none and (at_end or open[2] != e.line and e.what[:12] in ["Expected '}'", "Expected ')'", "Expected ']'"]) {
             append(parts, excerpt(b, starts, open[2], open[3], open[4], "this is not closed"))
@@ -660,7 +794,12 @@ proc describe(e: Dict?, b: [Int], starts: [Int], tokens: [List]?, file: String):
         append(lines, "  " + p[0] + repeat(" ", width - length(p[0])) + " | " + p[1])
         if p[2] != "" { append(lines, "  " + repeat(" ", width) + " | " + p[2]) }
     }
-    alloc hint := has_key(e, "text_before") or e.at < 0 ? none : hint_for(e, b, tokens, j, open)
+    alloc hint := none
+    if has_key(e, "text_before") {
+        if length(parts) == 1 and begins(e.what, "Unterminated string") { hint := QUOTE_HINT }
+    } elif e.at >= 0 {
+        hint := hint_for(e, b, tokens, j, open)
+    }
     if hint != none { append(lines, "  hint: " + hint) }
     return list_join(lines, "\n")
 }
@@ -752,11 +891,54 @@ proc byte_in(b: [Int], from: Int, column: Int): Int {
     return at
 }
 
+# What the runtime says when the compiler has gone too deep. It knows no place.
+alloc TOO_DEEP := "SyntaxError: maximum recursion depth exceeded"
+
+# The place that is nested deepest in the files that were being read: where the outermost of the
+# brackets begins, or the longest statement when there are not many brackets.
+proc explain_depth(file: String, text: String?): String {
+    alloc best := none
+    alloc last := cc.parse_file()
+    cc.compile_reset()
+    cc.keep_places(true)
+    for path in last in ["", file] ? [file] : [last, file] {
+        alloc b := string_bytes(path == file and text != none ? text : read_file(path))
+        alloc starts := line_starts(b)
+        alloc tokens := all_tokens(b, starts, path, [])
+        if tokens == none { continue }
+        alloc [deep, outer, long, first] := [0, 0, 0, 0]
+        for i, t in tokens {
+            if t[0] in ["LPAREN", "LBRACK", "LBRACE"] {
+                if deep == 0 { outer := i }
+                deep += 1
+                if deep > 1000 and (best == none or deep > best[0]) {
+                    best := [deep, tokens[outer], "These brackets are nested too deeply", path, b, starts, tokens]
+                }
+            } elif t[0] in ["RPAREN", "RBRACK", "RBRACE"] { deep -= 1 }
+            if t[0] == "NL" {
+                long := 0
+                first := i + 1
+            } else { long += 1 }
+            if long // 4 > (best == none ? 0 : best[0]) and first < length(tokens) {
+                best := [long // 4, tokens[first], "This has too many parts for one expression", path, b, starts, tokens]
+            }
+        }
+    }
+    if best == none { return TOO_DEEP }
+    alloc [_, t, what, path, b, starts, tokens] := best
+    return describe({kind: "SyntaxError: ", what: what, line: t[2], file: path, at: t[3], end: t[4]}, b, starts, tokens, path)
+}
+
 # The message of a failed compile, with all that can be shown. `text` is
 # the text of `file` when it is not in a file of that name, or none.
 # Every other message, and one about a file that cannot be read any more,
 # comes back as it is.
 proc explain(message: Bool | String, file: String, text: String?, before: Int := 0): Bool | String {
+    if message == TOO_DEEP {
+        try { return explain_depth(file, text) } except err {
+            return env_get("OMG_DEBUG_DIAGNOSTICS") == none ? message : f"{message}\n(diagnostics.omg: {err})"
+        }
+    }
     alloc said := read_message(message)
     if said == none { return message }
     if text == none or said.file != file {

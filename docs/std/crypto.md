@@ -2,7 +2,7 @@
 
 # std/crypto
 
-Checksums, and proof that a message is from somebody who knows a secret.
+Secrets kept, checksums, and proof that a message is from somebody who knows a key.
 
 ```omg
 import "std/crypto" as crypto
@@ -13,13 +13,20 @@ crypto.sha256_hex("Ada")
 
 | You want | Take |
 | --- | --- |
+| to keep something so that only who has the key can read it, and nobody can change it | `encrypt` and `decrypt` |
+| to let people log in with a password | `password_hash`, and `password_check` when they come back |
 | to know whether two files are the same, or whether a download is whole | `sha256_hex` of `files.read_bytes(path)`, or a `Digest` for a file that is too large to be read at once |
 | to be sure that a message comes from somebody with the same key | `hmac_sha256`, compared with `constant_time_eq` |
 | one key made from another, or from a password | `hkdf_extract` and `hkdf_expand`, or `pbkdf2` |
 | what zip, gzip and PNG use against mistakes on the way | `crc32`: no help against somebody who means harm |
 
-There is no encryption here. A password is not kept as its `sha256`: that is so fast that
-somebody who has the list tries all short ones. `pbkdf2` with many turns makes it slow.
+A password is not kept as its `sha256`: that is so fast that somebody who has the list tries all
+short ones. `password_hash` takes its time.
+
+What works on a key takes the same steps whatever the key is, so that nobody learns it from the
+time that something takes. That is so in the source and in the machine code that OMG makes of
+it; a C compiler or a JavaScript engine may do what it likes. Nobody outside of this project
+has reviewed this yet.
 
 These digests have a name: `"sha256"`, `"sha512"`, `"sha384"`, `"sha224"`, and `"sha1"` and `"md5"`.
 The last two are for old formats and programs only: whoever wants to can make two files that have
@@ -45,6 +52,21 @@ which the UTF-8 is taken.
 | [`hkdf_extract`](#hkdf_extract) | The first half of HKDF (RFC 5869): what is by chance in `key`, which may be long and uneven, gathered in one digest named `name`. |
 | [`hkdf_expand`](#hkdf_expand) | The second half of HKDF: `count` bytes made from `key`, which is what `hkdf_extract` gave. |
 | [`pbkdf2`](#pbkdf2) | PBKDF2 (RFC 8018): a key of `count` bytes from a password, by hashing again and again. |
+| [`password_hash`](#password_hash) | What to keep of a password, so that `password_check` can tell later whether somebody knows it. |
+| [`password_check`](#password_check) | Is it the password of which `password_hash` gave `kept`? |
+| [`password_is_old`](#password_is_old) | Was `kept` made with fewer turns than `password_hash` takes today, or in an older way? |
+| [`encrypt`](#encrypt) | `data` so that only somebody with the same `key` can read it, and that every change shows. |
+| [`decrypt`](#decrypt) | The data that `encrypt` was given, as bytes. |
+| [`Cipher`](#cipher) | A cipher for protocols and files that say themselves what the nonce is. |
+| [`Cipher.encrypt`](#cipherencrypt) | The bytes of `data`, encrypted, and behind them the 16 of the proof. |
+| [`Cipher.decrypt`](#cipherdecrypt) | The bytes that were given to `encrypt`. |
+| [`Cipher.encrypt_in`](#cipherencrypt_in) | The same where the bytes are: `count` of them in `b` from the place `from`, and the proof goes into the 16 behind them. |
+| [`Cipher.decrypt_in`](#cipherdecrypt_in) | And back: was everything right? |
+| [`Aes`](#aes) | AES (FIPS 197) by itself, for formats and protocols that ask for it. |
+| [`Aes.begin`](#aesbegin) | Begins again with another `iv`, with the same key. |
+| [`Aes.encrypt`](#aesencrypt) | `data`, encrypted: as many bytes. |
+| [`Aes.decrypt`](#aesdecrypt) | And back. |
+| [`cmac`](#cmac) | CMAC with AES (RFC 4493): 16 bytes that only somebody can make who knows `key`. |
 | [`crc32`](#crc32) | The CRC-32 of zip, gzip and PNG: a number from 0 to 4294967295. |
 | [`fnv1a_64`](#fnv1a_64) | FNV-1a with 64 bits, a quick number to sort things into groups by. |
 
@@ -286,6 +308,228 @@ password, that are kept beside the result. For passwords that a server keeps, 60
 
 ```omg
 crypto.pbkdf2("sha256", "open sesame", "salt", 1000, 32)[:4]  # to_bytes([149, 203, 76, 59])
+```
+
+## password_hash
+
+```omg
+crypto.password_hash(password: String, turns: Int := _PASSWORD_TURNS): String
+```
+
+What to keep of a password, so that `password_check` can tell later whether somebody knows it. Whoever
+reads it does not know the password. Two people with the same password have different ones: there are
+16 bytes by chance in it.
+
+```omg
+alloc kept := crypto.password_hash("open sesame")
+crypto.password_check("open sesame", kept)  # true
+crypto.password_check("open sesam", kept)  # false
+```
+
+It is a text of 88 letters that says itself how it was made, in the form that passlib for Python
+writes and reads too: `"$pbkdf2-sha256$600000$..."`. `turns` is how often it is hashed: the
+more, the longer it takes, here and for somebody who tries passwords.
+
+## password_check
+
+```omg
+crypto.password_check(password: String, kept: String?, turns: Int := _PASSWORD_TURNS): Bool
+```
+
+Is it the password of which `password_hash` gave `kept`? Where nobody has that name, call it with `none`
+instead: that takes as long and is false, so that nobody finds out who is there.
+
+```omg
+alloc kept := crypto.password_hash("open sesame")
+crypto.password_check("Open sesame", kept)  # false
+crypto.password_check("open sesame", none)  # false
+```
+
+With `none` it takes as many turns as `password_hash` does today. If those that you keep were made with another number, say it
+in `turns`, or the time still tells who is there.
+
+What is not from `password_hash` or a program like it is a ValueError.
+
+## password_is_old
+
+```omg
+crypto.password_is_old(kept: String): Bool
+```
+
+Was `kept` made with fewer turns than `password_hash` takes today, or in an older way? Then make it
+again when somebody comes in with the right password, which is the only time that you have it.
+
+```omg
+crypto.password_is_old(crypto.password_hash("open sesame"))  # false
+crypto.password_is_old(crypto.password_hash("open sesame", 1000))  # true
+```
+
+## encrypt
+
+```omg
+crypto.encrypt(key, data: List | String, extra: List | String := ""): Bytes
+```
+
+`data` so that only somebody with the same `key` can read it, and that every change shows. The key is 32 bytes
+by chance. `extra` is not hidden, but has to be the same when it is decrypted: whom it is for, or
+the name of the file, so that nobody can put one in the place of another.
+
+```omg
+alloc key := random_bytes(32)
+alloc sent := crypto.encrypt(key, "meet me at nine", "to Ada")
+bytes_to_string(crypto.decrypt(key, sent, "to Ada"))  # "meet me at nine"
+crypto.decrypt(key, sent, "to Eve")        # ValueError
+```
+
+The result is 40 bytes longer: 24 by chance, so that the same data looks different each time, and 16 as proof. It
+still shows how long the data is.
+
+A password is no key, and a key is no text. Make one from it with `pbkdf2`, and keep the salt beside the result:
+
+```omg
+alloc salt := random_bytes(16)
+alloc from_password := crypto.pbkdf2("sha256", "open sesame", salt, 600000, 32)
+alloc hidden := crypto.encrypt(from_password, "meet me at nine")
+alloc later := crypto.pbkdf2("sha256", "open sesame", salt, 600000, 32)
+bytes_to_string(crypto.decrypt(later, hidden))  # "meet me at nine"
+```
+
+This is XChaCha20-Poly1305, as in libsodium: other programs find the nonce in
+the first 24 bytes. All of it is in memory, so cut a very large file into numbered pieces, with
+the number and whether it is the last one in `extra`.
+
+## decrypt
+
+```omg
+crypto.decrypt(key, data: List | String, extra: List | String := ""): Bytes
+```
+
+The data that `encrypt` was given, as bytes. A ValueError if anything was changed, or the key or `extra` is not the
+same: nobody can tell which.
+
+## Cipher
+
+```omg
+crypto.Cipher(name: String, key)
+```
+
+A cipher for protocols and files that say themselves what the nonce is. Take `encrypt` above if you can choose.
+
+| Name | Bytes of the key | Bytes of the nonce |
+| --- | --- | --- |
+| `"aes-gcm"` | 16, 24 or 32 | 12 |
+| `"chacha20-poly1305"` (RFC 8439) | 32 | 12 |
+| `"xchacha20-poly1305"` | 32 | 24 |
+
+**Never use a nonce twice with the same key**: somebody who sees both can read both, and forge others. Count the
+messages, as here, or, with 24 bytes, take `random_bytes(24)`; 12 bytes are too few to leave it to chance often.
+
+```omg
+alloc c := crypto.Cipher("aes-gcm", random_bytes(32))
+proc nonce(number) { return to_bytes([0, 0, 0, 0] + [number >> 8 * (7 - i) & 255 for i in 0..8]) }
+alloc sealed := []
+for i, text in ["Ada", "Linus"] { append(sealed, c.encrypt(nonce(i), text)) }
+length(sealed[0])                          # 19
+bytes_to_string(c.decrypt(nonce(1), sealed[1]))  # "Linus"
+c.decrypt(nonce(0), sealed[1])             # ValueError
+```
+
+`nonce` is how many bytes the nonce has, and `tag` how many the proof has: 16.
+
+## Cipher.encrypt
+
+```omg
+encrypt(nonce: List | String, data: List | String, extra: List | String := ""): Bytes
+```
+
+The bytes of `data`, encrypted, and behind them the 16 of the proof.
+
+## Cipher.decrypt
+
+```omg
+decrypt(nonce: List | String, data: List | String, extra: List | String := ""): Bytes
+```
+
+The bytes that were given to `encrypt`. A ValueError if anything was changed.
+
+## Cipher.encrypt_in
+
+```omg
+encrypt_in(nonce: List | String, b: Bytes, from: Int, count: Int, extra: List | String := "")
+```
+
+The same where the bytes are: `count` of them in `b` from the place `from`, and the proof goes into the 16
+behind them.
+
+## Cipher.decrypt_in
+
+```omg
+decrypt_in(nonce: List | String, b: Bytes, from: Int, count: Int, extra: List | String := ""): Bool
+```
+
+And back: was everything right? If not, it is false, and `b` stays as it is.
+
+## Aes
+
+```omg
+crypto.Aes(key, mode: String, iv: List | String | None := none)
+```
+
+AES (FIPS 197) by itself, for formats and protocols that ask for it. **Nobody notices here when something
+was changed**, so what you make yourself is better off with `encrypt`.
+
+| Mode | What `iv` is | Data |
+| --- | --- | --- |
+| `"cbc"` | the block before the first one: 16 bytes by chance, others for each message | whole blocks of 16 bytes |
+| `"ctr"` | the number that is counted up, 16 bytes with the highest first; none may come twice with one key | any number of bytes |
+| `"xts"`, for disks; the key is two keys in one | the number of the sector, 16 bytes with the lowest first | whole blocks |
+| `"ecb"`, which shows where blocks are the same | nothing | whole blocks |
+
+```omg
+alloc key := random_bytes(16)
+alloc iv := random_bytes(16)
+alloc sent := crypto.Aes(key, "ctr", iv).encrypt("Ada")
+bytes_to_string(crypto.Aes(key, "ctr", iv).decrypt(sent))  # "Ada"
+```
+
+Data can come in pieces: each call goes on where the one before ended. Nothing is filled up to a whole block and
+nothing taken off again, as formats differ in how they do that.
+
+## Aes.begin
+
+```omg
+begin(iv: List | String)
+```
+
+Begins again with another `iv`, with the same key.
+
+## Aes.encrypt
+
+```omg
+encrypt(data: List | String): Bytes
+```
+
+`data`, encrypted: as many bytes.
+
+## Aes.decrypt
+
+```omg
+decrypt(data: List | String): Bytes
+```
+
+And back.
+
+## cmac
+
+```omg
+crypto.cmac(key, data: List | String): Bytes
+```
+
+CMAC with AES (RFC 4493): 16 bytes that only somebody can make who knows `key`. For protocols that ask for
+it; `hmac_sha256` is what others take.
+
+```omg
+length(crypto.cmac(random_bytes(16), "Ada"))  # 16
 ```
 
 ## crc32

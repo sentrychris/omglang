@@ -104,7 +104,7 @@ EOF
 # The fix lives in vm.omg's step() handler; only the bytecode-VM paths
 # (omg --vm) exercise it. The built paths have no such wrapper;
 # tests/conformance/undefined_names.omg covers them.
-expected="caught: UndefinedIdentError: undefined_xyz"
+expected="caught: UndefinedIdentError: undefined_xyz has no value yet"
 assert_stdout "no doubled prefix: native interpreted" "$expected" \
     "$OMG_NATIVE" --vm "$TMPDIR_TEST/undef_caught.omg"
 
@@ -367,7 +367,7 @@ assert_eq "no header: the error is reported on line 5 (built)" "1" "$actual"
 # === An import that is not reached ========================================
 section "Regression: a module whose first import is not reached"
 UNREACHED="$REPO_ROOT/tests/regression/unreached_import.omg"
-EXPECTED=$'halves\n2\n5\n[half, quarter]'
+EXPECTED=$'halves\n2\n5\n["half", "quarter"]'
 assert_eq "its procs are there for the next import (run)" "$EXPECTED" "$("$OMG_NATIVE" "$UNREACHED" 2>&1)"
 assert_eq "its procs are there for the next import (VM)" "$EXPECTED" "$("$OMG_NATIVE" --vm "$UNREACHED" 2>&1)"
 
@@ -509,7 +509,8 @@ assert_eq "it is not in the program, and it is when the module is used as a valu
 
 # === Several programs, one process ========================================
 section "Regression: a program is compiled the same after another one"
-SEVERAL="tests/raw/memory.omg tests/conformance/indexing.omg tests/conformance/values.omg tests/conformance/default_values.omg tests/conformance/typed_fields.omg $(cd "$REPO_ROOT" && ls tests/conformance/*.omg | grep -v 'default_values\|typed_fields' | awk 'NR % 7 == 0') tests/raw/layouts.omg"
+# builtin_values names a module by its path, and others find the same one as std/...
+SEVERAL="tests/conformance/builtin_values.omg tests/raw/memory.omg tests/conformance/indexing.omg tests/conformance/sure_kinds.omg tests/conformance/typed_parents.omg tests/conformance/typed_fields.omg tests/conformance/values.omg $(cd "$REPO_ROOT" && ls tests/conformance/*.omg | awk 'NR % 7 == 0') tests/raw/layouts.omg"
 # (built first: on macOS `omg` interprets a program as large as this one, which takes
 # 13 minutes instead of seconds)
 # shellcheck disable=SC2086
@@ -732,4 +733,19 @@ within 40 "$OMG_NATIVE" --emit-c "$TMPDIR_TEST/long.omg" "$TMPDIR_TEST/long.c" >
 assert_eq "as C" 0 "$?"
 within 40 "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/long.omg" "$TMPDIR_TEST/long.js" > /dev/null 2>&1
 assert_eq "as JavaScript" 0 "$?"
+# So did loops, a `try` and lists in a dict: what is known of the variables of each loop went along
+# to all that come after it. 12,000 loops took 500 s, half of them in a proc. Now all take 3 s.
+awk 'BEGIN {
+    print "alloc sum := 0"
+    for (i = 0; i < 6000; i++) printf "for a%d in 0..2 { sum += a%d }\n", i, i
+    print "proc loops(n) {"
+    for (i = 0; i < 6000; i++) printf "    for b%d in 0..2 { n += b%d }\n", i, i
+    print "    return n\n}\nproc tries(n) {"
+    for (i = 0; i < 8000; i++) printf "    try { n := n // %d } except e%d { n += 1 }\n", i % 2, i
+    printf "    return n\n}\nalloc lists := {k0: [0]"
+    for (i = 1; i < 10000; i++) printf ", k%d: [%d, %d]", i, i, i
+    print "}\nemit [sum, loops(1), tries(5), length(lists)]"
+}' > "$TMPDIR_TEST/long.omg"
+assert_eq "many loops, many tries and a dict of many lists" "[6000, 6001, 4005, 10000]" \
+    "$(within 40 "$OMG_NATIVE" "$TMPDIR_TEST/long.omg" 2>&1 | head -c 300)"
 rm -f "$TMPDIR_TEST"/long.*

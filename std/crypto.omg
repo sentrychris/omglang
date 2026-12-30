@@ -1,6 +1,6 @@
 ;;;omg
 
-# std/crypto.omg: checksums, and proof that a message is from somebody who knows a secret.
+# std/crypto.omg: secrets kept, checksums, and proof that a message is from somebody who knows a key.
 #
 #     import "std/crypto" as crypto
 #
@@ -9,22 +9,28 @@
 #
 # | You want | Take |
 # | --- | --- |
+# | to keep something so that only who has the key can read it, and nobody can change it | `encrypt` and `decrypt` |
+# | to let people log in with a password | `password_hash`, and `password_check` when they come back |
 # | to know whether two files are the same, or whether a download is whole | `sha256_hex` of `files.read_bytes(path)`, or a `Digest` for a file that is too large to be read at once |
 # | to be sure that a message comes from somebody with the same key | `hmac_sha256`, compared with `constant_time_eq` |
 # | one key made from another, or from a password | `hkdf_extract` and `hkdf_expand`, or `pbkdf2` |
 # | what zip, gzip and PNG use against mistakes on the way | `crc32`: no help against somebody who means harm |
 #
-# There is no encryption here. A password is not kept as its `sha256`: that is so fast that
-# somebody who has the list tries all short ones. `pbkdf2` with many turns makes it slow.
+# A password is not kept as its `sha256`: that is so fast that somebody who has the list tries all
+# short ones. `password_hash` takes its time.
+#
+# What works on a key takes the same steps whatever the key is, so that nobody learns it from the
+# time that something takes. That is so in the source and in the machine code that OMG makes of
+# it; a C compiler or a JavaScript engine may do what it likes. Nobody outside of this project
+# has reviewed this yet.
 #
 # These digests have a name: `"sha256"`, `"sha512"`, `"sha384"`, `"sha224"`, and `"sha1"` and `"md5"`.
 # The last two are for old formats and programs only: whoever wants to can make two files that have
 # the same one. A name that is not among them is a ValueError. Data is bytes or a text, of
 # which the UTF-8 is taken.
 
-import "crypto/md5.omg" as _md5
-import "crypto/sha1.omg" as _sha1
-import "crypto/sha2.omg" as _sha2
+import "bytes.omg" as bytes
+import "str.omg" as str
 
 alloc _nothing := to_bytes([])
 
@@ -36,19 +42,63 @@ proc _bytes(data: List | String, caller: String): Bytes {
 
 proc _least(a: Int, b: Int): Int { return a < b ? a : b }
 
+# A key: bytes and no text, as a text is mostly a password or the digits of a key, and works then without a word.
+proc _key(key, caller: String, sizes: [Int]): Bytes {
+    alloc last := length(sizes) - 1
+    alloc wanted := (last == 0 ? "" : str.join([f"{n}" for n in sizes[:last]], ", ") + " or ") + f"{sizes[last]} bytes"
+    alloc ways := f"random_bytes({sizes[last]}) makes one, pbkdf2() makes one from a password, and bytes.from_hex() reads one"
+    if type_of(key) != 5 { raise("TypeError", f"crypto.{caller}: the key is {wanted}, and no text. {ways}") }
+    if not (length(key) in sizes) { raise("ValueError", f"crypto.{caller}: the key has to have {wanted}, not {length(key)}. {ways}") }
+    return to_bytes(key)
+}
+
 proc _hex(b: Bytes): String {
-    alloc digits := string_bytes("0123456789abcdef")
     alloc out := bytes_repeat(0, length(b) * 2)
     alloc i := 0
     for v in b {
-        out[i] := digits[v >> 4]
-        out[i + 1] := digits[v & 15]
+        # Without a table, as b can be a secret: 39 more from 10 on.
+        alloc [high, low] := [v >> 4, v & 15]
+        out[i] := high + 48 + (9 - high >> 8 & 39)
+        out[i + 1] := low + 48 + (9 - low >> 8 & 39)
         i += 2
     }
     return bytes_to_string(out)
 }
 
 # ---- Digests -------------------------------------------------------------
+#
+# The work is done by _omg_digest(what, state, data, from, count), which takes whole blocks of
+# `data` into `state`, with the processor's own instructions where it has some for this. The
+# state is what the digest would be if this was all.
+
+# name -> [what it is for _omg_digest, bytes of the digest, of a block, how the state begins].
+# A shorter digest is the front of the state of a longer one that begins in another way.
+alloc _digests := {
+    md5: [1, 16, 64, "0123456789abcdeffedcba9876543210"],
+    sha1: [2, 20, 64, "67452301efcdab8998badcfe10325476c3d2e1f0"],
+    sha224: [3, 28, 64, "c1059ed8367cd5073070dd17f70e5939ffc00b316858151164f98fa7befa4fa4"],
+    sha256: [3, 32, 64, "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19"],
+    sha384: [4, 48, 128, "cbbb9d5dc1059ed8629a292a367cd5079159015a3070dd17152fecd8f70e5939" +
+        "67332667ffc00b318eb44a8768581511db0c2e0d64f98fa747b5481dbefa4fa4"],
+    sha512: [4, 64, 128, "6a09e667f3bcc908bb67ae8584caa73b3c6ef372fe94f82ba54ff53a5f1d36f1" +
+        "510e527fade682d19b05688c2b3e6c1f1f83d9abfb41bd6b5be0cd19137e2179"]
+}
+alloc _TURNS := 16             # with this _omg_digest does what PBKDF2 needs
+
+# The four things that belong to a name, the last one as bytes that nobody may change.
+proc _digest(name: String): List {
+    if not has_key(_digests, name) { raise("ValueError", f"crypto: there is no digest '{name}'") }
+    alloc of := _digests[name]
+    if type_of(of[3]) == 4 {
+        alloc digits := string_bytes(of[3])
+        alloc start := bytes_repeat(0, length(digits) // 2)
+        for i in 0..length(start) { start[i] := (_digit(digits[2 * i]) << 4) | _digit(digits[2 * i + 1]) }
+        of[3] := start
+    }
+    return of
+}
+
+proc _digit(c: Int): Int { return c < 58 ? c - 48 : c - 87 }
 
 # The digest `name` of `data`, as bytes.
 #
@@ -56,9 +106,17 @@ proc _hex(b: Bytes): String {
 #     crypto.hash("sha256", "Ada") == crypto.sha256("Ada")  # true
 #     crypto.hash("sha257", "Ada")               # ValueError
 proc hash(name: String, data: List | String): Bytes {
-    alloc d := Digest(name)
-    d.add(data)
-    return d.end()
+    alloc [kind, size, block, start] := _digest(name)
+    return _whole(kind, start[:], _bytes(data, "hash"), 0, block)[:size]
+}
+
+# The state `h` after all of `b` and what stands at the end, when `before` bytes came before.
+proc _whole(kind: Int, h: Bytes, b: Bytes, before: Int, block: Int): Bytes {
+    alloc count := length(b) // block
+    if count > 0 { _omg_digest(kind, h, b, 0, count) }
+    alloc end := _ending(b, count * block, before + length(b), block, kind == 1)
+    _omg_digest(kind, h, end, 0, length(end) // block)
+    return h
 }
 
 # The same in hexadecimal digits, as `md5sum`, `sha1sum` and the others write it.
@@ -71,13 +129,7 @@ proc hash_hex(name: String, data: List | String): String { return _hex(hash(name
 #
 #     length(crypto.sha256("Ada"))               # 32
 proc sha256(data: List | String): Bytes {
-    alloc b := _bytes(data, "sha256")
-    alloc h := _sha2.start256()
-    alloc whole := length(b) - length(b) % 64
-    _sha2.blocks256(h, b, 0, whole)
-    alloc end := _ending(b, whole, length(b), 64, false)
-    _sha2.blocks256(h, end, 0, length(end))
-    return _words32(h, 32)
+    return _whole(3, _digest("sha256")[3][:], _bytes(data, "sha256"), 0, 64)
 }
 
 # The same as 64 hexadecimal digits, as `sha256sum` writes it.
@@ -104,37 +156,6 @@ proc _ending(b: Bytes, from: Int, total: Int, block: Int, little: Bool): Bytes {
     return out
 }
 
-# The first `size` bytes of words, the largest byte of each first.
-proc _words32(h: [Int], size: Int): Bytes {
-    alloc out := bytes_repeat(0, size)
-    alloc i := 0
-    loop i < size {
-        out[i] := (h[i >> 2] >> (24 - ((i & 3) << 3))) & 255
-        i += 1
-    }
-    return out
-}
-
-proc _words64(h: [Int], size: Int): Bytes {
-    alloc out := bytes_repeat(0, size)
-    alloc i := 0
-    loop i < size {
-        out[i] := (h[i >> 3] >> (56 - ((i & 7) << 3))) & 255
-        i += 1
-    }
-    return out
-}
-
-proc _words_little(h: [Int], size: Int): Bytes {
-    alloc out := bytes_repeat(0, size)
-    alloc i := 0
-    loop i < size {
-        out[i] := (h[i >> 2] >> ((i & 3) << 3)) & 255
-        i += 1
-    }
-    return out
-}
-
 # A digest of data that comes in pieces: a large file, or what goes over a line.
 #
 #     alloc d := crypto.Digest("sha256")
@@ -154,67 +175,27 @@ class Digest {
         for key in options {
             if key != "key" { raise("ValueError", f"crypto.Digest: there is no option '{key}'") }
         }
+        alloc [kind, size, block, start] := _digest(name)
         self.name := name
-        match name {
-            case "sha256" {
-                self._h := _sha2.start256()
-                self._run := _sha2.blocks256
-                self._out := _words32
-                self.size := 32
-            }
-            case "sha512" {
-                self._h := _sha2.start512()
-                self._run := _sha2.blocks512
-                self._out := _words64
-                self.size := 64
-            }
-            case "sha384" {
-                self._h := _sha2.start384()
-                self._run := _sha2.blocks512
-                self._out := _words64
-                self.size := 48
-            }
-            case "sha224" {
-                self._h := _sha2.start224()
-                self._run := _sha2.blocks256
-                self._out := _words32
-                self.size := 28
-            }
-            case "sha1" {
-                self._h := _sha1.start()
-                self._run := _sha1.blocks
-                self._out := _words32
-                self.size := 20
-            }
-            case "md5" {
-                self._h := _md5.start()
-                self._run := _md5.blocks
-                self._out := _words_little
-                self.size := 16
-            }
-            else { raise("ValueError", f"crypto: there is no digest '{name}'") }
-        }
-        self.block := name == "sha512" or name == "sha384" ? 128 : 64
+        self.size := size
+        self.block := block
+        self._kind := kind
+        self._h := start[:]
         # Bytes that do not fill a block yet, and how many bytes have come in all.
-        self._rest := bytes_repeat(0, self.block)
+        self._rest := bytes_repeat(0, block)
         self._total := 0
+        # With a key: how the digest of the digest begins.
         self._outer := none
-        if has_key(options, "key") { self._keyed(options.key) }
+        if has_key(options, "key") {
+            alloc begins := _keyed(name, _bytes(options.key, "Digest"))
+            self._h := begins[:length(start)]
+            self._outer := begins[length(start):]
+            self._total := block
+        }
     }
 
-    # HMAC (RFC 2104) is a digest of a digest. The key goes in front of both, once with 0x36
-    # and once with 0x5C.
-    proc _keyed(key: List | String) {
-        alloc k := _bytes(key, "Digest")
-        if length(k) > self.block { k := hash(self.name, k) }
-        alloc pad := bytes_repeat(0x5C, self.block)
-        for i, v in k { pad[i] := v ^ 0x5C }
-        self._outer := Digest(self.name)
-        self._outer.add(pad)
-        pad := bytes_repeat(0x36, self.block)
-        for i, v in k { pad[i] := v ^ 0x36 }
-        self.add(pad)
-    }
+    # What it has inside is as good as the key, so it is not shown.
+    proc __str__(): String { return f"Digest({self.name})" }
 
     # Takes `data`, or the part of it from the place `from` up to `to`, which is not in it.
     #
@@ -225,29 +206,29 @@ class Digest {
         # A list is cut first, so that small parts of a long one are not dear.
         alloc cut := type_of(data) == 5
         alloc b: Bytes := cut ? _nothing : _bytes(data, "Digest.add")
-        alloc count := cut ? length(data) : length(b)
-        alloc end: Int := to ?? count
-        if from < 0 or end > count or from > end {
-            raise("IndexError", f"crypto.Digest.add: {from} to {end} is not in {count} bytes")
+        alloc all := cut ? length(data) : length(b)
+        alloc end: Int := to ?? all
+        if from < 0 or end > all or from > end {
+            raise("IndexError", f"crypto.Digest.add: {from} to {end} is not in {all} bytes")
         }
         if cut {
-            b := to_bytes(from == 0 and end == count ? data : data[from:end])
+            b := to_bytes(from == 0 and end == all ? data : data[from:end])
             end -= from
             from := 0
         }
         alloc held := self._total % self.block
-        alloc run := self._run
         self._total += end - from
         if held > 0 {
             alloc some := _least(self.block - held, end - from)
             bytes_copy(b, from, self._rest, held, some)
             from += some
             if held + some < self.block { return none }
-            run(self._h, self._rest, 0, self.block)
+            _omg_digest(self._kind, self._h, self._rest, 0, 1)
         }
-        alloc whole := from + (end - from) // self.block * self.block
-        if whole > from { run(self._h, b, from, whole) }
-        if end > whole { bytes_copy(b, whole, self._rest, 0, end - whole) }
+        alloc count := (end - from) // self.block
+        if count > 0 { _omg_digest(self._kind, self._h, b, from, count) }
+        from += count * self.block
+        if end > from { bytes_copy(b, from, self._rest, 0, end - from) }
     }
 
     # The digest of all that has come until now, as bytes. More can be added afterwards.
@@ -259,15 +240,10 @@ class Digest {
     #     d.end() == crypto.hash("md5", "Ada and Linus")  # true
     proc end(): Bytes {
         alloc h := self._h[:]
-        alloc rest := _ending(self._rest, 0, self._total, self.block, self.name == "md5")
-        alloc run := self._run
-        run(h, rest, 0, length(rest))
-        alloc finish := self._out
-        alloc out := finish(h, self.size)
-        if self._outer == none { return out }
-        alloc outer := self._outer.copy()
-        outer.add(out)
-        return outer.end()
+        alloc rest := _ending(self._rest, 0, self._total, self.block, self._kind == 1)
+        _omg_digest(self._kind, h, rest, 0, length(rest) // self.block)
+        if self._outer != none { h := _whole(self._kind, self._outer[:], h[:self.size], self.block, self.block) }
+        return h[:self.size]
     }
 
     # The same in hexadecimal digits.
@@ -290,12 +266,28 @@ class Digest {
         out._h := self._h[:]
         out._rest := self._rest[:]
         out._total := self._total
-        if self._outer != none { out._outer := self._outer.copy() }
+        out._outer := self._outer
         return out
     }
 }
 
 # ---- Proof with a key ----------------------------------------------------
+
+# HMAC (RFC 2104) is a digest of a digest, and in front of what goes into each there is a block
+# made of the key: with 0x36 for the first and 0x5C for the second. The states after those.
+proc _keyed(name: String, key: Bytes): Bytes {
+    alloc [kind, size, block, start] := _digest(name)
+    if length(key) > block { key := hash(name, key) }
+    alloc out := bytes_repeat(0, 2 * length(start))
+    for half, pad in [0x36, 0x5C] {
+        alloc first := bytes_repeat(pad, block)
+        for i, v in key { first[i] := v ^ pad }
+        alloc h := start[:]
+        _omg_digest(kind, h, first, 0, 1)
+        bytes_copy(h, 0, out, half * length(h), length(h))
+    }
+    return out
+}
 
 # The HMAC (RFC 2104) of `data`: bytes that only somebody can make who knows `key`. A
 # digest named `name` makes them.
@@ -303,9 +295,10 @@ class Digest {
 #     crypto.hmac("sha256", "secret", "Ada") == crypto.hmac_sha256("secret", "Ada")  # true
 #     length(crypto.hmac("sha512", "secret", "Ada"))  # 64
 proc hmac(name: String, key: List | String, data: List | String): Bytes {
-    alloc d := Digest(name, {key: key})
-    d.add(data)
-    return d.end()
+    alloc [kind, size, block, start] := _digest(name)
+    alloc begins := _keyed(name, _bytes(key, "hmac"))
+    alloc inner := _whole(kind, begins[:length(start)], _bytes(data, "hmac"), block, block)
+    return _whole(kind, begins[length(start):], inner[:size], block, block)[:size]
 }
 
 # The same in hexadecimal digits.
@@ -318,20 +311,7 @@ proc hmac_hex(name: String, key: List | String, data: List | String): String { r
 #     alloc sent := crypto.hmac_sha256(key, "pay 10 to Ada")
 #     crypto.constant_time_eq(sent, crypto.hmac_sha256(key, "pay 10 to Ada"))  # true
 #     crypto.constant_time_eq(sent, crypto.hmac_sha256(key, "pay 99 to Eve"))  # false
-proc hmac_sha256(key: List | String, data: List | String): Bytes {
-    alloc k := _bytes(key, "hmac_sha256")
-    alloc b := _bytes(data, "hmac_sha256")
-    if length(k) > 64 { k := sha256(k) }
-    alloc inner := bytes_repeat(0x36, 64 + length(b))
-    alloc outer := bytes_repeat(0x5C, 96)
-    for i, v in k {
-        inner[i] := v ^ 0x36
-        outer[i] := v ^ 0x5C
-    }
-    bytes_copy(b, 0, inner, 64, length(b))
-    bytes_copy(sha256(inner), 0, outer, 64, 32)
-    return sha256(outer)
-}
+proc hmac_sha256(key: List | String, data: List | String): Bytes { return hmac("sha256", key, data) }
 
 # The same as 64 hexadecimal digits.
 proc hmac_sha256_hex(key: List | String, data: List | String): String { return _hex(hmac_sha256(key, data)) }
@@ -417,40 +397,343 @@ proc pbkdf2(name: String, password: List | String, salt: List | String, turns: I
     alloc done := 0
     alloc part := 1
     # What comes before the message is the same each time, so it is hashed once.
-    alloc run := begin._run
-    alloc finish := begin._out
-    alloc inner: [Int] := begin._h
-    alloc outer: [Int] := begin._outer._h
-    alloc block := _ending(bytes_repeat(0, size), 0, begin.block + size, begin.block, name == "md5")
+    alloc begins := _keyed(name, _bytes(password, "pbkdf2"))
     loop done < count {
         alloc first := begin.copy()
         first.add(salt)
         first.add([(part >> 24) & 255, (part >> 16) & 255, (part >> 8) & 255, part & 255])
-        alloc u := first.end()
-        alloc sum := u[:]
-        alloc turn := 1
-        loop turn < turns {
-            alloc h := inner[:]
-            bytes_copy(u, 0, block, 0, size)
-            run(h, block, 0, length(block))
-            u := finish(h, size)
-            h := outer[:]
-            bytes_copy(u, 0, block, 0, size)
-            run(h, block, 0, length(block))
-            u := finish(h, size)
-            alloc i := 0
-            loop i < size {
-                sum[i] := sum[i] ^ u[i]
-                i += 1
-            }
-            turn += 1
-        }
+        # The digest of the last turn, and the sum of all.
+        alloc work := bytes_repeat(0, 2 * size)
+        bytes_copy(first.end(), 0, work, 0, size)
+        bytes_copy(work, 0, work, size, size)
+        _omg_digest(_digest(name)[0] + _TURNS, begins, work, 0, turns - 1)
         alloc some := _least(size, count - done)
-        bytes_copy(sum, 0, out, done, some)
+        bytes_copy(work, size, out, done, some)
         done += some
         part += 1
     }
     return out
+}
+
+# ---- Passwords -----------------------------------------------------------
+
+# How many turns a password takes today: about a tenth of a second for a server. OWASP advised
+# this number for HMAC-SHA256 in 2023.
+alloc _PASSWORD_TURNS := 600000
+
+# Base64 as passlib has it: a dot for the plus, and nothing to fill up.
+proc _code(b: Bytes): String { return str.replace_all(str.replace_all(bytes.base64_encode(b), "=", ""), "+", ".") }
+proc _uncode(text: String): Bytes {
+    return to_bytes(bytes.base64_decode(str.replace_all(text, ".", "+") + "===="[:-length(text) & 3]))
+}
+
+# What to keep of a password, so that `password_check` can tell later whether somebody knows it. Whoever
+# reads it does not know the password. Two people with the same password have different ones: there are
+# 16 bytes by chance in it.
+#
+#     alloc kept := crypto.password_hash("open sesame")
+#     crypto.password_check("open sesame", kept)  # true
+#     crypto.password_check("open sesam", kept)  # false
+#
+# It is a text of 88 letters that says itself how it was made, in the form that passlib for Python
+# writes and reads too: `"$pbkdf2-sha256$600000$..."`. `turns` is how often it is hashed: the
+# more, the longer it takes, here and for somebody who tries passwords.
+proc password_hash(password: String, turns: Int := _PASSWORD_TURNS): String {
+    alloc salt := random_bytes(16)
+    return f"$pbkdf2-sha256${turns}${_code(salt)}${_code(pbkdf2("sha256", password, salt, turns, 32))}"
+}
+
+# The name, turns, salt and digest in what `password_hash` gave.
+proc _kept(kept: String, caller: String): List {
+    alloc parts := str.split(kept, "$")
+    alloc digests := {"pbkdf2-sha256": "sha256", "pbkdf2-sha512": "sha512", "pbkdf2": "sha1"}
+    if length(parts) == 5 and parts[0] == "" and has_key(digests, parts[1]) {
+        try {
+            alloc turns := int(parts[2])
+            alloc salt := _uncode(parts[3])
+            alloc sum := _uncode(parts[4])
+            if turns > 0 and length(sum) >= 16 { return [digests[parts[1]], turns, salt, sum] }
+        } except err: ValueError { }
+    }
+    raise("ValueError", f"crypto.{caller}: this is not what password_hash gives")
+}
+
+# Is it the password of which `password_hash` gave `kept`? Where nobody has that name, call it with `none`
+# instead: that takes as long and is false, so that nobody finds out who is there.
+#
+#     alloc kept := crypto.password_hash("open sesame")
+#     crypto.password_check("Open sesame", kept)  # false
+#     crypto.password_check("open sesame", none)  # false
+#
+# With `none` it takes as many turns as `password_hash` does today. If those that you keep were made with another number, say it
+# in `turns`, or the time still tells who is there.
+#
+# What is not from `password_hash` or a program like it is a ValueError.
+proc password_check(password: String, kept: String?, turns: Int := _PASSWORD_TURNS): Bool {
+    if kept == none {
+        pbkdf2("sha256", password, "nobody", turns, 32)
+        return false
+    }
+    alloc [name, count, salt, sum] := _kept(kept, "password_check")
+    return constant_time_eq(pbkdf2(name, password, salt, count, length(sum)), sum)
+}
+
+# Was `kept` made with fewer turns than `password_hash` takes today, or in an older way? Then make it
+# again when somebody comes in with the right password, which is the only time that you have it.
+#
+#     crypto.password_is_old(crypto.password_hash("open sesame"))  # false
+#     crypto.password_is_old(crypto.password_hash("open sesame", 1000))  # true
+proc password_is_old(kept: String): Bool {
+    alloc [name, turns, salt, sum] := _kept(kept, "password_is_old")
+    return name != "sha256" or turns < _PASSWORD_TURNS or length(salt) < 16 or length(sum) < 32
+}
+
+# ---- Encryption ----------------------------------------------------------
+#
+# The work is done by _omg_cipher(what, context, data, from, count), in place. The context is a byte list that
+# begins with the count or the nonce (16 bytes) and the block before or the tag (16 bytes).
+# src/runtime/x64/ciphers.omg says what the numbers mean.
+
+alloc _AES_CONTEXT := 1992
+alloc _CHACHA_CONTEXT := 128
+alloc _AES_KEYS := [16, 24, 32]
+
+# `data` so that only somebody with the same `key` can read it, and that every change shows. The key is 32 bytes
+# by chance. `extra` is not hidden, but has to be the same when it is decrypted: whom it is for, or
+# the name of the file, so that nobody can put one in the place of another.
+#
+#     alloc key := random_bytes(32)
+#     alloc sent := crypto.encrypt(key, "meet me at nine", "to Ada")
+#     bytes_to_string(crypto.decrypt(key, sent, "to Ada"))  # "meet me at nine"
+#     crypto.decrypt(key, sent, "to Eve")        # ValueError
+#
+# The result is 40 bytes longer: 24 by chance, so that the same data looks different each time, and 16 as proof. It
+# still shows how long the data is.
+#
+# A password is no key, and a key is no text. Make one from it with `pbkdf2`, and keep the salt beside the result:
+#
+#     alloc salt := random_bytes(16)
+#     alloc from_password := crypto.pbkdf2("sha256", "open sesame", salt, 600000, 32)
+#     alloc hidden := crypto.encrypt(from_password, "meet me at nine")
+#     alloc later := crypto.pbkdf2("sha256", "open sesame", salt, 600000, 32)
+#     bytes_to_string(crypto.decrypt(later, hidden))  # "meet me at nine"
+#
+# This is XChaCha20-Poly1305, as in libsodium: other programs find the nonce in
+# the first 24 bytes. All of it is in memory, so cut a very large file into numbered pieces, with
+# the number and whether it is the last one in `extra`.
+proc encrypt(key, data: List | String, extra: List | String := ""): Bytes {
+    alloc nonce := random_bytes(24)
+    return nonce + Cipher("xchacha20-poly1305", _key(key, "encrypt", [32])).encrypt(nonce, data, extra)
+}
+
+# The data that `encrypt` was given, as bytes. A ValueError if anything was changed, or the key or `extra` is not the
+# same: nobody can tell which.
+proc decrypt(key, data: List | String, extra: List | String := ""): Bytes {
+    alloc k := _key(key, "decrypt", [32])
+    alloc b := _bytes(data, "decrypt")
+    if length(b) < 40 { raise("ValueError", "crypto.decrypt: this is too short to be from crypto.encrypt") }
+    return Cipher("xchacha20-poly1305", k).decrypt(b[:24], b[24:], extra)
+}
+
+# A cipher for protocols and files that say themselves what the nonce is. Take `encrypt` above if you can choose.
+#
+# | Name | Bytes of the key | Bytes of the nonce |
+# | --- | --- | --- |
+# | `"aes-gcm"` | 16, 24 or 32 | 12 |
+# | `"chacha20-poly1305"` (RFC 8439) | 32 | 12 |
+# | `"xchacha20-poly1305"` | 32 | 24 |
+#
+# **Never use a nonce twice with the same key**: somebody who sees both can read both, and forge others. Count the
+# messages, as here, or, with 24 bytes, take `random_bytes(24)`; 12 bytes are too few to leave it to chance often.
+#
+#     alloc c := crypto.Cipher("aes-gcm", random_bytes(32))
+#     proc nonce(number) { return to_bytes([0, 0, 0, 0] + [number >> 8 * (7 - i) & 255 for i in 0..8]) }
+#     alloc sealed := []
+#     for i, text in ["Ada", "Linus"] { append(sealed, c.encrypt(nonce(i), text)) }
+#     length(sealed[0])                          # 19
+#     bytes_to_string(c.decrypt(nonce(1), sealed[1]))  # "Linus"
+#     c.decrypt(nonce(0), sealed[1])             # ValueError
+#
+# `nonce` is how many bytes the nonce has, and `tag` how many the proof has: 16.
+class Cipher {
+    proc init(name: String, key) {
+        self.name := name
+        self.nonce := name == "xchacha20-poly1305" ? 24 : 12
+        self.tag := 16
+        self._aes := name == "aes-gcm"
+        if self._aes {
+            self._context := _aes_context(_key(key, "Cipher", _AES_KEYS))
+        } elif name == "chacha20-poly1305" or name == "xchacha20-poly1305" {
+            self._context := bytes_repeat(0, _CHACHA_CONTEXT)
+            _omg_cipher(20, self._context, _key(key, "Cipher", [32]), 0, 32)
+        } else { raise("ValueError", f"crypto.Cipher: there is no cipher '{name}'") }
+    }
+
+    # The key is not shown.
+    proc __str__(): String { return f"Cipher({self.name})" }
+
+    # The context, ready for a message with this nonce.
+    proc _begin(nonce: List | String, extra: List | String, count: Int): Bytes {
+        alloc n := _bytes(nonce, "Cipher")
+        if length(n) != self.nonce { raise("ValueError", f"crypto: a nonce for {self.name} has {self.nonce} bytes, not {length(n)}") }
+        # The number of a block has 32 bits.
+        if count > (self._aes ? 0xFFFFFFFE0 : 0x3FFFFFFFC0) { raise("ValueError", f"crypto: {count} bytes are too many for one message") }
+        alloc c: Bytes := self._context
+        alloc e := _bytes(extra, "Cipher")
+        if self.nonce == 24 {
+            # A key of its own for each message, made with the first 16 bytes.
+            c := c[:]
+            bytes_copy(n, 0, c, 0, 16)
+            _omg_cipher(26, c, n, 0, 0)
+            n := bytes_repeat(0, 4) + n[16:]
+        }
+        bytes_copy(n, 0, c, self._aes ? 0 : 4, 12)
+        _omg_cipher(self._aes ? 10 : 22, c, e, 0, length(e))
+        return c
+    }
+
+    # The bytes of `data`, encrypted, and behind them the 16 of the proof.
+    proc encrypt(nonce: List | String, data: List | String, extra: List | String := ""): Bytes {
+        alloc out := _bytes(data, "Cipher.encrypt") + bytes_repeat(0, 16)
+        self.encrypt_in(nonce, out, 0, length(out) - 16, extra)
+        return out
+    }
+
+    # The bytes that were given to `encrypt`. A ValueError if anything was changed.
+    proc decrypt(nonce: List | String, data: List | String, extra: List | String := ""): Bytes {
+        alloc out := _bytes(data, "Cipher.decrypt")
+        alloc count := length(out) - 16
+        if count < 0 or not self.decrypt_in(nonce, out, 0, count, extra) {
+            raise("ValueError", "crypto: this was changed, or it is of another key, nonce or extra data")
+        }
+        return out[:count]
+    }
+
+    # The same where the bytes are: `count` of them in `b` from the place `from`, and the proof goes into the 16
+    # behind them.
+    proc encrypt_in(nonce: List | String, b: Bytes, from: Int, count: Int, extra: List | String := "") {
+        if from < 0 or count < 0 or from > length(b) - 16 - count { raise("IndexError", "crypto.Cipher.encrypt_in: there is no room for this and the 16 bytes of the proof") }
+        _omg_cipher(self._aes ? 11 : 23, self._begin(nonce, extra, count), b, from, count)
+    }
+
+    # And back: was everything right? If not, it is false, and `b` stays as it is.
+    proc decrypt_in(nonce: List | String, b: Bytes, from: Int, count: Int, extra: List | String := ""): Bool {
+        if from < 0 or count < 0 or from > length(b) - 16 - count { raise("IndexError", "crypto.Cipher.decrypt_in: there are no such bytes with the 16 of the proof behind them") }
+        return _omg_cipher(self._aes ? 12 : 24, self._begin(nonce, extra, count), b, from, count) == 1
+    }
+}
+
+proc _aes_context(key: Bytes): Bytes {
+    alloc c := bytes_repeat(0, _AES_CONTEXT)
+    _omg_cipher(1, c, key, 0, length(key))
+    return c
+}
+
+# AES (FIPS 197) by itself, for formats and protocols that ask for it. **Nobody notices here when something
+# was changed**, so what you make yourself is better off with `encrypt`.
+#
+# | Mode | What `iv` is | Data |
+# | --- | --- | --- |
+# | `"cbc"` | the block before the first one: 16 bytes by chance, others for each message | whole blocks of 16 bytes |
+# | `"ctr"` | the number that is counted up, 16 bytes with the highest first; none may come twice with one key | any number of bytes |
+# | `"xts"`, for disks; the key is two keys in one | the number of the sector, 16 bytes with the lowest first | whole blocks |
+# | `"ecb"`, which shows where blocks are the same | nothing | whole blocks |
+#
+#     alloc key := random_bytes(16)
+#     alloc iv := random_bytes(16)
+#     alloc sent := crypto.Aes(key, "ctr", iv).encrypt("Ada")
+#     bytes_to_string(crypto.Aes(key, "ctr", iv).decrypt(sent))  # "Ada"
+#
+# Data can come in pieces: each call goes on where the one before ended. Nothing is filled up to a whole block and
+# nothing taken off again, as formats differ in how they do that.
+class Aes {
+    proc init(key, mode: String, iv: List | String | None := none) {
+        alloc modes := {ecb: [2, 3], ctr: [4, 4], cbc: [5, 6], xts: [8, 9]}
+        if not has_key(modes, mode) { raise("ValueError", f"crypto.Aes: there is no mode '{mode}'") }
+        self.mode := mode
+        self._does := modes[mode]
+        # XTS: the second key makes the first tweak from the number of the sector.
+        self._tweak := none
+        alloc k := _key(key, "Aes", mode == "xts" ? [32, 64] : _AES_KEYS)
+        if mode == "xts" {
+            alloc half := length(k) // 2
+            self._tweak := _aes_context(k[half:])
+            k := k[:half]
+        }
+        self._context := _aes_context(k)
+        # CTR: how many bytes of the last block are used up
+        self._used := 0
+        if mode != "ecb" { self.begin(iv ?? _nothing) }
+    }
+
+    # The key is not shown.
+    proc __str__(): String { return f"Aes({self.mode})" }
+
+    # Begins again with another `iv`, with the same key.
+    proc begin(iv: List | String) {
+        alloc b := _bytes(iv, "Aes.begin")
+        if length(b) != 16 or self.mode == "ecb" { raise("ValueError", self.mode == "ecb" ? "crypto.Aes: ecb has no iv" : f"crypto.Aes: the iv has 16 bytes, not {length(b)}") }
+        if self._tweak != none { _omg_cipher(2, self._tweak, b, 0, 16) }
+        bytes_copy(b, 0, self._context, self.mode == "cbc" ? 16 : 0, 16)
+        self._used := 0
+    }
+
+    # `data`, encrypted: as many bytes.
+    proc encrypt(data: List | String): Bytes { return self._done(self._does[0], _bytes(data, "Aes.encrypt")) }
+
+    # And back.
+    proc decrypt(data: List | String): Bytes { return self._done(self._does[1], _bytes(data, "Aes.decrypt")) }
+
+    proc _done(what: Int, b: Bytes): Bytes {
+        alloc n := length(b)
+        alloc c: Bytes := self._context
+        if what != 4 {
+            if n % 16 != 0 { raise("ValueError", f"crypto.Aes: {self.mode} takes whole blocks of 16 bytes, not {n}") }
+            _omg_cipher(what, c, b, 0, n)
+            return b
+        }
+        # The block in which the last piece ended is made once more.
+        alloc used: Int := self._used
+        if used > 0 { b := bytes_repeat(0, used) + b }
+        _omg_cipher(4, c, b, 0, used + n)
+        self._used := (used + n) % 16
+        if self._used > 0 {
+            # One less
+            alloc i := 15
+            loop i > 0 and c[i] == 0 {
+                c[i] := 255
+                i -= 1
+            }
+            c[i] := c[i] - 1 & 255
+        }
+        return used > 0 ? b[used:] : b
+    }
+}
+
+# CMAC with AES (RFC 4493): 16 bytes that only somebody can make who knows `key`. For protocols that ask for
+# it; `hmac_sha256` is what others take.
+#
+#     length(crypto.cmac(random_bytes(16), "Ada"))  # 16
+proc cmac(key, data: List | String): Bytes {
+    alloc c := _aes_context(_key(key, "cmac", _AES_KEYS))
+    alloc b := _bytes(data, "cmac")
+    alloc n := length(b)
+    alloc last := n == 0 ? 0 : (n - 1) // 16 * 16
+    alloc whole := n > 0 and n % 16 == 0
+    _omg_cipher(7, c, b, 0, last)
+    alloc end := b[last:]
+    if not whole { end := end + bytes_repeat(128, 1) + bytes_repeat(0, 15 - n % 16) }
+    # Zeros, enciphered and doubled once or twice, are laid over the last block.
+    alloc more := bytes_repeat(0, 16)
+    _omg_cipher(2, c, more, 0, 16)
+    for turn in 0..(whole ? 1 : 2) {
+        alloc top := more[0] >> 7
+        for i in 0..16 { more[i] := (more[i] << 1 | (i < 15 ? more[i + 1] >> 7 : 0)) & 255 }
+        more[15] := more[15] ^ top * 0x87
+    }
+    for i in 0..16 { end[i] := end[i] ^ more[i] }
+    _omg_cipher(7, c, end, 0, 16)
+    return c[16:32]
 }
 
 # ---- Sums ----------------------------------------------------------------

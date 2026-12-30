@@ -21,10 +21,10 @@ only when the maintainer has said so for this version.
 | `omg-VERSION-macos-x64.tar.gz` | macOS on Intel's processors: the same |
 | `omg-VERSION-windows-x64.zip` | Windows x86-64: the same with `bin/omg.exe` |
 | `omg-VERSION-windows-arm64.zip` | the same for Windows on 64-bit ARM |
-| `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile, and `omg-debug.c`, another one for who wants the debugger. `omg-pkg` and `omg-lsp` are bytecode there, started by scripts |
+| `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile, and `omg-debug.c`, another one for who wants the debugger. `omg-pkg` and `omg-lsp` are bytecode there, started by scripts; `omg-pkg.c` is for who wants packages from the web, for which an interpreter is slow |
 | `omglang_VERSION_{amd64,arm64}.deb` | Debian, Ubuntu and what is made from them: the archive for Linux as a package |
 | `omglang-VERSION.{x86_64,aarch64}.rpm` | Fedora, openSUSE and the like: the same |
-| `omg-os-VERSION.zip` | OMG OS with its desktop and programs: `omgos.vhd` and the scripts that start it in QEMU and VirtualBox. 180 MB, and 768 unpacked |
+| `omg-os-VERSION.zip` | OMG OS with its desktop and programs: `omgos.vhd` and the scripts that start it in QEMU and VirtualBox. 180 MB, and 1024 unpacked |
 | `omg-os-kernel-VERSION.zip` | The same with the kernel and its console alone |
 | `omg-language-support-N.vsix` | the VS Code extension |
 | `SHA256SUMS` | checksums of the files above |
@@ -71,6 +71,9 @@ number that the file system of OMG OS takes by chance.
 3. **Merge** both, and wait until CI has passed on `main`. That takes a minute when the pull
    request was tested with the same files
    ([ADR 57](../adr/0057-files-are-tested-once.md)).
+   Meanwhile, or in the days before, `tests/fuzz/long.sh` runs random programs with the omg that is
+   to be released and counts them. There should be 100,000 since the last change of `src/` that is more
+   than the version, and none that failed.
 4. **Dry run.** Start the Release workflow by hand on `main` (Actions,
    Release, Run workflow). It does everything except publish, shows the
    notes and keeps the files for a week.
@@ -83,8 +86,9 @@ number that the file system of OMG OS takes by chance.
 
    An agent in a container of claude.ai cannot push tags; the maintainer has to.
 
-6. **Keep its programs.** After the tag, on the next branch: put the conformance programs of the version into
-   [`tests/kept/`](../../tests/kept/README.md), so that later ones have to do the same with them.
+6. **Keep its programs and its names.** After the tag, on the next branch: `tests/kept/keep.sh vX.Y.Z vBEFORE`
+   puts the conformance programs of the version, and a list of what programs could use of it, into
+   [`tests/kept/`](../../tests/kept/README.md), so that later ones have to do the same.
 
 The workflow stops before it builds anything if the tag is not the
 version in `src/omg.omg`, is not on `main`, or if CI has not passed on

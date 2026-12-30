@@ -1,0 +1,339 @@
+;;;omg
+# kernels.omg: what digests.omg and ciphers.omg write machine code with.
+#
+# A kernel is an inner loop over whole blocks, written as machine code, for x86-64 or for
+# ARM. The runtime (src/runtime/x64/ciphers.omg) calls them as intrinsics of raw mode, after
+# it has looked at what it was given. They are written here and not there for two reasons:
+# the processor's own instructions for SHA and AES work on vector registers, which raw mode
+# does not have, and a proc that writes instructions can unroll a loop, while the
+# variables of a digest change their names from round to round.
+#
+# No jump and no place in memory depends on what is digested or enciphered, or on a key.
+#
+# A kernel gets its arguments in RDI, RSI, RCX and RDX. It may change RAX, RCX, RDX, RSI,
+# RDI, R11 and the vector registers 0 to 5, on ARM also v16 to v31. Everything else
+# comes back: enter() and leave().
+
+import "arm64.omg" as arm
+
+alloc [RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R11] := [0, 1, 2, 3, 4, 5, 6, 7, 11]
+alloc DATA := -1
+alloc SUB := 5                 # as ALU_SUB in native-x64.omg
+alloc NE := 5                  # as CC_NE
+
+alloc x := {}                  # the x_* procs of native-x64.omg, without the x_
+alloc code := none             # its buffer
+alloc on_arm := false
+alloc tables := {}             # name -> where it is in the program's data
+
+proc begin(buffer: List, is_arm: Bool, procs: Dict) {
+    code := buffer
+    on_arm := is_arm
+    x := procs
+    tables := {}
+}
+
+# Where the data of the program has this table.
+proc table(name: String, bytes: Proc): Int {
+    if has_key(tables, name) == false {
+        tables[name] := x.data_align(16)
+        x.data_bytes(bytes())
+    }
+    return tables[name]
+}
+
+# For pshufb: the bytes of each group of `size` in the opposite order.
+proc turned(size: Int): Proc {
+    return proc() { return [i ^ (size - 1) for i in 0..16] }
+}
+
+# ---- What all kernels need -----------------------------------------------
+
+alloc KEPT := [3, 5, 8, 9, 10, 12, 13, 14, 15]
+
+# Keep what a caller may have in registers. `vectors`: how many of xmm6 and those after it
+# are used on x86-64. Of these only the lower halves belong to anybody.
+proc enter(vectors: Int, general: Bool) {
+    if general {
+        for r in KEPT { x.push(r) }
+    }
+    if vectors > 0 and on_arm == false {
+        x.lea(RSP, RSP, -8 * vectors)
+        for i in 0..vectors { x.movsd_mx(RSP, 8 * i, 6 + i) }
+    }
+}
+
+proc leave(vectors: Int, general: Bool) {
+    if vectors > 0 and on_arm == false {
+        for i in 0..vectors { x.movsd_xm(6 + i, RSP, 8 * i) }
+        x.lea(RSP, RSP, 8 * vectors)
+    }
+    if general {
+        for r in KEPT[::-1] { x.pop(r) }
+    }
+}
+
+# An instruction of x86-64 on two vector registers. `kind` has the prefix (0x66 or 0) in
+# front of three digits for the table and two for the instruction.
+proc sse(prefix: Int, map: Int, op: Int, dst: Int, src: Int, last: Int := -1) {
+    if prefix != 0 { append(code, prefix) }
+    if dst > 7 or src > 7 { append(code, 0x40 | dst >> 3 << 2 | src >> 3) }
+    append(code, 0x0F)
+    if map != 0 { append(code, map) }
+    append(code, op)
+    append(code, 0xC0 | (dst & 7) << 3 | src & 7)
+    if last >= 0 { append(code, last) }
+}
+
+# One of ARM on vectors: `op` with the three registers in their places.
+proc neon(op: Int, d: Int, n: Int, m: Int := 0) { arm.word(op | m << 16 | n << 5 | d) }
+
+proc v_load(v: Int, base: Int, disp: Int) { x.movups_xm(v, base, disp) }
+proc v_store(base: Int, disp: Int, v: Int) { x.movups_mx(base, disp, v) }
+proc v_copy(d: Int, s: Int) {
+    if on_arm { return neon(0x4EA01C00, d, s, s) }
+    sse(0x66, 0, 0x6F, d, s)
+}
+proc v_xor(d: Int, s: Int) {
+    if on_arm { return neon(0x6E201C00, d, d, s) }
+    sse(0x66, 0, 0xEF, d, s)
+}
+proc v_add32(d: Int, s: Int) {
+    if on_arm { return neon(0x4EA08400, d, d, s) }
+    sse(0x66, 0, 0xFE, d, s)
+}
+proc v_add64(d: Int, s: Int) {
+    if on_arm { return neon(0x4EE08400, d, d, s) }
+    sse(0x66, 0, 0xD4, d, s)
+}
+
+# Do `body` for each block: RSI goes on by `size`, RCX counts down. There is one at least.
+proc blocks(size: Int, body: Proc) {
+    alloc top := x.new_label()
+    x.bind(top)
+    body()
+    x.lea(RSI, RSI, size)
+    x.alu_ri(SUB, RCX, 1)
+    x.jcc(NE, top)
+}
+
+# ---- Long rows of steps ---------------------------------------------------
+#
+# AES in bits and ChaCha20 do long rows of steps, without a jump, on more values than there are
+# vector registers. They are written down first, with a number for each value that
+# comes out of a step, and `weave` finds a register for each, and room on the stack for
+# those that have to wait. A value is made once and never changes.
+
+alloc steps := []              # [what, the value it makes, from, from or a number, place]
+alloc values := 0
+
+# name: [x86-64: the instruction, may its two sources change places, ARM: the instruction].
+# 0 where one has none.
+alloc OF_TWO := freeze({
+    xor: [0xEF, true, 0x6E201C00], and_: [0xDB, true, 0x4E201C00], or_: [0xEB, true, 0x4EA01C00],
+    add32: [0xFE, true, 0x4EA08400],
+    low8: [0x60, false, 0x4E003800],                           # the lower halves, byte by byte in turn
+    low32: [0x62, false, 0x4E803800], high32: [0x6A, false, 0x4E807800],
+    low64: [0x6C, false, 0x4EC03800], high64: [0x6D, false, 0x4EC07800],
+    pack: [0x67, false, 0],                                    # the lower bytes of all pairs
+    mul16: [0xD5, true, 0], mul_high16: [0xE4, true, 0],
+    even8: [0, false, 0x4E001800], odd8: [0, false, 0x4E005800],
+    shift16: [0, false, 0x6E604400],                           # each 16 bits by a number of their own
+    choose8: [0, false, 0x4E000000]                            # the bytes of the first with these numbers
+})
+
+# Shifts by a fixed number of bits: [x86-64: the instruction and its digit, ARM: the
+# instruction, the number that n is added to or taken from].
+alloc SHIFTS := freeze({
+    left64: [0x73, 6, 0x4F005400, 64, 1], right64: [0x73, 2, 0x6F000400, 128, -1],
+    left32: [0x72, 6, 0x4F005400, 32, 1], right32: [0x72, 2, 0x6F000400, 64, -1],
+    right16: [0x71, 2, 0x6F000400, 32, -1]
+})
+
+# Changes of the order: [x86-64: prefix, order], and on ARM the instruction.
+alloc ORDERS := freeze({
+    swap32: [0x66, 0xB1, 0x4EA00800],                          # the halves of each 64 bits
+    low16: [0xF2, 0x39, 0], high16: [0xF3, 0x39, 0],           # 64 bits by 16 to the right: the lower ones, the upper ones
+    upper: [0x66, 0xEE, 0x6E004000 | 8 << 11],                 # both halves become the upper one
+    halves16: [0, 0, 0x6E600800],                              # the halves of each 32 bits
+    low_halves16: [0xF2, 0xB1, 0], high_halves16: [0xF3, 0xB1, 0],
+    all0: [0x66, 0x00, 0x4E040400], all1: [0x66, 0x55, 0x4E0C0400],            # four times one of the four
+    all2: [0x66, 0xAA, 0x4E140400], all3: [0x66, 0xFF, 0x4E1C0400],
+    turn1: [0x66, 0x39, 0x6E002000], turn2: [0x66, 0x4E, 0x6E004000], turn3: [0x66, 0x93, 0x6E006000]          # the four by one place, two, three
+})
+
+proc steps_begin() {
+    steps := []
+    values := 0
+}
+proc a_value(): Int {
+    values += 1
+    return values
+}
+proc a_step(what: String, from: Int, other: Int): Int {
+    append(steps, [what, a_value(), from, other])
+    return values
+}
+proc a_load(base: Int, disp: Int): Int {
+    append(steps, ["load", a_value(), base, disp])
+    return values
+}
+proc a_store(from: Int, base: Int, disp: Int) { append(steps, ["store", 0, from, base, disp]) }
+
+# Which values a step reads.
+proc read_by(s: List): [Int] {
+    if s[0] == "load" { return [] }
+    return has_key(OF_TWO, s[0]) ? [s[2], s[3]] : [s[2]]
+}
+
+# One step as an instruction.
+proc written(what: String, d: Int, a: Int, b: Int) {
+    if has_key(OF_TWO, what) {
+        if on_arm { return neon(OF_TWO[what][2], d, a, b) }
+        return sse(0x66, 0, OF_TWO[what][0], d, b)
+    }
+    if has_key(SHIFTS, what) {
+        alloc [op, digit, arm_op, zero, way] := SHIFTS[what]
+        if on_arm { return arm.word(arm_op | zero + way * b << 16 | a << 5 | d) }
+        return sse(0x66, 0, op, digit, d, b)
+    }
+    alloc [prefix, order, op] := ORDERS[what]
+    if on_arm { return neon(op, d, a, what in ["upper", "turn1", "turn2", "turn3"] ? a : 0) }
+    sse(prefix, 0, 0x70, d, a, order)
+}
+
+# Write the steps. `starts` says which values are in which registers before, `ends` where some have
+# to be behind them: [value, register]. A number of 100 or more is a place on the stack, 100 for
+# [RSP]. What has to wait goes behind the `kept` first ones; what comes back is how many
+# places there are.
+proc weave(starts: [[Int]], ends: [[Int]], kept: Int): Int {
+    alloc free := on_arm ? [*0..6, *16..32] : [*0..16]
+    alloc holds := {}          # register -> value
+    alloc where := {}          # value -> register
+    alloc homes := {}          # value -> [base, disp], where it is in memory
+    alloc places := kept
+    alloc uses := {}           # value -> the steps that read it, the last one first
+    for [v, r] in ends { uses[v] := [length(steps)] }
+    for i in 0..length(steps) {
+        alloc at := length(steps) - 1 - i
+        for v in read_by(steps[at]) {
+            if has_key(uses, v) == false { uses[v] := [] }
+            append(uses[v], at)
+        }
+    }
+
+    proc put(v, r) {
+        holds[r] := v
+        where[v] := r
+    }
+    proc let_go(v) {
+        if has_key(where, v) {
+            dict_delete(holds, where[v])
+            dict_delete(where, v)
+        }
+    }
+    # A register for a new value, but none of those that hold `keep`.
+    proc room_for(keep) {
+        for r in free { if has_key(holds, r) == false { return r } }
+        alloc far := -1
+        alloc out := -1
+        for r in free {
+            alloc v := holds[r]
+            if v in keep { continue }
+            # One that is in memory already costs less.
+            alloc next := 2 * uses[v][-1] + (has_key(homes, v) ? 1 : 0)
+            if next > far { [far, out] := [next, r] }
+        }
+        alloc v := holds[out]
+        if has_key(homes, v) == false {
+            homes[v] := [RSP, 16 * places]
+            places += 1
+            v_store(RSP, homes[v][1], out)
+        }
+        let_go(v)
+        return out
+    }
+    proc bring(v, keep) {
+        if has_key(where, v) { return none }
+        alloc r := room_for(keep)
+        v_load(r, homes[v][0], homes[v][1])
+        put(v, r)
+    }
+
+    for [v, r] in starts { if r < 100 { put(v, r) } else { homes[v] := [RSP, 16 * (r - 100)] } }
+    for i, s in steps {
+        alloc [what, made] := s[:2]
+        if what == "load" {
+            homes[made] := [s[2], s[3]]
+            continue
+        }
+        alloc from := read_by(s)
+        for v in from { bring(v, from) }
+        for v in from { if uses[v][-1] == i { list_pop(uses[v]) } }
+        alloc at := [where[v] for v in from]
+        alloc ended := [length(uses[v]) == 0 for v in from]
+        if what == "store" {
+            v_store(s[3], s[4], at[0])
+            if ended[0] { let_go(from[0]) }
+            continue
+        }
+        alloc b := length(from) > 1 ? at[1] : s[3]
+        alloc to := -1
+        if on_arm or has_key(ORDERS, what) {
+            for k, v in from { if ended[k] { let_go(v) } }
+            alloc still := [v for k, v in from if not ended[k]]
+            # What it is made of may be overwritten by what is made.
+            to := room_for(still)
+            written(what, to, at[0], b)
+        } else {
+            alloc turn := length(from) > 1 and OF_TWO[what][1]
+            if ended[0] == false and turn and ended[1] {
+                at := at[::-1]
+                from := from[::-1]
+                ended := [true, false]
+                b := at[1]
+            }
+            if ended[0] {
+                to := at[0]
+                let_go(from[0])
+            } else {
+                to := room_for(from)
+                v_copy(to, at[0])
+            }
+            if length(from) > 1 and ended[1] { let_go(from[1]) }
+            written(what, to, to, b)
+        }
+        put(made, to)
+    }
+
+    # Each to its place: first those on the stack, then those whose place is free, and where
+    # they wait for each other in a circle, one steps aside.
+    alloc wanted := {}
+    for [v, r] in ends { wanted[v] := true }
+    for r in free { if has_key(holds, r) and has_key(wanted, holds[r]) == false { let_go(holds[r]) } }
+    for [v, r] in ends {
+        if r < 100 { continue }
+        uses[v] := [length(steps)]
+        bring(v, [])
+        v_store(RSP, 16 * (r - 100), where[v])
+        let_go(v)
+    }
+    alloc left := [e for e in ends if e[1] < 100 and not (has_key(where, e[0]) and where[e[0]] == e[1])]
+    loop length(left) > 0 {
+        alloc now := [e for e in left if has_key(holds, e[1]) == false]
+        if length(now) == 0 {
+            alloc v := holds[left[0][1]]
+            alloc aside := [r for r in free if has_key(holds, r) == false][0]
+            v_copy(aside, where[v])
+            let_go(v)
+            put(v, aside)
+            continue
+        }
+        alloc [v, r] := now[0]
+        if has_key(where, v) { v_copy(r, where[v]) } else { v_load(r, homes[v][0], homes[v][1]) }
+        let_go(v)
+        put(v, r)
+        left := [e for e in left if e[0] != v]
+    }
+    return places
+}

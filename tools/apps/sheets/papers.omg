@@ -1,0 +1,551 @@
+;;;omg
+
+# tools/apps/sheets/papers.omg
+#
+# The file of the book that is open: opening and saving, what other programs do with it
+# meanwhile, and drafts of what is not saved, so that nobody has to answer a question before
+# the window can close, and a power cut costs seconds of work and not the book.
+#
+# What a file of its kind cannot keep, or what was not understood when it was read, is named
+# before anything is written over it.
+#
+# In the state folder (tools/apps/edit/drafts.omg) a session has at most one book. Its draft is
+# an .xlsx file, the kind that keeps the most.
+
+import "std/path" as path
+import "std/str" as str
+import "../../lang/errors.omg" as errors
+import "../../lang/say.omg" as say
+import "../../sheet/book.omg" as book
+import "../../sheet/files.omg" as files
+import "../../sheet/loading.omg" as loading
+import "../../sheet/strange.omg" as strange
+import "../../sheet/xlsx_out.omg" as xlsx_out
+import "../../ui/core.omg" as core
+import "../../ui/dialogs.omg" as dialogs
+import "../../ui/ui.omg" as ui
+import "../edit/drafts.omg" as drafts
+import "asks.omg" as asks
+
+alloc NAME := "Spreadsheet"
+alloc KEEP := 2000                 # ms after a change until the draft is written
+alloc LOOK := 2000                 # ms between looks at the file
+alloc PATIENCE := 250              # ms of reading before the window says that it does
+alloc RECENT := 12
+alloc STOPPED := "Stopped: by the user"
+# say in these: 1
+alloc KINDS := [["Spreadsheets", [".xlsx", ".ods", ".csv", ".tsv", ".txt", ".xlsm", ".xltx", ".ots", ".fods"]], ["All files", []]]
+
+# Where drafts are kept: "" when there is no place for them.
+proc state_folder() {
+    alloc own := env_get("OMG_SHEETS_STATE")
+    if own != none and own != "" { return path.normalize(own) }
+    for [name, below] in [["LOCALAPPDATA", "omg"], ["XDG_STATE_HOME", "omg"], ["HOME", ".local/state/omg"]] {
+        alloc base := env_get(name)
+        if base != none and base != "" { return path.join(path.normalize(base), below + "/sheets") }
+    }
+    return ""
+}
+
+class Store extends drafts.Store {
+    proc put_bytes(name, b) {
+        try {
+            alloc p := self.in_folder(name)
+            alloc h := file_open(p + ".new", "wb", 0o600)
+            try {
+                file_write(h, b)
+                file_sync(h)
+            } finally { file_close(h) }
+            file_rename(p + ".new", p)
+        } except _ { return false }
+        return true
+    }
+}
+
+proc time_of(p) {
+    try { return file_mtime(p) } except _ { return 0 }
+}
+
+class Papers {
+    alloc unsaved := false         # it comes from a draft
+    alloc draft := ""              # the file with what is not saved,
+    alloc kept := -1               # and which state of the book is in it
+    alloc writing := none          # {handle, name, now}: a draft that another process writes
+    alloc keep_timer := 0
+    alloc time := 0                # of the file, when it was read or written
+    alloc declined := 0            # a later one that the user did not want
+    alloc gone := false
+    alloc agreed := ""             # what the user is ready to lose
+    alloc busy := false            # a file is read or written right now
+    alloc waiting := none          # the dialog that says so
+    alloc stopped := false
+
+    # `o` has `state` and `again`, as in desk.omg, and may have `start`, a proc that opens another
+    # window for a list of files.
+    proc init(desk, o) {
+        self.desk := desk
+        self.win := desk.win
+        self.start_other := has_key(o, "start") ? o.start : none
+        self.store := Store(o.state, f"{time_ms()}x{random_bytes(1)[0]}")      # time of day: a name that was never there
+        alloc s := self.store.settings()
+        self.recent := [p for p in drafts.of(s, "recent", []) if type_of(p) == 4]
+        self.notice_text := ui.set(ui.paragraph(""), {grow: 1})
+        self.notice_row := ui.set(ui.Row([self.notice_text]), {gap: 8})
+        self.notice := ui.set(ui.Box(self.notice_row), {pad: 8, fill: "hover", shown: false, role: "alert"})
+        self.notice_for := ""
+    }
+    proc w() { return self.desk.w }
+    proc path() { return self.desk.w.book.path }
+    proc name() { return self.path() == "" ? say.of("Untitled") : path.basename(self.path()) }
+    proc folder() { return self.path() == "" ? "" : path.dirname(self.path()) }
+    proc is_changed() { return self.unsaved or self.w().is_changed() }
+    proc is_blank() { return self.path() == "" and not self.is_changed() }
+    # The time of day, as files have it. A test has a clock of its own.
+    proc time_of_files() { return self.win.clock == none ? time_ms() : self.win.now() }     # time of day: beside that of the files
+
+    # --- the beginning and the end ---
+
+    proc start(paths) {
+        alloc now := self.time_of_files()
+        self.store.beat(now)
+        alloc left := []
+        for [id, session] in self.store.left(now) {
+            if length([f for f in session.files if drafts.of(f, "text", none) != none]) > 0 { append(left, [id, session]) } else { self.store.drop(id) }
+        }
+        if length(paths) > 0 {
+            self.open(whole(paths[0]))
+            for p in paths[1:] { self.other_window([whole(p)]) }
+            if length(left) > 0 { self.other_window([]) }
+        } elif length(left) > 0 {
+            self.take_over(left[0][1], left[0][0])
+            # each window has one book
+            if length(left) > 1 { self.other_window([]) }
+        }
+        self.win.every(LOOK, proc() {
+            self.look_at_disk()
+            self.store.beat(self.time_of_files())
+        })
+        self.refresh_title()
+        return none
+    }
+    proc other_window(paths) {
+        if self.start_other == none { return false }
+        try { self.start_other(paths) } except _ { return false }
+        return true
+    }
+    proc end() {
+        self.win.may_close := none
+        self.keep(true)
+        return self.store.remove(f"{self.store.id}.alive")
+    }
+
+    # --- opening ---
+
+    proc ask_to_open() {
+        self.desk.pick("open", {folder: self.folder(), kinds: [[say.of(k[0]), k[1]] for k in KINDS]}, proc(p) { return self.open(p) })
+        return none
+    }
+    proc open(p) {
+        p := path.normalize(p)
+        if self.is_blank() or p == self.path() and not self.is_changed() { return self.load(p, none) }
+        if self.other_window([p]) { return none }
+        if not self.is_changed() { return self.load(p, none) }
+        ui.message(self.win, "Another table is open", say.of("Save it first. Then this one can be opened here."), "info")
+        return none
+    }
+    # Read a file as soon as the window had its turn. `how` is for .csv: see csv.omg.
+    proc load(p, how) {
+        self.desk.tell(say.fill("Reading {1}", [path.basename(p)]), "text")
+        self.win.after(1, proc() { return self.load_now(p, how) })
+        return none
+    }
+    proc load_now(p, how) {
+        if self.busy { return none }
+        alloc time := time_of(p)
+        alloc w := none
+        alloc why := ""
+        try { w := self.with_patience(say.fill("Reading {1}", [path.basename(p)]), proc() { return files.open(p, how) }) } except e: FileError { why := says(files.told(e)) } except e2: SystemError.Limit {
+            why := say.of("There is not enough memory for it.")
+        } except e3: Stopped { return self.desk.tell("", "text") }
+        if w == none {
+            self.desk.tell("", "text")
+            ui.message(self.win, "The file cannot be opened", say.about(p, why), "error")
+            self.forget_recent(p)
+            return none
+        }
+        self.take(w)
+        self.time := time
+        self.declined := 0
+        self.gone := false
+        self.unsaved := false
+        self.remember(p)
+        self.desk.tell("", "text")
+        self.tell_strange()
+        self.keep(false)
+        return none
+    }
+    proc take(w) {
+        alloc desk := self.desk
+        if desk.entry.on { desk.entry.cancel() }
+        w.begin_here()
+        desk.w := w
+        self.agreed := ""
+        self.kept := -1
+        self.hide_notice()
+        desk.show_book()
+        return self.refresh_title()
+    }
+    proc new_book() {
+        if self.other_window([]) { return none }
+        if self.is_changed() {
+            ui.message(self.win, "Another table is open", say.of("Save it first. Then a new one can begin here."), "info")
+            return none
+        }
+        alloc w := book.Work()
+        w.first(say.fill("Sheet{1}", [1]))
+        self.time := 0
+        self.unsaved := false
+        self.take(w)
+        return self.keep(false)
+    }
+
+    # Do something long, while the window can still be drawn and closed.
+    proc with_patience(says, fn) {
+        self.busy := true
+        self.stopped := false
+        alloc from := clock_ms()
+        loading.breath.fn := proc() {
+            if clock_ms() - from < PATIENCE { return none }
+            if self.waiting == none {
+                self.waiting := ui.dialog(self.win, NAME, ui.set(ui.Column([ui.Label(says), ui.set(ui.Progress("", -1), {width: 280})]), {gap: 10}), [["Stop", proc() {
+                    self.stopped := true
+                    return true
+                }, ""]], proc() { self.stopped := true })
+            }
+            if self.win.open { self.win.turn() } else { self.win.tick() }
+            if self.stopped or self.win.ended { raise("Stopped", "by the user") }
+            return none
+        }
+        loading.breath.at := 0
+        try { return fn() } finally {
+            loading.breath.fn := none
+            self.busy := false
+            if self.waiting != none and not self.stopped { self.win.take_layer(self.waiting) }
+            self.waiting := none
+            self.desk.w.book.enter()
+        }
+    }
+
+    # What was in the file and is not known here is told at once.
+    proc tell_strange() {
+        alloc list := strange.told(self.w())
+        if length(list) == 0 { return none }
+        return self.show_notice("strange", say.together([say.of("Some of what is in this file is not known here. It is lost if the table is saved in its place:"), list_join([bare(x) for x in list], "; ") + "."]), [["Close", proc() { return self.hide_notice() }]])
+    }
+
+    # --- saving ---
+
+    proc save(then := none) {
+        if not self.desk.finish() or self.busy { return none }
+        alloc p := self.path()
+        if p == "" or not files.may_save(p) { return self.save_as(then) }
+        alloc time := time_of(p)
+        if time != 0 and time != self.time and time != self.declined {
+            ui.confirm(self.win, say.of("Replace the file?"), say.fill("Another program has changed {1} since it was opened here. Saving puts this text in its place.", [self.name()]), say.of("Replace"), true, proc() { self.write(p, then) })
+            return none
+        }
+        return self.write(p, then)
+    }
+    proc save_as(then := none, end := "") {
+        if not self.desk.finish() or self.busy { return none }
+        alloc p := self.path()
+        alloc stem := p == "" ? say.of("Untitled") : files.name_of(p)
+        if end == "" { end := p == "" or not files.may_save(p) ? (self.w().kind == "ods" ? ".ods" : ".xlsx") : p[str.last_index_of(p, "."):] }
+        self.desk.pick("save", {folder: self.folder(), name: stem + end, kinds: [[say.of(k[0]), k[1]] for k in KINDS]}, proc(to) {
+            to := path.normalize(to)
+            if files.kind_of(to) == "" or not files.may_save(to) { to := to + end }
+            # another name has nothing to do with what the old file was
+            if to != p { self.time := time_of(to) }
+            self.write(to, then)
+        })
+        return none
+    }
+    proc write(p, then) {
+        alloc kind := files.kind_of(p)
+        alloc lost := files.lost(self.w(), kind)
+        alloc key := f"{kind} {p} {lost}"
+        if length(lost) == 0 or key == self.agreed { return self.write_soon(p, kind, then) }
+        asks.loss(self.desk, path.basename(p), kind, lost, proc(answer) {
+            if answer == "yes" {
+                self.agreed := key
+                self.write_soon(p, kind, then)
+            } else { self.save_as(then, answer) }
+        })
+        return none
+    }
+    proc write_soon(p, kind, then) {
+        self.desk.tell(say.of("Saving"), "text")
+        self.win.after(1, proc() { return self.write_now(p, kind, then) })
+        return none
+    }
+    proc write_now(p, kind, then) {
+        if self.busy { return none }
+        alloc desk := self.desk
+        alloc why := ""
+        try { self.with_patience(say.of("Saving"), proc() { return files.save(self.w(), p, kind) }) } except e: FileError { why := says(files.told(e)) } except e2: Stopped {
+            return desk.tell(say.of("The table was not saved."), "danger")
+        }
+        if why != "" {
+            desk.tell("", "text")
+            ui.message(self.win, "The table was not saved", say.about(p, why), "error")
+            return none
+        }
+        self.time := time_of(p)
+        self.declined := 0
+        self.gone := false
+        self.unsaved := false
+        self.hide_notice()
+        self.remember(p)
+        self.keep(false)
+        self.refresh_title()
+        desk.tell(say.of("Saved"), "text")
+        if then != none { then() }
+        return none
+    }
+
+    # Has another program changed the file?
+    proc look_at_disk() {
+        alloc p := self.path()
+        if p == "" or self.time == 0 or self.busy { return none }
+        alloc time := time_of(p)
+        if time == 0 {
+            if not self.gone {
+                self.gone := true
+                self.unsaved := true
+                self.desk.tell(say.of("The file is not there any more. Saving writes it again."), "danger")
+                self.refresh_title()
+            }
+            return none
+        }
+        if time == self.time or time == self.declined {
+            if self.notice_for == "changed" { self.hide_notice() }
+            return none
+        }
+        if not self.is_changed() and not self.desk.is_typing() and length(self.win.layers) == 1 {
+            self.load(p, self.w().csv)
+            return none
+        }
+        if self.notice_for == "changed" { return none }
+        return self.show_notice("changed", say.of("Another program has changed this file, and there are changes here too."), [
+            ["Load the file", proc() { return self.load(p, self.w().csv) }],
+            # say: "Keep what is here"
+            ["Keep what is here", proc() {
+                self.declined := time_of(p)
+                return self.hide_notice()
+            }]
+        ])
+    }
+    proc show_notice(what, says, buttons) {
+        self.notice_for := what
+        self.notice_text.set_text(says)
+        for k in self.notice_row.kids[1:] { k.detach() }
+        self.notice_row.kids := [self.notice_text]
+        alloc list := []
+        for [name, fn] in buttons { append(list, ui.set(ui.Button(name, self.and_back(fn)), {align: "start"})) }
+        self.notice_row.kids := [self.notice_text, *list]
+        if self.notice_row.win != none { for b in list { b.attach(self.notice_row.win, self.notice_row) } }
+        self.notice.news := says
+        self.notice.show(true)
+        self.notice.changed()
+        return none
+    }
+    proc and_back(fn) {
+        return proc() {
+            fn()
+            return self.desk.to_table()
+        }
+    }
+    proc hide_notice() {
+        self.notice_for := ""
+        return self.notice.show(false)
+    }
+
+    # --- what must not be lost ---
+
+    # The book has changed.
+    proc touched() {
+        self.refresh_title()
+        return self.keep_soon()
+    }
+    proc keep_soon() {
+        if self.keep_timer == 0 { self.keep_timer := self.win.after(KEEP, proc() { return self.keep(false) }) }
+        return none
+    }
+    # Write down which file is open, and what of it is not saved. With `now` it is on the disk when this
+    # returns; otherwise another process writes the draft where there can be one, so that a large
+    # book does not stop the window.
+    proc keep(now) {
+        if self.keep_timer != 0 { self.win.cancel(self.keep_timer) }
+        self.keep_timer := 0
+        if not self.store.works() { return none }
+        # one at a time
+        if self.writing != none and not self.hear(now ? 20000 : 0) { return now ? none : self.keep_soon() }
+        alloc w := self.w()
+        if not self.is_changed() {
+            alloc old := self.draft
+            self.draft := ""
+            self.kept := -1
+            self.put_session()
+            if old != "" { self.store.remove(old) }
+            return none
+        }
+        if self.kept == w.now and self.draft != "" { return self.put_session() }
+        alloc name := self.store.new_draft()
+        if not now and w.book.run == none {
+            alloc child := -1
+            alloc pair := []
+            try {
+                pair := tcp_pair()
+                child := fork()
+            } except _ { }
+            if child == 0 {
+                try { if self.store.put_bytes(name, xlsx_out.write(w)) { tcp_write(pair[1], to_bytes([1])) } } except _ { }
+                exit(0)
+            }
+            if length(pair) > 0 { tcp_close(pair[1]) }
+            if child > 0 {
+                self.writing := {handle: pair[0], name: name, now: w.now}
+                self.win.hear(pair[0], proc() { return self.hear(0) })
+                return none
+            }
+            if length(pair) > 0 { tcp_close(pair[0]) }
+        }
+        alloc good := false
+        try {
+            w.run()
+            good := self.store.put_bytes(name, xlsx_out.write(w))
+        } except _ { }
+        if good { return self.has_draft(name, w.now) }
+        return self.cannot_keep()
+    }
+    # Has the other process written the draft? True when it is not at it any more.
+    proc hear(ms) {
+        alloc it := self.writing
+        if it == none { return true }
+        if length(tcp_poll([it.handle], [], ms)[0]) == 0 { return false }
+        alloc good := length(tcp_read(it.handle, 1)) == 1
+        self.writing := none
+        self.win.deaf(it.handle)
+        tcp_close(it.handle)
+        if good { self.has_draft(it.name, it.now) } else { self.cannot_keep() }
+        # what has changed meanwhile
+        if self.is_changed() and self.kept != self.w().now { self.keep_soon() }
+        return true
+    }
+    proc has_draft(name, now) {
+        alloc old := self.draft
+        self.draft := name
+        self.kept := now
+        # a new one before the old one goes
+        if self.put_session() and old != "" { self.store.remove(old) }
+        return none
+    }
+    # May the window go? It asks only where what is not saved could not be kept.
+    proc may_close() {
+        if not self.is_changed() { return true }
+        self.keep(true)
+        if self.draft != "" and self.kept == self.w().now { return true }
+        ui.dialog(self.win, "Save the changes?", dialogs.telling("question", say.fill("{1} has changes that are not saved.", [self.name()])), [
+            ["Cancel", none, ""],
+            ["Don't save", proc() { return self.win.after(0, proc() { return self.win.shut_by_user() }) }, ""],
+            [say.meant("to the disk", "Save"), proc() {
+                self.save(proc() { return self.win.shut_by_user() })
+                return true
+            }, "primary"]
+        ], none)
+        return false
+    }
+    proc cannot_keep() { return self.desk.tell(say.of("What is not saved cannot be kept for the next time. Is the disk full?"), "danger") }
+    proc put_session() {
+        alloc w := self.w()
+        alloc list := []
+        if not self.is_blank() { append(list, {path: self.path(), draft: self.draft, kind: w.kind, csv: w.csv, strange: dict_keys(w.strange), time: self.time}) }
+        return self.store.put_session({closed: self.desk.ended, files: list})
+    }
+    # What a window that is gone has left.
+    proc take_over(session, id) {
+        alloc f := [f for f in session.files if drafts.of(f, "text", none) != none][0]
+        alloc w := none
+        try { w := files.open(self.store.in_folder(f.draft)) } except _ { return self.store.drop(id) }
+        alloc p := drafts.of(f, "path", "")
+        w.book.path := type_of(p) == 4 and path.is_abs(p) ? p : ""
+        w.kind := drafts.of(f, "kind", "")
+        alloc how := drafts.of(f, "csv", none)
+        w.csv := type_of(how) == 6 ? how : none
+        for k in drafts.of(f, "strange", []) { if has_key(strange.SAYS, k) { w.strange[k] := true } }
+        self.unsaved := true
+        self.take(w)
+        alloc time := drafts.of(f, "time", 0)
+        self.time := type_of(time) in [2, 3] ? time : 0
+        self.refresh_title()
+        self.keep(true)
+        if self.draft != "" { self.store.drop(id) }
+        self.desk.tell(say.of("This is what was not saved the last time."), "text")
+        return none
+    }
+
+    # --- files that were open ---
+
+    proc remember(p) {
+        alloc s := self.store.settings()
+        # other windows may have opened some since
+        alloc list := [x for x in drafts.of(s, "recent", []) if type_of(x) == 4 and x != p]
+        self.recent := [p, *list][:RECENT]
+        s["recent"] := self.recent
+        return self.store.put_settings(s)
+    }
+    proc forget_recent(p) {
+        if p not in self.recent { return none }
+        self.recent := [x for x in self.recent if x != p]
+        alloc s := self.store.settings()
+        s["recent"] := self.recent
+        return self.store.put_settings(s)
+    }
+    proc setting(name, otherwise) { return drafts.of(self.store.settings(), name, otherwise) }
+    proc set_setting(name, x) {
+        alloc s := self.store.settings()
+        s[name] := x
+        return self.store.put_settings(s)
+    }
+
+    proc refresh_title() {
+        alloc title := f"{self.is_changed() ? "• " : ""}{self.name()} - {say.of(NAME)}"
+        if title != self.win.title { self.win.set_title(title) }
+        return none
+    }
+    # Files that are dragged here.
+    proc takes() {
+        proc files_of(load) {
+            if load.kind != "paths" { return [] }
+            if not has_key(load, "to_open") { load["to_open"] := [p for p in load.paths if file_exists(p) and not is_dir(p)] }
+            return load.to_open
+        }
+        return {
+            offer: proc(k, load, part, held) {
+                alloc n := length(files_of(load))
+                return n == 0 ? "" : say.many(n, "Open it", "Open the {n} files", [])
+            },
+            take: proc(k, load, part, held) { for p in files_of(load) { self.open(p) } },
+            wait: none
+        }
+    }
+}
+
+# A sentence of files.omg is in the program, and one of the system is not.
+proc says(text) {
+    alloc known := say.of(text)
+    return known != text or not str.contains(text, "Error") ? known : errors.told(text)
+}
+proc bare(s) { return str.ends_with(s, ".") ? s[:length(s) - 1] : s }
+# From the folder that the program was started in.
+proc whole(p) { return path.normalize(path.is_abs(p) ? p : path.join(current_dir, p)) }

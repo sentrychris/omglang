@@ -27,7 +27,7 @@ cannot wait for a pipe, so the server has a thread of its own, sleeps on a count
 gets its bytes from the main thread. 190 lines of TypeScript do that, `vscode/server/src/host.ts`.
 All waiting in the server is in one file for it, `pipes.omg`.
 
-**What is said about the language is written in OMG**, by hand, in `tools/lsp/words.omg`. The suite `lsp`
+**What is said about the language is written in OMG**, by hand, in `src/words.omg`. The suite `lsp`
 runs every example in it.
 
 **The debugger is not in the extension.** `omg-debug` knows how a program looks from the inside, so it
@@ -58,5 +58,5 @@ starts it from its source in a repository. On which systems it works it says its
 - The JavaScript back end has a large program that people use every day. `npm test` runs the suite `lsp` against it.
 - Whoever builds the extension needs an `omg` for his system. On Linux and Windows on x86-64 it is
   in `bin/`; elsewhere `scripts/build.sh` makes one.
-- The package grew from 756 KB to 983 KB, 300 KB of it `std/` for computers without `omg`.
+- The package grew from 756 KB to 1.15 MB, a good part of it `std/` for computers without `omg`.
 - A server that starts takes a quarter of a second longer to show the first problems in a large file.

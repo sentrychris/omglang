@@ -1,4 +1,4 @@
-<!-- Translated from English page 79096dbc. -->
+<!-- Translated from English page 72336665. -->
 
 # Escanear
 
@@ -31,6 +31,16 @@ imagen, y varias reciben números. Eso se elige donde se escribe el nombre.
 `Escape` detiene el escáner. Cuando no está escaneando, cierra la ventana, y antes pregunta si hay
 páginas que no ha guardado.
 
+## Las palabras
+
+«Se puede buscar en las palabras» está marcado. Las palabras de cada página se leen cuando se ha
+escaneado y se guardan en el PDF, donde nadie las ve. Así puede encontrar la carta más tarde por
+lo que dice, copiar de ella y hacer que se la lean en voz alta. Una página que estaba al revés
+en el escáner se gira.
+
+Esto ocurre en su ordenador. No se envía nada a ninguna parte. Lo escrito a mano no se lee, y en
+las imágenes JPEG y PNG no hay sitio para palabras.
+
 ## Copias
 
 «Imprimir…» o `Ctrl+P` pasa las páginas a la ventana que [imprime](print.md). Allí elige la impresora
@@ -55,4 +65,5 @@ escáner. Los que necesitan un controlador propio no funcionan.
 - «Añadir un escáner…» toma su dirección. El escáner la muestra en su menú, casi siempre en «Red»
 - Con un cable USB puede tardar unos segundos en aparecer
 
-En el terminal están las órdenes [scan](../commands/scan.md) y [scanners](../commands/scanners.md).
+En el terminal están las órdenes [scan](../commands/scan.md) y
+[scanners](../commands/scanners.md). [ocr](../commands/ocr.md) lee imágenes que ya tiene.

@@ -27,7 +27,7 @@ emit [x, set(5), x]
 
 ```output
 7
-[1, {k: 2}, 34]
+[1, {k: 2}, "34"]
 abcdefg
 [1, 5, 5]
 ```
@@ -72,6 +72,21 @@ emit [7 // 2, -7 // 2, 7 // -2, -7 % 3, 7 % -3]         # [3, -4, -4, 2, -2]
 emit [7.5 // 2, -7.5 % 2, 1 // 0.1, 1 % 0.1]            # [3.0, 0.5, 9.0, 0.09999999999999995]
 ```
 
+**[expressions.percent]** Values get into a text by standing in it, in an f-string. `%` between a text that is written out and has a `%` in it, and anything else, is a SyntaxError, unless a class
+of the program has a method `__rmod__`.
+
+```omg
+;;;omg
+alloc name := "Ada"
+emit f"Hello {name}"            # Hello Ada
+```
+
+```omg
+;;;omg
+alloc name := "Ada"
+emit "Hello %s" % name          # SyntaxError
+```
+
 **[expressions.zero]** `/`, `//` and `%` by zero are a ZeroDivisionError, for Floats too.
 
 ```omg
@@ -79,12 +94,13 @@ emit [7.5 // 2, -7.5 % 2, 1 // 0.1, 1 % 0.1]            # [3.0, 0.5, 9.0, 0.0999
 emit 1.0 / 0.0                  # ZeroDivisionError
 ```
 
-**[expressions.power]** `a ** b` is an Int for an Int and an Int that is not less than 0, otherwise a Float. It is the same as `pow(a, b)`. What is too large is `inf`, and what is no number `nan`; so are `0 ** -1` and `(-8) ** 0.5`, *which may become errors before 1.0*. It binds from right to left and tighter than a sign in front of it.
+**[expressions.power]** `a ** b` is an Int for an Int and an Int that is not less than 0, otherwise a Float. It is the same as `pow(a, b)`. What is too large is `inf`. 0 to a power below 0 is a ZeroDivisionError, and a number below 0 to a power that is not whole a ValueError. It binds from right to left and tighter than a sign in front of it.
 
 ```omg
 ;;;omg
 emit [2 ** 10, 2 ** -1, 9.0 ** 0.5]     # [1024, 0.5, 3.0]
 emit [2 ** 3 ** 2, -2 ** 2, 2 ** -2]    # [512, -4, 0.25]
+emit (-8) ** 0.5                        # ValueError
 ```
 
 **[expressions.overflow]** When the result of `+`, `-`, `*`, `//`, `**` or a sign for Ints does not fit into 64 bits, it is a ValueError. Nothing becomes a Float by itself.
@@ -115,13 +131,20 @@ emit [1 << 63, -8 >> 1, 3 << 62]        # [-9223372036854775808, -4, -4611686018
 emit 1 << 64                    # ValueError
 ```
 
-**[expressions.numbers]** Between two operands of these operators a Bool counts as 1 or 0, and, where the operator is not `+`, a String that `int()` takes as this Int, or, where the result is a Float anyway (`/`, `**`, another operand that is one), a String that `float()` takes as this Float. *This may change before
-1.0* ([what should change](../production.md#what-should-change-before-10)): write `int(x)`. Everything else that is no number is a TypeError.
+**[expressions.numbers]** For these operators a Bool counts as 1 or 0. Everything else that is no number is a TypeError, also a String with a number in it: `int(x)` and `float(x)` make one of it. `+` with a String [joins](#texts-lists-and-dicts).
 
 ```omg
 ;;;omg
-emit [true + 1, "5" - 2, "3" * 4]       # [2, 3, 12]
-emit [1] * 3                    # TypeError
+emit [true + 1, "5" + 2, int("5") - 2]  # [2, "52", 3]
+emit "5" - 2                    # TypeError
+```
+
+**[expressions.plus]** `+x` is `x * 1`: a number is what it is, and a Bool 1 or 0.
+
+```omg
+;;;omg
+emit [+5, +-2.5, +true]         # [5, -2.5, 1]
+emit +"5"                       # TypeError
 ```
 
 ## Texts, lists and dicts
@@ -138,7 +161,7 @@ emit 1 + 2 + "a"                # 3a
 
 ```omg
 ;;;omg
-emit [1] + [2, "x"]             # [1, 2, x]
+emit [1] + [2, "x"]             # [1, 2, "x"]
 emit {a: 1} + {b: 2}            # TypeError
 ```
 
@@ -151,23 +174,25 @@ emit [0, *xs, *5..7]            # [0, 1, 2, 5, 6]
 emit [*"ab"]                    # TypeError
 ```
 
-**[expressions.dict]** `{key: value}` is a new Dict each time. A key is a name, which stands for its own text, or a String. The same key again gives its entry the later value. `**x` in it puts in the
+**[expressions.dict]** `{key: value}` is a new Dict each time. A key is a name or a word of the language, which stand for their own text, a String, or `[e]`: `e` is worked out before the value, and is the key as in `d[e] := value`. The same key again gives its entry the later value. `**x` in it puts in the
 entries of a Dict; anything else behind `**` is a TypeError.
 
 ```omg
 ;;;omg
 alloc name := "x"
 alloc d := {name: 1, "two words": 2}
-emit {**d, name: 3, more: 4}    # {name: 3, two words: 2, more: 4}
+emit {**d, name: 3, more: 4}    # {name: 3, "two words": 2, more: 4}
+emit {if: 1, none: 2}["if"]     # 1
+emit {[name]: 1, [name + "y"]: 2, [7]: 3}       # {x: 1, xy: 2, "7": 3}
 ```
 
 **[expressions.comprehension]** `[e for x in y if c]` is a List of `e` for each turn of [`for x in y`](05-statements.md) in which `c` is true, and `{k: v for x in y if c}` a Dict. In each turn `c` comes
-first, then `k` and `v`. `if c` may be left out.
+first, then `k` and `v`. `k` is worked out as it stands: `[k]` there is a List. `if c` may be left out.
 
 ```omg
 ;;;omg
 emit [n * n for n in 1..6 if n % 2 == 1]        # [1, 9, 25]
-emit {k + "!": v for k, v in {a: 1, b: 2}}      # {a!: 1, b!: 2}
+emit {k + "!": v for k, v in {a: 1, b: 2}}      # {"a!": 1, "b!": 2}
 emit [a + b for [a, b] in [[1, 2], [3, 4]]]     # [3, 7]
 ```
 
@@ -188,7 +213,7 @@ emit 1..2.5                     # TypeError
 ```omg
 ;;;omg
 alloc xs := [10, 20, 30]
-emit [xs[0], xs[-1], "abc"[1]]  # [10, 30, b]
+emit [xs[0], xs[-1], "abc"[1]]  # [10, 30, "b"]
 emit xs[3]                      # IndexError
 ```
 
@@ -197,7 +222,7 @@ emit xs[3]                      # IndexError
 ```omg
 ;;;omg
 alloc d := {name: "Ada"}
-emit [d["name"], d.name]        # [Ada, Ada]
+emit [d["name"], d.name]        # ["Ada", "Ada"]
 emit d.age                      # KeyError
 ```
 
@@ -208,7 +233,7 @@ outside is cut off and is no error. A step of 0 is a ValueError, and what is no 
 ;;;omg
 alloc xs := [0, 1, 2, 3, 4, 5]
 emit [xs[2:4], xs[:2], xs[-2:], xs[4:2], xs[3:99]]      # [[2, 3], [0, 1], [4, 5], [], [3, 4, 5]]
-emit [xs[::2], xs[::-1], xs[4:1:-2], "hello"[1:3]]      # [[0, 2, 4], [5, 4, 3, 2, 1, 0], [4, 2], el]
+emit [xs[::2], xs[::-1], xs[4:1:-2], "hello"[1:3]]      # [[0, 2, 4], [5, 4, 3, 2, 1, 0], [4, 2], "el"]
 emit xs[::0]                    # ValueError
 ```
 
@@ -248,7 +273,7 @@ emit [2.0 in [1, 2], "a" in {a: 1}, "ell" in "hello", 3 not in 0..3]    # [true,
 emit 1 in "123"                 # TypeError
 ```
 
-**[expressions.is]** `x is C` says whether `x` is an object of the class `C` or of one that extends it, and `is not` the opposite. What stands on the right has to be a class, or it is a TypeError.
+**[expressions.is]** `x is C` says whether `x` is an object of the class `C` or of one that extends it, and `is not` the opposite. What counts is the class itself, not a copy of it. What stands on the right has to be a class, or it is a TypeError.
 
 ```omg
 ;;;omg
@@ -264,7 +289,7 @@ index of a List or a String. Everything else that goes wrong in `a` is an error 
 ```omg
 ;;;omg
 alloc d := {port: 80, off: false}
-emit [d.port ?? 1, d.host ?? "here", d.off ?? true, [7][3] ?? 0]        # [80, here, false, 0]
+emit [d.port ?? 1, d.host ?? "here", d.off ?? true, [7][3] ?? 0]        # [80, "here", false, 0]
 emit d.a ?? d.b ?? "neither"    # neither
 emit d.a.b ?? 1                 # KeyError
 ```

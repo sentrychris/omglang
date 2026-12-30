@@ -1,4 +1,4 @@
-<!-- Translated from English page 79096dbc. -->
+<!-- Translated from English page 72336665. -->
 
 # Scansionare
 
@@ -31,6 +31,16 @@ quando sono più d’una ricevono dei numeri. Lo sceglie dove scrive il nome.
 `Escape` ferma lo scanner. Quando non sta scansionando chiude la finestra, e prima chiede se ci sono
 pagine che non ha salvato.
 
+## Le parole
+
+«Le parole si possono cercare» è selezionato. Le parole di ogni pagina vengono lette quando è
+stata scansionata, e salvate nel PDF dove nessuno le vede. Così più tardi può trovare la lettera
+da ciò che dice, copiarne delle parti e farsela leggere ad alta voce. Una pagina che era alla
+rovescia nello scanner viene girata.
+
+Tutto questo avviene sul Suo computer. Niente viene mandato da nessuna parte. La scrittura a
+mano non viene letta, e nelle immagini JPEG e PNG non c’è posto per le parole.
+
 ## Copie
 
 «Stampa…» o `Ctrl+P` passa le pagine alla finestra che [stampa](print.md). Lì sceglie la stampante e
@@ -57,4 +67,5 @@ con scanner. Quelli che hanno bisogno di un driver proprio non funzionano.
   «Rete»
 - Con un cavo USB possono volerci alcuni secondi prima che compaia
 
-Nel terminale ci sono i comandi [scan](../commands/scan.md) e [scanners](../commands/scanners.md).
+Nel terminale ci sono i comandi [scan](../commands/scan.md) e
+[scanners](../commands/scanners.md). [ocr](../commands/ocr.md) legge immagini che ha già.

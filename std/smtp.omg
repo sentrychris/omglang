@@ -96,7 +96,7 @@ proc connect(host: String, options: Dict := {}): Session {
     alloc c := o.secure == "tls" ? tls.connect(host, o.port, _tls_options(o)) : net.connect(host, o.port, {timeout_ms: o.timeout_ms, deadline: o.deadline})
     alloc done := false
     try {
-        alloc s := Session(c, host, o)
+        alloc s := Session(c, host, {**o, real: true})
         done := true
         return s
     } finally { if not done { c.close() } }
@@ -119,8 +119,10 @@ class Session {
         self._c := connection
         self._trace := o.trace
         self._name := o.name
+        self._real := o["real"] ?? false        # a connection of ours, which can be asked whether something has come
         self._b := to_bytes([])
-        self._from := 0
+        self._from := 0                # where the next line begins in _b, and up to where no end of it was found
+        self._seen := 0
         # Is everything answered that was said? When a connection breaks in the middle, an answer that comes late would be read as that
         # to the next mail.
         self._settled := false
@@ -144,7 +146,18 @@ class Session {
 
     proc _note(text: String) { if self._trace != none { self._trace(text) } }
 
+    # Before something is said, everything has to be heard. What comes without being asked would be taken for the answer to the next
+    # line, and a mail for sent that is not. A server that has waited too long says 421 by itself.
+    proc _quiet() {
+        if self._from == length(self._b) and not (self._real and self._c.waiting(0)) { return none }
+        alloc a := self._answer()
+        self._settled := false
+        if a.code == 421 { _refuse(self.host, a) }
+        raise("MailError.Server", f"{self.host} said something that nobody had asked for: {a.code} {_words(a)}")
+    }
+
     proc _say(line: String, instead: String := "") {
+        self._quiet()
         self._note("> " + (instead == "" ? line : instead))
         self._c.write(line + "\r\n")
     }
@@ -152,17 +165,21 @@ class Session {
     # The next line, without its end.
     proc _line(): String {
         loop true {
-            alloc i := bytes_find(self._b, "\n", self._from)
+            alloc i := bytes_find(self._b, "\n", self._seen)
             if i >= 0 {
                 alloc to := i > self._from and self._b[i - 1] == 13 ? i - 1 : i
-                alloc text := read.plain(self._b[self._from:to])
+                alloc text := read.seen(read.plain(self._b[self._from:to]))
                 self._from := i + 1
+                self._seen := i + 1
                 return text
             }
-            if length(self._b) - self._from > 65536 { self._no_sense() }
+            self._seen := length(self._b) - self._from
+            if length(self._b) - self._from > 8192 { self._no_sense() }
             alloc piece := self._c.read(65536)
             if length(piece) == 0 { raise("NetError.Closed", f"{self.host}: the server has ended the connection") }
-            self._b := self._b[self._from:] + piece
+            # a line that comes byte by byte is not copied each time
+            if self._from > 0 { self._b := self._b[self._from:] }
+            for c in piece { append(self._b, c) }
             self._from := 0
         }
     }
@@ -233,7 +250,7 @@ class Session {
         if a.code < 500 { _refuse(self.host, a) }
         raise("MailError.Login", f"{self.host}: {_words(a)}")
     }
-    proc _no_way(ways: [String], why: String) { raise("MailError.Server", f"{self.host} {why} (it has {length(ways) == 0 ? "none" : list_join(ways, ", ")})") }
+    proc _no_way(ways: [String], why: String) { raise("MailError.Server", f"{self.host} {why} (it has {length(ways) == 0 ? "none" : list_join(ways, ", ")[:100]})") }
 
     # --- mails
 
@@ -281,13 +298,14 @@ class Session {
         self._settled := false
         loop at < length(lines) and no == none {
             alloc some := lines[at:at + at_once]
+            self._quiet()
             for line in some { self._note("> " + line) }
             self._c.write(list_join(some, "\r\n") + "\r\n")
             for i in 0..length(some) {
                 alloc a := self._answer()
                 # it closes the connection now, and nothing more comes
                 if a.code == 421 { _refuse(self.host, a) }
-                if a.code != 250 and a.code != 251 {
+                if not _is_yes(a) {
                     if at + i == 0 { no := a } elif no == none {
                         refused[people[at + i - 1]] := f"{a.code} {_words(a)}"
                         # one that it will never take counts more than one to try later
@@ -298,10 +316,11 @@ class Session {
             at += length(some)
         }
         if no != none { self._give_up(no, _words(no)) }
-        if length(refused) > 0 and (not o.partly or length(refused) == length(people)) { self._give_up(worst, list_join([f"{x}: {why}" for x, why in refused], "; ")) }
+        if length(refused) > 0 and (not o.partly or length(refused) == length(people)) { self._give_up(worst, _who(refused)) }
         self._say("DATA")
         alloc a := self._answer()
         if a.code != 354 { self._give_up(a, _words(a)) }
+        self._quiet()
         self._note(f"> ({length(b)} bytes)")
         alloc wait := none
         try {
@@ -313,8 +332,10 @@ class Session {
             raise("MailError.Unsure", f"{self.host}: nobody knows whether the mail was sent: {e}")
         }
         if type_of(wait) == 2 { self._c.timeout_ms := wait }
+        # Neither yes nor no.
+        if a.code < 400 and not _is_yes(a) { raise("MailError.Unsure", f"{self.host}: nobody knows whether the mail was sent: {a.code} {_words(a)}") }
         self._settled := a.code != 421
-        if a.code != 250 { _refuse(self.host, a) }
+        if a.code >= 400 { _refuse(self.host, a) }
         return {said: _words(a), refused: refused}
     }
 
@@ -360,10 +381,19 @@ proc _refuse(host: String, a: Dict, why: String := "") {
     raise(a.code < 500 ? "MailError.Later" : (a.code == 530 ? "MailError.Login" : "MailError.Refused"), f"{host}: {why}")
 }
 
+# 250, 251 and others that begin with 2 mean the same, but 221 is a good-bye.
+proc _is_yes(a: Dict): Bool { return a.code // 100 == 2 and a.code != 221 }
+
+# Some of the people that were refused, and why.
+proc _who(refused: Dict): String {
+    alloc some := [f"{x}: {why}" for x, why in refused][:3]
+    return list_join(some, "; ") + (length(refused) > 3 ? f"; and {length(refused) - 3} more" : "")
+}
+
 # What the server says about it.
 proc _words(a: Dict): String {
     alloc out := list_join([t for t in a.lines if t != ""], " ")
-    return out == "" ? f"it says {a.code}" : (length(out) > 1000 ? out[:1000] + "..." : out)
+    return out == "" ? f"it says {a.code}" : (length(out) > 300 ? out[:300] + "..." : out)
 }
 
 # Is there a byte above 127?

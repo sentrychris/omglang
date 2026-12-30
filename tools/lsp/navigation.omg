@@ -16,7 +16,7 @@ import "render.omg" as render
 import "semantic.omg" as semantic
 import "space.omg" as space
 import "tree.omg" as tree
-import "words.omg" as words
+import "tables.omg" as words
 
 # What is at a place, if it is a name: [the target (analysis.omg), what it means (infer.omg)].
 proc at_place(files, file, at: Int): List? {
@@ -64,6 +64,7 @@ proc uses_of(files, m: Dict, only): [List] {
     alloc home := one.chunk.file
     alloc name := one.name
     alloc is_member := not is_field and (one.kind == "method" or one.kind == "field")
+    alloc is_param := not is_field and one.kind == "param"          # calls can name it
     alloc out := []
     if only == none or only.path == home.path {
         alloc zero := one.chunk.start
@@ -77,13 +78,13 @@ proc uses_of(files, m: Dict, only): [List] {
         } else {
             for [from, to, write, decl] in one.refs { append(out, [home.path, zero + from, zero + to, write, decl]) }
         }
-        if is_field or is_member { through_values(files, home, one, is_field, out) }
+        if is_field or is_member or is_param { through_values(files, home, one, is_field, out) }
     }
     if only != none {
         if only.path != home.path { through_values(files, only, one, is_field, out) }
         return out
     }
-    if is_field or one.exported or one.global and home.raw or is_member and one.owner != none and one.owner.exported {
+    if is_field or one.exported or one.global and home.raw or is_member and one.owner != none and one.owner.exported or is_param and seen_outside(one.owner) {
         # Files can be read and dropped again while this goes on, so nothing is
         # kept of them but places.
         for other in files.files_with(name, home.path) {
@@ -95,14 +96,21 @@ proc uses_of(files, m: Dict, only): [List] {
     return out
 }
 
-# The places in `file` where the value in front of the dot says that it is this one.
+# Can other files call this proc?
+proc seen_outside(of): Bool {
+    return of != none and (of.exported or of.kind == "method" and of.owner != none and of.owner.exported)
+}
+
+# The places in `file` where the value in front of the dot says that it is this one, or
+# where what is called says that it is this parameter.
 proc through_values(files, file, one, is_field: Bool, out: List) {
     alloc name := one.name
     alloc raw := file.raw
     for c in file.doc.chunks {
         for [from, to, target, _, _, write] in file.found(c).targets {
             alloc what := target[0]
-            if not (what == "member" or what == "super_member") or target[2] != name {
+            if (what == "argument") != (not is_field and one.kind == "param") { continue }
+            if not (what == "member" or what == "super_member" or what == "argument") or target[2] != name {
                 if not raw or not (what == "unresolved" or what == "raw") or target[1] != name { continue }
             }
             alloc m := files.infer.meaning(c, target)
@@ -179,6 +187,8 @@ proc taken(files, sym, uses: [List], name: String): String? {
     alloc home := sym.chunk.file
     for u in uses {
         if u[0] != home.path { continue }
+        # In front of an argument it is no name of the caller.
+        if sym.kind == "param" and (u[1] < sym.chunk.start + sym.node[1] or u[1] >= sym.chunk.start + sym.node[2]) { continue }
         alloc target := place.Spot(home, u[1]).lookup(name)
         if target[0] == "builtin" or target[0] == "raiser" { return f"'{name}' is a builtin." }
         if target[0] == "reserved" { return f"'{name}' is a built-in global." }
@@ -195,6 +205,7 @@ proc taken(files, sym, uses: [List], name: String): String? {
 # The kinds of symbols, as the protocol numbers them.
 alloc MODULE := 2
 alloc CLASS := 5
+alloc INTERFACE := 11
 alloc METHOD := 6
 alloc FIELD := 8
 alloc FUNCTION := 12
@@ -258,6 +269,9 @@ proc outline_of(chunk, statements: List, top: Bool, out: List) {
             for name in analysis.pattern_names(s[3]) { append(out, entry(zero, name, none, variable(name[3]), s, [])) }
         } elif top and tag == "type_decl" {
             append(out, entry(zero, s[3], tree.type_text(s[4]), CLASS, s, []))
+        } elif top and tag == "interface" {
+            alloc children := [m[0] == "method" ? entry(zero, m[3], names_of(m[4]), METHOD, m, []) : entry(zero, m[3], tree.type_text(m[3][4]), FIELD, m, []) for m in s[5]]
+            append(out, entry(zero, s[3], length(s[4]) == 0 ? none : "extends " + list_join([tree.type_text(t) for t in s[4]], ", "), INTERFACE, s, children))
         } elif top and tag == "import" {
             append(out, entry(zero, s[5], s[3], MODULE, s, []))
         }
@@ -311,7 +325,7 @@ proc declared_by(files, name: String): [List] {
             if sym.kind == "proc" or sym.kind == "var" or sym.kind == "class" or sym.kind == "type" {
                 alloc at := sym.chunk.start + sym.start
                 alloc line := file.doc.line_of(at)
-                append(out, [one, kind_of(sym.kind, one), line, place.width(file.doc.b, file.doc.starts[line], at)])
+                append(out, [one, kind_of(sym.node[0] == "interface" ? "interface" : sym.kind, one), line, place.width(file.doc.b, file.doc.starts[line], at)])
             }
         }
         return out
@@ -325,7 +339,8 @@ proc declared_by(files, name: String): [List] {
     }
     return OUTLINES[name][2]
 }
-proc kind_of(kind: String, name: String): Int { return kind == "proc" ? FUNCTION : (kind == "class" or kind == "type" ? CLASS : variable(name)) }
+alloc KINDS_OF := freeze({"proc": FUNCTION, "class": CLASS, "type": CLASS, "interface": INTERFACE})
+proc kind_of(kind: String, name: String): Int { return has_key(KINDS_OF, kind) ? KINDS_OF[kind] : variable(name) }
 
 # What a text declares at its left margin, without reading it as a program:
 # there can be thousands of files. [name, kind, line, character]
@@ -344,11 +359,11 @@ proc declared_in(b: Bytes): [List] {
             i += 1
             continue
         }
-        if start and (c == 112 or c == 97 or c == 99 or c == 116) {
+        if start and (c == 112 or c == 97 or c == 99 or c == 116 or c == 105) {
             alloc from := i
             loop i < n and b[i] >= 97 and b[i] <= 122 { i += 1 }
             alloc word := bytes_to_string(b[from:i])
-            if (word == "proc" or word == "alloc" or word == "class" or word == "type") and i < n and b[i] == 32 {
+            if (word == "proc" or word == "alloc" or word == "class" or word == "type" or word == "interface") and i < n and b[i] == 32 {
                 loop i < n and b[i] == 32 { i += 1 }
                 alloc many := word == "alloc" and i < n and b[i] == 91
                 alloc depth := 0
@@ -442,6 +457,8 @@ class Folds {
             self.fold(s[1], s[2], s[2] > s[1] and self.doc.b[self.zero + s[2] - 1] == 125)
             for arm in s[4] { self.block(arm[4]) }
             self.block(s[5])
+        } elif tag == "interface" {
+            self.fold(s[1], s[2], s[6])
         } elif tag == "class" {
             self.fold(s[1], s[2], s[6])
             for m in s[5] { if m[0] == "method" { self.block(m[6]) } }

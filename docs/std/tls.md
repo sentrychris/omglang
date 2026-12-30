@@ -60,7 +60,7 @@ network, for programs that have many connections at once: `std/tls/engine.omg` s
 | [`Server`](#server) | What a server needs for all its connections, with the files read. |
 | [`Server.engine`](#serverengine) | The engine for one client, for programs that move the bytes themselves. |
 | [`Server.start`](#serverstart) | The secure connection to a client that came. |
-| [`server`](#server) | The settings of a server. |
+| [`server`](#server-1) | The settings of a server. |
 | [`self_signed`](#self_signed) | A certificate for these names and addresses, and its key, to try things out with. |
 
 ## Connection
