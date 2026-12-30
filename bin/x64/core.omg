@@ -469,6 +469,9 @@ alloc rt_dying := 0
 # proc that gives one back. It is 0 until there is one, so other programs have none of it.
 alloc STANDING := -2
 alloc rt_co_drop := 0
+alloc rt_co_poll := 0          # and what a task does instead of waiting (see "waiting" in builtins.omg)
+alloc rt_co_await := 0
+alloc rt_co_fork := 0          # and this in the copy, after fork()
 
 # Some calls cannot be left standing by a coroutine: those of C, and of a proc of the
 # program that the runtime itself calls and that must come back before anybody else
@@ -2676,6 +2679,8 @@ proc rt_traceback(bp, known) {
         p := __peek64(p)
     }
     alloc pcs := rt_alloc(depth * 8 + 8)
+    alloc last := known == 1 ? 0 - 1 : 0
+    alloc code_end := __peek32(rt_prog_at + 96)
     depth := 0
     p := bp
     loop p != 0 {
@@ -2684,10 +2689,12 @@ proc rt_traceback(bp, known) {
             __poke64(pcs + depth * 8, pc)
             depth := depth + 1
         }
+        # Where it is raised again. In a proc of the compiler's own that is no line.
+        if last < 0 and __ult(pc - rt_code_at, code_end) { last := depth }
         p := __peek64(p)
     }
     # Outermost first. The one that is raised again is in the trail.
-    alloc last := known == 1 ? 1 : 0
+    if last < 0 { last := 0 }
     alloc more := depth - last - 2 * TRACE_ENDS
     alloc i := depth
     loop i > last {
@@ -3130,7 +3137,7 @@ proc rt_methods_changed() {
         site := __peek64(site + 24)
     }
     if rt_method_ways != 0 { __memset(rt_method_ways, 0, METHOD_WAYS * 32) }
-    rt_classes_age := rt_classes_age + 1
+    rt_fits_changed()
     return 0
 }
 
@@ -3149,7 +3156,7 @@ proc rt_key_changed(d, h) {
     if shape >= HAS_SHAPES and (h == rt_hash_methods or h == rt_hash_call or h == rt_str_hash("__new__")) {
         rt_methods_changed()
     }
-    if h == rt_hash_parent { rt_classes_age := rt_classes_age + 1 }
+    if h == rt_hash_parent { rt_fits_changed() }
     return 0
 }
 
@@ -3173,7 +3180,8 @@ proc rt_dict_guard(d) {
 # and all others pay nothing.
 
 # Is the value of this type? The bits of `kinds` are the numbers of type_of(), 256 is
-# a list of bytes, 512 what can be called and is no proc.
+# a list of bytes, 512 what can be called and is no proc. In the list `classes` stand
+# classes, and for an interface a list with the names that it asks for.
 proc rt_fits(tag, v, kinds, classes) {
     if tag == T_DICT {
         if kinds & 64 { return 1 }
@@ -3182,9 +3190,9 @@ proc rt_fits(tag, v, kinds, classes) {
             if rt_dict_find(v, "__omg_class__", rt_str_hash("__omg_class__")) != 0 { return 1 }
         }
         alloc i := 0
-        loop i < __peek64(classes + L_LEN) {
+        loop classes != 0 and i < __peek64(classes + L_LEN) {
             alloc at := __peek64(classes + L_ITEMS) + i * 16
-            if __peek64(at + 8) == T_DICT and rt_is_a(v, __peek64(at)) { return 1 }
+            if rt_fits_one(v, __peek64(at + 8), __peek64(at)) { return 1 }
             i := i + 1
         }
         return 0
@@ -3206,12 +3214,78 @@ proc rt_kind_number(tag) {
 # Is v an object of the class c, or of one below it?
 proc rt_is_a(v, c) { return rt_is_below(rt_dict_in(v, "__class__"), c) }
 
+# Whether objects of a shape are of a class or fit an interface is noted, in rows with [0] the
+# shape [4] the answer [8] the number that the class gives to its objects, or the list with the names of
+# the interface. The answer is another one when the methods of a class change (rt_methods_changed) or the
+# class above it (rt_key_changed).
+alloc rt_fits_rows := 0
+alloc FITS_ROWS := 256
+proc rt_fits_one(v, tag, c) {
+    alloc shape := __peek32(v + D_CLASS)
+    alloc key := tag == T_DICT ? __peek32(c + D_CLASS) : c + 1       # no class has the number of a list
+    if rt_fits_rows == 0 {
+        rt_fits_rows := rt_alloc(FITS_ROWS * 16)
+        __memset(rt_fits_rows, 0, FITS_ROWS * 16)
+    }
+    alloc row := rt_fits_rows + ((shape * 7 + key ^ key >> 5) & (FITS_ROWS - 1)) * 16
+    if __peek32(row) == shape and __peek64(row + 8) == key { return __peek32(row + 4) }
+    alloc fits := tag == T_DICT ? rt_is_a(v, c) : rt_has_all(v, c)
+    if shape <= SHAPE_NONE or shape >= PLAIN { return fits }
+    if tag == T_DICT {
+        if rt_dict_find(c, "__omg_class__", rt_str_hash("__omg_class__")) == 0 or rt_shape_of_class(c) == SHAPE_NONE { return fits }
+        key := __peek32(c + D_CLASS)
+        row := rt_fits_rows + ((shape * 7 + key ^ key >> 5) & (FITS_ROWS - 1)) * 16
+    } else {
+        # The methods are watched.
+        alloc methods := rt_dict_in(rt_dict_in(v, "__class__"), "__methods__")
+        if methods == 0 { return fits }
+        __poke32(methods + D_FROZEN, __peek32(methods + D_FROZEN) | WATCHED)
+    }
+    alloc before := __peek64(row + 8)
+    # The row holds the list, so that no other one can be where it is.
+    if key > 0xFFFFFFFF { rt_inc(T_LIST, c) }
+    __poke32(row, shape)
+    __poke32(row + 4, fits)
+    __poke64(row + 8, key)
+    if before > 0xFFFFFFFF { rt_drop(T_LIST, before - 1) }
+    return fits
+}
+
+proc rt_fits_changed() {
+    rt_classes_age := rt_classes_age + 1
+    alloc i := 0
+    loop rt_fits_rows != 0 and i < FITS_ROWS * 16 {
+        alloc key := __peek64(rt_fits_rows + i + 8)
+        __poke64(rt_fits_rows + i, 0)
+        __poke64(rt_fits_rows + i + 8, 0)
+        if key > 0xFFFFFFFF { rt_drop(T_LIST, key - 1) }
+        i := i + 16
+    }
+    return 0
+}
+
+# Has the dict all these names, itself or as methods?
+proc rt_has_all(d, names) {
+    alloc at := __peek64(names + L_ITEMS)
+    alloc end := at + __peek64(names + L_LEN) * 16
+    loop at < end {
+        alloc name := __peek64(at)
+        if __peek64(at + 8) != T_STR { return 0 }
+        alloc h := rt_str_hash(name)
+        if rt_dict_find(d, name, h) == 0 and rt_method_of(d, name, h) == 0 { return 0 }
+        at := at + 16
+    }
+    return 1
+}
+
 # Is `up` the class c, or one below it? The class itself counts, not a copy of it.
 proc rt_is_below(up, c) {
+    alloc at := up
     alloc steps := 0
-    loop up != 0 and steps < 100000 {
-        if up == c { return 1 }
-        up := rt_dict_in(up, "__parent__")
+    loop at != 0 and steps < 100000 {
+        if at == c { return 1 }
+        alloc e := rt_dict_find(at, "__parent__", rt_hash_parent)
+        at := e != 0 and __peek64(e + 24) == T_DICT ? __peek64(e + 16) : 0
         steps := steps + 1
     }
     return 0
@@ -4183,7 +4257,7 @@ proc rt_dict_add(d, key, h, tag, v) {
         shape := __peek64(d + D_USED) >= PLAIN_MOST and shape >= PLAIN ? PLAIN + SHAPE_NONE : rt_shape_with(shape, key)
     }
     if h == rt_hash_call and shape >= HAS_SHAPES { rt_methods_changed() }
-    if h == rt_hash_parent { rt_classes_age := rt_classes_age + 1 }
+    if h == rt_hash_parent { rt_fits_changed() }
     if tag == T_DICT and __peek32(v + D_FROZEN) & (FROZEN | GIVES_TYPES) { rt_marks_for(d, key, v) }
     if h == rt_hash_class and rt_str_eq(key, "__class__") {
         shape := SHAPE_NONE
@@ -5058,6 +5132,8 @@ proc rt_err_order(at, bt) {
     rt_buf_str(b, " and ")
     rt_buf_kind(b, bt)
     rt_buf_str(b, " have no order")
+    # `a < b < c` compares what `a < b` gives with `c`.
+    if at == T_BOOL and (bt == T_INT or bt == T_FLOAT) { rt_buf_str(b, ": a < b < c is written a < b and b < c") }
     return rt_throw("TypeError", rt_buf_finish(b))
 }
 
