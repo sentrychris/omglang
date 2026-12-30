@@ -1,6 +1,6 @@
 # 75. Types for whole programs: fields, procs, interfaces, type parameters
 
-2026-12-29. Accepted. Built: steps 1 to 3 of the four at the end.
+2026-12-29. Accepted. Built: all four steps at the end. `std/` does not use the last one yet.
 
 ## Context
 
@@ -91,6 +91,14 @@ program runs. `Stack()` is written without them: what a `Stack` is one of says t
 the parameter or the result it goes to. `class Ints extends Stack<Int>` says it for a class. `T` hides a class or
 a type of the file with that name. `Stack<Stack<Int>>` needs no blank between the last two.
 
+- `Stack` alone is a `Stack<Any>`. One type too many or too few is a SyntaxError.
+- What `type` names is no more than a short way to write it, so there the types are put in before the compiler makes a test of it:
+  `type Maybe<T> := T | None` makes `Maybe<Int>` the test for `Int | None`.
+- A bound, `<A, B: Shape<A>>`, may speak of the parameters before it, not of itself or later ones. That way no bound has to be put into another one without end.
+- `T` cannot have the name of a kind of value, which every reader knows, nor that of a parameter around it. A class's `T` says nothing where something is `static`:
+  the class is there once for all its objects.
+- `T` is not known behind `is`, and `x is Stack<Int>` is a SyntaxError that says why: the answer is not there while the program runs.
+
 **`x is TYPE`** for one name: `x is Int`, `x is Shape`, `x is zoo.Pet`. It tests what the type
 tests while running, and `--check` goes by it in the block behind. A variable that the file or the proc declares with that
 name comes first, so `x is Dog` means what it meant; that is decided when the file is compiled. (In the REPL: when the
@@ -107,6 +115,12 @@ that is broken for certain. New promises are: what goes into a field; a proc giv
 an object given for an interface that has not got a name, or has it with a proc that cannot
 be called like that; something for `T` that cannot be the type `T` has here. Two types break a promise when no
 value could be both. That one of them is wider is no reason to say anything: an `Int?` may go to an `Int`.
+
+What `T` is in a call comes from its arguments, all of them: `either(1, "x")` gives an `Int | String`. For an object that is made just now it
+comes from what `init` gets, also from a list written there. **What nobody says is `Any`, not nothing**: a class `Cache<T>` whose `init` takes no
+`T` may read its values from a file. So `alloc c := Cache()` and then `c.put("x")` and `c.put(1)` is right, and who wants a cache of Ints
+writes `alloc c: Cache<Int> := Cache()`. A list that has just been written is known item by item (`[1, "x"]` for a `[Int]` is a broken promise), until
+a variable holds it: from then on anybody can put something else into it.
 
 ## How
 
@@ -133,6 +147,11 @@ value could be both. That one of them is wider is no reason to say anything: an 
   could never fit. Misspelt methods are found where the object is given to a `Shape`.
 - **Testing signatures, items and `T` while running.** A proc says nothing about itself that is worth
   a test, a list costs its length. An error names the place where it shows, as before.
+- **`Stack<Int>()`, types in a call.** `f(a < b, c > (d))` is a program today. What the variable, the field or the result says does the same, and nearly
+  always the arguments say it already.
+- **A `T` that is there while running**, so that `x is T` answers. Every object and each call would have to carry its types along.
+- **Saying whether a `Stack<Dog>` may be a `Stack<Animal>`** (`out T` in Kotlin, `+T` in Scala). `--check` only speaks up when no value could be
+  both, and something that is both a Dog and an Animal can be, so nobody has to say it.
 - **An error for whatever is not proven to fit** (TypeScript, mypy with `--strict`). In a language where most
   values have no type that is mostly noise. It can be an option of `--check` one day, and
   nothing here is in its way.

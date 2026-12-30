@@ -118,6 +118,11 @@ was asked in 256 rows. Whatever can change such an answer without another shape 
 what may be (`may_have`): `--check` speaks up only where a name is missing for certain or a promise is broken for certain. An interface that speaks of itself makes
 such questions go round in circles, so they stop at what they are asking already.
 
+The fourth is type parameters. The compiler keeps which are known where it is (`cc_type_params`), tests a `T` as its bound and `Stack<Int>` as `Stack`, and puts
+the types in only for what `type` names. No back end knows of them. All the work is in `src/types.omg`: see
+[what it does](../agents/toolchain.md#srctypesomg-which-kinds-of-value-can-there-be). `tests/fuzz/params.omg` writes programs with type parameters
+that are right because of how they are made, and puts a mistake into every second one: `fuzz --params 1` says when `--check` misses it, or complains without one.
+
 `tools/lib` has them too, for what 35 suites give its procs. Where a list of bytes is asked for, the
 type is `[Int]`, because plain lists of numbers work as well. Loops that are worth it take `Bytes`
 and are handed one: `_bytes` in `deflate.omg`. That and the types made gzip 19 % faster, md5sum 12 %
