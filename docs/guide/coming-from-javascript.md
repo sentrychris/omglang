@@ -38,6 +38,7 @@ Take Five: 5.4
 | `function* f() { yield 1 }`, `g.next().value` | `proc f() { yield 1 }`, `g.next()`, which is `none` at the end |
 | `for (const [k, v] of Object.entries(o)) { }` | `for k, v in o { }` |
 | `switch (x) { case 1: ...; break; default: ... }` | `match x { case 1 { ... } else { ... } }` |
+| `switch (true) { case x < 0: ...; break }` | `match x { case < 0 { ... } }` |
 | `!a`, `a && b`, `a \|\| b` | `not a`, `a and b`, `a or b` |
 | `===`, `!==` | `==`, `!=` |
 | `i++` | `i += 1` |

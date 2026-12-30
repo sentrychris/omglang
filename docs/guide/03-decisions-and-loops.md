@@ -53,6 +53,25 @@ match day {
 open from 10 to 16
 ```
 
+A `case` can also compare. The value of the `match` stands on the left, so nothing is written there, and
+an `if` behind it adds a condition:
+
+```omg
+;;;omg
+alloc hour := 12
+alloc sunday := false
+
+match hour {
+    case < 9, >= 18 { emit "closed" }
+    case in 12..14 if not sunday { emit "lunch" }
+    else { emit "open" }
+}
+```
+
+```output
+lunch
+```
+
 ## for
 
 `for` does something with each of several things. `1..4` are the numbers from 1 on and before

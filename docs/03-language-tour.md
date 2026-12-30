@@ -137,6 +137,8 @@ if x > 0 {
 match status {                     # structural `==` dispatch; subject evaluated once
     case 200, 201 { emit "ok" }
     case 404 { emit "not found" }
+    case >= 500, < 200 if x > 0 { emit "strange" }     # comparisons without a left side, and a condition
+    case in 300..400 { emit "elsewhere" }
     else { emit "other" }
 }
 
@@ -172,7 +174,9 @@ if not ready { emit "waiting" }
 There's no `while`: `loop` is the while. Both `elif` and `else if` work,
 and newlines are allowed before `elif`, `else`, `except`, and `finally`.
 `match` tests comma-separated `case` expressions left-to-right with `==`
-and runs the optional `else` arm if none match. `for x in xs` evaluates
+and runs the optional `else` arm if none match. A comparison without its left side
+(`case < 0`, `case in 1..=9`, `case not in known`, `case is Circle`) asks the value of the
+`match`, and behind all of them can stand `if` and a condition. `for x in xs` evaluates
 `xs` once; ranges `a..b` and `a..=b` iterate directly without allocating
 a list, dicts iterate in insertion order, and destructuring patterns work
 in both 1-variable (`for [a, b] in pairs`) and 2-variable

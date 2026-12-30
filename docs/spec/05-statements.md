@@ -139,6 +139,36 @@ proc kind(x) {
 emit [kind(0), kind(2.0), kind([1, 2]), kind("0")]      # ["nothing", "few", "a list", "something"]
 ```
 
+**[statements.case-test]** A comparison without its left side, `case < e`, stands in the place of a value and is [the comparison](04-expressions.md) of the value of the `match` with `e`: `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, `is` and `is not`. It has the errors of that comparison too. There is one of them, and no `and` or `or` behind it.
+
+```omg
+;;;omg
+class Circle { }
+proc kind(x) {
+    match x {
+        case is Circle { return "a circle" }
+        case < 0, in 10..20 { return "below 0 or 10 to 19" }
+        case not in [1, 2] { return "neither 1 nor 2" }
+    }
+}
+emit [kind(Circle()), kind(-1), kind(12), kind(3), kind(2)]     # ["a circle", "below 0 or 10 to 19", "below 0 or 10 to 19", "neither 1 nor 2", none]
+kind("a")                       # TypeError
+```
+
+**[statements.case-if]** `case a, b if c { }` works out `c` when the value fits `a` or `b`, and the block is carried out when `c` [counts as true](02-values.md). Otherwise the next `case` is tried.
+
+```omg
+;;;omg
+proc sign(x, strict) {
+    match x {
+        case 0 if strict { return "zero" }
+        case >= 0 { return "plus" }
+        else { return "minus" }
+    }
+}
+emit [sign(0, true), sign(0, false), sign(-3, true)]    # ["zero", "plus", "minus"]
+```
+
 ## Loops
 
 **[statements.loop]** `loop c { }` works out `c` and carries out the block as long as it counts as true.

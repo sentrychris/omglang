@@ -123,7 +123,8 @@ step      = "." ID | "[" expression "]" ;
 assign    = ":=" | "+=" | "-=" | "*=" | "/=" | "//=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
 call      = ! ( "defer" begins | "type" ID | "interface" ID | "yield" value ) & ( ID | "self" | "super" | "[" ) postfix { "|>" nl or } ;
 
-case      = "case" nl expression nl { "," nl ! "{" expression nl } [ "," nl ] block ;
+case      = "case" nl test nl { "," nl ! "{" test nl } ( [ "," nl ] | "if" nl expression nl ) block ;
+test      = expression | compare nl range ;
 except    = "except" [ ID [ ":" nl kind { "|" nl kind } ] ] block ;
 kind      = ID { "." ID } ;
 
