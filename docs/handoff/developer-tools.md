@@ -35,6 +35,9 @@ and `omg-trace` in raw mode). What they can do, how they work and what they cann
   `vm_run_for` in `src/vm.omg`. It works out lines and variables from bytecode as `mg_debug` in
   `src/backends/native-x64.omg` does for machine code (`tools/debugger/code.omg`): who changes one changes both.
   A builtin that waits, or that shows a program its connections or signals, belongs into `WATCHED` in `guest.omg`.
+- A proc that ends with a call has its way back only in a register for a moment. `settle` in `raw/trace.omg` knows the
+  instructions of `mg_tcall` in `src/backends/native-x64.omg` and leads a program out of them: who changes one changes both.
+  The suite `debugger` stops at every instruction of such calls and notices.
 - The debugger finds some places of the runtime by their names as symbols (`tables.omg`) and knows
   the layout of lists, dicts and objects (`values.omg`). The suites `debugger` and `gdb` notice
   most changes.
