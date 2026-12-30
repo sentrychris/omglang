@@ -4209,6 +4209,7 @@ alloc xw_utf8 := 0
 alloc xw_clip := 0             # the atoms CLIPBOARD and TARGETS, and one of ours
 alloc xw_targets := 0
 alloc xw_sel_prop := 0
+alloc xw_scale := 0            # how large the desktop wants a pixel to be, in 96ths; 0 until there is a sharp window
 alloc xw_clip_text := 0        # the text this program put on the clipboard, while it is the one there
 alloc xw_cursors := 0          # which pointer shapes have been made: a bit each, bit 0 for the font
 alloc xw_pend := 0             # events kept for later
@@ -4228,6 +4229,7 @@ proc xw_drop() {
     xw_pend_n := 0
     xw_cursors := 0
     xw_opened := 0
+    xw_scale := 0
     if xw_clip_text != 0 {
         rt_drop(T_STR, xw_clip_text)
         xw_clip_text := 0
@@ -4942,6 +4944,88 @@ proc xw_answer_ping(e) {
     return 0
 }
 
+# How many pixels of the screen make one of ordinary size, in 96ths, in out.
+# Returns 0, or a string that says what went wrong. The desktop writes it into a
+# property of the root window, among the settings for programs of X.
+proc os_win_scale(out) {
+    if OS_MAC { return mac_win_scale(out) }
+    alloc alone := xw_fd < 0
+    if alone {
+        alloc err := xw_connect()
+        if err != 0 { return err }
+    }
+    alloc scale := xw_scale != 0 ? xw_scale : xw_read_scale()
+    if xw_fd < 0 { return "the X server closed the connection" }
+    if alone { xw_drop() }                       # who has no window reads nothing that the server says
+    __poke64(out, scale)
+    return 0
+}
+
+# From the first sharp window on, the server says when the settings change.
+proc xw_watch_scale() {
+    if xw_scale != 0 { return 0 }
+    alloc q := xw_q
+    __poke8(q, 2)                                # ChangeWindowAttributes
+    __poke16(q + 2, 4)
+    __poke32(q + 4, xw_root)
+    __poke32(q + 8, 2048)                        # the event mask:
+    __poke32(q + 12, 4194304)                    # PropertyChange
+    xw_request(q, 16)
+    xw_scale := xw_read_scale()
+    return 0
+}
+
+# What the line "Xft.dpi: 144" says, which is what all desktops write and all
+# toolkits read; 96 where there is none.
+proc xw_read_scale() {
+    alloc q := xw_q
+    __memset(q, 0, 24)
+    __poke8(q, 20)                               # GetProperty
+    __poke16(q + 2, 6)
+    __poke32(q + 4, xw_root)
+    __poke32(q + 8, 23)                          # RESOURCE_MANAGER
+    __poke32(q + 12, 31)                         # of type STRING
+    __poke32(q + 20, 262144)                     # up to 1 MiB
+    xw_request(q, 24)
+    if xw_reply(q) < 0 or __peek8(q + 1) != 8 or xw_extra == 0 { return 96 }
+    alloc p := xw_extra
+    alloc n := __peek32(q + 16)
+    alloc end := p + (n < xw_extra_size ? n : xw_extra_size)
+    loop p < end {
+        if end - p > 8 and __memcmp(p, "Xft.dpi:" + S_DATA, 8) == 0 {
+            p := p + 8
+            loop p < end and (__peek8(p) == 32 or __peek8(p) == 9) { p := p + 1 }
+            alloc v := 0
+            loop p < end and __peek8(p) >= 48 and __peek8(p) <= 57 and v < 10000 {
+                v := v * 10 + __peek8(p) - 48
+                p := p + 1
+            }
+            if end - p > 1 and __peek8(p) == 46 and __peek8(p + 1) >= 53 and __peek8(p + 1) <= 57 { v := v + 1 }
+            return v >= 48 and v <= 960 ? v : 96
+        }
+        loop p < end and __peek8(p) != 10 { p := p + 1 }
+        p := p + 1
+    }
+    return 96
+}
+
+# The setting has changed: a sharp window hears of it, and gets the size that it
+# had for the eye, if the window manager lets it.
+proc xw_rescale(win, out) {
+    alloc was := __peek64(win + WIN_SCALE)
+    alloc q := xw_q
+    __memset(q, 0, 20)
+    __poke8(q, 12)                               # ConfigureWindow
+    __poke16(q + 2, 5)
+    __poke32(q + 4, __peek64(win + WIN_ID))
+    __poke16(q + 8, 12)                          # width and height
+    __poke32(q + 12, rt_win_times(__peek64(win + WIN_SYS_W), xw_scale, was))
+    __poke32(q + 16, rt_win_times(__peek64(win + WIN_SYS_H), xw_scale, was))
+    xw_request(q, 20)
+    __poke64(out, xw_scale)
+    return 4
+}
+
 # Open a window. Returns 0, or a string that says what went wrong.
 proc os_win_open(win, title, w, h) {
     if OS_MAC { return mac_win_open(win, title, w, h) }
@@ -4970,6 +5054,7 @@ proc os_win_open(win, title, w, h) {
     xw_request(q, 40)
 
     __poke64(win + WIN_ID, id)
+    if __peek64(win + WIN_SCALE) != 0 { xw_watch_scale() }
     os_win_title(win, title)
     xw_say_whose(id)
     if xw_proto != 0 and xw_delete != 0 {
@@ -5147,7 +5232,8 @@ proc xw_selection_request(q) {
 # the number of the key itself, from 1 to 511, or 0 when nobody knows, and then
 # a key let go need not have a name. 10: the keyboard is another window's
 # now, which matters while a key is down. Any window that has
-# to be painted again is, whichever the program asks about.
+# to be painted again is, whichever the program asks about. 4, for a sharp window
+# only: it is on a screen with another scale now (in out, in 96ths).
 proc os_win_event(win, out) {
     alloc more := __peek64(win + WIN_SYS_2)
     if more != 0 { return xw_more(win, more, out) }
@@ -5161,6 +5247,7 @@ proc os_win_event(win, out) {
             __poke64(win + WIN_LOST, 0)
             return lost * 2
         }
+        if __peek64(win + WIN_SCALE) != 0 and __peek64(win + WIN_SCALE) != xw_scale { return xw_rescale(win, out) }
         if at < xw_pend_n {
             __memcpy(q, xw_pend + at * 32, 32)
             alloc whose := xw_whose(q)
@@ -5256,6 +5343,11 @@ proc os_win_event(win, out) {
         } elif code == 34 {                      # MappingNotify
             if __peek8(q + 4) == 1 {
                 xw_load_keys()
+            }
+        } elif code == 28 {                      # PropertyNotify: the settings for programs of X
+            if __peek32(q + 4) == xw_root and __peek32(q + 8) == 23 {
+                xw_scale := xw_read_scale()
+                at := 0                          # the answer may have come after other events
             }
         } elif code == 30 {                      # SelectionRequest
             xw_selection_request(q)

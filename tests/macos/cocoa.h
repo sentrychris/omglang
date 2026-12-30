@@ -6,17 +6,18 @@
  *   up CODE FLAGS CHARACTERS PLAIN
  *   mouse TYPE X Y FLAGS BUTTON         (from the bottom left, as AppKit has it)
  *   wheel Y PRECISE X Y                 (how far, and where)
- *   size W H    red    quit    blur    focus    window N    wait
+ *   size W H    scale S    red    quit    blur    focus    window N    wait
  *
  * "window N" is the window that what comes next is for, from 1. "wait" is an end
- * of the queue, once. It is strict: a message that it does not know, or one to an
+ * of the queue, once. "scale S" is how many pixels make a point, side by side, on the
+ * screen that the window is on now; at first it is MACHRUN_SCALE. It is strict: a message that it does not know, or one to an
  * object that is gone, ends the program with 99. Whether AppKit behaves like this
  * is what a real Mac has to say (tests/macos-window.sh there). */
 
 enum { K_CLASS = 1, K_OBJECT, K_STRING, K_NUMBER, K_DICT, K_ARRAY, K_WINDOW, K_VIEW, K_LAYER, K_BUTTON, K_MENU,
-       K_ITEM, K_APP, K_EVENT, K_SIGNATURE, K_CALL, K_COLOR, K_CURSOR, K_BOARD, K_SURFACE, K_TEXT, K_GONE };
+       K_ITEM, K_APP, K_EVENT, K_SIGNATURE, K_CALL, K_COLOR, K_CURSOR, K_BOARD, K_SURFACE, K_TEXT, K_SCREEN, K_GONE };
 typedef struct Obj {
-    long magic; int kind, refs; const char *name; char *text; long n; double box[4]; int type, code, button, precise;
+    long magic; int kind, refs; const char *name; char *text; long n; double box[4], scale; int type, code, button, precise;
     long flags; struct Obj *window, *target, *view, *layer, *red, *contents, *to; long action; long args[16]; char out[32];
     long w, h; unsigned char *pixels; int locked, counted;
 } Obj;
@@ -89,6 +90,7 @@ static Obj *mw_next(void) {
         }
         /* A thing of the system's, that the program hears of by an event of no kind it knows. */
         if (!strcmp(word, "size")) sscanf(line, "%*s %lf %lf", &w->box[2], &w->box[3]);
+        else if (!strcmp(word, "scale")) sscanf(line, "%*s %lf", &w->scale);
         else if (!strcmp(word, "red")) mw_press(w->red->target, w->red->action, w->red);
         else if (!strcmp(word, "quit")) mw_press(mw_quit_item->target, mw_quit_item->action, mw_quit_item);
         else if (!strcmp(word, "blur")) mw_keywin = NULL;
@@ -99,6 +101,7 @@ static Obj *mw_next(void) {
     }
     return NULL;
 }
+static double mw_scale_now(void) { return getenv("MACHRUN_SCALE") ? atof(getenv("MACHRUN_SCALE")) : 1; }
 static unsigned mw_sum(Obj *s) {
     unsigned v = 2166136261u;
     for (long i = 0; i < s->w * s->h * 4; i++) v = (v ^ s->pixels[i]) * 16777619u;
@@ -128,6 +131,7 @@ static long mw_msg(Obj *o, char *sel, long a, long b, long c, long d) {
         if (!strcmp(o->name, "NSNumber") && IS("numberWithLongLong:")) { Obj *n = mw_make(K_NUMBER, "NSNumber"); n->n = a; return (long)n; }
         if (!strcmp(o->name, "NSArray") && IS("arrayWithObject:")) { Obj *n = mw_make(K_ARRAY, "NSArray"); n->to = (Obj *)a; n->n = 1; return (long)n; }
         if (IS("dictionary")) return (long)mw_make(K_DICT, "NSMutableDictionary");
+        if (IS("mainScreen")) return (long)mw_one(K_SCREEN, "NSScreen");
         if (IS("sharedApplication")) return (long)mw_one(K_APP, "NSApplication");
         if (IS("invocationWithMethodSignature:")) { Obj *i = mw_make(K_CALL, "NSInvocation"); i->to = (Obj *)a; return (long)i; }
         if (IS("layer")) return (long)mw_make(K_LAYER, "CALayer");
@@ -175,6 +179,7 @@ static long mw_msg(Obj *o, char *sel, long a, long b, long c, long d) {
             if (o->to->action != o->action) stop("the signature of another message");
             if (t->kind == K_WINDOW && !strcmp(s, "initWithContentRect:styleMask:backing:defer:")) {
                 memcpy(t->box, (void *)o->args[0], 32);
+                t->scale = mw_scale_now();
                 if (*(long *)o->args[1] != 15 || *(long *)o->args[2] != 2 || *(char *)o->args[3] != 0) stop("another style of window");
                 t->view = mw_make(K_VIEW, "NSView"); t->view->window = t;
                 t->red = mw_make(K_BUTTON, "NSButton");
@@ -182,6 +187,12 @@ static long mw_msg(Obj *o, char *sel, long a, long b, long c, long d) {
                 memcpy(o->out, &t, o->n = 8);
             } else if ((t->kind == K_VIEW || t->kind == K_WINDOW) && !strcmp(s, "frame")) {
                 memcpy(o->out, t->kind == K_VIEW ? t->window->box : t->box, o->n = 32);
+            } else if ((t->kind == K_WINDOW || t->kind == K_SCREEN) && !strcmp(s, "backingScaleFactor")) {
+                double scale = t->kind == K_WINDOW ? t->scale : mw_scale_now();
+                memcpy(o->out, &scale, o->n = 8);
+            } else if (t->kind == K_LAYER && !strcmp(s, "setContentsScale:")) {
+                say("a layer with %g pixels to a point", *(double *)o->args[0]);
+                o->n = 0;
             } else if (t->kind == K_EVENT && !strcmp(s, "locationInWindow")) {
                 memcpy(o->out, t->box, o->n = 16);
             } else if (t->kind == K_EVENT && !strcmp(s, "scrollingDeltaY")) {

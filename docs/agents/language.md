@@ -1284,7 +1284,10 @@ and raises NetError.NotFound when it has none.
 of `process_start` and the handles of open files; `tcp_nonblocking` and
 `tcp_close` take the pipes and the `pty`, which starts out not waiting.
 
-`window_open(title, w, h)`, `window_draw(win, pixels, width)` (one Int
+`window_open(title, w, h)`, with `{sharp: true}` after it for one measured
+in the pixels of the screen, `window_scale()` of which (a Float) make one of
+ordinary size, and which is told `["scale", s]` when that changes;
+`window_draw(win, pixels, width)` (one Int
 `0xRRGGBB` per pixel, plain list, or a byte list with four bytes per pixel:
 blue, green, red, unused), `window_poll(win)` (every key and
 mouse event ends with `held`: 1 Shift, 2 Ctrl, 4 Alt, added up),
@@ -1295,7 +1298,7 @@ handle, also so that the desktop sees that the program still listens.
 `clipboard_get(win)`,
 `clipboard_set(win, text)`; `audio_open(rate, channels)`,
 `audio_write(a, samples, from)`, `audio_played`, `audio_pause`,
-`audio_close`. Linux (X11, PulseAudio protocol) and Windows, on the VM
+`audio_close`. Linux (X11, PulseAudio protocol), Windows and macOS, on the VM
 or built to machine code; programs built through C raise SystemError.Unsupported. Details: [`docs/10-video.md`](../10-video.md).
 
 ### Native C FFI
