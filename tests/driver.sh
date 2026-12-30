@@ -665,6 +665,30 @@ doc_own.Box(many)
   Box.full  Is it full?
 
   import "doc_own.omg" as doc_own        # line 13' "$(cd "$TMPDIR_TEST" && { "$OMG_NATIVE" --doc doc_own.omg; "$OMG_NATIVE" --doc doc_own.omg size; "$OMG_NATIVE" --doc doc_own.omg Box; } | tr -d '\r')"
+cat > "$TMPDIR_TEST/doc_types.omg" <<'EOF'
+;;;omg
+# Things in boxes.
+
+# A box with one thing in it.
+class Box<T> extends Held<[T]> {
+    # With this in it.
+    proc init(value: T, size: Int := 1) { self.value := value }
+    # Its thing, made into something else.
+    proc map<U>(f: proc(T): U): Box<U> { return Box(f(self.value)) }
+}
+# A box for texts.
+class Texts<A: String> extends Box<A> { }
+# The first item that the test is true for.
+proc find<T, F: proc(T): Bool>(items: [T], test: F,
+                               otherwise: T? := none): T? {
+    return otherwise
+}
+EOF
+assert_eq "--doc: type parameters" 'doc_types.Box<T>(value: T, size: Int := 1)
+doc_types.Texts<A: String>(value: T, size: Int := 1)
+map<U>(f: proc(T): U): Box<U>
+doc_types.find<T, F: proc(T): Bool>(items: [T], test: F, otherwise: T? := none): T?' \
+    "$(cd "$TMPDIR_TEST"; for one in Box Texts Box.map find; do "$OMG_NATIVE" --doc doc_types.omg "$one" | head -1; done | tr -d '\r')"
 assert_eq "--doc: one that is found by its last name" "random.shuffle(xs: List): List" "$("$OMG_NATIVE" --doc shuffle | head -1 | tr -d '\r')"
 assert_contains "--doc: a word that is in several names" "list.sort_by" "$("$OMG_NATIVE" --doc sort)"
 assert_contains "--doc: a word that is only in what is said" "crypto  Checksums, and proof" "$("$OMG_NATIVE" --doc checksum)"
