@@ -101,11 +101,16 @@ if [ -z "$sv_ready" ]; then
     return 0 2>/dev/null || exit 0
 fi
 
+# A connection that has ended keeps its port for a while. Linux gives it to the next one all the same,
+# macOS does not, and has 16,000: the suites beside this one need some too.
+sv_many=100000 sv_odd=6000
+[ "$(uname -s)" != Darwin ] || sv_many=3000 sv_odd=2000
+
 section "The web server: beside Go's net/http"
 if sv_there go; then
     if (cd "$SV_W" && cp "$REPO_ROOT/tests/server/compare.go" . && go build -o compare compare.go) >"$SV_W/go.log" 2>&1; then
-        got=$(within 100 "$SV_W/compare" 23001 6000 "${SERVER_SEED:-1}" 2>&1)
-        assert_contains "6000 odd requests are taken and refused as there, or for a reason" "otherwise with a reason, 0 without" "$got"
+        got=$(within 100 "$SV_W/compare" 23001 $sv_odd "${SERVER_SEED:-1}" 2>&1)
+        assert_contains "$sv_odd odd requests are taken and refused as there, or for a reason" "otherwise with a reason, 0 without" "$got"
     else
         fail "compare.go builds" "$(tail -n 5 "$SV_W/go.log")"
     fi
@@ -149,7 +154,7 @@ if sv_there node; then
 fi
 
 section "The web server: damaged requests"
-got=$(within 100 "$SV_W/noise" 23001 100000 "${SERVER_SEED:-1}" 2>&1)
-assert_eq "a hundred thousand of them, and every answer is whole" "100000 requests, 0 answers that are wrong" "$(echo "$got" | tail -n 2 | head -n 1)"
+got=$(within 100 "$SV_W/noise" 23001 $sv_many "${SERVER_SEED:-1}" 2>&1)
+assert_eq "$sv_many of them, and every answer is whole" "$sv_many requests, 0 answers that are wrong" "$(echo "$got" | tail -n 2 | head -n 1)"
 assert_eq "nothing in the server has failed" "http: listening on http://127.0.0.1:23001" "$(sort -u "$SV_W/same.log")"
 sv_stop
