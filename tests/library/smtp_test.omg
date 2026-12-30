@@ -1,0 +1,267 @@
+;;;omg
+
+# std/smtp against a server that is an object of this program, so that it runs everywhere, also in JavaScript. smtp.sh does the same
+# through real connections, with encryption.
+
+import "std/mail" as mail
+import "std/smtp" as smtp
+import "std/str" as str
+import "std/test" as test
+
+alloc t := test.suite("smtp")
+
+# A server for mails. `answers` says what it answers to a line in place of what is usual, by the beginning of the line; a text
+# beginning with "!" ends the connection instead. It hands out its answers in pieces of `piece` bytes.
+class Server {
+    alloc said: [String] := []
+    alloc mails: Dict := {}
+    alloc writes: Int := 0
+    alloc closed: Int := 0
+
+    proc init(can: [String] := [], answers: Dict := {}, piece: Int := 7) {
+        self.can := can
+        self.answers := answers
+        self.piece := piece
+        self.out := to_bytes([])
+        self.got := to_bytes([])
+        self.inside := false
+        self.mails := {}
+        self.said := []
+        self.ended := false
+        self.count := 0
+        self.answer("", "220 here.example ESMTP")
+    }
+    proc answer(line: String, usual: String) {
+        alloc a := usual
+        for begin, other in self.answers { if begin == line or begin != "" and line[:length(begin)] == begin { a := other } }
+        if a[:1] == "!" { self.ended := true } else { self.out := self.out + string_bytes(a + "\r\n") }
+        return a[:1]
+    }
+    proc read(most: Int) {
+        alloc n := length(self.out) < self.piece ? length(self.out) : self.piece
+        alloc b := self.out[:n]
+        self.out := self.out[n:]
+        return b
+    }
+    proc write(data) {
+        self.writes += 1
+        self.got := self.got + to_bytes(data)
+        loop true {
+            alloc end := self.inside ? "\r\n.\r\n" : "\r\n"
+            alloc i := bytes_find(self.got, end)
+            if i < 0 { return none }
+            alloc line := bytes_to_string(self.got[:i])
+            self.got := self.got[i + length(end):]
+            if self.inside {
+                self.inside := false
+                self.count += 1
+                self.mails[f"{self.count}"] := line + "\r\n"
+                self.answer("(mail)", f"250 2.0.0 taken as {self.count}")
+            } else { self.line(line) }
+        }
+    }
+    proc line(line: String) {
+        append(self.said, line)
+        alloc word := str.split(line, " ")[0]
+        if word == "EHLO" { self.answer(line, list_join([f"250-{x}\r\n" for x in ["here.example", *self.can]], "") + "250 HELP") }
+        elif word == "DATA" { self.inside := self.answer(line, "354 go on") == "3" }
+        elif word == "AUTH" { self.answer(line, "235 2.7.0 welcome") }
+        elif word == "QUIT" { self.answer(line, "221 bye") }
+        else { self.answer(line, "250 2.1.0 fine") }
+    }
+    proc close() { self.closed += 1 }
+}
+
+alloc plain := {secure: "none"}
+proc on(server: Server, options: Dict := {}): smtp.Session { return smtp.start(server, "localhost", {secure: "none", **options}) }
+# the error as "Kind: text"
+proc fault(work: Proc): String {
+    try { work() } except e { return e }
+    return "no error"
+}
+alloc hello := {from: "Ada <ada@example.org>", to: ["bob@example.com", "eve@example.com"], bcc: "secret@example.net", subject: "Hello", text: "Dear Bob,\n.\n..two dots\nAda\n", id: "1@example.org", date: 0}
+
+# --- One mail -------------------------------------------------------------------------------------
+
+proc whole() {
+    alloc server := Server()
+    alloc s := on(server)
+    alloc r := s.send(hello)
+    t.eq(r, {id: "1@example.org", said: "2.0.0 taken as 1", refused: {}}, "what comes back")
+    s.close()
+    s.close()
+    t.eq(server.said, ["EHLO [127.0.0.1]", "MAIL FROM:<ada@example.org>", "RCPT TO:<bob@example.com>", "RCPT TO:<eve@example.com>", "RCPT TO:<secret@example.net>", "DATA", "QUIT"], "what is said")
+    t.eq(server.closed, 1, "closed once")
+    alloc text := server.mails["1"]
+    t.eq(str_find(text, "secret") < 0, true, "the hidden one is not named")
+    t.eq(text[str_find(text, "\r\n\r\n") + 4:], "Dear Bob,\r\n=2E\r\n=2E.two dots\r\nAda\r\n", "a line that is a dot does not end the mail")
+    t.eq(str.starts_with(fault(proc() { s.send(hello) }), "NetError.Closed: "), true, "nothing after the end")
+}
+whole()
+
+proc many_at_once() {
+    alloc server := Server(["PIPELINING", "SIZE 5000", "8BITMIME", "AUTH=LOGIN", "auth plain login", "X"])
+    alloc s := on(server, {name: "shop.example.org"})
+    t.eq(s.can, {PIPELINING: [], SIZE: ["5000"], "8BITMIME": [], "AUTH=LOGIN": [], AUTH: ["PLAIN", "LOGIN"], X: [], HELP: []}, "what it can")
+    alloc people := [f"p{i}@example.com" for i in 0..250]
+    alloc r := s.send_bytes("ada@example.org", [*people, "p7@EXAMPLE.com"], "Subject: x\n\nä\r.\rend")
+    t.eq(r.said, "2.0.0 taken as 1", "taken")
+    t.eq(length(server.said), 1 + 1 + 250 + 1, "each address once")
+    t.eq(server.said[1], "MAIL FROM:<ada@example.org> BODY=8BITMIME SIZE=26", "size and bytes")
+    t.eq(server.writes, 1 + 3 + 1 + 1, "a hundred lines at once, and DATA by itself")
+    t.eq(server.mails["1"], "Subject: x\r\n\r\nä\r\n..\r\nend\r\n", "single CR and LF become ends of lines")
+    s.send(hello)
+    t.eq(server.said[-1], "DATA", "a second one on the same connection")
+    t.eq(length(server.mails), 2, "both there")
+    t.eq(fault(proc() { s.send_bytes("a@b.example", ["c@d.example"], list_join(list_repeat("x", 6000), "")) }), "MailError.Refused: localhost takes mails of at most 5000 bytes, and this one has 6002", "too large, said before it is sent")
+}
+many_at_once()
+
+proc ends_of_mails() {
+    alloc server := Server()
+    alloc s := on(server)
+    for [given, there] in [["", "\r\n"], ["a", "a\r\n"], ["a\n", "a\r\n"], ["a\r\n", "a\r\n"], ["a\r", "a\r\n"], [".", "..\r\n"], ["\n.\n", "\r\n..\r\n"], ["a\r\n.\r\nMAIL FROM:<x@y>\r\n", "a\r\n..\r\nMAIL FROM:<x@y>\r\n"], ["a\n.\nb", "a\r\n..\r\nb\r\n"], ["a\r.\rb", "a\r\n..\r\nb\r\n"], ["a\n.\r\nb", "a\r\n..\r\nb\r\n"], ["\r\r\n\n", "\r\n\r\n\r\n"]] {
+        s.send_bytes("a@b.example", ["c@d.example"], given)
+        t.eq(server.mails[f"{server.count}"], there, "how a mail ends, and nothing hidden in it")
+    }
+    t.eq(server.count, 12, "one mail each")
+    t.eq(length([x for x in server.said if x[:4] == "MAIL"]), 12, "and no more")
+}
+ends_of_mails()
+
+# --- Who refuses what -----------------------------------------------------------------------------
+
+proc refusals() {
+    for can in [[], ["PIPELINING"]] {
+        alloc server := Server(can, {"RCPT TO:<eve": "550 5.1.1 no such person", "RCPT TO:<secret": "450 4.2.0 come back later"})
+        alloc s := on(server)
+        t.eq(fault(proc() { s.send(hello) }), "MailError.Refused: localhost: eve@example.com: 550 5.1.1 no such person; secret@example.net: 450 4.2.0 come back later", "nobody gets it when one is refused")
+        t.eq(server.said[-1], "RSET", "and it is forgotten there")
+        alloc r := s.send(hello, {partly: true})
+        t.eq(r.refused, {"eve@example.com": "550 5.1.1 no such person", "secret@example.net": "450 4.2.0 come back later"}, "or the others get it")
+        t.eq(r.said, "2.0.0 taken as 1", "once")
+        t.eq(str.starts_with(fault(proc() { s.send({from: "a@b.example", to: "secret@example.net"}, {partly: true}) }), "MailError.Later: "), true, "but somebody has to be left")
+        s.send({from: "a@b.example", to: "bob@example.com"})
+        t.eq(server.count, 2, "the connection still works")
+    }
+}
+refusals()
+
+for [answers, said, goes_on] in [
+    [{"MAIL": "550 5.7.1 not you"}, "MailError.Refused: localhost: 5.7.1 not you", true],
+    [{"MAIL": "530 5.7.0 Authentication required"}, "MailError.Login: localhost: 5.7.0 Authentication required", true],
+    [{"MAIL": "452-4.3.1 the disk\r\n452 4.3.1 is full"}, "MailError.Later: localhost: 4.3.1 the disk 4.3.1 is full", true],
+    [{"MAIL": "250 ok\r\n250 one too many"}, "MailError.Server: localhost gave an answer that does not fit: 250 2.1.0 fine", false],
+    [{"DATA": "554 no people"}, "MailError.Refused: localhost: no people", true],
+    [{"DATA": "250 what?"}, "MailError.Server: localhost gave an answer that does not fit: 250 what?", true],
+    [{"(mail)": "554 5.7.1 looks like spam\x07"}, "MailError.Refused: localhost: 5.7.1 looks like spam", true],
+    [{"(mail)": "451"}, "MailError.Later: localhost: it says 451", true],
+    [{"(mail)": "!"}, "MailError.Unsure: localhost: nobody knows whether the mail was sent: NetError.Closed: localhost: the server has ended the connection", false],
+    [{"DATA": "!"}, "NetError.Closed: localhost: the server has ended the connection", false],
+    [{"RCPT": "421 4.7.0 too many mails"}, "MailError.Later: localhost: 4.7.0 too many mails", false],
+] {
+    alloc server := Server([], answers)
+    alloc s := on(server)
+    t.eq(fault(proc() { s.send({from: "a@b.example", to: "c@d.example", text: "x"}) }), said, "what goes wrong, and what it is called")
+    # what broke in the middle is not used again: a late answer would be taken for one to the next mail
+    if not goes_on { t.eq(str.starts_with(fault(proc() { s.send({from: "a@b.example", to: "c@d.example"}) }), "NetError.Closed: "), true, "not used again") }
+    s.close()
+    t.eq(server.said[-1] == "QUIT", goes_on, "good-bye only to who is there")
+    t.eq(server.closed, 1, "closed whatever happened")
+}
+
+for [answers, said] in [
+    [{"": "554 5.3.2 closed today"}, "MailError.Refused: localhost: 5.3.2 closed today"],
+    [{"": "421 later"}, "MailError.Later: localhost: later"],
+    [{"": "!"}, "NetError.Closed: localhost: the server has ended the connection"],
+    [{"": "HTTP/1.1 400 Bad Request"}, "MailError.Server: localhost does not talk like a server for mails"],
+    [{"": "SSH-2.0-OpenSSH_10.0"}, "MailError.Server: localhost does not talk like a server for mails"],
+    [{"": "220_what"}, "MailError.Server: localhost does not talk like a server for mails"],
+    [{"": "22"}, "MailError.Server: localhost does not talk like a server for mails"],
+    [{"": "999 x"}, "MailError.Server: localhost does not talk like a server for mails"],
+    [{"": "250 hello"}, "MailError.Server: localhost gave an answer that does not fit: 250 hello"],
+    [{"": list_join(list_repeat("x", 70000), "")}, "MailError.Server: localhost does not talk like a server for mails"],
+    [{"": "220-" + list_join(list_repeat("x\r\n220-", 1100), "")}, "MailError.Server: localhost does not talk like a server for mails"],
+    [{"EHLO": "502 what?", "HELO": "502 what?"}, "MailError.Refused: localhost: what?"],
+] { t.eq(fault(proc() { on(Server([], answers, 4096)) }), said, "who does not talk like a server for mails") }
+
+proc old_server() {
+    alloc server := Server([], {"EHLO": "500 what?"})
+    alloc s := on(server)
+    t.eq([server.said, s.can], [["EHLO [127.0.0.1]", "HELO [127.0.0.1]"], {}], "a server from before 1995")
+    s.send({from: "a@b.example", to: "c@d.example"})
+    t.eq(server.count, 1, "takes mails too")
+}
+old_server()
+
+# --- Names and passwords --------------------------------------------------------------------------
+
+proc logins() {
+    alloc who := {user: "ada", password: "böse"}
+    alloc server := Server(["AUTH LOGIN PLAIN"])
+    alloc seen := []
+    on(server, {**who, trace: proc(text: String) { append(seen, text) }}).close()
+    t.eq(server.said[1], "AUTH PLAIN AGFkYQBiw7ZzZQ==", "PLAIN goes first")
+    t.eq(seen, ["< 220 here.example ESMTP", "> EHLO [127.0.0.1]", "< 250-here.example", "< 250-AUTH LOGIN PLAIN", "< 250 HELP", "> AUTH PLAIN (the name and the password)", "< 235 2.7.0 welcome", "> QUIT", "< 221 bye"], "the trace has no password")
+    server := Server(["AUTH CRAM-MD5 LOGIN"], {"AUTH LOGIN": "334 VXNlcm5hbWU6", "YWRh": "334 UGFzc3dvcmQ6", "YsO2c2U=": "235 fine"})
+    on(server, who)
+    t.eq(server.said[1:], ["AUTH LOGIN", "YWRh", "YsO2c2U="], "LOGIN in three steps")
+    server := Server(["AUTH XOAUTH2 PLAIN"])
+    on(server, {user: "ada", token: "t0k"})
+    t.eq(server.said[1], "AUTH XOAUTH2 dXNlcj1hZGEBYXV0aD1CZWFyZXIgdDBrAQE=", "a token")
+    server := Server(["AUTH XOAUTH2"], {"AUTH XOAUTH2": "334 eyJzdGF0dXMiOiI0MDEifQ==", "": "535 5.7.8 expired"})
+    server.out := string_bytes("220 x\r\n")
+    t.eq(fault(proc() { on(server, {user: "ada", token: "t0k"}) }), "MailError.Login: localhost: 5.7.8 expired", "a token that is too old: the reason comes after an empty line")
+    t.eq(server.said[-1], "", "which was sent")
+    for [can, answers, said] in [
+        [["AUTH PLAIN"], {"AUTH": "535 5.7.8 wrong"}, "MailError.Login: localhost: 5.7.8 wrong"],
+        [["AUTH LOGIN"], {"AUTH": "535 5.7.8 wrong"}, "MailError.Login: localhost: 5.7.8 wrong"],
+        [["AUTH PLAIN"], {"AUTH": "454 4.7.0 out of order"}, "MailError.Later: localhost: 4.7.0 out of order"],
+        [["AUTH PLAIN"], {"AUTH": "334 more"}, "MailError.Server: localhost gave an answer that does not fit: 334 more"],
+        [["AUTH CRAM-MD5"], {}, "MailError.Server: localhost knows no way to say a password that is known here (it has CRAM-MD5)"],
+        [[], {}, "MailError.Server: localhost knows no way to say a password that is known here (it has none)"],
+    ] { t.eq(fault(proc() { on(Server(can, answers), who) }), said, "a password that is not taken") }
+    t.eq(fault(proc() { on(Server(["AUTH PLAIN"]), {user: "ada", token: "x"}) }), "MailError.Server: localhost takes no token (XOAUTH2) (it has PLAIN)", "a token that is not taken")
+}
+logins()
+
+# --- What is a mistake of the program: said before anything is sent ---------------------------------
+
+proc mistakes() {
+    for [options, said] in [
+        [{secure: "yes"}, "ValueError: smtp: 'secure' is \"tls\", \"starttls\" or \"none\", not 'yes'"],
+        [{secure: "none", user: "a", password: "b"}, "ValueError: smtp: a password is only sent encrypted: 'secure' has to be \"tls\" or \"starttls\""],
+        [{user: "a"}, "ValueError: smtp: 'user' needs 'password' or 'token', and they need 'user'"],
+        [{password: "a"}, "ValueError: smtp: 'user' needs 'password' or 'token', and they need 'user'"],
+        [{user: "a", password: "b", token: "c"}, "ValueError: smtp: a password or a token, not both"],
+        [{user: "a\0b", password: "b"}, "ValueError: smtp: there is a byte 0 in 'user'"],
+        [{name: "a b"}, "ValueError: smtp: 'name' is the name of a computer"],
+        [{name: "a\r\nQUIT"}, "ValueError: smtp: 'name' is the name of a computer"],
+    ] {
+        t.eq(fault(proc() { smtp.connect("mail.example.org", options) }), said, "options that do not fit")
+        t.eq(fault(proc() { smtp.send("mail.example.org", hello, options) }), said, "nor in one step")
+    }
+    t.eq(str.starts_with(fault(proc() { smtp.connect("mail.example.org", {pasword: "x"}) }), "ValueError: "), true, "an option with a slip of the finger")
+    t.eq(str.starts_with(fault(proc() { smtp.send("mail.example.org", {from: "a@b"}) }), "ValueError: "), true, "nobody gets it")
+    alloc server := Server()
+    alloc s := on(server)
+    alloc before := length(server.said)
+    for bad in ["a@b.example>\r\nRCPT TO:<x@y", "a@b.example\r\nDATA", "a b@c.example", "<a@b.example>", "a", ""] {
+        t.eq(str.starts_with(fault(proc() { s.send_bytes("a@b.example", [bad], "x") }), "ValueError: "), true, "no address")
+        if bad != "" { t.eq(str.starts_with(fault(proc() { s.send_bytes(bad, ["a@b.example"], "x") }), "ValueError: "), true, "no address of a sender") }
+    }
+    t.eq(str.starts_with(fault(proc() { s.send_bytes("a@b.example", [], "x") }), "ValueError: "), true, "nobody")
+    t.eq(length(server.said), before, "and nothing was said")
+    s.send_bytes("", ["a@b.example"], "x")
+    t.eq(server.said[before], "MAIL FROM:<>", "a mail that is itself about one that could not be delivered")
+    s.send(hello, {bounces: "bounces+17@example.org"})
+    t.eq(server.said[before + 3], "MAIL FROM:<bounces+17@example.org>", "where those go")
+}
+mistakes()
+
+# In the one that says STARTTLS: what came before the encryption counts for nothing.
+t.eq(fault(proc() { smtp.start(Server(), "mail.example.org", {secure: "starttls"}) }), "MailError.Server: mail.example.org, port 587 offers no encryption. If port 465 does: secure: \"tls\"", "a server without encryption gets no mail")
+t.eq(fault(proc() { smtp.start(Server(["STARTTLS"], {"STARTTLS": "220 go\r\n250 injected"}, 4096), "mail.example.org", {secure: "starttls"}) }), "MailError.Server: mail.example.org said something between STARTTLS and the encryption", "words that somebody else has put in")
+t.eq(fault(proc() { smtp.start(Server(["STARTTLS"], {"STARTTLS": "454 not now"}), "mail.example.org", {secure: "starttls"}) }), "MailError.Later: mail.example.org: not now", "no encryption at the moment")
+
+t.finish()

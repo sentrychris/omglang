@@ -821,8 +821,8 @@ Connections over which both sides send messages at any time, as web pages have t
 
 Mails, written and read (RFC 5322 and MIME). [More](mail.md)
 
-- [`mail.stringify(m: Dict, options := {}): String`](mail.md#stringify): A mail as it travels: ASCII only, with lines that end in CR LF.
-- [`mail.recipients(m: Dict): [String]`](mail.md#recipients): The addresses of all who get a mail, from `to`, `cc` and `bcc`, each once.
+- [`mail.stringify(mail: Dict, options := {}): String`](mail.md#stringify): A mail as it travels: ASCII only, with lines that end in CR LF.
+- [`mail.recipients(mail: Dict): [String]`](mail.md#recipients): The addresses of all who get a mail, from `to`, `cc` and `bcc`, each once.
 - [`mail.parse(b: List | String): Dict`](mail.md#parse): What is in a mail: the fields above.
 - [`mail.tree(b: List | String): Part`](mail.md#tree): A mail as it is built, for programs to which `parse` does not tell enough: the outermost part, with the others in it.
 - [`mail.Part(p: Dict)`](mail.md#part): One part of a mail: a text, a file, or a box with other parts.
@@ -832,6 +832,18 @@ Mails, written and read (RFC 5322 and MIME). [More](mail.md)
 - [`mail.address(text: String): Dict`](mail.md#address): One person that a program or a user has written, as `{name, address}`.
 - [`mail.is_address(text: String): Bool`](mail.md#is_address): Is this an address, without a name, to which a mail can go?
 - [`mail.addresses(text: String): [Dict]`](mail.md#addresses): The people of a list as mails have it, with commas between them.
+
+## std/smtp
+
+Sends mails that `std/mail` writes (SMTP: RFC 5321, 6409, 8314). [More](smtp.md)
+
+- [`smtp.send(host: String, mail: Dict, options: Dict := {}): Dict`](smtp.md#send): Sends one mail and closes the connection again.
+- [`smtp.connect(host: String, options: Dict := {}): Session`](smtp.md#connect): A connection to a server that is ready for mails: encrypted, and with the password said.
+- [`smtp.start(connection, host: String, options: Dict := {}): Session`](smtp.md#start): The same on a connection that is there already: one that goes through something else, or one of a test.
+- [`smtp.Session(connection, host: String, options: Dict)`](smtp.md#session): A connection to a server for mails.
+- [`send(mail: Dict, options: Dict := {}): Dict`](smtp.md#sessionsend): Hands over a mail, a dict as `std/mail` has it, to all in `to`, `cc` and `bcc`.
+- [`send_bytes(from: String, to: [String], data: List | String, options: Dict := {}): Dict`](smtp.md#sessionsend_bytes): The same for a mail that is written already: one that is sent on, or that another program has signed.
+- [`close()`](smtp.md#sessionclose): Says good-bye.
 
 ## std/tls
 
