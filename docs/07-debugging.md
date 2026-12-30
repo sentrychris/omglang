@@ -610,6 +610,8 @@ omg --profile foo.omg [args...]
   adds the procs of your program that it called.
 - A proc that ends in `return other(...)` hands over to it, so `other`
   counts as called by the caller of the first.
+- A coroutine has a stack of its own. Its time counts for the procs that
+  run it, too, as if they had called it.
 - The third table takes the runtime's part of that and says for what.
 - Only time of the processor counts, not what the program waited for a
   file, a network or a `sleep_ms`. A program that does very little at a
