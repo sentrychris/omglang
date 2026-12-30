@@ -1,0 +1,285 @@
+;;;omg
+
+# tools/code/editor/links.omg
+#
+# Addresses in a text, and what language servers call a link: underlined, and followed with Ctrl and a click (Alt, when Ctrl makes carets).
+# in_line() finds the same as VS Code's linkComputer.ts: http, https and file, up to what cannot be part of an address, with brackets and quotes seen to.
+
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../text/model.omg" as models
+import "../text/scan.omg" as scan
+
+alloc WAIT := 1000                     # ms after a change
+alloc LONG := 100000                   # bytes of a line that are looked through
+
+# --- in a line ---
+
+alloc STOPS := {}                      # characters above 127 that end an address
+for cp in utf8.cps("、。｡､，．：；‘〈「『〔（［｛｢｣｝］）〕』」〉’｀～…") { STOPS[cp] := true }
+# What comes next in "http://", "https://", "file://": state -> the letter (small) and the state after it. 5 can go on with "s" or ":".
+alloc LETTERS := to_bytes([0, 0, 116, 116, 112, 115, 105, 108, 101, 58, 47, 47])
+alloc AFTER := to_bytes([0, 0, 3, 4, 5, 9, 7, 8, 9, 10, 11, 12])
+
+# [[from, to], ...] in bytes
+proc in_line(b: Bytes): [[Int]] {
+    alloc out := []
+    alloc n := util.least(length(b), LONG)
+    # most lines have none
+    alloc colon := scan.next(b, 58, 0, n)
+    loop colon >= 0 and not (colon + 2 < n and b[colon + 1] == 47 and b[colon + 2] == 47) { colon := scan.next(b, 58, colon + 1, n) }
+    if colon < 0 { return out }
+    alloc state := 1
+    alloc from := 0
+    alloc before := 0
+    alloc round := false
+    alloc square := false
+    alloc inside := false
+    alloc curly := false
+    alloc i := 0
+    loop i < n {
+        alloc c := b[i]
+        alloc again := false
+        if state == 13 {
+            # in the address, until something comes that cannot be in it
+            alloc ends := false
+            if c >= 0x80 { ends := c >= 0xC0 and is_stop(b, i) } elif c == 40 { round := true } elif c == 41 { ends := not round } elif c == 91 {
+                square := true
+                inside := true
+            } elif c == 93 {
+                inside := false
+                ends := not square
+            } elif c == 123 { curly := true } elif c == 125 { ends := not curly } elif c == 39 or c == 34 or c == 96 { ends := before == c or before != 39 and before != 34 and before != 96 } elif c == 42 { ends := before == 42 } elif c == 32 { ends := not inside } elif c == 9 or c == 60 or c == 62 or c == 124 { ends := true }
+            if ends {
+                append(out, [from, last_of(b, from, i)])
+                again := true
+            }
+        } elif state == 12 {
+            if c == 91 { square := true }
+            if c == 32 or c == 9 or c == 60 or c == 62 or c == 39 or c == 34 or c == 124 or c >= 0xC0 and is_stop(b, i) { again := true } else { state := 13 }
+        } else {
+            alloc low := c >= 65 and c <= 90 ? c | 32 : c
+            if state == 1 { state := low == 104 ? 2 : (low == 102 ? 6 : 0) } elif state == 5 and c == 58 { state := 10 } else { state := LETTERS[state] == low ? AFTER[state] : 0 }
+            again := state == 0
+        }
+        if again {
+            if c >= 0xC0 { loop i + 1 < n and (b[i + 1] & 0xC0) == 0x80 { i += 1 } }
+            state := 1
+            round := false
+            square := false
+            curly := false
+            from := i + 1
+            before := c
+        }
+        i += 1
+    }
+    if state == 13 { append(out, [from, last_of(b, from, n)]) }
+    return out
+}
+proc is_stop(b: Bytes, at: Int): Bool {
+    alloc cps := utf8.decode_range(b, at, util.least(length(b), at + 4))
+    return length(cps) > 0 and has_key(STOPS, cps[0])
+}
+# Without what an address does not end with, and without the bracket that closes one before it.
+proc last_of(b: Bytes, from: Int, to: Int): Int {
+    loop to - 1 > from and (b[to - 1] == 46 or b[to - 1] == 44 or b[to - 1] == 59 or b[to - 1] == 58) { to -= 1 }
+    if from > 0 {
+        alloc open := b[from - 1]
+        alloc c := b[to - 1]
+        if open == 40 and c == 41 or open == 91 and c == 93 or open == 123 and c == 125 { to -= 1 }
+    }
+    return to
+}
+
+# --- in an editor ---
+
+class Links {
+    alloc known := none                # [version, first line, last line] that were looked through
+    alloc given := []                  # what servers said, moved with the text since
+    alloc list := []                   # all that is underlined: [{range, target, tip, item, provider}, ...]
+    alloc hot := none                  # the one under the pointer while the key is held
+    alloc timer := 0
+    alloc asking := none
+    alloc shown := []
+    proc init(wb, e) {
+        self.wb := wb
+        self.e := e
+        e.on_model.on(proc(_) {
+            self.stop()
+            self.given := []
+            self.known := none
+            return self.wake(0, true)
+        })
+        e.on_change.on(proc(c) {
+            self.known := none
+            self.move(c.changes)
+            return self.wake(WAIT, true)
+        })
+        e.on_scroll.on(proc(_) { return self.is_known() ? none : self.wake(60, false) })
+        e.on_layout.on(proc(_) { return self.is_known() ? none : self.wake(60, false) })
+        e.on_options.on(proc(_) { return self.look() })
+        e.on_hover.on(proc(h) { return self.over(h) })
+        e.on_up.on(proc(h) { return self.click(h) })
+    }
+    proc stop() {
+        if self.timer != 0 { self.wb.win.cancel(self.timer) }
+        self.timer := 0
+        if self.asking != none { self.asking() }
+        self.asking := none
+        self.hot := none
+        self.ask := false
+        return none
+    }
+    alloc ask := false
+    proc wake(ms: Int, ask: Bool) {
+        if ask { self.ask := true }
+        if self.timer != 0 and (ms < WAIT and not ask) { return none }
+        if self.timer != 0 { self.wb.win.cancel(self.timer) }
+        self.timer := self.wb.win.after(ms, proc() {
+            self.timer := 0
+            if self.e.win == none or self.e.model == none { return none }
+            if self.ask {
+                self.ask := false
+                self.ask_servers()
+            }
+            return self.look()
+        })
+        return none
+    }
+    proc ask_servers() {
+        alloc m := self.e.model
+        if self.asking != none { self.asking() }
+        self.asking := none
+        if not self.e.options.links or not self.wb.languages.has("links", m) {
+            self.given := []
+            return none
+        }
+        alloc version := m.version
+        alloc all := []
+        for p in self.wb.languages.of("links", m) {
+            alloc stop := p.ask(m, {}, proc(v) {
+                if self.e.model == none or self.e.model.id != m.id or m.version != version { return none }
+                all := [*all, *[{range: l.range, target: l.target ?? "", tip: l.tip ?? "", item: l, provider: p} for l in v ?? []]]
+                self.given := all
+                return self.look()
+            })
+            if stop != none { self.asking := stop }
+        }
+        return none
+    }
+    proc move(changes) {
+        alloc out := []
+        for l in self.given {
+            alloc r := l.range
+            for c in changes {
+                if not models.before(c.range[2:], r[:2]) and not models.before(r[2:], c.range[:2]) {
+                    r := none
+                    break
+                }
+                alloc end := models.end_of(c)
+                r := [*models.moved(r[:2], c.range, end, true), *models.moved(r[2:], c.range, end, true)]
+            }
+            if r != none { append(out, {**l, range: r}) }
+        }
+        self.given := out
+        return none
+    }
+    proc is_known(): Bool {
+        if self.known == none or self.e.model == none or self.e.box == none { return self.e.box == none }
+        alloc [first, last] := self.e.seen()
+        return self.known[0] == self.e.model.version and first >= self.known[1] and last <= self.known[2]
+    }
+    # The lines that one sees, and some around them.
+    proc look() {
+        alloc e := self.e
+        if e.model == none or e.win == none { return none }
+        alloc out := []
+        if e.options.links {
+            alloc [first, last] := e.seen()
+            alloc more := last - first + 20
+            first := util.most(0, first - more)
+            last := util.least(e.model.line_count() - 1, last + more)
+            self.known := [e.model.version, first, last]
+            for l in self.given { if l.range[2] >= first and l.range[0] <= last { append(out, l) } }
+            for i in first..=last {
+                for [from, to] in in_line(e.model.line(i)) {
+                    alloc r := [i, from, i, to]
+                    alloc free := true
+                    for l2 in self.given { if not models.before(l2.range[2:], r[:2]) and not models.before(r[2:], l2.range[:2]) { free := false } }
+                    if free { append(out, {range: r, target: e.model.text_in(r), tip: "", item: none, provider: none}) }
+                }
+            }
+        }
+        self.list := out
+        return self.show()
+    }
+    proc show() {
+        alloc hot := self.hot
+        alloc marks := [{range: l.range, style: {underline: "line", **(hot != none and hot.range == l.range ? {color: "editorLink.activeForeground"} : {}), link: l.target, tip: self.says(l)}} for l in self.list]
+        if marks == self.shown { return none }
+        self.shown := marks
+        return self.e.decorate("links", marks)
+    }
+    # What a hover says about it
+    proc says(l): String {
+        alloc how := self.trigger() == core.CTRL ? (util.MAC ? "cmd + click" : "ctrl + click") : (util.MAC ? "option + click" : "alt + click")
+        alloc name := l.tip != "" ? l.tip : (l.target[:8] == "command:" ? "Execute command" : "Follow link")
+        return f"{name} ({how})"
+    }
+    proc trigger(): Int { return self.e.options.multiCursorModifier == "alt" ? core.CTRL : core.ALT }
+    proc at(p: [Int]) {
+        for l in self.list { if not models.before(p, l.range[:2]) and not models.before(l.range[2:], p) { return l } }
+        return none
+    }
+    proc over(h) {
+        alloc hot := h == none or h.part != "text" or (h.held & self.trigger()) == 0 ? none : self.at(h.place)
+        alloc same := self.hot != none and hot != none and self.hot.range == hot.range
+        if hot == none and self.hot == none or same { return none }
+        self.hot := hot
+        self.e.hot_link := hot != none
+        if self.e.win != none { self.e.win.set_shape(hot != none ? "hand" : "text") }
+        return self.show()
+    }
+    proc click(h) {
+        alloc middle := h.button == 2 and self.e.options.mouseMiddleClickAction in ["openLink", "ctrlLeftClick"]
+        if h.taken or h.part != "text" or h.from.place[0] != h.place[0] or h.from.part != "text" or not middle and (h.button != 1 or (h.from.held & self.trigger()) == 0 or (h.held & self.trigger()) == 0) { return none }
+        alloc l := self.at(h.place)
+        if l == none { return none }
+        h.taken := true
+        alloc other := self.trigger() == core.CTRL ? core.ALT : core.CTRL
+        return self.open(l, (h.held & other) != 0)
+    }
+    proc open(l, side: Bool) {
+        alloc go := proc(target) {
+            if target == "" { return self.wb.notify.warn("Failed to open this link because its target is missing.") }
+            alloc own := self.e.model == none ? "" : self.e.model.uri
+            # file:///./name: beside this file
+            for start in ["file://./", "file:///./"] { if target[:length(start)] == start and own[:5] == "file:" { target := own[:last_stroke(own) + 1] + target[length(start):] } }
+            return self.wb.commands.run("vscode.open", side ? [target, {viewColumn: -2}] : [target])
+        }
+        if l.target == "" and l.provider != none and has_key(l.provider, "resolve") { return l.provider.resolve(self.e.model, l.item, proc(item) { return go(item == none ? "" : item.target ?? "") }) }
+        return go(l.target)
+    }
+}
+proc last_stroke(s: String): Int {
+    alloc i := length(s) - 1
+    loop i >= 0 and s[i] != "/" { i -= 1 }
+    return i
+}
+
+proc start(wb) {
+    alloc all := {}                    # the number of an editor -> its links
+    wb.on_editor.on(proc(e) { all[e.id] := Links(wb, e) })
+    wb.commands.add("editor.action.openLink", {title: "Open Link", run: proc(args) {
+        alloc e := wb.editor()
+        if e == none or not has_key(all, e.id) { return none }
+        for s in e.selections {
+            alloc l := all[e.id].at(e.ordered(s)[2:])
+            if l != none { all[e.id].open(l, false) }
+        }
+        return none
+    }})
+    return none
+}
