@@ -666,6 +666,12 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-border-pictures.txt)" "$(br_page tests/browser/pages/js/border-pictures.html)"
     assert_eq "a style that is set step by step" \
         "$(tr -d '\r' < tests/browser/want/js-style-steps.txt)" "$(br_page tests/browser/pages/js/style-steps.html)"
+    assert_eq "lines are as high as in Chromium, to the 64th of a pixel" \
+        "$(tr -d '\r' < tests/browser/want/js-line-heights.txt)" "$(br_page tests/browser/pages/js/line-heights.html)"
+    assert_eq "vertical-align puts text and boxes where Chromium does" \
+        "$(tr -d '\r' < tests/browser/want/js-line-places.txt)" "$(br_page tests/browser/pages/js/line-places.html)"
+    assert_eq "fields and buttons are as high as their lines" \
+        "$(tr -d '\r' < tests/browser/want/js-line-fields.txt)" "$(br_page tests/browser/pages/js/line-fields.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \

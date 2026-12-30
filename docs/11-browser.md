@@ -1123,6 +1123,13 @@ Where `line-height` is `normal`, a line is as high as its fonts say, each
 part rounded to whole pixels, and higher when a letter comes from a font
 that needs more room.
 
+Any other height of a line is kept to the 64th of a pixel, as in Chromium:
+27.2 pixels are not 27, which would be 40 pixels off after a page of text. The
+room above the letters is a whole number, so that letters stand on whole
+pixels as long as their line does. What has `vertical-align: top` or `bottom`
+is a small line of its own, which is put in its place when the height of the
+whole line is known.
+
 Fonts are asked for as other browsers do: with the origin of the
 page, and those of another site can only be used when their server says so
 (`Access-Control-Allow-Origin`). `font-src` of a `Content-Security-Policy`
