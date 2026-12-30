@@ -14,6 +14,7 @@ good to read after the [guide](../docs/guide/README.md), and to change into what
 | [`duplicates.omg`](duplicates.omg) | files that are there more than once | going through folders, checksums, groups |
 | [`flashcards.omg`](flashcards.omg) | learn the words in a `.csv` file | questions in a terminal, dates, keeping data as JSON |
 | [`chat.omg`](chat.omg) | a chat in the browser, for everybody who opens the page | a server, WebSockets, many connections at once |
+| [`talk.omg`](talk.omg) | talk to others, from one terminal to another | tasks: many connections and a keyboard at once, time limits, the end of all |
 | [`habits.omg`](habits.omg) | a window: what you want to do every day | widgets, drawing, saving at once |
 
 `data/` has something to try them on.

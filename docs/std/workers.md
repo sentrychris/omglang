@@ -219,7 +219,8 @@ workers.ready()
 ```
 
 Says that this copy can answer. A new version of a server (`renew`) does the work when each of its copies has
-said so; until then the former one does it, so that nobody waits for a copy that still opens a database or fills a cache.
+said so, and this waits until then; meanwhile the former one does it, so that no visitor waits for a copy that still opens a
+database or fills a cache.
 
 `tasks.serve` says it by itself as it begins with a socket from `listen`. A program that accepts connections in another way
 calls this just before. One that has no socket from `listen` need not: its copies count as ready at once. Not in a copy, or
