@@ -204,6 +204,12 @@ and class has one. The program is read again and again, and what is stored
 into a variable is joined to its type, until nothing changes (3 or 4
 rounds for the programs here). One more round reports.
 
+Type parameters: a type that is a `T` holds what its bound says and the name, `[5]`. `worked_out` compares
+the types of the parameters with those of the arguments, and `learn` notes what each `T` has to be; `filled` puts that into the type of the result.
+For an object that is made, `made_with` does the same with what its `init` gets. What nothing is learnt about is `T_ANY`: never
+make it `T_NOTHING`, a method may fill the object from a file. A list or an object that is made just there has in
+`[6]` what is in it (`known_items`), and `join` drops that as soon as a variable holds it.
+
 It reports only what cannot be right: two types with nothing in common.
 Where nothing is known the mask is `ALL`, which has something in common
 with everything. So a change there must keep to one rule: when in doubt,
