@@ -1,0 +1,212 @@
+;;;omg
+# std/jwt: the tokens of RFC 7515 and those that PyJWT has made (jwt/known.json, by jwt/make.py), every reason
+# to refuse one, and what attackers have sent to other libraries. jwt.sh compares with Node.js.
+
+import "std/bytes" as bytes
+import "std/crypto" as crypto
+import "std/json" as json
+import "std/jwt" as jwt
+import "std/keys" as keys
+import "std/str" as str
+import "std/test" as test
+
+alloc t := test.suite("jwt")
+alloc known := json.parse(read_file(args[1] + "/known.json"))
+alloc secret_of := {hmac: known.secret}
+for k in json.parse(read_file(args[1] + "/../keys/known.json")).keys { secret_of[k.kind] := keys.read_secret(k.secret) }
+proc other_half(kind) { return kind == "hmac" ? known.secret : secret_of[kind].public() }
+proc code(v) { return bytes.base64_encode(v, {url: true}) }
+proc decoded(text) { return bytes_to_string(to_bytes(bytes.base64_decode(text, {url: true}))) }
+
+# --- tokens of others -----------------------------------------------------------------
+
+alloc ME := {audience: "shop", issuer: "https://login.example.com"}
+for m in known.made {
+    alloc key := other_half(m.kind)
+    alloc options := {**ME, algorithms: [m.algorithm]}
+    t.eq(jwt.check(m.token, key, options), known.claims, f"{m.algorithm} of PyJWT")
+    t.eq(jwt.unchecked(m.token), [{alg: m.algorithm, kid: m.kind, typ: "JWT"}, known.claims], f"{m.algorithm}: what it says")
+    alloc [head, middle, signature] := str.split(m.token, ".")
+    alloc changed := code(str.replace(decoded(middle), "ada", "eve"))
+    t.raises(proc() { return jwt.check(f"{head}.{changed}.{signature}", key, options) }, "TokenError.Signature", f"{m.algorithm}: changed")
+    t.raises(proc() { return jwt.check(f"{head}.{middle}.", key, options) }, "TokenError.Signature", f"{m.algorithm}: without a signature")
+    t.raises(proc() { return jwt.check(f"{head}.{middle}.{signature[4:]}", key, options) }, "TokenError.Signature", f"{m.algorithm}: with a part of one")
+    # signed here
+    alloc own := jwt.sign(known.claims, secret_of[m.kind], {algorithm: m.algorithm, id: m.kind})
+    t.eq(jwt.unchecked(own), [{alg: m.algorithm, typ: "JWT", kid: m.kind}, known.claims], f"{m.algorithm}: our own")
+    t.eq(jwt.check(own, key, options), known.claims, f"{m.algorithm}: our own is good")
+    # with all the others allowed, but the key for them
+    alloc rest := [n.algorithm for n in known.made if n.algorithm != m.algorithm]
+    t.raises(proc() { return jwt.check(m.token, key, {**ME, algorithms: [n for n in rest if n[:2] != "HS" or m.kind == "hmac"]}) }, "", f"{m.algorithm}: not allowed")
+}
+for s in known.standard {
+    alloc of_rfc := s.algorithm == "HS256" ? bytes.base64_decode(s.jwk.k, {url: true}) : keys.read_public({kty: s.jwk.kty, crv: s.jwk["crv"] ?? "", x: s.jwk["x"] ?? "", y: s.jwk["y"] ?? "", n: s.jwk["n"] ?? "", e: s.jwk["e"] ?? ""})
+    alloc then := {algorithms: [s.algorithm], now_ms: 1300819000000}
+    t.eq(jwt.check(s.token, of_rfc, then)["http://example.com/is_root"], true, f"{s.algorithm} of RFC 7515")
+    t.raises(proc() { return jwt.check(s.token, of_rfc, {**then, now_ms: 1300819440000}) }, "TokenError.Expired", f"{s.algorithm} of RFC 7515, too old")
+    if s.algorithm == "RS256" {
+        alloc [part_a, part_b, part_c] := str.split(s.token, ".")
+        t.eq(code(keys.read_secret(s.jwk).sign(f"{part_a}.{part_b}", {padding: "pkcs1"})), part_c, "... signed here it is the same")
+    }
+}
+t.eq(jwt.check(jwt.sign({a: 1, exp: 4102444800}, secret_of.ed25519, {algorithm: "Ed25519"}), other_half("ed25519"), {algorithms: ["Ed25519"]}).a, 1, "the newer name of EdDSA")
+t.raises(proc() { return jwt.check(jwt.sign({exp: 4102444800}, secret_of.ed25519), other_half("ed25519"), {algorithms: ["Ed25519"]}) }, "TokenError.Algorithm", "... and it is another one")
+
+# --- when, for whom and from whom -----------------------------------------------------
+
+alloc SECRET := bytes_repeat(7, 32)
+alloc NOW := 1800000000000
+# What becomes of a token with these claims: "" or the kind of the error.
+proc fate(claims, options := {}): String {
+    alloc token := jwt.sign(claims, SECRET, {forever: true})
+    try {
+        t.eq(jwt.check(token, SECRET, {algorithms: ["HS256"], now_ms: NOW, **options}), claims, "all of it comes back")
+        return ""
+    } except e: TokenError { return str.split(e, ":")[0] }
+}
+for [claims, options, want] in [
+    [{exp: 1800000001}, {}, ""], [{exp: 1799999941}, {}, ""], [{exp: 1799999940}, {}, "Expired"], [{exp: 1799999940.5}, {}, ""],
+    [{exp: 1800000001}, {leeway_ms: 0}, ""], [{exp: 1800000000}, {leeway_ms: 0}, "Expired"], [{exp: 0}, {}, "Expired"], [{exp: 0}, {forever: true}, "Expired"],
+    [{}, {}, "Missing"], [{}, {forever: true}, ""], [{nbf: 1800000060}, {forever: true}, ""], [{nbf: 1800000061}, {forever: true}, "NotYet"],
+    [{nbf: 1800000000.25}, {forever: true, leeway_ms: 0}, "NotYet"], [{nbf: 1800000000}, {forever: true, leeway_ms: 0}, ""], [{iat: 1900000000}, {forever: true}, ""],
+    [{aud: "a"}, {forever: true}, "Audience"], [{aud: "a"}, {forever: true, audience: "a"}, ""], [{aud: "a"}, {forever: true, audience: "A"}, "Audience"],
+    [{aud: "a"}, {forever: true, audience: ["b", "a"]}, ""], [{aud: ["a", "b"]}, {forever: true, audience: "b"}, ""], [{aud: ["a", "b"]}, {forever: true, audience: ["c", "d"]}, "Audience"],
+    [{}, {forever: true, audience: "a"}, "Audience"], [{aud: []}, {forever: true, audience: "a"}, "Audience"], [{aud: []}, {forever: true}, "Audience"],
+    [{aud: "a b"}, {forever: true, audience: "a"}, "Audience"], [{iss: "a"}, {forever: true}, ""], [{iss: "a"}, {forever: true, issuer: "a"}, ""], [{iss: "a"}, {forever: true, issuer: ["b", "a"]}, ""],
+    [{iss: "a"}, {forever: true, issuer: "b"}, "Issuer"], [{}, {forever: true, issuer: "a"}, "Issuer"], [{iss: ["a"]}, {forever: true, issuer: "a"}, "Issuer"], [{iss: none}, {forever: true, issuer: "a"}, "Issuer"],
+    [{aud: 7}, {forever: true, audience: "a"}, "Broken"], [{aud: ["a", 7]}, {forever: true, audience: "a"}, "Broken"], [{aud: none}, {forever: true}, "Broken"]
+] { t.eq(fate(claims, options), want == "" ? "" : "TokenError." + want, f"{claims} with {options}") }
+
+# Claims that sign would refuse, signed by somebody who does not look.
+proc raw(head: String, middle: String, key := SECRET): String { return f"{code(head)}.{code(middle)}." + code(crypto.hmac_sha256(key, f"{code(head)}.{code(middle)}")) }
+alloc HEAD := "{\"alg\":\"HS256\"}"
+alloc usual := {algorithms: ["HS256"], now_ms: NOW}
+t.eq(jwt.check(raw(HEAD, "{\"exp\":1800000001}"), SECRET, usual), {exp: 1800000001}, "a short head")
+for middle in ["{\"exp\":\"1800000001\"}", "{\"exp\":true}", "{\"exp\":null}", "{\"exp\":[1800000001]}", "{\"exp\":1e999}", "{\"exp\":-1}", "{\"exp\":1800000001000}", "{\"exp\":99999999999999999999999999}",
+    "{\"exp\":1800000001,\"nbf\":\"0\"}", "[1]", "12", "null", "", "{", "{\"exp\":1800000001} x", str.repeat("[", 100000), str.repeat("{\"a\":", 100000), "\"exp\""] {
+    t.raises(proc() { return jwt.check(raw(HEAD, middle), SECRET, usual) }, "TokenError.Broken", f"claims that are none: {middle[:length(middle) > 40 ? 40 : length(middle)]}")
+}
+
+# --- what attackers send --------------------------------------------------------------
+
+alloc good := jwt.sign({sub: "ada", exp: 1800000001}, SECRET)
+alloc [first, second, third] := str.split(good, ".")
+for head in ["{\"alg\":\"none\"}", "{\"alg\":\"None\"}", "{\"alg\":\"\"}", "{}", "{\"alg\":null}", "{\"alg\":[\"HS256\"]}", "{\"alg\":\"hs256\"}", "{\"alg\":\"HS256 \"}", "{\"alg\":\"HS384\"}", "{\"alg\":{}}", "{\"alg\":256}"] {
+    for end in ["", third, code(crypto.hmac_sha256(SECRET, f"{code(head)}.{second}"))] {
+        t.raises(proc() { return jwt.check(f"{code(head)}.{second}.{end}", SECRET, usual) }, "TokenError.Algorithm", f"an algorithm that was not allowed: {head}")
+    }
+}
+# The public key as the secret of an HMAC (CVE-2016-10555 and many since).
+alloc rsa_pem := secret_of.rsa.public().to_pem()
+alloc forged := raw("{\"alg\":\"HS256\"}", "{\"sub\":\"root\",\"exp\":1800000001}", rsa_pem)
+t.raises(proc() { return jwt.check(forged, rsa_pem, usual) }, "ValueError", "a text in PEM is no secret")
+t.raises(proc() { return jwt.check(forged, to_bytes(rsa_pem), usual) }, "ValueError", "... nor as bytes")
+t.raises(proc() { return jwt.check(forged, other_half("rsa"), {algorithms: ["RS256", "HS256"], now_ms: NOW}) }, "TokenError.Algorithm", "a public key checks no HMAC, even if it is allowed")
+t.raises(proc() { return jwt.check(forged, other_half("rsa"), usual) }, "ValueError", "an algorithm that never fits the key")
+t.raises(proc() { return jwt.check(good, SECRET, {algorithms: ["RS256"]}) }, "ValueError", "... the other way round")
+t.raises(proc() { return jwt.sign({sub: "ada"}, rsa_pem, {forever: true}) }, "ValueError", "signing with it")
+# A signature of all zeros (CVE-2022-21449), for each curve.
+for [kind, name, size] in [["p256", "ES256", 64], ["p384", "ES384", 96], ["p521", "ES512", 132], ["ed25519", "EdDSA", 64]] {
+    for b in [bytes_repeat(0, size), bytes_repeat(255, size), bytes_repeat(0, size - 1) + to_bytes([1]), to_bytes([])] {
+        t.raises(proc() { return jwt.check(f"{code(f"{{\"alg\":\"{name}\"}}")}.{second}.{code(b)}", other_half(kind), {algorithms: [name], now_ms: NOW}) }, "TokenError.Signature", f"{name}: numbers that prove nothing")
+    }
+}
+# Keys that a token brings along are not looked at.
+t.raises(proc() {
+    alloc theirs := keys.create("ed25519")
+    alloc text := code(json.stringify({alg: "EdDSA", jwk: theirs.public().to_jwk(), jku: "https://evil.example/keys"})) + "." + second
+    return jwt.check(f"{text}.{code(theirs.sign(text))}", other_half("ed25519"), {algorithms: ["EdDSA"], now_ms: NOW})
+}, "TokenError.Signature", "a token that brings its key")
+t.raises(proc() { return jwt.check(raw("{\"alg\":\"HS256\",\"crit\":[\"exp\"]}", "{\"exp\":1800000001}"), SECRET, usual) }, "TokenError.Broken", "something that has to be understood")
+t.raises(proc() { return jwt.check(raw("{\"alg\":\"HS256\",\"crit\":null}", "{\"exp\":1800000001}"), SECRET, usual) }, "TokenError.Broken", "... whatever it is")
+
+# The same token written in another way is not the same.
+for wrong in ["", ".", "..", "...", "Ada", first, f"{first}.{second}", good + ".", good + "=", good + " ", " " + good, good + "\n", f"{first}=.{second}.{third}", "." + good, f"{first}..{second}.{third}",
+    f"{first}.{second}.{third}.{third}.{third}", f"{first}.{second}.{third[:42]}%", f"{first[1:]}.{second}.{third}", f"é.{second}.{third}", str.repeat("a", 1000001), str.repeat(".", 500)] {
+    t.raises(proc() { return jwt.check(wrong, SECRET, usual) }, "TokenError.Broken", f"no token: {wrong[:length(wrong) > 40 ? 40 : length(wrong)]}")
+}
+t.raises(proc() { return jwt.check(f"{first}.{second}==.{third}", SECRET, usual) }, "TokenError.Signature", "a middle with other letters")
+# Each letter of one changed: never good, and always a TokenError.
+alloc letters := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_."
+for i in 0..length(good) {
+    alloc c := letters[(str_find(letters, good[i]) + 1 + i % 63) % 65]
+    alloc other := good[:i] + c + good[i + 1:]
+    t.raises(proc() { return jwt.check(other, SECRET, usual) }, "TokenError.", f"letter {i} changed to {c}")
+}
+
+# --- several keys ---------------------------------------------------------------------
+
+alloc named := {}
+alloc document := []
+for kind in ["rsa", "p256", "ed25519"] {
+    named[kind] := keys.read_secret({**secret_of[kind].to_jwk(), kid: "the " + kind, alg: {rsa: "RS256", p256: "ES256", ed25519: "EdDSA"}[kind]})
+    append(document, named[kind].public().to_jwk())
+}
+alloc all := keys.KeySet({keys: document})
+alloc WAYS := ["RS256", "PS256", "ES256", "EdDSA", "Ed25519"]
+for kind in ["rsa", "p256", "ed25519"] {
+    alloc token := jwt.sign({kind: kind}, named[kind], {forever: true, algorithm: kind == "rsa" ? "RS256" : none})
+    t.eq(jwt.unchecked(token)[0].kid, "the " + kind, f"{kind}: a key signs with its name")
+    t.eq(jwt.check(token, all, {algorithms: WAYS, forever: true}).kind, kind, f"{kind}: the key is found by it")
+}
+proc of_set(options, key := secret_of.p256) { return jwt.check(jwt.sign({}, key, {forever: true, **options}), all, {algorithms: WAYS, forever: true}) }
+t.raises(proc() { return of_set({}) }, "TokenError.UnknownKey", "no name in the token")
+t.raises(proc() { return of_set({id: "the p255"}) }, "TokenError.UnknownKey", "a name that nobody has")
+t.raises(proc() { return of_set({id: "the rsa"}) }, "TokenError.Algorithm", "the name of a key of another kind")
+t.raises(proc() { return of_set({id: "the p256"}, keys.create("p256")) }, "TokenError.Signature", "the name of somebody else's key")
+t.raises(proc() { return of_set({id: "the rsa", algorithm: "PS256"}, secret_of.rsa) }, "TokenError.Algorithm", "a key that says RS256")
+t.raises(proc() { return jwt.sign({}, named.rsa, {algorithm: "PS256", forever: true}) }, "ValueError", "... signs in no other way")
+t.eq(of_set({id: "the ed25519", algorithm: "Ed25519"}, secret_of.ed25519), {}, "both names of EdDSA are the same key")
+t.raises(proc() { return jwt.check(good, all, {algorithms: ["HS256"]}) }, "ValueError", "a KeySet has no secrets for HMAC")
+t.raises(proc() { return jwt.check(raw("{\"alg\":\"HS256\",\"kid\":\"the rsa\"}", "{}", rsa_pem), all, {algorithms: ["HS256", "RS256"], forever: true}) }, "TokenError.Algorithm", "... even if it is allowed")
+
+# An RSA key for PSS only.
+alloc only := keys.read_secret(json.parse(read_file(args[1] + "/../keys/known.json")).pss[0])
+t.eq(jwt.check(jwt.sign({}, only, {algorithm: "PS256", forever: true}), only.public(), {algorithms: ["PS256", "RS256"], forever: true}), {}, "a key for PSS only")
+t.raises(proc() { return jwt.check(f"{code("{\"alg\":\"RS256\"}")}.{second}.{third}", only.public(), {algorithms: ["PS256", "RS256"]}) }, "TokenError.Algorithm", "... and a token that says RS256")
+t.raises(proc() { return jwt.sign({}, only, {algorithm: "RS256", forever: true}) }, "ValueError", "... which it does not sign")
+
+# --- mistakes of the program ----------------------------------------------------------
+
+t.raises(proc() { return jwt.check(good, SECRET, {}) }, "ValueError", "no algorithms")
+t.raises(proc() { return jwt.check(good, SECRET, {algorithms: []}) }, "ValueError", "none of them")
+t.raises(proc() { return jwt.check(good, SECRET, {algorithms: "HS256"}) }, "ValueError", "a text in place of a list")
+t.raises(proc() { return jwt.check(good, SECRET, {algorithms: ["HS256", "none"]}) }, "ValueError", "none as an algorithm")
+t.raises(proc() { return jwt.check(good, SECRET, {algorithms: ["HS256"], audiense: "a"}) }, "ValueError", "an option that does not exist")
+t.raises(proc() { return jwt.check(good, SECRET, {**usual, audience: []}) }, "ValueError", "an empty list of audiences")
+t.raises(proc() { return jwt.check(good, SECRET, {**usual, issuer: ""}) }, "ValueError", "an empty issuer")
+t.raises(proc() { return jwt.check(good, "", usual) }, "ValueError", "an empty secret")
+t.eq(jwt.check(raw(HEAD, "{\"exp\":1800000001}", "short"), "short", usual), {exp: 1800000001}, "a short secret of another service")
+t.raises(proc() { return jwt.sign({}, "short", {forever: true}) }, "ValueError", "... signs nothing here")
+t.raises(proc() { return jwt.sign({}, bytes_repeat(7, 47), {forever: true, algorithm: "HS384"}) }, "ValueError", "HS384 wants 48 bytes")
+t.raises(proc() { return jwt.sign({}, SECRET) }, "ValueError", "a token without an end")
+t.raises(proc() { return jwt.sign({exp: 1800000000000}, SECRET) }, "ValueError", "milliseconds in place of seconds")
+t.raises(proc() { return jwt.sign({exp: "tomorrow"}, SECRET) }, "ValueError", "an end that is no number")
+t.raises(proc() { return jwt.sign({exp: 1}, SECRET, {lasts_ms: 1000}) }, "ValueError", "two ends")
+t.raises(proc() { return jwt.sign({}, SECRET, {lasts_ms: 0}) }, "ValueError", "a token for no time")
+t.raises(proc() { return jwt.sign({}, SECRET, {lasts_ms: 4000 * 365 * 86400000 * 10}) }, "ValueError", "a token for 40,000 years")
+t.raises(proc() { return jwt.sign({}, secret_of.rsa, {forever: true}) }, "ValueError", "RSA without saying how")
+t.raises(proc() { return jwt.sign({}, secret_of.x25519, {forever: true}) }, "ValueError", "a key that signs nothing")
+t.raises(proc() { return jwt.sign({}, secret_of.p256, {forever: true, algorithm: "ES384"}) }, "ValueError", "an algorithm of another curve")
+t.raises(proc() { return jwt.sign({}, secret_of.p256, {forever: true, algorithm: "ES255"}) }, "ValueError", "one that does not exist")
+alloc given := {a: 1}
+t.eq(jwt.check(jwt.sign(given, SECRET, {lasts_ms: 1500, now_ms: NOW + 999}), SECRET, usual), {a: 1, iat: 1800000000, exp: 1800000003}, "an end from now on")
+t.eq(given, {a: 1}, "the claims that were given stay as they are")
+
+# --- nothing of a token or a secret is in an error ------------------------------------
+
+alloc telling := "correct horse battery staple, and more"
+alloc theirs := jwt.sign({sub: "somebody", exp: 1}, telling)
+for work in [
+    proc() { return jwt.check(theirs, telling, {algorithms: ["HS256"]}) }, proc() { return jwt.check(theirs, telling + "!", {algorithms: ["HS256"]}) },
+    proc() { return jwt.check(theirs[1:], telling, {algorithms: ["HS256"]}) }, proc() { return jwt.check(theirs, telling, {algorithms: ["HS384"]}) },
+    proc() { return jwt.check(theirs, telling, {}) }, proc() { return jwt.sign({}, telling) }, proc() { return jwt.sign({}, telling[:20], {forever: true}) },
+    proc() { return jwt.check(theirs + "." + theirs, telling, {algorithms: ["HS256"]}) }, proc() { return jwt.unchecked(theirs[:30]) },
+    proc() { return jwt.sign({}, telling, {forever: true, algorithm: "RS256"}) }
+] {
+    alloc text := ""
+    try { work() } except e { text := e }
+    t.check(text != "", "an error")
+    for part in ["horse", "somebody", theirs[:15], str.split(theirs, ".")[1][:8], str.split(theirs, ".")[2][:8]] { t.check(str_find(text, part) < 0, f"nothing secret in: {text}") }
+}
+t.finish()

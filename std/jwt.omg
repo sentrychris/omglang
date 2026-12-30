@@ -1,0 +1,305 @@
+;;;omg
+
+# std/jwt.omg: signed tokens, as "log in with ..." gives them (JSON Web Tokens, RFC 7519).
+#
+#     import "std/jwt" as jwt
+#     import "std/keys" as keys
+#
+#     alloc mine := keys.create("p256")
+#     alloc token := jwt.sign({sub: "ada", aud: "shop"}, mine, {lasts_ms: 3600000})
+#     alloc claims := jwt.check(token, mine.public(), {algorithms: ["ES256"], audience: "shop"})
+#     claims.sub                                 # "ada"
+#
+# A token is a text that says something (its claims, a dict) and is signed. Everybody can read it, and nobody can change
+# it. So nothing secret belongs in it, and whoever has it can use it until it is too old.
+#
+# | Name | What signs it | The key |
+# | --- | --- | --- |
+# | `"ES256"`, `"ES384"`, `"ES512"` | ECDSA on P-256, P-384 and P-521 | a key of `std/keys` |
+# | `"RS256"`, `"RS384"`, `"RS512"` | RSA with PKCS #1, which most of the large services take | a key of `std/keys` |
+# | `"PS256"`, `"PS384"`, `"PS512"` | RSA with PSS | a key of `std/keys` |
+# | `"EdDSA"`, `"Ed25519"` | Ed25519: the name that most know, and the one that RFC 9864 has put in its place | a key of `std/keys` |
+# | `"HS256"`, `"HS384"`, `"HS512"` | HMAC, where the same service makes and checks the tokens | bytes or a text that both sides know |
+#
+# A service that others log in with gives out its public keys in a document, and changes them now and then. So ask for the
+# document again when a token names a key that is not in it, but not each time, or whoever sends tokens with names that he made
+# up lets you ask all day:
+#
+#     import "std/fetch" as fetch
+#
+#     alloc seen := {keys: none, at: 0}
+#     proc their_keys(again) {
+#         if seen.keys == none or again and time_ms() - seen.at > 300000 {
+#             seen.keys := keys.KeySet(fetch.get("https://accounts.example.com/jwks.json").text())
+#             seen.at := time_ms()
+#         }
+#         return seen.keys
+#     }
+#     proc who_is_it(token) {
+#         alloc options := {algorithms: ["RS256"], audience: "my-app", issuer: "https://accounts.example.com"}
+#         try {
+#             return jwt.check(token, their_keys(false), options)
+#         } except _: TokenError.UnknownKey { return jwt.check(token, their_keys(true), options) }
+#     }
+#
+# What is wrong with a token is an error whose kind says what a program can do about it. More of them can come, so catch
+# `TokenError` for all others.
+#
+# | Kind | When |
+# | --- | --- |
+# | `TokenError.Broken` | it is no token |
+# | `TokenError.Algorithm` | it is signed in a way that was not allowed, or that does not fit the key |
+# | `TokenError.UnknownKey` | the `KeySet` has no key with the name in the token, or the token names none |
+# | `TokenError.Signature` | it was not signed with this key, or it was changed |
+# | `TokenError.Expired` | it is too old |
+# | `TokenError.NotYet` | it is for later |
+# | `TokenError.Audience`, `TokenError.Issuer` | it is for somebody else, or from somebody else |
+# | `TokenError.Missing` | it does not say until when it is good |
+#
+# Nobody outside of this project has reviewed this yet.
+
+import "bytes.omg" as bytes
+import "crypto.omg" as crypto
+import "json.omg" as json
+import "keys.omg" as keys
+
+# name -> [the kind of key, the options for signing with it]
+alloc _WAYS := {
+    HS256: ["hmac", {hash: "sha256"}], HS384: ["hmac", {hash: "sha384"}], HS512: ["hmac", {hash: "sha512"}],
+    RS256: ["rsa", {padding: "pkcs1", hash: "sha256"}], RS384: ["rsa", {padding: "pkcs1", hash: "sha384"}], RS512: ["rsa", {padding: "pkcs1", hash: "sha512"}],
+    PS256: ["rsa", {padding: "pss", hash: "sha256"}], PS384: ["rsa", {padding: "pss", hash: "sha384"}], PS512: ["rsa", {padding: "pss", hash: "sha512"}],
+    ES256: ["p256", {form: "plain", hash: "sha256"}], ES384: ["p384", {form: "plain", hash: "sha384"}], ES512: ["p521", {form: "plain", hash: "sha512"}],
+    EdDSA: ["ed25519", {}], Ed25519: ["ed25519", {}]
+}
+alloc _USUAL := {p256: "ES256", p384: "ES384", p521: "ES512", ed25519: "EdDSA"}
+alloc _LEAST := {HS256: 32, HS384: 48, HS512: 64}
+
+# The last second of the year 9999. What is larger is in milliseconds, by mistake.
+alloc _END := 253402300799
+alloc _LONGEST := 1000000
+
+proc _options(given: Dict, usual: Dict, caller: String): Dict {
+    for name in given { if not has_key(usual, name) { raise("ValueError", f"jwt.{caller}: there is no option '{name}', only {list_join(dict_keys(usual), ", ")}") } }
+    return {**usual, **given}
+}
+
+proc _way(name, caller: String): List {
+    if type_of(name) != 4 or not has_key(_WAYS, name) { raise("ValueError", f"jwt.{caller}: there is no algorithm '{name}', only {list_join(dict_keys(_WAYS), ", ")}") }
+    return _WAYS[name]
+}
+
+# The bytes of a secret for HMAC.
+proc _secret(key: List | String, caller: String): Bytes {
+    if length(key) == 0 { raise("ValueError", f"jwt.{caller}: the secret is empty") }
+    alloc b := to_bytes(key)
+    # The text of a public key is known to everybody. Whoever takes it as a secret believes everybody.
+    if bytes_find(b, to_bytes("-----BEGIN ")) >= 0 {
+        raise("ValueError", f"jwt.{caller}: this is a key in PEM, and no secret for HMAC: keys.read_public or keys.read_secret makes a key of it")
+    }
+    return b
+}
+
+proc _is_number(v): Bool { return type_of(v) == 2 or type_of(v) == 3 }
+
+# --- making ---------------------------------------------------------------------------
+
+# A token that says `claims`, signed with `key`: a `SecretKey`, or for HMAC bytes or a text of at least 32 bytes.
+#
+# | Option | What it is |
+# | --- | --- |
+# | `lasts_ms` | how long it is good, from now on: it gets the claims `iat` and `exp`. Else `exp` has to be in the claims, **in seconds** since 1970 |
+# | `algorithm` | one of the names above. Only an RSA key needs it; the usual ones are `"HS256"`, `"ES256"` and its relatives, and `"EdDSA"` |
+# | `id` | the name of the key (`kid`), by which the other side finds it. As usual the `id` of the key |
+# | `forever` | `true` for a token without an end |
+# | `now_ms` | the time to take in place of `time_ms()`, for tests |
+#
+#     alloc secret := random_bytes(32)
+#     alloc token := jwt.sign({sub: "ada"}, secret, {lasts_ms: 60000})
+#     jwt.check(token, secret, {algorithms: ["HS256"]}).sub  # "ada"
+#     jwt.sign({sub: "ada"}, secret)             # ValueError
+#     jwt.sign({sub: "ada"}, "too short", {lasts_ms: 60000})  # ValueError
+proc sign(claims: Dict, key: keys.SecretKey | List | String, options: Dict := {}): String {
+    alloc o := _options(options, {lasts_ms: none, algorithm: none, id: none, forever: false, now_ms: none}, "sign")
+    alloc own := type_of(key) == 6
+    alloc name := o.algorithm
+    if name == none {
+        name := own ? _USUAL[key.kind] ?? none : "HS256"
+        if name == none { raise("ValueError", own and key.kind == "rsa" ? "jwt.sign: an RSA key signs in several ways: say {algorithm: \"RS256\"}, as most services want it, or \"PS256\"" : "jwt.sign: this key signs nothing") }
+    }
+    alloc [kind, way] := _way(name, "sign")
+    if kind != (own ? key.kind : "hmac") { raise("ValueError", f"jwt.sign: {name} does not fit this key") }
+    if own and not _fits(key, name) { raise("ValueError", f"jwt.sign: this key is for {key.algorithm} only") }
+
+    alloc said := {**claims}
+    if o.lasts_ms != none {
+        if has_key(said, "exp") { raise("ValueError", "jwt.sign: exp in the claims and lasts_ms both say when it ends") }
+        if not _is_number(o.lasts_ms) or o.lasts_ms <= 0 { raise("ValueError", "jwt.sign: lasts_ms is a number of milliseconds above 0") }
+        alloc now: Int := o.now_ms ?? time_ms()
+        said.iat := now // 1000
+        said.exp := (now + int(o.lasts_ms) + 999) // 1000
+    }
+    for each in ["exp", "nbf", "iat"] {
+        if has_key(said, each) {
+            alloc v := said[each]
+            if not _is_number(v) or v < 0 or v > _END { raise("ValueError", f"jwt.sign: {each} is a number of seconds since 1970, and not of milliseconds") }
+        }
+    }
+    if not has_key(said, "exp") and not o.forever { raise("ValueError", "jwt.sign: when does it end? Say {lasts_ms: 3600000} for an hour, or {forever: true}") }
+
+    alloc head := {alg: name, typ: "JWT"}
+    alloc id := o.id ?? (own ? key.id : "")
+    if id != "" { head.kid := id }
+    alloc text := _code(json.stringify(head)) + "." + _code(json.stringify(said))
+    if own { return text + "." + _code(key.sign(text, way)) }
+    alloc secret := _secret(key, "sign")
+    if length(secret) < _LEAST[name] { raise("ValueError", f"jwt.sign: a secret for {name} has {_LEAST[name]} bytes or more, not {length(secret)}: random_bytes({_LEAST[name]}) makes one") }
+    return text + "." + _code(crypto.hmac(way.hash, secret, text))
+}
+
+proc _code(b: List | String): String { return bytes.base64_encode(b, {url: true}) }
+
+# Does the JWK that the key is from allow this algorithm?
+proc _fits(key, name: String): Bool {
+    return key.algorithm in ["", name] or key.kind == "ed25519" and key.algorithm in ["EdDSA", "Ed25519"]
+}
+
+# --- checking -------------------------------------------------------------------------
+
+proc _broken(why: String) { raise("TokenError.Broken", f"jwt: {why}") }
+
+# One of the first two parts of a token: a dict in JSON.
+proc _part(text: String, what: String): Dict {
+    alloc out := none
+    try { out := json.parse(bytes_to_string(to_bytes(bytes.base64_decode(text, {url: true})))) } except _: ValueError { }
+    if type_of(out) != 6 { _broken(f"the {what} of this token is damaged") }
+    return out
+}
+
+proc _parts(token: String): [String] {
+    if length(token) > _LONGEST { _broken(f"a token has at most {_LONGEST} letters") }
+    alloc first := str_find(token, ".")
+    alloc second := first < 0 ? -1 : str_find(token, ".", first + 1)
+    if second < 0 or str_find(token, ".", second + 1) >= 0 { _broken("a token has three parts with a dot between them") }
+    return [token[:first], token[first + 1:second], token[second + 1:]]
+}
+
+# The claims of `token`, after everything about it was looked at. If one thing is not right, it is a `TokenError`.
+#
+# `key` is the `PublicKey` of whoever signed it, a `KeySet` in which the token names one, or for HMAC the secret, as bytes or a text. A
+# secret of fewer than 32 bytes is taken here, as some services give out such ones.
+#
+# | Option | What it is |
+# | --- | --- |
+# | `algorithms` | a list of the names above that are allowed. **It has to be there**: the token only says which of them it is |
+# | `audience` | who you are, a text or a list of them. A token that says for whom it is (`aud`) needs it, and is refused when nobody in it is you |
+# | `issuer` | who may have made it (`iss`), a text or a list |
+# | `leeway_ms` | how wrong clocks may be, a minute as usual |
+# | `forever` | `true` takes a token that does not say until when it is good |
+# | `now_ms` | the time to take in place of `time_ms()`, for tests |
+#
+#     alloc secret := random_bytes(32)
+#     alloc token := jwt.sign({sub: "ada", aud: ["shop", "forum"], iss: "home"}, secret, {lasts_ms: 60000})
+#     jwt.check(token, secret, {algorithms: ["HS256"], audience: "forum", issuer: "home"}).sub  # "ada"
+#     jwt.check(token, secret, {algorithms: ["HS256"], audience: "bank"})  # TokenError.Audience
+#     jwt.check(token, random_bytes(32), {algorithms: ["HS256"], audience: "shop"})  # TokenError.Signature
+#     jwt.check(token, secret, {algorithms: ["HS256"], audience: "shop", now_ms: time_ms() + 3600000})  # TokenError.Expired
+proc check(token: String, key: keys.PublicKey | keys.KeySet | List | String, options: Dict): Dict {
+    alloc o := _options(options, {algorithms: none, audience: none, issuer: none, leeway_ms: 60000, forever: false, now_ms: none}, "check")
+    if type_of(o.algorithms) != 5 or length(o.algorithms) == 0 { raise("ValueError", "jwt.check: say which algorithms may sign a token, such as {algorithms: [\"RS256\"]}") }
+    alloc many := key is keys.KeySet
+    alloc kind := many ? "" : type_of(key) == 6 ? key.kind : "hmac"
+    alloc fits := false
+    for name in o.algorithms {
+        alloc wants := _way(name, "check")[0]
+        if many ? wants != "hmac" : wants == kind { fits := true }
+    }
+    if not fits { raise("ValueError", f"jwt.check: none of these algorithms fits {many ? "a KeySet" : kind == "hmac" ? "a secret for HMAC" : f"a key of the kind {kind}"}") }
+    alloc secret := kind == "hmac" ? _secret(key, "check") : none
+
+    alloc parts := _parts(token)
+    alloc head := _part(parts[0], "head")
+    alloc name := head["alg"] ?? none
+    if type_of(name) != 4 or not (name in o.algorithms) { raise("TokenError.Algorithm", "jwt: this token is signed in a way that is not allowed") }
+    if has_key(head, "crit") { _broken("this token asks for something that is not known here (crit)") }
+    alloc [wants, way] := _WAYS[name]
+    if many {
+        alloc id := head["kid"] ?? ""
+        if type_of(id) != 4 or id == "" { raise("TokenError.UnknownKey", "jwt: this token does not say which key has signed it") }
+        alloc found := key.find(id)
+        if found == none { raise("TokenError.UnknownKey", "jwt: this token names a key that is not among those known") }
+        key := found
+        kind := key.kind
+    }
+    if wants != kind or kind != "hmac" and not _fits(key, name) { raise("TokenError.Algorithm", "jwt: the algorithm of this token does not fit the key") }
+
+    alloc signature := none
+    try { signature := to_bytes(bytes.base64_decode(parts[2], {url: true})) } except _: ValueError { _broken("the signature of this token is damaged") }
+    alloc text := parts[0] + "." + parts[1]
+    alloc good := false
+    try {
+        good := kind == "hmac" ? crypto.constant_time_eq(crypto.hmac(way.hash, secret, text), signature) : key.verify(text, signature, way)
+    } except _: ValueError {
+        # Such as an RSA key that is for PSS only.
+        raise("TokenError.Algorithm", "jwt: the algorithm of this token does not fit the key")
+    }
+    if not good { raise("TokenError.Signature", "jwt: this token was not signed with this key, or it was changed") }
+
+    # From here on somebody whom we know has said all of it.
+    alloc claims := _part(parts[1], "middle")
+    alloc now := (o.now_ms ?? time_ms()) / 1000
+    alloc leeway := o.leeway_ms / 1000
+    alloc end := _moment(claims, "exp")
+    if end == none {
+        if not o.forever { raise("TokenError.Missing", "jwt: this token does not say until when it is good (exp)") }
+    } elif now >= end + leeway { raise("TokenError.Expired", "jwt: this token is too old") }
+    alloc begin := _moment(claims, "nbf")
+    if begin != none and now < begin - leeway { raise("TokenError.NotYet", "jwt: this token is for later") }
+    alloc to := _names(claims, "aud")
+    if o.audience == none {
+        if length(to) > 0 { raise("TokenError.Audience", "jwt: this token says for whom it is (aud), and the option audience does not say who you are") }
+    } elif not _meet(_given(o.audience, "audience"), to) { raise("TokenError.Audience", "jwt: this token is for somebody else") }
+    if o.issuer != none and not _meet(_given(o.issuer, "issuer"), type_of(claims["iss"] ?? none) == 4 ? [claims.iss] : []) {
+        raise("TokenError.Issuer", "jwt: this token is from somebody else")
+    }
+    return claims
+}
+
+# A time in the claims, in seconds, or `none` if it is not there.
+proc _moment(claims: Dict, name: String) {
+    if not has_key(claims, name) { return none }
+    alloc v := claims[name]
+    if not _is_number(v) or v < 0 or v > _END { _broken(f"{name} in this token is no time in seconds") }
+    return v
+}
+
+# For whom it is: a text or a list of them.
+proc _names(claims: Dict, name: String): List {
+    if not has_key(claims, name) { return [] }
+    alloc v := claims[name]
+    alloc all := type_of(v) == 5 ? v : [v]
+    for one in all { if type_of(one) != 4 { _broken(f"{name} in this token is no name") } }
+    return length(all) == 0 ? [""] : all
+}
+
+proc _given(v, name: String): [String] {
+    alloc all := type_of(v) == 5 ? v : [v]
+    if length(all) == 0 { raise("ValueError", f"jwt.check: the option {name} is an empty list") }
+    for one in all { if type_of(one) != 4 or one == "" { raise("ValueError", f"jwt.check: the option {name} is a text or a list of them") } }
+    return all
+}
+
+proc _meet(ours: [String], theirs: List): Bool {
+    for one in ours { if one in theirs { return true } }
+    return false
+}
+
+# What a token says, `[head, claims]`, **without looking whether it is true**: to find out who has made it, and so which key it
+# needs. Anybody can write anything into one, so decide nothing else by it.
+#
+#     alloc token := jwt.sign({iss: "home"}, random_bytes(32), {forever: true, id: "7"})
+#     jwt.unchecked(token)[0].kid                # "7"
+#     jwt.unchecked("Ada")                       # TokenError.Broken
+proc unchecked(token: String): [Dict] {
+    alloc parts := _parts(token)
+    return [_part(parts[0], "head"), _part(parts[1], "middle")]
+}

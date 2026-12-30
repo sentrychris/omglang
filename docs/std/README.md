@@ -69,6 +69,7 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/ini`](ini.md) | Settings in lines with `name = value` below `[section]`, as many programs have them. |
 | [`std/crypto`](crypto.md) | Secrets kept, checksums, and proof that a message is from somebody who knows a key. |
 | [`std/keys`](keys.md) | Keys in two halves: sign with the secret one, and everybody who has the public one can check it. |
+| [`std/jwt`](jwt.md) | Signed tokens, as "log in with ..." gives them (JSON Web Tokens, RFC 7519). |
 | [`std/html`](html.md) | HTML, read as a browser reads it. |
 | [`std/template`](template.md) | Texts with places to fill in, for web pages, mails and configuration files. |
 

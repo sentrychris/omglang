@@ -562,6 +562,14 @@ Keys in two halves: sign with the secret one, and everybody who has the public o
 - [`keys.KeySet(document: String | Dict)`](keys.md#keyset): The public keys that a service gives out in a document (JWKS, RFC 7517), a dict or its JSON.
 - [`find(id: String): PublicKey?`](keys.md#keysetfind): The key with this `id`, or `none`.
 
+## std/jwt
+
+Signed tokens, as "log in with ..." gives them (JSON Web Tokens, RFC 7519). [More](jwt.md)
+
+- [`jwt.sign(claims: Dict, key: keys.SecretKey | List | String, options: Dict := {}): String`](jwt.md#sign): A token that says `claims`, signed with `key`: a `SecretKey`, or for HMAC bytes or a text of at least 32 bytes.
+- [`jwt.check(token: String, key: keys.PublicKey | keys.KeySet | List | String, options: Dict): Dict`](jwt.md#check): The claims of `token`, after everything about it was looked at.
+- [`jwt.unchecked(token: String): [Dict]`](jwt.md#unchecked): What a token says, `[head, claims]`, **without looking whether it is true**: to find out who has made it, and so which key it needs.
+
 ## std/html
 
 HTML, read as a browser reads it. [More](html.md)
