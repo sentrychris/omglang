@@ -204,14 +204,13 @@ in_windows() {
     assert_eq "$shell: the new one works" "Hello, World!" "$("$to/bin/omg.exe" "$to/examples/hello_world.omg" | tr -d '\r')"
     # A terminal that stands in a folder holds it, and a file that the person has put there
     # is in the way of one that is new. Both times all is as it was.
-    in_there() { LC_ALL=C ls "$to" | tr '\n' ' ' | sed 's/ $//'; "$to/bin/omg.exe" "$to/examples/hello_world.omg" | tr -d '\r'; }
+    in_there() { LC_ALL=C ls "$to" | tr '\n' ' '; "$to/bin/omg.exe" "$to/examples/hello_world.omg" | tr -d '\r'; }
     (cd "$to/examples" && exec "$to/bin/omg.exe" -e 'sleep_ms(600000)') &
     busy=$!
     sleep 1
     out=$(in_run -From "$IN_W/release-9.2.0" -NoPath)
     assert_contains "$shell: an update is refused while something holds a folder" "is in use. Close it" "$out"
-    assert_eq "$shell: the version before is still there" "LICENSE bin examples installed-by-script
-Hello, World!" "$(in_there)"
+    assert_eq "$shell: the version before is still there" "LICENSE bin examples installed-by-script Hello, World!" "$(in_there)"
     out=$(in_run -Uninstall)
     assert_contains "$shell: nor does it go then" "is in use. Close it" "$out"
     assert_contains "$shell: and works on" "Hello, World!" "$(in_there)"
@@ -220,8 +219,7 @@ Hello, World!" "$(in_there)"
     echo mine > "$to/NEWS.md"
     out=$(in_run -From "$IN_W/release-9.3.0" -NoPath)
     assert_contains "$shell: an update is refused when a file is in its way" "The new version cannot take its place" "$out"
-    assert_eq "$shell: that file and the version before are still there" "LICENSE NEWS.md bin examples installed-by-script
-Hello, World! mine" "$(in_there) $(cat "$to/NEWS.md")"
+    assert_eq "$shell: that file and the version before are still there" "LICENSE NEWS.md bin examples installed-by-script Hello, World! mine" "$(in_there) $(cat "$to/NEWS.md")"
     rm "$to/NEWS.md"
     out=$(in_run -Uninstall)
     assert_contains "$shell: it takes all away" "omg is gone." "$out"
