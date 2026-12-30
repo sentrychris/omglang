@@ -55,51 +55,6 @@ proc f(a, b := [], c := length(b)) {
 emit [f(1), f(2), f(3, [0])]    # [[[1], 0], [[2], 0], [[0, 3], 1]]
 ```
 
-**[procs.names]** `name: e` in a call gives the parameter `name` the value of `e`. Such arguments stand behind those without a name, in any order. The values of all arguments are worked out in the order in which they stand, after them the default values of parameters that got none. It works for whatever can be called: a proc, a method, a class with the parameters of its `init`, `super.m(...)`, `x |> f(b: e)`.
-
-```omg
-;;;omg
-proc size(width, height := width * 2, name := "none") { return f"{name} {width} {height}" }
-emit size(1, name: "a")         # a 1 2
-alloc seen := []
-proc note(x) { append(seen, x) return x }
-emit size(height: note(5), width: note(4))      # none 4 5
-emit seen                       # [5, 4]
-alloc f := size
-emit f(name: "b", width: 3)     # b 3 6
-class Point { proc init(x, y := 0) { self.x := x self.y := y } }
-emit Point(y: 1, x: 2).x        # 2
-```
-
-**[procs.names-wrong]** A name that no parameter has, a parameter that gets two values, and one without a default value that gets none are errors: a SyntaxError where a wrong number of arguments [is one](#6-procs), otherwise a TypeError. The same name twice in one call, a name that begins with `_`, and an argument without a name behind one that has a name are a SyntaxError everywhere.
-
-```omg
-;;;omg
-proc size(width, height := 1) { return [width, height] }
-emit size(1, heigth: 2)         # SyntaxError
-```
-
-```omg
-;;;omg
-proc size(width, height := 1) { return [width, height] }
-alloc f := size
-emit f(1, width: 2)             # TypeError
-```
-
-```omg
-;;;omg
-proc size(width, _height := 1) { return width }
-emit size(1, _height: 2)        # SyntaxError
-```
-
-**[procs.names-builtin]** The parameters of a built-in function have no names. `length(x: "a")` is a SyntaxError; through a variable it is a TypeError.
-
-```omg
-;;;omg
-alloc f := length
-emit f(x: "a")                  # TypeError
-```
-
 **[procs.result]** `return e` ends the call with the value of `e`. `return` alone and the end of the block give `none`.
 
 ```omg
@@ -147,7 +102,7 @@ proc some(n) {
     if n == 1 { return }
     yield "b"
 }
-emit [[*some(1)], [*some(2)]]           # [[a], [a, b]]
+emit [[*some(1)], [*some(2)]]           # [["a"], ["a", "b"]]
 ```
 
 ```omg
@@ -161,7 +116,7 @@ proc both() { yield 1 return 2 }        # SyntaxError
 ;;;omg
 proc one() { yield 1 }
 alloc g := one()
-emit [g.next(), g.next("over"), g.next("over")]         # [1, over, over]
+emit [g.next(), g.next("over"), g.next("over")]         # [1, "over", "over"]
 proc bad() { yield 1 raise("ValueError", "no") }
 alloc b := bad()
 b.next()

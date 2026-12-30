@@ -44,6 +44,7 @@ Take Five: 5.4
 | `` `Hi ${name}` `` | `f"Hi {name}"` |
 | `'text'` | `"text"` |
 | `console.log(x)` | `emit x` |
+| `console.error(x)` | `cli.warn(text)`, of `std/cli` |
 | `null`, `undefined` | `none` |
 | `const [a, b] = pair` | `alloc [a, b] := pair` |
 | `[...a, ...b]`, `{...a, x: 1}` | `[*a, *b]`, `{**a, x: 1}` |
@@ -104,8 +105,6 @@ emit [3, 20, 100] == [100, 20, 3]       # false
   not `undefined`, and `xs[9]` in a short list is an IndexError. `o.nam ?? "nobody"` and
   `xs[9] ?? 0` take the other value then; only the last step may be missing, as if it were
   `o?.nam`.
-- In place of a last parameter with options there are arguments with names: `resize(photo, sharp: false)` for
-  `proc resize(photo, width := 800, sharp := true)`. A misspelt one is an error.
 - **`==` compares what is inside**, for lists and dicts too, and never turns a text into a
   number: `1 == "1"` is false.
 - `and` and `or` give `true` or `false`, not one of the values. For a default there is `??`.
@@ -122,7 +121,7 @@ emit [3, 20, 100] == [100, 20, 3]       # false
   has nothing of it.
 - A misspelt name is an error before the program begins. `omg --check` finds wrong calls and
   fields that are not there in the whole program, and types may be written where you want them.
-- One program is everything: `--fmt` is what gofmt is for Go, `--test` a test runner, `--profile` a
+- One program is everything: `--fmt` is prettier, `--test` a test runner, `--profile` a
   profiler, [`omg-pkg`](../13-packages.md) is npm.
 - `omg --emit-js program.omg program.js` turns your program into JavaScript when you need it in
   a page.

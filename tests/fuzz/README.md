@@ -24,7 +24,12 @@ bin/omg --build tests/fuzz/fuzz.omg /tmp/fuzz
 # damaged programs, for ten minutes
 /tmp/fuzz syntax tests/conformance/*.omg std/*.omg tools/*/*.omg \
     --seed $RANDOM$RANDOM --count 1000000 --seconds 600
+# all of these kinds in turn for eight hours, and counted for each omg: before a release
+tests/fuzz/long.sh 480
 ```
+
+`long.sh` keeps count in `/tmp/omg-fuzz-long`, over as many runs as you like, and two of
+them can go on at once. One core does about 4,000 programs in an hour.
 
 Run it from the repository's root. `/tmp/fuzz` on its own lists the
 options. To use more cores, start it several times with different `--seed`
@@ -68,7 +73,8 @@ code makes there may be made twice. The other ways show it.
 Then:
 In three programs of ten the classes come from two files, one with the parents and one with
 procs that make a class from a parent they get, imported in either order: whichever comes first
-is compiled before anybody has read the other.
+is compiled before anybody has read the other. Most of the others have interfaces, which stand in types
+and behind `is`, also while fields are taken away.
 
 - the text parses to the same tree again;
 - `omg --check` has nothing to say about it;
@@ -82,9 +88,8 @@ is compiled before anybody has read the other.
 
 What the language is about to get is written only if you ask for it with
 `--with`, so that programs for the present toolchain stay what they are:
-`operators` (classes whose objects can be added, compared, indexed, shown, ADR 80), `generators`
-(ADR 84), `keys` (`{[a]: 1}`) and `names` (`f(1, width: 3)`, ADR 86).
-The reference knows them from the text of the decisions. Whoever finishes something
+`operators` (classes whose objects can be added, compared, indexed, shown, ADR 80).
+The reference knows it from the text of the decision. Whoever finishes something
 of the kind takes its name out of `gn_with` in `generate.omg`.
 
 `reference.omg` is a small interpreter that walks the syntax tree. The

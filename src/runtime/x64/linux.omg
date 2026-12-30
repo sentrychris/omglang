@@ -108,6 +108,9 @@ alloc SYS_READLINKAT := 267
 alloc SYS_FCHMODAT := 268
 alloc SYS_PPOLL := 271
 alloc SYS_UTIMENSAT := 280
+alloc SYS_EPOLL_CTL := 233
+alloc SYS_EPOLL_PWAIT := 281
+alloc SYS_EPOLL_CREATE1 := 291
 alloc SYS_ACCEPT4 := 288
 alloc SYS_SIGNALFD4 := 289
 alloc SYS_DUP3 := 292
@@ -117,6 +120,7 @@ alloc SYS_SECCOMP := 317
 alloc SYS_GETRANDOM := 318
 alloc SYS_MEMFD_CREATE := 319
 alloc SYS_EXECVEAT := 322
+alloc SYS_PIDFD_OPEN := 434
 alloc SYS_FCHMODAT2 := 452
 
 alloc EPERM := 1
@@ -174,6 +178,7 @@ alloc EDQUOT := 122
 alloc E_NO_HOST := 1000        # ours: a host name that has no address
 alloc E_NO_ANSWER := 1001      # ours: no name server answered
 
+alloc SIGPIPE := 13
 alloc SIGCONT := 18
 # What wait4 and waitid are asked, and what they say.
 alloc WAIT_EVERYTHING := 10    # WUNTRACED | WCONTINUED
@@ -185,6 +190,7 @@ alloc CHILD_PID := 16
 alloc CHILD_STATUS := 24
 
 alloc F_GETFD := 1
+alloc F_SETFD := 2
 alloc F_GETFL := 3
 alloc F_DUPFD_CLOEXEC := 1030
 
@@ -297,6 +303,7 @@ proc os_write_all(fd, p, n) {
         alloc r := os_sys3(SYS_WRITE, fd, p, n)
         if r < 0 {
             if r != 0 - EINTR {
+                if fd == 1 and r == 0 - EPIPE { os_out_unread() }
                 return r
             }
         } else {
@@ -305,6 +312,17 @@ proc os_write_all(fd, p, n) {
         }
     }
     return 0
+}
+
+# Nobody reads the output any longer, as in `prog | head -1`, and the signal
+# that ends a program then did not: who started it has it ignored, as
+# systemd does for services. A program that would write for ever must end all the
+# same, unless it was the one that asked for that.
+proc os_out_unread() {
+    if os_sig_how != 0 and __peek8(os_sig_how + SIG_KINDS * 2 + SIGPIPE) != 0 { return 0 }
+    os_sig_action(SIGPIPE, SIG_USUAL)
+    os_sig_block(1, 1 << (SIGPIPE - 1))
+    return os_sys2(SYS_KILL, os_sys1(SYS_GETPID, 0), SIGPIPE)
 }
 
 # Whether an error says that there is no room: a full disk, or as much
@@ -329,7 +347,7 @@ proc os_alloc(size) {
     # The program itself may have what is missing: blocks that it keeps.
     if os_failed(p) and rt_spare_empty() { p := os_pages(size) }
     if os_failed(p) {
-        rt_out_of_memory()
+        os_die("out of memory\n")
     }
     return p
 }
@@ -674,6 +692,7 @@ proc os_own_stream(which, kind) {
 }
 
 proc os_close(fd) {
+    if fd < os_known_room and fd >= 0 { os_known_over(fd) }
     return os_sys1(SYS_CLOSE, fd)
 }
 
@@ -1007,10 +1026,15 @@ proc os_list_dir(at, path, list) {
 proc os_mkdir(at, cpath) {
     alloc r := os_sys3(SYS_MKDIRAT, at, cpath, 511)
     if r == 0 - EEXIST {
-        alloc mode := os_mode(at, cpath)
-        if mode >= 0 and (mode & 61440) == 16384 {
+        alloc buf := rt_alloc(160)
+        alloc seen := os_statat(at, cpath, buf)
+        alloc mode := __peek32(buf + ST_MODE)
+        rt_free(buf, 160)
+        if seen == 0 and (mode & 61440) == 16384 {
             return 0
         }
+        # Who gave up its rights on macOS hears that the name is taken, and may not look by what.
+        if seen == 0 - EPERM { return seen }
     }
     return r
 }
@@ -1129,12 +1153,74 @@ proc os_clock_us() {
 }
 
 # Nanoseconds of a clock of the system. 63 bits are enough up to 2262.
+alloc os_clock_words := 0      # what os_clock_find() left: the arguments of a call of C, and
+alloc os_clock_fn := 0         # clock_gettime() of the system's library, 0: there is none
+
 proc os_clock_ns(which) {
-    alloc ts := rt_alloc(16)
-    os_sys2(SYS_CLOCK_GETTIME, which, ts)
-    alloc ns := __peek64(ts) * 1000000000 + __peek64(ts + 8)
-    rt_free(ts, 16)
-    return ns
+    if os_clock_words == 0 { os_clock_find() }
+    alloc ts := os_clock_words + 144
+    alloc words := os_clock_words
+    if os_clock_fn != 0 {
+        __poke64(words + 48, which)
+        __poke64(words + 56, ts)
+        __ffi_call(os_clock_fn, words, words + 96, 0)
+    } else {
+        os_sys2(SYS_CLOCK_GETTIME, which, ts)
+    }
+    return __peek64(ts) * 1000000000 + __peek64(ts + 8)
+}
+
+# Linux puts a small library into the memory of every program, the vDSO, which reads
+# the clock without a call of the system: that is three to six times as fast. Its
+# place stands behind the environment, with what else the kernel says of itself.
+proc os_clock_find() {
+    os_clock_words := os_alloc(160)
+    __memset(os_clock_words, 0, 160)
+    if OS_MAC or os_envp == 0 { return 0 }
+    alloc p := os_envp
+    loop __peek64(p) != 0 { p := p + 8 }
+    p := p + 8
+    loop __peek64(p) != 33 {                     # AT_SYSINFO_EHDR
+        if __peek64(p) == 0 { return 0 }
+        p := p + 16
+    }
+    alloc file := __peek64(p + 8)
+    if file == 0 { return 0 }
+    # The headers of an ELF file: how far it lies from the addresses in it, and
+    # where it says what it has.
+    alloc off := 0
+    alloc has := 0
+    alloc head := file + __peek64(file + 32)
+    alloc i := 0
+    loop i < __peek16(file + 56) {
+        alloc kind := __peek32(head + i * 56)
+        if kind == 1 { off := file + __peek64(head + i * 56 + 8) - __peek64(head + i * 56 + 16) }
+        if kind == 2 { has := file + __peek64(head + i * 56 + 8) }
+        i := i + 1
+    }
+    alloc names := 0
+    alloc symbols := 0
+    alloc hash := 0
+    loop has != 0 and __peek64(has) != 0 {
+        if __peek64(has) == 4 { hash := off + __peek64(has + 8) }
+        if __peek64(has) == 5 { names := off + __peek64(has + 8) }
+        if __peek64(has) == 6 { symbols := off + __peek64(has + 8) }
+        has := has + 16
+    }
+    # How many there are only a table of hashes says, which newer ones have in another
+    # form. But the names begin where the symbols end.
+    alloc n := hash != 0 ? __peek32(hash + 4) : (names - symbols) // 24
+    if names == 0 or symbols == 0 or n < 1 or n > 1000 { return 0 }
+    loop n > 0 {
+        n := n - 1
+        # "__vdso_clock_gettime", and "__kernel_clock_gettime" on ARM
+        alloc name := names + __peek32(symbols + n * 24) + (OS_ARM64 ? 9 : 7)
+        alloc right := __peek64(name) == 0x65675F6B636F6C63 and __peek32(name + 8) == 0x6D697474 and __peek16(name + 12) == 101
+        if right and __peek16(symbols + n * 24 + 6) != 0 {
+            os_clock_fn := off + __peek64(symbols + n * 24 + 8)
+        }
+    }
+    return 0
 }
 
 # How the system steers its clock: the struct timex at p (see
@@ -1226,6 +1312,8 @@ proc os_exec_image(p, n, name) {
 # Replace this process with the program argv[0], looked for along PATH
 # when it is not a path itself. Returns only on failure, with the
 # negative errno.
+alloc os_exec_room := 0         # memory for that from who made the child, or 0 (os_quick_begin)
+
 proc os_execvp(argv, envp) {
     alloc file := __peek64(argv)
     alloc flen := os_cstr_len(file)
@@ -1242,7 +1330,7 @@ proc os_execvp(argv, envp) {
         path := "/usr/local/bin:/usr/bin:/bin" + S_DATA
     }
     alloc result := 0 - ENOENT
-    alloc buf := rt_alloc(4096 + flen + 2)
+    alloc buf := os_exec_room != 0 ? os_exec_room : rt_alloc(4096 + flen + 2)
     loop true {
         alloc n := 0
         loop __peek8(path + n) != 0 and __peek8(path + n) != 58 {
@@ -1267,6 +1355,41 @@ proc os_execvp(argv, envp) {
     return result
 }
 
+# A child that only becomes another program does not need a copy of our memory, which takes
+# the longer the more there is of it: 40 ms for a gigabyte. So it borrows ours, and its parent stands still
+# until it is that program or has ended (vfork). It is made by
+#
+#     __syscall(SYS_CLONE, 16657, 0, 0, 0, 0, 0)      # CLONE_VM, CLONE_VFORK, SIGCHLD
+#
+# in the very proc that goes on in both, since the child goes on on our stack: were it a proc of
+# its own, the child would come back from it, and write over the place that we have to go back to.
+#
+# What the child stores is stored for us too. It must not change what we know of our files,
+# keeps no memory, and runs none of our signal handlers: all signals wait from os_quick_begin on until it has
+# put them away (os_quick_child).
+alloc os_quick_mask := 0
+alloc os_quick_envp := 0
+
+proc os_quick_begin(argv) {
+    os_exec_room := rt_alloc(os_cstr_len(__peek64(argv)) + 4098)
+    os_quick_envp := os_envp
+    os_quick_mask := os_sig_block(2, -1)
+    return 0
+}
+
+proc os_quick_child() {
+    os_sig_release(0)
+    return os_sig_block(2, os_quick_mask & (-1 ^ os_sig_mask))
+}
+
+proc os_quick_over(argv) {
+    os_sig_block(2, os_quick_mask)
+    os_envp := os_quick_envp
+    rt_free(os_exec_room, os_cstr_len(__peek64(argv)) + 4098)
+    os_exec_room := 0
+    return 0
+}
+
 # Run argv as a child and wait for it. Returns its exit code (128 + the
 # signal number when a signal ended it, -1 when it cannot be told); when
 # it could not be started, rt_spawn_error is set to the errno.
@@ -1282,7 +1405,15 @@ proc os_subprocess(list, argv) {
     }
     alloc rd := __peek32(mem)
     alloc wr := __peek32(mem + 4)
-    alloc pid := os_clone()
+    alloc pid := 0
+    if OS_MAC {
+        pid := os_clone()
+        if pid == 0 { os_sig_release(0) }
+    } else {
+        os_quick_begin(argv)
+        pid := __syscall(SYS_CLONE, 16657, 0, 0, 0, 0, 0)
+        if pid == 0 { os_quick_child() } else { os_quick_over(argv) }
+    }
     if pid < 0 {
         os_close(rd)
         os_close(wr)
@@ -1291,8 +1422,6 @@ proc os_subprocess(list, argv) {
         return -1
     }
     if pid == 0 {
-        os_close(rd)
-        os_sig_release(0)
         alloc e := os_execvp(argv, os_envp)
         __poke32(mem, 0 - e)
         os_sys3(SYS_WRITE, wr, mem, 4)
@@ -1345,47 +1474,27 @@ proc os_exit_code(status) {
     return code
 }
 
-# The children fork() made. A program does not wait for them, so the
-# ones that have ended are cleared away here, each time it makes another.
-# (Telling the system to do that would also lose the exit codes of
-# processes that are waited for.)
-alloc os_kids := 0
-alloc os_kids_n := 0
-alloc os_kids_cap := 0
-
-proc os_kids_clear() {
-    alloc i := 0
-    loop i < os_kids_n {
-        if __syscall(SYS_WAIT4, __peek64(os_kids + i * 8), 0, 1, 0, 0, 0) != 0 {
-            os_kids_n := os_kids_n - 1
-            __poke64(os_kids + i * 8, __peek64(os_kids + os_kids_n * 8))
-        } else {
-            i := i + 1
-        }
+# Has this copy ended? Then `out` gets what os_process_wait gives. Asking clears it away. (Telling
+# the system to do that by itself would also lose the exit codes of processes that are waited for.)
+proc os_kid_over(p, out) {
+    alloc r := __syscall(SYS_WAIT4, p, out, 1, 0, 0, 0)
+    if r == p {
+        os_wait_status(__peek32(out), out)
+        return 1
     }
-    return 0
+    if r == 0 or r == 0 - EINTR { return 0 }
+    __poke64(out, HAS_ENDED)               # somebody else has seen it
+    __poke64(out + 8, 255)
+    return 1
 }
 
 # fork(): 0 in the child, the child's id in the parent.
 proc os_fork() {
-    os_kids_clear()
-    if os_kids_n == os_kids_cap {
-        alloc cap := os_kids_cap * 2 + 16
-        alloc bigger := rt_alloc(cap * 8)
-        __memcpy(bigger, os_kids, os_kids_n * 8)
-        if os_kids != 0 {
-            rt_free(os_kids, os_kids_cap * 8)
-        }
-        os_kids := bigger
-        os_kids_cap := cap
-    }
+    rt_kids_clear()
     alloc pid := os_clone()
-    if pid > 0 {
-        __poke64(os_kids + os_kids_n * 8, pid)
-        os_kids_n := os_kids_n + 1
-    }
+    if pid > 0 { rt_kid_add(pid, pid) }
     if pid == 0 {
-        os_kids_n := 0
+        rt_kids_n := 0
         if os_sigfd > 0 {
             # That one is the parent's: what is changed here would be changed
             # for both.
@@ -1631,7 +1740,7 @@ proc os_start_program(argv, io, dir, envp, group, fds, user) {
     loop i < nfds {
         alloc rec := fds + FDS_HEAD + i * 16
         if __peek64(rec + 8) < 0 {
-            os_close(__peek64(rec))
+            os_sys1(SYS_CLOSE, __peek64(rec))              # not os_close: see os_quick_begin
         } else {
             os_dup2(__peek64(rec + 8), __peek64(rec))
         }
@@ -1683,6 +1792,7 @@ proc os_start_here(argv, io, dir, envp, group, fds, user, top) {
             os_sys3(SYS_DUP3, fd, number, __peek64(kept + i * 16 + 8))
             os_close(fd)
         }
+        if number < os_known_room { os_known_over(number) }
         i := i + 1
     }
     os_sig_again()
@@ -1759,7 +1869,15 @@ proc os_process_start(list, argv, io, dir, env, group, fds, user) {
         if r == 0 {
             rd := __peek32(mem)
             wr := os_above(__peek32(mem + 4), top)
-            r := os_clone()
+            # One that gets the terminal can be halted before it is the program, and one that becomes
+            # another user opens files first: these have a copy.
+            if OS_MAC or user != 0 or group == 2 or os_start_front {
+                r := os_clone()
+            } else {
+                os_quick_begin(argv)
+                r := __syscall(SYS_CLONE, 16657, 0, 0, 0, 0, 0)
+                if r == 0 { os_quick_child() } else { os_quick_over(argv) }
+            }
         }
         if r == 0 {
             # The child. What goes wrong here is written to the pipe, which
@@ -1954,6 +2072,12 @@ proc os_filter_call(at, x64, arm) {
 # with what os_wait_status says at `out`, 0 when nothing happened, or a
 # negative errno.
 proc os_process_wait(p, timeout, out, all) {
+    if rt_co_task != 0 and timeout != 0 {
+        # Looking now and then is not needed where the system tells of the end of a process.
+        alloc r := all ? 0 : os_process_told(p, timeout)
+        if r < 0 { return r }
+        if r != 0 { timeout := 0 } elif timeout < 0 { timeout := FAR_AWAY }
+    }
     alloc look := timeout >= 0             # 1: WNOHANG
     alloc how := all ? look | WAIT_EVERYTHING : look
     alloc nap := 1
@@ -1975,7 +2099,7 @@ proc os_process_wait(p, timeout, out, all) {
             if nap > timeout {
                 nap := timeout
             }
-            os_sleep_ms(nap)
+            if rt_nap(nap) == 0 - E_STOPPED { return 0 - E_STOPPED }
             # By the clock: a nap can take much longer than it should.
             timeout := until - os_clock_ms()
             if timeout < 0 { timeout := 0 }
@@ -1985,6 +2109,23 @@ proc os_process_wait(p, timeout, out, all) {
         }
     }
     return 0
+}
+
+alloc FAR_AWAY := 1000000000000000
+
+# Stand still until process p, a child, has ended. 1: it has, or the time is up. 0: the
+# system cannot tell.
+proc os_process_told(p, timeout) {
+    if OS_MAC { return 0 }
+    alloc fd := os_sys2(SYS_PIDFD_OPEN, p, 0)
+    if fd < 0 { return 0 }
+    alloc cell := rt_alloc(8)
+    os_poll_set(cell, 0, fd, 1, 0)
+    alloc r := 0 - EINTR
+    loop r == 0 - EINTR { r := rt_poll(cell, 1, timeout) }
+    rt_free(cell, 8)
+    os_close(fd)
+    return r < 0 ? r : 1
 }
 
 # Ask process p to end (SIGTERM), or end it (SIGKILL).
@@ -2329,7 +2470,9 @@ proc os_sig_watch(mask) {
 proc os_signal_action(sig, how) {
     os_sig_start()
     alloc former := __peek8(os_sig_how + sig)
-    if how < 0 or how == former {
+    if how < 0 { return former }
+    if how == former {
+        __poke8(os_sig_how + SIG_KINDS * 2 + sig, 1)       # the program wants it so
         return former
     }
     alloc bit := 1 << (sig - 1)
@@ -2968,6 +3111,8 @@ proc os_dns_ask(server, host, family, port) {
                 p := p + 1 + len
             }
             start := i + 1
+        } elif __peek8(host + S_DATA + i) == 58 {
+            bad := 1                             # half an address: not every server answers to that
         }
         i := i + 1
     }
@@ -2999,7 +3144,7 @@ proc os_dns_ask(server, host, family, port) {
             __poke32(pfd, s)
             __poke16(pfd + 4, POLLIN)
             __poke16(pfd + 6, 0)
-            alloc r := os_poll(pfd, 1, left)
+            alloc r := rt_poll(pfd, 1, left)
             if r == 0 - EINTR {
                 continue
             }
@@ -3201,6 +3346,32 @@ proc os_tcp_listen(host, port) {
     return s
 }
 
+# Take over the socket fd that whoever started us has left open for us, one that listens or a connection: its
+# family, 1 for one that is a file. 0 when there is none. What we opened ourselves is
+# closed when we become another program, and is none.
+proc os_given_socket(fd, listens) {
+    alloc how := os_sys3(SYS_FCNTL, fd, F_GETFD, 0)
+    if how < 0 or (how & 1) != 0 { return 0 }
+    alloc cell := rt_alloc(128)
+    __memset(cell, 0, 128)
+    __poke32(cell + 4, 4)
+    __poke32(cell + 8, 112)
+    alloc family := 0
+    if os_sys3(SYS_GETSOCKNAME, fd, cell + 16, cell + 8) == 0 { family := __peek16(cell + 16) }
+    __poke32(cell + 8, 112)
+    alloc connected := os_sys3(SYS_GETPEERNAME, fd, cell + 16, cell + 8) == 0
+    if listens {
+        # macOS does not say it (SO_ACCEPTCONN): there it is one without a peer.
+        alloc r := __syscall(SYS_GETSOCKOPT, fd, 1, 30, cell, cell + 4, 0)
+        if connected or OS_MAC == 0 and (r != 0 or __peek32(cell) == 0) { family := 0 }
+    } elif connected == 0 {
+        family := 0
+    }
+    rt_free(cell, 128)
+    if family != 0 { os_sys3(SYS_FCNTL, fd, F_SETFD, 1) }
+    return family
+}
+
 # The address of a socket that is a file on this machine: 112 bytes.
 proc os_unix_addr(path) {
     alloc sa := rt_alloc(112)
@@ -3363,7 +3534,7 @@ proc os_connected(s, ms) {
         __poke32(cell, s)
         __poke16(cell + 4, POLLOUT)
         __poke16(cell + 6, 0)
-        r := os_poll(cell, 1, ms)
+        r := rt_poll(cell, 1, ms)
         if r != 0 - EINTR {
             break
         }
@@ -3429,14 +3600,14 @@ proc os_connect_to(a, ms) {
     if s < 0 {
         return s
     }
-    if ms >= 0 {
+    if ms >= 0 or rt_co_task != 0 {
         os_tcp_nonblocking(s, 1)
     }
     alloc r := os_sys3(SYS_CONNECT, s, a, __peek32(a + ADDR_LEN))
     if r == 0 - EINPROGRESS {
         r := os_connected(s, ms)
     }
-    if ms >= 0 {
+    if ms >= 0 or rt_co_task != 0 {
         os_tcp_nonblocking(s, 0)
     }
     if r < 0 {
@@ -3811,12 +3982,19 @@ proc os_poll_wait(arr, n, timeout) {
     } elif timeout > 2147483647 {
         timeout := 2147483647
     }
-    alloc r := os_poll(arr, count, timeout)
+    alloc r := rt_poll(arr, count, timeout)
     if r == 0 - EINTR {
         return 0
     }
     return r
 }
+
+# What was put into entry i, and where it is. os_poll_lost: its file is not there any more.
+proc os_poll_entry(arr, i) { return arr + i * 8 }
+proc os_poll_fd(arr, i, n) { return __peek32(arr + i * 8) }
+proc os_poll_want(arr, i) { return __peek16(arr + i * 8 + 4) == POLLIN ? 1 : 2 }
+proc os_poll_sock(arr, i) { return 1 }
+proc os_poll_lost(entry) { return __poke32(entry, 2147483647) }
 
 # Did a signal that the program counts end this wait?
 proc os_poll_signalled(arr, n) {
@@ -3835,6 +4013,138 @@ proc os_poll_got(arr, i) {
         return 1
     }
     return 2
+}
+
+# --- waiting for the files of many tasks (coroutines.omg) ---------------------------
+#
+# Each descriptor that a task has waited for is told to the system once (epoll), and it
+# speaks up when something changes there: EPOLLET. That is enough because everybody
+# tries first, and waits only when the system has said that there is nothing. A
+# report too many does no harm: whoever is woken tries again.
+#
+# os_known has three words for each descriptor: the first and the last Wait of those that
+# wait for it, and whether the system knows it. (On macOS epoll is kqueue: macos.omg.)
+
+alloc os_known := 0
+alloc os_known_room := 0       # so many descriptors
+alloc KNOWN_SIZE := 24
+alloc os_ep := -1
+alloc os_ep_events := 0
+alloc EP_EVENTS := 256
+alloc EP_EVENT := OS_ARM64 ? 16 : 12       # struct epoll_event: what happened, 32 bits, and our word
+alloc EP_DATA := OS_ARM64 ? 8 : 4
+
+proc os_watches() { return 1 }
+
+# The addresses that a name was found to have are in one place, and a task that waits for a
+# connection needs its own until then.
+proc os_names_aside(c) {
+    c := Co(c)
+    c.names := os_addrs
+    c.names_n := os_addrs_n
+    os_addrs := 0
+    return 0
+}
+
+proc os_names_back(c) {
+    if os_addrs != 0 { rt_free(os_addrs, ADDRS_MAX * ADDR_SIZE) }
+    os_addrs := Co(c).names
+    os_addrs_n := Co(c).names_n
+    return 0
+}
+
+# This one waits. 0 when the system says that its file never makes anybody wait.
+proc os_watch(w) {
+    w := Wait(w)
+    if w.fd >= os_known_room {
+        alloc room := os_known_room * 2 + 256
+        loop room <= w.fd { room := room * 2 }
+        alloc more := rt_alloc(room * KNOWN_SIZE)
+        __memset(more, 0, room * KNOWN_SIZE)
+        if os_known_room > 0 {
+            __memcpy(more, os_known, os_known_room * KNOWN_SIZE)
+            rt_free(os_known, os_known_room * KNOWN_SIZE)
+        }
+        os_known := more
+        os_known_room := room
+    }
+    if os_ep < 0 {
+        os_ep := os_sys1(SYS_EPOLL_CREATE1, O_CLOEXEC)
+        if os_ep < 0 { return 0 }
+        if os_ep_events == 0 { os_ep_events := rt_alloc(EP_EVENTS * EP_EVENT) }
+    }
+    alloc at := os_known + w.fd * KNOWN_SIZE
+    if __peek64(at + 16) == 0 {
+        __poke32(os_ep_events, 0x80002005)                  # EPOLLET, EPOLLRDHUP, EPOLLIN, EPOLLOUT
+        __poke64(os_ep_events + EP_DATA, w.fd)
+        alloc r := __syscall(SYS_EPOLL_CTL, os_ep, 1, w.fd, os_ep_events, 0, 0)
+        if r < 0 and r != 0 - EEXIST { return 0 }
+        __poke64(at + 16, 1)
+    }
+    alloc last := Wait(__peek64(at + 8))
+    w.before := last
+    w.next := 0
+    if last == 0 { __poke64(at, w) } else { last.next := w }
+    __poke64(at + 8, w)
+    return 1
+}
+
+proc os_unwatch(w) {
+    w := Wait(w)
+    alloc at := os_known + w.fd * KNOWN_SIZE
+    if w.before == 0 { __poke64(at, w.next) } else { w.before.next := w.next }
+    if w.next == 0 { __poke64(at + 8, w.before) } else { w.next.before := w.before }
+    return 0
+}
+
+# Wait up to `ms` milliseconds for all of them, and tell rt_co_can() of those that can go on.
+proc os_watched(ms) {
+    if ms > 2147483647 { ms := 2147483647 }
+    alloc n := __syscall(SYS_EPOLL_PWAIT, os_ep, os_ep_events, EP_EVENTS, ms, 0, 8)
+    alloc i := 0
+    loop i < n {
+        alloc event := os_ep_events + i * EP_EVENT
+        alloc got := __peek32(event)
+        alloc can := got & 0x2019 != 0                     # IN, ERR, HUP, RDHUP
+        if got & 0x1C { can := can | 2 }                   # OUT, ERR, HUP
+        alloc at := os_known + __peek64(event + EP_DATA) * KNOWN_SIZE
+        alloc w := Wait(__peek64(at))
+        loop w != 0 {
+            if w.want & can {
+                rt_co_can(w.task)                          # which takes all its Waits away
+                w := Wait(__peek64(at))
+            } else {
+                w := w.next
+            }
+        }
+        i := i + 1
+    }
+    return 0
+}
+
+# This descriptor is closed, so whoever waits for it finds that out.
+proc os_known_over(fd) {
+    alloc at := os_known + fd * KNOWN_SIZE
+    __poke64(at + 16, 0)
+    loop __peek64(at) != 0 { rt_co_closed(__peek64(at)) }
+    return 0
+}
+
+# In a copy of the program: what the system knows is what the first program waits for.
+proc os_known_forget() {
+    if os_ep < 0 { return 0 }
+    alloc fd := 0
+    loop fd < os_known_room {
+        loop __peek64(os_known + fd * KNOWN_SIZE) != 0 { rt_co_let_wait(Wait(__peek64(os_known + fd * KNOWN_SIZE)).task) }
+        fd := fd + 1
+    }
+    # On macOS a copy does not get the kqueue, and its number may be that of another file by now.
+    if OS_MAC == 0 { os_sys1(SYS_CLOSE, os_ep) }
+    os_ep := -1
+    alloc room := os_known_room
+    os_known_room := 0
+    rt_free(os_known, room * KNOWN_SIZE)
+    return 0
 }
 
 # --- a window -------------------------------------------------------------------
@@ -4205,6 +4515,14 @@ proc xw_old_page(page) {
     return ""
 }
 
+# The character at p, as Unicode counts them: one of those up to 65535.
+proc xw_char(p) {
+    alloc c := __peek8(p)
+    if c >= 224 { return ((c & 15) << 12) | ((__peek8(p + 1) & 63) << 6) | (__peek8(p + 2) & 63) }
+    if c >= 192 { return ((c & 31) << 6) | (__peek8(p + 1) & 63) }
+    return c
+}
+
 # A key symbol from those times: the number of its character in the
 # runtime's numbering, or 0.
 proc xw_old_key(sym) {
@@ -4238,12 +4556,7 @@ proc xw_old_key(sym) {
             }
         }
         if p >= end or at != low { return 0 }
-        c := __peek8(p)
-        if c >= 224 {
-            c := ((c & 15) << 12) | ((__peek8(p + 1) & 63) << 6) | (__peek8(p + 2) & 63)
-        } elif c >= 192 {
-            c := ((c & 31) << 6) | (__peek8(p + 1) & 63)
-        }
+        c := xw_char(p)
         if c == 32 { return 0 }
     }
     if c == 0 { return 0 }
@@ -4252,7 +4565,8 @@ proc xw_old_key(sym) {
 
 # Which key a key symbol is, in the runtime's own numbering (see
 # rt_win_key_name): the character for the printable ones, 256 and up
-# for the rest, 0 for a key that is not reported.
+# for the rest, 0 for a key that is not reported. A dead key is XW_DEAD
+# and its symbol, which xw_typed makes something of.
 proc xw_key(sym) {
     if sym >= 32 and sym < 127 { return sym }
     # Characters past ASCII go out as 16777216 plus their Unicode number
@@ -4261,6 +4575,7 @@ proc xw_key(sym) {
     if sym >= 160 and sym <= 255 { return 16777216 + sym }
     if sym >= 16777216 + 160 and sym <= 16777216 + 1114111 { return sym }
     if sym > 255 and sym <= 8364 { return xw_old_key(sym) }
+    if __peek64(xw_dead(sym) + S_BYTES) != 0 { return XW_DEAD + sym }
     if sym >= 65456 and sym <= 65465 { return 48 + sym - 65456 }    # the number pad
     if sym == 65450 { return 42 }
     if sym == 65451 { return 43 }
@@ -4293,6 +4608,116 @@ proc xw_key(sym) {
     if sym == 65379 or sym == 65438 { return 269 }
     if sym >= 65470 and sym <= 65481 { return 270 + sym - 65470 }
     return 0
+}
+
+# --- two keys for one letter ---
+#
+# A dead key such as ´ writes nothing, and the e after it becomes é. The
+# server leaves that to programs. The rules are those of
+# tools/desktop/compose.omg, and the letters those of marks.omg beside it.
+
+alloc XW_DEAD := 33554432
+
+# Of the dead key with this symbol: what it writes alone, and then each
+# letter it goes onto with what the two become. "" for any other key.
+proc xw_dead(sym) {
+    if sym < 0xfe50 or sym > 0xfe6e { return "" }
+    if sym == 0xfe50 { return "`AÀEÈIÌOÒUÙaàeèiìoòuùÜǛüǜNǸnǹЕЀИЍеѐиѝĒḔēḕŌṐōṑWẀwẁÂẦâầĂẰăằÊỀêềÔỒôồƠỜơờƯỪưừYỲyỳVǛvǜ" }    # grave
+    if sym == 0xfe51 { return "´AÁEÉIÍOÓUÚYÝaáeéiíoóuúyýCĆcćLĹlĺNŃnńRŔrŕSŚsśZŹzźÜǗüǘGǴgǵÅǺåǻÆǼæǽØǾøǿΑΆΕΈΗΉΙΊΟΌΥΎΩΏαάεέηήιίοόυύωώГЃКЌгѓкќÇḈçḉĒḖēḗÏḮïḯKḰkḱMḾmḿÕṌõṍŌṒōṓPṔpṕŨṸũṹWẂwẃÂẤâấĂẮăắÊẾêếÔỐôốƠỚơớƯỨưứVǗvǘϊΐϋΰ" }    # acute
+    if sym == 0xfe52 { return "^AÂEÊIÎOÔUÛaâeêiîoôuûCĈcĉGĜgĝHĤhĥJĴjĵSŜsŝWŴwŵYŶyŷZẐzẑẸỆẹệỌỘọộÁẤáấÀẦàầÃẪãẫÉẾéếÈỀèềẼỄẽễÓỐóốÒỒòồÕỖõỗ" }    # circumflex
+    if sym == 0xfe53 { return "~AÃNÑOÕaãnñoõIĨiĩUŨuũVṼvṽÂẪâẫĂẴăẵEẼeẽÊỄêễÔỖôỗƠỠơỡƯỮưữYỸyỹÓṌóṍÖṎöṏÚṸúṹ" }    # tilde
+    if sym == 0xfe54 { return "¯AĀaāEĒeēIĪiīOŌoōUŪuūÜǕüǖÄǞäǟȦǠȧǡÆǢæǣÖȪöȫÕȬõȭYȲyȳИӢиӣУӮуӯGḠgḡḶḸḷḹṚṜṛṝÉḖéḗÈḔèḕÓṒóṓÒṐòṑVǕvǖ" }    # macron
+    if sym == 0xfe55 { return "˘AĂaăEĔeĕGĞgğIĬiĭOŎoŏUŬuŭУЎИЙийуўЖӁжӂАӐаӑЕӖеӗÁẮáắÀẰàằÃẴãẵ" }    # breve
+    if sym == 0xfe56 { return "˙CĊcċEĖeėGĠgġIİiıZŻzżAȦaȧOȮoȯBḂbḃDḊdḋFḞfḟHḢhḣMṀmṁNṄnṅPṖpṗRṘrṙSṠsṡŚṤśṥŠṦšṧṢṨṣṩTṪtṫWẆwẇXẊxẋYẎyẏſẛjȷLĿlŀ" }    # abovedot
+    if sym == 0xfe57 { return "¨AÄEËIÏOÖUÜaäeëiïoöuüyÿYŸΙΪΥΫιϊυϋЕЁІЇеёіїАӒаӓӘӚәӛЖӜжӝЗӞзӟИӤиӥОӦоӧӨӪөӫЭӬэӭУӰуӱЧӴчӵЫӸыӹHḦhḧÕṎõṏŪṺūṻWẄwẅXẌxẍtẗÍḮíḯÚǗúǘÙǛùǜ" }    # diaeresis
+    if sym == 0xfe58 { return "°AÅaåUŮuůwẘyẙÁǺáǻ" }    # abovering
+    if sym == 0xfe59 { return "˝OŐoőUŰuűУӲуӳ" }    # doubleacute
+    if sym == 0xfe5a { return "ˇCČcčDĎdďEĚeěLĽlľNŇnňRŘrřSŠsšTŤtťZŽzžAǍaǎIǏiǐOǑoǒUǓuǔÜǙüǚGǦgǧKǨkǩƷǮʒǯjǰHȞhȟǲǅVǙvǚ" }    # caron
+    if sym == 0xfe5b { return "¸CÇcçGĢgģKĶkķLĻlļNŅnņRŖrŗSŞsşTŢtţEȨeȩDḐdḑHḨhḩĆḈćḉĔḜĕḝ" }    # cedilla
+    if sym == 0xfe5c { return "˛AĄaąEĘeęIĮiįUŲuųOǪoǫ" }    # ogonek
+    if sym == 0xfe60 { return "\u{323}BḄbḅDḌdḍHḤhḥKḲkḳLḶlḷMṂmṃNṆnṇRṚrṛSṢsṣTṬtṭVṾvṿWẈwẉZẒzẓAẠaạÂẬâậĂẶăặEẸeẹÊỆêệIỊiịOỌoọÔỘôộƠỢơợUỤuụƯỰưựYỴyỵ" }    # belowdot
+    if sym == 0xfe61 { return "\u{309}AẢaảÂẨâẩĂẲăẳEẺeẻÊỂêểIỈiỉOỎoỏÔỔôổƠỞơởUỦuủƯỬưửYỶyỷBƁbɓCƇcƈDƊdɗFƑfƒGƓgɠhɦKƘkƙmɱNƝnɲPƤpƥqʠrɼsʂəɚTƬtƭVƲvʋZȤzȥ" }    # hook
+    if sym == 0xfe62 { return "\u{31b}OƠoơUƯuưÓỚóớÒỜòờÚỨúứÙỪùừ" }    # horn
+    if sym == 0xfe63 { return "/OØoøDĐdđHĦhħLŁlłTŦtŧbƀIƗZƵzƶGǤgǥBɃiɨAȺCȻcȼEɆeɇJɈjɉɩᵼȷɟÓǾóǿpᵽRɌrɍUɄuʉYɎyɏ" }    # stroke
+    if sym == 0xfe6e { return ",SȘsșTȚtț" }    # belowcomma
+    return ""
+}
+
+# How many bytes xw_char took for the character c.
+proc xw_char_size(c) { return c < 128 ? 1 : (c < 2048 ? 2 : 3) }
+
+# A character in the numbering of xw_key.
+proc xw_char_key(c) { return c < 127 ? c : 16777216 + c }
+
+# What a dead key writes with Space after it, or pressed twice.
+proc xw_alone(sym) { return xw_char_key(xw_char(xw_dead(sym) + S_DATA)) }
+
+# What the character c becomes with a dead key before it, or 0.
+proc xw_marked(sym, c) {
+    alloc all := xw_dead(sym)
+    alloc p := all + S_DATA
+    alloc end := p + __peek64(all + S_BYTES)
+    p := p + xw_char_size(xw_char(p))
+    loop p < end {
+        alloc letter := xw_char(p)
+        p := p + xw_char_size(letter)
+        alloc whole := xw_char(p)
+        if letter == c { return whole }
+        p := p + xw_char_size(whole)
+    }
+    return 0
+}
+
+# A key went down in a window: which one the program is told, or 0. In
+# WIN_SYS_1 are the dead keys that wait, two at most, and in WIN_SYS_2
+# what the program is told after this one (see xw_more).
+proc xw_typed(win, key, mods, code) {
+    alloc waits := __peek64(win + WIN_SYS_1)
+    if key == 0 or (waits == 0 and key < XW_DEAD) { return key }
+    __poke64(win + WIN_SYS_1, 0)
+    # Shortcuts have no dead keys.
+    if mods & 6 { return key < XW_DEAD ? key : xw_alone(key - XW_DEAD) }
+    # Backspace and Escape take the dead key back, the others that print
+    # nothing do what they do.
+    if key >= 256 and key < 16777216 { return key == 256 or key == 263 ? 0 : key }
+    alloc first := waits & 65535
+    alloc second := waits >> 16
+    alloc rest := 0
+    if key >= XW_DEAD {
+        alloc sym := key - XW_DEAD
+        if sym == waits { return xw_alone(sym) }
+        if second == 0 {
+            __poke64(win + WIN_SYS_1, waits == 0 ? sym : waits | sym << 16)
+            return 0
+        }
+        __poke64(win + WIN_SYS_1, sym)
+        rest := xw_alone(second)
+    } else {
+        alloc c := key < 256 ? key : key - 16777216
+        # With two of them, in the order that works.
+        alloc whole := xw_marked(first, c)
+        if second != 0 {
+            if whole != 0 { whole := xw_marked(second, whole) }
+            if whole == 0 { whole := xw_marked(first, xw_marked(second, c)) }
+        }
+        if whole != 0 { return xw_char_key(whole) }
+        # One after the other then. Space only says that no letter is meant.
+        rest := c == 32 ? 0 : key
+        if second != 0 { rest := xw_alone(second) | rest << 26 }
+    }
+    if rest != 0 { __poke64(win + WIN_SYS_2, rest | code << 52 | mods << 60) }
+    return xw_alone(first)
+}
+
+# The rest of what a key wrote: 26 bits for each of two characters, 8 for
+# the number of the key and the others for what was held down with it.
+proc xw_more(win, more, out) {
+    __poke64(out, more & 0x3FFFFFF)
+    __poke64(out + 8, more >> 60)
+    __poke64(out + 16, more >> 52 & 255)
+    alloc next := more >> 26 & 0x3FFFFFF
+    __poke64(win + WIN_SYS_2, next == 0 ? 0 : next | more >> 52 << 52)
+    return 1
 }
 
 # The keyboard: ask which symbols each key code stands for. Asked when
@@ -4702,6 +5127,8 @@ proc xw_selection_request(q) {
 # now, which matters while a key is down. Any window that has
 # to be painted again is, whichever the program asks about.
 proc os_win_event(win, out) {
+    alloc more := __peek64(win + WIN_SYS_2)
+    if more != 0 { return xw_more(win, more, out) }
     if OS_MAC { return mac_win_event(win, out) }
     alloc q := xw_q
     alloc at := 0                                # kept events that were looked at
@@ -4746,12 +5173,18 @@ proc os_win_event(win, out) {
             }
         } elif code == 2 or code == 3 {          # KeyPress, KeyRelease
             alloc key := xw_key_of(q)
+            if code == 2 {
+                key := xw_typed(win, key, xw_mods(q), __peek8(q + 1))
+            } elif key >= XW_DEAD {
+                key := 0
+            }
             __poke64(out, key)
             __poke64(out + 8, xw_mods(q))
             __poke64(out + 16, __peek8(q + 1))
             if code == 3 { return 9 }
             if key != 0 { return 1 }
         } elif code == 10 {                      # FocusOut
+            __poke64(win + WIN_SYS_1, 0)
             return 10
         } elif code == 4 or code == 5 or code == 6 {
             # ButtonPress, ButtonRelease, MotionNotify
@@ -5654,7 +6087,7 @@ proc os_stacks(size, n) {
     # on a stack would cost 2 MiB.
     alloc p := __syscall(SYS_MMAP, 0, size * n, 3, 34 | 16384, -1, 0)
     if os_failed(p) and rt_spare_empty() { p := __syscall(SYS_MMAP, 0, size * n, 3, 34 | 16384, -1, 0) }
-    if os_failed(p) { rt_out_of_memory() }
+    if os_failed(p) { os_die("out of memory\n") }
     if OS_MAC { return p }
     os_sys3(SYS_MADVISE, p, size * n, 15)          # MADV_NOHUGEPAGE
     return p

@@ -87,7 +87,7 @@ class Session extends engine.Engine {
         self.kept_co := none
         self.pausing := false
         self.signal := 0                 # to hand on when it goes on
-        self.children := {}              # pid -> 1 fork, 2 vfork
+        self.children := {}              # pid -> {how: 1 fork, 2 vfork, planted, traps}, these as they were then
         self.early := {}                 # those that stopped before anybody said what they are
         self.kept_frames := none
         self.registers := none
@@ -300,7 +300,7 @@ class Session extends engine.Engine {
     # The stack as it should be.
     proc lift_traps() {
         if length(self.traps) == 0 { return none }
-        alloc moved := self.lift_from(self.pid, self.first_sp(self.pid, self.registers))
+        alloc moved := self.lift_from(self.pid, self.first_sp(), self.traps)
         alloc step := self.trapped
         if moved != 0 and step != none {
             # The step is about the frame of the other proc now.
@@ -312,22 +312,23 @@ class Session extends engine.Engine {
         self.traps := []
     }
     # How far down the program's own stack is in use.
-    proc first_sp(pid: Int, regs: List): Int {
+    proc first_sp(): Int {
         alloc m := self.machine
-        return self.coroutine() == 0 ? regs[machine.RSP] : m.word(pid, m.word(pid, self.base + self.tables.symbols["rt_co_main"]) + CO_SP)
+        return self.coroutine() == 0 ? self.registers[machine.RSP] : m.word(self.pid, m.word(self.pid, self.base + self.tables.symbols["rt_co_main"]) + CO_SP)
     }
     # A proc that ends with a call (`return f(x)`) leaves its frame to the other one. With
     # more or fewer arguments the way back is in another place then: so the traps are looked
     # for around where they were put. Only the innermost can have moved, and not past the
     # next one, because the proc of that one waits. Returns how far. When there are several,
-    # the lower ones are where it was before.
-    proc lift_from(pid: Int, sp: Int): Int {
+    # the lower ones are where it was before. A stack pointer above all that is one of another
+    # stack: a task that waits has its own, and others run meanwhile.
+    proc lift_from(pid: Int, sp: Int, traps: List): Int {
         alloc m := self.machine
         alloc moved := 0
-        for i, [place, back, _] in self.traps {
-            alloc from := i > 0 ? place : machine.greatest(sp & -8, place - 16 * MOST_ARGUMENTS)
+        for i, [place, back, _] in traps {
             alloc to := i > 0 ? place + 8 : place + 16 * MOST_ARGUMENTS
-            if i == 0 and length(self.traps) > 1 { to := machine.least(to, self.traps[1][0]) }
+            alloc from := i > 0 ? place : machine.greatest(sp < to ? sp & -8 : 0, place - 16 * MOST_ARGUMENTS)
+            if i == 0 and length(traps) > 1 { to := machine.least(to, traps[1][0]) }
             alloc b := m.read(pid, from, to - from)
             for k in 0..length(b) // 8 {
                 if machine.get64(b, 8 * k) != TRAP { continue }
@@ -382,7 +383,7 @@ class Session extends engine.Engine {
         if what.killed { return self.end(128 + what.signal) }
         self.has_stopped()
         if what.event == 1 or what.event == 2 {
-            self.children["" + more] := what.event
+            self.children["" + more] := {how: what.event, planted: {**self.planted}, traps: self.traps}
             if has_key(self.early, "" + more) {
                 dict_delete(self.early, "" + more)
                 self.free(more)
@@ -468,11 +469,12 @@ class Session extends engine.Engine {
     }
     proc free(pid: Int) {
         alloc m := self.machine
-        if self.children["" + pid] == 1 {
-            for at, byte in self.planted { m.send(machine.WRITE, pid, int(at), 0, to_bytes([byte])) }
+        alloc copy := self.children["" + pid]
+        if copy.how == 1 {
+            for at, byte in copy.planted { m.send(machine.WRITE, pid, int(at), 0, to_bytes([byte])) }
             m.all_answers()
-            alloc regs := length(self.traps) > 0 ? m.registers(pid) : none
-            if regs != none { self.lift_from(pid, self.first_sp(pid, regs)) }
+            alloc regs := length(copy.traps) > 0 ? m.registers(pid) : none
+            if regs != none { self.lift_from(pid, regs[machine.RSP], copy.traps) }
         }
         m.let_go(pid)
         dict_delete(self.children, "" + pid)
@@ -604,7 +606,7 @@ class Session extends engine.Engine {
         alloc top := r.word(self.base + t.symbols["rt_try_top"])
         alloc entry := r.word(self.base + t.symbols["rt_try_base"]) + 24 * (top - 1)
         if not again and self.errors != "none" {
-            if self.errors == "all" or not self.will_be_caught(text, self.handlers(top, entry)) {
+            if self.errors == "all" or not (self.is_an_end(text) or self.will_be_caught(text, self.handlers(top, entry))) {
                 alloc e := self.stopped("error", text)
                 self.error := text
                 return e
@@ -684,6 +686,20 @@ class Session extends engine.Engine {
     proc runner_of(co: Int): Int { return self.but_for_main(self.machine.word(self.pid, co + CO_BACK)) }
     proc but_for_main(co: Int): Int { return co == 0 or co == self.machine.word(self.pid, self.base + self.tables.symbols["rt_co_main"]) ? 0 : co }
 
+    # Has the ends of the stacks of who runs this coroutine ready, in one trip: a generator that goes
+    # through itself has hundreds of them. Each has a frame at least, so `most` are enough.
+    proc fetch_stacks(co: Int, most: Int) {
+        alloc wanted := []
+        loop co != 0 and length(wanted) < 2 * most {
+            alloc runner := self.machine.word(self.pid, co + CO_BACK)
+            if runner == 0 { break }
+            append(wanted, self.machine.word(self.pid, runner + CO_SP))
+            append(wanted, 256)
+            co := self.but_for_main(runner)
+        }
+        self.machine.fetch(self.pid, wanted)
+    }
+
     # --- frames ---
 
     # The procs that are running, the innermost first, up to `most` of them. Those of the runtime
@@ -702,6 +718,7 @@ class Session extends engine.Engine {
         alloc look := at
         alloc whole := false
         alloc co := self.foreign ? 0 : self.coroutine()
+        if co != 0 and most > 1 { self.fetch_stacks(co, most) }
         loop length(out) < most {
             alloc p := t.proc_at(look)
             alloc back := 0
@@ -711,7 +728,8 @@ class Session extends engine.Engine {
                 # call never comes back and was the last of its proc.
                 alloc way := t.way_at(at < p.to ? at : look)
                 alloc cfa := (way.register == tables.RBP_NO ? bp : sp) + way.distance
-                f := engine.Frame(p, look, bp, cfa)
+                # RBP is still that of the caller at the beginning of a proc, and again at its end.
+                f := engine.Frame(p, look, cfa - 16, cfa)
                 f.co := co
                 alloc place := look == at ? self.stands_at(at) : t.place_at(look)
                 if place != none {

@@ -32,7 +32,7 @@ starts another program (`cc`).
 | `omg f.omgb` | `run_omgb` |
 | `omg -e` / `--eval` | `run_source_text(code, "<eval>", args)` |
 | `omg --fmt [--check]` | `fmt_files` → `src/format.omg` (all of the one style, from tokens, [ADR 104](../adr/0104-one-way-to-write-a-program.md); `--check` exits 1 if any file differs) |
-| `omg --test [--only TEXT] [--all] [path...]` | `run_tests` → `test_collect_files` finds the `*_test.omg` files, `test_names` their procs `test_*`. A file that has some runs in a process of its own through `omg -e` and `test_program`, a few lines that call `run` of `std/test`; any other file runs as it is and counts as one test. `--cover`: [below](#srccoveromg-which-statements-ran) |
+| `omg --test [--only TEXT] [--all] [--timeout SECONDS] [path...]` | `run_tests` → `test_collect_files` finds the `*_test.omg` files, `test_names` their procs `test_*`. A file that has some runs in a process of its own through `omg -e` and `test_program`, a few lines that call `run` of `std/test` and note in a file which test runs, so that `test_wait` can name one that ends the program or takes longer than SECONDS (600); any other file runs as it is and counts as one test. `--cover`: [below](#srccoveromg-which-statements-ran) |
 | REPL | `run_repl`, `repl_compile_and_run` (globals persist: `compile_source_with_globals`) |
 | `--compile` | `compile_only` |
 | `--check` | `check_only` → `cc.check_file` (static undefined-name and static-module export/arity checks), then `flow.check_all` |
@@ -326,7 +326,8 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   start of a body for each parameter with a type, before the store into a
   variable with one, and before RET. It is left out where `cc_kinds_of`
   sees that the value fits. A type with a class in it is tested by a proc
-  that the compiler adds, `__omg_expect`; procs the compiler adds have
+  that the compiler adds, `__omg_expect`, with the builtin `_omg_fits`, which `is` calls too;
+  procs the compiler adds have
   line 0, and tracebacks leave such lines out.
 - HAS_OBJECT looks at the values on top of the stack, leaves them there and
   pushes a Bool: is there an object among them, or a list or dict that could
@@ -399,16 +400,6 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   another one the versions share what `f` captured, and find the value
   that was called under the name `f$`. `display_name` leaves the number
   out of tracebacks.
-
-- **Arguments with names** ([ADR 86](../adr/0086-arguments-with-names.md), "Arguments with names" in
-  `compiler.omg`): where the compiler knows the parameters, `cc_put_in_place` makes the call one without
-  names. Elsewhere the number in CALL_VALUE and CALL_METHOD has the number K of the list of names above its 16 lowest
-  bits: `g(1, width: 3)` is CALL_VALUE `2 | K << 16`. For each such number N, `cc_make_versions` writes a version
-  `f$N` for every proc that can take these names, as `f$1` for fewer arguments, and the back ends find it in the
-  same places: `vm_version`, `c_arity_check`, `f.named` in JavaScript, the rows behind the shorter versions in machine code. For a method N
-  counts the object too. The names of number K are the parameters of a proc `__omg_names_K`, which only messages read.
-  Take `arg_count()` in `backend.omg` for how many values such a call takes from the stack.
-  A default value in the middle that is no literal is a version too, `f$(i | K << 16)` where K stands for `=height`.
 
 ## `src/vm.omg`: the interpreter
 

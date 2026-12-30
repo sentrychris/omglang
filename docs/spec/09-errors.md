@@ -87,7 +87,7 @@ raise()                         # RuntimeError
 
 ## Taking
 
-**[errors.except]** `except e: K` takes an error whose kind is `K` or begins with `K` and a dot, `except e: K | L` those of both, and `except e` every one. Of several the first that fits takes it, and only that block is carried out. If none fits the error goes on. Behind an `except` that takes every error
+**[errors.except]** `except e: K` takes an error whose kind is `K` or begins with `K` and a dot, `except e: K | L` those of both, and `except e` every one but a CancelledError ([tasks](14-tasks.md)). Of several the first that fits takes it, and only that block is carried out. If none fits the error goes on. Behind an `except` that takes every error
 another is a SyntaxError.
 
 ```omg

@@ -31,7 +31,6 @@ the     2
 | --- | --- |
 | `x = 1` | `alloc x := 1` the first time, then `x := 2` |
 | `def f(a, b=2):` | `proc f(a, b := 2) { ... }` |
-| `f(1, b=3)` | `f(1, b: 3)` |
 | `lambda x: x + 1` | `proc(x) { return x + 1 }` |
 | `while c:` | `loop c { ... }` |
 | `for i in range(5):` | `for i in 0..5 { ... }` |
@@ -41,6 +40,7 @@ the     2
 | `a if c else b` | `c ? a : b` |
 | `match x: case 1: ... case _: ...` | `match x { case 1 { ... } else { ... } }` |
 | `print(x)` | `emit x` |
+| `print(x, file=sys.stderr)` | `cli.warn(text)`, of `std/cli` |
 | `input("Name? ")` | `term.ask("Name?")` of `std/term` |
 | `None`, `True`, `False` | `none`, `true`, `false` |
 | `len(x)`, `ord(c)` | `length(x)`, `ascii(c)` |
@@ -108,7 +108,7 @@ emit "ab" in ["ab", "cd"]       # true
 - Whole numbers have 64 bits. What does not fit is a ValueError.
 - `a < b < c` is an error: write `a < b and b < c`.
 - Default values are worked out at each call, so `proc f(xs := [])` gets a new list each
-  time. There is no `*args` and no `**options`: take a list or a dict.
+  time.
 - A variable has to be made with `alloc`, so a misspelt name is an error before the program
   begins. In a proc, `total := 1` changes the `total` of the file; there is no `global`.
 - A line ends a statement, unless it ends with an operator or a parenthesis is open.

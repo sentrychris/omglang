@@ -526,13 +526,13 @@ emit "shared begins"
 alloc table := {one: 1, two: 2}
 alloc calls := []
 proc count(what) { append(calls, what) return length(calls) }
-class Box { proc init(v) { self.v := v } proc get(times := 1, plus := 0) { return self.v * times + plus } }
+class Box { proc init(v) { self.v := v } proc get() { return self.v } }
 EOF
 cat > "$MANY/first.omg" <<'EOF'
 defer emit label + " ends"
 import "lib/shared.omg" as shared
 alloc label := "first"
-proc main() { return [label, shared.table["two"], shared.count(what: label), shared.Box(v: 6).get(plus: 1)] }
+proc main() { return [label, shared.table["two"], shared.count(label), shared.Box(7).get()] }
 emit main() + args[1:]
 EOF
 cat > "$MANY/second.omg" <<'EOF'
@@ -542,11 +542,11 @@ if length(args) > 0 {
     emit own.name
 }
 import "lib/shared.omg" as shared
-proc late(_, now := none) { return now ?? after }
+proc late() { return after }
 alloc by_name := late
-try { emit late(1) } except err: UndefinedIdentError { emit "not yet" }
+try { emit late() } except err: UndefinedIdentError { emit "not yet" }
 alloc after := [label, shared.count(label), length(args)]
-emit by_name(1, now: after)
+emit by_name()
 exit(3)
 EOF
 cat > "$MANY/third.omg" <<'EOF'
@@ -701,14 +701,35 @@ if [ -z "$OMG_WINDOWS" ]; then
     "$TMPDIR_TEST/anew/p" < "$TMPDIR_TEST/anew.in" > "$TMPDIR_TEST/anew.out" &
     exec 9> "$TMPDIR_TEST/anew.in"
     printf ';;;omg\nemit "new"\n' > "$TMPDIR_TEST/anew.omg"
-    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew/p" > /dev/null
+    ln -s anew/q "$TMPDIR_TEST/anew-link"
+    ln -s p "$TMPDIR_TEST/anew/q"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew-link" > /dev/null
+    assert_eq "a link to it stays one" "anew/q p" "$(readlink "$TMPDIR_TEST/anew-link" "$TMPDIR_TEST/anew/q" | tr '\n' ' ' | sed 's/ $//')"
+    rm "$TMPDIR_TEST/anew-link" "$TMPDIR_TEST/anew/q"
     assert_eq "a program that runs can be built again" "new" "$("$TMPDIR_TEST/anew/p" 2>&1)"
     exec 9>&-
     wait $!
     assert_eq "and goes on as it was" "0 old" "$? $(cat "$TMPDIR_TEST/anew.out")"
     (trap '' XFSZ; ulimit -f 4; "$OMG_NATIVE" --build "$REPO_ROOT/examples/hello_world.omg" "$TMPDIR_TEST/anew/p") > /dev/null 2>&1
     assert_eq "without room for the new one, the old one stays" "1 new p" "$? $("$TMPDIR_TEST/anew/p" 2>&1) $(ls -A "$TMPDIR_TEST/anew")"
+    # What is no file is written, and is as it was otherwise.
+    mkfifo -m 600 "$TMPDIR_TEST/anew.fifo"
+    wc -c < "$TMPDIR_TEST/anew.fifo" > "$TMPDIR_TEST/anew.out" &
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew.fifo" > /dev/null
+    wait $!
+    assert_eq "what is no file keeps its rights" "prw------- all" "$(ls -l "$TMPDIR_TEST/anew.fifo" | cut -c1-10) $([ "$(cat "$TMPDIR_TEST/anew.out")" -gt 10000 ] && echo all)"
 fi
+
+# Nothing goes over the program that it is made of.
+printf ';;;omg\nemit "mine"\n' > "$TMPDIR_TEST/mine.omg"
+cp "$TMPDIR_TEST/mine.omg" "$TMPDIR_TEST/mine.kept"
+for how in --build "--build --target c" --compile --emit-c --emit-js; do
+    mine=${how#--build}
+    [ "$mine" = "$how" ] && mine=""
+    out=$("$OMG_NATIVE" ${how%% *} "$TMPDIR_TEST/mine.omg" "$TMPDIR_TEST/../$(basename "$TMPDIR_TEST")/mine.omg" $mine 2>&1) && out="done: $out"
+    assert_contains "omg $how does not go over its own source" "is the program itself, so the result needs another name" "$out"
+done
+assert_eq "which stays as it was" "" "$(cmp "$TMPDIR_TEST/mine.omg" "$TMPDIR_TEST/mine.kept" 2>&1)"
 
 # === What a program that is made for later calls its files =============
 section "Driver: a built program does not say where it was made"
@@ -912,28 +933,6 @@ assert_eq "--disasm of .omg prints the expected listing" \
     "$disasm_expected" "$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/disasm.omg" | tr -d '\r')"
 assert_eq "--disasm of .omgb prints the expected listing" \
     "$disasm_expected" "$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/disasm.omgb" | tr -d '\r')"
-
-# Arguments with names: the number of arguments has the number of the names above it (ADR 86).
-cat > "$TMPDIR_TEST/named.omg" <<'EOF'
-;;;omg
-proc deep(n, half := n // 2, way := "down") {
-    if n == 0 { return way }
-    alloc next := deep
-    return next(n - 1, way: way)
-}
-alloc start := deep
-emit start(way: "up", n: 300000)
-emit start(300000, way: "on")
-EOF
-"$OMG_NATIVE" --compile "$TMPDIR_TEST/named.omg" "$TMPDIR_TEST/named.omgb" >/dev/null
-named_disasm=$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/named.omg" | tr -d '\r')
-assert_contains "--disasm says which names a call has" 'CallValue(2, "way, n")' "$named_disasm"
-assert_eq "also when it reads bytecode" "$named_disasm" "$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/named.omgb" | tr -d '\r')"
-# A call at the end of a proc is one without stack, also where a default value is worked out on the way.
-assert_eq "300,000 calls with names inside each other" "up
-on" "$("$OMG_NATIVE" "$TMPDIR_TEST/named.omg" 2>&1 | tr -d '\r')"
-assert_eq "and on the interpreter" "up
-on" "$("$OMG_NATIVE" --vm "$TMPDIR_TEST/named.omg" 2>&1 | tr -d '\r')"
 
 # === Static module calls in --disasm =====================================
 section "Driver: static module calls"
@@ -1334,6 +1333,11 @@ assert_eq "--test --only, with those that pass" "  ok    test_tea (N ms)
 ---
 1 test(s): 1 passed, 0 failed (N ms)
 exit code 0" "$(test_procs --test --only tea --all .)"
+# In a folder with a `std` of its own the program that runs the tests takes that one.
+mkdir -p "$TMPDIR_TEST/test_std" && cp -r std "$TMPDIR_TEST/test_std/std"
+printf 'import "std/test" as test\nproc test_sum() { test.eq(1 + 1, 3) }\n' > "$TMPDIR_TEST/test_std/sum_test.omg"
+assert_eq "--test names the places in the test, not those in the library" "1" \
+    "$(cd "$TMPDIR_TEST/test_std" && "$OMG_NATIVE" --test sum_test.omg 2>&1 | grep -c 'File "')"
 assert_contains "--test on the interpreter" "5 test(s): 2 passed, 2 failed, 1 skipped" "$(test_procs --vm --test shop_test.omg)"
 cat > "$TMPDIR_TEST/test_procs/calls_test.omg" <<'EOF'
 ;;;omg
@@ -1366,6 +1370,33 @@ assert_eq "--test: a test that ends the program is not a pass" "  FAIL  test_cou
 exit code 1" "$(test_procs --test ends_test.omg)"
 printf ';;;omg\nimport "std/test" as test\nproc test_x() { test.eq(1, 1 }\n' > "$TMPDIR_TEST/test_procs/broken_test.omg"
 assert_contains "--test on a file that is not written correctly" "FAIL  broken_test.omg (" "$(test_procs --test broken_test.omg)"
+
+# A test that ends the program, or never ends, has failed, and it is said which one it was.
+mkdir -p "$TMPDIR_TEST/test_ends"
+cat > "$TMPDIR_TEST/test_ends/exit_test.omg" <<'EOF'
+;;;omg
+import "std/test" as test
+proc test_fails() { test.check(false, "seen") }
+proc test_exits() { exit(0) }
+proc test_never_run() { test.eq(1, 2) }
+EOF
+printf ';;;omg\nproc test_one() { }\nexit(0)\n' > "$TMPDIR_TEST/test_ends/first_test.omg"
+printf ';;;omg\nproc test_good() { }\nproc test_hangs() { loop true { } }\n' > "$TMPDIR_TEST/test_ends/hang_test.omg"
+printf ';;;omg\nloop true { sleep_ms(10) }\n' > "$TMPDIR_TEST/test_ends/old_test.omg"
+assert_eq "--test: a test that ends the program has failed, and one that never ends is stopped" "  FAIL  test_fails: this is not so: seen
+  FAIL  test_exits: it ended the program, with exit code 0
+        1 test after it did not run
+  FAIL  exit_test.omg (2 tests, N ms)
+  FAIL  first_test.omg: the program ended with exit code 0 before its tests began
+  FAIL  first_test.omg (N ms)
+  FAIL  test_hangs: it was not done after 1 s and was stopped (--timeout <seconds>)
+  FAIL  hang_test.omg (2 tests, N ms)
+  FAIL  old_test.omg: it was not done after 1 s and was stopped (--timeout <seconds>)
+  FAIL  old_test.omg (N ms)
+---
+6 test(s): 1 passed, 5 failed (N ms)
+exit code 1" "$(cd "$TMPDIR_TEST/test_ends" && "$OMG_NATIVE" --test --timeout 1 2>&1 | grep -v 'File "\|proc test_fails\|\^' |
+    tr -d '\r' | sed -E 's/[0-9]+ ms/N ms/'; echo "exit code ${PIPESTATUS[0]}")"
 
 # === omg --cover =========================================================
 section "Driver: omg --cover"

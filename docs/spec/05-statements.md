@@ -81,7 +81,7 @@ emit [a, b]                     # [2, 1]
 emit [1, "two"]                 # [1, "two"]
 ```
 
-**[statements.emit-full]** When the disk is full to which the output goes, `emit` and `print` raise a `FileError.Full`. An output that nobody reads any longer, as in `program | head -1`, ends the program without a word: on Linux and macOS by the signal PIPE, on Windows with the exit code 1. To have no output at all is no error.
+**[statements.emit-full]** When the disk is full to which the output goes, `emit` and `print` raise a `FileError.Full`. An output that nobody reads any longer, as in `program | head -1`, ends the program without a word: on Linux and macOS by the signal PIPE, on Windows with the exit code 1. That is also so when whoever started the program has that signal ignored; only a program that itself asks for that, with `signal_action`, goes on. To have no output at all is no error.
 
 Tested with `tests/builtins.sh` and `tests/process.sh`.
 

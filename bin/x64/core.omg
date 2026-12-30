@@ -143,14 +143,8 @@ proc rt_big_asked(size) {
     return 0
 }
 
-# Room that is put aside for what is said when there is no memory left. No page of it is
-# used before that, so it costs a program nothing but addresses.
-alloc LAST_ROOM := 65536
-alloc rt_last_room := 0
-
 proc rt_heap_init() {
-    rt_bins := os_alloc(4096 + LAST_ROOM)
-    rt_last_room := rt_bins + 4096
+    rt_bins := os_alloc(4096)
     return 0
 }
 
@@ -475,6 +469,9 @@ alloc rt_dying := 0
 # proc that gives one back. It is 0 until there is one, so other programs have none of it.
 alloc STANDING := -2
 alloc rt_co_drop := 0
+alloc rt_co_poll := 0          # and what a task does instead of waiting (see "waiting" in builtins.omg)
+alloc rt_co_await := 0
+alloc rt_co_fork := 0          # and this in the copy, after fork()
 
 # Some calls cannot be left standing by a coroutine: those of C, and of a proc of the
 # program that the runtime itself calls and that must come back before anybody else
@@ -1113,11 +1110,6 @@ proc rt_collect() {
         return 0
     }
     alloc room := (holders * 8 + 4095) & -4096
-    if room > 0 and not os_has_room(room) {
-        # No memory for this either. The program goes on without, as far as it gets.
-        rt_count_all()
-        return 0
-    }
     alloc bottom := 0
     if room > 0 {
         bottom := os_alloc(room)
@@ -2676,66 +2668,40 @@ proc rt_trace_line(pc) {
 
 alloc TRACEBACK_HEAD := "Traceback (most recent call last):\n"
 
-alloc rt_where_else := 0       # says it for a program inside of this one (at_no_memory)
-
-# There is no memory left. That is no error that an `except` could take: it would
-# have none for what it does either. The program ends, and says where it was.
-proc rt_out_of_memory() {
-    # Not even for that, or before there was a heap.
-    if rt_last_room == 0 { os_die("out of memory\n") }
-    rt_heap_ptr := rt_last_room
-    rt_heap_end := rt_last_room + LAST_ROOM - 16
-    rt_last_room := 0
-    rt_out_flush()
-    if rt_err != 0 { __poke64(rt_err + 8, 0) }
-    if rt_where_else { __icall0(rt_where_else) }
-    rt_traceback(__rbp(), 0)
-    rt_err_line("out of memory")
-    return os_exit(1)
-}
-
 # `known`: is it an error that comes again, with its places in rt_trail?
 proc rt_traceback(bp, known) {
     rt_buf_str(rt_err_buf(), TRACEBACK_HEAD)
-    # The return addresses that are lines, innermost first. Of those that are not shown
-    # none is kept: there can be a million, and no memory for them. So behind the innermost
-    # is a ring with the outermost.
-    alloc pcs := rt_alloc((2 * TRACE_ENDS + 1) * 8)
-    alloc last := known == 1 ? 0 - 1 : 0
-    alloc near := TRACE_ENDS - last
-    alloc code_end := __peek32(rt_prog_at + 96)
+    # Collect the return addresses that are lines, innermost first.
     alloc depth := 0
-    alloc co := Co(rt_co_now)
     alloc p := bp
+    loop p != 0 {
+        depth := depth + 1
+        p := __peek64(p)
+    }
+    alloc pcs := rt_alloc(depth * 8 + 8)
+    alloc last := known == 1 ? 0 - 1 : 0
+    alloc code_end := __peek32(rt_prog_at + 96)
+    depth := 0
+    p := bp
     loop p != 0 {
         alloc pc := __peek64(p + 8) - 1
         if rt_trace_row(pc) != 0 {
-            __poke64(pcs + (depth < near ? depth : near + (depth - near) % TRACE_ENDS) * 8, pc)
+            __poke64(pcs + depth * 8, pc)
             depth := depth + 1
         }
         # Where it is raised again. In a proc of the compiler's own that is no line.
         if last < 0 and __ult(pc - rt_code_at, code_end) { last := depth }
         p := __peek64(p)
-        # A coroutine has a stack of its own. Who ran it stands still on another one.
-        if p == 0 and co != 0 {
-            co := co.back
-            if co != 0 { p := __peek64(co.sp + 8) }
-        }
     }
     # Outermost first. The one that is raised again is in the trail.
     if last < 0 { last := 0 }
-    alloc more := depth - near - TRACE_ENDS
+    alloc more := depth - last - 2 * TRACE_ENDS
     alloc i := depth
     loop i > last {
         i := i - 1
-        if i < near or i >= depth - TRACE_ENDS {
-            rt_trace_line(__peek64(pcs + (i < near ? i : near + (i - near) % TRACE_ENDS) * 8))
-            # When there is no memory left the text is not to become long.
-            if rt_last_room == 0 and __peek64(rt_err + 8) > 4096 {
-                os_say(__peek64(rt_err), __peek64(rt_err + 8))
-                __poke64(rt_err + 8, 0)
-            }
-        } elif i == near {
+        if i < last + TRACE_ENDS or i >= depth - TRACE_ENDS {
+            rt_trace_line(__peek64(pcs + i * 8))
+        } elif i == last + TRACE_ENDS {
             rt_buf_str(rt_err_buf(), "  ... ")
             rt_buf_int(rt_err_buf(), more)
             rt_buf_str(rt_err_buf(), more == 1 ? " more call ...\n" : " more calls ...\n")
@@ -2936,23 +2902,9 @@ proc rt_arity_error(name, least, most, got) {
 # The code of the version of a proc that takes n arguments, or 0. The rows
 # of its versions with fewer arguments stand behind its own in the program's
 # name table, the one that takes most of them first.
-#
-# For a call with names n has more than the number of arguments (docs/adr/0086). Behind the rows
-# of the shorter versions come those for such calls, each with its n, as many as the upper half of the fourth field says.
 proc rt_row_version(row, n) {
-    alloc more := __peek32(row + 12)
-    if n > 65535 {
-        alloc left := more >> 16
-        row := row + (more & 65535) * 16
-        loop left > 0 {
-            row := row + 16
-            if __peek32(row + 8) == n { return rt_code_at + __peek32(row + 4) }
-            left := left - 1
-        }
-        return 0
-    }
     alloc missing := __peek32(row + 8) - n
-    if missing < 0 or missing > (more & 65535) {
+    if missing < 0 or missing > __peek32(row + 12) {
         return 0
     }
     return rt_code_at + __peek32(row + missing * 16 + 4)
@@ -2974,87 +2926,8 @@ proc rt_closure_arity_error(c, n) {
     alloc hidden := __peek32(c + C_HIDDEN) & 1
     alloc most := __peek64(c + C_NPARAMS)
     alloc row := rt_closure_row(c)
-    alloc least := row == 0 ? most : most - (__peek32(row + 12) & 65535)
-    if n > 65535 { return rt_names_error(c, row, least, n) }
+    alloc least := row == 0 ? most : most - __peek32(row + 12)
     return rt_arity_error(__peek64(c + C_NAME), least - hidden, most - hidden, n - hidden)
-}
-
-# Of the names "width,height" the one with number i, where it begins, or 0 behind the last one.
-proc rt_nth_name(names, i) {
-    alloc end := names + S_DATA + __peek64(names + S_BYTES)
-    alloc p := names + S_DATA
-    loop i > 0 {
-        loop p < end and __peek8(p) != 44 { p := p + 1 }
-        p := p + 1
-        i := i - 1
-    }
-    return p < end ? p : 0
-}
-
-# How long it is.
-proc rt_name_size(names, p) {
-    alloc end := names + S_DATA + __peek64(names + S_BYTES)
-    alloc q := p
-    loop q < end and __peek8(q) != 44 { q := q + 1 }
-    return q - p
-}
-
-# Which of the names is the one with these n bytes? Or -1.
-proc rt_name_place(names, p, n) {
-    alloc i := 0
-    loop true {
-        alloc q := rt_nth_name(names, i)
-        if q == 0 { return -1 }
-        if rt_name_size(names, q) == n and __memcmp(p, q, n) == 0 { return i }
-        i := i + 1
-    }
-    return 0
-}
-
-# A call with names that no version of the proc takes. The compiler says the same about a proc
-# that it knows.
-proc rt_names_error(c, row, least, n) {
-    alloc hidden := __peek32(c + C_HIDDEN) & 1
-    alloc more := __peek32(row + 12)
-    alloc params := rt_data_at + __peek32(row + ((more & 65535) + (more >> 16) + 1) * 16)
-    alloc said := rt_prog_table(5) + (rt_prog(4) - 1) * 16
-    loop __peek32(said + 8) != n >> 16 { said := said - 16 }
-    alloc names := rt_data_at + __peek32(said)
-    alloc given := 0
-    loop rt_nth_name(names, given) != 0 { given := given + 1 }
-    alloc by_place := (n & 65535) - given
-    alloc b := rt_buf_new()
-    rt_buf_byte(b, 39)
-    rt_buf_str(b, __peek64(c + C_NAME))
-    rt_buf_byte(b, 39)
-    alloc i := 0
-    loop i < given {
-        alloc p := rt_nth_name(names, i)
-        alloc size := rt_name_size(names, p)
-        alloc at := rt_name_place(params, p, size)
-        if at < hidden or at < by_place {
-            rt_buf_str(b, at < hidden ? " has no parameter '" : " gets two values for '")
-            rt_buf_add(b, p, size)
-            rt_buf_str(b, at < hidden ? "'" : "', the first one by its place")
-            return rt_throw("TypeError", rt_buf_finish(b))
-        }
-        i := i + 1
-    }
-    i := by_place
-    loop i < least {
-        alloc p := rt_nth_name(params, i)
-        if p == 0 { break }
-        if rt_name_place(names, p, rt_name_size(params, p)) < 0 {
-            rt_buf_str(b, " gets no value for '")
-            rt_buf_add(b, p, rt_name_size(params, p))
-            rt_buf_byte(b, 39)
-            return rt_throw("TypeError", rt_buf_finish(b))
-        }
-        i := i + 1
-    }
-    alloc many := by_place > __peek64(c + C_NPARAMS)
-    rt_buf_str(b, many ? " gets more arguments than it has parameters" : " takes its arguments by their place")
-    return rt_throw("TypeError", rt_buf_finish(b))
 }
 
 # Where to go with n arguments, or an error.
@@ -3221,8 +3094,7 @@ alloc METHOD_WAYS := 512
 # The row for objects with these marks: .method looks there first (gen_find_method in
 # native-x64.omg). Shapes that are made one after the other, as those of classes that
 # belong together, get rows of their own. A name is 32 bytes before its first letter,
-# so that one with a number below 32 added is no other name. For more arguments, and
-# those with names, 0.
+# so that one with a number below 32 added is no other name. For more arguments: 0.
 proc rt_method_way(marks, name, n) {
     if n > 31 { return 0 }
     if rt_method_ways == 0 {
@@ -3239,7 +3111,6 @@ proc rt_method_keep(way, marks, name, n, m, code, d) {
         d := __peek64(rt_dict_find(__peek64(__peek64(d + D_ENTRIES) + 16), "__methods__", rt_hash_methods) + 16)
         __poke32(d + D_FROZEN, __peek32(d + D_FROZEN) | WATCHED)
     }
-    if way == 0 { return 0 }
     __poke64(way, marks)
     __poke64(way + 8, name + n)
     __poke64(way + 16, m)
@@ -3266,7 +3137,7 @@ proc rt_methods_changed() {
         site := __peek64(site + 24)
     }
     if rt_method_ways != 0 { __memset(rt_method_ways, 0, METHOD_WAYS * 32) }
-    rt_classes_age := rt_classes_age + 1
+    rt_fits_changed()
     return 0
 }
 
@@ -3285,7 +3156,7 @@ proc rt_key_changed(d, h) {
     if shape >= HAS_SHAPES and (h == rt_hash_methods or h == rt_hash_call or h == rt_str_hash("__new__")) {
         rt_methods_changed()
     }
-    if h == rt_hash_parent { rt_classes_age := rt_classes_age + 1 }
+    if h == rt_hash_parent { rt_fits_changed() }
     return 0
 }
 
@@ -3309,7 +3180,8 @@ proc rt_dict_guard(d) {
 # and all others pay nothing.
 
 # Is the value of this type? The bits of `kinds` are the numbers of type_of(), 256 is
-# a list of bytes, 512 what can be called and is no proc.
+# a list of bytes, 512 what can be called and is no proc. In the list `classes` stand
+# classes, and for an interface a list with the names that it asks for.
 proc rt_fits(tag, v, kinds, classes) {
     if tag == T_DICT {
         if kinds & 64 { return 1 }
@@ -3318,9 +3190,9 @@ proc rt_fits(tag, v, kinds, classes) {
             if rt_dict_find(v, "__omg_class__", rt_str_hash("__omg_class__")) != 0 { return 1 }
         }
         alloc i := 0
-        loop i < __peek64(classes + L_LEN) {
+        loop classes != 0 and i < __peek64(classes + L_LEN) {
             alloc at := __peek64(classes + L_ITEMS) + i * 16
-            if __peek64(at + 8) == T_DICT and rt_is_a(v, __peek64(at)) { return 1 }
+            if rt_fits_one(v, __peek64(at + 8), __peek64(at)) { return 1 }
             i := i + 1
         }
         return 0
@@ -3342,12 +3214,78 @@ proc rt_kind_number(tag) {
 # Is v an object of the class c, or of one below it?
 proc rt_is_a(v, c) { return rt_is_below(rt_dict_in(v, "__class__"), c) }
 
+# Whether objects of a shape are of a class or fit an interface is noted, in rows with [0] the
+# shape [4] the answer [8] the number that the class gives to its objects, or the list with the names of
+# the interface. The answer is another one when the methods of a class change (rt_methods_changed) or the
+# class above it (rt_key_changed).
+alloc rt_fits_rows := 0
+alloc FITS_ROWS := 256
+proc rt_fits_one(v, tag, c) {
+    alloc shape := __peek32(v + D_CLASS)
+    alloc key := tag == T_DICT ? __peek32(c + D_CLASS) : c + 1       # no class has the number of a list
+    if rt_fits_rows == 0 {
+        rt_fits_rows := rt_alloc(FITS_ROWS * 16)
+        __memset(rt_fits_rows, 0, FITS_ROWS * 16)
+    }
+    alloc row := rt_fits_rows + ((shape * 7 + key ^ key >> 5) & (FITS_ROWS - 1)) * 16
+    if __peek32(row) == shape and __peek64(row + 8) == key { return __peek32(row + 4) }
+    alloc fits := tag == T_DICT ? rt_is_a(v, c) : rt_has_all(v, c)
+    if shape <= SHAPE_NONE or shape >= PLAIN { return fits }
+    if tag == T_DICT {
+        if rt_dict_find(c, "__omg_class__", rt_str_hash("__omg_class__")) == 0 or rt_shape_of_class(c) == SHAPE_NONE { return fits }
+        key := __peek32(c + D_CLASS)
+        row := rt_fits_rows + ((shape * 7 + key ^ key >> 5) & (FITS_ROWS - 1)) * 16
+    } else {
+        # The methods are watched.
+        alloc methods := rt_dict_in(rt_dict_in(v, "__class__"), "__methods__")
+        if methods == 0 { return fits }
+        __poke32(methods + D_FROZEN, __peek32(methods + D_FROZEN) | WATCHED)
+    }
+    alloc before := __peek64(row + 8)
+    # The row holds the list, so that no other one can be where it is.
+    if key > 0xFFFFFFFF { rt_inc(T_LIST, c) }
+    __poke32(row, shape)
+    __poke32(row + 4, fits)
+    __poke64(row + 8, key)
+    if before > 0xFFFFFFFF { rt_drop(T_LIST, before - 1) }
+    return fits
+}
+
+proc rt_fits_changed() {
+    rt_classes_age := rt_classes_age + 1
+    alloc i := 0
+    loop rt_fits_rows != 0 and i < FITS_ROWS * 16 {
+        alloc key := __peek64(rt_fits_rows + i + 8)
+        __poke64(rt_fits_rows + i, 0)
+        __poke64(rt_fits_rows + i + 8, 0)
+        if key > 0xFFFFFFFF { rt_drop(T_LIST, key - 1) }
+        i := i + 16
+    }
+    return 0
+}
+
+# Has the dict all these names, itself or as methods?
+proc rt_has_all(d, names) {
+    alloc at := __peek64(names + L_ITEMS)
+    alloc end := at + __peek64(names + L_LEN) * 16
+    loop at < end {
+        alloc name := __peek64(at)
+        if __peek64(at + 8) != T_STR { return 0 }
+        alloc h := rt_str_hash(name)
+        if rt_dict_find(d, name, h) == 0 and rt_method_of(d, name, h) == 0 { return 0 }
+        at := at + 16
+    }
+    return 1
+}
+
 # Is `up` the class c, or one below it? The class itself counts, not a copy of it.
 proc rt_is_below(up, c) {
+    alloc at := up
     alloc steps := 0
-    loop up != 0 and steps < 100000 {
-        if up == c { return 1 }
-        up := rt_dict_in(up, "__parent__")
+    loop at != 0 and steps < 100000 {
+        if at == c { return 1 }
+        alloc e := rt_dict_find(at, "__parent__", rt_hash_parent)
+        at := e != 0 and __peek64(e + 24) == T_DICT ? __peek64(e + 16) : 0
         steps := steps + 1
     }
     return 0
@@ -3664,7 +3602,6 @@ proc rt_call_prep(slot, n, owned) {
 # The same for `value.name(...)`, with the value in the slot, which has a
 # count on it. A field comes before a method.
 proc rt_method_prep(slot, name, n, site) {
-    n := n & 0x7fffffff         # there are more bits for .method
     alloc d := __peek64(slot)
     if __peek64(slot + 8) != T_DICT {
         return rt_attr_error(__peek64(slot + 8), name)
@@ -3674,8 +3611,7 @@ proc rt_method_prep(slot, name, n, site) {
     alloc way := 0
     # Large dicts and modules, and those with other keys than the program's own texts, have
     # PLAIN + SHAPE_NONE, all of them: that says nothing about where a field is.
-    alloc known_shape := shape > SHAPE_NONE and shape < HAS_SHAPES and shape != PLAIN + SHAPE_NONE
-    if known_shape {
+    if shape > SHAPE_NONE and shape < HAS_SHAPES and shape != PLAIN + SHAPE_NONE {
         way := rt_method_way(marks, name, n)
         if way != 0 and __peek64(way) == marks and __peek64(way + 8) == name + n {
             alloc known := __peek64(way + 24)
@@ -3700,7 +3636,7 @@ proc rt_method_prep(slot, name, n, site) {
         rt_call_closure := m
         rt_call_self := 1
         alloc code := __peek64(m + C_NPARAMS) == n + 1 ? __peek64(m + C_CODE) : rt_closure_code(m, n + 1)
-        if known_shape {
+        if way != 0 {
             rt_method_keep(way, marks, name, n, m, code, d)
             rt_method_note(site, marks, m, code)
         }
@@ -4321,7 +4257,7 @@ proc rt_dict_add(d, key, h, tag, v) {
         shape := __peek64(d + D_USED) >= PLAIN_MOST and shape >= PLAIN ? PLAIN + SHAPE_NONE : rt_shape_with(shape, key)
     }
     if h == rt_hash_call and shape >= HAS_SHAPES { rt_methods_changed() }
-    if h == rt_hash_parent { rt_classes_age := rt_classes_age + 1 }
+    if h == rt_hash_parent { rt_fits_changed() }
     if tag == T_DICT and __peek32(v + D_FROZEN) & (FROZEN | GIVES_TYPES) { rt_marks_for(d, key, v) }
     if h == rt_hash_class and rt_str_eq(key, "__class__") {
         shape := SHAPE_NONE
@@ -5196,6 +5132,8 @@ proc rt_err_order(at, bt) {
     rt_buf_str(b, " and ")
     rt_buf_kind(b, bt)
     rt_buf_str(b, " have no order")
+    # `a < b < c` compares what `a < b` gives with `c`.
+    if at == T_BOOL and (bt == T_INT or bt == T_FLOAT) { rt_buf_str(b, ": a < b < c is written a < b and b < c") }
     return rt_throw("TypeError", rt_buf_finish(b))
 }
 

@@ -251,6 +251,22 @@ bad_program "types where nothing is declared" 'alloc a := 1\n[a: Int] := [2]\n' 
 bad_program "two types in one pattern"   'alloc [a: Int, a: Int] := [1, 2]\n'    "'a' has a type already"
 bad_program "two loops, two types"       'proc f() {\n  for x: Int in [] {}\n  for x: String in [] {}\n}\n' "'x' cannot be String, it is Int on line 3"
 bad_program "a class behind a variable"  'class D {}\ntype P := D | Int\nproc f(D, x: P) { return x }\n' "'D' is a variable here"
+bad_program "an interface in a proc"     'proc f() {\n  interface A { alloc x: Int }\n}\n' "An interface is declared at the top level of a file on line 3"
+bad_program "an interface without a name" 'interface { alloc x: Int }\n'         "Unexpected token"
+bad_program "an interface with a kind's name" 'interface Int { alloc x: Int }\n' "'Int' is a kind of value already"
+bad_program "a field without a type in an interface" 'interface A { alloc x := 5 }\n' "A field of an interface needs a type"
+bad_program "a value in an interface"    'interface A { alloc x: Int := 5 }\n'  "A field of an interface has no value"
+bad_program "a body in an interface"     'interface A { proc f() { } }\n'       "A proc of an interface has no body"
+bad_program "a name alone in an interface" 'interface A { x: Int }\n'           "An interface has only fields"
+bad_program "a name twice in an interface" 'interface A { alloc x: Int  proc x() }\n' "Duplicate name 'x' in interface 'A'"
+bad_program "an interface left open"     'interface A { alloc x: Int\n'         "Expected '}'"
+bad_program "an interface above that is a class" 'class C {}\ninterface A extends C { }\nemit 5 is A\n' "'C' is not an interface"
+bad_program "an interface above itself"  'interface A extends B { }\ninterface B extends A { }\nemit 5 is A\n' "extends itself"
+bad_program "a class below an interface" 'interface A { }\nclass C extends A { }\n' "'A' is an interface. A class does not name those that it fits"
+bad_program "an interface that is called" 'interface A { }\nemit A()\n'         "'A' is a type, not a value on line 3"
+bad_program "a wrong name behind is"     'emit 1 is int\n'                      "There is no type 'int'. It is called 'Int'"
+bad_program "two types behind is"        'emit 1 is Int | String\n'             "Behind 'is' stands one name"
+bad_program "a list type behind is"      'emit [1] is [Int]\n'                  "Behind 'is' stands one name"
 bad_program "is missing rhs"             'emit 1 is\n'                          "Unexpected token"
 bad_program "is not missing rhs"         'emit 1 is not\n'                      "Unexpected token"
 # Expressions over several lines: what is missing is missing in its line.
@@ -266,22 +282,6 @@ bad_program "from a later one, in a proc" 'proc f(a := proc() { return b }, b :=
 bad_program "from itself, not one outside" 'proc g(b) {\n    return proc(a, b := b + 1) { return b }\n}\nemit g(1)(1)\n' "a default value cannot use 'b'"
 bad_program "from a later one, one outside" 'proc g(b) {\n    proc f(a := b, b := 1) { return a }\n    return f()\n}\nemit g(1)\n' "a default value cannot use 'b'"
 bad_program "a call with too few, defaults" 'proc f(a, b := 1) {}\nf()\n'            "expects 1 to 2 arguments, got 0 on line 3"
-# Arguments with names (ADR 86): where what is called is known, before the program runs, also in what never runs.
-bad_program "a name that nothing has"     'proc f(width) {}\nf(widht: 1)\n'              "'f' has no parameter 'widht' (did you mean 'width'?) on line 3"
-bad_program "a name in a proc of its own" 'proc f(a) {}\nproc g() {\nf(b: 2) }\n'     "'f' has no parameter 'b' on line 4"
-bad_program "a name twice"                'proc f(a) {}\nf(a: 1, a: 2)\n'                "'a' gets two values on line 3"
-bad_program "by its place and its name"   'proc f(a, b) {}\nf(1, a: 2)\n'               "'f' gets two values for 'a', the first one by its place on line 3"
-bad_program "a parameter without a value" 'proc f(a, b := 1) {}\nf(b: 2)\n'             "'f' gets no value for 'a' on line 3"
-bad_program "a value behind the names"    'proc f(a, b) {}\nf(b: 1, 2)\n'               "An argument without a name stands before those with one on line 3"
-bad_program "a name for the proc alone"   'proc f(_a) {}\nf(_a: 1)\n'                   "'_a' is a name that no caller can use, as it begins with '_' on line 3"
-bad_program "a name for a class"          'if false { P(z: 1) }\nclass P { proc init(x) {} }\n' "'P' has no parameter 'z' on line 2"
-bad_program "a value missing for a class" 'class P { proc init(x, y := 1) {} }\nP(y: 1)\n' "'P' gets no value for 'x' on line 3"
-bad_program "a name for the class above"  'class P { proc init(x) {} }\nclass Q extends P { proc init() { super.init(y: 1) } }\n' "'super.init' has no parameter 'y' on line 3"
-bad_program "a name for a builtin"        'emit 1\nemit length(x: "a")\n'               "'length' is built in and takes its arguments by their place, not by the name 'x' on line 3"
-bad_program "a name for raise"            'raise(message: "a")\n'                       "'raise' is built in and takes its arguments by their place"
-bad_program "a name in another file"      'import "std/str" as str\nemit str.trim(text: "a")\n' "'str.trim' has no parameter 'text' on line 3"
-bad_program "a name without a value"      'proc f(a) {}\nf(a: )\n'                      "Unexpected token ')' on line 3"
-bad_program "a name behind a pipe"        'proc f(a, b := 1) {}\nemit 1 |> f(a: 2)\n'         "'f' gets two values for 'a'"
 bad_program "a call with too many, defaults" 'proc f(a, b := 1) {}\nf(1, 2, 3)\n'    "expects 1 to 2 arguments, got 3 on line 3"
 bad_program "a list over lines, no comma" 'emit [1\n 2]\n'                     "Expected ']'"
 
@@ -527,7 +527,7 @@ section "Syntax: hints for people who know another language"
 while IFS= read -r written && IFS= read -r told; do
     printf ';;;omg\n%b\n' "$written" > "$TMPDIR_TEST/hint.omg"
     said=$("$OMG_NATIVE" "$TMPDIR_TEST/hint.omg" 2>&1 | tr -d '\r' |
-        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-zA-Z.]* (\(.*\)) on line .*$/    \1/p' \
+        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-zA-Z0-9._]* (\(.*\)) on line .*$/    \1/p' \
             -e 's/^ModuleImportError: .* (\(.*\)) on line .*$/    \1/p' | head -n 1)
     printf '%s\n%s\n' "$written" "$said"
 done < tests/fixtures/hints.txt > "$TMPDIR_TEST/hints.txt"
@@ -548,7 +548,7 @@ assert_contains "and they are said" "a List has no field or method 'forEach' (it
 
 # What all of these say of the library is there.
 hints_std=$({ sed -n '/^alloc CC_IN_STD := /,/^})/p' src/compiler.omg | grep -o '"[a-z]*\.[a-z_]*"' | tr -d '"'
-    sed -n '/^alloc CC_OTHER_MEMBERS := /,/^})/p' src/compiler.omg | grep -oE '\b(json|csv|random|time|math|str|list|dict|regex|files|path|process)\.[a-z_]+' 
+    sed -n '/^alloc CC_OTHER_MEMBERS := /,/^})/p' src/compiler.omg | grep -oE '\b(json|csv|random|time|math|str|list|dict|regex|files|path|process|crypto|bytes)\.[a-z0-9_]+' 
     printf '%s\n' "$hints_ways" | sed -n 's/^.*=\([a-z]*\.[a-z_]*\)(.*, from std\/[a-z]*$/\1/p'; } | sort -u)
 assert_eq "the library has what the hints say" "" "$(for one in ${hints_std:-none.at_all}; do
     grep -qE "^(proc|class) ${one#*.}\\b" "std/${one%%.*}.omg" || echo "$one"
@@ -632,13 +632,13 @@ UndefinedIdentError: math.gone_b on line 3 in FILE
   3:35 | proc f() { if false { return math.gone_b(1) } }
        |                                   ^^^^^^"
 names "in types, also those that nothing tests" 'proc f(x: Strng, y: [Lst]): {Dct} { return {} }\ntype Many := [Itm]\nproc g() { for n: Nmb in [] { } }\n' \
-"UndefinedIdentError: Strng on line 1 in FILE
+"UndefinedIdentError: Strng (did you mean 'String'?) on line 1 in FILE
   1:11 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
        |           ^^^^^
-UndefinedIdentError: Lst on line 1 in FILE
+UndefinedIdentError: Lst (did you mean 'List'?) on line 1 in FILE
   1:22 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
        |                      ^^^
-UndefinedIdentError: Dct on line 1 in FILE
+UndefinedIdentError: Dct (did you mean 'Dict'?) on line 1 in FILE
   1:30 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
        |                              ^^^
 UndefinedIdentError: Itm on line 2 in FILE
@@ -647,6 +647,22 @@ UndefinedIdentError: Itm on line 2 in FILE
 UndefinedIdentError: Nmb on line 3 in FILE
   3:19 | proc g() { for n: Nmb in [] { } }
        |                   ^^^"
+names "in an interface" 'interface A extends Nmd { alloc a: Agd\n proc f(b: [Bd]): Res }\nemit 5 is Shp\n' \
+"UndefinedIdentError: Nmd on line 1 in FILE
+  1:21 | interface A extends Nmd { alloc a: Agd
+       |                     ^^^
+UndefinedIdentError: Agd on line 1 in FILE
+  1:36 | interface A extends Nmd { alloc a: Agd
+       |                                    ^^^
+UndefinedIdentError: Bd on line 2 in FILE
+  2:13 |  proc f(b: [Bd]): Res }
+       |             ^^
+UndefinedIdentError: Res on line 2 in FILE
+  2:19 |  proc f(b: [Bd]): Res }
+       |                   ^^^
+UndefinedIdentError: Shp on line 3 in FILE
+  3:11 | emit 5 is Shp
+       |           ^^^"
 names "in the types of fields" 'class A { alloc b: B?  alloc c: Ct := 1 }\nclass B { alloc many: [Dg]\n static alloc made: proc(A): Fx }\nproc p() { class D { alloc e: [E]  alloc g: [G] }\n class E { } }\n' \
 "UndefinedIdentError: Ct on line 1 in FILE
   1:33 | class A { alloc b: B?  alloc c: Ct := 1 }
