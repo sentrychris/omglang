@@ -4835,7 +4835,7 @@ function omg_go_sleep(n) {
         omg_is_gen = false;
         return omg_sleep_ms(n);
     }
-    const out = omg_co_slept(omg_go_wait(n > 0 ? omg_clock_ms() + Number(n) : 0));
+    const out = omg_co_slept(omg_go_wait(n > 0 ? omg_clock_ms() + Math.min(Number(n), 2 ** 52) : 0));
     omg_is_gen = true;
     return out;
 }
