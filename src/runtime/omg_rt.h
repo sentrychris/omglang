@@ -16237,11 +16237,14 @@ static int omg_co_stands(omg_sock_t *socks, const char *other, const char *want,
     return c->fail ? OMG_STOPPED : 0;
 }
 
+/* More than 2 ** 52 milliseconds are as good as for ever, and the moment must not run over. */
+static int64_t omg_co_long(int64_t ms) { return ms > (int64_t)1 << 52 ? (int64_t)1 << 52 : ms; }
+
 /* omg_wait_many() in a task. */
 static int omg_co_awaits(omg_sock_t *socks, const char *other, const char *want, char *ready, int n, int64_t ms) {
     int r = n > 0 ? omg_poll_many(socks, other, want, ready, n, 0, 0) : 0;
     if (r != 0 || ms == 0) return r;
-    int64_t until = ms < 0 ? -1 : omg_ticks() + ms;
+    int64_t until = ms < 0 ? -1 : omg_ticks() + omg_co_long(ms);
     for (;;) {
         if (omg_co_stands(socks, other, want, n, until) == OMG_STOPPED) return OMG_STOPPED;
         if (n > 0) r = omg_poll_many(socks, other, want, ready, n, 0, 0);
@@ -16288,7 +16291,7 @@ static void omg_co_forked(void) {
 /* In a task others go on while it sleeps. */
 static int omg_co_sleeps(int64_t ms) {
     if (!omg_co_task) return 0;
-    omg_dec(omg_builtin_co_wait(omg_int(ms > 0 ? omg_builtin_clock_ms().v.i + ms : 0)));
+    omg_dec(omg_builtin_co_wait(omg_int(ms > 0 ? omg_builtin_clock_ms().v.i + omg_co_long(ms) : 0)));
     return 1;
 }
 
