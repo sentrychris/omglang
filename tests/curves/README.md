@@ -1,15 +1,14 @@
 # Tests of the curves and RSA
 
 [`tests/curves.sh`](../curves.sh) runs these. They test
-[`std/tls/p256.omg`](../../std/tls/p256.omg), `p384.omg`, `p521.omg` and
-`rsa.omg`, and what is under them: `curve.omg`, `numbers.omg` and the files in
-`fields/`, which [`tools/dev/mkfields.omg`](../../tools/dev/mkfields.omg)
-writes.
+[`std/crypto/p256.omg`](../../std/crypto/p256.omg), `p384.omg`, `p521.omg` and
+`rsa.omg`, and what is under them: `curve.omg` and `steps.omg`. `curve25519.omg` only has its
+steps counted here; its results are asked for in `tests/conformance/curve25519.omg`, by `ssh`, and with
+Project Wycheproof's vectors. The arithmetic
+itself is a builtin of the runtime
+([ADR 123](../../docs/adr/0123-secrets-in-constant-steps.md)), and
+`tests/conformance/numbers_private.omg` compares it with Python's numbers.
 
-- **`numbers_test.omg [COUNT]`** asks each proc that works on numbers, and
-  compares with `tools/browser/pk.omg`, which has them in another and simpler
-  way. Many of the questions have limbs at the ends of what a limb can be, and
-  numbers as large as a proc says it takes.
 - **`points_test.omg [COUNT]`** has secrets at the ends of what they can be, the
   few for which adding meets the same point twice, signatures that make
   `verify` do that, points and signatures that are none, and those of

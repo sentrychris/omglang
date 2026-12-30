@@ -29,7 +29,12 @@ is a decision (which nonce, how long, what an error is) stays in `std/crypto`, i
 squared n times, plus, minus, change places if, take one of sixteen, take if). What X25519, a curve or RSA computes is such
 a row, written down by the library, and is done in one call. So the formulas of a curve stay in OMG, where they can be read beside
 the papers they come from, and only the products are in four runtimes. A bit of a secret is a byte in a step
-that says whether or which, never which step comes next.
+that says whether or which, never which step comes next. [`std/crypto/steps.omg`](../../std/crypto/steps.omg) turns lines like
+`x = a * b` into such rows; `curve25519.omg`, `curve.omg` and `rsa.omg` beside it are written in them, for `std/tls` and the programs.
+
+**RSA has a second fence.** The number to be signed is multiplied by the power of a chance number first, so that who chooses it does
+not know what is worked with, and each result is checked with the public half before it leaves: one wrong result, by a fault of the
+machine, would give the key away.
 
 **They are private.** Their names begin with `_omg_` and stand in `cc_private_builtins` of `compiler.omg`. No manual, hint
 or editor knows them, and they may change with every version. The compiler does not forbid them elsewhere, since the tests
@@ -76,6 +81,8 @@ that a tag was wrong.
 - The four runtimes have each algorithm once: a fault in one is found by the others and by the comparison with
   OpenSSL (`tests/library/crypto.sh`), and what the standards print is in `tests/conformance/digests.omg`, `ciphers.omg` and
   `chacha.omg`; `numbers_private.omg` has sums that Python found as well.
+- The 3,000 generated lines that multiplied for each curve in `std/tls` are gone, with the program that wrote them. RSA with 2,048 bits signs
+  in 0.87 ms (OpenSSL: 0.28), P-256 in 0.06 (0.02), X25519 agrees in 0.08 (0.03).
 - The C runtime promises less: its source has no jump on a secret, but a C compiler may make one. A JavaScript engine
   may do anything. The comment of `std/crypto` says so.
 - **Nobody outside of this project has reviewed it.** That stays the first thing to be done about cryptography

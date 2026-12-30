@@ -14,7 +14,7 @@ and the packages use the same code.
 | `std/net.omg` | Every wait is in `_wait`, and every new connection in `_dial` |
 | `std/tls/engine.omg`, `client.omg`, `server.omg` | TLS without a network: bytes in, bytes out |
 | `std/tls/trust.omg` | Whom to believe: authorities, names, revoked certificates |
-| `std/tls/numbers.omg`, `fields/`, `p256.omg` and so on | Curves and RSA. `fields/` is written by `tools/dev/mkfields.omg` |
+| `std/crypto/steps.omg`, `curve25519.omg`, `p256.omg`, `rsa.omg` and so on | Curves and RSA, as rows of steps for `_omg_numbers` ([ADR 123](../adr/0123-secrets-in-constant-steps.md)) |
 | `std/fetch/wire.omg` | HTTP from the side of a client, `std/http/reading.omg` and `loop.omg` from that of a server |
 | `std/websocket/engine.omg` | Frames, without a network |
 | `tools/lib/http.omg`, `inflate.omg`, `tools/browser/tls.omg` and others | Only hand on the old names |
@@ -31,7 +31,6 @@ leave that part out where it is not installed.
   instructions with valgrind, on Linux x86-64.
 - A new cipher, version or authority may come with any release. A limit gets smaller only as a repair of
   security. Both go into the changelog.
-- The parts of `std/tls` for the mathematics may not import anything that programs without TLS then carry.
 
 ## Traps
 
@@ -39,7 +38,6 @@ leave that part out where it is not installed.
   test, and do not commit that.
 - `std/tls/trust.omg` with its list of names costs 0.7 seconds of compiling, `std/fetch` 0.3 to 0.5. A program
   with TLS has 2.8 MB.
-- Through C the curves take minutes with `-O3`. The tests use `-O0` or leave it out.
 - A list of bytes made by a program is a list of numbers until `to_bytes`: slow, and other code.
 
 ## What it does not do
@@ -63,4 +61,3 @@ leave that part out where it is not installed.
 1. Tasks ([ADR 76](../adr/0076-tasks.md)): one task for each visitor, a handler that may wait, and
    WebSockets at the port of the server.
 2. HTTP/2, for both sides.
-3. The multiplication with two halves as a builtin (ADR 101) in `fields/`, and what else makes TLS faster.
