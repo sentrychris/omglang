@@ -1,6 +1,6 @@
 # The programs in examples/ that somebody could use and that want to be told what
 # with. The suites `manual` and `sanitize` run them.
-USEFUL="access_log duplicates flashcards habits site"
+USEFUL="access_log duplicates flashcards habits site talk"
 
 # useful DIR COMMAND...: run them all with this command, with their files in DIR,
 # and compare with tests/fixtures/examples.expected.
@@ -26,6 +26,17 @@ useful() {
         printf '{"Read": ["2026-12-28", "2026-12-27", "2026-12-25"], "Rest": []}' > "$work/habits.json"
         "$@" examples/habits.omg --file "$work/habits.json" --today 2026-12-29 --picture "$work/habits.png"
         od -An -c -j1 -N3 "$work/habits.png"
+        local port=$((20000 + $$ % 10000 + RANDOM % 20000)) room tries
+        "$@" examples/talk.omg --room --port "$port" > "$work/room" 2>&1 &
+        room=$!
+        for tries in 1 2 3 4 5 6 7 8 9 10; do
+            [ -s "$work/room" ] && break
+            sleep 1
+        done
+        { sleep 1; printf 'is anybody here?\n'; sleep 2; } | "$@" examples/talk.omg Ada --port "$port"
+        kill "$room"
+        wait "$room" 2>/dev/null
+        tail -n +2 "$work/room"
     } 2>&1 | tr -d '\r' | sed "s|$work|WORK|g" > "$work/out"
     diff tests/fixtures/examples.expected "$work/out"
 }
