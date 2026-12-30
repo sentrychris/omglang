@@ -30,6 +30,15 @@ The last parameter of each proc is a dict of options, which may be left out:
 | `columns` | with dicts: the names of the columns |
 | `line_end` | for `stringify`: `"\n"` if left out. RFC 4180 has `"\r\n"` |
 
+The text is UTF-8. A file from an old program or an old Excel often is not, and then a row with other
+bytes in it is a ValueError that names the line, because "M\xfcller" is no text and would
+be wrong everywhere it goes. `std/charset` reads the other alphabets:
+
+```omg
+import "std/charset" as charset
+csv.each(charset.Reader("list.csv", "windows-1252"), show)
+```
+
 A table that is too large for the memory is read row by row with `each` or a `Reader`, and written
 with `out.line(csv.stringify([row]))`, where `out` is a Writer of `std/io`.
 
