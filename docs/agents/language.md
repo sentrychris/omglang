@@ -912,7 +912,7 @@ every module, with its parameters, their types and one sentence. Each module has
 - `files`, `path`, `cli`, `term` (colours, tables and questions), `process`, `test`
 - `errors` (the kind and the words of an error that a program holds)
 - `time` (dates and zones; a moment is an Int, the milliseconds of `time_ms()`)
-- `json`, `yaml`, `toml`, `csv`, `url`, `crypto`
+- `json`, `yaml`, `toml`, `csv`, `url`, `crypto`, `mail`
 - `ui` (programs with windows), `tasks` (waiting for many things at once), `workers` (the same work on all processors), `ffi` (libraries in C)
 
 These pages are made from the comments in `std/`
