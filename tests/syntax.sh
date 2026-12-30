@@ -296,6 +296,7 @@ bad_program "a name for the class above"  'class P { proc init(x) {} }\nclass Q 
 bad_program "a name for a builtin"        'emit 1\nemit length(x: "a")\n'               "'length' is built in and takes its arguments by their place, not by the name 'x' on line 3"
 bad_program "a name for raise"            'raise(message: "a")\n'                       "'raise' is built in and takes its arguments by their place"
 bad_program "a name in another file"      'import "std/str" as str\nemit str.trim(text: "a")\n' "'str.trim' has no parameter 'text' on line 3"
+bad_program "a name above the import"     'proc f() { return str.trim(text: "a") }\nimport "std/str" as str\nemit f()\n' "'str.trim' has no parameter 'text' on line 2"
 bad_program "a name without a value"      'proc f(a) {}\nf(a: )\n'                      "Unexpected token ')' on line 3"
 bad_program "a name behind a pipe"        'proc f(a, b := 1) {}\nemit 1 |> f(a: 2)\n'         "'f' gets two values for 'a'"
 bad_program "a call with too many, defaults" 'proc f(a, b := 1) {}\nf(1, 2, 3)\n'    "expects 1 to 2 arguments, got 3 on line 3"
@@ -765,7 +766,8 @@ UndefinedIdentError: exit (it is called with parentheses: exit()) on line 5 in F
       | ^^^^"
 # The same in procs above the import, and below one that stands behind a call; not where the name
 # means something else.
-names "of a module that is imported further down" 'proc f() { return m.sum(1, 2) }\nproc g(m) { return m.nope(1, 2) }\nif false { emit m.nope }\nemit length([])\nimport "std/list" as m\nproc h() { return m.sum(1, 2, 3) + m.smu([1]) }\nproc i() { alloc m := {x: 1}\n return m.x }\n' \
+printf ';;;omg\nclass Shape { proc init(v) { self.v := v } }\n' > "$TMPDIR_TEST/names_class.omg"
+names "of a module that is imported further down" 'proc f() { return m.sum(1, 2) }\nproc g(m) { return m.nope(1, 2) }\nif false { emit m.nope }\nemit length([])\nimport "std/list" as m\nproc h() { return m.sum(1, 2, 3) + m.smu([1]) }\nproc i() { alloc m := {x: 1}\n return m.x }\nproc j() { return c.Shape(1, 2) }\nimport "names_class.omg" as c\n' \
 "SyntaxError: function 'm.sum' expects 1 argument, got 2 on line 1 in FILE
   1:21 | proc f() { return m.sum(1, 2) }
        |                     ^^^
@@ -777,7 +779,10 @@ SyntaxError: function 'm.sum' expects 1 argument, got 3 on line 6 in FILE
        |                     ^^^
 UndefinedIdentError: m.smu (did you mean 'm.sum'?) on line 6 in FILE
   6:38 | proc h() { return m.sum(1, 2, 3) + m.smu([1]) }
-       |                                      ^^^"
+       |                                      ^^^
+SyntaxError: function 'c.Shape' expects 1 argument, got 2 on line 9 in FILE
+  9:21 | proc j() { return c.Shape(1, 2) }
+       |                     ^^^^^"
 
 # What was probably meant: what is said about each name in a program of its own line.
 cat > "$TMPDIR_TEST/meant_names.omg" <<'EOF'
