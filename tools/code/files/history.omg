@@ -1,0 +1,387 @@
+;;;omg
+
+# tools/code/files/history.omg
+#
+# Where one was: Go Back and Go Forward, the last place that was changed, the editors in the order of their use (Ctrl+Tab). The rules are those of
+# VS Code: a step of fewer than ten lines is no new place, and there are three lists, one of all places, one of changes and one of jumps such as
+# Go to Definition. Whoever opens an editor for a jump says so: wb.editors.open(uri, {selection: ..., reason: "jump"}), or "navigation" for a symbol
+# that was chosen from a list.
+#
+#     wb.places.stack().go_back("all")      # "all", "edits" or "jumps"
+
+import "std/path" as path
+import "../../ui/core.omg" as core
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "about.omg" as about
+import "icons.omg" as icons
+
+alloc MOST := 50                       # places in a list
+alloc NEAR := 10                       # lines: what is closer is the same place
+
+# How far two places of one text are from each other: "same" line, "near" or "far".
+proc compared(a: Dict, b: Dict): String { return a.line == b.line ? "same" : (abs(a.line - b.line) < NEAR ? "near" : "far") }
+proc is_page(a: Dict, b: Dict): Bool { return a.group == b.group and a.uri == b.uri and a.kind == b.kind }
+
+# One list. A place: {group: its number, uri, kind, line: none for a page without a text, selection}
+class Stack {
+    alloc at := -1
+    alloc before := -1                 # where we were before the last step
+    alloc going := false               # on the way to a place of this list
+    alloc state := none                # the last place that was heard of, with its reason
+    proc init(places, sort: String) {
+        self.places := places
+        self.sort := sort
+        self.list := []
+    }
+    proc now(): Dict? { return self.at >= 0 and self.at < length(self.list) ? self.list[self.at] : none }
+    # Somebody is at a place. reason: "", "user", "edit", "navigation", "jump"
+    proc tell(p: Dict?, reason: String) {
+        if self.going {
+            self.state := p == none or p.line == none ? none : {place: p, reason: reason}
+            return none
+        }
+        if p == none {
+            self.state := none
+            return none
+        }
+        if p.line == none {
+            self.state := none
+            alloc c := self.now()
+            return c != none and is_page(c, p) ? none : self.put(p, false)
+        }
+        alloc fresh := {place: p, reason: reason}
+        alloc is_new := self.state == none or is_step(self.state.place, p, reason)
+        self.state := fresh
+        return self.put(p, not is_new)
+    }
+    proc put(p: Dict, over: Bool) {
+        alloc c := self.now()
+        if c != none and (over or is_covered(c, p)) { self.list[self.at] := p } else {
+            self.list := [*self.list[:self.at + 1], p]
+            if length(self.list) > MOST {
+                self.list := self.list[1:]
+                if self.before >= 0 { self.before -= 1 }
+            } else { self.step_to(self.at + 1) }
+        }
+        return self.places.on_change.fire(none)
+    }
+    proc step_to(i: Int) {
+        self.before := self.at
+        self.at := i
+        return none
+    }
+    proc can_back(): Bool { return self.at > 0 }
+    proc can_forward(): Bool { return length(self.list) > self.at + 1 }
+    proc can_last(): Bool { return length(self.list) > 0 }
+    proc back() { return self.go_now() or not self.can_back() ? none : self.go(self.at - 1) }
+    proc forward() { return self.go_now() or not self.can_forward() ? none : self.go(self.at + 1) }
+    proc previous() {
+        if self.go_now() { return none }
+        return self.before < 0 ? (self.can_back() ? self.go(self.at - 1) : none) : self.go(self.before)
+    }
+    proc last() { return self.can_last() ? self.go(length(self.list) - 1) : none }
+    # Changes and jumps: first to the one that we are at, when we have gone away from it since.
+    proc go_now(): Bool {
+        if self.sort == "all" { return false }
+        alloc c := self.now()
+        alloc p := self.places.here()
+        if c != none and p != none and c.line != none and p.line != none and is_page(c, p) and compared(c, p) == "same" { return false }
+        self.show()
+        return true
+    }
+    proc go(i: Int) {
+        self.step_to(i)
+        self.places.on_change.fire(none)
+        return self.show()
+    }
+    proc show() {
+        alloc p := self.now()
+        if p == none { return none }
+        self.going := true
+        try { self.places.open(p) } finally { self.going := false }
+        return none
+    }
+    # Places that nobody can go to any more. gone: proc(place)
+    proc remove(gone: Proc) {
+        alloc rest := [p for p in self.list if not gone(p)]
+        if length(rest) == length(self.list) { return none }
+        self.list := []
+        for p2 in rest { if length(self.list) == 0 or not is_covered(p2, self.list[-1]) { append(self.list, p2) } }
+        self.at := length(self.list) - 1
+        self.before := -1
+        return self.places.on_change.fire(none)
+    }
+    proc clear() {
+        self.list := []
+        self.at := -1
+        self.before := -1
+        return none
+    }
+}
+# Is the way from one place to the next one worth an entry?
+proc is_step(a: Dict, b: Dict, reason: String): Bool {
+    if not is_page(a, b) or a.line == none or b.line == none { return true }
+    alloc c := compared(a, b)
+    return c == "far" or c == "near" and (reason == "navigation" or reason == "jump")
+}
+# Does the new place `b` say all that `a` says?
+proc is_covered(a: Dict, b: Dict): Bool {
+    if not is_page(a, b) { return false }
+    return a.line == none or b.line != none and compared(a, b) == "same"
+}
+
+# The three lists of a window, of a group or of a page: see workbench.editor.navigationScope.
+class Stacks {
+    proc init(places) {
+        self.all := Stack(places, "all")
+        self.edits := Stack(places, "edits")
+        self.jumps := Stack(places, "jumps")
+        self.each := [self.all, self.edits, self.jumps]
+    }
+    proc of(sort: String) { return sort == "edits" ? self.edits : (sort == "jumps" ? self.jumps : self.all) }
+    proc tell(p: Dict?, reason: String) {
+        alloc was := self.all.now()
+        self.all.tell(p, reason)
+        if reason == "edit" { self.edits.tell(p, reason) } elif (reason == "navigation" or reason == "jump") and not self.all.going {
+            # the place that a jump began at is one, too
+            if reason == "jump" and not self.jumps.going and was != none { self.jumps.put(was, false) }
+            self.jumps.tell(p, reason)
+        }
+        return none
+    }
+}
+
+class Places {
+    alloc bags := {}                   # "" or the number of a group, and of a page -> Stacks
+    alloc last := none                 # the page that was heard of last
+    alloc stops := []
+    alloc walk := none                 # {list, at, group}: on the way through the editors by their use, one after the other
+    alloc walking := false
+    alloc edited := false              # the text has changed, and the caret is not where it will be
+    proc init(wb) {
+        self.wb := wb
+        self.area := wb.editors
+        self.on_change := event.Event()
+        self.area.on_active.on(proc(p) { self.turned(p) })
+        self.area.on_close.on(proc(p) {
+            # what is on no disk cannot be opened again
+            if uris.to_path(p.uri) == "" and p.uri[:9] == "untitled:" and self.area.find(p.uri) == none { self.remove(proc(o) { return o.uri == p.uri }) }
+        })
+        self.area.on_groups.on(proc(g) {
+            alloc there := {o.id: true for o in self.area.groups()}
+            self.remove(proc(o) { return not has_key(there, o.group) })
+            self.tell_context()
+        })
+        wb.files.on_disk.on(proc(e) { if length(e.deleted ?? []) > 0 { self.remove(proc(o) { return uris.to_path(o.uri) != "" and length([p for p in e.deleted if inside(uris.to_path(o.uri), p)]) > 0 and not file_exists(uris.to_path(o.uri)) }) } })
+        wb.files.on_moved.on(proc(e) {
+            alloc from := e["from"]
+            alloc to := e.model.uri
+            for _, b in self.bags { for s in b.each { for o in s.list { if o.uri == from { o.uri := to } } } }
+            return none
+        })
+        wb.settings.on_change.on(proc(e) { if e.affects("workbench.editor.navigationScope") {
+            self.bags := {}
+            self.tell_context()
+        } })
+        self.on_change.on(proc(v) { self.tell_context() })
+    }
+    proc stack() {
+        alloc way := self.wb.settings.get("workbench.editor.navigationScope")
+        alloc g := self.area.group
+        alloc key := way == "editorGroup" ? f"{g.id}" : (way == "editor" ? f"{g.id} " + (g.active == none ? "" : g.active.uri) : "")
+        if not has_key(self.bags, key) { self.bags[key] := Stacks(self) }
+        return self.bags[key]
+    }
+    # The place that we are at.
+    proc here(): Dict? {
+        alloc p := self.area.active
+        return p == none ? none : place_in(p)
+    }
+    # Another page is in use: hear of what happens in it.
+    proc turned(p) {
+        if p != none and self.last != none and self.last.id == p.id and p.editor != none and length(self.stops) > 0 { return none }
+        for stop in self.stops { stop() }
+        self.stops := []
+        self.last := p
+        if not self.walking { self.walk := none }
+        if p == none { return self.tell_context() }
+        # on the way to a place in it: that is told in a moment, and nobody was at its first line
+        if self.area.why == "" { self.stack().tell(place_in(p), "") }
+        alloc e := p.editor
+        if e == none { return self.tell_context() }
+        alloc reads := false
+        append(self.stops, e.on_cursor.on(proc(v) {
+            if self.area.active == none or self.area.active.id != p.id { return none }
+            alloc edited := self.edited
+            self.edited := false
+            if v.reason == "model" and not e.focused() and not edited { return none }
+            return self.stack().tell(place_in(p), edited ? "edit" : (self.area.why != "" ? self.area.why : "user"))
+        }))
+        alloc m := e.model
+        if m != none {
+            append(self.stops, m.on_change.on(proc(v) {
+                if (v.flush ?? false) or self.area.active == none or self.area.active.id != p.id or self.wb.win == none { return none }
+                # the caret moves right after that: then its new place counts
+                self.edited := true
+                self.wb.win.after(0, proc() {
+                    if not self.edited { return none }
+                    self.edited := false
+                    if self.area.active != none and self.area.active.id == p.id { self.stack().tell(place_in(p), "edit") }
+                    return none
+                })
+                return none
+            }))
+        }
+        return self.tell_context()
+    }
+    proc open(p: Dict) {
+        alloc g := none
+        for o in self.area.groups() { if o.id == p.group { g := o } }
+        alloc how := {kind: p.kind == "" ? none : p.kind, focus: true}
+        if g != none { how.group := g }
+        if p.selection != none { how.selection := p.selection }
+        return self.area.open(p.uri, how)
+    }
+    proc remove(gone: Proc) {
+        for _, b in self.bags { for s in b.each { s.remove(gone) } }
+        return none
+    }
+    proc clear() {
+        self.bags := {}
+        return self.tell_context()
+    }
+    proc tell_context() {
+        alloc c := self.wb.context
+        alloc s := self.stack()
+        c.set("canNavigateBack", s.all.can_back())
+        c.set("canNavigateForward", s.all.can_forward())
+        c.set("canNavigateBackInNavigationLocations", s.jumps.can_back())
+        c.set("canNavigateForwardInNavigationLocations", s.jumps.can_forward())
+        c.set("canNavigateToLastNavigationLocation", s.jumps.can_last())
+        c.set("canNavigateBackInEditLocations", s.edits.can_back())
+        c.set("canNavigateForwardInEditLocations", s.edits.can_forward())
+        c.set("canNavigateToLastEditLocation", s.edits.can_last())
+        return none
+    }
+
+    # --- the editors by their use ---
+
+    # Pages, the one that was used last first. group: only those in it.
+    proc by_use(group): List {
+        if group != none { return group.recent[::-1] }
+        alloc out := []
+        for p in self.area.pages() {
+            alloc at := length(out)
+            loop at > 0 and out[at - 1].used < p.used { at -= 1 }
+            out := [*out[:at], p, *out[at:]]
+        }
+        return out
+    }
+    # One further in that order; the order stays as it is until something else is done.
+    proc step(by: Int, group) {
+        if self.walk == none or (self.walk.group == none) != (group == none) or group != none and self.walk.group.id != group.id { self.walk := {list: self.by_use(group), at: 0, group: group} }
+        alloc w := self.walk
+        w.list := [p for p in w.list if p.group != none]
+        if length(w.list) == 0 { return none }
+        w.at := (w.at + by + length(w.list)) % length(w.list)
+        self.walking := true
+        try { w.list[w.at].group.turn_to(w.list[w.at], true) } finally { self.walking := false }
+        return none
+    }
+    # Rows for the quick pick.
+    proc rows(list: List): List {
+        alloc out := []
+        alloc wb := self.wb
+        alloc all := self.area.groups()
+        alloc head := 0
+        for p in list {
+            if length(all) > 1 and p.group.id != head {
+                head := p.group.id
+                for i, g in all { if g.id == head { append(out, {kind: "line", text: f"Group {i + 1}"}) } }
+            }
+            alloc page := p
+            append(out, {
+                text: p.title(), detail: p.place("medium"), page: p, tip: p.tip(), icon: proc(x, y, size) { return icons.of_page(wb, page, x, y, size, 0) },
+                buttons: [{icon: p.is_dirty() ? "circle-filled" : "close", tip: p.is_dirty() ? "Unsaved Changes - Close Editor" : "Close Editor", always: p.is_dirty(), run: proc(item) {
+                    wb.editors.close(page, proc(ok) { })
+                    return page.group == none ? "remove" : "refresh"
+                }}]
+            })
+        }
+        return out
+    }
+}
+
+proc place_in(p): Dict {
+    alloc e := p.editor
+    alloc out := {group: p.group == none ? 0 : p.group.id, uri: p.uri, kind: p.kind, line: none, selection: none}
+    if e == none or length(e.selections) == 0 or not has_key(p, "reveal") { return out }
+    alloc s := e.selections[0]
+    out.line := util.least(s[0], s[2])
+    out.selection := s[:4]
+    return out
+}
+proc inside(p: String, folder: String): Bool { return p == folder or p[:length(folder) + 1] == folder + "/" }
+
+proc start(wb) {
+    alloc c := wb.commands
+    alloc area := wb.editors
+    alloc h := Places(wb)
+    wb.places := h
+    proc cmd(id, category, title, when, fn) { return c.add("workbench.action." + id, {title: title, category: category, when: when, run: fn}) }
+    for r in [["", "all", ""], [" in Edit Locations", "edits", "InEditLocations"], [" in Navigation Locations", "jumps", "InNavigationLocations"]] {
+        alloc sort := r[1]
+        cmd("navigateBack" + r[2], "", "Go Back" + r[0], "canNavigateBack" + r[2], proc(args) { return h.stack().of(sort).back() })
+        cmd("navigateForward" + r[2], "", "Go Forward" + r[0], "canNavigateForward" + r[2], proc(args) { return h.stack().of(sort).forward() })
+        cmd(sort == "all" ? "navigateLast" : "navigatePrevious" + r[2], "", "Go Previous" + r[0], sort == "all" ? "" : (sort == "edits" ? "canNavigateToLastEditLocation" : "canNavigateToLastNavigationLocation"), proc(args) { return h.stack().of(sort).previous() })
+    }
+    cmd("navigateToLastEditLocation", "", "Go to Last Edit Location", "canNavigateToLastEditLocation", proc(args) { return h.stack().edits.last() })
+    cmd("navigateToLastNavigationLocation", "", "Go to Last Navigation Location", "canNavigateToLastNavigationLocation", proc(args) { return h.stack().jumps.last() })
+    for r2 in [["navigateBack", "Back", 1], ["navigateForward", "Forward", 2], ["navigateToLastEditLocation", "Last Edit Location", 3]] { wb.menus.add("menubar/go", {command: "workbench.action." + r2[0], title: r2[1], group: f"1_history_nav@{r2[2]}"}) }
+    # the fourth and the fifth button of a mouse
+    wb.mouse_key := proc(name) {
+        if wb.settings.get("workbench.editor.mouseBackForwardToNavigate") == false { return none }
+        return c.run(name == "mouseback" ? "workbench.action.navigateBack" : "workbench.action.navigateForward", none)
+    }
+
+    # --- by their use ---
+
+    cmd("openNextRecentlyUsedEditor", "View", "Open Next Recently Used Editor", "", proc(args) { return h.step(-1, none) })
+    cmd("openPreviousRecentlyUsedEditor", "View", "Open Previous Recently Used Editor", "", proc(args) { return h.step(1, none) })
+    cmd("openNextRecentlyUsedEditorInGroup", "View", "Open Next Recently Used Editor In Group", "", proc(args) { return h.step(-1, area.group) })
+    cmd("openPreviousRecentlyUsedEditorInGroup", "View", "Open Previous Recently Used Editor In Group", "", proc(args) { return h.step(1, area.group) })
+    alloc kinds := [
+        ["edt ", "Show All Opened Editors", "workbench.action.showAllEditors", proc() { return area.pages() }],
+        ["edt mru ", "Show All Opened Editors by Most Recently Used", "workbench.action.showAllEditorsByMostRecentlyUsed", proc() { return h.by_use(none) }],
+        ["edt active ", "Show Editors in Active Group by Most Recently Used", "workbench.action.showEditorsInActiveGroup", proc() { return h.by_use(area.group) }]
+    ]
+    for k in kinds {
+        alloc [prefix, title, id, list] := k
+        wb.quick.add(prefix, {
+            hint: "Type the name of an editor to open it.", help: title, key: id, context: "inEditorsPicker",
+            items: proc(text, give) {
+                alloc rows := h.rows(list())
+                return give(length(rows) == 0 ? [{text: "No open editors", nothing: true}] : rows)
+            },
+            run: proc(item, how) {
+                if (item.page ?? none) == none or item.page.group == none { return none }
+                if how.side ?? false { return area.open(item.page.uri, {side: true, kind: item.page.kind}) }
+                return item.page.group.turn_to(item.page, true)
+            }
+        })
+        c.add(id, {title: title, category: "View", run: proc(args) { return wb.quick.open(prefix, {}) }})
+    }
+    # Ctrl+Tab: the list stays while Ctrl is held, and what is chosen then opens. back: from the other end
+    proc quick(prefix, back) {
+        alloc n := length(prefix == "edt mru " ? area.pages() : area.group.pages)
+        return n == 0 ? none : wb.quick.open(prefix, {navigate: core.CTRL, hide_input: true, at: back ? n - 1 : util.least(1, n - 1)})
+    }
+    cmd("quickOpenPreviousRecentlyUsedEditor", "View", "Quick Open Previous Recently Used Editor", "", proc(args) { return quick("edt mru ", false) })
+    cmd("quickOpenLeastRecentlyUsedEditor", "View", "Quick Open Least Recently Used Editor", "", proc(args) { return quick("edt mru ", true) })
+    cmd("quickOpenPreviousRecentlyUsedEditorInGroup", "View", "Quick Open Previous Recently Used Editor in Group", "", proc(args) { return quick("edt active ", false) })
+    cmd("quickOpenLeastRecentlyUsedEditorInGroup", "View", "Quick Open Least Recently Used Editor in Group", "", proc(args) { return quick("edt active ", true) })
+    h.tell_context()
+    return h
+}
