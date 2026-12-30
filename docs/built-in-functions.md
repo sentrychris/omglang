@@ -341,14 +341,16 @@ them.
 ## Windows and sound
 
 For a window with buttons and fields take [`std/ui`](std/ui.md). These are what it is made of.
-They work in programs run by `omg` or built to machine code, on Linux and Windows.
+They work in programs run by `omg` or built to machine code, on Linux, Windows and macOS.
 [The video page](10-video.md) shows them at work.
 
 | | |
 | --- | --- |
 | `window_open(title, w, h)` | open a window `w` x `h` pixels inside; returns a handle. There can be several |
+| `window_open(title, w, h, {sharp: true})` | the same in the pixels of the screen, which are smaller on many notebooks. Without it the system enlarges the window there |
+| `window_scale()` | how many of those make one pixel of ordinary size, side by side: 1.0, 1.25, 1.5, 2.0 |
 | `window_draw(win, pixels, width)` | show a picture: a list with one int per pixel (`red * 65536 + green * 256 + blue`), in rows of `width`; scaled to fit the window |
-| `window_poll(win)` | what happened to the window: `false`, `["key", name, held]`, `["move", x, y, held]`, `["down", x, y, button, held]`, `["up", x, y, button, held]`, `["wheel", x, y, turn, held]`, `["resize", w, h]` or `["close"]`; never waits |
+| `window_poll(win)` | what happened to the window: `false`, `["key", name, held]`, `["move", x, y, held]`, `["down", x, y, button, held]`, `["up", x, y, button, held]`, `["wheel", x, y, turn, held]`, `["resize", w, h]`, `["scale", s]` for a sharp window that came to a screen with another scale, or `["close"]`; never waits |
 | `window_title(win, title)` | give the window a new title |
 | `window_cursor(win, shape)` | the pointer over the window: `"arrow"`, `"hand"`, `"text"`, `"wait"`, `"move"`, `"size-h"`, `"size-v"`, `"size-down"` or `"size-up"` |
 | `clipboard_get(win)` | the text on the system's clipboard, `""` when there is none |

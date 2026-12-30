@@ -11697,6 +11697,13 @@ static Value omg_builtin_window_open(Value t, Value w, Value h) {
     (void)t; (void)w; (void)h;
     return omg_builtin_window_unavailable("window_open");
 }
+static Value omg_builtin_window_open4(Value t, Value w, Value h, Value options) {
+    (void)options;
+    return omg_builtin_window_open(t, w, h);
+}
+static Value omg_builtin_window_scale(void) {
+    return omg_builtin_window_unavailable("window_scale");
+}
 static Value omg_builtin_window_draw(Value win, Value pixels, Value w) {
     (void)win; (void)pixels; (void)w;
     return omg_builtin_window_unavailable("window_draw");
@@ -12045,6 +12052,12 @@ static Value omg_builtin_audio_close(Value a) {
 }
 #else
 #include OMG_SDL2_HAL
+/* Windows that somebody else draws have the pixels that they are given. */
+static Value omg_builtin_window_open4(Value t, Value w, Value h, Value options) {
+    (void)options;
+    return omg_builtin_window_open(t, w, h);
+}
+static Value omg_builtin_window_scale(void) { return omg_float(1.0); }
 #endif
 
 /* omg_wait_many(), but the whole program waits. One that was closed meanwhile (OMG_SOCK_BAD) is
@@ -16268,6 +16281,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "terminal_group") == 0)    return omg_builtin_terminal_group();
         if (strcmp(n, "user_ids") == 0)          return omg_builtin_user_ids();
         if (strcmp(n, "system_authorities") == 0) return omg_builtin_system_authorities();
+        if (strcmp(n, "window_scale") == 0)      return omg_builtin_window_scale();
         if (strcmp(n, "stdin_readline") == 0)    return omg_builtin_stdin_readline();
         if (strcmp(n, "stdin_read") == 0)        return omg_builtin_stdin_read();
         if (strcmp(n, "stdin_read_bytes") == 0)  return omg_builtin_stdin_read_bytes();
@@ -16383,6 +16397,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "file_set_times") == 0) return omg_builtin_file_set_times4(a[0], a[1], a[2], a[3]);
         if (strcmp(n, "ffi_write") == 0)   return omg_builtin_ffi_write(a[0], a[1], a[2], a[3]);
         if (strcmp(n, "udp_send") == 0)    return omg_builtin_udp_send(a[0], a[1], a[2], a[3]);
+        if (strcmp(n, "window_open") == 0) return omg_builtin_window_open4(a[0], a[1], a[2], a[3]);
     }
     if (argc == 5) {
         if (strcmp(n, "bytes_copy") == 0) return omg_builtin_bytes_copy(a[0], a[1], a[2], a[3], a[4]);

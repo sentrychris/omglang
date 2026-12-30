@@ -544,6 +544,12 @@ window_checks() {
     "$OMG_NATIVE" --build tests/video/windows_test.omg "$TMPDIR_TEST/windows-test" >/dev/null 2>&1
     out=$("$TMPDIR_TEST/windows-test" 2>&1 | tr -d '\r')
     assert_eq "several windows at once (built)" "all passed" "$(printf '%s\n' "$out" | grep -v '^ok: ')"
+    # Sharp windows, and a screen that gets another scale.
+    out=$("$OMG_NATIVE" --vm tests/video/scale_test.omg 2>&1 | tr -d '\r')
+    assert_eq "windows in the pixels of the screen (interpreted)" "all passed" "$(printf '%s\n' "$out" | grep -v '^ok: \|^(')"
+    "$OMG_NATIVE" --build tests/video/scale_test.omg "$TMPDIR_TEST/scale-test" >/dev/null 2>&1
+    out=$("$TMPDIR_TEST/scale-test" 2>&1 | tr -d '\r')
+    assert_eq "windows in the pixels of the screen (built)" "all passed" "$(printf '%s\n' "$out" | grep -v '^ok: \|^(')"
     # The player, start to finish: --fast shows every picture without
     # waiting for its time.
     "$OMG_NATIVE" --build tools/video/play.omg "$TMPDIR_TEST/play" >/dev/null 2>&1
