@@ -462,7 +462,7 @@ assert_eq "before a module and an unknown name, and a file in UTF-16" "7
   hint: this file is in UTF-16; save it as UTF-8" \
     "$({ "$OMG_NATIVE" "$TMPDIR_TEST/begin.omg"; "$OMG_NATIVE" --vm "$TMPDIR_TEST/begin.omg"
         "$OMG_NATIVE" "$TMPDIR_TEST/begin_name.omg" 2>&1 | sed -n 2,3p
-        "$OMG_NATIVE" "$TMPDIR_TEST/begin_utf16.omg" 2>&1 | sed -n '/hint/p'; } | LC_ALL=C tr -d '\r\357\273\277')"
+        "$OMG_NATIVE" "$TMPDIR_TEST/begin_utf16.omg" 2>&1 | LC_ALL=C sed -n '/hint/p'; } | LC_ALL=C tr -d '\r\357\273\277')"
 
 # Only UTF-8 is a program, also in texts and comments, and in modules.
 printf '# all of it: \xc3\xbc \xe2\x82\xac \xf0\x9f\x98\x80 \xef\xbf\xbf \xf4\x8f\xbf\xbf \xe0\xa0\x80\nemit "\xc3\xbc" == "\\u{FC}"\n' > "$TMPDIR_TEST/enc_good.omg"
@@ -480,7 +480,7 @@ assert_eq "a file in another encoding is no program" "SyntaxError: The text is n
 SyntaxError: The text is not in UTF-8 on line 2
   hint: in Windows-1252 this is 'ü'; save the file as UTF-8
 1 1 1 1 1 1 1" "$(for one in import comment; do
-        "$OMG_NATIVE" "$TMPDIR_TEST/enc_$one.omg" 2>&1 | tr -d '\r' | LC_ALL=C sed -n 's/ in [^ ]*enc_.*//; /Error\|hint/p'
+        "$OMG_NATIVE" "$TMPDIR_TEST/enc_$one.omg" 2>&1 | LC_ALL=C tr -d '\r' | LC_ALL=C sed -n -e 's/ in [^ ]*enc_.*//' -e '/Error/p' -e '/hint/p'
     done
     echo $(for k in 1 2 3 4 5 6 7; do "$OMG_NATIVE" "$TMPDIR_TEST/enc_bad$k.omg" 2>&1 | LC_ALL=C grep -c 'is not in UTF-8 on line 1'; done))"
 
