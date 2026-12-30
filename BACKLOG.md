@@ -27,23 +27,23 @@ first, or *needs a person*. Finished items move to
 
 [docs/HANDOFF.md](docs/HANDOFF.md) says how to go on, and the pages in
 [docs/handoff/](docs/handoff/README.md) have for each part what comes next in
-more detail than fits here. About a dozen agents work on this list at once;
-what they had taken on 2026-12-29 says so.
+more detail than fits here. Until 2026-12-30 about thirty agents worked on this
+list at once; since then nobody does. **"Taken" means now that the work lies on a branch**, most of it
+finished: [the table](docs/handoff/waiting/README.md) says where, and what was tested.
 
 ## Next
 
 **The language comes first since 29 December 2026** ([milestone 8](ROADMAP.md#8-a-language-for-production)).
 The other lanes rest: what is there gets repairs, and nobody starts anything new in them. Their
-items stay in the list for later, and "taken" there means that the last of it is being handed over.
+items stay in the list for later.
 
-| Lane | Being done | Free, and why it comes first |
+| Lane | On branches | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
-| L | L52, L53, L60 to L68, L71, L74, L75 | L59, L24, L31, L33: small ones |
+| L | L24, L31, L33, L52, L53, L60 to L68, L71, L74 to L81 | **To bring to `main` what waits** ([in this order](docs/handoff/waiting/README.md#what-to-do-in-order-of-value)); after that [what OMG lacks for production](docs/handoff/waiting/production-gaps.md); L59 is small |
 | T | shorter test runs (T37) | |
 
-**Numbers.** New items take the next free one: L76, K67, D9, G73, I14, T44, P3.
-Those below them that are not in this list are given out. New decisions: 103, or
-the next free one when the pull request goes in.
+**Numbers.** New items take the next free one: L82, K67, D9, G74, I14, T44, P3.
+Those below them that are not in this list are given out, to work on branches. New decisions: 135.
 
 ## What only a person can do
 
