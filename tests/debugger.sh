@@ -63,6 +63,11 @@ x is not set yet
 41
 42
 The program has ended." "$("$DB/bin/omg-debug" $vm -c "x" -c next -c "x" -c go "$DB_D/first.omg" 2>&1 < /dev/null | tr -d '\r' | sed "s|$DB_D/||g")"
+            printf ';;;omg\nproc twice(n) {\n    alloc all := n * 2\n    return all\n}\n' > "$DB_D/part.omg"
+            printf ';;;omg\nimport "part.omg" as part\nalloc x := part.twice(4)\nemit x\n' > "$DB_D/whole.omg"
+            assert_eq "$how: a line without a file is one of the program, not of what it imports" "1: whole.omg:4
+<top-level>, whole.omg:3
+=>     3  alloc x := part.twice(4)" "$(cd "$DB_D" && "$DB/bin/omg-debug" $vm -b 4 whole.omg 2>&1 < /dev/null | tr -d '\r' | sed "s|$DB_D/||g")"
             ;;
         cases)
             # `others` starts programs of Unix.
