@@ -607,6 +607,16 @@ hints_std=$({ sed -n '/^alloc CC_IN_STD := /,/^})/p' src/compiler.omg | grep -o 
 assert_eq "the library has what the hints say" "" "$(for one in ${hints_std:-none.at_all}; do
     grep -qE "^(proc|class) ${one#*.}\\b" "std/${one%%.*}.omg" || echo "$one"
 done)"
+# What is called there without a module is built in.
+assert_eq "and what they call without a module is built in" "" "$("$OMG_NATIVE" -e 'import "src/compiler.omg" as cc
+import "std/regex" as regex
+for ways in [cc.CC_LIST_WAYS, cc.CC_TEXT_WAYS, cc.CC_DICT_WAYS, cc.CC_NUMBER_WAYS, *[names for _, names in cc.CC_OTHER_MEMBERS]] {
+    for name, how in ways {
+        for one in regex.find_all("(^|[^.a-zA-Z0-9_])([a-zA-Z0-9_]+)\\(", how) {
+            if one.groups[1] not in cc.cc_builtins and one.groups[1] not in ["proc", "f"] { emit f"{name}: {how}" }
+        }
+    }
+}' 2>&1 | tr -d '\r')"
 # And no name is said to be missing that is there.
 assert_eq "the library does not have what they say is called otherwise" "" "$("$OMG_NATIVE" -e 'import "src/compiler.omg" as cc
 for file, names in cc.CC_OTHER_MEMBERS {
