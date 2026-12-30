@@ -35,6 +35,8 @@ alloc LINGER_MS := 500
 alloc LINGER_BYTES := 1_048_576
 alloc AT_ONCE := 16       # so many requests are read before their handlers run
 alloc MOST_WAITING := 262_144  # who writes an answer in pieces waits when so many bytes are still to go
+alloc MOST_LINES := 10_000     # so many lines wait for a slow log, and what comes then is left out
+alloc LAST_LINES_MS := 1_000   # and they have so long when the server stops
 alloc FIRST_MS := 500          # for one more request on each connection, once the server is about to stop
 
 alloc OPTIONS := {
@@ -138,6 +140,7 @@ class Connection {
         self.body_bytes := 0
         self.eof := false               # the client will send nothing more
         self.close_after := false
+        self.is_late := false           # it gets an answer that says so, and has no second time
         self.linger := false
         self.linger_left := 0
         # With TLS all of `out` goes through an engine first, which gives `wire`.
@@ -219,8 +222,14 @@ class Loop {
         self.log_fails := false         # could the last line of the log not be written?
         # With tasks, that is while serve() runs:
         self.group := none              # what the tasks of the handlers belong to
-        self.jobs := []                 # what is waiting for a task: [connection, request], or [none, timer]
+        # What is waiting for a task: [connection, request, none] for its handler, the same with an answer
+        # that only has to be given, or [none, timer, none].
+        self.jobs := []
         self.jobs_at := 0
+        self.lines := []                # what the program's own proc for the log still has to get
+        self.lines_at := 0
+        self.lost := 0                  # how many lines there was no room for
+        self.writer := none             # the task that gives them to it
         self.bell := none               # two sockets: what is written to one wakes the loop at the other
         self.asleep := false            # does the loop wait for sockets?
     }
@@ -243,7 +252,52 @@ class Loop {
         if sink == false { return none }
         # What a client has sent is in these lines: it must not end one and begin another, nor
         # say anything to a terminal.
-        return self._write_line(text.printable(line))
+        return self._line(text.printable(line))
+    }
+
+    # A proc of the program for the log may wait. So one task gives it the lines, in their order, and
+    # nobody waits for that. When it is too slow for all of them, some are left out.
+    proc _line(line: String) {
+        if self.group == none or self.o.log == true { return self._write_line(line) }
+        if length(self.lines) - self.lines_at >= MOST_LINES {
+            self.lost += 1
+            return none
+        }
+        self._tell_lost()
+        append(self.lines, line)
+        if self.writer == none { self.writer := self.group.start(proc() { self._write_lines() }) }
+        return none
+    }
+
+    proc _tell_lost() {
+        if self.lost > 0 { append(self.lines, f"http: {self.lost} lines are missing here, the log was too slow for them") }
+        self.lost := 0
+        return none
+    }
+
+    proc _write_lines() {
+        loop self.lines_at < length(self.lines) {
+            alloc line := self.lines[self.lines_at]
+            self.lines_at += 1
+            if self.lines_at >= 1000 {
+                self.lines := self.lines[self.lines_at:]
+                self.lines_at := 0
+            }
+            self._write_line(line)
+            if self.lines_at == length(self.lines) { self._tell_lost() }
+        }
+        self.lines := []
+        self.lines_at := 0
+        self.writer := none
+        return none
+    }
+
+    # The server stops: what the log has not got yet has a moment.
+    proc _last_lines() {
+        alloc writer := self.writer
+        if writer == none { return none }
+        try { tasks.shielded(LAST_LINES_MS, proc() { writer.result() }) } except _ { }
+        return none
     }
 
     # Whatever is wrong with the log, a full disk say, the server goes on without it. That is told
@@ -279,7 +333,7 @@ class Loop {
         alloc lines := [text.printable(f"http: {message}")]
         if trace != "" { lines += [text.printable(line) for line in _of_program(trace)] }
         if type_of(self.o.log) != 1 {
-            for line in lines { self._write_line(line) }
+            for line in lines { self._line(line) }
             return none
         }
         return self._to_errors(lines)
@@ -753,8 +807,18 @@ class Loop {
         c.close_after := true
         c.linger := true
         c.inbuf := to_bytes([])
-        self._respond(c, answers.error_page(status, why))
+        self._give(c, answers.error_page(status, why))
         return false
+    }
+
+    # An answer that no handler has made. A hook that looks at it can wait, and then the loop must not.
+    proc _give(c: Connection, res: Dict) {
+        if self.group == none or length(self.after) == 0 { return self._respond(c, res) }
+        c.state := WAITING
+        c.deadline := self.now + self.o.handler_timeout_ms
+        c.is_late := true
+        append(self.jobs, [c, c.req, res])
+        return none
     }
 
     # The request has been read in full: run its handler, in a task if there are tasks.
@@ -764,7 +828,7 @@ class Loop {
         c.deadline := self.now + self.o.handler_timeout_ms
         c.want_read := not c.eof and length(c.inbuf) < self.o.max_header_bytes
         if self.group == none { return self._work(c, req) }
-        append(self.jobs, [c, req])
+        append(self.jobs, [c, req, none])
     }
 
     # Whether there is work for one more task. One does all that is there, one after the other,
@@ -779,10 +843,10 @@ class Loop {
         alloc hand := Hand()
         hand.task := self.group.start(proc() {
             loop self.running and not hand.over and self.jobs_at < length(self.jobs) {
-                alloc [c, what] := self.jobs[self.jobs_at]
+                alloc [c, what, res] := self.jobs[self.jobs_at]
                 self.jobs[self.jobs_at] := none
                 self.jobs_at += 1
-                if c == none { self._work_timer(what) } else { self._work_for(hand, c, what) }
+                if c == none { self._work_timer(what) } elif res == none { self._work_for(hand, c, what) } elif c.state == WAITING and c.serial == what.serial { self._respond(c, res) }
             }
             self._ring()
         })
@@ -887,9 +951,9 @@ class Loop {
         c.deadline := 0
         c.line := net.Connection(c.h, c.peer, 0, {})
         self.requests += 1
-        alloc line := self._log_line(c)
-        if line != "" { self.log(line) }
         try {
+            alloc line := self._log_line(c)
+            if line != "" { self.log(line) }
             alloc top := c.line
             if wire != none { top.write(wire) }
             if c.tls != none {
@@ -1114,13 +1178,13 @@ class Loop {
             self._fail(c, 408, "the request headers took too long")
         } elif c.state == BODY or c.state == CHUNKED {
             self._fail(c, 408, "the request body took too long")
-        } elif c.state == WAITING {
+        } elif c.state == WAITING and not c.is_late {
             self.trouble(f"{c.req.method} {c.req.path} was never answered")
             c.close_after := true
             alloc task := c.task
             c.task := none
             if task != none { task.cancel() }
-            self._respond(c, answers.error_page(503, "the server took too long to answer"))
+            self._give(c, answers.error_page(503, "the server took too long to answer"))
         } else {
             self.close(c)
         }
@@ -1304,6 +1368,7 @@ class Loop {
                 try { loop self.turn(1000) { } } finally {
                     self.group := none
                     self.halt()
+                    self._last_lines()
                 }
                 g.cancel()
             })
@@ -1333,7 +1398,7 @@ class Loop {
             }
             if t[3] { continue }
             t[3] := true
-            append(self.jobs, [none, t])
+            append(self.jobs, [none, t, none])
         }
     }
 
