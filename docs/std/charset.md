@@ -39,6 +39,9 @@ out, and writing puts one there only when it is asked for.
 | [`Decoder`](#decoder) | Reads a text that comes in pieces, for files that do not fit into memory. |
 | [`Decoder.add`](#decoderadd) | The text of the next bytes, as far as it can be told. |
 | [`Decoder.end`](#decoderend) | The rest of the text. |
+| [`Reader`](#reader) | A file or connection in another character set, read as if it were UTF-8. |
+| [`Reader.read`](#readerread) | Text in UTF-8, at least one byte and at most `most`; none at the end. |
+| [`Reader.close`](#readerclose) | Closes the source. |
 | [`encode`](#encode) | The bytes that stand for a text in a character set. |
 | [`guess`](#guess) | In which character set these bytes most likely are. |
 | [`name_of`](#name_of) | The name that this module has for a set, or `none` for one that is not known. |
@@ -121,6 +124,43 @@ end(): String
 ```
 
 The rest of the text. If the last character was cut off this is a ValueError, or what `replace` says.
+
+## Reader
+
+```omg
+charset.Reader(source: String | List | Int | Dict, name: String := "UTF-8", options: Dict := {})
+```
+
+A file or connection in another character set, read as if it were UTF-8. It has `read(most)` and `close()`, so everything that
+reads from such an object can stand behind it: `io.Reader` for lines, `csv.Reader` for tables.
+
+```omg
+import "std/io" as io
+alloc lines := io.Reader(charset.Reader([71, 114, 252, 223, 101, 10, 252], "latin1"))
+lines.line()                               # "Grüße"
+lines.line()                               # "ü"
+
+alloc table := csv.Reader(charset.Reader("prices.csv", "windows-1252"), {delim: ";"})
+```
+
+`source` is what `io.Reader` takes: a path, bytes, a handle or an object with `read(most)`. The name and the options are those of
+`decode`; what is wrong in the bytes is an error when they are read.
+
+## Reader.read
+
+```omg
+read(most: Int := 65536): Bytes
+```
+
+Text in UTF-8, at least one byte and at most `most`; none at the end. A character may be cut in two between two calls.
+
+## Reader.close
+
+```omg
+close()
+```
+
+Closes the source. Closing twice is fine.
 
 ## encode
 
