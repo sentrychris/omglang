@@ -1,0 +1,573 @@
+;;;omg
+
+# tools/code/git/timeline.omg
+#
+# The view "Timeline" of the explorer: what has happened to the file in use, the newest first. Who knows something brings it as a source:
+#
+#     wb.timeline.add({id: "git-history", label: "Git History", fits: proc(uri) -> can it say something about it?, ask: proc(uri, {most, more}, give) {
+#         give([{id, time, text, detail, icon, tip, kind: "git:file:commit", run: proc(how), ...}], more)
+#     }})
+#     wb.timeline.changed("git-history")            # what it said is not true any more
+#
+# uri "" is the whole workspace. `more` is what a source gave with its last items when it has older ones, none for the first question. `kind` is the
+# `timelineItem` that conditions of the menu "timeline/item/context" ask for; its commands get {item, uri, items, entry}. `two`: an address, for items that
+# can be compared with each other, and `run` opens what an item stands for with {preview, focus, side}.
+#
+# Items of several sources are mixed by their time. When one of them has older ones that are not here yet, those of the others that are older still wait.
+
+import "std/path" as path
+import "std/json" as json
+import "../../ui/theme.omg" as theme
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../work/tree.omg" as tree
+import "commits.omg" as commits
+import "model.omg" as model
+
+alloc VIEW := "timeline"
+alloc HIDDEN := "timeline.excludeSources"
+alloc LOCAL := "timeline.localHistory"
+
+# --- the sources ---------------------------------------------------------------------------------------------------------------------
+
+class Timeline {
+    alloc sources := []
+    alloc hidden := []                 # ids of those that nobody wants to see
+    proc init(wb) {
+        self.wb := wb
+        self.on_change := event.Event()    # the id of a source that has something else to say, "" for all
+        self.on_hide := event.Event()
+        alloc was := wb.storage.get(HIDDEN, [])
+        self.hidden := type_of(was) == 5 ? was : []
+        wb.context.set("timelineExcludeSources", json.stringify(self.hidden))
+        wb.context.set("timelineHasProvider", false)
+    }
+    proc add(source: Dict) {
+        append(self.sources, source)
+        alloc wb := self.wb
+        alloc id := source.id
+        wb.context.set("timelineHasProvider", true)
+        if has_key(source, "all") { wb.context.set("timelineHasWorkspaceProvider", true) }
+        wb.commands.add("timeline.toggleExcludeSource:" + id, {title: source.label, run: proc(args) { return self.hide(id, id not in self.hidden) }})
+        wb.menus.add("commandPalette", {command: "timeline.toggleExcludeSource:" + id, when: "false"})
+        wb.menus.add("timeline/filter", {command: "timeline.toggleExcludeSource:" + id, group: "navigation", checked: f"!(timelineExcludeSources =~ /\"{id}\"/)"})
+        return self.on_change.fire(id)
+    }
+    proc hide(id: String, yes: Bool) {
+        self.hidden := yes ? [*[h for h in self.hidden if h != id], id] : [h for h in self.hidden if h != id]
+        self.wb.storage.set(HIDDEN, self.hidden)
+        self.wb.context.set("timelineExcludeSources", json.stringify(self.hidden))
+        return self.on_hide.fire(id)
+    }
+    proc changed(id: String) { return self.on_change.fire(id) }
+    proc fits(uri: String): Bool {
+        for s in self.sources {
+            alloc fn := s.fits
+            if fn(uri) { return true }
+        }
+        return false
+    }
+}
+
+# --- the view ------------------------------------------------------------------------------------------------------------------------
+
+class View extends tree.Tree {
+    alloc uri := ""                    # what it is about, "" for nothing
+    alloc whole := false               # is it about the workspace?
+    alloc follow := true               # does it go with the editor in use?
+    alloc got := {}                    # id of a source -> {items, more, asking}
+    alloc turn := 0                    # goes up with every question for something else
+    alloc room := 0                    # so many items are wanted
+    alloc seen := 0                    # so many are there
+    alloc slow := false                # does an answer take so long that this is said?
+    alloc fresh := false               # is what is in it about something else, until the first answers come?
+    proc init(wb) {
+        super.init("Timeline")
+        self.wb := wb
+        self.services := wb
+        self.menu_id := "timeline/item/context"
+        self.context := {**self.context, timelineFocused: true}
+        self.args_of := proc(item, items) { return item == none or not has_key(item, "event") ? {items: []} : self.about(item.event, [i.event for i in items if has_key(i, "event")]) }
+        self.on_open.on(proc(e) {
+            if not has_key(e.item, "event") { return self.load_more() }
+            alloc run := e.item.event.run
+            return run({preview: e.preview, focus: e.focus, side: e.side})
+        })
+        self.on_pick.on(proc(list) {
+            alloc two := [i for i in list if has_key(i, "event") and has_key(i.event, "two")]
+            return wb.context.set("timelineCanCompareSelection", length(list) == 2 and length(two) == 2)
+        })
+        self.soon := util.Later(wb.win, 100, proc() { return self.again() })
+        wb.editors.on_active.on(proc(p) { return self.follow_editor() })
+        wb.views.on_show.on(proc(id) { return id == VIEW ? self.follow_editor() : none })
+        wb.timeline.on_change.on(proc(id) { return self.is_seen() ? self.soon.call() : self.forget() })
+        wb.timeline.on_hide.on(proc(id) { return id in wb.timeline.hidden ? self.show() : self.again() })
+        wb.settings.on_change.on(proc(e) { if e.affects("timeline.pageSize") or e.affects("timeline.pageOnScroll") { self.changed() } })
+        # "5 mins" is not true for long
+        wb.win.every(60000, proc() { return self.is_seen() and length(self.flat) > 0 ? self.show() : none })
+    }
+    proc is_seen(): Bool { return self.wb.views.is_shown(VIEW) }
+    proc about(it: Dict, list: List): Dict { return {item: it, items: list, uri: self.uri, entry: it.entry ?? none} }
+    proc page_size(): Int {
+        alloc n := self.wb.settings.get("timeline.pageSize")
+        if n != none and n > 0 { return n }
+        return util.most(20, self.h // util.most(1, theme.px(self.row)) - 1)
+    }
+    # The file's name behind the title.
+    proc said_of(): String { return self.whole ? "Workspace" : (self.uri == "" ? "" : path.basename(uris.to_path(self.uri))) }
+
+    # --- what it is about ---
+
+    proc follow_editor() {
+        if self.whole or not self.follow or not self.is_seen() { return none }
+        alloc p := self.wb.editors.active
+        return self.turn_to(p == none ? "" : p.subject())
+    }
+    proc turn_to(uri: String) {
+        # a version of a file is about the file
+        if uri[:4] == "git:" { uri := uris.of_path(model.version_of(uri).path) }
+        if uri != "" and not self.wb.timeline.fits(uri) { uri := "" }
+        if uri == self.uri and not self.whole and length(self.got) > 0 { return none }
+        self.uri := uri
+        self.whole := false
+        return self.begin()
+    }
+    proc begin() {
+        self.wb.context.set("timelineForWorkspace", self.whole)
+        self.room := self.page_size()
+        self.fresh := true
+        self.slow := false
+        self.turn += 1
+        self.got := {}
+        # the name behind the title
+        if self.up != none { self.up.damage() }
+        self.ask_all(false)
+        alloc turn := self.turn
+        if self.is_asking() {
+            self.wb.win.after(150, proc() {
+                if self.turn != turn or not self.fresh { return none }
+                self.slow := true
+                return self.show()
+            })
+        }
+        return none
+    }
+    proc set_follow(yes: Bool) {
+        self.follow := yes
+        self.wb.context.set("timelineFollowActiveEditor", yes)
+        if yes {
+            self.whole := false
+            self.wb.context.set("timelineForWorkspace", false)
+            self.follow_editor()
+        }
+        return none
+    }
+    proc show_workspace() {
+        self.set_follow(false)
+        self.uri := ""
+        self.whole := true
+        return self.begin()
+    }
+    # It is not seen: what is in it is asked for again when it is.
+    proc forget() {
+        self.got := {}
+        return none
+    }
+
+    # --- asking ---
+
+    proc is_asking(): Bool {
+        for _, g in self.got { if g.asking { return true } }
+        return false
+    }
+    proc wanted(): [Dict] { return [s for s in self.wb.timeline.sources if s.id not in self.wb.timeline.hidden and (not self.whole or has_key(s, "all"))] }
+    # All sources that have not said anything yet, or have more; `older`: only those whose items do not reach as far as wanted.
+    proc ask_all(older: Bool) {
+        if self.uri == "" and not self.whole { return self.show() }
+        for s in self.wanted() {
+            alloc fits := s.fits
+            if not self.whole and not fits(self.uri) { continue }
+            alloc g := self.got[s.id] ?? none
+            if g == none { self.ask(s, none, self.room) } elif older and not g.asking and g.more != none { self.ask(s, g.more, self.page_size()) }
+        }
+        return self.show()
+    }
+    proc ask(s: Dict, more, most: Int) {
+        alloc turn := self.turn
+        alloc was := self.got[s.id] ?? none
+        alloc now := {items: was == none ? [] : was.items, more: was == none ? none : was.more, asking: true, stale: was != none and was.stale}
+        self.got[s.id] := now
+        proc come(items, further) {
+            # it is about something else now, or it was asked again since
+            if turn != self.turn or not has_key(self.got, s.id) or not (self.got[s.id].asking and self.got[s.id].ticket == now.ticket) { return none }
+            alloc have := more == none ? [] : now.items
+            alloc known := {}
+            for i in have { known[i.id] := true }
+            self.got[s.id] := {items: [*have, *[i for i in items ?? [] if not has_key(known, i.id)]], more: further, asking: false, stale: false}
+            return self.show()
+        }
+        self.tickets += 1
+        now.ticket := self.tickets
+        alloc fn := s.ask
+        return fn(self.whole ? "" : self.uri, {most: most, more: more}, come)
+    }
+    alloc tickets := 0
+    # From the beginning, but what is there stays until the answers come.
+    proc again() {
+        if self.uri == "" and not self.whole { return self.follow_editor() }
+        for s in self.wanted() {
+            alloc fits := s.fits
+            if not self.whole and not fits(self.uri) { continue }
+            alloc g := self.got[s.id] ?? none
+            self.ask(s, none, util.most(self.room, g == none ? 0 : length(g.items)))
+        }
+        return self.show()
+    }
+    proc load_more() {
+        if self.is_asking() { return none }
+        self.room := self.seen + self.page_size()
+        return self.ask_all(true)
+    }
+
+    # --- the rows ---
+
+    # What can be shown, the newest first.
+    proc mixed(): Dict {
+        alloc lists := []
+        alloc end := 0                     # older ones than this wait
+        alloc more := false
+        for s in self.wb.timeline.sources {
+            alloc g := self.got[s.id] ?? none
+            if g == none or s.id in self.wb.timeline.hidden or length(g.items) == 0 { continue }
+            append(lists, {items: g.items, at: 0, source: s.id})
+            if g.more != none {
+                more := true
+                end := util.most(end, g.items[-1].time)
+            }
+        }
+        alloc out := []
+        loop true {
+            alloc best := none
+            for l in lists { if l.at < length(l.items) and (best == none or l.items[l.at].time > best.items[best.at].time) { best := l } }
+            if best == none { break }
+            alloc it := best.items[best.at]
+            if it.time >= end or length(lists) == 1 { append(out, {event: it, source: best.source}) }
+            best.at += 1
+        }
+        return {list: out, more: more}
+    }
+    proc show() {
+        # another file: what was there stays until all have answered, or until it takes too long
+        if self.fresh and self.is_asking() and not self.slow { return none }
+        alloc m := self.mixed()
+        if self.fresh and (length(m.list) > 0 or not self.is_asking()) {
+            self.fresh := false
+            self.at := -1
+            self.picked := {}
+            self.roll_to(0)
+        }
+        alloc rows := []
+        alloc before := ""
+        alloc kinds := {}
+        for x in m.list {
+            alloc it := x.event
+            alloc when := commits.short_ago(it.time)
+            if not has_key(kinds, it.kind) { kinds[it.kind] := self.buttons_of(it.kind) }
+            append(rows, {id: x.source + "|" + it.id, event: it, source: x.source, text: it.text, detail: it.detail ?? "", note: when == before ? "" : when, icon: it.icon, tip: it.tip, kids: none, context: {timelineItem: it.kind}, actions: kinds[it.kind]})
+            before := when
+        }
+        self.seen := length(rows)
+        if m.more and length(rows) > 0 { append(rows, {id: "more", text: self.is_asking() ? "Loading..." : "Load more", icon: "", kids: none, tip: "", context: {}}) }
+        self.empty := length(rows) > 0 ? "" : self.message()
+        return self.set_items(rows)
+    }
+    proc buttons_of(kind: String): [Dict] {
+        alloc wb := self.wb
+        return [{icon: it.icon, tip: it.title, run: proc(item) { return wb.commands.run(it.command, self.about(item.event, [item.event])) }} for it in wb.menus.inline(self.menu_id, {timelineItem: kind, listMultiSelection: false})]
+    }
+    proc message(): String {
+        alloc wb := self.wb
+        if self.uri == "" and not self.whole { return "The active editor cannot provide timeline information." }
+        if self.is_asking() { return self.whole ? "Loading workspace timeline..." : f"Loading timeline for {self.said_of()}..." }
+        if length(self.wanted()) == 0 { return "All timeline sources have been filtered out." }
+        if length(wb.timeline.hidden) > 0 { return "No filtered timeline information was provided." }
+        alloc lines := [self.whole ? "No workspace timeline information was provided." : "No timeline information was provided."]
+        if not self.whole and wb.settings.get("workbench.localHistory.enabled") != false { append(lines, "Local History will track recent changes as you save them unless the file has been excluded or is too large.") }
+        if length(wb.scm.sources) == 0 { append(lines, "Source Control has not been configured.") }
+        return list_join(lines, " ")
+    }
+    # The last row asks for more when it comes in sight.
+    proc paint() {
+        super.paint()
+        alloc n := length(self.flat)
+        if n == 0 or self.flat[-1].item.id != "more" or self.is_asking() or self.waits or self.wb.settings.get("timeline.pageOnScroll") == false or self.row_y(n - 1) >= self.y + self.h { return none }
+        self.waits := true
+        self.wb.win.after(0, proc() {
+            self.waits := false
+            return self.load_more()
+        })
+        return none
+    }
+    alloc waits := false
+    proc compare_two() {
+        alloc two := [i.event for i in self.chosen() if has_key(i, "event") and has_key(i.event, "two")]
+        if length(two) != 2 { return none }
+        alloc [a, b] := two[0].time <= two[1].time ? two : two[::-1]
+        alloc said := proc(i) { return f"{path.basename(uri_path(i.two))} ({i.text == "" ? commits.short_ago(i.time) : i.text})" }
+        return self.wb.commands.run("vscode.diff", [a.two, b.two, f"{said(a)} ↔ {said(b)}", {preview: true}])
+    }
+}
+proc uri_path(uri: String): String {
+    if uri[:4] == "git:" { return model.version_of(uri).path }
+    alloc q := str_find(uri, "?")
+    return uris.decode(q < 0 ? uri : uri[:q])
+}
+
+# --- what the editor has kept --------------------------------------------------------------------------------------------------------
+
+proc saved(wb): Dict {
+    wb.history.on_change.on(proc(uri) { return wb.timeline.changed(LOCAL) })
+    return {id: LOCAL, label: "Local History", fits: proc(uri) { return uris.to_path(uri) != "" }, ask: proc(uri, how, give) {
+        return give([{
+            id: e.id, time: e.time, text: e.source, icon: "circle-outline", kind: "localHistory:item", entry: e, two: wb.history.uri_of(e),
+            tip: commits.date(e.time) + "\n\n" + e.source,
+            run: proc(how2) { return wb.commands.run("workbench.action.localHistory.compareWithFile", {entry: e, how: how2}) }
+        } for e in wb.history.of(uri)[::-1]], none)
+    }}
+}
+
+# --- commits -------------------------------------------------------------------------------------------------------------------------
+
+# "Staged" and a commit have numbers of this length in titles.
+proc short(ref: String): String { return ref in ["", "~", "HEAD"] ? ref : ref[:8] }
+
+class Commits {
+    alloc told := ""                   # what the last answer was made from
+    alloc about := none                # {hold, path} of the last question
+    alloc chosen := none               # for "Compare with Selected"
+    alloc since := {}                  # repository -> when something last happened in it, for changes that are staged
+    proc init(wb, o) {
+        self.wb := wb
+        self.o := o
+        wb.git.on_change.on(proc(h) { return self.look() })
+        wb.settings.on_change.on(proc(e) { if e.affects("git.timeline") { wb.timeline.changed("git-history") } })
+    }
+    proc source(): Dict {
+        return {
+            id: "git-history", label: "Git History", all: true, fits: proc(uri) { return uris.to_path(uri) != "" },
+            ask: proc(uri, how, give) { return uri == "" ? self.ask_all(how, give) : self.ask(uri, how, give) }
+        }
+    }
+    proc set(id: String) { return self.wb.settings.get("git.timeline." + id) }
+    # Something is different in a repository: does it matter here?
+    proc look() {
+        if self.about == none or self.state() == self.told { return none }
+        self.told := self.state()
+        return self.wb.timeline.changed("git-history")
+    }
+    proc state(): String {
+        alloc p := self.about.path
+        if p == "" { return list_join([h.r.oid for h in self.wb.git.holds], " ") }
+        alloc h := self.wb.git.of(p)
+        if h == none { return "" }
+        alloc out := h.top + h.r.oid
+        for f in h.index { if f.path == p { out += " staged " + f.kind } }
+        if self.set("showUncommitted") == true { for f2 in [*h.merge, *h.tree] { if f2.path == p { out += " " + f2.kind } } }
+        return out
+    }
+    proc time_of(c): Int { return self.set("date") == "authored" ? c.time : c.commit_time }
+    # A commit as an item. before: the address and the number of what it is compared with.
+    proc item(h, c: Dict, kind: String, more: Dict) {
+        alloc wb := self.wb
+        alloc who := self.set("showAuthor") != false ? c.author : ""
+        return {id: h.top + c.id, time: self.time_of(c), text: c.subject, detail: who, icon: "git-commit", kind: kind, tip: commits.words({**c, time: self.time_of(c)}), commit: c, hold: h, run: proc(how) { return self.o.view_commit(h, c.id, "", -1, how) }, **more}
+    }
+    proc versions(p: String, before: String, old: String, ref: String): Dict {
+        # `before`: the commit it is compared with, and the name that the file had there
+        return {ref: ref, previous: before, left: model.uri_of(old, before), two: ref == "" ? uris.of_path(p) : model.uri_of(p, ref)}
+    }
+    proc ask(uri: String, how: Dict, give) {
+        alloc wb := self.wb
+        alloc p := uris.to_path(uri)
+        self.about := {path: p}
+        alloc h := wb.git.of(p)
+        self.told := self.state()
+        if h == none { return give([], none) }
+        alloc name := h.r.inside(p)
+        if name == none { return give([], none) }
+        alloc folder := is_dir(p)
+        alloc have := how.more ?? 0
+        # A renamed file is followed only from the beginning on, so all that are known come again; git is quick at that.
+        alloc wish := {stat: true, file: name == "" ? "." : name, most: (folder ? 0 : have) + how.most + 1, skip: folder ? have : 0, follow: not folder, names: not folder}
+        return h.r.log(wish, proc(all, r) {
+            if all == none { return give([], none) }
+            alloc list := folder ? all : all[have:]
+            alloc out := []
+            for i, c in list[:how.most] {
+                if folder {
+                    append(out, self.item(h, c, "git:folder:commit", {}))
+                    continue
+                }
+                alloc now := has_key(c, "path") ? path.join_all([h.top, c.path]) : p
+                alloc next := i + 1 < length(list) ? list[i + 1] : none
+                alloc old := next != none and has_key(next, "path") ? path.join_all([h.top, next.path]) : (has_key(c, "from") ? path.join_all([h.top, c.from]) : now)
+                append(out, self.item(h, c, "git:file:commit", {uri: uri, **self.versions(now, next == none ? c.id + "^" : next.id, old, c.id), run: proc(how2) { return self.open(out[i], how2) }}))
+            }
+            if have == 0 and not folder { out := [*self.not_committed(h, p, uri), *out] }
+            return give(out, length(list) > how.most ? have + how.most : none)
+        })
+    }
+    proc not_committed(h, p: String, uri: String): List {
+        alloc out := []
+        alloc staged := [f for f in h.index if f.path == p]
+        alloc now := time_ms()
+        proc one(ref, before, old, text, icon, kind, f) {
+            return {id: ref == "" ? "working" : "index", time: now, text: text, detail: "", icon: icon, kind: kind, tip: f"You, {commits.ago(now)} ({commits.date(now)})\n\n{f.tip}", hold: h, commit: none, uri: uri, **self.versions(p, before, old, ref), run: proc(how) { return self.open(one(ref, before, old, text, icon, kind, f), how) }}
+        }
+        if self.set("showUncommitted") == true {
+            for f in [*h.merge, *h.tree] { if f.path == p and length(out) == 0 { append(out, one("", length(staged) > 0 ? "~" : "HEAD", p, "Uncommitted Changes", "circle-outline", "git:file:working", f)) } }
+        }
+        if length(staged) > 0 { append(out, one("~", "HEAD", staged[0].from == "" ? p : staged[0].from, "Staged Changes", "git-commit", "git:file:index", staged[0])) }
+        return out
+    }
+    # The newest commits of all repositories, mixed by their time.
+    proc ask_all(how: Dict, give) {
+        alloc wb := self.wb
+        self.about := {path: ""}
+        self.told := self.state()
+        alloc holds := [h for h in wb.git.holds if how.more == none or has_key(how.more, h.top)]
+        alloc left := length(holds)
+        if left == 0 { return give([], none) }
+        alloc lists := {}
+        proc ready() {
+            alloc out := []
+            alloc at := {}
+            alloc seen := {}
+            for h in holds { at[h.top] := 0 }
+            loop length(out) < how.most {
+                alloc best := none
+                for h2 in holds { if at[h2.top] < length(lists[h2.top]) and (best == none or self.time_of(lists[h2.top][at[h2.top]]) > self.time_of(lists[best.top][at[best.top]])) { best := h2 } }
+                if best == none { break }
+                alloc c := lists[best.top][at[best.top]]
+                at[best.top] += 1
+                # worktrees of one repository have the same ones
+                if has_key(seen, c.id) { continue }
+                seen[c.id] := true
+                alloc it := self.item(best, c, "git:workspace:commit", {})
+                if length(wb.git.holds) > 1 { it.detail := it.detail == "" ? path.basename(best.top) : path.basename(best.top) + " • " + it.detail }
+                append(out, it)
+            }
+            alloc more := {}
+            for h3 in holds { if at[h3.top] < length(lists[h3.top]) { more[h3.top] := (how.more == none ? 0 : how.more[h3.top]) + at[h3.top] } }
+            return give(out, length(more) > 0 ? more : none)
+        }
+        for h in holds {
+            h.r.log({stat: true, most: how.most + 1, skip: how.more == none ? 0 : how.more[h.top]}, proc(list, r) {
+                lists[h.top] := list ?? []
+                left -= 1
+                return left == 0 ? ready() : none
+            })
+        }
+        return none
+    }
+
+    # --- what can be done with one ---
+
+    proc title(it: Dict): String {
+        alloc name := path.basename(uri_path(it.two))
+        if it.ref == "" { return f"{name} (Working Tree)" }
+        if it.ref == "~" { return f"{name} (Index)" }
+        return f"{name} ({short(it.ref)})"
+    }
+    proc open(it: Dict, how: Dict) {
+        if not has_key(it, "two") {
+            alloc run := it.run
+            return run(how)
+        }
+        alloc t := it.ref in ["", "~"] ? self.title(it) : f"{path.basename(uri_path(it.left))} ({short(it.previous)}) ↔ {self.title(it)}"
+        # nothing was there before
+        if it.previous[-1:] == "^" { t := f"{path.basename(uri_path(it.two))} (none) ↔ {self.title(it)}" }
+        return self.wb.commands.run("vscode.diff", [it.left, it.two, t, how])
+    }
+}
+proc add(o) {
+    alloc wb := o.wb
+    alloc all := Commits(wb, o)
+    wb.timeline.add(all.source())
+    alloc soft := {preview: true, focus: false}
+    # What the menu says it is about, when it is one of these.
+    proc on(id, fn) {
+        o.made["git.timeline." + id] := proc(args) {
+            alloc it := type_of(args) == 6 ? args.item ?? none : none
+            return it == none or not has_key(it, "hold") ? none : fn(it, args)
+        }
+        return none
+    }
+    on("openDiff", proc(it, args) { return all.open(it, soft) })
+    on("viewCommit", proc(it, args) { return it.commit == none ? none : o.view_commit(it.hold, it.commit.id, has_key(it, "two") ? uri_path(it.two) : "", -1, soft) })
+    on("copyCommitId", proc(it, args) { return it.commit == none ? none : wb.win.copy(it.commit.id) })
+    on("copyCommitMessage", proc(it, args) { return it.commit == none ? none : wb.win.copy(it.commit.message) })
+    on("selectForCompare", proc(it, args) {
+        all.chosen := it
+        return wb.context.set("git.timeline.selectedForCompare", true)
+    })
+    on("compareWithSelected", proc(it, args) {
+        alloc a := all.chosen
+        return a == none or not has_key(it, "two") ? none : wb.commands.run("vscode.diff", [a.two, it.two, f"{all.title(a)} ↔ {all.title(it)}", soft])
+    })
+    wb.commands.add("git.timeline.openOnRemote", {title: "Open Commit on Remote", category: "Git", icon: "globe", run: proc(args) {
+        return type_of(args) != 6 or (args.item ?? none) == none or (args.item.commit ?? none) == none ? none : wb.commands.run("_git.openCommitOnRemote", [args.item.hold, args.item.commit.id])
+    }})
+    wb.menus.add("commandPalette", {command: "git.timeline.openOnRemote", when: "false"})
+    for name in ["GitHub", "GitLab", "Bitbucket", "Gitea"] {
+        wb.menus.add("timeline/item/context", {command: "git.timeline.openOnRemote", title: f"Open on {name}", group: "1_actions@3", when: f"git.remoteSite == '{name}' && timelineItem =~ /git:(file|folder|workspace):commit\\b/ && !listMultiSelection"})
+    }
+    return none
+}
+
+# --- wiring --------------------------------------------------------------------------------------------------------------------------
+
+proc start(wb) {
+    alloc s := wb.settings
+    s.define("timeline.pageSize", {type: ["number", "null"], default: 50, minimum: 1, description: "So many items are shown in the Timeline view at first and with each \"Load more\". `null`: as many as there is room for."})
+    s.define("timeline.pageOnScroll", {type: "boolean", default: true, description: "Older items come by themselves when the end of the list is in sight."})
+    wb.timeline := Timeline(wb)
+    wb.timeline.add(saved(wb))
+    wb.context.set("timelineFollowActiveEditor", true)
+    wb.context.set("timelineForWorkspace", false)
+    alloc made := {view: none}
+    wb.views.add({id: VIEW, container: "workbench.view.explorer", title: "Timeline", order: 2, weight: 3, open: false, make: proc(w) {
+        made.view := View(w)
+        return made.view
+    }, said: proc() { return made.view == none ? "" : made.view.said_of() }})
+    alloc view := proc() { return wb.views.widget(VIEW) }
+    proc cmd(id, title, icon, how, fn) { return wb.commands.add("timeline." + id, {title: title, category: "Timeline", icon: icon, run: proc(args) { return fn(args) }, **how}) }
+    cmd("refresh", "Refresh", "refresh", {}, proc(args) {
+        alloc v := view()
+        return v.whole ? v.show_workspace() : v.begin()
+    })
+    cmd("toggleFollowActiveEditor", "Toggle Active Editor Following", "", {}, proc(args) { return view().set_follow(not view().follow) })
+    cmd("showWorkspaceTimeline", "Pin Workspace Timeline", "", {when: "timelineHasWorkspaceProvider"}, proc(args) {
+        wb.views.show(VIEW, false)
+        return view().show_workspace()
+    })
+    cmd("compareSelected", "Compare Selected", "", {when: "timelineCanCompareSelection"}, proc(args) { return view().compare_two() })
+    # From the explorer, with a file or a folder.
+    wb.commands.add("files.openTimeline", {title: "Open Timeline", category: "File", when: "timelineHasProvider", run: proc(args) {
+        alloc uri := type_of(args) == 4 ? args : (type_of(args) == 6 ? args.uri ?? "" : (wb.editors.active == none ? "" : wb.editors.active.subject()))
+        if uri == "" { return none }
+        wb.views.show(VIEW, true)
+        alloc v := view()
+        v.set_follow(false)
+        return v.turn_to(uri)
+    }})
+    alloc here := "view == timeline"
+    wb.menus.add("view/title", {command: "timeline.toggleFollowActiveEditor", title: "Pin the Current Timeline", icon: "pin", group: "navigation@98", when: here + " && timelineFollowActiveEditor"})
+    wb.menus.add("view/title", {command: "timeline.toggleFollowActiveEditor", title: "Unpin the Current Timeline", icon: "pinned", group: "navigation@98", when: here + " && !timelineFollowActiveEditor"})
+    wb.menus.add("view/title", {command: "timeline.refresh", group: "navigation@99", when: here})
+    wb.menus.add("view/title", {submenu: "timeline/filter", title: "Filter Timeline", icon: "filter", group: "navigation@100", when: here})
+    wb.menus.add("view/title", {command: "timeline.showWorkspaceTimeline", group: "1_workspace", when: here + " && timelineHasWorkspaceProvider && !timelineForWorkspace"})
+    wb.menus.add("timeline/item/context", {command: "timeline.compareSelected", group: "3_compare@0", when: "timelineCanCompareSelection"})
+    return none
+}
