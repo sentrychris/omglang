@@ -51,6 +51,15 @@ waits for none of them is why typing stays quick, and what crashes there takes n
 - **A JavaScript engine in it**, for the code of extensions. The browser of this repository has one, but extensions
   call Node.js: files, sockets, native modules, threads. An editor that can run some extensions a little is worse than one that
   says which part works.
+- **An extension host in the Node.js of the user**, a small script that gives a part of the `vscode` API over a pipe. Looked at in
+  December 2026 by reading 45 archives of open-vsx.org, nothing of them was run. Of the 19 most used ones with code, 12 mainly start a
+  language server or a debug adapter that is a program of its own: the editor starts these itself
+  (`tools/code/ext/programs.omg` and the table in `tools/code/lang/table.omg`). 9 show pages of HTML, for which it would need a browser.
+  Together 17 of them name 203 members of the API, and 104 of these are named by five or more, so a small part of it carries
+  hardly any: ms-python.python names 156, golang.go 112, gitlens 101, rust-analyzer 94. The two that are content with little are
+  EditorConfig (15) and Prettier (24). What these do, the editor does without them: it follows `.editorconfig`
+  and starts Prettier and other formatters (`tools/code/ext/house.omg`, `formatters.omg`). Extensions of our own get
+  [a protocol of pipes](../agents/extensions.md) that every language can speak.
 - **The extensions that Microsoft makes for its own editor only** (Pylance, C/C++, Remote). Their licences allow
   them nowhere else.
 

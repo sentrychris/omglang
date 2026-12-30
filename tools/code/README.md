@@ -97,6 +97,33 @@ Extensions from Microsoft's marketplace are not offered, because its terms allow
 - `extensions.registry` names another server that answers as open-vsx.org does.
 - They are in `~/.local/share/omg/code/extensions` (in `%APPDATA%` on Windows, in `~/Library/Application Support` on a Mac).
 
+### Language servers and debuggers that extensions bring
+
+Much of what extensions do is done by a program that needs no VS Code. Rust-analyzer, Ruff, Pyrefly, the Lua and the Terraform server, those for YAML,
+ESLint, Tailwind, Svelte, Astro, Prisma and others lie in their extensions: install the extension, and the editor asks once whether it may start
+the program. Some of them need Node.js or Python on this computer. For others (gopls, clangd, zls ...) it says on the page of the extension how the program is
+installed. The table is in [ext/programs.omg](ext/programs.omg).
+
+### Rules of a project and formatters
+
+- `.editorconfig` files are followed without an extension: indentation, line ends, character set, blanks at the ends of lines, the last line. They count more than
+  the settings. "Generate .editorconfig" in the menu of a folder writes a first one, `editorconfig.enable` switches it off.
+- Prettier, Black, autopep8, YAPF, Clang-Format, shfmt, StyLua, gofmt, rustfmt, `dart format` and nixfmt format texts when they are installed,
+  in `node_modules` or a virtual environment of the project or for the whole system. They offer themselves when the project uses them (Prettier has a
+  `.prettierrc`, for example), when nobody else can format the language, or when `editor.defaultFormatter` names them by the id of their
+  extension, as in `"esbenp.prettier-vscode"`.
+- Any other program that reads a text and writes it anew:
+
+```json
+"customLocalFormatters.formatters": [{"command": "sqlformat --reindent -", "languages": ["sql"]}]
+```
+
+### Extensions of your own
+
+An extension for OMG Code is a folder with a `package.json` as for VS Code and a program in any language that talks JSON over its standard input and output:
+commands, suggestions, hovers, problems, decorations, lists in the side bar. [How to write one](../../docs/agents/extensions.md),
+[an example](../../examples/omg-code-extension/).
+
 ## Where things are
 
 How it is put together, for who changes it: [DESIGN.md](DESIGN.md). Why there is a new editor:
