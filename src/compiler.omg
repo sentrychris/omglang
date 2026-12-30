@@ -6160,9 +6160,14 @@ proc cc_resolve_store(name: String): String {
 #
 # Instructions are 2-element lists ["KIND", payload].
 
+alloc cc_last_place := [-1, 0]     # of the last instruction; many behind each other have the same
+
 proc cc_emit(instr: List) {
     append(cc_code, instr)
-    append(cc_lines, [cc_current_file_idx, cc_current_line])
+    if cc_last_place[1] != cc_current_line or cc_last_place[0] != cc_current_file_idx {
+        cc_last_place := [cc_current_file_idx, cc_current_line]
+    }
+    append(cc_lines, cc_last_place)
 }
 
 proc cc_emit_simple(opname: String) {
@@ -12776,219 +12781,149 @@ proc cc_rebase(body: [List], base: Int): [List] {
 #   Pass C: Exact compaction of code + parallel source-line map and PC
 #           remapping of all jump targets and function entry addresses.
 
-proc cc_is_pure_literal_push(op: String): Bool {
-    return op == "PUSH_INT" or op == "PUSH_FLOAT" or op == "PUSH_STR" or op == "PUSH_BOOL" or op == "PUSH_NONE"
-}
+# What the passes look at of each instruction, as a number: they go over a program several times,
+# and a large one has a million instructions.
+alloc CC_OTHER := 0
+alloc CC_JUMPS := 1            # JUMP
+alloc CC_BRANCHES := 2         # goes to its target or on: JUMP_IF_FALSE, SETUP_EXCEPT
+alloc CC_ENDS := 3             # does not go on: RET, TCALL, RAISE
+alloc CC_HALTS := 4
+alloc CC_LITERAL := 5          # only puts a literal on the stack
+alloc CC_POPS := 6
+alloc cc_op_kinds := freeze({
+    "JUMP": CC_JUMPS, "JUMP_IF_FALSE": CC_BRANCHES, "SETUP_EXCEPT": CC_BRANCHES,
+    "RET": CC_ENDS, "TCALL": CC_ENDS, "RAISE": CC_ENDS, "HALT": CC_HALTS, "POP": CC_POPS,
+    "PUSH_INT": CC_LITERAL, "PUSH_FLOAT": CC_LITERAL, "PUSH_STR": CC_LITERAL, "PUSH_BOOL": CC_LITERAL, "PUSH_NONE": CC_LITERAL
+})
 
-proc cc_optimize_once(code: Bool | [List], funcs: Bool | [List], lines: Bool | [[Int]]): List {
-    alloc n := length(code)
-    if n == 0 {
-        return [code, funcs, lines, false]
-    }
+# One round of the passes. `kinds` and `targets` say what each instruction is and where it goes,
+# `starts` where the procs begin. Returns which instructions are left out: a list with a 1 for
+# each, or none when nothing changes any more. Jumps in `targets` go to where they end.
+proc cc_optimize_once(kinds: Bytes, targets: [Int], starts: [Int]): Bytes? {
+    alloc n := length(kinds)
     alloc changed := false
 
     # Pass A1: Jump threading
-    alloc i := 0
-    loop i < n {
-        alloc instr := code[i]
-        alloc op := instr[0]
-        if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "SETUP_EXCEPT" {
-            alloc orig_t := instr[1]
-            alloc t := orig_t
-            alloc hops := 0
-            loop hops < 16 and t >= 0 and t < n and code[t][0] == "JUMP" {
-                alloc t2 := code[t][1]
-                if t2 == t {
-                    break
-                }
-                t := t2
-                hops := hops + 1
-            }
-            if t != orig_t {
-                code[i] := [op, t]
-                changed := true
-            }
+    for i, kind in kinds {
+        if kind != CC_JUMPS and kind != CC_BRANCHES { continue }
+        alloc orig_t := targets[i]
+        alloc t := orig_t
+        alloc hops := 0
+        loop hops < 16 and t < n and kinds[t] == CC_JUMPS and targets[t] != t {
+            t := targets[t]
+            hops += 1
         }
-        i := i + 1
+        if t != orig_t {
+            targets[i] := t
+            changed := true
+        }
     }
 
-    # Mark function entry PCs
-    alloc is_func_entry := list_repeat(false, n)
-    alloc fn := length(funcs)
-    alloc fi := 0
-    loop fi < fn {
-        alloc faddr := funcs[fi][2]
-        if faddr >= 0 and faddr < n {
-            is_func_entry[faddr] := true
-        }
-        fi := fi + 1
-    }
-
-    # Pass B1: CFG reachability from pc=0 and all function entries
-    alloc reachable := list_repeat(false, n)
-    alloc work := [0]
-    fi := 0
-    loop fi < fn {
-        append(work, funcs[fi][2])
-        fi := fi + 1
-    }
+    # Pass B1: what can be reached from the beginning and from each proc. (A HALT stays always, so
+    # that back ends find the end of the top level.)
+    alloc dead := bytes_repeat(1, n)
+    alloc work := [0] + starts
     alloc wi := 0
     loop wi < length(work) {
         alloc pc := work[wi]
-        wi := wi + 1
-        if pc >= 0 and pc < n and reachable[pc] == false {
-            reachable[pc] := true
-            alloc op := code[pc][0]
-            if op == "JUMP" {
-                append(work, code[pc][1])
-            } elif op == "JUMP_IF_FALSE" or op == "SETUP_EXCEPT" {
-                append(work, code[pc][1])
-                if pc + 1 < n {
-                    append(work, pc + 1)
-                }
-            } elif op == "RET" or op == "TCALL" or op == "RAISE" or op == "HALT" {
-                # Unconditional terminator: does not fall through.
-            } else {
-                if pc + 1 < n {
-                    append(work, pc + 1)
-                }
+        wi += 1
+        loop pc < n and dead[pc] == 1 {
+            dead[pc] := 0
+            alloc kind := kinds[pc]
+            if kind == CC_ENDS or kind == CC_HALTS { break }
+            if kind == CC_JUMPS { pc := targets[pc] } else {
+                if kind == CC_BRANCHES { append(work, targets[pc]) }
+                pc += 1
             }
         }
     }
 
-    # Always keep HALT live so backends locate the top-level / function boundary.
-    alloc dead := list_repeat(false, n)
-    i := 0
-    loop i < n {
-        if reachable[i] == false and code[i][0] != "HALT" {
-            dead[i] := true
-            changed := true
-        }
-        i := i + 1
+    # Where something live jumps to, or a proc begins (2)
+    alloc is_target := bytes_repeat(0, n)
+    for i, kind in kinds {
+        if dead[i] == 1 {
+            if kind == CC_HALTS { dead[i] := 0 } else { changed := true }
+        } elif (kind == CC_JUMPS or kind == CC_BRANCHES) and targets[i] < n { is_target[targets[i]] := 1 }
     }
+    is_target[0] := 1
+    for start in starts { is_target[start] := 2 }
 
-    # Collect live jump/handler/entry target PCs
-    alloc is_target := list_repeat(false, n)
-    is_target[0] := true
-    fi := 0
-    loop fi < fn {
-        alloc faddr := funcs[fi][2]
-        if faddr >= 0 and faddr < n {
-            is_target[faddr] := true
-        }
-        fi := fi + 1
-    }
-    i := 0
-    loop i < n {
-        if dead[i] == false {
-            alloc op := code[i][0]
-            if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "SETUP_EXCEPT" {
-                alloc t := code[i][1]
-                if t >= 0 and t < n {
-                    is_target[t] := true
-                }
-            }
-        }
-        i := i + 1
-    }
-
-    # Pass B2: Eliminate pure literal PUSH + POP (when POP is not a jump target)
-    i := 0
+    # Pass B2: a literal that is taken away at once, when nothing jumps between the two
+    alloc i := 0
     loop i + 1 < n {
-        if dead[i] == false and dead[i + 1] == false and is_target[i + 1] == false and cc_is_pure_literal_push(code[i][0]) and code[i + 1][0] == "POP" {
-            dead[i] := true
-            dead[i + 1] := true
+        if kinds[i] == CC_LITERAL and kinds[i + 1] == CC_POPS and dead[i] == 0 and dead[i + 1] == 0 and is_target[i + 1] == 0 {
+            dead[i] := 1
+            dead[i + 1] := 1
             changed := true
-            i := i + 2
-        } else {
-            i := i + 1
+            i += 1
         }
+        i += 1
     }
 
-    # Pass A2: Eliminate JUMP directly to the next live instruction
-    alloc next_live := list_repeat(n, n)
-    alloc cur_next := n
+    # Pass A2: a JUMP to the next instruction that is left
+    alloc next_live := n
     i := n - 1
     loop i >= 0 {
-        next_live[i] := cur_next
-        if dead[i] == false {
-            cur_next := i
-        }
-        i := i - 1
-    }
-    i := 0
-    loop i < n {
-        if dead[i] == false and code[i][0] == "JUMP" {
-            alloc t := code[i][1]
-            if t == next_live[i] and t < n and is_func_entry[t] == false {
-                dead[i] := true
+        if dead[i] == 0 {
+            if kinds[i] == CC_JUMPS and targets[i] == next_live and next_live < n and is_target[next_live] != 2 {
+                dead[i] := 1
                 changed := true
             }
+            next_live := i
         }
-        i := i + 1
+        i -= 1
     }
-
-    if changed == false {
-        return [code, funcs, lines, false]
-    }
-
-    # Pass C: Exact compaction & PC remapping
-    alloc old_to_new := list_repeat(0, n + 1)
-    alloc new_pc := 0
-    i := 0
-    loop i < n {
-        old_to_new[i] := new_pc
-        if dead[i] == false {
-            new_pc := new_pc + 1
-        }
-        i := i + 1
-    }
-    old_to_new[n] := new_pc
-
-    alloc new_code := []
-    alloc new_lines := []
-    i := 0
-    loop i < n {
-        if dead[i] == false {
-            alloc instr := code[i]
-            alloc op := instr[0]
-            if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "SETUP_EXCEPT" {
-                append(new_code, [op, old_to_new[instr[1]]])
-            } else {
-                append(new_code, instr)
-            }
-            append(new_lines, lines[i])
-        }
-        i := i + 1
-    }
-
-    alloc new_funcs := []
-    fi := 0
-    loop fi < fn {
-        alloc f := funcs[fi]
-        append(new_funcs, [f[0], f[1], old_to_new[f[2]], f[3]])
-        fi := fi + 1
-    }
-
-    return [new_code, new_funcs, new_lines, true]
+    return changed ? dead : none
 }
 
 proc cc_optimize_code(code: [List], funcs: [List], lines: [[Int]]): [[List]] {
-    alloc cur_code := code
-    alloc cur_funcs := funcs
-    alloc cur_lines := lines
-    alloc iter := 0
-    loop iter < 4 {
-        alloc res := cc_optimize_once(cur_code, cur_funcs, cur_lines)
-        cur_code := res[0]
-        cur_funcs := res[1]
-        cur_lines := res[2]
-        if res[3] == false {
-            break
-        }
-        iter := iter + 1
+    alloc n := length(code)
+    alloc kinds := bytes_repeat(CC_OTHER, n)
+    alloc targets := list_repeat(0, n)
+    for i, instr in code {
+        alloc kind := cc_op_kinds[instr[0]] ?? CC_OTHER
+        if kind == CC_OTHER { continue }
+        kinds[i] := kind
+        if kind == CC_JUMPS or kind == CC_BRANCHES { targets[i] := instr[1] }
     }
-    return [cur_code, cur_funcs, cur_lines]
+    alloc starts := [f[2] for f in funcs]
+    alloc kept := false                  # the numbers of the instructions that are left, once some are not
+    for _ in 0..4 {
+        if n == 0 { break }
+        alloc dead := cc_optimize_once(kinds, targets, starts)
+        if dead == none { break }
+        # Pass C: what is left moves together, and jumps with it
+        alloc moved := list_repeat(0, n + 1)
+        alloc now := 0
+        for i, gone in dead {
+            moved[i] := now
+            if gone == 0 { now += 1 }
+        }
+        moved[n] := now
+        alloc left := list_repeat(0, now)
+        now := 0
+        for i, gone in dead {
+            if gone == 1 { continue }
+            alloc kind := kinds[i]
+            kinds[now] := kind
+            if kind == CC_JUMPS or kind == CC_BRANCHES { targets[now] := moved[targets[i]] }
+            left[now] := kept == false ? i : kept[i]
+            now += 1
+        }
+        starts := [moved[start] for start in starts]
+        kinds := kinds[:now]
+        kept := left
+        n := now
+    }
+    if kept == false { return [code, funcs, lines] }
+    alloc new_code := []
+    alloc new_lines := []
+    for i, from in kept {
+        alloc kind := kinds[i]
+        append(new_code, kind == CC_JUMPS or kind == CC_BRANCHES ? [code[from][0], targets[i]] : code[from])
+        append(new_lines, lines[from])
+    }
+    return [new_code, [[f[0], f[1], starts[i], f[3]] for i, f in funcs], new_lines]
 }
 
 # Drive a full program compilation. Returns [final_code, funcs_list], where
