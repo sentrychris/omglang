@@ -370,6 +370,9 @@ if [ "$(br fonts)" = "found" ]; then
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/staying.html --page-only --size 800x412 --scroll 150 --screenshot "$BR_W/stayed.png" >/dev/null 2>&1
     assert_eq "and stay there when the page scrolls" "28 parts, 0 differ" \
         "$(br alike "$BR_W/stayed.png" tests/browser/shown/stayed.png 133 103 1.5)"
+    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/bordered.html --page-only --size 800x515 --screenshot "$BR_W/bordered.png" >/dev/null 2>&1
+    assert_eq "pictures as borders look as in Chromium" "35 parts, 0 differ" \
+        "$(br alike "$BR_W/bordered.png" tests/browser/shown/bordered.png 133 103 1.5)"
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/columns.html --page-only --size 800x412 --screenshot "$BR_W/columns.png" >/dev/null 2>&1
     assert_eq "text in columns, and boxes that go on in the next one, look as in Chromium" "28 parts, 0 differ" \
         "$(br alike "$BR_W/columns.png" tests/browser/shown/columns.png 133 103 1.5)"
@@ -659,6 +662,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-first-chosen.txt)" "$(br_page tests/browser/pages/js/first-chosen.html)"
     assert_eq "backgrounds say how they are mixed" \
         "$(tr -d '\r' < tests/browser/want/js-mixing-words.txt)" "$(br_page tests/browser/pages/js/mixing-words.html)"
+    assert_eq "border-image is read, told and written" \
+        "$(tr -d '\r' < tests/browser/want/js-border-pictures.txt)" "$(br_page tests/browser/pages/js/border-pictures.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \

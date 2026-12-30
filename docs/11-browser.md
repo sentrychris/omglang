@@ -415,6 +415,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `align.omg`, `tracks.omg` | 620 | How room is shared out; columns, rows and lines of a grid. |
 | `columns.omg` | 650 | Text in columns: how high they are, and where what stands in them is cut. |
 | `initials.omg` | 170 | `::first-letter`: which signs belong to it, and a box for them. |
+| `bordered.omg` | 190 | `border-image`: a picture cut into nine parts as a border. |
 | `mixing.omg` | 170 | `mix-blend-mode`: how the colours of two pictures go together. |
 | `rolls.omg` | 510 | Boxes that scroll: how much there is in them, how far each is moved, what sticks. |
 | `controls.omg` | 360 | How buttons, fields, menus, sliders and bars look, and how large they are. |
@@ -878,6 +879,11 @@ what lies under it in the same pile, so a pile that holds one is a picture
 of its own; it is spared that where it begins with a solid colour behind
 all of what is mixed. A page without a colour of its own counts as glass:
 then all of it is such a picture, and each time it is drawn costs twice.
+
+**A picture as a border** (`bordered.omg`): `border-image` cuts a picture
+or a gradient into nine parts. The corners stay what they are; the sides
+and, with `fill`, the middle are stretched or filled with a row of them.
+As long as the picture has not come, the usual border is drawn.
 
 **Counters** (`counters.omg`) are counted once through the page, in the
 order of the tree: the numbers of lists are one of them, `list-item`.
@@ -2029,7 +2035,7 @@ Chromium's answer beside them.
   `offset-path` moves nothing.
 - **In CSS**: no `zoom`;
   in `@container` no `scroll-state()`; no perspective; what is scaled up is enlarged as a
-  picture, letters too; no `border-image`;
+  picture, letters too;
   no vertical writing; text in columns has one row of them (no `column-height`),
   a gradient behind a box that is cut begins anew in each column, and grids and flex boxes
   are cut between their rows only;
