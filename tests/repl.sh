@@ -243,6 +243,28 @@ dog is Shape
 alloc s: Shape := dog
 quit')"
 
+# And type parameters.
+assert_eq "type parameters hold on later lines" "[\"a\", 1]
+Traceback (most recent call last):
+  File \"<repl>\", line 1, column 3, in <top-level>
+  File \"<repl>\", line 3, column 18, in Stack.push
+TypeError: x of push() must be Int | String, not Float
+2" \
+    "$(run_repl 'type Few<T> := T | None
+class Stack<T: Int | String> {
+    alloc items: [T] := []
+    proc push(x: T): Stack<T> {
+        append(self.items, x)
+        return self
+    }
+}
+alloc s: Few<Stack<Int>> := Stack()
+s.push("a").push(1).items
+s.push(1.5)
+proc last<T>(all: [T]): T { return all[-1] }
+last([1, 2])
+quit')"
+
 # Compile errors don't kill the REPL either.
 assert_contains "syntax error keeps REPL alive" "ok" \
     "$(run_repl 'this is not valid OMG

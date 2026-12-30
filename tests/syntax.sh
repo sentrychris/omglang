@@ -264,6 +264,31 @@ bad_program "an interface above that is a class" 'class C {}\ninterface A extend
 bad_program "an interface above itself"  'interface A extends B { }\ninterface B extends A { }\nemit 5 is A\n' "extends itself"
 bad_program "a class below an interface" 'interface A { }\nclass C extends A { }\n' "'A' is an interface. A class does not name those that it fits"
 bad_program "an interface that is called" 'interface A { }\nemit A()\n'         "'A' is a type, not a value on line 3"
+bad_program "two type parameters, one name" 'proc f<T, T>(x: T) {}\n'             "There is a type parameter 'T' already"
+bad_program "a type parameter with a kind's name" 'proc f<Int>(x: Int) {}\n'      "'Int' is a kind of value already"
+bad_program "a type parameter hides another" 'class A<T> { proc m<T>(x: T) {} }\n' "There is a type parameter 'T' already"
+bad_program "no type parameter in the <>" 'proc f<>(x) {}\n'                     "Expected the name of a type parameter"
+bad_program "type parameters left open"  'proc f<T(x: T) {}\n'                    "Expected '>' but got '('"
+bad_program "one > too many"             'proc f<T: [Int]>>(x: T) {}\n'           "Expected '(' but got '>>'"
+bad_program "types left open"            'class S<T> {}\nalloc x: S<S<Int> := 1\n' "Expected '>' but got ':='"
+bad_program "a type parameter that speaks of a later one" 'proc f<T: [U], U>(x: T) {}\n' "'U' stands behind 'T'"
+bad_program "a type parameter made of itself" 'proc f<T: T?>(x: T) {}\n'          "the type 'T' is made of itself"
+bad_program "a type of an object at what is static" 'class A<T> { static proc m(x: T) {} }\n' "'T' belongs to the objects of 'A', and what is static has none"
+bad_program "a static field with one"    'class A<T> { static alloc all: [T] := [] }\n' "'T' belongs to the objects of 'A'"
+bad_program "types for a type parameter" 'proc f<T>(x: T<Int>) {}\n'              "'T' takes no types"
+bad_program "types for a kind of value"  'alloc x: Int<Int> := 1\n'               "'Int' takes no types"
+bad_program "types for List"             'alloc x: List<Int> := [1]\n'            "'List' takes no types. A list of Int is [Int]"
+bad_program "types for Dict"             'alloc x: Dict<Int> := {}\n'             "'Dict' takes no types. A dict whose values are Int is {Int}"
+bad_program "types for a class without parameters" 'class S { }\nalloc x: S<Int> := S()\n' "'S' takes no types, not 1 on line 3"
+bad_program "too many types"             'class S<T> { }\nalloc x: S<Int, Int> := S()\n' "'S' takes one type, not 2 on line 3"
+bad_program "too few types"              'type P<A, B> := [A | B]\nproc f(x: {P<Int>}) {}\n' "'P' takes 2 types, not 1 on line 3"
+bad_program "too few types for a parent" 'class P<A, B> { }\nclass Q extends P<Int> { }\n' "'P' takes 2 types, not 1 on line 3"
+bad_program "types behind is"            'class S<T> { }\nemit S() is S<Int>\n'   "so 'is' takes the name alone"
+bad_program "types behind is, in a block" 'class S<T> { }\nproc f(x) { return x is S<Int> }\n' "so 'is' takes the name alone"
+bad_program "types that are a value"     'class S<T> { }\nalloc x := S<Int>\n'    "types in '< >' stand only where a type does. A call is written without them: 'S()'"
+bad_program "types in a call"            'class S<T> { }\nalloc x := S<S<Int>>()\n' "A call is written without them: 'S()'"
+bad_program "a type made of itself in the <>" 'type A<T> := T?\ntype B := A<B>\n' "the type 'B' is made of itself"
+bad_program "type parameters without a name" 'alloc f := proc<T>(x: T) {}\n'      "Expected '(' but got '<'"
 bad_program "a wrong name behind is"     'emit 1 is int\n'                      "There is no type 'int'. It is called 'Int'"
 bad_program "two types behind is"        'emit 1 is Int | String\n'             "Behind 'is' stands one name"
 bad_program "a list type behind is"      'emit [1] is [Int]\n'                  "Behind 'is' stands one name"
@@ -663,6 +688,29 @@ UndefinedIdentError: Res on line 2 in FILE
 UndefinedIdentError: Shp on line 3 in FILE
   3:11 | emit 5 is Shp
        |           ^^^"
+names "of type parameters" 'proc f<T: Sh, U: {T}>(x: T, y: V): [Rs] { return T }\nclass A<T> extends Up<Item> {\n static proc m() { return [T] } }\n' \
+"UndefinedIdentError: Sh on line 1 in FILE
+  1:11 | proc f<T: Sh, U: {T}>(x: T, y: V): [Rs] { return T }
+       |           ^^
+UndefinedIdentError: V on line 1 in FILE
+  1:32 | proc f<T: Sh, U: {T}>(x: T, y: V): [Rs] { return T }
+       |                                ^
+UndefinedIdentError: Rs on line 1 in FILE
+  1:37 | proc f<T: Sh, U: {T}>(x: T, y: V): [Rs] { return T }
+       |                                     ^^
+UndefinedIdentError: T (it is a type parameter, and those are gone while the program runs) on line 1 in FILE
+  1:50 | proc f<T: Sh, U: {T}>(x: T, y: V): [Rs] { return T }
+       |                                                  ^ and on 1 more line
+UndefinedIdentError: Up on line 2 in FILE
+  2:20 | class A<T> extends Up<Item> {
+       |                    ^^
+UndefinedIdentError: Item on line 2 in FILE
+  2:23 | class A<T> extends Up<Item> {
+       |                       ^^^^"
+names "of a type in a call" 'class A<T> { proc init(x: T) { } }\nemit A<Int>(5)\nemit Int\n' \
+"UndefinedIdentError: Int (it is a type and no value: 'x is Int' can ask for it, and a call is written without types) on line 2 in FILE
+  2:8 | emit A<Int>(5)
+      |        ^^^ and on 1 more line"
 names "in the types of fields" 'class A { alloc b: B?  alloc c: Ct := 1 }\nclass B { alloc many: [Dg]\n static alloc made: proc(A): Fx }\nproc p() { class D { alloc e: [E]  alloc g: [G] }\n class E { } }\n' \
 "UndefinedIdentError: Ct on line 1 in FILE
   1:33 | class A { alloc b: B?  alloc c: Ct := 1 }
