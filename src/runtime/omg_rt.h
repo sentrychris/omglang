@@ -6081,25 +6081,28 @@ static void omg_store_attr_nh(Value base, const char *name, size_t klen, uint64_
 /* Lists and dicts made of constants and variables of the top level, and the procs and
  * classes that it makes, as data: see constant_runs() and setup_runs() in native-c.omg.
  * Each part puts a value on a stack, takes the last n (or n pairs) from it for a list (or
- * dict), stores the last one in a variable or a field of the one before it, or makes a proc. */
+ * dict), stores the last one in a variable or a field of the one before it, or makes a proc.
+ * Those that need memory have the line of the program, should there be none left. */
 typedef enum {
     OMG_PART_INT, OMG_PART_BOOL, OMG_PART_FLOAT, OMG_PART_NONE, OMG_PART_TEXT,
     OMG_PART_INT_AT, OMG_PART_BOOL_AT, OMG_PART_FLOAT_AT, OMG_PART_VALUE_AT,
     OMG_PART_LIST, OMG_PART_DICT,
     OMG_PART_SET_INT, OMG_PART_SET_BOOL, OMG_PART_SET_FLOAT, OMG_PART_SET_VALUE,
-    OMG_PART_FIELD, OMG_PART_PROC
+    OMG_PART_FIELD, OMG_PART_PROC,
+    OMG_PART_FILE               /* what comes now is in file n */
 } OmgPartKind;
-typedef struct { OmgPartKind kind; int64_t n; } OmgPart;
+typedef struct { int64_t n; OmgPartKind kind; uint32_t line; } OmgPart;
 typedef struct { Value *to; OmgFn fn; const char *name; int nparams, optional; } OmgProcPart;
 
 #define OMG_LIT(n) omg_str_from_obj(&omg_lits[n])
 
 OMG_NOINLINE static Value omg_build_parts(const OmgPart *part, int many, int need, OmgStr *lits, void *const *places, const OmgProcPart *procs) {
     Value few[64], *stack = few, *top;
-    if (need > 64 && !(stack = (Value *)malloc((size_t)need * sizeof(Value)))) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (need > 64 && !(stack = (Value *)malloc((size_t)need * sizeof(Value)))) omg_no_memory();
     top = stack;
     for (const OmgPart *end = part + many; part < end; part++) {
         int64_t n = part->n;
+        if (part->line) omg_current_line = part->line;
         switch (part->kind) {
             case OMG_PART_INT:      *top++ = omg_int(n); break;
             case OMG_PART_BOOL:     *top++ = omg_bool((int)n); break;
@@ -6134,6 +6137,7 @@ OMG_NOINLINE static Value omg_build_parts(const OmgPart *part, int many, int nee
                 omg_assign(one->to, omg_with_optional(omg_closure(one->fn, one->name, one->nparams, NULL, 0), one->optional));
                 break;
             }
+            case OMG_PART_FILE: omg_current_file_idx = (uint32_t)n; break;
         }
     }
     Value made = top > stack ? *stack : omg_none();
