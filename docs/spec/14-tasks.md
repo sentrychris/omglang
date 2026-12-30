@@ -84,7 +84,7 @@ tasks.group(proc(g) {
 emit list_join(order, ", ")     # again, in order
 ```
 
-**[tasks.not-taken]** An `except` that names no kinds does not take a CancelledError. One that names it does.
+**[tasks.not-taken]** An `except` that names no kinds does not take a CancelledError. One that names it does. A CancelledError that is raised where nobody has cancelled anything is an error like any other: `tasks.group` raises it.
 
 ```omg
 ;;;omg
