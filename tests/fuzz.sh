@@ -88,7 +88,7 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
     fuzz_start fields programs --seed 1 --count 60 --fields 4 --ways "$FUZZ_WAYS"
     fuzz_start typed programs --seed 1 --count 60 --typed 3 --ways "$FUZZ_WAYS"
     fuzz_start coroutines programs --seed 1 --count 60 --coroutines 1 --ways "$FUZZ_WAYS"
-    fuzz_start newer programs --seed 1 --count 60 --with operators,generators,keys,names --ways "$FUZZ_WAYS"
+    fuzz_start newer programs --seed 1 --count 60 --with operators,generators,keys,names,cases --ways "$FUZZ_WAYS"
     fuzz_start imports programs --seed 1 --count 60 --imports 4 --ways "$FUZZ_WAYS"
     fuzz_start small programs --seed 1 --count 60 --small 1 --ways "$FUZZ_WAYS"
     fuzz_result corpus "the reference gives the corpus's stated answers"
@@ -99,7 +99,7 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
         fuzz_start fields_c programs --seed 1001 --count 8 --fields 4 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
         fuzz_start typed_c programs --seed 1001 --count 8 --typed 3 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
         fuzz_start coroutines_c programs --seed 1001 --count 8 --coroutines 1 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
-        fuzz_start newer_c programs --seed 1001 --count 8 --with operators,generators,keys,names --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
+        fuzz_start newer_c programs --seed 1001 --count 8 --with operators,generators,keys,names,cases --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
         fuzz_start imports_c programs --seed 1001 --count 8 --imports 4 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
     fi
     fuzz_result damaged "damaged programs get a proper error, never a crash"
@@ -110,7 +110,7 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
     fuzz_result fields "random programs with many fields: $FUZZ_WAYS agree with the reference"
     fuzz_result typed "random programs with types of fields: $FUZZ_WAYS agree with the reference"
     fuzz_result coroutines "random programs with coroutines: $FUZZ_WAYS agree with the reference"
-    fuzz_result newer "random programs with operators, generators and arguments with names: $FUZZ_WAYS agree with the reference"
+    fuzz_result newer "random programs with operators, generators, arguments with names and tests in cases: $FUZZ_WAYS agree with the reference"
     fuzz_result imports "random files that import each other: $FUZZ_WAYS agree with the reference"
     fuzz_result small "random programs of small procs: $FUZZ_WAYS agree with the reference"
     if [ -n "$FUZZ_C" ]; then

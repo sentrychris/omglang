@@ -100,7 +100,8 @@ Then:
 What the language is about to get is written only if you ask for it with
 `--with`, so that programs for the present toolchain stay what they are:
 `operators` (classes whose objects can be added, compared, indexed, shown, ADR 80), `generators`
-(ADR 84), `keys` (`{[a]: 1}`) and `names` (`f(1, width: 3)`, ADR 86).
+(ADR 84), `keys` (`{[a]: 1}`), `names` (`f(1, width: 3)`, ADR 86) and `cases`
+(`case < 0, in xs if ready`, ADR 87).
 The reference knows them from the text of the decisions. Whoever finishes something
 of the kind takes its name out of `gn_with` in `generate.omg`.
 
