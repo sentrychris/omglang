@@ -1,0 +1,350 @@
+;;;omg
+
+# tools/code/work/schemas.omg
+#
+# Which JSON file has which schema, and what comes of it: suggestions, explanations, problems, formatting, colours.
+#
+#     wb.schemas.add({uri: "omg://schemas/tasks", files: ["/.vscode/tasks.json"], schema: {type: "object", properties: {...}}})
+#     wb.schemas.add({uri: "...", files: ["%APP_SETTINGS_HOME%/keybindings.json"], schema: proc() { return {...} }, names: proc(path, out, with_value, sep), values: proc(path, key, out, sep)})
+#     wb.schemas.changed("omg://schemas/tasks")       # what the proc gives is another one now
+#
+# `files` are patterns as in "jsonValidation" of VS Code: "package.json", "/.vscode/x.json", "!no.json". A schema can refer to others by their `uri`
+# ("$ref": "vscode://schemas/launch#/definitions/x"), to a file beside it and to one on the net ("json.schemaDownload.enable"). A text can name its
+# own with "$schema".
+
+import "std/files" as files
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "../base/event.omg" as event
+import "../base/glob.omg" as glob
+import "../base/jsonc.omg" as jsonc
+import "../base/json_format.omg" as json_format
+import "../base/schema.omg" as schema
+import "../base/uri.omg" as uris
+
+alloc WAIT := 300                      # ms after the last key until a text is looked through
+alloc LANGUAGES := ["json", "jsonc"]
+alloc TRUSTED := {"https://schemastore.azurewebsites.net/": true, "https://raw.githubusercontent.com/microsoft/vscode/": true, "https://raw.githubusercontent.com/devcontainers/spec/": true, "https://www.schemastore.org/": true, "https://json.schemastore.org/": true, "https://json-schema.org/": true}
+
+class Schemas {
+    alloc list := []                   # {uri, files, schema, names, values, base}
+    alloc made := {}                   # addresses, joined -> Schema
+    alloc files := {}                  # address of one on the disk or the net -> {value, wrong}, none while it is on its way
+    alloc texts := {}                  # uri of a text -> {version, doc}
+    alloc waits := {}                  # uri of a text -> the timer
+    alloc took := {}                   # uri of a text -> ms that looking through it has taken
+    proc init(wb) {
+        self.wb := wb
+        self.on_look := event.Event()          # a text of ours was looked through: who knows more about it does the same
+    }
+    # Returns a proc that takes it away again.
+    proc add(how: Dict): Proc {
+        alloc it := {names: none, values: none, files: [], base: "", **how}
+        append(self.list, it)
+        self.renew()
+        return proc() {
+            self.list := [o for o in self.list if o.uri != it.uri or o.files != it.files]
+            self.renew()
+        }
+    }
+    proc changed(uri: String) { return self.renew() }
+    # Everything is looked at anew, soon.
+    proc renew() {
+        self.made := {}
+        for it in self.list { it.now := none }
+        for m in self.wb.files.all() { if self.is_ours(m) { self.look_soon(m) } }
+        return none
+    }
+    # The entries whose files have this text among them.
+    proc for_uri(uri: String): [Dict] {
+        alloc p := uris.scheme(uri) == "file" ? uris.to_path(uri) : uri
+        return [it for it in [*self.list, *self.own()] if self.is_in(it, p)]
+    }
+    proc is_in(it, p: String): Bool {
+        alloc yes := false
+        for f in it.files {
+            if type_of(f) != 4 { continue }
+            alloc no := f[:1] == "!"
+            if no { f := f[1:] }
+            if "%APP_SETTINGS_HOME%" in f {
+                if self.wb.how.config == "" { continue }
+                f := str.replace_all(f, "%APP_SETTINGS_HOME%", self.wb.how.config)
+                if f == p { yes := not no }
+                continue
+            }
+            if "%" in f or "://" in f and "://" not in p { continue }
+            if f[:1] == "/" { f := f[1:] }
+            if (has_key(it, "folder") ? glob.match_one({base: it.folder, pattern: f[:3] == "**/" ? f : "**/" + f}, p) : glob.match_one(f[:3] == "**/" or "://" in f ? f : "**/" + f, p)) { yes := not no }
+        }
+        return yes
+    }
+    # Those that the setting json.schemas names.
+    proc own(): [Dict] {
+        alloc out := []
+        alloc folder := length(self.wb.folders) > 0 ? self.wb.folders[0] : ""
+        for i, it in type_of(self.wb.settings.get("json.schemas")) == 5 ? self.wb.settings.get("json.schemas") : [] {
+            if type_of(it) != 6 { continue }
+            alloc patterns := type_of(it.fileMatch ?? none) == 5 ? it.fileMatch : []
+            alloc url := type_of(it.url ?? none) == 4 ? it.url : f"omg://schemas/settings/{i}"
+            if url[:1] == "." and folder != "" { url := uris.of_path(path.normalize(path.join(folder, url))) }
+            append(out, {uri: url, files: patterns, schema: it.schema ?? none, names: none, values: none, base: ""})
+        }
+        return out
+    }
+    # What stands at an address: a schema, or none while nobody has it (it may come, then all is looked at again).
+    proc find(address: String) {
+        for it in self.list {
+            if it.uri == address and it.schema != none {
+                if (it.now ?? none) == none {
+                    alloc fn := it.schema
+                    it.now := type_of(fn) == 7 ? fn() : fn
+                }
+                return it.now
+            }
+        }
+        for o in self.own() { if o.uri == address and o.schema != none { return o.schema } }
+        if has_key(self.files, address) { return self.files[address] == none ? none : self.files[address].value }
+        self.files[address] := none
+        alloc kind := uris.scheme(address)
+        if kind == "file" {
+            self.take(address, uris.to_path(address))
+            return self.files[address] == none ? none : self.files[address].value
+        }
+        if kind != "http" and kind != "https" {
+            self.files[address] := {value: none, wrong: f"Unable to load schema from '{address}': there is no such schema."}
+            return none
+        }
+        if not self.wb.settings.get("json.schemaDownload.enable") {
+            self.files[address] := {value: none, wrong: "Unable to load schema: downloading schemas is disabled through setting 'json.schemaDownload.enable'."}
+            return none
+        }
+        if not self.is_trusted(address) {
+            self.files[address] := {value: none, wrong: f"Unable to load schema from '{address}': its place is not among the trusted ones ('json.schemaDownload.trustedDomains')."}
+            return none
+        }
+        if (self.wb.extensions ?? none) == none { return none }
+        self.wb.extensions.shop.file_from(address, proc(file) {
+            if file == "" { self.files[address] := {value: none, wrong: f"Unable to load schema from '{address}'."} } else { self.take(address, file) }
+            self.renew()
+        })
+        return none
+    }
+    proc is_trusted(address: String): Bool {
+        alloc list := self.wb.settings.get("json.schemaDownload.trustedDomains")
+        for site, yes in type_of(list) == 6 ? list : {} { if yes == true and (site == "*" or address[:length(site)] == site) { return true } }
+        # the net of this computer is for who tries things out
+        return address[:17] == "http://127.0.0.1:"
+    }
+    proc take(address: String, file: String) {
+        alloc r := none
+        try { r := jsonc.read(read_file(file)) } except {
+            self.files[address] := {value: none, wrong: f"Unable to load schema from '{address}': the file cannot be read."}
+            return none
+        }
+        self.files[address] := length(r.errors) > 0 ? {value: r.value, wrong: f"Unable to parse content from '{address}'."} : {value: beside(r.value, address), wrong: ""}
+        return none
+    }
+    # {schema: Schema or none, entries, wrong}: what there is for a text.
+    proc of(model): Dict {
+        alloc entries := self.for_uri(model.uri)
+        alloc doc := self.doc(model)
+        alloc named := ""
+        if doc.root != none and doc.root.type == "object" {
+            alloc v := doc.root.value["$schema"] ?? none
+            if type_of(v) == 4 and v != "" {
+                named := v[:1] == "." and uris.scheme(model.uri) == "file" ? uris.of_path(path.normalize(path.join(path.dirname(uris.to_path(model.uri)), v))) : v
+                if named[-1:] == "#" { named := named[:length(named) - 1] }
+            }
+        }
+        alloc addresses := named != "" ? [named] : [e.uri for e in entries]
+        if length(addresses) == 0 { return {schema: none, entries: entries, wrong: ""} }
+        alloc key := list_join(addresses, " ")
+        if not has_key(self.made, key) {
+            alloc top := length(addresses) == 1 ? self.find(addresses[0]) : {allOf: [{"$ref": a} for a in addresses]}
+            alloc file := self.files[addresses[0]] ?? none
+            self.made[key] := {schema: top == none ? none : schema.Schema(top, proc(address) { return self.find(address) }), wrong: file == none ? "" : file.wrong}
+        }
+        return {**self.made[key], entries: entries}
+    }
+    # The text as a tree, kept until it changes.
+    proc doc(model) {
+        alloc t := self.texts[model.uri] ?? none
+        if t == none or t.version != model.version {
+            t := {version: model.version, doc: schema.Document(model.bytes())}
+            self.texts[model.uri] := t
+        }
+        return t.doc
+    }
+
+    # --- problems ---
+
+    proc is_ours(model): Bool { return model.language in LANGUAGES }
+    proc look_soon(model) {
+        if has_key(self.waits, model.uri) { self.wb.win.cancel(self.waits[model.uri]) }
+        # a text that takes long is looked at when nobody has typed for longer
+        alloc wait := WAIT + 8 * (self.took[model.uri] ?? length(model.bytes()) // 6000)
+        self.waits[model.uri] := self.wb.win.after(wait, proc() {
+            dict_delete(self.waits, model.uri)
+            return self.look(model)
+        })
+        return none
+    }
+    proc look(model) {
+        if self.wb.files.get(model.uri) == none { return none }
+        if not self.is_ours(model) or not self.wb.settings.get("json.validate.enable") { return self.wb.markers.set("json", model.uri, []) }
+        alloc t := clock_ms()
+        alloc doc := self.doc(model)
+        alloc has := self.of(model)
+        alloc strict := model.language == "json"
+        alloc list := schema.problems(doc, has.schema, {commas: strict ? "error" : "warning", comments: strict ? "error" : none})
+        alloc out := []
+        if has.wrong != "" and doc.root != none {
+            alloc at := doc.root
+            if at.type == "object" and length(at.kids) > 0 and at.kids[0].name.value == "$schema" { at := at.kids[0].node ?? at.kids[0] }
+            append(out, {range: self.range_of(model, at.from, at.type == "string" ? at.to : at.from + 1), severity: "warning", text: has.wrong, source: ""})
+        }
+        for p in list {
+            if length(out) >= 1000 { break }
+            append(out, {range: self.range_of(model, p.from, p.to), severity: p.severity, text: p.text, source: "", tags: p.code == "old" ? ["deprecated"] : []})
+        }
+        self.wb.markers.set("json", model.uri, out)
+        self.took[model.uri] := clock_ms() - t
+        return self.on_look.fire(model)
+    }
+    proc range_of(model, from: Int, to: Int): [Int] { return [*model.place(from), *model.place(to)] }
+
+    # --- what the languages ask ---
+
+    proc complete(model, how: Dict, give: Proc) {
+        alloc has := self.of(model)
+        alloc at := model.offset(how.at)
+        alloc doc := self.doc(model)
+        alloc more := {names: proc(p, out, with_value, sep) {
+            for e in has.entries { if e.names != none { e.names(p, out, with_value, sep, model) } }
+        }, values: proc(p, key, out, sep) {
+            for e in has.entries { if e.values != none { e.values(p, key, out, sep, model) } }
+        }}
+        alloc r := schema.complete(doc, has.schema, at, more)
+        alloc range := self.range_of(model, r.from, r.to)
+        for it in r.items {
+            it.range := range
+            # without places for the caret it is a plain text
+            alloc t := plain_of(it.insert)
+            if t != none {
+                it.insert := t
+                it.snippet := false
+            }
+        }
+        return give({items: r.items, partial: false})
+    }
+    proc explain(model, how: Dict, give: Proc) {
+        alloc has := self.of(model)
+        alloc r := has.schema == none ? none : schema.hover(self.doc(model), has.schema, model.offset(how.at))
+        return give(r == none ? none : {text: r.text, range: self.range_of(model, r.from, r.to)})
+    }
+    proc colors(model, how: Dict, give: Proc) {
+        alloc has := self.of(model)
+        if has.schema == none or self.wb.settings.get("json.colorDecorators.enable") == false { return give([]) }
+        return give([{range: self.range_of(model, c.from, c.to), color: c.color, forms: [json.stringify(c.text)]} for c in schema.colors(self.doc(model), has.schema)])
+    }
+    proc format(model, how: Dict, give: Proc) {
+        if self.wb.settings.get("json.format.enable") == false { return give([]) }
+        alloc r := how.range ?? none
+        alloc edits := json_format.edits(model.bytes(), {tab_size: how.tab_size ?? 4, spaces: how.spaces ?? true, eol: "\n", keep_lines: self.wb.settings.get("json.format.keepLines") == true, from: r == none ? 0 : model.offset(r[:2]), to: r == none ? -1 : model.offset(r[2:])})
+        return give([{range: self.range_of(model, e.from, e.to), text: e.text} for e in edits])
+    }
+    # "$ref": "#/definitions/x" leads there.
+    proc links(model, how: Dict, give: Proc) {
+        return give([{range: self.range_of(model, l.from, l.to), target: f"{model.uri}#L{model.place(l.target)[0] + 1},{model.place(l.target)[1] + 1}"} for l in schema.links(self.doc(model))])
+    }
+}
+# What a snippet stands for when nothing in it is a place for the caret, or none.
+proc plain_of(snippet: String): String? {
+    if str_find(snippet, "\\") < 0 { return str_find(snippet, "$") < 0 ? snippet : none }
+    alloc out := []
+    alloc after := false
+    for c in snippet {
+        if after or c != "\\" and c != "$" { append(out, c) } elif c == "$" { return none }
+        after := c == "\\" and not after
+    }
+    return list_join(out, "")
+}
+# What a file refers to beside itself: "./x.json" is found from its own address.
+proc beside(s, address: String) {
+    alloc cut := str_find(address, "#")
+    alloc home := cut < 0 ? address : address[:cut]
+    alloc parts := str.split(home, "/")
+    alloc folder := list_join(parts[:length(parts) - 1], "/")
+    proc walk(v) {
+        if type_of(v) == 5 { return [walk(x) for x in v] }
+        if type_of(v) != 6 { return v }
+        alloc out := {}
+        for k, x in v { out[k] := k == "$ref" and type_of(x) == 4 and x[:1] != "#" and x != "" and "://" not in x ? joined(folder, x) : walk(x) }
+        return out
+    }
+    return walk(s)
+}
+proc joined(folder: String, name: String): String {
+    loop name[:2] == "./" { name := name[2:] }
+    loop name[:3] == "../" {
+        alloc parts := str.split(folder, "/")
+        folder := length(parts) > 3 ? list_join(parts[:length(parts) - 1], "/") : folder
+        name := name[3:]
+    }
+    return folder + "/" + name
+}
+
+proc start(wb) {
+    alloc s := wb.schemas
+    wb.settings.define("json.validate.enable", {type: "boolean", "default": true, category: "JSON", description: "Says what is wrong in JSON files."})
+    wb.settings.define("json.schemas", {type: "array", "default": [], category: "JSON", description: "Schemas for JSON files of this project or of the user.", items: {type: "object", "default": {fileMatch: ["/myfile"], url: "schemaURL"}, properties: {
+        url: {type: "string", "default": "/user.schema.json", description: "The address of a schema, on the net or as a path that begins with \"./\"."},
+        fileMatch: {type: "array", items: {type: "string", "default": "MyFile.json", description: "A pattern for names of files. \"*\" and \"**\" stand for anything; one that begins with \"!\" leaves files out."}, minItems: 1, description: "The files that the schema is for."},
+        schema: {type: "object", description: "The schema itself, when there is no address."}
+    }}})
+    wb.settings.define("json.format.enable", {type: "boolean", "default": true, category: "JSON", description: "Formats JSON files."})
+    wb.settings.define("json.format.keepLines", {type: "boolean", "default": false, category: "JSON", description: "Leaves the lines as they are when formatting."})
+    wb.settings.define("json.colorDecorators.enable", {type: "boolean", "default": true, category: "JSON", description: "Shows small squares with the colours that are named in JSON files."})
+    wb.settings.define("json.schemaDownload.enable", {type: "boolean", "default": true, category: "JSON", description: "Lets the editor fetch schemas from the net."})
+    wb.settings.define("json.schemaDownload.trustedDomains", {type: "object", "default": TRUSTED, category: "JSON", description: "The places on the net from which schemas are fetched.", additionalProperties: {type: "boolean"}})
+    for l in LANGUAGES {
+        wb.settings.set_default("editor.quickSuggestions", l, {strings: true})
+        wb.settings.set_default("editor.suggest.insertMode", l, "replace")
+        if not has_key(wb.languages.list, l) { wb.languages.add({id: l, aliases: [l == "json" ? "JSON" : "JSON with Comments"], extensions: l == "json" ? [".json"] : [".jsonc", ".code-workspace", ".code-snippets"]}) }
+    }
+    wb.languages.add({id: "jsonc", filenames: ["settings.json", "launch.json", "tasks.json", "mcp.json", "keybindings.json", "extensions.json", "argv.json", "profiles.json", "devcontainer.json", ".devcontainer.json"], extensions: [".code-workspace", "language-configuration.json", "icon-theme.json", "color-theme.json"]})
+    wb.languages.provide("completion", LANGUAGES, {name: "JSON", triggers: ["\"", ":", " "], ask: proc(m, how, give) { return s.complete(m, how, give) }})
+    wb.languages.provide("hover", LANGUAGES, {name: "JSON", ask: proc(m, how, give) { return s.explain(m, how, give) }})
+    wb.languages.provide("colors", LANGUAGES, {name: "JSON", ask: proc(m, how, give) { return s.colors(m, how, give) }})
+    wb.languages.provide("links", LANGUAGES, {name: "JSON", ask: proc(m, how, give) { return s.links(m, how, give) }})
+    for kind in ["format", "format_range"] { wb.languages.provide(kind, LANGUAGES, {name: "JSON Language Features", ask: proc(m, how, give) { return s.format(m, how, give) }}) }
+    proc follow(m) {
+        m.on_change.on(proc(c) { if s.is_ours(m) { s.look_soon(m) } })
+        m.on_state.on(proc(what) { if what == "language" { s.look_soon(m) } })
+        if s.is_ours(m) { s.look_soon(m) }
+        return none
+    }
+    for m2 in wb.files.all() { follow(m2) }
+    wb.files.on_open.on(follow)
+    wb.files.on_close.on(proc(m) {
+        for d in [s.texts, s.took] { dict_delete(d, m.uri) }
+        wb.markers.set("json", m.uri, [])
+    })
+    wb.settings.on_change.on(proc(c) { if c.affects("json") { s.renew() } })
+    if (wb.extensions ?? none) != none {
+        alloc stops := []
+        wb.extensions.point("jsonValidation", proc(list) {
+            for stop in stops { stop() }
+            stops := []
+            for it in list {
+                for v in type_of(it.value) == 5 ? it.value : [it.value] {
+                    if type_of(v) != 6 or type_of(v.url ?? none) != 4 { continue }
+                    alloc url := v.url[:1] == "." ? uris.of_path(path.normalize(path.join(it.ext.folder, v.url))) : v.url
+                    append(stops, s.add({uri: url, files: type_of(v.fileMatch ?? none) == 5 ? v.fileMatch : [v.fileMatch ?? ""], schema: none}))
+                }
+            }
+        })
+    }
+    return none
+}

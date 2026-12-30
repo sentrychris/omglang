@@ -63,6 +63,8 @@ The head of each file says how it is used. In short:
 - `editors` (`work/groups.omg`): `open(uri or Page, {preview, side, selection, focus, group})`, `register(kind, ...)`, `active`, `editor()`, `on_active`.
 - `files` (`work/files.omg`): `open(uri)` -> model, `save`, `savers`, `readers`, `on_open`, `on_save`, `on_close`, `on_disk`.
 - `languages`: which language a file is in, its configuration, and providers (below).
+- `schemas` (`work/schemas.omg`): `add({uri, files: ["/.vscode/x.json"], schema or proc() -> schema, names, values})`: suggestions, explanations and problems for a kind of JSON file. Settings
+  and commands are in the schemas of settings.json and keybindings.json by themselves; a command says what its `args` are with `args_schema`.
 - `markers`: problems. `output.channel(name)`: logs. `status.add(...)`. `notify.info/warn/error/progress`. `quick.pick/input/wizard/add` (its head lists all options). `ask(text, detail, [buttons], fn)`: a question that has to be answered. `storage`, `storage.of_folder`.
 - `layout.float(widget, fn)`: a widget over the rest. `win.after(ms, fn)`, `win.every`, `win.hear(handle, fn)`. `wb.editor()`: the editor that has the
   keyboard. `wb.new_editor(options)`: one more, for a diff, a peek, an input with colours.

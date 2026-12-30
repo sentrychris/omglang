@@ -1,0 +1,1450 @@
+;;;omg
+
+# tools/code/base/schema.omg
+#
+# JSON with a schema: what is wrong in a text, what could be written at a place, and what is there. It does what the JSON language service of
+# VS Code does, down to the order of what is suggested.
+#
+#     alloc s := schema.Schema({type: "object", properties: {...}}, find)      # find(address) -> another schema for "$ref", or none
+#     alloc doc := schema.Document(bytes)
+#     schema.problems(doc, s)                      # [{from, to, text, severity: "error" | "warning" | "hint", code, tag}], bytes
+#     schema.complete(doc, s, offset, {})          # {items: [...] as in DESIGN.md, from, to}
+#     schema.hover(doc, s, offset)                 # {text: Markdown, from, to}, or none
+
+import "std/json" as json
+import "std/str" as str
+import "../../browser/js/matcher.omg" as matcher
+
+# --- the text ------------------------------------------------------------------------------------
+
+alloc ids := [0]
+# A node: {id, type, from, to, value, kids, up}; type: "object", "array", "string", "number", "boolean", "null", "property".
+# The kids of an object are its properties, the kids of a property its name and its value; it has {name, node (or none), colon (or -1)}.
+proc least(a, b) { return a < b ? a : b }
+proc made(type: String, from: Int, to: Int, value, up): Dict {
+    ids[0] += 1
+    return {id: ids[0], type: type, from: from, to: to, value: value, up: up, kids: []}
+}
+
+# What a text is made of.
+alloc END := 0
+alloc TEXT := 1
+alloc NUMBER := 2
+alloc WORD := 3                    # anything that JSON does not know
+# { } [ ] , : are themselves
+
+class Document {
+    # text: bytes, or a String
+    proc init(text) {
+        self.b := type_of(text) == 4 ? to_bytes(string_bytes(text)) : text
+        self.n := length(self.b)
+        self.errors := []              # [{from, to, text, code}, ...]; code "comma": the last comma is too much, "twice": a name is there twice
+        self.comments := []            # [[from, to], ...]
+        self.root := none
+        self.at := 0
+        self.token := 0
+        self.from := 0
+        self.now := none
+        self.whole := true
+        self.last := -1
+        self.next()
+        if self.token == END { return none }
+        self.root := self.value(none)
+        if self.root == none { self.fail("Expected a JSON object, array or literal.", [], []) } elif self.token != END { self.fail("End of file expected.", [], []) }
+    }
+    proc fault(text, from, to, code := "") {
+        if length(self.errors) > 0 and from == self.last { return none }
+        append(self.errors, {from: from, to: to, text: text, code: code})
+        self.last := from
+        return none
+    }
+    # The error is at the token that is there; what follows is passed until one of `past` (which goes too) or `until`.
+    proc fail(text, past, until) {
+        alloc from := self.from
+        alloc to := self.at
+        if from == to and from > 0 {
+            from -= 1
+            loop from > 0 and self.b[from] in [32, 9, 10, 13] { from -= 1 }
+            to := from + 1
+        }
+        self.fault(text, from, to)
+        if length(past) + length(until) == 0 { return none }
+        loop self.token != END {
+            if self.token in past {
+                self.next()
+                break
+            }
+            if self.token in until { break }
+            self.next()
+        }
+        return none
+    }
+    # The next token: its kind in `token`, its place in `from` and `at`, its value in `now`.
+    proc next() {
+        alloc b: Bytes := self.b
+        alloc n: Int := self.n
+        alloc i: Int := self.at
+        loop i < n {
+            alloc c := b[i]
+            if c == 32 or c == 10 or c == 9 or c == 13 { i += 1 } elif c == 47 and i + 1 < n and (b[i + 1] == 47 or b[i + 1] == 42) {
+                alloc start := i
+                alloc open := false
+                if b[i + 1] == 47 { loop i < n and b[i] != 10 and b[i] != 13 { i += 1 } } else {
+                    i += 2
+                    loop i + 1 < n and not (b[i] == 42 and b[i + 1] == 47) { i += 1 }
+                    open := i + 1 >= n
+                    i := open ? n : i + 2
+                }
+                append(self.comments, [start, i])
+                if open {
+                    self.from := start
+                    self.at := i
+                    self.fail("Unexpected end of comment.", [], [])
+                }
+            } elif c == 0xEF and i == 0 and n > 2 and b[1] == 0xBB { i += 3 } else { break }
+        }
+        self.from := i
+        if i >= n {
+            self.at := n
+            self.token := END
+            return none
+        }
+        alloc c2 := b[i]
+        if c2 in [123, 125, 91, 93, 44, 58] {
+            self.at := i + 1
+            self.token := c2
+            return none
+        }
+        if c2 == 34 { return self.a_text(i) }
+        alloc from := i
+        if c2 == 45 and i + 1 < n and b[i + 1] >= 48 and b[i + 1] <= 57 or c2 >= 48 and c2 <= 57 { return self.a_number(i) }
+        loop i < n and not (b[i] in [32, 9, 10, 13, 44, 58, 91, 93, 123, 125, 34, 47]) { i += 1 }
+        if i == from { i += 1 }
+        self.at := i
+        self.token := WORD
+        self.now := bytes_to_string(b[from:i])
+        return none
+    }
+    proc a_text(from) {
+        alloc b: Bytes := self.b
+        alloc n: Int := self.n
+        alloc i: Int := from + 1
+        alloc plain := true
+        alloc says := ""
+        loop i < n and b[i] != 34 {
+            alloc c := b[i]
+            if c == 10 or c == 13 { break }
+            if c < 32 { says := "Invalid characters in string. Control characters must be escaped." } elif c == 92 {
+                plain := false
+                i += 1
+                if i >= n { break }
+                if b[i] == 117 {
+                    alloc k := 0
+                    loop k < 4 and i + 1 < n and (b[i + 1] >= 48 and b[i + 1] <= 57 or b[i + 1] >= 65 and b[i + 1] <= 70 or b[i + 1] >= 97 and b[i + 1] <= 102) {
+                        i += 1
+                        k += 1
+                    }
+                    if k < 4 { says := "Invalid unicode sequence in string." }
+                } elif not (b[i] in [34, 92, 47, 98, 102, 110, 114, 116]) { says := "Invalid escape character in string." }
+            }
+            i += 1
+        }
+        alloc open := i >= n or b[i] != 34
+        self.from := from
+        self.at := open ? least(i, n) : i + 1
+        self.token := TEXT
+        alloc raw := bytes_to_string(b[from + 1:least(i, n)])
+        self.now := raw
+        if not plain and says == "" and not open { try { self.now := json.parse(bytes_to_string(b[from:i + 1])) } except { self.now := raw } }
+        if open { says := "Unexpected end of string." }
+        if says != "" { self.fail(says, [], []) }
+        return none
+    }
+    proc a_number(from) {
+        alloc b: Bytes := self.b
+        alloc n: Int := self.n
+        alloc i: Int := from
+        proc digits() {
+            alloc was := i
+            loop i < n and b[i] >= 48 and b[i] <= 57 { i += 1 }
+            return i > was
+        }
+        if b[i] == 45 { i += 1 }
+        if b[i] == 48 { i += 1 } else { digits() }
+        alloc fine := true
+        self.whole := true
+        if i < n and b[i] == 46 {
+            i += 1
+            self.whole := false
+            fine := digits()
+        }
+        if fine and i < n and (b[i] == 69 or b[i] == 101) {
+            i += 1
+            if i < n and (b[i] == 43 or b[i] == 45) { i += 1 }
+            fine := digits()
+        }
+        self.from := from
+        self.at := i
+        self.token := NUMBER
+        self.now := none
+        if fine { try { self.now := json.parse(bytes_to_string(b[from:i])) } except { fine := false } }
+        if not fine { self.fail("Unexpected end of number.", [], []) }
+        return none
+    }
+    # A value, or none (without an error) when there is no beginning of one.
+    proc value(up) {
+        alloc t := self.token
+        if t == 91 { return self.list(up) }
+        if t == 123 { return self.object(up) }
+        alloc type := ""
+        alloc v := self.now
+        if t == TEXT { type := "string" } elif t == NUMBER { type := v == none ? "" : "number" } elif t == WORD {
+            if v == "null" { type := "null" } elif v == "true" or v == "false" { type := "boolean" }
+            v := type == "null" ? none : v == "true"
+        }
+        if type == "" {
+            if t == NUMBER { self.next() }
+            return none
+        }
+        alloc n := made(type, self.from, self.at, v, up)
+        if t == NUMBER { n.whole := self.whole and v == floor(v) }
+        self.next()
+        return n
+    }
+    proc list(up) {
+        alloc n := made("array", self.from, self.at, [], up)
+        self.next()
+        alloc any := false
+        loop self.token != 93 and self.token != END {
+            if self.token == 44 {
+                if not any { self.fail("Value expected", [], []) }
+                alloc at := self.from
+                self.next()
+                if self.token == 93 {
+                    if any { self.fault("Trailing comma", at, at + 1, "comma") }
+                    continue
+                }
+            } elif any { self.fail("Expected comma", [], []) }
+            alloc was := self.from
+            alloc kid := self.value(n)
+            if kid == none { self.fail("Value expected", [], [93, 44]) } else {
+                append(n.kids, kid)
+                append(n.value, kid.value)
+            }
+            any := true
+        }
+        if self.token != 93 { self.fail("Expected comma or closing bracket", [], []) }
+        n.to := self.at
+        if self.token == 93 { self.next() }
+        return n
+    }
+    proc object(up) {
+        alloc n := made("object", self.from, self.at, {}, up)
+        alloc met := {}
+        self.next()
+        alloc any := false
+        loop self.token != 125 and self.token != END {
+            if self.token == 44 {
+                if not any { self.fail("Property expected", [], []) }
+                alloc at := self.from
+                self.next()
+                if self.token == 125 {
+                    if any { self.fault("Trailing comma", at, at + 1, "comma") }
+                    continue
+                }
+            } elif any { self.fail("Expected comma", [], []) }
+            if self.property(n, met) == none { self.fail("Property expected", [], [125, 44]) }
+            any := true
+        }
+        if self.token != 125 { self.fail("Expected comma or closing brace", [], []) }
+        n.to := self.at
+        if self.token == 125 { self.next() }
+        return n
+    }
+    proc property(up, met) {
+        if self.token != TEXT and self.token != WORD { return none }
+        if self.token == WORD { self.fail("Property keys must be doublequoted", [], []) }
+        alloc key := self.now
+        alloc p := made("property", self.from, self.at, none, up)
+        p.name := made("string", self.from, self.at, key, p)
+        p.kids := [p.name]
+        p.node := none
+        p.colon := -1
+        append(up.kids, p)
+        self.next()
+        if key != "//" {
+            if has_key(met, key) {
+                self.fault("Duplicate object key", p.name.from, p.name.to, "twice")
+                if met[key] != none { self.fault("Duplicate object key", met[key].name.from, met[key].name.to, "twice") }
+                met[key] := none
+            } else { met[key] := p }
+        }
+        if self.token == 58 {
+            p.colon := self.from
+            self.next()
+        } else {
+            self.fail("Colon expected", [], [])
+            if self.token == TEXT and 10 in self.b[p.name.to:self.from] { return p }
+        }
+        alloc v := self.value(p)
+        if v == none {
+            alloc end := self.at
+            self.fail("Value expected", [], [125, 44])
+            p.to := end
+            return p
+        }
+        p.node := v
+        p.to := v.to
+        append(p.kids, v)
+        up.value[key] := v.value
+        return p
+    }
+    # The smallest node with this place in it, or with `ends` at its end, too.
+    proc node_at(at: Int, ends: Bool := true) {
+        proc look(n) {
+            if at < n.from or at > n.to or at == n.to and not ends { return none }
+            for k in n.kids {
+                if k.from > at { break }
+                alloc r := look(k)
+                if r != none { return r }
+            }
+            return n
+        }
+        return self.root == none ? none : look(self.root)
+    }
+    proc in_comment(at: Int): Bool {
+        for c in self.comments { if c[0] < at and at <= c[1] { return true } }
+        return false
+    }
+    # The sign that follows: a comma, a bracket ..., -1 at the end.
+    proc sign_after(i: Int): Int {
+        alloc b: Bytes := self.b
+        loop i < self.n {
+            if b[i] in [32, 9, 10, 13] { i += 1 } elif b[i] == 47 and i + 1 < self.n and b[i + 1] in [47, 42] {
+                alloc skipped := false
+                for c in self.comments {
+                    if c[0] == i {
+                        i := c[1]
+                        skipped := true
+                    }
+                }
+                if not skipped { return b[i] }
+            } else { return b[i] }
+        }
+        return -1
+    }
+}
+
+# --- the schema ----------------------------------------------------------------------------------
+
+alloc DRAFTS := {"draft-03": 3, "draft-04": 4, "draft-06": 6, "draft-07": 7, "2019-09": 2019, "2020-12": 2020}
+proc draft_of(s): Int {
+    alloc t := type_of(s) == 6 and type_of(s["$schema"] ?? none) == 4 ? s["$schema"] : ""
+    for name, n in DRAFTS { if t != "" and str_find(t, "json-schema.org/" + (n > 2000 ? "draft/" : "") + name + "/schema") >= 0 { return n } }
+    return 0
+}
+proc list_of(v): List { return type_of(v) == 5 ? v : [] }
+proc dict_of(v): Dict { return type_of(v) == 6 ? v : {} }
+
+class Schema {
+    # find(address) -> the schema that stands at another address, for "$ref", or none while it is not there
+    proc init(root, find := none) {
+        self.root := root
+        self.find := find
+        self.known := {}                   # address -> what "$ref" leads to
+        self.rules := {}                   # pattern -> the expression, or false for one that cannot be read
+        self.draft := draft_of(root)
+    }
+    # A schema with what its "$ref" leads to.
+    proc resolved(s): Dict {
+        alloc turns := 0
+        loop type_of(s) == 6 and has_key(s, "$ref") and turns < 20 {
+            alloc to := self.follow(s["$ref"])
+            alloc own := {}
+            for k, v in s { if k != "$ref" { own[k] := v } }
+            if type_of(to) != 6 { s := to == false ? false : own } elif self.draft != 0 and self.draft < 2019 { s := to } else {
+                # both count; what is said twice is said by the one that is referred to
+                alloc clash := (has_key(to, "additionalProperties") or has_key(to, "unevaluatedProperties")) and (has_key(own, "properties") or has_key(own, "patternProperties"))
+                if clash { s := {**own, allOf: [*list_of(own.allOf ?? none), to]} } else {
+                    s := {**own, **to}
+                    for both in ["properties", "patternProperties"] { if type_of(own[both] ?? none) == 6 and type_of(to[both] ?? none) == 6 { s[both] := {**own[both], **to[both]} } }
+                }
+            }
+            turns += 1
+        }
+        if s == false { return {"not": {}} }
+        return type_of(s) == 6 ? s : {}
+    }
+    proc follow(address) {
+        if type_of(address) != 4 { return none }
+        if has_key(self.known, address) { return self.known[address] }
+        alloc at := str_find(address, "#")
+        alloc doc := at < 0 ? address : address[:at]
+        alloc rest := at < 0 ? "" : address[at + 1:]
+        alloc top := doc == "" ? self.root : (self.find == none ? none : self.find(doc))
+        if doc != "" and top == none { return none }       # it may come later
+        alloc out := top
+        if rest != "" and out != none {
+            if rest[:1] == "/" {
+                for part in str.split(rest[1:], "/") {
+                    part := str.replace_all(str.replace_all(part, "~1", "/"), "~0", "~")
+                    if type_of(out) == 5 {
+                        alloc i := str.to_int(part)
+                        out := i != none and i >= 0 and i < length(out) ? out[i] : none
+                    } else { out := type_of(out) == 6 and has_key(out, part) ? out[part] : none }
+                }
+            } else { out := anchor(top, rest) }
+        }
+        # what another file refers to in itself is looked for there
+        if doc != "" and out != none { out := absolute(out, doc) }
+        self.known[address] := out
+        return out
+    }
+    proc rule(pattern) {
+        if not has_key(self.rules, pattern) { self.rules[pattern] := compiled(pattern) }
+        return self.rules[pattern]
+    }
+    # Does the text have what the pattern asks for? A pattern that nobody can read asks for nothing (or: is met by nothing, for names).
+    proc fits(pattern, text: String, other: Bool := true): Bool {
+        if type_of(pattern) != 4 { return other }
+        alloc r := self.rule(pattern)
+        return r == false ? other : matcher.search(r, text, 0, false) != false
+    }
+}
+proc compiled(pattern) {
+    for flags in ["u", ""] { try { return matcher.compile(pattern, flags) } except {} }
+    return false
+}
+
+# --- does it fit? --------------------------------------------------------------------------------
+
+class Result {
+    proc init() {
+        self.problems := []
+        self.matches := 0              # properties that fit,
+        self.value_matches := 0        # those with a value that a list names,
+        self.primary := 0              # and with the only value that is allowed
+        self.done := {}                # names of properties (places in a list) that some schema has looked at
+        self.is_enum := false
+        self.enum_values := none
+    }
+    proc has_problems(): Bool {
+        for p in self.problems { if p.code != "old" { return true } }
+        return false
+    }
+    proc seen(o) {
+        for k, v in o.done { self.done[k] := true }
+        return none
+    }
+    proc merge(o) {
+        for p in o.problems { append(self.problems, p) }
+        self.matches += o.matches
+        self.value_matches += o.value_matches
+        self.seen(o)
+        return none
+    }
+    proc merge_enum(o) {
+        if not self.is_enum and not o.is_enum and self.enum_values != none and o.enum_values != none { self.enum_values := [*self.enum_values, *o.enum_values] }
+        return none
+    }
+    proc say_enum() {
+        if self.is_enum or self.enum_values == none { return none }
+        for p in self.problems { if p.code == "enum" { p.text := not_accepted(self.enum_values) } }
+        return none
+    }
+    proc merge_property(o) {
+        for p in o.problems { append(self.problems, p) }
+        self.matches += 1
+        if o.is_enum or not o.has_problems() and o.matches > 0 { self.value_matches += 1 }
+        if o.is_enum and o.enum_values != none and length(o.enum_values) == 1 { self.primary += 1 }
+        return none
+    }
+    proc compare(o): Int {
+        alloc bad := self.has_problems()
+        if bad != o.has_problems() { return bad ? -1 : 1 }
+        if self.is_enum != o.is_enum { return o.is_enum ? -1 : 1 }
+        if self.primary != o.primary { return self.primary - o.primary }
+        if self.value_matches != o.value_matches { return self.value_matches - o.value_matches }
+        return self.matches - o.matches
+    }
+}
+proc written(v): String { return json.stringify(v) }
+proc not_accepted(values): String { return f"Value is not accepted. Valid values: {list_join([written(v) for v in values], ", ")}." }
+proc is_same(a, b): Bool { return type_of(a) in [2, 3] ? type_of(b) in [2, 3] and a == b : type_of(a) == type_of(b) and a == b }
+proc is_number(v): Bool { return type_of(v) == 2 or type_of(v) == 3 }
+
+alloc DAY := "(\\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
+alloc HOUR := "([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9]|60)(\\.[0-9]+)?(Z|(\\+|-)([01][0-9]|2[0-3]):([0-5][0-9]))"
+alloc FORMATS := {
+    "color-hex": ["^#([0-9A-Fa-f]{3,4}|([0-9A-Fa-f]{2}){3,4})$", "Invalid color format. Use #RGB, #RGBA, #RRGGBB or #RRGGBBAA."],
+    "date-time": [f"^{DAY}T{HOUR}$", "String is not a RFC3339 date-time."],
+    date: [f"^{DAY}$", "String is not a RFC3339 date."],
+    time: [f"^{HOUR}$", "String is not a RFC3339 time."],
+    duration: ["^P(?!$)(\\d+Y)?(\\d+M)?(\\d+W)?(\\d+D)?(T(?=\\d)(\\d+H)?(\\d+M)?(\\d+(\\.\\d+)?S)?)?$", "String is not an ISO 8601 duration."],
+    uuid: ["^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", "String is not a valid UUID."],
+    email: ["^([^<>()\\[\\]\\\\.,;:\\s@\"]+(\\.[^<>()\\[\\]\\\\.,;:\\s@\"]+)*|\".+\")@(\\[\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\]|([a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,})$", "String is not an e-mail address."],
+    hostname: ["^(?=.{1,253}\\.?$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\\.?$", "String is not a hostname."],
+    ipv4: ["^((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$", "String is not an IPv4 address."]
+}
+alloc rules := {}
+proc has_format(name: String, text: String): Bool {
+    if not has_key(rules, name) { rules[name] := matcher.compile(FORMATS[name][0], "i") }
+    return matcher.search(rules[name], text, 0, false) != false
+}
+proc wrong_format(name: String, v: String): String {
+    if name == "regex" { return compiled(v) == false ? "String is not a regular expression." : "" }
+    if name == "uri" or name == "uri-reference" {
+        if v == "" { return "String is not a URI: URI expected." }
+        for c in v { if c in "\\ \t\n\r" { return "String is not a URI: URI must not contain backslashes or whitespace." } }
+        alloc at := -1
+        for i, c2 in v {
+            if c2 == ":" {
+                at := i
+                break
+            }
+            if c2 in "/?#" { break }
+        }
+        return name == "uri" and at < 1 ? "String is not a URI: URI with a scheme is expected." : ""
+    }
+    if name == "ipv6" { return is_ipv6(v) ? "" : "String is not an IPv6 address." }
+    if not has_key(FORMATS, name) { return "" }
+    alloc fine := has_format(name, v)
+    if fine and (name == "date" or name == "date-time") {
+        alloc y := str.to_int(v[:4])
+        alloc m := str.to_int(v[5:7])
+        fine := str.to_int(v[8:10]) <= (m == 2 ? (y % 4 == 0 and (y % 100 != 0 or y % 400 == 0) ? 29 : 28) : (m in [4, 6, 9, 11] ? 30 : 31))
+    }
+    return fine ? "" : FORMATS[name][1]
+}
+proc is_ipv6(v: String): Bool {
+    alloc halves := str.split(v, "::")
+    if length(halves) > 2 { return false }
+    alloc n := 0
+    for i, half in halves {
+        if half == "" { continue }
+        alloc parts := str.split(half, ":")
+        for k, p in parts {
+            if "." in p {
+                if i < length(halves) - 1 or k < length(parts) - 1 or not has_format("ipv4", p) { return false }
+                n += 2
+            } else {
+                if length(p) < 1 or length(p) > 4 { return false }
+                for c in p { if c not in "0123456789abcdefABCDEF" { return false } }
+                n += 1
+            }
+        }
+    }
+    return length(halves) == 2 ? n <= 7 : n == 8
+}
+
+class Check {
+    # at: outermost, only what has this place in it is looked at; -1 for all. without: the id of a node that nobody looks at.
+    proc init(schema, at: Int, without: Int) {
+        self.schema := schema
+        self.at := at
+        self.without := without
+        self.deep := 0
+        self.draft := schema.draft == 0 ? 2020 : schema.draft
+    }
+    # Is the word of a schema one of its time?
+    proc knows(word: String): Bool {
+        if word == "dependencies" { return self.draft <= 7 }
+        return self.draft >= 2019 or not (word in ["dependentRequired", "dependentSchemas", "unevaluatedProperties", "unevaluatedItems", "minContains", "maxContains"])
+    }
+    # seen: [{id, schema, inverted}, ...], what fits a node; none when nobody asks. outer: false within a choice, where everything counts.
+    proc check(n, s, out, seen, outer: Bool := false) {
+        if n == none or n.id == self.without or self.deep > 80 { return none }
+        if outer and self.at >= 0 and (self.at < n.from or self.at >= n.to) { return none }
+        if n.type == "property" { return self.check(n.node, s, out, seen, outer) }
+        self.deep += 1
+        s := self.schema.resolved(s)
+        self.common(n, s, out, seen)
+        if n.type == "object" { self.object(n, s, out, seen, outer) } elif n.type == "array" { self.list(n, s, out, seen, outer) } elif n.type == "string" { self.text(n, s, out) } elif n.type == "number" { self.number(n, s, out) }
+        if seen != none { append(seen, {id: n.id, schema: s, inverted: false}) }
+        self.deep -= 1
+        return none
+    }
+    proc put(out, n, text: String, code: String := "") { return append(out.problems, {from: n.from, to: n.to, text: text, code: code}) }
+    proc join(seen, more) {
+        if seen != none { for m in more { append(seen, m) } }
+        return none
+    }
+    proc common(n, s, out, seen) {
+        alloc t := s.type ?? none
+        proc is_a(type) { return type == "integer" and n.type == "number" ? n.whole or self.draft >= 6 and n.value == floor(n.value) : n.type == type }
+        if type_of(t) == 5 {
+            alloc any := false
+            for x in t { if is_a(x) { any := true } }
+            if not any { self.put(out, n, s.errorMessage ?? f"Incorrect type. Expected one of {list_join(t, ", ")}.") }
+        } elif type_of(t) == 4 and not is_a(t) { self.put(out, n, s.errorMessage ?? f"Incorrect type. Expected \"{t}\".") }
+        proc one(sub) {
+            alloc r := Result()
+            alloc more := []
+            self.check(n, sub, r, more)
+            self.join(seen, more)
+            return r
+        }
+        for sub in list_of(s.allOf ?? none) { out.merge(one(sub)) }
+        if (s["not"] ?? none) != none {
+            alloc r2 := Result()
+            alloc more2 := []
+            self.check(n, s["not"], r2, more2)
+            if not r2.has_problems() { self.put(out, n, s.errorMessage ?? "Matches a schema that is not allowed.") }
+            if seen != none { for m2 in more2 { append(seen, {id: m2.id, schema: m2.schema, inverted: not m2.inverted}) } }
+        }
+        for only in [false, true] {
+            alloc list := list_of(only ? (s.oneOf ?? none) : (s.anyOf ?? none))
+            if length(list) == 0 { continue }
+            alloc fine := 0
+            alloc best := none
+            alloc best_seen := []
+            for sub2 in self.chosen(n, list) {
+                alloc r3 := Result()
+                alloc more3 := []
+                self.check(n, sub2, r3, more3)
+                alloc bad := r3.has_problems()
+                if not bad { fine += 1 }
+                if best == none {
+                    best := r3
+                    best_seen := more3
+                } elif not only and not bad and not best.has_problems() {
+                    self.join(best_seen, more3)
+                    best.matches += r3.matches
+                    best.value_matches += r3.value_matches
+                    best.seen(r3)
+                } else {
+                    alloc c := r3.compare(best)
+                    if c > 0 {
+                        best := r3
+                        best_seen := more3
+                    } elif c == 0 {
+                        self.join(best_seen, more3)
+                        best.merge_enum(r3)
+                    }
+                }
+            }
+            if fine > 1 and only { self.put(out, {from: n.from, to: n.from + 1}, "Matches multiple schemas when only one must validate.") }
+            if best != none {
+                best.say_enum()
+                out.merge(best)
+                self.join(seen, best_seen)
+            }
+        }
+        if (s["if"] ?? none) != none {
+            alloc r4 := Result()
+            alloc more4 := []
+            self.check(n, s["if"], r4, more4)
+            self.join(seen, more4)
+            alloc next := r4.has_problems() ? (s["else"] ?? none) : (s["then"] ?? none)
+            if not r4.has_problems() { out.seen(r4) }
+            if next != none { out.merge(one(next)) }
+        }
+        if type_of(s.enum ?? none) == 5 {
+            out.is_enum := false
+            for e in s.enum { if is_same(e, n.value) { out.is_enum := true } }
+            out.enum_values := s.enum
+            if not out.is_enum { self.put(out, n, s.errorMessage ?? not_accepted(s.enum), "enum") }
+        }
+        if has_key(s, "const") {
+            out.is_enum := is_same(s["const"], n.value)
+            out.enum_values := [s["const"]]
+            if not out.is_enum { self.put(out, n, s.errorMessage ?? f"Value must be {written(s["const"])}.", "enum") }
+        }
+        alloc old := s.deprecationMessage ?? ""
+        if old != "" and old != false or (s.deprecated ?? false) == true { self.put(out, n.up != none and n.up.type == "property" ? n.up : n, type_of(old) == 4 and old != "" ? old : "Value is deprecated", "old") }
+        return none
+    }
+    # Of the ways of a choice, those that the one name that tells them apart ("type": "node") leads to; all when there is none.
+    proc chosen(n, list) {
+        if length(list) < 2 or length(n.kids) == 0 or n.type != "object" and n.type != "array" { return list }
+        alloc table := {}                  # name -> value -> places in the list
+        for i, sub in list {
+            alloc s := self.schema.resolved(sub)
+            alloc props := none
+            if n.type == "object" { props := s.properties ?? none } else {
+                alloc first := s.prefixItems ?? (type_of(s.items ?? none) == 5 ? s.items : none)
+                if type_of(first) == 5 {
+                    props := {}
+                    for k, one in first { props["" + k] := one }
+                }
+            }
+            if type_of(props) != 6 { return list }
+            for name, rule in props {
+                if type_of(rule) != 6 { continue }
+                rule := self.schema.resolved(rule)
+                alloc values := has_key(rule, "const") ? [rule["const"]] : list_of(rule.enum ?? none)
+                for v in values {
+                    if not has_key(table, name) { table[name] := {} }
+                    alloc key := written(v)
+                    if not has_key(table[name], key) { table[name][key] := [] }
+                    append(table[name][key], i)
+                }
+            }
+        }
+        for name2, by in table {
+            alloc all := {}
+            for key2, places in by { for p in places { all["" + p] := true } }
+            if length(all) != length(list) { continue }
+            alloc v2 := none
+            if n.type == "object" { for q in n.kids { if q.name.value == name2 { v2 := q.node } } } else {
+                alloc at := str.to_int(name2)
+                v2 := at < length(n.kids) ? n.kids[at] : none
+            }
+            if v2 != none and v2.type == "string" and has_key(by, written(v2.value)) { return [list[p2] for p2 in by[written(v2.value)]] }
+            return list
+        }
+        return list
+    }
+    proc number(n, s, out) {
+        alloc v := n.value
+        alloc by := s.multipleOf ?? none
+        if is_number(by) and by > 0 {
+            alloc times := v / (by * 1.0)
+            if abs(times - floor(times + 0.5)) > 0.000000001 { self.put(out, n, f"Value is not divisible by {by}.") }
+        }
+        alloc low := s.minimum ?? none
+        alloc high := s.maximum ?? none
+        alloc not_low := s.exclusiveMinimum ?? none
+        alloc not_high := s.exclusiveMaximum ?? none
+        if not_low == true and type_of(not_low) == 1 {
+            not_low := low
+            low := none
+        }
+        if not_high == true and type_of(not_high) == 1 {
+            not_high := high
+            high := none
+        }
+        if is_number(not_low) and v <= not_low { self.put(out, n, f"Value is below the exclusive minimum of {not_low}.") }
+        if is_number(not_high) and v >= not_high { self.put(out, n, f"Value is above the exclusive maximum of {not_high}.") }
+        if is_number(low) and v < low { self.put(out, n, f"Value is below the minimum of {low}.") }
+        if is_number(high) and v > high { self.put(out, n, f"Value is above the maximum of {high}.") }
+        return none
+    }
+    proc text(n, s, out) {
+        alloc v := n.value
+        if is_number(s.minLength ?? none) and length(v) < s.minLength { self.put(out, n, f"String is shorter than the minimum length of {s.minLength}.") }
+        if is_number(s.maxLength ?? none) and length(v) > s.maxLength { self.put(out, n, f"String is longer than the maximum length of {s.maxLength}.") }
+        alloc says := s.patternErrorMessage ?? s.errorMessage ?? none
+        if type_of(s.pattern ?? none) == 4 and not self.schema.fits(s.pattern, v) { self.put(out, n, says ?? f"String does not match the pattern of \"{s.pattern}\".") }
+        if type_of(s.format ?? none) == 4 {
+            alloc wrong := wrong_format(s.format, v)
+            if wrong != "" { self.put(out, n, says ?? wrong) }
+        }
+        return none
+    }
+    proc list(n, s, out, seen, outer) {
+        alloc items := s.items ?? none
+        alloc first := self.draft >= 2020 ? (s.prefixItems ?? none) : (type_of(items) == 5 ? items : none)
+        alloc rest := self.draft >= 2020 ? (type_of(items) == 5 ? none : items) : (type_of(items) == 5 ? (s.additionalItems ?? none) : items)
+        alloc at := 0
+        proc fit(kid, rule) {
+            alloc r := Result()
+            self.check(kid, rule, r, seen, outer)
+            out.merge_property(r)
+            return none
+        }
+        if type_of(first) == 5 {
+            loop at < length(first) and at < length(n.kids) {
+                fit(n.kids[at], first[at])
+                out.done["" + at] := true
+                at += 1
+            }
+        }
+        if rest != none and at < length(n.kids) {
+            if rest == false { self.put(out, n, f"Array has too many items according to schema. Expected {at} or fewer.") }
+            for k in at..length(n.kids) {
+                out.done["" + k] := true
+                if type_of(rest) == 1 { out.value_matches += 1 } else { fit(n.kids[k], rest) }
+            }
+        }
+        if (s.contains ?? none) != none {
+            alloc count := 0
+            for k2, kid2 in n.kids {
+                alloc r3 := Result()
+                self.check(kid2, s.contains, r3, none)
+                if not r3.has_problems() {
+                    count += 1
+                    if self.draft >= 2020 { out.done["" + k2] := true }
+                }
+            }
+            alloc least := s.minContains ?? none
+            alloc most := s.maxContains ?? none
+            if count == 0 and not is_number(least) { self.put(out, n, s.errorMessage ?? "Array does not contain required item.") }
+            if is_number(least) and count < least and self.knows("minContains") { self.put(out, n, s.errorMessage ?? f"Array has too few items that match the contains contraint. Expected {least} or more.") }
+            if is_number(most) and count > most and self.knows("maxContains") { self.put(out, n, s.errorMessage ?? f"Array has too many items that match the contains contraint. Expected {most} or less.") }
+        }
+        alloc others := s.unevaluatedItems ?? none
+        if others != none and self.knows("unevaluatedItems") {
+            for k3, kid3 in n.kids {
+                if not has_key(out.done, "" + k3) { if others == false { self.put(out, n, "Item does not match any validation rule from the array.") } else { fit(kid3, others) } }
+                out.done["" + k3] := true
+            }
+        }
+        if is_number(s.minItems ?? none) and length(n.kids) < s.minItems { self.put(out, n, f"Array has too few items. Expected {s.minItems} or more.") }
+        if is_number(s.maxItems ?? none) and length(n.kids) > s.maxItems { self.put(out, n, f"Array has too many items. Expected {s.maxItems} or fewer.") }
+        if (s.uniqueItems ?? false) == true {
+            alloc met := {}
+            alloc twice := false
+            for kid4 in n.kids {
+                alloc key := written(kid4.value)
+                if has_key(met, key) { twice := true }
+                met[key] := true
+            }
+            if twice { self.put(out, n, "Array has duplicate items.") }
+        }
+        return none
+    }
+    proc object(n, s, out, seen, outer) {
+        alloc have := {}
+        alloc left := {}
+        for p in n.kids {
+            have[p.name.value] := p
+            left[p.name.value] := true
+        }
+        proc has(name) { return has_key(have, name) and have[name].node != none }
+        proc looked_at(name) {
+            dict_delete(left, name)
+            out.done[name] := true
+            return none
+        }
+        # what a property has to be: true, false or a schema
+        proc one(p, rule) {
+            if p.node == none { return none }
+            if type_of(rule) == 1 {
+                if rule {
+                    out.matches += 1
+                    out.value_matches += 1
+                } else { self.put(out, p.name, s.errorMessage ?? f"Property {p.name.value} is not allowed.") }
+                return none
+            }
+            alloc r := Result()
+            self.check(p.node, rule, r, seen, outer)
+            out.merge_property(r)
+            return none
+        }
+        for name2 in list_of(s.required ?? none) { if type_of(name2) == 4 and not has(name2) { self.put(out, n, f"Missing property \"{name2}\".") } }
+        alloc rules := s.properties ?? none
+        if type_of(rules) == 6 {
+            for name3, rule in rules {
+                if has_key(have, name3) {
+                    looked_at(name3)
+                    one(have[name3], rule)
+                }
+            }
+        }
+        if type_of(s.patternProperties ?? none) == 6 {
+            alloc found := {}
+            for pattern, rule2 in s.patternProperties {
+                for name5, p5 in have {
+                    if self.schema.fits(pattern, name5, false) {
+                        found[name5] := true
+                        one(p5, rule2)
+                    }
+                }
+            }
+            for name6, on in found { looked_at(name6) }
+        }
+        proc others(more, names) {
+            for name7 in names {
+                looked_at(name7)
+                if more == false { if has(name7) { self.put(out, have[name7].name, s.errorMessage ?? f"Property {name7} is not allowed.") } } elif more != true { one(have[name7], more) }
+            }
+            return none
+        }
+        if (s.additionalProperties ?? none) != none { others(s.additionalProperties, dict_keys(left)) }
+        proc needs(name, what) {
+            if type_of(what) == 5 {
+                for other in what { if has(other) { out.value_matches += 1 } else { self.put(out, n, f"Object is missing property {other} required by property {name}.") } }
+                return none
+            }
+            alloc r8 := Result()
+            self.check(n, what, r8, seen)
+            out.merge_property(r8)
+            out.seen(r8)
+            return none
+        }
+        for word in ["dependentRequired", "dependentSchemas"] {
+            for name8, what in dict_of(s[word] ?? none) { if has(name8) and self.knows(word) { needs(name8, what) } }
+        }
+        if (s.unevaluatedProperties ?? none) != none and self.knows("unevaluatedProperties") { others(s.unevaluatedProperties, [k for k in dict_keys(left) if not has_key(out.done, k)]) }
+        if is_number(s.maxProperties ?? none) and length(n.kids) > s.maxProperties { self.put(out, n, f"Object has more properties than limit of {s.maxProperties}.") }
+        if is_number(s.minProperties ?? none) and length(n.kids) < s.minProperties { self.put(out, n, f"Object has fewer properties than the required number of {s.minProperties}") }
+        for name9, what2 in dict_of(s.dependencies ?? none) { if has(name9) and self.knows("dependencies") { needs(name9, what2) } }
+        if (s.propertyNames ?? none) != none { for p9 in n.kids { self.check(p9.name, s.propertyNames, out, seen, outer) } }
+        return none
+    }
+}
+proc anchor(s, name) {
+    if type_of(s) == 6 {
+        if (s["$id"] ?? s.id ?? "") == "#" + name or (s["$anchor"] ?? "") == name { return s }
+        for k, v in s {
+            alloc r := type_of(v) == 6 or type_of(v) == 5 ? anchor(v, name) : none
+            if r != none { return r }
+        }
+    } elif type_of(s) == 5 {
+        for v2 in s {
+            alloc r2 := anchor(v2, name)
+            if r2 != none { return r2 }
+        }
+    }
+    return none
+}
+proc absolute(s, doc) {
+    if type_of(s) == 5 { return [absolute(x, doc) for x in s] }
+    if type_of(s) != 6 { return s }
+    alloc out := {}
+    for k, v in s { out[k] := k == "$ref" and type_of(v) == 4 and v[:1] == "#" ? doc + v : absolute(v, doc) }
+    return out
+}
+
+# What fits the node with this id: [schema, ...]
+proc fitting(doc, schema, node, without: Int): List {
+    if doc.root == none { return [] }
+    alloc seen := []
+    Check(schema, node.from, without).check(doc.root, schema.root, Result(), seen, true)
+    return [m.schema for m in seen if m.id == node.id and not m.inverted]
+}
+
+# --- what is wrong -------------------------------------------------------------------------------
+
+# how: {commas, comments: "error", "warning" or none for a comma too much and for comments; schema: none for a schema that nobody has}
+# [{from, to, text, severity: "error" | "warning", code: "old" for what one should not use any more, ...}, ...]
+proc problems(doc, schema, how: Dict := {}): [Dict] {
+    alloc out := []
+    alloc met := {}
+    proc add(p) {
+        alloc key := f"{p.from} {p.text}"
+        if not has_key(met, key) {
+            met[key] := true
+            append(out, p)
+        }
+        return none
+    }
+    alloc commas := how.commas ?? none
+    alloc comments := how.comments ?? none
+    if schema != none and schema.root != none {
+        if doc.root != none {
+            alloc r := Result()
+            Check(schema, -1, -1).check(doc.root, schema.root, r, none)
+            for p in r.problems { add({**p, severity: "warning"}) }
+        }
+        alloc top := dict_of(schema.root)
+        if (top.allowComments ?? false) == true { comments := none }
+        if (top.allowTrailingCommas ?? false) == true { commas := none }
+    }
+    for e in doc.errors {
+        if e.code == "comma" and commas == none { continue }
+        add({from: e.from, to: e.to, text: e.text, severity: e.code == "comma" ? commas : (e.code == "twice" ? "warning" : "error"), code: e.code})
+    }
+    if comments != none { for c in doc.comments { add({from: c[0], to: c[1], text: "Comments are not permitted in JSON.", severity: comments, code: "comment"}) } }
+    return out
+}
+
+# --- what is there -------------------------------------------------------------------------------
+
+proc hover(doc, schema, at: Int): Dict? {
+    alloc n := doc.node_at(at, false)
+    if n == none or schema == none or (n.type == "object" or n.type == "array") and at > n.from + 1 and at < n.to - 1 { return none }
+    alloc place := n
+    if n.type == "string" and n.up != none and n.up.type == "property" and n.up.name.id == n.id {
+        n := n.up.node
+        if n == none { return none }
+    }
+    alloc title := ""
+    alloc about := ""
+    alloc words := ""
+    alloc value := ""
+    for s in fitting(doc, schema, n, -1) {
+        if title == "" { title := s.title ?? "" }
+        if about == "" {
+            about := s.markdownDescription ?? ""
+            if about == "" { about := marked(s.description ?? "") }
+        }
+        if type_of(s.enum ?? none) == 5 {
+            for i, e in s.enum {
+                if not is_same(e, n.value) { continue }
+                alloc list := s.markdownEnumDescriptions ?? s.enumDescriptions ?? none
+                if type_of(list) == 5 and i < length(list) and type_of(list[i]) == 4 and list[i] != "" {
+                    words := has_key(s, "markdownEnumDescriptions") ? list[i] : marked(list[i])
+                    value := type_of(e) == 4 ? e : written(e)
+                }
+                break
+            }
+        }
+    }
+    alloc parts := [p for p in [marked(title), about, words == "" ? "" : f"{in_ticks(value)}: {words}"] if p != ""]
+    return length(parts) == 0 ? none : {text: list_join(parts, "\n\n"), from: place.from, to: place.to}
+}
+# Plain words as Markdown: nothing in them means anything.
+proc marked(text): String {
+    if type_of(text) != 4 { return "" }
+    text := str.trim(text)
+    alloc out := []
+    alloc start := true
+    for i, c in text {
+        if c in "\\`*_{}[]()<>#+-.!" { append(out, "\\" + c) } elif c == "$" { append(out, "&#36;") } elif c == "\n" { append(out, "\\\n") } elif c == "\t" { append(out, "&nbsp;&nbsp;&nbsp;&nbsp;") } elif c == " " and (start or i > 0 and text[i - 1] == " ") { append(out, "&nbsp;") } else { append(out, c) }
+        start := c == "\n" or start and c == " "
+    }
+    return list_join(out, "")
+}
+proc in_ticks(text: String): String {
+    alloc most := 0
+    alloc run := 0
+    for c in text {
+        run := c == "`" ? run + 1 : 0
+        if run > most { most := run }
+    }
+    if most == 0 { return "`" + text + "`" }
+    alloc fence := str.repeat("`", most + 1 > 3 ? most + 1 : 3)
+    return f"{fence} {text} {fence}"
+}
+
+# --- colours, links ------------------------------------------------------------------------------
+
+proc digit(c) { return c >= 48 and c <= 57 ? c - 48 : (c >= 97 and c <= 102 ? c - 87 : (c >= 65 and c <= 70 ? c - 55 : -1)) }
+# "#RGB", "#RGBA", "#RRGGBB", "#RRGGBBAA" as 0xAARRGGBB, or none
+proc color_of(text: String): Int? {
+    if text[:1] != "#" or not (length(text) in [4, 5, 7, 9]) { return none }
+    alloc d := [digit(ascii(c)) for c in text[1:]]
+    if -1 in d { return none }
+    if length(d) < 6 {
+        alloc twice := []
+        for x in d { for k in 0..2 { append(twice, x) } }
+        d := twice
+    }
+    alloc v := [d[i * 2] * 16 + d[i * 2 + 1] for i in 0..length(d) // 2]
+    return ((length(v) > 3 ? v[3] : 255) << 24) | (v[0] << 16) | (v[1] << 8) | v[2]
+}
+# [{from, to, color, text}, ...]: the texts of which the schema says that they are colours.
+proc colors(doc, schema): [Dict] {
+    if doc.root == none or schema.root == none { return [] }
+    alloc nodes := {}
+    proc walk(n) {
+        if n.type == "string" and n.value[:1] == "#" { nodes["" + n.id] := n }
+        for k in n.kids { walk(k) }
+        return none
+    }
+    walk(doc.root)
+    if length(nodes) == 0 { return [] }
+    alloc seen := []
+    Check(schema, -1, -1).check(doc.root, schema.root, Result(), seen)
+    alloc out := []
+    for m in seen {
+        alloc key := "" + m.id
+        if m.inverted or not has_key(nodes, key) or (m.schema.format ?? "") not in ["color", "color-hex"] { continue }
+        alloc n2 := nodes[key]
+        dict_delete(nodes, key)
+        alloc c := color_of(n2.value)
+        if c != none { append(out, {from: n2.from, to: n2.to, color: c, text: n2.value}) }
+    }
+    return out
+}
+# [{from, to, target}, ...]: "$ref": "#/a/b" and the place that it names.
+proc links(doc): [Dict] {
+    alloc out := []
+    if doc.root == none { return out }
+    proc walk(n) {
+        if n.type == "property" and n.name.value == "$ref" and n.node != none and n.node.type == "string" and n.node.value[:2] == "#/" {
+            alloc at := doc.root
+            for part in str.split(n.node.value[2:], "/") {
+                part := str.replace_all(str.replace_all(part, "~1", "/"), "~0", "~")
+                alloc found := none
+                if at != none and at.type == "object" { for p in at.kids { if p.name.value == part { found := p.node } } } elif at != none and at.type == "array" {
+                    alloc i := str.to_int(part)
+                    found := i != none and i >= 0 and i < length(at.kids) ? at.kids[i] : none
+                }
+                at := found
+            }
+            if at != none { append(out, {from: n.node.from + 1, to: n.node.to - 1, target: at.from}) }
+        }
+        for k in n.kids { walk(k) }
+        return none
+    }
+    walk(doc.root)
+    return out
+}
+
+# --- what could be there -------------------------------------------------------------------------
+
+proc plain_text(t: String): String {
+    alloc out := []
+    for c in t { append(out, c == "\\" or c == "$" or c == "}" ? "\\" + c : c) }
+    return list_join(out, "")
+}
+# JSON on several lines, each level a tab further in.
+proc tabbed(v, pad: String := ""): String {
+    alloc deeper := pad + "\t"
+    if type_of(v) == 6 and length(v) > 0 { return "{\n" + list_join([deeper + written(k) + ": " + tabbed(x, deeper) for k, x in v], ",\n") + "\n" + pad + "}" }
+    if type_of(v) == 5 and length(v) > 0 { return "[\n" + list_join([deeper + tabbed(x2, deeper) for x2 in v], ",\n") + "\n" + pad + "]" }
+    return written(v)
+}
+proc as_text(v, sep: String): String {
+    alloc t := tabbed(v)
+    if t == "{}" { return "{$1}" + sep }
+    if t == "[]" { return "[$1]" + sep }
+    return plain_text(t + sep)
+}
+proc guessed(v): String {
+    if type_of(v) == 4 { return "\"${1:" + plain_text(written(v)[1:-1]) + "}\"" }
+    return type_of(v) == 5 or type_of(v) == 6 ? as_text(v, "") : "${1:" + written(v) + "}"
+}
+# A snippet's body: a text that begins with "^" is taken without quotes.
+proc body_text(v, pad: String): String {
+    alloc deeper := pad + "\t"
+    if type_of(v) == 6 and length(v) > 0 { return "{\n" + list_join([deeper + written(k) + ": " + body_text(x, deeper) for k, x in v], ",\n") + "\n" + pad + "}" }
+    if type_of(v) == 5 and length(v) > 0 { return "[\n" + list_join([deeper + body_text(x2, deeper) for x2 in v], ",\n") + "\n" + pad + "]" }
+    return type_of(v) == 4 and v[:1] == "^" ? v[1:] : written(v)
+}
+alloc STOPS := matcher.compile("\\$\\{\\d+:([^}]+)\\}|\\$\\d+", "")
+proc without_stops(t: String): String {
+    alloc out := ""
+    alloc at := 0
+    loop true {
+        alloc m := matcher.search(STOPS, t, at, false)
+        if m == false { return out + t[at:] }
+        out += t[at:m[0]] + (length(m) > 3 and m[2] >= 0 ? t[m[2]:m[3]] : "")
+        at := m[1]
+    }
+}
+
+class Collector {
+    proc init() {
+        self.items := []
+        self.by := {}
+    }
+    proc add(it) {
+        if has_key(self.by, it.label) {
+            alloc o := self.by[it.label]
+            if o != none {
+                if (o.docs ?? "") == "" { o.docs := it.docs ?? "" }
+                if (o.detail ?? "") == "" { o.detail := it.detail ?? "" }
+                if (o.description ?? "") == "" { o.description := it.description ?? "" }
+            }
+            return none
+        }
+        self.by[it.label] := it
+        it.label := str.replace_all(it.label, "\n", "↵")
+        it.snippet := true
+        append(self.items, it)
+        return none
+    }
+}
+# What is already in a list is not offered again.
+class Without {
+    proc init(out, labels) {
+        self.out := out
+        self.labels := labels
+    }
+    proc add(it) { return has_key(self.labels, it.label) ? none : self.out.add(it) }
+}
+proc docs_of(s): String {
+    alloc t := s.markdownDescription ?? ""
+    if type_of(t) == 4 and t != "" { return t }
+    return type_of(s.description ?? none) == 4 ? s.description : ""
+}
+proc kind_of(type): String {
+    if type_of(type) == 5 { type := length(type) > 0 ? type[0] : none }
+    return type == "object" ? "module" : "value"
+}
+
+# {items: [...] for wb.languages, from, to}: from..to is what is replaced. how: {names, values: what programs know beside the schema:
+# names(path, out, with_value, sep) and values(path, key, out, sep), where path are the names (and places in lists) that lead to the object}
+proc complete(doc, schema, at: Int, how: Dict := {}): Dict {
+    alloc b := doc.b
+    alloc out := Collector()
+    alloc n := doc.node_at(at)
+    if doc.in_comment(at) { return {items: [], from: at, to: at} }
+    # behind a closing bracket one is outside of it
+    if n != none and at == n.to and at > 0 and (n.type == "object" and b[at - 1] == 125 or n.type == "array" and b[at - 1] == 93) { n := n.up }
+    alloc from := at
+    alloc to := at
+    if n != none and n.type in ["string", "number", "boolean", "null"] {
+        from := n.from
+        to := n.to
+    } else {
+        loop from > 0 and not (b[from - 1] in [32, 9, 10, 13, 11, 34, 58, 123, 91, 44, 93, 125]) { from -= 1 }
+        if from > 0 and b[from - 1] == 34 { from -= 1 }
+    }
+    proc comma_after(i: Int): String { return doc.sign_after(i) in [44, 125, 93, -1] ? "" : "," }
+    alloc with_value := true
+    alloc mine := none
+    if n != none and n.type == "string" and n.up != none and n.up.type == "property" and n.up.name.id == n.id {
+        with_value := n.up.node == none
+        mine := n.up
+        n := n.up.up
+    }
+    alloc found := {}
+    if n != none and n.type == "object" {
+        if n.from == at { return {items: [], from: from, to: to} }
+        for p in n.kids { if mine == none or p.id != mine.id { out.by[p.name.value] := none } }
+        alloc sep := with_value ? comma_after(to) : ""
+        for s in schema == none ? [] : fitting(doc, schema, n, -1) { names(schema, s, out, with_value, sep) }
+        if (how.names ?? none) != none { how.names(path_of(n), out, with_value, sep) }
+        if schema == none { names_like(doc, n, mine, out) }
+    }
+    if schema != none { values(doc, schema, n, at, out, found, comma_after) } else { values_like(doc, n, at, out, comma_after) }
+    if (how.values ?? none) != none {
+        alloc v := n
+        if v != none and v.type in ["string", "number", "boolean", "null"] { v := v.up }
+        if v != none and v.type == "property" and at > v.colon and (v.node == none or at <= v.node.to) { how.values(path_of(v.up), v.name.value, out, comma_after(to)) } elif v == none or v.type == "array" { how.values(v == none ? [] : path_of(v), none, out, comma_after(to)) }
+    }
+    if length(out.items) == 0 {
+        alloc sep2 := comma_after(to)
+        if has_key(found, "object") { out.add({label: "{}", kind: "module", insert: "{$1}" + sep2, detail: "New object"}) }
+        if has_key(found, "array") { out.add({label: "[]", kind: "value", insert: "[$1]" + sep2, detail: "New array"}) }
+    }
+    return {items: out.items, from: from, to: to}
+}
+# The names, and the places in lists, that lead to a node.
+proc path_of(n): List {
+    alloc out := []
+    loop n != none and n.up != none {
+        alloc up := n.up
+        if up.type == "property" { out := [up.name.value, *out] } elif up.type == "array" {
+            for i, k in up.kids { if k.id == n.id { out := [i, *out] } }
+        }
+        n := up
+    }
+    return out
+}
+proc asks_on(it, sep: String) {
+    alloc end := "$1" + sep
+    if length(it.insert) >= length(end) and it.insert[length(it.insert) - length(end):] == end { it.command := {title: "Suggest", command: "editor.action.triggerSuggest"} }
+    return it
+}
+proc names(schema, s, out, with_value: Bool, sep: String) {
+    if type_of(s.properties ?? none) == 6 {
+        for key, rule in s.properties {
+            if type_of(rule) != 6 { continue }
+            rule := schema.resolved(rule)
+            if (rule.deprecationMessage ?? "") != "" or (rule.doNotSuggest ?? false) == true { continue }
+            alloc it := {label: key, kind: "property", insert: property_text(schema, key, rule, with_value, sep), filter: written(key), docs: docs_of(rule)}
+            if type_of(rule.suggestSortText ?? none) == 4 { it.sort := rule.suggestSortText }
+            if type_of(rule.completionDetail ?? none) == 4 { it.detail := rule.completionDetail }
+            out.add(asks_on(it, sep))
+        }
+    }
+    if type_of(s.propertyNames ?? none) != 6 { return none }
+    alloc of := schema.resolved(s.propertyNames)
+    if (of.deprecationMessage ?? "") != "" or (of.doNotSuggest ?? false) == true { return none }
+    proc one(name, i) {
+        if type_of(name) != 4 { return none }
+        proc at(list) { return i >= 0 and type_of(list ?? none) == 5 and i < length(list) and type_of(list[i]) == 4 ? list[i] : "" }
+        alloc docs := (of.markdownEnumDescriptions ?? none) != none ? at(of.markdownEnumDescriptions) : at(of.enumDescriptions ?? none)
+        alloc it2 := {label: name, kind: "property", insert: property_text(schema, name, none, with_value, sep), filter: written(name), docs: docs == "" ? docs_of(of) : docs}
+        if at(of.enumSortTexts ?? none) != "" { it2.sort := at(of.enumSortTexts) }
+        if at(of.enumDetails ?? none) != "" { it2.detail := at(of.enumDetails) }
+        out.add(asks_on(it2, sep))
+        return none
+    }
+    for i, name in list_of(of.enum ?? none) { one(name, i) }
+    for name2 in list_of(of.examples ?? none) { one(name2, -1) }
+    if has_key(of, "const") { one(of["const"], -1) }
+    return none
+}
+# Without a schema: names that objects in the same place have.
+proc names_like(doc, n, mine, out) {
+    proc take(o) {
+        for p in o.kids { out.add({label: p.name.value, kind: "property", insert: as_text(p.name.value, ""), filter: written(p.name.value), docs: ""}) }
+        return none
+    }
+    if n.up == none { return out.add({label: "$schema", kind: "property", insert: property_text(none, "$schema", none, true, ""), filter: "\"$schema\"", docs: ""}) }
+    if n.up.type == "array" { for k in n.up.kids { if k.type == "object" and k.id != n.id { take(k) } } } else {
+        alloc name := n.up.name.value
+        proc walk(o) {
+            for k2 in o.kids {
+                if k2.type == "property" and k2.id != n.up.id and k2.name.value == name and k2.node != none and k2.node.type == "object" { take(k2.node) }
+                walk(k2)
+            }
+            return none
+        }
+        walk(doc.root)
+    }
+    return none
+}
+proc property_text(schema, key: String, rule, with_value: Bool, sep: String): String {
+    alloc name := as_text(key, "")
+    if not with_value { return name }
+    alloc value := none
+    alloc many := 0
+    if rule != none {
+        alloc snippets := list_of(rule.defaultSnippets ?? none)
+        if length(snippets) == 1 and has_key(snippets[0], "body") { value := body_text(snippets[0].body, "") }
+        many += length(snippets)
+        alloc choice := list_of(rule.enum ?? none)
+        if value == none and length(choice) == 1 { value := guessed(choice[0]) }
+        many += length(choice)
+        for one in ["const", "default"] {
+            if has_key(rule, one) {
+                if value == none { value := guessed(rule[one]) }
+                many += 1
+            }
+        }
+        alloc examples := list_of(rule.examples ?? none)
+        if value == none and length(examples) > 0 { value := guessed(examples[0]) }
+        many += length(examples)
+        if many == 0 {
+            alloc t := type_of(rule.type ?? none) == 5 ? (length(rule.type) > 0 ? rule.type[0] : none) : (rule.type ?? none)
+            if t == none { t := has_key(rule, "properties") ? "object" : (has_key(rule, "items") ? "array" : none) }
+            alloc starts := {boolean: "$1", string: "\"$1\"", object: "{$1}", array: "[$1]", number: "${1:0}", integer: "${1:0}", "null": "${1:null}"}
+            if t != none and has_key(starts, t) { value := starts[t] } elif length(list_of(rule.oneOf ?? none)) > 0 { value := "$1" } else { return name }
+        }
+    }
+    if value == none or many > 1 { value := "$1" }
+    return name + ": " + value + sep
+}
+proc values(doc, schema, n, at: Int, out, types, comma_after) {
+    alloc end := at
+    alloc own := -1
+    alloc key := none
+    if n != none and n.type in ["string", "number", "boolean", "null"] {
+        end := n.to
+        own := n.id
+        n := n.up
+    }
+    if n == none { return of_schema(schema, schema.root, "", out, types, 0) }
+    if n.type == "property" and at > n.colon {
+        if n.node != none and at > n.node.to { return none }
+        key := n.name.value
+        n := n.up
+    }
+    if key == none and n.type != "array" { return none }
+    alloc sep := comma_after(end)
+    for s in fitting(doc, schema, n, own) {
+        if n.type == "array" and (s.items ?? none) != none {
+            alloc to := out
+            if (s.uniqueItems ?? false) == true { to := Without(out, {written(k.value): true for k in n.kids if k.type != "array" and k.type != "object"}) }
+            if type_of(s.items) == 5 {
+                alloc i := place_in(doc, n, at)
+                if i < length(s.items) { of_schema(schema, s.items[i], sep, to, types, 0) }
+            } else { of_schema(schema, s.items, sep, to, types, 0) }
+        }
+        if key != none {
+            alloc met := false
+            if type_of(s.properties ?? none) == 6 and has_key(s.properties, key) {
+                met := true
+                of_schema(schema, s.properties[key], sep, out, types, 0)
+            }
+            if not met {
+                for pattern, rule in dict_of(s.patternProperties ?? none) {
+                    if schema.fits(pattern, key, false) {
+                        met := true
+                        of_schema(schema, rule, sep, out, types, 0)
+                    }
+                }
+            }
+            if not met { of_schema(schema, s.additionalProperties ?? none, sep, out, types, 0) }
+        }
+    }
+    if has_key(types, "boolean") { for v in [true, false] { out.add({label: written(v), kind: "value", insert: written(v) + sep}) } }
+    if has_key(types, "null") { out.add({label: "null", kind: "value", insert: "null" + sep}) }
+    return none
+}
+proc place_in(doc, n, at: Int): Int {
+    alloc i := length(n.kids) - 1
+    loop i >= 0 {
+        alloc k := n.kids[i]
+        if at > k.to {
+            alloc c := k.to
+            loop c < at and doc.b[c] in [32, 9, 10, 13] { c += 1 }
+            return c < at and doc.b[c] == 44 ? i + 1 : i
+        }
+        if at >= k.from { return i }
+        i -= 1
+    }
+    return 0
+}
+# Without a schema: values that the same name has elsewhere, or that stand in the same list.
+proc values_like(doc, n, at: Int, out, comma_after) {
+    alloc end := at
+    if n != none and n.type in ["string", "number", "boolean", "null"] {
+        end := n.to
+        n := n.up
+    }
+    if n == none {
+        out.add({label: "Empty object", kind: "module", insert: "{$1}"})
+        return out.add({label: "Empty array", kind: "value", insert: "[$1]"})
+    }
+    alloc sep := comma_after(end)
+    proc one(v) {
+        alloc text := v.type == "array" ? "[]" : (v.type == "object" ? "{}" : bytes_to_string(doc.b[v.from:v.to]))
+        if at < v.up.from or at > v.up.to { out.add({label: text, kind: kind_of(v.type), insert: v.type == "array" ? "[$1]" + sep : (v.type == "object" ? "{$1}" + sep : plain_text(text + sep))}) }
+        if v.type == "boolean" { out.add({label: written(not v.value), kind: "value", insert: written(not v.value) + sep}) }
+        return none
+    }
+    proc walk(o, name, inside) {
+        for k in o.kids {
+            if k.type == "property" and k.name.value == name and k.node != none { if not inside { one(k.node) } elif k.node.type == "array" { for x in k.node.kids { one(x) } } }
+            walk(k, name, inside)
+        }
+        return none
+    }
+    if n.type == "property" and at > n.colon {
+        alloc v := n.node
+        if v != none and (at > v.to or v.type == "object" or v.type == "array") { return none }
+        walk(doc.root, n.name.value, false)
+    } elif n.type == "array" {
+        if n.up != none and n.up.type == "property" { walk(doc.root, n.up.name.value, true) } else { for x2 in n.kids { one(x2) } }
+    }
+    return none
+}
+proc of_schema(schema, s, sep, out, types, deep) {
+    if type_of(s) != 6 or deep > 20 { return none }
+    s := schema.resolved(s)
+    alloc kind := kind_of(s.type ?? none)
+    alloc choice := s.enum ?? none
+    if has_key(s, "const") { out.add({label: written(s["const"]), kind: kind, insert: as_text(s["const"], sep), docs: docs_of(s)}) }
+    if type_of(choice) == 5 {
+        alloc says := s.markdownEnumDescriptions ?? s.enumDescriptions ?? none
+        proc at(list, i) { return type_of(list ?? none) == 5 and i < length(list) and type_of(list[i]) == 4 ? list[i] : "" }
+        for i, e in choice {
+            alloc it := {label: written(e), kind: kind, insert: as_text(e, sep), docs: type_of(says) == 5 and i < length(says) ? at(says, i) : docs_of(s)}
+            if at(s.enumSortTexts ?? none, i) != "" { it.sort := at(s.enumSortTexts, i) }
+            if at(s.enumDetails ?? none, i) != "" { it.detail := at(s.enumDetails, i) }
+            out.add(it)
+        }
+    }
+    defaults(schema, s, sep, out, 0)
+    if type_of(choice) != 5 and not has_key(s, "const") { for t in type_of(s.type ?? none) == 4 ? [s.type] : list_of(s.type ?? none) { types[t] := true } }
+    for list2 in [s.allOf ?? none, s.anyOf ?? none, s.oneOf ?? none] { for sub in list_of(list2) { of_schema(schema, sub, sep, out, types, deep + 1) } }
+    return none
+}
+proc defaults(schema, s, sep, out, depth) {
+    alloc any := false
+    alloc kind := kind_of(depth > 0 ? "array" : (s.type ?? none))
+    proc inside(v) {
+        for i in 0..depth { v := [v] }
+        return v
+    }
+    if has_key(s, "default") {
+        alloc v := inside(s["default"])
+        out.add({label: written(v), kind: kind, insert: as_text(v, sep), description: "Default value"})
+        any := true
+    }
+    for e in list_of(s.examples ?? none) {
+        alloc v2 := inside(e)
+        out.add({label: written(v2), kind: kind, insert: as_text(v2, sep)})
+        any := true
+    }
+    for d in list_of(s.defaultSnippets ?? none) {
+        if has_key(d, "body") {
+            alloc v3 := inside(d.body)
+            alloc flat := without_stops(written(v3))
+            out.add({label: (d.label ?? "") == "" ? flat : d.label, kind: kind_of(s.type ?? none), insert: body_text(v3, "") + sep, filter: flat, docs: docs_of(d)})
+        } elif type_of(d.bodyText ?? none) == 4 {
+            alloc pad := ""
+            alloc before := ""
+            alloc after := ""
+            for k in 0..depth {
+                before += pad + "[\n"
+                after += "\n" + pad + "]"
+                pad += "\t"
+            }
+            alloc text := before + pad + list_join(str.split(d.bodyText, "\n"), "\n" + pad) + after + sep
+            out.add({label: (d.label ?? "") == "" ? text : d.label, kind: kind, insert: text, filter: str.replace_all(text, "\n", ""), docs: docs_of(d)})
+        } else { continue }
+        any := true
+    }
+    if not any and type_of(s.items ?? none) == 6 and depth < 5 { defaults(schema, schema.resolved(s.items), sep, out, depth + 1) }
+    return none
+}
