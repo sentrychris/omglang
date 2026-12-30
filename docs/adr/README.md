@@ -120,6 +120,7 @@ replaced it.
 | [120](0120-the-certificates-a-system-trusts.md) | `system_authorities()`: the certificates that Windows and macOS trust | proposed |
 | [121](0121-texts-that-are-not-utf-8.md) | Texts that are not UTF-8 are read by std/charset, and nothing is guessed unasked | accepted; built, tested |
 | [123](0123-secrets-in-constant-steps.md) | Secrets are worked on in constant steps, by two private builtins | accepted; built, tested |
+| [132](0132-objects-without-the-runtime.md) | Small methods without a call, and small values without the runtime | accepted; built, tested |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

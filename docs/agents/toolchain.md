@@ -494,6 +494,12 @@ its code in place of a call. A proc that is called nowhere after that is left ou
   both cases `names_fit`, `stands` and `sets` have to hold for it: whatever can change
   a variable of the file is in `RUNS`, or a builtin that is not in `quick`.
 - With `--debug`, and in the build that counts steps, all calls stay.
+- **Methods** ([ADR 132](../adr/0132-objects-without-the-runtime.md)). `find_classes` knows them
+  by the names of their procs, `__cls_N_m$Class$name`. A site can have several procs then,
+  and `put` writes `LOAD x; RUNS_THIS [name, arguments, proc]; JUMP_IF_FALSE` in front of the code
+  of each, and the call behind them all. The arguments lie in the variables of the first one, where all
+  find them. For `Point(1, 2)` the name is `""`. `rt_runs` in `core.omg` gives the answer, and what a
+  place remembers of it holds until `rt_methods_changed`.
 
 ### What is certain: `src/backends/kinds.omg`
 
