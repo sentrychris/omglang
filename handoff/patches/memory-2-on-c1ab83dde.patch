@@ -1,0 +1,2584 @@
+From 89f0480e17f06990ce9c86de61dfa77857ad31e0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 02:28:28 +0000
+Subject: [PATCH] Work in progress: memory that runs out is an error that can
+ be caught (ADR 129)
+
+Machine code and the interpreter raise SystemError.Limit when no memory is
+left, and a program can go on after it. One segment is kept aside for that.
+What fails half way leaves nothing behind.
+
+Not finished: programs through C and JavaScript, the rules in docs/spec, the
+expectations of tests/places/memory.omg and tests/long/limits.omg, and the
+place of the new test in tests/memory.sh. Nothing was measured or run on
+Windows, ARM or macOS. bin/ here is older than src/.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YGkPSw155y48G5puftwFdo
+---
+ docs/adr/0129-memory-that-runs-out.md |  66 ++
+ src/backends/native-x64.omg           |  11 +-
+ src/runtime/x64/builtins.omg          |  76 ++-
+ src/runtime/x64/core.omg              | 847 +++++++++++++++++++++-----
+ src/runtime/x64/coroutines.omg        |  28 +-
+ src/runtime/x64/linux.omg             |  42 +-
+ src/runtime/x64/macos.omg             |   7 +-
+ src/runtime/x64/windows.omg           |  32 +-
+ tests/memory/checked.omg              |  93 ++-
+ tests/memory/often.awk                |   7 +-
+ tests/memory/refused.omg              | 221 +++++++
+ tests/memory/refused/README.md        |  15 +
+ tests/memory/refused/ck.sh            |   3 +
+ tests/memory/refused/fast.sh          |   2 +
+ tests/memory/refused/limit.omg        |  21 +
+ tests/memory/refused/limit.sh         |   4 +
+ tests/memory/refused/rf1.sh           |  10 +
+ tests/memory/refused/rfall.sh         |   3 +
+ tests/memory/refused/rfb.sh           |   3 +
+ tests/memory/refused/rfeach.sh        |   4 +
+ tests/memory/refused/works.txt        |  58 ++
+ 21 files changed, 1355 insertions(+), 198 deletions(-)
+ create mode 100644 docs/adr/0129-memory-that-runs-out.md
+ create mode 100644 tests/memory/refused.omg
+ create mode 100644 tests/memory/refused/README.md
+ create mode 100644 tests/memory/refused/ck.sh
+ create mode 100644 tests/memory/refused/fast.sh
+ create mode 100644 tests/memory/refused/limit.omg
+ create mode 100644 tests/memory/refused/limit.sh
+ create mode 100644 tests/memory/refused/rf1.sh
+ create mode 100644 tests/memory/refused/rfall.sh
+ create mode 100644 tests/memory/refused/rfb.sh
+ create mode 100644 tests/memory/refused/rfeach.sh
+ create mode 100644 tests/memory/refused/works.txt
+
+diff --git a/docs/adr/0129-memory-that-runs-out.md b/docs/adr/0129-memory-that-runs-out.md
+new file mode 100644
+index 000000000..47056d9ec
+--- /dev/null
++++ b/docs/adr/0129-memory-that-runs-out.md
+@@ -0,0 +1,66 @@
++# 129. A program whose memory runs out gets an error that it can catch
++
++2026-12-30. Proposed. Builds on [18](0018-values-that-hold-each-other.md) and [93](0093-kinds-of-errors-have-parts.md).
++
++## Context
++
++When the system gave no more memory, a program said `out of memory` and was gone. Only `list_repeat`,
++`bytes_repeat` and `bytes_shared` raised `SystemError.Limit`, because their number may come from anywhere.
++
++That is not enough for a server. One person sends it a file of 3 GB, and `read_file`, or a text that is
++doubled in a loop, ends the program for the thousand others. `finally` and `defer` were not carried out, so
++what they were to put right stayed wrong. Nothing of that is the fault of the request that ran at the time, and
++nothing can be written in OMG against it.
++
++Systems differ in when they say no. Linux gives addresses freely and kills somebody when the
++memory behind them is gone, which no program can catch. But a program can set itself a limit,
++`process_limit("memory", 2000000000, 2000000000)`, and below that Linux says no in time. So does Windows
++always, and Linux where it is told not to promise too much.
++
++## Decision
++
++**When there is no memory, that is `SystemError.Limit`,** like any other limit of the system. It can be caught,
++`finally` and `defer` are carried out, and what the program let go of on the way can be used again.
++
++It is raised in one of two ways:
++
++1. **At once, by what asks for a large block** (256 KB and more): a list, byte list or dict that grows, a text
++   that is put together, a file that is read. Nothing was changed then: a list has the items it had.
++2. **Soon, for everything small.** The runtime keeps 1 MB aside. When the system refuses, it goes on with that, and the
++   error comes at the next place where one can come without leaving anything half done: a call of a proc, a
++   list, dict or closure that is made, a text that is put together.
++
++**Before that the runtime does what it can without the program.** It looks for values that hold each
++other and that nobody can reach, all of them this time, and gives the system back what is free. If that
++brings the 1 MB back, there is no error.
++
++**After it** the 1 MB is put aside again, as soon as there is something to take it from. So the next time is like the first.
++
++The test at each place costs nothing: a proc compares the depth of the stack with a limit anyway, and the runtime
++moves that limit when memory is short; whoever makes a list asks anyway if it is time to look for values that hold each other.
++
++**The program still ends** with `out of memory` when there is not even the memory to raise the error: when the
++runtime asks for something in the middle of its own work, and the 1 MB is used up. A test refuses memory
++at each single place where it is asked for, one after the other, so that these are few and known.
++
++**In JavaScript nothing changes.** The engine ends the program, and has no way to ask it not to. A text or a list
++that is longer than it can be is a `SystemError.Limit` there as well.
++
++## Why not something else
++
++- **End the program, as Go, Rust and Node do.** It is honest, and who runs a server starts it again. But all
++  connections are gone each time, and one person who sends the same file again and again takes the server from everybody.
++- **A kind of its own, as in Python and Java.** `except _: SystemError.Limit` says it already, `list_repeat` raises it
++  since ADR 93, and a new group would have to be caught beside the others.
++- **An error wherever memory is asked for, at once.** There are 200 such places in the runtime of machine code, many in the
++  middle of a change: a dict whose entries have moved and whose index has not. Each would have to be able to go back.
++- **A limit that OMG counts itself.** It would work on every system, and cost something at each block. What the
++  system counts is also what C libraries and stacks take. Nothing here stands against it later.
++
++## Consequences
++
++- Any call can raise this error, as any call can be one too deep. Who catches all errors also catches this one, and
++  should not try the same again at once.
++- The one that gets the error need not be the one that took the memory. In a server with tasks it can be a small request that
++  comes at the wrong moment. It gets an error, and the large one does not stay for long either.
++- A server sets a limit at its start, and catches errors where a request begins.
+diff --git a/src/backends/native-x64.omg b/src/backends/native-x64.omg
+index bf836e589..6b01d0aa7 100644
+--- a/src/backends/native-x64.omg
++++ b/src/backends/native-x64.omg
+@@ -11511,6 +11511,7 @@ proc mg_make_func(fname: String, i: Int): Bool {
+     x_push_i(length(info["params"]))
+     x_push_i(nc)
+     x_call(rw_need("rt_closure_new"))
++    mg_note_held(mg_owned(mg_vn))
+     x_alu_ri(ALU_ADD, RSP, 32)
+     # C_NCAPS and C_HIDDEN: whether there is a hidden parameter, and for a
+     # proc that can be called with fewer arguments its row in the name table.
+@@ -11566,6 +11567,7 @@ proc mg_build(n: Int, helper: String, empty_helper: String, tag: Int): Bool {
+     if n == 0 {
+         mg_free_acc(0)
+         x_call(rw_need(empty_helper))
++        mg_note_held(mg_owned(mg_vn))
+     } else {
+         mg_flush_args(n)
+         x_mov_rr(RAX, RSP)
+@@ -11583,6 +11585,7 @@ proc mg_build(n: Int, helper: String, empty_helper: String, tag: Int): Bool {
+             x_push_i(n)
+         }
+         x_call(rw_need(helper))
++        mg_note_held(mg_owned(mg_vn - n))
+         x_alu_ri(ALU_ADD, RSP, args + 16 * n)
+         mg_forget(n)
+     }
+@@ -11653,7 +11656,11 @@ proc mg_emit_deferred(): Bool {
+             x_call(rw_need("rt_err_expect"))
+             mg_note_held(mg_under[0])
+         } elif kind == "stack" {
++            # Comes back if only memory was short, and is no more.
++            x_push(R10)
+             x_call(rw_need("rt_err_stack"))
++            x_pop(R10)
++            x_jmp(d[3])
+         } elif kind == "handler" {
+             x_push(RDX)
+             x_push(RAX)
+@@ -12407,7 +12414,9 @@ proc mg_body(name: String, lo: Int, hi: Int, label: Int): Bool {
+         alloc stack_lab := x_new_label()
+         x_alu_rm(ALU_CMP, RSP, BSS, rw_global("rt_stack_limit"))
+         x_jcc(CC_B, stack_lab)
+-        mg_defer(0, ["stack", stack_lab, lo])
++        alloc stack_back := x_new_label()
++        x_bind(stack_back)
++        mg_defer(0, ["stack", stack_lab, lo, stack_back])
+         # Captured variables arrive as cells in the closure.
+         alloc ci := 0
+         loop ci < length(caps) {
+diff --git a/src/runtime/x64/builtins.omg b/src/runtime/x64/builtins.omg
+index 5c1c742a1..5445219cf 100644
+--- a/src/runtime/x64/builtins.omg
++++ b/src/runtime/x64/builtins.omg
+@@ -635,7 +635,10 @@ proc bi_freeze(t, v) {
+         return v
+     }
+     alloc d := rt_dict_new()
+-    if __peek64(v + D_LEN) != 0 { rt_dict_resize(d, __peek64(v + D_LEN)) }
++    if __peek64(v + D_LEN) != 0 and rt_dict_resize(d, __peek64(v + D_LEN)) == 0 {
++        rt_drop(T_DICT, d)
++        return rt_no_memory(0)
++    }
+     alloc n := __peek64(v + D_USED)
+     alloc i := 0
+     loop i < n {
+@@ -981,6 +984,7 @@ alloc PK_OK := 0
+ alloc PK_PROC := 1
+ alloc PK_DEEP := 2
+ alloc PK_BROKEN := 3
++alloc PK_MEMORY := 4
+ alloc rt_pk_at := 0                        # where the next value is read
+ alloc rt_pk_end := 0
+ alloc rt_pk_why := 0                       # PK_OK, or why it was given up
+@@ -1176,8 +1180,15 @@ proc rt_pk_get_len() {
+ 
+ # The next value, with its tag in rt_tag. When rt_pk_why says that
+ # something is wrong it is none.
++proc rt_pk_no_memory() {
++    rt_pk_why := PK_MEMORY
++    rt_tag := T_NONE
++    return 0
++}
++
+ proc rt_pk_get(known, depth) {
+     rt_tag := T_NONE
++    if rt_short and rt_still_short() { return rt_pk_no_memory() }
+     if rt_pk_at >= rt_pk_end {
+         rt_pk_why := PK_BROKEN
+         return 0
+@@ -1194,7 +1205,8 @@ proc rt_pk_get(known, depth) {
+     }
+     if what == 5 {
+         alloc n := rt_pk_get_len()
+-        alloc s := rt_str_from(rt_pk_at, n)
++        alloc s := rt_str_from_try(rt_pk_at, n)
++        if s == 0 { return rt_pk_no_memory() }
+         rt_pk_at := rt_pk_at + n
+         rt_tag := T_STR
+         return s
+@@ -1214,6 +1226,9 @@ proc rt_pk_get(known, depth) {
+     }
+     if what == 7 {
+         alloc n := rt_pk_get_len()
++        alloc room := rt_alloc_try(n + 1)
++        if room == 0 { return rt_pk_no_memory() }
++        rt_free(room, n + 1)
+         alloc y := rt_bytes_from(rt_pk_at, n)
+         rt_pk_at := rt_pk_at + n
+         rt_tag := T_BYTES
+@@ -1235,8 +1250,13 @@ proc rt_pk_get(known, depth) {
+     alloc n := rt_pk_get_len()
+     if what == 6 {
+         # Not all of the room at once: the length is only what it says.
+-        alloc l := rt_list_alloc(n < 4096 ? n : 4096)
++        alloc l := rt_list_try(n < 4096 ? n : 4096)
++        if l == 0 { return rt_pk_no_memory() }
+         loop n > 0 and rt_pk_why == PK_OK {
++            if __peek64(l + L_LEN) == __peek64(l + L_CAP) and rt_list_more(l) == 0 {
++                rt_pk_why := PK_MEMORY
++                break
++            }
+             alloc x := rt_pk_get(known, depth + 1)
+             rt_list_push(l, rt_tag, x)
+             n := n - 1
+@@ -1244,13 +1264,22 @@ proc rt_pk_get(known, depth) {
+         rt_tag := T_LIST
+         return l
+     }
+-    alloc d := rt_dict_new()
++    alloc d := rt_dict_try()
++    if d == 0 { return rt_pk_no_memory() }
+     loop n > 0 and rt_pk_why == PK_OK {
+         alloc size := rt_pk_get_len()
+-        alloc key := rt_str_from(rt_pk_at, size)
++        alloc key := rt_str_from_try(rt_pk_at, size)
++        if key == 0 {
++            rt_pk_why := PK_MEMORY
++            break
++        }
+         rt_pk_at := rt_pk_at + size
+         alloc x := rt_pk_get(known, depth + 1)
+-        rt_dict_put(d, key, rt_tag, x)
++        alloc tag := rt_tag
++        if rt_dict_put_try(d, key, tag, x) == 0 {
++            rt_drop(tag, x)
++            rt_pk_why := PK_MEMORY
++        }
+         rt_drop(T_STR, key)
+         n := n - 1
+     }
+@@ -1277,7 +1306,7 @@ proc rt_bytes_to_value(t, v, known) {
+     rt_pk_why := PK_OK
+     alloc x := rt_pk_get(known, 0)
+     alloc tag := rt_tag
+-    if rt_pk_at != rt_pk_end {
++    if rt_pk_at != rt_pk_end and rt_pk_why == PK_OK {
+         rt_pk_why := PK_BROKEN
+     }
+     if t == T_LIST {
+@@ -1285,6 +1314,7 @@ proc rt_bytes_to_value(t, v, known) {
+     }
+     if rt_pk_why != PK_OK {
+         rt_drop(tag, x)
++        if rt_pk_why == PK_MEMORY { return rt_no_memory(0) }
+         return rt_value_error("bytes_to_value: these are not the bytes of a value")
+     }
+     rt_tag := tag
+@@ -1308,8 +1338,8 @@ proc bi_append(lt, l, t, v) {
+     if lt != T_LIST {
+         return rt_type_error("append() expects (list, any)")
+     }
++    rt_list_push(l, t, v)              # an error can come here
+     rt_inc(t, v)
+-    rt_list_push(l, t, v)
+     rt_tag := T_NONE
+     return 0
+ }
+@@ -1622,12 +1652,22 @@ proc rt_give_back(code, data) {
+         }
+         k := k + 1
+     }
++    # The memory of the heap: chunks, or their segments.
+     alloc chunk := rt_chunks
+     loop chunk != 0 {
+-        alloc before := __peek64(chunk)
+-        os_free(chunk, __peek64(chunk + 8))
++        alloc before := __peek64(chunk + 24)
++        os_free(__peek64(chunk + 32), __peek64(chunk + 40))
+         chunk := before
+     }
++    if OS_PARTS == 0 { return 0 }
++    alloc s := rt_segments
++    loop s != 0 {
++        alloc next := __peek64(s)
++        os_free(s, SEGMENT)
++        s := next
++    }
++    if rt_aside { os_free(rt_aside, SEGMENT) }
++    if rt_fresh_end > rt_fresh { os_free(rt_fresh, rt_fresh_end - rt_fresh) }
+     return 0
+ }
+ 
+@@ -2932,6 +2972,7 @@ proc rt_os_text(what, name, code) {
+ # ProcessError or SystemError), and of the part of it that `code` means
+ # (ADR 93).
+ proc rt_os_error(group, what, name, code) {
++    if code == NO_MEMORY { return rt_no_memory(0) }
+     return rt_throw_part(group, os_err_part(code), rt_os_text(what, name, code))
+ }
+ 
+@@ -2950,6 +2991,10 @@ proc rt_throw_part(group, part, text) {
+ 
+ # The same for what rt_path() gave, which is dropped.
+ proc rt_path_error(what, path, code) {
++    if code == NO_MEMORY {
++        rt_drop(T_STR, path)
++        return rt_no_memory(0)
++    }
+     code := os_path_why(rt_at, path, code)
+     alloc text := rt_os_text(what, path, code)
+     rt_drop(T_STR, path)
+@@ -3219,7 +3264,10 @@ proc rt_read_all(fd) {
+     alloc b := rt_buf_new()
+     rt_read_error := 0
+     loop true {
+-        rt_buf_reserve(b, 65536)
++        if rt_buf_try(b, 65536) == 0 {
++            rt_read_error := NO_MEMORY
++            break
++        }
+         alloc got := os_read(fd, __peek64(b) + __peek64(b + 8), __peek64(b + 16) - __peek64(b + 8))
+         if got <= 0 {
+             rt_read_error := 0 - got
+@@ -3234,7 +3282,7 @@ proc bi_file_read_1(t, h) {
+     alloc e := rt_file_opened_to(t, h, "file_read()", FILE_READS)
+     alloc b := rt_read_all(__peek64(e) - 1)
+     if rt_read_error != 0 {
+-        rt_drop(T_STR, rt_buf_finish(b))
++        rt_buf_drop(b)
+         return rt_os_error("FileError", "file_read", 0, rt_read_error)
+     }
+     if __peek64(e + 8) & FILE_BINARY {
+@@ -3266,7 +3314,7 @@ proc bi_file_read_2(t, h, mt, max) {
+         rt_buf_reserve(b, step)
+         alloc got := os_read(fd, __peek64(b) + __peek64(b + 8), step)
+         if got < 0 and left == max {
+-            rt_drop(T_STR, rt_buf_finish(b))
++            rt_buf_drop(b)
+             return rt_os_error("FileError", "file_read", 0, 0 - got)
+         }
+         if got <= 0 {              # after an error the next call tells of it
+@@ -4132,7 +4180,7 @@ proc bi_read_file(t, path) {
+     alloc b := rt_read_all(fd)
+     os_close(fd)
+     if rt_read_error != 0 {
+-        rt_drop(T_STR, rt_buf_finish(b))
++        rt_buf_drop(b)
+         return rt_path_error("failed to read", full, rt_read_error)
+     }
+     rt_drop(T_STR, full)
+diff --git a/src/runtime/x64/core.omg b/src/runtime/x64/core.omg
+index 8757e0251..2d3e8f92f 100644
+--- a/src/runtime/x64/core.omg
++++ b/src/runtime/x64/core.omg
+@@ -113,14 +113,32 @@ alloc rt_globals_at := __sym("globals")
+ # multiples of 16; above that, powers of two. Small classes are carved
+ # from large chunks; a block of 256 KiB or more is mapped and unmapped
+ # on its own, a little larger than asked for, so that a text that grows
+-# at its end seldom has to move. A chunk starts with the address of the
+-# chunk before it and its own size.
++# at its end seldom has to move.
++#
++# A chunk is cut into segments of 1 MiB, each at a multiple of that, and small blocks
++# are carved from one segment after the other. So the segment of a block is known from
++# its address, and one of which every block was given back can be used for anything
++# again, or go back to the system (rt_tidy). It starts with
++#
++#     [0]  the next segment in use, or the next free one
++#     [8]  how many of its bytes are in no block, because of where blocks have to be
++#     [16] in rt_tidy: how many are free, and then 1 when that is all of them
++#     [24] in the first one of a chunk, where a chunk can only go back as a whole
++#          (OS_PARTS): the chunk before it, [32] its address, [40] its size
+ 
+ alloc rt_bins := 0             # one free-list head per class
+-alloc rt_heap_ptr := 0
++alloc rt_heap_ptr := 0         # what is left of the segment that blocks are carved from
+ alloc rt_heap_end := 0
+-alloc rt_chunks := 0           # the newest chunk
+-alloc rt_chunk_size := 1048576
++alloc SEGMENT := 1048576
++alloc SEG_HEAD := 48
++alloc SEG_ROOM := 1048512      # what is behind that, without the last 16 bytes: see rt_index_put
++alloc rt_segments := 0         # those in use, the newest first
++alloc rt_segments_free := 0
++alloc rt_fresh := 0            # those of the newest chunk that were never used
++alloc rt_fresh_end := 0
++alloc rt_chunks := 0           # the newest chunk, where chunks go back as a whole
++alloc CHUNK_FIRST := 3145728   # two segments, wherever it is, and mostly the last
++alloc rt_chunk_size := CHUNK_FIRST
+ alloc BIG_BLOCK := 262144
+ 
+ # How much memory is in use in blocks above 1024 bytes, how much the system
+@@ -146,8 +164,11 @@ alloc LAST_ROOM := 65536
+ alloc rt_last_room := 0
+ 
+ proc rt_heap_init() {
+-    rt_bins := os_alloc(2 * BIN_PAGES + LAST_ROOM)
+-    rt_last_room := rt_bins + 2 * BIN_PAGES
++    # What errors need is there from the start: there may be no memory when one comes.
++    rt_bins := os_alloc(2 * BIN_PAGES + CALLS_ROOM + TRAIL_MAX * 8 + LAST_ROOM)
++    rt_calls := rt_bins + 2 * BIN_PAGES
++    rt_trail := rt_calls + CALLS_ROOM
++    rt_last_room := rt_trail + TRAIL_MAX * 8
+     return 0
+ }
+ 
+@@ -188,33 +209,120 @@ proc rt_block_size(size) {
+     return (size + step - 1) & (0 - step)
+ }
+ 
++# 0: there is no memory. Only for more than 1024 bytes: without any for less the program
++# ends (rt_more_heap).
+ proc rt_carve(size) {
+-    if rt_heap_ptr + size > rt_heap_end {
+-        # Never too small: the first chunk has 1 MiB, and what is asked for at
+-        # once is a block of 256 KiB at most or NODE_PAGES pages.
+-        alloc want := rt_chunk_size
+-        alloc chunk := os_heap(want)
+-        __poke64(chunk, rt_chunks)
+-        __poke64(chunk + 8, want)
+-        rt_chunks := chunk
+-        rt_heap_bytes := rt_heap_bytes + want
+-        if rt_heap_bytes > rt_heap_limit {
+-            rt_cycles_due := rt_cycles_due | DUE_ALL
+-        } elif want > HEAP_FIRST >> 4 {
+-            # A few new nodes may hold all this. To look is cheap.
+-            rt_cycles_due := rt_cycles_due | DUE_YOUNG
+-        }
+-        rt_heap_ptr := chunk + 16
+-        rt_heap_end := chunk + want - 16       # see rt_index_put
+-        if rt_chunk_size < 67108864 {
+-            rt_chunk_size := rt_chunk_size * 2
+-        }
+-    }
++    if rt_heap_ptr + size > rt_heap_end and rt_more_heap(size) == 0 { return 0 }
+     alloc p := rt_heap_ptr
+     rt_heap_ptr := rt_heap_ptr + size
+     return p
+ }
+ 
++# There is nothing left to carve `size` bytes from. Returns 1 when there is again. A segment
++# is always enough: that is a block of less than 256 KiB, or NODE_PAGES pages.
++proc rt_more_heap(size) {
++    rt_carved_before := rt_carved_before + rt_heap_ptr - rt_carve_first
++    rt_rest_to_bins()
++    rt_carve_first := rt_heap_ptr
++    alloc s := rt_segment()
++    if s == 0 and rt_carved_before - rt_tidied >= TIDY_AGAIN {
++        rt_tidied := rt_carved_before
++        rt_tidy(0)
++        s := rt_segment()
++    }
++    if s == 0 {
++        # The system has no more. Something larger may have become free.
++        if rt_larger_free(size) { return 1 }
++        if rt_aside == 0 { rt_tidy(0) }
++        s := rt_aside
++        if s == 0 {
++            if size > 1024 { return 0 }
++            return rt_out_of_memory()
++        }
++        rt_aside := 0
++        rt_untidy := 1
++        rt_now_short()
++    } elif rt_aside == 0 and (rt_segments_free != 0 or rt_fresh != rt_fresh_end) {
++        rt_aside := rt_segment()
++    }
++    rt_use_segment(s)
++    rt_carve_from(s + SEG_HEAD, SEG_ROOM)
++    return 1
++}
++
++proc rt_use_segment(s) {
++    __poke64(s, rt_segments)
++    __poke64(s + 8, 0)
++    rt_segments := s
++    return 0
++}
++
++# Memory for a segment, or 0 when the system has none.
++proc rt_segment() {
++    alloc s := rt_segments_free
++    if s != 0 {
++        rt_segments_free := __peek64(s)
++        return s
++    }
++    if rt_fresh == rt_fresh_end and rt_chunk() == 0 { return 0 }
++    s := rt_fresh
++    rt_fresh := s + SEGMENT
++    return s
++}
++
++# More fresh segments from the system. If it has not so many, perhaps fewer.
++proc rt_chunk() {
++    alloc want := rt_chunk_size
++    alloc p := os_heap(want)
++    loop p == 0 {
++        if want <= CHUNK_FIRST { return 0 }
++        want := want > CHUNK_FIRST << 1 ? want >> 1 : CHUNK_FIRST
++        p := os_heap(want)
++    }
++    rt_fresh := (p + SEGMENT - 1) & (0 - SEGMENT)
++    rt_fresh_end := (p + want) & (0 - SEGMENT)
++    if OS_PARTS {
++        if rt_fresh > p { os_free(p, rt_fresh - p) }
++        if p + want > rt_fresh_end { os_free(rt_fresh_end, p + want - rt_fresh_end) }
++    } else {
++        __poke64(rt_fresh + 24, rt_chunks)
++        __poke64(rt_fresh + 32, p)
++        __poke64(rt_fresh + 40, want)
++        rt_chunks := rt_fresh
++    }
++    rt_heap_bytes := rt_heap_bytes + rt_fresh_end - rt_fresh
++    if rt_heap_bytes > rt_heap_limit {
++        rt_cycles_due := rt_cycles_due | DUE_ALL
++    } elif want > HEAP_FIRST >> 4 {
++        # A few new nodes may hold all this. To look is cheap.
++        rt_cycles_due := rt_cycles_due | DUE_YOUNG
++    }
++    # 3 MiB twice, then 4, 8 and so on up to 64: from 4 on they get large pages.
++    if rt_heap_bytes >= CHUNK_FIRST and rt_chunk_size < 67108864 {
++        rt_chunk_size := rt_chunk_size == CHUNK_FIRST ? 4194304 : rt_chunk_size * 2
++    }
++    return 1
++}
++
++# What is left where blocks were carved goes to the bins.
++proc rt_rest_to_bins() {
++    loop rt_heap_ptr < rt_heap_end {
++        alloc n := rt_heap_end - rt_heap_ptr
++        if n > 1024 { n := 1024 }
++        __poke64(rt_heap_ptr, __peek64(rt_bins + (n >> 4) * 8))
++        __poke64(rt_bins + (n >> 4) * 8, rt_heap_ptr)
++        rt_heap_ptr := rt_heap_ptr + n
++    }
++    return 0
++}
++
++# So many bytes of the segment in which p is belong to no block.
++proc rt_no_block(p, n) {
++    alloc at := (p & (0 - SEGMENT)) + 8
++    __poke64(at, __peek64(at) + n)
++    return 0
++}
++
+ proc rt_alloc(size) {
+     if size <= 1024 {
+         alloc c := (size + 15) >> 4
+@@ -226,22 +334,35 @@ proc rt_alloc(size) {
+         }
+         return rt_carve(c << 4)
+     }
+-    if size >= BIG_BLOCK {
+-        size := rt_block_size(size)
+-        rt_big_asked(size)
+-        return rt_big_alloc(size, 0)
++    alloc p := rt_alloc_try(size)
++    return p ? p : rt_no_memory(size)
++}
++
++# The same for who has something to put right before an error comes: 0 when there is not so
++# much memory.
++proc rt_alloc_try(size) {
++    if size <= 1024 {
++        size := (size + 15) & -16
++        alloc small := rt_take(rt_bins + (size >> 1))
++        return small ? small : rt_carve(size)
+     }
++    if size >= BIG_BLOCK { return rt_big_try(size, 0) }
+     alloc k := rt_log2_up(size)
+-    rt_big_asked(1 << k)
+-    alloc bin := rt_bins + (64 + k) * 8
+-    alloc head := __peek64(bin)
+-    if head != 0 {
+-        __poke64(bin, __peek64(head))
+-        return head
++    alloc p := rt_take(rt_bins + (64 + k) * 8)
++    if p == 0 {
++        p := rt_carve_apart(1 << k)
++        if p == 0 { return 0 }
+     }
+-    # With 64 bytes in between: things that lie a multiple of 4096 bytes apart,
+-    # like a column of a matrix, share the same few places in the cache.
+-    return rt_carve((1 << k) + 64)
++    rt_big_asked(1 << k)
++    return p
++}
++
++# With 64 bytes in between: things that lie a multiple of 4096 bytes apart,
++# like a column of a matrix, share the same few places in the cache.
++proc rt_carve_apart(size) {
++    alloc p := rt_carve(size + 64)
++    if p { rt_no_block(p, 64) }
++    return p
+ }
+ 
+ proc rt_free(p, size) {
+@@ -275,7 +396,7 @@ alloc rt_spare_most := 0
+ alloc rt_spare_gone := 0       # the size of the block that was given back last
+ alloc SPARE_MOST := 67108864
+ 
+-# `bytes`: it is for bytes, see rt_alloc_bytes.
++# `bytes`: it is for bytes, see rt_alloc_bytes. 0: the system has not so much.
+ proc rt_big_alloc(size, bytes) {
+     alloc at := __addr(rt_spare)
+     loop __peek64(at) {
+@@ -291,7 +412,7 @@ proc rt_big_alloc(size, bytes) {
+         rt_spare_gone := 0
+         if rt_spare_most < rt_spare_bytes + size { rt_spare_most := rt_spare_bytes + size }
+     }
+-    return bytes ? os_alloc(size) : os_heap(size)
++    return bytes ? os_ask(size) : os_heap(size)
+ }
+ 
+ # A block for the items of a byte list. A large one is not asked for in large pages
+@@ -300,9 +421,21 @@ proc rt_big_alloc(size, bytes) {
+ # at random places more often, and that takes 20 percent less time.
+ proc rt_alloc_bytes(size) {
+     if size < BIG_BLOCK { return rt_alloc(size) }
++    return rt_big_or_error(size, 1)
++}
++
++# Whoever asks for a large block has changed nothing yet: then an error can come here.
++proc rt_big_or_error(size, bytes) {
++    alloc p := rt_big_try(size, bytes)
++    return p ? p : rt_no_memory(size)
++}
++
++# 0 when the system has not so much.
++proc rt_big_try(size, bytes) {
+     size := rt_block_size(size)
+-    rt_big_asked(size)
+-    return rt_big_alloc(size, 1)
++    alloc p := rt_big_alloc(size, bytes)
++    if p { rt_big_asked(size) }
++    return p
+ }
+ 
+ proc rt_big_free(p, size) {
+@@ -333,9 +466,264 @@ proc rt_spare_empty() {
+     return 1
+ }
+ 
++# === When memory is short =====================================================
++#
++# The system can refuse memory at any time, but not everywhere can an error come: a
++# dict may have moved its entries and not its index. So there are two ways (ADR 129).
++# For a large block it comes at once (rt_big_or_error). For a small one the runtime goes on
++# with a segment that it has kept for this, and the error comes at the next place where
++# nothing is half done: where a proc is called (rt_err_stack) and where rt_cycles_due
++# is looked at. Until then rt_short is 1.
++#
++# There the runtime first does what it can: it looks for all values that hold each other
++# and gives free memory back. Only when that does not help there is an error.
++
++alloc NO_MEMORY := 1 << 40     # a reason for rt_os_error and rt_path_error
++alloc rt_aside := 0            # the segment that is kept, or 0
++alloc rt_untidy := 0           # memory was short. 1: nobody has looked since what is free now,
++                               # 2: somebody has and there was nothing to keep
++alloc rt_look_in := 0          # then somebody looks again when rt_due was asked so often,
++alloc rt_look_step := 0        # each time after twice as many
++alloc LOOK_FIRST := 16
++alloc rt_tidied := 0           # what was carved when rt_tidy was called in vain
++alloc rt_carved_before := 0    # What was carved in all is this and
++alloc rt_carve_first := 0      # rt_heap_ptr less this.
++alloc TIDY_AGAIN := 131072
++alloc DUE_ROOM := 64           # in rt_cycles_due, for rt_untidy
++alloc rt_short := 0
++alloc rt_true_limit := 0       # what rt_stack_limit is otherwise: a proc compares the stack
++                               # with it, and while memory is short each one has to ask
++alloc ALWAYS_BELOW := 4611686018427387904          # 1 << 62
++
++# How deep the stack may be, whether memory is short or not.
++proc rt_stack_end() { return rt_short ? rt_true_limit : rt_stack_limit }
++
++proc rt_stack_ends(limit) {
++    if rt_short { rt_true_limit := limit } else { rt_stack_limit := limit }
++    return 0
++}
++
++proc rt_now_short() {
++    if rt_short == 0 {
++        rt_true_limit := rt_stack_limit
++        rt_stack_limit := ALWAYS_BELOW
++        rt_short := 1
++    }
++    rt_cycles_due := rt_cycles_due | DUE_ROOM              # so that somebody looks
++    return 0
++}
++
++# Memory is short, and here an error may come. Does it have to?
++proc rt_still_short() {
++    rt_short := 0
++    rt_stack_limit := rt_true_limit
++    alloc free := rt_find_room()
++    # Not for a few more bytes each time: that would take longer and longer.
++    alloc enough := rt_heap_bytes >> 5
++    return rt_aside == 0 or (free < enough and os_has_room(rt_in_pages(enough - free)) == false)
++}
++
++# All that can be found without the program, where nothing is half done. Returns how
++# many bytes are free now in what the runtime has.
++proc rt_find_room() {
++    rt_search_now()
++    rt_spare_empty()
++    alloc free := rt_tidy(OS_PARTS)
++    if rt_aside {
++        rt_untidy := 0
++        return free
++    }
++    rt_look_step := rt_untidy == 2 ? rt_look_step * 2 : LOOK_FIRST
++    rt_look_in := rt_look_step
++    rt_untidy := 2
++    rt_cycles_due := rt_cycles_due | DUE_ROOM
++    return free
++}
++
++# `size` bytes, or 0 for something small.
++proc rt_no_memory(size) {
++    rt_untidy := 1
++    rt_cycles_due := rt_cycles_due | DUE_ROOM
++    if size == 0 { return rt_throw("SystemError.Limit", rt_str_concat("there is no memory left", "")) }
++    return rt_throw3("SystemError.Limit", "there is no memory for ", T_INT, size, " bytes")
++}
++
++# Where a list, a dict or a closure is about to be made, and rt_cycles_due says that there
++# is something to do. The n values at p are for the new one.
++proc rt_due(p, n) {
++    if rt_short {
++        if rt_still_short() {
++            rt_unwind_slots(p, n)
++            rt_no_memory(0)
++        }
++        return 0
++    }
++    if rt_untidy {
++        rt_look_in := rt_look_in - 1
++        if rt_untidy == 1 or rt_look_in <= 0 {
++            rt_cycles_due := 0
++            return rt_find_room()
++        }
++    }
++    rt_cycles_due := rt_cycles_due & (0 - 1 - DUE_ROOM)
++    if rt_cycles_due { rt_collect() }
++    if rt_untidy { rt_cycles_due := rt_cycles_due | DUE_ROOM }
++    return 0
++}
++
++# There is no memory for the new one, and the n values at p were for it.
++proc rt_none_for(p, n) {
++    rt_unwind_slots(p, n)
++    return rt_no_memory(0)
++}
++
++# The free block that is the largest, to carve something from it that takes `size` bytes.
++# Is there one?
++proc rt_larger_free(size) {
++    alloc k := 19
++    loop k >= 11 {
++        alloc between := 3
++        loop between >= 0 {
++            alloc has := 4 + between << k - 3
++            if has < size { return false }
++            alloc bin := between > 0 ? rt_bins + BIN_ENTRIES + ((k - 11) * 4 + between) * 8 : rt_bins + (k > 11 ? 63 + k : 64) * 8
++            if rt_carve_from(rt_take(bin), has) { return true }
++            between := between - 1
++        }
++        k := k - 1
++    }
++    alloc c := 63
++    loop c << 4 >= size {
++        if rt_carve_from(rt_take(rt_bins + c * 8), c << 4) { return true }
++        c := c - 1
++    }
++    # Where there were lists before, there can be texts now.
++    if size <= NODE_PAGE { return rt_carve_from(rt_take(__addr(rt_empty_pages)), NODE_PAGE) }
++    return false
++}
++
++proc rt_carve_from(p, size) {
++    if p == 0 { return false }
++    rt_heap_ptr := p
++    rt_heap_end := p + size
++    rt_carve_first := p
++    return true
++}
++
++# Segments that are free as a whole are for anything again, and one is kept (rt_aside).
++# If `give`, the others go back to the system. How many bytes are free then? This can be
++# done wherever memory is asked for.
++proc rt_tidy(give) {
++    loop rt_page_ptr != rt_page_end {
++        __poke64(rt_page_ptr, rt_empty_pages)
++        rt_empty_pages := rt_page_ptr
++        rt_page_ptr := rt_page_ptr + NODE_PAGE
++    }
++    alloc s := rt_segments
++    loop s != 0 {
++        __poke64(s + 16, 0)
++        s := __peek64(s)
++    }
++    alloc free := rt_heap_end - rt_heap_ptr
++    if free > 0 { __poke64((rt_heap_ptr & (0 - SEGMENT)) + 16, free) }
++    free := free + rt_free_blocks(0)
++    alloc some := 0
++    s := rt_segments
++    loop s != 0 {
++        alloc all := __peek64(s + 16) + __peek64(s + 8) == SEG_ROOM
++        __poke64(s + 16, all)
++        some := some + all
++        s := __peek64(s)
++    }
++    if some > 0 {
++        free := free - rt_free_blocks(1)
++        if rt_heap_end > rt_heap_ptr and __peek64((rt_heap_ptr & (0 - SEGMENT)) + 16) {
++            free := free - (rt_heap_end - rt_heap_ptr)
++            rt_carved_before := rt_carved_before + rt_heap_ptr - rt_carve_first
++            rt_carve_first := 0
++            rt_heap_ptr := 0
++            rt_heap_end := 0
++        }
++        alloc at := __addr(rt_segments)
++        s := rt_segments
++        loop s != 0 {
++            alloc next := __peek64(s)
++            if __peek64(s + 16) {
++                __poke64(at, next)
++                __poke64(s, rt_segments_free)
++                rt_segments_free := s
++            } else {
++                at := s
++            }
++            s := next
++        }
++    }
++    if rt_aside == 0 { rt_aside := rt_segment() }
++    loop give and rt_segments_free != 0 {
++        s := rt_segments_free
++        rt_segments_free := __peek64(s)
++        os_free(s, SEGMENT)
++        rt_heap_bytes := rt_heap_bytes - SEGMENT
++    }
++    s := rt_segments_free
++    loop s != 0 {
++        free := free + SEGMENT
++        s := __peek64(s)
++    }
++    return free + rt_fresh_end - rt_fresh
++}
++
++# Goes over all that is free in segments. take 0: count it in its segment; 1: take
++# out what is in one that is free as a whole. Returns how many bytes these were.
++proc rt_free_blocks(take) {
++    alloc sum := 0
++    alloc c := 1
++    loop c <= 64 {
++        sum := sum + rt_free_bin(rt_bins + c * 8, c << 4, take)
++        c := c + 1
++    }
++    alloc k := 11
++    loop k <= 18 {
++        sum := sum + rt_free_bin(rt_bins + (64 + k) * 8, 1 << k, take)
++        alloc between := 1
++        loop between <= 3 {
++            sum := sum + rt_free_bin(rt_bins + BIN_ENTRIES + ((k - 11) * 4 + between) * 8, 4 + between << k - 3, take)
++            between := between + 1
++        }
++        k := k + 1
++    }
++    return sum + rt_free_bin(__addr(rt_empty_pages), NODE_PAGE, take)
++}
++
++proc rt_free_bin(at, size, take) {
++    alloc sum := 0
++    alloc p := __peek64(at)
++    loop p != 0 {
++        alloc next := __peek64(p)
++        alloc s := (p & (0 - SEGMENT)) + 16
++        if take == 0 {
++            __poke64(s, __peek64(s) + size)
++            sum := sum + size
++        } elif __peek64(s) {
++            __poke64(at, next)
++            sum := sum + size
++        } else {
++            at := p
++        }
++        p := next
++    }
++    return sum
++}
++
+ # A block of `new` bytes that begins with the first n of the one at p, which has `old`
+ # and is gone then. The system can move the pages of a large one.
+ proc rt_regrow(p, n, old, new, bytes) {
++    alloc q := rt_regrow_try(p, n, old, new, bytes)
++    return q ? q : rt_no_memory(new)
++}
++
++# 0: there is not so much memory, and the block at p is as it was.
++proc rt_regrow_try(p, n, old, new, bytes) {
+     if old >= BIG_BLOCK << 2 {
+         alloc a := rt_block_size(old)
+         alloc b := rt_block_size(new)
+@@ -345,8 +733,8 @@ proc rt_regrow(p, n, old, new, bytes) {
+             return q
+         }
+     }
+-    alloc q := bytes ? rt_alloc_bytes(new) : rt_alloc(new)
+-    if old > 0 {
++    alloc q := new >= BIG_BLOCK ? rt_big_try(new, bytes) : rt_alloc_try(new)
++    if old > 0 and q != 0 {
+         __memcpy(q, p, n)
+         rt_free(p, old)
+     }
+@@ -372,19 +760,24 @@ proc rt_entries_bin(size) {
+     return rt_bins + BIN_ENTRIES + ((k - 11) * 4 + between) * 8
+ }
+ 
+-proc rt_entries_alloc(cap) {
++# 0 when the system has not so much.
++proc rt_entries_try(cap) {
+     if cap * 2 <= rt_quick() {
+         alloc p := rt_take(rt_bins + cap * 16)
+         if p { return p }
+         return rt_carve(cap * 32)
+     }
+     alloc size := cap * 32
++    if size >= BIG_BLOCK { return rt_big_try(size, 0) }
+     alloc bin := size <= 1024 ? 0 : rt_entries_bin(size)
+-    if bin == 0 { return rt_alloc(size) }
+-    rt_big_asked(size)
++    if bin == 0 { return rt_alloc_try(size) }
+     alloc p := rt_take(bin)
+-    if p { return p }
+-    return rt_carve(size + 64)
++    if p == 0 {
++        p := rt_carve_apart(size)
++        if p == 0 { return 0 }
++    }
++    rt_big_asked(size)
++    return p
+ }
+ 
+ proc rt_entries_free(p, cap) {
+@@ -723,6 +1116,7 @@ proc rt_node_alloc(bin, size, tag) {
+ 
+ proc rt_node_first(bin, size, tag) {
+     alloc head := rt_node_page(bin, rt_block_size(size), tag)
++    if head == 0 { return 0 }
+     __poke64(bin, __peek64(head))
+     return head
+ }
+@@ -770,6 +1164,7 @@ proc rt_node_page(bin, step, tag) {
+         rt_pages := page
+     } else {
+         page := rt_page_new(bin, step, tag)
++        if page == 0 { return 0 }
+         room := rt_page_size(page)
+     }
+     # No node of this kind is left, so what the last search left is used.
+@@ -789,16 +1184,13 @@ proc rt_page_new(bin, step, tag) {
+     if step > 1024 {
+         # rt_page_of() has to find it from the node, so there is only one.
+         size := PAGE_NODES + step
+-        page := rt_alloc(size)
++        page := rt_alloc_try(size)
++        if page == 0 { return 0 }
+     } elif rt_empty_pages != 0 {
+         page := rt_empty_pages
+         rt_empty_pages := __peek64(page)
+     } else {
+-        if rt_page_ptr == rt_page_end {
+-            alloc pages := rt_heap_bytes < NODE_PAGE << 10 ? NODE_PAGES : NODE_PAGES << 3
+-            rt_page_ptr := (rt_carve((pages + 1) * NODE_PAGE) + NODE_PAGE - 1) & (0 - NODE_PAGE)
+-            rt_page_end := rt_page_ptr + pages * NODE_PAGE
+-        }
++        if rt_page_ptr == rt_page_end and rt_more_pages() == 0 { return 0 }
+         page := rt_page_ptr
+         rt_page_ptr := rt_page_ptr + size
+     }
+@@ -899,6 +1291,26 @@ proc rt_page_list(k) {
+     return __peek64(rt_bins + BIN_PAGES + BIN_LIST + (k - 3) * 8)
+ }
+ 
++# Room for NODE_PAGES pages, or in a large program a whole segment for them.
++proc rt_more_pages() {
++    alloc s := rt_heap_bytes < NODE_PAGE << 10 ? 0 : rt_segment()
++    if s != 0 {
++        rt_use_segment(s)
++        rt_page_ptr := s + NODE_PAGE
++        rt_page_end := s + SEGMENT
++        __poke64(s + 8, SEG_ROOM - SEGMENT + NODE_PAGE)
++        return 1
++    }
++    # One at a time when there is nothing left but what others gave back.
++    alloc pages := rt_aside == 0 ? 1 : NODE_PAGES
++    alloc p := rt_carve((pages + 1) * NODE_PAGE)
++    if p == 0 { return 0 }
++    rt_page_ptr := (p + NODE_PAGE - 1) & (0 - NODE_PAGE)
++    rt_page_end := rt_page_ptr + pages * NODE_PAGE
++    rt_no_block(p, NODE_PAGE)
++    return 1
++}
++
+ # The young pages are old from now on, without a search.
+ proc rt_pages_age() {
+     loop rt_pages != 0 {
+@@ -957,6 +1369,19 @@ proc rt_collect() {
+     return 0
+ }
+ 
++# A search of everything at once, also when one in steps is under way: that one knows only
++# what nobody could reach when it began.
++proc rt_search_now() {
++    if rt_miscounted { return 0 }
++    loop rt_step_kind != STEP_NONE { rt_search_step(FOREVER) }
++    alloc big := rt_big_bytes
++    rt_search_young(0)
++    if rt_miscounted { return 0 }
++    rt_step_first(big)
++    loop rt_step_kind != STEP_NONE { rt_search_step(FOREVER) }
++    return 0
++}
++
+ # --- The young ones, in one go --------------------------------------------------
+ #
+ # rt_search_young goes over the nodes of the young pages three times:
+@@ -2371,10 +2796,27 @@ proc rt_str_size(nbytes) {
+     return S_DATA + ((nbytes + 8) & -8)
+ }
+ 
++# A builtin may make many texts, and come to no place where an error can come cleanly. Then
++# it comes when a text is made, before all that was kept aside is gone. What the builtin was
++# working with is lost then.
++proc rt_half_gone() { return rt_heap_end - rt_heap_ptr < SEG_ROOM >> 1 }
++
+ # A new string of `nbytes` bytes, contents not filled in yet. The
+ # character count is set to the byte count (right for ASCII).
+ proc rt_str_alloc(nbytes) {
+-    alloc s := rt_alloc(rt_str_size(nbytes))
++    if rt_short and rt_half_gone() {
++        rt_short := 0
++        rt_stack_limit := rt_true_limit
++        return rt_no_memory(0)
++    }
++    alloc s := rt_str_try(nbytes)
++    return s ? s : rt_no_memory(nbytes)
++}
++
++# 0: there is not so much memory.
++proc rt_str_try(nbytes) {
++    alloc s := rt_alloc_try(rt_str_size(nbytes))
++    if s == 0 { return 0 }
+     __poke64(s, 1)
+     __poke64(s + S_CHARS, nbytes)
+     __poke64(s + S_BYTES, nbytes)
+@@ -2479,6 +2921,15 @@ proc rt_str_from(p, n) {
+ }
+ 
+ # A new string from a NUL-terminated C string.
++# 0: there is not so much memory.
++proc rt_str_from_try(p, n) {
++    alloc s := rt_str_try(n)
++    if s == 0 { return 0 }
++    rt_copy(s + S_DATA, p, n)
++    __poke64(s + S_CHARS, rt_utf8_count(p, n))
++    return s
++}
++
+ proc rt_str_from_c(p) {
+     alloc n := 0
+     loop __peek8(p + n) != 0 {
+@@ -2807,18 +3258,39 @@ proc rt_buf_new() {
+ }
+ 
+ proc rt_buf_reserve(b, extra) {
++    if rt_buf_try(b, extra) == 0 { return rt_buf_lost(b) }
++    return 0
++}
++
++# There is no memory for what is to be made of it.
++proc rt_buf_lost(b) {
++    alloc n := __peek64(b + 8)
++    rt_buf_drop(b)
++    return rt_no_memory(n)
++}
++
++proc rt_buf_drop(b) {
++    rt_free(__peek64(b), __peek64(b + 16))
++    rt_free(b, 24)
++    return 0
++}
++
++# 0: there is not so much memory, and the buffer is as it was.
++proc rt_buf_try(b, extra) {
+     alloc need := __peek64(b + 8) + extra
+     alloc cap := __peek64(b + 16)
+     if need <= cap {
+-        return 0
++        return 1
+     }
+     alloc ncap := cap * 2
+     loop ncap < need {
+         ncap := ncap * 2
+     }
+-    __poke64(b, rt_regrow(__peek64(b), __peek64(b + 8), cap, ncap, 0))
++    alloc p := rt_regrow_try(__peek64(b), __peek64(b + 8), cap, ncap, 0)
++    if p == 0 { return 0 }
++    __poke64(b, p)
+     __poke64(b + 16, ncap)
+-    return 0
++    return 1
+ }
+ 
+ proc rt_buf_add(b, p, n) {
+@@ -2841,7 +3313,9 @@ proc rt_buf_str(b, s) {
+ 
+ # The buffer's contents as a new string; the buffer is freed.
+ proc rt_buf_finish(b) {
+-    alloc s := rt_str_from(__peek64(b), __peek64(b + 8))
++    alloc n := __peek64(b + 8)
++    alloc s := rt_str_from_try(__peek64(b), n)
++    if s == 0 { return rt_buf_lost(b) }
+     rt_free(__peek64(b), __peek64(b + 16))
+     rt_free(b, 24)
+     return s
+@@ -3231,6 +3705,7 @@ proc rt_throw_whole(full) {
+         }
+         rt_unwind_frames(__rbp(), target_bp, sp)
+         if rt_co_held { rt_held_until(sp) }
++        if rt_untidy and rt_aside == 0 { rt_tidy(0) }      # some is free now, for the next time
+         __unwind(sp, target_bp, handler, T_STR, full)
+     }
+     rt_out_flush()
+@@ -3419,7 +3894,13 @@ proc rt_err_field(d, name) {
+     return rt_throw("KeyError", rt_buf_finish(b))
+ }
+ 
++# The stack is below rt_stack_limit. Comes back when that was only because memory was short,
++# and is no more.
+ proc rt_err_stack() {
++    if rt_short {
++        if rt_still_short() { rt_no_memory(0) }
++        if __rsp() >= rt_stack_limit { return 0 }
++    }
+     return rt_throw("RuntimeError", rt_str_concat("maximum recursion depth exceeded", ""))
+ }
+ 
+@@ -3500,7 +3981,6 @@ proc rt_pass_on() {
+ }
+ 
+ proc rt_trail_note(bp, target_bp, full, known) {
+-    if rt_trail == 0 { rt_trail := rt_alloc(TRAIL_MAX * 8) }
+     alloc code_end := __peek32(rt_prog_at + 96)
+     alloc n := known ? rt_trail_n : 0
+     alloc p := bp
+@@ -3845,12 +4325,9 @@ proc rt_unwind_frames(bp, target_bp, sp) {
+ # from the same few places again and again, so what was found last stays,
+ # in one of 64 entries by the offset.
+ alloc rt_calls := 0
++alloc CALLS_ROOM := 1536
+ 
+ proc rt_unwind_place(ret) {
+-    if rt_calls == 0 {
+-        rt_calls := rt_alloc(64 * 24)
+-        __memset(rt_calls, 0, 64 * 24)
+-    }
+     alloc place := rt_calls + ((ret ^ (ret >> 6)) & 63) * 24
+     if __peek64(place) != ret {
+         __poke64(place, ret)
+@@ -3936,14 +4413,14 @@ proc rt_unwind_held(p, top, sp) {
+ 
+ # A new cell holding the value, whose count the cell takes over.
+ proc rt_cell_new(tag, v) {
+-    if rt_cycles_due {
+-        rt_collect()
+-    }
++    # No error can come here: nothing is known of the value yet.
++    if rt_cycles_due and rt_short == 0 { rt_due(0, 0) }
+     return rt_cell_make(tag, v)
+ }
+ 
+ proc rt_cell_make(tag, v) {
+     alloc c := rt_node_alloc(rt_bins + BIN_CELL, CELL_SIZE, T_CELL)
++    if c == 0 { return rt_no_memory(0) }
+     __poke64(c, 1)
+     __poke64(c + 8, v)
+     __poke64(c + 16, tag)
+@@ -3961,7 +4438,13 @@ proc rt_cell_set(c, tag, v) {
+ }
+ 
+ proc rt_closure_new(code, name, nparams, ncaps) {
++    if rt_short { rt_due(0, 0) }
++    return rt_closure_make(code, name, nparams, ncaps)
++}
++
++proc rt_closure_make(code, name, nparams, ncaps) {
+     alloc c := rt_node_alloc(rt_closure_bin(ncaps), C_CAPS + ncaps * 8, T_CLOSURE)
++    if c == 0 { return rt_no_memory(0) }
+     __poke64(c, 1)
+     __poke64(c + C_CODE, code)
+     __poke64(c + C_NAME, name)
+@@ -4508,11 +4991,11 @@ proc rt_types_known(site, d, tag, v) {
+ 
+ # The method m of the object d as a value.
+ proc rt_bind(d, m) {
+-    alloc c := rt_closure_new(0, __peek64(m + C_NAME), BOUND, 2)
+-    rt_inc(T_DICT, d)
++    alloc c := rt_closure_make(0, __peek64(m + C_NAME), BOUND, 2)
+     __poke64(c + C_CAPS, rt_cell_make(T_DICT, d))
+-    rt_inc(T_CLOSURE, m)
++    rt_inc(T_DICT, d)
+     __poke64(c + C_CAPS + 8, rt_cell_make(T_CLOSURE, m))
++    rt_inc(T_CLOSURE, m)
+     rt_tag := T_CLOSURE
+     return c
+ }
+@@ -4690,11 +5173,24 @@ proc rt_field_prep(slot, d, e, n) {
+ # === Lists ============================================================================
+ 
+ proc rt_list_alloc(cap) {
++    alloc l := rt_list_try(cap)
++    return l ? l : rt_no_memory(cap * 16)
++}
++
++# 0: there is no memory for it.
++proc rt_list_try(cap) {
+     alloc l := rt_node_alloc(rt_bins + BIN_LIST, L_SIZE, T_LIST)
++    if l == 0 { return 0 }
+     alloc items := 0
+     if cap > 0 {
+         if cap <= rt_quick() { items := rt_take(rt_bins + cap * 8) }
+-        if items == 0 { items := rt_alloc(cap * 16) }
++        if items == 0 {
++            items := rt_alloc_try(cap * 16)
++            if items == 0 {
++                rt_node_free(rt_bins + BIN_LIST, l)
++                return 0
++            }
++        }
+     }
+     __poke64(l, 1)
+     __poke64(l + L_LEN, 0)
+@@ -4709,22 +5205,36 @@ proc rt_list_new() {
+ 
+ # `[]` in the program, which is a place to look for cycles.
+ proc rt_list_empty() {
+-    if rt_cycles_due {
+-        rt_collect()
+-    }
++    if rt_cycles_due { rt_due(0, 0) }
+     return rt_list_alloc(0)
+ }
+ 
++# Twice as much room. 0: there is not so much memory, and the list is as it was.
++proc rt_list_more(l) {
++    alloc cap := __peek64(l + L_CAP)
++    alloc ncap := cap < 2 ? 4 : cap * 2
++    alloc items := rt_regrow_try(__peek64(l + L_ITEMS), __peek64(l + L_LEN) * 16, cap * 16, ncap * 16, 0)
++    if items == 0 { return 0 }
++    __poke64(l + L_ITEMS, items)
++    __poke64(l + L_CAP, ncap)
++    return 1
++}
++
++# For who makes a list of texts and does not know how many there are. 0: memory is short, and
++# the text is gone.
++proc rt_list_took(l, text) {
++    if (rt_short and rt_still_short()) or (__peek64(l + L_LEN) == __peek64(l + L_CAP) and rt_list_more(l) == 0) {
++        rt_drop(T_STR, text)
++        return 0
++    }
++    rt_list_push(l, T_STR, text)
++    return 1
++}
++
+ # Append a value; the list takes over its count.
+ proc rt_list_push(l, tag, v) {
+     alloc n := __peek64(l + L_LEN)
+-    alloc cap := __peek64(l + L_CAP)
+-    if n == cap {
+-        alloc ncap := cap * 2
+-        if ncap < 4 { ncap := 4 }
+-        __poke64(l + L_ITEMS, rt_regrow(__peek64(l + L_ITEMS), n * 16, cap * 16, ncap * 16, 0))
+-        __poke64(l + L_CAP, ncap)
+-    }
++    if n == __peek64(l + L_CAP) and rt_list_more(l) == 0 { return rt_no_memory(n * 32) }
+     alloc it := __peek64(l + L_ITEMS) + n * 16
+     __poke64(it, v)
+     __poke64(it + 8, tag)
+@@ -4735,10 +5245,9 @@ proc rt_list_push(l, tag, v) {
+ # BUILD_LIST: the n values sit on the caller's stack, the first one at
+ # the highest address; the list takes over their counts.
+ proc rt_list_build(p, n) {
+-    if rt_cycles_due {
+-        rt_collect()
+-    }
+-    alloc l := rt_list_alloc(n)
++    if rt_cycles_due { rt_due(p, n) }
++    alloc l := rt_list_try(n)
++    if l == 0 { return rt_none_for(p, n) }
+     __poke64(l + L_LEN, n)
+     alloc to := __peek64(l + L_ITEMS)
+     alloc from := p + n * 16
+@@ -4875,15 +5384,12 @@ proc rt_bytes_extend(a, b) {
+ # same way; only storing is stricter.
+ 
+ proc rt_bytes_alloc(cap) {
++    alloc items := cap > 0 ? rt_alloc_bytes(cap) : 0             # an error can come here
+     alloc b := rt_alloc(L_SIZE)
+     __poke64(b, 1)
+     __poke64(b + L_LEN, 0)
+     __poke64(b + L_CAP, cap)
+-    if cap > 0 {
+-        __poke64(b + L_ITEMS, rt_alloc_bytes(cap))
+-    } else {
+-        __poke64(b + L_ITEMS, 0)
+-    }
++    __poke64(b + L_ITEMS, items)
+     return b
+ }
+ 
+@@ -5062,7 +5568,14 @@ proc rt_mixed_concat(at, a, bt, b) {
+ # === Dicts ============================================================================
+ 
+ proc rt_dict_new() {
++    alloc d := rt_dict_try()
++    return d ? d : rt_no_memory(0)
++}
++
++# 0: there is no memory for it.
++proc rt_dict_try() {
+     alloc d := rt_node_alloc(rt_bins + BIN_DICT, D_SIZE, T_DICT)
++    if d == 0 { return 0 }
+     __poke64(d, 1)
+     __poke64(d + D_LEN, 0)
+     __poke64(d + D_CAP, 0)
+@@ -5076,9 +5589,7 @@ proc rt_dict_new() {
+ 
+ # `{}` in the program.
+ proc rt_dict_empty() {
+-    if rt_cycles_due {
+-        rt_collect()
+-    }
++    if rt_cycles_due { rt_due(0, 0) }
+     return rt_dict_new()
+ }
+ 
+@@ -5125,9 +5636,11 @@ proc rt_index_masks(cap) {
+ }
+ 
+ # An index without any entries.
++# 0: there is no memory for it.
+ proc rt_index_new(masks) {
+     alloc size := rt_index_size(masks)
+-    alloc index := rt_alloc(size)
++    alloc index := rt_alloc_try(size)
++    if index == 0 { return 0 }
+     if size > 256 {
+         __memset(index, 0, size)
+         return index
+@@ -5181,7 +5694,18 @@ proc rt_dict_resize(d, cap) {
+     alloc ocap := __peek64(d + D_CAP)
+     alloc used := __peek64(d + D_USED)
+     alloc n := __peek64(d + D_LEN)
+-    alloc entries := rt_entries_alloc(cap)
++    # Both blocks first: there may be no room for one.
++    alloc mask := cap > D_SCAN_MAX ? rt_index_masks(cap) : 0
++    alloc index := 0
++    if mask {
++        index := rt_index_new(mask)
++        if index == 0 { return 0 }
++    }
++    alloc entries := rt_entries_try(cap)
++    if entries == 0 {
++        if index { rt_free(index, rt_index_size(mask)) }
++        return 0
++    }
+     if used == n {
+         __memcpy(entries, old, n * 32)
+     } else {
+@@ -5208,20 +5732,14 @@ proc rt_dict_resize(d, cap) {
+     __poke64(d + D_ENTRIES, entries)
+     __poke64(d + D_CAP, cap)
+     __poke64(d + D_USED, n)
+-    __poke64(d + D_INDEX, 0)
+-    if cap <= D_SCAN_MAX {
+-        return 0
+-    }
+-    alloc mask := rt_index_masks(cap)
+-    alloc index := rt_index_new(mask)
+     alloc k := 0
+-    loop k < n {
++    loop index != 0 and k < n {
+         k := k + 1
+         rt_index_put(index, mask, __peek64(entries + k * 32 - 24), k)
+     }
+     __poke64(d + D_INDEX, index)
+     __poke64(d + D_MASK, mask)
+-    return 0
++    return 1
+ }
+ 
+ # Resize to the smallest power of two (4, 8, 16, ...) with room for a quarter more
+@@ -5240,6 +5758,18 @@ proc rt_dict_refit(d) {
+ # Set d[key] to a value; the dict takes over the value's count and
+ # takes its own count on the key. Does not look at the frozen flag.
+ proc rt_dict_put(d, key, tag, v) {
++    return rt_dict_put_try(d, key, tag, v) ? 0 : rt_no_room_for(0, tag, v)
++}
++
++# There is no memory to put v into a dict, with a text as the key that was made for this or 0.
++proc rt_no_room_for(key, tag, v) {
++    if key { rt_drop(T_STR, key) }
++    rt_drop(tag, v)
++    return rt_no_memory(0)
++}
++
++# 0: there is no memory, and nothing has changed. The dict has the count of the value otherwise.
++proc rt_dict_put_try(d, key, tag, v) {
+     alloc h := rt_str_hash(key)
+     alloc e := rt_dict_find(d, key, h)
+     if e != 0 {
+@@ -5247,7 +5777,8 @@ proc rt_dict_put(d, key, tag, v) {
+             rt_key_changed(d, h)
+             if tag == T_DICT and __peek32(v + D_FROZEN) & (FROZEN | GIVES_TYPES) { rt_marks_for(d, key, v) }
+         }
+-        return rt_entry_put(e, tag, v)
++        rt_entry_put(e, tag, v)
++        return 1
+     }
+     return rt_dict_add(d, key, h, tag, v)
+ }
+@@ -5274,7 +5805,8 @@ proc rt_marks_for(d, key, v) {
+     return 0
+ }
+ 
+-# A new entry. Nothing in d may have this key, whose hash is h.
++# A new entry. Nothing in d may have this key, whose hash is h. 0: there is no memory, and
++# nothing has changed.
+ proc rt_dict_add(d, key, h, tag, v) {
+     alloc shape := __peek32(d + D_CLASS)
+     if shape > SHAPE_NONE and shape < HAS_SHAPES and shape != PLAIN + SHAPE_NONE {
+@@ -5282,7 +5814,6 @@ proc rt_dict_add(d, key, h, tag, v) {
+     }
+     if h == rt_hash_call and shape >= HAS_SHAPES { rt_methods_changed() }
+     if h == rt_hash_parent { rt_classes_age := rt_classes_age + 1 }
+-    if tag == T_DICT and __peek32(v + D_FROZEN) & (FROZEN | GIVES_TYPES) { rt_marks_for(d, key, v) }
+     if h == rt_hash_class and rt_str_eq(key, "__class__") {
+         shape := SHAPE_NONE
+         if tag == T_DICT and __peek64(d + D_USED) == 0 { shape := rt_shape_of_class(v) }
+@@ -5292,9 +5823,10 @@ proc rt_dict_add(d, key, h, tag, v) {
+         }
+     }
+     if __peek64(d + D_USED) == __peek64(d + D_CAP) {
+-        rt_dict_refit(d)
++        if rt_dict_refit(d) == 0 { return 0 }
+         if shape > SHAPE_NONE and shape < PLAIN { rt_room_wanted(d) }
+     }
++    if tag == T_DICT and __peek32(v + D_FROZEN) & (FROZEN | GIVES_TYPES) { rt_marks_for(d, key, v) }
+     __poke32(d + D_CLASS, shape)
+     alloc n := __peek64(d + D_USED)
+     alloc e := __peek64(d + D_ENTRIES) + n * 32
+@@ -5309,7 +5841,7 @@ proc rt_dict_add(d, key, h, tag, v) {
+     if index != 0 {
+         rt_index_put(index, __peek64(d + D_MASK), h, n + 1)
+     }
+-    return 0
++    return 1
+ }
+ 
+ # Its class notes in five bits how many entries an object needs: 4, 5, 6, 7, 8, 10,
+@@ -5406,13 +5938,13 @@ proc rt_dict_store(d, ktag, k, tag, v) {
+             }
+             alloc fresh := rt_int_to_str(k)
+             __poke64(fresh + S_HASH, h)
+-            rt_dict_add(d, fresh, h, tag, v)
++            if rt_dict_add(d, fresh, h, tag, v) == 0 { return rt_no_room_for(fresh, tag, v) }
+             rt_drop(T_STR, fresh)
+             return 0
+         }
+     }
+     alloc key := rt_to_str(ktag, k)
+-    rt_dict_put(d, key, tag, v)
++    if rt_dict_put_try(d, key, tag, v) == 0 { return rt_no_room_for(key, tag, v) }
+     rt_drop(T_STR, key)
+     return 0
+ }
+@@ -5453,15 +5985,14 @@ proc rt_dict_get(d, key) {
+ # BUILD_DICT: 2 * npairs values on the caller's stack, key before value,
+ # the first key at the highest address. Takes over all their counts.
+ proc rt_dict_build(p, npairs) {
+-    if rt_cycles_due {
+-        rt_collect()
+-    }
++    if rt_cycles_due { rt_due(p, npairs * 2) }
+     if npairs == 1 and __peek64(p + 8) == T_DICT and __peek32(__peek64(p) + D_CLASS) >= HAS_SHAPES {
+         if __peek64(p + 24) == T_STR and rt_str_eq(__peek64(p + 16), "__class__") {
+             return rt_object_new(__peek64(p + 16), __peek64(p))
+         }
+     }
+-    alloc d := rt_dict_new()
++    alloc d := rt_dict_try()
++    if d == 0 { return rt_none_for(p, npairs * 2) }
+     alloc text := 0
+     alloc kp := p + npairs * 32 - 16
+     loop kp > p and text == 0 {
+@@ -5475,7 +6006,14 @@ proc rt_dict_build(p, npairs) {
+         # can stand there twice.
+         alloc typed := __peek32(d + D_FROZEN) & TYPED
+         if typed { text := rt_object_refuses(d, key, rt_str_hash(key), __peek64(vp + 8), __peek64(vp)) }
+-        if text { rt_drop(__peek64(vp + 8), __peek64(vp)) } else { rt_dict_put(d, key, __peek64(vp + 8), __peek64(vp)) }
++        if text {
++            rt_drop(__peek64(vp + 8), __peek64(vp))
++        } elif rt_dict_put_try(d, key, __peek64(vp + 8), __peek64(vp)) == 0 {
++            rt_unwind_slots(p, (vp - p >> 4) + 1)
++            rt_drop(T_STR, key)
++            rt_drop(T_DICT, d)
++            return rt_no_memory(0)
++        }
+         rt_drop(T_STR, key)
+         if typed == 0 and __peek32(d + D_FROZEN) & TYPED { text := rt_types_refused(d) }
+         kp := kp - 32
+@@ -5501,9 +6039,7 @@ proc rt_dict_build(p, npairs) {
+ # The dict has room for what is written and an eighth more. Most get no more keys,
+ # and those that do mostly get one or two.
+ proc rt_dict_made(p, npairs, site) {
+-    if rt_cycles_due {
+-        rt_collect()
+-    }
++    if rt_cycles_due { rt_due(p, npairs * 2) }
+     alloc pattern := __peek64(site)
+     if pattern <= 1 {
+         if pattern == 0 {
+@@ -5511,9 +6047,26 @@ proc rt_dict_made(p, npairs, site) {
+             return rt_dict_build(p, npairs)
+         }
+         pattern := rt_pattern(p, npairs, site)
++        if pattern == 0 { return rt_none_for(p, npairs * 2) }
+     }
+     alloc cap := __peek64(pattern)
+-    alloc entries := rt_entries_alloc(cap)
++    alloc index := __peek64(pattern + 16)
++    alloc mask := __peek64(pattern + 8)
++    alloc d := rt_node_alloc(rt_bins + BIN_DICT, D_SIZE, T_DICT)
++    if d == 0 { return rt_none_for(p, npairs * 2) }
++    alloc entries := rt_entries_try(cap)
++    alloc own := 0
++    if index != 0 and entries != 0 {
++        own := rt_alloc_try(rt_index_size(mask))
++        if own == 0 {
++            rt_entries_free(entries, cap)
++            entries := 0
++        }
++    }
++    if entries == 0 {
++        rt_node_free(rt_bins + BIN_DICT, d)
++        return rt_none_for(p, npairs * 2)
++    }
+     alloc to := entries
+     alloc from := p + npairs * 32 - 16
+     loop from > p {
+@@ -5526,11 +6079,8 @@ proc rt_dict_made(p, npairs, site) {
+         to := to + 32
+         from := from - 32
+     }
+-    alloc index := __peek64(pattern + 16)
+-    alloc mask := __peek64(pattern + 8)
+     if index {
+         alloc size := rt_index_size(mask)
+-        alloc own := rt_alloc(size)
+         alloc i := 0
+         loop i < size {
+             __poke64(own + i, __peek64(index + i))
+@@ -5541,7 +6091,6 @@ proc rt_dict_made(p, npairs, site) {
+         }
+         index := own
+     }
+-    alloc d := rt_node_alloc(rt_bins + BIN_DICT, D_SIZE, T_DICT)
+     __poke64(d, 1)
+     __poke64(d + D_LEN, npairs)
+     __poke64(d + D_CAP, cap)
+@@ -5561,6 +6110,10 @@ proc rt_pattern(p, npairs, site) {
+     if cap > D_SCAN_MAX {
+         mask := rt_index_masks(cap)
+         index := rt_index_new(mask)
++        if index == 0 {
++            rt_free(pattern, 32)
++            return 0
++        }
+     }
+     alloc shape := npairs > PLAIN_MOST ? PLAIN + SHAPE_NONE : PLAIN
+     alloc i := 0
+@@ -5583,28 +6136,36 @@ proc rt_pattern(p, npairs, site) {
+ proc rt_object_new(key, c) {
+     alloc shapes := __peek32(c + D_CLASS)
+     alloc cap := rt_room_of(shapes)
+-    alloc e := rt_entries_alloc(cap)
++    alloc d := rt_node_alloc(rt_bins + BIN_DICT, D_SIZE, T_DICT)
++    alloc e := d ? rt_entries_try(cap) : 0
++    alloc mask := 0
++    alloc index := 0
++    if cap > D_SCAN_MAX and e != 0 {
++        mask := rt_index_masks(cap)
++        index := rt_index_new(mask)
++        if index == 0 {
++            rt_entries_free(e, cap)
++            e := 0
++        }
++    }
++    if e == 0 {
++        if d { rt_node_free(rt_bins + BIN_DICT, d) }
++        return rt_no_room_for(key, T_DICT, c)
++    }
+     __poke64(e, key)
+     __poke64(e + 8, rt_hash_class)
+     __poke64(e + 16, c)
+     __poke64(e + 24, T_DICT)
+-    alloc d := rt_node_alloc(rt_bins + BIN_DICT, D_SIZE, T_DICT)
++    if index { rt_index_put(index, mask, rt_hash_class, 1) }
+     __poke64(d, 1)
+     __poke64(d + D_LEN, 1)
+     __poke64(d + D_CAP, cap)
+     __poke64(d + D_ENTRIES, e)
+-    __poke64(d + D_INDEX, 0)
+-    __poke64(d + D_MASK, 0)
++    __poke64(d + D_INDEX, index)
++    __poke64(d + D_MASK, mask)
+     # GIVES_TYPES of the class is TYPED of the object.
+     __poke64(d + D_FROZEN, (shapes & SHAPE_MOST) << 32 | (__peek32(c + D_FROZEN) & GIVES_TYPES) >> 2)
+     __poke64(d + D_USED, 1)
+-    if cap > D_SCAN_MAX {
+-        alloc mask := rt_index_masks(cap)
+-        alloc index := rt_index_new(mask)
+-        rt_index_put(index, mask, rt_hash_class, 1)
+-        __poke64(d + D_INDEX, index)
+-        __poke64(d + D_MASK, mask)
+-    }
+     return d
+ }
+ 
+@@ -5693,9 +6254,7 @@ proc rt_values_equal(at, a, bt, b) {
+         return rt_bytes_eq(a, b)
+     }
+     # Two values that contain themselves can look the same for ever.
+-    if __rsp() < rt_stack_limit {
+-        return rt_err_stack()
+-    }
++    if __rsp() < rt_stack_limit { rt_err_stack() }
+     if at == T_LIST {
+         if a == b {
+             return 1
+@@ -5861,6 +6420,7 @@ proc rt_zero_division() {
+ # nobody else holds a, b is written at its end, and going round a loop
+ # with `x := x + [y]` or `s := s + t` does not copy all of it each time.
+ proc rt_add_onto(at, a, bt, b, slot, held) {
++    if rt_short { rt_due(0, 0) }
+     if at == T_STR or at == T_LIST and bt == T_LIST or at == T_BYTES and bt == T_BYTES and __peek64(a + L_CAP) >= 0 {
+         if slot != 0 {
+             if __peek64(slot) == a and __peek64(slot + 8) == at {
+@@ -5903,6 +6463,7 @@ proc rt_add_onto(at, a, bt, b, slot, held) {
+ # the sum takes a's place. The store must not fail then. In `xs[0] += xs` the old
+ # list a is an item of the new one, so it stays as it is.
+ proc rt_add_into(at, a, bt, b, slot, held, ct, c, kt, k) {
++    if rt_short { rt_due(0, 0) }
+     if at == T_STR or at == T_LIST or at == T_BYTES {
+         alloc place := 0
+         if ct == T_LIST {
+@@ -5933,6 +6494,7 @@ proc rt_add_into(at, a, bt, b, slot, held, ct, c, kt, k) {
+ 
+ proc rt_add(at, a, bt, b) {
+     if at == T_STR or bt == T_STR {
++        if rt_short { rt_due(0, 0) }
+         rt_tag := T_STR
+         if at == T_STR and bt == T_STR {
+             return rt_str_concat(a, b)
+@@ -6543,7 +7105,7 @@ proc rt_store_index(bt, base, it, idx, vt, v) {
+ # with a hash that does not begin as "__class__" does.
+ proc rt_store_new(bt, base, it, idx, vt, v) {
+     rt_inc(vt, v)
+-    return rt_dict_add(base, idx, __peek64(idx + S_HASH), vt, v)
++    return rt_dict_add(base, idx, __peek64(idx + S_HASH), vt, v) ? 0 : rt_no_room_for(0, vt, v)
+ }
+ 
+ # d.name := v with the entry noted, if d has that key and may be written.
+@@ -6652,6 +7214,7 @@ proc rt_slice(bt, base, st, start, et, end) {
+     if bt != T_STR and bt != T_LIST and bt != T_BYTES {
+         return rt_type_error("cannot slice this value")
+     }
++    if rt_short { rt_due(0, 0) }
+     alloc total := __peek64(base + 8)
+     alloc a := rt_slice_bound(st, start, 0, total)
+     alloc b := rt_slice_bound(et, end, total, total)
+diff --git a/src/runtime/x64/coroutines.omg b/src/runtime/x64/coroutines.omg
+index c18c883ec..9bd7bc901 100644
+--- a/src/runtime/x64/coroutines.omg
++++ b/src/runtime/x64/coroutines.omg
+@@ -84,9 +84,11 @@ alloc STACKS_AT_ONCE := 8
+ alloc STACK_COUNTED := 8192    # what each counts for in rt_big_bytes: two pages at least
+ alloc rt_stacks := 0
+ 
++# 0: there is no memory for one.
+ proc rt_stack_new() {
+     if rt_stacks == 0 {
+         alloc p := os_stacks(STACK_SIZE, STACKS_AT_ONCE)
++        if p == 0 { return 0 }
+         alloc i := STACKS_AT_ONCE
+         loop i > 0 {
+             i := i - 1
+@@ -127,10 +129,10 @@ alloc rt_c_stack := 0          # for __ffi_call: the stack to go to, or 0
+ 
+ proc rt_c_call(fn, words, floats, kind) {
+     alloc first := rt_first_at
+-    alloc limit := rt_stack_limit
++    alloc limit := rt_stack_end()
+     if first != 0 {
+         rt_c_stack := __peek64(first)
+-        rt_stack_limit := rt_co_main.limit
++        rt_stack_ends(rt_co_main.limit)
+         rt_first_at := 0
+         os_stack_is(rt_co_main, rt_co_now)
+     }
+@@ -140,7 +142,7 @@ proc rt_c_call(fn, words, floats, kind) {
+     rt_co_held := before
+     if first != 0 {
+         rt_first_at := first
+-        rt_stack_limit := limit
++        rt_stack_ends(limit)
+         os_stack_is(rt_co_now, rt_co_main)
+     }
+     return r
+@@ -158,14 +160,14 @@ proc rt_co_to(to, start) {
+     from.try_base := rt_try_base
+     from.try_top := rt_try_top
+     from.try_max := rt_try_max
+-    from.limit := rt_stack_limit
++    from.limit := rt_stack_end()
+     from.ffi_depth := rt_ffi_call_depth
+     from.ffi_err := rt_ffi_cb_err
+     rt_co_held := to.held
+     rt_try_base := to.try_base
+     rt_try_top := to.try_top
+     rt_try_max := to.try_max
+-    rt_stack_limit := to.limit
++    rt_stack_ends(to.limit)
+     rt_ffi_call_depth := to.ffi_depth
+     rt_ffi_cb_err := to.ffi_err
+     rt_co_now := to
+@@ -250,7 +252,7 @@ proc rt_co_make(wt, w, ot, o, is_task) {
+         rt_co_main := Co(rt_alloc(CO_SIZE))
+         __memset(rt_co_main, 0, CO_SIZE)
+         rt_co_main.state := CO_RUNS
+-        rt_co_main.limit := rt_stack_limit
++        rt_co_main.limit := rt_stack_end()
+         os_stack_first(rt_co_main)
+         rt_co_now := rt_co_main
+         rt_co_drop := rt_co_gone
+@@ -260,10 +262,13 @@ proc rt_co_make(wt, w, ot, o, is_task) {
+     __memset(c, 0, CO_SIZE)
+     rt_inc(wt, w)
+     rt_inc(ot, o)
+-    alloc shell := rt_closure_new(c, "", STANDING, CO_CAPS)
+-    __poke64(shell + C_CAPS, rt_cell_make(wt, w))
+-    __poke64(shell + C_CAPS + 8, rt_cell_make(ot, o))
++    # The closure last: nobody may see one without its cells, not even after an error.
++    alloc first := rt_cell_make(wt, w)
++    alloc second := rt_cell_make(ot, o)
+     c.cell := rt_cell_make(T_NONE, 0)
++    alloc shell := rt_closure_make(c, "", STANDING, CO_CAPS)
++    __poke64(shell + C_CAPS, first)
++    __poke64(shell + C_CAPS + 8, second)
+     __poke64(shell + C_CAPS + 16, c.cell)
+     c.shell := shell
+     c.is_task := is_task
+@@ -296,6 +301,11 @@ proc rt_co_run(c, tag, v, fail) {
+     if c.state == CO_NEW {
+         start := rt_co_begin
+         c.low := rt_stack_new()
++        if c.low == 0 {
++            rt_drop(tag, v)
++            if fail != 0 { rt_drop(T_STR, fail) }
++            return rt_no_memory(STACK_SIZE)
++        }
+         c.sp := c.low + STACK_SIZE - STACK_ABOVE
+         c.used := __peek64(c.low + STACK_SIZE - 16)
+         c.limit := c.low + STACK_KEPT
+diff --git a/src/runtime/x64/linux.omg b/src/runtime/x64/linux.omg
+index 488cbc2be..e1512233f 100644
+--- a/src/runtime/x64/linux.omg
++++ b/src/runtime/x64/linux.omg
+@@ -325,20 +325,26 @@ proc os_die(text) {
+ 
+ # Whole pages from the system, zero-filled. `size` is a multiple of 4096.
+ proc os_alloc(size) {
++    alloc p := os_ask(size)
++    if p == 0 { rt_out_of_memory() }
++    return p
++}
++
++# The same, or 0 when the system has not so much.
++proc os_ask(size) {
+     alloc p := os_pages(size)
+     # The program itself may have what is missing: blocks that it keeps.
+     if os_failed(p) and rt_spare_empty() { p := os_pages(size) }
+-    if os_failed(p) {
+-        rt_out_of_memory()
+-    }
+-    return p
++    return os_failed(p) ? 0 : p
+ }
+ 
++# Can a part of what os_alloc gave go back with os_free?
++alloc OS_PARTS := 1
++
+ # Whether os_alloc would get so much.
+ proc os_has_room(size) {
+-    alloc p := os_pages(size)
+-    if os_failed(p) and rt_spare_empty() { p := os_pages(size) }
+-    if os_failed(p) { return false }
++    alloc p := os_ask(size)
++    if p == 0 { return false }
+     os_free(p, size)
+     return true
+ }
+@@ -348,7 +354,7 @@ proc os_pages(size) {
+     return __syscall(SYS_MMAP, 0, size, 3, 34, -1, 0)
+ }
+ 
+-# Memory for the heap, all of which will be written to.
++# Memory for the heap, all of which will be written to, or 0.
+ #
+ # A program gets each page when it first writes there, and that is a detour through
+ # the system of about a microsecond for 4 KiB. A program that has asked for this much
+@@ -359,9 +365,8 @@ alloc LARGE_PAGE := 2097152
+ alloc LARGE_FROM := 4194304
+ 
+ proc os_heap(size) {
+-    if OS_MAC { return os_alloc(size) }
+-    alloc p := os_alloc(size)
+-    if size < LARGE_FROM { return p }
++    alloc p := os_ask(size)
++    if OS_MAC or size < LARGE_FROM or p == 0 { return p }
+     if p & (LARGE_PAGE - 1) {
+         # Newer systems put it in the right place by themselves.
+         alloc more := os_pages(size + LARGE_PAGE)
+@@ -978,9 +983,13 @@ proc os_list_dir(at, path, list) {
+         return fd
+     }
+     if OS_MAC { return mac_list_dir(fd, list) }
+-    alloc buf := rt_alloc(32768)
++    alloc buf := rt_alloc_try(32768)
++    if buf == 0 {
++        os_close(fd)
++        return 0 - NO_MEMORY
++    }
+     alloc result := 0
+-    loop true {
++    loop result == 0 {
+         alloc n := os_sys3(SYS_GETDENTS64, fd, buf, 32768)
+         if n <= 0 {
+             result := n
+@@ -992,8 +1001,9 @@ proc os_list_dir(at, path, list) {
+             alloc name := ent + 19
+             alloc dot := __peek8(name) == 46
+             alloc skip := dot and (__peek8(name + 1) == 0 or (__peek8(name + 1) == 46 and __peek8(name + 2) == 0))
+-            if skip == 0 {
+-                rt_list_push(list, T_STR, rt_str_from_c(name))
++            if skip == 0 and rt_list_took(list, rt_str_from_c(name)) == 0 {
++                result := 0 - NO_MEMORY
++                break
+             }
+             at := at + __peek16(ent + 16)
+         }
+@@ -5658,7 +5668,7 @@ proc os_stacks(size, n) {
+     # on a stack would cost 2 MiB.
+     alloc p := __syscall(SYS_MMAP, 0, size * n, 3, 34 | 16384, -1, 0)
+     if os_failed(p) and rt_spare_empty() { p := __syscall(SYS_MMAP, 0, size * n, 3, 34 | 16384, -1, 0) }
+-    if os_failed(p) { rt_out_of_memory() }
++    if os_failed(p) { return 0 }
+     if OS_MAC { return p }
+     os_sys3(SYS_MADVISE, p, size * n, 15)          # MADV_NOHUGEPAGE
+     return p
+diff --git a/src/runtime/x64/macos.omg b/src/runtime/x64/macos.omg
+index bbd28745b..ecd7c96fc 100644
+--- a/src/runtime/x64/macos.omg
++++ b/src/runtime/x64/macos.omg
+@@ -249,7 +249,10 @@ proc mac_list_dir(fd, list) {
+         alloc name := entry + 21
+         alloc dot := __peek8(name) == 46
+         alloc skip := dot and (__peek8(name + 1) == 0 or (__peek8(name + 1) == 46 and __peek8(name + 2) == 0))
+-        if skip == 0 { rt_list_push(list, T_STR, rt_str_from_c(name)) }
++        if skip == 0 and rt_list_took(list, rt_str_from_c(name)) == 0 {
++            result := 0 - NO_MEMORY
++            break
++        }
+     }
+     __ccall(__import("closedir"), dir, 0, 0, 0, 0, 0, 0)
+     return result
+@@ -875,7 +878,7 @@ proc mac_execveat(fd, path, argv, envp, flags) { return 0 - ENOSYS }
+ proc mac_profile_start(p) {
+     # Keep these with the timer. The next program resets runtime globals.
+     alloc sample := Profile(p)
+-    sample.bottom := rt_stack_limit
++    sample.bottom := rt_stack_end()
+     sample.hosted := 0
+     sample.hosted_size := 0
+     __poke64(__sym("kept"), p)
+diff --git a/src/runtime/x64/windows.omg b/src/runtime/x64/windows.omg
+index 5f0f0d135..54da20b64 100644
+--- a/src/runtime/x64/windows.omg
++++ b/src/runtime/x64/windows.omg
+@@ -231,6 +231,8 @@ proc os_room_next(size) {
+         chance := chance * -7046029254386353131
+         os_room_at := OS_ROOM + ((chance >> 37 & 134217727) << 16)
+     }
++    # The heap uses what begins at a multiple of 1 MiB (SEGMENT).
++    if size >= 1048576 { os_room_at := os_room_at + 1048575 & -1048576 }
+     alloc at := os_room_at
+     os_room_at := at + (size + 131071 & -65536)
+     if os_room_at > OS_ROOM_END {
+@@ -252,14 +254,21 @@ proc os_room(size) {
+ }
+ 
+ proc os_alloc(size) {
++    alloc p := os_ask(size)
++    if p == 0 { rt_out_of_memory() }
++    return p
++}
++
++# The same, or 0 when the system has not so much.
++proc os_ask(size) {
+     alloc p := os_room(size)
+     if p == 0 and rt_spare_empty() { p := os_room(size) }
+-    if p == 0 {
+-        rt_out_of_memory()
+-    }
+     return p
+ }
+ 
++# Can a part of what os_alloc gave go back with os_free? Windows takes only the whole.
++alloc OS_PARTS := 0
++
+ # Whether os_alloc would get so much.
+ proc os_has_room(size) {
+     alloc p := os_place(0, size)
+@@ -311,7 +320,7 @@ proc os_share(size) {
+     return p
+ }
+ 
+-proc os_heap(size) { return os_alloc(size) }
++proc os_heap(size) { return os_ask(size) }
+ 
+ proc os_regrow(p, size, more, large) { return 0 }
+ 
+@@ -1269,12 +1278,14 @@ proc os_list_dir(at, path, list) {
+         if os_exists(at, path) and os_is_dir(at, path) == 0 { e := ERROR_DIRECTORY }
+         return 0 - e
+     }
++    alloc result := 0
+     loop true {
+         alloc name := data + 44
+         alloc dot := __peek16(name) == 46
+         alloc skip := dot and (__peek16(name + 2) == 0 or (__peek16(name + 2) == 46 and __peek16(name + 4) == 0))
+-        if skip == 0 {
+-            rt_list_push(list, T_STR, os_utf8(name))
++        if skip == 0 and rt_list_took(list, os_utf8(name)) == 0 {
++            result := 0 - NO_MEMORY
++            break
+         }
+         if os_u32(__wincall2(__import("kernel32.dll!FindNextFileW"), find, data)) == 0 {
+             break
+@@ -1282,7 +1293,7 @@ proc os_list_dir(at, path, list) {
+     }
+     __wincall1(__import("kernel32.dll!FindClose"), find)
+     os_tmp_free(data)
+-    return 0
++    return result
+ }
+ 
+ # Create one directory; one that is already there is not an error.
+@@ -5088,11 +5099,14 @@ proc os_stacks(size, n) {
+     # PAGE_READWRITE and not OS_MARK: os_fork leaves them alone.
+     if p != 0 { p := __wincall4(__import("kernel32.dll!VirtualAlloc"), p, size * n, 8192, 4) }
+     if p == 0 { p := __wincall4(__import("kernel32.dll!VirtualAlloc"), 0, size * n, 8192, 4) }
+-    if p == 0 { rt_out_of_memory() }
++    if p == 0 { return 0 }
+     alloc i := 1
+     loop i <= n {
+         alloc top := p + i * size
+-        if __wincall4(__import("kernel32.dll!VirtualAlloc"), top - STACK_READY, STACK_READY, 4096, 4) == 0 { rt_out_of_memory() }
++        if __wincall4(__import("kernel32.dll!VirtualAlloc"), top - STACK_READY, STACK_READY, 4096, 4) == 0 {
++            os_free(p, size * n)
++            return 0
++        }
+         # PAGE_READWRITE | PAGE_GUARD
+         __wincall4(__import("kernel32.dll!VirtualAlloc"), top - STACK_READY - 4096, 4096, 4096, 260)
+         i := i + 1
+diff --git a/tests/memory/checked.omg b/tests/memory/checked.omg
+index b6f4af0ed..8d673ce00 100644
+--- a/tests/memory/checked.omg
++++ b/tests/memory/checked.omg
+@@ -126,9 +126,20 @@ proc ck_wait(at, what, size) {
+ # --- Blocks --------------------------------------------------------------
+ 
+ proc rt_alloc(size) {
+-    if size >= BIG_BLOCK { return plain_rt_alloc(size) }
++    alloc p := rt_alloc_try(size)
++    return p ? p : rt_no_memory(size)
++}
++
++proc rt_alloc_try(size) {
++    if size >= BIG_BLOCK { return plain_rt_alloc_try(size) }
++    if rf_ask(size) {
++        if rf_large { return 0 }
++        rf_short()
++    }
+     alloc real := rt_block_size(size)
+-    alloc p := plain_rt_alloc(real + CK_ROOM) + CK_FRONT
++    alloc p := plain_rt_alloc_try(real + CK_ROOM)
++    if p == 0 { return 0 }
++    p := p + CK_FRONT
+     __poke64(p - 48, 0)
+     __poke64(p - 40, ck_newest)
+     if ck_newest != 0 { __poke64(ck_newest - 48, p) }
+@@ -175,10 +186,88 @@ proc rt_bytes_alloc(cap) {
+     return b
+ }
+ 
++# --- Memory that is refused ----------------------------------------------
++
++# time_set(n) lets the n-th request from then on be answered as if the system had no more
++# memory, and returns how many there were since the last time. With n < 0 only requests
++# for more than 1024 bytes count, and not even the segment is left that is kept for this.
++# OMG_REFUSE=n in the environment does that at the start (tests/memory/refused.omg).
++alloc rf_left := 0             # so many until then, or 0
++alloc rf_asked := 0
++alloc rf_large := 0            # 1: n < 0
++alloc rf_now := 0              # 1: one was refused, and the error did not come yet
++
++proc rf_ask(size) {
++    if rf_large and size <= 1024 { return 0 }
++    rf_asked := rf_asked + 1
++    if rf_left == 0 { return 0 }
++    rf_left := rf_left - 1
++    return rf_left == 0
++}
++
++proc rf_short() {
++    rf_now := 1
++    rt_untidy := 1
++    return rt_now_short()
++}
++
++proc rf_set(n) {
++    alloc asked := rf_asked
++    rf_asked := 0
++    rf_now := 0
++    rf_large := n < 0
++    rf_left := n < 0 ? 0 - n : n
++    return asked
++}
++
++proc rt_big_try(size, bytes) {
++    if rf_ask(size) { return 0 }
++    return plain_rt_big_try(size, bytes)
++}
++
++# A page more behind each large block than was asked for, so that they may begin at a
++# smaller size in a test than an index with the numbers of 16 bits has (rt_index_put).
++proc os_heap(size) { return plain_os_heap(size + 4096) }
++
++proc os_ask(size) { return plain_os_ask(size + 4096) }
++
++proc rt_still_short() {
++    alloc still := plain_rt_still_short()
++    if rf_now == 0 { return still }
++    rf_now := 0
++    return 1
++}
++
++proc rt_half_gone() { return rf_now == 0 and plain_rt_half_gone() }
++
++proc bi_time_set(t, n) {
++    rt_tag := T_INT
++    return rf_set(n)
++}
++
++proc rt_start() {
++    plain_rt_start()
++    alloc text := bi_env_get(T_STR, "OMG_REFUSE")
++    if rt_tag == T_STR {
++        alloc n := 0
++        alloc i := __peek8(text + S_DATA) == 45
++        loop i < __peek64(text + S_BYTES) {
++            n := n * 10 + __peek8(text + S_DATA + i) - 48
++            i := i + 1
++        }
++        n := __peek8(text + S_DATA) == 45 ? 0 - n : n
++        rt_drop(T_STR, text)
++        rf_set(n)
++    }
++    return 0
++}
++
+ # --- Lists, dicts, closures and cells ------------------------------------
+ 
+ proc rt_node_alloc(bin, size, tag) {
++    if rf_ask(0) { rf_short() }
+     alloc v := plain_rt_node_alloc(bin, size, tag)
++    if v == 0 { return 0 }
+     ck_fill(v, ck_node_size(bin), CK_NEW)
+     return v
+ }
+diff --git a/tests/memory/often.awk b/tests/memory/often.awk
+index 476f2902d..289b673be 100644
+--- a/tests/memory/often.awk
++++ b/tests/memory/often.awk
+@@ -4,11 +4,12 @@
+ BEGIN { if (!every) every = 7 }
+ # At every seventh chance (or -v every=N) something is done: a search of the young, the
+ # first step of one of all, or the next step, mostly with 1 to 60 units.
+-/^    if rt_cycles_due \{$/ {
++/^    if rt_cycles_due (and rt_short == 0 )?\{ rt_due\(.*\) \}$/ {
+     print "    rt_chances := rt_chances + 1"
+-    print "    if rt_chances % " every " == 0 {"
+-    print "        rt_cycles_due := rt_chances // " every " % 4 == 0 ? DUE_YOUNG : DUE_ALL"
++    print "    if rt_chances % " every " == 0 " (/rt_short/ ? "and rt_short == 0" : "or rt_short") " {"
++    print "        rt_cycles_due := rt_cycles_due | (rt_chances // " every " % 4 == 0 ? DUE_YOUNG : DUE_ALL)"
+     print "        rt_step_wait := 0"
++    sub(/^.*\{ /, "        "); sub(/ \}$/, ""); print; print "    }"
+     n++; next
+ }
+ /^    if units < STEP_UNITS \{ return STEP_UNITS \}$/ { print "    if units < STEP_UNITS { return rt_chances % 5 == 0 ? 3000 : rt_chances * 7919 % 60 + 1 }"; n++; next }
+diff --git a/tests/memory/refused.omg b/tests/memory/refused.omg
+new file mode 100644
+index 000000000..2d2b9943e
+--- /dev/null
++++ b/tests/memory/refused.omg
+@@ -0,0 +1,221 @@
++;;;omg
++# Every single request for memory of these pieces of work is refused once, and each time
++# SystemError.Limit has to come, or the right result, and the work has to succeed right
++# afterwards. Only for the runtime of checked.omg, where time_set(n) refuses the n-th
++# request and says how many there were: it also finds what is lost or freed twice.
++#
++#   refused              all of them; one line at the end, and one for each mistake
++#   refused NAME         only the pieces of work whose name contains that
++#   refused NAME N       and of these only the N-th request
++import "std/str.omg" as str
++import "std/list.omg" as list
++import "std/dict.omg" as dict
++import "std/json.omg" as json
++import "std/regex.omg" as regex
++import "std/csv.omg" as csv
++import "std/toml.omg" as toml
++import "std/path.omg" as path
++
++class Point {
++    proc init(x, y) { self.x := x self.y := y }
++    proc plus(other) { return Point(self.x + other.x, self.y + other.y) }
++    proc to_text() { return f"({self.x}, {self.y})" }
++}
++
++class Named extends Point {
++    proc init(x, y, name) { super.init(x, y) self.name := name + "!" }
++    proc longer() { return proc(n) { return self.name + n } }
++}
++
++proc many(n) {
++    alloc out := []
++    alloc i := 0
++    loop i < n { append(out, i * 3) i := i + 1 }
++    return out
++}
++
++proc counter() {
++    alloc n := 0
++    alloc seen := []
++    return proc(by) { n := n + by append(seen, "n" + n) return seen }
++}
++
++proc deep(n) { return n == 0 ? [] : [deep(n - 1), "level " + n] }
++
++proc ring(n) {
++    alloc first := {name: "first"}
++    alloc last := first
++    for i in 0..n { last := {before: last, name: "node " + i} }
++    first.before := last
++    return [last.name, last.before.name]
++}
++
++proc do_with(f, what) {
++    defer file_close(f)
++    return what(f)
++}
++
++proc careful(what) {
++    alloc said := []
++    try {
++        append(said, "begin")
++        try { what(said) } finally { append(said, "end") }
++    } except e: ValueError {
++        append(said, "caught " + e)
++    }
++    return said
++}
++
++alloc LONG := str.repeat("some words, and more of them. ", 200)
++alloc TABLE := {}
++for i in 0..40 { TABLE["key " + i] := [i, "value " + i] }
++alloc FILE := "refused.tmp"
++
++alloc WORK := {
++    "a list": proc() { return [1, "a" + 2, [3.5, true], none] },
++    "a list that grows": proc() { return many(300) },
++    "a list of lists": proc() { return [[i, [i * 2]] for i in 0..20] },
++    "deep lists": proc() { return deep(30) },
++    "a dict": proc() { return {a: 1, "b": [2], c: {d: "e" + 4}} },
++    "a dict that grows": proc() { alloc d := {} for i in 0..100 { d["k" + i] := "v" + i } return d },
++    "a dict with numbers": proc() { alloc d := {} for i in 0..60 { d[i * 7] := [i] } return d },
++    "a dict that shrinks": proc() {
++        alloc d := dict.copy(TABLE)
++        for i in 0..35 { dict_delete(d, "key " + i) }
++        d["new"] := 1
++        return d
++    },
++    "sums in a dict": proc() {
++        alloc d := {}
++        for w in str.words("a b a c b a d e f g h a b") { d[w] := (d[w] ?? "") + w }
++        return d
++    },
++    "a closure": proc() { alloc c := counter() c(1) c(2) return c(4) },
++    "many closures": proc() { alloc all := [proc() { return i * 2 } for i in 0..30] return [f() for f in all] },
++    "an object": proc() { alloc p := Point(1, 2).plus(Point(3, 4)) return p.to_text() },
++    "a class with one above": proc() { alloc n := Named(1, 2, "name") return [n.longer()("?"), n.plus(Point(1, 1)).to_text()] },
++    "texts that grow": proc() { alloc s := "" for i in 0..200 { s := s + "part " + i + "," } return s },
++    "a text that doubles": proc() { alloc s := "ab" for i in 0..12 { s := s + s } return length(s) },
++    "a text with values": proc() { return f"{1 + 1} {[1, 2.5]} {{a: 'x'}} {LONG[0:100]} {none}" },
++    "parts of texts": proc() { return [LONG[i * 7:i * 9 + 3] for i in 0..40] },
++    "a text with other letters": proc() { alloc s := "" for i in 0..60 { s := s + chr(228 + i * 30) } return [s[10], s[20:30], length(s)] },
++    "lists that are joined": proc() { return many(200) + many(100) + ["x"] },
++    "a part of a list": proc() { return many(200)[10:150] },
++    "a list in a list": proc() { return [*many(20), *many(30)] },
++    "list_repeat": proc() { return length(list_repeat([1], 500)) },
++    "list_join": proc() { return list_join(["x" + i for i in 0..200], ", ") },
++    "dict_keys": proc() { return dict_keys(TABLE) },
++    "freeze": proc() { return freeze({a: [1], b: 2}) },
++    "bytes": proc() { alloc b := bytes_repeat(1, 300) for i in 0..200 { append(b, i) } return b + to_bytes([1, 2]) },
++    "bytes and texts": proc() { return bytes_to_string(string_bytes(LONG)) },
++    "values as bytes": proc() { return bytes_to_value(value_to_bytes([1, "two", {three: [4.5, none]}, many(50)])) },
++    "numbers as texts": proc() { return ["" + 1.1 * 3, "" + 2 ** 40, hex(255), binary(5), float("1.25e10"), int("77")] },
++    "an error with a value": proc() { try { return {a: 1}["b" + 1] } except e { return e } },
++    "an error of a number": proc() { try { return int("x" + 1) } except e { return e } },
++    "an error that goes up": proc() {
++        return careful(proc(said) { append(said, "in") raise("ValueError", "wrong " + length(said)) })
++    },
++    "an error in finally": proc() {
++        try { try { raise("one " + 1) } finally { raise("two " + 2) } } except e { return e }
++    },
++    "defer": proc() {
++        alloc said := []
++        proc inside() { defer append(said, "last " + 1) append(said, "first " + 1) return length(said) }
++        inside()
++        return said
++    },
++    "a coroutine": proc() {
++        alloc c := co_make(proc() { for i in 0..20 { co_rest([i, "n" + i]) } return "over" })
++        alloc out := []
++        loop co_run(c) { append(out, co_value(c)) }
++        return out + [co_value(c)]
++    },
++    "a coroutine that is left": proc() {
++        alloc c := co_make(proc() { alloc kept := many(10) for i in 0..20 { co_rest("text " + kept[i % 10]) } })
++        return [co_run(c), co_value(c), co_run(c), co_value(c)]
++    },
++    "values that hold each other": proc() { return ring(30) },
++    "match": proc() { alloc out := [] for x in [1, "a", 2.5] { match x { case 1 { append(out, "one") } case "a" { append(out, "a") } else { append(out, "other") } } } return out },
++    "split and join": proc() { return str.join(str.split(LONG, ","), ";") },
++    "replace": proc() { return str.replace(LONG, "words", "letters") },
++    "case of letters": proc() { return str.upper(LONG[0:300]) + str.lower("ABC") },
++    "map, filter, reduce": proc() { return list.reduce(list.filter(list.map(many(50), proc(x) { return x + 1 }), proc(x) { return x % 2 == 0 }), 0, proc(a, b) { return a + b }) },
++    "sort": proc() { return list.sort([(i * 37) % 101 for i in 0..100]) },
++    "sort texts": proc() { return list.sort(["t" + (i * 37) % 101 for i in 0..60]) },
++    "unique": proc() { return list.unique([i % 7 for i in 0..60]) },
++    "dicts of the library": proc() { return dict.merge(TABLE, dict.map_values({a: 1, b: 2}, proc(x) { return [x] })) },
++    "json": proc() { return json.parse(json.stringify({a: [1, 2.5, none, true], b: {c: "text \"x\" \n"}, d: many(20)})) },
++    "json, laid out": proc() { return json.pretty({a: [1, {b: 2}], c: "d"}) },
++    "json that is wrong": proc() { try { return json.parse("[1, 2, {\"a\": }]") } except e { return e } },
++    "patterns": proc() { return [regex.find_all("[a-z]+", LONG[0:200]), regex.replace_all("w(or)ds", LONG[0:200], "x")] },
++    "csv": proc() { return csv.parse(csv.stringify([["a", "b,c"], ["1", "say \"x\""]])) },
++    "toml": proc() { return toml.parse("a = 1\n[b]\nc = [1, 2]\nd = \"text\"\n") },
++    "paths": proc() { return [path.normalize("/a/b/../c/./d"), path.join("a", "b"), path.stem("x/y.txt")] },
++    "a file": proc() {
++        do_with(file_open(FILE, "w"), proc(f) { for i in 0..20 { file_write(f, "line " + i + "\n") } })
++        return do_with(file_open(FILE, "r"), proc(f) { return [file_read(f), length(read_file(FILE)), file_info(FILE)["size"]] })
++    },
++    "a folder": proc() { return length(read_dir(".")) > 0 },
++    "a program": proc() { return subprocess(["/bin/echo", "said", "x" + 1]) },
++    "the environment": proc() { return [env_get("NOT_THERE"), type_of(env_get("PATH"))] },
++    "sockets": proc() { alloc p := tcp_pair() defer { tcp_close(p[0]) tcp_close(p[1]) } tcp_write(p[0], "hello " + 1) return tcp_read(p[1], 100) }
++}
++
++alloc only := length(args) > 1 ? args[1] : ""
++alloc one := length(args) > 2 ? int(args[2]) : 0
++alloc wrong := 0
++alloc refused := 0
++alloc errors := 0
++
++proc shown(v) { return f"{[v]}" }
++
++proc try_one(name, work, n, right) {
++    alloc got := none
++    alloc failed := false
++    time_set(n)
++    try { got := work() } except e { failed := true got := e }
++    time_set(0)
++    refused := refused + 1
++    if failed {
++        errors := errors + 1
++        if not str.starts_with(got, "SystemError.Limit") {
++            emit f"{name}, {n}: {got}"
++            wrong := wrong + 1
++        }
++    } elif shown(got) != right and not str.contains(shown(got), "SystemError") {
++        emit f"{name}, {n}: {shown(got)[0:200]}"
++        wrong := wrong + 1
++    }
++    got := none
++    alloc again := none
++    try { again := shown(work()) } except e { again := e }
++    if again != right {
++        emit f"{name}, after {n}: {again[0:200]}"
++        wrong := wrong + 1
++    }
++}
++
++for name in dict_keys(WORK) {
++    if not str.contains(name, only) { continue }
++    alloc work := WORK[name]
++    alloc right := shown(work())
++    if shown(work()) != right { emit f"{name}: not the same each time" }
++    if one != 0 {
++        try_one(name, work, one, right)
++        continue
++    }
++    # Requests of any size, and then only the large ones, for which nothing is kept aside.
++    time_set(0)
++    work()
++    alloc small := time_set(0 - 1000000000)
++    work()
++    alloc large := time_set(0)
++    alloc step := 1 + small // 400
++    alloc n := 1
++    loop n <= small { try_one(name, work, n, right) n := n + step }
++    n := 1
++    loop n <= large and n <= 300 { try_one(name, work, 0 - n, right) n := n + 1 }
++}
++if file_exists(FILE) { file_remove(FILE) }
++emit f"{length(WORK)} pieces of work, {wrong} mistakes"
++if length(args) > 1 { emit f"{refused} requests refused, {errors} errors" }
+diff --git a/tests/memory/refused/README.md b/tests/memory/refused/README.md
+new file mode 100644
+index 000000000..41611627c
+--- /dev/null
++++ b/tests/memory/refused/README.md
+@@ -0,0 +1,15 @@
++# Half finished: helpers of ADR 129
++
++Used by hand while memory that runs out became an error that can be caught.
++They hold the paths of one machine (`/home/user/mem` for the repository,
++`/tmp/w` for these files and what they make) and belong into
++`tests/memory.sh` in a proper form. Then this folder goes.
++
++- `ck.sh DIR [BIG]` makes a toolchain whose programs check their memory.
++  `fast.sh` makes two, one with large blocks from 4,096 bytes on.
++- `rfb.sh` builds `tests/memory/refused.omg` with both and runs each piece of
++  work of `works.txt` on its own (`rfeach.sh`). It prints only what went wrong.
++- `rfall.sh OUT N...` runs the language's tests with request number N refused
++  (`rf1.sh`, `OMG_REFUSE=N`). N below 0 counts only requests over 1,024 bytes.
++- `limit.sh` runs `limit.omg`, which really uses up its memory, in memory, on
++  the interpreter and built: exit code 0 and 24 caught errors each time.
+diff --git a/tests/memory/refused/ck.sh b/tests/memory/refused/ck.sh
+new file mode 100644
+index 000000000..0655f8681
+--- /dev/null
++++ b/tests/memory/refused/ck.sh
+@@ -0,0 +1,3 @@
++# ck.sh DIR [BIG]: a toolchain with the checked runtime of /home/user/mem
++rm -rf $1; mkdir -p $1; cd /home/user/mem; cp bin/omg $1/; cp -r bin/x64 bin/std $1/; bash tests/memory/apply.sh $1/x64
++[ -z "$2" ] || sed -i "s/^alloc BIG_BLOCK := 262144/alloc BIG_BLOCK := $2/" $1/x64/core.omg
+diff --git a/tests/memory/refused/fast.sh b/tests/memory/refused/fast.sh
+new file mode 100644
+index 000000000..4a2899dbc
+--- /dev/null
++++ b/tests/memory/refused/fast.sh
+@@ -0,0 +1,2 @@
++# the runtime of /home/user/mem in bin/x64 without building omg again (for programs that are built)
++cd /home/user/mem; cp src/runtime/x64/*.omg bin/x64/; bash /tmp/w/ck.sh /tmp/w/ck; bash /tmp/w/ck.sh /tmp/w/ckb 4096
+diff --git a/tests/memory/refused/limit.omg b/tests/memory/refused/limit.omg
+new file mode 100644
+index 000000000..79513e602
+--- /dev/null
++++ b/tests/memory/refused/limit.omg
+@@ -0,0 +1,21 @@
++;;;omg
++process_limit("memory", 400000000, 400000000)
++proc take(what) {
++    alloc kept := []
++    if what == 0 { loop true { append(kept, bytes_repeat(7, 1000000)) } }
++    if what == 1 { loop true { append(kept, [1, 2, 3]) } }
++    if what == 2 { alloc s := "x" loop true { s := s + s } }
++    if what == 3 { alloc d := {} alloc i := 0 loop true { d["key" + i] := "value " + i  i := i + 1 } }
++    if what == 4 { alloc x := none loop true { x := [x] } }
++    if what == 5 { alloc x := none loop true { x := {a: x, b: 2} } }
++    if what == 6 { alloc x := none loop true { alloc y := [1] append(y, y) } }
++    if what == 7 { alloc i := 0 loop true { append(kept, "text number " + i) i := i + 1 } }
++    if what == 8 { alloc i := 0 loop true { append(kept, proc() { return i }) } }
++    return length(kept)
++}
++for round in 0..3 {
++    for w in 0..9 {
++        if w == 6 { continue }
++        try { take(w) } except e { emit f"{round} {w} {e}" }
++    }
++}
+diff --git a/tests/memory/refused/limit.sh b/tests/memory/refused/limit.sh
+new file mode 100644
+index 000000000..9e8ace405
+--- /dev/null
++++ b/tests/memory/refused/limit.sh
+@@ -0,0 +1,4 @@
++cd /home/user/mem; F=${1:-/tmp/w/m1.omg}
++bin/omg --build $F /tmp/w/tb >/dev/null; ulimit -c 0
++(timeout 60 bin/omg $F > /tmp/w/o1 2>&1; echo "rc $?" >> /tmp/w/o1) & (timeout 60 bin/omg --vm $F > /tmp/w/o2 2>&1; echo "rc $?" >> /tmp/w/o2) & (timeout 60 /tmp/w/tb > /tmp/w/o3 2>&1; echo "rc $?" >> /tmp/w/o3) & wait
++for i in 1 2 3; do echo "== $i"; cut -c1-100 /tmp/w/o$i | awk 'NR<=0||/rc|Trace|File|out of/'; grep -c Limit /tmp/w/o$i; done
+diff --git a/tests/memory/refused/rf1.sh b/tests/memory/refused/rf1.sh
+new file mode 100644
+index 000000000..fa5fece99
+--- /dev/null
++++ b/tests/memory/refused/rf1.sh
+@@ -0,0 +1,10 @@
++# rf1.sh TOOLCHAIN FILE N...: one program of the corpus with requests refused
++T=$1; f=$2; shift 2; name=$(basename $f .omg); d=/tmp/w/rfo/$(basename $T)/$name; rm -rf $d; mkdir -p $d
++$T/omg --build $f $d/built >/dev/null 2>&1 || { echo "$name: not built"; exit; }
++cd /tmp/w/rfplace
++for n in "$@"; do
++  OMG_REFUSE=$n timeout 20 $d/built > $d/out 2>&1 </dev/null; r=$?
++  if [ $n -lt 0 ]; then sed -i '/^memory: nobody holds/d' $d/out; fi
++  if grep -aq '^memory: ' $d/out || [ $r -gt 128 ] || [ $r = 124 ] || grep -aq "out of memory" $d/out; then echo "$name $n rc $r: $(grep -a -B1 '^memory: \|^out of memory' $d/out | head -c 200 | tr '\n' ' ')"; fi
++done
++rm -f $d/built
+diff --git a/tests/memory/refused/rfall.sh b/tests/memory/refused/rfall.sh
+new file mode 100644
+index 000000000..38a2abe75
+--- /dev/null
++++ b/tests/memory/refused/rfall.sh
+@@ -0,0 +1,3 @@
++# rfall.sh OUT N...: the corpus on both checked toolchains
++out=$1; shift; cd /home/user/mem
++{ ls tests/conformance/*.omg | grep -v deep_values | sed 's/$/ ck/'; ls tests/conformance/*.omg | grep -v deep_values | sed 's/$/ ckb/'; } | xargs -P 4 -L1 sh -c 'bash /tmp/w/rf1.sh /tmp/w/$1 /home/user/mem/$0 '"$*" > $out 2>&1
+diff --git a/tests/memory/refused/rfb.sh b/tests/memory/refused/rfb.sh
+new file mode 100644
+index 000000000..770346b5f
+--- /dev/null
++++ b/tests/memory/refused/rfb.sh
+@@ -0,0 +1,3 @@
++bash /tmp/w/fast.sh; cd /home/user/mem
++/tmp/w/ck/omg --build tests/memory/refused.omg /tmp/w/refused 2>&1 | grep -v ^built; /tmp/w/ckb/omg --build tests/memory/refused.omg /tmp/w/refusedb 2>&1 | grep -v ^built
++bash /tmp/w/rfeach.sh /tmp/w/refused; echo "---- large blocks from 4096"; bash /tmp/w/rfeach.sh /tmp/w/refusedb
+diff --git a/tests/memory/refused/rfeach.sh b/tests/memory/refused/rfeach.sh
+new file mode 100644
+index 000000000..5f6ab5eda
+--- /dev/null
++++ b/tests/memory/refused/rfeach.sh
+@@ -0,0 +1,4 @@
++# rfeach.sh PROGRAM: each piece of work on its own, four at a time; what is not well
++mkdir -p /tmp/w/rfx; cd /tmp/w/rfx; P=$1; T=$(basename $P)
++export P T
++tr '\n' '\0' < /tmp/w/works.txt | xargs -0 -P 4 -I{} sh -c 'd="/tmp/w/rfx/$T-$(echo "{}" | tr " ,." "___")"; mkdir -p "$d"; cd "$d"; timeout 100 $P "{}" > out 2>&1; r=$?; if [ $r != 0 ] || ! grep -q " 0 mistakes" out; then echo "== {}: rc $r"; grep -av "pieces of work\|requests refused" out | cut -c1-200 | head -4; fi'
+diff --git a/tests/memory/refused/works.txt b/tests/memory/refused/works.txt
+new file mode 100644
+index 000000000..5208121c4
+--- /dev/null
++++ b/tests/memory/refused/works.txt
+@@ -0,0 +1,58 @@
++a list
++a list that grows
++a list of lists
++deep lists
++a dict
++a dict that grows
++a dict with numbers
++a dict that shrinks
++sums in a dict
++a closure
++many closures
++an object
++a class with one above
++texts that grow
++a text that doubles
++a text with values
++parts of texts
++a text with other letters
++lists that are joined
++a part of a list
++a list in a list
++list_repeat
++list_join
++dict_keys
++freeze
++bytes
++bytes and texts
++values as bytes
++numbers as texts
++an error with a value
++an error of a number
++an error that goes up
++an error in finally
++defer
++a coroutine
++a coroutine that is left
++values that hold each other
++match
++split and join
++replace
++case of letters
++map, filter, reduce
++sort
++sort texts
++unique
++dicts of the library
++json
++json, laid out
++json that is wrong
++patterns
++csv
++toml
++paths
++a file
++a folder
++a program
++the environment
++sockets
+-- 
+2.43.0
+
