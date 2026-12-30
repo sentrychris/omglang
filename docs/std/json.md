@@ -50,7 +50,8 @@ json.stringify({at: Point(3, 4)})          # "{\"at\":[3,4]}"
 ```
 
 Of a name that is twice in an object the last one counts. A number with more digits than an
-Int has becomes a Float, and one that is too large for that infinity.
+Int has becomes a Float, and one that is too large for that, such as `1e999`, is a `ValueError`:
+it would be infinity, which nobody could write again.
 
 | | |
 | --- | --- |
