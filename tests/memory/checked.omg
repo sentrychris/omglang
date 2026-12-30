@@ -193,34 +193,69 @@ proc rt_node_free(bin, v) {
 
 # --- Searches ------------------------------------------------------------
 
-# Takes away the counts that the nodes of all pages have from each other.
-proc ck_uncount() {
-    rt_whole := 1
-    rt_uncount_all()
-    if rt_miscounted { ck_say("the count of a value is smaller than the number of those that hold it", 0) }
+# Adds `by` to the counts of all that the nodes of all pages hold.
+proc ck_recount(by) {
+    alloc k := 0
+    loop k < PAGE_LISTS {
+        alloc page := rt_page_list(k)
+        loop page != 0 {
+            alloc v := page + PAGE_NODES
+            loop v < __peek64(page + PAGE_END) {
+                if __peek64(v + NODE_FREE) != -1 { ck_recount_node(__peek32(page + PAGE_TAG), v, by) }
+                v := v + __peek64(page + PAGE_STEP)
+            }
+            page := __peek64(page)
+        }
+        k := k + 1
+    }
     return 0
 }
 
-# After each search the counts are right for all nodes, whether it went over them
-# or not, and what they hold is there.
+proc ck_recount_node(tag, v, by) {
+    rt_held(tag, v)
+    loop rt_held_at < rt_held_end {
+        alloc t := rt_held_step == 8 ? T_CELL : __peek64(rt_held_at + 8)
+        alloc o := __peek64(rt_held_at)
+        if t >= T_LIST and t <= T_CELL and o != 0 {
+            __poke64(o, __peek64(o) + by)
+            if __peek64(o) < 0 { ck_say("the count of a value is smaller than the number of those that hold it", o) }
+        }
+        rt_held_at := rt_held_at + rt_held_step
+    }
+    return 0
+}
+
+# The counts are right for all nodes after a search, whether it went over them or not,
+# and what they hold is there. After most steps of a long search this is left out, or it
+# would take longer than all the rest.
 proc rt_collect() {
+    alloc waits := rt_step_wait
     plain_rt_collect()
+    if waits > 0 { return 0 }
     ck_searches := ck_searches + 1
-    ck_uncount()
-    rt_count_all()
+    if rt_step_kind != STEP_NONE and ck_searches & 63 != 0 { return 0 }
+    ck_recount(-1)
+    ck_recount(1)
     ck_holders(0)
     return 0
 }
 
-# A page can only become another when none of its nodes waits any more. So that
-# they do wait mostly, this is done after every fourth search only.
-proc rt_page_may_go() {
-    return ck_searches & 3 == 3
+# Is one of its nodes still among those that wait? Then it is in no bin.
+proc ck_waits(page) {
+    alloc v := page + PAGE_NODES
+    loop v < __peek64(page + PAGE_END) {
+        if __peek64(v + NODE_FREE) == -1 and __peek64(v + NODE_BEFORE) == CK_FREED { return 1 }
+        v := v + __peek64(page + PAGE_STEP)
+    }
+    return 0
 }
 
-proc rt_pages_emptied(first) {
-    loop ck_count > 0 { ck_next() }
-    return plain_rt_pages_emptied(first)
+proc rt_page_may_go(page) {
+    return ck_waits(page) == 0
+}
+
+proc rt_page_is_full(page, room) {
+    return ck_waits(page) or plain_rt_page_is_full(page, room)
 }
 
 # --- Counts --------------------------------------------------------------
@@ -265,15 +300,19 @@ proc ck_less(tag, v) {
 # Goes over all that lists, dicts, closures and cells hold. `less` = 0: is it
 # still there? 1: takes the counts away that they have on texts and bytes.
 proc ck_holders(less) {
-    alloc page := rt_pages
-    loop page != 0 {
-        alloc tag := __peek32(page + PAGE_TAG)
-        alloc v := page + PAGE_NODES
-        loop v < __peek64(page + PAGE_END) {
-            if __peek64(v + NODE_FREE) != -1 { ck_holder(tag, v, less) }
-            v := v + __peek64(page + PAGE_STEP)
+    alloc k := 0
+    loop k < PAGE_LISTS {
+        alloc page := rt_page_list(k)
+        loop page != 0 {
+            alloc tag := __peek32(page + PAGE_TAG)
+            alloc v := page + PAGE_NODES
+            loop v < __peek64(page + PAGE_END) {
+                if __peek64(v + NODE_FREE) != -1 { ck_holder(tag, v, less) }
+                v := v + __peek64(page + PAGE_STEP)
+            }
+            page := __peek64(page)
         }
-        page := __peek64(page)
+        k := k + 1
     }
     return 0
 }
@@ -354,16 +393,20 @@ proc ck_leaks() {
     }
     ck_kept()
     ck_holders(1)
-    alloc page := rt_pages
-    loop page != 0 {
-        alloc v := page + PAGE_NODES
-        loop v < __peek64(page + PAGE_END) {
-            if __peek64(v + NODE_FREE) != -1 and __peek64(v) < FOREVER and (__peek64(v) & (LEAF - 1)) != 0 {
-                ck_left(__peek32(page + PAGE_TAG), v)
+    k := 0
+    loop k < PAGE_LISTS {
+        alloc page := rt_page_list(k)
+        loop page != 0 {
+            alloc v := page + PAGE_NODES
+            loop v < __peek64(page + PAGE_END) {
+                if __peek64(v + NODE_FREE) != -1 and __peek64(v) < FOREVER and __peek64(v) != 0 {
+                    ck_left(__peek32(page + PAGE_TAG), v)
+                }
+                v := v + __peek64(page + PAGE_STEP)
             }
-            v := v + __peek64(page + PAGE_STEP)
+            page := __peek64(page)
         }
-        page := __peek64(page)
+        k := k + 1
     }
     alloc p := ck_newest
     loop p != 0 {
@@ -379,7 +422,15 @@ proc ck_leaks() {
 # What the stacks of all coroutines hold that have not ended, but for the one that runs.
 proc ck_standing() {
     if rt_co_now != rt_co_main { rt_unwind_frames(__peek64(rt_co_main.sp + 8), 0, -1) }
-    alloc page := rt_pages
+    alloc k := 0
+    loop k < PAGE_LISTS {
+        ck_standing_in(rt_page_list(k))
+        k := k + 1
+    }
+    return 0
+}
+
+proc ck_standing_in(page) {
     loop page != 0 {
         alloc v := page + PAGE_NODES
         loop __peek32(page + PAGE_TAG) == T_CLOSURE and v < __peek64(page + PAGE_END) {
@@ -407,9 +458,11 @@ proc os_exit(code) {
         # The variables of all procs that have not ended, and of the top level.
         rt_unwind_frames(__rbp(), 0, -1)
         if rt_co_main != 0 { ck_standing() }
+        # A search that has begun has nodes of its own in its hands.
+        loop rt_step_kind != STEP_NONE { rt_search_step(1000000) }
         ck_holders(0)
         loop ck_count > 0 { ck_next() }
-        ck_uncount()
+        ck_recount(-1)
         if ck_cut == 0 { ck_leaks() }
     }
     return plain_os_exit(code)

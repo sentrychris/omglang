@@ -1,6 +1,8 @@
 # 18. Values that hold each other are looked for now and then
 
-2026-12-25. Accepted.
+2026-12-25. Accepted. Since [110](0110-the-search-goes-in-small-steps.md) the search of everything
+goes in small steps, and C has the search of the young too: what this page says about how
+long a program stands still is history.
 
 ## Context
 

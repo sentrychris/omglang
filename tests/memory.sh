@@ -89,6 +89,39 @@ assert_eq "and values that hold each other, changed at random" "[208510, 759, 34
 "$MEM_W/right/$MEM_EXE" --build tests/regression/random_objects.omg "$MEM_W/one/objects" >/dev/null 2>&1
 assert_eq "and objects and classes" "[47919, 1014, 60]" "$("$MEM_W/one/objects" 5 100000 2>&1 | tr -d '\r')"
 
+# A search for values that hold each other goes on in small steps while the program runs.
+# Here one is done at each single place where it may be, and all values are looked at
+# after it (memory/often.awk).
+section "With a step of a search at every place where one can be"
+mem_often() {
+    mkdir -p "$1"
+    cp "$OMG_NATIVE" "$1/$MEM_EXE"
+    cp -r "${OMG_NATIVE%/*}/x64" "${OMG_NATIVE%/*}/std" "$1/"
+    awk -v every=1 -f tests/memory/often.awk "${OMG_NATIVE%/*}/x64/core.omg" > "$1/x64/core.omg" || return 1
+    bash tests/memory/apply.sh "$1/x64"
+}
+mem_often "$MEM_W/often"
+assert_eq "the runtime has the places that this looks for" 0 $?
+# mem_webs FILE SEED STEPS: what it prints there.
+mem_webs() {
+    [ -x "$MEM_W/one/often_$1" ] ||
+        "$MEM_W/often/$MEM_EXE" --build "tests/regression/$1.omg" "$MEM_W/one/often_$1" >/dev/null 2>&1
+    "$MEM_W/one/often_$1" "${@:2}" 2>&1 | tr -d '\r' | tail -1
+}
+assert_eq "values that hold each other, changed at random" "[2538, 210, 472]" "$(mem_webs webs_of_values 1 6000)"
+assert_eq "coroutines among them, which go on in between" "[1450, 43]" "$(mem_webs standing_webs 1 4000)"
+assert_eq "each shape" "[]" "$(mem_webs cycle_memory 30)"
+assert_eq "each shape with coroutines" "[]" "$(mem_webs standing_memory 30)"
+# And is a search noticed that frees what is still in use?
+awk '/^        if more != 0 \{$/ { print "        if more < 0 {"; n++; next } { print } END { exit n != 1 }' \
+    "$MEM_W/often/x64/core.omg" > "$MEM_W/wrong_core.omg"
+assert_eq "the test of a group is where this looks for it" 0 $?
+mv "$MEM_W/wrong_core.omg" "$MEM_W/often/x64/core.omg"
+rm -f "$MEM_W/one/often_"*
+assert_eq "a search that does not test is noticed" "a value is held that was freed" \
+    "$("$MEM_W/often/$MEM_EXE" --build tests/regression/webs_of_values.omg "$MEM_W/one/often" >/dev/null 2>&1
+        "$MEM_W/one/often" 1 6000 2>&1 | tr -d '\r' | sed -n 's/^memory: \(.*\), at [0-9-]*$/\1/p')"
+
 if [ "$(uname -s)" = Linux ]; then
     # The program keeps a block of 40 million bytes for the next one of that size. Under
     # a limit of 140 million there is only room for the last one when that goes back.

@@ -56,10 +56,10 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   2106: Node keeps the seconds in 32 bits there.
 - File reads and writes are not buffered.
 - Values that hold each other are freed by a search now and then, and the
-  program stands still for it: 1 to 3 ms, and when what it holds has doubled
-  about 60 ns for each list, dict, closure and captured variable in use.
-  Through C it is always that much
-  ([ADR 18](../adr/0018-values-that-hold-each-other.md)).
+  program stands still for a step of it, for 1 to 8 ms at most. Longer only when one
+  single ring of very many values goes, such as a tree of a million parts that
+  know their parents ([ADR 110](../adr/0110-the-search-goes-in-small-steps.md)). To let go of a large
+  structure without circles takes its time at once, too.
 - A raw-mode runtime proc may not have 500 or more locals.
 
 ## Windows
