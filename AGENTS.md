@@ -157,6 +157,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `bin/` | The built toolchain and installed runtime copies. Generated |
 | `std/` | The standard library, plain OMG. `build.sh` copies it to `bin/std/` |
 | `scripts/` | `build.sh` / `build.ps1`, `check-bin.sh`, `sources-hash.sh`, `build-web.sh`, `update-site.sh`, `release.sh` and `check-release.sh`, `gdb-omg.py` (OMG's values in gdb) |
+| `action.yml` | Puts `omg` on the PATH in a job of GitHub Actions (`uses: sentrychris/omglang@main`), with the scripts above |
 | `tests/` | Bash suites, the conformance corpus, fixtures. See `tests/README.md` |
 | `examples/` | Small programs, `games/` (terminal games) |
 | `tools/os/` | OMG OS: kernel and drivers in raw mode, builder, installer |
