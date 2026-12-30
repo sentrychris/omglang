@@ -179,7 +179,8 @@ a window the system reports as not responding.
 itself. A program that has a window is still a console
 program: `emit` goes to the terminal it was started from. When Windows starts one with a double
 click it opens a terminal beside it, unless the program was
-[built with `--window`](08-windows.md#using-it).
+[built with `--window`](08-windows.md#using-it). There is `--icon` too, for its picture, and
+[`.app`](01-quickstart.md#macos) for the Dock of a Mac.
 
 **Where it works.** In a program run by `omg` or built with
 `omg --build` for Linux, Windows or macOS. Built through C
