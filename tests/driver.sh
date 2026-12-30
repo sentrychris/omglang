@@ -563,7 +563,7 @@ fi
 printf 'lib lib/shared.omg\nsecond second.omg\n' > "$MANY/with-lib"
 "$OMG_NATIVE" --build --many "$MANY/with-lib" "$MANY/two" >/dev/null 2>&1
 assert_eq "a program can be what another one imports" "shared begins
-[second, 1, 1]" "$({ "$MANY/two" lib; "$MANY/two" second; } 2>&1 | tr -d '\r' | sed -n '1p;$p')"
+[\"second\", 1, 1]" "$({ "$MANY/two" lib; "$MANY/two" second; } 2>&1 | tr -d '\r' | sed -n '1p;$p')"
 assert_contains "without a name it says which there are" "first, second, third" "$("$MANY/all" 2>&1)"
 assert_exit_code "and that is an error" 1 "$MANY/all" fourth
 "$OMG_NATIVE" --build "$MANY/first.omg" "$MANY/one" >/dev/null 2>&1
@@ -1347,10 +1347,11 @@ assert_eq "--test: a test that ends the program is not a pass" "  FAIL  test_cou
           File \"ends_test.omg\", line 3, column 26, in test_count
             proc test_count() { test.eq(1, 2) }
                                      ^^
-  FAIL  the program ended before all of its tests had run: something in it calls exit()
-  FAIL  ends_test.omg (N ms)
+  FAIL  test_usage: it ended the program, with exit code 0
+        1 test after it did not run
+  FAIL  ends_test.omg (2 tests, N ms)
 ---
-1 test(s): 0 passed, 1 failed (N ms)
+2 test(s): 0 passed, 2 failed (N ms)
 exit code 1" "$(test_procs --test ends_test.omg)"
 printf ';;;omg\nimport "std/test" as test\nproc test_x() { test.eq(1, 1 }\n' > "$TMPDIR_TEST/test_procs/broken_test.omg"
 assert_contains "--test on a file that is not written correctly" "FAIL  broken_test.omg (" "$(test_procs --test broken_test.omg)"

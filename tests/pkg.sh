@@ -404,7 +404,7 @@ same "its data is there" "$(cat "$PKG_SHARE/shapes/data.txt")" "some data"
 # A path with a ~ in it, as Windows shortens them, stands in quotes.
 same "the desktop finds it without PATH" "$(grep Exec "$PKG_SHARE/applications/shapes.desktop" | tr -d '"')" "Exec=$PKG_BIN/shapes %f
 TryExec=$PKG_BIN/shapes"
-same "nothing else is left lying around" "$(ls -A "$PKG_SHARE/omg-pkg" "$XDG_CACHE_HOME/omg/packages")" "$(printf '%s:\nshapes.toml\n\n%s:\nbuild\nfiles\nlists' "$PKG_SHARE/omg-pkg" "$XDG_CACHE_HOME/omg/packages")"
+same "nothing else is left lying around" "$(LC_ALL=C ls -A "$PKG_SHARE/omg-pkg" "$XDG_CACHE_HOME/omg/packages")" "$(printf '%s:\nshapes.toml\n\n%s:\nbuild\nfiles\nlists' "$PKG_SHARE/omg-pkg" "$XDG_CACHE_HOME/omg/packages")"
 pkg w/net installed
 same "the list of what is installed" "$out" "shapes 1.2.0 (web): shapes"
 
