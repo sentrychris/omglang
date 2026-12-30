@@ -1,0 +1,244 @@
+;;;omg
+
+# tools/code/git/blame.omg
+#
+# Who wrote the line at the caret, when and in which commit: behind the line, and in the status bar.
+#
+# As in VS Code it is about the editor in use. A line that is not in a commit yet says so only when the caret moves to it, and while somebody types
+# nothing is said until it is known what is different.
+
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "changes.omg" as changes
+import "commits.omg" as commits
+import "links.omg" as links
+import "model.omg" as model
+import "parse.omg" as parse
+import "web.omg" as web
+
+alloc OWNER := "blame"
+alloc KEPT := 100
+
+class Blame {
+    alloc known := {}                  # repository, commit, file -> what git says
+    alloc asking := {}                 # the same -> those who wait
+    alloc told := {}                   # commits with all of their message
+    alloc e := none                    # the editor in use
+    alloc bag := none
+    alloc item := none
+    alloc rows := []                   # [{line, commit} or {line, text}, ...]
+    alloc head := ""
+    proc init(wb) {
+        self.wb := wb
+        wb.on_editor.on(proc(e) { return e.on_focus.on(proc(x) { return self.turn_to() }) })
+        wb.editors.on_active.on(proc(p) { return self.turn_to() })
+        wb.git.on_change.on(proc(h) {
+            # after a commit, a checkout
+            alloc now := self.hold()
+            if now == none or now.r.oid == self.head { return none }
+            return self.update("head")
+        })
+        wb.settings.on_change.on(proc(s) {
+            if s.affects("git.blame.ignoreWhitespace") { self.known := {} }
+            if s.affects("git.blame") or s.affects("git.commitShortHashLength") { self.turn_to() }
+        })
+        wb.languages.provide("hover", "*", {name: "Git Blame", ask: proc(m, how, give) { return self.hover(m, how.at, give) }})
+    }
+    proc set(id) { return self.wb.settings.get("git." + id) }
+    proc in_text(): Bool { return self.set("blame.editorDecoration.enabled") == true }
+    proc in_bar(): Bool { return self.set("blame.statusBarItem.enabled") != false }
+
+    # Which editor is in use now.
+    proc turn_to() {
+        alloc wb := self.wb
+        alloc e := self.in_text() or self.in_bar() ? wb.editors.editor() : none
+        if e != none and e.model == none { e := none }
+        if self.bag != none {
+            self.bag.empty()
+            if self.e.model != none { self.e.decorate(OWNER, []) }
+            wb.git.marks.let_go(self.uri)
+        }
+        self.bag := none
+        self.e := e
+        if e == none { return self.tell([]) }
+        self.uri := e.model.uri
+        self.bag := event.Bag()
+        alloc w := wb.git.marks.want(e.model)
+        self.w := w
+        if w != none {
+            self.bag.add(w.on_change.on(proc(x) { return self.update("changes") }))
+            self.bag.add(w.on_stale.on(proc(x) { return self.tell([]) }))
+        }
+        self.bag.add(e.on_cursor.on(proc(x) { return self.update("selection") }))
+        self.bag.add(e.on_model.on(proc(x) { return self.turn_to() }))
+        return self.update("editor")
+    }
+    alloc uri := ""
+    alloc w := none
+    proc path_of(uri): String { return uri[:4] == "git:" ? model.version_of(uri).path : uris.to_path(uri) }
+    proc hold() { return self.e == none or self.e.model == none or self.path_of(self.e.model.uri) == "" ? none : self.wb.git.of(self.path_of(self.e.model.uri)) }
+
+    # What git says about a file in a commit; fn gets it, or none.
+    proc ask(h, commit: String, name: String, fn) {
+        alloc key := f"{h.top}\n{commit}\n{name}"
+        if has_key(self.known, key) { return fn(self.known[key]) }
+        if has_key(self.asking, key) {
+            append(self.asking[key], fn)
+            return none
+        }
+        self.asking[key] := [fn]
+        return h.r.ask(["-c", "i18n.logOutputEncoding=UTF-8", "blame", "--root", "--incremental", *(self.set("blame.ignoreWhitespace") == true ? ["-w"] : []), commit, "--", name], {quiet: true}, proc(r) {
+            alloc list := self.asking[key]
+            dict_delete(self.asking, key)
+            if length(self.known) >= KEPT { dict_delete(self.known, dict_keys(self.known)[0]) }
+            self.known[key] := r.code == 0 ? parse.blame(r.stdout) : none
+            for f in list { f(self.known[key]) }
+        })
+    }
+    alloc number := 0
+    proc update(why: String) {
+        alloc e := self.e
+        self.number += 1
+        alloc number := self.number
+        alloc h := self.hold()
+        if e == none or h == none or not h.r.known or h.r.oid == "" { return self.tell([]) }
+        self.head := h.r.oid
+        # a file that was only opened
+        if why != "selection" and length(e.selections) == 1 and e.selections[0] == [0, 0, 0, 0] { return self.tell([]) }
+        alloc uri := e.model.uri
+        alloc name := h.r.inside(self.path_of(uri))
+        if name == none { return self.tell([]) }
+        alloc commit := h.r.oid
+        alloc index := []                  # what is different from the index, and from HEAD
+        alloc head := []
+        if uri[:4] == "git:" {
+            alloc ref := model.version_of(uri).ref
+            if ref[:1] == "~" and ref != "~" { return self.tell([]) }
+            if ref == "" { head := self.staged(uri, name, h, why) } elif ref != "~" and ref != "HEAD" { commit := ref }
+            if head == none { return none }
+        } else {
+            if self.w == none or not self.w.is_fresh() { return self.tell([]) }
+            alloc two := length(self.w.sources) > 1
+            index := [c for c in self.w.every if c.from.main]
+            head := two ? self.w.from_head() : []
+            # the name in HEAD
+            for x in self.w.sources { if not x.main { name := h.r.inside(model.version_of(x.uri).path) } }
+        }
+        return self.ask(h, commit, name, proc(all) {
+            if number != self.number or self.e == none { return none }
+            if all == none { return self.tell([]) }
+            alloc rows := []
+            alloc seen := {}
+            alloc base := length(head) > 0 or self.w != none and length(self.w.sources) > 1 ? head : index
+            for s in e.selections {
+                alloc line := s[2]
+                if has_key(seen, line) { continue }
+                seen[line] := true
+                if within(index, line) {
+                    if why == "selection" { append(rows, {line: line, text: "Not Committed Yet"}) }
+                } elif within(head, line) { append(rows, {line: line, text: "Not Committed Yet (Staged)"}) } else {
+                    alloc by := 0
+                    for c in base { if c.new[1] <= line { by := c.old[1] - c.new[1] } }
+                    if line + by >= 0 and line + by < length(all.lines) and all.lines[line + by] != "" { append(rows, {line: line, commit: all.commits[all.lines[line + by]]}) }
+                }
+            }
+            return self.tell(rows)
+        })
+    }
+    # The index against HEAD, for the text of the index. none: it is not here yet, and update() comes again.
+    proc staged(uri, name, h, why) {
+        alloc v := self.wb.git.versions
+        alloc old := model.uri_of(self.path_of(uri), "HEAD")
+        if not v.is_ready(old) {
+            v.get(old, proc(b) { return self.update(why) })
+            return none
+        }
+        alloc b := v.known[old].bytes
+        return b == none ? [] : changes.lines(v.text(old, b), self.e.model.bytes(), {trim: false}).changes
+    }
+
+    # --- where it is seen ---
+
+    proc tell(rows: [Dict]) {
+        self.rows := rows
+        alloc e := self.e
+        alloc digits := self.set("commitShortHashLength") ?? 7
+        if e != none and e.model != none {
+            alloc list := []
+            if self.in_text() {
+                alloc template := self.set("blame.editorDecoration.template") ?? "${subject}, ${authorName} (${authorDateAgo})"
+                for r in rows {
+                    if r.line >= e.model.line_count() { continue }
+                    alloc n := e.model.line_length(r.line)
+                    append(list, {range: [r.line, n, r.line, n], style: {after: {text: has_key(r, "commit") ? commits.fill(template, r.commit, digits) : r.text, color: "git.blame.editorDecorationForeground", pad: [50, 0]}}})
+                }
+            }
+            e.decorate(OWNER, list)
+        }
+        if length(rows) == 0 or not self.in_bar() {
+            if self.item != none { self.item.remove() }
+            self.item := none
+            return none
+        }
+        if self.item == none { self.item := self.wb.status.add({id: "git.blame", side: "right", priority: 200, name: "Git Blame Information", text: "", tip: "Git Blame Information"}) }
+        alloc first := rows[0]
+        if not has_key(first, "commit") { return self.item.update({text: "$(git-commit) " + first.text, tip: "Git Blame Information", command: "", args: none}) }
+        alloc c := first.commit
+        return self.item.update({
+            text: "$(git-commit) " + commits.fill(self.set("blame.statusBarItem.template") ?? "${authorName} (${authorDateAgo})", c, digits), tip: commits.words({**c, message: c.subject}) + "\n\nOpen Commit",
+            command: "git.viewCommit", args: [e.model.uri, c.id, e.model.uri]
+        })
+    }
+    # The commit behind the text at the end of the line, with links.
+    proc hover(m, at: [Int], give) {
+        alloc e := self.e
+        if e == none or e.model == none or e.model.uri != m.uri or not self.in_text() or self.set("blame.editorDecoration.disableHover") == true or at[1] < m.line_length(at[0]) { return give(none) }
+        alloc c := none
+        for r in self.rows { if r.line == at[0] and has_key(r, "commit") { c := r.commit } }
+        alloc h := self.hold()
+        if c == none or h == none { return give(none) }
+        alloc n := m.line_length(at[0])
+        return self.whole(h, c.id, proc(full, site) { return give({widget: proc(e2) { return card(self.wb, h, full ?? {**c, message: c.subject, stat: none}, site, [
+            {title: "$(gear)", tip: "Open Settings", run: proc() { return self.wb.commands.run("workbench.action.openSettings", ["git.blame"]) }}
+        ]) }, range: [at[0], n, at[0], n]}) })
+    }
+    # A commit with its message and its numbers, and the site it can be seen at (or none). Kept.
+    proc whole(h, id: String, fn) {
+        if has_key(self.told, id) { return fn(self.told[id][0], self.told[id][1]) }
+        return h.r.log({range: id, most: 1, stat: true}, proc(list, r) {
+            if list == none or length(list) == 0 { return fn(none, none) }
+            alloc site := web.site(h)
+            proc done(there) {
+                if length(self.told) >= KEPT { dict_delete(self.told, dict_keys(self.told)[0]) }
+                if there { self.told[id] := [list[0], site] }
+                return fn(list[0], there ? site : none)
+            }
+            return site == none ? done(false) : web.is_there(h, site.remote, id, done)
+        })
+    }
+}
+# All about a commit with the links to its page, its number and the web; `more`: further links at the end.
+proc card(wb, h, c: Dict, site, more: List) {
+    alloc short := c.id[:wb.settings.get("git.commitShortHashLength") ?? 7]
+    alloc rows := [[
+        {title: f"$(git-commit) {short}", tip: "Open Commit", run: proc() { return wb.commands.run("git.viewCommit", [h, c.id]) }},
+        {title: "$(copy)", tip: "Copy Commit Hash", run: proc() { return wb.win.copy(c.id) }}
+    ]]
+    if site != none { append(rows, [{title: f"$({site.kind == "github" ? "github" : "globe"}) Open on {site.title}", tip: f"Open on {site.title}", run: proc() { return wb.commands.run("vscode.open", [links.commit(site, c.id)]) }}]) }
+    if length(more) > 0 { append(rows, more) }
+    return commits.card(wb, c, rows)
+}
+proc within(list: [Dict], line: Int): Bool {
+    for c in list { if line >= c.new[0] and line < c.new[1] { return true } }
+    return false
+}
+
+proc start(wb) {
+    wb.git.blame := Blame(wb)
+    return none
+}
+proc add(o) {
+    o.made["git.blame.toggleEditorDecoration"] := proc(args) { return o.put("blame.editorDecoration.enabled", o.set("blame.editorDecoration.enabled") != true) }
+    o.made["git.blame.toggleStatusBarItem"] := proc(args) { return o.put("blame.statusBarItem.enabled", o.set("blame.statusBarItem.enabled") == false) }
+    return none
+}
