@@ -3339,7 +3339,7 @@ function omg_ffi_write(_ptr, _kind, _offset, _val) {
 function omg_ffi_callback(_sig, _fn) {
     omg_panic('SystemError.Unsupported', 'ffi_callback is not supported in the JS runtime');
 }
-function omg_fork() {
+function omg_fork(_keep) {
     omg_panic('ProcessError.Unsupported', 'fork is not supported in the JS runtime');
 }
 function omg_ffi_callback_free(_ptr) {
@@ -3379,8 +3379,8 @@ function omg_call_builtin(name, args) {
 _omg_builtins.call_builtin = omg_call_builtin;
 // How many of them may be left out, where that is any.
 const _omg_builtins_spare = new Map([
-    ['binary', 1], ['bytes_to_value', 1], ['co_make', 1], ['co_run', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
-    ['file_set_times', 1], ['list_pop', 1], ['process_limit', 2], ['process_nice', 1],
+    ['binary', 1], ['bytes_to_value', 1], ['co_make', 1], ['co_run', 1], ['co_value', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
+    ['file_set_times', 1], ['fork', 1], ['list_pop', 1], ['process_limit', 2], ['process_nice', 1],
     ['signal_action', 1], ['str_find', 1], ['tcp_connect', 1], ['tcp_write', 1],
     ['terminal_group', 1], ['terminal_settings', 1], ['umask', 1], ['value_to_bytes', 1]
 ]);
@@ -3726,14 +3726,14 @@ function omg_co_going(c, how) {
 function omg_go_run(c, value = null) { return omg_co_going(c, omg_co_start(omg_co_of(c, 'co_run'), value, null, false)); }
 function omg_go_fail(c, text) { return omg_co_going(c, omg_co_start(omg_co_of(c, 'co_fail'), null, omg_co_failing(text), false)); }
 
-function omg_co_value(c) {
+function omg_co_value(c, more = '') {
     omg_co_of(c, 'co_value');
     if (c.state === OMG_CO_RUNS) omg_panic('RuntimeError', 'this coroutine runs, and has no value yet');
     if (c.state !== OMG_CO_FAILED) return c.value;
-    const e = omg_whole_error(c.value);
+    const e = omg_whole_error(c.value + more);
     if (c.trail !== null) {
         e.trail = [[omg_place, omg_frame_name(omg_depth)], ...c.trail];
-        omg_trail_text = c.value;
+        omg_trail_text = c.value + more;
     }
     throw e;
 }
@@ -3763,6 +3763,30 @@ function omg_go_wait(what) {
     return OMG_WAITS;
 }
 
+// A task that sleeps stands still, for whoever runs it.
+function omg_go_sleep(n) {
+    if (omg_co_task === null || !omg_is_int(n) || n <= 0) {
+        omg_is_gen = false;
+        return omg_sleep_ms(n);
+    }
+    const out = omg_co_slept(omg_go_wait(omg_clock_ms() + Number(n)));
+    omg_is_gen = true;
+    return out;
+}
+function* omg_co_slept(what) {
+    yield what;
+    return null;
+}
+
+// co_ready(ms): nothing here can wait for files.
+function omg_co_ready(ms) {
+    if (!omg_is_int(ms)) omg_panic('TypeError', 'co_ready() expects milliseconds');
+    if (omg_co_task !== null) omg_panic('RuntimeError', 'co_ready() in a task');
+    if (ms < 0) return null;
+    omg_sleep_ms(ms);
+    return [];
+}
+
 function* omg_co_yield(what) { return yield what; }
 function omg_go_builtin(name, args) {
     let out;
@@ -3776,6 +3800,7 @@ function omg_go_builtin(name, args) {
         omg_is_gen = true;
         return out;
     }
+    if (name === 'sleep_ms' && Array.isArray(args) && args.length === 1) return omg_go_sleep(args[0]);
     out = omg_call_builtin(name, args);
     omg_is_gen = false;
     return out;
@@ -3788,4 +3813,5 @@ Object.assign(_omg_builtins, {
     co_value: omg_co_value,
     co_rest: omg_co_rest,
     co_wait: omg_co_wait,
+    co_ready: omg_co_ready,
 });
