@@ -1,6 +1,6 @@
 ;;;omg
 
-# std/tls/rsa.omg: signatures with RSA (RFC 8017, PKCS #1). A part of std/tls.
+# std/crypto/rsa.omg: signatures with RSA (RFC 8017, PKCS #1). A part of std/crypto.
 #
 #     alloc key := rsa.secret_key({n: n, e: e, p: p, q: q, dp: dp, dq: dq, qi: qi})
 #     alloc signature := rsa.sign_pss(key, crypto.sha256, crypto.sha256(message))
@@ -9,36 +9,84 @@
 #
 # All numbers are bytes, highest first. A key is made once and used often.
 #
-# What works on the secret half takes the same steps for all keys of the same size: numbers.omg
-# says how. On top of that each time another multiple of p - 1 is added to the exponent, and
-# the number to be signed is multiplied by the power of a chance number, which is divided
-# out again afterwards. So what somebody measures or chooses says nothing about the
-# numbers that the next time works with. Every result is checked with the public half
-# before it leaves: a single one that a fault made wrong would give the key away.
+# What works on the secret half takes the same steps for all keys of the same size (steps.omg). On top
+# of that the number to be signed is multiplied by the power of a chance number, which is divided
+# out again afterwards. So what somebody chooses says nothing about the numbers that are worked
+# with, also where a C compiler or a JavaScript engine does not keep to the steps. Every result is checked
+# with the public half before it leaves: a single one that a fault made wrong would give the key away.
 #
 # Verifying hurries, as all that it sees is public.
 
-import "numbers.omg" as numbers
+import "../crypto.omg" as crypto
+import "steps.omg" as steps
 
 # --- keys -----------------------------------------------------------------------------
 
-proc _number(b: [Int]): [Int] { return numbers.from_bytes(b, numbers.limbs_for(8 * length(b)) + 1) }
+# A number that everybody may know, with the lowest byte first and without the zeros at its end
+proc _number(b: [Int]): Bytes {
+    alloc from := 0
+    loop from < length(b) and b[from] == 0 { from += 1 }
+    return steps.turned(to_bytes(b[from:]))
+}
+
+proc _bits(x: Bytes): Int {
+    alloc n := length(x)
+    if n == 0 { return 0 }
+    alloc out := 8 * n - 8
+    alloc top := x[n - 1]
+    loop top > 0 {
+        out += 1
+        top >>= 1
+    }
+    return out
+}
+
+# Is x less than n, which is as long?
+proc _is_below(x: Bytes, n: Bytes): Bool {
+    alloc under := 0
+    for i, v in x { under := v - n[i] - under >> 8 & 1 }
+    return under == 1
+}
+
+# The number in b, the lowest byte first and as long as n, or `none` if it is not below n
+proc _below(b: [Int], n: Bytes): Bytes? {
+    alloc x := steps.turned(to_bytes(b))
+    alloc [have, size] := [length(x), length(n)]
+    if have < size { x := x + bytes_repeat(0, size - have) }
+    alloc more := 0
+    for i in size..have { more := more | x[i] }
+    if have > size { list_truncate(x, size) }
+    return more == 0 and _is_below(x, n) ? x : none
+}
 
 # Somebody's public key. n and e come from strangers, and the work grows with the square of
 # the one and with the length of the other, so n may have 1024 to 8192 bits, and e is odd,
 # from 3 up, with at most 40. Else this is a ValueError. `strict` = false is for keys of
 # one's own: then n only has to be odd and 2 bytes long, and e not 0.
 proc public_key(n: [Int], e: [Int], strict := true): Dict {
-    if strict and (length(n) > 1100 or length(e) > 1100) { raise("ValueError", "rsa: this key is too long") }
-    alloc x := _number(n)
-    alloc y := _number(e)
-    alloc bits := numbers.bits_of(x)
-    alloc more := numbers.bits_of(y)
-    if bits < 9 or more == 0 or x[0] & 1 == 0 { raise("ValueError", "rsa: this is no key") }
-    if strict and (bits < 1024 or bits > 8192 or more > 40 or more < 2 or y[0] & 1 == 0) {
+    if length(n) > 1100 or length(e) > 1100 { raise("ValueError", "rsa: this key is too long") }
+    alloc [x, y] := [_number(n), _number(e)]
+    alloc [bits, more] := [_bits(x), _bits(y)]
+    if bits < 9 or bits > 8192 or more == 0 or x[0] & 1 == 0 { raise("ValueError", "rsa: this is no key") }
+    if strict and (bits < 1024 or more > 40 or more < 2 or y[0] & 1 == 0) {
         raise("ValueError", "rsa: a key has 1024 to 8192 bits, and an odd exponent of 2 to 40")
     }
-    return {bits: bits, size: (bits + 7) // 8, n: numbers.modulus(x), e: y, p: none}
+    alloc m := steps.Numbers(x, "x y z s h a v t*16")
+    return {bits: bits, size: (bits + 7) // 8, n: x, m: m, power: _public_power(m, y), p: none}
+}
+
+# y := x ^ e, bit by bit for a short e
+proc _public_power(m, e: Bytes): Bytes {
+    alloc [x, y] := [m.x("x"), m.x("y")]
+    if _bits(e) > 40 { return steps.power(y, x, e, m.x("t")) }
+    alloc out := steps.copied(y, x)
+    alloc i := _bits(e) - 2
+    loop i >= 0 {
+        out := out + to_bytes([1, y, y, 1])
+        if e[i >> 3] >> (i & 7) & 1 == 1 { out := out + to_bytes([0, y, y, x]) }
+        i -= 1
+    }
+    return out
 }
 
 # One's own key, from n, e, the primes p and q, d modulo p - 1 and q - 1, and 1 / q modulo p, as
@@ -46,79 +94,125 @@ proc public_key(n: [Int], e: [Int], strict := true): Dict {
 # all of it is right only the first signature shows.
 proc secret_key(parts: Dict): Dict {
     alloc key := public_key(parts.n, parts.e, false)
-    alloc p := _number(parts.p)
-    alloc q := _number(parts.q)
-    if numbers.bits_of(p) < 5 or numbers.bits_of(q) < 5 or p[0] & q[0] & 1 == 0 { raise("ValueError", "rsa: this is no key") }
-    alloc n := numbers.product(p, q)
-    if numbers.is_zero(numbers.minus(n, key.n.n)) & numbers.is_zero(numbers.minus(key.n.n, n)) == 0 {
-        raise("ValueError", "rsa: this is no key, n is not p times q")
+    alloc [p, q] := [_number(parts.p), _number(parts.q)]
+    alloc wrong := "rsa: this is no key"
+    if _bits(p) < 5 or _bits(q) < 5 or p[0] & q[0] & 1 == 0 { raise("ValueError", wrong) }
+    # p times q as it is, not modulo something: with a modulus that is larger
+    alloc fits := _bits(p) + _bits(q) <= key.bits + 1
+    if fits {
+        alloc m := steps.Numbers(bytes_repeat(255, key.size < 1024 ? key.size + 1 : 1024), "x y")
+        m.load(m.x("x"), p)
+        m.load(m.x("y"), q)
+        m.run(m.row("x = x * y")[0])
+        fits := m.plain(m.x("x"), length(key.n)) == key.n
     }
-    key.p := numbers.modulus(p)
-    key.q := numbers.modulus(q)
-    key.dp := _below(parts.dp, key.p)
-    key.dq := _below(parts.dq, key.q)
-    key.qi := _below(parts.qi, key.p)
-    if key.dp == none or key.dq == none or key.qi == none { raise("ValueError", "rsa: this is no key") }
+    if not fits { raise("ValueError", wrong + ", n is not p times q") }
+    alloc [dp, dq, over] := [_below(parts.dp, p), _below(parts.dq, q), _below(parts.qi, p)]
+    if dp == none or dq == none or over == none { raise("ValueError", wrong) }
+    key.p := _half(p, dp)
+    key.q := _half(q, dq)
+    key.p.m.load(key.p.m.x("over"), over)
+    key.p.join := key.p.m.row("y = y - z \n y = y * over")[0]
+    key.join := key.m.row("y = z * h \n y = y + s")[0]
+    key.uses := 0
     return key
 }
 
-# The number in b, as long as those of m, or `none` if it is not below n.
-proc _below(b: [Int], m: Dict) {
-    alloc x := _number(b)
-    alloc k := length(x) > m.k ? length(x) : m.k
-    x := numbers.sized(x, k)
-    return numbers.is_less(x, numbers.sized(m.n, k)) == 0 ? none : x[:m.k]
+# What is needed to work modulo one of the primes: `row` is y := x ^ d for the d that fills its holes, `power` that for the
+# exponent of the key.
+proc _half(n: Bytes, d: Bytes): Dict {
+    alloc m := steps.Numbers(n, "x y z over t*16")
+    alloc row := steps.secret_power(m.x("y"), m.x("x"), m.x("z"), m.x("t"), length(n))
+    return {m: m, n: n, row: row, power: steps.filled(row, steps.digits(d))}
 }
 
 # --- powers ---------------------------------------------------------------------------
 
-proc _message(key: Dict, b: [Int]): [Int] {
+proc _message(key: Dict, b: [Int]) {
     alloc x := _below(b, key.n)
     if x == none { raise("ValueError", "rsa: this number is too large for the key") }
-    return x
+    key.m.load(key.m.x("x"), x)
 }
 
 # message^e modulo n, as long as n: what everybody can do.
 proc open(key: Dict, message: [Int]): [Int] {
-    alloc m := key.n
-    return numbers.to_bytes_of(numbers.out_of(m, numbers.power_public(m, numbers.into(m, _message(key, message)), key.e)), key.size)
+    alloc m := key.m
+    _message(key, message)
+    m.run(key.power)
+    return steps.turned(m.plain(m.x("y"), key.size))
 }
 
 proc _opens(key: Dict, signature: [Int]): Bool { return length(signature) == key.size and _below(signature, key.n) != none }
+
+# y := the number that is a power of x modulo p and another modulo q, as these two rows say. If those are r and s, it
+# is s + q ((r - s) / q modulo p).
+proc _by_halves(key: Dict, by_p: Bytes, by_q: Bytes) {
+    alloc [m, p, q] := [key.m, key.p.m, key.q.m]
+    alloc x := m.plain(m.x("x"))
+    p.load(p.x("x"), x)
+    q.load(q.x("x"), x)
+    p.run(by_p)
+    q.run(by_q)
+    alloc s := q.plain(q.x("y"))
+    p.load(p.x("z"), s)
+    p.run(key.p.join)
+    m.load(m.x("z"), p.plain(p.x("y")))
+    m.load(m.x("h"), key.q.n)
+    m.load(m.x("s"), s)
+    m.run(key.join)
+}
+
+# x ^ (n - 2), which is 1 / x modulo the prime n
+proc _inverse(half: Dict): Bytes {
+    alloc e := half.n[:]
+    alloc under := 2
+    for i, v in half.n {
+        alloc x := v - under
+        e[i] := x & 255
+        under := x >> 8 & 1
+    }
+    return steps.filled(half.row, steps.digits(e))
+}
+
+alloc _APART := "rsa: a wrong result, by a fault or because the parts of the key do not belong together"
+
+# a := r ^ e and v := 1 / r for a chance number r. Both are squared after each use, which makes another such pair,
+# and new ones come after so many.
+proc _hide(key: Dict) {
+    alloc m := key.m
+    alloc tries := 0
+    loop key.uses % 256 == 0 {
+        # where p or q is no prime, no number has an inverse this way
+        if tries == 20 { raise("RuntimeError", _APART) }
+        tries += 1
+        m.load(m.x("x"), random_bytes(key.size))
+        m.run(key.power + steps.copied(m.x("a"), m.x("y")))
+        _by_halves(key, _inverse(key.p), _inverse(key.q))
+        m.run(m.row("v = y \n z = x * v")[0])
+        # only a multiple of one of the primes has none
+        if m.plain(m.x("z"), 1)[0] == 1 { break }
+    }
+    key.uses += 1
+}
 
 # message^d modulo n, as long as n: what only the owner of the secret half can do. A
 # RuntimeError if the result is wrong, by a fault or because the parts of the key do not
 # belong together.
 proc close(key: Dict, message: [Int]): [Int] {
     if key.p == none { raise("ValueError", "rsa: this takes the secret half of the key") }
-    alloc m := key.n
-    alloc x := _message(key, message)
+    alloc m := key.m
+    alloc text := _below(message, key.n)
+    if text == none { raise("ValueError", "rsa: this number is too large for the key") }
+    _hide(key)
+    m.load(m.x("x"), text)
     # one more than a multiple of e is what e and d make together: (x r^e)^d = x^d r
-    alloc r := numbers.sized(_number(random_bytes((key.bits - 1) // 8)), m.k)
-    alloc over := numbers.inverse(r, m.n)
-    alloc hidden := numbers.out_of(m, numbers.times(m, numbers.into(m, x), numbers.power_public(m, numbers.into(m, r), key.e)))
-
-    alloc a := _power(key.p, hidden, key.dp)
-    alloc b := numbers.out_of(key.q, _power(key.q, hidden, key.dq))
-    # b + q ((a - b) / q modulo p)
-    alloc h := numbers.kept_minus(a, numbers.remainder(key.p, b))
-    h := numbers.least(key.p, numbers.times(key.p, h, numbers.kept(key.qi, key.p.k)))
-    alloc all := numbers.sized(numbers.plus(numbers.product(h, key.q.n), b), m.k)
-
-    alloc out := numbers.times(m, numbers.into(m, all), numbers.into(m, over))
-    alloc again := numbers.out_of(m, numbers.power_public(m, out, key.e))
-    if numbers.is_zero(numbers.minus(again, x)) == 0 {
-        raise("RuntimeError", "rsa: a wrong result, by a fault or because the parts of the key do not belong together")
+    m.run(m.row("x = x * a")[0])
+    _by_halves(key, key.p.power, key.q.power)
+    m.run(m.row("x = y * v \n a = a ^ 1 \n v = v ^ 1")[0] + key.power)
+    if not crypto.constant_time_eq(m.plain(m.x("y"), length(text)), text) {
+        raise("RuntimeError", _APART)
     }
-    return numbers.to_bytes_of(numbers.out_of(m, out), key.size)
-}
-
-# x to the power d modulo the prime of m, where d is below it.
-proc _power(m: Dict, x: [Int], d: [Int]): [Int] {
-    alloc less := m.n[:]
-    less[0] := less[0] - 1
-    alloc more := numbers.plus(numbers.product(less, _number(random_bytes(8))), d)
-    return numbers.power(m, numbers.remainder(m, x), more, m.bits + 64)
+    return steps.turned(m.plain(m.x("x"), key.size))
 }
 
 # --- what is signed -------------------------------------------------------------------

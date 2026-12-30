@@ -14,7 +14,7 @@ lists, dicts, file I/O (text and binary), imports, closures and more.
 tools/
 ├── unix/        the commands of OMG OS: ls, cat, cp, grep, sort, find, sed, awk and many more
 ├── *.omg        json, base64, tmpl, md2html, nano.omg (the terminal editor)
-├── dev/         tools for working on OMG code: omg-fmt, omg-bundle, omg-deps, mkfields, http-bench
+├── dev/         tools for working on OMG code: omg-fmt, omg-bundle, omg-deps, http-bench
 ├── lsp/         omg-lsp: tells editors what is wrong in a program, and what its names mean
 ├── pkg/         omg-pkg: packages for projects, programs to install, and sources of both
 ├── db/          omgdb, a small SQL database
@@ -106,7 +106,6 @@ that's a *compile-time* path concern, not a runtime one.)
 | `lsp/lsp.omg` | `omg-lsp`, a language server for any editor that knows the Language Server Protocol: problems while typing, completion, words about names, declarations and uses, new names, formatting. [`lsp/README.md`](lsp/README.md) says how to tell yours about it. |
 | `pkg/pkg.omg` | `omg-pkg`: fetches the packages that a project names in `omg.toml`, chooses their versions, keeps them in `omg.lock`, builds and installs programs, and runs the signed directories that packages come from. Packages can also be Git repositories, or come from a public list. The guide is [`docs/13-packages.md`](../docs/13-packages.md). |
 | `pkg/index.omg` | `omg-index`: for whoever keeps a public list of packages. Checks what people send, and signs it. The guide is [`docs/14-keeping-a-list.md`](../docs/14-keeping-a-list.md). |
-| `dev/mkfields.omg`   | Writes `std/tls/fields/*.omg`, the arithmetic of the curves P-256, P-384 and P-521 and of RSA: long procs without loops or calls, with an account of how large each number can get. `omg tools/dev/mkfields.omg std/tls/fields`. |
 | `dev/http-bench.omg` | A load generator for HTTP servers (`-c` connections, `-n` requests or `-t` seconds): requests a second, failures, and how long answers took. A non-blocking client in one loop around `tcp_poll`. |
 
 ### Advanced

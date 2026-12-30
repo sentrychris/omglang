@@ -1,10 +1,11 @@
 #!/bin/bash
-# The curves P-256, P-384 and P-521 and RSA in std/tls (p256.omg, p384.omg, p521.omg, rsa.omg and
+# The curves P-256, P-384 and P-521 and RSA in std/crypto (p256.omg, p384.omg, p521.omg, rsa.omg and
 # what is under them).
 #
 # tests/curves/README.md says what each program there asks. The vectors of Project
 # Wycheproof go through the same code, in tests/browser.sh, and a few answers
-# are in tests/conformance/tls_*.omg.
+# are in tests/conformance/curve_p256.omg and rsa_keys.omg; numbers_private.omg there asks
+# the builtin that does the arithmetic.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -15,7 +16,7 @@ cd "$REPO_ROOT"
 CV_W="$TMPDIR_TEST/curves"
 mkdir -p "$CV_W/openssl" "$CV_W/steps"
 
-section "Curves and RSA (std/tls)"
+section "Curves and RSA (std/crypto)"
 
 # cv_right <what> <what the program printed>: all of N answers were right
 cv_right() {
@@ -29,16 +30,6 @@ cv_right() {
     fi
 }
 
-# Is every file under std/tls/fields what the generator writes?
-mkdir -p "$CV_W/fields"
-"$OMG_NATIVE" tools/dev/mkfields.omg "$CV_W/fields" > "$CV_W/fields.txt" 2>&1
-assert_eq "std/tls/fields is what tools/dev/mkfields.omg writes" "" \
-    "$(for f in "$CV_W"/fields/*.omg std/tls/fields/*.omg; do
-        tr -d '\r' < "$f" | cmp -s - <(tr -d '\r' < "std/tls/fields/${f##*/}") && [ -f "$CV_W/fields/${f##*/}" ] || echo "${f##*/} differs"
-    done 2>&1)"
-
-cv_right "the numbers, against slower ones" "$("$OMG_NATIVE" tests/curves/numbers_test.omg 300 2>&1)"
-cv_right "... on the VM" "$("$OMG_NATIVE" --vm tests/curves/numbers_test.omg 2 2>&1)"
 cv_right "points and signatures, against slower ones" "$("$OMG_NATIVE" tests/curves/points_test.omg 4 2>&1)"
 
 # the same answers from every back end
@@ -75,7 +66,7 @@ if omg_linux && [ "$(uname -m)" = x86_64 ] && command -v valgrind >/dev/null 2>&
         valgrind --tool=callgrind --callgrind-out-file=/dev/null "$CV_W/steps/steps" "$1" "$CV_W/steps/secret" "${@:2}" 2>&1 |
             sed -n 's/^==[0-9]*== Collected : \([0-9]*\)$/\1/p'
     }
-    for curve in p256 p384 p521; do
+    for curve in p256 p384 p521 25519; do
         for what in agree public sign; do
             assert_eq "$curve, $what: as many steps for each of six secrets" 1 \
                 "$(for f in "$CV_W/steps/$curve".{one,few,many,chance0,chance1,chance2}; do
