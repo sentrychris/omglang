@@ -50,6 +50,13 @@ ValueError
 FileError.NotFound
 ValueError" "$(ui "$OMG_NATIVE" tests/ui/std_ui.omg "$UI_W")"
 
+assert_eq "the scale of the screen, one that comes later, and one that the program wants" "150 for 100, a window of [[300, 150]]
+200 for 100, a window of [[300, 150], [400, 200]]
+300 for 100" "$(OMG_SCREEN_SCALE=1.5 ui "$OMG_NATIVE" tests/ui/screen_test.omg)"
+assert_eq "one that the user wants goes before both" "250 for 100, a window of [[500, 250]]
+250 for 100, a window of [[500, 250]]
+300 for 100" "$(ui env OMG_SCREEN_SCALE=1.5 OMG_SCALE=2.5 "$OMG_NATIVE" tests/ui/screen_test.omg)"
+
 if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js tests/ui/ui_test.omg "$UI_W/ui_test.js" >/dev/null 2>&1
     assert_eq "a small window has the same pixels as JavaScript" "$UI_SMALL" \
