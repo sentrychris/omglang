@@ -131,6 +131,7 @@ OMG
     "$OMG_NATIVE" --build "$TMPDIR_TEST/mem_again.omg" "$MEM_W/one/again" >/dev/null 2>&1
     mem_again() { (ulimit -v 100000; "$MEM_W/one/again" "$1") 2>&1 | sed "s/^/$1 /"; }
     export -f mem_again
+    export MEM_W
     assert_eq "texts, lists, dicts, objects, and what lies in them" \
         "$(printf '%s 3000000\n' dicts empty keys lists nested objects texts)" \
         "$(printf '%s\n' texts lists dicts objects empty nested keys | xargs -P "${OMG_TEST_JOBS:-4}" -I{} bash -c 'mem_again {}' | sort)"

@@ -1,0 +1,3 @@
+#!/bin/bash
+# conf.sh BIN: every program of tests/conformance as machine code against its expected output
+b=$1; rm -rf /tmp/w/r7/tree; mkdir -p /tmp/w/r7/tree/tests; cd ${SRC:-/home/user/omglang}; cp -r tests/conformance /tmp/w/r7/tree/tests/; cp -r std tools examples /tmp/w/r7/tree/; cd /tmp/w/r7/tree/tests/conformance; ls *.omg | sed 's/\.omg$//' | xargs -P4 -I{} sh -c 'timeout 60 '$b' {}.omg > /tmp/w/r7/conf.{}.out 2>/tmp/w/r7/conf.{}.err; r=$?; [ -f {}.expected ] && { cmp -s {}.expected /tmp/w/r7/conf.{}.out || echo "differs {} ($r)"; } || { [ $r -gt 1 ] && echo "crash {} $r"; }; true' | sort
