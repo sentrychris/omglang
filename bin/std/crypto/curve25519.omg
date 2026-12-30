@@ -1,0 +1,419 @@
+;;;omg
+
+# std/crypto/curve25519.omg: Curve25519, for signatures with Ed25519 (RFC 8032) and for agreeing on a
+# secret with X25519 (RFC 7748). A part of std/crypto, nothing is promised about it.
+#
+#     alloc pub := curve.public_key(seed)             # seed: 32 random bytes
+#     alloc sig := curve.sign(seed, message, pub)     # 64 bytes
+#     curve.verify(pub, message, sig)                 # true or false
+#     curve.agree(secret, theirs)                     # 32 bytes
+#
+# What works on a secret takes the same steps whatever the secret is: no `if` and no place in a list depends
+# on it, choices are made by the steps of _omg_numbers (steps.omg). Only `verify` hurries, as everything
+# that it sees is public.
+#
+# All of this is modulo p = 2^255 - 19, but for the last part, which is modulo the number L of the multiples of
+# the base point.
+
+import "../bytes.omg" as bytes
+import "../crypto.omg" as crypto
+import "steps.omg" as steps
+
+proc _number(hex: String): Bytes { return steps.turned(bytes.from_hex(hex)) }
+
+alloc _P := "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed"
+alloc _L := "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed"
+alloc _ZERO := bytes_repeat(0, 32)
+
+# 1 / z into `i`, and z ^ (2^250 - 1) into `j`: z ^ (p - 2) with as few steps as anybody knows
+alloc _INVERSE := "
+    i = z ^ 1
+    j = i ^ 2
+    j = z * j
+    i = i * j
+    k = i ^ 1
+    j = j * k
+    k = j ^ 5
+    j = k * j
+    k = j ^ 10
+    k = k * j
+    l = k ^ 20
+    k = l * k
+    k = k ^ 10
+    j = k * j
+    k = j ^ 50
+    k = k * j
+    l = k ^ 100
+    k = l * k
+    k = k ^ 50
+    j = k * j
+    k = j ^ 5
+    i = k * i
+"
+
+# --- X25519 ---------------------------------------------------------------------------
+
+# One bit of the secret, from RFC 7748, section 5: (x, z) and (xx, zz) are two multiples of the point whose
+# difference is the point itself, x1.
+alloc _RUNG := "
+    x , xx ?
+    z , zz ?
+    a = x + z
+    b = x - z
+    x = a ^ 1
+    z = b ^ 1
+    e = x - z
+    c = xx + zz
+    d = xx - zz
+    d = d * a
+    c = c * b
+    xx = d + c
+    xx = xx ^ 1
+    zz = d - c
+    zz = zz ^ 1
+    zz = x1 * zz
+    a = a24 * e
+    a = x + a
+    x = x * z
+    z = e * a
+"
+
+alloc _ladder := none
+
+proc _the_ladder(): Dict {
+    if _ladder == none {
+        alloc m := steps.Numbers(_number(_P), "a24 x1 x z xx zz a b c d e i j k l")
+        m.load(m.x("a24"), to_bytes([0x41, 0xDB, 1]))
+        _ladder := {
+            m: m,
+            row: steps.joined([
+                m.row("x = one \n z = zero \n xx = x1 \n zz = one"), steps.repeated(m.row(_RUNG), 255),
+                m.row("x , xx ? \n z , zz ?"), m.row(_INVERSE), m.row("x = x * i")
+            ])
+        }
+    }
+    return _ladder
+}
+
+# What both sides find from their own secret and the other's public key; with
+# nine as the other's key, the public key of a secret. All zero when the
+# other's key is one of the few that give everybody the same: turn such a one
+# down.
+proc agree(secret: [Int], theirs: [Int]): [Int] {
+    alloc it := _the_ladder()
+    alloc x := to_bytes(theirs[:32])
+    x[31] := x[31] & 0x7F
+    it.m.load(it.m.x("x1"), x)
+    alloc k := _clamped(secret)
+    # change places where a bit is another one than that before
+    alloc holes := bytes_repeat(0, 512)
+    alloc last := 0
+    for i in 0..255 {
+        alloc t := 254 - i
+        alloc bit := k[t >> 3] >> (t & 7) & 1
+        holes[2 * i] := last ^ bit
+        holes[2 * i + 1] := last ^ bit
+        last := bit
+    }
+    holes[510] := last
+    holes[511] := last
+    it.m.run(steps.filled(it.row, holes))
+    return it.m.plain(it.m.x("x"))
+}
+
+proc _clamped(secret: [Int]): Bytes {
+    alloc k := to_bytes(secret[:32])
+    k[0] := k[0] & 0xF8
+    k[31] := k[31] & 0x7F | 0x40
+    return k
+}
+
+# The base point has the tables of Ed25519: the same point there, and back to this way of writing it
+proc agree_public(secret: [Int]): [Int] {
+    alloc it := _the_tables()
+    _base_times(it, _clamped(secret))
+    it.m.run(it.to_x25519)
+    return it.m.plain(it.m.x("x"))
+}
+
+# --- points of Ed25519 ----------------------------------------------------------------
+#
+# A point is X, Y, Z, T with x = X / Z, y = Y / Z and x y = T / Z. The formulas (Hisil, Wong, Carter and Dawson, 2008) are
+# right for every two points, also for equal ones and for the neutral one. What is added lies ready as p = y + x, m = y - x
+# and t = 2 d x y, with Z = 1; or with z = 2 Z and all four times Z.
+
+alloc _NAMES := "dd d2 root X Y Z T x y z t p m a b c e f g h i j k l "
+
+alloc _DOUBLE := "
+    a = X ^ 1
+    b = Y ^ 1
+    c = Z ^ 1
+    c = c + c
+    e = X + Y
+    e = e ^ 1
+    e = e - a
+    e = e - b
+    g = b - a
+    f = g - c
+    h = zero - a
+    h = h - b
+    X = e * f
+    Y = g * h
+    Z = f * g
+"
+alloc _AND_T := " T = e * h"
+
+# `twice` is two times the product of both Z.
+proc _add(twice: String): String {
+    return f"
+        a = Y - X
+        b = Y + X
+        a = a * m
+        b = b * p
+        c = T * t
+        g = {twice}
+        e = b - a
+        f = g - c
+        g = g + c
+        h = b + a
+        X = e * f
+        Y = g * h
+        T = e * h
+        Z = f * g
+    "
+}
+
+alloc _READY := "
+    p = y + x
+    m = y - x
+    t = x * y
+    t = t * d2
+"
+
+alloc _tables := none
+
+proc _the_tables(): Dict {
+    if _tables == none { _tables := _made() }
+    return _tables
+}
+
+# A secret of 256 bits is cut into four rows of 64 bits, each of 4 digits of 16 bits. Table j has
+# the sums of 2^(64 j) B, 2^(64 j + 16) B, 2^(64 j + 32) B and 2^(64 j + 48) B: entry n those whose bit in n is 1.
+proc _made(): Dict {
+    alloc m := steps.Numbers(_number(_P), _NAMES + "u*16 p0*16 m0*16 t0*16 p1*16 m1*16 t1*16 p2*16 m2*16 t2*16 p3*16 m3*16 t3*16")
+    _constants(m)
+    alloc [X, Y, Z, T] := [m.x("X"), m.x("Y"), m.x("Z"), m.x("T")]
+    alloc double := m.row(_DOUBLE + _AND_T)
+    alloc add := m.row(_add("Z + Z"))
+    alloc ready := m.row(_READY)
+    alloc inverse := m.row(_INVERSE)
+    alloc sixteen := steps.repeated(m.row(_DOUBLE), 15)[0] + double[0]
+
+    m.load(m.x("x"), _number("216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51a"))
+    m.load(m.x("y"), _number("6666666666666666666666666666666666666666666666666666666666666658"))
+    m.run(m.row("X = x \n Y = y \n Z = one \n T = x * y")[0])
+    for j in 0..4 {
+        alloc [p, q, t] := [m.x("p" + j), m.x("m" + j), m.x("t" + j)]
+        # First x, y and 1 / z of each entry, and of the next power of 2 for the table behind
+        for i in 0..4 {
+            alloc one := 1 << i
+            m.run(m.row("z = Z")[0] + inverse[0] + m.row("x = X * i \n y = Y * i")[0] + steps.copied(p + one, m.x("x")) + steps.copied(q + one, m.x("y")))
+            m.run(sixteen)
+        }
+        # the point that waits for its turn
+        alloc kept := [m.plain(r) for r in [X, Y, Z, T]]
+        for n in 1..16 {
+            alloc top := n >= 8 ? 8 : n >= 4 ? 4 : n >= 2 ? 2 : 1
+            if n > top {
+                alloc rest := n - top
+                m.run(steps.copied(X, p + rest) + steps.copied(Y, q + rest) + steps.copied(Z, 1) + m.row("T = X * Y")[0] +
+                    steps.copied(m.x("x"), p + top) + steps.copied(m.x("y"), q + top) + ready[0] + add[0] + m.row("z = Z")[0] + inverse[0] +
+                    m.row("x = X * i \n y = Y * i")[0] + steps.copied(p + n, m.x("x")) + steps.copied(q + n, m.x("y")))
+            }
+        }
+        for n in 0..16 {
+            if n == 0 { m.run(m.row("x = zero \n y = one")[0]) } else { m.run(steps.copied(m.x("x"), p + n) + steps.copied(m.x("y"), q + n)) }
+            m.run(ready[0] + steps.copied(p + n, m.x("p")) + steps.copied(q + n, m.x("m")) + steps.copied(t + n, m.x("t")))
+        }
+        for i, r in [X, Y, Z, T] { m.load(r, kept[i]) }
+    }
+
+    alloc column := [m.row(_DOUBLE + _AND_T)]
+    for j in 0..4 { append(column, m.row(f"p = p{j} ? \n m = m{j} ? \n t = t{j} ?" + _add("Z + Z"))) }
+    return {
+        m: m,
+        row: steps.joined([m.row("X = zero \n Y = one \n Z = one \n T = zero"), steps.repeated(steps.joined(column), 16)]),
+        add_any: m.row(_add("Z * z"))[0],
+        flat: steps.joined([m.row("z = Z"), inverse, m.row("x = X * i \n y = Y * i")])[0],
+        # x of the other way to write it is (1 + y) / (1 - y)
+        to_x25519: steps.joined([m.row("z = Z - Y"), inverse, m.row("x = Z + Y \n x = x * i")])[0]
+    }
+}
+
+proc _constants(m) {
+    m.load(m.x("dd"), _number("52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3"))
+    m.load(m.x("root"), _number("2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0"))
+    m.run(m.row("d2 = dd + dd")[0])
+}
+
+# X, Y, Z, T := n times the base point, for a secret n of 32 bytes
+proc _base_times(it: Dict, n: Bytes) {
+    alloc holes := bytes_repeat(0, 192)
+    alloc at := 0
+    for i in 0..16 {
+        # bit 15 - i of each digit of 16 bits
+        alloc byte := 1 - (i >> 3)
+        alloc bit := 15 - i & 7
+        for j in 0..4 {
+            alloc from := 8 * j + byte
+            alloc v := (n[from] >> bit & 1) | (n[from + 2] >> bit & 1) << 1 | (n[from + 4] >> bit & 1) << 2 | (n[from + 6] >> bit & 1) << 3
+            holes[at] := v
+            holes[at + 1] := v
+            holes[at + 2] := v
+            at += 3
+        }
+    }
+    it.m.run(steps.filled(it.row, holes))
+}
+
+proc _encoded(it: Dict): Bytes {
+    alloc m := it.m
+    m.run(it.flat)
+    alloc out := m.plain(m.x("y"))
+    out[31] := out[31] | (m.plain(m.x("x"), 1)[0] & 1) << 7
+    return out
+}
+
+# --- signatures -----------------------------------------------------------------------
+
+alloc _order := none
+
+proc _the_order(): Dict {
+    if _order == none {
+        alloc m := steps.Numbers(_number(_L), "r k a")
+        _order := {m: m, sum: m.row("a = k * a \n r = r + a")[0]}
+    }
+    return _order
+}
+
+proc _digest(parts: [List]): Bytes {
+    alloc h := crypto.Digest("sha512")
+    for part in parts { h.add(part) }
+    return h.end()
+}
+
+# The secret number, and what the numbers that are used once are made with
+proc _halves(seed: [Int]): [Bytes] {
+    alloc h := _digest([seed])
+    return [_clamped(h), h[32:]]
+}
+
+proc public_key(seed: [Int]): [Int] {
+    alloc it := _the_tables()
+    _base_times(it, _halves(seed)[0])
+    return _encoded(it)
+}
+
+# The signature of `message` with the key that `seed` stands for. `pub` is its
+# public key, so that it does not have to be found again; it must be that one.
+proc sign(seed: [Int], message: [Int], pub: [Int]): [Int] {
+    alloc [a, prefix] := _halves(seed)
+    alloc order := _the_order()
+    alloc m := order.m
+    alloc [r, k] := [m.x("r"), m.x("k")]
+    m.load(r, _digest([prefix, message]))
+    alloc it := _the_tables()
+    _base_times(it, m.plain(r))
+    alloc first := _encoded(it)
+    m.load(k, _digest([first, pub, message]))
+    m.load(m.x("a"), a)
+    m.run(order.sum)
+    return first + m.plain(r)
+}
+
+alloc _checker := none
+
+# For what is public: a point of one's own choice, whose multiples from 1 to 15 are in the four tables. The names in
+# front are those of the tables above, so that the same rows work here.
+proc _the_checker(): Dict {
+    if _checker == none {
+        alloc m := steps.Numbers(_number(_P), _NAMES + "u v w q0*16 q1*16 q2*16 q3*16")
+        _constants(m)
+        _checker := {
+            m: m,
+            double: m.row(_DOUBLE)[0], double_t: m.row(_DOUBLE + _AND_T)[0],
+            add: m.row(_add("Z * z"))[0],
+            ready: m.row("p = Y + X \n m = Y - X \n z = Z + Z \n t = T * d2")[0],
+            # x = u v^3 (u v^7)^((p-5)/8), and perhaps times the root of -1
+            root: steps.joined([
+                m.row("a = y ^ 1 \n u = a - one \n v = a * dd \n v = v + one \n w = v ^ 1 \n w = w * v \n z = w ^ 1 \n z = z * v \n z = z * u \n g = z"),
+                m.row(_INVERSE), m.row("j = j ^ 2 \n j = j * g \n x = u * w \n x = x * j \n a = x ^ 1 \n a = a * v \n b = a + u \n a = a - u")
+            ])[0],
+            other: m.row("x = x * root")[0], minus: m.row("x = zero - x")[0], point: m.row("X = x \n Y = y \n Z = one \n T = x * y")[0]
+        }
+    }
+    return _checker
+}
+
+# The point that 32 bytes stand for into X, Y, Z, T. False when there is no such point.
+proc _point(it: Dict, b: [Int], minus: Int): Bool {
+    alloc m := it.m
+    alloc plain := to_bytes(b[:32])
+    plain[31] := plain[31] & 0x7F
+    m.load(m.x("y"), plain)
+    if m.plain(m.x("y")) != plain { return false }
+    m.run(it.root)
+    if m.plain(m.x("a")) != _ZERO {
+        if m.plain(m.x("b")) != _ZERO { return false }
+        m.run(it.other)
+    }
+    alloc x := m.plain(m.x("x"))
+    alloc sign := b[31] >> 7
+    if x == _ZERO and sign == 1 { return false }
+    if x[0] & 1 != sign ^ minus { m.run(it.minus) }
+    m.run(it.point)
+    return true
+}
+
+# Did the holder of the key `pub` sign this message?
+proc verify(pub: [Int], message: [Int], sig: [Int]): Bool {
+    if length(pub) != 32 or length(sig) != 64 { return false }
+    alloc order := _the_order().m
+    alloc s := to_bytes(sig[32:])
+    order.load(order.x("r"), s)
+    # one signature must not be written in two ways
+    if order.plain(order.x("r")) != s { return false }
+    order.load(order.x("k"), _digest([sig[:32], pub, message]))
+    alloc k := order.plain(order.x("k"))
+
+    # - k times the key
+    alloc c := _the_checker()
+    if not _point(c, pub, 1) { return false }
+    alloc m := c.m
+    alloc [q0, q1, q2, q3] := [m.x("q0"), m.x("q1"), m.x("q2"), m.x("q3")]
+    alloc [p, q, z, t] := [m.x("p"), m.x("m"), m.x("z"), m.x("t")]
+    alloc table := c.ready + steps.copied(q0 + 1, p) + steps.copied(q1 + 1, q) + steps.copied(q2 + 1, z) + steps.copied(q3 + 1, t)
+    alloc first := steps.copied(p, q0 + 1) + steps.copied(q, q1 + 1) + steps.copied(z, q2 + 1) + steps.copied(t, q3 + 1)
+    for n in 2..16 {
+        table := table + first + c.add + c.ready + steps.copied(q0 + n, p) + steps.copied(q1 + n, q) + steps.copied(q2 + n, z) + steps.copied(q3 + n, t)
+    }
+    m.run(table + m.row("X = zero \n Y = one \n Z = one \n T = zero")[0])
+    alloc often := c.double + c.double + c.double + c.double_t
+    alloc walk := to_bytes([])
+    alloc i := 63
+    loop i >= 0 {
+        alloc n := k[i >> 1] >> (4 * (i & 1)) & 15
+        walk := walk + often
+        if n > 0 { walk := walk + steps.copied(p, q0 + n) + steps.copied(q, q1 + n) + steps.copied(z, q2 + n) + steps.copied(t, q3 + n) + c.add }
+        i -= 1
+    }
+    m.run(walk + c.ready)
+    alloc ready := [m.plain(r) for r in [p, q, z, t]]
+
+    # and s times the base point have to be the point in the first half
+    alloc it := _the_tables()
+    _base_times(it, s)
+    for i, name in ["p", "m", "z", "t"] { it.m.load(it.m.x(name), ready[i]) }
+    it.m.run(it.add_any)
+    return _encoded(it) == sig[:32]
+}

@@ -116,10 +116,13 @@ proc from_hex(s: String): List {
 }
 
 # Bytes in Base64 (RFC 4648), with `=` at the end where it is needed: letters and digits that
-# pass where only text may, four for three bytes.
+# pass where only text may, four for three bytes. With `true` as `url` it is the kind for
+# addresses, names of files and tokens (JWT, PKCE): `-` and `_` in place of `+` and `/`, and no
+# `=` at the end.
 #
 #     bytes.base64_encode([255, 0])              # "/wA="
-proc base64_encode(b: List | String): String {
+#     bytes.base64_encode([255, 0], true)        # "_wA"
+proc base64_encode(b: List | String, url: Bool := false): String {
     alloc raw := _as_bytes(b, "base64_encode")
     alloc n := length(raw)
     if n == 0 {
@@ -149,16 +152,22 @@ proc base64_encode(b: List | String): String {
         out[j + 1] := _B64_ALPHA[(x >> 12) & 0x3F]
         out[j + 2] := _B64_ALPHA[(x >> 6) & 0x3F]
     }
-    return bytes_to_string(out)
+    if not url { return bytes_to_string(out) }
+    for k in 0..out_len {
+        if out[k] == 43 { out[k] := 45 } elif out[k] == 47 { out[k] := 95 }
+    }
+    return bytes_to_string(rem == 0 ? out : out[:out_len - 3 + rem])
 }
 
 # The bytes that a text in Base64 stands for. Blanks and line ends in it do not count; a
-# letter that does not belong there, or an end that is missing, is a `ValueError`.
+# letter that does not belong there, or an end that is missing, is a `ValueError`. With `true` as
+# `url` it is the kind for addresses, in which there are no blanks, and `=` at the end may be missing.
 #
 #     bytes_to_string(bytes.base64_decode("QWRh")) # "Ada"
 #     bytes.base64_decode("QWR")                 # ValueError
-proc base64_decode(s: String): List {
-    alloc raw := string_bytes(s)
+#     bytes.base64_decode("_wA", true)           # to_bytes([255, 0])
+proc base64_decode(s: String, url: Bool := false): List {
+    alloc raw := url ? _from_url(string_bytes(s)) : string_bytes(s)
     alloc rn := length(raw)
     alloc clean := to_bytes([])
     alloc i := 0
@@ -233,6 +242,80 @@ proc base64_decode(s: String): List {
     }
 
     return out
+}
+
+# The kind for addresses as the usual one.
+proc _from_url(b) {
+    b := to_bytes(b)
+    for i in 0..length(b) {
+        alloc c := b[i]
+        if c == 45 { b[i] := 43 } elif c == 95 { b[i] := 47 } elif c == 43 or c == 47 or c <= 32 {
+            raise("ValueError", f"bytes.base64_decode: invalid base64url character at offset {i}")
+        }
+    }
+    alloc missing := (4 - length(b) % 4) % 4
+    # One letter alone is not even one byte, and what has `=` has all of them.
+    if missing == 3 or missing > 0 and b[-1] == 61 { raise("ValueError", f"bytes.base64_decode: invalid base64url length {length(b)}") }
+    return missing == 0 ? b : b + bytes_repeat(61, missing)
+}
+
+# How many bytes the letter at b[i] has, in UTF-8. When there is none, how many of them are the
+# beginning of one and no more than that, below 0.
+proc _letter(b, i) {
+    alloc c := b[i]
+    if c < 128 { return 1 }
+    alloc more := c < 194 or c > 244 ? 0 : c < 224 ? 1 : c < 240 ? 2 : 3
+    if more == 0 { return -1 }
+    alloc least := c == 224 ? 160 : c == 240 ? 144 : 128
+    alloc most := c == 237 ? 159 : c == 244 ? 143 : 191
+    for k in 1..more + 1 {
+        if i + k >= length(b) or b[i + k] < least or b[i + k] > most { return -k }
+        least := 128
+        most := 191
+    }
+    return more + 1
+}
+
+# Where bytes stop being a text in UTF-8: the place of the first one that cannot stand there, or
+# -1 when all of them are a text. `bytes_to_string` does not look.
+#
+#     bytes.utf8_error("Müller")                 # -1
+#     bytes.utf8_error([77, 252, 108, 108])      # 1
+proc utf8_error(b: List | String, from: Int := 0): Int {
+    alloc raw: Bytes := _as_bytes(b, "utf8_error")
+    alloc n := length(raw)
+    alloc i := from < 0 ? 0 : from
+    loop true {
+        loop i < n and raw[i] < 128 { i += 1 }
+        if i >= n { return -1 }
+        # Most letters of European languages.
+        if raw[i] >= 194 and raw[i] < 224 and i + 1 < n and (raw[i + 1] & 192) == 128 {
+            i += 2
+            continue
+        }
+        alloc size := _letter(raw, i)
+        if size < 0 { return i }
+        i += size
+    }
+}
+
+# The text that bytes are in UTF-8, with the sign U+FFFD, a question mark in a black diamond, in place
+# of what is none, as browsers show it.
+#
+#     bytes.utf8_text([77, 252, 108, 108]) == "M\u{FFFD}ll"   # true
+proc utf8_text(b: List | String): String {
+    alloc raw := _as_bytes(b, "utf8_text")
+    alloc at := utf8_error(raw)
+    if at < 0 { return bytes_to_string(raw) }
+    alloc out := []
+    alloc from := 0
+    loop at >= 0 {
+        append(out, bytes_to_string(raw[from:at]))
+        from := at - _letter(raw, at)
+        at := utf8_error(raw, from)
+    }
+    append(out, bytes_to_string(raw[from:]))
+    return list_join(out, "\u{FFFD}")
 }
 
 # The number in the 2 bytes from `off` on, lowest first.
@@ -483,48 +566,14 @@ proc concat(chunks: List): List {
 }
 
 # Where `needle` begins in `haystack`, from `start` on: an index, or -1. A `start` below 0
-# counts from the end.
+# counts from the end. Each call copies what is no byte list yet: to look for many things in
+# something large, make one with `to_bytes` and use the builtin `bytes_find`.
 #
-#     bytes.find([1, 2, 3, 2, 3], [2, 3], 0)     # 1
+#     bytes.find([1, 2, 3, 2, 3], [2, 3])        # 1
 #     bytes.find([1, 2, 3, 2, 3], [2, 3], 2)     # 3
-#     bytes.find("Ada", "x", 0)                  # -1
-proc find(haystack: List | String, needle: List | String, start: Int): Int {
-    alloc h := _as_bytes(haystack, "find")
-    alloc nd := _as_bytes(needle, "find")
-    alloc hn := length(h)
-    alloc nn := length(nd)
-    alloc pos := start
-    if pos < 0 {
-        pos := hn + pos
-        if pos < 0 {
-            pos := 0
-        }
-    }
-    if nn == 0 {
-        if pos <= hn {
-            return pos
-        }
-        return -1
-    }
-    if pos + nn > hn {
-        return -1
-    }
-    alloc first := nd[0]
-    alloc limit := hn - nn
-    alloc i := pos
-    loop i <= limit {
-        if h[i] == first {
-            alloc j := 1
-            loop j < nn and h[i + j] == nd[j] {
-                j += 1
-            }
-            if j == nn {
-                return i
-            }
-        }
-        i += 1
-    }
-    return -1
+#     bytes.find("Ada", "x")                     # -1
+proc find(haystack: List | String, needle: List | String, start: Int := 0): Int {
+    return bytes_find(_as_bytes(haystack, "find"), _as_bytes(needle, "find"), start)
 }
 
 # Each byte of `a` with one of `b` in turn, by exclusive or: doing it twice gives `a` again.

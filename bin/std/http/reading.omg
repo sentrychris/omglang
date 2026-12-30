@@ -1,0 +1,395 @@
+;;;omg
+
+# std/http/reading.omg: requests, from bytes. A part of std/http, not promised to anybody.
+#
+# Everything here comes from strangers. What can be read in two ways is refused, because
+# something between them and us (a proxy, a cache) may have read it in the other: that is
+# how one request is hidden in another.
+
+import "text.omg" as text
+import "forms.omg" as forms
+import "utf8.omg" as utf8
+
+alloc CR := 13
+alloc LF := 10
+
+# Which bytes may be in a name of a computer, or a number of the old kind, and which in one of the new kind.
+alloc _NAME := text.set_of("-._~")
+alloc _INSIDE := text.set_of(":.%-_~")
+
+proc bad(status: Int, why: String): Dict { return {error: status, why: why} }
+
+# Is this a name or a number of a computer, with or without a port, and nothing else? Programs put it
+# into links and pages. Nothing at all is good too: some clients say that they do not know.
+proc is_place(s: String): Bool {
+    alloc b := string_bytes(s)
+    alloc n := length(b)
+    alloc i := 0
+    if n > 0 and b[0] == 91 {
+        i := 1
+        loop i < n and _INSIDE[b[i]] { i += 1 }
+        if i == 1 or i == n or b[i] != 93 { return false }
+        i += 1
+    } else {
+        loop i < n and _NAME[b[i]] { i += 1 }
+    }
+    if i == n { return true }
+    if i == 0 or b[i] != 58 { return false }
+    i += 1
+    loop i < n {
+        if b[i] < 48 or b[i] > 57 { return false }
+        i += 1
+    }
+    return true
+}
+
+# The index just past the blank line that ends a request head, looking from `from`; -1 when
+# the head is not all there yet. Lines may end in CR LF or in LF alone.
+proc find_head_end(buf: [Int], from: Int): Int {
+    alloc n := length(buf)
+    alloc i := from
+    loop i < n {
+        if buf[i] == LF {
+            if i + 1 < n and buf[i + 1] == LF { return i + 2 }
+            if i + 2 < n and buf[i + 1] == CR and buf[i + 2] == LF { return i + 3 }
+        }
+        i += 1
+    }
+    return -1
+}
+
+# Decode the %XX of buf[from:to] and take out "." and ".." segments and doubled slashes.
+# Returns the path, or none when it is malformed or climbs above the root.
+proc normalize_path(buf: [Int], from: Int, to: Int): String? {
+    alloc dec := to_bytes([])
+    alloc i := from
+    loop i < to {
+        alloc ch := buf[i]
+        if ch == 37 {
+            if i + 2 >= to { return none }
+            alloc hi := text.hex_val(buf[i + 1])
+            alloc lo := text.hex_val(buf[i + 2])
+            if hi < 0 or lo < 0 { return none }
+            ch := hi * 16 + lo
+            i += 2
+        }
+        if ch == 0 { return none }
+        append(dec, ch)
+        i += 1
+    }
+    alloc n := length(dec)
+    alloc segs := []              # [start, end) of each segment kept
+    alloc open_end := true        # does the path end in a slash?
+    alloc start := 1
+    i := 1
+    loop i <= n {
+        if i == n or dec[i] == 47 {
+            alloc size := i - start
+            open_end := true
+            if size == 2 and dec[start] == 46 and dec[start + 1] == 46 {
+                if length(segs) == 0 { return none }
+                list_pop(segs)
+            } elif size > 1 or (size == 1 and dec[start] != 46) {
+                append(segs, [start, i])
+                open_end := i < n
+            }
+            start := i + 1
+        }
+        i += 1
+    }
+    alloc out := to_bytes([])
+    for seg in segs {
+        append(out, 47)
+        out += dec[seg[0]:seg[1]]
+    }
+    if open_end { append(out, 47) }
+    return utf8.is_utf8(out) ? bytes_to_string(out) : none
+}
+
+# The request target at buf[from:to]: what was sent, the tidied path, the query, and the
+# host when it is a whole address ("http://host/path", as for a proxy).
+proc parse_target(buf: [Int], from: Int, to: Int): Dict {
+    alloc q := -1                 # where "?" or "#" is
+    alloc plain := true           # nothing in the path to decode or tidy
+    alloc ascii_only := true
+    alloc i := from
+    loop i < to {
+        alloc ch := buf[i]
+        if ch <= 32 or ch == 127 { return bad(400, "malformed request target") }
+        if ch > 127 { ascii_only := false }
+        if q < 0 {
+            if ch == 63 or ch == 35 {
+                q := i
+            } elif ch == 37 {
+                plain := false
+            } elif ch == 47 and i + 1 < to and (buf[i + 1] == 47 or buf[i + 1] == 46) {
+                plain := false
+            }
+        }
+        i += 1
+    }
+    if not ascii_only and not utf8.is_utf8(buf[from:to]) { return bad(400, "malformed request target") }
+    alloc raw := bytes_to_string(buf[from:to])
+    alloc path_end := q >= 0 ? q : to
+    alloc path := ""
+    alloc host := ""
+    if buf[from] != 47 {
+        if raw == "*" {
+            path := "*"
+        } else {
+            alloc low := text.lower(bytes_to_string(buf[from:to - from > 8 ? from + 8 : to]))
+            alloc skip := text.starts_with(low, "http://") ? 7 : (low == "https://" ? 8 : 0)
+            if skip == 0 { return bad(400, "malformed request target") }
+            alloc slash := text.index_of(buf, 47, from + skip)
+            if slash < 0 or slash > path_end { slash := path_end }
+            host := bytes_to_string(buf[from + skip:slash])
+            if host == "" or not is_place(host) { return bad(400, "malformed request target") }
+            if slash == path_end {
+                path := "/"
+            } else {
+                from := slash
+                plain := false
+            }
+        }
+    }
+    if path == "" {
+        if plain {
+            path := bytes_to_string(buf[from:path_end])
+        } else {
+            alloc tidy := normalize_path(buf, from, path_end)
+            if tidy == none { return bad(400, "malformed path") }
+            path := tidy
+        }
+    }
+    alloc query_string := ""
+    if q >= 0 and buf[q] == 63 {
+        alloc qend := text.index_of(buf, 35, q)
+        if qend < 0 or qend > to { qend := to }
+        query_string := bytes_to_string(buf[q + 1:qend])
+    }
+    return {target: raw, path: path, query_string: query_string, host: host}
+}
+
+# Does a comma-separated header value (already in lower case) list `word`?
+proc has_token(value: String, word: String): Bool {
+    if value == word { return true }
+    for part in text.split(value, ",") {
+        if text.trim(part) == word { return true }
+    }
+    return false
+}
+
+# Turn the head at buf[:end] into a request. Returns the request, or {error: status, why:
+# text}. Header names are made lower case in place.
+proc parse_head(buf: [Int], end: Int): Dict {
+    alloc eol := text.index_of(buf, LF, 0)
+    alloc stop := eol
+    if stop > 0 and buf[stop - 1] == CR { stop -= 1 }
+
+    # METHOD SP target SP HTTP/1.x
+    alloc a := 0
+    loop a < stop and buf[a] != 32 { a += 1 }
+    if a == 0 or a > 32 or a >= stop { return bad(400, "malformed request line") }
+    for i in 0..a { if not text.TOKEN[buf[i]] { return bad(400, "malformed method") } }
+    alloc b := a + 1
+    loop b < stop and buf[b] != 32 { b += 1 }
+    if b == a + 1 or b >= stop { return bad(400, "malformed request line") }
+    alloc version := bytes_to_string(buf[b + 1:stop])
+    if version != "HTTP/1.1" and version != "HTTP/1.0" {
+        if not text.starts_with(version, "HTTP/") or length(version) != 8 { return bad(400, "malformed request line") }
+        # Whoever speaks 1.2 understands 1.1 as well (RFC 9110, 2.5).
+        if version[:7] != "HTTP/1." or version[7] < "2" or version[7] > "9" { return bad(505, "only HTTP/1.0 and HTTP/1.1 are spoken here") }
+        version := "HTTP/1.1"
+    }
+    alloc req := parse_target(buf, a + 1, b)
+    if has_key(req, "error") { return req }
+    req.method := bytes_to_string(buf[:a])
+    req.version := version[5:]
+
+    alloc headers := {}
+    alloc count := 0
+    alloc p := eol + 1
+    loop p < end {
+        alloc q := text.index_of(buf, LF, p)
+        alloc lend := q
+        if lend > p and buf[lend - 1] == CR { lend -= 1 }
+        if lend == p { break }
+        if buf[p] == 32 or buf[p] == 9 { return bad(400, "folded header line") }
+        alloc k := p
+        loop k < lend and buf[k] != 58 {
+            alloc ch := buf[k]
+            if not text.TOKEN[ch] { return bad(400, "malformed header name") }
+            if ch >= 65 and ch <= 90 { buf[k] := ch + 32 }
+            k += 1
+        }
+        if k == p or k == lend { return bad(400, "malformed header line") }
+        alloc vs := k + 1
+        loop vs < lend and (buf[vs] == 32 or buf[vs] == 9) { vs += 1 }
+        alloc ve := lend
+        loop ve > vs and (buf[ve - 1] == 32 or buf[ve - 1] == 9) { ve -= 1 }
+        alloc j := vs
+        alloc ascii_only := true
+        loop j < ve {
+            if buf[j] < 32 and buf[j] != 9 or buf[j] == 127 { return bad(400, "control character in a header") }
+            if buf[j] > 127 { ascii_only := false }
+            j += 1
+        }
+        alloc name := bytes_to_string(buf[p:k])
+        alloc value := ascii_only ? bytes_to_string(buf[vs:ve]) : utf8.either(buf[vs:ve])
+        if has_key(headers, name) {
+            # A header sent twice is the same as one with both values, except where two
+            # values can only mean trouble.
+            if name == "host" or name == "transfer-encoding" or name == "content-length" {
+                return bad(400, f"the header {name} came twice")
+            }
+            headers[name] += (name == "cookie" ? "; " : ", ") + value
+        } else {
+            headers[name] := value
+        }
+        count += 1
+        if count > 100 { return bad(431, "too many headers") }
+        p := q + 1
+    }
+    if not has_key(headers, "host") {
+        if req.version == "1.1" { return bad(400, "missing host header") }
+    } else {
+        if not is_place(headers.host) { return bad(400, "malformed host header") }
+        # What stands in the address counts more than the header (RFC 9112, 3.2.2).
+        if req.host == "" { req.host := headers.host } else { headers.host := req.host }
+    }
+    req.headers := headers
+    req.params := {}
+    req.query := forms.parse_query(req.query_string)
+    req.body := to_bytes([])
+
+    # Does the client want the connection kept open after this?
+    alloc tokens := has_key(headers, "connection") ? text.lower(headers.connection) : ""
+    req.keep_alive := req.version == "1.1" ? not has_token(tokens, "close") : has_token(tokens, "keep-alive")
+    return req
+}
+
+# How the body of a request comes: its length, -1 for chunks, or a refusal.
+proc body_size(req: Dict, most: Int): Int | Dict {
+    alloc headers := req.headers
+    if has_key(headers, "transfer-encoding") {
+        if has_key(headers, "content-length") { return bad(400, "both transfer-encoding and content-length") }
+        if text.lower(headers["transfer-encoding"]) != "chunked" { return bad(501, "the only transfer-encoding understood is chunked") }
+        if req.version != "1.1" { return bad(400, "chunked needs HTTP/1.1") }
+        return -1
+    }
+    if not has_key(headers, "content-length") { return 0 }
+    alloc digits := string_bytes(headers["content-length"])
+    if length(digits) == 0 { return bad(400, "malformed content-length") }
+    alloc size := 0
+    for ch in digits {
+        if ch < 48 or ch > 57 { return bad(400, "malformed content-length") }
+        if size <= most { size := size * 10 + ch - 48 }
+    }
+    if size > most { return bad(413, f"the body may be {most} bytes at most") }
+    return size
+}
+
+# A chunked body, as it comes.
+#
+# Here every line has to end in CR LF, unlike in the head: proxies differ about the others,
+# and a chunk that ends elsewhere for one of the two is a request of its own (CVE-2025-22871).
+class Chunks {
+    proc init(most: Int, most_tail: Int) {
+        self.body := to_bytes([])
+        self.over := false
+        self._most := most
+        self._tail := most_tail         # bytes that may still come behind the last chunk
+        self._part := 0                 # 0 a size, 1 data, 2 the line end behind data, 3 trailers
+        self._left := 0
+        self._excess := 0
+    }
+
+    # Takes what it can from the beginning of `buf`: [how many bytes, none or a refusal].
+    proc take(buf: [Int]): List {
+        alloc n := length(buf)
+        alloc p := 0
+        loop not self.over {
+            if self._part == 1 {
+                alloc size := n - p < self._left ? n - p : self._left
+                if size == 0 { break }
+                self.body += buf[p:p + size]
+                p += size
+                self._left -= size
+                if self._left == 0 { self._part := 2 }
+                continue
+            }
+            if self._part == 2 {
+                if n - p < 2 {
+                    if n - p == 1 and buf[p] != CR { return [p, bad(400, "malformed chunk")] }
+                    break
+                }
+                if buf[p] != CR or buf[p + 1] != LF { return [p, bad(400, "malformed chunk")] }
+                p += 2
+                self._part := 0
+                continue
+            }
+            alloc q := text.index_of(buf, LF, p)
+            alloc most := self._part == 0 ? 1024 : self._tail
+            if (q < 0 ? n : q) - p > most {
+                return [p, self._part == 0 ? bad(400, "malformed chunk size") : bad(431, "the trailers are too large")]
+            }
+            if q < 0 { break }
+            if q == p or buf[q - 1] != CR { return [p, bad(400, "a line of a chunked body does not end in CR LF")] }
+            alloc wrong := self._part == 0 ? self._size(buf, p, q - 1) : self._trailer(buf, p, q - 1)
+            if wrong != none { return [p, wrong] }
+            p := q + 1
+        }
+        return [p, none]
+    }
+
+    # "1a" or "1a;name=value", in buf[p:q].
+    proc _size(buf: [Int], p: Int, q: Int): Dict? {
+        alloc size := 0
+        alloc k := p
+        loop k < q and text.hex_val(buf[k]) >= 0 {
+            if size <= self._most { size := size * 16 + text.hex_val(buf[k]) }
+            k += 1
+        }
+        alloc digits := k - p
+        loop k < q and (buf[k] == 32 or buf[k] == 9) { k += 1 }
+        if digits == 0 or digits > 16 or k < q and buf[k] != 59 { return bad(400, "malformed chunk size") }
+        loop k < q {
+            if buf[k] < 32 and buf[k] != 9 or buf[k] == 127 { return bad(400, "malformed chunk size") }
+            k += 1
+        }
+        # What stands behind the ";" is for nobody. Much of it for few bytes is there to keep
+        # us busy.
+        self._excess += q - p - 16 - 2 * size
+        if self._excess < 0 { self._excess := 0 }
+        if self._excess > 16384 { return bad(400, "more marks between the chunks than they need") }
+        if size == 0 {
+            self._part := 3
+        } else {
+            if length(self.body) + size > self._most { return bad(413, f"the body may be {self._most} bytes at most") }
+            self._left := size
+            self._part := 1
+        }
+        return none
+    }
+
+    # The lines behind the last chunk are dropped, up to an empty one.
+    proc _trailer(buf: [Int], p: Int, q: Int): Dict? {
+        if q == p {
+            self.over := true
+            return none
+        }
+        self._tail -= q - p + 2
+        if self._tail < 0 { return bad(431, "the trailers are too large") }
+        alloc k := p
+        loop k < q and buf[k] != 58 {
+            if not text.TOKEN[buf[k]] { return bad(400, "malformed trailer") }
+            k += 1
+        }
+        if k == p or k == q { return bad(400, "malformed trailer") }
+        loop k < q {
+            if buf[k] < 32 and buf[k] != 9 or buf[k] == 127 { return bad(400, "malformed trailer") }
+            k += 1
+        }
+        return none
+    }
+}

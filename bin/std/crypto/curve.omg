@@ -1,0 +1,395 @@
+;;;omg
+
+# std/crypto/curve.omg: what P-256, P-384 and P-521 have in common: pairs of keys, agreeing on
+# a secret (ECDH) and signatures (ECDSA). A part of std/crypto. Use it through p256.omg,
+# p384.omg and p521.omg, which hold the numbers of each curve.
+#
+# Whatever works on a secret takes the same steps for every secret: no `if`, no end of a
+# loop and no place in a list depends on one, and choices are made by the steps of _omg_numbers (steps.omg). What
+# is no secret: whether a key is a number that is allowed.
+#
+# On the curve y^2 = x^3 - 3 x + b a point is kept as X, Y, Z, which stands for X / Z^2 and Y / Z^3. There
+# Z = 0 is the point that is nowhere, the zero of adding. The formulas are those of Bernstein and Lange's collection
+# (dbl-2001-b and madd-2007-bl without its shortcuts). Adding goes wrong when both points are the same or one is the
+# zero. The zero is looked after by two bits that are known beforehand: whether what is added is zero, and whether
+# there is anything yet. Both points are never the same here: in the two walks below the sum so far and
+# what is added are different multiples of one point, both less than n, and so is their sum.
+
+import "../bytes.omg" as bytes
+import "../crypto.omg" as crypto
+import "steps.omg" as steps
+
+alloc _NAMES := "b X Y Z x y d e f g a i X1 Y1 Z1 u*16 w*16 qx*16 qy*16 x0*16 y0*16 x1*16 y1*16 x2*16 y2*16 x3*16 y3*16"
+
+alloc _DOUBLE := "
+    d = Z ^ 1
+    g = Y ^ 1
+    f = X * g
+    a = X - d
+    e = X + d
+    a = a * e
+    e = a + a
+    a = e + a
+    Z = Y + Z
+    Z = Z ^ 1
+    Z = Z - g
+    Z = Z - d
+    f = f + f
+    f = f + f
+    e = f + f
+    X = a ^ 1
+    X = X - e
+    f = f - X
+    Y = a * f
+    g = g + g
+    g = g ^ 1
+    g = g + g
+    Y = Y - g
+"
+
+# d, e, g := X, Y, Z plus the point x, y
+alloc _SUM := "
+    d = Z ^ 1
+    a = x * d
+    e = Z * d
+    e = y * e
+    a = a - X
+    e = e - Y
+    g = Z * a
+    d = a ^ 1
+    a = a * d
+    d = X * d
+    f = e ^ 1
+    f = f - a
+    f = f - d
+    f = f - d
+    d = d - f
+    e = e * d
+    a = Y * a
+    e = e - a
+    d = f
+"
+
+# X, Y, Z plus x, y. The first three bits: there is nothing yet, so the sum is x, y. The others: x, y is not zero.
+alloc _ADD := _SUM + "
+    d = x if ?
+    e = y if ?
+    g = one if ?
+    X = d if ?
+    Y = e if ?
+    Z = g if ?
+"
+
+# `p`, `n` and `b` in hex, and the point `g` that all start from. n has `bits` bits, as p has.
+proc curve(bits: Int, p: String, n: String, b: String, g: [String]): Dict {
+    alloc size := (bits + 7) // 8
+    alloc m := steps.Numbers(steps.turned(bytes.from_hex(p)), _NAMES)
+    alloc o := steps.Numbers(steps.turned(bytes.from_hex(n)), "e d k r s i u*16")
+    m.load(m.x("b"), steps.turned(bytes.from_hex(b)))
+    alloc double := m.row(_DOUBLE)
+    alloc spacing := (bits + 15) // 16
+    alloc column := [double]
+    for j in 0..4 { append(column, m.row(f"x = x{j} ? \n y = y{j} ?" + _ADD)) }
+    alloc nothing := m.row("X = one \n Y = one \n Z = zero")
+    alloc windows := (bits + 3) // 4
+    return {
+        bits: bits, size: size, m: m, o: o, spacing: spacing, windows: windows, tables: false,
+        g: [steps.turned(bytes.from_hex(v)) for v in g],
+        double: double[0], sum: m.row(_SUM + "X = d \n Y = e \n Z = g")[0],
+        # i := 1 / Z
+        inverse: _to_inverse(m, "i", "Z"),
+        flat: m.row("d = i ^ 1 \n x = X * d \n d = d * i \n y = Y * d")[0],
+        from_g: steps.joined([nothing, steps.repeated(steps.joined(column), spacing)]),
+        walk: steps.joined([nothing, steps.repeated(steps.joined([steps.repeated(double, 4), m.row("x = qx ? \n y = qy ?" + _ADD)]), windows)]),
+        # x^3 - 3 x + b - y^2
+        on: m.row("d = x ^ 1 \n d = d - one \n d = d - one \n d = d - one \n d = d * x \n d = d + b \n e = y ^ 1 \n d = d - e")[0],
+        over_k: _to_inverse(o, "i", "k"), over_s: _to_inverse(o, "i", "s"),
+        signed: o.row("s = r * d \n s = s + e \n s = s * i")[0],
+        checked: o.row("e = e * i \n r = r * i")[0]
+    }
+}
+
+# x ^ (n - 2) is 1 / x modulo a prime n
+proc _to_inverse(m, to: String, x: String): Bytes {
+    alloc e := m.modulus[:]
+    alloc i := 0
+    alloc less := 2
+    loop less > 0 {
+        alloc v := e[i] - less
+        less := v < 0 ? 1 : 0
+        e[i] := v & 255
+        i += 1
+    }
+    return steps.power(m.x(to), m.x(x), e, m.x("u"))
+}
+
+# The points `from` to `to` of a table, whose x, y are in the registers xs + i and ys + i, get Z = 1. Their Z are in `u`.
+# One division does for all: of the product, from which the others are taken off again.
+proc _flatten(c: Dict, xs: Int, ys: Int, from: Int, to: Int) {
+    alloc m := c.m
+    alloc [u, w, Z, i] := [m.x("u"), m.x("w"), m.x("Z"), m.x("i")]
+    alloc out := steps.copied(w + from, u + from)
+    for k in from + 1..to { out := out + to_bytes([0, w + k, w + k - 1, u + k]) }
+    alloc back := to_bytes([])
+    alloc k := to - 1
+    alloc [X, Y, x, y] := [m.x("X"), m.x("Y"), m.x("x"), m.x("y")]
+    loop k >= from {
+        # 1 / Z of this one is in i, and that of all before it in Z
+        if k > from { back := back + to_bytes([0, i, Z, w + k - 1, 0, Z, Z, u + k]) } else { back := back + steps.copied(i, Z) }
+        back := back + steps.copied(X, xs + k) + steps.copied(Y, ys + k) + c.flat + steps.copied(xs + k, x) + steps.copied(ys + k, y)
+        k -= 1
+    }
+    m.run(out + steps.copied(Z, w + to - 1))
+    # the inverse works in u, whose numbers are needed again
+    alloc kept := [m.plain(u + k) for k in from..to]
+    m.run(c.inverse + steps.copied(Z, i))
+    for k, b in kept { m.load(u + from + k, b) }
+    m.run(back)
+}
+
+# The four tables for g. A secret has 16 digits of `spacing` bits. Entry e of table j is the sum of 2^(spacing (4 j + t)) g for
+# those t from 0 to 3 whose bit in e is 1.
+proc prepare(c: Dict) {
+    if c.tables { return none }
+    alloc m := c.m
+    alloc [X, Y, Z, x, y, u, qx, qy] := [m.x(v) for v in ["X", "Y", "Z", "x", "y", "u", "qx", "qy"]]
+    m.load(X, c.g[0])
+    m.load(Y, c.g[1])
+    m.run(steps.copied(Z, 1))
+    alloc often := to_bytes([])
+    for _ in 0..c.spacing { often := often + c.double }
+    for i in 0..16 { m.run(steps.copied(qx + i, X) + steps.copied(qy + i, Y) + steps.copied(u + i, Z) + often) }
+    _flatten(c, qx, qy, 0, 16)
+    for j in 0..4 {
+        alloc [xs, ys] := [m.x(f"x{j}"), m.x(f"y{j}")]
+        alloc out := steps.copied(xs, 1) + steps.copied(ys, 1) + steps.copied(u, 1)
+        for e in 1..16 {
+            alloc t := e >= 8 ? 3 : e >= 4 ? 2 : e >= 2 ? 1 : 0
+            alloc rest := e - (1 << t)
+            if rest == 0 {
+                out := out + steps.copied(xs + e, qx + 4 * j + t) + steps.copied(ys + e, qy + 4 * j + t) + steps.copied(u + e, 1)
+            } else {
+                out := out + steps.copied(X, xs + rest) + steps.copied(Y, ys + rest) + steps.copied(Z, u + rest) +
+                    steps.copied(x, qx + 4 * j + t) + steps.copied(y, qy + 4 * j + t) + c.sum +
+                    steps.copied(xs + e, X) + steps.copied(ys + e, Y) + steps.copied(u + e, Z)
+            }
+        }
+        m.run(out)
+        _flatten(c, xs, ys, 1, 16)
+    }
+    c.tables := true
+}
+
+# What fills the holes of an addition for the entry v of a table: twice the entry, three times whether nothing was there
+# yet, and three times whether something is added. Gives whether there is something now.
+proc _fill(holes: Bytes, at: Int, v: Int, any: Int): Int {
+    alloc some := v + 15 >> 4
+    alloc none_yet := any ^ 1
+    holes[at] := v
+    holes[at + 1] := v
+    holes[at + 2] := none_yet
+    holes[at + 3] := none_yet
+    holes[at + 4] := none_yet
+    holes[at + 5] := some
+    holes[at + 6] := some
+    holes[at + 7] := some
+    return any | some
+}
+
+# X, Y, Z := k g for a k of `size` bytes with the lowest first, which is less than n
+proc _from_g(c: Dict, k: Bytes) {
+    prepare(c)
+    alloc s := c.spacing
+    alloc more := k + bytes_repeat(0, 2 * s - c.size)
+    alloc holes := bytes_repeat(0, 32 * s)
+    alloc at := 0
+    alloc any := 0
+    alloc i := s - 1
+    loop i >= 0 {
+        for j in 0..4 {
+            alloc v := 0
+            for t in 0..4 {
+                alloc place := s * (4 * j + t) + i
+                v := v | (more[place >> 3] >> (place & 7) & 1) << t
+            }
+            any := _fill(holes, at, v, any)
+            at += 8
+        }
+        i -= 1
+    }
+    c.m.run(steps.filled(c.from_g, holes))
+}
+
+# X, Y, Z := k times the point in x, y
+proc _walk(c: Dict, k: Bytes) {
+    alloc m := c.m
+    alloc [X, Y, Z, x, y, u, qx, qy] := [m.x(v) for v in ["X", "Y", "Z", "x", "y", "u", "qx", "qy"]]
+    alloc out := steps.copied(qx, 1) + steps.copied(qy, 1) + steps.copied(qx + 1, x) + steps.copied(qy + 1, y) +
+        steps.copied(X, x) + steps.copied(Y, y) + steps.copied(Z, 1) + c.double
+    for i in 2..16 {
+        if i > 2 { out := out + c.sum }
+        out := out + steps.copied(qx + i, X) + steps.copied(qy + i, Y) + steps.copied(u + i, Z)
+    }
+    # c.sum needs x, y as they are
+    m.run(out)
+    _flatten(c, qx, qy, 2, 16)
+    alloc holes := bytes_repeat(0, 8 * c.windows)
+    alloc any := 0
+    for i in 0..c.windows {
+        alloc place := c.windows - 1 - i
+        any := _fill(holes, 8 * i, k[place >> 1] >> (4 * (place & 1)) & 15, any)
+    }
+    m.run(steps.filled(c.walk, holes))
+}
+
+# x and y of X, Y, Z, as bytes with the highest first
+proc _plain(c: Dict): [Bytes] {
+    alloc m := c.m
+    m.run(c.inverse + c.flat)
+    return [steps.turned(m.plain(m.x("x"), c.size)), steps.turned(m.plain(m.x("y"), c.size))]
+}
+
+# --- bytes ----------------------------------------------------------------------------
+
+# x, y := the point in the bytes 4, x, y. False if they are none of this curve.
+# All its points but the zero, which has no such bytes, can be multiplied without harm: n
+# is a prime.
+proc _point(c: Dict, b: [Int]): Bool {
+    if length(b) != 1 + 2 * c.size or b[0] != 4 { return false }
+    alloc m := c.m
+    alloc [x, y] := [steps.turned(to_bytes(b[1:1 + c.size])), steps.turned(to_bytes(b[1 + c.size:]))]
+    m.load(m.x("x"), x)
+    m.load(m.x("y"), y)
+    if m.plain(m.x("x"), c.size) != x or m.plain(m.x("y"), c.size) != y { return false }
+    m.run(c.on)
+    return m.plain(m.x("d")) == bytes_repeat(0, m.size)
+}
+
+proc is_point(c: Dict, b: [Int]): Bool { return _point(c, b) }
+
+# Is this number, the lowest byte first, from 1 to n - 1? `r` is lost.
+proc _is_fine(c: Dict, k: Bytes): Bool {
+    alloc o := c.o
+    o.load(o.x("r"), k)
+    alloc same := crypto.constant_time_eq(o.plain(o.x("r"), c.size), k)
+    alloc zero := crypto.constant_time_eq(k, bytes_repeat(0, c.size))
+    return same and not zero
+}
+
+# The number in the bytes of a secret key, the lowest first
+proc _secret(c: Dict, b: [Int]): Bytes {
+    if length(b) != c.size { raise("ValueError", f"a secret key of this curve has {c.size} bytes") }
+    alloc d := steps.turned(to_bytes(b))
+    if not _is_fine(c, d) { raise("ValueError", "this is no secret key: 0, or too large") }
+    return d
+}
+
+proc public_key(c: Dict, secret: [Int]): [Int] {
+    _from_g(c, _secret(c, secret))
+    alloc [x, y] := _plain(c)
+    return to_bytes([4]) + x + y
+}
+
+proc pair(c: Dict): [List] {
+    loop true {
+        alloc b := random_bytes(c.size)
+        b[0] := b[0] & 0xFF >> 8 * c.size - c.bits
+        # once in 2^32 it is not, for P-256: what is thrown away is no secret of anybody
+        if _is_fine(c, steps.turned(b)) { return [b, public_key(c, b)] }
+    }
+}
+
+proc agree(c: Dict, secret: [Int], theirs: [Int]): [Int] {
+    alloc d := _secret(c, secret)
+    if not _point(c, theirs) { raise("ValueError", "this is no point of the curve") }
+    _walk(c, d)
+    return _plain(c)[0]
+}
+
+# --- signatures -----------------------------------------------------------------------
+
+# The first bits of b, as many as n has, as a number with the lowest byte first
+proc _start_of(c: Dict, b: [Int]): Bytes {
+    alloc out := steps.turned(to_bytes(length(b) > c.size ? b[:c.size] : b))
+    alloc n := length(out)
+    alloc more := n == c.size ? 8 * c.size - c.bits : 0
+    if more > 0 {
+        for i in 0..n { out[i] := (out[i] | (i + 1 < n ? out[i + 1] : 0) << 8) >> more & 255 }
+    }
+    return out
+}
+
+# A number that is used once, made from the secret, the digest and `extra` (RFC 6979 with
+# HMAC-SHA-256). `state` is [key, v], and moves on.
+proc _once(c: Dict, state: [List]): Bytes {
+    loop true {
+        alloc b := to_bytes([])
+        loop 8 * length(b) < c.bits {
+            state[1] := crypto.hmac_sha256(state[0], state[1])
+            b := b + state[1]
+        }
+        alloc k := _start_of(c, b)
+        # should this one not do, the next one is made from here
+        state[0] := crypto.hmac_sha256(state[0], state[1] + to_bytes([0]))
+        state[1] := crypto.hmac_sha256(state[0], state[1])
+        if _is_fine(c, k) { return k }
+    }
+}
+
+proc sign(c: Dict, secret: [Int], digest: [Int], extra): [Int] {
+    alloc d := _secret(c, secret)
+    alloc o := c.o
+    alloc [e, r, s, k] := [o.x("e"), o.x("r"), o.x("s"), o.x("k")]
+    o.load(e, _start_of(c, digest))
+    alloc seed := secret + steps.turned(o.plain(e, c.size)) + (extra == none ? random_bytes(32) : extra)
+    alloc v := bytes_repeat(1, 32)
+    alloc key := crypto.hmac_sha256(bytes_repeat(0, 32), v + to_bytes([0]) + seed)
+    v := crypto.hmac_sha256(key, v)
+    key := crypto.hmac_sha256(key, v + to_bytes([1]) + seed)
+    alloc state := [key, crypto.hmac_sha256(key, v)]
+    alloc none_of_them := bytes_repeat(0, c.size)
+    loop true {
+        alloc once := _once(c, state)
+        _from_g(c, once)
+        o.load(r, steps.turned(_plain(c)[0]))
+        o.load(o.x("d"), d)
+        o.load(k, once)
+        # (e + r d) / k
+        o.run(c.over_k + c.signed)
+        alloc out := [steps.turned(o.plain(r, c.size)), steps.turned(o.plain(s, c.size))]
+        # both are public; that their steps are the same, too, lets tests/curves.sh count all of them
+        alloc empty := [crypto.constant_time_eq(b, none_of_them) for b in out]
+        if not empty[0] and not empty[1] { return out[0] + out[1] }
+    }
+}
+
+proc verify(c: Dict, point: [Int], digest: [Int], signature: [Int]): Bool {
+    if length(signature) != 2 * c.size { return false }
+    alloc [m, o] := [c.m, c.o]
+    alloc r := steps.turned(to_bytes(signature[:c.size]))
+    alloc s := steps.turned(to_bytes(signature[c.size:]))
+    if not _is_fine(c, s) or not _is_fine(c, r) or not _point(c, point) { return false }
+    o.load(o.x("e"), _start_of(c, digest))
+    o.load(o.x("s"), s)
+    o.run(c.over_s + c.checked)
+
+    # both multiples as they are, and then their sum, for which nothing is known beforehand
+    _walk(c, o.plain(o.x("r"), c.size))
+    alloc [x, y] := _plain(c)
+    alloc more := o.plain(o.x("e"), c.size)
+    if more != bytes_repeat(0, c.size) {
+        _from_g(c, more)
+        alloc [u, v] := _plain(c)
+        m.load(m.x("x"), steps.turned(x))
+        m.load(m.x("y"), steps.turned(y))
+        if x == u {
+            if y != v { return false }
+            m.run(steps.copied(m.x("X"), m.x("x")) + steps.copied(m.x("Y"), m.x("y")) + steps.copied(m.x("Z"), 1) + c.double)
+        } else {
+            m.run(c.sum)
+        }
+        x := _plain(c)[0]
+    }
+    o.load(o.x("r"), steps.turned(x))
+    return o.plain(o.x("r"), c.size) == r
+}

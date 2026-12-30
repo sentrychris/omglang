@@ -1,0 +1,237 @@
+;;;omg
+
+# std/http/files.omg: files as answers. A part of std/http, not promised to anybody.
+
+import "answers.omg" as answers
+import "dates.omg" as dates
+import "forms.omg" as forms
+import "text.omg" as text
+
+alloc MIME_TYPES := {
+    html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8",
+    css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8",
+    mjs: "text/javascript; charset=utf-8", json: "application/json",
+    map: "application/json", txt: "text/plain; charset=utf-8",
+    md: "text/markdown; charset=utf-8", csv: "text/csv; charset=utf-8",
+    xml: "application/xml", omg: "text/plain; charset=utf-8",
+    svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg",
+    jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
+    avif: "image/avif", ico: "image/x-icon", bmp: "image/bmp",
+    woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf", otf: "font/otf",
+    mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg",
+    mp4: "video/mp4", webm: "video/webm",
+    pdf: "application/pdf", zip: "application/zip", gz: "application/gzip",
+    tar: "application/x-tar", wasm: "application/wasm"
+}
+
+alloc OPTIONS := {
+    index: "index.html",        # served for a directory; "" for none
+    listing: false,             # list a directory that has no index
+    dotfiles: false,            # serve names that start with "."
+    cache_control: "no-cache",  # "" to send none
+    types: {}                   # extension -> content type, added to the table
+}
+
+proc options_of(given: Dict): Dict {
+    for name in given { if not has_key(OPTIONS, name) { raise("ValueError", f"http: there is no option '{name}' for files") } }
+    return {**OPTIONS, **given}
+}
+
+proc content_type_for(path: String, extra: Dict): String {
+    alloc i := length(path) - 1
+    loop i >= 0 and path[i] != "." and path[i] != "/" and path[i] != "\\" { i -= 1 }
+    if i < 0 or path[i] != "." { return "application/octet-stream" }
+    alloc ext := text.lower(path[i + 1:])
+    if has_key(extra, ext) { return extra[ext] }
+    return has_key(MIME_TYPES, ext) ? MIME_TYPES[ext] : "application/octet-stream"
+}
+
+# A number of just digits. More than a file can have counts as the largest one.
+proc _number(s: String): Int? {
+    if s == "" { return none }
+    alloc n := 0
+    for c in string_bytes(s) {
+        if c < 48 or c > 57 { return none }
+        if n < 1 << 55 { n := n * 10 + c - 48 }
+    }
+    return n
+}
+
+# What "Range: bytes=..." asks of a file of `size` bytes: [first, last], or [] when it asks
+# for nothing the file has, or none when it is not one range that we understand. The whole
+# file is sent then, also for several ranges: many small ones of one file have been
+# used to make servers send far more than they were asked for.
+proc parse_range(value: String, size: Int): [Int]? {
+    if text.lower(value[:6]) != "bytes=" { return none }
+    alloc spec := text.trim(value[6:])
+    alloc dash := str_find(spec, "-")
+    if dash < 0 { return none }
+    alloc first := text.trim(spec[:dash])
+    alloc last := text.trim(spec[dash + 1:])
+    if first == "" {
+        # "-N": the last N bytes.
+        alloc count := _number(last)
+        if count == none { return none }
+        if count == 0 or size == 0 { return [] }
+        return [count >= size ? 0 : size - count, size - 1]
+    }
+    alloc a := _number(first)
+    alloc b := last == "" ? size - 1 : _number(last)
+    if a == none or b == none or last != "" and b < a { return none }
+    if a >= size { return [] }
+    return [a, b >= size ? size - 1 : b]
+}
+
+# Does an If-None-Match or If-Match value name this ETag? With `weak`, W/"x" and "x" are
+# the same: what is packed has the first of the two.
+proc etag_matches(value: String, etag: String, weak: Bool): Bool {
+    if text.trim(value) == "*" { return true }
+    for part in text.split(value, ",") {
+        alloc tag := text.trim(part)
+        if weak and text.starts_with(tag, "W/") { tag := tag[2:] }
+        if tag == etag { return true }
+    }
+    return false
+}
+
+# A page listing the directory at fs_path, for the URL path given.
+proc listing_page(fs_path: String, url_path: String, dotfiles: Bool): Dict {
+    alloc title := f"Index of {text.html_escape(url_path)}"
+    alloc parts := [f"<!doctype html>\n<meta charset=\"utf-8\">\n<title>{title}</title>\n<h1>{title}</h1>\n<ul>\n"]
+    if url_path != "/" { append(parts, "<li><a href=\"../\">../</a></li>\n") }
+    for name in read_dir(fs_path) {
+        if not _is_plain(name, dotfiles) { continue }
+        alloc shown := is_dir(f"{fs_path}/{name}") ? f"{name}/" : name
+        # "./", because "a:b" alone would be an address of its own.
+        append(parts, f"<li><a href=\"{text.starts_with(shown, "/") or str_find(shown, ":") >= 0 ? "./" : ""}{text.url_encode_path(shown)}\">{text.html_escape(shown)}</a></li>\n")
+    }
+    append(parts, "</ul>\n")
+    return {status: 200, headers: {"Content-Type": "text/html; charset=utf-8"}, body: list_join(parts, "")}
+}
+
+alloc _DEVICES := ["con", "prn", "aux", "nul", "conin$", "conout$", "clock$"]
+
+# Is this one name of a file, everywhere? On Windows a colon and a backslash lead elsewhere,
+# "nul" is a device in every folder, and "a.txt." and "a.txt " are other names of a.txt.
+proc _is_plain(seg: String, dotfiles: Bool): Bool {
+    if seg == "" { return true }
+    if str_find(seg, "\\") >= 0 or str_find(seg, ":") >= 0 { return false }
+    if seg[0] == "." and not dotfiles { return false }
+    alloc last := seg[length(seg) - 1]
+    if last == "." or last == " " { return false }
+    alloc dot := str_find(seg, ".")
+    alloc name := text.trim(text.lower(dot < 0 ? seg : seg[:dot]))
+    if name in _DEVICES { return false }
+    return not (length(name) == 4 and (name[:3] == "com" or name[:3] == "lpt") and str_find("0123456789¹²³", name[3]) >= 0)
+}
+
+# Has the folder something of this very name? Windows gives each file with a long name, or one that
+# begins with a dot, a second short one that is in no list: ".git" is "GIT~1" too. All of them
+# have a "~", so only such names have to be looked for.
+proc _is_listed(folder: String, seg: String): Bool {
+    alloc wanted := text.lower(seg)
+    try {
+        for name in read_dir(folder) { if text.lower(name) == wanted { return true } }
+    } except _ { }
+    return false
+}
+
+# The answer for the file at fs_path, about which `info` is known: 200, or 304 when the client
+# has it already, 206 for the part it asked for, 412 when it wanted another version. Nothing
+# is read here; the server sends the file piece by piece.
+proc file_response(req: Dict, fs_path: String, info: Dict, opts: Dict): Dict {
+    alloc size := info.size
+    alloc mtime := info.mtime
+    alloc etag := f"\"{hex(mtime)}-{hex(size)}\""
+    alloc modified := dates.http_date(mtime)
+    alloc headers := {
+        "Content-Type": content_type_for(fs_path, opts.types),
+        "ETag": etag,
+        "Last-Modified": modified,
+        "Accept-Ranges": "bytes"
+    }
+    if opts.cache_control != "" { headers["Cache-Control"] := opts.cache_control }
+
+    alloc offset := 0
+    alloc count := size
+    alloc status := 200
+    if req.method == "GET" or req.method == "HEAD" {
+        # In the order of RFC 9110, 13.2.2.
+        alloc wanted_tag := forms.header(req, "if-match")
+        if wanted_tag != "" {
+            if not etag_matches(wanted_tag, etag, false) { return answers.error_page(412) }
+        } else {
+            alloc unless := dates.parse_http_date(forms.header(req, "if-unmodified-since"))
+            if unless >= 0 and mtime // 1000 > unless { return answers.error_page(412) }
+        }
+        alloc none_match := forms.header(req, "if-none-match")
+        if none_match != "" {
+            if etag_matches(none_match, etag, true) { return {status: 304, headers: headers, length: size} }
+        } else {
+            alloc since := dates.parse_http_date(forms.header(req, "if-modified-since"))
+            if since >= 0 and mtime // 1000 <= since { return {status: 304, headers: headers, length: size} }
+        }
+        alloc wanted := req.method == "GET" ? forms.header(req, "range") : ""
+        alloc cond := forms.header(req, "if-range")
+        if wanted != "" and (cond == "" or cond == etag or cond == modified) {
+            alloc r := parse_range(wanted, size)
+            if r != none {
+                if length(r) == 0 {
+                    alloc res := answers.error_page(416, f"the file is {size} bytes long")
+                    res.headers["Content-Range"] := f"bytes */{size}"
+                    return res
+                }
+                offset := r[0]
+                count := r[1] - r[0] + 1
+                status := 206
+                headers["Content-Range"] := f"bytes {r[0]}-{r[1]}/{size}"
+            }
+        }
+    }
+    return {status: status, headers: headers, file: fs_path, offset: offset, length: count}
+}
+
+# What is at a path, through links, or none. A path the system does not take is none as well.
+proc _look(fs_path: String): Dict? {
+    try { return file_info(fs_path, true) } except _ { return none }
+}
+
+proc send_file(req: Dict, fs_path: String, opts: Dict): Dict {
+    alloc info := _look(fs_path)
+    # Not a pipe or a device either: opening one can wait for ever.
+    return info == none or info.kind != "file" ? answers.error_page(404) : file_response(req, fs_path, info, opts)
+}
+
+# The answer for `rest` (the part of the path below the prefix, decoded and tidied, so
+# without "..") in the folder `root`.
+proc static_response(req: Dict, root: String, rest: String, opts: Dict): Dict {
+    if req.method != "GET" and req.method != "HEAD" {
+        alloc res := req.method == "OPTIONS" ? {status: 204, headers: {}} : answers.error_page(405)
+        res.headers["Allow"] := "GET, HEAD, OPTIONS"
+        return res
+    }
+    alloc folder := root
+    for seg in text.split(rest, "/") {
+        if not _is_plain(seg, opts.dotfiles) { return answers.error_page(404) }
+        if str_find(seg, "~") >= 0 and not _is_listed(folder, seg) { return answers.error_page(404) }
+        folder := text.ends_with(folder, "/") ? folder + seg : f"{folder}/{seg}"
+    }
+    alloc fs_path := rest == "" ? root : (text.ends_with(root, "/") ? root + rest : f"{root}/{rest}")
+    alloc info := _look(fs_path)
+    if info == none { return answers.error_page(404) }
+    if info.kind == "dir" {
+        if not text.ends_with(req.path, "/") {
+            return answers.redirect(301, f"{text.url_encode_path(req.path)}/" + (req.query_string == "" ? "" : f"?{req.query_string}"))
+        }
+        alloc dir := text.ends_with(fs_path, "/") ? fs_path : fs_path + "/"
+        if opts.index != "" {
+            alloc index := _look(dir + opts.index)
+            if index != none and index.kind == "file" { return file_response(req, dir + opts.index, index, opts) }
+        }
+        if not opts.listing { return answers.error_page(404) }
+        try { return listing_page(fs_path, req.path, opts.dotfiles) } except _ { return answers.error_page(403) }
+    }
+    # "file.txt/" is not a file.
+    if info.kind != "file" or text.ends_with(rest, "/") { return answers.error_page(404) }
+    return file_response(req, fs_path, info, opts)
+}

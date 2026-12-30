@@ -1,0 +1,306 @@
+;;;omg
+
+# std/crypto/rsa.omg: signatures with RSA (RFC 8017, PKCS #1). A part of std/crypto.
+#
+#     alloc key := rsa.secret_key({n: n, e: e, p: p, q: q, dp: dp, dq: dq, qi: qi})
+#     alloc signature := rsa.sign_pss(key, crypto.sha256, crypto.sha256(message))
+#     alloc theirs := rsa.public_key(n, e)
+#     rsa.verify_pss(theirs, crypto.sha256, crypto.sha256(message), signature)      # true or false
+#
+# All numbers are bytes, highest first. A key is made once and used often.
+#
+# What works on the secret half takes the same steps for all keys of the same size (steps.omg). On top
+# of that the number to be signed is multiplied by the power of a chance number, which is divided
+# out again afterwards. So what somebody chooses says nothing about the numbers that are worked
+# with, also where a C compiler or a JavaScript engine does not keep to the steps. Every result is checked
+# with the public half before it leaves: a single one that a fault made wrong would give the key away.
+#
+# Verifying hurries, as all that it sees is public.
+
+import "../crypto.omg" as crypto
+import "steps.omg" as steps
+
+# --- keys -----------------------------------------------------------------------------
+
+# A number that everybody may know, with the lowest byte first and without the zeros at its end
+proc _number(b: [Int]): Bytes {
+    alloc from := 0
+    loop from < length(b) and b[from] == 0 { from += 1 }
+    return steps.turned(to_bytes(b[from:]))
+}
+
+proc _bits(x: Bytes): Int {
+    alloc n := length(x)
+    if n == 0 { return 0 }
+    alloc out := 8 * n - 8
+    alloc top := x[n - 1]
+    loop top > 0 {
+        out += 1
+        top >>= 1
+    }
+    return out
+}
+
+# Is x less than n, which is as long?
+proc _is_below(x: Bytes, n: Bytes): Bool {
+    alloc under := 0
+    for i, v in x { under := v - n[i] - under >> 8 & 1 }
+    return under == 1
+}
+
+# The number in b, the lowest byte first and as long as n, or `none` if it is not below n
+proc _below(b: [Int], n: Bytes): Bytes? {
+    alloc x := steps.turned(to_bytes(b))
+    alloc [have, size] := [length(x), length(n)]
+    if have < size { x := x + bytes_repeat(0, size - have) }
+    alloc more := 0
+    for i in size..have { more := more | x[i] }
+    if have > size { list_truncate(x, size) }
+    return more == 0 and _is_below(x, n) ? x : none
+}
+
+# Somebody's public key. n and e come from strangers, and the work grows with the square of
+# the one and with the length of the other, so n may have 1024 to 8192 bits, and e is odd,
+# from 3 up, with at most 40. Else this is a ValueError. `strict` = false is for keys of
+# one's own: then n only has to be odd and 2 bytes long, and e not 0.
+proc public_key(n: [Int], e: [Int], strict := true): Dict {
+    if length(n) > 1100 or length(e) > 1100 { raise("ValueError", "rsa: this key is too long") }
+    alloc [x, y] := [_number(n), _number(e)]
+    alloc [bits, more] := [_bits(x), _bits(y)]
+    if bits < 9 or bits > 8192 or more == 0 or x[0] & 1 == 0 { raise("ValueError", "rsa: this is no key") }
+    if strict and (bits < 1024 or more > 40 or more < 2 or y[0] & 1 == 0) {
+        raise("ValueError", "rsa: a key has 1024 to 8192 bits, and an odd exponent of 2 to 40")
+    }
+    alloc m := steps.Numbers(x, "x y z s h a v t*16")
+    return {bits: bits, size: (bits + 7) // 8, n: x, m: m, power: _public_power(m, y), p: none}
+}
+
+# y := x ^ e, bit by bit for a short e
+proc _public_power(m, e: Bytes): Bytes {
+    alloc [x, y] := [m.x("x"), m.x("y")]
+    if _bits(e) > 40 { return steps.power(y, x, e, m.x("t")) }
+    alloc out := steps.copied(y, x)
+    alloc i := _bits(e) - 2
+    loop i >= 0 {
+        out := out + to_bytes([1, y, y, 1])
+        if e[i >> 3] >> (i & 7) & 1 == 1 { out := out + to_bytes([0, y, y, x]) }
+        i -= 1
+    }
+    return out
+}
+
+# One's own key, from n, e, the primes p and q, d modulo p - 1 and q - 1, and 1 / q modulo p, as
+# PKCS #1 and PKCS #8 hold them (n = p q). A ValueError if it cannot be one; whether
+# all of it is right only the first signature shows.
+proc secret_key(parts: Dict): Dict {
+    alloc key := public_key(parts.n, parts.e, false)
+    alloc [p, q] := [_number(parts.p), _number(parts.q)]
+    alloc wrong := "rsa: this is no key"
+    if _bits(p) < 5 or _bits(q) < 5 or p[0] & q[0] & 1 == 0 { raise("ValueError", wrong) }
+    # p times q as it is, not modulo something: with a modulus that is larger
+    alloc fits := _bits(p) + _bits(q) <= key.bits + 1
+    if fits {
+        alloc m := steps.Numbers(bytes_repeat(255, key.size < 1024 ? key.size + 1 : 1024), "x y")
+        m.load(m.x("x"), p)
+        m.load(m.x("y"), q)
+        m.run(m.row("x = x * y")[0])
+        fits := m.plain(m.x("x"), length(key.n)) == key.n
+    }
+    if not fits { raise("ValueError", wrong + ", n is not p times q") }
+    alloc [dp, dq, over] := [_below(parts.dp, p), _below(parts.dq, q), _below(parts.qi, p)]
+    if dp == none or dq == none or over == none { raise("ValueError", wrong) }
+    key.p := _half(p, dp)
+    key.q := _half(q, dq)
+    key.p.m.load(key.p.m.x("over"), over)
+    key.p.join := key.p.m.row("y = y - z \n y = y * over")[0]
+    key.join := key.m.row("y = z * h \n y = y + s")[0]
+    key.uses := 0
+    return key
+}
+
+# What is needed to work modulo one of the primes: `row` is y := x ^ d for the d that fills its holes, `power` that for the
+# exponent of the key.
+proc _half(n: Bytes, d: Bytes): Dict {
+    alloc m := steps.Numbers(n, "x y z over t*16")
+    alloc row := steps.secret_power(m.x("y"), m.x("x"), m.x("z"), m.x("t"), length(n))
+    return {m: m, n: n, row: row, power: steps.filled(row, steps.digits(d))}
+}
+
+# --- powers ---------------------------------------------------------------------------
+
+proc _message(key: Dict, b: [Int]) {
+    alloc x := _below(b, key.n)
+    if x == none { raise("ValueError", "rsa: this number is too large for the key") }
+    key.m.load(key.m.x("x"), x)
+}
+
+# message^e modulo n, as long as n: what everybody can do.
+proc open(key: Dict, message: [Int]): [Int] {
+    alloc m := key.m
+    _message(key, message)
+    m.run(key.power)
+    return steps.turned(m.plain(m.x("y"), key.size))
+}
+
+proc _opens(key: Dict, signature: [Int]): Bool { return length(signature) == key.size and _below(signature, key.n) != none }
+
+# y := the number that is a power of x modulo p and another modulo q, as these two rows say. If those are r and s, it
+# is s + q ((r - s) / q modulo p).
+proc _by_halves(key: Dict, by_p: Bytes, by_q: Bytes) {
+    alloc [m, p, q] := [key.m, key.p.m, key.q.m]
+    alloc x := m.plain(m.x("x"))
+    p.load(p.x("x"), x)
+    q.load(q.x("x"), x)
+    p.run(by_p)
+    q.run(by_q)
+    alloc s := q.plain(q.x("y"))
+    p.load(p.x("z"), s)
+    p.run(key.p.join)
+    m.load(m.x("z"), p.plain(p.x("y")))
+    m.load(m.x("h"), key.q.n)
+    m.load(m.x("s"), s)
+    m.run(key.join)
+}
+
+# x ^ (n - 2), which is 1 / x modulo the prime n
+proc _inverse(half: Dict): Bytes {
+    alloc e := half.n[:]
+    alloc under := 2
+    for i, v in half.n {
+        alloc x := v - under
+        e[i] := x & 255
+        under := x >> 8 & 1
+    }
+    return steps.filled(half.row, steps.digits(e))
+}
+
+alloc _APART := "rsa: a wrong result, by a fault or because the parts of the key do not belong together"
+
+# a := r ^ e and v := 1 / r for a chance number r. Both are squared after each use, which makes another such pair,
+# and new ones come after so many.
+proc _hide(key: Dict) {
+    alloc m := key.m
+    alloc tries := 0
+    loop key.uses % 256 == 0 {
+        # where p or q is no prime, no number has an inverse this way
+        if tries == 20 { raise("RuntimeError", _APART) }
+        tries += 1
+        m.load(m.x("x"), random_bytes(key.size))
+        m.run(key.power + steps.copied(m.x("a"), m.x("y")))
+        _by_halves(key, _inverse(key.p), _inverse(key.q))
+        m.run(m.row("v = y \n z = x * v")[0])
+        # only a multiple of one of the primes has none
+        if m.plain(m.x("z"), 1)[0] == 1 { break }
+    }
+    key.uses += 1
+}
+
+# message^d modulo n, as long as n: what only the owner of the secret half can do. A
+# RuntimeError if the result is wrong, by a fault or because the parts of the key do not
+# belong together.
+proc close(key: Dict, message: [Int]): [Int] {
+    if key.p == none { raise("ValueError", "rsa: this takes the secret half of the key") }
+    alloc m := key.m
+    alloc text := _below(message, key.n)
+    if text == none { raise("ValueError", "rsa: this number is too large for the key") }
+    _hide(key)
+    m.load(m.x("x"), text)
+    # one more than a multiple of e is what e and d make together: (x r^e)^d = x^d r
+    m.run(m.row("x = x * a")[0])
+    _by_halves(key, key.p.power, key.q.power)
+    m.run(m.row("x = y * v \n a = a ^ 1 \n v = v ^ 1")[0] + key.power)
+    if not crypto.constant_time_eq(m.plain(m.x("y"), length(text)), text) {
+        raise("RuntimeError", _APART)
+    }
+    return steps.turned(m.plain(m.x("x"), key.size))
+}
+
+# --- what is signed -------------------------------------------------------------------
+
+# In front of the digest stands which hash made it. It is known by its length.
+alloc _HEADS := {
+    "20": [0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2B, 0x0E, 0x03, 0x02, 0x1A, 0x05, 0x00, 0x04, 0x14],
+    "32": [0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20],
+    "48": [0x30, 0x41, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30],
+    "64": [0x30, 0x51, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40]
+}
+
+# The text of a PKCS #1 v1.5 signature, `size` bytes, for the digest of SHA-1, SHA-256, SHA-384 or
+# SHA-512. A ValueError if the key is too short for it.
+proc pkcs1_text(digest: [Int], size: Int): [Int] {
+    alloc size_said := "" + length(digest)
+    if not has_key(_HEADS, size_said) { raise("ValueError", "rsa: this is no digest of SHA-1, SHA-256, SHA-384 or SHA-512") }
+    alloc tail := to_bytes(_HEADS[size_said]) + digest
+    if size < length(tail) + 11 { raise("ValueError", "rsa: the key is too short for this hash") }
+    return to_bytes([0, 1]) + bytes_repeat(0xFF, size - length(tail) - 3) + to_bytes([0]) + tail
+}
+
+proc sign_pkcs1(key: Dict, digest: [Int]): [Int] { return close(key, pkcs1_text(digest, key.size)) }
+
+# Is this the PKCS #1 v1.5 signature of the digest? Whatever is wrong with it gives false.
+proc verify_pkcs1(key: Dict, digest: [Int], signature: [Int]): Bool {
+    return _opens(key, signature) and open(key, signature) == pkcs1_text(digest, key.size)
+}
+
+# `count` bytes that hide others, made from `seed` (MGF1).
+proc mask(hash, seed: [Int], count: Int): [Int] {
+    alloc out := to_bytes([])
+    alloc i := 0
+    loop length(out) < count {
+        out := out + hash(seed + to_bytes([i >> 24, i >> 16 & 0xFF, i >> 8 & 0xFF, i & 0xFF]))
+        i += 1
+    }
+    return out[:count]
+}
+
+proc _mixed(a: [Int], b: [Int]): [Int] {
+    alloc out := a[:]
+    for i in 0..length(a) { out[i] := a[i] ^ b[i] }
+    return out
+}
+
+# The text of a PSS signature for a key of `bits` bits. `hash` is a proc that makes a digest from
+# bytes, the one that made `digest`. A ValueError if the key is too short.
+proc pss_text(hash, digest: [Int], salt: [Int], bits: Int): [Int] {
+    alloc size := (bits + 6) // 8
+    alloc zeros := size - length(digest) - length(salt) - 2
+    if zeros < 0 { raise("ValueError", "rsa: the key is too short for this hash and salt") }
+    alloc h := hash(bytes_repeat(0, 8) + digest + salt)
+    alloc text := bytes_repeat(0, zeros) + to_bytes([1]) + salt
+    text := _mixed(text, mask(hash, h, length(text)))
+    text[0] := text[0] & 0xFF >> 8 * size - bits + 1
+    return text + h + to_bytes([0xBC])
+}
+
+# Is `text`, which `open` gave, one of PSS for this digest, with a salt of that size?
+proc is_pss_text(hash, digest: [Int], text: [Int], salt_size: Int, bits: Int): Bool {
+    alloc size := (bits + 6) // 8
+    alloc hs := length(digest)
+    if size < hs + salt_size + 2 { return false }
+    # a bit less than n has can be a byte less
+    if length(text) > size {
+        if text[0] != 0 { return false }
+        text := text[1:]
+    }
+    alloc top := 0xFF >> 8 * size - bits + 1
+    if text[size - 1] != 0xBC or text[0] & (0xFF ^ top) != 0 { return false }
+    alloc h := text[size - 1 - hs:size - 1]
+    alloc body := _mixed(text[:size - 1 - hs], mask(hash, h, size - 1 - hs))
+    body[0] := body[0] & top
+    alloc zeros := length(body) - salt_size - 1
+    if body[:zeros] != bytes_repeat(0, zeros) or body[zeros] != 1 { return false }
+    return hash(bytes_repeat(0, 8) + digest + body[zeros + 1:]) == h
+}
+
+# A PSS signature for a digest. `hash` is the proc that made it, for example crypto.sha256. The
+# salt is as long as the digest and by chance, as TLS wants it, unless one is given.
+proc sign_pss(key: Dict, hash, digest: [Int], salt := none): [Int] {
+    return close(key, pss_text(hash, digest, salt == none ? random_bytes(length(digest)) : salt, key.bits))
+}
+
+# Is this the PSS signature of the digest? The salt has to be as long as the digest or
+# as `salt_size` says. Whatever is wrong with it gives false.
+proc verify_pss(key: Dict, hash, digest: [Int], signature: [Int], salt_size := none): Bool {
+    return _opens(key, signature) and
+        is_pss_text(hash, digest, open(key, signature), salt_size == none ? length(digest) : salt_size, key.bits)
+}

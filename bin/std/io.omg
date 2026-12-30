@@ -1,0 +1,470 @@
+;;;omg
+
+# std/io.omg: reading and writing piece by piece.
+#
+#     import "std/io" as io
+#
+# `read_file` and `std/files` take a file as a whole. A `Reader` and a `Writer` keep only a
+# small part of it in memory, so a file may be of any size, and what is read may be still on its
+# way: from a file, the output of another program, a connection, or bytes that are there already.
+#
+#     alloc out := io.Writer("fruit.txt")
+#     for name in ["apple", "fig", "pear"] { out.line(name) }
+#     out.close()
+#
+#     alloc from := io.Reader("fruit.txt")
+#     from.line()                                    # "apple"
+#     from.text()                                    # "fig\npear\n"
+#     from.close()
+#
+# Both have to be closed: what a Writer still holds is written by then. In a proc,
+# `defer out.close()` does that, whatever happens.
+
+alloc _NONE := to_bytes([])
+
+# Gives the lines or bytes of a source one after the other. A source is
+#
+# - a path, or `[folder, name]` (see `open_dir`),
+# - bytes,
+# - a handle: of `file_open`, or a pipe or terminal of `process_start`,
+# - an object with `read(most)`, which gives at most so many bytes, and none at the end: a
+#   connection, an unpacker, another Reader. If it has `close()`, that is called too.
+#
+# `size` is how many bytes are asked for at once. `at` of the Reader says how many
+# bytes were taken from it so far.
+#
+#     alloc r := io.Reader(to_bytes("one\r\ntwo\n\nlast"))
+#     r.line()                                       # "one"
+#     r.at                                           # 5
+#     r.read(2)                                      # to_bytes("tw")
+#     [r.line(), r.line(), r.line(), r.line()]       # ["o", "", "last", none]
+class Reader {
+    alloc at := 0
+
+    proc init(source: String | List | Int | Dict, size: Int := 65536) {
+        if size < 1 { raise("ValueError", f"io.Reader: a size of {size}") }
+        # What was read and not taken yet is _b[_from:_end]. Behind _end there may be room.
+        self._b := _NONE
+        self._from := 0
+        self._end := 0
+        self._size := size
+        self._ended := false
+        self._open := true
+        self._seeks := true            # as far as is known
+        self._source := none
+        self._handle := none
+        if type_of(source) == 5 and not (length(source) == 2 and type_of(source[1]) == 4) {
+            self._b := to_bytes(source)
+            self._end := length(self._b)
+            self._ended := true
+        } elif type_of(source) == 2 {
+            self._handle := source
+        } elif type_of(source) == 6 {
+            self._source := source
+        } else {
+            self._handle := file_open(source, "rb")
+        }
+    }
+
+    # What the source has now, at most `most` bytes. Waits when nothing is there.
+    proc _piece(most: Int): Bytes {
+        if not self._open { raise("ValueError", "io.Reader: it is closed") }
+        if self._ended { return _NONE }
+        alloc b := self._source == none ? tcp_read(self._handle, most) : self._source.read(most)
+        if type_of(b) != 5 { raise("ValueError", "io.Reader: the source does not wait until something is there") }
+        b := to_bytes(b)
+        if length(b) == 0 { self._ended := true }
+        return b
+    }
+
+    # Get more. False at the end.
+    proc _fill(): Bool {
+        alloc piece := self._piece(self._size)
+        alloc n := length(piece)
+        if n == 0 { return false }
+        alloc rest := self._end - self._from
+        if rest == 0 {
+            self._b := piece
+            self._from := 0
+            self._end := n
+        } elif self._end + n <= length(self._b) {
+            bytes_copy(piece, 0, self._b, self._end, n)
+            self._end += n
+        } else {
+            # Twice the room when there is much, so that a long line is not moved each time.
+            alloc b := bytes_repeat(0, rest < n ? rest + n : 2 * (rest + n))
+            bytes_copy(self._b, self._from, b, 0, rest)
+            bytes_copy(piece, 0, b, rest, n)
+            self._b := b
+            self._from := 0
+            self._end := rest + n
+        }
+        return true
+    }
+
+    proc _take(count: Int): Bytes {
+        alloc b := self._b[self._from:self._from + count]
+        self._from += count
+        self.at += count
+        return b
+    }
+
+    # What is there, at most `most` bytes, without waiting for more than some. At the end it
+    # is empty.
+    #
+    #     alloc r := io.Reader(to_bytes("abc"))
+    #     r.read(2)                                  # to_bytes("ab")
+    #     r.read()                                   # to_bytes("c")
+    #     r.read()                                   # to_bytes("")
+    proc read(most: Int := 65536): Bytes {
+        if most < 1 { raise("ValueError", f"io.Reader.read: {most} bytes") }
+        if self._end == self._from {
+            alloc piece := self._piece(most)
+            self.at += length(piece)
+            return piece
+        }
+        alloc there := self._end - self._from
+        return self._take(there < most ? there : most)
+    }
+
+    # The next line as a text, without what ends it (`\n` or `\r\n`), or `none` at the end. A
+    # last line that nothing ends counts as well. A line of more than `most` bytes is a
+    # ValueError: for input from strangers, who may send one that never ends.
+    #
+    #     io.Reader(to_bytes("a long line\n")).line(5)     # ValueError
+    proc line(most: Int? := none): String? {
+        alloc end := bytes_find(self._b, 10, self._from)
+        if end < 0 or end >= self._end or most != none and end - self._from > most {
+            # The \r of an end does not count.
+            alloc b := self.until(10, most == none ? none : most + 1)
+            if b == none { return none }
+            if length(b) > 0 and b[-1] == 13 { b := b[:-1] }
+            if most != none and length(b) > most { raise("ValueError", f"io.Reader: more than {most} bytes, and what should end them did not come") }
+            return bytes_to_string(b)
+        }
+        alloc from := self._from
+        self._from := end + 1
+        self.at += end + 1 - from
+        return bytes_to_string(self._b[from:end > from and self._b[end - 1] == 13 ? end - 1 : end])
+    }
+
+    # Call `fn` with one line after the other. When it returns false, that was the last one.
+    #
+    #     alloc long := []
+    #     io.Reader(to_bytes("to\nbelieve\nor")).each_line(proc(line) {
+    #         if length(line) > 2 { append(long, line) }
+    #     })
+    #     long                                       # ["believe"]
+    proc each_line(fn: Proc | Dict) {
+        alloc line := self.line()
+        loop line != none {
+            if fn(line) == false { return none }
+            line := self.line()
+        }
+    }
+
+    # The bytes up to a mark (a byte, a text or bytes), which is taken as well and is not
+    # among them. When it does not come any more, all that is left; `none` at the
+    # end. More than `most` bytes without it are a ValueError.
+    #
+    #     alloc r := io.Reader(to_bytes("key=value; next"))
+    #     bytes_to_string(r.until("="))              # "key"
+    #     bytes_to_string(r.until("; "))             # "value"
+    #     bytes_to_string(r.until("; "))             # "next"
+    #     r.until("; ")                              # none
+    proc until(mark: Int | String | List, most: Int? := none): Bytes? {
+        alloc what := type_of(mark) == 2 ? mark : to_bytes(mark)
+        alloc long := type_of(mark) == 2 ? 1 : length(what)
+        if long == 0 { raise("ValueError", "io.Reader.until: a mark without anything in it") }
+        alloc seen := 0
+        loop true {
+            alloc i := bytes_find(self._b, what, self._from + seen)
+            alloc n := i < 0 or i + long > self._end ? -1 : i - self._from
+            alloc there := self._end - self._from
+            # So many of those that are there are not of the mark for certain.
+            if most != none and (n < 0 ? there - long + 1 : n) > most {
+                raise("ValueError", f"io.Reader: more than {most} bytes, and what should end them did not come")
+            }
+            if n >= 0 {
+                alloc b := self._take(n)
+                self._from += long
+                self.at += long
+                return b
+            }
+            # The mark may have begun in what is there.
+            seen := there < long ? 0 : there - long + 1
+            if not self._fill() {
+                if there == 0 { return none }
+                if most != none and there > most { raise("ValueError", f"io.Reader: more than {most} bytes") }
+                return self._take(there)
+            }
+        }
+    }
+
+    # So many bytes, for formats where a length comes first. `none` when nothing is left, and
+    # a ValueError when the end comes in between.
+    #
+    #     alloc r := io.Reader(to_bytes([1, 2, 3]))
+    #     r.exactly(2)                               # to_bytes([1, 2])
+    #     r.exactly(2)                               # ValueError
+    proc exactly(count: Int): Bytes? {
+        if count < 0 { raise("ValueError", f"io.Reader.exactly: {count} bytes") }
+        loop self._end - self._from < count {
+            if not self._fill() {
+                alloc there := self._end - self._from
+                if there == 0 { return none }
+                raise("ValueError", f"io.Reader: the end comes after {there} bytes in place of {count}")
+            }
+        }
+        return self._take(count)
+    }
+
+    # The next `count` bytes, which stay there to be read. Fewer only when the end comes first.
+    #
+    #     alloc r := io.Reader(to_bytes("GIF89a..."))
+    #     bytes_to_string(r.peek(3))                 # "GIF"
+    #     r.at                                       # 0
+    proc peek(count: Int := 1): Bytes {
+        if count < 0 { raise("ValueError", f"io.Reader.peek: {count} bytes") }
+        loop self._end - self._from < count and self._fill() {}
+        alloc to := self._from + count
+        return self._b[self._from:to < self._end ? to : self._end]
+    }
+
+    # Leave out `count` bytes. Gives how many there were: fewer when the end came first.
+    proc skip(count: Int): Int {
+        if count < 0 { raise("ValueError", f"io.Reader.skip: {count} bytes") }
+        alloc left := count
+        loop left > 0 {
+            alloc there := self._end - self._from
+            if there == 0 {
+                if left > self._size and self._jump(left) { return count }
+                if not self._fill() { break }
+                continue
+            }
+            alloc n := there < left ? there : left
+            self._from += n
+            self.at += n
+            left -= n
+        }
+        return count - left
+    }
+
+    # Pass over so many bytes of a file without reading them. False, and nothing is changed, when the
+    # source is no file or too short.
+    proc _jump(count: Int): Bool {
+        if self._handle == none or not self._seeks or self._ended or not self._open { return false }
+        # Windows lets a program go to any place of a pipe, and nothing happens. But there no place counts
+        # what was read, so it is less than what came from here. For that something has to be read before.
+        if self.at == 0 { return false }
+        alloc here := 0
+        try {
+            here := file_tell(self._handle)
+            if here < self.at {
+                self._seeks := false
+                return false
+            }
+            file_seek(self._handle, here + count - 1)
+        } except _ {
+            self._seeks := false
+            return false
+        }
+        # A place behind the end is one as well: only a byte that is there says that all were.
+        if length(self._piece(1)) == 1 {
+            self.at += count
+            return true
+        }
+        self._ended := false
+        self._seeks := false
+        file_seek(self._handle, here)
+        return false
+    }
+
+    # Is nothing left? Waits until that is certain.
+    proc ended(): Bool { return self._end == self._from and not self._fill() }
+
+    # All that is left, as bytes.
+    proc rest(): Bytes {
+        loop self._fill() {}
+        return self._take(self._end - self._from)
+    }
+
+    # All that is left, as a text.
+    proc text(): String { return bytes_to_string(self.rest()) }
+
+    # Closes what is read from, too. Closing twice is fine.
+    proc close() {
+        if not self._open { return none }
+        self._open := false
+        self._b := _NONE
+        self._from := 0
+        self._end := 0
+        _shut(self._source, self._handle)
+    }
+}
+
+# Collects what is written and passes it on in large pieces. It goes to
+#
+# - a path, or `[folder, name]`. With `mode` `"w"` the file is made anew, `"a"` adds to what it
+#   has, and `"x"` raises an error when it is there already,
+# - a handle, of `file_open` or a pipe or terminal of `process_start`,
+# - an object with `write(data)`,
+# - memory, when nothing is said: `bytes()` and `text()` give what was written.
+#
+# What is written waits until there are `size` bytes of it. `at` says how many
+# bytes were written so far.
+#
+#     alloc w := io.Writer()
+#     w.write("one ")
+#     w.line("line")
+#     w.write([1, 2])
+#     w.bytes()                                      # to_bytes("one line\n") + to_bytes([1, 2])
+#     w.at                                           # 11
+class Writer {
+    alloc at := 0
+
+    proc init(target: String | List | Int | Dict | None := none, mode: String := "w", size: Int := 65536) {
+        if size < 1 { raise("ValueError", f"io.Writer: a size of {size}") }
+        self._n := 0
+        self._open := true
+        self._target := none
+        self._handle := none
+        self._memory := target == none
+        if type_of(target) == 2 {
+            self._handle := target
+        } elif type_of(target) == 6 {
+            self._target := target
+        } elif target != none {
+            if mode != "w" and mode != "a" and mode != "x" { raise("ValueError", f"io.Writer: a mode '{mode}'") }
+            self._handle := file_open(target, mode + "b")
+        }
+        self._b := bytes_repeat(0, self._memory and size > 256 ? 256 : size)
+    }
+
+    # Write a text (its UTF-8) or bytes.
+    proc write(data: String | List) {
+        alloc b := type_of(data) == 4 ? string_bytes(data) : to_bytes(data)
+        alloc n := length(b)
+        alloc have := self._n
+        if have + n > length(self._b) {
+            if not self._open { raise("ValueError", "io.Writer: it is closed") }
+            if self._memory {
+                alloc more := bytes_repeat(0, 2 * (have + n))
+                bytes_copy(self._b, 0, more, 0, have)
+                self._b := more
+            } else {
+                self.flush()
+                have := 0
+                if n >= length(self._b) {
+                    self._send(b)
+                    self.at += n
+                    return none
+                }
+            }
+        }
+        bytes_copy(b, 0, self._b, have, n)
+        self._n := have + n
+        self.at += n
+    }
+
+    # Write a text and `\n`.
+    proc line(text: String := "") { self.write(text + "\n") }
+
+    proc _send(b: Bytes) {
+        if self._target != none {
+            self._target.write(b)
+            return none
+        }
+        alloc at := 0
+        loop at < length(b) {
+            alloc sent := tcp_write(self._handle, b, at)
+            if sent == 0 { raise("ValueError", "io.Writer: the handle does not wait until it can take more") }
+            at += sent
+        }
+    }
+
+    # Pass on all that waits here. For a file: other programs can see it then. That it
+    # survives a power cut takes `file_sync` as well.
+    proc flush() {
+        if not self._open { raise("ValueError", "io.Writer: it is closed") }
+        if self._n == 0 or self._memory { return none }
+        alloc b := self._b[:self._n]
+        self._n := 0
+        self._send(b)
+    }
+
+    proc _kept(): Bytes {
+        if not self._memory { raise("ValueError", "io.Writer: what is written goes elsewhere and is not kept") }
+        return self._b[:self._n]
+    }
+
+    # What was written to memory.
+    proc bytes(): Bytes { return self._kept() }
+
+    # The same as a text.
+    proc text(): String { return bytes_to_string(self._kept()) }
+
+    # Writes what waits and closes what is written to. Closing twice is fine. In memory
+    # everything stays to be asked for.
+    proc close() {
+        if not self._open { return none }
+        try {
+            self.flush()
+        } finally {
+            self._open := false
+            if not self._memory { self._b := _NONE }
+            _shut(self._target, self._handle)
+        }
+    }
+}
+
+proc _shut(object: Dict?, handle: Int?) {
+    if object != none and has_key(object, "close") { object.close() }
+    if handle == none { return none }
+    # A pipe is closed by one of these and a file by the other, which says what went wrong.
+    try {
+        tcp_close(handle)
+        return none
+    } except _ {}
+    file_close(handle)
+}
+
+# Everything that is left in `source`, to `target`. Both are what `Reader` and `Writer` take, or are
+# such objects already, which stay open. Gives the number of bytes.
+#
+#     io.copy(to_bytes("some text"), "copy.txt")     # 9
+#     read_file("copy.txt")                          # "some text"
+proc copy(source: String | List | Int | Dict, target: String | List | Int | Dict): Int {
+    alloc from := source is Reader ? source : Reader(source)
+    alloc start := from.at
+    try {
+        alloc to := target is Writer ? target : Writer(target)
+        try {
+            loop true {
+                alloc b := from.read()
+                if length(b) == 0 { break }
+                to.write(b)
+            }
+        } finally {
+            if type_of(target) == 4 or type_of(target) == 5 { to.close() } elif not (target is Writer) { to.flush() }
+        }
+    } finally {
+        if type_of(source) == 4 or type_of(source) == 5 { from.close() }
+    }
+    return from.at - start
+}
+
+alloc _console := []
+
+# The input of this program: what another program sends it, or what somebody types. It is
+# the same Reader each time, and lines come as soon as they are there. The builtins
+# `stdin_readline` and `stdin_read` have a memory of their own: use one or the other.
+#
+#     # (not run)
+#     alloc sum := 0.0
+#     io.input().each_line(proc(line) { sum += float(line) })
+#     emit sum
+proc input(): Reader {
+    if length(_console) == 0 { append(_console, Reader("/dev/stdin")) }
+    return _console[0]
+}

@@ -25,6 +25,8 @@ alloc CO_RUNS := 2
 alloc CO_ENDED := 3
 alloc CO_FAILED := 4
 
+# The debugger (tools/debugger/session.omg) knows where sp, back, is_task, try_base and try_top
+# lie: 0, 48, 72, 112, 120.
 alloc Co := __layout({
     sp: 8,                     # its stack pointer, while it stands still
     low: 8,                    # where its stack begins, 0 without one
@@ -79,11 +81,13 @@ proc rt_co_put(c, tag, v) {
 #
 # Each is STACK_SIZE bytes of addresses, and has memory where it was used. They are cut
 # from larger blocks and kept for the next coroutine; the last word of a free one
-# has the next, and the word before it its Co.used.
+# has the next, and the word before it its Co.used. In one that is in use they have
+# the coroutine and that address with CO_MARK in it, for rt_co_calls().
 
 alloc STACK_SIZE := 1048576
 alloc STACK_KEPT := 65536      # at its end: for signals, and to show an error
 alloc STACKS_AT_ONCE := 8
+alloc CO_MARK := 5497853135693827918
 alloc rt_stacks := 0
 
 proc rt_stack_new() {
@@ -173,6 +177,34 @@ proc rt_co_to(to, start) {
     __switch(from + Co.sp, to.sp, start)
     if on_first { rt_first_at := 0 }
     return 0
+}
+
+# For os_profile_tick(): put the return addresses from the frame `bp` outwards into `out`, from
+# its word n on, and go on from a coroutine to who ran it. The stack in use ends at `end`, that of
+# the program itself at `first`. Returns how many words there are then. The globals here are those
+# of omg, and not of the program that is watched: it looks at none.
+proc rt_co_calls(out, n, sp, bp, end, first, most) {
+    loop true {
+        alloc last := 0
+        loop bp >= sp and bp < end and (bp & 7) == 0 and n < most {
+            __poke64(out + n * 8, __peek64(bp + 8))
+            n := n + 1
+            last := bp
+            sp := bp + 1
+            bp := __peek64(bp)
+        }
+        # Above the frame of rt_co_begin() is none, but who runs it.
+        alloc marks := last + STACK_ABOVE
+        if last == 0 or bp != 0 or marks + 16 > end { return n }
+        alloc co := Co(__peek64(marks + 8))
+        if __peek64(marks) != co ^ CO_MARK { return n }
+        co := co.back
+        if co == 0 { return n }
+        sp := co.sp
+        bp := __peek64(sp + 8)
+        end := co.back == 0 ? first : co.low + STACK_SIZE
+    }
+    return n
 }
 
 # The first thing on a new stack.
@@ -301,6 +333,8 @@ proc rt_co_run(c, tag, v, fail) {
         c.sp := c.low + STACK_SIZE - STACK_ABOVE
         c.used := __peek64(c.low + STACK_SIZE - 16)
         c.limit := c.low + STACK_KEPT
+        __poke64(c.low + STACK_SIZE - 16, c ^ CO_MARK)
+        __poke64(c.low + STACK_SIZE - 8, c)
     }
     alloc shell := c.shell
     rt_inc(T_CLOSURE, shell)              # it can lose all who hold it meanwhile
@@ -449,9 +483,15 @@ alloc rt_co_list := 0          # the owners of those that can go on, a list, or 
 proc rt_co_polled(p, n, ms) {
     alloc c := Co(rt_co_task)
     if c.fail != 0 { return 0 - E_STOPPED }
+    if p == 0 and ms == 0 {
+        # sleep_ms(0): all others that can go on do so first.
+        rt_co_awaits(0, 0, 0)
+        return c.fail != 0 ? 0 - E_STOPPED : 0
+    }
     alloc r := n > 0 ? os_poll(p, n, 0) : 0
     if r != 0 or ms == 0 { return r }
-    alloc until := ms < 0 ? -1 : os_clock_ms() + ms
+    # More than 2 ** 52 are as good as for ever, and must not run over.
+    alloc until := ms < 0 ? -1 : os_clock_ms() + (ms > 1 << 52 ? 1 << 52 : ms)
     loop true {
         rt_co_awaits(p, n, until)
         if c.fail != 0 { return 0 - E_STOPPED }
