@@ -17,7 +17,8 @@ them too: git, language servers, debug adapters, shells. ripgrep is not: search 
 | Folder | What | Who fills it |
 | --- | --- | --- |
 | `base/` | events, paths and URIs, JSON with comments, fuzzy search, globs, child processes, watching files | text |
-| `text/` | the text engine: `buffer.omg` (lines in chunks), `model.omg` (edits, undo, marks), words, finding, comparing | text |
+| `text/` | the text engine: `buffer.omg` (lines in chunks), `model.omg` (edits, undo, marks), words, finding, character sets, comparing (`diff.omg`, `apart.omg` without waiting), merging (`merge.omg`) | text |
+| `disk/` | between a text and the disk: settings `files.*`, character sets, read-only files, conflicts, auto save, what is unsaved after a crash, local history, file operations with undo, changes by others | text |
 | `grammar/` | TextMate grammars and their regular expressions, themes, colours of lines, brackets, language configuration | grammar |
 | `share/` | data: grammars, themes, snippets of languages, icon themes, each with its licence | grammar |
 | `editor/` | the widget: `editor.omg` (view), `actions*.omg` (commands), find widget, suggestions, hovers | view, commands, languages |
@@ -62,7 +63,12 @@ The head of each file says how it is used. In short:
   words), `items` (a button that opens a menu), `small` (a narrow one, for the arrow beside "+"), `shown: proc() -> Bool`.
 - `views`: `add_container`, `add`, `show(id, focus)`, `badge(container, n, tip)`.
 - `editors` (`work/groups.omg`): `open(uri or Page, {preview, side, selection, focus, group})`, `register(kind, ...)`, `active`, `editor()`, `on_active`.
-- `files` (`work/files.omg`): `open(uri)` -> model, `save`, `savers`, `readers`, `on_open`, `on_save`, `on_close`, `on_disk`.
+- `files` (`work/files.omg`): `open(uri)` -> model, `save`, `savers`, `readers`, `on_open`, `on_save`, `on_close`. `files.operations.operate(steps, how, fn)`
+  creates, moves, copies and deletes with undo; `history` has the old versions, `backups` what is not saved.
+- `files.on_disk`: files have changed, `{created: [path], changed: [path], deleted: [path]}`, through us or through others: `omg-code --part watch`
+  (`base/watch.omg`, `disk/watching.omg`) watches the open folders without what `files.watcherExclude` leaves out. Of a deleted folder only the folder
+  is told. At most 500 paths at a time; with `lost: true` it was too much to tell, `changed` has the open folders, and all can be different. Who writes a
+  file without `files.save` or `files.operations` need not say so: the watcher does, a moment later.
 - `languages`: which language a file is in, its configuration, and providers (below).
 - `schemas` (`work/schemas.omg`): `add({uri, files: ["/.vscode/x.json"], schema or proc() -> schema, names, values})`: suggestions, explanations and problems for a kind of JSON file. Settings
   and commands are in the schemas of settings.json and keybindings.json by themselves; a command says what its `args` are with `args_schema`.

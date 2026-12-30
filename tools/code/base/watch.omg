@@ -1,0 +1,488 @@
+;;;omg
+
+# tools/code/base/watch.omg
+#
+# Knowing when files change: a process of its own (`omg-code --part watch`) that the window starts and listens to (../disk/watching.omg).
+# It reads and writes lines of JSON.
+#
+#     {"folders": ["/home/ada/project"], "exclude": {"**/.git/objects/**": true}, "how": "", "every": 0}
+#         what to watch, each folder with everything in it; again when it is to be something else. Patterns are those of glob.omg, from
+#         the folder on or, with a "/" in front, from the top. how: "look" for only looking from time to time; every: ms between two looks.
+#     {"ready": "inotify", "folders": 812, "looked_at": 0}
+#         from now on nothing is missed; so many folders are watched, and so many have to be looked at from time to time
+#     {"created": [...], "changed": [...], "deleted": [...]}
+#         paths, some at once. When a folder is gone, what was in it is not told; when one is new, everything in it is.
+#     {"lost": true}       too much at once: anything can have changed
+#
+# Linux tells it with inotify, which wants every folder on its own. Windows only tells THAT something has changed below a folder
+# (FindFirstChangeNotification; what tells more takes eight arguments, and std/ffi gives six): then this looks what it was. On macOS, which has the same
+# trouble with FSEvents, on network drives and when the system has no room for more folders, it looks from time to time, with rests that are many times
+# longer than the look, so that it never costs more than a few hundredths of a processor.
+
+import "std/json" as json
+import "std/path" as path
+import "std/ffi" as ffi
+import "util.omg" as util
+import "glob.omg" as glob
+
+alloc QUIET := 50                      # ms without anything new until the others are told,
+alloc PATIENCE := 250                  # and no later than so many ms after the first
+alloc REST := 25                       # a rest is so many times longer than the look before it,
+alloc SHORTEST := 1500                 # and at least so many ms
+alloc HINTS := 150                     # ms after which Windows is asked again whether something has changed
+alloc TOLD := 60000                    # ms from one look to the next where the system says when something has changed
+alloc [CREATED, CHANGED, DELETED] := [1, 2, 3]
+
+proc say(what: Dict) {
+    alloc h := file_open("/dev/stdout", "w")
+    file_write(h, json.stringify(what) + "\n")
+    file_close(h)
+    return none
+}
+
+# What has happened since the others were told, each path once.
+class News {
+    alloc kinds := {}
+    alloc since := none
+    alloc last := 0.0
+    alloc lost := false
+    alloc count := 0
+    proc add(kind: Int, p: String) {
+        self.count += 1
+        self.last := clock_ms()
+        if self.since == none { self.since := self.last }
+        alloc was := self.kinds[p] ?? 0
+        if was == CREATED and kind == DELETED { dict_delete(self.kinds, p) } elif was == DELETED and kind == CREATED { self.kinds[p] := CHANGED } elif was != CREATED or kind != CHANGED { self.kinds[p] := kind }
+        return none
+    }
+    proc lose() {
+        self.add(CHANGED, "")
+        self.lost := true
+        return none
+    }
+    # ms until they are to be told, or none
+    proc due() {
+        if self.since == none { return none }
+        alloc now := clock_ms()
+        return util.most(0, util.least(self.last + QUIET - now, self.since + PATIENCE - now))
+    }
+    proc tell() {
+        alloc [created, changed, deleted] := [[], [], []]
+        for p, k in self.kinds {
+            if p == "" { continue }
+            if k == DELETED and self.is_in_deleted(p) { continue }
+            append(k == CREATED ? created : (k == CHANGED ? changed : deleted), p)
+        }
+        if self.lost { say({lost: true}) } elif length(created) + length(changed) + length(deleted) > 0 { say({created: created, changed: changed, deleted: deleted}) }
+        self.kinds := {}
+        self.since := none
+        self.lost := false
+        return none
+    }
+    proc is_in_deleted(p: String): Bool {
+        loop true {
+            alloc up := path.dirname(p)
+            if up == p or up == "" or up == "." { return false }
+            if (self.kinds[up] ?? 0) == DELETED { return true }
+            p := up
+        }
+        return false
+    }
+}
+
+# --- looking from time to time ---
+
+# Folders whose files are looked at, each for itself. `inside(dir)` is called for a folder that is new, `gone(dir)` for one that is not there any more.
+class Looks {
+    alloc dirs := {}                   # folder -> [when it was changed, {name: stamp}]; the stamp of a folder is -1
+    alloc took := 0.0
+    alloc next := 0.0                  # when to look again
+    alloc told := false                # the system says when
+    alloc hint := false                # and it has said so since the last look
+    alloc ended := 0.0
+    proc init(news, skip, every: Int, inside: Proc, gone: Proc) {
+        self.news := news
+        self.skip := skip
+        self.every := every
+        self.inside := inside
+        self.gone := gone
+    }
+    proc add(dir: String) {
+        alloc info := file_info(dir, true)
+        self.dirs[dir] := [info == none ? 0 : info.mtime, stamps(dir, names_in(dir))]
+        return none
+    }
+    proc rest() {
+        alloc now := clock_ms()
+        self.next := now + (self.every > 0 ? self.every : (self.told ? TOLD : util.most(SHORTEST, self.took * REST)))
+        self.ended := now
+        return none
+    }
+    # Something has changed somewhere.
+    proc soon() {
+        self.hint := true
+        alloc at := util.most(clock_ms() + QUIET, self.ended + self.took * REST)
+        if at < self.next { self.next := at }
+        return none
+    }
+    proc due() { return length(self.dirs) == 0 ? none : util.most(0, self.next - clock_ms()) }
+    proc look() {
+        alloc from := clock_ms()
+        alloc before_it := self.news.count
+        for dir in dict_keys(self.dirs) {
+            alloc was := self.dirs[dir] ?? none
+            if was == none { continue }
+            alloc info := file_info(dir, true)
+            if info == none or info.kind != "dir" {
+                self.leave(dir)
+                continue
+            }
+            alloc old := was[1]
+            alloc names := info.mtime == was[0] ? dict_keys(old) : names_in(dir)
+            alloc new := stamps(dir, names)
+            self.dirs[dir] := [info.mtime, new]
+            for name, stamp in new {
+                alloc before := old[name] ?? none
+                alloc p := below(dir, name)
+                if before == stamp { continue }
+                if self.skip(p) { continue }
+                if before != none and (before == -1) != (stamp == -1) {
+                    self.news.add(DELETED, p)
+                    if before == -1 { self.leave(p) }
+                    before := none
+                }
+                self.news.add(before == none ? CREATED : CHANGED, p)
+                if stamp == -1 { self.enter(p) }
+            }
+            for name2, stamp2 in old {
+                if has_key(new, name2) { continue }
+                alloc p2 := below(dir, name2)
+                if not self.skip(p2) { self.news.add(DELETED, p2) }
+                if stamp2 == -1 { self.leave(p2) }
+            }
+        }
+        self.took := clock_ms() - from
+        # changes of which the system has said nothing: then it is not to be trusted
+        if self.told and not self.hint and self.news.count > before_it { self.told := false }
+        self.hint := false
+        return self.rest()
+    }
+    proc enter(p) {
+        alloc fn := self.inside
+        return fn(p)
+    }
+    proc leave(p) {
+        alloc fn := self.gone
+        return fn(p)
+    }
+}
+proc below(dir: String, name: String): String { return (dir[-1] == "/" ? dir : dir + "/") + name }
+proc names_in(dir: String): [String] { try { return read_dir(dir) } except { return [] } }
+# The stamp of a file is another one when it was written to. Links are not followed.
+proc stamps(dir: String, names: [String]): Dict {
+    alloc out := {}
+    for name in names {
+        alloc i := file_info(below(dir, name))
+        if i != none { out[name] := i.kind == "dir" ? -1 : (i.mtime << 18 ^ i.size) & 0x3FFFFFFFFFFFFFFF }
+    }
+    return out
+}
+
+# --- Linux ---
+
+alloc MASK := 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800          # written, rights, moved away, moved here, made, removed, and the folder itself
+alloc [MOVED_AWAY, MOVED_HERE, MADE, REMOVED, ITSELF_REMOVED, ITSELF_MOVED, OVERFLOW, IGNORED, IS_DIR] := [0x40, 0x80, 0x100, 0x200, 0x400, 0x800, 0x4000, 0x8000, 0x40000000]
+class Inotify {
+    alloc name := "inotify"
+    alloc paths := {}                  # number of the watch -> folder
+    alloc numbers := {}                # and back
+    proc init(watch) {
+        self.watch := watch
+        alloc c := ffi.libc()
+        alloc fd := c.call("inotify_init1", "i32:i32", [0x800 | 0x80000])
+        if fd < 0 { raise("ValueError", "no inotify") }
+        self.fd := fd
+        self.add_watch := c.bind("inotify_add_watch", "i32:i32,str,u32")
+        self.rm_watch := c.bind("inotify_rm_watch", "i32:i32,i32")
+        self.handle := file_open(f"/dev/fd/{fd}", "rb")
+    }
+    proc handles(): List { return [self.handle] }
+    proc due() { return none }
+    # Watch this one folder. false: the system has no room for more, or it cannot be read.
+    proc add(dir: String): Bool {
+        alloc add := self.add_watch
+        alloc n := add(self.fd, dir, MASK | 0x01000000)
+        if n < 0 { return false }
+        alloc key := "" + n
+        alloc was := self.paths[key] ?? none
+        if was != none { dict_delete(self.numbers, was) }
+        self.paths[key] := dir
+        self.numbers[dir] := n
+        return true
+    }
+    proc has(dir: String): Bool { return has_key(self.numbers, dir) }
+    # It is not there any more, and nothing that was in it.
+    proc drop(dir: String) {
+        alloc rm := self.rm_watch
+        alloc inside := below(dir, "")
+        for p, n in {**self.numbers} {
+            if p == dir or p[:length(inside)] == inside {
+                rm(self.fd, n)
+                dict_delete(self.numbers, p)
+                dict_delete(self.paths, "" + n)
+            }
+        }
+        return none
+    }
+    proc hear() {
+        loop length(tcp_poll([self.handle], [], 0)[0]) > 0 {
+            alloc b: Bytes := file_read(self.handle, 65536)
+            alloc i := 0
+            loop i + 16 <= length(b) {
+                alloc n := b[i] | b[i + 1] << 8 | b[i + 2] << 16 | b[i + 3] << 24
+                alloc what := b[i + 4] | b[i + 5] << 8 | b[i + 6] << 16 | b[i + 7] << 24
+                alloc size := b[i + 12] | b[i + 13] << 8 | b[i + 14] << 16
+                alloc end := i + 16
+                loop end < i + 16 + size and b[end] != 0 { end += 1 }
+                self.one("" + n, what, end == i + 16 ? "" : bytes_to_string(b[i + 16:end]))
+                i += 16 + size
+            }
+        }
+        return none
+    }
+    proc one(key: String, what: Int, name: String) {
+        alloc w := self.watch
+        if what & OVERFLOW != 0 {
+            w.news.lose()
+            return w.again()
+        }
+        alloc dir := self.paths[key] ?? none
+        if dir == none { return none }
+        if what & IGNORED != 0 {
+            dict_delete(self.paths, key)
+            if (self.numbers[dir] ?? -1) == int(key) { dict_delete(self.numbers, dir) }
+            return none
+        }
+        if name == "" {
+            # the folder itself: those above tell it, but for the first one
+            if what & (ITSELF_REMOVED | ITSELF_MOVED) != 0 { w.lost_root(dir) }
+            return none
+        }
+        alloc p := below(dir, name)
+        if w.skips(p) { return none }
+        if what & (MADE | MOVED_HERE) != 0 {
+            w.news.add(CREATED, p)
+            if what & IS_DIR != 0 { w.enter(p, true) }
+        } elif what & (REMOVED | MOVED_AWAY) != 0 {
+            w.news.add(DELETED, p)
+            # what was in a folder that is removed has gone before it, and the system stops watching it by itself
+            if what & IS_DIR != 0 and (what & MOVED_AWAY != 0 or length(w.looks.dirs) > 0) { w.leave(p) }
+        } elif what & IS_DIR == 0 { w.news.add(CHANGED, p) }
+        return none
+    }
+    proc close() {
+        file_close(self.handle)
+        return none
+    }
+}
+
+# --- Windows ---
+
+# It says that something has changed below a folder, not what. Every folder is looked at all the same, but only when there is a reason, and once a minute.
+class Hints {
+    alloc name := "hints"
+    alloc ears := {}                   # folder -> handle
+    alloc numbers := {}
+    proc init(watch) {
+        self.watch := watch
+        alloc k := ffi.open("kernel32.dll")
+        self.first := k.bind("FindFirstChangeNotificationW", "i64:ptr,i32,u32")
+        self.again := k.bind("FindNextChangeNotification", "i32:i64")
+        self.shut := k.bind("FindCloseChangeNotification", "i32:i64")
+        self.wait := k.bind("WaitForSingleObject", "u32:i64,u32")
+    }
+    proc handles(): List { return [] }
+    proc due() { return length(self.ears) > 0 ? HINTS : none }
+    proc add(dir: String): Bool {
+        if dir in self.watch.folders and not has_key(self.ears, dir) {
+            alloc name := ffi.from_wstr(dir)
+            alloc first := self.first
+            alloc h := first(name.ptr, 1, 0x1 | 0x2 | 0x8 | 0x10)              # names of files and folders, sizes, times
+            name.free()
+            if h != -1 and h != 0 { self.ears[dir] := h }
+            self.watch.looks.told := length(self.ears) == length(self.watch.folders)
+        }
+        return false
+    }
+    proc drop(dir: String) {
+        if has_key(self.ears, dir) {
+            alloc shut := self.shut
+            shut(self.ears[dir])
+            dict_delete(self.ears, dir)
+        }
+        return none
+    }
+    proc hear() {
+        alloc [wait, again] := [self.wait, self.again]
+        for _, h in self.ears {
+            if wait(h, 0) == 0 {
+                again(h)
+                self.watch.looks.soon()
+            }
+        }
+        return none
+    }
+    proc close() {
+        for dir in dict_keys(self.ears) { self.drop(dir) }
+        return none
+    }
+}
+
+# --- all of it ---
+
+# Is a folder in another, and watched with it? Not when a link leads there.
+proc has_inside(outer: String, dir: String): Bool {
+    alloc o := below(outer, "")
+    if length(dir) <= length(o) or dir[:length(o)] != o { return false }
+    loop length(dir) > length(o) {
+        alloc info := file_info(dir)
+        if info != none and info.kind == "link" { return false }
+        dir := path.dirname(dir)
+    }
+    return true
+}
+
+class Watch {
+    alloc folders := []
+    alloc missing := []                # folders that are not there, and will be watched when they are
+    alloc rules := []                  # [folder with "/", patterns that count from it]
+    alloc far := none
+    alloc system := none               # what tells us of changes; none: we look
+    proc init() {
+        self.news := News()
+        self.looks := none
+    }
+    proc set(how: Dict) {
+        self.how := how
+        self.folders := []
+        self.missing := []
+        self.rules := []
+        alloc near := {}
+        alloc far := {}
+        for p, v in how.exclude ?? {} { if v == true { if path.is_abs(p) { far[p] := true } else { near[p] := true } } }
+        alloc small := {ignore_case: util.WINDOWS or util.MAC}
+        alloc patterns := glob.Rules(near, small)
+        self.far := glob.Rules(far, small)
+        # one that is in another is watched with it
+        for f in how.folders {
+            alloc dir := length(f) > 1 and f[-1] == "/" and f[-2] != ":" ? f[:-1] : f
+            append(self.rules, [below(dir, ""), patterns])
+            if length([o for o in how.folders if o != f and has_inside(o, dir)]) == 0 { append(self.folders, dir) }
+        }
+        return self.again()
+    }
+    # From the beginning.
+    proc again() {
+        if self.system != none { self.system.close() }
+        self.system := none
+        self.looks := Looks(self.news, proc(p) { return self.skips(p) }, self.how.every ?? 0, proc(p) { return self.enter(p, true) }, proc(p) { return p in self.folders ? self.lost_root(p) : self.leave(p) })
+        if (self.how.how ?? "") != "look" {
+            try { self.system := util.WINDOWS ? Hints(self) : Inotify(self) } except { self.system := none }
+        }
+        for f in self.folders { if is_dir(f) { self.enter(f, false) } else { append(self.missing, f) } }
+        self.looks.rest()
+        say({ready: self.system == none ? "look" : self.system.name, folders: self.system == none ? 0 : length(self.system.numbers), looked_at: length(self.looks.dirs)})
+        return none
+    }
+    # files.watcherExclude
+    proc skips(p: String): Bool {
+        if self.far.has(p, none) or self.far.has(p + "/x", none) { return true }
+        for r in self.rules {
+            alloc n := length(r[0])
+            if p[:n] == r[0] and (r[1].has(p[n:], none) or r[1].has(p[n:] + "/x", none)) { return true }
+        }
+        return false
+    }
+    # Watch a folder and those in it; new: tell what is in it.
+    proc enter(dir: String, new: Bool) {
+        alloc todo := [dir]
+        loop length(todo) > 0 {
+            alloc d := list_pop(todo)
+            if self.system == none or not self.system.add(d) { self.looks.add(d) }
+            for name in names_in(d) {
+                alloc p := below(d, name)
+                alloc info := file_info(p)
+                if info == none { continue }
+                if not new and info.kind != "dir" { continue }
+                if self.skips(p) { continue }
+                if new { self.news.add(CREATED, p) }
+                if info.kind == "dir" { append(todo, p) }
+            }
+        }
+        return none
+    }
+    proc leave(dir: String) {
+        if self.system != none { self.system.drop(dir) }
+        alloc inside := below(dir, "")
+        for d in dict_keys(self.looks.dirs) { if d == dir or d[:length(inside)] == inside { dict_delete(self.looks.dirs, d) } }
+        return none
+    }
+    # One of our folders is not there any more. It may come back.
+    proc lost_root(dir: String) {
+        if dir in self.folders and dir not in self.missing {
+            self.leave(dir)
+            self.news.add(DELETED, dir)
+            append(self.missing, dir)
+        }
+        return none
+    }
+    proc look_for_missing() {
+        for f in self.missing {
+            if is_dir(f) {
+                self.missing := [o for o in self.missing if o != f]
+                self.news.add(CREATED, f)
+                self.enter(f, true)
+            }
+        }
+        return none
+    }
+    # The time until the next thing to do, in ms.
+    proc rest(): Int {
+        alloc best := length(self.missing) > 0 ? 1000.0 : 60000.0
+        for d in [self.news.due(), self.looks.due(), self.system == none ? none : self.system.due()] { if d != none and d < best { best := d } }
+        return ceil(best)
+    }
+}
+
+proc serve(args) {
+    alloc input := file_open("/dev/stdin", "rb")
+    alloc w := Watch()
+    alloc rest := to_bytes([])
+    loop true {
+        alloc ears := w.system == none ? [input] : [input, *w.system.handles()]
+        alloc ready := tcp_poll(ears, [], w.looks == none ? 60000 : w.rest())[0]
+        if input in ready {
+            alloc b := tcp_read(input, 65536)            # file_read would wait for all of them
+            if length(b) == 0 { return none }          # the window is gone
+            rest := rest + b
+            loop true {
+                alloc at := -1
+                for i, c in rest { if c == 10 {
+                    at := i
+                    break
+                } }
+                if at < 0 { break }
+                alloc line := rest[:at]
+                rest := rest[at + 1:]
+                w.set(json.parse(bytes_to_string(line)))
+            }
+        }
+        if w.looks == none { continue }
+        if w.system != none { w.system.hear() }
+        if length(w.missing) > 0 { w.look_for_missing() }
+        alloc d := w.looks.due()
+        if d != none and d <= 0 { w.looks.look() }
+        d := w.news.due()
+        if d != none and d <= 0 { w.news.tell() }
+    }
+}

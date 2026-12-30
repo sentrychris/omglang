@@ -1,0 +1,239 @@
+;;;omg
+
+# tests/code/watch_test.omg
+#
+# Files that others change: the process that watches folders (tools/code/base/watch.omg), by what the system says and by looking, and what the window makes
+# of it (tools/code/disk/watching.omg).
+
+import "std/json" as json
+import "std/path" as path
+import "std/files" as std_files
+import "std/list" as lists
+import "../../tools/code/app.omg" as app
+import "../../tools/code/base/run.omg" as run
+import "../../tools/code/base/watch.omg" as watch
+import "../../tools/code/base/uri.omg" as uris
+import "user.omg" as user
+
+alloc t := user.suite("watching files")
+alloc base := env_get("CODE_TEST_DIR") ?? path.join(current_dir, "watch-files")
+std_files.remove_tree(base)
+make_dir(base)
+
+proc put(name: String, text: String) {
+    alloc p := path.join(base, name)
+    make_dir(path.dirname(p))
+    alloc h := file_open(p, "w")
+    file_write(h, text)
+    file_close(h)
+    return p
+}
+proc drop(name: String) { return std_files.remove_tree(path.join(base, name)) }
+
+# The process itself.
+class Watcher {
+    alloc rest := ""
+    proc init(wish: Dict) {
+        self.p := process_start(run.own("watch"), {stdin: "pipe", stdout: "pipe"})
+        self.ready := none
+        self.lost := false
+        self.wish(wish)
+    }
+    proc wish(wish: Dict) {
+        self.ready := none
+        tcp_write(self.p.stdin, string_bytes(json.stringify({folders: [base + "/w"], exclude: {}, how: "", every: 50, **wish}) + "\n"))
+        alloc end := clock_ms() + user.PATIENCE
+        loop self.ready == none and clock_ms() < end { self.hear({}, 100) }
+        return none
+    }
+    # Add what it says within ms to seen: path -> letters
+    proc hear(seen: Dict, ms: Int) {
+        if length(tcp_poll([self.p.stdout], [], ms)[0]) == 0 { return none }
+        self.rest += bytes_to_string(tcp_read(self.p.stdout, 1 << 20))
+        loop true {
+            alloc at := str_find(self.rest, "\n")
+            if at < 0 { return none }
+            alloc e := json.parse(self.rest[:at])
+            self.rest := self.rest[at + 1:]
+            if has_key(e, "ready") { self.ready := e }
+            if has_key(e, "lost") { self.lost := true }
+            for kind, letter in {deleted: "-", created: "+", changed: "*"} { for p in e[kind] ?? [] { seen[p[length(base) + 1:]] := (seen[p[length(base) + 1:]] ?? "") + letter } }
+        }
+        return none
+    }
+    # Until it has said all of this, and for a moment more; what it said.
+    proc until(want: [String]): [String] {
+        alloc seen := {}
+        proc said() { return lists.sort([k + v for k, v in seen]) }
+        alloc end := clock_ms() + user.PATIENCE
+        loop said() != lists.sort(want) and clock_ms() < end { self.hear(seen, 50) }
+        self.hear(seen, 200)
+        return said()
+    }
+    proc end() {
+        tcp_close(self.p.stdin)
+        return process_wait(self.p.process, 5000)
+    }
+}
+
+proc both_ways(how: String) {
+    drop("w")
+    put("w/src/a.txt", "a")
+    put("w/.git/objects/x", "x")
+    alloc w := Watcher({how: how, exclude: {".git/objects/**": true, "**/*.log": true, "gone/**": false}})
+    alloc name := how == "" ? w.ready.ready : "look"
+    t.eq([w.ready.ready == "look", w.ready.folders + w.ready.looked_at], [how == "look", 3], f"{name}: ready, and folders that are left out are not watched")
+    proc sees(want: [String], what: String) { return t.eq(w.until(want), lists.sort(want), f"{name}: {what}") }
+    put("w/src/b.txt", "b")
+    sees(["w/src/b.txt+"], "a new file")
+    put("w/src/b.txt", "more")
+    put("w/src/b.txt", "more of it")
+    sees(["w/src/b.txt*"], "written twice, told once")
+    put("w/.git/objects/y", "y")
+    put("w/src/x.log", "y")
+    put("w/.git/HEAD", "y")
+    sees(["w/.git/HEAD+"], "not what is left out")
+    put("w/new/deep/f.txt", "1")
+    sees(["w/new+", "w/new/deep+", "w/new/deep/f.txt+"], "folders and what is in them")
+    file_rename(base + "/w/new", base + "/w/old")
+    sees(["w/new-", "w/old+", "w/old/deep+", "w/old/deep/f.txt+"], "a folder that is moved")
+    put("w/old/deep/f.txt", "22")
+    sees(["w/old/deep/f.txt*"], "is still watched")
+    put("w/src/short", "1")
+    drop("w/src/short")
+    put("w/src/a.txt", "aaa")
+    sees(["w/src/a.txt*"], "not what came and went at once")
+    drop("w/old")
+    sees(["w/old-"], "a folder that is deleted, without what was in it")
+    drop("w/src/a.txt")
+    put("w/src/a.txt/in", "1")
+    sees(how == "" ? ["w/src/a.txt*", "w/src/a.txt/in+"] : ["w/src/a.txt*", "w/src/a.txt/in+"], "a folder in the place of a file")
+    file_rename(base + "/w", base + "/away")
+    sees(["w-"], "the open folder goes away")
+    file_rename(base + "/away", base + "/w")
+    alloc back := w.until(["w+", "w/.git+", "w/.git/HEAD+", "w/src+", "w/src/a.txt+", "w/src/a.txt/in+", "w/src/b.txt+"])
+    t.check("w+" in back and "w/src/b.txt+" in back, f"{name}: and comes back")
+    put("w/src/b.txt", "again")
+    sees(["w/src/b.txt*"], "and is watched again")
+    # other folders, with one in another, and one behind a link
+    put("v/one/1", "1")
+    put("far/2", "2")
+    make_link(base + "/far", base + "/v/link")
+    w.wish({how: how, folders: [base + "/v", base + "/v/one", base + "/v/link", base + "/later"]})
+    t.eq(w.ready.folders + w.ready.looked_at, 3, f"{name}: other folders")
+    put("w/src/b.txt", "not any more")
+    put("v/one/1", "111")
+    put("far/2", "222")
+    sees(["v/one/1*", "v/link/2*"], "one that is in another once, and what is behind a link when it is named")
+    put("later/x", "1")
+    sees(["later+", "later/x+"], "a folder that was not there yet")
+    t.eq(w.end(), 0, f"{name}: ends with the window")
+    drop("v")
+    drop("later")
+    return none
+}
+both_ways("")
+both_ways("look")
+
+# Windows says that something has changed, not what: looking when there is a reason, and as long as that can be trusted.
+proc hints() {
+    drop("h")
+    put("h/a", "a")
+    alloc w := watch.Watch()
+    w.news := watch.News()
+    w.how := {}
+    w.folders := [base + "/h"]
+    alloc l := watch.Looks(w.news, proc(p) { return false }, 0, proc(p) { return none }, proc(p) { return none })
+    l.add(base + "/h")
+    l.told := true
+    l.rest()
+    t.check(l.due() > 50000, "no look without a reason")
+    put("h/a", "abc")
+    l.soon()
+    t.check(l.due() < 1000, "one soon when there is")
+    l.look()
+    t.eq([dict_keys(w.news.kinds), l.told, l.due() > 50000], [[base + "/h/a"], true, true], "and it finds what it was")
+    put("h/b", "abc")
+    l.look()
+    t.eq([has_key(w.news.kinds, base + "/h/b"), l.told, l.due() < 10000], [true, false, true], "when something has changed and the system was silent, it is not trusted any more")
+    return none
+}
+hints()
+
+# --- in the window ---
+
+proc in_the_window() {
+    drop("p")
+    alloc a := put("p/a.txt", "one\ntwo\n")
+    alloc u := user.User(app.make([base + "/p"], {state: path.join(base, "state"), size: [1000, 700]}))
+    alloc [wb, w] := [u.wb, u.wb.watching]
+    alloc heard := []
+    wb.files.on_disk.on(proc(e) {
+        for kind, letter in {deleted: "-", created: "+", changed: "*"} { for p in e[kind] ?? [] { append(heard, p[length(base) + 1:] + letter) } }
+        if e.lost ?? false { append(heard, "lost") }
+        return none
+    })
+    u.wait("the watcher is ready", proc() { return w.ready != none })
+    put("p/b.txt", "b")
+    u.wait("a file of others", proc() { return "p/b.txt+" in heard })
+    u.open(a)
+    put("p/a.txt", "one\ntwo and more\n")
+    u.wait("the text follows", proc() { return u.text() == "one\ntwo and more\n" })
+    u.wait("others hear of it", proc() { return "p/a.txt*" in heard })
+    u.rest(300)
+    heard := []
+    u.write("x")
+    u.press("ctrl+s")
+    u.wait("it is saved", proc() { return not wb.files.get(uris.of_path(a)).is_dirty() })
+    u.rest(500)
+    t.eq(heard, ["p/a.txt*"], "what the window has written is told once")
+    heard := []
+    put("p/a.txt", "theirs")
+    u.wait("and what others write then", proc() { return u.text() == "theirs" and "p/a.txt*" in heard })
+    t.eq(u.late, "", "changes of others arrive")
+
+    heard := []
+    wb.settings.set("files.watcherExclude", {"out/**": true}, "user", "")
+    u.wait("it watches as the setting says", proc() { return w.ready != none and str_find(w.asked, "out/**") >= 0 })
+    u.rest(200)
+    put("p/out/x", "1")
+    put("p/in/x", "1")
+    u.wait("one of them", proc() { return "p/in/x+" in heard })
+    t.eq([h for h in heard if h[:5] == "p/out"], [], "files.watcherExclude")
+
+    heard := []
+    put("extra/y", "1")
+    wb.settings.set("files.watcherInclude", ["../extra"], "user", "")
+    u.rest(300)
+    put("extra/z", "1")
+    u.wait("a file beside the folder", proc() { return "extra/z+" in heard })
+    t.eq(u.late, "", "files.watcherInclude")
+
+    # many at once come in slices, too many are not told one by one
+    heard := []
+    for i in 0..1200 { put(f"p/many/{i}", "") }
+    alloc largest := 0
+    alloc stop := wb.files.on_disk.on(proc(e) { if length(e.created) > largest { largest := length(e.created) } })
+    u.wait("all of them", proc() { return length(heard) >= 1201 })
+    t.eq([length(heard), largest <= 500], [1201, true], "many files, in slices")
+    stop()
+    heard := []
+    w.hear({created: [f"/nowhere/{i}" for i in 0..30001]})
+    t.eq(heard, ["p*", "lost"], "more than that: anything can have changed")
+
+    # it is started again when it ends
+    heard := []
+    w.program.kill()
+    u.wait("another watcher", proc() { return "lost" in heard and w.ready != none })
+    put("p/after", "1")
+    u.wait("it watches", proc() { return "p/after+" in heard })
+    t.eq([u.late, w.ends], ["", 1], "a watcher that ends is started again")
+    alloc program := w.program
+    wb.on_quit.fire(wb)
+    u.wait("it ends", proc() { return not program.running })
+    t.eq([w.program, w.ends], [none, 1], "and goes with the window")
+    return none
+}
+in_the_window()
+
+t.finish()

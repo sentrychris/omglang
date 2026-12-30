@@ -1,0 +1,177 @@
+;;;omg
+
+# tools/code/disk/watching.omg
+#
+# Files that others change: `wb.files.on_disk` tells of them, {created: [path], changed: [path], deleted: [path]}, for all that is in the open
+# folders but what files.watcherExclude leaves out. ../base/watch.omg does the watching, in a process of its own.
+#
+# When a folder is created everything in it is told too; when it is deleted, only the folder. With `lost: true` more has happened than can be told
+# (30,000 files at once, as in VS Code): `changed` has the open folders, and whoever keeps something about files looks at them again.
+# What this window has written itself is told once, by who wrote it.
+
+import "std/path" as path
+import "std/json" as json
+import "../base/run.omg" as run
+import "../base/uri.omg" as uris
+
+alloc SLICE := 500                     # so many paths are told at a time,
+alloc PAUSE := 200                     # and more after so many ms
+alloc MOST := 30000                    # that are kept to be told
+alloc OWN := 10000                     # ms for which what we have written is known
+alloc TRIES := 5                       # times that a watcher that ended is started again
+alloc EXCLUDE := {".git/objects/**": true, ".git/subtree-cache/**": true, ".hg/store/**": true, "*/.git/objects/**": true, "*/.git/subtree-cache/**": true, "*/.hg/store/**": true}
+alloc KINDS := ["deleted", "created", "changed"]
+
+class Watching {
+    alloc program := none
+    alloc how := ""                    # "look": the watcher is not to ask the system
+    alloc asked := ""                  # what it was told to watch
+    alloc ready := none                # what it said then: {ready, folders, looked_at}
+    alloc ends := 0
+    alloc queue := []                  # [kind, path], still to be told
+    alloc at := 0
+    alloc timer := 0
+    alloc own := {}                    # path -> [stamp, when]: written by this window
+    alloc telling := false
+    alloc here := false                # the window is open
+    proc init(wb) {
+        self.wb := wb
+        wb.files.on_disk.on(proc(e) { if not self.telling { self.remember(e) } })
+    }
+
+    # --- the process ---
+
+    proc folders(): [String] {
+        alloc out := [*self.wb.folders]
+        for p in self.wb.settings.get("files.watcherInclude") ?? [] {
+            if type_of(p) != 4 or p == "" { continue }
+            for full in path.is_abs(p) ? [p] : [path.join(f, p) for f in self.wb.folders] {
+                full := uris.clean(full)
+                if full not in out { append(out, full) }
+            }
+        }
+        return out
+    }
+    # As settings and folders are now.
+    proc begin() {
+        if not self.here or not run.is_itself() { return none }
+        alloc wish := {folders: self.folders(), exclude: self.wb.settings.get("files.watcherExclude") ?? {}, how: self.how}
+        alloc line := json.stringify(wish)
+        if length(wish.folders) == 0 { return self.stop() }
+        if self.program != none and line == self.asked { return none }
+        if self.program == none {
+            alloc me := none
+            try {
+                me := run.Program(self.wb.win, run.own("watch"), {speaks: "json"}, {
+                    hear: proc(e) { self.hear(e) },
+                    ended: proc(code) { if self.program == me { self.ended() } }
+                })
+            } except e: ValueError { return none }
+            self.program := me
+        }
+        self.asked := line
+        self.program.send(wish)
+        return none
+    }
+    proc stop() {
+        alloc p := self.program
+        self.program := none
+        self.asked := ""
+        self.ready := none
+        if p != none { p.stop() }
+        return none
+    }
+    proc close() {
+        self.here := false
+        if self.timer != 0 { self.wb.win.cancel(self.timer) }
+        self.timer := 0
+        return self.stop()
+    }
+    proc ended() {
+        self.program := none
+        self.ready := none
+        self.ends += 1
+        if not self.here or self.ends > 2 * TRIES { return none }
+        if self.ends > TRIES { self.how := "look" }
+        self.wb.win.after(self.ends * PAUSE, proc() {
+            if self.program != none or not self.here { return none }
+            self.begin()
+            return self.lose()             # nobody has watched for a while
+        })
+        return none
+    }
+
+    # --- what it says ---
+
+    proc hear(e) {
+        if has_key(e, "ready") {
+            self.ready := e
+            return none
+        }
+        if has_key(e, "lost") { return self.lose() }
+        alloc now := clock_ms()
+        for kind in KINDS { for p in e[kind] ?? [] { if not self.is_own(p, now) { append(self.queue, [kind, p]) } } }
+        if length(self.queue) - self.at > MOST { return self.lose() }
+        if self.timer == 0 { self.tell() }
+        return none
+    }
+    proc tell() {
+        self.timer := 0
+        alloc e := {created: [], changed: [], deleted: []}
+        alloc to := self.at + SLICE < length(self.queue) ? self.at + SLICE : length(self.queue)
+        if to == self.at { return none }
+        for one in self.queue[self.at:to] { append(e[one[0]], one[1]) }
+        self.at := to
+        if self.at == length(self.queue) { self.clear() } else { self.timer := self.wb.win.after(PAUSE, proc() { self.tell() }) }
+        return self.fire(e)
+    }
+    proc fire(e) {
+        self.telling := true
+        try { self.wb.files.on_disk.fire(e) } finally { self.telling := false }
+        return none
+    }
+    proc clear() {
+        self.queue := []
+        self.at := 0
+        return none
+    }
+    proc lose() {
+        self.clear()
+        self.wb.files.look_at_all()
+        return self.fire({created: [], changed: [*self.wb.folders], deleted: [], lost: true})
+    }
+
+    # --- what we did ourselves ---
+
+    proc remember(e) {
+        alloc now := clock_ms()
+        for p, was in {**self.own} { if now - was[1] > OWN { dict_delete(self.own, p) } }
+        for kind in KINDS { for p in e[kind] ?? [] { self.own[p] := [stamp(p), now] } }
+        return none
+    }
+    proc is_own(p: String, now): Bool {
+        alloc was := self.own[p] ?? none
+        return was != none and now - was[1] < OWN and stamp(p) == was[0]
+    }
+}
+proc stamp(p: String): String {
+    alloc i := none
+    try { i := file_info(p) } except { }
+    return i == none ? "" : (i.kind == "dir" ? "dir" : f"{i.mtime} {i.size}")
+}
+
+proc start(wb) {
+    alloc s := wb.settings
+    s.define("files.watcherExclude", {type: "object", default: EXCLUDE, additionalProperties: {type: "boolean"}, description: "Files and folders in which changes by other programs are not noticed, by patterns that count from the open folder, or whole paths. Leave out large folders that programs write to all the time when watching them takes too much of the processor."})
+    s.define("files.watcherInclude", {type: "array", default: [], items: {type: "string"}, description: "More folders in which changes are to be noticed, as whole paths or from the open folder on. All that is in the open folder is watched already, except for what is behind symbolic links: name such a folder here."})
+    alloc w := Watching(wb)
+    wb.watching := w
+    wb.on_start.on(proc(x) {
+        w.here := true
+        return w.begin()
+    })
+    wb.on_folders.on(proc(x) { w.begin() })
+    s.on_change.on(proc(e) { if e.affects("files.watcherExclude") or e.affects("files.watcherInclude") { w.begin() } })
+    wb.on_quit.on(proc(x) { w.close() })
+    return none
+}
