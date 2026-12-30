@@ -1,0 +1,430 @@
+;;;omg
+
+# tools/code/editor/pairs.omg
+#
+# How brackets look in an editor: each pair in a colour that says how deep it is (editor.bracketPairColorization), lines from an open one to
+# where it closes (editor.guides.bracketPairs), and frames around the pair at the caret (editor.matchBrackets). Which bracket belongs to which
+# is known in brackets.omg.
+#
+#     e.pairs.levels(first, last)     line -> [[from, to, how deep, -1 for a wrong one], ...], for the lines that have any
+#     e.pairs.color_of(level)
+#     e.pairs.guides(first, last)     line -> what stands there, see `guides`, or none
+#     e.pairs.stir()                  something has changed: draw those lines again that look different now
+
+import "../base/util.omg" as util
+import "../work/look.omg" as look
+import "brackets.omg" as brackets
+import "guides.omg" as guides
+import "steps.omg" as steps
+
+alloc NEVER := 1 << 40                 # the line where a bracket ends that is never closed
+
+proc key_of(x: List): Int { return x[brackets.LINE] * 65536 + x[brackets.FROM] }
+
+class Pairs {
+    alloc b := none                    # brackets.Brackets of the text
+    alloc serial := -1                 # of b, when the following was found out
+    alloc shown := none                # {first, last, levels, guides, serial}: as it is on the screen
+    alloc at_caret := none             # the pair whose guide stands out
+    alloc timer := 0
+    alloc working := 0
+    proc init(editor) {
+        self.editor := editor
+        self.known := {}               # line -> its list, as levels() gives it
+        self.ends := {}                # key of an open one -> what closes it, or [line, column, -1, "", none]: nothing does, and what is around it ends there
+        self.least := {}               # key of an open one -> the smallest indentation up to where it closes
+        self.colors := {}
+    }
+    # Another text. Called before the editor listens to it, so that brackets are right when it hears of a change.
+    proc take(m) {
+        alloc s := self.editor.services
+        self.b := m == none or s == none or not has_key(s, "languages") ? none : brackets.of(s, m)
+        self.serial := -1
+        self.shown := none
+        return none
+    }
+    # Something about languages has become known: which signs are brackets, and where a block ends.
+    proc other_rules() {
+        if self.b == none { return none }
+        self.b.forget(none)
+        self.editor.known_guides := none
+        self.match_soon()
+        return self.editor.damage()
+    }
+    proc fresh() {
+        if self.serial != self.b.serial {
+            self.serial := self.b.serial
+            self.known := {}
+            self.ends := {}
+            self.least := {}
+        }
+        return none
+    }
+
+    # --- which belong together ---
+
+    # Pieces of a long text that nobody has looked at yet are looked at in the background, then it is drawn again.
+    proc work() {
+        alloc e := self.editor
+        if self.working != 0 or e.win == none { return none }
+        self.working := e.win.after(12, proc() {
+            self.working := 0
+            if self.b == none or self.editor.win == none { return none }
+            if not self.b.work(3) { return self.work() }
+            self.b.serial += 1
+            self.match_soon()
+            return self.editor.damage()
+        })
+        return none
+    }
+    # One that closes: who is open then, and what is known of those that are gone. The number of the open one in the stack, or -1.
+    proc close(stack: List, x: List): Int {
+        alloc k := length(stack) - 1
+        loop k >= 0 and stack[k][brackets.SIGN] not in x[brackets.CLOSES] { k -= 1 }
+        if k < 0 { return -1 }
+        self.ends[key_of(stack[k])] := x
+        for i in k + 1..length(stack) { self.ends[key_of(stack[i])] := [x[brackets.LINE], x[brackets.FROM], -1, "", none] }
+        list_truncate(stack, k)
+        return k
+    }
+    # Find out where the open ones of `stack` with a number from `low` on end, from a line on.
+    proc seek(stack: List, line: Int, low: Int) {
+        alloc b := self.b
+        alloc [i, at] := b.piece_of(line)
+        for l in line..(at + b.pieces[i][0]) {
+            for y in b.of_line(l) { if y[brackets.CLOSES] == none { append(stack, y) } else { self.close(stack, y) } }
+            if length(stack) <= low { return none }
+        }
+        at += b.pieces[i][0]
+        for k in i + 1..length(b.pieces) {
+            if b.pieces[k][1] == none and k > i + 8 { return self.work() }
+            for x in b.rest_of(k, at) { if x[brackets.CLOSES] == none { append(stack, b.moved(x, at)) } else { self.close(stack, b.moved(x, at)) } }
+            if length(stack) <= low { return none }
+            at += b.pieces[k][0]
+        }
+        for x2 in stack[low:] { self.ends[key_of(x2)] := [NEVER, 0, -1, "", none] }
+        return none
+    }
+    # What is open where line `first` begins, and the ends of all that is open there or opens up to `last`.
+    proc look_at(first: Int, last: Int, all: Bool): List {
+        alloc stack := self.b.open_at(first)
+        alloc open := stack[:]
+        for line in first..=last { for x in self.b.of_line(line) { if x[brackets.CLOSES] == none { append(stack, x) } else { self.close(stack, x) } } }
+        alloc low := 0
+        # it does not matter where one ends that has a colour and stands further up
+        loop low < length(stack) and (has_key(self.ends, key_of(stack[low])) or not all and stack[low][brackets.LINE] < first and self.b.is_colored(stack[low])) { low += 1 }
+        if low < length(stack) { self.seek(stack, last + 1, low) }
+        return open
+    }
+    proc is_closed(x: List): Bool {
+        alloc end := self.ends[key_of(x)] ?? none
+        return end == none or end[2] >= 0
+    }
+    # Does it have a colour? One that is never closed always has: that of an error.
+    proc is_colored(open: List): Bool {
+        alloc end := self.ends[key_of(open)] ?? none
+        if end == none { return self.b.is_colored(open) }
+        return end[2] < 0 or self.b.colors(open, end)
+    }
+
+    # --- their colours ---
+
+    proc levels(first: Int, last: Int): Dict {
+        alloc o := self.editor.options
+        if self.b == none or not o["bracketPairColorization.enabled"] { return {} }
+        if not self.b.is_ready(first) {
+            self.work()
+            return {}
+        }
+        self.fresh()
+        alloc known := self.known
+        alloc [a, z] := [first, last]
+        loop a <= z and has_key(known, a) { a += 1 }
+        loop z >= a and has_key(known, z) { z -= 1 }
+        if a <= z { self.find_levels(a, z, o["bracketPairColorization.independentColorPoolPerBracketType"]) }
+        alloc out := {}
+        for line in first..=last { if length(known[line]) > 0 { out[line] := known[line] } }
+        if length(known) > 5000 { self.known := {} }
+        return out
+    }
+    proc find_levels(a: Int, z: Int, apart: Bool) {
+        alloc stack := self.look_at(a, z, false)
+        alloc count := []                                 # how many with colours are around each of them
+        alloc n := 0
+        for x in stack {
+            append(count, n)
+            if self.is_colored(x) { n += 1 }
+        }
+        for line in a..=z {
+            alloc out := []
+            for x2 in self.b.of_line(line) {
+                if x2[brackets.CLOSES] == none {
+                    alloc colored := self.is_colored(x2)
+                    if colored { append(out, [x2[brackets.FROM], x2[brackets.TO], self.is_closed(x2) ? (apart ? self.same_ones(stack, x2) : n) : -1]) }
+                    append(stack, x2)
+                    append(count, n)
+                    if colored { n += 1 }
+                    continue
+                }
+                alloc k := length(stack) - 1
+                loop k >= 0 and stack[k][brackets.SIGN] not in x2[brackets.CLOSES] { k -= 1 }
+                if k < 0 {
+                    append(out, [x2[brackets.FROM], x2[brackets.TO], -1])
+                    continue
+                }
+                alloc open := stack[k]
+                n := count[k]
+                list_truncate(stack, k)
+                list_truncate(count, k)
+                if self.b.colors(open, x2) { append(out, [x2[brackets.FROM], x2[brackets.TO], apart ? self.same_ones(stack, open) : n]) }
+            }
+            self.known[line] := out
+        }
+        return none
+    }
+    proc same_ones(stack: List, x: List): Int {
+        alloc n := 0
+        for y in stack { if y[brackets.SIGN] == x[brackets.SIGN] and self.is_colored(y) { n += 1 } }
+        return n
+    }
+    # What a theme has of six colours: those that can be seen, one after the other
+    proc colors_of(name: String): [Int] {
+        alloc key := f"{name}{look.now.serial}"
+        if not has_key(self.colors, key) {
+            alloc out := []
+            for i in 1..=6 {
+                alloc c := look.c[f"editorBracketHighlight.foreground{i}"] ?? 0
+                if name != "" {
+                    # guides: their own colours, or the thin ones of the brackets
+                    alloc own := [look.c[f"editorBracketPairGuide.background{i}"] ?? 0, look.c[f"editorBracketPairGuide.activeBackground{i}"] ?? 0]
+                    own := [own[0] >> 24 & 255 == 0 ? (c >> 24 & 255 == 0 ? 0 : look.faded(c, 0.3)) : own[0], own[1] >> 24 & 255 == 0 ? c : own[1]]
+                    c := own[0] >> 24 & 255 == 0 or own[1] >> 24 & 255 == 0 ? 0 : own[name == "active" ? 1 : 0]
+                }
+                if c >> 24 & 255 != 0 { append(out, c) }
+            }
+            if length(self.colors) > 20 { self.colors := {} }
+            self.colors[key] := out
+        }
+        return self.colors[key]
+    }
+    proc color_of(level: Int): Int {
+        if level < 0 { return look.c["editorBracketHighlight.unexpectedBracket.foreground"] ?? 0 }
+        alloc list := self.colors_of("")
+        return length(list) == 0 ? 0 : list[level % 30 % length(list)]
+    }
+
+    # --- lines between them ---
+
+    # line -> what stands there, from left to right: [column on the screen or -1, column in the text or -1, colour, "|", "^" or "_" (across, at the
+    # top or at the bottom of the row), where one across ends, only on rows behind this column (or -1), only on rows up to this column (or -1)].
+    proc guides(first: Int, last: Int): Dict? {
+        alloc o := self.editor.options
+        alloc how := o["guides.bracketPairs"]
+        self.at_caret := none
+        if self.b == none or how == false { return none }
+        if not self.b.is_ready(first) {
+            self.work()
+            return none
+        }
+        self.fresh()
+        alloc m := self.editor.model
+        alloc tab := self.editor.tab_size()
+        alloc stack := self.look_at(first, last, true)
+        alloc pairs := []                                 # [open, how deep, how deep in its own kind]
+        for i, x in stack { append(pairs, [x, i, count_same(stack[:i], x)]) }
+        for line in first..=last {
+            for x2 in self.b.of_line(line) {
+                if x2[brackets.CLOSES] == none {
+                    append(pairs, [x2, length(stack), count_same(stack, x2)])
+                    append(stack, x2)
+                } else {
+                    alloc k := length(stack) - 1
+                    loop k >= 0 and stack[k][brackets.SIGN] not in x2[brackets.CLOSES] { k -= 1 }
+                    if k >= 0 { list_truncate(stack, k) }
+                }
+            }
+        }
+        alloc p := self.editor.caret()
+        # while the text is changing the caret can still be where there is nothing any more
+        alloc now := p[0] < m.line_count() and self.b.is_ready(p[0]) ? self.around(p) : none
+        self.at_caret := now
+        alloc apart := o["bracketPairColorization.independentColorPoolPerBracketType"]
+        alloc across := o["guides.bracketPairsHorizontal"]
+        alloc out := {}
+        proc put(line, it) {
+            if not has_key(out, line) { out[line] := [] }
+            append(out[line], it)
+            return none
+        }
+        for [x3, depth, depth2] in pairs {
+            alloc close := self.ends[key_of(x3)] ?? none
+            alloc lit := key_of(x3) == now
+            if close == none or close[2] < 0 or not lit and how != true { continue }
+            alloc colors := self.colors_of(lit and o["guides.highlightActiveBracketPair"] ? "active" : "guide")
+            if length(colors) == 0 { continue }
+            alloc color := colors[(apart ? depth2 : depth) % 30 % length(colors)]
+            alloc wide := across == true or across == "active" and lit
+            if x3[brackets.LINE] == close[0] {
+                if wide { put(close[0], [-1, x3[brackets.TO], color, "_", close[1], -1, -1]) }
+                continue
+            }
+            alloc end_line := m.line(close[0])
+            alloc start := steps.columns(m.line(x3[brackets.LINE]), x3[brackets.FROM], tab)
+            alloc end2 := steps.columns(end_line, close[1], tab)
+            alloc col := self.least_of(x3, close, start < end2 ? start : end2, tab)
+            alloc low := false                            # is there text in front of the bracket that closes?
+            for i2 in 0..close[1] { if end_line[i2] != 32 and end_line[i2] != 9 { low := true } }
+            for l in util.most(first, x3[brackets.LINE])..util.least(last, low ? close[0] : close[0] - 1) + 1 {
+                put(l, [col, -1, color, "|", 0, l == x3[brackets.LINE] ? x3[brackets.FROM] : -1, l == close[0] ? close[1] : -1])
+            }
+            if wide {
+                if x3[brackets.LINE] >= first and start > col { put(x3[brackets.LINE], [col, -1, color, "_", x3[brackets.FROM], -1, -1]) }
+                if close[0] <= last and end2 > col { put(close[0], [col, -1, color, low ? "_" : "^", close[1], -1, -1]) }
+            }
+        }
+        for line2, list in out { if length(list) > 1 { out[line2] := by_column(list) } }
+        return out
+    }
+    # The innermost one that a place is in: its key, also when it is never closed; or none
+    proc around(p: [Int]): Int? {
+        alloc best := none
+        alloc open := self.look_at(p[0], p[0], true)
+        for x in [*open, *self.b.of_line(p[0])] {
+            if x[brackets.CLOSES] != none or x[brackets.LINE] == p[0] and x[brackets.FROM] >= p[1] { continue }
+            alloc end := self.ends[key_of(x)] ?? none
+            if end != none and brackets.is_before(p, [end[0], end[2] < 0 ? end[1] : end[2]]) { best := key_of(x) }
+        }
+        return best
+    }
+    # The smallest indentation in the lines behind an open bracket up to the one with the other, but not more than `most`.
+    proc least_of(open: List, close: List, most: Int, tab: Int): Int {
+        alloc key := key_of(open)
+        if has_key(self.least, key) { return self.least[key] }
+        alloc b := self.b
+        alloc m := self.editor.model
+        alloc v := most
+        alloc line := open[brackets.LINE] + 1
+        alloc [i, at] := b.piece_of(line)
+        alloc new := 0
+        loop v > 0 and line <= close[0] {
+            loop line >= at + b.pieces[i][0] {
+                at += b.pieces[i][0]
+                i += 1
+            }
+            alloc p := b.pieces[i]
+            alloc end := at + p[0]
+            if line == at and end - 1 <= close[0] {
+                # the whole piece: kept in it
+                if length(p) < 3 or p[2][0] != tab {
+                    # in very long ones the lines far away count when somebody comes near them
+                    if new > 40 { break }
+                    new += 1
+                    alloc w := 1 << 30
+                    for l in at..end {
+                        alloc n := guides.indent_of(m.line(l), tab)
+                        if n >= 0 and n < w { w := n }
+                    }
+                    list_truncate(p, 2)
+                    append(p, [tab, w])
+                }
+                if p[2][1] < v { v := p[2][1] }
+                line := end
+                continue
+            }
+            alloc n2 := guides.indent_of(m.line(line), tab)
+            if n2 >= 0 and n2 < v { v := n2 }
+            line += 1
+        }
+        self.least[key] := v
+        return v
+    }
+
+    # --- what has to be drawn again ---
+
+    # The painter tells what it has drawn.
+    proc drawn(first: Int, last: Int, levels: Dict, guides) {
+        self.shown := {first: first, last: last, levels: levels, guides: guides}
+        return none
+    }
+    proc stir() {
+        alloc was := self.shown
+        if was == none or self.b == none or self.editor.box == none { return none }
+        alloc e := self.editor
+        alloc [first, last] := e.seen()
+        if first < was.first { first := was.first }
+        if last > was.last { last := was.last }
+        if last >= e.model.line_count() { last := e.model.line_count() - 1 }
+        if first > last { return none }
+        alloc now := self.levels(first, last)
+        alloc bars := self.guides(first, last)
+        for line in first..=last {
+            if (now[line] ?? none) != (was.levels[line] ?? none) or (bars == none ? none : bars[line] ?? none) != (was.guides == none ? none : was.guides[line] ?? none) { e.damage_lines(line, line) }
+        }
+        return none
+    }
+    # The caret has moved: only the line that stands out can be another one.
+    proc moved() {
+        if self.b != none and self.editor.options["guides.bracketPairs"] != false { self.stir() }
+        return self.match_soon()
+    }
+
+    # --- the frames around those at the caret ---
+
+    proc match_soon() {
+        alloc e := self.editor
+        if e.win == none { return none }
+        if self.timer != 0 { e.win.cancel(self.timer) }
+        self.timer := e.win.after(50, proc() {
+            self.timer := 0
+            return self.frame()
+        })
+        return none
+    }
+    proc leave() {
+        alloc e := self.editor
+        if self.timer != 0 and e.win != none { e.win.cancel(self.timer) }
+        if self.working != 0 and e.win != none { e.win.cancel(self.working) }
+        self.timer := 0
+        self.working := 0
+        return none
+    }
+    proc frame() {
+        alloc e := self.editor
+        if e.model == none or self.b == none { return none }
+        alloc how := e.options.matchBrackets
+        alloc list := []
+        if how != "never" and e.focused() and length(e.selections) <= 100 {
+            # in a long text all of it is looked at before
+            if not self.b.work(4) { return self.work() }
+            for s in e.selections {
+                if s[0] != s[2] or s[1] != s[3] { continue }
+                alloc p := [s[2], s[3]]
+                alloc pair := self.b.pair_at(p)
+                alloc style := "bracket"
+                if pair == none and how == "always" {
+                    pair := self.b.around(p)
+                    style := "bracket quiet"
+                }
+                if pair != none { for r in pair { append(list, {range: r, style: style}) } }
+            }
+        }
+        if length(list) == 0 and not self.marked { return none }
+        self.marked := length(list) > 0
+        return e.decorate("brackets", list)
+    }
+    alloc marked := false
+}
+proc count_same(stack: List, x: List): Int {
+    alloc n := 0
+    for y in stack { if y[brackets.SIGN] == x[brackets.SIGN] { n += 1 } }
+    return n
+}
+proc by_column(list: List): List {
+    alloc out := []
+    for it in list {
+        alloc i := length(out)
+        loop i > 0 and out[i - 1][0] > it[0] { i -= 1 }
+        out := [*out[:i], it, *out[i:]]
+    }
+    return out
+}
