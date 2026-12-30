@@ -9081,7 +9081,7 @@ proc mg_set_field(name: String, helper: String): Bool {
     mg_free_acc(2)
     alloc b := mg_vs[mg_vn - 2]
     alloc v := mg_vs[mg_vn - 1]
-    alloc site := mg_site(32)
+    alloc site := mg_site(48)
     alloc extras := [[1, name], [2, BSS, site]]
     if mg_dict_cand(b) == false {
         return mg_generic(helper, 2, extras, -1)
@@ -9099,9 +9099,14 @@ proc mg_set_field(name: String, helper: String): Bool {
     }
     alloc slow := x_new_label()
     alloc back := x_new_label()
+    # `a.x := v` gives an object that does not have the field yet one, with nothing in it so far.
+    # (`a["x"] := v` could have v in a register that .add uses, and notes nothing for it.)
+    alloc add := helper == "rt_store_attr_at" ? x_new_label() : slow
+    alloc there := x_new_label()
+    if add != slow { mg_defer(mg_vn, ["add", add, mg_at, b, offs[1], name, site, there, slow]) }
     if has_key(mg_group_at, mg_at) == false { mg_only_dict(b, offs[1], slow) }
     if v[0] == VK_STR {
-        mg_set_counted(["", 0, 0, b, v, offs, name, site, slow, -1])
+        mg_set_counted(["", 0, 0, b, v, offs, name, site, add, -1], there)
         mg_forget(2)
         x_bind(back)
         mg_defer(mg_vn, ["helper", slow, mg_at, helper, [b, v], extras, -1, 0, back, -1])
@@ -9121,7 +9126,8 @@ proc mg_set_field(name: String, helper: String): Bool {
         x_bind(fits)
         mg_defer(mg_vn, ["typed", typed, mg_at, b, mg_pin(v), offs, site, slow, fits])
     }
-    mg_to_field(b, offs[1], name, site, slow, mg_typed_fields == false)
+    mg_to_field(b, offs[1], name, site, add, mg_typed_fields == false)
+    x_bind(there)
     x_alu_mi(ALU_CMP, RSI, 24, 8)
     x_jcc(CC_AE, counts)
     mg_put_value(v, offs[2], RSI, 16, RDI, false)
@@ -9164,8 +9170,9 @@ proc mg_fits_field(b: List, v: List, offs: [Int], site: Int, slow: Int) {
     x_jcc(CC_E, slow)
 }
 
-# After the body: the same where the value or what was there has a count.
-proc mg_set_counted(d: List) {
+# After the body: the same where the value or what was there has a count. A field that was
+# only just added is `there` (or -1).
+proc mg_set_counted(d: List, there: Int) {
     alloc offs := d[5]
     if mg_typed_fields {
         alloc fits := x_new_label()
@@ -9176,6 +9183,7 @@ proc mg_set_counted(d: List) {
         x_bind(fits)
     }
     mg_to_field(d[3], offs[1], d[6], d[7], d[8], mg_typed_fields == false)
+    if there >= 0 { x_bind(there) }
     mg_swap_in(d[4], offs[2], RSI, 16, offs[0], d[9], d[3], offs[1], TAG_DICT)
 }
 
@@ -11804,6 +11812,23 @@ proc mg_written_keys(n: Int): Bool {
     return true
 }
 
+# {"__class__": c}: is that what the BUILD_DICT at i makes? Then it is made here.
+proc mg_new_object(i: Int): Bool {
+    alloc e := mg_vs[mg_vn - 1]
+    alloc key := mg_vs[mg_vn - 2]
+    if i - 2 < mg_body_lo or mg_code[i - 2][0] != "PUSH_STR" or mg_code[i - 2][1] != "__class__" or mg_code[i - 1][0] != "LOAD" or key[0] != VK_STR { return false }
+    if has_key(mg_targets, i) or has_key(mg_targets, i - 1) or mg_dict_cand(e) == false { return false }
+    mg_free_acc(1)
+    mg_flush_canon(2)
+    mg_take_owned()
+    mg_forget(1)
+    x_call(rw_need(".object"))
+    mg_note_held(mg_owned(mg_vn))
+    x_mov_ri(RDX, TAG_DICT)
+    mg_push_acc(TY_ANY)
+    return true
+}
+
 proc mg_build(n: Int, helper: String, empty_helper: String, tag: Int): Bool {
     if n == 0 {
         mg_free_acc(0)
@@ -12024,8 +12049,17 @@ proc mg_emit_deferred(): Bool {
             mg_store_bytes(d)
         } elif kind == "cstore" {
             mg_store_counted(d)
+        } elif kind == "add" {
+            if has_key(mg_group_at, d[2]) { mg_only_dict(d[3], d[4], d[8]) }
+            mg_load(RCX, mg_loc(d[3], d[4]))
+            x_lea(RSI, DATA, gen_str(d[5]))
+            x_lea(RDI, BSS, d[6])
+            x_call(rw_need(".add"))
+            x_test_rr(RSI, RSI)
+            x_jcc(CC_NE, d[7])
+            x_jmp(d[8])
         } elif kind == "cfield" {
-            mg_set_counted(d)
+            mg_set_counted(d, -1)
         } elif kind == "typed" {
             mg_fits_field(d[3], d[4], d[5], d[6], d[7])
             x_jmp(d[8])
@@ -12454,7 +12488,7 @@ proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
         } elif op == "BUILD_LIST" {
             mg_build(arg, "rt_list_build", "rt_list_empty", TAG_LIST)
         } elif op == "BUILD_DICT" {
-            mg_build(2 * arg, "rt_dict_build", "rt_dict_empty", TAG_DICT)
+            if arg != 1 or mg_new_object(i) == false { mg_build(2 * arg, "rt_dict_build", "rt_dict_empty", TAG_DICT) }
         } elif op == "DIV" {
             mg_stored := false
             mg_div()
@@ -13811,9 +13845,14 @@ proc gen_drop_stubs_arm() {
 # methods, keys that are missing, and containers that are none.
 #   .runs    rt_runs() for a dict in RCX with its marks in RAX, the name in RDI, or 0, the
 #            number of arguments in RSI, the machine code in R8 and the place in RDX: RAX is 1 or 0.
-alloc GEN_LOOKUPS := [".find", ".has", ".there", ".index", ".get", ".store", ".method", ".fields", ".runs"]
+#   .add     a new field for the object in RCX, if it has the shape that the place RDI has
+#            seen last when it did that: its name in RSI, which gives where its value goes, with
+#            none there so far, or 0. Leaves RAX, RDX and RCX alone.
+#   .object  a new object: its class in RAX with the tag in RDX, and a count of its own. RAX is
+#            the object.
+alloc GEN_LOOKUPS := [".find", ".has", ".there", ".index", ".get", ".store", ".method", ".fields", ".runs", ".add", ".object"]
 alloc GEN_RARE := {".has": "bi_has_key", ".there": "bi__omg_has", ".index": "rt_index_any", ".get": "rt_get_any"}
-
+alloc GEN_BIN_DICT := 1032                         # BIN_DICT there
 alloc GEN_METHOD_WAYS := 512                       # METHOD_WAYS there, see rt_method_way()
 alloc GEN_HASH_NUMBER := 4611686018427387904       # HASH_NUMBER in runtime/x64/core.omg
 alloc GEN_SECOND := 2177342782468422677            # and rt_second_place()
@@ -13841,6 +13880,8 @@ proc gen_lookup(name: String) {
     if name == ".method" { return gen_find_method() }
     if name == ".fields" { return gen_find_fields() }
     if name == ".runs" { return gen_runs() }
+    if name == ".add" { return gen_add_field() }
+    if name == ".object" { return gen_new_object() }
     alloc no_dict := x_new_label()
     alloc no_text := x_new_label()
     alloc unknown := x_new_label()
@@ -14153,6 +14194,107 @@ proc gen_runs() {
     x_push(R8)
     x_push(RDX)
     x_call(rw_need("rt_runs"))
+    x_leave()
+    x_ret()
+}
+
+# The usual way through rt_store_attr_at(), without the value.
+proc gen_add_field() {
+    alloc any := x_new_label()
+    x_load(R8, RCX, 48)
+    x_alu_rm(ALU_CMP, R8, RDI, 32)
+    x_jcc(CC_NE, any)
+    x_load(R9, RCX, 56)
+    x_alu_rm(ALU_CMP, R9, RCX, 16)
+    x_jcc(CC_AE, any)
+    x_alu_mi(ALU_CMP, RCX, 32, 0)
+    x_jcc(CC_NE, any)
+    x_load(R8, RDI, 40)
+    x_store(RCX, 48, R8)
+    x_lea(R8, R9, 1)
+    x_store(RCX, 56, R8)
+    x_store(RCX, 8, R8)
+    x_shl_i(R9, 5)
+    x_alu_rm(ALU_ADD, R9, RCX, 24)
+    x_inc_m(RSI, 0)
+    x_load(R8, RSI, 24)
+    x_store(R9, 0, RSI)
+    x_store(R9, 8, R8)
+    x_store_i(R9, 16, 0)
+    x_store_i(R9, 24, TAG_NONE)
+    x_mov_rr(RSI, R9)
+    gen_leaf_ret()
+    x_bind(any)
+    x_mov_ri(RSI, 0)
+    gen_leaf_ret()
+}
+
+# The usual way through rt_dict_build() and rt_object_new(): no search for circles is due, no
+# types for fields, and there is memory for few fields that was in use before.
+proc gen_new_object() {
+    alloc any := x_new_label()
+    x_alu_ri(ALU_CMP, RDX, TAG_DICT)
+    x_jcc(CC_NE, any)
+    x_alu_mi(ALU_CMP, BSS, rw_global("rt_cycles_due"), 0)
+    x_jcc(CC_NE, any)
+    x_load(R8, RAX, 48)
+    x_test_rr(R8, R8)
+    x_jcc(CC_NS, any)                       # no class that had an object: HAS_SHAPES
+    x_mov_rr(R9, R8)
+    x_alu_ri(ALU_AND, R9, 32)               # GIVES_TYPES
+    x_jcc(CC_NE, any)
+    x_mov_rr(R9, R8)
+    x_shl_i(R9, 1)
+    x_shr_i(R9, 59)                         # see rt_room_of()
+    x_alu_ri(ALU_ADD, R9, 4)
+    x_alu_rm(ALU_CMP, R9, BSS, rw_global("rt_made_by_hand"))
+    x_jcc(CC_G, any)
+    x_load(R10, BSS, rw_global("rt_bins"))
+    x_shl_i(R9, 4)
+    x_alu_rr(ALU_ADD, R9, R10)
+    x_load(R11, R9, 0)
+    x_test_rr(R11, R11)
+    x_jcc(CC_E, any)
+    x_load(RCX, R10, GEN_BIN_DICT)
+    x_test_rr(RCX, RCX)
+    x_jcc(CC_E, any)
+    x_load(RDI, R11, 0)
+    x_store(R9, 0, RDI)
+    x_load(RDI, RCX, 0)
+    x_store(R10, GEN_BIN_DICT, RDI)
+    x_alu_rr(ALU_SUB, R9, R10)
+    x_shr_i(R9, 4)
+    x_lea(RDI, DATA, gen_str("__class__"))
+    x_store(R11, 0, RDI)
+    x_load(RDI, BSS, rw_global("rt_hash_class"))
+    x_store(R11, 8, RDI)
+    x_store(R11, 16, RAX)
+    x_store(R11, 24, RDX)
+    x_store_i(RCX, 0, 1)
+    x_store_i(RCX, 8, 1)
+    x_store(RCX, 16, R9)
+    x_store(RCX, 24, R11)
+    x_store_i(RCX, 32, 0)
+    x_store_i(RCX, 40, 0)
+    x_shl_i(R8, 6)
+    x_shr_i(R8, 38)                         # SHAPE_MOST
+    x_shl_i(R8, 32)
+    x_store(RCX, 48, R8)
+    x_store_i(RCX, 56, 1)
+    x_mov_rr(RAX, RCX)
+    gen_leaf_ret()
+    x_bind(any)
+    if x_arm { gen_put_link() }
+    x_enter()
+    x_push_i(TAG_STR)
+    x_lea(RCX, DATA, gen_str("__class__"))
+    x_push(RCX)
+    x_push(RDX)
+    x_push(RAX)
+    x_mov_rr(RAX, RSP)
+    x_push(RAX)
+    x_push_i(1)
+    x_call(rw_need("rt_dict_build"))
     x_leave()
     x_ret()
 }
