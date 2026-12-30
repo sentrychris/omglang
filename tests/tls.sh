@@ -187,6 +187,8 @@ if ts_there curl && curl --version | grep -q OpenSSL; then
 fi
 ts_stop
 
+# Go 1.24 to 1.26 leave X25519MLKEM768 out for programs without a go.mod.
+export GODEBUG=tlsmlkem=1
 if ts_there go && (cd tests/tls && GOFLAGS=-mod=mod GO111MODULE=off go build -o "$TS_W/others" others.go) > "$TS_W/go.log" 2>&1; then
     ts_start "$TS_W/serve.log" ready "$TS_W/serve" 22003 -1 "{$(ts_key p256),\"protocols\":[\"http/1.1\"]}"
     ts_mlkem="1.3 mlkem"
