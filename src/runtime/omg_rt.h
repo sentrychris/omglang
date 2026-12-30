@@ -14140,6 +14140,8 @@ OMG_NOINLINE static void omg_co_to(OmgCo *to, int last) {
     OmgCo *from = omg_co_now;
     int on_first = omg_first == NULL;
     if (on_first) omg_first = &from->spot;
+    uint32_t line = omg_current_line;       /* for an error that is raised here later */
+    uint32_t file = omg_current_file_idx;
 #define OMG_CO_EACH(DO) \
     DO(rows, omg_rows) DO(rows_end, omg_rows_end) DO(blocks, omg_block_stack) DO(block_top, omg_block_top) \
     DO(block_max, omg_block_max) DO(frames, omg_frame_stack) DO(frame_top, omg_frame_top) \
@@ -14152,6 +14154,8 @@ OMG_NOINLINE static void omg_co_to(OmgCo *to, int last) {
     OMG_CO_EACH(OMG_CO_TAKE)
     omg_co_now = to;
     omg_go(&from->spot, &to->spot, last);
+    omg_current_line = line;
+    omg_current_file_idx = file;
     if (!on_first) return;
     /* A call that is to run here (omg_on_first), before anybody goes on with us? */
     while (omg_wanted.call) {
