@@ -42,7 +42,7 @@ them are in [language.md](language.md).
 - A *variable* named like a builtin does so from its declaration on: `alloc length := length(xs)`
   is fine, and a call `length(ys)` after it is a TypeError, since the variable is a number
   ([ADR 105](../adr/0105-a-variable-is-called-by-its-name.md)).
-- A proc named `raise` or `panic` is never called.
+- `raise` and `panic` are no exception: a proc or a parameter with such a name is what is called.
 - The name of a builtin is a value: `list.map(words, length)`. So `emit [floor]` is no error
   but prints `[<proc>]`.
 - `except KeyError { }` is a SyntaxError: it would take every error and call
