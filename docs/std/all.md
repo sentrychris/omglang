@@ -1021,6 +1021,7 @@ Spread work over the processors of the machine. [More](workers.md)
 - [`workers.listen(host: String, port: Int): Int`](workers.md#listen): The listening socket for this address, as `tcp_listen(host, port)` gives it.
 - [`workers.copies(work: Proc | Dict, n: Int? := none, options: Dict := {})`](workers.md#copies): Does `work(i)` in several copies of this program at once, with 0, 1, 2 and so on for `i`: one for each processor, or `n` of them.
 - [`workers.leaving(): Bool`](workers.md#leaving): Is this a copy that is to take no more work, since the program is to end or a later version does the work?
+- [`workers.ready()`](workers.md#ready): Says that this copy can answer.
 
 ## std/ffi
 
