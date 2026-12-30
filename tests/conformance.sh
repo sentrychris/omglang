@@ -190,7 +190,8 @@ for way in $INSIDE_WAYS; do
         names="$names $name"
         work_for "$way" "$INSIDE/$way/$name" "$INSIDE/$name.standing.omg"
     done > "$INSIDE/$way.list"
-    CFLAGS="$QUICK_C_FLAGS" run_many "$INSIDE/$way.list"
+    # The compiler of macOS makes such large frames without -O that std/regex runs out of stack.
+    CFLAGS="$QUICK_C_FLAGS -DOMG_CO_STACK=4194304" run_many "$INSIDE/$way.list"
     for name in $names; do
         run_of "$INSIDE/direct/$name"
         conf_text expected "$CONF_DIR/out" exactly
