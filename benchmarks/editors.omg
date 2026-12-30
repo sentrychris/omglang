@@ -1,0 +1,480 @@
+;;;omg
+
+# benchmarks/editors.omg: how quick a code editor is, for the one who looks at the screen.
+#
+#   omg --build tools/code/code.omg /tmp/omg-code
+#   omg benchmarks/editors.omg /tmp/omg-code [/path/to/vscode/code] [--runs 5] [--only start,open,type,scroll,memory,size]
+#
+# Each editor gets a screen of its own (Xvfb), empty settings and the same files. Keys are pressed as a keyboard does it (XTEST), and the clock stops when
+# the pixels change: so nothing is taken from what a program says about itself, and both are measured the same way. A program with "code" and a folder
+# "resources" beside it is started as VS Code, anything else as OMG Code.
+#
+#   start    from starting the program with a folder and a file until the text can be read, and until nothing changes any more. The disk is warm: one start
+#            before is not counted
+#   open     from Enter in the list of files until the text of another file can be read: one of 10,000 lines, and one of 100 MB
+#   type     from a key to its letter on the screen, 200 letters into the middle of the 10,000 lines
+#   scroll   from Page Down to the next page, 100 times
+#   memory   what all its processes have for themselves, shared pages divided (PSS), with the 10,000 lines open; and how much of a processor it
+#            takes while nobody does anything
+#   size     of the program on the disk
+#
+# Needs Linux, Xvfb and memory for a screen. Asking for a picture takes some tenths of a ms, which is part of every number.
+
+import "std/list" as lists
+import "std/files" as files
+import "std/path" as path
+import "std/str" as str
+import "../tools/desktop/server/wire.omg" as w
+import "../tools/desktop/x11.omg" as x11
+
+alloc WIDE := 1280
+alloc HIGH := 800
+alloc QUIET := 1500                    # ms without a change: it is done
+alloc PATIENCE := 60000
+alloc SHIFT := 0xFFE1
+alloc KEYS := {enter: 0xFF0D, escape: 0xFF1B, down: 0xFF54, page_down: 0xFF56, ctrl: 0xFFE3, shift: SHIFT, home: 0xFF50, "end": 0xFF57}
+
+# --- a screen -----------------------------------------------------------------------------
+
+class Screen {
+    proc init() {
+        alloc n := 95
+        loop file_exists(f"/tmp/.X11-unix/X{n}") { n += 1 }
+        self.name := f":{n}"
+        self.server := process_start(["Xvfb", self.name, "-screen", "0", f"{WIDE}x{HIGH}x24", "-nolisten", "tcp"], {stdin: "null", stdout: "null", stderr: "null", session: true})
+        alloc end := clock_ms() + 10000
+        self.x := none
+        loop self.x == none {
+            sleep_ms(50)
+            try { self.x := x11.connect(self.name) } except e { if clock_ms() > end { raise("ValueError", f"Xvfb does not start: {e}") } }
+        }
+        # the extension that presses keys
+        x11.ask(self.x, 98, 0, x11.padded(to_bytes([5, 0, 0, 0]) + string_bytes("XTEST")))
+        alloc r := x11.answer(self.x)
+        self.test := r[9]
+        x11.ask(self.x, 101, 0, to_bytes([8, 248, 0, 0]))
+        alloc keys := x11.answer(self.x)
+        self.codes := {}
+        alloc each := keys[1]
+        for i in 0..248 {
+            for k in 0..(each < 2 ? each : 2) {
+                alloc sym := "" + w.u32(keys, 32 + (i * each + k) * 4)
+                if not has_key(self.codes, sym) { self.codes[sym] := [i + 8, k == 1] }
+            }
+        }
+    }
+    proc fake(kind, code) {
+        alloc b := bytes_repeat(0, 32)
+        b[0] := kind
+        b[1] := code
+        return x11.ask(self.x, self.test, 2, b)
+    }
+    # "a", "enter", "ctrl+p"
+    proc press(name) {
+        alloc held := []
+        alloc parts := name == "+" ? ["+"] : str.split(name, "+")
+        for p in parts[:length(parts) - 1] { append(held, self.codes["" + KEYS[p]][0]) }
+        alloc last := parts[length(parts) - 1]
+        alloc [code, high] := self.codes["" + (length(last) == 1 ? ascii(last) : KEYS[last])]
+        if high { append(held, self.codes["" + SHIFT][0]) }
+        for c in held { self.fake(2, c) }
+        self.fake(2, code)
+        self.fake(3, code)
+        for c2 in held[::-1] { self.fake(3, c2) }
+        return x11.settle(self.x)
+    }
+    # The pixels of a part of the screen, blue first, and nothing in the fourth byte.
+    proc picture(r) {
+        alloc out := bytes_repeat(0, r[2] * r[3] * 4)
+        alloc rows := 1048576 // (r[2] * 4)
+        alloc y := 0
+        loop y < r[3] {
+            alloc n := r[3] - y < rows ? r[3] - y : rows
+            x11.ask(self.x, 73, 2, x11.words([self.x.root, r[1] + y << 16 | r[0], n << 16 | r[2], -1]))
+            alloc a := x11.answer(self.x)
+            if a == none { return none }
+            bytes_copy(a, 32, out, y * r[2] * 4, n * r[2] * 4)
+            y += n
+        }
+        return out
+    }
+    # The biggest window: [id, x, y, w, h], or none.
+    proc window() {
+        x11.ask(self.x, 15, 0, x11.words([self.x.root]))
+        alloc r := x11.answer(self.x)
+        if r == none { return none }
+        alloc best := none
+        for i in 0..w.u16(r, 16) {
+            alloc id := w.u32(r, 32 + i * 4)
+            x11.ask(self.x, 3, 0, x11.words([id]))
+            alloc a := x11.answer(self.x)
+            if a == none or a[26] != 2 { continue }
+            alloc p := x11.place_of(self.x, id)
+            if p != none and p[2] > 200 and (best == none or p[2] * p[3] > best[3] * best[4]) { best := [id, *p] }
+        }
+        return best
+    }
+    # There is nobody who gives the keyboard to a window.
+    proc focus(id) {
+        x11.ask(self.x, 42, 1, x11.words([id, 0]))
+        return x11.settle(self.x)
+    }
+    # Look until nothing has changed for `quiet` ms: [[ms, picture], ...], the first one as it was before.
+    proc watch(r, began, quiet) {
+        alloc out := [[0.0, self.picture(r)]]
+        alloc last := clock_ms()
+        alloc start := last
+        loop clock_ms() - last < quiet and clock_ms() - start < PATIENCE {
+            alloc now := self.picture(r)
+            if now != out[length(out) - 1][1] {
+                append(out, [(clock_us() - began) / 1000, now])
+                last := clock_ms()
+            } else { sleep_ms(1) }
+        }
+        return out
+    }
+    # ms until these pixels are others, or none. No sleep: this is about tenths of a ms.
+    proc change(r, before, began) {
+        loop clock_us() - began < 5000000 {
+            if self.picture(r) != before { return (clock_us() - began) / 1000 }
+        }
+        return none
+    }
+    proc close() {
+        x11.close(self.x)
+        process_stop(self.server, false)
+        return process_wait(self.server, 5000)
+    }
+}
+
+# How many pixels are not of the colour that most have: letters. Every third row will do.
+proc ink(b: Bytes, wide: Int): Int {
+    alloc counts := {}
+    alloc n := 0
+    alloc i := 0
+    loop i + 4 <= length(b) {
+        if i // (wide * 4) % 3 == 0 {
+            alloc c := b[i] | b[i + 1] << 8 | b[i + 2] << 16
+            counts[c] := (counts[c] ?? 0) + 1
+            n += 1
+        }
+        i += 4
+    }
+    alloc most := 0
+    for k, v in counts { if v > most { most := v } }
+    return n - most
+}
+proc median(list) {
+    if length(list) == 0 { return 0.0 }
+    alloc s := list[:]
+    lists.sort(s)
+    return s[length(s) // 2]
+}
+proc nearly_worst(list) {
+    if length(list) == 0 { return 0.0 }
+    alloc s := list[:]
+    lists.sort(s)
+    return s[length(s) * 95 // 100]
+}
+
+# --- processes ----------------------------------------------------------------------------
+
+# This process and all that it has started, and those in turn.
+proc family(pid) {
+    alloc parents := {}
+    for name in read_dir("/proc") {
+        if name[0] < "0" or name[0] > "9" { continue }
+        try {
+            alloc s := read_file(f"/proc/{name}/stat")
+            alloc parent := str.split(s[str.last_index_of(s, ")") + 2:], " ")[1]
+            if not has_key(parents, parent) { parents[parent] := [] }
+            append(parents[parent], name)
+        } except { }
+    }
+    alloc out := ["" + pid]
+    alloc i := 0
+    loop i < length(out) {
+        out := [*out, *(parents[out[i]] ?? [])]
+        i += 1
+    }
+    return out
+}
+proc memory_of(pid) {
+    alloc kb := 0
+    for p in family(pid) {
+        try { for line in str.split(read_file(f"/proc/{p}/smaps_rollup"), "\n") { if line[:4] == "Pss:" { kb += int(str.words(line)[1]) } } } except { }
+    }
+    return kb
+}
+# Hundredths of a second on a processor so far.
+proc work_of(pid) {
+    alloc ticks := 0
+    for p in family(pid) {
+        try {
+            alloc s := read_file(f"/proc/{p}/stat")
+            alloc f := str.split(s[str.last_index_of(s, ")") + 2:], " ")
+            ticks += int(f[11]) + int(f[12])
+        } except { }
+    }
+    return ticks
+}
+proc size_of(p) {
+    alloc i := file_info(p, false)
+    if i.kind != "dir" { return i.size }
+    alloc n := 0
+    for name in read_dir(p) { n += size_of(path.join(p, name)) }
+    return n
+}
+
+# --- editors ------------------------------------------------------------------------------
+
+alloc SETTINGS := "{\"editor.cursorBlinking\": \"solid\", \"workbench.startupEditor\": \"none\", \"telemetry.telemetryLevel\": \"off\", \"update.mode\": \"none\", \"window.restoreWindows\": \"none\", \"workbench.enableExperiments\": false, \"extensions.ignoreRecommendations\": true, \"git.enabled\": false, \"chat.disableAIFeatures\": true}"
+
+class Editor {
+    proc init(program, work) {
+        self.program := path.normalize(path.is_abs(program) ? program : path.join(current_dir, program))
+        self.is_vs := is_dir(path.join(path.dirname(self.program), "resources")) and path.basename(self.program) == "code"
+        self.name := self.is_vs ? "VS Code" : "OMG Code"
+        self.home := path.join(work, self.is_vs ? "vs" : "omg")
+        self.folder := path.join(work, "project")
+        make_dir(self.home + "/data/User")
+        write(self.home + "/data/User/settings.json", SETTINGS)
+        self.p := none
+    }
+    proc start(screen, file) {
+        alloc argv := [self.program, "--user-data-dir", self.home + "/data", "--extensions-dir", self.home + "/extensions", self.folder, path.join(self.folder, file)]
+        if self.is_vs { argv := [*argv, "--no-sandbox", "--disable-gpu", "--disable-workspace-trust", "--skip-welcome", "--skip-release-notes", "--disable-updates", "--disable-telemetry"] } else { argv := [*argv, "--wait"] }
+        self.p := process_start(argv, {stdin: "null", stdout: "null", stderr: "null", session: true, env: {DISPLAY: screen.name, HOME: self.home, XDG_CONFIG_HOME: none, XDG_STATE_HOME: none, XDG_DATA_HOME: none, ELECTRON_RUN_AS_NODE: none}})
+        return clock_us()
+    }
+    proc stop(screen) {
+        alloc all := family(self.p.pid)
+        for p in all[::-1] { try { process_signal(int(p), "TERM") } except { } }
+        if process_wait(self.p.process, 5000) == none {
+            process_stop(self.p.process, true)
+            process_wait(self.p.process, 5000)
+        }
+        self.p := none
+        alloc end := clock_ms() + 5000
+        loop screen.window() != none and clock_ms() < end { sleep_ms(20) }
+        sleep_ms(300)
+        return none
+    }
+}
+
+proc write(p, text) {
+    alloc h := file_open(p, "w")
+    file_write(h, text)
+    return file_close(h)
+}
+# Files that look like programs. Lua: both know its grammar, and neither has a language server for it by itself.
+proc make_files(dir) {
+    make_dir(dir)
+    write(dir + "/small.lua", list_join([f"local value_{i} = compute({i}, \"text {i}\") -- the number {i}" for i in 0..40], "\n") + "\n")
+    alloc parts := []
+    for i in 0..2000 { append(parts, f"local function step_{i}(list, count)\n    -- goes over what is there\n    for n = 1, count do list[n] = (list[n] or 0) + {i} end\n    return list, \"step {i}\"\nend\n") }
+    write(dir + "/large.lua", list_join(parts, ""))
+    alloc h := file_open(dir + "/huge.log", "w")
+    alloc lines := list_join([f"2026-12-30 12:00:{i % 60:02} server[{i}]: the request {i * 7919} took {i % 977} ms and all went well\n" for i in 0..10000], "")
+    for i2 in 0..(100000000 // length(lines) + 1) { file_write(h, lines) }
+    file_close(h)
+    return none
+}
+
+# --- measuring ----------------------------------------------------------------------------
+
+class Run {
+    proc init(screen, editor) {
+        self.screen := screen
+        self.editor := editor
+        self.text := none              # where the text is on the screen
+        self.said := {}
+    }
+    proc begin(file) {
+        alloc began := self.editor.start(self.screen, file)
+        # the whole screen: nobody knows yet where the window will be
+        alloc seen := self.screen.watch([0, 0, WIDE, HIGH], began, QUIET)
+        loop self.screen.window() == none and (clock_us() - began) // 1000 < PATIENCE { seen := self.screen.watch([0, 0, WIDE, HIGH], began, QUIET) }
+        alloc at := self.screen.window()
+        if at == none { raise("ValueError", f"{self.editor.name} shows no window") }
+        self.screen.focus(at[0])
+        self.text := [at[1] + at[3] * 35 // 100, at[2] + 110, at[3] * 35 // 100, at[4] - 200]
+        return seen
+    }
+    # When could the text be read, and when was all done?
+    proc readable(seen, whole) {
+        alloc r := self.text
+        proc part(b) {
+            if not whole { return b }
+            alloc out := bytes_repeat(0, r[2] * r[3] * 4)
+            for y in 0..r[3] { bytes_copy(b, ((r[1] + y) * WIDE + r[0]) * 4, out, y * r[2] * 4, r[2] * 4) }
+            return out
+        }
+        alloc full := ink(part(seen[length(seen) - 1][1]), r[2])
+        for s in seen[1:] { if ink(part(s[1]), r[2]) * 10 >= full * 9 { return [s[0], seen[length(seen) - 1][0]] } }
+        return [0.0, 0.0]
+    }
+    # Another file, by the list of files. [ms until the text can be read, ms until all is done]
+    proc open(name) {
+        self.screen.press("ctrl+p")
+        sleep_ms(400)
+        for c in name { self.screen.press(c) }
+        sleep_ms(1500)
+        alloc before := clock_us()
+        self.screen.press("enter")
+        alloc seen := self.screen.watch(self.text, before, QUIET)
+        return self.readable(seen, false)
+    }
+    # Which rows a letter changes at the place of the caret
+    proc strip() {
+        alloc r := self.text
+        alloc a := self.screen.picture(r)
+        self.screen.press("x")
+        sleep_ms(500)
+        alloc b := self.screen.picture(r)
+        alloc top := -1
+        alloc end := 0
+        for y in 0..r[3] {
+            if a[y * r[2] * 4:(y + 1) * r[2] * 4] != b[y * r[2] * 4:(y + 1) * r[2] * 4] {
+                if top < 0 { top := y }
+                end := y + 1
+            }
+        }
+        if top < 0 { raise("ValueError", f"{self.editor.name}: a key changes nothing") }
+        return [r[0], r[1] + top, r[2], end - top]
+    }
+    proc type(count) {
+        alloc r := self.strip()
+        alloc times := []
+        for i in 0..count {
+            # words, so that no list of suggestions stays; and a new line before the text leaves the part of the screen that is watched
+            alloc key := i % 25 == 24 ? "enter" : "etaoinshrdlu"[i * 7 % 12]
+            if key == "enter" {
+                self.screen.press("escape")
+                self.screen.press(key)
+                sleep_ms(300)
+                r := self.strip()
+                continue
+            }
+            alloc before := self.screen.picture(r)
+            alloc began := clock_us()
+            self.screen.press(key)
+            alloc ms := self.screen.change(r, before, began)
+            if ms != none { append(times, ms) }
+            sleep_ms(60)
+        }
+        return times
+    }
+    proc scroll(count) {
+        alloc times := []
+        for i in 0..count {
+            alloc before := self.screen.picture(self.text)
+            alloc began := clock_us()
+            self.screen.press("page_down")
+            alloc ms := self.screen.change(self.text, before, began)
+            if ms != none { append(times, ms) }
+            sleep_ms(60)
+        }
+        return times
+    }
+}
+
+proc main() {
+    alloc programs := []
+    alloc runs := 5
+    alloc only := ["start", "open", "type", "scroll", "memory", "size"]
+    alloc i := 1
+    loop i < length(args) {
+        if args[i] == "--runs" { runs := int(args[i + 1]) } elif args[i] == "--only" { only := str.split(args[i + 1], ",") } else {
+            append(programs, args[i])
+            i -= 1
+        }
+        i += 2
+    }
+    if length(programs) == 0 {
+        emit "omg benchmarks/editors.omg PROGRAM [PROGRAM ...]: see the first lines of the file"
+        return 2
+    }
+    alloc work := path.join(env_get("TMPDIR") ?? "/tmp", f"editors-{getpid()}")
+    make_files(work + "/project")
+    alloc rows := []
+    alloc column := 0
+    proc row(what, value) {
+        for r in rows { if r[0] == what { return append(r, value) } }
+        return append(rows, [what, *list_repeat("", column), value])
+    }
+    proc ms(v) { return v < 10 ? f"{v:.1f} ms" : f"{v:.0f} ms" }
+    alloc names := []
+    try {
+        for p in programs {
+            alloc e := Editor(p, work)
+            append(names, e.name)
+            alloc screen := Screen()
+            alloc run := Run(screen, e)
+            try {
+                if "start" in only {
+                    alloc first := []
+                    alloc done := []
+                    for k in 0..=runs {
+                        alloc t := run.readable(run.begin("small.lua"), true)
+                        e.stop(screen)
+                        if k > 0 {
+                            append(first, t[0])
+                            append(done, t[1])
+                        }
+                    }
+                    row("start, until the text can be read", ms(median(first)))
+                    row("start, until nothing changes any more", ms(median(done)))
+                }
+                if length([o for o in only if o in ["open", "type", "scroll", "memory"]]) > 0 {
+                    run.begin("small.lua")
+                    sleep_ms(3000)
+                    alloc t2 := run.open("large.lua")
+                    if "open" in only { row("open a file of 10,000 lines", ms(t2[0])) }
+                    sleep_ms(2000)
+                    if "memory" in only {
+                        row("memory with it", f"{memory_of(e.p.pid) // 1024} MB")
+                        row("processes", "" + length(family(e.p.pid)))
+                        alloc before := work_of(e.p.pid)
+                        sleep_ms(10000)
+                        row("a processor's time while nobody does anything", f"{(work_of(e.p.pid) - before) / 10:.1f} %")
+                    }
+                    if "scroll" in only {
+                        alloc s := run.scroll(100)
+                        row("a page further", ms(median(s)))
+                        row("the slowest 5 of 100 take at least", ms(nearly_worst(s)))
+                    }
+                    if "type" in only {
+                        alloc l := run.type(200)
+                        row("a key until its letter is there", ms(median(l)))
+                        row("the slowest 5 % take at least", ms(nearly_worst(l)))
+                    }
+                    if "open" in only {
+                        row("open a file of 100 MB", ms(run.open("huge.log")[0]))
+                        if "memory" in only { row("memory with that, too", f"{memory_of(e.p.pid) // 1024} MB") }
+                    }
+                    if env_get("SHOT") != none {
+                        alloc b := screen.picture([0, 0, WIDE, HIGH])
+                        alloc h := file_open(f"{env_get("SHOT")}-{e.is_vs ? "vs" : "omg"}.ppm", "wb")
+                        file_write(h, string_bytes(f"P6\n{WIDE} {HIGH}\n255\n"))
+                        alloc rgb := bytes_repeat(0, WIDE * HIGH * 3)
+                        for n in 0..WIDE * HIGH { for c in 0..3 { rgb[n * 3 + c] := b[n * 4 + 2 - c] } }
+                        file_write(h, rgb)
+                        file_close(h)
+                    }
+                    e.stop(screen)
+                }
+                if "size" in only { row("size of the program", f"{size_of(e.is_vs ? path.dirname(e.program) : e.program) / 1000000:.0f} MB") }
+            } finally {
+                if e.p != none { for q in family(e.p.pid)[::-1] { try { process_signal(int(q), "KILL") } except { } } }
+                screen.close()
+            }
+            column += 1
+        }
+    } finally { files.remove_tree(work) }
+    emit "| | " + list_join(names, " | ") + " |"
+    emit "| --- |" + str.repeat(" ---: |", length(names))
+    for r in rows { emit "| " + list_join(r, " | ") + " |" }
+    return 0
+}
+exit(main())
