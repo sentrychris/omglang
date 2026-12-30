@@ -506,7 +506,7 @@ every run, so the back ends leave out the tests that it answers.
 
 - `held(who, name)` is the set of kinds a variable can hold (`INT | NONE`),
   `items_held` the one of its items, `left_by(i)` what instruction `i` leaves,
-  `worked_on(i)` what it works on, `given_by(name)` what a proc gives.
+  `worked_on(i)` what it works on, calls, or calls a method of, `given_by(name)` what a proc gives.
   `ALL` means that nothing is known.
 - `unset`, `is_set` and `always_set` say whether a variable has a value for
   certain where it is read. That is a question of ways through the code and
