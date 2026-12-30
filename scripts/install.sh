@@ -109,7 +109,8 @@ all_shell_files() {
 
 path_line() {
     case "$1" in
-        *.fish) printf 'fish_add_path "%s" %s\n' "$BIN" "$MARK" ;;
+        # Not fish_add_path: that keeps the folder in a variable of its own for good.
+        *.fish) printf 'contains "%s" $PATH; or set -gx PATH "%s" $PATH %s\n' "$BIN" "$BIN" "$MARK" ;;
         *) printf 'export PATH="%s:$PATH" %s\n' "$BIN" "$MARK" ;;
     esac
 }

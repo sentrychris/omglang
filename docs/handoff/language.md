@@ -149,7 +149,6 @@ Smaller things that are known and not repaired:
   device sets its mode, and through a link it cannot replace a program that is running.
 - 1,000 comprehensions in one proc take machine code 20 s, 4,000 `defer` in blocks of one proc the compiler 5 s.
 - `co_fail(c, "")` goes on in the interpreter as `co_run` does, and is an error elsewhere.
-- `fish_add_path` of install.sh stays when omg is uninstalled.
 - `pty_write` to a closed terminal raises in machine code and returns -1 through C.
 - `--check` says of `alloc f := b[name]` and `f()` that an Int cannot be called, where `b: {Int}` is an object
   that has such a method.
