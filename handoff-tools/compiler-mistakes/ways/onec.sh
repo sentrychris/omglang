@@ -1,0 +1,2 @@
+s=$1; T=/tmp/tci; cd /tmp/w/ifc; python3 gen.py $s > c$s.omg; timeout 20 $T/omg c$s.omg > c$s.x64 2>&1; $T/omg --emit-c c$s.omg c$s.c 2>/dev/null; gcc -O0 -w -fsanitize=address -I$T c$s.c -o c$s.bin -lm -ldl; timeout 20 ./c$s.bin > c$s.o 2>c$s.err; r=$?
+if [ $r != 0 ] || ! cmp -s c$s.x64 c$s.o; then echo "$s: C exit $r $(diff c$s.x64 c$s.o | head -3 | tr '\n' ' ' | cut -c1-150) $(grep -m1 ERROR c$s.err | cut -c1-120)"; rm -f c$s.c c$s.bin; else rm -f c$s.*; fi

@@ -1,0 +1,1 @@
+cd /tmp/w/cs; rm -rf d[0-9]*; rm -f sum checks; seq $1 $2 | timeout ${4:-80} xargs -P 3 -I{} ./run.sh {} ${T:-/tmp/tc13} ${C:-/tmp/checked13} $3 > found 2>&1; cut -c1-300 found | head -${5:-14}; wc -l < found; awk '{r+=$1;w+=$3;e+=$5}END{print NR,r,w,e}' sum; sed 's/.*omg", line [0-9]*: //; s/ on line .*//' checks 2>/dev/null | sort | uniq -c | sort -rn | head -14

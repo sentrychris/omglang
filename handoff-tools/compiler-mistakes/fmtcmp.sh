@@ -1,0 +1,1 @@
+f=$1; h=$(basename $(mktemp -u)); cd /home/user/omglang; /tmp/tc3/omg --disasm $f 2>&1 | sed 's#/home/user/omglang##g' > /tmp/w/fmtc/$h.1; cd /tmp/w/fmtree;  /tmp/tc3/omg --disasm $f 2>&1 | sed 's#/tmp/w/fmtree##g' > /tmp/w/fmtc/$h.2; cmp -s /tmp/w/fmtc/$h.1 /tmp/w/fmtc/$h.2 || echo "OTHER $f"; rm -f /tmp/w/fmtc/$h.1 /tmp/w/fmtc/$h.2

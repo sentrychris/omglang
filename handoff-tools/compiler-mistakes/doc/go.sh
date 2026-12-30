@@ -1,0 +1,4 @@
+# go.sh FILE ways...: doc programs with a folder of their own each way
+f=$1; shift; T=$(readlink -f /tmp/tc3); n=$(basename $f .omg); b=/tmp/w/doc/run_$n; rm -rf $b; mkdir -p $b
+for w in ${*:-vm x64 c arm}; do mkdir -p $b/d; case $w in vm) R="$T/omg --vm $f";; x64) $T/omg --build $f $b/x >/dev/null; R=$b/x;; arm) $T/omg --build $f $b/a --target linux-arm64 >/dev/null; R="qemu-aarch64 -L /usr/aarch64-linux-gnu $b/a";; c) $T/omg --emit-c $f $b/x.c >/dev/null; cc -O0 -w $b/x.c -o $b/c -lm -ldl; R=$b/c;; js) $T/omg --emit-js $f $b/x.js >/dev/null; R="node $b/x.js";; esac
+ timeout 60 $R $b/d > $b/$w.out 2>&1 < /dev/null; sed -i "/^  File\|^    /d" $b/$w.out; echo "exit $?" >> $b/$w.out; rm -rf $b/d; [ $w = vm ] || { cmp -s $b/vm.out $b/$w.out && echo same $w || { echo "DIFFERENT $w"; diff $b/vm.out $b/$w.out | cut -c1-400; }; }; done

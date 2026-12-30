@@ -1,0 +1,4 @@
+const P = {}; for (let i = -40; i < 40; i++) P[i] = Number("1e" + i); let s = 7; const r = () => (s = (s * 16807) % 2147483647) / 2147483647;
+const f = 'sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh exp expm1 log log2 log10 log1p cbrt sqrt'.split(' ');
+for (const n of f) for (let i = 0; i < 1500; i++) { let x = (r() - .3) * P[Math.floor(r() * 12 - 9)]; if (n == 'acosh') x = 1 + Math.abs(x); if (n == 'log' || n == 'log2' || n == 'log10' || n == 'sqrt') x = Math.abs(x); if (i < 9) x = [0, -0, 1, -1, 1e-300, 720, -1e-300, Infinity, -Infinity][i]; console.log(n, x, 0, Math[n](x)); }
+for (let i = 0; i < 1500; i++) { const x = r() * P[Math.floor(r() * 6 - 3), y = (r() - .5) * P[Math.floor(r() * 3)]]; console.log('pow', x, y, x ** y); console.log('hypot', x, y, Math.hypot(x, y)); console.log('atan2', y, x - 1, Math.atan2(y, x - 1)); }
