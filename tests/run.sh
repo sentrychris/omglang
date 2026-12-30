@@ -289,9 +289,21 @@ echo "  tempdir: $TMPDIR_TEST"
 [ -z "$PART" ] || echo "  part:    $PART"
 
 # These put hundreds of programs through the C compiler, which takes most of their time over the -O3
-# that people get. With -O0 and only the procs that are called (tests/quick.h) it is a fraction of that. OMG_TEST_C=full keeps -O3: CI does so on
-# Linux with x86-64 and on macOS, and all other suites always do.
+# that people get. With -O0 and only the procs that are called (tests/quick.h) it is a fraction of that.
+# OMG_TEST_C=full keeps -O3: CI does so on Linux with x86-64 and on macOS, and all other suites always do.
 QUICK_C=" conformance builtins ffi regression "
+# On Windows gcc reads the system's headers once, and not again for each program.
+if [ -n "$OMG_WINDOWS" ] && [ "$(omg_c_compiler)" = gcc ]; then
+    for suite in ${BESIDE[@]+"${BESIDE[@]}"} ${ALONE[@]+"${ALONE[@]}"}; do
+        case "$QUICK_C cycles fuzz " in *" $suite "*) ;; *) continue ;; esac
+        cp tests/quick.h "$TMPDIR_TEST/quick.h"
+        if gcc -O0 -w -x c-header "$TMPDIR_TEST/quick.h" -o "$TMPDIR_TEST/quick.h.gch"; then
+            export OMG_QUICK_H="$TMPDIR_TEST/quick.h"
+        fi
+        source tests/lib.sh
+        break
+    done
+fi
 run_suite() {
     CHECK_AT=$SECONDS
     if [ "${OMG_TEST_C:-}" != full ] && [[ "$QUICK_C" == *" $1 "* ]]; then local -x CFLAGS="${CFLAGS:-$QUICK_C_FLAGS}"; fi

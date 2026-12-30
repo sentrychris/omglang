@@ -105,8 +105,8 @@ omg_c_compiler() {
 }
 
 # What the C compiler is told where a test asks what a program does and not how fast.
-QUICK_C_FLAGS="-O0 -include $REPO_ROOT/tests/quick.h"
-case "$REPO_ROOT" in *[[:space:]]*) QUICK_C_FLAGS="-O0" ;; esac
+QUICK_C_FLAGS="-O0 -include ${OMG_QUICK_H:-$REPO_ROOT/tests/quick.h}"
+case "${QUICK_C_FLAGS#-O0 -include }" in *[[:space:]]*) QUICK_C_FLAGS="-O0" ;; esac       # CFLAGS has no quotes
 
 # `build_for_test <in.omg> <out>`: a large test program as an executable.
 # Where omg builds through C it asks for the best code there is, which
