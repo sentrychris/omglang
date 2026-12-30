@@ -38,6 +38,25 @@ sudo apt install ./omglang_VERSION_amd64.deb        # Debian, Ubuntu
 sudo dnf install ./omglang-VERSION.x86_64.rpm       # Fedora, openSUSE (zypper)
 ```
 
+In a job of GitHub Actions, on Linux, Windows and macOS, this puts `omg` on the PATH:
+
+```yaml
+name: Tests
+on: [push, pull_request]
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: sentrychris/omglang@main
+        with:
+          version: 0.3.0        # or without these two lines the newest
+      - run: omg --test .
+```
+
 ## From the repository
 
 On Linux and Windows (x86-64) nothing has to be there. A native `omg` is checked into
