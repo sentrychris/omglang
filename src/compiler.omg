@@ -11638,7 +11638,8 @@ proc compile_stmt(stmt: List): Bool {
             alloc cname := expr[1][1]
             alloc rk := cc_raise_kind(cname)
             if rk != -1 { return compile_raise(cname, rk, expr[2]) }
-            if cname != "_omg_traceback_of" and cc_calls_builtin(cname) == false and cc_calls_value(cname) == false and cc_lookup_comp_var(cname) == false and cc_try_depth == 0 and length(cc_finally_stack) == 0 and cc_result_fits(cc_resolve_call_name(cname), true) and cc_takes_or_unknown(cc_resolve_call_name(cname), length(expr[2])) {
+            # In raw mode every call at the end takes the place of its proc. Else see cc_end_with_calls.
+            if cc_names_open and cc_calls_builtin(cname) == false and cc_calls_value(cname) == false and cc_lookup_comp_var(cname) == false and cc_try_depth == 0 and length(cc_finally_stack) == 0 and cc_result_fits(cc_resolve_call_name(cname), true) and cc_takes_or_unknown(cc_resolve_call_name(cname), length(expr[2])) {
                 # Direct tail call of a top-level proc. Not inside a
                 # `try` block: a tail call gives up the current frame,
                 # and with it the handler, so an error raised by the
@@ -11654,7 +11655,7 @@ proc compile_stmt(stmt: List): Bool {
                 return false
             }
         }
-        if expr[0] == "call" and cc_try_depth == 0 and length(cc_finally_stack) == 0 {
+        if cc_names_open and expr[0] == "call" and cc_try_depth == 0 and length(cc_finally_stack) == 0 {
             alloc static_tcall := cc_resolve_static_import_call(expr[1], length(expr[2]))
             if static_tcall != false and cc_result_fits(static_tcall, false) {
                 alloc target := cc_compile_args(expr[2], static_tcall)
@@ -12502,6 +12503,91 @@ proc cc_optimize_code(code: [List], funcs: [List], lines: [[Int]]): [[List]] {
     return [cur_code, cur_funcs, cur_lines]
 }
 
+# A proc that ends with a call can leave its frame to that one (TCALL), or a proc that goes on
+# so for ever would need room for ever. But a proc without a frame is missing in the traceback, and
+# that is where a mistake is looked for. A chain without an end comes back to a proc that it has
+# been in, so it is done where that can be, and nowhere else (ADR 133). Between the call and the
+# RET there is nothing then: no `try` that ends, no `finally`, and no look at the kind of the result.
+proc cc_end_with_calls(code: [List], funcs: [List]) {
+    # Procs of one name count as one, and those with fewer arguments (f$1), which have a TCALL
+    # already, are procs, too.
+    alloc number := {}
+    alloc begins := {}
+    for f in funcs {
+        if has_key(number, f[0]) == false { number[f[0]] := length(number) }
+        begins[f[2]] := number[f[0]]
+    }
+    alloc ways := [[] for f in dict_keys(number)]
+    alloc calls := []
+    alloc now := -1
+    for i, instr in code {
+        if has_key(begins, i) { now := begins[i] }
+        alloc op := instr[0]
+        if now < 0 or op != "CALL" and op != "TCALL" or has_key(number, instr[1]) == false { continue }
+        alloc to := number[instr[1]]
+        if op == "TCALL" {
+            append(ways[now], to)
+        } elif cc_gives_back(code, i + 1) {
+            append(ways[now], to)
+            append(calls, [i, now, to])
+        }
+    }
+    if length(calls) == 0 { return false }
+    alloc ring := cc_rings(ways)
+    for [i, from, to] in calls {
+        if ring[from] == ring[to] { code[i] := ["TCALL", code[i][1]] }
+    }
+}
+
+proc cc_gives_back(code: [List], at: Int): Bool {
+    # A jump can lead to the next one, as in a ? b : c ? d : e.
+    alloc hops := 0
+    loop code[at][0] == "JUMP" and hops < 1000 {
+        at := code[at][1]
+        hops := hops + 1
+    }
+    return code[at][0] == "RET"
+}
+
+# Which nodes of a graph can reach each other: those get the same number. `ways` has for each
+# node where it leads to. (Tarjan's way, with a list in place of calls: a chain can be long.)
+proc cc_rings(ways: [[Int]]): [Int] {
+    alloc n := length(ways)
+    alloc ring := list_repeat(-1, n)
+    alloc met := list_repeat(-1, n)         # when it was come to
+    alloc back := list_repeat(0, n)         # the earliest one that it leads back to
+    alloc next := list_repeat(0, n)         # which of its ways comes next
+    alloc open := []                        # those without a number, in the order in which they were met
+    alloc time := 0
+    for start in 0..n {
+        if met[start] >= 0 { continue }
+        alloc path := [start]
+        loop length(path) > 0 {
+            alloc v := path[-1]
+            if met[v] < 0 {
+                met[v] := time
+                back[v] := time
+                time := time + 1
+                append(open, v)
+            }
+            if next[v] < length(ways[v]) {
+                alloc w := ways[v][next[v]]
+                next[v] := next[v] + 1
+                if met[w] < 0 {
+                    append(path, w)
+                } elif ring[w] < 0 and met[w] < back[v] { back[v] := met[w] }
+                continue
+            }
+            list_pop(path)
+            if back[v] == met[v] {
+                loop ring[v] < 0 { ring[list_pop(open)] := v }
+            }
+            if length(path) > 0 and ring[v] < 0 and back[v] < back[path[-1]] { back[path[-1]] := back[v] }
+        }
+    }
+    return ring
+}
+
 # Drive a full program compilation. Returns [final_code, funcs_list], where
 # funcs_list is a list of [name, params, address] sorted by name.
 proc compile_program_node(ast: [List], file: String): [List] {
@@ -12699,6 +12785,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     }
     # check_file() wants to know whether it compiles, and nothing of the code.
     if cc_record_asts { return [final_code, cc_funcs, cc_src_files, final_lines] }
+    if cc_names_open == false { cc_end_with_calls(final_code, cc_funcs) }
     alloc opt := cc_optimize_code(final_code, cc_funcs, final_lines)
     return [opt[0], opt[1], cc_src_files, opt[2]]
 }

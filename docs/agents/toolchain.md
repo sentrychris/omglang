@@ -316,7 +316,9 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   calls inside `try` emit POP_BLOCKs first.
 - A call to a top-level proc — or to an exported proc of a safe static
   top-level import alias with matching arity — is CALL; `return f(...)`
-  or `return alias.f(...)` outside `try` is TCALL. A call to anything
+  or `return alias.f(...)` outside `try` is TCALL where `f` can come back to this proc
+  through other such calls, and CALL and RET everywhere else (`cc_end_with_calls`,
+  ADR 133; raw mode has TCALL for all). A call to anything
   else (a nested proc, a value, a reassigned/shadowed/conditional or
   wrong-arity module member) is LOAD/ATTR then CALL_VALUE, or
   CALL_METHOD when it is written `x.name(...)`.

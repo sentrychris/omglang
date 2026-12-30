@@ -335,10 +335,10 @@ were made, and are the same bytes whoever builds them. They show no source eithe
 keeps whole paths, by which gdb finds the files.
 
 A few quirks:
-- **Tail calls** (`return foo(...)`) reuse the caller's frame slot, so
-  TCO chains collapse to a single frame with the innermost callee's
-  name. Match this against Python's missing trampoline frames if you
-  expected to see all of them.
+- **Procs that go round in circles** with `return foo(...)`, a proc that calls
+  itself or two that call each other, show as one call, the last: each gives
+  up its place to the next, so that this can go on without an end. Every other
+  `return foo(...)` is there like any call.
 - **Caught exceptions** print no traceback — only the final, uncaught
   one does. The trace itself goes to stderr, so `... 2>/dev/null`
   hides it while preserving any `emit` output.
@@ -406,8 +406,8 @@ closure could never see it. Move the `alloc foo` (or the sibling
 The program ran out of native stack. It is catchable. Machine code has a
 64 MiB stack, good for several hundred thousand nested calls; the VM
 (`omg --vm`) keeps its frames on the heap and has no such limit. To go
-deeper, turn the recursion into a loop or a tail call (`return
-f(...)` replaces the frame instead of adding one).
+deeper, turn the recursion into a loop or let the call of itself be the last
+thing that a proc does (`return f(...)` then replaces the frame instead of adding one).
 
 ### `builtin 'foo' ...` errors, or `UndefinedIdentError: foo`, for a builtin you just added
 

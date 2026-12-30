@@ -272,8 +272,9 @@ Move the `alloc` (or the sibling `proc`) above the nested proc that uses
 it. Names declared at the top level of a file are globals and are exempt:
 they are looked up when the proc runs.
 
-Tail calls to top-level procs (and to exported procs of static top-level
-imports) are optimized — recursion of any depth doesn't blow the stack:
+A proc that ends with a call of itself, or of another one that comes back to it in the
+same way, can do so as often as it likes: the last call takes the place of the one before.
+This is for procs at the top level and exported procs of static top-level imports:
 
 ```omg
 proc count_down(n) {
@@ -283,8 +284,11 @@ proc count_down(n) {
 emit count_down(1000000)       # done
 ```
 
-Three cases are ordinary calls instead, and do use a stack frame each:
+These are ordinary calls instead, and do use a stack frame each:
 
+- `return f(...)` where `f` does not come back to this proc. So a traceback
+  shows how the program got to an error, also through procs that only hand
+  something on.
 - `return f(...)` inside a `try` block. The handler has to stay in place
   while `f` runs, otherwise an error raised by `f` would escape the
   `except` written around it.

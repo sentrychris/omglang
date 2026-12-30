@@ -453,8 +453,10 @@ Bool against an Int and raises TypeError.
   value.
 - `return f(x)` to a top-level proc — or to an exported proc of a
   static import alias (`return m.f(x)`) — outside a `try` is a real
-  tail call in the VM, machine code and C (unbounded depth); not in
-  JavaScript, and not when the file gives `f` another value somewhere.
+  tail call (unbounded depth) in the VM, machine code and C where `f` can come back to
+  this proc in the same way; not in JavaScript, and not when the file gives `f` another
+  value somewhere. Where `f` cannot come back it is a call like any other, so that
+  tracebacks have the proc.
 
 ### Generators
 
@@ -580,7 +582,7 @@ for key: String, value: Int in {a: 1} { emit key + value }
 - The names in `alloc [a: Int, b] := ...`, in `for` and in a comprehension can have
   types, and so can the [fields of a class](#fields-with-types). The name in `except` and names in
   `[a, b] := ...` (declared elsewhere) never. Raw mode has no types.
-- `return f(x)` stays a tail call only when the result of `f` is known to
+- `return f(x)` can be a tail call only when the result of `f` is known to
   fit the type of the result.
 
 ### Fields with types

@@ -201,7 +201,7 @@ between
 
 Not tested: that something does not happen, at a time that is [left open](11-memory.md).
 
-**[procs.tail]** `return f(x)` for a proc of the top level, outside of a `try` and a `defer`, takes no more room however often it goes on like that. Not in [JavaScript](13-differences.md).
+**[procs.tail]** `return f(x)` for a proc of the top level, outside of a `try` and a `defer`, takes no more room however often it goes on like that: where a proc comes back to itself in that way, by itself or through others, its call ends as the next one begins, and a traceback shows only the last one. Everywhere else it is a call like any other, and the traceback has it. In [JavaScript](13-differences.md) only a proc that calls itself does without more room.
 
 <!-- omg: not in JavaScript -->
 ```omg
@@ -212,6 +212,12 @@ proc count(n) {
     return count(n - 1)
 }
 emit count(3000000)             # done
+proc even(n) { return n == 0 ? true : odd(n - 1) }
+proc odd(n) {
+    if n == 0 { return false }
+    return even(n - 1)
+}
+emit even(3000001)              # false
 ```
 
 **[procs.depth]** Every other call takes some room until it returns. How deep calls can go is [left open](11-memory.md); when there is no more room it is a RuntimeError.
