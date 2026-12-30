@@ -1,0 +1,131 @@
+;;;omg
+
+# tools/code/lang/file_events.omg
+#
+# Language servers hear of files that are created, renamed and deleted in here, and may say before what else has to change then: the imports of
+# other files, when one gets another name. Undo of the file takes that back too.
+
+import "../base/uri.omg" as uris
+import "capabilities.omg" as capabilities
+
+import "features.omg" as features
+import "std/str" as str
+
+alloc WORDS := {create: "Create", rename: "Rename", "delete": "Delete"}
+
+proc is_folder(p: String): Bool {
+    alloc i := file_info(p, true)
+    return i != none and i.kind == "dir"
+}
+# What of a list of {uri} or {oldUri, newUri} a server has asked for.
+proc wanted(c, method: String, files: List, folder_now: Proc): List {
+    alloc out := []
+    alloc offers := c.offers_of(method, none)
+    for f in files {
+        alloc uri := f.oldUri ?? f.uri
+        alloc fits := false
+        for o in offers {
+            for x in o.filters ?? [] {
+                if (x.scheme ?? none) != none and x.scheme != uris.scheme(uri) { continue }
+                alloc p := x.pattern ?? {}
+                if (p.matches ?? none) != none and p.matches != (folder_now(f) ? "folder" : "file") { continue }
+                alloc glob := p.glob ?? "**"
+                alloc file := uris.to_path(uri)
+                if (p.options ?? none) != none and (p.options.ignoreCase ?? false) {
+                    glob := str.lower(glob)
+                    file := str.lower(file)
+                }
+                if capabilities.matches(glob, file, c.folders) { fits := true }
+            }
+        }
+        if fits { append(out, f) }
+    }
+    return out
+}
+# [kind, files] of the steps of an operation: {create: [...], rename: [...], delete: [...]}
+proc sorted(steps: List): Dict {
+    alloc out := {create: [], rename: [], "delete": []}
+    for s in steps {
+        if has_key(s, "rename") { append(out.rename, {oldUri: s.rename, newUri: s.to}) } elif has_key(s, "copy") { append(out.create, {uri: s.to}) } elif has_key(s, "create") {
+            append(out.create, {uri: s.create, dir: s.dir ?? false})
+        } elif has_key(s, "restore") { append(out.create, {uri: s.uri}) } elif has_key(s, "delete") { append(out["delete"], {uri: s["delete"]}) }
+    }
+    return out
+}
+proc said(files: List): List { return [has_key(f, "oldUri") ? {oldUri: f.oldUri, newUri: f.newUri} : {uri: f.uri} for f in files] }
+
+proc start(wb) {
+    alloc made := []                   # [{from: [[old, new], ...], group, there: bool}, ...]: changes that belong to a rename
+    append(wb.files.before_operation, proc(steps, done) {
+        alloc list := sorted(steps)
+        alloc left := 1
+        alloc changes := []
+        alloc notes := {}
+        proc came() {
+            left -= 1
+            if left > 0 { return none }
+            if length(changes) == 0 { return done() }
+            alloc moved := [[f.oldUri, f.newUri] for f in list.rename]
+            return wb.languages.apply({changes: changes, notes: notes}, {label: "Change what depends on it", save: true, made: proc(group) {
+                if length(moved) > 0 { append(made, {moves: moved, group: group, there: true}) }
+                if length(made) > 50 { list_pop(made, 0) }
+                return none
+            }}, proc(ok) { return done() })
+        }
+        for kind, files in list {
+            if length(files) == 0 { continue }
+            alloc method := f"workspace/will{WORDS[kind]}Files"
+            for _, c in wb.servers.clients {
+                if not c.works() { continue }
+                alloc some := wanted(c, method, files, proc(f) { return kind == "create" ? f.dir ?? false : is_folder(uris.to_path(f.oldUri ?? f.uri)) })
+                if length(some) == 0 { continue }
+                left += 1
+                c.ask(method, {files: said(some)}, proc(v, error) {
+                    if error == none and v != none {
+                        alloc edit := features.edit_of(c, v)
+                        # the files themselves are being changed right now
+                        changes := [*changes, *[x for x in edit.changes if has_key(x, "edits")]]
+                        notes := {**notes, **edit.notes}
+                    }
+                    return came()
+                })
+            }
+        }
+        return came()
+    })
+    wb.files.on_operation.on(proc(e) {
+        alloc list := sorted(e.changes)
+        for kind, files in list {
+            if length(files) == 0 { continue }
+            alloc method := f"workspace/did{WORDS[kind]}Files"
+            for _, c in wb.servers.clients {
+                if not c.works() { continue }
+                alloc some := wanted(c, method, files, proc(f) {
+                    alloc p := uris.to_path(f.newUri ?? f.uri)
+                    return kind == "delete" ? false : is_folder(p)
+                })
+                if length(some) > 0 { c.tell(method, {files: said(some)}) }
+            }
+        }
+        if not e.undo or length(list.rename) == 0 { return none }
+        alloc now := [[f.oldUri, f.newUri] for f in list.rename]
+        alloc back := [[f.newUri, f.oldUri] for f in list.rename][::-1]
+        for m in made {
+            if m.there and m.moves == back {
+                m.there := false
+                for p in m.group.parts { p.now := p.uri }
+                return wb.languages.take_back(m.group, "undo", proc() { return none })
+            }
+            if not m.there and m.moves == now {
+                m.there := true
+                for p2 in m.group.parts {
+                    p2.now := p2.uri
+                    for [a, b] in now { if p2.uri == a or p2.uri[:length(a) + 1] == a + "/" { p2.now := b + p2.uri[length(a):] } }
+                }
+                return wb.languages.take_back(m.group, "redo", proc() { return none })
+            }
+        }
+        return none
+    })
+    return none
+}
