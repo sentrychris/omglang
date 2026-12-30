@@ -1,0 +1,653 @@
+;;;omg
+
+# tools/code/editor/finding.omg
+#
+# Finding and replacing in the text of an editor, as VS Code does it: what is looked for and how, which matches there are, which one is next, what
+# comes in their place. find_widget.omg shows all this and actions_find.omg has the commands; here is no widget. Each editor has one: `e.finding`.
+#
+#     f.open({field: "find", seed: true})        the widget comes, the text for it from what is selected
+#     f.change({text: "abc", regex: true}, true) another text or other rules; true: go to the first match behind the place where one was
+#     f.next()  f.previous()  f.go_to(12)        select a match; false when nothing is open
+#     f.replace()  f.replace_all()  f.select_all()
+#     f.text f.with f.regex f.word f.same_case f.preserve_case f.scope f.shown f.replacing         what it is now
+#     f.count, f.at                              "3 of 17": at is 0 when no match is before the caret
+#     f.on_change                                fires {text: true, ...}: what is another one
+#
+# A text of millions of lines is searched in the breaks between other work: the matches come little by little, and typing never waits for them.
+
+import "../base/event.omg" as event
+import "../base/util.omg" as util
+import "../text/find.omg" as find
+import "../text/model.omg" as models
+import "actions_words.omg" as wording
+import "cursors.omg" as cursors
+import "steps.omg" as steps
+
+alloc MOST := 19999                    # so many are kept, counted and marked; replacing takes all there are
+alloc DRAWN := 1000                    # with more, only those near what is seen are marked one by one, and beside the scroll bar whole groups
+alloc FLAGS := [["regex", "editor.isRegex"], ["word", "editor.wholeWord"], ["same_case", "editor.matchCase"], ["preserve_case", "editor.preserveCase"]]
+
+proc same_range(a, b): Bool { return a == none ? b == none : b != none and a[0] == b[0] and a[1] == b[1] and a[2] == b[2] and a[3] == b[3] }
+# Signs that mean something in a regular expression get a "\".
+alloc SPECIAL := "\\{}*+?|^$.[]()"
+proc escaped(text: String): String {
+    alloc out := []
+    for c in string_bytes(text) {
+        if str_find(SPECIAL, chr(c)) >= 0 { append(out, 92) }
+        append(out, c)
+    }
+    return bytes_to_string(to_bytes(out))
+}
+
+# What is wrong with a regular expression, "" when nothing is.
+proc wrong_in(text: String): String { return find.Finder({text: text, regex: true}).wrong }
+
+class Finding {
+    alloc text := ""
+    alloc with := ""
+    alloc regex := false
+    alloc word := false
+    alloc same_case := false
+    alloc preserve_case := false
+    alloc over := none                 # rules that count for now whatever the switches say: {regex, word, same_case}
+    alloc shown := false
+    alloc replacing := false           # the second field is there
+    alloc scope := none                # "Find in Selection": ranges, or none
+    alloc within := false              # its switch: it can be on before anything is selected
+    alloc loop_round := true
+    alloc count := 0
+    alloc at := 0
+    alloc now := none                  # the match that was gone to last
+
+    alloc open_text := false           # matches are looked for: from the time that the widget comes until it goes
+    alloc finder := none
+    alloc list := []
+    alloc whole := true                # `list` is complete
+    alloc scopes := none               # `scope` with whole lines, and as the text is now
+    alloc from := [0, 0]               # what is typed into the field goes to the first match behind this place
+    alloc marked := none               # the match that is marked as the one gone to
+    alloc band := [0, -1]              # the lines whose matches are marked, when not all are
+    alloc moving := false              # go to a match as soon as there is one
+    alloc stop_hunt := none
+    alloc timer := 0
+    alloc busy := false                # the text is changed by us
+    alloc widget := none               # see find_widget.omg
+
+    proc init(wb, e) {
+        self.wb := wb
+        self.e := e
+        self.on_change := event.Event()
+        self.on_focus := event.Event()     # fire("find") or fire("replace"): this field wants the keyboard
+        self.list := []
+        self.read_flags(none)
+        self.tell()
+        e.on_cursor.on(proc(ev) {
+            if ev.reason in ["keyboard", "mouse", "undo"] { self.stand(e.caret()) }
+            if self.over != none and ((e.like ?? none) == none or e.like.at != none and e.like.at != e.selections) { self.change({over: none}, false) }
+        })
+        e.on_change.on(proc(_) {
+            if self.busy or not self.open_text { return none }
+            self.stand(e.caret())
+            return self.stir()
+        })
+        e.on_model.on(proc(_) {
+            alloc again := e.model != none and self.shown
+            self.close_text()
+            self.read_flags({scope: none, over: none})
+            return again ? self.open({}) : none
+        })
+        e.on_options.on(proc(_) {
+            if e.options["find.loop"] != self.loop_round { self.change({loop_round: e.options["find.loop"]}, false) }
+            if self.replacing and not e.writes() and e.model != none { self.change({replacing: false}, false) }
+        })
+        e.on_scroll.on(proc(_) { return self.count > DRAWN ? self.mark_near() : none })
+        e.on_layout.on(proc(_) { return self.count > DRAWN ? self.mark_near() : none })
+    }
+
+    # --- what it is ---
+
+    proc option(name: String) { return self.e.options[f"find.{name}"] }
+    proc rule(name: String): Bool { return self.over != none and has_key(self.over, name) ? self.over[name] : self[name] }
+    proc storage() { return has_key(self.wb, "storage") ? self.wb.storage.of_folder : none }
+    # The switches are the same for all texts of a folder.
+    proc read_flags(more) {
+        alloc s := self.storage()
+        alloc new := more ?? {}
+        if s != none { for [name, key] in FLAGS { new[name] := s.get(key, false) == true } }
+        return self.change(new, false)
+    }
+    # new: fields and their values. move: go to a match. past: false when this is nothing to be remembered in the fields
+    proc change(new: Dict, move: Bool, past: Bool := true) {
+        alloc other := {}
+        alloc were := {}
+        for r in ["regex", "word", "same_case"] { were[r] := self.rule(r) }
+        for k, v in new {
+            if k == "scope" ? v == none and self.scope == none or v != none and self.scope != none and v == self.scope : self[k] == v { continue }
+            self[k] := v
+            other[k] := true
+        }
+        for r2, was in were {
+            if self.rule(r2) != was { other[r2] := true }
+        }
+        if has_key(other, "scope") { self.within := self.scope != none }
+        if length(other) == 0 { return none }
+        alloc s := self.storage()
+        if s != none { for [name, key] in FLAGS { if has_key(new, name) and has_key(other, name) { s.set(key, self[name]) } } }
+        if past { other.past := true }
+        self.tell()
+        if has_key(other, "shown") and not self.shown { self.close_text() }
+        self.on_change.fire(other)
+        if not self.open_text { return none }
+        for k2 in ["text", "replacing", "regex", "word", "same_case", "scope"] { if has_key(other, k2) { return self.search(move, has_key(other, "scope") ? self.scope : self.scopes) } }
+        return none
+    }
+    # One of the switches.
+    proc turn(name: String, on: Bool, move: Bool) {
+        alloc new := {over: none}
+        new[name] := on
+        return self.change(new, move)
+    }
+    # For what else goes by it: the marks for what is selected, and the commands for more carets.
+    proc tell() {
+        self.e.find := {text: self.text, word: self.word, same_case: self.same_case, regex: self.regex, shown: self.shown, scope: self.scopes, owns: self.shown and self.text != "" and not self.e.focused()}
+        return none
+    }
+    proc set_match(at: Int, now) {
+        alloc other := {}
+        at := util.least(at, length(self.list))
+        if self.at != at {
+            self.at := at
+            other.at := true
+        }
+        if self.count != length(self.list) {
+            self.count := length(self.list)
+            other.count := true
+        }
+        if now != none and not same_range(now, self.now) {
+            self.now := now
+            other.now := true
+        }
+        if length(other) > 0 { self.on_change.fire(other) }
+        return none
+    }
+
+    # --- opening ---
+
+    # how: {field: "find" or "replace" (none: the keyboard stays where it is), seed: take the text from what is selected, or the word at the caret,
+    # picked: true for all that is selected, also of several lines, within: only in what is selected, replacing: with the second field, with: more for change()}
+    proc open(how: Dict) {
+        alloc e := self.e
+        self.close_text()
+        if e.model == none { return none }
+        alloc new := {**(how.with ?? {})}
+        alloc auto := self.option("autoFindInSelection")
+        alloc r := cursors.range_of(e.selections[0])
+        alloc turned := auto == "always" or auto == "multiline" and r[0] != r[2]
+        alloc within := (how.within ?? false) or turned
+        if how.seed ?? false {
+            alloc text := self.seed(self.option("seedSearchStringFromSelection") == "selection")
+            if text != "" { new.text := self.rule("regex") ? escaped(text) : text }
+        } elif (how.picked ?? false) and not within {
+            alloc text2 := cursors.is_empty(r) ? self.seed(false) : e.model.text_in(r)
+            if text2 != "" and length(text2) < 524288 { new.text := text2 }
+        }
+        alloc was := self.shown
+        if (how.replacing ?? false) or (new.replacing ?? false) { new.replacing := true } elif not was { new.replacing := false }
+        if within {
+            for s in e.selections { if not cursors.is_empty(s) { new.scope := [cursors.range_of(s2) for s2 in e.selections] } }
+        }
+        new.loop_round := self.option("loop")
+        new.shown := true
+        self.change(new, false)
+        if not was { self.within := turned }
+        self.open_text := true
+        self.stand(e.caret())
+        self.search(false, self.scope)
+        if (how.field ?? none) != none {
+            self.on_focus.fire(how.field)
+            self.entered()
+        }
+        return none
+    }
+    # What is selected in one line, or the word at the caret.
+    proc seed(only_picked: Bool): String {
+        alloc e := self.e
+        alloc r := cursors.range_of(e.selections[0])
+        if r[0] != r[2] { return "" }
+        if not cursors.is_empty(r) { return r[3] - r[1] < 524288 ? e.model.text_in(r) : "" }
+        if only_picked { return "" }
+        alloc w := wording.word_at(e, r)
+        return w == none ? "" : e.model.text_in([r[0], w[0], r[0], w[1]])
+    }
+    # One of the fields has got the keyboard: what is selected by now is where to look.
+    proc entered() {
+        self.tell()
+        if not self.within { return none }
+        alloc list := []
+        for s in self.e.selections { if s[0] != s[2] and not same_range(cursors.range_of(s), self.now) { append(list, cursors.range_of(s)) } }
+        return length(list) == 0 ? none : self.change({scope: list}, true)
+    }
+    proc close() {
+        self.change({shown: false, scope: none}, false)
+        return self.wb.focus_on(self.e)
+    }
+    proc close_text() {
+        self.halt()
+        if self.timer != 0 and self.e.win != none { self.e.win.cancel(self.timer) }
+        self.timer := 0
+        if not self.open_text { return none }
+        self.open_text := false
+        self.list := []
+        self.whole := true
+        self.scopes := none
+        self.marked := none
+        self.moving := false
+        if self.e.model != none { for name in ["find", "find ruler", "find scope", "find now"] { self.e.decorate(name, []) } }
+        self.tell()
+        return none
+    }
+    # "Find in Selection": what is selected, without the beginning of a line that nothing of is selected.
+    proc turn_within() {
+        if self.scope != none { return self.change({scope: none}, true) }
+        alloc list := []
+        for s in self.e.selections {
+            alloc r := cursors.range_of(s)
+            if r[3] == 0 and r[2] > r[0] { r := [r[0], r[1], r[2] - 1, self.e.model.line_length(r[2] - 1)] }
+            if not cursors.is_empty(r) { append(list, r) }
+        }
+        return length(list) == 0 ? none : self.change({scope: list}, true)
+    }
+
+    # --- looking for it ---
+
+    proc halt() {
+        if self.stop_hunt != none { self.stop_hunt() }
+        self.stop_hunt := none
+        return none
+    }
+    # The text has changed: look again a moment later.
+    proc stir() {
+        alloc w := self.e.win
+        self.halt()
+        if w == none { return self.search(false, self.scopes) }
+        if self.timer != 0 { w.cancel(self.timer) }
+        self.timer := w.after(100, proc() {
+            self.timer := 0
+            return self.open_text and self.e.model != none ? self.search(false, self.places()) : none
+        })
+        return none
+    }
+    # For who needs the matches as the text is now.
+    proc settle() {
+        if self.timer != 0 {
+            self.e.win.cancel(self.timer)
+            self.timer := 0
+            self.search(false, self.places())
+        }
+        return none
+    }
+    # The ranges to look in, which went with the text.
+    proc places() {
+        if self.scopes == none { return none }
+        alloc list := self.e.model.decorations[f"find scope@{self.e.id}"] ?? []
+        return length(list) == 0 ? none : [d.range[:] for d in list]
+    }
+    # move: go to the next match then. scopes: where, none for all of the text
+    proc search(move: Bool, scopes) {
+        alloc e := self.e
+        alloc m := e.model
+        self.halt()
+        if scopes != none {
+            scopes := [r[0] == r[2] ? r : (proc() {
+                alloc last := r[3] == 0 ? r[2] - 1 : r[2]
+                return [r[0], 0, last, m.line_length(last)]
+            })() for r in scopes]
+        }
+        self.scopes := scopes
+        self.moving := move and self.option("cursorMoveOnType")
+        self.finder := find.Finder({text: self.text, regex: self.rule("regex"), same_case: self.rule("same_case"), word: self.rule("word"), separators: e.options.wordSeparators})
+        e.decorate("find scope", scopes == none ? [] : [{range: r2, style: "find scope"} for r2 in scopes])
+        alloc hunts := [self.finder.hunt(m, r3, MOST) for r3 in apart(scopes, m)]
+        alloc done := []
+        alloc k := 0
+        # goes on for so many ms: is that all?
+        proc go(ms) {
+            alloc end := clock_ms() + ms
+            loop k < length(hunts) and length(done) < MOST {
+                if not hunts[k].go(util.most(1, end - clock_ms())) { return false }
+                done := length(done) == 0 ? hunts[k].found : [*done, *hunts[k].found]
+                k += 1
+            }
+            return true
+        }
+        proc found() { return k < length(hunts) and length(hunts[k].found) > 0 ? [*done, *hunts[k].found] : done }
+        if go(e.win == none ? 1 << 30 : 25) { return self.arrive(done, true) }
+        self.arrive(found(), false)
+        alloc stopped := false
+        self.stop_hunt := proc() { stopped := true }
+        alloc told := clock_ms()
+        proc step() {
+            if stopped or e.win == none { return none }
+            if go(5) {
+                self.stop_hunt := none
+                return self.arrive(done, true)
+            }
+            if clock_ms() - told > 200 {
+                told := clock_ms()
+                self.arrive(found(), false)
+            }
+            e.win.after(1, step)
+            return none
+        }
+        e.win.after(1, step)
+        return none
+    }
+    proc arrive(list: List, whole: Bool) {
+        self.list := length(list) > MOST ? list[:MOST] : list
+        self.whole := whole and length(list) < MOST
+        self.marked := none
+        self.band := [0, -1]
+        self.mark_all()
+        self.set_match(self.position(), none)
+        if self.moving and (whole or length(self.list) > 0 and not cursors.before(self.list[length(self.list) - 1][:2], self.from)) {
+            self.moving := false
+            self.go_next(self.from)
+        }
+        return none
+    }
+    # The number of the match that the selection touches, or of the last one that begins before it; 0 when there is none.
+    proc position(): Int {
+        alloc s := cursors.range_of(self.e.selections[0])
+        alloc i := self.first_ending(s[:2])
+        if i < length(self.list) and not cursors.before(s[2:], self.list[i][:2]) { return i + 1 }
+        return i
+    }
+    # The first match that ends at a place or behind it, and the first that begins there or behind it: length(list) when none does.
+    proc first_ending(p: [Int]): Int { return self.first_with(2, p) }
+    proc first_beginning(p: [Int]): Int { return self.first_with(0, p) }
+    proc first_with(k: Int, p: [Int]): Int {
+        alloc l := self.list
+        alloc [a, z] := [0, length(l)]
+        loop a < z {
+            alloc mid := (a + z) // 2
+            alloc r := l[mid]
+            if r[k] < p[0] or r[k] == p[0] and r[k + 1] < p[1] { a := mid + 1 } else { z := mid }
+        }
+        return a
+    }
+
+    # --- going to a match ---
+
+    # From here on, until something is gone to.
+    proc stand(p: [Int]) {
+        self.from := p
+        if self.marked != none and self.open_text { self.mark_now(none) }
+        return none
+    }
+    proc go(r: [Int]) {
+        alloc e := self.e
+        alloc i := self.first_beginning(r[:2])
+        loop i < length(self.list) and not same_range(self.list[i], r) and same_place(self.list[i], r) { i += 1 }
+        alloc known := i < length(self.list) and same_range(self.list[i], r)
+        self.mark_now(known ? r : none)
+        self.set_match(known ? i + 1 : 0, r)
+        e.cursors.set([cursors.state_of(r)], "find")
+        e.show_range(r, "center-if-far")
+        return none
+    }
+    proc behind(p: [Int]): [Int]? {
+        if length(self.list) == 0 { return none }
+        alloc i := self.first_beginning(p)
+        return self.list[i < length(self.list) ? i : 0]
+    }
+    proc ahead(p: [Int]): [Int]? {
+        if length(self.list) == 0 { return none }
+        # the last one that ends here or before
+        alloc i := self.first_ending(p)
+        loop i < length(self.list) and self.list[i][2] == p[0] and self.list[i][3] == p[1] { i += 1 }
+        return self.list[i == 0 ? length(self.list) - 1 : i - 1]
+    }
+    proc goes_round(): Bool { return self.loop_round or not self.whole }
+    proc go_next(p: [Int]) {
+        if not (self.goes_round() or self.at < self.count) {
+            alloc last := self.ahead(p)
+            return last == none ? none : self.go(last)
+        }
+        alloc r := none
+        if self.whole {
+            r := self.behind(p)
+            if r != none and cursors.is_empty(r) and same_place(r, p) { r := self.behind(self.further(p)) }
+        } else { r := self.next_of_all(p, true) }
+        return r == none ? none : self.go(r)
+    }
+    proc go_previous(p: [Int]) {
+        if not (self.goes_round() or self.at != 1) {
+            alloc first := self.behind(p)
+            return first == none ? none : self.go(first)
+        }
+        alloc r := none
+        if self.whole {
+            r := self.ahead(p)
+            if r != none and cursors.is_empty(r) and same_place(r, p) { r := self.ahead(self.nearer(p)) }
+        } else { r := self.last_of_all(p) }
+        return r == none ? none : self.go(r)
+    }
+    # An empty match where we are already: look on from the next letter, or the next line for "^" and "$".
+    proc by_lines(): Bool { return self.rule("regex") and (str_find(self.text, "^") >= 0 or str_find(self.text, "$") >= 0) }
+    proc further(p: [Int]): [Int] {
+        alloc m := self.e.model
+        if self.by_lines() or p[1] >= m.line_length(p[0]) { return [p[0] + 1 >= m.line_count() ? 0 : p[0] + 1, 0] }
+        return [p[0], steps.by_units(m.line(p[0]), p[1], 1)]
+    }
+    proc nearer(p: [Int]): [Int] {
+        alloc m := self.e.model
+        if self.by_lines() or p[1] == 0 {
+            alloc l := p[0] == 0 ? m.line_count() - 1 : p[0] - 1
+            return [l, m.line_length(l)]
+        }
+        return [p[0], steps.before(m.line(p[0]), p[1])]
+    }
+    # The same when there are more than are kept, or not all are found yet: looking from here.
+    proc next_of_all(p: [Int], force: Bool, again: Bool := false): [Int]? {
+        if self.finds_nothing() { return none }
+        alloc m := self.e.model
+        alloc r := self.scopes == none ? m.whole() : self.scopes[0]
+        if cursors.before(r[2:], p) or cursors.before(p, r[:2]) { p := r[:2] }
+        alloc hit := self.finder.next(m, p)
+        if force and hit != none and cursors.is_empty(hit) and same_place(hit, p) { hit := self.finder.next(m, self.further(p)) }
+        if hit == none { return none }
+        if not again and (cursors.before(hit[:2], r[:2]) or cursors.before(r[2:], hit[2:])) { return self.next_of_all(hit[2:], force, true) }
+        return hit
+    }
+    proc last_of_all(p: [Int], again: Bool := false): [Int]? {
+        if self.finds_nothing() { return none }
+        alloc m := self.e.model
+        alloc r := self.scopes == none ? m.whole() : self.scopes[0]
+        if cursors.before(r[2:], p) or cursors.before(p, r[:2]) { p := r[2:] }
+        alloc hit := self.finder.before(m, p)
+        if hit != none and cursors.is_empty(hit) and same_place(hit, p) { hit := self.finder.before(m, self.nearer(p)) }
+        if hit == none { return none }
+        if not again and (cursors.before(hit[:2], r[:2]) or cursors.before(r[2:], hit[2:])) { return self.last_of_all(hit[:2], true) }
+        return hit
+    }
+    # Nothing there: show where we looked, so that one remembers that it was not everywhere.
+    proc finds_nothing(): Bool {
+        if self.count > 0 or not self.whole { return false }
+        if self.scopes != none { self.e.show_range(self.scopes[0], "center-if-far") }
+        return true
+    }
+    proc next(): Bool {
+        if not self.open_text { return false }
+        self.settle()
+        self.go_next(cursors.range_of(self.e.selections[0])[2:])
+        return true
+    }
+    proc previous(): Bool {
+        if not self.open_text { return false }
+        self.settle()
+        self.go_previous(cursors.range_of(self.e.selections[0])[:2])
+        return true
+    }
+    proc go_to(i: Int): Bool {
+        if not self.open_text { return false }
+        self.settle()
+        if i >= 0 and i < length(self.list) { self.go(self.list[i]) }
+        return true
+    }
+
+    # --- replacing ---
+
+    # The match that is selected becomes the new text, and the next one is selected. When none is selected it only goes to the next one.
+    proc replace() {
+        alloc e := self.e
+        if not self.open_text or not e.cursors.may_write() { return none }
+        self.settle()
+        if self.count == 0 and self.whole { return none }
+        alloc s := cursors.range_of(e.selections[0])
+        alloc r := self.next_of_all(s[:2], false)
+        if r == none { return none }
+        if not same_range(r, s) {
+            self.stand(e.caret())
+            return self.go(r)
+        }
+        alloc b := models.bytes_of(self.finder.replacement(e.model, r, self.with, self.preserve_case))
+        alloc end := end_of(r, b)
+        self.write(proc() { return e.cursors.edit([{range: r, text: b}], [[*end, *end]], false) })
+        self.stand([r[0], r[1] + length(b)])
+        return self.search(true, self.places())
+    }
+    proc replace_all() {
+        alloc e := self.e
+        if not self.open_text or not e.cursors.may_write() { return none }
+        self.settle()
+        if self.count == 0 and self.whole { return none }
+        alloc edits := []
+        # those that touch are one change
+        for d in self.finder.replacements(e.model, self.all_matches(), self.with, self.preserve_case) {
+            alloc last := length(edits) == 0 ? none : edits[length(edits) - 1]
+            if last != none and last.range[2] == d.range[0] and last.range[3] == d.range[1] {
+                edits[length(edits) - 1] := {range: [last.range[0], last.range[1], d.range[2], d.range[3]], text: joined(models.bytes_of(last.text), models.bytes_of(d.text))}
+            } else { append(edits, d) }
+        }
+        self.write(proc() { return e.cursors.edit(edits, "main", false) })
+        e.reveal_caret()
+        return self.search(false, self.places())
+    }
+    proc write(fn: Proc) {
+        self.busy := true
+        try {
+            fn()
+            self.e.model.stop()
+        } finally { self.busy := false }
+        return none
+    }
+    # Every one that there is, also those that are more than are counted.
+    proc all_matches(): [[Int]] {
+        if self.whole { return self.list }
+        alloc out := []
+        for r in apart(self.scopes, self.e.model) {
+            alloc more := self.finder.all(self.e.model, r, none)
+            out := length(out) == 0 ? more : [*out, *more]
+        }
+        return out
+    }
+    # A caret at every match; the one that is selected stays the main one.
+    proc select_all() {
+        if not self.open_text { return none }
+        self.settle()
+        if self.count > 0 or not self.whole {
+            alloc list := self.all_matches()[:]
+            alloc s := self.e.selections[0]
+            alloc r := cursors.range_of(s)
+            for i, x in list {
+                if same_range(x, r) {
+                    list := [s, *list[:i], *list[i + 1:]]
+                    break
+                }
+            }
+            if length(list) > 0 { self.e.cursors.set([cursors.state_of(x2) for x2 in list], "find") }
+        }
+        return self.wb.focus_on(self.e)
+    }
+
+    # --- the marks ---
+
+    proc mark_all() {
+        if length(self.list) > DRAWN { return self.mark_near() }
+        self.e.decorate("find ruler", [])
+        self.e.decorate("find", [{range: r[:], style: "find match"} for r in self.list])
+        return self.mark_now(self.marked)
+    }
+    # The one that was gone to, or none.
+    proc mark_now(r) {
+        self.marked := r
+        alloc list := []
+        if r != none {
+            alloc line := r[:]
+            if r[2] > r[0] and r[3] == 0 { line := [r[0], r[1], r[2] - 1, self.e.model.line_length(r[2] - 1)] }
+            list := [{range: r[:], style: "find current"}, {range: line, style: "range"}]
+        }
+        return self.e.decorate("find now", list)
+    }
+    # With thousands of them: those of the lines around what is seen, and beside the scroll bar one mark for all that are near each other.
+    proc mark_near() {
+        alloc e := self.e
+        if not self.open_text or e.box == none or self.timer != 0 { return none }
+        alloc [first, last] := e.seen()
+        if first >= self.band[0] and last <= self.band[1] { return none }
+        alloc room := util.most(200, (last - first) * 3)
+        if self.band[1] < self.band[0] { self.mark_groups() }
+        self.band := [first - room, last + room]
+        alloc a := self.first_ending([util.most(0, first - room), 0])
+        alloc z := self.first_beginning([last + room + 1, 0])
+        return e.decorate("find", [{range: r[:], style: QUIET} for r in self.list[a:util.least(z, a + 3000)]])
+    }
+    proc mark_groups() {
+        alloc m := self.e.model
+        alloc near := util.most(2, -(-3 * m.line_count() // util.most(1, self.e.h)))
+        alloc out := []
+        alloc [a, z] := [self.list[0][0], self.list[0][2]]
+        for r in self.list {
+            if z + near >= r[0] { z := util.most(z, r[2]) } else {
+                append(out, {range: [a, 0, z, 0], style: GROUP})
+                a := r[0]
+                z := r[2]
+            }
+        }
+        append(out, {range: [a, 0, z, 0], style: GROUP})
+        return self.e.decorate("find ruler", out)
+    }
+}
+alloc QUIET := {background: "editor.findMatchHighlightBackground", border: "editor.findMatchHighlightBorder", color: "editor.findMatchHighlightForeground", minimap: "minimap.findMatchHighlight"}
+alloc GROUP := {ruler: "editorOverviewRuler.findMatchForeground"}
+
+proc same_place(a: [Int], b: [Int]): Bool { return a[0] == b[0] and a[1] == b[1] }
+proc joined(a: Bytes, b: Bytes): Bytes {
+    alloc out := bytes_repeat(0, length(a) + length(b))
+    bytes_copy(a, 0, out, 0, length(a))
+    bytes_copy(b, 0, out, length(a), length(b))
+    return out
+}
+# Where a text ends that comes in place of a range.
+proc end_of(r: [Int], b: Bytes): [Int] {
+    alloc lines := 0
+    alloc last := -1
+    for i, c in b {
+        if c == 10 {
+            lines += 1
+            last := i
+        }
+    }
+    return lines == 0 ? [r[0], r[1] + length(b)] : [r[0] + lines, length(b) - last - 1]
+}
+# The ranges in order, those that touch made one; all of the text for none.
+proc apart(scopes, m): List {
+    if scopes == none { return [none] }
+    alloc out := []
+    for d in models.sorted([{range: r} for r in scopes]) {
+        alloc r2 := d.range
+        alloc last := length(out) == 0 ? none : out[length(out) - 1]
+        if last != none and cursors.before(r2[:2], last[2:]) { out[length(out) - 1] := cursors.before(last[2:], r2[2:]) ? [last[0], last[1], r2[2], r2[3]] : last } else { append(out, r2) }
+    }
+    return out
+}

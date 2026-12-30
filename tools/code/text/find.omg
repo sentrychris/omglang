@@ -27,6 +27,7 @@ import "std/str" as str
 import "scan.omg" as scan
 import "words.omg" as words
 import "buffer.omg" as buffer
+import "../grammar/onig.omg" as onig
 
 # Letters by how often they are in programs, the rarest is what is looked for first.
 alloc COMMON := " etarnisolcdupmhfg\t.,()_=-\"';:/bvyxwk0123456789<>[]{}TSECRINAPLDFMOBUG*#+&|"
@@ -250,10 +251,22 @@ class Finder {
         self.needle := none
         self.rule := none
         if self.text == "" { return none }
-        if self.regex { self.wrong := "Regular expressions are not there yet" } else {
+        if self.regex {
+            self.rule := onig.regex(self.text, {js: true, ignore_case: not self.same_case, multiline: is_long(self.text), dot_all: false})
+            self.wrong := self.rule.wrong
+            if self.wrong != "" { self.rule := none } else {
+                # A line without the letters that every match has need not be looked at.
+                alloc some := sure_letters(self.text)
+                self.sure := some == "" ? none : needle(some, self.same_case)
+                # What looks behind, or asks for the beginning, must see the line alone.
+                self.alone := "^" in self.text or "(?<" in self.text or "\\b" in self.text or "\\B" in self.text
+            }
+        } else {
             self.needle := needle(str.replace_all(str.replace_all(self.text, "\r\n", "\n"), "\r", "\n"), self.same_case)
         }
     }
+    alloc sure := none
+    alloc alone := false
     proc is_empty(): Bool { return self.needle == none and self.rule == none }
     proc is_long(): Bool { return self.regex ? is_long(self.text) : self.needle != none and self.needle.lines > 0 }
 
@@ -326,8 +339,92 @@ class Finder {
     }
     # The texts of a match and of its groups; "" for one that took no part.
     proc groups(m, r: [Int]): [String] {
-        return [m.text_in(r)]
+        if self.rule == none { return [m.text_in(r)] }
+        alloc long := is_long(self.text)
+        alloc b: Bytes := long ? self.whole(m) : good(m.line(r[0]))
+        alloc a := long ? m.offset([r[0], r[1]]) : r[1]
+        alloc z := long ? m.offset([r[2], r[3]]) : r[3]
+        alloc hit := onig.match_at(self.rule, b, a, length(b))
+        # it was found in a part of the text, which ended there
+        if hit == none or hit[1] != z { hit := onig.match_at(self.rule, b, a, z) }
+        if hit == none { return [m.text_in(r)] }
+        return [hit[2 * i] < 0 ? "" : bytes_to_string(b[hit[2 * i]:hit[2 * i + 1]]) for i in 0..length(hit) // 2]
     }
+    alloc kept := none                           # all of a text, for expressions that look at more than one line
+    proc whole(m): Bytes {
+        if self.kept == none or self.kept.model != m.id or self.kept.version != m.version { self.kept := {model: m.id, version: m.version, bytes: good(m.bytes())} }
+        return self.kept.bytes
+    }
+}
+
+# The engine wants UTF-8 without mistakes, and a file may have some: there is a "?" for each byte that is wrong, so that all places stay.
+proc good(b: Bytes): Bytes { return scan.wide(b, 0, length(b)) < 0 ? b : onig.clean(b) }
+
+# Letters that are in everything that a regular expression matches, one behind the other; "" when that is not easy to see.
+proc sure_letters(source: String): String {
+    alloc all := str.chars(source)
+    alloc n := length(all)
+    alloc best := []
+    alloc now := []
+    alloc i := 0
+    proc over() {
+        if length(now) > length(best) { best := now }
+        now := []
+        return none
+    }
+    # behind the `]` of a set that begins at i
+    proc set_end(k) {
+        k += 1
+        loop k < n and all[k] != "]" { k += all[k] == "\\" ? 2 : 1 }
+        return k + 1
+    }
+    loop i < n {
+        alloc c := all[i]
+        if c == "|" { return "" }
+        if c == "[" {
+            over()
+            i := set_end(i)
+        } elif c == "(" {
+            over()
+            alloc deep := 0
+            loop i < n {
+                if all[i] == "[" {
+                    i := set_end(i)
+                    continue
+                }
+                if all[i] == "(" { deep += 1 } elif all[i] == ")" { deep -= 1 }
+                i += all[i] == "\\" ? 2 : 1
+                if deep == 0 { break }
+            }
+        } elif c == "\\" {
+            alloc d := i + 1 < n ? all[i + 1] : ""
+            if d in ".*+?()[]{}|^$/\\" and d != "" {
+                append(now, d)
+                i += 2
+            } else {
+                over()
+                i += 2
+                # \p{Lu}, \u{41}, \k<name>, \x41, \u0041, \cA
+                if d in "puPk" and i < n and (all[i] == "{" or all[i] == "<") {
+                    loop i < n and all[i] != "}" and all[i] != ">" { i += 1 }
+                    i += 1
+                } elif d == "x" { i += 2 } elif d == "u" { i += 4 } elif d == "c" { i += 1 } elif d in "0123456789" { loop i < n and all[i] >= "0" and all[i] <= "9" { i += 1 } }
+            }
+        } elif c == "*" or c == "?" or c == "{" {
+            if length(now) > 0 { list_pop(now) }
+            over()
+            if c == "{" { loop i < n and all[i] != "}" { i += 1 } }
+            i += 1
+        } elif c == "+" or c == "." or c == "^" or c == "$" or c == "\n" {
+            over()
+            i += 1
+        } else {
+            append(now, c)
+            i += 1
+        }
+    }
+    over()
+    return list_join(best, "")
 }
 
 # A replacement of a regular expression: texts, and {group, letters} for what comes from the match.
@@ -437,19 +534,160 @@ class Hunt {
         self.hi := b.offset(where[2], where[3])
         self.at := b.offset(begin[0], begin[1])
         if self.at < self.lo { self.at := self.lo }
-        if self.hi <= self.lo { self.done := true }
-        if length(b.chunks) > 0 { b.know(length(b.chunks) - 1) }
+        if self.hi <= self.lo and finder.rule == none { self.done := true }
+        if length(b.chunks) > 0 { b.know(length(b.chunks) - 1) } elif finder.rule != none {
+            # an expression can match nothing at all
+            self.found := [[0, 0, 0, 0] for _ in self.lines_in(buffer.NONE, 0, 0, 0)]
+            self.done := true
+        }
         self.chunk := length(b.chunks) > 0 ? buffer.below(b.bytes_to, self.at) : 0
+        self.long := finder.is_long()
+        self.text := none                            # all of the text from lo to hi, for expressions that look at more than one line
+        self.last := none                            # the last match in it
         self.line := [0, 0, 0]                       # in this chunk: how many lines are behind us, where the one begins that we are in, and how far that is known
     }
     # Go on for so many ms, or to the end with none. Returns whether that is it.
     proc go(ms: Int?): Bool {
         alloc end := ms == none ? 0 : clock_us() + ms * 1000
         loop not self.done {
-            self.plain()
+            if self.finder.rule == none { self.plain() } elif self.long { self.over_lines(end) } else { self.by_lines(end) }
             if ms != none and clock_us() > end { break }
         }
         return self.done
+    }
+    # A regular expression that looks at each line alone: the lines of one chunk, or as many as there is time for.
+    proc by_lines(end: Int) {
+        alloc buf := self.buffer
+        alloc f := self.finder
+        alloc k := self.chunk
+        alloc before := buf.bytes_to[k]
+        alloc b: Bytes := good(buf.chunks[k].b)
+        alloc lo := self.lo > before ? self.lo - before : 0
+        alloc hi := self.hi - before < length(b) ? self.hi - before : length(b)
+        alloc p := self.at - before
+        alloc line := buf.lines_to[k] + self.line[0]
+        alloc from := self.line[1]
+        alloc enough := length(self.found) + MANY
+        loop p <= hi {
+            if end > 0 and clock_us() > end or length(self.found) >= enough {
+                self.at := before + p
+                self.line := [line - buf.lines_to[k], from]
+                return none
+            }
+            if f.sure != none {
+                alloc one := seek(f.sure, b, p, hi)
+                if one == none { break }
+                # to the beginning of its line; what is before p has been looked at
+                alloc q := one[0]
+                loop q > p and b[q - 1] != 10 { q -= 1 }
+                p := q
+            }
+            alloc nl := scan.next(b, 10, from, p)
+            loop nl >= 0 {
+                line += 1
+                from := nl + 1
+                nl := scan.next(b, 10, from, p)
+            }
+            alloc to := scan.next(b, 10, p, hi)
+            alloc last := to < 0
+            if last { to := hi }
+            # an empty piece behind the last "\n" of the chunk is the line of the next one, if there is one
+            if last and from == length(b) and k + 1 < length(buf.chunks) { break }
+            alloc first := from < lo ? lo : from
+            for [a, z] in self.lines_in(b, first, p, to) { append(self.found, [line, a - from, line, z - from]) }
+            if length(self.found) >= self.most {
+                list_truncate(self.found, self.most)
+                self.done := true
+                return none
+            }
+            p := to + 1
+            if last { break }
+        }
+        self.chunk := k + 1
+        self.line := [0, 0]
+        self.at := before + length(b)
+        if k + 1 >= length(buf.chunks) or self.at > self.hi or self.at == self.hi and (length(b) == 0 or b[length(b) - 1] != 10) { self.done := true }
+        return none
+    }
+    # The matches in a text that lies in b from `first` to `to`, that begin at p or later.
+    proc lines_in(b: Bytes, first: Int, p: Int, to: Int): [[Int]] {
+        alloc f := self.finder
+        alloc shift := 0
+        if f.alone and first > 0 {
+            b := b[first:to]
+            shift := first
+            p -= first
+            to -= first
+            first := 0
+        }
+        alloc out := []
+        alloc was := none
+        loop was == none or was[1] < to {
+            alloc hit := onig.search(f.rule, b, p, to)
+            if hit == none { break }
+            alloc [a, z] := [hit[0], hit[1]]
+            if was != none and was[0] == a and was[1] == z {
+                # nothing at all, once more: a character further
+                if a < z { break }
+                p := buffer.after(b, p)
+                if p > to { break }
+                continue
+            }
+            was := [a, z]
+            p := z
+            if f.table == none or is_whole(f.table, b, a, z, first, to) { append(out, [a + shift, z + shift]) }
+        }
+        return out
+    }
+    # One that looks at all of the text.
+    proc over_lines(end: Int) {
+        alloc f := self.finder
+        if self.text == none {
+            alloc all := good(joined([c.b for c in self.buffer.chunks]))
+            self.text := self.lo == 0 and self.hi == length(all) ? all : all[self.lo:self.hi]
+            self.spot := [*self.buffer.place(self.lo), 0]          # line, column of its beginning, and a place in the text
+        }
+        alloc b: Bytes := self.text
+        alloc p := self.at - self.lo
+        alloc enough := length(self.found) + MANY
+        loop self.last == none or self.last[1] < length(b) {
+            alloc hit := onig.search(f.rule, b, p, length(b))
+            if hit == none { break }
+            alloc [a, z] := [hit[0], hit[1]]
+            if self.last != none and self.last[0] == a and self.last[1] == z {
+                if a < z { break }
+                p := buffer.after(b, p)
+                if p >= length(b) and a == length(b) { break }
+                continue
+            }
+            self.last := [a, z]
+            p := z
+            if f.table == none or is_whole(f.table, b, a, z, 0, length(b)) {
+                alloc begin := self.place_of(b, a)
+                append(self.found, [*begin, *self.place_of(b, z)])
+                if length(self.found) >= self.most { break }
+            }
+            if length(self.found) >= enough or end > 0 and clock_us() > end {
+                self.at := self.lo + p
+                return none
+            }
+        }
+        self.done := true
+        return none
+    }
+    # Places come in the order of the text, so that each looks on from the last one.
+    proc place_of(b: Bytes, i: Int): [Int] {
+        alloc [line, col, at] := self.spot
+        if i < at { return self.buffer.place(self.lo + i) }
+        alloc nl := scan.next(b, 10, at, i)
+        loop nl >= 0 {
+            line += 1
+            col := 0
+            at := nl + 1
+            nl := scan.next(b, 10, at, i)
+        }
+        self.spot := [line, col + i - at, i]
+        return [line, col + i - at]
     }
     # The matches that begin in one chunk, or some thousands of them.
     proc plain() {
