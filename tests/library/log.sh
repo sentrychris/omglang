@@ -61,6 +61,8 @@ if [ -z "$OMG_WINDOWS" ]; then
     cat > "$TMPDIR_TEST/pipe.omg" <<'EOF'
 ;;;omg
 import "std/log" as log
+# Some systems for tests start programs that ignore it already.
+signal_action("PIPE", "default")
 for i in 0..4 {
     log.info("line", {n: i})
     sleep_ms(50)
