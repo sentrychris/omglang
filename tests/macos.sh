@@ -95,6 +95,15 @@ mac_shows() {
     else
         fail "sharp.omg builds for $MAC_TARGET" "$(cat "$MAC_W/log")"
     fi
+    # The same as NAME.app, which has a signature of another kind.
+    if "$OMG_NATIVE" --build --window --icon tests/icons/rgba.png tests/macos/sharp.omg "$MAC_D/Sharp.app" --target "$MAC_TARGET" > "$MAC_W/log" 2>&1; then
+        rm -f "$MAC_D/shown"
+        MACHRUN_SCALE=2 MACHRUN_EVENTS=tests/macos/sharp.events MACHRUN_LOG="$MAC_D/shown" mac "$MAC_D/Sharp.app/Contents/MacOS/Sharp" > "$MAC_D/said" 2>&1
+        assert_eq "so does Sharp.app ($MAC_TARGET)" "$(cat tests/macos/sharp.expected)" \
+            "$(cat "$MAC_D/said"; echo "=="; cat "$MAC_D/shown" 2>/dev/null)"
+    else
+        fail "Sharp.app builds for $MAC_TARGET" "$(cat "$MAC_W/log")"
+    fi
     assert_contains "no screen is an error ($MAC_TARGET)" "SystemError: window_open: " \
         "$(MACHRUN_NO_SCREEN=1 mac "$MAC_D/window" 2>&1)"
     assert_contains "nor is a computer without sound something else ($MAC_TARGET)" "SystemError: audio_open: " \

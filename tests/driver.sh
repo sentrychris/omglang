@@ -422,7 +422,49 @@ else
 fi
 assert_contains "--window is not for the way through C" "not for --target c" \
     "$("$OMG_NATIVE" --build --window "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-ui" --target c 2>&1)"
+
+# A picture for a program: resources in one for Windows, and NAME.app for macOS.
+assert_eq "pictures of every kind are read and made smaller" "all passed" "$("$OMG_NATIVE" tests/icons/icons_test.omg 2>&1 | tr -d '\r' | grep -v "^ok: ")"
+for target in windows-x64 windows-arm64; do
+    "$OMG_NATIVE" --build --window "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/no-icon" --target $target >/dev/null 2>&1
+    "$OMG_NATIVE" --build --window --icon tests/icons/rgba.png "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/icon" --target $target >/dev/null 2>&1
+    assert_eq "--icon puts a picture into a program ($target)" "[16, 20, 24, 32, 40, 48, 64, 0]
+all passed" "$("$OMG_NATIVE" tests/icons/icons_test.omg exe "$TMPDIR_TEST/icon.exe" "$TMPDIR_TEST/no-icon.exe" 2>&1 | tr -d '\r' | grep -v "^ok: ")"
+done
+"$OMG_NATIVE" --build --debug --icon tests/icons/two.ico "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/icon-debug" --target windows-x64 >/dev/null 2>&1
+"$OMG_NATIVE" --build --debug "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/no-icon" --target windows-x64 >/dev/null 2>&1
+assert_eq "and those of an .ico, also beside debug information" "[16, 0]
+all passed" "$("$OMG_NATIVE" tests/icons/icons_test.omg exe "$TMPDIR_TEST/icon-debug.exe" "$TMPDIR_TEST/no-icon.exe" 2>&1 | tr -d '\r' | grep -v "^ok: ")"
+assert_contains "a picture of another size is an error" "tests/icons/wide.png': a PNG has to be 256, 512 or 1024 pixels wide" \
+    "$("$OMG_NATIVE" --build --icon tests/icons/wide.png "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/none" --target windows-x64 2>&1)"
+assert_contains "a program for Linux has no picture" "a picture belongs into a program for Windows, or into NAME.app" \
+    "$("$OMG_NATIVE" --build --icon tests/icons/rgba.png "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/none" --target linux-x64 2>&1)"
+app="$TMPDIR_TEST/Tea & Cake.app"
+for target in macos-arm64 macos-x64; do
+    mkdir -p "$app/Contents/Resources/levels/en.lproj"
+    echo "one" > "$app/Contents/Resources/levels/en.lproj/first & last.txt"
+    "$OMG_NATIVE" --build --window --icon tests/icons/palette-512.png "$TMPDIR_TEST/fixture.omg" "$app/" --target $target >/dev/null 2>&1
+    assert_eq "NAME.app is signed with all that is in it ($target)" "2 in Resources
+all passed" "$("$OMG_NATIVE" tests/icons/icons_test.omg app "$app" 2>&1 | tr -d '\r' | grep -v "^ok: ")"
+done
+"$OMG_NATIVE" --build "$TMPDIR_TEST/fixture.omg" "$app" --target macos-x64 >/dev/null 2>&1
+assert_eq "built once more without a picture, it has none" "0" "$(grep -c CFBundleIconFile "$app/Contents/Info.plist")"
+sed 's/omg.Tea---Cake/org.example.tea/; s/<string>1.0</<string>2.5</' "$app/Contents/Info.plist" > "$TMPDIR_TEST/plist" && cp "$TMPDIR_TEST/plist" "$app/Contents/Info.plist"
+"$OMG_NATIVE" --build "$TMPDIR_TEST/fixture.omg" "$app" --target macos-x64 >/dev/null 2>&1
+assert_eq "an Info.plist that somebody has changed stays, and the signature has its name" "org.example.tea
+2 in Resources
+all passed" "$(cmp "$TMPDIR_TEST/plist" "$app/Contents/Info.plist" 2>&1; grep -a -o "org.example.tea" "$app/Contents/MacOS/Tea & Cake"; "$OMG_NATIVE" tests/icons/icons_test.omg app "$app" 2>&1 | tr -d '\r' | grep -v "^ok: ")"
+if [ "$(uname -s)" = Darwin ]; then
+    # Here there is somebody who knows better.
+    "$OMG_NATIVE" --build --icon tests/icons/rgba.png "$TMPDIR_TEST/fixture.omg" "$app" >/dev/null 2>&1
+    assert_eq "macOS takes the signature" "0" "$(codesign --verify --strict --deep "$app" >&2; echo $?)"
+    assert_eq "and the program runs" "$("$OMG_NATIVE" "$TMPDIR_TEST/fixture.omg")" "$("$app/Contents/MacOS/Tea & Cake")"
+    echo "two" > "$app/Contents/Resources/levels/en.lproj/first & last.txt"
+    assert_eq "but not after a file in it has changed" "1" "$(codesign --verify --strict --deep "$app" 2>/dev/null; echo $?)"
+fi
 case "$(uname -s)" in MINGW*|MSYS*)
+    # What Explorer shows for it: nothing in the corner, blue, white.
+    assert_eq "Windows finds the picture" "0 FF2050C8 FFFFFFFF" "$(powershell -NoProfile -Command "Add-Type -AssemblyName System.Drawing; \$b = [System.Drawing.Icon]::ExtractAssociatedIcon('$(cygpath -w "$TMPDIR_TEST/icon-debug.exe")').ToBitmap(); '{0:X} {1:X} {2:X}' -f \$b.GetPixel(0, 0).A, \$b.GetPixel(4, 16).ToArgb(), \$b.GetPixel(16, 16).ToArgb()" | tr -d '\r')"
     # Not in Wine, which has no screen here.
     printf 'emit "to nobody"\nproc total(rows) {\n    return rows["price"]\n}\nemit total({})\n' > "$TMPDIR_TEST/fails.omg"
     "$OMG_NATIVE" --build --window "$TMPDIR_TEST/fails.omg" "$TMPDIR_TEST/fails" >/dev/null

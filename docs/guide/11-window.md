@@ -130,6 +130,9 @@ theme uses, light or dark. When the numbers change, call `redraw()` of the widge
 Windows. `--window` is for Windows alone: without it an empty terminal opens beside the window when
 the program is started with a double click.
 
+`--icon shopping.png` gives it a picture, a square PNG of 256 x 256 pixels. For a Mac, call it `Shopping.app`:
+[then it is a program](../01-quickstart.md#macos) for the Finder and the Dock.
+
 Only the letters are not in that file. On another computer the program takes the fonts that are
 there, and looks a little different with them. To have it the same everywhere, put the folder
 `fonts` beside the program. It is in `bin/tools/draw/` where you installed OMG, and in
