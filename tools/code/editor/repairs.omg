@@ -1,0 +1,410 @@
+;;;omg
+
+# tools/code/editor/repairs.omg
+#
+# Code actions in an editor: the light bulb beside the line of the caret when something can be done there, Ctrl+. for all of it, Refactor...,
+# Source Action..., Organize Imports, Fix All and Auto Fix, and what "editor.codeActionsOnSave" does before a file is saved. When and where the bulb
+# is shown, what is asked for and what is carried out at once are as in VS Code.
+#
+#     e.repairs.trigger({only: "refactor", source: false, preferred: false, apply: "first" | "ifSingle" | "never", none: "No refactorings available"})
+#     wb.commands.run("_editor.showActions", {actions, editor, at: [line, column]})      or at: proc() -> [x, y from, y to]
+
+import "../../draw/canvas.omg" as canvas
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../lang/actions.omg" as actions
+import "../text/model.omg" as models
+import "../work/look.omg" as look
+import "action_list.omg" as action_list
+import "message.omg" as message
+
+alloc WAIT := 250                      # ms after the caret has moved
+alloc GROUPS := [["quickfix", "Quick Fix", "lightbulb", "editorLightBulb.foreground"], ["refactor.extract", "Extract", "wrench", ""], ["refactor.inline", "Inline", "wrench", ""], ["refactor.rewrite", "Rewrite", "wrench", ""],
+    ["refactor.move", "Move", "wrench", ""], ["refactor.surround", "Surround With", "surround-with", ""], ["source", "Source Action", "symbol-file", ""], ["", "More Actions...", "lightbulb", "editorLightBulb.foreground"]]
+
+proc is_blank(c: Int): Bool { return c == 32 or c == 9 }
+
+# --- the light bulb -------------------------------------------------------------------------
+
+class Bulb extends core.Widget {
+    alloc role := "button"
+    alloc hovers := true
+    alloc icon := "lightbulb"
+    alloc spot := none                 # the line it stands in, or none
+    proc init(owner) {
+        super.init()
+        self.owner := owner
+        self.quiet := true
+        self.shown := false
+    }
+    proc label(): String { return self.tip }
+    proc pointer(x, y) { return "hand" }
+    proc press(x: Int, y: Int, button: Int, clicks: Int, held: Int): Bool {
+        if button == 1 { self.owner.open_all() }
+        return true
+    }
+    proc paint() {
+        alloc s := theme.px(16)
+        canvas.fill(self.x, self.y, self.w, self.h, look.c["editor.background"])
+        return look.sign(self.icon, self.x + (self.w - s) // 2, self.y + (self.h - s) // 2, s, look.c[self.icon == "lightbulb" ? "editorLightBulb.foreground" : "editorLightBulbAutoFix.foreground"])
+    }
+}
+
+class Repairs {
+    alloc list := []                   # what can be done here
+    alloc place := none
+    alloc timer := 0
+    alloc stop := none
+    alloc no := 0
+    alloc in_gutter := false
+    alloc see_disabled := false
+    proc init(wb, e) {
+        self.wb := wb
+        self.e := e
+        self.bulb := Bulb(self)
+        self.placed := false
+        e.on_cursor.on(proc(ev) { return self.soon() })
+        e.on_focus.on(proc(x) { return self.soon() })
+        e.on_blur.on(proc(x) { return self.hide() })
+        e.on_model.on(proc(x) {
+            self.forget()
+            return self.soon()
+        })
+        e.on_click.on(proc(h) { if h.part == "icon" and h.mark != none and type_of(h.mark.style) == 6 and (h.mark.style["class"] ?? "") == "bulb" { self.open_all() } })
+    }
+    proc can_ask(): Bool { return self.e.model != none and self.e.writes() and self.wb.languages.has("actions", self.e.model) }
+    proc forget() {
+        self.no += 1
+        if self.timer != 0 { self.wb.win.cancel(self.timer) }
+        self.timer := 0
+        if self.stop != none {
+            alloc fn := self.stop
+            self.stop := none
+            fn()
+        }
+        self.list := []
+        return self.hide()
+    }
+
+    # --- the bulb ---
+
+    proc soon() {
+        self.forget()
+        if not self.can_ask() or self.e.options["lightbulb.enabled"] == "off" { return none }
+        self.timer := self.wb.win.after(WAIT, proc() {
+            self.timer := 0
+            return self.look()
+        })
+        return none
+    }
+    # What can be done where the caret is? Not between blanks, where nobody expects a bulb.
+    proc look() {
+        alloc e := self.e
+        if not self.can_ask() or not e.focused() { return none }
+        alloc s := e.ordered(e.selections[-1])
+        if s[0] == s[2] and s[1] == s[3] and e.options["lightbulb.enabled"] != "on" {
+            alloc b := e.model.line(s[0])
+            alloc n := length(b)
+            if n == 0 or (s[1] == 0 ? is_blank(b[0]) : (s[1] >= n ? is_blank(b[n - 1]) : is_blank(b[s[1] - 1]) and is_blank(b[s[1]]))) { return none }
+        }
+        alloc no := self.no
+        self.stop := actions.ask(self.wb, e.model, {range: s, auto: true}, proc(list) {
+            if self.no != no { return none }
+            self.stop := none
+            self.list := [a for a in list if actions.can(a)]
+            self.place := e.caret()
+            return self.put_bulb()
+        })
+        return none
+    }
+    proc put_bulb() {
+        alloc e := self.e
+        self.hide()
+        if length(self.list) == 0 or not e.focused() or e.model == none { return none }
+        alloc auto := length([a for a in self.list if a.preferred and actions.holds("quickfix", a.kind)]) > 0
+        alloc icon := auto ? "lightbulb-autofix" : "lightbulb"
+        alloc key := self.wb.keys.label(auto ? "editor.action.autoFix" : "editor.action.quickFix")
+        alloc tip := auto ? f"Show Code Actions. Preferred Quick Fix Available{key == "" ? "" : f" ({key})"}" : f"Show Code Actions{key == "" ? "" : f" ({key})"}"
+        alloc m := e.model
+        alloc line := self.place[0]
+        alloc spot := self.spot_for(m, line)
+        if spot == none { return none }
+        if spot == -1 {
+            if e.options["glyphMargin"] == false { return none }
+            self.in_gutter := true
+            return e.decorate("bulb", [{range: [line, 0, line, 0], style: {gutter: icon, gutter_color: auto ? "editorLightBulbAutoFix.foreground" : "editorLightBulb.foreground", tip: tip, "class": "bulb"}}])
+        }
+        self.bulb.icon := icon
+        self.bulb.tip := tip
+        self.bulb.spot := spot
+        self.placed := true
+        e.overlays.add(self.bulb, proc(e2) {
+            if not self.placed or e2.model == none or self.bulb.spot >= e2.model.line_count() { return none }
+            alloc r := e2.spot_of([self.bulb.spot, 0])
+            return r == none ? none : [r[0], r[1], theme.px(20), r[3]]
+        }, {})
+        return none
+    }
+    # In front of the line when it is indented enough, else over or under it where these are free, else left of the numbers (-1).
+    proc spot_for(m, line: Int) {
+        alloc e := self.e
+        alloc n := m.line_count()
+        proc free(l) {
+            alloc b := m.line(l)
+            if length(b) <= 1 or is_blank(b[0]) { return true }
+            for c in b { if not is_blank(c) { return false } }
+            return true
+        }
+        alloc wide := 0
+        alloc tab := e.tab_size()
+        for c in m.line(line) { if c == 32 { wide += 1 } elif c == 9 { wide += tab - wide % tab } else { break } }
+        if e.face.adv * wide > theme.px(22) { return line }
+        alloc used := length([k for k in e.marks.on_lines(line, line)[line] ?? [] if has_key(k[1], "gutter")]) > 0
+        if line > 0 {
+            alloc before := free(line - 1)
+            alloc last := line == n - 1
+            alloc after := not last and free(line + 1)
+            if not before and not after and not used { return -1 }
+            if before or last { return line - 1 }
+            if after or free(line) { return line + 1 }
+            return line
+        }
+        if n == 1 or not free(1) and not free(0) { return used ? none : -1 }
+        return 1
+    }
+    proc hide() {
+        if self.placed {
+            self.placed := false
+            self.e.overlays.remove(self.bulb)
+            self.bulb.shown := false
+        }
+        if self.in_gutter {
+            self.in_gutter := false
+            if self.e.model != none { self.e.decorate("bulb", []) }
+        }
+        return none
+    }
+    proc open_all() {
+        alloc e := self.e
+        self.wb.focus_on(e)
+        alloc line := self.bulb.spot ?? self.place[0]
+        alloc list := self.list
+        alloc place := self.place
+        return self.show(list, list, place, {})
+    }
+
+    # --- the commands ---
+
+    proc trigger(how: Dict) {
+        alloc e := self.e
+        self.forget()
+        if not self.can_ask() { return none }
+        alloc range := e.ordered(e.selections[-1])
+        alloc place := e.caret()
+        alloc no := self.no
+        alloc m := e.model
+        alloc only := how.only ?? ""
+        proc go(all) {
+            self.stop := none
+            if self.no != no { return none }
+            alloc free := [a for a in all if actions.can(a)]
+            alloc apply := how.apply ?? "never"
+            if length(free) > 0 and (apply == "first" or apply == "ifSingle" and length(free) == 1) { return self.carry_out(free[0], false) }
+            if length(free) == 0 and length(all) > 0 and only != "" and (apply == "first" or apply == "ifSingle" and length(all) == 1) { return message.show(self.wb, e, all[0].disabled, place) }
+            if length(only == "" ? free : all) == 0 { return message.show(self.wb, e, how["none"] ?? "No code actions available", place) }
+            return self.show(free, only == "" ? free : all, place, {})
+        }
+        alloc ask := {range: range, only: only, source: how.source ?? false, preferred: how.preferred ?? false}
+        self.stop := actions.ask(self.wb, m, ask, proc(all) {
+            if self.no != no { return none }
+            # nothing repairs what is right here: perhaps something else in the line can be repaired
+            alloc near := (how.near ?? false) or only == "quickfix"
+            if not near or length([a for a in all if actions.can(a) and actions.holds("quickfix", a.kind) and a.kind != ""]) > 0 or self.wb.settings.get_for("editor.codeActionWidget.includeNearbyQuickFixes", m.language) == false { return go(all) }
+            alloc others := [p for p in self.wb.markers.of(m.uri) if p.range[0] == place[0] or p.range[2] == place[0]]
+            if length(others) == 0 { return go(all) }
+            alloc out := all
+            alloc best := none
+            proc next(i) {
+                if self.no != no { return none }
+                if i >= length(others) {
+                    alloc seen := {}
+                    alloc list := []
+                    for a in out {
+                        if has_key(seen, a.title) { continue }
+                        seen[a.title] := true
+                        append(list, a)
+                    }
+                    return go([*[a for a in list if a.preferred], *[a for a in list if not a.preferred]])
+                }
+                alloc end := [others[i].range[2], others[i].range[3]]
+                self.stop := actions.ask(self.wb, m, {range: [*end, *end], only: "quickfix", preferred: how.preferred ?? false}, proc(more) {
+                    alloc far := abs(end[1] - place[1])
+                    alloc good := [a for a in more if actions.can(a)]
+                    if length(good) > 0 { out := best != none and far < best ? [*good, *out] : [*out, *good] }
+                    best := far
+                    return next(i + 1)
+                })
+                return none
+            }
+            return next(0)
+        })
+        return none
+    }
+    proc carry_out(a: Dict, preview: Bool) {
+        alloc m := self.e.model
+        if m == none { return none }
+        self.hide()
+        return actions.run(self.wb, m, a, {ask: preview}, proc(ok) { return self.soon() })
+    }
+    # free: those that can be carried out, all: the others too. at: a place in the text or proc() -> [x, from, to].
+    proc show(free: List, all: List, at, how: Dict) {
+        alloc e := self.e
+        alloc wb := self.wb
+        alloc list := length(free) == 0 or self.see_disabled ? all : free
+        if length(list) == 0 { return none }
+        self.forget()
+        alloc rows := []
+        proc row(a, g) {
+            alloc off := not actions.can(a)
+            return {title: first_line(a.title), icon: g[2], color: g[3], off: off, tip: off ? a.disabled : "", key: off ? "" : key_of(wb, a), item: a}
+        }
+        if wb.settings.get_for("editor.codeActionWidget.showHeaders", e.model.language) == false { rows := [row(a, GROUPS[-1]) for a in list] } else {
+            alloc rest := list
+            for g in GROUPS {
+                alloc here := [a for a in rest if g[0] == "" or a.kind != "" and actions.holds(g[0], a.kind)]
+                rest := [a for a in rest if not (g[0] == "" or a.kind != "" and actions.holds(g[0], a.kind))]
+                if length(here) == 0 { continue }
+                append(rows, {group: g[1]})
+                for a in here { append(rows, row(a, g)) }
+            }
+        }
+        alloc foot := []
+        if length(all) > length(free) and length(free) > 0 {
+            append(foot, {title: self.see_disabled ? "Hide Disabled" : "Show Disabled", run: proc() {
+                self.see_disabled := not self.see_disabled
+                return self.show(free, all, at, how)
+            }})
+        }
+        alloc place := type_of(at) == 5 ? at : e.caret()
+        if type_of(at) == 5 { e.show_place(place, "near") }
+        proc spot() {
+            alloc s := e.spot_of(place) ?? [e.x, e.y, 0, e.row_h()]
+            return [s[0], s[1], s[1] + s[3]]
+        }
+        e.actions.open(rows, {name: "Code Actions", at: type_of(at) == 5 ? spot : at, foot: foot,
+            take: proc(row, preview) { return self.carry_out(row.item, preview) },
+            move: proc(row) {
+                alloc marks := []
+                if row != none and e.model != none { for p in row.item.problems { if type_of(p) == 6 and has_key(p, "range") and type_of(p.range) == 5 { append(marks, {range: p.range, style: {background: "editor.rangeHighlightBackground"}}) } } }
+                if e.model != none { e.decorate("actions", marks) }
+                return none
+            },
+            close: proc(taken) { return e.model == none ? none : e.decorate("actions", []) }})
+        return none
+    }
+}
+proc first_line(s: String): String {
+    alloc at := str_find(s, "\n")
+    return at < 0 ? s : s[:at]
+}
+# A key that does exactly this: editor.action.codeAction, refactor, sourceAction or one of the others with this kind.
+proc key_of(wb, a: Dict): String {
+    alloc direct := {"source.organizeImports": "editor.action.organizeImports", "source.fixAll": "editor.action.fixAll"}
+    if has_key(direct, a.kind) { return wb.keys.label(direct[a.kind]) }
+    if a.preferred and actions.holds("quickfix", a.kind) and a.kind != "" { return wb.keys.label("editor.action.autoFix") }
+    return ""
+}
+
+# --- before saving ------------------------------------------------------------------------------
+
+# The kinds that "editor.codeActionsOnSave" wants for this reason to save, and those that it does not want: {"source.fixAll": "explicit"} or a list.
+proc on_save_kinds(setting, reason: String): [List] {
+    if setting == none or reason == "afterDelay" { return [[], []] }
+    alloc is_list := type_of(setting) == 5
+    if is_list and reason != "explicit" { return [[], []] }
+    alloc wanted := is_list ? setting[:] : [k for k, v in setting if v == true or v == "always" or v == "explicit" and reason == "explicit"]
+    alloc not_these := is_list ? [] : [k for k, v in setting if v == false or v == "never"]
+    # what is in another one is done with it
+    wanted := [k for k in wanted if length([o for o in wanted if o != k and actions.holds(o, k)]) == 0]
+    if not is_list { wanted := [*[k for k in wanted if actions.holds("source.fixAll", k)], *[k for k in wanted if not actions.holds("source.fixAll", k)]] }
+    return [wanted, not_these]
+}
+
+alloc PATIENCE := 5000                 # ms for one kind; a server that hangs must not keep a file from being saved
+
+proc before_save(wb, m, how, done) {
+    alloc [kinds, not_these] := on_save_kinds(wb.settings.get_for("editor.codeActionsOnSave", m.language), how.reason ?? "explicit")
+    if length(kinds) == 0 or not wb.languages.has("actions", m) { return done() }
+    alloc over := false
+    proc next(i) {
+        if i >= length(kinds) {
+            over := true
+            return done()
+        }
+        alloc told := false
+        alloc stop := none
+        alloc timer := wb.win.after(PATIENCE, proc() {
+            if told or over { return none }
+            told := true
+            if stop != none { stop() }
+            wb.notify.warning(f"Saved without '{kinds[i]}': the language server did not answer in time.", [])
+            return next(i + 1)
+        })
+        alloc last := m.line_count() - 1
+        stop := actions.ask(wb, m, {range: [0, 0, last, length(m.line(last))], only: kinds[i], source: true, not_these: not_these, auto: true}, proc(list) {
+            if told { return none }
+            alloc rest := [a for a in list if actions.can(a)]
+            proc each(k) {
+                if told { return none }
+                if k >= length(rest) {
+                    told := true
+                    wb.win.cancel(timer)
+                    return next(i + 1)
+                }
+                return actions.run(wb, m, rest[k], {save: false}, proc(ok) { return each(k + 1) })
+            }
+            return each(0)
+        })
+        return none
+    }
+    return next(0)
+}
+
+proc start(wb) {
+    wb.settings.define("editor.codeActionWidget.showHeaders", {type: "boolean", default: true, description: "Enable/disable showing group headers in the Code Action menu."})
+    wb.settings.define("editor.codeActionWidget.includeNearbyQuickFixes", {type: "boolean", default: true, description: "Enable/disable showing nearest Quick Fix within a line when not currently on a diagnostic."})
+    wb.settings.define("editor.codeActionsOnSave", {type: ["object", "array"], default: {}, additionalProperties: {type: ["string", "boolean"], enum: ["always", "explicit", "never", true, false]}, items: {type: "string"},
+        description: "Run Code Actions for the editor on save. Code Actions must be specified and the editor must not be shutting down. When `#files.autoSave#` is set to `afterDelay`, Code Actions will only be run when the file is saved explicitly. Example: `\"source.organizeImports\": \"explicit\"`"})
+    wb.on_editor.on(proc(e) {
+        e.actions := action_list.Actions(wb)
+        e.repairs := Repairs(wb, e)
+    })
+    wb.markers.on_change.on(proc(uris) {
+        alloc e := wb.editor()
+        if e != none and e.model != none and e.model.uri in uris and e.focused() { e.repairs.soon() }
+    })
+    wb.files.add_saver(20, proc(m, how, done) { return before_save(wb, m, how, done) })
+    action_list.start(wb)
+
+    alloc HERE := "!editorReadonly && editorHasCodeActionsProvider"
+    proc add(id, title, when, fn) {
+        wb.commands.add(id, {title: title, when: when, run: proc(args) {
+            alloc e := wb.editor()
+            return e == none or e.model == none ? none : fn(e.repairs, type_of(args) == 6 ? args : {})
+        }})
+    }
+    # what the arguments say: {kind, apply, preferred}
+    proc wants(args, kind, apply, what) {
+        alloc k := args.kind ?? kind
+        return {only: kind == "" or actions.holds(kind, k) ? k : "\n", apply: args.apply ?? apply, preferred: args.preferred ?? false, "none": f"No {(args.preferred ?? false) ? "preferred " : ""}{what}{has_key(args, "kind") ? f" for '{k}'" : ""} available"}
+    }
+    add("editor.action.quickFix", "Quick Fix...", HERE, proc(r, args) { return r.trigger({near: true, "none": "No code actions available"}) })
+    add("editor.action.codeAction", "", HERE, proc(r, args) { return r.trigger({**wants(args, "", "ifSingle", "code actions"), source: true}) })
+    add("editor.action.refactor", "Refactor...", HERE, proc(r, args) { return r.trigger(wants(args, "refactor", "never", "refactorings")) })
+    add("editor.action.sourceAction", "Source Action...", HERE, proc(r, args) { return r.trigger({**wants(args, "source", "never", "source actions"), source: true}) })
+    add("editor.action.organizeImports", "Organize Imports", HERE, proc(r, args) { return r.trigger({only: "source.organizeImports", source: true, apply: "ifSingle", "none": "No organize imports action available"}) })
+    add("editor.action.fixAll", "Fix All", HERE, proc(r, args) { return r.trigger({only: "source.fixAll", source: true, apply: "ifSingle", "none": "No fix all action available"}) })
+    add("editor.action.autoFix", "Auto Fix...", HERE, proc(r, args) { return r.trigger({only: "quickfix", preferred: true, apply: "ifSingle", "none": "No auto fixes available"}) })
+    wb.commands.add("_editor.showActions", {run: proc(args) { return args.editor.repairs.show([a for a in args.actions if actions.can(a)], args.actions, args.at, {}) }})
+    return none
+}

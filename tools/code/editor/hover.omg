@@ -1,0 +1,388 @@
+;;;omg
+
+# tools/code/editor/hover.omg
+#
+# What the editor says about the thing under the pointer, or under the caret with Ctrl+K Ctrl+I: problems with a way to repair them, what language
+# servers know, the `tip` of a mark. When it comes and goes is as in VS Code: half of "editor.hover.delay" after the pointer has come to rest everybody is
+# asked, after all of it what has come is shown, and it stays while the pointer is on its way into it.
+#
+# Who knows something registers with wb.languages.provide("hover", language, {ask: proc(model, {at}, give)}) and gives
+# {text: Markdown, range} or {widget: proc(editor) -> a widget, range, order}: rows with a lower order come first (problems have 1, texts 3).
+#
+#     e.hover.show([line, column], {focus: false})
+#     e.hover.hide()
+
+import "../lang/actions.omg" as actions
+import "../lang/markup.omg" as markup
+import "../lang/near.omg" as near
+import "../text/model.omg" as models
+import "card.omg" as card
+import "mouse.omg" as mouse
+import "std/list" as lists
+
+alloc LEVEL := {error: 0, warning: 1, info: 2, hint: 3}
+
+class Hover {
+    alloc at := none                   # the place that is asked about
+    alloc range := none                # what it is about: while the pointer is in it nothing changes
+    alloc rows := []                   # [{order, widget or text ..., range}, ...]
+    alloc by_key := false
+    alloc open := 0                    # how many have not answered
+    alloc no := 0
+    alloc stops := []
+    alloc timer := 0
+    alloc hiding := 0
+    alloc nearest := -1                # how near the pointer has come to the box
+    alloc down := false
+    alloc glyph := false
+    proc init(wb, e) {
+        self.wb := wb
+        self.e := e
+        self.card := card.Card(wb, e)
+        self.card.on_leave.on(proc(c) { self.pointed(none) })
+        self.card.on_blur.on(proc(c) {
+            alloc k := wb.win.focused
+            if k == none or not wb.is_within(k, c) { self.hide() }
+        })
+        e.context.editorHoverVisible := false
+        e.on_hover.on(proc(h) { self.pointed(h) })
+        e.on_click.on(proc(h) { self.hide() })
+        e.on_cursor.on(proc(ev) { if ev.reason != "model" { self.hide() } })
+        e.on_scroll.on(proc(x) { self.hide() })
+        e.on_model.on(proc(x) { self.hide() })
+        e.on_will_type.on(proc(x) { self.hide() })
+        wb.commands.on_run.on(proc(c) { if self.card.open and not self.card.focused() and str_find(c.id, "Hover") < 0 and str_find(c.id, "openLink") < 0 { self.hide() } })
+    }
+    proc options(name: String) { return self.e.options["hover." + name] }
+
+    # --- the pointer ---
+
+    proc pointed(h) {
+        alloc e := self.e
+        if self.card.open and (self.by_key and self.options("sticky") or self.card.focused() or self.card.has_pointer() and self.options("sticky")) {
+            self.stop_hiding()
+            return none
+        }
+        if e.win == none { return none }
+        alloc held := e.win.held != none
+        alloc p := none
+        alloc glyph := false
+        if h != none and not held and not (e.context.suggestWidgetDetailsFocused ?? false) {
+            if h.part == "text" { p := h.place } elif (h.part == "glyph" or h.part == "icon" or h.part == "stripe" or h.part == "number") and length(self.tips_of_line(h.line)) > 0 {
+                p := [h.line, 0]
+                glyph := true
+            }
+        }
+        alloc mode := self.options("enabled")
+        if mode == "off" or mode == false { p := none }
+        if mode == "onKeyboardModifier" and e.win.mouse_held & 1 == 0 and e.win.mouse_held & 4 == 0 { p := none }
+        if p != none and self.at != none and glyph == self.glyph and (p == self.at or self.card.open and self.range != none and inside(p, self.range)) {
+            # still the same thing
+            self.stop_hiding()
+            return none
+        }
+        if self.card.open and self.options("sticky") and self.options("hidingDelay") > 0 {
+            # on the way into the box?
+            if self.hiding == 0 {
+                alloc [x, y] := e.win.mouse
+                self.nearest := self.card.distance(x, y)
+                self.wait_to_hide()
+            }
+            return none
+        }
+        self.hide()
+        if p == none { return none }
+        self.glyph := glyph
+        self.at := p
+        self.by_key := false
+        alloc no := self.no
+        alloc delay := self.options("delay")
+        self.timer := self.wb.win.after(delay // 2, proc() {
+            self.timer := 0
+            self.ask(p, false)
+            self.timer := self.wb.win.after(delay - delay // 2, proc() {
+                self.timer := 0
+                self.ripe := true
+                self.render(false)
+                if self.open > 0 {
+                    self.timer := self.wb.win.after(delay * 2, proc() {
+                        self.timer := 0
+                        if self.no == no and self.open > 0 and not self.card.open { self.render(true) }
+                    })
+                }
+            })
+        })
+        return none
+    }
+    alloc ripe := false                # the time is over, what comes is shown at once
+    # It goes when the pointer has not come nearer after a while.
+    proc wait_to_hide() {
+        alloc e := self.e
+        self.hiding := self.wb.win.after(self.options("hidingDelay"), proc() {
+            self.hiding := 0
+            if self.card.has_pointer() or not self.card.open { return none }
+            alloc [x, y] := self.wb.win.mouse
+            alloc d := self.card.distance(x, y)
+            if d < self.nearest {
+                self.nearest := d
+                return self.wait_to_hide()
+            }
+            self.hide()
+            # what is under the pointer now
+            if e.win != none and e.model != none and e.box != none and x >= e.x and x < e.x + e.w and y >= e.y and y < e.y + e.h { self.pointed(mouse.at(e, x, y)) }
+            return none
+        })
+        return none
+    }
+    proc stop_hiding() {
+        if self.hiding != 0 { self.wb.win.cancel(self.hiding) }
+        self.hiding := 0
+        self.nearest := -1
+        return none
+    }
+    proc hide() {
+        self.stop_hiding()
+        if self.timer != 0 { self.wb.win.cancel(self.timer) }
+        self.timer := 0
+        self.no += 1
+        for s in self.stops { s() }
+        self.stops := []
+        self.at := none
+        self.range := none
+        self.rows := []
+        self.open := 0
+        self.ripe := false
+        self.by_key := false
+        if self.card.open {
+            self.card.hide()
+            self.e.decorate("hover", [])
+            self.e.context.editorHoverVisible := false
+        }
+        return none
+    }
+
+    # --- asking ---
+
+    proc tips_of_line(line: Int): List {
+        alloc out := []
+        for owner, list in self.e.model.decorations { for d in list { if d.range[0] <= line and d.range[2] >= line and type_of(d.style) == 6 and (has_key(d.style, "gutter") or has_key(d.style, "bar")) and (d.style.tip ?? "") != "" { append(out, d.style.tip) } } }
+        return out
+    }
+    proc ask(p: [Int], by_key: Bool) {
+        alloc e := self.e
+        alloc m := e.model
+        self.by_key := by_key
+        if self.glyph {
+            self.rows := [{order: 3, text: t, range: none} for t in self.tips_of_line(p[0])]
+            return none
+        }
+        alloc w := near.word_at(self.wb, m, p)
+        self.range := w == none ? [p[0], p[1], p[0], p[1] + 1] : [p[0], w[0], p[0], w[1]]
+        alloc rows := []
+        for d in e.marks_at(p) {
+            if has_key(d, "marker") { append(rows, {order: 1, marker: d.marker, range: d.range, level: LEVEL[d.marker.severity]}) } elif type_of(d.style) == 6 and type_of(d.style.tip ?? none) == 4 and d.style.tip != "" { append(rows, {order: 2.5, text: d.style.tip, range: d.range}) } elif type_of(d.tip ?? none) == 4 and d.tip != "" { append(rows, {order: 2.5, text: d.tip, range: d.range}) }
+        }
+        self.rows := lists.sort_by(rows, proc(a, b) { return a.order < b.order or a.order == b.order and (a.level ?? 0) < (b.level ?? 0) })
+        alloc no := self.no
+        alloc list := self.wb.languages.of("hover", m)
+        self.open := length(list)
+        for i, provider in list {
+            alloc told := false
+            alloc fn := provider.ask
+            alloc stop := fn(m, {at: p}, proc(answer) {
+                if told { return none }
+                told := true
+                if self.no != no { return none }
+                self.open -= 1
+                if answer != none {
+                    alloc r := answer.range ?? none
+                    append(self.rows, {order: answer.order ?? 3 + i / 1000, **answer, range: r})
+                    if self.ripe { self.render(false) }
+                } elif self.open == 0 and self.ripe { self.render(false) }
+                return none
+            })
+            if stop != none { append(self.stops, stop) }
+        }
+        return none
+    }
+
+    # --- showing ---
+
+    proc render(loading: Bool) {
+        alloc e := self.e
+        if self.at == none { return none }
+        alloc rows := lists.sort_on(self.rows, proc(r) { return r.order })
+        alloc widgets := []
+        alloc links := []
+        alloc col := self.at[1]
+        alloc about := none
+        for r in rows {
+            if has_key(r, "marker") {
+                append(widgets, self.problem(r.marker))
+                if length(links) == 0 { links := self.actions_of(r.marker, r.range) }
+            } elif has_key(r, "widget") {
+                alloc fn := r.widget
+                append(widgets, fn(e))
+            } elif (r.text ?? "") != "" {
+                alloc p := card.text_row(self.wb, e)
+                p.set(r.text)
+                if p.empty() { continue }
+                p.on_link.on(proc(href) { return self.follow(href) })
+                append(widgets, p)
+            }
+            alloc range := r.range ?? none
+            if range != none and range[0] <= self.at[0] and range[2] >= self.at[0] {
+                if range[0] == self.at[0] and range[1] < col { col := range[1] }
+                if about == none or smaller(about, range) { about := range }
+            }
+        }
+        if loading and length(widgets) == 0 {
+            alloc wait := card.text_row(self.wb, e)
+            wait.set([{plain: "Loading..."}])
+            append(widgets, wait)
+        }
+        if length(widgets) == 0 {
+            if self.open == 0 and self.by_key {
+                self.hide()
+            }
+            return none
+        }
+        if about != none and (self.by_key or inside(self.at, about)) { self.range := about }
+        self.card.set(widgets, links)
+        alloc focus := self.focus_it
+        if self.glyph { self.card.show_at([self.at[0], 0], {level: true, beside: e.x + e.box.text}) } else {
+            self.card.show_at([self.at[0], col], {above: self.options("above")})
+            if about != none { e.decorate("hover", [{range: about, style: {background: "editor.hoverHighlightBackground"}}]) }
+        }
+        e.context.editorHoverVisible := true
+        if focus {
+            self.focus_it := false
+            self.wb.focus_on(self.card)
+        }
+        return none
+    }
+    alloc focus_it := false
+    # A row for a problem: the message, who says it, and where else to look.
+    proc problem(m: Dict) {
+        alloc p := card.text_row(self.wb, self.e)
+        alloc soft := markup.MONO | markup.SOFT
+        alloc spans := [[m.text, markup.MONO, ""]]
+        alloc places := []
+        if m.source != "" or m.code != "" {
+            append(spans, [" ", 0, ""])
+            if m.code == "" { append(spans, [m.source, soft, ""]) } elif m.link == "" { append(spans, [m.source == "" ? m.code : f"{m.source}({m.code})", soft, ""]) } else {
+                append(spans, [m.source + "(", soft, ""])
+                append(spans, [m.code, markup.MONO, m.link])
+                append(spans, [")", soft, ""])
+            }
+        }
+        for r in m.related {
+            append(places, r)
+            append(spans, ["\n", 0, ""])
+            append(spans, [f"{name_of(r.uri)}({r.range[0] + 1}, {r.range[1] + 1}): ", markup.MONO, f"place:{length(places) - 1}"])
+            append(spans, [r.text, markup.MONO, ""])
+        }
+        p.set([{spans: spans}])
+        p.on_link.on(proc(href) {
+            if href[:6] == "place:" {
+                alloc r2 := places[int(href[6:])]
+                self.hide()
+                return self.wb.editors.open(r2.uri, {selection: [r2.range[0], r2.range[1], r2.range[0], r2.range[1]], focus: true})
+            }
+            return self.follow(href)
+        })
+        return p
+    }
+    proc follow(href: String) {
+        self.hide()
+        return self.wb.commands.run("vscode.open", [href])
+    }
+    proc actions_of(m: Dict, range: [Int]): List {
+        alloc wb := self.wb
+        alloc e := self.e
+        alloc out := []
+        if wb.commands.has("editor.action.marker.next") and has_key(e, "trouble") {
+            append(out, {title: "View Problem", key: wb.keys.label("editor.action.marker.next"), run: proc() {
+                self.hide()
+                e.trouble.show(m, range)
+                return wb.focus_on(e)
+            }})
+        }
+        if not wb.languages.has("actions", e.model) or not e.writes() { return out }
+        alloc known := m.repairs ?? none
+        if known == none or known.version != e.model.version {
+            m.repairs := {version: e.model.version, list: none}
+            alloc no := self.no
+            alloc version := e.model.version
+            actions.ask(wb, e.model, {range: range, only: "quickfix", problems: [m], auto: true}, proc(all) {
+                alloc list := [a for a in all if actions.can(a)]
+                m.repairs := {version: version, list: list}
+                if self.no == no and self.card.open { self.card.set_actions(self.actions_of(m, range)) }
+            })
+            known := m.repairs
+        }
+        if known.list == none { append(out, {title: "Checking for quick fixes..."}) } elif length(known.list) == 0 { append(out, {title: "No quick fixes available"}) } else {
+            append(out, {title: "Quick Fix...", key: wb.keys.label("editor.action.quickFix"), run: proc() {
+                alloc list := m.repairs.list
+                self.hide()
+                wb.focus_on(e)
+                return wb.commands.run("_editor.showActions", {actions: list, at: [range[0], range[1]], editor: e})
+            }})
+        }
+        return out
+    }
+
+    # --- the keyboard ---
+
+    # how: {focus: at once}
+    proc show(p: [Int], how: Dict) {
+        self.hide()
+        self.at := p
+        self.glyph := false
+        self.ripe := true
+        self.focus_it := how.focus ?? false
+        self.ask(p, true)
+        self.range := none
+        self.render(false)
+        if self.open > 0 {
+            alloc no := self.no
+            self.timer := self.wb.win.after(300, proc() {
+                self.timer := 0
+                if self.no == no and self.open > 0 and not self.card.open { self.render(true) }
+            })
+        }
+        return none
+    }
+}
+proc inside(p: [Int], r: [Int]): Bool { return not models.before(p, [r[0], r[1]]) and (models.before(p, [r[2], r[3]]) or r[0] == r[2] and r[1] == r[3] and p == [r[0], r[1]]) }
+proc smaller(a, b): Bool { return b[2] - b[0] < a[2] - a[0] or b[2] - b[0] == a[2] - a[0] and b[3] - b[1] < a[3] - a[1] }
+proc name_of(uri: String): String {
+    alloc at := length(uri)
+    loop at > 0 and uri[at - 1] != "/" { at -= 1 }
+    return uri[at:]
+}
+
+proc start(wb) {
+    wb.on_editor.on(proc(e) { e.hover := Hover(wb, e) })
+    proc add(id, title, when, fn) {
+        wb.commands.add(id, {title: title, when: when, run: proc(args) {
+            alloc e := wb.editor()
+            return e == none or not has_key(e, "hover") or e.model == none ? none : fn(e.hover, e, args)
+        }})
+    }
+    add("editor.action.showHover", "Show or Focus Hover", "", proc(h, e, args) {
+        alloc focus := type_of(args) == 6 ? args.focus ?? "focusIfVisible" : "focusIfVisible"
+        if h.card.open and (focus == "focusIfVisible" or focus == true) { return wb.focus_on(h.card) }
+        return h.show(e.caret(), {focus: focus == "autoFocusImmediately" or focus == true})
+    })
+    add("editor.action.hideHover", "", "", proc(h, e, args) { return h.hide() })
+    wb.keys.add("escape", "editor.action.hideHover", "editorHoverVisible && !editorHoverFocused && editorTextFocus", none)
+    proc roll(id, title, fn) { return add(id, title, "", proc(h, e, args) { return h.card.open ? fn(h.card.roll, e.row_h()) : none }) }
+    roll("editor.action.scrollUpHover", "Scroll Up Hover", proc(r, line) { return r.roll_to(r.top - line) })
+    roll("editor.action.scrollDownHover", "Scroll Down Hover", proc(r, line) { return r.roll_to(r.top + line) })
+    roll("editor.action.pageUpHover", "Page Up Hover", proc(r, line) { return r.roll_to(r.top - r.h) })
+    roll("editor.action.pageDownHover", "Page Down Hover", proc(r, line) { return r.roll_to(r.top + r.h) })
+    roll("editor.action.goToTopHover", "Go to Top Hover", proc(r, line) { return r.roll_to(0) })
+    roll("editor.action.goToBottomHover", "Go to Bottom Hover", proc(r, line) { return r.roll_to(r.full_h()) })
+    return none
+}
