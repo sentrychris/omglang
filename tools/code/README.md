@@ -40,6 +40,18 @@ From a terminal a file opens in the window that has its folder, or in the last o
 | `omg-code --install-extension NAME` | also `--uninstall-extension`, `--list-extensions`, `--update-extensions`: no window is needed |
 | `omg-code --user-data-dir FOLDER` | other settings and another memory; such windows know nothing of the usual ones |
 
+## Finding things
+
+`Ctrl+P` opens files by a few letters of their path; `main:120` goes to a line of it, `:120` to one of the open file. With `%` before
+it the text of all files is searched, and `?` shows what else can stand there.
+
+`Ctrl+Shift+F` searches all files of the folder, `Ctrl+Shift+H` replaces in them. It finds what VS Code finds, and reads `.gitignore`,
+`.ignore`, `files.exclude` and `search.exclude` as it does; no ripgrep is needed.
+
+- `F4` and `Shift+F4` go from match to match, `Delete` in the list takes one out, so that it is not replaced.
+- What is replaced is saved at once. `Ctrl+Z` takes it back, in all files if you like.
+- A match whose line is another one since the search is left alone, and so is a file that is not quite UTF-8.
+
 ## The terminal
 
 `` Ctrl+` `` opens and closes it, `` Ctrl+Shift+` `` makes another one, `Ctrl+Shift+5` splits it. The arrow beside `+` has the shells

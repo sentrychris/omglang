@@ -1,0 +1,887 @@
+;;;omg
+
+# tools/code/search/view.omg
+#
+# The view "Search": what is looked for with its switches, what comes in its
+# place, in which files, and below it what was found as a tree.
+#
+# The search itself is done by client.omg in other processes. Here is what a
+# view needs besides: it begins while one types, shows what is found as it
+# comes, follows the changes in open files, marks the matches in the editors,
+# goes from one to the next, and replaces them (replace.omg). Its commands and
+# menus are in view_commands.omg.
+
+import "std/path" as path
+import "std/str" as str
+import "../../draw/canvas.omg" as canvas
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../editor/actions_words.omg" as editor_words
+import "../files/labels.omg" as labels
+import "../git/diffpage.omg" as diffpage
+import "../work/look.omg" as look
+import "../work/prose.omg" as prose
+import "../work/tool.omg" as tool
+import "../work/tree.omg" as tree
+import "client.omg" as client
+import "fields.omg" as fields
+import "query.omg" as query
+import "replace.omg" as replace
+import "results.omg" as results
+import "rows.omg" as rows
+import "scan.omg" as scan
+
+alloc CONTAINER := "workbench.view.search"
+
+alloc FOLLOW := 250                    # ms after an edit until the matches of its file are looked for again
+alloc KEEPS := 150                     # ms that the results of the last search stay while a new one has found nothing yet
+alloc PIECE := 8                       # ms in a row that rows are made: keys that are typed in the meantime do not wait longer
+alloc AT_ONCE := 50                    # so many files that changed on the disk are looked at again; for more all is searched again
+
+# "1 result in 1 file"
+proc counted(n: Int, files: Int): String { return f"{n} result{n == 1 ? "" : "s"} in {files} file{files == 1 ? "" : "s"}" }
+proc across(n: Int, files: Int): String { return f"{n} occurrence{n == 1 ? "" : "s"} across {files} file{files == 1 ? "" : "s"}" }
+# A text of the user within a Prose, where some signs mean something.
+proc plain(t: String): String { return list_join([c in "\\`*_[]()#$" ? "\\" + c : (c == "\n" ? "↵" : c) for c in t], "") }
+proc escaped(t: String): String { return list_join([c in "\\{}*+?|^$.[]()" ? "\\" + c : c for c in t], "") }
+
+# A small button that says whether something is open.
+class Arrow extends tool.Tool {
+    proc states() { return [self.icon == "chevron-down" ? "expanded" : "collapsed"] }
+}
+
+class SearchView extends core.Widget {
+    alloc clips := true
+    alloc results := none              # what is shown
+    alloc coming := none               # what a search that runs has found, until it is shown
+    alloc asked := none                # the question that the results are for
+    alloc made := none                 # and what query.omg made of it
+    alloc asking := none               # both for the search that runs, until its results are shown
+    alloc ended := none                # what the search said at its end
+    alloc message := ""
+    alloc typing := 0                  # timers
+    alloc drawing := 0
+    alloc following := 0
+    alloc slow := 0
+    alloc stale := {}                  # uri -> true: files whose text has changed
+    alloc drawn_at := 0
+    alloc cost := 0                    # ms that the last drawing took
+    alloc in_input := true             # was the keyboard in a field the last time, or in the results?
+    alloc marked := {}                 # id of a model -> true: it has marks of ours
+    alloc replacing := none
+    alloc busy := false                # matches are being replaced
+    alloc previews := []               # the addresses of texts that were made to look at
+    alloc again := false               # files have changed while nobody could see the view
+
+    proc init(wb) {
+        super.init()
+        self.wb := wb
+        self.name := "Search"
+        self.context := {searchViewletFocus: true}
+        alloc past := wb.storage.of_folder.get("search.history", {})
+        self.past := {}
+        for k in ["search", "replace", "include", "exclude"] {
+            self.past[k] := fields.Past(past[k] ?? [], proc(list) {
+                past[k] := list
+                wb.storage.of_folder.set("search.history", past)
+            })
+        }
+        alloc kept := wb.storage.of_folder.get("search.view", {})
+        proc typed() { return self.typed() }
+        proc enter() { return self.run({}) }
+        self.query := fields.Words("Search", {rows: 6, past: self.past["search"], hint: "Search", start: kept.text ?? "", on_change: typed, on_enter: enter, context: {searchInputBoxFocus: true}})
+        proc switch_to(on) { return self.run({}) }
+        self.same_case := self.query.add_switch({icon: "case-sensitive", tip: self.tip("Match Case", "toggleSearchCaseSensitive"), on: kept.same_case ?? false, fn: switch_to})
+        self.word := self.query.add_switch({icon: "whole-word", tip: self.tip("Match Whole Word", "toggleSearchWholeWord"), on: kept.word ?? false, fn: switch_to})
+        self.regex := self.query.add_switch({icon: "regex", tip: self.tip("Use Regular Expression", "toggleSearchRegex"), on: kept.regex ?? false, fn: switch_to})
+        self.with := fields.Words("Replace", {rows: 6, past: self.past["replace"], hint: "Replace", start: kept.with ?? "", on_change: proc() { self.with_changed() }, on_enter: enter,
+            context: {replaceInputBoxFocus: true}})
+        self.keep_case := self.with.add_switch({icon: "preserve-case", tip: self.tip("Preserve Case", "toggleSearchPreserveCase"), on: kept.keep_case ?? false, fn: proc(on) { self.with_changed() }})
+        self.all := tool.Tool({icon: "replace-all", tip: self.tip("Replace All", "search.action.replaceAll"), run: proc() { self.replace_all() }})
+        self.arrow := Arrow({icon: "chevron-right", tip: "Toggle Replace", run: proc() { self.show_replace(not self.with.shown) }})
+        self.more := tool.Tool({icon: "ellipsis", tip: self.tip("Toggle Search Details", "workbench.action.search.toggleQueryDetails"), run: proc() { self.show_details(not self.includes.shown, true) }})
+        self.includes := fields.Words("files to include", {past: self.past["include"], hint: "e.g. *.ts, src/**/include", start: kept.includes ?? "", on_change: typed, on_enter: enter,
+            context: {patternIncludesInputBoxFocus: true}})
+        self.only_open := self.includes.add_switch({icon: "book", tip: "Search only in Open Editors", on: kept.only_open ?? false, fn: switch_to})
+        self.excludes := fields.Words("files to exclude", {past: self.past["exclude"], hint: "e.g. *.ts, src/**/exclude", start: kept.excludes ?? "", on_change: typed, on_enter: enter,
+            context: {patternExcludesInputBoxFocus: true}})
+        self.use_excludes := self.excludes.add_switch({icon: "exclude", tip: "Use Exclude Settings and Ignore Files", on: kept.use_excludes ?? true, fn: switch_to})
+        self.words := prose.Prose("", {on_link: proc(href) { self.follow_link(href) }})
+        self.progress := core.set(tool.Progress(), {delay: 300})
+        self.as_tree := kept.as_tree ?? (wb.settings.get("search.defaultViewMode") == "tree")
+        self.rows := rows.Rows(wb, {actions: proc(sort) { return self.buttons(sort) }})
+        self.tree := tree.Tree("Search Results")
+        self.tree.services := wb
+        self.tree.menu_id := "search/context"
+        self.tree.dress := proc(item) { return self.dress(item) }
+        self.tree.args_of := proc(item, items) { return {item: item, items: items} }
+        self.tree.on_open.on(proc(e) { self.open_row(e.item, e) })
+        self.tree.on_focus.on(proc(item) { self.tell_row(item) })
+        self.tree.on_fold.on(proc(e) { self.tell() })
+        for k2 in [self.query, self.with, self.all, self.arrow, self.more, self.includes, self.excludes, self.words, self.tree, self.progress] { self.add(k2) }
+        self.show_replace_now(kept.replace ?? false)
+        alloc details := kept.details ?? false
+        self.includes.show(details)
+        self.excludes.show(details)
+        self.client := client.Client(wb.win)
+
+        wb.files.on_open.on(proc(m) { self.watch(m) })
+        for m in wb.files.all() { self.watch(m) }
+        wb.files.on_disk.on(proc(e) { self.disk_changed(e) })
+        wb.on_folders.on(proc(e) { if self.asked != none or self.coming != none { self.run({keep: true}) } })
+        wb.decorations.on_change.on(proc(e) { if self.is_seen() { self.tree.damage() } })
+        wb.views.on_change.on(proc(e) { self.seen_or_not() })
+        wb.settings.on_change.on(proc(e) { self.settings_changed(e) })
+        wb.on_quit.on(proc(e) { self.write_down() })
+        self.tell()
+        if length(wb.folders) == 0 { self.say("") }
+    }
+    proc tip(words: String, id: String): String { return self.wb.keys.with_label(words, id) }
+
+    # --- its place ---
+
+    proc wide() { return [theme.px(120), theme.px(300)] }
+    proc tall(w) { return [theme.px(100), theme.px(400)] }
+    proc arrange() {
+        alloc left := self.x + theme.px(20)
+        alloc w := self.w - theme.px(20 + 12)
+        alloc y := self.y + theme.px(4)
+        alloc h := self.query.heights(w)[1]
+        self.progress.put(self.x, self.y, self.w, theme.px(2))
+        self.query.put(left, y, w, h)
+        alloc top := y
+        y += h
+        if self.with.shown {
+            y += theme.px(6)
+            alloc w2 := w - theme.px(26)
+            alloc h2 := self.with.heights(w2)[1]
+            self.with.put(left, y, w2, h2)
+            self.all.put(left + w2 + theme.px(4), y + theme.px(2), theme.px(22), theme.px(22))
+            y += h2
+        }
+        self.arrow.put(self.x + theme.px(1), top, theme.px(18), y - top)
+        y += theme.px(4)
+        self.heads := []
+        self.more.put(left + w - theme.px(22), y, theme.px(22), theme.px(18))
+        if self.includes.shown {
+            for [field, title] in [[self.includes, "files to include"], [self.excludes, "files to exclude"]] {
+                append(self.heads, [title, left, y, w - theme.px(26)])
+                y += theme.px(20)
+                field.put(left, y, w, field.heights(w)[1])
+                y += field.h + theme.px(4)
+            }
+        } else { y += theme.px(18) }
+        if self.words.shown {
+            y += theme.px(2)
+            alloc h3 := self.words.heights(w)[1]
+            self.words.put(left, y, w, h3)
+            y += h3 + theme.px(6)
+        }
+        self.tree.put(self.x, y, self.w, core.most_of(0, self.y + self.h - y))
+        return none
+    }
+    alloc heads := []
+    proc paint() {
+        canvas.fill(self.x, self.y, self.w, self.h, look.c["sideBar.background"])
+        for [title, x, y, w] in self.heads { core.text_in(utf8.cps(title), "small", x, y, w, theme.px(18), "start", look.c["foreground"]) }
+        return none
+    }
+    proc paint_after() {
+        for f in [self.query, self.includes, self.excludes] { if f.shown { f.paint_says() } }
+        return none
+    }
+    # Who gives the keyboard to the view gives it to the field, or to the results when it was there the last time.
+    proc first_focus() {
+        if not self.in_input and self.results != none and not self.results.is_empty() { return self.tree }
+        if self.wb.settings.get("search.seedOnFocus") == true { self.seed(false, false) }
+        self.query.select_all()
+        return self.query
+    }
+    proc is_seen(): Bool { return self.win != none and self.wb.views.is_shown(CONTAINER) }
+
+    # --- the question ---
+
+    proc question(): Dict {
+        return {
+            text: self.query.text(), regex: self.regex.on, same_case: self.same_case.on, word: self.word.on, includes: self.includes.text(), excludes: self.excludes.text(),
+            use_excludes: self.use_excludes.on, only_open: self.only_open.on
+        }
+    }
+    # Put a question into the fields: only what is there is changed.
+    proc set_question(q: Dict) {
+        if has_key(q, "text") { self.query.put_text(q.text) }
+        if has_key(q, "includes") { self.includes.put_text(q.includes) }
+        if has_key(q, "excludes") { self.excludes.put_text(q.excludes) }
+        for [name, t] in [["regex", self.regex], ["same_case", self.same_case], ["word", self.word], ["use_excludes", self.use_excludes], ["only_open", self.only_open]] { if has_key(q, name) { t.turn_on(q[name]) } }
+        return self.tell()
+    }
+    proc write_down() {
+        self.wb.storage.of_folder.set("search.view", {
+            text: self.query.text(), "with": self.with.text(), regex: self.regex.on, same_case: self.same_case.on, word: self.word.on, keep_case: self.keep_case.on,
+            includes: self.includes.text(), excludes: self.excludes.text(), use_excludes: self.use_excludes.on, only_open: self.only_open.on,
+            replace: self.with.shown, details: self.includes.shown, as_tree: self.as_tree
+        })
+        return none
+    }
+    # What is selected in the editor becomes the question. word: the word at the caret when nothing is selected, if a setting says so.
+    proc seed(word: Bool, search: Bool): Bool {
+        if self.wb.settings.get("editor.find.seedSearchStringFromSelection") == "never" { return false }
+        alloc e := self.wb.editor()
+        if e == none or e.model == none { return false }
+        alloc r := e.selections[0]
+        r := before(r[2:], r[:2]) ? [*r[2:], *r[:2]] : r
+        alloc t := e.model.text_in(r)
+        if t == "" and word and self.wb.settings.get("search.seedWithNearestWord") == true {
+            alloc w := editor_words.word_at(e, r[:2])
+            if w != none { t := e.model.text_in([r[0], w[0], r[0], w[1]]) }
+        }
+        if t == "" { return false }
+        if self.regex.on { t := escaped(t) }
+        if t == self.query.text() { return true }
+        self.query.put_text(t)
+        if search { self.typed() } else { self.tell() }
+        return true
+    }
+
+    proc typed() {
+        self.tell()
+        if self.query.text() == "" { return self.clear_results() }
+        if self.wb.settings.get("search.searchOnType") == false { return none }
+        if self.typing != 0 { self.wb.win.cancel(self.typing) }
+        self.typing := self.wb.win.after(self.wb.settings.get("search.searchOnTypeDebouncePeriod") ?? 300, proc() {
+            self.typing := 0
+            self.run({typed: true})
+        })
+        return none
+    }
+
+    # --- searching ---
+
+    # how: {typed: it was not asked for, only something was typed, keep: the row that is chosen stays}
+    proc run(how: Dict) {
+        alloc wb := self.wb
+        if self.typing != 0 { wb.win.cancel(self.typing) }
+        self.typing := 0
+        self.tell()
+        alloc q := self.question()
+        if q.text == "" { return self.clear_results() }
+        alloc made := query.make(q, wb.search.how(none))
+        if made.wrong != "" {
+            self.say(plain(made.wrong))
+            return none
+        }
+        # a pattern that cannot be read is told beside it, and what was found stays
+        try { scan.Scanner({pattern: made.pattern.pattern, fixed: made.pattern.fixed, any_case: made.pattern.any_case, lines: made.pattern.lines}) } except e {
+            self.query.say("error", "Invalid regular expression: " + str.replace_all(e[str_find(e, ": ") + 2:], "\n", " "))
+            return none
+        }
+        self.query.say("", "")
+        if not (how.typed ?? false) { self.remember() }
+        self.asking := [q, made]
+        self.ended := none
+        self.again := false
+        self.stale := {}
+        alloc folders := [{path: f.folder, name: f.name ?? path.basename(f.folder)} for f in made.folders]
+        # a folder can be searched twice, and each file belongs to a folder of the workspace when there is one
+        alloc roots := wb.search.folders()
+        alloc number := []
+        for f in folders {
+            alloc at := -1
+            for i, r in roots { if (f.path == r.path or f.path[:length(r.path) + 1] == r.path + "/" or r.path == "/") and (at < 0 or length(r.path) > length(roots[at].path)) { at := i } }
+            append(number, at)
+        }
+        alloc [texts, loose] := wb.search.texts(made.folders)
+        # with an "include" only files of the folders count, and with "open editors" what is not saved counts too
+        if q.includes != "" { loose := [] }
+        alloc order := {folders: made.folders, texts: texts, loose: loose, workers: wb.settings.get("search.ripgrep.maxThreads") ?? 0}
+        alloc most := wb.settings.get("search.maxResults")
+        if most != none { order.most := most }
+        self.coming := results.Results(roots, wb.settings.get("search.sortOrder") ?? "default")
+        alloc coming := self.coming
+        self.set_state("1")
+        self.progress.set_busy(true)
+        if self.slow != 0 { wb.win.cancel(self.slow) }
+        self.slow := wb.win.after(2000, proc() {
+            self.slow := 0
+            self.set_state("2")
+        })
+        if not (how.keep ?? false) { self.tree.set_at(-1) }
+        alloc since := clock_ms()
+        wb.win.after(KEEPS, proc() { if self.coming == coming { self.take_over() } })
+        self.client.search(order, proc(files) {
+            for [n, p, count, list, around] in files {
+                alloc folder := n < 0 ? -1 : number[n]
+                coming.add(n < 0 ? p : wb.search.path_of(made.folders, n, p), folder, count, list, around)
+            }
+            if clock_ms() - since >= KEEPS or self.results == none or self.results.is_empty() { self.take_over() }
+            self.draw_soon()
+        }, proc(end) {
+            self.take_over()
+            self.over(end)
+        })
+        return none
+    }
+    # What the search that runs has found takes the place of what was there.
+    proc take_over() {
+        if self.coming == none { return none }
+        self.results := self.coming
+        self.asked := self.asking[0]
+        self.made := self.asking[1]
+        self.coming := none
+        return self.draw_soon()
+    }
+    proc over(end: Dict) {
+        self.ended := end
+        self.set_state("0")
+        self.progress.set_busy(false)
+        if self.slow != 0 { self.wb.win.cancel(self.slow) }
+        self.slow := 0
+        if end.wrong != "" {
+            self.results := none
+            self.query.say("error", end.wrong)
+        }
+        self.rows.until := clock_ms() + PIECE
+        self.draw()
+        # one file alone is open, whatever the settings say
+        if self.results != none and self.results.file_count() == 1 and self.wb.settings.get("search.collapseResults") != "alwaysCollapse" {
+            for f in self.tree.flat { if f.item.sort == "file" {
+                self.tree.fold(f.item, true)
+                break
+            } }
+        }
+        return none
+    }
+    proc cancel() {
+        if not self.client.is_busy() { return none }
+        self.client.stop()
+        self.take_over()
+        return self.over({limit: false, wrong: "", files: 0, bytes: 0, ms: 0, stopped: true})
+    }
+    proc remember() {
+        for [k, f] in [["search", self.query], ["replace", self.with], ["include", self.includes], ["exclude", self.excludes]] { if f.shown { self.past[k].add(f.text()) } }
+        return none
+    }
+    proc clear_results() {
+        if self.typing != 0 { self.wb.win.cancel(self.typing) }
+        self.typing := 0
+        self.client.stop()
+        self.set_state("0")
+        self.progress.set_busy(false)
+        self.query.say("", "")
+        self.results := none
+        self.coming := none
+        self.asked := none
+        self.ended := none
+        self.draw_now()
+        return none
+    }
+    # The command: the fields too.
+    proc clear_all() {
+        self.remember()
+        for f in [self.query, self.with, self.includes, self.excludes] { f.put_text("") }
+        self.clear_results()
+        return self.wb.win.set_focus(self.query)
+    }
+    proc set_state(s: String) { return self.wb.context.set("searchState", s) }
+
+    # --- showing it ---
+
+    proc draw_soon() {
+        if self.drawing != 0 { return none }
+        # not more often than it can be drawn: a search with many results stays quick
+        alloc wait := self.rows.missing ? 2 : util.most(0, util.most(80, self.cost * 4) - (clock_ms() - self.drawn_at))
+        self.drawing := self.wb.win.after(wait, proc() {
+            self.drawing := 0
+            self.rows.until := clock_ms() + PIECE
+            self.draw()
+        })
+        return none
+    }
+    proc draw_now() {
+        self.rows.until := 0
+        return self.draw()
+    }
+    proc draw() {
+        if self.drawing != 0 { self.wb.win.cancel(self.drawing) }
+        self.drawing := 0
+        alloc from := clock_ms()
+        alloc r := self.rows
+        r.as_tree := self.as_tree
+        r.numbers := self.wb.settings.get("search.showLineNumbers") == true
+        r.open := self.wb.settings.get("search.collapseResults") ?? "alwaysExpand"
+        self.replacing := self.is_replacing() and self.asked != none ? replace.Replacing(self.asked, self.with.text(), self.keep_case.on) : none
+        r.replaced := self.replacing == none or self.with.text() == "" ? none : proc(m) { return self.replacing.text_for(m) }
+        r.missing := false
+        self.tree.set_items(self.results == none ? [] : r.items(self.results))
+        r.until := 0
+        self.say_results()
+        self.mark_editors()
+        self.tell()
+        self.drawn_at := clock_ms()
+        self.cost := self.drawn_at - from
+        return r.missing ? self.draw_soon() : none
+    }
+    # A line of words above the results, with links in it.
+    proc say(text: String) {
+        if text == "" and length(self.wb.folders) == 0 { text := "You have not opened or specified a folder. Only open files are currently searched - [Open Folder](command:workbench.action.files.openFolder)" }
+        self.words.show(text != "")
+        if text != self.words.text { self.words.set_text(text) }
+        return none
+    }
+    proc say_results() {
+        alloc r := self.results
+        alloc q := self.asked
+        if q == none { return self.say("") }
+        if r == none or r.is_empty() {
+            if self.ended == none { return self.say(self.coming == none ? "" : self.words.text) }
+            if self.ended.wrong != "" { return self.say("") }
+            if self.ended.stopped ?? false { return self.say("Search was canceled before any results could be found - [Search again](again:)") }
+            alloc place := ""
+            if q.includes != "" { place += (q.only_open ? " in open editors matching '" : " in '") + plain(q.includes) + "'" } elif q.only_open { place := " in open editors" }
+            if q.excludes != "" { place += " excluding '" + plain(q.excludes) + "'" }
+            if q.includes == "" and q.excludes == "" {
+                return self.say(f"No results found{place}. Review your configured exclusions and check your gitignore files - " + (q.only_open ? "[Search again in all files](everywhere:)" : "[Open Settings](settings:)"))
+            }
+            return self.say(f"No results found{place} - [Search again in all files](everywhere:)")
+        }
+        alloc text := counted(r.count, r.file_count())
+        if not q.use_excludes { text += " - exclude settings and ignore files are disabled ([enable](enable:))" } elif q.only_open { text += " - searching only in open files ([disable](anywhere:))" }
+        text += " - [Open in editor](command:search.action.openInEditor)"
+        if self.ended != none and self.ended.limit { text += "\n$(warning) The result set only contains a subset of all matches. Be more specific in your search to narrow down the results." }
+        if length(self.wb.folders) == 0 { text += "\nYou have not opened or specified a folder. Only open files are currently searched - [Open Folder](command:workbench.action.files.openFolder)" }
+        return self.say(text)
+    }
+    proc follow_link(href: String) {
+        if href[:8] == "command:" { return self.wb.commands.run(href[8:], none) }
+        match href {
+            case "again:" { }
+            case "settings:" { return self.wb.commands.run("workbench.action.openSettings", "files.exclude") }
+            case "everywhere:" { self.set_question({includes: "", excludes: "", only_open: false}) }
+            case "enable:" { self.set_question({use_excludes: true}) }
+            case "anywhere:" { self.set_question({only_open: false}) }
+        }
+        return self.run({})
+    }
+    # Names have the colours of Git and of problems, as settings say.
+    proc dress(item: Dict): Dict? {
+        if item.sort == "match" { return none }
+        alloc p := (item.path ?? "")
+        alloc out := {}
+        alloc d := p == "" ? none : (item.sort == "file" ? self.wb.decorations.of(p) : self.wb.decorations.of_folder(p))
+        if d != none {
+            if self.colors and d.color != none { out.color := d.color }
+            if self.badges and item.sort == "file" { out.badge := d.badge }
+            if d.tip != "" { out.tip := (item.tip ?? "") + " • " + d.tip }
+        }
+        return out
+    }
+    alloc colors := true
+    alloc badges := true
+    proc settings_changed(e) {
+        alloc s := self.wb.settings
+        self.colors := s.get("search.decorations.colors") != false
+        self.badges := s.get("search.decorations.badges") != false
+        if self.results != none and (s.get("search.sortOrder") ?? "default") != self.results.way { self.results.sort_by(s.get("search.sortOrder") ?? "default") }
+        if self.results != none { self.draw_soon() }
+        return none
+    }
+
+    # --- conditions for keys and menus ---
+
+    proc tell() {
+        alloc c := self.wb.context
+        alloc has := self.results != none and not self.results.is_empty()
+        c.set("hasSearchResult", has)
+        c.set("inTreeView", self.as_tree)
+        c.set("replaceActive", self.is_replacing())
+        c.set("viewHasSearchPattern", self.query.text() != "")
+        c.set("viewHasReplacePattern", self.with.text() != "")
+        c.set("viewHasFilePattern", self.includes.text() != "" or self.excludes.text() != "")
+        alloc open := false
+        if has { for f in self.tree.flat { if f.depth == 0 and self.tree.has_kids(f.item) and self.tree.is_open(f.item) {
+            open := true
+            break
+        } } }
+        c.set("viewHasSomeCollapsibleResult", open)
+        self.all.enable(has and self.is_replacing())
+        return none
+    }
+    # The row that has the keyboard.
+    proc tell_row(item) {
+        self.in_input := false
+        alloc c := self.tree.context
+        alloc sort := item == none ? "" : item.sort ?? ""
+        c["matchFocus"] := sort == "match"
+        c["fileMatchFocus"] := sort == "file"
+        c["folderMatchFocus"] := sort == "folder" or sort == "root"
+        c["folderMatchWithResourceFocus"] := c["folderMatchFocus"] and (item.path ?? "") != ""
+        c["fileMatchOrMatchFocus"] := sort == "file" or sort == "match"
+        c["fileMatchOrFolderMatchFocus"] := sort != "match" and sort != ""
+        c["fileMatchOrFolderMatchWithResourceFocus"] := sort == "file" or c["folderMatchWithResourceFocus"]
+        c["firstMatchFocus"] := sort != "" and self.tree.at == 0
+        c["isEditableItem"] := sort != "" and self.can_change(item)
+        self.mark_editors()
+        return none
+    }
+    proc can_change(item): Bool {
+        if item.sort != "file" and item.sort != "match" { return true }
+        alloc m := self.wb.files.get(item.file.uri)
+        return m == none or not m.readonly
+    }
+    # The buttons of rows.
+    proc buttons(sort: String): [Dict] {
+        alloc out := []
+        if self.is_replacing() { append(out, {icon: sort == "match" ? "replace" : "replace-all", tip: sort == "match" ? self.tip("Replace", "search.action.replace") : self.tip("Replace All", sort == "file" ? "search.action.replaceAllInFile" : "search.action.replaceAllInFolder"), run: proc(item) { self.replace_items([item]) }}) }
+        append(out, {icon: "close", tip: self.tip("Dismiss", "search.action.remove"), run: proc(item) { self.dismiss([item]) }})
+        return out
+    }
+
+    # --- the fields that come and go ---
+
+    proc is_replacing(): Bool { return self.with.shown }
+    proc show_replace_now(yes: Bool) {
+        self.with.show(yes)
+        self.all.show(yes)
+        self.arrow.icon := yes ? "chevron-down" : "chevron-right"
+        return self.changed()
+    }
+    proc show_replace(yes: Bool) {
+        if yes == self.with.shown { return none }
+        alloc had := self.with.focused()
+        self.show_replace_now(yes)
+        if had { self.wb.win.set_focus(self.query) }
+        self.draw_now()
+        return none
+    }
+    proc with_changed() {
+        self.tell()
+        if not self.is_replacing() { return none }
+        return self.draw_soon()
+    }
+    proc show_details(yes: Bool, focus: Bool) {
+        alloc had := self.includes.focused() or self.excludes.focused()
+        self.includes.show(yes)
+        self.excludes.show(yes)
+        self.changed()
+        if focus { self.wb.win.set_focus(yes ? self.includes : self.query) } elif had and not yes { self.wb.win.set_focus(self.query) }
+        return none
+    }
+    # The fields from above, as Ctrl+Down goes through them; the results come after the last one.
+    proc go_field(by: Int) {
+        alloc list := [f for f in [self.query, self.with, self.includes, self.excludes] if f.shown]
+        alloc at := -1
+        for i, f in list { if f.focused() { at := i } }
+        if at < 0 {
+            if by < 0 and self.tree.focused() { return self.focus_field(list[-1]) }
+            return none
+        }
+        if at + by >= length(list) { return self.focus_results() }
+        if at + by >= 0 { return self.focus_field(list[at + by]) }
+        return none
+    }
+    proc focus_field(f) {
+        self.wb.win.set_focus(f)
+        f.select_all()
+        return none
+    }
+    proc focus_results() {
+        if length(self.tree.flat) == 0 { return none }
+        self.wb.win.set_focus(self.tree)
+        if self.tree.at < 0 { self.tree.set_at(0) }
+        return none
+    }
+    proc switched_to_tree(yes: Bool) {
+        self.as_tree := yes
+        return self.draw_now()
+    }
+
+    # --- opening ---
+
+    # how: {preview, focus, side}
+    proc open_row(item: Dict, how: Dict) {
+        if item.sort != "match" { return none }
+        alloc r := item.hit.range
+        alloc rest := {preview: how.preview ?? true, focus: how.focus ?? false, side: how.side ?? false, selection: r}
+        if self.replacing != none and self.wb.settings.get("search.useReplacePreview") != false and item.file.is_file { return self.preview(item, rest) }
+        self.wb.editors.open(item.file.uri, rest)
+        return self.mark_editors()
+    }
+    # The file and beside it what it will be.
+    proc preview(item: Dict, how: Dict) {
+        alloc f := item.file
+        alloc m := self.wb.files.get(f.uri)
+        alloc b := none
+        try { b := m != none ? m.bytes() : self.wb.files.read(f.path, "").bytes } except { return self.wb.editors.open(f.uri, how) }
+        alloc text := self.replacing.replaced(b, f.matches())
+        # the texts of those that nobody looks at any more are not kept
+        alloc open := {}
+        for p in self.wb.editors.pages() { if p.kind == "diff" { open[diffpage.sides(p.uri).right] := true } }
+        for uri in self.previews { if not has_key(open, uri) { dict_delete(diffpage.texts, uri) } }
+        self.previews := [uri for uri in self.previews if has_key(open, uri)]
+        alloc right := diffpage.shown(self.wb, f.name, text, self.wb.languages.language_of(f.path, ""))
+        append(self.previews, right)
+        return self.wb.commands.run("vscode.diff", [f.uri, right, f"{f.name} ↔ {f.name} (Replace Preview)", how])
+    }
+    # The next match or the one before, around the ends, and open it.
+    proc go(by: Int) {
+        alloc t := self.tree
+        if length(t.flat) == 0 { return none }
+        self.look_again_now()
+        if self.rows.missing { self.draw_now() }
+        alloc i := t.at
+        alloc n := 0
+        if by > 0 {
+            i += 1
+            loop n < 1000000 {
+                n += 1
+                if i >= length(t.flat) { i := 0 }
+                if length(t.flat) == 0 { return none }
+                alloc it := t.flat[i].item
+                if it.sort == "match" { break }
+                if not t.is_open(it) { t.fold(it, true) }
+                i += 1
+            }
+        } else {
+            i := i < 0 ? length(t.flat) - 1 : i - 1
+            loop n < 1000000 {
+                n += 1
+                if length(t.flat) == 0 { return none }
+                if i < 0 { i := length(t.flat) - 1 }
+                alloc it2 := t.flat[i].item
+                if it2.sort == "match" { break }
+                if t.is_open(it2) { i -= 1 } else {
+                    t.fold(it2, true)
+                    i := t.end_of(i) - 1
+                }
+            }
+        }
+        t.set_at(i)
+        return self.open_row(t.flat[i].item, {preview: true, focus: true})
+    }
+
+    # --- matches in the editors ---
+
+    # Marks them in the texts that are open, the one of the row that is chosen in another colour.
+    proc mark_editors() {
+        alloc seen := self.results != none and self.is_seen()
+        alloc now := seen and self.tree.at >= 0 and self.tree.at < length(self.tree.flat) ? self.tree.flat[self.tree.at].item : none
+        for m in self.wb.files.all() {
+            alloc f := seen ? self.results.get(m.path == "" ? m.uri : m.path) : none
+            if f == none {
+                if has_key(self.marked, "" + m.id) {
+                    dict_delete(self.marked, "" + m.id)
+                    m.decorate("search", [])
+                }
+                continue
+            }
+            # not while the text has changed: the marks move by themselves, and new ones come soon
+            if has_key(self.stale, m.uri) { continue }
+            alloc here := now != none and now.sort == "match" and now.file == f ? now.hit.range : none
+            self.marked["" + m.id] := true
+            m.decorate("search", [{range: k.range, style: k.range == here ? "find current" : "find match"} for k in f.matches()])
+        }
+        return none
+    }
+    proc seen_or_not() {
+        alloc yes := self.is_seen()
+        self.wb.context.set("searchViewletVisible", yes)
+        if yes == self.was_seen { return none }
+        self.was_seen := yes
+        self.mark_editors()
+        if yes and self.again and self.asked != none { self.run({keep: true}) }
+        return none
+    }
+    alloc was_seen := false
+
+    # --- what changes in the meantime ---
+
+    proc watch(m) {
+        m.on_change.on(proc(e) {
+            alloc r := self.coming ?? self.results
+            if r == none or self.busy or r.get(m.path == "" ? m.uri : m.path) == none { return none }
+            self.stale[m.uri] := true
+            if self.following != 0 { self.wb.win.cancel(self.following) }
+            self.following := self.wb.win.after(FOLLOW, proc() { self.look_again_now() })
+            return none
+        })
+        # its marks
+        if self.results != none { self.draw_soon() }
+        return none
+    }
+    # The matches of the files whose texts have changed.
+    proc look_again_now() {
+        if self.following != 0 { self.wb.win.cancel(self.following) }
+        self.following := 0
+        alloc list := dict_keys(self.stale)
+        self.stale := {}
+        if length(list) == 0 or self.results == none { return none }
+        for uri in list {
+            alloc m := self.wb.files.get(uri)
+            alloc f := self.results.get(m == none or m.path == "" ? uri : m.path)
+            if m != none and f != none { self.look_again(f, m.bytes()) }
+        }
+        return self.draw_now()
+    }
+    proc scanner() {
+        alloc p := self.made.pattern
+        return scan.Scanner({pattern: p.pattern, fixed: p.fixed, any_case: p.any_case, lines: p.lines, around: [0, 0]})
+    }
+    proc look_again(f, b: Bytes) {
+        alloc found := self.scanner().look(b)
+        if found.count == 0 { return self.results.remove(f) }
+        return self.results.add(f.path, f.folder, found.count, found.rows, found.around)
+    }
+    # Files on the disk have changed, through others or us: those that nobody has open are looked at again.
+    proc disk_changed(e) {
+        if self.results == none or self.busy { return none }
+        alloc some := false
+        for p in e.deleted ?? [] {
+            for k, f in {**self.results.files} {
+                if (k == p or k[:length(p) + 1] == p + "/") and self.wb.files.get(f.uri) == none {
+                    self.results.remove(f)
+                    some := true
+                }
+            }
+        }
+        alloc changed := [self.results.get(p) for p in e.changed ?? [] if self.results.get(p) != none]
+        changed := [f for f in changed if self.wb.files.get(f.uri) == none]
+        if length(changed) > AT_ONCE {
+            if self.is_seen() { return self.run({keep: true, typed: true}) }
+            self.again := true
+            return none
+        }
+        for f2 in changed {
+            try { self.look_again(f2, self.wb.files.read(f2.path, "").bytes) } except { self.results.remove(f2) }
+            some := true
+        }
+        return some ? self.draw_soon() : none
+    }
+
+    # --- taking away ---
+
+    # What rows stand for: [[file, matches], ...], each file once.
+    proc what(items: [Dict]): List {
+        alloc whole := {}
+        alloc some := {}
+        alloc out := []
+        for it in items { if it.sort != "match" { for f in it.files { whole[f.path] := f } } }
+        for it2 in items { if it2.sort == "match" and not has_key(whole, it2.path) {
+            if not has_key(some, it2.path) { some[it2.path] := [it2.file, []] }
+            append(some[it2.path][1], it2.hit)
+        } }
+        for _, f2 in whole { append(out, [f2, f2.matches()]) }
+        for _, s in some { append(out, s) }
+        return out
+    }
+    proc take_out(items: [Dict]) {
+        # the row that comes after them gets the keyboard
+        alloc t := self.tree
+        alloc gone := {}
+        for it in items { gone[it.id] := true }
+        alloc next := none
+        alloc i := t.at
+        if i >= 0 and has_key(gone, t.flat[i].item.id) {
+            alloc sort := t.flat[i].item.sort
+            i := t.end_of(i)
+            loop i < length(t.flat) and (has_key(gone, t.flat[i].item.id) or sort == "match" and t.flat[i].item.sort != "match") { i := t.flat[i].item.sort == "match" or has_key(gone, t.flat[i].item.id) ? t.end_of(i) : i + 1 }
+            if i < length(t.flat) { next := t.flat[i].item.id }
+        }
+        for [f, matches] in self.what(items) {
+            if length(matches) >= f.count { self.results.remove(f) } else { for m in matches { self.results.remove_match(f, m) } }
+        }
+        self.draw_now()
+        if next != none { t.pick(next) }
+        return none
+    }
+    proc dismiss(items: [Dict]) {
+        if self.results == none or length(items) == 0 { return none }
+        return self.take_out(items)
+    }
+
+    # --- replacing ---
+
+    # Without a question for one match and one file, as for what one can take back with a key.
+    proc replace_items(items: [Dict]) {
+        if self.results == none or self.busy or length(items) == 0 { return none }
+        self.look_again_now()
+        alloc list := self.what(items)
+        alloc n := 0
+        for [_, m] in list { n += length(m) }
+        if length(list) > 1 { return self.ask_replace(n, length(list), proc() { self.replace_now(items, list, false) }) }
+        return self.replace_now(items, list, length(items) == 1 and items[0].sort == "match")
+    }
+    proc replace_all() {
+        if self.results == none or self.results.is_empty() or self.busy or not self.is_replacing() { return none }
+        self.look_again_now()
+        alloc list := [[f, f.matches()] for f in self.results.in_order()]
+        return self.ask_replace(self.results.count, length(list), proc() { self.replace_now(none, list, false) })
+    }
+    proc ask_replace(n: Int, files: Int, fn: Proc) {
+        alloc with := self.with.text()
+        alloc lines := str.split(with, "\n")
+        if length(lines) > 10 { with := list_join([*lines[:10], "..."], "\n") }
+        return self.wb.ask(f"Replace {across(n, files)}" + (with == "" ? "" : f" with '{with}'") + "?", "", ["Replace"], proc(answer) { if answer != none { fn() } })
+    }
+    # items: the rows that go when it is done, none for all of them. next: open what comes after.
+    proc replace_now(items, list: List, next: Bool) {
+        self.remember()
+        alloc r := replace.Replacing(self.asked, self.with.text(), self.keep_case.on)
+        alloc with := self.with.text()
+        self.busy := true
+        return r.carry_out(self.wb, list, "Replace in Files", proc(done) {
+            self.busy := false
+            alloc stale := {}
+            for f in done.stale { stale[f.path] := true }
+            if not done.ok { return none }
+            if items == none {
+                self.results := none
+                self.ended := none
+                if length(done.stale) == 0 {
+                    self.asked := none
+                    self.draw_now()
+                    self.say(f"Replaced {across(done.count, done.files)}" + (with == "" ? "." : f" with '{plain(with)}'."))
+                } else { self.run({}) }
+            } else {
+                # what is left of these files has other lines and columns by now
+                alloc t := self.tree
+                self.take_out(items)
+                for [f2, _] in list {
+                    alloc left := self.results.get(f2.path)
+                    if left == none { continue }
+                    alloc m := self.wb.files.get(f2.uri)
+                    try { self.keep_only(left, m != none ? m.bytes() : self.wb.files.read(f2.path, "").bytes, done.edits[f2.path] ?? []) } except { self.results.remove(left) }
+                }
+                alloc at := t.at
+                self.draw_now()
+                if t.at < 0 and length(t.flat) > 0 { t.set_at(util.between(at, 0, length(t.flat) - 1)) }
+                if next and t.at >= 0 and t.flat[t.at].item.sort == "match" { self.open_row(t.flat[t.at].item, {preview: true, focus: false}) }
+            }
+            if length(done.stale) > 0 {
+                alloc names := list_join([f3.name for f3 in done.stale[:5]], ", ") + (length(done.stale) > 5 ? " ..." : "")
+                self.wb.notify.warn(f"Nothing was replaced in {names}: the text has changed since the search, or the file cannot be changed.", [])
+            }
+            return none
+        })
+    }
+    # After a part of the matches of a file was replaced the others are looked for again; what the replacement has brought is not one of them.
+    proc keep_only(f, b: Bytes, edits: List) {
+        alloc places := {}
+        for m in f.matches() { places[f"{replace.moved(m.range, edits)}"] := true }
+        alloc found := self.scanner().look(b)
+        if found.count == 0 { return self.results.remove(f) }
+        alloc fresh := results.File(f.path, f.folder, f.root).set(found.count, found.rows, found.around)
+        alloc others := [m2 for m2 in fresh.matches() if not has_key(places, f"{m2.range}")]
+        # when a file is formatted as it is saved, nothing is where it is expected: then all of them are shown
+        if length(others) < found.count { for m3 in others { fresh.remove(m3) } }
+        return self.results.add(f.path, f.folder, fresh.count, fresh.rows, fresh.around)
+    }
+
+    proc detach() {
+        self.write_down()
+        return super.detach()
+    }
+}
+proc before(a: [Int], b: [Int]): Bool { return a[0] < b[0] or a[0] == b[0] and a[1] < b[1] }

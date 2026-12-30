@@ -1,0 +1,191 @@
+;;;omg
+
+# tools/code/search/replace.omg
+#
+# What comes in place of the matches of a search, and how it gets into the
+# files.
+#
+#     alloc r := replace.Replacing({text, regex, same_case}, "with $1", preserve_case)
+#     r.text_for(m)                            # for a match of match.omg
+#     r.replaced(bytes, rows)                  # the whole text with all of them, or none when it is another text by now
+#     r.carry_out(wb, [[file, matches], ...], proc(done) { ... })      # {count, files, stale: [files]}
+#
+# In a regular expression "$1" is what the first group has matched, "\n" a new
+# line, "\u$1" its first letter large, as ../text/find.omg says. The groups are
+# found again in the text of the row, by the program for JavaScript's regular
+# expressions.
+#
+# Files are changed by wb.languages.apply(): one step for "Undo" in all of them;
+# one that nobody has open is read, changed and saved. Before that each match is
+# looked at again: where the text is another one since the search, nothing is
+# replaced.
+
+import "../../browser/js/matcher.omg" as js
+import "../text/encodings.omg" as encodings
+import "../text/find.omg" as find
+import "../base/uri.omg" as uris
+import "match.omg" as match_rows
+import "matcher.omg" as matcher
+import "regex.omg" as regex
+
+class Replacing {
+    proc init(q: Dict, with: String, preserve_case: Bool) {
+        self.with := with
+        self.preserve_case := preserve_case
+        self.pieces := q.regex ?? false ? find.pieces_of(with) : [with]
+        self.has_groups := length([p for p in self.pieces if type_of(p) != 4]) > 0
+        self.program := none
+        self.plain := none
+        if self.has_groups {
+            alloc same_case := q.same_case ?? false
+            alloc flags := (same_case ? "" : "i") + "mu"
+            try { self.program := js.compile(q.text, flags) } except {
+                # some things have another name there
+                try { self.program := js.compile(matcher.in_js(regex.tree(q.text, {any_case: not same_case})), "mu") } except { }
+            }
+        } else { self.plain := list_join(self.pieces, "") }
+    }
+    proc text_for(m: Dict): String {
+        if self.plain != none and not self.preserve_case { return self.plain }
+        alloc [text, at] := match_rows.whole(m)
+        if self.plain != none { return find.cased_like(text, self.plain) }
+        alloc groups := self.groups_of(m, text, at)
+        return list_join([type_of(p) == 4 ? p : find.with_letters(find.group_of(groups, p.group), p.letters) for p in self.pieces], "")
+    }
+    # The match and its groups; "" for one that took no part.
+    proc groups_of(m: Dict, text: String, at: Int): [String] {
+        if self.program == none { return [text] }
+        for [t, from] in [[m.row[2], at], [text, 0]] {
+            alloc found := false
+            try { found := js.search(self.program, t, from, true) } except { }
+            if type_of(found) != 5 { continue }
+            alloc out := []
+            alloc k := 0
+            loop k < length(found) {
+                append(out, found[k] < 0 ? "" : t[found[k]:found[k + 1]])
+                k += 2
+            }
+            if length(out[0]) == length(text) { return out }
+        }
+        return [text]
+    }
+
+    # The changes for some matches of one text: [{range, text}, ...], or none when one of them is not there any more. line(i): the bytes of a line.
+    proc edits(matches: [Dict], lines: Int, line: Proc): [Dict]? {
+        alloc out := []
+        for m in matches {
+            if not is_there(m, lines, line) { return none }
+            append(out, {range: m.range, text: self.text_for(m)})
+        }
+        return out
+    }
+
+    # files: [[File of results.omg, its matches that are to be replaced], ...]. fn({count, files, stale: [File], ok, edits: {path: what was done}})
+    proc carry_out(wb, files: List, label: String, fn: Proc) {
+        alloc changes := []
+        alloc stale := []
+        alloc done := {}
+        alloc count := 0
+        for [f, matches] in files {
+            if length(matches) == 0 { continue }
+            alloc edits := none
+            alloc m := wb.files.get(f.uri)
+            if m != none and m.readonly { edits := none } elif m != none { edits := self.edits(matches, m.line_count(), proc(i) { return m.line(i) }) } elif f.is_file { edits := self.edits_on_disk(wb, f, matches) }
+            if edits == none {
+                append(stale, f)
+                continue
+            }
+            count += length(edits)
+            append(changes, {uri: f.uri, edits: edits})
+            done[f.path] := edits
+        }
+        if length(changes) == 0 { return fn({count: 0, files: 0, stale: stale, ok: true, edits: done}) }
+        return wb.languages.apply({changes: changes}, {label: label, save: "all"}, proc(ok) { fn({count: ok ? count : 0, files: ok ? length(changes) : 0, stale: stale, ok: ok, edits: done}) })
+    }
+    proc edits_on_disk(wb, f, matches) {
+        alloc r := none
+        try { r := wb.files.read(f.path, "") } except { return none }
+        alloc b := r.bytes
+        # a file that is not quite UTF-8 has other bytes in it than the editor could write again
+        if r.encoding[:4] == "utf8" and r.disk.size - length(b) not in [0, 3] { return none }
+        alloc lines := lines_of(b)
+        return self.edits(matches, length(lines), proc(i) { return lines[i] })
+    }
+    # A text with all matches of its file replaced, for the preview.
+    proc replaced(b: Bytes, matches: [Dict]): Bytes {
+        alloc starts := [0]
+        for i, c in b { if c == 10 { append(starts, i + 1) } }
+        alloc out := []
+        alloc at := 0
+        alloc total := 0
+        for m in matches {
+            if m.range[2] >= length(starts) { break }
+            alloc from := starts[m.range[0]] + m.range[1]
+            alloc to := starts[m.range[2]] + m.range[3]
+            if from < at or to > length(b) { continue }
+            for part in [b[at:from], string_bytes(self.text_for(m))] {
+                append(out, part)
+                total += length(part)
+            }
+            at := to
+        }
+        append(out, b[at:])
+        total += length(b) - at
+        alloc made := bytes_repeat(0, total)
+        alloc k := 0
+        for part2 in out { for c2 in part2 {
+            made[k] := c2
+            k += 1
+        } }
+        return made
+    }
+}
+
+# Where a range is after some edits that do not touch it: [{range, text}, ...] in order.
+proc moved(r: [Int], edits: List): [Int] {
+    alloc out := r[:]
+    for e in edits[::-1] {
+        alloc t := string_bytes(e.text)
+        alloc lines := 0
+        alloc rest := 0
+        for c in t {
+            rest += 1
+            if c == 10 {
+                lines += 1
+                rest := 0
+            }
+        }
+        for k in [0, 2] {
+            if out[k] < e.range[2] or out[k] == e.range[2] and out[k + 1] < e.range[3] { continue }
+            if out[k] == e.range[2] { out[k + 1] := out[k + 1] - e.range[3] + rest + (lines == 0 ? e.range[1] : 0) }
+            out[k] := out[k] + lines - (e.range[2] - e.range[0])
+        }
+    }
+    return out
+}
+# The lines of a text, without their ends.
+proc lines_of(b: Bytes): [Bytes] {
+    alloc out := []
+    alloc from := 0
+    for i, c in b { if c == 10 {
+        append(out, b[from:i > from and b[i - 1] == 13 ? i - 1 : i])
+        from := i + 1
+    } }
+    append(out, b[from:])
+    return out
+}
+# Is a match where it was? What the row shows of its line has to stand there still.
+proc is_there(m: Dict, lines: Int, line: Proc): Bool {
+    alloc [first, from, text, _] := m.row
+    if m.range[2] >= lines { return false }
+    alloc want := string_bytes(text)
+    alloc rows := m.more == 0 ? [want] : lines_of(want)
+    for i, w in rows {
+        if first + i >= lines { return false }
+        alloc has := line(first + i)
+        alloc start := i == 0 ? from : 0
+        if start + length(w) > length(has) { return false }
+        if to_bytes(has[start:start + length(w)]) != to_bytes(w) { return false }
+    }
+    return true
+}
