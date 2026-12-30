@@ -1,410 +1,494 @@
-# 09 — The HTTP server
+# 09 — The web server
 
-`tools/lib/http.omg` is an HTTP/1.1 server written in OMG. It is a
-library: a program imports it, gives it routes, and calls `listen()`.
+[`std/http`](std/http.md) is an HTTP/1.1 server written in OMG. A program imports it, says which
+proc answers for which path, and calls `listen()`. It is one process with one loop: a client that is
+slow holds up nobody else, and a thousand open connections take a few megabytes. The same code runs on
+Linux, macOS and Windows, interpreted or built.
 
-It is one process running one loop. Every socket is non-blocking, and
-the loop sleeps until one of them can be read or written, so a slow
-client holds up nobody else and a thousand open connections cost a
-thousand small records. The same code runs on Linux, macOS and
-Windows, interpreted or built.
+This page goes through it once. [Its reference](std/http.md) has every call and every option.
+A first program that uses it, step by step, is in [the guide](guide/README.md).
 
-- [Serving a folder](#serving-a-folder)
 - [A server with routes](#a-server-with-routes)
-- [The request](#the-request)
-- [The response](#the-response)
-- [Routes](#routes)
-- [Static files](#static-files)
+- [Requests and answers](#requests-and-answers)
+- [When something is wrong](#when-something-is-wrong)
+- [Forms and what is sent with them](#forms-and-what-is-sent-with-them)
+- [Files](#files)
 - [Answering later, and in pieces](#answering-later-and-in-pieces)
-- [Hooks and errors](#hooks-and-errors)
-- [Options](#options)
+- [Before and after the routes](#before-and-after-the-routes)
+- [HTTPS](#https)
+- [Packed answers](#packed-answers)
+- [On the open internet](#on-the-open-internet)
 - [Stopping](#stopping)
+- [The log](#the-log)
 - [What it does with the protocol](#what-it-does-with-the-protocol)
 - [How fast it is](#how-fast-it-is)
 - [The builtins underneath](#the-builtins-underneath)
 - [What it does not do](#what-it-does-not-do)
 
-## Serving a folder
-
-```sh
-omg tools/site/http_server.omg              # this folder, on http://127.0.0.1:9876
-omg tools/site/http_server.omg public 8000  # another folder, another port
-```
-
-| Option            | Meaning |
-| ----------------- | ------- |
-| `--host ADDRESS`  | The address to listen on. The default, `127.0.0.1`, is this machine only; `0.0.0.0` is every network interface. |
-| `--list`          | Show a listing for a directory that has no `index.html`. |
-| `--cache SECONDS` | Let browsers keep a file this long without asking again. By default they ask every time and get a short "not modified" when nothing changed. |
-| `--quiet`         | No access log. |
-
-Ctrl-C stops it, after the requests in flight have been answered.
-
-Built, it is a single file of about 450 KB with nothing to install:
-
-```sh
-omg --build tools/site/http_server.omg serve
-./serve public 8000
-```
-
 ## A server with routes
 
+<!-- file: notes.omg -->
+<!-- omg: not on a page -->
 ```omg
 ;;;omg
-import "tools/lib/http.omg" as http     # a path from this file to the library
+import "std/http" as http
 
+alloc notes := {}
 alloc app := http.server({port: 8080})
 
-app.get("/hello/:name", proc(req) {
-    return http.text(200, f"hello, {req.params.name}\n")
+app.get("/", proc(req) { return http.text(200, f"{length(notes)} notes\n") })
+app.get("/notes/:name", proc(req) {
+    if req.params.name not in notes { return http.error_page(404) }
+    return http.json(200, notes[req.params.name])
 })
-app.files("/", "public", {})
+app.put("/notes/:name", proc(req) {
+    notes[req.params.name] := http.body_json(req)
+    return http.empty(204)
+})
 app.listen()
 ```
 
-A handler is a proc (named or inline `proc(req) { ... }`) that takes a
-request and returns a response. `app.listen()` runs until the server is
-stopped.
-
-`tools/site/demo_app.omg` is a longer example: a page, a small
-collection kept in memory with `GET` and `POST`, an answer that comes
-two seconds later, and one that arrives a line at a time.
-
-Handlers run inside the loop, one at a time. That is what makes the
-server simple to program (no two handlers ever touch the same variable
-at once), and it has one consequence: a handler that computes for a
-second holds up every other connection for that second. One that has
-to *wait* for something should
-[answer later](#answering-later-and-in-pieces) instead.
-
-## The request
-
-| Field          | Example                 | |
-| -------------- | ----------------------- | --- |
-| `method`       | `"GET"`                 | |
-| `target`       | `"/a%20b?x=1"`          | As the client sent it. |
-| `path`         | `"/a b"`                | Decoded, with no `.` or `..` left in it. |
-| `query_string` | `"x=1"`                 | |
-| `query`        | `{x: "1"}`              | Decoded. A name given twice keeps its last value. |
-| `params`       | `{name: "world"}`       | What the route's pattern captured. |
-| `headers`      | `{"content-type": "…"}` | Names in lower case. A header sent twice has its values joined with `, ` (`; ` for `Cookie`). |
-| `body`         | `[104, 105]`            | A byte list; empty when there is none. |
-| `version`      | `"1.1"`                 | Or `"1.0"`. |
-| `peer`         | `"127.0.0.1:53012"`     | Who is asking. |
-
-| Helper                          | Gives |
-| ------------------------------- | ----- |
-| `http.header(req, "User-Agent")`| A header by name, in any case; `""` if it was not sent. |
-| `http.body_text(req)`           | The body as a string. |
-| `http.form(req)`                | The fields of a posted HTML form, as a dict. |
-| `http.cookies(req)`             | The cookies sent, as a dict. |
-| `http.get(dict, key, default)`  | `dict[key]`, or `default` when there is no such key. Useful for `req.query` and `req.params`. |
-
-## The response
-
-A response is a dict: `{status: 200, headers: {...}, body: ...}`. The
-body is a string, a byte list or a list of bytes. These build the usual ones:
-
-| Builder                                 | Gives |
-| --------------------------------------- | ----- |
-| `http.text(status, body)`               | `text/plain; charset=utf-8` |
-| `http.html(status, body)`               | `text/html; charset=utf-8` |
-| `http.json(status, body)`               | `application/json`. `body` is JSON text you have made; this labels it. |
-| `http.bytes(status, content_type, body)`| A byte list (or a list of bytes) with the type you name. |
-| `http.empty(status)`                    | No body: `204`, say. |
-| `http.redirect(status, location)`       | `302` is the usual status. |
-| `http.error_page(status, detail)`       | The small page the server itself sends for errors. |
-| `http.response(status, headers, body)`  | Exactly what you say. |
-| `http.send_file(req, path)`             | A file from disk, with everything [static files](#static-files) get. |
-
-The server adds `Date`, `Server`, `Content-Length` and, when it is
-closing the connection, `Connection: close`. To add a header of your
-own, put it in `headers`; to send one more than once, give a list:
-
-```omg
-return http.response(200, {"Set-Cookie": ["a=1; Path=/", "b=2; Path=/"]}, "ok\n")
+<!-- omg: goes on -->
+```console
+$ omg notes.omg
+http: listening on http://127.0.0.1:8080
 ```
 
-A header value with a line break in it is refused (the request gets a
-500 and the log says why), so text from a request cannot smuggle a
-header into a response.
-
-Other helpers: `http.html_escape(text)`, `http.url_decode(text, plus)`,
-`http.url_encode_path(text)`, `http.parse_query(text)`,
-`http.http_date(ms)` and `http.parse_http_date(text)`.
-
-## Routes
-
-```omg
-app.get("/users/:id", show_user)
-app.post("/users", add_user)
-app.put("/users/:id", replace_user)
-app.patch("/users/:id", change_user)
-app.delete("/users/:id", remove_user)
-app.any("/echo", echo)                    # every method
-app.route("REPORT", "/calendar", report)  # a method by name
+```console
+$ curl -s -X PUT -d '{"text": "buy milk"}' http://127.0.0.1:8080/notes/today
+$ curl -s http://127.0.0.1:8080/notes/today
+{"text":"buy milk"}
+$ curl -s http://127.0.0.1:8080/
+1 notes
 ```
 
-In a pattern, `:name` captures one segment of the path and `*name` at
-the end captures all that is left, slashes included (`*` alone calls it
-`rest`). Captures arrive decoded in `req.params`. Routes are tried in
-the order they were added and the first match answers.
+A handler takes a request and returns an answer. In a pattern `:name` stands for one part of the
+path, and `*name` at the end for all that is left, slashes included; `req.params` has what stood
+there, decoded. Routes are tried in the order in which they were added.
 
-- A path no route matches is a **404**. `app.not_found(handler)`
-  replaces the page.
-- A path that routes match, but not for this method, is a **405** with
-  an `Allow` header listing the methods that would work.
-- `HEAD` is answered from the `GET` route, with the same headers and no
-  body.
-- `OPTIONS` is answered with the `Allow` list, unless a route takes it.
+- A path that no route has is a 404. `app.not_found(handler)` makes another page of it.
+- A path that has routes, but not for this method, is a 405 with the header `Allow`.
+- HEAD is answered by the route for GET, without the body. OPTIONS gets the header `Allow`.
 
-## Static files
+`127.0.0.1` is this computer, and nobody else can reach the server. The option
+`host: "0.0.0.0"` lets others in, and `"::"` those with IPv6 as well.
 
-```omg
-app.files("/assets", "public/assets", {})
-app.files("/", "public", {listing: true, cache_control: "max-age=3600"})
-```
+Handlers run one after the other. That makes a server simple to write, because no two of them ever
+change a variable at the same time. It also means that one that computes for a second holds up
+everybody for that second, and one that has to wait should [answer later](#answering-later-and-in-pieces).
 
-`app.files(prefix, folder, options)` serves the files in a folder
-under a URL prefix.
+## Requests and answers
 
-| Option          | Default        | |
-| --------------- | -------------- | --- |
-| `index`         | `"index.html"` | Served for a directory. `""` for none. |
-| `listing`       | `false`        | List a directory that has no index. |
-| `dotfiles`      | `false`        | Serve names that start with a dot. |
-| `cache_control` | `"no-cache"`   | The `Cache-Control` header; `""` to send none. |
-| `types`         | `{}`           | Content types by extension, added to the built-in table: `{"wasm": "application/wasm"}`. |
+| Of a request | |
+| --- | --- |
+| `req.method`, `req.path` | `"GET"` and `"/a b"`: the path is decoded and has no `.` or `..` in it |
+| `req.params`, `req.query` | what the pattern caught, and what stands behind the `?`, as dicts |
+| `req.host`, `req.peer` | the name that the client asked for, and the address of the client |
+| `http.header(req, "User-Agent")` | a header, `""` when it was not sent |
+| `http.body_json(req)` | the value that was sent as JSON |
+| `http.form(req)`, `http.cookies(req)` | the fields of a form, the cookies: dicts |
+| `http.body_text(req)`, `req.body` | the body as text, or as bytes |
+| `http.get(req.query, "page", "1")` | a value of a dict, or another when it is not there |
 
-What a file gets:
+| An answer | |
+| --- | --- |
+| `http.text(status, text)`, `http.html(status, text)` | text, or a page |
+| `http.json(status, value)` | any value, as JSON |
+| `http.bytes(status, type, bytes)` | bytes, with their content type |
+| `http.redirect(status, address)` | "it is over there", 303 after a form |
+| `http.empty(204)`, `http.error_page(404, "no such link")` | nothing, or the small page for an error |
+| `http.send_file(req, path)` | a file |
+| `http.response(status, headers, body)` | just what you say |
 
-- A `Content-Type` from its extension (the usual ones for the web are
-  known; anything else is `application/octet-stream`).
-- `ETag` and `Last-Modified`. A browser that already has the file asks
-  with `If-None-Match` or `If-Modified-Since` and gets a **304** with no
-  body.
-- Byte ranges: `Range: bytes=0-99`, `bytes=100-` and `bytes=-50` get a
-  **206** with a `Content-Range`, which is what lets a browser seek in a
-  video or resume a download. A range past the end is a **416**.
-  `If-Range` is honoured.
-- A directory asked for without its trailing slash is redirected to
-  the path with one, so relative links in its index work.
-- A large file is never read into memory whole: it goes out 64 KiB at a
-  time, as fast as the client takes it, while other connections are
-  served in between.
-
-A path cannot leave the folder. `..` is resolved before the path is
-looked at, and a path that would climb above the root is a 400, as is
-one with a NUL in it. A backslash or a colon in a name is a 404, so a
-path cannot mean something else on Windows than it does elsewhere.
-
-To send one file from a route, with all of the above:
+An answer is a dict, `{status: ..., headers: ..., body: ...}`, and can be changed like any other. A
+header with a list as its value is sent several times. `http.set_cookie` puts a cookie into an answer
+and gives the answer back:
 
 ```omg
-proc download(req) {
-    return http.send_file(req, f"reports/{req.params.name}.pdf")
-}
+;;;omg
+import "std/http" as http
+
+alloc r := http.set_cookie(http.text(200, "welcome back\n"), "sid", "31", {max_age: 3600})
+emit r.headers["Set-Cookie"]    # sid=31; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax
 ```
+
+So scripts of the page do not see it, and other sites cannot send it along with what they make a
+browser do. On a site with HTTPS say `secure: true` as well; all options are
+[in the reference](std/http.md#set_cookie).
+
+The server adds `Date`, `Server`, `Content-Length` and what the connection needs.
+
+**Text of strangers in a page** has to go through `http.html_escape`, or it can bring a script with
+it. In a header nothing has to be done: a line break in one is an error, and `http.redirect` spells
+what cannot stand in an address.
+
+## When something is wrong
+
+A handler that raises `BadRequest` tells the client: it is a 400 with that text, as plain text.
+`http.body_json` raises it as well, when the body is no JSON, and so does `http.body_text` when it is no
+UTF-8. Any other error is a mistake of the program: it is written to the error output with the lines
+it went through, the client gets a 500 that says nothing about it, and the next request is served
+as usual.
+
+<!-- file: add.omg -->
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/http" as http
+
+alloc app := http.server({port: 8080})
+app.post("/add", proc(req) {
+    alloc given := http.body_json(req)
+    if type_of(given) != type_of([]) { raise("BadRequest", "send a list of numbers") }
+    alloc sum := 0
+    for n in given { sum += n }
+    return http.json(200, sum)
+})
+app.listen()
+```
+
+<!-- omg: goes on -->
+```console
+$ omg add.omg
+http: listening on http://127.0.0.1:8080
+```
+
+```console
+$ curl -s -d '[1, 2.5]' http://127.0.0.1:8080/add
+3.5
+$ curl -s -d '{}' http://127.0.0.1:8080/add
+send a list of numbers
+$ curl -s -d '[1, ' http://127.0.0.1:8080/add
+the body is no JSON
+$ curl -s -o /dev/null -w '%{http_code}' -d '[null]' http://127.0.0.1:8080/add
+500
+```
+
+The last one is an error in `add.omg` itself, which says:
+
+```
+http: POST /add failed: TypeError: Cannot add a number and none
+  File "add.omg", line 9, column 27, in __anon_1
+    for n in given { sum += n }
+                         ^^
+```
+
+`app.on_error(proc(req, err) { ... })` is told about both kinds, and may give another answer.
+`traceback()` in it gives these lines.
+
+## Forms and what is sent with them
+
+`http.form(req)` has the fields of a form as a dict, and `http.form_all(req)` all values of each, for
+boxes to tick. Files come with a form that says `enctype="multipart/form-data"`, and
+`http.files(req)` has them:
+
+<!-- file: pictures.omg -->
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/files" as files
+import "std/http" as http
+import "std/random" as random
+
+alloc app := http.server({port: 8080, max_body_bytes: 20_000_000})
+app.get("/", proc(req) {
+    return http.html(200, "<form method=post action=/add enctype=multipart/form-data><input name=title><input type=file name=picture><button>Send</button></form>")
+})
+app.post("/add", proc(req) {
+    alloc title := http.get(http.form(req), "title", "")
+    alloc kept := 0
+    for file in http.files(req) {
+        if not (file.type in ["image/jpeg", "image/png"]) { raise("BadRequest", "only JPEG and PNG, please") }
+        make_dir("pictures")
+        files.save(f"pictures/{random.token()}", file.body)
+        kept += 1
+    }
+    return http.text(200, f"{title}: {kept} kept\n")
+})
+app.listen()
+```
+
+<!-- omg: goes on -->
+```console
+$ omg pictures.omg
+http: listening on http://127.0.0.1:8080
+```
+
+```console
+$ printf 'not really one' > cat.png
+$ curl -s -F title=Cat -F picture=@cat.png http://127.0.0.1:8080/add
+Cat: 1 kept
+$ curl -s -F picture=@pictures.omg http://127.0.0.1:8080/add
+only JPEG and PNG, please
+```
+
+The name of a file and its type are what the sender says, so the program above gives it a name of its
+own. The whole request is in memory while it is read: `max_body_bytes` is the limit, and the usual
+megabyte is little for pictures.
+
+## Files
+
+<!-- omg: part -->
+```omg
+app.files("/", "public")
+app.files("/films", "films", {listing: true, cache_control: "max-age=3600"})
+app.get("/report", proc(req) { return http.send_file(req, "reports/latest.pdf") })
+```
+
+`app.files(prefix, folder)` gives out what is in a folder: `index.html` for the folder itself, and with
+`listing: true` a list where there is none. Browsers ask each time whether a file is still the
+same and get a short 304 when it is; `cache_control` changes that. Parts of files (`Range`) are what
+lets a browser jump about in a film. A large file is read piece by piece, never as a whole.
+
+Nothing leads out of the folder, however the path is written, except links that lie in it. Names
+that begin with a dot are not given out, and neither are names that mean something else on Windows
+(`NUL`, `a.txt.`, `a:b`), so that a program behaves the same everywhere. `http.send_file` takes any
+path: do not put into it what a stranger has sent.
+
+Without writing a program, `omg tools/site/http_server.omg FOLDER PORT` in this repository serves a
+folder.
 
 ## Answering later, and in pieces
 
-A handler that has nothing to say yet returns `http.pending()` and
-keeps the request. Whoever has the answer later calls
-`app.respond(req, response)`. In between, the server carries on with
-everyone else.
+A handler that has nothing to say yet returns `http.pending()`, and whoever has the answer later
+gives it to `app.respond(req, answer)`. An answer in pieces begins with `http.stream`; `app.send`
+sends a piece, and `app.finish` ends it. Timers do something later (`app.timer(ms, work)`) or
+again and again (`app.every(ms, work)`), until `app.cancel(id)`.
 
+<!-- file: later.omg -->
+<!-- omg: not on a page -->
 ```omg
-proc slow(req) {
-    app.timer(2000, proc() {
-        app.respond(req, http.text(200, "worth the wait\n"))
-    })
+;;;omg
+import "std/http" as http
+
+alloc app := http.server({port: 8080})
+app.get("/slow", proc(req) {
+    app.timer(200, proc() { app.respond(req, http.text(200, "worth the wait\n")) })
     return http.pending()
-}
-```
-
-| Timers                 | |
-| ---------------------- | --- |
-| `app.timer(ms, proc)`  | Call `proc()` once, `ms` from now. Returns an id. |
-| `app.every(ms, proc)`  | Call it every `ms`. Returns an id. |
-| `app.cancel(id)`       | Stop a timer. |
-
-An answer can also go out in pieces, which is how a page shows progress
-or a client follows events:
-
-```omg
-proc countdown(req) {
+})
+app.get("/countdown", proc(req) {
     alloc n := 3
     alloc id := 0
-    proc tick() {
+    id := app.every(100, proc() {
         app.send(req, f"{n}\n")
         n -= 1
-        if n == 0 {
-            app.cancel(id)
-            app.finish(req)
-        }
-    }
-    id := app.every(1000, tick)
+        if n == 0 { app.cancel(id) app.finish(req) }
+    })
     return http.stream(200, {"Content-Type": "text/plain"})
-}
+})
+app.listen()
 ```
 
-| Streams                       | |
-| ----------------------------- | --- |
-| `http.stream(status, headers)`| Returned from a handler (or given to `app.respond`): the head goes out now and the body is whatever follows. |
-| `app.send(req, data)`         | One more piece: a string, a byte list or a list of bytes. `false` if the client has gone. |
-| `app.finish(req)`             | The end of the answer. |
-| `app.backlog(req)`            | Bytes sent but not yet taken by the client. A producer faster than its reader should wait for this to fall. |
+<!-- omg: goes on -->
+```console
+$ omg later.omg
+http: listening on http://127.0.0.1:8080
+```
 
-`app.respond`, `app.send` and `app.finish` return `false`, and do
-nothing, when the request is no longer waiting: the client went away,
-or it was answered already, or it waited longer than
-`handler_timeout_ms` and was sent a 503.
+```console
+$ curl -s http://127.0.0.1:8080/slow
+worth the wait
+$ curl -sN http://127.0.0.1:8080/countdown
+3
+2
+1
+```
 
-To run something of your own between requests, drive the loop yourself
-instead of calling `listen()`:
+`respond`, `send` and `finish` return `false` when nobody waits any more: the client has gone, or it
+waited for longer than `handler_timeout_ms` and got a 503. Who sends faster than the client reads
+fills the memory; `app.backlog(req)` says how many bytes are still waiting.
 
+A program that has something else to do between requests drives the loop itself:
+
+<!-- omg: part -->
 ```omg
 app.start()
 loop app.poll(100) {       # serve for up to 100 ms, then come back
-    check_the_queue()
+    look_at_the_queue()
 }
 ```
 
-## Hooks and errors
+## Before and after the routes
 
+<!-- omg: part -->
 ```omg
-proc require_key(req) {
-    if http.header(req, "X-Api-Key") != "secret" { return http.text(401, "no\n") }
-    return false                       # carry on to the routes
-}
-proc add_header(req, res) {
+app.before(proc(req) {
+    if http.header(req, "X-Api-Key") != key { return http.text(401, "no\n") }
+})
+app.after(proc(req, res) {
     res.headers["X-Frame-Options"] := "DENY"
     return res
-}
-app.before(require_key)
-app.after(add_header)
+})
 ```
 
-- `app.before(proc(req))` runs before the routes. Returning a response
-  answers the request there; returning `false` lets it through.
-- `app.after(proc(req, res))` sees every response on its way out,
-  the server's own error pages included, and returns the one to send.
-- A handler that raises an error is a **500**. The error goes to the
-  log, never to the client. `app.on_error(proc(req, err))` can return a
-  response of its own instead.
-- A handler that returns nothing is a 500 too, and the log says which
-  route it was.
+What `before` returns is the answer, if it is one; with anything else the request goes on to the
+routes. `after` sees every answer on its way out, also those that the server makes itself.
 
-Nothing a handler does can bring the server down: the next request is
-served as usual.
+## HTTPS
 
-## Options
+<!-- omg: part -->
+```omg
+import "std/http" as http
+import "std/tls" as tls
 
-`http.server({...})` takes any of these. An option it does not know is
-an error, so a misspelling is caught at once.
+alloc app := http.server({
+    host: "0.0.0.0", port: 443,
+    tls: tls.server({cert: "fullchain.pem", key: "privkey.pem"})
+})
+```
 
-| Option                        | Default       | |
-| ----------------------------- | ------------- | --- |
-| `host`                        | `"127.0.0.1"` | `"0.0.0.0"` to be reachable from other machines. |
-| `port`                        | `8080`        | |
-| `max_connections`             | `512`         | Open at once. Further ones wait their turn to be accepted. |
-| `max_header_bytes`            | `16384`       | Request line and headers together. Over it: 431. |
-| `max_body_bytes`              | `1048576`     | Over it: 413. |
-| `max_requests_per_connection` | `1000`        | Then the connection is closed and the client opens another. |
-| `idle_timeout_ms`             | `15000`       | A kept-alive connection with no request on it. |
-| `header_timeout_ms`           | `10000`       | From a request's first byte to the end of its headers. Over it: 408. |
-| `body_timeout_ms`             | `30000`       | To the end of its body. Over it: 408. |
-| `write_timeout_ms`            | `30000`       | A client that stops taking the answer. |
-| `handler_timeout_ms`          | `60000`       | An `http.pending()` that is never answered. Over it: 503. |
-| `shutdown_timeout_ms`         | `10000`       | How long a stop waits for requests in flight. |
-| `handle_signals`              | `true`        | Stop cleanly on Ctrl-C and SIGTERM. |
-| `server_name`                 | `"omg-http"`  | The `Server` header; `""` to send none. |
-| `log`                         | `true`        | `true`: access log on standard output. `false`: none. Or a `proc(line)` of your own. |
+When the files change, new visitors get the new certificate after at most five seconds. Files that do
+not fit together are told on standard error, and the old certificate stays. To try HTTPS out there is `tls.self_signed(["localhost"])`, which makes a certificate and its key at once:
 
-The timeouts are what keep a server standing on the open internet: a
-client that connects and says nothing, or sends a header a byte a
-minute, is dropped instead of holding a place for ever.
+<!-- file: secure.omg -->
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/files" as files
+import "std/http" as http
+import "std/tls" as tls
 
-The access log is one line a request, in the Common Log Format with the
-time taken added:
+alloc me := tls.self_signed(["localhost"])
+files.save("test.pem", me.cert)                  # for those who shall believe it
+alloc app := http.server({port: 8443, tls: tls.server({cert: me.cert, key: me.key})})
+app.get("/", proc(req) { return http.text(200, f"{req.tls.version}\n") })
+app.listen()
+```
+
+<!-- omg: goes on -->
+```console
+$ omg secure.omg
+http: listening on https://127.0.0.1:8443
+```
+
+```console
+$ curl -s --cacert test.pem https://localhost:8443/
+TLS 1.3
+```
+
+**Nobody outside of the project has reviewed this TLS**: what that means stands at the top of
+[std/tls](std/tls.md). A proxy such as nginx or Caddy in front can do HTTPS as well, and then the
+server stays on `127.0.0.1`.
+
+`req.secure` is true then, and `req.tls` says which version and cipher it is. Who comes to this port
+with plain HTTP gets a 400 that says so. A server that also wants to send people from
+port 80 to 443 is a second one, whose only route is a redirect.
+
+## Packed answers
+
+<!-- file: packed.omg -->
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/gzip" as gzip
+import "std/http" as http
+import "std/zstd" as zstd
+
+alloc app := http.server({port: 8080, compress: {zstd: zstd, gzip: gzip}})
+app.get("/numbers", proc(req) { return http.json(200, [n for n in 0..10000]) })
+app.listen()
+```
+
+<!-- omg: goes on -->
+```console
+$ omg packed.omg
+http: listening on http://127.0.0.1:8080
+```
+
+```console
+$ curl -s http://127.0.0.1:8080/numbers | wc -c | tr -d ' '
+48891
+$ curl -s --compressed http://127.0.0.1:8080/numbers | wc -c | tr -d ' '
+48891
+$ curl -sI -H 'Accept-Encoding: gzip' http://127.0.0.1:8080/numbers | grep -i encoding | tr -d '\r'
+Vary: Accept-Encoding
+Content-Encoding: gzip
+```
+
+The option names the modules that pack, so a program that does not want it does not carry them. What a
+client can unpack it says itself. Answers below 1000 bytes stay as they are, and so do pictures and
+films, which are packed already, parts of files, and answers with a `Content-Encoding` of their own.
+Each piece of a stream goes out at once, packed.
+
+Leave it off, or say `compress: false` in the answer, for pages that hold a secret and also
+repeat something of the request. Whoever can make a visitor's browser ask for such a page again
+and again, and sees on the way how long the answers are, can guess the secret letter by letter,
+because a right guess packs better. This is called BREACH, and HTTPS does not help against it.
+
+## On the open internet
+
+These limits are there from the start; all of them are [options](std/http.md#server).
+
+| Against | |
+| --- | --- |
+| clients that say nothing, or a byte a minute | times for the head of a request (10 seconds), its body (30), an answer that is not taken (30), and a connection without a request (15) |
+| many connections | 512 at once, and a quarter of them for one address. When all are taken, the one that has been idle for longest makes room |
+| large requests | 16 KiB of headers and 100 of them (431), 1 MiB of body (413) |
+| requests that two servers read in two ways | two lengths, a length and chunks, blanks before a colon, folded headers, chunks with other line ends and the like are a 400, and the connection is closed |
+| web pages that talk to a server on your own computer through a name of theirs | `hosts: ["localhost", "127.0.0.1"]`: requests for other names are a 421 |
+
+Behind a proxy on another machine everybody comes from one address, that of the proxy: `req.peer` is
+the proxy then, and `max_connections_per_address` has to be as large as `max_connections`. The log
+says when connections of one address are turned away.
+
+What a server may use at most is `max_connections` times `max_body_bytes`: with the usual options
+that is 512 MiB, if as many addresses as it takes send bodies at the same time.
+
+## Stopping
+
+Ctrl-C, SIGTERM or `app.stop()` end a server in good order: nobody new comes in, connections
+without a request are closed, and requests that have come in, also those that nobody has looked at
+yet, have 10 seconds (`shutdown_timeout_ms`, or `app.stop(ms)`) to be answered. Then `app.listen()` returns, so that the program can save what it has to.
+A second Ctrl-C, or a second `stop()`, ends it at once. A handler that calls `app.stop()` still gets
+its own answer out.
+
+## The log
+
+A line for each request goes to the terminal, in the Common Log Format with the time it took:
 
 ```
 127.0.0.1 - - [13/Nov/2026:02:46:38 +0000] "GET /hello/world HTTP/1.1" 200 13 0ms
 ```
 
-Control characters in a line are written as `\x0A`, because what a client
-has sent may be in it.
-
-`app.stats()` gives `{connections, accepted, requests, draining}`.
-
-## Stopping
-
-Ctrl-C, or SIGTERM from a process manager, starts a clean stop: the
-server stops accepting, closes idle connections, finishes the requests
-in flight (for up to `shutdown_timeout_ms`) and then `app.listen()`
-returns, so the program can save what it needs to and end. A second
-Ctrl-C stops at once.
-
-`app.stop()` does the same from inside the program. Called from a
-handler, that handler's own answer is still sent.
-
-This works the same on Windows, where it is Ctrl-C and Ctrl-Break in
-the console.
+What begins with `http:` is from the server itself. Control characters are written as `\x0A`, because
+what a stranger has sent may be in a line. The option `log: false` is for none, and
+`log: proc(line) { ... }` for a place of your own. What is wrong with the program, such as an error in a
+handler, goes to the error output, also with `log: false`; a proc for the log gets it with all the rest.
+`app.stats()` has the numbers of connections and requests.
 
 ## What it does with the protocol
 
-- **Keep-alive** by default for HTTP/1.1, on request for HTTP/1.0.
-- **Pipelining**: requests sent without waiting are answered in order.
-- **Request bodies** by `Content-Length` or chunked, with trailers
-  skipped; `Expect: 100-continue` is answered before the body is read.
-- **Refusals**: a request it cannot parse is a 400, no `Host` in
-  HTTP/1.1 is a 400, two different `Content-Length`s are a 400, a
-  transfer coding other than chunked is a 501, an HTTP version other
-  than 1.0 and 1.1 is a 505. After a refusal the connection is closed.
-- **Leniency** where the standard asks for it: bare line feeds for line
-  ends, an absolute URL as the target, empty lines before a request.
-- **HTTP/1.0 clients** get a streamed answer without chunking, ended by
-  closing the connection.
+- Connections stay open, with HTTP/1.0 when the client asks for it. Requests that are sent without
+  waiting for the answers are answered in their order.
+- Bodies come with a length or in chunks. `Expect: 100-continue` is answered before the body.
+- What cannot be read is a 400. No `Host` in HTTP/1.1, two of them, or one with characters that no
+  name has are a 400 as well. Another way to send a body than chunks is a 501, HTTP/2 a 505.
+- Line feeds alone may end the lines of a head, an address may be whole (`GET http://...`), and empty
+  lines before a request do not matter.
+- 150,000 odd requests got the same from Go's `net/http`, or there is a reason why not:
+  [`tests/server/compare.go`](../tests/server/compare.go) has the list.
 
 ## How fast it is
 
-`tools/dev/http-bench.omg` is a load generator, also written in OMG and
-also one loop around `tcp_poll`:
+On a machine with four cores that had much else to do, the server built with `omg --build`, the
+processor time that it took for one request:
 
-```sh
-omg --build tools/dev/http-bench.omg bench
-./bench -c 50 -n 20000 http://127.0.0.1:8080/hello/world
-```
+| | |
+| --- | ---: |
+| a route, 1 connection | 0.05 ms |
+| a route, 100 connections | 0.02 ms |
+| a route, 1000 connections | 0.02 ms |
+| a file of 1 KB, 50 connections | 0.03 ms |
+| a file of 300 KB, 20 connections | 0.1 ms |
+| a route, with a new connection each time | 0.03 ms |
 
-| Option       | |
-| ------------ | --- |
-| `-c N`       | Connections kept busy at once (default 10). |
-| `-n N`       | Requests in all (default 1000). |
-| `-t SECONDS` | Run for this long instead. |
-| `--close`    | A new connection for every request. |
-| `--quiet`    | Print one number: requests per second. |
-
-Measured on one core of a cloud machine, server and load generator
-sharing it, the server built with `omg --build`:
-
-| What                                              | Requests a second |
-| ------------------------------------------------- | ----------------: |
-| A route, 50 connections kept alive                | 46,500 |
-| A route, 1,000 connections kept alive             | 45,000 |
-| A small file, 50 connections kept alive           | 22,500 |
-| A route, a new connection for every request       | 26,300 |
-| The same, built through C (`--target c`)          | 13,000 |
-| The same, interpreted (`omg --vm app.omg`)        | 800 |
-
-A 300 KB file goes out about 10,000 times a second, which is 3 GB a
-second: the pieces of a file are byte lists from `file_read` to
-`tcp_write`, so sending one is a copy. (With ordinary lists it was
-68 MB a second.) `omg app.omg` runs machine code too, so it is as fast as
-the built server.
+More than half of that is the system's: reading, writing, and waiting for the next one.
+`omg app.omg` runs machine code too, so it is as fast as the built server.
+`tools/dev/http-bench.omg` measures any server: `bench -c 50 -n 20000 http://127.0.0.1:8080/`.
 
 ## The builtins underneath
 
-The server is ordinary OMG. What the language gives it is a small set
+`std/http` is ordinary OMG. What the language gives it is a small set
 of socket builtins, available on every system OMG runs on:
 
 | Builtin                              | |
@@ -515,6 +599,7 @@ machine, at a port that other programs can have open the same way. It
 leaves the group when it is closed. This is how a printer is found by its
 name:
 
+<!-- omg: part -->
 ```omg
 alloc h := udp_open("224.0.0.251", 5353)
 udp_send(h, question, "224.0.0.251", 5353)
@@ -548,6 +633,7 @@ too large), `info` is the size that fits when it was too large, `host` and
 `port` are where the packet was going, and `data` is how it began. With this
 the way to another machine can be found, as `traceroute` does it:
 
+<!-- omg: part -->
 ```omg
 alloc h := udp_open("", 0)
 udp_set(h, {errors: true})
@@ -578,11 +664,8 @@ builtins work under Node, and the `tcp_*` and `udp_*` ones and
 
 ## What it does not do
 
-- **TLS.** Put it behind a reverse proxy (nginx, Caddy) for HTTPS, as
-  is usual for application servers.
-- **HTTP/2, WebSockets, compression.** A proxy in front gives the first
-  and the last.
-- **More than one core.** It is one loop on one thread. To use more
-  cores, run several on different ports behind a proxy.
-- **JSON.** `http.json` labels text as JSON; building and parsing it is
-  up to the program (`tools/json.omg` has a tokenizer to start from).
+- **HTTP/2 and HTTP/3.** A proxy in front (nginx, Caddy) can speak them for it.
+- **WebSockets on the same port.** `std/websocket` has a server of its own.
+- **More than 4,000 connections at once.** A program can have 4,096 connections, pipes and terminals open.
+- **More than one core.** It is one loop. To use more, run several on different ports behind a proxy.
+- **Files that come in pieces.** A body is read whole, in forms too, up to `max_body_bytes`.

@@ -44,7 +44,9 @@
 
 import "compiler.omg" as cc
 import "diagnostics.omg" as dg
+import "doc.omg" as doc
 import "flow.omg" as flow
+import "outdated.omg" as outdated
 import "vm.omg" as vm
 import "bytecode.omg" as bc
 import "format.omg" as format
@@ -275,17 +277,46 @@ proc write_out(path: String, mode: String, what: String | [Int]) {
     or_say("write", path, step)
 }
 
+# Where a path leads that may be a link, or a link to one.
+proc behind_links(path: String): String {
+    for _ in 0..40 {
+        alloc there := file_info(path)
+        if there == none or there.kind != "link" { return path }
+        alloc to := link_target(path)
+        path := to[:1] == "/" or on_windows() and to[1:2] == ":" ? to : folder_of(path) + to
+    }
+    return path
+}
+
+# "a/b/" of "a/b/c", "" of "c".
+proc folder_of(path: String): String {
+    alloc cut := length(path)
+    loop cut > 0 and path[cut - 1] != "/" and (path[cut - 1] != "\\" or not on_windows()) { cut := cut - 1 }
+    return path[:cut]
+}
+
+# What is made must not go over the program that it is made of.
+proc not_over_source(command: String, source: String, path: String) {
+    alloc there := file_info(path, true)
+    if there == none { return none }
+    alloc from := file_info(source, true)
+    if from == none { return none }
+    alloc same := from.inode != 0 and from.inode == there.inode and from.dev == there.dev
+    if same or absolute_normalised(source) == absolute_normalised(path) {
+        exit_with_error(f"omg {command}: '{path}' is the program itself, so the result needs another name")
+    }
+}
+
 # The same for a program, which may be running: the new one is written beside it and then
 # takes its name. So who starts it meanwhile gets the old one or the new one and never a
-# half, and the old one stays when the disk is full. What a link leads to, a device, and a
-# file in a folder where we may not make one are written themselves.
-proc write_program(path: String, what: List) {
+# half, and the old one stays when the disk is full. For a link that is what it leads to. A
+# device, and a file in a folder where we may not make one, are written themselves.
+proc write_program(name: String, what: List) {
+    alloc path := behind_links(name)
     alloc there := file_info(path)
     alloc new := path
     if there == none or there.kind == "file" {
-        alloc cut := length(path)
-        loop cut > 0 and path[cut - 1] != "/" and (path[cut - 1] != "\\" or not on_windows()) { cut := cut - 1 }
-        new := f"{path[:cut]}.omg-{getpid()}.new"
+        new := f"{folder_of(path)}.omg-{getpid()}.new"
         try { file_close(file_open(new, "xb")) } except err { new := path }
     }
     proc step() {
@@ -297,7 +328,7 @@ proc write_program(path: String, what: List) {
             try { file_write(h, what) } finally { file_close(h) }
             # rwxr-xr-x, for both systems: Wine and WSL want it on an .exe as
             # well. Nothing to do when the file is written on Windows.
-            try { chmod(new, 493) } except err { }
+            if there == none or there.kind == "file" { try { chmod(new, 493) } except err { } }
             if new != path { file_rename(new, path) }
         } except err {
             if new != path { try { file_remove(new) } except again { } }
@@ -484,6 +515,15 @@ proc in_name(c: String): Bool {
     return c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c == "_"
 }
 
+# A line to the error output, for whoever sits there. Nothing depends on it.
+proc say_aside(text: String) {
+    try {
+        alloc out := file_open("/dev/stderr", "a")
+        file_write(out, text + "\n")
+        file_close(out)
+    } except _: FileError { }
+}
+
 # Compile OMG source text in-process and run it. `file_label` is used for
 # tracebacks, `module_file`, and `args[0]`; `forward_args` becomes the
 # hosted program's `args[1..]`.
@@ -496,6 +536,7 @@ proc run_source_text(src: String, file_label: String, forward_args: [String]) {
     if cover_to != "" {
         cover.write_points(cover_to, [[file, cc.line_in(place), cc.column_in(place)] for [file, place] in cc.covered_points()])
     }
+    if cc.cc_only_a_main() { say_aside("omg: main() does not start by itself: call it below, in a line of its own") }
     alloc parsed := bc.from_compiler(compiled)
     no_raw_mode(parsed, file_label)
     if use_vm == false {
@@ -570,6 +611,8 @@ proc check_only(in_path: String) {
         return length(diags) > 0 ? diags : flow.check_all(cc.checked_units())
     }
     alloc diags := compile_guarded(step, in_path, none)
+    # No mistakes, so they go where a program writes, and the exit code is that of the rest.
+    for line in outdated.notes(absolute_normalised(in_path)) { emit line }
     if length(diags) > 0 {
         alloc out := ""
         alloc i := 0
@@ -820,11 +863,8 @@ proc default_target(): String {
 # source in some files, compiled here as one unit each time: that takes about
 # a tenth of a second and leaves no second copy to fall out of date.
 proc machine_runtime(target: String): List {
-    alloc parts := ["core", "float", "builtins", "coroutines", starts_with(target, "windows-") ? "windows" : "linux"]
-    if ends_with(target, "-arm64") { append(parts, "elementary") }
-    if target == "macos-arm64" or target == "macos-x64" { append(parts, "macos") }
     alloc text := ""
-    for part in parts {
+    for part in nx.runtime_parts(target) {
         text := text + read_runtime("x64/" + part + ".omg")
     }
     alloc name := "<runtime for " + target + ">"
@@ -1168,7 +1208,7 @@ proc disasm_escape(s: String): String {
 
 # Format a single ["TAG", payload] instruction in the same shape Rust's
 # auto-derived Debug for the `Instr` enum produces.
-proc disasm_instr(instr: List): String {
+proc disasm_instr(instr: List, funcs: {List}): String {
     alloc tag := instr[0]
     alloc arg := instr[1]
     alloc op := disasm_op_name(tag)
@@ -1197,6 +1237,12 @@ proc disasm_instr(instr: List): String {
     if tag == "STORE_ATTR"  { is_str_op := true }
     if is_str_op {
         return op + "(\"" + disasm_escape(arg) + "\")"
+    }
+    # A call with names has their number above the number of the arguments (docs/adr/0086).
+    if (tag == "CALL_VALUE" and arg > 65535) or (tag == "CALL_METHOD" and arg[1] > 65535) {
+        alloc said: Int := tag == "CALL_VALUE" ? arg : arg[1]
+        alloc names := (funcs["__omg_names_" + (said >> 16)] ?? [[]])[0]
+        return op + "(" + (tag == "CALL_VALUE" ? "" : "\"" + disasm_escape(arg[0]) + "\", ") + (said & 65535) + ", \"" + list_join(names, ", ") + "\")"
     }
     if tag == "BUILTIN" or tag == "CALL_METHOD" or tag == "EXPECT" {
         # arg is [name, argc]; format as `CallBuiltin("name", argc)`.
@@ -1300,7 +1346,7 @@ proc disasm(file: String) {
         loop length(pc) < 4 {
             pc := "0" + pc
         }
-        emit pc + "  " + disasm_instr(code[c])
+        emit pc + "  " + disasm_instr(code[c], funcs)
         c := c + 1
     }
 }
@@ -1483,11 +1529,21 @@ proc repl_help(at_terminal: Bool) {
     emit "  alloc name := \"Ada\"          `name` is there from now on"
     emit "  import \"std/str\" as str      a module of the library"
     emit "  for i in 0..3 {              goes on until the bracket is closed"
+    emit "`help length`, `help for`, `help list` and `help list.sort` say more about one thing."
     if at_terminal {
         emit "The arrow up brings back the line before, Tab completes a name, and Ctrl-C"
         emit "forgets what was begun."
     }
     emit "`exit` leaves. The guide is at " + GUIDE
+}
+
+# The name in `help NAME`, `help(NAME)` or `? NAME`, or none if this is a line to run.
+proc repl_asked(line: String): String? {
+    alloc rest := line[:1] == "?" ? line[1:] : line[:5] == "help " or line[:5] == "help(" ? line[4:] : ""
+    loop rest[:1] == " " { rest := rest[1:] }
+    if rest[:1] == "(" and rest[-1] == ")" { rest := rest[1:-1] }
+    if length(rest) > 1 and rest[0] == "\"" and rest[-1] == "\"" { rest := rest[1:-1] }
+    return rest == "" or line[0] == "h" and "help" in vm.vm_global_names() ? none : rest
 }
 
 proc run_repl() {
@@ -1531,6 +1587,12 @@ proc run_repl() {
         }
         if not multiline and trimmed in ["help", "help()", "?"] and "help" not in vm.vm_global_names() {
             repl_help(at_terminal)
+            continue
+        }
+        alloc asked := multiline ? none : repl_asked(trimmed)
+        if asked != none {
+            alloc [_, text] := doc.about(doc.split(asked, " "), "help ")
+            emit text
             continue
         }
         buffer := buffer + line + "\n"
@@ -2037,6 +2099,8 @@ proc usage() {
     emit "      [--std]                         tell of the standard library too"
     emit "  omg -e | --eval <code> [args...]    Evaluate an inline OMG snippet"
     emit "  omg --fmt [--check] <file | dir>... Format OMG source files (- is stdin)"
+    emit "  omg --doc [<name>]                  Say what something does: length, for, list,"
+    emit "                                      list.sort_on, or a file and what is in it"
     emit "  omg --test [path...]                Run the tests in *_test.omg files: procs whose"
     emit "      [--only <text>] [--all]         names begin with test_. Only those with this text"
     emit "                                      in their names; say what passed too"
@@ -2078,9 +2142,10 @@ proc usage() {
 alloc OTHER_COMMANDS := {
     help: "--help", version: "--version", eval: "-e", build: "--build", compile: "--compile", test: "--test",
     check: "--check", fmt: "--fmt", format: "--fmt", profile: "--profile", cover: "--cover", coverage: "--cover", disasm: "--disasm",
+    doc: "--doc", docs: "--doc", man: "--doc",
     "-c": "-e", "-V": "--version", "-?": "--help", "-help": "--help", "-version": "--version", "/?": "--help"
 }
-alloc OPTIONS := ["--vm", "--profile", "--stacks", "--cover", "--eval", "--fmt", "--test", "--compile", "--check", "--build", "--emit-c",
+alloc OPTIONS := ["--vm", "--profile", "--stacks", "--cover", "--eval", "--fmt", "--doc", "--test", "--compile", "--check", "--build", "--emit-c",
     "--emit-js", "--disasm", "--version", "--help"]
 
 # The message for a first word that is neither a program nor an option.
@@ -2170,12 +2235,17 @@ if cmd == "-h" or cmd == "--help" {
     run_source_text(args[2], "<eval>", args_tail(3))
 } elif cmd == "--fmt" {
     fmt_files(args_tail(2))
+} elif cmd == "--doc" {
+    alloc [known, text] := doc.about(args_tail(2))
+    if not known { exit_with_error("omg --doc: " + text) }
+    emit text
 } elif cmd == "--test" {
     run_tests(args_tail(2))
 } elif cmd == "--compile" {
     if length(args) < 4 {
         exit_with_error("usage: omg --compile <in.omg> <out.omgb>")
     }
+    not_over_source("--compile", args[2], args[3])
     compile_only(args[2], args[3])
 } elif cmd == "--check" {
     if length(args) < 3 {
@@ -2235,6 +2305,7 @@ if cmd == "-h" or cmd == "--help" {
     if several and (raw or length(paths) < 2) {
         exit_with_error("usage: omg --build --many <list> <out> [--target " + list_join(MACHINES, " | ") + " | c] [--debug | --steps] [--window] [--icon <picture>]")
     }
+    if length(paths) == 2 { not_over_source("--build", in_path, out_path) }
     if raw {
         if window { exit_with_error("omg --build: --raw and --window do not go together") }
         if length(icon) > 0 { exit_with_error("omg --build: --raw and --icon do not go together") }
@@ -2271,11 +2342,13 @@ if cmd == "-h" or cmd == "--help" {
     if length(args) < 4 {
         exit_with_error("usage: omg --emit-c [--raw] <in.omg | in.omgb> <out.c>")
     }
+    not_over_source("--emit-c", args[2], args[3])
     write_out(args[3], "w", as_raw ? raw_c_source("--emit-c", args[2]) : c_source(args[2]))
 } elif cmd == "--emit-js" {
     if length(args) < 4 {
         exit_with_error("usage: omg --emit-js <in.omg | in.omgb> <out.js>")
     }
+    not_over_source("--emit-js", args[2], args[3])
     emit_js(args[2], args[3])
 } elif cmd == "--disasm" {
     if length(args) < 3 {

@@ -1,7 +1,7 @@
 # Learn OMG
 
 This guide takes you from the first line to programs that are worth keeping: a tool for the
-command line, a report from a folder of files, a window. You need no other
+command line, a report from a folder of files, a web service, a window. You need no other
 language for it. If you know one, you will be quick, and
 [coming from Python](coming-from-python.md) or
 [coming from JavaScript](coming-from-javascript.md) tells you in ten minutes what is
@@ -17,9 +17,10 @@ different here.
 | [6. When things go wrong](06-when-things-go-wrong.md) | Errors, checks and tests |
 | [7. A tool for the command line](07-command-line-tool.md) | A list of things to do, with options and a help text |
 | [8. Files and data](08-files-and-data.md) | Read a folder of bank statements and add them up |
-| 9 and 10 | A web service, and data from other computers: these pages come with `std/http` and `std/fetch`, which are being made. Until then, [the HTTP server](../09-http-server.md) |
+| [9. A web service](09-web-service.md) | Pages and data for a browser |
+| [10. Something from the web](10-from-the-web.md) | Fetch pages and data from other computers, also from many at once |
 | [11. A program with a window](11-window.md) | Buttons, fields and a picture that you draw |
-| [12. Classes](12-classes.md) | Values and what can be done with them in one place, and several kinds of a thing |
+| [12. Classes](12-classes.md) | Values and what can be done with them in one place, several kinds of a thing, and what `+` means for them |
 | [13. A project](13-project.md) | Who owes whom after a trip: several files, tests, and a program to give away |
 | [14. Where next](14-where-next.md) | Speed, packages, C, web pages, and the rest of the manual |
 

@@ -1,0 +1,190 @@
+;;;omg
+
+# What programs may use of an OMG, and whether a newer one still has it (docs/adr/0083-what-stays.md).
+#
+#   omg tests/kept/names.omg FOLDER                 list what the OMG in this folder has
+#   omg tests/kept/names.omg FOLDER LIST REASONS    say what is in a list and not there any more, or
+#                                                   otherwise; REASONS is a file with the lines
+#                                                   "NAME: why" for what is so on purpose
+#
+# The folder is a repository, or `git archive` of a version. A list has one line for each: an option of
+# the command, a builtin with how many values it takes, a kind of error, and what is public in std/, as
+# it is declared.
+
+import "std/dict" as dict
+import "std/files" as files
+import "std/list" as list
+import "std/path" as path
+import "std/regex" as regex
+import "std/str" as str
+import "../../tools/doc/modules.omg" as modules
+
+# The text of a file between two others, the first one that is there.
+proc between(text: String, from: String, to: String): String {
+    alloc at := str_find(text, from)
+    if at < 0 { panic(f"\"{from}\" is not in it") }
+    alloc rest := text[at + length(from):]
+    return rest[:str_find(rest, to)]
+}
+
+proc quoted(text: String): [String] { return [m.text[1:-1] for m in regex.find_all("\"[^\"]*\"", text)] }
+
+proc names(root: String): [String] {
+    alloc out := []
+    alloc options := {}
+    # What `omg --help` prints: the options that stand in front of their explanation.
+    for m in regex.find_all("emit \"  [^\"]*", between(read_file(path.join(root, "src/omg.omg")), "emit \"usage:\"", "\n}")) {
+        for word in str.words(str.split(str.trim(m.text[6:]), "   ")[0]) {
+            for o in regex.find_all("^\\[?--?[a-z][a-z-]*", word) { options[str.trim_prefix(o.text, "[")] := true }
+        }
+    }
+    for name in dict.keys(options) { append(out, f"option {name}") }
+    alloc compiler := read_file(path.join(root, "src/compiler.omg"))
+    alloc counts := {}
+    for m in regex.find_all("\"([a-z_0-9]+)\": \\[([0-9, ]*)\\]", between(compiler, "alloc cc_builtin_counts := ", "\n})")) {
+        alloc parts := str.split(m.text, "\"")
+        counts[parts[1]] := str.replace_all(parts[2][3:-1], ",", "")
+    }
+    for name in quoted(between(compiler, "alloc cc_builtins := [", "\n]")) { append(out, f"builtin {name} {dict.get(counts, name, "1")}") }
+    for name in quoted(between(compiler, "alloc ERROR_KINDS := [", "]")) { append(out, f"kind {name}") }
+    alloc folder := path.join(root, "std")
+    for name in read_dir(folder) {
+        if path.ext(name) != ".omg" { continue }
+        alloc module := modules.read(path.join(folder, name))
+        for item in module.items { append(out, f"std {module.name}.{item.call}") }
+    }
+    return list.sort(out)
+}
+
+# --- comparing ---------------------------------------------------------
+
+# The parts of a text between commas, or what else stands for `mark`, that are in no brackets.
+proc split_outside(text: String, mark: String): [String] {
+    alloc out := []
+    alloc from := 0
+    alloc depth := 0
+    for i in 0..length(text) {
+        if text[i] in ["(", "[", "{"] { depth += 1 }
+        if text[i] in [")", "]", "}"] { depth -= 1 }
+        if depth == 0 and i >= from and text[i:i + length(mark)] == mark {
+            append(out, text[from:i])
+            from := i + length(mark)
+        }
+    }
+    return out + [text[from:]]
+}
+
+# {name, params: [{name, type, usual}], gives} of "name(a: Int, b := 2): String"; a value has no params.
+proc declared(call: String): Dict {
+    alloc at := str_find(call, "(")
+    if at < 0 { return {name: call, params: none, gives: none} }
+    alloc close := at + 1
+    alloc depth := 1
+    loop depth > 0 {
+        if call[close] in ["(", "[", "{"] { depth += 1 }
+        if call[close] in [")", "]", "}"] { depth -= 1 }
+        close += 1
+    }
+    alloc params := []
+    for part in split_outside(call[at + 1:close - 1], ", ") {
+        if part == "" { continue }
+        alloc sides := str.split(part, " := ", 1)
+        alloc head := str.split(sides[0], ": ", 1)
+        append(params, {name: head[0], type: list.get(head, 1), usual: list.get(sides, 1)})
+    }
+    return {name: call[:at], params: params, gives: close < length(call) ? call[close + 2:] : none}
+}
+
+# The types that a type stands for: "Int | Float", "Dict?".
+proc kinds(type: String): [String] {
+    alloc out := []
+    for part in split_outside(type, " | ") {
+        if str.ends_with(part, "?") { append(out, "none") }
+        append(out, str.trim_suffix(part, "?"))
+    }
+    return out
+}
+
+# Whether each value of the one type is one of the other. None is a type that nobody has written.
+proc fits(one: String?, other: String?): Bool {
+    if other == none or other == "Any" { return true }
+    if one == none { return false }
+    alloc room := kinds(other)
+    for kind in kinds(one) {
+        alloc there := kind in room
+        if kind[0] == "[" { there := there or "List" in room or list.any(room, proc(r) { return r[0] == "[" and fits(kind[1:-1], r[1:-1]) }) }
+        if kind[0] == "{" { there := there or "Dict" in room or list.any(room, proc(r) { return r[0] == "{" and fits(kind[1:-1], r[1:-1]) }) }
+        if not there { return false }
+    }
+    return true
+}
+
+# What a program that calls the one would notice if it got the other, or none.
+proc trouble(old: Dict, new: Dict): String? {
+    if old.params == none { return none }
+    if new.params == none { return "cannot be called any more" }
+    for i, p in old.params {
+        if i == length(new.params) { return f"takes no `{p.name}` any more" }
+        alloc now := new.params[i]
+        if p.usual != none and now.usual == none { return f"`{p.name}` cannot be left out any more" }
+        if p.usual != none and now.usual != p.usual { return f"`{p.name}` is {now.usual} if it is left out, and was {p.usual}" }
+        if not fits(p.type, now.type) { return f"`{now.name}` has to be {now.type}, and was {p.type ?? "anything"}" }
+    }
+    for p in new.params[length(old.params):] { if p.usual == none { return f"needs a value for `{p.name}`" } }
+    if old.gives != none and not fits(new.gives, old.gives) { return f"gives {new.gives ?? "anything"}, and gave {old.gives}" }
+    return none
+}
+
+# "std str.split(...)" and "builtin append 2": the part that names it, and all the rest.
+proc entry(line: String): Dict {
+    alloc words := str.split(line, " ", 2)
+    if words[0] != "std" { return {name: f"{words[0]} {words[1]}", counts: list.get(words, 2, "")} }
+    alloc d := declared(line[4:])
+    d.name := "std " + d.name
+    return d
+}
+
+proc compare(have: [String], old: [String], reasons: {String}): [String] {
+    alloc out := []
+    alloc now := {}
+    for line in have {
+        alloc e := entry(line)
+        now[e.name] := e
+    }
+    alloc used := {}
+    for line in old {
+        alloc e := entry(line)
+        alloc what := none
+        if not has_key(now, e.name) {
+            what := "is gone"
+        } elif has_key(e, "counts") {
+            alloc counts := str.words(now[e.name].counts)
+            if not list.all(str.words(e.counts), proc(n) { return n in counts }) { what := f"takes {now[e.name].counts} values, and took {e.counts}" }
+        } else {
+            what := trouble(e, now[e.name])
+        }
+        if what == none { continue }
+        used[e.name] := true
+        if not has_key(reasons, e.name) { append(out, f"{e.name} {what}") }
+    }
+    for name in dict.keys(reasons) { if not has_key(used, name) { append(out, f"{name} has a reason, and is as it was") } }
+    return out
+}
+
+proc main() {
+    if length(args) not in [2, 4] { exit_with_error("usage: omg tests/kept/names.omg FOLDER [LIST REASONS]") }
+    alloc have := names(args[1])
+    if length(args) == 2 {
+        for line in have { emit line }
+        return none
+    }
+    alloc reasons := {}
+    for line in files.lines(args[3]) {
+        for m in regex.find_all("^(option|builtin|kind|std) [^ ]+: ", line) { reasons[m.text[:-2]] := line[length(m.text):] }
+    }
+    alloc wrong := compare(have, [line for line in files.lines(args[2]) if line != "" and line[0] != "#"], reasons)
+    for line in wrong { emit line }
+    exit(length(wrong) > 0 ? 1 : 0)
+}
+
+main()

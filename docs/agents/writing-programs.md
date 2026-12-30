@@ -33,7 +33,7 @@ windows or sound do not work as JavaScript.
 Keep top-level code small: declare globals, define procs, call
 `main()`. Code inside procs gets fresh variables per call, real tail
 calls and closures that behave; top-level names are globals that every
-proc shares and that cannot be declared twice.
+proc shares.
 
 <!-- omg: part -->
 ```omg
@@ -175,7 +175,7 @@ emit f"{c.get()} (is Counter: {c is Counter})"   # 11 (is Counter: true)
 ```
 
 For lightweight single-instance encapsulation with private state (used
-widely in `tools/lib/http.omg` and `std/`), the **closure-object
+widely in `tools/` and `std/`), the **closure-object
 pattern** — state in locals, methods as nested procs, a frozen dict
 returned — remains idiomatic:
 
@@ -330,7 +330,7 @@ A file without such procs is one test, which fails if it ends with an exit code 
 | `examples/games/*.omg` | raw-mode terminal input, a game loop |
 | `tools/unix/*.omg` | command-line tools: args, files, stdin |
 | `tools/json.omg`, `tools/md2html.omg` | parsing text |
-| `tools/lib/http.omg` | the object pattern at scale, non-blocking sockets |
+| `std/http/loop.omg` | classes at scale, non-blocking sockets |
 | `tools/db/` | a SQL parser and a paged file format |
 | `tools/video/h264.omg` | heavy numeric code tuned for speed with byte lists |
 | `src/compiler.omg` | a lexer, parser and code generator with no closures or `try` |

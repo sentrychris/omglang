@@ -49,3 +49,10 @@ done
 wait
 cat "$FMT_W"/spaces?.out > "$FMT_W/spaces.out"
 fmt_says "programs with other spaces and empty lines come out the same" "$FMT_W/spaces.out"
+
+for fmt_i in 0 1 2 3; do
+    awk "NR % 4 == $fmt_i" "$FMT_W/files" | xargs "$FMT_W/fmt_test" --columns "20$fmt_i" 3 > "$FMT_W/columns$fmt_i.out" 2>&1 &
+done
+wait
+cat "$FMT_W"/columns?.out > "$FMT_W/columns.out"
+fmt_says "programs with columns that came by chance stay as they are the second time" "$FMT_W/columns.out"

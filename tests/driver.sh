@@ -210,10 +210,10 @@ fi
 if omg_linux; then
     cat > "$TMPDIR_TEST/large.omg" <<EOF
 ;;;omg
+import "std/str" as str
 if length(args) > 5 {
     import "$REPO_ROOT/src/omg.omg" as big
 }
-import "std/str" as str
 # The kilobytes in a line like "VmHWM:     1234 kB".
 proc line(name) {
     for l in str.split(read_file("/proc/self/status"), "\n") {
@@ -534,13 +534,13 @@ emit "shared begins"
 alloc table := {one: 1, two: 2}
 alloc calls := []
 proc count(what) { append(calls, what) return length(calls) }
-class Box { proc init(v) { self.v := v } proc get() { return self.v } }
+class Box { proc init(v) { self.v := v } proc get(times := 1, plus := 0) { return self.v * times + plus } }
 EOF
 cat > "$MANY/first.omg" <<'EOF'
 defer emit label + " ends"
 import "lib/shared.omg" as shared
 alloc label := "first"
-proc main() { return [label, shared.table["two"], shared.count(label), shared.Box(7).get()] }
+proc main() { return [label, shared.table["two"], shared.count(what: label), shared.Box(v: 6).get(plus: 1)] }
 emit main() + args[1:]
 EOF
 cat > "$MANY/second.omg" <<'EOF'
@@ -550,11 +550,11 @@ if length(args) > 0 {
     emit own.name
 }
 import "lib/shared.omg" as shared
-proc late() { return after }
+proc late(_, now := none) { return now ?? after }
 alloc by_name := late
-try { emit late() } except err: UndefinedIdentError { emit "not yet" }
+try { emit late(1) } except err: UndefinedIdentError { emit "not yet" }
 alloc after := [label, shared.count(label), length(args)]
-emit by_name()
+emit by_name(1, now: after)
 exit(3)
 EOF
 cat > "$MANY/third.omg" <<'EOF'
@@ -605,7 +605,7 @@ fi
 printf 'lib lib/shared.omg\nsecond second.omg\n' > "$MANY/with-lib"
 "$OMG_NATIVE" --build --many "$MANY/with-lib" "$MANY/two" >/dev/null 2>&1
 assert_eq "a program can be what another one imports" "shared begins
-[second, 1, 1]" "$({ "$MANY/two" lib; "$MANY/two" second; } 2>&1 | tr -d '\r' | sed -n '1p;$p')"
+[\"second\", 1, 1]" "$({ "$MANY/two" lib; "$MANY/two" second; } 2>&1 | tr -d '\r' | sed -n '1p;$p')"
 assert_contains "without a name it says which there are" "first, second, third" "$("$MANY/all" 2>&1)"
 assert_exit_code "and that is an error" 1 "$MANY/all" fourth
 "$OMG_NATIVE" --build "$MANY/first.omg" "$MANY/one" >/dev/null 2>&1
@@ -650,6 +650,91 @@ assert_contains "--help mentions --build"   "--build"   "$help_out"
 assert_exit_code "--help exits 0" 0 "$OMG_NATIVE" --help
 assert_exit_code "-h exits 0"     0 "$OMG_NATIVE" -h
 
+# === Mode 5b: --doc =====================================================
+section "Driver: omg --doc"
+assert_eq "--doc: a proc of the library" 'list.take(xs: List, n: Int): List
+
+  The first `n` items, or all if there are fewer.
+
+      list.take([5, 6, 7, 8], 2)             # [5, 6]
+
+  import "std/list" as list' "$("$OMG_NATIVE" --doc list.take)"
+assert_eq "--doc: a builtin, a word and an operator" "abs(x)
+return value
+return
+??  Nullish coalescing" "$({ "$OMG_NATIVE" --doc abs | head -1; "$OMG_NATIVE" --doc return | head -2; "$OMG_NATIVE" --doc '??' | head -1; } | tr -d '\r')"
+cat > "$TMPDIR_TEST/doc_own.omg" <<'EOF'
+;;;omg
+
+# doc_own.omg: a module of somebody. With two sentences.
+
+# How large it is. In metres.
+proc size(of: String,
+          more: Int := 1   # not less
+          ): Int { return 1 }
+proc silent(x) { return x }
+# Nobody sees this one.
+proc _own() { return 1 }
+
+class Box extends Dict {
+    # A box for so many things.
+    proc init(many) { self.many := many }
+
+    # Is it full?
+    proc full() { return false }
+}
+EOF
+sed -i '/^class Box/s/ extends Dict//' "$TMPDIR_TEST/doc_own.omg"
+assert_eq "--doc: a file of one's own" 'import "doc_own.omg" as doc_own
+
+  A module of somebody. With two sentences.
+
+  size      How large it is.
+  silent    silent(x)
+  Box       A box for so many things.
+  Box.full  Is it full?
+
+omg --doc doc_own.omg size tells all about the first of them.
+doc_own.size(of: String, more: Int := 1): Int
+
+  How large it is. In metres.
+
+  import "doc_own.omg" as doc_own        # line 6
+doc_own.Box(many)
+
+  A box for so many things.
+
+  Box.full  Is it full?
+
+  import "doc_own.omg" as doc_own        # line 13' "$(cd "$TMPDIR_TEST" && { "$OMG_NATIVE" --doc doc_own.omg; "$OMG_NATIVE" --doc doc_own.omg size; "$OMG_NATIVE" --doc doc_own.omg Box; } | tr -d '\r')"
+assert_eq "--doc: one that is found by its last name" "random.shuffle(xs: List): List" "$("$OMG_NATIVE" --doc shuffle | head -1 | tr -d '\r')"
+assert_contains "--doc: a word that is in several names" "list.sort_by" "$("$OMG_NATIVE" --doc sort)"
+assert_contains "--doc: a word that is only in what is said" "crypto  Checksums, and proof" "$("$OMG_NATIVE" --doc checksum)"
+assert_eq "--doc: what there is not" "omg --doc: nothing here is called 'qwertz'; 'omg --doc' lists all there is
+omg --doc: nothing here is called 'substring' (a part is written x[2:5])
+omg --doc: json has no 'load' (it is written json.parse(read_file(path)))
+omg --doc: list has no 'tak' (did you mean 'list.take'?)
+omg --doc: there is no file 'nowhere.omg'
+1" "$(cd "$TMPDIR_TEST"; for one in qwertz substring json.load list.tak nowhere.omg; do "$OMG_NATIVE" --doc "$one" 2>&1 > /dev/null; rc=$?; done | tr -d '\r'; "$OMG_NATIVE" --doc qwertz > /dev/null 2>&1; echo $?)"
+assert_contains "omg doc says how it is written" "did you mean 'omg --doc'?" "$("$OMG_NATIVE" doc 2>&1)"
+# Everything in the library and in the language has something to say, and the list of all has all.
+assert_eq "--doc knows all of the library and the language" "" "$("$OMG_NATIVE" -e 'import "src/doc.omg" as doc
+import "src/compiler.omg" as cc
+alloc [_, all] := doc.about([])
+for name in cc.cc_builtins {
+    if not doc.about([name])[0] { emit name }
+    if " " + name + " " not in str_spaces(all) { emit "not in the list: " + name }
+}
+proc str_spaces(text) { return list_join([c == "\n" ? " " : c for c in text], "") + " " }
+for name in cc.CC_STD {
+    alloc [found, text] := doc.about([name])
+    if not found or "\n  " + name + "  " not in all { emit name }
+    for item in doc.read(cc.cc_resolve_import_path("std/" + name, "")).items {
+        alloc [there, what] := doc.about([name + "." + item.name])
+        if not there or length(what) < 20 { emit name + "." + item.name }
+    }
+}' 2>&1 | head -20)"
+
 # Unknown file extension is rejected with a clear message.
 unknown_out=$("$OMG_NATIVE" foo.txt 2>&1) && unknown_rc=0 || unknown_rc=$?
 assert_contains "unknown extension reports type"  "unknown file type" "$unknown_out"
@@ -671,6 +756,19 @@ there is no option '--bild'; did you mean 'omg --build'?
 there is no option '-c'; did you mean 'omg -e'?
 there is no option '-x'; 'omg --help' lists them
 '.' is a folder, not a program" "$(tr -d '\r' <<< "$meant_out")"
+
+# A proc called main begins by itself in C, Go, Rust and Java.
+main_said() {
+    printf '%b' "$1" > "$TMPDIR_TEST/main_said.omg"
+    "$OMG_NATIVE" ${2:-} "$TMPDIR_TEST/main_said.omg" 2>&1 | tr -d '\r'
+}
+MAIN_ALONE="omg: main() does not start by itself: call it below, in a line of its own"
+assert_eq "a main that nobody calls" "$MAIN_ALONE" "$(main_said 'import "std/str" as str\nalloc n := 1\nproc main() { emit n }\n')"
+assert_eq "the same with parameters, on the interpreter" "$MAIN_ALONE" "$(main_said 'proc main(args) { emit 1 }\nproc other() { }\n' --vm)"
+assert_eq "a main that is called" "1" "$(main_said 'proc main() { emit 1 }\nmain()\n')"
+assert_eq "a main that is called by another proc" "" "$(main_said 'proc main() { emit 1 }\nproc run() { main() }\n')"
+assert_eq "a main in a program that does something" "2" "$(main_said 'proc main() { emit 1 }\nemit 2\n')"
+assert_eq "it is said beside the output, not in it" "" "$(main_said 'proc main() { emit 1 }\n' > /dev/null; "$OMG_NATIVE" "$TMPDIR_TEST/main_said.omg" 2> /dev/null)"
 
 # === Files that are not there ==========================================
 section "Driver: a file that cannot be read or written"
@@ -709,14 +807,35 @@ if [ -z "$OMG_WINDOWS" ]; then
     "$TMPDIR_TEST/anew/p" < "$TMPDIR_TEST/anew.in" > "$TMPDIR_TEST/anew.out" &
     exec 9> "$TMPDIR_TEST/anew.in"
     printf ';;;omg\nemit "new"\n' > "$TMPDIR_TEST/anew.omg"
-    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew/p" > /dev/null
+    ln -s anew/q "$TMPDIR_TEST/anew-link"
+    ln -s p "$TMPDIR_TEST/anew/q"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew-link" > /dev/null
+    assert_eq "a link to it stays one" "anew/q p" "$(readlink "$TMPDIR_TEST/anew-link" "$TMPDIR_TEST/anew/q" | tr '\n' ' ' | sed 's/ $//')"
+    rm "$TMPDIR_TEST/anew-link" "$TMPDIR_TEST/anew/q"
     assert_eq "a program that runs can be built again" "new" "$("$TMPDIR_TEST/anew/p" 2>&1)"
     exec 9>&-
     wait $!
     assert_eq "and goes on as it was" "0 old" "$? $(cat "$TMPDIR_TEST/anew.out")"
     (trap '' XFSZ; ulimit -f 4; "$OMG_NATIVE" --build "$REPO_ROOT/examples/hello_world.omg" "$TMPDIR_TEST/anew/p") > /dev/null 2>&1
     assert_eq "without room for the new one, the old one stays" "1 new p" "$? $("$TMPDIR_TEST/anew/p" 2>&1) $(ls -A "$TMPDIR_TEST/anew")"
+    # What is no file is written, and is as it was otherwise.
+    mkfifo -m 600 "$TMPDIR_TEST/anew.fifo"
+    wc -c < "$TMPDIR_TEST/anew.fifo" > "$TMPDIR_TEST/anew.out" &
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew.fifo" > /dev/null
+    wait $!
+    assert_eq "what is no file keeps its rights" "prw------- all" "$(ls -l "$TMPDIR_TEST/anew.fifo" | cut -c1-10) $([ "$(cat "$TMPDIR_TEST/anew.out")" -gt 10000 ] && echo all)"
 fi
+
+# Nothing goes over the program that it is made of.
+printf ';;;omg\nemit "mine"\n' > "$TMPDIR_TEST/mine.omg"
+cp "$TMPDIR_TEST/mine.omg" "$TMPDIR_TEST/mine.kept"
+for how in --build "--build --target c" --compile --emit-c --emit-js; do
+    mine=${how#--build}
+    [ "$mine" = "$how" ] && mine=""
+    out=$("$OMG_NATIVE" ${how%% *} "$TMPDIR_TEST/mine.omg" "$TMPDIR_TEST/../$(basename "$TMPDIR_TEST")/mine.omg" $mine 2>&1) && out="done: $out"
+    assert_contains "omg $how does not go over its own source" "is the program itself, so the result needs another name" "$out"
+done
+assert_eq "which stays as it was" "" "$(cmp "$TMPDIR_TEST/mine.omg" "$TMPDIR_TEST/mine.kept" 2>&1)"
 
 # === What a program that is made for later calls its files =============
 section "Driver: a built program does not say where it was made"
@@ -920,6 +1039,28 @@ assert_eq "--disasm of .omg prints the expected listing" \
     "$disasm_expected" "$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/disasm.omg" | tr -d '\r')"
 assert_eq "--disasm of .omgb prints the expected listing" \
     "$disasm_expected" "$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/disasm.omgb" | tr -d '\r')"
+
+# Arguments with names: the number of arguments has the number of the names above it (ADR 86).
+cat > "$TMPDIR_TEST/named.omg" <<'EOF'
+;;;omg
+proc deep(n, half := n // 2, way := "down") {
+    if n == 0 { return way }
+    alloc next := deep
+    return next(n - 1, way: way)
+}
+alloc start := deep
+emit start(way: "up", n: 300000)
+emit start(300000, way: "on")
+EOF
+"$OMG_NATIVE" --compile "$TMPDIR_TEST/named.omg" "$TMPDIR_TEST/named.omgb" >/dev/null
+named_disasm=$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/named.omg" | tr -d '\r')
+assert_contains "--disasm says which names a call has" 'CallValue(2, "way, n")' "$named_disasm"
+assert_eq "also when it reads bytecode" "$named_disasm" "$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/named.omgb" | tr -d '\r')"
+# A call at the end of a proc is one without stack, also where a default value is worked out on the way.
+assert_eq "300,000 calls with names inside each other" "up
+on" "$("$OMG_NATIVE" "$TMPDIR_TEST/named.omg" 2>&1 | tr -d '\r')"
+assert_eq "and on the interpreter" "up
+on" "$("$OMG_NATIVE" --vm "$TMPDIR_TEST/named.omg" 2>&1 | tr -d '\r')"
 
 # === Static module calls in --disasm =====================================
 section "Driver: static module calls"
@@ -1350,10 +1491,11 @@ assert_eq "--test: a test that ends the program is not a pass" "  FAIL  test_cou
           File \"ends_test.omg\", line 3, column 26, in test_count
             proc test_count() { test.eq(1, 2) }
                                      ^^
-  FAIL  the program ended before all of its tests had run: something in it calls exit()
-  FAIL  ends_test.omg (N ms)
+  FAIL  test_usage: it ended the program, with exit code 0
+        1 test after it did not run
+  FAIL  ends_test.omg (2 tests, N ms)
 ---
-1 test(s): 0 passed, 1 failed (N ms)
+2 test(s): 0 passed, 2 failed (N ms)
 exit code 1" "$(test_procs --test ends_test.omg)"
 printf ';;;omg\nimport "std/test" as test\nproc test_x() { test.eq(1, 1 }\n' > "$TMPDIR_TEST/test_procs/broken_test.omg"
 assert_contains "--test on a file that is not written correctly" "FAIL  broken_test.omg (" "$(test_procs --test broken_test.omg)"

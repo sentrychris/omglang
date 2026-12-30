@@ -32,6 +32,7 @@ starts another program (`cc`).
 | `omg f.omgb` | `run_omgb` |
 | `omg -e` / `--eval` | `run_source_text(code, "<eval>", args)` |
 | `omg --fmt [--check]` | `fmt_files` → `src/format.omg` (all of the one style, from tokens, [ADR 104](../adr/0104-one-way-to-write-a-program.md); `--check` exits 1 if any file differs) |
+| `omg --doc [NAME]` | `doc.about` in `src/doc.omg`: builtins, keywords and operators from `src/words.omg`, modules from the comments in their files; `help NAME` in the REPL too |
 | `omg --test [--only TEXT] [--all] [--timeout SECONDS] [path...]` | `run_tests` → `test_collect_files` finds the `*_test.omg` files, `test_names` their procs `test_*`. A file that has some runs in a process of its own through `omg -e` and `test_program`, a few lines that call `run` of `std/test` and note in a file which test runs, so that `test_wait` can name one that ends the program or takes longer than SECONDS (600); any other file runs as it is and counts as one test. `--cover`: [below](#srccoveromg-which-statements-ran) |
 | REPL | `run_repl`, `repl_compile_and_run` (globals persist: `compile_source_with_globals`) |
 | `--compile` | `compile_only` |
@@ -243,6 +244,14 @@ to be silent (`tests/types.sh`); the fuzzer, whose reference interpreter complai
 when one of `failing_nodes()` goes well; and, by hand, a VM that notes the
 lines that run, against the lines that were never read here.
 
+### `src/outdated.omg`: what will go away?
+
+`omg --check` also names the lines that use something with a comment
+`# Outdated since 0.4.0: use list.min(xs).` above it ([ADR 83](../adr/0083-what-stays.md#how-outdated-things-are-marked)).
+The compiler notes every `module.name` while it checks (`cc_members_used`), so shadowed names are
+no trouble; this file reads the comments and picks those that are marked. The language server
+reads the same comments with `marks()`, and finds the uses itself.
+
 ## The bytecode (`.omgb`)
 
 Defined three times, in `src/compiler.omg` (writer), `src/vm.omg`
@@ -400,6 +409,16 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   that was called under the name `f$`. `display_name` leaves the number
   out of tracebacks.
 
+- **Arguments with names** ([ADR 86](../adr/0086-arguments-with-names.md), "Arguments with names" in
+  `compiler.omg`): where the compiler knows the parameters, `cc_put_in_place` makes the call one without
+  names. Elsewhere the number in CALL_VALUE and CALL_METHOD has the number K of the list of names above its 16 lowest
+  bits: `g(1, width: 3)` is CALL_VALUE `2 | K << 16`. For each such number N, `cc_make_versions` writes a version
+  `f$N` for every proc that can take these names, as `f$1` for fewer arguments, and the back ends find it in the
+  same places: `vm_version`, `c_arity_check`, `f.named` in JavaScript, the rows behind the shorter versions in machine code. For a method N
+  counts the object too. The names of number K are the parameters of a proc `__omg_names_K`, which only messages read.
+  Take `arg_count()` in `backend.omg` for how many values such a call takes from the stack.
+  A default value in the middle that is no literal is a version too, `f$(i | K << 16)` where K stands for `=height`.
+
 ## `src/vm.omg`: the interpreter
 
 The same machine written in OMG and run by whatever runtime `omg` was
@@ -450,6 +469,31 @@ In JavaScript all procs of the program's own file stay, because what is around i
 can call them: `omg_func_table.get("name").fn(...)`. The VM runs programs as they
 are. A new instruction needs its line in `STACK_EFFECTS`; without it more stays
 than has to.
+
+### Small procs without a call: `src/backends/small.omg`
+
+The first thing that `mg_setup` does with a program for machine code, on both
+processors ([ADR 109](../adr/0109-small-procs-without-a-call.md)). `choose` picks
+the calls, `small_one` gets a proc ready with the small ones in it, `put` writes
+its code in place of a call. A proc that is called nowhere after that is left out.
+
+- The variables of such a proc are `proc:variable` in the caller. An argument that
+  is a constant, or a variable that nothing in between can change (`stands`), needs
+  none. Behind the code comes `LET_GO` for the others, so when a proc ends, nothing in a
+  variable with a `:` is left, unless an error was caught in it. With a `;` it
+  belongs to a call that was the last thing the caller did, and ends with it.
+- Where several ways through the code meet, the answer is in the variable `proc:`,
+  if values of the caller wait on the stack; those are read after it.
+- A place (`mg_places`) whose file has a number behind the last of `mg_files` stands for
+  row `file - length(mg_files)` of `mg_calls`: `[proc, its file, file and place of the
+  call]`, or -1 and 0 if the caller was gone by then. `gen_tables` writes these
+  rows for the traceback, `hosted_map` for `--profile`. Use `rt_trace_deep` and
+  `rt_trace_line` for a place, never the file of a row as it is.
+- An instruction that is new goes into `FITS` with about how much machine code
+  it makes, if it may stand in a small proc. One that jumps goes into `JUMPS`, too, and in
+  both cases `names_fit`, `stands` and `sets` have to hold for it: whatever can change
+  a variable of the file is in `RUNS`, or a builtin that is not in `quick`.
+- With `--debug`, and in the build that counts steps, all calls stay.
 
 ### What is certain: `src/backends/kinds.omg`
 
@@ -817,10 +861,11 @@ as C structs, with their sizes checked.
 
 `core.omg` (values, memory, strings, lists, dicts, errors), `float.omg`
 (parsing and printing floats, x87 maths), `builtins.omg` (every
-`bi_*` and `rt_bi_init`), `coroutines.omg` (procs with a stack of their
+`bi_*` and `rt_bi_init`), `ciphers.omg` (what `std/crypto` stands on), `coroutines.omg` (procs with a stack of their
 own that can stand still, for generators and tasks; the other back ends
 and the VM have theirs, [as told here](../engineering/2026-12-29-tasks.md)), and one system layer, `linux.omg` (with
-`macos.omg` on macOS) or `windows.omg` (`os_*` procs). They are joined and compiled on every
+`macos.omg` on macOS) or `windows.omg` (`os_*` procs). They are joined (`runtime_parts` in `native-x64.omg`
+says which, for everybody) and compiled on every
 `--build` (about 0.1 s) in **raw mode**: one untagged 64-bit word per
 value, wrapping arithmetic, UPPER_CASE top-level Int `alloc` as
 constants, memory and system calls through reserved names (`__peek64`,
@@ -841,7 +886,13 @@ their calls (`MOST` instructions, `MOST_WORK` of them more than reading a
 name), with their variables renamed (`name$3`), and `SETTLE` in front of a
 body that changes anything: what was read before it has to be loaded by
 then. [`rows.omg`](../../src/backends/rows.omg), which `kinds.omg` uses as
-well, turns rows of tests of numbers into a `SWITCH`. Only procs the
+well, turns rows of tests of numbers into a `SWITCH`. An intrinsic such as
+`__aes_there` is a whole loop, written by hand in
+[`ciphers.omg`](../../src/backends/ciphers.omg) or
+[`digests.omg`](../../src/backends/digests.omg) for both processors: it is
+code of its own that is called, takes RDI, RSI, RCX and RDX, and may
+change RAX, R11 and the first six vector registers (on ARM v0 to v5 and
+v16 to v31) besides ([ADR 123](../adr/0123-secrets-in-constant-steps.md)). Only procs the
 program reaches are linked. All the rules and intrinsics: [`docs/12-raw-mode.md`](../12-raw-mode.md).
 `omg --build --raw` builds a program of your own in it (`generate_raw`);
 `generate_bare` makes a kernel image.

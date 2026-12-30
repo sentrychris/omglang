@@ -208,6 +208,65 @@ line=[abc]"
 actual=$(printf 'abc\r\n' | "$TMPDIR_TEST/readline_crlf")
 assert_eq "stdin_readline: strips trailing CRLF" "$expected" "$actual"
 
+section "Builtins: input is read as it comes"
+
+# Whoever writes the second half waits for an answer to the first, as somebody at a
+# terminal does. A program that wants to have all of it before it looks at the
+# first line would wait for ever.
+cat > "$TMPDIR_TEST/as_it_comes.omg" <<'EOF'
+;;;omg
+proc answer(name) {
+    alloc h := file_open(args[1] + name, "w")
+    file_write(h, "!")
+    file_close(h)
+}
+alloc input := none
+if args[2] == "lines" {
+    emit stdin_readline()
+    answer(".1")
+    emit stdin_readline()
+    emit stdin_read()
+} else {
+    input := file_open("/dev/stdin", "rb")
+    emit bytes_to_string(tcp_read(input, 100))
+    answer(".1")
+    emit file_read(input, 4)
+    emit bytes_to_string(tcp_read(input, 6))
+    emit tcp_read(input, 100)
+}
+emit stdin_readline()
+EOF
+
+as_it_comes() {
+    local name="$1" how="$2" answer="$TMPDIR_TEST/as_it_comes.$RANDOM"
+    shift 2
+    local expected actual rest
+    if [ "$how" = lines ]; then
+        rest='two\r\nthree\nfour'
+        expected=$'one\ntwo\nthree\nfour\nfalse'
+    else
+        rest='two\nthree\n'
+        expected=$'one\n\n[116, 119, 111, 10]\nthree\n\n[]\nfalse'
+    fi
+    actual=$( (
+        echo one
+        for _ in $(seq 400); do
+            [ -e "$answer.1" ] && break
+            sleep 0.05
+        done
+        [ -e "$answer.1" ] && printf "$rest"
+    ) | "$@" "$answer" "$how" | tr -d '\r')
+    assert_eq "$name" "$expected" "$actual"
+}
+as_it_comes "stdin_readline: omg" lines "$OMG_NATIVE" "$TMPDIR_TEST/as_it_comes.omg"
+as_it_comes "tcp_read of stdin: omg" pieces "$OMG_NATIVE" "$TMPDIR_TEST/as_it_comes.omg"
+as_it_comes "stdin_readline: the interpreter" lines "$OMG_NATIVE" --vm "$TMPDIR_TEST/as_it_comes.omg"
+if command -v node >/dev/null 2>&1; then
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/as_it_comes.omg" "$TMPDIR_TEST/as_it_comes.js"
+    as_it_comes "stdin_readline: JavaScript" lines node "$TMPDIR_TEST/as_it_comes.js"
+    as_it_comes "tcp_read of stdin: JavaScript" pieces node "$TMPDIR_TEST/as_it_comes.js"
+fi
+
 section "Builtins: stdin_read / stdin_read_bytes"
 
 # stdin_read() slurps all of stdin to EOF as a UTF-8 string. The
@@ -1145,6 +1204,32 @@ false
     done
 fi
 
+# std/zones has the past of all zones for systems without files of it. Where there are files of
+# the same release, both have to say the same at each change and at moments between them.
+cat > "$TMPDIR_TEST/zones_past.omg" <<'EOF'
+;;;omg
+import "std/random" as random
+import "std/str" as str
+import "std/time" as time
+import "std/zones" as zones
+alloc r := random.Source(5)
+alloc names := zones.names()
+for [_, its] in zones._OTHERS { for each in its { append(names, str.split(each, " ")[0]) } }
+emit length(names) > 590
+for name in names {
+    alloc files := time._zone_file("/usr/share/zoneinfo/" + name)
+    if files == none { continue }           # some are in a package of their own
+    alloc table := time._by_table(name)
+    alloc moments := [r.between(0, 4102444800) for _ in 0..40]
+    for sec in files.times { if sec > 3600 { append(moments, sec - 1) append(moments, sec) append(moments, sec + 3600) } }
+    alloc wrong := [time.iso(sec * 1000) for sec in moments if time._clock_at(files, sec) != time._clock_at(table, sec)]
+    if length(wrong) > 0 { emit f"{name}: {length(wrong)} differ, the first at {wrong[0]}" }
+}
+EOF
+if [ "$(head -n 1 /usr/share/zoneinfo/tzdata.zi 2>/dev/null)" = "# version $(sed -n 's/.*from release \([0-9a-z]*\) of the IANA.*/\1/p' std/zones.omg)" ]; then
+    assert_eq "std/zones: the past of all zones is that of the system's files" "true" "$("$OMG_NATIVE" "$TMPDIR_TEST/zones_past.omg" 2>&1)"
+fi
+
 # std/path: what separates the parts of a path is up to the system. It takes the variable OS
 # for that, so both ways can be tried on every one.
 cat > "$TMPDIR_TEST/path_ways.omg" <<'EOF'
@@ -1155,6 +1240,7 @@ for p in ["\\a", "C:/a", "C:\\a", "C:a", "C:", ":a", "a\\b/", "\\\\pc\\share\\x"
 }
 emit [path.normalize("C:\\foo\\bar\\..\\baz\\"), path.join("C:\\a", "b\\..\\c"), path.join("C:", "foo"), path.join("d", "one\\"), path.join("d", "\\x"), path.join("d", "..\\x")]
 emit [path.dirname("C:/"), path.basename("C:/"), path.with_ext("a.b\\c", "d"), path.stem("a\\b.c"), path.ext("a.b\\c")]
+emit [path.join_all(p) for p in [["C:", "a"], ["C:a", "..", "b"], ["./C:", "a", "b"], ["a", "C:", "..", "b"], ["C:/", "..", "a"], ["a", "b\\..", "\\c", "d"]]]
 EOF
 assert_eq "std/path on Windows: \\ separates, and there are drives" '["\\a", true, "/a", "/", "a", ["/", "a"]]
 ["C:/a", true, "C:/a", "C:/", "a", ["C:/", "a"]]
@@ -1165,7 +1251,8 @@ assert_eq "std/path on Windows: \\ separates, and there are drives" '["\\a", tru
 ["a\\b/", false, "a/b", "a", "b", ["a", "b"]]
 ["\\\\pc\\share\\x", true, "//pc/share/x", "//pc/share/", "x", ["//pc/share/", "x"]]
 ["C:/foo/baz", "C:/a/c", "C:foo", "d/one", "/x", "x"]
-["C:/", "", "a.b/c.d", "b", ""]' "$(OS=Windows_NT "$OMG_NATIVE" "$TMPDIR_TEST/path_ways.omg" 2>&1 | tr -d '\r')"
+["C:/", "", "a.b/c.d", "b", ""]
+["C:a", "C:b", "C:a/b", "a/b", "C:/a", "/c/d"]' "$(OS=Windows_NT "$OMG_NATIVE" "$TMPDIR_TEST/path_ways.omg" 2>&1 | tr -d '\r')"
 assert_eq "std/path elsewhere: \\ and : are letters of a name" '["\\a", false, "\\a", ".", "\\a", ["\\a"]]
 ["C:/a", false, "C:/a", "C:", "a", ["C:", "a"]]
 ["C:\\a", false, "C:\\a", ".", "C:\\a", ["C:\\a"]]
@@ -1175,7 +1262,8 @@ assert_eq "std/path elsewhere: \\ and : are letters of a name" '["\\a", false, "
 ["a\\b/", false, "a\\b", ".", "a\\b", ["a\\b"]]
 ["\\\\pc\\share\\x", false, "\\\\pc\\share\\x", ".", "\\\\pc\\share\\x", ["\\\\pc\\share\\x"]]
 ["C:\\foo\\bar\\..\\baz\\", "C:\\a/b\\..\\c", "C:/foo", "d/one\\", "d/\\x", "d/..\\x"]
-[".", "C:", "a.d", "a\\b", ".b\\c"]' "$(OS=other "$OMG_NATIVE" "$TMPDIR_TEST/path_ways.omg" 2>&1 | tr -d '\r')"
+[".", "C:", "a.d", "a\\b", ".b\\c"]
+["C:/a", "b", "C:/a/b", "a/b", "a", "a/b\\../\\c/d"]' "$(OS=other "$OMG_NATIVE" "$TMPDIR_TEST/path_ways.omg" 2>&1 | tr -d '\r')"
 
 # Files with such names, found with read_dir, are the ones that std/path and std/files open.
 cat > "$TMPDIR_TEST/path_names.omg" <<'EOF'

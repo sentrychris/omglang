@@ -106,6 +106,10 @@ omg_c_compiler() {
     fi
 }
 
+# What the C compiler is told where a test asks what a program does and not how fast.
+QUICK_C_FLAGS="-O0 -include $REPO_ROOT/tests/quick.h"
+case "$REPO_ROOT" in *[[:space:]]*) QUICK_C_FLAGS="-O0" ;; esac
+
 # `build_for_test <in.omg> <out>`: a large test program as an executable.
 # Where omg builds through C it asks for the best code there is, which
 # takes the C compiler minutes for a program with a window and all that
@@ -118,7 +122,7 @@ build_for_test() {
         "$OMG_NATIVE" --build "$1" "$2"
         return
     fi
-    "$OMG_NATIVE" --emit-c "$1" "$2.c" && "$(omg_c_compiler)" -O0 -w "$2.c" -o "$2" -lm -ldl
+    "$OMG_NATIVE" --emit-c "$1" "$2.c" && "$(omg_c_compiler)" $QUICK_C_FLAGS -w "$2.c" -o "$2" -lm -ldl
 }
 
 # The first four bytes of a file, in hex: 7f454c46 for ELF, 4d5a.... for

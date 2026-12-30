@@ -24,259 +24,24 @@
 # a broken line than an attack (docs/adr/0014-revoked-certificates.md).
 
 import "util.omg" as u
-import "sha.omg" as sha
 import "x509.omg" as x509
+import "../../std/tls/answers.omg" as answers
+import "../../std/tls/der.omg" as der
 import "../lang/say.omg" as say
 
-# Clocks differ a little: an answer or a list may be from this many
-# seconds in the future.
-alloc CLOCK_ERROR := 300
-
-proc broken() {
-    raise("broken DER")
-}
-
-# The one element that all of b is.
-proc only_element(b, tag) {
-    alloc t := x509.tlv(b, 0, length(b))
-    if t == false or t[0] != tag or t[2] != length(b) {
-        broken()
-    }
-    return t
-}
-
-# The elements inside element t. Nothing here has many, but for the entries
-# of a list, which entry_at() reads. The limit keeps those who send eight
-# megabytes of tiny elements from filling the memory with their places.
-alloc MOST_INSIDE := 100
-
-proc inside(b, t) {
-    alloc out := []
-    alloc p := t[1]
-    loop p < t[2] {
-        alloc e := x509.tlv(b, p, t[2])
-        if e == false or length(out) == MOST_INSIDE {
-            broken()
-        }
-        append(out, e)
-        p := e[2]
-    }
-    return out
-}
-
-# The one element inside element t.
-proc within(b, t) {
-    alloc parts := inside(b, t)
-    if length(parts) != 1 {
-        broken()
-    }
-    return parts[0]
-}
-
-# An element's bytes without tag and length.
-proc content(b, t) {
-    return b[t[1]:t[2]]
-}
-
-# The bytes of a signature (a "bit string" of whole bytes).
-proc signature_at(b, t) {
-    if t[0] != 0x03 or t[2] <= t[1] or b[t[1]] != 0 {
-        broken()
-    }
-    return b[t[1] + 1:t[2]]
-}
-
-# [kind, hash] of the signature method in element t, as x509.method_at.
-proc method_of(b, t) {
-    if t[2] - t[1] > 200 {
-        broken()
-    }
-    return x509.method_at(b, t)
-}
-
-proc time_at(b, t) {
-    # in UTC, to the second, as DER has it: "261105120000Z"
-    alloc size := 13
-    if t[0] == 0x18 {
-        size := 15
-    } elif t[0] != 0x17 {
-        broken()
-    }
-    if t[2] - t[1] != size or b[t[2] - 1] != 90 {
-        broken()
-    }
-    return x509.time_of(b, t)
-}
-
-# An extension: [identifier, critical, its value's element].
-proc extension_at(b, t) {
-    alloc parts := inside(b, t)
-    alloc n := length(parts)
-    if n < 2 or n > 3 or parts[n - 1][0] != 0x04 {
-        broken()
-    }
-    return [x509.oid(b, parts[0][1], parts[0][2]), n == 3 and b[parts[1][1]] != 0, parts[n - 1]]
-}
+# Clocks differ a little: a list may be from this many seconds in the
+# future, as an answer may.
+alloc CLOCK_ERROR := answers.CLOCK_ERROR
 
 # --- answers (OCSP) -------------------------------------------------------------------
-
-# Who may sign an answer: the authority `by` itself, and whom it gave a
-# certificate for just this work, which then lies beside the answer. What
-# lies there is the server's choice, so not many are looked at.
-proc signers(b, certs, by, now) {
-    alloc out := [by]
-    if length(certs) > 4 {
-        certs := certs[:4]
-    }
-    for t in certs {
-        alloc c := x509.parse(b[t[3]:t[2]])
-        if c != false and c.issuer == by.subject and c.eku != false and "1.3.6.1.5.5.7.3.9" in c.eku {
-            alloc current := c.not_before <= now + CLOCK_ERROR and now <= c.not_after
-            if current and not c.unknown and (c.usage < 0 or (c.usage & 0x80) != 0) and x509.signed_by(c, by) {
-                append(out, c)
-            }
-        }
-    }
-    return out
-}
-
-# Whether an answer's name for a certificate means certificate c, which
-# `by` issued.
-proc means(b, id, c, by) {
-    alloc parts := inside(b, id)
-    if length(parts) != 4 or content(b, parts[3]) != c.serial {
-        return false
-    }
-    alloc alg := inside(b, parts[0])
-    alloc kind := x509.oid(b, alg[0][1], alg[0][2])
-    alloc issuer := content(b, parts[1])
-    alloc key := content(b, parts[2])
-    if kind == "1.3.14.3.2.26" {
-        return issuer == sha.sha1(c.issuer) and key == sha.sha1(by.key)
-    }
-    alloc name := x509.hash_name(kind)
-    return name != "" and issuer == sha.hash(name, c.issuer) and key == sha.hash(name, by.key)
-}
-
-alloc NOTHING_SAID := ["", 0, 0]
-
-proc read_answer(b, c, by, now) {
-    alloc top := inside(b, only_element(b, 0x30))
-    # 0 is "successful"; the others are excuses, and carry no signature
-    if content(b, top[0]) != to_bytes([0]) or length(top) != 2 {
-        return NOTHING_SAID
-    }
-    alloc wrapped := inside(b, within(b, top[1]))
-    if length(wrapped) != 2 or x509.oid(b, wrapped[0][1], wrapped[0][2]) != "1.3.6.1.5.5.7.48.1.1" {
-        return NOTHING_SAID
-    }
-    # from here on it is the "basic" answer inside
-    b := content(b, wrapped[1])
-    alloc parts := inside(b, only_element(b, 0x30))
-    alloc certs := []
-    if length(parts) == 4 and parts[3][0] == 0xA0 {
-        certs := inside(b, within(b, parts[3]))
-    } elif length(parts) != 3 {
-        broken()
-    }
-    alloc f := inside(b, parts[0])
-    alloc i := 0
-    # maybe a version, then who answers, and when. The signature will tell
-    # whether it is one of those who may; the name adds nothing to that
-    if f[0][0] == 0xA0 {
-        i := 1
-    }
-    i += 2
-    if length(f) > i + 1 {
-        for e in inside(b, within(b, f[i + 1])) {
-            if extension_at(b, e)[1] {
-                return NOTHING_SAID
-            }
-        }
-    }
-    for one in inside(b, f[i]) {
-        alloc s := inside(b, one)
-        if not means(b, s[0], c, by) {
-            continue
-        }
-        alloc from := time_at(b, s[2])
-        alloc until := 0
-        alloc k := 3
-        loop k < length(s) {
-            if s[k][0] == 0xA0 {
-                until := time_at(b, within(b, s[k]))
-            } else {
-                for e in inside(b, within(b, s[k])) {
-                    if extension_at(b, e)[1] {
-                        return NOTHING_SAID
-                    }
-                }
-            }
-            k += 1
-        }
-        if from > now + CLOCK_ERROR or until < now {
-            return NOTHING_SAID
-        }
-        # is it the authority who says so?
-        alloc method := method_of(b, parts[1])
-        alloc signed := b[parts[0][3]:parts[0][2]]
-        alloc believed := false
-        for who in signers(b, certs, by, now) {
-            if not believed and x509.verify(who, method[0], method[1], signed, signature_at(b, parts[2])) {
-                believed := true
-            }
-        }
-        if not believed {
-            return NOTHING_SAID
-        }
-        if s[1][0] == 0x80 {
-            return ["good", 0, from]
-        }
-        if s[1][0] == 0xA1 {
-            alloc when := false
-            try {
-                when := time_at(b, inside(b, s[1])[0])
-            } except { }
-            return ["revoked", when, from]
-        }
-        # "unknown": the authority has never heard of it
-        return NOTHING_SAID
-    }
-    return NOTHING_SAID
-}
-
-# What the answer b, in DER, says about certificate c, which `by`
-# issued: [word, when, from]. The word is "good", "revoked" (then `when`
-# says since when, or is false when that cannot be read), or "" when the answer is of no use: damaged, signed by
-# somebody else, out of date, or about something else. `from` is when the
-# authority said so. Times are in seconds since 1970.
-proc answer(b, c, by, now) {
-    alloc said := NOTHING_SAID
-    try {
-        said := read_answer(b, c, by, now)
-    } except e {
-        return NOTHING_SAID
-    }
-    return said
-}
 
 # What the server sent along (an answer, or false) about the first
 # certificate of `chain`, which is checked already: [problem, proof].
 # problem is "" when there is nothing against it. proof is the time from
 # which the authority's word is that it is good, or none.
 proc stapled(chain, sent, now) {
-    alloc c := chain[0]
-    alloc said := NOTHING_SAID
-    if sent != false and length(chain) > 1 {
-        said := answer(sent, c, chain[1], now)
-    }
-    if said[0] == "revoked" {
-        return [problem(c, said[1]), none]
-    }
-    if said[0] != "good" and c.must_staple {
-        return [say.of("its certificate promises proof that it was not revoked, and the server sent none"), none]
-    }
-    return ["", said[0] == "good" ? said[2] : none]
+    alloc [why, proof] := answers.stapled(chain, sent == false ? none : sent, now)
+    return [x509.reason(why), proof]
 }
 
 # --- lists (CRLs) ---------------------------------------------------------------------
@@ -287,53 +52,53 @@ proc stapled(chain, sent, now) {
 proc entry_at(b, from, to) {
     alloc t := x509.tlv(b, from, to)
     if t == false or t[0] != 0x30 {
-        broken()
+        der.broken()
     }
     alloc serial := x509.tlv(b, t[1], t[2])
     if serial == false or serial[0] != 0x02 {
-        broken()
+        der.broken()
     }
     alloc date := x509.tlv(b, serial[2], t[2])
     if date == false {
-        broken()
+        der.broken()
     }
     alloc more := false
     if date[2] < t[2] {
         more := x509.tlv(b, date[2], t[2])
         if more == false or more[0] != 0x30 or more[2] != t[2] {
-            broken()
+            der.broken()
         }
     }
     return [serial[1], serial[2], date, more, t[2]]
 }
 
 proc read_list_inner(b) {
-    alloc parts := inside(b, only_element(b, 0x30))
+    alloc parts := answers.inside(b, der.only(b, 0x30))
     if length(parts) != 3 {
-        broken()
+        der.broken()
     }
-    alloc method := method_of(b, parts[1])
+    alloc method := answers.method_of(b, parts[1])
     alloc l := {
         b: b, issuer: false, from: 0, until: 0, kind: method[0], hash: method[1],
-        signed: parts[0], sig: signature_at(b, parts[2]), signer: false,
+        signed: parts[0], sig: answers.signature_at(b, parts[2]), signer: false,
         first: 0, end: 0, extensions: false, count: -1, names: false, users: false, cas: false
     }
-    alloc f := inside(b, parts[0])
+    alloc f := answers.inside(b, parts[0])
     alloc i := 0
     if f[0][0] == 0x02 {
         i := 1
     }
     if b[f[i][3]:f[i][2]] != b[parts[1][3]:parts[1][2]] {
         # signed in another way than it says inside
-        broken()
+        der.broken()
     }
     l.issuer := b[f[i + 1][3]:f[i + 1][2]]
-    l.from := time_at(b, f[i + 2])
+    l.from := x509.time_of(b, f[i + 2])
     # every public authority says when the next list comes; one that does
     # not is of no use here (until stays 0)
     i += 3
     if i < length(f) and (f[i][0] == 0x17 or f[i][0] == 0x18) {
-        l.until := time_at(b, f[i])
+        l.until := x509.time_of(b, f[i])
         i += 1
     }
     if i < length(f) and f[i][0] == 0x30 {
@@ -346,7 +111,7 @@ proc read_list_inner(b) {
         i += 1
     }
     if i != length(f) {
-        broken()
+        der.broken()
     }
     return l
 }
@@ -355,10 +120,10 @@ proc read_list_inner(b) {
 # distribution point" in element v.
 proc read_scope(l, v) {
     alloc b := l.b
-    for part in inside(b, within(b, v)) {
+    for part in answers.inside(b, answers.within(b, v)) {
         alloc tag := part[0]
         if tag == 0xA0 {
-            alloc name := within(b, part)
+            alloc name := answers.within(b, part)
             l.names := []
             if name[0] == 0xA0 {
                 l.names := x509.web_names(b, name[1], name[2])
@@ -386,8 +151,8 @@ proc unknown_condition() {
 proc look_through(l) {
     alloc b := l.b
     if l.extensions != false {
-        for t in inside(b, within(b, l.extensions)) {
-            alloc e := extension_at(b, t)
+        for t in answers.inside(b, answers.within(b, l.extensions)) {
+            alloc e := answers.extension_at(b, t)
             if e[0] == "2.5.29.28" {
                 read_scope(l, e[2])
             } elif e[1] {
@@ -401,8 +166,8 @@ proc look_through(l) {
     loop p < l.end {
         alloc one := entry_at(b, p, l.end)
         if one[3] != false {
-            for t in inside(b, one[3]) {
-                if extension_at(b, t)[1] {
+            for t in answers.inside(b, one[3]) {
+                if answers.extension_at(b, t)[1] {
                     unknown_condition()
                 }
             }
@@ -478,7 +243,7 @@ proc on_list(l, serial) {
         if one[1] - one[0] == n and b[one[0]:one[1]] == serial {
             alloc when := false
             try {
-                when := time_at(b, one[2])
+                when := x509.time_of(b, one[2])
             } except { }
             return when
         }
@@ -596,10 +361,7 @@ proc text_of(c) {
 # What to tell the user about certificate c, revoked at `when` (false when
 # that is not known).
 proc problem(c, when) {
-    if type_of(when) == type_of(false) {
-        return say.fill("its certificate ({1}) was revoked by {2}", [text_of(c), c.issuer_text])
-    }
-    return say.fill("its certificate ({1}) was revoked by {2} on {3}", [text_of(c), c.issuer_text, x509.day_text(when)])
+    return x509.reason(answers.revoked(c, type_of(when) == type_of(false) ? none : when))
 }
 
 # Look for the certificates of `chain` (the server's own first, the

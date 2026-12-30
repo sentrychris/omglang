@@ -1,6 +1,6 @@
 # 128. Programs with windows, as people know them
 
-2026-12-30. Proposed. Part of L67, after [ADR 82](0082-the-same-omg-on-every-system.md): where systems differ, the runtime makes up
+2026-12-30. Accepted; built and tested. Part of L67, after [ADR 82](0082-the-same-omg-on-every-system.md): where systems differ, the runtime makes up
 for it.
 
 ## Context

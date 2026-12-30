@@ -100,6 +100,7 @@ Rebuilding dicts, and asking them for what may not be there. [More](dict.md)
 - [`dict.get(d: Dict, key, default_val := none)`](dict.md#get): The value of a key, or `default_val` if there is no such key.
 - [`dict.copy(d: Dict): Dict`](dict.md#copy): A dict of its own with the same keys and values.
 - [`dict.merge(a: Dict, b: Dict): Dict`](dict.md#merge): What is in `a` and in `b`.
+- [`dict.options(given: Dict, usual: Dict, who: String): Dict`](dict.md#options): The settings of a call: those that are usual, with the given ones in their place.
 - [`dict.is_empty(d: Dict): Bool`](dict.md#is_empty): Is nothing in it?
 - [`dict.from_items(pairs: List): Dict`](dict.md#from_items): A dict out of pairs of a key and a value.
 - [`dict.filter(d: Dict, fn: Proc | Dict): Dict`](dict.md#filter): Only the entries that `fn(key, value)` says true to.
@@ -163,6 +164,24 @@ More to calculate with. [More](math.md)
 - [`math.stddev(xs: List): Float`](math.md#stddev): The square root of the variance, which is in the same unit as the numbers.
 - [`math.make_rng(seed: Int): Dict`](math.md#make_rng): Numbers that look like chance and are the same each time for the same `seed`.
 
+## std/decimal
+
+Exact numbers with digits behind the point, for money and everything else that is counted in tens. [More](decimal.md)
+
+- [`decimal.Decimal(n: Int, places: Int, big: List?)`](decimal.md#decimal): An exact number.
+- [`round(places: Int := 0, way: String := "half_even"): Decimal`](decimal.md#decimalround): Rounded to so many places behind the point.
+- [`divide(by: Decimal | Int, places: Int, way: String := "half_even"): Decimal`](decimal.md#decimaldivide): Divided by a number, and rounded once, to so many places.
+- [`fixed(places: Int, group: String := "", point: String := "."): String`](decimal.md#decimalfixed): A text with exactly so many places, for people.
+- [`places(): Int`](decimal.md#decimalplaces): How many digits it has behind the point.
+- [`abs(): Decimal`](decimal.md#decimalabs): The same number without its sign.
+- [`sign(): Int`](decimal.md#decimalsign): -1 for a number below 0, 1 for one above, and 0 for 0.
+- [`to_int(): Int`](decimal.md#decimalto_int): The same number as an Int.
+- [`to_data(): String`](decimal.md#decimalto_data): Its text, which is what JSON, YAML and others write for it, without zeros at the end.
+- [`to_float(): Float`](decimal.md#decimalto_float): The Float that is nearest to it.
+- [`decimal.of(value: String | Int | Decimal): Decimal`](decimal.md#of): The number that a text, an Int or another Decimal stands for.
+- [`decimal.from_float(value: Float | Int): Decimal`](decimal.md#from_float): The number that a Float is shown as, with the fewest digits that mean this Float.
+- [`decimal.share(amount: String | Int | Decimal, weights: List, places: Int): [Decimal]`](decimal.md#share): An amount in parts that are as large as `weights` say, each with so many places, without losing or winning anything: together they are the amount.
+
 ## std/random
 
 Numbers, choices and words that nobody can foresee. [More](random.md)
@@ -176,6 +195,22 @@ Numbers, choices and words that nobody can foresee. [More](random.md)
 - [`random.shuffle(xs: List): List`](random.md#shuffle): The items of a list in any order, as a new list.
 - [`random.sample(xs: List, n: Int): List`](random.md#sample): `n` items of a list, each at most once, in any order.
 - [`random.token(n: Int := 32): String`](random.md#token): A word of `n` small letters and digits that nobody can guess: for a password, a link that is only for some, the number of a session.
+
+## std/uuid
+
+Names for things that nobody else gives to another thing, made without asking anybody (UUID, RFC 9562). [More](uuid.md)
+
+- [`uuid.v4(): String`](uuid.md#v4): A UUID of chance alone: 122 bits.
+- [`uuid.v7(): String`](uuid.md#v7): A UUID that begins with the time.
+- [`uuid.v5(space: String, name: String): String`](uuid.md#v5): The UUID of a name: always the same for the same `space` and `name`.
+- [`uuid.DNS`](uuid.md#dns): The spaces of RFC 9562 for names of computers and for addresses.
+- [`uuid.URL`](uuid.md#url)
+- [`uuid.parse(text: String): String`](uuid.md#parse): A UUID that somebody wrote, in the form that this module makes.
+- [`uuid.is_valid(text: String): Bool`](uuid.md#is_valid): Is it a UUID in the usual form, with hyphens, in small or large letters?
+- [`uuid.version(text: String): Int`](uuid.md#version): Which kind it is: 4, 5, 7 or one of the others.
+- [`uuid.time_of(text: String): Int`](uuid.md#time_of): When a `v7` was made, in milliseconds since 1970.
+- [`uuid.bytes_of(text: String): Bytes`](uuid.md#bytes_of): Its 16 bytes, for files and databases that keep them so.
+- [`uuid.from_bytes(b: Bytes): String`](uuid.md#from_bytes): The UUID with these 16 bytes.
 
 ## std/regex
 
@@ -219,8 +254,68 @@ Bytes as text (hex, Base64), and numbers in files and packets. [More](bytes.md)
 - [`bytes.u64_be(v: Int): List`](bytes.md#u64_be): `v` as 8 new bytes, highest first.
 - [`bytes.equal(a: List | String, b: List | String): Bool`](bytes.md#equal): Are they the same bytes?
 - [`bytes.concat(chunks: List): List`](bytes.md#concat): All of these bytes and texts, one behind the other.
-- [`bytes.find(haystack: List | String, needle: List | String, start: Int): Int`](bytes.md#find): Where `needle` begins in `haystack`, from `start` on: an index, or -1.
+- [`bytes.find(haystack: List | String, needle: List | String, start: Int := 0): Int`](bytes.md#find): Where `needle` begins in `haystack`, from `start` on: an index, or -1.
 - [`bytes.xor(a: List | String, b: List | String): List`](bytes.md#xor): Each byte of `a` with one of `b` in turn, by exclusive or: doing it twice gives `a` again.
+
+## std/text
+
+Working with whole texts: what changed between two, the words of a command line, an order for names with numbers, the word that was probably meant, sizes and times for people. [More](text.md)
+
+- [`text.changes(old: [String], new: [String]): [Dict]`](text.md#changes): How to make `new` from `old`: a list of pieces in their order, each of which is `{kind, old, new, items}`.
+- [`text.unified(old: String, new: String, options: Dict := {}): String`](text.md#unified): The changes between two texts, line by line, as `diff -u` and git show them and `patch` reads them.
+- [`text.command_words(line: String): [String]`](text.md#command_words): The words of a line as a shell would see them: blanks are between words, and mean nothing in quotes and behind a backslash.
+- [`text.command_line(words: [String]): String`](text.md#command_line): The line that a shell of Linux or macOS takes apart into these words again, for a command that is shown to people or given to `sh -c`.
+- [`text.natural(a: String, b: String): Int`](text.md#natural): The order of names with numbers in them, as people expect it: -1 when `a` comes first, 1 when `b` does, 0 when they are the same.
+- [`text.distance(a: String, b: String): Int`](text.md#distance): How many characters have to be changed, put in, left out or changed with the next one to make `b` of `a`.
+- [`text.nearest(word: String, words: [String]): String?`](text.md#nearest): The one of `words` that somebody probably meant who wrote `word`, or `none` when none is near: more than two characters differ, or more than one of a word with up to three.
+- [`text.indent(s: String, by: String): String`](text.md#indent): Each line that is not empty with `by` in front.
+- [`text.dedent(s: String): String`](text.md#dedent): A text without the blanks that all of its lines have in front.
+- [`text.size(bytes: Int): String`](text.md#size): A number of bytes for people, with three digits at most.
+- [`text.to_size(s: String): Int?`](text.md#to_size): The number of bytes that such a text means, or `none` when it means none.
+- [`text.duration(ms: Int): String`](text.md#duration): A length of time for people: its two largest parts, or milliseconds below a second.
+- [`text.to_duration(s: String): Int?`](text.md#to_duration): The milliseconds that such a text means, or `none` when it means none.
+
+## std/unicode
+
+Letters of all scripts. [More](unicode.md)
+
+- [`unicode.upper(s: String, language: String := ""): String`](unicode.md#upper): The text in capital letters.
+- [`unicode.lower(s: String, language: String := ""): String`](unicode.md#lower): The text in small letters.
+- [`unicode.title(s: String, language: String := ""): String`](unicode.md#title): The text with a capital letter at the beginning of each word, and small ones behind it.
+- [`unicode.fold(s: String, language: String := ""): String`](unicode.md#fold): The text in a form for comparing it with others when capital and small letters are to be the same.
+- [`unicode.normalize(s: String, form: String := "NFC"): String`](unicode.md#normalize): The text in a normal form, so that texts which look the same and mean the same are the same:
+- [`unicode.is_normal(s: String, form: String := "NFC"): Bool`](unicode.md#is_normal): Whether the text has this form already.
+- [`unicode.strip_marks(s: String): String`](unicode.md#strip_marks): The text without the marks on its letters, for file names, addresses and simple searches.
+- [`unicode.category(c: String | Int): String`](unicode.md#category): The category of a character, as the two letters that Unicode has for it.
+- [`unicode.is_letter(s: String | Int): Bool`](unicode.md#is_letter): Whether there is something in the text and all of it is letters, of any script.
+- [`unicode.is_upper(s: String | Int): Bool`](unicode.md#is_upper): Whether all of it is capital letters.
+- [`unicode.is_lower(s: String | Int): Bool`](unicode.md#is_lower): Whether all of it is small letters.
+- [`unicode.is_mark(s: String | Int): Bool`](unicode.md#is_mark): Whether all of it is marks, which stand on, below or in the letter before them.
+- [`unicode.is_number(s: String | Int): Bool`](unicode.md#is_number): Whether all of it is numbers: digits of any script, and characters such as "½" and "Ⅷ".
+- [`unicode.is_punctuation(s: String | Int): Bool`](unicode.md#is_punctuation): Whether all of it is punctuation.
+- [`unicode.is_symbol(s: String | Int): Bool`](unicode.md#is_symbol): Whether all of it is symbols: of mathematics, of money, pictures and others.
+- [`unicode.is_space(s: String | Int): Bool`](unicode.md#is_space): Whether all of it is white space: spaces of any width, tabs and the ends of lines.
+- [`unicode.digit(c: String | Int): Int?`](unicode.md#digit): The value of a digit, 0 to 9, in any script that writes numbers with ten digits, or none for a character that is no such digit.
+- [`unicode.graphemes(s: String): [String]`](unicode.md#graphemes): The text as a list of what people see as one character, each with all that belongs to it: marks, the parts of an emoji, the two letters that make a flag, the letters of a Korean syllable.
+- [`unicode.words(s: String, all: Bool := false): [String]`](unicode.md#words): The words of a text, by the rules of Unicode's annex 29.
+- [`unicode.width(s: String): Int`](unicode.md#width): How many cells of a terminal the text takes.
+- [`unicode.compare(a: String, b: String, options: Dict := {}): Int`](unicode.md#compare): Which of two texts comes first in a list for people: -1 for a, 1 for b, 0 when they are equal.
+- [`unicode.sort_key(s: String, options: Dict := {}): String`](unicode.md#sort_key): A text that says where s belongs in that order: for two keys that were made with the same options, < and == say what compare() says of the texts.
+- [`unicode.sort(items: List, options: Dict := {}): List`](unicode.md#sort): A new list with the same items in the order of compare().
+
+## std/charset
+
+Text that is not UTF-8: files of older programs, mails, web pages. [More](charset.md)
+
+- [`charset.decode(b: List | String, name: String := "UTF-8", options: Dict := {}): String`](charset.md#decode): The text that bytes stand for in a character set.
+- [`charset.text(b: List | String, label: String := ""): String`](charset.md#text): The text of bytes of which a stranger says that they are `label`, as in the header of a mail or a web page.
+- [`charset.Decoder(name: String := "UTF-8", options: Dict := {})`](charset.md#decoder): Reads a text that comes in pieces, for files that do not fit into memory.
+- [`add(b: List | String): String`](charset.md#decoderadd): The text of the next bytes, as far as it can be told.
+- [`end(): String`](charset.md#decoderend): The rest of the text.
+- [`charset.encode(text: String, name: String := "UTF-8", options: Dict := {}): Bytes`](charset.md#encode): The bytes that stand for a text in a character set.
+- [`charset.guess(b: List | String, options: Dict := {}): String`](charset.md#guess): In which character set these bytes most likely are.
+- [`charset.name_of(label: String): String?`](charset.md#name_of): The name that this module has for a set, or `none` for one that is not known.
+- [`charset.names(): [String]`](charset.md#names): The names of all sets that are known.
 
 ## std/files
 
@@ -228,7 +323,7 @@ Reading and writing files, and folders with everything in them. [More](files.md)
 
 - [`files.walk(dir: String, leave_out: Bool := false): [String]`](files.md#walk): The path of everything below the folder `dir`, each folder before what is in it, by name.
 - [`files.remove_tree(path: String)`](files.md#remove_tree): Remove whatever is at `path`: a file, a link, or a folder with everything in it.
-- [`files.save(path: String, data: List | String)`](files.md#save): Write a whole file: a text, or a byte list.
+- [`files.save(path: String, data: List | String | Proc)`](files.md#save): Write a whole file: a text, or a byte list.
 - [`files.add_to(path: String, data: List | String)`](files.md#add_to): Add a text or bytes to the end of a file.
 - [`files.lines(path: String): [String]`](files.md#lines): The lines of a text file, without what ends them.
 - [`files.each_line(path: String, fn: Proc | Dict)`](files.md#each_line): Give `fn` one line after the other.
@@ -238,6 +333,32 @@ Reading and writing files, and folders with everything in them. [More](files.md)
 - [`files.temp_dir(name: String := "omg"): String`](files.md#temp_dir): A new empty folder for files that nobody needs for long, which only this user can look into.
 - [`files.home(): String`](files.md#home): The folder of the user who runs this program.
 - [`files.data_dir(name: String): String`](files.md#data_dir): The folder in which the program `name` keeps what it has to remember, as it is usual on this system.
+
+## std/io
+
+Reading and writing piece by piece. [More](io.md)
+
+- [`io.Reader(source: String | List | Int | Dict, size: Int := 65536)`](io.md#reader): Gives the lines or bytes of a source one after the other.
+- [`read(most: Int := 65536): Bytes`](io.md#readerread): What is there, at most `most` bytes, without waiting for more than some.
+- [`line(most: Int? := none): String?`](io.md#readerline): The next line as a text, without what ends it (`\n` or `\r\n`), or `none` at the end.
+- [`each_line(fn: Proc | Dict)`](io.md#readereach_line): Call `fn` with one line after the other.
+- [`until(mark: Int | String | List, most: Int? := none): Bytes?`](io.md#readeruntil): The bytes up to a mark (a byte, a text or bytes), which is taken as well and is not among them.
+- [`exactly(count: Int): Bytes?`](io.md#readerexactly): So many bytes, for formats where a length comes first.
+- [`peek(count: Int := 1): Bytes`](io.md#readerpeek): The next `count` bytes, which stay there to be read.
+- [`skip(count: Int): Int`](io.md#readerskip): Leave out `count` bytes.
+- [`ended(): Bool`](io.md#readerended): Is nothing left?
+- [`rest(): Bytes`](io.md#readerrest): All that is left, as bytes.
+- [`text(): String`](io.md#readertext): All that is left, as a text.
+- [`close()`](io.md#readerclose): Closes what is read from, too.
+- [`io.Writer(target: String | List | Int | Dict | None := none, mode: String := "w", size: Int := 65536)`](io.md#writer): Collects what is written and passes it on in large pieces.
+- [`write(data: String | List)`](io.md#writerwrite): Write a text (its UTF-8) or bytes.
+- [`line(text: String := "")`](io.md#writerline): Write a text and `\n`.
+- [`flush()`](io.md#writerflush): Pass on all that waits here.
+- [`bytes(): Bytes`](io.md#writerbytes): What was written to memory.
+- [`text(): String`](io.md#writertext): The same as a text.
+- [`close()`](io.md#writerclose): Writes what waits and closes what is written to.
+- [`io.copy(source: String | List | Int | Dict, target: String | List | Int | Dict): Int`](io.md#copy): Everything that is left in `source`, to `target`.
+- [`io.input(): Reader`](io.md#input): The input of this program: what another program sends it, or what somebody types.
 
 ## std/path
 
@@ -296,6 +417,35 @@ Run other programs, feed them, and keep what they say. [More](process.md)
 
 - [`process.pipeline(commands: [[String]], options: Dict := {}): Dict`](process.md#pipeline): Run several programs at once, each reading what the one before it writes, as `a | b | c` does in a shell.
 - [`process.run(argv: [String], options: Dict := {}): Dict`](process.md#run): Run one program and wait for it.
+- [`process.text(argv: [String], options: Dict := {}): String`](process.md#text): What a program says, without the ends of lines behind it, as `$(...)` in a shell.
+
+## std/log
+
+What a program tells about its work, for whoever runs it. [More](log.md)
+
+- [`log.Logger(place: Dict, fields: Dict := {}, level: String? := none)`](log.md#logger): What writes lines that all have some fields.
+- [`with(fields: Dict, level: String? := none): Logger`](log.md#loggerwith): A logger with these fields as well, and with a level of its own if one is given.
+- [`enabled(level: String): Bool`](log.md#loggerenabled): Is a line of this level written?
+- [`close()`](log.md#loggerclose): Closes the file of `log.open`.
+- [`log.setup(options: Dict := {})`](log.md#setup): Say what is written, how and where.
+- [`log.open(options: Dict): Logger`](log.md#open): A second log, which has nothing to do with the first, such as one line for each request of a server.
+- [`log.debug(message: String, fields: Dict := {})`](log.md#debug): What only somebody who looks for a mistake wants to know.
+- [`log.info(message: String, fields: Dict := {})`](log.md#info): What happened, and was to be expected.
+- [`log.warn(message: String, fields: Dict := {})`](log.md#warn): What somebody should look at, although it went on.
+- [`log.error(message: String, fields: Dict := {})`](log.md#error): What did not work.
+- [`log.with(fields: Dict, level: String? := none): Logger`](log.md#with): A logger that writes these fields in each line, for one module or one request.
+- [`log.enabled(level: String): Bool`](log.md#enabled): Is a line of this level written?
+
+## std/config
+
+The settings of a program: what is usual, a file, and the environment, which wins. [More](config.md)
+
+- [`config.Value(kind: String | Dict, options: Dict)`](config.md#value): What is known about one setting.
+- [`config.value(kind: String, options: Dict := {}): Value`](config.md#value-1): One setting of a shape, when its usual value does not say enough.
+- [`config.load(shape: Dict, options: Dict := {}): Dict`](config.md#load): The settings of a program, as a dict that looks like the shape.
+- [`config.show(shape: Dict, settings: Dict): Dict`](config.md#show): The settings with `***` in place of each secret that is not empty, to write them into a log.
+- [`config.describe(shape: Dict, env: String? := none): String`](config.md#describe): A text for people with all settings, one in a line, for `--help`: the name, the variable of the environment when `env` is given, what is needed, what is usual, and `about`.
+- [`config.parse_env(text: String): {String}`](config.md#parse_env): The variables of a file such as `.env`, which many programs read:
 
 ## std/errors
 
@@ -305,6 +455,7 @@ Taking an error apart. [More](errors.md)
 - [`errors.group(err: String): String`](errors.md#group): The first name of the kind.
 - [`errors.text(err: String): String`](errors.md#text): What happened, without the kind in front.
 - [`errors.is_kind(err: String, wanted: String): Bool`](errors.md#is_kind): Would `except _: wanted` take the error?
+- [`errors.again(err: String, doing: String)`](errors.md#again): Raise a caught error once more, with what the program was doing in front of its text.
 
 ## std/test
 
@@ -360,20 +511,18 @@ The rules of the world's time zones, for `std/time`. [More](zones.md)
 
 Reading and writing JSON (RFC 8259). [More](json.md)
 
-- [`json.parse(text: String)`](json.md#parse): The value that a text in JSON stands for.
+- [`json.parse(text: String, options: Dict := {})`](json.md#parse): The value that a text in JSON stands for.
 - [`json.stringify(val): String`](json.md#stringify): A value as JSON on one line, without blanks: to send, or for a file with one value on each line.
 - [`json.pretty(val, indent_spaces: Int := 2): String`](json.md#pretty): A value as JSON that people like to read: each thing on a line of its own, `indent_spaces` further in for each level.
 
-## std/csv
+## std/yaml
 
-Tables as text, as spreadsheets save and open them (CSV, RFC 4180). [More](csv.md)
+The settings of many other programs, and any data that people should be able to read (YAML 1.2). [More](yaml.md)
 
-- [`csv.parse_with_delim(text: String, delim: String): [[String]]`](csv.md#parse_with_delim): The rows of a table with `delim`, one character, between the fields.
-- [`csv.parse(text: String): [[String]]`](csv.md#parse): The rows of a table, each a list of texts.
-- [`csv.parse_dicts_with_delim(text: String, delim: String): [{String}]`](csv.md#parse_dicts_with_delim): As `parse_dicts`, with `delim` between the fields.
-- [`csv.parse_dicts(text: String): [{String}]`](csv.md#parse_dicts): A table whose first row has the names of the columns: a dict for each of the other rows.
-- [`csv.stringify_with_delim(rows: [List], delim: String): String`](csv.md#stringify_with_delim): As `stringify`, with `delim` between the fields.
-- [`csv.stringify(rows: [List]): String`](csv.md#stringify): Rows as text, without a line end behind the last one.
+- [`yaml.parse(text: String, options: Dict := {})`](yaml.md#parse): The value in a text.
+- [`yaml.parse_all(text: String, options: Dict := {}): List`](yaml.md#parse_all): A list with the value of each document in a text.
+- [`yaml.stringify(value): String`](yaml.md#stringify): The text for a value: a line for each key and each item, in their order, with two spaces for each level.
+- [`yaml.stringify_all(values: List): String`](yaml.md#stringify_all): The text for several documents, each behind a line `---`.
 
 ## std/toml
 
@@ -381,6 +530,342 @@ Settings that people write by hand (TOML 1.0). [More](toml.md)
 
 - [`toml.parse(text: String): Dict`](toml.md#parse): The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`.
 - [`toml.stringify(tbl): String`](toml.md#stringify): A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list.
+
+## std/ini
+
+Settings in lines with `name = value` below `[section]`, as many programs have them. [More](ini.md)
+
+- [`ini.parse(text: String, options: Dict := {}): Dict`](ini.md#parse): The settings: names above the first section stand in the dict itself, and each section is a dict in it.
+- [`ini.stringify(settings: Dict): String`](ini.md#stringify): The text for settings: first what stands in the dict itself, then a section for each dict in it.
+
+## std/csv
+
+Tables as text, as spreadsheets save and open them (CSV, RFC 4180). [More](csv.md)
+
+- [`csv.parse(text: String, options: Dict := {}): [[String]]`](csv.md#parse): The rows of a table, each a list of texts.
+- [`csv.parse_dicts(text: String, options: Dict := {}): [{String}]`](csv.md#parse_dicts): A table whose first row has the names of the columns: a dict for each of the other rows.
+- [`csv.Reader(source: String | List | Int | Dict, options: Dict := {})`](csv.md#reader): A table that is read row by row, so that it may be larger than the memory.
+- [`next(): [String] | None`](csv.md#readernext): The next row, or `none` behind the last one.
+- [`next_dict(): {String} | None`](csv.md#readernext_dict): The next row as a dict, or `none`.
+- [`close()`](csv.md#readerclose): Closes the file, when a path was given.
+- [`csv.each(source: String | List | Int | Dict, fn: Proc | Dict, options: Dict := {})`](csv.md#each): Call `fn` with one row after the other of a table that may be larger than the memory.
+- [`csv.each_dict(source: String | List | Int | Dict, fn: Proc | Dict, options: Dict := {})`](csv.md#each_dict): As `each`, with a dict for each row, as `parse_dicts` makes them.
+- [`csv.stringify(rows: [List], options: Dict := {}): String`](csv.md#stringify): Rows as text, without a line end behind the last one.
+- [`csv.stringify_dicts(dicts: [Dict], options: Dict := {}): String`](csv.md#stringify_dicts): Dicts as a table whose first row has the names of the columns: all keys, in the order in which they are met.
+- [`csv.parse_with_delim(text: String, delim: String): [[String]]`](csv.md#parse_with_delim): The rows of a table with `delim` between the fields.
+- [`csv.parse_dicts_with_delim(text: String, delim: String): [{String}]`](csv.md#parse_dicts_with_delim): As `parse_dicts`, with `delim` between the fields.
+- [`csv.stringify_with_delim(rows: [List], delim: String): String`](csv.md#stringify_with_delim): As `stringify`, with `delim` between the fields.
+
+## std/crypto
+
+Secrets kept, checksums, and proof that a message is from somebody who knows a key. [More](crypto.md)
+
+- [`crypto.hash(name: String, data: List | String): Bytes`](crypto.md#hash): The digest `name` of `data`, as bytes.
+- [`crypto.hash_hex(name: String, data: List | String): String`](crypto.md#hash_hex): The same in hexadecimal digits, as `md5sum`, `sha1sum` and the others write it.
+- [`crypto.sha256(data: List | String): Bytes`](crypto.md#sha256): The SHA-256 (FIPS 180-4) of a text or of bytes: 32 bytes.
+- [`crypto.sha256_hex(data: List | String): String`](crypto.md#sha256_hex): The same as 64 hexadecimal digits, as `sha256sum` writes it.
+- [`crypto.Digest(name: String, options: Dict := {})`](crypto.md#digest): A digest of data that comes in pieces: a large file, or what goes over a line.
+- [`add(data: List | String, from: Int := 0, to: Int | None := none)`](crypto.md#digestadd): Takes `data`, or the part of it from the place `from` up to `to`, which is not in it.
+- [`end(): Bytes`](crypto.md#digestend): The digest of all that has come until now, as bytes.
+- [`end_hex(): String`](crypto.md#digestend_hex): The same in hexadecimal digits.
+- [`copy(): Digest`](crypto.md#digestcopy): A second one that has taken the same until now.
+- [`crypto.hmac(name: String, key: List | String, data: List | String): Bytes`](crypto.md#hmac): The HMAC (RFC 2104) of `data`: bytes that only somebody can make who knows `key`.
+- [`crypto.hmac_hex(name: String, key: List | String, data: List | String): String`](crypto.md#hmac_hex): The same in hexadecimal digits.
+- [`crypto.hmac_sha256(key: List | String, data: List | String): Bytes`](crypto.md#hmac_sha256): The HMAC-SHA256 of `data`: 32 bytes that only somebody can make who knows `key`, which is a secret of 32 bytes by chance.
+- [`crypto.hmac_sha256_hex(key: List | String, data: List | String): String`](crypto.md#hmac_sha256_hex): The same as 64 hexadecimal digits.
+- [`crypto.constant_time_eq(a: List | String, b: List | String): Bool`](crypto.md#constant_time_eq): Are they the same bytes?
+- [`crypto.hkdf_extract(name: String, salt: List | String, key: List | String): Bytes`](crypto.md#hkdf_extract): The first half of HKDF (RFC 5869): what is by chance in `key`, which may be long and uneven, gathered in one digest named `name`.
+- [`crypto.hkdf_expand(name: String, key: List | String, info: List | String, count: Int): Bytes`](crypto.md#hkdf_expand): The second half of HKDF: `count` bytes made from `key`, which is what `hkdf_extract` gave.
+- [`crypto.pbkdf2(name: String, password: List | String, salt: List | String, turns: Int, count: Int): Bytes`](crypto.md#pbkdf2): PBKDF2 (RFC 8018): a key of `count` bytes from a password, by hashing again and again.
+- [`crypto.password_hash(password: String, turns: Int := _PASSWORD_TURNS): String`](crypto.md#password_hash): What to keep of a password, so that `password_check` can tell later whether somebody knows it.
+- [`crypto.password_check(password: String, kept: String?, turns: Int := _PASSWORD_TURNS): Bool`](crypto.md#password_check): Is it the password of which `password_hash` gave `kept`?
+- [`crypto.password_is_old(kept: String): Bool`](crypto.md#password_is_old): Was `kept` made with fewer turns than `password_hash` takes today, or in an older way?
+- [`crypto.encrypt(key, data: List | String, extra: List | String := ""): Bytes`](crypto.md#encrypt): `data` so that only somebody with the same `key` can read it, and that every change shows.
+- [`crypto.decrypt(key, data: List | String, extra: List | String := ""): Bytes`](crypto.md#decrypt): The data that `encrypt` was given, as bytes.
+- [`crypto.Cipher(name: String, key)`](crypto.md#cipher): A cipher for protocols and files that say themselves what the nonce is.
+- [`encrypt(nonce: List | String, data: List | String, extra: List | String := ""): Bytes`](crypto.md#cipherencrypt): The bytes of `data`, encrypted, and behind them the 16 of the proof.
+- [`decrypt(nonce: List | String, data: List | String, extra: List | String := ""): Bytes`](crypto.md#cipherdecrypt): The bytes that were given to `encrypt`.
+- [`encrypt_in(nonce: List | String, b: Bytes, from: Int, count: Int, extra: List | String := "")`](crypto.md#cipherencrypt_in): The same where the bytes are: `count` of them in `b` from the place `from`, and the proof goes into the 16 behind them.
+- [`decrypt_in(nonce: List | String, b: Bytes, from: Int, count: Int, extra: List | String := ""): Bool`](crypto.md#cipherdecrypt_in): And back: was everything right?
+- [`crypto.Aes(key, mode: String, iv: List | String | None := none)`](crypto.md#aes): AES (FIPS 197) by itself, for formats and protocols that ask for it.
+- [`begin(iv: List | String)`](crypto.md#aesbegin): Begins again with another `iv`, with the same key.
+- [`encrypt(data: List | String): Bytes`](crypto.md#aesencrypt): `data`, encrypted: as many bytes.
+- [`decrypt(data: List | String): Bytes`](crypto.md#aesdecrypt): And back.
+- [`crypto.cmac(key, data: List | String): Bytes`](crypto.md#cmac): CMAC with AES (RFC 4493): 16 bytes that only somebody can make who knows `key`.
+- [`crypto.crc32(data: List | String, sum: Int := 0): Int`](crypto.md#crc32): The CRC-32 of zip, gzip and PNG: a number from 0 to 4294967295.
+- [`crypto.fnv1a_64(data: List | String): Int`](crypto.md#fnv1a_64): FNV-1a with 64 bits, a quick number to sort things into groups by.
+
+## std/html
+
+HTML, read as a browser reads it. [More](html.md)
+
+- [`html.escape(s: String): String`](html.md#escape): The text with & < > " and ' written so that they mean nothing in HTML.
+- [`html.unescape(s: String): String`](html.md#unescape): The text that a piece of HTML without tags stands for: &amp; and the 2,230 other names of the HTML standard, and numbers as in &#233; and &#xE9;.
+- [`html.Node(kind: String, name: String := "", attributes: Dict? := none, value: String := "")`](html.md#node): A piece of a page: an element, a text and so on. parse() makes them, and a program can make some itself and put them into a tree.
+- [`get(name: String, other: Any := none): Any`](html.md#nodeget): The value of an attribute, or `other` when there is none of that name.
+- [`text(): String`](html.md#nodetext): All the text in it, put together as it is, also that of scripts and styles.
+- [`find(selector: String): Node?`](html.md#nodefind): The first element in it that a selector fits, or none.
+- [`find_all(selector: String): [Node]`](html.md#nodefind_all): All elements in it that a selector fits, in the order of the page.
+- [`matches(selector: String): Bool`](html.md#nodematches): Does a selector fit this element?
+- [`html(): String`](html.md#nodehtml): The node as HTML, with everything in it. parse() makes the same tree of that again, but for the few that no HTML stands for: a <p> in a <p>, which a program can make, or an element with a <plaintext> in it, which nothing can end.
+- [`inner_html(): String`](html.md#nodeinner_html): What is in the node as HTML, without its own tags.
+- [`add(child: Node | String, before: Node? := none): Node`](html.md#nodeadd): Put a node into this one, at the end or in front of `before`, one of its children.
+- [`remove(): Node`](html.md#noderemove): Take the node out of the tree that it is in, with everything in it.
+- [`html.parse(source: String | Bytes, options: Dict := {}): Node`](html.md#parse): The tree of a page, as a browser would build it.
+- [`html.text_of(source: Node | String, options: Dict := {}): String`](html.md#text_of): What there is to read in a page or in a part of one, as plain text: for a search, or for a mail that is sent as text too.
+- [`html.TAGS`](html.md#tags): What clean() allows without other options: the elements, their attributes ("*" is any element) and the beginnings of addresses.
+- [`html.ATTRIBUTES`](html.md#attributes)
+- [`html.SCHEMES`](html.md#schemes)
+- [`html.clean(source: String, options: Dict := {}): String`](html.md#clean): HTML from somebody else, a comment or a mail, with nothing left in it but what is allowed: no scripts, no styles, nothing that happens on a click, and only addresses that are harmless.
+
+## std/xml
+
+XML, read and written: feeds, maps of sites, drawings, answers of older services, and the files inside of documents. [More](xml.md)
+
+- [`xml.Reader(source: String | List | Int | Dict, options: Dict := {})`](xml.md#reader): Goes through XML from the front to the end, in any size: a file, a connection, bytes.
+- [`next(): String?`](xml.md#readernext): Go on to what comes next.
+- [`get(name: String, other: Any := none): Any`](xml.md#readerget): The value of an attribute of the element that began just now, or `other`.
+- [`attributes(): {String}`](xml.md#readerattributes): All attributes of the element that began just now.
+- [`text(): String`](xml.md#readertext): The text that it stands at, "" at a start or an end.
+- [`read_text(): String`](xml.md#readerread_text): All the text in the element that began just now, also that of the elements in it, up to its end.
+- [`read(): Element`](xml.md#readerread): The element that began just now with all that is in it, up to its end.
+- [`skip()`](xml.md#readerskip): Go to the end of the element that began just now.
+- [`line(): Int`](xml.md#readerline): The line in which what it stands at begins, from 1 on.
+- [`close()`](xml.md#readerclose): Closes the file, when a path was given.
+- [`xml.Element(name: String, attributes: Dict? := none, children: List | String | Element := [])`](xml.md#element): An element with all that is in it. parse() makes them, and a program can make its own.
+- [`get(name: String, other: Any := none): Any`](xml.md#elementget): The value of an attribute, or `other` when there is none of that name.
+- [`text(): String`](xml.md#elementtext): All the text in it, also that of the elements in it.
+- [`find(way: String): Element?`](xml.md#elementfind): The first element in this one that a way leads to, or none.
+- [`find_all(way: String): [Element]`](xml.md#elementfind_all): All elements in this one that a way leads to, in the order of the file.
+- [`text_at(way: String, other: Any := none): Any`](xml.md#elementtext_at): The text of the first element that a way leads to, or `other` when there is none.
+- [`add(child: Element | String): Element`](xml.md#elementadd): Put an element or a text into this one, at its end.
+- [`xml(options: Dict := {}): String`](xml.md#elementxml): The element as XML, without `<?xml ...?>` in front of it.
+- [`xml.parse(text: String | List, options: Dict := {}): Element`](xml.md#parse): The tree of a text: its outermost element.
+- [`xml.each(source: String | List | Int | Dict, way: String, fn: Proc | Dict, options: Dict := {})`](xml.md#each): Reads XML of any size and calls `fn` with each element that `way` leads to, one after the other, without keeping them.
+- [`xml.stringify(e: Element, options: Dict := {}): String`](xml.md#stringify): An element with all that is in it as a file: a text that parse() reads again as the same.
+- [`xml.Writer(target: String | List | Int | Dict | None := none, options: Dict := {})`](xml.md#writer): Writes XML from the front to the end, for a file that is larger than the memory, or without a tree.
+- [`start(name: String, attributes: Dict? := none)`](xml.md#writerstart): Begin an element.
+- [`text(s: String)`](xml.md#writertext): A text in the element that is open.
+- [`end()`](xml.md#writerend): End the element that was begun last.
+- [`element(name: String, attributes: Dict? := none, text: String := "")`](xml.md#writerelement): An element with nothing but a text in it, or with nothing at all.
+- [`comment(text: String)`](xml.md#writercomment): A comment.
+- [`add(e: Element | String)`](xml.md#writeradd): An element with all that is in it, or a text.
+- [`xml(): String`](xml.md#writerxml): All that was written, with the elements ended that are still open.
+- [`flush()`](xml.md#writerflush): Pass on to the file what was written so far.
+- [`close()`](xml.md#writerclose): End all elements that are still open, and close the file.
+
+## std/template
+
+Texts with places to fill in, for web pages, mails and configuration files. [More](template.md)
+
+- [`template.Safe(text: String, sure: Bool := true)`](template.md#safe): HTML that is right as it is: `text` is not escaped. safe() makes one.
+- [`template.safe(text: String): Safe`](template.md#safe-1): A text that is HTML already, for the data of a template: it is written as it is.
+- [`template.Template(text: String, options: Dict)`](template.md#template): A template that was read. compile() and Loader.load() make them.
+- [`render(data: Dict := {}): String`](template.md#templaterender): The text with everything filled in.
+- [`template.compile(text: String, options: Dict := {}): Template`](template.md#compile): Read a template, to fill it in later and perhaps many times.
+- [`template.render(text: String, data: Dict := {}, options: Dict := {}): String`](template.md#render): Fill in a text at once.
+- [`template.Loader(source: String | Dict | Proc, options: Dict := {})`](template.md#loader): Templates that belong together, by their names: a folder, a dict of texts, or a proc that gives the text of a name, or none.
+- [`get(name: String): Template?`](template.md#loaderget): The template of that name, or none when there is none.
+- [`load(name: String): Template`](template.md#loaderload): The same, and a ValueError when there is none.
+- [`render(name: String, data: Dict := {}): String`](template.md#loaderrender): Load a template and fill it in.
+
+## std/gzip
+
+Files made smaller as gzip does it (RFC 1952), which every system and every web server understands. [More](gzip.md)
+
+- [`gzip.pack(data: [Int], level: Int := 6): Bytes`](gzip.md#pack): The bytes made smaller.
+- [`gzip.unpack(data: [Int], most: Int? := none): Bytes`](gzip.md#unpack): The bytes that were packed.
+- [`gzip.Packer(level: Int := 6)`](gzip.md#packer): Makes bytes smaller that come in pieces.
+- [`add(data: [Int]): Bytes`](gzip.md#packeradd): Takes the next bytes, and gives what is ready, which often is nothing.
+- [`flush(): Bytes`](gzip.md#packerflush): Gives all that is needed to unpack what was added so far, at the cost of a few bytes.
+- [`end(): Bytes`](gzip.md#packerend): Gives the end of the file.
+- [`gzip.Unpacker(most: Int? := none)`](gzip.md#unpacker): Unpacks a file that comes in pieces.
+- [`add(data: [Int]): Bytes`](gzip.md#unpackeradd): Takes the next bytes, and gives what they make known.
+- [`end()`](gzip.md#unpackerend): Says that nothing more comes.
+
+## std/zstd
+
+Files made smaller as zstd does it (Zstandard, RFC 8878): newer than gzip, and faster for the same size, above all where they are unpacked. [More](zstd.md)
+
+- [`zstd.pack(data: [Int], level: Int := 3, sum: Bool := true): Bytes`](zstd.md#pack): The bytes made smaller.
+- [`zstd.unpack(data: [Int], most: Int? := none): Bytes`](zstd.md#unpack): The bytes that were packed.
+- [`zstd.Packer(level: Int := 3, sum: Bool := true)`](zstd.md#packer): Makes bytes smaller that come in pieces.
+- [`add(data: [Int]): Bytes`](zstd.md#packeradd): Takes the next bytes, and gives what is ready, which often is nothing.
+- [`flush(): Bytes`](zstd.md#packerflush): Gives all that is needed to unpack what was added so far, at the cost of a few bytes.
+- [`end(): Bytes`](zstd.md#packerend): Gives the end of the file.
+- [`zstd.Unpacker(most: Int? := none)`](zstd.md#unpacker): Unpacks a file that comes in pieces.
+- [`add(data: [Int]): Bytes`](zstd.md#unpackeradd): Takes the next bytes, and gives what they make known: every block that is there as a whole.
+- [`end()`](zstd.md#unpackerend): Says that nothing more comes.
+
+## std/zlib
+
+Making bytes smaller, with a sum behind them (RFC 1950), as PNG and PDF files and Git have it. [More](zlib.md)
+
+- [`zlib.pack(data: [Int], level: Int := 6): Bytes`](zlib.md#pack): The bytes made smaller.
+- [`zlib.unpack(data: [Int], most: Int? := none): Bytes`](zlib.md#unpack): The bytes that were packed.
+- [`zlib.Packer(level: Int := 6)`](zlib.md#packer): Makes bytes smaller that come in pieces.
+- [`add(data: [Int]): Bytes`](zlib.md#packeradd): Takes the next bytes, and gives what is ready, which often is nothing.
+- [`flush(): Bytes`](zlib.md#packerflush): Gives all that is needed to unpack what was added so far, at the cost of a few bytes.
+- [`end(): Bytes`](zlib.md#packerend): Gives the end of the stream.
+- [`zlib.Unpacker(most: Int? := none)`](zlib.md#unpacker): Unpacks a stream that comes in pieces.
+- [`add(data: [Int]): Bytes`](zlib.md#unpackeradd): Takes the next bytes, and gives what they make known.
+- [`end()`](zlib.md#unpackerend): Says that nothing more comes.
+
+## std/deflate
+
+Making bytes smaller without a sum behind them (RFC 1951), as zip files and WebSockets have it. [More](deflate.md)
+
+- [`deflate.pack(data: [Int], level: Int := 6): Bytes`](deflate.md#pack): The bytes made smaller.
+- [`deflate.unpack(data: [Int], most: Int? := none): Bytes`](deflate.md#unpack): The bytes that were packed.
+- [`deflate.unpack_at(data: [Int], at: Int := 0, most: Int? := none): List`](deflate.md#unpack_at): The stream that begins at data[at], whatever follows it, as `[bytes, the place behind it]`.
+- [`deflate.Packer(level: Int := 6, reach: Int := 32768)`](deflate.md#packer): Makes bytes smaller that come in pieces.
+- [`add(data: [Int]): Bytes`](deflate.md#packeradd): Takes the next bytes, and gives what is ready, which often is nothing.
+- [`flush(): Bytes`](deflate.md#packerflush): Gives all that is needed to unpack what was added so far.
+- [`end(): Bytes`](deflate.md#packerend): Gives the end of the stream.
+- [`forget()`](deflate.md#packerforget): Forgets what was added: what comes from now on copies nothing from before, so that it can be unpacked without that.
+- [`deflate.Unpacker(most: Int? := none)`](deflate.md#unpacker): Unpacks a stream that comes in pieces.
+- [`add(data: [Int]): Bytes`](deflate.md#unpackeradd): Takes the next bytes, and gives all that they make known.
+- [`end()`](deflate.md#unpackerend): Says that nothing more comes.
+- [`again(): Bytes`](deflate.md#unpackeragain): Goes on behind the end of a stream, with one that may copy from it, and gives what is in `rest`.
+- [`allow(most: Int?)`](deflate.md#unpackerallow): Allows `most` more bytes from now on, whatever came out before.
+
+## std/fetch
+
+Asking web servers for something, and sending them something (HTTP and HTTPS). [More](fetch.md)
+
+- [`fetch.Answer(head, what, address, most, announced, next, end)`](fetch.md#answer): What a server has answered.
+- [`read(most: Int := 65536): Bytes`](fetch.md#answerread): The next bytes, as soon as there are any and at most so many, and none at the end.
+- [`bytes(): Bytes`](fetch.md#answerbytes): The body: all of it, or what `read` has left.
+- [`text(): String`](fetch.md#answertext): The body as text, by the charset in the header content-type: UTF-8, or Latin-1 with the signs that Windows added.
+- [`json()`](fetch.md#answerjson): The value that the body has as JSON.
+- [`close()`](fetch.md#answerclose): Lets go of the connection.
+- [`fetch.Client(options := {})`](fetch.md#client): A client with settings, cookies and connections of its own.
+- [`get(address: String, options: Dict := {}): Answer`](fetch.md#clientget): Asks for what is at an address.
+- [`request(method: String, address: String, options: Dict := {}): Answer`](fetch.md#clientrequest): Asks with any method, and gives the whole answer.
+- [`save(address: String, path: String, options: Dict := {}): Answer`](fetch.md#clientsave): Saves what is at an address as a file, as the proc `save` does.
+- [`open(method: String, address: String, options: Dict := {}): Answer`](fetch.md#clientopen): Gives the answer before its body, as the proc `open` does.
+- [`close()`](fetch.md#clientclose): Closes the connections that wait.
+- [`fetch.get(address: String, options: Dict := {}): Answer`](fetch.md#get): Asks for what is at an address, and gives the whole answer.
+- [`fetch.head(address: String, options: Dict := {}): Answer`](fetch.md#head): Asks for the first lines of an answer only: whether something is there, how large, how old.
+- [`fetch.post(address: String, options: Dict := {}): Answer`](fetch.md#post): Sends something to an address: `json`, `form` or `body` among the options.
+- [`fetch.put(address: String, options: Dict := {}): Answer`](fetch.md#put): As `post`, with the method PUT: what is sent takes the place of what is there.
+- [`fetch.patch(address: String, options: Dict := {}): Answer`](fetch.md#patch): As `post`, with the method PATCH: what is sent changes a part of what is there.
+- [`fetch.delete(address: String, options: Dict := {}): Answer`](fetch.md#delete): Asks the server to remove what is at an address.
+- [`fetch.request(method: String, address: String, options: Dict := {}): Answer`](fetch.md#request): Asks with any method, such as `"OPTIONS"`, and gives the whole answer.
+- [`fetch.open(method: String, address: String, options: Dict := {}): Answer`](fetch.md#open): Gives the answer as soon as its first lines are there, for what is too large for the memory or never ends.
+- [`fetch.save(address: String, path: String, options: Dict := {}): Answer`](fetch.md#save): Saves what is at an address as a file.
+
+## std/http
+
+A web server: pages, files and services for other programs. [More](http.md)
+
+- [`http.text(status: Int, body: String): Dict`](http.md#text): Plain text.
+- [`http.html(status: Int, body: String): Dict`](http.md#html): A page.
+- [`http.json(status: Int, value): Dict`](http.md#json): Any value, as JSON.
+- [`http.bytes(status: Int, content_type: String, body: [Int]): Dict`](http.md#bytes): Bytes, with a content type: a picture that was made here, say.
+- [`http.empty(status: Int): Dict`](http.md#empty): An answer without a body, such as 204.
+- [`http.response(status: Int, headers: Dict, body: String | [Int]): Dict`](http.md#response): Just what you say.
+- [`http.redirect(status: Int, location: String): Dict`](http.md#redirect): "It is over there." 303 is for after a form, 302 for now, and 301 and 308 for ever: browsers remember those.
+- [`http.error_page(status: Int, detail: String := ""): Dict`](http.md#error_page): The small page that the server itself sends for an error.
+- [`http.send_file(req: Dict, path: String, options: Dict := {}): Dict`](http.md#send_file): A file from the disk, with all that `app.files` does for one: its type, 304, parts of it.
+- [`http.pending(): Dict`](http.md#pending): "The answer comes later." Keep the request, and give the answer to `app.respond`.
+- [`http.stream(status: Int, headers: Dict := {}): Dict`](http.md#stream): An answer in pieces: the head goes out now, `app.send` sends a piece, and `app.finish` ends it.
+- [`http.header(req: Dict, name: String): String`](http.md#header): A header by its name in any case, or `""` when it was not sent.
+- [`http.body_text(req: Dict): String`](http.md#body_text): The body as text.
+- [`http.body_json(req: Dict)`](http.md#body_json): The value that was sent as JSON.
+- [`http.form(req: Dict): {String}`](http.md#form): The fields of a form that a page has sent with POST.
+- [`http.form_all(req: Dict): {[String]}`](http.md#form_all): The same with all the values of each field, for boxes to tick and lists to choose several from.
+- [`http.files(req: Dict): [Dict]`](http.md#files): The files that a page has sent in a form with `enctype="multipart/form-data"`, each as `{field, name, type, body}`: the field of the form, the name that the file has there, what it is said to be, and its bytes.
+- [`http.cookies(req: Dict): {String}`](http.md#cookies): The cookies that came with the request.
+- [`http.set_cookie(res: Dict, name: String, value: String, options: Dict := {}): Dict`](http.md#set_cookie): Gives a cookie along with an answer, and gives the answer back.
+- [`http.get(d, key: String := "", other := none)`](http.md#get): `d[key]`, or `other` when there is no such key: for `req.query` and forms.
+- [`http.html_escape(s: String): String`](http.md#html_escape): Text so that it means nothing in HTML, also between quotes of either kind.
+- [`http.url_decode(s: String, plus: Bool := false): String`](http.md#url_decode): `%20` and the like back into what they stand for.
+- [`http.url_encode_path(s: String): String`](http.md#url_encode_path): A path so that it can stand in an address.
+- [`http.parse_query(s: String): {String}`](http.md#parse_query): What stands behind the `?` of an address, as a dict.
+- [`http.parse_query_all(s: String): {[String]}`](http.md#parse_query_all): The same with all the values of each name.
+- [`http.http_date(ms: Int): String`](http.md#http_date): A time as headers have it, from milliseconds since 1970.
+- [`http.parse_http_date(s: String): Int`](http.md#parse_http_date): The other way, in seconds since 1970; -1 when it is no such date.
+- [`http.reason(status: Int): String`](http.md#reason): What a status is called.
+- [`http.server(options: Dict := {}): Server`](http.md#server): A server, which does nothing until `listen()`.
+- [`http.Server(loop_)`](http.md#server-1): What `server` gives.
+- [`get(pattern: String, handler: Proc): Bool`](http.md#serverget): Answers GET, and HEAD, for the paths of a pattern.
+- [`post(pattern: String, handler: Proc): Bool`](http.md#serverpost): Answers POST, as `get` does GET.
+- [`put(pattern: String, handler: Proc): Bool`](http.md#serverput): Answers PUT, as `get` does GET.
+- [`patch(pattern: String, handler: Proc): Bool`](http.md#serverpatch): Answers PATCH, as `get` does GET.
+- [`delete(pattern: String, handler: Proc): Bool`](http.md#serverdelete): Answers DELETE, as `get` does GET.
+- [`any(pattern: String, handler: Proc): Bool`](http.md#serverany): Answers all methods, as `get` does GET.
+- [`route(method: String, pattern: String, handler: Proc): Bool`](http.md#serverroute): Answers a method by its name, as `get` does GET.
+- [`files(prefix: String, folder: String, options: Dict := {}): Bool`](http.md#serverfiles): The files of a folder, below a path.
+- [`before(hook: Proc): Bool`](http.md#serverbefore): Runs before the routes, `proc(req)`.
+- [`after(hook: Proc): Bool`](http.md#serverafter): Sees every answer on its way out, `proc(req, res)`, and may give another one.
+- [`not_found(handler: Proc): Bool`](http.md#servernot_found): Answers for paths that no route has.
+- [`on_error(handler: Proc): Bool`](http.md#serveron_error): Is told when a handler fails, `proc(req, err)`, and may give the answer.
+- [`listen(): Bool`](http.md#serverlisten): Serves until the server is stopped: by `stop`, by Ctrl-C or by SIGTERM.
+- [`start(): Bool`](http.md#serverstart): For programs that do something else as well: `start()` begins to listen, and each `poll(ms)` serves for up to so long.
+- [`poll(ms: Int): Bool`](http.md#serverpoll): Serves for up to `ms`, see `start`.
+- [`stop(within_ms: Int? := none): Bool`](http.md#serverstop): Ends the server in good order: nobody new comes in, connections without a request are closed, and requests that have come in by now have `within_ms` (the option `shutdown_timeout_ms`) to be answered.
+- [`running(): Bool`](http.md#serverrunning): Is it running?
+- [`port(): Int`](http.md#serverport): The port, which is the real one after `start()` also with the option `port: 0`.
+- [`respond(req: Dict, res: Dict): Bool`](http.md#serverrespond): The answer to a request whose handler has returned `pending()`.
+- [`send(req: Dict, data: String | [Int]): Bool`](http.md#serversend): One more piece of a `stream`: a text or a byte list.
+- [`finish(req: Dict): Bool`](http.md#serverfinish): The end of a `stream`.
+- [`backlog(req: Dict): Int`](http.md#serverbacklog): How many bytes the client has not taken yet.
+- [`timer(ms: Int, work: Proc): Int`](http.md#servertimer): Calls `work()` once, in `ms`.
+- [`every(ms: Int, work: Proc): Int`](http.md#serverevery): Calls `work()` every `ms`.
+- [`cancel(id: Int): Bool`](http.md#servercancel): Ends a timer.
+- [`stats(): Dict`](http.md#serverstats): `{connections, accepted, refused, requests, draining}`.
+- [`options(): Dict`](http.md#serveroptions): The options in use.
+
+## std/websocket
+
+Connections over which both sides send messages at any time, as web pages have them (WebSockets, RFC 6455). [More](websocket.md)
+
+- [`websocket.Engine(is_client: Bool, options: Dict := {})`](websocket.md#engine): The protocol alone, without a connection: it takes the bytes that came and gives the bytes to send.
+- [`websocket.Socket(c, engine: engines.Engine, options: Dict, name: String, place: String, early: Bytes)`](websocket.md#socket): A WebSocket that is open.
+- [`receive(ms: Int? := none)`](websocket.md#socketreceive): The next message: a String or Bytes, or `none` when the other side has closed; `code` and `reason` then say why.
+- [`send(message: String | List | Proc)`](websocket.md#socketsend): Sends a message: a String as a text, a list of numbers as bytes.
+- [`ping()`](websocket.md#socketping): Asks the other side whether it is there.
+- [`close(code: Int := 1000, reason: String := "")`](websocket.md#socketclose): Ends it.
+- [`websocket.connect(address: String, options: Dict := {}): Socket`](websocket.md#connect): Opens a WebSocket at an address that begins with ws:// or wss://, which is the one over TLS.
+- [`websocket.handshake(request: Dict, options: Dict := {}): Dict`](websocket.md#handshake): Says whether a request may become a WebSocket, and what to answer: the server's side of the beginning without a connection, for servers that read requests themselves.
+- [`websocket.accept(c, request: Dict? := none, options: Dict := {}): Socket`](websocket.md#accept): The server's side: makes a WebSocket of a connection that came.
+
+## std/tls
+
+Connections that nobody on the way can read or change (TLS 1.3 and 1.2). [More](tls.md)
+
+- [`tls.Connection(bottom, engine, host: String)`](tls.md#connection): A connection with TLS on top of another one.
+- [`read(most: Int := 65536): Bytes`](tls.md#connectionread): The bytes that have come, as soon as there are any, and at most so many.
+- [`write(data: String | List)`](tls.md#connectionwrite): Sends all of a text or of bytes.
+- [`finish()`](tls.md#connectionfinish): Says that nothing more will be written.
+- [`waiting(ms: Int := 0): Bool`](tls.md#connectionwaiting): Whether `read` has an answer without waiting: something has come, or the end.
+- [`close()`](tls.md#connectionclose): Ends it, and the connection below as well.
+- [`tls.client(host: String, options: Dict := {}): clients.Client`](tls.md#client): The engine of a client for the server `host`, with the options of `connect`, for programs that move the bytes themselves.
+- [`tls.start(c, host: String, options: Dict := {}): Connection`](tls.md#start): TLS on top of a connection that is there already, with the options of `connect`.
+- [`tls.connect(host: String, port: Int, options: Dict := {}): Connection`](tls.md#connect): A connection to a port of a host, once it is secure.
+- [`tls.Server(options: Dict)`](tls.md#server): What a server needs for all its connections, with the files read.
+- [`engine(): servers.Server`](tls.md#serverengine): The engine for one client, for programs that move the bytes themselves.
+- [`start(c): Connection`](tls.md#serverstart): The secure connection to a client that came.
+- [`tls.server(options: Dict): Server`](tls.md#server-1): The settings of a server.
+- [`tls.self_signed(names: [String] := ["localhost", "127.0.0.1", "::1"], days: Int := 365): Dict`](tls.md#self_signed): A certificate for these names and addresses, and its key, to try things out with.
+
+## std/net
+
+Connections to other programs, on this computer and on others (TCP). [More](net.md)
+
+- [`net.Connection(handle, host, port, options)`](net.md#connection): A connection.
+- [`read(most: Int := 65536): Bytes`](net.md#connectionread): The bytes that have come, as soon as there are any, and at most so many.
+- [`write(data: String | List)`](net.md#connectionwrite): Sends all of a text or of bytes.
+- [`finish()`](net.md#connectionfinish): Says that nothing more will be written: the other side reads the end.
+- [`waiting(ms: Int := 0): Bool`](net.md#connectionwaiting): Whether `read` has an answer without waiting: something has come, or the end.
+- [`close()`](net.md#connectionclose): Ends it for both directions.
+- [`net.connect(host: String, port: Int, options: Dict := {}): Connection`](net.md#connect): A connection to a port of a host.
+- [`net.Listener(handle, host, port, options)`](net.md#listener): Waits for connections at a port.
+- [`accept(ms: Int? := none): Connection`](net.md#listeneraccept): The next connection.
+- [`close()`](net.md#listenerclose): Ends it.
+- [`net.listen(port: Int, options: Dict := {}): Listener`](net.md#listen): Waits for connections at a port.
+- [`net.pair(): [Connection]`](net.md#pair): Two connections, `[a, b]`: what is written to one is read from the other.
 
 ## std/url
 
@@ -393,18 +878,40 @@ Addresses of the web, taken apart and put together. [More](url.md)
 - [`url.build_query(params: Dict | List): String`](url.md#build_query): The way back, from a dict or from pairs.
 - [`url.parse(raw_url: String): Dict`](url.md#parse): An address taken apart: `{scheme, userinfo, host, port, path, query, fragment}`.
 - [`url.format(parts: Dict): String`](url.md#format): An address out of its parts.
+- [`url.join(base: String, reference: String): String`](url.md#join): What `reference` means on a page at the address `base`, as a link there or in the answer of a server: RFC 3986, section 5.2.
 
-## std/crypto
+## std/sqlite
 
-Checksums, and proof that a message is from somebody who knows a secret. [More](crypto.md)
+Databases in one file each, with the SQLite of the system. [More](sqlite.md)
 
-- [`crypto.sha256(data: List | String): List`](crypto.md#sha256): The SHA-256 (FIPS 180-4) of a text or of bytes: 32 bytes.
-- [`crypto.sha256_hex(data: List | String): String`](crypto.md#sha256_hex): The same as 64 hexadecimal digits, as `sha256sum` writes it.
-- [`crypto.hmac_sha256(key: List | String, data: List | String): List`](crypto.md#hmac_sha256): The HMAC-SHA256 (RFC 2104) of `data`: 32 bytes that only somebody can make who knows `key`, which is a secret of 32 bytes by chance.
-- [`crypto.hmac_sha256_hex(key: List | String, data: List | String): String`](crypto.md#hmac_sha256_hex): The same as 64 hexadecimal digits.
-- [`crypto.crc32(data: List | String): Int`](crypto.md#crc32): The CRC-32 of zip, gzip and PNG: a number from 0 to 4294967295.
-- [`crypto.fnv1a_64(data: List | String): Int`](crypto.md#fnv1a_64): FNV-1a with 64 bits, a quick number to sort things into groups by.
-- [`crypto.constant_time_eq(a: List | String, b: List | String): Bool`](crypto.md#constant_time_eq): Are they the same bytes?
+- [`sqlite.open(path: String, options: Dict := {}): Database`](sqlite.md#open): Open a database: a file, or ":memory:" for one that is gone when it is closed.
+- [`sqlite.version(library: String? := none): String`](sqlite.md#version): The version of SQLite, such as "3.45.1".
+- [`sqlite.quote_name(name: String): String`](sqlite.md#quote_name): A name of a table, a column or an index as SQL writes it, whatever is in it.
+- [`sqlite.Database(path: String, options: Dict := {})`](sqlite.md#database): An open database. open() makes one.
+- [`query(sql: String, values: List | Dict := []): [Dict]`](sqlite.md#databasequery): All rows of a SELECT, each a dict with the names of the columns as its keys, in their order.
+- [`rows(sql: String, values: List | Dict := []): [List]`](sqlite.md#databaserows): As query(), but each row is a list with the values in the order of the columns.
+- [`one(sql: String, values: List | Dict := []): Dict?`](sqlite.md#databaseone): The first row, or none when there is none.
+- [`value(sql: String, values: List | Dict := [])`](sqlite.md#databasevalue): The first column of the first row, or none when there is no row.
+- [`each(sql: String, values: List | Dict, work: Proc | Dict)`](sqlite.md#databaseeach): Call `work` with one row after the other, each a dict as from query().
+- [`run(sql: String, values: List | Dict := []): Int`](sqlite.md#databaserun): Run a statement, and return how many rows an INSERT, UPDATE or DELETE has changed.
+- [`script(sql: String)`](sqlite.md#databasescript): Run several statements that stand behind each other, with ; between them.
+- [`transaction(work: Proc | Dict, kind: String := "immediate")`](sqlite.md#databasetransaction): Call `work`, and do all that it changes in the database or nothing: an error in it undoes everything, and goes on.
+- [`prepare(sql: String): Statement`](sqlite.md#databaseprepare): A statement that is used many times, with other values each time.
+- [`last_id(): Int`](sqlite.md#databaselast_id): The number of the row that was added last with this connection: its INTEGER PRIMARY KEY, if the table has one.
+- [`changes(): Int`](sqlite.md#databasechanges): How many rows the last INSERT, UPDATE or DELETE has changed: what run() returned, also when it was query() or script() that did it.
+- [`tables(): [String]`](sqlite.md#databasetables): The names of the tables, sorted.
+- [`quote_name(name: String): String`](sqlite.md#databasequote_name): The same as sqlite.quote_name(), for code that does not know which kind of database it was given.
+- [`backup(path: String)`](sqlite.md#databasebackup): Copy the whole database into another file, as it is at this moment, also while other programs use it.
+- [`close()`](sqlite.md#databaseclose): Let go of the file.
+- [`sqlite.Statement(db: Database, sql: String)`](sqlite.md#statement): A statement that Database.prepare() made ready.
+- [`query(values: List | Dict := []): [Dict]`](sqlite.md#statementquery): All rows, each a dict.
+- [`rows(values: List | Dict := []): [List]`](sqlite.md#statementrows): All rows, each a list.
+- [`one(values: List | Dict := []): Dict?`](sqlite.md#statementone): The first row, or none.
+- [`value(values: List | Dict := [])`](sqlite.md#statementvalue): The first column of the first row, or none.
+- [`each(values: List | Dict, work: Proc | Dict)`](sqlite.md#statementeach): Call `work` with one row after the other.
+- [`run(values: List | Dict := []): Int`](sqlite.md#statementrun): Run it, and return how many rows were changed.
+- [`columns(): [String]`](sqlite.md#statementcolumns): The names of the columns that it gives, also when two are the same.
+- [`close()`](sqlite.md#statementclose): Let go of it.
 
 ## std/ui
 

@@ -1,0 +1,747 @@
+;;;omg
+# ciphers.omg: the inner loops of AES and ChaCha20 and of what proves that nobody changed what
+# they enciphered, as machine code (see kernels.omg).
+#
+# AES comes in two ways: with the processor's instructions for it, and in bits. The second
+# way does eight blocks at once: the bits with the same number of all their bytes lie in one
+# register, and the table of AES is worked out for all of them by some hundred steps of
+# logic. So it needs no table that it would have to look into at places that depend on
+# the key, which is what makes other AES programs tell it to who shares the processor.
+#
+# What a kernel gets in RDI is the context of runtime/x64/ciphers.omg, whose places are here too.
+
+import "arm64.omg" as arm
+import "kernels.omg" as asm
+import "digests.omg" as digests
+
+alloc [RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R11] := [0, 1, 2, 3, 4, 5, 6, 7, 11]
+alloc DATA := -1
+alloc [ADD, OR, AND, SUB, XOR] := [0, 1, 4, 5, 6]          # as ALU_ADD and the others in native-x64.omg
+alloc [E, NE, L, GE] := [4, 5, 12, 13]                     # and CC_E
+
+alloc AT_COUNT := 0            # as CTX_COUNT and the others in the runtime
+alloc AT_CHAIN := 16
+alloc AT_ROUNDS := 32
+alloc AT_KEYS := 48
+alloc AT_BACK := 288
+alloc AT_POWERS := 528
+
+alloc x := {}                  # the x_* procs of native-x64.omg, without the x_
+alloc on_arm := false
+
+proc begin(code: List, is_arm: Bool, procs: Dict) {
+    asm.begin(code, is_arm, procs)
+    digests.begin(procs)
+    x := procs
+    on_arm := is_arm
+}
+
+# All 16 bytes in the opposite order. `order` has the numbers for that on x86-64.
+proc turn_all(v: Int, order: Int) {
+    if on_arm {
+        asm.neon(0x4E200800, v, v)                             # rev64
+        return asm.neon(0x6E004000 | 8 << 11, v, v, v)         # ext
+    }
+    asm.sse(0x66, 0x38, 0x00, v, order)                        # pshufb
+}
+
+proc turn16(): [Int] { return [15 - i for i in 0..16] }
+proc one32(): [Int] { return [1] + list_repeat(0, 15) }
+
+# Do `many(n)` as long as there are n blocks left (RCX), then `many(1)` for each of the others.
+proc by(n: Int, many: Proc) {
+    alloc [top, rest, one, end] := [x.new_label(), x.new_label(), x.new_label(), x.new_label()]
+    x.alu_ri(SUB, RCX, n)
+    x.jcc(L, rest)
+    x.bind(top)
+    many(n)
+    x.alu_ri(SUB, RCX, n)
+    x.jcc(GE, top)
+    x.bind(rest)
+    x.alu_ri(ADD, RCX, n)
+    x.alu_ri(SUB, RCX, 1)
+    x.jcc(L, end)
+    x.bind(one)
+    many(1)
+    x.alu_ri(SUB, RCX, 1)
+    x.jcc(GE, one)
+    x.bind(end)
+}
+
+# ---- AES with instructions of its own -------------------------------------
+
+# All rounds for the blocks in these registers. The keys are at [RDI + keys]; RAX and R11 count.
+proc rounds(them: [Int], key: Int, keys: Int, back: Bool) {
+    alloc top := x.new_label()
+    x.load(RAX, RDI, AT_ROUNDS)
+    x.lea(R11, RDI, keys)
+    if on_arm {
+        x.alu_ri(SUB, RAX, 1)
+        x.bind(top)
+        asm.v_load(key, R11, 0)
+        for v in them {
+            asm.neon(back ? 0x4E285800 : 0x4E284800, v, key)   # aesd, aese
+            asm.neon(back ? 0x4E287800 : 0x4E286800, v, v)     # aesimc, aesmc
+        }
+        x.lea(R11, R11, 16)
+        x.alu_ri(SUB, RAX, 1)
+        x.jcc(NE, top)
+        asm.v_load(key, R11, 0)
+        for v in them { asm.neon(back ? 0x4E285800 : 0x4E284800, v, key) }
+        asm.v_load(key, R11, 16)
+        for v in them { asm.v_xor(v, key) }
+        return none
+    }
+    asm.v_load(key, R11, 0)
+    for v in them { asm.v_xor(v, key) }
+    x.alu_ri(SUB, RAX, 1)
+    x.bind(top)
+    x.lea(R11, R11, 16)
+    asm.v_load(key, R11, 0)
+    for v in them { asm.sse(0x66, 0x38, back ? 0xDE : 0xDC, v, key) }      # aesdec, aesenc
+    x.alu_ri(SUB, RAX, 1)
+    x.jcc(NE, top)
+    asm.v_load(key, R11, 16)
+    for v in them { asm.sse(0x66, 0x38, back ? 0xDF : 0xDD, v, key) }      # aesdeclast, aesenclast
+}
+
+# RSI has RCX blocks, which are changed in place: `way` is "there", "back" or "count". The last
+# lays the enciphered numbers from [RDI + AT_COUNT] on over them, and the last 32 bits
+# of these numbers count.
+proc aes(way: String) {
+    alloc them := on_arm ? [*16..24] : [*0..8]
+    alloc [key, count, one, order] := on_arm ? [24, 25, 26, 0] : [8, 9, 10, 11]
+    alloc more := way == "count" ? 6 : 3
+    asm.enter(more, false)
+    if way == "count" {
+        if not on_arm { asm.v_load(order, DATA, asm.table("turn16", turn16)) }
+        asm.v_load(one, DATA, asm.table("one32", one32))
+        asm.v_load(count, RDI, AT_COUNT)
+        turn_all(count, order)
+    }
+    by(8, proc(n) {
+        for i in 0..n {
+            if way != "count" { asm.v_load(them[i], RSI, 16 * i) } else {
+                asm.v_copy(them[i], count)
+                turn_all(them[i], order)
+                asm.v_add32(count, one)
+            }
+        }
+        rounds(them[:n], key, way == "back" ? AT_BACK : AT_KEYS, way == "back")
+        for i in 0..n {
+            if way == "count" {
+                asm.v_load(key, RSI, 16 * i)
+                asm.v_xor(them[i], key)
+            }
+            asm.v_store(RSI, 16 * i, them[i])
+        }
+        x.lea(RSI, RSI, 16 * n)
+    })
+    if way == "count" {
+        turn_all(count, order)
+        asm.v_store(RDI, AT_COUNT, count)
+    }
+    asm.leave(more, false)
+}
+
+# Each of the RCX blocks at RSI goes into [RDI + AT_CHAIN] with xor, and that is enciphered.
+# `write`: the block becomes what comes out.
+proc aes_chain(write: Bool) {
+    alloc [chain, key] := on_arm ? [16, 17] : [0, 1]
+    asm.v_load(chain, RDI, AT_CHAIN)
+    asm.blocks(16, proc() {
+        asm.v_load(key, RSI, 0)
+        asm.v_xor(chain, key)
+        rounds([chain], key, AT_KEYS, false)
+        if write { asm.v_store(RSI, 0, chain) }
+    })
+    asm.v_store(RDI, AT_CHAIN, chain)
+}
+
+# The 16 bytes at RDI go through the table of AES, and their rows are shifted.
+proc aes_table() {
+    alloc [v, zero] := on_arm ? [16, 17] : [0, 1]
+    asm.v_load(v, RDI, 0)
+    if on_arm {
+        asm.neon(0x6E201C00, zero, zero, zero)
+        asm.neon(0x4E284800, v, zero)
+    } else {
+        asm.v_xor(zero, zero)
+        asm.sse(0x66, 0x38, 0xDD, v, zero)
+    }
+    asm.v_store(RDI, 0, v)
+}
+
+# [RDI] := the key of a round at RSI, as deciphering wants it.
+proc aes_key_back() {
+    alloc v := on_arm ? 16 : 0
+    asm.v_load(v, RSI, 0)
+    if on_arm { asm.neon(0x4E287800, v, v) } else { asm.sse(0x66, 0x38, 0xDB, v, v) }
+    asm.v_store(RDI, 0, v)
+}
+
+# ---- The hash of GCM with products without carries ------------------------
+#
+# [RDI + AT_CHAIN] is what came out so far, RSI has RCX blocks, and at AT_POWERS are the first eight
+# powers of the key. Everything is turned round, and the key is multiplied by x once, so
+# that the products fit: then this is what RFC 8452 calls POLYVAL.
+
+proc poly(): [Int] { return [0, 0, 0, 0, 0, 0, 0, 0xC2, 0, 0, 0, 0, 0, 0, 0, 0xC2] }
+
+proc ghash() {
+    alloc [sum, low, high, mid, part, other, block, power] := on_arm ? [*16..24] : [*0..8]
+    alloc [order, field, zero] := on_arm ? [0, 24, 25] : [8, 9, 0]
+    # part := a * b, of the halves of both that `which` names: 0x00, 0x11, and 0x10 the lower one of a
+    proc times(a, b, which) {
+        if on_arm {
+            if which == 0x10 or which == 0x01 { asm.neon(0x6E004000 | 8 << 11, part, b, b) }
+            alloc turned := which == 0x10 or which == 0x01 ? part : b
+            return asm.neon(which & 1 == 1 ? 0x4EE0E000 : 0x0EE0E000, part, a, turned)
+        }
+        asm.v_copy(part, a)
+        asm.sse(0x66, 0x3A, 0x44, part, b, which)
+    }
+    proc halves(d, s) {
+        if on_arm { return asm.neon(0x6E004000 | 8 << 11, d, s, s) }
+        asm.sse(0x66, 0, 0x70, d, s, 0x4E)
+    }
+    asm.enter(4, false)
+    if on_arm { asm.neon(0x6E201C00, zero, zero, zero) } else { asm.v_load(order, DATA, asm.table("turn16", turn16)) }
+    asm.v_load(field, DATA, asm.table("poly", poly))
+    asm.v_load(sum, RDI, AT_CHAIN)
+    turn_all(sum, order)
+    by(8, proc(n) {
+        for i in 0..n {
+            asm.v_load(block, RSI, 16 * i)
+            turn_all(block, order)
+            if i == 0 { asm.v_xor(block, sum) }
+            asm.v_load(power, RDI, AT_POWERS + 16 * (n - 1 - i))
+            for [to, which] in [[low, 0x00], [high, 0x11], [mid, 0x10], [-1, 0x01]] {
+                times(block, power, which)
+                if to < 0 { asm.v_xor(mid, part) } elif i == 0 { asm.v_copy(to, part) } else { asm.v_xor(to, part) }
+            }
+        }
+        # The part in the middle belongs to both.
+        if on_arm {
+            asm.neon(0x6E004000 | 8 << 11, part, zero, mid)
+            asm.v_xor(low, part)
+            asm.neon(0x6E004000 | 8 << 11, part, mid, zero)
+            asm.v_xor(high, part)
+        } else {
+            asm.v_copy(part, mid)
+            asm.sse(0x66, 0, 0x73, 7, part, 8)                 # pslldq
+            asm.v_xor(low, part)
+            asm.sse(0x66, 0, 0x73, 3, mid, 8)                  # psrldq
+            asm.v_xor(high, mid)
+        }
+        # 256 bits become 128 again: 64 at a time.
+        for turn in 0..2 {
+            times(low, field, 0x00)
+            halves(other, low)
+            asm.v_copy(low, other)
+            asm.v_xor(low, part)
+        }
+        asm.v_copy(sum, high)
+        asm.v_xor(sum, low)
+        x.lea(RSI, RSI, 16 * n)
+    })
+    turn_all(sum, order)
+    asm.v_store(RDI, AT_CHAIN, sum)
+    asm.leave(4, false)
+}
+
+# ---- AES in bits ----------------------------------------------------------
+#
+# The order of the bits is that of BearSSL's aes_ct64 (Thomas Pornin), in both halves of a register:
+# 16 bits for each row of the block, four of them for a column, one for a block. The
+# hundred steps for the table are from Boyar and Peralta, "A new combinational logic
+# minimization technique with applications to cryptology" (2009).
+
+proc xor(a: Int, b: Int): Int { return asm.a_step("xor", a, b) }
+proc and_(a: Int, b: Int): Int { return asm.a_step("and_", a, b) }
+
+proc all_the_same(byte: Int): Proc { return proc() { return list_repeat(byte, 16) } }
+proc mask(byte: Int): Int { return asm.a_load(DATA, asm.table(f"all {byte}", all_the_same(byte))) }
+
+# The table of AES without the xor with 0x63 at its end: that is in the keys. q[0] has the lowest bits.
+proc table_in_bits(q: [Int]): [Int] {
+    alloc [x7, x6, x5, x4, x3, x2, x1, x0] := q
+    alloc y14 := xor(x3, x5)
+    alloc y13 := xor(x0, x6)
+    alloc y9 := xor(x0, x3)
+    alloc y8 := xor(x0, x5)
+    alloc t0 := xor(x1, x2)
+    alloc y1 := xor(t0, x7)
+    alloc y4 := xor(y1, x3)
+    alloc y12 := xor(y13, y14)
+    alloc y2 := xor(y1, x0)
+    alloc y5 := xor(y1, x6)
+    alloc y3 := xor(y5, y8)
+    alloc t1 := xor(x4, y12)
+    alloc y15 := xor(t1, x5)
+    alloc y20 := xor(t1, x1)
+    alloc y6 := xor(y15, x7)
+    alloc y10 := xor(y15, t0)
+    alloc y11 := xor(y20, y9)
+    alloc y7 := xor(x7, y11)
+    alloc y17 := xor(y10, y11)
+    alloc y19 := xor(y10, y8)
+    alloc y16 := xor(t0, y11)
+    alloc y21 := xor(y13, y16)
+    alloc y18 := xor(x0, y16)
+
+    alloc t2 := and_(y12, y15)
+    alloc t4 := xor(and_(y3, y6), t2)
+    alloc t6 := xor(and_(y4, x7), t2)
+    alloc t7 := and_(y13, y16)
+    alloc t9 := xor(and_(y5, y1), t7)
+    alloc t11 := xor(and_(y2, y7), t7)
+    alloc t12 := and_(y9, y11)
+    alloc t14 := xor(and_(y14, y17), t12)
+    alloc t16 := xor(and_(y8, y10), t12)
+    alloc t21 := xor(xor(t4, t14), y20)
+    alloc t22 := xor(xor(t6, t16), y19)
+    alloc t23 := xor(xor(t9, t14), y21)
+    alloc t24 := xor(xor(t11, t16), y18)
+
+    alloc t25 := xor(t21, t22)
+    alloc t26 := and_(t21, t23)
+    alloc t27 := xor(t24, t26)
+    alloc t29 := xor(and_(t25, t27), t22)
+    alloc t30 := xor(t23, t24)
+    alloc t31 := xor(t22, t26)
+    alloc t33 := xor(and_(t31, t30), t24)
+    alloc t34 := xor(t23, t33)
+    alloc t35 := xor(t27, t33)
+    alloc t36 := and_(t24, t35)
+    alloc t37 := xor(t36, t34)
+    alloc t38 := xor(t27, t36)
+    alloc t40 := xor(t25, and_(t29, t38))
+    alloc t41 := xor(t40, t37)
+    alloc t42 := xor(t29, t33)
+    alloc t43 := xor(t29, t40)
+    alloc t44 := xor(t33, t37)
+    alloc t45 := xor(t42, t41)
+
+    alloc z0 := and_(t44, y15)
+    alloc z1 := and_(t37, y6)
+    alloc z2 := and_(t33, x7)
+    alloc z3 := and_(t43, y16)
+    alloc z4 := and_(t40, y1)
+    alloc z5 := and_(t29, y7)
+    alloc z6 := and_(t42, y11)
+    alloc z7 := and_(t45, y17)
+    alloc z8 := and_(t41, y10)
+    alloc z9 := and_(t44, y12)
+    alloc z10 := and_(t37, y3)
+    alloc z11 := and_(t33, y4)
+    alloc z12 := and_(t43, y13)
+    alloc z13 := and_(t40, y5)
+    alloc z14 := and_(t29, y2)
+    alloc z15 := and_(t42, y9)
+    alloc z16 := and_(t45, y14)
+    alloc z17 := and_(t41, y8)
+
+    alloc t46 := xor(z15, z16)
+    alloc t47 := xor(z10, z11)
+    alloc t48 := xor(z5, z13)
+    alloc t49 := xor(z9, z10)
+    alloc t50 := xor(z2, z12)
+    alloc t51 := xor(z2, z5)
+    alloc t52 := xor(z7, z8)
+    alloc t53 := xor(z0, z3)
+    alloc t54 := xor(z6, z7)
+    alloc t55 := xor(z16, z17)
+    alloc t56 := xor(z12, t48)
+    alloc t57 := xor(t50, t53)
+    alloc t58 := xor(z4, t46)
+    alloc t59 := xor(z3, t54)
+    alloc t60 := xor(t46, t57)
+    alloc t61 := xor(z14, t57)
+    alloc t62 := xor(t52, t58)
+    alloc t63 := xor(t49, t58)
+    alloc t64 := xor(z4, t59)
+    alloc t65 := xor(t61, t62)
+    alloc t66 := xor(z1, t63)
+    alloc s0 := xor(t59, t63)
+    alloc s6 := xor(t56, t62)
+    alloc s7 := xor(t48, t60)
+    alloc t67 := xor(t64, t65)
+    alloc s3 := xor(t53, t66)
+    alloc s4 := xor(t51, t66)
+    alloc s5 := xor(t47, t65)
+    alloc s1 := xor(t64, s3)
+    alloc s2 := xor(t55, t67)
+    return [s7, s6, s5, s4, s3, s2, s1, s0]
+}
+
+# What AES does with the bits after it has looked for the other half of the byte, undone.
+proc straight_back(q: [Int]): [Int] { return [xor(xor(q[i + 7 & 7], q[i + 5 & 7]), q[i + 2 & 7]) for i in 0..8] }
+
+# The table backwards, as three times forwards.
+proc table_back(q: [Int]): [Int] { return straight_back(table_in_bits(straight_back(q))) }
+
+# Row 1 by one column, row 2 by two, row 3 by three.
+proc shift_rows(q: [Int], back: Bool): [Int] {
+    alloc turns := back ? [0, 4, 8, 12] : [0, 12, 8, 4]        # bits to the left
+    if on_arm {
+        alloc left := asm.a_load(DATA, asm.table(f"rows left {back}", proc() { return [i & 1 == 0 ? turns[i // 2 & 3] : 0 for i in 0..16] }))
+        alloc right := asm.a_load(DATA, asm.table(f"rows right {back}", proc() { return [i & 1 == 0 ? turns[i // 2 & 3] + 240 & 255 : 255 for i in 0..16] }))
+        return [asm.a_step("or_", asm.a_step("shift16", v, left), asm.a_step("shift16", v, right)) for v in q]
+    }
+    alloc by := asm.a_load(DATA, asm.table(f"rows {back}", proc() { return [1 << turns[i // 2 & 3] >> 8 * (i & 1) & 255 for i in 0..16] }))
+    return [asm.a_step("or_", asm.a_step("mul16", v, by), asm.a_step("mul_high16", v, by)) for v in q]
+}
+
+# Each row becomes the next one.
+proc next_row(v: Int): Int {
+    if on_arm {
+        return asm.a_step("choose8", v, asm.a_load(DATA, asm.table("next row", proc() { return [(i + 2 & 7) + (i & 8) for i in 0..16] })))
+    }
+    return asm.a_step("high16", asm.a_step("low16", v, 0), 0)
+}
+
+proc mix_columns(q: [Int]): [Int] {
+    alloc next := [next_row(v) for v in q]
+    alloc both := [xor(q[i], next[i]) for i in 0..8]
+    alloc out := []
+    for i in 0..8 {
+        alloc v := xor(xor(both[i + 7 & 7], next[i]), asm.a_step("swap32", both[i], 0))
+        append(out, i in [1, 3, 4] ? xor(v, both[7]) : v)
+    }
+    return out
+}
+
+# The same backwards is the same forwards after a small step.
+proc mix_back(q: [Int]): [Int] {
+    alloc d := [xor(v, asm.a_step("swap32", v, 0)) for v in q]
+    alloc both := xor(d[6], d[7])
+    alloc four := [d[6], both, xor(d[0], d[7]), xor(d[1], d[6]), xor(d[2], both), xor(d[3], d[7]), d[4], d[5]]
+    return mix_columns([xor(q[i], four[i]) for i in 0..8])
+}
+
+# Eight registers with eight blocks <-> eight with a bit of each of their bytes.
+proc change_places(q: [Int]): [Int] {
+    q := q + []
+    for [step, bits, byte] in [[1, 1, 0x55], [2, 2, 0x33], [4, 4, 0x0F]] {
+        for i in 0..8 {
+            if i & step != 0 { continue }
+            alloc t := and_(xor(asm.a_step("right64", q[i], bits), q[i + step]), mask(byte))
+            q[i + step] := xor(q[i + step], t)
+            q[i] := xor(q[i], asm.a_step("left64", t, bits))
+        }
+    }
+    return q
+}
+
+proc slice(q: [Int]): [Int] {
+    alloc pairs := [asm.a_step("low8", v, asm.a_step("upper", v, 0)) for v in q]
+    return change_places([asm.a_step(i < 4 ? "low64" : "high64", pairs[i & 3], pairs[(i & 3) + 4]) for i in 0..8])
+}
+
+proc join(q: [Int]): [Int] {
+    q := change_places(q)
+    alloc pairs := [asm.a_step(i < 4 ? "low64" : "high64", q[i & 3], q[(i & 3) + 4]) for i in 0..8]
+    if on_arm { return [asm.a_step("low64", asm.a_step("even8", v, v), asm.a_step("odd8", v, v)) for v in pairs] }
+    return [asm.a_step("pack", and_(v, asm.a_load(DATA, asm.table("low bytes", proc() { return [255 * (1 - (i & 1)) for i in 0..16] }))), asm.a_step("right16", v, 8)) for v in pairs]
+}
+
+proc with_key(q: [Int], base: Int, disp: Int): [Int] { return [xor(v, asm.a_load(base, disp + 16 * i)) for i, v in q] }
+
+alloc ROOM := 20               # places on the stack for what has to wait
+
+proc room_on() { x.lea(RSP, RSP, -16 * ROOM) }
+# What waited there belongs to nobody else.
+proc room_off() {
+    x.mov_ri(RAX, 0)
+    for i in 0..2 * ROOM { x.store(RSP, 8 * i, RAX) }
+    x.lea(RSP, RSP, 16 * ROOM)
+}
+
+# Write the steps of `made`, which begin with what is in these registers, and end there.
+proc woven(them: [Int], made: Proc) {
+    asm.steps_begin()
+    alloc before := [asm.a_value() for v in them]
+    alloc after := made(before)
+    alloc ends := after == none ? [] : [[after[i], v] for i, v in them]
+    alloc kept := length([v for v in them if v >= 100])
+    alloc took := asm.weave([[before[i], v] for i, v in them], ends, kept)
+    if took > ROOM { raise("ValueError", f"ciphers.omg: {took} places on the stack, there are {ROOM}") }
+}
+
+# The same for what begins with nothing in a register.
+proc woven_new(them: [Int], made: Proc) {
+    asm.steps_begin()
+    alloc after := made()
+    alloc took := asm.weave([], [[after[i], v] for i, v in them], length([v for v in them if v >= 100]))
+    if took > ROOM { raise("ValueError", f"ciphers.omg: {took} places on the stack, there are {ROOM}") }
+}
+
+# RSI has RCX times eight blocks, RDI the keys in bits (128 bytes for each round), RDX is how many
+# rounds there are.
+proc aes_in_bits(back: Bool) {
+    alloc them := on_arm ? [*16..24] : [*0..8]
+    asm.enter(10, false)
+    room_on()
+    # Deciphering begins with the last key.
+    if back { x.shift_i(4, RDX, 7) }
+    asm.blocks(128, proc() {
+        alloc [top, end] := [x.new_label(), x.new_label()]
+        alloc way := back ? -128 : 128
+        for i, v in them { asm.v_load(v, RSI, 16 * i) }
+        x.mov_rr(R11, RDI)
+        x.mov_rr(RAX, RDX)
+        if back {
+            x.alu_rr(ADD, R11, RDX)
+            x.shift_i(5, RAX, 7)
+        }
+        woven(them, proc(q) { return with_key(slice(q), R11, 0) })
+        x.lea(R11, R11, way)
+        x.alu_ri(SUB, RAX, 1)
+        x.jcc(E, end)
+        x.bind(top)
+        woven(them, proc(q) {
+            if back { return mix_back(with_key(table_back(shift_rows(q, true)), R11, 0)) }
+            return with_key(mix_columns(shift_rows(table_in_bits(q), false)), R11, 0)
+        })
+        x.lea(R11, R11, way)
+        x.alu_ri(SUB, RAX, 1)
+        x.jcc(NE, top)
+        x.bind(end)
+        woven(them, proc(q) {
+            q := back ? table_back(shift_rows(q, true)) : shift_rows(table_in_bits(q), false)
+            for i, v in join(with_key(q, R11, 0)) { asm.a_store(v, RSI, 16 * i) }
+            return none
+        })
+    })
+    room_off()
+    asm.leave(10, false)
+}
+
+# The eight blocks at RSI in bits, to RDI.
+proc in_bits() {
+    alloc them := on_arm ? [*16..24] : [*0..8]
+    asm.enter(10, false)
+    room_on()
+    for i, v in them { asm.v_load(v, RSI, 16 * i) }
+    woven(them, slice)
+    for i, v in them { asm.v_store(RDI, 16 * i, v) }
+    room_off()
+    asm.leave(10, false)
+}
+
+# ---- ChaCha20 -------------------------------------------------------------
+#
+# RFC 8439. RDI has the sixteen words that a block begins with, whose thirteenth counts.
+
+proc add(a: Int, b: Int): Int { return asm.a_step("add32", a, b) }
+
+proc turned_left(v: Int, bits: Int): Int {
+    if bits == 16 {
+        if on_arm { return asm.a_step("halves16", v, 0) }
+        return asm.a_step("high_halves16", asm.a_step("low_halves16", v, 0), 0)
+    }
+    if bits == 8 and on_arm {
+        return asm.a_step("choose8", v, asm.a_load(DATA, asm.table("turn 8", proc() { return [(i + 3 & 3) + (i & 12) for i in 0..16] })))
+    }
+    return asm.a_step("or_", asm.a_step("left32", v, bits), asm.a_step("right32", v, 32 - bits))
+}
+
+proc quarter(a: Int, b: Int, c: Int, d: Int): [Int] {
+    for [one, two] in [[16, 12], [8, 7]] {
+        a := add(a, b)
+        d := turned_left(xor(d, a), one)
+        c := add(c, d)
+        b := turned_left(xor(b, c), two)
+    }
+    return [a, b, c, d]
+}
+
+proc one_to_three(): [Int] { return [i & 3 == 0 ? i // 4 : 0 for i in 0..16] }
+
+# Ten times `twice`, which begins and ends with what is in these places.
+proc ten_times(places: [Int], twice: Proc) {
+    alloc top := x.new_label()
+    x.mov_ri(RAX, 10)
+    x.bind(top)
+    woven(places, twice)
+    x.alu_ri(SUB, RAX, 1)
+    x.jcc(NE, top)
+}
+
+# The next number for the words at RDI, RCX blocks further.
+proc count_on(n: Int) {
+    x.load32(RAX, RDI, 48)
+    x.alu_ri(ADD, RAX, n)
+    x.store32(RDI, 48, RAX)
+}
+
+# RCX times four blocks at RSI: each register has the same word of four blocks.
+proc chacha_four() {
+    alloc places := on_arm ? [*16..32] : [*0..14, 100, 101]
+    # The words that all four begin with.
+    proc begins(): [Int] {
+        alloc out := []
+        for row in 0..4 {
+            alloc four := asm.a_load(RDI, 16 * row)
+            for i in 0..4 { append(out, asm.a_step(f"all{i}", four, 0)) }
+        }
+        out[12] := add(out[12], asm.a_load(DATA, asm.table("0 to 3", one_to_three)))
+        return out
+    }
+    asm.enter(10, false)
+    room_on()
+    asm.blocks(256, proc() {
+        woven_new(places, begins)
+        ten_times(places, proc(v) {
+            v := v + []
+            for [a, b, c, d] in [[0, 4, 8, 12], [1, 5, 9, 13], [2, 6, 10, 14], [3, 7, 11, 15], [0, 5, 10, 15], [1, 6, 11, 12], [2, 7, 8, 13], [3, 4, 9, 14]] {
+                alloc four := quarter(v[a], v[b], v[c], v[d])
+                for i, k in [a, b, c, d] { v[k] := four[i] }
+            }
+            return v
+        })
+        woven(places, proc(v) {
+            alloc first := begins()
+            for row in 0..4 {
+                alloc [a, b, c, d] := [add(v[4 * row + i], first[4 * row + i]) for i in 0..4]
+                alloc [ab, cd] := [asm.a_step("low32", a, b), asm.a_step("low32", c, d)]
+                alloc [ab_high, cd_high] := [asm.a_step("high32", a, b), asm.a_step("high32", c, d)]
+                for i, out in [asm.a_step("low64", ab, cd), asm.a_step("high64", ab, cd), asm.a_step("low64", ab_high, cd_high), asm.a_step("high64", ab_high, cd_high)] {
+                    alloc at := 64 * i + 16 * row
+                    asm.a_store(xor(out, asm.a_load(RSI, at)), RSI, at)
+                }
+            }
+            return none
+        })
+        count_on(4)
+    })
+    room_off()
+    asm.leave(10, false)
+}
+
+# RCX blocks at RSI, one after the other: each register has a row of four words.
+proc chacha_one() {
+    alloc places := on_arm ? [*16..20] : [*0..4]
+    asm.enter(10, false)
+    room_on()
+    asm.blocks(64, proc() {
+        for i, r in places { asm.v_load(r, RDI, 16 * i) }
+        ten_times(places, proc(v) {
+            for way in [["turn1", "turn2", "turn3"], ["turn3", "turn2", "turn1"]] {
+                v := quarter(v[0], v[1], v[2], v[3])
+                v := [v[0], *[asm.a_step(way[i], v[i + 1], 0) for i in 0..3]]
+            }
+            return v
+        })
+        woven(places, proc(v) {
+            for i in 0..4 { asm.a_store(xor(add(v[i], asm.a_load(RDI, 16 * i)), asm.a_load(RSI, 16 * i)), RSI, 16 * i) }
+            return none
+        })
+        count_on(1)
+    })
+    room_off()
+    asm.leave(10, false)
+}
+
+# ---- Poly1305 -------------------------------------------------------------
+#
+# RFC 8439. RDI has the sum so far in three words of 64 bits and the first half of the key in two,
+# with the bits cleared that have to be. RSI has RCX blocks of 16 bytes, RDX is what stands
+# above each: 1, or 0 for one that has its 1 in it.
+#
+# The sum is taken modulo 2 ** 130 - 5, so what is above 130 bits counts five times. The
+# lowest two bits of the second word of the key are 0: five quarters of it are a whole number.
+proc poly1305() {
+    alloc [h0, h1, h2, r0, r1, r1_more] := [8, 9, 10, 12, 13, 14]
+    alloc [a0, a1, b0, b1] := [RBX, RBP, 15, R11]
+    # Sums that hand their carry on to the next one: on ARM adds, adcs
+    proc sum(d, s) { if on_arm { arm.word(0xAB000000 | arm.REGS[s] << 16 | arm.REGS[d] << 5 | arm.REGS[d]) } else { x.alu_rr(ADD, d, s) } }
+    proc sum_on(d, s) { if on_arm { arm.word(0xBA000000 | arm.REGS[s] << 16 | arm.REGS[d] << 5 | arm.REGS[d]) } else { x.alu_rr(2, d, s) } }
+    # high:low := a * b, or that more
+    proc times(low, high, a, b, more) {
+        if on_arm {
+            alloc [l, h] := more ? [arm.REGS[RAX], arm.REGS[RDX]] : [arm.REGS[low], arm.REGS[high]]
+            arm.word(0x9B007C00 | arm.REGS[b] << 16 | arm.REGS[a] << 5 | l)            # mul
+            arm.word(0x9BC07C00 | arm.REGS[b] << 16 | arm.REGS[a] << 5 | h)            # umulh
+        } else {
+            x.mov_rr(RAX, a)
+            x.mul(b)
+            if not more {
+                x.mov_rr(low, RAX)
+                x.mov_rr(high, RDX)
+            }
+        }
+        if more {
+            sum(low, RAX)
+            sum_on(high, RDX)
+        }
+    }
+    asm.enter(0, true)
+    x.push(RDI)
+    x.push(RDX)
+    for i, r in [h0, h1, h2, r0, r1] { x.load(r, RDI, 8 * i) }
+    x.mov_rr(r1_more, r1)
+    x.shift_i(5, r1_more, 2)
+    x.alu_rr(ADD, r1_more, r1)
+    asm.blocks(16, proc() {
+        x.load(RAX, RSI, 0)
+        x.load(RDX, RSI, 8)
+        x.load(RDI, RSP, 0)
+        sum(h0, RAX)
+        sum_on(h1, RDX)
+        sum_on(h2, RDI)
+        times(a0, a1, h0, r0, false)
+        times(a0, a1, h1, r1_more, true)
+        times(b0, b1, h0, r1, false)
+        times(b0, b1, h1, r0, true)
+        # The third word is small: its products need one word.
+        x.mov_rr(RAX, h2)
+        x.imul_rr(RAX, r1_more)
+        x.mov_ri(RDX, 0)
+        sum(b0, RAX)
+        sum_on(b1, RDX)
+        x.imul_rr(h2, r0)
+        sum(b0, a1)
+        sum_on(h2, b1)
+        # a0, b0, h2 are the sum. What is above its two lowest bits in h2 comes back.
+        x.mov_rr(h0, h2)
+        x.mov_rr(RAX, h2)
+        x.shift_i(5, RAX, 2)
+        x.alu_ri(AND, h0, -4)
+        x.alu_rr(ADD, h0, RAX)
+        x.alu_ri(AND, h2, 3)
+        x.mov_ri(RDX, 0)
+        x.mov_rr(h1, b0)
+        sum(h0, a0)
+        sum_on(h1, RDX)
+        sum_on(h2, RDX)
+    })
+    x.pop(RDX)
+    x.pop(RDI)
+    for i, r in [h0, h1, h2] { x.store(RDI, 8 * i, r) }
+    asm.leave(0, true)
+}
+
+# ---- What native-x64.omg asks for ------------------------------------------
+
+proc both(kernel: Proc): [Proc] { return [kernel, kernel] }
+
+# Which intrinsic is what, as [on x86-64, on ARM].
+alloc KERNELS := {
+    **digests.KERNELS,
+    __aes_there: both(proc() { aes("there") }),
+    __aes_back: both(proc() { aes("back") }),
+    __aes_count: both(proc() { aes("count") }),
+    __aes_chain: both(proc() { aes_chain(true) }),
+    __aes_sum: both(proc() { aes_chain(false) }),
+    __aes_table: both(aes_table),
+    __aes_key_back: both(aes_key_back),
+    __ghash: both(ghash),
+    __aes_bits_there: both(proc() { aes_in_bits(false) }),
+    __aes_bits_back: both(proc() { aes_in_bits(true) }),
+    __in_bits: both(in_bits),
+    __chacha_four: both(chacha_four),
+    __chacha_one: both(chacha_one),
+    __poly1305: both(poly1305)
+}

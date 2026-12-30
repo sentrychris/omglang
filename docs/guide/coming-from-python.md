@@ -31,6 +31,7 @@ the     2
 | --- | --- |
 | `x = 1` | `alloc x := 1` the first time, then `x := 2` |
 | `def f(a, b=2):` | `proc f(a, b := 2) { ... }` |
+| `f(1, b=3)` | `f(1, b: 3)` |
 | `lambda x: x + 1` | `proc(x) { return x + 1 }` |
 | `while c:` | `loop c { ... }` |
 | `for i in range(5):` | `for i in 0..5 { ... }` |
@@ -46,14 +47,17 @@ the     2
 | `len(x)`, `ord(c)` | `length(x)`, `ascii(c)` |
 | `str(x)` | `"" + x`, or `f"{x}"` |
 | `repr(text)` | `str.quoted(text)` of `std/str`; inside a list, texts have their quotes, as in Python |
+| `"%s: %d" % (a, b)`, `"{}: {}".format(a, b)` | `f"{a}: {b}"` |
 | `f"{x:.2f}"`, `f"{n:,}"` | `f"{x:.2}"`, `f"{n:,}"` |
 | `[*a, *b]`, `{**a, **b}` | the same |
 | `try: ... except ValueError as e:` | `try { ... } except e: ValueError { ... }` |
 | `raise ValueError("no")` | `raise("ValueError", "no")` |
 | `assert x > 0` | `facts x > 0` |
+| `if __name__ == "__main__": main()` | `main()`, as the last line. An import runs all lines of a file, so what others import has [a file of its own](13-project.md) |
 | `import json` | `import "std/json" as json` |
 | `class B(A):` and `self` in each method | `class B extends A { ... }`; `self` is there without being named |
 | `def __init__(self, x):` | `proc init(x) { ... }` |
+| `__str__`, `__add__`, `__lt__` | `__str__`, `__add__`, and [`__cmp__`](12-classes.md#objects-with---and-a-text-of-their-own) for all comparisons |
 | `isinstance(x, A)` | `x is A` |
 | `sys.argv`, `sys.exit(1)` | `args`, `exit(1)` |
 | `'text'`, `"""text"""` | `"text"`, which may go over several lines |
@@ -83,6 +87,8 @@ procs here, of the language or of a module:
 | `json.dumps(v, indent=2)` | `json.pretty(v)` |
 | `datetime.now().strftime("%Y-%m-%d")` | `time.format(time_ms(), "%Y-%m-%d")` |
 | `subprocess.run(["ls", "-l"], capture_output=True)` | `process.run(["ls", "-l"])` |
+| `requests.get(url).json()` | `fetch.get(url).json()`, of [`std/fetch`](10-from-the-web.md) |
+| `await asyncio.gather(*[f(x) for x in xs])` | `tasks.map(xs, f)`, of [`std/tasks`](10-from-the-web.md#many-at-once); there is no `async` |
 
 `str`, `list`, `set`, `json`, `time` and `process` are modules: `import "std/str" as str`. If you
 forget and write `s.upper()`, the message says how it is written here.
@@ -100,7 +106,8 @@ emit [1, 2] + [3]               # [1, 2, 3]
 emit "ab" in ["ab", "cd"]       # true
 ```
 
-- `+` with a text makes a text of the other side.
+- `+` with a text makes a text of the other side. All other operators want numbers, and a text is
+  none: `"6" / 2` and `"-" * 40` are TypeErrors.
 - `and` and `or` give `true` or `false`, not one of the values. For a value in place of `none`
   there is `??`: `name ?? "nobody"`.
 - Keys of dicts are texts. `d[1]` and `d["1"]` are the same, and `d.name` is `d["name"]`.
@@ -108,7 +115,7 @@ emit "ab" in ["ab", "cd"]       # true
 - Whole numbers have 64 bits. What does not fit is a ValueError.
 - `a < b < c` is an error: write `a < b and b < c`.
 - Default values are worked out at each call, so `proc f(xs := [])` gets a new list each
-  time.
+  time. There is no `*args` and no `**options`: take a list or a dict.
 - A variable has to be made with `alloc`, so a misspelt name is an error before the program
   begins. In a proc, `total := 1` changes the `total` of the file; there is no `global`.
 - A line ends a statement, unless it ends with an operator or a parenthesis is open.
@@ -120,8 +127,8 @@ emit "ab" in ["ab", "cd"]       # true
 
 - `omg --build program.omg program` makes one file that runs without anything installed.
 - It is compiled to machine code: loops over numbers take a fraction of the time.
-- `omg --check` finds fields that are not there, wrong calls and wrong kinds of values in the
-  whole program, also without types.
+- `omg --check` finds fields that are not there and wrong kinds of values in the whole program, also
+  without types. Types that you do write are tested when the program runs, those of fields too.
 - One program is everything: `--fmt` is black, `--test` is pytest, `--profile` a profiler,
   [`omg-pkg`](../13-packages.md) is pip.
 

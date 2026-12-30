@@ -28,7 +28,7 @@ a file as OMG source (so editors and tools can recognize it).
 | Float   | `3.14`, `1.0e-3`, `3.141_592`       |
 | String  | `"hello"`, `"line\n"`, `f"hi {name}"` |
 | Bool    | `true`, `false`                     |
-| None    | `none`; also produced when a `proc` falls off the end without `return`. `emit` of `none` prints a blank line. |
+| None    | `none`; also produced when a `proc` falls off the end without `return`. `emit none` prints `none`. |
 | List    | `[1, 2, 3]`, `[]`, `["a", 5, true]` |
 | Dict    | `{name: "Ada", age: 36}`            |
 | Closure | from `proc` definitions or inline `proc(x) { ... }` expressions |
@@ -93,7 +93,7 @@ emit ["1", 1, none] # ["1", 1, none]
 
 `emit` is a statement, not a function. It always takes one expression.
 
-A text on its own is shown as it is, and `none` as nothing. Inside a list, a
+A text on its own is shown as it is, and `none` as `none`. Inside a list, a
 dict or an object both are shown as they are written in a program: a text in
 quotes, with `\n` for the end of a line, and `none`. A key of a dict has quotes
 only when it is no word, `{name: "Ada", "two words": 2}`. The same goes for `+`
@@ -334,6 +334,37 @@ emit add_to(2)                  # [2]
 It works for every kind of proc: methods, `init`, procs without a name
 and procs in a variable. With a type, the value comes behind it:
 `proc wait(seconds: Float := 1.0)`.
+
+### Arguments with names
+
+A call can say which parameter a value is for. Then nobody has to look up what
+the `true` in `resize(photo, 800, none, true)` does, and one can leave out what
+comes before it:
+
+```omg
+proc resize(photo, width := 800, height := width / 2, sharp := true) {
+    return f"{photo}: {width} x {height}, {sharp ? "sharp" : "soft"}"
+}
+emit resize("cat", sharp: false)            # cat: 800 x 400.0, soft
+emit resize("cat", height: 10, width: 20)   # cat: 20 x 10, sharp
+```
+
+- The arguments with names come last, in any order. Their values are worked out in
+  the order in which they stand.
+- Whoever writes the proc does nothing for it. It works for procs, methods,
+  classes (`Point(x: 1, y: 2)`, with the names in `init`), `super.init(name: n)`,
+  `x |> f(b: 1)` and a proc in a variable.
+- A name that the proc does not have, one that gets two values and one that is
+  missing are errors, before the program begins where the compiler knows what is
+  called: `'resize' has no parameter 'widht' (did you mean 'width'?)`.
+- **So the names of parameters belong to what a module offers.** One that begins
+  with `_` has no name for callers: `proc sum(xs, _from := 0)` keeps it for itself.
+- Built-in functions such as `length` have no names for their arguments.
+
+It costs nothing where the compiler knows the proc; the call is the same as without
+names. Otherwise finding the right place costs about as much as calling with fewer
+arguments than there are parameters. The [decision record](adr/0086-arguments-with-names.md)
+says why it is this way.
 
 ### Types, where you want them
 
@@ -846,7 +877,8 @@ line. `err` is a string with the formatted error: `"<Kind>: <message>"`,
 and `except` is optional when `finally` is present (`try { ... } finally { ... }`).
 A `finally` block always executes on normal exit, after `except`, before
 re-raising an uncaught error (preserving its exact error kind), and on
-`return`, `break`, or `continue`.
+`return`, `break`, or `continue`. No jump leads out of the block itself: it would make an error
+disappear, so that is a SyntaxError.
 
 ### `defer`
 
@@ -1533,8 +1565,8 @@ the last day of February, and a day later it is the same time of day, also
 when the clocks were changed in the night. An hour is always an hour.
 
 The past of a zone is in the files of the system (`/usr/share/zoneinfo`).
-Windows and browsers have none, and there a zone has the rule of today for
-all years. The names of months and days are English.
+Windows and browsers have none, and there the library's own table has it
+since 1970. The names of months and days are English.
 
 ## CLI args
 

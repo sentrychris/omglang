@@ -41,6 +41,9 @@ esac
 # of its own. Those that take longest, by tests/seconds.txt, are started first.
 BESIDE=(
     browser
+    curves
+    trust
+    tls
     apps
     fuzz
     ffi
@@ -65,6 +68,9 @@ BESIDE=(
     folders
     tools
     http
+    server
+    fetch
+    websocket
     zones
     db
     draw
@@ -110,7 +116,9 @@ BESIDE=(
     touchpad
     crash
     archives
+    pack
     keep
+    library
     kept
     parts
     keys
@@ -281,12 +289,12 @@ echo "  tempdir: $TMPDIR_TEST"
 [ -z "$PART" ] || echo "  part:    $PART"
 
 # These put hundreds of programs through the C compiler, which takes most of their time over the -O3
-# that people get. With -O0 it is a third of that. OMG_TEST_C=full keeps -O3: CI does so on
+# that people get. With -O0 and only the procs that are called (tests/quick.h) it is a fraction of that. OMG_TEST_C=full keeps -O3: CI does so on
 # Linux with x86-64 and on macOS, and all other suites always do.
 QUICK_C=" conformance builtins ffi regression "
 run_suite() {
     CHECK_AT=$SECONDS
-    if [ "${OMG_TEST_C:-}" != full ] && [[ "$QUICK_C" == *" $1 "* ]]; then local -x CFLAGS="${CFLAGS:--O0}"; fi
+    if [ "${OMG_TEST_C:-}" != full ] && [[ "$QUICK_C" == *" $1 "* ]]; then local -x CFLAGS="${CFLAGS:-$QUICK_C_FLAGS}"; fi
     source "tests/$1.sh"
     own_mistakes "$1"
 }

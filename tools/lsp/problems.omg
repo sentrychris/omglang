@@ -18,7 +18,7 @@ import "../../src/diagnostics.omg" as dg
 import "analysis.omg" as analysis
 import "lexer.omg" as lexer
 import "tree.omg" as tree
-import "words.omg" as words
+import "tables.omg" as words
 
 alloc MOST := 200               # of one file
 alloc MOST_ERRORS := 50         # in one statement that cannot be read, and in one file
@@ -28,8 +28,8 @@ alloc MOST_ERRORS := 50         # in one statement that cannot be read, and in o
 # as there is one in the file.
 alloc CERTAIN := freeze({
     "unreachable": true, "no-effect": true, "foreign-keyword": true, "builtin-arity": true,
-    "shadows-builtin": true, "import-not-found": true, "import-cycle": true, "import-broken": true, "frozen-write": true,
-    "unknown-member": true, "glued-number": true
+    "import-not-found": true, "import-cycle": true, "import-broken": true, "frozen-write": true,
+    "unknown-member": true, "glued-number": true, "outdated": true
 })
 
 # --- a name like it ---
@@ -130,6 +130,7 @@ proc finished(file, chunk, p: Dict): Dict {
         }
     }
     if has_key(p, "fix") { out.fix := fix_for(doc, p.fix, out.from, out.to) }
+    if has_key(p, "instead") and p.instead != none { out.fix := {title: f"Change to '{p.instead}'", from: out.from, to: out.to, text: p.instead} }
     out.message := message
     return out
 }
@@ -322,10 +323,32 @@ proc of_imports(space, file, statements: List, out: List) {
     }
 }
 
+# The name that takes the place of one that will go away, if nothing else has to change:
+# `min` where the comment above `min_val(xs)` in list.omg says "use list.min(xs)".
+proc instead(module, name: String, said: String): String? {
+    alloc sym := module.globals[name].exported
+    alloc from := str_find(said, "use " + path.basename(module.path)[:-4] + ".")
+    if from < 0 or sym.kind != "proc" { return none }
+    alloc text := said[str_find(said, ".", from) + 1:]
+    alloc open := str_find(text, "(")
+    alloc to := text[:open < 0 ? 0 : open]
+    if not has_key(module.globals, to) or module.globals[to].exported == none or has_key(module.outdated(), to) { return none }
+    alloc same_params := "(" + list_join([p[3] for p in sym.params ?? []], ", ") + ")"
+    return text[open:open + length(same_params)] == same_params ? to : none
+}
+
 # `known`: does the compiler know it before the program runs?
-proc wrong_count(want: [Int], call: List, label: String, out: List, known: Bool := false) {
+proc wrong_arguments(params: List, call: List, label: String, out: List, known: Bool := false) {
     alloc got := length(call[4])
-    if analysis.takes(want, got) { return none }
+    alloc want := analysis.arity(params)
+    if analysis.takes(want, got) {
+        alloc wrong := analysis.wrong_name(call[4], params)
+        if wrong != none {
+            alloc at := wrong[1] ?? call[3]
+            across_problem(out, known ? "error" : "warning", "argument-name", f"{label} {wrong[0]}." + (known ? "" : " This raises a TypeError when it runs."), at[1], at[2])
+        }
+        return none
+    }
     across_problem(out, known ? "error" : "warning", "arity", f"{label} takes {analysis.arity_text(want)}, got {got}." + (known ? "" : " This raises a TypeError when it runs."), call[3][1], call[6])
 }
 
@@ -384,6 +407,11 @@ proc across(space, file, chunk, until: Int): List {
                         if globals[name].exported.kind == "type" and not has_key(found.in_types, "" + from) {
                             across_problem(out, known ? "error" : "warning", "type-as-value", f"'{name}' is a type there, not a value." + (known ? "" : " This raises a KeyError."), from, to)
                         }
+                        alloc old := container.file.outdated()
+                        if has_key(old, name) {
+                            across_problem(out, "hint", "outdated", old[name], from, to)
+                            out[-1].instead := instead(container.file, name, old[name])
+                        }
                         continue
                     }
                     if target[-1] == "asked" { continue }
@@ -406,16 +434,16 @@ proc across(space, file, chunk, until: Int): List {
                 # An object may take more than the interface asks for. `--check` says what is not promised.
                 if sym.owner != none and sym.owner.node[0] == "interface" { continue }
                 alloc label := sym.node[0] == "anon_func" ? "this proc" : (sym.kind == "method" ? "method '" : "proc '") + sym.name + "'"
-                wrong_count(analysis.arity(tree.params_of(sym.node)), call, label, out,
+                wrong_arguments(tree.params_of(sym.node), call, label, out,
                     sym.kind == "proc" and sym.node[0] != "anon_func" and call[3][0] == "dot" and names_a_module(file, call[3][3]))
             } elif v.k == "class" {
                 alloc [method, certain] := infer.constructor(v.members, 0)
                 if certain {
-                    wrong_count(analysis.arity(method == none ? [] : method.params), call, f"class '{v.members.sym.name}'", out, knows_init(infer, chunk, call[3], v.members))
+                    wrong_arguments(method == none ? [] : method.params, call, f"class '{v.members.sym.name}'", out, knows_init(infer, chunk, call[3], v.members))
                 }
             } elif v.k == "instance" {
                 alloc method := infer.method(v.members, "__call__", 0)
-                if method != none { wrong_count(analysis.arity(method.params), call, f"'{v.members.sym.name}.__call__'", out) }
+                if method != none { wrong_arguments(method.params, call, f"'{v.members.sym.name}.__call__'", out) }
             }
         }
     }
@@ -428,11 +456,11 @@ proc across(space, file, chunk, until: Int): List {
             if call[3][3] == "init" {
                 alloc [method, certain] := infer.constructor(parent, 0)
                 if certain {
-                    wrong_count(analysis.arity(method == none ? [] : method.params), call, "'super.init'", out, knows_init(infer, own.chunk, own.node[4], parent))
+                    wrong_arguments(method == none ? [] : method.params, call, "'super.init'", out, knows_init(infer, own.chunk, own.node[4], parent))
                 }
             } else {
                 alloc method := infer.method(parent, call[3][3], 0)
-                if method != none { wrong_count(analysis.arity(method.params), call, f"'super.{call[3][3]}'", out) }
+                if method != none { wrong_arguments(method.params, call, f"'super.{call[3][3]}'", out) }
             }
         }
     }

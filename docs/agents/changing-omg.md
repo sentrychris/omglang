@@ -61,8 +61,8 @@ lands in all four in one change, with a test that runs on all four.
    other procs of the program can run belongs in `RUNS_PROCS` of
    `backend.omg`, and never in `MG_LOOKING` of `native-x64.omg`. A `bi_*`
    proc may not store into its parameters: the caller gives them back.
-9. The editors: an entry in `tools/lsp/words.omg`, with an example that
-   runs, and the name in the builtin list of
+9. `omg --doc` and the editors: an entry in `src/words.omg` (part of omg, so build it
+   again), with an example that runs, and the name in the builtin list of
    `vscode/syntaxes/omg.tmLanguage.json`. The `lsp` suite fails until both
    match `cc_builtins`, and until the example prints what it says.
 10. Docs: a line in [the built-in functions](../built-in-functions.md), the page that
@@ -76,6 +76,14 @@ lands in all four in one change, with a test that runs on all four.
    signals or own path: a case in `done` and its name in `WATCHED` in
    `tools/debugger/guest.omg`. Otherwise a program that waits there cannot
    be stopped by the debugger with the interpreter.
+
+**A private one**, for the library alone, has a name that begins with `_omg_`
+and stands in `cc_private_builtins` in place of `cc_builtins`. It needs
+no line in the pages for people, the specification and the editors (9 and 10), and
+only `std/` and its tests call it. Whatever works on a secret
+there takes the same steps for each: no `if`, no place in a list and no
+`/` or `%` depends on it, in none of the four runtimes
+([ADR 123](../adr/0123-secrets-in-constant-steps.md)).
 
 ### A new opcode
 
@@ -226,10 +234,14 @@ the others. A suite for a new program also goes into the list `PROGRAMS` there.
 | `files` | the file manager: random jobs that must lose nothing, the bin, undo, search, opening files, a random user, its window |
 | `monitor` | the system monitor and the log viewer: a made-up `/proc`, logs that change, a random user, their windows |
 | `pictures` | the picture viewer: scaling, damaged files, its helper process, a random user, its window |
+| `curves` | P-256, P-384, P-521 and RSA in `std/tls`: against slower numbers, OpenSSL and themselves on every back end, and that the steps do not depend on secrets |
+| `trust` | certificates and keys in `std/tls` (`trust.omg`, `identity.omg`): files as people have them, chains made by chance with the verdicts of Go, damage at every byte, keys of OpenSSL in every form |
 | `archives` | tar, zip, gzip, bzip2, xz and Zstandard: archives of other programs, trees at random there and back, archives made to do harm, damage at every byte |
+| `pack` | `std/deflate`, `std/zlib`, `std/gzip`, `std/zstd` against zlib, libzstd, the commands `gzip` and `zstd`, and node: both ways, in pieces, damaged data |
 | `calculator` | the calculator: sums and functions against Python, its keys, a random user, sums as arguments |
 | `sheet` | the spreadsheet: formulas against LibreOffice and mpmath, what people do with a book and its undo, files there and back, damaged ones, every entry of its menus, a random user |
 | `keep` | `tools/lib/keep.omg`: a store cut off, damaged, and shared by several programs at once |
+| `library` | the modules of `std/`, each with its own program in `tests/library/`, in every way to run it; some beside another program that does the same |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
 | `macos` | machine code for macOS on Linux: the corpus, `tests/process` and `omg` itself in a stand-in for macOS (needs `gcc-aarch64-linux-gnu` and `qemu-user`); on a Mac the signature |
 | `scripts` | the rule for what a pull request is tested with; the runner's way of running tests side by side; the compile cache of the macOS job |

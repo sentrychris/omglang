@@ -1,0 +1,239 @@
+;;;omg
+
+# tests/curves/points_test.omg [COUNT]
+#
+# std/tls/p256.omg, p384.omg and p521.omg against the curves of tools/browser/pk.omg, which adds and
+# doubles for each bit and has a case for each kind of sum: secrets at the ends of what
+# they can be, the few that need the slow way, sums in `verify` that meet the same point
+# twice or its opposite, and COUNT (10 unless said) secrets, points and signatures by chance.
+# And the signatures of RFC 6979 (A.2.6 and A.2.7), and points that are none.
+
+import "std/tls/p256" as p256
+import "std/tls/p384" as p384
+import "std/tls/p521" as p521
+import "std/tls/curve" as curves
+import "std/bytes" as bytes
+import "std/crypto" as crypto
+import "../../tools/browser/pk.omg" as pk
+import "../../tools/browser/pairs.omg" as pairs
+
+alloc COUNT := length(args) > 1 ? int(args[1]) : 10
+alloc asked := 0
+alloc wrong := 0
+
+proc check(what, ok) {
+    asked += 1
+    if ok { return none }
+    wrong += 1
+    if wrong < 20 { emit "wrong: " + what }
+}
+
+proc raises(what) {
+    try { what() } except _: ValueError { return true }
+    return false
+}
+
+proc bytes_from(c, x) { return pk.bytes_of(x, c.size, true) }
+
+# a + b and a - b for bytes, highest first, as long as a
+proc plus(a, b, sign) {
+    alloc out := a[:]
+    alloc carry := 0
+    alloc i := length(a) - 1
+    loop i >= 0 {
+        alloc j := i - length(a) + length(b)
+        carry += a[i] + sign * (j >= 0 ? b[j] : 0)
+        out[i] := carry & 0xFF
+        carry >>= 8
+        i -= 1
+    }
+    return out
+}
+
+# k times the point p by pk.omg, as bytes; false for the zero
+proc theirs(c, k, p) {
+    alloc a := pk.pt_affine(c, pk.pt_mul(c, pk.limbs_of(k, c.k, true), p, false, false))
+    return a == false ? false : to_bytes([4]) + bytes_from(c, a[0]) + bytes_from(c, a[1])
+}
+
+proc by_chance(c, name) {
+    alloc b := random_bytes(c.size)
+    if name == "p521" { b[0] := 0 } else { b[0] := b[0] & 0x7F }
+    return b
+}
+
+proc curve(name, lib, special) {
+    alloc c := pk.curve(name)
+    alloc n := bytes_from(c, c.fn.n)
+    alloc p := bytes_from(c, c.f.n)
+    alloc one := bytes_repeat(0, c.size)
+    one[c.size - 1] := 1
+
+    # --- secrets ---
+    alloc secrets := [bytes.from_hex(s) for s in special]
+    secrets := secrets + [plus(n, k, -1) for k in secrets]
+    for i in 1..36 {
+        append(secrets, plus(bytes_repeat(0, c.size), [i], 1))
+        append(secrets, plus(n, [i], -1))
+    }
+    for i in 0..12 {
+        alloc b := bytes_repeat(0, c.size)
+        b[1 + i * (c.size - 2) // 12] := 1 << i % 8
+        append(secrets, b)
+        append(secrets, plus(b, [1], -1))
+        append(secrets, plus(n, b, -1))
+    }
+    for v in [0x55, 0xAA, 0x0F, 0x7F] { append(secrets, to_bytes([0]) + bytes_repeat(v, c.size - 1)) }
+    for i in 0..COUNT { append(secrets, by_chance(c, name)) }
+    alloc point := theirs(c, by_chance(c, name), c.g)
+    alloc flat := pk.pt_decode(c, point)
+    for k in secrets {
+        alloc hex := bytes.to_hex(k)
+        check(name + ": public key of " + hex, lib.public_key(k) == theirs(c, k, c.g))
+        check(name + ": agreeing with " + hex, lib.agree(k, point) == theirs(c, k, flat)[1:1 + c.size])
+    }
+    # the generator as somebody's point, and its opposite
+    alloc g := theirs(c, one, c.g)
+    alloc minus_g := theirs(c, plus(n, one, -1), c.g)
+    for k in secrets[:12] {
+        alloc x := theirs(c, k, c.g)[1:1 + c.size]
+        check(name + ": agreeing with g", lib.agree(k, g) == x and lib.agree(k, minus_g) == x)
+    }
+
+    # --- what is none ---
+    for k in [bytes_repeat(0, c.size), n, plus(n, one, 1), bytes_repeat(0xFF, c.size), one[1:], to_bytes([0]) + one, to_bytes([])] {
+        check(name + ": no secret", raises(proc() { return lib.public_key(k) }) and raises(proc() { return lib.agree(k, point) }) and
+            raises(proc() { return lib.sign(k, n) }))
+    }
+    alloc bad := [point[:length(point) - 1], point + to_bytes([0]), to_bytes([]), to_bytes([0]), to_bytes([4])]
+    for head in [0, 2, 3, 5, 6, 7] { append(bad, to_bytes([head]) + point[1:]) }
+    append(bad, to_bytes([2]) + point[1:1 + c.size])
+    append(bad, to_bytes([4]) + bytes_repeat(0, 2 * c.size))
+    append(bad, to_bytes([4]) + p + p)
+    append(bad, to_bytes([4]) + bytes_repeat(0xFF, 2 * c.size))
+    append(bad, to_bytes([4]) + point[1 + c.size:] + point[1:1 + c.size])
+    # points with a small x: the bytes of x + p would be the same point, if somebody took them
+    alloc x := 1
+    alloc found := 0
+    loop found < 3 {
+        alloc small := pairs.point_from(name, to_bytes([2]) + plus(bytes_repeat(0, c.size), [x], 1))
+        if small != false {
+            found += 1
+            check(name + ": a small x", lib.is_point(small))
+            append(bad, to_bytes([4]) + plus(small[1:1 + c.size], p, 1) + small[1 + c.size:])
+            if name == "p521" { append(bad, small[:1 + c.size] + plus(small[1 + c.size:], p, 1)) }
+        }
+        x += 1
+    }
+    for i in 0..16 {
+        alloc b := point[:]
+        alloc at := 1 + i * (2 * c.size - 1) // 15
+        b[at] := b[at] ^ 1 << i % 8
+        append(bad, b)
+    }
+    for b in bad {
+        check(name + ": no point", not lib.is_point(b) and raises(proc() { return lib.agree(one, b) }) and
+            not lib.verify(b, one, one + one))
+    }
+    check(name + ": a point", lib.is_point(point) and lib.is_point(g) and lib.is_point(minus_g))
+
+    # --- signatures ---
+    alloc fn := c.fn
+    proc number(b) { return pk.to_m(fn, pk.below(fn, pk.limbs_of(b, c.k, true))) }
+    proc out(x) { return bytes_from(c, pk.from_m(fn, x)) }
+    for i in 0..COUNT {
+        alloc [secret, public] := lib.pair()
+        check(name + ": a pair", public == theirs(c, secret, c.g))
+        alloc digest := random_bytes([32, 48, 64][i % 3])
+        if length(digest) > c.size { digest := digest[:c.size] }
+        alloc s := lib.sign(secret, digest)
+        check(name + ": a signature", length(s) == 2 * c.size and lib.verify(public, digest, s) and
+            _by_hand(c, public, digest, s))
+        for wrong_one in [plus(s, [1], 1), plus(one, [i], 1) + s[c.size:], s[:c.size] + plus(one, [i], 1), s[c.size:] + s[:c.size]] {
+            check(name + ": no signature", not lib.verify(public, digest, wrong_one))
+        }
+        check(name + ": another digest", not lib.verify(public, plus(digest, [1], 1), s))
+        # (r, -s) is one as well; r + n and s + n are not
+        check(name + ": the other signature", lib.verify(public, digest, s[:c.size] + plus(n, s[c.size:], -1)))
+        for half in [bytes_repeat(0, c.size), n, bytes_repeat(0xFF, c.size)] {
+            check(name + ": r or s out of range", not lib.verify(public, digest, half + s[c.size:]) and
+                not lib.verify(public, digest, s[:c.size] + half) and not lib.verify(public, digest, half + half))
+        }
+        check(name + ": a wrong length", not lib.verify(public, digest, s[1:]) and not lib.verify(public, digest, s + to_bytes([0])) and
+            not lib.verify(public, digest, to_bytes([])))
+
+        # A digest for which `verify` has to add the same point twice: with r = x(k g) and
+        # e = r d, both halves of (e + r d) / s are k / 2.
+        alloc d := number(secret)
+        alloc k := by_chance(c, name)
+        alloc r := pk.to_m(fn, pk.below(fn, pk.limbs_of(theirs(c, k, c.g)[1:1 + c.size], c.k, true)))
+        alloc e := pk.mmul(fn, r, d)
+        alloc over := pk.minv(fn, number(k))
+        alloc twice := out(r) + out(pk.mmul(fn, pk.madd(fn, e, e), over))
+        # what this file knows as a number below n is taken as the digest of so many bits
+        proc as_digest(x) {
+            if name != "p521" { return out(x) }
+            alloc b := out(x)
+            # the topmost 521 of 528 bits count
+            return to_bytes([(b[i] << 7 | (i + 1 < length(b) ? b[i + 1] : 0) >> 1) & 0xFF for i in 0..length(b)])
+        }
+        check(name + ": twice the same point in a sum", lib.verify(public, as_digest(e), twice))
+        # and one where they are opposites: the sum is the zero, whatever s is
+        alloc minus_e := pk.msub(fn, list_repeat(0, c.k), e)
+        check(name + ": opposites in a sum", not lib.verify(public, as_digest(minus_e), out(r) + k))
+        # The same, made so that r is x of the double of one of the two.
+        alloc k2 := number(k)
+        k2 := pk.madd(fn, k2, k2)
+        alloc r2 := pk.to_m(fn, pk.below(fn, pk.limbs_of(theirs(c, out(k2), c.g)[1:1 + c.size], c.k, true)))
+        alloc minus := pk.msub(fn, list_repeat(0, c.k), pk.mmul(fn, r2, d))
+        check(name + ": opposites, and r is that of the double", not lib.verify(public, as_digest(minus), out(r2) + out(pk.mmul(fn, minus, over))))
+        # a digest that is 0: nothing times g
+        alloc zero := bytes_repeat(0, c.size)
+        alloc s0 := lib.sign(secret, zero)
+        check(name + ": a digest of zeros", lib.verify(public, zero, s0) and lib.verify(public, to_bytes([]), s0))
+        if name != "p521" { check(name + ": n as a digest", lib.verify(public, n, s0)) }
+    }
+}
+
+# Is it a signature? As it stands in FIPS 186-5, with the numbers of pk.omg.
+proc _by_hand(c, public, digest, s) {
+    alloc fn := c.fn
+    proc number(b) { return pk.to_m(fn, pk.below(fn, pk.limbs_of(b, c.k, true))) }
+    alloc over := pk.minv(fn, number(s[c.size:]))
+    alloc u1 := pk.from_m(fn, pk.mmul(fn, number(digest), over))
+    alloc u2 := pk.from_m(fn, pk.mmul(fn, number(s[:c.size]), over))
+    alloc sum := pk.pt_affine(c, pk.pt_mul(c, u1, c.g, u2, pk.pt_decode(c, public)))
+    return sum != false and bytes_from(c, pk.below(fn, sum[0])) == s[:c.size]
+}
+
+curve("p256", p256, [])
+# n - 38, which the walk for a point cannot do, and one that the walk for g cannot do
+curve("p384", p384, [
+    "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc5294d",
+    "fffffffffffffffdfffffffffffffffffffdffffffffffffc7634d83f4372ddf581a0db248b2a77aecec196accc52971"
+])
+curve("p521", p521, [
+    "01fffffffffffffffffffffdffffffffffffffffffffffffffdffffffffffffffffa51868783bd2f966b7fcc0148f709a5d03bb5e9b8899c47aebb6fb71e9138640b"
+])
+
+# RFC 6979, "sample" and "test" with SHA-256
+for [name, lib, secret, sample, test] in [
+    ["p384", p384, "6B9D3DAD2E1B8C1C05B19875B6659F4DE23C3B667BF297BA9AA47740787137D896D5724E4C70A825F872C9EA60D2EDF5",
+        "21B13D1E013C7FA1392D03C5F99AF8B30C570C6F98D4EA8E354B63A21D3DAA33BDE1E888E63355D92FA2B3C36D8FB2CD" +
+            "F3AA443FB107745BF4BD77CB3891674632068A10CA67E3D45DB2266FA7D1FEEBEFDC63ECCD1AC42EC0CB8668A4FA0AB0",
+        "6D6DEFAC9AB64DABAFE36C6BF510352A4CC27001263638E5B16D9BB51D451559F918EEDAF2293BE5B475CC8F0188636B" +
+            "2D46F3BECBCC523D5F1A1256BF0C9B024D879BA9E838144C8BA6BAEB4B53B47D51AB373F9845C0514EEFB14024787265"],
+    ["p521", p521, "00FAD06DAA62BA3B25D2FB40133DA757205DE67F5BB0018FEE8C86E1B68C7E75CAA896EB32F1F47C70855836A6D16FCC1466F6D8FBEC67DB89EC0C08B0E996B83538",
+        "01511BB4D675114FE266FC4372B87682BAECC01D3CC62CF2303C92B3526012659D16876E25C7C1E57648F23B73564D67F61C6F14D527D54972810421E7D87589E1A7" +
+            "004A171143A83163D6DF460AAF61522695F207A58B95C0644D87E52AA1A347916E4F7A72930B1BC06DBE22CE3F58264AFD23704CBB63B29B931F7DE6C9D949A7ECFC",
+        "000E871C4A14F993C6C7369501900C4BC1E9C7B0B4BA44E04868B30B41D8071042EB28C4C250411D0CE08CD197E4188EA4876F279F90B3D8D74A3C76E6F1E4656AA8" +
+            "00CD52DBAA33B063C3A6CD8058A1FB0A46A4754B034FCC644766CA14DA8CA5CA9FDE00E88C1AD60CCBA759025299079D7A427EC3CC5B619BFBC828E7769BCD694E86"]
+] {
+    alloc key := bytes.from_hex(secret)
+    check(name + ": RFC 6979, sample", lib.sign(key, crypto.sha256("sample"), to_bytes([])) == bytes.from_hex(sample))
+    check(name + ": RFC 6979, test", lib.sign(key, crypto.sha256("test"), to_bytes([])) == bytes.from_hex(test))
+}
+# with chance in it no signature comes twice
+check("another signature each time", p256.sign(bytes_repeat(1, 32), bytes_repeat(2, 32)) != p256.sign(bytes_repeat(1, 32), bytes_repeat(2, 32)))
+
+emit f"points: {asked - wrong} of {asked} right"

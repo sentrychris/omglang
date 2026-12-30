@@ -20,7 +20,7 @@ emit dict_keys(shapes)          # ["sides", "area", "Square"]
 shapes.area := none             # FrozenWriteError
 ```
 
-**[modules.names]** `m.name` for a name that the file does not declare is an UndefinedIdentError before the program runs, but not on the left of [`??`](04-expressions.md). A name for a type is reached as `m.Name` in types only.
+**[modules.names]** `m.name` for a name that the file does not declare is an UndefinedIdentError before the program runs, but not on the left of [`??`](04-expressions.md), where it counts as `none`. A name for a type is reached as `m.Name` in types only.
 
 ```omg
 ;;;omg
@@ -50,7 +50,7 @@ counter.count()
 emit [counter.n, counter.seen, counter.count()]         # [0, [1, 2], 2]
 ```
 
-**[modules.once]** The top level of a file runs once, however many files import it and under however many names: where an import of it is first reached. An import in a proc or a loop is reached before the statement that the proc or loop is a part of, the innermost one that is in none. All of them get the same module.
+**[modules.once]** The top level of a file runs once, however many files import it and under however many names: where an import of it is first reached. An import in a proc or a loop is reached before the statement that the proc or loop is a part of, the innermost one that is in none; several in one statement run in the order of the text. All of them get the same module.
 
 <!-- file: loud.omg -->
 ```omg

@@ -7,6 +7,7 @@
 #     alloc a := url.parse("https://example.org/songs?by=Miles%20Davis#top")
 #     a.host                                     # "example.org"
 #     url.parse_query(a.query).by                # "Miles Davis"
+#     url.join("https://example.org/songs/1", "../faq")    # "https://example.org/faq"
 #
 # It works on texts only and fetches nothing. The rules are those of RFC 3986.
 
@@ -47,6 +48,14 @@ proc _is_scheme_char(b) {
         return true
     }
     return b == 43 or b == 45 or b == 46
+}
+
+# Where the colon behind the scheme is (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`), or -1.
+proc _scheme_end(raw, end) {
+    if end == 0 or not _is_ascii_alpha(raw[0]) { return -1 }
+    alloc p := 1
+    loop p < end and _is_scheme_char(raw[p]) { p += 1 }
+    return p < end and raw[p] == 58 ? p : -1
 }
 
 proc _lower_ascii_bytes(raw, start, end) {
@@ -118,17 +127,13 @@ proc _parse_port_bytes(raw, start, end) {
         return none
     }
     alloc val := 0
-    alloc i := start
-    loop i < end {
+    for i in start..end {
         alloc b := raw[i]
-        if b < 48 or b > 57 {
-            raise("ValueError", "url.parse: port must contain only ASCII digits")
-        }
-        val := val * 10 + (b - 48)
+        val := b >= 48 and b <= 57 ? val * 10 + (b - 48) : 65536
         if val > 65535 {
-            raise("ValueError", "url.parse: port out of valid range 0..65535")
+            alloc said := bytes_to_string(raw[start:end])
+            raise("ValueError", f"url.parse: a port is a number from 0 to 65535, not '{length(said) > 40 ? said[:40] + "..." : said}'")
         }
-        i += 1
     }
     return val
 }
@@ -280,17 +285,12 @@ proc parse(raw_url: String): Dict {
         end := q_idx
     }
 
-    # 3. Extract optional RFC 3986 scheme (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`).
+    # 3. Extract optional scheme.
     alloc start := 0
-    if start < end and _is_ascii_alpha(raw[start]) {
-        alloc p := start + 1
-        loop p < end and _is_scheme_char(raw[p]) {
-            p += 1
-        }
-        if p < end and raw[p] == 58 {
-            scheme := _lower_ascii_bytes(raw, start, p)
-            start := p + 1
-        }
+    alloc colon := _scheme_end(raw, end)
+    if colon != -1 {
+        scheme := _lower_ascii_bytes(raw, 0, colon)
+        start := colon + 1
     }
 
     # 4. Extract optional `//authority` and remaining `path`.
@@ -350,7 +350,9 @@ proc parse(raw_url: String): Dict {
     }
 }
 
-# An address out of its parts. What is left out is not there.
+# An address out of its parts. What is left out is not there. The parts go into it as they are:
+# what comes from people goes through `encode_component` or `build_query` first. A `?` or `#` that
+# `query` or `fragment` begins with is not doubled.
 #
 #     url.format({scheme: "https", host: "example.org", path: "/songs", query: "by=a"})
 #         # "https://example.org/songs?by=a"
@@ -402,6 +404,12 @@ proc format(parts: Dict): String {
         if path != "" and path[0] != "/" {
             append(out, "/")
         }
+    } elif path[:2] == "//" {
+        # Or the path would look like the name of a server (RFC 3986, 5.3).
+        append(out, "/.")
+    } elif scheme == "" and _scheme_end(string_bytes(path), length(string_bytes(path))) != -1 {
+        # Or its beginning would look like a scheme (4.2).
+        append(out, "./")
     }
 
     if path != "" {
@@ -424,4 +432,116 @@ proc format(parts: Dict): String {
         }
     }
     return list_join(out, "")
+}
+
+# --- putting addresses together ---------------------------------------------------------
+
+# The five parts of an address as they are written, [scheme, authority, path, query,
+# fragment], and none for one that is not there: "http://a?" has a query, an empty one.
+proc _parts_of(text: String): List {
+    alloc raw: Bytes := string_bytes(text)
+    alloc end := length(raw)
+    alloc hash := _find_byte(raw, 35, 0, end)
+    alloc fragment := none
+    if hash >= 0 {
+        fragment := bytes_to_string(raw[hash + 1:end])
+        end := hash
+    }
+    alloc ask := _find_byte(raw, 63, 0, end)
+    alloc query := none
+    if ask >= 0 {
+        query := bytes_to_string(raw[ask + 1:end])
+        end := ask
+    }
+    alloc scheme := none
+    alloc from := 0
+    if end > 0 and _is_ascii_alpha(raw[0]) {
+        alloc i := 1
+        loop i < end and _is_scheme_char(raw[i]) { i += 1 }
+        if i < end and raw[i] == 58 {
+            scheme := _lower_ascii_bytes(raw, 0, i)
+            from := i + 1
+        }
+    }
+    alloc authority := none
+    if from + 1 < end and raw[from] == 47 and raw[from + 1] == 47 {
+        alloc slash := _find_byte(raw, 47, from + 2, end)
+        if slash < 0 { slash := end }
+        authority := bytes_to_string(raw[from + 2:slash])
+        from := slash
+    }
+    return [scheme, authority, bytes_to_string(raw[from:end]), query, fragment]
+}
+
+# The path without the steps "." and "..", which never lead out of the top.
+proc _walk(path: String): String {
+    if str_find(path, ".") < 0 { return path }
+    alloc raw: Bytes := string_bytes(path)
+    alloc n := length(raw)
+    alloc rooted := n > 0 and raw[0] == 47
+    alloc out := []
+    alloc at := rooted ? 1 : 0
+    loop at <= n {
+        alloc end := _find_byte(raw, 47, at, n)
+        if end < 0 { end := n }
+        alloc size := end - at
+        if size == 1 and raw[at] == 46 {
+            if end == n { append(out, "") }
+        } elif size == 2 and raw[at] == 46 and raw[at + 1] == 46 {
+            if length(out) > 0 {
+                list_pop(out)
+                rooted := rooted or length(out) == 0
+            }
+            if end == n { append(out, "") }
+        } else {
+            append(out, bytes_to_string(raw[at:end]))
+        }
+        at := end + 1
+    }
+    return (rooted ? "/" : "") + list_join(out, "/")
+}
+
+# What `reference` means on a page at the address `base`, as a link there or in the
+# answer of a server: RFC 3986, section 5.2.
+#
+#   url.join("http://a/b/c?x", "../d")          "http://a/d"
+#   url.join("http://a/b/c?x", "?y")            "http://a/b/c?y"
+#   url.join("http://a/b/c?x", "//b/d")         "http://b/d"
+#   url.join("http://a/b/c?x", "https://b/")    "https://b/"
+#
+# Nothing is looked at but the marks between the parts: what is in them stays as it is
+# written, also when it cannot be in an address. `parse` is stricter.
+proc join(base: String, reference: String): String {
+    alloc [scheme, authority, path, query, fragment] := _parts_of(reference)
+    if scheme == none {
+        alloc from := _parts_of(base)
+        scheme := from[0]
+        if authority == none {
+            authority := from[1]
+            if path == "" {
+                path := from[2]
+                query := query ?? from[3]
+            } else {
+                if path[0] != "/" {
+                    # beside the last step of the page itself
+                    alloc raw := string_bytes(from[2])
+                    alloc slash := _rfind_byte(raw, 47, 0, length(raw))
+                    path := (authority != none and from[2] == "" ? "/" : bytes_to_string(raw[:slash + 1])) + path
+                }
+                path := _walk(path)
+            }
+        } else {
+            path := _walk(path)
+        }
+    } else {
+        path := _walk(path)
+    }
+    alloc out := scheme == none ? "" : scheme + ":"
+    if authority != none {
+        out := out + "//" + authority
+    } elif path[:2] == "//" {
+        # or it would look like the name of a server
+        out := out + "/."
+    }
+    return out + path + (query == none ? "" : "?" + query) + (fragment == none ? "" : "#" + fragment)
 }

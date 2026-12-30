@@ -173,6 +173,11 @@ bad_program "defer at the end of a file"  'emit 1\ndefer emit 2\n\n# end\n'   "N
 bad_program "return out of a defer"       'proc f() { defer { return 1 }\nemit 2 }\n' "'return' cannot lead out of a 'defer'"
 bad_program "break out of a defer"        'loop true { defer { if true { break } }\nemit 2 }\n' "'break' cannot lead out of a 'defer'"
 bad_program "continue out of a defer"     'for i in 0..2 { defer { continue }\nemit 2 }\n' "'continue' cannot lead out of a 'defer'"
+bad_program "return out of a finally"     'proc f() { try { emit 1 } finally { return 1 } }\n' "'return' cannot lead out of a 'finally'"
+bad_program "break out of a finally"      'loop true { try { emit 1 } finally { if true { break } } }\n' "'break' cannot lead out of a 'finally'"
+bad_program "continue out of a finally"   'for i in 0..2 { try { emit 1 } finally { continue } }\n' "'continue' cannot lead out of a 'finally'"
+bad_program "return behind an f-string in a finally" 'proc f() { try { emit 1 } finally { emit f"{1}"\nreturn 1 } }\n' "'return' cannot lead out of a 'finally'"
+bad_program "return out of a loop in a finally" 'proc f() { try { emit 1 } finally { for i in 0..2 { return i } } }\n' "'return' cannot lead out of a 'finally'"
 bad_program "a deferred alloc"            'defer alloc x := 1\nemit 2\n'     "'alloc' cannot be deferred"
 bad_program "a deferred return"           'proc f() { defer return 1\nemit 2 }\n' "'return' cannot be deferred"
 bad_program "a deferred defer"            'defer defer emit 1\nemit 2\n'     "'defer' cannot be deferred"
@@ -191,6 +196,15 @@ bad_program "yield in init"               'class C { proc init() {\nyield 1 } }\
 bad_program "two values"                  'proc f() { yield 1, 2 }\n'      "Unexpected token ','"
 bad_program "dup alloc in finally"       'try { emit 1 } finally { alloc x := 1\nalloc x := 2 }\n' "already declared"
 bad_program "dup alloc after finally"    'try { emit 1 } finally { alloc x := 1 }\nalloc x := 2\n' "already declared"
+bad_program "alloc in a block, then below it" 'for i in 0..2 { alloc x := 1 }\nalloc x := 2\n' "'x' is already declared at the top level on line 3"
+bad_program "alloc, then in a block"     'alloc x := 1\nif 1 in [1] { alloc x := 2 }\n' "already declared"
+bad_program "alloc in a block in a block" 'if 1 in [1] { alloc x := 1\nfor i in 0..2 { alloc x := 2 } }\n' "already declared"
+bad_program "alloc behind a block with it" 'if 1 in [1] { for i in 0..2 { alloc x := 2 }\nalloc x := 1 }\n' "already declared"
+bad_program "an alloc and an import in two blocks" 'if 1 in [1] { alloc f := 1 } else { import "std/str" as f }\n' "already declared"
+bad_program "a class and an alloc in two blocks" 'if 1 in [1] { class f {} } else { alloc f := 1 }\n' "already declared"
+bad_program "an alloc in a defer and beside it" 'if 1 in [1] { defer { alloc x := 1 }\nalloc x := 2 }\n' "already declared"
+bad_program "an alloc in a defer of the file" 'defer { alloc x := 1 }\nalloc x := 2\n' "already declared"
+bad_program "an alloc with two types"    'if 1 in [1] { alloc x: Int := 1 } else { alloc x: String := "a" }\n' "'x' cannot be String, it is Int"
 bad_program "destr for non-ident"        'for [1, b] in [[1, 2]] {}\n'    "Expected identifier or '[' in destructuring pattern"
 bad_program "destr lc non-ident"         'emit [a for [1, a] in [[1, 2]]]\n' "Expected identifier or '[' in destructuring pattern"
 bad_program "destr dc non-ident"         'emit {a: 1 for [1, a] in [[1, 2]]}\n' "Expected identifier or '[' in destructuring pattern"
@@ -282,6 +296,23 @@ bad_program "from a later one, in a proc" 'proc f(a := proc() { return b }, b :=
 bad_program "from itself, not one outside" 'proc g(b) {\n    return proc(a, b := b + 1) { return b }\n}\nemit g(1)(1)\n' "a default value cannot use 'b'"
 bad_program "from a later one, one outside" 'proc g(b) {\n    proc f(a := b, b := 1) { return a }\n    return f()\n}\nemit g(1)\n' "a default value cannot use 'b'"
 bad_program "a call with too few, defaults" 'proc f(a, b := 1) {}\nf()\n'            "expects 1 to 2 arguments, got 0 on line 3"
+# Arguments with names (ADR 86): where what is called is known, before the program runs, also in what never runs.
+bad_program "a name that nothing has"     'proc f(width) {}\nf(widht: 1)\n'              "'f' has no parameter 'widht' (did you mean 'width'?) on line 3"
+bad_program "a name in a proc of its own" 'proc f(a) {}\nproc g() {\nf(b: 2) }\n'     "'f' has no parameter 'b' on line 4"
+bad_program "a name twice"                'proc f(a) {}\nf(a: 1, a: 2)\n'                "'a' gets two values on line 3"
+bad_program "by its place and its name"   'proc f(a, b) {}\nf(1, a: 2)\n'               "'f' gets two values for 'a', the first one by its place on line 3"
+bad_program "a parameter without a value" 'proc f(a, b := 1) {}\nf(b: 2)\n'             "'f' gets no value for 'a' on line 3"
+bad_program "a value behind the names"    'proc f(a, b) {}\nf(b: 1, 2)\n'               "An argument without a name stands before those with one on line 3"
+bad_program "a name for the proc alone"   'proc f(_a) {}\nf(_a: 1)\n'                   "'_a' is a name that no caller can use, as it begins with '_' on line 3"
+bad_program "a name for a class"          'if false { P(z: 1) }\nclass P { proc init(x) {} }\n' "'P' has no parameter 'z' on line 2"
+bad_program "a value missing for a class" 'class P { proc init(x, y := 1) {} }\nP(y: 1)\n' "'P' gets no value for 'x' on line 3"
+bad_program "a name for the class above"  'class P { proc init(x) {} }\nclass Q extends P { proc init() { super.init(y: 1) } }\n' "'super.init' has no parameter 'y' on line 3"
+bad_program "a name for a builtin"        'emit 1\nemit length(x: "a")\n'               "'length' is built in and takes its arguments by their place, not by the name 'x' on line 3"
+bad_program "a name for raise"            'raise(message: "a")\n'                       "'raise' is built in and takes its arguments by their place"
+bad_program "a name in another file"      'import "std/str" as str\nemit str.trim(text: "a")\n' "'str.trim' has no parameter 'text' on line 3"
+bad_program "a name above the import"     'proc f() { return str.trim(text: "a") }\nimport "std/str" as str\nemit f()\n' "'str.trim' has no parameter 'text' on line 2"
+bad_program "a name without a value"      'proc f(a) {}\nf(a: )\n'                      "Unexpected token ')' on line 3"
+bad_program "a name behind a pipe"        'proc f(a, b := 1) {}\nemit 1 |> f(a: 2)\n'         "'f' gets two values for 'a'"
 bad_program "a call with too many, defaults" 'proc f(a, b := 1) {}\nf(1, 2, 3)\n'    "expects 1 to 2 arguments, got 3 on line 3"
 bad_program "a list over lines, no comma" 'emit [1\n 2]\n'                     "Expected ']'"
 
@@ -352,13 +383,20 @@ shown "the string that is not closed" 'emit "one\nemit "two"\n' \
 shown "inside of an f-string" 'emit f"a {f"{1 +}"} b"\n' \
 "SyntaxError: Unexpected token '<eof>' on line 1 in FILE
   1:17 | emit f\"a {f\"{1 +}\"} b\"
-       |                 ^"
+       |                 ^
+  hint: between { and } stands one whole value; a brace itself is written {{"
 shown "a name the compiler finds later" 'alloc count := 1\nproc f(a) { return a }\nalloc count := f(1, 2)\n' \
 "SyntaxError: 'count' is already declared at the top level on line 3 in FILE
   3:7 | alloc count := f(1, 2)
       |       ^^^^^
   1:7 | alloc count := 1
       |       ^^^^^ it is declared here first"
+shown "one of three allocs is in the way" 'if 1 in [1] { alloc x := 1 }\nif 1 in [1] {\n    alloc x := 2\n    if 1 in [1] { alloc x := 3 }\n}\n' \
+"SyntaxError: 'x' is already declared at the top level on line 4 in FILE
+  4:25 |     if 1 in [1] { alloc x := 3 }
+       |                         ^
+  3:11 |     alloc x := 2
+       |           ^ it is declared here first"
 shown "a proc in both branches" 'proc f(a: {Int}): {Int} { alloc sep := 1 return a }\nif f({}) == {} {\n    proc sep() { return 1 }\n} else { proc sep() { return sep() } }\n' \
 "SyntaxError: 'sep' is already declared at the top level on line 4 in FILE
   4:15 | } else { proc sep() { return sep() } }
@@ -747,6 +785,31 @@ names "a builtin that is not called" 'try { emit 1 / 0 } except e {\n    raise\n
 UndefinedIdentError: exit (it is called with parentheses: exit()) on line 5 in FILE
   5:1 | exit
       | ^^^^"
+# The same in procs above the import, and below one that stands behind a call; not where the name
+# means something else.
+printf ';;;omg\nclass Shape { proc init(v) { self.v := v } }\n' > "$TMPDIR_TEST/names_class.omg"
+names "of a module that is imported further down" 'proc f() { return m.sum(1, 2) }\nproc g(m) { return m.nope(1, 2) }\nif false { emit m.nope }\nemit length([])\nimport "std/list" as m\nproc h() { return m.sum(1, 2, 3) + m.smu([1]) }\nproc i() { alloc m := {x: 1}\n return m.x }\nproc j() { return c.Shape(1, 2) }\nimport "names_class.omg" as c\n' \
+"SyntaxError: function 'm.sum' expects 1 argument, got 2 on line 1 in FILE
+  1:21 | proc f() { return m.sum(1, 2) }
+       |                     ^^^
+UndefinedIdentError: m.nope on line 3 in FILE
+  3:19 | if false { emit m.nope }
+       |                   ^^^^
+SyntaxError: function 'm.sum' expects 1 argument, got 3 on line 6 in FILE
+  6:21 | proc h() { return m.sum(1, 2, 3) + m.smu([1]) }
+       |                     ^^^
+UndefinedIdentError: m.smu (did you mean 'm.sum'?) on line 6 in FILE
+  6:38 | proc h() { return m.sum(1, 2, 3) + m.smu([1]) }
+       |                                      ^^^
+SyntaxError: function 'c.Shape' expects 1 argument, got 2 on line 9 in FILE
+  9:21 | proc j() { return c.Shape(1, 2) }
+       |                     ^^^^^"
+names "values for a text, as in Python" 'alloc name := "Ada"\nemit "Hello %%s" %% name\nproc f(a) { return "%%d of %%d" %% [a, 2] }\nemit 5 %% 3 + "%%"\n' \
+"SyntaxError: values stand in the text itself, as in f\"{name} is {age}\", and '%' does not put them there on line 2 in FILE
+  2:17 | emit \"Hello %s\" % name
+       |                 ^ and on 1 more line"
+printf 'class A { proc __rmod__(text) { return text + "!" } }\nemit "50 %%" %% A()\n' > "$TMPDIR_TEST/rmod.omg"
+assert_eq "an object can make something of it" "50 %!" "$("$OMG_NATIVE" "$TMPDIR_TEST/rmod.omg" 2>&1 | tr -d '\r'; "$OMG_NATIVE" --check "$TMPDIR_TEST/rmod.omg" 2>&1)"
 
 # What was probably meant: what is said about each name in a program of its own line.
 cat > "$TMPDIR_TEST/meant_names.omg" <<'EOF'

@@ -10,6 +10,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 require_native_toolchain
 
 cd "$REPO_ROOT"
+source tests/conformance/check.sh
 
 CYC="tests/regression/cycle_memory.omg"
 CYC_WEBS="tests/regression/webs_of_values.omg"
@@ -72,24 +73,28 @@ cyc_large > "$CYC_W/large.omg"
 
 section "Nothing else is, with a search at every seventh chance"
 
-# cyc_agrees LABEL FILES RUN...: `RUN... FILE` prints what it should for
-# these of the language's tests and for the shapes above. deep_values has
+# cyc_agrees LABEL FILES RUN...: `RUN... FILE` prints what it should for the shapes above, and what
+# `cyc_work FOLDER FILE` has as commands (tests/run_many.omg) does so for these of the language's tests. deep_values has
 # lists that are 500,000 deep, and going through them so often takes too long.
 cyc_agrees() {
-    local label="$1" files="$2" file want bad="" n=0
+    local label="$1" files="" file name all
+    all=$(mktemp -d "$CYC_W/all.XXXXXX")
+    for file in $2; do
+        [ -f "${file%.omg}.expected" ] && [ "$file" != tests/conformance/deep_values.omg ] || continue
+        files="$files $file" name=${file##*/}
+        cyc_work "$all/${name%.omg}" "$file"
+    done > "$all.list"
     shift 2
-    for file in $files; do
-        want="${file%.omg}.expected"
-        [ -f "$want" ] && [ "$file" != tests/conformance/deep_values.omg ] || continue
-        n=$((n + 1))
-        "$@" "$file" 2>&1 </dev/null | tr -d '\r' | cmp -s - "$want" || bad+=" $(basename "$file" .omg)"
-    done
-    assert_eq "$label: $n of the language's tests" "" "$bad"
+    run_many "$all.list" "$CYC_W/place"
+    # shellcheck disable=SC2086
+    assert_eq "$label: $(echo $files | wc -w | tr -d ' ') of the language's tests" "" "$(not_as_expected "$all" $files)"
     assert_eq "$label: each shape" "$(printf '%s\n' $cyc_shapes)"$'\n[]' "$("$@" "$CYC" 30 2>&1 | tr -d '\r')"
     assert_eq "$label: large closures" 7 "$("$@" "$CYC_W/large.omg" 2>&1 | tr -d '\r')"
     assert_eq "$label: webs that change at random" "[8314, 215, 1537]" "$("$@" "$CYC_WEBS" 1 20000 2>&1 | tr -d '\r')"
 }
 
+corpus_place "$CYC_W/place"
+CYC_T=$'\t' CYC_EXE="${OMG_WINDOWS:+.exe}"
 if [ "$(omg_default_target)" != c ]; then
     # A toolchain whose programs have such a runtime, and omg itself too.
     mkdir -p "$CYC_W/often/bin"
@@ -120,7 +125,7 @@ if [ "$(omg_default_target)" != c ]; then
         shift
         "$cyc_omg" --build "$file" "$CYC_W/one" >/dev/null 2>&1 && (cd "$CYC_W/place" && "$CYC_W/one" "$@")
     }
-    corpus_place "$CYC_W/place"
+    cyc_work() { echo "$1$CYC_T$cyc_omg$CYC_T--build$CYC_T$2$CYC_T$1/one$CYC_EXE$CYC_T;$CYC_T$1/one$CYC_EXE"; }
     cyc_agrees "machine code" "$(echo tests/conformance/*.omg)" cyc_built
     assert_eq "machine code: what coroutines hold" "$(printf '%s\n' $cyc_standing)"$'\n[]' \
         "$(cyc_built "$REPO_ROOT/$CYC_STANDING" 30 2>&1 | tr -d '\r')"
@@ -131,9 +136,14 @@ if [ -n "$(omg_c_compiler)" ]; then
         local file="$1"
         shift
         "$OMG_NATIVE" --emit-c "$file" "$CYC_W/one.c" >/dev/null 2>&1 &&
-            "$(omg_c_compiler)" -O0 -w -DOMG_SEARCH_EVERY=7 "$CYC_W/one.c" -o "$CYC_W/one_c" $CYC_LIBS && "$CYC_W/one_c" "$@"
+            "$(omg_c_compiler)" $QUICK_C_FLAGS -w -DOMG_SEARCH_EVERY=7 "$CYC_W/one.c" -o "$CYC_W/one_c" $CYC_LIBS && "$CYC_W/one_c" "$@"
     }
     CYC_LIBS="-lm -ldl"
     [ -n "$OMG_WINDOWS" ] && CYC_LIBS="-static -lm -lws2_32"
+    cyc_work() {
+        local cc
+        cc="$(omg_c_compiler)$CYC_T${QUICK_C_FLAGS// /$CYC_T}$CYC_T-w$CYC_T-DOMG_SEARCH_EVERY=7$CYC_T$1/one.c$CYC_T-o$CYC_T$1/one$CYC_EXE$CYC_T${CYC_LIBS// /$CYC_T}"
+        echo "$1$CYC_T$OMG_NATIVE$CYC_T--emit-c$CYC_T$2$CYC_T$1/one.c$CYC_T;$CYC_T$cc$CYC_T;$CYC_T$1/one$CYC_EXE"
+    }
     cyc_agrees "through C" "$(echo tests/conformance/{closures,class,oop}*.omg)" cyc_through_c
 fi

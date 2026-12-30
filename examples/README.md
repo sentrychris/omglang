@@ -13,6 +13,7 @@ good to read after the [guide](../docs/guide/README.md), and to change into what
 | [`site.omg`](site.omg) | a web site out of a folder of Markdown | files, replacing with a proc, making HTML |
 | [`duplicates.omg`](duplicates.omg) | files that are there more than once | going through folders, checksums, groups |
 | [`flashcards.omg`](flashcards.omg) | learn the words in a `.csv` file | questions in a terminal, dates, keeping data as JSON |
+| [`chat.omg`](chat.omg) | a chat in the browser, for everybody who opens the page | a server, WebSockets, many connections at once |
 | [`habits.omg`](habits.omg) | a window: what you want to do every day | widgets, drawing, saving at once |
 
 `data/` has something to try them on.

@@ -1,0 +1,380 @@
+;;;omg
+
+# std/net.omg: connections to other programs, on this computer and on others (TCP).
+#
+#     # (not run)
+#     import "std/net" as net
+#
+#     alloc c := net.connect("example.org", 7000)
+#     try {
+#         c.write("hello\n")
+#         emit bytes_to_string(c.read())
+#     } finally { c.close() }
+#
+# The other side waits for whoever comes. This one talks to one after the other:
+#
+#     # (not run)
+#     alloc l := net.listen(7000)
+#     loop true {
+#         alloc c := l.accept()
+#         try { c.write("hello " + c.peer + "\n") } except e: NetError { emit e } finally { c.close() }
+#     }
+#
+# What is sent arrives in the same order, but not in the same pieces: two writes can be one read,
+# and one write several reads. A protocol has to say where a message ends. For web servers there is
+# [std/fetch](fetch.md).
+#
+# What goes wrong is a `NetError` that names the address. Its parts are for what a program may
+# want to answer in another way: `NetError.Timeout`, `NetError.Refused` (nobody listens there),
+# `NetError.NotFound` (no such host), `NetError.Unreachable`, `NetError.Closed` (the other end is
+# gone) and `NetError.Busy` (somebody else listens at this port).
+#
+# A connection stays open until it is closed or the program ends, also when nothing refers to it
+# any more: close it in a `finally`. JavaScript has no such connections, so there every call is a
+# RuntimeError.
+
+alloc _TIMEOUT := 30_000
+
+# Every wait for data is here, for one handle at a time: until something can be read, or
+# written, or `ms` milliseconds are over (below 0: for ever). It can end early without a
+# reason, when a signal came; so who calls looks at the clock and comes again.
+proc _wait(handle: Int, to_write: Bool, ms: Int): Bool {
+    alloc ready := to_write ? tcp_poll([], [handle], ms) : tcp_poll([handle], [], ms)
+    return length(ready[to_write ? 1 : 0]) > 0
+}
+
+# --- what went wrong --------------------------------------------------------------------
+
+# The words of the system in an error of a builtin: "connection refused" of
+# "NetError.Refused: tcp_connect: cannot connect to 'x': Connection refused (os error 111)".
+proc _why(e: String): String {
+    alloc from := 0
+    loop true {
+        alloc at := str_find(e, ": ", from)
+        if at < 0 { break }
+        from := at + 2
+    }
+    alloc text := e[from:]
+    alloc number := str_find(text, " (os error ")
+    if number > 0 { text := text[:number] }
+    alloc first := text == "" ? 0 : ascii(text[0])
+    return first >= 65 and first <= 90 ? chr(first + 32) + text[1:] : text
+}
+
+# Which part of NetError an error of a builtin is.
+proc _kind(e: String): String { return e[:str_find(e, ": ")] }
+
+proc _time(ms: Int): String { return ms % 1000 == 0 ? f"{ms // 1000} s" : f"{ms} ms" }
+
+proc _name(host: String, port: Int): String {
+    if host[:5] == "unix:" or port == 0 { return host }
+    return ":" in host ? f"[{host}]:{port}" : f"{host}:{port}"
+}
+
+# Options are checked, because a name with a mistake in it would silently do nothing.
+proc _options(given: Dict, known: [String]) {
+    for name in given {
+        if not (name in known) { raise("ValueError", f"net: there is no option '{name}'") }
+    }
+    if has_key(given, "timeout_ms") { _check_time(given.timeout_ms) }
+}
+
+proc _check_time(ms) {
+    if ms != none and (type_of(ms) != 2 or ms <= 0) { raise("ValueError", "net: a time is a number of ms above 0, or none") }
+}
+
+# --- connections ------------------------------------------------------------------------
+
+# A connection. `connect`, `accept` and `pair` make them.
+#
+# | Field | What it is |
+# | --- | --- |
+# | `timeout_ms` | how long the other side may be silent in one `read` or `write` before that is a NetError.Timeout: 30000 if nobody says something else, `none` for ever |
+# | `deadline` | a moment of `clock_ms()` from which on every call is a NetError.Timeout, or `none` |
+# | `host`, `port` | where it was asked to go |
+# | `peer` | the address at the other end, with its port |
+# | `handle` | for the built-in functions such as `tcp_local`; `none` once it is closed |
+#
+# The first two can be changed at any time. Whatever has them and `read`, `write` and `close` can
+# stand for a connection.
+class Connection {
+    proc init(handle, host, port, options) {
+        self.handle := handle
+        self.host := host
+        self.port := port
+        self.peer := ""
+        self.timeout_ms := has_key(options, "timeout_ms") ? options.timeout_ms : _TIMEOUT
+        self.deadline := has_key(options, "deadline") ? options.deadline : none
+        self._more := false             # the last read took all it could: there may be more
+        # The other side can be gone already, and then it has no address.
+        try { self.peer := tcp_peer(handle) } except _: NetError { }
+        tcp_nonblocking(handle, true)
+    }
+
+    # An error of a builtin, with the address in it.
+    proc _fail(e: String) { raise(_kind(e), f"{_name(self.host, self.port)}: {_why(e)}") }
+
+    proc _check() { if self.handle == none { raise("NetError.Closed", f"{_name(self.host, self.port)}: the connection is closed") } }
+
+    # How long the wait that began at `from` may still take, -1 for ever.
+    proc _left(from) {
+        alloc now := clock_ms()
+        alloc left := -1
+        if self.timeout_ms != none {
+            left := from + self.timeout_ms - now
+            if left <= 0 { raise("NetError.Timeout", f"{_name(self.host, self.port)}: silent for {_time(self.timeout_ms)}") }
+        }
+        if self.deadline != none {
+            if now >= self.deadline { raise("NetError.Timeout", f"{_name(self.host, self.port)}: the time for it is over") }
+            if left < 0 or self.deadline - now < left { left := self.deadline - now }
+        }
+        return left
+    }
+
+    # The bytes that have come, as soon as there are any, and at most so many. None at all means
+    # that the other side has nothing more to say.
+    #
+    #     alloc [a, b] := net.pair()
+    #     a.write("hello")
+    #     a.finish()
+    #     bytes_to_string(b.read())              # "hello"
+    #     length(b.read())                       # 0
+    proc read(most: Int := 65536): Bytes {
+        self._check()
+        if most < 1 { raise("ValueError", "net: read takes at least one byte") }
+        alloc from := clock_ms()
+        alloc left := self._left(from)
+        alloc look := not self._more
+        loop true {
+            if look and not _wait(self.handle, false, left) {
+                left := self._left(from)
+                continue
+            }
+            alloc b := none
+            try { b := tcp_read(self.handle, most) } except e: NetError { self._fail(e) }
+            if type_of(b) == 5 {
+                self._more := length(b) == most
+                return b
+            }
+            look := true
+        }
+    }
+
+    # Sends all of a text or of bytes. It waits when the other side does not read.
+    proc write(data: String | List) {
+        self._check()
+        alloc b: Bytes := to_bytes(data)
+        alloc n := length(b)
+        alloc from := clock_ms()
+        alloc left := self._left(from)
+        alloc at := 0
+        loop at < n {
+            alloc sent := 0
+            try { sent := tcp_write(self.handle, b, at) } except e: NetError { self._fail(e) }
+            at += sent
+            if at == n { return none }
+            # The other side has to read first.
+            if sent > 0 { from := clock_ms() }
+            loop true {
+                left := self._left(from)
+                if _wait(self.handle, true, left) { break }
+            }
+        }
+        return none
+    }
+
+    # Says that nothing more will be written: the other side reads the end. What it still has to
+    # say can be read here.
+    proc finish() {
+        if self.handle == none { return none }
+        try { tcp_finish(self.handle) } except e: NetError { self._fail(e) }
+        return none
+    }
+
+    # Whether `read` has an answer without waiting: something has come, or the end. With `ms` it
+    # waits so long for that, and can come back earlier; below 0 it waits for ever.
+    proc waiting(ms: Int := 0): Bool { return self.handle == none or _wait(self.handle, false, ms) }
+
+    # Ends it for both directions. Closing twice does no harm.
+    proc close() {
+        # The number of a handle is given to the next one that is opened.
+        alloc handle := self.handle
+        self.handle := none
+        if handle != none { try { tcp_close(handle) } except _: NetError { } }
+        return none
+    }
+}
+
+# A connection to a port of a host. The host is a name, an IPv4 or an IPv6 address, or
+# `"unix:/path"` for a socket that is a file on this computer (its port does not matter). When a
+# name has several addresses they are tried in turn.
+#
+#     # (not run)
+#     alloc c := net.connect("example.org", 7000, {timeout_ms: 5000})
+#
+# | Option | Usually | What it says |
+# | --- | --- | --- |
+# | `timeout_ms` | 30000 | how long it may take to connect, and then how long the other side may be silent |
+# | `deadline` | `none` | a moment of `clock_ms()` by which everything has to be done |
+#
+# Looking up the name is not counted: the system has its own limit for that, about 20 seconds.
+proc connect(host: String, port: Int, options: Dict := {}): Connection {
+    _options(options, ["timeout_ms", "deadline"])
+    if length(host) > 2 and host[0] == "[" and host[length(host) - 1] == "]" { host := host[1:length(host) - 1] }
+    for c in host { if c <= " " or c == "\x7f" { raise("ValueError", "net: there is a blank or a control character in the name of a host") } }
+    if host == "" { raise("ValueError", "net: connect needs the name of a host") }
+    alloc local := host[:5] == "unix:"
+    if not local and (port < 1 or port > 65535) { raise("ValueError", f"net: {port} is no port") }
+    alloc addresses := [host]
+    if not local {
+        try { addresses := _in_turn(dns_lookup(host)) } except e: NetError {
+            raise(_kind(e), f"cannot connect to {_name(host, port)}: {_kind(e) == "NetError.NotFound" ? "there is no address for this name" : _why(e)}")
+        }
+    }
+    alloc limit := has_key(options, "timeout_ms") ? options.timeout_ms : _TIMEOUT
+    alloc until := limit == none ? none : clock_ms() + limit
+    if has_key(options, "deadline") and options.deadline != none and (until == none or options.deadline < until) { until := options.deadline }
+    return Connection(_dial(host, addresses, port, until), host, port, options)
+}
+
+# Of each kind one after the other: a network where one of them leads nowhere then costs
+# little time.
+proc _in_turn(addresses: [String]): [String] {
+    alloc four := [a for a in addresses if not (":" in a)]
+    alloc six := [a for a in addresses if ":" in a]
+    alloc out := []
+    for i in 0..length(addresses) {
+        if i < length(four) { append(out, four[i]) }
+        if i < length(six) { append(out, six[i]) }
+    }
+    return out
+}
+
+# How long each of several addresses gets before the next one is tried, in the first round
+# and in the second. Then the rest of the time is shared among those that say nothing.
+alloc _ROUNDS := [300, 3000]
+
+# The handle of a connection to the first of the addresses that answers. This waits inside
+# of tcp_connect, for one address at a time: a simple form of RFC 8305, which has several
+# on their way at once.
+proc _dial(host: String, addresses: [String], port: Int, until: Int?): Int {
+    alloc why := ""
+    alloc kind := "NetError"
+    alloc round := 0
+    loop length(addresses) > 0 {
+        alloc silent := []
+        for i, address in addresses {
+            alloc now := clock_ms()
+            alloc ms := until == none ? -1 : until - now
+            if until != none and ms <= 0 { raise("NetError.Timeout", f"cannot connect to {_name(host, port)}: no answer in time") }
+            if length(addresses) > 1 {
+                alloc share := round < length(_ROUNDS) ? _ROUNDS[round] : ms // (length(addresses) - i)
+                if ms < 0 or share < ms { ms := share }
+            }
+            try { return tcp_connect(address, port, ms) } except e: NetError {
+                if ms >= 0 and clock_ms() - now >= ms {
+                    append(silent, address)
+                } else {
+                    # Of several reasons the one that says most: there is a computer.
+                    if why == "" or _kind(e) == "NetError.Refused" { [kind, why] := [_kind(e), _why(e)] }
+                }
+            }
+        }
+        addresses := silent
+        round += 1
+        if length(silent) == 1 and round < length(_ROUNDS) { round := length(_ROUNDS) }
+    }
+    raise(kind, f"cannot connect to {_name(host, port)}: {why}")
+}
+
+# --- the other side -----------------------------------------------------------------------
+
+# Waits for connections at a port. `listen` makes it. Its fields are `host`, `port` and `handle`.
+class Listener {
+    proc init(handle, host, port, options) {
+        self.handle := handle
+        self.host := host
+        self.port := port
+        self._options := options
+        tcp_nonblocking(handle, true)
+    }
+
+    # The next connection. It waits for ever, or at most `ms` milliseconds; then it is a
+    # NetError.Timeout.
+    proc accept(ms: Int? := none): Connection {
+        alloc until := ms == none ? none : clock_ms() + ms
+        loop true {
+            if self.handle == none { raise("NetError.Closed", f"{_name(self.host, self.port)}: nobody listens here any more") }
+            alloc left := until == none ? -1 : until - clock_ms()
+            alloc came := _wait(self.handle, false, until != none and left < 0 ? 0 : left)
+            if not came {
+                if until != none and clock_ms() >= until { raise("NetError.Timeout", f"{_name(self.host, self.port)}: nobody came in {_time(ms)}") }
+                continue
+            }
+            alloc h := false
+            try { h := tcp_accept(self.handle) } except e: NetError {
+                # Whoever came has gone again.
+                if _kind(e) == "NetError.Closed" { continue }
+                raise(_kind(e), f"{_name(self.host, self.port)}: {_why(e)}")
+            }
+            # Another process may listen at the same socket, and was quicker.
+            if type_of(h) != 2 { continue }
+            alloc c := Connection(h, "", 0, self._options)
+            alloc at := length(c.peer) - 1
+            loop at >= 0 and c.peer[at] != ":" { at -= 1 }
+            c.host := at < 0 ? c.peer : c.peer[:at]
+            if c.host[:1] == "[" { c.host := c.host[1:length(c.host) - 1] }
+            if at >= 0 { c.port := int(c.peer[at + 1:]) }
+            return c
+        }
+    }
+
+    # Ends it. The connections that came stay open.
+    proc close() {
+        alloc handle := self.handle
+        self.handle := none
+        if handle != none { try { tcp_close(handle) } except _: NetError { } }
+        return none
+    }
+}
+
+# Waits for connections at a port. With the port 0 the system chooses one, and `port` of the
+# result says which.
+#
+#     alloc l := net.listen(0)
+#     alloc c := net.connect("127.0.0.1", l.port)
+#     c.write("hello")
+#     bytes_to_string(l.accept().read())         # "hello"
+#
+# | Option | Usually | What it says |
+# | --- | --- | --- |
+# | `host` | `"127.0.0.1"` | who can connect: only programs on this computer. `"0.0.0.0"` is for everybody who reaches this computer by IPv4, `"::"` by IPv6 or IPv4, and `"unix:/path"` is a socket that is a file |
+# | `timeout_ms` | 30000 | the `timeout_ms` of the connections that come |
+proc listen(port: Int, options: Dict := {}): Listener {
+    _options(options, ["host", "timeout_ms"])
+    alloc host := has_key(options, "host") ? options.host : "127.0.0.1"
+    if port < 0 or port > 65535 { raise("ValueError", f"net: {port} is no port") }
+    alloc handle := 0
+    try { handle := tcp_listen(host, port) } except e: NetError {
+        raise(_kind(e), f"cannot listen at {_name(host, port)}: {_why(e)}")
+    }
+    if port == 0 and host[:5] != "unix:" {
+        alloc own := tcp_local(handle)
+        alloc at := length(own) - 1
+        loop own[at] != ":" { at -= 1 }
+        port := int(own[at + 1:])
+    }
+    return Listener(handle, host, port, {timeout_ms: has_key(options, "timeout_ms") ? options.timeout_ms : _TIMEOUT})
+}
+
+# Two connections, `[a, b]`: what is written to one is read from the other. For tests, and to
+# talk to a copy of the program that `fork` makes. Not in programs built through C on Windows.
+#
+#     alloc [a, b] := net.pair()
+#     a.write("ping")
+#     bytes_to_string(b.read())                  # "ping"
+proc pair(): [Connection] {
+    try {
+        return [Connection(h, "the other end", 0, {}) for h in tcp_pair()]
+    } except e: NetError { raise(_kind(e), f"no pair: {_why(e)}") }
+}

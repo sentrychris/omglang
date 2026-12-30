@@ -30,7 +30,8 @@ emit round(2.6)                 # 3
 emit f"{0.1 + 0.2:.2}"          # 0.30
 ```
 
-So do not ask whether two of them are equal, round what you show, and count money in cents.
+So do not ask whether two of them are equal, round what you show, and count money in cents or with
+[`std/decimal`](../std/decimal.md), whose numbers are exact.
 
 ## Texts
 
@@ -118,6 +119,7 @@ not found. `??` takes another value in its place:
 ```omg
 ;;;omg
 alloc nickname := none
+emit nickname                   # none
 emit nickname == none           # true
 emit nickname ?? "no nickname"  # no nickname
 ```
@@ -155,6 +157,9 @@ emit "42" + 1                   # 421
 emit float("2.5") * 2           # 5.0
 emit int(2.9)                   # 2
 ```
+
+`+` puts a text together with anything. All other signs want numbers, and a text is none, whatever
+stands in it: `"42" * 2` is an error that tells you about `int`.
 
 A text that somebody typed may be no number at all. [`str.to_int`](../std/str.md#to_int)
 gives `none` then, or what you say:

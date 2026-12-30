@@ -104,7 +104,7 @@ EOF
 # The fix lives in vm.omg's step() handler; only the bytecode-VM paths
 # (omg --vm) exercise it. The built paths have no such wrapper;
 # tests/conformance/undefined_names.omg covers them.
-expected="caught: UndefinedIdentError: undefined_xyz"
+expected="caught: UndefinedIdentError: undefined_xyz has no value yet"
 assert_stdout "no doubled prefix: native interpreted" "$expected" \
     "$OMG_NATIVE" --vm "$TMPDIR_TEST/undef_caught.omg"
 
@@ -495,6 +495,18 @@ log_together() {
 if [ "$(omg_default_target)" != c ]; then log_together "$(omg_default_target)"; fi
 if [ -n "$(omg_c_compiler)" ]; then log_together c; fi
 
+# === a class that nobody uses ==========================================
+# A class of a module stayed in every program that imports it, with all its
+# methods and what they call: a program that wants one digest of std/crypto had
+# all of them, 309 kB in place of 95.
+
+section "Regression: a class that nobody uses is left out"
+
+"$OMG_NATIVE" --emit-c tests/conformance/needed_classes.omg "$TMPDIR_TEST/classes.c" >/dev/null 2>&1
+"$OMG_NATIVE" --emit-c tests/conformance/needed_classes_all.omg "$TMPDIR_TEST/classes_all.c" >/dev/null 2>&1
+assert_eq "it is not in the program, and it is when the module is used as a value" "0 1" \
+    "$(grep -c 'nobody calls this' "$TMPDIR_TEST/classes.c") $(grep -c 'nobody calls this' "$TMPDIR_TEST/classes_all.c")"
+
 # === Several programs, one process ========================================
 section "Regression: a program is compiled the same after another one"
 # builtin_values names a module by its path, and others find the same one as std/...
@@ -721,4 +733,19 @@ within 40 "$OMG_NATIVE" --emit-c "$TMPDIR_TEST/long.omg" "$TMPDIR_TEST/long.c" >
 assert_eq "as C" 0 "$?"
 within 40 "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/long.omg" "$TMPDIR_TEST/long.js" > /dev/null 2>&1
 assert_eq "as JavaScript" 0 "$?"
+# So did loops, a `try` and lists in a dict: what is known of the variables of each loop went along
+# to all that come after it. 12,000 loops took 500 s, half of them in a proc. Now all take 3 s.
+awk 'BEGIN {
+    print "alloc sum := 0"
+    for (i = 0; i < 6000; i++) printf "for a%d in 0..2 { sum += a%d }\n", i, i
+    print "proc loops(n) {"
+    for (i = 0; i < 6000; i++) printf "    for b%d in 0..2 { n += b%d }\n", i, i
+    print "    return n\n}\nproc tries(n) {"
+    for (i = 0; i < 8000; i++) printf "    try { n := n // %d } except e%d { n += 1 }\n", i % 2, i
+    printf "    return n\n}\nalloc lists := {k0: [0]"
+    for (i = 1; i < 10000; i++) printf ", k%d: [%d, %d]", i, i, i
+    print "}\nemit [sum, loops(1), tries(5), length(lists)]"
+}' > "$TMPDIR_TEST/long.omg"
+assert_eq "many loops, many tries and a dict of many lists" "[6000, 6001, 4005, 10000]" \
+    "$(within 40 "$OMG_NATIVE" "$TMPDIR_TEST/long.omg" 2>&1 | head -c 300)"
 rm -f "$TMPDIR_TEST"/long.*

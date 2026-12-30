@@ -1,0 +1,336 @@
+;;;omg
+
+# std/tls/chains.omg: whether the certificates that somebody sent lead to an authority that is
+# believed (RFC 5280). A part of std/tls.
+#
+#     alloc book := chains.Authorities()
+#     book.add_text(roots.all())
+#     alloc [why, own, chain] := chains.Checker(book).check(ders, "example.org", time_ms() // 1000)
+#
+# `why` is none when all is well, or else what is wrong, as reasons.omg has it. `own` is the
+# certificate of the one who sent them, as x509.parse gives it, and `chain` leads from it to
+# the authority.
+#
+# Everything here is sent by strangers who have proved nothing yet. So there are limits to
+# how many signatures are checked and how many names compared.
+
+import "../bytes.omg" as bytes
+import "../crypto.omg" as crypto
+import "pem.omg" as pem
+import "x509.omg" as x509
+
+# --- those who are believed ---------------------------------------------------------------
+
+# Authorities, by their names. A system knows some 150 and a connection needs one of them, so
+# no certificate is read before somebody asks for its name: where a name is in base64 can be
+# told without undoing the base64.
+class Authorities {
+    proc init() {
+        self.texts := []           # the certificates, each as base64 without blanks
+        self.read := {}            # name -> the certificates in `texts` with that name
+        self.own := {}             # name -> those that were given as they are
+    }
+
+    # Certificates as base64, each a text without blanks.
+    proc add_text(texts: [String]) {
+        self.texts := self.texts + texts
+        self.read := {}
+    }
+
+    # All certificates of a PEM text: how many.
+    proc add_pem(text: String): Int {
+        alloc found := []
+        for [label, from, to] in pem.blocks(text) {
+            if label == "CERTIFICATE" or label == "X509 CERTIFICATE" { append(found, _without_blanks(text[from:to])) }
+        }
+        self.add_text(found)
+        return length(found)
+    }
+
+    # One certificate in DER: whether it is one.
+    proc add(der): Bool {
+        alloc c := x509.parse(der)
+        if c == none { return false }
+        alloc key := bytes.to_hex(c.subject)
+        if not has_key(self.own, key) { self.own[key] := [] }
+        append(self.own[key], c)
+        return true
+    }
+
+    # The certificates of whoever has this name (in DER).
+    proc named(name): [Dict] {
+        alloc key := bytes.to_hex(name)
+        alloc out: [Dict] := has_key(self.read, key) ? self.read[key] : self._look_for(name)
+        # only names that are there are kept: there is no end of others that strangers can send
+        if length(out) > 0 { self.read[key] := out }
+        return has_key(self.own, key) ? out + self.own[key] : out
+    }
+
+    proc _look_for(name): [Dict] {
+        alloc out := []
+        alloc marks := _in_base64(name)
+        for text in self.texts {
+            if str_find(text, marks[0]) >= 0 or str_find(text, marks[1]) >= 0 or str_find(text, marks[2]) >= 0 {
+                alloc c := x509.parse(pem.unbase64(string_bytes(text)))
+                if c != none and c.subject == name { append(out, c) }
+            }
+        }
+        return out
+    }
+}
+
+proc _without_blanks(text: String): String {
+    if str_find(text, " ") >= 0 or str_find(text, "\r") >= 0 or str_find(text, "\t") >= 0 {
+        return bytes_to_string(to_bytes([c for c in string_bytes(text) if c > 32]))
+    }
+    return list_join(x509.split(text, "\n"), "")
+}
+
+# How these bytes look in the middle of base64. Three bytes are four characters there, so it
+# depends on how many bytes are in front; the characters that others have a part in are left out.
+proc _in_base64(b): [String] {
+    alloc out := []
+    for before in 0..3 {
+        alloc whole := bytes_repeat(0, before) + to_bytes(b)
+        alloc text := bytes.base64_encode(whole)
+        append(out, text[before == 0 ? 0 : before + 1:length(whole) * 8 // 6])
+    }
+    return out
+}
+
+# --- those who may vouch for whom -----------------------------------------------------------
+
+# How many more signatures one check may look at. Certificates that all have one name and one
+# key can each stand above any other, so that seven of them, two or three kilobytes, already
+# make thousands of chains to try. A real server's need fewer than ten.
+alloc MOST_SIGNATURES := 50
+
+# How many bytes one check may read to compare names with limits. Both are sent by strangers,
+# 256 KB of them, and every name is compared with every limit. This is less than a second of
+# work. A real server has some hundred names, and few issuers have any limits.
+alloc MOST_COMPARED := 5_000_000
+
+# How many chains that were found good are remembered.
+alloc MOST_KEPT := 256
+
+alloc _CLOSED := "a certificate in its chain ({1}) is not allowed to sign others"
+
+class Checker {
+    proc init(book: Authorities) {
+        self.book := book
+        self.good := {}            # chains that were found good: hash -> [until when, the chain]
+        self.refused := {}         # hash of an issuer's certificate -> the reason not to use it
+        self.why := none
+        self.until := 0
+        self.found := []
+        self.signatures := 0
+        self.compared := 0
+    }
+
+    # Do not go through this certificate of an issuer any more: it was revoked, say. Another way
+    # up, past another certificate of the same issuer, may still be good.
+    proc refuse(c: Dict, reason: List) {
+        self.refused[_hash(c.der)] := reason
+        self.good := {}
+    }
+    proc refuse_none() { self.refused := {} }
+    # What was found good is to be looked at again: there are other authorities now.
+    proc forget() { self.good := {} }
+
+    # Is the chain of certificates `ders` (the one's own first) good for `host` at the moment
+    # `now` (seconds since 1970)? [why not or none, its own certificate or none, the chain or none].
+    #
+    # With none as host they are those of a client, whose name is for the program to look at.
+    proc check(ders: [List], host: String?, now: Int): List {
+        alloc server := host != none
+        if length(ders) == 0 { return [[server ? "the server sent no certificate" : "the client sent no certificate"], none, none] }
+        alloc own := x509.parse(ders[0])
+        if own == none { return [[server ? "the server's certificate cannot be read" : "the client's certificate cannot be read"], none, none] }
+        alloc problem := _own_problem(own, host, now)
+        if problem != none { return [problem, own, none] }
+        # the same chain once more, as with a second connection: the sums need not be done again
+        alloc all := crypto.Digest("sha256")
+        all.add(to_bytes([server ? 1 : 0]))
+        for d in ders { all.add(crypto.sha256(d)) }
+        alloc memo := bytes.to_hex(all.end())
+        if has_key(self.good, memo) and now <= self.good[memo][0] { return [none, own, self.good[memo][1]] }
+        self.why := none
+        self.signatures := MOST_SIGNATURES
+        self.compared := MOST_COMPARED
+        alloc use := server ? x509.SERVERS : x509.CLIENTS
+        # a certificate that is itself on the list needs no issuer
+        alloc trusted := length([a for a in self.book.named(own.subject) if a.der == own.der]) > 0
+        if trusted {
+            self.until := own.not_after
+            self.found := [own]
+        } else {
+            alloc certs := [own] + [x509.parse(d) for d in ders[1:]]
+            if not self._climb([own], certs, [i == 0 for i in 0..length(certs)], now, use) { return [self._trouble(own), own, none] }
+        }
+        if length(self.good) >= MOST_KEPT { self.good := {} }
+        self.good[memo] := [self.until, self.found]
+        return [none, own, self.found]
+    }
+
+    proc _trouble(own: Dict): List {
+        if self.signatures == 0 { return ["there are too many ways through its chain of certificates"] }
+        if self.why != none { return self.why }
+        if own.sig_kind == "" { return ["its certificate is signed in a way this computer does not accept"] }
+        return ["its certificate was issued by {1}, which this computer does not know", own.issuer_text]
+    }
+
+    proc _signed(c: Dict, by: Dict): Bool {
+        if self.signatures == 0 { return false }
+        self.signatures -= 1
+        return x509.signed_by(c, by)
+    }
+
+    # Climb from the last certificate in `path` towards an authority, through the certificates
+    # that were sent. The path starts with the one's own. true when an authority is reached;
+    # otherwise `self.why` says what stood in the way.
+    proc _climb(path: [Dict], certs: List, used: [Bool], now: Int, use: String): Bool {
+        alloc c := path[length(path) - 1]
+        if length(c.issuer) <= 2 {
+            # an empty name: who that is, nobody can say
+            self.why := ["a certificate in its chain ({1}) does not say who issued it", c.subject_text]
+            return false
+        }
+        for a in self.book.named(c.issuer) {
+            if self._signed(c, a) {
+                alloc problem := self._signer_problem(a, path, true, now, use)
+                if problem == none {
+                    self.until := a.not_after
+                    self.found := path + [a]
+                    return true
+                }
+                self.why := problem
+            }
+        }
+        if length(path) > 8 { return false }
+        for i, up in certs {
+            if used[i] or up == none or up.subject != c.issuer { continue }
+            alloc trouble := ["a signature in its chain of certificates is wrong"]
+            if self._signed(c, up) {
+                trouble := self._signer_problem(up, path, false, now, use)
+                if trouble == none and length(self.refused) > 0 {
+                    alloc hash := _hash(up.der)
+                    if has_key(self.refused, hash) { trouble := self.refused[hash] }
+                }
+            }
+            if trouble != none {
+                self.why := trouble
+                continue
+            }
+            used[i] := true
+            if self._climb(path + [up], certs, used, now, use) {
+                if up.not_after < self.until { self.until := up.not_after }
+                return true
+            }
+            used[i] := false
+        }
+        return false
+    }
+
+    # Why the holder of certificate c may not vouch for the certificates in `path`, the one's own
+    # first, each signed by the next; or none when all is well.
+    proc _signer_problem(c: Dict, path: [Dict], on_list: Bool, now: Int, use: String): List? {
+        if not _may_sign(c, on_list) or not x509.is_for(c, use) { return [_CLOSED, c.subject_text] }
+        if x509.short_key(c) { return ["a certificate in its chain ({1}) has a key too short to be safe", c.subject_text] }
+        alloc below := 0
+        for i, one in path {
+            # an authority's certificate for its own next key does not count
+            if i > 0 and one.subject == one.issuer { continue }
+            if i > 0 { below += 1 }
+            if c.limits != false and not self._sure_names_allowed(c.limits, one) {
+                if self.compared == 0 { return ["there are too many names in its chain of certificates"] }
+                return ["its issuer ({1}) may not vouch for a server of that name", c.subject_text]
+            }
+        }
+        if c.path_len >= 0 and c.path_len < below { return ["its chain of certificates is longer than its issuer allows"] }
+        if c.unknown { return ["a certificate in its chain ({1}) sets a condition this computer does not know", c.subject_text] }
+        return dates_problem(c, now)
+    }
+
+    # Whether `limits` let a certificate have this name. Kinds of names that `limits` do not
+    # speak of are free.
+    proc _name_allowed(limits: Dict, kind: Int, name): Bool {
+        # each comparison costs as much as some 50 bytes even for short names
+        alloc count := length(limits.forbidden) + length(limits.allowed)
+        alloc cost := limits.size + count * (length(name) + 50)
+        if cost > self.compared {
+            self.compared := 0
+            return false
+        }
+        self.compared -= cost
+        for no in limits.forbidden {
+            if no[0] == kind and (x509.within(kind, name, no[1]) or kind == 0x82 and x509.star_covers(name, no[1])) { return false }
+        }
+        alloc spoken := false
+        for yes in limits.allowed {
+            if yes[0] == kind {
+                if x509.within(kind, name, yes[1]) { return true }
+                spoken := true
+            }
+        }
+        return not spoken
+    }
+
+    # Whether an authority with these limits may vouch for certificate c.
+    proc _names_allowed(limits: Dict, c: Dict): Bool {
+        for nm in c.names { if not x509.is_dns_name(nm) or not self._name_allowed(limits, 0x82, nm) { return false } }
+        for ip in c.ips { if not self._name_allowed(limits, 0x87, ip) { return false } }
+        for d in c.dirs { if not self._name_allowed(limits, 0xA4, d) { return false } }
+        # an empty name is a sequence of nothing, two bytes
+        if length(c.subject) > 2 and not self._name_allowed(limits, 0xA4, c.subject) { return false }
+        # mail addresses and the like: not understood, so not believed when there is a limit
+        # and a name that it could be about
+        for l in limits.allowed + limits.forbidden { if l[0] in c.others { return false } }
+        return true
+    }
+
+    # The same, and no when the names cannot be read.
+    proc _sure_names_allowed(limits: Dict, c: Dict): Bool {
+        try {
+            return self._names_allowed(limits, c)
+        } except _ {
+            return false
+        }
+    }
+}
+
+proc _hash(der): String { return bytes.to_hex(crypto.sha256(der)) }
+
+proc dates_problem(c: Dict, now: Int): List? {
+    if now < c.not_before { return ["its certificate ({1}) is not valid before {2}", c.subject_text, c.not_before] }
+    if now > c.not_after { return ["its certificate ({1}) ran out on {2}", c.subject_text, c.not_after] }
+    return none
+}
+
+# Whether certificate c says that its holder may sign others. One on the list may also be
+# older than the ways of saying so: openssl still makes such authorities when it is not told
+# otherwise.
+proc _may_sign(c: Dict, on_list: Bool): Bool {
+    if c.usage >= 0 and (c.usage & 4) == 0 { return false }
+    return c.ca or on_list and not c.basic and (c.old or c.usage >= 0) and c.subject == c.issuer
+}
+
+# There may be the name of a server in its common name; nobody has looked there since 2017.
+alloc NAMELESS := "its certificate (of {1}) does not name any server, and so not {2}"
+
+# What is wrong with the certificate itself, whoever signed it; or none.
+proc _own_problem(c: Dict, host: String?, now: Int): List? {
+    if host != none and not x509.covers(c, host) {
+        alloc for_whom := c.names + [x509.address_text(ip) for ip in c.ips]
+        return length(for_whom) == 0 ? [NAMELESS, c.subject_text, host] : ["its certificate is for {1}, not for {2}", for_whom, host]
+    }
+    alloc late := dates_problem(c, now)
+    if late != none { return late }
+    if not x509.is_for(c, host == none ? x509.CLIENTS : x509.SERVERS) {
+        return [host == none ? "its certificate is not one for clients" : "its certificate is not one for web servers"]
+    }
+    if c.usage >= 0 and (c.usage & 0x80) == 0 { return ["its certificate does not let its key sign, which TLS needs"] }
+    if c.key_alg == "ec" ? c.curve == "" : not (c.key_alg in ["rsa", "ed25519"]) { return ["its certificate has a kind of key this computer does not know"] }
+    if x509.short_key(c) { return ["its certificate has a key too short to be safe"] }
+    if c.unknown { return ["its certificate sets a condition this computer does not know"] }
+    return none
+}

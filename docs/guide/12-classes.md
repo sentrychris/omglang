@@ -176,6 +176,77 @@ emit copy == Item("tea", 2)     # true
 
 Two objects are equal when they have the same class and all fields are equal.
 
+## Objects with `+`, `<` and a text of their own
+
+An amount of money is a number of cents, but people want to read `6.40 EUR`. With methods whose names have `__` at both
+ends a class says how its objects are shown, and what the signs of the language mean for them:
+
+```omg
+;;;omg
+import "std/list" as list
+
+class Money {
+    proc init(cents) { self.cents := cents }
+
+    proc __str__() { return f"{self.cents / 100:.2} EUR" }
+    proc __add__(other) { return Money(self.cents + other.cents) }
+    proc __cmp__(other) { return self.cents - other.cents }
+}
+
+alloc tea := Money(640)
+alloc apples := Money(325)
+
+emit tea + apples               # 9.65 EUR
+emit f"The tea is {tea}."       # The tea is 6.40 EUR.
+emit tea < apples               # false
+emit [tea, apples]              # [6.40 EUR, 3.25 EUR]
+emit list.sort([tea, apples])   # [3.25 EUR, 6.40 EUR]
+```
+
+- `__str__` gives the text wherever one is needed: for `emit`, in f-strings, in a list that is shown.
+- `__add__` is `+`. What it gives is up to you, and here it is a new `Money`.
+- `__cmp__` compares: below 0 if the object comes before the other one, 0 if they are equal, above 0 if it
+  comes after. That is enough for `<`, `<=`, `>`, `>=`, `==`, and with them for sorting.
+
+There are [more of them](../03-language-tour.md#operators-for-your-own-classes), for `-`, `x[0]`, `in` or `length(x)`. Take them where every
+reader knows what the sign means. `cart + "tea"` is a riddle, `cart.add("tea")` is not.
+
+## Saying what a field holds
+
+A field can have a type, as a [parameter](05-procs-and-modules.md) can. Then nothing else gets
+into it, wherever in the program somebody tries:
+
+<!-- file: account.omg -->
+<!-- omg: wrong -->
+```omg
+;;;omg
+class Account {
+    alloc owner: String
+    alloc cents: Int := 0
+
+    proc init(owner) { self.owner := owner }
+}
+
+alloc mine := Account("Ada")
+mine.cents += 500
+emit mine.cents
+mine.cents := "all of it"
+```
+
+```console
+$ omg account.omg
+500
+Traceback (most recent call last):
+  File "...account.omg", line 12, column 6, in <top-level>
+    mine.cents := "all of it"
+         ^^^^^
+TypeError: Account.cents must be Int, not String
+```
+
+`alloc owner: String` has no value to begin with, so `init` has to give it one. `omg --check account.omg` finds the
+line without running anything. Types are never needed. They are worth it for what lives long and is changed from many
+places, because a wrong value is found where it is put in, and not where it is missed later.
+
 ## For the class itself
 
 What belongs to no single object has `static` in front, and is called with the name of the class.

@@ -170,7 +170,9 @@ power      = postfix [ "**" nl sign ] ;
 postfix    = primary { "." ID | arguments | "[" index "]" } ! "[" ;
 index      = expression
            | [ expression ] ":" [ expression ] [ ":" [ expression ] ] ;
-arguments  = "(" nl [ expression nl { "," nl expression nl } [ "," nl ] ] ")" ;
+arguments  = "(" nl [ ( by_place { "," nl by_place } { "," nl by_name } | by_name { "," nl by_name } ) [ "," nl ] ] ")" ;
+by_place   = ! ( ID ":" ) expression nl ;
+by_name    = ID ":" nl expression nl ;
 
 primary    = NUM | FNUM | STR | FSTR | "true" | "false" | "none" | ID | "self"
            | "super" "." ID arguments
@@ -216,11 +218,13 @@ A text can fit the grammar and be no program all the same. Each of these is a Sy
 | `break` and `continue` outside of a loop, `return` outside of a proc | [statements.jumps](05-statements.md) |
 | `yield` outside of a proc or in an `init`, `return` with a value beside a `yield` | [procs.yield](06-procs.md) |
 | `return`, `break` or `continue` that lead out of a `defer` | [statements.defer](05-statements.md) |
+| `return`, `break` or `continue` that lead out of a `finally` | [errors.finally-leaves](09-errors.md) |
 | a name that is declared twice at the top level of a file | [names.once](03-names.md) |
 | two parameters, or two members of a class or an interface, with one name | [procs.parameters](06-procs.md), [classes.members](07-classes.md), [types.interfaces](08-types.md) |
 | a parameter without a default value behind one that has one | [procs.defaults](06-procs.md) |
 | a nested proc that uses what the proc around it declares further down | [names.above](03-names.md) |
-| the wrong number of values for a proc or class that is known | [procs.count](06-procs.md) |
+| the wrong number of values for a proc or class that is known, or a name that it does not have | [procs.count, procs.names-wrong](06-procs.md) |
+| one name for two arguments, and one that begins with `_` | [procs.names-wrong](06-procs.md) |
 | `self` and `super` outside of a class | [classes.self](07-classes.md) |
 | an `except` behind one that takes every error, or for a kind without a name in front of it | [errors.except](09-errors.md) |
 | `type` in a block, a type with the name of a kind of value, a type for `_` in a pattern, two types for one name | [types.names](08-types.md) |

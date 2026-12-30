@@ -1,0 +1,291 @@
+;;;omg
+
+# tests/tls/noise.omg: what the engines of std/tls make of a peer that sends nonsense.
+#
+#   noise <seed> <how many> <directory with the certificates> [all]
+#   noise each <step> <directory with the certificates>
+#
+# Two engines talk to each other in memory, and one thing goes wrong on the way: a byte is changed,
+# left out or put in between, a record is sent twice or cut short; or one side itself is a liar, whose
+# messages are damaged before they are sealed and signed, so that the other one opens them and believes
+# that they came like that. What may happen then: the handshake succeeds all the same, or it
+# ends in a NetError.Tls, soon. Any other error, a wait without end, or a lie about the end of the
+# handshake that is believed, is a mistake, and is told with the number that repeats it.
+#
+# "each" changes one bit in every byte of every flight of a handshake (or in each step-th): both
+# sides sign and count what was said, so that no such handshake may succeed.
+
+import "std/random" as random
+import "std/tls/client.omg" as clients
+import "std/tls/server.omg" as servers
+import "std/tls/identity.omg" as identity
+import "std/tls/tickets.omg" as tickets
+import "std/tls/trust.omg" as trust
+
+alloc P := args[3] + "/"
+proc me(name: String) { return identity.Identity(P + name + ".pem", P + name + ".key") }
+alloc rules := trust.Rules({ca: P + "ca.pem"})
+alloc site := me("p256")
+alloc visitor := me("visitor")
+alloc r := random.Source(1)
+
+# --- damage --------------------------------------------------------------------------------------------
+
+alloc EDGES := [0, 1, 2, 3, 4, 127, 128, 255]
+
+# A copy of b with something wrong in it.
+proc damaged(b: Bytes): Bytes {
+    alloc n := length(b)
+    if n == 0 { return to_bytes([r.between(0, 255)]) }
+    alloc at := r.between(0, n - 1)
+    # What the first bytes say counts for more than the middle of a key.
+    if r.between(0, 2) == 0 { at := r.between(0, n < 60 ? n - 1 : 59) }
+    match r.between(0, 7) {
+        case 0 {
+            alloc out := b[:]
+            out[at] := out[at] ^ (1 << r.between(0, 7))
+            return out
+        }
+        case 1 {
+            alloc out := b[:]
+            out[at] := EDGES[r.between(0, 7)]
+            return out
+        }
+        case 2 { return b[:at] }
+        case 3 { return b[:at] + b[at + 1:] }
+        case 4 { return b[:at] + random_bytes(r.between(1, 5)) + b[at:] }
+        case 5 { return b + random_bytes(r.between(1, 40)) }
+        case 6 {
+            # a length that is a little wrong, or much
+            alloc out := b[:]
+            out[at] := (out[at] + r.between(-2, 2)) & 0xFF
+            return out
+        }
+        else {
+            # a piece of it twice
+            alloc to := r.between(at, n < at + 64 ? n : at + 64)
+            return b[:to] + b[at:to] + b[to:]
+        }
+    }
+}
+
+# --- liars -----------------------------------------------------------------------------------------------
+
+# Message number `turn` of a liar is not what it should be.
+class Lies {
+    proc init(turn: Int) {
+        self.turn := turn
+        self.n := 0
+        self.told := -1        # the kind of the message that was damaged
+        self.same := true      # it came out as it was
+    }
+    # [kind, body] to send, or none for nothing at all
+    proc about(kind: Int, body: Bytes) {
+        self.n += 1
+        if self.n != self.turn { return [kind, body] }
+        self.told := kind
+        self.same := false
+        alloc how := r.between(0, 19)
+        if how == 0 { return none }
+        if how == 1 {
+            alloc other := r.between(0, 25)
+            self.same := other == kind
+            return [other, body]
+        }
+        if how == 2 { return [kind, to_bytes([])] }
+        if how == 3 { return [kind, random_bytes(r.between(1, 300))] }
+        if how == 4 { return [kind, body + bytes_repeat(0, 70000)] }
+        alloc out := damaged(body)
+        if r.between(0, 3) == 0 { out := damaged(out) }
+        self.same := out == body
+        return [kind, out]
+    }
+}
+
+class LyingServer extends servers.Server {
+    proc _say(kind: Int, body: Bytes) {
+        alloc m := self.lies.about(kind, body)
+        if m != none { super._say(m[0], m[1]) }
+        return none
+    }
+}
+class LyingClient extends clients.Client {
+    # The first message goes before there is anybody to set `lies`.
+    proc _say(kind: Int, body: Bytes) {
+        if not has_key(self, "lies") { self.lies := next_lies }
+        alloc m := self.lies.about(kind, body)
+        if m != none { super._say(m[0], m[1]) }
+        return none
+    }
+}
+alloc next_lies := none
+
+# --- one round --------------------------------------------------------------------------------------------
+
+proc wrong(number: Int, text: String) {
+    emit f"case {number}: {text}"
+    found += 1
+}
+alloc found := 0
+alloc ends := {}
+
+proc count(name: String) { ends[name] := has_key(ends, name) ? ends[name] + 1 : 1 }
+
+# The parts of a text that are the same in all cases.
+proc sort_of(e: String): String {
+    alloc at := str_find(e, "TLS (")
+    return at < 0 ? e : e[at + 5:length(e) - 1]
+}
+
+proc one(number: Int) {
+    alloc version := r.between(0, 2) == 0 ? 12 : 13
+    alloc asks := r.between(0, 3) == 0
+    alloc so := {identities: [site], versions: [version], protocols: ["http/1.1"]}
+    if asks { so.rules := rules }
+    alloc co := {protocols: ["h2", "http/1.1"], identity: visitor}
+    # Some come back with a ticket.
+    if version == 13 and not asks and r.between(0, 2) == 0 {
+        so.tickets := tickets.Tickets()
+        co.sessions := tickets.Sessions()
+        alloc a := clients.Client("site.test", rules, co)
+        alloc b := servers.Server(so)
+        b.feed(a.take())
+        a.feed(b.take())
+        b.feed(a.take())
+        a.feed(b.take())
+    }
+    # 0 and 1: something on the way, to the server or to the client. 2 and 3: a liar.
+    alloc how := r.between(0, 3)
+    alloc lies := Lies(r.between(1, how == 2 ? (asks ? 4 : 2) : (asks ? 6 : 5)))
+    next_lies := lies
+    alloc c := how == 2 ? LyingClient("site.test", rules, co) : clients.Client("site.test", rules, co)
+    alloc s := how == 3 ? LyingServer(so) : servers.Server(so)
+    if how == 3 { s.lies := lies }
+    alloc hit := how < 2 ? r.between(0, how == 0 ? 2 : 3) : -1
+    alloc turn := 0
+    alloc done := false
+    alloc began := clock_ms()
+    alloc said := {c: false, s: false}
+    loop turn < 12 {
+        turn += 1
+        alloc quiet := true
+        for side in ["c", "s"] {
+            alloc from := side == "c" ? c : s
+            alloc to := side == "c" ? s : c
+            # Once both are ready each has something to tell.
+            if from.ready and not said[side] and from.why == none {
+                said[side] := true
+                try { from.write("hello from " + side) } except e: NetError { }
+            }
+            alloc b := from.take()
+            if length(b) == 0 { continue }
+            quiet := false
+            if how < 2 and (how == 0) == (side == "c") {
+                if hit == 0 { b := damaged(b) }
+                hit -= 1
+            }
+            alloc at := 0
+            alloc piece := r.between(0, 1) == 0 ? length(b) : r.between(1, 400)
+            try {
+                loop at < length(b) {
+                    to.feed(b[at:at + piece])
+                    at += piece
+                }
+            } except e: NetError.Tls {
+                count(sort_of(e))
+                if length(to.take()) == 0 and str_find(e, "refused") < 0 and to.refused == 0 { wrong(number, "no alert for " + e) }
+                # and it stays like that
+                try {
+                    to.feed(b)
+                    wrong(number, "it goes on after " + e)
+                } except _: NetError.Tls { }
+                done := true
+            } except e {
+                wrong(number, e)
+                done := true
+            }
+            if done { break }
+        }
+        if done or quiet { break }
+    }
+    if turn >= 12 { wrong(number, "no end of it") }
+    if clock_ms() - began > 1500 { wrong(number, f"it took {clock_ms() - began} ms") }
+    # Neither a signature nor the end of the handshake can be another one than it was.
+    if not done and how >= 2 and not lies.same and lies.told in [15, 20] and (how == 2 ? s : c).ready { wrong(number, f"a false message {lies.told} was believed") }
+    if not done { count(c.ready and s.ready ? "all is well" : "waits for more") }
+    for e in [c, s] {
+        if e.ready and e.why == none {
+            if e.info.resumed { count("came back") }
+            alloc text := bytes_to_string(e.read())
+            if text != "" and str_find(text, "hello from ") != 0 { wrong(number, "it read something else") }
+        }
+    }
+}
+
+# --- every byte -------------------------------------------------------------------------------------------
+
+# The second byte of the version in the head of a record says nothing, and nobody looks at it.
+proc says_nothing(b: Bytes, at: Int): Bool {
+    alloc p := 0
+    loop p < length(b) {
+        if at == p + 2 { return true }
+        p += 5 + ((b[p + 3] << 8) | b[p + 4])
+    }
+    return false
+}
+
+# Byte `at` of flight `n` is changed. Gives false when the flight is not that long, or there is none.
+proc changed(version: Int, n: Int, at: Int): Bool {
+    alloc c := clients.Client("site.test", rules, {identity: visitor})
+    alloc s := servers.Server({identities: [site], versions: [version], rules: rules})
+    for turn in 0..4 {
+        alloc from := turn % 2 == 0 ? c : s
+        alloc to := turn % 2 == 0 ? s : c
+        alloc b := from.take()
+        if turn == n {
+            if at >= length(b) { return false }
+            if version == 13 and turn == 3 or says_nothing(b, at) { return true }
+            b[at] := b[at] ^ (1 << (at % 8))
+        }
+        try { to.feed(b) } except e: NetError.Tls {
+            count(sort_of(e))
+            return true
+        }
+    }
+    # A length that is larger now makes the other side wait for the rest.
+    if c.ready and s.ready { wrong(at, f"TLS 1.{version - 10}, flight {n}: nobody noticed a byte that was changed") }
+    count("waits for more")
+    return true
+}
+
+if args[1] == "each" {
+    alloc n := 0
+    for version in [13, 12] {
+        for flight in 0..4 {
+            alloc at := 0
+            loop true {
+                alloc there := false
+                try { there := changed(version, flight, at) } except e {
+                    wrong(at, f"TLS 1.{version - 10}, flight {flight}: {e}")
+                    there := true
+                }
+                if not there { break }
+                at += int(args[2])
+                n += 1
+            }
+        }
+    }
+    emit f"{n} bytes, wrong: {found}"
+    if length(args) > 4 { for name, k in ends { emit f"{k} {name}" } }
+    exit(0)
+}
+
+# "20" is the cases 0 to 19, "641-" case 641 alone.
+alloc only := args[2][length(args[2]) - 1:] == "-"
+alloc many := int(only ? args[2][:length(args[2]) - 1] : args[2])
+for i in (only ? many : 0)..(only ? many + 1 : many) {
+    r := random.Source(int(args[1]) * 1000003 + i)
+    try { one(i) } except e { wrong(i, "outside: " + e) }
+}
+emit f"{args[2]} cases, wrong: {found}"
+if length(args) > 4 { for name, n in ends { emit f"{n} {name}" } }

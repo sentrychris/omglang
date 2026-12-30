@@ -41,15 +41,30 @@ x := 5                          # a proc's name is a variable like others
 emit x + 1                      # 6
 ```
 
-**[names.once]** At the top level of a file a name is declared once. A second time is a SyntaxError, also in the two branches of an `if`.
+**[names.once]** At the top level of a file a name is declared once. A second time is a SyntaxError, also in a block. Only `alloc` may stand again in another block, if neither of the two is in the other:
+the branches of an `if`, two loops, a `try` and its `except`. It is the same variable, and gets another value.
 
 ```omg
 ;;;omg
 alloc x := 1
-if x == 1 { alloc y := 1 } else { alloc y := 2 }        # SyntaxError
+if x == 1 { alloc y := "one" } else { alloc y := "more" }
+emit y                          # one
+for i in 0..3 { alloc y := i }
+emit y                          # 2
 ```
 
-**[names.again]** In a proc `alloc` may declare a name again. It gives the variable another value; whoever holds the variable from before, a nested proc, keeps that one.
+```omg
+;;;omg
+if 1 in [1] { alloc x := 1 }
+alloc x := 2                    # SyntaxError
+```
+
+```omg
+;;;omg
+if 1 in [1] { proc f() { return 1 } } else { alloc f := 2 }     # SyntaxError
+```
+
+**[names.again]** In a proc `alloc` may declare a name again, in the same block too. It gives the variable another value; whoever holds the variable from before, a nested proc, keeps that one.
 
 ```omg
 ;;;omg
@@ -125,15 +140,22 @@ emit f(true)                    # inside
 emit f(false)                   # UndefinedIdentError
 ```
 
-**[names.builtin]** The names of [built-in functions](12-builtins.md) can be declared like others. Where one is, it means what was declared.
+**[names.builtin]** The names of [built-in functions](12-builtins.md) can be declared like others. Where one is, it means what was declared, whether it is read
+or called. In the text of a proc before a variable of its own is declared, and at the top level before one of the file is, it means the function.
+`raise`, `panic` and `traceback` are such names too, and no words of the language.
 
 ```omg
 ;;;omg
 proc f() {
-    alloc length := 3
+    alloc length := length("four") - 1
     return length
 }
-emit [f(), length("four")]      # [3, 4]
+proc g(abs) { return abs(-1) }
+emit [f(), length("four")]                      # [3, 4]
+emit g(proc(x) { return "mine" })               # mine
+alloc floor := floor(2.5)
+emit floor                                      # 2
+emit floor(3.5)                                 # TypeError
 ```
 
 **[names.wildcard]** `_` is a name like others. Only in a [pattern](05-statements.md) it takes nothing, and a proc may have several parameters of this name, of which the last is the one that `_` means.

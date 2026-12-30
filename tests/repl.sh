@@ -46,6 +46,10 @@ quit')"
 # `exit()` leaves as `exit` does.
 assert_contains "help says how to go on" "The guide is at https://" "$(run_repl 'help')"
 assert_eq "? and help() say the same" "$(run_repl 'help')" "$(run_repl '?')"
+assert_eq "help NAME, help(NAME) and ? NAME say what omg --doc says" "$(for i in 1 2 3; do "$OMG_NATIVE" --doc list.take; done | tr -d '\r' | grep .)" \
+    "$(run_repl 'help list.take
+help(list.take)
+? list.take')"
 assert_eq "a variable called help" "3" "$(run_repl 'alloc help := 3
 help
 exit()
@@ -153,7 +157,7 @@ section "REPL: error recovery"
 # Lines are counted from the first one that was typed for this turn.
 assert_eq "undefined name doesn't kill REPL" "Traceback (most recent call last):
   File \"<repl>\", line 1, column 6, in <top-level>
-UndefinedIdentError: nope
+UndefinedIdentError: nope has no value yet
 99" \
     "$(run_repl 'alloc keep := 99
 emit nope
@@ -176,7 +180,7 @@ assert_eq "an error in a proc leaves the proc" "Traceback (most recent call last
 ZeroDivisionError: integer division or modulo by zero
 Traceback (most recent call last):
   File \"<repl>\", line 1, column 6, in <top-level>
-UndefinedIdentError: held" \
+UndefinedIdentError: held has no value yet" \
     "$(run_repl 'proc inner(held) {
     return 1 // held
 }
@@ -333,9 +337,9 @@ emit list.contains(["a/b"], path.join("a", "b"))
 quit')"
 
 # A proc that is typed later, with other arguments than it is called with.
-assert_eq "a call of a proc that comes later" "UndefinedIdentError: notyet
+assert_eq "a call of a proc that comes later" "UndefinedIdentError: notyet has no value yet
 [1, 10]
-TypeError: function 'notyet' expects 1 arguments, got 2
+TypeError: function 'notyet' expects 1 argument, got 2
 100" \
     "$(run_repl 'proc now(x) { return notyet(x) }
 now(1)
@@ -458,6 +462,37 @@ assert_contains "and one that has been gone through" "ValueError: this generator
 alloc g := one()
 [*g]
 for x in g { x }
+quit')"
+
+section "REPL: arguments with names"
+
+# What calls a proc by names can come many lines after the proc.
+assert_eq "names for procs and classes of earlier turns" "[1, 2, 5]
+[2, 1, 4]
+[1, 2, 5]
+8
+[2, 1, 1]
+1
+[1, 5]" \
+    "$(run_repl 'proc f(a, b := 1, c := a * 2) { return [a, b == 1 ? 2 : b, c] }
+f(1, c: 5)
+f(c: 4, b: 1, a: 2)[0:1] + [1, 4]
+alloc g := f
+g(1, c: 5)
+class P { proc init(x, y := 2) { self.x := x self.y := y } proc sum(plus := 0, times := 1) { return (self.x + self.y) * times + plus } }
+P(1, y: 3).sum(times: 2)
+proc h(a, b := 1, c := a * 2) { return [c, b, a] }
+[f, h][1](1, c: 2)
+proc f(q) { return q }
+f(q: 1)
+proc g2(q, b := 1) { return [q, b] }
+1 |> g2(b: 5)
+quit')"
+assert_contains "one that the new proc does not have" "'f' has no parameter 'a'" \
+    "$(run_repl 'proc f(a) { return a }
+f(a: 1)
+proc f(q) { return q }
+f(a: 1)
 quit')"
 
 section "REPL: at a terminal"

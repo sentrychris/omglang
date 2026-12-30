@@ -32,7 +32,10 @@
 #   - Booleans (`true`, `false`), multiline arrays with trailing commas, and inline tables
 #
 # Dates and times are not supported. They raise `ValueError`, as invalid TOML
-# does, with line information.
+# does, with line information. So does a text that is not in UTF-8, and one with
+# more than 128 tables and arrays inside each other.
+
+import "json/objects.omg" as objects
 
 alloc _MAX_DEPTH := 128
 alloc _MAX_INT64 := 0x7fffffffffffffff
@@ -41,6 +44,44 @@ alloc _HEX_UPPER := string_bytes("0123456789ABCDEF")
 proc _toml_err(line, msg) {
     raise("ValueError", f"toml.parse (line {line}): {msg}")
     return none
+}
+
+# What is wrong in an error, when it may be long: a file that is no TOML at all can have
+# everything in one word.
+proc _short(text) {
+    return length(text) > 40 ? text[:40] + "..." : text
+}
+
+# How many bytes the character has that begins at `pos` with a byte from 0x80 on. When it is
+# no UTF-8: how many belong to what is wrong, below zero.
+proc _size(raw, n, pos) {
+    alloc b := raw[pos]
+    if b < 0xC2 or b > 0xF4 { return -1 }
+    alloc more := b < 0xE0 ? 1 : b < 0xF0 ? 2 : 3
+    alloc least := b == 0xE0 ? 0xA0 : b == 0xF0 ? 0x90 : 0x80
+    alloc most := b == 0xED ? 0x9F : b == 0xF4 ? 0x8F : 0xBF
+    for i in 1..=more {
+        if pos + i >= n or raw[pos + i] < least or raw[pos + i] > most { return -i }
+        least := 0x80
+        most := 0xBF
+    }
+    return more + 1
+}
+
+proc _check_utf8(raw, n) {
+    alloc line := 1
+    alloc pos := 0
+    loop pos < n {
+        alloc b := raw[pos]
+        if b < 0x80 {
+            if b == 10 { line += 1 }
+            pos += 1
+            continue
+        }
+        alloc size := _size(raw, n, pos)
+        if size < 0 { _toml_err(line, f"byte 0x{hex(b)} is not UTF-8") }
+        pos += size
+    }
 }
 
 proc _is_bare_key_byte(b) {
@@ -219,7 +260,7 @@ proc _parse_escape(raw, n, pos, buf, line) {
         _append_utf8(buf, cp8)
         pos += 8
     } else {
-        _toml_err(line, f"invalid escape sequence '\\{chr(esc)}'")
+        _toml_err(line, f"invalid escape sequence '\\{bytes_to_string(raw[pos - 1:pos - 1 + (esc < 0x80 ? 1 : _size(raw, n, pos - 1))])}'")
     }
     return pos
 }
@@ -432,6 +473,8 @@ proc _parse_ml_literal_string(raw, n, st) {
     return ""
 }
 
+alloc _OTHER_LETTERS := "a key with more than the letters A to Z and a to z, digits, - and _ belongs in quotes"
+
 proc _parse_simple_key(raw, n, st) {
     alloc pos := st[0]
     alloc line := st[1]
@@ -459,8 +502,13 @@ proc _parse_simple_key(raw, n, st) {
         st[0] := pos
         return bytes_to_string(raw[start:pos])
     }
+    if b >= 0x80 { _toml_err(line, _OTHER_LETTERS) }
     _toml_err(line, f"invalid key starting with byte 0x{hex(b)}")
     return ""
+}
+
+proc _too_deep(line) {
+    _toml_err(line, f"more than {_MAX_DEPTH} tables and arrays inside each other")
 }
 
 proc _parse_dotted_key(raw, n, st) {
@@ -472,6 +520,7 @@ proc _parse_dotted_key(raw, n, st) {
             st[0] += 1
             _skip_ws(raw, n, st)
             append(parts, _parse_simple_key(raw, n, st))
+            if length(parts) > _MAX_DEPTH { _too_deep(st[1]) }
         } else {
             break
         }
@@ -573,9 +622,9 @@ proc _parse_number_or_bool(raw, n, st) {
         i := 1
     }
     if tok == "inf" or tok == "+inf" or tok == "-inf" or tok == "nan" or tok == "+nan" or tok == "-nan" { return float(tok) }
-    if _is_date(tok_raw) { _toml_err(line, f"dates and times are not supported: '{tok}' (write it as a string)") }
+    if _is_date(tok_raw) { _toml_err(line, f"dates and times are not supported: '{_short(tok)}' (write it as a string)") }
     if i >= tlen {
-        _toml_err(line, f"invalid literal '{tok}'")
+        _toml_err(line, f"invalid literal '{_short(tok)}'")
     }
 
     alloc clean := to_bytes([])
@@ -588,7 +637,7 @@ proc _parse_number_or_bool(raw, n, st) {
         append(clean, 48)
         i += 1
         if i < tlen and (_is_digit(tok_raw[i]) or tok_raw[i] == 95) {
-            _toml_err(line, f"leading zero not allowed in number '{tok}'")
+            _toml_err(line, f"leading zero not allowed in number '{_short(tok)}'")
         }
     } elif _is_digit(tok_raw[i]) {
         alloc prev_under := false
@@ -600,7 +649,7 @@ proc _parse_number_or_bool(raw, n, st) {
                 i += 1
             } elif b == 95 {
                 if prev_under or i + 1 >= tlen or not _is_digit(tok_raw[i + 1]) {
-                    _toml_err(line, f"invalid '_' placement in number '{tok}'")
+                    _toml_err(line, f"invalid '_' placement in number '{_short(tok)}'")
                 }
                 prev_under := true
                 i += 1
@@ -609,7 +658,7 @@ proc _parse_number_or_bool(raw, n, st) {
             }
         }
     } else {
-        _toml_err(line, f"invalid literal '{tok}'")
+        _toml_err(line, f"invalid literal '{_short(tok)}'")
     }
 
     alloc is_float := false
@@ -620,7 +669,7 @@ proc _parse_number_or_bool(raw, n, st) {
         append(clean, 46)
         i += 1
         if i >= tlen or not _is_digit(tok_raw[i]) {
-            _toml_err(line, f"expected digit after '.' in float '{tok}'")
+            _toml_err(line, f"expected digit after '.' in float '{_short(tok)}'")
         }
         alloc prev_under := false
         loop i < tlen {
@@ -631,7 +680,7 @@ proc _parse_number_or_bool(raw, n, st) {
                 i += 1
             } elif b == 95 {
                 if prev_under or i + 1 >= tlen or not _is_digit(tok_raw[i + 1]) {
-                    _toml_err(line, f"invalid '_' placement in float '{tok}'")
+                    _toml_err(line, f"invalid '_' placement in float '{_short(tok)}'")
                 }
                 prev_under := true
                 i += 1
@@ -651,7 +700,7 @@ proc _parse_number_or_bool(raw, n, st) {
             i += 1
         }
         if i >= tlen or not _is_digit(tok_raw[i]) {
-            _toml_err(line, f"expected digit in exponent of float '{tok}'")
+            _toml_err(line, f"expected digit in exponent of float '{_short(tok)}'")
         }
         alloc prev_under := false
         loop i < tlen {
@@ -662,7 +711,7 @@ proc _parse_number_or_bool(raw, n, st) {
                 i += 1
             } elif b == 95 {
                 if prev_under or i + 1 >= tlen or not _is_digit(tok_raw[i + 1]) {
-                    _toml_err(line, f"invalid '_' placement in exponent of float '{tok}'")
+                    _toml_err(line, f"invalid '_' placement in exponent of float '{_short(tok)}'")
                 }
                 prev_under := true
                 i += 1
@@ -673,7 +722,7 @@ proc _parse_number_or_bool(raw, n, st) {
     }
 
     if i != tlen {
-        _toml_err(line, f"invalid token '{tok}'")
+        _toml_err(line, f"invalid token '{_short(tok)}'")
     }
 
     alloc num_str := bytes_to_string(clean)
@@ -681,13 +730,13 @@ proc _parse_number_or_bool(raw, n, st) {
         try {
             return float(num_str)
         } except {
-            _toml_err(line, f"invalid float literal '{tok}'")
+            _toml_err(line, f"invalid float literal '{_short(tok)}'")
         }
     }
     try {
         return int(num_str)
     } except {
-        _toml_err(line, f"integer literal '{tok}' out of 64-bit signed range")
+        _toml_err(line, f"integer literal '{_short(tok)}' out of 64-bit signed range")
     }
     return 0
 }
@@ -711,11 +760,11 @@ proc _assign_dotted_key(tbl, tbl_path, keys, val, meta, line) {
         if has_key(cur, seg) {
             alloc existing := cur[seg]
             if type_of(existing) != 6 {
-                _toml_err(line, f"cannot use non-table key '{seg}' as dotted table")
+                _toml_err(line, f"cannot use non-table key '{_short(seg)}' as dotted table")
             }
             alloc kind := has_key(meta, next_path) ? meta[next_path] : ""
             if kind == "inline" or kind == "explicit" {
-                _toml_err(line, f"cannot extend table '{seg}' via dotted key")
+                _toml_err(line, f"cannot extend table '{_short(seg)}' via dotted key")
             }
             cur := existing
             cur_path := next_path
@@ -731,7 +780,7 @@ proc _assign_dotted_key(tbl, tbl_path, keys, val, meta, line) {
 
     alloc leaf := keys[klen - 1]
     if has_key(cur, leaf) {
-        _toml_err(line, f"duplicate key '{leaf}'")
+        _toml_err(line, f"duplicate key '{_short(leaf)}'")
     }
     cur[leaf] := val
     alloc leaf_path := _path_join(cur_path, leaf)
@@ -745,9 +794,7 @@ proc _assign_dotted_key(tbl, tbl_path, keys, val, meta, line) {
 }
 
 proc _parse_array(raw, n, st, meta, depth) {
-    if depth >= _MAX_DEPTH {
-        _toml_err(st[1], "maximum nesting depth exceeded")
-    }
+    if depth >= _MAX_DEPTH { _too_deep(st[1]) }
     alloc start_line := st[1]
     st[0] += 1
     alloc arr := []
@@ -788,9 +835,7 @@ proc _parse_array(raw, n, st, meta, depth) {
 }
 
 proc _parse_inline_table(raw, n, st, meta, depth) {
-    if depth >= _MAX_DEPTH {
-        _toml_err(st[1], "maximum nesting depth exceeded")
-    }
+    if depth >= _MAX_DEPTH { _too_deep(st[1]) }
     alloc start_line := st[1]
     st[0] += 1
     _skip_ws(raw, n, st)
@@ -818,7 +863,7 @@ proc _parse_inline_table(raw, n, st, meta, depth) {
         }
         st[0] += 1
         _skip_ws(raw, n, st)
-        alloc val := _parse_value(raw, n, st, meta, depth + 1)
+        alloc val := _parse_value(raw, n, st, meta, depth + length(keys))
         _assign_dotted_key(obj, base_path, keys, val, meta, st[1])
         _skip_ws(raw, n, st)
         if st[0] >= n {
@@ -882,7 +927,7 @@ proc _open_table(root, keys, is_aot, meta, line) {
             alloc kind := has_key(meta, next_path) ? meta[next_path] : ""
             if type_of(existing) == 6 {
                 if kind == "inline" {
-                    _toml_err(line, f"cannot define subtable under inline table '{seg}'")
+                    _toml_err(line, f"cannot define subtable under inline table '{_short(seg)}'")
                 }
                 cur := existing
                 cur_path := next_path
@@ -891,7 +936,7 @@ proc _open_table(root, keys, is_aot, meta, line) {
                 cur := existing[last_idx]
                 cur_path := _path_aot_elem(next_path, last_idx)
             } else {
-                _toml_err(line, f"cannot traverse non-table key '{seg}'")
+                _toml_err(line, f"cannot traverse non-table key '{_short(seg)}'")
             }
         } else {
             alloc sub := {}
@@ -910,7 +955,7 @@ proc _open_table(root, keys, is_aot, meta, line) {
             alloc existing := cur[leaf]
             alloc kind := has_key(meta, leaf_path) ? meta[leaf_path] : ""
             if type_of(existing) != 5 or kind != "aot" {
-                _toml_err(line, f"cannot redefine '{leaf}' as array of tables")
+                _toml_err(line, f"cannot redefine '{_short(leaf)}' as array of tables")
             }
             alloc new_tbl := {}
             alloc elem_idx := length(existing)
@@ -933,7 +978,7 @@ proc _open_table(root, keys, is_aot, meta, line) {
         alloc existing := cur[leaf]
         alloc kind := has_key(meta, leaf_path) ? meta[leaf_path] : ""
         if type_of(existing) != 6 or kind != "implicit" {
-            _toml_err(line, f"duplicate table or key '{leaf}'")
+            _toml_err(line, f"duplicate table or key '{_short(leaf)}'")
         }
         meta[leaf_path] := "explicit"
         return [existing, leaf_path]
@@ -950,18 +995,24 @@ proc _open_table(root, keys, is_aot, meta, line) {
 #
 #     toml.parse("a = 1\n[b.c]\nd = 2.5\n")      # {a: 1, b: {c: {d: 2.5}}}
 #     toml.parse("a = \n")                       # ValueError
+#
+# U+FEFF at the beginning, which some programs put into every file, does not matter.
 proc parse(text: String): Dict {
     if type_of(text) != 4 {
         raise("ValueError", "toml.parse: expected a string")
     }
     alloc raw := string_bytes(text)
     alloc n := length(raw)
+    _check_utf8(raw, n)
+    # Some programs, on Windows above all, begin a file with U+FEFF to say that it is UTF-8.
+    alloc marked := n >= 3 and raw[0] == 0xEF and raw[1] == 0xBB and raw[2] == 0xBF
     # Parser state: [byte_pos, line_number, inline_table_uid]
-    alloc st := [0, 1, 0]
+    alloc st := [marked ? 3 : 0, 1, 0]
     alloc root := {}
     alloc meta := {}
     alloc cur_tbl := root
     alloc cur_path := ""
+    alloc cur_depth := 0
 
     loop true {
         _skip_ws_nl_comments(raw, n, st)
@@ -995,17 +1046,20 @@ proc parse(text: String): Dict {
             alloc opened := _open_table(root, keys, is_aot, meta, st[1])
             cur_tbl := opened[0]
             cur_path := opened[1]
+            cur_depth := length(keys)
             _expect_eol(raw, n, st)
         } else {
             # Key-value pair `key = value`.
             alloc keys := _parse_dotted_key(raw, n, st)
             _skip_ws(raw, n, st)
             if st[0] >= n or raw[st[0]] != 61 {
-                _toml_err(st[1], "expected '=' after key")
+                _toml_err(st[1], st[0] < n and raw[st[0]] >= 0x80 ? _OTHER_LETTERS : "expected '=' after key")
             }
             st[0] += 1
             _skip_ws(raw, n, st)
-            alloc val := _parse_value(raw, n, st, meta, 0)
+            alloc depth := cur_depth + length(keys) - 1
+            if depth > _MAX_DEPTH { _too_deep(st[1]) }
+            alloc val := _parse_value(raw, n, st, meta, depth)
             _assign_dotted_key(cur_tbl, cur_path, keys, val, meta, st[1])
             _expect_eol(raw, n, st)
         }
@@ -1050,6 +1104,17 @@ proc _escape_basic_string(s) {
             append(buf, 48)
             append(buf, _HEX_UPPER[(b >> 4) & 0x0F])
             append(buf, _HEX_UPPER[b & 0x0F])
+        } elif b >= 0x80 {
+            # what is no UTF-8 becomes U+FFFD, the character for that
+            alloc size := _size(raw, n, i)
+            if size < 0 {
+                _append_utf8(buf, 0xFFFD)
+                i -= size
+                continue
+            }
+            for k in i..i + size { append(buf, raw[k]) }
+            i += size
+            continue
         } else {
             append(buf, b)
         }
@@ -1096,11 +1161,13 @@ proc _is_array_of_tables(val) {
     return true
 }
 
+proc _too_deep_to_write() {
+    raise("ValueError", f"toml.stringify: more than {_MAX_DEPTH} dicts and lists inside each other, or one that holds itself")
+}
+
 proc _format_inline_value(val, depth) {
-    if depth > _MAX_DEPTH {
-        raise("ValueError", "toml.stringify: maximum nesting depth exceeded")
-    }
     alloc t := type_of(val)
+    if depth > _MAX_DEPTH and (t == 5 or t == 6) { _too_deep_to_write() }
     if t == 1 {
         return val ? "true" : "false"
     }
@@ -1138,16 +1205,14 @@ proc _format_inline_value(val, depth) {
         return "{ " + list_join(pairs, ", ") + " }"
     }
     if t == 0 {
-        raise("ValueError", "toml.stringify: TOML does not support none values")
+        raise("ValueError", "toml.stringify: TOML has no word for none; leave the key out")
     }
-    raise("ValueError", "toml.stringify: unsupported value type (proc)")
+    raise("ValueError", "toml.stringify: a proc has no form in TOML")
     return ""
 }
 
 proc _emit_table_body(tbl, prefix_keys, lines, depth) {
-    if depth > _MAX_DEPTH {
-        raise("ValueError", "toml.stringify: maximum nesting depth exceeded")
-    }
+    if depth > _MAX_DEPTH { _too_deep_to_write() }
     alloc scalar_keys := []
     alloc subtable_keys := []
     alloc aot_keys := []
@@ -1208,11 +1273,15 @@ proc _emit_table_body(tbl, prefix_keys, lines, depth) {
 
 # A dict as TOML, that `parse` makes the same dict of: first what is simple, then a
 # `[section]` for each dict in it and `[[name]]` for each dict of a list. TOML has no word for
-# `none`, which is a `ValueError`.
+# `none`, which is a `ValueError`. Bytes in a string that are no UTF-8 become U+FFFD.
 #
 #     toml.stringify({title: "My site", server: {port: 8080}})
 #         # "title = \"My site\"\n\n[server]\nport = 8080\n"
+#
+# An object is written as what its `to_data()` gives, as in std/json.
 proc stringify(tbl): String {
+    # (A list of tables is no level of its own in TOML, and it is counted below.)
+    tbl := objects.plain(tbl, "toml.stringify", 2 * _MAX_DEPTH + 2)
     if type_of(tbl) != 6 {
         raise("ValueError", "toml.stringify: top-level value must be a dict")
     }

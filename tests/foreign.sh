@@ -165,13 +165,13 @@ the newest of its first blocks is wrong: nothing, true
 all are: damaged: none of its first blocks is whole
 the volume is: damaged: one of its volumes
 and now: true
-[Older states of these files are in the folder .snapshots, which lists do not show.]
-[its number, by hand:1, 2026-12-24-101500, com.apple.TimeMachine.2026-12-24-101500.backup], in a list: false
+[\"Older states of these files are in the folder .snapshots, which lists do not show.\"]
+[\"its number\", \"by hand:1\", \"2026-12-24-101500\", \"com.apple.TimeMachine.2026-12-24-101500.backup\"], in a list: false
 2026-12-24-101500: true
 by hand:1: true
 each file has its number: true
 nothing else: , this is a directory, damaged: the number of a file
-[The backups of Time Machine are in the folder Time Machine.], in a list: true, 4
+[\"The backups of Time Machine are in the folder Time Machine.\"], in a list: true, 4
 damaged: What this volume keeps of earlier times cannot be read." "$("$FG_W/test" mac "$FG_W/apfs.img" 2>&1 | tr -d '\r')"
 assert_eq "what is wrong or strange on an HFS+" "as it is: nothing
 without a journal, and not ejected: This disk was not ejected on the Mac. Some files may be damaged.

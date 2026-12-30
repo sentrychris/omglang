@@ -38,7 +38,7 @@ For a gentler tour with more prose, see
 
 | Kind | Literals and notes | `type_of` |
 | ---- | ------------------ | --------- |
-| none | `none`. Also the value of a proc that ends without `return`. Prints as nothing | 0 |
+| none | `none`. Also the value of a proc that ends without `return`. Shown as `none`; no key of a dict | 0 |
 | Bool | `true`, `false` | 1 |
 | Int | `42`, `-7`, `0xff`, `0o755`, `0b1010`, `1_000_000`. Signed 64-bit. Decimal, hex (`0x`/`0X`), octal (`0o`/`0O`) and binary (`0b`/`0B`); internal `_` digit separators allowed. A literal of 2^63 or more is a SyntaxError | 2 |
 | Float | `1.5`, `1e3`, `2.5e-10`, `3.141_592`. IEEE double. Needs a digit after `.`; internal `_` digit separators allowed | 3 |
@@ -87,7 +87,7 @@ quote or `#`. An unknown format is a SyntaxError; a value that does not fit
 (`f"{"a":x}"`) a TypeError, and a negative width a ValueError.
 
 How values print with `emit`, and what text `+` and f-strings make of them:
-strings as they are and none as nothing, but inside a list, dict or object as
+strings as they are and none as `none`, but inside a list, dict or object as
 they are written in a program (`[1, "a", none, {k: "v", "two words": 2}]`, with
 `\"`, `\\`, `\n`, `\t`, `\r` and `\xNN` in the quotes). `"" + [x]` is the way to a
 quoted text, `list_join(xs, ", ")` to one without quotes. An object is its class and
@@ -126,6 +126,7 @@ proc near(a, b := 10, c := a + b) {   # default values, for the last parameters
     return [a, b, c]    # worked out by each call that leaves them out
 }
 near(1)                 # [1, 10, 11]; near(1, 2) gives [1, 2, 3]
+near(1, c: 5)           # [1, 10, 5]: arguments with names come last, in any order
 proc third(_, _, a) { return a }      # `_` for what is not used; other names only once
 
 if x < 2 {
@@ -176,7 +177,7 @@ try {
 } except err {          # err is a string "Kind: message"; newline before except ok
     emit err
 } finally {             # always runs on normal exit, except, re-raise, return, break, continue
-    emit "cleanup"
+    emit "cleanup"      # no return, break or continue leads out of here: SyntaxError
 }
 try { emit d.missing } except { }   # the name may be left out
 try { emit load(path) } except _: KeyError | IndexError {   # for these kinds only
@@ -201,10 +202,12 @@ facts x > 0             # assertion: AssertionError when false
 Rules:
 
 - At the top level of a file each name is declared once, by `alloc`,
-  `proc`, `class` or `import`. Anything else is a SyntaxError, also in the
-  two branches of an `if`. Put the `if` into the proc, or give the two
-  different names. Inside a proc, `alloc` again just rebinds, and each
-  branch can have a proc of its own.
+  `proc`, `class` or `import`. Anything else is a SyntaxError. Only `alloc`
+  may stand again in a block that is neither around the first one nor in it,
+  as in the two branches of an `if` or in the next loop: it is the same
+  variable. For a proc put the `if` into it, or give the two different
+  names. Inside a proc, `alloc` again just rebinds, and each branch can
+  have a proc of its own.
 - A proc of the top level can be called above the place where it stands, and
   its name can be used as a value there: `alloc table := {add: do_add}` may
   come before `proc do_add`. (Classes and variables are there only below
@@ -228,8 +231,9 @@ Rules:
   changed by that. A `finally` block always executes whether the `try` or
   `except` exits normally, raises an uncaught error (which is re-raised
   preserving its exact error kind), or transfers control via `return`,
-  `break`, or `continue`. A `return` or error inside `finally` overrides
-  any pending return value or error.
+  `break`, or `continue`. An error raised inside `finally` takes the
+  place of a pending return value or error; `return`, `break` and `continue` that
+  lead out of it are a SyntaxError.
 - `defer STATEMENT` or `defer { ... }` is carried out when the block that it
   stands in ends: at its end, by `return`, `break` or `continue`, or by an
   error, and only if the program got as far as the `defer`. It is `try { the
@@ -253,6 +257,11 @@ Rules:
   file, a builtin, `super.init`, or `module.name` of a file that is imported
   at the top level (decision 107). Through a value (a closure, a parameter, an item of a list)
   and for `call_builtin` it is a TypeError at run time.
+- `f(1, width: 3)` names a parameter (decision 86). The values are worked out as they stand,
+  then the default values of what is missing. It works for procs, methods, classes (names of
+  `init`), `super.m(...)`, `x |> f(b: 1)` and procs in variables. A wrong, double or missing name
+  is the same error as a wrong number of arguments. Builtins take no names, and a
+  parameter that begins with `_` has none for callers.
 - `module.name` where the module has no such name is an
   UndefinedIdentError before the program begins, too, when the file imports
   the module at its top level; for an `import` inside of a proc, when the
@@ -317,7 +326,8 @@ Bool against an Int and raises TypeError.
 - **Exponentiation (`a ** b`)**: same semantics as `pow(a, b)` — returns
   an Int when both operands are Ints and `b >= 0` (raising `ValueError`
   on 64-bit signed overflow), else a Float (`2 ** -1` is `0.5`,
-  `9.0 ** 0.5` is `3.0`). Right-associative (`2 ** 3 ** 2` is `512`).
+  `9.0 ** 0.5` is `3.0`). `0 ** -1` is a ZeroDivisionError, `(-8) ** 0.5`
+  a ValueError. Right-associative (`2 ** 3 ** 2` is `512`).
 - **Ranges (`a..b` / `a..=b`)**: `a..b` is half-open `[a, b)` and
   `a..=b` is closed `[a, b]`. Both bounds must be Ints (`TypeError`
   otherwise); empty ranges yield `[]`; ranges cannot be chained
@@ -359,8 +369,9 @@ Bool against an Int and raises TypeError.
 - `+`: if either side is a string, both are turned into text and
   joined (`"a" + 1` is `a1`, `"x" + [1]` is `x[1]`). Two lists (or byte
   lists) are joined into a new one. Otherwise numeric.
-- `- * // %` and the bit operators coerce their operands to numbers:
-  `"5" - 2` is `3`, `true + 1` is `2`, `"a" * 3` is a TypeError.
+- `- * / // % **`, the bit operators, `+x` and `-x` want numbers, and a Bool
+  counts as 1 or 0. A string is none, whatever is in it:
+  `"5" - 2` is a TypeError (`int("5") - 2` is `3`), `true + 1` is `2`.
   `none` and lists raise TypeError in arithmetic everywhere (`none + 1`,
   `[1] + 1`), and `floor`/`ceil`/`round` reject non-numbers such as
   Bool or String with TypeError. There is no string or list repetition;
@@ -896,11 +907,12 @@ is `packages/shapes/shapes.omg`, and `"packages/shapes/round"` is
 every module, with its parameters, their types and one sentence. Each module has
 [a page](../std/README.md) with examples that the tests run. In short:
 
-- `str`, `list`, `dict`, `set`, `heap`, `math`, `random`, `regex`, `bytes`
+- `str`, `list`, `dict`, `set`, `heap`, `math`, `decimal` (exact, for money), `random`, `uuid`, `regex`, `bytes`,
+  `charset` (texts that are not UTF-8)
 - `files`, `path`, `cli`, `term` (colours, tables and questions), `process`, `test`
 - `errors` (the kind and the words of an error that a program holds)
 - `time` (dates and zones; a moment is an Int, the milliseconds of `time_ms()`)
-- `json`, `csv`, `toml`, `url`, `crypto`
+- `json`, `yaml`, `toml`, `csv`, `url`, `crypto`
 - `ui` (programs with windows), `tasks` (waiting for many things at once), `workers` (the same work on all processors), `ffi` (libraries in C)
 
 These pages are made from the comments in `std/`
@@ -1017,10 +1029,10 @@ have theirs. In the file that is run, `alloc args := ...` is what all files see.
 
 Always available, no import. Calls to them compile
 to one `BUILTIN` instruction. The authoritative list is `cc_builtins` in
-`src/compiler.omg`. A proc or class of the program with a builtin's name
+`src/compiler.omg`. What the program declares with a builtin's name
 takes its place where it is in reach (see [pitfalls.md](pitfalls.md)), so
-a program does not break when a later version brings a builtin with the
-name of one of its procs.
+a program does not break when a later version brings a builtin with a
+name that it uses.
 
 ### Text and conversion
 
@@ -1032,7 +1044,7 @@ name of one of its procs.
 | `str_find(s, sub)` / `str_find(s, sub, start)` | code-point index of first occurrence of `sub` in `s` at or after `start` (negative counts from end), or `-1`. NUL-safe |
 | `string_bytes(s)` | UTF-8 bytes of `s` as a byte list |
 | `bytes_to_string(b)` | string from a byte list or list of bytes (UTF-8 not validated) |
-| `int(x)` | Int from a Float (truncates), Bool, or a decimal string. `int("0x10")`, `int(" 12 ")` and a number that does not fit are a ValueError, `int([])` is a TypeError |
+| `int(x)` | Int from a Float (truncates), Bool, or a decimal string. `int("0x10")`, `int(" 12 ")` and a number that does not fit are a ValueError, `int([])` and `int(none)` are a TypeError |
 | `float(x)` | Float from an Int or a decimal string: an optional sign, digits with an optional `.`, an optional exponent; or `inf`, `infinity`, `nan` in any case. No blanks, no `_`, no hexadecimal. Too large gives `inf`, too small `0.0` |
 | `hex(n)` | lowercase hex, no prefix; `hex(-255)` is `-ff` |
 | `binary(n)` / `binary(n, w)` | binary digits; with `w`, the low `w` two's-complement bits, zero padded |
@@ -1048,6 +1060,8 @@ name of one of its procs.
 | `floor(x)`, `ceil(x)`, `round(x)` | Int. `round` is half to even: `round(2.5)` is 2 |
 | `sqrt(x)`, `log(x)`, `sin(x)`, `cos(x)`, `tan(x)` | Float (natural log, radians) |
 | `pow(a, b)` | Int when both are Ints and `b >= 0`, else Float |
+| `add_wrap(a, b)`, `sub_wrap(a, b)`, `mul_wrap(a, b)` | the low 64 bits of `a + b`, `a - b`, `a * b`, as a signed Int; never a ValueError. Two Ints only: a Bool or a Float is a TypeError |
+| `mul_high(a, b)` | the upper 64 bits of the product of 128 bits, with `a` and `b` read as unsigned (`-1` is 2⁶⁴ - 1). For signed numbers take `b` away once if `a < 0`, and `a` once if `b < 0`, with `sub_wrap` |
 
 ### Lists, byte lists and dicts
 
@@ -1065,6 +1079,7 @@ name of one of its procs.
 | `value_to_bytes(v)`, `value_to_bytes(v, classes)` | any value as a byte list, the same on all back ends: for a socket, a file, another program. Lists and dicts are copied. A proc, or an object of a class that is not in the list `classes`, is a TypeError; more than 1,000 lists and dicts in each other, or a cycle, a ValueError |
 | `bytes_to_value(b)`, `bytes_to_value(b, classes)` | the value again; `classes` as it was given before, in the same order. Anything else than such bytes is a ValueError, never harm |
 | `bytes_copy(src, from, dst, to, count)` | copy bytes between byte lists (may overlap, never grows `dst`, no negative indexes) |
+| `bytes_find(b, what)`, `bytes_find(b, what, from)` | index in the byte list `b` where `what` stands first at or after `from` (negative counts from the end), or `-1`. `what` is an Int 0 to 255 (else ValueError), a String (its UTF-8) or a byte list; an empty one is found at `from`. A plain list is a TypeError. Billions of bytes a second for one byte, and never more than a few steps for each byte, whatever is looked for |
 | `dict_keys(d)` | list of keys in insertion order |
 | `has_key(d, k)` | Bool; `false` if `d` is not a dict |
 | `dict_delete(d, k)` | deletes key `k` from dict `d` in place preserving insertion order; returns `true` if deleted, `false` if absent; raises FrozenWriteError on a frozen dict |
@@ -1283,6 +1298,9 @@ and raises NetError.NotFound when it has none.
 `tcp_read`, `tcp_write` and `tcp_poll` also take the pipes and the `pty`
 of `process_start` and the handles of open files; `tcp_nonblocking` and
 `tcp_close` take the pipes and the `pty`, which starts out not waiting.
+Of a file that is a pipe or a terminal (`file_open("/dev/stdin", "rb")`), `tcp_read` gives what is
+there by now, where `file_read(h, max)` waits for all `max` bytes. For files
+`tcp_read` and `tcp_write` work in JavaScript, too.
 
 `window_open(title, w, h)`, with `{sharp: true}` after it for one measured
 in the pixels of the screen, `window_scale()` of which (a Float) make one of
@@ -1353,8 +1371,7 @@ RAISE instruction. They cannot be used as values either.
 Do not write these; they do not parse or do not exist:
 
 `while` (use `loop`), `!` (use `not`), `;`, single-quoted strings,
-`null`/`nil` (use `none`), variadic parameters, arguments with names
-(`f(b: 1)`), Python-style
+`null`/`nil` (use `none`), variadic parameters, Python-style
 `lambda` or arrow functions (use `proc(x) { ... }`), methods on
 built-in strings or lists (`s.upper()`, `xs.push()` — use `std/str` /
 `std/list` or builtins), `del` statement (use `dict_delete` /

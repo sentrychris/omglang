@@ -1,0 +1,1475 @@
+;;;omg
+
+# std/yaml.omg: the settings of many other programs, and any data that people should be able to read (YAML 1.2).
+#
+#     import "std/yaml" as yaml
+#
+#     alloc text := "name: shop\nports: [80, 443]\nmail:\n  - ada@example.com   # first\n  - bo@example.com\n"
+#     alloc settings := yaml.parse(text)
+#     settings.ports                             # [80, 443]
+#     settings.mail[1]                           # "bo@example.com"
+#     yaml.stringify({name: "shop", ports: [80, 443]})
+#         # "name: shop\nports:\n  - 80\n  - 443\n"
+#
+# Such a file looks like this:
+#
+# ```yaml
+# name: shop
+# replicas: 3
+# image: "shop:1.10"       # what stands behind # is for people
+# ports: [80, 443]
+# env:
+#   - name: MODE
+#     value: production
+# start: |
+#   cd /app
+#   ./shop --serve
+# ```
+#
+# ## What a word means
+#
+# A value without quotes is a Bool if it is `true` or `false`, `none` if it is `null`, `~` or nothing at all, and a number
+# if it is one: `3`, `-1.5`, `1e3`, `0x1f`, `0o17`, `.inf`. **Everything else is a String**, `yes`, `no`, `on`, `12:30`, `2026-12-29`
+# and `1.2.3` too. What stands in quotes is always a String.
+#
+#     yaml.parse("[no, 1.10, \"1.10\", 12:30, true]")    # ["no", 1.1, "1.10", "12:30", true]
+#
+# Older readers, those of version 1.1, take `no` for `false`, `12:30` for 750 and `0755` for an octal number. Here `0755` is
+# 755, as version 1.2 says; `0o755` is octal. `stringify` puts all of these into quotes, so that everybody reads the same.
+#
+# Keys are texts, as they stand in the file: `80: web` has the key `"80"`. A key that is there twice is an error, and so is a list
+# or a dict as a key.
+#
+# ## Parts with names
+#
+# `&name` gives a part of the text a name, and `*name` puts a copy of it somewhere else. `<<: *name` takes over the keys of a
+# dict that are not there:
+#
+#     alloc both := yaml.parse("small: &s {cpu: 1, disk: 10}\nlarge: {<<: *s, cpu: 8}\n")
+#     both.large                                 # {cpu: 8, disk: 10}
+#
+# What is wrong is a ValueError which says where: `yaml.parse (line 3, column 7): ...`.
+
+import "bytes.omg" as bytes
+import "dict.omg" as dict
+import "json/objects.omg" as objects
+
+alloc _MOST_LEVELS := 128
+alloc _CORE := "tag:yaml.org,2002:"
+
+# --- Reading ---------------------------------------------------------------------------------
+
+# The value in a text. An empty text is `none`. If there are several documents, which a line `---` divides, that is a ValueError:
+# `parse_all` reads those.
+#
+#     yaml.parse("a: 1\nb:\n- x\n- y z\n")       # {a: 1, b: ["x", "y z"]}
+#     yaml.parse("a: 1\na: 2\n")                 # ValueError
+#
+# The options:
+#
+# - `tags`: what to do with a value that has a tag of its own, such as `!Ref queue`. The proc gets the tag and the value, a
+#   text, a list or a dict, and gives what stands there instead. Without it a tag that YAML does not know is a ValueError.
+# - `most`: how many values names may bring in (`*name`). Usually it is 100,000, and 10 more for each byte of the text.
+#   A text of a few lines could otherwise stand for a billion.
+# - `numbers`: a proc that makes a number of a text, such as `decimal.of`, for amounts that have to stay exact. It is
+#   called for each number with a point or an exponent, and for each whole one that does not fit into an Int. All others are Ints.
+#
+#     yaml.parse("queue: !Ref jobs", {tags: proc(tag, value) { return tag + " " + value }})    # {queue: "!Ref jobs"}
+proc parse(text: String, options: Dict := {}) {
+    alloc r := _Reader(text, options)
+    alloc all := r.documents(true)
+    return length(all) == 0 ? none : all[0]
+}
+
+# A list with the value of each document in a text. A line `---` stands between them. The options are those of `parse`.
+#
+#     yaml.parse_all("a: 1\n---\nb: 2\n")        # [{a: 1}, {b: 2}]
+proc parse_all(text: String, options: Dict := {}): List { return _Reader(text, options).documents(false) }
+
+proc _is_blank(c: Int): Bool { return c == 32 or c == 10 or c == 9 or c == 0 }
+# One of , [ ] { }
+proc _is_flow(c: Int): Bool { return c == 44 or c == 91 or c == 93 or c == 123 or c == 125 }
+proc _is_digit(c: Int): Bool { return c >= 48 and c <= 57 }
+# Can it stand in a tag as it is? Letters, digits and what addresses are made of (RFC 3986).
+proc _is_of_a_tag(c: Int): Bool {
+    if c >= 97 and c <= 122 or c >= 63 and c <= 90 or _is_digit(c) { return true }
+    return c == 45 or c == 46 or c == 47 or c == 58 or c == 59 or c == 61 or c == 95 or c == 126 or c == 35 or c == 36 or c >= 38 and c <= 43
+}
+proc _hex(c: Int): Int {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    return -1
+}
+
+# The text as bytes, with \n at the end of each line, also of the last one, and four zeros behind it, so that nobody has to ask if there
+# is a next byte.
+proc _lines(text: String): Bytes {
+    alloc b := string_bytes(text)
+    if bytes_find(b, 13) >= 0 {
+        alloc out := to_bytes([])
+        alloc last := 0
+        for c in b {
+            if c == 13 { append(out, 10) } elif c != 10 or last != 13 { append(out, c) }
+            last := c
+        }
+        b := out
+    }
+    if length(b) > 0 and b[-1] != 10 { append(b, 10) }
+    for _ in 0..4 { append(b, 0) }
+    return b
+}
+
+# What stands in front of a value: &name and !tag.
+class _Marks {
+    alloc name: String := ""
+    alloc tag: String := ""
+    alloc at: Int := 0
+}
+
+# What is wrong in an error, when it may be long.
+proc _short(text): String {
+    alloc s := "" + text
+    return length(s) > 40 ? s[:40] + "..." : s
+}
+
+class _Reader {
+    alloc b: Bytes
+    alloc end: Int := 0
+    alloc pos: Int := 0
+    # Where the line begins, how many spaces are in front of its first word, and if a tab stands there or behind the last indicator.
+    alloc start: Int := 0
+    alloc column: Int := 0
+    alloc tabbed: Bool := false
+    # At the end of the document: pos is at a marker, or at the end of the text.
+    alloc done: Bool := false
+    # The last line of the text has no end.
+    alloc open_end: Bool := false
+    # How many lists and dicts are open, and one more.
+    alloc level: Int := 0
+    alloc prefixes: Dict := {}
+    alloc named: Dict := {}
+    # The last [ or { that is not closed.
+    alloc open: Int := 0
+    alloc made: Int := 0
+    alloc brought: Int := 0
+    alloc most: Int := 0
+    alloc tags: Proc | Dict | None := none
+    alloc numbers: Proc | Dict | None := none
+    # What the last piece was that was read: "plain", "quoted", "other", where it began, its text, and if it goes over the end of a line.
+    alloc kind: String := ""
+    alloc began: Int := 0
+    alloc words: String := ""
+    alloc long: Bool := false
+
+    proc init(text: String, options: Dict) {
+        alloc o := dict.options(options, {tags: none, most: none, numbers: none}, "yaml.parse")
+        self.b := _lines(text)
+        self.end := length(self.b) - 4
+        self.open_end := length(text) > 0 and text[-1] != "\n" and text[-1] != "\r"
+        self.tags := o.tags
+        self.numbers := o.numbers
+        self.most := o.most == none ? 100000 + 10 * self.end : o.most
+        self.look()
+    }
+
+    # Only text in UTF-8 without control characters is YAML.
+    proc look() {
+        alloc b: Bytes := self.b
+        alloc p := 0
+        loop p < self.end {
+            alloc c := b[p]
+            if c >= 32 and c < 127 or c == 10 or c == 9 { p += 1 }
+            elif c < 128 { self.fail(p, f"a control character can only stand in quotes, as \"{_escaped(c)}\"") }
+            else {
+                alloc size := _size(b, p, self.end)
+                if size < 0 { self.fail(p, f"the byte 0x{c:02x} is no UTF-8 here") }
+                p += size
+            }
+        }
+    }
+
+    proc fail(at: Int, what: String) {
+        alloc line := 1
+        alloc from := 0
+        alloc next := bytes_find(self.b, 10)
+        loop next >= 0 and next < at {
+            line += 1
+            from := next + 1
+            next := bytes_find(self.b, 10, from)
+        }
+        raise("ValueError", f"yaml.parse (line {line}, column {length(bytes_to_string(self.b[from:at])) + 1}): {what}")
+    }
+
+    # --- Documents ---
+
+    proc documents(only_one: Bool): List {
+        alloc out := []
+        alloc b: Bytes := self.b
+        if self.end >= 3 and b[0] == 239 and b[1] == 187 and b[2] == 191 { self.pos := 3 }
+        self.start := self.pos
+        # Can the next document have directives? At the beginning, and behind a line "...".
+        alloc before := true
+        alloc given := false
+        loop true {
+            self.settle()
+            if self.pos >= self.end {
+                if given { self.fail(self.end, "a document has to follow behind %, with a line ---") }
+                return out
+            }
+            if self.done and b[self.pos] == 46 {
+                if given { self.fail(self.pos, "a line --- has to follow behind %") }
+                self.pos += 3
+                self.blanks()
+                if not self.at_end() { self.fail(self.pos, "nothing can stand behind ...") }
+                self.skip_line()
+                before := true
+                continue
+            }
+            if before and not self.done and self.column == 0 and b[self.pos] == 37 {
+                if not given { self.prefixes := {} }
+                self.directive(given)
+                given := true
+                continue
+            }
+            if not before and not self.done { self.fail(self.pos, "a line --- has to stand between two documents") }
+            if only_one and length(out) == 1 { self.fail(self.pos, "a second document begins here: yaml.parse_all reads several") }
+            if not given { self.prefixes := {} }
+            self.named := {}
+            alloc marked := self.done
+            if marked {
+                self.pos += 3
+                self.done := false
+                self.tabbed := false
+            } elif given {
+                self.fail(self.pos, "a line --- has to follow behind %")
+            }
+            append(out, self.node(0, -1, not marked))
+            if not self.done { self.fail(self.pos, "this belongs to nothing: is the indentation right?") }
+            before := false
+            given := false
+            if self.pos >= self.end { return out }
+        }
+    }
+
+    proc directive(second: Bool) {
+        alloc b: Bytes := self.b
+        alloc at := self.pos
+        alloc words := []
+        loop true {
+            self.blanks()
+            if self.at_end() { break }
+            alloc from := self.pos
+            loop not _is_blank(b[self.pos]) { self.pos += 1 }
+            append(words, bytes_to_string(b[from:self.pos]))
+        }
+        self.skip_line()
+        if words[0] == "%YAML" {
+            if length(words) != 2 or length(words[1]) != 3 or words[1][:2] != "1." { self.fail(at, "this has to be %YAML 1.2") }
+            if has_key(self.prefixes, "%YAML") { self.fail(at, "%YAML is there twice") }
+            self.prefixes["%YAML"] := words[1]
+        } elif words[0] == "%TAG" {
+            if length(words) != 3 { self.fail(at, "this has to be %TAG !name! prefix") }
+            if has_key(self.prefixes, words[1]) { self.fail(at, "there is a %TAG for this already") }
+            self.prefixes[words[1]] := words[2]
+        }
+    }
+
+    # --- Places ---
+
+    # Over spaces and tabs.
+    proc blanks() {
+        alloc b: Bytes := self.b
+        alloc p := self.pos
+        loop b[p] == 32 or b[p] == 9 {
+            if b[p] == 9 { self.tabbed := true }
+            p += 1
+        }
+        self.pos := p
+    }
+
+    # Is there nothing more in this line, or only a comment?
+    proc at_end(): Bool {
+        alloc c := self.b[self.pos]
+        if c == 10 or c == 0 { return true }
+        if c != 35 { return false }
+        if self.pos == self.start { return true }
+        alloc before := self.b[self.pos - 1]
+        return before == 32 or before == 9
+    }
+
+    proc is_marker(p: Int): Bool {
+        alloc b: Bytes := self.b
+        alloc c := b[p]
+        return (c == 45 or c == 46) and b[p + 1] == c and b[p + 2] == c and _is_blank(b[p + 3])
+    }
+
+    # To the beginning of the next line.
+    proc skip_line() {
+        alloc next := bytes_find(self.b, 10, self.pos)
+        self.pos := next < 0 or next >= self.end ? self.end : next + 1
+        self.start := self.pos
+    }
+
+    # From the beginning of a line to the first word there or further down, or to the end of the document.
+    proc settle() {
+        alloc b: Bytes := self.b
+        alloc p := self.pos
+        self.done := false
+        loop p < self.end {
+            alloc from := p
+            loop b[p] == 32 { p += 1 }
+            alloc spaces := p - from
+            alloc tab := b[p] == 9
+            if tab { loop b[p] == 32 or b[p] == 9 { p += 1 } }
+            if b[p] != 10 and b[p] != 35 {
+                self.start := from
+                self.column := spaces
+                self.tabbed := tab
+                self.pos := p
+                self.done := spaces == 0 and not tab and self.is_marker(p)
+                return none
+            }
+            p := bytes_find(b, 10, p) + 1
+        }
+        self.start := self.end
+        self.pos := self.end
+        self.column := -1
+        self.done := true
+    }
+
+    # Behind a value: to the next line that has something.
+    proc finish() {
+        self.blanks()
+        if not self.at_end() {
+            if self.b[self.pos] == 58 { self.fail(self.pos, "a key cannot stand here: a text with ': ' in it has to be in quotes, and a dict begins on a line of its own") }
+            if self.b[self.pos] == 35 { self.fail(self.pos, "a space has to stand in front of a comment") }
+            self.fail(self.pos, "nothing can stand behind the value")
+        }
+        self.skip_line()
+        self.settle()
+    }
+
+    # --- Values with their indentation ---
+
+    # The value that begins at pos or further down, in lines with `least` spaces or more, or none. A list may also begin with
+    # `list_at` spaces, those of the key that it belongs to. A list or a dict begins on this line only if `here` is true.
+    proc node(least: Int, list_at: Int, here: Bool) {
+        self.level += 1
+        if self.level > _MOST_LEVELS + 1 { self.fail(self.pos, f"more than {_MOST_LEVELS} levels") }
+        alloc made := self.made
+        alloc outer: _Marks? := none
+        alloc value := none
+        loop true {
+            self.blanks()
+            if self.at_end() {
+                self.skip_line()
+                self.settle()
+                if self.done or self.column < least and not (self.column == list_at and self.b[self.pos] == 45 and _is_blank(self.b[self.pos + 1])) {
+                    value := self.scalar("plain", "", outer)
+                    break
+                }
+                here := true
+            }
+            alloc at := self.pos
+            alloc tab := self.tabbed
+            alloc inner: _Marks? := none
+            if self.b[at] == 38 or self.b[at] == 33 {
+                inner := self.marks(false)
+                if self.at_end() {
+                    outer := self.joined(outer, inner)
+                    continue
+                }
+            }
+            value := self.value(at, least, here, tab, outer, inner)
+            break
+        }
+        self.level -= 1
+        if outer != none and outer.name != "" { self.named[outer.name] := [value, self.made - made] }
+        return value
+    }
+
+    # The value at pos. `inner` stands on its line, so if it is a key, they belong to that.
+    proc value(at: Int, least: Int, here: Bool, tab: Bool, outer: _Marks?, inner: _Marks?) {
+        alloc b: Bytes := self.b
+        alloc c := b[self.pos]
+        alloc column := at - self.start
+        if (c == 45 or c == 63 or c == 58) and _is_blank(b[self.pos + 1]) {
+            if tab { self.fail(at, "a tab cannot stand in front of this: use spaces") }
+            if not here { self.fail(self.pos, c == 45 ? "a list begins on a line of its own" : "a dict begins on a line of its own") }
+            if c == 45 {
+                if inner != none { self.fail(at, "& and ! have to stand on the line above a list") }
+                return self.collection(self.list(column), outer)
+            }
+            if inner != none and c == 63 { self.fail(at, "& and ! have to stand on the line above") }
+            return self.collection(self.dict(column, c == 58 ? self.key_of("plain", "", inner, at) : none, false), outer)
+        }
+        if c == 124 or c == 62 {
+            alloc text := self.block(least)
+            return self.scalar("quoted", text, self.joined(outer, inner))
+        }
+        alloc made := self.made
+        alloc line := self.start
+        alloc found := self.piece(least, false)
+        alloc kind := self.kind
+        alloc words := self.words
+        alloc long := self.long
+        self.blanks()
+        if b[self.pos] == 58 and _is_blank(b[self.pos + 1]) {
+            if long {
+                if kind != "plain" { self.fail(at, "a key has to stand on one line") }
+                alloc begin := self.start
+                loop _is_blank(b[begin]) { begin += 1 }
+                self.fail(begin, "this goes on with the text of the line above, because of the spaces in front of it, and that cannot have ': ' in it")
+            }
+            if not here { self.fail(self.pos, "a key cannot stand here: a text with ': ' in it has to be in quotes, and a dict begins on a line of its own") }
+            if tab { self.fail(at, "a tab cannot stand in front of a key: use spaces") }
+            if self.pos - at > 1024 { self.fail(at, "a key can have 1,024 bytes") }
+            return self.collection(self.dict(column, self.key_of(kind, kind == "plain" or kind == "quoted" ? words : found, inner, at), kind == "plain" and words == "<<"), outer)
+        }
+        self.finish()
+        alloc marks := self.joined(outer, inner)
+        alloc out := kind == "other" ? self.collection(found, marks) : (kind == "alias" ? self.alias(found, marks, at) : self.scalar(kind, words, marks))
+        if inner != none and inner.name != "" { self.named[inner.name] := [out, self.made - made] }
+        return out
+    }
+
+    proc list(column: Int): List {
+        alloc out := []
+        loop true {
+            if self.tabbed { self.fail(self.pos, "a tab cannot stand in front of this: use spaces") }
+            self.pos += 1
+            self.tabbed := false
+            append(out, self.node(column + 1, -1, true))
+            if self.done or self.column < column { return out }
+            if self.column > column { self.fail(self.pos, f"this has more spaces in front of it than the list, which has {column}") }
+            if self.b[self.pos] != 45 or not _is_blank(self.b[self.pos + 1]) { return out }
+        }
+    }
+
+    # `first` is the first key if it has been read already; then pos is at the ':' behind it.
+    proc dict(column: Int, first: String?, first_takes: Bool): Dict {
+        alloc b: Bytes := self.b
+        alloc out := {}
+        alloc taken := {}
+        loop true {
+            alloc key := first
+            alloc takes := first_takes
+            alloc at := self.pos
+            alloc value := none
+            if key == none and b[at] == 63 and _is_blank(b[at + 1]) {
+                if self.tabbed { self.fail(at, "a tab cannot stand in front of this: use spaces") }
+                self.pos += 1
+                self.tabbed := false
+                self.kind := ""
+                alloc found := self.node(column + 1, column, true)
+                key := self.key_of(self.kind == "plain" or self.kind == "quoted" ? "quoted" : "other", self.kind == "plain" or self.kind == "quoted" ? self.words : found, none, at)
+                takes := false
+                if not self.done and self.column == column and b[self.pos] == 58 and _is_blank(b[self.pos + 1]) {
+                    if self.tabbed { self.fail(self.pos, "a tab cannot stand in front of this: use spaces") }
+                    self.pos += 1
+                    self.tabbed := false
+                    value := self.node(column + 1, column, true)
+                }
+            } else {
+                if key == none {
+                    if self.tabbed { self.fail(at, "a tab cannot stand in front of a key: use spaces") }
+                    alloc marks: _Marks? := none
+                    if b[at] == 38 or b[at] == 33 { marks := self.marks(false) }
+                    if b[self.pos] == 58 and _is_blank(b[self.pos + 1]) {
+                        key := self.key_of("plain", "", marks, at)
+                        takes := false
+                    } else {
+                        if b[self.pos] == 124 or b[self.pos] == 62 or b[self.pos] == 45 and _is_blank(b[self.pos + 1]) { self.fail(self.pos, "a key and a ':' have to stand here") }
+                        alloc found := self.piece(column + 1, false)
+                        takes := self.kind == "plain" and self.words == "<<"
+                        key := self.key_of(self.kind, self.kind == "plain" or self.kind == "quoted" ? self.words : found, marks, at)
+                        self.blanks()
+                        if b[self.pos] != 58 or not _is_blank(b[self.pos + 1]) { self.fail(self.long ? at : self.pos, "a ':' has to stand behind the key, and a space behind that") }
+                        if self.long { self.fail(at, "a key has to stand on one line") }
+                        if self.pos - at > 1024 { self.fail(at, "a key can have 1,024 bytes") }
+                    }
+                }
+                self.pos += 1
+                self.tabbed := false
+                value := self.node(column + 1, column, false)
+            }
+            self.store(out, taken, key, value, takes, at)
+            first := none
+            if self.done or self.column < column { return out }
+            if self.column > column { self.fail(self.pos, f"this has more spaces in front of it than the keys above, which have {column}") }
+        }
+    }
+
+    proc store(out: Dict, taken: Dict, key: String, value, takes: Bool, at: Int) {
+        if takes {
+            for one in type_of(value) == 5 ? value : [value] {
+                if type_of(one) != 6 { self.fail(at, "<< takes a dict, or a list of dicts") }
+                for k, v in one {
+                    if not has_key(out, k) {
+                        out[k] := v
+                        taken[k] := true
+                    }
+                }
+            }
+            return none
+        }
+        if has_key(out, key) and not has_key(taken, key) { self.fail(at, f"the key '{_short(key)}' is there twice") }
+        dict_delete(taken, key)
+        out[key] := value
+    }
+
+    # --- Pieces ---
+
+    # &name and !tag, as many as stand here, and the blanks behind them. In [ ] and { } they may go over several lines.
+    proc marks(flow: Bool): _Marks {
+        alloc b: Bytes := self.b
+        alloc out := _Marks()
+        out.at := self.pos
+        loop b[self.pos] == 38 or b[self.pos] == 33 {
+            alloc at := self.pos
+            if b[at] == 38 {
+                if out.name != "" { self.fail(at, "a value can have one name with &") }
+                self.pos += 1
+                out.name := self.name()
+                # Until the value is complete, *name is an error.
+                self.named[out.name] := none
+            } else {
+                if out.tag != "" { self.fail(at, "a value can have one tag with !") }
+                out.tag := self.tag()
+            }
+            if not _is_blank(b[self.pos]) and not (flow and _is_flow(b[self.pos])) { self.fail(self.pos, "a space has to stand behind & and ! with their names") }
+            self.blanks()
+            if flow { return out }
+        }
+        return out
+    }
+
+    proc name(): String {
+        alloc b: Bytes := self.b
+        alloc p := self.pos
+        loop not _is_blank(b[p]) and not _is_flow(b[p]) { p += 1 }
+        if p == self.pos { self.fail(p, "a name is missing here") }
+        alloc out := bytes_to_string(b[self.pos:p])
+        self.pos := p
+        return out
+    }
+
+    proc tag(): String {
+        alloc b: Bytes := self.b
+        alloc at := self.pos
+        alloc p := at + 1
+        if b[p] == 60 {
+            loop b[p] != 62 {
+                if _is_blank(b[p]) { self.fail(p, "a '>' is missing") }
+                p += 1
+            }
+            self.pos := p + 1
+            alloc whole := bytes_to_string(b[at + 2:p])
+            if whole == "" or whole == "!" { self.fail(at, "this is no tag") }
+            return _short_tag(whole)
+        }
+        loop not _is_blank(b[p]) and not _is_flow(b[p]) and b[p] != 33 { p += 1 }
+        alloc handle := "!"
+        if b[p] == 33 {
+            handle := bytes_to_string(b[at:p + 1])
+            p += 1
+        } else {
+            p := at + 1
+        }
+        alloc rest := to_bytes([])
+        loop not _is_blank(b[p]) and not _is_flow(b[p]) {
+            if b[p] == 33 { self.fail(p, "a '!' in a tag has to be written as %21") }
+            if b[p] == 37 {
+                if _hex(b[p + 1]) < 0 or _hex(b[p + 2]) < 0 { self.fail(p, "two digits have to stand behind %") }
+                append(rest, _hex(b[p + 1]) * 16 + _hex(b[p + 2]))
+                p += 2
+            } else {
+                if not _is_of_a_tag(b[p]) { self.fail(p, f"'{chr(b[p])}' cannot stand in a tag") }
+                append(rest, b[p])
+            }
+            p += 1
+        }
+        self.pos := p
+        alloc word := bytes_to_string(rest)
+        if word == "" and handle != "!" { self.fail(at, "this is no tag") }
+        if has_key(self.prefixes, handle) and word != "" { return _short_tag(self.prefixes[handle] + word) }
+        if handle == "!" or handle == "!!" { return handle + word }
+        self.fail(at, f"nothing says what {_short(handle)} is: a line %TAG {_short(handle)} ... has to stand above ---")
+    }
+
+    # Those of two lines together.
+    proc joined(a: _Marks?, b: _Marks?): _Marks? {
+        if a == none { return b }
+        if b == none { return a }
+        if a.name != "" and b.name != "" { self.fail(b.at, "a value can have one name with &") }
+        if a.tag != "" and b.tag != "" { self.fail(b.at, "a value can have one tag with !") }
+        if a.name == "" { a.name := b.name }
+        if a.tag == "" { a.tag := b.tag }
+        return a
+    }
+
+    # The next text, name with *, or [ ] or { }. It gives the value of the last two, and sets kind, words and long.
+    proc piece(least: Int, flow: Bool) {
+        alloc c := self.b[self.pos]
+        alloc line := self.start
+        self.long := false
+        self.began := self.pos
+        if c == 34 or c == 39 {
+            self.words := self.quoted(c, least)
+            self.kind := "quoted"
+            self.long := self.start != line
+            return none
+        }
+        if c == 91 or c == 123 {
+            self.level += 1
+            if self.level > _MOST_LEVELS + 1 { self.fail(self.pos, f"more than {_MOST_LEVELS} levels") }
+            alloc open := self.open
+            self.open := self.pos
+            alloc out := c == 91 ? self.flow_list(least) : self.flow_dict(least)
+            self.open := open
+            self.level -= 1
+            self.kind := "other"
+            self.long := self.start != line
+            return out
+        }
+        if c == 42 {
+            self.pos += 1
+            alloc name := self.name()
+            self.kind := "alias"
+            return name
+        }
+        self.words := self.plain(least, flow)
+        self.kind := "plain"
+        self.long := self.start != line
+        return none
+    }
+
+    # A copy of what has this name.
+    proc alias(name: String, marks: _Marks?, at: Int) {
+        if marks != none { self.fail(at, "& and ! cannot stand in front of *") }
+        if not has_key(self.named, name) { self.fail(at, f"nothing has the name &{_short(name)}") }
+        alloc found := self.named[name]
+        if found == none { self.fail(at, f"*{_short(name)} stands inside of &{_short(name)}") }
+        self.made += found[1]
+        self.brought += found[1]
+        if self.brought > self.most { self.fail(at, f"names with * bring in more than {self.most:,} values: the option 'most' allows more") }
+        return _copy(found[0])
+    }
+
+    # What a key says, as a text.
+    proc key_of(kind: String, found, marks: _Marks?, at: Int): String {
+        alloc out := found
+        if kind == "alias" { out := self.alias(found, marks, at) }
+        if type_of(out) == 5 or type_of(out) == 6 { self.fail(at, "a list or a dict cannot be a key") }
+        out := out == none ? "" : "" + out
+        if marks != none {
+            if marks.tag != "" and marks.tag not in ["!", "!!str", "!!int", "!!float", "!!bool", "!!null"] { self.fail(at, f"a key cannot have the tag {_short(marks.tag)}") }
+            if marks.name != "" { self.named[marks.name] := [out, 1] }
+        }
+        return out
+    }
+
+    # A text without quotes. In a line that goes on it needs `least` spaces.
+    proc plain(least: Int, flow: Bool): String {
+        alloc b: Bytes := self.b
+        alloc c := b[self.pos]
+        if _is_flow(c) or c == 35 or c == 37 or c == 64 or c == 96 or c == 124 or c == 62 {
+            self.fail(self.pos, f"a text that begins with '{chr(c)}' has to be in quotes")
+        }
+        if (c == 45 or c == 63 or c == 58) and (_is_blank(b[self.pos + 1]) or flow and _is_flow(b[self.pos + 1])) {
+            self.fail(self.pos, f"'{chr(c)}' alone cannot stand here: as a text it has to be in quotes")
+        }
+        alloc from := self.pos
+        alloc p := _plain_line(b, from, flow)
+        alloc out := bytes_to_string(b[from:_without_blanks(b, from, p)])
+        alloc parts := none
+        loop b[p] == 10 {
+            # Does the next line that is not empty belong to it?
+            alloc ends := 0
+            alloc line := p + 1
+            alloc q := line
+            loop line < self.end {
+                q := line
+                loop b[q] == 32 { q += 1 }
+                if b[q] != 9 and b[q] != 10 { break }
+                alloc spaces := q - line
+                loop b[q] == 32 or b[q] == 9 { q += 1 }
+                if b[q] != 10 {
+                    if spaces < least { q := line }
+                    break
+                }
+                ends += 1
+                line := q + 1
+            }
+            if line >= self.end or q - line < least or b[q] == 35 or q == line and self.is_marker(q) { break }
+            alloc to := _plain_line(b, q, flow)
+            if to == q { break }
+            if parts == none { parts := [out] }
+            append(parts, ends == 0 ? " " : list_join(list_repeat("\n", ends), ""))
+            append(parts, bytes_to_string(b[q:_without_blanks(b, q, to)]))
+            self.start := line
+            p := to
+        }
+        self.pos := p
+        return parts == none ? out : list_join(parts, "")
+    }
+
+    # A text in quotes, over several lines or not.
+    proc quoted(quote: Int, least: Int): String {
+        alloc b: Bytes := self.b
+        alloc at := self.pos
+        alloc p := at + 1
+        alloc from := p
+        alloc parts := []
+        loop true {
+            alloc c := b[p]
+            if c == quote {
+                if quote == 39 and b[p + 1] == 39 {
+                    append(parts, bytes_to_string(b[from:p + 1]))
+                    p += 2
+                    from := p
+                    continue
+                }
+                append(parts, bytes_to_string(b[from:p]))
+                self.pos := p + 1
+                return length(parts) == 1 ? parts[0] : list_join(parts, "")
+            }
+            if c == 10 {
+                append(parts, bytes_to_string(b[from:_without_blanks(b, from, p)]))
+                alloc [ends, next] := self.fold(p, least, at)
+                append(parts, ends == 0 ? " " : list_join(list_repeat("\n", ends), ""))
+                p := next
+                from := p
+                continue
+            }
+            if c == 92 and quote == 34 {
+                append(parts, bytes_to_string(b[from:p]))
+                if b[p + 1] == 10 {
+                    alloc [ends, next] := self.fold(p + 1, least, at)
+                    append(parts, list_join(list_repeat("\n", ends), ""))
+                    p := next
+                } else {
+                    alloc [letter, next] := self.escape(p)
+                    append(parts, letter)
+                    p := next
+                }
+                from := p
+                continue
+            }
+            if c == 0 { self.fail(at, "these quotes are not closed") }
+            p += 1
+        }
+    }
+
+    # From the end of a line in a text with quotes to the first letter of the next: how many empty lines are between, and where that is.
+    proc fold(p: Int, least: Int, at: Int): [Int] {
+        alloc b: Bytes := self.b
+        alloc ends := 0
+        loop true {
+            alloc line := p + 1
+            if line >= self.end { self.fail(at, "these quotes are not closed") }
+            if self.is_marker(line) { self.fail(at, "these quotes are not closed before the end of the document") }
+            alloc q := line
+            loop b[q] == 32 { q += 1 }
+            alloc spaces := q - line
+            loop b[q] == 32 or b[q] == 9 { q += 1 }
+            if b[q] != 10 {
+                if spaces < least { self.fail(q, f"a text that goes on needs {least} spaces in front of it") }
+                self.start := line
+                return [ends, q]
+            }
+            ends += 1
+            p := q
+        }
+    }
+
+    proc escape(p: Int): List {
+        alloc b: Bytes := self.b
+        alloc c := b[p + 1]
+        alloc digits := c == 120 ? 2 : (c == 117 ? 4 : (c == 85 ? 8 : 0))
+        if digits == 0 {
+            alloc i := str_find("0abtnvfre \"/\\N_LP\t", c < 128 ? chr(c) : "?")
+            if i < 0 { self.fail(p, "there is no such escape: a backslash is written as \\\\, or the text in single quotes") }
+            return ["\0\x07\x08\t\n\x0b\x0c\r\x1b \"/\\\u0085\u00a0\u2028\u2029\t"[i], p + 2]
+        }
+        alloc n := self.digits(p, digits)
+        p += 2 + digits
+        if n >= 0xd800 and n < 0xdc00 and b[p] == 92 and b[p + 1] == 117 {
+            # JSON writes large letters as two.
+            alloc low := self.digits(p, 4)
+            if low >= 0xdc00 and low < 0xe000 { return [chr(0x10000 + ((n - 0xd800) << 10) + low - 0xdc00), p + 6] }
+        }
+        if n > 0x10ffff or n >= 0xd800 and n < 0xe000 { self.fail(p - 2 - digits, "there is no letter with this number") }
+        return [chr(n), p]
+    }
+    proc digits(p: Int, many: Int): Int {
+        alloc n := 0
+        for i in p + 2..p + 2 + many {
+            if i >= self.end or _hex(self.b[i]) < 0 { self.fail(p, f"{many} digits have to stand here, 0 to 9 and a to f") }
+            n := n * 16 + _hex(self.b[i])
+        }
+        return n
+    }
+
+    # The lines behind | or >.
+    proc block(least: Int): String {
+        alloc b: Bytes := self.b
+        alloc folded := b[self.pos] == 62
+        self.pos += 1
+        alloc end := 0
+        alloc indent := 0
+        loop b[self.pos] == 43 or b[self.pos] == 45 or _is_digit(b[self.pos]) {
+            alloc c := b[self.pos]
+            if c == 43 or c == 45 {
+                if end != 0 { self.fail(self.pos, "+ or - can stand here once") }
+                end := c
+            } else {
+                if indent != 0 or c == 48 { self.fail(self.pos, "one digit from 1 to 9 can stand here") }
+                indent := c - 48
+            }
+            self.pos += 1
+        }
+        self.blanks()
+        if not self.at_end() { self.fail(self.pos, "the text has to begin on the next line") }
+        self.skip_line()
+        alloc p := self.pos
+        if indent > 0 {
+            indent += least > 0 ? least - 1 : 0
+        } else {
+            # As many as the first line has that is not empty. Those above it cannot have more.
+            alloc most := 0
+            alloc most_at := 0
+            loop p < self.end {
+                alloc q := p
+                loop b[q] == 32 { q += 1 }
+                if b[q] != 10 {
+                    indent := q - p
+                    break
+                }
+                if q - p > most {
+                    most := q - p
+                    most_at := p
+                }
+                p := q + 1
+            }
+            if p >= self.end or indent < least or indent == 0 and self.is_marker(p) {
+                indent := most > least ? most : least
+            } elif most > indent {
+                self.fail(most_at, "an empty line at the beginning has more spaces than the text")
+            }
+            p := self.pos
+        }
+        alloc parts := []
+        alloc ends := 0
+        alloc before_far := false
+        alloc any := false
+        loop p < self.end {
+            alloc q := p
+            loop b[q] == 32 and q - p < indent { q += 1 }
+            if b[q] == 10 {
+                # The last line of the text may have no end. Then it counts if it has something in it.
+                if not any or q + 1 < self.end or not self.open_end { ends += 1 }
+                p := q + 1
+                continue
+            }
+            if q - p < indent or indent == 0 and self.is_marker(p) {
+                if b[q] == 9 {
+                    loop b[q] == 9 or b[q] == 32 { q += 1 }
+                    if b[q] == 10 { self.fail(p, "spaces have to stand here and no tab") }
+                }
+                break
+            }
+            alloc to := bytes_find(b, 10, q)
+            # Lines with more spaces keep their ends when the others are joined.
+            alloc far := b[q] == 32 or b[q] == 9
+            if not any { append(parts, list_join(list_repeat("\n", ends), "")) }
+            elif folded and not far and not before_far { append(parts, ends == 0 ? " " : list_join(list_repeat("\n", ends), "")) }
+            else { append(parts, list_join(list_repeat("\n", ends + 1), "")) }
+            append(parts, bytes_to_string(b[q:to]))
+            any := true
+            ends := 0
+            before_far := far
+            p := to + 1
+        }
+        if end == 43 { append(parts, list_join(list_repeat("\n", any ? ends + 1 : ends), "")) }
+        elif end == 0 and any { append(parts, "\n") }
+        self.pos := p
+        self.start := p
+        self.settle()
+        return list_join(parts, "")
+    }
+
+    # --- [ ] and { } ---
+
+    # Over blanks, ends of lines and comments.
+    proc between(least: Int) {
+        alloc b: Bytes := self.b
+        loop true {
+            self.blanks()
+            if not self.at_end() { return none }
+            self.skip_line()
+            alloc p := self.pos
+            if p >= self.end { self.fail(self.open, f"the '{chr(b[self.open])}' here is not closed") }
+            if self.is_marker(p) { self.fail(self.open, f"the '{chr(b[self.open])}' here is not closed before the end of the document") }
+            loop b[p] == 32 { p += 1 }
+            alloc spaces := p - self.pos
+            loop b[p] == 32 or b[p] == 9 { p += 1 }
+            if spaces < least and b[p] != 10 and b[p] != 35 and not ((b[p] == 93 or b[p] == 125) and spaces >= least - 1) {
+                self.fail(p, f"what stands between [ ] or {{ }} needs {least} spaces in front of it")
+            }
+            self.pos := p
+        }
+    }
+
+    # The next value between [ ] or { }, with what stands in front of it. It sets kind and words, as piece does.
+    proc flow_value(least: Int, as_key: Bool) {
+        alloc b: Bytes := self.b
+        alloc made := self.made
+        alloc at := self.pos
+        alloc marks: _Marks? := none
+        loop b[self.pos] == 38 or b[self.pos] == 33 {
+            marks := self.joined(marks, self.marks(true))
+            self.between(least)
+        }
+        alloc c := b[self.pos]
+        alloc out := none
+        if c == 44 or c == 93 or c == 125 or c == 58 and (_is_blank(b[self.pos + 1]) or _is_flow(b[self.pos + 1])) {
+            self.kind := "plain"
+            self.words := ""
+        } else {
+            out := self.piece(least, true)
+        }
+        alloc kind := self.kind
+        if as_key and kind != "other" {
+            if kind != "alias" { return self.key_of(kind, self.words, marks, at) }
+            return self.key_of(kind, out, marks, at)
+        }
+        if kind == "other" { out := self.collection(out, marks) }
+        elif kind == "alias" { out := self.alias(out, marks, at) }
+        else { out := self.scalar(kind, self.words, marks) }
+        if marks != none and marks.name != "" { self.named[marks.name] := [out, self.made - made] }
+        return out
+    }
+
+    proc flow_list(least: Int): List {
+        alloc b: Bytes := self.b
+        alloc out := []
+        self.pos += 1
+        self.between(least)
+        loop b[self.pos] != 93 {
+            if b[self.pos] == 44 { self.fail(self.pos, "a value is missing in front of this ','") }
+            alloc at := self.pos
+            alloc line := self.start
+            if b[at] == 63 and _is_blank(b[at + 1]) {
+                alloc one := {}
+                self.pair(one, {}, least)
+                append(out, one)
+                self.made += 1
+            } else {
+                alloc made := self.made
+                alloc value := self.flow_value(least, false)
+                alloc kind := self.kind
+                alloc words := self.words
+                self.between(least)
+                if b[self.pos] == 58 and (kind != "plain" or _is_blank(b[self.pos + 1]) or _is_flow(b[self.pos + 1])) {
+                    # [a: 1] is a list with a dict in it.
+                    if self.start != line { self.fail(at, "a key in [ ] has to stand on one line with its ':'") }
+                    if self.pos - at > 1024 { self.fail(at, "a key can have 1,024 bytes") }
+                    alloc key := self.key_of("quoted", kind == "plain" or kind == "quoted" ? words : value, none, at)
+                    alloc one := {}
+                    self.pos += 1
+                    self.between(least)
+                    self.store(one, {}, key, self.flow_value(least, false), kind == "plain" and words == "<<", at)
+                    value := one
+                    self.made += 1
+                }
+                append(out, value)
+            }
+            self.between(least)
+            if b[self.pos] == 44 {
+                self.pos += 1
+                self.between(least)
+            } elif b[self.pos] != 93 {
+                self.fail(self.pos, "a ',' or a ']' has to stand here")
+            }
+        }
+        self.pos += 1
+        return out
+    }
+
+    proc flow_dict(least: Int): Dict {
+        alloc b: Bytes := self.b
+        alloc out := {}
+        alloc taken := {}
+        self.pos += 1
+        self.between(least)
+        loop b[self.pos] != 125 {
+            if b[self.pos] == 44 { self.fail(self.pos, "a key is missing in front of this ','") }
+            self.pair(out, taken, least)
+            self.between(least)
+            if b[self.pos] == 44 {
+                self.pos += 1
+                self.between(least)
+            } elif b[self.pos] != 125 {
+                self.fail(self.pos, "a ',' or a '}' has to stand here")
+            }
+        }
+        self.pos += 1
+        return out
+    }
+
+    # One key and its value.
+    proc pair(out: Dict, taken: Dict, least: Int) {
+        alloc b: Bytes := self.b
+        alloc at := self.pos
+        if b[at] == 63 and _is_blank(b[at + 1]) {
+            self.pos += 1
+            self.between(least)
+        }
+        alloc key := self.flow_value(least, true)
+        alloc kind := self.kind
+        alloc takes := kind == "plain" and self.words == "<<"
+        if kind == "other" { self.fail(at, "a list or a dict cannot be a key") }
+        self.between(least)
+        alloc value := none
+        if b[self.pos] == 58 and (kind != "plain" or _is_blank(b[self.pos + 1]) or _is_flow(b[self.pos + 1])) {
+            self.pos += 1
+            self.between(least)
+            value := self.flow_value(least, false)
+        }
+        self.store(out, taken, key, value, takes, at)
+    }
+
+    # --- What it means ---
+
+    proc scalar(kind: String, words: String, marks: _Marks?) {
+        self.made += 1
+        self.kind := kind
+        self.words := words
+        alloc tag := marks == none ? "" : marks.tag
+        if tag == "" { return kind == "plain" ? self.meaning(words) : words }
+        if tag == "!" or tag == "!!str" { return words }
+        if tag == "!!null" or tag == "!!bool" or tag == "!!int" or tag == "!!float" {
+            alloc out := self.meaning(words)
+            alloc found := type_of(out)
+            if tag == "!!float" and found == 2 { return float(out) }
+            if found != (tag == "!!null" ? 0 : (tag == "!!bool" ? 1 : (tag == "!!int" ? 2 : 3))) { self.fail(marks.at, f"'{_short(words)}' does not fit {_short(tag)}") }
+            return out
+        }
+        if tag == "!!binary" { return self.binary(words, marks.at) }
+        return self.own(tag, words, marks.at)
+    }
+
+    proc collection(value: List | Dict, marks: _Marks?) {
+        self.made += 1
+        self.kind := "other"
+        if marks == none or marks.tag == "" or marks.tag == "!" or marks.tag == (type_of(value) == 5 ? "!!seq" : "!!map") { return value }
+        return self.own(marks.tag, value, marks.at)
+    }
+
+    proc own(tag: String, value, at: Int) {
+        if self.tags == none or tag in ["!!seq", "!!map", "!!str", "!!int", "!!float", "!!bool", "!!null", "!!binary"] {
+            self.fail(at, self.tags == none ? f"the tag {_short(tag)} means nothing here: the option 'tags' can give it a meaning" : f"this value cannot have the tag {_short(tag)}")
+        }
+        alloc own := self.tags
+        return own(tag, value)
+    }
+
+    proc binary(words: String, at: Int): Bytes {
+        try { return to_bytes(bytes.base64_decode(words)) } except _: ValueError { }
+        self.fail(at, "this is not Base64")
+    }
+
+    # What a text without quotes means.
+    proc meaning(s: String) {
+        if s == "" { return none }
+        alloc c := ascii(s[0])
+        if _is_digit(c) or c == 45 or c == 43 or c == 46 { return self.number(s) }
+        if c == 126 or c == 110 or c == 78 { return s in ["~", "null", "Null", "NULL"] ? none : s }
+        if c == 116 or c == 84 { return s in ["true", "True", "TRUE"] ? true : s }
+        if c == 102 or c == 70 { return s in ["false", "False", "FALSE"] ? false : s }
+        return s
+    }
+
+    proc exact(s: String) {
+        alloc numbers := self.numbers
+        return numbers(s)
+    }
+
+    proc number(s: String) {
+        alloc b := string_bytes(s)
+        alloc many := length(b)
+        if many > 2 and b[0] == 48 and (b[1] == 120 or b[1] == 111) {
+            alloc bits := b[1] == 120 ? 4 : 3
+            alloc n := 0
+            for i in 2..many {
+                alloc digit := _hex(b[i])
+                if digit < 0 or digit >= 1 << bits { return s }
+                if n >> 63 - bits != 0 { self.fail(self.began, f"{_short(s)} does not fit into an Int, which has 64 bits") }
+                n := n << bits | digit
+            }
+            return n
+        }
+        alloc i := b[0] == 43 or b[0] == 45 ? 1 : 0
+        if i == many { return s }
+        alloc from := i
+        loop i < many and _is_digit(b[i]) { i += 1 }
+        alloc digits := i - from
+        if i == many {
+            try { return int(b[0] == 43 ? s[1:] : s) } except _: ValueError { }
+            if self.numbers != none { return self.exact(s) }
+            self.fail(self.began, f"{_short(s)} does not fit into an Int, which has 64 bits: as a text it has to be in quotes")
+        }
+        if b[i] == 46 {
+            i += 1
+            alloc rest := s[i:]
+            if digits == 0 and rest in ["inf", "Inf", "INF"] { return float(b[0] == 45 ? "-inf" : "inf") }
+            if digits == 0 and from == 0 and rest in ["nan", "NaN", "NAN"] { return float("nan") }
+            loop i < many and _is_digit(b[i]) {
+                i += 1
+                digits += 1
+            }
+        }
+        if digits == 0 { return s }
+        if i < many {
+            if b[i] != 101 and b[i] != 69 { return s }
+            i += 1
+            if i < many and (b[i] == 43 or b[i] == 45) { i += 1 }
+            if i == many { return s }
+            loop i < many {
+                if not _is_digit(b[i]) { return s }
+                i += 1
+            }
+        }
+        if self.numbers != none { return self.exact(s) }
+        alloc out := float(s)
+        if out - out != 0.0 { self.fail(self.began, f"{_short(s)} is too large for a Float") }
+        return out
+    }
+}
+
+# Where a text without quotes ends in its line.
+proc _plain_line(b: Bytes, from: Int, flow: Bool): Int {
+    alloc p := from
+    loop true {
+        alloc c := b[p]
+        if c == 10 { return p }
+        if c == 58 {
+            if _is_blank(b[p + 1]) or flow and _is_flow(b[p + 1]) { return p }
+        } elif c == 35 {
+            if p > from and (b[p - 1] == 32 or b[p - 1] == 9) { return p }
+        } elif flow and _is_flow(c) {
+            return p
+        }
+        p += 1
+    }
+}
+
+proc _without_blanks(b: Bytes, from: Int, to: Int): Int {
+    loop to > from and (b[to - 1] == 32 or b[to - 1] == 9) { to -= 1 }
+    return to
+}
+
+proc _short_tag(whole: String): String {
+    alloc many := length(_CORE)
+    return whole[:many] == _CORE ? "!!" + whole[many:] : whole
+}
+
+proc _copy(value) {
+    alloc kind := type_of(value)
+    if kind == 5 { return [_copy(x) for x in value] }
+    if kind == 6 { return {k: _copy(v) for k, v in value} }
+    return value
+}
+
+# --- Writing ---------------------------------------------------------------------------------
+
+# The text for a value: a line for each key and each item, in their order, with two spaces for each level.
+#
+#     yaml.stringify({name: "shop", ports: [80, 443]})
+#         # "name: shop\nports:\n  - 80\n  - 443\n"
+#     yaml.stringify({country: "no", at: "12:30", start: "cd /app\n./shop\n"})
+#         # "country: \"no\"\nat: \"12:30\"\nstart: |\n  cd /app\n  ./shop\n"
+#
+# `parse` gives the same value back, and so do other readers, those of version 1.1 too: a String that one of them would take
+# for something else stands in quotes. A byte list is a list of numbers, as in std/json.
+#
+# An object is written as what its `to_data()` gives, a Decimal as its text; without that proc it is a TypeError, as a proc is. More than 128 levels are a ValueError, and so is a list or a dict that is inside of
+# itself.
+proc stringify(value): String {
+    alloc w := _Writer()
+    w.value(value, "\n", 0)
+    return list_join(w.parts, "")
+}
+
+# The text for several documents, each behind a line `---`.
+#
+#     yaml.stringify_all([{a: 1}, [2]])          # "---\na: 1\n---\n- 2\n"
+proc stringify_all(values: List): String {
+    alloc w := _Writer()
+    for value in values {
+        append(w.parts, "---\n")
+        w.value(value, "\n", 0)
+    }
+    return list_join(w.parts, "")
+}
+
+# How many keys a writer remembers, with the way they are written.
+alloc _MOST_KEYS := 256
+
+class _Writer {
+    proc init() {
+        self.parts := []
+        self.keys := {}
+    }
+
+    # `line` is the end of a line and the spaces of this level. The writer stands where the value begins: behind "- " or at the
+    # beginning of a line, or, if `behind`, behind a key.
+    proc value(value, line: String, level: Int, behind: Bool := false) {
+        if level > _MOST_LEVELS { raise("ValueError", f"yaml.stringify: more than {_MOST_LEVELS} levels, or something that is inside of itself") }
+        alloc parts := self.parts
+        alloc kind := type_of(value)
+        if kind == 6 {
+            if has_key(value, "__class__") and objects.is_object(value) { return self.value(objects.data_of(value, "yaml.stringify"), line, level + 1, behind) }
+            if length(value) == 0 {
+                append(parts, behind ? " {}\n" : "{}\n")
+                return none
+            }
+            alloc begin := behind ? line : ""
+            alloc inner := line + "  "
+            alloc keys := self.keys
+            for k, v in value {
+                if begin != "" { append(parts, begin) }
+                begin := line[1:]
+                append(parts, keys[k] ?? self.key(k, line))
+                self.value(v, inner, level + 1, true)
+            }
+        } elif kind == 5 {
+            if length(value) == 0 {
+                append(parts, behind ? " []\n" : "[]\n")
+                return none
+            }
+            alloc begin := behind ? line + "- " : "- "
+            alloc inner := line + "  "
+            for v in value {
+                append(parts, begin)
+                begin := line[1:] + "- "
+                self.value(v, inner, level + 1)
+            }
+        } else {
+            if behind { append(parts, " ") }
+            alloc alone := line == "\n"
+            append(parts, kind == 4 ? self.text(value, alone ? "\n  " : line, alone) : self.word(value, kind))
+            append(parts, "\n")
+        }
+        return none
+    }
+
+    proc word(value, kind: Int): String {
+        if kind == 2 { return "" + value }
+        if kind == 1 { return value ? "true" : "false" }
+        if kind == 0 { return "null" }
+        if kind != 3 { raise("TypeError", "yaml.stringify: there is no way to write a proc") }
+        if value != value { return ".nan" }
+        if value - value != 0.0 { return value > 0.0 ? ".inf" : "-.inf" }
+        alloc out := "" + value
+        # Readers of version 1.1 want a point in front of the exponent.
+        alloc e := str_find(out, "e")
+        return e < 0 or str_find(out, ".") >= 0 ? out : out[:e] + ".0" + out[e:]
+    }
+
+    # A key and its colon. More than 1,024 characters cannot stand in front of a colon: such a key has a line with ? of its own.
+    proc key(k: String, line: String): String {
+        alloc b := string_bytes(k)
+        alloc text := _reads_the_same(k, b) ? k : _quoted(k, b)
+        if length(b) > 1000 { return "? " + text + line + ":" }
+        text += ":"
+        if length(self.keys) < _MOST_KEYS { self.keys[k] := text }
+        return text
+    }
+
+    proc text(s: String, line: String, alone: Bool): String {
+        alloc b := string_bytes(s)
+        if _reads_the_same(s, b) { return s }
+        if bytes_find(b, 10) < 0 or not _fits_a_block(b) { return _quoted(s, b) }
+        # Behind | the text begins with its first line that is not empty. If there are blanks in front of that, a digit says how many are not of the text.
+        alloc first := 0
+        loop b[first] == 10 { first += 1 }
+        alloc blank := b[first] == 32 or b[first] == 9
+        # Not where the text is the whole document: readers do not agree there what the 2 counts from.
+        if blank and alone { return _quoted(s, b) }
+        alloc head := blank ? "|2" : "|"
+        # - has no end of line at the end, + more than one.
+        alloc many := length(b)
+        if b[-1] != 10 { head += "-" }
+        else {
+            if b[-2] == 10 { head += "+" }
+            many -= 1
+        }
+        alloc out := [head]
+        alloc from := 0
+        loop from <= many {
+            alloc to := bytes_find(b, 10, from)
+            if to < 0 or to > many { to := many }
+            append(out, to == from ? "\n" : line)
+            if to > from { append(out, bytes_to_string(b[from:to])) }
+            from := to + 1
+        }
+        return list_join(out, "")
+    }
+}
+
+# What a reader of version 1.1 or 1.2 takes for something else than a text.
+alloc _WORDS := ["null", "true", "false", "yes", "no", "on", "off", "y", "n", "~", "=", "<<", ".inf", "-.inf", "+.inf", ".nan"]
+
+# Does everybody read the text the same when it stands there without quotes?
+proc _reads_the_same(s: String, b: Bytes): Bool {
+    alloc many := length(b)
+    if many == 0 { return false }
+    alloc c := b[0]
+    alloc last := b[-1]
+    if last == 32 or last == 58 { return false }
+    # One reader takes e3 for a number.
+    if c >= 48 and c <= 57 or c == 43 or c == 45 or c == 46 or c | 32 == 101 {
+        if c == 45 and (many == 1 or b[1] == 32) { return false }
+        if many >= 3 and c != 43 and b[1] == c and b[2] == c { return false }
+        if _like_a_number(b) { return false }
+    } elif c < 65 {
+        # Of these only $ ( ) / ; < = can begin a text.
+        if c != 36 and c != 40 and c != 41 and c != 47 and c != 59 and c != 60 and c != 61 { return false }
+    } elif c == 91 or c == 93 or c == 96 or c == 123 or c == 124 or c == 125 {
+        return false
+    }
+    if many <= 5 and _small(b) in _WORDS { return false }
+    alloc before := 0
+    alloc plain := true
+    for x in b {
+        if x < 32 or x == 127 or x == 35 and before == 32 or x == 32 and before == 58 { return false }
+        if x > 127 { plain := false }
+        before := x
+    }
+    return plain or _all_seen(b, false)
+}
+
+proc _small(b: Bytes): String {
+    alloc out := to_bytes([])
+    for c in b { append(out, c >= 65 and c <= 90 ? c + 32 : c) }
+    return bytes_to_string(out)
+}
+
+# Has it only what can be in a number, a date or a time?
+proc _like_a_number(b: Bytes): Bool {
+    alloc digits := 0
+    alloc letters := 0
+    for c in b {
+        if _is_digit(c) { digits += 1 }
+        elif c >= 65 {
+            # _ divides digits; a to f, o, x, t and z can be in one
+            if c == 95 { continue }
+            alloc small := c | 32
+            if small > 102 and small != 111 and small != 120 and small != 116 and small != 122 { return false }
+            letters += 1
+        } elif c != 43 and c != 45 and c != 46 and c != 58 and c != 32 and c != 44 {
+            return false
+        }
+    }
+    return digits > 0 or letters == 0
+}
+
+# In quotes everything can stand, on one line.
+proc _quoted(s: String, b: Bytes): String {
+    alloc many := length(b)
+    alloc out := ["\""]
+    alloc from := 0
+    alloc p := 0
+    loop p < many {
+        alloc c := b[p]
+        if c >= 32 and c != 34 and c != 92 and c < 127 {
+            p += 1
+            continue
+        }
+        alloc size := c < 128 ? 1 : _size(b, p, many)
+        if size > 1 and not _is_unseen(b, p) {
+            p += size
+            continue
+        }
+        if p > from { append(out, bytes_to_string(b[from:p])) }
+        append(out, size < 0 ? "\u{fffd}" : _escaped(ascii(bytes_to_string(b[p:p + size]))))
+        p += size < 0 ? 0 - size : size
+        from := p
+    }
+    append(out, from == 0 ? s : bytes_to_string(b[from:]))
+    append(out, "\"")
+    return list_join(out, "")
+}
+
+proc _escaped(code: Int): String {
+    if code == 10 { return "\\n" }
+    if code == 9 { return "\\t" }
+    if code == 13 { return "\\r" }
+    if code == 34 { return "\\\"" }
+    if code == 92 { return "\\\\" }
+    return code < 256 ? f"\\x{code:02x}" : f"\\u{code:04x}"
+}
+
+# Can it stand behind |? Not if there is a line with nothing but blanks: nobody sees those, and readers do not agree about them.
+proc _fits_a_block(b: Bytes): Bool {
+    alloc blanks := false
+    alloc others := false
+    alloc any := false
+    for c in b {
+        if c == 10 {
+            if blanks and not others { return false }
+            blanks := false
+            others := false
+        } elif c == 32 or c == 9 {
+            blanks := true
+        } else {
+            others := true
+            any := true
+        }
+    }
+    return any and (others or not blanks) and _all_seen(b, true)
+}
+
+# Does every character show, and end a line for nobody? With `lines` ends of lines and tabs may be there too.
+proc _all_seen(b: Bytes, lines: Bool): Bool {
+    alloc many := length(b)
+    alloc p := 0
+    loop p < many {
+        alloc c := b[p]
+        if c < 32 and not (lines and (c == 10 or c == 9)) or c == 127 { return false }
+        if c < 128 {
+            p += 1
+            continue
+        }
+        alloc size := _size(b, p, many)
+        if size < 0 or _is_unseen(b, p) { return false }
+        p += size
+    }
+    return true
+}
+
+# Is what begins at `p` a control character, a blank that is no space, an end of a line (U+2028) or the mark U+FEFF?
+proc _is_unseen(b: Bytes, p: Int): Bool {
+    alloc c := b[p]
+    if c == 0xc2 { return b[p + 1] <= 0xa0 }
+    if c == 0xe2 { return b[p + 1] == 0x80 and (b[p + 2] == 0xa8 or b[p + 2] == 0xa9) }
+    return c == 0xef and (b[p + 1] == 0xbb and b[p + 2] == 0xbf or b[p + 1] == 0xbf and b[p + 2] >= 0xbe)
+}
+
+# How many bytes the character has that begins at `p` with a byte from 0x80 on. When it is no UTF-8: how many are wrong, below zero.
+proc _size(b: Bytes, p: Int, end: Int): Int {
+    alloc c := b[p]
+    if c < 0xc2 or c > 0xf4 { return -1 }
+    alloc more := c < 0xe0 ? 1 : (c < 0xf0 ? 2 : 3)
+    alloc least := c == 0xe0 ? 0xa0 : (c == 0xf0 ? 0x90 : 0x80)
+    alloc most := c == 0xed ? 0x9f : (c == 0xf4 ? 0x8f : 0xbf)
+    for i in 1..=more {
+        if p + i >= end or b[p + i] < least or b[p + i] > most { return 0 - i }
+        least := 0x80
+        most := 0xbf
+    }
+    return more + 1
+}

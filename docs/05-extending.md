@@ -21,7 +21,7 @@ a missed one fails the tests.
 | What an opcode does      | `vm.omg` (`step_inner`), `native-x64.omg` (`mg_body`, and `pp_depths` for its effect on the stack), `native-c.omg` (`emit_c_for_instr`), `native-js.omg` (`push_value` or `write_instruction`, and `STACK_EFFECTS` in `backend.omg`) |
 | A builtin's name         | the `cc_builtins` list in `compiler.omg` |
 | A builtin's behaviour    | `runtime/x64/builtins.omg` (a `bi_` proc and a line in `rt_bi_init`); `omg_rt.h` (the function, `omg_call_builtin`) with `emit_builtin` in `native-c.omg`; `omg_rt.js` with `JS_BUILTINS` in `native-js.omg` |
-| What editors say about a builtin | `tools/lsp/words.omg` (its hover text and argument counts) and the builtin name list in `vscode/syntaxes/omg.tmLanguage.json`; `tests/run.sh lsp` fails until both match `cc_builtins` |
+| What `omg --doc` and editors say about a builtin | `src/words.omg` (its text and argument counts) and the builtin name list in `vscode/syntaxes/omg.tmLanguage.json`; `tests/run.sh lsp` fails until both match `cc_builtins` |
 
 Two things are *not* duplicated and need changing in one place only:
 how names resolve in generated code (`backend.omg`, shared by the back
@@ -183,7 +183,7 @@ Then give it a place in the conformance corpus: a line in one of the
 programs under `tests/conformance/` (or a new `NAME.omg` with its
 `NAME.expected`). From then on every way of running OMG is held to it.
 
-Last, the editors: add an entry to `tools/lsp/words.omg` (the text shown
+Last, the editors: add an entry to `src/words.omg` (the text shown
 on hover, with an example) and the name to the builtin list in
 `vscode/syntaxes/omg.tmLanguage.json`. `tests/run.sh lsp` fails until the
 two match `cc_builtins` and the example prints what it says.

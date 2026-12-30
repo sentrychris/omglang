@@ -72,6 +72,21 @@ emit [7 // 2, -7 // 2, 7 // -2, -7 % 3, 7 % -3]         # [3, -4, -4, 2, -2]
 emit [7.5 // 2, -7.5 % 2, 1 // 0.1, 1 % 0.1]            # [3.0, 0.5, 9.0, 0.09999999999999995]
 ```
 
+**[expressions.percent]** Values get into a text by standing in it, in an f-string. `%` between a text that is written out and has a `%` in it, and anything else, is a SyntaxError, unless a class
+of the program has a method `__rmod__`.
+
+```omg
+;;;omg
+alloc name := "Ada"
+emit f"Hello {name}"            # Hello Ada
+```
+
+```omg
+;;;omg
+alloc name := "Ada"
+emit "Hello %s" % name          # SyntaxError
+```
+
 **[expressions.zero]** `/`, `//` and `%` by zero are a ZeroDivisionError, for Floats too.
 
 ```omg
@@ -79,12 +94,13 @@ emit [7.5 // 2, -7.5 % 2, 1 // 0.1, 1 % 0.1]            # [3.0, 0.5, 9.0, 0.0999
 emit 1.0 / 0.0                  # ZeroDivisionError
 ```
 
-**[expressions.power]** `a ** b` is an Int for an Int and an Int that is not less than 0, otherwise a Float. It is the same as `pow(a, b)`. What is too large is `inf`, and what is no number `nan`; so are `0 ** -1` and `(-8) ** 0.5`, *which may become errors before 1.0*. It binds from right to left and tighter than a sign in front of it.
+**[expressions.power]** `a ** b` is an Int for an Int and an Int that is not less than 0, otherwise a Float. It is the same as `pow(a, b)`. What is too large is `inf`. 0 to a power below 0 is a ZeroDivisionError, and a number below 0 to a power that is not whole a ValueError. It binds from right to left and tighter than a sign in front of it.
 
 ```omg
 ;;;omg
 emit [2 ** 10, 2 ** -1, 9.0 ** 0.5]     # [1024, 0.5, 3.0]
 emit [2 ** 3 ** 2, -2 ** 2, 2 ** -2]    # [512, -4, 0.25]
+emit (-8) ** 0.5                        # ValueError
 ```
 
 **[expressions.overflow]** When the result of `+`, `-`, `*`, `//`, `**` or a sign for Ints does not fit into 64 bits, it is a ValueError. Nothing becomes a Float by itself.
@@ -115,13 +131,20 @@ emit [1 << 63, -8 >> 1, 3 << 62]        # [-9223372036854775808, -4, -4611686018
 emit 1 << 64                    # ValueError
 ```
 
-**[expressions.numbers]** Between two operands of these operators a Bool counts as 1 or 0, and, where the operator is not `+`, a String that `int()` takes as this Int, or, where the result is a Float anyway (`/`, `**`, another operand that is one), a String that `float()` takes as this Float. *This may change before
-1.0* ([what should change](../production.md#what-should-change-before-10)): write `int(x)`. Everything else that is no number is a TypeError.
+**[expressions.numbers]** For these operators a Bool counts as 1 or 0. Everything else that is no number is a TypeError, also a String with a number in it: `int(x)` and `float(x)` make one of it. `+` with a String [joins](#texts-lists-and-dicts).
 
 ```omg
 ;;;omg
-emit [true + 1, "5" - 2, "3" * 4]       # [2, 3, 12]
-emit [1] * 3                    # TypeError
+emit [true + 1, "5" + 2, int("5") - 2]  # [2, "52", 3]
+emit "5" - 2                    # TypeError
+```
+
+**[expressions.plus]** `+x` is `x * 1`: a number is what it is, and a Bool 1 or 0.
+
+```omg
+;;;omg
+emit [+5, +-2.5, +true]         # [5, -2.5, 1]
+emit +"5"                       # TypeError
 ```
 
 ## Texts, lists and dicts

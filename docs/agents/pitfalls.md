@@ -27,6 +27,8 @@ them are in [language.md](language.md).
 
 - `proc f(a, b := 10)`, with `:=`. After the first parameter with a value
   all need one, and a call leaves arguments out from the right.
+- `f(1, c: 3)` leaves out one in the middle. It is `:`, not `=` or `:=`. Renaming a parameter
+  breaks the callers that name it, also in other files; begin it with `_` when nobody should.
 - `none` is an argument: `f(1, none)` gives `b` none, not 10. Where a caller
   may have none to pass on, write `b := b ?? 10` in the body.
 - The value is worked out for each call, not once as in Python, and before
@@ -48,9 +50,10 @@ them are in [language.md](language.md).
   declaration. So `proc length(x) { return length(x) + 1 }` calls itself
   for ever; `call_builtin("length", [x])` calls the builtin. Files that
   import this one, and that it imports, keep the builtin.
-- A *variable* named like a builtin does not: `alloc length := length(xs)`
-  is fine, and a call after it still calls the builtin.
-- A proc named `raise` or `panic` is never called.
+- A *variable* named like a builtin does so from its declaration on: `alloc length := length(xs)`
+  is fine, and a call `length(ys)` after it is a TypeError, since the variable is a number
+  ([ADR 105](../adr/0105-a-variable-is-called-by-its-name.md)).
+- `raise` and `panic` are no exception: a proc or a parameter with such a name is what is called.
 - The name of a builtin is a value: `list.map(words, length)`. So `emit [floor]` is no error
   but prints `[<proc>]`.
 - `except KeyError { }` is a SyntaxError: it would take every error and call
@@ -99,8 +102,9 @@ them are in [language.md](language.md).
 - `round(2.5)` is 2 (half to even).
 - `int(" 12 ")` and `int("0x10")` raise ValueError: trim first, parse
   hex yourself (`0x10` works as a literal in source, not in `int()`).
-- `"5" - 2` is 3 and `"5" + 2` is `"52"`: `+` with a string is always
-  concatenation.
+- `"5" - 2` is a TypeError and `"5" + 2` is `"52"`: `+` with a string is always
+  concatenation. The keys of a dict are strings, also those that were numbers:
+  `for k in d { total += int(k) }`.
 
 ## Values and types
 

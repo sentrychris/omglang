@@ -80,7 +80,7 @@ another system than your own, from any of them.
 - **Errors that help.** The line, what is wrong with it, and what was probably meant. Types are
   yours to write or to leave out. `omg --check` finds wrong ones in both cases.
 - **A library that is there.** Texts, dates, files, JSON, CSV, TOML, regular expressions, the
-  command line, other programs, windows with buttons:
+  web, the command line, other programs, windows with buttons:
   [every module](docs/std/README.md), and [160 functions](docs/built-in-functions.md) that need
   no import. For more there are [packages](docs/13-packages.md).
 - **Fast enough to write the rest in.** Programs become machine code before they start, in
@@ -121,7 +121,7 @@ Programs to read, to run and to take apart:
 | --- | --- |
 | [`examples/`](examples) | To read and to change: [a report of a web server's log](examples/access_log.omg), [a web site out of Markdown](examples/site.omg), [a window](examples/habits.omg), [a maze](examples/maze_solver.omg), [prime numbers](examples/prime_sieve.omg), [classes](examples/oop_shapes.omg), [a spinning donut](examples/donut.omg), and [games for the terminal](examples/games/README.md) |
 | [`tools/unix/`](tools/README.md) | About 120 commands such as `grep`, `sort` and `find` |
-| [`tools/lib/http.omg`](docs/09-http-server.md) | A web server |
+| [`std/http`](docs/09-http-server.md) | A web server |
 | [`tools/db/`](tools/db/README.md) | A small SQL database |
 | [`tools/video/`](docs/10-video.md) | A video player with its decoders |
 | [`tools/browser/`](docs/11-browser.md) | A web browser with its own JavaScript engine |
