@@ -788,6 +788,7 @@ A web server: pages, files and services for other programs. [More](http.md)
 - [`http.parse_http_date(s: String): Int`](http.md#parse_http_date): The other way, in seconds since 1970; -1 when it is no such date.
 - [`http.reason(status: Int): String`](http.md#reason): What a status is called.
 - [`http.server(options: Dict := {}): Server`](http.md#server): A server, which does nothing until `listen()`.
+- [`http.current(): Dict?`](http.md#current): The request that is being answered here, or `none`.
 - [`http.Server(loop_)`](http.md#server-1): What `server` gives.
 - [`get(pattern: String, handler: Proc): Bool`](http.md#serverget): Answers GET, and HEAD, for the paths of a pattern.
 - [`post(pattern: String, handler: Proc): Bool`](http.md#serverpost): Answers POST, as `get` does GET.

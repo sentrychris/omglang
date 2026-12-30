@@ -88,6 +88,7 @@ that computes for a second holds up everybody for that second.
 | `req.method`, `req.path` | `"GET"` and `"/a b"`: the path is decoded and has no `.` or `..` in it |
 | `req.params`, `req.query` | what the pattern caught, and what stands behind the `?`, as dicts |
 | `req.host`, `req.peer` | the name that the client asked for, and the address of the client |
+| `req.serial` | the number of the request, another one for each. Anywhere below the handler `http.current()` gives the request |
 | `http.header(req, "User-Agent")` | a header, `""` when it was not sent |
 | `http.body_json(req)` | the value that was sent as JSON |
 | `http.form(req)`, `http.cookies(req)` | the fields of a form, the cookies: dicts |

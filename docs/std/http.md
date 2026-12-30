@@ -74,6 +74,7 @@ wait: it holds up everybody for that second. `workers.copies` runs the server on
 | [`parse_http_date`](#parse_http_date) | The other way, in seconds since 1970; -1 when it is no such date. |
 | [`reason`](#reason) | What a status is called. |
 | [`server`](#server) | A server, which does nothing until `listen()`. |
+| [`current`](#current) | The request that is being answered here, or `none`. |
 | [`Server`](#server-1) | What `server` gives. |
 | [`Server.get`](#serverget) | Answers GET, and HEAD, for the paths of a pattern. |
 | [`Server.post`](#serverpost) | Answers POST, as `get` does GET. |
@@ -551,6 +552,19 @@ they are of a kind that shrinks: text, not pictures. Leave it off for pages that
 and also repeat what the request says: whoever can make a visitor ask for such a page again and
 again, and sees how long the answers are, can guess the secret piece by piece (the attack is
 called BREACH). `compress: false` in one answer does it for that one.
+
+## current
+
+```omg
+http.current(): Dict?
+```
+
+The request that is being answered here, or `none`. A proc far below the handler finds out with it whom it
+works for, also in a task that the handler has begun. Its `serial` is another number for each request.
+
+```omg
+proc note(what) { log.info(what, {request: http.current().serial}) }
+```
 
 ## Server
 
