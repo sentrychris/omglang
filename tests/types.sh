@@ -32,6 +32,7 @@ types_marks right.omg right.omg
 types_marks operators.omg operators.omg
 types_marks generators.omg generators.omg
 types_marks names.omg names.omg
+types_marks cases.omg cases.omg
 types_marks copies.omg copies.omg
 types_marks lists.omg lists.omg
 types_marks shapes.omg shapes.omg
