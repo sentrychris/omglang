@@ -63,11 +63,14 @@ the middle of a transaction.
 
 In a program with tasks (std/tasks, the handlers of std/http) all of them can use one
 open database. A transaction belongs to the task that began it with transaction(), and what the
-others want waits until it has ended, so nobody writes into the transaction of somebody
+others want to write waits until it has ended, so nobody writes into the transaction of somebody
 else, nor sees what is undone later. So a transaction should be short: one that
-waits for another computer lets everybody wait. While another program is writing,
-only the task that wants to write too waits, and the others go on. SQLite itself
+waits for another computer lets everybody wait who wants to write. While another program is
+writing, only the task that wants to write too waits, and the others go on. SQLite itself
 does not wait: a long SELECT holds up all tasks for as long as it takes.
+
+Servers should open with the option `wal`. Then reading waits for nobody: neither for a transaction
+of another task, whose changes it does not see before the end, nor for other programs.
 
 Not there: procs of OMG that SQL can call. The library's call for it has more
 arguments than ffi_call can pass.
@@ -284,11 +287,11 @@ one of them is in memory. An error in `work` ends it, and goes on.
 `work` can use the database, but what it changes in the same table may or may
 not be seen by the rows that follow.
 
-Until the last row the file stays open for reading. That matters when `work` waits, for
-a slow visitor of a server for example: without `wal` no other program can write as long,
-and with it this program cannot, once another one has written (DatabaseError.Busy).
-Open the file once more for such a long list, or read a part at a time with
-"WHERE id > ? ORDER BY id LIMIT 1000".
+`work` can also wait, for a slow visitor of a server for example. With the option `wal`
+that is in nobody's way: the rows are those from when it began, and the file beside the database
+("shop.db-wal") grows until it has ended. Without `wal` no other program can write as long, unless
+there are fewer than 1000 rows: so many are read in advance in a task. Then read a part at a time,
+with "WHERE id > ? ORDER BY id LIMIT 1000".
 
 ```omg
 alloc db := sqlite.open(":memory:")
@@ -383,7 +386,7 @@ after one, every statement is a DatabaseError until `work` has ended.
 In a program with tasks (std/tasks, the handlers of std/http) the transaction belongs to the
 task that called this, and to those of groups that `work` opens. What other
 tasks want from this database waits until it has ended, at most timeout_ms: then it
-is a DatabaseError.Busy. So do not wait for other computers or people in it. When
+is a DatabaseError.Busy. Only with `wal` they can read meanwhile. So do not wait for other computers or people in it. When
 the task is cancelled in `work`, everything is undone, as after an error.
 
 ## Database.prepare

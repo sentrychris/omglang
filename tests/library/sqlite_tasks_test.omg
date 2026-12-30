@@ -3,6 +3,7 @@
 # std/sqlite in a program with tasks: a transaction belongs to the task that began it. What
 # another task writes meanwhile must not become part of it, or it is lost when that fails.
 
+import "std/list" as list
 import "std/random" as random
 import "std/sqlite" as sqlite
 import "std/tasks" as tasks
@@ -327,6 +328,147 @@ alloc copy := sqlite.open("copy.db")
 t.eq(names(copy), "whole", "a backup waits for its turn")
 copy.close()
 
+# --- Reading beside a transaction, with WAL ---------------------------------------------
+
+a := fresh({wal: true, timeout_ms: 300})
+alloc second := sqlite.open("a.db")
+add(a, "old")
+alloc count := a.prepare("SELECT count(*) FROM t")
+alloc all_of := a.prepare("SELECT who FROM t")
+alloc heard := []
+proc hear(what) { append(heard, what) }
+tasks.group(proc(g) {
+    g.start(proc() {
+        a.transaction(proc() {
+            add(a, "new")
+            sleep_ms(20)
+            hear("inside: " + names(a) + f" {count.value()}")
+            a.each("SELECT who FROM t", [], proc(row) { hear("inside, each: " + row.who) })
+        })
+        hear("end")
+    })
+    sleep_ms(2)
+    alloc from := clock_ms()
+    hear(f"beside: {names(a)} {count.value()} {a.one("SELECT who FROM t").who} {length(a.query("WITH x AS (SELECT * FROM t) SELECT * FROM x"))} {list_join(all_of.rows()[0], "")}")
+    a.each("SELECT who FROM t", [], proc(row) { hear("beside, each: " + row.who) })
+    all_of.each([], proc(row) { hear("beside, prepared: " + row.who) })
+    t.check(clock_ms() - from < 15, "reading does not wait")
+    t.eq([kind_of(proc() { a.query("SELECT * FROM nowhere") }), a.last_error.message], ["DatabaseError", "no such table: nowhere"], "errors are told as ever")
+    t.eq(kind_of(proc() { a.query("SELECT ?", []) }), "ValueError")
+    # These wait until the transaction has ended.
+    hear("waits: " + a.value("WITH x(w) AS (SELECT 'with') INSERT INTO t SELECT w FROM x RETURNING who"))
+    hear("then: " + names(a))
+})
+t.eq(heard, [
+    "beside: old 1 old 1 old", "beside, each: old", "beside, prepared: old",
+    "inside: old new 2", "inside, each: old", "inside, each: new", "end", "waits: with", "then: old new with"
+], "others read what was there before")
+t.check(length(a._readers) in 1..=4 and length(a._readers) == length(a._free), "connections are used again")
+
+# A slow each() keeps nobody from writing, and its rows are from when it began.
+heard := []
+tasks.group(proc(g) {
+    for _ in 0..6 { g.start(proc() { a.each("SELECT who FROM t ORDER BY rowid", [], proc(row) { hear(row.who) sleep_ms(5) }) }) }
+    sleep_ms(2)
+    add(second, "other")
+    add(a, "own")
+    t.eq(names(a), "old new with other own")
+})
+heard := list.sort(heard)
+t.eq(list_join(heard, " "), "new new new new new new old old old old old old with with with with with with", "slow lists")
+t.eq([length(a._readers), length(a._free)], [4, 4], "not all stay open")
+# Without tasks it is the same.
+heard := []
+a.each("SELECT who FROM t ORDER BY rowid LIMIT 2", [], proc(row) {
+    add(second, "x")
+    add(a, "y")
+    hear(row.who)
+})
+t.eq([heard, a.value("SELECT count(*) FROM t")], [["old", "new"], 9], "and in a program without tasks")
+
+# What only this connection has: tables for a time, other files, settings.
+proc apart(sql) {
+    alloc from := sqlite._source(a, sql, true)
+    if from == none { return false }
+    sqlite._back(a, from)
+    return true
+}
+t.eq([apart(sql) for sql in [
+    "SELECT 1", "-- a comment\n select 1", "VALUES (1)", "with x as (select 1) select * from x", "SELECT last_insert_rowid()", "SELECT * FROM pragma_table_list",
+    "WITH x AS (SELECT 1) DELETE FROM t", "INSERT INTO t VALUES (1) RETURNING who", "PRAGMA table_info(t)", "EXPLAIN SELECT 1", ""
+]], [true, true, true, true, false, false, false, false, false, false, false], "which statements")
+a.run("CREATE TEMP TABLE t (who TEXT)")
+heard := []
+a.each("SELECT who FROM t", [], proc(row) { hear(row.who) })
+t.eq([heard, apart("SELECT 1")], [[], false], "a table of its own hides the one of the file")
+a.run("DROP TABLE temp.t")
+a.close()
+a := sqlite.open("a.db")
+t.eq(apart("SELECT 1"), true, "the option does not matter, but the file")
+a.run("ATTACH 'copy.db' AS more")
+t.eq(apart("SELECT 1"), false, "another file")
+a.run("DETACH more")
+t.eq(apart("SELECT 1"), true)
+a.run("BEGIN")
+t.eq(apart("SELECT 1"), false, "BEGIN by hand")
+a.run("COMMIT")
+second.close()
+t.eq(length(a._readers), 1)
+t.eq(a.value("PRAGMA journal_mode = delete"), "delete", "the journal can be changed")
+t.eq([apart("SELECT 1"), length(a._readers)], [false, 0], "without WAL there are none")
+a.script("PRAGMA journal_mode = wal;")
+t.eq(apart("SELECT 1"), true)
+a.run("PRAGMA case_sensitive_like = ON")
+heard := []
+a.each("SELECT who FROM t WHERE who LIKE 'OLD'", [], proc(row) { hear(row.who) })
+t.eq(heard, [], "a setting")
+a.close()
+
+# The database is closed while rows are read, or the file has another name by now.
+a := fresh({wal: true})
+for who in ["1", "2", "3"] { add(a, who) }
+heard := []
+t.eq(kind_of(proc() {
+    a.each("SELECT who FROM t", [], proc(row) {
+        hear(row.who)
+        a.close()
+    })
+}), "ValueError", "closed in the middle")
+t.eq([heard, file_exists("a.db-wal")], [["1"], false], "and all of it is closed")
+a := fresh({wal: true})
+try {
+    file_rename("a.db", "b.db")
+    t.eq(apart("SELECT 1"), false, "a file that was moved")
+} except _: FileError { }                 # Windows moves no open file
+a.close()
+a := sqlite.open(":memory:")
+t.eq(apart("SELECT 1"), false, "in memory")
+a.close()
+
+# Without WAL a list that is not long is read before `work` is called, a long one row by row.
+alloc plain := fresh({timeout_ms: 1000})
+alloc beside := sqlite.open("a.db", {timeout_ms: 0})
+plain.transaction(proc() { for i in 0..2500 { add(plain, f"{i}") } })
+tasks.group(proc(g) {
+    alloc got := []
+    alloc slow := g.start(proc() { plain.each("SELECT who FROM t WHERE rowid <= 3", [], proc(row) { append(got, row.who) sleep_ms(10) }) })
+    sleep_ms(2)
+    add(beside, "written")
+    slow.result()
+    t.eq(got, ["0", "1", "2"], "a short list without WAL")
+})
+for [sql, wanted] in [["SELECT who FROM t", 2501], ["SELECT zeroblob(300000) AS b FROM t LIMIT 9", 9], ["SELECT who FROM t LIMIT 1000", 1000], ["SELECT who FROM t LIMIT 0", 0]] {
+    tasks.group(proc(_) {
+        alloc many := 0
+        plain.each(sql, [], proc(row) { many += 1 })
+        t.eq(many, wanted, sql)
+        t.eq(kind_of(proc() { plain.each(sql, [], proc(row) { raise("ValueError", "stop") }) }), wanted == 0 ? "nothing" : "ValueError")
+    })
+}
+t.eq(add(beside, "and nothing is left open"), 1)
+beside.close()
+plain.close()
+
 # --- At random -------------------------------------------------------------------------
 #
 # Eight tasks on two connections. Each transaction is there as a whole or not at all, whoever fails, is cancelled or
@@ -372,8 +514,16 @@ for round in 0..6 {
                     if how < 3 {
                         put(id, 0)
                         wanted["" + id] := 1
+                        # Who has written something reads it, whatever others do.
+                        torn += db.value("SELECT count(*) = 0 FROM r WHERE tx = ?", [id])
                     } elif how == 3 {
                         torn += length(db.query("SELECT tx FROM r GROUP BY tx HAVING count(*) <> max(n) + 1"))
+                        # With WAL all rows of a slow list are from one moment.
+                        alloc counts := {}
+                        db.each("SELECT tx, n FROM r ORDER BY n DESC, tx DESC LIMIT 30", [], proc(row) {
+                            if not has_key(counts, "" + row.tx) { counts["" + row.tx] := row.n + 1 }
+                            if row.n < 3 { sleep_ms(dice.between(0, 1)) }
+                        })
                     } elif how == 4 {
                         try { whole(id, size, true) } except _: ValueError { }
                     } elif how < 7 {
