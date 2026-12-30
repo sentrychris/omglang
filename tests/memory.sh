@@ -128,6 +128,8 @@ mem_ways() {
 }
 assert_eq "it runs programs in its own process" "" "$(mem_ways)"
 assert_eq "and on the VM" "" "$(mem_ways --vm)"
-mem_shown="$("$MEM_W/omg/$MEM_EXE" --check tests/conformance/oop.omg 2>&1; "$MEM_W/omg/$MEM_EXE" --fmt src/bytecode.omg 2>&1;
+# Of the formatter's a copy, since it writes into the file.
+cp src/bytecode.omg "$MEM_W/laid-out.omg"
+mem_shown="$("$MEM_W/omg/$MEM_EXE" --check tests/conformance/oop.omg 2>&1; "$MEM_W/omg/$MEM_EXE" --fmt "$MEM_W/laid-out.omg" 2>&1;
     "$MEM_W/omg/$MEM_EXE" --emit-c src/bytecode.omg "$MEM_W/x.c" 2>&1; "$MEM_W/omg/$MEM_EXE" --emit-js src/bytecode.omg "$MEM_W/x.js" 2>&1)"
 assert_eq "it checks, lays out and translates programs" "" "$(printf '%s' "$mem_shown" | grep -a '^memory: ')"
