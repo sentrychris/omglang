@@ -43,10 +43,13 @@
 #     keyed      key (an expression), value
 #   names, and what a `for` or an `alloc` can have instead of one
 #     name       text, type, default value      pattern    items
+#                What a proc, class, type or interface is called has its type parameters in the
+#                place of a default value (see type_params_of), names whose type is their bound
 #   types
-#     type       parts                          part       kind, name, inner, optional?, [types, result]
+#     type       parts                          part       kind, name, inner, optional?, [types, result], types
 #                                               The name is of a class or a type. With an inner type the kind
-#                                               is List, Dict or `( )`; the last is for `proc(Int): Int`
+#                                               is List, Dict or `( )`; then there is what `proc(Int): Int`
+#                                               takes and gives, and what is in the `<>` of `Stack<Int>`
 #   statements
 #     decl       name, value                    destr_decl   pattern, value
 #     type_decl  name, type
@@ -61,7 +64,7 @@
 #     loop       condition, body                for        target, target, list, body
 #     break, continue                           return     value, is there none?
 #     func       name, parameters, result, body, end of the head, proc
-#     class      name, parent, members, closed?, class
+#     class      name, parent, members, closed?, class, types in the `<>` behind the parent
 #     field      name, value (or none, behind a type), static?
 #     method     name, parameters, result, body, end of the head, proc, static?
 #     try        body, handlers, finally        handler    name, kinds, body
@@ -96,9 +99,17 @@ alloc NAMES := freeze({
 proc params_of(node: List): List { return node[0] == "anon_func" ? node[3] : node[4] }
 proc result_of(node: List): List? { return node[0] == "anon_func" ? node[4] : node[5] }
 proc body_of(node: List): List { return node[0] == "anon_func" ? node[5] : node[6] }
+# `T` and `U` of `proc map<T, U>(...)`, `class Stack<T>` and so on: names, whose type is their bound.
+proc type_params_of(node: List): [List] { return node[0] == "anon_func" ? [] : node[3][5] ?? [] }
+# "<T, U: Shape>", or "".
+proc type_params_text(node: List): String {
+    alloc all := type_params_of(node)
+    return length(all) == 0 ? "" : "<" + list_join([p[3] + (p[4] == none ? "" : ": " + type_text(p[4])) for p in all], ", ") + ">"
+}
+proc type_args_text(types: [List]?): String { return types == none ? "" : "<" + list_join([type_text(t) for t in types], ", ") + ">" }
 proc type_text(t: List): String {
     alloc out := []
-    for [_, _, _, kind, cls, inner, optional, signature] in t[3] {
+    for [_, _, _, kind, cls, inner, optional, signature, args] in t[3] {
         alloc text := kind ?? ""
         if inner != none { text := kind[0] == "L" ? f"[{type_text(inner)}]" : (kind[0] == "(" ? f"({type_text(inner)})" : "{" + type_text(inner) + "}") }
         if signature != none {
@@ -107,7 +118,7 @@ proc type_text(t: List): String {
         }
         if cls != none and cls[0] == "id" { text := cls[3] }
         if cls != none and cls[0] == "dot" { text := (cls[3][0] == "id" ? cls[3][3] : "") + "." + cls[4][3] }
-        append(out, text + (optional ? "?" : ""))
+        append(out, text + type_args_text(args) + (optional ? "?" : ""))
     }
     return list_join(out, " | ")
 }
@@ -385,6 +396,9 @@ proc compared(): List {
         to_operand()
         alloc right := ranged()
         left := ["bin", left[1], right[2], op, left, right]
+        if (op == "is" or op == "is_not") and kind == "LT" and args_end_at(here) {
+            fail("What stands in the '<>' of a type is gone while the program runs, so 'is' takes the name alone", here, none)
+        }
     }
 }
 
@@ -590,7 +604,7 @@ proc inner(from: Int, to: Int): List? {
     alloc reading := lexer.state()
     alloc mine := [kinds, words, starts, ends, here, stop]
     alloc deep := length(within)
-    alloc around := [loops, blocks, deferred, yields, returns]
+    alloc around := [loops, blocks, deferred, yields, returns, type_params, in_static]
     alloc out := none
     alloc bad := none
     lexer.begin(text, base, base + from, base + to)
@@ -619,7 +633,7 @@ proc inner(from: Int, to: Int): List? {
         # Its number means nothing among the tokens of the statement, nor do those
         # of statements in there.
         within := within[:deep]
-        [loops, blocks, deferred, yields, returns] := around
+        [loops, blocks, deferred, yields, returns, type_params, in_static] := around
         bad := {**bad, index: here, inside: true}
         if not mending { fail_with(bad) }
         note(bad)
@@ -862,6 +876,113 @@ proc parameters(): List {
     return [params, result, ends[here - 1]]
 }
 
+# --- type parameters ---
+
+# Those of the declarations around: [{name: true}, whose they are, is that a class?].
+alloc type_params := []
+alloc in_static := false        # among the types of a static member?
+alloc half_used := -1           # the `>>` whose first half has closed something
+
+proc in_reach(text: String): List? {
+    for one in type_params { if has_key(one[0], text) { return one } }
+    return none
+}
+
+# `<T, U: Bound>` behind the name `called`, if it is there. The names are in reach until type_params
+# gets the value back that it had.
+proc open_params(called: List, whose: String, of_class: Bool) {
+    if kind != "LT" { return none }
+    typed := true
+    alloc names := {}
+    alloc all := []
+    type_params := [*type_params, [names, whose, of_class]]
+    next()
+    skip_newlines()
+    loop length(all) == 0 or kind == "COMMA" {
+        if length(all) > 0 {
+            next()
+            skip_newlines()
+        }
+        if kind != "ID" { fail("Expected the name of a type parameter", here, none) }
+        alloc text := words[here]
+        if has_key(TYPE_KINDS, text) { fail(f"'{text}' is a kind of value already", here, none) }
+        if in_reach(text) != none { fail(f"There is a type parameter '{text}' already", here, none) }
+        alloc one := name()
+        names[text] := true
+        append(all, one)
+        skip_newlines()
+        if kind == "COLON" {
+            next()
+            skip_newlines()
+            one[4] := type_here()
+            skip_newlines()
+        }
+    }
+    for i, one in all {
+        for later in all[i + 1:] {
+            if one[4] != none and names_it(one[4], later[3]) {
+                fail(f"'{later[3]}' stands behind '{one[3]}', whose type can only speak of what is before it", here, none)
+            }
+        }
+    }
+    close_types()
+    called[5] := all
+}
+
+# Goes over the `>` that closes `<...>`. Of the two in `Stack<Stack<Int>>` the inner one takes the
+# first, which stays where it is, and the outer one the second.
+proc close_types() {
+    if kind == "SHR" and half_used != base + starts[here] {
+        half_used := base + starts[here]
+    } elif kind == "SHR" {
+        half_used := -1
+        next()
+    } else {
+        expect("GT")
+    }
+}
+
+# Does this name stand in the type?
+proc names_it(t: List?, text: String): Bool {
+    if t == none { return false }
+    for part in t[3] {
+        if part[4] != none and part[4][0] == "id" and part[4][3] == text or names_it(part[5], text) { return true }
+        if part[7] != none {
+            if names_it(part[7][1], text) { return true }
+            for [_, taken] in part[7][0] { if names_it(taken, text) { return true } }
+        }
+        for one in part[8] ?? [] { if names_it(one, text) { return true } }
+    }
+    return false
+}
+
+# `<Int, [String]>`
+proc type_args(): [List] {
+    alloc all := []
+    loop length(all) == 0 or kind == "COMMA" {
+        next()
+        skip_newlines()
+        append(all, type_here())
+        skip_newlines()
+    }
+    close_types()
+    return all
+}
+
+# Is `<...>` at token i what stands behind the name of a type, and not a comparison?
+proc args_end_at(i: Int): Bool {
+    alloc open := 1
+    loop open > 0 {
+        i += 1
+        alloc k := kind_at(i)
+        if k == "LT" { open += 1 }
+        elif k == "GT" { open -= 1 }
+        elif k == "SHR" { open -= 2 }
+        elif not (k in ["ID", "DOT", "COMMA", "LBRACK", "RBRACK", "LBRACE", "RBRACE", "QUESTION", "PIPE"]) { return false }
+    }
+    return open == 0 and kind_at(i + 1) in ["LBRACE", "NL", "RPAREN", "RBRACK", "AND", "OR", "QUESTION", "COMMA", "EOF"]
+}
+
 proc type_here(): List {
     typed := true
     alloc all := [part_here()]
@@ -875,7 +996,7 @@ proc type_here(): List {
 
 proc part_here(): List {
     alloc from := starts[here]
-    alloc part := ["part", from, ends[here], none, none, none, false, none]
+    alloc part := ["part", from, ends[here], none, none, none, false, none, none]
     if kind == "LBRACK" or kind == "LBRACE" {
         alloc list := kind == "LBRACK"
         next()
@@ -904,8 +1025,18 @@ proc part_here(): List {
             if kind != "ID" { fail("Expected the name of a class after '.'", here, none) }
             part[4] := ["dot", from, ends[here], id, name()]
         } else {
+            alloc param := in_reach(word)
+            if param != none and in_static and param[2] {
+                fail(f"'{word}' belongs to the objects of '{param[1]}', and what is static has none", here, none)
+            }
             if has_key(TYPE_KINDS, word) { part[3] := word } else { part[4] := id }
             next()
+        }
+        if kind == "LT" {
+            if part[3] != none or part[4][0] == "id" and in_reach(word) != none {
+                fail(f"'{word}' takes no types" + (word == "List" ? ". A list of Int is [Int]" : word == "Dict" ? ". A dict whose values are Int is {Int}" : ""), here, none)
+            }
+            part[8] := type_args()
         }
     } elif kind == "NONE" {
         fail("There is no type 'none'. It is called 'None'", here, none)
@@ -968,8 +1099,11 @@ proc type_declaration(from: Int): List {
     if has_key(TYPE_KINDS, words[here]) { fail(f"'{words[here]}' is a kind of value already", here, none) }
     typed := true
     alloc called := name()
+    alloc outside := type_params
+    open_params(called, called[3], false)
     expect("ASSIGN")
     alloc means := type_here()
+    type_params := outside
     return ["type_decl", from, means[2], called, means]
 }
 
@@ -980,6 +1114,8 @@ proc interface_declaration(from: Int): List {
     if has_key(TYPE_KINDS, words[here]) { fail(f"'{words[here]}' is a kind of value already", here, none) }
     typed := true
     alloc called := name()
+    alloc outside := type_params
+    open_params(called, called[3], false)
     alloc above := []
     loop kind == (length(above) == 0 ? "EXTENDS" : "COMMA") {
         next()
@@ -992,6 +1128,7 @@ proc interface_declaration(from: Int): List {
     skip_newlines()
     alloc seen := {}
     alloc [members, closed] := members_here(proc() { return asked_for(called[3], seen) })
+    type_params := outside
     return ["interface", from, closed ? ends[here - 1] : end_of_text(), called, above, members, closed, none]
 }
 
@@ -1012,7 +1149,10 @@ proc asked_for(interface_name: String, seen: Dict): List {
         if kind == "ASSIGN" { fail("A field of an interface has no value, only the objects that fit it do", here, none) }
         return ["field", from, called[4][2], called, none, false]
     }
+    alloc outside := type_params
+    open_params(called, called[3], false)
     alloc [params, result, head] := parameters()
+    type_params := outside
     if kind == "LBRACE" { fail("A proc of an interface has no body, only the objects that fit it do", here, none) }
     return ["method", from, head, called, params, result, ["block", head, head, [], true], head, none, false]
 }
@@ -1122,12 +1262,12 @@ proc statement_into(out: List) {
         strict_statement(out)
     } else {
         alloc first := here
-        alloc around := [loops, blocks, deferred, yields, returns]
+        alloc around := [loops, blocks, deferred, yields, returns, type_params, in_static]
         try {
             append(out, statement())
             fresh := true
         } except e: Misread {
-            [loops, blocks, deferred, yields, returns] := around
+            [loops, blocks, deferred, yields, returns, type_params, in_static] := around
             note(failure)
             resync(first)
         }
@@ -1331,8 +1471,11 @@ proc statement(): List {
                 "An anonymous proc is an expression: assign it with `alloc f := proc(...) { ... }` or pass it to a call." : none)
         }
         alloc called := name()
+        alloc outside := type_params
+        open_params(called, called[3] + "()", false)
         alloc [params, result, head] := parameters()
         alloc body := proc_body("")
+        type_params := outside
         return ["func", from, body[2], called, params, result, body, head, none]
     }
     if kind == "CLASS" { return class_here(from) }
@@ -1541,16 +1684,25 @@ proc class_here(from: Int): List {
     next()
     if kind != "ID" { fail("Expected class name after 'class'", here, none) }
     alloc called := name()
+    alloc around := [type_params, in_static]
+    in_static := false
+    open_params(called, called[3], true)
     alloc parent := none
+    alloc passed := none
     if kind == "EXTENDS" {
         next()
         parent := followed(primary())
+        if kind == "LT" {
+            typed := true
+            passed := type_args()
+        }
     }
     skip_newlines()
     alloc fields := [{}, {}]                 # of an object, and of the class
     alloc methods := [{}, {}]
     alloc [members, closed] := members_here(proc() { return member(called[3], fields, methods) })
-    return ["class", from, closed ? ends[here - 1] : end_of_text(), called, parent, members, closed, none]
+    [type_params, in_static] := around
+    return ["class", from, closed ? ends[here - 1] : end_of_text(), called, parent, members, closed, none, passed]
 }
 
 # What stands in the `{ }` of a class or an interface, and has it got its `}`? `one` reads a member.
@@ -1568,12 +1720,12 @@ proc members_here(one: proc(): List): List {
             append(members, one())
         } else {
             alloc first := here
-            alloc around := [loops, blocks, deferred, yields, returns]
+            alloc around := [loops, blocks, deferred, yields, returns, type_params, in_static]
             try {
                 append(members, one())
                 fresh := true
             } except e: Misread {
-                [loops, blocks, deferred, yields, returns] := around
+                [loops, blocks, deferred, yields, returns, type_params, in_static] := around
                 note(failure)
                 resync(first)
                 skip_newlines()
@@ -1598,6 +1750,7 @@ proc member(class_name: String, fields: List, methods: List): List {
     if static_ { next() }
     alloc which := static_ ? 1 : 0
     alloc word := static_ ? "static " : ""
+    in_static := static_
     if kind == "ALLOC" {
         next()
         if kind != "ID" { fail(f"Expected field name after '{word}alloc'", here, none) }
@@ -1621,8 +1774,12 @@ proc member(class_name: String, fields: List, methods: List): List {
         if has_key(methods[which], called[3]) { fail(f"Duplicate {word}method '{called[3]}' in class '{class_name}'", here - 1, none) }
         if has_key(fields[which], called[3]) { fail(f"Duplicate {word}member '{called[3]}' in class '{class_name}'", here - 1, none) }
         methods[which][called[3]] := true
+        in_static := static_
+        alloc outside := type_params
+        open_params(called, called[3] + "()", false)
         alloc [params, result, head] := parameters()
         alloc body := proc_body(static_ ? "" : called[3])
+        type_params := outside
         return ["method", from, body[2], called, params, result, body, head, none, static_]
     }
     if static_ { fail("Expected 'alloc' or 'proc' after 'static' in class body", here, none) }
@@ -1745,6 +1902,9 @@ proc read_chunk(from: Int, code: Int): Chunk {
     yields := -1
     returns := 0
     blocks := 0
+    type_params := []
+    in_static := false
+    half_used := -1
     within := []
     start_reading(from, code)
     alloc chunk := Chunk(from, length(text))
@@ -1824,6 +1984,9 @@ proc mend(chunk: Chunk, code: Int) {
     yields := -1
     returns := 0
     blocks := 0
+    type_params := []
+    in_static := false
+    half_used := -1
     fresh := false
     unclosed := false
     errors := []
