@@ -974,7 +974,7 @@ Programs with windows: buttons, texts, lists, tables, menus and dialogs. [More](
 - [`ui.color`](ui.md#color): The colours of the theme by their names: `window`, `text`, `muted`, `line`, `accent`.
 - [`ui.px(n)`](ui.md#px): How many pixels `n` is on this screen.
 - [`ui.apply(scale: Int | Float, theme: String): Bool`](ui.md#apply): Make everything larger or smaller (1 is the usual size) and choose the colours: "light", "dark", "strong-light" or "strong-dark".
-- [`ui.use_wishes(): Bool`](ui.md#use_wishes): The scale and the theme from the environment, once more.
+- [`ui.use_wishes(): Bool`](ui.md#use_wishes): The scale and the theme from the environment or the screen, once more.
 - [`ui.save_picture(win, path: String)`](ui.md#save_picture): Save what a window shows as a picture.
 
 ## std/tasks

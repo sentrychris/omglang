@@ -16,8 +16,8 @@ win.show(ui.set(ui.Column([ui.labelled(name), greet]), {pad: 16, gap: 12}))
 win.run()
 ```
 
-A window looks the same on Linux, macOS and Windows. Linux and Windows need nothing else
-for it, a Mac needs an X server such as XQuartz. It can be used from the keyboard alone.
+A window looks the same on Linux, macOS and Windows, and needs nothing else there. It can
+be used from the keyboard alone.
 
 A window shows one widget, and that holds others: a `Column` or a `Row` of buttons,
 fields and texts. `ui.set(widget, {...})` changes how a widget is and gives it back.
@@ -29,12 +29,13 @@ Every widget has these:
 - `tip`: a hint that is shown when the mouse rests on it
 - `show(yes)`, `enable(yes)`: whether it is there, and whether it can be used
 
-Sizes are the same to the eye on every screen; `ui.px(n)` makes pixels of them.
+Sizes are the same to the eye on every screen; `ui.px(n)` makes pixels of them. On a
+screen that is set to 150 % a window has more pixels, and is as sharp as others there.
 
 When somebody uses a widget it calls the proc that it was made with, `fn` below. What
 the program changes itself, with `set_text`, `set_at` or `set_on`, does not call it.
 
-It works on X11 (every Linux desktop), on Windows, and on macOS with an X server, in
+It works on X11 (every Linux desktop), on Windows and on macOS, in
 programs that are run or built, but not as JavaScript or through C.
 
 | | |
@@ -96,7 +97,7 @@ programs that are run or built, but not as JavaScript or through C.
 | [`color`](#color) | The colours of the theme by their names: `window`, `text`, `muted`, `line`, `accent`. |
 | [`px`](#px) | How many pixels `n` is on this screen. |
 | [`apply`](#apply) | Make everything larger or smaller (1 is the usual size) and choose the colours: "light", "dark", "strong-light" or "strong-dark". |
-| [`use_wishes`](#use_wishes) | The scale and the theme from the environment, once more. |
+| [`use_wishes`](#use_wishes) | The scale and the theme from the environment or the screen, once more. |
 | [`save_picture`](#save_picture) | Save what a window shows as a picture. |
 
 ## Window
@@ -651,8 +652,8 @@ ui.apply(scale: Int | Float, theme: String): Bool
 ```
 
 Make everything larger or smaller (1 is the usual size) and choose the colours: "light",
-"dark", "strong-light" or "strong-dark". Without this it is what the environment
-variables OMG_SCALE and OMG_THEME say. Call it before the window is made.
+"dark", "strong-light" or "strong-dark". Without this it is the scale of the screen, or
+what the environment variables OMG_SCALE and OMG_THEME say. Call it before the window is made.
 
 ## use_wishes
 
@@ -660,7 +661,7 @@ variables OMG_SCALE and OMG_THEME say. Call it before the window is made.
 ui.use_wishes(): Bool
 ```
 
-The scale and the theme from the environment, once more.
+The scale and the theme from the environment or the screen, once more.
 
 ## save_picture
 
