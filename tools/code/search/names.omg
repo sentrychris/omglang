@@ -1,0 +1,496 @@
+;;;omg
+
+# tools/code/search/names.omg
+#
+# The names of all files of the folders, for quick open: `omg-code --part
+# files`, a process that reads them once, keeps them and answers what fits to
+# some letters, the best first, with the points of VS Code (base/fuzzy.omg).
+# Values as in engine.omg. To it:
+#
+#     {read: number, folders: [spec, ...], labels: [name of each folder, or ""]}      read all names (again). The old ones answer meanwhile
+#     {id, find: "conf main", most: 512}          an answer that is not finished when the next question comes is given up; while names are
+#                                                 read there is one with `more`, and another one at the end
+#     {id, all: true}                             every file
+#     {id, list: [spec, ...], most}               files for other globs, from the disk
+#
+# and from it:
+#
+#     {read: number, count, ms}                   done
+#     {id, files: [[number of the folder, path, points, marks in the name, marks in the folder], ...], count: how many fit, more: Bool}
+#     {id, paths: [[number of the folder, path], ...], more: Bool}
+#
+# With several folders the name of one is in front of what is shown as the
+# folder of a file, "name • a/b", and its letters count too.
+
+import "../base/fuzzy.omg" as fuzzy
+import "../base/order.omg" as order
+import "engine.omg" as engine
+import "walk.omg" as walk
+
+alloc SLICE := 2048            # names until the next look for a newer question
+alloc STEP_US := 8000          # of reading folders before one
+
+# A bit for each letter, one for each digit, one for all else.
+proc make_bits() {
+    alloc out := list_repeat(0, 256)
+    for c in 0..256 { out[c] := c >= 97 and c <= 122 ? 1 << (c - 97) : (c >= 48 and c <= 57 ? 1 << (c - 22) : (c < 128 ? 1 << (36 + c % 16) : 1 << 52)) }
+    out[92] := out[47]
+    return out
+}
+alloc BITS: [Int] := make_bits()
+
+proc bits_of(b: Bytes): Int {
+    alloc set := 0
+    for c in b { set := set | BITS[c] }
+    return set
+}
+
+class Names {
+    proc init(folders, labels) {
+        self.folders := folders            # paths
+        self.labels := labels
+        self.b := bytes_repeat(0, 1 << 16)       # "folder/name" of all, one byte for each character: see fuzzy.bytes_of
+        self.low := bytes_repeat(0, 1 << 16)     # and as small letters
+        self.size := 0
+        self.starts := [0]                 # where each begins; the next begins where it ends
+        self.names := []                   # and where its name begins
+        self.sets := []                    # bits_of
+        self.paths := []
+        self.numbers := []                 # of the folders
+        self.odd := []                     # those with letters that are not ASCII
+        self.kept := []                    # [query, those that fit], each one narrower than the one before
+    }
+    proc count() { return length(self.paths) }
+
+    proc shown(number, path): String { return self.labels[number] == "" ? path : self.labels[number] + (str_find(path, "/") < 0 ? "/" : " • ") + path }
+    proc add(number: Int, path: String) {
+        alloc text := self.shown(number, path)
+        alloc b: Bytes := string_bytes(text)
+        alloc n := length(b)
+        alloc plain := length(text) == n
+        if not plain {
+            b := fuzzy.bytes_of(text, [])[0]
+            n := length(b)
+            append(self.odd, length(self.paths))
+        }
+        if self.size + n > length(self.b) {
+            alloc more := bytes_repeat(0, length(self.b))
+            self.b := self.b + more
+            self.low := self.low + more
+        }
+        alloc all: Bytes := self.b
+        alloc low: Bytes := self.low
+        alloc at := self.size
+        alloc name := at
+        alloc set := 0
+        for c in b {
+            all[at] := c
+            alloc s := c >= 65 and c <= 90 ? c + 32 : c
+            low[at] := s
+            set := set | BITS[s]
+            at += 1
+            if c == 47 { name := at }
+        }
+        if not plain {
+            alloc small: Bytes := fuzzy.bytes_of(text, [])[1]
+            bytes_copy(small, 0, low, self.size, n)
+            set := bits_of(small)
+        }
+        append(self.names, name)
+        append(self.sets, set)
+        append(self.paths, path)
+        append(self.numbers, number)
+        self.size := at
+        append(self.starts, at)
+        return none
+    }
+
+    # Which ones can fit to a query: those that fitted to a shorter one, or all.
+    proc candidates(q) {
+        loop length(self.kept) > 0 {
+            alloc last := self.kept[-1]
+            if last[0].text == q.text or is_narrower(q, last[0]) { return last[1] }
+            list_pop(self.kept)
+        }
+        return length(q.known) > 0 ? self.odd : none
+    }
+
+    # -> [the indices of the best `most` and more, not in order, how many fit]; none when stop() has become true.
+    # First all that have the letters are looked for, which is quick. How good they are counts only for those that can be among the best: a
+    # name that begins so is always better than one that has the letters, and that better than a folder. For several pieces that adds up.
+    proc fitting(q, most: Int, stop: Proc) {
+        alloc from_these := self.candidates(q)
+        alloc n := from_these == none ? self.count() : length(from_these)
+        alloc fits: [Int] := []
+        alloc kinds: [Int] := []
+        alloc many: [Int] := list_repeat(0, 2 * length(q.pieces) + 1)
+        alloc want := 0
+        for p in q.pieces { want := want | bits_of(p.low) }
+        alloc strange := length(q.known) > 0
+        alloc [k, end] := [0, 0]
+        loop k < n {
+            if stop() { return none }
+            end := k + SLICE < n ? k + SLICE : n
+            if strange { self.look_slow(q, from_these, k, end, fits) } else { self.look(q, from_these, k, end, want, fits, kinds, many) }
+            k := end
+        }
+        append(self.kept, [q, fits])
+        if strange or length(fits) <= most { return [fits, length(fits)] }
+        alloc worst := 0
+        alloc sum := many[0]
+        loop sum < most {
+            worst += 1
+            sum += many[worst]
+        }
+        alloc some: [Int] := fits
+        if worst < length(many) - 1 {
+            some := []
+            for k2, kind in kinds { if kind <= worst { append(some, fits[k2]) } }
+        }
+        alloc points: [Int] := []
+        alloc signs := [fuzzy.signs_of(p2) for p2 in q.pieces]
+        k := 0
+        n := length(some)
+        loop k < n {
+            if stop() { return none }
+            end := k + SLICE < n ? k + SLICE : n
+            self.weigh(q, signs, some, k, end, points)
+            k := end
+        }
+        if n <= most { return [some, length(fits)] }
+        # The best ones: all with more points than the last of them, and of those with as many the ones that come first.
+        alloc least := nth(points, most, true)
+        alloc out := []
+        alloc same: [Int] := []
+        for k3, p3 in points { if p3 > least { append(out, some[k3]) } elif p3 == least { append(same, some[k3]) } }
+        alloc room := most - length(out)
+        if length(same) <= room + most { return [[*out, *same], length(fits)] }
+        alloc keys: [Int] := []
+        k := 0
+        loop k < length(same) {
+            if k % SLICE == 0 and stop() { return none }
+            append(keys, self.key(q, same[k], least))
+            k += 1
+        }
+        alloc edge := nth(keys, room, false)
+        for k4, key in keys { if key <= edge { append(out, same[k4]) } }
+        return [out, length(fits)]
+    }
+    # Those that have all the letters in this order. kinds: 0 for a name that begins so, 1 for letters in the name, 2 for others.
+    proc look(q, from_these, k: Int, end: Int, want: Int, fits: [Int], kinds: [Int], many: [Int]) {
+        alloc sets: [Int] := self.sets
+        alloc starts: [Int] := self.starts
+        alloc names: [Int] := self.names
+        alloc low: Bytes := self.low
+        alloc pieces: List := q.pieces
+        loop k < end {
+            alloc i := from_these == none ? k : from_these[k]
+            k += 1
+            if sets[i] & want != want { continue }
+            alloc kind := 0
+            alloc fine := true
+            alloc [name, to] := [names[i], starts[i + 1]]
+            for p in pieces {
+                alloc small: Bytes := p.low
+                if not q.folders or name == starts[i] {
+                    if p.exact ? has_text(small, low, name, to) : has_letters(small, length(small), low, name, to) {
+                        if not fuzzy.is_beginning(p, low, name, to) { kind += 1 }
+                        continue
+                    }
+                }
+                kind += 2
+                if name == starts[i] or not (p.exact ? has_text(small, low, starts[i], to) : has_letters(small, length(small), low, starts[i], to)) {
+                    fine := false
+                    break
+                }
+            }
+            if not fine { continue }
+            append(fits, i)
+            append(kinds, kind)
+            many[kind] += 1
+        }
+        return none
+    }
+    # With letters that are not ASCII: only the few names that have some.
+    proc look_slow(q, from_these, k: Int, end: Int, fits: [Int]) {
+        loop k < end {
+            alloc i := from_these[k]
+            if self.told(q, i) != none { append(fits, i) }
+            k += 1
+        }
+        return none
+    }
+    # How good each of them is.
+    proc weigh(q, signs: List, some: [Int], k: Int, end: Int, points: [Int]) {
+        alloc starts: [Int] := self.starts
+        alloc names: [Int] := self.names
+        alloc b: Bytes := self.b
+        alloc low: Bytes := self.low
+        alloc in_name := not q.folders
+        loop k < end {
+            alloc i := some[k]
+            k += 1
+            alloc [from, name, to] := [starts[i], names[i], starts[i + 1]]
+            alloc sum := 0
+            for each, p in q.pieces {
+                alloc loose := not p.exact
+                alloc n := 0
+                if in_name or name == from {
+                    n := fuzzy.fit_points(p, signs[each], b, low, name, to, loose)
+                    if n > 0 { n += fuzzy.is_beginning(p, low, name, to) ? fuzzy.BEGINS + floor(length(p.b) * 100.0 / (to - name) + 0.5) : fuzzy.IN_NAME }
+                }
+                if n == 0 and name > from { n := fuzzy.fit_points(p, signs[each], b, low, from, to, loose) }
+                if n == 0 {
+                    sum := 0
+                    break
+                }
+                sum += n
+            }
+            append(points, sum)
+        }
+        return none
+    }
+    # What decides between files with the same points, as a number: see fuzzy.before.
+    proc key(q, i: Int, sum: Int): Int {
+        alloc [from, name, to] := [self.starts[i], self.names[i], self.starts[i + 1]]
+        alloc head := name - from
+        alloc [x, y] := [1 << 20, 0]                     # from the first letter to the last, in the whole
+        alloc [name_x, name_y] := [1 << 20, 0]           # and in the name
+        for p in q.pieces {
+            if not q.folders or name == from {
+                if fuzzy.fit(p, self.b, self.low, name, to, not p.exact) > 0 {
+                    alloc [f, l] := fuzzy.is_beginning(p, self.low, name, to) ? [0, length(p.b)] : fuzzy.ends(length(p.b), to - name)
+                    if f < name_x { name_x := f }
+                    if l > name_y { name_y := l }
+                    continue
+                }
+            }
+            if fuzzy.fit(p, self.b, self.low, from, to, not p.exact) == 0 { continue }
+            alloc [f2, l2] := fuzzy.ends(length(p.b), to - from)
+            if f2 < head { if f2 < x { x := f2 } } elif f2 - head < name_x { name_x := f2 - head }
+            if l2 > head {
+                if f2 < head { name_x := 0 }
+                if l2 - head > name_y { name_y := l2 - head }
+            } elif l2 > y { y := l2 }
+        }
+        alloc wide := x < 1 << 20 ? (name_y > 0 ? name_y + head - 1 - x : y - x) : name_y - name_x
+        alloc key := (name_y > 0 ? 0 : 1 << 39) + (wide << 26) + ((to - from) << 13)
+        if sum > fuzzy.IN_NAME { key += ((sum < fuzzy.BEGINS and name_y > 0 ? name_y - name_x : 0) << 52) + ((to - name) << 40) }
+        return key
+    }
+    proc item(i) {
+        alloc text := self.shown(self.numbers[i], self.paths[i])
+        alloc at := length(text)
+        loop at > 0 and text[at - 1] != "/" { at -= 1 }
+        return {name: text[at:], folder: at == 0 ? "" : text[:at - 1], path: self.whole(i), i: i}
+    }
+    proc whole(i) {
+        alloc f := self.folders[self.numbers[i]]
+        return (f == "/" ? "" : f) + "/" + self.paths[i]
+    }
+    proc told(q, i) {
+        alloc it := self.item(i)
+        return fuzzy.file(q, it.name, it.folder, it.path)
+    }
+
+    # The answer to a question, or none when stop() has become true.
+    proc find(text: String, most: Int, stop: Proc) {
+        alloc q := fuzzy.query(text)
+        if q.plain == "" { return {files: [], count: 0} }
+        alloc r := self.fitting(q, most, stop)
+        if r == none { return none }
+        alloc rows := []
+        for i in r[0] {
+            alloc it := self.item(i)
+            append(rows, [it, fuzzy.file(q, it.name, it.folder, it.path)])
+        }
+        rows := order.sorted(rows, proc(a, b) { return fuzzy.before(q, a[0], b[0], a[1], b[1]) })
+        return {files: [[self.numbers[x[0].i], self.paths[x[0].i], x[1].points, x[1].name, x[1].folder] for x in rows[:most]], count: r[1]}
+    }
+}
+
+# All of them, side by side.
+proc has_text(small: Bytes, low: Bytes, from: Int, to: Int): Bool {
+    loop from + length(small) <= to {
+        if fuzzy.begins_at(small, low, from, to) { return true }
+        from += 1
+    }
+    return false
+}
+proc has_letters(small: Bytes, m: Int, low: Bytes, from: Int, to: Int): Bool {
+    alloc k := 0
+    loop from < to {
+        if low[from] == small[k] or small[k] == 47 and low[from] == 92 {
+            k += 1
+            if k == m { return true }
+        }
+        from += 1
+    }
+    return false
+}
+
+# The k-th biggest (or smallest) of them, from 1 on.
+proc nth(all: [Int], k: Int, big: Bool): Int {
+    alloc some: [Int] := all[0:length(all)]
+    alloc [lo, hi] := [0, length(some) - 1]
+    k := big ? length(some) - k : k - 1
+    if k < 0 { k := 0 }
+    if k > hi { k := hi }
+    loop lo < hi {
+        alloc pivot := some[(lo + hi) // 2]
+        alloc [i, j] := [lo, hi]
+        loop i <= j {
+            loop some[i] < pivot { i += 1 }
+            loop some[j] > pivot { j -= 1 }
+            if i <= j {
+                alloc x := some[i]
+                some[i] := some[j]
+                some[j] := x
+                i += 1
+                j -= 1
+            }
+        }
+        if k <= j { hi := j } elif k >= i { lo := i } else { break }
+    }
+    return some[k]
+}
+
+# Does everything that fits to q fit to `old` too?
+proc is_narrower(q, old): Bool {
+    if old.exact or q.exact or length(old.pieces) > length(q.pieces) { return false }
+    for k, p in old.pieces {
+        alloc now := q.pieces[k]
+        if p.exact or now.exact { return false }
+        if p.plain == now.plain { continue }
+        if k < length(old.pieces) - 1 or now.plain[:length(p.plain)] != p.plain { return false }
+    }
+    return true
+}
+
+# --- the process ----------------------------------------------------------------------------
+
+proc specs_walk(specs) { return [[number, walk.Walk(spec), engine.Gate(spec), spec.folder] for number, spec in specs] }
+
+class Reading {
+    proc init(order) {
+        self.number := order.read
+        self.names := Names([s.folder for s in order.folders], number_labels(order.folders, order.labels ?? []))
+        self.walks := []
+        self.began := clock_us()
+        self.seen := {}
+        self.doubles := false
+        for spec in order.folders { if has_key(spec, "back") { self.doubles := true } }
+        try { self.walks := specs_walk(order.folders) } except { }
+    }
+    # Goes on for some ms -> true at the end.
+    proc step(add) {
+        alloc end := clock_us() + STEP_US
+        loop length(self.walks) > 0 {
+            alloc [number, w, gate, folder] := self.walks[0]
+            if not w.step() {
+                self.walks := self.walks[1:]
+                continue
+            }
+            alloc some := w.take()
+            alloc names := none
+            proc is_beside(name) {
+                if names == none {
+                    names := {}
+                    for n in w.names { names[n] := true }
+                }
+                return has_key(names, name)
+            }
+            for [path, _] in some {
+                if not gate.lets(path, is_beside, false) { continue }
+                if self.doubles {
+                    alloc whole := folder + "\n" + path
+                    if has_key(self.seen, whole) { continue }
+                    self.seen[whole] := true
+                }
+                add(number, path)
+            }
+            if clock_us() > end { return false }
+        }
+        return true
+    }
+}
+proc number_labels(folders, labels) { return [labels[k] ?? "" for k, f in folders] }
+
+proc serve(args) {
+    alloc input := file_open("/dev/stdin", "rb")
+    alloc output := file_open("/dev/stdout", "wb")
+    alloc frames := engine.Frames()
+    alloc names := Names([], [])
+    alloc reading := none
+    alloc others := []                 # [id, Reading, most, paths]
+    alloc questions := []
+    alloc again := none                # a question that was answered while the names were read: at the end there is a second answer
+    alloc open := true
+    proc tell(value) { engine.write_all(output, engine.framed(value_to_bytes(value))) }
+    proc hear(wait) {
+        if not wait and length(tcp_poll([input], [], 0)[0]) == 0 { return none }
+        alloc some := tcp_read(input, 1 << 16)
+        if length(some) == 0 {
+            open := false
+            return none
+        }
+        frames.add(some)
+        loop true {
+            alloc b := frames.next()
+            if b == none { return none }
+            alloc order := bytes_to_value(b)
+            if has_key(order, "read") { reading := Reading(order) } elif has_key(order, "list") {
+                append(others, [order.id, Reading({read: 0, folders: order.list}), order.most ?? 1 << 40, []])
+            } elif has_key(order, "find") { questions := [*[q for q in questions if not has_key(q, "find")], order] } else { append(questions, order) }
+        }
+    }
+    loop open {
+        hear(reading == none and length(others) == 0 and length(questions) == 0)
+        if length(questions) > 0 {
+            alloc order := questions[0]
+            questions := questions[1:]
+            alloc now := names.count() == 0 and reading != none ? reading.names : names
+            if has_key(order, "find") {
+                alloc r := now.find(order.find, order.most ?? 512, proc() {
+                    hear(false)
+                    for q in questions { if has_key(q, "find") { return true } }
+                    return not open
+                })
+                again := reading != none ? order : none
+                if r != none { tell({id: order.id, files: r.files, count: r.count, more: reading != none}) }
+            } else {
+                if reading != none {
+                    # The whole list is asked for: not before it is there.
+                    append(questions, order)
+                } else { tell({id: order.id, paths: [[now.numbers[i], p] for i, p in now.paths], more: false}) }
+            }
+        }
+        if reading != none {
+            alloc into := reading.names
+            into.kept := []
+            if reading.step(proc(number, path) { into.add(number, path) }) {
+                names := into
+                alloc took := clock_us() - reading.began
+                alloc number := reading.number
+                reading := none
+                tell({read: number, count: names.count(), ms: took // 1000})
+                if again != none and length([q for q in questions if has_key(q, "find")]) == 0 { append(questions, again) }
+                again := none
+            }
+        }
+        if length(others) > 0 {
+            alloc one := others[0]
+            alloc end := one[1].step(proc(number, path) { append(one[3], [number, path]) })
+            if length(one[3]) >= one[2] {
+                one[3] := one[3][:one[2]]
+                end := true
+            }
+            if end or length(one[3]) > 2000 {
+                tell({id: one[0], paths: one[3], more: not end})
+                one[3] := []
+            }
+            if end { others := others[1:] }
+        }
+    }
+    return none
+}

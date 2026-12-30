@@ -1,0 +1,583 @@
+;;;omg
+
+# tools/code/search/open.omg
+#
+# Quick open: files by a few letters of their path (Ctrl+P), those used last
+# first; "name:12:3" goes to a line, "name@symbol" to a symbol in the file that
+# is chosen, an address opens a link. Besides, ":12" for the text one is in,
+# "::500" for a place counted in characters, and "%" for text in all files.
+#
+# As in VS Code the points and the order come from fuzzy.omg; the names of all
+# files are kept by a process (names.omg), so that typing never waits.
+
+import "std/path" as path
+import "std/str" as str
+import "../base/fuzzy.omg" as fuzzy
+import "../base/order.omg" as order
+import "../base/uri.omg" as uris
+import "../files/icons.omg" as icons
+import "../files/labels.omg" as labels
+import "../editor/wrap.omg" as wrap
+import "match.omg" as match_rows
+
+alloc MOST := 512                      # files that are shown
+alloc SOON := 200                      # ms until those used last are shown without waiting for the others
+alloc LOOK := 75                       # ms until a match is looked at in its file
+alloc TEXT_FILES := 30                 # files with matches that are shown for "%"
+alloc TEXT_ROWS := 10                  # and matches in each
+
+# --- "name:12:3" -----------------------------------------------------------------------
+
+proc digit(c) { return c >= "0" and c <= "9" }
+# What stands at the end of a text and means a place: ":12", ":12:3", "#12", "(12,3)", ":line 12", ":12-14".
+# -> {text: what is before it, range: [line, column, line, column] from 1 on}, or none.
+proc range_in(text: String): Dict? {
+    alloc n := length(text)
+    alloc start := 0
+    loop start < n {
+        alloc i := start
+        if text[i] in " \t" { i += 1 }
+        if i < n and text[i] in "#:(" {
+            i += 1
+            if text[i:i + 5] == "line " { i += 5 }
+            alloc numbers := ["", "", "", ""]
+            proc number(k) {
+                loop i < n and digit(text[i]) {
+                    numbers[k] := numbers[k] + text[i]
+                    i += 1
+                }
+            }
+            number(0)
+            if i < n and text[i] in "#:," {
+                i += 1
+                number(1)
+            }
+            if i < n and text[i] == "-" {
+                i += 1
+                number(2)
+                if i < n and text[i] in "#:," {
+                    i += 1
+                    number(3)
+                }
+            }
+            if i < n and text[i] == ")" { i += 1 }
+            if i < n and text[i] == ":" { i += 1 }
+            loop i < n and text[i] in " \t" { i += 1 }
+            if i == n {
+                alloc [a, b, c, d] := [m == "" or length(m) > 9 ? 0 : int(m) for m in numbers]
+                if numbers[0] == "" { return {text: text[:start], range: [1, 1, 1, 1]} }
+                alloc first := numbers[1] == "" ? 1 : b
+                return {text: text[:start], range: numbers[2] == "" ? [a, first, a, first] : [a, first, c, numbers[3] == "" ? 1 : d]}
+            }
+        }
+        start += 1
+    }
+    return none
+}
+# The same, but "@" in it means a symbol unless it is part of a name.
+proc range_of(text: String): Dict? {
+    if text == "" { return none }
+    alloc at := str_find(text, "@")
+    if at == 0 or at > 0 and range_in(text[at + 1:]) == none { return none }
+    return range_in(text)
+}
+
+# A place that somebody has written, from 1 on and in characters, as one of the text.
+proc place_in(model, line: Int, column: Int): [Int] {
+    alloc l := line < 1 ? 0 : line - 1
+    if l >= model.line_count() { return [model.line_count() - 1, model.line_length(model.line_count() - 1)] }
+    alloc text := model.line_text(l)
+    return [l, length(string_bytes(text[:column < 1 ? 0 : column - 1]))]
+}
+proc place_of(model, r: [Int]): [Int] { return [*place_in(model, r[0], r[1]), *place_in(model, r[2], r[3])] }
+
+# --- where one was -----------------------------------------------------------------------
+
+# Files are shown while one goes through the list; this brings back what was there when nothing is taken.
+class Look {
+    proc init(wb) {
+        self.wb := wb
+        self.was := none
+        self.shown := none
+        self.timer := 0
+    }
+    proc begin() {
+        self.end()
+        self.was := none
+    }
+    # Shows a file, or a place in it, without giving it the keyboard.
+    proc at(uri, range, fn) {
+        alloc e := self.wb.editors
+        if self.was == none {
+            alloc p := e.active
+            self.was := {page: p, state: p == none ? {} : p.state()}
+        }
+        alloc known := e.group.find(uri, none) != none
+        alloc page := e.open(uri, {preview: true, focus: false})
+        if page == none { return none }
+        if not known {
+            if self.shown != none and self.shown.group != none and self.shown != page { e.drop(self.shown) }
+            self.shown := page
+        }
+        if range != none and page.editor != none and page.editor.model != none {
+            page.reveal(range)
+            page.editor.decorate("look", [{range: range, style: "range"}])
+            self.marked := page
+        }
+        if fn != none { fn(page) }
+        return page
+    }
+    alloc marked := none
+    proc unmark() {
+        if self.marked != none and self.marked.editor != none { self.marked.editor.decorate("look", []) }
+        self.marked := none
+    }
+    proc soon(uri, range) {
+        self.end()
+        self.timer := self.wb.win.after(LOOK, proc() {
+            self.timer := 0
+            self.at(uri, range, none)
+        })
+    }
+    proc end() {
+        if self.timer != 0 { self.wb.win.cancel(self.timer) }
+        self.timer := 0
+        self.unmark()
+    }
+    # Back to how it was.
+    proc back() {
+        self.end()
+        if self.was == none { return none }
+        alloc was := self.was
+        self.was := none
+        if self.shown != none and self.shown.group != none and self.shown.preview and not self.shown.is_dirty() { self.wb.editors.drop(self.shown) }
+        self.shown := none
+        if was.page != none and was.page.group != none {
+            was.page.group.turn_to(was.page, false)
+            was.page.restore(was.state)
+        }
+    }
+    # What is shown stays, as it is.
+    proc stay() {
+        self.end()
+        self.was := none
+        self.shown := none
+    }
+}
+
+proc start(wb) {
+    alloc s := wb.search
+    alloc look := Look(wb)
+    proc get(id) { return wb.settings.get(id) }
+    proc pinned() { return get("workbench.editor.enablePreviewFromQuickOpen") != true or get("workbench.editor.enablePreview") == false }
+
+    # Opens what was chosen. how: that of the quick pick.
+    proc show(uri, range, how) {
+        alloc always := pinned()
+        alloc keep := how.background or (how.ctrl ?? false) or always
+        alloc side := (how.alt ?? false) or always and (how.ctrl ?? false) or (how.beside ?? false)
+        if side { look.back() } else { look.stay() }
+        alloc page := wb.editors.open(uri, {preview: not keep, focus: not how.background, **(side ? {side: true} : {})})
+        if page != none and range != none {
+            if page.editor != none and page.editor.model != none { page.reveal(place_of(page.editor.model, range)) }
+        }
+        return page
+    }
+    proc side_button(uri, range) {
+        alloc down := get("workbench.editor.openSideBySideDirection") == "down"
+        return {icon: down ? "split-vertical" : "split-horizontal", tip: down ? "Open to the Bottom" : "Open to the Side", run: proc(item) {
+            show(uri, range(), {background: false, beside: true})
+            return "close"
+        }}
+    }
+
+    # --- "": files ---
+
+    alloc range := none                # of what was typed last
+    alloc filter := none               # and what of it is looked for
+    alloc chosen := none               # the row that was looked at last, for "@"
+    alloc symbols := none              # the finder for "@" while it is at work
+    proc now_range() { return range }
+    proc icon_of(p, uri) { return proc(x, y, size) { return icons.draw(wb, p == "" ? uri : p, {}, x, y, size) } }
+    proc is_dirty(uri) {
+        for m in wb.files.dirty() { if m.uri == uri { return true } }
+        return false
+    }
+    proc row(uri, name, folder, marks, detail_marks) {
+        return {text: name, detail: folder, icon: icon_of(uris.to_path(uri), uri), marks: marks, detail_marks: detail_marks, uri: uri, tip: labels.tilde(uris.to_path(uri)), buttons: [side_button(uri, now_range)]}
+    }
+    proc old_row(r, marks, detail_marks) {
+        alloc p := uris.to_path(r.uri)
+        alloc it := row(r.uri, p == "" ? r.title : path.basename(p), p == "" ? r.place : labels.relative(wb.folders, path.dirname(p)), marks, detail_marks)
+        alloc dirty := is_dirty(r.uri)
+        append(it.buttons, {icon: dirty ? "circle-filled" : "close", tip: "Remove from Recently Opened", always: dirty, run: proc(item) {
+            s.forget(r.uri)
+            return "remove"
+        }})
+        it.old := true
+        return it
+    }
+    # Those used last that fit.
+    proc history(q) {
+        alloc out := []
+        if q.plain == "" { return [old_row(r, none, none) for r in s.recent()] }
+        if get("search.quickOpen.includeHistory") == false { return out }
+        for r in s.recent() {
+            alloc p := uris.to_path(r.uri)
+            if p == "" and r.uri[:9] != "untitled:" { continue }
+            alloc it := {name: p == "" ? r.title : path.basename(p), folder: q.folders and p != "" ? labels.relative(wb.folders, path.dirname(p)) : "", path: q.folders ? p : "", r: r}
+            alloc x := fuzzy.file(q, it.name, it.folder, it.path, {tight: true})
+            if x != none { append(out, [it, x]) }
+        }
+        if get("search.quickOpen.history.filterSortOrder") != "recency" { out := order.sorted(out, proc(a, b) { return fuzzy.before(q, a[0], b[0], a[1], b[1]) }) }
+        return [old_row(o[0].r, o[1].name, o[1].folder) for o in out]
+    }
+    # A path that somebody has written and that is a file.
+    proc is_a_file(p) {
+        try {
+            alloc info := file_info(p, true)
+            return info != none and info.kind == "file"
+        } except { return false }
+    }
+    proc written(text) {
+        if str_find(text, "/") < 0 { return none }
+        alloc p := text[:2] == "~/" ? (env_get("HOME") ?? "") + text[1:] : text
+        return path.is_abs(p) and is_a_file(p) ? path.normalize(p) : none
+    }
+    proc is_link(text): Bool {
+        alloc at := str_find(text, "://")
+        if at < 2 { return false }
+        for c in text[:at] { if not (str.is_alnum(c) or c in "+.-") { return false } }
+        return true
+    }
+    alloc answer := none               # give() of the text as it is now, which may only have got a ":12" since the question
+    alloc waiting := false
+    alloc now_turn := 0
+    proc files(text) {
+        alloc turn := now_turn + 1
+        now_turn := turn
+        proc give(rows, more := false) {
+            if now_turn != turn { return none }
+            waiting := more
+            return answer(rows, more)
+        }
+        waiting := true
+        alloc q := fuzzy.query(text)
+        alloc old := history(q)
+        alloc first := length(old) == 0 ? [] : [{kind: "line", text: "recently opened"}, *old]
+        if q.plain == "" { return give(first) }
+        alloc known := {}
+        for o in old { known[o.uri] := true }
+        alloc answered := false
+        proc all(rows, more) {
+            if more and length(rows) == 0 { return none }
+            answered := true
+            rows := [r for r in rows if not has_key(known, r.uri)]
+            return give(length(rows) == 0 ? (length(first) == 0 ? [{text: "No matching results", nothing: true}] : first) : [*first, {kind: "line", text: "file results"}, *rows], more)
+        }
+        alloc one := written(text)
+        if one != none {
+            alloc [name, folder] := [path.basename(one), labels.relative(wb.folders, path.dirname(one))]
+            return all([row(uris.of_path(one), name, folder, [[0, length(name)]], [[0, length(folder)]])], false)
+        }
+        s.find(text, MOST, proc(found, more) {
+            alloc rows := []
+            for [p, points, marks, folder_marks] in found {
+                append(rows, row(uris.of_path(p), path.basename(p), labels.relative(wb.folders, path.dirname(p)), marks, folder_marks))
+            }
+            # What was written may be the whole path of a file that the settings leave out.
+            if str_find(text, "/") >= 0 and not path.is_abs(text) {
+                for f in wb.folders {
+                    alloc p2 := path.normalize(path.join(f, text))
+                    if text[-1:] == "/" or not is_a_file(p2) { continue }
+                    alloc uri := uris.of_path(p2)
+                    alloc it := row(uri, path.basename(p2), labels.relative(wb.folders, path.dirname(p2)), [], [])
+                    alloc x := fuzzy.file(q, it.text, it.detail, p2)
+                    if x != none {
+                        it.marks := x.name
+                        it.detail_marks := x.folder
+                    }
+                    rows := [it, *[r for r in rows if r.uri != uri]]
+                }
+            }
+            return all(rows, more)
+        })
+        # Those used last do not wait for long.
+        return wb.win.after(SOON, proc() { return not answered and length(first) > 0 ? give(first, true) : none })
+    }
+    proc link(address) {
+        return {text: "$(link-external) Open Link", detail: address, nothing: false, "run": proc(item, how) { return wb.commands.run("vscode.open", [address]) }}
+    }
+
+    wb.quick.add("", {
+        hint: "Search files by name (append : to go to line or @ to go to symbol), or paste a link", help: "Go to File", key: "workbench.action.quickOpen", context: "inFilesPicker", filter: false,
+        start: proc() {
+            # The names are read anew each time; until they are there the old ones answer.
+            if length(wb.folders) > 0 { s.read() }
+            look.begin()
+            range := none
+            filter := none
+            chosen := none
+            symbols := none
+            return get("workbench.quickOpen.preserveInput") == true ? (wb.quick.last[""] ?? "") : ""
+        },
+        items: proc(text, give) {
+            if is_link(text) {
+                alloc bad := str_find(text, " ") >= 0 or str_find(text, "\\") >= 0 or str.lower(text[:str_find(text, ":")]) in ["command", "data", "javascript"]
+                return give([bad ? {text: "Invalid Link", detail: "Enter a valid link to open it from Quick Open.", nothing: true} : link(text)])
+            }
+            alloc r := range_of(text)
+            range := r == none ? none : r.range
+            alloc wanted := r == none ? text : r.text
+            # "@" after something: a symbol of the file that was chosen.
+            alloc at := str.last_index_of(wanted, "@")
+            alloc finder := wb.quick.finders["@"] ?? none
+            if at > 0 and chosen != none and finder != none and not ("@" in chosen.text and at == str_find(wanted, "@")) {
+                symbols := finder
+                return look.at(chosen.uri, none, proc(page) { return finder.items(str.trim(wanted[at + 1:]), give) })
+            }
+            if symbols != none {
+                symbols := none
+                look.back()
+            }
+            answer := give
+            if r != none and filter == wanted { return waiting ? none : give(none) }
+            filter := wanted
+            return files(wanted)
+        },
+        run: proc(item, how) {
+            if symbols != none {
+                look.stay()
+                alloc fn := symbols["run"]
+                return fn(item, how)
+            }
+            return show(item.uri, range, how)
+        },
+        on_move: proc(item) {
+            if symbols != none {
+                alloc fn := symbols.on_move
+                return fn == none ? none : fn(item)
+            }
+            if item != none and has_key(item, "uri") { chosen := item }
+        },
+        on_close: proc(taken) {
+            if symbols != none and symbols.on_close != none {
+                alloc fn := symbols.on_close
+                fn(taken)
+            }
+            symbols := none
+            return taken ? look.end() : look.back()
+        }
+    })
+
+    # --- ":": lines ---
+
+    alloc from_zero := wb.storage.get("search.offset.zero", false)
+    proc text_now() {
+        alloc p := wb.editors.active
+        return p == none or p.editor == none or p.editor.model == none ? none : p
+    }
+    proc number(text) {
+        text := str.trim(text)
+        alloc sign := text[:1] == "-" ? -1 : 1
+        if text[:1] in ["-", "+"] { text := text[1:] }
+        alloc k := 0
+        loop k < length(text) and k < 10 and digit(text[k]) { k += 1 }
+        return k == 0 ? none : sign * int(text[:k])
+    }
+    # Columns as they are seen, with tabs as wide as they are.
+    proc seen(page, place) {
+        alloc wide := page.editor.tab_size()
+        alloc x := 0
+        for c in page.editor.model.line_text(place[0]) {
+            if place[1] <= 0 { break }
+            place := [place[0], place[1] - length(string_bytes(c))]
+            x += c == "\t" ? wide - x % wide : width(c)
+        }
+        return x
+    }
+    proc unseen(page, line, want) {
+        alloc wide := page.editor.tab_size()
+        alloc [x, at] := [0, 0]
+        for c in page.editor.model.line_text(line) {
+            alloc next := x + (c == "\t" ? wide - x % wide : width(c))
+            if want < next { return want - x < next - want or want == x ? at : at + length(string_bytes(c)) }
+            x := next
+            at += length(string_bytes(c))
+        }
+        return at
+    }
+    # Where the text means to go: {text: what the row says, place}
+    proc parsed(page, text) {
+        alloc m := page.editor.model
+        if text[:1] == ":" {
+            alloc all := m.text()
+            alloc n := length(all)
+            alloc i := number(text[1:])
+            if i == none { return {text: from_zero ? f"Type a character position to go to (from 0 to {n - 1})." : f"Type a character position to go to (from 1 to {n}).", offset: true} }
+            alloc back := i < 0
+            if not from_zero { i -= i > 0 ? 1 : (i < 0 ? -1 : 0) }
+            if back { i += n }
+            i := i < 0 ? 0 : (i > n ? n : i)
+            alloc place := m.place(length(string_bytes(all[:i])))
+            return {text: f"Press 'Enter' to go to line {place[0] + 1} at column {seen(page, place) + 1}.", place: place, offset: true}
+        }
+        alloc parts := str.split(str.replace(str.replace(text, ",", ":"), "#", ":"), ":")
+        alloc count := m.line_count()
+        alloc line := number(parts[0])
+        if line == none { return {text: f"Type a line number to go to (from 1 to {count})."} }
+        if line < 0 { line := count + 1 + line }
+        line := line < 1 ? 1 : (line > count ? count : line)
+        alloc wide := seen(page, [line - 1, m.line_length(line - 1)]) + 1
+        alloc column := length(parts) > 1 ? number(parts[1]) : none
+        if column == none {
+            return {text: length(parts) < 2 ? f"Press 'Enter' to go to line {line} or enter colon : to add a column number." : f"Press 'Enter' to go to line {line} or enter a column number (from 1 to {wide}).", place: [line - 1, 0]}
+        }
+        if column < 0 { column := wide + column }
+        column := column < 1 ? 1 : (column > wide ? wide : column)
+        return {text: f"Press 'Enter' to go to line {line} at column {column}.", place: [line - 1, unseen(page, line - 1, column - 1)]}
+    }
+    wb.quick.add(":", {
+        hint: "", help: "Go to Line/Column", key: "workbench.action.gotoLine", context: "inLineNavigationPicker", filter: false,
+        start: proc() {
+            look.begin()
+            return ""
+        },
+        items: proc(text, give) {
+            alloc page := text_now()
+            if page == none { return give([{text: "Open a text editor first to go to a line or an offset.", nothing: true}]) }
+            if look.was == none { look.was := {page: page, state: page.state()} }
+            alloc r := parsed(page, str.trim(text))
+            look.unmark()
+            if (r.place ?? none) != none {
+                alloc spot := [*r.place, *r.place]
+                page.editor.show_place(r.place, "center")
+                page.editor.decorate("look", [{range: spot, style: "range"}])
+                look.marked := page
+            }
+            alloc buttons := r.offset ?? false ? [{icon: "index-zero", tip: "Toggle Zero-Based Offset", always: true, run: proc(item) {
+                from_zero := not from_zero
+                wb.storage.set("search.offset.zero", from_zero)
+                return "refresh"
+            }}] : []
+            return give([{text: r.text, place: r.place ?? none, buttons: buttons, nothing: (r.place ?? none) == none and length(buttons) == 0}])
+        },
+        run: proc(item, how) {
+            alloc page := text_now()
+            if page == none or item.place == none { return none }
+            if how.side or how.alt { look.back() } else { look.stay() }
+            if how.side or how.alt { page := wb.editors.open(page.uri, {side: true}) }
+            page.reveal([*item.place, *item.place])
+            return how.background ? none : page.focus()
+        },
+        on_close: proc(taken) { return taken ? look.end() : look.back() }
+    })
+    wb.commands.add("workbench.action.gotoLine", {title: "Go to Line/Column...", category: "", run: proc(args) { return wb.quick.open(":") }})
+    wb.commands.add("workbench.action.gotoOffset", {title: "Go to Offset...", category: "", run: proc(args) { return wb.quick.open("::", {keep: true}) }})
+    wb.menus.add("menubar/go", {command: "workbench.action.gotoLine", title: "Go to Line/Column...", group: "5_infile_nav@1"})
+
+    # --- "%": text ---
+
+    alloc end_search := none
+    proc stop() {
+        if end_search != none { end_search() }
+        end_search := none
+    }
+    proc open_view(text) { return wb.commands.run("workbench.action.findInFiles", {query: text, triggerSearch: true}) }
+    wb.quick.add("%", {
+        hint: "Search for text in your workspace files.", help: "Search for Text", key: "workbench.action.quickTextSearch", context: "inTextSearchPicker", filter: false,
+        start: proc() {
+            look.begin()
+            return get("search.quickAccess.preserveInput") == true ? (wb.quick.last["%"] ?? "") : ""
+        },
+        items: proc(text, give) {
+            stop()
+            if text == "" { return give([{text: "Enter a term to search for across your files.", nothing: true}]) }
+            alloc found := []
+            alloc last := 0
+            proc rows() {
+                alloc here := wb.editors.active == none ? "" : uris.to_path(wb.editors.active.uri)
+                alloc files := order.sorted(found, proc(a, b) { return a[0] == here ? -1 : (b[0] == here ? 1 : order.paths(a[0], b[0])) })
+                alloc out := []
+                for n, f in files {
+                    alloc [p, _, lines, _] := f
+                    if n == TEXT_FILES {
+                        append(out, {text: "See More Files", icon: "search", "run": proc(item, how) { return open_view(text) }})
+                        break
+                    }
+                    alloc uri := is_whole(p) ? uris.of_path(p) : p
+                    append(out, {text: path.basename(p), detail: labels.relative(wb.folders, path.dirname(p)), icon: icon_of(p, uri), uri: uri, buttons: [side_button(uri, proc() { return none })], tip: labels.tilde(p),
+                        "run": proc(item, how) { return show(uri, none, how) }})
+                    alloc k := 0
+                    for l in lines {
+                        for m in match_rows.all(l) {
+                            if k >= TEXT_ROWS { break }
+                            k += 1
+                            alloc shown := str.trim_left(m.before) + m.inside + m.after
+                            alloc from := length(str.trim_left(m.before))
+                            append(out, {text: shown, marks: [[from, from + length(m.inside)]], key: "" + (m.range[0] + 1), uri: uri, range: m.range, icon: nothing, buttons: [{icon: "go-to-search", tip: "Open in Search View", run: proc(item) {
+                                open_view(text)
+                                return "close"
+                            }}], "run": proc(item, how) {
+                                alloc page := show(uri, none, how)
+                                return page == none ? none : page.reveal(item.range)
+                            }})
+                        }
+                        if k >= TEXT_ROWS {
+                            append(out, {text: "More", icon: "search", "run": proc(item, how) { return open_view(text) }})
+                            break
+                        }
+                    }
+                }
+                return out
+            }
+            end_search := s.text({text: text, regex: false, same_case: false, word: false, use_excludes: true}, {most: get("search.maxResults") ?? 1 << 30}, proc(some) {
+                found := [*found, *some]
+                if clock_ms() - last > 100 and length(found) <= TEXT_FILES * 4 {
+                    last := clock_ms()
+                    give(rows(), true)
+                }
+            }, proc(end) {
+                end_search := none
+                give(end.wrong != "" ? [{text: end.wrong, nothing: true}] : (length(found) == 0 ? [{text: "No matching results", nothing: true}] : rows()))
+            })
+            return none
+        },
+        run: proc(item, how) { return none },
+        on_move: proc(item) {
+            if item != none and has_key(item, "range") { return look.soon(item.uri, item.range) }
+        },
+        on_close: proc(taken) {
+            stop()
+            return taken ? look.end() : look.back()
+        }
+    })
+    wb.commands.add("workbench.action.quickTextSearch", {title: "Quick Search", category: "Search", run: proc(args) {
+        alloc e := wb.editor()
+        alloc text := ""
+        if e != none and e.focused() {
+            alloc s0 := e.selections[0]
+            if s0[0] == s0[2] and s0[1] != s0[3] { text := e.model.text_in(s0) }
+        }
+        return wb.quick.open("%" + text)
+    }})
+
+    # --- commands ---
+
+    wb.commands.add("workbench.action.quickOpen", {title: "Go to File...", category: "", run: proc(args) { return wb.quick.open(type_of(args) == 4 ? args : "", {keep: type_of(args) == 4}) }})
+    wb.commands.add("workbench.action.quickOpenPreviousEditor", {title: "", category: "", run: proc(args) { return wb.quick.open("", {at: 1}) }})
+    wb.commands.add("workbench.action.openPreviousEditorFromHistory", {title: "Quick Open Previous Editor from History", category: "", run: proc(args) { return wb.quick.open("", {navigate: 1, hide_input: true, at: 1}) }})
+    wb.menus.add("menubar/go", {command: "workbench.action.quickOpen", title: "Go to File...", group: "3_global_nav@1"})
+    proc clear() { return s.keep([]) }
+    wb.commands.add("workbench.action.clearEditorHistory", {title: "Clear Editor History", category: "", run: proc(args) {
+        return wb.ask("Do you want to clear the history of recently opened editors?", "This action is irreversible!", ["Clear"], proc(title) { if title != none { clear() } })
+    }})
+    wb.commands.add("workbench.action.clearEditorHistoryWithoutConfirm", {title: "Clear Editor History without Confirmation", category: "", run: proc(args) { return clear() }})
+    return none
+}
+
+proc is_whole(p: String): Bool { return p[:1] == "/" or p[1:2] == ":" }
+
+# Room for an icon.
+proc nothing(x, y, size) { return none }
+proc width(c: String): Int { return wrap.is_wide(ascii(c)) or fuzzy.is_emoji(ascii(c)) ? 2 : 1 }

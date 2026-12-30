@@ -1,0 +1,202 @@
+;;;omg
+
+# tools/code/search/service.omg
+#
+# `wb.search`: what other parts want to know about the files of the folders,
+# and the files that were used last.
+#
+#     wb.search.files(proc(paths) { ... })                       # all files, without those that settings and .gitignore leave out
+#     wb.search.find_files({includes: "**/*.ts", excludes: "test", use_excludes: true, folder: none or a path}, 1000, proc(paths) { ... })
+#     wb.search.text({text, regex, same_case, word, includes, ...}, {most: 100}, proc(files) { ... }, proc(end) { ... }) -> stop
+#     wb.search.recent()                                         # [{uri, title, place}, ...], the one in use first
+#
+# Paths are whole. The names are kept by a process of names.omg, that of the
+# text by those of engine.omg; both start when they are first needed.
+
+import "std/path" as path
+import "../base/event.omg" as event
+import "../base/glob.omg" as glob
+import "../base/run.omg" as run
+import "../base/uri.omg" as uris
+import "../files/labels.omg" as labels
+import "client.omg" as client
+import "engine.omg" as engine
+import "query.omg" as query
+
+alloc MOST_RECENT := 200
+
+proc is_file(uri: String): Bool { return uri[:5] == "file:" }
+proc is_below(p: String, folder: String): Bool { return folder == "/" or p[:length(folder) + 1] == folder + "/" }
+
+class Service {
+    proc init(wb) {
+        self.wb := wb
+        self.names := none                 # the process that knows the names
+        self.frames := none
+        self.turn := 0
+        self.asked := {}                   # number of a question -> proc
+        self.readings := 0
+        self.stale := true
+        self.recents := none
+        self.on_recent := event.Event()
+        wb.on_folders.on(proc(e) {
+            self.recents := none
+            self.stale := true
+        })
+        wb.editors.on_active.on(proc(p) { self.use(p) })
+        wb.files.on_disk.on(proc(e) {
+            if length(e.created ?? []) + length(e.deleted ?? []) > 0 { self.stale := true }
+            for p in e.deleted ?? [] { self.forget(uris.of_path(p)) }
+        })
+    }
+    proc folders() { return [{path: f, name: path.basename(f)} for f in self.wb.folders] }
+    proc how(folders) {
+        return {
+            folders: folders ?? self.folders(), home: env_get("HOME") ?? "/", any_case: false,
+            open: [uris.to_path(p.uri) for p in self.wb.editors.pages() if is_file(p.uri)],
+            get: proc(id, folder) { return self.wb.settings.get(id) }
+        }
+    }
+
+    # --- names ---
+
+    proc start() {
+        if self.names != none and self.names.running { return true }
+        self.frames := engine.Frames()
+        self.asked := {}
+        self.stale := true
+        try {
+            self.names := run.Program(self.wb.win, run.own("files"), {speaks: "bytes"}, {
+                hear: proc(b) { self.hear(b) },
+                ended: proc(_) { self.names := none }
+            })
+        } except { self.names := none }
+        return self.names != none
+    }
+    proc send(value) { return self.names.send(engine.framed(value_to_bytes(value))) }
+    proc hear(b) {
+        self.frames.add(b)
+        loop true {
+            alloc one := self.frames.next()
+            if one == none { return none }
+            alloc said := bytes_to_value(one)
+            alloc id := said.id ?? none
+            if id == none or not has_key(self.asked, "" + id) { continue }
+            alloc fn := self.asked["" + id].fn
+            if not (said.more ?? false) { dict_delete(self.asked, "" + id) }
+            fn(said)
+        }
+    }
+    # Read the names again: the disk may have changed. Until that is done the old ones answer.
+    proc read() {
+        if not self.start() { return false }
+        alloc folders := query.make({text: ""}, self.how(none)).folders
+        alloc several := length(self.wb.folders) > 1
+        self.readings += 1
+        self.stale := false
+        self.send({read: self.readings, folders: folders, labels: [several ? path.basename(f.folder) : "" for f in folders]})
+        self.specs := folders
+        return true
+    }
+    proc ask(order, fn) {
+        if not self.start() { return none }
+        if self.stale { self.read() }
+        self.turn += 1
+        self.asked["" + self.turn] := {fn: fn, find: has_key(order, "find")}
+        self.send({**order, id: self.turn})
+        return self.turn
+    }
+    proc path_of(specs, number, p) { return specs[number].folder == "/" ? "/" + p : specs[number].folder + "/" + p }
+
+    # The files that fit to some letters, the best first: fn([[path, points, marks of the name, marks of the folder], ...]). Who asked before gets no
+    # answer any more. While the names are read there is an answer with `true` behind it, and another one at the end.
+    proc find(text: String, most: Int, fn: Proc) {
+        for id in dict_keys(self.asked) { if self.asked[id].find { dict_delete(self.asked, id) } }
+        return self.ask({find: text, most: most}, proc(said) { fn([[self.path_of(self.specs, f[0], f[1]), f[2], f[3], f[4]] for f in said.files], said.more) })
+    }
+    proc files(fn: Proc) {
+        if length(self.wb.folders) == 0 { return self.wb.win.after(0, proc() { fn([]) }) }
+        return self.ask({all: true}, proc(said) { fn([self.path_of(self.specs, f[0], f[1]) for f in said.paths]) })
+    }
+    proc find_files(q: Dict, most: Int, fn: Proc) {
+        alloc folders := (q.folder ?? none) == none ? none : [{path: q.folder, name: path.basename(q.folder)}]
+        alloc made := query.make({text: "", **q}, self.how(folders))
+        alloc out := []
+        if made.wrong != "" or length(made.folders) == 0 or not self.start() { return self.wb.win.after(0, proc() { fn([]) }) }
+        return self.ask({list: made.folders, most: most}, proc(said) {
+            for f in said.paths { append(out, self.path_of(made.folders, f[0], f[1])) }
+            if not said.more { fn(out) }
+        })
+    }
+
+    # --- the text of files ---
+
+    # Finds text in all files, besides the view and with processes of its own: found([[path, count, rows, around], ...]), rows as in scan.omg.
+    # Returns a proc that ends it.
+    proc text(q: Dict, how: Dict, found: Proc, ended: Proc) {
+        alloc made := query.make(q, self.how(how.folders ?? none))
+        if made.wrong != "" {
+            self.wb.win.after(0, proc() { ended({limit: false, wrong: made.wrong, files: 0, bytes: 0, ms: 0}) })
+            return proc() { }
+        }
+        alloc c := client.Client(self.wb.win)
+        alloc [texts, loose] := self.texts(made.folders)
+        alloc order := {folders: made.folders, texts: texts, loose: loose}
+        if has_key(how, "most") { order.most := how.most }
+        c.search(order, proc(files) { found([[f[0] < 0 ? f[1] : self.path_of(made.folders, f[0], f[1]), f[2], f[3], f[4]] for f in files]) }, proc(end) {
+            c.leave()
+            ended(end)
+        })
+        return proc() { c.leave() }
+    }
+    # The texts of files that are open and not saved, and those that no folder has: [{path: Bytes}, [paths]].
+    proc texts(specs) {
+        alloc [texts, loose] := [{}, []]
+        for m in self.wb.files.dirty() {
+            alloc p := is_file(m.uri) ? uris.to_path(m.uri) : m.uri
+            texts[p] := m.bytes()
+            if not is_file(m.uri) or length([s for s in specs if is_below(p, s.folder)]) == 0 { append(loose, p) }
+        }
+        return [texts, loose]
+    }
+
+    # --- what was used last ---
+
+    proc kept() {
+        if self.recents == none {
+            self.recents := []
+            alloc store := length(self.wb.folders) == 0 ? self.wb.storage : self.wb.storage.of_folder
+            for r in store.get("search.recent", []) { if type_of(r) == 6 and has_key(r, "uri") { append(self.recents, r) } }
+        }
+        return self.recents
+    }
+    proc keep(list) {
+        self.recents := list
+        alloc store := length(self.wb.folders) == 0 ? self.wb.storage : self.wb.storage.of_folder
+        store.set("search.recent", list)
+        return self.on_recent.fire(none)
+    }
+    proc use(page) {
+        if page == none or page.uri == "" { return none }
+        alloc r := {uri: page.uri, title: page.title(), place: page.place("medium")}
+        alloc rest := [o for o in self.kept() if o.uri != page.uri]
+        if self.is_out(page.uri) { return length(rest) < length(self.recents) ? self.keep(rest) : none }
+        return self.keep([r, *rest][:MOST_RECENT])
+    }
+    proc forget(uri) {
+        alloc rest := [o for o in self.kept() if o.uri != uri]
+        return length(rest) < length(self.recents) ? self.keep(rest) : none
+    }
+    # What files.exclude and search.exclude leave out is not kept either.
+    proc is_out(uri): Bool {
+        if not is_file(uri) { return false }
+        alloc p := uris.to_path(uri)
+        alloc f := labels.folder_of(self.wb.folders, p)
+        if f == none { return false }
+        alloc rules := glob.Rules({**(self.wb.settings.get("files.exclude") ?? {}), **(self.wb.settings.get("search.exclude") ?? {})}, {folders: true})
+        alloc rest := p[length(f) + (f[-1:] == "/" ? 0 : 1):]
+        for i, c in rest { if c == "/" and rules.has(rest[:i]) { return true } }
+        return rules.has(rest)
+    }
+    proc recent() { return [r for r in self.kept() if not self.is_out(r.uri)] }
+}
