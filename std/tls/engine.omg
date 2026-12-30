@@ -15,6 +15,12 @@ alloc MOST_RECORD := 0x4000               # plain bytes in a record
 # So many records may come in a row that bring nothing to whoever reads: empty ones, tickets,
 # new keys. Without an end to them somebody could keep the program here for ever.
 alloc MOST_IN_VAIN := 500
+# The other side may change its keys so often in a minute without sending MUCH in between.
+alloc MOST_CHANGES := 32
+alloc MUCH := 100_000
+# What a client may send ahead of the handshake to a server that does not take it, in bytes.
+# Others allow 16 KB, not counting what sealing adds.
+alloc MOST_EARLY := 0x8000
 # After so many records a key for AES is used up (RFC 8446, 5.5), long before the numbers are.
 alloc MOST_FOR_KEY := 1 << 24
 
@@ -80,6 +86,12 @@ class Engine {
     alloc _rd_secret := none
     alloc _suite := none
     alloc _vain := 0
+    alloc _changes := 0             # new keys of the other side since _changes_at, with little in between
+    alloc _changes_at := 0
+    alloc _much := 0                # plain bytes that came since the last ones
+    alloc _owes_keys := false       # it has asked for new keys of ours
+    alloc _wants_keys := false      # we have asked for new ones of the other side
+    alloc _early := 0               # so many bytes may still come that were sent ahead of the handshake
     alloc _first := 3               # the version in the head of the first record
     alloc _most_message := 0x10000
     alloc _retried := false         # the first hello was not enough, and there is a second one
@@ -93,6 +105,12 @@ class Engine {
 
     # What stands in front of the text of an error, such as the address of a client.
     proc name(text: String) { self._name := text }
+
+    # Without the keys, which would stand in every log that shows a connection.
+    proc __str__(): String {
+        alloc state := self._error != "" ? "failed" : self.ended ? "ended" : self.ready ? "ready" : "in the handshake"
+        return f"<TLS with a {self._peer}: {self.info.version == "" ? "" : self.info.version + ", "}{state}>"
+    }
 
     # --- from the network and to it ----------------------------------------------------------
 
@@ -114,6 +132,7 @@ class Engine {
     # What has to go to the network now, or no bytes at all. After an error there can be
     # something as well: it tells the other side what was wrong.
     proc take(): Bytes {
+        self._give_keys()
         if self._saying_size > 0 { self._flush() }
         if length(self._out) == 0 { return _NOTHING }
         alloc out := words.joined(self._out)
@@ -166,6 +185,7 @@ class Engine {
         self._check()
         if not self.ready { raise("ValueError", "tls: the handshake is not done yet") }
         if self._said_bye { raise("NetError.Closed", self._name + "nothing can be sent after the good-bye") }
+        self._give_keys()
         alloc b: Bytes := to_bytes(data)
         alloc n := length(b)
         alloc at := 0
@@ -181,6 +201,7 @@ class Engine {
     # Say good-bye: nothing more comes from here.
     proc finish() {
         if self._said_bye or self._error != "" { return none }
+        self._give_keys()
         self._put(ALERT, to_bytes([1, 0]), 0, 2)
         self._said_bye := true
         return none
@@ -264,6 +285,8 @@ class Engine {
         self._in_vain()
         p += 5
         if rd == none {
+            # Between two hellos what was sent ahead is all that is sealed.
+            if kind == DATA and self._early > 0 and self._said_at == length(self._said) { return self._skip(size) }
             self._got(kind, b[p:p + size])
             return true
         }
@@ -277,13 +300,14 @@ class Engine {
         }
         alloc plain := none
         if self.version == 13 {
-            if size < 17 { self._forged() }
-            if rd.c.decrypt_in(words.nonce(rd.iv, rd.seq), b, p, size - 16, b[p - 5:p]) { plain := b[p:p + size - 16] }
+            if size >= 17 and rd.c.decrypt_in(words.nonce(rd.iv, rd.seq), b, p, size - 16, b[p - 5:p]) { plain := b[p:p + size - 16] }
+            if plain == none and self._early > 0 { return self._skip(size) }
             if plain == none { self._forged() }
+            self._early := 0
             alloc n := length(plain)
+            if n > MOST_RECORD + 1 { self._broken(22, "a record that is too long") }
             loop n > 0 and plain[n - 1] == 0 { n -= 1 }
             if n == 0 { self._broken(10, "an empty record") }
-            if n > MOST_RECORD + 1 { self._broken(22, "a record that is too long") }
             kind := plain[n - 1]
             if kind == CHANGE { self._broken(10, "a change of cipher that is sealed") }
             list_truncate(plain, n - 1)
@@ -303,6 +327,14 @@ class Engine {
         }
         rd.seq += 1
         self._got(kind, plain)
+        return true
+    }
+
+    # A client that has a ticket of somebody else with our name may send data along with its hello. We
+    # do not take any, and cannot even open it: such records are passed over (RFC 8446, 4.2.10).
+    proc _skip(size: Int): Bool {
+        self._early -= size
+        if self._early < 0 { self._broken(10, "too much data ahead of the handshake") }
         return true
     }
 
@@ -337,6 +369,7 @@ class Engine {
                 if not self.ready { self._broken(10, "data before the handshake was done") }
                 if length(b) > 0 {
                     self._vain := 0
+                    self._much += length(b)
                     append(self._plain, b)
                 }
             }
@@ -347,6 +380,8 @@ class Engine {
         if length(b) != 2 { self._broken(50, "an alert that is cut short") }
         # 90 only says that a person has given up, and a good-bye follows.
         if b[1] == 90 { return none }
+        # Old servers that do not know the name warn of that, and go on with another one.
+        if b[1] == 112 and b[0] == 1 and self.version != 13 and self._peer == "server" { return none }
         if b[1] == 0 {
             if not self.ready { self._hangs_up() }
             self.ended := true
@@ -398,9 +433,18 @@ class Engine {
         self._in_vain()
         if self.version == 13 and kind == 24 {
             if length(body) != 1 or body[0] > 1 { self._broken(47, "a change of keys that is none") }
+            alloc now := clock_ms()
+            if self._much >= MUCH or now - self._changes_at > 60_000 {
+                self._changes := 0
+                self._changes_at := now
+            }
+            self._much := 0
+            if self._wants_keys { self._wants_keys := false } else { self._changes += 1 }
+            if self._changes > MOST_CHANGES { self._broken(10, "new keys, and no end of those") }
             self._rd_secret := words.expand_label(self._suite.hash, self._rd_secret, "traffic upd", _NOTHING, length(self._rd_secret))
             self._new_read_keys(words.traffic(self._suite, self._rd_secret))
-            if body[0] == 1 and not self._said_bye { self._new_write_key(0) }
+            # However often it asks before we send something, one answer does (RFC 8446, 4.6.3).
+            if body[0] == 1 { self._owes_keys := true }
             return none
         }
         if self.version == 13 and kind == 4 and self._peer == "server" { return self._ticket(body) }
@@ -412,9 +456,17 @@ class Engine {
 
     proc _ticket(body: Bytes) { return none }
 
+    proc _give_keys() {
+        if not self._owes_keys { return none }
+        self._owes_keys := false
+        if self._said_bye { return none }
+        return self._new_write_key(0)
+    }
+
     # New keys for what goes. With `both` 1 the other side is asked to do the same.
     proc _new_write_key(both: Int) {
         self._put(HANDSHAKE, to_bytes([24, 0, 0, 1, both]), 0, 5)
+        if both == 1 { self._wants_keys := true }
         self._wr_secret := words.expand_label(self._suite.hash, self._wr_secret, "traffic upd", _NOTHING, length(self._wr_secret))
         self._wr := words.traffic(self._suite, self._wr_secret)
         return none

@@ -336,6 +336,173 @@ proc start_over() {
 }
 start_over()
 
+# --- one message that is another one ------------------------------------------------------------------------------------
+
+# What a side says in place of a message: change(kind, body) gives the new body.
+class OtherClient extends clients.Client { proc _say(kind: Int, body: Bytes) { return super._say(kind, change(kind, body)) } }
+class OtherServer extends servers.Server { proc _say(kind: Int, body: Bytes) { return super._say(kind, change(kind, body)) } }
+alloc change := none
+
+# The body of a message with this in front of its extensions, whose length stands at `at`.
+proc with_extension(body: Bytes, at: Int, id: Int, data: Bytes): Bytes {
+    return body[:at] + words.vec16(words.extension(id, data) + body[at + 2:])
+}
+alloc AFTER_HELLO := 2 + 32 + 1
+proc end_of_hello(body: Bytes): Int { return AFTER_HELLO + body[AFTER_HELLO - 1] + 3 }
+proc end_of_first(body: Bytes): Int {
+    alloc at := AFTER_HELLO + body[AFTER_HELLO - 1]
+    return at + 2 + (body[at] << 8 | body[at + 1]) + 2
+}
+
+# How a client ends when the server says something else in the message `kind`.
+proc from_server(name: String, kind: Int, by, want, so: Dict := site, host: String := "site.test") {
+    change := proc(k, body) { return k == kind ? by(body) : body }
+    alloc e := ends(clients.Client(host, rules, {sessions: tickets.Sessions()}), OtherServer(so))
+    check(name, want, ["(" in e[0] ? rules_of(e[0]) : e[0], e[1]])
+}
+alloc OLD_ONE := {identities: [ids.p256], versions: [12]}
+proc servers_that_differ() {
+    from_server("two versions", 2, proc(b) { return to_bytes([18, 52]) + b[2:] }, ["two versions at a time", 47])
+    from_server("yes to a name", 8, proc(b) { return with_extension(b, 0, 0, to_bytes([])) }, ["extension 0, which was not asked for", 110], site, "1.2.3.4")
+    from_server("yes with rubbish", 8, proc(b) { return to_bytes([0, 5, 0, 0, 0, 1, 7]) }, ["extension 0 with something in it", 50])
+    from_server("a question with a context", 13, proc(b) { return to_bytes([1, 7]) + b[1:] }, ["a question that belongs behind the handshake", 47], {**site, rules: rules})
+    from_server("an empty ticket", 4, proc(b) { return b[:8] + to_bytes([1, 7, 0, 0, 0, 0]) }, ["a ticket with nothing in it", 50], {**site, tickets: tickets.Tickets()})
+    from_server("in 1.2: yes with rubbish", 2, proc(b) { return with_extension(b, end_of_hello(b), 5, to_bytes([7])) }, ["extension 5 with something in it", 50], OLD_ONE)
+    from_server("in 1.2: its groups", 2, proc(b) { return with_extension(b, end_of_hello(b), 10, to_bytes([0, 2, 0, 23])) }, ["", 0], OLD_ONE)
+    from_server("in 1.2: no word about starting over", 2, proc(b) {
+        alloc at := end_of_hello(b)
+        return b[:at] + words.vec16(b[at + 2 + 5:])
+    }, [CLIENT + "the server does not say that it starts over safely, so somebody on the way could speak for us", 40], OLD_ONE)
+    from_server("in 1.2: the session of a client that has none", 2, proc(b) { return b[:34] + words.vec8(session) + b[35:] }, ["a session that there is not", 47], OLD_ONE)
+    check("no answer of the authority", none, clients.status_of(to_bytes([2])))
+    for b in [[1, 0, 0, 0], [1, 0, 0, 1, 7, 7], [1, 0, 0, 2, 7]] {
+        alloc e := ""
+        try { clients.status_of(to_bytes(b)) } except er: TlsShort { e := er[:8] }
+        check("an answer of the authority that is none", "TlsShort", e)
+    }
+}
+alloc session := none
+class Watched extends servers.Server {
+    proc _client_hello(r, raw: Bytes) {
+        session := raw[4 + AFTER_HELLO:4 + AFTER_HELLO + 32]
+        return super._client_hello(r, raw)
+    }
+    proc _say(kind: Int, body: Bytes) { return super._say(kind, change(kind, body)) }
+}
+OtherServer := Watched
+servers_that_differ()
+
+# A server warns that it does not know the name, and goes on.
+proc warned() {
+    alloc c := clients.Client("site.test", rules, {})
+    c.feed(to_bytes([21, 3, 3, 0, 2, 1, 112]))
+    check("a warning before the hello", "", shake(c, servers.Server(OLD_ONE)))
+    alloc [d, s] := two()
+    s._put(21, to_bytes([1, 112]), 0, 2)
+    check("in 1.3 there are no warnings", CLIENT + "the server refused: it does not know this name", raised(proc() { move(s, d, 0) }))
+}
+warned()
+
+# A server says yes to the name when it is new, and not when the client has come back with a ticket.
+proc yes_once() {
+    alloc said := []
+    change := proc(k, body) {
+        if k == 8 { append(said, body[:]) }
+        return body
+    }
+    alloc [book, so] := [tickets.Sessions(), {**site, tickets: tickets.Tickets()}]
+    for _ in 0..2 { check("a visit", "", shake(clients.Client("site.test", rules, {sessions: book}), OtherServer(so))) }
+    check("yes to the name", [[0, 4, 0, 0, 0, 0], [0, 0]], said)
+}
+yes_once()
+
+# A client that has sent data along with its hello, for a server that had our name before.
+proc ahead(name: String, says: Bool, sizes: [Int], want: String) {
+    change := proc(k, body) { return says and k == 1 ? with_extension(body, end_of_first(body), 42, to_bytes([])) : body }
+    alloc [c, s] := [OtherClient("site.test", rules, {}), servers.Server(site)]
+    alloc e := ""
+    try {
+        move(c, s, 0)
+        for size in sizes { s.feed(to_bytes([23, 3, 3, size >> 8, size & 255]) + random_bytes(size)) }
+    } except er: NetError { e := rules_of(er) }
+    if e == "" { e := shake(c, s) }
+    check(name, want, e)
+    if e == "" { talk(name, c, s, 0) }
+}
+ahead("data ahead", true, [100, 4, 16384], "")
+ahead("too much of it", true, [16000, 16000, 1000], "too much data ahead of the handshake")
+proc ahead_twice() {
+    # The server asks for another key, so the data comes before the second hello.
+    change := proc(k, body) { return k == 1 and not hello_twice.said ? with_extension(body, end_of_first(body), 42, to_bytes([])) : body }
+    begins := 0
+    alloc [c, s] := [PickyOther("site.test", rules, {}), servers.Server(site)]
+    move(c, s, 0)
+    hello_twice.said := true
+    s.feed(to_bytes([23, 3, 3, 0, 20]) + random_bytes(20))
+    check("data ahead of a second hello", "", shake(c, s))
+    check("a second hello", true, s._retried)
+}
+alloc hello_twice := {said: false}
+class PickyOther extends Picky { proc _say(kind: Int, body: Bytes) { return super._say(kind, change(kind, body)) } }
+ahead_twice()
+check("data ahead that was not announced", SERVER + "what came from the client was damaged or forged on the way", raised(proc() {
+    alloc [c, s] := [clients.Client("site.test", rules, {}), servers.Server(site)]
+    move(c, s, 0)
+    s.feed(to_bytes([23, 3, 3, 0, 20]) + random_bytes(20))
+}))
+check("a protocol without a name", ["a protocol without a name", 50], proc() {
+    alloc e := ends(clients.Client("site.test", rules, {protocols: ["a", ""]}), servers.Server({**site, protocols: ["a"]}))
+    return [rules_of(e[0]), e[1]]
+}())
+
+# Whoever asks for new keys again and again gets one answer, and is stopped in the end.
+proc many_keys() {
+    alloc [c, s] := two()
+    for _ in 0..20 { c._new_write_key(1) }
+    c.write("x")
+    move(c, s, 0)
+    check("one answer to twenty questions", 5 + 5 + 1 + 16, length(s.take()))
+    [c, s] := two()
+    for i in 0..(FEW ? 3 : 40) {
+        c._new_write_key(1)
+        c.write(bytes_repeat(65, 100_000))
+        move(c, s, 0)
+        check("much in between", 100_000, length(all_of(s)))
+        s.write("y")
+        move(s, c, 0)
+        check("and an answer", "y", bytes_to_string(all_of(c)))
+    }
+    for _ in 0..33 {
+        c._new_write_key(0)
+        c.write("x")
+    }
+    check("little in between", "new keys, and no end of those", rules_of(raised(proc() { move(c, s, 0) })))
+}
+many_keys()
+
+# A record is as long as it is with all that fills it up.
+proc filled_up() {
+    for size, want in {"16384": "nothing", "16385": "a record that is too long"} {
+        alloc [c, s] := two()
+        s._put(0, string_bytes("x") + to_bytes([23]) + bytes_repeat(0, int(size) - 2), 0, int(size))
+        alloc e := raised(proc() { move(s, c, 0) })
+        check("a record that is filled up to " + size, want, e == "nothing" ? e : rules_of(e))
+    }
+}
+filled_up()
+
+# No keys in a log.
+proc shown() {
+    alloc [c, s] := two()
+    check("a client as a text", "<TLS with a server: TLS 1.3, ready>", f"{c}")
+    check("a server as a text", "<TLS with a client: TLS 1.3, ready>", f"{s}")
+    check("one that begins", "<TLS with a client: in the handshake>", f"{servers.Server(site)}")
+    check("tickets", ["<tickets of a server>", "<0 tickets of a client>"], [f"{tickets.Tickets()}", f"{tickets.Sessions()}"])
+    alloc own := tls.self_signed(["a"])
+    check("the settings of a server", "<TLS for a server with 1 certificates>", f"{tls.server({cert: own.cert, key: own.key})}")
+}
+if not ONE { shown() }
+
 # --- options ----------------------------------------------------------------------------------------------------------
 
 proc mistake(work): String {

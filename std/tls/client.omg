@@ -30,7 +30,10 @@ proc is_address(host: String): Bool {
 proc status_of(data: Bytes): Bytes? {
     alloc r := words.Reader(data)
     if r.n8() != 1 { return none }
-    return r.vec24()
+    alloc status := r.vec24()
+    r.end_here()
+    if length(status) == 0 { raise("TlsShort", "an answer of the authority with nothing in it") }
+    return status
 }
 
 # What a client begins with. `rules` decides who is trusted: rules.check(ders, host, staple) gives the
@@ -49,6 +52,7 @@ class Client extends engine.Engine {
         # Chains of certificates can be long.
         self._most_message := 0x40000
         self.host := host
+        self._named := host != "" and not is_address(host)
         self._rules := rules
         self._protocols := has_key(options, "protocols") ? options.protocols : []
         self._identity := has_key(options, "identity") ? options.identity : none
@@ -87,7 +91,7 @@ class Client extends engine.Engine {
 
     proc _hello(shares: [Int]) {
         alloc ext := to_bytes([])
-        if self.host != "" and not is_address(self.host) {
+        if self._named {
             alloc name := string_bytes(self.host)
             if name[length(name) - 1] == 46 { list_pop(name) }
             ext := ext + words.extension(0, words.vec16(to_bytes([0]) + words.vec16(name)))
@@ -139,7 +143,8 @@ class Client extends engine.Engine {
                 alloc r := words.Reader(body)
                 alloc ext := words.extensions(r.vec16())
                 r.end_here()
-                for id in ext { if not (id in ["0", "10", "16"]) { self._broken(110, f"extension {id}, which was not asked for") } }
+                for id in ext { if not (id in ["0", "10", "16"]) { self._unasked(id) } }
+                self._empty(ext, "0", self._named)
                 self._protocol(ext)
                 self._state := self.info.resumed ? "finished" : "certificate"
             }
@@ -213,12 +218,22 @@ class Client extends engine.Engine {
         return none
     }
 
+    proc _unasked(id: String) { self._broken(110, f"extension {id}, which was not asked for") }
+
+    # An extension that only says yes, if we have asked.
+    proc _empty(ext: Dict, id: String, asked: Bool) {
+        if not has_key(ext, id) { return none }
+        if not asked { self._unasked(id) }
+        if length(ext[id]) != 0 { self._broken(50, f"extension {id} with something in it") }
+    }
+
     proc _wrong(kind: Int, what: String) { self._broken(10, f"message {kind} instead of {what}") }
 
     proc _server_hello(r, raw: Bytes) {
         alloc legacy := r.n16()
         alloc random := r.take(32)
         alloc session := r.vec8()
+        if length(session) > 32 { self._broken(50, "a session with too long a name") }
         alloc id := r.n16()
         alloc packed := r.n8()
         alloc ext := r.over() ? {} : words.extensions(r.vec16())
@@ -228,17 +243,27 @@ class Client extends engine.Engine {
         alloc suite := words.suite(id)
         if not (version in self._versions) { version := 0 }
         if version == 0 or suite == none { self._fail(version == 0 ? 70 : 47, _OLD, []) }
+        if version == 13 and legacy != 0x0303 { self._broken(47, "two versions at a time") }
         if suite.version != version { self._broken(47, "a cipher of another version") }
         if packed != 0 { self._broken(47, "messages that are packed") }
         alloc retry := random == _RETRY
         if version == 13 {
             if session != self._session { self._broken(47, "an answer to somebody else") }
-            for name in ext { if not (name in (retry ? ["43", "51", "44"] : self._ticket_of == none ? ["43", "51"] : ["43", "51", "41"])) { self._broken(110, f"extension {name}, which was not asked for") } }
+            for name in ext { if not (name in (retry ? ["43", "51", "44"] : self._ticket_of == none ? ["43", "51"] : ["43", "51", "41"])) { self._unasked(name) } }
             if self._suite != none and self._suite.name != suite.name { self._broken(47, "another cipher than it said before") }
         } else {
             if retry or self._retried { self._broken(47, "another version than it said before") }
-            for name in ext { if not (name in ["0", "5", "11", "16", "23", "65281"]) { self._broken(110, f"extension {name}, which was not asked for") } }
-            if has_key(ext, "65281") and ext["65281"] != [0] { self._broken(40, "a connection that is not new") }
+            # 10, its groups, says nothing here, but some boxes in front of servers send it.
+            for name in ext { if not (name in ["0", "5", "10", "11", "16", "23", "65281"]) { self._unasked(name) } }
+            self._empty(ext, "0", self._named)
+            self._empty(ext, "5", true)
+            self._empty(ext, "23", true)
+            # We have shown it no session of TLS 1.2 that it could go on with.
+            if session == self._session { self._broken(47, "a session that there is not") }
+            # Servers from before 2010 let somebody on the way put words of his own in front of ours
+            # (RFC 5746), and nothing here shows that. Others refuse them as well.
+            if not has_key(ext, "65281") { self._fail(40, "the server does not say that it starts over safely, so somebody on the way could speak for us", []) }
+            if ext["65281"] != [0] { self._broken(40, "a connection that is not new") }
             if 13 in self._versions and random[24:31] == string_bytes("DOWNGRD") and random[31] < 2 { self._fail(47, "someone on the way tried to force an older version of TLS", []) }
         }
         self._suite := suite
@@ -331,6 +356,7 @@ class Client extends engine.Engine {
         alloc context := r.vec8()
         alloc ext := words.extensions(r.vec16())
         r.end_here()
+        if length(context) != 0 { self._broken(47, "a question that belongs behind the handshake") }
         if not has_key(ext, "13") { self._broken(109, "it does not say how to sign") }
         self._wants := [context, words.Reader(ext["13"]).numbers16()]
         return none
@@ -344,7 +370,7 @@ class Client extends engine.Engine {
         loop not list.over() {
             append(self._ders, list.vec24())
             alloc ext := words.extensions(list.vec16())
-            for id in ext { if id != "5" { self._broken(110, f"extension {id}, which was not asked for") } }
+            for id in ext { if id != "5" { self._unasked(id) } }
             if has_key(ext, "5") and length(self._ders) == 1 { self._staple := status_of(ext["5"]) }
         }
         return none
@@ -463,8 +489,9 @@ class Client extends engine.Engine {
         alloc ticket := r.vec16()
         words.extensions(r.vec16())
         r.end_here()
+        if length(ticket) == 0 { self._broken(50, "a ticket with nothing in it") }
         # Long ones would make the next hello too long for some.
-        if self._sessions == none or life == 0 or length(ticket) == 0 or length(ticket) > 4096 { return none }
+        if self._sessions == none or life == 0 or length(ticket) > 4096 { return none }
         # A week is the most that the rules allow, and a day is enough.
         if life > 86400 { life := 86400 }
         if self._good != none and time_ms() + life * 1000 > self._good { life := (self._good - time_ms()) // 1000 }
