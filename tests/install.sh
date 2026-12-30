@@ -132,6 +132,19 @@ omg-9.2.0-$IN_KIND" "$(ls "$home/.omg")"
     assert_eq "$sh: the files of the shell are the same afterwards" "same same" \
         "$(cmp -s "$home/before" "$home/.bashrc" && echo same) $(cmp -s "$home/before" "$home/.bash_profile" && echo same)"
 
+    # fish: what it finds without us, with us and after us. It keeps things in files of its own.
+    if [ -x /usr/bin/fish ]; then
+        in_fish() { env -i HOME="$home" SHELL=/usr/bin/fish PATH=/usr/bin:/bin "$@" 2>&1; }
+        in_fish fish -c 'echo $PATH' > "$home/before"
+        in_fish "$sh" scripts/install.sh --from "$IN_W/release-9.1.0" >/dev/null
+        assert_eq "$sh: fish finds omg" "$IN_SAYS once" \
+            "$(in_fish fish -c 'omg --version; count (string match -- "$HOME/.local/bin" $PATH)' | tr '\n' ' ' | sed 's/ 1 $/ once/')"
+        in_fish "$sh" scripts/install.sh --uninstall >/dev/null
+        assert_eq "$sh: and is afterwards as it was" "$(cat "$home/before")" "$(in_fish fish -c 'echo $PATH')"
+    else
+        echo "  (fish skipped: not installed)"
+    fi
+
     # The same version again, when the new one cannot take the place of the one that is there:
     # a "mv" that fails the second time.
     in_run --from "$IN_W/release-9.1.0" >/dev/null
