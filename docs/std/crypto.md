@@ -333,7 +333,7 @@ more, the longer it takes, here and for somebody who tries passwords.
 ## password_check
 
 ```omg
-crypto.password_check(password: String, kept: String?): Bool
+crypto.password_check(password: String, kept: String?, turns: Int := _PASSWORD_TURNS): Bool
 ```
 
 Is it the password of which `password_hash` gave `kept`? Where nobody has that name, call it with `none`
@@ -344,6 +344,9 @@ alloc kept := crypto.password_hash("open sesame")
 crypto.password_check("Open sesame", kept)  # false
 crypto.password_check("open sesame", none)  # false
 ```
+
+With `none` it takes as many turns as `password_hash` does today. If those that you keep were made with another number, say it
+in `turns`, or the time still tells who is there.
 
 What is not from `password_hash` or a program like it is a ValueError.
 
@@ -364,7 +367,7 @@ crypto.password_is_old(crypto.password_hash("open sesame", 1000))  # true
 ## encrypt
 
 ```omg
-crypto.encrypt(key: List | String, data: List | String, extra: List | String := ""): Bytes
+crypto.encrypt(key, data: List | String, extra: List | String := ""): Bytes
 ```
 
 `data` so that only somebody with the same `key` can read it, and that every change shows. The key is 32 bytes
@@ -379,14 +382,26 @@ crypto.decrypt(key, sent, "to Eve")        # ValueError
 ```
 
 The result is 40 bytes longer: 24 by chance, so that the same data looks different each time, and 16 as proof. It
-still shows how long the data is. This is XChaCha20-Poly1305, as in libsodium: other programs find the nonce in
+still shows how long the data is.
+
+A password is no key, and a key is no text. Make one from it with `pbkdf2`, and keep the salt beside the result:
+
+```omg
+alloc salt := random_bytes(16)
+alloc from_password := crypto.pbkdf2("sha256", "open sesame", salt, 600000, 32)
+alloc hidden := crypto.encrypt(from_password, "meet me at nine")
+alloc later := crypto.pbkdf2("sha256", "open sesame", salt, 600000, 32)
+bytes_to_string(crypto.decrypt(later, hidden))  # "meet me at nine"
+```
+
+This is XChaCha20-Poly1305, as in libsodium: other programs find the nonce in
 the first 24 bytes. All of it is in memory, so cut a very large file into numbered pieces, with
 the number and whether it is the last one in `extra`.
 
 ## decrypt
 
 ```omg
-crypto.decrypt(key: List | String, data: List | String, extra: List | String := ""): Bytes
+crypto.decrypt(key, data: List | String, extra: List | String := ""): Bytes
 ```
 
 The data that `encrypt` was given, as bytes. A ValueError if anything was changed, or the key or `extra` is not the
@@ -395,7 +410,7 @@ same: nobody can tell which.
 ## Cipher
 
 ```omg
-crypto.Cipher(name: String, key: List | String)
+crypto.Cipher(name: String, key)
 ```
 
 A cipher for protocols and files that say themselves what the nonce is. Take `encrypt` above if you can choose.
@@ -406,16 +421,17 @@ A cipher for protocols and files that say themselves what the nonce is. Take `en
 | `"chacha20-poly1305"` (RFC 8439) | 32 | 12 |
 | `"xchacha20-poly1305"` | 32 | 24 |
 
-**Never use a nonce twice with the same key**: somebody who sees both can read both, and forge others. Count them,
-or, with 24 bytes, take `random_bytes(24)`; 12 bytes are too few to leave it to chance often. This is the
-nonce of the first message:
+**Never use a nonce twice with the same key**: somebody who sees both can read both, and forge others. Count the
+messages, as here, or, with 24 bytes, take `random_bytes(24)`; 12 bytes are too few to leave it to chance often.
 
 ```omg
 alloc c := crypto.Cipher("aes-gcm", random_bytes(32))
-alloc nonce := bytes_repeat(0, 12)
-alloc sealed := c.encrypt(nonce, "Ada")
-length(sealed)                             # 19
-bytes_to_string(c.decrypt(nonce, sealed))      # "Ada"
+proc nonce(number) { return to_bytes([0, 0, 0, 0] + [number >> 8 * (7 - i) & 255 for i in 0..8]) }
+alloc sealed := []
+for i, text in ["Ada", "Linus"] { append(sealed, c.encrypt(nonce(i), text)) }
+length(sealed[0])                          # 19
+bytes_to_string(c.decrypt(nonce(1), sealed[1]))  # "Linus"
+c.decrypt(nonce(0), sealed[1])             # ValueError
 ```
 
 `nonce` is how many bytes the nonce has, and `tag` how many the proof has: 16.
@@ -456,7 +472,7 @@ And back: was everything right? If not, it is false, and `b` stays as it is.
 ## Aes
 
 ```omg
-crypto.Aes(key: List | String, mode: String, iv: List | String | None := none)
+crypto.Aes(key, mode: String, iv: List | String | None := none)
 ```
 
 AES (FIPS 197) by itself, for formats and protocols that ask for it. **Nobody notices here when something
@@ -506,7 +522,7 @@ And back.
 ## cmac
 
 ```omg
-crypto.cmac(key: List | String, data: List | String): Bytes
+crypto.cmac(key, data: List | String): Bytes
 ```
 
 CMAC with AES (RFC 4493): 16 bytes that only somebody can make who knows `key`. For protocols that ask for

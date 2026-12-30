@@ -578,20 +578,20 @@ Secrets kept, checksums, and proof that a message is from somebody who knows a k
 - [`crypto.hkdf_expand(name: String, key: List | String, info: List | String, count: Int): Bytes`](crypto.md#hkdf_expand): The second half of HKDF: `count` bytes made from `key`, which is what `hkdf_extract` gave.
 - [`crypto.pbkdf2(name: String, password: List | String, salt: List | String, turns: Int, count: Int): Bytes`](crypto.md#pbkdf2): PBKDF2 (RFC 8018): a key of `count` bytes from a password, by hashing again and again.
 - [`crypto.password_hash(password: String, turns: Int := _PASSWORD_TURNS): String`](crypto.md#password_hash): What to keep of a password, so that `password_check` can tell later whether somebody knows it.
-- [`crypto.password_check(password: String, kept: String?): Bool`](crypto.md#password_check): Is it the password of which `password_hash` gave `kept`?
+- [`crypto.password_check(password: String, kept: String?, turns: Int := _PASSWORD_TURNS): Bool`](crypto.md#password_check): Is it the password of which `password_hash` gave `kept`?
 - [`crypto.password_is_old(kept: String): Bool`](crypto.md#password_is_old): Was `kept` made with fewer turns than `password_hash` takes today, or in an older way?
-- [`crypto.encrypt(key: List | String, data: List | String, extra: List | String := ""): Bytes`](crypto.md#encrypt): `data` so that only somebody with the same `key` can read it, and that every change shows.
-- [`crypto.decrypt(key: List | String, data: List | String, extra: List | String := ""): Bytes`](crypto.md#decrypt): The data that `encrypt` was given, as bytes.
-- [`crypto.Cipher(name: String, key: List | String)`](crypto.md#cipher): A cipher for protocols and files that say themselves what the nonce is.
+- [`crypto.encrypt(key, data: List | String, extra: List | String := ""): Bytes`](crypto.md#encrypt): `data` so that only somebody with the same `key` can read it, and that every change shows.
+- [`crypto.decrypt(key, data: List | String, extra: List | String := ""): Bytes`](crypto.md#decrypt): The data that `encrypt` was given, as bytes.
+- [`crypto.Cipher(name: String, key)`](crypto.md#cipher): A cipher for protocols and files that say themselves what the nonce is.
 - [`encrypt(nonce: List | String, data: List | String, extra: List | String := ""): Bytes`](crypto.md#cipherencrypt): The bytes of `data`, encrypted, and behind them the 16 of the proof.
 - [`decrypt(nonce: List | String, data: List | String, extra: List | String := ""): Bytes`](crypto.md#cipherdecrypt): The bytes that were given to `encrypt`.
 - [`encrypt_in(nonce: List | String, b: Bytes, from: Int, count: Int, extra: List | String := "")`](crypto.md#cipherencrypt_in): The same where the bytes are: `count` of them in `b` from the place `from`, and the proof goes into the 16 behind them.
 - [`decrypt_in(nonce: List | String, b: Bytes, from: Int, count: Int, extra: List | String := ""): Bool`](crypto.md#cipherdecrypt_in): And back: was everything right?
-- [`crypto.Aes(key: List | String, mode: String, iv: List | String | None := none)`](crypto.md#aes): AES (FIPS 197) by itself, for formats and protocols that ask for it.
+- [`crypto.Aes(key, mode: String, iv: List | String | None := none)`](crypto.md#aes): AES (FIPS 197) by itself, for formats and protocols that ask for it.
 - [`begin(iv: List | String)`](crypto.md#aesbegin): Begins again with another `iv`, with the same key.
 - [`encrypt(data: List | String): Bytes`](crypto.md#aesencrypt): `data`, encrypted: as many bytes.
 - [`decrypt(data: List | String): Bytes`](crypto.md#aesdecrypt): And back.
-- [`crypto.cmac(key: List | String, data: List | String): Bytes`](crypto.md#cmac): CMAC with AES (RFC 4493): 16 bytes that only somebody can make who knows `key`.
+- [`crypto.cmac(key, data: List | String): Bytes`](crypto.md#cmac): CMAC with AES (RFC 4493): 16 bytes that only somebody can make who knows `key`.
 - [`crypto.crc32(data: List | String, sum: Int := 0): Int`](crypto.md#crc32): The CRC-32 of zip, gzip and PNG: a number from 0 to 4294967295.
 - [`crypto.fnv1a_64(data: List | String): Int`](crypto.md#fnv1a_64): FNV-1a with 64 bits, a quick number to sort things into groups by.
 
