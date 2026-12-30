@@ -4620,9 +4620,16 @@ static void omg_step_first(int64_t big) {
     omg_step_next(OMG_STEP_COUNT);
 }
 
+#ifdef OMG_COROUTINES
+static Value *omg_co_all(OmgClosure *c, int *n);
+#endif
+
 /* The next `most` items of a node at most, from omg_step_item on. */
 static inline Value *omg_step_holds(uintptr_t node, int *n, size_t *step, int most) {
     Value *held = omg_node_holds(node, n, step);
+#ifdef OMG_COROUTINES
+    if ((node & OMG_NODE_BITS) == OMG_NODE_CLOSURE) held = omg_co_all((OmgClosure *)(node - OMG_NODE_CLOSURE), n);
+#endif
     omg_step_more = 0;
     if (*n > most) {
         *n = *n > omg_step_item ? *n - omg_step_item : 0;
@@ -16175,6 +16182,7 @@ static int omg_trace_outer(void) {
 #define OMG_CO_STACK ((size_t)1 << (sizeof(void *) == 8 ? 21 : 20))
 #endif
 #define OMG_CO_STACK_KEPT ((size_t)1 << 18)     /* at its end, for functions that do not look */
+#define OMG_CO_COUNTED 12288                    /* what each counts for in omg_big_bytes: three pages at least */
 #define OMG_CO_WARM ((size_t)1 << 15)
 static char *omg_stacks = NULL;
 
@@ -16223,6 +16231,7 @@ static void omg_stack_new(OmgCo *c) {
         ((Value **)low)[2] = (Value *)(low + ready) - omg_rows_spare;
         ((uintptr_t *)low)[3] = 0;
     }
+    omg_block(0, OMG_CO_COUNTED);
     c->low = low;
     c->rows = (Value *)(low + OMG_CO_HEAD);
     c->rows_end = ((Value **)low)[2];
@@ -16232,6 +16241,7 @@ static void omg_stack_new(OmgCo *c) {
 
 static void omg_stack_free(OmgCo *c) {
     char *low = c->low;
+    omg_block(OMG_CO_COUNTED, 0);
     if (c->left) {
         DeleteFiber(((LPVOID *)low)[1]);
         VirtualFree(low, 0, MEM_RELEASE);
@@ -16271,6 +16281,7 @@ static void omg_stack_new(OmgCo *c) {
     }
     char *low = omg_stacks, *top = low + size;
     omg_stacks = *(char **)low;
+    omg_block(0, OMG_CO_COUNTED);
     c->low = low;
     c->rows = (Value *)(low + OMG_CO_HEAD);
     c->rows_end = (Value *)(low + rows) - omg_rows_spare;
@@ -16300,6 +16311,7 @@ static void omg_stack_new(OmgCo *c) {
  * wrote are 0. */
 static void omg_stack_free(OmgCo *c) {
     char *low = c->low;
+    omg_block(OMG_CO_COUNTED, 0);
 #ifdef __linux__
     size_t rows = omg_co_rows();
     uint64_t used = 0, *at = (uint64_t *)(low + rows + OMG_CO_STACK - OMG_CO_WARM);
@@ -16768,6 +16780,65 @@ static Value omg_builtin_co_ready(Value ms) {
     Value out = omg_co_can_go.tag == OMG_LIST ? omg_co_can_go : omg_list_new();
     omg_co_can_go = omg_none();
     return out;
+}
+
+/* --- what it holds, for a search ---
+ * An object often holds a coroutine that knows the object, by a variable of the proc that it
+ * runs. So a search of everything has to see all that omg_co_gone() would give back. Only
+ * what stands still is asked: what a proc works with that runs, counts as held from
+ * outside. So does what is on a stack that is deep: it has to be read in one go. */
+#define OMG_CO_SEEN 4096                    /* in values */
+static Value *omg_co_row = NULL;
+static size_t omg_co_row_max = 0;
+
+/* As omg_rows_drop(), but the values are written behind `to`. */
+static Value *omg_rows_copy(const Value *row, const Value *end, Value *to) {
+    while (row < end) {
+        row += OMG_ROW_HEAD;
+        OmgRow head = ((const OmgRow *)row)[-1];
+        uint32_t temps = head.temps & ~OMG_ROW_COUNTS;
+        for (uint32_t i = 0; i < head.vars; i++) *to++ = row[i];
+        row += head.vars;
+        for (uint32_t i = 0; i < temps && head.held; i++) {
+            if (head.temps & OMG_ROW_COUNTS) {
+                if (i == head.held) break;
+                *to++ = row[i];
+            } else {
+                if (head.held & 1) *to++ = row[i];
+                head.held >>= 1;
+            }
+        }
+        row += temps;
+    }
+    return to;
+}
+
+/* What a closure holds: what it has captured, and when it is a coroutine, all else too. */
+static Value *omg_co_all(OmgClosure *closure, int *n) {
+    OmgCo *c = (OmgCo *)closure->captured;
+    if (closure->fn != omg_co_called || c->state != OMG_CO_RESTS) return closure->captured;
+    size_t room = OMG_CO_HOLDS;
+    OmgCo *at = c->inner ? c->inner : c;
+    for (;; at = at->back) {
+        size_t rows = (size_t)(at->rows - (Value *)(at->low + OMG_CO_HEAD));
+        if (rows <= OMG_CO_SEEN) room += rows;
+        if (at == c) break;
+    }
+    if (room > omg_co_row_max) {
+        Value *row = (Value *)realloc(omg_co_row, room * 2 * sizeof(Value));
+        if (!row) return closure->captured;
+        omg_co_row = row;
+        omg_co_row_max = room * 2;
+    }
+    Value *to = omg_co_row;
+    for (int i = 0; i < OMG_CO_HOLDS; i++) *to++ = c->holds[i];
+    for (at = c->inner ? c->inner : c;; at = at->back) {
+        Value *first = (Value *)(at->low + OMG_CO_HEAD);
+        if (at->rows - first <= OMG_CO_SEEN) to = omg_rows_copy(first, at->rows, to);
+        if (at == c) break;
+    }
+    *n = (int)(to - omg_co_row);
+    return omg_co_row;
 }
 
 /* --- nobody holds it any more --- */
